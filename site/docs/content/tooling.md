@@ -141,9 +141,13 @@ Run `kuda lsp --root .` to launch the Language Server Protocol 3.17 server over 
 - **Offline capability probe**: `kuda lsp --probe --client neovim --json` verifies client settings without starting an editor session.
 - **Editor grammars**: Both `grammar/highlights.scm` (plus `grammar/tags.scm`) and TextMate grammars (`editors/vscode/syntaxes/kuda.tmLanguage.json` and `kdm.tmLanguage.json`) match Kuda v0.11.0 tokens including `i128`/`u128`, `func`, `guard`, `errdefer`, `trait`, `impl`, `linear`, `capability`, `timeout`, `"""..."""`, `??`, and `exec` capability mode.
 
+The self-hosted `kuda` binary has its own, smaller server. Start it with `kuda lsp` and no options. It publishes diagnostics and answers hover, document symbol and formatting requests for up to 128 open documents of 262,144 bytes each. It accepts incremental changes, so the VS Code extension works with it: set `kuda.lsp.command` to the path of the binary. Completion, go to definition, rename and the other features need the Go-based server. The server checks each document alone, so a name from a sibling file gives `KD2002` or `KD2005`.
+
 ## Agent-Native MCP Server (`mcp/`)
 
 `kuda mcp --workspace .` starts a zero-dependency Model Context Protocol (`2025-03-26`) stdio server providing 24 structured compiler tools (25 with `--allow-benchmarks`), including `kuda_api` and `kuda_doc`, 26 read-only resources (including `kuda://api`), and 4 guided prompts for coding agents. Agents can check, lint, format, verify, explain diagnostics, inspect wire layouts, and query capability graphs without shelling out to fragile regex parsers.
+
+The self-hosted `kuda` binary has its own, smaller server. Start it with `kuda mcp` and no options. It offers 6 tools: `kuda_check`, `kuda_lint`, `kuda_fmt`, `kuda_verify`, `kuda_symbols` and `kuda_api`. Pass source text of up to 49,152 bytes, not a path. It has no resources or prompts. It speaks protocol version `2024-11-05` with one JSON object per line, and answers `ping`.
 
 ## Plan 9 `acid` Inspection
 

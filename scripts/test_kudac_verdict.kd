@@ -1,0 +1,999 @@
+#!/usr/bin/env -S kuda run
+
+// `check` and `build` give one verdict. Supply the standalone compiler and run
+// from the root of the repository. Each case runs `check`, `check --json` and
+// `build` on one package with an empty PATH. A refusal must name the same
+// code, file, line and reason, and point at the same token.
+var pool: [1048576]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var cases: usize
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+// The last output, kept until the case ends.
+func text() -> str { return cat(output[0..outputSize].as_str(), "") }
+
+func save(file: str, data: str) uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+func command(name: str, option: str, target: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-i", "PATH=", compiler, name, option, target]
+    if option != "" { return run("/usr/bin/env", args) }
+    let plain: [5]str = ["-i", "PATH=", compiler, name, target]
+    return run("/usr/bin/env", plain)
+}
+func build(target: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, target]
+    return run("/usr/bin/env", args)
+}
+
+// One refusal, read from the first line that has a code.
+struct Refusal {
+    code: str,
+    file: str,
+    line: str,
+    column: str,
+    token: str,
+    reason: str,
+}
+
+func find(s: str, want: str, from: usize) -> usize {
+    var i = from
+    while i + want.len <= s.len {
+        if str.slice(s, i, i + want.len) == want { return i }
+        i += 1
+    }
+    return s.len
+}
+func isDigit(c: u8) -> bool { return c >= 48 && c <= 57 }
+
+// The first code: `KD` and four digits after `: `. The name of the temporary
+// folder is random, so the letters KD alone can be part of a path.
+func findCode(out: str) -> usize {
+    var at = find(out, "KD", 0)
+    while at + 6 <= out.len {
+        if at >= 2 && out[at - 2] == 58 && out[at - 1] == 32 && isDigit(out[at + 2]) && isDigit(out[at + 3]) && isDigit(out[at + 4]) && isDigit(out[at + 5]) { return at }
+        at = find(out, "KD", at + 1)
+    }
+    return out.len
+}
+
+// check writes `file:line:column: KDnnnn at byte N: reason`. build writes
+// `file:line near 'token': KDnnnn reason`, or the form of check when the
+// checker finds the error. A syntax error has the code KD1001 and no reason.
+func refusal(out: str) -> Refusal {
+    var r: Refusal
+    let at = findCode(out)
+    if at + 6 > out.len { return r }
+    r.code = str.slice(out, at, at + 6)
+    var start = at
+    while start > 0 && out[start - 1] != 10 { start -= 1 }
+    let end = find(out, "\n", at)
+    let head = str.slice(out, start, at)
+    var reason = at + 6
+    let near = find(head, " near '", 0)
+    var stop = near
+    if near < head.len { r.token = str.slice(head, near + 7, head.len - 3) }
+    else if head.ends_with(": ") {
+        stop = head.len - 2
+        var p = stop
+        while p > 0 && isDigit(head[p - 1]) { p -= 1 }
+        r.column = str.slice(head, p, stop)
+        stop = p - 1
+        let offset = find(out, " at byte ", at)
+        if offset < end {
+            reason = offset + 9
+            while reason < end && isDigit(out[reason]) { reason += 1 }
+            if reason < end { reason += 1 }
+        }
+    }
+    if stop < head.len {
+        var p = stop
+        while p > 0 && isDigit(head[p - 1]) { p -= 1 }
+        r.line = str.slice(head, p, stop)
+        if p > 0 { r.file = str.slice(head, 0, p - 1) }
+    }
+    while reason < end && out[reason] == 32 { reason += 1 }
+    r.reason = str.slice(out, reason, end)
+    return r
+}
+
+// The rest of source from a one-based line and column.
+func place(source: str, line: str, column: str) -> str {
+    var i: usize = 0
+    var n: usize = 1
+    while i < source.len && n < value(line) {
+        if source[i] == 10 { n += 1 }
+        i += 1
+    }
+    i = i + value(column) - 1
+    if i > source.len { return "" }
+    return str.slice(source, i, source.len)
+}
+func value(s: str) -> usize {
+    var n: usize = 0
+    for c in s { n = n * 10 + (c - 48) as usize }
+    return n
+}
+
+func report(name: str, problem: str, first: str, second: str) uses /io/stdout:wo, /io/stderr:wo {
+    cases += 1
+    if problem == "" { println("PASS {}", name); return }
+    failed += 1
+    println("FAIL {}: {}", name, problem)
+    eprintln("check: [{}]\nbuild: [{}]", first, second)
+}
+
+// Compare the commands on target. No code means that both must pass. source
+// is the text of the file main.kd, where build's token must be.
+func compare(name: str, target: str, code: str, source: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let status = command("check", "", target)
+    let first = text()
+    let quiet = command("check", "--json", target)
+    let json = text()
+    let other = build(target)
+    let second = text()
+    let made = fs.exists(path("program"))
+    var problem = ""
+    if code == "" {
+        if status != 0 || !str.contains(first, "check passed (") { problem = "check refuses it" }
+        else if quiet != 0 || !str.contains(json, "\"ok\":true") { problem = "check --json refuses it" }
+        else if other != 0 || !made { problem = "build refuses it" }
+    } else {
+        let a = refusal(first)
+        let b = refusal(second)
+        if status != 1 || a.code != code { problem = "check does not report the expected code" }
+        else if quiet != 1 || !str.contains(json, cat("\"codes\":[\"", code)) { problem = "check --json does not report the expected code" }
+        else if other != 2 || b.code != code || made { problem = "build does not report the expected code" }
+        else if a.file != b.file || a.line != b.line { problem = "the positions differ" }
+        else if a.reason != b.reason { problem = "the reasons differ" }
+        else if b.column != "" && a.column != b.column { problem = "the columns differ" }
+        else if a.line != "" && !str.contains(json, cat("\"line\":", cat(a.line, cat(",\"column\":", a.column)))) { problem = "--json has another position" }
+        else if b.token != "" && a.file.ends_with("main.kd") && !place(source, a.line, a.column).starts_with(b.token) && !place(source, a.line, a.column).starts_with("\"") { problem = "the column is not at the token of build" }
+        else if code == "KD2415" && !a.reason.starts_with("not supported by the native compiler yet: ") { problem = "the reason does not name an unsupported form" }
+    }
+    report(name, problem, first, second)
+    used = mark
+}
+
+func one(code: str, name: str, head: str, tail: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let source = cat("pkg main\n", cat(head, tail))
+    save(path("one/main.kd"), source)
+    compare(name, path("one"), code, source)
+    used = mark
+}
+
+// body is the body of main. The message must be reason, and the case before
+// this one has shown that check and build agree on it.
+func refused(code: str, name: str, reason: str, head: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    one(code, name, head, cat("func main() -> i32 {\n", cat(body, "\n}\n")))
+    let last = refusal(text()).reason
+    var problem = ""
+    if last != reason { problem = "another reason" }
+    report(cat("reason of ", name), problem, last, reason)
+    used = mark
+}
+// A program that both commands accept and that ends with the given status.
+func stores(status: i32, name: str, head: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    one("", name, head, cat("func main() -> i32 {\n", cat(body, "\n}\n")))
+    let args: [0]str = []
+    var problem = ""
+    if run(path("program"), args) != status { problem = "another exit status" }
+    report(cat("status of ", name), problem, "", "")
+    used = mark
+}
+
+const digit = """
+    enum Parse { Empty, NotDigit }
+    enum Range { TooBig }
+    func digit(s: []u8) -> u8 ! Parse {
+        if s.len == 0 { fail Parse.Empty }
+        if s[0] < 48 || s[0] > 57 { fail Parse.NotDigit }
+        return s[0] - 48
+    }
+
+    """
+
+func parsePackage() -> str {
+    return """
+        pkg parse
+        enum ParseErr { Empty, NotDigit }
+        enum RangeErr { TooBig { digit: u8 } }
+        struct Pair { a: i32, b: i32 }
+        enum Mode { Fast, Slow }
+        func Digit(s: []u8) -> u8 ! ParseErr {
+            if s.len == 0 { fail ParseErr.Empty }
+            if s[0] < 48 || s[0] > 57 { fail ParseErr.NotDigit }
+            return s[0] - 48
+        }
+        func Small(s: []u8) -> u8 ! (ParseErr | RangeErr) {
+            let d = Digit(s)?
+            if d > 5 { fail RangeErr.TooBig.{digit: d} }
+            return d
+        }
+        func Raw(n: i32) -> !i32 { if n < 0 { fail 22 } return n }
+        func Maybe(n: i32) -> ?i32 { if n < 0 { return none } return some(n) }
+        func Sum(p: Pair) -> i32 { return p.a + p.b }
+        func (p: Pair) Diff() -> i32 { return p.a - p.b }
+        func Load(name: str) -> i32 uses /fs:ro { let r = fs.open_ro(name); return r.err }
+
+        """
+}
+
+// A program that imports the package parse of the same project.
+func imported(code: str, name: str, tail: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let source = cat("pkg main\nimport \"example.com/app/parse\"\n", tail)
+    save(path("app/cmd/main.kd"), source)
+    compare(cat("imported ", name), path("app/cmd"), code, source)
+    used = mark
+}
+
+const useSource = "pkg main\nimport \"example.com/app/lib\"\nfunc main() -> i32 { return lib.F() }\n"
+
+// A program that imports the package lib with this text.
+func library(code: str, name: str, source: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    save(path("app/lib/lib.kd"), source)
+    compare(name, path("app/use"), code, useSource)
+}
+
+func space(code: str, name: str, line: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let head = """
+        pkg main
+        import std.math3d
+        import std.space
+        func main() -> i32 uses /io/stdout:wo {
+            let toWorld: space.Xform<space.Model, space.World> = space.Xform.{ m: math3d.Mat4Identity() }
+            let toView: space.Xform<space.World, space.View> = space.Xform.{ m: math3d.Mat4Identity() }
+            let m: space.Pos<space.Model> = space.Pos.{ x: 1.0, y: 2.0, z: 3.0 }
+            let w = toWorld.Point(m)
+            let v = toView.Point(w)
+            let d = w.Sub(w)
+            let c: space.Color<space.Srgb> = space.Color.{ r: 0.5, g: 0.5, b: 0.5, a: 1.0 }
+            let l = c.ToLinear()
+            println("{}", (v.x + l.r + d.x) as i64)
+
+        """
+    let source = cat(head, cat("    ", cat(line, "\n    return 0\n}\n")))
+    save(path("one/main.kd"), source)
+    compare(cat("std.space ", name), path("one"), code, source)
+    used = mark
+}
+
+func typedErrors() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    imported("KD3202", "question narrower", "func f() -> u8 ! parse.RangeErr { return parse.Digit(b\"\")? }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3202", "return narrower", "func f() -> u8 ! parse.ParseErr { return parse.Small(b\"\") }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3202", "question untyped", "func f() -> !u8 { return parse.Digit(b\"\")? }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3202", "errno into typed", "func f() -> i32 ! parse.ParseErr { return parse.Raw(1)? }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3201", "match misses case", "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, } }\n")
+    imported("KD3206", "match repeats arm", "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, parse.ParseErr.Empty => 2, _ => 3, } }\n")
+    imported("KD3210", "fail outside set", "func f() -> i32 ! parse.ParseErr { fail parse.RangeErr.TooBig.{digit: 1} }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3210", "fail without data", "func f() -> i32 ! parse.RangeErr { fail parse.RangeErr.TooBig }\nfunc main() -> i32 { let _ = f(); return 0 }\n")
+    imported("KD3206", "match other enum", "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.RangeErr.TooBig => 1, _ => 3, } }\n")
+    imported("KD3201", "match misses ok", "func main() -> i32 { return match parse.Digit(b\"\") { parse.ParseErr.Empty => 1, parse.ParseErr.NotDigit => 2, } }\n")
+    imported("KD3201", "match misses errno", "func main() -> i32 { return match parse.Raw(1) { Result.Ok(v) => v, } }\n")
+    imported("KD3202", "question in plain", "func main() -> i32 { return parse.Raw(1)? }\n")
+    imported("", "dropped result", "func main() -> i32 { parse.Raw(1); return 0 }\n")
+    imported("KD3202", "local narrower", "func main() -> i32 { let r: u8 ! parse.ParseErr = parse.Small(b\"5\")\nreturn r.err }\n")
+}
+func importedNames() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    imported("KD2002", "unknown function", "func main() -> i32 { return parse.Nothing(1) }\n")
+    imported("KD2005", "unknown type", "func main() -> i32 { var p: parse.Nothing\nreturn 0 }\n")
+    imported("KD2006", "too many arguments", "func main() -> i32 { return parse.Raw(1, 2) ?? 0 }\n")
+    imported("KD2006", "too few arguments", "func main() -> i32 { return parse.Raw() ?? 0 }\n")
+    imported("KD2015", "argument type", "func main() -> i32 { return parse.Raw(\"x\") ?? 0 }\n")
+    imported("KD2030", "unknown field", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nreturn p.c }\n")
+    imported("KD2030", "unknown field literal", "func main() -> i32 { let p = parse.Pair.{a: 1, c: 2}\nreturn p.a }\n")
+    imported("KD2302", "unknown variant", "func main() -> i32 { let m = parse.Mode.Medium\nreturn m as i32 }\n")
+    imported("KD2002", "unknown method", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nreturn p.Total() }\n")
+    imported("KD2015", "assign type", "func main() -> i32 { var n: i32 = 0\nn = parse.Pair.{a: 1, b: 2}\nreturn n }\n")
+    imported("KD2015", "record plus", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nlet q = p + p\nreturn q.a }\n")
+    imported("KD2301", "match misses variant", "func f(m: parse.Mode) -> i32 { return match m { parse.Mode.Fast => 1, } }\nfunc main() -> i32 { return f(parse.Mode.Slow) }\n")
+    imported("KD2015", "return type", "func f() -> str { return parse.Raw(1) ?? 0 }\nfunc main() -> i32 { return f().len as i32 }\n")
+    imported("", "optional val", "func main() -> i32 { return parse.Maybe(1).val }\n")
+    imported("KD4201", "missing uses", "func main() -> i32 { return parse.Load(\"x\") }\n")
+    imported("KD2015", "result as value", "func main() -> i32 { let n: i32 = parse.Raw(1)\nreturn n }\n")
+    imported("", "narrow argument", "func main() -> i32 { let n: i64 = 5\nreturn parse.Raw(n) ?? 0 }\n")
+    imported("", "condition type", "func main() -> i32 { if parse.Pair.{a: 1, b: 2} { return 1 }\nreturn 0 }\n")
+    imported("KD2006", "method arguments", "func main() -> i32 { let p = parse.Pair.{a: 1, b: 2}\nreturn p.Diff(3) }\n")
+    imported("KD2015", "argument record", "struct Other { a: i32, b: i32 }\nfunc main() -> i32 { return parse.Sum(Other.{a: 1, b: 2}) }\n")
+}
+func untypedFailures() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD3210", "fail variant untyped", digit, "func f() -> !i32 { fail Parse.Empty }\nfunc main() -> i32 { return f() ?? 7 }\n")
+    one("KD3210", "fail variable untyped", digit, "func f(e: Parse) -> !i32 { fail e }\nfunc main() -> i32 { return f(Parse.NotDigit) ?? 7 }\n")
+    one("KD3210", "fail variant void", digit, "func f() -> !void { fail Parse.Empty }\nfunc main() -> i32 { return f().err }\n")
+    one("KD3210", "fail text", "", "func f() -> !i32 { fail \"no\" }\nfunc main() -> i32 { return f() ?? 7 }\n")
+}
+func spaces() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    space("", "mistakes corrected", "println(v.Add(toView.Direction(d)).x as i64)")
+    space("KD2015", "dir of other space", "println(v.Add(d).x as i64)")
+    space("KD2015", "distance", "println(v.Distance(w) as i64)")
+    space("KD2015", "wrong transform", "println(toView.Point(m).x as i64)")
+    space("KD2015", "compose", "println(space.Compose(toView, toWorld).Point(w).x as i64)")
+    space("KD2015", "sum of positions", "println(w.Add(w).x as i64)")
+    space("KD2015", "plus positions", "println((w + w).x as i64)")
+    space("KD2015", "mix srgb", "println(c.Mix(c, 0.5).r as i64)")
+    space("KD2015", "decode twice", "println(l.ToLinear().r as i64)")
+    space("KD2015", "store", "var at: space.Pos<space.World>\n    at = v\n    println(at.x as i64)")
+    space("KD2015", "pointer", "let q: &space.Pos<space.View> = &w\n    println(q.x as i64)")
+    space("KD2015", "not", "println(!w)")
+}
+func errorForms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD2415", "arm condition", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse.Empty => 1, Parse.NotDigit if true => 2, _ => 3, } }\n")
+    one("KD2415", "arm every error", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Result.Err(e) => 1, } }\n")
+    one("KD2415", "arm whole enum", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse => 1, } }\n")
+    one("KD2415", "block arm value", digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse.Empty => 1, Parse.NotDigit => { 2 } } }\n")
+    one("KD2415", "struct in set", digit, "struct S { n: i32 }\nfunc f() -> i32 ! S { return 1 }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "stored variant data", "", "enum Bad { Byte { offset: u32, byte: u8 }, End }\nfunc f() -> i32 ! Bad { let e = Bad.Byte.{offset: 7, byte: 1}; fail e }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "context", "", "enum Bad { Byte { offset: u32, byte: u8 }, End }\nfunc f() -> i32 ! Bad { fail Bad.End }\n@trace(t)\nfunc g(t: &mut ErrorTrace) -> i32 ! Bad { return f().context(\"x\")? }\nfunc main() -> i32 { var log: ErrorTrace; return g(&mut log) ?? 0 }\n")
+    one("KD1001", "default in variant", "", "enum Bad { Byte { offset: u32 = 3, byte: u8 }, End }\nfunc f() -> i32 ! Bad { fail Bad.End }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "fail variable with data", "", "enum Bad { Byte { offset: u32, byte: u8 }, End }\nfunc f(e: Bad) -> i32 ! Bad { fail e }\nfunc main() -> i32 { return 0 + (f(Bad.End) ?? 1) }\n")
+    one("KD2415", "alternatives with names", "", "enum Bad { A(u8), B(u8) }\nfunc f() -> i32 ! Bad { fail Bad.A(1) }\nfunc main() -> i32 { return match f() { Result.Ok(v) => v, Bad.A(x) | Bad.B(x) => x as i32, } }\n")
+    one("KD2415", "variant number large", "", "enum Bad { A = 70000, B }\nfunc f() -> i32 ! Bad { fail Bad.A }\nfunc main() -> i32 { return f() ?? 0 }\n")
+    one("KD2415", "same variant number", "", "enum Bad { A = 1, B = 1 }\nfunc f() -> i32 ! Bad { fail Bad.A }\nfunc main() -> i32 { return f() ?? 0 }\n")
+}
+// A supported form must pass the verifier as well as check, check --json,
+// the native build and execution with the expected exit status.
+func supported(status: i32, name: str, head: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    stores(status, name, head, body)
+    var problem = ""
+    if command("verify", "", path("one")) != 0 { problem = "verify refuses it" }
+    report(cat("verify ", name), problem, text(), "")
+    used = mark
+}
+
+func otherForms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD2415", "trait", "", "trait Named { func Name() -> i32; }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "impl", "", "struct S { n: i32 }\nimpl S { func Get(s: &S) -> i32 { return s.n } }\nfunc main() -> i32 { return 0 }\n")
+    supported(1, "type alias", "type Meters = f64;\n", "let m: Meters = 1.0\nreturn m as i32")
+    one("KD2415", "capability", "", "capability Read { read(dst: []mut u8) -> !usize }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "closure", "", "func main() -> i32 { let f = |x: i32| x + 1\nreturn f(1) }\n")
+    one("KD2415", "function value", "", "func add(a: i32) -> i32 { return a + 1 }\nfunc main() -> i32 { let f = add\nreturn f(1) }\n")
+    one("KD2415", "tuple type", "", "func pair() -> (i32, i32) { return (1, 2) }\nfunc main() -> i32 { let (a, b) = pair()\nreturn a + b }\n")
+    one("KD2415", "if value", "", "func main() -> i32 { let x = if os.argc() > 1 { 1 } else { 2 }\nreturn x }\n")
+    one("KD2415", "array untyped", "", "func main() -> i32 { let a = [1, 2, 3]\nreturn a[0] as i32 }\n")
+    one("KD2415", "match binding", "", "func main() -> i32 { return match os.argc() { n => n as i32, } }\n")
+    one("KD2415", "match guard", "", "func main() -> i32 { return match os.argc() { 1 if true => 1, _ => 2, } }\n")
+    one("KD2415", "match block arm", "", "func main() -> i32 { return match os.argc() { 1 => { 5 } _ => 2, } }\n")
+    one("KD2415", "match payload", "", "enum Shape { Dot, Circle(i32) }\nfunc main() -> i32 { let s = Shape.Circle(4)\nreturn match s { Shape.Dot => 0, Shape.Circle(r) => r, } }\n")
+    supported(1, "enum shorthand", "enum Mode { Fast, Slow }\n", "let m: Mode = .Slow\nreturn m as i32")
+    one("KD2415", "enum payload value", "", "enum Shape { Dot, Circle(i32) }\nfunc main() -> i32 { let s: Shape = Shape.Circle(4)\nreturn 0 }\n")
+    one("KD2415", "generic enum", "", "enum Opt<T> { None, Some(T) }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "binary literal", "", "func main() -> i32 { return 0b101 }\n")
+    one("KD2415", "money", "", "func main() -> i32 { let m: Money = $2.00\nreturn 0 }\n")
+    one("KD2415", "minutes", "", "func main() -> i32 { let d: Duration = 5m\nreturn 0 }\n")
+    one("KD2415", "decimal bytes", "", "func main() -> i32 { let d: Bytes = 5KB\nreturn 0 }\n")
+    one("KD2415", "isize", "", "func main() -> i32 { let d: isize = 5\nreturn d as i32 }\n")
+    one("KD2415", "u32be", "", "func main() -> i32 { let d: u32be = 5\nreturn d as i32 }\n")
+    supported(1, "dec large exponent", "", "let d: f64 = 1.0e30\nassert(math.f64_bits(d) == 0x46293e5939a08ceau64)\nreturn (d / 1.0e30) as i32")
+    one("KD2415", "vector", "", "func main() -> i32 { let v: vec4f = vec4f.splat(1.0)\nreturn 0 }\n")
+    one("KD2415", "panic", "", "func main() -> i32 { if os.argc() == 9 { panic(\"no\") }\nreturn 0 }\n")
+    one("KD2415", "assert message", "", "func main() -> i32 { assert(os.argc() > 0, \"no\")\nreturn 0 }\n")
+    supported(4, "min", "", "return min(1, 2) + min(7, 3)")
+    supported(2, "sqrt", "", "return sqrt(4.0) as i32")
+    one("KD2415", "math sin", "", "func main() -> i32 { return math.sin(0.0) as i32 }\n")
+    one("KD2415", "unwrap or", "", "func f() -> ?i32 { return some(1) }\nfunc main() -> i32 { return f().unwrap_or(2) }\n")
+    one("KD2415", "iterator", "", "func main() -> i32 { let a: [3]i32 = [1, 2, 3]\nlet s = a[..].iter().map(|x: i32| x + 1).sum()\nreturn s }\n")
+    one("KD2015", "struct equal", "", "struct P { a: i32 }\nfunc main() -> i32 { let p = P.{a: 1}\nif p == p { return 1 }\nreturn 0 }\n")
+    one("KD2415", "text plus", "", "func main() -> i32 { let s = \"a\" + \"b\"\nreturn s.len as i32 }\n")
+    one("KD2415", "text less", "", "func main() -> i32 { if \"a\" < \"b\" { return 1 }\nreturn 0 }\n")
+    one("KD2415", "float remainder", "", "func main() -> i32 { let x: f64 = 5.0\nreturn (x % 3.0) as i32 }\n")
+    one("KD2415", "format expression", "", "func main() -> i32 uses /io/stdout:wo { let a: i32 = 1\nprintln(\"{a + 1}\")\nreturn 0 }\n")
+    one("KD2006", "print too few", "", "func main() -> i32 uses /io/stdout:wo { println(\"{} {}\", 1)\nreturn 0 }\n")
+    one("KD2006", "print too many", "", "func main() -> i32 uses /io/stdout:wo { println(\"{}\", 1, 2)\nreturn 0 }\n")
+    one("KD2415", "const expression", "", "const N: usize = 4 * 2\nfunc main() -> i32 { return N as i32 }\n")
+    one("KD2415", "const shift", "", "const N: usize = 1 << 4\nfunc main() -> i32 { return N as i32 }\n")
+    one("KD2415", "const array", "", "const A: [2]i32 = [1, 2]\nfunc main() -> i32 { return A[0] }\n")
+    one("KD2415", "var array", "", "var a: [2]i32 = [1, 2]\nfunc main() -> i32 { return a[0] }\n")
+    one("KD2415", "var computed", "", "var a: i32 = 4 * 2\nfunc main() -> i32 { return a }\n")
+    one("KD2415", "var record", "", "struct P { a: i32 }\nvar p: P = P.{a: 1}\nfunc main() -> i32 { return p.a }\n")
+    one("KD2415", "field default call", "", "func f() -> i32 { return 1 }\nstruct P { a: i32 = 1 + 2 }\nfunc main() -> i32 { let p = P.{}\nreturn p.a }\n")
+    one("KD2415", "three type parameters", "", "struct T<A, B, C> { a: A, b: B, c: C }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "const generic", "", "struct Ring<T, const N: usize> { items: [N]T }\nfunc main() -> i32 { var r: Ring<i32, 4>\nreturn r.items.len as i32 }\n")
+    one("KD2415", "trait bound", "", "func same<T: Eq>(a: T) -> T { return a }\nfunc main() -> i32 { return same(1) }\n")
+    one("KD2415", "channel of records", "", "struct P { a: i32 }\nfunc main() -> i32 { let c = chan<P>(2)\nreturn 0 }\n")
+    one("KD2415", "channel computed size", "", "func main() -> i32 { let n: usize = 2\nlet c = chan<i32>(n)\nreturn 0 }\n")
+    one("KD2415", "channel too large", "", "func main() -> i32 { let c = chan<i32>(300)\nreturn 0 }\n")
+    one("KD2415", "alt receive", "", "func main() -> i32 { let c = chan<i32>(2)\nc <- 1\nalt { v := <-c => { return v } _ => {} }\nreturn 0 }\n")
+    one("KD2415", "par for", "", "func main() -> i32 { var a: [4]i32\npar for i in 0..4 { a[i] = 1 }\nreturn a[0] }\n")
+    one("KD2415", "nested par", "", "func f() {}\nfunc main() -> i32 { par { par { f(); f() }\nf() }\nreturn 0 }\n")
+    one("KD2415", "return in par", "", "func f() {}\nfunc main() -> i32 { par { { return 1 }\nf() }\nreturn 0 }\n")
+    one("KD2415", "arena computed", "", "func main() -> i32 { let n: usize = 64\narena a(n) { }\nreturn 0 }\n")
+    one("KD2415", "rfork", "", "func main() -> i32 { rfork(0) { }\nreturn 0 }\n")
+    one("KD2415", "import names", "", "import std.text.{ParseU64}\nfunc main() -> i32 { let n = ParseU64(\"5\")\nreturn 0 }\n")
+    one("KD4201", "spawn", "", "func main() -> i32 { let p = proc.run_shell(\"x\")\nreturn 0 }\n")
+    one("KD2415", "unknown builtin", "", "func main() -> i32 uses /fs:rw { let r = fs.chown(\"x\", 1)\nreturn 0 }\n")
+    one("KD2002", "unknown namespace", "", "func main() -> i32 { return foo.bar(1) }\n")
+    one("KD2415", "main arguments", "", "func main(a: i32) -> i32 { return a }\n")
+    one("KD2415", "main result type", "", "func main() -> i64 { return 5 }\n")
+    one("KD2415", "main text result", "", "func main() -> str { return \"x\" }\n")
+    one("KD2415", "many parameters", "", "func f(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32, j: i32, k: i32, l: i32, m: i32, n: i32, o: i32, p: i32, q: i32) -> i32 { return a }\nfunc main() -> i32 { return f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17) }\n")
+    one("KD2415", "threads budget", "", "@budget(threads = 100)\nfunc main() -> i32 { return 0 }\n")
+    // The source estimate passes: no locals in main. The values main keeps across calls make its frame larger than the budget.
+    one("KD8003", "stack frames", "", "func a(n: i32) -> i32 {\nvar t: i32 = 0\nfor i in 0..3 { t = t + n }\nreturn t\n}\n@budget(stack = 64B)\nfunc main() -> i32 { return a(a(1) * a(2)) + a(a(3)) + a(4) * (a(5) + a(6) * (a(7) + a(8) * (a(9) + a(10) * a(11)))) }\n")
+    one("KD2415", "extern", "", "extern func puts(s: str) -> i32;\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "extern c", "", "extern \"c\" func puts(s: str) -> i32 uses /unsafe/ffi:ctl;\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "address of literal", "", "func f(a: &i32) -> i32 { return *a }\nfunc main() -> i32 { return f(&5) }\n")
+    one("KD2415", "raw string", "", "func main() -> i32 { let s = \"\\u{41}\"\nreturn s.len as i32 }\n")
+    one("KD2415", "unknown escape", "", "func main() -> i32 { let s = \"\\q\"\nreturn s.len as i32 }\n")
+    one("KD2415", "let group", "", "func main() -> i32 { let (\n a = 1\n b = 2\n )\nreturn a + b }\n")
+    one("KD2415", "offsetof", "", "struct P { a: i32, b: i32 }\nfunc main() -> i32 { return @offsetof(P, b) as i32 }\n")
+    one("KD2415", "dollar bytes intrinsic", "", "func main() -> i32 { let b = @bytes(\"ab\")\nreturn b.len as i32 }\n")
+    one("KD2415", "embed", "", "func main() -> i32 { let b = @embed_str(\"main.kd\")\nreturn b.len as i32 }\n")
+    one("KD2415", "str parse", "", "func main() -> i32 { let v = str.parse_i64(\"42\")\nreturn 0 }\n")
+    supported(1, "trim", "", "assert(\" a \".trim() == \"a\")\nreturn \" a \".trim().len as i32")
+    one("KD2415", "bench", "", "bench \"b\" { let _ = 1 }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "suite", "", "unit \"b\" { expect 1 == 1; }\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "slice literal", "", "func f(a: []i32) -> i32 { return a[0] }\nfunc main() -> i32 { return f([1, 2]) }\n")
+    one("KD2902", "recursive constant", "", "const A: i32 = A\nfunc main() -> i32 { return A }\n")
+    supported(2, "forward constant", "const A: i32 = B\nconst B: i32 = 2\n", "return A")
+    one("KD2001", "shadow pkg name", "", "var main: i32\nfunc main() -> i32 { return 0 }\n")
+    one("KD2415", "question on optional", "", "func f() -> ?i32 { return some(1) }\nfunc g() -> !i32 { return f()? }\nfunc main() -> i32 { return g() ?? 1 }\n")
+    one("KD1001", "syntax", "", "func main( -> i32 { return 0 }\n")
+    one("KD1001", "unclosed", "", "func main() -> i32 { return 0\n")
+    one("KD1001", "unclosed text", "", "func main() -> i32 { let s = \"abc\nreturn 0 }\n")
+}
+
+// Mistakes that the checker library does not look for.
+func mistakes() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names = """
+        struct P { n: i32 }
+        func (p: P) add(n: i32) -> i32 { return p.n + n }
+        func nop() {}
+        func raw() -> !i32 { return 1 }
+
+        """
+    one("KD2002", "undefined variable", names, "func main() -> i32 { return missing }\n")
+    one("KD2002", "undefined variable in an argument", names, "func main() -> i32 { let p = P.{n: 1}\nreturn p.add(missing) }\n")
+    one("KD2002", "undefined constant as a length", "", "var a: [N]i32\nfunc main() -> i32 { return a[0] }\n")
+    one("KD2002", "undefined initializer", "", "const A: i32 = missing\nfunc main() -> i32 { return A }\n")
+    one("KD2002", "undefined method", names, "func main() -> i32 { let p = P.{n: 1}\nreturn p.sub(1) }\n")
+    one("KD2006", "arguments of a method", names, "func main() -> i32 { let p = P.{n: 1}\nreturn p.add(1, 2) }\n")
+    one("KD2015", "value of a function without a result", names, "func main() -> i32 { let x = nop()\nreturn 0 }\n")
+    one("KD2015", "record for a number", names, "func main() -> i32 { let p = P.{n: 1}\nlet n: i32 = p\nreturn n }\n")
+    one("KD2015", "index of a number", "", "func main() -> i32 { let n = 5\nreturn n[0] }\n")
+    one("KD2015", "* of a number", "", "func main() -> i32 { let n = 5\nreturn *n }\n")
+    one("KD2015", "loop over a number", "", "func main() -> i32 { let n = 5\nfor x in n { }\nreturn 0 }\n")
+    one("KD2015", "cast of a text", "", "func main() -> i32 { return \"a\" as i32 }\n")
+    one("KD2015", "?? on a number", "", "func main() -> i32 { let n = 1\nreturn (n ?? 2) as i32 }\n")
+    one("KD2015", "? on a number", "", "func main() -> !i32 { return 1? }\n")
+    one("KD2016", "return without a value", "", "func main() -> i32 { return }\n")
+    one("KD2503", "none without a type", "", "func main() -> i32 { let x = none\nreturn 0 }\n")
+    one("KD2503", "type parameter that nothing binds", "", "func z<T>() -> i32 { return 1 }\nfunc main() -> i32 { return z() }\n")
+    one("KD3202", "? in a function without a result", names, "func main() -> i32 { return raw()? }\n")
+    one("KD3210", "fail in a function without a result", "", "func main() -> i32 { fail 1 }\n")
+    one("KD1001", "break outside a loop", "", "func main() -> i32 { break\nreturn 0 }\n")
+    one("KD1001", "format field without an end", "", "func main() uses /io/stdout:wo { let n = 1\nprintln(\"{n\") }\n")
+}
+
+// A reference parameter takes a reference to the same type. `&mut T` can
+// stand for `&T`, and not the other way.
+func references() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let set = "func set(p: &mut usize, n: usize) { *p = n }\n"
+    let read = "func read(p: &usize) -> usize { return *p }\n"
+    one("KD2015", "number for a &mut parameter", set, "func main() -> i32 { var i: usize = 1\nset(i, 7)\nreturn i as i32 }\n")
+    one("KD2015", "number for a & parameter", read, "func main() -> i32 { var i: usize = 5\nreturn read(i) as i32 }\n")
+    one("KD2015", "reference to another type", read, "func main() -> i32 { var b: u8 = 5\nreturn read(&b) as i32 }\n")
+    one("KD2015", "& for a &mut parameter", set, "func main() -> i32 { var i: usize = 1\nset(&i, 7)\nreturn i as i32 }\n")
+    one("KD2015", "& parameter passed on as &mut", set, "func relay(p: &usize) { set(p, 3) }\nfunc main() -> i32 { var i: usize = 1\nrelay(&i)\nreturn i as i32 }\n")
+    one("", "&mut for a & parameter", read, "func main() -> i32 { var i: usize = 5\nreturn read(&mut i) as i32 }\n")
+    one("", "&mut parameter passed on", set, "func relay(p: &mut usize) { set(p, 3) }\nfunc main() -> i32 { var i: usize = 1\nrelay(&mut i)\nreturn i as i32 }\n")
+    one("", "method that changes its receiver", "", "struct Box { n: usize }\nfunc (b: &mut Box) Grow() { b.n = b.n + 1 }\nfunc main() -> i32 { var b = Box.{ n: 4 }\nb.Grow()\nreturn b.n as i32 }\n")
+    one("", "arena that hands out memory", "", "func main() -> i32 { arena scratch(4KiB) { let m = scratch.alloc_zeroed(8)\nreturn m.len as i32 }\nreturn 0 }\n")
+}
+
+// Stores through `&T` and `&mut T`.
+func throughReferences() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let arr = "struct Arr { a: [4]u8, n: usize }\n"
+    let box = "struct Box { n: usize }\n"
+    refused("KD3005", "*p = v through &T", "cannot assign through immutable &u64", "func f(p: &usize) { *p = 7 }\n", "var i: usize = 1\nf(&i)\nreturn i as i32")
+    refused("KD3005", "(*p) = v through &T", "cannot assign through immutable &u64", "func f(p: &usize) { (*p) = 7 }\n", "var i: usize = 1\nf(&i)\nreturn i as i32")
+    refused("KD3005", "*p += v through &T", "cannot assign through immutable &u64", "func f(p: &usize) { *p += 7 }\n", "var i: usize = 1\nf(&i)\nreturn i as i32")
+    refused("KD3005", "*p = v through *T", "cannot assign through immutable &u64", "func f(p: *usize) { *p = 7 }\n", "var i: usize = 1\nf(&i)\nreturn i as i32")
+    refused("KD3005", "*r = v, let r = &x", "cannot assign through immutable &u64", "", "var i: usize = 1\nlet r = &i\n*r = 7\nreturn i as i32")
+    refused("KD3005", "p.f = v through &T", "cannot assign through immutable &Box", cat(box, "func f(b: &Box) { b.n = 7 }\n"), "var x = Box.{ n: 1 }\nf(&x)\nreturn x.n as i32")
+    refused("KD3005", "p.f += v through &T", "cannot assign through immutable &Box", cat(box, "func f(b: &Box) { b.n += 7 }\n"), "var x = Box.{ n: 1 }\nf(&x)\nreturn x.n as i32")
+    refused("KD3005", "p.a[i] = v through &T", "cannot assign through immutable &Arr", cat(arr, "func f(b: &Arr) { b.a[1] = 7 }\n"), "var x: Arr\nf(&x)\nreturn x.a[1] as i32")
+    refused("KD3005", "p.a[i] += v through &T", "cannot assign through immutable &Arr", cat(arr, "func f(b: &Arr) { b.a[1] += 7 }\n"), "var x: Arr\nf(&x)\nreturn x.a[1] as i32")
+    refused("KD3005", "(*p).f = v through &T", "cannot assign through immutable &Box", cat(box, "func f(b: &Box) { (*b).n = 7 }\n"), "var x = Box.{ n: 1 }\nf(&x)\nreturn x.n as i32")
+    refused("KD3005", "store in a & receiver", "cannot assign through immutable &Box", cat(box, "func (b: &Box) Put(n: usize) { b.n = n }\n"), "var x = Box.{ n: 1 }\nx.Put(7)\nreturn x.n as i32")
+    refused("KD3005", "(*p)[i] = v, p: &[4]u8", "cannot assign through immutable &[4]u8", "func f(p: &[4]u8) { (*p)[1] = 7 }\n", "var x: [4]u8\nf(&x)\nreturn x[1] as i32")
+    refused("KD3005", "nested field p.q.f through &T", "cannot assign through immutable &Two", cat(box, "struct Two { b: Box }\nfunc f(t: &Two) { t.b.n = 7 }\n"), "var x: Two\nf(&x)\nreturn x.b.n as i32")
+    stores(7, "t.p.n = v, t: &Hold, p: &mut Box", cat(box, "struct Hold { p: &mut Box }\nfunc f(t: &Hold) { t.p.n = 7 }\n"), "var x = Box.{ n: 1 }\nlet h = Hold.{ p: &mut x }\nf(&h)\nreturn x.n as i32")
+    stores(7, "*p = v through &mut T", "func f(p: &mut usize) { *p = 7 }\n", "var i: usize = 1\nf(&mut i)\nreturn i as i32")
+    stores(8, "*p += v through &mut T", "func f(p: &mut usize) { *p += 7 }\n", "var i: usize = 1\nf(&mut i)\nreturn i as i32")
+    stores(7, "p.f = v through &mut T", cat(box, "func f(b: &mut Box) { b.n = 7 }\n"), "var x = Box.{ n: 1 }\nf(&mut x)\nreturn x.n as i32")
+    stores(7, "p.a[i] = v through &mut T", cat(arr, "func f(b: &mut Arr) { b.a[1] = 7 }\n"), "var x: Arr\nf(&mut x)\nreturn x.a[1] as i32")
+    stores(7, "*r = v, let r = &mut x", "", "var i: usize = 1\nlet r = &mut i\n*r = 7\nreturn i as i32")
+    refused("KD3005", "*b = record through &Box", "cannot assign through immutable &Box", cat(box, "func f(b: &Box) { *b = Box.{ n: 7 } }\n"), "var x = Box.{ n: 1 }\nf(&x)\nreturn x.n as i32")
+    refused("KD3005", "b.n = v, mut b: &Box", "cannot assign through immutable &Box", cat(box, "func f(mut b: &Box) { b.n = 7 }\n"), "var x = Box.{ n: 1 }\nf(&x)\nreturn x.n as i32")
+}
+
+// Stores to the elements of a slice.
+func elements() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    refused("KD3005", "xs[i] = v, xs: []u8", "cannot mutate through immutable []u8", "func f(xs: []u8) { xs[0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs[i] += v, xs: []u8", "cannot mutate through immutable []u8", "func f(xs: []u8) { xs[0] += 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs[i] = v, xs: []usize", "cannot mutate through immutable []u64", "func f(xs: []usize) { xs[0] = 7 }\n", "var a: [4]usize\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs[i] += v, xs: []usize", "cannot mutate through immutable []u64", "func f(xs: []usize) { xs[0] += 7 }\n", "var a: [4]usize\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs[i].f = v, xs: []Box", "cannot mutate through immutable []Box", "struct Box { n: usize }\nfunc f(xs: []Box) { xs[0].n = 7 }\n", "var a: [4]Box\nf(a)\nreturn a[0].n as i32")
+    refused("KD3005", "v.data[i] = x, field []u8", "cannot mutate through immutable []u8", "struct Vw { data: []u8, n: usize }\nfunc f(v: Vw) { v.data[0] = 7 }\n", "var a: [4]u8\nf(Vw.{ data: a[0..4], n: 1 })\nreturn a[0] as i32")
+    refused("KD3005", "p.data[i] = x, p: &mut Vw, field []u8", "cannot mutate through immutable []u8", "struct Vw { data: []u8, n: usize }\nfunc f(v: &mut Vw) { v.data[0] = 7 }\n", "var a: [4]u8\nvar w = Vw.{ data: a[0..4], n: 1 }\nf(&mut w)\nreturn a[0] as i32")
+    stores(7, "p.data[i] = x, p: &Vw, field []mut u8", "struct Vw { data: []mut u8, n: usize }\nfunc f(v: &Vw) { v.data[0] = 7 }\n", "var a: [4]u8\nvar w = Vw.{ data: a[0..4], n: 1 }\nf(&w)\nreturn a[0] as i32")
+    stores(7, "element of let s = a[0..4], a is a var", "", "var a: [4]u8\nlet s = a[0..4]\ns[0] = 7\nreturn a[0] as i32")
+    refused("KD3005", "let s: []u8 = a, s[0] = v", "cannot mutate through immutable []u8", "", "var a: [4]u8\nlet s: []u8 = a\ns[0] = 7\nreturn a[0] as i32")
+    stores(7, "let s: []mut u8 = a, s[0] = v", "", "var a: [4]u8\nlet s: []mut u8 = a\ns[0] = 7\nreturn a[0] as i32")
+    refused("KD3005", "var s = xs, xs: []u8, s[0] = v", "cannot mutate through immutable []u8", "func f(xs: []u8) { var s = xs\ns[0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs[0..2][0] = v, xs: []u8", "cannot mutate through immutable []u8", "func f(xs: []u8) { xs[0..2][0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    stores(9, "xs[i] = v, xs: []mut u8", "func fill(xs: []mut u8) { xs[0] = 9 }\n", "var a: [4]u8\nfill(a)\nreturn a[0] as i32")
+    stores(9, "xs[i] = v, xs: []mut usize", "func filln(xs: []mut usize) { xs[0] = 9 }\n", "var a: [4]usize\nfilln(a)\nreturn a[0] as i32")
+    stores(7, "xs[0..2][0] = v, xs: []mut u8", "func f(xs: []mut u8) { xs[0..2][0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "mut xs: []u8, xs[0] = v", "cannot mutate through immutable []u8", "func f(mut xs: []u8) { xs[0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "s[0] = v, s: str", "cannot mutate through immutable str", "func f(s: str) { s[0] = 7 }\n", "f(\"abc\")\nreturn 7")
+    refused("KD3005", "b\"..\"[0] = v", "cannot mutate through immutable []u8", "", "let s = b\"abc\"\ns[0] = 7\nreturn s[0] as i32")
+    refused("KD3005", "str.as_bytes(s)[0] = v", "cannot mutate through immutable []u8", "func f(s: str) { let b = str.as_bytes(s)\nb[0] = 7 }\n", "f(\"abc\")\nreturn 7")
+    refused("KD3005", "&mut xs[0], xs: []u8", "cannot take &mut of immutable []u8", "func set(p: &mut u8) { *p = 7 }\nfunc f(xs: []u8) { set(&mut xs[0]) }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs[0][1] = v, xs: [][2]u8", "cannot mutate through immutable [][2]u8", "func f(xs: [][2]u8) { xs[0][1] = 7 }\n", "var a: [2][2]u8\nf(a)\nreturn a[0][1] as i32")
+}
+
+// A `[]T`, a text or an array where `[]mut T` is wanted.
+func lentSlices() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let fill = "func fill(xs: []mut u8) { xs[0] = 9 }\n"
+    let arr = "struct Arr { a: [4]u8, n: usize }\n"
+    refused("KD2015", "[]u8 param passed as []mut u8", "type mismatch: expected []mut u8, found []u8", cat(fill, "func f(xs: []u8) { fill(xs) }\n"), "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD2015", "[]usize param passed as []mut usize", "type mismatch: expected []mut u64, found []u64", "func filln(xs: []mut usize) { xs[0] = 9 }\nfunc f(xs: []usize) { filln(xs) }\n", "var a: [4]usize\nf(a)\nreturn a[0] as i32")
+    refused("KD2015", "slice of []u8 passed as []mut u8", "type mismatch: expected []mut u8, found []u8", cat(fill, "func f(xs: []u8) { fill(xs[0..2]) }\n"), "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "let array passed as []mut u8", "cannot take []mut u8 of immutable binding \"a\"", fill, "let a: [4]u8 = [1, 2, 3, 4]\nfill(a)\nreturn a[0] as i32")
+    refused("KD2015", "slice of let array passed as []mut u8", "type mismatch: expected []mut u8, found []u8", fill, "let a: [4]u8 = [1, 2, 3, 4]\nfill(a[0..2])\nreturn a[0] as i32")
+    refused("KD3005", "array param passed as []mut u8", "cannot take []mut u8 of immutable binding \"a\"", cat(fill, "func f(a: [4]u8) -> u8 { fill(a)\nreturn a[0] }\n"), "var a: [4]u8\nreturn f(a) as i32")
+    refused("KD2015", "slice of array param passed as []mut u8", "type mismatch: expected []mut u8, found []u8", cat(fill, "func f(a: [4]u8) -> u8 { fill(a[0..4])\nreturn a[0] }\n"), "var a: [4]u8\nreturn f(a) as i32")
+    refused("KD2015", "str passed as []mut u8", "type mismatch: expected []mut u8, found str", fill, "let s = \"abc\"\nif s.len == 9 { fill(s) }\nreturn 0")
+    refused("KD2015", "str.as_bytes passed as []mut u8", "type mismatch: expected []mut u8, found []u8", fill, "let s = \"abc\"\nif s.len == 9 { fill(str.as_bytes(s)) }\nreturn 0")
+    refused("KD3005", "array of &T passed as []mut u8", "cannot take []mut u8 of immutable &Arr", cat(arr, cat(fill, "func f(b: &Arr) { fill(b.a) }\n")), "var x: Arr\nf(&x)\nreturn x.a[0] as i32")
+    refused("KD2015", "slice of array of &T as []mut u8", "type mismatch: expected []mut u8, found []u8", cat(arr, cat(fill, "func f(b: &Arr) { fill(b.a[0..4]) }\n")), "var x: Arr\nf(&x)\nreturn x.a[0] as i32")
+    refused("KD2015", "field []u8 passed as []mut u8", "type mismatch: expected []mut u8, found []u8", "struct Vw { data: []u8, n: usize }\nfunc fill(xs: []mut u8) { xs[0] = 9 }\nfunc f(v: Vw) { fill(v.data) }\n", "var a: [4]u8\nf(Vw.{ data: a[0..4], n: 1 })\nreturn a[0] as i32")
+    refused("KD2015", "return []u8 as []mut u8", "type mismatch: expected []mut u8, found []u8", cat(fill, "func f(xs: []u8) -> []mut u8 { return xs }\n"), "var a: [4]u8\nfill(f(a))\nreturn a[0] as i32")
+    refused("KD2015", "let s: []mut u8 = xs, xs: []u8", "type mismatch: expected []mut u8, found []u8", "func f(xs: []u8) { let s: []mut u8 = xs\ns[0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD2015", "record field []mut u8 given a []u8", "type mismatch: expected []mut u8, found []u8", "struct Vw { data: []mut u8, n: usize }\nfunc f(xs: []u8) { let v = Vw.{ data: xs, n: 1 }\nv.data[0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    refused("KD3005", "xs as []mut u8", "cannot cast []u8 to []mut u8", "func f(xs: []u8) { let s = xs as []mut u8\ns[0] = 7 }\n", "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    stores(0, "[]mut u8 for []u8", "func first(xs: []u8) -> u8 { return xs[0] }\nfunc f(xs: []mut u8) -> u8 { return first(xs) }\n", "var a: [4]u8\nreturn f(a) as i32")
+    stores(9, "var array for []mut u8", fill, "var a: [4]u8\nfill(a)\nfill(a[1..3])\nreturn a[0] as i32")
+    stores(9, "[]mut u8 passed on", cat(fill, "func f(xs: []mut u8) { fill(xs)\nfill(xs[0..2]) }\n"), "var a: [4]u8\nf(a)\nreturn a[0] as i32")
+    stores(9, "array field of &mut T as []mut u8", cat(arr, cat(fill, "func f(b: &mut Arr) { fill(b.a) }\n")), "var x: Arr\nf(&mut x)\nreturn x.a[0] as i32")
+    stores(9, "package variable for []mut u8", cat(fill, "var pool: [4]u8\n"), "fill(pool)\nfill(pool[1..3])\nreturn pool[0] as i32")
+    stores(0, "&mut s for &mut []u8, both []u8", "func f(p: &mut []u8) { }\n", "var a: [4]u8\nvar s: []u8 = a\nf(&mut s)\nreturn 0")
+    refused("KD3005", "slice of let array, let s = a[0..2]; s[0] = v", "cannot mutate through immutable []u8", "", "let a: [4]u8 = [1, 2, 3, 4]\nlet s = a[0..2]\ns[0] = 7\nreturn a[0] as i32")
+    stores(9, "mut array param as []mut u8", cat(fill, "func f(mut a: [4]u8) -> u8 { fill(a)\nreturn a[0] }\n"), "var a: [4]u8\nreturn f(a) as i32")
+}
+
+// `&mut x`.
+func mutableReferences() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let set = "func set(p: &mut usize, n: usize) { *p = n }\n"
+    refused("KD3005", "&mut x, let x", "cannot take &mut of immutable binding \"i\"", set, "let i: usize = 1\nset(&mut i, 7)\nreturn i as i32")
+    refused("KD3005", "&mut p, parameter p", "cannot take &mut of immutable binding \"n\"", cat(set, "func f(n: usize) -> usize { set(&mut n, 7)\nreturn n }\n"), "return f(1) as i32")
+    stores(7, "&mut p, mut parameter p", cat(set, "func f(mut n: usize) -> usize { set(&mut n, 7)\nreturn n }\n"), "return f(1) as i32")
+    refused("KD3005", "&mut b.n, let b", "cannot take &mut of immutable binding \"b\"", cat(set, "struct Box { n: usize }\n"), "let b = Box.{ n: 1 }\nset(&mut b.n, 7)\nreturn b.n as i32")
+    refused("KD3005", "&mut b.n, b: &Box", "cannot take &mut of immutable &Box", cat(set, "struct Box { n: usize }\nfunc f(b: &Box) { set(&mut b.n, 7) }\n"), "var b = Box.{ n: 1 }\nf(&b)\nreturn b.n as i32")
+    refused("KD3005", "&mut a[0], let a", "cannot take &mut of immutable binding \"a\"", set, "let a: [2]usize = [1, 2]\nset(&mut a[0], 7)\nreturn a[0] as i32")
+    refused("KD3005", "&mut v in a loop", "cannot take &mut of immutable binding \"v\"", set, "var a: [2]usize = [1, 2]\nvar t: usize = 0\nfor v in a { set(&mut v, 7)\nt = t + v }\nreturn t as i32")
+    stores(7, "&mut x, var x", set, "var i: usize = 1\nset(&mut i, 7)\nreturn i as i32")
+    stores(7, "&mut b.n, var b", cat(set, "struct Box { n: usize }\n"), "var b = Box.{ n: 1 }\nset(&mut b.n, 7)\nreturn b.n as i32")
+    stores(7, "&mut b.n, b: &mut Box", cat(set, "struct Box { n: usize }\nfunc f(b: &mut Box) { set(&mut b.n, 7) }\n"), "var b = Box.{ n: 1 }\nf(&mut b)\nreturn b.n as i32")
+    stores(7, "&mut package variable", cat(set, "var g: usize = 1\n"), "set(&mut g, 7)\nreturn g as i32")
+    refused("KD3005", "let r = &mut x, let x", "cannot take &mut of immutable binding \"i\"", "", "let i: usize = 1\nlet r = &mut i\n*r = 7\nreturn i as i32")
+    refused("KD3005", "&mut *p, p: &usize", "cannot take &mut of immutable &u64", cat(set, "func f(p: &usize) { set(&mut *p, 7) }\n"), "var i: usize = 1\nf(&i)\nreturn i as i32")
+    stores(7, "&mut *p, p: &mut usize", cat(set, "func f(p: &mut usize) { set(&mut *p, 7) }\n"), "var i: usize = 1\nf(&mut i)\nreturn i as i32")
+    stores(7, "&mut xs[0], xs: []mut usize", cat(set, "func f(xs: []mut usize) { set(&mut xs[0], 7) }\n"), "var a: [2]usize\nf(a)\nreturn a[0] as i32")
+}
+
+// Assignments to a name, and to a field or an element of it.
+func bindings() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let box = "struct Box { n: usize }\n"
+    refused("KD3005", "x = v, let x", "cannot assign to immutable binding \"i\"", "", "let i: usize = 1\ni = 7\nreturn i as i32")
+    refused("KD3005", "x += v, let x", "cannot assign to immutable binding \"i\"", "", "let i: usize = 1\ni += 7\nreturn i as i32")
+    refused("KD3005", "(x) = v, let x", "cannot assign to immutable binding \"i\"", "", "let i: usize = 1\n(i) = 7\nreturn i as i32")
+    refused("KD3005", "p = v, parameter p", "cannot assign to immutable binding \"n\"", "func f(n: usize) -> usize { n = 7\nreturn n }\n", "return f(1) as i32")
+    refused("KD3005", "p += v, parameter p", "cannot assign to immutable binding \"n\"", "func f(n: usize) -> usize { n += 7\nreturn n }\n", "return f(1) as i32")
+    stores(7, "p = v, mut parameter p", "func f(mut n: usize) -> usize { n = 7\nreturn n }\n", "return f(1) as i32")
+    stores(7, "p = q, p: &mut T", "func f(p: &mut usize, q: &mut usize) { p = q\n*p = 7 }\n", "var i: usize = 1\nvar j: usize = 2\nf(&mut i, &mut j)\nreturn j as i32")
+    refused("KD3005", "xs = ys, xs: []u8", "cannot assign to immutable binding \"xs\"", "func f(xs: []u8) -> u8 { xs = xs[1..2]\nreturn xs[0] }\n", "var a: [4]u8\nreturn f(a) as i32")
+    stores(0, "xs = ys, xs: []mut u8", "func f(xs: []mut u8) -> u8 { xs = xs[1..2]\nreturn xs[0] }\n", "var a: [4]u8\nreturn f(a) as i32")
+    refused("KD3005", "loop variable i = v (range)", "cannot assign to immutable binding \"i\"", "", "var t: usize = 0\nfor i in 0..3 { i = i + 1\nt = t + i }\nreturn t as i32")
+    refused("KD3005", "loop variable v = x (element)", "cannot assign to immutable binding \"v\"", "", "var a: [2]usize = [1, 2]\nvar t: usize = 0\nfor v in a { v = v + 1\nt = t + v }\nreturn t as i32")
+    refused("KD3005", "loop index i = x (index, element)", "cannot assign to immutable binding \"i\"", "", "var a: [2]usize = [1, 2]\nvar t: usize = 0\nfor i, v in a { i = 0\nt = t + v + i }\nreturn t as i32")
+    refused("KD3005", "b.n = v, let b", "cannot assign to immutable binding \"b\"", box, "let b = Box.{ n: 1 }\nb.n = 7\nreturn b.n as i32")
+    refused("KD3005", "a[0] = v, let a: [4]u8", "cannot assign to immutable binding \"a\"", "", "let a: [4]u8 = [1, 2, 3, 4]\na[0] = 7\nreturn a[0] as i32")
+    refused("KD3005", "a[0] = v, let a: [2]usize", "cannot assign to immutable binding \"a\"", "", "let a: [2]usize = [1, 2]\na[0] = 7\nreturn a[0] as i32")
+    refused("KD3005", "b.n = v, record parameter b", "cannot assign to immutable binding \"b\"", cat(box, "func f(b: Box) -> usize { b.n = 7\nreturn b.n }\n"), "return f(Box.{ n: 1 }) as i32")
+    refused("KD3005", "a[0] = v, array parameter a", "cannot assign to immutable binding \"a\"", "func f(a: [4]u8) -> u8 { a[0] = 7\nreturn a[0] }\n", "var a: [4]u8\nreturn f(a) as i32")
+    stores(7, "b.n = v, mut record parameter b", cat(box, "func f(mut b: Box) -> usize { b.n = 7\nreturn b.n }\n"), "return f(Box.{ n: 1 }) as i32")
+    refused("KD3005", "b.a[0] = v, let b", "cannot assign to immutable binding \"b\"", "struct Arr { a: [4]u8, n: usize }\n", "let b = Arr.{ n: 1 }\nb.a[0] = 7\nreturn b.a[0] as i32")
+    stores(8, "var x", "", "var i: usize = 1\ni = 7\ni += 1\nreturn i as i32")
+    stores(14, "var b, var a", "struct Arr { a: [4]u8, n: usize }\n", "var b = Arr.{ n: 1 }\nb.a[0] = 7\nb.n += 1\nvar a: [2]usize = [1, 2]\na[0] = 7\nreturn b.a[0] as i32 + a[0] as i32")
+    stores(8, "package variable", cat(box, "var g: usize = 1\nvar h: Box\nvar a: [4]u8\n"), "g = 7\nh.n = 1\na[1] = 2\ng += 1\nreturn g as i32")
+    stores(1, "inner var hides an outer let", "", "let i: usize = 1\nif i == 1 { var i: usize = 2\ni = 3 }\nreturn i as i32")
+    refused("KD3005", "inner let hides an outer var", "cannot assign to immutable binding \"i\"", "", "var i: usize = 1\nif i == 1 { let i: usize = 2\ni = 3 }\nreturn i as i32")
+    stores(0, "let that is only read", "", "let i: usize = 0\nreturn i as i32")
+    refused("KD3005", "let x: T then x = v", "cannot assign to immutable binding \"i\"", "", "let i: usize\ni = 7\nreturn i as i32")
+    refused("KD3005", "receiver b = v by value", "cannot assign to immutable binding \"b\"", cat(box, "func (b: Box) Put() -> usize { b.n = 7\nreturn b.n }\n"), "let x = Box.{ n: 1 }\nreturn x.Put() as i32")
+    refused("KD3005", "let r optional r.val = v", "cannot assign to immutable binding \"r\"", "func g() -> ?usize { return some(1) }\n", "let r = g()\nif r.has_val { r.val = 7\nreturn r.val as i32 }\nreturn 0")
+    refused("KD3005", "v = 7, v from a match pattern", "cannot assign to immutable binding \"v\"", "enum E { Bad }\nfunc g(n: usize) -> usize ! E { if n > 3 { fail E.Bad }\nreturn n }\n", "match g(2) { Result.Ok(v) => { v = 7; return v as i32 }, E.Bad => { return 1 }, }\nreturn 0")
+}
+
+// Methods with a `&mut` receiver, and atomics.
+func receivers() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let box = "struct Box { n: usize }\n"
+    let grow = "struct Box { n: usize }\nfunc (b: &mut Box) Grow() { b.n = b.n + 1 }\n"
+    refused("KD2015", "let b, b.Grow()", "cannot call &mut method Box.Grow on immutable binding \"b\"", grow, "let b = Box.{ n: 1 }\nb.Grow()\nreturn b.n as i32")
+    refused("KD2015", "b: &Box, b.Grow()", "cannot call &mut method Box.Grow on immutable reference &Box", cat(grow, "func f(b: &Box) { b.Grow() }\n"), "var b = Box.{ n: 1 }\nf(&b)\nreturn b.n as i32")
+    refused("KD2015", "record parameter b.Grow()", "cannot call &mut method Box.Grow on immutable binding \"b\"", cat(grow, "func f(b: Box) -> usize { b.Grow()\nreturn b.n }\n"), "return f(Box.{ n: 1 }) as i32")
+    refused("KD2015", "loop element v.Grow()", "cannot call &mut method Box.Grow on immutable binding \"v\"", grow, "var a: [2]Box\nvar t: usize = 0\nfor v in a { v.Grow()\nt = t + v.n }\nreturn t as i32")
+    stores(2, "var b, b.Grow()", grow, "var b = Box.{ n: 1 }\nb.Grow()\nreturn b.n as i32")
+    stores(2, "b: &mut Box, b.Grow()", cat(grow, "func f(b: &mut Box) { b.Grow() }\n"), "var b = Box.{ n: 1 }\nf(&mut b)\nreturn b.n as i32")
+    stores(1, "package variable .Grow()", cat(grow, "var g: Box\n"), "g.Grow()\nreturn g.n as i32")
+    refused("KD2015", "element of []Box xs[0].Grow()", "cannot call &mut method Box.Grow on immutable reference []Box", cat(grow, "func f(xs: []Box) { xs[0].Grow() }\n"), "var a: [2]Box\nf(a)\nreturn a[0].n as i32")
+    stores(2, "let r = &mut b, r.Grow()", grow, "var b = Box.{ n: 1 }\nlet r = &mut b\nr.Grow()\nreturn b.n as i32")
+    refused("KD2015", "let r = &b, r.Grow()", "cannot call &mut method Box.Grow on immutable reference &Box", grow, "var b = Box.{ n: 1 }\nlet r = &b\nr.Grow()\nreturn b.n as i32")
+    refused("KD2015", "field of let: t.b.Grow()", "cannot call &mut method Box.Grow on immutable binding \"t\"", cat(grow, "struct Two { b: Box }\n"), "let t: Two = Two.{ b: Box.{ n: 1 } }\nt.b.Grow()\nreturn t.b.n as i32")
+    stores(1, "method with a & receiver on a let", cat(box, "func (b: &Box) Get() -> usize { return b.n }\n"), "let b = Box.{ n: 1 }\nreturn b.Get() as i32")
+    refused("KD2015", "atomic.store through &i64", "type mismatch: expected &mut i64, found &i64", "func f(p: &i64) { atomic.store_i64(p, 7) }\n", "var i: i64 = 1\nf(&i)\nreturn i as i32")
+    refused("KD2015", "atomic.add &i of a let", "type mismatch: expected &mut i64, found &i64", "", "let i: i64 = 1\natomic.add_i64(&i, 7)\nreturn i as i32")
+    refused("KD3005", "atomic.add &mut i of a let", "cannot take &mut of immutable binding \"i\"", "", "let i: i64 = 1\natomic.add_i64(&mut i, 7)\nreturn i as i32")
+    stores(8, "atomic.add &mut i of a var", "", "var i: i64 = 1\natomic.add_i64(&mut i, 7)\nreturn i as i32")
+    stores(1, "atomic.load & of a let", "", "let i: i64 = 1\nreturn atomic.load_i64(&i) as i32")
+}
+
+// Type parameters.
+func typeParameters() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let cell = "struct Cell<T> { v: T }\nfunc (c: &mut Cell<T>) Set(v: T) { c.v = v }\nfunc (c: &Cell<T>) Get() -> T { return c.v }\n"
+    let generic = "func Fill<T>(xs: []mut T, v: T) { xs[0] = v }\nfunc Put<T>(p: &mut T, v: T) { *p = v }\nfunc First<T>(xs: []T) -> T { return xs[0] }\n"
+    stores(7, "generic method on var", cell, "var c: Cell<usize> = Cell.{ v: 1 }\nc.Set(7)\nreturn c.Get() as i32")
+    refused("KD2015", "generic method on let", "cannot call &mut method Cell.Set on immutable binding \"c\"", cell, "let c: Cell<usize> = Cell.{ v: 1 }\nc.Set(7)\nreturn c.Get() as i32")
+    refused("KD2015", "generic method on & parameter", "cannot call &mut method Cell.Set on immutable reference &Cell<u64>", cat(cell, "func f(c: &Cell<usize>) { c.Set(7) }\n"), "var c: Cell<usize> = Cell.{ v: 1 }\nf(&c)\nreturn c.Get() as i32")
+    stores(7, "generic method on &mut parameter", cat(cell, "func f(c: &mut Cell<usize>) { c.Set(7) }\n"), "var c: Cell<usize> = Cell.{ v: 1 }\nf(&mut c)\nreturn c.Get() as i32")
+    stores(7, "Fill of var array", generic, "var a: [4]usize\nFill(a,7)\nreturn a[0] as i32")
+    refused("KD3005", "Fill of let array", "cannot take []mut u64 of immutable binding \"a\"", generic, "let a: [4]usize = [1, 2, 3, 4]\nFill(a,7)\nreturn a[0] as i32")
+    refused("KD2015", "Fill of []T", "type mismatch: expected []mut u64, found []u64", cat(generic, "func f(xs: []usize) { Fill(xs,7) }\n"), "var a: [4]usize\nf(a)\nreturn a[0] as i32")
+    stores(15, "Fill of []mut T", cat(generic, "func f(xs: []mut usize) { Fill(xs,7)\nFill(xs[1..3],8) }\n"), "var a: [4]usize\nf(a)\nreturn a[0] as i32 + a[1] as i32")
+    stores(8, "First of []mut T and of let array", cat(generic, "func f(xs: []mut usize) -> usize { return First(xs) }\n"), "let b: [2]usize = [3, 4]\nvar a: [4]usize = [5, 6, 7, 8]\nreturn f(a) as i32 + First(b) as i32")
+    refused("KD2015", "Put through &", "type mismatch: expected &mut u64, found &u64", generic, "var i: usize = 1\nPut(&i,7)\nreturn i as i32")
+    refused("KD3005", "Put through &mut of let", "cannot take &mut of immutable binding \"i\"", generic, "let i: usize = 1\nPut(&mut i,7)\nreturn i as i32")
+    stores(7, "Put through &mut of var", generic, "var i: usize = 1\nPut(&mut i,7)\nreturn i as i32")
+}
+
+// Slices and references inside other values, and places next to a read-only name.
+func nestedPlaces() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let box = "struct Box { n: usize }\n"
+    stores(5, "result of []mut for []", "func g(xs: []mut u8) -> ![]mut u8 { return xs }\nfunc f(xs: []mut u8) -> ![]u8 { return g(xs)? }\n", "var a: [4]u8 = [5, 6, 7, 8]\nlet r = f(a)\nif r.err != 0 { return 1 }\nreturn r.val[0] as i32")
+    refused("KD2015", "return g(xs) of ![]mut u8 as ![]u8", "type mismatch: expected ![]u8, found ![]mut u8", "func g(xs: []mut u8) -> ![]mut u8 { return xs }\nfunc f(xs: []mut u8) -> ![]u8 { return g(xs) }\n", "var a: [4]u8 = [5, 6, 7, 8]\nlet r = f(a)\nif r.err != 0 { return 1 }\nreturn r.val[0] as i32")
+    stores(5, "some(xs) as ?[]u8, xs: []mut u8", "func f(xs: []mut u8) -> ?[]u8 { return some(xs) }\n", "var a: [4]u8 = [5, 6, 7, 8]\nlet r = f(a) ?? \"\".bytes()\nreturn r[0] as i32")
+    stores(9, "?[]mut u8 written after ??", "func fill(xs: []mut u8) { xs[0] = 9 }\nfunc f(xs: []mut u8) -> ?[]mut u8 { return some(xs) }\n", "var a: [4]u8\nvar b: [4]u8\nlet r = f(a) ?? b\nfill(r)\nreturn a[0] as i32")
+    refused("KD2015", "some(xs) as ?[]mut u8, xs: []u8", "type mismatch: expected []mut u8, found []u8", "func f(xs: []u8) -> ?[]mut u8 { return some(xs) }\n", "var a: [4]u8\nlet r = f(a)\nreturn 0")
+    stores(12, "record with a []u8 and a []mut u8", "struct P { l: []u8, r: []mut u8 }\nfunc fill(xs: []mut u8) { xs[0] = 9 }\n", "var a: [4]u8\nlet p = P.{ l: a[0..2], r: a[2..4] }\nfill(p.r)\np.r[1] = 3\nreturn a[2] as i32 + a[3] as i32")
+    stores(7, "array of slices", "", "var a: [4]u8\nvar t: [2][]mut u8 = [a, a[1..2]]\nt[0][0] = 7\nlet u: [2][]u8 = [a, t[1]]\nreturn u[0][0] as i32")
+    refused("KD3005", "store through [2][]u8 in a var", "cannot mutate through immutable []u8", "", "var a: [4]u8\nvar u: [2][]u8 = [a, a]\nu[0][0] = 7\nreturn a[0] as i32")
+    stores(7, "replace a slice in var [2][]u8", "", "var a: [4]u8 = [7, 6, 5, 4]\nvar u: [2][]u8 = [a[1..2], a]\nu[0] = a[0..1]\nreturn u[0][0] as i32")
+    stores(7, "xs[0] = y, xs: []mut []u8", "func f(xs: []mut []u8, y: []u8) { xs[0] = y }\n", "var a: [4]u8 = [7, 6, 5, 4]\nvar u: [2][]u8\nf(u,a)\nreturn u[0][0] as i32")
+    stores(5, "element of a package array of records", cat(box, "func (b: &mut Box) Grow() { b.n = b.n + 1 }\nvar g: [3]Box\n"), "g[1].Grow()\nlet i: usize = 1\ng[i].n += 4\nreturn g[1].n as i32")
+    stores(8, "index that names a let", "", "var a: [4]usize\nlet i: usize = 2\na[i] = 7\na[a[1]] += i\nlet b: [2]usize = [2, 3]\na[b[0]] = a[b[0]] + 1\nreturn a[2] as i32")
+    stores(10, "&mut a[i] where the index is a let or a call", "func set(p: &mut usize, n: usize) { *p = n }\nfunc one(b: [2]usize) -> usize { return b[0] }\n", "var a: [4]usize\nlet i: usize = 2\nlet b: [2]usize = [1, 3]\nset(&mut a[i],7)\nset(&mut a[one(b)],i)\nset(&mut a[b[1]],1)\nreturn (a[1] + a[2] + a[3]) as i32")
+    stores(7, "&mut of a record literal", cat(box, "func bump(b: &mut Box) -> usize { b.n = b.n + 1\nreturn b.n }\n"), "let k: usize = 6\nreturn bump(&mut Box.{ n: k }) as i32")
+    stores(18, "slice of an array in a var from a call", "struct A { a: [4]u8 }\nfunc mk(n: u8) -> A { var r: A\nr.a[0] = n\nreturn r }\nfunc fill(xs: []mut u8) { xs[0] = 9 }\n", "let k: u8 = 3\nvar x = mk(k)\nfill(x.a)\nfill(x.a[1..3])\nreturn x.a[0] as i32 + x.a[1] as i32")
+    stores(7, "(*p).n and (b).n", box, "var b = Box.{ n: 1 }\nlet p = &mut b;\n(*p).n = 5;\n(b).n += 1;\n(*p) = Box.{ n: (*p).n + 1 }\nreturn b.n as i32")
+    stores(7, "xs as []u8, xs: []mut u8", "func f(xs: []mut u8) -> u8 { let r = xs as []u8\nreturn r[0] }\n", "var a: [4]u8 = [7, 1, 1, 1]\nreturn f(a) as i32")
+    stores(7, "loop that stores by index", "func f(xs: []mut u8) { for i in 0..xs.len { xs[i] = xs[i] + 1 } }\n", "var a: [4]u8 = [6, 1, 1, 1]\nf(a)\nreturn a[0] as i32")
+    stores(10, "loop over 0..xs.len that stores", "func f(xs: []mut u8) -> usize { var t: usize = 0\nfor i in 0..xs.len { t = t + xs[i] as usize\nxs[i] = t as u8 }\nreturn t }\n", "var a: [4]u8 = [1, 2, 3, 4]\nreturn f(a) as i32")
+    stores(7, "text methods of a []mut u8", "func f(xs: []mut u8) -> bool { return xs.as_str() == \"ab\" && xs == \"ab\" }\n", "var a: [2]u8 = [97, 98]\nif f(a) { return 7 }\nreturn 0")
+    stores(18, "memory of an arena", "func fill(xs: []mut u8) { xs[0] = 9 }\n", "arena a(4096) { let m = a.alloc_zeroed(8)\nm[1] = 2\nfill(m)\nfill(m[2..4])\nreturn m[0] as i32 + m[2] as i32 }\nreturn 0")
+    stores(7, "stores in par branches", "", "var a: [4]u8\nvar x: usize = 0\nvar y: usize = 0\npar {\n{ x = 3 }\n{ y = 4 }\n}\nreturn (x + y) as i32")
+    refused("KD2015", "&mut s for &mut []u8, s: []mut u8", "type mismatch: expected &mut []u8, found &mut []mut u8", "func f(p: &mut []u8) { }\n", "var a: [4]u8\nvar s: []mut u8 = a\nf(&mut s)\nreturn 0")
+    stores(12, "small functions with a mut parameter and a var", "func inc(mut n: usize) -> usize { n = n + 1\nreturn n }\nfunc add(n: usize) -> usize { var m = n\nm += 1\nreturn m }\n", "let n: usize = 5\nreturn (inc(n) + add(n)) as i32")
+    refused("KD3005", "small function that stores to its parameter", "cannot assign to immutable binding \"n\"", "func inc(n: usize) -> usize { n = n + 1\nreturn n }\n", "var n: usize = 5\nn = inc(n)\nreturn n as i32")
+    stores(7, "defer that stores to a package variable", "var g: usize\nfunc f() { let k: usize = 7\ndefer { g = k } }\n", "f()\nreturn g as i32")
+    refused("KD3005", "x.a[1][0] = v, let x", "cannot assign to immutable binding \"x\"", "struct A { a: [2][2]u8 }\n", "let x: A = A.{}\nx.a[1][0] = 7\nreturn x.a[1][0] as i32")
+    stores(7, "slice method receiver", "func (xs: []u8) Sum() -> usize { var t: usize = 0\nfor c in xs { t = t + c as usize }\nreturn t }\nfunc f(xs: []mut u8) -> usize { return xs.Sum() }\n", "var a: [4]u8 = [1, 2, 3, 1]\nreturn f(a) as i32")
+    stores(7, "typed result with a []mut u8", "enum E { Bad }\nfunc g(xs: []mut u8, n: usize) -> []mut u8 ! E { if n > 3 { fail E.Bad }\nreturn xs }\nfunc f(xs: []mut u8) -> []mut u8 ! E { return g(xs,1) }\n", "var a: [4]u8\nlet r = f(a)\nif r.err != 0 { return 1 }\nr.val[0] = 7\nreturn a[0] as i32")
+    refused("KD3005", "r.val[0] = v, r a let of ![]u8", "cannot mutate through immutable []u8", "func g(xs: []u8) -> ![]u8 { return xs }\n", "var a: [4]u8\nlet r = g(a)\nif r.err != 0 { return 1 }\nr.val[0] = 7\nreturn a[0] as i32")
+    stores(7, "loop over a let array", "", "let a: [3]usize = [1, 2, 4]\nvar t: [3]usize\nfor i, v in a { t[i] = v }\nreturn (t[0] + t[1] + t[2]) as i32")
+    refused("KD3005", "*(&x) = v", "cannot assign through immutable &u64", "", "var i: usize = 1;\n*(&i) = 7\nreturn i as i32")
+    stores(7, "*(&mut x) = v", "", "var i: usize = 1;\n*(&mut i) = 7\nreturn i as i32")
+    stores(7, "field of a &mut field in a let record", cat(box, "struct H { p: &mut Box }\n"), "var b = Box.{ n: 1 }\nlet h = H.{ p: &mut b }\nh.p.n = 7\nreturn b.n as i32")
+    refused("KD2015", "[]mut method on a []u8", "incompatible method receiver: expected []mut u8, found []u8", "func (xs: []mut u8) Zero() { xs[0] = 0 }\nfunc f(xs: []u8) { xs.Zero() }\n", "var a: [4]u8 = [1, 2, 3, 1]\nf(a)\nreturn a[0] as i32")
+    stores(14, "[]mut method on a []mut u8", "func (xs: []mut u8) Zero() { xs[0] = 7 }\nfunc f(xs: []mut u8) { xs.Zero()\nxs[1..2].Zero() }\n", "var a: [4]u8 = [1, 2, 3, 1]\nf(a)\nreturn (a[0] + a[1]) as i32")
+    stores(15, "longer slice method, not expanded", "func (xs: []u8) Sum() -> usize { var t: usize = 0\nfor c in xs { t = t + c as usize }\nfor c in xs { t = t + c as usize }\nreturn t }\nfunc (xs: []u8) Head() -> u8 { return xs[0] }\nfunc f(xs: []mut u8) -> usize { return xs.Sum() + xs.Head() as usize }\n", "var a: [4]u8 = [1, 2, 3, 1]\nreturn f(a) as i32")
+    refused("KD3005", "replace the reference in a let record", "cannot assign to immutable binding \"h\"", cat(box, "struct H { p: &mut Box }\n"), "var b = Box.{ n: 1 }\nvar c = Box.{ n: 2 }\nlet h = H.{ p: &mut b }\nh.p = &mut c\nreturn 0")
+}
+
+// Parentheses around the target of an assignment change nothing.
+func parentheses() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("KD3306", "loop source in parentheses", "", "func f(xs: []u8) -> usize { var h: usize = 0\nfor x in xs { h += x as usize\n(xs) = xs[0..1] }\nreturn h }\nfunc main() -> i32 { let d: [3]u8 = [1, 2, 3]\nreturn f(d[0..3]) as i32 }\n")
+    one("KD3306", "range start in parentheses", "", "func main() -> i32 { var n: usize = 0\nvar h: usize = 0\nfor i in n..4 { h += i\n(n) = n + 2 }\nreturn h as i32 }\n")
+    one("KD3007", "par target in parentheses", "", "func main() -> i32 { var n: usize = 0\npar {\n{ (n) = 1 }\n{ (n) = 2 }\n}\nreturn n as i32 }\n")
+    one("KD2402", "narrow target in parentheses", "", "func main() -> i32 { var small: u8 = 1\nlet big: usize = 300\n(small) = big\nreturn small as i32 }\n")
+    one("", "targets in parentheses", "", "struct P { a: usize, b: [4]u8 }\nfunc main() -> i32 { var n: usize = 1\nvar p = P.{ a: 1, b: [1, 2, 3, 4] }\n(n) = 2\n((n)) += 3\n(p.a) = 7\n(p).a += 1\n(p.b)[1] = 9\nreturn (n + p.a) as i32 + p.b[1] as i32 }\n")
+}
+
+// `==` and `!=` on two slices compare every element. A slice and a value of
+// another kind, or slices of two element types, do not compare at all.
+func comparisons() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    refused("KD2015", "slice != number", "incompatible operation: []mut u8 != i64", "", "var a: [8]u8\nlet s = a[0..4]\nif s != 1 { return 3 }\nreturn 0")
+    refused("KD2015", "slice == usize variable", "incompatible operation: []mut u8 == u64", "", "var a: [8]u8\nlet s = a[0..4]\nvar n: usize = 4\nif s == n { return 3 }\nreturn 0")
+    refused("KD2015", "slice == bool", "incompatible operation: []mut u8 == bool", "", "var a: [8]u8\nlet s = a[0..4]\nif s == true { return 3 }\nreturn 0")
+    refused("KD2015", "str == number", "incompatible operation: str == i64", "", "let t: str = \"hi\"\nif t == 2 { return 3 }\nreturn 0")
+    refused("KD2015", "slice == array", "incompatible operation: []mut u8 == [4]u8", "", "var a: [8]u8\nlet s = a[0..4]\nvar b: [4]u8\nif s == b { return 3 }\nreturn 0")
+    refused("KD2015", "[]u8 == []u32", "incompatible operation: []mut u8 == []mut u32", "", "var a: [8]u8\nlet s = a[0..4]\nvar b: [8]u32\nif s == b[0..4] { return 3 }\nreturn 0")
+    refused("KD2015", "[]i32 == []u32", "incompatible operation: []mut i32 == []mut u32", "", "var a: [4]i32\nvar b: [4]u32\nif a[0..4] == b[0..4] { return 3 }\nreturn 0")
+    refused("KD2015", "str == []u32", "incompatible operation: str == []mut u32", "", "var b: [4]u32\nlet t: str = \"hi\"\nif t == b[0..4] { return 3 }\nreturn 0")
+    refused("KD2015", "slices of a struct", "incompatible operation: []mut P == []mut P: a slice of P has no == or !=, compare the elements in a loop", "struct P { x: i64, y: i64 }\n", "var a: [2]P\nvar b: [2]P\nif a[0..2] == b[0..2] { return 3 }\nreturn 0")
+    refused("KD2015", "slices of f64", "incompatible operation: []mut f64 != []mut f64: a slice of f64 has no == or !=, compare the elements in a loop", "", "var a: [4]f64\nvar b: [4]f64\nif a[0..4] != b[0..4] { return 3 }\nreturn 0")
+    refused("KD2015", "slices of slices", "incompatible operation: []mut []u8 == []mut []u8: a slice of []u8 has no == or !=, compare the elements in a loop", "", "var x: [2][]u8\nvar y: [2][]u8\nif x[0..2] == y[0..2] { return 3 }\nreturn 0")
+    refused("KD2015", "match on []u32 with a []u8 pattern", "incompatible operation: []mut u32 == []mut u8", "", "var x: [4]u32\nvar y: [4]u8\nlet s = x[0..4]\nlet t = y[0..4]\nreturn match s {\n    t => 1,\n    _ => 2,\n}")
+    stores(0, "[]u16, last element differs", "", "var a: [5]u16\nvar b: [5]u16\nb[4] = 256\nif a[0..5] == b[0..5] { return 7 }\nreturn 0")
+    stores(7, "[]u16, the elements before it are equal", "", "var a: [5]u16\nvar b: [5]u16\nb[4] = 256\nif a[0..4] == b[0..4] { return 7 }\nreturn 0")
+    stores(7, "[]u16 !=, second element differs", "", "var a: [5]u16\nvar b: [5]u16\nb[1] = 1\nif a[0..5] != b[0..5] { return 7 }\nreturn 0")
+    stores(0, "[]u32, last element differs", "", "var a: [5]u32\nvar b: [5]u32\nb[4] = 16777216\nif a[0..5] == b[0..5] { return 7 }\nreturn 0")
+    stores(7, "[]u32, the elements before it are equal", "", "var a: [5]u32\nvar b: [5]u32\nb[4] = 16777216\nif a[0..4] == b[0..4] { return 7 }\nreturn 0")
+    stores(7, "[]u32 !=, second element differs", "", "var a: [5]u32\nvar b: [5]u32\nb[1] = 1\nif a[0..5] != b[0..5] { return 7 }\nreturn 0")
+    stores(0, "[]u64, last element differs", "", "var a: [5]u64\nvar b: [5]u64\nb[4] = 72057594037927936\nif a[0..5] == b[0..5] { return 7 }\nreturn 0")
+    stores(7, "[]u64, the elements before it are equal", "", "var a: [5]u64\nvar b: [5]u64\nb[4] = 72057594037927936\nif a[0..4] == b[0..4] { return 7 }\nreturn 0")
+    stores(7, "[]u64 !=, second element differs", "", "var a: [5]u64\nvar b: [5]u64\nb[1] = 1\nif a[0..5] != b[0..5] { return 7 }\nreturn 0")
+    stores(0, "[]i32, last element differs", "", "var a: [5]i32\nvar b: [5]i32\nb[4] = -2\nif a[0..5] == b[0..5] { return 7 }\nreturn 0")
+    stores(7, "[]i32, the elements before it are equal", "", "var a: [5]i32\nvar b: [5]i32\nb[4] = -2\nif a[0..4] == b[0..4] { return 7 }\nreturn 0")
+    stores(7, "[]i32 !=, second element differs", "", "var a: [5]i32\nvar b: [5]i32\nb[1] = 1\nif a[0..5] != b[0..5] { return 7 }\nreturn 0")
+    stores(0, "[]i64, last element differs", "", "var a: [5]i64\nvar b: [5]i64\nb[4] = -2\nif a[0..5] == b[0..5] { return 7 }\nreturn 0")
+    stores(7, "[]i64, the elements before it are equal", "", "var a: [5]i64\nvar b: [5]i64\nb[4] = -2\nif a[0..4] == b[0..4] { return 7 }\nreturn 0")
+    stores(7, "[]i64 !=, second element differs", "", "var a: [5]i64\nvar b: [5]i64\nb[1] = 1\nif a[0..5] != b[0..5] { return 7 }\nreturn 0")
+    stores(0, "[]u32 of two lengths", "", "var a: [5]u32\nvar b: [5]u32\nif a[0..4] == b[0..5] { return 7 }\nreturn 0")
+    stores(7, "empty []u64", "", "var a: [5]u64\nvar b: [5]u64\nb[0] = 1\nif a[0..0] == b[3..3] { return 7 }\nreturn 0")
+    stores(0, "[]bool, last element differs", "", "var a: [20]bool\nvar b: [20]bool\nb[19] = true\nif a[0..20] == b[0..20] { return 7 }\nreturn 0")
+    stores(0, "[]u8, last element differs", "", "var a: [20]u8\nvar b: [20]u8\nb[19] = 1\nif a[0..20] == b[0..20] { return 7 }\nreturn 0")
+    stores(7, "[]u8 == text", "", "var a: [8]u8\na[0] = 104\na[1] = 105\nlet t: str = \"hi\"\nif a[0..2] == \"hi\" && t == a[0..2] { return 7 }\nreturn 0")
+    stores(7, "[]u8 == []mut u8", "func same(s: []u8, t: []mut u8) -> bool { return s == t }\n", "var a: [4]u8\nvar b: [4]u8\nif same(a[0..4], b[0..4]) { return 7 }\nreturn 0")
+    stores(0, "slices of an enum", "enum Color { Red, Green, Blue }\n", "var x: [4]Color\nvar y: [4]Color\ny[3] = Color.Blue\nif x[0..4] == y[0..4] { return 1 }\nif x[0..3] != y[0..3] { return 2 }\nreturn 0")
+    stores(0, "[]u32 fields", "struct Buf { data: []u32, n: usize }\n", "var x: [4]u32\nvar y: [4]u32\ny[2] = 1\nlet a = Buf.{ data: x[0..4], n: 4 }\nlet b = Buf.{ data: y[0..4], n: 4 }\nif a.data == b.data { return 1 }\nif a.data[0..2] != b.data[0..2] { return 2 }\nreturn 0")
+    stores(0, "a generic function", "func same<T>(a: []T, b: []T) -> bool { return a == b }\n", "var x: [4]u32\nvar y: [4]u32\ny[3] = 7\nif same(x[0..4], y[0..4]) { return 1 }\nif !same(x[0..3], y[0..3]) { return 2 }\nvar p: [4]u8\nvar q: [4]u8\nq[3] = 7\nif same(p[0..4], q[0..4]) { return 3 }\nreturn 0")
+    stores(2, "match on []u32, last element differs", "", "var x: [4]u32\nvar y: [4]u32\ny[3] = 1\nlet s = x[0..4]\nlet t = y[0..4]\nreturn match s {\n    t => 1,\n    _ => 2,\n}")
+    stores(1, "match on equal []u32", "", "var x: [4]u32\nvar y: [4]u32\nx[3] = 1\ny[3] = 1\nlet s = x[0..4]\nlet t = y[0..4]\nreturn match s {\n    t => 1,\n    _ => 2,\n}")
+}
+
+// check measures the code as build does, so a promise about the stack, the
+// memory or the system calls gets one verdict too.
+func realtime() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let four = "@realtime(max_stack = 4KiB, alloc = 0)\n"
+    let deep = "func deep(n: usize) -> usize { var b: [5000]u8; for i in 0..b.len { b[i] = n as u8 }\nreturn b[n] as usize }\n"
+    let mix = cat(four, "func mix(n: usize) -> usize { return deep(n) + 1 }\nfunc main() -> i32 { return mix(3) as i32 }\n")
+    one("", "@realtime that holds", "func deep(n: usize) -> usize { return n * 2 }\n", mix)
+    one("KD8003", "@realtime with a large frame below it", deep, mix)
+    one("KD8003", "@realtime above a recursive function", "func deep(n: usize) -> usize { if n == 0 { return 0 }\nreturn deep(n - 1) + 1 }\n", mix)
+    one("KD3405", "@realtime above an arena", "func deep(n: usize) -> usize { arena a(64) { let b = a.alloc_zeroed(8)\nreturn b.len + n }\nreturn n }\n", mix)
+    one("KD3405", "@realtime above a channel", "func deep(n: usize) -> usize { let c = chan<usize>(1)\nc <- n\nreturn <-c }\n", mix)
+    one("KD3405", "@realtime above par", "func half() {}\nfunc deep(n: usize) -> usize { par { half()\nhalf() }\nreturn n }\n", mix)
+    one("KD3405", "@realtime above alt", "func deep(n: usize) -> usize { alt { timeout(5ms) => {} }\nreturn n }\n", mix)
+    one("KD3405", "@realtime above os.exit", "func deep(n: usize) -> usize { if n == 9 { os.exit(3) }\nreturn n }\n", mix)
+    let log = "func log(n: usize) uses /io/stdout:wo { println(\"{}\", n) }\n"
+    let printing = "func mix(n: usize) -> usize uses /io/stdout:wo { log(n)\nreturn n }\nfunc main() -> i32 uses /io/stdout:wo { return mix(3) as i32 }\n"
+    one("KD3405", "@realtime above a print", log, cat(four, printing))
+    one("KD3405", "@realtime without arguments above a print", log, cat("@realtime\n", printing))
+    one("KD3405", "@realtime above a declared access", "func load(n: usize) -> usize uses /fs:ro { return n }\n", cat(four, "func mix(n: usize) -> usize uses /fs:ro { return load(n) }\nfunc main() -> i32 uses /fs:ro { return mix(3) as i32 }\n"))
+    one("KD3406", "@realtime with an unknown argument", "@realtime(deadline = 2ms)\n", "func mix(n: usize) -> usize { return n }\nfunc main() -> i32 { return mix(3) as i32 }\n")
+    one("KD3406", "@realtime with a time as max_stack", "@realtime(max_stack = 4ms)\n", "func mix(n: usize) -> usize { return n }\nfunc main() -> i32 { return mix(3) as i32 }\n")
+    one("KD3406", "@realtime on a struct", "@realtime\nstruct P { n: i32 }\n", "func main() -> i32 { return 0 }\n")
+    library("", "@realtime that holds in an import", "pkg lib\n@realtime(max_stack = 1KiB, alloc = 0)\nfunc F() -> i32 { return 1 }\n")
+    library("KD3405", "@realtime above a channel in an import", "pkg lib\nfunc wait() -> i32 { let c = chan<i32>(1)\nc <- 1\nreturn <-c }\n@realtime\nfunc F() -> i32 { return wait() }\n")
+    library("KD8003", "@realtime with a large frame in an import", "pkg lib\n@realtime(max_stack = 1KiB)\nfunc F() -> i32 { var b: [2000]u8; for i in 0..b.len { b[i] = 1 }\nreturn b[5] as i32 }\n")
+}
+
+func imports() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    library("", "import of a package without errors", "pkg lib\nfunc F() -> i32 { return 1 }\n")
+    library("KD2015", "type error in an import", "pkg lib\nfunc F() -> i32 { return \"x\" }\n")
+    library("KD3203", "dropped result in an import", "pkg lib\nfunc G() -> !i32 { return 1 }\nfunc F() -> i32 { G(); return 1 }\n")
+    library("KD1001", "syntax error in an import", "pkg lib\nfunc F( -> i32 { return 1 }\n")
+    library("KD1001", "missing brace at the end of an import", "pkg lib\nfunc F() -> i32 { return 1\n")
+    library("KD2415", "unsupported form in an import", "pkg lib\ntrait Named { func Name() -> i32; }\nfunc F() -> i32 { return 1 }\n")
+    library("KD3201", "typed error in an import", "pkg lib\nimport \"example.com/app/parse\"\nfunc F() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, } }\n")
+    library("KD5001", "import cycle", "pkg lib\nimport \"example.com/app/back\"\nfunc F() -> i32 { return back.F() }\n")
+    library("KD5003", "import of a missing folder", "pkg lib\nimport \"example.com/app/nothing\"\nfunc F() -> i32 { return nothing.F() }\n")
+    library("KD5003", "import of a folder with another package name", "pkg other\nfunc F() -> i32 { return 1 }\n")
+    let two = "pkg lib\nfunc F() -> i32 { return 1 }\n"
+    save(path("app/lib/view.kdm"), "x\n")
+    library("KD2415", "import of a folder with a component", two)
+    fs.unlink(path("app/lib/view.kdm"))
+    save(path("app/lib/z.kd"), "pkg other\n")
+    library("KD5005", "import of a folder with two packages", two)
+    fs.unlink(path("app/lib/z.kd"))
+    one("KD5002", "import of an unknown library", "import std.nothing\n", "func main() -> i32 { return 0 }\n")
+    one("KD2002", "unknown function of a library", "import std.text\n", "func main() -> i32 { return text.Nothing(1) }\n")
+    one("KD2015", "argument of a library function", "import std.text\n", "func main() -> i32 { let n = text.ParseU64(5)\nreturn 0 }\n")
+}
+
+// build refuses each package without main. check compiles its functions, so
+// it finds what a program that uses the package would find.
+func libraries() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names: [6]str = ["library without errors", "library that fails with an enum in an untyped function", "library with an unsupported form", "library that uses a parameter type wrongly", "library method with an undefined name", "package main without a function main"]
+    let codes: [6]str = ["", "KD3210", "KD2415", "KD2015", "KD2002", "KD2002"]
+    let sources: [6]str = [
+        "pkg one\nfunc F(n: i32) -> i32 { return n + 1 }\nfunc G<T>(a: T) -> T { return a }\n",
+        "pkg one\nenum E { A, B }\nfunc F() -> !i32 { fail E.A }\n",
+        "pkg one\nfunc F(n: i32) -> i32 { let f = |x: i32| x + n\nreturn f(1) }\n",
+        "pkg one\nstruct P { n: i32 }\nfunc F(p: P) -> i32 { return p }\n",
+        "pkg one\nstruct P { n: i32 }\nfunc (p: P) F() -> i32 { return p.n + missing }\n",
+        "pkg main\nfunc F() -> i32 { return 1 }\n",
+    ]
+    for i in 0..names.len {
+        let mark = used
+        save(path("one/main.kd"), sources[i])
+        let status = command("check", "", path("one"))
+        let first = text()
+        let other = build(path("one"))
+        let second = text()
+        var problem = ""
+        if codes[i] == "" {
+            if status != 0 || !str.contains(first, "check passed (") { problem = "check refuses it" }
+        } else if status != 1 || refusal(first).code != codes[i] { problem = "check does not report the expected code" }
+        if other != 2 || refusal(second).code != "KD2002" { problem = "build does not ask for a function main" }
+        report(names[i], problem, first, second)
+        used = mark
+    }
+}
+
+// The file form of check compiles a file that declares main.
+func files() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let file = path("one/main.kd")
+    var source = cat("pkg main\n", cat(digit, "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => 1, Parse => 2, } }\n"))
+    save(file, source)
+    compare("one file with an unsupported form", file, "KD2415", source)
+    source = "#!/usr/bin/env -S kuda run\nimport std.text\nfunc main() -> i32 { let n = text.Nothing(1)\nreturn 0 }\n"
+    save(file, source)
+    compare("script with an unknown function of a library", file, "KD2002", source)
+    source = "#!/usr/bin/env -S kuda run\nimport std.text\nfunc main() -> i32 { let n = text.ParseU64(\"1\")\nreturn 0 }\n"
+    save(file, source)
+    compare("script without a package clause", file, "", source)
+    compare("folder with a script", path("one"), "", source)
+    // Without main it is a part of a package, and only the checker reads it.
+    save(file, "pkg part\nenum E { A }\nfunc F() -> !i32 { fail E.A }\n")
+    let status = command("check", "", file)
+    let first = text()
+    var problem = ""
+    if status != 0 { problem = "check compiles a file without main" }
+    report("one file without main", problem, first, "")
+    // verify has the rules of build too.
+    save(file, "pkg main\nfunc main() -> i32 { return missing }\n")
+    let other = command("verify", "", path("one"))
+    let second = text()
+    problem = ""
+    if other != 1 || refusal(second).code != "KD2002" { problem = "verify does not report KD2002" }
+    report("verify reports an undefined variable", problem, second, "")
+}
+
+// check writes no file, so a folder without write permission is enough.
+func readOnly() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    save(path("locked/main.kd"), "pkg main\nfunc main() -> i32 { return 0 }\n")
+    let lock: [2]str = ["555", path("locked")]
+    let open: [2]str = ["755", path("locked")]
+    var problem = ""
+    let _locked = run("/bin/chmod", lock)
+    let args: [6]str = ["-i", "-C", path("locked"), compiler, "check", "."]
+    let status = run("/usr/bin/env", args)
+    let first = text()
+    let _open = run("/bin/chmod", open)
+    let look: [6]str = ["-i", "-C", path("locked"), "/bin/ls", "-A", "."]
+    if status != 0 { problem = "check fails in the folder" }
+    else if run("/usr/bin/env", look) != 0 || text() != "main.kd\n" { problem = "check left a file in the folder" }
+    report("folder without write permission", problem, first, text())
+}
+
+// Programs of the repository that both commands accept.
+func valid() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let programs: [21]str = [
+        "examples/hello_cell.kd",
+        "examples/wc_script.kd",
+        "kudac/standalone",
+        "kudac/standalone/testdata/counts.kd",
+        "kudac/standalone/testdata/libraries.kd",
+        "kudac/standalone/testdata/pgo.kd",
+        "kudac/standalone/testdata/runtime.kd",
+        "kudac/standalone/testdata/target.kd",
+        "scripts/package_selfhost_native.kd",
+        "scripts/selfhost_native.kd",
+        "scripts/test_kudac_capacity.kd",
+        "scripts/test_kudac_errors.kd",
+        "scripts/test_kudac_native_io.kd",
+        "scripts/test_kudac_native_serve.kd",
+        "scripts/test_kudac_native_v011.kd",
+        "scripts/test_kudac_seal.kd",
+        "scripts/test_kudac_space.kd",
+        "scripts/test_kudac_tape.kd",
+        "scripts/test_kudac_verdict.kd",
+        "one",
+        "app/cmd",
+    ]
+    save(path("one/main.kd"), "pkg main\nfunc unused() -> i32 { return missing }\nfunc main() -> i32 { return 0 }\n")
+    save(path("app/cmd/main.kd"), "pkg main\nimport \"example.com/app/parse\"\nfunc main() -> i32 { return match parse.Small(b\"7\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty | parse.ParseErr.NotDigit => 1, parse.RangeErr.TooBig { digit } => digit as i32, } }\n")
+    for i in 0..programs.len {
+        let mark = used
+        var target = programs[i]
+        if i + 2 >= programs.len { target = path(target) }
+        compare(cat("valid program ", programs[i]), target, "", "")
+        used = mark
+    }
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_verdict path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-verdict.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    // env -C changes the folder, so the compiler needs an absolute path.
+    let real: [1]str = [compiler]
+    if run("/usr/bin/realpath", real) != 0 || outputSize < 2 { eprintln("FAIL finding {}", compiler); return 1 }
+    compiler = cat(output[0..outputSize - 1].as_str(), "")
+    let folders: [8]str = ["-p", path("one"), path("locked"), path("app/cmd"), path("app/use"), path("app/lib"), path("app/back"), path("app/parse")]
+    if run("/bin/mkdir", folders) != 0 { eprintln("FAIL creating folders: {}", text()); return 1 }
+    save(path("app/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\n")
+    save(path("app/parse/parse.kd"), parsePackage())
+    save(path("app/back/back.kd"), "pkg back\nimport \"example.com/app/lib\"\nfunc F() -> i32 { return lib.F() }\n")
+    save(path("app/use/main.kd"), useSource)
+    typedErrors()
+    importedNames()
+    untypedFailures()
+    spaces()
+    errorForms()
+    otherForms()
+    mistakes()
+    references()
+    throughReferences()
+    elements()
+    lentSlices()
+    mutableReferences()
+    bindings()
+    receivers()
+    typeParameters()
+    nestedPlaces()
+    parentheses()
+    comparisons()
+    realtime()
+    imports()
+    libraries()
+    files()
+    readOnly()
+    valid()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleaned = run("/bin/rm", cleanup)
+    if failed != 0 { println("{} of {} cases failed", failed, cases) }
+    if cleaned != 0 || failed != 0 { return 1 }
+    return 0
+}

@@ -3,9 +3,10 @@ pkg kudac
 // The native command driver is linked separately from the bootstrap driver.
 func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("usage: kudac (check|lint|verify|doc) [--json] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac lint --strict [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac mll-dir < model.mll")
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
-    eprintln("       kudac test [--emit-harness] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac test [--list|--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
     eprintln("       kudac entity list [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity diff [--json] <old.kd> <new.kd> [blob.gtsv3raw]")
@@ -16,6 +17,17 @@ func cli_usage() -> i32 uses /io/stderr:wo {
 }
 
 func cli_report(json: bool, stage: str, errors: u32, decls: u32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    return cli_report_at(json,stage,errors,decls,b"",b"")
+}
+// The standalone `check` and `verify` also compile the package. HoldReport
+// keeps the success line back until that second pass has ended.
+var cli_hold: bool
+var cli_held: u32
+func HoldReport() { cli_hold = true }
+func HeldDecls() -> u32 { return cli_held }
+
+func cli_report_at(json: bool,stage: str,errors: u32,decls: u32,raw: []u8,src: []u8) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if cli_hold && errors == 0 { cli_held = decls; return 0 }
     if json {
         print("{\"ok\":{},\"stage\":\"{}\",\"errors\":{},\"decls\":{},\"codes\":[", errors == 0, stage, errors, decls)
         if stage == "parse" { print("\"KD1001\"") }
@@ -27,14 +39,23 @@ func cli_report(json: bool, stage: str, errors: u32, decls: u32) -> i32 uses /io
                 i = i + 1
             }
         }
-        println("]}")
+        print("]")
+        if stage == "sema" && sema_diag_count() > 0 {
+            print(",\"locations\":[")
+            for j in 0..sema_diag_count() {
+                if j > 0 { print(",") }
+                cli_position_json(cli_position(raw,cli_offset(raw,src,sema_diag_byte_at(j as u32))))
+            }
+            print("]")
+        }
+        println("}")
     } else if errors > 0 {
         eprintln("kudac: {} failed ({} errors)", stage, errors)
         if stage == "parse" { eprintln("KD1001 syntax error") }
         if stage == "sema" {
             var i: u32 = 0
             while i < sema_diag_count() {
-                eprintln("KD{} at byte {}", sema_diag_code_at(i), sema_diag_byte_at(i))
+                cli_error_site(sema_diag_code_at(i),cli_position(raw,cli_offset(raw,src,sema_diag_byte_at(i))),sema_diag_note(i))
                 i = i + 1
             }
         }
@@ -47,20 +68,46 @@ func cli_report(json: bool, stage: str, errors: u32, decls: u32) -> i32 uses /io
 
 // ASI only inserts semicolons and blanks the shebang. Map CST offsets back
 // to the file the user supplied, including when several lines precede a hit.
+// Reuse the scanned prefix for diagnostics in source order. Other passes
+// can report earlier sites, in which case the map restarts at byte zero.
+var cli_normalized_cursor: usize
+var cli_raw_cursor: usize
 func cli_offset(raw: []u8, src: []u8, off: u32) -> usize {
-    var i: usize = 0
-    var j: usize = 0
+    var i = cli_normalized_cursor
+    var j = cli_raw_cursor
+    if (off as usize) < i { i = 0; j = 0 }
     while i < (off as usize) && i < src.len && j < raw.len {
         if src[i] != 59u8 || raw[j] == 59u8 { j = j + 1 }
         i = i + 1
     }
+    cli_normalized_cursor = i
+    cli_raw_cursor = j
     return j
 }
 
 var cli_lint_path: str
 
+// One clause per code. A code without an entry prints with no message.
+func cli_diag_text(code: u32) -> str {
+    return sema_diag_text(code)
+}
+
+// The text that follows a code on a diagnostic line, or nothing.
+func cli_diag_sep(code: u32) -> str {
+    if cli_diag_text(code) == "" { return "" }
+    return ": "
+}
+
+// Set by lint --strict. Plain lint matches the Go linter's --strict mode.
+var cli_strict: bool
+
 func cli_lint(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
-    let ls: LintSummary = lint_run(blob, src, true)
+    var ls: LintSummary
+    if cli_strict { ls = lint_style(blob, src) } else { ls = lint_run(blob, src, true) }
+    // The checker finds the receiver type of a method call. Only the lint
+    // findings count here, so its own diagnostics are not printed.
+    if lint_needs_types(src) { let _types = sema_check(blob, src) }
+    if lint_deprecated(src) > 0 && cli_strict { ls.ok = false }
     if json {
         print("{\"ok\":{},\"count\":{},\"overflow\":{},\"findings\":[", ls.ok, lint_count(), lint_overflow())
     }
@@ -69,10 +116,20 @@ func cli_lint(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdo
         let off: usize = cli_offset(raw, src, lint_offset(i))
         if json {
             if i > 0 { print(",") }
-            print("{\"code\":\"KD{}\",\"offset\":{},\"decl\":{}}", lint_code(i), off, lint_decl(i))
+            print("{\"code\":\"KD{}\",\"offset\":{},\"decl\":{},\"location\":",lint_code(i),off,lint_decl(i))
+            cli_position_json(cli_position(raw,off))
+            let text = lint_message(i)
+            if text != "" {
+                doc_reset()
+                doc_put_json_span(text.bytes(),0,text.len as u32)
+                print(",\"message\":\"{}\"",g_doc_buf[0..doc_len()].as_str())
+            }
+            print("}")
         } else {
-            if cli_lint_path != "" { print("{}: ",cli_lint_path) }
-            println("KD{} at byte {}", lint_code(i), off)
+            let p = cli_position(raw,off)
+            var text = lint_message(i)
+            if text == "" { text = cli_diag_text(lint_code(i)) }
+            println("{}:{}:{}: KD{} at byte {}{}{}",p.file,p.line,p.column,lint_code(i),p.offset,cli_diag_sep(lint_code(i)),text)
         }
         i = i + 1
     }
@@ -89,16 +146,64 @@ var cli_unit_names: [512]str
 var cli_unit_ends: [512]usize
 var cli_unit_count: usize
 
-func cli_location(off: usize) -> usize uses /io/stdout:wo {
+// Map parser positions back to the original bytes before reporting them.
+// Each package unit has one synthetic trailing newline. A diagnostic at
+// the end of the combined input belongs at EOF in the final real file.
+struct CliPosition {
+    file: str,
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+var cli_input_path: str
+var cli_line_start: usize
+var cli_line_cursor: usize
+var cli_line_number: usize
+var cli_line_unit: usize
+func cli_reset_position() {
+    cli_normalized_cursor = 0
+    cli_raw_cursor = 0
+    cli_line_start = 0
+    cli_line_cursor = 0
+    cli_line_number = 1
+    cli_line_unit = 0
+}
+func cli_position(raw: []u8,off: usize) -> CliPosition {
     var start: usize = 0
+    var file = cli_input_path
+    var end = raw.len
     for i in 0..cli_unit_count {
-        if off < cli_unit_ends[i] {
-            print("{}: ",cli_unit_names[i])
-            return off-start
-        }
-        start = cli_unit_ends[i]
+        end = cli_unit_ends[i]-1
+        file = cli_unit_names[i]
+        if off <= end || i+1 == cli_unit_count { break }
+        start = end+1
     }
-    return off
+    var limit = off
+    if limit > end { limit = end }
+    if start != cli_line_unit || limit < cli_line_cursor || cli_line_number == 0 {
+        cli_line_cursor = start
+        cli_line_start = start
+        cli_line_number = 1
+        cli_line_unit = start
+    }
+    while cli_line_cursor < limit {
+        if raw[cli_line_cursor] == 10 {
+            cli_line_start = cli_line_cursor+1
+            cli_line_number = cli_line_number+1
+        }
+        cli_line_cursor = cli_line_cursor+1
+    }
+    return CliPosition.{file:file,offset:limit-start,line:cli_line_number,column:limit-cli_line_start+1}
+}
+func cli_position_json(p: CliPosition) uses /io/stdout:wo {
+    doc_reset()
+    doc_put_json_span(p.file.bytes(),0,p.file.len as u32)
+    print("{\"file\":\"{}\",\"offset\":{},\"line\":{},\"column\":{}}",g_doc_buf[0..doc_len()].as_str(),p.offset,p.line,p.column)
+}
+func cli_error_site(code: u32,p: CliPosition,note: str) uses /io/stderr:wo {
+    var sep = ""
+    if note != "" { sep = ": " }
+    eprintln("{}:{}:{}: KD{} at byte {}{}{}{}{}",p.file,p.line,p.column,code,p.offset,cli_diag_sep(code),cli_diag_text(code),sep,note)
 }
 
 func cli_source_map() uses /io/stdout:wo {
@@ -126,11 +231,18 @@ func cli_contract(kind: str, sites: []u32, n: u32, raw: []u8, src: []u8, json: b
             if i > 0 { print(",") }
             print("{}", off)
         } else {
-            let local = cli_location(off)
-            println("{} COUNTEREXAMPLE at byte {}", kind, local)
+            let p = cli_position(raw,off)
+            println("{}:{}:{}: {} COUNTEREXAMPLE at byte {}",p.file,p.line,p.column,kind,p.offset)
         }
     }
-    if json { print("]}") }
+    if json {
+        print("],\"locations\":[")
+        for i in 0..n {
+            if i > 0 { print(",") }
+            cli_position_json(cli_position(raw,cli_offset(raw,src,sites[i])))
+        }
+        print("]}")
+    }
 }
 
 func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
@@ -152,6 +264,10 @@ func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/st
         }
         if !seen { vf_push(code,off) }
     }
+    if cli_hold && ok && !verify_overflow() { cli_held = g_ast_decl_count; return 0 }
+    return cli_verdict(ok,src,raw,json)
+}
+func cli_verdict(ok: bool, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     if json {
         print("{\"ok\":{},\"count\":{},\"overflow\":{},\"ct_checked\":{},\"np_checked\":{},", ok, verify_count(), verify_overflow(), verify_ct_checked(), verify_np_checked())
         print("\"assertion_exits\":{},",vf_assertion_exits)
@@ -164,12 +280,23 @@ func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/st
             if i > 0 { print(",") }
             print("\"KD{}\"", verify_code(i))
         } else {
-            let local = cli_location(cli_offset(raw,src,verify_offset(i)))
-            println("KD{} at byte {}", verify_code(i),local)
+            let p = cli_position(raw,cli_offset(raw,src,verify_offset(i)))
+            println("{}:{}:{}: KD{} at byte {}{}{}",p.file,p.line,p.column,verify_code(i),p.offset,cli_diag_sep(verify_code(i)),cli_diag_text(verify_code(i)))
         }
         i = i + 1
     }
-    if json { print("],\"contracts\":[") }
+    if json {
+        print("]")
+        if verify_count() > 0 {
+            print(",\"locations\":[")
+            for j in 0..verify_count() {
+                if j > 0 { print(",") }
+                cli_position_json(cli_position(raw,cli_offset(raw,src,verify_offset(j as u32))))
+            }
+            print("]")
+        }
+        print(",\"contracts\":[")
+    }
     if vf_bounds > 0 {
         cli_contract("slice_bounds", vf_bounds_site, vf_bounds, raw, src, json)
     }
@@ -397,17 +524,49 @@ func cli_mode_offset(blob: []u8,src: []u8) -> u32 {
     }
     return AST_SYM_NONE
 }
+// Report the first full table: its capacity, what it holds and where the
+// checker stopped. The rest of the source was not checked.
+func cli_full(raw: []u8,src: []u8,json: bool,stage: str,decls: u32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    cli_reset_position()
+    var off = raw.len
+    if g_full_at != AST_SYM_NONE {
+        // The normalizer stops in the original source, the other passes in
+        // the normalized copy.
+        if g_asi_overflow { off = g_full_at as usize } else { off = cli_offset(raw,src,g_full_at) }
+        if off > raw.len { off = raw.len }
+    }
+    let p = cli_position(raw,off)
+    if json {
+        print("{\"ok\":false,\"stage\":\"{}\",\"errors\":1,\"decls\":{},\"codes\":[],\"full\":\"{}\",\"limit\":{},\"offset\":{},\"size\":{},\"locations\":[",stage,decls,gtsv3_full_name(),g_full_limit,off,raw.len)
+        cli_position_json(p)
+        println("]}")
+    } else if g_full_at == AST_SYM_NONE {
+        eprintln("{}: checker capacity: more than {} {}",cli_input_name(),g_full_limit,gtsv3_full_name())
+    } else {
+        eprintln("{}:{}:{}: checker capacity: more than {} {} (stopped at byte {} of {})",p.file,p.line,p.column,g_full_limit,gtsv3_full_name(),off,raw.len)
+    }
+    return 1
+}
+func cli_input_name() -> str {
+    if cli_unit_count != 0 { return cli_unit_names[0] }
+    return cli_input_path
+}
 func cli_syntax(blob: []u8,raw: []u8,src: []u8,json: bool,errors: u32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if g_full != 0 { return cli_full(raw,src,json,"parse",0) }
     var code = 1001u32
     var at = g_error_offset
     let mode = cli_mode_offset(blob,src)
     if mode != AST_SYM_NONE { code = 4200; at = mode }
+    cli_reset_position()
     let off = cli_offset(raw,src,at)
+    let p = cli_position(raw,off)
     if json {
-        println("{\"ok\":false,\"stage\":\"parse\",\"errors\":{},\"decls\":0,\"codes\":[\"KD{}\"],\"offset\":{}}",errors,code,off)
+        print("{\"ok\":false,\"stage\":\"parse\",\"errors\":{},\"decls\":0,\"codes\":[\"KD{}\"],\"offset\":{},\"locations\":[",errors,code,off)
+        cli_position_json(p)
+        println("]}")
     } else if code == 4200 {
-        eprintln("KD4200 invalid capability mode at byte {} (expected ro, wo, rw, stat, ctl, exec or none)",off)
-    } else { eprintln("KD1001 syntax error at byte {}",off) }
+        eprintln("{}:{}:{}: KD4200 invalid capability mode at byte {} (expected ro, wo, rw, stat, ctl, exec or none)",p.file,p.line,p.column,p.offset)
+    } else { eprintln("{}:{}:{}: KD1001 syntax error at byte {}",p.file,p.line,p.column,p.offset) }
     return 1
 }
 
@@ -417,26 +576,26 @@ func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: 
 }
 
 func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str, normalized: []u8) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    cli_reset_position()
     let json: bool = flag && cmd != "fmt"
     var src: []u8 = normalized
     let direct = cmd == "build" && backend == "native" && kn_os == KN_LINUX
     if direct && !asi_overflow() { src = cli_native_source(raw, src) }
-    if asi_overflow() { return cli_report(json, "asi", 1, 0) }
+    if asi_overflow() { return cli_full(raw, src, json, "asi", 0) }
     let pr: ParseResult = gtsv3_parse(blob, src)
     if !pr.ok || pr.error_count > 0 {
         var errors: u32 = pr.error_count
         if errors == 0 { errors = 1 }
-        if !json && cmd == "lint" && cli_lint_path != "" { eprintln("{}:",cli_lint_path) }
         return cli_syntax(blob,raw,src,json,errors)
     }
     if cmd == "fmt" { return cli_fmt(blob, pr.root, src, raw, flag) }
     if cmd == "doc" { return cli_doc(blob, pr.root, src, json) }
     if cmd == "test" { return cli_test(blob, pr.root, src, raw, flag) }
     let ar: AstSummary = ast_build(blob, pr.root, src)
-    if !ar.ok || ar.decl_count >= AST_MAX_DECLS || ar.attr_count >= AST_MAX_ATTRS {
-        return cli_report(json, "ast", 1, ar.decl_count)
-    }
+    if g_full != 0 { return cli_full(raw, src, json, "ast", ar.decl_count) }
+    if !ar.ok { return cli_report(json, "ast", 1, ar.decl_count) }
     if cmd == "lint" { return cli_lint(blob, src, raw, json) }
+    if fl_test_blocks { tr_block_bodies(blob) }
     var sr: SemaSummary = sema_check(blob, src)
     if sr.ok && !g_sema_overflow {
         let failed = vf_check_fusion(blob,src,cmd != "build" || direct)
@@ -447,21 +606,20 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
             if ast_start[i] >= cli_builtin_start { ast_kind[i] = AST_DECL_TRAIT }
         }
     }
-    if g_sema_overflow || sr.sym_count >= SEMA_MAX_SYMS || sr.cap_entries >= SEMA_MAX_CAPS || sr.call_edges >= SEMA_MAX_CALLS {
-        return cli_report(json, "sema capacity", 1, ar.decl_count)
+    if g_sema_overflow {
+        // The problems found before the list filled are real problems.
+        if !json && (g_full == FULL_DIAGS || g_full == FULL_MISSING) {
+            for i in 0..sema_diag_count() {
+                cli_error_site(sema_diag_code_at(i),cli_position(raw,cli_offset(raw,src,sema_diag_byte_at(i))),sema_diag_note(i))
+            }
+        }
+        return cli_full(raw, src, json, "sema capacity", ar.decl_count)
     }
     if cmd == "preflight" {
         if sr.ok { return 0 }
         for i in 0..sema_diag_count() {
             let off = cli_offset(raw,src,sema_diag_byte_at(i))
-            var start: usize = 0
-            for j in 0..cli_unit_count {
-                if off < cli_unit_ends[j] {
-                    eprintln("{}: KD{} at byte {}",cli_unit_names[j],sema_diag_code_at(i),off-start)
-                    break
-                }
-                start = cli_unit_ends[j]
-            }
+            cli_error_site(sema_diag_code_at(i),cli_position(raw,off),sema_diag_note(i))
         }
         return 1
     }
@@ -474,7 +632,7 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
         if verifiable { return cli_verify(blob,src,raw,json) }
     }
     if !sr.ok || cmd == "check" {
-        return cli_report(json, "sema", sr.error_count, ar.decl_count)
+        return cli_report_at(json,"sema",sr.error_count,ar.decl_count,raw,src)
     }
     if cmd == "verify" { return cli_verify(blob, src, raw, json) }
     let result: i32 = cli_build(backend, blob, src, out) ?? 2i32
@@ -482,10 +640,32 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
     return result
 }
 
+// Refuse a package above the limit before any pass reads it, and say how
+// large it is.
+func PackageFits(name: str,size: usize,limit: usize,json: bool) -> bool uses /io/stdout:wo, /io/stderr:wo {
+    if size <= limit { return true }
+    if json {
+        doc_reset()
+        doc_put_json_span(name.bytes(),0,name.len as u32)
+        println("{\"ok\":false,\"stage\":\"package size\",\"errors\":1,\"decls\":0,\"codes\":[],\"package\":\"{}\",\"size\":{},\"limit\":{}}",g_doc_buf[0..doc_len()].as_str(),size,limit)
+    } else { eprintln("package {} exceeds checker capacity: {} bytes of source, limit {} ({} too many)",name,size,limit,size-limit) }
+    return false
+}
+
+func cli_file_size(path: str) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    let size = fs.fsize(fd)?
+    fs.close(fd)
+    return size as usize
+}
+
 func cli_input(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: str) -> !i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var result: i32 = 1
-    arena src_arena(262144) {
+    let size = cli_file_size(input)?
+    if !PackageFits(input,size,PACKAGE_MAX as usize,flag && cmd != "fmt") { return 1 }
+    arena src_arena(1048576) {
         let raw: []u8 = fs.read_file(src_arena, input)?
+        cli_unit_count = 0
         result = cli_source(cmd, backend, flag, blob, raw, out)
     }
     return result
@@ -1083,7 +1263,7 @@ func cli_audit_unit(lock: []u8,raw: []u8) -> u32 {
     let pr = gtsv3_parse(blob,src)
     if !pr.ok || pr.error_count != 0 { return PKG_ERR_TAMPER }
     let ar = ast_build(blob,pr.root,src)
-    if !ar.ok || ar.decl_count >= AST_MAX_DECLS || ar.attr_count >= AST_MAX_ATTRS { return PKG_ERR_OVERFLOW }
+    if !ar.ok { return PKG_ERR_OVERFLOW }
     sema_init_syms(blob)
     // Inspect parsed rows so comments, strings and whitespace cannot
     // change the set of authorities being checked.
@@ -1143,7 +1323,7 @@ func cli_policy_result() -> u32 {
     return PKG_OK
 }
 
-func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32 uses /fs:ro {
+func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     let mark: usize = cli_used
     let path: str = cli_join(dir, file, "")
     cli_used = mark
@@ -1152,7 +1332,9 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32
         if hash.len > 0 { return PKG_ERR_TAMPER }
         return PKG_OK
     }
-    arena source(262144) {
+    let size = cli_file_size(path)?
+    if !PackageFits(path,size,PACKAGE_MAX as usize,false) { return PKG_ERR_OVERFLOW }
+    arena source(1048576) {
         let data: []u8 = fs.read_file(source, path)?
         if hash.len > 0 {
             if cli_policy_version == 2 {
@@ -1182,7 +1364,7 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str,lock: []u8) -> !u32
 // Canonical locks start each [[package]] with its name and keep the
 // manifest digest and policy fields before [package.sources].
 // Each source entry pins the digest of a package-local basename.
-func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
+func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     cli_policy_reset()
     var header = true
     var named = false
@@ -1261,7 +1443,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
     return PKG_OK
 }
 
-func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro {
+func cli_files(id: u32, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     var dir = cli_string(cli_dirs[id])
     let sub: str = cli_join(dir, "src/", "")
     if sub.len == 0 { return PKG_ERR_OVERFLOW }
@@ -1575,11 +1757,14 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     }
     let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify" || cmd == "doc"
     if !diagnostic && cmd != "fmt" && cmd != "test" && cmd != "pkg" && cmd != "build" { return cli_usage() }
-    let arg: str = os.argv(2)
+    cli_strict = cmd == "lint" && os.argv(2) == "--strict"
+    var first: usize = 2
+    if cli_strict { first = 3 }
+    if first >= argc { return cli_usage() }
+    let arg: str = os.argv(first)
     let flag: bool = (diagnostic && arg == "--json") || (cmd == "fmt" && arg == "--check") || (cmd == "test" && arg == "--emit-harness")
     var backend: str = "bin"
-    var first: usize = 2
-    if flag { first = 3 }
+    if flag || (cmd == "test" && arg == "--list") { first = first + 1 }
     if cmd == "build" && arg.starts_with("--target=") {
         backend = str.slice(arg, 9, arg.len)
         if backend != "bin" && backend != "wasm32" && backend != "gopkg" && backend != "native" {
@@ -1607,6 +1792,8 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         i = i + 1
     }
     let input: str = os.argv(first)
+    // A global can keep a view of argv. It cannot keep a view of a parameter.
+    cli_input_path = os.argv(first)
     if cmd == "pkg" {
         let status: i32 = cli_pkg(input)?
         return status

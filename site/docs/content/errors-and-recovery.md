@@ -113,6 +113,14 @@ func Probe(x: i64) -> i64 {
 
 On the JavaScript backend, typed error sets emit zero exception-throwing `__kd$Failure` allocations, maintaining parity with `bin`, `wasm32`, `gopkg`, `portable`, and `miri`.
 
+### With the self-hosted compiler
+
+The standalone Linux compiler builds typed error unions, including `match`, `?` widening, `Errno` and variants with data. The enums can come from other packages. It does not build `.context()` traces, and stops with a message that says so.
+
+When `main` returns a typed error, the exit status is the tag ID of the error type: for `main() -> i32 ! (IoErr | Errno | ParseError)`, a `ParseError` gives status 3.
+
+`kuda check` also compiles the program in memory, so `kuda check` and `kuda build` both report a missing case (`KD3201`), an error type outside the set (`KD3202`) and a repeated arm (`KD3206`), also for the result of a function in another package. See "Typed errors" in `kudac/standalone/README.md`.
+
 ## Optionals (`?T`) and Coalescing (`??`)
 
 Represent absent values cleanly with `?T` (`none` when empty). Use `??` for lazy fallback evaluation: the right-hand side executes only when the left side is `none`.

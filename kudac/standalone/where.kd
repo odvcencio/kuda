@@ -1,0 +1,368 @@
+pkg main
+
+// Positions for a program built with --tape. The compiler notes every call
+// instruction in a source function: its return address, the token that the
+// call belongs to and the locals in scope. placeTable writes them after the
+// code. Only runtime/tape_where.kd reads the table, and only at a stop, in
+// a trace or after a failed check. "Look inside a replay" in README.md
+// describes what a user sees.
+const PlaceWords: usize = 20
+// Marks a call that can stop a replay at its line.
+const PlaceLead: usize = 0x100000000
+var placeAt: [131072]usize
+var placeToken: [131072]usize
+var placeScope: [131072]usize
+var places: usize
+var placeStart: [32768]usize
+var placesAt: usize
+// The token of the call that the compiler emits now. Zero means the token
+// that it read last.
+var callToken: usize
+// Added to callToken for a call that the source does not show.
+const PlaceSilent: usize = 0x200000000
+// The lines on which a call of the current statement always comes first,
+// with the position of that call in the code.
+var ledLine: [256]usize
+var ledAt: [256]usize
+var ledBase: usize
+var ledCount: usize
+// Every local, also one with a type that a stop does not print: it hides an
+// outer local with the same name. `home` is that of bindLocal, and `outer`
+// is the note of the local declared before it that is still in scope.
+struct Note { name: usize, ty: usize, home: usize, outer: usize, }
+var noted: [131072]Note
+var notes: usize
+var noteStart: [32768]usize
+var noteOf: [8192]usize
+var scopeNow: usize
+// The registers that a function saves at entry, from [rbp-16] down.
+var savedMask: [32768]usize
+// Stubs of a tape build that push words before a call: the return address
+// of that call and the number of bytes up to the next return address.
+var stubReturn: [3]usize
+var stubSkip: [3]usize
+// The function whose check stubs are being written. currentFn is 0 by then.
+var stubFn: usize
+var tapeSaved: usize
+var failedAt: usize
+var breakPC: usize
+var stopPC: usize
+
+// The two private runtime packages have no positions of their own.
+func hiddenRoutine(f: usize) -> bool {
+    let ns = decls[funcs[f].decl].ns
+    return ns == systemNS || ns == netNS
+}
+// Note the call instruction that ends at pc.
+func notePlace(token: usize, lead: usize, scope: usize) {
+    if places == placeAt.len { full(token,places,"calls in a tape build") }
+    placeAt[places] = pc
+    placeToken[places] = token | lead
+    placeScope[places] = scope
+    places = places+1
+}
+func noteCall() {
+    if !taping || currentFn == 0 || hiddenRoutine(currentFn) { return }
+    var token = callToken
+    if token == 0 { token = pos-1 }
+    if token >= PlaceSilent { notePlace(token-PlaceSilent,0,noteOf[locals]); return }
+    let line = tokens[token].line
+    var lead = PlaceLead
+    for i in ledBase..ledCount { if ledLine[i] == line { lead = 0 } }
+    notePlace(token,lead,noteOf[locals])
+    if lead != 0 && ledCount < ledLine.len {
+        ledLine[ledCount] = line
+        ledAt[ledCount] = pc
+        ledCount = ledCount+1
+    }
+}
+// The jumps in this list skip the calls that follow them. The label where
+// they arrive can therefore be reached without those calls.
+func forgetLed(jumps: usize) {
+    var p = jumps
+    while p != 0 && ledCount > ledBase {
+        while ledCount > ledBase && ledAt[ledCount-1] > p { ledCount = ledCount-1 }
+        p = image32(p)
+    }
+}
+// A nested statement starts without calls before it. Afterwards the outer
+// one goes on with the calls that it had.
+func openStatement() -> usize {
+    let outer = ledBase
+    ledBase = ledCount
+    return outer
+}
+func closeStatement(outer: usize) {
+    ledCount = ledBase
+    ledBase = outer
+}
+// Called for each new local, which has the number `locals`.
+func noteLocal(name: usize, ty: usize, off: usize) {
+    if !taping || hiddenRoutine(currentFn) { return }
+    if notes+1 == noted.len { full(name,notes,"locals in a tape build") }
+    notes = notes+1
+    noted[notes] = Note.{name:name,ty:ty,home:off,outer:noteOf[locals-1]}
+    noteOf[locals] = notes
+}
+
+// The body of the runtime operation tapePlaces.
+func placesAddress() {
+    byte(0xb8)
+    placesAt = pc
+    int32(0)
+}
+// The body of tapeRegisters. The argument is the address of eight words:
+// rbx, r12 to r15, then the frame and the return address of the caller.
+func storeRegisters() {
+    raw(b"\x49\x8b\x03\x48\x89\x18\x4c\x89\x60\x08\x4c\x89\x68\x10\x4c\x89\x70\x18\x4c\x89\x78\x20")
+    raw(b"\x48\x8b\x4d\x00\x48\x89\x48\x28\x48\x8b\x4d\x08\x48\x89\x48\x30")
+}
+// Save the frame and the registers of a failed check. The return address of
+// the call in its stub is `up` bytes above the stack pointer.
+func saveFailure(up: usize) {
+    let order: [8]usize = [3,12,13,14,15,8,9,10]
+    for i in 0..order.len { memory(0x89,order[i],true,Operand.{ kind: Memory, disp: failedAt+32+i*8 }) }
+    raw(b"\x48\x89\x2c\x25"); int32(failedAt)
+    raw(b"\x48\x8b\x44\x24"); byte(up)
+    raw(b"\x48\x89\x04\x25"); int32(failedAt+8)
+    raw(b"\x48\x89\x24\x25"); int32(failedAt+24)
+}
+// Print the callers and end the program with status 70.
+func enterFailure(kind: usize) {
+    byte(0xbf); int32(kind)
+    raw(b"\x48\x89\x3c\x25"); int32(failedAt+16)
+    recorderWorker()
+    byte(0xbc); int32(tapeStack)
+    callFunction(routine(systemNS,"tapeFailed"))
+    raw(b"\x48\x8b\x24\x25"); int32(failedAt+24)
+    branch(0,trapPC)
+}
+// Stubs that need the gate. Called while the entry code is emitted.
+func installPlaces() {
+    failedAt = reserve(96)
+    // A stop without a message: see stopSilently.
+    stopPC = pc
+    saveFailure(0)
+    enterFailure(1)
+    // A call instruction that KUDA_REPLAY_BREAK has changed arrives here.
+    // The real target can be a stub that must not change any register, so
+    // push and pop all that a call can change: rax, rcx, rdx, rsi, rdi and
+    // r8 to r11.
+    breakPC = pc
+    raw(b"\x50\x51\x52\x56\x57\x41\x50\x41\x51\x41\x52\x41\x53")
+    raw(b"\x48\x89\x24\x25"); int32(tapeSaved)
+    if parallel { raw(b"\x4c\x89\x3c\x25"); int32(tapeSaved+8) }
+    recorderWorker()
+    byte(0xbc); int32(tapeStack)
+    callFunction(routine(systemNS,"tapeReached"))
+    if parallel { raw(b"\x4c\x8b\x3c\x25"); int32(tapeSaved+8) }
+    raw(b"\x48\x8b\x24\x25"); int32(tapeSaved)
+    raw(b"\x41\x5b\x41\x5a\x41\x59\x41\x58\x5f\x5e\x5a\x59\x58")
+    // Jump to the address that tapeReached has stored.
+    raw(b"\xff\x24\x25"); int32(tapeSaved+16)
+    // The reporter of failed checks, now with the callers.
+    emitReport()
+}
+// Stop with status 70. A normal build says nothing here. A tape build
+// prints the place.
+func stopSilently(cond: usize, token: usize) {
+    if !taping { branch(cond,trapPC); return }
+    var over: usize = 0
+    if cond != 0 { over = jump(cond^1) }
+    call(stopPC)
+    if currentFn != 0 && !hiddenRoutine(currentFn) { notePlace(token,0,noteOf[locals]) }
+    here(over)
+}
+
+// Seven bits in each byte, the lowest first. All but the last byte have the
+// high bit set.
+func variableLength(n: usize) {
+    var x = n
+    while x > 127 {
+        byte((x & 127) | 128)
+        x = x >> 7
+    }
+    byte(x)
+}
+// Names stand once in the table, each after a byte with its length.
+var nameBuckets: [16384]usize
+var namesFrom: usize
+var nameCount: usize
+func nameOffset(name: str) -> usize {
+    var text = name.bytes()
+    if text.len > 255 { text = text[0..255] }
+    var h = text.len
+    for c in text { h = h*131+(c as usize) }
+    h = h & 16383
+    while nameBuckets[h] != 0 {
+        let at = nameBuckets[h]
+        if image[at] as usize == text.len && image[at+1..at+1+text.len].as_str() == text.as_str() { return at-namesFrom }
+        h = (h+1) & 16383
+    }
+    // Leave room, so that a search always ends. More names stand twice.
+    if nameCount < 12288 { nameBuckets[h] = pc; nameCount = nameCount+1 }
+    let at = pc
+    byte(text.len)
+    raw(text)
+    return at-namesFrom
+}
+// `name` of a function, `Type.name` of a method.
+func placeName(d: usize) -> str {
+    let name = tokens[decls[d].name].word
+    var i = decls[d].receiver
+    if i == 0 { return name }
+    while tokens[i].word != ":" { i = i+1 }
+    while tokens[i].kind != 1 || tokens[i].word == "mut" { i = i+1 }
+    if tokens[i+1].word == "." { i = i+2 }
+    return join(tokens[i].word,".",name)
+}
+// What a stop prints for a type: 1 bool, 2 to 5 unsigned and 6 to 9 signed
+// with 1, 2, 4 and 8 bytes, 10 str, 11 slice, 0 nothing.
+func shownType(t: usize) -> usize {
+    if t == Bool { return 1 }
+    if t == String { return 10 }
+    if types[t].kind == View { return 11 }
+    if !integer(t) && types[t].kind != Enum { return 0 }
+    var code: usize = 2
+    if signed(t) { code = 6 }
+    var size = types[t].size
+    while size > 1 { size = size/2; code = code+1 }
+    return code
+}
+// Where a local is: 4*n for n bytes below the frame pointer, 4*n+1 for n
+// bytes into the argument block, 4*n+2 for register n.
+func shownHome(home: usize) -> usize {
+    if home >= RegTag { return (home-RegTag)*4+2 }
+    if home >= 0x40000000 { return (home-0x40000000)*4+1 }
+    return home*4
+}
+
+func fillWord(head: usize, i: usize, value: usize) { patch(head+i*8,value,8) }
+// The table. Runtime functions next to each other can share a record.
+//   words    see the constants in runtime/tape_where.kd
+//   files    for each source file: address of the name, length
+//   names    see nameOffset
+//   routines for each function in the order of the code, three words:
+//            start | offset in calls << 32
+//            offset in names | file << 48 | flags << 56 (1 runtime, 2 scheduler)
+//            offset in locals | saved registers << 32
+//   calls    for each call, numbers of variable length:
+//            bytes since the last return address
+//            line step (zigzag) * 4, plus 1 for a call that can stop, plus
+//            2 if other locals are in scope than at the call before
+//            only then the number of the last local in scope, from 1, or 0
+//   locals   for each local, numbers of variable length: offset in names,
+//            type, home, and how far back the next local in scope is
+func placeTable() {
+    if measureStack(routine(systemNS,"tapeReached"),0) > TapeOwn || measureStack(routine(systemNS,"tapeFailed"),0) > TapeOwn { problem("the stack of the tape is too small") }
+    let end = Base+pc
+    while pc%8 != 0 { byte(0) }
+    let head = pc
+    patch(placesAt,Base+pc,4)
+    for i in 0..PlaceWords { int64(0) }
+    var used: [256]bool
+    var names: [256]usize
+    for f in 1..nfunc+1 { if !hiddenRoutine(f) { used[tokens[decls[funcs[f].decl].name].unit] = true } }
+    for u in 1..unitCount+1 {
+        if !used[u] { continue }
+        names[u] = Base+pc
+        raw(sourceName(u).bytes())
+    }
+    while pc%8 != 0 { byte(0) }
+    fillWord(head,0,Base+pc)
+    fillWord(head,1,unitCount+1)
+    for u in 0..unitCount+1 {
+        int64(names[u])
+        if used[u] { int64(sourceName(u).len) } else { int64(0) }
+    }
+    placeStart[nfunc+1] = places
+    noteStart[nfunc+1] = notes
+    // From here on the names of locals and functions are offsets.
+    namesFrom = pc
+    fillWord(head,18,Base+pc)
+    var routineName: [32768]usize
+    for f in 1..nfunc+1 { if !hiddenRoutine(f) { routineName[f] = nameOffset(placeName(funcs[f].decl)) } }
+    for i in 1..notes+1 { noted[i].name = nameOffset(tokens[noted[i].name].word) }
+    while pc%8 != 0 { byte(0) }
+    fillWord(head,2,Base+pc)
+    let records = pc
+    let pick = pickRoutine()
+    var recordOf: [32768]usize
+    var last: usize = 0
+    for f in 1..nfunc+1 {
+        let mask = savedMask[f]<<32
+        if hiddenRoutine(f) {
+            var kind = (1<<56) | mask
+            if f == pick { kind = (3<<56) | mask }
+            if kind == last { continue }
+            last = kind
+            recordOf[f] = pc
+            int64(Base+funcs[f].offset)
+            int64((kind>>56)<<56)
+        } else {
+            last = 0
+            recordOf[f] = pc
+            int64(Base+funcs[f].offset)
+            int64(routineName[f] | (tokens[decls[funcs[f].decl].name].unit<<48))
+        }
+        int64(mask)
+    }
+    fillWord(head,3,(pc-records)/24)
+    recordOf[nfunc+1] = pc
+    int64(end)
+    int64(1<<56)
+    int64(0)
+    fillWord(head,4,Base+pc)
+    let calls = pc
+    for f in 1..nfunc+2 {
+        if recordOf[f] != 0 { patch(recordOf[f]+4,pc-calls,4) }
+        if f > nfunc || hiddenRoutine(f) { continue }
+        var from = funcs[f].offset
+        var line: usize = 0
+        var scope: usize = 0
+        for i in placeStart[f]..placeStart[f+1] {
+            let next = tokens[placeToken[i] & (PlaceLead-1)].line
+            if placeAt[i] <= from { problem("calls out of order in a tape build") }
+            variableLength(placeAt[i]-from)
+            from = placeAt[i]
+            var step = (next-line)*8
+            if next < line { step = (line-next)*8-4 }
+            line = next
+            if placeToken[i] >= PlaceLead { step = step+1 }
+            if placeScope[i] == scope { variableLength(step); continue }
+            variableLength(step+2)
+            scope = placeScope[i]
+            if scope == 0 { byte(0) } else { variableLength(scope-noteStart[f]) }
+        }
+    }
+    fillWord(head,19,Base+pc)
+    let locals = pc
+    for f in 1..nfunc+1 {
+        if hiddenRoutine(f) { continue }
+        patch(recordOf[f]+16,pc-locals,4)
+        for i in noteStart[f]+1..noteStart[f+1]+1 {
+            variableLength(noted[i].name)
+            variableLength(shownType(noted[i].ty))
+            variableLength(shownHome(noted[i].home))
+            if noted[i].outer == 0 { variableLength(i-noteStart[f]) } else { variableLength(i-noted[i].outer) }
+        }
+    }
+    for i in 0..3 {
+        fillWord(head,5+i*2,stubReturn[i])
+        fillWord(head,6+i*2,stubSkip[i])
+    }
+    fillWord(head,11,tapeSaved)
+    fillWord(head,12,tapeStack)
+    fillWord(head,13,failedAt)
+    fillWord(head,14,Base+breakPC)
+    if parallel {
+        fillWord(head,15,fiberBase)
+        fillWord(head,16,decls[lookup(netNS,"state")].address)
+        fillWord(head,17,decls[lookup(netNS,"stack")].address)
+    }
+}
+// The scheduler function that makes system calls for all branches.
+func pickRoutine() -> usize {
+    if !parallel { return 0 }
+    return routine(netNS,"Pick")
+}

@@ -1,0 +1,460 @@
+#!/usr/bin/env -S kuda run
+
+// Typed errors of the standard library. Supply the standalone compiler and run
+// this from the top folder of the source tree. For each module, one program
+// calls the typed functions, names every error in a match without `_` and
+// prints what it got. Then the test blocks of each module run.
+var pool: [262144]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func prints(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    let out = path("program")
+    if !save(src, source) { return false }
+    fs.unlink(out)
+    let check: [5]str = ["-i", "PATH=", compiler, "check", src]
+    if run("/usr/bin/env", check) != 0 { eprintln("FAIL checking {}\n{}", name, text()); return false }
+    let build: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]
+    if run("/usr/bin/env", build) != 0 { eprintln("FAIL building {}\n{}", name, text()); return false }
+    let none_: [0]str = []
+    let rc = run(out, none_[..])
+    if rc != 0 || text() != want {
+        eprintln("FAIL {}: status {}, output [{}], expected [{}]", name, rc, text(), want)
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+func texts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.text: numbers", """
+        pkg app
+        import std.text
+        func show(s: []u8) uses /io/stdout:wo {
+            match text.ParseInt(s) {
+                Result.Ok(v) => println("{}", v),
+                text.NumberErr.Empty => println("empty"),
+                text.NumberErr.BadDigit(at) => println("no digit at {}", at),
+                text.NumberErr.Range => println("range"),
+            }
+        }
+        func other(kind: usize, s: []u8) -> f64 ! text.NumberErr {
+            if kind == 0 { return text.ParseUint(s)? as f64 }
+            if kind == 1 { return text.ParseHex(s)? as f64 }
+            return text.ParseFloat(s)?
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            show(b"-42")
+            show(b"")
+            show(b"12a")
+            show(b"9223372036854775808")
+            let good: [3][]u8 = [b"7", b"0xff", b"2.5"]
+            let bad: [3][]u8 = [b"-7", b"0xfg", b"2.5.1"]
+            for i in 0..3 {
+                println("{} {}", other(i, good[i]) ?? 0.0, match other(i, bad[i]) { text.NumberErr.BadDigit(at) => at, _ => 99, })
+            }
+            return 0
+        }
+        """, "-42\nempty\nno digit at 2\nrange\n7.000000 0\n255.000000 3\n2.500000 3\n") &&
+        prints("std.text: decoders", """
+        pkg app
+        import std.text
+        func show(kind: usize, s: []u8, mut out: []mut u8) uses /io/stdout:wo {
+            var r = text.FromBase64(s, out)
+            if kind == 1 { r = text.FromBase64Url(s, out) }
+            if kind == 2 { r = text.FromUrl(s, out) }
+            if kind == 3 { r = text.FromForm(s, out) }
+            match r {
+                Result.Ok(v) => println("[{}]", v.as_str()),
+                text.CodecErr.Truncated => println("cut"),
+                text.CodecErr.BadByte(at) => println("byte {}", at),
+                text.CodecErr.Short => println("short"),
+            }
+        }
+        func runes(s: []u8) uses /io/stdout:wo {
+            var at: usize = 0
+            while true {
+                match text.NextCodepoint(s, at) {
+                    Result.Ok(c) => { println("{}", c.value); at = c.next }
+                    text.Utf8Err.End => { println("end"); break }
+                    text.Utf8Err.Truncated => { println("cut at {}", at); break }
+                    text.Utf8Err.Invalid => { println("invalid at {}", at); break }
+                }
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var out: [8]u8
+            show(0, b"aGk=", out[..])
+            show(0, b"aGk", out[..])
+            show(0, b"a*k=", out[..])
+            show(0, b"aGk=", out[0..1])
+            show(1, b"aGk", out[..])
+            show(2, b"a%20b+c", out[..])
+            show(3, b"a%20b+c", out[..])
+            show(3, b"a%2", out[..])
+            show(2, b"a%zz", out[..])
+            runes(b"a\\xc3\\xa9")
+            runes(b"a\\xc3")
+            runes(b"\\xffa")
+            return 0
+        }
+        """, "[hi]\ncut\nbyte 1\nshort\n[hi]\n[a b+c]\n[a b c]\ncut\nbyte 2\n97\n233\nend\n97\ncut at 1\ninvalid at 0\n")
+}
+
+func jsons() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.json", """
+        pkg app
+        import std.json
+        enum KindErr { NotNumber }
+        func port(doc: []u8) -> i64 ! (json.JsonErr | json.KeyErr | KindErr) {
+            let span = json.Field(doc, b"port")?
+            if doc[span.start] == 34u8 { fail KindErr.NotNumber }
+            let n = json.ReadI64(doc, span.start)?
+            if n.end != span.end { fail json.JsonErr.Syntax(n.end) }
+            return n.val
+        }
+        func show(doc: []u8) uses /io/stdout:wo {
+            match port(doc) {
+                Result.Ok(v) => println("port {}", v),
+                json.KeyErr.Missing => println("missing"),
+                KindErr.NotNumber => println("not a number"),
+                json.JsonErr.End => println("cut"),
+                json.JsonErr.Syntax(at) => println("syntax {}", at),
+                json.JsonErr.Range(at) => println("range {}", at),
+                json.JsonErr.Depth(at) => println("depth {}", at),
+            }
+        }
+        func main() -> i32 ! json.JsonErr uses /io/stdout:wo {
+            show(b"{\\"host\\": [1, {}], \\"port\\": 8080}")
+            show(b"{\\"host\\": \\"port\\"}")
+            show(b"{\\"port\\": \\"80\\"}")
+            show(b"{\\"port\\": 80")
+            show(b"{\\"port\\"")
+            show(b"{\\"port\\": 8.5}")
+            show(b"{\\"port\\": 99999999999999999999}")
+            var deep: [80]u8
+            for i in 0..deep.len { deep[i] = 91u8 }
+            let head: []u8 = b"{\\"a\\":"
+            for i in 0..head.len { deep[i] = head[i] }
+            show(deep[..])
+            var out: [16]u8
+            var w = json.JsonInit(out.len)
+            json.ArrBegin(&mut w, out[..])
+            json.BoolVal(&mut w, out[..], true)
+            for _i in 0..2 {
+                match json.JsonText(&w, out[..]) {
+                    Result.Ok(v) => println("{}", v.as_str()),
+                    json.JsonWriteErr.Short => println("short"),
+                    json.JsonWriteErr.Unbalanced => println("open"),
+                }
+                json.ArrEnd(&mut w, out[..])
+            }
+            println("{}", json.ReadBool(b"false", 0)?.val)
+            println("{}", json.ReadString(b" \\"ab\\"", 0)?.end)
+            return 0
+        }
+        """, "port 8080\nmissing\nnot a number\nport 80\ncut\nsyntax 10\nrange 9\ndepth 69\nopen\n[true]\nfalse\n5\n")
+}
+
+func paths() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.path", """
+        pkg app
+        import std.path
+        func show(p: []u8, mut out: []mut u8) uses /io/stdout:wo {
+            match path.Normalize(p, out) {
+                Result.Ok(v) => println("{}", v.as_str()),
+                path.PathErr.Short => println("short"),
+                path.PathErr.TooDeep => println("deep"),
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var out: [200]u8
+            var deep: [130]u8
+            for i in 0..deep.len { deep[i] = b"a/"[i % 2] }
+            show(b"/usr/./lib/..//bin/", out[..])
+            show(b"/usr/bin", out[0..7])
+            show(deep[..], out[..])
+            return 0
+        }
+        """, "/usr/bin\nshort\ndeep\n")
+}
+
+func times() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.time", """
+        pkg app
+        import std.time
+        func seconds(s: []u8) -> i64 ! time.TimeErr {
+            let t = time.ParseInstant(s)?
+            return t.seconds
+        }
+        func show(s: []u8) uses /io/stdout:wo {
+            match seconds(s) {
+                Result.Ok(v) => println("{}", v),
+                time.TimeErr.Syntax(at) => println("syntax {}", at),
+                time.TimeErr.Range => println("range"),
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            show(b"1970-01-02")
+            show(b"1970-01-01T01:00:00+01:00")
+            show(b"1970-13-02")
+            show(b"1970-1-02")
+            show(b"1970-01-01T01:00:00")
+            println("{}", match time.ParseDate(b"2001-02-29") { time.TimeErr.Range => "no such day", _ => "?", })
+            println("{}", match time.ParseTimestamp(b"2001-02-28") { time.TimeErr.Syntax(at) => at, _ => 0usize, })
+            return 0
+        }
+        """, "86400\n0\nrange\nsyntax 6\nsyntax 19\nno such day\n10\n")
+}
+
+func decimals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.decimal", """
+        pkg app
+        import std.decimal
+        func bill(net: i64, bps: i64, people: i64, scale: u8) -> i64 ! decimal.DecimalErr {
+            let tax = decimal.Dec64.{ scaled: decimal.Fee(net, bps)?, scale: scale }
+            let sum = decimal.Dec64FromCents(net).Add(tax)?
+            return decimal.Share(sum.scaled, people)?
+        }
+        func show(net: i64, bps: i64, people: i64, scale: u8) uses /io/stdout:wo {
+            match bill(net, bps, people, scale) {
+                Result.Ok(v) => println("{}", v),
+                decimal.DecimalErr.Scale => println("scale"),
+                decimal.DecimalErr.Overflow => println("overflow"),
+                decimal.DecimalErr.NoParts => println("no parts"),
+            }
+        }
+        func main() -> i32 ! decimal.DecimalErr uses /io/stdout:wo {
+            show(10000, 1900, 7, 2)
+            show(10000, 1900, 0, 2)
+            show(10000, 1900, 7, 3)
+            show(9223372036854775807, 1900, 7, 2)
+            println("{}", decimal.Discount(10000, 250)?)
+            return 0
+        }
+        """, "1700\nno parts\nscale\noverflow\n9750\n")
+}
+
+func wires() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.wire", """
+        pkg app
+        import std.wire
+        func show(s: []u8) uses /io/stdout:wo {
+            var r = wire.NewByteReader(s)
+            let a = wire.ReadU16BE(&mut r)
+            let b = wire.ReadUvarint(&mut r)
+            match r.Check() {
+                Result.Ok => println("{} {}", a, b),
+                wire.WireErr.End => println("end"),
+                wire.WireErr.Overflow => println("overflow"),
+                wire.WireErr.Short => println("short"),
+            }
+        }
+        func header(h: wire.CellbinHeader) uses /io/stdout:wo {
+            match wire.CheckCellbinHeader(h) {
+                Result.Ok => println("header"),
+                wire.HeaderErr.Magic => println("magic"),
+                wire.HeaderErr.Version(v) => println("version {}", v),
+                wire.HeaderErr.Size(n) => println("size {}", n),
+                wire.HeaderErr.Alignment(n) => println("alignment {}", n),
+            }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            show(b"\\x01\\x02\\xac\\x02")
+            show(b"\\x01\\x02\\xac")
+            show(b"\\x01\\x02\\x80\\x00")
+            println("{}", wire.DecodeUvarint(b"\\xac\\x02") ?? 0)
+            println("{}", match wire.DecodeUvarint(b"\\xac") { wire.WireErr.End => "end", _ => "?", })
+            var out: [3]u8
+            var w = wire.NewByteWriter(out[..])
+            wire.WriteU16LE(&mut w, 7)
+            println("{}", (w.Written() ?? b"").len)
+            wire.WriteU16LE(&mut w, 7)
+            println("{}", match w.Written() { wire.WireErr.Short => "short", _ => "?", })
+            header(wire.CellbinHeader.{ alignment: 4096 })
+            header(wire.CellbinHeader.{ alignment: 4096, version: 3 })
+            header(wire.CellbinHeader.{ alignment: 5 })
+            println("{}", match wire.CheckGsxmHeader(wire.GsxmHeader.{ magic: 5 }) { wire.HeaderErr.Magic => "magic", _ => "?", })
+            println("{}", match wire.CheckGsxmHeader(wire.GsxmHeader.{ payload_size: 99999999 }) { wire.HeaderErr.Size(n) => n, _ => 0u32, })
+            return 0
+        }
+        """, "258 300\nend\noverflow\n300\nend\n2\nshort\nheader\nversion 3\nalignment 5\nmagic\n99999999\n")
+}
+
+func https() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.http: requests", """
+        pkg app
+        import std.http
+        import std.text
+        func status(r: http.Request ! (http.RequestErr | http.ReceiveErr | Errno)) -> i32 {
+            return match r {
+                Result.Ok(_) => 200,
+                http.RequestErr.Malformed => 400,
+                http.RequestErr.Incomplete => 0,
+                http.ReceiveErr.Closed => 1,
+                http.ReceiveErr.Timeout => 408,
+                http.ReceiveErr.TooLarge => 413,
+                .Errno(code) => -code,
+            }
+        }
+        func main() -> i32 ! (http.AcceptErr | Errno) uses /net/tcp:rw, /io/stdout:wo {
+            let l = http.Bind("127.0.0.1:0")?
+            var name: [32]u8
+            var b = text.NewStringBuilder(name[..])
+            b.Append("127.0.0.1:")
+            b.AppendU64(l.LocalPort()? as u64)
+            var buf: [48]u8
+            let sent: [6][]u8 = [b"GET / HTTP/1.1\\r\\n\\r\\n", b"GET / HTTP", b"HELLO\\r\\n", b"", b"GET /0123456789012345678901234567890123456789012345", b"wait"]
+            for i in 0..sent.len {
+                let peer = net.dial(b.String())?
+                let fd = l.AcceptClient(1000)?
+                if sent[i].len > 0 { net.write(peer, sent[i])? }
+                if i != 5 { net.close(peer) }
+                println("{}", status(http.Receive(fd, buf[..], 200)))
+                net.close(fd)
+                if i == 5 { net.close(peer) }
+            }
+            match l.AcceptClient(10) {
+                Result.Ok(_) => println("a client"),
+                http.AcceptErr.Timeout => println("nobody"),
+                .Errno(code) => println("error {}", code),
+            }
+            println("{}", status(http.Receive(-1, buf[..], 10)) < 0)
+            return 0
+        }
+        """, "200\n0\n400\n1\n413\n408\nnobody\ntrue\n") &&
+        prints("std.http: fields and ranges", """
+        pkg app
+        import std.http
+        func field(r: &http.Request, key: []u8) uses /io/stdout:wo {
+            var out: [4]u8
+            match r.QueryValue(key, out[..]) {
+                Result.Ok(v) => println("[{}]", v.as_str()),
+                http.FieldErr.Missing => println("missing"),
+                http.FieldErr.BadEscape(at) => println("escape {}", at),
+                http.FieldErr.Short => println("short"),
+            }
+        }
+        func span(value: []u8) uses /io/stdout:wo {
+            match http.Range(value, 100) {
+                Result.Ok(s) => println("{}..{}", s.first, s.end),
+                http.RangeErr.Syntax => println("syntax"),
+                http.RangeErr.Unsatisfiable => println("416"),
+            }
+        }
+        func main() -> i32 ! http.RequestErr uses /io/stdout:wo {
+            let r = http.Decode(0, b"GET /f?a=1+2&b=x%2&c=12345 HTTP/1.1\\r\\nCookie: s=9\\r\\n\\r\\n")?
+            field(&r, b"a")
+            field(&r, b"z")
+            field(&r, b"b")
+            field(&r, b"c")
+            span(b"bytes=-10")
+            span(b"bytes=9-3")
+            span(b"bytes=100-")
+            match http.Decode(0, b"GET /f") {
+                Result.Ok(_) => println("a request"),
+                http.RequestErr.Malformed => println("malformed"),
+                http.RequestErr.Incomplete => println("incomplete"),
+            }
+            return 0
+        }
+        """, "[1 2]\nmissing\nescape 1\nshort\n90..100\nsyntax\n416\nincomplete\n")
+}
+
+// The compiler always loads its own std.text, so the tests of the source file
+// run under another package name.
+func renamed() -> str uses /fs:rw {
+    let copy = path("text.kd")
+    let fd = fs.open_ro("stdlib/text.kd")
+    if fd.err != 0 { return "" }
+    let read = fs.pread(fd.val, 0, output[..])
+    fs.close(fd.val)
+    if read.err != 0 || read.val == output.len { return "" }
+    let all = output[0..read.val].as_str()
+    let clause = "\npkg std.text\n"
+    for i in 0..all.len {
+        if i + clause.len > all.len { return "" }
+        if all[i..i + clause.len] == clause {
+            if !save(copy, cat(all[0..i], cat("\npkg local\n", all[i + clause.len..all.len]))) { return "" }
+            return copy
+        }
+    }
+    return ""
+}
+
+func blocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let modules: [7]str = ["decimal", "http", "json", "path", "text", "time", "wire"]
+    for m in modules {
+        var file = cat("stdlib/", cat(m, ".kd"))
+        if m == "text" { file = renamed() }
+        let args: [5]str = ["-i", "PATH=", compiler, "test", file]
+        if run("/usr/bin/env", args) != 0 || !contains(text(), " failed=0") || contains(text(), "tests=0 ") {
+            eprintln("FAIL tests in std.{}: [{}]", m, text())
+            return false
+        }
+        println("PASS the test blocks of std.{}", m)
+    }
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return texts() && jsons() && paths() && times() && decimals() && wires() && https() && blocks()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_stdlib path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-stdlib.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok { eprintln("FAIL standard library suite, last output [{}]", last) }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok { return 1 }
+    return 0
+}

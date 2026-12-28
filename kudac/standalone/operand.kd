@@ -1,0 +1,802 @@
+pkg main
+
+// Pending operands for Linux/amd64 and macOS. The code generator describes a
+// value or a place here and emits the instruction when it knows the consumer.
+// Any other emission first settles the pending operand into rax, where the
+// one-pass generator and the hand-written sequences expect it. On macOS
+// arm64_operand.kd emits the instructions, and x0 stands for rax, x1 for rcx
+// and x7 for rdi. Linux/arm64 never leaves an operand pending.
+const (
+    Settled: usize = 0
+    Memory: usize = 1
+    Held: usize = 2
+    Number: usize = 3
+    Truth: usize = 4
+    Passed: usize = 5
+    RegTag: usize = 0x80000000
+)
+// A register is stored as its number plus one where 0 means none.
+struct Operand {
+    kind: usize,
+    base: usize,   // Memory: base register + 1. Held: register. Truth: condition.
+    index: usize,  // Memory: index register + 1. Truth: jumps taken when true.
+    scale: usize,  // Memory: log2 of the scale. Held: declared type. Truth: jumps taken when false.
+    disp: usize,   // Memory and Passed: displacement. Number: the value.
+    ty: usize,     // type to load, or 0 when the operand is an address or a place
+    text: usize,   // literal + 1 that disp is relative to
+    owner: usize,  // candidate + 1 whose slot this is
+}
+var pend: Operand
+
+func inMemory(reg: usize, disp: usize) -> Operand { return Operand.{ kind: Memory, base: reg+1, disp: disp } }
+func inFrame(off: usize) -> Operand {
+    if arm64 {
+        if shape.exact { return inMemory(ArmZero,shape.lowered-off) }
+        return inMemory(ArmFrame,0-off)
+    }
+    if shape.exact { return inMemory(4,shape.lowered-off) }
+    return inMemory(5,0-off)
+}
+func inRegister(reg: usize) -> Operand { return Operand.{ kind: Held, base: reg, scale: U64, ty: U64 } }
+func constant(n: usize) -> Operand { return Operand.{ kind: Number, disp: n } }
+func loaded(place: Operand, t: usize) -> Operand {
+    var p = place
+    p.ty = t
+    return p
+}
+func integer(t: usize) -> bool { return t >= Bool && t <= I64 }
+func near(n: usize) -> bool { return n+128 < 256 }
+func signed32(n: usize) -> bool { return n+0x80000000 < 0x100000000 }
+
+// Every canonical value of a is also canonical for b.
+func fits(a: usize, b: usize) -> bool {
+    if a == b { return true }
+    if !integer(a) || !integer(b) { return false }
+    if signed(a) { return signed(b) && types[a].size <= types[b].size }
+    if signed(b) { return types[a].size < types[b].size }
+    return types[a].size <= types[b].size
+}
+// A register local holds the canonical value of its declared type.
+func direct(p: Operand) -> bool { return p.kind == Held && p.ty != 0 && fits(p.scale,p.ty) }
+func usesRax(p: Operand) -> bool { return p.kind == Memory && (p.base == 1 || p.index == 1) }
+func narrowed(n: usize, t: usize) -> usize {
+    let size = types[t].size
+    if size == 1 { if signed(t) { return ((n as i8) as i64) as usize }
+        return n & 255 }
+    if size == 2 { if signed(t) { return ((n as i16) as i64) as usize }
+        return n & 65535 }
+    if size == 4 { if signed(t) { return ((n as i32) as i64) as usize }
+        return n & 0xffffffff }
+    return n
+}
+
+// Encode one or two opcode bytes with a register and a memory operand.
+func memory(code: usize, reg: usize, wide: bool, m: Operand) {
+    if arm64 { problem("an amd64 instruction in an arm64 program") }
+    var rex: usize = 0
+    if wide { rex = 72 }
+    if reg > 7 { rex = rex | 68 }
+    if m.index > 8 { rex = rex | 66 }
+    if m.base > 8 { rex = rex | 65 }
+    if rex != 0 { byte(rex) }
+    if code > 255 { byte(code>>8) }
+    byte(code & 255)
+    let r = (reg & 7)<<3
+    if m.base == 0 {
+        byte(r | 4)
+        if m.index == 0 { byte(37) }
+        else { byte((m.scale<<6) | (((m.index-1) & 7)<<3) | 5) }
+        displacement(m)
+        return
+    }
+    let b = (m.base-1) & 7
+    var mode: usize = 128
+    if m.text == 0 {
+        if m.disp == 0 && b != 5 { mode = 0 }
+        else if near(m.disp) { mode = 64 }
+    }
+    if m.index != 0 { byte(mode | r | 4); byte((m.scale<<6) | (((m.index-1) & 7)<<3) | b) }
+    else if b == 4 { byte(mode | r | 4); byte(36) }
+    else { byte(mode | r | b) }
+    if mode == 64 { byte(m.disp & 255) }
+    else if mode == 128 { displacement(m) }
+}
+func displacement(m: Operand) {
+    if m.text != 0 { reference(m.text-1,m.disp) }
+    int32(m.disp)
+}
+func registers(code: usize, reg: usize, rm: usize, wide: bool) {
+    if arm64 { problem("an amd64 instruction in an arm64 program") }
+    var rex: usize = 0
+    if wide { rex = 72 }
+    if reg > 7 { rex = rex | 68 }
+    if rm > 7 { rex = rex | 65 }
+    if rex != 0 { byte(rex) }
+    if code > 255 { byte(code>>8) }
+    byte(code & 255)
+    byte(192 | ((reg & 7)<<3) | (rm & 7))
+}
+func immediate(reg: usize, n: usize) {
+    if arm64 { armNumber(reg,n); return }
+    if n <= 0xffffffff {
+        if reg > 7 { byte(65) }
+        byte(184+(reg & 7))
+        int32(n)
+    } else if signed32(n) { registers(0xc7,0,reg,true); int32(n) }
+    else {
+        if reg > 7 { byte(73) } else { byte(72) }
+        byte(184+(reg & 7))
+        int64(n)
+    }
+}
+// Copy a register and extend the low bytes of type t.
+func move(to: usize, from: usize, t: usize) {
+    if arm64 { armMove(to,from,t); return }
+    let n = types[t].size
+    if n == 1 { if signed(t) { registers(0x0fbe,to,from,true) } else { registers(0x0fb6,to,from,false) } }
+    else if n == 2 { if signed(t) { registers(0x0fbf,to,from,true) } else { registers(0x0fb7,to,from,false) } }
+    else if n == 4 { if signed(t) { registers(0x63,to,from,true) } else { registers(0x8b,to,from,false) } }
+    else if to != from { registers(0x8b,to,from,true) }
+}
+func load(reg: usize, m: Operand, t: usize) {
+    if arm64 { armLoadFrom(reg,m,t); return }
+    let n = types[t].size
+    if n == 1 { if signed(t) { memory(0x0fbe,reg,true,m) } else { memory(0x0fb6,reg,false,m) } }
+    else if n == 2 { if signed(t) { memory(0x0fbf,reg,true,m) } else { memory(0x0fb7,reg,false,m) } }
+    else if n == 4 { if signed(t) { memory(0x63,reg,true,m) } else { memory(0x8b,reg,false,m) } }
+    else if n == 8 { memory(0x8b,reg,true,m) }
+}
+func loadAddress(reg: usize, m: Operand) {
+    if arm64 { armPlaceOf(reg,m); return }
+    if m.base == 0 && m.index == 0 {
+        if reg > 7 { byte(65) }
+        byte(184+(reg & 7))
+        displacement(m)
+    } else if m.disp == 0 && m.text == 0 && (m.base == 0 || m.index == 0) && m.scale == 0 {
+        move(reg,m.base+m.index-1,U64)
+    } else { memory(0x8d,reg,true,m) }
+}
+// The argument block is reached through the pointer saved in slot 8.
+func reach(p: Operand, scratch: usize) -> Operand {
+    if p.kind != Passed { return p }
+    loadWord(scratch,pointerSlot())
+    var m = p
+    m.kind = Memory
+    m.base = scratch+1
+    return m
+}
+// Put the value, or the address when ty is 0, into a register. No other
+// register changes except rax for a pending condition.
+func fetch(reg: usize, p: Operand) {
+    if p.kind == Settled { move(reg,0,U64) }
+    else if p.kind == Number { immediate(reg,p.disp) }
+    else if p.kind == Truth { truthValue(p); move(reg,0,U64) }
+    else if p.kind == Held {
+        if p.ty == 0 { misplaced = true }
+        if p.ty == 0 || direct(p) { move(reg,p.base,U64) }
+        else { move(reg,p.base,p.ty) }
+    } else {
+        if p.ty == 0 { expose(p.owner) }
+        let m = reach(p,reg)
+        if p.ty == 0 { loadAddress(reg,m) }
+        else { load(reg,m,p.ty) }
+    }
+}
+func settle() {
+    if pend.kind == Settled { return }
+    let p = pend
+    pend.kind = Settled
+    fetch(0,p)
+}
+// Forget a value that no later code reads.
+func drop() {
+    if pend.kind == Truth && (pend.index != 0 || pend.scale != 0) { settle() }
+    pend.kind = Settled
+}
+func truthValue(p: Operand) {
+    if arm64 { armFlag(p.base); armMark(0) }
+    else {
+        byte(15); byte(144+p.base); byte(192)
+        raw(b"\x0f\xb6\xc0")
+    }
+    if p.index == 0 && p.scale == 0 { return }
+    let end = jump(0)
+    var second: usize = 0
+    if p.scale != 0 {
+        here(p.scale)
+        immediate(0,0)
+        if p.index != 0 { second = jump(0) }
+    }
+    if p.index != 0 { here(p.index); immediate(0,1) }
+    here(end)
+    here(second)
+}
+// Turn the current value into a condition for a jump.
+func truth() {
+    if pend.kind == Truth { return }
+    test()
+    pend = Operand.{ kind: Truth, base: 5 }
+}
+func testValue() {
+    if pend.kind == Truth { return }
+    let p = pend
+    pend.kind = Settled
+    if arm64 { armTest(armSource(p,0)); return }
+    if direct(p) { registers(0x85,p.base,p.base,true); return }
+    if (p.kind == Memory || p.kind == Passed) && p.ty != 0 {
+        let n = types[p.ty].size
+        if n == 1 || n == 4 || n == 8 { compareNumber(reach(p,0),0,n); return }
+    }
+    if p.kind != Settled { fetch(0,p) }
+    raw(b"\x48\x85\xc0")
+}
+// Append jump list b to list a. The jumps of one list are linked through
+// their displacement fields until the target is known.
+func joined(a: usize, b: usize) -> usize {
+    if a == 0 { return b }
+    if arm64 { return armJoined(a,b) }
+    var p = a
+    while image32(p) != 0 { p = image32(p) }
+    patch(p,b,4)
+    return a
+}
+func image32(at: usize) -> usize {
+    return (image[at] as usize) | ((image[at+1] as usize)<<8) | ((image[at+2] as usize)<<16) | ((image[at+3] as usize)<<24)
+}
+func conditionalJump(cond: usize) -> usize {
+    let p = pend
+    pend.kind = Settled
+    var cc = p.base
+    var out = p.index
+    var fall = p.scale
+    if cond == 4 { cc = cc ^ 1; out = p.scale; fall = p.index }
+    if arm64 {
+        let at = armJump(cc)
+        jumpNext[at/4] = out as u32
+        here(fall)
+        return at
+    }
+    byte(15); byte(128+cc)
+    let mark = pc
+    int32(out)
+    here(fall)
+    return mark
+}
+// && and || keep their operands as jumps, so a condition needs no value.
+// The left operand starts at token begin. It decided against the jump
+// where the right operand runs.
+func shortCircuit(op: str, prec: usize, left: usize, begin: usize) {
+    test()
+    var skip: usize = 0
+    if op == "&&" { skip = jump(4) } else { skip = jump(5) }
+    let before = factCount
+    assume(begin,pos-1,op == "&&")
+    let rhs = expr(Bool,prec+1)
+    factCount = before
+    checkOperands(op,left,rhs)
+    loadValue(rhs)
+    truth()
+    if op == "&&" { pend.scale = joined(pend.scale,skip) }
+    else { pend.index = joined(pend.index,skip) }
+    place = false
+}
+
+// Group 1 arithmetic: add 0, or 1, and 4, sub 5, xor 6, cmp 7.
+func arith(k: usize, reg: usize, m: Operand, wide: bool) {
+    if arm64 {
+        var to = reg
+        if k == 7 { to = ArmZero }
+        armArith(k,to,reg,m,wide)
+        return
+    }
+    if m.kind == Number {
+        var n = m.disp
+        if !wide { n = narrowed(n,I32) }
+        if near(n) { registers(0x83,k,reg,wide); byte(n & 255) }
+        else if signed32(n) { registers(0x81,k,reg,wide); int32(n) }
+        else { immediate(1,n); registers(k*8+3,reg,1,true) }
+        return
+    }
+    if m.kind == Settled { registers(k*8+3,reg,0,wide); return }
+    if direct(m) { registers(k*8+3,reg,m.base,wide); return }
+    if m.kind == Memory && m.ty != 0 && (types[m.ty].size == 8 || (!wide && types[m.ty].size == 4)) {
+        memory(k*8+3,reg,wide,m)
+        return
+    }
+    fetch(1,m)
+    registers(k*8+3,reg,1,wide)
+}
+func compareNumber(m: Operand, n: usize, size: usize) {
+    if arm64 { armCompareNumber(m,n,size); return }
+    if size == 1 { memory(0x80,7,false,m); byte(n & 255); return }
+    var value = n
+    if size == 4 { value = narrowed(n,I32) }
+    if near(value) { memory(0x83,7,size == 8,m); byte(value & 255) }
+    else { memory(0x81,7,size == 8,m); int32(value) }
+}
+// Set the flags for a - b. Both hold 64-bit canonical values.
+func compareOperands(a: Operand, b: Operand) {
+    if direct(a) { arith(7,a.base,b,true); return }
+    if !arm64 && a.kind == Memory && types[a.ty].size == 8 && b.kind == Number && signed32(b.disp) { compareNumber(a,b.disp,8); return }
+    fetch(0,a)
+    arith(7,0,b,true)
+}
+func power(n: usize) -> usize {
+    var k: usize = 0
+    var x: usize = 1
+    while k < 64 && x != n {
+        x = x+x
+        k = k+1
+    }
+    return k
+}
+func shift(op: usize, reg: usize, n: usize, wide: bool) {
+    if n == 0 { return }
+    if op == 4 && n == 1 { registers(3,reg,reg,wide); return }
+    registers(0xc1,op,reg,wide)
+    byte(n)
+}
+func multiply(reg: usize, from: usize, n: usize, wide: bool) {
+    if arm64 { armMultiply(reg,from,n); return }
+    let k = power(n)
+    if k < 32 {
+        if wide { move(reg,from,U64) } else { move(reg,from,U32) }
+        shift(4,reg,k,wide)
+    }
+    else if near(n) { registers(0x6b,reg,from,wide); byte(n & 255) }
+    else if signed32(n) || !wide { registers(0x69,reg,from,wide); int32(n) }
+    else { immediate(1,n); move(reg,from,U64); registers(0x0faf,reg,1,true) }
+}
+
+// Block moves use xmm0 and rdx for up to 128 bytes, and rep movsb above.
+func zero(m: Operand, n: usize) {
+    if arm64 { armFill(m,n); return }
+    var p = m
+    if n > 128 {
+        loadAddress(7,m)
+        raw(b"\x31\xc0\xb9"); int32(n)
+        raw(b"\xf3\xaa")
+        return
+    }
+    var left = n
+    if left > 15 { raw(b"\x0f\x57\xc0") }
+    while left > 0 {
+        var step: usize = 1
+        if left > 15 { step = 16; memory(0x0f11,0,false,p) }
+        else if left > 7 { step = 8; memory(0xc7,0,true,p); int32(0) }
+        else if left > 3 { step = 4; memory(0xc7,0,false,p); int32(0) }
+        else { memory(0xc6,0,false,p); byte(0) }
+        p.disp = p.disp+step
+        left = left-step
+    }
+}
+func blockCopy(to: Operand, from: Operand, n: usize) {
+    if arm64 { armCopy(to,from,n); return }
+    if n > 128 {
+        loadAddress(6,from)
+        loadAddress(7,to)
+        byte(185); int32(n)
+        raw(b"\xf3\xa4")
+        return
+    }
+    var a = from
+    var b = to
+    var left = n
+    while left > 0 {
+        var step: usize = 1
+        if left > 15 { step = 16; memory(0x0f10,0,false,a); memory(0x0f11,0,false,b) }
+        else if left > 7 { step = 8; memory(0x8b,2,true,a); memory(0x89,2,true,b) }
+        else if left > 3 { step = 4; memory(0x8b,2,false,a); memory(0x89,2,false,b) }
+        else if left > 1 { step = 2; memory(0x0fb7,2,false,a); byte(102); memory(0x89,2,false,b) }
+        else { memory(0x0fb6,2,false,a); memory(0x88,2,false,b) }
+        a.disp = a.disp+step
+        b.disp = b.disp+step
+        left = left-step
+    }
+}
+
+// The last sum in rax, as the range of its lea instruction, or the last
+// result in x0. Whatever moves pc back clears it, because another instruction
+// can end at the same place.
+var sumAt: usize
+var sumEnd: usize
+// Move the value in rax to register r. No later code reads it from rax, so
+// a sum that was computed by the last instruction is computed in r instead.
+func takeResult(r: usize) {
+    if sumEnd != pc || labelPC == pc || r == 0 { move(r,0,U64); return }
+    if arm64 { image[sumAt] = image[sumAt] | (r as u8); sumEnd = 0; return }
+    if r > 7 { image[sumAt] = image[sumAt] | 4 }
+    image[sumAt+2] = image[sumAt+2] | (((r & 7)<<3) as u8)
+    sumEnd = 0
+}
+
+// Store the pending value, or copy the block it points at, to a place.
+func store(dest: Operand, t: usize) {
+    var v = pend
+    pend.kind = Settled
+    if block(t) {
+        if v.kind == Settled { v = inMemory(0,0) }
+        else if (v.kind != Memory && v.kind != Passed) || v.ty != 0 { fetch(0,v); v = inMemory(0,0) }
+        let from = reach(v,1)
+        blockCopy(reach(dest,7),from,types[t].size)
+        return
+    }
+    let n = types[t].size
+    if v.kind == Truth { truthValue(v); v.kind = Settled }
+    if dest.kind == Held {
+        if v.kind == Number { immediate(dest.base,narrowed(v.disp,t)); return }
+        if v.kind == Settled { if n == 8 || (arm64 && armCanonical(t)) { takeResult(dest.base) } else { move(dest.base,0,t) } return }
+        if v.kind == Held && v.ty != 0 {
+            if direct(v) && fits(v.scale,t) { move(dest.base,v.base,U64) }
+            else if n <= types[v.ty].size { move(dest.base,v.base,t) }
+            else { fetch(dest.base,v) }
+            return
+        }
+        if v.ty != 0 && n <= types[v.ty].size { v.ty = t }
+        fetch(dest.base,v)
+        if v.ty != t && !fits(v.ty,t) { move(dest.base,dest.base,t) }
+        return
+    }
+    if n != 1 && n != 2 && n != 4 && n != 8 { problem("invalid store") }
+    let m = reach(dest,7)
+    if arm64 {
+        var from: usize = 0
+        if v.kind == Number {
+            from = ArmZero
+            v.disp = narrowed(v.disp,t)
+            if v.disp != 0 { from = armConstant(v.disp) }
+        } else if v.kind == Held && v.ty != 0 && (direct(v) || n <= types[v.ty].size) { from = v.base }
+        else if v.kind != Settled {
+            if usesRax(dest) { from = 1 }
+            fetch(from,v)
+        }
+        armStoreTo(m,from,n)
+        return
+    }
+    if v.kind == Number && (n < 8 || signed32(v.disp)) {
+        if n == 1 { memory(0xc6,0,false,m); byte(v.disp & 255) }
+        else if n == 2 { byte(102); memory(0xc7,0,false,m); byte(v.disp & 255); byte((v.disp>>8) & 255) }
+        else { memory(0xc7,0,n == 8,m); int32(v.disp) }
+        return
+    }
+    var reg: usize = 0
+    if v.kind == Held && v.ty != 0 && (direct(v) || n <= types[v.ty].size) { reg = v.base }
+    else if v.kind != Settled {
+        if usesRax(dest) { reg = 1 }
+        fetch(reg,v)
+    }
+    if n == 1 { memory(0x88,reg,false,m) }
+    else if n == 2 { byte(102); memory(0x89,reg,false,m) }
+    else { memory(0x89,reg,n == 8,m) }
+}
+func storeAt(off: usize, t: usize) {
+    if stacked { target(off); storeValue(t); return }
+    store(inFrame(off),t)
+}
+
+// Saved left operands. An operand that no later code can change stays
+// described. Anything else goes from rax to a slot, and the emitted store is
+// rewritten to a scratch register when nothing in between made a call.
+struct Saved {
+    op: Operand,
+    kept: bool,
+    start: usize,
+    middle: usize,
+    end: usize,
+    refs: usize,
+    off: usize,
+    before: usize,
+    peak: usize,
+    calls: usize,
+    mask: usize,
+    id: usize,
+    planned: usize,
+}
+var calls: usize
+var scratchUsed: usize
+var scratchFree: usize
+// The second emission of a function records which scratch register each saved
+// operand ends in. The third one computes the operand there.
+var stashPlan: usize
+var stashCount: usize
+var stashReg: [16384]u8
+func stash() -> Saved {
+    requests = requests+1
+    var s: Saved
+    s.op = pend
+    if pend.kind == Number || direct(pend) || (pend.kind == Held && pend.ty == 0) ||
+       ((pend.kind == Memory || pend.kind == Passed) && pend.ty == 0 && !usesRax(pend)) {
+        s.kept = true
+        pend.kind = Settled
+        return s
+    }
+    if pend.kind == Truth { settle(); s.op.kind = Settled }
+    s.start = pc
+    s.refs = references
+    if stashCount < stashReg.len-1 {
+        stashCount = stashCount+1
+        s.id = stashCount
+        if stashPlan == 1 { stashReg[s.id] = 0 }
+        if stashPlan == 2 { s.planned = stashReg[s.id] as usize }
+    }
+    if s.planned != 0 {
+        let p = pend
+        pend.kind = Settled
+        if arm64 && p.kind == Settled { takeResult(s.planned) } else { fetch(s.planned,p) }
+        s.calls = calls
+        s.mask = scratchUsed
+        scratchUsed = 0
+        return s
+    }
+    settle()
+    s.middle = pc
+    s.before = frame
+    s.peak = peak
+    s.off = slot(7)
+    storeWord(0,inFrame(s.off))
+    s.end = pc
+    s.calls = calls
+    s.mask = scratchUsed
+    scratchUsed = 0
+    return s
+}
+// The right operand emitted nothing and does not need rax.
+func untouched(s: Saved, p: Operand) -> bool {
+    return !s.kept && s.planned == 0 && pc == s.end && p.kind != Settled && p.kind != Truth && !usesRax(p)
+}
+func release(s: Saved) {
+    if frame == s.off {
+        frame = s.before
+        if peak == s.off { peak = s.peak }
+    }
+}
+func rewind(s: Saved, to: usize) {
+    if to == s.start { references = s.refs }
+    pc = to
+    if sumEnd > to { sumEnd = 0 }
+    scratchUsed = scratchUsed | s.mask
+    release(s)
+}
+// Undo the spill of an address that is still in rax and return the operand.
+func recovered(s: Saved) -> Operand {
+    if s.op.kind == Settled || s.op.ty != 0 { rewind(s,s.middle); return inMemory(0,0) }
+    rewind(s,s.start)
+    return s.op
+}
+// Rewrite the store of a saved value to a move to register r.
+func parked(s: Saved, r: usize) {
+    scratchUsed = scratchUsed | (1<<r)
+    if s.planned != 0 {
+        if s.planned != r { misplaced = true }
+        return
+    }
+    if stashPlan == 1 && s.id != 0 { stashReg[s.id] = r as u8 }
+    let after = pc
+    pc = s.middle
+    if arm64 {
+        arm(0xaa0003e0 | r)
+        while pc < s.end { arm(0xd503201f) }
+        pc = after
+        release(s)
+        return
+    }
+    registers(0x8b,r,0,true)
+    while s.end-pc > 3 { raw(b"\x0f\x1f\x40\x00") }
+    while pc < s.end { byte(144) }
+    pc = after
+    release(s)
+}
+// Return where the saved value is now.
+func finish(s: Saved) -> Operand {
+    let used = scratchUsed
+    scratchUsed = used | s.mask
+    if calls == s.calls {
+        var r = lastArgument()+1
+        while r > FirstArg {
+            r = r-1
+            if (((scratchFree & ~used)>>r) & 1) == 0 { continue }
+            parked(s,r)
+            return inRegister(r)
+        }
+    }
+    if s.planned != 0 { misplaced = true }
+    return loaded(inFrame(s.off),U64)
+}
+// Store the current value to a place saved before the value was computed.
+func deposit(s: Saved, t: usize) {
+    if s.kept { store(s.op,t); return }
+    if untouched(s,pend) {
+        store(recovered(s),t)
+        return
+    }
+    settle()
+    let at = finish(s)
+    if at.kind == Held { store(inMemory(at.base,0),t); return }
+    loadWord(7,at)
+    store(inMemory(7,0),t)
+}
+
+func swapped(cc: usize) -> usize {
+    if cc == 2 { return 7 }
+    if cc == 7 { return 2 }
+    if cc == 3 { return 6 }
+    if cc == 6 { return 3 }
+    if cc == 12 { return 15 }
+    if cc == 15 { return 12 }
+    if cc == 13 { return 14 }
+    if cc == 14 { return 13 }
+    return cc
+}
+func folded(t: usize, op: str, a: usize, b: usize) -> bool {
+    var n: usize = 0
+    if op == "+" { n = a+b }
+    else if op == "-" { n = a-b }
+    else if op == "*" { n = a*b }
+    else if op == "&" { n = a & b }
+    else if op == "|" { n = a | b }
+    else if op == "^" { n = a ^ b }
+    else { return false }
+    pend = constant(narrowed(n,t))
+    return true
+}
+// Combine a saved left operand with the pending right operand. The operator
+// is token at.
+func combine(t: usize, op: str, at: usize, s: Saved, other: usize) -> usize {
+    checkOperands(op,t,other)
+    place = false
+    if view(t) { return compareText(op,s,strideShift(t)) }
+    if pend.kind == Truth { settle() }
+    var r = pend
+    var l = s.op
+    pend.kind = Settled
+    if s.kept && l.kind == Number && r.kind == Number && !floating(t) {
+        if folded(t,op,l.disp,r.disp) { return t }
+    }
+    let cc = condition(op,signed(t))
+    var ready = false
+    if !s.kept {
+        if untouched(s,r) {
+            if !arm64 && cc != 0 && r.kind == Number && !floating(t) && comparable(l,r.disp) {
+                rewind(s,s.start)
+                var sign = signed(t)
+                if types[l.ty].size < 8 { sign = sign && signed(l.ty) }
+                compareNumber(reach(l,0),r.disp,types[l.ty].size)
+                pend = Operand.{ kind: Truth, base: condition(op,sign) }
+                return Bool
+            }
+            rewind(s,s.middle)
+            ready = true
+        } else { l = finish(s) }
+    }
+    if floating(t) {
+        fetch(1,r)
+        if !ready { fetch(0,l) }
+        return fpBinary(t,op)
+    }
+    if arm64 && cc != 0 { return armCompareValues(cc,l,r,ready) }
+    if arm64 { armCombine(t,op,at,l,r,ready,other); return t }
+    if cc != 0 { return compareValues(t,cc,l,r,ready) }
+    let small = types[t].size == 4
+    if op == "<<" || op == ">>" || op == "/" || op == "%" {
+        if r.kind != Number || ((op == "/" || op == "%") && r.disp == 0) { fetch(1,r); r = inRegister(1) }
+        if !ready { fetch(0,l) }
+        if op == "<<" || op == ">>" { shiftValue(t,op,r) }
+        else { divideValue(t,op,at,r,other) }
+        return t
+    }
+    // A bitwise result of canonical operands is canonical.
+    let bits = op == "&" || op == "|" || op == "^"
+    let wide = !small || (bits && fits(other,t))
+    if !ready {
+        if r.kind == Settled || usesRax(r) {
+            if op == "-" { fetch(1,r); r = inRegister(1); fetch(0,l) }
+            else { fetch(0,r); r = l }
+        } else if direct(l) && wide && (op == "+" || op == "-") && r.kind == Number && signed32(r.disp) && signed32(0-r.disp) {
+            var n = r.disp
+            if op == "-" { n = 0-n }
+            sumAt = pc
+            memory(0x8d,0,true,inMemory(l.base,n))
+            sumEnd = pc
+            narrow(t)
+            return t
+        } else if direct(l) && wide && op == "+" && direct(r) {
+            sumAt = pc
+            memory(0x8d,0,true,Operand.{ kind: Memory, base: l.base+1, index: r.base+1 })
+            sumEnd = pc
+            narrow(t)
+            return t
+        } else if direct(l) && op == "*" && r.kind == Number {
+            multiply(0,l.base,r.disp,wide)
+            if types[t].size < 8 && !(small && !signed(t)) { narrow(t) }
+            return t
+        } else { fetch(0,l) }
+    }
+    if op == "+" { arith(0,0,r,wide) }
+    else if op == "-" { arith(5,0,r,wide) }
+    else if op == "&" { arith(4,0,r,wide) }
+    else if op == "|" { arith(1,0,r,wide) }
+    else if op == "^" { arith(6,0,r,wide) }
+    else if op == "*" {
+        if r.kind == Number { multiply(0,0,r.disp,wide) }
+        else if direct(r) { registers(0x0faf,0,r.base,wide) }
+        else if r.kind == Memory && r.ty != 0 && (types[r.ty].size == 8 || (!wide && types[r.ty].size == 4)) { memory(0x0faf,0,wide,r) }
+        else { fetch(1,r); registers(0x0faf,0,1,wide) }
+    } else { errorAt(pos-1,join("the operator ",op,"")) }
+    if small && !signed(t) && !wide { return t }
+    if bits && fits(other,t) { return t }
+    narrow(t)
+    return t
+}
+func comparable(l: Operand, n: usize) -> bool {
+    if (l.kind != Memory && l.kind != Passed) || l.ty == 0 || floating(l.ty) || block(l.ty) { return false }
+    let size = types[l.ty].size
+    if size == 8 { return signed32(n) }
+    return (size == 1 || size == 4) && narrowed(n,l.ty) == n
+}
+func compareValues(t: usize, cc: usize, l: Operand, r: Operand, ready: bool) -> usize {
+    var use = cc
+    if ready {
+        // Both sides of a 32-bit compare hold canonical values of type t.
+        arith(7,0,r,!(types[t].size == 4 && r.kind == Memory && r.ty == t))
+    } else if direct(l) { arith(7,l.base,r,true) }
+    else {
+        use = swapped(cc)
+        if l.kind == Number && direct(r) { arith(7,r.base,l,true) }
+        else if r.kind == Settled || usesRax(r) || l.kind == Number { fetch(0,r); arith(7,0,l,true) }
+        else { use = cc; fetch(0,l); arith(7,0,r,true) }
+    }
+    pend = Operand.{ kind: Truth, base: use }
+    return Bool
+}
+// The value is in rax. The count is a number or in rcx.
+func shiftValue(t: usize, op: str, r: Operand) {
+    let size = types[t].size
+    var k: usize = 4
+    if op == ">>" { k = 5; if signed(t) { k = 7 } }
+    let wide = !(size == 4 && k == 4)
+    if r.kind == Number {
+        if size < 8 { shift(k,0,r.disp & 31,wide) }
+        else { shift(k,0,r.disp & 63,wide) }
+    } else {
+        if size < 8 { raw(b"\x83\xe1\x1f") }
+        registers(0xd3,k,0,wide)
+    }
+    // A right shift of a canonical value is canonical.
+    if op == ">>" || (size == 4 && !signed(t) && !(r.kind == Number && (r.disp & 31) == 0)) { return }
+    narrow(t)
+}
+// The dividend is in rax. A literal divisor other than zero needs no check.
+func divideValue(t: usize, op: str, at: usize, r: Operand, other: usize) {
+    if r.kind == Number && !signed(t) {
+        let k = power(r.disp)
+        if k < 64 {
+            if op == "/" { shift(5,0,k,true) }
+            else { arith(4,0,constant(r.disp-1),true) }
+            return
+        }
+    }
+    if r.kind == Number { immediate(1,r.disp) }
+    else {
+        let sure = divisorProven(t,at)
+        tallied(sure,true)
+        if !sure { raw(b"\x48\x85\xc9"); trapIf(4,DivideFault,at) }
+    }
+    let half = types[t].size < 8 && fits(other,t)
+    if !signed(t) {
+        raw(b"\x31\xd2")
+        registers(0xf7,6,1,!half)
+    } else if r.kind == Number && r.disp != 0-1 {
+        if half && types[t].size == 4 { byte(153); registers(0xf7,7,1,false) }
+        else { raw(b"\x48\x99\x48\xf7\xf9") }
+    } else {
+        raw(b"\x48\x83\xf9\xff")
+        let normal = jump(5)
+        raw(b"\x48\xf7\xd8\x31\xd2")
+        let done = jump(0)
+        here(normal)
+        raw(b"\x48\x99\x48\xf7\xf9")
+        here(done)
+    }
+    if op == "%" { raw(b"\x48\x89\xd0") }
+    if signed(t) || !fits(other,t) { narrow(t) }
+}

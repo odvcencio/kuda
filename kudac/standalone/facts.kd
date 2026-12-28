@@ -1,0 +1,846 @@
+pkg main
+
+import kudac
+
+// What each function costs. The one-pass compiler knows these numbers when
+// it finishes a function, so nothing here is an estimate. `build --facts`
+// writes them, `kuda facts` prints them, `@assert_fact` compares them and
+// `kuda lsp` shows them. Recording them changes no byte of a program.
+struct Fact {
+    code: usize,      // with the stubs of its checks, without shared code
+    bounds: usize,
+    divisions: usize,
+    asserts: usize,
+    numbers: usize,   // error numbers that must not read as a typed error
+    loops: usize,
+    callees: usize,   // different functions that it calls
+    stack: usize,     // Active, Unbounded or bytes
+    reach: usize,     // set of system calls and the three bits below
+    given: usize,     // system calls whose number the callers pass
+}
+const (
+    Active: usize = 1
+    Unbounded: usize = 0xffffffffffffffff
+    // Runs an `arena` block or takes memory from one.
+    ArenaBit: usize = 0x2000000000000000
+    // A failed check prints a message, or stops the program.
+    MessageBit: usize = 0x4000000000000000
+    StopBit: usize = 0x8000000000000000
+    CallBits: usize = 0x1fffffffffffffff
+)
+// Entry 0 stands for the code outside every function: the start and the end
+// of the program and the routine that prints the message of a failed check.
+var facts: [32768]Fact
+var tally: [8]usize
+var stubBytes: usize
+var facting: bool
+var asserting: bool
+// For `check`: the first assertion that failed, the codes that were reported
+// (1 for KD3403, 2 for KD3404) and the number of failures.
+var wrongAt: usize
+var wrongCodes: usize
+var wrongCount: usize
+var callsAsserted: bool
+var factsOnly: bool
+var wholePackage: bool
+// The functions after this one belong to the package but not to the program.
+var programLast: usize
+var programBytes: usize
+var callBits: [CallLimit]usize
+var callNumber: [64]usize
+var callKinds: usize
+var seenBy: [32768]usize
+var factText: [16777216]u8
+var factSize: usize
+
+func callBit(n: usize) -> usize {
+    if callKinds == 0 {
+        for i in 0..CallLimit {
+            if callName(i) == "" { continue }
+            if callKinds == 61 { problem("too many system call names") }
+            callBits[i] = 1<<callKinds
+            callNumber[callKinds] = i
+            callKinds = callKinds+1
+        }
+    }
+    if callBits[n] == 0 { eprintln("system call {} has no name",n); problem("unnamed system call") }
+    return callBits[n]
+}
+func noteReach(bits: usize) { facts[currentFn].reach = facts[currentFn].reach | bits }
+
+// The numbers of sys calls are read from the source, which stops at a
+// number that is not a literal. A build that needs no list skips that.
+func numbering() -> bool { return sealing || taping || facting || callsAsserted || (realtimed && !darwin) }
+
+// The bundled function d receives this number from its caller.
+func givenCall(d: usize, n: usize) {
+    let f = instance(d,noTypes)
+    facts[f].given = facts[f].given | callBit(n)
+}
+func takesArena(f: usize) -> bool {
+    if decls[funcs[f].decl].ns != systemNS || funcs[f].args == 0 { return false }
+    let t = formal[funcs[f].firstArg].ty
+    return types[t].kind == Ref && types[t].elem == decls[lookup(systemNS,"Region")].ty
+}
+// Called after the last pass over a function and before its check stubs.
+func noteFunction(f: usize) {
+    if takesArena(f) { noteReach(ArenaBit) }
+    facts[f].code = pc-funcs[f].offset
+    facts[f].bounds = tally[IndexFault]+tally[SliceFault]
+    facts[f].divisions = tally[DivideFault]
+    facts[f].asserts = tally[AssertFault]
+    facts[f].numbers = tally[ErrorFault]
+    facts[f].loops = loopOrdinal
+    if !arm64 && (parallel || checked != 0) { noteReach(MessageBit | StopBit) }
+    ownReach[f] = facts[f].reach
+    stubBytes = 0
+    currentFn = 0
+}
+
+// Every one of these passes on a number that its callers chose.
+func numberStub(f: usize) -> bool {
+    let d = funcs[f].decl
+    let name = tokens[decls[d].name].word
+    return decls[d].ns == systemNS && (name == "sys" || name == "armLinux" || name == "armRaw")
+}
+// Add what the callees can do. Call from..nfunc when these functions are new:
+// an older function never calls a newer one.
+func measureFacts(from: usize) {
+    var more = true
+    while more {
+        more = false
+        var f = nfunc
+        while f >= from {
+            var set = facts[f].reach
+            for j in stackStart[f]..stackEnd[f] { set = set | facts[linkTo[j]].reach }
+            if set != facts[f].reach { facts[f].reach = set; more = true }
+            f = f-1
+        }
+    }
+    var given: usize = 0
+    for f in 1..nfunc+1 { given = given | facts[f].given }
+    for f in 1..nfunc+1 { if numberStub(f) { facts[f].given = given } }
+    for f in from..nfunc+1 {
+        var n: usize = 0
+        for j in stackStart[f]..stackEnd[f] {
+            if seenBy[linkTo[j]] != f { seenBy[linkTo[j]] = f; n = n+1 }
+        }
+        facts[f].callees = n
+        deepest(f)
+    }
+}
+// The bytes of the deepest chain of calls. Each call adds 16 bytes for the
+// return address and the saved frame pointer to the frame. A function that
+// can reach a recursive call has no bound.
+func deepest(f: usize) -> usize {
+    if facts[f].stack == Active { return Unbounded }
+    if facts[f].stack != 0 { return facts[f].stack }
+    facts[f].stack = Active
+    var most: usize = 0
+    for j in stackStart[f]..stackEnd[f] {
+        let n = deepest(linkTo[j])
+        if n > most { most = n }
+    }
+    if most != Unbounded { most = most+stackFrame[f] }
+    facts[f].stack = most
+    return most
+}
+func checkCount(f: usize) -> usize { return facts[f].bounds+facts[f].divisions+facts[f].asserts+facts[f].numbers }
+// Count file mappings as runtime memory even when they are read-only.
+func allocates(f: usize) -> bool { return (normalCalls(f) & (callBits[9] | callBits[12])) != 0 }
+func normalCalls(f: usize) -> usize { return (facts[f].reach | facts[f].given) & CallBits }
+func failureCalls(f: usize) -> usize {
+    var set: usize = 0
+    if (facts[f].reach & MessageBit) != 0 { set = callBit(20) }
+    if (facts[f].reach & StopBit) != 0 { set = set | callBit(231) }
+    return set
+}
+
+// Compile the functions that main does not reach, or every function of a
+// package without main. A generic function has no code without an instance.
+func compileRest(file: usize) {
+    wholePackage = true
+    var i = programLast+1
+    if file != 0 { printUnused(file) }
+    for d in 1..ndecl+1 {
+        if decls[d].ns != root || decls[d].kind != Function || decls[d].body == 0 || isTest[d] || isGeneric(d) { continue }
+        instance(d,noTypes)
+        let from = i
+        while i <= nfunc { function(i); i = i+1 }
+        // An error in a later function stops the compiler, so a lens leaves
+        // as soon as its function is ready.
+        if file != 0 && i > from { measureFacts(from); printLenses(from,file) }
+    }
+    measureFacts(1)
+}
+
+// --- Text ---
+
+func put(s: str) {
+    if s.len > factText.len-factSize { full(0,factText.len,"bytes of facts") }
+    for i in 0..s.len { factText[factSize+i] = s[i] }
+    factSize = factSize+s.len
+}
+// Names go through the spelling table and leave nothing behind in it.
+func putCount(n: usize) {
+    let start = written
+    appendNumber(n)
+    put(spellings[start..written].as_str())
+    written = start
+}
+func putQuoted(s: str) {
+    let start = written
+    appendQuoted(s)
+    put(spellings[start..written].as_str())
+    written = start
+}
+func putName(f: usize) {
+    let start = written
+    appendName(f)
+    put(spellings[start..written].as_str())
+    written = start
+}
+// package.function, package.Type.method, package.function<types>
+func appendName(f: usize) {
+    let d = funcs[f].decl
+    let ns = namespace
+    namespace = decls[d].ns
+    appendText(tokens[packages[namespace]].word)
+    appendText(".")
+    if decls[d].receiver != 0 {
+        var t = formal[funcs[f].firstArg].ty
+        if types[t].kind == Ref { t = types[t].elem }
+        writeType(t)
+        appendText(".")
+    }
+    appendText(tokens[decls[d].name].word)
+    typeNames(d)
+    var open = false
+    for i in 0..nparam {
+        // The name of the receiver already shows its own parameters.
+        if typeParam[i] < decls[d].name { continue }
+        if open { appendText(", ") } else { appendText("<") }
+        open = true
+        writeType(funcs[f].generic[i])
+    }
+    if open { appendText(">") }
+    nparam = 0
+    namespace = ns
+}
+func putCalls(set: usize, most: usize, quoted: bool) {
+    var n: usize = 0
+    for i in 0..callKinds {
+        if ((set>>i) & 1) == 0 { continue }
+        if n > 0 && n <= most { put(", ") }
+        n = n+1
+        if n > most { continue }
+        if quoted { putQuoted(callName(callNumber[i])) } else { put(callName(callNumber[i])) }
+    }
+    if n > most { put("+"); putCount(n-most); put(" more") }
+}
+func putStack(n: usize, quoted: bool) {
+    if n != Unbounded { putCount(n) }
+    else if quoted { put("\"unbounded\"") }
+    else { put("unbounded") }
+}
+func putBool(b: bool) { if b { put("true") } else { put("false") } }
+func putAddress(n: usize) {
+    put("\"0x")
+    var shift: usize = 32
+    var started = false
+    while shift > 0 {
+        shift = shift-4
+        let digits = "0123456789abcdef"
+        let x = (n>>shift) & 15
+        if x != 0 { started = true }
+        if started { put(str.slice(digits,x,x+1)) }
+    }
+    put("\"")
+}
+
+func factsJson(wanted: str) {
+    put("{\n  \"format\": \"kuda-facts-1\",\n  \"platform\": \"linux/")
+    if arm64 { put("arm64") } else { put("amd64") }
+    put("\",\n  \"package\": ")
+    putQuoted(tokens[packages[root]].word)
+    put(",\n  \"program\": ")
+    if programLast == 0 { put("null") } else { programJson() }
+    put(",\n  \"largest\": [")
+    let n = rankFunctions("")
+    for i in 0..n {
+        if i == 10 { break }
+        if i > 0 { put(",") }
+        put("\n    {\"name\": \"")
+        putName(ranked[i])
+        put("\", \"code_bytes\": ")
+        putCount(facts[ranked[i]].code)
+        put("}")
+    }
+    put("\n  ],\n  \"functions\": [")
+    var more = false
+    for f in 1..nfunc+1 {
+        if !matches(f,wanted) { continue }
+        if more { put(",") }
+        more = true
+        put("\n    ")
+        functionJson(f)
+    }
+    put("\n  ]\n}\n")
+}
+func programJson() {
+    var code: usize = 0
+    var checksTotal: usize = 0
+    var set = facts[0].reach & CallBits
+    for f in 1..programLast+1 {
+        code = code+facts[f].code
+        checksTotal = checksTotal+checkCount(f)
+        set = set | normalCalls(f)
+    }
+    put("{\n    \"file_bytes\": ")
+    putCount(programBytes)
+    put(",\n    \"functions\": ")
+    putCount(programLast)
+    put(",\n    \"code_bytes\": ")
+    putCount(code)
+    put(",\n    \"data_bytes\": ")
+    putCount(bss)
+    put(",\n    \"stack_bytes_max\": ")
+    putStack(facts[routine(root,"main")].stack,true)
+    put(",\n    \"checks\": ")
+    putCount(checksTotal)
+    put(",\n    \"startup_calls\": [")
+    putCalls(facts[0].reach & CallBits,64,true)
+    // The kernel resumes an interrupted poll with a call of its own.
+    if (set & callBit(7)) != 0 { set = set | callBit(219) }
+    put("],\n    \"system_calls\": [")
+    putCalls(set,64,true)
+    put("]\n  }")
+}
+func functionJson(f: usize) {
+    let at = tokens[decls[funcs[f].decl].name]
+    put("{\"name\": \"")
+    putName(f)
+    put("\", \"file\": ")
+    putQuoted(sourceName(at.unit))
+    put(", \"line\": ")
+    putCount(at.line)
+    put(", \"address\": ")
+    if f <= programLast && !codeless(f) { putAddress(Base+funcs[f].offset) } else { put("null") }
+    put(", \"code_bytes\": ")
+    putCount(facts[f].code)
+    put(", \"frame_bytes\": ")
+    putCount(ownBytes(f))
+    put(", \"stack_bytes_max\": ")
+    putStack(facts[f].stack,true)
+    put(", \"calls\": [")
+    var more = false
+    for j in stackStart[f]..stackEnd[f] {
+        if seenBy[linkTo[j]] == 0-f { continue }
+        seenBy[linkTo[j]] = 0-f
+        if more { put(", ") }
+        more = true
+        put("\"")
+        putName(linkTo[j])
+        put("\"")
+    }
+    put("], \"allocates\": ")
+    putBool(allocates(f))
+    put(", \"uses_arena\": ")
+    putBool((facts[f].reach & ArenaBit) != 0)
+    put(", \"system_calls\": [")
+    putCalls(normalCalls(f),64,true)
+    put("], \"failure_calls\": [")
+    putCalls(failureCalls(f),64,true)
+    put("], \"checks\": {\"bounds\": ")
+    putCount(facts[f].bounds)
+    put(", \"division\": ")
+    putCount(facts[f].divisions)
+    put(", \"assert\": ")
+    putCount(facts[f].asserts)
+    put(", \"error_number\": ")
+    putCount(facts[f].numbers)
+    put("}, \"loops\": ")
+    putCount(facts[f].loops)
+    put(", \"expanded\": ")
+    putBool(codeless(f))
+    put("}")
+}
+// Written after the program, with the text that factsJson made. A program
+// without its facts is removed.
+func writeFacts(out: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let path = join(out,".facts.json","")
+    let saved = fs.write_file(path,factText[0..factSize])
+    if saved.err == 0 && saved.val == factSize { return true }
+    eprintln("cannot write {} (error {})",path,saved.err)
+    fs.unlink(out)
+    if sealing { fs.unlink(join(out,".seal.json","")) }
+    return false
+}
+
+// Largest code first. Equal sizes keep the order in the file.
+var ranked: [32768]usize
+func costlier(a: usize, b: usize) -> bool {
+    return facts[a].code > facts[b].code || (facts[a].code == facts[b].code && a < b)
+}
+// A name selects by its last part or parts: Get, Box.Get, app.Box.Get. The
+// type arguments can be left out.
+func matches(f: usize, wanted: str) -> bool {
+    if wanted == "" { return true }
+    let start = written
+    appendName(f)
+    let whole = spellings[start..written]
+    // Drop the type arguments: app.Box<i64>.Get<u8> is app.Box.Get.
+    var plain: [1024]u8
+    var n: usize = 0
+    var depth: usize = 0
+    for c in whole {
+        if c == 60 { depth = depth+1 }
+        if depth == 0 && n < plain.len { plain[n] = c; n = n+1 }
+        if c == 62 { depth = depth-1 }
+    }
+    written = start
+    let short = plain[0..n].as_str()
+    return tailOf(whole.as_str(),wanted) || tailOf(short,wanted)
+}
+func tailOf(s: str, tail: str) -> bool {
+    return suffix(s,tail) && (s.len == tail.len || s[s.len-tail.len-1] == 46)
+}
+func rankFunctions(wanted: str) -> usize {
+    var n: usize = 0
+    for f in 1..nfunc+1 {
+        if !matches(f,wanted) { continue }
+        ranked[n] = f
+        n = n+1
+    }
+    var gap = n/2
+    while gap > 0 {
+        for i in gap..n {
+            let f = ranked[i]
+            var j = i
+            while j >= gap && costlier(f,ranked[j-gap]) {
+                ranked[j] = ranked[j-gap]
+                j = j-gap
+            }
+            ranked[j] = f
+        }
+        gap = gap/2
+    }
+    return n
+}
+
+func padLeft(text: usize, width: usize) {
+    // The text starts at this offset of factText. Move it to the right.
+    let size = factSize-text
+    if size >= width { return }
+    let pad = width-size
+    for i in 0..pad { put(" ") }
+    var i = size
+    while i > 0 {
+        i = i-1
+        factText[text+pad+i] = factText[text+i]
+    }
+    for j in 0..pad { factText[text+j] = 32 }
+}
+func numberColumn(n: usize, width: usize) {
+    let start = factSize
+    putStack(n,false)
+    padLeft(start,width)
+}
+func factsTable(n: usize) {
+    put("   code   frame      stack  calls  checks  loops  arena  function  [system calls]\n")
+    for i in 0..n {
+        let f = ranked[i]
+        numberColumn(facts[f].code,7)
+        numberColumn(ownBytes(f),8)
+        numberColumn(facts[f].stack,11)
+        numberColumn(facts[f].callees,7)
+        numberColumn(checkCount(f),8)
+        numberColumn(facts[f].loops,7)
+        if (facts[f].reach & ArenaBit) != 0 { put("    yes  ") } else { put("     no  ") }
+        putName(f)
+        put("  [")
+        putCalls(normalCalls(f),64,false)
+        put("]")
+        if programLast != 0 && f > programLast { put("  not in the program") }
+        else if codeless(f) { put("  expanded at its calls") }
+        put("\n")
+    }
+}
+func factsSummary() {
+    if programLast == 0 { return }
+    var code: usize = 0
+    for f in 1..programLast+1 { code = code+facts[f].code }
+    put("functions=")
+    putCount(programLast)
+    put(" code=")
+    putCount(code)
+    put(" file=")
+    putCount(programBytes)
+    put(" data=")
+    putCount(bss)
+    put(" stack=")
+    putStack(facts[routine(root,"main")].stack,false)
+    put("\n")
+}
+
+// --- Code lenses ---
+
+// One line per function of the file: the receiver type and the name, a tab
+// and the title. A later line replaces an earlier one with the same name.
+func printLenses(from: usize, file: usize) uses /io/stdout:wo {
+    factSize = 0
+    for f in from..nfunc+1 {
+        let d = funcs[f].decl
+        if tokens[decls[d].name].unit != file { continue }
+        putKey(d)
+        lensTitle(f)
+        put("\n")
+    }
+    print("{}",factText[0..factSize].as_str())
+}
+// A generic function without an instance has no code. An instance that
+// another function of the package needs replaces this line later.
+func printUnused(file: usize) uses /io/stdout:wo {
+    factSize = 0
+    for d in 1..ndecl+1 {
+        if decls[d].kind != Function || decls[d].body == 0 || tokens[decls[d].name].unit != file || !isGeneric(d) { continue }
+        var used = false
+        for f in 1..nfunc+1 { if funcs[f].decl == d { used = true } }
+        if used { continue }
+        putKey(d)
+        put("generic · not used in this package\n")
+    }
+    print("{}",factText[0..factSize].as_str())
+}
+func putKey(d: usize) {
+    if decls[d].receiver != 0 {
+        put(ownerName(d))
+        put(".")
+    }
+    put(tokens[decls[d].name].word)
+    put("\t")
+}
+// The type name as the source spells it, without its package and arguments.
+func ownerName(d: usize) -> str {
+    var i = decls[d].receiver
+    var name = i
+    while tokens[i].word != ":" { i = i+1 }
+    while i < tokens[decls[d].receiver].mate && tokens[i].word != "<" {
+        if tokens[i].kind == 1 { name = i }
+        i = i+1
+    }
+    return tokens[name].word
+}
+func lensTitle(last: usize) {
+    var f = last
+    var n: usize = 0
+    for i in 1..last+1 {
+        if funcs[i].decl != funcs[last].decl { continue }
+        n = n+1
+        if costlier(i,f) { f = i }
+    }
+    if n > 1 { put("largest of "); putCount(n); put(" instances: ") }
+    put("code ")
+    putCount(facts[f].code)
+    put(" B · frame ")
+    putCount(ownBytes(f))
+    put(" B · ")
+    if facts[f].callees == 0 { put("no calls") }
+    else {
+        putCount(facts[f].callees)
+        if facts[f].callees == 1 { put(" call") } else { put(" calls") }
+    }
+    if allocates(f) { put(" · allocates · ") }
+    else if (facts[f].reach & ArenaBit) != 0 { put(" · arena memory · ") }
+    else { put(" · no allocation · ") }
+    let set = normalCalls(f)
+    if set == 0 { put("no system calls") } else { putCalls(set,5,false) }
+    if programLast != 0 && f > programLast { put(" · not in the program") }
+    else if codeless(f) { put(" · expanded at its calls") }
+}
+// The folder when all its files form one package with at most one main, or
+// else the file itself, as in a folder of scripts.
+func lensTarget(file: str) -> str uses /fs:rw {
+    let dir = parent(file)
+    var list: [65536]u8
+    let got = fs.list(dir,list)
+    if got.err != 0 || suffix(file,"_test.kd") { return file }
+    var mains: usize = 0
+    var name = ""
+    var p: usize = 0
+    while p < got.val {
+        let width = (list[p+16] as usize)+(list[p+17] as usize)*256
+        var end = p+19
+        while end < p+width && list[end] != 0 { end = end+1 }
+        let entry = list[p+19..end].as_str()
+        let plain = list[p+18] == 8 && list[p+19] != 46 && suffix(entry,".kd") && !suffix(entry,"_test.kd")
+        p = p+width
+        if !plain { continue }
+        let start = filled
+        readSource(join(dir,"/",entry))
+        let source = storage[start..filled]
+        filled = start
+        let group = kudac.package_name(source,"main")
+        // The bytes of source stay in place only until the next file.
+        if name == "" { name = join(group,"","") }
+        if group != name { return file }
+        if str.contains(source.as_str(),"\nfunc main(") { mains = mains+1 }
+        if mains > 1 { return file }
+    }
+    return dir
+}
+
+// --- Assertions ---
+
+// Called for the word assert_fact at pos.
+func noteAssertion() {
+    asserting = true
+    if tokens[pos+1].word != "(" { return }
+    for i in pos+2..tokens[pos+1].mate {
+        if tokens[i].word == "system_calls" || tokens[i].word == "failure_calls" { callsAsserted = true }
+    }
+}
+// The one-based byte column of a token. The first line of a file can follow
+// the last line of another one.
+func columnOf(at: usize) -> usize {
+    let begin = inputStart[tokens[at].unit]
+    var start = tokens[at].from
+    while start > begin && storage[start-1] != 10 { start = start-1 }
+    return tokens[at].from-start+1
+}
+func noteWrong(at: usize, code: usize) {
+    if wrongCodes == 0 { wrongAt = at }
+    wrongCodes = wrongCodes | code
+}
+func badAssertion(at: usize, reason: str) -> usize uses /io/stderr:wo {
+    noteWrong(at,2)
+    eprintln("{}:{}:{}: KD3404 @assert_fact: {}",unitName[tokens[at].unit],tokens[at].line,columnOf(at),reason)
+    return 1
+}
+func compareFact(op: str, a: usize, b: usize) -> bool {
+    if op == "<=" { return a <= b }
+    if op == "<" { return a < b }
+    if op == ">=" { return a >= b }
+    if op == ">" { return a > b }
+    if op == "!=" { return a != b }
+    return a == b
+}
+// Names of system calls, separated by commas or spaces. An unknown name
+// returns all ones.
+func callSet(text: str) -> usize {
+    var set: usize = 0
+    var start: usize = 0
+    for i in 0..text.len+1 {
+        if i < text.len && text[i] != 44 && text[i] != 32 { continue }
+        let name = str.slice(text,start,i)
+        start = i+1
+        if name == "" { continue }
+        var found: usize = 0
+        for n in 0..callKinds { if callName(callNumber[n]) == name { found = 1<<n } }
+        if found == 0 { return Unbounded }
+        set = set | found
+    }
+    return set
+}
+// One `name op value` at token i. Returns 1 after reporting a problem.
+func assertion(f: usize, at: usize, i: usize) -> usize uses /io/stderr:wo {
+    let name = tokens[i].word
+    let op = tokens[i+1].word
+    let v = tokens[i+2]
+    if name == "fused" { return 0 }
+    if op != "==" && op != "=" && op != "!=" && op != "<=" && op != "<" && op != ">=" && op != ">" {
+        return badAssertion(at,"expected a comparison, as in @assert_fact(frame_bytes <= 64)")
+    }
+    if darwin && (name == "system_calls" || name == "failure_calls") {
+        return badAssertion(at,join(name," is not measured on ",platformName()))
+    }
+    let equality = op == "==" || op == "=" || op == "!="
+    var got: usize = 0
+    var want: usize = 0
+    var calls = false
+    var flag = false
+    if name == "code_bytes" { got = facts[f].code }
+    else if name == "frame_bytes" { got = ownBytes(f) }
+    else if name == "stack_bytes_max" { got = facts[f].stack }
+    else if name == "calls" { got = facts[f].callees }
+    else if name == "checks" { got = checkCount(f) }
+    else if name == "loops" { got = facts[f].loops }
+    else if name == "allocates" { flag = true; if allocates(f) { got = 1 } }
+    else if name == "uses_arena" { flag = true; got = (facts[f].reach>>61) & 1 }
+    else if name == "system_calls" { calls = true; got = normalCalls(f) }
+    else if name == "failure_calls" { calls = true; got = failureCalls(f) }
+    else { return badAssertion(at,join("this compiler does not measure ",name,". It measures code_bytes, frame_bytes, stack_bytes_max, calls, checks, loops, allocates, uses_arena, system_calls and failure_calls")) }
+    let nothing = v.kind == 1 && (v.word == "none" || v.word == "null")
+    var holds = false
+    if calls {
+        if !equality && op != "<=" { return badAssertion(at,join(name," takes ==, != or <=","")) }
+        if !nothing {
+            if v.kind != 1 && v.kind != 3 { return badAssertion(at,join(name," takes none or the names of system calls","")) }
+            want = callSet(v.word)
+            if want == Unbounded { return badAssertion(at,join("unknown system call in ",v.word,"")) }
+        }
+        if op == "<=" { holds = (got & ~want) == 0 }
+        else { holds = compareFact(op,got,want) }
+    } else if flag {
+        if !equality || v.kind != 1 || !(nothing || v.word == "true" || v.word == "false") { return badAssertion(at,join(name," takes == or != and none, false or true","")) }
+        if v.word == "true" { want = 1 }
+        holds = compareFact(op,got,want)
+    } else {
+        if v.kind == 2 { pos = i+2; want = numberAs(v.word,0) }
+        else if v.kind == 1 && v.word == "unbounded" && name == "stack_bytes_max" { want = Unbounded }
+        else { return badAssertion(at,join(name," takes a whole number","")) }
+        if v.kind == 2 && (floating(literalType) || v.word == "") { return badAssertion(at,join(name," takes a whole number","")) }
+        holds = compareFact(op,got,want)
+    }
+    if holds { return 0 }
+    noteWrong(at,1)
+    factSize = 0
+    putName(f)
+    put(": ")
+    put(name)
+    put(" is ")
+    if calls { if got == 0 { put("none") } else { putCalls(got,64,false) } }
+    else if flag { putBool(got != 0) }
+    else { putStack(got,false) }
+    eprintln("{}:{}:{}: KD3403 @assert_fact({}) is false for {}",unitName[tokens[at].unit],tokens[at].line,columnOf(at),storage[tokens[i].from..v.to].as_str(),factText[0..factSize].as_str())
+    return 1
+}
+// Check every function that was compiled. Report all false assertions. The
+// facts describe the program that ships, so a test program, a recorder and
+// an instrumented program are not held to them.
+// The declaration carries an @assert_fact attribute.
+func asserted(d: usize) -> bool {
+    for at in decls[d].attr..decls[d].name {
+        if tokens[at].kind == 0 && tokens[at].word == "@" && tokens[at+1].word == "assert_fact" { return true }
+    }
+    return false
+}
+// A function that was expanded at each of its calls has no code of its own.
+func codeless(f: usize) -> bool { return !stacked && funcs[f].offset == 0 }
+// The bytes of the frame of f without the return address and a saved rbp.
+var ownFrame: [32768]usize
+func ownBytes(f: usize) -> usize {
+    if codeless(f) { return 0 }
+    return ownFrame[f]
+}
+func assertionsHold() -> bool uses /io/stderr:wo {
+    if !asserting || testing { return true }
+    if counting || taping {
+        eprintln("note: @assert_fact is not checked with --instrument=counts or --tape")
+        return true
+    }
+    callBit(0)
+    var wrong: usize = 0
+    for f in 1..nfunc+1 {
+        let d = funcs[f].decl
+        for at in decls[d].attr..decls[d].name {
+            if tokens[at].kind != 0 || tokens[at].word != "@" || tokens[at+1].word != "assert_fact" { continue }
+            let open = at+2
+            if tokens[open].word != "(" || tokens[open].mate == open+1 {
+                wrong = wrong+badAssertion(at,"expected a fact, as in @assert_fact(frame_bytes <= 64)")
+                continue
+            }
+            var i = open+1
+            while i < tokens[open].mate {
+                wrong = wrong+assertion(f,at,i)
+                while i < tokens[open].mate && tokens[i].word != "," { i = i+1 }
+                i = i+1
+            }
+        }
+    }
+    wrongCount = wrong
+    return wrong == 0
+}
+// A false assertion ends `check` as it ends `build`. Its lines are on standard
+// error. `check --json` also gets the fields of any other refusal.
+func factsRefused() {
+    if checking && checkJson {
+        print("{\"ok\":false,\"stage\":\"{}\",\"errors\":{},\"decls\":{},\"codes\":[",stage(),wrongCount,rootDecls)
+        if (wrongCodes & 1) != 0 { print("\"KD3403\"") }
+        if wrongCodes == 3 { print(",") }
+        if (wrongCodes & 2) != 0 { print("\"KD3404\"") }
+        print("],\"locations\":[")
+        kudac.cli_position_json(position(wrongAt))
+        println("]}")
+    }
+    giveUp()
+}
+
+// --- Command ---
+
+// Counters and the recorder add code of their own.
+func factsReady() -> bool uses /io/stderr:wo {
+    if facting && !optionReady("--facts") { return false }
+    if !facting || (!counting && !taping) { return true }
+    eprintln("--facts describes the program that ships: it cannot be combined with --instrument=counts or --tape")
+    return false
+}
+
+func factsUsage() -> i32 uses /io/stderr:wo {
+    eprintln("usage: kuda facts [--json] [--fn Name] [--all] [--platform=linux/amd64|linux/arm64] <file.kd|directory>")
+    return 2
+}
+// kuda facts compiles a package and writes no program.
+func factsCommand() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var json = false
+    var all = false
+    var lens = false
+    var wanted = ""
+    var path = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let option = os.argv(i)
+        i = i+1
+        if option == "--json" { json = true }
+        else if option == "--all" { all = true }
+        else if option == "--lens" { lens = true }
+        else if option == "--platform=linux/amd64" { choosePlatform(false,false) }
+        else if option == "--platform=linux/arm64" { choosePlatform(true,false) }
+        else if option == "--fn" {
+            wanted = os.argv(i)
+            i = i+1
+            if wanted == "" || wanted.starts_with("-") { return factsUsage() }
+        } else if option == "" || option.starts_with("-") || path != "" { return factsUsage() }
+        else { path = option }
+    }
+    if path == "" { return factsUsage() }
+    if !fs.exists(path) {
+        eprintln("kuda facts: {} does not exist",path)
+        return 2
+    }
+    while path.len > 1 && path[path.len-1] == 47 { path = str.slice(path,0,path.len-1) }
+    if !optionReady("kuda facts") { return 2 }
+    facting = true
+    factsOnly = true
+    dryBuild = true
+    let file = path
+    if lens { path = lensTarget(path) }
+    if !loadProgram(path) { return 2 }
+    compile()
+    callBit(0)
+    if lens {
+        var unit: usize = 0
+        for u in 1..unitCount+1 { if !trusted[u] && module[u] == root && sourceTail(unitName[u]) == sourceTail(file) { unit = u } }
+        println("kuda-lens 1")
+        if programLast != 0 { printLenses(1,unit) }
+        compileRest(unit)
+        return 0
+    }
+    if all || programLast == 0 { compileRest(0) }
+    let n = rankFunctions(wanted)
+    if n == 0 {
+        if wanted == "" { eprintln("kuda facts: {} has no function to compile",path) }
+        else if programLast != 0 && !all { eprintln("kuda facts: the program has no function {} (--all adds the functions that main does not reach)",wanted) }
+        else { eprintln("kuda facts: no function {} was compiled",wanted) }
+        return 2
+    }
+    if json { factsJson(wanted) }
+    else {
+        factsTable(n)
+        if wanted == "" { factsSummary() }
+    }
+    print("{}",factText[0..factSize].as_str())
+    checkRealtime()
+    if !assertionsHold() { return 1 }
+    return 0
+}

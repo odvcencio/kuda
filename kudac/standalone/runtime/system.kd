@@ -1,7 +1,5 @@
 pkg system
 
-import std.text
-
 // These operations are resolved only in the compiler's trusted runtime.
 extern "linux" func sys(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
 extern "linux" func initialStack() -> usize;
@@ -33,24 +31,17 @@ func os_env(name: str) -> ?str {
     return none
 }
 func printText(fd: usize, msg: str) {
-    let s = msg.bytes()
+    // A str is an address and a length. Reading the address with the
+    // trusted helper keeps a program that only prints text from linking
+    // the bounds messages.
+    let start = readWord((&msg) as usize)
     var i: usize = 0
-    while i < s.len {
-        let n = sys(1,fd,(&s[i]) as usize,s.len-i,0,0,0)
+    while i < msg.len {
+        let n = sys(1,fd,start+i,msg.len-i,0,0,0)
         if n == -4 { continue }
         if n <= 0 { return }
         i = i+(n as usize)
     }
-}
-func printFloat(fd: usize, value: f64) {
-    // Console output uses six fractional digits. Even the largest finite
-    // double needs at most 309 integer digits plus sign, point and fraction.
-    var buf: [320]u8
-    let n = text.FmtF64(value,6,false,0,32,buf[..])
-    if n > 0 { printText(fd,buf[..n].as_str()); return }
-    if value != value { printText(fd,"NaN") }
-    else if value < 0.0 { printText(fd,"-Inf") }
-    else { printText(fd,"+Inf") }
 }
 func printNumber(fd: usize, n: usize, sign: bool) {
     var buf: [24]u8
@@ -65,7 +56,7 @@ func printNumber(fd: usize, n: usize, sign: bool) {
         if x == 0 { break }
     }
     if neg { p = p-1; buf[p] = 45 }
-    printText(fd,buf[p..24].as_str())
+    printText(fd,borrow((&buf) as usize+p,24-p))
 }
 // Round an IEEE-754 magnitude in its own bit width. Linux/amd64 promises
 // SSE2 but not SSE4.1 ROUNDSS/ROUNDSD. Do not convert to an integer first:
@@ -406,3 +397,117 @@ func printCounts(count: usize,records: usize) {
         p = (p+48+a+b+7) & (0-8)
     }
 }
+
+// Entry of an image built by `kuda test`. The driver starts one process for
+// each test and passes the number and the source location of that test. The
+// status 94 means that the test ran to its end, so a test that calls
+// os.exit(0) halfway does not count as a pass.
+extern "linux" func runTest(number: usize) -> i32;
+func testMain() -> i32 {
+    let text = os_argv(1)
+    var number: usize = 0
+    for i in 0..text.len { number = number*10+((text[i]-48) as usize) }
+    let code = runTest(number)
+    if code == 0 { return 94 }
+    printText(2,os_argv(2))
+    printText(2,": test returned error ")
+    printNumber(2,code as usize,true)
+    printText(2,"\n")
+    return 95
+}
+
+// Mix the loaded ELF file of this process into one number. The header holds
+// the size of the file at offset 96 on both architectures.
+func os_image_sum() -> u64 {
+    let base: usize = 0x400000
+    let size = readWord(base+96)
+    var sum: u64 = 14695981039346656037
+    var at: usize = 0
+    while at+8 <= size {
+        sum = (sum ^ readWord(base+at))*1099511628211
+        sum = sum ^ (sum >> 32)
+        at = at+8
+    }
+    return sum
+}
+// A float prints as a whole part and six decimal places, the format the
+// Go-based compiler uses, so the same program prints the same text on both.
+func printFloat(fd: usize, bits: usize) {
+    let exponent = (bits>>52) & 2047
+    let mantissa = bits & 0xfffffffffffff
+    if exponent == 2047 {
+        if mantissa != 0 { printText(fd,"nan") }
+        else if (bits>>63) != 0 { printText(fd,"-inf") }
+        else { printText(fd,"inf") }
+        return
+    }
+    var buf: [336]u8
+    var n: usize = 0
+    if (bits>>63) != 0 && (bits<<1) != 0 { buf[0] = 45; n = 1 }
+    var fraction: usize = 0
+    if exponent >= 1086 {
+        // At 2^63 and above the value is a whole number too wide for one
+        // word: hold it in base 10^9 digits and double it into place.
+        var limbs: [36]usize
+        var count: usize = 0
+        var m = mantissa | 0x10000000000000
+        while m != 0 {
+            limbs[count] = m%1000000000
+            m = m/1000000000
+            count = count+1
+        }
+        for i in 0..exponent-1075 {
+            var carry: usize = 0
+            for j in 0..count {
+                let x = limbs[j]*2+carry
+                limbs[j] = x%1000000000
+                carry = x/1000000000
+            }
+            if carry != 0 { limbs[count] = carry; count = count+1 }
+        }
+        var j = count
+        while j > 0 {
+            j = j-1
+            var digits: usize = 9
+            if j+1 == count {
+                digits = 1
+                var top = limbs[j]
+                while top >= 10 { top = top/10; digits = digits+1 }
+            }
+            var x = limbs[j]
+            var k = digits
+            while k > 0 {
+                k = k-1
+                buf[n+k] = (48+x%10) as u8
+                x = x/10
+            }
+            n = n+digits
+        }
+    } else {
+        let v = math.f64_from_bits((bits & 0x7fffffffffffffff) as u64)
+        var whole = v as usize
+        fraction = ((v-(whole as f64))*1000000.0+0.5) as usize
+        if fraction >= 1000000 { whole = whole+1; fraction = fraction-1000000 }
+        var digits: usize = 1
+        var top = whole
+        while top >= 10 { top = top/10; digits = digits+1 }
+        var k = digits
+        while k > 0 {
+            k = k-1
+            buf[n+k] = (48+whole%10) as u8
+            whole = whole/10
+        }
+        n = n+digits
+    }
+    buf[n] = 46
+    var k: usize = 6
+    while k > 0 {
+        buf[n+k] = (48+fraction%10) as u8
+        fraction = fraction/10
+        k = k-1
+    }
+    printText(fd,borrow((&buf) as usize,n+7))
+}
+
+// True in a program for macOS, where runtime/darwin.kd replaces this function.
+func os_darwin() -> bool { return false }

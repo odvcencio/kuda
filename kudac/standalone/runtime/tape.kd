@@ -1,0 +1,410 @@
+pkg system
+
+// The recorder and the player of a program built with --tape. No other
+// build reads this file. Each system call of the program enters tapeCall
+// through the gate in kudac/standalone/tape.kd, on a stack of its own.
+// kernel makes a real system call and never touches the tape.
+extern "linux" func kernel(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
+extern "linux" func tapeRules() -> usize;
+extern "linux" func lend(p: usize, n: usize) -> []mut u8;
+
+// One event on the tape: five words, then `size` bytes that the kernel
+// wrote into the memory of the program.
+struct TapeEvent {
+    number: usize,
+    request: usize,
+    result: i64,
+    size: usize,
+    check: usize,
+}
+struct TapeHeader { name: usize, version: usize, }
+struct TapeParts { event: usize, eventSize: usize, data: usize, dataSize: usize, }
+// What the kernel writes in one call: up to three places. The first holds
+// as many bytes as the result says if `counted` is set.
+struct TapeFill {
+    at: [3]usize,
+    size: [3]usize,
+    places: usize,
+    counted: bool,
+}
+
+// 0 passes calls to the kernel, 1 records and 2 replays. It is 0 while the
+// tape itself is at work and in a child after fork.
+var tapeMode: usize
+var tapeFile: usize
+var tapeCount: usize
+var tapeSum: usize
+var tapeNow: TapeEvent
+var tapeTable: usize
+var tapeFill: TapeFill
+// Joins the places of one event. A datagram has at most 65,535 bytes.
+var tapeJoined: [65664]u8
+// The arguments and the environment that the program sees. The layout of
+// tapeWords is that of the stack at process entry.
+var tapeText: [2097152]u8
+var tapeFilled: usize
+var tapeWords: [262144]usize
+
+// Both steps are one-to-one, so one changed word changes every later sum.
+func tapeMix(sum: usize, x: usize) -> usize {
+    let y = (sum ^ x)*1099511628211
+    return y ^ (y >> 32)
+}
+func tapeMixBytes(start: usize, p: usize, n: usize) -> usize {
+    var sum = tapeMix(start,n)
+    var at = p
+    let end = p+n
+    while at+8 <= end {
+        sum = (sum ^ readWord(at))*1099511628211
+        sum = sum ^ (sum >> 32)
+        at = at+8
+    }
+    while at < end { sum = tapeMix(sum,readByte(at) as usize); at = at+1 }
+    return sum
+}
+
+// Messages go to standard error. Status 72 means that the tape stopped the
+// program. Status 73, in tape_where.kd, means that it stopped where asked.
+func tapeAddress(s: str) -> usize { return readWord((&s) as usize) }
+func tapeSay(s: str) { kernel(1,2,tapeAddress(s),s.len,0,0,0) }
+func tapeSayNumber(n: usize) {
+    var scale: usize = 1
+    while n/scale > 9 { scale = scale*10 }
+    while scale > 0 {
+        let c = (48+n/scale%10) as u8
+        kernel(1,2,(&c) as usize,1,0,0,0)
+        scale = scale/10
+    }
+}
+func tapeStop() {
+    tapeSay("\n")
+    tapeEnd()
+}
+func tapeEnd() {
+    if tapeCount != 0 { tapeMissed() }
+    kernel(231,72,0,0,0,0,0)
+}
+func tapeError(what: str, name: str, error: i64) {
+    tapeSay(what)
+    tapeSay(name)
+    tapeSay(" (error ")
+    tapeSayNumber((0-error) as usize)
+    tapeSay(")")
+    tapeStop()
+}
+func tapeBroken(why: str) {
+    tapeSay("replay stopped at event ")
+    tapeSayNumber(tapeCount)
+    tapeSay(": the tape ")
+    tapeSay(why)
+}
+func tapeDamaged() { tapeBroken("is damaged"); tapeStop() }
+
+// The rules follow the code: number, rule, address and length of the name.
+// The last entry stands for every number without a name.
+func tapeFind(n: usize) -> usize {
+    var p = tapeTable
+    while readWord(p) != n && readWord(p) != 65535 { p = p+32 }
+    return p
+}
+func tapeSayName(n: usize) {
+    let p = tapeFind(n)
+    tapeSay(borrow(readWord(p+16),readWord(p+24)))
+}
+
+func tapeCheck(data: usize, size: usize) -> usize {
+    return tapeMixBytes(tapeMixBytes(tapeSum,(&tapeNow) as usize,32),data,size)
+}
+// One writev, so that a program that is killed leaves whole events.
+func tapeStore(number: usize, request: usize, result: i64, data: usize, size: usize) {
+    tapeNow.number = number
+    tapeNow.request = request
+    tapeNow.result = result
+    tapeNow.size = size
+    tapeSum = tapeCheck(data,size)
+    tapeNow.check = tapeSum
+    let parts = TapeParts.{event:(&tapeNow) as usize,eventSize:40,data:data,dataSize:size}
+    var rc = kernel(20,tapeFile,(&parts) as usize,2,0,0,0)
+    while rc == -4 { rc = kernel(20,tapeFile,(&parts) as usize,2,0,0,0) }
+    tapeWrote(rc,40+size)
+}
+// A regular file takes less than asked only if there is no space (28).
+func tapeWrote(rc: i64, size: usize) {
+    if rc < 0 { tapeError("cannot write the tape","",rc) }
+    if rc as usize != size { tapeError("cannot write the tape","",-28) }
+}
+func tapeLoad(to: usize, n: usize) -> bool {
+    var at: usize = 0
+    while at < n {
+        let rc = kernel(0,tapeFile,to+at,n-at,0,0,0)
+        if rc == -4 { continue }
+        if rc <= 0 { return false }
+        at = at+(rc as usize)
+    }
+    return true
+}
+
+func tapeAlso(at: usize, size: usize) {
+    tapeFill.at[tapeFill.places] = at
+    tapeFill.size[tapeFill.places] = size
+    tapeFill.places = tapeFill.places+1
+}
+// The number of data bytes of a call with this result.
+func tapeSize(result: i64) -> usize {
+    if result < 0 { return 0 }
+    if tapeFill.counted && result as usize <= tapeFill.size[0] { tapeFill.size[0] = result as usize }
+    var sum: usize = 0
+    for i in 0..tapeFill.places { sum = sum+tapeFill.size[i] }
+    return sum
+}
+// The address of the data bytes as one string.
+func tapeData(size: usize) -> usize {
+    if tapeFill.places < 2 { return tapeFill.at[0] }
+    if size > tapeJoined.len { tapeBroken("has no room for this event"); tapeStop() }
+    return (&tapeJoined) as usize
+}
+func tapeCopy(join: bool) {
+    var p: usize = 0
+    for i in 0..tapeFill.places {
+        let n = tapeFill.size[i]
+        let place = lend(tapeFill.at[i],n)
+        for j in 0..n {
+            if join { tapeJoined[p+j] = place[j] }
+            else { place[j] = tapeJoined[p+j] }
+        }
+        p = p+n
+    }
+}
+
+// The kernel's side of one call, from the tape.
+func tapeNext(n: usize, request: usize) -> i64 {
+    if tapeCount == tapeUntil { tapeStopBefore(n) }
+    if !tapeLoad((&tapeNow) as usize,40) {
+        tapeBroken("ends before ")
+        tapeSayName(n)
+        tapeSay("\n")
+        tapePutHere(0)
+        tapeEnd()
+    }
+    if tapeNow.number != n || tapeNow.request != request {
+        tapeSay("replay diverged at event ")
+        tapeSayNumber(tapeCount)
+        tapeSay(": expected ")
+        tapeSayName(tapeNow.number)
+        tapeSay(", got ")
+        tapeSayName(n)
+        if tapeNow.number == n { tapeSay(" with different arguments") }
+        tapeSay("\n")
+        tapePutHere(0)
+        tapeEnd()
+    }
+    let size = tapeSize(tapeNow.result)
+    if tapeNow.size != size { tapeDamaged() }
+    let data = tapeData(size)
+    if !tapeLoad(data,size) { tapeBroken("ends inside this event"); tapeStop() }
+    tapeSum = tapeCheck(data,size)
+    if tapeNow.check != tapeSum { tapeDamaged() }
+    if size > 0 && tapeFill.places > 1 { tapeCopy(false) }
+    if tapeTraceFile != 0 { tapeTrace(n) }
+    return tapeNow.result
+}
+func tapeShow(fd: usize, p: usize, n: usize) {
+    var at: usize = 0
+    while at < n {
+        let rc = kernel(1,fd,p+at,n-at,0,0,0)
+        if rc == -4 { continue }
+        if rc <= 0 { tapeError("cannot write the replayed output","",rc) }
+        at = at+(rc as usize)
+    }
+}
+
+// Enters with the argument block of sys. A rule has 12 bits for each of
+// the arguments a to e. tapeRule in kudac/standalone/tape.kd defines the
+// kinds.
+func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
+    let mode = tapeMode
+    if mode == 0 { return kernel(n,a,b,c,d,e,f) }
+    tapeMode = 0
+    tapeCount = tapeCount+1
+    let rule = readWord(tapeFind(n)+8)
+    var request = tapeMix(0,n)
+    tapeFill.places = 0
+    tapeFill.counted = false
+    for i in 0..5 {
+        let kind = (rule >> (i*12)) & 4095
+        let x = readWord((&a) as usize+i*8)
+        if kind == 1 { request = tapeMix(request,x) }
+        else if kind == 2 { request = tapeMixBytes(request,x,cstring(x).len) }
+        else if kind == 3 { request = tapeMixBytes(request,x,c) }
+        else if kind == 4 {
+            for j in 0..c { request = tapeMixBytes(request,readWord(x+j*16),readWord(x+j*16+8)) }
+        } else if kind == 5 { tapeAlso(x,c); tapeFill.counted = true }
+        else if kind == 6 { tapeAlso(x,b*8); request = tapeMixBytes(request,x,b*8) }
+        else if x == 0 { continue }
+        else if kind == 7 { request = tapeMixBytes(request,x,readWord((&a) as usize+i*8+8)) }
+        else if kind == 8 {
+            let to = readWord((&a) as usize+i*8+8)
+            let size = readWord(to) & 0xffffffff
+            request = tapeMix(request,size)
+            tapeAlso(x,size)
+            tapeAlso(to,4)
+        } else if kind == 9 { request = tapeMixBytes(request,x,16) }
+        else if kind > 256 { tapeAlso(x,kind-256) }
+    }
+    // The program ends inside this call, so its event comes first. The
+    // result is the status, for people who read the tape.
+    if n == 231 {
+        if mode == 1 { tapeStore(n,request,(a & 255) as i64,0,0) }
+        else {
+            tapeNext(n,request)
+            if tapeMissed() { a = 72 }
+        }
+        kernel(n,a,0,0,0,0,0)
+    }
+    var result: i64
+    if mode == 1 {
+        result = kernel(n,a,b,c,d,e,f)
+        // A child leaves the tape to its parent.
+        if n == 57 && result == 0 { return 0 }
+        let size = tapeSize(result)
+        let data = tapeData(size)
+        if size > 0 && tapeFill.places > 1 { tapeCopy(true) }
+        tapeStore(n,request,result,data,size)
+    } else {
+        result = tapeNext(n,request)
+        if (n == 1 || n == 20) && (a == 1 || a == 2) && result > 0 {
+            var left = result as usize
+            if n == 1 { tapeShow(a,b,left) }
+            else {
+                for j in 0..c {
+                    var size = readWord(b+j*16+8)
+                    if size > left { size = left }
+                    tapeShow(a,readWord(b+j*16),size)
+                    left = left-size
+                }
+            }
+        }
+    }
+    tapeMode = mode
+    return result
+}
+
+// Runs before main and before any other system call. Returns the address
+// of the arguments and the environment for the program.
+func tapeStart(stack: usize) -> usize {
+    tapeTable = tapeRules()
+    let record = tapeSetting(stack,"KUDA_RECORD=")
+    let replay = tapeSetting(stack,"KUDA_REPLAY=")
+    let until = tapeSetting(stack,"KUDA_REPLAY_UNTIL=")
+    let trace = tapeSetting(stack,"KUDA_REPLAY_TRACE=")
+    let stop = tapeSetting(stack,"KUDA_REPLAY_BREAK=")
+    if replay == "" && (until != "" || trace != "" || stop != "") {
+        tapeSay("KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>")
+        tapeStop()
+    }
+    if (record == "") == (replay == "") {
+        tapeSay("this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both")
+        tapeStop()
+    }
+    var argc = readWord(stack)
+    var header = TapeHeader.{name:0x455041544144554b,version:1}
+    if record != "" {
+        tapeKeep(stack)
+        // Write only, create, fail if it exists, close on exec, mode 0600.
+        tapeFile = tapeOpen("cannot create the tape ",record,524481)
+        tapeWrote(kernel(1,tapeFile,(&header) as usize,16,0,0,0),16)
+        tapeStore(0,0,argc as i64,(&tapeText) as usize,tapeFilled)
+    } else {
+        tapeFile = tapeOpen("cannot open the tape ",replay,524288)
+        header.name = 0
+        if !tapeLoad((&header) as usize,16) || header.name != 0x455041544144554b {
+            tapeSay(replay)
+            tapeSay(" is not a Kuda tape")
+            tapeStop()
+        }
+        if header.version != 1 {
+            tapeSay(replay)
+            tapeSay(" has tape version ")
+            tapeSayNumber(header.version)
+            tapeSay(", and this program reads version 1")
+            tapeStop()
+        }
+        if !tapeLoad((&tapeNow) as usize,40) { tapeBroken("ends inside this event"); tapeStop() }
+        tapeFilled = tapeNow.size
+        argc = tapeNow.result as usize
+        if tapeNow.number != 0 || tapeNow.request != 0 || tapeFilled > tapeText.len || argc > tapeFilled { tapeDamaged() }
+        if !tapeLoad((&tapeText) as usize,tapeFilled) { tapeBroken("ends inside this event"); tapeStop() }
+        tapeSum = tapeCheck((&tapeText) as usize,tapeFilled)
+        if tapeNow.check != tapeSum { tapeDamaged() }
+        if until != "" { tapeSetUntil(until) }
+        if stop != "" { tapeSetBreak(stop) }
+        if trace != "" { tapeSetTrace(trace) }
+    }
+    tapeArrange(argc)
+    tapeMode = 2
+    if record != "" { tapeMode = 1 }
+    return (&tapeWords) as usize
+}
+// An empty value counts as not set.
+func tapeSetting(stack: usize, name: str) -> str {
+    var p = stack+16+readWord(stack)*8
+    while readWord(p) != 0 {
+        let s = cstring(readWord(p))
+        if str_starts_with(s,name) { return s[name.len..s.len].as_str() }
+        p = p+8
+    }
+    return ""
+}
+// A high descriptor keeps the numbers that the program gets as usual, and
+// cannot be one of the standard three if the caller closed any of them.
+func tapeOpen(what: str, file: str, flags: usize) -> usize {
+    let low = kernel(2,tapeAddress(file),flags,384,0,0,0)
+    if low < 0 { tapeError(what,file,low) }
+    let high = kernel(72,low as usize,1030,200,0,0,0)
+    if high < 0 { tapeError(what,file,high) }
+    kernel(3,low as usize,0,0,0,0,0)
+    return high as usize
+}
+
+// Copy the strings of the entry stack, without the settings of the tape: a
+// child must not write to this tape.
+func tapeOwn(s: str) -> bool {
+    return str_starts_with(s,"KUDA_RECORD=") || str_starts_with(s,"KUDA_REPLAY=") || str_starts_with(s,"KUDA_REPLAY_UNTIL=") ||
+           str_starts_with(s,"KUDA_REPLAY_TRACE=") || str_starts_with(s,"KUDA_REPLAY_BREAK=")
+}
+func tapeKeep(stack: usize) {
+    var p = stack+8
+    for part in 0..2 {
+        while readWord(p) != 0 {
+            let s = cstring(readWord(p))
+            p = p+8
+            if part == 1 && tapeOwn(s) { continue }
+            if s.len >= tapeText.len-tapeFilled { tapeTooLarge() }
+            for i in 0..s.len { tapeText[tapeFilled+i] = s[i] }
+            tapeFilled = tapeFilled+s.len+1
+        }
+        p = p+8
+    }
+}
+func tapeTooLarge() {
+    tapeSay("the arguments and the environment are too large for a tape")
+    tapeStop()
+}
+// Rebuild the argument count and the two lists of addresses. Each ends in
+// a zero word.
+func tapeArrange(argc: usize) {
+    let text = (&tapeText) as usize
+    tapeWords[0] = argc
+    var at: usize = 1
+    var start: usize = 0
+    if argc == 0 { at = 2 }
+    for i in 0..tapeFilled {
+        if readByte(text+i) != 0 { continue }
+        if at+2 >= tapeWords.len { tapeTooLarge() }
+        tapeWords[at] = text+start
+        start = i+1
+        at = at+1
+        if at == argc+1 { at = at+1 }
+    }
+    if at < argc+2 { tapeDamaged() }
+}

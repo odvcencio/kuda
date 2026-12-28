@@ -40,6 +40,101 @@ executable to `dist/kuda` only on success. The bootstrap task runs the
 isolation checks described below on Linux/amd64. The Go test, race, vet
 and fuzz tasks still use the legacy toolchain.
 
+## Run tests
+
+`kuda test` builds the `test` blocks of one file or one package and runs
+them. Save this as `calc.kd`:
+
+~~~kuda
+pkg calc
+
+func Add(a: i32, b: i32) -> i32 { return a + b }
+
+test "adds" { assert(Add(2, 2) == 4) }
+test "is wrong" { assert(Add(2, 2) == 5) }
+~~~
+
+~~~text
+$ ./bin/kuda test calc.kd
+PASS adds
+calc.kd:6: assertion failed: Add(2, 2) == 5
+FAIL is wrong
+tests=2 passed=1 failed=1
+~~~
+
+`PASS`, `FAIL` and the summary go to standard output. The cause of a failure
+goes to standard error, on the line before its `FAIL`.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Every test that ran passed, or there are no tests |
+| 1 | A test failed, or the test program could not be started |
+| 2 | The command line is wrong, or the tests do not compile |
+
+- A test passes only if it runs to its end. A failed `assert`, an index out of
+  range, a crash, an error that leaves the test through `?` or `fail`, and a
+  call to `os.exit` with any status are all failures.
+- Each test runs in its own process. A failure does not stop the later tests,
+  and each test starts with fresh package variables. There is no time limit:
+  a test that never ends stops the run.
+- A test block needs no `uses` list. It can call any function of its package
+  and of the packages it imports.
+- The checker applies the rules for function bodies to test blocks here.
+  `kuda check` and `kuda build` check only the names, types and argument
+  counts in them, and do not compile them.
+- Inside a test, `verify.invariant(condition, "message")` works like `assert`.
+  The command does not run `verify` blocks or `func test_name()` functions, and
+  prints a note when it skips some. It has no support for `expect`, suites,
+  tables, properties and benchmarks, and it ignores `@skip`.
+
+Pass a directory to test a package. The command also reads the `*_test.kd`
+files in that directory, which every other command skips, so they must have
+the same `pkg` name. They ship in no build, so `kuda.lock` and the capability
+list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+The modules `std.text`, `std.crypto`, `std.sort` and `x.turboquant` are always
+loaded from the compiler, so it cannot test their source files.
+
+`build` and `run` leave `test` and `verify` blocks out of the program.
+
+`kuda test --list calc.kd` prints the tests of one file and runs nothing.
+`kuda test --emit-harness calc.kd` prints a harness program.
+
+### Run only some tests
+
+~~~sh
+./bin/kuda test --fn Add calc.kd
+./bin/kuda test --fn storage.TblInsert tests/tables_test.kd
+./bin/kuda test --changed calc.kd
+~~~
+
+`--fn Name` runs the tests that reach the function `Name`, directly or through
+other functions. `Name` is a function or a method of the package under test.
+Write `Type.Name` for the method of one type and `pkg.Name` for a function in
+an imported project package. An unknown name exits with status 2. Selection
+follows method names and not receiver types, so a call to `x.Push()` selects
+the tests for every method named `Push`.
+
+`--changed` runs the tests whose code differs from the last time they passed.
+Both options print a count before the tests:
+
+~~~text
+selected=1 skipped=1
+~~~
+
+`--changed` stores one line per test in `.kuda/test-digests`, next to the
+tested file or inside the tested directory, and prints the path when it
+creates the file. A line holds one SHA-256 digest over the body digests that
+`kuda entity list` prints, for the test and for every function, type, constant
+and package variable that it reaches, including those in imported project
+packages. The entry changes only when that test passes. A change of layout
+alone selects nothing.
+
+- With no file, or with a file from another compiler build, every test runs.
+- The digest covers source code only. A test that reads a file, the
+  environment or the clock does not run again when that input changes. Use
+  plain `kuda test` for it.
+- Do not commit `.kuda/`.
+
 ## Generate a parser table
 
 Run the generator twice from the extracted bundle. Each invocation reads
@@ -60,7 +155,7 @@ keyword literal to expose it as an identifier. Only the start symbol
 can have an empty production. The generator builds lexical states, LR
 kernels, LALR lookaheads and compressed action rows. Unresolved conflicts
 stop generation. The lexical classes for numbers, comments, strings and
-paths live in `kudac/standalone/generate_lex.kd`.
+paths live in `kudac/standalone/generator/generate_lex.kd`.
 
 Every source-bundle build parses all bundled Kuda files using the newly
 generated table. This catches syntax errors in unused modules. It does
@@ -81,13 +176,186 @@ GTSV3RAW. The frozen Go frontend uses a different grammar format.
 
 A directory check parses each file separately, requires one package name
 and checks declarations together in filename order. It skips test files.
-The normalized package must fit in 256 KiB. The same directory form
-works for `verify`. Its JSON `sources` array maps contract offsets to
-files. Subtract the last `start` at or below the offset to get the byte
-position in that file. Check each imported package
-separately. For a single file, the CLI also accepts `lint`, `fmt`,
-`doc`, `test` and `verify`. Contract offsets are zero-based byte offsets in
-the original file. A single-file check may need a type declared by a sibling.
+A package can hold up to 1,048,576 bytes of source. See "Size limits".
+The same directory form works for `verify`. For a single file, the CLI also
+accepts `lint`, `fmt`, `doc`, `test` and `verify`.
+
+### What `check` compiles
+
+`check` and `verify` give the verdict of `build`. After the checker has passed
+the package, the command loads the imported packages, checks each of them and
+compiles the program in memory. It writes no file, so it works in a folder
+that you cannot write to. `verify` also searches for counterexamples, so it can
+refuse a program that builds. An error in the added part has the stage `build`:
+
+~~~text
+kudac: build failed (1 errors)
+cmd/main.kd:4:12: KD3201 at byte 72: match does not cover every error case: parse.ParseErr.NotDigit
+~~~
+
+`kuda build` prints the same code and reason for the same line, in its own form:
+
+~~~text
+cmd/main.kd:4 near 'match': KD3201 match does not cover every error case: parse.ParseErr.NotDigit
+~~~
+
+The compiler stops at its first error, so this part reports one error for each
+run. The checker still reports all errors that it finds in the package.
+
+What the command compiles depends on its argument:
+
+| Argument | Compiled |
+|---|---|
+| A directory with `func main` | `main` and every function that it reaches, as in a build |
+| A directory without `func main` | Every function and method with a body, except generic ones that no other function calls |
+| A directory of the package `main` without `func main` | Nothing. The command fails with KD2002, as `build` does |
+| A file that declares `func main` | The program in that file with its imports, as `kuda build file.kd` does |
+| Any other file | Nothing. Only the checker reads it, because its siblings can declare what it uses. Check the directory |
+
+These differences between `check` and `build` remain:
+
+- `build` refuses a package without `func main`. `check` passes it if its
+  functions compile.
+- A function that `main` does not reach is not compiled by either command. The
+  checker still reads it. The same is true for a generic function that nothing
+  calls, and for `test` blocks and `_test.kd` files. `kuda test` compiles the
+  tests.
+- `check <dir>` inspects the manifest permissions of all sources in the
+  project. `build` inspects the sources of the program. A second program with a
+  missing permission therefore stops `check` only.
+- `check` compiles for the platform it runs on and takes no build options. A
+  refusal that depends on `--platform`, `--seal`, `--tape`, `--instrument` or
+  `--pgo` comes from `build` only.
+- `build` can fail to write its output file.
+- `check` of a package without `func main` does not check `@assert_fact`.
+  `kuda facts` does. It does check `@realtime`.
+- A false `@assert_fact` is reported in the form of `build`, without the line
+  `kudac: build failed`. `check --json` prints that line on standard error and
+  the JSON object on standard output.
+
+### Forms that the native compiler does not support
+
+The checker accepts more of the language than the native compiler can build.
+For such a form, `check`, `build` and `run` report `KD2415` and name the form:
+
+~~~text
+app/main.kd:3:13: KD2415 at byte 42: not supported by the native compiler yet: the syntax at '|'
+~~~
+
+The code says that the compiler lacks the form. It does not say that the
+program is wrong. Examples are closures, traits, `type` aliases, tuples,
+`if` as a value, iterator methods, `par for`, an integer constant such as
+`4 * 2`, and the forms listed under "Typed errors". For a form that the
+compiler cannot name, the message gives the token at which it stopped.
+
+### Match patterns and lines that start with an operator
+
+A `match` on an integer, on text (`str`) or on bytes (`[]u8`) compares the
+value with each pattern. Patterns joined with `|` are alternatives: the arm
+`1 | 2 => ...` is taken for 1 and for 2, and `"get" | "put" => ...` for
+either text. Text and bytes are compared by content. A pattern in a match on
+text or bytes is a literal or a name.
+
+A pattern of another type than the value stops the build with `KD2015`. A
+match on a struct, an array or an optional stops it with `KD2415`.
+
+A line that starts with a binary operator continues the expression of the
+line before it, as the language specification says:
+
+~~~kuda
+let sum = a
+    + b
+~~~
+
+A line that starts with `*`, a name and an assignment, such as `*p = 7`, is
+a store through a reference. It starts a new statement.
+
+Before this rule the compiler built three wrong programs without a message.
+It read `1 | 2` in a pattern as the number 3. It compared the addresses of
+two texts, so an arm with a text pattern was never taken. It ended the
+statement at the line break, so `sum` above was `a`, and a following line
+such as `- b` was computed and dropped.
+
+### Read the messages
+
+JSON errors from parsing, semantic checks and verification include a
+`locations` array in the order of `codes`. Each entry gives the input
+`file`, its zero-based byte `offset`, and the one-based `line` and byte
+`column`. Positions refer to the original file before automatic semicolon
+insertion. A multibyte UTF-8 character uses more than one byte column.
+Lint findings carry a `location` object. Contract counterexamples include
+file-local `locations` alongside their combined `offsets`. The existing
+`sources` array gives the start of each file in a combined package.
+
+Without `--json`, each diagnostic line gives the file, line and column,
+the code and its byte offset, and then says what is wrong:
+
+~~~text
+kudac: sema failed (1 errors)
+storage/mvcc.kd:58:5: KD3203 at byte 1764: fallible result discarded: handle it, propagate it with ?, or bind it with let _ =
+~~~
+
+A code with no entry in the message table prints without the last part. An
+error that belongs to no place in a source file, such as a directory without
+Kuda files, has no position, and its `--json` report has no `locations` member.
+
+Use `lint --strict` to also ask for one spelling where Kuda accepts several:
+
+~~~sh
+./bin/kuda lint --strict kudac/standalone/scan.kd
+~~~
+
+- `KD7015`: write `x += y`, not `x = x + y`. The rule covers `+ - * / % | & ^`,
+  and `<<` and `>>` when the count is a plain decimal literal. It skips a target
+  that makes a call, because `a[next()] += 1` calls `next` once and
+  `a[next()] = a[next()] + 1` calls it twice. It also skips
+  `x = x * 2 + 1`, which groups as `(x * 2) + 1`.
+- `KD7016`: write `pkg name`, not `module name`. The native package compiler
+  accepts only `pkg`, and `check` and `build` report `KD2415` for `module`.
+- `KD7017`: `"{name}"` is filled in only when a print call takes the string.
+  Anywhere else the braces stay in the text. The rule reports a string only when
+  `name` is a parameter or local in scope, so `"{}"`, `"{{name}}"` and
+  `"{unknown}"` pass.
+
+- `KD7018`: a call of a function marked `@deprecated("message")`. Plain `lint`
+  prints this finding too, and then exits with status 0. See the next section.
+
+With `--strict`, a finding makes the command exit with status 1, as for the
+other rules. Plain `lint` does not report `KD7015` to `KD7017`.
+
+### Calls of deprecated functions
+
+`check` on a directory, or on a file that declares `func main`, prints one line
+for each call of a deprecated function and keeps its exit status:
+
+~~~text
+check passed (2 declarations)
+app/main.kd:4:13: KD7018 at byte 50: Make is deprecated: use New
+app/main.kd:7:14: KD7018 at byte 121: Box.Value is deprecated: use Box.Get
+~~~
+
+What each command sees:
+
+| Declaration of the deprecated function | `lint file.kd` | `check <dir>` | `check file.kd` with `func main` |
+| --- | --- | --- | --- |
+| Same file | yes | yes | yes |
+| Another file of the package | no | yes | no |
+| A package that the checked package imports, including `std` and `x` | no | yes | yes |
+
+`check --json`, `check` of a file without `func main`, `verify`, `build` and
+`run` do not report `KD7018`. `lint --json` does, with the text in `message`.
+
+A method call is reported when the checker knows the type of the receiver.
+For an imported type that it does not know, the call is reported only when
+every imported method of that name is deprecated and the package has no member
+of that name. These uses are not reported:
+
+- a method declared inside an `impl` block, or a method call inside a `test` or
+  `verify` block
+- a function used as a value and not called
+- a call in a `_test.kd` file, which a directory check skips
+- a call from one deprecated function to another in the same package
+
 
 The bounds and division probes try zero-valued arguments and empty slices.
 They follow short-circuit operators, guards and direct calls that propagate
@@ -100,24 +368,32 @@ driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It
 has different runtime and language coverage. The package compiler
 builds the compiler itself and DeltaDB on Linux/amd64 and Linux/arm64.
-It defaults to the host platform. Either compiler can emit both targets.
+It defaults to the host platform. Each compiler can emit all targets.
 
 ```sh
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
+./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
 ```
+
+The third program is for macOS on Apple Silicon. That platform has no
+threads, channels or network yet. See
+[Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
+`./bin/kuda targets` prints the platforms and what each one leaves out.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.
 
 Native package builds run the checker on the loaded files for each
-local package before code generation. The same 256 KiB normalized source
-limit applies per package. The checker diagnoses unresolved direct calls,
+local package before code generation. The same limit of 1,048,576 bytes
+applies to each package, not to the whole program. The checker diagnoses unresolved direct calls,
 argument counts for named functions, duplicate fields and simple
 overlapping borrows. For state machines it checks the initial state,
 transition names, reachability and nonterminal states with no outgoing
-edges. Call targets in other packages, type inference, aliases and
-indirect calls still need deeper analysis.
+edges. It does not read the declarations of other packages. The code
+generator resolves calls and types across packages, and `check` runs it too.
+See "What `check` compiles". Aliases and indirect calls still need deeper
+analysis.
 
 The checker follows direct moves and borrows of linear locals, checks
 each branch at scope exit and verifies calls against declared typestate
@@ -150,6 +426,8 @@ the native intermediate representation before and after optimization.
 It looks for a reachable iterator loop with one cursor advance, no
 nested loop and no bulk copy in the loop body. This check covers the
 native iterator lowering and does not issue a formal proof receipt.
+`build`, `run`, `facts` and `check` of a program check the other facts of
+`@assert_fact`, such as `frame_bytes`. See "Assert a fact".
 
 The constant evaluator checks integer arithmetic through 64 bits for
 literal expressions and previously defined constants. The unit checker
@@ -164,8 +442,11 @@ volatile load. It cannot authorize a raw pointer dereference.
 The checker, verifier and package build share safety checks. KD3006
 compares literal arena capacities and nested parallel groups with the
 declared limits. KD3007 detects conflicting direct access to a captured
-name across branches, including mixed atomic and ordinary access. These
-checks do not establish race freedom through aliases or function calls.
+name across branches, including mixed atomic and ordinary access. It
+also follows direct calls within the package to package variables, as
+described in "Rules that reject a silent zero". These checks do not
+establish race freedom through aliases, methods, function values or other
+packages.
 An arena with an unevaluated capacity fails a declared arena budget.
 
 The native tools report KD8003 when the source estimate for
@@ -173,8 +454,8 @@ The native tools report KD8003 when the source estimate for
 the final frame sizes along the longest direct call chain for each
 reachable specialization. The source estimate uses declared local and
 parameter types. It cannot predict all temporaries, alignment, external
-calls or runtime stack use. A successful source check can still fail at
-build time.
+calls or runtime stack use. `check` applies both limits, for the platform it
+runs on. A build with other options can have larger frames and still fail.
 
 `@budget(steps = 100)` counts statements, direct calls and loop iterations.
 KD8005 means the limit was exceeded or the checker could not establish
@@ -184,6 +465,235 @@ trusted maximum per loop. A recursive call requires an explicit
 `@stack_bound(128B)` for a stack estimate. Recursion still has no proven
 step bound. These annotations are assumptions, with no runtime enforcement.
 Steps do not measure elapsed time or machine instructions.
+
+### Rules that reject a silent zero
+
+Each rule below rejects a program that used to compile and then read
+zero or drop a failure. `check`, `verify` and `build` apply them to each
+function in a package.
+
+| Code | The checker rejects | Write this instead |
+|---|---|---|
+| KD3203 | A call that can fail, used as a statement. This covers `-> !T` and bare `!` functions as well as typed unions. | Propagate with `?`, handle the result, or bind it with `let _ = call()`. |
+| KD2016 | A function that declares a value and can reach its closing brace. | End each path with `return` or `fail`. |
+| KD2415 | A value as the last expression of a function that declares a value, such as `func f() -> i32 { 5 }`. The checker reads it as the result. The native compiler did not return it, so the function gave zero. | Write `return` before the value. |
+| KD2018 | A declaration with no initializer whose type has no zero value. A record literal must also supply each field of such a type. | Give an initializer. |
+| KD2301 | A `match` on integer, float or string literals with no `_` arm and no binding arm. | Add a default arm. |
+| KD2402 | An implicit integer conversion that can lose values, `f64` to `f32`, and a float to an integer. | Cast with `as`. |
+| KD2015 | A struct, an array, an optional or a result as an argument of `print`, `println`, `eprint` or `eprintln`. It printed an address. | Print the fields, or test the optional first. |
+| KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
+| KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` format that names nothing in scope. | Correct the name. |
+| KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
+
+For KD2016, a `while true` loop with no `break` does not reach the
+closing brace. A call to `os.exit`, `panic`, `abort` or `unreachable`
+ends a path.
+
+For KD2018, a type has no zero value when it is a reference, a record
+with a field of such a type and no default, an array of such a type, or
+an enum whose explicit discriminants all differ from zero. The rule
+covers declarations inside functions. It does not cover package
+variables.
+
+For KD2402, an integer converts implicitly to a type of the same
+signedness that is at least as wide, and an unsigned integer converts to
+a wider signed type. The checker treats `usize` and `isize` as 64 bits.
+It applies the rule to initializers, assignments, arguments, record
+fields and returns when it knows both types. An unsuffixed literal takes
+the type of its context.
+
+For KD2017, a presence test is in force in these places:
+
+- the body of an `if` or a `while` that tests it,
+- the statements after a `guard` on it, and after an `if` whose taken
+  branch ends with `return`, `fail`, `break` or `continue`,
+- the right operand of `&&` after the test, or of `||` after its negation,
+- the statements after `assert(x.has_val)`,
+- the statements after a store of `some(...)` or of `has_val = true`.
+
+A store to a name in the tested expression ends the test. Taking `&mut`
+of that name also ends it. A loop ends the tests that its body can
+change. The tested expression cannot contain a call, so bind a call
+result to a local first. The checker knows that a value is optional from
+a declared type, a parameter, a record field, an array or slice element,
+or the result of a function in the same package. It does not know the
+result type of a function in another package. State the type in the
+declaration to have such a result checked:
+
+~~~kuda
+let at: ?usize = text.Find(line, b"=")
+guard at.has_val else { return 2 }
+cut(at.val)
+~~~
+
+For KD3007, the checker follows direct calls to functions in the same
+package to any depth. It reports each variable once, at an access that a
+call reaches. It does not follow methods, function values or calls into
+other packages. It does not see a store through a pointer or a slice
+that a branch passes to a function. `@guarded` on a `var` declaration states that
+the program serializes access itself, for example with a channel that
+holds one token. The checker then accepts access to that variable
+through calls. It does not verify the statement. A branch that names the
+variable directly is still checked.
+
+~~~kuda
+@guarded
+var sessions: [64]Session
+~~~
+
+Parentheses around the target of a store change nothing. The checker
+reads `(n) = 1`, `((n)) += 1` and `(p.a) = 1` as it reads the same
+store without them. This holds for KD2402, for KD3007, and for the rule
+that a loop body cannot store to the collection of its `for` loop
+(KD3306). A store to a tested name also ends the test for KD2017.
+
+The frozen Go compiler does not apply the rules in this section.
+
+### Arguments for reference parameters
+
+A parameter of type `&T` or `&mut T` takes a reference to a `T`. `check`
+and `build` refuse any other argument with KD2015 and name both types:
+
+| Argument | Parameter | Result |
+|---|---|---|
+| `n`, a `usize` | `&mut usize` | `KD2015 type mismatch: expected &mut u64, found u64` |
+| `n`, a `usize` | `&usize` | `KD2015 type mismatch: expected &u64, found u64` |
+| `&b`, where `b` is a `u8` | `&usize` | `KD2015 type mismatch: expected &u64, found &u8` |
+| `&n` | `&mut usize` | `KD2015 type mismatch: expected &mut u64, found &u64` |
+| `&mut n` | `&usize` | Accepted |
+
+The messages name `usize` as `u64`. A function can pass a `&mut T`
+parameter on to a `&T` or a `&mut T` parameter. It cannot pass a `&T`
+parameter on as `&mut T`. A method call still takes the reference to its
+receiver for you, and the name of an arena is a `&mut` reference.
+
+Before this rule, the compiler used a number as the address, and the
+program stopped with a memory fault or read other bytes. It also took
+`&n` for a `&mut` parameter, so that a function could change a value that
+its caller lent for reading.
+
+The same holds for slices: a `[]mut T` can stand for a `[]T`, and not the
+other way. See the next section.
+
+### Stores through something held for reading only
+
+`check` and `build` refuse a program that changes a value which it holds for
+reading only. A program holds a value for reading only through a `&T`, a
+`[]T`, a `str`, a `let`, a parameter or a loop variable:
+
+| Program | Message |
+|---|---|
+| `*p = v`, `p.f = v` or `p.a[i] = v`, where `p` is a `&Box` | `KD3005 cannot assign through immutable &Box` |
+| `xs[i] = v` or `xs[i].f = v`, where `xs` is a `[]u8` | `KD3005 cannot mutate through immutable []u8` |
+| `x = v`, or `x.f = v` and `x[i] = v` for a struct or an array `x`, where `x` is a `let`, a parameter or a loop variable | `KD3005 cannot assign to immutable binding "x"` |
+| `&mut x`, `&mut x.f` or `&mut x[i]` for the same `x` | `KD3005 cannot take &mut of immutable binding "x"` |
+| `x` for a `[]mut u8`, where `x` is an array in a `let` | `KD3005 cannot take []mut u8 of immutable binding "x"` |
+| `xs as []mut u8`, where `xs` is a `[]u8` | `KD3005 cannot cast []u8 to []mut u8` |
+| `xs` for a `[]mut u8`, where `xs` is a `[]u8` | `KD2015 type mismatch: expected []mut u8, found []u8` |
+| `x.Grow()`, where `Grow` has a `&mut` receiver and `x` is a `let` | `KD2015 cannot call &mut method Box.Grow on immutable binding "x"` |
+| `atomic.add_i64(p, 1)`, where `p` is a `&i64` | `KD2015 type mismatch: expected &mut i64, found &i64` |
+
+`+=` and the other compound stores follow the same rules. To allow a store,
+declare the name with `var`, write `mut` before the name of the parameter, or
+give the parameter the type `&mut T` or `[]mut T`:
+
+```kuda
+func grow(b: &mut Box) { b.n = b.n + 1 }
+func fill(xs: []mut u8) { xs[0] = 9 }
+func next(mut n: usize) -> usize { n = n + 1; return n }
+```
+
+These programs stay valid:
+
+- `let p = &mut x` and `let s = a[0..4]`, where `x` and `a` are a `var`. The
+  name keeps its first value, and `*p = v` and `s[0] = v` change `x` and `a`.
+- `p = q` for a parameter of type `&mut T` or `[]mut T`.
+- `h.p.n = v`, where `h` is a `let` and its field `p` is a `&mut Box`.
+
+The rules have these limits:
+
+- They read the code that a build compiles. A mistake in a function that
+  `main` does not reach is not reported. See "What `check` compiles". The
+  language server does not report them either.
+- A cast to a raw pointer, such as `(&x) as *mut usize`, still gives write
+  access.
+- The Go-based compiler has only a part of these rules. It accepts a store to
+  a field or an element of a `let` or a parameter, and `&mut x` of a `let`.
+  Its `check` accepts every store through a `&T`, and a store to an element
+  of a `[]T` other than `[]u8`. Its `build` refuses `*p = v` with `KD3005`.
+  For `p.f = v` and `xs[i] = v` it has no rule, but it often stops with an
+  error from the C compiler, such as `assignment of read-only location`.
+
+### Comparisons of slices and text
+
+`==` and `!=` on two slices compare the lengths and then every element. Both
+sides must be slices of the same element type, and the elements must be
+integers, `bool`, an enum or references. A `str` counts as a slice of `u8`,
+and a `[]mut T` compares with a `[]T`.
+
+```kuda
+func same(a: []u32, b: []u32) -> bool { return a == b }
+```
+
+`check` and `build` refuse every other pair with `KD2015`:
+
+| Program | Message |
+|---|---|
+| `s != 1`, `s == true` or `s == n`, where `s` is a `[]u8` | `KD2015 incompatible operation: []u8 != i64` |
+| `t == 2`, where `t` is a `str` | `KD2015 incompatible operation: str == i64` |
+| `s == a`, where `a` is a `[4]u8` | `KD2015 incompatible operation: []u8 == [4]u8` |
+| `s == w`, where `w` is a `[]u32` | `KD2015 incompatible operation: []u8 == []u32` |
+| `ps == qs`, where both are a `[]P` and `P` is a struct | `KD2015 incompatible operation: []P == []P: a slice of P has no == or !=, compare the elements in a loop` |
+| `xs == ys`, where both are a `[]f64` | the same message with `f64` |
+
+A `match` on a slice follows the same rules for each pattern. Slices of
+structs, floats, arrays and slices have no `==`, because the comparison reads
+bytes: a struct can have unused bytes between its fields, and two floats can
+be equal with different bytes. Write `a[0..4]` to compare an array with a
+slice.
+
+Before this rule the compiler compared as many bytes as the slices had
+elements. Two `[]u32` of four elements that differed in the second, third or
+last element were equal. A slice compared with a number built, and the
+program stopped with a memory fault. The Go-based compiler still compares
+bytes this way.
+
+### Messages from a failed check at runtime
+
+A failed `assert`, an index or slice out of range, and an integer division
+or remainder by zero write one line to standard error before the program
+stops. The exit status is the same as before: 70, or the CPU's own fault
+for a division in a single-file build.
+
+~~~text
+calc.kd:4: assertion failed: Add(2, 2) == 5
+calc.kd:9: index out of range
+calc.kd:12: slice bounds out of range
+calc.kd:15: division by zero
+~~~
+
+- On Linux/amd64 and macOS, `run` and `build -o` print the file and the line. The file is relative to
+  the folder that holds `kuda.toml`. Without a manifest it is the last
+  folder and the file name, so the image does not depend on where the
+  checkout lives.
+- The single-file driver (`build --target=native --platform=... in.kd out`)
+  prints `line N:` for an assert and no location for the other checks.
+- An error number that cannot enter a typed error set prints
+  `error number is in the range of typed errors`. See "Typed errors".
+- A stack overflow in a fiber prints `stack overflow`. A worker thread that
+  cannot start prints `cannot start a worker thread`.
+- A program with no check carries no message text. A division by a literal
+  from 1 through 127 has no zero check.
+- A program built with `--tape` also prints the callers. See "Look inside a
+  replay".
+- `kuda test` and the harness from `test --emit-harness` print the failed
+  condition of each test before its `FAIL` line. On Linux/arm64, `kuda test`
+  prints only the line of the test.
+
+These cases still stop without a message: a `fail` or `?` that leaves
+`main`, which sets only the exit status; every failed check in a
+Linux/arm64 package build; and in the single-file driver 128-bit
+arithmetic, checked arithmetic and float casts.
 
 ## Count calls and loop iterations
 
@@ -201,8 +711,1455 @@ saturate at the largest unsigned 64-bit value. Counts cover reachable
 application code. Runtime helpers are excluded. A trap or explicit
 process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
-counters. Native package builds accept `--simd=auto` and `--simd=scalar`.
+counters. Native package builds accept `--simd=auto`, the default, and
+`--simd=scalar`, which leaves out the
+[vector code](#loops-that-handle-16-bytes-per-step) of Linux/amd64 programs.
 A forced SIMD feature that this backend cannot emit produces KD2414.
+
+## Seal a program
+
+`build --seal` makes a Linux/amd64 program that can make only the system
+calls the compiler put into it. The kernel kills the program if it makes any
+other call. You write no policy. The compiler emits every system call itself,
+so it derives the list from the program.
+
+```sh
+./bin/kuda build --seal -o ./hello examples/hello_cell.kd
+./hello
+cat hello.seal.json
+```
+
+Before `main` runs, and before any worker thread starts, a sealed program:
+
+1. sets `no_new_privs`, so that it cannot gain privileges through a setuid
+   file,
+2. denies itself every file write with Landlock, if `main` does not declare
+   write access to `/fs`,
+3. installs a seccomp filter with the allowed system-call numbers.
+
+All threads and child processes inherit these restrictions. A build without
+`--seal` contains none of this code.
+
+| Option | Effect |
+|---|---|
+| `--seal` | Filter system calls. Deny file writes unless `main` declares `/fs:rw` or `/fs:ctl`. |
+| `--seal=seccomp` | Filter system calls only. Use it for kernels without Landlock ABI 3 (Linux 6.2). |
+| `--seal-deny=name,...` | Remove calls from the list, for example `--seal-deny=rename,unlink`. Needs `--seal`. |
+
+`--seal-deny` accepts the Linux names of the calls that this compiler can
+emit. Any other name stops the build with status 2. Denying a call that the
+program does not use changes nothing. Denying one that it does use kills the
+program at that call.
+
+### Exit statuses
+
+| Event | Message on standard error | Status |
+|---|---|---|
+| A call outside the list | none | killed by `SIGSYS`; a shell reports 159 |
+| The kernel refuses the filter | `seal: cannot install system call filter` | 71 |
+| The kernel cannot deny file writes | `seal: cannot deny file writes: needs Landlock ABI 3 (Linux 6.2); --seal=seccomp omits this` | 71 |
+
+With status 71, `main` did not run. A file write that Landlock stops fails
+with error 13 and does not end the program.
+
+### The manifest
+
+The build also writes `<output>.seal.json`. If it cannot write that file, it
+removes the program and exits with status 1. The same input gives the same
+bytes. The file holds no time and no host path. For a program that prints one
+line:
+
+```json
+{
+  "format": "kuda-seal-1",
+  "platform": "linux/amd64",
+  "main_uses": ["/io/stdout:wo"],
+  "operations": {
+    "io": ["stdout"]
+  },
+  "file_writes": "denied",
+  "system_calls": [
+    {"number": 1, "name": "write"},
+    {"number": 231, "name": "exit_group"}
+  ],
+  "seal_deny": []
+}
+```
+
+- `main_uses` has the capability rows of `main` in source order.
+- `operations` has the operations that need a capability, by group.
+- `file_writes` is `denied` when Landlock is in use, otherwise
+  `not restricted`.
+- `system_calls` is the complete list in the filter, in numeric order.
+- `seal_deny` has the calls named with `--seal-deny`.
+
+The manifest describes the program. The program does not read it, and editing
+it changes nothing.
+
+Some calls come from the runtime and not from an operation. `par`, `chan`,
+`alt` and `net` add the scheduler: `clone`, `futex`, `ppoll`, `eventfd2`,
+`read`, `write` and `clock_gettime`. A bounds check, division check or
+`assert` adds `writev` for its message. `poll` adds `restart_syscall`, because
+the kernel resumes an interrupted `poll` under that number.
+
+### What a seal does not do
+
+- The filter checks system-call numbers, not their arguments. A program that
+  may call `open` may open any path that its user can read. A program that may
+  call `connect` may connect to any address.
+- The list covers all reachable code, so it can hold calls that a given run
+  never makes.
+- `file_writes` covers creating, opening for writing, truncating, renaming and
+  removing files. It does not cover descriptors that were open at the start,
+  such as standard output, and it does not limit reads.
+- It is not a memory limit, a time limit or a namespace.
+- The kernel enforces the list, but the compiler wrote it. You still need to
+  trust the compiler.
+
+### Programs that start other programs
+
+A child inherits the seal, and nothing can remove it. A child runs only if it
+stays inside its parent's list. Most programs that use a C library do not,
+because they call `mmap` and `brk` at the start. Their status is 159. A sealed
+child also fails, because its own installation calls are outside the list of
+its parent. The build prints a note when a sealed program uses `proc`.
+
+The same applies to a sealed compiler. It can `build` and `check` everything.
+`run` works only for programs whose calls are all in the list of the compiler.
+A program with `par` or `net` ends with status 159. Keep the compiler unsealed
+if you need `run`.
+
+### Limits of this version
+
+`--seal` supports package builds for Linux/amd64. For Linux/arm64 it stops
+with `--seal supports linux/amd64 only`, and for macOS with
+`--seal is not supported on darwin/arm64`. `kuda run` and the single-file driver
+do not accept it. If a custom library manifest supplies a runtime whose
+system-call number is not a literal, the build stops and names the function.
+
+## See what each function costs
+
+`kuda facts` compiles a package in memory and prints one line for each
+function of the program, largest first. It writes no file.
+
+~~~kuda
+pkg mean
+
+@assert_fact(frame_bytes <= 128, system_calls == none)
+func Mean(xs: []u8) -> usize {
+    var total: usize = 0
+    for x in xs { total += x as usize }
+    return total / xs.len
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", Mean(b"abcd"))
+    return 0
+}
+~~~
+
+~~~text
+$ ./bin/kuda facts mean.kd
+   code   frame      stack  calls  checks  loops  arena  function  [system calls]
+    338     136        312      2       2      1     no  system.printNumber  [write]
+    246     128        168      2       0      1     no  system.printText  [write]
+    183      24         32      0       1      1     no  mean.Mean  []
+    114      96        416      3       0      0     no  mean.main  [write]
+     58      16         32      0       0      0     no  system.sys  [write]
+     36      16         32      0       0      0     no  system.borrow  []
+     31      16         32      0       0      0     no  system.readWord  []
+functions=7 code=1006 file=1474 data=569424 stack=416
+~~~
+
+`code`, `frame` and `stack` are bytes. The last line gives the totals of the
+program: functions, code in functions, size of the file, memory for variables
+and arenas, and the deepest stack of `main`.
+
+| Command | Effect |
+|---|---|
+| `kuda facts <file or folder>` | Print the table. |
+| `kuda facts --json <file or folder>` | Print the facts file instead. |
+| `--fn Name` | Only the functions with this name. `Name`, `Type.Name` and `pkg.Name` work, and a generic function gives one line for each instance. |
+| `--all` | Also compile the functions of the package that `main` does not reach. A package without `main` always gets all its functions. A generic function that nothing calls has no code and no line. |
+| `--platform=linux/arm64` | Facts of the arm64 program. |
+| `kuda build --facts -o <out> <package>` | Build as usual and also write `<out>.facts.json`. The program is the same as without `--facts`. |
+
+The same source gives the same facts file each time. `build --facts` does not
+work together with `--instrument=counts` or `--tape`, because those programs
+contain extra code.
+
+### What the numbers mean
+
+All numbers describe the machine code in the program. Nothing is estimated,
+and nothing says how long a function takes.
+
+| Fact | Meaning |
+|---|---|
+| `code_bytes` | Bytes of the function, from its first instruction to the end of its failure paths. The routines that print a check message are shared by the whole program and belong to no function. |
+| `frame_bytes` | Stack that one call reserves for locals, temporary values and the registers that the function saves. A call takes 8 bytes more for the return address, or 16 where the function also saves a frame pointer: the functions of the bundled runtime, a function with a `par` branch that uses its locals, and every function in Linux/arm64 output. On macOS the return address is one of the saved registers, so a call adds nothing, and frames are multiples of 16 bytes. The Go-based compiler includes these bytes in its `frame_bytes`. |
+| `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 8 or 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
+| `calls` | Functions that this function calls directly, each counted once. A function that is expanded at the call is not called: its code, its checks and its stack count for the function that contains it. |
+| `expanded` | `true` if every call of the function was expanded, so the function has no code of its own. Its `code_bytes` and `frame_bytes` are 0 and its `address` is `null`. See "Small functions expanded at their calls". |
+| `allocates` | Whether the function, or one that it calls, takes memory from the kernel at run time. The runtime of this compiler never does, so this is always `false`. |
+| `uses_arena` | Whether the function, or one that it calls, opens an `arena` or takes memory from one. Arenas live in memory that the program has from the start. |
+| `system_calls` | Linux system calls that the function can reach, directly or through a function that it calls, when no check fails. |
+| `failure_calls` | What a failed check adds: `writev` for the message and `exit_group` to stop. |
+| `checks` | Run-time checks in the code: `bounds` for an index or a slice, `division` for a zero divisor, `assert` for `assert`, `error_number` for the range of the number in `fail`. |
+| `loops` | Loops in the code of the function. |
+
+Details that explain a number you did not expect:
+
+- **Checks.** The compiler emits no check for overflow and none for `.val`,
+  so there are no counts for them. It leaves out a bounds check that it can
+  prove. An `assert` counts once, however many conditions it has. A `defer`
+  with a check that runs at two exits counts twice.
+- **Code.** Two checks on the same source line share one failure path. An
+  instance of a generic function can therefore be smaller than an earlier one.
+- **Stack.** The compiler counts a call as recursive if the functions call each
+  other in a circle, whatever the program does at run time. It does not read
+  `@stack_bound`. A failed check needs up to 64 bytes more for its message.
+- **System calls.** A runtime function such as `system.sys` gets the number of
+  the call from its caller. Its line lists the calls that this program passes
+  to it.
+- **Threads.** In a program with `par`, `chan`, `alt` or `net`, each function
+  also checks its stack when it starts. That adds about 10 bytes of code, and
+  gives every function both `failure_calls`. A library function can therefore
+  be larger in a server than on its own.
+- **arm64.** Its failure paths have no message, so `failure_calls` is
+  `exit_group` only. The compiler keeps some checks there that it leaves out
+  on amd64. A system call has the name of the amd64 call that the runtime asks
+  for, such as `open`, even where Linux/arm64 has only `openat`.
+
+### The facts file
+
+~~~json
+{
+  "format": "kuda-facts-1",
+  "platform": "linux/amd64",
+  "package": "mean",
+  "program": {
+    "file_bytes": 1474,
+    "functions": 7,
+    "code_bytes": 1006,
+    "data_bytes": 569424,
+    "stack_bytes_max": 416,
+    "checks": 3,
+    "startup_calls": ["writev", "exit_group"],
+    "system_calls": ["write", "writev", "exit_group"]
+  },
+  "largest": [
+    {"name": "system.printNumber", "code_bytes": 338}
+  ],
+  "functions": [
+    {"name": "mean.Mean", "file": "mean.kd", "line": 4, "address": "0x400166", "code_bytes": 183, "frame_bytes": 24, "stack_bytes_max": 32, "calls": [], "allocates": false, "uses_arena": false, "system_calls": [], "failure_calls": ["writev", "exit_group"], "checks": {"bounds": 0, "division": 1, "assert": 0, "error_number": 0}, "loops": 1, "expanded": false}
+  ]
+}
+~~~
+
+This example shows one entry of each list. `largest` holds up to ten functions.
+`functions` holds all of them, in the order in which they lie in the program.
+`file` is the name that the message of a failed check shows, and `address` is
+where the function starts in memory, or `null` for an expanded function.
+`startup_calls` are the calls
+of the code before and after `main`. The `system_calls` of the program contain
+everything it can ask the kernel for, and are the same calls that `--seal`
+allows. `stack_bytes_max` is a number or `"unbounded"`. `program` is `null` for a
+package without `main`.
+
+### Assert a fact
+
+`@assert_fact` before a function states what its cost must be. A build, a
+`run`, a `check` of a program or a `kuda facts` that measures something else
+fails:
+
+~~~text
+tight.kd:3:1: KD3403 @assert_fact(frame_bytes <= 16) is false for mean.Mean: frame_bytes is 24
+~~~
+
+| Fact | Comparisons | Values |
+|---|---|---|
+| `code_bytes`, `frame_bytes`, `calls`, `checks`, `loops` | `==` `!=` `<` `<=` `>` `>=` | A whole number, also with a unit, such as `4KiB` |
+| `stack_bytes_max` | the same | A whole number, or `unbounded`, which is above every number |
+| `allocates`, `uses_arena` | `==` `!=` | `true` or `false`. `none` and `null` mean `false`. |
+| `system_calls`, `failure_calls` | `==` `!=` `<=` | `none`, one name, or a string with names: `system_calls <= "read, write"`. `<=` means that the function can reach no other call. |
+
+`=` means the same as `==`. One attribute can hold several assertions with
+commas between them, and all must be true. The names are those of the table
+above. `fused` is checked by the compiler's front end, see `@prove_fused`.
+
+- `KD3403` means that an assertion is false. The message has the position of
+  the attribute, the assertion and the measured value.
+- `KD3404` means that the assertion cannot be checked: a fact that this
+  compiler does not measure, such as `vectorized`, a value of the wrong kind,
+  or an attribute that is not on a function. Earlier versions ignored all
+  assertions except `fused`.
+- `build` and `run` stop with status 2 and write no program. `check` of a
+  program stops with status 1. `kuda facts` prints its table first and exits
+  with status 1.
+- An assertion on a generic function must be true for every instance in the
+  program.
+- The measured values are those of the platform that you build for. An
+  assertion on bytes can be true for amd64 and false for arm64.
+- The compiler checks the functions that are in the program. Use
+  `kuda facts --all`, or run `kuda facts` on the library, to check the rest.
+- `kuda check` and `kuda test` do not measure code and do not read these
+  assertions. A build with `--instrument=counts` or `--tape` prints a note and
+  skips them.
+- An assertion adds no code. A function with an assertion is never expanded
+  at its calls, so the assertion is about code that exists.
+
+`kuda facts` exits with status 0 if everything is true, 1 if an assertion is
+false and 2 if the command line is wrong, the package does not compile or a
+function breaks its `@realtime` promise.
+
+### Limits of this version
+
+- A package must be one that `kuda build` accepts. The package `kudac` in this
+  repository is larger than the size limit, so it has no facts of its own.
+- `code_bytes`, `frame_bytes`, the calls, the stack, the checks and the system
+  calls were compared with the disassembled amd64 programs, and `loops` and
+  `uses_arena` with the source. For arm64 only `code_bytes`, `frame_bytes`, the
+  calls and the stack were compared with the program.
+
+## Verify a realtime function
+
+An audio callback or a control loop must return before a deadline. One print
+or one wait in a helper can make it late, and a test seldom shows that. Put
+`@realtime` before the function. `check`, `build`, `run`, `test` and `facts`
+then verify the function and everything that it can call:
+
+~~~kuda
+pkg audio
+
+struct Voice { gain: f32, clipped: usize }
+
+func (v: &mut Voice) Report() uses /io/stderr:wo {
+    eprintln("{} samples clipped", v.clipped)
+}
+func (v: &mut Voice) Render(out: []mut f32) {
+    for i in 0..out.len {
+        out[i] = out[i] * v.gain
+        if out[i] > 1.0 { out[i] = 1.0; v.clipped += 1 }
+    }
+}
+
+@realtime(max_stack = 1KiB, alloc = 0)
+func mix(v: &mut Voice, out: []mut f32) { v.Render(out) }
+
+func main() -> i32 uses /io/stderr:wo {
+    var v = Voice.{ gain: 2.0, clipped: 0 }
+    var out: [128]f32
+    for i in 0..out.len { out[i] = (i as f32) / 128.0 }
+    mix(&mut v, out[0..out.len])
+    v.Report()
+    return 0
+}
+~~~
+
+This program builds, because only `main` prints. Call `v.Report()` at the end
+of `Render` instead, add `uses /io/stderr:wo` to `Render` and `mix`, and the
+build stops with status 2:
+
+~~~text
+audio.kd:17 near 'mix': KD3405 mix is @realtime but can block in the system call write: mix -> Voice.Render -> Voice.Report -> system.printText
+~~~
+
+The message names the function with the attribute and the calls from it to the
+cause. The way follows the source, so it also shows functions that the compiler
+expands at their calls. The compiler stops at the first broken promise. A
+function of the package that you compile has no prefix, others have the name of
+their package.
+
+| Argument | Promise |
+|---|---|
+| `max_stack = 4KiB` | The deepest chain of calls that starts at the function needs at most this many bytes of stack, the function included. It is a whole number, alone or with `B`, `KiB`, `MiB`, `GiB`, `KB`, `MB` or `GB`. The measured value is `stack_bytes_max` of `kuda facts`. |
+| `alloc = 0` | No memory from an arena. The attribute promises this without the argument too. Only 0 is accepted. |
+
+Both arguments can be left out: `@realtime` and `@realtime()` verify every
+rule except the number of bytes. Put the attribute on the callback itself.
+Its helpers need none. A helper that has one is verified on its own as well.
+
+### What a realtime function cannot do
+
+| Refused | Message after `mix is @realtime but` |
+|---|---|
+| More stack than `max_stack` | KD8003 `needs 5128 bytes of stack, 5064 of them in render, and max_stack is 4096: mix -> render -> fill` |
+| A call that can come back to a function on the way, also with `@stack_bound` | KD8003 `reaches a recursive call, so its stack has no bound: mix -> walk -> walk` |
+| An `arena` block, also one of fixed size | KD3405 `takes memory from an arena: mix -> grow -> system.Region.alloc_zeroed` |
+| A system call that is not in the list below, such as `write` | KD3405 `can block in the system call write: ...` |
+| A send, a receive or a new channel | KD3405 `can block in a channel operation: ...` |
+| `par` | KD3405 `can block in par, which waits for its branches: ...` |
+| `alt`, whatever its arms | KD3405 `can block in alt: ...` |
+| `net.*` | KD3405 `can block in a network operation: ...` |
+| `os.exit` | KD3405 `can end the program with os.exit: ...` |
+| A function that declares `/fs`, `/net`, `/proc` or `/rand` after `uses`, even if it does not use it | KD3405 `declares /fs, and that access can block: ...` |
+
+A call counts wherever it stands in the source: in a `defer`, in an error path
+and in a branch that a condition never lets run.
+
+KD3406 means that the compiler cannot verify the attribute as you wrote it: an
+unknown argument, `alloc` with a value other than 0, a `max_stack` that is not
+a number of bytes, two attributes on one function, or an attribute on something
+that is not a function. The compiler never skips a promise that it cannot read.
+
+### Which system calls count as blocking
+
+Two system calls are allowed. Both read a number and return:
+
+| Allowed | Used by |
+|---|---|
+| `clock_gettime` | `clock.mono_ns`, `clock.wall_ns` |
+| `getpid` | `os.pid` |
+
+Every other system call counts as blocking, because it can wait for a device,
+another process or a lock in the kernel. These are the ones that the runtime
+of this compiler can make today:
+
+| Refused | Calls |
+|---|---|
+| Files | `open`, `close`, `read`, `write`, `writev`, `pread64`, `pwrite64`, `lseek`, `fstat`, `access`, `readlink`, `getdents64`, `mkdir`, `rename`, `unlink`, `ftruncate`, `fsync`, `dup2`, `pipe2`, `memfd_create` |
+| Processes and signals | `fork`, `execve`, `wait4`, `kill`, `exit_group` |
+| Network and events | `socket`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `poll`, `ppoll`, `eventfd2` |
+| Threads and waiting | `clone`, `futex`, `sched_getaffinity`, `restart_syscall` |
+
+A system call that a later version of the runtime adds is refused until
+someone adds it to the first list. The list is the function `neverWaits` in
+`kudac/standalone/realtime.kd`.
+
+On macOS the compiler does not record which system call the runtime makes. It
+refuses each function of the runtime that enters the kernel, with the text
+`can block in a system call of macOS`. `clock.mono_ns`, `clock.wall_ns` and
+`os.pid` are allowed as on Linux.
+
+### What the check does not prove
+
+- **Time.** The compiler does not count instructions. A loop without an end, a
+  loop that waits for an `atomic` value and a long computation pass.
+- **Failed checks.** An `assert`, an index check or a division check that fails
+  writes a message and ends the program. The check of a realtime function does
+  not count this, just as `system_calls` in the facts leaves it out. Look at
+  `checks` in `kuda facts` to see how many there are. The message needs up to
+  64 bytes of stack more.
+- **The machine.** Page faults, interrupts and the scheduler can stop any
+  program. The compiler sets no priority and locks no memory.
+- **Functions that nothing calls.** They have no code. A program prints
+  `note: @realtime is not verified for mix, because nothing calls it` for each
+  function of the package that you compile. `check` and `facts` of a package
+  without `main` compile all functions, so they verify all of them, except
+  generic functions without an instance.
+- **One file of a package.** `check file.kd` without a `main` in the file only
+  runs the checker. It prints a note. Check the directory.
+- **Builds with a tape.** `--tape` adds calls that record the run. The build
+  prints a note and skips the check. A tape build is for debugging.
+- **The editor.** `kuda lsp` and `kuda mcp` do not compile, so they do not
+  report a broken promise.
+
+`--instrument=counts` still refuses a program with `@realtime` (KD3402).
+
+The attribute adds no code. A program that passes has the same bytes as
+without it. The stack is that of the platform you build for, and frames on
+arm64 are often larger than on amd64: leave room if you build for both.
+
+The Go-based compiler verifies the calls of a `@realtime` function, with or
+without arguments, but it does not read the arguments. `max_stack` sets no
+limit there: it takes the stack limit from `@budget(stack = ...)`. A function
+with `@realtime(max_stack = 64B)` and a local array of 4 KiB builds there
+without a message, so verify the stack with this compiler. The Go-based
+compiler is stricter in one point: it refuses `assert`, `os.pid` and
+`clock.wall_ns`, which it does not know. It removes a `println` that stands
+directly in a `@realtime` function. This compiler refuses the function instead.
+
+Run the suite with the compiler to test:
+
+```sh
+./bin/kuda run scripts/test_kudac_realtime.kd -- ./bin/kuda
+```
+
+## Record and replay a program
+
+`build --tape` makes a Linux/amd64 program that can write everything the
+kernel tells it to a file, the tape, and later run again from that file. The
+second run gives the same output and the same exit status. The clock, the
+environment, the arguments, files, standard input, network traffic and the
+results of child programs all come from the tape. Use it to keep a run that
+failed and repeat it as often as you need. This works for a server too: record
+it while real clients use it, then replay the session without a client and
+without a network.
+
+```sh
+./bin/kuda build --tape -o ./report report.kd
+KUDA_RECORD=run.tape ./report july.csv < answers.txt
+rm july.csv
+KUDA_REPLAY=run.tape ./report
+```
+
+The last line prints what the second line printed. It needs neither the
+arguments nor the input. It ignores any that you give.
+
+| Variable | Effect |
+|---|---|
+| `KUDA_RECORD=<file>` | Run normally and write a new tape. An existing file is not overwritten. |
+| `KUDA_REPLAY=<file>` | Run from the tape. |
+
+Without a variable, or with both, the program prints how to set them and does
+not run `main`. An empty value counts as not set. The program itself and its
+children never see the two variables, nor those of "Look inside a replay".
+
+A tape holds the whole environment and everything the program read, so it can
+hold passwords. It is created with mode 0600. Look at it before you send it to
+anyone.
+
+### What a replay does
+
+Only two kinds of system call really happen in a replay: writes to standard
+output and standard error, and the exit. All others return what the tape says.
+Files are not opened, changed or deleted. No child starts, no signal is sent,
+no socket is made, and a wait takes no time.
+
+For each call, a replay compares what the program asks for with the tape: the
+system call, each argument that is not an address, the path, and every byte to
+be written, to any descriptor. A program that writes other bytes to a file is
+therefore reported, although the replay does not write the file.
+
+You can replay a tape with a changed build of the program. The replay runs as
+long as the new build asks for the same things.
+
+All problems below end the program with status 72. The event number counts
+system calls from 1.
+
+| Problem | Message on standard error |
+|---|---|
+| The program makes another call | `replay diverged at event 7: expected read, got open` |
+| The same call with other arguments or bytes | `replay diverged at event 7: expected write, got write with different arguments` |
+| The tape is too short | `replay stopped at event 7: the tape ends before write` |
+| The tape was changed | `replay stopped at event 7: the tape is damaged` |
+| Another file or version | `run.tape is not a Kuda tape`, or its version number |
+| The tape cannot be written | `cannot write the tape (error 28)`; the program stops and does not go on without a tape |
+
+After each of the first three messages, the program prints its place in the
+source, for example `  at report.kd:31 in total`. See "Look inside a replay".
+
+A change to one byte is always reported. If the byte belongs to the call
+number or to the request, the message says that the replay diverged.
+
+The recorder writes each event before the program continues. After a crash or
+`kill -9`, the tape holds every call that had finished. A crash that the
+program causes itself, such as a stack overflow, happens again in the replay
+at the same point.
+
+### Record a server
+
+```sh
+./bin/kuda build --tape -o ./server ./cmd/server
+KUDA_RECORD=session.tape ./server &
+# use it with any client, then stop it
+KUDA_REPLAY=session.tape ./server
+```
+
+A server that you stop with a signal cannot record its own end. The tape then
+ends after the last call that finished. The replay repeats everything up to
+that point and stops with status 72 and a message such as
+`replay stopped at event 616: the tape ends before ppoll`. A server that ends
+by itself replays with its own exit status.
+
+After you fix a bug, build again and replay the old tape. The first answer that
+differs is reported as a divergence at its event number.
+
+### Look inside a replay
+
+A replay can stop where you choose and show where the program is. These
+settings work together with `KUDA_REPLAY`:
+
+| Variable | Effect |
+|---|---|
+| `KUDA_REPLAY_UNTIL=<n>` | Stop before event `n`. |
+| `KUDA_REPLAY_BREAK=<file>:<line>` | Stop when the program reaches this line. |
+| `KUDA_REPLAY_BREAK=<file>:<line>:<count>` | Stop when it reaches this line for the `count`-th time. |
+| `KUDA_REPLAY_TRACE=<file>` | Write a new file with one line for each event and its place in the source. |
+
+The program below stops on the third day because `parts` is zero:
+
+```text
+$ KUDA_REPLAY=run.tape KUDA_REPLAY_BREAK=prices.kd:6:3 ./prices
+day 1: 45
+day 2: 80
+replay stopped at prices.kd:6, time 3, before event 14
+  at prices.kd:6 in report
+    day = 3
+    total = 70
+    parts = 0
+  from prices.kd:13 in main
+```
+
+The first line under the message is the place of the current call. Its
+parameters and locals follow, and then one line for each caller. After 32
+lines the rest is a number, such as `and 11 more callers`. A stop ends the
+program with status 73.
+
+A divergence, the end of a tape and a failed check print the place and the
+callers too, without any setting. Their exit statuses stay as they are. A
+failed check does so in a recording as well:
+
+```text
+prices.kd:3: division by zero
+  at prices.kd:3 in share
+  from prices.kd:6 in report
+  from prices.kd:13 in main
+```
+
+The callers after a failed check are not on the tape. To see the locals at a
+failed check, stop before the event that writes its message. That is the
+`writev` near the end of the trace.
+
+A trace has the lines of `kuda tape list` with a place after each one. It does
+not change what the replay does.
+
+```text
+12 write result=1 bytes=0 at prices.kd:6 in report
+13 clock_gettime result=0 bytes=16 at prices.kd:12 in main
+```
+
+The places are those of the program that replays. If you replay an old tape
+with a changed build, you see the lines of the changed source.
+
+#### What it means to reach a line
+
+A stop needs a call: a function, a method, a print, or an operation on a
+channel. The replay stops before it makes the first call that a statement has
+on that line. This has some effects that you can see in the count:
+
+- A print counts once, however many writes it makes.
+- Two statements on one line count twice. An example is
+  `if ready(n) { send(n) }` when `ready` returns true.
+- In `a && f() || g()`, the calls of `f` and `g` count separately, because one
+  can run without the other.
+- Arithmetic, an assignment without a call, an atomic operation, and the start
+  and the end of a `par` branch do not count.
+
+If the line has no call, the replay takes the next line in the file that has
+one and says so:
+`replay stopped at prices.kd:12, the first call at or after line 11, before event 1`.
+
+`<file>` is the end of the path that messages show: `main.kd` or
+`deltadbd/main.kd`. The part must begin after a `/`.
+
+These problems end the program with status 72. The first four are reported
+before `main` runs, the last two when the program or the tape ends:
+
+| Problem | Message |
+|---|---|
+| No such file | `KUDA_REPLAY_BREAK=price.kd:6: no function of this program comes from that file` |
+| Two files with that name | `KUDA_REPLAY_BREAK=part.kd:2 names more than one file: a/part.kd and b/part.kd` |
+| No call from there on | `KUDA_REPLAY_BREAK=prices.kd:15: no call at or after this line, the last one in prices.kd is on line 13` |
+| A setting without a replay | `KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>` |
+| The line was reached less often | `KUDA_REPLAY_BREAK=prices.kd:12:4 was not reached: the replay came to prices.kd:12 3 times` |
+| The run has fewer events | `KUDA_REPLAY_UNTIL=23 was not reached: the replay ended at event 22` |
+
+#### Stops in a program with branches
+
+The number of the branch follows its place. The callers of a branch go on with
+the function that contains the `par`:
+
+```text
+replay diverged at event 344: expected sendto, got sendto with different arguments
+  at cmd/deltadbd/main.kd:1485 in send, branch 14
+    fd = 8
+    data = 0x54359d0 len 6
+    p = 0
+  from cmd/deltadbd/main.kd:1695 in respSession
+  from cmd/deltadbd/main.kd:1979 in worker
+  from cmd/deltadbd/main.kd:2000 in fourWorkers
+  from cmd/deltadbd/main.kd:2007 in respPool, branch 5
+  from cmd/deltadbd/main.kd:2036 in serve, branch 1
+  from cmd/deltadbd/main.kd:2758 in run
+  from cmd/deltadbd/main.kd:2765 in main
+```
+
+When every branch waits, the scheduler itself reads the clock and asks the
+kernel which connections are ready. Such an event belongs to no branch. Its
+place is `in the scheduler after` the last call that ran, and a stop then lists
+where the others wait:
+
+```text
+  main waits at cmd/deltadbd/main.kd:2040 in serve
+  branches 3-4, 15-47 wait at cmd/deltadbd/main.kd:1973 in worker
+```
+
+#### Which values you see
+
+A stop prints the parameters and locals of the innermost function that are
+integers, booleans, enums without data, `str` or slices. A text shows its
+first 60 bytes. A slice shows its address and length. Structs, arrays, floats,
+optionals and references are left out. The values can include passwords and
+the data of users, as the tape can.
+
+A branch can use locals of the function around it. If such a local is in a
+register that the branch uses for something else, the stop prints
+`? (in a register that has another value now)`.
+
+### Branches in a tape build
+
+The order in which threads run is not on a tape. A tape build therefore runs
+all branches of `par` on one thread, whatever `@budget(threads = N)` says. A
+branch then changes only when the program waits, and the next one depends on
+the clock and on which connections are ready. Both are on the tape.
+
+This has four effects:
+
+- Branches take turns. A recording uses one processor, so work that is spread
+  over branches to save time takes longer.
+- A loop that waits for another branch with an atomic, such as
+  `while atomic.load_i64(&ready) == 0 {}`, gives the others a turn after every
+  1,000 atomic operations.
+- `io.read_stdin`, `proc.run` and `proc.spawn` let other branches run while
+  they wait.
+- A loop that waits for another branch without a wait and without an atomic
+  hangs in the recording. An example is a loop that calls `fs.exists` until
+  another branch has made the file. The compiler does not detect this. Put
+  `alt { timeout(1ms) => {}, }` in the loop.
+
+A program with `@budget(threads = 1)` runs in a tape build as it does in a
+normal one. It gets no extra turns, so the second and third points do not
+apply to it.
+
+### What it costs
+
+| Program | Size without | Size with `--tape` |
+|---|---|---|
+| One that prints a line | 0.7 KB | 33.4 KB |
+| The DeltaDB server | 284 KB | 328 KB |
+| This compiler | 4,010 KB | 4,128 KB |
+
+Of these bytes, 32 KB are code that every tape build has. The rest is the
+table of places: 9 to 12 bytes for each call in the source, including the names
+and the locals. The program reads the table only for a stop, a trace or a
+message.
+
+Recording adds about 0.3 microseconds to each call, and 0.15 to 0.35
+nanoseconds for each byte read or written. A call takes 40 bytes on the tape plus the bytes
+that the kernel returned. Bytes that the program writes are not stored, only
+their digest. Measured on one x86-64 machine with Linux 6.18 and ext4. A build
+without `--tape` contains none of this code.
+
+A server that answers small requests makes about seven calls and 600 bytes of
+tape for each request. On the same machine, a recording DeltaDB server answered
+120,000 GET requests per second from 8 clients on one processor. The normal
+build answered 129,000 with 5 threads. Both numbers are the median of five
+runs. The replay of those 1.5 seconds took 0.4 seconds.
+
+### The format
+
+All numbers are little-endian words of 8 bytes.
+
+| Part | Contents |
+|---|---|
+| Header | The 8 bytes `KUDATAPE`, then the version, 1 |
+| Event | number, request, result, size, check; then `size` bytes of data |
+
+- `number` is the Linux system-call number.
+- `request` is a digest of the call and its arguments, as described above.
+- `result` is what the kernel returned. A negative value is an error number.
+- The data is what the kernel wrote into the memory of the program.
+- `check` is a digest of all events up to and including this one.
+
+Event 0 is not a call. Its data holds the arguments and then the environment.
+Each string ends in a zero byte. Its result is the number of arguments. The
+result of `exit_group` is the exit status.
+
+If a call returns data in more than one place, such as the bytes of a datagram
+and the address of its sender, `data` holds the places one after the other.
+
+The digest finds damage. It does not protect against someone who edits a tape
+on purpose.
+
+### Read a tape
+
+`kuda tape list` prints one line per event and then a summary:
+
+```text
+$ ./bin/kuda tape list run.tape
+0 start result=1 bytes=1318
+1 clock_gettime result=0 bytes=16
+2 write result=5 bytes=0
+3 exit_group result=0 bytes=0
+calls=3 bytes=1334 tape=1510 exit=0
+```
+
+Each line has the event number, the system call, its result, and the number of
+bytes that the kernel returned. The summary has the number of calls, the bytes
+returned, the size of the tape and the exit status. `exit=none` means that the
+program did not end by itself. The command does not print the data, but the tape
+file itself holds the environment and all input.
+
+`kuda tape diff` compares two tapes and prints the first event that differs:
+
+```text
+$ ./bin/kuda tape diff first.tape second.tape
+first difference: data
+< 1 clock_gettime result=0 bytes=16
+> 1 clock_gettime result=0 bytes=16
+```
+
+The first line says what differs: `call`, `arguments`, `result`, `data`, or
+`end of tape` if one tape is shorter. Two recordings of a program that reads
+the clock differ at the first clock call.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | `list` read the whole tape; `diff` found no difference |
+| 1 | `diff` found a difference |
+| 2 | Wrong command line, not a tape, or a damaged tape |
+
+Both commands check the header and the digest of every event. For a damaged tape
+they name the event, for example
+`run.tape: the tape is damaged at event 7` or
+`run.tape: the tape ends inside event 7`.
+
+### Seal a tape build
+
+With `--tape --seal`, the filter also allows the calls that the recorder makes
+itself: `read`, `write`, `writev` and `exit_group`. The manifest then describes
+the tape build and not the program that you ship. It says so in two more
+fields:
+
+```json
+  "tape": "built with --tape: system_calls includes recorder_calls, which the recorder makes itself",
+  "recorder_calls": [
+    {"number": 0, "name": "read"},
+    ...
+  ]
+```
+
+Such a program opens its tape before the seal applies, so a program without
+write access to `/fs` can still record. `--seal-deny` refuses the four calls of
+the recorder in a tape build.
+
+### Limits of this version
+
+- `--tape` refuses `proc.exec`, because another program takes over.
+- A child of `proc.spawn` writes to the terminal itself. Its exit status is on
+  the tape and its output is not. `proc.run` returns the output to the
+  program, so it replays in full.
+- `--tape` supports package builds for Linux/amd64. For Linux/arm64 it stops
+  with `--tape supports linux/amd64 only`, and for macOS with
+  `--tape is not supported on darwin/arm64`. `kuda run`, `kuda test` and the
+  single-file driver do not accept it.
+- The program always has a stack of 8 MiB, whatever `ulimit -s` says. The
+  tape uses file descriptor 200, so `ulimit -n` must be higher than that.
+- A program that a signal ends has no exit event. Its replay stops with status
+  72 at the end of the tape and not with the status of the signal.
+- `@budget(stack)` is checked for the program as a normal build runs it. A wait
+  in a tape build can need up to 1 KiB more. A branch has 1 MiB.
+- Recordings and replays of `par` programs do not show errors that need two
+  threads at the same time, such as a data race.
+- If the program closes standard output and opens another file in its place, a
+  replay prints what the program wrote to that file.
+- A replay cannot stop at a line without a call, run backwards or change a
+  value. A program that a signal ends, for example at a null pointer, prints no
+  place.
+
+## Serve an editor or an agent
+
+`kuda lsp` answers language server requests and `kuda mcp` answers Model
+Context Protocol requests. Both read standard input and write standard
+output. They take no options and make no network calls. `kuda mcp` opens no
+files. `kuda lsp` opens files for two purposes. To check a document, it reads
+the other `.kd` files in the folder of that document. To answer
+`textDocument/codeLens`, it starts `kuda facts` as a child process, which
+reads the saved package.
+
+```sh
+request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#request}" "$request" | ./bin/kuda lsp
+printf '%s\n' "$request" | ./bin/kuda mcp
+```
+
+| | `kuda lsp` | `kuda mcp` |
+|---|---|---|
+| Framing | `Content-Length` header | One JSON object per line |
+| Largest message | 1,048,576 bytes | 65,536 bytes |
+| Largest source | 262,144 bytes per document, 128 open documents | 49,152 bytes per call |
+| Largest reply | 1,048,416 bytes | 131,072 bytes |
+| Status 0 | `shutdown`, then `exit` | End of input |
+| Status 1 | `exit` without `shutdown`, or end of input without `exit` | |
+
+A message or a reply above its limit gives the JSON-RPC error `-32602`, and
+the server reads the next message normally. To free a document slot, send
+`textDocument/didClose`.
+
+A document that the server cannot check completely gets one `KD1000` diagnostic
+instead of a partial result. The reasons are:
+
+- The text is larger than 262,144 bytes.
+- The source fills a table of the parser or the checker, for example with more
+  than 250 comment lines in a row or 128 nested levels. See "Size limits".
+- 128 other documents are open.
+
+If an edit makes a document too large, the server drops its text and repeats
+`KD1000` on each change. Send the full text or open the document again to
+bring it back.
+
+`kuda lsp` supports these methods. Any other request gets `-32601`, and any
+other notification is ignored.
+
+- `initialize`, `initialized`, `shutdown` and `exit`
+- `textDocument/didOpen` and `didChange`, which publish diagnostics from the
+  parser, `check` and `lint`, `didSave` and `didClose`
+- `textDocument/hover`, which returns a declaration's signature
+- `textDocument/documentSymbol`
+- `textDocument/formatting`, for a result of up to 131,072 bytes. A larger
+  document gets no edits, and `kuda fmt` rejects it too.
+- `textDocument/codeLens`, see "Costs above each function"
+
+The server announces `textDocumentSync: 2`, so a client can send only the text
+that changed. Positions count lines and UTF-16 units, as the protocol
+specifies. The server applies the changes of a notification in order and then
+checks the document once. A change without a `range` replaces the whole text.
+If any range is outside the document, the server answers with `-32602` and
+applies none of the changes in that notification.
+
+Each change checks the whole document again, together with the other files of
+its package. The time grows with the size of the package. On one x86-64 host
+a check took about 5 ms for a 6 KB document in a 23 KB package, 34 ms for a
+103 KB document in a 113 KB package and 90 ms for a 9 KB document in a 459 KB
+package. A document that is checked alone took 5 ms for 21 KB.
+
+The extension in `editors/vscode` works with this server. Set
+`kuda.lsp.command` to the path of the binary. See "Use the self-hosted server"
+in `editors/vscode/README.md`.
+
+The server checks a document together with the other files of its package,
+so a name or a type that another file defines is not a problem. It shows only
+the problems in the document itself.
+
+- A folder is one package if all its `.kd` files name the same package and at
+  most one has a `main`. This is also the rule of the lenses. Files that end
+  in `_test.kd` and hidden files do not count. In any other folder, for
+  example a folder of scripts, each document is checked alone.
+- The text of the document is the one in the editor. The other files are read
+  from disk at each check, also when the editor holds a newer text of them.
+  Save a file to make its new names known to the other documents.
+- The server cannot use the other files in four cases: one of them does not
+  parse, one cannot be read, together they are larger than 1,048,576 bytes,
+  or the folder has more entries than fit into a 65,536-byte list. It then
+  checks the document alone and leaves out `KD2002` and `KD2005`, because
+  another file could define the name or the type. A name that nothing
+  defines is then not reported either.
+- A document that is not a file on this machine is checked alone.
+
+The server runs only the checker and does not compile. It does not report a
+misuse of an imported package, an undefined variable or a form that the
+native compiler does not support (`KD2415`). The `kuda_check` and
+`kuda_verify` tools of `kuda mcp` have the same limits, and they check the
+given text alone. Run `check` on the directory for the package result.
+Diagnostics give the code, the range and the same message text that `check`
+prints. The server
+reads every document as Kuda source, so a `.kdm` file gets `KD1001`.
+
+### Costs above each function
+
+`kuda lsp` answers `textDocument/codeLens` with one line for each function of
+the document:
+
+~~~text
+code 130 B · frame 32 B · no calls · no allocation · no system calls
+code 113 B · frame 112 B · 3 calls · no allocation · write
+~~~
+
+The numbers are those of `kuda facts` for Linux/amd64. A lens is only a
+title; it has no command.
+
+- The numbers belong to the saved package. The server compiles it when the
+  editor asks for lenses for the first time after the document was opened or
+  saved, and keeps the result until the next save. While you type, the lenses
+  move with their functions and keep the old numbers.
+- A function that is in the text but not in the saved file has the title
+  `not measured`. If a function that `main` does not reach does not compile,
+  that function and those after it also have this title.
+- A function that `main` does not reach is compiled for its lens only and has
+  `not in the program` at the end. A generic function that nothing calls has
+  the title `generic · not used in this package`. One with several instances
+  shows its largest instance.
+- `arena memory` stands in place of `no allocation` for a function that uses
+  an arena.
+- The server compiles the folder of the document if all files in it name the
+  same package and at most one has a `main`. Otherwise it compiles the document
+  alone, as in a folder of scripts.
+- If the package does not compile, if it needs more than 10 seconds, or if the
+  document is not a file on this machine, there are no lenses and no error.
+- The server answers no other request while it compiles.
+
+On one x86-64 host the first answer took 240 ms to 320 ms for files of the
+compiler and for DeltaDB's `main.kd`, and 80 ms for a library file of DeltaDB.
+Later answers took 3 ms to 37 ms.
+
+### Tools for agents
+
+`kuda mcp` supports `initialize`, `ping`, `tools/list` and `tools/call`, and has
+no resources or prompts. Notifications get no reply. Each tool takes the text in
+`source`, not a path:
+
+| Tool | Result |
+|---|---|
+| `kuda_check` | Parse and check result with codes, byte offsets and lines |
+| `kuda_lint` | Lint findings and counts per rule |
+| `kuda_fmt` | Formatted source |
+| `kuda_verify` | Contract check counts and violations |
+| `kuda_symbols` | Declarations with kind, line and byte range |
+| `kuda_api` | Short help on a `topic`: `sugar`, `fmt`, `syntax`, `capabilities`, `errors` or `modules` |
+
+To test both servers, run the fixture suite against a compiler:
+
+```sh
+./bin/kuda run scripts/test_kudac_native_serve.kd -- ./bin/kuda
+```
+
+## Build for macOS on Apple Silicon
+
+`--platform=darwin/arm64` writes a program for macOS on Apple Silicon. You
+can build it on Linux or on the Mac, and the bytes are the same. The build
+needs no Mac, Xcode, SDK, linker or `codesign`.
+
+```sh
+./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
+./bin/kuda build --platform=darwin/arm64 -o ./lines-mac examples/wc_script.kd
+./bin/kuda build --platform=darwin/arm64 -o ./kuda-mac kudac/standalone
+```
+
+Copy the files to the Mac with a tool that keeps the file mode, such as
+`scp -p`, and start them. The third one is the compiler. On the Mac it builds
+programs for the Mac by default, runs tests, serves editors and builds
+itself.
+
+The output is a Mach-O file with an ad-hoc signature, which Apple Silicon
+requires of every program. An ad-hoc signature names no developer. The file
+is not notarized, so use it on your own machines. To distribute a program to
+others, sign and notarize it with Apple's tools.
+
+### What is missing on macOS
+
+The build stops with a message that names the feature and the platform:
+
+| Feature | Message |
+| --- | --- |
+| `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64` |
+| `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
+| `--facts` and `kuda facts` | `--facts is not supported on darwin/arm64`. The system calls of a macOS program are not recorded, so its facts would be incomplete |
+| Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
+| `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
+
+`atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
+input, the environment and the clocks work. macOS on Intel processors is not
+a target.
+
+### What is different on macOS
+
+- Error numbers in a program are those of Linux, for example 39 for a folder
+  that is not empty. A `match` on an error code needs no change.
+- The main thread has a stack of 16 MiB. Linux uses `ulimit -s`, usually
+  8 MiB. A stack that overflows ends the program with SIGSEGV on both.
+- `clock.wall_ns()` has a resolution of 1 microsecond.
+- `fs.fsync` asks the drive to empty its cache (`F_FULLFSYNC`), so it can take
+  longer than on Linux.
+- `proc.run` keeps the input of the child in a file. The file has a name for a
+  moment, in the folder that `TMPDIR` names or else in `/tmp`. `kuda run` and
+  `kuda test` build their program in the same folder.
+- `fs.list` returns the record layout of Linux.
+- A conversion from a float that is outside the range of `i64` gives the
+  nearest value of the range, and a NaN gives 0, as the arm64 processor does.
+  On Linux/amd64 both give the smallest `i64`.
+
+Programs make system calls directly, as on Linux. Apple keeps the numbers of
+these calls in practice but does not promise it, so a new macOS release can
+break a program. The file declares macOS 11.0 as the oldest version. We ran it
+on macOS 27.3.1 only.
+
+### Check a build on Linux
+
+The suite builds programs for macOS, reads their headers and load commands,
+and compares each page hash of the signature with the SHA-256 of the page. It
+also checks the size of the code, the frames and the number of checks of a few
+functions with `@assert_fact`. It runs none of the programs for macOS. It
+builds the ten programs of the next section for the machine that it runs on
+and compares their output.
+
+```sh
+./bin/kuda run scripts/test_kudac_darwin.kd -- ./bin/kuda
+```
+
+### Check a build on a Mac
+
+First run the test programs of the suite on the Mac. Each one gives another
+output or status if the compiler loses a register, a frame, a check or an
+argument. The expected results are the same on Linux.
+
+1. On Linux, build the suite for macOS:
+
+   ```sh
+   ./bin/kuda build --platform=darwin/arm64 -o ./suite-mac scripts/test_kudac_darwin.kd
+   ```
+
+2. Copy `suite-mac` and `kuda-mac` to the Mac and make an empty folder
+   `programs` next to them.
+3. On the Mac, run the suite with the compiler and the folder:
+
+   ```sh
+   ./suite-mac ./kuda-mac ./programs
+   ```
+
+It prints ten `PASS` lines and exits with status 0. It starts only the
+compiler and the programs that it built. `programs` then holds their sources
+and binaries, and you can delete it.
+
+Then run these cases by hand. Start in the
+folder of the bundle or the checkout, with the three programs from the start
+of this section and the Linux compiler in `bin/kuda`. Save these two programs
+as well:
+
+~~~kuda
+pkg calc
+
+func Add(a: i32, b: i32) -> i32 { return a + b }
+
+test "adds" { assert(Add(2, 2) == 4) }
+test "adds wrongly" { assert(Add(2, 2) == 5) }
+~~~
+
+~~~kuda
+pkg deep
+
+func down(n: i64) -> i64 { return down(n + 1) + 1 }
+func main() -> i32 { return down(0) as i32 }
+~~~
+
+| Command | Expected output | Status |
+| --- | --- | --- |
+| `codesign -v ./hello-mac` | none | 0 |
+| `codesign -dv ./hello-mac` | among others `Identifier=kuda.native` and `flags=0x20002(adhoc,linker-signed)` | 0 |
+| `./hello-mac` | `HELLO_KUDA_TIER1_CELL` and `15069632` | 0 |
+| `./lines-mac LICENSE` | `LICENSE: 21 lines, 1077 bytes` | 0 |
+| `./lines-mac missing` | `missing file: missing` | 1 |
+| `./kuda-mac version` | `kuda` and the version, then `darwin/arm64` in brackets | 0 |
+| `./kuda-mac test calc.kd` | `PASS adds`, `calc.kd:6: assertion failed: Add(2, 2) == 5` and `FAIL adds wrongly` | 1 |
+| `./kuda-mac run deep.kd` | none from the program | 139 |
+| `./kuda-mac build -o ./rebuilt kudac/standalone` | none | 0 |
+| `cmp kuda-mac rebuilt` | none | 0 |
+| `./kuda-mac build --platform=linux/amd64 -o ./kuda-linux kudac/standalone` | none | 0 |
+| `cmp bin/kuda kuda-linux` | none, if `bin/kuda` was built from this source for Linux/amd64 | 0 |
+
+## Speed of Linux/amd64 programs
+
+The package compiler does five things to make Linux/amd64 programs faster.
+They need no flag:
+
+- It keeps the most used locals of each function in registers.
+- It passes scalar arguments and results in registers and gives a function
+  only the stack frame that it needs.
+- It leaves out an index or division check when a stated rule proves that
+  the check cannot fail.
+- It expands a very small function at its calls.
+- It handles 16 bytes per step in a loop that fills, copies, compares or
+  sums an array or slice.
+
+Output for macOS has the first four, see "Speed of macOS programs". It has
+no vector code. Output for Linux/arm64 has none of the five and still keeps
+every local on the stack.
+
+The table shows the best of 15 runs, or of nine for the last line, on one
+Intel Core Ultra 9 285 host. Other work ran on the host at the same time.
+The first column was measured earlier on the same host. The last column also
+used `-fno-tree-vectorize`. The last line compiles one fixed version of the
+compiler's source.
+
+| Program | Locals on the stack | Locals in registers | Now | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- | --- |
+| Prime sieve | 490 ms | 144 ms | 112 ms | 488 ms | 96 ms |
+| Recursive Fibonacci | 226 ms | 112 ms | 30 ms | 160 ms | 21 ms |
+| FNV hash over 1 MiB, 200 rounds | 307 ms | 145 ms | 145 ms | 327 ms | 146 ms |
+| Matrix multiplication | 75 ms | 18 ms | 15 ms | 44 ms | 14 ms |
+| The compiler compiling itself | 2,968 ms | 596 ms | 471 ms | | |
+
+Run-time checks that remain, messages, exit statuses and integer wrapping
+are the same as before. The same input still produces the same bytes.
+
+### Locals in registers
+
+A local can live in a register when it holds one value of 8 bytes or less:
+an integer, bool, float, enum, pointer or reference. These stay on the
+stack:
+
+- A local whose address the function takes, for example with `&mut x`.
+- A local that a `par` branch or a `defer` body uses.
+- Structs, slices, strings, optionals and arrays.
+- Whatever is left when the registers run out. A local that is live across
+  a call has five registers to compete for, or four in a program with `par`
+  or channels. A local with no call in its scope has three more.
+
+The compiler counts how often each local appears and multiplies by eight
+for each enclosing loop. It emits every function three times: once to
+count, once with the chosen registers, and once when it knows how large the
+frame has to be.
+
+### Calls and stack frames
+
+The first four scalar parameters travel in registers and a scalar result
+comes back in one. Everything else goes through a block that the caller
+reserves. The functions of the bundled runtime keep all their parameters in
+that block.
+
+- A function that needs no stack slots has no frame.
+- A function that calls nothing and needs at most 128 bytes keeps its slots
+  below the stack pointer and does not move it.
+- In a program with `par`, a function that calls nothing and needs at most
+  1,024 bytes relies on the stack check of its caller.
+- Statements such as `if n < 2 { return n }` at the start of a function run
+  before its frame exists.
+
+The registers that a function saves are part of its frame, so
+`@budget(stack = ...)` includes them. An expanded function adds its locals
+to the frame of its caller. If a budget does not hold that way, the
+compiler builds the program again without expansion and with every
+parameter in the block, and then checks the budget.
+
+A program built with `--tape` is laid out differently, because a stop in a
+replay walks the frames and reads the parameters. Every function there keeps
+a frame pointer and a slot for each parameter, and no call is expanded. These
+frames are larger. A stack budget is a promise about the program that ships,
+so the compiler checks it on the frames of the normal build and then emits the
+functions for the tape. A budget that holds in a normal build holds with
+`--tape`.
+
+### Checks that a proof makes unnecessary
+
+An index into an array or slice is checked at run time. The compiler leaves
+the check out only when it can prove that the index is at least 0 and less
+than the length. It does the same for a divisor that it can prove is not 0.
+Slice bounds such as `s[a..b]` always keep their check.
+
+A proof uses facts of the form `a - b <= c`. Here `a` and `b` are integer
+locals, lengths of slice locals or zero, and `c` is a constant. Facts come
+from:
+
+- `for i in a..b` and `for i, x in s`, inside the loop.
+- The condition of an `if`, `while` or `guard`, on the path where it holds
+  or fails. In `a && b`, the check in `b` can use `a`.
+- An assignment such as `let half = n / 2`.
+
+These loops need no check:
+
+```kuda
+for i in 0..s.len { sum += s[i] as usize }
+for i in 1..s.len { same = same && s[i] == s[i - 1] }
+while i < s.len && s[i] != 9 { sum += s[i] as usize; i += 1 }
+```
+
+A fact stops being used when it might no longer hold:
+
+- An assignment to a local or slice drops the facts about it. `i += 1`
+  shifts them instead, if the sum cannot wrap.
+- A loop first drops the facts about everything that its body assigns.
+- After an `if` or a `match`, only what holds on every path remains.
+- A local whose address the function takes, or that a method is called on,
+  has no facts. Neither do package variables and struct fields.
+- An operation that could wrap gives no fact. For example `s.len - 1` wraps
+  for an empty slice, so `while i < s.len - 1` proves nothing on its own.
+  After `guard s.len > 0 else { return 0 }` it does.
+- Code in a `par` branch keeps all its checks.
+
+A proof that the compiler does not find costs time and nothing else: the
+check stays. A common case is `for i in 0..n { sum += s[i] }` with no
+comparison of `n` and `s.len`. Put `guard n <= s.len else { return 0 }`
+before the loop, and the check goes away.
+
+`--proof-opt` controls this:
+
+| Option | Effect |
+| --- | --- |
+| `--proof-opt=on` | Leave out proven checks. This is the default. |
+| `--proof-opt=off` | Check every index, so every loop handles one element at a time. Use it to compare a program with and without the proofs. |
+| `--proof-opt=count` | As `on`, and print how many checks were left out and how many loops got [vector code](#loops-that-handle-16-bytes-per-step). |
+
+```sh
+./bin/kuda build --proof-opt=count -o ./app app.kd
+```
+
+```text
+proof-opt: removed 3 of 6 index checks and 0 of 0 division checks
+proof-opt: loops with vector code: 1
+```
+
+The numbers count places in the emitted code, so a function that is expanded
+twice counts twice. A division by a literal other than 0 never had a check
+and is not counted. In the compiler's own source 541 of 8,641 index checks go
+away. Of the programs in the table, matrix multiplication gains about 12% of
+its time from the proofs, the sieve about 2% and the hash nothing. The option
+works for macOS too and has no effect on Linux/arm64 output.
+
+### Loops that handle 16 bytes per step
+
+These four loops handle 16 bytes per step instead of one element:
+
+```kuda
+for i in 0..n { xs[i] = c }                                // fill
+for i in 0..n { xs[i + at] = ys[i] }                       // copy
+for i in 0..n { if xs[i] != ys[i] { return false } }       // compare
+for x in xs { total += x as usize }                        // sum
+```
+
+The program behaves as if each loop took one element at a time. That includes
+slices that overlap, an index check that fails, and a sum that wraps.
+
+The compiler looks for these shapes and no others:
+
+| Shape | The whole body of the `for` loop | Elements |
+| --- | --- | --- |
+| Fill | `xs[i] = c` | `bool` and integers of 1, 2, 4 or 8 bytes |
+| Copy | `xs[i] = ys[i]`, both with the same element type | the same |
+| Compare | `if xs[i] != ys[i] { ... }` without `else`, both with the same element type. The block can hold anything. | the same |
+| Sum | `h += xs[i] as usize` or `h = h + (xs[i] as usize)`, where `h` is a `usize` or `u64` local or parameter | `u8`, `usize` and `u64` |
+
+- `i` is a `usize`. The range can be `a..b` or `a..=b`. In `for i, x in ys`,
+  `x` can stand for `ys[i]`.
+- An index is `i` plus or minus `usize` values that the loop does not change:
+  numbers, constants, variables, struct fields, `.len`, casts to `usize`, and
+  products of these. `row * width + i` and `i - 1` are fine. `2 * i`, `n - i`
+  and `ys[order[i]]` are not.
+- `xs` and `ys` are arrays or slices, given by a name or by struct fields as
+  in `self.data[i]`. A reference to an array works too.
+- `c` is a value that the loop does not change. It can use arithmetic and
+  casts, but no call, no element of an array, `/` or `%`.
+
+A loop that differs in any point runs one element at a time, as before. So
+does a loop in a `par` branch or a `defer` body, and a loop over a constant
+range of fewer than 32 elements.
+
+The compiler emits the usual loop and puts a faster one in front of it. When
+the program reaches the loop, the faster one does this:
+
+1. It counts the elements in the range. If they are fewer than 8 or fill
+   less than 16 bytes, it does nothing. It leaves out the elements that lie
+   outside a slice.
+2. A copy compares the two addresses. If the target starts 1 to 15 bytes
+   after the source, it does nothing, because each step would read bytes that
+   it has yet to write. Every other overlap is safe.
+3. It handles as many steps of 16 bytes as fit and moves `i` past them. A
+   comparison stops before the step that holds a difference.
+
+The usual loop then does the rest: the last elements, the element that
+differs, and an index check that fails, with the same message as before.
+
+The table shows the best of 15 runs with 1 MiB of `u8`, 400 rounds, on the
+host described above:
+
+| Loop | One element at a time | 16 bytes per step | `gcc -O2` | `gcc -O2 -fno-tree-vectorize` |
+| --- | --- | --- | --- | --- |
+| Fill | 44.8 ms | 4.9 ms | 5.2 ms | 5.2 ms |
+| Copy | 108.3 ms | 6.7 ms | 6.0 ms | 6.2 ms |
+| Compare | 134.6 ms | 10.6 ms | 57.7 ms | 58.6 ms |
+| Sum | 75.7 ms | 7.8 ms | 34.5 ms | 76.1 ms |
+
+GCC calls `memset` and `memcpy` for the first two. These use wider registers
+where the processor has them, so with 16 KiB of data they take half the time
+of this code. A comparison of 40 bytes that differ in the first one takes
+about 1.5 ns longer than before.
+
+The code uses SSE2, which every x86-64 processor has. It adds 55 to 150 bytes
+for each loop. `--simd=scalar` leaves it out and keeps the proofs.
+`--proof-opt=off` leaves out both. A program built with `--tape` or
+`--instrument=counts` also handles one element at a time, because a replay
+and a count refer to single iterations.
+
+### Small functions expanded at their calls
+
+A call has a cost even when the function does little. The compiler puts the
+body in place of the call when all of this holds:
+
+- The body is one `return` statement of at most 24 tokens. For a function
+  that calls itself, any simple body of at most 40 tokens will do.
+- The function returns one scalar value or nothing.
+- The body has no loop, `match`, `defer`, `par`, `fail`, `?`, `assert` or
+  print call, and no parameter or local above 32 bytes.
+- The function is not generic and has no `@budget`, `@stack_bound`,
+  `@assert_fact` or disk limit. A function with `@realtime` can be expanded.
+- The call is not in a `par` branch or a `defer` body.
+
+Expansions go at most five deep and add at most 2,400 tokens to a function.
+Recursive Fibonacci grows from 1,282 to 3,570 bytes this way. A build with
+`--instrument=counts` expands nothing, so its report counts every call. A
+build with `--tape` expands nothing either, so a stop shows every call.
+
+### Use measured counts
+
+Loop depth is a guess. A shallow loop can run far more often than a deep
+one. Give the compiler a counts report to use measured numbers instead.
+
+```sh
+F=kudac/standalone/testdata/pgo.kd
+./bin/kuda build --instrument=counts -o ./counted $F
+./counted 2> counts.txt
+./bin/kuda build --pgo=counts.txt -o ./tuned $F
+./tuned
+```
+
+This example is built to show the largest effect: about 410 ms without the
+profile and 120 ms with it. Expect less from ordinary programs. The sieve,
+hash and matrix programs in the table above compile to the same bytes with
+and without a profile. Fibonacci gets larger and no faster. The compiler
+built with a profile of itself executes 0.3% fewer instructions and is 13%
+larger.
+
+A profile changes two things: which locals get registers and which functions
+are expanded. A simple function of up to 120 tokens is expanded if it was
+called at least 1,000 times. A function that never ran is not expanded.
+An entry counts when the package, function, line and loop number all match,
+so make a new report after you edit the source. Functions without a matching
+entry, and functions that never ran, use loop depth. When nothing matches,
+the compiler prints a note and continues. The program's own lines in the
+report file are skipped. You can append reports from several runs.
+
+The build stops with KD3402 and writes no output when the file is missing,
+has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on
+output for Linux/arm64. For a macOS program, make the counts with a Linux/amd64
+build, because `--instrument=counts` does not build for macOS. The form without
+`-o` (`kuda build SOURCE OUTPUT`) and `kuda run` do not accept `--pgo`.
+
+### Speed of macOS programs
+
+Programs for macOS on Apple Silicon use the first four methods of the list
+for Linux/amd64: registers for locals, registers for arguments with exact
+frames, proofs, and expansion. No flag is needed. The table shows the best of seven runs, or of five for the last line,
+on one Apple Silicon Mac with macOS 27.3.1 and Apple clang 21.0.0. The last
+column also used `-fno-vectorize -fno-slp-vectorize`. The last line compiles
+one version of the compiler's source on the Mac.
+
+| Program | Locals on the stack | Now | `cc -O0` | `cc -O2` | `cc -O2`, no vectors |
+| --- | --- | --- | --- | --- | --- |
+| Prime sieve | 653 ms | 105 ms | 211 ms | 67 ms | 87 ms |
+| Recursive Fibonacci | 266 ms | 37 ms | 134 ms | 64 ms | 66 ms |
+| FNV hash over 1 MiB, 200 rounds | 714 ms | 192 ms | 276 ms | 193 ms | 193 ms |
+| Matrix multiplication | 124 ms | 19 ms | 35 ms | 12 ms | 16 ms |
+| The compiler compiling itself | 2,715 ms | 396 ms | | | |
+
+The compiler emits no vector instructions, which is part of the distance to
+`cc -O2` in the sieve and the matrix multiplication. Fibonacci is faster than
+the C program because the compiler expands the function into itself five deep.
+The compiler for macOS is 3.96 MB instead of 6.37 MB.
+
+What differs from Linux/amd64:
+
+- A local that is live across a call has ten registers to compete for, x19 to
+  x28. A local with no call in its scope has six more, x8 to x13.
+- The first eight scalar parameters travel in registers, x8 to x15.
+- Registers that no local wants can hold the address of a package variable or
+  a large constant that a loop uses.
+- A function that calls nothing and needs at most 128 bytes keeps its slots
+  below the stack pointer. Apple's rules for arm64 allow this.
+- `@assert_fact` and `@budget(stack = ...)` measure the new code. Most
+  frames, code sizes and numbers of checks are smaller than before, so an
+  assertion that failed for macOS can now hold.
+
+Run-time checks that remain, their messages and exit statuses, and integer
+wrapping are the same as before.
 
 ## Resolve dependencies offline
 
@@ -230,12 +2187,12 @@ produces KD5014. The native compiler requires matching dependency and
 package names. It rejects conflicting versions and does not negotiate a
 version or fetch modules.
 
-Directory `check`, `verify` and native builds diagnose source import
+`check`, `verify` and native builds diagnose source import
 cycles (KD5001), unknown embedded modules (KD5002), missing or relative
 imports (KD5003), access outside the parent of an `internal` package
 (KD5004) and mixed package declarations (KD5005). `pkg` checks the
-manifest graph, capabilities and lockfile. Run `check` on the source
-directory to check its source imports.
+manifest graph, capabilities and lockfile, and does not read the imports of
+the sources. Run `check` on the source directory for that.
 
 ## Check a manifest
 
@@ -249,7 +2206,8 @@ cannot use a process-execution grant.
 
 Use `check --json path/to/kuda.toml` for a machine-readable manifest
 result. Checking or verifying a directory with a manifest checks the
-manifest before the source. `/proc:exec` permits process execution.
+manifest before the source. For a file that declares `func main`, the
+permissions are checked as in a build. `/proc:exec` permits process execution.
 `/proc:rw` does not grant that permission.
 
 When `kuda.lock` is present the driver checks manifest and source digests.
@@ -327,7 +2285,8 @@ two through four must match byte for byte.
 
 ## Scope and trust
 
-This preview runs on Linux/amd64 and Linux/arm64. The initial
+This preview runs on Linux/amd64 and Linux/arm64. You can build it for macOS
+on Apple Silicon. There is no archive for macOS. The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
 The compiler in this archive generates its parser tables in Kuda.
 Rebuilding from the packaged sources requires only the supplied ELF. A fixed
@@ -342,13 +2301,304 @@ capability signatures, schema entries and direct local handle operations.
 It can flag a leak when distinct branches each close a handle. It does
 not track every alias or transfer across calls. It lacks complete
 workspace policy enforcement, complete borrow and race analysis, formal
-verification, diagnostic coverage and editor tools. Unsupported syntax
+verification and diagnostic coverage. Its editor and agent servers support
+fewer requests than the Go-based ones. Unsupported syntax
 can fail or compile differently. The full compiler's release checks still
 apply.
 
 The loader orders regular `.kd` files by name and skips `*_test.kd` in
-directories. Pass a test program explicitly to build it. Imported packages must have distinct final names in a program. The bundled modules include `std.text`,
-`std.crypto`, `std.sort` and `x.turboquant`. The native scheduler has
+directories. Pass a test program explicitly to build it. Imported packages
+must have distinct final names in a program.
+
+## Bundled libraries
+
+The compiler includes `std.text`, `std.crypto`, `std.sort` and `x.turboquant`.
+The following libraries load when imported. Both `import std.wire` and
+`import "std/wire"` select the bundled library. A project can use its own
+`wire` package when it does not also import `std.wire`.
+
+- `std.core`, `std.decimal`, `std.http`, `std.json`, `std.math`, `std.math3d`
+- `std.path`, `std.plan9`, `std.sci`, `std.space`, `std.task`, `std.time`
+- `std.wire`
+- `x.media`, `x.netplay`, `x.slides`, `x.textlayout`, `x.web`
+
+Run a sample of each new library from the unpacked archive.
+
+```sh
+./bin/kuda build -o ./libraries kudac/standalone/testdata/libraries.kd
+./libraries
+```
+
+This smoke test exercises selected functions. Some APIs require language
+features outside the standalone compiler's current subset. In particular,
+`std.collections` and `x.scene3d` are still unavailable.
+
+`std.space` gives positions, directions, transforms and colours a type that
+names their space, so a call that mixes two spaces does not build. Its suite
+runs from the unpacked archive.
+
+```sh
+./bin/kuda run scripts/test_kudac_space.kd -- ./bin/kuda
+```
+
+The functions of `std.text`, `std.json`, `std.path`, `std.time`, `std.decimal`,
+`std.wire` and `std.http` that read input name the cause of a failure in a typed
+error. See "Typed errors" below, and `stdlib/README.md` for the rule. Older names
+with an optional, `0` or `-1` still work and are marked `@deprecated`, so
+`check <dir>` names the replacement for each call. One suite covers the typed
+functions of the seven modules.
+
+```sh
+./bin/kuda run scripts/test_kudac_stdlib.kd -- ./bin/kuda
+```
+
+The test block of one of these modules runs with `kuda test stdlib/json.kd`.
+`std.text`, `std.crypto`, `std.sort` and `x.turboquant` are part of every
+program, so `kuda test` refuses their source files with
+`cannot extend bundled package`. The suite runs a copy of `stdlib/text.kd` under
+another package name.
+
+## Generic types and functions
+
+A struct takes at most two type parameters and a function at most four. A
+parameter does not have to appear in a field. "Phantom type parameters" in
+section 5.1 of `docs/SPEC.md` explains when that is useful.
+
+The compiler infers type arguments from the declared parameter types and then
+from the type that the call must produce. It cannot read them in an
+expression, so write `let b: Box<i64> = Box.{ value: 1 }`.
+
+Two instances of a generic type never convert to each other, by value or by
+reference. The error names both types.
+
+```text
+KD2015 type mismatch: expected Pos<View>, found Pos<World>
+```
+
+`kuda check` and `kuda build` both report this, also when the generic type
+comes from an imported package.
+
+Each instance of a function is compiled separately. A function used with
+`Pos<World>` and with `Pos<View>` appears twice in the program, even when both
+copies hold the same instructions.
+
+Put the generic struct before the numbers in a parameter list. On Linux/amd64,
+a number that comes before the argument that settles the type arguments costs
+one extra store and load per call. A method has no such cost, because its
+receiver comes first.
+
+## Constants and float output
+
+A package-level constant or variable can hold text, bytes or a float as well
+as an integer:
+
+```kuda
+const greeting: str = "hello"
+const magic: []u8 = b"KUDA"
+const half: f64 = 0.5
+const label = "open"
+var rate: f64 = 1.5e3
+```
+
+- A declaration without a type takes `str` from a string literal, `[]u8`
+  from a byte literal and `f64` from a literal with a decimal point or an
+  exponent. Any other untyped declaration is a `u64`, as before.
+- A text, bytes or float constant is compiled from its initializer at each
+  use. It can be a literal, another constant, or a sum or difference of
+  literals.
+- A text, bytes or float package variable needs a single literal, with an
+  optional minus sign. `check` and `build` report anything else with `KD2415`
+  and `a package variable needs a single literal`.
+- An integer constant or package variable takes a literal or the name of a
+  constant declared earlier, each with an optional minus sign. `4 * 2` gives
+  `KD2415`.
+- A constant that names itself gives `KD2902`.
+
+`print`, `println`, `eprint` and `eprintln` write a float as its whole part
+and six decimal places, rounded half up: `0.5` prints `0.500000` and
+`0.9999996` prints `1.000000`. This is the format of the Go-based compiler.
+Infinity prints `inf` or `-inf`, a value that is not a number prints `nan`,
+and negative zero prints `0.000000`. A value of 2^63 or more prints every
+digit of its whole part.
+
+A float literal is computed as its digits divided by a power of ten. With
+more than 15 significant digits the result can differ from the nearest
+`f64` by one unit in the last place.
+
+## Size limits
+
+A package can hold up to 1,048,576 bytes of source. `check` and `build` count
+the files of the package together, without its test files, and refuse a larger
+package without checking any of it:
+
+~~~text
+package app exceeds checker capacity: 1100582 bytes of source, limit 1048576 (52006 too many)
+~~~
+
+A package of any size can also fill one of the tables of the checker. The
+message then names the table, its limit and the place where the checker
+stopped. The package fails, even if no error was found up to that place:
+
+~~~text
+app/a.kd:32770:1: checker capacity: more than 32768 declarations (stopped at byte 480436 of 588932)
+~~~
+
+With `--json` the report has an empty `codes` array and the members `full`,
+`limit`, `offset` and `size`. A package above the size limit has
+`"stage":"package size"`.
+
+These are the limits of the checker that a program is most likely to meet:
+
+| In one | Limit |
+|---|---|
+| package | 32,768 declarations, 65,536 attributes, 131,072 calls of functions declared in the package |
+| package | 131,072 items in one list, such as the elements of an array literal |
+| function | 2,048 locals |
+| struct or enum | 1,024 fields or variants |
+| call | 256 arguments |
+| construct | 256 syntax parts. Each comment line counts as one, so about 250 comment lines in a row are too many |
+| expression or block | 128 nested levels |
+
+The compiler then has limits for the whole program, with all imported
+packages: 1,048,576 tokens, 32,768 functions, 32,768 declarations, 4,194,304
+bytes of source and 16,777,216 bytes of machine code and data. A program with
+`@realtime` can contain 131,071 calls, where a call inside an expanded
+function counts at each place where it is expanded. The message starts with
+`compiler capacity:` and also names the limit.
+
+These limits apply to the compiler too. A tree whose `kudac/standalone`
+package is larger than 262,144 bytes needs a compiler that already has the
+1,048,576-byte limit. The 0.15.1 release refuses such a tree. Build an
+earlier revision of the tree first and use the result as the seed.
+
+## Typed errors
+
+A package build compiles functions that name their errors: `T ! E` for one
+error enum and `T ! (A | B)` for several.
+
+```kuda
+pkg main
+
+enum ParseErr { Empty, NotDigit }
+enum RangeErr { TooBig { digit: u8 } }
+
+func Digit(s: []u8) -> u8 ! ParseErr {
+    if s.len == 0 { fail ParseErr.Empty }
+    if s[0] < 48 || s[0] > 57 { fail ParseErr.NotDigit }
+    return s[0] - 48
+}
+
+func Small(s: []u8) -> u8 ! (ParseErr | RangeErr) {
+    let d = Digit(s)?
+    if d > 5 { fail RangeErr.TooBig.{digit: d} }
+    return d
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", Digit(b"x") ?? 0)
+    return match Small(b"9") {
+        Result.Ok(v) => v as i32,
+        ParseErr.Empty | ParseErr.NotDigit => 100,
+        RangeErr.TooBig { digit } => 100 + digit as i32,
+    }
+}
+```
+
+The program prints `0` and exits with status 109.
+
+| Form | What it does |
+|---|---|
+| `T ! E`, `T ! (A \| B)`, `void ! E` | A result with a set of error types. The order and repeats in the set do not matter. An enum can come from an imported package. |
+| `Errno` in a set | Lets the numbers of an untyped `!T` result into the set. |
+| `fail E.Variant`, `fail e`, `fail 22` | Fails with a variant, with a variable of the enum type, or with a number if the set has `Errno`. |
+| `r?`, `return r` | Passes a result on. Every error type of `r` must be in the set of the function. |
+| `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, `A.X \| A.Y`, `.Errno(code)` and `_`. It also works on an untyped result. |
+| `r ?? value`, `r.val` | Work as they do on an untyped result. |
+| `r.err` | 0 for success. For a number it is that number. For an enum error it is a code that names the variant, not an error number. |
+
+An error type that is not in the set stops the build with KD3202 for `?` and
+`return`, and with KD3210 for `fail`. A `match` that misses a case stops it
+with KD3201, and a repeated or unreachable arm with KD3206. `check` reports the
+same codes, also for the result of an imported function.
+
+Compare the `.err` of a typed result with 0, or with the `.err` of another
+result. A comparison with any other number stops the build with KD3211,
+because it gives a wrong answer for every enum error: `r.err == 22` is false
+for `ParseErr.Empty`, also when 22 was the number of that error before the
+function got its error types. To test for a number, write
+`match r { .Errno(n) => n == 22, _ => false, }`. `fail r.err` stops the build
+with KD3210: pass the result on with `r?` or `return r`. Both rules look at
+the expression itself, so a copy such as `let e = r.err` is not checked.
+
+An untyped `!T` function cannot pass on a typed error with `?`. Match the
+error there, or name the types in the signature. A `test` block can use `?` on
+any result.
+
+The standard library uses the same form. This function passes on what
+`text.ParseUint` reports and adds a limit of its own:
+
+```kuda
+func Port(field: []u8) -> u16 ! text.NumberErr {
+    let n = text.ParseUint(field)?
+    if n > 65535 { fail text.NumberErr.Range }
+    return n as u16
+}
+```
+
+When `main` returns a typed error, the exit status is the position of the
+error type in the set, counted from 1 with the names in alphabetical order.
+For `main() -> i32 ! (ParseErr | Errno)` a number gives status 1 and a
+`ParseErr` gives status 2. The status does not name the variant.
+
+### The error code at run time
+
+A typed result has the layout of an untyped one: a 4-byte code at offset 0 and
+the value at offset 8. The code is 0 for success. For an error it is
+
+~~~text
+0x40000000 + 65536 * declaration + variant
+~~~
+
+`declaration` is the index of the enum among all declarations of the program,
+and `variant` is the number of the variant. The code is therefore different
+for each variant in the program, a wider set needs no translation, and one
+comparison finds an arm. The code can change when any declaration is added or
+moved. Compare it within one run, but do not store it or send it.
+
+The data of a variant takes the place of the value. A result is as large as
+the largest of the two.
+
+Numbers from `fail 22` and from the system keep their value. A number from
+0x40000000 to 0x5fffffff would read as a typed error, so a number in that
+range stops the program with status 70 and the message
+`error number is in the range of typed errors` when it enters a set that also
+holds an enum. Linux error numbers are far below this range.
+
+### Limits
+
+`check` and `build` stop and name the form in each of these cases. The code is
+`KD2415`, except where the list gives another one.
+
+- `ErrorTrace` and `.context("...")`. The single-file driver
+  (`build --target=native --platform=... in.kd out`) compiles them.
+- An arm for all errors (`Result.Err(e)`), an arm for a whole enum, and an
+  arm with an `if` condition. Write one arm for each variant, or `_`.
+- A block arm that ends with a value. In a `match` that gives a value, a block
+  arm must leave with `return`, `fail`, `break` or `continue`.
+- A variant with data anywhere but after `fail`, for example in a local
+  variable.
+- A struct as an error type, an error enum in which two variants have the same
+  number, and a variant number above 65535.
+- `fail` with an enum in an untyped `!T` function (`KD3210`). The number of the
+  first variant is 0, which means success, so the message asks for a typed
+  result. `fail e as i32` still passes the number on.
+
+`kuda test` prints the code of a typed error as a number:
+`test returned error 1097465857`.
+
+## Runtime limits
+
+The native scheduler has
 128 fiber slots including the entry fiber. Buffered scalar channels
 accept capacities of 1 through 256. The supported `alt` form is a single
 timeout arm.

@@ -1,11 +1,12 @@
 pkg main
 
+import generator
 import kudac
 
 var first: [512]usize
 var last: [512]usize
 var module: [512]usize
-var library: [4194304]u8
+var library: [8388608]u8
 var tablePath: str
 var libSize: usize
 var bundle: bool
@@ -18,6 +19,10 @@ var inputEnd: [512]usize
 var unitOwner: [512]u32
 var loadingOwner: u32
 var expectedPackage: str
+// Used only by the short diagnostic pass in report.kd. Full packages
+// share the output image with the parser until code generation.
+var packageText: [1048832]u8
+var dryBuild: bool
 
 func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     let start = count
@@ -25,20 +30,22 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     first[unitCount] = start
     last[unitCount] = count-1
     pos = start
+    if is("module") { problem("the clause 'module': write pkg") }
     need("pkg")
     let pathStart = written
     appendText(ident())
     while take(".") { appendByte(46); appendText(ident()) }
-    let name = spelling(pos-1)
+    let name = tokens[pos-1].word
     var full = spellings[pathStart..written].as_str()
     if !builtin && expectedPackage != "" && full != expectedPackage {
         // A package may declare just the final component. Keep the
         // complete import path as its identity even in that shorthand.
-        if full != name || expectedPackage.len <= name.len || !suffix(expectedPackage,name) ||
-            expectedPackage[expectedPackage.len-name.len-1] != 46 {
-            errorAt(pos-1,"KD5003 import package mismatch")
+        // A mismatched name stays distinct so directory() can diagnose
+        // mixed packages before resolveImport checks the requested name.
+        if full == name && expectedPackage.len > name.len && suffix(expectedPackage,name) &&
+            expectedPackage[expectedPackage.len-name.len-1] == 46 {
+            full = expectedPackage
         }
-        full = expectedPackage
     }
     first[unitCount] = pos
     var ns = packageID(full)
@@ -55,7 +62,7 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     if !builtin && ns != 0 {
         for u in 1..unitCount {
             if module[u] != ns { continue }
-            if trusted[u] { problem("cannot extend bundled package") }
+            if trusted[u] { problem("KD5011 cannot extend bundled package") }
             if unitOwner[u] != loadingOwner { problem("KD5011 conflicting package names") }
         }
     }
@@ -63,71 +70,83 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
         if name == "system" { systemNS = ns }
         if name == "linuxrt" { netNS = ns }
     } else {
-        if name == "system" || name == "linuxrt" { problem("reserved runtime namespace") }
+        if name == "system" || name == "linuxrt" { problem("KD5011 reserved runtime namespace") }
         if root == 0 { root = ns }
     }
 }
-func loadSource(path: str) uses /fs:rw {
-    let start = filled
-    readSource(path)
-    registerSource(path,start,filled)
-}
-func registerSource(path: str,start: usize,end: usize) {
-    if useManifest && !kudac.IncludeSource(loadingOwner,path,storage[start..end]) { problem("KD5010 unlisted or modified locked source") }
-    if end-start >= 2 && storage[start] == 35 && storage[start+1] == 33 {
+// Blank the first line of a script and add the package clause that it can omit.
+func scriptHeader(start: usize) {
+    if filled-start >= 2 && storage[start] == 35 && storage[start+1] == 33 {
         let prefix = b"pkg main"
         var i = start
-        while i < end && storage[i] != 10 {
+        while i < filled && storage[i] != 10 {
             storage[i] = 32
             i = i+1
         }
-        if !kudac.ScriptHasPackage(storage[i..end]) {
-            if i-start < prefix.len { problem("short script header") }
+        if !kudac.ScriptHasPackage(storage[i..filled]) {
+            if i-start < prefix.len { problem("KD2415 not supported by the native compiler yet: a first line of a script shorter than 8 bytes") }
             for j in 0..prefix.len { storage[start+j] = prefix[j] }
         }
     }
-    registerUnit(path,start,end,false)
-    inputStart[unitCount] = start
-    inputEnd[unitCount] = end
+}
+func includeSource(path: str,start: usize) {
+    if useManifest && !kudac.IncludeSource(loadingOwner,path,storage[start..filled]) { problem("KD5010 unlisted or modified locked source") }
+}
+func loadSource(path: str) uses /fs:rw {
+    let start = filled
+    if root == 0 { pos = 0 }
+    readSource(path)
+    // A _test.kd file ships in no build, so the lock and the manifest's
+    // capability list do not cover it.
+    if testing && useManifest && suffix(path,"_test.kd") { kudac.IncludeTest(loadingOwner) }
+    else { includeSource(path,start) }
+    scriptHeader(start)
+    registerUnit(path,start,filled,false)
 }
 
 // The semantic pass must see sibling declarations, including forward
 // references in imports. Check the exact loaded bytes once per package.
-func checkInputs(command: str, json: bool) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var valid = true
-    // Before code generation the output image is free after its reserved
-    // ELF header. Split this space between the exact package snapshot and
-    // ASI output. Neither view survives into code generation.
+    // Each package is checked before emitting the image. The first half
+    // holds the exact concatenated source, the second holds ASI output.
     let split = image.len/2
-    let packageText = image[pc..split]
-    // Delay the root's check report until all dependencies pass.
-    for step in 1..npkg+1 {
-        var ns = step
-        if step == npkg { ns = root }
-        else if step >= root { ns = step+1 }
-        var cmd = "preflight"
-        if command != "" && ns == root { cmd = command }
+    let snapshot = image[pc..split]
+    let scratch = image[split..image.len]
+    for ns in 1..npkg+1 {
+        if rootChecked && ns == root { continue }
         var n: usize = 0
         var end: usize = 0
+        for u in 1..unitCount+1 {
+            if !trusted[u] && module[u] == ns { end = end+inputEnd[u]-inputStart[u] }
+        }
+        if !kudac.PackageFits(tokens[packages[ns]].word,end,kudac.NativePackageLimit,checkJson) { return false }
+        end = 0
         for u in 1..unitCount+1 {
             if trusted[u] || module[u] != ns { continue }
             let start = inputStart[u]
             let size = inputEnd[u]-start
-            if size >= packageText.len-end { errorAt(first[u],"package exceeds checker capacity") }
-            for i in 0..size { packageText[end+i] = storage[start+i] }
+            if size >= snapshot.len-end { full(first[u],snapshot.len,"bytes of package source") }
+            for i in 0..size { snapshot[end+i] = storage[start+i] }
             end = end+size
-            packageText[end] = 10
+            snapshot[end] = 10
             end = end+1
             checkFiles[n] = unitName[u]
             checkEnds[n] = end
             n = n+1
         }
-        if n > 0 && kudac.CheckPackage(cmd,packageText[0..end],checkFiles[0..n],checkEnds[0..n],json,image[split..image.len]) != 0 {
-            eprintln("package check failed for {}",packagePath[ns])
-            if command != "" { return false }
+        if checking {
+            // Report the first package with a problem, in the form of the checker.
+            if n > 0 && kudac.CheckPackageIn("check",snapshot[0..end],checkFiles[0..n],checkEnds[0..n],checkJson,scratch) != 0 { return false }
+            continue
+        }
+        kudac.CheckTests(testing && ns == root)
+        if n > 0 && kudac.CheckPackageIn("preflight",snapshot[0..end],checkFiles[0..n],checkEnds[0..n],false,scratch) != 0 {
+            eprintln("package check failed for {}",tokens[packages[ns]].word)
             valid = false
         }
     }
+    accepted = valid
     return valid
 }
 
@@ -140,7 +159,7 @@ func packSize(n: usize) {
     }
 }
 func packBytes(b: []u8) {
-    if b.len+4 > library.len-libSize { problem("library too large") }
+    if b.len+4 > library.len-libSize { full(pos,library.len,"bytes of bundled sources") }
     packSize(b.len)
     for i in 0..b.len { library[libSize+i] = b[i] }
     libSize = libSize+b.len
@@ -165,14 +184,14 @@ func packList(file: str) uses /fs:rw, /io/stderr:wo {
                 // Generate only from the grammar supplied by the source bundle.
                 let rules = resource(library[0..libSize-4-item.len],"grammar/kuda.rules")
                 if rules.len == 0 { problem("missing native grammar source") }
-                grGenerate(rules)
+                generator.grGenerate(rules)
                 if tablePath != "" {
                     readSource(tablePath)
-                    if storage[off..filled].as_str() != grOutput[0..grSize].as_str() {
+                    if storage[off..filled].as_str() != generator.grOutput[0..generator.grSize].as_str() {
                         problem("supplied parser table differs from generated grammar")
                     }
                 }
-                packBytes(grOutput[0..grSize])
+                packBytes(generator.grOutput[0..generator.grSize])
             } else {
                 readSource(path)
                 packBytes(storage[off..filled])
@@ -244,13 +263,18 @@ func unpack(request: str) {
             if key[i] == 61 { group = key[0..i].as_str(); break }
         }
         if group != request { p = p+m; continue }
-        if m > storage.len-filled { problem("library exceeds source capacity") }
+        if m > storage.len-filled { full(pos,storage.len,"bytes of source in all packages") }
         for i in 0..m { storage[filled+i] = library[p+i] }
         filled = filled+m
         registerUnit(name,start,filled,true)
         p = p+m
     }
     if systemNS == 0 { problem("missing runtime sources") }
+}
+// The runtime files that belong in every program for the platform.
+func unpackRuntime() {
+    if darwin { unpack("--darwin"); darwinUnit = unitCount }
+    unpack("")
 }
 func parent(path: str) -> str {
     let b = str.as_bytes(path)
@@ -275,15 +299,24 @@ func project(path: str) -> str uses /fs:rw {
     }
     return "."
 }
-func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+// Load and check a program for this host. `run` and `test` both start here.
+func loadProgram(file: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !bundle { embeddedLibrary() }
-    unpack("")
-    if !beginProject(file) { return 2 }
+    unpackRuntime()
+    if !beginProject(file) { return false }
     if suffix(file,".kd") { loadSource(file) }
     else { directory(file) }
-    if !finishProject() { return 2 }
-    emitAssets()
-    compile()
+    return finishProject()
+}
+func temporaryFolder() -> str uses /env:ro {
+    let dir = os.env("TMPDIR") ?? ""
+    if dir == "" { return "/tmp" }
+    if dir.len > 1 && dir.ends_with("/") { return str.slice(dir,0,dir.len-1) }
+    return dir
+}
+// Write the compiled program to a new temporary file. An empty name means
+// that the write failed.
+func temporaryImage() -> str uses /fs:rw, /env:ro, /io/stderr:wo {
     var pidBuf: [24]u8
     var x = os.pid()
     var k: usize = 24
@@ -293,12 +326,22 @@ func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdo
         x = x/10
         if x == 0 { break }
     }
-    let tmp = join("/tmp/kuda-run-",pidBuf[k..24].as_str(),".elf")
+    var tmp = join("/tmp/kuda-run-",pidBuf[k..24].as_str(),".elf")
+    // macOS gives each user a folder for temporary files.
+    if darwin { tmp = join(temporaryFolder(),"/kuda-run-",pidBuf[k..24].as_str()) }
     let out = fs.create_executable(tmp,image[0..pc])
     if out.err != 0 || out.val != pc {
         eprintln("cannot create {} (error {})",tmp,out.err)
-        return 1
+        return ""
     }
+    return tmp
+}
+func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if !loadProgram(file) { return 2 }
+    emitAssets()
+    compile()
+    let tmp = temporaryImage()
+    if tmp == "" { return 1 }
     let rc = proc.spawn(tmp,runArgs)
     fs.unlink(tmp)
     if rc.err != 0 {
@@ -308,11 +351,6 @@ func runFile(file: str, runArgs: []str) -> i32 uses /fs:rw, /proc:exec, /io/stdo
     return rc.val
 }
 func bindImport(u: usize, name: str, target: usize) {
-    var at = importHead[u]
-    while at != 0 {
-        if imported[at].name == name { problem("duplicate import binding") }
-        at = imported[at].next
-    }
     if bindingCount+1 == imported.len { problem("import capacity") }
     bindingCount = bindingCount+1
     imported[bindingCount] = ImportBinding.{ name: name, target: target, next: importHead[u] }
@@ -377,9 +415,16 @@ func resolveImport(u: usize) uses /fs:rw {
     let name = str.slice(path,leaf,path.len)
     var alias = name
     if take("as") { alias = ident() }
+    // Duplicate bindings are local to this file, independent of path lookup.
+    var binding = importHead[u]
+    while binding != 0 {
+        if imported[binding].name == alias { errorAt(pos-1,"KD5011 duplicate import binding") }
+        binding = imported[binding].next
+    }
     let saved = pos
     var prefix = str.slice(path,0,split)
     let builtin = prefix == "std" || prefix == "x"
+    if builtin && (split == path.len || leaf != split+1) { errorAt(at,"KD5002 unavailable import") }
     let mapped = useManifest && !trusted[u] && !builtin
     let from = unitOwner[u]
     var owner = from
@@ -409,12 +454,20 @@ func resolveImport(u: usize) uses /fs:rw {
     let full = spellings[start..written].as_str()
     var other = packageID(full)
     if other == 0 && !mapped {
-        unpack(name)
+        if builtin { unpack(full) }
+        else { unpack(name) }
         pos = saved
         other = packageID(full)
     }
-    if builtin && (other == 0 || !trusted[tokens[packages[other]].unit]) {
-        errorAt(at,"KD5002 unavailable import")
+    if builtin {
+        if other == 0 { errorAt(at,"KD5002 unavailable import") }
+        if !trusted[tokens[packages[other]].unit] { errorAt(at,"KD5011 conflicting package paths") }
+        let end = packages[other]
+        if end < 2 || tokens[end-1].word != "." || tokens[end-2].word != prefix {
+            errorAt(at,"KD5002 unavailable import")
+        }
+    } else if other != 0 && trusted[tokens[packages[other]].unit] && tokens[packages[other]-1].word == "." {
+        errorAt(at,"KD5011 conflicting package paths")
     }
     if !builtin && (mapped || other == 0) {
         if !mapped && sub == "" { errorAt(at,"KD5003 unavailable import") }
@@ -445,7 +498,7 @@ func resolveImport(u: usize) uses /fs:rw {
             if other == 0 { errorAt(at,"KD5003 import package mismatch") }
         }
     }
-    if other == systemNS || other == netNS { problem("private runtime module") }
+    if other == systemNS || other == netNS { errorAt(at,"KD5002 private runtime module") }
     bindImport(u,alias,other)
 }
 
@@ -503,38 +556,7 @@ func beginProject(path: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 func finishProject() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     resolve()
     if useManifest && kudac.FinishProject(true) != 0 { return false }
-    return checkInputs("",false)
-}
-// Parse the directory before following imports. Retain the same bytes
-// for the semantic pass and lock checks. directory adds a separator after
-// each file which is not part of the source digest.
-func checkDirectory(path: str,cmd: str,json: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if !beginProject(path) { return kudac.ProjectError(json) }
-    checkingPackage = true
-    directory(path)
-    checkingPackage = false
-    let raw = storage[0..filled]
-    let files = checkFiles[0..checkCount]
-    let ends = checkEnds[0..checkCount]
-    let rc = kudac.CheckPackage("headers",raw,files,ends,json,image[image.len/2..image.len])
-    if rc != 0 { return rc }
-    if !useManifest && !kudac.HasImports() {
-        return kudac.CheckPackage(cmd,raw,files,ends,json,image[image.len/2..image.len])
-    }
-    checkingImports = true
-    importJson = json
-    embeddedLibrary()
-    unpack("")
-    var start: usize = 0
-    for i in 0..files.len {
-        registerSource(files[i],start,ends[i]-1)
-        start = ends[i]
-    }
-    resolve()
-    checkingImports = false
-    if useManifest && kudac.FinishProject(true) != 0 { return kudac.ProjectError(json) }
-    if !checkInputs(cmd,json) { return 1 }
-    return 0
+    return checkInputs()
 }
 
 // Lint the source tree, including test files and nested packages. Unlike a
@@ -595,12 +617,12 @@ func lintTree(path: str) uses /fs:rw {
 func lintCommand(argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var json = false
     var group = false
+    var strict = false
     var explicit = false
     var table = ""
     for i in 2..argc {
         let path = os.argv(i)
-        // Native lint already checks unused bindings in addition to Watch-Outs.
-        if path == "--strict" { continue }
+        if path == "--strict" { strict = true; continue }
         if path == "--json" { json = true; continue }
         if path.starts_with("-") || path == "" {
             eprintln("usage: kuda lint [--strict] [--json] [file.kd|directory ...] [blob.gtsv3raw]")
@@ -616,11 +638,11 @@ func lintCommand(argc: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         else { group = true; lintTree(path) }
     }
     if !explicit { group = true; lintTree(".") }
-    return kudac.LintFiles(lintFiles[..lintCount],json,group || lintCount != 1,table)
+    return kudac.LintFiles(lintFiles[..lintCount],json,group || lintCount != 1,table,strict)
 }
 
 func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro {
-    arm64 = os.arm64()
+    choosePlatform(os.arm64(),os.darwin())
     if !kudac.ConfigureModules(os.env("KUDA_MOD_CACHE") ?? "",os.env("XDG_CACHE_HOME") ?? "",os.env("HOME") ?? "",os.env("KUDA_REPLACE") ?? "") {
         problem("KD5012 module settings exceed capacity")
     }
@@ -633,7 +655,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         while idx < argc {
             let option = os.argv(idx)
             if option.starts_with("--platform=") {
-                if (arm64 && option != "--platform=linux/arm64") || (!arm64 && option != "--platform=linux/amd64") {
+                if option != join("--platform=","",platformName()) {
                     problem("run requires the host platform")
                 }
             } else if option == "--embed" {
@@ -656,35 +678,47 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     }
     if argc == 4 && os.argv(1) == "grammar" {
         readSource(os.argv(2))
-        grGenerate(storage[0..filled])
-        println("rules={} symbols={} terminals={} states={} items={} conflicts={}",grRules-1,grNames,grTerm,grStates,grSlots-1,grConflicts)
+        generator.grGenerate(storage[0..filled])
+        println("rules={} symbols={} terminals={} states={} items={} conflicts={}",generator.grRules-1,generator.grNames,generator.grTerm,generator.grStates,generator.grSlots-1,generator.grConflicts)
         if fs.exists(os.argv(3)) { problem("grammar output exists") }
-        let saved = fs.write_file(os.argv(3),grOutput[0..grSize])
-        if saved.err != 0 || saved.val != grSize { problem("cannot write parser table") }
+        let saved = fs.write_file(os.argv(3),generator.grOutput[0..generator.grSize])
+        if saved.err != 0 || saved.val != generator.grSize { problem("cannot write parser table") }
         return 0
     }
     if argc == 2 && os.argv(1) == "targets" {
         println("native")
         println("wasm32")
         println("gopkg")
+        println("platforms of native package builds:")
+        println("linux/amd64")
+        println("linux/arm64 (without --seal and --tape)")
+        println("darwin/arm64 (without par, chan, alt, net, --seal, --tape and --instrument)")
         return 0
     }
     if argc == 2 && os.argv(1) == "version" {
-        var platform: str = "linux/amd64"
-        if arm64 { platform = "linux/arm64" }
-        println("kuda 0.15.1-selfhost (pure-Kuda native compiler, {})",platform)
+        println("kuda 0.15.1-selfhost (pure-Kuda native compiler, {})",platformName())
         return 0
     }
-    if (argc >= 3 && argc <= 5) && (os.argv(1) == "check" || os.argv(1) == "verify") {
-        let path = os.argv(argc-1)
-        let prev = os.argv(argc-2)
-        var isJson = false
-        for i in 2..argc-1 {
-            if os.argv(i) == "--json" { isJson = true }
+    if argc >= 3 && (os.argv(1) == "check" || os.argv(1) == "verify") {
+        // Keep the positional source + grammar form in the single-file
+        // driver. Package checks run codegen and need the same assets as build.
+        var i: usize = 2
+        var json = false
+        while i < argc-1 {
+            let opt = os.argv(i)
+            if opt == "--json" { json = true }
+            else if opt == "--embed" {
+                i = i+1
+                if i >= argc-1 { problem("expected --embed name=path and a source") }
+                addAsset(os.argv(i))
+            } else if opt != "--no-cache" { break }
+            i = i+1
         }
-        if !suffix(path,".kd") && !suffix(prev,".kd") && !path.starts_with("-") && (argc == 3 || (argc == 4 && (os.argv(2) == "--json" || os.argv(2) == "--no-cache")) || (argc == 5 && isJson)) {
-            if suffix(path,".toml") { return kudac.CheckManifest(path,parent(path),isJson) }
-            return checkDirectory(path,os.argv(1),isJson)
+        let path = os.argv(argc-1)
+        if i == argc-1 && path != "" && !path.starts_with("-") {
+            if suffix(path,".toml") { return kudac.CheckManifest(path,parent(path),json) }
+            if suffix(path,".kd") { return checkFile(path,os.argv(1),json) }
+            return checkDirectory(path,os.argv(1),json)
         }
     }
     if argc == 3 && os.argv(1) == "pkg" {
@@ -694,6 +728,11 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         if path.starts_with("-") || path == "" { return 2 }
         return kudac.InspectManifest(path,dir)
     }
+    if argc >= 2 && os.argv(1) == "test" { return testCommand() }
+    if argc >= 2 && os.argv(1) == "lsp" { return serveLsp() }
+    if argc >= 2 && os.argv(1) == "mcp" { return serveMcp() }
+    if argc >= 2 && os.argv(1) == "tape" { return tapeCommand() }
+    if argc >= 2 && os.argv(1) == "facts" { return factsCommand() }
     if argc >= 2 && os.argv(1) != "build" { return kudac.main() }
     // The single-file driver takes positional input and output paths.
     // The package compiler always requires -o and never shells out.
@@ -705,7 +744,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         if positional && os.argv(2) != "--target=bin" { return kudac.main() }
     }
     if argc < 5 || os.argv(1) != "build" {
-        eprintln("usage: kuda build [--target=native] [--platform=linux/amd64|linux/arm64] [--simd=auto|scalar] [--instrument=none|counts] [--embed name=path] -o output input")
+        eprintln("usage: kuda build [--target=native] [--platform=linux/amd64|linux/arm64|darwin/arm64] [--simd=auto|scalar] [--instrument=none|counts] [--pgo=counts-report] [--proof-opt=on|off|count] [--seal[=seccomp]] [--seal-deny=name,...] [--tape] [--facts] [--embed name=path] -o output input")
         return 2
     }
     var list: str = ""
@@ -732,22 +771,35 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
             if arg == argc { problem("missing grammar table path") }
             tablePath = os.argv(arg)
         } else if s.starts_with("--simd=") {
-            // Package codegen currently guarantees the scalar baseline
-            // on both targets. Never silently ignore a forced feature.
+            // Scalar turns off the vector code of vector.kd. That code needs
+            // no more than the amd64 baseline, so no other feature can be
+            // forced. Never silently ignore one.
             if s != "--simd=auto" && s != "--simd=scalar" {
                 eprintln("KD2414 {} unavailable for native package builds (expected auto or scalar)",s)
                 return 2
             }
+            vectors = s == "--simd=auto"
         } else if s.starts_with("--instrument=") {
             if s != "--instrument=none" && s != "--instrument=counts" {
                 eprintln("KD3402 unsupported {} (expected none or counts)",s)
                 return 2
             }
             counting = s == "--instrument=counts"
-        } else if s == "--platform=linux/arm64" {
-            arm64 = true
-        } else if s == "--platform=linux/amd64" {
-            arm64 = false
+        } else if s.starts_with("--seal") {
+            if !sealOption(s) { return 2 }
+        } else if s.starts_with("--proof-opt=") {
+            if !proofOption(s) { return 2 }
+        } else if s == "--tape" {
+            taping = true
+        } else if s == "--facts" {
+            facting = true
+        } else if s.starts_with("--pgo=") {
+            if !readProfile(str.slice(s,6,s.len)) { return 2 }
+        } else if s.starts_with("--platform=") {
+            if !setPlatform(str.slice(s,11,s.len)) {
+                eprintln("unsupported {} for a package build (expected linux/amd64, linux/arm64 or darwin/arm64)",s)
+                return 2
+            }
         } else if s != "--target=native" && s != "--no-cache" {
             if str.as_bytes(s).len == 0 || str.as_bytes(s)[0] == 45 { problem("unsupported option") }
             if n == source.len { problem("too many source arguments") }
@@ -757,9 +809,12 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         arg = arg+1
     }
     if n == 0 || outputPath == "" { problem("source and output required") }
+    if counting && !optionReady("--instrument=counts") { return 2 }
+    if !sealReady() || !tapeReady() || !factsReady() { return 2 }
     if !bundle { embeddedLibrary() }
     else { packList(list) }
-    unpack("")
+    unpackRuntime()
+    if taping { unpack("--tape") }
     if !beginProject(os.argv(source[0])) { return 2 }
     for i in 0..n {
         let path = os.argv(source[i])
@@ -769,10 +824,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
     if !finishProject() { return 2 }
     emitAssets()
     compile()
+    if dryBuild { return 0 }
+    // Before the program exists, because a full table ends the compiler.
+    if facting { factsJson("") }
     let out = fs.create_executable(outputPath,image[0..pc])
     if out.err != 0 || out.val != pc {
         eprintln("cannot create {} (error {})",outputPath,out.err)
         return 1
     }
+    if sealing && !writeManifest(outputPath) { return 1 }
+    if facting && !writeFacts(outputPath) { return 1 }
     return 0
 }

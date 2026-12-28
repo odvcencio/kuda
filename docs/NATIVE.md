@@ -287,7 +287,7 @@ and results except where indicated. Bias pointers may be null.
 
 ### Expert sums, speech, embeddings and Selena textures
 
-Run `kuda run scripts/ptx_readout.kd` to emit five kernels for
+Run `kuda run scripts/ptx_readout.kd` to emit nine kernels for
 SM 7.5 or later. Pass device pointers before the 32-bit dimensions.
 Keep element counts within signed 32-bit range.
 
@@ -296,6 +296,21 @@ Keep element counts within signed 32-bit range.
   and one thread per four columns. The width must be divisible by four.
   Align the rows, output and optional bias to 16 bytes. Experts contribute
   in input order. A count of zero returns the bias or zeros.
+- `kd_expert_q4` computes two rows per warp. Pass the packed bank, FP32
+  input, FP32 output, 32-bit route IDs, row count, column count, expert
+  pitch in bytes, input stride in floats, bank capacity and mode.
+  Use positive even rows and a positive multiple of 64 columns. Each
+  expert stores all low-nibble-first codes followed by one FP32 scale per
+  64 columns of each row. Subtract eight from each code. Align the bank
+  and pitch to four bytes and the input to 16. The pitch must cover at
+  least `9 * rows * cols / 16` bytes. Broadcast with stride zero or use
+  a stride of `cols` floats. Use `(ceil(rows/8), routes)` blocks
+  of 128 threads. IDs outside the capacity leave that output untouched.
+  - Set mode bit 0 for signed cache routes. Pass the cache capacity and
+    wait for the bank's fill event first. Otherwise use plain expert IDs.
+  - Set bit 1 when the first half of the rows holds gates and the second
+    holds up projections. The kernel writes half as many floats per route
+    after SwiGLU. Clear bit 1 to keep both halves for training or softcaps.
 - `kd_expert_tq3` computes paired rows from routed three-bit expert banks.
   Supply the bank, rotated input, output, route IDs, centroid table, norm
   format, rows, columns, expert pitch in bytes, input stride in floats and
@@ -313,6 +328,25 @@ Keep element counts within signed 32-bit range.
   pitch to 16 bytes. For both kernels, the pitch must cover a complete
   matrix and preserve the bank alignment for each expert. A nonzero input
   stride must be divisible by four floats.
+- `kd_hot_plan` uses one 32-thread block per call to update one layer's
+  least-recently-used cache. Pass pointers to valid expert IDs, slot tags,
+  ages, output routes (all 32-bit), and four 64-bit counters aligned to
+  16 bytes. Then pass route count, slot count and total bytes per cached
+  expert. Require `1 <= routes <= slots <= 32`. Start with tags set to
+  `-1`, ages and counters at zero. Serialize calls that share state.
+  The counters accumulate hits, misses, evictions and copied bytes.
+  Existing hits have nonnegative slot IDs. New pages use the bitwise
+  complement of their slot, including duplicate requests for the page.
+- `kd_hot_fill` copies the first occurrence of each missing page. Pass
+  source bank, cache, expert IDs, routes and pitch in bytes. Use 16-byte
+  aligned buffers and a positive pitch divisible by 16 that fits in a
+  signed 32-bit integer. Launch `(ceil(pitch/4096), routes)` blocks of
+  256 threads once per cached bank. Order fills after the planner.
+- `kd_expert_tq3_cached` takes the same arguments and grid as
+  `kd_expert_tq3`, with the cache as the bank, signed routes as IDs and
+  slot count as the expert count. Wait for the corresponding fill to
+  finish before launching. It projects hits and misses together. Keep
+  routes and cache pages valid until all consumers finish.
 - `kd_neucodec_fsq` takes unsigned 16-bit speech codes, 16-byte aligned
   row-major weights with eight columns, optional bias, output and output
   width. Launch 128 threads per block across the width, with one frame
@@ -533,6 +567,48 @@ Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
 the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
 for the native Linux server. The release CLI has different target support.
 
+It also builds programs, and itself, for macOS on Apple Silicon with
+`--platform=darwin/arm64`. Programs with `par`, channels or network calls stop
+at build time there. See
+[Build for macOS on Apple Silicon](../kudac/standalone/README.md#build-for-macos-on-apple-silicon).
+
+This compiler can also seal a Linux/amd64 program. `build --seal` limits the
+program to the system calls that the compiler put into it, and writes the list
+to `<output>.seal.json`. See
+[Seal a program](../kudac/standalone/README.md#seal-a-program).
+
+`kuda facts` prints what each function of a program costs: bytes of code, frame
+and deepest stack, calls, checks, loops and the system calls that it can reach.
+`build --facts` writes the same numbers to `<output>.facts.json`,
+`@assert_fact` states them in the source, and `kuda lsp` shows them above each
+function. See
+[See what each function costs](../kudac/standalone/README.md#see-what-each-function-costs).
+
+It can also make a Linux/amd64 program that records a run and repeats it.
+With `build --tape`, the program writes the result of each system call to the
+file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
+same output and exit status. A server replays a session without its clients and
+without a network. Branches of `par` take turns on one thread in such a build.
+`kuda tape list` prints the system calls on a tape, and `kuda tape diff` prints
+the first one in which two tapes differ. See
+[Record and replay a program](../kudac/standalone/README.md#record-and-replay-a-program).
+
+A replay can stop before a chosen system call (`KUDA_REPLAY_UNTIL`) or at a
+source line (`KUDA_REPLAY_BREAK`). It then prints the file, the line, the
+callers and the simple locals, and exits with status 73. A replay that differs
+from its tape prints the same, and so does a failed check. A line without a
+call cannot be a stop. See
+[Look inside a replay](../kudac/standalone/README.md#look-inside-a-replay).
+
+For Linux/amd64 this compiler passes scalar arguments in registers, expands very
+small functions at their calls, and leaves out an index or division check when
+it can prove that the check cannot fail. A loop that fills, copies, compares or
+sums bytes or integers handles 16 bytes per step. The proofs and the vector
+code are on by default. `--simd=scalar` leaves out the vector code, and
+`--proof-opt=off` keeps every check and every loop as written. In the full `kuda` CLI `--proof-opt` takes
+no value and is off by default. See
+[Speed of Linux/amd64 programs](../kudac/standalone/README.md#speed-of-linuxamd64-programs).
+
 ## Use the Kuda-written compiler
 
 The legacy Stage-0 distribution includes two static Linux executables. Use `bin/kuda`
@@ -573,7 +649,10 @@ and needs no C library. Try the line counter on Linux AMD64.
 `print`, `println` and `eprintln` accept `{}` placeholders for strings,
 booleans and integers. String lengths and indices count bytes. An argument
 past the end of the argument list yields an empty string. An invalid
-index or slice exits with status 70.
+index or slice exits with status 70. The self-hosted compiler first writes
+the cause to standard error, for example `wc.kd:9: index out of range`.
+See "Messages from a failed check at runtime" in
+[`kudac/standalone/README.md`](../kudac/standalone/README.md).
 
 Triple-quoted strings take their indentation from the closing line.
 Each nonblank line must begin with the same spaces and tabs. The compiler
@@ -643,6 +722,8 @@ For typed failures, declare a return type such as `u8 ! Bad`. Use `fail`
 with a unit, tuple or record variant. The `?` operator preserves the
 payload when propagating into a wider error set such as `i64 ! (Bad | Other)`.
 Use `match` to handle `Result.Ok(v)` and individual error variants.
+The parsers and decoders of the standard library return such errors, for
+example `text.ParseInt(s) -> i64 ! NumberErr`. `stdlib/README.md` has the rule.
 
 `i128` and `u128` use two 64-bit words, including in arguments and return
 values. Use the `i128` or `u128` suffix on large literals. Ordinary addition,
@@ -679,18 +760,54 @@ rejects named handles that are neither moved nor closed. The table holds
 
 The Linux native build supplies the built-in types for these features.
 The standalone checker does not supply them. From the unpacked Linux/amd64
-preview, run both suites against the compiler you want to test.
+preview, run the suites against the compiler you want to test.
 
 ~~~sh
 ./bin/kuda build -o ./features scripts/test_kudac_native_v011.kd
 ./features ./bin/kuda
 ./bin/kuda build -o ./native-io scripts/test_kudac_native_io.kd
 ./native-io ./bin/kuda
+./bin/kuda build -o ./seal scripts/test_kudac_seal.kd
+./seal ./bin/kuda
+./bin/kuda build -o ./space scripts/test_kudac_space.kd
+./space ./bin/kuda
+./bin/kuda build -o ./tape scripts/test_kudac_tape.kd
+./tape ./bin/kuda
+./bin/kuda build -o ./where scripts/test_kudac_where.kd
+./where ./bin/kuda
+./bin/kuda build -o ./capacity scripts/test_kudac_capacity.kd
+./capacity ./bin/kuda
+./bin/kuda build -o ./errors scripts/test_kudac_errors.kd
+./errors ./bin/kuda
+./bin/kuda build -o ./facts scripts/test_kudac_facts.kd
+./facts ./bin/kuda
+./bin/kuda build -o ./realtime scripts/test_kudac_realtime.kd
+./realtime ./bin/kuda
+./bin/kuda build -o ./darwin scripts/test_kudac_darwin.kd
+./darwin ./bin/kuda
+./bin/kuda build -o ./verdict scripts/test_kudac_verdict.kd
+./verdict ./bin/kuda
+./bin/kuda build -o ./stdlib-errors scripts/test_kudac_stdlib.kd
+./stdlib-errors ./bin/kuda
+./bin/kuda build -o ./codegen scripts/test_kudac_codegen.kd
+./codegen ./bin/kuda
+./bin/kuda build -o ./vector scripts/test_kudac_vector.kd
+./vector ./bin/kuda
 ~~~
 
-Both suites passed on Linux AMD64 with an empty `PATH` for the native
-compiler and its programs. The feature suite also verified ARM64 ELF64
-output. ARM64 execution was skipped because QEMU was unavailable.
+The capacity suite generates packages of up to 1.1 MB in a temporary
+folder. It takes about 15 seconds on an x86-64 desktop.
+The darwin suite builds programs for macOS and checks the files, but runs
+none of them on Linux. "Check a build on a Mac" in
+`kudac/standalone/README.md` runs its test programs on a Mac.
+The verdict suite runs `check` and `build` on about 250 small packages and programs
+and compares the code, the position and the reason. It takes about 5 seconds.
+The seal, tape, where, error, facts, realtime, codegen, vector and standard library suites need a Linux/amd64
+host; the tape and standard library suites also need a loopback network. The seal suite skips
+the Landlock checks on a kernel older than 6.2. The first two suites passed on
+Linux AMD64 with an empty `PATH` for the native compiler and its programs. The
+feature suite also verified ARM64 ELF64 output. ARM64 execution was skipped
+because QEMU was unavailable.
 
 ### Inspect a model directory
 

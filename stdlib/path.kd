@@ -101,26 +101,27 @@ func HasExt(p: []u8, want: []u8) -> bool {
     return true
 }
 
-// join concatenates a and b with a single '/' separator into out.
-// Returns 0 on buffer overflow.
-func Join(a: []u8, b: []u8, mut out: []mut u8) -> usize {
+// JoinInto writes a and b with a single '/' separator to the start of out and
+// returns the part it wrote. Returns none when out is too short, and then
+// leaves out unchanged. Two empty inputs give an empty path.
+func JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8 {
     if b.len == 0 {
         if a.len > out.len {
-            return 0
+            return none
         }
         for i in 0..a.len {
             out[i] = a[i]
         }
-        return a.len
+        return prefix(out, a.len)
     }
     if a.len == 0 || IsAbs(b) {
         if b.len > out.len {
-            return 0
+            return none
         }
         for i in 0..b.len {
             out[i] = b[i]
         }
-        return b.len
+        return prefix(out, b.len)
     }
     let aend: usize = trim_trailing_slashes(a)
     let need_slash: bool = !(aend == 1 && a[0] == 47u8)
@@ -129,7 +130,7 @@ func Join(a: []u8, b: []u8, mut out: []mut u8) -> usize {
         total = total + 1
     }
     if total > out.len {
-        return 0
+        return none
     }
     var pos: usize = 0
     for i in 0..aend {
@@ -144,14 +145,38 @@ func Join(a: []u8, b: []u8, mut out: []mut u8) -> usize {
         out[pos] = b[i]
         pos = pos + 1
     }
-    return pos
+    return prefix(out, pos)
 }
 
-// clean lexically normalizes POSIX/Plan 9 path p into out, collapsing '//', '.',
-// and '..' segments without escaping root ('/'). Returns 0 on buffer overflow.
-func Clean(p: []u8, mut out: []mut u8) -> usize {
+func prefix(out: []u8, n: usize) -> ?[]u8 {
+    return some(out[0..n])
+}
+
+// Returns 0 when out is too short, and also when both inputs are empty.
+@deprecated("use JoinInto")
+func Join(a: []u8, b: []u8, mut out: []mut u8) -> usize {
+    return (JoinInto(a, b, out) ?? b"").len
+}
+
+enum PathErr {
+    Short,   // out is too short
+    TooDeep, // more than 64 segments remain
+}
+
+// Normalize lexically normalizes POSIX/Plan 9 path p, collapsing '//', '.', and
+// '..' segments without escaping root ('/'). It writes to the start of out and
+// returns the part it wrote. Discard out on failure.
+func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr {
+    return front(out, normalize(p, out)?)
+}
+
+func front(out: []u8, n: usize) -> []u8 {
+    return out[0..n]
+}
+
+func normalize(p: []u8, mut out: []mut u8) -> usize ! PathErr {
     if out.len == 0 {
-        return 0
+        fail PathErr.Short
     }
     if p.len == 0 {
         out[0] = 46u8
@@ -192,7 +217,7 @@ func Clean(p: []u8, mut out: []mut u8) -> usize {
             }
         }
         if seg_count >= 64 {
-            return 0
+            fail PathErr.TooDeep
         }
         seg_starts[seg_count] = sstart
         seg_lens[seg_count] = slen
@@ -213,7 +238,7 @@ func Clean(p: []u8, mut out: []mut u8) -> usize {
     for s in 0..seg_count {
         if s > 0 {
             if pos >= out.len {
-                return 0
+                fail PathErr.Short
             }
             out[pos] = 47u8
             pos = pos + 1
@@ -221,7 +246,7 @@ func Clean(p: []u8, mut out: []mut u8) -> usize {
         let st: usize = seg_starts[s]
         let sl: usize = seg_lens[s]
         if pos + sl > out.len {
-            return 0
+            fail PathErr.Short
         }
         for k in 0..sl {
             out[pos] = p[st + k]
@@ -229,6 +254,17 @@ func Clean(p: []u8, mut out: []mut u8) -> usize {
         }
     }
     return pos
+}
+
+// None means that out is too short or that more than 64 segments remain.
+@deprecated("use Normalize")
+func CleanInto(p: []u8, mut out: []mut u8) -> ?[]u8 {
+    return match normalize(p, out) { Result.Ok(n) => prefix(out, n), _ => none, }
+}
+
+@deprecated("use Normalize")
+func Clean(p: []u8, mut out: []mut u8) -> usize {
+    return match normalize(p, out) { Result.Ok(n) => n, _ => 0, }
 }
 
 // is_safe_rel rejects empty paths, absolute paths, backslashes, NUL bytes, and
@@ -269,4 +305,29 @@ func IsSafeRel(p: []u8) -> bool {
         }
     }
     return true
+}
+
+test "Normalize names what is wrong" {
+    var out: [16]u8
+    assert(match Normalize(b"/usr//./lib/../bin", out[..]) { Result.Ok(v) => v.as_str() == "/usr/bin", _ => false, })
+    assert(match Normalize(b"", out[..]) { Result.Ok(v) => v.as_str() == ".", _ => false, })
+    assert(match Normalize(b"/..", out[..]) { Result.Ok(v) => v.as_str() == "/", _ => false, })
+    assert(match Normalize(b"/usr/bin", out[0..7]) { PathErr.Short => true, _ => false, })
+    assert(match Normalize(b"/", out[0..0]) { PathErr.Short => true, _ => false, })
+    var long: [130]u8
+    for i in 0..long.len {
+        long[i] = 97u8
+        if i % 2 == 1 {
+            long[i] = 47u8
+        }
+    }
+    var room: [200]u8
+    assert(match Normalize(long[0..128], room[..]) { Result.Ok(v) => v.len == 127, _ => false, })
+    assert(match Normalize(long[..], room[..]) { PathErr.TooDeep => true, _ => false, })
+}
+
+test "the older cleaners agree with Normalize" {
+    var out: [8]u8
+    assert((CleanInto(b"/a/../b", out[..]) ?? b"").as_str() == "/b" && CleanInto(b"/a/b", out[0..3]).is_none())
+    assert(Clean(b"/a/../b", out[..]) == 2 && Clean(b"/a/b", out[0..3]) == 0)
 }

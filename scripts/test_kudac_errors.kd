@@ -1,0 +1,898 @@
+#!/usr/bin/env -S kuda run
+
+// Typed error results (`T ! E`) in the package compiler. Supply the
+// standalone compiler. Each accepted program must also pass `check`, and
+// must build and run with the given output and status. Each rejected program
+// must stop `build` with the given text.
+var pool: [1048576]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func build(source: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+func expect(name: str, args: []str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let rc = run(path("program"), args)
+    if rc == status && text() == want { return true }
+    eprintln("FAIL {}: status {}, expected {}; output [{}], expected [{}]", name, rc, status, text(), want)
+    return false
+}
+
+func compiled(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) { return false }
+    if check(src) != 0 { eprintln("FAIL checking {}\n{}", name, text()); return false }
+    if build(src) != 0 { eprintln("FAIL building {}\n{}", name, text()); return false }
+    return true
+}
+
+func works(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let empty: [0]str = []
+    return compiled(name, source) && expect(name, empty[..], status, want)
+}
+
+func stops(name: str, src: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build(src)
+    if rc > 0 && contains(text(), want) && !fs.exists(path("program")) { return true }
+    eprintln("FAIL {}: status {}, expected a build error with [{}], got [{}]", name, rc, want, text())
+    return false
+}
+
+// A language error: check and build must both report the code.
+func wrong(name: str, source: str, code: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) { return false }
+    if check(src) != 1 || !contains(text(), code) {
+        eprintln("FAIL {}: check did not report {}: [{}]", name, code, text())
+        return false
+    }
+    return stops(name, src, code)
+}
+
+// A rule of the package compiler. check runs that compiler too, so both
+// commands print the code and the reason.
+func both(name: str, src: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if check(src) != 1 || !contains(text(), cat(code, " at byte ")) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    return stops(name, src, code) && stops(name, src, reason)
+}
+func refused(name: str, source: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    return save(src, source) && both(name, src, code, reason)
+}
+
+// A form that the package compiler does not support yet.
+func unbuilt(name: str, source: str, form: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return refused(name, source, "KD2415", cat("not supported by the native compiler yet: ", form))
+}
+
+// Each snippet can use these declarations.
+func sample(tail: str) -> str {
+    return cat("""
+        pkg sample
+        enum Parse { Empty, NotDigit }
+        enum Range { TooBig }
+        func digit(s: []u8) -> u8 ! Parse {
+            if s.len == 0 { fail Parse.Empty }
+            if s[0] < 48 || s[0] > 57 { fail Parse.NotDigit }
+            return s[0] - 48
+        }
+        func raw(n: i32) -> !i32 {
+            if n < 0 { fail 22 }
+            return n
+        }
+
+        """, tail)
+}
+
+func signatures() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = sample("""
+        struct Kept { last: u8 ! Parse }
+        func one(s: []u8) -> u8 ! Parse uses /io/stdout:wo { println("one"); return digit(s)? }
+        func group(s: []u8) -> u8 ! (Range | Parse | Range) { return digit(s)? }
+        func number(n: i32) -> i32 ! (Parse | Errno) { return raw(n)? }
+        func only(n: i32) -> i32 ! Errno { return raw(n)? }
+        func nothing(n: i32) -> void ! Range { if n > 5 { fail Range.TooBig } }
+        func given(r: u8 ! Parse) -> u8 { return r ?? 9 }
+        func main() -> i32 uses /io/stdout:wo {
+            let local: u8 ! (Parse | Range) = digit(b"7")
+            let kept = Kept.{last: digit(b"")}
+            println("{} {} {} {}", one(b"4") ?? 0, group(b"5") ?? 0, number(6) ?? 0, only(8) ?? 0)
+            println("{} {} {}", nothing(5).err == 0, nothing(6).err == 0, raw(-1).err)
+            println("{} {} {}", local ?? 0, kept.last ?? 3, given(digit(b"x")))
+            return 0
+        }
+        """)
+    if !works("signatures", source, 0, "one\n4 5 6 8\ntrue false 22\n7 3 9\n") { return false }
+    println("PASS typed results as a return type, a value type, a field and a parameter")
+    if !wrong("unknown type", sample("func f() -> i32 ! Missing { return 1 }\nfunc main() -> i32 { return f() ?? 0 }\n"), "KD2005") ||
+       !unbuilt("struct member", sample("struct S { n: i32 }\nfunc f() -> i32 ! S { return 1 }\nfunc main() -> i32 { return f() ?? 0 }\n"), "a struct in an error set") { return false }
+    println("PASS an error set refuses an unknown type and a struct")
+    return true
+}
+
+func failures() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = sample("""
+        func again(e: Parse) -> i32 ! (Range | Parse) { fail e }
+        func number(n: i32) -> i32 ! (Parse | Errno) { fail n }
+        func main() -> i32 uses /io/stdout:wo {
+            let all: [2]Parse = [Parse.Empty, Parse.NotDigit]
+            for e in all {
+                println(match again(e) { Result.Ok(_) => "ok", Parse.Empty => "empty", Parse.NotDigit => "not a digit", Range.TooBig => "too big", })
+            }
+            println(match number(7) { .Errno(code) => code, _ => 0, })
+            return 0
+        }
+        """)
+    if !works("fail", source, 0, "empty\nnot a digit\n7\n") { return false }
+    println("PASS fail with a variant, a variable and a number")
+    if !wrong("fail outside the set", sample("func f() -> i32 ! Parse { fail Range.TooBig }\nfunc main() -> i32 { return f() ?? 0 }\n"), "KD3210") ||
+       !wrong("fail with a number", sample("func f() -> i32 ! Parse { fail 22 }\nfunc main() -> i32 { return f() ?? 0 }\n"), "KD3210") { return false }
+    println("PASS fail refuses an error outside the set")
+    return true
+}
+
+func propagation() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = sample("""
+        func small(s: []u8) -> i64 ! (Range | Parse) {
+            let d = digit(s)?
+            if d > 5 { fail Range.TooBig }
+            return d as i64
+        }
+        func most(s: []u8, n: i32) -> i64 ! (Parse | Errno | Range) {
+            let a = small(s)?
+            return a + raw(n)? as i64
+        }
+        func whole(s: []u8) -> u8 ! (Parse | Range) { return digit(s) }
+        func show(s: []u8, n: i32) uses /io/stdout:wo {
+            println(match most(s, n) {
+                Result.Ok(v) => v,
+                Parse.Empty => -1,
+                Parse.NotDigit => -2,
+                Range.TooBig => -3,
+                .Errno(code) => code as i64 * -10,
+            })
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            show(b"3", 4)
+            show(b"", 4)
+            show(b"x", 4)
+            show(b"9", 4)
+            show(b"3", -4)
+            println("{} {}", whole(b"8") ?? 0, whole(b"").err == digit(b"").err)
+            return 0
+        }
+        """)
+    if !works("propagation", source, 0, "7\n-1\n-2\n-3\n-220\n8 true\n") { return false }
+    println("PASS ? and return widen an error set and keep the error")
+    let tail = "func main() -> i32 { let _ = f(); return 0 }\n"
+    if !wrong("? to a narrower set", sample(cat("func f() -> u8 ! Range { return digit(b\"\")? }\n", tail)), "KD3202") ||
+       !wrong("return to a narrower set", sample(cat("func f() -> u8 ! Range { return digit(b\"\") }\n", tail)), "KD3202") ||
+       !wrong("typed to untyped", sample(cat("func f() -> !u8 { return digit(b\"\")? }\n", tail)), "KD3202") ||
+       !wrong("untyped to typed", sample(cat("func f() -> i32 ! Parse { return raw(1)? }\n", tail)), "KD3202") { return false }
+    println("PASS ? and return refuse an error outside the set (KD3202)")
+    // A declared set can be wider than the set of the initializer.
+    let wide = "func main() -> i32 { let r: u8 ! (Parse | Range) = digit(b\"5\")\nreturn match r { Result.Ok(v) => v as i32, Parse.Empty | Parse.NotDigit => 8, "
+    if !works("wider local", sample(cat(wide, "Range.TooBig => 9, } }\n")), 5, "") ||
+       !wrong("missing case of a wider local", sample(cat(wide, "} }\n")), "KD3201") ||
+       !wrong("narrower local", sample("func main() -> i32 { let r: u8 ! Range = digit(b\"5\")\nreturn 0 }\n"), "KD3202") { return false }
+    println("PASS a local keeps its declared error set")
+    return true
+}
+
+func matches() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = sample("""
+        func more(n: i32) -> i32 ! (Parse | Range) {
+            if n == 0 { fail Parse.Empty }
+            if n == 1 { fail Parse.NotDigit }
+            if n == 2 { fail Range.TooBig }
+            return n
+        }
+        func early(n: i32) -> i32 {
+            let v = match more(n) { Result.Ok(v) => v, Range.TooBig => { return -9 } _ => 0, }
+            return v * 2
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0i32..4 {
+                match more(n) {
+                    Result.Ok(v) => { println("value {}", v) }
+                    Parse.Empty | Range.TooBig => println("empty or too big"),
+                    _ => { println("another") }
+                }
+            }
+            var sum: i32 = 0
+            for n in 0i32..9 {
+                let add = match more(n) { Result.Ok(v) => v, Parse.Empty => { continue } Parse.NotDigit => 100, _ => 1000, }
+                sum = sum + add
+                if n == 5 { break }
+            }
+            println("{} {} {} {}", sum, early(1), early(2), early(3))
+            println("{} {}", match raw(5) { Result.Ok(v) => v, .Errno(code) => -code, }, match raw(-5) { Result.Ok(v) => v, .Errno(code) => -code, })
+            return 0
+        }
+        """)
+    if !works("match", source, 0, "empty or too big\nanother\nempty or too big\nvalue 3\n1112 0 -9 6\n5 -22\n") { return false }
+    println("PASS match on a typed and an untyped result, as a statement and as a value")
+    let head = "func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse.Empty => 1, "
+    let bare = "func main() -> i32 { return match raw(1) { "
+    if !wrong("missing variant", sample(cat(head, "} }\n")), "KD3201") ||
+       !wrong("missing value", sample("func main() -> i32 { return match digit(b\"\") { Parse.Empty => 1, Parse.NotDigit => 2, } }\n"), "KD3201") ||
+       !wrong("missing number", sample(cat(bare, "Result.Ok(v) => v, } }\n")), "KD3201") { return false }
+    println("PASS match refuses a missing case (KD3201)")
+    if !wrong("repeated arm", sample(cat(head, "Parse.Empty => 2, _ => 3, } }\n")), "KD3206") ||
+       !wrong("arm after _", sample(cat(head, "_ => 3, Parse.NotDigit => 2, } }\n")), "KD3206") ||
+       !wrong("arm of another enum", sample(cat(head, "Parse.NotDigit => 2, Range.TooBig => 3, } }\n")), "KD3206") ||
+       !wrong("repeated number", sample(cat(bare, ".Errno(a) => a, .Errno(b) => b, _ => 0, } }\n")), "KD3206") { return false }
+    println("PASS match refuses a repeated and an unreachable arm (KD3206)")
+    if !unbuilt("condition on an arm", sample(cat(head, "Parse.NotDigit if true => 2, _ => 3, } }\n")), "a condition on an arm of a result match") ||
+       !unbuilt("arm for every error", sample("func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Result.Err(e) => 1, } }\n"), "an arm for every error") ||
+       !unbuilt("arm for an enum", sample("func main() -> i32 { return match digit(b\"\") { Result.Ok(v) => v as i32, Parse => 1, } }\n"), "an arm for a whole enum") ||
+       !unbuilt("block with a value", sample(cat(head, "Parse.NotDigit => { 2 } } }\n")), "a block arm of a match that gives a value") { return false }
+    println("PASS match names the forms that a package build does not support")
+    return true
+}
+
+func fields() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = sample("""
+        func main() -> i32 uses /io/stdout:wo {
+            let good = digit(b"6")
+            let bad = digit(b"x")
+            println("{} {}", good ?? 99u8, bad ?? 99u8)
+            println("{} {}", good.err, good.val)
+            println("{} {}", bad.err == 0, bad.err == digit(b"y").err)
+            println(bad.err == digit(b"").err)
+            return 0
+        }
+        """)
+    if !works("fields", source, 0, "6 99\n0 6\nfalse true\nfalse\n") { return false }
+    println("PASS ??, .err and .val on a typed result")
+    if !refused("unknown field", sample("func main() -> i32 { let r = digit(b\"\"); return r.code }\n"), "KD2030", "invalid result field: code") { return false }
+    println("PASS a typed result has no other field")
+
+    // The code of an enum error is no error number.
+    let zero = sample("""
+        func wide(n: i32) -> i32 ! (Parse | Errno) {
+            if n == 0 { fail Parse.Empty }
+            if n < 0 { fail 22 }
+            return n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let named = wide(0)
+            let system = wide(-1)
+            println("{} {} {}", named.err != 0, system.err != 0, wide(5).err == 0)
+            println("{} {}", raw(-1).err == 22, named.err == wide(0).err)
+            return 0
+        }
+        """)
+    if !works("zero tests", zero, 0, "true true true\ntrue true\n") { return false }
+    let reason = "the error of a typed result is not a number"
+    let compared: [5]str = ["r.err == 22", "r.err != 113", "r.err >= 1", "r.err == -1", "digit(b\"\").err < 0x10"]
+    for c in compared {
+        let source = sample(cat("func main() -> i32 { let r = digit(b\"\")\nif ", cat(c, " { return 1 }\nreturn 0 }\n")))
+        if !refused(c, source, "KD3211", reason) { return false }
+    }
+    let wide = sample("func wide() -> i32 ! (Parse | Errno) { fail 22 }\nfunc main() -> i32 { if wide().err == 22 { return 1 }\nreturn 0 }\n")
+    if !refused("a set with Errno", wide, "KD3211", reason) { return false }
+    println("PASS .err of a typed result is compared with 0 or with another .err, not with a number (KD3211)")
+    let again = sample("func again() -> u8 ! (Parse | Errno) { let r = digit(b\"\")\nif r.err != 0 { fail r.err }\nreturn 1 }\nfunc main() -> i32 { return again().err }\n")
+    let plain = sample("func plain() -> !u8 { let r = digit(b\"\")\nif r.err != 0 { fail r.err }\nreturn 1 }\nfunc main() -> i32 { return plain().err }\n")
+    if !refused("fail r.err", again, "KD3210", "fail with the .err of a typed result") || !refused("fail r.err, untyped", plain, "KD3210", "fail with the .err of a typed result") { return false }
+    // Without Errno in the set, the checker finds it first, with its own text.
+    let narrow = sample("func again() -> u8 ! Parse { let r = digit(b\"\")\nif r.err != 0 { fail r.err }\nreturn 1 }\nfunc main() -> i32 { return again().err }\n")
+    if !wrong("fail r.err, no Errno", narrow, "KD3210") { return false }
+    println("PASS fail refuses the .err of a typed result (KD3210)")
+    return true
+}
+
+func endings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let order = """
+        pkg order
+        enum E { Stop, Late }
+        var trace: i32 = 0
+        func mark(n: i32) { trace = trace * 10 + n }
+        func leaf(mode: i32) -> i32 ! E {
+            if mode == 4 { return 9 }
+            fail E.Late
+        }
+        func work(mode: i32) -> i32 ! E {
+            defer mark(1)
+            errdefer { mark(2) }
+            defer mark(3)
+            if mode == 0 { return 9 }
+            if mode == 1 { fail E.Stop }
+            if mode == 2 { return leaf(mode)? }
+            if mode < 6 { return leaf(mode) }
+            {
+                errdefer mark(4)
+                defer mark(5)
+                if mode == 7 { fail E.Stop }
+            }
+            fail E.Stop
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for mode in 0i32..8 {
+                trace = 0
+                let r = work(mode)
+                println("{} {}", trace, match r { Result.Ok(v) => v, E.Stop => -1, E.Late => -2, })
+            }
+            return 0
+        }
+        """
+    if !works("errdefer", order, 0, "31 9\n321 -1\n321 -2\n321 -2\n31 9\n321 -2\n5321 -1\n54321 -1\n") { return false }
+    println("PASS errdefer runs only when a typed result fails")
+    let ends = """
+        pkg ends
+        enum Beta { B }
+        enum Alpha { A0, A1 }
+        enum Zeta { Z { pad: [90]u8 } }
+        func pick(n: usize) -> i32 ! (Zeta | Beta | Errno | Alpha) {
+            if n == 2 { fail Alpha.A1 }
+            if n == 3 { fail Beta.B }
+            if n == 4 { fail 5 }
+            if n == 5 { var pad: [90]u8; fail Zeta.Z.{pad: pad} }
+            return 40
+        }
+        func main() -> i32 ! (Zeta | Beta | Errno | Alpha) uses /io/stdout:wo {
+            errdefer println("failed")
+            return pick(os.argc())? + 2
+        }
+        """
+    // The set in order is Alpha, Beta, Errno, Zeta.
+    if !compiled("main", ends) { return false }
+    let extra: [4]str = ["a", "b", "c", "d"]
+    if !expect("main without an error", extra[0..0], 42, "") { return false }
+    for n in 1usize..5 {
+        if !expect("main with an error", extra[0..n], n as i32, "failed\n") { return false }
+    }
+    if !works("main without a value", "pkg quiet\nenum E { Bad }\nfunc main() -> void ! E { if os.argc() == 9 { fail E.Bad } }\n", 0, "") ||
+       !works("main that fails", "pkg loud\nenum E { Bad }\nfunc main() -> void ! E { if os.argc() == 1 { fail E.Bad } }\n", 1, "") { return false }
+    println("PASS main ends with its value or with the position of the error type")
+    if !wrong("errdefer without a result", "pkg plain\nfunc main() -> i32 { errdefer println(\"x\"); return 1 }\n", "KD3205") { return false }
+    println("PASS errdefer needs a fallible function (KD3205)")
+    return true
+}
+
+// A number from the system must not read as an enum variant.
+func numbers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg numbers
+        enum A { X, Y }
+        func raw(n: i32) -> !i32 { if n != 0 { fail n } return 1 }
+        func mixed(n: i32) -> i32 ! (A | Errno) { return raw(n)? }
+        func stored(n: i32) -> i32 ! (A | Errno) { let r = raw(n); return r }
+        func direct(n: i32) -> i32 ! (A | Errno) { fail n }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {}", mixed(0) ?? 9, mixed(-1).err, stored(-7).err, direct(1073741823).err)
+            println("{}", match mixed(1610612736) { .Errno(c) => c, _ => 0, })
+            if os.argc() == 2 { let _a = mixed(1073741824) }
+            if os.argc() == 3 { let _b = stored(1610612735) }
+            if os.argc() == 4 { let _c = direct(1073807360) }
+            return 0
+        }
+        """
+    if !compiled("numbers", source) { return false }
+    let good = "1 -1 -7 1073741823\n1610612736\n"
+    let extra: [3]str = ["a", "b", "c"]
+    if !expect("numbers", extra[0..0], 0, good) { return false }
+    let lines: [3]str = ["4", "5", "6"]
+    for n in 1usize..4 {
+        if run(path("program"), extra[0..n]) != 70 || !contains(text(), cat(lines[n - 1], ": error number is in the range of typed errors")) {
+            eprintln("FAIL number {}: [{}]", n, text())
+            return false
+        }
+    }
+    println("PASS a number in the range of typed errors stops the program (status 70)")
+    return true
+}
+
+func data() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg carried
+        struct Place { line: u32, column: u32 }
+        enum Bad {
+            Byte { offset: u32, byte: u8 }
+            Pair(u8, u64)
+            Name { name: str, at: Place }
+            End
+        }
+        func find(n: i32) -> i32 ! Bad {
+            if n == 0 { fail Bad.Byte.{offset: 7, byte: 33} }
+            if n == 1 { fail Bad.Pair(2, 90000000000) }
+            if n == 2 { fail Bad.Name.{at: Place.{line: 3, column: 4}, name: "width"} }
+            if n == 3 { fail Bad.End }
+            return n
+        }
+        func wider(n: i32) -> i32 ! (Bad | Errno) { return find(n)? }
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0i32..5 {
+                match wider(n) {
+                    Result.Ok(v) => println("ok {}", v),
+                    Bad.Byte { byte, offset } => println("{} at {}", byte, offset),
+                    Bad.Pair(a, b) => println("{} {}", a, b),
+                    Bad.Name { name, at } => println("{} {}:{}", name, at.line, at.column),
+                    Bad.End => println("end"),
+                    .Errno(code) => println("number {}", code),
+                }
+            }
+            return 0
+        }
+        """
+    if !works("data", source, 0, "33 at 7\n2 90000000000\nwidth 3:4\nend\nok 4\n") { return false }
+    println("PASS error variants that carry data")
+    let head = "pkg carried\nenum Bad { Byte { offset: u32, byte: u8 }, End }\n"
+    if !wrong("missing field", cat(head, "func f() -> i32 ! Bad { fail Bad.Byte.{offset: 7} }\nfunc main() -> i32 { return f() ?? 0 }\n"), "KD3210") ||
+       !unbuilt("value with data", cat(head, "func f() -> i32 ! Bad { let e = Bad.Byte.{offset: 7, byte: 1}; fail e }\nfunc main() -> i32 { return f() ?? 0 }\n"), "an enum value with data, except after fail") ||
+       !unbuilt("trace", cat(head, "func f() -> i32 ! Bad { fail Bad.End }\n@trace(t)\nfunc g(t: &mut ErrorTrace) -> i32 ! Bad { return f().context(\"x\")? }\nfunc main() -> i32 { var log: ErrorTrace; return g(&mut log) ?? 0 }\n"), "ErrorTrace and .context()") { return false }
+    println("PASS incomplete data, a stored variant with data and .context() stop the build")
+    return true
+}
+
+// An error must leave a function like a return: deferred bodies run and the
+// caller finds its register locals unchanged. An independent model of this
+// program gave the expected lines.
+func registers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg saved
+        enum E { Low, High { at: i64, why: i64 } }
+        enum F { Odd }
+        var log: i64 = 0
+
+        func inner(n: i64, limit: i64) -> i64 ! E {
+            var a = n
+            var b = n + 1
+            var c = n + 2
+            var d = n + 3
+            defer { log = log + 1 }
+            errdefer { log = log + 100 }
+            for i in 0i64..limit {
+                a = a * 3 + i
+                b = b + a
+                c = c ^ b
+                d = d + c
+                if d > 50000 { fail E.High.{at: i, why: a} }
+                if d < 0 { fail E.Low }
+            }
+            return a + b + c + d
+        }
+        func direct(n: i64) -> i64 ! (F | Errno | E) {
+            var x = n * 5
+            var y = n * 7
+            var z = n * 11
+            defer { log = log + 10000 }
+            for i in 0i64..n {
+                x = x + i
+                y = y ^ x
+                z = z + y
+            }
+            if n == 9 { fail F.Odd }
+            if n == 8 { fail 77 }
+            if n == 7 { return inner(n, 9) }
+            return inner(n - 3, n)? + x + y + z
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var p: i64 = 3
+            var q: i64 = 5
+            var r: i64 = 7
+            var s: i64 = 11
+            for i in 0i64..12 {
+                p = p + i
+                q = q ^ p
+                let got = match direct(i) {
+                    Result.Ok(v) => v + p,
+                    E.Low => p * 2,
+                    E.High { at, why } => at * 1000 + why + q,
+                    F.Odd => r - s,
+                    .Errno(code) => code as i64 + s,
+                }
+                r = r + got
+                s = s * 3 + q
+                if direct(i).err != 0 { r = r + 1 }
+                println("{} {} {} {} {} {}", i, got, p, q, r, s)
+            }
+            println("{}", log)
+            return 0
+        }
+        """
+    if !works("register locals", source, 0, "0 -3 3 6 4 39\n1 8 4 2 13 119\n2 12 6 4 26 361\n3 175 9 13 201 1096\n4 824 13 0 1025 3288\n5 3314 18 18 4339 9882\n6 12657 24 10 16996 29656\n7 54584 31 21 71581 88989\n8 89066 39 50 160648 267017\n9 -106369 48 2 54280 801053\n10 54619 58 56 108900 2403215\n11 61249 69 125 170150 7209770\n241020\n") { return false }
+    println("PASS a typed error runs deferred bodies and restores the locals of the caller")
+    // The left operand waits in a scratch register while the arms, or the
+    // deferred body that ? runs, use the same registers.
+    let arms = """
+        pkg scratch
+        enum E { A, B }
+        var g: i64 = 0
+        func part(n: i64) -> i64 ! E {
+            if n < 0 { fail E.A }
+            if n > 100 { fail E.B }
+            return n
+        }
+        func pick(x: i64, y: i64) -> i64 { return x * 1000 + y }
+        func f(a: i64, b: i64, c: i64, d: i64, n: i64) -> i64 {
+            let r = part(n)
+            var t: [4]i64
+            t[((a * b) & 3) as usize] = match r {
+                Result.Ok(v) => (a * b + 1) - ((c * d + 3) - (a * c + v)),
+                E.B => (b * b + 1) - ((c * d + 3) * (a * c + 1)),
+                E.A => {
+                    g = 5
+                    return g
+                }
+            }
+            let q = pick(t[((a * b) & 3) as usize], match r { Result.Ok(v) => (a + v) * (b + v) - (c + v) * (d + v), E.B => a - (b * (c - (d * (a + 1)))), _ => 1, })
+            return q
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {}", f(3, 5, 7, 11, 13), f(3, 5, 7, 11, -1), f(3, 5, 7, 11, 101))
+            println("{} {}", ((3 * 5 + 1) - ((7 * 11 + 3) - (3 * 7 + 13))) * 1000 + (16 * 18 - 20 * 24), ((25 + 1) - ((77 + 3) * (21 + 1))) * 1000 + (3 - (5 * (7 - 44))))
+            return 0
+        }
+        """
+    if !works("arms and scratch registers", arms, 0, "-30192 5 -1733812\n-30192 -1733812\n") { return false }
+    let field = """
+        pkg fielded
+        enum E { A, B }
+        struct R { r: i64 ! E }
+        var g: i64 = 0
+        func part(n: i64) -> i64 ! E { if n < 0 { fail E.A }
+         return n }
+        func f(a: i64, b: i64, c: i64, d: i64) -> i64 ! E {
+            var list: [4]R
+            list[2] = R.{r: part(13)}
+            defer { g = g + 1 }
+            return (a * b + 1) - list[((a * b + c) - (a * c - d + 10)) as usize].r?
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {}", f(3, 5, 7, 11) ?? -1, (3 * 5 + 1) - 13)
+            return 0
+        }
+        """
+    if !works("? and scratch registers", field, 0, "3 3\n") { return false }
+    println("PASS an operand survives match arms and the deferred bodies of ?")
+    return true
+}
+
+// The number of a variant is not an error code: the first one is 0, success.
+func untyped() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let want = "error is not declared: to fail with this enum, name it in the result type, as in T ! Parse"
+    if !refused("variant in an untyped function", sample("func f() -> !i32 { fail Parse.Empty }\nfunc main() -> i32 { return f() ?? 7 }\n"), "KD3210", want) ||
+       !refused("variable in an untyped function", sample("func f(e: Parse) -> !i32 { fail e }\nfunc main() -> i32 { return f(Parse.NotDigit) ?? 7 }\n"), "KD3210", want) ||
+       !refused("variant without a value", sample("func f() -> !void { fail Parse.Empty }\nfunc main() -> i32 { return f().err }\n"), "KD3210", want) ||
+       !refused("text in an untyped function", sample("func f() -> !i32 { fail \"no\" }\nfunc main() -> i32 { return f() ?? 7 }\n"), "KD3210", "fail needs an error enum or an integer") ||
+       !works("number of a variant", sample("func f(e: Parse) -> !i32 { fail e as i32 + 40 }\nfunc main() -> i32 { return f(Parse.NotDigit).err }\n"), 41, "") { return false }
+    println("PASS fail with an enum in an untyped function stops the build")
+    return true
+}
+
+// The program of TestRichErrorSetParity in parity/errorset_test.go.
+func parity() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg errparity
+
+        enum ParseError {
+            InvalidByte { offset: u32, byte: u8 }
+            MissingParameter { index: u32 }
+            UnterminatedQuote
+        }
+
+        enum IoErr {
+            Timeout
+            Reset
+        }
+
+        func legacy_errno(x: i64) -> !i64 {
+            if x < 0 {
+                fail 22;
+            }
+            return x;
+        }
+
+        @budget(stack = 32KiB, alloc = 0)
+        func parse_byte(x: i64) -> i64 ! ParseError {
+            guard x >= 0 else {
+                fail ParseError.InvalidByte.{offset: 7u32, byte: 0x21u8};
+            }
+            guard x != 99 else {
+                fail ParseError.MissingParameter.{index: 3u32};
+            }
+            guard x != 77 else {
+                fail ParseError.UnterminatedQuote;
+            }
+            return x + 10;
+        }
+
+        @budget(stack = 32KiB, alloc = 0)
+        func widen_rev(x: i64) -> i64 ! (IoErr | Errno | ParseError) {
+            if x == 55 {
+                fail IoErr.Timeout;
+            }
+            if x == -5 {
+                return legacy_errno(-1)?;
+            }
+            let v = parse_byte(x)?;
+            return v * 2;
+        }
+
+        @budget(stack = 32KiB, alloc = 0)
+        func ProbeRichError(x: i64) -> i64 {
+            let r = widen_rev(x);
+            return match r {
+                Result.Ok(v) => v,
+                ParseError.InvalidByte { offset, byte } => (offset as i64) * 1000 + (byte as i64),
+                ParseError.MissingParameter { index } => 400 + (index as i64),
+                ParseError.UnterminatedQuote => 500,
+                IoErr.Timeout => 601,
+                IoErr.Reset => 602,
+                .Errno(code) => 900 + (code as i64),
+            };
+        }
+
+        func check_errdefer_direct(out: &mut i64) -> i64 ! ParseError {
+            errdefer { *out = *out + 1; }
+            fail ParseError.UnterminatedQuote;
+        }
+
+        func check_errdefer_prop(out: &mut i64) -> i64 ! (ParseError | IoErr) {
+            errdefer { *out = *out + 10; }
+            let v = check_errdefer_direct(out)?;
+            return v;
+        }
+
+        func ProbeErrdeferCount() -> i64 {
+            var count: i64 = 0;
+            let r = check_errdefer_prop(&mut count);
+            let _ = match r {
+                Result.Ok(v) => v,
+                _ => 0,
+            };
+            return count;
+        }
+
+        func main() uses /io/stdout:wo {
+            println("{} {} {} {} {} {} {}", ProbeRichError(5), ProbeRichError(-1), ProbeRichError(99), ProbeRichError(77), ProbeRichError(55), ProbeRichError(-5), ProbeErrdeferCount())
+        }
+        """
+    if !works("parity", source, 0, "30 7033 403 500 601 922 11\n") { return false }
+    println("PASS the rich error program of the Go parity test")
+    return true
+}
+
+func folderFor(name: str) -> bool uses /proc:exec {
+    let args: [3]str = ["-p", "--", path(name)]
+    return run("/bin/mkdir", args) == 0
+}
+
+func project() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !folderFor("app/parse") || !folderFor("app/other") || !folderFor("app/cmd") { return false }
+    let parse = """
+        pkg parse
+
+        enum ParseErr { Empty, NotDigit }
+        enum RangeErr { TooBig { digit: u8 } }
+
+        func Digit(s: []u8) -> u8 ! ParseErr {
+            if s.len == 0 { fail ParseErr.Empty }
+            if s[0] < 48 || s[0] > 57 { fail ParseErr.NotDigit }
+            return s[0] - 48
+        }
+
+        func Small(s: []u8) -> u8 ! (ParseErr | RangeErr) {
+            let d = Digit(s)?
+            if d > 5 { fail RangeErr.TooBig.{digit: d} }
+            return d
+        }
+
+        func Raw(n: i32) -> !i32 { if n < 0 { fail 22 } return n }
+        """
+    // The same enum name in two packages gives two error types.
+    let other = """
+        pkg other
+
+        import "example.com/app/parse"
+
+        enum ParseErr { Empty }
+
+        func Both(s: []u8) -> u8 ! (ParseErr | parse.ParseErr) {
+            if s.len == 2 { fail ParseErr.Empty }
+            return parse.Digit(s)?
+        }
+        """
+    if !save(path("app/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\nedition = \"2026\"\n") ||
+       !save(path("app/parse/parse.kd"), parse) || !save(path("app/other/other.kd"), other) { return false }
+    let first = """
+        pkg main
+
+        import "example.com/app/parse"
+
+        func show(s: []u8) uses /io/stdout:wo {
+            let r = parse.Small(s)
+            let code: i64 = match r {
+                Result.Ok(v) => v as i64,
+                parse.ParseErr.Empty => -1,
+                parse.ParseErr.NotDigit => -2,
+                parse.RangeErr.TooBig => -3,
+            }
+            println(code)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            show(b"3")
+            show(b"")
+            show(b"x")
+            show(b"9")
+            return 0
+        }
+        """
+    let empty: [0]str = []
+    let src = path("app/cmd")
+    let file = path("app/cmd/main.kd")
+    if !save(file, first) || check(src) != 0 || build(src) != 0 {
+        eprintln("FAIL project\n{}", text())
+        return false
+    }
+    if !expect("project", empty[..], 0, "3\n-1\n-2\n-3\n") { return false }
+    let second = """
+        pkg main
+
+        import "example.com/app/parse"
+        import "example.com/app/other"
+
+        enum Local { Odd }
+
+        func work(s: []u8) -> u8 ! (Local | parse.ParseErr | other.ParseErr | parse.RangeErr) {
+            if s.len == 3 { fail Local.Odd }
+            if s.len == 4 { fail parse.ParseErr.NotDigit }
+            if s.len == 5 { fail parse.RangeErr.TooBig.{digit: 77} }
+            return other.Both(s)? + parse.Small(s)?
+        }
+        func show(s: []u8) uses /io/stdout:wo {
+            match work(s) {
+                Result.Ok(v) => println("ok {}", v),
+                Local.Odd => println("odd"),
+                parse.ParseErr.Empty => println("parse empty"),
+                parse.ParseErr.NotDigit => println("parse not a digit"),
+                other.ParseErr.Empty => println("other empty"),
+                parse.RangeErr.TooBig { digit } => println("too big {}", digit),
+            }
+        }
+        func main() -> i32 ! (parse.ParseErr | parse.RangeErr) uses /io/stdout:wo {
+            show(b"4")
+            show(b"")
+            show(b"x")
+            show(b"12")
+            show(b"9")
+            show(b"123")
+            show(b"1234")
+            show(b"12345")
+            return parse.Small(b"8")? as i32
+        }
+        """
+    if !save(file, second) || check(src) != 0 || build(src) != 0 {
+        eprintln("FAIL project with three packages\n{}", text())
+        return false
+    }
+    if !expect("project with three packages", empty[..], 2, "ok 8\nparse empty\nparse not a digit\nother empty\ntoo big 9\nodd\nparse not a digit\ntoo big 77\n") { return false }
+    println("PASS typed errors across packages")
+    // The checker reads one package at a time. The package compiler, which
+    // check runs too, finds these.
+    let head = "pkg main\nimport \"example.com/app/parse\"\n"
+    let programs: [8]str = [
+        "func f() -> u8 ! parse.RangeErr { return parse.Digit(b\"\")? }\nfunc main() -> i32 { let _ = f(); return 0 }\n",
+        "func f() -> u8 ! parse.ParseErr { return parse.Small(b\"\") }\nfunc main() -> i32 { let _ = f(); return 0 }\n",
+        "func f() -> !u8 { return parse.Digit(b\"\")? }\nfunc main() -> i32 { let _ = f(); return 0 }\n",
+        "func f() -> i32 ! parse.ParseErr { return parse.Raw(1)? }\nfunc main() -> i32 { let _ = f(); return 0 }\n",
+        "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, } }\n",
+        "func main() -> i32 { return match parse.Digit(b\"\") { Result.Ok(v) => v as i32, parse.ParseErr.Empty => 1, parse.ParseErr.Empty => 2, _ => 3, } }\n",
+        "func f() -> i32 ! parse.ParseErr { fail parse.RangeErr.TooBig.{digit: 1} }\nfunc main() -> i32 { let _ = f(); return 0 }\n",
+        "func f() -> i32 ! parse.RangeErr { fail parse.RangeErr.TooBig }\nfunc main() -> i32 { let _ = f(); return 0 }\n",
+    ]
+    let wants: [8]str = [
+        "error type is not part of the function's error set: parse.ParseErr",
+        "error type is not part of the function's error set: parse.RangeErr",
+        "error type is not part of the function's error set: parse.ParseErr",
+        "error type is not part of the function's error set: Errno",
+        "match does not cover every error case: parse.ParseErr.NotDigit",
+        "duplicate or unreachable error pattern",
+        "error is not declared or its payload is wrong",
+        "error is not declared or its payload is wrong",
+    ]
+    let codes: [8]str = ["KD3202", "KD3202", "KD3202", "KD3202", "KD3201", "KD3206", "KD3210", "KD3210"]
+    for i in 0..programs.len {
+        if !save(file, cat(head, programs[i])) || !both(wants[i], src, codes[i], wants[i]) { return false }
+    }
+    println("PASS check and build find KD3201, KD3202, KD3206 and KD3210 across packages")
+    return true
+}
+
+// A test block accepts any error with ?.
+func blocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = sample("""
+        func main() -> i32 { return 0 }
+        test "passes" {
+            let d = digit(b"4")?
+            let n = raw(3)?
+            assert(d as i32 + n == 7)
+        }
+        test "fails" { assert(digit(b"")? == 0) }
+        """)
+    let src = path("program.kd")
+    let args: [5]str = ["-i", "PATH=", compiler, "test", src]
+    if !save(src, source) || run("/usr/bin/env", args) != 1 || !contains(text(), "PASS passes\n") ||
+       !contains(text(), "test returned error") || !contains(text(), "FAIL fails\n") {
+        eprintln("FAIL test blocks: [{}]", text())
+        return false
+    }
+    println("PASS a test ends with the typed error that ? finds")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return signatures() && failures() && untyped() && propagation() && matches() && fields() && endings() && numbers() && data() && registers() && parity() && project() && blocks()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_errors path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-errors.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok { eprintln("FAIL typed error suite, last output [{}]", last) }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok { return 1 }
+    return 0
+}

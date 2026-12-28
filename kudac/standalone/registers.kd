@@ -1,0 +1,307 @@
+pkg main
+
+// Register choice for Linux/amd64 and macOS. Each function is emitted three times. The
+// first pass keeps every local in a slot and records, for each scalar local,
+// its scope, its weighted uses and whether anything needs its address. The
+// second pass repeats the same steps with the chosen locals in registers and
+// the third one with an exact frame, see convention.kd.
+struct Candidate {
+    key: usize,      // declaring token
+    ty: usize,
+    from: usize,     // scope as a range of ticks
+    to: usize,
+    weight: usize,
+    parameter: bool,
+    arrives: usize,  // register of the argument, or 0
+    counter: bool,   // a loop index has a 64-bit slot
+    blocked: bool,
+    reg: usize,
+}
+struct Mark {
+    pc: usize,
+    links: usize,
+    sites: usize,
+    bss: usize,
+    references: usize,
+    assets: usize,
+    places: usize,
+    notes: usize,
+    checks: Tally,
+    edges: usize,
+}
+// A tick is one event in the order of emission: a local opens or closes, or
+// a call is made. Token positions do not increase when a body is repeated.
+const Forever: usize = 0x8000000000000000
+var tick: usize
+var candidates: [4096]Candidate
+var candidateCount: usize
+var candidateOf: [8192]usize
+var callAt: [16384]usize
+var callCount: usize
+var argumentUses: usize
+var argumentReg: usize
+var promoted: bool
+var misplaced: bool
+var heat: usize
+var savedRegs: usize
+var savedAt: usize
+var deferring: usize
+var labelPC: usize
+var leavePC: usize
+
+// Choose where a new local lives: a slot offset, or RegTag plus a register.
+func home(key: usize, t: usize) -> usize {
+    if stacked { return slot(types[t].size) }
+    let size = types[t].size
+    lastHome = 0
+    if block(t) || size == 0 || size > 8 { return slot(size) }
+    if candidateCount+1 < candidates.len {
+        candidateCount = candidateCount+1
+        tick = tick+1
+        let c = candidateCount
+        lastHome = c
+        if promoted {
+            if candidates[c].key != key { misplaced = true }
+            else if candidates[c].reg != 0 { return RegTag+candidates[c].reg }
+        } else {
+            candidates[c] = Candidate.{ key: key, ty: t, from: tick, to: Forever, blocked: insideBranch || deferring != 0 }
+        }
+    }
+    return slot(7)
+}
+var lastHome: usize
+func bindHome(name: usize, ty: usize, off: usize, c: usize) {
+    bindLocal(name,ty,off)
+    candidateOf[locals] = c
+}
+func bindParameter(name: usize, t: usize, off: usize) {
+    var c: usize = 0
+    var where = off
+    let size = types[t].size
+    if !stacked && pos != 0 && !block(t) && size > 0 && size <= 8 && candidateCount+1 < candidates.len {
+        candidateCount = candidateCount+1
+        c = candidateCount
+        if promoted { if candidates[c].reg != 0 { where = RegTag+candidates[c].reg } }
+        else { candidates[c] = Candidate.{ key: name, ty: t, to: Forever, parameter: true } }
+    }
+    bindHome(name,t,where,c)
+}
+// The slot of a loop index is wider than its type. A direct store to the
+// name would leave the high bytes, which a register does not reproduce.
+func storedTo(c: usize) {
+    if c != 0 && !promoted && candidates[c].counter && types[candidates[c].ty].size < 8 { candidates[c].blocked = true }
+}
+// Close the scopes of all locals above keep.
+func forget(keep: usize) {
+    if !stacked && !promoted {
+        tick = tick+1
+        for i in keep+1..locals+1 {
+            let c = candidateOf[i]
+            if c != 0 { candidates[c].to = tick }
+        }
+    }
+    locals = keep
+}
+func placeOf(off: usize, t: usize, c: usize) -> Operand {
+    if off >= RegTag { return Operand.{ kind: Held, base: off-RegTag, scale: t } }
+    var p = inFrame(off)
+    p.owner = c
+    return p
+}
+func weigh(c: usize, uses: usize) {
+    if promoted || c == 0 { return }
+    candidates[c].weight = candidates[c].weight+uses*heat
+    if insideBranch || deferring != 0 { candidates[c].blocked = true }
+}
+func expose(c: usize) { if c != 0 && !promoted { candidates[c].blocked = true } }
+func passed(disp: usize) -> Operand {
+    if !promoted { argumentUses = argumentUses+heat }
+    if argumentReg != 0 && !insideBranch { return inMemory(argumentReg,disp) }
+    return Operand.{ kind: Passed, disp: disp }
+}
+func localPlace(id: usize) {
+    let off = temporary[id].offset
+    let c = candidateOf[id]
+    drop()
+    if off >= FixedTag {
+        pend = constant(fixedNumber[off-FixedTag])
+        place = false
+        return
+    }
+    if promoted && c != 0 && candidates[c].weight == 0 { misplaced = true }
+    if off >= RegTag { pend = placeOf(off,temporary[id].ty,c) }
+    else if off >= 0x40000000 {
+        if c == 0 { pend = passed(off-0x40000000) }
+        else {
+            // A parameter costs two loads without a register.
+            pend = Operand.{ kind: Passed, disp: off-0x40000000, owner: c }
+            if argumentReg != 0 && !insideBranch { pend.kind = Memory; pend.base = argumentReg+1 }
+            weigh(c,1)
+        }
+    } else { pend = placeOf(off,temporary[id].ty,c) }
+    weigh(c,1)
+    place = true
+}
+
+func markState() -> Mark {
+    return Mark.{ pc: pc, links: links, sites: siteCount, bss: bss, references: references, assets: assetsLink, places: places, notes: notes, checks: checkTally, edges: edgeCount }
+}
+func rewindState(m: Mark) {
+    pc = m.pc
+    sumEnd = 0
+    links = m.links
+    siteCount = m.sites
+    bss = m.bss
+    references = m.references
+    assetsLink = m.assets
+    places = m.places
+    notes = m.notes
+    checkTally = m.checks
+    edgeCount = m.edges
+    checked = 0
+    candidateCount = 0
+    callCount = 0
+    exitCount = 0
+    labelPC = 0
+    leavePC = 0
+    pend.kind = Settled
+}
+func callInside(from: usize, to: usize) -> bool {
+    for i in 0..callCount { if callAt[i] > from && callAt[i] <= to { return true } }
+    return false
+}
+func available(reg: usize, from: usize, to: usize) -> bool {
+    for c in 1..candidateCount+1 {
+        if candidates[c].reg == reg && candidates[c].from < to && from < candidates[c].to { return false }
+    }
+    return true
+}
+// r8-r10 serve locals with no call in scope. rbx and r12-r15 are saved by
+// their users. r15 holds the worker in a program with parallel code.
+// A parameter that arrives in r8-r10 can stay there. It cannot use another
+// one of them, because a second parameter may arrive in it. On macOS x8 to
+// x13 and x19 to x28 have these roles.
+func selectRegister(from: usize, to: usize, gain: usize, arrives: usize) -> usize {
+    if callCount <= callAt.len && !callInside(from,to) {
+        var end = LastArg
+        if arm64 { end = 14 }
+        for r in FirstArg..end { if (arrives == 0 || arrives == r) && available(r,from,to) { return r } }
+    }
+    if arm64 {
+        for r in 19..29 { if ((savedRegs>>r) & 1) != 0 && available(r,from,to) { return r } }
+        if gain <= 2*entryHeat { return 0 }
+        for r in 19..29 { if ((savedRegs>>r) & 1) == 0 { savedRegs = savedRegs | (1<<r); return r } }
+        return 0
+    }
+    let order: [5]usize = [3,12,13,14,15]
+    for r in order {
+        if r == 15 && parallel { continue }
+        if ((savedRegs>>r) & 1) != 0 && available(r,from,to) { return r }
+    }
+    // A new register costs a store at entry and a load at each exit.
+    if gain <= 2*entryHeat { return 0 }
+    for r in order {
+        if r == 15 && parallel { continue }
+        if ((savedRegs>>r) & 1) == 0 { savedRegs = savedRegs | (1<<r); return r }
+    }
+    return 0
+}
+var entryHeat: usize
+func chooseRegisters() -> bool {
+    savedRegs = 0
+    argumentReg = 0
+    scratchFree = scratchSet()
+    var any = false
+    if candidateCount+1 >= candidates.len || callCount > callAt.len { pinCount = 0; return false }
+    // The pointer to the argument block competes as one more local.
+    var pointer = argumentUses
+    for c in 1..candidateCount+1 { if candidates[c].parameter && candidates[c].blocked { pointer = pointer+candidates[c].weight } }
+    while true {
+        var best: usize = 0
+        var gain: usize = 0
+        for c in 1..candidateCount+1 {
+            if candidates[c].blocked || candidates[c].reg != 0 { continue }
+            if candidates[c].weight > gain { best = c; gain = candidates[c].weight }
+        }
+        if pointer > gain {
+            argumentReg = selectRegister(0,Forever,pointer,0)
+            if argumentReg != 0 {
+                // Reserve the register for the whole function.
+                candidateCount = candidateCount+1
+                candidates[candidateCount] = Candidate.{ to: Forever, blocked: true, reg: argumentReg }
+                scratchFree = scratchFree & ~(1<<argumentReg)
+                any = true
+            }
+            pointer = 0
+            continue
+        }
+        if best == 0 { break }
+        let r = selectRegister(candidates[best].from,candidates[best].to,gain,candidates[best].arrives)
+        if r == 0 { candidates[best].blocked = true; continue }
+        candidates[best].reg = r
+        scratchFree = scratchFree & ~(1<<r)
+        any = true
+    }
+    if arm64 { choosePins() }
+    return any
+}
+func resetPlan() {
+    candidateCount = 0
+    callCount = 0
+    argumentUses = 0
+    argumentReg = 0
+    savedRegs = 0
+    promoted = false
+    misplaced = false
+    pinCount = 0
+    shape = Shape.{}
+    stashPlan = 0
+    scratchFree = scratchSet()
+}
+func eachSaved(restore: bool) {
+    if arm64 { armSaved(restore); return }
+    var off = savedAt
+    for r in 3..16 {
+        if ((savedRegs>>r) & 1) == 0 { continue }
+        off = off+8
+        if restore { memory(0x8b,r,true,inFrame(off)) }
+        else { memory(0x89,r,true,inFrame(off)) }
+    }
+}
+func function(f: usize) {
+    stubFn = f
+    if stacked { emitFunction(f); noteFunction(f); faults(); facts[f].code = facts[f].code+stubBytes; return }
+    let from = markState()
+    resetPlan()
+    farJumps = false
+    tooFar = false
+    emitFunction(f)
+    if decls[funcs[f].decl].body != 0 {
+        // The later passes and the stubs behind the code are not much larger.
+        farJumps = arm64 && (tooFar || pc-from.pc+checked*64 > ShortJump)
+        tooFar = false
+        chooseRegisters()
+        promoted = true
+        stashPlan = 1
+        rewindState(from)
+        emitFunction(f)
+        // A replay stop walks the frames through rbp. See emitFunctions.
+        if !misplaced && !parentFrame && !tapeFrames {
+            shape = exactShape()
+            stashPlan = 2
+            rewindState(from)
+            emitFunction(f)
+        }
+        if misplaced {
+            resetPlan()
+            rewindState(from)
+            emitFunction(f)
+        }
+    }
+    noteFunction(f)
+    faults()
+    if tooFar { problem("ARM64 jump out of range") }
+    facts[f].code = facts[f].code+stubBytes
+}
+// The end of the function is unreachable after a return.
+func reached() -> bool { return stacked || pc != leavePC || labelPC == pc }

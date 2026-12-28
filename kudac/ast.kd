@@ -28,8 +28,14 @@ const AST_FLAG_FSM: u32 = 64
 const AST_FLAG_SPECIALIZE: u32 = 128
 const AST_FLAG_BITS: u32 = 256
 
-const AST_MAX_DECLS: u32 = 4096
-const AST_MAX_ATTRS: u32 = 8192
+// The densest source in this repository would hold 20,200 declarations and
+// 7,400 attributes in a package at the size limit, with 25 percent to spare.
+const AST_MAX_DECLS: u32 = 32768
+const AST_MAX_ATTRS: u32 = 65536
+// Lists are left-recursive in the syntax tree, so a walk needs one level per
+// list item as well as one per nested construct.
+const WALK_MAX: u32 = 131072
+const ATTR_STACK_MAX: u32 = 4096
 const AST_SYM_NONE: u32 = 4294967295u32
 
 struct AstSummary {
@@ -63,24 +69,24 @@ struct AstSummary {
 }
 
 // Flat SoA AST declaration slab (static .bss, zero malloc)
-var ast_kind: [4096]u32
-var ast_flags: [4096]u32
-var ast_start: [4096]u32
-var ast_end: [4096]u32
-var ast_name_start: [4096]u32
-var ast_name_end: [4096]u32
-var ast_attr_start: [4096]u32
-var ast_attr_count: [4096]u32
-var ast_cst_node: [4096]u32
+var ast_kind: [AST_MAX_DECLS]u32
+var ast_flags: [AST_MAX_DECLS]u32
+var ast_start: [AST_MAX_DECLS]u32
+var ast_end: [AST_MAX_DECLS]u32
+var ast_name_start: [AST_MAX_DECLS]u32
+var ast_name_end: [AST_MAX_DECLS]u32
+var ast_attr_start: [AST_MAX_DECLS]u32
+var ast_attr_count: [AST_MAX_DECLS]u32
+var ast_cst_node: [AST_MAX_DECLS]u32
 var g_ast_decl_count: u32 = 0
 
 // Flat SoA attribute slab
-var attr_node: [8192]u32
-var attr_origin: [8192]u32
-var attr_name_start: [8192]u32
-var attr_name_end: [8192]u32
-var attr_start: [8192]u32
-var attr_end: [8192]u32
+var attr_node: [AST_MAX_ATTRS]u32
+var attr_origin: [AST_MAX_ATTRS]u32
+var attr_name_start: [AST_MAX_ATTRS]u32
+var attr_name_end: [AST_MAX_ATTRS]u32
+var attr_start: [AST_MAX_ATTRS]u32
+var attr_end: [AST_MAX_ATTRS]u32
 var g_ast_attr_count: u32 = 0
 
 // Package header metadata
@@ -124,12 +130,15 @@ var g_name_st: u32 = 0
 var g_name_en: u32 = 0
 
 // Iterative traversal stacks for flattening hidden grammar spine nodes
-var g_ast_stk_nd: [2048]u32
-var g_ast_stk_off: [2048]u32
-var g_top_stk_nd: [2048]u32
-var g_top_stk_off: [2048]u32
-var g_attr_stk_nd: [64]u32
-var g_attr_stk_off: [64]u32
+var g_ast_stk_nd: [WALK_MAX]u32
+var g_ast_stk_off: [WALK_MAX]u32
+// Set if a file has more top-level items than the stack can hold. The
+// earliest items are then missing, and ast_build does not report success.
+var ast_top_overflow: bool
+var g_top_stk_nd: [WALK_MAX]u32
+var g_top_stk_off: [WALK_MAX]u32
+var g_attr_stk_nd: [ATTR_STACK_MAX]u32
+var g_attr_stk_off: [ATTR_STACK_MAX]u32
 
 // ── Byte-span & symbol-table matching helpers ───────────────────────────────
 func ast_sym_eq(blob: []u8, sym: u32, want: str) -> bool {
@@ -228,6 +237,7 @@ func ast_reset() -> void {
 
 func ast_record_attr(nd: u32, st_byte: u32) -> u32 {
     if g_ast_attr_count >= AST_MAX_ATTRS {
+        table_full(FULL_ATTRS, AST_MAX_ATTRS, st_byte)
         return 0u32
     }
     let ni: usize = nd as usize
@@ -470,11 +480,11 @@ func ast_scan_decl_details(src: []u8, nd: u32, st_byte: u32, kind: u32) -> u32 {
             let ch: u32 = cst_kids[(dks + i) as usize]
             let ci: usize = ch as usize
             let ce: u32 = off + cst_pad[ci] + cst_size[ci]
-            if dsp < 2048u32 {
+            if dsp < WALK_MAX {
                 g_ast_stk_nd[dsp as usize] = ch
                 g_ast_stk_off[dsp as usize] = off
                 dsp = dsp + 1u32
-            }
+            } else { table_full(FULL_WALK, WALK_MAX, st_byte); }
             off = ce
             i = i + 1u32
         }
@@ -532,11 +542,11 @@ func ast_subtree_has_attr(src: []u8, nd: u32, st_byte: u32, want: str) -> bool {
             let ch: u32 = cst_kids[(ks + i) as usize]
             let ci: usize = ch as usize
             let ce: u32 = off + cst_pad[ci] + cst_size[ci]
-            if sp < 64u32 {
+            if sp < ATTR_STACK_MAX {
                 g_attr_stk_nd[sp as usize] = ch
                 g_attr_stk_off[sp as usize] = off
                 sp = sp + 1u32
-            }
+            } else { table_full(FULL_ATTRS, ATTR_STACK_MAX, st_byte); }
             off = ce
             i = i + 1u32
         }
@@ -554,6 +564,7 @@ func ast_is_exported_name(src: []u8, nst: u32, nen: u32) -> bool {
 
 func ast_push_decl(src: []u8, kind: u32, flags: u32, st: u32, en: u32, nst: u32, nen: u32, a_start: u32, a_cnt: u32, cst_id: u32) -> void {
     if g_ast_decl_count >= AST_MAX_DECLS {
+        table_full(FULL_DECLS, AST_MAX_DECLS, st)
         return
     }
     var fl: u32 = flags
@@ -620,11 +631,11 @@ func ast_process_annotated(src: []u8, nd: u32, st_byte: u32) -> void {
             let ch: u32 = cst_kids[(ks + i) as usize]
             let ci: usize = ch as usize
             let ce: u32 = off + cst_pad[ci] + cst_size[ci]
-            if sp < 2048u32 {
+            if sp < WALK_MAX {
                 g_ast_stk_nd[sp as usize] = ch
                 g_ast_stk_off[sp as usize] = off
                 sp = sp + 1u32
-            }
+            } else { table_full(FULL_WALK, WALK_MAX, st_byte); }
             off = ce
             i = i + 1u32
         }
@@ -699,6 +710,7 @@ func ast_build(blob: []u8, root: u32, src: []u8) -> AstSummary {
     }
 
     // Iteratively flatten hidden `_top_items` spine under `source_file` in exact left-to-right order
+    ast_top_overflow = false
     g_top_stk_nd[0] = root
     g_top_stk_off[0] = 0u32
     var tsp: u32 = 1u32
@@ -738,10 +750,13 @@ func ast_build(blob: []u8, root: u32, src: []u8) -> AstSummary {
             let ch: u32 = cst_kids[(ks + i) as usize]
             let ci: usize = ch as usize
             let ce: u32 = off + cst_pad[ci] + cst_size[ci]
-            if tsp < 2048u32 {
+            if tsp < WALK_MAX {
                 g_top_stk_nd[tsp as usize] = ch
                 g_top_stk_off[tsp as usize] = off
                 tsp = tsp + 1u32
+            } else {
+                ast_top_overflow = true
+                table_full(FULL_WALK, WALK_MAX, off)
             }
             off = ce
             i = i + 1u32
@@ -892,7 +907,7 @@ func ast_build(blob: []u8, root: u32, src: []u8) -> AstSummary {
         uses_count: uses_c,
         err_union_count: erru_c,
         has_pkg: g_ast_has_pkg,
-        ok: true,
+        ok: g_full == 0u32,
     }
 }
 
@@ -1031,8 +1046,9 @@ func walk_next() -> bool {
         walk_leaving = true
         return true
     }
-    if walk_depth + 1 >= 2048 {
+    if walk_depth + 1 >= g_ast_stk_nd.len {
         walk_overflow = true
+        table_full(FULL_WALK, WALK_MAX, g_ast_stk_off[walk_depth])
         return false
     }
     let child: u32 = cst_kids[(cst_kids_start[nd] + i) as usize]
@@ -1101,15 +1117,15 @@ func ast_span_eq(src: []u8, a_st: u32, a_en: u32, b_st: u32, b_en: u32) -> bool 
 
 // Visible children in source order. Node zero is the empty list.
 // Walk hidden left-recursive list spines iteratively, including their padding.
-var lw_first: [131072]u32
-var lw_last: [131072]u32
-var lw_next: [131072]u32
-var lw_start: [131072]u32
-var lw_walk: [131072]u32
-var lw_parent: [131072]u32
-var lw_cursor: [131072]u32
-var lw_pos: [131072]u32
-var lw_repeated: [4096]u8
+var lw_first: [GTSV3_MAX_NODES]u32
+var lw_last: [GTSV3_MAX_NODES]u32
+var lw_next: [GTSV3_MAX_NODES]u32
+var lw_start: [GTSV3_MAX_NODES]u32
+var lw_walk: [WALK_MAX]u32
+var lw_parent: [WALK_MAX]u32
+var lw_cursor: [WALK_MAX]u32
+var lw_pos: [WALK_MAX]u32
+var lw_repeated: [AST_MAX_DECLS]u8
 var ast_loop_while: u32
 var ast_loop_for: u32
 var ast_loop_defer: u32
@@ -1154,7 +1170,10 @@ func ast_index_root(di: u32,root: u32,off0: u32) -> bool {
             parent_id = ch
         }
         if cst_kids_len[ch] > 0u32 {
-            if sp >= 131072u32 { return false; }
+            if sp >= WALK_MAX {
+                table_full(FULL_WALK, WALK_MAX, off)
+                return false
+            }
             if (cst_sym[ch] as u32) == ast_loop_for || (cst_sym[ch] as u32) == ast_loop_while { loops = loops + 1u32; }
             if loops != 0u32 && (cst_sym[ch] as u32) == ast_loop_defer { lw_repeated[di] = 1u8; }
             lw_walk[sp] = ch
@@ -1168,8 +1187,10 @@ func ast_index_root(di: u32,root: u32,off0: u32) -> bool {
 }
 
 // Shared facts for the checker and the standalone contract verifier.
-var fl_guarded: [131072]bool
-var fl_ref_field: [131072]bool
+// fl_receiver holds the receiver type of each method call, for the linter.
+var fl_receiver: [GTSV3_MAX_NODES]u32
+var fl_guarded: [GTSV3_MAX_NODES]bool
+var fl_ref_field: [GTSV3_MAX_NODES]bool
 const SAFETY_MAX: u64 = 18446744073709551615u64
 var safety_amount_valid: bool
 var ast_call_spans: [256]ChildSpan
@@ -1213,6 +1234,10 @@ func safety_amount(src: []u8, token: ChildSpan) -> u64 {
 var ast_arg_node: [4096]u32
 var ast_arg_off: [4096]u32
 var ast_arg_overflow: bool
+func ast_arg_full(limit: usize) {
+    ast_arg_overflow = true
+    table_full(FULL_ARGS, limit as u32, walk_start())
+}
 func ast_call_children() -> usize {
     ast_arg_overflow = false
     var sp: usize = 1
@@ -1229,7 +1254,7 @@ func ast_call_children() -> usize {
         var off = ast_arg_off[sp]
         if i != walk_node() && (flags & GTSV3_NODE_VISIBLE) != 0 {
             if (flags & (GTSV3_NODE_NAMED | GTSV3_NODE_KEYWORD)) != 0 {
-                if n == ast_call_spans.len { ast_arg_overflow = true; return 0 }
+                if n == ast_call_spans.len { ast_arg_full(ast_call_spans.len); return 0 }
                 let start = off+cst_pad[i]
                 ast_call_spans[n] = ChildSpan.{ sym: sym, st: start, en: start+cst_size[i] }
                 n = n+1
@@ -1237,7 +1262,7 @@ func ast_call_children() -> usize {
             continue
         }
         let size = cst_kids_len[i] as usize
-        if sp+size > ast_arg_node.len { ast_arg_overflow = true; return 0 }
+        if sp+size > ast_arg_node.len { ast_arg_full(ast_arg_node.len); return 0 }
         for j in 0..size {
             let ch = cst_kids[(cst_kids_start[i] as usize)+j]
             ast_arg_node[sp+size-1-j] = ch

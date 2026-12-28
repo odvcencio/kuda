@@ -1,0 +1,748 @@
+#!/usr/bin/env -S kuda run
+
+// Calls, frames and proven checks of the Linux/amd64 code generator. Supply
+// the standalone compiler. Each program is compiled with an empty PATH, with
+// the proofs and with --proof-opt=off. Both must behave the same.
+var pool: [1048576]u8
+var used: usize
+var output: [16384]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var passed: usize
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+// Builds folder/name.kd from source as folder/out with one option.
+func build(name: str, source: str, option: str, out: str) -> i32 uses /proc:exec, /fs:rw {
+    let src = path(cat(name, ".kd"))
+    fs.unlink(out)
+    let res = fs.write_file(src, source.bytes())
+    if res.err != 0 || res.val != source.len { return -1 }
+    let args: [8]str = ["-i", "PATH=", compiler, "build", option, "-o", out, src]
+    return run("/usr/bin/env", args)
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok { passed += 1; println("PASS {}", what); return }
+    failed += 1
+    eprintln("FAIL {}, last output [{}]", what, text())
+}
+
+// Runs source built with and without the proofs. Both must exit with status
+// and print the same text, which starts with first and ends with last.
+func same(what: str, source: str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let mark = used
+    var said = ""
+    let empty: [0]str = []
+    let options: [2]str = ["--proof-opt=off", "--proof-opt=on"]
+    for option in options {
+        let out = path("program")
+        if build("t", source, option, out) != 0 { eprintln("{}: build with {} failed", what, option); return false }
+        let rc = run(out, empty[..])
+        if rc != status { eprintln("{}: {} exit {} expected {}", what, option, rc, status); return false }
+        if !str.starts_with(text(), first) || !str.ends_with(text(), last) { eprintln("{}: {} expected [{}] and [{}]", what, option, first, last); return false }
+        if option == options[0] { said = cat(text(), "") }
+        else if said != text() { eprintln("{}: without the proofs [{}]", what, said); return false }
+    }
+    used = mark
+    return true
+}
+
+// The body of f(xs: []u8, n: usize) -> usize, where xs has four elements of
+// value 1 and a is an array of eight.
+func around(body: str, n: str) -> str {
+    return cat("""
+        pkg t
+        func set(p: &mut usize, n: usize) { *p = n }
+        func (self: &mut usize) become(n: usize) { *self = n }
+        func at(s: []u8, i: usize) -> u8 { return s[i] }
+        func half(n: usize) -> !usize { if n == 77 { fail 5 } return n / 2 }
+        func f(mut xs: []u8, mut n: usize) -> !usize {
+            var a: [8]u8
+            var h: usize = 0
+
+        """, cat(body, cat("""
+
+            return h
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var data: [8]u8
+            for i in 0..8 { data[i] = 1 }
+            println("{}", f(data[0..4], 
+        """, cat(n, """
+        ) ?? 999)
+            return 0
+        }
+        """))))
+}
+func traps(what: str, n: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    verdict(cat("trap: ", what), same(what, around(body, n), 70, "", ": index out of range\n"))
+}
+func divides(what: str, n: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    verdict(cat("trap: ", what), same(what, around(body, n), 70, "", ": division by zero\n"))
+}
+// The program gives want, and the proofs remove exactly the checks in count.
+func proven(what: str, n: str, body: str, want: str, count: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = around(body, n)
+    var ok = same(what, source, 0, want, want)
+    if ok {
+        let plain = build("t", around("", "0"), "--proof-opt=count", path("program"))
+        let before = removed()
+        ok = plain == 0 && build("t", source, "--proof-opt=count", path("program")) == 0
+        let now = removed()
+        var got = ""
+        for i in 0..4 { got = cat(got, cat(digits(now[i] - before[i]), " ")) }
+        if got != count { eprintln("{}: removed and all index checks, removed and all division checks: {}expected {}", what, got, count); ok = false }
+    }
+    verdict(cat("proof: ", what), ok)
+}
+// The four numbers of the line "proof-opt: removed A of B index checks and
+// C of D division checks".
+func removed() -> [4]usize {
+    var n: [4]usize
+    var at: usize = 0
+    var inside = false
+    for c in text() {
+        if c >= 48u8 && c <= 57u8 && at < 4 { n[at] = n[at] * 10 + ((c - 48u8) as usize); inside = true }
+        else if inside { at += 1; inside = false }
+    }
+    return n
+}
+func digits(n: usize) -> str {
+    var d: [20]u8
+    var at: usize = 20
+    var rest = n
+    while at == 20 || rest != 0 { at -= 1; d[at] = 48u8 + ((rest % 10) as u8); rest = rest / 10 }
+    return cat(d[at..20].as_str(), "")
+}
+
+func loops() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    traps("the slice is reassigned in the body", "0", "for i in 0..xs.len { h += xs[i] as usize; xs = xs[0..2] }")
+    traps("the slice is reassigned in parentheses", "0", "for i in 0..xs.len { h += xs[i] as usize; (xs) = xs[0..2] }")
+    traps("the length changes", "0", "var i: usize = 0\nwhile i < xs.len { xs = xs[2..xs.len]; h += xs[i] as usize; i += 1 }")
+    traps("a copy of the index is changed in the body", "0", "for i in 0..xs.len { var k = i; k += 2; h += xs[k] as usize }")
+    traps("a copy of the index is set in the body", "9", "for i in 0..xs.len { var k = i; k = n; h += xs[k] as usize }")
+    traps("the index of a while loop is changed first", "0", "var i: usize = 0\nwhile i < xs.len { i += 1; h += xs[i] as usize }")
+    traps("the range end is larger than the length", "0", "for i in 0..xs.len + 1 { h += xs[i] as usize }")
+    traps("the range includes the length", "0", "for i in 0..=xs.len { h += xs[i] as usize }")
+    traps("the range includes the length of an array", "0", "for i in 0..=a.len { h += a[i] as usize }")
+    traps("the range end is another value", "5", "for i in 0..n { h += xs[i] as usize }")
+    traps("the range end is compared the wrong way", "5", "if n >= xs.len { for i in 0..n { h += xs[i] as usize } }")
+    traps("a negative offset", "0", "for i in 0..xs.len { h += xs[i - 1] as usize }")
+    traps("a positive offset", "0", "for i in 0..xs.len { h += xs[i + 1] as usize }")
+    traps("an offset past the range start", "0", "for i in 1..xs.len { h += xs[i - 2] as usize }")
+    traps("the outer index on the inner slice", "0", "let ys = xs[0..2]\nfor i in 0..xs.len { for j in 0..ys.len { h += ys[i] as usize } }")
+    traps("the inner index on the outer slice", "0", "for i in 0..2 { for j in 0..a.len { h += xs[j] as usize } }")
+    traps("a range end that wraps", "0", "for i in 0..xs.len - 5 { h += xs[i] as usize }")
+    // The checker refuses a store to the source of a loop in its body
+    // (KD3306). It does not follow a reference, so these two change it there.
+    traps("the range start moves in the body", "0", "for i in n..4 { h += a[i - n] as usize; set(&mut n, n + 2) }")
+    traps("a local that a later iteration changed", "1", "var i: usize = 0\nwhile h < 100 { h += n + (a[i] as usize); i += 1 }")
+    traps("a local that a later step of a range changed", "0", "var i: usize = 0\nfor j in 0..9 { h += a[i] as usize; i += 1 }")
+    traps("a local that an inner loop changes", "0", "var i: usize = 0\nfor j in 0..5 { h += a[i] as usize; for k in 0..2 { i += 1 } }")
+    traps("continue passes the end of the index", "0", "var i: usize = 0\nwhile i < xs.len { i += 1; if i % 2 == 1 { continue } h += xs[i] as usize }")
+    traps("a copy of the index is set below the range start", "0", "for i in 2..6 { var k = i; h += a[k - 2] as usize; k = n; h += a[k - 2] as usize }")
+    traps("an element loop over a longer array", "0", "var b: [4]u8\nfor i, x in a { h += b[i] as usize }")
+    traps("an element loop whose slice is reassigned in the body", "0", "var ys = xs\nfor i, x in ys { h += ys[i] as usize; let p = &mut ys; *p = xs[0..1] }")
+}
+func conditions() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    traps("a sum in a condition wraps", "18446744073709551614usize", "if n + 2 <= xs.len { h = xs[n + 1] as usize }")
+    traps("a narrow sum wraps", "255", "var b = n as u8\nif b + 2u8 <= 4u8 { h = a[(b as usize) + 1] as usize }")
+    traps("a narrow local wraps", "0", "var b: u8 = 3\nb -= 4u8\nh = a[b as usize] as usize")
+    traps("a cast cuts the value", "258", "let b = n as u8\nif b < 4u8 { h = a[n] as usize }")
+    traps("a cast cuts the value in the condition", "258", "if (n as u8) < 4u8 { h = a[n] as usize }")
+    traps("a negative value as an index", "0", "let k: i64 = (n as i64) - 1\nif k < 8 { h = a[k as usize] as usize }")
+    traps("an unsigned comparison with a negative value", "9", "let k: i64 = 0 - (n as i64)\nif k < 8 && n < k { h = a[n] as usize }")
+    traps("one part of a || holds", "9", "if n < 4 || n > 8 { h = a[n] as usize }")
+    traps("the right side of ||", "9", "if n < xs.len || xs[n] == 1u8 { h = 1 }")
+    traps("the else path", "9", "if n < xs.len { h = 1 } else { h = xs[n] as usize }")
+    traps("the path after a condition that failed", "9", "if n < xs.len { return 1 }\nh = xs[n] as usize")
+    traps("the path after a guard with the wrong limit", "4", "guard n <= xs.len else { return 1 }\nh = xs[n] as usize")
+    traps("the index equals the length", "4", "if n <= xs.len { h = xs[n] as usize }")
+    traps("the index equals the length, seen from the other path", "4", "if n > xs.len { return 0 }\nh = xs[n] as usize")
+    traps("the index equals the length of an array", "8", "if n <= 8 { h = a[n] as usize }")
+    traps("an index that is only not equal", "9", "if n != xs.len { h = xs[n] as usize }")
+    traps("a local assigned after the condition", "9", "var i: usize = 0\nif i < 8 { i = n; h = a[i] as usize }")
+    traps("a slice assigned after the condition", "3", "if n < xs.len { xs = xs[0..n]; h = xs[n] as usize }")
+    traps("a slice that starts later", "2", "let part = xs[1..3]\nif n < 3 { h = part[n] as usize }")
+    traps("a slice with an unknown start", "1", "let part = xs[n..4]\nh = part[3] as usize")
+    traps("the length of a copy", "4", "let ys = xs\nif n <= xs.len { h = ys[n] as usize }")
+    traps("the length of an array taken as a slice", "8", "let ys: []u8 = a\nh = ys[n % 9] as usize")
+    traps("the length of a string", "3", "let s = \"]{a\"\nh = s[n % 4] as usize")
+    traps("a local changed through its address", "9", "var i: usize = 0\nif i < 8 { set(&mut i, n); h = a[i] as usize }")
+    traps("a local changed through its address in parentheses", "9", "var i: usize = 0\nif i < 8 { set(&mut (i), n); h = a[i] as usize }")
+    traps("a negative index", "0", "let k: i64 = (n as i64) - 1\nif k < 8 { h = a[k] as usize }")
+    traps("a local changed by a method", "9", "var i: usize = 0\nif i < 8 { i.become(n); h = a[i] as usize }")
+    traps("a local assigned in parentheses", "9", "var i: usize = 0\nif i < 8 { (i) = n; h = a[i] as usize }")
+    traps("an inner local with the same name", "9", "let i: usize = 0\nif n > 4 { let i = n; h = a[i] as usize }\nh += a[i] as usize")
+    traps("a local declared from one with the same name", "9", "let i: usize = n\nif n > 4 { let i = i; h = a[i] as usize }")
+}
+func expanded() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    traps("an index in an expanded function", "4", "h = at(xs, n) as usize")
+    traps("an expanded index past a compared one", "3", "if n < xs.len { h = at(xs, n + 1) as usize }")
+    traps("an expanded index on another slice", "3", "let ys = xs[0..2]\nif n < xs.len { h = at(ys, n) as usize }")
+}
+func joins() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    traps("a step in a path not taken", "0", "var i: usize = 8\nif n > 5 { i -= 1 }\nh = a[i] as usize")
+    traps("a step in the path taken", "9", "var i: usize = 7\nif n > 5 { i += 1 }\nh = a[i] as usize")
+    traps("a value below a step in a path not taken", "0", "var i: usize = 7\nif n > 5 { i += 1 }\nh = a[i - 8] as usize")
+    traps("a step in one of two paths", "0", "var i: usize = 8\nif n > 5 { i -= 1 } else { h = 1 }\nh = a[i] as usize")
+    traps("a step in the other of two paths", "9", "var i: usize = 8\nif n > 5 { h = 1 } else { i -= 1 }\nh = a[i] as usize")
+    traps("a step in the middle of three paths", "0", "var i: usize = 8\nif n > 7 { i -= 1 } else if n > 5 { i -= 2 } else { h = 1 }\nh = a[i] as usize")
+    traps("a step before the first path returns", "0", "var i: usize = 8\nif n > 5 { i -= 1; return h }\nh = a[i] as usize")
+    traps("a step before the other path returns", "9", "var i: usize = 8\nif n > 5 { h = 1 } else { i -= 1; return h }\nh = a[i] as usize")
+    traps("a step in a guard", "9", "var i: usize = 8\nguard n > 5 else { i -= 1; return h }\nh = a[i] as usize")
+    traps("a step in an arm of a match", "77", "var i: usize = 8\nmatch half(n) { Result.Ok(v) => { i -= 1 } _ => { h = 1 } }\nh = a[i] as usize")
+    traps("a step in the arm that runs", "9", "var i: usize = 7\nmatch half(n) { Result.Ok(v) => { i += 1 } _ => { h = 1 } }\nh = a[i] as usize")
+    traps("a step in an earlier arm of a match", "77", "var i: usize = 8\nmatch half(n) { Result.Ok(v) => { i -= 1 } _ => { h = a[i] as usize } }")
+    traps("a step in a deferred body before ?", "0", "var i: usize = 8\ndefer { i -= 1 }\nh = half(n)?\nh = a[i] as usize")
+    traps("a value set in a deferred body before ?", "0", "var i: usize = 8\ndefer { i = 0 }\nh = half(n)?\nh = a[i] as usize")
+    traps("a step in a deferred body of a return in a loop", "0", "var i: usize = 8\ndefer { i -= 1 }\nwhile n == 5 { return 1 }\nh = a[i] as usize")
+    traps("a step in a deferred body of break", "0", "var i: usize = 8\nwhile h == 0 { defer { i -= 1 }\nif n == 5 { break }\nh = a[i] as usize }")
+    traps("a parallel branch steps the index", "9", "var i: usize = 7\npar { { i += 1 } }\nh = a[i] as usize")
+    traps("a parallel branch moves the index", "9", "var i: usize = 0\npar { { i = n } }\nh = a[i] as usize")
+}
+func arithmetic() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    traps("the remainder of a larger number", "4", "let four = xs[0..4]\nh = four[n % 5] as usize")
+    traps("the remainder of a larger number on an array", "8", "h = a[n % 9] as usize")
+    traps("the remainder of a longer length", "4", "h = xs[n % (xs.len + 1)] as usize")
+    traps("a mask that is too wide", "8", "h = a[n & 15] as usize")
+    traps("a quotient of a large value", "18446744073709551615usize", "h = a[n / 8] as usize")
+    traps("a shift of a large value", "18446744073709551615usize", "h = a[n >> 8] as usize")
+    traps("a product that wraps", "1", "if n <= 4294967296 { h = a[n * 4294967296] as usize }")
+    traps("a product", "3", "if n < 4 { h = a[n * 3] as usize }")
+    traps("a difference that wraps", "9", "h = xs[xs.len - 1 - n] as usize")
+    divides("a divisor that can be zero", "0", "if n < 5 { h = 100 / n }")
+    divides("a remainder by zero", "0", "if n < 5 { h = 100 % n }")
+    divides("a loop index as divisor", "0", "for i in 0..3 { h += 100 / i }")
+    divides("a divisor that wraps to zero", "255", "let b = n as u8\nh = (100u8 / (b + 1u8)) as usize")
+    divides("a divisor that a cast cuts to zero", "256", "if n > 0 { h = (100u8 / (n as u8)) as usize }")
+    divides("a divisor that a path sets to zero", "9", "var d: usize = 1\nif n > 5 { d -= 1 }\nh = 100 / d")
+}
+// The numbers are: index checks removed and all, division checks removed
+// and all, without those of an empty body.
+func removals() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    proven("a counted loop", "0", "for i in 0..xs.len { h += xs[i] as usize }", "4\n", "1 1 0 0 ")
+    proven("a counted loop with offsets", "0", "if xs.len > 2 { for i in 1..xs.len - 1 { h += (xs[i - 1] as usize) + (xs[i + 1] as usize) } }", "4\n", "2 2 0 0 ")
+    proven("a length held in a local", "0", "let m = xs.len\nfor i in 0..m { h += xs[i] as usize }", "4\n", "1 1 0 0 ")
+    proven("a limit compared before the loop", "3", "if n <= xs.len { for i in 0..n { h += xs[i] as usize } }", "3\n", "1 1 0 0 ")
+    proven("a while loop", "0", "var i: usize = 0\nwhile i < xs.len { h += xs[i] as usize; i += 1 }", "4\n", "1 1 0 0 ")
+    proven("an element loop", "0", "for i, x in xs { h += xs[i] as usize }", "4\n", "1 1 0 0 ")
+    proven("a guard", "3", "guard n < xs.len else { return 7 }\nh = xs[n] as usize", "1\n", "1 1 0 0 ")
+    proven("a condition with &&", "3", "if n < xs.len && xs[n] == 1u8 { h = 5 }", "5\n", "1 1 0 0 ")
+    proven("the start of a slice", "0", "let part = xs[1..4]\nh = (part[0] as usize) + (part[2] as usize)", "2\n", "2 2 0 0 ")
+    proven("the last element", "0", "if xs.len > 0 { h = xs[xs.len - 1] as usize }", "1\n", "1 1 0 0 ")
+    proven("masks, remainders and shifts", "1000", "h = (a[n & 7] as usize) + (a[n % 8] as usize) + (a[(n & 63) >> 3] as usize)", "0\n", "3 3 0 0 ")
+    proven("divisors that are not zero", "50", "if n > 0 { h = 100 / n }\nlet d = (n & 3) + 1\nh += n % d", "4\n", "0 0 2 2 ")
+    proven("an index in an expanded function", "0", "for i in 0..xs.len { h += at(xs, i) as usize }", "4\n", "1 1 0 0 ")
+    proven("a check that stays", "2", "h = xs[n] as usize", "1\n", "0 1 0 0 ")
+}
+
+// Each program gives what the compiler before these optimisations gave.
+func gives(what: str, source: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    verdict(cat("calls: ", what), same(what, source, 0, want, want))
+}
+// A program that builds only while its frames are this small.
+func budgeted(what: str, source: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    verdict(cat("stack: ", what), same(what, source, 0, want, want))
+}
+func calls() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    gives("arguments of every width, more than four, and blocks", """
+        pkg t
+        struct Pair { lo: u16, hi: i64 }
+        var log: usize
+        func mix(a: u8, b: i16, p: Pair, c: u32, s: str, d: i64, e: bool, f: i8, g: usize) -> i64 {
+            log = log * 10 + 1
+            return (a as i64) + (b as i64) * 2 + (p.lo as i64) * 3 + p.hi * 5 + (c as i64) * 7 + (s.len as i64) * 11 + d * 13 + (f as i64) * 17 + (g as i64) * 19 + (if_(e) as i64)
+        }
+        func if_(e: bool) -> i32 { if e { return 1000 } return 2000 }
+        func tick(n: usize) -> usize { log = log * 10 + n; return n }
+        func low(n: usize) -> u8 { return n as u8 }
+        func neg(n: usize) -> i8 { return n as i8 }
+        func more(n: u8) -> u8 { return n + 10u8 }
+        func half(x: f64, y: f32) -> f64 { return x / 2.0 + (y as f64) }
+        func main() -> i32 uses /io/stdout:wo {
+            let p = Pair.{ lo: 65535, hi: -3 }
+            println("{}", mix(200, -300, p, 4000000000, "four", -9, true, -128, tick(3) + tick(4)))
+            println("{} {} {} {}", low(511), neg(200), more(250), log)
+            println("{}", half(5.0, 0.25))
+            return 0
+        }
+        """, "28000195074\n255 -56 4 341\n2.750000\n")
+    gives("recursion, and parameters that the body changes", """
+        pkg t
+        func fib(n: usize) -> usize {
+            if n < 2 { return n }
+            return fib(n - 1) + fib(n - 2)
+        }
+        func ack(m: usize, n: usize) -> usize {
+            if m == 0 { return n + 1 }
+            if n == 0 { return ack(m - 1, 1) }
+            return ack(m - 1, ack(m, n - 1))
+        }
+        func down(mut n: usize) -> usize {
+            if n == 0 { return 0 }
+            n = n - 1
+            return down(n) * 3 + n
+        }
+        func odd(n: usize) -> bool { if n == 0 { return false } return even(n - 1) }
+        func even(n: usize) -> bool { if n == 0 { return true } return odd(n - 1) }
+        func swap(a: usize, b: usize, n: usize) -> usize {
+            if n == 0 { return a * 100 + b }
+            return swap(b, a, n - 1)
+        }
+        func steps(a: i64, n: i64) -> i64 {
+            if n < 1 { return a }
+            let b = a * 2 + n
+            let c = b - 3
+            return (a + 1) * 5 + steps(c, n - 1) * (b + n) - c
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {} {} {}", fib(20), ack(2, 3), down(9), odd(7), even(7), swap(1, 2, 7), swap(1, 2, 8), steps(3, 6))
+            return 0
+        }
+        """, "6765 9 4916 true false 201 102 38186598256679\n")
+    gives("a callee sees its own names and changes its own copies", """
+        pkg t
+        var total: usize = 40
+        var n: usize = 7
+        func seen(k: usize) -> usize { return total + k }
+        func minus(a: usize, b: usize) -> usize { return a * 10 - b }
+        func outer(a: usize) -> usize { return minus(a, n) + seen(a) }
+        func bump(p: &mut usize) -> usize { *p = *p + 5; return *p }
+        func own(mut k: usize) -> usize { return bump(&mut k) * 2 + k }
+        func late(v: usize, p: &mut usize) -> usize { return bump(p) * 100 + v }
+        func main() -> i32 uses /io/stdout:wo {
+            let total: usize = 1
+            var a: usize = 2
+            var b: usize = 3
+            let n: usize = 100
+            println("{} {} {}", seen(total), minus(b, a), outer(b))
+            println("{} {}", own(a), a)
+            println("{} {}", late(a, &mut a), a)
+            println("{} {}", late(bump(&mut b), &mut b), b)
+            println("{}", minus(b, a) + minus(a, minus(1, b - 6)) + n)
+            return 0
+        }
+        """, "41 28 66\n21 2\n702 7\n1308 13\n290\n")
+    gives("results as places, deferred bodies and conditions", """
+        pkg t
+        struct Box { value: usize, next: usize }
+        var g: usize = 3
+        var boxes: [4]Box
+        func twice(k: usize) -> usize { return k * 2 }
+        func later(k: usize) -> usize { defer { g = g * 2 } return g + k }
+        func at(k: usize) -> &Box { return &boxes[k] }
+        func box(k: usize) -> Box { return boxes[k] }
+        func yes(k: usize) -> bool { return k > 2 || g == 0 }
+        func keep(k: usize) -> usize { return k }
+        func pick(k: usize) -> usize {
+            return match k { 1 => g + 1, 2 => g + 2, _ => k + 9, }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let p = &twice(21)
+            println("{} {} {}", *p, later(4), g)
+            for i in 0..4 { boxes[i].value = i * i; boxes[i].next = 3 - i }
+            println("{} {}", at(at(1).next).value, box(3).value)
+            var h: usize = 0
+            if yes(2) { h = 1 } else if yes(3) && !yes(1) { h = 2 }
+            println("{}", h)
+            if h == 2 { keep(h) } else { h = 50 }
+            println("{}", h)
+            while yes(h + 1) { h = h - 1 }
+            let x = pick(1) + pick(2) * pick(h)
+            println("{} {} {}", h, x, pick(7))
+            return 0
+        }
+        """, "42 7 6\n4 9\n2\n2\n1 63 16\n")
+    gives("arguments whose values compete for registers", """
+        pkg t
+        func one(a: usize) -> usize { return a + 1 }
+        func cut(a: i64, b: i8, c: u8, d: u16, e: u32) -> i64 { return (c as i64) + ((a ^ a) + (a ^ a)) }
+        func deep(a: u32, b: u32, c: u32, d: i64, e: i32) -> usize {
+            if a < 2 || a > 12 { return 65535usize * (c as usize) }
+            return deep(a - 2, c & b, c, d, e) - 1
+        }
+        func full(a: i64, b: i8, c: i32, d: i16, e: i16) -> u32 {
+            if a < 1 || a > 12 { return (a as u32) * (d as u32) + ((c as u32) - (b as u32)) * ((a as u32) + (c as u32)) }
+            return full(a - 1, b, c % 1i32, d, e) ^ (e as u32)
+        }
+        func live(a: usize, b: usize) -> usize {
+            let c = one(a)
+            let d = one(b) * 3
+            let e = c * 5 + d
+            let f = e ^ a
+            let g = one(f) + b
+            return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + g * 13
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var x: usize = 5
+            var y: u8 = 250
+            var z: i64 = -3
+            for i in 0..2 {
+                println("{}", deep((x as u32) + (i as u32), 5, (y as u32) - 255u32, (z / 1) * cut(z, 112, y, 3, 70000), 1))
+                println("{} {}", full((i + 3) as i64, 7, 9, x as i16, (x as i16) + 1i16), live(x, i))
+                println("{}", one(x) * one(one(x) + one(i)) - one(one(one(i))))
+            }
+            return 0
+        }
+        """, "281470681415683\n6 1146\n45\n281470681415682\n0 1125\n50\n")
+    gives("a block argument and a call that changes it", """
+        pkg t
+        struct Pair { a: usize, b: usize }
+        func grow(p: &mut Pair) -> usize { p.a = p.a + 10; return p.a }
+        func both(p: Pair, k: usize) -> usize { return p.a * 1000 + k }
+        func first(s: []u8, k: usize) -> usize { return (s[0] as usize) * 1000 + k + s.len }
+        func shrink(s: &mut []u8) -> usize { *s = (*s)[1..(*s).len]; return (*s).len }
+        func main() -> i32 uses /io/stdout:wo {
+            var p = Pair.{ a: 1, b: 2 }
+            println("{}", both(p, grow(&mut p)))
+            var data: [4]u8 = [9, 8, 7, 6]
+            var s: []u8 = data
+            println("{}", first(s, shrink(&mut s)))
+            println("{} {}", first(s, 5), first(data[2..4], 5))
+            return 0
+        }
+        """, "11011\n8006\n8008 7007\n")
+    gives("leading exits and calls whose value is dropped", """
+        pkg t
+        var g: usize = 3
+        func id(n: usize) -> usize { return n }
+        func at(s: []u8, i: usize) -> u8 { return s[i] }
+        func sum(s: []u8) -> usize {
+            var h: usize = 0
+            for i in 0..s.len { h += at(s, i) as usize }
+            return h
+        }
+        func add(n: usize) { g = g + n }
+        func count(n: usize) {
+            if n == 0 { return }
+            add(n)
+            count(n - 1)
+        }
+        func early(n: usize) -> usize {
+            guard n != 0 else { return 77 }
+            if n > 100 || n == 50 { return g }
+            var t: [3]usize = [n, n + 1, n + 2]
+            return t[n % 3] + early(n - 1) % 5
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var h: usize = 1
+            if h == 1 { id(h) } else { h = 9 }
+            println("{}", h)
+            if h == 2 { h = 4 } else { id(h) }
+            println("{}", h)
+            var d: [6]u8 = [1, 2, 3, 4, 5, 6]
+            println("{} {}", sum(d), sum(d[1..3]))
+            count(6)
+            println("{} {} {} {}", g, early(0), early(50), early(20))
+            return 0
+        }
+        """, "1\n1\n21 5\n24 77 24 23\n")
+    gives("leading exits, with and without a free register", """
+        pkg t
+        func four(a: i64, b: i64, c: i64, d: i64) -> i64 {
+            if (a ^ b) * (c ^ d) == 3 { return (a + b * 3) * (c + d * 5) }
+            return a * 1000 + b * 100 + c * 10 + d
+        }
+        func fifth(a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+            if e == 3 { return a }
+            if d == 3 || c > 90 { return e }
+            return a + b * 2 + c * 3 + d * 5 + e * 7
+        }
+        func deep(n: i64, c: i8, d: i32, b: i16, e: i16, x: i32) -> u32 {
+            if n < 1 || n > 12 { return (n as u32) * (b as u32) }
+            return deep(n - 1, c, d % 1i32, b, e, x) ^ (e as u32)
+        }
+        func outer(y: i16, i: i32, a: i8, d: i16, c: u16, e: i16) -> u32 {
+            let z = 255u32
+            return deep(i as i64, a, i, d, y, i) % 7u32
+        }
+        func hop(n: usize) -> usize {
+            if n < 2 || n > 12 { return n }
+            return hop(n - 1) + hop(n - 2) * 3
+        }
+        func slow(n: usize) -> usize { if n == 0 { return 1 } return slow(n - 1) + n }
+        func once(a: usize, b: usize, c: usize, d: usize) -> usize {
+            let s = slow(d)
+            return (s * 3 + a) * 7 + b * 5 + c
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {}", four(1, 2, 3, 2), four(1, 2, 3, 4))
+            println("{} {} {}", fifth(11, 12, 13, 14, 3), fifth(11, 12, 13, 3, 15), fifth(11, 12, 13, 14, 15))
+            for i in 0..3 { println("{}", outer(5, (i as i32) - 2, 7, -1, 9, 5)) }
+            println("{} {} {}", hop(9), hop(1), hop(40))
+            println("{}", once(1, 2, 3, 4))
+            return 0
+        }
+        """, "91 1234\n11 15 249\n2\n1\n0\n508 1 40\n251\n")
+    gives("results that meet in one expression or after a match", """
+        pkg t
+        func keep(k: usize) -> usize { return k }
+        func none_() -> usize { return 0 }
+        func choose(k: usize, a: usize) -> usize {
+            let x = match k { 1 => a + 1, 2 => a + 2, _ => a + 9, }
+            return x * x
+        }
+        func mixed(x: usize, y: usize, z: usize, n: usize) -> usize {
+            return x * 3 + (((y * 5 < z * 7) && n == keep(z + 1)) as usize)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var x: usize = 5
+            var y: usize = 6
+            var h: usize = 1
+            for i in 0..2 {
+                println("{}", keep(x + 1) * 100 + keep(y + 2))
+                println("{}", (keep(x + i) ^ keep(y * 3)) * (keep(y + 7) - keep(x)))
+                if h == 1 { none_() } else { h = 9 }
+                println("{} {} {} {}", h, choose(1, x), choose(2, y), choose(3, h))
+                println("{} {}", mixed(x, 1, 6, 7), mixed(x, 100, y, 7))
+                h += 1
+            }
+            return 0
+        }
+        """, "608\n184\n1 36 64 100\n16 15\n608\n160\n9 36 64 324\n16 15\n")
+    gives("values that meet at a label and registers in use before a call", """
+        pkg t
+        var g: usize = 9
+        func keep(k: usize) -> usize { return k }
+        func half(n: usize) -> !usize { if n > 50 { fail 5 } return n / 2 }
+        func either(n: usize, a: usize) -> usize {
+            let x: usize = half(n) ?? a + 9
+            return x * x + a * a + a
+        }
+        func busy(x: usize) -> usize {
+            return (x ^ 6) * 3 + (((g * 5 < g * 7 + x) && x == keep(g + 1)) as usize)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {}", either(10, 3), either(60, 3), either(51, 0))
+            println("{} {}", busy(10), busy(11))
+            return 0
+        }
+        """, "37 156 81\n37 39\n")
+    gives("steps that a condition decides", """
+        pkg t
+        var seen: usize
+        func count(s: []u8, low: u8, a: usize, mut b: usize, c: usize, mut total: usize) -> usize {
+            var n: usize = 0
+            var signs: i64 = -2
+            var narrow: u8 = 254
+            for x in s {
+                if x == low { n += 1 }
+                if x > 200u8 { n = n + 1 }
+                if x > 5u8 { narrow += 1 }
+                if x == 127u8 { b = a + 1 }
+                if (x as i8) < 0i8 { signs += 1 }
+                if n == 3 { n += 1 }
+                if (x as f64) / 2.0 > 60.5 { total += 1 }
+                if x > 3u8 && x < 9u8 { n += 1 }
+                if x == 7u8 { seen += 1 }
+                if x == 9u8 { n += 1 } else { signs = signs * 3 }
+            }
+            return n * 1000000 + total * 1000 + (signs * signs) as usize + a + b * 10 + c + (narrow as usize) * 7
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let d: [9]u8 = [7, 201, 255, 127, 128, 4, 7, 122, 9]
+            println("{} {}", count(d, 7, 1, 2, 3, 4), seen)
+            println("{} {}", count(d[3..9], 4, 1, 2, 3, 4), seen)
+            return 0
+        }
+        """, "111524691 2\n5171070 3\n")
+    // The compiler emits a function more than once. Here a value of the last
+    // emission ends where the last sum of the one before it ended.
+    gives("a value at the end of an earlier sum", """
+        pkg t
+        var turns: usize
+        var ga: [4]u8
+        var gb: [8]u8
+        func step() -> bool { turns += 1; return turns > 3000 }
+        func poke(p: &mut usize, n: usize) { *p = n }
+        func f(mut xs: []u8, mut ys: []u8, a: i64, mut b: usize, c: usize) -> usize {
+            var h: usize = 7
+            var unused: [9]u8
+            xs = xs[1..xs.len]
+            var d: i64 = a
+            var e: i32 = 1000i32
+            poke(&mut b, 1)
+            ys = ys[0..ys.len]
+            for i in 2usize..gb.len {
+                if step() { break }
+                var j: usize = i
+                if b <= ga.len { h = h * 31 + (ga[b] as usize) }
+                guard c - 2 < xs.len else { break }
+            }
+            return h
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{}", f(ga[2..3], gb[0..4], 3i64, 5usize, 1usize))
+            return 0
+        }
+        """, "217\n")
+}
+// A counts report lets the compiler expand larger bodies that are hot.
+func hot() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg t
+        var g: usize
+        func blend(a: usize, b: usize) -> usize {
+            var t = a * 3
+            t = t ^ ((b * 5 + (a ^ b) * 7) * (a + b * 9))
+            if t % 3 == 1 { return (t ^ a * 5) % (1000 + b) }
+            let u = (t >> 3u32) + (a * 5 ^ b * 11)
+            return u % 100000 + b
+        }
+        func note(n: usize) {
+            if n % 2 == 0 { return }
+            g = g * 3 + n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var h: usize = 1
+            for i in 0..3000 {
+                h = (h * 7 ^ i * 3) % 1000 + blend(h, i) * (i + (h & 3)) % 5000
+                h = (h * 3 + i) * 5 + (((h * 5 < i * 700) && (i ^ 1) == blend(i, h)) as usize) + blend(i, h)
+                if i % 2 == 0 { note(h) } else { h += 1 }
+            }
+            println("{} {}", h, g)
+            return 0
+        }
+        """
+    let want = "32595 18341291053064047500\n"
+    let empty: [0]str = []
+    let report = path("counts.txt")
+    var ok = same("a hot body", source, 0, want, want) && build("t", source, "--instrument=counts", path("program")) == 0 && run(path("program"), empty[..]) == 0
+    if ok {
+        let counts = fs.write_file(report, output[0..outputSize])
+        ok = counts.err == 0 && build("t", source, cat("--pgo=", report), path("program")) == 0 && run(path("program"), empty[..]) == 0 && text() == want
+    }
+    verdict("calls: a body that a counts report shows to be hot", ok)
+}
+func stacks() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    budgeted("a frame holds what the function uses", """
+        pkg main
+        func bump(n: &mut i64) -> i64 { *n = *n+1; return *n }
+        func four(mut a: i64, mut b: i64, mut c: i64, mut d: i64) -> i64 {
+            return bump(&mut a)+bump(&mut b)+bump(&mut c)+bump(&mut d)
+        }
+        @budget(stack = 376)
+        func work(x: i64) -> i64 {
+            var r: i64 = 0
+            if x > 0 {
+                let t: [16]i64 = [x,x+1,x+2,x+3,x,x,x,x,x,x,x,x,x,x,x,x]
+                for v in t { r = r+v }
+            }
+            return r+four(x,r,x,r)
+        }
+        func main() -> i32 uses /io/stdout:wo { println(work(5)); return 0 }
+        """, "272\n")
+    budgeted("an expanded function has no frame", """
+        pkg main
+        func add(a: i64, b: i64) -> i64 { return a + b }
+        func mul(a: i64, b: i64) -> i64 { return add(a, a) * b }
+        @budget(stack = 96)
+        func work(x: i64) -> i64 { return add(mul(x, x), mul(x + 1, x)) }
+        func main() -> i32 uses /io/stdout:wo { println(work(5)); return 0 }
+        """, "110\n")
+    // With l1 to l5 expanded the frame of work is too large. The compiler
+    // then emits the program without register arguments and expansions.
+    budgeted("a budget that holds only without expansions", """
+        pkg main
+        func l1(a: i64, b: i64, c: i64) -> i64 { return (a ^ b) * l2(a + b, b - c, c * a) }
+        func l2(a: i64, b: i64, c: i64) -> i64 { return (a & c) - l3(a * b, a | c, b) }
+        func l3(a: i64, b: i64, c: i64) -> i64 { return (c - b) ^ l4(a + 1, b * 3, c + a) }
+        func l4(a: i64, b: i64, c: i64) -> i64 { return (a ^ c) + l5(b * b, a + 5, c) }
+        func l5(a: i64, b: i64, c: i64) -> i64 { return (a - c) * (a ^ b) + c }
+        func deep(n: i64) -> i64 {
+            var t: [60]i64
+            for i in 0..60 { t[i] = n + (i as i64) }
+            var r: i64 = 0
+            for i in 0..60 { r = r * 3 + t[(i * 7) % 60] }
+            return r
+        }
+        @budget(stack = 600)
+        func work(x: i64) -> i64 { return l1(x, x + 1, x + 2) + deep(x) }
+        func main() -> i32 uses /io/stdout:wo { println(work(5)); return 0 }
+        """, "8288095712476420427\n")
+    let deep: [2]str = ["sink", "wide"]
+    for call in deep {
+        let source = cat("""
+            pkg t
+            func sink(n: usize) -> usize { if n == 0 { return 0 } return sink(n - 1) + 1 }
+            func wide(n: usize) -> usize {
+                var data: [50000]u8
+                data[n % 50000] = 1
+                if n == 0 { return 0 }
+                return wide(n - 1) + (data[n % 50000] as usize)
+            }
+            """, cat(cat("func main() -> i32 uses /io/stdout:wo {\n    println(\"start\")\n    par { { println(\"{}\", ", call), "(100000000)) } }\n    return 0\n}\n"))
+        verdict(cat("stack: overflow in a branch, ", call), same(call, source, 70, "start\n", "stack overflow\n"))
+    }
+}
+// The counts name every call, so a build that counts expands none.
+func counting() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg t
+        func one(n: usize) -> usize { return n + 1 }
+        func main() -> i32 uses /io/stdout:wo {
+            var h: usize = 0
+            for i in 0..9 { h = one(h) }
+            println("{}", h)
+            return 0
+        }
+        """
+    let empty: [0]str = []
+    let ok = build("t", source, "--instrument=counts", path("program")) == 0 && run(path("program"), empty[..]) == 0 && str.contains(text(), "t.one:call#0 line=2 count=9")
+    verdict("calls: --instrument=counts counts calls of small functions", ok)
+}
+
+func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    loops()
+    conditions()
+    joins()
+    arithmetic()
+    expanded()
+    removals()
+    calls()
+    hot()
+    stacks()
+    counting()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_codegen path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-codegen.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    suite()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 { return 1 }
+    println("{} passed, {} failed", passed, failed)
+    if failed != 0 { return 1 }
+    return 0
+}

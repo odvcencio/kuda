@@ -1,0 +1,530 @@
+#!/usr/bin/env -S kuda run
+
+// Loops that handle 16 bytes per step on Linux/amd64: fill, copy, compare
+// and sum. Supply the standalone compiler. Each program is compiled with an
+// empty PATH, with vector code and with --proof-opt=off, which handles one
+// element at a time. Both must print the same text and end with the same
+// status. A second build reports how many loops got vector code.
+var pool: [4194304]u8
+var used: usize
+var output: [65536]u8
+var outputSize: usize
+var compiler: str
+var folder: str
+var passed: usize
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a { pool[start + i] = c }
+    for i, c in b { pool[start + a.len + i] = c }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+// The text with every mark replaced by part.
+func put(text: str, mark: str, part: str) -> str {
+    let start = used
+    var i: usize = 0
+    while i < text.len {
+        assert(part.len < pool.len - used)
+        if i + mark.len <= text.len && text[i..i + mark.len].as_str() == mark {
+            for j, c in part { pool[used + j] = c }
+            used += part.len
+            i += mark.len
+        } else {
+            pool[used] = text[i]
+            used += 1
+            i += 1
+        }
+    }
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str { return cat(folder, cat("/", name)) }
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 { return -r.err }
+    return r.val
+}
+
+func text() -> str { return output[0..outputSize].as_str() }
+
+// Builds source as folder/program with two options.
+func build(source: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw {
+    let src = path("t.kd")
+    let out = path("program")
+    fs.unlink(out)
+    let res = fs.write_file(src, source.bytes())
+    if res.err != 0 || res.val != source.len { return -1 }
+    let args: [9]str = ["-i", "PATH=", compiler, "build", first, second, "-o", out, src]
+    return run("/usr/bin/env", args)
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok { passed += 1; println("PASS {}", what); return }
+    failed += 1
+    eprintln("FAIL {}, last output [{}]", what, text())
+}
+
+// The program with one element at a time and the program built with option
+// print the same text, which ends with last, and exit with status.
+func same(what: str, source: str, option: str, status: i32, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let empty: [0]str = []
+    if build(source, "--proof-opt=off", "--simd=auto") != 0 { eprintln("{}: build with --proof-opt=off failed", what); return false }
+    var rc = run(path("program"), empty[..])
+    if rc != status || !str.ends_with(text(), last) { eprintln("{}: --proof-opt=off exit {} expected {} and [{}]", what, rc, status, last); return false }
+    let said = cat(text(), "")
+    if build(source, option, "--simd=auto") != 0 { eprintln("{}: build with {} failed", what, option); return false }
+    rc = run(path("program"), empty[..])
+    if rc != status || said != text() { eprintln("{}: {} exit {} expected {} and [{}]", what, option, rc, status, said); return false }
+    return true
+}
+// The number in "proof-opt: loops with vector code: N", or 999.
+func loopsIn() -> usize {
+    let head = "loops with vector code: "
+    let s = text()
+    var i: usize = 0
+    while i + head.len < s.len && s[i..i + head.len].as_str() != head { i += 1 }
+    i += head.len
+    if i >= s.len { return 999 }
+    var n: usize = 0
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 { n = n * 10 + ((s[i] - 48u8) as usize); i += 1 }
+    return n
+}
+func counted(what: str, source: str, option: str, want: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if build(source, "--proof-opt=count", option) != 0 { eprintln("{}: build with --proof-opt=count and {} failed", what, option); return false }
+    let got = loopsIn()
+    if got != want { eprintln("{}: {} loops with vector code, expected {}", what, got, want) }
+    return got == want
+}
+// The behaviour is that of the element loop, and want loops got vector code.
+func check(what: str, source: str, want: usize, status: i32, last: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let ok = same(what, source, "--proof-opt=on", status, last) && counted(what, source, "--simd=auto", want)
+    verdict(what, ok)
+    used = mark
+}
+
+// How a number becomes an element of type ty, and back.
+func made(ty: str) -> str {
+    if ty == "bool" { return "(z >> 3) & 1 == 1" }
+    if ty == "usize" { return "z * 72340172838076673" }
+    return cat("(z * 72340172838076673) as ", ty)
+}
+func read(ty: str) -> str {
+    if ty == "bool" { return "one(x)" }
+    if ty == "usize" { return "x" }
+    return "(x as usize)"
+}
+// A program around loop, which is the body of work. Main is the text rest.
+// BOX is a struct with an array between two numbers.
+func around(ty: str, loop: str, rest: str) -> str {
+    return put(put(put(put(put("""
+        pkg t
+        struct Box { before: usize, data: [160]TYPE, count: usize }
+        const SKIP: usize = 2
+        var left: [160]TYPE
+        var right: [160]TYPE
+        var bytes: [160]u8
+        var box: Box
+        var seen: usize
+        func one(b: bool) -> usize { if b { return 1 } return 0 }
+        func make(z: usize) -> TYPE { return MAKE }
+        func other(p: &mut []TYPE, to: []TYPE) { *p = to }
+        func fresh(p: &mut usize) { *p = 9 }
+        func reset() {
+            for z in 0..160 {
+                let w = z * z * 7 + z * 13 + 5
+                left[z] = make(w)
+                right[z] = make(w * 3 + 1)
+                bytes[z] = 1 + ((w * 3 + 1) as u8)
+                box.data[z] = make(w * 5 + 2)
+            }
+            box.count = 1
+        }
+        func digest(s: []TYPE, d0: usize) -> usize {
+            var d = d0
+            for x in s { d = d * 31 + READ }
+            return d
+        }
+        func state(d: usize) -> usize { return digest(left[..], digest(right[..], digest(box.data[..], d * 31 + box.before + box.count + seen))) }
+        func work(first: []mut TYPE, second: []TYPE, n: usize, k: usize, c: TYPE, q: &mut Box, whole: &mut [160]TYPE, small: u32, mut total: usize) -> usize {
+            var xs = first
+            var ys = second
+            var h: usize = 3
+            LOOP
+            return h + total
+        }
+        REST
+        """, "LOOP", loop), "REST", rest), "TYPE", ty), "MAKE", made(ty)), "READ", read(ty))
+}
+// Every length from 0 to 70 at every start offset from 0 to 17.
+func lengths() -> str {
+    return """
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0..71 {
+                var h: usize = 0
+                for a in 0..18 {
+                    reset()
+                    h = h * 31 + work(left[a..], right[17 - a..], n, a & 3, make(n * 8 + a), &mut box, &mut right, 5, 7)
+                    h = state(h)
+                }
+                println("{} {}", n, h)
+            }
+            return 0
+        }
+        """
+}
+// The same, where the source starts FAR elements after or before the target
+// in the same array.
+func overlap(after: bool, far: str) -> str {
+    var call = "work(left[a..], left[a + FAR..], n, 0, make(n), &mut box, &mut right, 0, 7)"
+    if !after { call = "work(left[a + FAR..], left[a..], n, 0, make(n), &mut box, &mut right, 0, 7)" }
+    return put(put("""
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0..71 {
+                var h: usize = 0
+                for a in 0..18 {
+                    reset()
+                    h = h * 31 + CALL
+                    h = state(h)
+                }
+                println("{} {}", n, h)
+            }
+            return 0
+        }
+        """, "CALL", call), "FAR", far)
+}
+// Equal elements, except for one at each position in turn.
+func different() -> str {
+    return """
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0..71 {
+                var h: usize = 0
+                for a in 0..18 {
+                    reset()
+                    for z in 0..100 { right[17 - a + z] = left[a + z]; box.data[z] = left[a + z] }
+                    h = h * 31 + work(left[a..], right[17 - a..], n, 0, make(9), &mut box, &mut right, 0, 7)
+                    for d in 0..n {
+                        let kept = left[a + d]
+                        left[a + d] = make(d * 8 + 300)
+                        if left[a + d] == kept { left[a + d] = make(d * 8 + 308) }
+                        h = h * 31 + work(left[a..], right[17 - a..], n, 0, make(9), &mut box, &mut right, 0, 7)
+                        left[a + d] = kept
+                    }
+                    h = state(h)
+                }
+                println("{} {}", n, h)
+            }
+            return 0
+        }
+        """
+}
+// One call with a range of n and slices of the given lengths.
+func once(first: str, second: str, n: str) -> str {
+    return put(put(put("""
+        func main() -> i32 uses /io/stdout:wo {
+            reset()
+            println("start {}", state(1))
+            println("{}", work(left[9..][0..FIRST], right[4..][0..SECOND], RANGE, 0, make(9), &mut box, &mut right, 0, 7))
+            println("{}", state(2))
+            return 0
+        }
+        """, "FIRST", first), "SECOND", second), "RANGE", n)
+}
+
+func types() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let all: [9]str = ["u8", "i8", "bool", "u16", "i16", "u32", "i32", "usize", "i64"]
+    for ty in all {
+        check(cat("fill: every length and offset, ", ty), around(ty, "for i in 0..n { xs[i] = c }", lengths()), 1, 0, "")
+        check(cat("copy: every length and offset, ", ty), around(ty, "for i in 0..n { xs[i] = ys[i] }", lengths()), 1, 0, "")
+        check(cat("compare: every length, offset and position, ", ty), around(ty, "for i in 0..n { if xs[i] != ys[i] { return i } }", different()), 1, 0, "")
+        let far: [6]str = ["1", "7", "15", "16", "17", "33"]
+        for d in far {
+            check(cat(cat("copy: overlap, the source is after the target by ", d), cat(", ", ty)), around(ty, "for i in 0..n { xs[i] = ys[i] }", overlap(true, d)), 1, 0, "")
+            check(cat(cat("copy: overlap, the target is after the source by ", d), cat(", ", ty)), around(ty, "for i in 0..n { xs[i] = ys[i] }", overlap(false, d)), 1, 0, "")
+        }
+    }
+    check("sum: every length and offset, u8", around("u8", "for i in 0..n { h += xs[i] as usize }", lengths()), 1, 0, "")
+    check("sum: every length and offset, usize", around("usize", "for i in 0..n { h += xs[i] }", lengths()), 1, 0, "")
+    check("sum: an item loop, u8", around("u8", "for x in ys[0..n] { h += x as usize }", lengths()), 1, 0, "")
+    check("sum: an item loop, usize", around("usize", "for x in ys[0..n] { h = h + x }", lengths()), 1, 0, "")
+}
+
+// Other ways to write the four shapes.
+func forms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let index: [14]str = ["i + k", "k + i", "i - k + 3", "i + 1", "SKIP + i", "i + SKIP - k + 1", "2 * k + i", "(k + i) + 1", "i + (3 - k)", "3 - (k - i)", "q.count + i", "(small as usize) + i", "i + q.data.len - 160", "i as usize"]
+    for form in index {
+        check(cat("index: the target at ", form), around("u8", put("for i in 0..n { xs[AT] = ys[i] }", "AT", form), lengths()), 1, 0, "")
+        check(cat("index: the source at ", form), around("u16", put("for i in 0..n { xs[i] = ys[AT] }", "AT", form), lengths()), 1, 0, "")
+    }
+    let place: [7]str = ["xs", "left", "box.data", "q.data", "whole", "own", "own.data"]
+    for name in place {
+        var before = ""
+        if name == "own" { before = "var own: [160]u8\nfor z in 0..160 { own[z] = 7; h += 1 }\n" }
+        if name == "own.data" { before = "var own: Box\nfor z in 0..160 { own.data[z] = 7; h += 1 }\n" }
+        var after = ""
+        if before != "" { after = put("\nh = digest(AT[..], h)", "AT", name) }
+        check(cat("place: fill ", name), around("u8", cat(before, cat(put("for i in 0..n { AT[i + k] = c }", "AT", name), after)), lengths()), 1, 0, "")
+        check(cat("place: copy from ", name), around("u8", cat(before, put("for i in 0..n { xs[i + k] = AT[i] }", "AT", name)), lengths()), 1, 0, "")
+        check(cat("place: compare with ", name), around("u8", cat(before, put("for i in 0..n { if ys[i] != AT[i] { return i } }", "AT", name)), different()), 1, 0, "")
+    }
+    let value: [8]str = ["0", "255", "c", "(k + 200) as u8", "c ^ 3", "small as u8", "q.data.len as u8", "(n * 3 + k) as u8"]
+    for v in value { check(cat("value: fill with ", v), around("u8", put("for i in 0..n { xs[i] = VALUE }", "VALUE", v), lengths()), 1, 0, "") }
+    check("value: fill with true", around("bool", "for i in 0..n { xs[i] = true }", lengths()), 1, 0, "")
+    check("value: fill with a negative number", around("i32", "for i in 0..n { xs[i] = -7 }", lengths()), 1, 0, "")
+    let body: [6]str = ["{ h = i; break }", "{ return h + i }", "{ h += 1 }", "{ h += i; continue }", "{ h += 5; other(&mut ys, left[3..90]) }", "{ h += i; xs = right[0..] }"]
+    for b in body { check(cat("compare: ", b), around("u8", cat("for i in 0..n { if xs[i] != ys[i] ", cat(b, " }")), different()), 1, 0, "") }
+    check("compare: the body changes a copy of the index", around("u8", "for i in 0..n { if xs[i] != ys[i] { var j = i; j += 5; h = h * 3 + j } }", different()), 1, 0, "")
+    check("compare: the body takes the address of a copy of the index", around("u8", "for i in 0..n { if xs[i] != ys[i] { if h > 99 { return h } var j = i; if j < 9 { fresh(&mut j) } h = h * 3 + j } }", different()), 1, 0, "")
+    check("item: copy", around("u8", "for i, x in ys[0..n] { xs[i + k] = x }", lengths()), 1, 0, "")
+    check("item: copy between overlapping slices", around("u8", "for i, x in ys[0..n] { xs[i] = x }", overlap(false, "3")), 1, 0, "")
+    check("item: compare on the left", around("u8", "for i, x in xs[0..n] { if x != ys[i] { return i } }", different()), 1, 0, "")
+    check("item: compare on the right", around("u8", "for i, x in xs[0..n] { if ys[i] != x { return i } }", different()), 1, 0, "")
+    check("item: an array", around("u8", "for i, x in right { box.data[i] = x }", lengths()), 1, 0, "")
+    check("range: an inclusive end", around("u8", "for i in 0..=n { xs[i] = ys[i] }", lengths()), 1, 0, "")
+    check("range: the start is not 0", around("u8", "for i in k..n { xs[i] = ys[i] }", lengths()), 1, 0, "")
+    check("range: the start is after the end", around("u8", "for i in 40..n { xs[i] = c }", lengths()), 1, 0, "")
+    check("range: a constant length", around("u8", "for i in 0..40 { xs[i] = ys[i + n] }", lengths()), 1, 0, "")
+    check("range: a constant length of 32", around("usize", "for i in 0..32 { xs[i] = ys[i + n] }", lengths()), 1, 0, "")
+    check("range: a constant length below 32 is not worth it", around("usize", "for i in 0..31 { xs[i] = ys[i + n] }", lengths()), 0, 0, "")
+    check("sum: h = h + (x)", around("u8", "for i in 0..n { h = h + (xs[i] as usize) }", lengths()), 1, 0, "")
+    check("sum: the total is a parameter with an address", around("u8", "fresh(&mut h)\nfor i in 0..n { h += xs[i] as usize }", lengths()), 1, 0, "")
+    check("sum: twice into one total", around("u8", "for i in 0..n { h += xs[i] as usize }\nfor x in ys { h += x as usize }", lengths()), 2, 0, "")
+    // Eight locals that are used more often take all registers, so the index,
+    // the limit and the total stay in memory.
+    let crowd = "var a: [9]usize\nvar b1 = n\nvar b2 = k\nvar b3 = n + 1\nvar b4 = n + 2\nvar b5 = n + 3\nvar b6 = n + 4\nvar b7 = n + 5\nvar b8 = n + 6\nfor t in 0..2 { for u in 0..2 { for v in 0..2 { for w in 0..2 { b1 += b2; b2 ^= b3; b3 += b4 * 3; b4 ^= b5; b5 += b6; b6 ^= b7; b7 += b8; b8 ^= b1 + b1; b1 += b3; b2 += b4; b5 += b7; b6 += b8 } } } }\n"
+    let after = "\nh += b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8"
+    check("memory: sum", around("u8", cat(crowd, cat("for i in 0..n { h += xs[i] as usize }", after)), lengths()), 1, 0, "")
+    check("memory: sum into a parameter", around("u8", cat(crowd, cat("for i in 0..n { total += xs[i] as usize }", after)), lengths()), 1, 0, "")
+    check("memory: sum of an item loop", around("usize", cat(crowd, cat("for x in xs[0..n] { total = total + x }", after)), lengths()), 1, 0, "")
+    check("memory: fill", around("u8", cat(crowd, cat("for i in 0..n { xs[i + k] = c }", after)), lengths()), 1, 0, "")
+    check("memory: copy", around("u8", cat(crowd, cat("for i in 0..n { xs[i + k] = ys[i] }", after)), lengths()), 1, 0, "")
+    check("memory: compare", around("u8", cat(crowd, cat("for i in 0..n { if xs[i] != ys[i] { h += i; break } }", after)), different()), 1, 0, "")
+    check("loops: one inside another", around("u8", "for turn in 0..3 { for i in turn..n { xs[i] = ys[i - turn] }\nh = h * 3 + turn }", lengths()), 1, 0, "")
+    check("loops: a semicolon ends the statement", around("u8", "for i in 0..n { xs[i] = c; }", lengths()), 1, 0, "")
+}
+
+// A range that ends outside a slice stops at the same element with the same
+// message.
+func ends() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let fault = ": index out of range\n"
+    let short: [6]str = ["0", "1", "15", "16", "17", "47"]
+    for n in short {
+        check(cat("trap: fill stops after ", n), around("u8", "for i in 0..n { xs[i] = c }", once(n, "90", "48")), 1, 70, fault)
+        check(cat("trap: the target of a copy stops after ", n), around("u16", "for i in 0..n { xs[i] = ys[i] }", once(n, "90", "48")), 1, 70, fault)
+        check(cat("trap: the source of a copy stops after ", n), around("u16", "for i in 0..n { xs[i] = ys[i] }", once("90", n, "48")), 1, 70, fault)
+        check(cat("trap: a sum stops after ", n), around("u8", "for i in 0..n { h += xs[i] as usize }", once(n, "90", "48")), 1, 70, fault)
+        check(cat("trap: the left side of a comparison stops after ", n), around("u8", "for i in 0..n { if xs[i] != left[9 + i] { return i } }", once(n, "90", "48")), 1, 70, fault)
+        check(cat("trap: the right side of a comparison stops after ", n), around("u8", "for i in 0..n { if left[9 + i] != xs[i] { return i } }", once(n, "90", "48")), 1, 70, fault)
+    }
+    check("trap: a negative offset", around("u8", "for i in 0..n { xs[i - 1] = c }", once("90", "90", "48")), 1, 70, fault)
+    check("trap: an offset that starts outside", around("u8", "for i in 0..n { xs[i] = ys[i + 100] }", once("90", "90", "48")), 1, 70, fault)
+    check("trap: an array", around("u32", "for i in 0..n { left[i + 130] = c }", once("90", "90", "48")), 1, 70, fault)
+    check("trap: both sides, the target fails first", around("u8", "for i in 0..n {\n    xs[i] =\n    ys[i]\n}", once("20", "20", "48")), 1, 70, fault)
+    check("no trap: the difference comes before the end of the slice", around("u8", "right[30] = 1\nleft[39] = 2\nfor i in 0..n { if xs[i] != ys[i] { return i } }", once("40", "35", "48")), 1, 0, "")
+}
+
+// A little-endian number of n bytes at b[at].
+func word(b: []u8, at: usize, n: usize) -> usize {
+    var v: usize = 0
+    for i in 0..n { v = v | ((b[at + i] as usize) << (8 * i)) }
+    return v
+}
+// Where the writable memory of folder/program ends, from its ELF64 header, or 0.
+func memoryEnd() -> usize uses /fs:ro {
+    var head: [512]u8
+    let file = fs.open_ro(path("program"))
+    if file.err != 0 { return 0 }
+    let got = fs.pread(file.val, 0 as u64, head[0..head.len])
+    fs.close(file.val)
+    if got.err != 0 || got.val < 64 { return 0 }
+    let size = word(head, 54, 2)
+    var end: usize = 0
+    for i in 0..word(head, 56, 2) {
+        let p = word(head, 32, 8) + i * size
+        if p + 56 > got.val { return 0 }
+        // Type 1 is a segment that the kernel loads, and flag 2 makes it writable.
+        if word(head, p, 4) == 1 && (word(head, p + 4, 4) & 2) != 0 { end = word(head, p + 16, 8) + word(head, p + 40, 8) }
+    }
+    return end
+}
+// The slice s has 10 elements and ends with the array `last`, which is the
+// last variable of the program. The range has 40.
+func atTheEnd(length: usize, loop: str) -> str {
+    let n = digits(length)
+    var head = cat("pkg app\nvar pad: [64]u8\nvar last: [", n)
+    head = cat(head, "]u8\nfunc main() -> i32 {\n    let s = last[")
+    head = cat(head, cat(digits(length - 10), cat("..", n)))
+    head = cat(head, "]\n    var n: usize = 40\n    if pad[0] != 0 { n = 41 }\n    var h: usize = 0\n    ")
+    return cat(head, cat(loop, "\n    return (h & 1) as i32\n}\n"))
+}
+// A step must not touch an element after the end of a slice, also when the
+// index check stops the program right after it. The program cannot show such
+// an element once it has stopped, so the slice ends where the memory of the
+// program ends: a step past it is a memory fault (status 139) and not the
+// message of the index check (status 70).
+func edge(what: str, loop: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let empty: [0]str = []
+    var ok = build(atTheEnd(8192, loop), "--proof-opt=on", "--simd=auto") == 0
+    // Lengthen `last` until the memory ends with a page.
+    let length = 8192 + (4096 - memoryEnd() % 4096) % 4096
+    ok = ok && build(atTheEnd(length, loop), "--proof-opt=on", "--simd=auto") == 0
+    let end = memoryEnd()
+    if !ok || end == 0 || end % 4096 != 0 { eprintln("{}: the memory of the program ends at {}, not at the end of a page", what, end); ok = false }
+    if ok {
+        let rc = run(path("program"), empty[..])
+        if rc != 70 || !str.ends_with(text(), ": index out of range\n") { eprintln("{}: exit {} expected 70 and the message of the index check", what, rc); ok = false }
+    }
+    ok = ok && counted(what, atTheEnd(length, loop), "--simd=auto", 1)
+    verdict(what, ok)
+    used = mark
+}
+func edges() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    edge("end of memory: fill", "for i in 0..n { s[i] = 7 }")
+    edge("end of memory: the target of a copy", "for i in 0..n { s[i] = pad[i] }")
+    edge("end of memory: the source of a copy", "for i in 0..n { pad[i] = s[i] }")
+    edge("end of memory: sum", "for i in 0..n { h += s[i] as usize }")
+    edge("end of memory: comparison", "for i in 0..n { if s[i] != pad[i] { h += 1 } }")
+}
+
+// Loops that differ from a shape in one point. They keep one element at a
+// time and give the same result.
+func others() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let u8Loops: [36]str = [
+        "for i in 0..n { xs[i] = c; h += 1 }",
+        "for i in 0..n { h += 1; xs[i] = c }",
+        "for i in 0..n { xs[i] = ys[i]; ys = left[0..] }",
+        "for i in 0..n { xs[i] = ys[i]; other(&mut ys, left[5..]) }",
+        "for i in 0..n { if xs[i] != ys[i] { return i } h += 1 }",
+        "for i in 0..n { if xs[i] != ys[i] { return i } else { h += 1 } }",
+        "for i in 0..n { if xs[i] == ys[i] { return i } }",
+        "for i in 0..n { if xs[i] != c { return i } }",
+        "for i in 0..n { xs[i * 2] = c }",
+        "for i in 0..n { xs[i + i] = c }",
+        "for i in 0..n { xs[70 - i] = ys[i] }",
+        "for i in 0..n { xs[i] = ys[n - 1 - i] }",
+        "for i in 0..n { xs[i / 2] = ys[i] }",
+        "for i in 0..n { xs[i] = ys[i % 9] }",
+        "for i in 0..n { xs[i] = ys[i & 31] }",
+        "for i in 0..n { xs[(i as u8) as usize] = c }",
+        "for i in 0..n { xs[i] = ys[k] }",
+        "for i in 0..n { xs[k] = ys[i] }",
+        "for i in 0..n { xs[i] = i as u8 }",
+        "for i in 0..n { xs[i] = c + (i as u8) }",
+        "for i in 0..n { xs[i] = ys[i] + 1 }",
+        "for i in 0..n { xs[i] = c / 3 }",
+        "for i in 0..n { xs[i] += c }",
+        "for i in 0..n { xs[i] ^= ys[i] }",
+        "for i in 0..n { h -= xs[i] as usize }",
+        "for i in 0..n { h = h * 2 + (xs[i] as usize) }",
+        "for i in 0..n { h += xs[(i + h) % 90] as usize }",
+        "for i in 0..n { h += (xs[i] as usize) * 2 }",
+        "for i in 0..n { h += ((xs[i] as i8) as i64) as usize }",
+        "for i in 0u32..(n as u32) { xs[i as usize] = c }",
+        "for i in 0i64..(n as i64) { xs[i as usize] = c }",
+        "for i, x in ys[0..n] { xs[(x & 63) as usize + i] = x }",
+        "for i, x in ys[0..n] { xs[i] = x + 1 }",
+        "for i, x in ys[0..n] { if x != x { return i } }",
+        "for x in ys[0..n] { h += h + (x as usize) }",
+        "defer { for i in 0..n { left[i] = 5 } }",
+    ]
+    for loop in u8Loops {
+        // An item that differs from itself is still a comparison.
+        var want: usize = 0
+        if str.contains(loop, "x != x") { want = 1 }
+        check(cat("element loop: ", loop), around("u8", loop, lengths()), want, 0, "")
+    }
+    check("element loop: a sum of signed bytes", around("i8", "for i in 0..n { h += xs[i] as usize }", lengths()), 0, 0, "")
+    check("element loop: the total is in the index", around("u8", "for i in 0..n { h += xs[i + h - h] as usize }", lengths()), 0, 0, "")
+    check("element loop: the item is in the index", around("usize", "for i, x in ys[0..n] { xs[i + x - x] = x }", lengths()), 0, 0, "")
+    check("element loop: a sum of 4 bytes as the index", around("u8", "for i in 0..n { xs[(small + (i as u32)) as usize] = c }", lengths()), 0, 0, "")
+    check("element loop: a narrow offset", around("u8", "for i in 0..n { xs[i + small] = c }", lengths()), 0, 0, "")
+    check("element loop: a comparison of 2 bytes with 1", around("u16", "for i in 0..n { if xs[i] != bytes[i] { return i } }", lengths()), 0, 0, "")
+    check("element loop: a sum into another variable", around("u8", "for i in 0..n { box.before += 0; seen = seen + (xs[i] as usize) }", lengths()), 0, 0, "")
+    check("element loop: a comparison with a method", around("u8", "for i in 0..n { if xs[i] != ys.as_str()[i] { return i } }", lengths()), 0, 0, "")
+    check("element loop: a branch of par", around("u8", "par {\n{ for i in 0..70 { left[i] = 5 } }\n{ for i in 0..70 { right[i] = 6 } }\n}", lengths()), 0, 0, "")
+}
+
+func budget(source: str, bytes: usize) -> str {
+    return put(source, "func work(", cat("@budget(stack = ", cat(digits(bytes), "B)\nfunc work(")))
+}
+func digits(n: usize) -> str {
+    var d: [20]u8
+    var at: usize = 20
+    var rest = n
+    while at == 20 || rest != 0 { at -= 1; d[at] = 48u8 + ((rest % 10) as u8); rest = rest / 10 }
+    return cat(d[at..20].as_str(), "")
+}
+// Builds that must keep one element at a time.
+func builds() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let empty: [0]str = []
+    let loops = "for i in 0..n { xs[i] = c }\nfor i in 0..n { xs[i] = ys[i] }\nfor i in 0..n { if xs[i] != ys[i] { h += 1 } }\nfor x in xs { h += x as usize }"
+    let source = around("u8", loops, lengths())
+    check("build: four loops", source, 4, 0, "")
+    var ok = same("--simd=scalar", source, "--simd=scalar", 0, "") && counted("--simd=scalar", source, "--simd=scalar", 0)
+    verdict("build: --simd=scalar", ok)
+    verdict("build: --proof-opt=off", counted("--proof-opt=off", source, "--proof-opt=off", 0))
+    ok = counted("--platform=linux/arm64", source, "--platform=linux/arm64", 999)
+    verdict("build: --platform=linux/arm64 reports no vector code", ok)
+
+    ok = same("--tape", source, "--proof-opt=on", 0, "")
+    let plain = cat(text(), "")
+    let tape = path("run.tape")
+    let record: [2]str = [cat("KUDA_RECORD=", tape), path("program")]
+    let replay: [2]str = [cat("KUDA_REPLAY=", tape), path("program")]
+    ok = ok && counted("--tape", source, "--tape", 0)
+    ok = ok && run("/usr/bin/env", record) == 0 && text() == plain && run("/usr/bin/env", replay) == 0 && text() == plain
+    verdict("build: --tape", ok)
+
+    // The report has one source_elem line for each loop. An iteration that a
+    // step skipped would be missing.
+    let few = around("u8", loops, once("50", "50", "40"))
+    ok = counted("--instrument=counts", few, "--instrument=counts", 0) && run(path("program"), empty[..]) == 0
+    let report = text()
+    let want: [4]str = ["t.work:source_elem#0 line=33 count=40", "t.work:source_elem#1 line=34 count=40", "t.work:source_elem#2 line=35 count=40", "t.work:source_elem#3 line=36 count=50"]
+    for line in want { if !str.contains(report, line) { eprintln("missing: {}", line); ok = false } }
+    verdict("build: --instrument=counts counts every iteration", ok)
+
+    // The smallest stack budget that holds for the element loops holds with
+    // vector code too.
+    var least: usize = 0
+    var bytes: usize = 400
+    while bytes > 0 {
+        if build(budget(source, bytes), "--proof-opt=off", "--simd=auto") != 0 { break }
+        least = bytes
+        bytes -= 8
+    }
+    check(cat("build: the smallest stack budget, ", digits(least)), budget(source, least), 4, 0, "")
+    used = mark
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_vector path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-vector.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    types()
+    forms()
+    ends()
+    edges()
+    others()
+    builds()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 { return 1 }
+    println("{} passed, {} failed", passed, failed)
+    if failed != 0 { return 1 }
+    return 0
+}

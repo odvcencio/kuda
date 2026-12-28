@@ -5,6 +5,155 @@ All notable changes to Kuda (`δ&`) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `kuda check` and `kuda verify` in the self-hosted compiler give the verdict of `kuda build`. After the checker passes, they check the imported packages and compile the program in memory, without writing a file. Many programs used to pass `kuda check` and stop `kuda build`, for example with a misuse of an imported function or an undefined variable. See "What `check` compiles" in `kudac/standalone/README.md`.
+  - `kuda check file.kd` does the same when the file declares `func main`. Any other single file is read by the checker only.
+  - A package without `func main` passes `kuda check` when each of its functions compiles. `kuda build` still needs a `main`.
+  - A form of the language that the native compiler cannot build gets the new code `KD2415` and the text `not supported by the native compiler yet:` with the name of the form. `kuda check` used to accept these programs.
+  - Each error that `kuda build` finds in a program now has a code, and several texts changed. Messages about a compiler limit or a build option still have none. A script that compares the old text of a message needs an update.
+  - `kuda check <dir>` accepts scripts that start with `#!`, as `kuda build` does.
+  - `kuda check` of a program checks `@assert_fact` and stops with `KD3403` or `KD3404`, as `kuda build` does.
+  - For macOS, `par`, `chan`, `alt` and `net` are refused with `KD2415` and a text such as `par on darwin/arm64`.
+- In the self-hosted compiler, a comparison of the `.err` of a typed result with a number other than 0 stops the build with the new code `KD3211`. The error of an enum is a code that names the variant, so `r.err == 22` was false for every enum error without a message. Compare `.err` with 0, or match the result. `fail r.err` on a typed result stops the build with `KD3210`; it used to stop the program with status 70.
+- `kuda test` in the self-hosted compiler runs tests. It used to list them and exit with status 0, even when a test would fail. It now builds the `test` blocks of a file or a package directory, runs each one in its own process, prints `PASS` or `FAIL` per test and a summary such as `tests=3 passed=2 failed=1`, and exits with status 1 when a test fails. `kuda test --list` prints the old listing. See "Run tests" in `kudac/standalone/README.md`.
+- `kuda check` and `kuda build` in the self-hosted toolchain accept a package of up to 1,048,576 bytes of source. The limit was 262,144 bytes.
+  - A package above the limit is refused with its name, its size and the limit.
+  - A source that fills a table of the checker or the compiler gets a message that names the table, its limit and the position. Some of these sources used to get a false `KD1001` syntax error.
+  - A tree whose `kudac/standalone` package is larger than 262,144 bytes needs a compiler with this change. The 0.15.1 release cannot build it. See "Size limits" in `kudac/standalone/README.md`.
+- `kuda build -o` and `kuda run` accept files that contain `test` and `verify` blocks and leave the blocks out of the program. They used to stop with `near 'test': var`.
+- The self-hosted compiler rejects eight ways a program could read zero or drop a failure without saying so. See "Rules that reject a silent zero" in `kudac/standalone/README.md` and section 3.5 of `docs/SPEC.md`.
+  - `KD3203` now covers a discarded `-> !T` or bare `!` result.
+  - `KD2016` reports a function that can end without returning its declared value.
+  - `KD2018` reports a declaration with no initializer whose type has no zero value.
+  - `KD2301` now covers a `match` on literals with no default arm.
+  - `KD2402` now covers an implicit integer conversion that can lose values.
+  - `KD2017` reports a read of `.val` with no presence test in force.
+  - `KD2002` now covers an unknown `{name}` field in a print call.
+  - `KD3007` now follows calls from `par` branches to package variables. `@guarded` marks a variable that the program serializes itself.
+- A diagnostic line from the self-hosted `check`, `build`, `run`, `lint` and `verify` now ends with a message, for example `m.kd:4:5: KD2402 at byte 77: implicit conversion can lose values: add a cast`. `--json` output is unchanged.
+- A program built by the self-hosted compiler writes the cause to standard error when an `assert`, a bounds check or an integer division by zero fails, for example `calc.kd:4: assertion failed: Add(2, 2) == 5`. Exit statuses are unchanged. Linux/arm64 package builds still stop without a message. See "Messages from a failed check at runtime" in `kudac/standalone/README.md`.
+- Linux/amd64 programs built by the self-hosted package compiler run faster, because hot scalar locals now live in registers. Four small benchmarks take 28% to 58% of their previous time, and the compiler compiles itself in 581 ms instead of 2,968 ms. Linux/arm64 output is unchanged. See "Speed of Linux/amd64 programs" in `kudac/standalone/README.md`.
+- Linux/amd64 programs built by the self-hosted package compiler run faster again. Compared with register locals alone, recursive Fibonacci takes 30 ms instead of 112 ms, a prime sieve 117 ms instead of 144 ms, and the compiler compiles the same version of its source in 471 ms instead of 596 ms. Linux/arm64 output is unchanged. See "Speed of Linux/amd64 programs" in `kudac/standalone/README.md`.
+  - Scalar arguments and results travel in registers, and a function gets only the stack frame that it needs. Most `@budget(stack = ...)` estimates get smaller.
+  - The compiler leaves out an index or division check when it can prove that the check cannot fail. `kuda build --proof-opt=off` keeps every check, and `--proof-opt=count` prints how many were left out.
+  - Very small functions are expanded at their calls. With `--pgo`, functions of up to 120 tokens that the report shows to be hot are expanded too.
+  - `kuda facts` marks a function whose calls were all expanded with `"expanded": true`. It has no code, no frame and no address, and it is not among the `calls` of its callers. A function with `@assert_fact` is never expanded. `frame_bytes` and `stack_bytes_max` count 8 bytes for a call where the function keeps no frame pointer, and 16 as before where it does.
+  - A program built with `--tape` keeps a frame pointer and a slot for every parameter and expands nothing, because a stop in a replay reads them. `@budget(stack = ...)` is checked on the frames of the normal build, so a budget that holds there holds with `--tape`.
+- Linux/amd64 programs built by the self-hosted package compiler handle 16 bytes per step in four kinds of `for` loop over an array or slice: fill (`xs[i] = c`), copy (`xs[i] = ys[i]`), compare (`if xs[i] != ys[i] { ... }`) and sum (`h += xs[i] as usize`). With 1 MiB of bytes these loops take 6% to 11% of their previous time. A program gives the same results, messages and exit statuses as before, also for overlapping slices and for a range that ends outside a slice. Linux/arm64 output is unchanged. See "Loops that handle 16 bytes per step" in `kudac/standalone/README.md`.
+  - Fill, copy and compare work on `bool` and on integers of 1, 2, 4 and 8 bytes. A sum works on `u8`, `usize` and `u64`.
+  - Each such loop adds 55 to 150 bytes of code, so an `@assert_fact(code_bytes ...)` near its limit can need a new number.
+  - `--simd=scalar` turns this off. It used to have no effect. `--proof-opt=off`, `--tape` and `--instrument=counts` keep one element at a time too.
+  - `--proof-opt=count` prints a second line, with the number of loops that got this code.
+- macOS programs built by the self-hosted package compiler with `--platform=darwin/arm64` run faster. On one Apple Silicon Mac a prime sieve takes 105 ms instead of 653 ms, recursive Fibonacci 37 ms instead of 266 ms, an FNV hash 192 ms instead of 714 ms, a matrix multiplication 19 ms instead of 124 ms, and the compiler compiles itself in 396 ms instead of 2,715 ms. Output for Linux/amd64 and Linux/arm64 is unchanged. See "Speed of macOS programs" in `kudac/standalone/README.md`.
+  - Scalar locals live in registers, scalar arguments and results travel in registers, a function gets only the stack frame that it needs, proven index and division checks are left out, and small functions are expanded at their calls. Checks that can fail keep their message, line and exit status.
+  - `--pgo` and `--proof-opt` now work for macOS programs. They used to have no effect there.
+  - `@assert_fact` and `@budget(stack = ...)` measure the new code when you build for macOS. Most frames, code sizes and numbers of checks are smaller, so an assertion such as `frame_bytes == 128` can need a new number.
+  - `scripts/test_kudac_darwin.kd` takes a folder as a second argument and then runs ten test programs on the machine it runs on, for example on a Mac.
+- The self-hosted compiler keeps two instances of a generic type apart. A program that mixed them, for example by passing a `&Pos<World>` where a `&Pos<View>` is expected, used to build. It now stops, and the message names both types.
+- The self-hosted compiler rejects an operator on a struct, such as `pos + 8`, `-pos` or `ready && pos`. Some of these programs used to build and compute wrong values.
+- The self-hosted compiler requires a reference for a `&T` or `&mut T` parameter. A number, a reference to another type, and `&x` for a `&mut` parameter now stop with `KD2015`, and the message names both types. Such a program used to build. With a number it stopped with a memory fault or read other bytes, and with `&x` the function changed a value that its caller lent for reading. `&mut x` is still accepted for a `&T` parameter. See "Arguments for reference parameters" in `kudac/standalone/README.md`.
+- `kuda check` and `kuda build` in the self-hosted compiler refuse a program that changes a value which it holds for reading only. Such a program used to build and change the value. See "Stores through something held for reading only" in `kudac/standalone/README.md`.
+  - `KD3005` reports a store through a `&T`, to an element of a `[]T` or a `str`, and to a `let`, a parameter or a loop variable or a part of it. It also reports `&mut x` for any of these, and an array in a `let` that is passed as `[]mut T`.
+  - `KD2015` reports a `[]T` where a `[]mut T` is expected, a method with a `&mut` receiver on a read-only value, and `&i64` for an atomic store. `[]mut T` is still accepted for `[]T`. Messages now write `[]mut T` for a writable slice.
+  - To allow a store, use `var`, `mut` before the name of a parameter, `&mut T` or `[]mut T`. A parameter of type `&mut T` or `[]mut T` can still take another reference.
+  - The Go-based compiler accepts some of these programs. The README lists them.
+- Parentheses around the target of a store no longer hide it from the self-hosted checker. `(n) = 1` now gets `KD3306`, `KD3007` and `KD2402` where `n = 1` gets them. These programs used to build.
+- `kuda lsp` in the self-hosted compiler checks a document together with the other `.kd` files of its package, read from disk. A name or a type that another file of the package defines no longer gets `KD2002` or `KD2005`. A check now takes time in proportion to the size of the package: about 90 ms for a 459 KB package on one x86-64 host.
+  - A folder is a package under the rule of the lenses. In a folder of scripts, each document is still checked alone.
+  - If another file does not parse or cannot be read, or the other files are larger than 1,048,576 bytes, the document is checked alone without `KD2002` and `KD2005`.
+
+### Added
+
+- `@realtime(max_stack = 4KiB, alloc = 0)` before a function is verified by the self-hosted `kuda check`, `build`, `run`, `test` and `facts`. The function and everything that it can call must fit the stack, take no memory from an arena, make no blocking system call and use no channel, `par`, `alt`, network call or `os.exit`. The attribute used to be ignored, so a program that breaks its own promise used to build and now stops. See "Verify a realtime function" in `kudac/standalone/README.md`.
+  - The message names the function and the calls from it to the cause: `KD3405 mix is @realtime but can block in the system call write: mix -> log -> system.printText`. `KD8003` reports the stack in bytes, or a recursive call.
+  - `KD3406` reports an attribute that the compiler cannot verify, such as `@realtime(deadline = 2ms)` or `alloc = 4KiB`.
+  - Only `clock_gettime` and `getpid` are allowed as system calls. The README lists the 44 calls that are refused.
+  - The attribute changes no byte of a program that passes. It works for Linux on amd64 and arm64 and for macOS.
+  - The Go-based compiler does not read the arguments: `max_stack` sets no limit there, and it takes the stack limit from `@budget(stack = ...)`.
+- Generic functions in the self-hosted compiler infer their type arguments from struct parameters such as `Box<T>`, from references and slices of them, and from the type that the call must produce. Calls that passed a generic struct by value used to stop with `missing type argument`.
+  - A type parameter can appear in no field, so `Pos<World>` and `Pos<View>` can be different types with one layout. See "Phantom type parameters" in section 5.1 of `docs/SPEC.md`.
+  - Methods on generic structs can use the parameters of the receiver, as in `func (b: Box<T>) Get() -> T`.
+  - `kuda check` reports a mismatch between two instances as `KD2015` and names both types, also for a generic type from an imported package. It reports a parameter that it cannot infer as `KD2503`.
+- `std.space` in the self-hosted compiler defines positions, directions, transforms and colours whose types name their space. Mixing two spaces does not build. Blending is defined for linear colours only. The Go-based toolchain does not include this module yet.
+- `kuda build` in the self-hosted compiler compiles typed errors: `T ! E`, `T ! (A | B)`, `fail E.Variant`, `?` into a wider set, and `match` on a result. Until now `kuda check` accepted these programs and `kuda build` stopped. See "Typed errors" in `kudac/standalone/README.md`.
+  - Error enums can come from other packages, and their variants can carry data.
+  - `match` also works on an untyped `!T` result, with the arm `.Errno(code)`.
+  - A `main` that returns a typed error exits with the position of the error type in its set.
+  - `.context()` traces are not supported in a package build, which stops with a message.
+- `kuda build --seal` in the self-hosted compiler makes a Linux/amd64 program that installs a seccomp filter before `main` runs. The filter allows only the system calls that the compiler emitted for that program. Any other call kills the process.
+  - A program whose `main` declares no write access to `/fs` also denies itself file writes with Landlock (Linux 6.2 or later). `--seal=seccomp` omits this step.
+  - The build writes the capability rows, operations and allowed system calls to `<output>.seal.json`.
+  - `--seal-deny=name,...` removes system calls from the list.
+  - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
+- `kuda build --platform=darwin/arm64` in the self-hosted compiler makes programs for macOS on Apple Silicon. The compiler writes the Mach-O file and its ad-hoc signature itself, on Linux or on a Mac.
+  - Files, child processes, standard input, clocks, `kuda run` and `kuda test` work, and the compiler builds itself on a Mac.
+  - Programs that use `par`, `chan`, `alt` or `net` stop at build time, and so do `--seal`, `--tape` and `--instrument=counts`. The message names the feature and the platform.
+  - `kuda targets` lists the platforms and what each one leaves out.
+  - Output for Linux/amd64 and Linux/arm64 is unchanged. See "Build for macOS on Apple Silicon" in `kudac/standalone/README.md`.
+- `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
+  - With `KUDA_RECORD=<file>` the program runs normally and writes the result of each system call to a new file. With `KUDA_REPLAY=<file>` it repeats the run from that file: same output, same exit status. The clock, environment, arguments, files, standard input and child results come from the file. A replay changes no file and starts no process.
+  - A replay that asks for something else, and a tape that was cut or changed, stop the program with a message and status 72.
+  - Programs that use `par`, `chan`, `alt` and `net` replay too, so a server can record a session with its clients and repeat it without them and without a network. A tape build runs all branches on one thread, whatever `@budget(threads = N)` says.
+  - `kuda tape list <file>` prints the system calls on a tape. `kuda tape diff <a> <b>` prints the first call in which two tapes differ, and exits with status 1 if there is one. Both report a damaged tape with status 2.
+  - `--tape` works with `--seal`. The manifest then also lists the calls that the recorder makes itself, and says so.
+  - Programs that use `proc.exec` are refused at build time, and so is Linux/arm64.
+  - A replay can show where the program is. `KUDA_REPLAY_UNTIL=<n>` stops before event `n`, and `KUDA_REPLAY_BREAK=<file>:<line>[:<count>]` stops at a line that makes a call. A stop prints the file, line and function, the callers, the `par` branch and the simple locals, and exits with status 73. `KUDA_REPLAY_TRACE=<file>` writes the place of every event. A divergence and a failed check print the place and the callers too. This makes a tape build about 20 KB larger, plus 9 to 12 bytes for each call in the source. See "Look inside a replay" in `kudac/standalone/README.md`.
+  - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
+- `kuda facts <package>` in the self-hosted compiler prints what each function costs: bytes of code, frame and deepest stack, direct calls, run-time checks, loops, use of an arena and the system calls that it can reach. It writes no file. See "See what each function costs" in `kudac/standalone/README.md`.
+  - `kuda build --facts` writes the same numbers to `<output>.facts.json`. The program is the same as without the option.
+  - `@assert_fact(frame_bytes <= 64)` before a function stops `kuda build` and `kuda run` with `KD3403` when the measured value is another. `KD3404` reports an assertion that the compiler cannot check. Until now a package build ignored all of these except `fused`, so a source with an assertion such as `vectorized == true` that used to build now stops.
+  - `kuda lsp` answers `textDocument/codeLens` with these costs above each function of a saved document.
+- `kuda test --fn Name` runs only the tests that reach the function `Name`. `kuda test --changed` runs only the tests whose code changed since they last passed, using digests in `.kuda/test-digests`.
+- `kuda build --pgo=<file>` in the self-hosted package compiler reads a report from `--instrument=counts` and uses the measured loop counts to choose which locals get registers on Linux/amd64. It rejects a file that is not a counts report with `KD3402`.
+- `kuda lint --strict` in the self-hosted toolchain reports three one-spelling rules: `KD7015` (`x = x + y`), `KD7016` (`module` as the package clause) and `KD7017` (`{name}` in a string outside a print call). Plain `kuda lint` is unchanged.
+- The self-hosted `kuda` binary now serves `kuda lsp` and `kuda mcp` itself. Both use standard input and output and take no options. See "Serve an editor or an agent" in `kudac/standalone/README.md`.
+  - `kuda lsp` publishes diagnostics and answers hover, document symbol and formatting requests. It accepts incremental changes and holds 128 documents of up to 262,144 bytes each. It publishes `KD1000` for a document that it cannot check completely.
+  - `kuda mcp` offers `kuda_check`, `kuda_lint`, `kuda_fmt`, `kuda_verify`, `kuda_symbols` and `kuda_api`, and answers `ping`.
+- The VS Code extension works with the self-hosted `kuda lsp`. It now registers only the features that the server announces. It used to stop during activation when the server had no completion. Nothing changes with the Go-based server.
+- `@deprecated("message")` marks a function that has a replacement. The self-hosted tools report each call as `KD7018` with the message. `kuda lint file.kd` covers one file and fails only with `--strict`. `kuda check <dir>` covers the package and its imports, as warnings that keep the exit status. See section 3.6 of `docs/SPEC.md`.
+- Standard library functions that return an optional instead of `-1`, `0`, `text.Bad()` or an invalid date. The old names keep their behavior and are marked `@deprecated`.
+  - `std.text`: `FindByte`, `FindLastByte`, `Find`, `FormatU64`, `FormatI64`, `FormatHexU64`, `FormatF64`, `EncodeBase64`, `DecodeBase64`, `EncodeBase64Url`, `DecodeBase64Url`, `EscapeHtml`, `EncodeUrl`, `DecodeUrl`, `DecodeForm`. The free builder functions such as `AppendStr` are deprecated for the `StringBuilder` methods.
+  - `std.sort`: `Search`.
+  - `std.path`: `JoinInto`, `CleanInto`.
+  - `std.time`: `CivilDate.Days`, `DateFromDays`, `CivilDate.FormatISO`, `Instant.FormatRFC3339`.
+- Standard library functions that read input name the cause of a failure in a typed error, `T ! E`. Pass it on with `?`, or name each cause in a `match`. `stdlib/README.md` has the rule that decides between an optional and a typed error.
+  - `std.text`: `ParseUint`, `ParseInt`, `ParseHex` and `ParseFloat` fail with `NumberErr`, `NextCodepoint` with `Utf8Err`, and `FromBase64`, `FromBase64Url`, `FromUrl` and `FromForm` with `CodecErr`.
+  - `std.json`: `ReadString`, `ReadBool`, `ReadI64`, `ReadValue` and `Field` fail with `JsonErr`, which holds the offset. `JsonText` returns the finished text of a writer.
+  - `std.path`: `Normalize`. `std.time`: `ParseDate`, `ParseTimestamp`, `ParseInstant`.
+  - `std.decimal`: `Dec64.Add`, `Dec64.Sub`, `Fee`, `Discount` and `Share` report different scales, overflow and a division into no parts. The older functions wrap or return 0.
+  - `std.wire`: `CheckGsxmHeader`, `CheckCellbinHeader`, `DecodeUvarint`, `ByteReader.Check` and `ByteWriter.Written`. `EncodeUvarint` returns an optional.
+  - `std.http`: `Receive`, `Decode`, `Range`, `QueryValue`, `FormValue` and `Listener.AcceptClient`. `std.http` programs that parse a request now build with the self-hosted compiler. They used to stop with `expected identifier`.
+  - The 36 functions that these replace keep their behavior and are marked `@deprecated`. Five of them, `DecodeBase64`, `DecodeBase64Url`, `DecodeUrl`, `DecodeForm` and `path.CleanInto`, are themselves new in this release.
+
+### Fixed
+
+- In programs built by the self-hosted compiler, `==` and `!=` on two slices compare every element. They used to compare as many bytes as the slices had elements, so two `[]u32` of four elements that differed in the second, third or last element were equal. Linux/amd64, Linux/arm64 and macOS programs had this fault. Slices of `u8` and `str` were not affected. See "Comparisons of slices and text" in `kudac/standalone/README.md`.
+  - `kuda check` and `kuda build` refuse a slice or a `str` compared with a number, a `bool` or an array, and slices of two element types, with `KD2015`. These programs used to build and stop with a memory fault, or give a wrong answer.
+  - Slices of structs, floats, arrays and slices have no `==` or `!=`, and the message says to compare the elements in a loop. They used to compare bytes.
+  - A `match` on a slice follows the same rules.
+  - The Go-based compiler still has the old behavior.
+- The self-hosted compiler refuses three more programs that used to build and give a wrong value. See "Rules that reject a silent zero" in `kudac/standalone/README.md`.
+  - A value as the last expression of a function, such as `func f() -> i32 { 5 }`, stops the build with `KD2415` and the text `write return before it`. The function used to return 0. The Go-based compiler returns the value.
+  - A float stored into an integer without a cast, such as `let n: i32 = m` with `m: f64`, stops with `KD2402`. It used to drop the fraction. The Go-based compiler refuses it with `KD2015`.
+  - A struct, an array, an optional or a result as an argument of `println` stops with `KD2015`. It used to print an address.
+- `kuda build` in the self-hosted compiler gave three wrong results without a message. Each one now agrees with the Go-based compiler. See "Match patterns and lines that start with an operator" in `kudac/standalone/README.md`.
+  - Alternatives in a `match` on a number: `1 | 2 => 10` was read as the pattern 3, so the arm was taken for 3 and never for 1 or 2.
+  - A `match` on text or bytes compared addresses, so an arm such as `"ab" => 1` was never taken. It now compares the content. The Go-based compiler does not build this form.
+  - A line that starts with a binary operator ended the statement before it: after `let sum = a` and a line `+ b`, `sum` was `a`. The line now continues the expression. A line such as `*p = 7` still starts a statement.
+  - A `match` pattern of another type than the value now stops the build with `KD2015`, and a `match` on a struct, an array or an optional with `KD2415`.
+- `kuda build` in the self-hosted compiler refuses `fail E.Variant` in an untyped `-> !T` function (`KD3210`). It used to store the number of the variant, so the first variant, number 0, returned success. Name the enum in the result type instead: `-> T ! E`. The build also refuses `fail` with text or another value that is not a number.
+- `kuda check` in the self-hosted compiler finds error mistakes that it used to accept:
+  - a `match` on an untyped `!T` result that misses a case (`KD3201`),
+  - an arm that can never match, such as a variant of an enum outside the set (`KD3206`), and an unknown variant in an arm (`KD2302`),
+  - `?` on a system call in a function whose error set has no `Errno` (`KD3202`),
+  - `fail` with a variable of a type outside the set (`KD3210`).
+- `kuda check` in the self-hosted compiler no longer reports `KD3210` for `fail r.err` with `Errno` in the set, or for `fail` with an enum from another package. `kuda test` no longer reports `KD3202` for `?` on a typed result in a `test` block.
+- Package-level text, bytes and float constants and variables in the self-hosted compiler now hold their value. Before, `const greeting: str = "hello"` crashed the program when it was printed, `const greeting = "hello"` read as `0`, `const half: f64 = 0.5` held the integer `5`, and `const magic: []u8 = b"KUDA"` did not build. See "Constants and float output" in `kudac/standalone/README.md`.
+- `println` and the other print calls in the self-hosted compiler now write a float as its whole part and six decimal places, the format of the Go-based compiler. Before, they wrote the 64 bits of the float as an integer: `println(0.5)` printed `4602678819172646912`.
+
 ## [0.14.0] - 2026-12-27
 
 Go-style module-path imports, `std/http` standard library module (clean Go:Kuda :: GoSX:Shimu boundary), canonical grouped `import (...)` formatting, and C23/`kudac` compiler fixes.

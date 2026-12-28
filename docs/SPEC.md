@@ -275,6 +275,75 @@ a one-byte tag followed by either a byte or an `i64` puts both values at
 offset 8. The union occupies 16 bytes. Layout follows by-value dependencies
 regardless of declaration order. Break recursive storage with a reference.
 
+### 3.5 No silent zero
+
+A program must not obtain zero where it did not write zero, and must not
+drop a failure. The self-hosted compiler enforces the rules below in
+`check`, `verify` and `build`. The frozen Go compiler does not.
+
+1. **A fallible result is used.** A call that can fail cannot stand as a
+   statement, for `-> T ! E`, `-> !T` and bare `!` alike (`KD3203`).
+   Propagate it with `?`, handle it, or write `let _ = call()`.
+2. **A function that declares a value returns one.** Each path ends with
+   `return`, `fail` or a tail value (`KD2016`). The self-hosted native
+   compiler does not return a tail value yet. It stops with `KD2415` and
+   asks for `return`.
+3. **A declaration without an initializer needs a zero value.** A
+   reference has none. Neither has a record that holds one without a
+   default, nor an enum whose explicit discriminants all differ from
+   zero (`KD2018`).
+4. **A `match` on literals has a default arm** (`KD2301`).
+5. **An implicit conversion keeps each value.** An integer widens within
+   its signedness, and an unsigned integer widens to a larger signed
+   type. Every other integer conversion, `f64` to `f32`, and a float to
+   an integer need `as` (`KD2402`).
+6. **A payload read follows a presence test.** `x.val` needs a test of
+   `x.has_val`, `x.is_some()` or `x.is_none()` that still holds
+   (`KD2017`). `x ?? fallback` and `x.unwrap_or(fallback)` need no test.
+7. **A print field names a declaration.** `println("{name}")` is an
+   error when nothing in scope has that name (`KD2002`).
+8. **A `par` branch does not share a package variable through a call.**
+   If one branch stores a package variable and another branch reads or
+   stores it, the program is rejected even when a called function makes
+   the access (`KD3007`). Atomic operations are exempt. `@guarded` on the
+   declaration states that the program serializes access itself.
+
+[The standalone compiler guide](../kudac/standalone/README.md#rules-that-reject-a-silent-zero)
+gives the exact conditions and the limits of each rule.
+
+### 3.6 Deprecated functions
+
+`@deprecated("message")` on a function marks it as replaced. The message
+should name the replacement:
+
+```kuda
+pkg numbers
+
+struct Tally { n: u64 }
+
+@deprecated("use Tally.Total")
+func Sum(t: &Tally) -> u64 { return t.Total() }
+
+func (t: &Tally) Total() -> u64 { return t.n }
+```
+
+A call still compiles and runs as before. The self-hosted tools report it as
+`KD7018` with the name and the message, for example
+`KD7018 at byte 204: Sum is deprecated: use Tally.Total`. The attribute also
+works on a method, whose name prints as `Tally.Total`. The frozen Go compiler
+accepts the attribute and reports nothing.
+
+- `kuda lint file.kd` reports calls of functions declared in the same file.
+  With `--strict` a finding makes the command exit with status 1.
+- `kuda check <dir>` also reports calls of functions declared in another file
+  of the package or in a package that it imports. These lines are warnings.
+  They do not change the exit status.
+
+A deprecated function may call another deprecated function of its own package
+without a report. [The standalone compiler
+guide](../kudac/standalone/README.md#calls-of-deprecated-functions) lists the
+calls that the tools cannot see.
+
 ## 4. Plan 9 Capability Namespaces (`ir/mir.go`)
 
 ### 4.1 Capability Mode Lattice & Prefix Subsumption
@@ -457,6 +526,75 @@ declaration. A separate function cannot use the `T` from `Box<T>`.
 An unknown type gives `KD2005`. Repeating an explicit receiver parameter
 or supplying the wrong number of type arguments gives `KD2501`.
 Declaring the same generic method twice on one owner gives `KD2001`.
+
+#### Phantom type parameters
+
+A type parameter does not have to appear in a field. Such a parameter is
+called phantom. It makes two types out of one layout, so the compiler can
+reject a value from the wrong coordinate space, colour encoding or state.
+
+```kuda
+pkg spaces
+
+struct World {}
+struct View {}
+struct Pos<S> { x: i64, y: i64 }
+struct Shift<From, To> { x: i64, y: i64 }
+
+func (p: Pos<S>) Gap(q: Pos<S>) -> i64 {
+    return (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+}
+
+func Move<From, To>(t: Shift<From, To>, p: Pos<From>) -> Pos<To> {
+    return Pos.{ x: p.x + t.x, y: p.y + t.y }
+}
+
+func example() -> i64 {
+    let w: Pos<World> = Pos.{ x: 1, y: 2 }
+    let toView: Shift<World, View> = Shift.{ x: 10, y: 0 }
+    let v = Move(toView, w)
+    let origin: Pos<View> = Pos.{ x: 8, y: 6 }
+    return v.Gap(origin)
+}
+```
+
+`example()` returns 25. `Pos<World>` and `Pos<View>` hold the same two numbers,
+but they are different types. `v.Gap(w)` stops the build. The self-hosted
+compiler reports:
+
+```text
+KD2015 type mismatch: expected Pos<View>, found Pos<World>
+```
+
+The parameter itself takes no memory and no instruction. Every instance has the
+size and layout of the same struct without parameters. A function used with two
+spaces is compiled once for each space, as for any other type argument.
+
+These rules apply to phantom parameters and to all other type parameters:
+
+- The compiler infers the type arguments of a call. It compares each declared
+  parameter type with the argument, from left to right. `Pos<From>` with a
+  `Pos<World>` sets `From` to `World`. A receiver counts as the first argument.
+- A parameter that no argument sets comes from the type that the call must
+  produce, for example `let p: Pos<World> = Zero()`. If that type is not known
+  either, the self-hosted compiler reports `KD2503`. Add a type annotation.
+- Type arguments appear in types, not in expressions. Write
+  `let p: Pos<World> = Pos.{ x: 1, y: 2 }`.
+- Two instances of a generic type never convert to each other. The same is true
+  for references to them. To move a value to another space, use a function that
+  returns the other type, or build a new value from the fields.
+- `+`, `-` and the other operators do not apply to structs. Write a method for
+  each operation that makes sense. Two positions have no sum, so do not define
+  one.
+
+Phantom parameters are not units. `@unit("m/s")` attaches a dimension to a
+number, and the checker follows dimensions through arithmetic. A phantom
+parameter has no arithmetic. It only keeps values apart, and the operations
+come from the functions that you write.
+
+The self-hosted compiler includes `std.space`, which defines positions,
+directions, transforms and colours in this way. See the
+[standard library reference](../site/docs/content/stdlib.md#stdspace-stdlibspacekd).
 
 ### 5.2 Package & Directory Layout (Go-Style Flat Packages)
 
@@ -1143,7 +1281,7 @@ For `net.poll`, supply one event mask per descriptor and room for at least that 
 
 ### Byte buffers and web protocols
 
-- `std.text` writers return the next byte offset or `text.Bad()` on failure. Discard partial output on failure. Standard Base64 uses padding. Base64url omits padding. `UrlDecode` preserves literal plus signs and `FormDecode` treats them as spaces.
+- `std.text` encoders and formatters such as `EncodeBase64` and `FormatU64` write to the start of a caller buffer and return the part they wrote, or `none`. The decoders `FromBase64`, `FromBase64Url`, `FromUrl` and `FromForm` return the part they wrote, or fail with `CodecErr.Truncated`, `CodecErr.BadByte(offset)` or `CodecErr.Short`. `Put` and `Byte` return the next byte offset or `text.Bad()` on failure, so a chain of them needs one test at the end. Discard partial output on failure. Standard Base64 uses padding. Base64url omits padding. `FromUrl` preserves literal plus signs and `FromForm` treats them as spaces.
 - `std.crypto` exposes streaming and one-shot SHA-1 for the WebSocket handshake. Use `HmacSha256` for authentication. `ConstTimeEq` treats lengths as public and visits every byte of equal-length inputs.
 - `x.web.Parse` returns a message with offsets into the supplied HTTP/1.1 bytes. State 0 needs more input, 1 consumes `used` bytes and −1 signals an error. Pass true for a response to HEAD. Call `ParseEOF` on connection close. `Unchunk` accepts the body starting at `body`. `Status`, `Security`, `Cookie`, `Body` and `Chunk` compose responses in caller-owned storage.
 - `WsEncode` and `WsDecode` handle complete unfragmented frames. Clients supply a fresh four-byte mask from `rand.fill` for each frame. Servers pass an empty mask and require masked input. `SseNext` uses a cursor over a growing buffer. Keep the input and output storage across calls.

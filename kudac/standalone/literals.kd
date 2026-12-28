@@ -1,0 +1,148 @@
+pkg main
+
+// Linux/amd64 string literals live after the code, once per distinct text.
+// On macOS darwinTexts writes the table.
+// Code refers to a descriptor by a 32-bit address that is patched at the end.
+struct Text { data: str, next: usize, address: usize, }
+struct Reference { from: usize, text: usize, disp: usize, }
+var texts: [65536]Text
+var textCount: usize
+var textBuckets: [8192]usize
+var referenced: [262144]Reference
+var references: usize
+
+func intern(data: []u8) -> usize {
+    var h = data.len
+    for c in data { h = h*131+(c as usize) }
+    h = h & 8191
+    var i = textBuckets[h]
+    while i != 0 {
+        if texts[i].data == data.as_str() { return i }
+        i = texts[i].next
+    }
+    textCount = textCount+1
+    if textCount == texts.len { full(pos,textCount,"string literals") }
+    texts[textCount].data = data.as_str()
+    texts[textCount].next = textBuckets[h]
+    textBuckets[h] = textCount
+    return textCount
+}
+func reference(text: usize, disp: usize) {
+    if references == referenced.len { full(pos,references,"uses of string literals") }
+    referenced[references] = Reference.{ from: pc, text: text, disp: disp }
+    references = references+1
+}
+func writeTexts() {
+    for i in 0..references {
+        let id = referenced[i].text
+        if texts[id].address == 0 {
+            while pc%8 != 0 { byte(0) }
+            texts[id].address = Base+pc
+            int64(Base+pc+16)
+            int64(texts[id].data.len)
+            raw(texts[id].data.bytes())
+            byte(0)
+        }
+        patch(referenced[i].from,texts[id].address+referenced[i].disp,4)
+    }
+}
+func literalText(p: Operand) -> bool {
+    return p.kind == Memory && p.text != 0 && p.base == 0 && p.index == 0 && p.disp == 0 && p.ty == 0
+}
+func short(p: Operand) -> bool { return literalText(p) && texts[p.text-1].data.len <= 32 }
+
+// Compare two views. The descriptors are the saved left operand and the
+// pending right operand. A short literal is compared with immediates.
+// An element takes 1 << shift bytes.
+func compareText(op: str, s: Saved, shift: usize) -> usize {
+    if op != "==" && op != "!=" { errorAt(pos-1,join("the operator ",op," on text or a slice")) }
+    var r = pend
+    var l = s.op
+    var ready = false
+    pend.kind = Settled
+    if !s.kept {
+        if untouched(s,r) {
+            if short(r) { l = recovered(s) }
+            else { rewind(s,s.middle); ready = true }
+        } else {
+            l = finish(s)
+            if short(r) {
+                if l.kind != Held { fetch(0,l); l = inRegister(0) }
+                l = inMemory(l.base,0)
+            }
+        }
+    }
+    if short(r) { compareLiteral(l,texts[r.text-1].data.bytes()) }
+    else if s.kept && short(l) {
+        if r.kind == Settled { r = inMemory(0,0) }
+        compareLiteral(r,texts[l.text-1].data.bytes())
+    } else {
+        fetch(1,r)
+        if !ready { fetch(0,l) }
+        compareViews(shift)
+    }
+    var cc: usize = 4
+    if op == "!=" { cc = 5 }
+    pend = Operand.{ kind: Truth, base: cc }
+    return Bool
+}
+func little(data: []u8, from: usize, n: usize) -> usize {
+    var x: usize = 0
+    for i in 0..n { x = x*256+(data[from+n-1-i] as usize) }
+    return x
+}
+func compareLiteral(view: Operand, data: []u8) {
+    let m = reach(view,0)
+    var part = m
+    part.disp = m.disp+8
+    compareNumber(part,data.len,8)
+    if data.len == 0 { return }
+    var out = jump(5)
+    fetch(0,loaded(m,U64))
+    var p: usize = 0
+    while p < data.len {
+        let left = data.len-p
+        if p > 0 { out = joined(jump(5),out) }
+        if left >= 8 || (left > 4 && data.len >= 8) {
+            // The last chunk can overlap the one before it.
+            if left < 8 { p = data.len-8 }
+            if arm64 { compareNumber(inMemory(0,p),little(data,p,8),8) }
+            else { immediate(1,little(data,p,8)); memory(0x3b,1,true,inMemory(0,p)) }
+            p = p+8
+        } else if left >= 4 || (left == 3 && data.len >= 4) {
+            if left < 4 { p = data.len-4 }
+            compareNumber(inMemory(0,p),little(data,p,4),4)
+            p = p+4
+        } else if left >= 2 {
+            if arm64 { compareNumber(inMemory(0,p),little(data,p,2),2) }
+            else { memory(0x0fb7,1,false,inMemory(0,p)); arith(7,1,constant(little(data,p,2)),false) }
+            p = p+2
+        } else {
+            compareNumber(inMemory(0,p),data[p] as usize,1)
+            p = p+1
+        }
+    }
+    here(out)
+}
+// Descriptors at rax and rcx. The zero flag is set when the texts match.
+// Compare the lengths, which count elements of 1 << shift bytes. Then
+// compare words from the end, then the remaining first bytes.
+func compareViews(shift: usize) {
+    if arm64 { armCompareViews(shift); return }
+    raw(b"\x48\x8b\x50\x08\x48\x3b\x51\x08")
+    var out = jump(5)
+    if shift != 0 { raw(b"\x48\xc1\xe2"); byte(shift) }
+    raw(b"\x48\x8b\x30\x48\x8b\x39")
+    let words = pc
+    raw(b"\x48\x83\xea\x08\x72\x0f\x48\x8b\x04\x16\x48\x3b\x04\x17\x74\xf0")
+    let differ = jump(0)
+    raw(b"\x48\x83\xc2\x08")
+    out = joined(jump(4),out)
+    let bytes = pc
+    raw(b"\x0f\xb6\x44\x16\xff\x3a\x44\x17\xff")
+    out = joined(jump(5),out)
+    raw(b"\x48\xff\xca")
+    fix(jump(5),bytes)
+    here(out)
+    here(differ)
+}

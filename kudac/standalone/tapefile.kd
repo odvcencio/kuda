@@ -1,0 +1,225 @@
+pkg main
+
+// kuda tape list and kuda tape diff. They read tapes that a program built
+// with --tape has recorded. runtime/tape.kd writes the format, and
+// "The format" in README.md describes it. A tape can be larger than
+// memory, so each one is read in parts.
+const TapePart: usize = 1048576
+struct TapeReader {
+    name: str,
+    file: i32,
+    // The part in memory starts at `base` and has `have` bytes.
+    part: []mut u8,
+    base: u64,
+    have: usize,
+    at: usize,
+    // The digest of all events so far, and their number.
+    sum: usize,
+    events: usize,
+    bytes: usize,
+    // The event that tapeEvent read last.
+    number: usize,
+    request: usize,
+    result: i64,
+    size: usize,
+}
+var listParts: [2097152]u8
+var lineText: [65536]u8
+var lineSize: usize
+
+func putText(s: str) uses /io/stdout:wo {
+    for c in s.bytes() {
+        if lineSize == lineText.len { showText() }
+        lineText[lineSize] = c
+        lineSize += 1
+    }
+}
+func putNumber(n: usize) uses /io/stdout:wo {
+    if n > 9 { putNumber(n/10) }
+    let digits = "0123456789"
+    putText(str.slice(digits,n%10,n%10+1))
+}
+func putResult(n: i64) uses /io/stdout:wo {
+    if n < 0 { putText("-"); putNumber((0-n) as usize) }
+    else { putNumber(n as usize) }
+}
+func showText() uses /io/stdout:wo {
+    print(lineText[0..lineSize].as_str())
+    lineSize = 0
+}
+
+// The same two steps as tapeMix in runtime/tape.kd.
+func mixWord(sum: usize, x: usize) -> usize {
+    let y = (sum ^ x)*1099511628211
+    return y ^ (y >> 32)
+}
+func badTape(t: &mut TapeReader, why: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    showText()
+    eprintln("{}: {}",t.name,why)
+    return 2
+}
+func badEvent(t: &mut TapeReader, why: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    showText()
+    eprintln("{}: {} event {}",t.name,why,t.events)
+    return 2
+}
+// Moves the unread bytes to the front and reads until n of them, or the
+// end of the file, are in memory. Returns their number.
+func tapeMore(t: &mut TapeReader, n: usize) -> usize uses /fs:ro {
+    if t.have-t.at >= n { return t.have-t.at }
+    for i in t.at..t.have { t.part[i-t.at] = t.part[i] }
+    t.base += t.at as u64
+    t.have -= t.at
+    t.at = 0
+    while t.have < n {
+        let more = fs.pread(t.file,t.base+(t.have as u64),t.part[t.have..t.part.len])
+        if more.err != 0 || more.val == 0 { break }
+        t.have += more.val
+    }
+    return t.have
+}
+func tapeWord(t: &TapeReader, at: usize) -> usize {
+    var x: usize = 0
+    for i in 0..8 { x = x | ((t.part[t.at+at+i] as usize) << (i*8)) }
+    return x
+}
+
+// Opens a tape and checks its header. Returns 0 or the exit status 2.
+func tapeBegin(t: &mut TapeReader, name: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    t.name = name
+    let file = fs.open_ro(name)
+    if file.err != 0 {
+        eprintln("cannot open the tape {} (error {})",name,file.err)
+        return 2
+    }
+    t.file = file.val
+    if tapeMore(t,16) < 16 || t.part[0..8].as_str() != "KUDATAPE" { return badTape(t,"not a Kuda tape") }
+    let version = tapeWord(t,8)
+    if version != 1 {
+        eprintln("{}: tape version {}, and this command reads version 1",name,version)
+        return 2
+    }
+    t.at = 16
+    return 0
+}
+// Reads and checks the next event. Returns 0, or 1 at the end of the tape,
+// or the exit status 2 after a message.
+func tapeEvent(t: &mut TapeReader) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let left = tapeMore(t,40)
+    if left == 0 && t.events > 0 { return 1 }
+    if left < 40 { return badEvent(t,"the tape ends inside") }
+    t.number = tapeWord(t,0)
+    t.request = tapeWord(t,8)
+    t.result = tapeWord(t,16) as i64
+    t.size = tapeWord(t,24)
+    let check = tapeWord(t,32)
+    var sum = mixWord(t.sum,32)
+    for i in 0..4 { sum = mixWord(sum,tapeWord(t,i*8)) }
+    t.at += 40
+    sum = mixWord(sum,t.size)
+    var rest = t.size
+    while rest > 0 {
+        var n = rest
+        if n > TapePart/2 { n = TapePart/2 }
+        if tapeMore(t,n) < n {
+            // A damaged size also looks like a tape that ends too early.
+            return badEvent(t,"the tape is damaged or ends inside")
+        }
+        var i: usize = 0
+        while i+8 <= n { sum = mixWord(sum,tapeWord(t,i)); i += 8 }
+        while i < n { sum = mixWord(sum,t.part[t.at+i] as usize); i += 1 }
+        t.at += n
+        rest -= n
+    }
+    if sum != check || (t.events == 0 && (t.number != 0 || t.request != 0)) { return badEvent(t,"the tape is damaged at") }
+    t.sum = sum
+    t.events += 1
+    t.bytes += t.size
+    return 0
+}
+// Event 0 holds the arguments and the environment.
+func putEvent(t: &TapeReader) uses /io/stdout:wo {
+    putNumber(t.events-1)
+    putText(" ")
+    if t.events == 1 { putText("start") }
+    else if t.number < CallLimit && callName(t.number) != "" { putText(callName(t.number)) }
+    else { putText("call-"); putNumber(t.number) }
+    putText(" result=")
+    putResult(t.result)
+    putText(" bytes=")
+    putNumber(t.size)
+}
+
+func tapeUsage() -> i32 uses /io/stderr:wo {
+    eprintln("usage: kuda tape list <file>")
+    eprintln("       kuda tape diff <file> <file>")
+    return 2
+}
+func tapeList(name: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var t: TapeReader
+    t.part = listParts[0..TapePart]
+    var status = tapeBegin(&mut t,name)
+    while status == 0 {
+        status = tapeEvent(&mut t)
+        if status == 0 { putEvent(&t); putText("\n") }
+    }
+    if status == 2 { return 2 }
+    // Event 0 is not a call.
+    putText("calls=")
+    putNumber(t.events-1)
+    putText(" bytes=")
+    putNumber(t.bytes)
+    putText(" tape=")
+    putNumber(t.base as usize+t.at)
+    if t.number == 231 { putText(" exit="); putResult(t.result) }
+    else { putText(" exit=none") }
+    putText("\n")
+    showText()
+    return 0
+}
+// The running digest covers every earlier event, so equal digests mean
+// equal tapes up to this point.
+func tapeDiff(first: str, second: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var a: TapeReader
+    var b: TapeReader
+    a.part = listParts[0..TapePart]
+    b.part = listParts[TapePart..2*TapePart]
+    if tapeBegin(&mut a,first) != 0 || tapeBegin(&mut b,second) != 0 { return 2 }
+    while true {
+        let x = tapeEvent(&mut a)
+        let y = tapeEvent(&mut b)
+        if x == 2 || y == 2 { return 2 }
+        if x == 1 && y == 1 {
+            putText("the tapes match: calls=")
+            putNumber(a.events-1)
+            putText("\n")
+            showText()
+            return 0
+        }
+        if x == 0 && y == 0 && a.sum == b.sum { continue }
+        var why = "data"
+        if x != y { why = "end of tape" }
+        else if a.number != b.number { why = "call" }
+        else if a.request != b.request { why = "arguments" }
+        else if a.result != b.result { why = "result" }
+        putText("first difference: ")
+        putText(why)
+        putSide("\n< ",&a,x)
+        putSide("\n> ",&b,y)
+        putText("\n")
+        showText()
+        return 1
+    }
+    return 2
+}
+func putSide(mark: str, t: &TapeReader, ended: i32) uses /io/stdout:wo {
+    putText(mark)
+    if ended == 0 { putEvent(t) }
+    else { putNumber(t.events); putText(" end of tape") }
+}
+func tapeCommand() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let n = os.argc()
+    if n == 4 && os.argv(2) == "list" { return tapeList(os.argv(3)) }
+    if n == 5 && os.argv(2) == "diff" { return tapeDiff(os.argv(3),os.argv(4)) }
+    return tapeUsage()
+}

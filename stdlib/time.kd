@@ -1,6 +1,7 @@
 // Proleptic Gregorian UTC, years 0000..9999. Seconds exclude leap seconds.
-// A failed parse or out-of-range calculation returns none. Formatters
-// leave short destinations untouched and return zero.
+// A parser fails with TimeErr. An out-of-range calculation returns none. A
+// formatter writes to the start of its destination and returns the part it
+// wrote, or none with the destination unchanged.
 pkg std.time
 
 struct CivilDate {
@@ -30,11 +31,23 @@ func ValidDate(d: CivilDate) -> bool {
     return d.day <= n
 }
 
-// Howard Hinnant's March-based 400-year era decomposition.
-// For valid dates day 0 is 1970-01-01. Invalid dates return -719529,
-// one day before the representable interval.
+// Days since 1970-01-01, or none for an invalid date.
+func (d: CivilDate) Days() -> ?i64 {
+    if !ValidDate(d) { return none }
+    return some(day_number(d))
+}
+
+// An invalid date returns -719529, one day before the representable interval.
+// This does not call Days, because an optional i64 takes arena memory in the
+// wasm32 target and callers use this function in loops.
+@deprecated("use CivilDate.Days")
 func DaysFromCivil(d: CivilDate) -> i64 {
-    if !ValidDate(d) { return -719529; }
+    if !ValidDate(d) { return -719529 }
+    return day_number(d)
+}
+
+// Howard Hinnant's March-based 400-year era decomposition, for a valid date.
+func day_number(d: CivilDate) -> i64 {
     var y = d.year
     var m = d.month - 3
     if m < 0 {
@@ -48,6 +61,15 @@ func DaysFromCivil(d: CivilDate) -> i64 {
     return era*146097 + yr*365 + yr/4 - yr/100 + doy - 719468
 }
 
+// The date of a day counted from 1970-01-01, or none outside years 0000..9999.
+func DateFromDays(days: i64) -> ?CivilDate {
+    var date: CivilDate
+    if !CivilFromDaysInto(days,&mut date) { return none }
+    return some(date)
+}
+
+// A day outside the range returns the invalid date 0000-00-00.
+@deprecated("use DateFromDays")
 func CivilFromDays(days: i64) -> CivilDate {
     var date: CivilDate
     CivilFromDaysInto(days,&mut date)
@@ -120,76 +142,111 @@ func DurationBetween(a: Instant, b: Instant) -> ?i64 {
     return some(s * 1000000000 + n)
 }
 
-func digits(src: []u8, at: usize, count: usize) -> i64 {
-    if at > src.len || count > src.len - at { return -1; }
+// Why text is not a date or a time. at is the offset of the first byte that does
+// not fit the format. It is the length of the text when the text is too short.
+enum TimeErr {
+    Syntax(usize),
+    Range, // the format is right, but the calendar or the clock has no such value
+}
+
+func digits(src: []u8, at: usize, count: usize) -> i64 ! TimeErr {
     var v: i64 = 0
-    for i in 0..count {
-        let idx = at + i
-        if idx >= src.len { return -1; }
-        let b = src[idx]
-        if b < 48 || b > 57 { return -1; }
-        v = v*10 + (b as i64) - 48
+    for i in at..at + count {
+        if i >= src.len || src[i] < 48 || src[i] > 57 { fail TimeErr.Syntax(i) }
+        v = v*10 + (src[i] as i64) - 48
     }
     return v
 }
 
-func ParseISODate(src: []u8) -> ?CivilDate {
-    if src.len != 10 { return none }
-    if src[4] != 45 || src[7] != 45 { return none }
-    let d = CivilDate.{ year: digits(src, 0, 4), month: digits(src, 5, 2), day: digits(src, 8, 2) }
-    if !ValidDate(d) { return none }
-    return some(d)
+func need(src: []u8, at: usize, want: u8) -> void ! TimeErr {
+    if at >= src.len || src[at] != want { fail TimeErr.Syntax(at) }
 }
 
-// Extended calendar timestamp, mandatory zone, up to nine fractional digits.
-func ParseRFC3339(src: []u8) -> ?Instant {
-    if src.len < 20 { return none }
-    let dopt = ParseISODate(src[0..10])
-    if dopt.is_none() { return none }
-    let d = dopt ?? CivilDate.{ year: 0, month: 0, day: 0 }
-    if (src[10] != 84 && src[10] != 116) || src[13] != 58 || src[16] != 58 { return none }
-    let h = digits(src, 11, 2)
-    let m = digits(src, 14, 2)
-    let s = digits(src, 17, 2)
-    if h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 { return none }
+// The 24-hour clock value hh:mm at offset at, in seconds.
+func hours_minutes(src: []u8, at: usize) -> i64 ! TimeErr {
+    let h = digits(src, at, 2)?
+    need(src, at + 2, 58)?
+    let m = digits(src, at + 3, 2)?
+    if h > 23 || m > 59 { fail TimeErr.Range }
+    return h * 3600 + m * 60
+}
+
+// YYYY-MM-DD and nothing else.
+func ParseDate(src: []u8) -> CivilDate ! TimeErr {
+    let year = digits(src, 0, 4)?
+    need(src, 4, 45)?
+    let month = digits(src, 5, 2)?
+    need(src, 7, 45)?
+    let d = CivilDate.{ year: year, month: month, day: digits(src, 8, 2)? }
+    if src.len != 10 { fail TimeErr.Syntax(10) }
+    if !ValidDate(d) { fail TimeErr.Range }
+    return d
+}
+
+// An RFC 3339 timestamp: a mandatory zone and up to nine fractional digits.
+func ParseTimestamp(src: []u8) -> Instant ! TimeErr {
+    var end = src.len
+    if end > 10 { end = 10 }
+    let d = ParseDate(src[0..end])?
+    if src.len == 10 || (src[10] != 84 && src[10] != 116) { fail TimeErr.Syntax(10) }
+    let clock = hours_minutes(src, 11)?
+    need(src, 16, 58)?
+    let s = digits(src, 17, 2)?
+    if s > 59 { fail TimeErr.Range }
     var i: usize = 19
     var ns: i64 = 0
-    if src[i] == 46 {
+    if i < src.len && src[i] == 46 {
         i = i + 1
-        var scale: i64 = 100000000
-        while i < src.len {
-            let b = src[i]
-            if b < 48 || b > 57 { break }
-            if scale == 0 { return none }
-            ns = ns + ((b as i64) - 48) * scale
+        ns = digits(src, i, 1)? * 100000000
+        i = i + 1
+        var scale: i64 = 10000000
+        while i < src.len && src[i] >= 48 && src[i] <= 57 {
+            if scale == 0 { fail TimeErr.Syntax(i) }
+            ns = ns + ((src[i] as i64) - 48) * scale
             scale = scale / 10
             i = i + 1
         }
-        if i == 20 || i == src.len { return none }
     }
+    if i >= src.len { fail TimeErr.Syntax(i) }
     var offset: i64 = 0
     if src[i] == 90 || src[i] == 122 {
-        if i + 1 != src.len { return none }
+        i = i + 1
     } else {
-        if src.len - i != 6 { return none }
-        if (src[i] != 43 && src[i] != 45) || src[i + 3] != 58 { return none }
-        let oh = digits(src, i + 1, 2)
-        let om = digits(src, i + 4, 2)
-        if oh < 0 || oh > 23 || om < 0 || om > 59 { return none }
-        offset = oh * 3600 + om * 60
+        if src[i] != 43 && src[i] != 45 { fail TimeErr.Syntax(i) }
+        offset = hours_minutes(src, i + 1)?
         if src[i] == 45 { offset = -offset }
+        i = i + 6
     }
-    return UnixUTC(DaysFromCivil(d) * 86400 + h * 3600 + m * 60 + s - offset, ns)
+    if i != src.len { fail TimeErr.Syntax(i) }
+    return instant_at(d, clock + s - offset, ns)
 }
 
+// A date, which means its midnight in UTC, or an RFC 3339 timestamp.
+func ParseInstant(src: []u8) -> Instant ! TimeErr {
+    if src.len > 10 { return ParseTimestamp(src) }
+    return instant_at(ParseDate(src)?, 0, 0)
+}
+
+func instant_at(d: CivilDate, seconds: i64, nanos: i64) -> Instant ! TimeErr {
+    let t = Instant.{ seconds: day_number(d) * 86400 + seconds, nanos: nanos }
+    if !valid_instant(t) { fail TimeErr.Range }
+    return t
+}
+
+// The older parsers do not say why they failed.
+@deprecated("use ParseDate")
+func ParseISODate(src: []u8) -> ?CivilDate {
+    return match ParseDate(src) { Result.Ok(d) => some(d), _ => none, }
+}
+
+@deprecated("use ParseTimestamp")
+func ParseRFC3339(src: []u8) -> ?Instant {
+    return match ParseTimestamp(src) { Result.Ok(t) => some(t), _ => none, }
+}
+
+@deprecated("use ParseInstant")
 func ParseISO8601(src: []u8) -> ?Instant {
-    if src.len == 10 {
-        let dopt = ParseISODate(src)
-        if dopt.is_none() { return none }
-        let d = dopt ?? CivilDate.{ year: 0, month: 0, day: 0 }
-        return UnixUTC(DaysFromCivil(d) * 86400, 0)
-    }
-    return ParseRFC3339(src)
+    return match ParseInstant(src) { Result.Ok(t) => some(t), _ => none, }
 }
 
 func put_digits(mut dst: []mut u8, at: usize, count: usize, value: i64) {
@@ -200,19 +257,21 @@ func put_digits(mut dst: []mut u8, at: usize, count: usize, value: i64) {
     }
 }
 
-func FormatISODate(d: CivilDate, mut dst: []mut u8) -> usize {
-    if !ValidDate(d) { return 0; }
-    if dst.len < 10 { return 0; }
+// YYYY-MM-DD
+func (d: CivilDate) FormatISO(mut dst: []mut u8) -> ?[]u8 {
+    if !ValidDate(d) || dst.len < 10 { return none }
     put_digits(dst,0,4,d.year)
     dst[4] = 45
     put_digits(dst,5,2,d.month)
     dst[7] = 45
     put_digits(dst,8,2,d.day)
-    return 10
+    return prefix(dst,10)
 }
 
-func FormatRFC3339(t: Instant, mut dst: []mut u8) -> usize {
-    if !valid_instant(t) { return 0; }
+// UTC with a Z suffix. Fractional digits appear when nanos is not zero. The
+// result is also an ISO 8601 timestamp.
+func (t: Instant) FormatRFC3339(mut dst: []mut u8) -> ?[]u8 {
+    if !valid_instant(t) { return none }
     var day = t.seconds / 86400
     var sec = t.seconds % 86400
     if sec < 0 {
@@ -227,8 +286,9 @@ func FormatRFC3339(t: Instant, mut dst: []mut u8) -> usize {
     }
     var size: usize = 20
     if count > 0 { size = size + count + 1; }
-    if dst.len < size { return 0; }
-    if FormatISODate(CivilFromDays(day),dst) == 0 { return 0; }
+    if dst.len < size { return none }
+    let date = DateFromDays(day) ?? CivilDate.{ year: 0, month: 0, day: 0 }
+    if date.FormatISO(dst).is_none() { return none }
     dst[10] = 84
     put_digits(dst,11,2,sec/3600)
     dst[13] = 58
@@ -240,12 +300,20 @@ func FormatRFC3339(t: Instant, mut dst: []mut u8) -> usize {
         put_digits(dst,20,count,ns)
     }
     dst[size-1] = 90
-    return size
+    return prefix(dst,size)
 }
 
-func FormatISO8601(t: Instant, mut dst: []mut u8) -> usize {
-    return FormatRFC3339(t,dst)
-}
+func prefix(out: []u8, n: usize) -> ?[]u8 { return some(out[0..n]) }
+
+// The old formatters return the length, or zero on failure.
+@deprecated("use CivilDate.FormatISO")
+func FormatISODate(d: CivilDate, mut dst: []mut u8) -> usize { return (d.FormatISO(dst) ?? b"").len }
+
+@deprecated("use Instant.FormatRFC3339")
+func FormatRFC3339(t: Instant, mut dst: []mut u8) -> usize { return (t.FormatRFC3339(dst) ?? b"").len }
+
+@deprecated("use Instant.FormatRFC3339")
+func FormatISO8601(t: Instant, mut dst: []mut u8) -> usize { return FormatRFC3339(t,dst) }
 
 // Unix expiry is exclusive. Reject dates outside the supported UTC range.
 func BeforeExpiry(now: i64, expires: i64) -> bool {
@@ -255,4 +323,44 @@ func BeforeExpiry(now: i64, expires: i64) -> bool {
     let av = a ?? Instant.{ seconds: 0, nanos: 0 }
     let bv = b ?? Instant.{ seconds: 0, nanos: 0 }
     return av.seconds < bv.seconds
+}
+
+test "ParseDate names what is wrong" {
+    assert(match ParseDate(b"2000-02-29") { Result.Ok(d) => d.year == 2000 && d.month == 2 && d.day == 29, _ => false, })
+    assert(match ParseDate(b"2001-02-29") { TimeErr.Range => true, _ => false, })
+    assert(match ParseDate(b"2001-13-01") { TimeErr.Range => true, _ => false, })
+    assert(match ParseDate(b"2001-1-01") { TimeErr.Syntax(at) => at == 6, _ => false, })
+    assert(match ParseDate(b"2001/01/01") { TimeErr.Syntax(at) => at == 4, _ => false, })
+    assert(match ParseDate(b"2001-01-0") { TimeErr.Syntax(at) => at == 9, _ => false, })
+    assert(match ParseDate(b"2001-01-011") { TimeErr.Syntax(at) => at == 10, _ => false, })
+    assert(match ParseDate(b"") { TimeErr.Syntax(at) => at == 0, _ => false, })
+}
+
+test "ParseTimestamp names what is wrong" {
+    assert(match ParseTimestamp(b"1970-01-02T01:00:00.25+01:00") { Result.Ok(t) => t.seconds == 86400 && t.nanos == 250000000, _ => false, })
+    assert(match ParseTimestamp(b"1969-12-31t23:59:59.999999999z") { Result.Ok(t) => t.seconds == -1 && t.nanos == 999999999, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T24:00:00Z") { TimeErr.Range => true, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T23:00:60Z") { TimeErr.Range => true, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-30T23:00:00Z") { TimeErr.Range => true, _ => false, })
+    assert(match ParseTimestamp(b"0000-01-01T00:00:00+00:01") { TimeErr.Range => true, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29") { TimeErr.Syntax(at) => at == 10, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29 23:00:00Z") { TimeErr.Syntax(at) => at == 10, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T23:00:00") { TimeErr.Syntax(at) => at == 19, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T23:00:00.Z") { TimeErr.Syntax(at) => at == 20, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T23:00:00.1234567891Z") { TimeErr.Syntax(at) => at == 29, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T23:00:00+01") { TimeErr.Syntax(at) => at == 22, _ => false, })
+    assert(match ParseTimestamp(b"2000-02-29T23:00:00Zx") { TimeErr.Syntax(at) => at == 20, _ => false, })
+}
+
+test "ParseInstant takes a date or a timestamp" {
+    assert(match ParseInstant(b"1970-01-03") { Result.Ok(t) => t.seconds == 172800, _ => false, })
+    assert(match ParseInstant(b"1970-01-01T00:00:07Z") { Result.Ok(t) => t.seconds == 7, _ => false, })
+    assert(match ParseInstant(b"1900-02-29") { TimeErr.Range => true, _ => false, })
+    assert(match ParseInstant(b"1970-01") { TimeErr.Syntax(at) => at == 7, _ => false, })
+}
+
+test "the older parsers agree with the new ones" {
+    assert(ParseISODate(b"2000-02-29").is_some() && ParseISODate(b"2001-02-29").is_none())
+    assert(ParseRFC3339(b"2000-02-29T23:00:00Z").is_some() && ParseRFC3339(b"2000-02-29").is_none())
+    assert(ParseISO8601(b"2000-02-29").is_some() && ParseISO8601(b"2000-02-29T").is_none())
 }

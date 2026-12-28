@@ -132,7 +132,7 @@ func stage(seed: str, name: str, source: bool, edit: bool, db: str) -> str uses 
     audit(path)
     return path
 }
-func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:exec {
+func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     let path = cat(output,file)
     save(path,source.bytes())?
     let bad = cat(output,"/bad")
@@ -140,9 +140,18 @@ func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:ex
     var size: usize
     let status = proc.run(seed,args,b"",captured,&mut size,5000)?
     assert(status == 2 && !fs.exists(bad))
-    assert(str.contains(str.from_bytes(captured[0..size]),why))
+    let actual = str.from_bytes(captured[0..size])
+    if !str.contains(actual,why) {
+        eprintln("{} expected [{}], got [{}]",file,why,actual)
+        fail 1
+    }
 }
+// A source with a function main is also compiled. A fixture for a form that
+// the native compiler does not support yet must have no main.
 func diagnostic(seed: str, command: str, file: str, source: str, want: i32, marker: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    // Release the path at the end, so the number of cases does not
+    // depend on the length of the output directory.
+    let mark = cursor
     let path = cat(output,file)
     save(path,source.bytes())?
     var args: [6]str = ["-i","PATH=",seed,command,"--json",path]
@@ -153,6 +162,7 @@ func diagnostic(seed: str, command: str, file: str, source: str, want: i32, mark
         eprintln("{} {} returned {} (expected {} and {}): {}",command,file,status,want,marker,response)
         fail 22
     }
+    cursor = mark
 }
 
 // Ordinary path dependencies do not require their own manifests. Two files
@@ -197,7 +207,7 @@ func checkPathImports(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     reject(seed,"/imports/duplicate.kd","pkg app\nimport left.text\nimport right.text\nfunc main() {}","duplicate import binding")?
     reject(seed,"/cycle-constant.kd","pkg p\nconst A: usize = B\nconst B: usize = A\nfunc main() {}","cyclic constant initializer")?
     reject(seed,"/cycle-type.kd","pkg p\ntype A = B\ntype B = A\nfunc main() {}","cyclic type alias")?
-    reject(seed,"/nominal.kd","pkg p\nstruct A { x: i32 }\nstruct B { x: i32 }\ntype C = B\nfunc use(a:A) {}\nfunc main() { use(C.{x:1}) }","incompatible value types")?
+    reject(seed,"/nominal.kd","pkg p\nstruct A { x: i32 }\nstruct B { x: i32 }\ntype C = B\nfunc use(a:A) {}\nfunc main() { use(C.{x:1}) }","KD2015 type mismatch: expected A, found B")?
 }
 
 // A lock records both a digest and the permissions and contracts it
@@ -395,6 +405,14 @@ func checkModules(seed: str) ! uses /proc:exec, /fs:rw, /io/stderr:wo {
     save(cat(local,"/internal/hidden/lib.kd"),b"pkg hidden\nfunc Value()->i32 { return 4 }\n")?
     let hidden = "pkg app\nimport helper.internal.hidden\nfunc main()->i32 { return hidden.Value() }\n"
     importCase(seed,"internal","[dependencies]\nhelper = {path=\"../local\"}\n",hidden,"",0,"KD5004")?
+    // The application dependency and the bundled module can each
+    // own the name wire, but cannot both own it in the same program.
+    mkdir(cat(local,"/wire"))
+    save(cat(local,"/wire/value.kd"),b"pkg wire\nfunc Value()->i32 {return 19}\n")?
+    let localWire = "[dependencies]\nhelper = {path=\"../local\"}\n"
+    importCase(seed,"wire-local",localWire,"pkg app\nimport helper.wire\nfunc main()->i32{return wire.Value()}","",19,"")?
+    importCase(seed,"wire-first",localWire,"pkg app\nimport helper.wire\nimport std.wire\nfunc main(){}","",0,"KD5011")?
+    importCase(seed,"wire-last",localWire,"pkg app\nimport std.wire\nimport helper.wire\nfunc main(){}","",0,"KD5011")?
     checkPinnedModule(seed,parent)?
     importCase(seed,"mixed","","pkg app\nfunc main(){}","pkg other\nfunc f(){}",0,"KD5005")?
     importCase(seed,"cycle","","pkg app\nimport app\nfunc main(){}","",0,"KD5001")?
@@ -608,18 +626,27 @@ func checkCapacity(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     numberedUnits(dir,260,510)?
     let files = proc.run(seed,args[0..4],b"",captured,&mut n,10000)?
     assert(files == 2 && !fs.exists(bad))
-    assert(str.contains(str.from_bytes(captured[0..n]),"too many source files"))
+    assert(str.contains(str.from_bytes(captured[0..n]),"compiler capacity: more than 511 source files"))
 
     // Pass the previous token ceiling before diagnosing a final stray
     // closer. A longer balanced stream must hit the new ceiling instead.
+    let block = b"pkg p\nfunc main() {\n"
+    let call = b"f();\n"
+    for i in 0..block.len { largeUnit[i] = block[i] }
+    var cursor = block.len
+    for i in 0..135000 {
+        for j in 0..call.len { largeUnit[cursor+j] = call[j] }
+        cursor += call.len
+    }
+    largeUnit[cursor] = 125
+    largeUnit[cursor+1] = 10
+    largeUnit[cursor+2] = 41
+    reject(seed,"/closer.kd",largeUnit[0..cursor+3].as_str(),"135004:1: KD1001 syntax error at byte 675022")?
     for i in 0..524288 {
         largeUnit[2*i] = 40
         largeUnit[2*i+1] = 41
     }
-    largeUnit[600000] = 41
-    reject(seed,"/closer.kd",largeUnit[0..600001].as_str(),"unexpected closing delimiter")?
-    largeUnit[600000] = 40
-    reject(seed,"/tokens.kd",largeUnit[0..1048576].as_str(),"/tokens.kd: token capacity exceeded")?
+    reject(seed,"/tokens.kd",largeUnit[0..1048576].as_str(),"compiler capacity: more than 1048576 tokens")?
 }
 
 // Two packages keep individual syntax trees small. Each calls 1,050
@@ -710,7 +737,7 @@ func checkEmbeds(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
         assert(code == 2 && !fs.exists(bad) && str.contains(captured[0..size].as_str(),reason[i]))
     }
     let status = proc.run(seed,args[0..6],b"",captured,&mut size,5000)?
-    assert(status == 2 && !fs.exists(bad) && str.contains(captured[0..size].as_str(),"read-only storage"))
+    assert(status == 2 && !fs.exists(bad) && str.contains(captured[0..size].as_str(),"KD3005 cannot mutate through immutable []u8"))
 }
 
 func checkMappings(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
@@ -727,20 +754,44 @@ func checkMappings(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     run(execute)
     reject(seed,"/map-denied.kd","pkg p\nfunc main() { let v = fs.mmap_ro(\"file\") }","KD4201")?
     reject(seed,"/unmap-denied.kd","pkg p\nfunc main() uses /fs:wo { fs.munmap(b\"\") }","KD4201")?
-    reject(seed,"/map-write.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; v[0] = 0 }","cannot assign to read-only storage")?
-    reject(seed,"/map-alias.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let sub = v[1..]; sub[0] += 1 }","cannot assign to read-only storage")?
-    reject(seed,"/map-arg.kd","pkg p\nfunc change(dst: []mut u8) { dst[0] = 42 }\nfunc main() ! uses /fs:ro { change(fs.mmap_ro(\"file\")?) }","read-only borrow")?
-    reject(seed,"/map-ref.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let p = &mut v[0] }","read-only storage")?
-    reject(seed,"/map-indirect.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let ptr = &v[0]; *ptr = 1 }","cannot assign to read-only storage")?
+    reject(seed,"/map-write.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; v[0] = 0 }","KD3005 cannot mutate through immutable []u8")?
+    reject(seed,"/map-alias.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let sub = v[1..]; sub[0] += 1 }","KD3005 cannot mutate through immutable []u8")?
+    reject(seed,"/map-arg.kd","pkg p\nfunc change(dst: []mut u8) { dst[0] = 42 }\nfunc main() ! uses /fs:ro { change(fs.mmap_ro(\"file\")?) }","KD2015 type mismatch: expected []mut u8, found []u8")?
+    reject(seed,"/map-ref.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let p = &mut v[0] }","KD3005 cannot take &mut of immutable []u8")?
+    reject(seed,"/map-indirect.kd","pkg p\nfunc main() ! uses /fs:ro { let v = fs.mmap_ro(\"file\")?; let ptr = &v[0]; *ptr = 1 }","KD3005 cannot assign through immutable &u8")?
 }
 
 // Require matching diagnostics from the rebuilt compiler. Each program
 // uses a fresh file so the cases also exercise the normal ASI and CLI paths.
+func checkPositions(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    diagnostic(seed,"check","/position-asi.kd","pkg p\nvar value:i32 = 1\nvar a:i32=5\nfunc bad(x: NoSuchType) {}\n",1,"\"offset\":48,\"line\":4,\"column\":13}")?
+    diagnostic(seed,"verify","/position-crlf.kd","pkg p\r\nvar value:i32 = 1\r\nvar a:i32=5\r\nfunc bad(x: NoSuchType) {}\r\n",1,"\"offset\":51,\"line\":4,\"column\":13}")?
+    diagnostic(seed,"check","/position-utf.kd","pkg p\nfunc helper(){}\n/* á🌙 */ func bad(x: NoSuchType) {}\n",1,"\"offset\":47,\"line\":3,\"column\":26}")?
+    diagnostic(seed,"check","/position-shebang.kd","#!/usr/bin/env -S kuda run\npkg p\nvar a:i32=9\nfunc bad(x: NoSuchType) {}\n",1,"\"offset\":57,\"line\":4,\"column\":13}")?
+    diagnostic(seed,"check","/position-mode.kd","pkg p\nvar a:i32=9\nfunc bad() uses /fs:admin {}\n",1,"\"offset\":38,\"line\":3,\"column\":21}")?
+    diagnostic(seed,"check","/position-parse.kd","pkg p\nfunc bad(x: ) {}\n",1,"\"offset\":18,\"line\":2,\"column\":13}")?
+    diagnostic(seed,"verify","/position-panic.kd","pkg p\nfunc helper(){}\n@no_panic\nfunc bad(){ panic(1) }\n",1,"\"offset\":44,\"line\":4,\"column\":13}")?
+    diagnostic(seed,"verify","/position-div.kd","pkg p\nfunc helper(){}\n@no_panic\nfunc bad(x:i64)->i64{return 2/x}\n",1,"\"offset\":61,\"line\":4,\"column\":30}")?
+    let folder = cat(output,"/positions")
+    mkdir(folder)
+    save(cat(folder,"/a.kd"),b"pkg p\nfunc helper(){}")?
+    save(cat(folder,"/b\"file.kd"),b"pkg p\r\nfunc another(){}\r\nfunc bad(x: NoSuchType) {}\r\n")?
+    var args: [3]str = ["check","--json",folder]
+    for i in 0..2 {
+        if i == 1 { args[0] = "verify" }
+        var n: usize
+        let rc = proc.run(seed,args,b"",captured,&mut n,10000)?
+        let s = captured[0..n].as_str()
+        assert(rc == 1 && str.contains(s,"/b\\\"file.kd\",\"offset\":37,\"line\":3,\"column\":13}"))
+    }
+}
+
 func checkCosts(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/resource-recursion.kd","pkg p\n@budget(stack = 4KiB)\nfunc rec(n: i64) -> i64 { return rec(n+1) }\n",1,"KD8003")?
     diagnostic(seed,"verify","/resource-stack.kd","pkg p\n@budget(stack = 64B)\nfunc main() { var a: [512]u8; a[0]=1 }\n",1,"KD8003")?
     diagnostic(seed,"verify","/resource-deep.kd","pkg p\nfunc a(){ var x:[4096]u8; x[0]=0 }\n@budget(stack = 3KiB)\nfunc main() { a() }\n",1,"KD8003")?
-    reject(seed,"/resource-exact.kd","pkg p\n@budget(stack = 16B)\nfunc main() {}\n","KD8003 emitted stack")?
+    // The estimate for this body fits the budget, the emitted frames do not.
+    reject(seed,"/resource-exact.kd","pkg p\n@budget(stack = 16B)\nfunc main() uses /io/stdout:wo { println(\"a\") }\n","KD8003 emitted stack")?
     diagnostic(seed,"verify","/resource-steps.kd","pkg p\n@budget(steps = 10)\nfunc main() { var n=0; for i in 0..10 { n=n+1 } }\n",1,"KD8005")?
     diagnostic(seed,"verify","/resource-unknown.kd","pkg p\n@budget(steps = 100)\nfunc spin(mut x: i64) { while x > 0 { x += 1; } }\n",1,"KD8005")?
     diagnostic(seed,"verify","/resource-positive.kd","pkg p\n@budget(steps=100,stack=4KiB)\nfunc bounded(n: i64) -> i64 { var s: i64 = 0; for i in 0..10 { s += i; } return s; }\n",0,"\"ok\":true")?
@@ -757,7 +808,7 @@ func checkCosts(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/resource-zeroStack.kd","pkg p\n@budget(stack=0B)\nfunc main(){}\n",1,"KD8003")?
     diagnostic(seed,"verify","/resource-cond.kd","pkg p\n@budget(steps=2)\nfunc foo(b: bool){ if b { return } else { return } }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/resource-stack32.kd","pkg p\n@budget(stack=32B)\nfunc main(){}\n",0,"\"ok\":true")?
-    reject(seed,"/resource-pay.kd","pkg p\nfunc small(){}\n@budget(stack=48B)\nfunc main(){ small() }\n","KD8003 emitted stack")?
+    reject(seed,"/resource-pay.kd","pkg p\nfunc small() uses /io/stdout:wo { println(\"a\") }\n@budget(stack=48B)\nfunc main() uses /io/stdout:wo { small() }\n","KD8003 emitted stack")?
     diagnostic(seed,"verify","/resource-stepup.kd","pkg p\n@budget(steps=22)\nfunc main(){ var i: usize = 0; while i < 10 { i += 1 } }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/resource-stepbad.kd","pkg p\n@budget(steps=21)\nfunc main(){ var i: usize = 0; while i < 10 { i += 1 } }\n",1,"KD8005")?
     diagnostic(seed,"verify","/resource-inc.kd","pkg p\n@budget(steps=3)\nfunc main(){for i in 1..=3 {} }\n",1,"KD8005")?
@@ -788,6 +839,78 @@ func checkCosts(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/catalog-KD3002-Bad.kd","pkg app\nfunc process(a: []mut u8, b: []mut u8) {}\nfunc bad(buf: []mut u8) { process(buf, buf); }\n",1,"KD3002")?
     diagnostic(seed,"verify","/catalog-KD4401-Good.kd","pkg crypto\n@constant_time\nfunc ct_select_u32(secret_mask: u32, a: u32, b: u32) -> u32 {\n    return (a & secret_mask) | (b & ~secret_mask);\n}\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/catalog-KD4401-Bad.kd","pkg crypto\n@constant_time\nfunc pick(secret_cond: u32, a: u32, b: u32) -> u32 {\n    if secret_cond != 0 {\n        return a;\n    }\n    return b;\n}\n",1,"KD4401")?
+}
+
+func lines(text: str) -> usize {
+    var n: usize
+    for c in text { if c == 10 { n = n+1 } }
+    return n
+}
+
+// KD7018 names each call of a function marked @deprecated. The program
+// stays valid: only lint --strict turns the finding into a failure.
+func checkDeprecated(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let old = "pkg app\nstruct Box { n: u64 }\nstruct Bag { n: u64 }\n@deprecated(\"use Parse\")\nfunc ParseLegacy(s: str) -> u64 { return s.len as u64 }\n@deprecated(\"use Box.Size\")\nfunc (b: &Box) Count() -> u64 { return b.n }\nfunc (b: &Bag) Count() -> u64 { return b.n }\n"
+    let call = cat(old,"func f(s: str) -> u64 { return ParseLegacy(s) }\n")
+    let site = "\"line\":9,\"column\":32},\"message\":\"ParseLegacy is deprecated: use Parse\"}]}"
+    diagnostic(seed,"check","/old-check.kd",call,0,"\"ok\":true")?
+    diagnostic(seed,"lint","/old-call.kd",call,0,"{\"ok\":true,\"count\":1,")?
+    diagnostic(seed,"lint","/old-site.kd",call,0,site)?
+    diagnostic(seed,"lint","/old-block.kd",cat(old,"test \"sum\" { assert(ParseLegacy(\"a\") == 1) }\n"),0,"\"line\":9,\"column\":21},\"message\":\"ParseLegacy is deprecated: use Parse\"}]}")?
+    diagnostic(seed,"lint","/old-method.kd",cat(old,"func f(b: &Box, c: &Bag) -> u64 { return c.Count() + b.Count() }\n"),0,"\"line\":9,\"column\":56},\"message\":\"Box.Count is deprecated: use Box.Size\"}]}")?
+    diagnostic(seed,"lint","/old-wrapper.kd",cat(old,"@deprecated(\"use Parse\")\nfunc ParseOld(s: str) -> u64 { return ParseLegacy(s) }\n"),0,"\"count\":0,")?
+    diagnostic(seed,"lint","/old-shadow.kd",cat(old,"func f(n: i32) -> i32 {\n    let ParseLegacy = |x: i32| x + 1\n    return ParseLegacy(n)\n}\n"),0,"\"count\":0,")?
+
+    let file = cat(output,"/old-call.kd")
+    var strict: [4]str = ["lint","--strict",file,"--strict"]
+    var n: usize
+    let status = proc.run(seed,strict[0..3],b"",captured,&mut n,5000)?
+    let finding = captured[0..n].as_str()
+    assert(status == 1 && lines(finding) == 1)
+    assert(str.contains(finding,"/old-call.kd:9:32: KD7018 at byte ") && str.contains(finding,": ParseLegacy is deprecated: use Parse\n"))
+
+    // A package check sees the other files of the package and its imports. It
+    // prints a warning for each call and keeps the exit status.
+    let dir = cat(output,"/old-package")
+    let app = cat(dir,"/app")
+    let dep = cat(dir,"/dep")
+    mkdir(dir)
+    mkdir(app)
+    mkdir(dep)
+    save(cat(dir,"/kuda.toml"),b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")?
+    save(cat(dep,"/dep.kd"),b"pkg dep\nstruct Box { n: u64 }\nfunc New() -> Box { return Box.{ n: 1 } }\n@deprecated(\"use New\")\nfunc Make() -> Box { return New() }\n@deprecated(\"use Box.Get\")\nfunc (b: &Box) Value() -> u64 { return b.n }\nfunc (b: &Box) Get() -> u64 { return b.n }\n")?
+    save(cat(app,"/a.kd"),b"pkg app\n@deprecated(\"use fresh\")\nfunc stale() -> u64 { return 1 }\n")?
+    save(cat(app,"/b.kd"),b"pkg app\nimport demo.dep\nfunc main() {\n    let b = dep.Make()\n    let c = dep.New()\n    assert(stale() == 1)\n    assert(b.Value() == c.Get())\n}\n")?
+    // The same binding in a sibling file names a different module.
+    let fresh = cat(dir,"/fresh")
+    mkdir(fresh)
+    save(cat(fresh,"/value.kd"),b"pkg fresh\nfunc Make() -> u64 { return 2 }\n")?
+    save(cat(app,"/c.kd"),b"pkg app\nimport demo.fresh as dep\nfunc Current() -> u64 { return dep.Make() }\n")?
+    // lint checks separate files in one process. A deprecated local
+    // function in an earlier file must not affect the next package.
+    let scan = cat(dir,"/lint")
+    mkdir(scan)
+    save(cat(scan,"/a.kd"),b"pkg first\n@deprecated(\"use G\")\nfunc F() -> i32 { return 1 }\n")?
+    save(cat(scan,"/b.kd"),b"pkg last\nfunc F() -> i32 { return 2 }\nfunc Get() -> i32 { return F() }\n")?
+    var scanArgs: [4]str = [seed,"lint","--strict",scan]
+    run(scanArgs)
+    for i in 0..3 {
+        var args: [3]str = ["check",app,""]
+        var count: usize = 2
+        if i == 1 { args[1] = "--json"; args[2] = app; count = 3 }
+        if i == 2 { args[0] = "verify" }
+        let rc = proc.run(seed,args[0..count],b"",captured,&mut n,10000)?
+        let text = captured[0..n].as_str()
+        assert(rc == 0)
+        if i > 0 { assert(!str.contains(text,"KD7018")) }
+        else {
+            assert(lines(text) == 4 && str.contains(text,"check passed"))
+            assert(!str.contains(text,"/app/c.kd:"))
+            assert(str.contains(text,"/app/b.kd:4:13: KD7018 at byte ") && str.contains(text,": Make is deprecated: use New\n"))
+            assert(str.contains(text,"/app/b.kd:6:12: KD7018 at byte ") && str.contains(text,": stale is deprecated: use fresh\n"))
+            assert(str.contains(text,"/app/b.kd:7:14: KD7018 at byte ") && str.contains(text,": Box.Value is deprecated: use Box.Get\n"))
+        }
+    }
 }
 
 func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
@@ -973,7 +1096,7 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/flow-KD2041-Bad.kd","pkg app\n@fastmath func fast(x: f64) -> f64 { return x*x }\n@deterministic func f(x: f64) -> f64 { return fast(x) }\n",1,"KD2041")?
     diagnostic(seed,"verify","/flow-KD2041-Good.kd","pkg app\n@deterministic func f(x: f64) -> f64 { return x*x }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2050-Bad.kd","pkg app\nimport std.math\nfunc main() -> i32 { return 0 }\n",1,"KD2050")?
-    diagnostic(seed,"verify","/flow-KD2050-Good.kd","pkg app\nimport std.math as _\nfunc main() -> i32 { return 0; }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2050-Good.kd","pkg app\nimport std.math as _\nfunc run() -> i32 { return 0; }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2101-Bad.kd","pkg app\nfunc bad(d: Duration, b: Bytes) -> Duration { return d + b; }\n",1,"KD2101")?
     diagnostic(seed,"verify","/flow-KD2101-Good.kd","pkg app\nfunc ok(a: Duration, b: Duration) -> Duration { return a + b; }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2201-Bad.kd","pkg app\n@wire(size = 16, align = 4)\nstruct BadHdr { magic: u32le, version: u32le }\n",1,"KD2201")?
@@ -984,6 +1107,41 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/flow-KD2203-Good.kd","pkg app\n@repr(u8)\nenum Good { Empty, Value(u32) }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2301-Bad.kd","pkg app\nenum State { Idle, Run }\nfunc code(s: State) -> i32 {\n    return match s {\n        State.Idle => 0,\n    };\n}\n",1,"KD2301")?
     diagnostic(seed,"verify","/flow-KD2301-Good.kd","pkg app\nenum State { Idle, Run }\nfunc code(s: State) -> i32 {\n    return match s {\n        State.Idle => 0,\n        State.Run => 1,\n    };\n}\n",0,"\"ok\":true")?
+    // Rules that close silent-zero paths: dropped untyped results, a
+    // missing return, a type with no zero value, literal matches, lossy
+    // conversions, unproved payload reads, unknown print names and stores
+    // that par branches share through calls.
+    diagnostic(seed,"verify","/flow-KD3203-untyped-Bad.kd","pkg app\nfunc risky(n: i64) -> !i64 {\n    if n > 3 { fail 22 }\n    return n\n}\nfunc main() -> i32 {\n    risky(9)\n    return 0\n}\n",1,"KD3203")?
+    diagnostic(seed,"verify","/flow-KD3203-bare-Bad.kd","pkg app\nfunc step(n: i64) ! {\n    if n > 3 { fail 5 }\n}\nfunc main() -> i32 {\n    step(9)\n    return 0\n}\n",1,"KD3203")?
+    diagnostic(seed,"verify","/flow-KD3203-untyped-Good.kd","pkg app\nfunc risky(n: i64) -> !i64 {\n    if n > 3 { fail 22 }\n    return n\n}\nfunc step(n: i64) ! {\n    if n > 3 { fail 5 }\n}\nfunc run() -> !i64 {\n    step(1)?\n    let n = risky(2)?\n    return n\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2016-Bad.kd","pkg app\nfunc pick(n: i64) -> i64 {\n    if n > 3 { return 1 }\n}\n",1,"KD2016")?
+    diagnostic(seed,"verify","/flow-KD2016-loop-Bad.kd","pkg app\nfunc pick(n: i64) -> i64 {\n    while true {\n        if n > 3 { break }\n        return 1\n    }\n}\n",1,"KD2016")?
+    diagnostic(seed,"verify","/flow-KD2016-fallible-Bad.kd","pkg app\nfunc pick(n: i64) -> !i64 {\n    if n > 3 { fail 22 }\n}\n",1,"KD2016")?
+    diagnostic(seed,"verify","/flow-KD2016-Good.kd","pkg app\nenum Mode { On, Off }\nfunc pick(n: i64) -> i64 {\n    if n > 3 { return 1 } else if n > 1 { return 2 } else { return 3 }\n}\nfunc spin(n: i64) -> i64 {\n    var i = n\n    while true {\n        if i > 9 { return i }\n        i = i + 1\n    }\n}\nfunc code(m: Mode) -> i64 {\n    match m {\n        Mode.On => { return 1 },\n        Mode.Off => { return 0 },\n    }\n}\nfunc quiet(n: i64) {\n    if n > 3 { return }\n}\nfunc tail(n: i64) -> i64 { n + 1 }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2018-ref-Bad.kd","pkg app\nfunc f() -> i64 {\n    var p: &i64\n    return *p\n}\n",1,"KD2018")?
+    diagnostic(seed,"verify","/flow-KD2018-enum-Bad.kd","pkg app\nenum Color { Red = 1, Green = 2 }\nfunc f() -> i32 {\n    var c: Color\n    return match c {\n        Color.Red => 1,\n        Color.Green => 2,\n    }\n}\n",1,"KD2018")?
+    diagnostic(seed,"verify","/flow-KD2018-field-Bad.kd","pkg app\nstruct Node { next: &i64, n: i64 }\nfunc f() -> i64 {\n    let a = Node.{ n: 1 }\n    return a.n\n}\n",1,"KD2018")?
+    diagnostic(seed,"verify","/flow-KD2018-Good.kd","pkg app\nenum Color { Red = 1, Green = 2 }\nenum Mode { Off, On }\nstruct Node { next: &i64, n: i64 }\nfunc f(v: &i64) -> i64 {\n    var c: Color = Color.Red\n    var m: Mode\n    var n: i64\n    let p: &i64 = v\n    let a = Node.{ next: v, n: 1 }\n    return a.n + *p + n\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2301-literal-Bad.kd","pkg app\nfunc name(n: i64) -> i64 {\n    return match n {\n        1 => 10,\n        2 => 20,\n    }\n}\n",1,"KD2301")?
+    diagnostic(seed,"verify","/flow-KD2301-literal-Good.kd","pkg app\nfunc name(n: i64) -> i64 {\n    return match n {\n        1 => 10,\n        2 => 20,\n        _ => 0,\n    }\n}\nfunc flag(b: bool) -> i64 {\n    return match b {\n        true => 1,\n        false => 0,\n    }\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2402-narrow-Bad.kd","pkg app\nfunc f(w: u32) -> u8 {\n    let b: u8 = w\n    return b\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-sign-Bad.kd","pkg app\nfunc f(s: i64) -> u64 {\n    let u: u64 = s\n    return u\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-return-Bad.kd","pkg app\nfunc f(w: u64) -> u32 {\n    return w\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-index-Bad.kd","pkg app\nfunc f(xs: []u32) -> u8 {\n    let b: u8 = xs[0]\n    return b\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-float-Bad.kd","pkg app\nfunc f(m: f64) -> i32 {\n    let n: i32 = m\n    return n\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-float-store-Bad.kd","pkg app\nfunc f() -> i32 {\n    var y: i32 = 1\n    y = 1.5\n    return y\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-float-return-Bad.kd","pkg app\nfunc f(x: f64) -> i64 {\n    return x\n}\n",1,"KD2402")?
+    diagnostic(seed,"verify","/flow-KD2402-float-Good.kd","pkg app\nfunc f(m: f64, s: f32) -> i32 {\n    let wide: f64 = s\n    let whole: f64 = 2\n    let n: i32 = m as i32\n    return n + (wide as i32) + (whole as i32)\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2402-lossy-Good.kd","pkg app\nfunc f(w: u32, xs: []u32) -> u64 {\n    if xs.len == 0 { return 0 }\n    let b: u8 = w as u8\n    let wide: u64 = w\n    let signed: i64 = w\n    let lit: u8 = 7\n    let e: u32 = xs[0]\n    return wide + (b as u64) + (signed as u64) + (lit as u64) + (e as u64)\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2017-Bad.kd","pkg app\nfunc find(n: i64) -> ?i64 {\n    if n > 3 { return some(n) }\n    return none\n}\nfunc f(n: i64) -> i64 {\n    let r = find(n)\n    return r.val\n}\n",1,"KD2017")?
+    diagnostic(seed,"verify","/flow-KD2017-stale-Bad.kd","pkg app\nfunc find(n: i64) -> ?i64 {\n    if n > 3 { return some(n) }\n    return none\n}\nfunc f(n: i64) -> i64 {\n    var r = find(n)\n    if r.is_none() { return 0 }\n    r = find(1)\n    return r.val\n}\n",1,"KD2017")?
+    diagnostic(seed,"verify","/flow-KD2017-loop-Bad.kd","pkg app\nfunc find(n: i64) -> ?i64 {\n    if n > 3 { return some(n) }\n    return none\n}\nfunc f(n: i64) -> i64 {\n    var r = find(n)\n    guard r.has_val else { return 0 }\n    var total: i64 = 0\n    while total < 9 {\n        total = total + r.val\n        r = find(total)\n    }\n    return total\n}\n",1,"KD2017")?
+    diagnostic(seed,"verify","/flow-KD2017-Good.kd","pkg app\nfunc find(n: i64) -> ?i64 {\n    if n > 3 { return some(n) }\n    return none\n}\nfunc a(n: i64) -> i64 {\n    let r = find(n)\n    if r.has_val { return r.val }\n    return 0\n}\nfunc b(n: i64) -> i64 {\n    let r = find(n)\n    guard r.has_val else { return 0 }\n    return r.val\n}\nfunc c(n: i64) -> i64 {\n    let r = find(n)\n    if !r.has_val { return 0 }\n    return r.val\n}\nfunc d(n: i64) -> i64 {\n    let r = find(n)\n    if r.is_some() && r.val > 2 { return 1 }\n    if r.is_none() || r.val > 2 { return 2 }\n    return r.val\n}\nfunc e(n: i64) -> i64 {\n    var r = find(n)\n    var total: i64 = 0\n    while r.has_val {\n        total = total + r.val\n        r = find(total)\n    }\n    return total\n}\nfunc g(n: i64) -> ?i64 {\n    var r: ?i64\n    r.has_val = true\n    r.val = n\n    return r\n}\nfunc h(n: i64) -> i64 {\n    let r = find(n)\n    assert(r.has_val)\n    return r.val + (find(n) ?? 0) + find(n).unwrap_or(1)\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2002-print-Bad.kd","pkg app\nfunc main() -> i32 uses /io/stdout:wo {\n    let count: i64 = 3\n    println(\"{cuont} items\")\n    return 0\n}\n",1,"KD2002")?
+    diagnostic(seed,"verify","/flow-KD2002-print-Good.kd","pkg app\nenum Shape { Circle(i64), Square(i64) }\nvar total: i64 = 0\nconst LIMIT: i64 = 9\nfunc area(s: Shape) -> i64 uses /io/stdout:wo {\n    match s {\n        Shape.Circle(r) => { println(\"circle {r}\"); return r },\n        Shape.Square(side) => { println(\"square {side} {total} {LIMIT}\"); return side },\n    }\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    let name = \"kuda\"\n    for idx in 0..2 { println(\"{idx} {name} {name.len}\") }\n    println(\"{ \\\"json\\\": 1 } {} {}\", 5, name)\n    return 0\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD3007-call-Bad.kd","pkg app\nvar counter: i64 = 0\nfunc bump() { counter = counter + 1 }\nfunc deep() { bump() }\nfunc main() -> i32 {\n    par {\n        { bump() }\n        { deep() }\n    }\n    return 0\n}\n",1,"KD3007")?
+    diagnostic(seed,"verify","/flow-KD3007-call-read-Bad.kd","pkg app\nvar counter: i64 = 0\nfunc bump() { counter = counter + 1 }\nfunc main() -> i32 {\n    var seen: i64 = 0\n    par {\n        { bump() }\n        { seen = counter }\n    }\n    return 0\n}\n",1,"KD3007")?
+    diagnostic(seed,"verify","/flow-KD3007-call-Good.kd","pkg app\n@guarded\nvar shared: i64 = 0\nvar quiet: i64 = 0\nvar other: i64 = 0\nfunc bump() { shared = shared + 1 }\nfunc peek() -> i64 { return quiet }\nfunc local(other: i64) -> i64 { return other + 1 }\nfunc touch() { other = other + 1 }\nfunc main() -> i32 {\n    par {\n        { bump() }\n        { bump() }\n    }\n    par {\n        { let a = peek() }\n        { let b = peek() }\n    }\n    par {\n        { let c = local(1) }\n        { touch() }\n    }\n    return 0\n}\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2302-Bad.kd","pkg app\nenum Color { Red, Blue }\nfunc is_red(c: Color) -> bool {\n    return match c {\n        Color.Green => true,\n        _ => false,\n    };\n}\n",1,"KD2302")?
     diagnostic(seed,"verify","/flow-KD2302-Good.kd","pkg app\nenum Color { Red, Blue }\nfunc is_red(c: Color) -> bool {\n    return match c {\n        Color.Red => true,\n        Color.Blue => false,\n    };\n}\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2401-Bad.kd","pkg app\nfunc bad() -> i128 { return 170141183460469231731687303715884105728i128; }\n",1,"KD2401")?
@@ -999,9 +1157,9 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/flow-KD2413-Bad.kd","pkg app\nfunc bad(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> { return simd.sat_add(a, b); }\n",1,"KD2413")?
     diagnostic(seed,"verify","/flow-KD2413-Good.kd","pkg app\nfunc ok(a: Vec<u8, 16>, b: Vec<u8, 16>) -> Vec<u8, 16> { return simd.sat_add(a, b); }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2502-Bad.kd","pkg app\nfunc pick<T>(a: T, b: T) -> T { return a; }\nfunc main() -> i64 { return pick(1i64, 2.0f64); }\n",1,"KD2502")?
-    diagnostic(seed,"verify","/flow-KD2502-Good.kd","pkg app\nfunc pick<T>(a: T, b: T) -> T { return a; }\nfunc main() -> i64 { return pick(1i64, 2i64); }\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2502-Good.kd","pkg app\nfunc pick<T>(a: T, b: T) -> T { return a; }\nfunc run() -> i64 { return pick(1i64, 2i64); }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2503-Bad.kd","pkg app\nstruct Box<T> { val: T }\nfunc main() -> i64 {\n    let b = Box.{ val: 1 };\n    return b.val;\n}\n",1,"KD2503")?
-    diagnostic(seed,"verify","/flow-KD2503-Good.kd","pkg app\nstruct Box<T> { val: T }\nfunc main() -> i64 {\n    let b: Box<i64> = Box.{ val: 1i64 };\n    return b.val;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-KD2503-Good.kd","pkg app\nstruct Box<T> { val: T }\nfunc run() -> i64 {\n    let b: Box<i64> = Box.{ val: 1i64 };\n    return b.val;\n}\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2504-Bad.kd","pkg app\nstruct Node<T> { val: T, next: Node<T> }\n",1,"KD2504")?
     diagnostic(seed,"verify","/flow-KD2504-Good.kd","pkg app\nstruct Node<T> { val: T, next: Idx<Node<T>> }\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-KD2505-Bad.kd","pkg app\n@prove_elided\nfunc at_idx(xs: []i64, i: usize) -> i64 { return xs[i]; }\n",1,"KD2505")?
@@ -1074,8 +1232,8 @@ func checkFlow(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed,"verify","/flow-wire-align.kd","pkg app\n@wire(size=4,align=3)\nstruct H{a:u32}\n",1,"KD2202")?
     diagnostic(seed,"verify","/flow-KD3401-Bad.kd","pkg app\n@prove_fused\nfunc f(xs: []i64) -> i64 { return xs.len as i64; }\n",1,"KD3401")?
     diagnostic(seed,"verify","/flow-KD3401-Good.kd","pkg app\n@prove_fused\nfunc f(xs: []i64) -> i64 { return xs.iter().map(|x| x * 2).sum(); }\n",0,"\"ok\":true")?
-    diagnostic(seed,"verify","/flow-fusionMapFilterSumSrc.kd","pkg fusion_demo\n\n@prove_fused\n@assert_fact(fused = true)\n@budget(stack = 32KiB, alloc = 0)\nfunc Total(xs: []i64, bias: i64) -> i64 {\n    return xs.iter().map(|x| x + bias).filter(|x| x > 3i64).sum();\n}\n\n@export\nfunc main() -> i32 {\n    let arr: [4]i64 = [1i64, 2i64, 3i64, 4i64];\n    let s: i64 = Total(arr[0..4], 1i64);\n    // (2,3,4,5) filtered > 3 => 4 + 5 = 9\n    return s as i32;\n}\n",0,"\"ok\":true")?
-    diagnostic(seed,"verify","/flow-fusion1003Src.kd","pkg fusion_1003\n\n@export\n@prove_fused\n@budget(stack = 32KiB, alloc = 0)\nfunc Sum1003(bias: i64) -> i64 {\n    var arr: [1003]i64;\n    var i: i64 = 0i64;\n    while i < 1003i64 {\n        arr[i] = 1i64;\n        i = i + 1i64;\n    }\n    return arr.iter().map(|x| x + bias).filter(|x| x > 0i64).sum();\n}\n\n@export\nfunc main() -> i32 {\n    return Sum1003(2i64) as i32;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-fusionMapFilterSumSrc.kd","pkg fusion_demo\n\n@prove_fused\n@assert_fact(fused = true)\n@budget(stack = 32KiB, alloc = 0)\nfunc Total(xs: []i64, bias: i64) -> i64 {\n    return xs.iter().map(|x| x + bias).filter(|x| x > 3i64).sum();\n}\n\n@export\nfunc run() -> i32 {\n    let arr: [4]i64 = [1i64, 2i64, 3i64, 4i64];\n    let s: i64 = Total(arr[0..4], 1i64);\n    // (2,3,4,5) filtered > 3 => 4 + 5 = 9\n    return s as i32;\n}\n",0,"\"ok\":true")?
+    diagnostic(seed,"verify","/flow-fusion1003Src.kd","pkg fusion_1003\n\n@export\n@prove_fused\n@budget(stack = 32KiB, alloc = 0)\nfunc Sum1003(bias: i64) -> i64 {\n    var arr: [1003]i64;\n    var i: i64 = 0i64;\n    while i < 1003i64 {\n        arr[i] = 1i64;\n        i = i + 1i64;\n    }\n    return arr.iter().map(|x| x + bias).filter(|x| x > 0i64).sum();\n}\n\n@export\nfunc run() -> i32 {\n    return Sum1003(2i64) as i32;\n}\n",0,"\"ok\":true")?
     diagnostic(seed,"verify","/flow-fusion-missing.kd","pkg demo\n@assert_fact(fused = true)\nfunc f(n:i64)->i64{return n}\n",1,"KD3401")?
     diagnostic(seed,"verify","/flow-fusion-none.kd","pkg demo\n@prove_fused\nfunc f(n:i64){var i:i64=0;while i<n{i=i+1}}\n",1,"KD3401")?
     diagnostic(seed,"verify","/flow-fusion-scope.kd","pkg demo\nfunc f(xs: []i64)->i64{return xs.iter().sum()}\n@prove_fused\nfunc g()->i64{return 12}\n",1,"KD3401")?
@@ -1142,7 +1300,7 @@ func checkNativeDriver(seed: str) ! uses /fs:rw, /io/stderr:wo, /proc:exec {
     save(numbers,b"pkg main\nfunc main() uses /io/stdout:wo {\n    let single = -0.125f32\n    let rate = 3.0f64 / 8.0\n    println(\"{single} {} {} {} {}\",rate,1.0/rate,12,0.9999999)\n    print(-0.0f64)\n    println(\" {} {} {}\",math.f64_from_bits(0x7ff0000000000000u64),math.f64_from_bits(0xfff0000000000000u64),math.f64_from_bits(0x7ff8000000000000u64))\n}\n")?
     var rates: [5]str = ["-i","PATH=",seed,"run",numbers]
     run(rates)
-    assert(line() == "-0.125000 0.375000 2.666667 12 1.000000\n-0.000000 +Inf -Inf NaN")
+    assert(line() == "-0.125000 0.375000 2.666667 12 1.000000\n0.000000 inf -inf nan")
     let lookup = cat(output,"/lookup.kd")
     save(lookup,b"pkg main\nfunc main() uses /env:ro, /io/stdout:wo { let x = os.env(\"KEY\"); let y = x ?? \"fallback\"; println(\"{}:{}:{}\",x.has_val,x.val,y) }")?
     var missing: [5]str = ["-i","PATH=",seed,"run",lookup]
@@ -1212,6 +1370,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     checkCapacity(four)?
     checkFunctionCapacity(four)?
     checkFlow(four)?
+    checkDeprecated(four)?
     checkNativeDriver(four)?
     checkStrictLint(four)?
     substitute("kudac/standalone/packages.kd",cat(output,"/edited.kd"),"kuda 0.15.1-selfhost","kuda changed-source probe")?
@@ -1225,6 +1384,37 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var probe: [2]str = [test,cat(output,"/data")]
     run(probe)
     assert(line() == "native runtime ok")
+    let libraries = cat(output,"/libraries")
+    var compileLibs: [7]str = ["-i","PATH=",four,"build","-o",libraries,"kudac/standalone/testdata/libraries.kd"]
+    run(compileLibs)
+    var runLibs: [1]str = [libraries]
+    run(runLibs)
+    assert(line() == "native libraries ok")
+    diagnostic(four,"verify","/lib-verify-fallback.kd","pkg app\nenum Mode : u8 {A(1),B(3),C(7),}\nfunc main(){let m=Mode.C;let v = match m { Mode.A | Mode.B => 1, _ => 2, }; assert(v==2)}",0,"\"ok\":true")?
+    reject(four,"/lib-wrongPrefix.kd","pkg app\nimport x.wire\nfunc main(){var r=wire.NewByteReader(b\"x\")}","KD5002")?
+    reject(four,"/lib-nested.kd","pkg app\nimport std.no.wire\nfunc main(){var r=wire.NewByteReader(b\"x\")}","KD5002")?
+    reject(four,"/lib-collision.kd","pkg app\nimport std.wire\nimport local.wire\nfunc main(){var r=wire.NewByteReader(b\"x\")}","KD5011")?
+    let unknownVariant = "pkg app\nenum Mode { A,B }\nfunc main(){let m=Mode.Unknown}"
+    reject(four,"/lib-unknown.kd",unknownVariant,"KD2302")?
+    diagnostic(four,"check","/lib-check-unknown.kd",unknownVariant,1,"KD2302")?
+    diagnostic(four,"verify","/lib-verify-unknown.kd",unknownVariant,1,"KD2302")?
+    diagnostic(four,"verify","/lib-shadow.kd","pkg app\nenum Mode { A,B }\nstruct Data { n: i32, }\nfunc get(Mode: Data)->i32 {return Mode.n}",0,"\"ok\":true")?
+    let enumPartial = "pkg app\nenum Mode : u8 {A(1),B(3),C(7),}\nfunc main(){let m=Mode.A;let v = match m { Mode.A | Mode.B => 1, };assert(v==1)}"
+    reject(four,"/lib-partial.kd",enumPartial,"KD2301")?
+    diagnostic(four,"check","/lib-check-partial.kd",enumPartial,1,"KD2301")?
+    diagnostic(four,"verify","/lib-verify-partial.kd",enumPartial,1,"KD2301")?
+    let enumDuplicate = "pkg app\nenum Mode : u8 {A(1),B(3),C(7),}\nfunc main(){let m=Mode.A;let v = match m { Mode.A | Mode.B => 1, Mode.B => 2, };assert(v==1)}"
+    reject(four,"/lib-duplicate.kd",enumDuplicate,"KD2302")?
+    diagnostic(four,"check","/lib-check-duplicate.kd",enumDuplicate,1,"KD2302")?
+    diagnostic(four,"verify","/lib-verify-duplicate.kd",enumDuplicate,1,"KD2302")?
+    let enumOther = "pkg app\nenum Mode : u8 {A(1),B(3),C(7),}\nenum Other {B}\nfunc main(){let m=Mode.A;let v = match m { Other.B => 1, _ => 2, };assert(v==1)}"
+    reject(four,"/lib-other.kd",enumOther,"KD2302")?
+    diagnostic(four,"check","/lib-check-other.kd",enumOther,1,"KD2302")?
+    diagnostic(four,"verify","/lib-verify-other.kd",enumOther,1,"KD2302")?
+    let enumUnreachable = "pkg app\nenum Mode : u8 {A(1),B(3),C(7),}\nfunc main(){let m=Mode.A;let v = match m { _ => 1, Mode.B => 2, };assert(v==1)}"
+    reject(four,"/lib-unreachable.kd",enumUnreachable,"KD2302")?
+    diagnostic(four,"check","/lib-check-unreachable.kd",enumUnreachable,1,"KD2302")?
+    diagnostic(four,"verify","/lib-verify-unreachable.kd",enumUnreachable,1,"KD2302")?
     diagnostic(four,"check","/bad-mode.kd","pkg p\nfunc F() uses /fs:admin {}",1,"KD4200")?
     diagnostic(four,"verify","/mode-cap.kd","pkg p\ncap Device at \"/dev\" { file \"x\": invalid u8, }",1,"KD4200")?
     diagnostic(four,"check","/ordinary-parse.kd","pkg p\nfunc bad(x: ) {}",1,"KD1001")?
@@ -1235,6 +1425,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     diagnostic(four,"verify","/proc-file.kd","pkg p\nfunc main() uses /fs:ctl { var a: [1]str; let r = proc.exec(\"none\",a) }",1,"KD4201")?
     diagnostic(four,"verify","/exec-readable.kd","pkg p\nfunc main() uses /fs:exec { let ok = fs.exists(\"x\") }",1,"KD4201")?
     reject(four,"/proc-build.kd","pkg p\nfunc main() uses /proc:rw { var argv: [1]str; let result = proc.spawn(\"none\",argv) }","KD4201")?
+    checkPositions(four)?
     checkCosts(four)?
     checkModules(four)?
     checkLocked(four)?

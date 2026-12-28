@@ -1,0 +1,323 @@
+pkg main
+
+// Loops that handle 16 bytes per step (Linux/amd64). This compiler knows
+// four shapes of a `for` loop whose body is one statement:
+//
+//   fill     xs[i] = c
+//   copy     xs[i] = ys[i]
+//   compare  if xs[i] != ys[i] { ... }
+//   sum      h += xs[i] as usize
+//
+// The element loop is always emitted, unchanged. The code here runs before
+// it. It handles whole steps at the start of the range and moves the index
+// past them. It stops before the first element that is outside a sequence or
+// that differs, so the element loop does the rest: the last elements, the
+// failing check with its message, and the body of the `if`.
+//
+// Nothing here can stop the program. What it evaluates, the first iteration
+// would evaluate too, in the same order. A store to an element cannot change
+// an offset, a limit or a slice of the loop, because a slice only ever covers
+// the elements of an array.
+const (
+    FillShape: usize = 1
+    CopyShape: usize = 2
+    CompareShape: usize = 3
+    SumShape: usize = 4
+    StepBytes: usize = 16
+    // A shorter range is as fast one by one. The first limit is for a length
+    // that is known when the loop starts, the second one for a constant. A
+    // short copy right after its source was written is even slower in steps,
+    // because the processor cannot join several stores into one load.
+    LeastCount: usize = 8
+    LeastConstant: usize = 32
+)
+// False with --simd=scalar. With --proof-opt=off every index is checked, so
+// there is no vector code either.
+var vectors: bool = true
+// The place name[index] or name.field[index]. The name starts at token from,
+// and the index is between the bracket at token open and its mate. From is 0
+// for the element that `for i, x in s` names.
+struct Stream { from: usize, open: usize, ty: usize, elem: usize, next: usize }
+struct VectorLoop {
+    shape: usize,
+    size: usize,     // bytes of one element
+    to: Stream,      // written, or the left side of a comparison
+    source: Stream,
+    value: usize,    // the first token of what a fill stores
+    total: usize,    // the local that a sum adds to
+}
+// A sum of terms that ends before token at. It is the loop index times
+// `times`, plus terms that no iteration changes.
+struct Linear { ok: bool, at: usize, times: usize }
+
+// The type of the name with its fields at token from. Leave pos after it.
+func pathType(from: usize) -> usize {
+    pos = from
+    if tokens[from].kind != 1 { return 0 }
+    var x = knownAtom(0)
+    while x.ok && take(".") { x = knownMember(x) }
+    if !x.ok { return 0 }
+    return x.ty
+}
+func streamAt(from: usize, index: usize, item: usize) -> Stream {
+    var s: Stream
+    let start = pos
+    var t = pathType(from)
+    let open = pos
+    pos = start
+    if types[t].kind == Ref { t = types[t].elem }
+    if mark(open) != "[" || (!view(t) && types[t].kind != Array) || !integer(types[t].elem) || index == 0 { return s }
+    let e = linearSum(open+1,index,item)
+    if !e.ok || e.times != 1 || e.at != tokens[open].mate { return s }
+    return Stream.{ from: from, open: open, ty: t, elem: types[t].elem, next: e.at+1 }
+}
+func linearSum(from: usize, index: usize, item: usize) -> Linear {
+    var sum = linearTerm(from,index,item)
+    while sum.ok && (mark(sum.at) == "+" || mark(sum.at) == "-") {
+        let term = linearTerm(sum.at+1,index,item)
+        if mark(sum.at) == "+" { sum.times = sum.times+term.times } else { sum.times = sum.times-term.times }
+        sum.ok = term.ok
+        sum.at = term.at
+    }
+    return sum
+}
+func linearTerm(from: usize, index: usize, item: usize) -> Linear {
+    var term = linearAtom(from,index,item)
+    while term.ok && mark(term.at) == "*" {
+        let next = linearAtom(term.at+1,index,item)
+        term.ok = next.ok && term.times == 0 && next.times == 0
+        term.at = next.at
+    }
+    return term
+}
+// Every part is a usize, so the index grows by one when i does, also where
+// the sum wraps.
+func linearAtom(from: usize, index: usize, item: usize) -> Linear {
+    var a: Linear
+    var t = U64
+    a.at = from+1
+    if tokens[from].kind == 2 {
+        numberAs(tokens[from].word,0)
+        a.ok = (literalType == 0 || literalType == U64)
+    } else if mark(from) == "(" {
+        a = linearSum(from+1,index,item)
+        a.ok = a.ok && mark(a.at) == ")"
+        a.at = a.at+1
+    } else {
+        let id = localID(tokens[from].word)
+        let start = pos
+        t = pathType(from)
+        a.at = pos
+        pos = start
+        a.ok = integer(t) && (id == 0 || id != item)
+        if id == index { a.times = 1; a.ok = t == U64 }
+    }
+    while mark(a.at) == "as" {
+        if primitive(tokens[a.at+1].word) != U64 { a.ok = false }
+        t = U64
+        a.at = a.at+2
+    }
+    if t != U64 { a.ok = false }
+    return a
+}
+// The tokens from..to are one value of a scalar type. They read no element,
+// call nothing and cannot stop the program. No iteration changes them.
+func steadyValue(from: usize, to: usize, elem: usize, index: usize, item: usize) -> bool {
+    if from+1 == to && (mark(from) == "true" || mark(from) == "false") { return true }
+    if from+2 == to && mark(from) == "-" && tokens[from+1].kind == 2 { return true }
+    for i in from..to {
+        let s = mark(i)
+        if s == "/" || s == "%" || s == "[" { return false }
+        if tokens[i].kind == 1 {
+            let id = localID(s)
+            if id != 0 && (id == index || id == item) { return false }
+        }
+    }
+    let start = pos
+    pos = from
+    let x = estimate(elem,1)
+    let whole = pos == to
+    pos = start
+    return whole && x.ok && integer(x.ty)
+}
+
+// The range has a constant length that is too short for steps to pay.
+func brief(first: Operand, limit: Operand) -> bool {
+    return first.kind == Number && limit.kind == Number && limit.disp-first.disp < LeastConstant
+}
+
+// Recognise the loop whose body opens at pos. Index and item are its locals,
+// or 0. The sequence of `for x in s` has type over.
+func vectorShape(index: usize, item: usize, over: usize) -> VectorLoop {
+    let plain: VectorLoop
+    // Counts and stops of a replay belong to single iterations.
+    if arm64 || !vectors || !proofs || counting || tapeFrames || insideBranch || deferring != 0 { return plain }
+    let from = pos+1
+    var end = tokens[pos].mate
+    if mark(end-1) == ";" { end = end-1 }
+    var element: Stream
+    if item != 0 { element = Stream.{ ty: over, elem: types[over].elem, next: 1 } }
+    var v: VectorLoop
+    if mark(from) == "if" {
+        v.shape = CompareShape
+        v.to = operandAt(from+1,index,item,element)
+        if v.to.next == 0 || mark(v.to.next) != "!=" { return plain }
+        v.source = operandAt(v.to.next+1,index,item,element)
+        if v.source.next == 0 || mark(v.source.next) != "{" || tokens[v.source.next].mate+1 != end { return plain }
+        if v.source.elem != v.to.elem { return plain }
+    } else {
+        v.to = streamAt(from,index,item)
+        if v.to.next == 0 { return sumShape(from,end,index,item,element) }
+        if mark(v.to.next) != "=" { return plain }
+        v.value = v.to.next+1
+        v.source = operandAt(v.value,index,item,element)
+        if v.source.next == end && v.source.elem == v.to.elem { v.shape = CopyShape }
+        else if steadyValue(v.value,end,v.to.elem,index,item) { v.shape = FillShape }
+        else { return plain }
+    }
+    v.size = types[v.to.elem].size
+    return v
+}
+// The element at token from: name[index], or the item of the loop.
+func operandAt(from: usize, index: usize, item: usize, element: Stream) -> Stream {
+    var s: Stream
+    if tokens[from].kind != 1 { return s }
+    if item != 0 && localID(tokens[from].word) == item {
+        if !integer(element.elem) { return s }
+        s = element
+        s.next = from+1
+        return s
+    }
+    return streamAt(from,index,item)
+}
+// `h += x` or `h = h + x`, where x can be in parentheses and can have the
+// suffix `as usize`.
+func sumShape(from: usize, end: usize, index: usize, item: usize, element: Stream) -> VectorLoop {
+    let plain: VectorLoop
+    var v: VectorLoop
+    v.shape = SumShape
+    if tokens[from].kind != 1 { return plain }
+    v.total = localID(tokens[from].word)
+    if v.total == 0 || v.total == index || v.total == item || temporary[v.total].ty != U64 { return plain }
+    var at = from+2
+    if mark(from+1) == "=" && mark(from+2) == mark(from) && mark(from+3) == "+" { at = from+4 }
+    else if mark(from+1) != "+=" { return plain }
+    var last = end
+    if mark(at) == "(" && tokens[at].mate+1 == end { at = at+1; last = end-1 }
+    for i in at..last { if mark(i) == mark(from) { return plain } }
+    v.source = operandAt(at,index,item,element)
+    if v.source.next == 0 { return plain }
+    if v.source.next != last && (mark(v.source.next) != "as" || primitive(mark(v.source.next+1)) != U64 || v.source.next+2 != last) { return plain }
+    if v.source.elem != Byte && v.source.elem != U64 { return plain }
+    v.size = types[v.source.elem].size
+    return v
+}
+
+// The jumps to the element loop.
+var vectorOut: usize
+// The end of a sequence can leave less than one step in rdx.
+var shortened: bool
+func elementLoop(cond: usize) { vectorOut = joined(jump(cond),vectorOut) }
+// The 16 bytes of the current step, counted from the address in register base.
+func stepAt(base: usize, size: usize) -> Operand { return Operand.{ kind: Memory, base: base+1, index: 1, scale: power(size) } }
+
+// Put the address of the first element of s into register r and limit the
+// number of elements in rdx to those inside s.
+func streamAddress(s: Stream, r: usize, start: Operand) {
+    if s.from == 0 { drop(); fetch(r,start); return }
+    let proven = indexProven(s.ty,s.open)
+    pos = s.open+1
+    value(U64)
+    settleInto(r)
+    pos = s.from
+    var t = atom(0)
+    while take(".") { t = memberAccess(t) }
+    t = indirect(t)
+    let m = addressed(0)
+    if !proven {
+        shortened = true
+        if view(t) { memory(0x8b,1,true,shifted(m,8)) } else { immediate(1,types[t].length) }
+        registers(0x2b,1,r,true)
+        elementLoop(6)
+        registers(0x3b,1,2,true)
+        registers(0x0f42,2,1,true)
+    }
+    if view(t) { memory(0x8b,0,true,m) } else { loadAddress(0,m) }
+    memory(0x8d,r,true,Operand.{ kind: Memory, base: 1, index: r+1, scale: power(types[s.elem].size) })
+}
+// Fill xmm0 with copies of the pending value.
+func broadcast(size: usize) {
+    if pend.kind == Number && pend.disp == 0 { drop(); raw(b"\x0f\x57\xc0"); return }
+    settle()
+    if size == 8 { raw(b"\x66\x48\x0f\x6e\xc0\x66\x0f\x6c\xc0"); return }
+    raw(b"\x66\x0f\x6e\xc0")
+    if size == 1 { raw(b"\x66\x0f\x60\xc0") }
+    if size < 4 { raw(b"\xf2\x0f\x70\xc0\x00") }
+    raw(b"\x66\x0f\x70\xc0\x00")
+}
+// Emit the steps in front of the element loop. Index and limit are those of
+// the loop, first is what the index is now, and start is the address of the
+// first element of `for x in s`.
+//
+// rdx: elements to handle, rax: elements handled, rdi and rsi: the first
+// elements, rcx: scratch, xmm0 to xmm2: data.
+func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, start: Operand) {
+    let body = pos
+    let step = StepBytes/v.size
+    vectorOut = 0
+    shortened = false
+    let zero = first.kind == Number && first.disp == 0
+    fetch(2,limit)
+    if !zero { arith(5,2,index,true); elementLoop(6) }
+    if !zero || limit.kind != Number {
+        arith(7,2,constant(more(step as i64,LeastCount as i64) as usize),true)
+        elementLoop(2)
+    }
+    if v.shape != SumShape { streamAddress(v.to,7,start) }
+    if v.shape == FillShape {
+        pos = v.value
+        coerce(value(v.to.elem),v.to.elem)
+        broadcast(v.size)
+    } else { streamAddress(v.source,6,start) }
+    if v.shape == CopyShape {
+        // A target that starts inside the first step of the source would
+        // read elements that this step has not written yet.
+        move(0,7,U64)
+        registers(0x2b,0,6,true)
+        arith(5,0,constant(1),true)
+        arith(7,0,constant(StepBytes-1),true)
+        elementLoop(2)
+    }
+    arith(4,2,constant(0-step),true)
+    if shortened { elementLoop(4) }
+    if v.shape == SumShape { raw(b"\x0f\x57\xc9\x0f\x57\xd2") }
+    registers(0x33,0,0,false)
+    let top = label()
+    var differs: usize = 0
+    if v.shape != FillShape { memory(0x0f10,0,false,stepAt(6,v.size)) }
+    if v.shape == CompareShape {
+        memory(0x0f10,1,false,stepAt(7,v.size))
+        raw(b"\x66\x0f\x74\xc1\x66\x0f\xd7\xc8")
+        raw(b"\x81\xf9\xff\xff\x00\x00")
+        differs = jump(5)
+    } else if v.shape == SumShape {
+        if v.size == 1 { raw(b"\x66\x0f\xf6\xc2") }
+        raw(b"\x66\x0f\xd4\xc8")
+    } else { memory(0x0f11,0,false,stepAt(7,v.size)) }
+    arith(0,0,constant(step),true)
+    arith(7,0,inRegister(2),true)
+    loopBack(2,top)
+    here(differs)
+    if index.kind == Held { registers(3,index.base,0,true) } else { memory(1,0,true,index) }
+    if v.shape == SumShape {
+        raw(b"\x66\x0f\x70\xc1\xee\x66\x0f\xd4\xc1\x66\x48\x0f\x7e\xc0")
+        localPlace(v.total)
+        let h = pend
+        pend.kind = Settled
+        place = false
+        if h.kind == Held { registers(3,h.base,0,true) } else { memory(1,0,true,reach(h,1)) }
+    }
+    here(vectorOut)
+    pos = body
+    checkTally.loops = checkTally.loops+1
+}

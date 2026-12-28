@@ -65,6 +65,7 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 | Directory | Use | Modules or packages |
 |---|---|---|
 | `stdlib/*.kd` | 16 core modules imported as `std.*` | `collections`, `core`, `crypto`, `decimal`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `task`, `text`, `time`, `wire` |
+| `stdlib/space.kd` | Typed coordinate spaces, bundled with the self-hosted compiler only | `space` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
 
 Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
@@ -137,8 +138,9 @@ limit is inclusive. A successful scan leaves the delimiter at `consumed`.
 Check that delimiter before accepting a frame. When a frame is split after
 a digit, wait for more data. If there are no digits or the value exceeds
 the limit, `ok` is false, `val` is zero and `consumed` gives the first
-rejected offset. Use `ParseU64` or `ParseI64` when the whole field must be
-a number.
+rejected offset. Use `ParseUint` or `ParseInt` when the whole field must be
+a number. They fail with `text.NumberErr`, which says whether the field was
+empty, at which offset it stopped being a number, or that it was out of range.
 
 `sort.PartialSortBy(&order, items, count)` puts the first `count` items
 in comparator order, leaving the suffix unordered. It uses an in-place

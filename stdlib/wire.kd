@@ -36,10 +36,37 @@ struct CellbinHeader {
     base_abi_hash: [32]u8,
 }
 
-func GsxmHeaderValid(hdr: GsxmHeader) -> bool {
-    return hdr.magic == GSXM_MAGIC && hdr.version == GSXM_VERSION && hdr.payload_size <= 67108864
+// Why a header is refused.
+enum HeaderErr {
+    Magic,
+    Version(u32),  // the version that the header names
+    Size(u32),     // the payload is larger than 64 MiB
+    Alignment(u64), // not a power of two of at least 4096
 }
 
+func CheckGsxmHeader(hdr: GsxmHeader) -> void ! HeaderErr {
+    if hdr.magic != GSXM_MAGIC { fail HeaderErr.Magic }
+    if hdr.version != GSXM_VERSION { fail HeaderErr.Version(hdr.version as u32) }
+    if hdr.payload_size > 67108864 { fail HeaderErr.Size(hdr.payload_size as u32) }
+}
+
+func CheckCellbinHeader(hdr: CellbinHeader) -> void ! HeaderErr {
+    let magic: []u8 = b"CELLBIN\x01"
+    for i in 0..magic.len {
+        if hdr.magic[i] != magic[i] { fail HeaderErr.Magic }
+    }
+    if hdr.version != 1 { fail HeaderErr.Version(hdr.version as u32) }
+    let align = hdr.alignment as u64
+    if align < 4096 || (align & (align - 1)) != 0 { fail HeaderErr.Alignment(align) }
+}
+
+@deprecated("use CheckGsxmHeader")
+func GsxmHeaderValid(hdr: GsxmHeader) -> bool {
+    return match CheckGsxmHeader(hdr) { Result.Ok => true, _ => false, }
+}
+
+// The older form does not look at the magic number.
+@deprecated("use CheckCellbinHeader")
 func CellbinHeaderValid(hdr: CellbinHeader) -> bool {
     return hdr.version == 1 && hdr.alignment >= 4096 && (hdr.alignment & (hdr.alignment - 1)) == 0
 }
@@ -77,46 +104,57 @@ func UvarintLen(v: u64) -> usize {
     return n
 }
 
-func UvarintEncode(v: u64, mut dst: []mut u8) -> usize {
-    var x: u64 = v
-    var i: usize = 0
-    while x >= 128 {
-        if i >= dst.len {
-            return 0
-        }
-        dst[i] = ((x as u8) & 127) | 128
-        x = x >> 7
-        i = i + 1
-    }
-    if i >= dst.len {
-        return 0
-    }
-    dst[i] = x as u8
-    return i + 1
+enum WireErr {
+    End,      // the input ends too early
+    Overflow, // the number does not fit u64
+    Short,    // the output buffer is too short
 }
 
-func UvarintDecode(src: []u8) -> u64 {
+// EncodeUvarint writes v as unsigned LEB128 to the start of dst and returns the
+// part it wrote, or none when dst is too short.
+func EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8 {
+    let n = UvarintLen(v)
+    if n > dst.len { return none }
+    var x: u64 = v
+    for i in 0..n {
+        dst[i] = ((x as u8) & 127) | 128
+        x = x >> 7
+    }
+    dst[n - 1] = dst[n - 1] & 127
+    return prefix(dst, n)
+}
+
+func prefix(out: []u8, n: usize) -> ?[]u8 { return some(out[0..n]) }
+
+// DecodeUvarint returns the unsigned LEB128 number at the start of src. It
+// ignores the bytes after the number.
+func DecodeUvarint(src: []u8) -> u64 ! WireErr {
     var out: u64 = 0
     var shift: u64 = 0
     for i in 0..src.len {
-        if i >= 10 {
-            return 0
-        }
         let b: u8 = src[i]
-        if i == 9 && b > 1 {
-            return 0
-        }
-        if b < 128 {
-            return out | ((b as u64) << shift)
-        }
+        if i == 9 && b > 1 { fail WireErr.Overflow }
         out = out | (((b & 127) as u64) << shift)
+        if b < 128 { return out }
         shift = shift + 7
     }
-    return 0
+    fail WireErr.End
 }
 
-// Cursors borrow caller storage. Check err after a group of reads. An
-// unsuccessful operation leaves pos and output unchanged and latches err.
+@deprecated("use EncodeUvarint")
+func UvarintEncode(v: u64, mut dst: []mut u8) -> usize {
+    return (EncodeUvarint(v, dst) ?? b"").len
+}
+
+// Returns 0 on failure, and also for the number 0.
+@deprecated("use DecodeUvarint")
+func UvarintDecode(src: []u8) -> u64 {
+    return match DecodeUvarint(src) { Result.Ok(v) => v, _ => 0, }
+}
+
+// Cursors borrow caller storage. Call Check after a group of reads and Written
+// after a group of writes. An unsuccessful operation leaves pos and output
+// unchanged and latches err.
 enum CursorError : u8 {
     Ok(0),
     Eof(1),
@@ -142,6 +180,20 @@ func NewByteReader(data: []u8) -> ByteReader {
 func NewByteWriter(mut data: []mut u8) -> ByteWriter {
     return ByteWriter.{ data: data, pos: 0, err: CursorError.Ok }
 }
+
+// Check reports the failure of any earlier read.
+func (r: &ByteReader) Check() -> void ! WireErr {
+    if r.err == CursorError.Eof { fail WireErr.End }
+    if r.err == CursorError.Overflow { fail WireErr.Overflow }
+}
+
+// Written returns the bytes so far, or the failure of any earlier write.
+func (w: &ByteWriter) Written() -> []u8 ! WireErr {
+    if w.err != CursorError.Ok { fail WireErr.Short }
+    return front(w.data, w.pos)
+}
+
+func front(out: []u8, n: usize) -> []u8 { return out[0..n] }
 
 func can_read(r: &mut ByteReader, n: usize) -> bool {
     if r.err != CursorError.Ok { return false; }
@@ -405,4 +457,49 @@ func WriteBytes(w: &mut ByteWriter, data: []u8) -> bool {
     for i in 0..data.len { w.data[w.pos+i] = data[i]; }
     w.pos = w.pos + data.len
     return true
+}
+
+test "headers name what is wrong" {
+    let good = GsxmHeader.{ opcode: 1 }
+    assert(match CheckGsxmHeader(good) { Result.Ok => true, _ => false, })
+    assert(match CheckGsxmHeader(GsxmHeader.{ magic: 1 }) { HeaderErr.Magic => true, _ => false, })
+    assert(match CheckGsxmHeader(GsxmHeader.{ version: 9 }) { HeaderErr.Version(v) => v == 9, _ => false, })
+    assert(match CheckGsxmHeader(GsxmHeader.{ payload_size: 67108865 }) { HeaderErr.Size(n) => n == 67108865, _ => false, })
+    assert(match CheckCellbinHeader(CellbinHeader.{ alignment: 8192 }) { Result.Ok => true, _ => false, })
+    assert(match CheckCellbinHeader(CellbinHeader.{ alignment: 8192, version: 2 }) { HeaderErr.Version(v) => v == 2, _ => false, })
+    assert(match CheckCellbinHeader(CellbinHeader.{ alignment: 4097 }) { HeaderErr.Alignment(n) => n == 4097, _ => false, })
+    assert(match CheckCellbinHeader(CellbinHeader.{ alignment: 0 }) { HeaderErr.Alignment(n) => n == 0, _ => false, })
+    var hdr = CellbinHeader.{ alignment: 4096 }
+    hdr.magic[7] = 2
+    assert(match CheckCellbinHeader(hdr) { HeaderErr.Magic => true, _ => false, })
+    assert(GsxmHeaderValid(good) && CellbinHeaderValid(hdr))
+}
+
+test "DecodeUvarint names what is wrong" {
+    var out: [10]u8
+    let most = EncodeUvarint(18446744073709551615, out[..]) ?? b""
+    assert(most.len == 10 && UvarintEncode(300, out[..]) == 2 && UvarintEncode(300, out[0..1]) == 0)
+    assert(match DecodeUvarint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01") { Result.Ok(v) => v == 18446744073709551615, _ => false, })
+    assert(match DecodeUvarint(b"\xac\x02rest") { Result.Ok(v) => v == 300, _ => false, })
+    assert(match DecodeUvarint(b"") { WireErr.End => true, _ => false, })
+    assert(match DecodeUvarint(b"\x80") { WireErr.End => true, _ => false, })
+    assert(match DecodeUvarint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02") { WireErr.Overflow => true, _ => false, })
+    assert(UvarintDecode(b"\xac\x02") == 300 && UvarintDecode(b"\x80") == 0)
+}
+
+test "cursors report the first failure of a group" {
+    var r = NewByteReader(b"\x01\x02\x03")
+    assert(ReadU16BE(&mut r) == 0x0102)
+    assert(match r.Check() { Result.Ok => true, _ => false, })
+    assert(ReadU16BE(&mut r) == 0 && ReadU8(&mut r) == 0)
+    assert(match r.Check() { WireErr.End => true, _ => false, })
+    var bad = NewByteReader(b"\x80\x00")
+    assert(ReadUvarint(&mut bad) == 0)
+    assert(match bad.Check() { WireErr.Overflow => true, _ => false, })
+    var buf: [3]u8
+    var w = NewByteWriter(buf[..])
+    assert(WriteU16BE(&mut w, 0x0102))
+    assert(match w.Written() { Result.Ok(v) => v.len == 2 && v[1] == 2, _ => false, })
+    assert(!WriteU16BE(&mut w, 0x0304))
+    assert(match w.Written() { WireErr.Short => true, _ => false, })
 }

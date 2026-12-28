@@ -8,25 +8,22 @@ struct Routine {
     result: usize,
     args: usize,
     firstArg: usize,
-    nextInstance: usize,
-    size: usize,
-    genericA: usize,
-    genericB: usize,
-    // Keep stack accounting in the same slot as each specialization.
-    stackStart: usize,
-    stackEnd: usize,
-    stackFrame: usize,
-    stackPeak: usize,
-    stackState: u8,
+    size: usize,     // bytes of the argument block
+    direct: bool,    // the result is in rax
+    generic: [4]usize,
+    from: usize, // the token and the function that asked for this instance
+    by: usize,
 }
-var funcs: [8192]Routine
-// Store only declared parameters. Each routine owns a contiguous span
-// starting at firstArg, including its receiver when present.
-var formal: [32768]Member
+var funcs: [32768]Routine
+// Formal slots are dense, including a receiver if present.
+var formal: [131072]Member
 var nformal: usize
 var nfunc: usize
 var currentFn: usize
 var attrStart: usize
+var noTypes: [4]usize
+// The routine of a declaration without type arguments.
+var instanceOf: [32768]usize
 
 func budget(d: usize, start: usize, end: usize) {
     for i in start..end {
@@ -38,9 +35,9 @@ func budget(d: usize, start: usize, end: usize) {
             decls[d].hasStack = true
             decls[d].stackLimit = number(spelling(i+2))
         }
-        if spelling(i) == "threads" && namespace == root && spelling(end) == "main" {
-            threads = number(spelling(i+2))
-            if threads < 1 || threads > 64 { errorAt(i,"invalid worker count") }
+        if tokens[i].word == "threads" && namespace == root && tokens[end].word == "main" {
+            threads = number(tokens[i+2].word)
+            if threads < 1 || threads > 64 { errorAt(i,"a thread budget outside 1..64") }
         }
         if spelling(i) == "disk_write" { decls[d].diskLimit = number(spelling(i+2))+1 }
     }
@@ -63,25 +60,46 @@ func scanAliasTarget(depth: usize) {
         need(">")
     }
 }
+// The declarations are read in order, so a later one is not in the table yet.
+func declaredLater(name: str) -> bool {
+    for i in pos+1..count {
+        if tokens[i].word != name || tokens[i].kind != 1 { continue }
+        let before = tokens[i-1].word
+        if before == "const" || before == "var" || before == "func" || tokens[i+1].word == "=" || tokens[i+1].word == ":" { return true }
+    }
+    return false
+}
+const Computed: str = "a computed initializer of a constant or a package variable"
 func scanDecl() {
     if take(";") { return }
     attrStart = pos
+    var claim: usize = 0
+    var promised: usize = 0
     while take("@") {
         if counting && is("realtime") && !trusted[tokens[pos].unit] {
             problem("KD3402 cannot instrument @realtime code")
         }
+        if is("assert_fact") { claim = pos-1; noteAssertion() }
+        if is("realtime") {
+            if promised != 0 { problem("KD3406 more than one @realtime on a declaration") }
+            promised = pos-1
+            noteRealtime()
+        }
         ident()
         if is("(") { skipGroup() }
     }
+    if claim != 0 && !is("func") && !is("extern") { errorAt(claim,"KD3404 @assert_fact applies only to functions") }
+    if promised != 0 && !is("func") && !is("extern") { errorAt(promised,"KD3406 @realtime applies only to functions") }
+    if is("test") || is("verify") { testDecl(); return }
     if take("cap") {
         ident()
         need("at")
-        if tokens[pos].kind != 3 { problem("expected capability path") }
+        if tokens[pos].kind != 3 { syntax() }
         pos = pos+1
         need("{")
         while !take("}") {
-            if !take("file") { need("dir") }
-            if tokens[pos].kind != 3 { problem("expected capability entry") }
+            if !take("dir") { need("file") }
+            if tokens[pos].kind != 3 { syntax() }
             pos = pos+1
             need(":")
             ident()
@@ -104,7 +122,7 @@ func scanDecl() {
     take("linear")
     let ext = take("extern")
     if ext {
-        if !trusted[tokens[pos].unit] || word() != "linux" { problem("foreign call outside Linux runtime") }
+        if !trusted[tokens[pos].unit] || word() != "linux" { problem("a foreign call outside Linux runtime") }
         pos = pos+1
     }
     if take("func") {
@@ -122,19 +140,21 @@ func scanDecl() {
         skipGroup()
         if ext {
             while !take(";") {
-                if word() == "" { problem("unterminated runtime declaration") }
+                if word() == "" { syntax() }
                 pos = pos+1
             }
             return
         }
         while !is("{") {
-            if word() == "" { problem("missing function body") }
+            if word() == "" { syntax() }
             pos = pos+1
         }
         decls[d].body = pos
-        if !trusted[tokens[pos].unit] {
-            for i in pos+1..partner(pos) {
-                if tokens[i].kind == 1 && (spelling(i) == "par" || spelling(i) == "chan" || spelling(i) == "alt" || (spelling(i) == "net" && spelling(i+1) == ".")) { parallel = true }
+        // macOS has no scheduler yet. The code for par, chan, alt and net
+        // refuses the program there if main reaches it.
+        if !trusted[tokens[pos].unit] && !darwin {
+            for i in pos+1..tokens[pos].mate {
+                if tokens[i].kind == 1 && (tokens[i].word == "par" || tokens[i].word == "chan" || tokens[i].word == "alt" || (tokens[i].word == "net" && tokens[i+1].word == ".")) { parallel = true }
             }
         }
         skipGroup()
@@ -156,6 +176,7 @@ func scanDecl() {
             decls[d].start = pos
             ident()
             if take(",") { ident() }
+            if is(",") { problem("a struct with more than two type parameters") }
             need(">")
         }
         if k == Enum {
@@ -183,11 +204,12 @@ func scanDecl() {
             while is("[") { skipGroup(); take("mut") }
             ident()
             if take(".") { ident() }
+            if is("<") { skipTypes(); pos = pos+1 }
         }
         if take("=") {
             decls[d].initial = pos
             take("-")
-            if tokens[pos].kind == 3 { pos = pos+1 }
+            if tokens[pos].kind == 3 || tokens[pos].kind == 4 { pos = pos+1 }
             else {
                 while true {
                     if tokens[pos].kind == 2 { pos = pos+1 }
@@ -199,6 +221,7 @@ func scanDecl() {
                 }
             }
             decls[d].body = pos
+            if is("as") || (tokens[pos].kind == 0 && word() != "" && !is(";") && !is(",") && !is(")") && !is("@")) { problem(Computed) }
         }
         if !group { break }
     }
@@ -206,7 +229,7 @@ func scanDecl() {
 
 // Imported constants may occur after their users in source order. Evaluate
 // initializers before laying out array lengths or reserving global storage.
-var initializerState: [8192]u8
+var initializerState: [32768]u8
 func floatInitializer(bits: usize, src: usize, dst: usize) -> usize {
     if src == dst { return bits }
     if src == F32 { return math.f64_bits(math.f32_from_bits(bits as u32) as f64) as usize }
@@ -216,14 +239,14 @@ func floatInitializer(bits: usize, src: usize, dst: usize) -> usize {
 }
 func initializer(d: usize) -> usize {
     if initializerState[d] == 2 { return decls[d].address }
-    if initializerState[d] == 1 { errorAt(decls[d].name,"cyclic constant initializer") }
+    if initializerState[d] == 1 { errorAt(decls[d].name,"KD2902 cyclic constant initializer") }
     initializerState[d] = 1
     let saved = pos
     let ns = namespace
     namespace = decls[d].ns
     var t: usize = 0
     pos = decls[d].start
-    if take(":") && tokens[pos].kind == 1 { t = readType() }
+    if take(":") { t = readType() }
     pos = decls[d].initial
     var v: usize = 0
     while pos < decls[d].body {
@@ -237,16 +260,28 @@ func initializer(d: usize) -> usize {
             from = literalType
             pos = pos+1
         }
-        else if tokens[pos].kind == 3 { pos = pos+1 }
+        else if tokens[pos].kind == 3 || tokens[pos].kind == 4 {
+            if t == 0 {
+                if tokens[pos].kind == 3 { t = String }
+                else { t = sliceType(Byte,false) }
+            }
+            pos = pos+1
+        }
         else if take("true") { term = 1 }
         else if !take("false") {
             let at = pos
             let other = qualified(namespace,ident())
-            if decls[other].kind != Constant || decls[other].initial == 0 || tokens[decls[other].initial].kind == 3 {
+            if other == 0 { errorAt(at,join("KD2002 undefined name: ",spelling(at),"")) }
+            if other == d { errorAt(at,"KD2902 constant refers to itself") }
+            if decls[other].kind != Constant || decls[other].initial == 0 {
                 errorAt(at,"expected numeric or boolean constant")
             }
             term = initializer(other)
             from = decls[other].ty
+            if view(from) {
+                if !firstTerm || subtract || pos != decls[d].body { errorAt(at,Computed) }
+                if t == 0 { t = from }
+            }
         }
         if t == 0 && floating(from) {
             t = from
@@ -277,6 +312,20 @@ func initializer(d: usize) -> usize {
     namespace = ns
     return v
 }
+func compiled(t: usize) -> bool { return view(t) }
+func constantValue(d: usize) -> usize {
+    let t = decls[d].ty
+    let resume = pos
+    let space = namespace
+    pos = decls[d].initial
+    namespace = decls[d].ns
+    let got = value(t)
+    coerce(got,t)
+    pos = resume
+    namespace = space
+    place = false
+    return t
+}
 
 func declarations() {
     for u in 1..unitCount+1 {
@@ -305,10 +354,16 @@ func declarations() {
                 let val = decls[d].address
                 let loc = reserve(types[t].size)
                 decls[d].address = loc
-                if init != 0 && (val != 0 || t == String) {
-                    if t == String { literal(str.as_bytes(spelling(init))) }
-                    else { imm(val) }
-                    if arm64 { armImm(7,loc) } else { byte(0xbf); int32(loc) }
+                if init != 0 && compiled(t) {
+                    // The entry code has no frame yet, so the value must need no stack slot.
+                    let before = requests
+                    constantValue(d)
+                    if requests != before { errorAt(init,"this initializer (a package variable needs a single literal)") }
+                    if arm64 { armSymbol(7,loc) } else { byte(0xbf); int32(loc) }
+                    storeValue(t)
+                } else if init != 0 && val != 0 {
+                    imm(val)
+                    if arm64 { armSymbol(7,loc) } else { byte(0xbf); int32(loc) }
                     storeValue(t)
                 }
             }
@@ -320,73 +375,55 @@ func formals(f: usize) {
     need("(")
     while !take(")") {
         take("mut")
-        if funcs[f].args >= 16 { problem("too many parameters") }
-        if nformal >= formal.len { problem("parameter table limit") }
+        if funcs[f].args >= 16 { problem("a function with more than 16 parameters") }
+        if nformal >= formal.len { full(pos,nformal,"parameters") }
         let id = nformal
         nformal = nformal+1
         formal[id].name = pos
         ident()
         need(":")
-        formal[id].ty = readType()
+        formal[id].ty = resultType()
         funcs[f].args = funcs[f].args+1
-        if !take(",") && !is(")") { problem("expected argument separator") }
+        if !take(",") && !is(")") { syntax() }
     }
 }
 func generics(f: usize) {
-    nparam = 0
-    let d = funcs[f].decl
-    pos = decls[d].start
-    if take("<") {
-        while !take(">") {
-            if nparam > 1 { problem("too many type arguments") }
-            typeParam[nparam] = pos
-            binding[nparam] = funcs[f].genericA
-            if nparam == 1 { binding[nparam] = funcs[f].genericB }
-            if binding[nparam] == 0 { problem("missing type argument") }
-            nparam = nparam+1
-            ident()
-            take(",")
-        }
-    }
+    typeNames(funcs[f].decl)
+    for i in 0..nparam { binding[i] = funcs[f].generic[i] }
 }
-func instance(d: usize, a: usize, b: usize) -> usize {
-    if d == 0 || decls[d].kind != Function { problem("unknown function") }
-    // Look only at specializations of this declaration. Ordinary calls
-    // have a single instance, even in a large application.
-    var i = decls[d].firstInstance
-    while i != 0 {
-        if funcs[i].genericA == a && funcs[i].genericB == b { return i }
-        i = funcs[i].nextInstance
+func instance(d: usize, args: [4]usize) -> usize {
+    if d == 0 || decls[d].kind != Function { problem("KD2002 unknown function") }
+    let plain = args[0] == 0 && args[1] == 0 && args[2] == 0 && args[3] == 0
+    let last = instanceOf[d]
+    if plain && last != 0 && last <= nfunc && funcs[last].decl == d { return last }
+    for i in 1..nfunc+1 {
+        if funcs[i].decl != d { continue }
+        var same = true
+        for j in 0..args.len { if funcs[i].generic[j] != args[j] { same = false } }
+        if same { return i }
     }
-    if nfunc+1 >= funcs.len { problem("function limit") }
+    if nfunc+1 >= funcs.len { full(pos,nfunc,"functions") }
     let at = pos
     let ns = namespace
     namespace = decls[d].ns
     nfunc = nfunc+1
     let f = nfunc
+    if plain { instanceOf[d] = f }
     funcs[f].decl = d
     funcs[f].firstArg = nformal
-    funcs[f].nextInstance = decls[d].firstInstance
-    decls[d].firstInstance = f
-    funcs[f].genericA = a
-    funcs[f].genericB = b
-    if decls[d].receiver != 0 { pos = decls[d].receiver; formals(f) }
+    funcs[f].generic = args
+    funcs[f].from = at
+    funcs[f].by = currentFn
     generics(f)
+    if decls[d].receiver != 0 { pos = decls[d].receiver; formals(f) }
+    pos = decls[d].start
+    while !is("(") { pos = pos+1 }
     formals(f)
     var ret = Void
-    if take("->") {
-        let fallible = take("!")
-        ret = readType()
-        if fallible { ret = compound(Result,ret,0) }
-    } else if take("!") { ret = compound(Result,Void,0) }
+    if take("->") { ret = resultType() }
+    else if take("!") { ret = compound(Result,Void,0) }
     funcs[f].result = ret
-    var size = align(types[ret].size,8)
-    for j in 0..funcs[f].args {
-        let id = funcs[f].firstArg+j
-        formal[id].offset = size
-        size = size+align(types[formal[id].ty].size,8)
-    }
-    funcs[f].size = size
+    convention(f)
     if currentFn != 0 { generics(currentFn) }
     else { nparam = 0 }
     namespace = ns
@@ -396,35 +433,34 @@ func instance(d: usize, a: usize, b: usize) -> usize {
 func routine(ns: usize, name: str) -> usize {
     let d = lookup(ns,name)
     if d == 0 { eprintln("missing runtime function {}",name); problem("link error") }
-    return instance(d,0,0)
+    return instance(d,noTypes)
 }
 func callFunction(f: usize) {
-    if links == linkAt.len { problem("relocation limit") }
-    if !arm64 { byte(232) }
+    if links == linkAt.len { full(pos,links,"calls") }
+    called[f] = true
+    noteEdge(f)
+    if !stacked {
+        if !arm64 { byte(232) }
+        else {
+            if pend.kind != 0 { settle() }
+            jumpNext[pc/4] = 0
+        }
+        calls = calls+1
+        if callCount < callAt.len {
+            tick = tick+1
+            callAt[callCount] = tick
+        }
+        callCount = callCount+1
+    }
     linkAt[links] = pc
     linkTo[links] = f
     links = links+1
     if arm64 { arm(0x94000000) } else { int32(0) }
+    noteCall()
 }
 func method(t: usize, name: str) -> usize {
-    let saved = pos
-    let ns = namespace
     for i in 1..ndecl+1 {
-        let r = decls[i].receiver
-        if r != 0 && spelling(decls[i].name) == name {
-            namespace = decls[i].ns
-            pos = r+1
-            take("mut")
-            ident()
-            need(":")
-            let recv = readType()
-            if recv == t || types[recv].elem == t || (types[recv].kind == Ref && types[t].kind == Ref && types[recv].elem == types[t].elem) {
-                pos = saved
-                namespace = ns
-                return i
-            }
-        }
+        if decls[i].receiver != 0 && tokens[decls[i].name].word == name && receives(i,t) { return i }
     }
-    problem("no method for receiver")
     return 0
 }

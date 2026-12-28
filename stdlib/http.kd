@@ -153,6 +153,38 @@ struct Listener {
     fd: i32,
 }
 
+// Why the bytes so far are not a request.
+enum RequestErr {
+    Malformed,
+    Incomplete,
+}
+
+// Why no request arrived. Closed means that the peer sent nothing at all.
+enum ReceiveErr {
+    Closed,
+    Timeout,
+    TooLarge,
+}
+
+enum AcceptErr {
+    Timeout,
+}
+
+// Why a query or form field has no value. BadEscape holds the offset of the
+// percent sign in the raw value.
+enum FieldErr {
+    Missing,
+    BadEscape(usize),
+    Short, // out is too short
+}
+
+// RFC 9110 asks a server to ignore a Range header with bad syntax and to answer
+// 416 to one that it cannot satisfy.
+enum RangeErr {
+    Syntax,
+    Unsatisfiable,
+}
+
 struct headerField {
     name: usize,
     end: usize,
@@ -376,14 +408,14 @@ func sendAll(fd: i32, data: []u8) -> bool uses /net:rw {
 // ── Method helpers ──────────────────────────────────────────────────────────
 func MethodFromCode(code: usize) -> Method {
     return match code {
-    1 => .Get,
-    2 => .Post,
-    3 => .Put,
-    4 => .Delete,
-    5 => .Head,
-    6 => .Options,
-    7 => .Patch,
-    _ => .Unknown,
+    1 => Method.Get,
+    2 => Method.Post,
+    3 => Method.Put,
+    4 => Method.Delete,
+    5 => Method.Head,
+    6 => Method.Options,
+    7 => Method.Patch,
+    _ => Method.Unknown,
 }
 }
 
@@ -430,7 +462,7 @@ func IsHead(method: usize) -> bool {
 }
 
 func (m: Method) IsSafe() -> bool {
-    return m == .Get || m == .Head || m == .Options
+    return m == Method.Get || m == Method.Head || m == Method.Options
 }
 
 // ── HTTP/1.1 validation, escaping & status text ─────────────────────────────
@@ -552,55 +584,58 @@ func Param2Second(prefix: []u8, path: []u8) -> ?[]u8 {
 }
 
 // ── RFC 9110 Byte Ranges ────────────────────────────────────────────────────
-// ByteRange parses a single Range header value (e.g. "bytes=0-99", "bytes=-500").
-// Invalid syntax, overflow, multiple ranges, or empty resources return ByteSpan{0, 0}.
+// Range parses a single Range header value (e.g. "bytes=0-99", "bytes=-500") for
+// a resource of size bytes. Several ranges in one header count as bad syntax.
 @assert_fact(allocates == none)
-func ByteRange(value: []u8, size: usize) -> ByteSpan {
-    let bad = ByteSpan.{ first: 0, end: 0 }
-    if size == 0 || value.len < 7 || !eqFold(value[0..6], b"bytes=") {
-        return bad
+func Range(value: []u8, size: usize) -> ByteSpan ! RangeErr {
+    if value.len < 7 || !eqFold(value[0..6], b"bytes=") {
+        fail RangeErr.Syntax
     }
     let dash = findByte(value, 6, B_DASH)
     if dash == value.len {
-        return bad
+        fail RangeErr.Syntax
     }
+    let length = size as u64
     if dash == 6 {
-        let suffixOpt = parseU64(value[7..value.len])
-        if suffixOpt.is_none() {
-            return bad
+        let suffix = rangeNumber(value[7..value.len])?
+        if suffix == 0u64 || size == 0 {
+            fail RangeErr.Unsatisfiable
         }
-        let suffix = suffixOpt.val
-        if suffix == 0u64 {
-            return bad
-        }
-        if suffix >= size as u64 {
+        if suffix >= length {
             return ByteSpan.{ first: 0, end: size }
         }
         return ByteSpan.{ first: size - (suffix as usize), end: size }
     }
-    let startOpt = parseU64(value[6..dash])
-    if startOpt.is_none() {
-        return bad
-    }
-    let start = startOpt.val
-    if start >= size as u64 {
-        return bad
-    }
+    let start = rangeNumber(value[6..dash])?
     var end = size
     if dash + 1 < value.len {
-        let lastOpt = parseU64(value[dash + 1..value.len])
-        if lastOpt.is_none() {
-            return bad
-        }
-        let last = lastOpt.val
+        let last = rangeNumber(value[dash + 1..value.len])?
         if last < start {
-            return bad
+            fail RangeErr.Syntax
         }
-        if last < size as u64 {
+        if last < length {
             end = (last as usize) + 1
         }
     }
+    if start >= length {
+        fail RangeErr.Unsatisfiable
+    }
     return ByteSpan.{ first: start as usize, end: end }
+}
+
+func rangeNumber(src: []u8) -> u64 ! RangeErr {
+    let n = parseU64(src)
+    if n.is_none() {
+        fail RangeErr.Syntax
+    }
+    return n ?? 0u64
+}
+
+// Every failure returns ByteSpan{0, 0}.
+@deprecated("use Range")
+@assert_fact(allocates == none)
+func ByteRange(value: []u8, size: usize) -> ByteSpan {
+    return match Range(value, size) { Result.Ok(span) => span, _ => ByteSpan.{ first: 0, end: 0 }, }
 }
 
 // ── HTTP/1.1 header, query, form & cookie parsing ───────────────────────────
@@ -728,7 +763,7 @@ func Cookie(cookieHeader: []u8, name: []u8) -> ?[]u8 {
     return some(value)
 }
 
-func decodePairValue(raw: []u8, mut out: []mut u8) -> usize {
+func decodePairValue(raw: []u8, mut out: []mut u8) -> usize ! FieldErr {
     var i: usize = 0
     var n: usize = 0
     while i < raw.len {
@@ -738,12 +773,12 @@ func decodePairValue(raw: []u8, mut out: []mut u8) -> usize {
             i = i + 1
         } else if b == B_PERCENT {
             if i + 2 >= raw.len {
-                return BAD
+                fail FieldErr.BadEscape(i)
             }
             let hi = hexDigit(raw[i + 1])
             let lo = hexDigit(raw[i + 2])
             if hi >= 16 || lo >= 16 {
-                return BAD
+                fail FieldErr.BadEscape(i)
             }
             b = ((hi << 4) | lo) as u8
             i = i + 3
@@ -751,14 +786,14 @@ func decodePairValue(raw: []u8, mut out: []mut u8) -> usize {
             i = i + 1
         }
         n = putByte(out, n, b)
-        if n == BAD {
-            return BAD
-        }
+    }
+    if n == BAD {
+        fail FieldErr.Short
     }
     return n
 }
 
-func lookupKV(src: []u8, key: []u8, mut out: []mut u8) -> usize {
+func lookupKV(src: []u8, key: []u8, mut out: []mut u8) -> usize ! FieldErr {
     var p: usize = 0
     while p < src.len {
         let end = findByte(src, p, B_AMP)
@@ -769,19 +804,44 @@ func lookupKV(src: []u8, key: []u8, mut out: []mut u8) -> usize {
         }
         p = end + 1
     }
-    return BAD
+    fail FieldErr.Missing
 }
 
-func Query(target: []u8, key: []u8, mut out: []mut u8) -> usize {
+func queryPairs(target: []u8) -> []u8 {
     let q = findByte(target, 0, B_QMARK)
     if q >= target.len {
-        return BAD
+        return b""
     }
-    return lookupKV(target[q + 1..target.len], key, out)
+    return target[q + 1..target.len]
 }
 
+func front(out: []u8, n: usize) -> []u8 {
+    return out[0..n]
+}
+
+// QueryValue decodes the first value of key in the query of target. It writes to
+// the start of out and returns the part it wrote.
+func QueryValue(target: []u8, key: []u8, mut out: []mut u8) -> []u8 ! FieldErr {
+    return front(out, lookupKV(queryPairs(target), key, out)?)
+}
+
+// FormValue does the same for a body of type application/x-www-form-urlencoded.
+func FormValue(body: []u8, key: []u8, mut out: []mut u8) -> []u8 ! FieldErr {
+    return front(out, lookupKV(body, key, out)?)
+}
+
+func sizeOrBad(size: usize ! FieldErr) -> usize {
+    return match size { Result.Ok(n) => n, _ => BAD, }
+}
+
+@deprecated("use QueryValue")
+func Query(target: []u8, key: []u8, mut out: []mut u8) -> usize {
+    return sizeOrBad(lookupKV(queryPairs(target), key, out))
+}
+
+@deprecated("use FormValue")
 func FormField(body: []u8, key: []u8, mut out: []mut u8) -> usize {
-    return lookupKV(body, key, out)
+    return sizeOrBad(lookupKV(body, key, out))
 }
 
 // ── HTTP/1.1 request framing ────────────────────────────────────────────────
@@ -974,9 +1034,7 @@ func ParseWire(src: []u8) -> Message {
     return m
 }
 
-// ReadReq reads one complete HTTP/1.x request into caller-owned buf (up to 16 KiB).
-func ReadReq(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message uses /net:rw {
-    var bad = Message.{ method: 0, path: 0, end: 0, headers: 0, body: 0, used: 0, length: 0, state: -1, chunked: false, keep: false }
+func receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
     var limit = buf.len
     if limit > MAX_REQ_BYTES {
         limit = MAX_REQ_BYTES
@@ -984,19 +1042,36 @@ func ReadReq(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message uses /net:rw
     var have: usize = 0
     while have < limit {
         let r = net.read_timeout(fd, buf[have..limit], timeoutMs)
-        if r.err != 0 || r.val == 0 {
-            return bad
+        let code = r.err
+        if code == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if code != 0 {
+            fail code
+        }
+        if r.val == 0 {
+            if have == 0 {
+                fail ReceiveErr.Closed
+            }
+            fail RequestErr.Incomplete
         }
         have = have + r.val
         let msg = ParseWire(buf[0..have])
         if msg.state < 0 {
-            return bad
+            fail RequestErr.Malformed
         }
         if msg.state == 1 {
             return msg
         }
     }
-    return bad
+    fail ReceiveErr.TooLarge
+}
+
+// Every failure returns a message with state -1.
+@deprecated("use Receive")
+func ReadReq(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message uses /net:rw {
+    let bad = Message.{ method: 0, path: 0, end: 0, headers: 0, body: 0, used: 0, length: 0, state: -1, chunked: false, keep: false }
+    return match receive(fd, buf, timeoutMs) { Result.Ok(m) => m, _ => bad, }
 }
 
 // ── Request API ─────────────────────────────────────────────────────────────
@@ -1005,6 +1080,27 @@ func ParseRequest(fd: i32, raw: []u8, m: Message) -> Request {
     return Request.{ raw: raw, target: target, path: StripQuery(target), body: raw[m.body..m.used], headersOff: m.headers, methodCode: m.method, fd: fd, method: MethodFromCode(m.method), headOnly: IsHead(m.method), chunked: m.chunked }
 }
 
+// Receive reads one complete HTTP/1.x request into buf and uses at most 16 KiB of
+// it. Each read waits up to timeoutMs. The usual answers are 400 to Malformed,
+// 408 to Timeout, 413 to TooLarge and none to Closed and Incomplete.
+func Receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
+    let m = receive(fd, buf, timeoutMs)?
+    return ParseRequest(fd, buf[0..m.used], m)
+}
+
+// Decode does the same for bytes that the caller already has.
+func Decode(fd: i32, raw: []u8) -> Request ! RequestErr {
+    let m = ParseWire(raw)
+    if m.state < 0 {
+        fail RequestErr.Malformed
+    }
+    if m.state != 1 {
+        fail RequestErr.Incomplete
+    }
+    return ParseRequest(fd, raw[0..m.used], m)
+}
+
+@deprecated("use Receive")
 func ReadRequest(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> ?Request uses /net:rw {
     let m = ReadReq(fd, buf, timeoutMs)
     if m.state != 1 {
@@ -1013,6 +1109,7 @@ func ReadRequest(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> ?Request uses /n
     return some(ParseRequest(fd, buf[0..m.used], m))
 }
 
+@deprecated("use Decode")
 func Parse(fd: i32, raw: []u8) -> ?Request {
     let m = ParseWire(raw)
     if m.state != 1 {
@@ -1022,18 +1119,18 @@ func Parse(fd: i32, raw: []u8) -> ?Request {
 }
 
 func (r: &Request) matchMethod(want: Method) -> bool {
-    if want == .Get && r.method == .Head {
+    if want == Method.Get && r.method == Method.Head {
         return true
     }
     return r.method == want
 }
 
 func (r: &Request) IsGet() -> bool {
-    return r.method == .Get || r.method == .Head
+    return r.method == Method.Get || r.method == Method.Head
 }
 
 func (r: &Request) IsPost() -> bool {
-    return r.method == .Post
+    return r.method == Method.Post
 }
 
 func (r: &Request) Is(want: Method, path: []u8) -> bool {
@@ -1078,8 +1175,17 @@ func (r: &Request) Cookie(name: []u8) -> ?[]u8 {
     return Cookie(r.Cookies(), name)
 }
 
+func (r: &Request) QueryValue(key: []u8, mut out: []mut u8) -> []u8 ! FieldErr {
+    return front(out, lookupKV(queryPairs(r.target), key, out)?)
+}
+
+func (r: &Request) FormValue(key: []u8, mut out: []mut u8) -> []u8 ! FieldErr {
+    return front(out, lookupKV(r.body, key, out)?)
+}
+
+@deprecated("use Request.QueryValue")
 func (r: &Request) Query(key: []u8, mut out: []mut u8) -> ?[]u8 {
-    let n = Query(r.target, key, out)
+    let n = sizeOrBad(lookupKV(queryPairs(r.target), key, out))
     if n > out.len {
         return none
     }
@@ -1089,7 +1195,7 @@ func (r: &Request) Query(key: []u8, mut out: []mut u8) -> ?[]u8 {
 
 func (r: &Request) QueryEquals(key: []u8, want: []u8) -> bool {
     var buf: [64]u8
-    let n = Query(r.target, key, buf[..])
+    let n = sizeOrBad(lookupKV(queryPairs(r.target), key, buf[..]))
     if n > buf.len {
         return false
     }
@@ -1103,8 +1209,9 @@ func (r: &Request) QueryString() -> []u8 {
     return r.target[r.path.len..r.target.len]
 }
 
+@deprecated("use Request.FormValue")
 func (r: &Request) Form(key: []u8, mut out: []mut u8) -> ?[]u8 {
-    let n = FormField(r.body, key, out)
+    let n = sizeOrBad(lookupKV(r.body, key, out))
     if n > out.len {
         return none
     }
@@ -1531,6 +1638,21 @@ func Bind(addr: str) -> !Listener uses /net:rw {
     return Listener.{ fd: ln.val }
 }
 
+// AcceptClient waits up to timeoutMs for a connection and returns its fd.
+func (l: &Listener) AcceptClient(timeoutMs: i32) -> i32 ! (AcceptErr | Errno) uses /net:rw {
+    let c = net.accept_timeout(l.fd, timeoutMs)
+    let code = c.err
+    if code == ERR_TIMEDOUT {
+        fail AcceptErr.Timeout
+    }
+    if code != 0 {
+        fail code
+    }
+    return c.val
+}
+
+// None means a timeout or an error of the listener.
+@deprecated("use Listener.AcceptClient")
 func (l: &Listener) Accept(timeoutMs: i32) -> ?i32 uses /net:rw {
     let c = net.accept_timeout(l.fd, timeoutMs)
     if c.err != 0 {
@@ -1557,4 +1679,81 @@ func NowSeconds() -> i64 uses /clock:ro {
 
 func NowMillis() -> i64 uses /clock:ro {
     return clock.wall_ns() / 1000000i64
+}
+
+test "Decode names what is wrong" {
+    let raw: []u8 = b"GET /docs?q=a%20b HTTP/1.1\r\nHost: x\r\n\r\n"
+    assert(match Decode(0, raw) { Result.Ok(r) => r.path.as_str() == "/docs" && r.IsGet(), _ => false, })
+    assert(match Decode(0, raw[0..20]) { RequestErr.Incomplete => true, _ => false, })
+    assert(match Decode(0, b"GET docs HTTP/1.1\r\n\r\n") { RequestErr.Malformed => true, _ => false, })
+    assert(Parse(0, raw).is_some() && Parse(0, raw[0..20]).is_none())
+}
+
+test "QueryValue and FormValue name what is wrong" {
+    var out: [4]u8
+    let target: []u8 = b"/find?q=a%20b&bad=x%4&long=abcde&empty="
+    assert(match QueryValue(target, b"q", out[..]) { Result.Ok(v) => v.as_str() == "a b", _ => false, })
+    assert(match QueryValue(target, b"empty", out[..]) { Result.Ok(v) => v.len == 0, _ => false, })
+    assert(match QueryValue(target, b"r", out[..]) { FieldErr.Missing => true, _ => false, })
+    assert(match QueryValue(b"/find", b"q", out[..]) { FieldErr.Missing => true, _ => false, })
+    assert(match QueryValue(target, b"bad", out[..]) { FieldErr.BadEscape(at) => at == 1, _ => false, })
+    assert(match QueryValue(target, b"long", out[..]) { FieldErr.Short => true, _ => false, })
+    assert(match FormValue(b"a=1+2&b=%zz", b"a", out[..]) { Result.Ok(v) => v.as_str() == "1 2", _ => false, })
+    assert(match FormValue(b"a=1+2&b=%zz", b"b", out[..]) { FieldErr.BadEscape(at) => at == 0, _ => false, })
+    assert(Query(target, b"q", out[..]) == 3 && Query(target, b"bad", out[..]) > out.len && FormField(b"a=1", b"b", out[..]) > out.len)
+    let raw: []u8 = b"POST /f?q=7 HTTP/1.1\r\nContent-Length: 5\r\n\r\nn=a%21"
+    match Decode(0, raw) {
+        Result.Ok(r) => {
+            assert(match r.QueryValue(b"q", out[..]) { Result.Ok(v) => v.as_str() == "7", _ => false, })
+            assert(match r.FormValue(b"n", out[..]) { FieldErr.BadEscape(at) => at == 1, _ => false, })
+            assert((r.Query(b"q", out[..]) ?? b"").len == 1 && r.Form(b"n", out[..]).is_none() && r.QueryEquals(b"q", b"7"))
+        }
+        _ => assert(false),
+    }
+}
+
+test "Range tells bad syntax from a range outside the resource" {
+    assert(match Range(b"bytes=10-19", 100) { Result.Ok(s) => s.first == 10 && s.end == 20, _ => false, })
+    assert(match Range(b"bytes=90-", 100) { Result.Ok(s) => s.first == 90 && s.end == 100, _ => false, })
+    assert(match Range(b"bytes=-30", 100) { Result.Ok(s) => s.first == 70 && s.end == 100, _ => false, })
+    assert(match Range(b"bytes=100-", 100) { RangeErr.Unsatisfiable => true, _ => false, })
+    assert(match Range(b"bytes=-0", 100) { RangeErr.Unsatisfiable => true, _ => false, })
+    assert(match Range(b"bytes=0-", 0) { RangeErr.Unsatisfiable => true, _ => false, })
+    assert(match Range(b"bytes=50-10", 100) { RangeErr.Syntax => true, _ => false, })
+    assert(match Range(b"bytes=0-1,4-5", 100) { RangeErr.Syntax => true, _ => false, })
+    assert(match Range(b"items=0-1", 100) { RangeErr.Syntax => true, _ => false, })
+    assert(ByteRange(b"bytes=10-19", 100).end == 20 && ByteRange(b"bytes=100-", 100).end == 0)
+}
+
+test "Receive and AcceptClient name what is wrong" {
+    let l = Bind("127.0.0.1:0")?
+    let port = l.LocalPort()?
+    var text: [24]u8
+    var n = putBytes(text[..], 0, b"127.0.0.1:")
+    n = fmtU64(text[..], n, port as u64)
+    let addr = text[0..n].as_str()
+    assert(match l.AcceptClient(10) { AcceptErr.Timeout => true, _ => false, })
+    assert(l.Accept(10).is_none())
+    var buf: [64]u8
+    let sent: [5][]u8 = [b"GET / HTTP/1.1\r\n\r\n", b"GET /", b"nonsense\r\n", b"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b""]
+    for i in 0..sent.len {
+        let peer = net.dial(addr)?
+        let fd = match l.AcceptClient(1000) { Result.Ok(fd) => fd, _ => -1, }
+        assert(fd >= 0)
+        if sent[i].len > 0 { net.write(peer, sent[i])? }
+        if i == 1 { assert(match Receive(fd, buf[..], 20) { ReceiveErr.Timeout => true, _ => false, }) }
+        if i == 1 { net.write(peer, b"x")? }
+        net.close(peer)
+        assert(match Receive(fd, buf[..], 1000) {
+            Result.Ok(r) => i == 0 && r.path.as_str() == "/",
+            RequestErr.Incomplete => i == 1,
+            RequestErr.Malformed => i == 2,
+            ReceiveErr.TooLarge => i == 3,
+            ReceiveErr.Closed => i == 4,
+            _ => false,
+        })
+        net.close(fd)
+    }
+    assert(match Receive(-1, buf[..], 10) { .Errno(code) => code > 0, _ => false, })
+    l.Close()
 }

@@ -6,6 +6,7 @@ pkg main
 var arm64: bool
 
 func arm(ins: usize) {
+    if pend.kind != 0 { settle() }
     if pc > image.len-4 || (pc & 3) != 0 { problem("invalid ARM64 code offset") }
     int32(ins)
 }
@@ -46,6 +47,8 @@ func armCond(cc: usize) -> usize {
     if cc == 3 { return 2 }
     if cc == 6 { return 9 }
     if cc == 7 { return 8 }
+    if cc == 8 { return 4 }
+    if cc == 9 { return 5 }
     if cc == 12 { return 11 }
     if cc == 13 { return 10 }
     if cc == 14 { return 13 }
@@ -102,13 +105,22 @@ func armBlock(n: usize,zero: bool) {
     arm(0xf1000529)
     branch(5,again)
 }
-func armCompareBytes(op: str) {
+func armCompareBytes(op: str, shift: usize) {
+    if stacked { armSameBytes(shift) } else { armCompareViews(shift) }
+    if op == "==" { flag(4) } else if op == "!=" { flag(5) }
+    else { errorAt(pos-1,join("the operator ",op," on text or a slice")) }
+}
+// Descriptors in x0 and x1. The zero flag is set when the bytes match.
+// An element takes 1 << shift bytes.
+func armSameBytes(shift: usize) {
     arm(0xf9400409)
     arm(0xf940042a)
     arm(0xeb0a013f)
     let lengths = jump(5)
     arm(0xf100013f)
     let empty = jump(4)
+    // lsl x9, x9, #shift: the loop below counts bytes.
+    if shift != 0 { arm(0xd3400129 | ((64-shift) << 16) | ((63-shift) << 10)) }
     arm(0xf940000a)
     arm(0xf940002b)
     let again = pc
@@ -121,10 +133,10 @@ func armCompareBytes(op: str) {
     here(diff)
     here(empty)
     here(lengths)
-    if op == "==" { flag(4) } else if op == "!=" { flag(5) }
-    else { problem("invalid slice operator") }
 }
 func armExit() {
+    if darwin { darwinExit(); return }
+    recordCall(231)
     armImm(8,94)
     arm(0xd4000001)
     arm(0xd4200000)
@@ -150,7 +162,8 @@ func armLeave() {
 func armRuntime(f: usize,name: str) {
     if namespace != systemNS { armNetwork(f,name); return }
     if name == "sys" {
-        callFunction(routine(systemNS,"armLinux"))
+        if darwin { callFunction(routine(systemNS,"darwinCall")) }
+        else { callFunction(routine(systemNS,"armLinux")) }
         return
     }
     if name == "armRaw" {
@@ -161,7 +174,7 @@ func armRuntime(f: usize,name: str) {
         loadLimit()
         arm(0xd1000400)
     } else if name == "initialStack" {
-        armImm(9,Data)
+        armSymbol(9,Data)
         arm(0xf9400120)
     } else if name == "readWord" {
         arm(0xf94004e0)
@@ -169,10 +182,11 @@ func armRuntime(f: usize,name: str) {
     } else if name == "readByte" {
         arm(0xf94004e0)
         arm(0x39400000)
-    } else if name == "borrow" {
+    } else if name == "borrow" || (darwin && name == "lend") {
         arm(0xf9400ce0)
         arm(0xf90004e0)
         arm(0xf94008e0)
+    } else if darwin { darwinRuntime(name)
     } else { problem("unknown ARM64 system operation") }
     arm(0xf90000e0)
 }
@@ -182,6 +196,7 @@ func armRuntime(f: usize,name: str) {
 // x7 points to the cell. Return the observed value for exchange and add,
 // and a boolean for compare-and-swap.
 func armAtomic(op: str) {
+    if !stacked { armExchange(op); return }
     let again = pc
     arm(0xc85ffce9) // ldaxr x9, [x7]
     var mismatch: usize = 0
@@ -222,10 +237,10 @@ func armBinary(t: usize,op: str) -> usize {
         else { arm(0x9ac12400) }
     } else if op == "/" || op == "%" {
         arm(0xf100003f)
-        branch(4,trapPC)
+        trapIf(4,DivideFault,operatorAt)
         if signed(t) { arm(0x9ac10c09) } else { arm(0x9ac10809) }
         if op == "%" { arm(0x9b018120) } else { arm(0xaa0903e0) }
-    } else { problem("unsupported ARM64 operator") }
+    } else { errorAt(pos-1,join("the operator ",op,"")) }
     narrow(t)
     return t
 }
@@ -301,6 +316,12 @@ func armFloatBinary(t: usize,op: str) -> usize {
     let sz = armFloatPair(t)
     if condition(op,false) != 0 {
         arm(0x1e212000 | sz)
+        if !stacked {
+            var cc = condition(op,true)
+            if op == "<" { cc = 8 } else if op == "<=" { cc = 6 }
+            pend = Operand.{ kind: Truth, base: cc }
+            return Bool
+        }
         // Unordered has V set. MI and LS exclude NaN for < and <=.
         if op == "<" { arm(0x9a9f57e0) }
         else if op == "<=" { arm(0x9a9f87e0) }
@@ -311,7 +332,7 @@ func armFloatBinary(t: usize,op: str) -> usize {
     else if op == "-" { arm(0x1e213800 | sz) }
     else if op == "*" { arm(0x1e210800 | sz) }
     else if op == "/" { arm(0x1e211800 | sz) }
-    else { problem("unsupported ARM64 float operation") }
+    else { errorAt(pos-1,join("the operator ",op," on floating-point values")) }
     armFloatOut(t)
     return t
 }

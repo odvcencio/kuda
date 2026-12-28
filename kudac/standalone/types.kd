@@ -43,6 +43,7 @@ struct Member {
     name: usize,
     ty: usize,
     offset: usize,
+    reg: usize,      // register that a parameter arrives in, or 0
 }
 struct Decl {
     ns: usize,
@@ -60,12 +61,11 @@ struct Decl {
     initial: usize,
     address: usize,
     chain: usize,
-    firstInstance: usize,
 }
-var types: [4096]Type
-var members: [8192]Member
-var defaults: [8192]usize
-var decls: [8192]Decl
+var types: [16384]Type
+var members: [32768]Member
+var defaults: [32768]usize
+var decls: [32768]Decl
 var buckets: [8192]usize
 var ntype: usize = 13
 var nmember: usize
@@ -121,7 +121,7 @@ func primitive(s: str) -> usize {
     if s == "bool" { return Bool }
     if s == "str" { return String }
     if s == "i8" { return I8 }
-    if s == "i16" { return I16 }
+    if s == "i16" || s == "i16le" { return I16 }
     if s == "void" { return Void }
     if s == "f32" { return F32 }
     if s == "f64" { return F64 }
@@ -143,7 +143,7 @@ func initTypes() {
     types[String].elem = Byte
 }
 func newType(kind: usize) -> usize {
-    if ntype+1 == types.len { problem("type limit") }
+    if ntype+1 == types.len { full(pos,ntype,"types") }
     ntype = ntype+1
     types[ntype].kind = kind
     types[ntype].alignment = 8
@@ -159,12 +159,21 @@ func compound(kind: usize, base: usize, n: usize) -> usize {
     types[id].length = n
     if kind == View { types[id].size = 16 }
     if kind == Array {
-        if n > 0x60000000 || (n > 0 && types[base].size > 0x60000000/n) { problem("oversized array") }
+        if n > 0x60000000 || (n > 0 && types[base].size > 0x60000000/n) { problem("KD2907 type is larger than the target layout range") }
         types[id].size = n*types[base].size
         types[id].alignment = types[base].alignment
     }
     if kind == Result || kind == Optional { types[id].size = 8+align(types[base].size,8) }
     return id
+}
+func refType(to: usize, writes: bool) -> usize {
+    if writes { return compound(Ref,to,1) }
+    return compound(Ref,to,0)
+}
+// The length of a slice type is 1 for `[]mut T` and 0 for `[]T`.
+func sliceType(of: usize, writes: bool) -> usize {
+    if writes { return compound(View,of,1) }
+    return compound(View,of,0)
 }
 func packageID(name: str) -> usize {
     for i in 1..npkg+1 { if packagePath[i] == name { return i } }
@@ -190,12 +199,16 @@ func lookup(ns: usize, name: str) -> usize {
     return found
 }
 func declare(k: usize, name: usize, receiver: usize) -> usize {
-    if ndecl+1 == decls.len { problem("declaration limit") }
-    let text = spelling(name)
+    if ndecl+1 == decls.len { full(name,ndecl,"declarations") }
+    let text = tokens[name].word
     if receiver == 0 {
         var prior = buckets[hashName(text,namespace)]
         while prior != 0 {
-            if decls[prior].ns == namespace && decls[prior].receiver == 0 && spelling(decls[prior].name) == text && ((k == Function) == (decls[prior].kind == Function)) { errorAt(name,"duplicate declaration") }
+            if decls[prior].ns == namespace && decls[prior].receiver == 0 && tokens[decls[prior].name].word == text && ((k == Function) == (decls[prior].kind == Function)) {
+                // A runtime function for macOS replaces the one in system.kd.
+                if darwin && namespace == systemNS && tokens[decls[prior].name].unit == darwinUnit { return hiddenDecl(k,name) }
+                errorAt(name,"KD2001 duplicate declaration")
+            }
             prior = decls[prior].chain
         }
     }
@@ -207,6 +220,14 @@ func declare(k: usize, name: usize, receiver: usize) -> usize {
     decls[ndecl].name = name
     decls[ndecl].ns = namespace
     decls[ndecl].receiver = receiver
+    return ndecl
+}
+// A declaration that no name reaches.
+func hiddenDecl(k: usize, name: usize) -> usize {
+    ndecl = ndecl+1
+    decls[ndecl].kind = k
+    decls[ndecl].name = name
+    decls[ndecl].ns = namespace
     return ndecl
 }
 func number(s: str) -> usize {
@@ -250,7 +271,7 @@ func numberAs(s: str, want: usize) -> usize {
         if unit == "MiB" { literalType = U64; return x*1048576 }
         if unit == "KiB" { literalType = U64; return x*1024 }
         if unit == "B" { literalType = U64; return x }
-        if literalType == 0 { problem("unsupported number suffix") }
+        if literalType == 0 { problem(join("the number suffix ",unit,"")) }
     }
     if base == 10 && literalType == 0 {
         if floating(want) { literalType = want }
@@ -275,7 +296,7 @@ func qualified(ns: usize, name: str) -> usize {
 }
 // Resolve aliases in their defining file, never in a caller's generic
 // context. Cache the original type ID so records and enums keep identity.
-var aliasVisiting: [8192]bool
+var aliasVisiting: [32768]bool
 func aliasType(d: usize) -> usize {
     if decls[d].ty != 0 { return decls[d].ty }
     if aliasVisiting[d] { errorAt(decls[d].name,"cyclic type alias") }
@@ -298,19 +319,21 @@ func aliasType(d: usize) -> usize {
 func readType() -> usize {
     if take("?") { return compound(Optional,readType(),0) }
     if take("&") || take("*") {
-        let writable = take("mut")
-        return borrowType(Ref,readType(),writable)
+        // The length of a reference type is 1 for `&mut T` and 0 for `&T`.
+        let writes = take("mut")
+        return refType(readType(),writes)
     }
     if take("[") {
         if take("]") {
-            let writable = take("mut")
-            return borrowType(View,readType(),writable)
+            let writes = take("mut")
+            return sliceType(readType(),writes)
         }
         var length: usize = 0
         if tokens[pos].kind == 2 { length = number(word()); pos = pos+1 }
         else {
             let d = qualified(namespace,ident())
-            if decls[d].kind != Constant { problem("constant array length") }
+            if d == 0 { errorAt(pos-1,join("KD2002 undefined name: ",tokens[pos-1].word,"")) }
+            if decls[d].kind != Constant { errorAt(pos-1,"an array length that is not a number or a constant") }
             length = decls[d].address
         }
         need("]")
@@ -319,7 +342,7 @@ func readType() -> usize {
     if take("chan") {
         need("<")
         let t = readType()
-        need(">")
+        closeTypes()
         return compound(Channel,t,0)
     }
     let start = pos
@@ -330,8 +353,13 @@ func readType() -> usize {
         if name == spelling(typeParam[i]) { return binding[i] }
     }
     let d = qualified(namespace,name)
-    if decls[d].kind == Alias { return aliasType(d) }
-    if decls[d].kind != Record && decls[d].kind != Enum { errorAt(start,"unknown type") }
+    if d != 0 && decls[d].kind == Alias { return aliasType(d) }
+    if d == 0 && name == "ErrorTrace" { errorAt(start,"ErrorTrace and .context()") }
+    if decls[d].kind != Record && decls[d].kind != Enum {
+        // The checker knows a name without a package, so the language has it.
+        if pos == start+1 { errorAt(start,join("the type ",name,"")) }
+        errorAt(start,join("KD2005 unknown type: ",name,join(".",tokens[pos-1].word,"")))
+    }
     if decls[d].start != 0 { return recordType(d) }
     let t = decls[d].ty
     if types[t].alignment == 0 { layout(d,t) }
@@ -352,18 +380,19 @@ func layout(d: usize, t: usize) {
     var values: [256]usize
     while pos < end {
         if take(",") || take(";") { continue }
-        if fields >= 256 { problem("record field limit") }
+        if fields >= 256 { problem("a struct with more than 256 fields") }
         names[fields] = pos
         ident()
         need(":")
-        kinds[fields] = readType()
+        kinds[fields] = resultType()
         if take("=") {
             values[fields] = pos
             let neg = take("-")
             if tokens[pos].kind != 2 && (neg || (tokens[pos].kind != 3 && tokens[pos].kind != 4 && !is("true") && !is("false"))) {
-                problem("expected literal field default")
+                problem("a computed field default")
             }
             pos = pos+1
+            if pos < end && tokens[pos].kind == 0 && !is(",") && !is(";") { problem("a computed field default") }
         }
         fields = fields+1
     }
@@ -375,7 +404,7 @@ func layout(d: usize, t: usize) {
         let k = kinds[i]
         if types[k].alignment > a { a = types[k].alignment }
         size = align(size,types[k].alignment)
-        if nmember >= members.len { problem("record member capacity") }
+        if nmember >= members.len { full(names[i],nmember,"struct fields") }
         defaults[nmember] = values[i]
         members[nmember].name = names[i]
         members[nmember].ty = k
@@ -392,21 +421,21 @@ func field(t: usize, s: str) -> usize {
     for i in types[t].first..types[t].first+types[t].fields {
         if spelling(members[i].name) == s { return i }
     }
-    errorAt(pos-1,"unknown field")
+    errorAt(pos-1,join("KD2030 unknown field: ",s,""))
     return 0
 }
 
 // Instantiate each field layout once, preserving the enclosing generic
 // bindings while resolving a nested record.
-var genericFirst: [4096]usize
-var genericSecond: [4096]usize
+var genericFirst: [16384]usize
+var genericSecond: [16384]usize
 func recordType(d: usize) -> usize {
     let params = decls[d].start
     need("<")
     let a = readType()
     var b: usize = 0
-    if spelling(params+1) == "," { need(","); b = readType() }
-    need(">")
+    if tokens[params+1].word == "," { need(","); b = readType() }
+    closeTypes()
     for i in 14..ntype+1 {
         if types[i].decl == d && genericFirst[i] == a && genericSecond[i] == b { return i }
     }

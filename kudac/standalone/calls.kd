@@ -1,24 +1,29 @@
 pkg main
 
-struct Argument { ty: usize, off: usize }
+struct Argument { ty: usize, off: usize, op: Operand, kept: bool, stored: bool, saved: Saved, scratch: bool, last: bool }
 var temporary: [8192]Member
 var locals: usize
 
 func localID(name: str) -> usize {
     var i = locals
-    while i > 0 {
-        if spelling(temporary[i].name) == name { return i }
+    while i > localFloor {
+        if tokens[temporary[i].name].word == name { return i }
         i = i-1
     }
     return 0
 }
 func bindLocal(name: usize, ty: usize, off: usize) {
     locals = locals+1
+    if locals == temporary.len { full(name,locals-1,"locals in one function") }
     temporary[locals].name = name
     temporary[locals].ty = ty
     temporary[locals].offset = off
+    noteLocal(name,ty,off)
+    if !stacked { unsteady[locals] = isTaken(name) }
 }
 func localExpr(id: usize) -> usize {
+    held = id*4+1
+    if !stacked { localPlace(id); return temporary[id].ty }
     let off = temporary[id].offset
     if off >= 0x40000000 { reload(8); addOff(off-0x40000000) }
     else { addr(off) }
@@ -27,89 +32,120 @@ func localExpr(id: usize) -> usize {
 }
 func coerce(actual: usize, wanted: usize) {
     if actual == wanted { return }
+    if types[actual].kind == Result && types[wanted].kind == Result { widenResult(actual,wanted); return }
     if view(wanted) && types[actual].kind == Array && types[wanted].elem == types[actual].elem {
         let p = slot(16)
-        save(p)
+        if stacked { save(p) } else { storeAt(p,U64) }
         imm(types[actual].length)
         save(p-8)
         addr(p)
         place = false
         return
     }
-    if (view(wanted) && view(actual)) || (types[wanted].kind == Ref && types[actual].kind == Ref) {
-        if types[wanted].elem != types[actual].elem { problem("incompatible value types") }
-        if writableBorrow(wanted) && !writableBorrow(actual) { problem("cannot pass a read-only borrow as mutable") }
-        return
-    }
-    if block(actual) || block(wanted) || actual == Void || wanted == Void { problem("incompatible value types") }
+    requireType(actual,wanted,pos-1)
+    if view(wanted) { return }
     convert(actual,wanted)
 }
 func value(want: usize) -> usize {
+    let at = pos
     let t = expr(want,1)
-    if readOnlyPlace && types[t].kind == Array && writableBorrow(want) { problem("cannot slice read-only storage as mutable") }
+    lending(t,want,at)
     loadValue(t)
     return t
 }
-func argument(want: usize) -> Argument {
-    let t = value(want)
-    let p = spill()
-    return Argument.{ ty:t, off:p }
-}
-func emitCall(f: usize, args: []Argument) -> usize {
-    if funcs[f].args != args.len { problem("argument count mismatch") }
-    let p = slot(funcs[f].size)
-    for j in 0..args.len {
+// Keep an argument until all of them are evaluated. A scalar goes straight
+// to the argument block. A block is copied after the last argument.
+func keepArgument(f: usize, j: usize, t: usize, ready: usize, close: usize) -> Argument {
+    if stacked { return Argument.{ ty:t, off:spill() } }
+    // Generic inference may still be collecting types. Read the
+    // packed parameter span only once a concrete routine is known.
+    if f != 0 && j < funcs[f].args {
         let param = formal[funcs[f].firstArg+j]
-        reload(args[j].off)
-        coerce(args[j].ty,param.ty)
-        target(p-param.offset)
-        storeValue(param.ty)
+        if param.reg != 0 { return keepScalar(t,param.ty,close) }
+        if ready != 0 && !block(param.ty) {
+            coerce(t,param.ty)
+            storeAt(ready-param.offset,param.ty)
+            return Argument.{ ty:t, stored:true }
+        }
     }
-    target(p)
-    callFunction(f)
+    if pend.kind == Number || direct(pend) || ((pend.kind == Memory || pend.kind == Passed) && pend.ty == 0 && !usesRax(pend)) {
+        let p = pend
+        pend.kind = Settled
+        return Argument.{ ty:t, op:p, kept:true }
+    }
+    return Argument.{ ty:t, off:spill() }
+}
+// ready is the argument block when it already holds the stored arguments.
+func emitCall(f: usize, args: []Argument, ready: usize) -> usize {
+    var p = ready
+    if p == 0 && (stacked || funcs[f].size != 0) { p = slot(funcs[f].size) }
+    if !stacked { loadArguments(f,args) }
+    for j in 0..args.len {
+        if args[j].stored || formal[funcs[f].firstArg+j].reg != 0 { continue }
+        let param = formal[funcs[f].firstArg+j]
+        if args[j].kept { drop(); pend = args[j].op; place = false }
+        else { reload(args[j].off) }
+        coerce(args[j].ty,param.ty)
+        storeAt(p-param.offset,param.ty)
+    }
     let t = funcs[f].result
+    if stacked || funcs[f].size != 0 { target(p) }
+    callFunction(f)
+    if funcs[f].direct { returnedAt = pc; place = false; return t }
     addr(p)
     place = true
     return t
 }
-// A generic call discovers its parameter types after argument inference.
-// Never read a different routine's span while diagnosing excess arguments.
-func formalType(f: usize, i: usize) -> usize {
-    if f == 0 || i >= funcs[f].args { return 0 }
-    return formal[funcs[f].firstArg+i].ty
+// Name the number of arguments that function d takes. The token at is its name.
+func wrongCount(d: usize, at: usize) {
+    var i = decls[d].start
+    while tokens[i].word != "(" { i = i+1 }
+    var n: usize = 0
+    for j in i..tokens[i].mate { if tokens[j].word == ":" { n = n+1 } }
+    errorAt(at,join("KD2006 wrong number of arguments: ",tokens[at].word,join(" takes ",numberText(n),"")))
 }
-func invoke(d: usize, receiver: usize) -> usize {
-    let generic = spelling(decls[d].start) == "<"
-    var f: usize = 0
-    if !generic { f = instance(d,0,0) }
+// Method d takes a reference to the record at the current place.
+func receiverOf(d: usize, wanted: usize, actual: usize, at: usize) {
+    if types[wanted].kind != Ref || types[wanted].elem != actual { errorAt(at,join("KD2015 incompatible method receiver: expected ",typeName(wanted),join(", found ",typeName(actual),""))) }
+    if types[wanted].length == 1 { changing(d,at) }
+}
+func invoke(called: usize, receiver: usize) -> usize {
+    var d = called
+    let goal = expected
+    let name = pos-1
+    expected = 0
+    if darwin { d = darwinTarget(d) }
+    if isGeneric(d) { return inferCall(d,receiver,goal) }
+    let f = instance(d,noTypes)
+    if expandable(f) { return expand(f,receiver) }
     var args: [16]Argument
     var n: usize = 0
+    var ready: usize = 0
+    if !stacked && funcs[f].size != 0 { ready = slot(funcs[f].size) }
+    let close = tokens[pos].mate
     if receiver != 0 {
-        let recv = formalType(f,0)
-        if readOnlyPlace && writableBorrow(recv) { problem("cannot borrow read-only storage as mutable") }
-        if receiver == recv || (types[recv].kind == Ref && types[receiver].kind == Ref) { coerce(receiver,recv); loadValue(recv) }
-        else if types[recv].kind != Ref || types[recv].elem != receiver { problem("incompatible method receiver") }
-        args[0].ty = recv
-        args[0].off = spill()
+        let recv = formal[funcs[f].firstArg].ty
+        if receiver == recv || readsSlice(receiver,recv) { loadValue(recv) }
+        else { receiverOf(d,recv,receiver,name) }
+        args[0] = keepArgument(f,0,recv,ready,close)
         n = 1
     }
+    if numbering() && decls[d].ns == systemNS { numbered(d) }
     need("(")
     while !take(")") {
-        if n == args.len { problem("argument limit") }
-        args[n] = argument(formalType(f,n))
+        if n == funcs[f].args { wrongCount(d,name) }
+        let at = pos
+        let t = value(formal[funcs[f].firstArg+n].ty)
+        requireType(t,formal[funcs[f].firstArg+n].ty,at)
+        args[n] = keepArgument(f,n,t,ready,close)
         n = n+1
-        if !take(",") && !is(")") { problem("argument separator") }
+        if !take(",") && !is(")") { syntax() }
     }
-    if generic {
-        // Infer type arguments from the receiver and element types of
-        // reference and slice arguments, in declaration order.
-        let start = decls[d].start
-        let a = types[args[0].ty].elem
-        var b: usize = 0
-        if spelling(start+2) == "," { b = types[args[1].ty].elem }
-        f = instance(d,a,b)
-    }
-    return emitCall(f,args[0..n])
+    if n != funcs[f].args { wrongCount(d,name) }
+    callToken = name
+    let t = emitCall(f,args[0..n],ready)
+    callToken = 0
+    return t
 }
 func rawCall(f: usize, p: usize) -> usize {
     target(p)
@@ -131,15 +167,15 @@ func printPart(fd: usize, t: usize) {
         printPart(fd,String)
         return
     }
+    if block(t) && !view(t) { errorAt(pos-1,join("KD2015 a value of type ",typeName(t)," cannot be printed")) }
     let p = slot(24)
     if view(t) {
-        target(p-8)
-        copy(16)
+        storeAt(p-8,String)
         imm(fd)
         save(p)
         rawCall(routine(systemNS,"printText"),p)
     } else if floating(t) {
-        convert(t,F64)
+        if t == F32 { convert(F32,F64) }
         save(p-8)
         imm(fd)
         save(p)
@@ -154,71 +190,86 @@ func printPart(fd: usize, t: usize) {
         rawCall(routine(systemNS,"printNumber"),p)
     }
 }
+// Every call that one print makes belongs to the token `at`.
+func printAt(at: usize, fd: usize, t: usize) {
+    callToken = at
+    printPart(fd,t)
+    callToken = 0
+}
 func console(fd: usize, newline: bool) -> usize {
+    let at = pos-1
     if fd == 1 { requireUse("io","stdout") }
     else { requireUse("io","stderr") }
     need("(")
     if tokens[pos].kind != 3 {
         let t = value(0)
-        printPart(fd,t)
+        printAt(at,fd,t)
     } else {
+        let text = pos
         let fmt = str.as_bytes(word())
         pos = pos+1
         var p: usize = 0
         var start: usize = 0
         while p < fmt.len {
             if fmt[p] != 123 || p+1 == fmt.len || (fmt[p+1] != 125 && !alpha(fmt[p+1])) { p = p+1; continue }
-            if start < p { literal(fmt[start..p]); printPart(fd,String) }
+            if start < p { literal(fmt[start..p]); printAt(at,fd,String) }
             p = p+1
             let key = p
             while p < fmt.len && fmt[p] != 125 { p = p+1 }
-            if p == fmt.len { problem("unclosed format field") }
+            if p == fmt.len { errorAt(text,"KD1001 a format field has no closing brace") }
             if key == p {
+                if is(")") { errorAt(text,"KD2006 wrong number of arguments: the text has more {} fields") }
                 need(",")
                 let t = value(0)
-                printPart(fd,t)
+                printAt(at,fd,t)
             } else {
                 var i = key
                 while i < p && fmt[i] != 46 { i = i+1 }
                 let name = fmt[key..i].as_str()
                 let id = localID(name)
                 var t: usize = 0
-                if id == 0 { t = globalExpr(lookup(namespace,name)) }
+                if id == 0 {
+                    let d = lookup(namespace,name)
+                    if decls[d].kind != Constant && decls[d].kind != Global { errorAt(text,"an expression in a format field") }
+                    t = globalExpr(d)
+                }
                 else { t = localExpr(id) }
                 while i < p {
                     let fieldStart = i+1
                     i = fieldStart
                     while i < p && fmt[i] != 46 { i = i+1 }
-                    if i == fieldStart { problem("empty interpolation field") }
+                    if i == fieldStart { errorAt(text,"KD1001 a format field has no name after the dot") }
                     t = property(t,fmt[fieldStart..i].as_str())
                 }
-                printPart(fd,t)
+                printAt(at,fd,t)
             }
             p = p+1
             start = p
         }
-        if start < p { literal(fmt[start..p]); printPart(fd,String) }
+        if start < p { literal(fmt[start..p]); printAt(at,fd,String) }
     }
-    take(",")
+    if take(",") && !is(")") { problem("KD2006 wrong number of arguments: the text has fewer {} fields") }
     need(")")
     if newline {
         literal(b"\n")
-        printPart(fd,String)
+        printAt(at,fd,String)
     }
     place = false
     return Void
 }
 func atomicCall(op: str) -> usize {
+    if op != "load_i64" && op != "store_i64" && op != "cas_i64" && op != "xchg_i64" && op != "add_i64" && op != "sub_i64" { errorAt(pos-1,join("the built-in function atomic.",op,"")) }
+    if taping { atomicTurn() }
     need("(")
     let t = value(0)
-    if types[t].kind != Ref || types[t].elem != I64 { problem("expected i64 reference") }
+    if types[t].kind != Ref || types[t].elem != I64 { typeError(pos-1,"&i64",t) }
+    if op != "load_i64" && types[t].length == 0 { typeError(pos-1,"&mut i64",t) }
     let ptr = spill()
     if op == "load_i64" {
         need(")")
         if arm64 { arm(0xc8dffc00) } else { raw(b"\x48\x8b\x00") }
         return I64
     }
-    if !writableBorrow(t) { problem("cannot write through a read-only reference") }
     need(",")
     value(I64)
     if op == "cas_i64" {
@@ -240,35 +291,37 @@ func atomicCall(op: str) -> usize {
     rdi(ptr)
     if arm64 {
         if op == "store_i64" { arm(0xc89ffce0); return Void }
-        if op != "xchg_i64" && op != "add_i64" && op != "sub_i64" { problem("unsupported atomic operation") }
         armAtomic(op)
         return I64
     }
     if op == "store_i64" || op == "xchg_i64" {
         raw(b"\x48\x87\x07")
         if op == "store_i64" { return Void }
-    } else if op == "add_i64" || op == "sub_i64" {
+    } else {
         if op == "sub_i64" { raw(b"\x48\xf7\xd8") }
         raw(b"\xf0\x48\x0f\xc1\x07")
-    } else { problem("unsupported atomic operation") }
+    }
     return I64
 }
 func builtin(group: str, name: str, want: usize) -> usize {
+    if testing && group == "verify" && name == "invariant" { return invariant() }
     checkOperation(group,name)
-    if group == "net" { return netCall(name) }
+    if group == "net" { unsupported("net",pos-3); return netCall(name) }
     if group == "math" && (name == "f32_bits" || name == "f64_bits" || name == "f32_from_bits" || name == "f64_from_bits") {
         need("(")
-        var expected = F64
-        if name == "f32_bits" { expected = F32 }
-        if name == "f32_from_bits" { expected = U32 }
-        if name == "f64_from_bits" { expected = U64 }
-        let t = value(expected)
+        let number = tokens[pos].kind == 2 || is("(")
+        var argumentType = F64
+        if name == "f32_bits" { argumentType = F32 }
+        if name == "f32_from_bits" { argumentType = U32 }
+        if name == "f64_from_bits" { argumentType = U64 }
+        let t = value(argumentType)
         need(")")
         if name == "f32_bits" && t == F32 { return U32 }
         if name == "f64_bits" && t == F64 { return U64 }
         if name == "f32_from_bits" && t == U32 { return F32 }
         if name == "f64_from_bits" && t == U64 { return F64 }
-        problem("wrong bit conversion width")
+        if number { errorAt(pos-1,join("a number without a type as the argument of math.",name," (write its type, as in 1u64)")) }
+        errorAt(pos-1,join("KD2015 wrong argument type for math.",name,join(": ",typeName(t),"")))
     }
     if group == "math" { return mathCall(name,want,false) }
     if group == "atomic" { return atomicCall(name) }
@@ -276,7 +329,7 @@ func builtin(group: str, name: str, want: usize) -> usize {
         need("(")
         let t = value(0)
         need(")")
-        if !view(t) { problem("expected slice") }
+        if !view(t) { typeError(pos-1,"str or a slice",t) }
         if name == "as_bytes" { return compound(View,Byte,0) }
         return String
     }
@@ -289,11 +342,12 @@ func builtin(group: str, name: str, want: usize) -> usize {
         need(")")
         if arm64 { arm(0xaa0003e1) } else { raw(b"\x48\x89\xc1") }
         reload(x)
-        return compareBytes("==")
+        return compareBytes("==",0)
     }
     if group == "os" && name == "resources" {
         need("(")
         need(")")
+        if darwin { armResources(); return compound(View,Byte,0) }
         if !arm64 { byte(184) }
         if assetsLink != 0 { problem("only one embedded resource reference is supported") }
         assetsLink = pc
@@ -302,13 +356,27 @@ func builtin(group: str, name: str, want: usize) -> usize {
         return compound(View,Byte,0)
     }
     if group == "os" && name == "exit" {
+        noteWait(ExitWait)
         need("(")
         value(I32)
         need(")")
-        if arm64 { armExit() } else { raw(b"\x89\xc7\xb8\xe7\x00\x00\x00\x0f\x05") }
+        if arm64 { armExit() } else { raw(b"\x89\xc7"); kernelCall(231) }
         return Void
     }
     let d = lookup(systemNS,join(group,"_",name))
-    if d == 0 { errorAt(pos-1,"unsupported builtin") }
+    if d == 0 { unknownBuiltin(group,name) }
     return invoke(d,0)
+}
+// The names of the runtime are not declared in the language, so a misspelled
+// one looks like one that this compiler does not have.
+func unknownBuiltin(group: str, name: str) {
+    let head = join(group,"_","")
+    let groups: [20]str = ["arena","cancel","cells","disk","dom","fmt","gpu","math","mem","memfs","money","opt","p9","plan9","rand","simclock","simd","sys","verify","wire"]
+    var known = false
+    for g in groups { if g == group { known = true } }
+    for d in 1..ndecl+1 {
+        if decls[d].ns == systemNS && tokens[decls[d].name].word.starts_with(head) { known = true }
+    }
+    if known { errorAt(pos-1,join("the built-in function ",group,join(".",name,""))) }
+    errorAt(pos-1,join("KD2002 undefined name: ",group,join(".",name,"")))
 }
