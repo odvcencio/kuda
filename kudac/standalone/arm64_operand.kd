@@ -1,0 +1,796 @@
+pkg main
+
+// Pending operands, register locals and exact frames for arm64 targets that
+// have no scheduler. Today that is macOS. operand.kd and sequence.kd decide
+// what to compute and call the functions here for the instructions.
+//
+//   x0        the current value or address
+//   x1        a right operand
+//   x2-x6     block moves and comparisons of text
+//   x7        a destination, or the argument block at entry
+//   x8-x15    arguments, saved operands, locals without a call in scope
+//   x16, x17  an address and a constant inside one operation
+//   x19-x28   locals that live across calls
+//
+// x18 belongs to the system. A function saves the registers from x19 on that
+// it uses, and x30 if it calls anything.
+//
+// Linux/arm64 keeps the older form in arm64.kd, where each local has a slot:
+// its scheduler would have to save x19 to x28 of a parked fiber.
+var stacked: bool
+
+const (
+    // Registers 31 are the stack pointer in an address and zero elsewhere.
+    ArmZero: usize = 31
+    ArmFrame: usize = 29
+    ArmLink: usize = 30
+    ArmPlace: usize = 16
+    ArmNumber: usize = 17
+    ArmQuotient: usize = 2
+    // Operations of armArith that amd64 numbers in the same way, and a
+    // subtraction that sets the flags.
+    ArmSubs: usize = 8
+    // Longest jump that the short form of a condition is used for.
+    ShortJump: usize = 0x80000
+)
+// The jumps of one list are linked here by the number of their instruction.
+// amd64 keeps the link in the displacement, which is too narrow on arm64.
+var jumpNext: [4194304]u32
+// Emit each condition as a short jump over a long one.
+var farJumps: bool
+var tooFar: bool
+// The type for which the last result is canonical, or 0 if that is unknown.
+var narrowTo: usize
+
+func choosePlatform(arm: bool, mac: bool) {
+    arm64 = arm
+    darwin = mac
+    stacked = arm && !mac
+}
+func lastArgument() -> usize { if arm64 { return 15 }
+    return LastArg }
+// Registers that a saved operand can move to.
+func scratchSet() -> usize {
+    if arm64 { return 0xff00 }
+    if counting { return 0x700 }
+    return 0xf00
+}
+
+// The last instruction leaves its result in x0. takeResult can still send it
+// to another register, because the number of the target is its lowest field.
+func armMark(to: usize) { if to == 0 { sumAt = pc-4; sumEnd = pc; narrowTo = 0 } }
+// x0 holds the last result and needs no extension to serve as a value of
+// type t.
+func armCanonical(t: usize) -> bool { return sumEnd == pc && labelPC != pc && narrowTo != 0 && fits(narrowTo,t) }
+
+// The immediate field of a logical instruction plus one, or 0 if n has none:
+// a run of ones, rotated, that repeats every 2, 4, 8, 16, 32 or 64 bits.
+func armPattern(n: usize) -> usize {
+    if n == 0 || ~n == 0 { return 0 }
+    var size: usize = 64
+    while size > 2 {
+        let half = size/2
+        let ones = ((1 as usize)<<half)-1
+        if (n & ones) != ((n>>half) & ones) { break }
+        size = half
+    }
+    var all = ~(0 as usize)
+    if size < 64 { all = ((1 as usize)<<size)-1 }
+    var run = n & all
+    let wraps = (run & 1) != 0 && (run>>(size-1)) != 0
+    if wraps { run = ~run & all }
+    var from: usize = 0
+    while (run & 1) == 0 { run = run>>1; from = from+1 }
+    var length: usize = 0
+    while (run & 1) != 0 { run = run>>1; length = length+1 }
+    if run != 0 { return 0 }
+    if wraps { from = from+length; length = size-length }
+    var code = (((size-from)%size)<<16) | ((((0-2*size) & 63) | (length-1))<<10)
+    if size == 64 { code = code | 0x400000 }
+    return code+1
+}
+func armNumber(reg: usize, n: usize) {
+    var zeros: usize = 0
+    var ones: usize = 0
+    for i in 0..4 {
+        let part = (n>>(16*i)) & 65535
+        if part == 0 { zeros = zeros+1 }
+        if part == 65535 { ones = ones+1 }
+    }
+    if zeros < 3 && ones < 3 {
+        let code = armPattern(n)
+        if code != 0 { arm(0xb20003e0 | (code-1) | reg); return }
+    }
+    var skip: usize = 0
+    var first: usize = 0xd2800000
+    if ones > zeros { skip = 65535; first = 0x92800000 }
+    var started = false
+    for i in 0..4 {
+        let part = (n>>(16*i)) & 65535
+        if part == skip { continue }
+        if started { arm(0xf2800000 | (i<<21) | (part<<5) | reg) }
+        else { arm(first | (i<<21) | ((part^skip)<<5) | reg) }
+        started = true
+    }
+    if !started { arm(first | reg) }
+}
+func armAdds(n: usize) -> bool { return n < 4096 || (n < 0x1000000 && (n & 4095) == 0) }
+// The number fits into an instruction that compares with it.
+func armCompares(n: usize) -> bool { return armAdds(n) || armAdds(0-n) }
+// to = from + n. Both can be the stack pointer.
+func armPlus(to: usize, from: usize, n: usize) {
+    var op: usize = 0x91000000
+    var m = n
+    if n>>63 != 0 { op = 0xd1000000; m = 0-n }
+    if m >= 0x1000000 {
+        var part = to
+        if to == from || to == 31 { part = ArmNumber; if from == part { part = 6 } }
+        armNumber(part,n)
+        arm(0x8b206000 | (part<<16) | (from<<5) | to)
+        armMark(to)
+        return
+    }
+    if m == 0 {
+        if to == from { return }
+        if to != 31 && from != 31 { arm(0xaa0003e0 | (from<<16) | to); armMark(to); return }
+    }
+    var left = from
+    if m > 4095 { arm(op | 0x400000 | ((m>>12)<<10) | (left<<5) | to); left = to }
+    if (m & 4095) != 0 || m == 0 { arm(op | ((m & 4095)<<10) | (left<<5) | to) }
+    armMark(to)
+}
+// to = base + (index << scale). The base can be the stack pointer.
+func armIndexed(to: usize, base: usize, index: usize, scale: usize) {
+    if base == 31 { arm(0x8b206000 | (index<<16) | (scale<<10) | (base<<5) | to) }
+    else { arm(0x8b000000 | (index<<16) | (scale<<10) | (base<<5) | to) }
+    armMark(to)
+}
+// The link address of an operand without a base register.
+func armLinked(m: Operand) -> Operand {
+    var p = m
+    if p.text != 0 { p.disp = p.disp+Texts+(p.text-2)*16; p.text = 0 }
+    return p
+}
+func armEncodes(disp: usize, log: usize) -> bool {
+    return disp+256 < 512 || ((disp & (((1 as usize)<<log)-1)) == 0 && (disp>>log) < 4096)
+}
+// Turn a place into a form that a load or a store of 1<<log bytes takes: a
+// base with a displacement, or with an index. It can need x16.
+func armReach(m: Operand, log: usize) -> Operand {
+    var p = armLinked(m)
+    if p.base == 0 {
+        let low = p.disp & 4095
+        if pend.kind != 0 { settle() }
+        armPage(ArmPlace,p.disp)
+        p.base = ArmPlace+1
+        p.disp = low
+        if p.index != 0 && low != 0 { armPlus(ArmPlace,ArmPlace,low); p.disp = 0 }
+    }
+    if p.index != 0 {
+        if p.disp == 0 && (p.scale == 0 || p.scale == log) { return p }
+        armIndexed(ArmPlace,p.base-1,p.index-1,p.scale)
+        p.base = ArmPlace+1
+        p.index = 0
+    }
+    if armEncodes(p.disp,log) { return p }
+    var part = p.disp
+    if p.disp < 0x1000000 && armEncodes(p.disp & 4095,log) { part = p.disp & ~(4095 as usize) }
+    armPlus(ArmPlace,p.base-1,part)
+    p.base = ArmPlace+1
+    p.disp = p.disp-part
+    return p
+}
+// One load or store. op holds the size and the kind, reg is the value.
+func armAccess(op: usize, log: usize, reg: usize, m: Operand) {
+    let p = armReach(m,log)
+    let at = ((p.base-1)<<5) | reg
+    if p.index != 0 {
+        var code = op | 0x38206800 | ((p.index-1)<<16) | at
+        if p.scale != 0 { code = code | 0x1000 }
+        arm(code)
+    } else if (p.disp & (((1 as usize)<<log)-1)) == 0 && (p.disp>>log) < 4096 { arm(op | 0x39000000 | ((p.disp>>log)<<10) | at) }
+    else { arm(op | 0x38000000 | ((p.disp & 511)<<12) | at) }
+}
+func armLoadFrom(reg: usize, m: Operand, t: usize) {
+    let n = types[t].size
+    if n == 0 { return }
+    let log = power(n)
+    if log > 3 { problem("invalid ARM64 load") }
+    var kind: usize = 0x400000
+    if signed(t) && n < 8 { kind = 0x800000 }
+    armAccess((log<<30) | kind,log,reg,m)
+    armMark(reg)
+    if reg == 0 { narrowTo = t }
+}
+func armStoreTo(m: Operand, reg: usize, n: usize) {
+    let log = power(n)
+    if log > 3 { problem("invalid ARM64 store") }
+    armAccess(log<<30,log,reg,m)
+}
+func armPage(reg: usize, address: usize) {
+    let pages = (address>>12)-((Base+pc)>>12)
+    arm(0x90000000 | ((pages & 3)<<29) | (((pages>>2) & 0x7ffff)<<5) | reg)
+}
+func armPlaceOf(reg: usize, m: Operand) {
+    let p = armLinked(m)
+    if p.base == 0 {
+        if p.index == 0 { armSymbol(reg,p.disp); armMark(reg); return }
+        var part = reg
+        if p.index-1 == reg { part = ArmPlace }
+        armSymbol(part,p.disp)
+        armIndexed(reg,part,p.index-1,p.scale)
+        return
+    }
+    if p.index == 0 { armPlus(reg,p.base-1,p.disp); return }
+    armIndexed(reg,p.base-1,p.index-1,p.scale)
+    armPlus(reg,reg,p.disp)
+}
+func armMove(to: usize, from: usize, t: usize) {
+    let n = types[t].size
+    var op: usize = 0
+    if n == 1 { op = 0x53001c00; if signed(t) { op = 0x93401c00 } }
+    else if n == 2 { op = 0x53003c00; if signed(t) { op = 0x93403c00 } }
+    else if n == 4 && signed(t) { op = 0x93407c00 }
+    if op != 0 { arm(op | (from<<5) | to) }
+    else if n == 4 { arm(0x2a0003e0 | (from<<16) | to) }
+    else if to != from { arm(0xaa0003e0 | (from<<16) | to) }
+    else { return }
+    armMark(to)
+}
+
+// The register that holds a value, which is fetched into scratch if it is in
+// none.
+func armSource(p: Operand, scratch: usize) -> usize {
+    if p.kind == Settled { return 0 }
+    if direct(p) { return p.base }
+    fetch(scratch,p)
+    return scratch
+}
+// to = left op number. k is an operation as in arith.
+func armArithNumber(k: usize, to: usize, left: usize, n: usize, wide: bool) -> bool {
+    if k == 1 || k == 4 || k == 6 {
+        let code = armPattern(n)
+        if code == 0 { return false }
+        var op: usize = 0x92000000
+        if k == 1 { op = 0xb2000000 } else if k == 6 { op = 0xd2000000 }
+        arm(op | (code-1) | (left<<5) | to)
+        return true
+    }
+    var m = n
+    if !wide { m = narrowed(n,I32) }
+    var down = k != 0
+    if !armAdds(m) { m = 0-m; down = !down }
+    if !armAdds(m) { return false }
+    var op: usize = 0x91000000
+    if down { op = 0xd1000000 }
+    if k > 6 { op = op | 0x20000000 }
+    if !wide { op = op & 0x7fffffff }
+    if m > 4095 { op = op | 0x400000; m = m>>12 }
+    arm(op | (m<<10) | (left<<5) | to)
+    return true
+}
+func armArith(k: usize, to: usize, left: usize, m: Operand, wide: bool) {
+    if m.kind == Number {
+        if m.disp == 0 && k == 7 { armTest(left); return }
+        if armArithNumber(k,to,left,m.disp,wide) { return }
+        armRegisters(k,to,left,armConstant(m.disp),wide)
+        return
+    }
+    armRegisters(k,to,left,armSource(m,ArmNumber),wide)
+}
+func armRegisters(k: usize, to: usize, left: usize, right: usize, wide: bool) {
+    var op: usize = 0x8b000000
+    if k == 1 { op = 0xaa000000 } else if k == 4 { op = 0x8a000000 } else if k == 5 { op = 0xcb000000 }
+    else if k == 6 { op = 0xca000000 } else if k > 6 { op = 0xeb000000 }
+    if !wide { op = op & 0x7fffffff }
+    arm(op | (right<<16) | (left<<5) | to)
+}
+// Set the flags for reg - 0. armJump replaces it before a jump on equality.
+func armTest(reg: usize) { arm(0xf100001f | (reg<<5)) }
+func armCompareNumber(m: Operand, n: usize, size: usize) {
+    var t = m.ty
+    if t == 0 || types[t].size != size {
+        t = U64
+        if size == 4 { t = U32 } else if size == 2 { t = U16 } else if size == 1 { t = Byte }
+    }
+    armLoadFrom(ArmPlace,m,t)
+    armArith(7,ArmZero,ArmPlace,constant(narrowed(n,t)),true)
+}
+// Set the flags for left - right and leave them pending. A left operand that
+// is ready is in x0.
+func armCompareValues(cc: usize, l: Operand, r: Operand, ready: bool) -> usize {
+    var use = cc
+    if !ready && l.kind == Number && r.kind != Number {
+        use = swapped(cc)
+        armArith(7,ArmZero,armSource(r,1),l,true)
+    } else {
+        var b = r
+        if r.kind != Number { b = inRegister(armSource(r,1)) }
+        armArith(7,ArmZero,armLeft(l,b,ready),b,true)
+    }
+    pend = Operand.{ kind: Truth, base: use }
+    return Bool
+}
+// The register of a left operand when the right one is a number or in a
+// register.
+func armLeft(l: Operand, r: Operand, ready: bool) -> usize {
+    if ready { return 0 }
+    if r.kind != Number && r.base == 0 { return armSource(l,1) }
+    return armSource(l,0)
+}
+
+// Arithmetic other than comparisons. The operands are those of combine and
+// the result is left in x0, where a store can still redirect it.
+func armCombine(t: usize, op: str, at: usize, l: Operand, r: Operand, ready: bool, other: usize) {
+    let small = types[t].size < 8
+    // A 32-bit operation leaves the canonical form of an unsigned number.
+    let word = types[t].size == 4 && !signed(t)
+    let divides = op == "/" || op == "%"
+    let first = !ready && l.kind == Number && r.kind != Number
+    if first && (op == "+" || op == "*" || op == "&" || op == "|" || op == "^") {
+        armCombine(t,op,at,r,l,false,other)
+        return
+    }
+    var b = r
+    if r.kind != Number || (divides && r.disp == 0) { b = inRegister(armSource(r,1)) }
+    let sum = op == "+" || op == "-"
+    if op == "+" && !small && b.kind == Held && sumEnd == pc && labelPC != pc && (image32(pc-4) & 0xffe0fc1f) == 0x9b007c00 {
+        // The last instruction is a product in x0. It can add a register.
+        var more: usize = 0
+        if ready { more = b.base }
+        else if b.base == 0 && direct(l) { more = l.base }
+        if more != 0 {
+            patch(pc-4,(image32(pc-4) & 0xffff83ff) | (more<<10),4)
+            return
+        }
+    }
+    var a = ArmZero
+    if !first || l.disp != 0 || op != "-" { a = armLeft(l,b,ready) }
+    if sum || op == "&" || op == "|" || op == "^" {
+        var k: usize = 0
+        if op == "-" { k = 5 } else if op == "&" { k = 4 } else if op == "|" { k = 1 } else if op == "^" { k = 6 }
+        armArith(k,0,a,b,!(sum && word))
+        armMark(0)
+        if (sum && word) || (!sum && fits(other,t)) { narrowTo = t }
+        else { narrow(t) }
+        return
+    }
+    if op == "*" {
+        if word && (b.kind != Number || power(b.disp) > 63) {
+            var factor = b.base
+            if b.kind == Number { factor = armConstant(b.disp) }
+            arm(0x1b007c00 | (factor<<16) | (a<<5))
+            armMark(0)
+            narrowTo = t
+            return
+        }
+        if b.kind == Number && word { armShift(0,a,power(b.disp),true,false,true); narrowTo = t; return }
+        if b.kind == Number { armMultiply(0,a,b.disp) }
+        else { arm(0x9b007c00 | (b.base<<16) | (a<<5)); armMark(0) }
+        narrow(t)
+        return
+    }
+    if op == "<<" || op == ">>" {
+        // Right shifts keep the canonical form.
+        let left = op == "<<"
+        var code: usize = 0x9ac02400
+        if left { code = 0x9ac02000 } else if signed(t) { code = 0x9ac02800 }
+        if b.kind == Number {
+            var n = b.disp & 63
+            if small { n = b.disp & 31 }
+            armShift(0,a,n,left,!left && signed(t),word && left)
+        } else {
+            // The 32-bit form takes the count modulo 32.
+            if word { code = code & 0x7fffffff }
+            else if small { arm(0x12001000 | (b.base<<5) | ArmNumber); b.base = ArmNumber }
+            arm(code | (b.base<<16) | (a<<5))
+            armMark(0)
+        }
+        if left && !word { narrow(t) } else { narrowTo = t }
+        return
+    }
+    if !divides { errorAt(pos-1,join("the operator ",op,"")) }
+    if b.kind == Number && !signed(t) {
+        let k = power(b.disp)
+        if k < 64 {
+            if op == "/" { armShift(0,a,k,false,false,false) }
+            else if k == 0 { armNumber(0,0) }
+            else { armArith(4,0,a,constant(b.disp-1),true); armMark(0) }
+            return
+        }
+    }
+    if b.kind == Number { b.base = armConstant(b.disp) }
+    else {
+        let sure = divisorProven(t,at)
+        tallied(sure,true)
+        if !sure { armTest(b.base); trapIf(4,DivideFault,at) }
+    }
+    var code: usize = 0x9ac00800
+    if signed(t) { code = 0x9ac00c00 }
+    code = code | (b.base<<16) | (a<<5)
+    if op == "/" { arm(code) }
+    else {
+        arm(code | ArmQuotient)
+        arm(0x9b008000 | (b.base<<16) | (a<<10) | (ArmQuotient<<5))
+    }
+    armMark(0)
+    if signed(t) || !fits(other,t) { narrow(t) }
+}
+func armShift(to: usize, from: usize, n: usize, left: bool, sign: bool, word: bool) {
+    if n == 0 { armMove(to,from,U64); return }
+    if word {
+        arm(0x53000000 | ((32-n)<<16) | ((31-n)<<10) | (from<<5) | to)
+        armMark(to)
+        return
+    }
+    var code: usize = 0xd3400000
+    if sign { code = 0x93400000 }
+    if left { code = code | ((64-n)<<16) | ((63-n)<<10) }
+    else { code = code | (n<<16) | (63<<10) }
+    arm(code | (from<<5) | to)
+    armMark(to)
+}
+func armMultiply(to: usize, from: usize, n: usize) {
+    let k = power(n)
+    if k < 64 { armShift(to,from,k,true,false,false); return }
+    let less = power(n-1)
+    if less < 64 { armIndexed(to,from,from,less); return }
+    let factor = armConstant(n)
+    arm(0x9b007c00 | (factor<<16) | (from<<5) | to)
+    armMark(to)
+}
+
+// A place for n bytes that pairs of registers reach: a base register and a
+// displacement.
+func armSpan(m: Operand, n: usize, temp: usize) -> Operand {
+    var a: usize = 7
+    if n > 31 { a = 15 }
+    if m.base != 0 && m.index == 0 && m.text == 0 && (m.disp & a) == 0 && m.disp+256 < 768-n { return m }
+    armPlaceOf(temp,m)
+    return inMemory(temp,0)
+}
+// The displacement field of a pair of registers of 1<<log bytes.
+func armPair(op: usize, log: usize, first: usize, second: usize, m: Operand) {
+    arm(op | (((m.disp>>log) & 127)<<15) | (second<<10) | ((m.base-1)<<5) | first)
+}
+func armFill(m: Operand, n: usize) {
+    var p = m
+    var left = n
+    if n > 128 {
+        armPlaceOf(ArmPlace,m)
+        arm(0x6f00e400) // movi v0.2d, #0
+        armNumber(ArmNumber,n/32)
+        let again = pc
+        arm(0xac810200) // stp q0, q0, [x16], #32
+        arm(0xf1000631) // subs x17, x17, #1
+        branch(5,again)
+        left = n%32
+        p = inMemory(ArmPlace,0)
+    } else { p = armSpan(m,n,ArmPlace) }
+    if left > 31 { arm(0x6f00e400) }
+    while left > 0 {
+        var step: usize = 1
+        if left > 31 { step = 32; armPair(0xad000000,4,0,0,p) }
+        else if left > 15 { step = 16; armPair(0xa9000000,3,31,31,p) }
+        else {
+            if left > 7 { step = 8 } else if left > 3 { step = 4 } else if left > 1 { step = 2 }
+            armStoreTo(p,ArmZero,step)
+        }
+        p.disp = p.disp+step
+        left = left-step
+    }
+}
+func armCopy(to: Operand, from: Operand, n: usize) {
+    var a = from
+    var b = to
+    var left = n
+    if n > 128 {
+        armPlaceOf(ArmPlace,from)
+        armPlaceOf(ArmNumber,to)
+        armNumber(2,n/32)
+        let again = pc
+        arm(0xacc10600) // ldp q0, q1, [x16], #32
+        arm(0xac810620) // stp q0, q1, [x17], #32
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5,again)
+        left = n%32
+        a = inMemory(ArmPlace,0)
+        b = inMemory(ArmNumber,0)
+    } else {
+        a = armSpan(from,n,ArmPlace)
+        b = armSpan(to,n,ArmNumber)
+    }
+    while left > 0 {
+        var step: usize = 1
+        if left > 31 { step = 32; armPair(0xad400000,4,0,1,a); armPair(0xad000000,4,0,1,b) }
+        else if left > 15 { step = 16; armPair(0xa9400000,3,2,3,a); armPair(0xa9000000,3,2,3,b) }
+        else {
+            var t = Byte
+            if left > 7 { step = 8; t = U64 } else if left > 3 { step = 4; t = U32 } else if left > 1 { step = 2; t = U16 }
+            armLoadFrom(2,a,t)
+            armStoreTo(b,2,step)
+        }
+        a.disp = a.disp+step
+        b.disp = b.disp+step
+        left = left-step
+    }
+}
+
+// Descriptors at x0 and x1. The zero flag is set when the texts match.
+// Compare the lengths, which count elements of 1 << shift bytes. Then
+// compare words from the end, then the remaining first bytes.
+func armCompareViews(shift: usize) {
+    arm(0xa9400c02) // ldp x2, x3, [x0]
+    arm(0xa9401424) // ldp x4, x5, [x1]
+    arm(0xeb05007f) // cmp x3, x5
+    var out = jump(5)
+    // lsl x3, x3, #shift
+    if shift != 0 { arm(0xd3400063 | ((64-shift) << 16) | ((63-shift) << 10)) }
+    let words = label()
+    arm(0xf1002063) // subs x3, x3, #8
+    let rest = jump(2)
+    arm(0xf8636840) // ldr x0, [x2, x3]
+    arm(0xf8636881) // ldr x1, [x4, x3]
+    arm(0xeb01001f) // cmp x0, x1
+    branch(4,words)
+    out = joined(jump(0),out)
+    here(rest)
+    arm(0xb1002063) // adds x3, x3, #8
+    out = joined(jump(4),out)
+    let bytes = label()
+    arm(0xd1000463) // sub x3, x3, #1
+    arm(0x38636840) // ldrb w0, [x2, x3]
+    arm(0x38636881) // ldrb w1, [x4, x3]
+    arm(0x6b01001f) // cmp w0, w1
+    out = joined(jump(5),out)
+    // The flags of the last comparison stay.
+    let more = pc
+    arm(0xb5000003) // cbnz x3, bytes
+    jumpNext[more/4] = 0
+    fix(more,bytes)
+    here(out)
+}
+
+// Jumps. A condition reaches 1 MiB. In a larger function each one skips a
+// jump that reaches 128 MiB.
+func armJump(cond: usize) -> usize {
+    if pend.kind != 0 { settle() }
+    var ins: usize = 0x14000000
+    if cond != 0 {
+        ins = 0x54000000 | armCond(cond)
+        if (cond == 4 || cond == 5) && labelPC != pc && (image32(pc-4) & 0xfffffc1f) == 0xf100001f {
+            // cbz or cbnz in place of the test
+            ins = 0xb4000000 | ((cond-4)<<24) | ((image32(pc-4)>>5) & 31)
+            pc = pc-4
+        }
+        if farJumps {
+            // Bit 24 tells cbz from cbnz, bit 0 a condition from its opposite.
+            if ins>>28 == 11 { ins = ins^0x1000000 } else { ins = ins^1 }
+            arm(ins | 0x40)
+            ins = 0x14000000
+        }
+    }
+    let at = pc
+    arm(ins)
+    jumpNext[at/4] = 0
+    return at
+}
+// Write the target of a jump or a call.
+func armTarget(at: usize, dest: usize) {
+    let kind = image[at+3] & 127
+    if (kind & 0x7c) == 0x14 { armReloc(at,dest); return }
+    let far = dest-at
+    if far+0x100000 >= 0x200000 { tooFar = true; return }
+    patch(at,(image32(at) & 0xff00001f) | (((far>>2) & 0x7ffff)<<5),4)
+}
+func armFix(at: usize, dest: usize) {
+    var p = at
+    while p != 0 {
+        let next = jumpNext[p/4] as usize
+        armTarget(p,dest)
+        p = next
+    }
+}
+func armJoined(a: usize, b: usize) -> usize {
+    var p = a
+    while jumpNext[p/4] != 0 { p = jumpNext[p/4] as usize }
+    jumpNext[p/4] = b as u32
+    return a
+}
+
+// Frames. x30 is one more saved register, in functions that call.
+func armEnterFrame() {
+    if !shape.exact {
+        arm(0xa9bf7bfd) // stp x29, x30, [sp, #-16]!
+        arm(0x910003fd) // mov x29, sp
+        framePatch = pc
+        arm(0)
+        arm(0)
+        arm(0xcb3063ff) // sub sp, sp, x16
+        armStoreTo(inFrame(8),7,8)
+        return
+    }
+    armPlus(ArmZero,ArmZero,0-shape.lowered)
+    if shape.pointer { armStoreTo(inFrame(8),7,8) }
+}
+var framePatch: usize
+func armLeaveFrame() {
+    if !shape.exact { armLeave(); return }
+    armPlus(ArmZero,ArmZero,shape.lowered)
+    arm(0xd65f03c0)
+}
+// Two registers in neighboring slots move with one instruction.
+func armSaved(restore: bool) {
+    var held: usize = 0
+    var off = savedAt
+    var one: usize = 0x400000
+    var two: usize = 0xa9400000
+    if !restore { one = 0; two = 0xa9000000 }
+    for r in 19..31 {
+        if ((savedRegs>>r) & 1) == 0 { continue }
+        off = off+8
+        if held == 0 { held = r; continue }
+        let low = inFrame(off)
+        if low.disp+512 < 1016 { armPair(two,3,r,held,low) }
+        else {
+            armAccess(0xc0000000 | one,3,held,inFrame(off-8))
+            armAccess(0xc0000000 | one,3,r,low)
+        }
+        held = 0
+    }
+    if held != 0 { armAccess(0xc0000000 | one,3,held,inFrame(off)) }
+}
+
+// Set the place to element i of a sequence, as element does.
+func armElement(base: Operand, index: Operand, stride: usize) {
+    var b = base
+    if b.kind == Held { b = inMemory(b.base,0) }
+    let k = power(stride)
+    pend.kind = Settled
+    if b.kind == Passed || b.ty != 0 {
+        // The base is a pointer in memory, or in the argument block.
+        if index.kind == Number { fetch(0,b); b = inMemory(0,0) }
+        else {
+            var i: usize = 0
+            if direct(index) { i = index.base }
+            var from: usize = 0
+            if i == 0 { from = 1 }
+            fetch(from,b)
+            if k < 4 && from == 0 { pend = Operand.{ kind: Memory, base: 1, index: i+1, scale: k }; return }
+            if k < 64 { armIndexed(0,from,i,k) }
+            else {
+                if from == 0 { armMove(1,0,U64) }
+                armMultiply(0,i,stride)
+                armIndexed(0,1,0,0)
+            }
+            pend = inMemory(0,0)
+            return
+        }
+    }
+    if index.kind == Number { b.disp = b.disp+index.disp*stride; pend = b; return }
+    var i: usize = 0
+    if direct(index) { i = index.base }
+    if b.index != 0 {
+        armPlaceOf(1,b)
+        b = inMemory(1,0)
+        if k < 64 { armIndexed(0,1,i,k) }
+        else { armMultiply(0,i,stride); armIndexed(0,1,0,0) }
+        pend = inMemory(0,0)
+        return
+    }
+    b.scale = 0
+    if k < 4 { b.scale = k } else { armMultiply(0,i,stride); i = 0 }
+    b.index = i+1
+    pend = b
+}
+// Add 1 to a local if the condition cc holds.
+func armCount(p: Operand, cc: usize) {
+    var reg = ArmNumber
+    if p.kind == Held { reg = p.base } else { loadWord(reg,reach(p,1)) }
+    arm(0x9a800400 | (reg<<16) | ((armCond(cc)^1)<<12) | (reg<<5) | reg)
+    if p.kind != Held { storeWord(reg,reach(p,1)) }
+}
+// The loops of armAtomic with registers that hold no local.
+func armExchange(op: str) {
+    let again = label()
+    arm(0xc85ffce2) // ldaxr x2, [x7]
+    var mismatch: usize = 0
+    if op == "cas_i64" {
+        arm(0xeb00005f) // cmp x2, x0
+        mismatch = jump(5)
+        arm(0xaa0103e3) // mov x3, x1
+    } else if op == "add_i64" { arm(0x8b000043) }
+    else if op == "sub_i64" { arm(0xcb000043) }
+    else { arm(0xaa0003e3) }
+    arm(0xc804fce3) // stlxr w4, x3, [x7]
+    arm(0x7100009f) // cmp w4, #0
+    branch(5,again)
+    if op == "cas_i64" {
+        here(mismatch)
+        arm(0xd5033f5f) // clrex on mismatch
+        flag(4)
+    } else { arm(0xaa0203e0) }
+}
+
+// A pin is the address of a package variable, or a number that takes
+// instructions of its own, in a register for the whole function. The first
+// pass weighs their uses in loops. They get registers that no local wants.
+struct Pin { global: bool, value: usize, weight: usize, reg: usize }
+var pins: [64]Pin
+var pinCount: usize
+var pinsLoaded: bool
+// The register of a pin, or 0. steps is what one use costs without it.
+func pinned(global: bool, value: usize, steps: usize) -> usize {
+    if promoted {
+        if !pinsLoaded { return 0 }
+        for i in 0..pinCount { if pins[i].value == value && pins[i].global == global { return pins[i].reg } }
+        return 0
+    }
+    if heat <= entryHeat { return 0 }
+    for i in 0..pinCount {
+        if pins[i].value == value && pins[i].global == global { pins[i].weight = pins[i].weight+steps*heat; return 0 }
+    }
+    if pinCount < pins.len {
+        pins[pinCount] = Pin.{ global: global, value: value, weight: steps*heat }
+        pinCount = pinCount+1
+    }
+    return 0
+}
+func choosePins() {
+    var kept: usize = 0
+    var chosen: [64]Pin
+    while candidateCount+1 < candidates.len {
+        var best = pins.len
+        var gain: usize = 0
+        for i in 0..pinCount { if pins[i].weight > gain { best = i; gain = pins[i].weight } }
+        if best == pins.len { break }
+        pins[best].weight = 0
+        let r = pinRegister(gain)
+        if r == 0 { continue }
+        // Reserve the register for the whole function.
+        candidateCount = candidateCount+1
+        candidates[candidateCount] = Candidate.{ to: Forever, blocked: true, reg: r }
+        scratchFree = scratchFree & ~(1<<r)
+        chosen[kept] = pins[best]
+        chosen[kept].reg = r
+        kept = kept+1
+    }
+    for i in 0..kept { pins[i] = chosen[i] }
+    pinCount = kept
+}
+func pinRegister(gain: usize) -> usize {
+    if callCount == 0 {
+        for r in FirstArg..14 { if available(r,0,Forever) { return r } }
+    }
+    for r in 19..29 { if ((savedRegs>>r) & 1) != 0 && available(r,0,Forever) { return r } }
+    if gain <= 16*entryHeat { return 0 }
+    for r in 19..29 { if ((savedRegs>>r) & 1) == 0 { savedRegs = savedRegs | (1<<r); return r } }
+    return 0
+}
+func loadPins() {
+    for i in 0..pinCount {
+        if pins[i].global { armSymbol(pins[i].reg,pins[i].value) }
+        else { armNumber(pins[i].reg,pins[i].value) }
+    }
+    pinsLoaded = true
+}
+// The register that holds a number for one operation.
+func armConstant(n: usize) -> usize {
+    let r = pinned(false,n,armLength(n))
+    if r != 0 { return r }
+    armNumber(ArmNumber,n)
+    return ArmNumber
+}
+// The number of instructions that armNumber takes.
+func armLength(n: usize) -> usize {
+    var zeros: usize = 0
+    var ones: usize = 0
+    for i in 0..4 {
+        let part = (n>>(16*i)) & 65535
+        if part == 0 { zeros = zeros+1 }
+        if part == 65535 { ones = ones+1 }
+    }
+    if ones > zeros { zeros = ones }
+    if zeros > 2 || armPattern(n) != 0 { return 1 }
+    return 4-zeros
+}

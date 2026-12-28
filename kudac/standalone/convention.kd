@@ -1,9 +1,11 @@
 pkg main
 
-// Calls on Linux/amd64. The first four scalar parameters travel in r8 to
+// Calls on Linux/amd64 and macOS. On amd64 the first four scalar parameters travel in r8 to
 // r11 and a scalar result in rax. Everything else is in the argument block
 // that the caller reserves: rdi points at it, first the result, then the
-// parameters. A call that needs no block passes none.
+// parameters. A call that needs no block passes none. On macOS x7 points at
+// the block, the first eight scalar parameters travel in x8 to x15 and a
+// scalar result in x0.
 //
 // The bundled runtime keeps every parameter in the block. The scheduler,
 // the tape and the entry code call it with blocks they build themselves.
@@ -23,7 +25,7 @@ var thrifty: bool
 
 func registerCall(f: usize) -> bool {
     let d = funcs[f].decl
-    if arm64 || thrifty || decls[d].body == 0 { return false }
+    if stacked || thrifty || decls[d].body == 0 { return false }
     let ns = decls[d].ns
     if ns == systemNS || ns == netNS { return false }
     return ns != root || decls[d].receiver != 0 || tokens[decls[d].name].word != "main"
@@ -40,7 +42,7 @@ func convention(f: usize) {
         let id = f*16+j
         let t = formal[id].ty
         formal[id].reg = 0
-        if fast && reg <= LastArg && !block(t) && types[t].size != 0 {
+        if fast && reg <= lastArgument() && !block(t) && types[t].size != 0 {
             formal[id].reg = reg
             reg = reg+1
             continue
@@ -74,14 +76,20 @@ func pointerSlot() -> Operand {
     if shape.exact && !shape.pointer { misplaced = true }
     return inFrame(8)
 }
-func blockAddress() { if arm64 { rdi(8) } else { settle(); memory(0x8b,7,true,pointerSlot()) } }
+func blockAddress() { if stacked { rdi(8) } else { settle(); loadWord(7,pointerSlot()) } }
 // Derive the exact shape from the emission that has just ended.
 func exactShape() -> Shape {
     var s = Shape.{ exact: true, size: peak, pointer: pointerUsed }
     if !pointerUsed { s.size = s.size-8 }
     // A tape build calls a stub at atomic operations and system calls.
     s.leaf = calls == callsBefore && !taping
+    if arm64 && !s.leaf {
+        savedRegs = savedRegs | (1<<ArmLink)
+        s.size = s.size+8
+    }
     s.lowered = s.size
+    if arm64 { s.lowered = align(s.size,16) }
+    // macOS also leaves 128 bytes below the stack pointer alone.
     if s.leaf && s.size <= RedZone { s.lowered = 0 }
     return s
 }
@@ -93,6 +101,7 @@ func moveStack(down: bool) {
     arith(k,4,constant(shape.lowered),true)
 }
 func enterFrame() {
+    if arm64 { armEnterFrame(); return }
     if !shape.exact {
         raw(b"\x55\x48\x89\xe5")
         registers(0x81,5,4,true)
@@ -110,6 +119,7 @@ func enterFrame() {
     else { overflowJump = jump(2) }
 }
 func leaveFrame() {
+    if arm64 { armLeaveFrame(); return }
     if shape.exact { moveStack(false); byte(0xc3) }
     else { raw(b"\xc9\xc3") }
 }
@@ -128,14 +138,14 @@ var resumeAt: usize
 func leadingExits(f: usize) {
     let d = funcs[f].decl
     resumeAt = 0
-    if arm64 || !funcs[f].direct || decls[d].diskLimit != 0 || counting || testing { return }
+    if stacked || !funcs[f].direct || decls[d].diskLimit != 0 || counting || testing { return }
     for i in 0..funcs[f].args {
         let p = formal[f*16+i]
         if p.reg == 0 { bindHome(p.name,p.ty,0x40000000+p.offset,0) }
         else { bindHome(p.name,p.ty,RegTag+p.reg,0) }
     }
     let free = scratchFree
-    for r in FirstArg..LastArg+1 { if r < FirstArg+funcs[f].args { scratchFree = scratchFree & ~(1<<r) } }
+    for r in FirstArg..lastArgument()+1 { if r < FirstArg+funcs[f].args { scratchFree = scratchFree & ~(1<<r) } }
     let from = pc
     let refs = references
     let checks = checkTally
@@ -157,7 +167,7 @@ func leadingExits(f: usize) {
             coerce(value(ret),ret)
             settle()
         } else if funcs[f].result != Void { errorAt(pos-1,"KD2016 missing return value") }
-        byte(0xc3)
+        if arm64 { arm(0xd65f03c0) } else { byte(0xc3) }
         here(stay)
         assume(at+1,to,!holds)
         at = next
@@ -237,10 +247,10 @@ func budgeted() -> bool {
 func emitFunctions() {
     let from = markState()
     let known = nfunc
-    let twice = taping && !arm64 && budgeted()
+    let twice = taping && !stacked && budgeted()
     tapeFrames = taping && !twice
     emitCalled(1)
-    if arm64 { return }
+    if stacked { return }
     if !stacksHold() {
         thrifty = true
         emitAgain(from,known)
@@ -273,10 +283,10 @@ func emitAgain(from: Mark, known: usize) {
 func emitCalled(first: usize) {
     var f = first
     while f <= nfunc {
-        if arm64 || (called[f] && funcs[f].offset == 0) { function(f) }
+        if stacked || (called[f] && funcs[f].offset == 0) { function(f) }
         f = f+1
     }
-    if arm64 { return }
+    if stacked { return }
     for i in 1..nfunc+1 { if called[i] && funcs[i].offset == 0 { emitCalled(i); return } }
 }
 // Drop the fault reporters that were emitted at or after position at.
@@ -372,7 +382,7 @@ func enterArguments(f: usize) {
         let at = temporary[i+1].offset
         let c = candidateOf[i+1]
         if at >= RegTag { move(at-RegTag,r,U64) }
-        else if !promoted || tapeFrames || c == 0 || candidates[c].weight != 0 || candidates[c].blocked { memory(0x89,r,true,inFrame(at)) }
+        else if !promoted || tapeFrames || c == 0 || candidates[c].weight != 0 || candidates[c].blocked { storeWord(r,inFrame(at)) }
     }
     for i in 0..funcs[f].args {
         let c = candidateOf[i+1]
@@ -386,7 +396,7 @@ func enterArguments(f: usize) {
 // for one gets a copy in a slot.
 var returnedAt: usize
 func placeResult(t: usize) {
-    if arm64 || place || block(t) || returnedAt != pc || types[t].size == 0 { return }
+    if stacked || place || block(t) || returnedAt != pc || types[t].size == 0 { return }
     let p = slot(8)
     storeAt(p,t)
     addr(p)

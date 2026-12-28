@@ -896,7 +896,7 @@ and nothing says how long a function takes.
 | Fact | Meaning |
 |---|---|
 | `code_bytes` | Bytes of the function, from its first instruction to the end of its failure paths. The routines that print a check message are shared by the whole program and belong to no function. |
-| `frame_bytes` | Stack that one call reserves for locals, temporary values and the registers that the function saves. A call takes 8 bytes more for the return address, or 16 where the function also saves a frame pointer: the functions of the bundled runtime, a function with a `par` branch that uses its locals, and every function in arm64 output. The Go-based compiler includes these bytes in its `frame_bytes`. |
+| `frame_bytes` | Stack that one call reserves for locals, temporary values and the registers that the function saves. A call takes 8 bytes more for the return address, or 16 where the function also saves a frame pointer: the functions of the bundled runtime, a function with a `par` branch that uses its locals, and every function in Linux/arm64 output. On macOS the return address is one of the saved registers, so a call adds nothing, and frames are multiples of 16 bytes. The Go-based compiler includes these bytes in its `frame_bytes`. |
 | `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 8 or 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
 | `calls` | Functions that this function calls directly, each counted once. A function that is expanded at the call is not called: its code, its checks and its stack count for the function that contains it. |
 | `expanded` | `true` if every call of the function was expanded, so the function has no code of its own. Its `code_bytes` and `frame_bytes` are 0 and its `address` is `null`. See "Small functions expanded at their calls". |
@@ -1778,7 +1778,10 @@ on macOS 27.3.1 only.
 
 The suite builds programs for macOS, reads their headers and load commands,
 and compares each page hash of the signature with the SHA-256 of the page. It
-runs none of them.
+also checks the size of the code, the frames and the number of checks of a few
+functions with `@assert_fact`. It runs none of the programs for macOS. It
+builds the ten programs of the next section for the machine that it runs on
+and compares their output.
 
 ```sh
 ./bin/kuda run scripts/test_kudac_darwin.kd -- ./bin/kuda
@@ -1786,7 +1789,29 @@ runs none of them.
 
 ### Check a build on a Mac
 
-Run these cases by hand after a change to the macOS output. Start in the
+First run the test programs of the suite on the Mac. Each one gives another
+output or status if the compiler loses a register, a frame, a check or an
+argument. The expected results are the same on Linux.
+
+1. On Linux, build the suite for macOS:
+
+   ```sh
+   ./bin/kuda build --platform=darwin/arm64 -o ./suite-mac scripts/test_kudac_darwin.kd
+   ```
+
+2. Copy `suite-mac` and `kuda-mac` to the Mac and make an empty folder
+   `programs` next to them.
+3. On the Mac, run the suite with the compiler and the folder:
+
+   ```sh
+   ./suite-mac ./kuda-mac ./programs
+   ```
+
+It prints ten `PASS` lines and exits with status 0. It starts only the
+compiler and the programs that it built. `programs` then holds their sources
+and binaries, and you can delete it.
+
+Then run these cases by hand. Start in the
 folder of the bundle or the checkout, with the three programs from the start
 of this section and the Linux compiler in `bin/kuda`. Save these two programs
 as well:
@@ -1836,8 +1861,9 @@ They need no flag:
 - It handles 16 bytes per step in a loop that fills, copies, compares or
   sums an array or slice.
 
-Output for Linux/arm64 and macOS has none of this and still keeps every
-local on the stack.
+Output for macOS has the first four, see "Speed of macOS programs". It has
+no vector code. Output for Linux/arm64 has none of the five and still keeps
+every local on the stack.
 
 The table shows the best of 15 runs, or of nine for the last line, on one
 Intel Core Ultra 9 285 host. Other work ran on the host at the same time.
@@ -1967,7 +1993,7 @@ twice counts twice. A division by a literal other than 0 never had a check
 and is not counted. In the compiler's own source 541 of 8,641 index checks go
 away. Of the programs in the table, matrix multiplication gains about 12% of
 its time from the proofs, the sieve about 2% and the hash nothing. The option
-has no effect on Linux/arm64 output.
+works for macOS too and has no effect on Linux/arm64 output.
 
 ### Loops that handle 16 bytes per step
 
@@ -2093,8 +2119,47 @@ report file are skipped. You can append reports from several runs.
 
 The build stops with KD3402 and writes no output when the file is missing,
 has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on
-output for Linux/arm64 and macOS. The form without `-o` (`kuda build SOURCE OUTPUT`) and
-`kuda run` do not accept it.
+output for Linux/arm64. For a macOS program, make the counts with a Linux/amd64
+build, because `--instrument=counts` does not build for macOS. The form without
+`-o` (`kuda build SOURCE OUTPUT`) and `kuda run` do not accept `--pgo`.
+
+### Speed of macOS programs
+
+Programs for macOS on Apple Silicon use the first four methods of the list
+for Linux/amd64: registers for locals, registers for arguments with exact
+frames, proofs, and expansion. No flag is needed. The table shows the best of seven runs, or of five for the last line,
+on one Apple Silicon Mac with macOS 27.3.1 and Apple clang 21.0.0. The last
+column also used `-fno-vectorize -fno-slp-vectorize`. The last line compiles
+one version of the compiler's source on the Mac.
+
+| Program | Locals on the stack | Now | `cc -O0` | `cc -O2` | `cc -O2`, no vectors |
+| --- | --- | --- | --- | --- | --- |
+| Prime sieve | 653 ms | 105 ms | 211 ms | 67 ms | 87 ms |
+| Recursive Fibonacci | 266 ms | 37 ms | 134 ms | 64 ms | 66 ms |
+| FNV hash over 1 MiB, 200 rounds | 714 ms | 192 ms | 276 ms | 193 ms | 193 ms |
+| Matrix multiplication | 124 ms | 19 ms | 35 ms | 12 ms | 16 ms |
+| The compiler compiling itself | 2,715 ms | 396 ms | | | |
+
+The compiler emits no vector instructions, which is part of the distance to
+`cc -O2` in the sieve and the matrix multiplication. Fibonacci is faster than
+the C program because the compiler expands the function into itself five deep.
+The compiler for macOS is 3.96 MB instead of 6.37 MB.
+
+What differs from Linux/amd64:
+
+- A local that is live across a call has ten registers to compete for, x19 to
+  x28. A local with no call in its scope has six more, x8 to x13.
+- The first eight scalar parameters travel in registers, x8 to x15.
+- Registers that no local wants can hold the address of a package variable or
+  a large constant that a loop uses.
+- A function that calls nothing and needs at most 128 bytes keeps its slots
+  below the stack pointer. Apple's rules for arm64 allow this.
+- `@assert_fact` and `@budget(stack = ...)` measure the new code. Most
+  frames, code sizes and numbers of checks are smaller than before, so an
+  assertion that failed for macOS can now hold.
+
+Run-time checks that remain, their messages and exit statuses, and integer
+wrapping are the same as before.
 
 ## Resolve dependencies offline
 

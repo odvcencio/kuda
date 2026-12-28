@@ -1,6 +1,6 @@
 pkg main
 
-// Linux/amd64 indexing, slicing and element access on pending operands.
+// Indexing, slicing and element access on pending operands.
 
 // The tokens in from..to call nothing, so no store can happen between them.
 func pure(from: usize, to: usize) -> bool {
@@ -32,12 +32,13 @@ func shifted(m: Operand, n: usize) -> Operand {
 // a slot. The result can use rcx.
 func resolved(p: Operand) -> Operand {
     if p.kind == Held { return inMemory(p.base,0) }
-    if p.kind == Memory && p.ty != 0 { memory(0x8b,1,true,p); return inMemory(1,0) }
+    if p.kind == Memory && p.ty != 0 { loadWord(1,p); return inMemory(1,0) }
     return reach(p,1)
 }
 // Set the place to element i of a sequence. The base is an address that does
 // not use rax or a saved pointer. The index is a number, a register or rax.
 func element(base: Operand, index: Operand, stride: usize) {
+    if arm64 { armElement(base,index,stride); return }
     var b = base
     if b.kind == Held { b = inMemory(b.base,0) }
     let indirect = b.kind == Passed || b.ty != 0
@@ -102,11 +103,18 @@ func subscriptArray(s: Saved, length: usize, stride: usize, at: usize) {
             pend = base
             return
         }
+        if arm64 && direct(i) && k < 64 {
+            checkIndex(i,limit,at)
+            loadAddress(0,base)
+            if k < 4 { pend = Operand.{ kind: Memory, base: 1, index: i.base+1, scale: k } }
+            else { armIndexed(0,0,i.base,k); pend = inMemory(0,0) }
+            return
+        }
         fetch(1,i)
         checkIndex(inRegister(1),limit,at)
         loadAddress(0,base)
         multiply(1,1,stride,true)
-        registers(3,0,1,true)
+        addRegister(0,1)
         pend = inMemory(0,0)
         return
     }
@@ -136,20 +144,20 @@ func subscriptView(s: Saved, stride: usize, at: usize) {
             if i.kind == Number {
                 tallied(inside,false)
                 if !inside { compareNumber(shifted(m,8),i.disp,8); trapIf(6,IndexFault,at) }
-                memory(0x8b,0,true,m)
+                loadWord(0,m)
                 pend = inMemory(0,i.disp*stride)
                 return
             }
             checkIndex(i,loaded(shifted(m,8),U64),at)
             let k = power(stride)
             if k < 4 {
-                memory(0x8b,0,true,m)
+                loadWord(0,m)
                 pend = Operand.{ kind: Memory, base: 1, index: i.base+1, scale: k }
                 return
             }
             multiply(1,i.base,stride,true)
-            memory(0x8b,0,true,m)
-            registers(3,0,1,true)
+            loadWord(0,m)
+            addRegister(0,1)
             pend = inMemory(0,0)
             return
         }
@@ -157,8 +165,8 @@ func subscriptView(s: Saved, stride: usize, at: usize) {
             fetch(1,i)
             checkIndex(inRegister(1),loaded(shifted(view,8),U64),at)
             multiply(1,1,stride,true)
-            memory(0x8b,0,true,view)
-            registers(3,0,1,true)
+            loadWord(0,view)
+            addRegister(0,1)
             pend = inMemory(0,0)
             return
         }
@@ -166,6 +174,14 @@ func subscriptView(s: Saved, stride: usize, at: usize) {
     fetch(0,i)
     let m = resolved(view)
     checkIndex(Operand.{},loaded(shifted(m,8),U64),at)
+    if arm64 {
+        let k = power(stride)
+        loadWord(ArmNumber,m)
+        if k < 64 { armIndexed(0,ArmNumber,0,k) }
+        else { armMove(1,ArmNumber,U64); multiply(0,0,stride,true); addRegister(0,1) }
+        pend = inMemory(0,0)
+        return
+    }
     multiply(0,0,stride,true)
     memory(3,0,true,m)
     pend = inMemory(0,0)
@@ -193,16 +209,16 @@ func slice(t: usize, s: Saved, copied: bool, start: Operand, limit: Operand, at:
     else { arith(7,0,most,true); trapIf(7,SliceFault,at) }
     let first = low.kind == Number && low.disp == 0
     if !first {
-        arith(5,0,low,true)
+        if arm64 { armArith(ArmSubs,0,0,low,true) } else { arith(5,0,low,true) }
         trapIf(2,SliceFault,at)
     }
     let out = slot(16)
-    memory(0x89,0,true,inFrame(out-8))
+    storeWord(0,inFrame(out-8))
     if !first { fetch(0,low); multiply(0,0,stride,true) }
     if copied { base = start }
     else if view(t) { base = loaded(resolved(base),U64) }
     if first { fetch(0,base) } else { arith(0,0,base,true) }
-    memory(0x89,0,true,inFrame(out))
+    storeWord(0,inFrame(out))
     pend = inFrame(out)
     place = false
     return item
@@ -219,12 +235,12 @@ func subscriptFast(t: usize) -> usize {
     let proven = indexProven(t,at)
     if copied {
         let m = addressed(0)
-        memory(0x8b,1,true,shifted(m,8))
+        loadWord(1,shifted(m,8))
         limit = loaded(inFrame(slot(7)),U64)
-        memory(0x89,1,true,limit)
-        memory(0x8b,0,true,m)
+        storeWord(1,limit)
+        loadWord(0,m)
         start = loaded(inFrame(slot(7)),U64)
-        memory(0x89,0,true,start)
+        storeWord(0,start)
     } else { s = stash() }
     if is("..") { imm(0) }
     else { value(U64) }
@@ -257,7 +273,7 @@ func below(a: usize, b: usize, inclusive: bool, sign: bool) -> bool {
 func loopBack(cc: usize, top: usize) {
     var cond = cc
     if pend.kind == Truth && pend.index == 0 && pend.scale == 0 { cond = pend.base; pend.kind = Settled }
-    if pend.kind == Settled && pc-top <= 126 { byte(0x70+cond); byte((top-pc-1) & 255); return }
+    if !arm64 && pend.kind == Settled && pc-top <= 126 { byte(0x70+cond); byte((top-pc-1) & 255); return }
     fix(jump(cond),top)
 }
 func loopFast(range: bool) {
@@ -309,7 +325,10 @@ func loopFast(range: bool) {
             let bound = value(t)
             let high = knownIn(edge,pos,t)
             var known = false
-            if pend.kind == Number && signed32(pend.disp) {
+            if arm64 && pend.kind == Number && !armCompares(pend.disp) && pend.disp>>63 == 0 {
+                known = first.kind == Number && below(first.disp,pend.disp,inclusive,signed(t))
+            }
+            if pend.kind == Number && (signed32(pend.disp) && !arm64 || arm64 && armCompares(pend.disp)) {
                 limit = pend
                 pend.kind = Settled
                 known = first.kind == Number && below(first.disp,limit.disp,inclusive,signed(t))
@@ -341,7 +360,7 @@ func loopFast(range: bool) {
                 let s = knownIn(origin,pos,0)
                 if s.ok { source = s.local }
                 let m = addressed(0)
-                memory(0x8b,1,true,shifted(m,8))
+                loadWord(1,shifted(m,8))
                 pend = inRegister(1)
                 limit = hidden(keyword)
                 limitHome = lastHome
@@ -352,6 +371,15 @@ func loopFast(range: bool) {
                 store(unloaded(start),U64)
             } else {
                 limit = constant(types[t].length)
+                if arm64 && !armCompares(limit.disp) {
+                    // Hold a length that no comparison takes in a register.
+                    let source = stash()
+                    pend = limit
+                    limit = hidden(keyword)
+                    limitHome = lastHome
+                    store(unloaded(limit),U64)
+                    if source.kept { pend = source.op } else { pend = finish(source) }
+                }
                 if pend.kind == Memory && pend.ty == 0 && !usesRax(pend) && pend.index == 0 { start = pend; pend.kind = Settled }
                 else {
                     start = hidden(keyword)
@@ -456,6 +484,13 @@ func hidden(key: usize) -> Operand {
 }
 func unloaded(p: Operand) -> Operand { return loaded(p,0) }
 func countUp(index: Operand) {
+    if arm64 {
+        if index.kind == Held { armPlus(index.base,index.base,1); return }
+        loadWord(ArmNumber,index)
+        armPlus(ArmNumber,ArmNumber,1)
+        storeWord(ArmNumber,index)
+        return
+    }
     if index.kind == Held { registers(0x83,0,index.base,true) }
     else { memory(0x83,0,true,index) }
     byte(1)

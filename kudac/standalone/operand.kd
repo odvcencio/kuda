@@ -1,10 +1,11 @@
 pkg main
 
-// Pending operands for Linux/amd64. The code generator describes a value or
-// a place here and emits the instruction when it knows the consumer. Any
-// other emission first settles the pending operand into rax, where the
-// one-pass generator and the hand-written sequences expect it. The arm64
-// back end never leaves an operand pending.
+// Pending operands for Linux/amd64 and macOS. The code generator describes a
+// value or a place here and emits the instruction when it knows the consumer.
+// Any other emission first settles the pending operand into rax, where the
+// one-pass generator and the hand-written sequences expect it. On macOS
+// arm64_operand.kd emits the instructions, and x0 stands for rax, x1 for rcx
+// and x7 for rdi. Linux/arm64 never leaves an operand pending.
 const (
     Settled: usize = 0
     Memory: usize = 1
@@ -29,6 +30,10 @@ var pend: Operand
 
 func inMemory(reg: usize, disp: usize) -> Operand { return Operand.{ kind: Memory, base: reg+1, disp: disp } }
 func inFrame(off: usize) -> Operand {
+    if arm64 {
+        if shape.exact { return inMemory(ArmZero,shape.lowered-off) }
+        return inMemory(ArmFrame,0-off)
+    }
     if shape.exact { return inMemory(4,shape.lowered-off) }
     return inMemory(5,0-off)
 }
@@ -67,6 +72,7 @@ func narrowed(n: usize, t: usize) -> usize {
 
 // Encode one or two opcode bytes with a register and a memory operand.
 func memory(code: usize, reg: usize, wide: bool, m: Operand) {
+    if arm64 { problem("an amd64 instruction in an arm64 program") }
     var rex: usize = 0
     if wide { rex = 72 }
     if reg > 7 { rex = rex | 68 }
@@ -100,6 +106,7 @@ func displacement(m: Operand) {
     int32(m.disp)
 }
 func registers(code: usize, reg: usize, rm: usize, wide: bool) {
+    if arm64 { problem("an amd64 instruction in an arm64 program") }
     var rex: usize = 0
     if wide { rex = 72 }
     if reg > 7 { rex = rex | 68 }
@@ -110,6 +117,7 @@ func registers(code: usize, reg: usize, rm: usize, wide: bool) {
     byte(192 | ((reg & 7)<<3) | (rm & 7))
 }
 func immediate(reg: usize, n: usize) {
+    if arm64 { armNumber(reg,n); return }
     if n <= 0xffffffff {
         if reg > 7 { byte(65) }
         byte(184+(reg & 7))
@@ -123,6 +131,7 @@ func immediate(reg: usize, n: usize) {
 }
 // Copy a register and extend the low bytes of type t.
 func move(to: usize, from: usize, t: usize) {
+    if arm64 { armMove(to,from,t); return }
     let n = types[t].size
     if n == 1 { if signed(t) { registers(0x0fbe,to,from,true) } else { registers(0x0fb6,to,from,false) } }
     else if n == 2 { if signed(t) { registers(0x0fbf,to,from,true) } else { registers(0x0fb7,to,from,false) } }
@@ -130,6 +139,7 @@ func move(to: usize, from: usize, t: usize) {
     else if to != from { registers(0x8b,to,from,true) }
 }
 func load(reg: usize, m: Operand, t: usize) {
+    if arm64 { armLoadFrom(reg,m,t); return }
     let n = types[t].size
     if n == 1 { if signed(t) { memory(0x0fbe,reg,true,m) } else { memory(0x0fb6,reg,false,m) } }
     else if n == 2 { if signed(t) { memory(0x0fbf,reg,true,m) } else { memory(0x0fb7,reg,false,m) } }
@@ -137,6 +147,7 @@ func load(reg: usize, m: Operand, t: usize) {
     else if n == 8 { memory(0x8b,reg,true,m) }
 }
 func loadAddress(reg: usize, m: Operand) {
+    if arm64 { armPlaceOf(reg,m); return }
     if m.base == 0 && m.index == 0 {
         if reg > 7 { byte(65) }
         byte(184+(reg & 7))
@@ -148,7 +159,7 @@ func loadAddress(reg: usize, m: Operand) {
 // The argument block is reached through the pointer saved in slot 8.
 func reach(p: Operand, scratch: usize) -> Operand {
     if p.kind != Passed { return p }
-    memory(0x8b,scratch,true,pointerSlot())
+    loadWord(scratch,pointerSlot())
     var m = p
     m.kind = Memory
     m.base = scratch+1
@@ -183,8 +194,11 @@ func drop() {
     pend.kind = Settled
 }
 func truthValue(p: Operand) {
-    byte(15); byte(144+p.base); byte(192)
-    raw(b"\x0f\xb6\xc0")
+    if arm64 { armFlag(p.base); armMark(0) }
+    else {
+        byte(15); byte(144+p.base); byte(192)
+        raw(b"\x0f\xb6\xc0")
+    }
     if p.index == 0 && p.scale == 0 { return }
     let end = jump(0)
     var second: usize = 0
@@ -207,6 +221,7 @@ func testValue() {
     if pend.kind == Truth { return }
     let p = pend
     pend.kind = Settled
+    if arm64 { armTest(armSource(p,0)); return }
     if direct(p) { registers(0x85,p.base,p.base,true); return }
     if (p.kind == Memory || p.kind == Passed) && p.ty != 0 {
         let n = types[p.ty].size
@@ -219,6 +234,7 @@ func testValue() {
 // their displacement fields until the target is known.
 func joined(a: usize, b: usize) -> usize {
     if a == 0 { return b }
+    if arm64 { return armJoined(a,b) }
     var p = a
     while image32(p) != 0 { p = image32(p) }
     patch(p,b,4)
@@ -234,6 +250,12 @@ func conditionalJump(cond: usize) -> usize {
     var out = p.index
     var fall = p.scale
     if cond == 4 { cc = cc ^ 1; out = p.scale; fall = p.index }
+    if arm64 {
+        let at = armJump(cc)
+        jumpNext[at/4] = out as u32
+        here(fall)
+        return at
+    }
     byte(15); byte(128+cc)
     let mark = pc
     int32(out)
@@ -261,6 +283,12 @@ func shortCircuit(op: str, prec: usize, left: usize, begin: usize) {
 
 // Group 1 arithmetic: add 0, or 1, and 4, sub 5, xor 6, cmp 7.
 func arith(k: usize, reg: usize, m: Operand, wide: bool) {
+    if arm64 {
+        var to = reg
+        if k == 7 { to = ArmZero }
+        armArith(k,to,reg,m,wide)
+        return
+    }
     if m.kind == Number {
         var n = m.disp
         if !wide { n = narrowed(n,I32) }
@@ -279,6 +307,7 @@ func arith(k: usize, reg: usize, m: Operand, wide: bool) {
     registers(k*8+3,reg,1,wide)
 }
 func compareNumber(m: Operand, n: usize, size: usize) {
+    if arm64 { armCompareNumber(m,n,size); return }
     if size == 1 { memory(0x80,7,false,m); byte(n & 255); return }
     var value = n
     if size == 4 { value = narrowed(n,I32) }
@@ -288,7 +317,7 @@ func compareNumber(m: Operand, n: usize, size: usize) {
 // Set the flags for a - b. Both hold 64-bit canonical values.
 func compareOperands(a: Operand, b: Operand) {
     if direct(a) { arith(7,a.base,b,true); return }
-    if a.kind == Memory && types[a.ty].size == 8 && b.kind == Number && signed32(b.disp) { compareNumber(a,b.disp,8); return }
+    if !arm64 && a.kind == Memory && types[a.ty].size == 8 && b.kind == Number && signed32(b.disp) { compareNumber(a,b.disp,8); return }
     fetch(0,a)
     arith(7,0,b,true)
 }
@@ -308,6 +337,7 @@ func shift(op: usize, reg: usize, n: usize, wide: bool) {
     byte(n)
 }
 func multiply(reg: usize, from: usize, n: usize, wide: bool) {
+    if arm64 { armMultiply(reg,from,n); return }
     let k = power(n)
     if k < 32 {
         if wide { move(reg,from,U64) } else { move(reg,from,U32) }
@@ -320,6 +350,7 @@ func multiply(reg: usize, from: usize, n: usize, wide: bool) {
 
 // Block moves use xmm0 and rdx for up to 128 bytes, and rep movsb above.
 func zero(m: Operand, n: usize) {
+    if arm64 { armFill(m,n); return }
     var p = m
     if n > 128 {
         loadAddress(7,m)
@@ -340,6 +371,7 @@ func zero(m: Operand, n: usize) {
     }
 }
 func blockCopy(to: Operand, from: Operand, n: usize) {
+    if arm64 { armCopy(to,from,n); return }
     if n > 128 {
         loadAddress(6,from)
         loadAddress(7,to)
@@ -363,14 +395,16 @@ func blockCopy(to: Operand, from: Operand, n: usize) {
     }
 }
 
-// The last sum in rax, as the range of its lea instruction. Whatever moves pc
-// back clears it, because another instruction can end at the same place.
+// The last sum in rax, as the range of its lea instruction, or the last
+// result in x0. Whatever moves pc back clears it, because another instruction
+// can end at the same place.
 var sumAt: usize
 var sumEnd: usize
 // Move the value in rax to register r. No later code reads it from rax, so
 // a sum that was computed by the last instruction is computed in r instead.
 func takeResult(r: usize) {
     if sumEnd != pc || labelPC == pc || r == 0 { move(r,0,U64); return }
+    if arm64 { image[sumAt] = image[sumAt] | (r as u8); sumEnd = 0; return }
     if r > 7 { image[sumAt] = image[sumAt] | 4 }
     image[sumAt+2] = image[sumAt+2] | (((r & 7)<<3) as u8)
     sumEnd = 0
@@ -391,7 +425,7 @@ func store(dest: Operand, t: usize) {
     if v.kind == Truth { truthValue(v); v.kind = Settled }
     if dest.kind == Held {
         if v.kind == Number { immediate(dest.base,narrowed(v.disp,t)); return }
-        if v.kind == Settled { if n == 8 { takeResult(dest.base) } else { move(dest.base,0,t) } return }
+        if v.kind == Settled { if n == 8 || (arm64 && armCanonical(t)) { takeResult(dest.base) } else { move(dest.base,0,t) } return }
         if v.kind == Held && v.ty != 0 {
             if direct(v) && fits(v.scale,t) { move(dest.base,v.base,U64) }
             else if n <= types[v.ty].size { move(dest.base,v.base,t) }
@@ -405,6 +439,20 @@ func store(dest: Operand, t: usize) {
     }
     if n != 1 && n != 2 && n != 4 && n != 8 { problem("invalid store") }
     let m = reach(dest,7)
+    if arm64 {
+        var from: usize = 0
+        if v.kind == Number {
+            from = ArmZero
+            v.disp = narrowed(v.disp,t)
+            if v.disp != 0 { from = armConstant(v.disp) }
+        } else if v.kind == Held && v.ty != 0 && (direct(v) || n <= types[v.ty].size) { from = v.base }
+        else if v.kind != Settled {
+            if usesRax(dest) { from = 1 }
+            fetch(from,v)
+        }
+        armStoreTo(m,from,n)
+        return
+    }
     if v.kind == Number && (n < 8 || signed32(v.disp)) {
         if n == 1 { memory(0xc6,0,false,m); byte(v.disp & 255) }
         else if n == 2 { byte(102); memory(0xc7,0,false,m); byte(v.disp & 255); byte((v.disp>>8) & 255) }
@@ -422,7 +470,7 @@ func store(dest: Operand, t: usize) {
     else { memory(0x89,reg,n == 8,m) }
 }
 func storeAt(off: usize, t: usize) {
-    if arm64 { target(off); storeValue(t); return }
+    if stacked { target(off); storeValue(t); return }
     store(inFrame(off),t)
 }
 
@@ -474,7 +522,7 @@ func stash() -> Saved {
     if s.planned != 0 {
         let p = pend
         pend.kind = Settled
-        fetch(s.planned,p)
+        if arm64 && p.kind == Settled { takeResult(s.planned) } else { fetch(s.planned,p) }
         s.calls = calls
         s.mask = scratchUsed
         scratchUsed = 0
@@ -485,7 +533,7 @@ func stash() -> Saved {
     s.before = frame
     s.peak = peak
     s.off = slot(7)
-    memory(0x89,0,true,inFrame(s.off))
+    storeWord(0,inFrame(s.off))
     s.end = pc
     s.calls = calls
     s.mask = scratchUsed
@@ -525,6 +573,13 @@ func parked(s: Saved, r: usize) {
     if stashPlan == 1 && s.id != 0 { stashReg[s.id] = r as u8 }
     let after = pc
     pc = s.middle
+    if arm64 {
+        arm(0xaa0003e0 | r)
+        while pc < s.end { arm(0xd503201f) }
+        pc = after
+        release(s)
+        return
+    }
     registers(0x8b,r,0,true)
     while s.end-pc > 3 { raw(b"\x0f\x1f\x40\x00") }
     while pc < s.end { byte(144) }
@@ -536,8 +591,8 @@ func finish(s: Saved) -> Operand {
     let used = scratchUsed
     scratchUsed = used | s.mask
     if calls == s.calls {
-        var r: usize = 12
-        while r > 8 {
+        var r = lastArgument()+1
+        while r > FirstArg {
             r = r-1
             if (((scratchFree & ~used)>>r) & 1) == 0 { continue }
             parked(s,r)
@@ -557,7 +612,7 @@ func deposit(s: Saved, t: usize) {
     settle()
     let at = finish(s)
     if at.kind == Held { store(inMemory(at.base,0),t); return }
-    memory(0x8b,7,true,at)
+    loadWord(7,at)
     store(inMemory(7,0),t)
 }
 
@@ -601,7 +656,7 @@ func combine(t: usize, op: str, at: usize, s: Saved, other: usize) -> usize {
     var ready = false
     if !s.kept {
         if untouched(s,r) {
-            if cc != 0 && r.kind == Number && !floating(t) && comparable(l,r.disp) {
+            if !arm64 && cc != 0 && r.kind == Number && !floating(t) && comparable(l,r.disp) {
                 rewind(s,s.start)
                 var sign = signed(t)
                 if types[l.ty].size < 8 { sign = sign && signed(l.ty) }
@@ -618,6 +673,8 @@ func combine(t: usize, op: str, at: usize, s: Saved, other: usize) -> usize {
         if !ready { fetch(0,l) }
         return fpBinary(t,op)
     }
+    if arm64 && cc != 0 { return armCompareValues(cc,l,r,ready) }
+    if arm64 { armCombine(t,op,at,l,r,ready,other); return t }
     if cc != 0 { return compareValues(t,cc,l,r,ready) }
     let small = types[t].size == 4
     if op == "<<" || op == ">>" || op == "/" || op == "%" {

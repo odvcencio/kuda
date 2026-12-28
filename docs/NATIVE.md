@@ -783,7 +783,8 @@ preview, run the suites against the compiler you want to test.
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
 The darwin suite builds programs for macOS and checks the files, but runs
-none of them.
+none of them on Linux. "Check a build on a Mac" in
+`kudac/standalone/README.md` runs its test programs on a Mac.
 The verdict suite runs `check` and `build` on about 250 small packages and programs
 and compares the code, the position and the reason. It takes about 5 seconds.
 The seal, tape, where, error, facts, realtime, codegen, vector and standard library suites need a Linux/amd64

@@ -4,6 +4,11 @@
 // on Linux. Supply the standalone compiler. Each program is compiled with an
 // empty PATH. The suite reads the file format, the signature and the table of
 // literals. It runs none of these programs: README.md has the cases for a Mac.
+//
+// The programs in programs() are built for the machine that the suite runs on
+// and run there. With a folder as the second argument the suite does only
+// this, starts no program but the compiler and what it built, and leaves its
+// files in that folder. This is the form to use on a Mac.
 import std.crypto
 
 const (
@@ -21,6 +26,9 @@ var output: [65536]u8
 var outputSize: usize
 var compiler: str
 var folder: str
+// Set when a folder was given.
+var alone: bool
+var large: [262144]u8
 
 func cat(a: str, b: str) -> str {
     let start = used
@@ -61,6 +69,10 @@ func load(file: str, mut into: []mut u8) -> usize uses /fs:ro {
 func compile(name: str, platform: str, option: str, src: str) -> i32 uses /proc:exec, /fs:rw {
     let out = path(name)
     fs.unlink(out)
+    if alone {
+        let direct: [6]str = ["build", cat("--platform=", platform), option, "-o", out, src]
+        return run(compiler, direct)
+    }
     let args: [9]str = ["-i", "PATH=", compiler, "build", cat("--platform=", platform), option, "-o", out, src]
     return run("/usr/bin/env", args)
 }
@@ -381,16 +393,764 @@ func compilerItself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr
     return true
 }
 
+// Apple reserves x18. No instruction of a program may name it as a target or
+// as a base. The numbers in a jump or an address are not register numbers.
+// Use it for a program without texts and checks, whose messages lie between
+// the functions.
+func reserved(name: str) -> bool uses /io/stderr:wo {
+    var end = Start + codeSize
+    if literals != 0 { end = little(pair(entry + 8) - Four, 4) }
+    var at = Start
+    while at + 4 <= end {
+        let word = little(at, 4)
+        at += 4
+        let jump = (word & 0x7c000000) == 0x14000000 || (word & 0xff000000) == 0x54000000 || (word & 0xfc000000) == 0xd4000000
+        if jump { continue }
+        let far = (word & 0x7e000000) == 0x34000000 || (word & 0x1f000000) == 0x10000000 || (word & 0x1f800000) == 0x12800000
+        if (word & 31) == 18 || (!far && ((word >> 5) & 31) == 18) { return !bad(name, "instruction that names x18", at - 4, 0) }
+    }
+    return true
+}
+
+// The compiler measures these functions itself. The limits are what the code
+// for macOS takes today. With a slot for each local, total took 260 bytes of
+// code, 128 bytes of stack and one check.
+func shapes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg shape
+        var table: [100]i64
+        @assert_fact(checks == 0, code_bytes <= 56, frame_bytes == 0)
+        func total(s: []i64) -> i64 {
+            var sum: i64 = 0
+            for i in 0..s.len { sum += s[i] }
+            return sum
+        }
+        @assert_fact(checks == 1, code_bytes <= 80)
+        func first(n: usize) -> i64 {
+            var sum: i64 = 0
+            for i in 0..n { sum += table[i] }
+            return sum
+        }
+        @assert_fact(checks == 1, code_bytes <= 72, frame_bytes <= 16)
+        func shares(n: i64, d: i64) -> i64 {
+            var sum: i64 = 0
+            for i in 0..5 { sum += n / (d + sum) }
+            return sum
+        }
+        func double(n: i64) -> i64 { return n * 2 }
+        @assert_fact(frame_bytes <= 32, code_bytes <= 72, calls == 1)
+        func pair(n: i64) -> i64 {
+            if n > 90 { return n }
+            let a = pair(double(n))
+            let b = pair(n + 50)
+            return a * n + b
+        }
+        @assert_fact(stack_bytes_max <= 128)
+        func bounded(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 { return total(table[..]) + a * b - c * d + e * f - g * h }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {}", total(table[..]), first(100), shares(7, 3), pair(1), bounded(1, 2, 3, 4, 5, 6, 7, 8))
+            return 0
+        }
+        """
+    if !build("shape", source) || !valid("shape", "") { return false }
+    println("PASS locals in registers, small frames, expanded calls and no proven check")
+    let bare = """
+        pkg bare
+        struct Block { n: [40]i64 }
+        var total: i64
+        var block: Block
+        func busy(n: i64) -> i64 {
+            var a = n + 1; var b = a * 3; var c = b ^ a; var d = c + b; var e = d - a; var f = e * 5; var g = f ^ b
+            var h = g + c; var i = h - d; var j = i * 7; var k = j ^ e; var l = k + f; var m = l - g; var o = m * 9
+            if n > 0 { total += busy(n - 1) & 15 }
+            for q in 0..3 {
+                a += b; b ^= c; c -= d; d += e; e ^= f; f -= g; g += h; h ^= i; i -= j; j += k; k ^= l; l -= m; m += o; o ^= a + (q as i64)
+            }
+            return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m ^ o
+        }
+        func copy(b: Block, x: f64) -> Block { var r = b; r.n[3] += (x * 1.5) as i64; return r }
+        func main() -> i32 {
+            block = copy(block, busy(3) as f64)
+            let old = atomic.add_i64(&mut total, block.n[3] / 1000003)
+            return ((old ^ total) & 63) as i32
+        }
+        """
+    if !build("bare", bare) || !valid("bare", "") || literals != 0 || !reserved("bare") { return false }
+    println("PASS no instruction names x18")
+    let off = path("shape.kd")
+    if compile("checked", "darwin/arm64", "--proof-opt=off", off) == 0 || !contains(text(), "@assert_fact(checks == 0) is false for shape.total: checks is 1") { return false }
+    println("PASS --proof-opt=off keeps the check for macOS")
+    let kept = "pkg kept\nvar t: [9]i64\nfunc main() -> i32 {\n    var n: i64 = 0\n    for i in 0..os.argc() + 9 { n += t[i] }\n    return n as i32\n}\n"
+    if !build("kept", kept) || !valid("kept", "") || !inside(": index out of range\n") { return false }
+    println("PASS a check that can fail stays in a program for macOS")
+    return true
+}
+
+// The counts come from a Linux/amd64 build. A function that was called often
+// is expanded, so the program for macOS changes.
+func profiled() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg tuned
+        func mix(a: i64, b: i64) -> i64 {
+            if a > b { return a * 3 - b }
+            let c = a ^ b
+            return c * 5 + (a & 7) - (b | 1) + (c >> 2)
+        }
+        func main() -> i32 {
+            var h: i64 = 1
+            for i in 0..3000 { h = mix(h & 1023, i as i64) }
+            return (h & 63) as i32
+        }
+        """
+    if !build("tuned", source) || !valid("tuned", "") { return false }
+    let before = codeSize
+    let src = path("tuned.kd")
+    let counts = path("counts.txt")
+    let empty: [0]str = []
+    if compile("counted", "linux/amd64", "--instrument=counts", src) != 0 || run(path("counted"), empty[..]) < 0 || !save(counts, output[0..outputSize]) { return false }
+    if compile("tuned", "darwin/arm64", cat("--pgo=", counts), src) != 0 || outputSize != 0 { return false }
+    size = load(path("tuned"), image)
+    if !valid("tuned", "") || codeSize == before { return !bad("tuned", "code size with a profile", codeSize, before + 1) }
+    println("PASS --pgo changes a program for macOS")
+    return true
+}
+
+// Programs whose output or status changes if a register, a frame, a proof or
+// an expansion is wrong. Each one runs on the machine of the suite: the same
+// text must come out on Linux and on a Mac.
+func host(name: str) -> str {
+    if alone { return cat(path(name), "") }
+    return path(cat(name, "-here"))
+}
+func runs(name: str, source: str, args: []str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = cat(path(name), ".kd")
+    let out = host(name)
+    if source != "" {
+        if !save(src, source.bytes()) { return false }
+        fs.unlink(out)
+        var rc: i32 = 0
+        if alone { let direct: [4]str = ["build", "-o", out, src]; rc = run(compiler, direct) }
+        else { let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]; rc = run("/usr/bin/env", args) }
+        if rc != 0 { eprintln("FAIL building {}\n{}", name, text()); return false }
+        if !alone && (!build(name, source) || !valid(name, "")) { return false }
+    }
+    let rc = run(out, args)
+    if rc == status && str.starts_with(text(), first) && str.ends_with(text(), last) { return true }
+    eprintln("FAIL {}: status {}, expected {}, output [{}], expected [{}] and [{}]", name, rc, status, text(), first, last)
+    return false
+}
+func gives(name: str, what: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let empty: [0]str = []
+    if !runs(name, source, empty[..], 0, want, want) || outputSize != want.len { return false }
+    used = mark
+    println("PASS {}", what)
+    return true
+}
+func fails(which: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let args: [1]str = [which]
+    return runs("faults", "", args[..], 70, cat("start ", cat(which, "\n")), cat("/faults.kd:", last))
+}
+// One if whose body is longer than the 1 MiB that a conditional jump of the
+// processor reaches: head, 31,000 assignments and tail.
+func long(head: str, tail: str) -> str {
+    var n: usize = 0
+    for c in head { large[n] = c; n += 1 }
+    for i in 0..31000 { for c in "a = b\n" { large[n] = c; n += 1 } }
+    for c in tail { large[n] = c; n += 1 }
+    return large[0..n].as_str()
+}
+func wide() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("wide.kd")
+    let out = host("wide")
+    let head = """
+        pkg wide
+        struct B { x: [15]i64 }
+        func main() -> i32 uses /io/stdout:wo {
+            var a: B
+            var b: B
+            var sum: i64 = 0
+            for i in 0..10 {
+                if i % 3 == 1 { sum += 100; continue }
+                if i == 8 { break }
+                for k in 0..15 { b.x[k] = (i * k) as i64 }
+                if i % 2 == 0 {
+        """
+    let tail = """
+                    sum += a.x[14]
+                } else { sum = sum * 2 + b.x[1] }
+                if i > 0 && sum > 0 { let r = &mut sum; *r += 1 }
+            }
+            let list: [3]i64 = [4, 5, 6]
+            println("{} {}", sum, a.x[13])
+            var n: usize = 0
+            while true { sum = list[n]; n += 1 }
+            return 0
+        }
+        """
+    if !save(src, long(head, tail).bytes()) { return false }
+    fs.unlink(out)
+    var rc: i32 = 0
+    if alone { let direct: [4]str = ["build", "-o", out, src]; rc = run(compiler, direct) }
+    else { let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]; rc = run("/usr/bin/env", args) }
+    if rc != 0 { eprintln("FAIL building wide\n{}", text()); return false }
+    let empty: [0]str = []
+    if !runs("wide", "", empty[..], 70, "915 78\n", "/wide.kd:31018: index out of range\n") { return false }
+    if !alone {
+        if compile("wide", "darwin/arm64", "--target=native", src) != 0 { return false }
+        size = load(path("wide"), image)
+        if !valid("wide", "") || codeSize < 1200000 { return false }
+    }
+    println("PASS jumps over more than 1 MiB of code")
+    return true
+}
+func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !gives("calls", "locals across calls, more locals than registers, recursion, and up to 12 parameters", """
+        pkg calls
+        // Locals across calls, more locals than registers, recursion, nine and more
+        // parameters, and callees that use every register themselves.
+        var depth: i64
+        func burn(n: i64) -> i64 {
+            var a = n + 1; var b = a * 3; var c = b ^ a; var d = c + b; var e = d - a
+            var f = e * 5; var g = f ^ b; var h = g + c; var i = h - d; var j = i * 7
+            var k = j ^ e; var l = k + f; var m = l - g; var o = m * 9; var p = o ^ h
+            if n > 0 { depth += burn(n - 1) & 15 }
+            for q in 0..3 {
+                a += b; b ^= c; c -= d; d += e; e ^= f; f -= g; g += h; h ^= i
+                i -= j; j += k; k ^= l; l -= m; m += o; o ^= p; p -= a + (q as i64)
+            }
+            return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m ^ o ^ p
+        }
+        func many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64, k: i64) -> i64 {
+            let first = burn(a & 1)
+            return first + a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + g * 13 + h * 17 + i * 19 + j * 23 + k * 29
+        }
+        func mixed(a: u8, x: f64, b: i16, s: str, c: bool, d: u32, p: []i64, e: i8, f: u16, g: i32, h: u64, i: i64) -> i64 {
+            var sum = (a as i64) + (b as i64) + (d as i64) + (e as i64) + (f as i64) + (g as i64) + (h as i64) + i
+            if c { sum += (x * 4.0) as i64 }
+            for v in p { sum = sum * 3 + v + burn(0) }
+            return sum + (s.len as i64)
+        }
+        func turn(a: i64, b: i64, c: i64, n: i64) -> i64 {
+            if n == 0 { return a * 100 + b * 10 + c }
+            return turn(b, c, a, n - 1)
+        }
+        func fib(n: i64) -> i64 { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
+        func weave(n: i64, m: i64) -> i64 { if n < 1 { return 7 } return (weave(n - 1, m) + m) * m }
+        func live(n: i64) -> i64 {
+            let a = n * 3; let b = n * 5; let c = n * 7; let d = n * 11; let e = n * 13; let f = n * 17
+            let g = n * 19; let h = n * 23; let i = n * 29; let j = n * 31; let k = n * 37; let l = n * 41
+            var sum: i64 = 0
+            for q in 0..4 { sum += burn(q as i64) + a - b + c - d + e - f + g - h + i - j + k - l }
+            return sum * 3 + a + b + c + d + e + f + g + h + i + j + k + l
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let part: [3]i64 = [5, -6, 7]
+            println("{}", many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+            println("{}", many(burn(1), burn(2), 3, burn(3), 5, burn(4), 7, 8, burn(5), 10, burn(6)))
+            println("{}", mixed(250, 2.75, -300, "seven b", true, 4000000000, part[..], -128, 65535, -70000, 1, 2))
+            println("{} {} {}", turn(1, 2, 3, 7), fib(20), live(12))
+            println("{} {}", weave(9, 3), weave(0, 5))
+            println("{}", depth)
+            return 0
+        }
+        """, "1120\n385283\n107999875422\n231 6765 12144\n226350 7\n76\n") { return false }
+    if !gives("places", "locals whose address is taken, aliases and the order of operands", """
+        pkg places
+        // Locals whose address is taken, aliases, and values that a call or a later
+        // operand changes.
+        struct Box { n: i64, small: u16 }
+        var shared: i64 = 7
+        func bump(p: &mut i64) -> i64 { *p = *p * 2 + 1; return *p }
+        func reset() -> i64 { shared = 100; return 1 }
+        func (b: &mut Box) grow(by: u16) -> i64 { b.small += by; b.n += b.small as i64; return b.n }
+        func swap(a: &mut i64, b: &mut i64) { let t = *a; *a = *b; *b = t }
+        func both(a: i64, b: i64) -> i64 { return a * 1000 + b }
+        func own(mut n: i64) -> i64 { n = n * 2; let p = &mut n; *p += 1; return n }
+        func down(mut n: i64) -> i64 { if n < 1 { return 0 } n = n - 1; return down(n) * 3 + n }
+        func pick(a: i64, b: i64) -> i64 { return a - b }
+        func main() -> i32 uses /io/stdout:wo {
+            var x: i64 = 3
+            var y: i64 = 4
+            let before = x
+            let r = both(x, bump(&mut x))
+            println("{} {} {}", r, before, x)
+            println("{}", x + bump(&mut x) * x)
+            swap(&mut x, &mut y)
+            println("{} {}", x, y)
+            println("{} {}", shared + reset() + shared, pick(shared, reset()))
+            var b = Box.{ n: 5, small: 65530 }
+            println("{} {} {}", b.grow(5), b.grow(5), b.small)
+            let keep = y
+            println("{} {}", own(y), keep == y)
+            let six: i64 = 6
+            println("{} {}", down(six), six)
+            var total: i64 = 0
+            for i in 0..5 { let p = &mut total; *p += i as i64; total *= 2 }
+            println("{}", total)
+            var list: [4]i64 = [1, 2, 3, 4]
+            let old = list
+            list[(bump(&mut list[0]) & 3) as usize] = list[0] + list[1]
+            println("{} {} {} {} {}", list[0], list[1], list[2], list[3], old[3] + old[0])
+            return 0
+        }
+        """, "3007 3 7\n232\n4 15\n108 99\n65540 65544 4\n31 true\n179 6\n52\n3 2 3 5 5\n") { return false }
+    if !gives("blocks", "struct parameters and results, and copies of 1 to 191 bytes", """
+        pkg blocks
+        // Struct parameters and results, copies of every length, zeroed blocks.
+        struct Pair { a: i64, b: i64 }
+        struct Odd { a: u8, b: u8, c: u8 }
+        struct Mixed { a: u8, p: Pair, c: u16, o: Odd, d: u32 }
+        struct Large { n: [37]i64, tail: u8 }
+        func swap(p: Pair) -> Pair { return Pair.{ a: p.b, b: p.a } }
+        func grow(m: Mixed, by: u8) -> Mixed {
+            var r = m
+            r.a += by; r.c += by as u16; r.o.b += by; r.d -= by as u32; r.p = swap(m.p)
+            return r
+        }
+        func fill(n: i64) -> Large {
+            var l: Large
+            for i in 0..37 { l.n[i] = n * (i as i64) }
+            l.tail = n as u8
+            return l
+        }
+        func sum(mut l: Large, k: i64) -> i64 {
+            var s: i64 = l.tail as i64
+            for x in l.n { s = s * 3 + x * k }
+            l.n[0] = 9
+            return s
+        }
+        struct B1 { x: [1]u8 }
+        struct B7 { x: [7]u8 }
+        struct B15 { x: [15]u8 }
+        struct B31 { x: [31]u8 }
+        struct B33 { x: [33]u8 }
+        struct B63 { x: [63]u8 }
+        struct B127 { x: [127]u8 }
+        struct B129 { x: [129]u8 }
+        struct B191 { x: [191]u8 }
+        func hash(s: []u8) -> u64 {
+            var h: u64 = 14695981039346656037
+            for c in s { h = (h ^ (c as u64)) * 1099511628211 }
+            return h
+        }
+        func fresh(n: u8) -> u64 {
+            var a: B15
+            var b: B33
+            var c: B191
+            let h = hash(a.x[..]) ^ hash(b.x[..]) * 3 ^ hash(c.x[..]) * 5
+            for i in 0..15 { a.x[i] = n }
+            for i in 0..33 { b.x[i] = n }
+            for i in 0..191 { c.x[i] = n }
+            return h + (a.x[14] & b.x[32] & c.x[190]) as u64
+        }
+        struct All { a: B1, b: B7, c: B15, d: B31, e: B33, f: B63, g: B127, h: B129, i: B191 }
+        func main() -> i32 uses /io/stdout:wo {
+            let m = grow(Mixed.{ a: 250, p: Pair.{ a: -1, b: 2 }, c: 65530, o: Odd.{ a: 1, b: 255, c: 3 }, d: 5 }, 10)
+            println("{} {} {} {} {} {} {} {}", m.a, m.p.a, m.p.b, m.c, m.o.a, m.o.b, m.o.c, m.d)
+            let l = fill(1234567)
+            println("{} {} {}", sum(l, 5), sum(fill(-3), -7), l.n[0])
+            println("{} {}", fresh(255), fresh(255))
+            var all: All
+            var from: All
+            for i in 0..191 {
+                let v = (i * 7 + 1) as u8
+                if i < 1 { from.a.x[i] = v }
+                if i < 7 { from.b.x[i] = v }
+                if i < 15 { from.c.x[i] = v }
+                if i < 31 { from.d.x[i] = v }
+                if i < 33 { from.e.x[i] = v }
+                if i < 63 { from.f.x[i] = v }
+                if i < 127 { from.g.x[i] = v }
+                if i < 129 { from.h.x[i] = v }
+                from.i.x[i] = v
+            }
+            all.b = from.b
+            all.d = from.d
+            all.f = from.f
+            all.h = from.h
+            println("{} {} {} {} {}", hash(all.a.x[..]), hash(all.b.x[..]), hash(all.c.x[..]), hash(all.d.x[..]), hash(all.e.x[..]))
+            println("{} {} {} {}", hash(all.f.x[..]), hash(all.g.x[..]), hash(all.h.x[..]), hash(all.i.x[..]))
+            all.a = from.a
+            all.c = from.c
+            all.e = from.e
+            all.g = from.g
+            all.i = from.i
+            println("{} {} {} {} {}", hash(all.a.x[..]), hash(all.b.x[..]), hash(all.c.x[..]), hash(all.d.x[..]), hash(all.e.x[..]))
+            println("{} {} {} {}", hash(all.f.x[..]), hash(all.g.x[..]), hash(all.h.x[..]), hash(all.i.x[..]))
+            var grid: [5][9]i32
+            for i in 0..5 { for j in 0..9 { grid[i][j] = (i * 10 + j) as i32 } }
+            grid[1] = grid[4]
+            let row = grid[3]
+            grid[3][8] = 0
+            println("{} {} {} {}", grid[1][8], row[8], grid[3][8], grid[2][0])
+            return 0
+        }
+        """, "4 2 -1 4 1 9 3 4294967291\n-1337606401092317693 5605354254092758905 0\n10307238322442842488 10307238322442842488\n12638153115695167455 2367780838376023141 3364361428003849607 4626511611794253597 14697393393154090847\n1867223772521951229 10852313605963676103 16986021135018059180 13869106414873313479\n12638152016183539244 2367780838376023141 11097788692831991533 4626511611794253597 11460986450732130828\n1867223772521951229 10696713188716073405 16986021135018059180 15343586982277084285\n48 38 0 20\n") { return false }
+    if !gives("frames", "frames of 5 KB, 70 KB and 5 MB", """
+        pkg frames
+        // Frames of 5 KB, 70 KB and 5 MB: offsets that no load, store or addition of
+        // the processor holds, with locals on both sides of the arrays.
+        struct Wide { a: u8, b: [5000]u8, c: u16, d: i64 }
+        func touch(p: &mut i64) { *p = *p * 3 + 1 }
+        func near(n: i64) -> i64 {
+            var x: i64 = n
+            var a: [5000]u8
+            var y: i64 = n + 1
+            var w: Wide
+            var z: u16 = 7
+            let p = &mut z
+            for i in 0..5000 { a[i] = (i as i64 * n) as u8; w.b[i] = a[i] ^ 3 }
+            w.c = 65535
+            w.d = n
+            let v = w
+            touch(&mut x)
+            touch(&mut y)
+            *p += v.c
+            return x * 1000 + y + (a[4999] as i64) + (v.b[4998] as i64) + v.d + (z as i64)
+        }
+        func middle(n: i64) -> i64 {
+            var x: i64 = n
+            var a: [70000]u16
+            var y: i64 = n + 1
+            for i in 0..70000 { a[i] = (i as i64 + n) as u16 }
+            touch(&mut x)
+            touch(&mut y)
+            return x * 1000 + y + (a[69999] as i64) + (a[n as usize] as i64) + near(n)
+        }
+        func far(n: i64) -> i64 {
+            var x: i64 = n
+            var a: [5000000]u8
+            var y: i64 = n + 1
+            a[4999999] = 9
+            a[(n * 1000) as usize] = 5
+            touch(&mut x)
+            touch(&mut y)
+            var sum: i64 = 0
+            for i in 4990000..5000000 { sum += a[i] as i64 }
+            return x * 1000 + y + sum + (a[(n * 1000) as usize] as i64) + middle(n)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {}", near(3), middle(5), far(77))
+            return 0
+        }
+        """, "10316 36847 701728\n") { return false }
+    if !gives("numbers", "integers of every width at their edges", """
+        pkg numbers
+        // Every width at its edges: wrapping, extension, shifts, division, constants.
+        var h: u64 = 7
+        func add(x: i64) { h = (h ^ (x as u64)) * 1099511628211 + (h >> 29) }
+        func bit(b: bool) { if b { add(1) } else { add(2) } }
+        func main() -> i32 uses /io/stdout:wo {
+            let u8s: [6]u8 = [0, 1, 127, 128, 200, 255]
+            let i8s: [6]i8 = [0, 1, 127, -128, -56, -1]
+            let u16s: [6]u16 = [0, 1, 32767, 32768, 40000, 65535]
+            let i16s: [6]i16 = [0, 1, 32767, -32768, -300, -1]
+            let u32s: [6]u32 = [0, 1, 2147483647, 2147483648, 4000000000, 4294967295]
+            let i32s: [6]i32 = [0, 1, 2147483647, -2147483648, -70000, -1]
+            let u64s: [6]u64 = [0, 1, 9223372036854775807, 9223372036854775808, 81985529216486895, 18446744073709551615]
+            let i64s: [6]i64 = [0, 1, 9223372036854775807, -9223372036854775808, -81985529216486895, -1]
+            for i in 0..6 { for j in 0..6 {
+                let a = u8s[i]; let b = u8s[j]
+                add((a + b) as i64); add((a - b) as i64); add((a * b) as i64); add((a & ~b) as i64); add((a ^ b) as i64)
+                add((a << (b & 7)) as i64); add((a >> (b & 7)) as i64); bit(a < b); bit(a - b > 100u8); if b != 0u8 { add((a / b) as i64); add((a % b) as i64) }
+            } }
+            println("u8 {}", h)
+            for i in 0..6 { for j in 0..6 {
+                let a = i8s[i]; let b = i8s[j]
+                add((a + b) as i64); add((a - b) as i64); add((a * b) as i64); add((a | b) as i64); add((-a) as i64); add((~a) as i64)
+                add((a << 3) as i64); add((a >> 2) as i64); bit(a < b); bit(a >= b); if b != 0i8 { add((a / b) as i64); add((a % b) as i64) }
+            } }
+            println("i8 {}", h)
+            for i in 0..6 { for j in 0..6 {
+                let a = u16s[i]; let b = u16s[j]; let c = i16s[i]; let d = i16s[j]
+                add((a + b) as i64); add((a - b) as i64); add((a * b) as i64); add((c + d) as i64); add((c - d) as i64); add((c * d) as i64)
+                add((a >> (b & 15)) as i64); add((c >> (b & 15)) as i64); add((c << (b & 15)) as i64); bit(a <= b); bit(c <= d)
+                if j != 0 { add((a / b) as i64); add((a % b) as i64); add((c / d) as i64); add((c % d) as i64) }
+            } }
+            println("16 {}", h)
+            for i in 0..6 { for j in 0..6 {
+                let a = u32s[i]; let b = u32s[j]; let c = i32s[i]; let d = i32s[j]
+                add((a + b) as i64); add((a - b) as i64); add((a * b) as i64); add((c + d) as i64); add((c - d) as i64); add((c * d) as i64)
+                add((a << (b & 31)) as i64); add((a >> (b & 31)) as i64); add((c << (b & 31)) as i64); add((c >> (b & 31)) as i64)
+                add(((a + b) as u8) as i64); add(((a - b) as i16) as i64); add(((a * b) as i32) as i64); add(((c + d) as u32) as i64); add((u8s[i] as i8) as i64)
+                add((c >> ((d & 3) + 33)) as i64); add((a >> ((b & 3) + 33)) as i64); add((a << 31) as i64); add((a * 9) as i64); add((a * 641) as i64); add((a * 64) as i64); add((c * 9) as i64); add((c * -7) as i64)
+                add((5 - a) as i64); add((3 & a) as i64); add((a - 4096) as i64); add((a + 4097) as i64); add((c - 16777217) as i64)
+                bit(a + b < a); bit(c + d < c); bit(a > 4294963200); bit(c > -4096); bit(c < -4097)
+                if j != 0 { add((a / b) as i64); add((a % b) as i64); add((c / d) as i64); add((c % d) as i64) }
+            } }
+            println("32 {}", h)
+            for i in 0..6 { for j in 0..6 {
+                let a = u64s[i]; let b = u64s[j]; let c = i64s[i]; let d = i64s[j]
+                add((a + b) as i64); add((a - b) as i64); add((a * b) as i64); add(c + d); add(c - d); add(c * d); add(a as i64 * d + c)
+                add((a << (b & 63)) as i64); add((a >> (b & 63)) as i64); add(c << (b & 63) as i64); add(c >> (b & 63) as i64)
+                add((a & 0xff00ff00ff00ff00) as i64); add((a | 0x7ffffffffffffffe) as i64); add((a ^ 0x8000000000000001) as i64); add((a & 0xfffffffffffff000) as i64)
+                add((a & 0x5555555555555555) as i64); add((a & 0x123456789abcdef) as i64); add((a + 0xfffffffffffff001) as i64); add((a - 0x123456) as i64)
+                add((match j { 0 => c, 1 => d + i as i64, _ => c * d, }) + c)
+                add(c * 3); add(c * 17); add(c * 1024); add(c * 1000003); add(c * -1); add(-c); add(0 - c); add(c - 4095); add(c + 16773120)
+                bit(a < b); bit(c < d); bit(a > 0xfffffffffffff000); bit(c == -4096); bit(c > 81985529216486894)
+                if j != 0 { add((a / b) as i64); add((a % b) as i64); add(c / d); add(c % d) }
+                add((a / 8) as i64); add((a % 8) as i64); add((a / 7) as i64); add((a % 7) as i64); add(c / 8); add(c % 8); add(c / -1); add(c / 7); add(c % -7)
+            } }
+            println("64 {}", h)
+            for i in 0..6 {
+                let c = i64s[i]
+                add((c as u8) as i64); add((c as i8) as i64); add((c as u16) as i64); add((c as i16) as i64); add((c as u32) as i64); add((c as i32) as i64)
+                add((i8s[i] as u32) as i64); add((i8s[i] as u16) as i64); add((i32s[i] as u64) as i64); add((u32s[i] as i32) as i64); add((i16s[i] as i8) as i64)
+                add(((u32s[i] + 1) as u64 + 1) as i64); add(((i32s[i] - 1) as i64) * 2); bit(u32s[i] + 1 == 0)
+            }
+            println("casts {}", h)
+            return 0
+        }
+        """, "u8 14694404881109440056\ni8 12283331503540639212\n16 14590834118385633512\n32 14211698289481838415\n64 7166949823761720217\ncasts 8765955265173290058\n") { return false }
+    if !gives("floats", "floats, NaN and conversions", """
+        pkg floats
+        // Floats in general registers: arithmetic, comparisons with NaN, conversions.
+        var z: f64 = 0.0
+        func mean(a: f64, b: f64, c: f32) -> f64 { return (a + b + (c as f64)) / 3.0 }
+        func sign(x: f64) -> i64 { if x < 0.0 { return -1 } if x > 0.0 { return 1 } if x == 0.0 { return 0 } return 9 }
+        func count(x: f64, y: f64) -> i64 {
+            var n: i64 = 0
+            if x < y { n += 1 }
+            if x <= y { n += 2 }
+            if x > y { n += 4 }
+            if x >= y { n += 8 }
+            if x == y { n += 16 }
+            if x != y { n += 32 }
+            if !(x < y) { n += 64 }
+            if x < y || y < x { n += 128 }
+            return n
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let nan = z / z
+            let inf = 1.0 / z
+            println("{} {} {} {}", count(1.0, 2.0), count(2.0, 2.0), count(nan, 1.0), count(inf, -inf))
+            println("{} {} {} {}", sign(nan), sign(-0.0), sign(-inf), sign(0.25))
+            println("{}", mean(1.5, -2.25, 8.0))
+            var sum: f64 = 0.0
+            var single: f32 = 1.0
+            for i in 1..200 { sum += 1.0 / ((i * i) as f64); single = single * 1.01 - 0.001; if i % 50 == 0 { sum = -sum } }
+            println("{} {}", sum, single)
+            println("{} {} {}", (sum * 1000.0) as i64, (single * 100.0) as i32, (-7 as f64) * 0.5)
+            var m: [3][3]f64
+            for i in 0..3 { for j in 0..3 { m[i][j] = (i as f64) - (j as f64) * 0.5 } }
+            var t: f64 = 0.0
+            for i in 0..3 { for j in 0..3 { for k in 0..3 { t += m[i][k] * m[k][j] - t * 0.125 } } }
+            println("{}", t)
+            return 0
+        }
+        """, "163 90 96 236\n9 0 -1 1\n2.416667\n-1.616955 6.619209\n-1616 661 -3.500000\n1.389427\n") { return false }
+    if !gives("loops", "package variables and constants in loops, changing limits, and text", """
+        pkg loops
+        // Package variables and constants that a loop holds in registers, limits
+        // that change, break, continue, counted conditions, text.
+        const Prime: u64 = 1099511628211
+        var table: [64]u64
+        var limit: usize = 10
+        var seen: u32
+        struct Row { key: u16, name: str, value: i64 }
+        var rows: [5]Row
+        func note(n: usize) -> bool { seen = seen * 31 + (n as u32); return n % 3 != 0 }
+        func shrink() { limit -= 1 }
+        func index(name: str) -> usize {
+            for i in 0..5 { if rows[i].name == name { return i } }
+            return 99
+        }
+        func mix() -> u64 {
+            var h: u64 = 14695981039346656037
+            for round in 0..3 {
+                for i in 0..table.len { h = (h ^ table[i]) * Prime; table[i] = h & 0xffff0000ffff; if h % 5 == 0 { note(i) } }
+                h ^= 0x9e3779b97f4a7c15
+            }
+            return h
+        }
+        func scan(a: u64, b: u64, c: u64) -> u64 {
+            var h: u64 = a
+            for i in 0..table.len {
+                let j = i as u64
+                h = (table[((j * 7 + a * 3) & 63) as usize] ^ ((b + j * 5) * (c - h * 9)) + (table[((j + h) & 63) as usize] * 0x123456789abcdef)) * ((h >> 7) ^ (table[i] + Prime))
+                table[(h & 63) as usize] = h ^ 0x9e3779b97f4a7c15
+            }
+            return h
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            for i in 0..64 { table[i] = i as u64 }
+            println("{} {} {}", mix(), seen, scan(3, 5, 7))
+            var n: usize = 0
+            var steps: usize = 0
+            while n < limit { n += 1; steps += 1; if n % 4 == 0 { shrink(); continue } if steps > 50 { break } }
+            println("{} {} {}", n, steps, limit)
+            var evens: usize = 0
+            var last: i64 = -1
+            for i in 0..100 { if i % 2 == 0 && note(i) { evens += 1 } else if i > 90 || !note(i) { last = i as i64 } }
+            println("{} {} {}", evens, last, seen)
+            rows[0] = Row.{ key: 1, name: "", value: 10 }
+            rows[1] = Row.{ key: 2, name: "one", value: 11 }
+            rows[2] = Row.{ key: 3, name: "eleven bytes", value: 12 }
+            rows[3] = Row.{ key: 4, name: "eleven bytEs", value: 13 }
+            rows[4] = Row.{ key: 65535, name: "a text of more than sixteen bytes", value: 14 }
+            println("{} {} {} {} {} {}", index("one"), index("eleven bytEs"), index(""), index("a text of more than sixteen bytes"), index("onf"), index("a text of more than sixteen bytez"))
+            println("{} {} {}", index("pne"), index("Eleven bytes"), index("a text oF more than sixteen bytes"))
+            var total: i64 = 0
+            for i, r in rows { if r.key > 2 { total += r.value * (i as i64) + (r.name.len as i64) } }
+            println("{}", total)
+            var down: i64 = 5
+            while down > -5 { down -= 2; total ^= down << 3 }
+            println("{} {}", down, total)
+            var bytes: [300]u8
+            for i in 0..300 { bytes[i] = (i * i) as u8 }
+            var counts: [256]u16
+            for b in bytes { counts[b as usize] += 1 }
+            var most: u16 = 0
+            for c in counts { if c > most { most = c } }
+            println("{} {}", most, counts[0])
+            return 0
+        }
+        """, "3813256868036538736 1638615388 3780305338000731124\n8 8 8\n33 99 538713717\n1 3 0 4 99 99\n99 99 99\n176\n-5 -152\n19 19\n") { return false }
+    if !gives("flow", "arenas, defer, errdefer, typed errors and atomics", """
+        pkg flow
+        // Arenas, defer and errdefer, typed errors with ? and match, atomics.
+        enum Parse {
+            Empty
+            Digit { at: u32 }
+            Large
+        }
+        var trail: i64
+        var gate: i64
+        func step(n: i64) { trail = (trail * 10 + n) % 1000000007 }
+        func digit(s: str, i: usize) -> i64 ! Parse {
+            if i >= s.len { fail Parse.Empty }
+            if s[i] < 48u8 || s[i] > 57u8 { fail Parse.Digit.{ at: i as u32 } }
+            return (s[i] - 48u8) as i64
+        }
+        func number(s: str) -> i64 ! Parse {
+            var n: i64 = 0
+            var i: usize = 0
+            defer { step(n & 7) }
+            errdefer { step(9) }
+            if s.len == 0 { fail Parse.Empty }
+            while i < s.len {
+                n = n * 10 + digit(s, i)?
+                if n > 9999 { fail Parse.Large }
+                i += 1
+            }
+            return n
+        }
+        func show(s: str) -> i64 {
+            let k = trail & 1
+            return match number(s) {
+                Result.Ok(v) => v * 2 + k,
+                Parse.Empty => -1,
+                Parse.Digit { at } => -100 - (at as i64),
+                Parse.Large => -2,
+            }
+        }
+        func scratch(n: usize) -> i64 {
+            var sum: i64 = 0
+            arena a(65536) {
+                let list = a.alloc_zeroed(n)
+                for i in 0..n { list[i] = (i * i) as u8 }
+                var at: usize = 0
+                for i in 0..n { sum = sum * 3 + (list[at] as i64); at = (at + 7) % n }
+                if n == 13 { return sum }
+                let more = a.alloc_zeroed(n + 1)
+                for b in more { sum += (b as i64) + 1 }
+            }
+            return -sum
+        }
+        func early(n: i64) -> i64 {
+            var x = n
+            defer { step(x) }
+            for i in 0..5 {
+                defer { x += 1 }
+                if x == 4 { return x * 100 }
+                if x > 6 { break }
+            }
+            return x
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {}", show("1234"), show(""), show("12x"), show("99999"), show("0"), trail)
+            println("{} {} {}", scratch(10), scratch(13), scratch(40))
+            println("{} {} {} {}", early(1), early(5), early(-9), trail)
+            var turns: i64 = 0
+            for i in 0..10 {
+                let old = atomic.add_i64(&mut gate, i as i64)
+                if atomic.cas_i64(&mut gate, 15, 100) { turns += 1000 }
+                turns += atomic.load_i64(&gate) * 2 - old
+                if i == 7 { turns += atomic.xchg_i64(&mut gate, -5) }
+            }
+            println("{} {}", turns, gate)
+            return 0
+        }
+        """, "2468 -1 -102 -2 1 29094970\n-375752 10238472 -2087518932918698757\n400 8 -4 94970373\n1597 12\n") { return false }
+    let one: [1]str = ["last"]
+    if !runs("faults", """
+        pkg faults
+        // One failing check for each argument. The message names the line.
+        var data: [8]i64
+        func at(s: []i64, i: usize) -> i64 { return s[i] }
+        func index(n: usize) -> i64 {
+            var sum: i64 = 0
+            for i in 0..n {
+                sum += data[i]
+                data[i] = sum
+            }
+            return sum
+        }
+        func divide(n: i64) -> i64 {
+            var sum: i64 = 0
+            var i = n
+            while i > -5 {
+                sum += 1000 / i
+                i -= 1
+            }
+            return sum
+        }
+        func rest(n: u32) -> u32 {
+            var sum: u32 = 0
+            for i in 0..9 { sum += 100 % (n - (i as u32)) }
+            return sum
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let which = os.argv(1)
+            for i in 0..8 { data[i] = i as i64 }
+            println("start {}", which)
+            if which == "index" { println("{}", index(9)) }
+            if which == "last" { println("{}", index(8)) }
+            if which == "divide" { println("{}", divide(3)) }
+            if which == "rest" { println("{}", rest(4)) }
+            if which == "slice" { let n = data.len + 1; println("{}", data[2..n].len) }
+            if which == "expanded" { for i in 0..5 { println("{}", at(data[0..4], i)) } }
+            if which == "assert" { var i: i64 = 1; while i > 0 { i *= 3; assert(i < 1000) } }
+            if which == "status" { return 3 }
+            println("end")
+            return 0
+        }
+        """, one[..], 0, "start last\n28\nend\n", "start last\n28\nend\n") { return false }
+    if !fails("index", "8: index out of range\n") || !fails("divide", "17: division by zero\n") || !fails("rest", "24: division by zero\n") ||
+       !fails("slice", "35: slice bounds out of range\n") || !fails("expanded", "4: index out of range\n") || !fails("assert", "37: assertion failed: i < 1000\n") { return false }
+    let three: [1]str = ["status"]
+    if !runs("faults", "", three[..], 3, "start status\n", "start status\n") { return false }
+    println("PASS failing checks in loops name their line and exit with status 70")
+    return wide()
+}
+
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return small() && larger() && repeatable() && refusals() && targets() && compilerItself()
+    return small() && larger() && repeatable() && refusals() && targets() && shapes() && profiled() && programs() && compilerItself()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if os.argc() != 2 {
-        eprintln("usage: test_kudac_darwin path-to-compiler")
+    if os.argc() != 2 && os.argc() != 3 {
+        eprintln("usage: test_kudac_darwin path-to-compiler [folder-for-the-programs]")
         return 2
     }
     compiler = os.argv(1)
+    if os.argc() == 3 {
+        folder = os.argv(2)
+        alone = true
+        if programs() { return 0 }
+        return 1
+    }
     let mk: [3]str = ["-d", "-t", "kudac-darwin.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
