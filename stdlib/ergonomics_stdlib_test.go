@@ -303,6 +303,22 @@ func VerifyText(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
     if FmtU64(12345u64, tiny) != 0 { return 184u32 }
     if FmtI64(-12345, tiny) != 0 { return 185u32 }
     if FmtHexU64(0x10000u64, tiny) != 0 { return 186u32 }
+    let hdr = ScanU64(b"00017\r\nPING", 17u64)
+    if !hdr.ok || hdr.val != 17u64 || hdr.consumed != 5 { return 190u32 }
+    let tooBig = ScanU64(b"18\r\n", 17u64)
+    if tooBig.ok || tooBig.val != 0u64 || tooBig.consumed != 1 { return 191u32 }
+    if ScanU64(b"", 1u64).ok || ScanU64(b"+1", 1u64).ok || ScanU64(b"-1", 1u64).ok { return 192u32 }
+    if ScanU64(b"1", 0u64).ok || !ScanU64(b"00,", 0u64).ok { return 193u32 }
+    let over = ScanU64(b"18446744073709551616!", 18446744073709551615u64)
+    if over.ok || over.consumed != 19 || over.val != 0u64 { return 194u32 }
+    if ParseU64(b"123,").ok || ParseI64(b"-23,").consumed != 3 { return 195u32 }
+    for i in 0..16385 {
+        let n = FmtU64(i as u64, buf)
+        buf[n] = 13u8
+        let field = ScanU64(ro[0..n+1], i as u64)
+        if !field.ok || field.consumed != n || field.val != (i as u64) { return 196u32 }
+        if i > 0 && ScanU64(ro[0..n+1], (i-1) as u64).ok { return 197u32 }
+    }
     return 1001u32
 }
 `

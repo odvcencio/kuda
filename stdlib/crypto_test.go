@@ -264,3 +264,35 @@ console.log("CRYPTO_WASM_OK=" + got.toString());
 	}
 	t.Logf("WASM32 crypto OK: size=%d B imports=0 parity=EXACT (%s == %s)", len(wasmBytes), c23Dec, wasmDec)
 }
+
+// The oracle is independent of the table and chunking used in Kuda.
+func TestStreamingCRC32C(t *testing.T) {
+	src := checkStdlibSourceClean(t, "crypto")
+	const size = 4097
+	input := make([]byte, size)
+	for i := range input {
+		input[i] = byte((i * 197) ^ (i >> 3))
+	}
+	table := crc32.MakeTable(crc32.Castagnoli)
+	var driver strings.Builder
+	driver.WriteString(`
+func CheckCrc(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
+    if Crc32cBytes(b"123456789") != 0xe3069283u32 { return 1 }
+    if Crc32cUpdate(0x89abcdefu32, b"") != 0x89abcdefu32 { return 2 }
+    for i in 0..buf.len { buf[i] = ((i*197) ^ (i>>3)) as u8 }
+`)
+	for i, n := range []int{0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 76, 80, 255, 256, 257, 4095, 4096, size} {
+		want := crc32.Checksum(input[:n], table)
+		fmt.Fprintf(&driver, "    if Crc32cBytes(ro[0..%d]) != 0x%08xu32 { return %d }\n", n, want, 10+i)
+	}
+	fmt.Fprintf(&driver, `
+    for i in 0..82 {
+        let first = Crc32cBytes(ro[1..i+1])
+        if Crc32cUpdate(first, ro[i+1..82]) != 0x%08xu32 { return 40 }
+    }
+    if Crc32cUpdate(0x89abcdefu32, ro) != 0x%08xu32 { return 41 }
+    return 0
+}
+`, crc32.Checksum(input[1:82], table), crc32.Update(0x89abcdef, table, input))
+	runDualC23AndWasm32Buf(t, "std_crypto", "crypto", string(src)+driver.String(), "CheckCrc", size, 0, true)
+}

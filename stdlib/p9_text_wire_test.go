@@ -55,6 +55,35 @@ func CheckWire(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
 	runDualC23AndWasm32Buf(t, "std_wire", "wire", string(src)+driver, "CheckWire", 128, 0, true)
 }
 
+func TestWireFloatBits(t *testing.T) {
+	src := checkStdlibSourceClean(t, "wire")
+	const driver = `
+func CheckFloatBits(mut buf: []mut u8, ro: []u8, mut tiny: []mut u8) -> u32 {
+    // Signed zero, smallest subnormal, finite maximum, infinity and a quiet NaN payload.
+    let words: [5]u32 = [0x80000000u32, 1u32, 0x7f7fffffu32, 0x7f800000u32, 0x7fc01234u32]
+    let longs: [5]u64 = [0x8000000000000000u64, 1u64, 0x7fefffffffffffffu64, 0x7ff0000000000000u64, 0x7ff8000012345678u64]
+    var w = NewByteWriter(buf[1..])
+    for i in 0..5 {
+        let a = math.f32_from_bits(words[i])
+        let b = math.f64_from_bits(longs[i])
+        if !WriteF32LE(&mut w,a) || !WriteF32BE(&mut w,a) { return 1 }
+        if !WriteF64LE(&mut w,b) || !WriteF64BE(&mut w,b) { return 2 }
+    }
+    if w.pos != 120 || ro[4] != 128 || ro[5] != 128 || ro[16] != 128 || ro[17] != 128 { return 3 }
+    var r = NewByteReader(ro[1..121])
+    for i in 0..5 {
+        if math.f32_bits(ReadF32LE(&mut r)) != words[i] || math.f32_bits(ReadF32BE(&mut r)) != words[i] { return 4 }
+        if math.f64_bits(ReadF64LE(&mut r)) != longs[i] || math.f64_bits(ReadF64BE(&mut r)) != longs[i] { return 5 }
+    }
+    tiny[0] = 77
+    var short = NewByteWriter(tiny[0..1])
+    if WriteF32LE(&mut short,1.0) || short.pos != 0 || tiny[0] != 77 { return 6 }
+    return 0
+}
+`
+	runDualC23AndWasm32Buf(t, "std_wire", "wire", string(src)+driver, "CheckFloatBits", 128, 0, true)
+}
+
 func TestP9TextWireText(t *testing.T) {
 	src := checkStdlibSourceClean(t, "text")
 	const driver = `

@@ -2,6 +2,17 @@
 
 Use `import std.math` for core scalar math and `import x.slides` for presentation timing. Kuda embeds both libraries in the compiler, so you can use them offline without adding dependencies to `kuda.toml`.
 
+Outside a project, `kuda build file.kd` and `kuda run file.kd` link the
+`std.*` and `x.*` functions the file uses. A standalone build ignores sibling
+files. To include local packages and their dependencies, build a directory
+or a file inside a project with a `kuda.toml` manifest.
+
+Project builds normally skip `*_test.kd`. Give `kuda check`, `kuda build` or
+`kuda run` an explicit test filename to include that file and the ordinary
+package sources. Other test files stay out. For an explicit test program
+with `func main()`, `kuda build --target=wasm32` exposes `main` and includes
+only its reachable code after checking the package permissions.
+
 ---
 
 ## 1. Project Layout & `kuda.toml` Manifest (`pkg/manifest.go`)
@@ -107,6 +118,60 @@ func main() -> i32 {
 The same method syntax works on `Ring`, `Deque`, `Slab`, `Heap`, `Vec` and
 `SmallVec`. Arena-backed vectors take the arena explicitly, for example
 `v.Push(&mut arena, value)`. The existing function APIs remain available.
+
+### Read a decimal length and select the highest scores
+
+`text.ScanU64(bytes, limit)` reads an unsigned ASCII decimal prefix. The
+limit is inclusive. A successful scan leaves the delimiter at `consumed`.
+Check that delimiter before accepting a frame. When a frame is split after
+a digit, wait for more data. If there are no digits or the value exceeds
+the limit, `ok` is false, `val` is zero and `consumed` gives the first
+rejected offset. Use `ParseU64` or `ParseI64` when the whole field must be
+a number.
+
+`sort.PartialSortBy(&order, items, count)` puts the first `count` items
+in comparator order, leaving the suffix unordered. It uses an in-place
+heap and constant extra space. Zero is a no-op. A count larger than the
+slice returns false without changing it. If equal keys need a predictable
+order, include a tie-breaker in the comparator.
+
+```kuda
+pkg example
+
+import (
+    std.sort
+    std.text
+)
+
+func main() -> i32 {
+    let field = text.ScanU64(b"0003\r\n", 6)
+    if !field.ok || field.consumed != 4 { return 1 }
+    let order = sort.OrderU32.{ descending: true }
+    var scores: [6]u32 = [11, 6, 7, 42, 37, 8]
+    if !sort.PartialSortBy(&order, scores[0..6], field.val as usize) { return 2 }
+    if scores[0] != 42 || scores[1] != 37 || scores[2] != 11 { return 3 }
+    return 0
+}
+```
+
+### Check a frame as it arrives
+
+Use `std.crypto.Crc32cBytes` for CRC-32C (Castagnoli). For a stream, start at
+zero and pass the previous result to `Crc32cUpdate` for each chunk.
+Empty chunks keep the checksum unchanged. Use `std.wire.Crc32Ieee` for formats
+that specify the IEEE polynomial.
+
+```kuda
+pkg example
+
+import std.crypto
+
+func main() -> i32 {
+    let crc = crypto.Crc32cBytes(b"1234")
+    if crypto.Crc32cUpdate(crc, b"56789") != 0xe3069283u32 { return 1 }
+    return 0
+}
+```
 
 ### Replaying simulations on Go hosts
 
