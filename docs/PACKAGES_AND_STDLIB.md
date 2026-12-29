@@ -308,13 +308,18 @@ func SampleFromWire(data: []u8) -> Sample ! wire.WireErr
 ```
 
 Writers return a slice of `out` or fail with `Short` if it is too small.
+Handle each codec result, propagate it with `?`, or explicitly bind it
+with `let _ =`. A bare call reports `KD3203`.
 Readers consume exactly one value. Keep the input alive for borrowed
 `str` and `[]u8` fields, which require UTF-8 in all three formats.
-Escaped strings use 64 KiB of static scratch per type and text codec.
-The next call to that decoder can overwrite them. For concurrent calls,
-larger strings or retained values, use `SampleFromJsonInto(data, scratch)`
+Escaped strings and joined XML text use 64 KiB of static scratch per
+record type and text codec. The next call to that decoder can overwrite
+them. Parallel calls that share this scratch report `KD3007`. For concurrent
+calls, larger strings or retained values, use `SampleFromJsonInto(data, scratch)`
 or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
-`mut scratch: []mut u8`. Keep it separate from the input and alive with the result.
+`mut scratch: []mut u8`. Give each branch its own scratch. The checker
+reports `KD3002` if the input overlaps scratch or a returned view relies
+on local storage.
 
 - JSON rejects unknown, duplicate and missing required keys. `@json("name")`
   renames a key. `@json(omitempty)` omits false, zero, empty text and absent
@@ -323,9 +328,13 @@ or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
   order. `@xml("name")` renames either. Arrays contain `item` children.
   An optional element contains one `item` when present and is self-closing
   when absent. Absent optional attributes are omitted. Unknown names fail.
+  Scalar elements join ordinary text and CDATA, ignore comments and reject
+  nested elements. Only ordinary text expands character references.
 - `@json(skip)` and `@xml(skip)` exclude a field from that codec. Skipped
-  and omitted fields decode to zero values. Nested records need the same
-  derive. Plain enums use their declared numeric tags.
+  and omitted fields need a valid zero value (`KD2018`). For example, an
+  optional enum can be absent even when the enum has no zero variant.
+  Nested records need the same derive. Plain enums require distinct tags
+  that fit the declared representation.
 - Wire packs fields in order without padding. Numbers default to little
   endian and honor `le` and `be` suffixes. Enums use their declared width
   (default `u32`). Booleans and optional presence flags use one byte, 0 or 1.

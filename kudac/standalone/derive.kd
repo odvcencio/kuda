@@ -16,6 +16,12 @@ var deriveImports: [256]bool
 
 var deriveLoaded: [256]bool
 
+// A caller's package checker cannot see the generated declarations of
+// another package. Native call resolution can identify the exact unit.
+var codecUnit: [512]bool
+
+var codecCallEnd: usize
+
 // Load dependencies while resolve is still visiting new units. Only the
 // synthetic unit gets the bindings, so the user's imports are unchanged.
 func loadDeriveCodecs(u: usize) {
@@ -301,6 +307,7 @@ func deriveRecord(d: usize) {
     }
     let t = decls[d].ty
     layout(d, t)
+    checkCodecLayout(t, pos, 0)
     let mask = derives[d]
     for i in 0..types[t].fields {
         let m = types[t].first + i
@@ -312,6 +319,9 @@ func deriveRecord(d: usize) {
         }
         if f.skipXml {
             codecs &= ~DeriveXml
+        }
+        if (codecs != mask || f.omit) && !codecLayouts[members[m].ty].zero {
+            errorAt(at, "KD2018 omitted field has no zero value")
         }
         if codecs != 0 {
             checkCodecField(at, members[m].ty, codecs, f.attr)
@@ -365,6 +375,7 @@ func deriveRecords() {
         let begin = count
         lex(join(packagePath[ns], ".derive", ".kd"), start, filled)
         let u = unitCount
+        codecUnit[u] = true
         first[u] = begin
         last[u] = count - 1
         module[u] = ns
@@ -394,12 +405,19 @@ func deriveRecords() {
     }
 }
 
+func codecBase(t: usize) -> usize {
+    if types[t].kind == Enum {
+        return types[t].elem
+    }
+    return t
+}
+
 func wireSuffix(t: usize, big: bool) -> str {
     if view(t) {
         return "Bytes"
     }
     var prefix = "U"
-    if signed(t) {
+    if signed(codecBase(t)) {
         prefix = "I"
     } else if floating(t) {
         prefix = "F"
@@ -416,53 +434,67 @@ func wireSuffix(t: usize, big: bool) -> str {
 
 // Compare with the original full-width integer before any narrowing.
 // A plain enum need not start at zero or use consecutive discriminants.
-func deriveEnum(t: usize, expr: str, failure: str) {
+func deriveEnum(t: usize, expr: str, failure: str) -> bool {
     let d = types[t].decl
     let start = decls[d].body
     var i = start + 1
-    var ordinal: usize
-    let bits = types[t].size * 8
-    derivePut("guard ")
+    let rep = codecBase(t)
+    if rep < Byte || rep > I64 || i == partner(start) {
+        unsupportedField(start)
+    }
+    kudac.CodecEnumReset((types[t].size * 8) as u32, signed(rep))
+    if expr != "" {
+        derivePut("guard ")
+    }
     while i < partner(start) {
         let at = i
-        if tokens[at].kind != 1 || bits == 0 || bits > 64 {
+        if tokens[at].kind != 1 {
             unsupportedField(at)
         }
         i += 1
+        var literal = ""
+        var negative = false
         let paren = spelling(i) == "("
         if paren || spelling(i) == "=" {
-            if tokens[i + 1].kind != 2 || (paren && spelling(i + 2) != ")") {
+            i += 1
+            negative = spelling(i) == "-"
+            if negative {
+                i += 1
+            }
+            if tokens[i].kind != 2 || (paren && spelling(i + 1) != ")") {
                 unsupportedField(at)
             }
-            ordinal = number(spelling(i + 1))
-            i += 2
+            literal = spelling(i)
+            i += 1
             if paren {
                 i += 1
             }
         }
-        if bits < 64 && ordinal >= (1u64 << bits) {
-            errorAt(at, "KD2605 enum discriminant exceeds the representation")
+        if !kudac.CodecEnumNext(literal, negative) {
+            errorAt(at, "KD2605 invalid or duplicate enum discriminant")
         }
-        if at > start + 1 {
-            derivePut(" || ")
-        }
-        deriveParts(expr, " == ", numberText(ordinal))
-        if ordinal > 9223372036854775807 {
-            derivePut("u64")
+        if expr != "" {
+            if at > start + 1 {
+                derivePut(" || ")
+            }
+            let ordinal = kudac.CodecEnumValue() as usize
+            if signed(rep) && (ordinal as i64) < 0 {
+                deriveParts(expr, " == -", numberText(0 - ordinal))
+            } else {
+                deriveParts(expr, " == ", numberText(ordinal))
+                if ordinal > 9223372036854775807 {
+                    derivePut("u64")
+                }
+            }
         }
         if spelling(i) == "," {
             i += 1
         }
-        if ordinal < 18446744073709551615u64 {
-            ordinal += 1
-        } else if i < partner(start) && spelling(i + 1) != "=" && spelling(i + 1) != "(" {
-            errorAt(at, "KD2605 enum discriminant overflow")
-        }
     }
-    if i == start + 1 {
-        unsupportedField(start)
+    if expr != "" {
+        deriveParts(" else { fail ", failure, " }\n")
     }
-    deriveParts(" else { fail ", failure, " }\n")
+    return kudac.CodecEnumHasZero()
 }
 
 func scalarName(t: usize) -> str {
@@ -475,7 +507,7 @@ func scalarName(t: usize) -> str {
     if floating(t) {
         return "F64"
     }
-    if signed(t) {
+    if signed(codecBase(t)) {
         return "I64"
     }
     return "U64"
@@ -503,7 +535,11 @@ func nonempty(t: usize, expr: str) -> str {
 func writeScalar(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: bool) {
     var value = expr
     if types[t].kind == Enum {
+        let base = codecBase(t)
         value = join(expr, " as u64", "")
+        if signed(base) {
+            value = join(expr, " as ", join(typeName(base), " as i64", ""))
+        }
         let failure = match codec {
             DeriveJson => "json.JsonWriteErr.Unbalanced",
             DeriveXml => "xml.XmlErr.Syntax",
@@ -520,7 +556,7 @@ func writeScalar(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: boo
         } else if t == Bool {
             value = join(expr, " as u8", "")
         } else if types[t].kind == Enum {
-            value = join(expr, " as u", numberText(types[t].size * 8))
+            value = join(expr, " as ", typeName(codecBase(t)))
         }
         deriveParts("guard wire.Write", wireSuffix(t, big), "(w, ")
         deriveParts(value, ") else { fail wire.WireErr.Short }", "\n")
@@ -606,6 +642,15 @@ func writeCodecValue(t: usize, codec: u32, expr: str, tag: str, attr: bool, big:
 }
 
 func deriveWriter(t: usize, codec: u32) {
+    let methodName = match codec {
+        DeriveJson => "ToJson",
+        DeriveXml => "ToXml",
+        _ => "ToWire",
+    }
+    let prior = method(t, methodName)
+    if prior != 0 {
+        errorAt(decls[prior].name, "KD2001 method conflicts with derived codec")
+    }
     let name = typeName(t)
     deriveParts("func (self: &", name, ") To")
     if codec == DeriveJson {
@@ -692,7 +737,7 @@ func readScalar(t: usize, codec: u32, dest: str, raw: str, big: bool) {
         deriveParts("json.Decode(", raw, ", scratch, used)?\n")
     } else if t == Bool {
         deriveParts("json.ReadBool(", raw, ", 0)?.val\n")
-    } else if signed(t) {
+    } else if signed(codecBase(t)) {
         deriveParts("json.ParseI64(", raw, ")?\n")
     } else if floating(t) {
         deriveParts("json.ReadF64(", raw, ")?\n")
@@ -843,30 +888,59 @@ func readNamedFields(t: usize, codec: u32) {
     }
 }
 
-// A result containing decoded strings outlives the reader's stack frame.
-// Reserve default storage only for records that can contain text. Into
-// always uses the caller's storage, including for nested records.
-var textChecked: [16384]bool
+// Walk resolved types, including aliases under arrays and optionals. Even
+// skipped fields must have a finite layout, and the reader leaves them zero.
+struct CodecLayout {
+    checking: bool,
+    checked: bool,
+    zero: bool,
+    text: u32,
+}
 
-var containsText: [16384]bool
+var codecLayouts: [16384]CodecLayout
 
-func codecText(t: usize) -> bool {
-    if types[t].kind == Optional || types[t].kind == Array {
-        return codecText(types[t].elem)
+func checkCodecLayout(t: usize, at: usize, depth: usize) {
+    if codecLayouts[t].checked {
+        return
     }
-    if types[t].kind != Record {
-        return view(t)
+    if codecLayouts[t].checking || depth >= 128 {
+        errorAt(at, "KD2504 recursive or excessively deep derived layout")
     }
-    if !textChecked[t] {
-        textChecked[t] = true
+    codecLayouts[t].checking = true
+    let k = types[t].kind
+    var shape = CodecLayout.{ checked: true, zero: t >= Bool && t <= F64 }
+    if view(t) {
+        shape.zero = true
+        shape.text = DeriveJson | DeriveXml
+    } else if k == Enum {
+        shape.zero = deriveEnum(t, "", "")
+    } else if k == Array || k == Optional {
+        let elem = types[t].elem
+        checkCodecLayout(elem, at, depth + 1)
+        shape.zero = k == Optional || types[t].length == 0 || codecLayouts[elem].zero
+        if k == Optional || types[t].length != 0 {
+            shape.text = codecLayouts[elem].text
+        }
+    } else if k == Record {
+        shape.zero = true
         for m in types[t].first..types[t].first + types[t].fields {
-            if codecText(members[m].ty) {
-                containsText[t] = true
-                break
+            let child = members[m].ty
+            checkCodecLayout(child, members[m].name, depth + 1)
+            shape.zero = shape.zero && codecLayouts[child].zero
+            var text = codecLayouts[child].text
+            if text != 0 && fieldAttrs[m] != members[m].name {
+                let f = codecField(m)
+                if f.skipJson {
+                    text &= ~DeriveJson
+                }
+                if f.skipXml {
+                    text &= ~DeriveXml
+                }
             }
+            shape.text |= text
         }
     }
-    return containsText[t]
+    codecLayouts[t] = shape
 }
 
 func deriveReader(t: usize, codec: u32) {
@@ -900,7 +974,7 @@ func deriveReader(t: usize, codec: u32) {
     let read = join(name, "__read", suffix)
     let result = join(" -> ", name, failure)
     var scratch = "empty"
-    if codecText(t) {
+    if (codecLayouts[t].text & codec) != 0 {
         scratch = join(name, "__scratch", suffix)
         deriveParts("var ", scratch, ": [65536]u8\n")
     }

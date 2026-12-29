@@ -40,7 +40,8 @@ func Finish(r: &mut XmlReader) -> void ! XmlErr {
     }
 }
 
-// Like XmlAttr.value, the returned text still contains character references.
+// Keep the raw span so Decode can use the field's own scratch budget.
+// Next validates the matching close tag, including for same-name nesting.
 func Scalar(r: &mut XmlReader, tag: []u8) -> []u8 ! XmlErr {
     let empty = Open(r, tag)?
     guard r.count == 0 else {
@@ -49,18 +50,65 @@ func Scalar(r: &mut XmlReader, tag: []u8) -> []u8 ! XmlErr {
     if empty {
         return b""
     }
-    let t = Next(r)?
-    if t.kind == XmlKind.End {
-        return b""
+    var start = r.pos
+    var end = start
+    while true {
+        let at = r.pos
+        let t = Next(r)?
+        if t.kind == XmlKind.End {
+            return r.data[start..end]
+        }
+        if t.kind == XmlKind.Comment {
+            continue
+        }
+        guard t.kind == XmlKind.Text || t.kind == XmlKind.CData else {
+            fail XmlErr.Syntax
+        }
+        // Leave a single chunk borrowable even with surrounding comments.
+        if t.value.len != 0 {
+            if start == end {
+                start = at
+            }
+            end = r.pos
+        }
     }
-    guard t.kind == XmlKind.Text else {
-        fail XmlErr.Syntax
+}
+
+// Replay from the first markup inside the element. Only ordinary text
+// expands references. CDATA is literal, even when it contains '&'.
+func decodeChunks(raw: []u8, mark: usize, mut scratch: []mut u8, used: &mut usize) -> []u8 ! XmlErr {
+    let start = *used
+    let prefix = UnescapeEntity(raw[..mark], scratch[start..])?
+    var pos = start + prefix.len
+    var r = NewXmlReader(raw)
+    r.depth = 1
+    r.pos = mark
+    while r.pos < raw.len {
+        let t = Next(&mut r)?
+        if t.kind == XmlKind.Comment {
+            continue
+        }
+        if t.kind == XmlKind.Text {
+            let part = UnescapeEntity(t.value, scratch[pos..])?
+            pos += part.len
+            continue
+        }
+        guard t.kind == XmlKind.CData else {
+            fail XmlErr.Syntax
+        }
+        if pos == start && r.pos == raw.len {
+            return t.value
+        }
+        guard t.value.len <= scratch.len - pos else {
+            fail XmlErr.Short
+        }
+        for b in t.value {
+            scratch[pos] = b
+            pos += 1
+        }
     }
-    let end = Next(r)?
-    guard end.kind == XmlKind.End else {
-        fail XmlErr.Syntax
-    }
-    return t.value
+    * used = pos
+    return scratch[start..pos]
 }
 
 // Borrow unescaped input. Append only decoded values to caller storage so
@@ -70,12 +118,17 @@ func Decode(raw: []u8, mut scratch: []mut u8, used: &mut usize) -> []u8 ! XmlErr
     guard start <= scratch.len else {
         fail XmlErr.Short
     }
-    for b in raw {
-        if b == ByteAmp {
-            let value = UnescapeEntity(raw, scratch[start..])?
-            * used = start + value.len
-            return value
+    var escaped = false
+    for i in 0..raw.len {
+        if raw[i] == ByteLt {
+            return decodeChunks(raw, i, scratch, used)
         }
+        escaped = escaped || raw[i] == ByteAmp
+    }
+    if escaped {
+        let value = UnescapeEntity(raw, scratch[start..])?
+        * used = start + value.len
+        return value
     }
     guard validChars(raw) else {
         fail XmlErr.Syntax

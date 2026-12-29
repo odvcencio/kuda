@@ -110,6 +110,9 @@ const xmlProgram = """
     @derive(Xml)
     struct Entry { @xml(attr) n: u8, title: str }
 
+    @derive(Xml)
+    struct Node { @xml(attr) id: ?u8, node: Entry }
+
     @assert_fact(allocates == none)
     func main() -> i32 ! xml.XmlErr {
         var out: [512]u8
@@ -136,6 +139,25 @@ const xmlProgram = """
         let named = EntryFromXmlInto(doc, b"r", scratch[..])?
         assert(named.n == 7 && named.title == "&A")
         assert(EntryFromXmlInto(doc, b"r", scratch[..1]).err != 0)
+        let literal = b"<r n='1'><title><![CDATA[a&b]]></title></r>"
+        assert(EntryFromXmlInto(literal, b"r", scratch[..0])?.title == "a&b")
+        let split = b"<r n='1'><title>a<!--x-->b</title></r>"
+        assert(EntryFromXmlInto(split, b"r", scratch[..])?.title == "ab")
+        let chunks = b"<r n='1'><title>a&amp;<!--x--><![CDATA[&b]]></title></r>"
+        var joined: [4]u8
+        assert(EntryFromXmlInto(chunks, b"r", joined[..])?.title == "a&&b")
+        assert(match EntryFromXmlInto(chunks, b"r", joined[..3]) { xml.XmlErr.Short => true, _ => false, })
+        assert(EntryFromXml(b"<r n='1'><title>a<title>b</title></title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title><![CDATA[unfinished</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>a<!--x-->b", b"r").err != 0)
+        var nested = Node.{ node: Entry.{ n: 3, title: "x" } }
+        let plain = nested.ToXml(b"node", out[..]) ?? b""
+        assert(plain == b"<node><node n=\\"3\\"><title>x</title></node></node>")
+        assert(!NodeFromXml(plain, b"node")?.id.has_val)
+        nested.id = some(7)
+        let tagged = nested.ToXml(b"node", out[..]) ?? b""
+        let copy = NodeFromXml(tagged, b"node")?
+        assert((copy.id ?? 0) == 7 && copy.node.title == "x")
         assert(match EntryFromXml(b"<r n='7' n='8'><title>ok</title></r>", b"r") { xml.XmlErr.Duplicate => true, _ => false, })
         assert(EntryFromXml(b"<r n='256'><title>ok</title></r>", b"r").err != 0)
         assert(EntryFromXml(b"<r n='1' extra='bad'><title>ok</title></r>", b"r").err != 0)
@@ -254,6 +276,71 @@ const combined = """
         assert(w == b"\\x04\\x02\\xf8\\xff")
         let d = AllFromWire(w) ?? All.{  }
         assert(d.id == 4 && d.pair.x == 2 && d.pair.y == -8)
+    }
+    """
+
+const tags = """
+    pkg app
+    enum Tag : i8 { Negative = -0b101, Zero = 0, Binary = 0b101, Octal = 0o1_0, Hex = 0x0_f }
+
+    @derive(Json, Xml, Wire)
+    struct Row { @json(omitempty) tag: Tag, @json(omitempty) n: i32 }
+
+    @assert_fact(allocates == none)
+    func main() {
+        var out: [64]u8
+        var v = Row.{ tag: Tag.Negative, n: -1 }
+        let j = v.ToJson(out[..]) ?? b""
+        assert(j == b"{\\"tag\\":-5,\\"n\\":-1}")
+        assert((RowFromJson(j) ?? Row.{}).tag == Tag.Negative)
+        let x = v.ToXml(b"r", out[..]) ?? b""
+        assert(x == b"<r><tag>-5</tag><n>-1</n></r>")
+        assert((RowFromXml(x, b"r") ?? Row.{}).tag == Tag.Negative)
+        let w = v.ToWire(out[..]) ?? b""
+        assert(w[0] == 251)
+        assert((RowFromWire(w) ?? Row.{}).tag == Tag.Negative)
+        v.tag = Tag.Zero
+        v.n = 0
+        assert((v.ToJson(out[..2]) ?? b"") == b"{}")
+        v.tag = Tag.Octal
+        assert((v.ToJson(out[..]) ?? b"") == b"{\\"tag\\":8}")
+        assert((RowFromJson(b"{\\"tag\\":5}") ?? Row.{}).tag == Tag.Binary)
+        assert((RowFromJson(b"{\\"tag\\":15}") ?? Row.{}).tag == Tag.Hex)
+    }
+    """
+
+const parallel = """
+    pkg app
+    import std.json
+    @derive(Json, Xml) struct T { a: str }
+    @derive(Json, Xml) struct S { n: u8, @json(skip) @xml(skip) cache: str }
+    func decode(data: []u8, mut scratch: []mut u8) -> T ! json.JsonErr {
+        let r: T ! json.JsonErr = TFromJsonInto(data, scratch)
+        return r?
+    }
+    func main() {
+        var left: [3]u8
+        var right: [3]u8
+        let data = b"{\\"a\\":\\"a\\\\nb\\"}"
+        par {
+            { let a = TFromJsonInto(data, left[..]) }
+            { let b = TFromJsonInto(data, right[..]) }
+        }
+        assert(left[..] == b"a\\nb" && right[..] == b"a\\nb")
+        assert((decode(data, left[..]) ?? T.{}).a == "a\\nb")
+        par {
+            { let a = TFromXmlInto(b"<r><a>a&amp;b</a></r>", b"r", left[..]) }
+            { let b = TFromXmlInto(b"<r><a>a&amp;b</a></r>", b"r", right[..]) }
+        }
+        assert(left[..] == b"a&b" && right[..] == b"a&b")
+        par {
+            { let a = SFromJson(b"{\\"n\\":1}") }
+            { let b = SFromJson(b"{\\"n\\":1}") }
+        }
+        par {
+            { let a = TFromJson(data) }
+            { let b = TFromXml(b"<r><a>x</a></r>", b"r") }
+        }
     }
     """
 
@@ -425,6 +512,8 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var ok = accept("JSON", jsonProgram)
     ok = accept("XML", xmlProgram) && ok
     ok = accept("Wire", wireProgram) && ok
+    ok = accept("enum tags and numeric omitempty", tags) && ok
+    ok = accept("parallel decoders and exact-fit scratch", parallel) && ok
     ok = platforms() && ok
     ok = invalid() && ok
     fs.unlink(program)

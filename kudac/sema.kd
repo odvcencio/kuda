@@ -918,6 +918,8 @@ func codec_float(name: str) -> bool {
 
 var sema_codecs: [AST_MAX_DECLS]u32
 
+var sema_has_codecs: bool
+
 // Collect before checking calls so that a decoder can precede its record.
 func sema_derives(src: []u8, di: u32) -> u32 {
     var mask: u32 = 0
@@ -1419,6 +1421,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_local_is_array[slot] = false
                 sema_local_is_scalar_elems[slot] = false
                 sema_local_is_slice[slot] = false
+                sema_slice_source[slot] = 0
                 sema_local_is_borrow[slot] = false
                 sema_local_origin[slot] = SEMA_ORIGIN_NONE
                 sema_local_origin_depth[slot] = 0
@@ -1526,6 +1529,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_deferred[slot] = false
                 sema_local_depth[slot] = sema_block_depth + 1
                 sema_local_is_arena[slot] = true
+                sema_slice_source[slot] = 0
                 sema_local_is_array[slot] = false
                 sema_local_is_scalar_elems[slot] = false
                 sema_local_is_slice[slot] = false
@@ -1715,9 +1719,11 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         }
         di += 1
     }
+    sema_has_codecs = false
     for i in 0..g_ast_decl_count {
         let prev = g_sema_diag_count
         sema_codecs[i] = sema_derives(src, i as u32)
+        sema_has_codecs = sema_has_codecs || sema_codecs[i] != 0
         attr_errs += g_sema_diag_count - prev
     }
     sema_interfaces(blob, src)
@@ -1733,10 +1739,6 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
             let prev = g_sema_diag_count
             sema_decl_rules(src, di)
             attr_errs += (g_sema_diag_count - prev)
-            sema_check_types(src, di, cst_nd, decl_st)
-            if k == AST_DECL_FN {
-                safety_function(src, di, cst_nd, decl_st)
-            }
         }
         if k == AST_DECL_FN || k == AST_DECL_EXTERN {
             fn_chk += 1
@@ -1758,6 +1760,24 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         }
         di += 1
     }
+    // Resolve method receivers and the fields that can borrow text before
+    // checking calls, escapes and parallel writes against those signatures.
+    if !g_sema_overflow {
+        sema_flow(blob, src)
+    }
+    for i in 0..g_ast_decl_count {
+        if g_sema_overflow {
+            break
+        }
+        let node = ast_cst_node[i]
+        if node != 0 && ast_kind[i] != AST_DECL_IMPORT {
+            let start = sema_compute_cst_decl_start(i as u32)
+            sema_check_types(src, i as u32, node, start)
+            if ast_kind[i] == AST_DECL_FN {
+                safety_function(src, i as u32, node, start)
+            }
+        }
+    }
     // A missing type can account for its generated calls. Report the
     // missing declaration first and resolve helpers on the next pass.
     var missingType = false
@@ -1770,9 +1790,6 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
         for i in 0..sema_missing_count {
             sema_push_diag(2002, SEMA_SEV_ERROR, sema_missing[i], sema_missing_decl[i])
         }
-    }
-    if !g_sema_overflow {
-        sema_flow(blob, src)
     }
     // Pass 3: Collect call-graph edges across all registered functions.
     var si: u32 = 0
@@ -1979,6 +1996,7 @@ const (
     SAFETY_READ: u32 = 1
     SAFETY_WRITE: u32 = 2
     SAFETY_ATOMIC: u32 = 4
+    SAFETY_SCRATCH: u32 = 8
 )
 
 func safety_record(src: []u8, di: u32, group: usize, name: ChildSpan, mode: u32) {
@@ -2061,6 +2079,11 @@ func safety_mode(src: []u8, st: u32, stop: usize) -> u32 {
         }
         if sym == g_ssym_call_expr {
             let callee = walk_child_at(d, 0)
+            let call = g_ast_stk_nd[d] as u32
+            let codec = fl_codec_call(src, call)
+            if codec.mutable != 0 && lw_start[fl_codec_buffer(call)] == st {
+                return SAFETY_WRITE
+            }
             if address && callee.en >= callee.st + 7 && ast_src_eq(src, callee.st, callee.st + 7, "atomic.") {
                 return SAFETY_ATOMIC
             }
@@ -2238,6 +2261,13 @@ const (
     SEMA_BYTE_QMARK: u8 = 63u8
     SEMA_BYTE_LBRACKET: u8 = 91u8
     SEMA_BYTE_RBRACKET: u8 = 93u8
+    SEMA_BYTE_UNDERSCORE: u8 = 95
+    SEMA_BYTE_N: u8 = 110
+    SEMA_BYTE_R: u8 = 114
+    SEMA_BYTE_T: u8 = 116
+    SEMA_BYTE_X: u8 = 120
+    SEMA_BYTE_LBRACE: u8 = 123
+    SEMA_BYTE_RBRACE: u8 = 125
 )
 
 struct SemaNode {
@@ -2289,6 +2319,10 @@ var sema_local_is_array: [2048]bool
 var sema_local_is_scalar_elems: [2048]bool
 
 var sema_local_is_slice: [2048]bool
+
+// Keep named slices in the same coordinate system as inline slices
+// when comparing a decoder's input with its writable storage.
+var sema_slice_source: [2048]u32
 
 var sema_local_is_borrow: [2048]bool
 
@@ -2940,7 +2974,7 @@ func sema_cst_slice_range(src: []u8, nd: u32, off: u32) {
 }
 
 // Normalize nested slices like s[2..6][0..2] onto the backing base slice [2, 4).
-func sema_cst_slice_norm(src: []u8, nd: u32, off: u32) -> ChildSpan {
+func sema_cst_slice_norm(src: []u8, nd: u32, off: u32, codec: bool) -> ChildSpan {
     var cur = sema_cst_unwrap(nd, off)
     var ok = true
     var bad = false
@@ -2951,7 +2985,21 @@ func sema_cst_slice_norm(src: []u8, nd: u32, off: u32) -> ChildSpan {
     var hi_st: u32 = 0
     var hi_en: u32 = 0
     var depth: usize = 0
-    while cur.nd != 0 && (cst_sym[cur.nd as usize] as u32) == sema_slice_sym && depth < 16 {
+    var bound = sema_call_local_count
+    while cur.nd != 0 && depth < 16 {
+        if codec && fl_sym(cur.nd) == g_sym_identifier {
+            let slot = sema_local_index(src, ChildSpan.{ st: cur.st, en: cur.st + cst_size[cur.nd] })
+            if slot >= bound || sema_slice_source[slot] == 0 {
+                break
+            }
+            bound = slot
+            let init = sema_slice_source[slot]
+            cur = sema_cst_unwrap(init, lw_start[init] - cst_pad[init])
+            continue
+        }
+        if fl_sym(cur.nd) != sema_slice_sym {
+            break
+        }
         sema_cst_slice_range(src, cur.nd, cur.off)
         if depth == 0 {
             lo_st = sema_sl_lo_st
@@ -3372,8 +3420,44 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
         sema_orig_depth = best_depth
         return best
     }
+    if sema_has_codecs && sym == fl_binary && fl_text(src, lw_next[lw_first[cur.nd]]) == "??" {
+        let a = lw_first[cur.nd]
+        let b = lw_last[cur.nd]
+        let left = sema_cst_expr_origin(src, a, lw_start[a] - cst_pad[a], allow_array_decay, allow_call_arena, depth + 1, sp_base)
+        let level = sema_orig_depth
+        let right = sema_cst_expr_origin(src, b, lw_start[b] - cst_pad[b], allow_array_decay, allow_call_arena, depth + 1, sp_base)
+        if left != SEMA_ORIGIN_NONE && (right == SEMA_ORIGIN_NONE || level > sema_orig_depth) {
+            sema_orig_depth = level
+            return left
+        }
+        return right
+    }
     if sym == g_ssym_call_expr {
         let callee = sema_cst_child(cur.nd, cur.off, 0)
+        let codec = fl_codec_call(src, cur.nd)
+        if codec.arity != 0 {
+            // Only data and scratch can back decoded text. A writer's
+            // success slice borrows out, never the receiver or XML tag.
+            var best = SEMA_ORIGIN_NONE
+            var level: u32 = 0
+            var mask = codec.borrows
+            var arg = lw_next[lw_next[lw_first[cur.nd]]]
+            while mask != 0 && arg != 0 && arg != lw_last[cur.nd] {
+                if fl_sym(arg) != g_ssym_comma {
+                    if (mask & 1) != 0 {
+                        let origin = sema_cst_expr_origin(src, arg, lw_start[arg] - cst_pad[arg], true, true, depth + 1, sp_base)
+                        if origin != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_orig_depth > level) {
+                            best = origin
+                            level = sema_orig_depth
+                        }
+                    }
+                    mask >>= 1
+                }
+                arg = lw_next[arg]
+            }
+            sema_orig_depth = level
+            return best
+        }
         if callee.nd != 0 && (cst_sym[callee.nd as usize] as u32) == g_ssym_field_expr {
             let base = sema_cst_child(callee.nd, callee.off, 0)
             let root = sema_cst_root_ident(src, base.nd, base.off)
@@ -3441,10 +3525,32 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
         if field.nd != 0 && ast_src_eq(src, field.st, field.st + cst_size[field.nd as usize], "len") {
             return SEMA_ORIGIN_NONE
         }
+        // A scalar field or an error code copies a value out of the
+        // result. Only projections that can carry text retain its origin.
+        if sema_has_codecs && fl_receiver[cur.nd] != 0 {
+            let holder = fl_receiver[cur.nd]
+            if fl_sym(holder) == g_ssym_call_expr || fl_sym(holder) == g_sym_err_union {
+                if fl_text(src, field.nd) == "err" {
+                    return SEMA_ORIGIN_NONE
+                }
+            } else {
+                let owner = fl_lookup_type(src, holder)
+                let ty = fl_codec_alias(src, fl_field(src, owner, field.nd))
+                let record = fl_lookup_type(src, ty)
+                if fl_width(src, ty) != 0 || (record != AST_SYM_NONE && (ast_kind[record] == AST_DECL_ENUM || (sema_codecs[record] != 0 && fl_codec_text[record] == 0))) {
+                    return SEMA_ORIGIN_NONE
+                }
+            }
+        }
         let base = sema_cst_child(cur.nd, cur.off, 0)
         return sema_cst_expr_origin(src, base.nd, base.off, false, false, depth + 1, sp_base)
     }
     if sym == g_sym_identifier {
+        // A Result.Ok pattern borrows the success value of its subject.
+        let subject = fl_receiver[cur.nd]
+        if sema_has_codecs && subject != 0 {
+            return sema_cst_expr_origin(src, subject, lw_start[subject] - cst_pad[subject], allow_array_decay, allow_call_arena, depth + 1, sp_base)
+        }
         let slot = sema_local_index(src, ChildSpan.{ sym: sym, st: cur.st, en: en })
         if slot < sema_call_local_count {
             if sema_local_origin[slot] != SEMA_ORIGIN_NONE {
@@ -3501,6 +3607,14 @@ func sema_borrow_sets_overlap(slot_a: usize, slot_b: usize) -> bool {
 
 func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32, at: u32, is_reassign: bool) {
     let cur = sema_cst_unwrap(nd, off)
+    if sema_has_codecs {
+        sema_slice_source[slot] = fl_writer_output(src, cur.nd)
+        if sema_slice_source[slot] != 0 {
+            sema_local_is_slice[slot] = true
+        } else if sema_local_is_slice[slot] && (fl_sym(cur.nd) == sema_slice_sym || fl_sym(cur.nd) == g_sym_identifier) {
+            sema_slice_source[slot] = cur.nd
+        }
+    }
     var src_slot: usize = sema_call_locals.len
     var direct_target: usize = sema_call_locals.len
     var is_mut = false
@@ -3750,7 +3864,7 @@ func sema_path_distinct(src: []u8, a_st: u32, a_en: u32, b_st: u32, b_en: u32) -
     return false
 }
 
-func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, target: u32, has_target: bool) {
+func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, mutable: u64) {
     if n > sema_arg_nd.len {
         sema_full(FULL_NEST, sema_arg_nd.len, walk_start())
         return
@@ -3780,9 +3894,16 @@ func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, targ
         sema_arg_alias_slot[i] = sema_call_locals.len
     }
     sema_collect_call_arg_nodes(n)
+    let codec = mutable != 0 && fl_codec_call(src, walk_node() as u32).arity != 0
     for i in 1..n {
         let arg = ast_call_spans[i]
-        let unw = sema_cst_unwrap(sema_arg_nd[i], sema_arg_off[i])
+        var unw = sema_cst_unwrap(sema_arg_nd[i], sema_arg_off[i])
+        if codec {
+            let output = fl_writer_output(src, unw.nd)
+            if output != 0 {
+                unw = sema_cst_unwrap(output, lw_start[output] - cst_pad[output])
+            }
+        }
         if unw.nd == 0 {
             continue
         }
@@ -3811,8 +3932,8 @@ func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, targ
                 sema_arg_root_st[i] = address
                 sema_arg_root_en[i] = arg.en
             }
-        } else if usym == sema_slice_sym {
-            let root = sema_cst_slice_norm(src, unw.nd, unw.off)
+        } else if usym == sema_slice_sym || (codec && usym == g_sym_identifier) {
+            let root = sema_cst_slice_norm(src, unw.nd, unw.off, codec)
             sema_arg_is_slice[i] = true
             sema_arg_sl_ok[i] = sema_sl_ok
             sema_arg_sl_bad[i] = sema_sl_bad
@@ -3885,11 +4006,11 @@ func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, targ
                 }
                 break
             }
-            if !has_target || sema_mutable[target] == 0 || i > 64 {
+            if mutable == 0 || i > 64 {
                 continue
             }
             let pair = (1u64 << ((i - 1) as u64)) | (1u64 << ((j - 1) as u64))
-            if (sema_mutable[target] & pair) == 0 {
+            if (mutable & pair) == 0 {
                 continue
             }
             if sema_arg_is_slice[i] || sema_arg_is_slice[j] {
@@ -3930,21 +4051,22 @@ func sema_check_call(src: []u8, di: u32) {
     sema_handle_call(src, di, n)
     let name = ast_call_spans[0]
     if name.sym != g_sym_identifier {
-        sema_check_call_borrows(src, di, n, false, 0, false)
+        let codec = fl_codec_call(src, walk_node() as u32)
+        sema_check_call_borrows(src, di, n, false, codec.mutable)
         return
     }
     let callee = sema_lookup(src, SEMA_NS_VALUE, name.st, name.en)
     if sema_local_call(src, name) {
-        sema_check_call_borrows(src, di, n, true, 0, false)
+        sema_check_call_borrows(src, di, n, true, 0)
         return
     }
     if callee == AST_SYM_NONE {
-        let arity = sema_decoder(src, name)
-        if arity != 0 && n - 1 != arity {
+        let codec = sema_decoder(src, name)
+        if codec.arity != 0 && n - 1 != codec.arity {
             sema_push_diag(2006, SEMA_SEV_ERROR, name.st, di)
         }
-        if arity != 0 || sema_builtin_call(src[name.st..name.en].as_str()) || sema_helper_call(src, name) {
-            sema_check_call_borrows(src, di, n, true, 0, false)
+        if codec.arity != 0 || sema_builtin_call(src[name.st..name.en].as_str()) || sema_helper_call(src, name) {
+            sema_check_call_borrows(src, di, n, true, codec.mutable)
             return
         }
         if sema_missing_count == sema_missing.len {
@@ -3954,7 +4076,7 @@ func sema_check_call(src: []u8, di: u32) {
         sema_missing[sema_missing_count] = name.st
         sema_missing_decl[sema_missing_count] = di
         sema_missing_count += 1
-        sema_check_call_borrows(src, di, n, true, 0, false)
+        sema_check_call_borrows(src, di, n, true, 0)
         return
     }
     if sema_sym_kind[callee] != AST_DECL_FN && sema_sym_kind[callee] != AST_DECL_EXTERN {
@@ -3966,7 +4088,7 @@ func sema_check_call(src: []u8, di: u32) {
         sema_push_diag(2040, SEMA_SEV_ERROR, name.st, di)
         return
     }
-    sema_check_call_borrows(src, di, n, true, target, true)
+    sema_check_call_borrows(src, di, n, true, sema_mutable[target])
 }
 
 func sema_integer(name: str) -> bool {
@@ -3992,7 +4114,7 @@ func sema_target(name: str) -> bool {
 func sema_decl_rules(src: []u8, di: u32) {
     let kind = ast_kind[di]
     if (kind == AST_DECL_FN || kind == AST_DECL_EXTERN) && (ast_flags[di] & AST_FLAG_RECEIVER) == 0 {
-        if sema_decoder(src, ChildSpan.{ st: ast_name_start[di], en: ast_name_end[di] }) != 0 {
+        if sema_decoder(src, ChildSpan.{ st: ast_name_start[di], en: ast_name_end[di] }).arity != 0 {
             sema_push_diag(2001, SEMA_SEV_ERROR, ast_name_start[di], di)
         }
     }
@@ -4337,21 +4459,36 @@ func sema_builtin_call(s: str) -> bool {
     return s == "volatile_load" || s == "volatile_store" || s == "asm" || s.starts_with("volatile_load_") || s.starts_with("volatile_store_") || s == "print" || s == "println" || s == "eprint" || s == "eprintln" || s == "assert" || s == "panic" || s == "trap" || s == "some" || s == "is_some" || s == "is_none" || s == "unwrap_or" || s == "len" || s == "sizeof" || s == "clunk" || s == "delegate" || s == "revoke" || s == "vec4f" || s == "vec4i" || s == "vec16u8" || s == "money_mul_bps" || s == "timeout" || s == "mount" || s == "bind" || s == "exp" || s == "log" || s == "sin" || s == "cos" || s == "sqrt" || s == "tanh" || s == "relu" || s == "abs" || s == "min" || s == "max" || s == "floor" || s == "ceil" || s == "mul_hi" || s == "mul_wide" || s == "copy"
 }
 
-// Resolve only the constructors requested by this record. The native
-// checker checks argument and error types against the generated bodies.
-func sema_decoder(src: []u8, name: ChildSpan) -> usize {
+// The generated declarations live in the native compiler. Keep the same
+// signatures here. Argument bits start at data/tag/out, after the receiver.
+struct CodecCall {
+    arity: usize,
+    mutable: u64,
+    borrows: u64,
+    record: u32,
+    errorType: str,
+    scratch: bool,
+}
+
+var fl_codec_text: [AST_MAX_DECLS]u32
+
+func sema_decoder(src: []u8, name: ChildSpan) -> CodecCall {
+    var call: CodecCall
     let text = src[name.st..name.en].as_str()
     var mask = CODEC_JSON
     var arity: usize = 1
     var size: u32 = 8
+    var err = "json.JsonErr"
     if text.ends_with("FromXml") || text.ends_with("FromXmlInto") {
         mask = CODEC_XML
         arity = 2
         size = 7
+        err = "xml.XmlErr"
     } else if text.ends_with("FromWire") {
         mask = CODEC_WIRE
+        err = "wire.WireErr"
     } else if !text.ends_with("FromJson") && !text.ends_with("FromJsonInto") {
-        return 0
+        return call
     }
     if text.ends_with("Into") {
         arity += 1
@@ -4359,9 +4496,83 @@ func sema_decoder(src: []u8, name: ChildSpan) -> usize {
     }
     let si = sema_lookup(src, SEMA_NS_TYPE, name.st, name.en - size)
     if si == AST_SYM_NONE || (sema_codecs[sema_sym_decl[si]] & mask) == 0 {
-        return 0
+        return call
     }
-    return arity
+    call.arity = arity
+    call.record = sema_sym_decl[si]
+    call.errorType = err
+    if text.ends_with("Into") {
+        call.mutable = 1u64 << ((arity - 1) as u64)
+    }
+    if (fl_codec_text[call.record] & mask) != 0 {
+        call.borrows = 1 | call.mutable
+        call.scratch = mask != CODEC_WIRE && call.mutable == 0
+    }
+    return call
+}
+
+func fl_codec_call(src: []u8, n: u32) -> CodecCall {
+    var call: CodecCall
+    if !sema_has_codecs {
+        return call
+    }
+    let name = lw_first[n]
+    if fl_sym(name) == g_sym_identifier {
+        return sema_decoder(src, ChildSpan.{ st: lw_start[name], en: lw_start[name] + cst_size[name] })
+    }
+    let method = fl_text(src, lw_last[name])
+    if fl_sym(name) != g_ssym_field_expr || !fl_codec_method(src, fl_receiver[n], method) {
+        return call
+    }
+    call.arity = 1
+    call.errorType = "json.JsonWriteErr"
+    if method == "ToXml" {
+        call.arity = 2
+        call.errorType = "xml.XmlErr"
+    } else if method == "ToWire" {
+        call.errorType = "wire.WireErr"
+    }
+    call.mutable = 1u64 << ((call.arity - 1) as u64)
+    call.borrows = call.mutable
+    return call
+}
+
+// A writer's out and an Into reader's scratch are the last argument.
+func fl_codec_output(call: u32) -> u32 {
+    var last: u32 = 0
+    var arg = lw_next[lw_next[lw_first[call]]]
+    while arg != 0 && arg != lw_last[call] {
+        if fl_sym(arg) != g_ssym_comma {
+            last = arg
+        }
+        arg = lw_next[arg]
+    }
+    return last
+}
+
+// A successful writer returns a prefix of out. Compare its full writable
+// range when the actual byte count is unknown.
+func fl_writer_output(src: []u8, n: u32) -> u32 {
+    var call = n
+    if (fl_sym(n) == fl_binary && fl_text(src, lw_next[lw_first[n]]) == "??") || (fl_sym(n) == g_ssym_field_expr && fl_text(src, lw_last[n]) == "val") {
+        call = lw_first[n]
+    }
+    if fl_sym(call) == g_ssym_call_expr && fl_sym(lw_first[call]) == g_ssym_field_expr && fl_codec_call(src, call).mutable != 0 {
+        return fl_codec_output(call)
+    }
+    return 0
+}
+
+func fl_codec_buffer(call: u32) -> u32 {
+    var last = fl_codec_output(call)
+    while fl_sym(last) == ty_slice || fl_sym(last) == fl_paren {
+        if fl_sym(last) == fl_paren {
+            last = lw_next[lw_first[last]]
+        } else {
+            last = lw_first[last]
+        }
+    }
+    return fl_root(last)
 }
 
 func sema_helper_call(src: []u8, name: ChildSpan) -> bool {
@@ -5037,6 +5248,7 @@ struct FlowLocal {
     name: u32,
     value: FlowValue,
     parameter: bool,
+    subject: u32,
 }
 
 var fl_vars: [2048]FlowLocal
@@ -5435,6 +5647,16 @@ func fl_read(src: []u8, n: u32, take: bool) -> FlowValue {
     var emptyValue: FlowValue
     let slot = fl_find(src, n)
     if slot == fl_count {
+        if sema_has_codecs {
+            let i = fl_package_name(src, lw_start[n], lw_start[n] + cst_size[n])
+            if i != fl_globals {
+                let op = lw_next[fl_global[i]]
+                let ty = lw_next[op]
+                if fl_text(src, op) == ":" || fl_sym(ty) == g_ssym_struct_literal {
+                    emptyValue.shape = ty
+                }
+            }
+        }
         if fl_bases_used != 0 {
             let id = fl_constant_slot(src, n)
             if id < fl_constant_count {
@@ -5445,6 +5667,9 @@ func fl_read(src: []u8, n: u32, take: bool) -> FlowValue {
         return emptyValue
     }
     let v = fl_vars[slot].value
+    if fl_vars[slot].subject != 0 {
+        fl_receiver[n] = fl_vars[slot].subject
+    }
     if slot < fl_capture && (v.owner != 0 || fl_sym(v.shape) == fl_chan) {
         fl_diag(3303, n)
         return emptyValue
@@ -6401,12 +6626,28 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
             arg = lw_next[arg]
         }
         fl_eff_atomic = saved
+        let codec = fl_codec_call(src, n)
+        if codec.mutable != 0 {
+            let buffer = fl_codec_buffer(n)
+            if fl_eff_global(src, buffer, frame, direct) {
+                fl_eff_add(src, buffer, SAFETY_WRITE, branch, site)
+            }
+        }
         if fl_sym(first) != g_sym_identifier {
             fl_effects(src, first, branch, site, frame, depth + 1)
             return
         }
         let di = fl_decl(src, first, SEMA_NS_VALUE)
-        if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_FN || fl_eff_hidden(src, first, frame, direct) {
+        if fl_eff_hidden(src, first, frame, direct) {
+            return
+        }
+        if codec.scratch {
+            // The constructor name uniquely identifies the per-codec
+            // static buffer, including through calls from another branch.
+            fl_eff_add(src, first, SAFETY_WRITE | SAFETY_SCRATCH, branch, n)
+            return
+        }
+        if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_FN {
             return
         }
         if fl_eff_seen[di] == fl_eff_stamp || fl_eff_calls >= 64 {
@@ -6471,6 +6712,10 @@ func fl_par(src: []u8, n: u32) {
                 continue
             }
             let name = fl_eff_name[i]
+            if (a & b & SAFETY_SCRATCH) != 0 {
+                fl_diag(3007, name)
+                break
+            }
             let id = fl_package_name(src, lw_start[name], lw_start[name] + cst_size[name])
             if id != fl_globals && !fl_global_told[id] {
                 fl_global_told[id] = true
@@ -6558,7 +6803,11 @@ func fl_codec_method(src: []u8, ty: u32, method: str) -> bool {
     if method != "ToJson" && method != "ToXml" && method != "ToWire" {
         return false
     }
-    let di = fl_lookup_type(src, ty)
+    var target = fl_codec_alias(src, ty)
+    if fl_sym(target) == fl_ref {
+        target = fl_codec_alias(src, lw_last[target])
+    }
+    let di = fl_lookup_type(src, target)
     return di != AST_SYM_NONE && (sema_codecs[di] & CodecMask(str.slice(method, 2, method.len))) != 0
 }
 
@@ -6673,6 +6922,8 @@ func sema_flow(blob: []u8, src: []u8) {
         fl_bang[di] = 0
         fl_cycle[di] = 0
         fl_codec_size[di] = 0
+        fl_codec_zeros[di] = AST_SYM_NONE
+        fl_codec_text[di] = 0
         fl_trait_seen[di] = 0
         fl_trait[di] = 0
         fl_target[di] = 0
@@ -6713,7 +6964,6 @@ func sema_flow(blob: []u8, src: []u8) {
         if ast_kind[di] == AST_DECL_STRUCT {
             fl_fn = di as u32
             fl_layout_cycle(src, di as u32, 0)
-            fl_codecs(src, di as u32)
             if (ast_flags[di] & AST_FLAG_WIRE) != 0 {
                 fl_wire(src, di as u32)
             }
@@ -6805,9 +7055,51 @@ func fl_system_call(src: []u8, n: u32) -> bool {
     return fl_find(src, base) == fl_count
 }
 
+// The generated signature names the standard package. Accept its local
+// import spelling as well, without matching another module's error enum.
+func fl_codec_error(src: []u8, name: str) -> bool {
+    if fl_member(src, fl_result, name) != 0 {
+        return true
+    }
+    if fl_sym(fl_result) != g_sym_err_union {
+        return false
+    }
+    var member = fl_after(src, fl_result, "!")
+    while member != 0 {
+        let path = lw_first[member]
+        if fl_sym(path) == g_ssym_scoped_ident {
+            let tag = fl_text(src, lw_last[path])
+            let alias = fl_text(src, lw_first[path])
+            for i in 0..fl_import_count {
+                if alias == fl_string(fl_imports[i]) {
+                    var spec = lw_first[ast_cst_node[fl_import_decl[i]]]
+                    while spec != 0 {
+                        if fl_text(src, fl_after(src, spec, "as")) == alias {
+                            let pkgName = fl_text(src, lw_first[spec])
+                            if pkgName.starts_with("std.") && name.starts_with(str.slice(pkgName, 4, pkgName.len)) && name.ends_with(tag) && name.len == pkgName.len - 3 + tag.len {
+                                return true
+                            }
+                        }
+                        spec = lw_next[spec]
+                    }
+                }
+            }
+        }
+        member = lw_next[member]
+    }
+    return false
+}
+
 func fl_propagate(src: []u8, at: u32, ty: u32) {
     // A test ends with any error, because it only passes or fails.
     if ast_kind[fl_fn] == AST_DECL_TEST {
+        return
+    }
+    if fl_sym(ty) == g_ssym_call_expr {
+        let codec = fl_codec_call(src, ty)
+        if !fl_codec_error(src, codec.errorType) {
+            fl_diag(3202, at)
+        }
         return
     }
     if fl_sym(ty) == fl_error || fl_text(src, ty) == "!" {
@@ -7313,11 +7605,6 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
         ch = lw_next[ch]
     }
     cost_target[n] = callee
-    if fl_codec_method(src, recv.shape, method) {
-        if (method == "ToXml" && count != 2) || (method != "ToXml" && count != 1) {
-            fl_diag(2006, name)
-        }
-    }
     fl_unsafe_call(src, n, text, callee)
     if text == "assert" {
         fl_facts(src, head, true, 0)
@@ -7403,6 +7690,19 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
     if text == "some" {
         out.named = ty_wrap("?", first.named)
     }
+    if sema_has_codecs && callee == AST_SYM_NONE && (method != "" || fl_find(src, name) == fl_count) {
+        let codec = fl_codec_call(src, n)
+        if codec.arity != 0 {
+            // A generated signature has no source error-union node. The
+            // call identifies its error set and its success type instead.
+            out.result = n
+            if method == "" {
+                out.shape = fl_child(ast_cst_node[codec.record], g_sym_identifier)
+            } else if count != codec.arity {
+                fl_diag(2006, name)
+            }
+        }
+    }
     return out
 }
 
@@ -7438,13 +7738,14 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
         }
     }
     var implicit = loop || sym == fl_guard
+    var subject: FlowValue
     var racing = false
     if arms {
         if isAlt {
             arm = fl_child(n, fl_alt_arm)
             racing = !fl_atomic && (lw_next[arm] != lw_last[n] || fl_text(src, lw_first[arm]) == "timeout")
         } else {
-            let subject = fl_visit(src, lw_next[lw_first[n]], false)
+            subject = fl_visit(src, lw_next[lw_first[n]], false)
             fl_match_errors(src, n, subject.result)
             if subject.result == 0 {
                 fl_enum_match(src, n, subject.shape)
@@ -7500,6 +7801,19 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
             }
             if !isAlt {
                 fl_patterns(lw_first[arm], 0)
+                let pat = lw_first[arm]
+                let name = fl_child(pat, g_sym_identifier)
+                if sema_has_codecs && (fl_sym(subject.result) == g_ssym_call_expr || fl_sym(subject.result) == g_sym_err_union) && name != 0 && fl_text(src, lw_last[lw_first[pat]]) == "Ok" {
+                    var payload = subject
+                    if fl_sym(subject.result) == g_sym_err_union {
+                        payload = fl_value(src, lw_first[subject.result])
+                    }
+                    payload.result = 0
+                    fl_bind(name, payload, false)
+                    if fl_count > count {
+                        fl_vars[count].subject = lw_next[lw_first[n]]
+                    }
+                }
             }
             if !isAlt && fl_text(src, lw_next[lw_first[arm]]) == "if" {
                 let _guard = fl_visit(src, lw_next[lw_next[lw_first[arm]]], false)
@@ -7833,6 +8147,13 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
     if sym == g_ssym_field_expr {
         let base = fl_visit(src, first, false)
         ty_settled(first)
+        if fl_sym(base.result) == g_ssym_call_expr {
+            fl_receiver[n] = base.result
+            if fl_text(src, lw_last[n]) == "val" {
+                out.shape = base.shape
+            }
+            return out
+        }
         var holder = base.shape
         if fl_sym(holder) == fl_ref {
             holder = lw_last[holder]
@@ -7849,6 +8170,9 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         }
         let decl = fl_lookup_type(src, base.shape)
         let ty = fl_field(src, decl, lw_last[n])
+        if sema_has_codecs && (base.result != 0 || (decl != AST_SYM_NONE && sema_codecs[decl] != 0)) {
+            fl_receiver[n] = base.shape
+        }
         if fl_sym(ty) == fl_ref {
             fl_ref_field[n] = true
         }
@@ -7903,7 +8227,9 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         if fl_in_drop {
             fl_diag(3106, n)
         }
-        if v.result != 0 {
+        if fl_sym(v.result) == g_ssym_call_expr {
+            out.shape = v.shape
+        } else if v.result != 0 {
             out = fl_value(src, lw_first[v.result])
         }
         out.named = ty_strip(v.named, "!")
@@ -8582,6 +8908,9 @@ func fl_bin(src: []u8, n: u32) -> FlowValue {
     }
     var out: FlowValue
     if op == "??" {
+        if fl_sym(a.result) == g_ssym_call_expr {
+            out.shape = a.shape
+        }
         out.named = ty_success(a.named)
         if out.named == a.named {
             out.named = ty_strip(a.named, "?")
@@ -9202,7 +9531,7 @@ func fl_codec_literal(src: []u8, n: u32) -> str {
                 return ""
             }
             let escape = src[p + 1]
-            if escape == 120 {
+            if escape == SEMA_BYTE_X {
                 if p + 3 >= end {
                     return ""
                 }
@@ -9211,7 +9540,7 @@ func fl_codec_literal(src: []u8, n: u32) -> str {
                         return ""
                     }
                 }
-            } else if escape != ASCII_QUOTE && escape != ASCII_BSLASH && escape != 110 && escape != 114 && escape != 116 && escape != ASCII_ZERO && escape != 123 && escape != 125 {
+            } else if escape != ASCII_QUOTE && escape != ASCII_BSLASH && escape != SEMA_BYTE_N && escape != SEMA_BYTE_R && escape != SEMA_BYTE_T && escape != ASCII_ZERO && escape != SEMA_BYTE_LBRACE && escape != SEMA_BYTE_RBRACE {
                 return ""
             }
         }
@@ -9230,6 +9559,7 @@ struct CodecField {
     json: str,
     xml: str,
     attr: bool,
+    omit: bool,
 }
 
 var fl_codec_fields: [1024]CodecField
@@ -9294,6 +9624,7 @@ func fl_codec_options(src: []u8, field: u32, mask: u32) -> CodecField {
                 out.attr = (xml & CODEC_OPTION) != 0
             } else {
                 json = options
+                out.omit = (json & CODEC_OPTION) != 0
             }
         }
         attr = lw_next[attr]
@@ -9301,20 +9632,46 @@ func fl_codec_options(src: []u8, field: u32, mask: u32) -> CodecField {
     return out
 }
 
-func fl_codec_type(src: []u8, ty: u32, mask: u32, attr: bool) -> bool {
+// Follow local aliases at each layer of a field type. Stop at a wrapper:
+// an optional can be absent, and a reference breaks a layout cycle.
+func fl_codec_alias(src: []u8, ty: u32) -> u32 {
     var t = ty
+    var depth: u32 = 0
+    while fl_sym(t) == g_ssym_type_identifier || fl_sym(t) == g_ssym_generic_type || fl_sym(t) == g_ssym_struct_literal || fl_sym(t) == g_sym_identifier {
+        let di = fl_lookup_type(src, t)
+        if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ALIAS {
+            break
+        }
+        if depth >= 128 {
+            sema_full(FULL_CHAIN, 128, lw_start[t])
+            return 0
+        }
+        t = fl_after(src, ast_cst_node[di], "=")
+        depth += 1
+    }
+    return t
+}
+
+func fl_codec_type(src: []u8, owner: u32, ty: u32, mask: u32, attr: bool) -> bool {
+    var t = fl_codec_alias(src, ty)
+    var text = mask
     var depth: usize = 0
     while fl_sym(t) == fl_array_type || fl_sym(t) == fl_opt {
-        if depth >= 64 || (fl_sym(t) == fl_opt && fl_sym(lw_last[t]) == fl_opt) {
+        let inner = fl_codec_alias(src, lw_last[t])
+        if depth >= 64 || (fl_sym(t) == fl_opt && fl_sym(inner) == fl_opt) {
             return false
         }
         if fl_sym(t) == fl_array_type && attr {
             return false
         }
-        t = lw_last[t]
+        if fl_sym(t) == fl_array_type && (CodecMagnitude(fl_text(src, lw_next[lw_first[t]])) ?? SAFETY_MAX) == 0 {
+            text = 0
+        }
+        t = inner
         depth += 1
     }
     if fl_sym(t) == fl_slice_type {
+        fl_codec_text[owner] |= text
         return sema_shape(src, lw_start[t], lw_start[t] + cst_size[t], "[]u8")
     }
     let width = fl_width(src, t)
@@ -9322,59 +9679,226 @@ func fl_codec_type(src: []u8, ty: u32, mask: u32, attr: bool) -> bool {
         return width <= 8
     }
     if fl_text(src, t) == "str" {
+        fl_codec_text[owner] |= text
         return true
     }
     let di = fl_lookup_type(src, t)
-    // Imported declarations and aliases are resolved by the native checker.
-    if fl_sym(ty_name_node(t)) == g_ssym_scoped_ident || (di != AST_SYM_NONE && ast_kind[di] == AST_DECL_ALIAS) {
+    // Imported declarations are resolved by the native checker.
+    if fl_sym(ty_name_node(t)) == g_ssym_scoped_ident {
+        fl_codec_text[owner] |= text
         return true
     }
     if di == AST_SYM_NONE || sema_type_arity[di] != 0 || (ast_flags[di] & AST_FLAG_LINEAR) != 0 {
         return false
     }
     if ast_kind[di] == AST_DECL_STRUCT {
+        fl_codec_text[owner] |= text & fl_codec_text[di]
         return !attr && (sema_codecs[di] & mask) == mask
     }
-    var item = fl_child(ast_cst_node[di], g_sym_enum_variant)
-    if ast_kind[di] != AST_DECL_ENUM || item == 0 {
+    return ast_kind[di] == AST_DECL_ENUM && fl_codec_zero(src, t, 0) != 2605
+}
+
+// Both front ends use the same checked conversion before narrowing a tag.
+func CodecMagnitude(literal: str) -> ?u64 {
+    var base: u64 = 10
+    var p: usize = 0
+    if literal.len >= 2 && literal[0] == ASCII_ZERO {
+        base = match str.slice(literal, 0, 2) {
+            "0x" => 16,
+            "0b" => 2,
+            "0o" => 8,
+            _ => 10,
+        }
+        if base != 10 {
+            p = 2
+        }
+    }
+    var magnitude: u64 = 0
+    var digits = false
+    while p < literal.len {
+        let c = literal[p]
+        if c != SEMA_BYTE_UNDERSCORE {
+            let d = field_digit(c) as u64
+            if d == 0 && c != ASCII_ZERO {
+                if !sema_integer(str.slice(literal, p, literal.len)) {
+                    return none
+                }
+                break
+            }
+            if d >= base || magnitude > (SAFETY_MAX - d) / base {
+                return none
+            }
+            magnitude = magnitude * base + d
+            digits = true
+        }
+        p += 1
+    }
+    guard digits else {
+        return none
+    }
+    return some(magnitude)
+}
+
+// One entry per variant, bounded by the same limit as sema_members.
+var codec_enum_values: [1024]u64
+
+var codec_enum_count: usize
+
+var codec_enum_limit: u64
+
+var codec_enum_signed: bool
+
+func CodecEnumReset(bits: u32, signed: bool) {
+    codec_enum_count = 0
+    if bits == 0 || bits > 64 {
+        codec_enum_count = codec_enum_values.len
+        return
+    }
+    codec_enum_signed = signed
+    codec_enum_limit = SAFETY_MAX >> (64 - bits)
+    if signed {
+        codec_enum_limit >>= 1
+    }
+}
+
+func CodecEnumValue() -> u64 {
+    return codec_enum_values[codec_enum_count - 1]
+}
+
+func CodecEnumHasZero() -> bool {
+    for i in 0..codec_enum_count {
+        if codec_enum_values[i] == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Keep negative values sign-extended. The implicit tag after -1 is zero.
+func CodecEnumNext(literal: str, negative: bool) -> bool {
+    if codec_enum_count == codec_enum_values.len {
         return false
     }
-    let repr = fl_after(src, ast_cst_node[di], ":")
-    var limit: u64 = 0xffffffff
-    if repr != 0 {
-        let bits = fl_int_bits(ty_primitive(fl_text(src, repr)))
-        if bits == 0 || (bits & 255) > 64 {
+    var ordinal: u64 = 0
+    if literal != "" {
+        let magnitude = CodecMagnitude(literal)
+        guard magnitude.is_some() else {
             return false
         }
-        limit = SAFETY_MAX >> (64 - (bits & 255))
-        if bits >= 256 {
-            limit >>= 1
+        ordinal = magnitude ?? 0u64
+        if negative {
+            if !codec_enum_signed || ordinal > codec_enum_limit + 1 {
+                return false
+            }
+            ordinal = 0u64 - ordinal
+        } else if ordinal > codec_enum_limit {
+            return false
+        }
+    } else if codec_enum_count != 0 {
+        let prev = CodecEnumValue()
+        if prev == codec_enum_limit {
+            return false
+        }
+        if prev != SAFETY_MAX {
+            ordinal = prev + 1
         }
     }
-    var ordinal: u64 = 0
-    var full = false
+    for i in 0..codec_enum_count {
+        if codec_enum_values[i] == ordinal {
+            return false
+        }
+    }
+    codec_enum_values[codec_enum_count] = ordinal
+    codec_enum_count += 1
+    return true
+}
+
+func fl_codec_enum(src: []u8, di: u32) -> bool {
+    let repr = fl_after(src, ast_cst_node[di], ":")
+    var bits: u32 = 32
+    if repr != 0 {
+        bits = fl_int_bits(ty_primitive(fl_text(src, repr)))
+    }
+    CodecEnumReset(bits & 255, bits >= 256)
+    var item = fl_child(ast_cst_node[di], g_sym_enum_variant)
+    if item == 0 {
+        return false
+    }
     while item != 0 {
         if fl_sym(item) == g_sym_enum_variant {
             let op = lw_next[fl_child(item, g_sym_identifier)]
+            var literal = ""
+            var negative = false
             if op != 0 {
-                let value = lw_next[op]
+                var value = lw_next[op]
+                if fl_sym(value) == safety_unary_sym && fl_text(src, lw_first[value]) == "-" {
+                    negative = true
+                    value = lw_last[value]
+                }
                 if fl_text(src, op) == "{" || fl_sym(value) != fl_int {
                     return false
                 }
-                ordinal = safety_amount(src, ChildSpan.{ st: lw_start[value], en: lw_start[value] + cst_size[value] })
-                full = !safety_amount_valid
+                literal = fl_text(src, value)
             }
-            if full || ordinal > limit {
+            if !CodecEnumNext(literal, negative) {
                 return false
-            }
-            full = ordinal == limit
-            if !full {
-                ordinal += 1
             }
         }
         item = lw_next[item]
     }
     return true
+}
+
+// A decoder starts with zeroed storage, even for nested records with
+// field initializers. Cache the diagnostic for each by-value declaration.
+var fl_codec_zeros: [AST_MAX_DECLS]u32
+
+func fl_codec_zero(src: []u8, ty: u32, depth: usize) -> u32 {
+    if depth >= 128 {
+        sema_full(FULL_CHAIN, 128, lw_start[ty])
+        return 2018
+    }
+    let t = fl_codec_alias(src, ty)
+    let sym = fl_sym(t)
+    if sym == fl_ref || sym == fl_pointer {
+        return 2018
+    }
+    if sym == fl_array_type {
+        if (CodecMagnitude(fl_text(src, lw_next[lw_first[t]])) ?? SAFETY_MAX) == 0 {
+            return 0
+        }
+        return fl_codec_zero(src, lw_last[t], depth + 1)
+    }
+    // An absent optional has no live payload.
+    if sym == fl_opt || sym == fl_slice_type {
+        return 0
+    }
+    let di = fl_lookup_type(src, t)
+    if di == AST_SYM_NONE {
+        return 0
+    }
+    if fl_codec_zeros[di] != AST_SYM_NONE {
+        return fl_codec_zeros[di]
+    }
+    fl_codec_zeros[di] = 2504
+    var code: u32 = 0
+    if ast_kind[di] == AST_DECL_ENUM {
+        if !fl_codec_enum(src, di) {
+            code = 2605
+        } else if !CodecEnumHasZero() {
+            code = 2018
+        }
+    } else if ast_kind[di] == AST_DECL_STRUCT {
+        var field = fl_child(ast_cst_node[di], g_sym_field_decl)
+        while field != 0 && code == 0 {
+            if fl_sym(field) == g_sym_field_decl {
+                code = fl_codec_zero(src, fl_after(src, field, ":"), depth + 1)
+            }
+            field = lw_next[field]
+        }
+    }
+    fl_codec_zeros[di] = code
+    return code
 }
 
 func fl_codecs(src: []u8, di: u32) {
@@ -9406,7 +9930,15 @@ func fl_codecs(src: []u8, di: u32) {
                 used |= CODEC_XML
             }
             let ty = fl_after(src, field, ":")
-            if used != 0 && !fl_codec_type(src, ty, used, key.attr) {
+            if used != mask || key.omit {
+                let code = fl_codec_zero(src, ty, 0)
+                if code != 0 {
+                    fl_diag(code, ty)
+                    field = lw_next[field]
+                    continue
+                }
+            }
+            if used != 0 && !fl_codec_type(src, di, ty, used, key.attr) {
                 fl_diag(2605, ty)
             }
         }
@@ -9441,14 +9973,19 @@ var fl_codec_size: [AST_MAX_DECLS]u64
 
 func fl_codec_width(src: []u8, ty: u32, depth: usize) -> u64 {
     var count: u64 = 1
-    var t = ty
+    var t = fl_codec_alias(src, ty)
+    var rank: usize = 0
     while fl_sym(t) == fl_array_type {
+        if rank >= 64 {
+            return SAFETY_MAX
+        }
+        rank += 1
         let n = fl_decimal(fl_text(src, lw_next[lw_first[t]]))
         if n == SAFETY_MAX {
             return 0
         }
         count = cost_mul(count, n)
-        t = lw_last[t]
+        t = fl_codec_alias(src, lw_last[t])
     }
     if depth >= 128 || fl_sym(t) == fl_opt || fl_sym(t) == fl_slice_type || fl_text(src, t) == "str" {
         return SAFETY_MAX
@@ -9588,9 +10125,15 @@ func fl_layout_cycle(src: []u8, di: u32, depth: usize) {
     var field = fl_child(ast_cst_node[di], g_sym_field_decl)
     while field != 0 {
         if fl_sym(field) == g_sym_field_decl {
-            var ty = fl_after(src, field, ":")
+            var ty = fl_codec_alias(src, fl_after(src, field, ":"))
+            var rank: usize = 0
             while fl_sym(ty) == fl_array_type || fl_sym(ty) == fl_opt {
-                ty = lw_last[ty]
+                if rank >= 128 {
+                    sema_full(FULL_CHAIN, 128, lw_start[ty])
+                    return
+                }
+                rank += 1
+                ty = fl_codec_alias(src, lw_last[ty])
             }
             if fl_sym(ty) == g_ssym_type_identifier || fl_sym(ty) == g_ssym_generic_type {
                 let nested = fl_lookup_type(src, ty)
@@ -9602,6 +10145,11 @@ func fl_layout_cycle(src: []u8, di: u32, depth: usize) {
         field = lw_next[field]
     }
     fl_cycle[di] = 2
+    // Nested records have already computed which codecs can return text.
+    let outer = fl_fn
+    fl_fn = di
+    fl_codecs(src, di)
+    fl_fn = outer
 }
 
 func fl_substitute(src: []u8, di: u32, use: u32, name: u32) -> u32 {
