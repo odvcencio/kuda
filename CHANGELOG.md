@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ARM64 stores to indexed fields at offsets of 16 MiB or more could write part of the field offset in place of a constant. This affected all four integer widths.
 - A caller could take a channel item or a free cell ahead of an older waiter. The default scheduler now admits waiting receivers and senders in order, with separate queues for each direction.
 - Verifying a package after its imports could read child links from a previous syntax tree and stop with a slice bounds error. Hidden nodes and comments now clear their links on reuse.
 
