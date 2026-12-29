@@ -243,7 +243,12 @@ var highSeq: i64
 
 var highClosed: [256]i64
 
-// Cached RLIMIT_NOFILE soft limit (0 if unavailable).
+var highBucketSeq: [1024]i64
+
+// Cached RLIMIT_NOFILE soft limit. nofileKnown distinguishes a real 0 limit
+// from an unavailable getrlimit result.
+var nofileKnown: bool
+
 var nofileLimit: usize
 
 struct RingPlace {
@@ -330,7 +335,8 @@ func Rings() {
     advisePages(stacks as usize, capacity * stackBytes() + room, 15)
     tables = stacks + ((capacity * stackBytes()) as u64)
     var lim: [2]u64
-    if getLimit(7, (&lim) as usize) == 0 && lim[0] > 0 {
+    if getLimit(7, (&lim) as usize) == 0 {
+        nofileKnown = true
         nofileLimit = lim[0] as usize
     }
     for w in 0..workerCount() {
@@ -1150,8 +1156,15 @@ func expire(w: usize, now: u64) {
         s.expired = true
         if s.state == Sleeping {
             ready(i)
-        } else if s.state == Moving && mine.on {
-            cancel(i, ETIMEDOUT)
+        } else if s.state == Moving {
+            if mine.on {
+                cancel(i, ETIMEDOUT)
+            } else {
+                if s.reason == 0 {
+                    s.reason = ETIMEDOUT
+                }
+                listed = true
+            }
         } else {
             listed = true
         }
@@ -1452,14 +1465,19 @@ func highShutting(fd: i32) -> bool {
     return false
 }
 
-// Called under the lock. True if fd completed a close since seen.
-func highClosedSince(fd: i32, seen: i64) -> bool {
+// Called under the lock. True if fd completed a close since (seen, seenB).
+// Exact for <= HighLog closes; beyond HighLog, uses the per-bucket counter
+// when seenB >= 0 so unrelated closes never cause Close() to leak a live FD.
+func highClosedSince(fd: i32, seen: i64, seenB: i64) -> bool {
     let cur = atomic.load_i64(&highSeq)
     if cur == seen {
         return false
     }
     if cur < seen || (cur - seen) > (HighLog as i64) {
-        return true
+        if seenB < 0 {
+            return true
+        }
+        return atomic.load_i64(&highBucketSeq[(fd as usize) & (Buckets - 1)]) != seenB
     }
     let want = (fd as i64) + 1
     var at = seen
@@ -1490,13 +1508,14 @@ func entering(fd: i32) -> !i64 {
     var era: i64
     if (fd as usize) >= Guarded {
         let seen = atomic.load_i64(&highSeq)
+        let seenB = atomic.load_i64(&highBucketSeq[(fd as usize) & (Buckets - 1)])
         if highShutting(fd) {
             pass()
             fail 9
         }
         acquire()
         era = eraOf(fd)
-        let gone = closingNow(era) || highClosedSince(fd, seen)
+        let gone = closingNow(era) || highClosedSince(fd, seen, seenB)
         if !gone {
             slots[current].watching = fd
             slots[current].invalidated = false
@@ -1734,6 +1753,9 @@ func waitEra(fd: i32, events: u64, until: u64, era: i64) -> !void {
     s.mark = 0
     flights[bucket] -= 1
     answer()
+    if s.reason == ETIMEDOUT {
+        fail 110
+    }
     if left(fd, era) {
         fail 9
     }
@@ -1951,24 +1973,35 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
     } else if mine.multi && bells[workerIndex()] >= 0 {
         reserved += 1
     }
-    if nofileLimit != 0 && (count > nofileLimit || count + reserved > nofileLimit) {
+    if nofileKnown && (count > nofileLimit || count + reserved > nofileLimit) {
         fail 22
     }
     let start = current * Batch
     // Snapshot descriptor eras before acquiring the lock so a caller blocked
     // behind Close's final closeFD observes the closing/prior era, not a reuse.
+    // Reuse the first snapshot for duplicate descriptors in the same call.
     let seenHigh = atomic.load_i64(&highSeq)
     for i in 0..count {
         let fd = fds[i]
         batches[start + i] = (fd as u32 as u64) | ((events[i] as u64) << 32)
-        if fd >= 0 && (fd as usize) >= Guarded {
-            if highShutting(fd) {
-                pollEras[start + i] = 1
-            } else {
-                pollEras[start + i] = 0
+        var dup = false
+        for prev in 0..i {
+            if fds[prev] == fd {
+                pollEras[start + i] = pollEras[start + prev]
+                dup = true
+                break
             }
-        } else {
-            pollEras[start + i] = eraOf(fd)
+        }
+        if !dup {
+            if fd >= 0 && (fd as usize) >= Guarded {
+                if highShutting(fd) {
+                    pollEras[start + i] = 1
+                } else {
+                    pollEras[start + i] = 0
+                }
+            } else {
+                pollEras[start + i] = eraOf(fd)
+            }
         }
     }
     // Register in the same critical section as Close. Until this worker
@@ -1977,7 +2010,7 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
     let base = workerIndex() * Buckets
     for i in 0..count {
         let fd = fds[i]
-        if fd >= 0 && (fd as usize) >= Guarded && highClosedSince(fd, seenHigh) {
+        if fd >= 0 && (fd as usize) >= Guarded && highClosedSince(fd, seenHigh, -1) {
             pollEras[start + i] = 1
         }
         flights[base + ((fd as u32 as usize) & (Buckets - 1))] += 1
@@ -2042,11 +2075,12 @@ func Close(fd: i32) {
         atomic.add_i64(&mut eras[fd as usize], 1)
     } else {
         let seen = atomic.load_i64(&highSeq)
+        let seenB = atomic.load_i64(&highBucketSeq[(fd as usize) & (Buckets - 1)])
         if highShutting(fd) {
             return
         }
         acquire()
-        if closingNow(eraOf(fd)) || highClosedSince(fd, seen) {
+        if closingNow(eraOf(fd)) || highClosedSince(fd, seen, seenB) {
             release()
             return
         }
@@ -2068,6 +2102,7 @@ func Close(fd: i32) {
     if directEra {
         atomic.add_i64(&mut eras[fd as usize], 1)
     } else {
+        atomic.add_i64(&mut highBucketSeq[(fd as usize) & (Buckets - 1)], 1)
         let seq = atomic.load_i64(&highSeq)
         highClosed[(seq as usize) & (HighLog - 1)] = (fd as i64) + 1
         atomic.store_i64(&mut highSeq, seq + 1)
