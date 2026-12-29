@@ -17,11 +17,17 @@ const (
     PtGnuStack: usize = 0x6474e551
     PfRX: usize = 5
     PfRW: usize = 6
+    HugePageSize: usize = 2097152
+    HugePageMask: usize = 2097151
+    MadvHugePage: usize = 14
+    ThpThreshold: usize = 262144
 )
 
 var image: [16777216]u8
 
 var pc: usize = ElfStart
+
+var thpHinted: bool
 
 var bss: usize = 256
 
@@ -72,7 +78,80 @@ func slot(n: usize) -> usize {
     return frame
 }
 
+func adviseHugeSpan(start: usize, size: usize) {
+    if size < HugePageSize || start > 0 - size {
+        return
+    }
+    let end = start + size
+    let alignedStart = (start + HugePageMask) & (0 - HugePageSize)
+    if alignedStart < start || alignedStart >= end {
+        return
+    }
+    let alignedLen = (end - alignedStart) & (0 - HugePageSize)
+    if alignedLen >= HugePageSize {
+        os.madvise(alignedStart, alignedLen, MadvHugePage)
+    }
+}
+
+func hintHugePages() {
+    if thpHinted {
+        return
+    }
+    thpHinted = true
+    if darwin || windows || ios {
+        return
+    }
+    let imgStart = (&image[0]) as usize
+    adviseHugeSpan(imgStart, image.len)
+    let storStart = (&storage[0]) as usize
+    adviseHugeSpan(storStart, storage.len)
+    let tokStart = (&tokens[0]) as usize
+    let tokEnd = (&tokens[tokens.len - 1]) as usize
+    if tokEnd > tokStart {
+        adviseHugeSpan(tokStart, tokEnd - tokStart)
+    }
+}
+
 func patch(at: usize, value: usize, width: usize) {
+    if width == 4 {
+        if at > image.len - 4 {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        image[at + 1] = (value >> 8) as u8
+        image[at + 2] = (value >> 16) as u8
+        image[at + 3] = (value >> 24) as u8
+        return
+    }
+    if width == 8 {
+        if at > image.len - 8 {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        image[at + 1] = (value >> 8) as u8
+        image[at + 2] = (value >> 16) as u8
+        image[at + 3] = (value >> 24) as u8
+        image[at + 4] = (value >> 32) as u8
+        image[at + 5] = (value >> 40) as u8
+        image[at + 6] = (value >> 48) as u8
+        image[at + 7] = (value >> 56) as u8
+        return
+    }
+    if width == 1 {
+        if at >= image.len {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        return
+    }
+    if width == 2 {
+        if at > image.len - 2 {
+            problem("native patch overflow")
+        }
+        image[at] = value as u8
+        image[at + 1] = (value >> 8) as u8
+        return
+    }
     if at > image.len || width > image.len - at {
         problem("native patch overflow")
     }
@@ -133,13 +212,31 @@ func raw(s: []u8) {
 }
 
 func int32(n: usize) {
-    patch(pc, n, 4)
-    pc += 4
+    let at = pc
+    if at > image.len - 4 {
+        problem("native patch overflow")
+    }
+    image[at] = n as u8
+    image[at + 1] = (n >> 8) as u8
+    image[at + 2] = (n >> 16) as u8
+    image[at + 3] = (n >> 24) as u8
+    pc = at + 4
 }
 
 func int64(n: usize) {
-    patch(pc, n, 8)
-    pc += 8
+    let at = pc
+    if at > image.len - 8 {
+        problem("native patch overflow")
+    }
+    image[at] = n as u8
+    image[at + 1] = (n >> 8) as u8
+    image[at + 2] = (n >> 16) as u8
+    image[at + 3] = (n >> 24) as u8
+    image[at + 4] = (n >> 32) as u8
+    image[at + 5] = (n >> 40) as u8
+    image[at + 6] = (n >> 48) as u8
+    image[at + 7] = (n >> 56) as u8
+    pc = at + 8
 }
 
 func imm(n: usize) {
@@ -248,6 +345,9 @@ func here(at: usize) {
 
 // The current position, as a target for jumps.
 func label() -> usize {
+    if !thpHinted && (pc > ThpThreshold || filled > ThpThreshold) {
+        hintHugePages()
+    }
     settle()
     labelPC = pc
     return pc
