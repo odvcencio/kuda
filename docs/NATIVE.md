@@ -969,6 +969,8 @@ stack. Closures cannot escape their scope. The iterator chain uses no heap
 storage. Use `enumerate()` after a filter to number only the items that
 pass. Functions can return tuples of up to 16 fields. Destructure a tuple
 with `let (x,y) = pair` or read individual fields with `pair.f0` and `pair.f1`.
+A build with `kuda build -o` reads the elements only with `let (x,y) = pair`. See
+"Tuples" in `kudac/standalone/README.md`.
 
 For typed failures, declare a return type such as `u8 ! Bad`. Use `fail`
 with a unit, tuple or record variant. The `?` operator preserves the
