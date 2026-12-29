@@ -571,7 +571,10 @@ destination. A listed event needs an edge from the current state.
 Normal return always needs one. Other events leave the state unchanged.
 Every edge must be reachable. Use `forever` inside a check to require a
 reachable loop with no normal exit. Use `fail` edges to constrain error
-exits. Both sides of a branch may be explored, even for correlated tests.
+exits. A numeric failure must stay nonzero in its 32-bit error slot.
+Use a declared error variant or propagate a fallible result with `?` when
+the compiler cannot establish that bound. Both sides of a branch may
+be explored, even for correlated tests.
 
 | Event | Meaning |
 |---|---|
@@ -598,6 +601,14 @@ List required entry permits after a function name, as in
 Acquisitions must follow declaration order, including through selected
 callees. Check each task separately. The checker rejects an inline
 `par` group in a selected function.
+
+A long-running service may finish a request without returning. Put
+`idle 1 give.gate` inside its scheduled check to mark the transition
+`1 give.gate 0` as the end of one cycle. It must release the last
+permit and return to state zero. Every reachable program point,
+including the code after that edge, must be able to reach a release
+marked this way or exit. A loop on another branch cannot borrow a
+release just because it has the same protocol state.
 
 The scheduler interleaves the listed tasks' projected transitions. A
 busy permit blocks acquisition. Returning or failing resets a task to

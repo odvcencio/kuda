@@ -13,6 +13,8 @@ struct Protocol {
     routine: usize,
     visits: usize,
     lowestTake: usize,
+    idleFrom: usize,
+    idleEvent: str,
     closed: bool,
     argStart: usize,
     argEnd: usize,
@@ -178,6 +180,19 @@ func protocolRow(fields: []str) {
     }
     if protocolCount == 0 {
         invalidProtocol("expected check and a qualified function name")
+    }
+    if first == "idle" {
+        if fields.len != 3 || protocols[protocolCount].idleEvent != "" {
+            invalidProtocol("expected one idle STATE give.PERMIT")
+        }
+        let event = fields[2]
+        let from = protocolState(fields[1])
+        if from == 0 || !event.starts_with("give.") || permitBit(event.bytes()[5..event.len].as_str()) == 0 {
+            invalidProtocol("idle needs a release from a nonzero state")
+        }
+        protocols[protocolCount].idleFrom = from
+        protocols[protocolCount].idleEvent = event
+        return
     }
     if first == "args" {
         if fields.len != 3 || effectBindingCount == effectBindings.len {
@@ -535,16 +550,23 @@ func rejectZeroFail(at: usize, end: usize) {
     if tracingProtocol == 0 {
         return
     }
-    var lit = at
-    var stop = end
-    while stop > lit + 1 && tokens[lit].word == "(" && partner(lit) == stop - 1 {
-        lit += 1
-        stop -= 1
+    // A numeric failure is stored in a 32-bit slot. A wide value can
+    // narrow to success even when it compares unequal to zero.
+    let x = knownIn(at, end, I32)
+    if x.ok && x.lo <= x.hi {
+        if x.lo == x.hi {
+            if x.lo as i32 != 0 {
+                return
+            }
+            protocolLine = tokens[at].line
+            invalidProtocol("fail 0 stores success code")
+        }
+        if (x.lo > 0 && x.hi <= 4294967295) || (x.hi < 0 && x.lo >= -4294967295) {
+            return
+        }
     }
-    if tokens[lit].kind == 2 && lit + 1 == stop && number(tokens[lit].word) == 0 {
-        protocolLine = tokens[at].line
-        invalidProtocol("fail 0 stores success code")
-    }
+    protocolLine = tokens[at].line
+    invalidProtocol("numeric failure may store success code")
 }
 
 func protocolJump(at: usize, cond: usize, dest: usize) -> usize {
@@ -674,6 +696,10 @@ func permitAfter(event: str, item: EffectVisit, v: usize) -> usize {
 func verifyProjection(end: usize) {
     let p = protocols[tracingProtocol]
     let scheduled = taskStart(p)
+    var idleSeen = false
+    if p.idleEvent != "" && !scheduled {
+        invalidProtocol("idle requires a scheduled task")
+    }
     visitCount = 0
     for i in 0..visitSlots.len {
         visitSlots[i] = 0
@@ -770,6 +796,15 @@ func verifyProjection(end: usize) {
         }
         if scheduled {
             taskStep(v, next, held, event, observed)
+            // This edge finishes a service cycle. Still visit its successor:
+            // a permanent stall after releasing must fail independently.
+            if p.idleEvent != "" && item.state == p.idleFrom && event == p.idleEvent {
+                if !found || held != 0 || next != 0 {
+                    protocolRefuse("idle must release the last permit into state zero", event, v)
+                }
+                drain[v] = true
+                idleSeen = true
+            }
         }
         if leaving {
             if scheduled {
@@ -789,6 +824,9 @@ func verifyProjection(end: usize) {
         }
     }
     if scheduled {
+        if p.idleEvent != "" && !idleSeen {
+            protocolRefuse("unreachable idle release", p.idleEvent, 0)
+        }
         // Check program-point drainability before taskStep's state-merged
         // transitions feed checkSchedules(), so a looping branch cannot
         // inherit another branch's release through a shared automaton state.
