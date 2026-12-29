@@ -1086,6 +1086,12 @@ loops, local arrays and records. The WebAssembly backend exports linear
 memory as `memory` when needed. A slice parameter takes two i32 values
 for the byte offset and element count. This backend rejects slice returns.
 
+Numeric array and slice views such as `xs[lo..hi]` use the original linear
+memory. The low bound is inclusive and the high bound is exclusive. Both bounds
+clip to `len`, and a reversed range (`lo > hi`) yields an empty view. Either
+bound may be omitted, defaulting to the start or end of the array. Incoming
+slice spans are validated in 64 bits so `ptr + len * stride` cannot wrap `i32`.
+
 ## Reproduce a Linux release
 
 Start from a clean Linux/amd64 checkout. Set `KUDA_BIN` to the absolute
