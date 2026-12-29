@@ -2117,7 +2117,7 @@ The build stops with a message that names the feature and the platform:
 | --- | --- |
 | `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64` |
 | `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
-| `--facts` and `kuda facts` | `--facts is not supported on darwin/arm64`. The system calls of a macOS program are not recorded, so its facts would be incomplete |
+| `--facts` and `kuda facts` | Supported on `darwin/arm64`; reports imported `libSystem` functions in place of Linux system calls |
 | Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
 
@@ -2167,13 +2167,14 @@ The table takes one page of 16 KiB in the file, so a small program has 33 KB
 instead of 17 KB. The start of a program takes 0.03 to 0.07 ms longer. In all
 it takes 1.0 to 1.5 ms on the Mac that we measured.
 
-The file uses the form that Apple calls chained fixups and declares macOS 11.0
-as the oldest version. We ran it on macOS 27.3.1 only.
+The file uses the form that Apple calls chained fixups and declares macOS 12.0
+as the oldest version (`DYLD_CHAINED_PTR_64_OFFSET` requires macOS 12). We ran
+it on macOS 27.3.1 only.
 
 This section is about `kuda build -o`. The other form of the command,
 `kuda build --target=native --platform=darwin/arm64 <file.kd> <output>`, builds
-kernels that only compute a number. Such a program still ends with a direct
-kernel call.
+kernels that only compute a number and also binds `_exit` from
+`libSystem.B.dylib` via chained fixups.
 
 ### Check a build on Linux
 
