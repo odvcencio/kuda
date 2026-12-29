@@ -20,6 +20,27 @@ grammar, runtime or standard library. Manifest paths are relative to the
 working directory. Only use a trusted library manifest. It defines the private
 Linux runtime and its system call interface.
 
+## Compile a shader graph
+
+The bundle includes Selena, a small shader graph, and its Kuda application.
+Run these commands from the extracted directory. Choose a new output path
+for `enamel`.
+
+```sh
+./bin/kuda check examples/selena/graph/scene.sel
+./bin/kuda build -o enamel examples/selena/graph/scene.sel
+./bin/kuda run examples/selena/graph
+```
+
+The build writes WGSL, Metal, and a schedule for compute, indirect mesh
+drawing and post-processing. The application uses `std.selena` to compile
+the same graph in memory and print the schedule. See `docs/SELENA_GRAPHS.md`
+for the input buffers, output format and memory budget.
+
+Use `./bin/kuda run examples/selena/compile` for a single material.
+The separate `examples/selena/dispatch` application runs a compute kernel
+on Metal when built for Apple Silicon.
+
 ## Get help
 
 `kuda help`, `kuda --help` and `kuda -h` print one line for each command and
@@ -806,6 +827,11 @@ Use `os.windows()` to test the target. For a path from the command line,
 returns the original string on Unix or when no conversion is needed.
 A nonempty input returns an empty string if conversion needs a larger
 buffer. Validate project members separately from this conversion.
+
+The Windows compiler selects `windows/amd64` for a native build by
+default. For example, run `kuda.exe build -o enamel.exe examples\selena\graph`
+from the project root. The Selena driver accepts both slash styles when
+looking up shaders beside a graph.
 
 File replacement uses write-through moves.
 Directory sync checks the directory but cannot flush it as on Linux.
