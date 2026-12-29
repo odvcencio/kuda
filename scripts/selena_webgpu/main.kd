@@ -97,7 +97,26 @@ func cameraControls(page: &Page, first: usize) -> usize uses /net:rw, /rand:ro, 
     return restored
 }
 
-func exercise(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+// Count new completions, excluding the paused reference and any camera input.
+// The browser may finish additional frames before it receives the pause.
+func playback(page: &Page, first: usize, frames: usize) -> usize uses /net:rw, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if first == 0 || !gesture(page.play, 0) {
+        return 0
+    }
+    let start = clock.mono_ns()
+    let running = waitFor(page, "playing", first + frames)
+    if running == 0 || !gesture(page.play, 0) {
+        return 0
+    }
+    let elapsed = (clock.mono_ns() - start) / 1000000
+    let paused = waitFor(page, "paused", running)
+    if paused != 0 {
+        println("Playback completed {} new frames. The play and pause inputs were {} ms apart.", paused - first, elapsed)
+    }
+    return paused
+}
+
+func exercise(page: &Page, dir: str, frames: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let first = waitFor(page, "paused", 1)
     if first == 0 || !backing(page, 1024) {
         return false
@@ -126,18 +145,7 @@ func exercise(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, 
         return false
     }
     let ready = cameraControls(page, reset)
-    if ready == 0 {
-        return false
-    }
-    if !gesture(page.play, 0) {
-        eprintln("Could not activate playback.")
-        return false
-    }
-    let running = waitFor(page, "playing", ready + 4)
-    if running == 0 || !gesture(page.play, 0) {
-        return false
-    }
-    let paused = waitFor(page, "paused", running)
+    let paused = playback(page, ready, frames)
     if paused == 0 {
         return false
     }
@@ -182,16 +190,9 @@ func exercise(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, 
 }
 
 // Exercise more than three submissions so every staging slot can be reused.
-func checkFeedback(page: &Page) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func checkFeedback(page: &Page, frames: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let first = waitFor(page, "paused", 1)
-    if first == 0 || !gesture(page.play, 0) {
-        return false
-    }
-    let running = waitFor(page, "playing", first + 4)
-    if running == 0 || !gesture(page.play, 0) {
-        return false
-    }
-    let final = waitFor(page, "paused", running)
+    let final = playback(page, first, frames)
     if final == 0 {
         return false
     }
@@ -200,7 +201,7 @@ func checkFeedback(page: &Page) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/s
 }
 
 // Attach only to the new blank target and leave the runner's browser open.
-func inspect(navigation: str, dir: str, expected: []u8, feedback: ?u64) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func inspect(navigation: str, dir: str, expected: []u8, feedback: ?u64, frames: usize) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let created = command("Target.createTarget", "{\"url\":\"about:blank\"}")
     let target = plain(field(created, "targetId"))
     if !identifier(target) {
@@ -240,9 +241,25 @@ func inspect(navigation: str, dir: str, expected: []u8, feedback: ?u64) -> bool 
         return checkPixel(&page, expected)
     }
     if feedback.has_val {
-        return checkFeedback(&page)
+        return checkFeedback(&page, frames)
     }
-    return exercise(&page, dir)
+    return exercise(&page, dir, frames)
+}
+
+// The counter in feedback word zero is a u32 and starts at one.
+func playbackFrames(value: str) -> usize {
+    let n = text.ParseUint(value.bytes()) ?? 0
+    if n < 4 || n > 4294967294u64 {
+        return 0
+    }
+    return n as usize
+}
+
+test "playback reuses a frame slot and keeps the initial feedback frame in range" {
+    assert(playbackFrames("4") == 4 && playbackFrames("600") == 600)
+    assert(playbackFrames("3") == 0 && playbackFrames("0") == 0)
+    assert(playbackFrames("-1") == 0 && playbackFrames("4.5") == 0)
+    assert(playbackFrames("4294967295") == 0 && playbackFrames("18446744073709551616") == 0)
 }
 
 func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -255,18 +272,36 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
     if windows {
         from += 1
     }
+    var frames = 4usize
+    let explicitFrames = os.argc() > from && os.argv(from) == "--frames"
+    if explicitFrames {
+        if os.argc() <= from + 1 {
+            eprintln("Supply a minimum number of playback frames after --frames.")
+            return 2
+        }
+        frames = playbackFrames(os.argv(from + 1))
+        if frames == 0 {
+            eprintln("Expected 4 to 4294967294 playback frames.")
+            return 2
+        }
+        from += 2
+    }
     let pixel = os.argc() > from && os.argv(from) == "--pixel"
+    if pixel && explicitFrames {
+        eprintln("--pixel checks a paused graph. Use --frames with playback or --feedback.")
+        return 2
+    }
     let feedback = os.argc() > from && os.argv(from) == "--feedback"
     if pixel || feedback {
         from += 1
     }
     let n = os.argc() - from
     if (pixel && n != 4 && n != 5 && n != 7 && n != 8 && n != 13 && n != 14) || (feedback && n != 2 && n != 3) || (!pixel && !feedback && n != 2) {
-        eprintln("kuda run scripts/selena_webgpu -- [--windows] /absolute/index.html NEW_DIRECTORY")
+        eprintln("kuda run scripts/selena_webgpu -- [--windows] [--frames N] /absolute/index.html NEW_DIRECTORY")
         eprintln("kuda run scripts/selena_webgpu -- [--windows] --pixel /absolute/scene.html R G B [COUNT]")
         eprintln("Give two RGB triples to check the center before and after a resize.")
         eprintln("Give four RGB triples to check upper left, upper right, lower left and lower right.")
-        eprintln("kuda run scripts/selena_webgpu -- [--windows] --feedback /absolute/scene.html WORD1 [COUNT]")
+        eprintln("kuda run scripts/selena_webgpu -- [--windows] [--frames N] --feedback /absolute/scene.html WORD1 [COUNT]")
         eprintln("kuda run scripts/selena_webgpu -- --compare native.png canvas.png")
         return 2
     }
@@ -335,7 +370,7 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
         eprintln("Browser WebSocket upgrade failed.")
         return 1
     }
-    if (dir != "" && fs.mkdir_all(dir).err != 0) || !inspect(navigation, dir, rgb[..size], word1) {
+    if (dir != "" && fs.mkdir_all(dir).err != 0) || !inspect(navigation, dir, rgb[..size], word1, frames) {
         eprintln("WebGPU browser verification failed.")
         return 1
     }
