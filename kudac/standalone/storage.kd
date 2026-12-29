@@ -1,0 +1,157 @@
+pkg main
+
+// Native checkpoints keep the element stride, including record alignment.
+// They never serialize addresses, discriminants or the contents of padding.
+// Classify a shared type once, even if it occurs many times in a record.
+const (
+    Inspecting: u8 = 1
+    PlainData: u8 = 2
+    CheckedData: u8 = 3
+)
+var checkpointKind: [16384]u8
+var checkpointShape: [16384]str
+
+func classifyCheckpoint(t: usize, at: usize) -> u8 {
+    if t >= Byte && t <= F64 { return PlainData }
+    if t == Bool { return CheckedData }
+    let k = types[t].kind
+    if checkpointKind[t] == Inspecting || (k != Record && k != Array) || types[t].size == 0 {
+        typeError(at,"fixed, nonempty numeric or bool storage",t)
+    }
+    if types[t].size > 0x60000000 { errorAt(at,"KD2907 type is larger than the target layout range") }
+    if checkpointKind[t] != 0 { return checkpointKind[t] }
+    checkpointKind[t] = Inspecting
+    var kind = PlainData
+    if k == Array {
+        kind = classifyCheckpoint(types[t].elem,at)
+    } else {
+        var size: usize = 0
+        for j in 0..types[t].fields {
+            let m = members[types[t].first+j]
+            if classifyCheckpoint(m.ty,at) == CheckedData || size != m.offset { kind = CheckedData }
+            size = m.offset+types[m.ty].size
+        }
+        if size != types[t].size { kind = CheckedData }
+    }
+    checkpointKind[t] = kind
+    return kind
+}
+
+// Descriptors live with other immutable literals. Plain numeric data needs
+// none. Each entry is (offset, operation): 0 checks a bool, 1..7 clears
+// alignment bytes, and >=8 repeats a nested list of that many bytes.
+// Describe an array once, regardless of its length.
+func checkpointWord(n: usize) {
+    if written > spellings.len-4 { full(pos,spellings.len,"bytes of literals") }
+    for i in 0..4 { spellings[written+i] = (n >> (i*8)) as u8 }
+    written += 4
+}
+func checkpointFields(t: usize, base: usize) {
+    if t == Bool {
+        checkpointWord(base)
+        checkpointWord(0)
+        return
+    }
+    if checkpointKind[t] != CheckedData { return }
+    if types[t].kind == Array {
+        checkpointWord(base)
+        let patchAt = written
+        checkpointWord(0)
+        checkpointWord(types[t].length)
+        checkpointWord(types[types[t].elem].size)
+        let begin = written
+        checkpointFields(types[t].elem,0)
+        let end = written
+        written = patchAt
+        checkpointWord(end-begin)
+        written = end
+        return
+    }
+    var size: usize = 0
+    for j in 0..types[t].fields {
+        let m = members[types[t].first+j]
+        if m.offset > size {
+            checkpointWord(base+size)
+            checkpointWord(m.offset-size)
+        }
+        checkpointFields(m.ty,base+m.offset)
+        size = m.offset+types[m.ty].size
+    }
+    if types[t].size > size {
+        checkpointWord(base+size)
+        checkpointWord(types[t].size-size)
+    }
+}
+func checkpointLayout(t: usize) -> []u8 {
+    if t != Bool && checkpointKind[t] != CheckedData { return b"" }
+    if checkpointShape[t].len == 0 {
+        let start = written
+        checkpointWord(types[t].size)
+        checkpointFields(t,0)
+        checkpointShape[t] = spellings[start..written].as_str()
+    }
+    return checkpointShape[t].bytes()
+}
+
+// Only these two runtime calls receive byte views. Snapshot each slice
+// before evaluating the next argument; never alter the caller's descriptor.
+func checkpointCall(name: str) -> usize {
+    let site = pos-1
+    let close = tokens[pos].mate
+    let sizeOnly = name == "packed_size"
+    let pack = name == "pack"
+    var entry = "checkpointRead"
+    if pack { entry = "checkpointWrite" }
+    var f: usize = 0
+    if !sizeOnly {
+        let d = lookup(systemNS,entry)
+        if d == 0 { errorAt(site,"checkpoint operations need the native storage runtime") }
+        f = instance(d,noTypes)
+    }
+    var args: [3]Argument
+    var elem: usize = 0
+    need("(")
+    for i in 0..2 {
+        if (i != 0 && !take(",")) || is(")") { errorAt(site,join("KD2006 wrong number of arguments to storage.",name,"")) }
+        let at = pos
+        let t = value(0)
+        let dst = !sizeOnly && i == 0
+        let typed = sizeOnly || (pack && i == 1) || (!pack && i == 0)
+        let bytes = sliceType(Byte,dst)
+        if types[t].kind != View || (dst && !writableBorrow(t)) || (!typed && types[t].elem != Byte) {
+            if !typed { typeError(at,typeName(bytes),t) }
+            if dst { typeError(at,"[]mut T",t) }
+            typeError(at,"[]T",t)
+        }
+        let p = slot(16)
+        storeAt(p,t)
+        if typed {
+            elem = types[t].elem
+            classifyCheckpoint(elem,at)
+            reload(p-8)
+            if !stacked { settle() }
+            // A well-formed numeric slice already spans this many bytes
+            // in memory, so the product fits in a native address.
+            multiply(0,0,types[elem].size,true)
+            if sizeOnly {
+                take(",")
+                if !is(")") { errorAt(site,"KD2006 wrong number of arguments to storage.packed_size") }
+                need(")")
+                place = false
+                return U64
+            }
+            save(p-8)
+        }
+        addr(p)
+        args[i] = keepArgument(f,i,bytes,0,close)
+    }
+    take(",")
+    if !is(")") { errorAt(site,join("KD2006 wrong number of arguments to storage.",name,"")) }
+    need(")")
+    literal(checkpointLayout(elem))
+    args[2] = keepArgument(f,2,sliceType(Byte,false),0,close)
+    callToken = site
+    let result = emitCall(f,args[..],0)
+    callToken = 0
+    return result
+}
