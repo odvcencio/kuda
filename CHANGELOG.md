@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `https.Do` and `https.DoFrom` no longer send every field of `extra_headers` to the server that a redirect names. After a redirect to another host or to another port, only `Accept`, `Accept-Language`, `Content-Type`, `Content-Language`, `Content-Encoding` and `User-Agent` go along. Before, an `Authorization` or `Cookie` field for the first host also went to the second one.
+  - A redirect on the same host and port carries every field, as before. `https.Get` and `https.GetFrom` send no fields of the caller, so they are the same.
+  - A field outside that list, also one without a secret, no longer reaches the second host. Send the request to that host's URL to give it the field.
+  - The request body still goes along after a `301`, `302`, `307` or `308`, also to another host.
 - A tape that a program built with `--tape` records no longer holds the whole environment. It keeps only the variables that the program names in a call `os.env("NAME")`, in its own functions, its packages or the runtime. Tapes are made to be sent to someone else, and every tape so far held all variables of the shell, with their keys and passwords, even if the program read none. Tapes that you already have still hold them: `kuda tape list` now prints their names.
   - A program that computes a name, as in `os.env(os.argv(1))`, no longer builds with `--tape` alone. The message names the file and the line. Add `--tape-env=NAME,...` to keep the variables with these names, or `--tape-env=all` to keep the whole environment as before.
   - In a tape build `os.env` finds the kept variables and no others, so a recording and its replay agree. A child of `proc.run` or `proc.spawn` still gets the whole environment.

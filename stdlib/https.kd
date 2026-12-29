@@ -847,12 +847,53 @@ func validateExtraHeaders(extra: []u8) -> bool {
     return true
 }
 
-func appendExtraHeaders(r: &mut Request, extra: []u8) -> bool {
+// Fields that say what the client takes and how to read the body. After a
+// redirect to another host or port, only these fields of the caller go along.
+// Any other field, such as Authorization, Cookie or X-Api-Key, can hold a
+// secret that is for the first host only.
+func portable(name: []u8) -> bool {
+    return same(name, b"accept") || same(name, b"accept-language") || same(name, b"content-type") || same(name, b"content-language") || same(name, b"content-encoding") || same(name, b"user-agent")
+}
+
+// Is this host and port another place than the one of the first request?
+func elsewhere(host: []u8, port: u32, home: []u8, homePort: u32) -> bool {
+    return port != homePort || !same(host, home)
+}
+
+// Put the rows of `extra` whose names are portable. `extra` is valid.
+func appendPortable(r: &mut Request, extra: []u8) -> bool {
+    var pos: usize = 0
+    while pos < extra.len {
+        var end = pos
+        while end < extra.len && extra[end] != 13 {
+            end += 1
+        }
+        let row = extra[pos..end]
+        var colon: usize = 0
+        while colon < row.len && row[colon] != 58 {
+            colon += 1
+        }
+        if portable(row[0..colon]) {
+            if !tryPut(r, row) || !tryPut(r, b"\r\n") {
+                return false
+            }
+        }
+        pos = end + 2
+    }
+    return true
+}
+
+// Put the fields of the caller. `away` says that the request goes to another
+// host or port than the first one.
+func appendExtraHeaders(r: &mut Request, extra: []u8, away: bool) -> bool {
     if extra.len == 0 {
         return true
     }
     if !validateExtraHeaders(extra) {
         return false
+    }
+    if away {
+        return appendPortable(r, extra)
     }
     if !tryPut(r, extra) {
         return false
@@ -865,7 +906,7 @@ func appendExtraHeaders(r: &mut Request, extra: []u8) -> bool {
     return true
 }
 
-func requestWith(c: &mut Client, method: []u8, extra_headers: []u8, req_body: []u8) -> void ! (HttpErr | tls.TlsErr | Errno) uses /net:rw, /clock:ro {
+func requestWith(c: &mut Client, method: []u8, extra_headers: []u8, req_body: []u8, away: bool) -> void ! (HttpErr | tls.TlsErr | Errno) uses /net:rw, /clock:ro {
     if !validMethod(method) {
         fail HttpErr.Head
     }
@@ -906,7 +947,7 @@ func requestWith(c: &mut Client, method: []u8, extra_headers: []u8, req_body: []
             fail HttpErr.Head
         }
     }
-    if !appendExtraHeaders(&mut r, extra_headers) || !tryPut(&mut r, b"\r\n") {
+    if !appendExtraHeaders(&mut r, extra_headers, away) || !tryPut(&mut r, b"\r\n") {
         fail HttpErr.Head
     }
     tls.Write(&mut c.conn, c.fd, r.b[0..r.n])?
@@ -1092,6 +1133,9 @@ func openDo(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_bo
     }
     c.dialNs = 0
     c.handshakeNs = 0
+    // The fields of the caller are for this host and port.
+    let home = url[c.host..c.hostEnd]
+    let homePort = c.port
     var curMethod = method
     var curBody = req_body
     for hop in 0..MAX_REDIRECTS + 1 {
@@ -1101,7 +1145,8 @@ func openDo(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_bo
         tls.Connect(&mut c.conn, c.fd, c.url[c.host..c.hostEnd], roots, PATIENCE)?
         c.dialNs += connected - start
         c.handshakeNs += clock.mono_ns() - connected
-        requestWith(c, curMethod, extra_headers, curBody)?
+        let away = elsewhere(c.url[c.host..c.hostEnd], c.port, home, homePort)
+        requestWith(c, curMethod, extra_headers, curBody, away)?
         let body = readHead(c)?
         let h = parseHead(c, body)?
         c.at = body
@@ -1153,6 +1198,9 @@ func open(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (Http
 // DoFrom sends a custom HTTPS request using the caller's trust store and
 // optional address override. It returns the HTTP status code without failing
 // on non-200 responses so callers can inspect the status and read the body.
+// It follows one redirect. If the redirect goes to another host or port, only
+// the fields of `extra_headers` that `portable` names go along, so a field
+// such as Authorization or Cookie reaches the first host only.
 func DoFrom(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8, roots: []u8, address: str) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
     hangUp(c)
     c.part = Part.Closed
@@ -1166,6 +1214,7 @@ func DoFrom(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_bo
 
 // Do sends a custom HTTPS request verified against the system trust store and
 // returns the HTTP status code without failing on non-200 responses.
+// It follows one redirect with the rule of DoFrom for `extra_headers`.
 func Do(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
     resetHead(c)
     let roots = x509.SystemRoots()?
@@ -1435,4 +1484,40 @@ func alert(code: u8) -> str {
         112 => "TLS: the server does not know the host name",
         _ => "TLS: the server ended the connection with an alert",
     }
+}
+
+test "the first host gets every field of the caller" {
+    var r: Request
+    assert(appendExtraHeaders(&mut r, b"Authorization: Bearer abc\r\nX-Api-Key: k", false))
+    assert(r.b[0..r.n] == b"Authorization: Bearer abc\r\nX-Api-Key: k\r\n")
+}
+
+test "another host gets only the fields that describe content" {
+    var r: Request
+    let extra = b"Authorization: Bearer abc\r\nAccept-Language: de\r\nX-Api-Key: k\r\ncontent-type: application/json\r\nCookie: a=b\r\nProxy-Authorization: Basic eA==\r\n"
+    assert(appendExtraHeaders(&mut r, extra, true))
+    assert(r.b[0..r.n] == b"Accept-Language: de\r\ncontent-type: application/json\r\n")
+}
+
+test "another host gets nothing if every field can hold a secret" {
+    var r: Request
+    assert(appendExtraHeaders(&mut r, b"Authorization: Bearer abc", true))
+    assert(r.n == 0)
+    assert(appendExtraHeaders(&mut r, b"", true))
+    assert(r.n == 0)
+}
+
+test "a field that is not valid is refused for both kinds of host" {
+    var r: Request
+    assert(!appendExtraHeaders(&mut r, b"Accept: a\nAuthorization: b", true))
+    assert(!appendExtraHeaders(&mut r, b"Accept: a\nAuthorization: b", false))
+    assert(r.n == 0)
+}
+
+test "another place is another host name or another port" {
+    assert(!elsewhere(b"API.Example.com", 443, b"api.example.com", 443))
+    assert(elsewhere(b"api.example.com", 8443, b"api.example.com", 443))
+    assert(elsewhere(b"evil.example.com", 443, b"api.example.com", 443))
+    assert(elsewhere(b"example.com", 443, b"api.example.com", 443))
+    assert(elsewhere(b"api.example.com.evil.test", 443, b"api.example.com", 443))
 }
