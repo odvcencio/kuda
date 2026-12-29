@@ -1,6 +1,6 @@
 # Selena Post-Processing and Color Grading
 
-Selena provides five on-demand post-processing and color-grading intrinsics
+Selena provides eight on-demand post-processing and color-grading intrinsics
 that emit identically to both WGSL and Metal via `librarySelection` (zero
 bytes emitted when unreferenced in a shader). Matching double-precision CPU
 reference functions live in [`std.selena`](../stdlib/selena/geometry/post.kd).
@@ -12,15 +12,20 @@ reference functions live in [`std.selena`](../stdlib/selena/geometry/post.kd).
 | `colorGrade(rgb: vec3, exposure: float, contrast: float, saturation: float) -> vec3` | `ColorGrade(rgb: Vec3, exposure: f64, contrast: f64, saturation: f64) -> Vec3` | Stop-based exposure (`exp2(clamp(exposure, -16.0, 16.0))`), contrast around `0.18` mid-grey pivot, and Rec. 709 saturation blend. |
 | `vignetteMask(uv: vec2, strength: float, softness: float) -> float` | `VignetteMask(uv: PostUV, strength: f64, softness: f64) -> f64` | Centered radial vignette attenuation in `[0.0, 1.0]`, reaching `1.0 - saturate(strength)` at corners. |
 | `chromaticOffset(uv: vec2, center: vec2, strength: float) -> vec2` | `ChromaticOffset(uv: PostUV, center: PostUV, strength: f64) -> PostUV` | Radial cubic chromatic aberration UV offset `(uv - center) * strength * dot(delta, delta)`. |
+| `ditherIGN(pixelCoord: vec2) -> float` | `DitherIGN(pixelCoord: PostUV) -> f64` | Interleaved gradient noise in `[0.0, 1.0)` for screen-space debanding. |
+| `ditherTriangular(pixelCoord: vec2, amount: float) -> float` | `DitherTriangular(pixelCoord: PostUV, amount: f64) -> f64` | Zero-mean triangular-PDF dither in `[-|amount|, +|amount|]` built from two `ditherIGN` taps. |
+| `fxaaLumaWeight(lCenter, lN, lS, lE, lW, edgeThresh, edgeMin, subpix) -> vec2` | `FXAALumaWeight(...) -> PostUV` | Cross-tap FXAA edge classifier and subpixel blend factor `(blendWeight, isHorizontal)`. |
 
-## Example
+## Examples
 
-Compile and check [`examples/selena/post/fxaa_bloom.sel`](../examples/selena/post/fxaa_bloom.sel):
+Compile and check [`examples/selena/post/fxaa_bloom.sel`](../examples/selena/post/fxaa_bloom.sel)
+and [`examples/selena/post/deband_resolve.sel`](../examples/selena/post/deband_resolve.sel):
 
 ```sh
 kuda selena --check examples/selena/post/fxaa_bloom.sel
 kuda selena --wgsl examples/selena/post/fxaa_bloom.sel
 kuda selena --metal examples/selena/post/fxaa_bloom.sel
+kuda selena --check examples/selena/post/deband_resolve.sel
 ```
 
 User-defined functions with the same name override the built-in intrinsic
