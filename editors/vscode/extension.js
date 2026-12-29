@@ -197,6 +197,7 @@ function registerProviders(add, request, caps, refresh) {
   if (caps.renameProvider) add(l.registerRenameProvider(selector, {
     async prepareRename(d, p) {
       const r = await at('prepareRename', d, p);
+      if (!r) throw new Error('There is no name here that can change.');
       return { range: range(r.range), placeholder: r.placeholder };
     },
     async provideRenameEdits(d, position, newName) {

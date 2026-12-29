@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `clock.sleep_ms` in a program with tasks waits and lets the other tasks run. In a Windows program without tasks it still returns at once.
   - A Windows program that uses the network through a library, such as `x.web` or `std.https`, now builds. Before, the build stopped with `unsupported Linux system call on Windows`.
   - A program that has no tasks has the same bytes as before.
+- `kuda lsp` answers `textDocument/definition`, `references`, `prepareRename`, `rename` and `completion` for `.kd` documents. It knows functions, methods, structs, enums, variants, fields, constants, package variables, parameters and locals, in all files of the package. See "Names" in `kudac/standalone/README.md`.
+  - Where the server is not sure what a name means, it answers `null` or an empty list.
+  - A rename changes every use in the package or nothing. The server checks the result before it answers. Otherwise it gives the error `-32602` with the reason, for example `the package already declares Sum`.
+  - Definition also finds a declaration in an imported package of the same module, if its folder is on disk.
+  - Completion lists at most 200 names, each with its type or signature. It works in a line that is not finished yet, such as `let a = point.`.
+- `kuda mcp` takes up to 262,144 bytes of source per call. The limit was 49,152 bytes. A message and a reply can have 1,048,576 bytes.
+
+### Changed
+
+- Hover in `kuda lsp` shows the name under the cursor: `next: Point` for a local or a parameter, `Point.x: i64` for a field, and for a declaration its signature and the comment above it. Before, it showed the signature of the function around the cursor for all of them. It still does that on a keyword, a literal and in a comment. On a name that the server does not know, such as `println`, hover is now empty.
 
 ### Fixed
 
@@ -33,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An array length that names a constant of text, `bool` or a float was 0, 1 or the bits of the float. It gets `KD2015`.
   - A tag with an operator in an enum without a signed type took only its first number: `enum E { A = 3 * 2, B }` had `A` = 3 and `B` = 6. The tag is computed now (6 and 7), and a tag outside the type of the enum gets `KD2003`.
   - A `bool` element of a table that negates a constant without a type, as in `[-B < 0]`, was refused with `KD2015`. It builds.
+- `kuda lsp` stopped with status 70 when the files of a package had more than 262,144 lines together.
 
 ### Security
 

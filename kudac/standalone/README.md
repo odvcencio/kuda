@@ -2166,12 +2166,12 @@ printf '%s\n' "$request" | ./bin/kuda mcp
 | | `kuda lsp` | `kuda mcp` |
 |---|---|---|
 | Framing | `Content-Length` header | One JSON object per line |
-| Largest message | 1,048,576 bytes | 65,536 bytes |
-| Largest source | 262,144 bytes per document, 128 open documents | 49,152 bytes per call |
-| Largest reply | 1,048,416 bytes | 131,072 bytes |
+| Largest message | 1,048,576 bytes | 1,048,576 bytes |
+| Largest source | 262,144 bytes per document, 128 open documents | 262,144 bytes per call |
+| Largest reply | 1,048,416 bytes | 1,048,576 bytes |
 | Status 0 | `shutdown`, then `exit` | End of input |
 | Status 1 | `exit` without `shutdown`, or end of input without `exit` | |
-| Files it reads | The other `.kd` files in the folder of a document | None |
+| Files it reads | The other `.kd` files in the folder of a document. For definition and hover also `kuda.toml` and the folder of an imported package, and for a rename the `.kdm` files in the folder | None |
 | Child processes | `kuda facts`, for `textDocument/codeLens` | `kuda font`, for the two font tools |
 
 A message or a reply above its limit gives the JSON-RPC error `-32602`, and the server reads the next message normally.
@@ -2181,7 +2181,12 @@ A message or a reply above its limit gives the JSON-RPC error `-32602`, and the 
 | Method | Answer |
 |---|---|
 | `textDocument/didOpen`, `didChange`, `didSave`, `didClose` | The first two publish diagnostics from the parser, `check` and `lint` |
-| `textDocument/hover` | The signature of a declaration |
+| `textDocument/hover` | The type of a local or a field, or the signature of a declaration and its comment |
+| `textDocument/definition` | The place where the name is declared, or `null` |
+| `textDocument/references` | Each use of the name in the package |
+| `textDocument/prepareRename` | The range of the name, or `null` if it cannot change |
+| `textDocument/rename` | The edits in each file of the package, or an error |
+| `textDocument/completion` | The fields and methods of a value, the variants of an enum, or the names in scope |
 | `textDocument/documentSymbol` | The declarations of the document |
 | `textDocument/formatting` | The formatted text, up to 131,072 bytes. A larger document gets no edits, and `kuda fmt` rejects it too |
 | `textDocument/codeLens` | See [Costs above each function](#costs-above-each-function) |
@@ -2189,6 +2194,8 @@ A message or a reply above its limit gives the JSON-RPC error `-32602`, and the 
 `initialize`, `initialized`, `shutdown` and `exit` work as the protocol says. Any other request gets `-32601`, and any other notification is ignored.
 
 The server announces `textDocumentSync: 2`, so a client can send only the text that changed. Positions count lines and UTF-16 units, as the protocol specifies.
+
+[Names](#names) describes the answers about names.
 
 The server applies the changes of a notification in order and then checks the document once. A change without a `range` replaces the whole text. If any range is outside the document, the server answers with `-32602` and applies none of the changes in that notification.
 
@@ -2214,6 +2221,92 @@ A document that the server cannot check completely gets one `KD1000` diagnostic 
 - 128 other documents are open. `textDocument/didClose` makes room for another one.
 
 If an edit makes a document too large, the server drops its text and repeats `KD1000` on each change. Send the full text or open the document again to bring it back.
+
+### Names
+
+The server knows what a name stands for: a function, a method, a struct, an enum, a variant, a field, a constant, a package variable, a type, a trait, a parameter or a local. Two locals with the same name in two functions are two names.
+
+With these two files in one folder, and the cursor on the `Sum` of `start.Sum()`:
+
+```kuda
+pkg demo
+
+struct Point { x: i64, y: i64 }
+
+// Sum adds both numbers.
+func (p: &Point) Sum() -> i64 {
+    return p.x + p.y
+}
+```
+
+```kuda
+pkg demo
+
+func total() -> i64 {
+    let start = Point.{ x: 1, y: 2 }
+    return start.Sum()
+}
+```
+
+| Request | Answer |
+|---|---|
+| Definition | `Sum` in the first file |
+| References | The `Sum` in `start.Sum()`, and with `includeDeclaration` also the declaration |
+| Rename to `Add` | Two edits, one in each file |
+| Hover | `func (p: &Point) Sum() -> i64`, and below it `Sum adds both numbers.` |
+| Hover on `start`, or on the `x` in `x: 1` | `start: Point`, or `Point.x: i64` |
+| Completion after `start.` | `x`, `y` and `Sum`, each with its type or signature |
+
+Completion after an enum, as in `Color.`, lists its variants. Anywhere else it lists the locals and parameters in scope, the declarations of the package and the keywords. It also works in a line that is not finished, such as `let a = start.`, if the rest of the document parses. A list holds at most 200 items. If there are more, `isIncomplete` is `true` and the list holds only names that begin like the word at the cursor.
+
+The other files of the package are those of the [diagnostics](#what-the-diagnostics-cover), with three differences:
+
+- A file that is open in the editor counts with the text in the editor, also before you save it.
+- Files that end in `_test.kd` count too, so a rename changes the tests.
+- Declarations of the same name in files for different platforms, such as `sound.linux.kd` and `sound.windows.kd`, are one name. A rename changes all of them. Definition goes to the one for the platform of the document, or for this machine if the document is for all platforms.
+
+Definition and hover also find a function, method or type of an imported package, if the package belongs to the same module and its folder is on disk. References and rename stay in one package. **If other packages use an exported name, change them yourself after a rename.**
+
+#### What has no answer
+
+The server never guesses. Where it is not sure, definition, hover and `prepareRename` answer `null`, and references and completion give an empty list. This holds for:
+
+- Keywords, literals, comments, built-in functions such as `println`, and the types of the language
+- Names from the standard library and from another module
+- A name that the package declares twice
+- A field or a method of a value whose type the server cannot tell
+- References to a name of the package while one of its files does not parse or cannot be read
+- A document that does not parse. Completion alone also works in one with a single unfinished line
+- `.kdm` documents
+
+Hover has one exception: on a keyword, a literal, a comment or a type such as `i64`, it shows the signature of the declaration around the cursor.
+
+#### When a rename is refused
+
+A rename changes each use or nothing. The server makes the edits, reads the result again and compares what each name means before and after. If it refuses the rename, the error `-32602` holds the reason:
+
+| Message | Meaning |
+|---|---|
+| `not a valid name: 2nd` | A name begins with a letter or `_`, and letters, digits and `_` follow |
+| `while is a word of the language` | A keyword, or a built-in name such as `print` or `Duration` that always means the built-in. A field, a method or a variant can be called `print` |
+| `the package already declares Sum`, `the function already has a local x`, `the type already has a member x` | The new name is taken. A field, a parameter or a local also cannot get the name of a declaration of the package |
+| `x would change what another name means` | The new name would hide another one, or another one would hide it. The other one can be a built-in function that the package calls, such as `min` |
+| `there is no name here that can change` | `prepareRename` answers `null` for the same place |
+| `main cannot change: a program starts at main` | Other names that stay are `self`, an `extern` function, a capability, a name that the package declares twice, and a method of a trait from another package. The message says which one it is |
+| `a file of the package cannot be read, so the rename could miss a use of Sum` | A file does not parse, or the package is too large. `a text with fields cannot be read` has the same effect: the use could be in a text such as `"{p.x}"` |
+| `the meaning of x in line 12 of draw.kd is not known, so the rename could miss it` | The line uses a field or a method with this name, and the server cannot tell the type of the value |
+| `a .kdm document of the package uses Sum, and a rename does not change it` | Change the page and the name by hand |
+| `the rename has too many edits`, `the edits do not fit in one reply` | The limits are 65,536 edits and the largest reply. `the document is too large` means more than 262,144 bytes |
+
+A rename does not change comments or other text. In three places a name is visible outside of the program, and a rename changes what a user sees:
+
+- If a struct is written as JSON, the name of a field is its key.
+- A failed `assert` prints the text of its condition.
+- If `main` can return errors of several types, the exit status is the place of the type in alphabetical order.
+
+#### Limits for names
+
+A request about names covers a package of at most 512 files, and the files besides the document may have 1,048,576 bytes together. In a larger package the server uses only the document itself. It still answers for locals, and it finds the declarations in the document. References to a name of the package give an empty list, and a rename of one is refused.
 
 ### Costs above each function
 
@@ -4475,7 +4568,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 635 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a small file and 130 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 687 MB of address space at each start. It uses only the part that a package fills: 19 MB for a check of a small file and 151 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 

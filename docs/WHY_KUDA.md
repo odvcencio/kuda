@@ -139,7 +139,7 @@ Programs are small because they hold only what they use. A program that prints `
 - The language is at `v0.x`. A new version can change it.
 - The compiler is packaged for Linux only, on amd64 and arm64.
 - On Windows, the build refuses `--seal`, `--tape`, `--facts` and `--instrument`.
-- The editor server has no completion, go to definition or rename.
+- A rename in the editor changes one package. It does not change other packages that use the name.
 - Nobody outside the project has reviewed the TLS client.
 - Proofs cover the conditions that you write in `verify` blocks. `@requires` and `@ensures` on a function are not proved and not checked at run time.
 

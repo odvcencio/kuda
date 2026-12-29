@@ -30,7 +30,10 @@ func percent(value: i64) -> i64 {
 ## What you get
 
 - **Errors** while you type. The server checks a file together with the saved files of its package.
-- **Hover**: the signature of the declaration that the cursor is in.
+- **Hover**: the type of a local or a field, or the signature of a function and its comment.
+- **Go to Definition** and **Find All References**, in all files of the package.
+- **Rename Symbol**. It changes all files of the package, or it says why it cannot.
+- **Completion**: the fields and methods after `value.`, the variants after `Type.`, and the names in scope.
 - **Outline** of the file.
 - **Format Document**, with the same result as `kuda fmt`.
 - **Costs above each function**, for example `code 107 B · frame 64 B · 3 calls · no allocation · write`. The numbers belong to the last saved version of the package.
@@ -41,7 +44,6 @@ A misuse of an imported package can still pass here, and lint findings are not s
 
 The extension was written for an earlier server, part of the retired Go-based compiler, that did more. With today's server:
 
-- There is no completion, go to definition, find references or rename. The extension leaves these out by itself.
 - These commands in the palette fail: **Kuda: Probe Language Server**, **Kuda: Inspect Declaration**, **Kuda: Run Test**, **Kuda: Run Simulation**, **Kuda: Verify**, **Kuda: Run Benchmark** and **Kuda: Profile Benchmark CPU**.
 - The settings under `kuda.inlayHints` and `kuda.workspace.trusted` have no effect.
 - A `.kdm` file is coloured, but the server reads it as Kuda source and reports `KD1001`.

@@ -186,7 +186,7 @@ echo '*.kd merge=kuda' >> .gitattributes
 
 ## Editors
 
-`kuda lsp` is a language server. It shows errors and lint findings while you type, the signature under the cursor, the outline of a file, and the standard format. Above each function it shows what the function costs:
+`kuda lsp` is a language server. It shows errors and lint findings while you type, the type or the signature of the name under the cursor, the outline of a file, and the standard format. It completes names, goes to a definition, finds references and renames a declaration. Above each function it shows what the function costs:
 
 ```text
 code 113 B · frame 112 B · 3 calls · no allocation · write
@@ -201,7 +201,9 @@ Settings for four editors are in the folder [`editors`](https://github.com/odvce
 | Zed | `editors/zed` |
 | Helix | `editors/helix/languages.toml` |
 
-For another editor, start `kuda lsp` without options and speak to it over its standard input and output. The server has no completion, no jump to a definition and no renaming. It looks at the other files of the package on the disk, so save a file to make its new names known.
+For another editor, start `kuda lsp` without options and speak to it over its standard input and output. For errors, it looks at the other files of the package on the disk, so save a file to make its new names known.
+
+A rename changes every file of the package, or nothing. The server refuses it with a message if it could miss a use, for example while a file of the package has a syntax error. It does not change other packages that use the name, and not the `.kdm` files.
 
 ## Agents
 
@@ -215,4 +217,4 @@ For another editor, start `kuda lsp` without options and speak to it over its st
 | `kuda_api` | A page of the reference |
 | `kuda_font_lint`, `kuda_font_specimen` | The check or a picture of a font |
 
-One call takes up to 49,152 bytes of source. The tools see only the text that they get, so let the agent run `kuda check .` for the whole package.
+One call takes up to 262,144 bytes of source. The tools see only the text that they get, so let the agent run `kuda check .` for the whole package.
