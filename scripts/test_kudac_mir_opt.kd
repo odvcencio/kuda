@@ -1,0 +1,293 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for MIR optimizer upgrades (dominator-tree GVN/CSE, unsigned-only
+// strength reduction, integer identities, float NaN/-0.0 preservation) and
+// MIR vectorized loop lowering (fill, copy, sum, and elementwise i32/u32/f32/f64
+// +, -, * via SSE2 on linux/amd64 and NEON on linux/arm64 & darwin/arm64).
+// Supply the standalone compiler as the first argument.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var savedOut: [262144]u8
+
+var savedLen: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func keep() -> str {
+    for i in 0..outputSize {
+        savedOut[i] = output[i]
+    }
+    savedLen = outputSize
+    return savedOut[0..savedLen].as_str()
+}
+
+func save(name: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(name)
+    let res = fs.write_file(name, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}, last output [{}]", what, text())
+}
+
+func countSub(hay: str, needle: str) -> usize {
+    if needle.len == 0 || hay.len < needle.len {
+        return 0
+    }
+    var count: usize = 0
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        var same = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            count += 1
+            i += needle.len
+        } else {
+            i += 1
+        }
+    }
+    return count
+}
+
+func extractFunc(mir: str, header: str) -> str {
+    if header.len == 0 || mir.len < header.len {
+        return ""
+    }
+    var start: usize = 0
+    var found = false
+    var i: usize = 0
+    while i + header.len <= mir.len {
+        var matched = true
+        for j in 0..header.len {
+            if mir[i + j] != header[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            start = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return ""
+    }
+    var end = start
+    while end < mir.len {
+        if mir[end] == 125 {
+            return mir[start..end + 1]
+        }
+        end += 1
+    }
+    return mir[start..mir.len]
+}
+
+func parseVectorCount(txt: str) -> usize {
+    let key = "loops with vector code: "
+    var i: usize = 0
+    while i + key.len <= txt.len {
+        var same = true
+        for j in 0..key.len {
+            if txt[i + j] != key[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            var p = i + key.len
+            var n: usize = 0
+            while p < txt.len && txt[p] >= 48 && txt[p] <= 57 {
+                n = n * 10 + ((txt[p] - 48) as usize)
+                p += 1
+            }
+            return n
+        }
+        i += 1
+    }
+    return 9999
+}
+
+func testGvn() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let body = "pkg main\n\nfunc dom_commute(a: i64, b: i64, c: i64, flag: bool, deep: bool) -> i64 {\n    let s1 = a + b\n    let p1 = a * c\n    let x1 = a ^ c\n    var res = s1 + p1 + x1\n    if flag {\n        let s2 = b + a\n        let p2 = c * a\n        if deep {\n            let x2 = c ^ a\n            res = s2 + p2 + x2 + s1\n        } else {\n            res = s2 + p2\n        }\n    }\n    return res\n}\n\nfunc siblings(a: i64, b: i64, flag: bool) -> i64 {\n    var r: i64 = 0\n    if flag {\n        let t = a + b\n        r = t * 3\n    } else {\n        let u = b + a\n        r = u * 5\n    }\n    return r\n}\n\nfunc main() uses /io/stdout:wo {\n    var vals: [3]i64 = [7, 11, 5]\n    let a = vals[0]\n    let b = vals[1]\n    let c = vals[2]\n    println(\"{} {} {} {} {}\",\n        dom_commute(a, b, c, true, true),\n        dom_commute(a, b, c, true, false),\n        dom_commute(a, b, c, false, false),\n        siblings(a, b, true),\n        siblings(a, b, false))\n}\n"
+    let src = path("gvn.kd")
+    let binMir = path("gvn_mir")
+    let binDir = path("gvn_dir")
+    assert(save(src, body))
+    let mirArgs: [6]str = ["build", "--mir=print", "--mir=verify", "-o", binMir, src]
+    let rcMir = run(compiler, mirArgs[..])
+    let fnMir = extractFunc(text(), "func main.dom_commute(")
+    let muls = countSub(fnMir, " = mul ")
+    let xors = countSub(fnMir, " = xor ")
+    let dirArgs: [5]str = ["build", "--direct", "-o", binDir, src]
+    let rcDir = run(compiler, dirArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(binMir, empty[..])
+    let runMirOut = keep()
+    let rcRunDir = run(binDir, empty[..])
+    let runDirOut = text()
+    verdict("gvn: builds with --mir=print --mir=verify", rcMir == 0 && rcDir == 0 && fnMir.len > 0)
+    verdict("gvn: collapses duplicate commutative ops across dominated blocks", muls == 1 && xors == 1)
+    verdict("gvn: execution matches --direct bit-for-bit", rcRunMir == 0 && rcRunDir == 0 && runMirOut == runDirOut && runMirOut == "73 53 55 54 90\n")
+}
+
+func testStrengthAndIdentities() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let body = "pkg main\n\nfunc u_ops(x: u64) -> u64 {\n    let m = x * 8\n    let d = x / 16\n    let r = x % 16\n    let h = x * 4294967296\n    return m + d + r + (h >> 32)\n}\n\nfunc s_div(x: i64) -> i64 {\n    return x / 2\n}\n\nfunc s_rem(x: i64) -> i64 {\n    return x % 2\n}\n\nfunc s_div4(x: i64) -> i64 {\n    return x / 4\n}\n\nfunc s_rem4(x: i64) -> i64 {\n    return x % 4\n}\n\nfunc id_ops(x: i64) -> i64 {\n    let a = x + 0\n    let b = a - 0\n    let c = b * 1\n    let d = c * 0\n    let e = b ^ b\n    let f = b & b\n    let g = b | b\n    let h = b - b\n    let m = b % 1\n    return f + g + d + e + h + m\n}\n\nfunc main() uses /io/stdout:wo {\n    var us: [4]u64 = [0, 15, 35, 1025]\n    for i in 0..4 {\n        print(\"{} \", u_ops(us[i]))\n    }\n    var ss: [4]i64 = [-7, -15, -1, 7]\n    for i in 0..4 {\n        print(\"{},{} \", s_div(ss[i]), s_rem(ss[i]))\n    }\n    for i in 0..4 {\n        print(\"{},{} \", s_div4(ss[i]), s_rem4(ss[i]))\n    }\n    println(\"{}\", id_ops(42))\n}\n"
+    let src = path("strength.kd")
+    let binMir = path("strength_mir")
+    let binDir = path("strength_dir")
+    assert(save(src, body))
+    let mirArgs: [6]str = ["build", "--mir=print", "--mir=verify", "-o", binMir, src]
+    let rcMir = run(compiler, mirArgs[..])
+    let mirOut = keep()
+    let uFn = extractFunc(mirOut, "func main.u_ops(")
+    let mainFn = extractFunc(mirOut, "func main.main(")
+    let idFn = extractFunc(mirOut, "func main.id_ops(")
+    let uReduced = countSub(uFn, " = mul ") == 0 && countSub(uFn, " = div ") == 0 && countSub(uFn, " = rem ") == 0 && countSub(uFn, " = shl ") >= 1 && countSub(uFn, " = shr ") >= 1 && countSub(uFn, " = and ") >= 1
+    let sKeptExact = countSub(mainFn, " = div ") >= 2 && countSub(mainFn, " = rem ") >= 2
+    let idFolded = countSub(idFn, " = mul ") == 0 && countSub(idFn, " = xor ") == 0 && countSub(idFn, " = and ") == 0 && countSub(idFn, " = or ") == 0 && countSub(idFn, " = sub ") == 0 && countSub(idFn, " = rem ") == 0
+    let dirArgs: [5]str = ["build", "--direct", "-o", binDir, src]
+    let rcDir = run(compiler, dirArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(binMir, empty[..])
+    let runMirOut = keep()
+    let rcRunDir = run(binDir, empty[..])
+    let runDirOut = text()
+    verdict("strength: builds with --mir=print --mir=verify", rcMir == 0 && rcDir == 0)
+    verdict("strength: unsigned *8, *(1<<32), /16, %16 reduced to shifts/masks", uReduced)
+    verdict("strength: signed /2 and %2 NOT reduced to shr/and", sKeptExact)
+    verdict("identities: integer +0,-0,*1,*0,^self,&self,|self,-self,%1 folded", idFolded)
+    verdict("strength: signed negative results exact and match --direct", rcRunMir == 0 && rcRunDir == 0 && runMirOut == runDirOut && runMirOut == "0 150 320 9290 -3,-1 -7,-1 0,-1 3,1 -1,-3 -3,-3 0,-1 1,3 84\n")
+}
+
+func testFloatPreservation() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let body = "pkg main\n\nimport std.math\n\nfunc f64_mul_zero(x: f64) -> u64 {\n    return math.f64_bits(x * 0.0)\n}\n\nfunc f64_sub_self(x: f64) -> u64 {\n    return math.f64_bits(x - x)\n}\n\nfunc f64_add_zero(x: f64) -> u64 {\n    return math.f64_bits(x + 0.0)\n}\n\nfunc f32_mul_zero(x: f32) -> u32 {\n    return math.f32_bits(x * 0.0f32)\n}\n\nfunc f32_sub_self(x: f32) -> u32 {\n    return math.f32_bits(x - x)\n}\n\nfunc f32_add_zero(x: f32) -> u32 {\n    return math.f32_bits(x + 0.0f32)\n}\n\nfunc is_nan64(bits: u64) -> bool {\n    return ((bits >> 52) & 0x7ff) == 0x7ff && (bits & 0xfffffffffffff) != 0\n}\n\nfunc is_nan32(bits: u32) -> bool {\n    return ((bits >> 23) & 0xff) == 0xff && (bits & 0x7fffff) != 0\n}\n\nfunc main() uses /io/stdout:wo {\n    let nan64 = math.f64_from_bits(0x7ff8000000000001u64)\n    let negz64 = math.f64_from_bits(0x8000000000000000u64)\n    let neg1 = -1.0\n    println(\"{} {} {} {} {}\",\n        is_nan64(f64_mul_zero(nan64)),\n        f64_mul_zero(neg1),\n        is_nan64(f64_sub_self(nan64)),\n        is_nan64(f64_add_zero(nan64)),\n        f64_add_zero(negz64))\n    let nan32 = math.f32_from_bits(0x7fc00001u32)\n    let negz32 = math.f32_from_bits(0x80000000u32)\n    let neg1f: f32 = -1.0f32\n    println(\"{} {} {} {} {}\",\n        is_nan32(f32_mul_zero(nan32)),\n        f32_mul_zero(neg1f),\n        is_nan32(f32_sub_self(nan32)),\n        is_nan32(f32_add_zero(nan32)),\n        f32_add_zero(negz32))\n}\n"
+    let src = path("floats.kd")
+    let binMir = path("floats_mir")
+    let binDir = path("floats_dir")
+    assert(save(src, body))
+    let mirArgs: [5]str = ["build", "--mir=verify", "-o", binMir, src]
+    let dirArgs: [5]str = ["build", "--direct", "-o", binDir, src]
+    let rcMir = run(compiler, mirArgs[..])
+    let rcDir = run(compiler, dirArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(binMir, empty[..])
+    let runMirOut = keep()
+    let rcRunDir = run(binDir, empty[..])
+    let runDirOut = text()
+    verdict("float: NaN and -0.0 identities preserved (matches --direct)", rcMir == 0 && rcDir == 0 && rcRunMir == 0 && rcRunDir == 0 && runMirOut == runDirOut && runMirOut == "true 9223372036854775808 true true 0\ntrue 2147483648 true true 0\n")
+}
+
+func testVectorLoops() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let body = "pkg main\n\nimport std.math\n\nfunc fill_u32(mut dst: []mut u32, v: u32, n: usize) {\n    for i in 0..n {\n        dst[i] = v\n    }\n}\n\nfunc copy_u32(mut dst: []mut u32, src: []u32, n: usize) {\n    for i in 0..n {\n        dst[i] = src[i]\n    }\n}\n\nfunc sum_u32(src: []u32, n: usize) -> u64 {\n    var acc: u64 = 0\n    for i in 0..n {\n        acc += src[i] as u64\n    }\n    return acc\n}\n\nfunc vadd_i32(mut dst: []mut i32, a: []i32, b: []i32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] + b[i]\n    }\n}\n\nfunc vsub_i32(mut dst: []mut i32, a: []i32, b: []i32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] - b[i]\n    }\n}\n\nfunc vmul_i32(mut dst: []mut i32, a: []i32, b: []i32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] * b[i]\n    }\n}\n\nfunc vadd_u32(mut dst: []mut u32, a: []u32, b: []u32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] + b[i]\n    }\n}\n\nfunc vadd_f32(mut dst: []mut f32, a: []f32, b: []f32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] + b[i]\n    }\n}\n\nfunc vsub_f32(mut dst: []mut f32, a: []f32, b: []f32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] - b[i]\n    }\n}\n\nfunc vmul_f32(mut dst: []mut f32, a: []f32, b: []f32, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] * b[i]\n    }\n}\n\nfunc vadd_f64(mut dst: []mut f64, a: []f64, b: []f64, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] + b[i]\n    }\n}\n\nfunc vsub_f64(mut dst: []mut f64, a: []f64, b: []f64, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] - b[i]\n    }\n}\n\nfunc vmul_f64(mut dst: []mut f64, a: []f64, b: []f64, n: usize) {\n    for i in 0..n {\n        dst[i] = a[i] * b[i]\n    }\n}\n\nfunc vadd_inplace_fwd(mut ov: []mut i32, b: []i32, n: usize) {\n    for i in 0..n {\n        ov[i + 1] = ov[i] + b[i]\n    }\n}\n\nfunc vadd_inplace_bwd(mut ov: []mut i32, b: []i32, n: usize) {\n    for i in 0..n {\n        ov[i] = ov[i + 1] + b[i]\n    }\n}\n\nfunc main() uses /io/stdout:wo {\n    var lens: [10]usize = [0, 1, 3, 4, 5, 7, 8, 11, 17, 33]\n    var ubuf: [33]u32\n    var ucpy: [33]u32\n    var ua: [33]u32\n    var ub: [33]u32\n    var ia: [33]i32\n    var ib: [33]i32\n    var id: [33]i32\n    var fa: [33]f32\n    var fb: [33]f32\n    var fd: [33]f32\n    var da: [33]f64\n    var db: [33]f64\n    var dd: [33]f64\n    var h: u64 = 0\n    for k in 0..10 {\n        let n = lens[k]\n        fill_u32(ubuf[..], (k as u32) + 7u32, n)\n        copy_u32(ucpy[..], ubuf[..], n)\n        h ^= sum_u32(ucpy[..], n) + (k as u64)\n        for i in 0..n {\n            ua[i] = (i * 13 + 3) as u32\n            ub[i] = (i * 7 + 5) as u32\n            ia[i] = (i * 3 - 20) as i32\n            ib[i] = (i * 5 - 17) as i32\n            fa[i] = (i as f32) * 0.5f32 - 3.25f32\n            fb[i] = (i as f32) * 1.25f32 + 0.5f32\n            da[i] = (i as f64) * 0.75 - 5.0\n            db[i] = (i as f64) * 1.5 + 0.25\n        }\n        vadd_u32(ucpy[..], ua[..], ub[..], n)\n        for i in 0..n {\n            h = h * 131 + (ucpy[i] as u64)\n        }\n        vadd_i32(id[..], ia[..], ib[..], n)\n        for i in 0..n {\n            h = h * 131 + ((id[i] as u32) as u64)\n        }\n        vsub_i32(id[..], ia[..], ib[..], n)\n        for i in 0..n {\n            h = h * 131 + ((id[i] as u32) as u64)\n        }\n        vmul_i32(id[..], ia[..], ib[..], n)\n        for i in 0..n {\n            h = h * 131 + ((id[i] as u32) as u64)\n        }\n        vadd_f32(fd[..], fa[..], fb[..], n)\n        for i in 0..n {\n            h = h * 131 + (math.f32_bits(fd[i]) as u64)\n        }\n        vsub_f32(fd[..], fa[..], fb[..], n)\n        for i in 0..n {\n            h = h * 131 + (math.f32_bits(fd[i]) as u64)\n        }\n        vmul_f32(fd[..], fa[..], fb[..], n)\n        for i in 0..n {\n            h = h * 131 + (math.f32_bits(fd[i]) as u64)\n        }\n        vadd_f64(dd[..], da[..], db[..], n)\n        for i in 0..n {\n            h = h * 131 + (math.f64_bits(dd[i]) as u64)\n        }\n        vsub_f64(dd[..], da[..], db[..], n)\n        for i in 0..n {\n            h = h * 131 + (math.f64_bits(dd[i]) as u64)\n        }\n        vmul_f64(dd[..], da[..], db[..], n)\n        for i in 0..n {\n            h = h * 131 + (math.f64_bits(dd[i]) as u64)\n        }\n    }\n    var ov: [17]i32\n    var ovb: [17]i32\n    for i in 0..17 {\n        ov[i] = (i + 1) as i32\n        ovb[i] = 2i32\n    }\n    vadd_inplace_fwd(ov[..], ovb[..], 15)\n    for i in 0..17 {\n        h = h * 131 + ((ov[i] as u32) as u64)\n    }\n    vadd_inplace_bwd(ov[..], ovb[..], 15)\n    for i in 0..17 {\n        h = h * 131 + ((ov[i] as u32) as u64)\n    }\n    println(\"{}\", h)\n}\n"
+    let src = path("vec_ops.kd")
+    let binMir = path("vec_mir")
+    let binScalar = path("vec_scalar")
+    let binDirect = path("vec_direct")
+    let binArm64 = path("vec_arm64")
+    let binDarwin = path("vec_darwin")
+    assert(save(src, body))
+    let mirArgs: [6]str = ["build", "--mir=verify", "--proof-opt=count", "-o", binMir, src]
+    let rcMir = run(compiler, mirArgs[..])
+    let vecCount = parseVectorCount(text())
+    let scArgs: [5]str = ["build", "--simd=scalar", "-o", binScalar, src]
+    let rcSc = run(compiler, scArgs[..])
+    let dirArgs: [5]str = ["build", "--direct", "-o", binDirect, src]
+    let rcDir = run(compiler, dirArgs[..])
+    let armArgs: [6]str = ["build", "--platform=linux/arm64", "--mir=verify", "-o", binArm64, src]
+    let rcArm = run(compiler, armArgs[..])
+    let darArgs: [6]str = ["build", "--platform=darwin/arm64", "--mir=verify", "-o", binDarwin, src]
+    let rcDar = run(compiler, darArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(binMir, empty[..])
+    let outMir = keep()
+    let rcRunSc = run(binScalar, empty[..])
+    var scBuf: [256]u8
+    let scLen = outputSize
+    for i in 0..scLen {
+        scBuf[i] = output[i]
+    }
+    let outSc = scBuf[0..scLen].as_str()
+    let rcRunDir = run(binDirect, empty[..])
+    let outDir = text()
+    verdict("vector: builds with --mir=verify and reports >= 12 vectorized loops", rcMir == 0 && vecCount >= 12)
+    verdict("vector: bit-for-bit parity across MIR, --simd=scalar, and --direct", rcSc == 0 && rcDir == 0 && rcRunMir == 0 && rcRunSc == 0 && rcRunDir == 0 && outMir == outSc && outMir == outDir)
+    verdict("vector: cross-compiles cleanly with --mir=verify for linux/arm64 and darwin/arm64", rcArm == 0 && rcDar == 0)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_mir_opt <compiler>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = "/tmp/kuda_test_mir_opt"
+    let mk: [2]str = ["-p", folder]
+    let _ = run("/bin/mkdir", mk[..])
+    testGvn()
+    testStrengthAndIdentities()
+    testFloatPreservation()
+    testVectorLoops()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let _ = run("/bin/rm", cleanup[..])
+    println("{} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
