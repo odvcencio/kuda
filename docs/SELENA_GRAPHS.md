@@ -72,6 +72,34 @@ moved and animated frames and saves a snapshot. The native example feeds
 pages from memory between renders. The browser example exercises live
 network delivery.
 
+### Cull a million animated instances
+
+Use the same geometry, camera and shading passes with the
+[larger graph](../examples/selena/stream/wide.sel).
+
+```sh
+kuda build --target=webgpu --assets reef --stream-pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o reef/wide.html examples/selena/stream/wide.sel
+kuda run scripts/selena_serve -- reef/wide.html reef/geometry.bin 8080
+```
+
+Stop the earlier preview first, or choose another port. For an offline
+copy, switch to `--pages`. Use `--verify-wide` in place of `--verify` for
+the corresponding offscreen Metal check.
+
+The virtual population is 1,048,576. A compute pass tests 16,384 pairs of
+opposite clusters, each cluster containing 32 swimmers. It can reject
+whole clusters before evaluating individual poses. Each swimmer's ID and
+the animation clock determine its motion, so a swimmer reentering the
+camera resumes at the correct phase. The next tests reject swimmers outside
+the frustum and those with projected radius below about 1.13 pixels at
+1024 × 1024. Only survivors reach the indirect draws. The number visible
+depends on the camera and time.
+
+The larger graph keeps the same four geometry slots. It reserves more
+storage for cluster lengths, compacted poses and draw inputs. Inspect
+both allocations with `kuda selena --plan examples/selena/stream/wide.sel`
+and the canvas counters described below.
+
 ## Inspect a smaller graph
 
 Start with a fresh output directory.
