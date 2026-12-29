@@ -1,0 +1,111 @@
+// The program behind `kuda fetch <https-url> -o <file>`, a command for trials
+// of std.https. The compiler builds it and starts it. It is a program of its
+// own because the compiler itself has no right to use the network.
+pkg main
+
+import (
+    std.crypto
+    std.https
+    std.tls
+    std.x509
+)
+
+// Stop a server that never ends its answer.
+const MOST: u64 = 1073741824
+
+var client: https.Client
+
+var data: [65536]u8
+
+var hash: crypto.Sha256State
+
+// The number that belongs to an error: a system error, an HTTP status or an
+// alert of TLS.
+func detail(r: usize ! (https.HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno)) -> i32 {
+    return match r {
+        .Errno(code) => code,
+        https.HttpErr.Status(status) => status as i32,
+        tls.TlsErr.Alert(alert) => alert as i32,
+        _ => 0,
+    }
+}
+
+func report(url: str, r: usize ! (https.HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno)) uses /io/stderr:wo {
+    let number = detail(r)
+    if number != 0 {
+        eprintln("kuda fetch: {}: {} ({})", url, https.Reason(r), number)
+    } else {
+        eprintln("kuda fetch: {}: {}", url, https.Reason(r))
+    }
+}
+
+// Write the body to an open file. Return its size, or -1 after a message.
+func save(url: str, fd: i32) -> i64 uses /net:rw, /fs:rw, /clock:ro, /io/stderr:wo {
+    var size: u64 = 0
+    while true {
+        let n = https.Read(&mut client, data[..])
+        if n.err != 0 {
+            report(url, n)
+            return -1
+        }
+        if n.val == 0 {
+            return size as i64
+        }
+        if size + n.val as u64 > MOST {
+            eprintln("kuda fetch: {}: the file has more than {} bytes", url, MOST)
+            return -1
+        }
+        crypto.Sha256Update(&mut hash, data[0..n.val])
+        let put = fs.pwrite(fd, size, data[0..n.val])
+        if put.err != 0 || put.val != n.val {
+            eprintln("kuda fetch: cannot write the file (error {})", put.err)
+            return -1
+        }
+        size += n.val as u64
+    }
+    return -1
+}
+
+func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let url = os.argv(1)
+    let file = os.argv(2)
+    // A body that is not complete never gets the name of the file.
+    let part = os.argv(3)
+    let start = clock.mono_ns()
+    let opened = https.Get(&mut client, url.bytes())
+    if opened.err != 0 {
+        report(url, opened)
+        return 1
+    }
+    defer https.Close(&mut client)
+    fs.unlink(part)
+    let fd = fs.open_rw(part)
+    if fd.err != 0 {
+        eprintln("kuda fetch: cannot create {} (error {})", part, fd.err)
+        return 1
+    }
+    crypto.Sha256Init(&mut hash)
+    let size = save(url, fd.val)
+    fs.close(fd.val)
+    if size < 0 {
+        fs.unlink(part)
+        return 1
+    }
+    let moved = fs.rename(part, file)
+    if moved.err != 0 {
+        eprintln("kuda fetch: cannot create {} (error {})", file, moved.err)
+        fs.unlink(part)
+        return 1
+    }
+    var sum: crypto.Sha256Digest
+    crypto.Sha256Final(&mut hash, &mut sum)
+    var text: [64]u8
+    let digits = b"0123456789abcdef"
+    for i in 0..32 {
+        text[2 * i] = digits[(sum.bytes[i] >> 4) as usize]
+        text[2 * i + 1] = digits[(sum.bytes[i] & 15) as usize]
+    }
+    println("{}  {}", text[..].as_str(), file)
+    eprintln("{} bytes from {} in {} ms: {} ms to connect, {} ms for TLS handshakes", size, https.Host(&client).as_str(), (clock.mono_ns() - start) / 1000000, client.dialNs / 1000000, client.handshakeNs / 1000000)
+    return 0
+}

@@ -2786,6 +2786,8 @@ The following libraries load when imported. Both `import std.wire` and
 `wire` package when it does not also import `std.wire`.
 
 - `std.collections`, `std.core`, `std.decimal`, `std.http`, `std.json`
+- `std.https`, `std.tls`, `std.x509`, and the packages below them: `std.aead`,
+  `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
 - `std.space`, `std.task`, `std.time`, `std.wire`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
@@ -2863,6 +2865,125 @@ The test block of one of these modules runs with `kuda test stdlib/json.kd`.
 program, so `kuda test` refuses their source files with
 `cannot extend bundled package`. The suite runs a copy of `stdlib/text.kd` under
 another package name.
+
+## Fetch a file over HTTPS
+
+`std.https` fetches one file with TLS 1.3 and checks the certificate of the
+server. It is written in Kuda and starts no other program.
+
+**Nobody outside this project has reviewed this code.** It passes the published
+test vectors and the cases below, but that is not an audit. Do not use it where
+a mistake in TLS would do serious harm.
+
+This program prints the size of a page:
+
+~~~kuda
+pkg main
+
+import std.https
+
+// About 80 KB, so it is a package variable.
+var client: https.Client
+
+var data: [65536]u8
+
+func main() -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let opened = https.Get(&mut client, b"https://example.com/")
+    if opened.err != 0 {
+        eprintln("{}", https.Reason(opened))
+        return 1
+    }
+    var size: usize = 0
+    while true {
+        let n = https.Read(&mut client, data[..])
+        if n.err != 0 {
+            eprintln("{}", https.Reason(n))
+            return 1
+        }
+        if n.val == 0 {
+            break
+        }
+        size += n.val
+    }
+    https.Close(&mut client)
+    println("{} bytes", size)
+    return 0
+}
+~~~
+
+`Read` returns 0 only after the whole body. If the connection breaks off, it
+returns an error, so throw away what you have. The program needs `/fs:ro` for
+the trust store, the random source and the name servers, and `/clock:ro` for the
+dates in the certificates.
+
+### What the client checks
+
+It refuses the connection with an error unless all of this holds:
+
+- Each certificate has a valid signature of its issuer, and the chain ends at a
+  certificate in `/etc/ssl/certs/ca-certificates.crt`.
+- The current time is inside the dates of each certificate on the path.
+- The host in the address matches a DNS name in the certificate. `*` stands for
+  exactly one label, and the common name does not count.
+- Each issuer is a certificate authority, may sign certificates, and allows the
+  number of authorities below it.
+- No certificate on the path has a critical extension that the client does not
+  know.
+- The server proves that it has the key of its certificate, and the handshake
+  arrives unchanged.
+
+No flag, environment variable or build option turns a check off. To use a trust
+store of your own, for example in a test, pass its certificates to
+`https.GetFrom`. The checks are the same.
+
+### What it supports
+
+| Part | Supported | Everything else |
+| --- | --- | --- |
+| Version | TLS 1.3 | refused |
+| Key exchange | X25519 | refused |
+| Cipher suite | `TLS_CHACHA20_POLY1305_SHA256` | refused |
+| Signatures | ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384, RSA of 2048 to 4096 bits with SHA-256 or SHA-384 | refused |
+| HTTP | `GET` with HTTP/1.1, a body with a length, in chunks or up to the end, one redirect to an `https` address | refused |
+| Network | IPv4 | not used |
+
+These parts are missing:
+
+- The client does not ask whether a certificate was revoked (CRL, OCSP).
+- It refuses an issuer with name constraints, because it does not check them.
+- On macOS there is no trust store that it can read, and programs that use `net`
+  do not build for macOS yet.
+- It does not use a proxy.
+- A server with TLS 1.2 only, or with AES only, cannot be reached.
+
+X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a
+secret, and `kuda verify` checks that in their source. `check` and `build` do not,
+as with `std.pqc`. The packages `std.bigmod`, `std.ec` and `std.rsa` are for
+public keys and signatures only. Their time depends on their input.
+
+### Try it with `kuda fetch`
+
+`kuda fetch` is a command for trials. `kuda help` does not list it, and `kuda
+get` does not use it. It writes the body to a file and prints its SHA-256:
+
+```sh
+./bin/kuda fetch https://example.com/ -o page.html
+```
+
+The file gets its name only after the whole body has arrived. One suite has the
+test vectors, 41 certificate chains, a server that breaks the rules of TLS 1.3,
+and `openssl s_server` on 127.0.0.1. It uses no other network.
+
+```sh
+./bin/kuda run scripts/test_kudac_tls.kd -- ./bin/kuda
+```
+
+### Programs that use the network through a library
+
+A program that calls `net` only through a bundled library, such as `std.https` or
+`std.http`, gets the scheduler that `net` needs. Such a program used to build
+and then stop at its first call with `kuda: invalid scheduler operation`, unless
+it also named `net`, `par`, `chan` or `alt` itself.
 
 ## Generic types and functions
 

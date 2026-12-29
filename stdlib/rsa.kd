@@ -1,0 +1,164 @@
+// std.rsa — RSA signature checks (RFC 8017): PKCS #1 v1.5 and PSS, with
+// SHA-256 and SHA-384.
+//
+// It only verifies. All inputs are public, so the time depends on them. The
+// length of a digest says which hash made it: 32 bytes for SHA-256 and 48 for
+// SHA-384. Any other length gives false.
+pkg std.rsa
+
+import (
+    std.bigmod
+    std.crypto
+    std.sha512
+)
+
+const (
+    MIN_BITS: usize = 2048
+    MAX_BITS: usize = 4096
+)
+
+// ValidKey says whether Verify can use a key: a modulus of 2048 to 4096 bits
+// and an odd exponent of 3 or more in at most 4 bytes.
+func ValidKey(modulus: []u8, exponent: []u8) -> bool {
+    let e = bigmod.Trim(exponent)
+    if e.len == 0 || e.len > 4 || (e[e.len - 1] & 1) == 0 || (e.len == 1 && e[0] < 3) {
+        return false
+    }
+    let m = bigmod.Trim(modulus)
+    if m.len > MAX_BITS / 8 || m.len < MIN_BITS / 8 || (m[m.len - 1] & 1) == 0 {
+        return false
+    }
+    return m.len > MIN_BITS / 8 || m[0] >= 128
+}
+
+// The signature to the power of the exponent, in as many bytes as the modulus
+// has. The result is the part of `out` that holds it, and empty on a mistake.
+func open(modulus: []u8, exponent: []u8, signature: []u8, out: []mut u8, bits: &mut usize) -> []u8 {
+    if !ValidKey(modulus, exponent) {
+        return out[0..0]
+    }
+    var m: bigmod.Modulus
+    let size = bigmod.Trim(modulus).len
+    if signature.len != size || !bigmod.Set(&mut m, modulus) {
+        return out[0..0]
+    }
+    var x: [128]u32
+    let n = m.n
+    if !bigmod.Read(signature, x[0..n]) || !bigmod.Less(x[0..n], m.m[0..n]) {
+        return out[0..0]
+    }
+    bigmod.Enter(&m, x[0..n], x[0..n])
+    bigmod.Power(&m, x[0..n], bigmod.Trim(exponent), x[0..n])
+    bigmod.Leave(&m, x[0..n], x[0..n])
+    bigmod.Write(x[0..n], out[0..size])
+    * bits = m.bits
+    return out[0..size]
+}
+
+// VerifyPkcs1 checks a signature of the scheme RSASSA-PKCS1-v1_5. It builds the
+// one encoding that a correct signature has and compares all of it.
+func VerifyPkcs1(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool {
+    var buf: [512]u8
+    var bits: usize = 0
+    let got = open(modulus, exponent, signature, buf[..], &mut bits)
+    // The start of a DigestInfo: the algorithm and the length of the digest.
+    var info: []u8 = b""
+    if digest.len == 32 {
+        info = b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+    } else if digest.len == 48 {
+        info = b"\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"
+    } else {
+        return false
+    }
+    if got.len < info.len + digest.len + 11 {
+        return false
+    }
+    let at = got.len - digest.len
+    let start = at - info.len
+    if got[0] != 0 || got[1] != 1 || got[start - 1] != 0 {
+        return false
+    }
+    for i in 2..start - 1 {
+        if got[i] != 0xff {
+            return false
+        }
+    }
+    return got[start..at] == info && got[at..got.len] == digest
+}
+
+func hash(data: []u8, out: []mut u8) -> bool {
+    if out.len == 32 {
+        return crypto.Sha256Into(data, out)
+    }
+    return sha512.Sha384Into(data, out)
+}
+
+// VerifyPss checks a signature of the scheme RSASSA-PSS with MGF1, one hash for
+// everything and a salt as long as the digest, as TLS 1.3 requires.
+func VerifyPss(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool {
+    let h = digest.len
+    if h != 32 && h != 48 {
+        return false
+    }
+    var buf: [512]u8
+    var bits: usize = 0
+    var em = open(modulus, exponent, signature, buf[..], &mut bits)
+    if em.len == 0 {
+        return false
+    }
+    // The encoding has one bit less than the modulus. That can save a byte.
+    if bits % 8 == 1 {
+        if em[0] != 0 {
+            return false
+        }
+        em = em[1..em.len]
+    }
+    let clear = (8 * em.len + 1 - bits) as u8
+    if em.len < 2 * h + 2 || em[em.len - 1] != 0xbc || (em[0] & ~(0xffu8 >> clear)) != 0 {
+        return false
+    }
+    let size = em.len - h - 1
+    let mark = em[size..size + h]
+    // The mask is the hash of the mark and a counter.
+    var db: [512]u8
+    var seed: [52]u8
+    var block: [48]u8
+    for i in 0..h {
+        seed[i] = mark[i]
+    }
+    var at: usize = 0
+    var count: usize = 0
+    while at < size {
+        seed[h + 2] = (count >> 8) as u8
+        seed[h + 3] = count as u8
+        if !hash(seed[0..h + 4], block[0..h]) {
+            return false
+        }
+        for i in 0..h {
+            if at < size {
+                db[at] = em[at] ^ block[i]
+                at += 1
+            }
+        }
+        count += 1
+    }
+    db[0] &= 0xffu8 >> clear
+    // Zeros, a 1 and the salt.
+    for i in 0..size - h - 1 {
+        if db[i] != 0 {
+            return false
+        }
+    }
+    if db[size - h - 1] != 1 {
+        return false
+    }
+    var msg: [104]u8
+    for i in 0..h {
+        msg[8 + i] = digest[i]
+        msg[8 + h + i] = db[size - h + i]
+    }
+    if !hash(msg[0..8 + 2 * h], block[0..h]) {
+        return false
+    }
+    return block[0..h] == mark
+}

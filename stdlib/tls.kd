@@ -1,0 +1,1135 @@
+// std.tls — a TLS 1.3 client (RFC 8446).
+//
+// It has one key exchange, X25519, and one cipher suite,
+// TLS_CHACHA20_POLY1305_SHA256. It offers no earlier version, no session
+// resumption, no early data and no client certificate. A message, an extension
+// or an algorithm that it does not know ends the connection with an error.
+// Nothing turns off the check of the certificate.
+//
+// Nobody outside this project has reviewed this code.
+//
+// Connect does the handshake over a connected socket. Then use Read, Write and
+// Close. The functions Start, Pending and Take below them do the same without
+// a socket: they turn the records of the server into the bytes to send.
+pkg std.tls
+
+import (
+    std.aead
+    std.crypto
+    std.x25519
+    std.x509
+)
+
+enum TlsErr {
+    // The system gave no random bytes.
+    Random,
+    // The host is not a DNS name.
+    Host,
+    // The connection ended without the closing message of TLS, so data can be
+    // missing.
+    Truncated,
+    // A record with a wrong type, length or version.
+    Record,
+    // A record that does not decrypt.
+    BadRecord,
+    // A handshake message with a wrong form.
+    Message,
+    // A message that does not belong here, or that this client does not know.
+    Unexpected,
+    // The server did not choose TLS 1.3.
+    Version,
+    // The server chose another cipher suite.
+    CipherSuite,
+    // The server asked for another first message.
+    Retry,
+    // The server chose another key exchange, or a key that makes the secret 0.
+    KeyShare,
+    // An extension that the client did not ask for, or one that came twice.
+    Extension,
+    // The server signed with a scheme that does not fit its key.
+    Scheme,
+    BadSignature,
+    BadFinished,
+    // The server sent no certificate.
+    NoCertificate,
+    // The server asks the client for a certificate.
+    ClientCertificate,
+    // A message or a chain that is larger than the buffers.
+    TooLarge,
+    // The server ended the connection with this alert (RFC 8446, section 6).
+    Alert(u8),
+}
+
+enum Phase {
+    Idle,
+    Hello,
+    Extensions,
+    Certificates,
+    Proof,
+    Finish,
+    Open,
+    Closed,
+    Failed,
+}
+
+// The keys of one direction.
+struct Keys {
+    on: bool,
+    secret: [32]u8,
+    key: [32]u8,
+    iv: [12]u8,
+    sequence: u64,
+}
+
+// One connection. It takes about 55 KB, so keep it in a package variable or in
+// a function near the start of the program.
+struct Conn {
+    phase: Phase,
+    // Milliseconds for the whole handshake, and then for each record.
+    timeout: u32,
+    reading: Keys,
+    writing: Keys,
+    private: [32]u8,
+    client: [32]u8,
+    server: [32]u8,
+    handshake: [32]u8,
+    transcript: crypto.Sha256State,
+    host: [253]u8,
+    hostSize: usize,
+    roots: []u8,
+    now: i64,
+    // The key of the server, after its chain is verified.
+    keyKind: x509.KeyKind,
+    keyBytes: [520]u8,
+    keySize: usize,
+    exponentSize: usize,
+    // The current record, and the part of it that Read has not returned.
+    record: [16645]u8,
+    at: usize,
+    end: usize,
+    // Handshake messages that are not complete yet.
+    message: [32768]u8,
+    size: usize,
+    // Bytes for the server.
+    out: [4200]u8,
+    queued: usize,
+    // Records without data since the last one with data.
+    idle: usize,
+    // The last message changed the key for reading.
+    changed: bool,
+    // The server sent its one change_cipher_spec record.
+    spec: bool,
+}
+
+const (
+    HEADER: usize = 5
+    MAX_PLAIN: usize = 16384
+    MAX_RECORD: usize = 16640
+    // The most data that Write puts into one record.
+    PART: usize = 4096
+    MAX_IDLE: usize = 32
+    CHANGE_CIPHER: u8 = 20
+    ALERT: u8 = 21
+    HANDSHAKE: u8 = 22
+    DATA: u8 = 23
+    HELLO_RETRY: []u8 = b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+    // The value of the extension signature_algorithms: ECDSA with P-256 and
+    // P-384, RSA-PSS, and RSA PKCS #1 v1.5, which counts for certificates only.
+    SCHEMES: []u8 = b"\x00\x0c\x04\x03\x05\x03\x08\x04\x08\x05\x04\x01\x05\x01"
+)
+
+func wipe(b: []mut u8) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+}
+
+// ── Key schedule (RFC 5869 and RFC 8446, section 7) ──────────────────────────
+// HkdfExtract writes the 32-byte key that HkdfExpand takes. The hash is
+// SHA-256.
+func HkdfExtract(salt: []u8, secret: []u8, out: []mut u8) -> bool {
+    return out.len == 32 && crypto.HmacSha256Into(salt, secret, out)
+}
+
+// HkdfExpand fills `out`. False means that a length is out of range: `info` has
+// at most 336 bytes here, and `out` at most 8160.
+func HkdfExpand(key: []u8, info: []u8, out: []mut u8) -> bool {
+    var msg: [400]u8
+    if info.len > 336 || out.len > 8160 {
+        return false
+    }
+    var block: [32]u8
+    var have: usize = 0
+    var at: usize = 0
+    var count: u8 = 0
+    while at < out.len {
+        for i in 0..have {
+            msg[i] = block[i]
+        }
+        for i in 0..info.len {
+            msg[have + i] = info[i]
+        }
+        count += 1
+        msg[have + info.len] = count
+        if !crypto.HmacSha256Into(key, msg[0..have + info.len + 1], block[..]) {
+            return false
+        }
+        have = 32
+        for i in 0..32 {
+            if at < out.len {
+                out[at] = block[i]
+                at += 1
+            }
+        }
+    }
+    wipe(msg[..])
+    wipe(block[..])
+    return true
+}
+
+// ExpandLabel is HKDF-Expand-Label. The label has at most 12 bytes and the
+// context at most 32, which covers every use in TLS 1.3.
+func ExpandLabel(secret: []u8, label: []u8, context: []u8, out: []mut u8) -> bool {
+    var info: [64]u8
+    if label.len > 12 || context.len > 32 || out.len > 255 {
+        return false
+    }
+    info[1] = out.len as u8
+    info[2] = (6 + label.len) as u8
+    let head = b"tls13 "
+    for i in 0..6 {
+        info[3 + i] = head[i]
+    }
+    for i in 0..label.len {
+        info[9 + i] = label[i]
+    }
+    let at = 9 + label.len
+    info[at] = context.len as u8
+    for i in 0..context.len {
+        info[at + 1 + i] = context[i]
+    }
+    return HkdfExpand(secret, info[0..at + 1 + context.len], out)
+}
+
+// HandshakeSecret is the secret after the key exchange, without a shared key
+// from an earlier session.
+func HandshakeSecret(shared: []u8, out: []mut u8) -> bool {
+    var zero: [32]u8
+    var early: [32]u8
+    return HkdfExtract(zero[..], zero[..], early[..]) && next(early[..], shared, out)
+}
+
+// MasterSecret is the secret of the application data.
+func MasterSecret(handshake: []u8, out: []mut u8) -> bool {
+    var zero: [32]u8
+    return next(handshake, zero[..], out)
+}
+
+func next(secret: []u8, input: []u8, out: []mut u8) -> bool {
+    var empty: [32]u8
+    var derived: [32]u8
+    let good = crypto.Sha256Into(b"", empty[..]) && ExpandLabel(secret, b"derived", empty[..], derived[..]) && HkdfExtract(derived[..], input, out)
+    wipe(derived[..])
+    return good
+}
+
+// FinishedMac is the content of a Finished message: a MAC of the transcript so
+// far, with a key from the traffic secret of its sender.
+func FinishedMac(secret: []u8, transcript: []u8, out: []mut u8) -> bool {
+    var key: [32]u8
+    let good = ExpandLabel(secret, b"finished", b"", key[..]) && crypto.HmacSha256Into(key[..], transcript, out)
+    wipe(key[..])
+    return good
+}
+
+// RecordNonce is the nonce of a record: the number of the record in the last
+// eight bytes of the iv, by exclusive or.
+func RecordNonce(iv: []u8, sequence: u64, out: []mut u8) {
+    for i in 0..12 {
+        out[i] = iv[i]
+    }
+    for i in 0..8 {
+        out[4 + i] ^= (sequence >> ((56 - 8 * i) as u64)) as u8
+    }
+}
+
+func setKeys(k: &mut Keys, secret: []u8) -> void ! TlsErr {
+    for i in 0..32 {
+        k.secret[i] = secret[i]
+    }
+    if !ExpandLabel(secret, b"key", b"", k.key[..]) || !ExpandLabel(secret, b"iv", b"", k.iv[..]) {
+        fail TlsErr.Unexpected
+    }
+    k.sequence = 0
+    k.on = true
+}
+
+// The key after a KeyUpdate message.
+func update(k: &mut Keys) -> void ! TlsErr {
+    var secret: [32]u8
+    if !ExpandLabel(k.secret[..], b"traffic upd", b"", secret[..]) {
+        fail TlsErr.Unexpected
+    }
+    setKeys(k, secret[..])?
+    wipe(secret[..])
+}
+
+func digest(c: &Conn, out: &mut [32]u8) {
+    var copy = c.transcript
+    var sum: crypto.Sha256Digest
+    crypto.Sha256Final(&mut copy, &mut sum)
+    * out = sum.bytes
+}
+
+// ── Records to the server ────────────────────────────────────────────────────
+// Put one record in the queue, encrypted once the keys are on.
+func queue(c: &mut Conn, kind: u8, data: []u8) -> void ! TlsErr {
+    let start = c.queued
+    var n = data.len
+    if c.writing.on {
+        n += 17
+    }
+    if n > c.out.len - start || c.out.len - start - n < HEADER {
+        fail TlsErr.TooLarge
+    }
+    c.out[start] = kind
+    c.out[start + 1] = 3
+    c.out[start + 2] = 3
+    c.out[start + 3] = (n >> 8) as u8
+    c.out[start + 4] = n as u8
+    let body = start + HEADER
+    for i in 0..data.len {
+        c.out[body + i] = data[i]
+    }
+    if c.writing.on {
+        c.out[start] = DATA
+        c.out[body + data.len] = kind
+        seal(&mut c.writing, c.out[start..body], c.out[body..body + n])?
+    }
+    c.queued = body + n
+}
+
+func seal(k: &mut Keys, header: []u8, body: []mut u8) -> void ! TlsErr {
+    var nonce: [12]u8
+    RecordNonce(k.iv[..], k.sequence, nonce[..])
+    if !aead.Seal(k.key[..], nonce[..], header, body) {
+        fail TlsErr.TooLarge
+    }
+    k.sequence += 1
+}
+
+// Pending returns the bytes to send now. Call Sent after they are sent.
+func Pending(c: &Conn) -> []u8 {
+    return c.out[0..c.queued]
+}
+
+func Sent(c: &mut Conn) {
+    c.queued = 0
+}
+
+// ── The first message ────────────────────────────────────────────────────────
+struct Writer {
+    b: [512]u8,
+    n: usize,
+}
+
+func put(w: &mut Writer, data: []u8) {
+    for x in data {
+        w.b[w.n] = x
+        w.n += 1
+    }
+}
+
+func put16(w: &mut Writer, x: usize) {
+    w.b[w.n] = (x >> 8) as u8
+    w.b[w.n + 1] = x as u8
+    w.n += 2
+}
+
+// Start prepares a connection and queues the ClientHello. `random` and
+// `private` are 32 fresh random bytes each. Connect calls it: use it alone only
+// to run the protocol without a socket. `now` is in seconds since 1970.
+func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr {
+    Clear(c)
+    c.phase = Phase.Failed
+    if !x509.ValidHost(host) {
+        fail TlsErr.Host
+    }
+    if random.len != 32 || private.len != 32 {
+        fail TlsErr.Random
+    }
+    for i in 0..host.len {
+        c.host[i] = host[i]
+    }
+    c.hostSize = host.len
+    c.roots = roots
+    c.now = now
+    for i in 0..32 {
+        c.private[i] = private[i]
+    }
+    var public: [32]u8
+    if !x25519.Public(public[..], private) {
+        fail TlsErr.Random
+    }
+    var w: Writer
+    // The type and the length, which comes last.
+    put(&mut w, b"\x01\x00\x00\x00\x03\x03")
+    put(&mut w, random)
+    // No session, one cipher suite, no compression.
+    put(&mut w, b"\x00\x00\x02\x13\x03\x01\x00")
+    let extensions = w.n
+    put16(&mut w, 0)
+    // server_name
+    put16(&mut w, 0)
+    put16(&mut w, host.len + 5)
+    put16(&mut w, host.len + 3)
+    put(&mut w, b"\x00")
+    put16(&mut w, host.len)
+    put(&mut w, host)
+    // supported_groups: x25519
+    put(&mut w, b"\x00\x0a\x00\x04\x00\x02\x00\x1d")
+    // signature_algorithms
+    put16(&mut w, 13)
+    put16(&mut w, SCHEMES.len)
+    put(&mut w, SCHEMES)
+    // supported_versions: TLS 1.3
+    put(&mut w, b"\x00\x2b\x00\x03\x02\x03\x04")
+    // key_share: x25519
+    put(&mut w, b"\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")
+    put(&mut w, public[..])
+    let n = w.n - extensions - 2
+    w.b[extensions] = (n >> 8) as u8
+    w.b[extensions + 1] = n as u8
+    w.b[2] = ((w.n - 4) >> 8) as u8
+    w.b[3] = (w.n - 4) as u8
+    crypto.Sha256Init(&mut c.transcript)
+    crypto.Sha256Update(&mut c.transcript, w.b[0..w.n])
+    queue(c, HANDSHAKE, w.b[0..w.n])?
+    // Old servers expect the version of TLS 1.0 in the first record.
+    c.out[2] = 1
+    c.phase = Phase.Hello
+}
+
+// Clear forgets the keys and the data of a connection.
+func Clear(c: &mut Conn) {
+    clearKeys(&mut c.reading)
+    clearKeys(&mut c.writing)
+    wipe(c.private[..])
+    wipe(c.client[..])
+    wipe(c.server[..])
+    wipe(c.handshake[..])
+    wipe(c.record[..])
+    c.phase = Phase.Idle
+    c.at = 0
+    c.end = 0
+    c.size = 0
+    c.queued = 0
+    c.idle = 0
+    c.changed = false
+    c.spec = false
+    c.keyKind = x509.KeyKind.Other
+}
+
+func clearKeys(k: &mut Keys) {
+    wipe(k.secret[..])
+    wipe(k.key[..])
+    wipe(k.iv[..])
+    k.on = false
+}
+
+// ── Messages from the server ─────────────────────────────────────────────────
+struct Reader {
+    data: []u8,
+    at: usize,
+}
+
+func bytes(r: &mut Reader, n: usize) -> []u8 ! TlsErr {
+    if n > r.data.len - r.at {
+        fail TlsErr.Message
+    }
+    r.at += n
+    return r.data[r.at - n..r.at]
+}
+
+// A number of 1 to 3 bytes.
+func number(r: &mut Reader, size: usize) -> usize ! TlsErr {
+    var n: usize = 0
+    for b in bytes(r, size)? {
+        n = n * 256 + b as usize
+    }
+    return n
+}
+
+// A field with its length in front, in `size` bytes.
+func field(r: &mut Reader, size: usize) -> []u8 ! TlsErr {
+    let n = number(r, size)?
+    return bytes(r, n)?
+}
+
+func done(r: &Reader) -> void ! TlsErr {
+    if r.at != r.data.len {
+        fail TlsErr.Message
+    }
+}
+
+func reader(data: []u8) -> Reader {
+    return Reader.{ data: data, at: 0 }
+}
+
+// A ServerHello, without the four bytes in front.
+func serverHello(c: &mut Conn, body: []u8) -> void ! TlsErr {
+    var r = reader(body)
+    let version = number(&mut r, 2)?
+    let random = bytes(&mut r, 32)?
+    let session = field(&mut r, 1)?
+    let suite = number(&mut r, 2)?
+    let compression = number(&mut r, 1)?
+    if random == HELLO_RETRY {
+        fail TlsErr.Retry
+    }
+    if version != 0x0303 {
+        fail TlsErr.Version
+    }
+    // An earlier version has no extensions, or none that names TLS 1.3.
+    if r.at == body.len {
+        fail TlsErr.Version
+    }
+    var list = reader(field(&mut r, 2)?)
+    done(&r)?
+    var share: []u8 = b""
+    var chosen: usize = 0
+    var other = false
+    while list.at < list.data.len {
+        let kind = number(&mut list, 2)?
+        var e = reader(field(&mut list, 2)?)
+        if kind == 43 && chosen == 0 {
+            chosen = number(&mut e, 2)?
+            done(&e)?
+        } else if kind == 51 && share.len == 0 {
+            if number(&mut e, 2)? != 0x1d {
+                fail TlsErr.KeyShare
+            }
+            share = field(&mut e, 2)?
+            done(&e)?
+            if share.len != 32 {
+                fail TlsErr.KeyShare
+            }
+        } else {
+            other = true
+        }
+    }
+    if chosen != 0x0304 {
+        fail TlsErr.Version
+    }
+    if other {
+        fail TlsErr.Extension
+    }
+    if session.len != 0 || compression != 0 {
+        fail TlsErr.Message
+    }
+    if suite != 0x1303 {
+        fail TlsErr.CipherSuite
+    }
+    if share.len == 0 {
+        fail TlsErr.KeyShare
+    }
+    var shared: [32]u8
+    let agreed = x25519.Shared(shared[..], c.private[..], share)
+    wipe(c.private[..])
+    if !agreed {
+        fail TlsErr.KeyShare
+    }
+    var hash: [32]u8
+    digest(c, &mut hash)
+    let good = HandshakeSecret(shared[..], c.handshake[..]) && ExpandLabel(c.handshake[..], b"c hs traffic", hash[..], c.client[..]) && ExpandLabel(c.handshake[..], b"s hs traffic", hash[..], c.server[..])
+    wipe(shared[..])
+    if !good {
+        fail TlsErr.Unexpected
+    }
+    setKeys(&mut c.reading, c.server[..])?
+    setKeys(&mut c.writing, c.client[..])?
+    c.changed = true
+    c.phase = Phase.Extensions
+}
+
+// The server may confirm the name and list its groups. The client asked for
+// nothing else.
+func encryptedExtensions(c: &mut Conn, body: []u8) -> void ! TlsErr {
+    var r = reader(body)
+    var list = reader(field(&mut r, 2)?)
+    done(&r)?
+    var name = false
+    var groups = false
+    while list.at < list.data.len {
+        let kind = number(&mut list, 2)?
+        let value = field(&mut list, 2)?
+        if kind == 0 && !name {
+            name = true
+            if value.len != 0 {
+                fail TlsErr.Message
+            }
+        } else if kind == 10 && !groups {
+            groups = true
+            var g = reader(value)
+            let all = field(&mut g, 2)?
+            done(&g)?
+            if all.len == 0 || all.len % 2 != 0 {
+                fail TlsErr.Message
+            }
+        } else {
+            fail TlsErr.Extension
+        }
+    }
+    c.phase = Phase.Certificates
+}
+
+func certificates(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertErr) {
+    var r = reader(body)
+    if field(&mut r, 1)?.len != 0 {
+        fail TlsErr.Message
+    }
+    var list = reader(field(&mut r, 3)?)
+    done(&r)?
+    var chain: [10][]u8
+    var n: usize = 0
+    while list.at < list.data.len {
+        let der = field(&mut list, 3)?
+        let extensions = field(&mut list, 2)?
+        if extensions.len != 0 {
+            fail TlsErr.Extension
+        }
+        if n == chain.len {
+            fail TlsErr.TooLarge
+        }
+        chain[n] = der
+        n += 1
+    }
+    if n == 0 {
+        fail TlsErr.NoCertificate
+    }
+    let key = x509.Verify(chain[0..n], c.host[0..c.hostSize], c.roots, c.now)?
+    // The message buffer is used again, so keep the key itself.
+    c.keyKind = key.kind
+    c.keySize = key.point.len
+    c.exponentSize = 0
+    var main = key.point
+    if key.kind == x509.KeyKind.Rsa {
+        main = key.modulus
+        c.keySize = key.modulus.len
+        c.exponentSize = key.exponent.len
+    }
+    if c.keySize + c.exponentSize > c.keyBytes.len {
+        fail x509.CertErr.Key
+    }
+    for i in 0..c.keySize {
+        c.keyBytes[i] = main[i]
+    }
+    for i in 0..c.exponentSize {
+        c.keyBytes[c.keySize + i] = key.exponent[i]
+    }
+    c.phase = Phase.Proof
+}
+
+// The signature that shows that the server has the private key.
+func certificateVerify(c: &mut Conn, body: []u8) -> void ! (TlsErr | x509.CertErr) {
+    var r = reader(body)
+    let scheme = number(&mut r, 2)?
+    let signature = field(&mut r, 2)?
+    done(&r)?
+    var key: x509.PublicKey
+    key.kind = c.keyKind
+    var algorithm = x509.Algorithm.Other
+    if c.keyKind == x509.KeyKind.Rsa {
+        key.modulus = c.keyBytes[0..c.keySize]
+        key.exponent = c.keyBytes[c.keySize..c.keySize + c.exponentSize]
+        if scheme == 0x0804 {
+            algorithm = x509.Algorithm.PssSha256
+        } else if scheme == 0x0805 {
+            algorithm = x509.Algorithm.PssSha384
+        }
+    } else {
+        key.point = c.keyBytes[0..c.keySize]
+        if scheme == 0x0403 && c.keyKind == x509.KeyKind.P256 {
+            algorithm = x509.Algorithm.EcdsaSha256
+        } else if scheme == 0x0503 && c.keyKind == x509.KeyKind.P384 {
+            algorithm = x509.Algorithm.EcdsaSha384
+        }
+    }
+    if algorithm == x509.Algorithm.Other {
+        fail TlsErr.Scheme
+    }
+    // 64 spaces, a text, a zero and the transcript up to the certificate.
+    var signed: [130]u8
+    let label = b"TLS 1.3, server CertificateVerify"
+    for i in 0..64 {
+        signed[i] = 32
+    }
+    for i in 0..label.len {
+        signed[64 + i] = label[i]
+    }
+    var hash: [32]u8
+    digest(c, &mut hash)
+    for i in 0..32 {
+        signed[98 + i] = hash[i]
+    }
+    let valid = x509.CheckSignature(&key, algorithm, signed[..], signature)
+    match valid {
+        x509.CertErr.BadSignature => {
+            fail TlsErr.BadSignature
+        },
+        _ => {},
+    }
+    valid?
+    c.phase = Phase.Finish
+}
+
+func finished(c: &mut Conn, message: []u8) -> void ! TlsErr {
+    var hash: [32]u8
+    var mac: [32]u8
+    digest(c, &mut hash)
+    if !FinishedMac(c.server[..], hash[..], mac[..]) || !crypto.ConstTimeEq(mac[..], message[4..message.len]) {
+        fail TlsErr.BadFinished
+    }
+    crypto.Sha256Update(&mut c.transcript, message)
+    digest(c, &mut hash)
+    // The answer still uses the handshake key.
+    var reply: [36]u8
+    reply[0] = 20
+    reply[3] = 32
+    if !FinishedMac(c.client[..], hash[..], reply[4..36]) {
+        fail TlsErr.Unexpected
+    }
+    queue(c, HANDSHAKE, reply[..])?
+    var master: [32]u8
+    let good = MasterSecret(c.handshake[..], master[..]) && ExpandLabel(master[..], b"c ap traffic", hash[..], c.client[..]) && ExpandLabel(master[..], b"s ap traffic", hash[..], c.server[..])
+    wipe(master[..])
+    wipe(c.handshake[..])
+    if !good {
+        fail TlsErr.Unexpected
+    }
+    setKeys(&mut c.reading, c.server[..])?
+    setKeys(&mut c.writing, c.client[..])?
+    c.changed = true
+    wipe(c.client[..])
+    wipe(c.server[..])
+    c.phase = Phase.Open
+}
+
+// A ticket for a later session. The client reads its form and drops it, because
+// it never resumes a session.
+func ticket(body: []u8) -> void ! TlsErr {
+    var r = reader(body)
+    let _times = bytes(&mut r, 8)?
+    let _nonce = field(&mut r, 1)?
+    if field(&mut r, 2)?.len == 0 {
+        fail TlsErr.Message
+    }
+    var list = reader(field(&mut r, 2)?)
+    done(&r)?
+    while list.at < list.data.len {
+        let _kind = number(&mut list, 2)?
+        let _value = field(&mut list, 2)?
+    }
+}
+
+func keyUpdate(c: &mut Conn, body: []u8) -> void ! TlsErr {
+    if body.len != 1 || body[0] > 1 {
+        fail TlsErr.Message
+    }
+    update(&mut c.reading)?
+    c.changed = true
+    if body[0] == 1 {
+        queue(c, HANDSHAKE, b"\x18\x00\x00\x01\x00")?
+        update(&mut c.writing)?
+    }
+}
+
+// One whole handshake message. The phase says which one may come: `was` is the
+// phase before it, and c.phase is Failed until the message is accepted.
+func handle(c: &mut Conn, was: Phase, message: []u8) -> void ! (TlsErr | x509.CertErr) {
+    let kind = message[0]
+    let body = message[4..message.len]
+    if was == Phase.Open {
+        if kind == 4 {
+            ticket(body)?
+        } else if kind == 24 {
+            keyUpdate(c, body)?
+        } else {
+            fail TlsErr.Unexpected
+        }
+        c.phase = was
+        return
+    }
+    if was == Phase.Hello && kind == 2 {
+        crypto.Sha256Update(&mut c.transcript, message)
+        serverHello(c, body)?
+    } else if was == Phase.Extensions && kind == 8 {
+        encryptedExtensions(c, body)?
+        crypto.Sha256Update(&mut c.transcript, message)
+    } else if was == Phase.Certificates && kind == 11 {
+        certificates(c, body)?
+        crypto.Sha256Update(&mut c.transcript, message)
+    } else if was == Phase.Proof && kind == 15 {
+        certificateVerify(c, body)?
+        crypto.Sha256Update(&mut c.transcript, message)
+    } else if was == Phase.Finish && kind == 20 {
+        finished(c, message)?
+    } else if was == Phase.Certificates && kind == 13 {
+        fail TlsErr.ClientCertificate
+    } else {
+        fail TlsErr.Unexpected
+    }
+}
+
+// Add the content of a record to the message buffer and handle every message
+// that is complete.
+func messages(c: &mut Conn, data: []u8) -> void ! (TlsErr | x509.CertErr) {
+    if data.len == 0 {
+        fail TlsErr.Unexpected
+    }
+    if data.len > c.message.len - c.size {
+        fail TlsErr.TooLarge
+    }
+    for i in 0..data.len {
+        c.message[c.size + i] = data[i]
+    }
+    c.size += data.len
+    var at: usize = 0
+    while c.size - at >= 4 {
+        let n = 4 + (c.message[at + 1] as usize) * 65536 + (c.message[at + 2] as usize) * 256 + (c.message[at + 3] as usize)
+        if n > c.message.len {
+            fail TlsErr.TooLarge
+        }
+        if n > c.size - at {
+            break
+        }
+        let was = c.phase
+        c.phase = Phase.Failed
+        c.changed = false
+        handle(c, was, c.message[at..at + n])?
+        at += n
+        // The first message under a new key starts a new record.
+        if c.changed && at != c.size {
+            c.phase = Phase.Failed
+            fail TlsErr.Unexpected
+        }
+    }
+    for i in at..c.size {
+        c.message[i - at] = c.message[i]
+    }
+    c.size -= at
+}
+
+// ── Records from the server ──────────────────────────────────────────────────
+// The two bytes of an alert. Every alert but close_notify is an error, whatever
+// its level says.
+func alert(c: &mut Conn, data: []u8) -> void ! TlsErr {
+    if data.len != 2 {
+        fail TlsErr.Message
+    }
+    if data[1] == 0 && c.phase == Phase.Open {
+        c.phase = Phase.Closed
+        return
+    }
+    fail TlsErr.Alert(data[1])
+}
+
+// The record in c.record, with `n` bytes after its header. After an error the
+// connection is over, and an answer that waits in the queue does not go out.
+func accept(c: &mut Conn, n: usize) -> void ! (TlsErr | x509.CertErr) {
+    let r = open(c, n)
+    if r.err != 0 {
+        c.phase = Phase.Failed
+        c.queued = 0
+    }
+    return r
+}
+
+func open(c: &mut Conn, n: usize) -> void ! (TlsErr | x509.CertErr) {
+    let was = c.phase
+    c.phase = Phase.Failed
+    if was == Phase.Idle || was == Phase.Closed || was == Phase.Failed {
+        fail TlsErr.Unexpected
+    }
+    var kind = c.record[0]
+    var body = c.record[HEADER..HEADER + n]
+    if c.record[1] != 3 || n > MAX_RECORD {
+        fail TlsErr.Record
+    }
+    c.idle += 1
+    if c.idle > MAX_IDLE {
+        fail TlsErr.Unexpected
+    }
+    if !c.reading.on {
+        if n > MAX_PLAIN || (kind != HANDSHAKE && kind != ALERT) {
+            fail TlsErr.Record
+        }
+    } else if kind == CHANGE_CIPHER {
+        // RFC 8446, section 5: until the Finished message, drop a record with
+        // the one byte 1. Servers send it for old middleboxes.
+        if c.spec || was == Phase.Open || n != 1 || body[0] != 1 {
+            fail TlsErr.Unexpected
+        }
+        c.spec = true
+        c.phase = was
+        return
+    } else {
+        if kind != DATA || n < 17 {
+            fail TlsErr.Record
+        }
+        var nonce: [12]u8
+        RecordNonce(c.reading.iv[..], c.reading.sequence, nonce[..])
+        if !aead.Open(c.reading.key[..], nonce[..], c.record[0..HEADER], body) {
+            fail TlsErr.BadRecord
+        }
+        c.reading.sequence += 1
+        // The type of the content is the last byte that is not zero.
+        var end = n - 16
+        while end > 0 && body[end - 1] == 0 {
+            end -= 1
+        }
+        if end == 0 {
+            fail TlsErr.Unexpected
+        }
+        kind = body[end - 1]
+        body = body[0..end - 1]
+        if body.len > MAX_PLAIN {
+            fail TlsErr.Record
+        }
+    }
+    if kind == HANDSHAKE {
+        c.phase = was
+        return messages(c, body)
+    }
+    // No other record stands between the parts of a handshake message.
+    if c.size != 0 {
+        fail TlsErr.Unexpected
+    }
+    if kind == ALERT {
+        c.phase = was
+        alert(c, body)?
+        return
+    }
+    if kind != DATA || was != Phase.Open {
+        fail TlsErr.Unexpected
+    }
+    if body.len != 0 {
+        c.idle = 0
+    }
+    c.at = HEADER
+    c.end = HEADER + body.len
+    c.phase = was
+}
+
+// Take gives one record of the server to the connection: the five bytes of its
+// header and the rest. Read the data that it brought with Data.
+func Take(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr) {
+    if record.len < HEADER || record.len > c.record.len {
+        fail TlsErr.Record
+    }
+    let n = record.len - HEADER
+    if n != (record[3] as usize) * 256 + (record[4] as usize) || c.at != c.end {
+        fail TlsErr.Record
+    }
+    for i in 0..record.len {
+        c.record[i] = record[i]
+    }
+    accept(c, n)?
+}
+
+// Data copies application data that has arrived and returns its size. It is 0
+// if a new record is needed.
+func Data(c: &mut Conn, out: []mut u8) -> usize {
+    var n = c.end - c.at
+    if n > out.len {
+        n = out.len
+    }
+    for i in 0..n {
+        out[i] = c.record[c.at + i]
+    }
+    c.at += n
+    return n
+}
+
+func IsOpen(c: &Conn) -> bool {
+    return c.phase == Phase.Open
+}
+
+// ── Sockets ──────────────────────────────────────────────────────────────────
+// Fill `out` from the random source of the system.
+func Random(out: []mut u8) -> void ! TlsErr uses /fs:ro {
+    let f = fs.open_ro("/dev/urandom")
+    if f.err != 0 {
+        fail TlsErr.Random
+    }
+    // A device has no size. A file in its place has one, and is not random.
+    let size = fs.fsize(f.val)
+    let got = fs.pread(f.val, 0, out)
+    fs.close(f.val)
+    if size.err != 0 || size.val != 0 || got.err != 0 || got.val != out.len {
+        fail TlsErr.Random
+    }
+}
+
+func left(until: u64) -> u32 ! Errno uses /clock:ro {
+    let now = clock.mono_ns()
+    if now >= until {
+        fail 110
+    }
+    return ((until - now) / 1000000 + 1) as u32
+}
+
+func fill(fd: i32, out: []mut u8, until: u64) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro {
+    var have: usize = 0
+    while have < out.len {
+        let n = net.read_timeout(fd, out[have..out.len], left(until)?)?
+        if n == 0 {
+            fail TlsErr.Truncated
+        }
+        have += n
+    }
+}
+
+func flush(c: &mut Conn, fd: i32, until: u64) -> void ! Errno uses /net:rw, /clock:ro {
+    if c.queued != 0 {
+        let _sent = net.write_timeout(fd, c.out[0..c.queued], left(until)?)?
+        c.queued = 0
+    }
+}
+
+func receive(c: &mut Conn, fd: i32, until: u64) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    fill(fd, c.record[0..HEADER], until)?
+    let n = (c.record[3] as usize) * 256 + (c.record[4] as usize)
+    if n > MAX_RECORD {
+        fail TlsErr.Record
+    }
+    fill(fd, c.record[HEADER..HEADER + n], until)?
+    accept(c, n)?
+}
+
+func shake(c: &mut Conn, fd: i32, host: []u8, roots: []u8, until: u64) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    var seed: [64]u8
+    Random(seed[..])?
+    let now = (clock.wall_ns() / 1000000000) as i64
+    let started = Start(c, host, roots, now, seed[0..32], seed[32..64])
+    wipe(seed[..])
+    started?
+    flush(c, fd, until)?
+    while c.phase != Phase.Open {
+        receive(c, fd, until)?
+    }
+    flush(c, fd, until)?
+}
+
+// The alert that tells the server why the client stops, or 0 for none.
+func alertFor(r: void ! (TlsErr | x509.CertErr | Errno)) -> u8 {
+    return match r {
+        Result.Ok => 0,
+        .Errno(code) => 0,
+        TlsErr.Alert(code) => 0,
+        TlsErr.Random | TlsErr.Host | TlsErr.Truncated => 0,
+        TlsErr.Record => 22,
+        TlsErr.BadRecord => 20,
+        TlsErr.Message => 50,
+        TlsErr.Unexpected | TlsErr.Retry | TlsErr.ClientCertificate => 10,
+        TlsErr.Version => 70,
+        TlsErr.CipherSuite | TlsErr.KeyShare | TlsErr.Scheme => 47,
+        TlsErr.Extension => 110,
+        TlsErr.BadSignature | TlsErr.BadFinished => 51,
+        TlsErr.NoCertificate => 50,
+        TlsErr.TooLarge => 80,
+        x509.CertErr.Algorithm | x509.CertErr.Version | x509.CertErr.CriticalExtension | x509.CertErr.NameConstraints => 43,
+        x509.CertErr.Expired | x509.CertErr.NotYetValid => 45,
+        x509.CertErr.SelfSigned | x509.CertErr.UnknownRoot => 48,
+        x509.CertErr.Syntax | x509.CertErr.Key | x509.CertErr.HostName | x509.CertErr.Purpose | x509.CertErr.NotAuthority | x509.CertErr.PathLength | x509.CertErr.BadSignature | x509.CertErr.TooLong => 42,
+    }
+}
+
+// Send an alert. The connection ends in any case, so a failure here changes
+// nothing.
+func say(c: &mut Conn, fd: i32, level: u8, code: u8) uses /net:rw, /clock:ro {
+    var data: [2]u8 = [level, code]
+    let queued = queue(c, ALERT, data[..])
+    if queued.err == 0 {
+        let _ = flush(c, fd, clock.mono_ns() + 1000000000)
+    }
+}
+
+// Close the connection after an error, and tell the server the reason.
+func stop(c: &mut Conn, fd: i32, code: u8) uses /net:rw, /clock:ro {
+    if code != 0 {
+        say(c, fd, 2, code)
+    }
+    Clear(c)
+    c.phase = Phase.Failed
+}
+
+// Connect does the handshake over a connected socket. `roots` holds the trusted
+// certificates in PEM: pass the result of x509.SystemRoots(). `ms` is the time
+// for the whole handshake. After an error the connection sends and receives
+// nothing. The socket stays open in every case, so close it yourself.
+func Connect(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    c.timeout = ms
+    let r = shake(c, fd, host, roots, clock.mono_ns() + (ms as u64) * 1000000)
+    if r.err != 0 {
+        stop(c, fd, alertFor(r))
+    }
+    return r
+}
+
+// Read returns the number of bytes that it put into `out`. 0 means that the
+// server ended the data in the way that TLS prescribes. A connection that just
+// breaks off gives TlsErr.Truncated.
+func Read(c: &mut Conn, fd: i32, out: []mut u8) -> usize ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    if out.len == 0 {
+        return 0
+    }
+    while true {
+        let n = Data(c, out)
+        if n != 0 {
+            return n
+        }
+        if c.phase == Phase.Closed {
+            return 0
+        }
+        if c.phase != Phase.Open {
+            fail TlsErr.Unexpected
+        }
+        let until = clock.mono_ns() + (c.timeout as u64) * 1000000
+        let r = receive(c, fd, until)
+        if r.err != 0 {
+            stop(c, fd, alertFor(r))
+        }
+        r?
+        flush(c, fd, until)?
+    }
+    return 0
+}
+
+// Write sends all of `data`.
+func Write(c: &mut Conn, fd: i32, data: []u8) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro {
+    let until = clock.mono_ns() + (c.timeout as u64) * 1000000
+    var at: usize = 0
+    while at < data.len {
+        if c.phase != Phase.Open {
+            fail TlsErr.Unexpected
+        }
+        var end = at + PART
+        if end > data.len {
+            end = data.len
+        }
+        queue(c, DATA, data[at..end])?
+        flush(c, fd, until)?
+        at = end
+    }
+}
+
+// Close tells the server that no more data comes and forgets the keys. Close
+// the socket yourself.
+func Close(c: &mut Conn, fd: i32) uses /net:rw, /clock:ro {
+    if c.phase == Phase.Open || c.phase == Phase.Closed {
+        // close_notify, with the level "warning"
+        say(c, fd, 1, 0)
+    }
+    Clear(c)
+}

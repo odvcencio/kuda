@@ -64,7 +64,7 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 
 | Directory | Use | Modules or packages |
 |---|---|---|
-| `stdlib/*.kd` | 16 core modules imported as `std.*` | `collections`, `core`, `crypto`, `decimal`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `task`, `text`, `time`, `wire` |
+| `stdlib/*.kd` | 25 core modules imported as `std.*` | `aead`, `bigmod`, `collections`, `core`, `crypto`, `decimal`, `ec`, `https`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `sci`, `sha512`, `sort`, `task`, `text`, `time`, `tls`, `wire`, `x25519`, `x509` |
 | `stdlib/space.kd` | Typed coordinate spaces, bundled with the self-hosted compiler only | `space` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
 
