@@ -1,0 +1,349 @@
+pkg main
+
+// A table is a package constant or variable whose first value is an array
+// literal:
+//
+//     const Weights: [4]u32 = [2, 3, 5, 7]
+//
+// It has the storage of any package array. The compiler computes the elements
+// and writes their bytes into the image as one literal. The entry code copies
+// that literal to the storage before main starts. An element that is text is
+// an address and a length, so the entry code stores each of those.
+const TableRoom: usize = 4194304
+
+// The bytes of all tables, one after the other.
+var tableBytes: [TableRoom]u8
+
+var tableUsed: usize
+
+// True while the compiler computes an element. constExpr then computes whole
+// numbers without a limit on their size, and stops at a result that 64 bits
+// cannot hold. See wholeOp.
+var inTable: bool
+
+func tabled(d: usize) -> bool {
+    return decls[d].kind == Constant && types[decls[d].ty].kind == Array
+}
+
+// The number of elements of the array literal that opens at token open.
+func literalCount(open: usize) -> usize {
+    let close = tokens[open].mate
+    var n: usize = 0
+    var i = open + 1
+    while i < close {
+        let end = elementEnd(i, close)
+        if end != i {
+            n += 1
+        }
+        i = end + 1
+    }
+    return n
+}
+
+// The comma or the bracket after the element that starts at token i.
+func elementEnd(i: usize, close: usize) -> usize {
+    var end = i
+    while end < close && mark(end) != "," {
+        if opens(mark(end)) {
+            end = tokens[end].mate
+        }
+        end += 1
+    }
+    return end
+}
+
+// The first value of declaration d of type t is an array literal at pos.
+// Whether its elements fit is decided where the storage is known.
+func tableType(d: usize, t: usize) {
+    if t == 0 {
+        problem("an array literal without a type here: write the type, as in [2]i32")
+    }
+    if view(t) {
+        problem(join("an array literal as the first value of type ", typeName(t), ": give the number of elements, as in [2]i32"))
+    }
+    if types[t].kind != Array {
+        problem("an array literal where the type is not a fixed array")
+    }
+    let end = tokens[pos].mate + 1
+    if end != decls[d].body {
+        errorAt(end, Computed)
+    }
+}
+
+// Store the first value of declaration d of type t, which lies at address.
+func storeTable(d: usize, t: usize, address: usize) {
+    let size = types[t].size
+    if size > tableBytes.len - tableUsed {
+        full(decls[d].initial, tableBytes.len, "bytes of tables with a first value")
+    }
+    let from = tableUsed
+    tableUsed += size
+    let saved = pos
+    let space = namespace
+    namespace = decls[d].ns
+    inTable = true
+    readTable(d, t, decls[d].initial, from, address)
+    inTable = false
+    pos = saved
+    namespace = space
+    var zero = true
+    for i in from..from + size {
+        zero = zero && tableBytes[i] == 0
+    }
+    if zero {
+        return
+    }
+    literal(tableBytes[from..from + size])
+    if arm64 {
+        arm(0xf9400000)
+    } else {
+        raw(b"\x48\x8b\x00")
+    }
+    intoStorage(address, t)
+}
+
+// Store the current value to a package variable. The entry code has no frame.
+func intoStorage(address: usize, t: usize) {
+    if arm64 {
+        armSymbol(7, address)
+    } else {
+        loadAddress(7, imagePlace(address))
+    }
+    storeValue(t)
+}
+
+// Read the array literal at token open. Its bytes go to tableBytes[to..], and
+// texts go to address.
+func readTable(d: usize, t: usize, open: usize, to: usize, address: usize) {
+    let close = tokens[open].mate
+    let n = literalCount(open)
+    if n != types[t].length {
+        wrongLength(open, types[t].length, n)
+    }
+    let element = types[t].elem
+    let size = types[element].size
+    var from = open + 1
+    for i in 0..n {
+        let end = elementEnd(from, close)
+        let at = i * size
+        let nested = mark(from) == "[" && tokens[from].mate + 1 == end
+        if types[element].kind == Array && nested {
+            readTable(d, element, from, to + at, address + at)
+        } else if nested {
+            errorAt(from, "an array literal where the type is not a fixed array")
+        } else if element == String || (types[element].kind == View && types[element].elem == Byte) {
+            textElement(d, element, from, end, address + at)
+        } else {
+            var x = tableElement(d, element, from, end)
+            for j in 0..size {
+                tableBytes[to + at + j] = x as u8
+                x >>= 8
+            }
+        }
+        from = end + 1
+    }
+}
+
+func wrongLength(open: usize, want: usize, found: usize) {
+    errorAt(open, join("KD2015 expected ", numberText(want), join(" elements in array literal, found ", numberText(found), "")))
+}
+
+// The value of the tokens from..end as an element of type t.
+func tableElement(d: usize, t: usize, from: usize, end: usize) -> usize {
+    if types[t].kind == Enum {
+        return variantElement(d, t, from, end)
+    }
+    if !numeral(t) && t != Bool && types[t].kind != Array {
+        errorAt(from, join("an element of type ", typeName(t), " in the first value of a package constant or variable"))
+    }
+    let v = firstValue(d, from, end, t)
+    if types[constType].kind == Enum {
+        typeError(from, typeName(t), constType)
+    }
+    if t == Bool {
+        return v
+    }
+    if floating(t) {
+        var top: usize = 0x7ff0000000000000
+        if t == F32 {
+            top = 0x7f800000
+        }
+        if (v & top) == top {
+            errorAt(from, join("KD2401 this element overflows type ", typeName(t), ""))
+        }
+        return v
+    }
+    fitElement(from, end, t, v, constType)
+    return v
+}
+
+// The whole number v of type got is the element from..end of type t. A result
+// of a bit operator can also be a pattern of bits: 1 << 31 is an i32.
+func fitElement(from: usize, end: usize, t: usize, v: usize, got: usize) {
+    let below = signed(got) && (v >> 63) != 0
+    var size = v
+    if below {
+        size = 0 - v
+    }
+    if literalFits(size, t, below) {
+        return
+    }
+    let minus = mark(from) == "-"
+    var at = from
+    if minus {
+        at += 1
+    }
+    if tokens[at].kind == 2 && at + 1 == end {
+        fitLiteral(at, tokens[at].word, size, t, minus)
+    }
+    var bits = false
+    for i in from..end {
+        let s = mark(i)
+        bits = bits || s == "<<" || s == ">>" || s == "&" || s == "|" || s == "^" || s == "~"
+    }
+    let width = types[t].size * 8
+    if bits && (width == 64 || (below && size <= 1 << (width - 1)) || (!below && (size >> width) == 0)) {
+        return
+    }
+    errorAt(from, join("KD2004 this element overflows type ", typeName(t), ""))
+}
+
+// `.Green`, `Color.Green`, or a constant of the enum type t.
+func variantElement(d: usize, t: usize, from: usize, end: usize) -> usize {
+    pos = from
+    var owner = types[t].decl
+    if tokens[pos].kind == 1 {
+        owner = behind(qualified(namespace, ident()))
+    }
+    if owner != 0 && decls[owner].kind == Enum && is(".") {
+        if decls[owner].ty != t {
+            typeError(from, typeName(t), decls[owner].ty)
+        }
+        pos += 1
+        let at = pos
+        let v = variant(owner, ident(), at)
+        if pos != end {
+            problem(Computed)
+        }
+        return v
+    }
+    let v = firstValue(d, from, end, t)
+    if constType != t {
+        typeError(from, typeName(t), constType)
+    }
+    return v
+}
+
+func textElement(d: usize, t: usize, from: usize, end: usize, address: usize) {
+    firstValue(d, from, end, t)
+    pos = from
+    let before = requests
+    coerce(value(t), t)
+    if pos != end || requests != before {
+        errorAt(from, Computed)
+    }
+    intoStorage(address, t)
+}
+
+// One step on the whole numbers a of type s and b of type t, with the exact
+// result. constType gets a type that holds the result.
+func wholeOp(at: usize, op: str, a: usize, s: usize, b: usize, t: usize) -> usize {
+    let left = signed(s) && (a >> 63) != 0
+    let right = signed(t) && (b >> 63) != 0
+    // The two magnitudes.
+    var x = a
+    var y = b
+    if left {
+        x = 0 - a
+    }
+    if right {
+        y = 0 - b
+    }
+    let level = priority(op)
+    if level == 7 || level == 8 {
+        constType = Bool
+        // Below zero, the larger magnitude is the lower number.
+        var less = left && !right
+        if left == right {
+            less = (x < y && !left) || (y < x && left)
+        }
+        let same = left == right && x == y
+        let yes = (op == "==" && same) || (op == "!=" && !same) || (op == "<" && less) || (op == "<=" && (less || same)) || (op == ">" && !less && !same) || (op == ">=" && !less)
+        if yes {
+            return 1
+        }
+        return 0
+    }
+    var below = left
+    var n: usize = 0
+    var lost = false
+    if op == "+" || op == "-" {
+        let other = right != (op == "-")
+        if left == other {
+            n = x + y
+            lost = n < x
+        } else if x >= y {
+            n = x - y
+        } else {
+            n = y - x
+            below = other
+        }
+    } else if op == "*" {
+        n = x * y
+        lost = y != 0 && x > 18446744073709551615u64 / y
+        below = left != right
+    } else if op == "/" || op == "%" {
+        if y == 0 {
+            errorAt(at, "KD2902 division by zero in a constant expression")
+        }
+        n = x % y
+        if op == "/" {
+            n = x / y
+            below = left != right
+        }
+    } else if op == "<<" {
+        lost = right || (y > 63 && x != 0)
+        if !lost && y < 64 {
+            n = x << y
+            lost = (n >> y) != x
+        }
+    } else if op == ">>" {
+        lost = right
+        if y < 64 {
+            n = x >> y
+        }
+        // Round down, as a shift of the bits does.
+        if left && (y > 63 || (n << y) != x) {
+            n += 1
+        }
+    } else {
+        if op == "&" {
+            n = a & b
+            below = left && right
+        } else if op == "|" {
+            n = a | b
+            below = left || right
+        } else {
+            n = a ^ b
+            below = left != right
+        }
+        if below {
+            lost = (n >> 63) == 0
+            n = 0 - n
+        }
+    }
+    if lost || (below && n > 0x8000000000000000) {
+        errorAt(at, "KD2004 the number that this operator gives does not fit in 64 bits")
+    }
+    constType = s
+    if below && n != 0 {
+        if !signed(s) {
+            constType = I64
+        }
+        return 0 - n
+    }
+    if (n >> 63) != 0 {
+        constType = U64
+    }
+    return n
+}

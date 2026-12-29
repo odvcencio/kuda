@@ -145,6 +145,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/tuple.kd` | Tuples |
 | `standalone/callable.kd` | Function types |
 | `standalone/constants.kd` | Const parameters and array lengths |
+| `standalone/tables.kd` | Array literals as the first value of package constants and variables |
 | `standalone/infer.kd` | Type arguments of generic functions |
 | `standalone/traits.kd` | Traits, `impl` blocks and type aliases |
 | `standalone/methods.kd` | What a block gives beyond its trait: `impl` without a trait, default methods, functions without `self`, and the bounds `Eq` and `Ord` |
