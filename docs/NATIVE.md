@@ -370,6 +370,29 @@ pointer in `kd_q4_decode_plan`.
   `window % 2` once control word 0 publishes `window`. Keep the plan
   and slots live, and do not reuse either bank in a later layer or
   clear control, until the final copy completes.
+- `kd_q4_stage_routes` in the paging module splits a valid plan into
+  two slot arrays without changing route order. Launch one 256-thread
+  block between the page planner and step zero. Pass disjoint working
+  buffers for slot IDs (`SLOTS`), the planner fill list (`PLAN`),
+  contiguous output masks (`MASKS`) spanning `2 * COUNT` 32-bit words
+  (early array followed by late array), and a mapped preview (`PREVIEW`),
+  plus route count (`COUNT`), capacity and the number of fills available
+  at the split (`CUTOFF`). Allocate one 32-bit word per route for
+  `PREVIEW` and `2 * COUNT` for `MASKS`. The planner limits apply. The
+  first array selects resident slots and the first fills through the
+  split; with `CUTOFF == 0`, it selects resident hits only (hit-only
+  reuse before any copy completes). The second selects everything else.
+  Inactive lanes contain `0xffffffff`. Use the normal unsigned ID mode
+  of `kd_expert_q4_batch` with each array and sum once after both
+  projections finish. Wait for the split copies before starting the
+  first array (no wait for `CUTOFF == 0`) and all copies before
+  starting the second. The preview contains the packed fills without
+  the count. The host may read it after acquiring the first pipeline
+  publication and only until acknowledging the last window. Give each
+  queued layer its own preview. A timeout lets even the same stream
+  advance before the host worker has stopped. Reuse a preview only
+  after the final acknowledgement or, on failure, after both the
+  stream and the worker have finished.
 - `kd_q4_page_copy` follows each plan, window or pipeline step on the same stream, before
   the expert projections. Pass the device fill list, mapped stage, gate/up
   and down banks, capacity, gate/up byte count and down byte count.
