@@ -630,16 +630,16 @@ func closing() -> str {
                 }
                 {
                     let _r = <-ready
-                    wait(3 + (i % 3) as u64)
+                    wait(10)
                     net.close(p.far)
                     let a = net.dial(endpoint()) ?? - 1
                     let b = net.accept(l) ?? - 1
                     again <- a
                     let want: [2]u8 = [i as u8, 7]
-                    let _n = net.write(b, want)
+                    let w = net.write(b, want)
                     var buf: [8]u8
                     let r = net.read_timeout(a, buf, 2000)
-                    second <- r.err == 0 && r.val == 2 && buf[0] == (i as u8) && buf[1] == 7
+                    second <- w.err == 0 && w.val == 2 && r.err == 0 && r.val == 2 && buf[0] == (i as u8) && buf[1] == 7
                     net.close(a)
                     net.close(b)
                 }
@@ -669,6 +669,13 @@ func closing() -> str {
                     n += 1
                 }
             }
+            let p = pair(l)?
+            assert(net.shutdown(p.near, 1)? == 0)
+            var buf: [1]u8
+            assert(net.read_timeout(p.far, buf, 2000)? == 0)
+            net.close(p.near)
+            assert(net.shutdown(p.near, 2).err == 9)
+            net.close(p.far)
             // A listener closes while four tasks wait for connections.
             let gone = chan<i32>(4)
             par {
@@ -1494,7 +1501,10 @@ func ending() -> str {
             let fds: [1]i32 = [fd]
             let events: [1]u16 = [1]
             var out: [1]u16
-            let _n = net.poll(fds, events, out, 10000)
+            let n = net.poll(fds, events, out, 10000)
+            if n.err != 0 || n.val != 1 {
+                return -1
+            }
             return out[0] as i32
         }
 
@@ -1574,14 +1584,16 @@ func bell() -> str {
                     let fds: [1]i32 = [p.far]
                     let events: [1]u16 = [1]
                     var out: [1]u16
-                    let _n = net.poll(fds, events, out, 2000)
+                    let n = net.poll(fds, events, out, 2000)
+                    assert(n.err == 0 && n.val == 1 && out[0] == 1)
                 }
                 {
                     atomic.add_i64(&mut started, 1)
                     let _v = <-item
                     took <- clock.mono_ns() - start
                     let one: [1]u8 = [1]
-                    let _w = net.write(p.near, one)
+                    let w = net.write(p.near, one)
+                    assert(w.err == 0 && w.val == 1)
                 }
             }
         }
@@ -1632,50 +1644,45 @@ func bell() -> str {
 func halving() -> str {
     return """
         var big: [8388608]u8
-        var rest: i64
+        var cut: i64
+        var writeDone: i64
 
-        func spin(n: usize) {
-            var x: i64
-            for i in 0..n {
-                atomic.add_i64(&mut x, 1)
-            }
-        }
-
-        // The first task writes 8 MiB to a connection, which never fits. When
-        // the write has begun, the second closes that connection at some point
-        // and makes the next one, which gets the same number. A byte of the
-        // first write that arrives there is counted. A whole write can arrive
-        // if it began after the close. It begins with 1, and the rest is 2.
-        func both(l: i32, go: chan<i32>, begun: chan<i32>, done: chan<i32>) uses /net/tcp:rw {
+        // Read the first byte and verify the writer has not returned yet,
+        // proving close cuts an incomplete write before reuse.
+        func both(l: i32, go: chan<i32>, done: chan<i32>) uses /net/tcp:rw {
             par {
                 {
-                    for i in 1..301 {
+                    for i in 0..300 {
                         let fd = <-go
-                        begun <- 1
-                        spin(i % 7)
-                        let _r = net.write_timeout(fd, big, 300)
-                        done <- 1
+                        atomic.store_i64(&mut writeDone, 0)
+                        let err = net.write_timeout(fd, big, 5000).err
+                        atomic.store_i64(&mut writeDone, 1)
+                        done <- err
                     }
                 }
                 {
-                    for i in 1..301 {
+                    for i in 0..300 {
                         let near = net.dial(endpoint()) ?? -1
                         let far = net.accept_timeout(l, 3000) ?? -1
+                        assert(near >= 0 && far >= 0)
                         go <- far
-                        let _b = <-begun
-                        spin((i % 151) * 40)
+                        var buf: [1]u8
+                        let first = net.read_timeout(near, buf, 3000)
+                        assert(first.err == 0 && first.val == 1 && buf[0] == 1)
+                        assert(atomic.load_i64(&writeDone) == 0)
                         net.close(far)
                         let a = net.dial(endpoint()) ?? -1
                         let b = net.accept_timeout(l, 3000) ?? -1
-                        var buf: [1]u8
-                        let r = net.read_timeout(b, buf, 3)
-                        if r.err == 0 && r.val == 1 && buf[0] != 1 {
-                            atomic.add_i64(&mut rest, 1)
-                        }
+                        assert(a == far && b >= 0)
+                        assert(<-done == 9)
+                        let w = net.write_timeout(a, b"X", 3000)
+                        assert(w.err == 0 && w.val == 1)
+                        let r = net.read_timeout(b, buf, 3000)
+                        assert(r.err == 0 && r.val == 1 && buf[0] == 88)
+                        atomic.add_i64(&mut cut, 1)
                         net.close(b)
                         net.close(a)
                         net.close(near)
-                        let _d = <-done
                     }
                 }
             }
@@ -1690,10 +1697,9 @@ func halving() -> str {
             let l = net.listen("127.0.0.1:0")?
             resolve(l)?
             let go = chan<i32>(1)
-            let begun = chan<i32>(1)
             let done = chan<i32>(1)
-            both(l, go, begun, done)
-            println("halves {}", atomic.load_i64(&rest))
+            both(l, go, done)
+            println("halves {}", atomic.load_i64(&cut))
         }
         """
 }
@@ -1724,7 +1730,7 @@ func churning() -> str {
                 }
                 if a.err == 0 {
                     let w = net.write(a.val, one)
-                    if w.err == 9 {
+                    if w.err != 0 || w.val != 1 {
                         atomic.add_i64(&mut wrong, 1)
                     }
                 }
@@ -1782,13 +1788,12 @@ func pairing() -> str {
         var began: i64
         var polls: i64
         var spins: i64
-        var asked: i64
+        var checked: i64
         var both: i64
 
         // Two tasks of one worker. The first waits in net.poll for two descriptors.
-        // The second keeps the worker busy from then on, until 50 ms after two tasks
-        // of other workers have begun to close one descriptor each. So the worker
-        // answers both of them in one visit, and the net.poll must say 32 for both.
+        // The second keeps that worker busy until an independent worker has
+        // observed both closes. The poll must answer 32 for both entries.
         func watch(x: i32, y: i32) uses /net/tcp:rw, /net:stat, /clock:ro {
             par {
                 {
@@ -1796,8 +1801,8 @@ func pairing() -> str {
                     let events: [2]u16 = [1, 1]
                     var out: [2]u16
                     atomic.store_i64(&mut polls, 1)
-                    let _n = net.poll(fds, events, out, 5000)
-                    if out[0] == 32 && out[1] == 32 {
+                    let n = net.poll(fds, events, out, 5000)
+                    if n.err == 0 && n.val == 2 && out[0] == 32 && out[1] == 32 {
                         atomic.add_i64(&mut both, 1)
                     }
                 }
@@ -1806,20 +1811,33 @@ func pairing() -> str {
                         wait(1)
                     }
                     atomic.store_i64(&mut spins, 1)
-                    while atomic.load_i64(&asked) < 2 {}
-                    let from = clock.mono_ns()
-                    while clock.mono_ns() - from < 50000000 {}
+                    while atomic.load_i64(&checked) == 0 {}
                 }
             }
         }
 
         // Busy until the two tasks above have started, so its worker takes neither.
-        func closer(fd: i32) uses /net/tcp:rw {
+        func together() {
             atomic.add_i64(&mut began, 1)
-            while atomic.load_i64(&began) < 3 {}
+            while atomic.load_i64(&began) < 4 {}
+        }
+
+        func closer(fd: i32) uses /net/tcp:rw {
+            together()
             while atomic.load_i64(&spins) == 0 {}
-            atomic.add_i64(&mut asked, 1)
             net.close(fd)
+        }
+
+        // Invalid how leaves an open socket intact (EINVAL). The lease
+        // rejects the call with EBADF as soon as close claims the number.
+        func observe(fd: i32) uses /net/tcp:rw {
+            while true {
+                let r = net.shutdown(fd, 3)
+                if r.err == 9 {
+                    return
+                }
+                assert(r.err == 22)
+            }
         }
 
         func run() -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
@@ -1831,11 +1849,10 @@ func pairing() -> str {
                 atomic.store_i64(&mut began, 0)
                 atomic.store_i64(&mut polls, 0)
                 atomic.store_i64(&mut spins, 0)
-                atomic.store_i64(&mut asked, 0)
+                atomic.store_i64(&mut checked, 0)
                 par {
                     {
-                        atomic.add_i64(&mut began, 1)
-                        while atomic.load_i64(&began) < 3 {}
+                        together()
                         watch(p.far, q.far)
                     }
                     {
@@ -1843,6 +1860,13 @@ func pairing() -> str {
                     }
                     {
                         closer(q.far)
+                    }
+                    {
+                        together()
+                        while atomic.load_i64(&spins) == 0 {}
+                        observe(p.far)
+                        observe(q.far)
+                        atomic.store_i64(&mut checked, 1)
                     }
                 }
                 net.close(p.near)
@@ -1929,7 +1953,8 @@ func answering() -> str {
                     let events: [1]u16 = [1]
                     var out: [1]u16
                     go <- 1
-                    let _n = net.poll(fds, events, out, 2000)
+                    let n = net.poll(fds, events, out, 2000)
+                    assert(n.err == 0 && n.val == 1)
                     if out[0] == 32 {
                         atomic.add_i64(&mut only, 1)
                     } else if out[0] == 1 {
@@ -1941,7 +1966,8 @@ func answering() -> str {
                 {
                     let _g = <-go
                     let one: [1]u8 = [1]
-                    let _w = net.write(p.near, one)
+                    let w = net.write(p.near, one)
+                    assert(w.err == 0 && w.val == 1)
                     net.close(p.far)
                 }
             }
@@ -1979,8 +2005,8 @@ func asking() -> str {
         var ended: i64
 
         // Two tasks of one worker. The first waits in a read. The second keeps the
-        // worker busy until 50 ms after a task of the other worker has begun to close
-        // the connection, which then waits for this worker. From then on the second
+        // worker busy until a task of the other worker starts to close the
+        // connection, which then waits for this worker. From then on the second
         // task asks net.poll about the connection again and again. Each answer comes
         // at once, and the worker must still get to end the read, or the close and
         // this loop never end.
@@ -1997,8 +2023,6 @@ func asking() -> str {
                     }
                     atomic.store_i64(&mut spins, 1)
                     while atomic.load_i64(&asked) == 0 {}
-                    let from = clock.mono_ns()
-                    while clock.mono_ns() - from < 50000000 {}
                     let fds: [1]i32 = [y]
                     let events: [1]u16 = [1]
                     var out: [1]u16
@@ -2044,6 +2068,288 @@ func asking() -> str {
         """
 }
 
+// Exercise single-worker poll reuse plus multi-worker concurrent poll/close/reopen
+// and file-open publication (a reused FD passed to net.close must not leak).
+func pollReuse() -> str {
+    return """
+        pkg reuse
+
+        func run() -> !void uses /fs:ro, /env:ro, /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let file = os.argv(0)
+            let fd = fs.open_ro(file)?
+            let go = chan<i32>(1)
+            par {
+                {
+                    let fds: [3]i32 = [fd, -1, fd]
+                    var events: [3]u16
+                    var out: [3]u16
+                    go <- 1
+                    let n = net.poll(fds, events, out, 5000)
+                    assert(n.err == 0 && n.val == 2)
+                    assert(out[0] == 32 && out[1] == 0 && out[2] == 32)
+                }
+                {
+                    let _go = <-go
+                    net.close(fd)
+                    let next = fs.open_ro(file)
+                    assert(next.err == 0 && next.val == fd)
+                }
+            }
+            let fds: [1]i32 = [fd]
+            let events: [1]u16 = [1]
+            var out: [1]u16
+            assert(net.poll(fds, events, out, 1000)? == 1 && out[0] == 1)
+            net.close(fd)
+            assert(net.shutdown(-1, 2).err == 9)
+            println("reused")
+        }
+
+        @budget(threads = 1)
+        func main() -> !void uses /fs:ro, /env:ro, /net/tcp:rw, /net:stat, /io/stdout:wo {
+            run()?
+        }
+        """
+}
+
+// Multi-worker concurrent close+file-open publication and poll-reuse check.
+func pollReuseConcurrent() -> str {
+    return """
+        pkg reusepar
+
+        var stop: i64
+        var polled: i64
+
+        func churnFile(file: str) uses /fs:ro, /net/tcp:rw {
+            while atomic.load_i64(&polled) == 0 {}
+            for i in 0..200 {
+                let fd = fs.open_ro(file)
+                assert(fd.err == 0)
+                net.close(fd.val)
+            }
+            atomic.store_i64(&mut stop, 1)
+        }
+
+        @budget(threads = THREADS)
+        func main() -> !void uses /fs:ro, /env:ro, /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let file = os.argv(0)
+            let base = fs.open_ro(file)?
+            net.close(base)
+            par {
+                {
+                    churnFile(file)
+                }
+                {
+                    let fds: [1]i32 = [base]
+                    let events: [1]u16 = [1]
+                    var out: [1]u16
+                    while atomic.load_i64(&stop) == 0 {
+                        let p = net.poll(fds, events, out, 0)
+                        assert(p.err == 0 && p.val <= 1)
+                        assert(out[0] == 0 || out[0] == 1 || out[0] == 32)
+                        atomic.add_i64(&mut polled, 1)
+                    }
+                }
+                {
+                    for i in 0..200 {
+                        let fd = fs.open_ro(file)
+                        assert(fd.err == 0)
+                        net.close(fd.val)
+                    }
+                }
+                {
+                    for i in 0..200 {
+                        let fd = fs.open_ro(file)
+                        assert(fd.err == 0)
+                        net.close(fd.val)
+                    }
+                }
+            }
+            assert(atomic.load_i64(&polled) > 0)
+            let after = fs.open_ro(file)?
+            net.close(after)
+            assert(after == base)
+            println("reused-par")
+        }
+        """
+}
+
+// The worker needs a bell and, with rings, one more entry for the ring.
+// Zero-timeout oversized polls must still fail with EINVAL (22).
+func pollLimit() -> str {
+    return """
+        pkg limited
+
+        @budget(threads = 2)
+        func main() uses /net:stat, /env:ro {
+            var wantEdge: i32 = 0
+            if os.argc() > 1 && os.argv(1) == "22" {
+                wantEdge = 22
+            }
+            var fds: [64]i32
+            var events: [64]u16
+            var out: [64]u16
+            for i in 0..fds.len {
+                fds[i] = -1
+            }
+            let edge0 = net.poll(fds[0..63], events[0..63], out, 0)
+            let edge1 = net.poll(fds[0..63], events[0..63], out, 1)
+            assert(edge0.err == wantEdge && edge1.err == wantEdge)
+            if wantEdge == 0 {
+                assert(edge0.val == 0 && edge1.val == 0)
+            }
+            assert(net.poll(fds, events, out, 0).err == 22)
+            assert(net.poll(fds, events, out, 1).err == 22)
+            let small = net.poll(fds[0..1], events[0..1], out, 0)
+            assert(small.err == 0 && small.val == 0)
+        }
+        """
+}
+
+// Bundle a test entry in linuxrt to exercise states that normal fd limits,
+// serial lifetimes and kernel scheduling make hard to reach on demand.
+func guards() -> str {
+    return """
+        pkg linuxrt
+
+        func LocalPort(fd: i32) -> !u16 {
+            let worker = mine
+            let slot = slots[current]
+            let old = entering(fd)?
+            atomic.add_i64(&mut eras[fd as usize], 1)
+            assert(Shutdown(fd, 1).err == 9)
+            atomic.add_i64(&mut eras[fd as usize], 1)
+            assert(lease(fd, old).err == 9)
+            let s = &mut slots[current]
+            s.length = 1
+            batches[0] = (fd as u64) | (1 << 48)
+            pollEras[0] = old
+            acquire()
+            assert(gone(current) && (batches[0] >> 48) == 32)
+            release()
+            let high = Guarded as i32
+            s.shutting = high
+            Close(high)
+            assert(s.shutting == high && entering(high).err == 9)
+            s.shutting = 0
+            // High-FD pre-lock check observes active highShut and completed highClosed.
+            // 257 unrelated high-FD closes must not falsely mark high as closed.
+            let hbucket = (high as usize) & (Buckets - 1)
+            let hbucketSeq = atomic.load_i64(&highBucketSeq[hbucket])
+            atomic.add_i64(&mut highActive, 1)
+            atomic.store_i64(&mut highShut[current], (high as i64) + 1)
+            assert(highShutting(high) && entering(high).err == 9)
+            let hseq = atomic.load_i64(&highSeq)
+            highClosed[(hseq as usize) & (HighLog - 1)] = (high as i64) + 1
+            atomic.add_i64(&mut highBucketSeq[hbucket], 1)
+            atomic.store_i64(&mut highSeq, hseq + 1)
+            atomic.store_i64(&mut highShut[current], 0)
+            atomic.sub_i64(&mut highActive, 1)
+            assert(!highShutting(high) && highClosedSince(high, hseq, hbucketSeq))
+            let hseq2 = atomic.load_i64(&highSeq)
+            let hbucketSeq2 = atomic.load_i64(&highBucketSeq[hbucket])
+            for k in 1..258 {
+                let other = high + (k as i32)
+                let osq = atomic.load_i64(&highSeq)
+                highClosed[(osq as usize) & (HighLog - 1)] = (other as i64) + 1
+                atomic.add_i64(&mut highBucketSeq[(other as usize) & (Buckets - 1)], 1)
+                atomic.store_i64(&mut highSeq, osq + 1)
+            }
+            assert(!highClosedSince(high, hseq2, hbucketSeq2))
+            // ppoll fallback expire() records ETIMEDOUT before a later close.
+            mine.on = false
+            s.state = Moving
+            s.deadline = 1
+            s.expired = false
+            s.reason = 0
+            expire(workerIndex(), 2)
+            assert(s.reason == ETIMEDOUT)
+            cancel(current, EBADF)
+            assert(s.reason == ETIMEDOUT)
+            s.reason = 0
+            s.expired = false
+            s.state = slot.state
+            mine = worker
+            let era = entering(high)?
+            Close(high)
+            assert(lease(high, era).err == 9)
+            assert(!left(high, entering(high)?))
+            assert(pollResult(-12).err == 12 && pollResult(-125).err == 125)
+            assert(pollResult(32).err == 9 && pollResult(4).err == 0)
+
+            // A private submission queue lets both orderings run before completion:
+            // close-then-expire preserves EBADF; expire-then-close preserves ETIMEDOUT.
+            var entries: [16]u64
+            mine.on = true
+            mine.entries = (&entries) as u64
+            mine.room = 2
+            mine.submitMask = 1
+            mine.serial = SerialMask
+            s.mark = nextMark()
+            assert(s.mark == 65536)
+            s.state = Moving
+            s.deadline = 1
+            cancel(current, EBADF)
+            expire(workerIndex(), 2)
+            assert(s.reason == EBADF && mine.queued == 1)
+            s.reason = 0
+            s.expired = false
+            s.deadline = 1
+            mine.queued = 0
+            expire(workerIndex(), 2)
+            cancel(current, EBADF)
+            assert(s.reason == ETIMEDOUT && mine.queued == 1)
+            complete(entries[4], ENOMEM)
+            assert(mine.failure == ENOMEM && s.state == Moving && s.mark != 0)
+            mine = worker
+            slots[current] = slot
+            return 1
+        }
+        """
+}
+
+func boundaries() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !three("reuse", pollReuse(), "1", true, 0, "reused\n") || !three("reusepar", pollReuseConcurrent(), "4", true, 0, "reused-par\n") || !built("limited", pollLimit(), "--io=uring") {
+        return false
+    }
+    // With only one spare descriptor the two bells cannot both open.
+    // Test both rings-off (refuse-1 -> 63 entries + bell = 64 -> 0) and native limit.
+    let args64Off: [5]str = ["--nofile=64", "--", path("refuse-1"), path("limited"), "0"]
+    if run("/usr/bin/prlimit", args64Off) != 0 {
+        eprintln("FAIL poll at --nofile=64 (refuse-1): [{}]", text())
+        return false
+    }
+    if rings {
+        let args64On: [4]str = ["--nofile=64", "--", path("limited"), "22"]
+        if run("/usr/bin/prlimit", args64On) != 0 {
+            eprintln("FAIL poll at --nofile=64 (rings): [{}]", text())
+            return false
+        }
+    }
+    let args4: [4]str = ["--nofile=4", "--", path("limited"), "22"]
+    if run("/usr/bin/prlimit", args4) != 0 {
+        eprintln("FAIL poll at --nofile=4: [{}]", text())
+        return false
+    }
+    println("PASS poll invalidates both copies of a reused descriptor, handles concurrent reuse, and enforces RLIMIT_NOFILE at 0 ms")
+    let test = "pkg guards\n@budget(threads = 1)\nfunc main() uses /net:stat { assert(net.local_port(99).val == 1) }\n"
+    let file = fs.open_ro("kudac/standalone/native.libs")
+    if file.err != 0 {
+        return false
+    }
+    let n = fs.pread(file.val, 0, output)
+    fs.close(file.val)
+    if n.err != 0 || !save(path("guards.kd"), test.bytes()) || !save(path("probe.kd"), guards().bytes()) {
+        return false
+    }
+    let list = cat(output[0..n.val].as_str(), cat("\n--uring=", path("probe.kd")))
+    let args: [7]str = ["build", "--io=uring", "--bundle", path("units"), "-o", path("guards"), path("guards.kd")]
+    if !save(path("units"), list.bytes()) || run(compiler, args) != 0 || !expect("", "guards", 0, "") {
+        return false
+    }
+    println("PASS shutdown during close, era changes, high descriptors, mark wrap, poll errors and close before expiration")
+    return true
+}
+
 func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let common = cat("pkg server\n\n", cat(loopback(), pairs()))
     let words = """
@@ -2064,7 +2370,7 @@ func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !three("closing", source, "1", true, 0, "closing 100 9 9 9 9\n") || !three("closing", source, "4", true, 0, "closing 100 9 9 9 9\n") {
         return false
     }
-    println("PASS closing a connection ends the reads of other tasks, and the next one with its number is not mixed up")
+    println("PASS close ends reads before reuse, and shutdown gives EOF on a live socket and EBADF after close")
     let ends = cat(common, cat(meeting(), ending()))
     let ended = "ended 9,0 9,0 9 9 9 9 9 32\n"
     if !three("ending", ends, "1", true, 0, ended) || !three("ending", ends, "4", true, 0, ended) {
@@ -2076,7 +2382,7 @@ func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     println("PASS a channel reaches a task whose worker sleeps in net.poll")
     let halves = cat(common, halving())
-    if !three("halves", halves, "1", true, 0, "halves 0\n") || !three("halves", halves, "4", true, 0, "halves 0\n") {
+    if !three("halves", halves, "1", true, 0, "halves 300\n") || !three("halves", halves, "4", true, 0, "halves 300\n") {
         return false
     }
     println("PASS the rest of a write that a close cuts short does not reach the next connection with its number")
@@ -2085,7 +2391,7 @@ func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     println("PASS a connection that gets the number that another thread closes right now gets no error 9, and its close is not lost")
-    if !three("pair", cat(common, pairing()), "3", true, 0, "pair 10\n") {
+    if !three("pair", cat(common, pairing()), "4", true, 0, "pair 10\n") {
         return false
     }
     println("PASS a net.poll says 32 for both of two descriptors that two tasks close at the same time")
@@ -2262,7 +2568,7 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     rings = kernel()
-    return options() && counted() && network() && thousand() && scheduling() && files() && restart() && signals() && sandbox()
+    return options() && counted() && boundaries() && network() && thousand() && scheduling() && files() && restart() && signals() && sandbox()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
