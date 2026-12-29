@@ -71,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Each such loop adds 55 to 150 bytes of code, so an `@assert_fact(code_bytes ...)` near its limit can need a new number.
   - `--simd=scalar` turns this off. It used to have no effect. `--proof-opt=off`, `--tape` and `--instrument=counts` keep one element at a time too.
   - `--proof-opt=count` prints a second line, with the number of loops that got this code.
+- macOS programs built by the self-hosted package compiler with `kuda build --platform=darwin/arm64 -o` call functions of `libSystem.B.dylib` instead of the kernel. Apple does not promise to keep the numbers of kernel calls, so an update of macOS could break a program. Build existing macOS programs again. See "How a program calls macOS" in `kudac/standalone/README.md`.
+  - Results, error numbers, messages and exit statuses are the same.
+  - A program is 16 KiB larger, for example 33,320 instead of 16,680 bytes, and starts 0.03 to 0.07 ms later.
+  - `@budget(stack = ...)` and `stack_bytes_max` do not count the stack that a function of `libSystem` uses.
+  - `scripts/test_kudac_darwin.kd` checks the names that a program imports and refuses any instruction that enters the kernel. It has two more test programs, for files and for child processes.
 - macOS programs built by the self-hosted package compiler with `--platform=darwin/arm64` run faster. On one Apple Silicon Mac a prime sieve takes 105 ms instead of 653 ms, recursive Fibonacci 37 ms instead of 266 ms, an FNV hash 192 ms instead of 714 ms, a matrix multiplication 19 ms instead of 124 ms, and the compiler compiles itself in 396 ms instead of 2,715 ms. Output for Linux/amd64 and Linux/arm64 is unchanged. See "Speed of macOS programs" in `kudac/standalone/README.md`.
   - Scalar locals live in registers, scalar arguments and results travel in registers, a function gets only the stack frame that it needs, proven index and division checks are left out, and small functions are expanded at their calls. Checks that can fail keep their message, line and exit status.
   - `--pgo` and `--proof-opt` now work for macOS programs. They used to have no effect there.

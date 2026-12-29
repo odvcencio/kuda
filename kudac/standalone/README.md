@@ -1500,7 +1500,7 @@ someone adds it to the first list. The list is the function `neverWaits` in
 `kudac/standalone/realtime.kd`.
 
 On macOS the compiler does not record which system call the runtime makes. It
-refuses each function of the runtime that enters the kernel, with the text
+refuses each function of the runtime that calls macOS, with the text
 `can block in a system call of macOS`. `clock.mono_ns`, `clock.wall_ns` and
 `os.pid` are allowed as on Linux.
 
@@ -2141,19 +2141,50 @@ a target.
 - A conversion from a float that is outside the range of `i64` gives the
   nearest value of the range, and a NaN gives 0, as the arm64 processor does.
   On Linux/amd64 both give the smallest `i64`.
+- `@budget(stack = ...)`, `max_stack` and `stack_bytes_max` count the stack of
+  the program's own functions. What a function of macOS uses while it runs is
+  not included.
 
-Programs make system calls directly, as on Linux. Apple keeps the numbers of
-these calls in practice but does not promise it, so a new macOS release can
-break a program. The file declares macOS 11.0 as the oldest version. We ran it
-on macOS 27.3.1 only.
+### How a program calls macOS
+
+A program calls functions of `/usr/lib/libSystem.B.dylib`, such as `open`,
+`write` and `fork`, as a C program does. It holds no kernel call (`svc`) of its
+own. Apple keeps the functions of this library from one release to the next and
+does not promise that for the numbers of the kernel calls. Programs from a
+compiler without this change call the kernel directly, so build them again.
+
+The file names only the functions that the program uses, three for one that
+prints a text: `write`, `__error` and `_exit`. dyld, the loader of macOS, looks
+them up before the program starts, and refuses to start a program when one is
+missing. Then it makes the table of their addresses read-only. To see the names
+on a Mac:
+
+```sh
+dyld_info -imports ./hello-mac
+```
+
+The table takes one page of 16 KiB in the file, so a small program has 33 KB
+instead of 17 KB. The start of a program takes 0.03 to 0.07 ms longer. In all
+it takes 1.0 to 1.5 ms on the Mac that we measured.
+
+The file uses the form that Apple calls chained fixups and declares macOS 11.0
+as the oldest version. We ran it on macOS 27.3.1 only.
+
+This section is about `kuda build -o`. The other form of the command,
+`kuda build --target=native --platform=darwin/arm64 <file.kd> <output>`, builds
+kernels that only compute a number. Such a program still ends with a direct
+kernel call.
 
 ### Check a build on Linux
 
 The suite builds programs for macOS, reads their headers and load commands,
 and compares each page hash of the signature with the SHA-256 of the page. It
-also checks the size of the code, the frames and the number of checks of a few
+reads the names of the functions that a program imports, and fails for a name
+that is not in the list `allowed` of the suite or for an instruction that
+enters the kernel. A new function of macOS in the runtime needs an entry in
+that list. The suite also checks the size of the code, the frames and the number of checks of a few
 functions with `@assert_fact`. It runs none of the programs for macOS. It
-builds the eleven programs of the next section for the machine that it runs on
+builds the thirteen programs of the next section for the machine that it runs on
 and compares their output.
 
 ```sh
@@ -2164,7 +2195,8 @@ and compares their output.
 
 First run the test programs of the suite on the Mac. Each one gives another
 output or status if the compiler loses a register, a frame, a check or an
-argument. The expected results are the same on Linux.
+argument. The last two call macOS for files, folders, child processes, pipes
+and clocks. The expected results are the same on Linux.
 
 1. On Linux, build the suite for macOS:
 
@@ -2180,7 +2212,7 @@ argument. The expected results are the same on Linux.
    ./suite-mac ./kuda-mac ./programs
    ```
 
-It prints eleven `PASS` lines and exits with status 0. It starts only the
+It prints thirteen `PASS` lines and exits with status 0. It starts only the
 compiler and the programs that it built. `programs` then holds their sources
 and binaries, and you can delete it.
 
@@ -2236,6 +2268,7 @@ func main() -> i32 { return down(0) as i32 }
 | --- | --- | --- |
 | `codesign -v ./hello-mac` | none | 0 |
 | `codesign -dv ./hello-mac` | among others `Identifier=kuda.native` and `flags=0x20002(adhoc,linker-signed)` | 0 |
+| `dyld_info -imports ./hello-mac` | names, each with `(from libSystem)` | 0 |
 | `./hello-mac` | `HELLO_KUDA_TIER1_CELL` and `15069632` | 0 |
 | `./lines-mac LICENSE` | `LICENSE: 21 lines, 1077 bytes` | 0 |
 | `./lines-mac missing` | `missing file: missing` | 1 |
