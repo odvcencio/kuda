@@ -309,18 +309,23 @@ func SampleFromWire(data: []u8) -> Sample ! wire.WireErr
 
 Writers return a slice of `out` or fail with `Short` if it is too small.
 Handle each codec result, propagate it with `?`, or explicitly bind it
-with `let _ =`. Discarding a call reports `KD3203`, even inside parentheses.
+with `let _ =`. Discarding a call reports `KD3203`, even inside parentheses
+or in an uncalled function. This includes writers on imported records.
 Readers consume exactly one value. Keep the input alive for borrowed
 `str` and `[]u8` fields, which require UTF-8 in all three formats.
 Escaped strings and joined XML text use 64 KiB of static scratch per
 record type and text codec. The next call to that decoder can overwrite
-them. Parallel calls that share this scratch report `KD3007`. For concurrent
-calls, larger strings or retained values, use `SampleFromJsonInto(data, scratch)`
+them. The checker reports `KD3007` when parallel branches reach the same
+static buffer through direct calls or named helpers, including imported
+package functions. For concurrent calls, larger strings or retained values,
+use `SampleFromJsonInto(data, scratch)`
 or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
 `mut scratch: []mut u8`. Give each branch its own scratch. The checker
-reports `KD3002` if the input overlaps scratch or a returned view relies
-on local storage. Converting a borrowed string to `.bytes()` keeps that
-borrow. These checks also apply to package-qualified decoders.
+reports `KD3002` when it can trace overlapping input and scratch to the
+same storage, or a returned view to a local buffer. Slicing, indexing a
+record array and converting text with `.as_str()` or `.bytes()` preserve
+the borrow. Copied numbers and booleans do not borrow the buffer. These
+checks also apply to package-qualified decoders.
 
 - JSON rejects unknown, duplicate and missing required keys. `@json("name")`
   renames a key. `@json(omitempty)` omits false, zero, empty text and absent
