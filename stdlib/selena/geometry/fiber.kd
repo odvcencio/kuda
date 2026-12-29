@@ -1,0 +1,266 @@
+pkg std.selena
+
+import std.math as trig
+
+// Double-precision reference for Selena's cylindrical hair scattering.
+// All directions point away from the hit. The tangent goes root to tip.
+// optics = [relative index, longitudinal roughness, azimuthal roughness,
+//           cuticle tilt in radians]. sigmaA is absorption per radius.
+const fiberPi: f64 = 3.141592653589793
+
+struct FiberSample {
+    direction: Vec3,
+    pdf: f64,
+}
+
+struct fiberState {
+    valid: bool,
+    tangent: Vec3,
+    radial: Vec3,
+    side: Vec3,
+    sinOut: [4]f64,
+    center: [4]f64,
+    concentration: [4]f64,
+    attenuation: [4]Vec3,
+    weight: [4]f64,
+    scale: f64,
+}
+
+func fiberCos(s: f64) -> f64 {
+    return math.sqrt(math.max(0.0, 1.0 - s * s))
+}
+
+func fiberAngle(s: f64) -> f64 {
+    return trig.Atan2F64(s, fiberCos(s))
+}
+
+func vecProduct(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+func fiberTail(a: f64, j: f64) -> f64 {
+    if j >= 1.0 {
+        return 0.0
+    }
+    return a * j / (1.0 - j)
+}
+
+func fiberPower20(x: f64) -> f64 {
+    let x5 = x * x * x * x * x
+    return x5 * x5 * x5 * x5
+}
+
+func fiberInit(t: Vec3, v: Vec3, sigmaA: Vec3, optics: [4]f64, offset: f64) -> fiberState {
+    var f: fiberState
+    if !vecFinite(sigmaA) || !trig.IsFiniteF64(offset) {
+        return f
+    }
+    for x in optics {
+        if !trig.IsFiniteF64(x) {
+            return f
+        }
+    }
+    f.tangent = vecUnit(t)
+    let view = vecUnit(v)
+    if vecLength2(f.tangent) == 0.0 || vecLength2(view) == 0.0 {
+        return f
+    }
+    let sv = trig.ClampF64(fieldDot(f.tangent, view), -1.0, 1.0)
+    let cv = fiberCos(sv)
+    var radial = vecAdd(view, f.tangent, -sv)
+    if vecLength2(radial) < 1.0e-10 {
+        var axis = Vec3.{ z: 1.0 }
+        if math.abs(f.tangent.z) > 0.8 {
+            axis = Vec3.{ x: 1.0 }
+        }
+        radial = vecCross(f.tangent, axis)
+    }
+    f.radial = vecUnit(radial)
+    f.side = vecCross(f.tangent, f.radial)
+    // Exact unpolarized Fresnel at the air interface. The internal
+    // chord is longer for a view tilted along the shaft.
+    let h = trig.ClampF64(offset, -1.0, 1.0)
+    let eta = trig.ClampF64(optics[0], 1.0001, 3.0)
+    let ci = cv * fiberCos(h)
+    let ct = math.sqrt(eta * eta - 1.0 + ci * ci)
+    let rs = (ci - ct) / (ci + ct)
+    let rp = (eta * eta * ci - ct) / (eta * eta * ci + ct)
+    let r = 0.5 * (rs * rs + rp * rp)
+    let d = math.sqrt(eta * eta - sv * sv)
+    let g = h * cv / d
+    let chord = 2.0 * eta * fiberCos(g) / d
+    let tr = Vec3.{ x: trig.ExpF64(-math.max(0.0, sigmaA.x) * chord), y: trig.ExpF64(-math.max(0.0, sigmaA.y) * chord), z: trig.ExpF64(-math.max(0.0, sigmaA.z) * chord) }
+    let j = vecAdd(Vec3.{  }, tr, r)
+    let tt = vecAdd(Vec3.{  }, tr, (1.0 - r) * (1.0 - r))
+    let trt = vecProduct(tt, j)
+    f.attenuation[0] = Vec3.{ x: r, y: r, z: r }
+    f.attenuation[1] = tt
+    f.attenuation[2] = trt
+    f.attenuation[3] = Vec3.{ x: fiberTail(trt.x, j.x), y: fiberTail(trt.y, j.y), z: fiberTail(trt.z, j.z) }
+    // Roughness fits from the Chiang model. A negative tilt reverses
+    // the three angular offsets without reversing the strand tangent.
+    let m = trig.ClampF64(optics[1], 0.02, 1.0)
+    let n = trig.ClampF64(optics[2], 0.02, 1.0)
+    let w = 0.726 * m + 0.812 * m * m + 3.7 * fiberPower20(m)
+    f.scale = 0.6266570686577501 * (0.265 * n + 1.194 * n * n + 5.372 * fiberPower20(n) * n * n)
+    let tilt = [-2.0f64, 1.0, 4.0, 0.0]
+    let k = [1.0f64, 4.0, 0.25, 0.25]
+    let theta = fiberAngle(sv)
+    let phi = -2.0 * fiberAngle(h)
+    let turn = 2.0 * fiberAngle(g) + fiberPi
+    var total: f64
+    for i in 0..4 {
+        f.sinOut[i] = trig.SinF64(theta + tilt[i] * optics[3])
+        f.center[i] = phi + (i as f64) * turn
+        f.concentration[i] = k[i] / (w * w)
+        let a = f.attenuation[i]
+        f.weight[i] = a.x + a.y + a.z
+        total += f.weight[i]
+    }
+    for i in 0..4 {
+        f.weight[i] /= total
+    }
+    f.valid = true
+    return f
+}
+
+// Scaled modified Bessel I0(x) exp(-x) avoids the exponential overflow
+// of a narrow lobe. Use a longer series than the GPU as a reference.
+func fiberI0e(x: f64) -> f64 {
+    var sum = 1.0
+    var term = 1.0
+    if x < 24.0 {
+        for i in 1..48 {
+            term *= 0.25 * x * x / ((i * i) as f64)
+            sum += term
+            if term <= 1.0e-16 * sum {
+                break
+            }
+        }
+        return sum * trig.ExpF64(-x)
+    }
+    for i in 1..13 {
+        let odd = 2.0 * (i as f64) - 1.0
+        term *= odd * odd / (8.0 * x * (i as f64))
+        sum += term
+    }
+    return sum / math.sqrt(2.0 * fiberPi * x)
+}
+
+func fiberLongitudinal(si: f64, so: f64, k: f64) -> f64 {
+    let ci = fiberCos(si)
+    let co = fiberCos(so)
+    // Half the squared chord equals 1 - cos(theta_i + theta_o)
+    // without cancellation at the peak.
+    let dc = ci - co
+    let ds = si + so
+    let falloff = trig.ExpF64(-0.5 * k * (dc * dc + ds * ds))
+    return k * fiberI0e(k * ci * co) * falloff / (-trig.Expm1F64(-2.0 * k))
+}
+
+func fiberAzimuth(phi: f64, center: f64, scale: f64) -> f64 {
+    let d = phi - center
+    let angle = d - 2.0 * fiberPi * trig.FloorF64(d / (2.0 * fiberPi) + 0.5)
+    let e = trig.ExpF64(-math.abs(angle) / scale)
+    let tail = trig.ExpF64(-fiberPi / scale)
+    return e * (1.0 + tail) / ((1.0 - tail) * scale * (1.0 + e) * (1.0 + e))
+}
+
+func fiberDensities(f: &fiberState, light: Vec3) -> [4]f64 {
+    var density: [4]f64
+    if !f.valid {
+        return density
+    }
+    let l = vecUnit(light)
+    if vecLength2(l) == 0.0 {
+        return density
+    }
+    let si = trig.ClampF64(fieldDot(f.tangent, l), -1.0, 1.0)
+    let x = fieldDot(f.radial, l)
+    let y = fieldDot(f.side, l)
+    var phi: f64
+    if math.abs(x) + math.abs(y) >= 1.0e-7 {
+        phi = trig.Atan2F64(y, x)
+    }
+    for i in 0..4 {
+        var n = 0.5 / fiberPi
+        if i < 3 {
+            n = fiberAzimuth(phi, f.center[i], f.scale)
+        }
+        density[i] = n * fiberLongitudinal(si, f.sinOut[i], f.concentration[i])
+    }
+    return density
+}
+
+// Projected scattering per steradian. Do not multiply by a surface cosine.
+func FiberScatter(t: Vec3, v: Vec3, l: Vec3, sigmaA: Vec3, optics: [4]f64, h: f64) -> Vec3 {
+    let f = fiberInit(t, v, sigmaA, optics, h)
+    let density = fiberDensities(&f, l)
+    var sum: Vec3
+    for i in 0..4 {
+        sum = vecAdd(sum, f.attenuation[i], density[i])
+    }
+    return sum
+}
+
+// Orders 0, 1, 2 and 3 return R, TT, TRT and the higher-order tail.
+func FiberLobe(t: Vec3, v: Vec3, l: Vec3, sigmaA: Vec3, optics: [4]f64, h: f64, order: i32) -> Vec3 {
+    if order < 0 || order > 3 {
+        return Vec3.{  }
+    }
+    let f = fiberInit(t, v, sigmaA, optics, h)
+    let density = fiberDensities(&f, l)
+    let i = order as usize
+    return vecAdd(Vec3.{  }, f.attenuation[i], density[i])
+}
+
+func fiberMixture(f: &fiberState, l: Vec3) -> f64 {
+    let density = fiberDensities(f, l)
+    var pdf: f64
+    for i in 0..4 {
+        pdf += f.weight[i] * density[i]
+    }
+    return pdf
+}
+
+func FiberPdf(t: Vec3, v: Vec3, l: Vec3, sigmaA: Vec3, optics: [4]f64, h: f64) -> f64 {
+    let f = fiberInit(t, v, sigmaA, optics, h)
+    return fiberMixture(&f, l)
+}
+
+// Four independent unit variates select a path, two longitudinal
+// coordinates and a signed azimuth. Return the full mixture density.
+func SampleFiber(t: Vec3, v: Vec3, xi: [4]f64, sigmaA: Vec3, optics: [4]f64, h: f64) -> FiberSample {
+    let f = fiberInit(t, v, sigmaA, optics, h)
+    if !f.valid {
+        return FiberSample.{  }
+    }
+    var u: [4]f64
+    for i in 0..4 {
+        if !trig.IsFiniteF64(xi[i]) {
+            return FiberSample.{  }
+        }
+        u[i] = trig.ClampF64(xi[i], 1.0e-7, 0.9999999)
+    }
+    var x = u[0]
+    var p: usize
+    while p < 3 && x >= f.weight[p] {
+        x -= f.weight[p]
+        p += 1
+    }
+    let k = f.concentration[p]
+    let c = trig.ClampF64(1.0 + trig.LogF64(u[1] + (1.0 - u[1]) * trig.ExpF64(-2.0 * k)) / k, -1.0, 1.0)
+    let s = f.sinOut[p]
+    let si = trig.ClampF64(-c * s + fiberCos(c) * fiberCos(s) * trig.CosF64(2.0 * fiberPi * u[2]), -1.0, 1.0)
+    var phi = 2.0 * fiberPi * u[3]
+    if p < 3 {
+        let q = trig.ExpF64(-fiberPi / f.scale)
+        let z = u[3] + (1.0 - u[3]) * q
+        phi = f.center[p] + f.scale * trig.LogF64(z / (1.0 - u[3] + q * u[3]))
+    }
+    let angle = trig.SinCosF64(phi)
+    let ci = fiberCos(si)
+    let l = vecAdd(vecAdd(vecAdd(Vec3.{  }, f.tangent, si), f.radial, ci * angle.cos), f.side, ci * angle.sin)
+    let direction = vecUnit(l)
+    return FiberSample.{ direction: direction, pdf: fiberMixture(&f, direction) }
+}

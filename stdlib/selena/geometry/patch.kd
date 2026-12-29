@@ -1,0 +1,258 @@
+pkg std.selena
+
+import std.math as numeric
+
+// A regular Catmull-Clark face is one bicubic uniform B-spline patch.
+// Store the separable weights once for a fixed sample on an animated cage.
+// The derivative factors act on first and second control differences.
+struct PatchAxis {
+    value: [4]f64,
+    first: [3]f64,
+    second: [2]f64,
+}
+
+struct PatchStencil {
+    valid: bool,
+    u: PatchAxis,
+    v: PatchAxis,
+}
+
+struct PatchWeight {
+    value: f64,
+    du: f64,
+    dv: f64,
+    duu: f64,
+    duv: f64,
+    dvv: f64,
+}
+
+struct PatchSample {
+    valid: bool,
+    regular: bool,
+    position: Vec3,
+    du: Vec3,
+    dv: Vec3,
+    duu: Vec3,
+    duv: Vec3,
+    dvv: Vec3,
+    normal: Vec3,
+}
+
+func patchAxis(t: f64) -> PatchAxis {
+    let s = 1.0 - t
+    let a = s * s
+    let b = t * t
+    return PatchAxis.{ value: [a * s / 6.0, (4.0 - 6.0 * b + 3.0 * b * t) / 6.0, (4.0 - 6.0 * a + 3.0 * a * s) / 6.0, b * t / 6.0], first: [a * 0.5, 0.5 + t * s, b * 0.5], second: [s, t] }
+}
+
+// Both ends of each unit interval are included. Do not silently wrap a
+// sample to an adjacent face, which may use a different control stencil.
+func PatchWeights(u: f64, v: f64) -> PatchStencil {
+    guard u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 else {
+        return PatchStencil.{  }
+    }
+    return PatchStencil.{ valid: true, u: patchAxis(u), v: patchAxis(v) }
+}
+
+func patchFirst(a: &PatchAxis, i: usize) -> f64 {
+    if i == 0 {
+        return -a.first[0]
+    }
+    if i == 3 {
+        return a.first[2]
+    }
+    return a.first[i - 1] - a.first[i]
+}
+
+func patchSecond(a: &PatchAxis, i: usize) -> f64 {
+    if i == 0 {
+        return a.second[0]
+    }
+    if i == 3 {
+        return a.second[1]
+    }
+    if i == 1 {
+        return a.second[1] - 2.0 * a.second[0]
+    }
+    return a.second[0] - 2.0 * a.second[1]
+}
+
+// Materialize one tensor-product weight for arbitrary caller-owned
+// attributes. Controls are row major, with U varying fastest.
+func (w: &PatchStencil) Coefficient(index: usize) -> PatchWeight {
+    guard w.valid && index < 16 else {
+        return PatchWeight.{  }
+    }
+    let i = index % 4
+    let j = index / 4
+    let u = w.u.value[i]
+    let v = w.v.value[j]
+    let a = patchFirst(&w.u, i)
+    let b = patchFirst(&w.v, j)
+    return PatchWeight.{ value: u * v, du: a * v, dv: u * b, duu: patchSecond(&w.u, i) * v, duv: a * b, dvv: u * patchSecond(&w.v, j) }
+}
+
+func patchValue(p: []Vec3, w: &PatchAxis) -> Vec3 {
+    let a = vecAdd(vecAdd(Vec3.{  }, p[0], w.value[0]), p[1], w.value[1])
+    return vecAdd(vecAdd(a, p[2], w.value[2]), p[3], w.value[3])
+}
+
+func patchSlope(p: []Vec3, w: &PatchAxis) -> Vec3 {
+    let a = vecAdd(p[1], p[0], -1.0)
+    let b = vecAdd(p[2], p[1], -1.0)
+    let c = vecAdd(p[3], p[2], -1.0)
+    return vecAdd(vecAdd(vecAdd(Vec3.{  }, a, w.first[0]), b, w.first[1]), c, w.first[2])
+}
+
+func patchBend(p: []Vec3, w: &PatchAxis) -> Vec3 {
+    let a = vecAdd(p[1], p[0], -1.0)
+    let b = vecAdd(p[2], p[1], -1.0)
+    let c = vecAdd(p[3], p[2], -1.0)
+    let left = vecAdd(b, a, -1.0)
+    let right = vecAdd(c, b, -1.0)
+    return vecAdd(vecAdd(Vec3.{  }, left, w.second[0]), right, w.second[1])
+}
+
+func patchDirection(du: Vec3, dv: Vec3) -> Vec3 {
+    let n = vecCross(vecUnit(du), vecUnit(dv))
+    if vecLength2(n) <= 1.0e-24 {
+        return Vec3.{  }
+    }
+    return vecUnit(n)
+}
+
+// Evaluate the true limit and derivatives in local face coordinates.
+// Translate to a nearby control before combining rows so a large world
+// offset does not dominate changes in the elevation of the surface.
+func EvaluatePatch(control: []Vec3, weights: &PatchStencil) -> PatchSample {
+    guard control.len == 16 && weights.valid else {
+        return PatchSample.{  }
+    }
+    let anchor = control[5]
+    var row: [4]Vec3
+    var slope: [4]Vec3
+    var bend: [4]Vec3
+    for j in 0..4 {
+        var p: [4]Vec3
+        for i in 0..4 {
+            p[i] = vecAdd(control[j * 4 + i], anchor, -1.0)
+            if !vecFinite(p[i]) {
+                return PatchSample.{  }
+            }
+        }
+        row[j] = patchValue(p[..], &weights.u)
+        slope[j] = patchSlope(p[..], &weights.u)
+        bend[j] = patchBend(p[..], &weights.u)
+    }
+    let position = vecAdd(anchor, patchValue(row[..], &weights.v), 1.0)
+    let du = patchValue(slope[..], &weights.v)
+    let dv = patchSlope(row[..], &weights.v)
+    let duu = patchValue(bend[..], &weights.v)
+    let duv = patchSlope(slope[..], &weights.v)
+    let dvv = patchBend(row[..], &weights.v)
+    guard vecFinite(position) && vecFinite(du) && vecFinite(dv) && vecFinite(duu) && vecFinite(duv) && vecFinite(dvv) else {
+        return PatchSample.{  }
+    }
+    let normal = patchDirection(du, dv)
+    return PatchSample.{ valid: true, regular: pinSize(normal) != 0.0, position: position, du: du, dv: dv, duu: duu, duv: duv, dvv: dvv, normal: normal }
+}
+
+func SamplePatch(control: []Vec3, u: f64, v: f64) -> PatchSample {
+    let weights = PatchWeights(u, v)
+    return EvaluatePatch(control, &weights)
+}
+
+struct PatchFrame {
+    valid: bool,
+    position: Vec3,
+    du: Vec3,
+    dv: Vec3,
+    normal: Vec3,
+}
+
+// Differentiate normalize(du cross dv). Divide out both tangent lengths
+// before crossing so a change of units need not square a large length.
+func patchNormalRate(p: &PatchSample, a: Vec3, b: Vec3) -> Vec3 {
+    let u = vecUnit(p.du)
+    let v = vecUnit(p.dv)
+    let ua = vecAdd(Vec3.{  }, a, 1.0 / microLength(p.du))
+    let vb = vecAdd(Vec3.{  }, b, 1.0 / microLength(p.dv))
+    let rate = vecAdd(vecCross(ua, v), vecCross(u, vb), 1.0)
+    let tangent = vecAdd(rate, p.normal, -fieldDot(rate, p.normal))
+    return vecAdd(Vec3.{  }, tangent, 1.0 / microLength(vecCross(u, v)))
+}
+
+// Differentiate p + height*n, including the rotation of the base normal.
+// hu and hv describe height change per unit of the local patch parameters.
+func OffsetPatch(p: &PatchSample, height: f64, hu: f64, hv: f64) -> PatchFrame {
+    guard p.valid && p.regular && numeric.IsFiniteF64(height) && numeric.IsFiniteF64(hu) && numeric.IsFiniteF64(hv) else {
+        return PatchFrame.{  }
+    }
+    let position = vecAdd(p.position, p.normal, height)
+    var du = vecAdd(p.du, p.normal, hu)
+    var dv = vecAdd(p.dv, p.normal, hv)
+    if height != 0.0 {
+        du = vecAdd(du, patchNormalRate(p, p.duu, p.duv), height)
+        dv = vecAdd(dv, patchNormalRate(p, p.duv, p.dvv), height)
+    }
+    let normal = patchDirection(du, dv)
+    guard vecFinite(position) && vecFinite(du) && vecFinite(dv) && pinSize(normal) > 0.0 else {
+        return PatchFrame.{  }
+    }
+    return PatchFrame.{ valid: true, position: position, du: du, dv: dv, normal: normal }
+}
+
+struct patchNeighbor {
+    first: usize,
+    other: usize,
+}
+
+func patchIndex(cell: usize, offset: usize, count: usize, wrap: bool) -> patchNeighbor {
+    if offset == 0 && cell == 0 {
+        if !wrap {
+            return patchNeighbor.{ first: 0, other: 1 }
+        }
+        return patchNeighbor.{ first: count - 1, other: count - 1 }
+    }
+    let i = cell + offset - 1
+    if !wrap && i == count {
+        return patchNeighbor.{ first: count - 1, other: count - 2 }
+    }
+    return patchNeighbor.{ first: i % count, other: i % count }
+}
+
+func patchRow(src: []Vec3, row: usize, x: patchNeighbor) -> Vec3 {
+    let a = src[row + x.first]
+    if x.first == x.other {
+        return a
+    }
+    return vecAdd(a, vecAdd(a, src[row + x.other], -1.0), 1.0)
+}
+
+// Gather a row-major patch around cell (x,y). Periodic axes have no
+// duplicate seam. On open axes, extrapolate one control row to reproduce
+// the pinned endpoints and cubic edge rule of CatmullClark.
+func GridPatch(src: []Vec3, width: usize, rows: usize, x: usize, y: usize, wrapU: bool, wrapV: bool, mut control: []mut Vec3) -> bool {
+    guard width >= 2 && rows >= 2 && rows <= src.len / width && control.len >= 16 && (!wrapU || width >= 3) && (!wrapV || rows >= 3) && x < width && y < rows && (wrapU || x < width - 1) && (wrapV || y < rows - 1) else {
+        return false
+    }
+    var data: [16]Vec3
+    for j in 0..4 {
+        let v = patchIndex(y, j, rows, wrapV)
+        for i in 0..4 {
+            let u = patchIndex(x, i, width, wrapU)
+            var p = patchRow(src, v.first * width, u)
+            if v.first != v.other {
+                p = vecAdd(p, vecAdd(p, patchRow(src, v.other * width, u), -1.0), 1.0)
+            }
+            if !vecFinite(p) {
+                return false
+            }
+            data[4 * j + i] = p
+        }
+    }
+    for i in 0..16 {
+        control[i] = data[i]
+    }
+    return true
+}

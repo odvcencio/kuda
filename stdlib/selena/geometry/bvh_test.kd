@@ -1,0 +1,282 @@
+pkg std.selena
+
+import std.wire
+
+func bvhBrute(points: []Vec3, indices: []u32, ray: BVHRay) -> BVHHit {
+    var best: BVHHit
+    for face in 0..(indices.len / 3) {
+        let a = points[indices[3 * face] as usize]
+        let b = points[indices[3 * face + 1] as usize]
+        let c = points[indices[3 * face + 2] as usize]
+        let hit = RayTriangle(ray.origin, ray.direction, a, b, c)
+        if !hit.valid || hit.t < ray.tMin || hit.t > ray.tMax || (best.valid && hit.t >= best.t) {
+            continue
+        }
+        best = BVHHit.{ valid: true, t: hit.t, face: face, weights: hit.weights }
+    }
+    return best
+}
+
+test "BVH closed segments include edge hits and break ties by input face" {
+    let p = [Vec3.{  }, Vec3.{ x: 1 }, Vec3.{ y: 1 }, Vec3.{ z: 2 }, Vec3.{ x: 1, z: 2 }, Vec3.{ y: 1, z: 2 }]
+    let faces = [0u32, 1, 2, 2, 1, 0, 3, 4, 5]
+    var nodes: [5]BVHNode
+    var order: [3]u32
+    let n = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(n == 1 && nodes[0].skip == 1 && nodes[0].count == 3)
+    order[0] = 1
+    order[1] = 0
+    var ray = BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 4 }, direction: Vec3.{ z: -2 }, tMin: 2, tMax: 2 }
+    let edge = ClosestBVH(p[..], faces[..], nodes[..n], order[..], ray)
+    assert(edge.valid && edge.face == 0 && edge.t == 2 && edge.weights.x == 0)
+    assert(AnyBVH(p[..], faces[..], nodes[..n], order[..], ray))
+    ray.tMin = 1.01
+    ray.tMax = 1.99
+    assert(!AnyBVH(p[..], faces[..], nodes[..n], order[..], ray))
+    ray.tMin = 0
+    ray.tMax = math.f64_from_bits(0x7ff0000000000000)
+    let front = ClosestBVH(p[..], faces[..], nodes[..n], order[..], ray)
+    assert(front.valid && front.face == 2 && front.t == 1)
+    ray.origin = p[3]
+    ray.direction.x = math.f64_from_bits(0x8000000000000000)
+    ray.tMax = 0
+    assert(AnyBVH(p[..], faces[..], nodes[..n], order[..], ray))
+    ray.origin.x = -0.001
+    let outside = ClosestBVH(p[..], faces[..], nodes[..n], order[..], ray)
+    assert(!outside.valid && outside.nodeTests == 1 && outside.triangleTests == 0)
+    ray.origin = p[0]
+    ray.direction = Vec3.{  }
+    assert(!AnyBVH(p[..], faces[..], nodes[..n], order[..], ray))
+    ray.direction = Vec3.{ z: -1 }
+    ray.tMin = -1.0
+    assert(!AnyBVH(p[..], faces[..], nodes[..n], order[..], ray))
+    ray.tMin = 0
+    ray.tMax = math.f64_from_bits(0x7ff8000000000000)
+    assert(!AnyBVH(p[..], faces[..], nodes[..n], order[..], ray))
+}
+
+test "BVH traversal matches every triangle before and after a nonrigid refit" {
+    var p: [81]Vec3
+    var faces: [384]u32
+    var nodes: [255]BVHNode
+    var order: [128]u32
+    for i in 0..81 {
+        p[i] = Vec3.{ x: (i % 9) as f64, y: (i / 9) as f64, z: ((i * 13) % 17) as f64 * 0.03125 }
+    }
+    for i in 0..64 {
+        let cell = (i * 17 + 5) % 64
+        let a = (cell % 8 + 9 * (cell / 8)) as u32
+        let corners = [a, a + 1, a + 9, a + 10, a + 9, a + 1]
+        for j in 0..6 {
+            faces[6 * i + j] = corners[j]
+        }
+    }
+    let used = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(used >= 63 && bvhSlots(nodes[..used]) == 128)
+    var seen: [128]bool
+    var packed: [8160]u8
+    assert(PackBVHNodes(nodes[..used], packed[..]))
+    for face in order {
+        assert(!seen[face as usize])
+        seen[face as usize] = true
+    }
+    let saved = order
+    assert(used == BuildBVH(p[..], faces[..], nodes[..], order[..]))
+    for i in 0..128 {
+        assert(order[i] == saved[i])
+    }
+    var copy: [8160]u8
+    assert(PackBVHNodes(nodes[..used], copy[..]))
+    for i in 0..(used * 32) {
+        assert(packed[i] == copy[i])
+    }
+    for state in 0..2 {
+        if state == 1 {
+            for i in 0..81 {
+                p[i].z += 1.0 + ((i * 3) % 11) as f64 * 0.125
+                p[i].x += 0.125 * p[i].y
+            }
+            assert(RefitBVH(p[..], faces[..], nodes[..used], order[..]))
+            assert(nodes[0].hi.z > 2.0 && nodes[0].hi.x == 9)
+            assert(PackBVHNodes(nodes[..used], copy[..]))
+            for i in 0..used {
+                for j in 12..16 {
+                    assert(packed[i * 32 + j] == copy[i * 32 + j])
+                }
+                for j in 28..32 {
+                    assert(packed[i * 32 + j] == copy[i * 32 + j])
+                }
+            }
+        }
+        var tests: usize
+        var hits: usize
+        for i in 0..361 {
+            let x = (i % 19) as f64 * 0.5 - 0.5
+            let y = (i / 19) as f64 * 0.5 - 0.5
+            let rays = [BVHRay.{ origin: Vec3.{ x: x, y: y, z: 5 }, direction: Vec3.{ z: -1 }, tMax: 5 }, BVHRay.{ origin: Vec3.{ x: x, y: y, z: -1 }, direction: Vec3.{ x: 0.71, y: -0.29, z: 2 }, tMin: 0.55, tMax: 1.37 }, BVHRay.{ origin: Vec3.{ x: -1, y: x, z: y * 0.25 }, direction: Vec3.{ x: 1, y: 0.13 }, tMax: 9 }]
+            for ray in rays {
+                let target = bvhBrute(p[..], faces[..], ray)
+                let hit = ClosestBVH(p[..], faces[..], nodes[..used], order[..], ray)
+                assert(hit.valid == target.valid && hit.face == target.face && hit.t == target.t)
+                assert(hit.weights.x == target.weights.x && hit.weights.y == target.weights.y && hit.weights.z == target.weights.z)
+                assert(AnyBVH(p[..], faces[..], nodes[..used], order[..], ray) == target.valid)
+                tests += hit.triangleTests
+                if hit.valid {
+                    hits += 1
+                }
+            }
+        }
+        assert(hits >= 250 && tests < 361 * 3 * 24)
+    }
+}
+
+test "BVH packing preserves outward boxes, escape links, winding, and source IDs" {
+    var p: [15]Vec3
+    var faces: [15]u32
+    var order: [5]u32
+    var nodes: [9]BVHNode
+    for i in 0..5 {
+        let x = ((i * 2 + 3) % 5) as f64 - 2.1
+        p[3 * i] = Vec3.{ x: x, y: 0.1, z: -1.0e-80 }
+        p[3 * i + 1] = Vec3.{ x: x + 0.3, y: 0.1 }
+        p[3 * i + 2] = Vec3.{ x: x, y: 0.2, z: 1.0e-80 }
+    }
+    for i in 0..faces.len {
+        faces[i] = i as u32
+    }
+    let n = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(n == 3 && order[0] != 0)
+    var tree: [97]u8
+    var geo: [241]u8
+    tree[96] = 73
+    geo[240] = 74
+    assert(PackBVHNodes(nodes[..n], tree[..]) && tree[96] == 73)
+    assert(PackBVHTriangles(p[..], faces[..], order[..], geo[..]) && geo[240] == 74)
+    var r = wire.NewByteReader(tree[..].as_bytes())
+    for i in 0..n {
+        let node = nodes[i]
+        for axis in 0..3 {
+            assert((wire.ReadF32LE(&mut r) as f64) < bvhAxis(node.lo, axis))
+        }
+        let address = if node.count == 0 {
+            node.skip
+        } else {
+            node.first
+        }
+        assert(wire.ReadF32LE(&mut r) == address as f32)
+        for axis in 0..3 {
+            assert((wire.ReadF32LE(&mut r) as f64) > bvhAxis(node.hi, axis))
+        }
+        assert(wire.ReadF32LE(&mut r) == node.count as f32)
+    }
+    var t = wire.NewByteReader(geo[..].as_bytes())
+    for face in order {
+        for j in 0..3 {
+            let v = p[(face as usize) * 3 + j]
+            assert(wire.ReadF32LE(&mut t) == v.x as f32 && wire.ReadF32LE(&mut t) == v.y as f32)
+            assert(wire.ReadF32LE(&mut t) == v.z as f32)
+            let id = if j == 0 {
+                face as f32
+            } else {
+                0.0f32
+            }
+            assert(wire.ReadF32LE(&mut t) == id)
+        }
+    }
+    let limit = math.f32_from_bits(0x7f7fffff)
+    assert(bvhOutward(limit as f64, true) == limit && bvhOutward(-(limit as f64), false) == -limit)
+    assert(bvhOutward(0.0, true) > 0.0 && bvhOutward(0.0, false) < 0.0)
+}
+
+test "BVH validates input and output capacity before writes" {
+    var p = [Vec3.{  }, Vec3.{ x: 1 }, Vec3.{ y: 1 }]
+    var faces = [0u32, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]
+    var nodes: [9]BVHNode
+    var order: [5]u32
+    nodes[0].skip = 99
+    order[0] = 99
+    assert(BuildBVH(p[..], faces[..0], nodes[..], order[..]) == 0)
+    assert(BuildBVH(p[..], faces[..14], nodes[..], order[..]) == 0)
+    assert(BuildBVH(p[..], faces[..], nodes[..8], order[..]) == 0)
+    assert(BuildBVH(p[..], faces[..], nodes[..], order[..4]) == 0)
+    p[2].x = math.f64_from_bits(0x7ff8000000000000)
+    assert(BuildBVH(p[..], faces[..], nodes[..], order[..]) == 0)
+    p[2].x = 0
+    faces[14] = 3
+    assert(BuildBVH(p[..], faces[..], nodes[..], order[..]) == 0)
+    assert(nodes[0].skip == 99 && order[0] == 99)
+    faces[14] = 2
+    let n = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(n == 3 && bvhSlots(nodes[..n]) == 5)
+    var bytes: [240]u8
+    for i in 0..bytes.len {
+        bytes[i] = 73
+    }
+    assert(!PackBVHNodes(nodes[..n], bytes[..95]))
+    assert(!PackBVHNodes(nodes[..], bytes[..]))
+    assert(!PackBVHTriangles(p[..], faces[..], order[..], bytes[..239]))
+    p[1].x = 2
+    order[4] = 5
+    assert(!PackBVHTriangles(p[..], faces[..], order[..], bytes[..]))
+    assert(!RefitBVH(p[..], faces[..], nodes[..n], order[..]))
+    assert(nodes[2].hi.x == 1)
+    order[4] = 4
+    nodes[1].skip = 1
+    assert(!RefitBVH(p[..], faces[..], nodes[..n], order[..]))
+    assert(!PackBVHNodes(nodes[..n], bytes[..]))
+    nodes[1].skip = 2
+    nodes[1].hi.x = 7
+    assert(!PackBVHNodes(nodes[..n], bytes[..]))
+    p[1].x = 1.0e100
+    assert(RefitBVH(p[..], faces[..], nodes[..n], order[..]))
+    assert(nodes[0].hi.x == p[1].x)
+    assert(!PackBVHNodes(nodes[..n], bytes[..]))
+    assert(!PackBVHTriangles(p[..], faces[..], order[..], bytes[..]))
+    for b in bytes {
+        assert(b == 73)
+    }
+}
+
+test "BVH handles power-law spacing, collapsed faces, and extreme units" {
+    var p: [360]Vec3
+    var faces: [360]u32
+    var order: [120]u32
+    var nodes: [239]BVHNode
+    var scale = 1.0e150
+    for i in 0..120 {
+        p[3 * i] = Vec3.{ x: scale }
+        p[3 * i + 1] = Vec3.{ x: scale, y: scale }
+        p[3 * i + 2] = Vec3.{ x: scale, z: scale }
+        scale *= 0.03125
+    }
+    for i in 0..faces.len {
+        faces[i] = i as u32
+    }
+    let n = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(bvhSlots(nodes[..n]) == 120)
+    for i in 0..120 {
+        let s = p[3 * i].x
+        let ray = BVHRay.{ origin: Vec3.{ y: s * 0.25, z: s * 0.25 }, direction: Vec3.{ x: s }, tMin: 1, tMax: 1 }
+        let hit = ClosestBVH(p[..], faces[..], nodes[..n], order[..], ray)
+        assert(hit.valid && hit.face == i && hit.t == 1)
+    }
+    for i in 0..p.len {
+        p[i] = Vec3.{  }
+    }
+    let flat = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    let ray = BVHRay.{ direction: Vec3.{ z: 1 }, tMax: 1 }
+    assert(bvhSlots(nodes[..flat]) == 120 && !AnyBVH(p[..], faces[..], nodes[..flat], order[..], ray))
+    let scales = [1.0e-180, 1.0e180]
+    for s in scales {
+        for i in 0..120 {
+            let x = (i as f64) * s
+            p[3 * i] = Vec3.{ x: x }
+            p[3 * i + 1] = Vec3.{ x: x, y: s }
+            p[3 * i + 2] = Vec3.{ x: x, z: s }
+        }
+        let used = BuildBVH(p[..], faces[..], nodes[..], order[..])
+        let shot = BVHRay.{ origin: Vec3.{ x: -s, y: s * 0.25, z: s * 0.25 }, direction: Vec3.{ x: s }, tMax: 120 }
+        let hit = ClosestBVH(p[..], faces[..], nodes[..used], order[..], shot)
+        assert(hit.valid && hit.face == 0 && hit.triangleTests <= 4)
+    }
+}

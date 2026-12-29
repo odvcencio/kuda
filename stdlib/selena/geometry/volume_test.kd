@@ -1,0 +1,143 @@
+pkg std.selena
+
+import std.math as trig
+
+func volumeClose(a: Vec3, b: Vec3, eps: f64) -> bool {
+    return vecLength2(vecAdd(a, b, -1.0)) < eps * eps
+}
+
+test "zero and small optical depths preserve the source integral" {
+    let s = VolumeExtinction(Vec3.{ y: 0.000000001, z: 0.3 }, Vec3.{ x: -1.0, z: 0.7 }, 2.0)
+    let e = Vec3.{ x: 0.5, y: 0.25, z: 1.0 }
+    let c = VolumeSource(s, e, 2.0)
+    assert(c.x == 1.0)
+    assert(math.abs(c.y - 0.499999999) < 1.0e-14)
+    assert(math.abs(c.z - 0.5 * (1.0 - trig.ExpF64(-4.0))) < 1.0e-14)
+    assert(VolumeTransmittance(s, 2.0).x == 1.0)
+    assert(VolumeTransmittance(s, -0.1).z == 1.0)
+    assert(VolumeSource(s, e, 0.0).x == 0.0)
+    assert(VolumeSource(s, e, 1000.0).z == 0.5)
+}
+
+test "fog stops at the nearer of an opaque surface or the medium boundary" {
+    let wall = Vec3.{ x: 0.92, y: 0.43, z: 0.13 }
+    let s = Vec3.{ x: 0.32, y: 0.43, z: 0.61 }
+    let e = Vec3.{ x: 0.08, y: 0.11, z: 0.17 }
+    let near = VolumeComposite(wall, s, e, 5.0, 1.25)
+    let far = VolumeComposite(wall, s, e, 1.25, 12.0)
+    assert(volumeClose(near, far, 1.0e-14))
+    assert(volumeClose(VolumeComposite(wall, s, e, 5.0, 0.0), wall, 1.0e-14))
+    let x = 0.25 + (wall.x - 0.25) * trig.ExpF64(-0.4)
+    assert(math.abs(near.x - x) < 1.0e-14)
+    var split = VolumeStart()
+    for i in 0..32 {
+        assert(VolumeStep(&mut split, s, e, 1.25 / 32.0))
+    }
+    assert(volumeClose(near, vecAdd(split.radiance, vecProduct(split.transmittance, wall), 1.0), 1.0e-13))
+}
+
+test "front to back integration handles layered emission and rejects invalid steps atomically" {
+    let s = Vec3.{ x: 0.9, y: 0.1, z: 0.6 }
+    let a = Vec3.{ x: 0.02, y: 0.1, z: 0.4 }
+    let b = Vec3.{ x: 0.51, y: 0.2, z: 0.0 }
+    var ray = VolumeStart()
+    assert(VolumeStep(&mut ray, s, a, 1.0))
+    assert(VolumeStep(&mut ray, Vec3.{  }, b, 2.0))
+    let before = ray
+    assert(volumeClose(ray.radiance, VolumeComposite(vecAdd(Vec3.{  }, b, 2.0), s, a, 1.0, 1.0), 1.0e-14))
+    assert(!VolumeStep(&mut ray, s, a, -1.0))
+    assert(!VolumeStep(&mut ray, Vec3.{  }, Vec3.{ y: 1.0e308 }, 32.0))
+    assert(volumeClose(ray.radiance, before.radiance, 1.0e-14))
+    assert(volumeClose(ray.transmittance, before.transmittance, 1.0e-14))
+}
+
+test "free flight integrates the RGB event density plus discrete escape mass" {
+    let s = Vec3.{ y: 0.8, z: 1.4 }
+    let miss = SampleFreeFlight(s, 2.0, [0.1, 0.5])
+    let hit = SampleFreeFlight(s, 2.0, [0.5, 0.5])
+    assert(!miss.event && miss.distance == 2.0)
+    assert(hit.event && math.abs(hit.distance - 0.6931471805599453 / 0.8) < 1.0e-14)
+    let expected = (0.4 + 1.4 * trig.ExpF64(-1.4 * hit.distance)) / 3.0
+    assert(math.abs(hit.pdf - expected) < 1.0e-14)
+    assert(SampleFreeFlight(Vec3.{  }, 2.0, [0.1, 0.0]).pdf == 1.0)
+    assert(!SampleFreeFlight(s, 0.0, [0.8, 0.0]).event)
+    var mass = miss.pdf
+    var escaped: f64
+    for i in 0..4096 {
+        let u = ((i as f64) + 0.5) / 4096.0
+        mass += fieldDot(s, VolumeTransmittance(s, 2.0 * u)) * 2.0 / (3.0 * 4096.0)
+        for c in 0..3 {
+            let channel = ((c as f64) + 0.5) / 3.0
+            let event = SampleFreeFlight(s, 2.0, [channel, u])
+            if !event.event {
+                escaped += 1.0 / (3.0 * 4096.0)
+            }
+        }
+    }
+    assert(math.abs(mass - 1.0) < 1.0e-7)
+    assert(math.abs(escaped - miss.pdf) < 0.0001)
+}
+
+test "Henyey Greenstein integrates to one and the sampled mean cosine equals g" {
+    let n = Vec3.{ y: 0.6, z: 0.8 }
+    let values = [-0.82f64, -0.000001, 0.0, 0.47, 0.82]
+    for g in values {
+        var mass: f64
+        var mean: f64
+        for i in 0..8193 {
+            let c = (i as f64) / 4096.0 - 1.0
+            var weight = 2.0
+            if i % 2 == 1 {
+                weight = 4.0
+            }
+            if i == 0 || i == 8192 {
+                weight = 1.0
+            }
+            mass += PhaseHG(c, g) * weight * 6.283185307179586 / (3.0 * 4096.0)
+            if i < 8192 {
+                let u = ((i as f64) + 0.5) / 8192.0
+                let sample = SampleHG(n, g, [u, 0.31])
+                let cosine = fieldDot(n, sample.direction)
+                assert(math.abs(vecLength2(sample.direction) - 1.0) < 1.0e-12)
+                assert(math.abs(sample.pdf - PhaseHG(cosine, g)) < 1.0e-10)
+                mean += cosine / 8192.0
+            }
+        }
+        assert(math.abs(mass - 1.0) < 1.0e-7)
+        assert(math.abs(mean - g) < 1.0e-6)
+    }
+    assert(PhaseHG(1.0, 0.7) > PhaseHG(-1.0, 0.7))
+    assert(SampleHG(Vec3.{  }, 0.4, [0.2, 0.3]).pdf == 0.0)
+    assert(trig.IsFiniteF64(SampleHG(n, 1.0, [1.0, 0.0]).pdf))
+}
+
+test "ratio tracking matches a two-density optical path with one majorant" {
+    let rates = Vec3.{ x: 0.2, y: 0.6, z: 1.0 }
+    let bound = Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    assert(VolumeRatio(rates, 0.99).x < 0.0)
+    assert(VolumeRatio(Vec3.{  }, 0.0).x == 1.0)
+    var seed: u64 = 104729
+    var estimate: Vec3
+    for i in 0..16384 {
+        var t = 0.0
+        var weight = bound
+        while t < 2.0 {
+            seed = (seed * 48271) % 2147483647
+            let u = (seed as f64) / 2147483647.0
+            let sample = SampleFreeFlight(bound, 2.0 - t, [0.5, u])
+            if !sample.event {
+                break
+            }
+            t += sample.distance
+            let density = if t < 1.0 {
+                0.25
+            } else {
+                0.75
+            }
+            let local = VolumeExtinction(rates, Vec3.{  }, density)
+            weight = vecProduct(weight, VolumeRatio(local, 1.0))
+        }
+        estimate = vecAdd(estimate, weight, 1.0 / 16384.0)
+    }
+    assert(volumeClose(estimate, VolumeTransmittance(rates, 1.0), 0.012))
+}

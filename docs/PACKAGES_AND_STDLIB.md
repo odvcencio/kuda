@@ -227,6 +227,14 @@ six inertia terms in mm⁵. With density in kg/m³, multiply volume by density
 and 10⁻⁹ for mass in kg. Multiply the inertia terms by density and 10⁻¹⁵
 for kg·m². These properties describe the tessellation at the chosen tolerance.
 
+For other shapes, start with a [regular subdivision patch](SELENA_PATCHES.md)
+or [adaptive displacement](SELENA_MICROPOLYGONS.md). Build a
+[triangle hierarchy](SELENA_BVH.md) to query or upload the result. You can
+also use the same [procedural field](SELENA_FRACTALS.md),
+[strand scattering](SELENA_FIBERS.md) and [volume](SELENA_VOLUME.md)
+controls from Kuda and a Selena shader. The examples give the units,
+buffer layouts and numerical comparisons.
+
 Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
 [standalone library manifest](../kudac/standalone/native.libs) lists the
 sources embedded in the compiler.

@@ -271,6 +271,14 @@ SolidProperties(xyz, indices) gives volume in mm³, surface area in mm², centro
 in mm and inertia for unit density. Multiply volume by 1e-9 and density in kg/m³
 for kilograms. See std.scene for composing dimensions and material overrides.
 
+Use BeginSculpt to edit indexed triangles. PatchWeights and EvaluatePatch
+sample a regular bicubic limit surface. OffsetPatch differentiates its
+displaced normal. BuildBVH and RefitBVH prepare accelerated ray queries.
+FieldFractal returns a value and gradient with a sampling footprint.
+VolumeStep composites a medium from front to back. EncodeExr writes named
+float image channels. The Kuda repository includes runnable examples under
+examples/selena with checks against matching shader results.
+
 AdvanceSimulation carries the remainder of a fixed time step between frames.
 Dispatch, Draw, DispatchIndirect and DrawIndirect encode 20-byte commands.
 Pass the returned byte offset to the next command. Zero means the write failed.

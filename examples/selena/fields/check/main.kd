@@ -1,0 +1,164 @@
+pkg fieldcheck
+
+import (
+    std.selena
+    std.wire
+)
+
+func point(x: f64, y: f64, z: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: x, y: y, z: z }
+}
+
+func evaluate(i: usize) -> selena.Field {
+    let id = i % 8
+    var p: selena.Vec3
+    var seed: u32 = 197
+    if id == 0 {
+        seed = 0
+    }
+    if id == 1 {
+        p = point(0.5, 0.5, 0.5)
+        seed = 0xffffffff
+    }
+    if id == 2 {
+        p = point(-1.125, 0.375, 4.6875)
+    }
+    if id == 3 {
+        p = point(0.5, 0.25, 0)
+    }
+    if id == 4 {
+        p = point(-65535.5, 65533.25, 2)
+    }
+    if id == 5 {
+        p = point(0.5, -0.5, 0.5)
+    }
+    if id == 6 {
+        p = point(1.875, 0.0625, -3)
+    }
+    if id == 7 {
+        p = point(-0.0001220703125, 0.000244140625, 64.25)
+    }
+    if i < 8 {
+        return selena.FieldNoise(p, seed)
+    }
+    if i < 16 {
+        return selena.FieldFractal(p, seed, 6, 2.0, 0.5, 0.036)
+    }
+    if i < 24 {
+        return selena.FieldRidged(p, seed, 6, 2.0, 0.5, 0.036)
+    }
+    if id == 0 {
+        return selena.FieldFractal(p, seed, 0, 2.0, 0.5, 0)
+    }
+    if id == 1 {
+        return selena.FieldFractal(p, seed, 1, 2.0, 0.5, 0.375)
+    }
+    if id == 2 {
+        return selena.FieldFractal(p, seed, 2, 2.0, 0.5, 0.1875)
+    }
+    if id == 3 {
+        return selena.FieldRidged(p, seed, 5, 1.75, 0.625, 0)
+    }
+    if id == 4 {
+        return selena.FieldNoise(point(p.x + 65536, p.y - 65536, p.z), seed)
+    }
+    if id == 5 {
+        return selena.FieldFractal(p, seed, 3, 2.0, 0, 0.25)
+    }
+    if id == 6 {
+        return selena.FieldRidged(p, seed, 10, 2.0, 0.5, 0.5)
+    }
+    return selena.FieldFractal(p, seed, 18, 0.5, 1.125, 0.125)
+}
+
+func expected(mut dst: []mut u8) -> bool {
+    var w = wire.NewByteWriter(dst)
+    for i in 0..32 {
+        let f = evaluate(i)
+        guard wire.WriteF32LE(&mut w, f.gradient.x as f32) && wire.WriteF32LE(&mut w, f.gradient.y as f32) && wire.WriteF32LE(&mut w, f.gradient.z as f32) && wire.WriteF32LE(&mut w, f.value as f32) else {
+            return false
+        }
+    }
+    return w.pos == 512
+}
+
+func mismatch(got: []u8, reference: []u8) -> usize {
+    guard got.len == 512 && reference.len == got.len else {
+        return 0
+    }
+    var a = wire.NewByteReader(got)
+    var b = wire.NewByteReader(reference)
+    for i in 0..128 {
+        let x = wire.ReadF32LE(&mut a)
+        let y = wire.ReadF32LE(&mut b)
+        if !(math.abs(x - y) <= 0.00005f32 * math.max(1.0f32, math.abs(y))) {
+            return i
+        }
+    }
+    return 128
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var data: [512]u8
+    guard expected(data[..]) else {
+        return 1
+    }
+    if os.argc() == 3 && os.argv(1) == "--emit" {
+        let file = os.argv(2)
+        guard !fs.exists(file) else {
+            eprintln("expected a new output file")
+            return 1
+        }
+        let out = fs.write_file(file, data[..].as_bytes())
+        guard out.err == 0 && out.val == data.len else {
+            eprintln("cannot write {}", file)
+            return 1
+        }
+        println("Wrote 32 reference field samples")
+        return 0
+    }
+    guard os.argc() == 2 else {
+        eprintln("pass --emit FILE or a GPU results.bin")
+        return 2
+    }
+    let actual = fs.mmap_ro(os.argv(1))
+    guard actual.err == 0 else {
+        eprintln("cannot read {}", os.argv(1))
+        return 1
+    }
+    defer fs.munmap(actual.val)
+    guard actual.val.len == 512 else {
+        eprintln("expected 512 bytes of field results")
+        return 1
+    }
+    let at = mismatch(actual.val, data[..].as_bytes())
+    guard at == 128 else {
+        eprintln("field {} lane {} disagrees with Kuda", at / 4, at % 4)
+        return 1
+    }
+    println("All 32 field values and gradients agree with Kuda")
+    return 0
+}
+
+test "period shifts agree, and a full cutoff removes every octave" {
+    let base = evaluate(4)
+    let shifted = evaluate(28)
+    assert(base.value == shifted.value && base.gradient.x == shifted.gradient.x)
+    assert(base.gradient.y == shifted.gradient.y && base.gradient.z == shifted.gradient.z)
+    assert(evaluate(24).value == 0 && evaluate(30).value == 0)
+    assert(evaluate(25).value == evaluate(1).value * 0.5)
+}
+
+test "field checks reject nonfinite values, altered lanes and truncated buffers" {
+    var data: [512]u8
+    assert(expected(data[..]))
+    var copy = data
+    let ref = data[..].as_bytes()
+    assert(mismatch(copy[..].as_bytes(), ref) == 128)
+    assert(mismatch(copy[..511].as_bytes(), ref) != 128)
+    var w = wire.NewByteWriter(copy[..])
+    w.pos = 508
+    assert(wire.WriteF32LE(&mut w, 99.0f32) && mismatch(copy[..].as_bytes(), ref) == 127)
+    w.pos = 24
+    assert(wire.WriteU32LE(&mut w, 0x7fc00000) && mismatch(copy[..].as_bytes(), ref) == 6)
+}
