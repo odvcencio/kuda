@@ -96,6 +96,8 @@ extern "linux" func ringDrop(fd: i64) -> i64;
 
 extern "linux" func mapPages(at: usize, size: usize, protection: usize, flags: usize, fd: i64, offset: usize) -> i64;
 
+extern "linux" func unmapPages(at: usize, size: usize) -> i64;
+
 extern "linux" func advisePages(at: usize, size: usize, advice: usize) -> i64;
 
 extern "linux" func ringEnable(fd: i64, op: usize, list: usize, n: usize) -> i64;
@@ -192,7 +194,9 @@ var flights: [65536]u32
 struct RingPlace {
     fd: i64,
     base: u64,
+    baseSize: usize,
     entries: u64,
+    entriesSize: usize,
     params: [30]u32,
 }
 
@@ -295,15 +299,34 @@ func openRings() -> bool {
         return true
     }
     for w in 0..workerCount() {
-        if places[w].fd > 0 {
-            ringDrop(places[w].fd)
-        }
-        if bells[w] > 0 {
-            ringDrop(bells[w] as i64)
-            bells[w] = 0
-        }
+        dropRing(w)
     }
     return false
+}
+
+func dropRingOnly(w: usize) {
+    if places[w].entries != 0 && places[w].entriesSize != 0 {
+        unmapPages(places[w].entries as usize, places[w].entriesSize)
+        places[w].entries = 0
+        places[w].entriesSize = 0
+    }
+    if places[w].base != 0 && places[w].baseSize != 0 {
+        unmapPages(places[w].base as usize, places[w].baseSize)
+        places[w].base = 0
+        places[w].baseSize = 0
+    }
+    if places[w].fd > 0 {
+        ringDrop(places[w].fd)
+        places[w].fd = 0
+    }
+}
+
+func dropRing(w: usize) {
+    dropRingOnly(w)
+    if bells[w] > 0 {
+        ringDrop(bells[w] as i64)
+        bells[w] = 0
+    }
 }
 
 // One eventfd for each worker, unless there is only one.
@@ -334,6 +357,8 @@ func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
     places[w].fd = fd
     // SINGLE_MMAP, NODROP and EXT_ARG.
     if (p[5] & 0x103) != 0x103 {
+        ringDrop(fd)
+        places[w].fd = 0
         return false
     }
     // p[10..20] are offsets of the submission queue, p[20..30] those of the
@@ -345,10 +370,16 @@ func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
     }
     let base = mapPages(0, size, 3, 0x8001, fd, 0)
     if base < 0 {
+        ringDrop(fd)
+        places[w].fd = 0
         return false
     }
-    let entries = mapPages(0, (p[0] as usize) * 64, 3, 0x8001, fd, 0x10000000)
+    let entriesSize = (p[0] as usize) * 64
+    let entries = mapPages(0, entriesSize, 3, 0x8001, fd, 0x10000000)
     if entries < 0 {
+        unmapPages(base as usize, size)
+        ringDrop(fd)
+        places[w].fd = 0
         return false
     }
     let order = halves((base as u64) + (p[16] as u64), p[0] as usize)
@@ -358,10 +389,16 @@ func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
     // IORING_REGISTER_RESTRICTIONS. After ringEnable the ring also refuses
     // every further change to itself.
     if ringRestrict(fd, 11, list, n) != 0 {
+        unmapPages(entries as usize, entriesSize)
+        unmapPages(base as usize, size)
+        ringDrop(fd)
+        places[w].fd = 0
         return false
     }
     places[w].base = base as u64
+    places[w].baseSize = size
     places[w].entries = entries as u64
+    places[w].entriesSize = entriesSize
     places[w].params = p
     return true
 }
@@ -404,12 +441,28 @@ func Start() {
         mine.resultTail = place.base + (place.params[21] as u64)
         mine.results = place.base + (place.params[25] as u64)
         // IORING_REGISTER_ENABLE_RINGS. From now on the ring belongs to this
-        // thread.
+        // thread. If enabling fails, release the ring and fall back to ppoll
+        // instead of aborting.
         let rc = ringEnable(mine.fd, 12, 0, 0)
-        assert(rc == 0)
-        mine.on = true
-        if mine.multi {
-            armBell(w)
+        if rc != 0 {
+            if w == 0 {
+                for i in 0..workerCount() {
+                    dropRing(i)
+                }
+                ringed = false
+                assert(openBells(526336))
+            } else {
+                // Keep bells[w] intact because sibling workers may already signal it.
+                dropRingOnly(w)
+            }
+            mine.fd = 0
+            mine.entries = 0
+            mine.on = false
+        } else {
+            mine.on = true
+            if mine.multi {
+                armBell(w)
+            }
         }
     }
     if w == 0 {
@@ -1135,6 +1188,23 @@ func listed(kind: u8, until: u64) {
     s.state = kind
     mine.open = true
     park()
+}
+
+func fdTry(fd: i32) -> !void {
+    if fd < 0 {
+        fail 9
+    }
+    slots[current].reason = 0
+}
+
+func fdDone(fd: i32) {}
+
+func fdWait(fd: i32, events: u64, until: u64) -> !void {
+    waitIO(fd, events, until)?
+}
+
+func fdCooperate(fd: i32) -> !void {
+    cooperate()
 }
 
 func waitIO(fd: i32, events: u64, until: u64) -> !void {
