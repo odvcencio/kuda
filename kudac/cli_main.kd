@@ -756,6 +756,7 @@ func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i3
     }
     lw_native = backend == "native" && kn_os == KN_LINUX
     lw_wasm_records = backend == "wasm32"
+    lw_target = backend
     var lr: LowerSummary
     if lw_wasm_records && lw_linking {
         lr = lw_link_lower(blob, src)
@@ -812,6 +813,10 @@ func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i3
         n = wasm_emit_named_module()
     } else if backend == "gopkg" {
         n = gopkg_emit_module()
+    }
+    if n == 0 && ir_tables_full {
+        eprintln("{}: {} emission failed: the arrays of the package are too large for this target", cli_program(), backend)
+        return 1
     }
     if n == 0 {
         eprintln("{}: {} emission failed", cli_program(), backend)
@@ -1168,7 +1173,17 @@ func cli_input(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: 
     arena src_arena(1572864) {
         let raw: []u8 = fs.read_file(src_arena, input)?
         cli_unit_count = 0
-        result = cli_source(cmd, backend, flag, blob, raw, out)
+        if input.ends_with(".kdm") {
+            if cmd == "fmt" {
+                result = kdm_cli_fmt(raw, flag)
+            } else if cmd == "lint" {
+                result = kdm_cli_lint(raw, flag, cli_strict)
+            } else {
+                result = cli_source(cmd, backend, flag, blob, raw, out)
+            }
+        } else {
+            result = cli_source(cmd, backend, flag, blob, raw, out)
+        }
     }
     return result
 }
@@ -1182,7 +1197,7 @@ struct CliSpan {
     size: u32,
 }
 
-var cli_text: [262144]u8
+var cli_text: [524288]u8
 
 var cli_used: usize
 
@@ -1240,11 +1255,11 @@ var cli_package_error: u32
 
 var cli_track_lock: bool
 
-var cli_locked_paths: [256]CliSpan
+var cli_locked_paths: [2048]CliSpan
 
-var cli_locked_hash: [2048]u32
+var cli_locked_hash: [16384]u32
 
-var cli_locked_seen: [256]bool
+var cli_locked_seen: [2048]bool
 
 var cli_locked_count: usize
 
@@ -2080,10 +2095,68 @@ func cli_track_source(path: str, data: []u8) -> bool {
     return true
 }
 
+func cli_source_eq(a: str, b: str) -> bool {
+    var i: usize = 0
+    var j: usize = 0
+    while i + 1 < a.len && a[i] == 46 && a[i + 1] == ASCII_SLASH {
+        i += 2
+    }
+    while j + 1 < b.len && b[j] == 46 && b[j + 1] == ASCII_SLASH {
+        j += 2
+    }
+    while i < a.len && j < b.len {
+        let ca = a[i]
+        let cb = b[j]
+        if ca != cb {
+            return false
+        }
+        i += 1
+        j += 1
+        if ca == ASCII_SLASH {
+            while i < a.len && a[i] == ASCII_SLASH {
+                i += 1
+            }
+            while j < b.len && b[j] == ASCII_SLASH {
+                j += 1
+            }
+        }
+    }
+    return i == a.len && j == b.len
+}
+
+func cli_valid_locked_source(file: str) -> bool {
+    if !((file.len > 3 && file.ends_with(".kd")) || (file.len > 4 && file.ends_with(".kdm"))) {
+        return false
+    }
+    if file[0] == ASCII_SLASH {
+        return false
+    }
+    var segStart: usize = 0
+    for i in 0..file.len + 1 {
+        if i < file.len && file[i] == 92u8 {
+            return false
+        }
+        if i < file.len && file[i] != ASCII_SLASH {
+            continue
+        }
+        let segLen = i - segStart
+        if segLen == 0 {
+            return false
+        }
+        if segLen == 1 && file[segStart] == 46u8 {
+            return false
+        }
+        if segLen == 2 && file[segStart] == 46u8 && file[segStart + 1] == 46u8 {
+            return false
+        }
+        segStart = i + 1
+    }
+    return true
+}
+
 func cli_match_source(path: str) -> bool {
-    let key = cli_source_name(path)
     for slot in 0..cli_locked_count {
-        if cli_string(cli_locked_paths[slot]) != key {
+        if !cli_source_eq(cli_string(cli_locked_paths[slot]), path) {
             continue
         }
         if cli_locked_seen[slot] {
@@ -2458,7 +2531,7 @@ func cli_read_source(id: u32, dir: str, file: str, hash: str, lock: []u8) -> !u3
 
 // Canonical locks start each [[package]] with its name and keep the
 // manifest digest and policy fields before [package.sources].
-// Each source entry pins the digest of a package-local basename.
+// Each source entry pins the digest of a package-local relative path.
 func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     cli_policy_reset()
     var header = true
@@ -2558,7 +2631,7 @@ func cli_locked(id: u32, dir: str, manifest: []u8, lock: []u8) -> !u32 uses /fs:
                 return PKG_ERR_TAMPER
             }
             let file: str = str.from_bytes(lock[g_pkg_qs..g_pkg_qe])
-            if file.len < 4 || str.contains(file, "/") || str.slice(file, file.len - 3, file.len) != ".kd" {
+            if !cli_valid_locked_source(file) {
                 return PKG_ERR_TAMPER
             }
             let rc: u32 = cli_read_source(id, dir, file, value, lock)?
@@ -2740,7 +2813,7 @@ func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     let sibling: str = cli_join(dir, "kuda.lock", "")
     var rc: u32 = PKG_OK
     if fs.exists(sibling) {
-        arena locked(262144) {
+        arena locked(1048576) {
             let lock: []u8 = fs.read_file(locked, sibling)?
             if lock.len == 0 {
                 rc = PKG_ERR_TAMPER
@@ -3034,6 +3107,12 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
             }
             return status
         }
+    }
+    if cmd == "web-build" {
+        if argc != 4 {
+            return cli_usage()
+        }
+        return KdmWebBuild(cli_arg(2), cli_arg(3))
     }
     let diagnostic: bool = cmd == "check" || cmd == "lint" || cmd == "verify" || cmd == "doc"
     if !diagnostic && cmd != "fmt" && cmd != "test" && cmd != "pkg" && cmd != "build" {

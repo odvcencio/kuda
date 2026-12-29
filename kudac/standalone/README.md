@@ -430,7 +430,7 @@ app/main.kd:3:9: KD2415 at byte 38: not supported by the native compiler yet: th
 | Built-in functions | `mul_hi`, `money_mul_bps`, checked arithmetic such as `n.checked_add(1)` |
 | Tasks | `return`, `fail`, `?` or another `par` directly inside a `par` branch, an `alt` arm other than `timeout`, a channel of text or structs, a channel size that is computed or outside 1 to 256, and channel methods such as `c.try_send(1)` |
 | Memory | An `arena` with a computed size |
-| Initial values | A computed first value for a package variable or a field, an array or a struct as the first value of a package variable or constant, and `%` on floats or `@offsetof` in a constant |
+| Initial values | A computed first value for a package variable or a field, a struct as the first value of a package variable or constant, a [table](#tables) with structs, tuples, optionals or enums with data in it, an element of a table in the value of a constant, and `%` on floats or `@offsetof` in a constant |
 | `main` | Parameters, and a result other than nothing, `i32` or a result that can fail |
 | Text | The escape `\u{41}`, and a text with fields inside a field of another text |
 | Other | The clause `module name` in place of `pkg name`, and a value as the last expression of a function in place of `return` |
@@ -597,9 +597,18 @@ A check starts in state 0. Each row has a source state, an event and the next st
 | `unchecked.pkg.f` | A result without `?`. List a row for this case if the check also uses `ok.pkg.f`. |
 | `okvar.r` | The success path of `r?` |
 | `guard.pkg.f` | What follows `if !f(args) { ... }`, if the body always leaves and there is no `else` |
+| `yes.hit`, `not.hit` | The two outcomes of a boolean name or field tested directly by `if` |
 | `yes.x>y`, `not.x>y` | The two outcomes of a comparison of a field or name with a field, name or integer |
 | `let.x=expr`, `set.x=expr` | The first value of a `let`, or a store to a name or field. Without `=expr` only the target counts. |
+| `set.rows[i]=x` | A write of this expression to this indexed element. A field can follow the subscript. |
 | `take.name`, `give.name` | A receive from or a send to a named permit channel |
+
+When you list an indexed write, list every direct write to that array,
+including whole-array replacement. An unexpected index fails even if a
+later write uses the right one. Subscripts can use names, fields, integer
+constants, addition and subtraction. The check compares source tokens.
+It cannot prove that two indices are different at runtime or see a
+write through another name.
 
 Name functions with their package. Only functions that are not generic and have no receiver can be checked. Write arguments and expressions as the source tokens without spaces and without string literals. **The check compares spellings.** It does not know whether two different names hold the same value, or whether two equal names mean the same storage.
 
@@ -734,6 +743,17 @@ bad.kd:7:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs
 ```
 
 These trials can find a counterexample. They cannot prove an invariant.
+
+When the order search finds a candidate model, the verifier can also check
+every combination of the inputs that affect it. This works for up to
+65,536 combinations, such as two bytes or one 16-bit value. It runs
+only on checked unsigned arithmetic and boolean expressions outside a
+conditional guard. Each verification unit has a separate budget of
+33,554,432 term evaluations. A partial enumeration cannot prove a
+formula. Exhausting the order tables also leaves a formula unproven.
+Arithmetic must already have passed overflow and underflow
+checks. An input that fails goes through the usual replay before the
+verifier reports a counterexample.
 
 What the model covers:
 
@@ -2921,7 +2941,7 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path:
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` records every non-test `.kd` file belonging to the package by normalized relative path (relative to `src/` when that directory exists, otherwise relative to the package root), excluding nested sub-packages with their own `kuda.toml` and ignored build/cache directories (`.git`, `.kuda`, `.k8d`, `.cache`, `dist`):
 
 ```text
 $ ./bin/kuda lock app
@@ -3144,6 +3164,9 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
 | `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
+| `ResponseHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 response headers up to `hdrEnd` (skipping the status line), returning `?[]u8` |
+| `Do(addr, method, path, extraHeaders, reqBody, respBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP and reads the full response into `respBuf`, returning `ClientResp ! (ReceiveErr \| Errno)` |
+| `DoToFile(addr, method, path, extraHeaders, reqBody, outPath, hdrBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP, reads headers into `hdrBuf`, and streams the response body directly to `outPath` in 32 KiB chunks |
 | `BearerToken(wire, hdrEnd)` | Extracts the trimmed token from a case-insensitive `Authorization: Bearer ` header inside raw HTTP/1.1 headers up to `hdrEnd`, returning `?[]u8` |
 | `QueryString(target)` | Returns the query slice after `?` and before any `#`, or `b""` when absent |
 | `StatusText(code)` | Returns the canonical HTTP/1.1 reason phrase for `code`, or `"Status"` if unknown |
@@ -4016,10 +4039,11 @@ A constant below zero needs a type: `const Low: i64 = -3`. Without a type, `cons
 | Size of a type | `@sizeof(T)` is the size in bytes: `const N: usize = @sizeof(u64)` is 8. Each other intrinsic, such as `@offsetof`, gets `KD2415` |
 | Text or bytes constant | A literal or another constant |
 | Package variable | A literal or a constant, each with an optional minus sign |
+| Constant or package variable with a type such as `[4]u32` | An array literal. See [Tables](#tables) |
 
 The value must have the kind of the declared type: text for `str` and `[]u8`, `true` or `false` for `bool`, and a number for a number type or an enum. Another kind gets `KD2015`, as it does in a `let`: `const X: i32 = "abc"`, `const Big: bool = 2 * 3`, `const N: i32 = true`, and `var s: S = 1` for a struct `S`. A cast converts where the language has one: `const N: i32 = true as i32`. Text as a term of a sum of numbers is an incompatible operation, also with `KD2015`: `const X: i32 = 5 + "abc"`.
 
-A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, an array, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
+A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
 
 A constant has the value that the same expression has in a function body:
 
@@ -4040,6 +4064,57 @@ One suite computes 121 expressions as a constant and in a function body and comp
 ```sh
 ./bin/kuda run scripts/test_kudac_const.kd -- ./bin/kuda
 ```
+
+#### Tables
+
+A table is an array literal as the first value of a constant or a variable outside a function:
+
+```kuda
+pkg app
+
+enum Color { Red, Green, Blue }
+
+const Size = 4
+const Weights: [Size]u32 = [1, 2, 1 << 4, Last - 1]
+const Last: u32 = 100
+const Grid: [2][3]i16 = [[1, 2, 3], [-4, 5, 6]]
+const Words: [3]str = ["a", "bb", "ccc"]
+const Order: [2]Color = [.Blue, .Red]
+var counts: [3]i64 = [7, 8, 9]
+
+func sum(xs: []u32) -> u32 {
+    var s: u32 = 0
+    for x in xs {
+        s += x
+    }
+    return s
+}
+
+func main() uses /io/stdout:wo {
+    counts[1] += 10
+    println("{sum(Weights)} {Weights.len} {Grid[1][0]} {Words[2]} {counts[1]}")
+    if Order[0] == .Blue {
+        println("blue first")
+    }
+}
+```
+
+It prints `118 4 -4 ccc 18` and `blue first`.
+
+- Write the type with the number of elements. `const K = [1, 2]` and `const K: []u8 = [1, 2]` get `KD2415`.
+- The literal has as many elements as the type says. `const K: [4]u32 = [1, 2, 3]` gets `KD2015 expected 4 elements in array literal, found 3`.
+- An element is a number, a `bool`, a text, bytes, a value of an enum without data, or a row of such elements.
+- An element is written as a constant of the element type: literals, other constants, operators, casts and `@sizeof`. The elements of a `var` follow the same rule, so `[2 * 3, N + 1]` works there too.
+- A number outside the range of the element type gets `KD2004`, also when it is computed: `const K: [1]u8 = [200 + 100]`. A value of another kind gets `KD2015`.
+- A `const` table is read-only. A store to an element, `&mut` of it and the table as a `[]mut T` get `KD3005`, as they do for a `let` array.
+- A `var` table has its first values at each start of the program and in each test.
+- Another package reads an exported table as `lib.Weights[i]`.
+- An element of a table, or its `.len`, cannot be a part of the value of another constant or package variable (`KD2415`).
+- `kuda fmt` writes a table on one line, unless a comment stands between its elements.
+
+`kuda build` keeps the numbers of a table in the program file and copies them to the memory of the variable before `main` starts. On Linux/amd64 a program with a `const` table of 256 `u32` is 1,072 bytes larger than the same program without it.
+
+`--target=wasm32` and `--target=gopkg` accept these tables too, but not with text or bytes, and not with `@sizeof` or a quantity such as `5ms` in an element. They refuse such a table with a message that names the target. All tables of a module together have at most 262,144 elements. For `wasm32` they also have less than 393,216 bytes, and a Go file has at most 524,288.
 
 #### Float output
 
@@ -4265,7 +4340,7 @@ With `--json` the report has an empty `codes` array and the members `full`, `lim
 | package | 32,768 declarations, 65,536 attributes, 131,072 calls of functions declared in the package |
 | struct | 256 fields |
 | enum | 1,024 variants |
-| array literal | 1,024 elements |
+| array literal | 1,024 elements in a function. A [table](#tables) can have more: about 130,000 |
 | function | 32 parameters, 2,048 locals |
 | `match` | 1,024 patterns, without `_` |
 | block | About 131,000 statements |
@@ -4288,7 +4363,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 628 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a small file and 129 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 635 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a small file and 130 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 
@@ -4823,7 +4898,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### Kernel sandbox
 
-`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
+`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. `proc.cell_limit(resource, ceiling)` clamps the soft and hard limits for a Linux rlimit resource (such as `RLIMIT_CORE = 4`, `RLIMIT_NOFILE = 7`, or `RLIMIT_AS = 9`) to at most `ceiling` without raising an existing hard limit. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
 
 #### On Windows
 

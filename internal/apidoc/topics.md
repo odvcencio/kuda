@@ -455,6 +455,8 @@ Pass graphs on the command line:
    kuda selena --check --shader alias=file.sel#Material scene.sel takes another one.
    kuda run examples/selena/metal -- brooch.png --verify
    On Apple Silicon macOS this runs the graph and saves a new PNG file.
+   kuda run examples/selena/metal -- orbit.png --loop
+   This writes a three-second animated PNG from 72 GPU frames.
    kuda test examples/selena/graph_tests checks inputs without a GPU.
 
 Shaders in a program:
@@ -493,8 +495,10 @@ Run a pass graph on Metal
    and post effects share one command buffer per frame. Each output has
    width * height * 4 bytes in RGBA order from the top left. Set frame.repeats
    and use perFrame bindings for changing uniforms or uploads. Set captureAll
-   to receive an image for each frame. For a 64-byte
-   feedback buffer use RenderGraphWithFeedback with an extra output slice.
+   to receive an image for each frame. Use RenderGraphWithFeedback with
+   an extra output slice to get the final 64-byte feedback buffer.
+   In a post shader, screenSize() measures the output viewport in pixels
+   and sceneSize() measures the scene texture.
    GraphMessage(code) describes errors. Other platforms return GraphUnsupported.
    See docs/SELENA_GRAPHS.md and examples/selena/metal.
 
@@ -520,6 +524,10 @@ GGXReflection a reflection with its probability density, and RayOrigin the start
 ray outside the error bounds of its triangle.
 
 Files: EncodePngRGBA8 writes display-ready sRGB bytes with straight alpha.
+For animation, set the frame count and delay fraction on ApngOptions.
+Reserve ApngFrameSize(width, height, options, 0) bytes. Append the result
+of EncodeApngFrameRGBA8(width, height, options, frame, rgba, dst) to one
+file for each frame, starting with frame zero. See docs/SELENA_FILM.md.
 EncodeExr writes named float channels. PngSize and EncodePng write a picture for a
 screen. FilmOptions sets the exposure in stops, the order of the channels, the bit depth
 and the tone mapping; with FilmOptions.data the PNG holds linear material data.

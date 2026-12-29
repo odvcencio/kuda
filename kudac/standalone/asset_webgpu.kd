@@ -1,0 +1,314 @@
+pkg main
+
+import (
+    std.base64
+    kudac
+    selena_compiler as shader
+    std.path
+    std.wire
+)
+
+// A single file can be opened offline. Neither shader text nor asset data
+// becomes executable script. Only Kuda's browser emitter writes script code.
+const (
+    webHeader: str = """
+        <!doctype html>
+        <html lang="en">
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        <meta name="color-scheme" content="dark">
+        <title>Selena</title>
+        <style>
+        :root{--ink:#eef5f8;--muted:#a8bbcb;--gold:#ebb875;--bg:#020610;font:16px/1.4 system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+        *{box-sizing:border-box}
+        body{margin:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-height:100vh;height:100dvh;min-height:100dvh}
+        header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 clamp(16px,4vw,56px);min-height:72px}
+        header{font:500 12px ui-monospace,monospace;letter-spacing:.12em;text-transform:uppercase}
+        strong{color:var(--gold);letter-spacing:.18em}
+        main{display:grid;place-items:center;container-type:size;position:relative;isolation:isolate}
+        canvas{width:min(100cqw,100cqh);height:auto;aspect-ratio:1;display:block;outline-offset:-3px}
+        canvas[data-interactive]{cursor:grab;touch-action:none}
+        canvas:active{cursor:grabbing}
+        footer{position:relative;padding-bottom:max(8px,env(safe-area-inset-bottom))}
+        #name{font:400 clamp(22px,3vw,32px) Georgia,serif;overflow-wrap:anywhere}
+        #hint{font-size:13px;color:var(--muted)}
+        nav{display:flex;gap:8px}
+        button{font:inherit;color:var(--ink);background:#0d1625;border:1px solid #273247;min-width:44px;min-height:44px;display:grid;place-items:center;cursor:pointer;border-radius:100%}
+        button:hover,button:focus-visible{color:var(--gold);border-color:currentColor}
+        :focus-visible{outline:2px solid var(--gold);outline-offset:4px}
+        svg{width:19px;height:19px;fill:currentColor}
+        [hidden],[data-playing=true] .play,[data-playing=false] .pause{display:none}
+        aside{position:absolute;text-align:center;max-width:min(90vw,40rem);overflow-wrap:anywhere}
+        #retry{border-radius:6px;padding:0 16px;margin:auto}
+        @media(max-width:600px){#hint{display:none}header,footer{min-height:64px}}
+        @media(max-height:480px){header{display:none}body{grid-template-rows:minmax(0,1fr) auto}footer{min-height:48px;padding-bottom:4px}}
+        </style>
+        <body>
+        <header><strong>Kuda / Selena</strong><span>WebGPU</span></header>
+        <main>
+        <canvas id="frame" tabindex="0" aria-label="Scene. Space toggles playback. Use the arrow keys to turn, plus and minus to zoom, Home to reset."></canvas>
+        <aside><p id="status" role="status">Preparing the scene…</p><button id="retry" hidden>Try again</button></aside>
+        </main>
+        <footer>
+        <span id="name"></span>
+        <span id="hint" hidden>Drag to rotate · Scroll to zoom</span>
+        <nav id="controls" aria-label="Playback" hidden>
+        <button id="play" aria-label="Pause"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="pause" d="M5 3h3v14H5zm7 0h3v14h-3z"/><path class="play" d="M5 2l12 8-12 8z"/></svg></button>
+        <button id="reset" aria-label="Reset view" title="Reset view"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path fill="none" d="M3 3v5h5M3 8a7.2 7.2 0 1 1 .5 5"/></svg></button>
+        </nav>
+        </footer>
+        """
+    webChunk: usize = 49152 // divisible by 3 for Base64 and 4 for indices
+)
+
+struct WebGraph {
+    enabled: bool,
+    assets: str,
+    motion: str,
+}
+
+struct WebPage {
+    fd: i32,
+    offset: usize,
+    assets: str,
+    vertices: usize,
+    maxIndex: usize,
+    indices: usize,
+}
+
+func pageBytes(page: &mut WebPage, bytes: []u8) -> bool uses /fs:rw {
+    var at: usize
+    while at < bytes.len {
+        let result = fs.pwrite(page.fd, page.offset, bytes[at..])
+        if result.err != 0 || result.val == 0 {
+            return false
+        }
+        page.offset += result.val
+        at += result.val
+    }
+    return true
+}
+
+func pageStart(page: &mut WebPage, prefix: str, name: str) -> bool uses /fs:rw {
+    // Prefix is fixed here. Variable names are identifiers checked by
+    // Selena, never filenames or material source strings.
+    return pageBytes(page, b"\n<script type=\"application/octet-stream\" id=\"") && pageBytes(page, prefix.bytes()) && pageBytes(page, name.bytes()) && pageBytes(page, b"\">")
+}
+
+func pageChunk(page: &mut WebPage, bytes: []u8) -> bool uses /fs:rw {
+    var encoded: [65536]u8
+    let n = base64.Encode(bytes, encoded[..]) ?? 0
+    return n > 0 && pageBytes(page, encoded[..n])
+}
+
+func pageData(page: &mut WebPage, prefix: str, name: str, bytes: []u8) -> bool uses /fs:rw {
+    if bytes.len == 0 || !pageStart(page, prefix, name) {
+        return false
+    }
+    var at: usize
+    while at < bytes.len {
+        let end = math.min(at + webChunk, bytes.len)
+        if !pageChunk(page, bytes[at..end]) {
+            return false
+        }
+        at = end
+    }
+    return pageBytes(page, b"</script>")
+}
+
+// Stream one named block at a time. Do not scan the directory or embed
+// unrelated files. Indices are checked once against every vertex source.
+func pageAsset(page: &mut WebPage, name: str, expected: usize, required: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    let file = join(name, ".bin", "")
+    let key = path.JoinInto(page.assets.bytes(), file.bytes(), buf[..]) ?? b""
+    if page.assets == "" || key.len == 0 || !fs.exists(key.as_str()) {
+        if required {
+            eprintln("WebGPU needs {} in --assets", file)
+        }
+        return !required
+    }
+    let opened = fs.open_ro(key.as_str())
+    if opened.err != 0 {
+        eprintln("cannot open {}", key.as_str())
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let size = fs.fsize(fd) ?? 0
+    var prefix = "input-"
+    if name == "vertices" || name == "indices" {
+        prefix = "mesh-"
+        if size == 0 || size > 0x40000000 || (name == "vertices" && size % 32 != 0) || (name == "indices" && size % 12 != 0) {
+            eprintln("expected eight floats per vertex and three u32 indices per triangle in {}", key.as_str())
+            return false
+        }
+        if name == "vertices" {
+            page.vertices = size / 32
+        } else {
+            page.indices = size / 4
+        }
+    } else if size != expected || expected == 0 {
+        eprintln("{} needs {} bytes, got {}", key.as_str(), expected, size)
+        return false
+    }
+    if !pageStart(page, prefix, name) {
+        return false
+    }
+    var data: [webChunk]u8
+    var offset: usize
+    while offset < size {
+        let n = math.min(size - offset, data.len)
+        var read: usize
+        while read < n {
+            let count = fs.pread(fd, offset + read, data[read..n]) ?? 0
+            if count == 0 {
+                eprintln("short asset read from {}", key.as_str())
+                return false
+            }
+            read += count
+        }
+        if name == "indices" {
+            var indices = wire.NewByteReader(data[..n])
+            for i in 0..n / 4 {
+                page.maxIndex = math.max(page.maxIndex, wire.ReadU32LE(&mut indices) as usize)
+            }
+        }
+        if !pageChunk(page, data[..n]) {
+            return false
+        }
+        offset += n
+    }
+    return pageBytes(page, b"</script>")
+}
+
+func pageMesh(page: &mut WebPage, g: &shader.Graph) -> bool uses /fs:rw, /io/stderr:wo {
+    if !g.usesMesh {
+        return true
+    }
+    var required = false
+    for i in 0..g.passCount {
+        let p = &g.passes[i]
+        required = required || (p.indexed && p.vertexSource == 0)
+    }
+    if (required && !pageAsset(page, "vertices", 0, true)) || !pageAsset(page, "indices", 0, true) {
+        return false
+    }
+    for i in 0..g.passCount {
+        let p = &g.passes[i]
+        if p.indexed {
+            var count = page.vertices
+            if p.vertexSource != 0 {
+                count = g.buffers[p.vertexSource - 1].bytes / 32
+            }
+            if page.maxIndex >= count || p.indexCount > page.indices {
+                eprintln("mesh index outside the vertex or index buffer of pass {}", p.id)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func pagePrograms(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShader, motion: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var stage: shader.ShaderOutput
+    var view = false
+    for i in 0..list.len {
+        let item = list[i]
+        if !shader.Compile(item.source, item.material, &mut stage) || !pageData(page, "shader-", item.alias, stage.plan[..stage.planBytes]) {
+            return false
+        }
+        if stage.renderBytes > 0 && (stage.defaultBytes < 112 || !shader.nativeTransforms(stage.defaults[..stage.defaultBytes])) {
+            return false
+        }
+        if stage.defaultBytes > 0 && !pageData(page, "default-", item.alias, stage.defaults[..stage.defaultBytes]) {
+            return false
+        }
+        for j in 0..g.uniformCount {
+            let uniform = g.uniforms[j]
+            if uniform.shader == item.alias {
+                view = view || uniform.id == "view"
+                if !pageAsset(page, uniform.id, stage.defaultBytes, false) {
+                    return false
+                }
+            }
+        }
+    }
+    if motion && !view {
+        eprintln("--motion needs a graph uniform named view")
+        return false
+    }
+    for i in 0..g.passCount {
+        if g.passes[i].indirectCount != 0 {
+            if !shader.Compile(shader.indirectGuardSource, "", &mut stage) || !pageData(page, "draw-guard", "", stage.computeWGSL[..stage.computeBytes]) {
+                return false
+            }
+            break
+        }
+    }
+    return true
+}
+
+func pageScripts(page: &mut WebPage, motion: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let blob = kudac.cli_builtin_grammar()
+    if motion != "" {
+        kudac.WasmAngles(resource(seedData(), "kudac/standalone/runtime/math_angles.kd"))
+        if kudac.cli_loaded("build", "wasm32", false, blob, motion, "", "embedded table") != 0 {
+            eprintln("cannot build WebAssembly motion kernel {}", motion)
+            return false
+        }
+        if !webMotionValid() {
+            eprintln("{} must export func Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool", motion)
+            return false
+        }
+        if !pageData(page, "motion", "", kudac.Built()) {
+            return false
+        }
+    }
+    let player = resource(seedData(), "--webgpu=stdlib/selena/browser/player.kd")
+    if player.len == 0 || kudac.gtsv3_load(blob) != 0 {
+        eprintln("rebuild Kuda with the bundled WebGPU player")
+        return false
+    }
+    kudac.HoldReport()
+    if kudac.cli_source("check", "browser", false, blob, player, "") != 0 {
+        return false
+    }
+    let script = kudac.browser_output()
+    return script.len != 0 && pageBytes(page, b"\n<script>\n") && pageBytes(page, script) && pageBytes(page, b"</script>\n</body>\n</html>\n")
+}
+
+func webContents(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShader, graph: &shader.GraphOutput, motion: str) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !pageBytes(page, webHeader.bytes()) || !pageData(page, "graph", "", graph.plan[..graph.planBytes]) || !pageMesh(page, g) {
+        return false
+    }
+    for i in 0..g.bufferCount {
+        let b = &g.buffers[i]
+        if (b.upload || b.history) && !pageAsset(page, b.id, b.bytes, b.upload) {
+            return false
+        }
+    }
+    return pageExternalTextures(page, g) && pagePrograms(page, g, list, motion != "") && pageScripts(page, motion)
+}
+
+func saveWebGraph(file: str, options: &WebGraph, g: &shader.Graph, list: []shader.GraphShader, graph: &shader.GraphOutput) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if options.assets != "" && !tl_is_dir(options.assets) {
+        eprintln("expected an asset directory, got {}", options.assets)
+        return 1
+    }
+    let created = fs.open_excl(file, 420)
+    if created.err != 0 {
+        eprintln("choose a new writable HTML file, got {}", file)
+        return 1
+    }
+    var page = WebPage.{ fd: created.val, assets: options.assets }
+    let saved = webContents(&mut page, g, list, graph, options.motion)
+    fs.close(created.val)
+    if !saved {
+        fs.unlink(file)
+        eprintln("could not build the WebGPU graph {}", g.id)
+        return 1
+    }
+    println("Wrote {} bytes to {} ({} WebGPU passes).", page.offset, file, graph.passCount)
+    return 0
+}

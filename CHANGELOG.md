@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Native package builds compile `.kdm` components with typed props, escaping, a default slot, child components and CSS scopes. `kuda md render -` and `kuda highlight --html -` render standard input.
+- `kuda lock` tracks `.kdm` sources in dependencies. `kuda check --json` reports markup errors against the original file. Use `kuda md render -` and `kuda highlight --html -` for HTML on standard output.
+
+- WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
 
 ## [0.20.0] - 2026-12-29
@@ -44,7 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The verifier checks small finite domains exhaustively when order alone cannot settle an arithmetic invariant.
+- Handler protocols can follow a boolean branch and check the index and value of an array write.
 - `liveness strong ranked` checks for cycles inside a request, even when a loop emits no protocol events. It reports the longest active control-flow path.
+- An array literal is the first value of a package constant or variable: `const Weights: [4]u32 = [1, 2, 1 << 4, 99]`, `var counts: [3]i64 = [7, 8, 9]`. The line stopped with `KD2415`, so programs filled such a table one element at a time.
+  - Elements are numbers, `bool`, text, bytes, values of an enum without data, and rows of these: `const Grid: [2][2]u8 = [[1, 2], [3, 4]]`. Each one is computed and checked as a constant of its type.
+  - A `const` table is read-only (`KD3005`), and another package can read an exported one.
+  - `--target=wasm32` and `--target=gopkg` accept these tables too, but not with text or bytes, and not with `@sizeof` or a quantity such as `5ms` in an element. A table that a target cannot hold is refused with the name of the target.
+  - Not built yet: structs, tuples, optionals and enums with data as elements, and an element of a table in the value of another constant. See "Tables" in `kudac/standalone/README.md`.
 - `kuda verify --protocol` accepts `liveness strong` after a schedule. It checks that each active task returns to idle under strong task fairness.
 - Protocols can require different arguments at successive calls to the same function. For example, `call.main.write(n)` and `call.main.write(n+1)` distinguish two writes.
 - Storage verification checks survivor bytes after a simulated power cut. Use byte parameters, indexed reads and `verify.bytes_equal` to distinguish records of the same length.
@@ -100,6 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--target=wasm32` accepts `lib.Name.len` for an array of an imported package. The build stopped with `lowering failed`.
+- `--target=gopkg` refuses a store through a `[]T` parameter without `mut`, as `--target=wasm32` does. The Go function changed the array of the caller.
+- `--target=wasm32` and `--target=gopkg` refuse an array as a pattern of a `match`. The build gave no message, and the arm did not compare the elements.
 - A package constant or variable refuses a value of another kind than its type with `KD2015`, as a `let` does. Before, text in a number type was 0 without a message (`const X: i32 = "abc"`), `true` in a number type was 1, and a number in a `bool` was a `bool` that is neither `true` nor `false`: with `const X: bool = 2 * 3`, `if X` ran and `X == true` was false. A number in a struct or array type (`var s: S = 1`) built a program that stops with a segmentation fault. A `str` constant with a number as its value was refused only where the program used it. Text as a later term of a sum was 0 as well (`const X: i32 = 5 + "abc"` was 5); it is now an incompatible operation with `KD2015`.
 - `kuda test --changed` runs a test again when a constant or a package variable that it reaches changes. It skipped the test: after a change of `B` in `const C: usize = 1 + A * B`, `--changed` printed `selected=0 skipped=1` while plain `kuda test` failed. The reference walk read nothing of a constant or variable with a value.
 - `kuda test --changed` and `kuda test --fn` follow a function that is used as a value: `var op: func(usize) -> usize = twice`, `apply(half, 8)`, `let f = half`. Only a call counted before.
@@ -129,6 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pattern can name an enum with data through an alias: `S.Circle(r) => ...` with `type S = Shape`. It used to stop with `KD2302`.
 - A call `t.run(x)` stops the build with `KD2803` if the type has a method `run` and a field `run` that holds a function. The method used to win without a message.
 - The message for a closure whose parameters do not fit names those parameters: `found a closure with the parameters (str)`. It used to add the wanted type to the list.
+- The server of this repository's site (`site/`) builds again with the current compiler: its pages call the `Write...` functions that a `@stream component` gives, and it uses Shimu v0.7.0. `KUDA_SITE_ADDR` sets the address to listen on, so a run on your own machine can stay on `127.0.0.1`. `site/README.md` lists the three parts that do not build or work yet.
 
 ### Changed
 

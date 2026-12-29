@@ -1,0 +1,188 @@
+pkg main
+
+import std.http
+
+func equalBytes(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func testDoGetAndPost() -> !void uses /net:rw, /io/stdout:wo {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var srvGetOk = false
+    var cliGetOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [2048]u8
+                match http.Receive(fd, reqBuf[..], 3000) {
+                    Result.Ok(req) => {
+                        let custom = http.RequestHeader(req.raw, req.raw.len, b"x-req-id") ?? b""
+                        srvGetOk = req.Is(.Get, b"/ping") && custom.as_str() == "abc-42"
+                        http.SendBytes(fd, 200, b"text/plain", b"X-Resp-Tag: alpha\r\n", b"pong-body")
+                    },
+                    _ => {},
+                }
+            }
+        }
+        {
+            var respBuf: [4096]u8
+            match http.Do(addr, b"GET", b"/ping", b"X-Req-Id: abc-42\r\n", b"", respBuf[..], 3000) {
+                Result.Ok(r) => {
+                    let tag = http.ResponseHeader(r.raw, r.headerEnd, b"x-resp-tag") ?? b""
+                    let upperTag = http.ResponseHeader(r.raw, r.headerEnd, b"X-RESP-TAG") ?? b""
+                    cliGetOk = r.status == 200 && tag.as_str() == "alpha" && upperTag.as_str() == "alpha" && r.body.as_str() == "pong-body"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(srvGetOk && cliGetOk)
+    var srvPostOk = false
+    var cliPostOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [2048]u8
+                match http.Receive(fd, reqBuf[..], 3000) {
+                    Result.Ok(req) => {
+                        let ct = http.RequestHeader(req.raw, req.raw.len, b"content-type") ?? b""
+                        let cl = http.RequestHeader(req.raw, req.raw.len, b"content-length") ?? b""
+                        srvPostOk = req.Is(.Post, b"/items") && ct.as_str() == "application/json" && cl.as_str() == "12" && req.body.as_str() == "{\"name\":\"k\"}"
+                        http.SendJSON(fd, 201, b"X-Created: yes\r\n", b"{\"id\":7}")
+                    },
+                    _ => {},
+                }
+            }
+        }
+        {
+            var respBuf: [4096]u8
+            match http.Do(addr, b"POST", b"/items", b"Content-Type: application/json\r\n", b"{\"name\":\"k\"}", respBuf[..], 3000) {
+                Result.Ok(r) => {
+                    let created = http.ResponseHeader(r.raw, r.headerEnd, b"x-created") ?? b""
+                    cliPostOk = r.status == 201 && created.as_str() == "yes" && r.body.as_str() == "{\"id\":7}"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(srvPostOk && cliPostOk)
+    var badBuf: [256]u8
+    assert(match http.Do(addr, b"GET\r\nEvil: 1", b"/", b"", b"", badBuf[..], 500) {
+        .Errno(code) => code == 22,
+        _ => false,
+    })
+    assert(match http.Do(addr, b"GET", b"/ok\r\nEvil: 1", b"", b"", badBuf[..], 500) {
+        .Errno(code) => code == 22,
+        _ => false,
+    })
+    println("PASS http.Do GET/POST + ResponseHeader + CR/LF rejection")
+}
+
+func testDoToFile() -> !void uses /net:rw, /fs:rw, /io/stdout:wo {
+    let l = http.Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var pathBuf: [96]u8
+    let pid = os.pid()
+    let outPath = format(pathBuf[..], "/tmp/kuda-http-client-stream-{pid}.bin") ?? "/tmp/kuda-http-client-stream.bin"
+    defer fs.unlink(outPath)
+    let totalBytes: usize = 98304
+    var payload: [98304]u8
+    for i in 0..totalBytes {
+        payload[i] = ((i * 53 + 17) & 255) as u8
+    }
+    var srvOk = false
+    var cliOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [2048]u8
+                match http.Receive(fd, reqBuf[..], 3000) {
+                    Result.Ok(req) => {
+                        srvOk = req.Is(.Get, b"/download") && http.SendBytes(fd, 200, b"application/octet-stream", b"X-Download: stream\r\n", payload[..])
+                    },
+                    _ => {},
+                }
+            }
+        }
+        {
+            var hdrBuf: [4096]u8
+            match http.DoToFile(addr, b"GET", b"/download", b"", b"", outPath, hdrBuf[..], 3000) {
+                Result.Ok(r) => {
+                    let mode = http.ResponseHeader(r.raw, r.headerEnd, b"x-download") ?? b""
+                    cliOk = r.status == 200 && r.body.len == 0 && mode.as_str() == "stream"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(srvOk && cliOk)
+    let f = fs.open_ro(outPath)?
+    defer fs.close(f)
+    let size = fs.fsize(f)?
+    assert(size == totalBytes as u64)
+    var got: [98304]u8
+    var off: usize = 0
+    while off < totalBytes {
+        let n = fs.pread(f, off as u64, got[off..totalBytes])?
+        assert(n > 0)
+        off += n
+    }
+    assert(equalBytes(got[0..totalBytes], payload[..]))
+    println("PASS http.DoToFile streamed {} bytes", size)
+}
+
+func testCellLimit() -> !void uses /proc:exec, /io/stdout:wo {
+    // RLIMIT_CORE = 4: clamping core dump limit to 0 is safe and non-destructive.
+    proc.cell_limit(4, 0)?
+    println("PASS proc.cell_limit(RLIMIT_CORE=4, 0)")
+}
+
+func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /io/stdout:wo {
+    let g = testDoGetAndPost()
+    if g.err != 0 {
+        println("FAIL testDoGetAndPost err={}", g.err)
+        return g.err
+    }
+    let s = testDoToFile()
+    if s.err != 0 {
+        println("FAIL testDoToFile err={}", s.err)
+        return s.err
+    }
+    let c = testCellLimit()
+    if c.err != 0 {
+        println("FAIL testCellLimit err={}", c.err)
+        return c.err
+    }
+    println("ALL PASS")
+    return 0
+}

@@ -1,0 +1,99 @@
+pkg main
+
+import (
+    selena_compiler as shader
+    std.path
+    std.wire
+)
+
+// A depth attachment cannot receive a queue.writeTexture upload. Stage
+// its exact f32 values in an unfiltered color texture, then read one
+// texel per destination pixel. One compiled stage serves every depth map.
+const depthImport = """
+    material DepthImport kind screen {
+        render { blend opaque depth write }
+        param texels: texture2d format r32float
+        depth value: float
+        surface(pixel) -> Fragment {
+            let p = pixel.fragCoord.xy
+            return Fragment(load(texels, i32(p.x), i32(p.y)).r)
+        }
+    }
+    """
+
+// An external texture stores two little-endian u32 dimensions followed
+// by tightly packed rows. Map one file at a time so pageData can encode
+// it in chunks without allocating a second image-sized buffer.
+func pageTexture(page: &mut WebPage, t: &shader.GraphResource) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    let file = join(t.id, ".bin", "")
+    let key = path.JoinInto(page.assets.bytes(), file.bytes(), buf[..]) ?? b""
+    if page.assets == "" || key.len == 0 {
+        eprintln("WebGPU needs {} in --assets", file)
+        return false
+    }
+    let mapped = fs.mmap_ro(key.as_str())
+    if mapped.err != 0 {
+        eprintln("cannot read external texture {} (error {})", key.as_str(), mapped.err)
+        return false
+    }
+    let data = mapped.val
+    defer fs.munmap(data)
+    if data.len < 8 {
+        eprintln("{} needs an 8-byte width and height header", file)
+        return false
+    }
+    var reader = wire.NewByteReader(data)
+    let width = wire.ReadU32LE(&mut reader) as usize
+    let height = wire.ReadU32LE(&mut reader) as usize
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        eprintln("{} needs dimensions in 1..2048, got {} by {}", file, width, height)
+        return false
+    }
+    var texel: usize = 4
+    if t.format == "rgba16float" {
+        texel = 8
+    } else if t.format != "rgba8unorm" && t.format != "rgba8unorm-srgb" && t.format != "depth32float" {
+        eprintln("unsupported external texture format {} for {}", t.format, file)
+        return false
+    }
+    let expected = 8 + width * height * texel
+    if data.len != expected {
+        eprintln("{} needs {} bytes for {} by {} {}, got {}", file, expected, width, height, t.format, data.len)
+        return false
+    }
+    if t.format == "depth32float" {
+        for i in 0..width * height {
+            // Nonnegative f32 bit patterns are ordered. Accept signed
+            // zero too, and reject all infinities and NaN encodings.
+            let bits = wire.ReadU32LE(&mut reader)
+            if bits > 0x3f800000 && bits != 0x80000000 {
+                eprintln("{} needs finite depth in 0..1 at texel {}", file, i)
+                return false
+            }
+        }
+    }
+    return pageData(page, "texture-", t.id, data)
+}
+
+func pageExternalTextures(page: &mut WebPage, g: &shader.Graph) -> bool uses /fs:rw, /io/stderr:wo {
+    var depth = false
+    for i in 1..g.resourceCount {
+        let t = &g.resources[i]
+        if t.external {
+            if !pageTexture(page, t) {
+                return false
+            }
+            depth = depth || t.format == "depth32float"
+        }
+    }
+    if !depth {
+        return true
+    }
+    var stage: shader.ShaderOutput
+    if !shader.Compile(depthImport, "", &mut stage) {
+        eprintln("cannot compile depth import at line {}: {}", stage.line, stage.message[..stage.messageBytes].as_str())
+        return false
+    }
+    return pageData(page, "depth-import", "", stage.plan[..stage.planBytes])
+}

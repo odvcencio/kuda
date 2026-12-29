@@ -46,7 +46,10 @@ func filmCheckPng(data: []u8, mut raw: []mut u8, color: bool) -> bool {
     if color && (filmWord(data, 41) != 45455 || data[101] != 0) {
         return false
     }
-    let stream = data[framing - 16..pos - 16]
+    return filmUnpackStream(data[framing - 16..pos - 16], raw)
+}
+
+func filmUnpackStream(stream: []u8, mut raw: []mut u8) -> bool {
     if stream[..2] != b"\x78\x01" {
         return false
     }
@@ -63,6 +66,80 @@ func filmCheckPng(data: []u8, mut raw: []mut u8, color: bool) -> bool {
         b = (b + a) % 65521
     }
     return filmWord(stream, stream.len - 4) == ((b << 16) | a)
+}
+
+test "animated GPU readback has a standalone first frame and sequenced lossless replacements" {
+    let clip = ApngOptions.{ frames: 3, delayNumerator: 1001, delayDenominator: 30000, plays: 2 }
+    let rgba = [15u8, 31, 255, 255, 1, 5, 9, 0, 6, 7, 8, 128, 1, 2, 3, 4, 100, 102, 104, 0, 200, 202, 204, 255]
+    var out: [357]u8
+    out[356] = 77
+    let sizes = [196usize, 74, 86]
+    var used: usize
+    for frame in 0..3 {
+        let n = ApngFrameSize(2, 1, clip, frame)
+        assert(n == sizes[frame])
+        assert(EncodeApngFrameRGBA8(2, 1, clip, frame, rgba[frame * 8..frame * 8 + 8], out[used..]) == n)
+        used += n
+    }
+    assert(used == 356 && out[used] == 77 && out[..8] == b"\x89PNG\r\n\x1a\n")
+    let names = ["IHDR", "gAMA", "cHRM", "sRGB", "acTL", "fcTL", "IDAT", "fcTL", "fdAT", "fcTL", "fdAT", "IEND"]
+    let lengths = [13usize, 4, 32, 1, 8, 26, 20, 26, 24, 26, 24, 0]
+    var pos: usize = 8
+    var sequence: u32
+    var frame: usize
+    for i in 0..names.len {
+        let size = filmWord(out[..], pos) as usize
+        assert(size == lengths[i] && out[pos + 4..pos + 8] == names[i].bytes())
+        let crc = pos + 8 + size
+        assert(filmWord(out[..], crc) == wire.Crc32Ieee(out[pos + 4..crc]))
+        let body = out[pos + 8..crc]
+        if names[i] == "acTL" {
+            assert(filmWord(body, 0) == 3 && filmWord(body, 4) == 2)
+        }
+        if names[i] == "fcTL" || names[i] == "fdAT" {
+            assert(filmWord(body, 0) == sequence)
+            sequence += 1
+        }
+        if names[i] == "fcTL" {
+            assert(filmWord(body, 4) == 2 && filmWord(body, 8) == 1)
+            assert(filmWord(body, 12) == 0 && filmWord(body, 16) == 0)
+            assert(filmWord(body, 20) == 0x03e97530 && body[24] == 0 && body[25] == 0)
+        }
+        if names[i] == "IDAT" || names[i] == "fdAT" {
+            var raw: [9]u8
+            assert(filmUnpackStream(body[size - 20..], raw[..]))
+            assert(raw[0] == 0 && raw[1..] == rgba[frame * 8..frame * 8 + 8])
+            frame += 1
+        }
+        pos = crc + 4
+    }
+    assert(pos == used && sequence == 5 && frame == 3)
+}
+
+test "animated PNG checks its timing, sequence and capacity before writing" {
+    var clip = ApngOptions.{ frames: 1, delayNumerator: 1, delayDenominator: 24 }
+    var out: [205]u8
+    out[0] = 21
+    assert(ApngFrameSize(1, 1, clip, 0) == 204)
+    assert(EncodeApngFrameRGBA8(1, 1, clip, 1, b"abcd", out[..]) == 0)
+    assert(EncodeApngFrameRGBA8(1, 1, clip, 0, b"abc", out[..]) == 0)
+    assert(EncodeApngFrameRGBA8(1, 1, clip, 0, b"abcd", out[..203]) == 0)
+    assert(EncodeApngFrameRGBA8(0, 1, clip, 0, b"", out[..]) == 0)
+    assert(out[0] == 21)
+    assert(EncodeApngFrameRGBA8(1, 1, clip, 0, b"abcd", out[..]) == 204)
+    assert(out[196..200] == b"IEND" && out[204] == 0)
+    clip.frames = 0x40000000
+    assert(ApngFrameSize(1, 1, clip, clip.frames - 1) == 82)
+    clip.frames += 1
+    assert(ApngFrameSize(1, 1, clip, 0) == 0)
+    clip.frames = 0
+    assert(ApngFrameSize(1, 1, clip, 0) == 0)
+    clip.frames = 2
+    clip.delayDenominator = 0
+    assert(ApngFrameSize(1, 1, clip, 0) == 0)
+    clip.delayDenominator = 24
+    clip.delayNumerator = 0
+    assert(ApngFrameSize(1, 1, clip, 0) == 0)
 }
 
 test "PNG writes sRGB metadata and clamps linear RGB using the standard transfer function" {

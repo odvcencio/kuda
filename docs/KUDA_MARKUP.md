@@ -1,42 +1,72 @@
 # Kuda Markup (`.kdm`)
 
-Put a `.kdm` file beside the Kuda sources in a package. Run `kuda check pages`, `kuda test pages` or build the application that imports `pages`. The native compiler reads the original component bytes for the source lock, then generates checked functions in memory. There is no extra code generation step.
+Kuda Markup (`.kdm`) compiles HTML-like components, control flow, slots, scoped `<style>` blocks, and capability-gated `@island` components directly into zero-dependency Kuda code via `kudac/standalone/markup.kd`. All compiler tables live in static `.bss` storage with zero heap allocation and emit `KD6000`–`KD6010` diagnostics with `path:line:col` locations.
 
-```html
-package pages
+## Packages, imports, and limits
 
-component Label(title: str) {<em>{title}</em>}
-component Card(title: str, href: []u8, count: usize) {
-  <article>
-    <style>em { font-weight: bold }</style>
-    <a href={href}><Label title={title} /></a>
-    <output>{count}</output>
-    <Slot />
-  </article>
-}
-```
+Run `kuda check pages` on the package directory. `kuda check --json pages` points markup errors at the original `.kdm` file. `kuda lock` records the source bytes of dependency components, including whitespace. Regenerate the lock after adding a component to a dependency.
 
-```kuda
-var out: [1024]u8
-let size = pages.RenderCard(out[..], b"<p>Ready</p>", b"", "A & B", b"/items", 2)
-if size <= out.len {
-    writer.Write(out[..size])
-}
-```
+- Optional `pkg name` or `package name` declaration (defaults to `main`).
+- Single, aliased, and grouped top-level imports: `import std.math`, `import std.math as numeric`, `import ui "site/ui"`, `import ( ... )`, and relative `.kd`/`.kdm` imports (`import "./model.kd"`).
+- Up to `128` components per file, `24` props per component, and a `1 MiB` emitted Kuda buffer.
+- Arbitrary Kuda prop types: `str`, `[]u8`, `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `isize`, `f32`, `f64`, `&T`, `[]T`, `[N]T`, `?T`, structs, and enums.
 
-The arguments are the destination, trusted HTML for the default slot, a reserved empty byte slice, then the props in declaration order. Pass only application-rendered HTML to the slot. A failed render returns `text.Bad()`. Discard the whole buffer on failure.
+## Dual rendering (buffer and streaming)
 
-- Props can be `str`, `[]u8`, `bool`, `usize`, `u32` or `i64`. A binding is a prop name in braces. Text and attribute values are escaped. Dynamic URL values also pass through `web.SafeHref`.
-- Put double quotes around static attributes. A dynamic prop supplies the entire attribute value. HTML names use lowercase. Close every non-void tag.
-- Declare a child earlier in the file. Pass its props by name in a self-closing tag. Unknown, missing, duplicate and mistyped props stop the build.
-- Put `<style>` inside the element it styles. Shimu and other consumers receive an implicit CSS `@scope` rooted at that parent. Browsers without `@scope` ignore these rules.
-- Files support up to 64 components, 12 props per component, 64 levels of HTML and 512 KiB of generated source. Use ordinary Kuda for loops, branching, event handlers and arbitrary expressions. The old standalone `web-build file.kdm` pipeline and template directives are outside this subset.
+- **`component Name(props...)`** emits a zero-dependency buffer renderer:
+  `func RenderName(mut kdmOut: []mut u8, kdmSlot: []u8, kdmAttrs: []u8, ...) -> usize`
+  Files without stream components emit **no** `std.http` import.
+- **`stream component Name(props...)`** (and **`@stream component Name(props...)`**) emits a streaming renderer using `std.http.ChunkWriter`:
+  `func WriteName(kdmW: &mut kdmHttp.ChunkWriter, kdmSlot: []u8, ...) uses /net:rw`
+  Streaming components call nested stream children directly with `WriteChild(kdmW, ...)` and render nested buffer children into a small bounded stack buffer before writing to `kdmW`.
 
-For tools that receive content at runtime, pipe up to 256 KiB into `kuda md render -` or `kuda highlight --html -`. Both filters use the native Markdown and code renderers.
+## Expressions, attributes, and escaping
 
-## Write the page in Kuda
+- `{expr}` auto-escapes `str` and `[]u8` values with `kdmWeb.Escaped` (`x.web`) in buffer components and `kdmW.WriteEsc` in stream components.
+- URL attributes (`href`, `src`, `action`, `poster`, `formaction`, `xlink:href`) are statically checked at compile time (`KD6003`) and fail-closed validated at runtime with `kdmWeb.SafeHref` for dynamic expressions.
+- `@html(expr)` and `{@html(expr)}` emit caller-trusted raw bytes without escaping.
+- `a ?? b` lowers to `.has_val` / `.val` null-coalescing.
+- Boolean attributes (`disabled`, `checked`, `selected`, `hidden`, `open`, `required`, etc.) are omitted when false.
+- `class:name={cond}` merges conditional class toggles onto the element's `class="..."` attribute.
 
-A component becomes a function that writes to an `http.ChunkWriter`. `WriteStr` writes your own markup. `WriteEsc` escapes a value, so text from a user cannot become HTML.
+## Control flow, slots, and composition
+
+Both unparenthesized and parenthesized forms are supported:
+
+- `@if cond { ... } @else if cond { ... } @else { ... }`
+- `@for item in items key={expr} { ... }` and `@for i, item in items key={expr} { ... }` (missing `key={...}` emits warning `KD6004`)
+- `@match expr { Pat(x) => { ... }, _ => { ... } }`
+- `@let name = expr` and `@let name: Type = expr`
+- Self-closing `<Card ... />` and block-children `<Layout title="Writing">...</Layout>` (inner children flow into `kdmSlot`).
+- `<Slot />` (default) and `<Slot name="actions" />` (named slot, targeted by `slot="actions"` on direct child elements).
+- `<Fragment>...</Fragment>` emits children directly with no wrapper tag.
+- Cross-package components `<ui.Card ... />` emit `ui.RenderCard(...)`.
+
+## `@island`, safe `<svg>`, and scoped `<style>`
+
+- `@island component Counter(initial: i64) uses /dom/count:rw { ... }` supports `signal`, `derived`, formal contract annotations (`@invariant`, `@eventually`, `@fair`, `@requires`, `@ensures`), handlers (`func`), and typed `@click={handler}`, `@input={handler}`, `@submit={handler}` bindings. It emits `data-kdm-island`, `data-kdm-props`, and `data-kdm-on-*` attributes on the rendered HTML.
+- Inline `<svg>` elements are restricted to a safe SVG tag allowlist; `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, and disallowed SVG tags fail with `KD6002`.
+- Scoped `<style>` blocks allow CSS custom properties (`--*`, `var(--*)`) and `@media`, `@layer`, `@keyframes`, `@supports`, and `@container`, while rejecting `@import`, `expression(`, `behavior:`, unsafe `url(javascript:...)` / `url(vbscript:...)` / `url(data:text/html...)`, and unbalanced braces (`KD6005`).
+
+## Diagnostics (`KD6000`–`KD6010`)
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `KD6000` | error | Syntax error, unclosed tag, duplicate component, or exceeded file limit |
+| `KD6001` | error | Raw inline `on*` event attribute forbidden |
+| `KD6002` | error | Dangerous raw HTML or disallowed inline `<svg>` tag |
+| `KD6003` | error | Unsafe URL scheme in URL attribute |
+| `KD6004` | warning | Missing `<img alt>`, empty `<button>` without `aria-label`, or `@for` missing `key={...}` |
+| `KD6005` | error | Unsafe or malformed CSS in `<style>` |
+| `KD6006` | error | `@island` missing `uses /dom/...` capability or `@click`/`@input`/`@submit` outside `@island` |
+| `KD6007` | error | Cyclic reactive `derived` dependency graph |
+| `KD6008` | error | Component formal verification failure |
+| `KD6009` | error | Invalid or malformed import |
+| `KD6010` | error | Missing required or unknown child component prop |
+
+## Manual Kuda equivalent
+
+For pages written directly in Kuda without `.kdm`, a component maps to a function taking `w: &mut http.ChunkWriter`:
 
 ```kuda
 pkg main
@@ -134,7 +164,7 @@ Save it as `page.kd`, run `kuda run page.kd` and open <http://127.0.0.1:8080/>. 
 | `site/pages/views.kdm` | The components of the Kuda website |
 | `kdm/testdata/ui/tokens.kdm` | A file with shared styles |
 
-The rest of this page describes the language as the Go-based compiler read it. Nothing in this repository runs it.
+The sections below summarize the `.kdm` syntax used across those repository examples.
 
 ## Components
 

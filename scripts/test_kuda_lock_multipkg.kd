@@ -1,0 +1,209 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for multi-subdirectory packages and raised directory/file/depth limits in `kuda lock`.
+// Usage: kuda run scripts/test_kuda_lock_multipkg.kd -- <path-to-kuda>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func pjoin(a: str, b: str) -> str {
+    return cat(a, cat("/", b))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(fullPath: str, data: str) uses /fs:rw {
+    let res = fs.write_file(fullPath, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func shell(line: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-C", folder, "/bin/sh", "-c", line, compiler]
+    return run("/usr/bin/env", args)
+}
+
+func kudaIn(dir: str, args: []str) -> i32 uses /proc:exec {
+    var cmd: [16]str
+    cmd[0] = "-C"
+    cmd[1] = dir
+    cmd[2] = compiler
+    for i in 0..args.len {
+        cmd[3 + i] = args[i]
+    }
+    return run("/usr/bin/env", cmd[0..3 + args.len])
+}
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failed += 1
+    println("FAIL {}: {}", name, detail)
+}
+
+func readAll(path: str) -> str uses /fs:ro {
+    let f = fs.open_ro(path)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let st = used
+    var total: usize = 0
+    while true {
+        let r = fs.pread(fd, total as u64, pool[st + total..pool.len])
+        assert(r.err == 0)
+        if r.val == 0 {
+            break
+        }
+        total += r.val
+    }
+    used = st + total
+    return pool[st..used].as_str()
+}
+
+func testMultiPkgAndLimits() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "multipkg")
+    assert(fs.mkdir_all(pjoin(app, "subpkg")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, "target")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, "cmd/app")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, "nestedpkg")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, ".k8d")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, ".cache")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, "dist")).err == 0)
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"multipkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(app, "build.kd"), "pkg main\nfunc Helper() -> i32 {\n    return 1\n}\n")
+    save(pjoin(app, "subpkg/a.kd"), "pkg subpkg\nfunc Val() -> i32 {\n    return 20\n}\n")
+    save(pjoin(app, "subpkg/a_test.kd"), "pkg subpkg\ntest \"excluded\" {\n    assert(Val() == 20)\n}\n")
+    save(pjoin(app, "target/emit.kd"), "pkg target\nfunc Emit() -> i32 {\n    return 22\n}\n")
+    save(pjoin(app, "cmd/app/main.kd"), "pkg main\nimport (\n    multipkg.subpkg\n    multipkg.target\n)\nfunc main() -> i32 {\n    return subpkg.Val() + target.Emit()\n}\n")
+    save(pjoin(app, "nestedpkg/kuda.toml"), "[package]\nname = \"nestedpkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(app, "nestedpkg/inner.kd"), "pkg nestedpkg\nfunc Inner() -> i32 {\n    return 0\n}\n")
+    save(pjoin(app, ".k8d/state.kd"), "pkg state\nfunc S() -> i32 {\n    return 0\n}\n")
+    save(pjoin(app, ".cache/cached.kd"), "pkg cached\nfunc C() -> i32 {\n    return 0\n}\n")
+    save(pjoin(app, "dist/out.kd"), "pkg out\nfunc O() -> i32 {\n    return 0\n}\n")
+    // Exceed old LkMaxDirQueue (256), LkMaxFiles (1024), and LkMaxDepth (16).
+    let setupRc = shell("i=0; while [ $i -lt 300 ]; do d=\"multipkg/dirs/d$i\"; mkdir -p \"$d\"; : > \"$d/f1.txt\"; : > \"$d/f2.txt\"; : > \"$d/f3.txt\"; : > \"$d/f4.txt\"; i=$((i+1)); done; mkdir -p multipkg/deep/l1/l2/l3/l4/l5/l6/l7/l8/l9/l10/l11/l12/l13/l14/l15/l16/l17/l18/l19/l20; echo ok > multipkg/deep/l1/l2/l3/l4/l5/l6/l7/l8/l9/l10/l11/l12/l13/l14/l15/l16/l17/l18/l19/l20/leaf.txt")
+    assert(setupRc == 0)
+    let lockArgs: [1]str = ["lock"]
+    let lRc = kudaIn(app, lockArgs)
+    let lOut = text()
+    report("kuda lock succeeds on >256 dirs, >1024 files, depth >16", lRc == 0 && str.contains(lOut, "wrote"), lOut)
+    let lockPath = pjoin(app, "kuda.lock")
+    let lockTxt = readAll(lockPath)
+    report("kuda.lock records build.kd", str.contains(lockTxt, "\"build.kd\" = \""), lockTxt)
+    report("kuda.lock records subpkg/a.kd", str.contains(lockTxt, "\"subpkg/a.kd\" = \""), lockTxt)
+    report("kuda.lock records target/emit.kd", str.contains(lockTxt, "\"target/emit.kd\" = \""), lockTxt)
+    report("kuda.lock records cmd/app/main.kd", str.contains(lockTxt, "\"cmd/app/main.kd\" = \""), lockTxt)
+    report("kuda.lock excludes subpkg/a_test.kd", !str.contains(lockTxt, "a_test.kd"), lockTxt)
+    report("kuda.lock excludes nested sub-package", !str.contains(lockTxt, "nestedpkg/inner.kd"), lockTxt)
+    report("kuda.lock excludes .k8d/.cache/dist", !str.contains(lockTxt, ".k8d/state.kd") && !str.contains(lockTxt, ".cache/cached.kd") && !str.contains(lockTxt, "dist/out.kd"), lockTxt)
+    let verifyArgs: [2]str = ["lock", "--verify"]
+    let vRc = kudaIn(app, verifyArgs)
+    let vOut = text()
+    report("kuda lock --verify exits 0", vRc == 0 && str.contains(vOut, "ok"), vOut)
+    let chkArgs: [2]str = ["check", "./cmd/app"]
+    let chkRc = kudaIn(app, chkArgs)
+    let chkOut = text()
+    report("kuda check ./cmd/app succeeds with kuda.lock", chkRc == 0, chkOut)
+    let chkSlashArgs: [2]str = ["check", "./cmd/app/"]
+    let chkSlashRc = kudaIn(app, chkSlashArgs)
+    let chkSlashOut = text()
+    report("kuda check ./cmd/app/ succeeds with kuda.lock", chkSlashRc == 0, chkSlashOut)
+    // Tamper subpkg/a.kd -> both kuda check and kuda lock --verify fail KD5010.
+    save(pjoin(app, "subpkg/a.kd"), "pkg subpkg\nfunc Val() -> i32 {\n    return 99\n}\n")
+    let tvRc = kudaIn(app, verifyArgs)
+    let tvOut = text()
+    report("tampered subpkg/a.kd fails lock --verify with KD5010", tvRc == 1 && str.contains(tvOut, "KD5010"), tvOut)
+    let tcRc = kudaIn(app, chkArgs)
+    let tcOut = text()
+    report("tampered subpkg/a.kd fails check ./cmd/app with KD5010", tcRc != 0 && str.contains(tcOut, "KD5010"), tcOut)
+    // Reject unsafe relative paths in [package.sources].
+    save(pjoin(app, "subpkg/a.kd"), "pkg subpkg\nfunc Val() -> i32 {\n    return 20\n}\n")
+    let badHash = "0000000000000000000000000000000000000000000000000000000000000000"
+    let badEntries: [3]str = ["../escape.kd", "/abs.kd", "sub//a.kd"]
+    for bi in 0..badEntries.len {
+        let entry = badEntries[bi]
+        save(lockPath, cat(lockTxt, cat("\"", cat(entry, cat("\" = \"", cat(badHash, "\"\n"))))))
+        let bRc = kudaIn(app, chkArgs)
+        let bOut = text()
+        report(cat("rejects unsafe source path ", entry), bRc != 0 && str.contains(bOut, "KD5010"), bOut)
+    }
+}
+
+func testSrcSubdirCompat() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "srcpkg")
+    assert(fs.mkdir_all(pjoin(app, "src/sub")).err == 0)
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"srcpkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(app, "src/lib.kd"), "pkg srcpkg\nfunc Root() -> i32 {\n    return 1\n}\n")
+    save(pjoin(app, "src/sub/h.kd"), "pkg sub\nfunc Sub() -> i32 {\n    return 2\n}\n")
+    let lockArgs: [1]str = ["lock"]
+    assert(kudaIn(app, lockArgs) == 0)
+    let lockTxt = readAll(pjoin(app, "kuda.lock"))
+    report("src/ package strips src/ prefix for root file", str.contains(lockTxt, "\"lib.kd\" = \"") && !str.contains(lockTxt, "\"src/lib.kd\""), lockTxt)
+    report("src/ package strips src/ prefix for sub file", str.contains(lockTxt, "\"sub/h.kd\" = \"") && !str.contains(lockTxt, "\"src/sub/h.kd\""), lockTxt)
+    let verifyArgs: [2]str = ["lock", "--verify"]
+    let vRc = kudaIn(app, verifyArgs)
+    let vOut = text()
+    report("src/ package lock --verify exits 0", vRc == 0, vOut)
+    let chkArgs: [2]str = ["check", "kuda.toml"]
+    let cRc = kudaIn(app, chkArgs)
+    let cOut = text()
+    report("src/ package kuda check exits 0", cRc == 0, cOut)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
+    guard os.argc() == 2 else {
+        println("usage: test_kuda_lock_multipkg <path-to-kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = "/tmp"
+    let mkRc = shell("mktemp -d /tmp/kuda-lock-multipkg-XXXXXX | tr -d '\\n'")
+    assert(mkRc == 0)
+    folder = text()
+    defer shell(cat("rm -rf -- ", folder))
+    testMultiPkgAndLimits()
+    testSrcSubdirCompat()
+    println("lock-multipkg: {} passed, {} failed", cases - failed, failed)
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}

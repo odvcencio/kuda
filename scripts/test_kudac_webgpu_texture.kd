@@ -1,0 +1,168 @@
+#!/usr/bin/env -S kuda run
+
+// Verify texture packaging and the compiled depth stage using just Kuda.
+import (
+    std.base64
+    std.path
+    std.text
+    std.wire
+)
+
+const (
+    graph = """
+        graph Layered(size: uvec2) {
+            uniform view: show
+            external base: texture2d(rgba8unorm) repeat
+            external tint: texture2d(rgba8unorm_srgb)
+            external glow: texture2d(rgba16float)
+            external front: textureDepth2d
+            external back: textureDepth2d
+            pass draw = render show(view, a: base, b: tint, c: glow, nearMap: front, farMap: back) -> color(swapchain)
+        }
+        """
+    show = """
+        material Show kind screen {
+            param a: texture2d
+            param b: texture2d
+            param c: texture2d
+            param nearMap: textureDepth2d
+            param farMap: textureDepth2d
+            surface(pixel) -> color {
+                let uv = pixel.uv
+                let front = sampleDepth(nearMap, uv)
+                let back = sampleDepth(farMap, uv)
+                return sample(a, uv).rgb * front + sample(b, uv).rgb * back + sample(c, uv).rgb
+            }
+        }
+        """
+)
+
+func save(file: str, data: []u8) uses /fs:rw {
+    let r = fs.write_file(file, data)
+    assert(r.err == 0 && r.val == data.len)
+}
+
+func expect(bin: str, args: []str, html: str, message: str) uses /fs:ro, /proc:exec, /io/stderr:wo {
+    var out: [16384]u8
+    var n: usize
+    let r = proc.run(bin, args, b"", out, &mut n, 30000)
+    let body = out[..n].as_str()
+    var pass = r.val == 0 && fs.exists(html)
+    if message != "" {
+        pass = r.val == 1 && !fs.exists(html) && body.contains(message)
+    }
+    if r.err != 0 || !pass {
+        eprintln("WebGPU texture export expected '{}', got {} (errno {})\n{}", message, r.val, r.err, body)
+        assert(false)
+    }
+}
+
+// Decode each named block exactly once, including its dimension header.
+var decoded: [65536]u8
+
+func block(html: []u8, tag: str) -> []u8 {
+    let i = text.Find(html, tag.bytes()) ?? html.len
+    assert(i < html.len)
+    let data = html[i + tag.len..]
+    assert(!data.as_str().contains(tag))
+    let n = text.Find(data, b"</script>") ?? data.len
+    assert(n < data.len)
+    let count = base64.Decode(data[..n], decoded[..]) ?? 0
+    assert(count > 0)
+    return decoded[..count]
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    assert(os.argc() == 2)
+    let bin = os.argv(1)
+    var dir: [4096]u8
+    var n: usize
+    let mk = ["-d", "-t", "kudac-texture.XXXXXXXX"]
+    let made = proc.run("/usr/bin/mktemp", mk, b"", dir, &mut n, 5000)
+    assert(made.err == 0 && made.val == 0 && n > 1 && dir[n - 1] == 10)
+    let root = dir[..n - 1]
+    let names = ["scene.sel", "show.sel", "base.bin", "tint.bin", "glow.bin", "front.bin", "back.bin", "page.html"]
+    var paths: [8][4096]u8
+    var files: [8]str
+    for i, name in names {
+        files[i] = (path.JoinInto(root, name.bytes(), paths[i][..]) ?? b"").as_str()
+        assert(files[i] != "")
+    }
+    let html = files[7]
+    let args = ["build", "--target=webgpu", "--assets", root.as_str(), "-o", html, files[0]]
+    save(files[0], graph.bytes())
+    save(files[1], show.bytes())
+    let missing = ["build", "--target=webgpu", "-o", html, files[0]]
+    expect(bin, missing, html, "base.bin in --assets")
+    expect(bin, args, html, "base.bin")
+    let rgba: [16]u8 = [2, 0, 0, 0, 1, 0, 0, 0, 255, 0, 0, 255, 0, 255, 0, 255]
+    save(files[2], rgba[..7])
+    expect(bin, args, html, "8-byte width and height")
+    save(files[2], rgba[..])
+    save(files[3], rgba[..])
+    // Three rows of 2048 half-float texels plus the header cross the
+    // page encoder's 48 KiB chunk boundary. Mark both ends of the data.
+    var hdr: [49160]u8
+    hdr[1] = 8
+    hdr[4] = 3
+    hdr[9] = 60
+    hdr[hdr.len - 1] = 60
+    save(files[4], hdr[..hdr.len - 1])
+    expect(bin, args, html, "needs 49160 bytes")
+    save(files[4], hdr[..])
+    var depth: [16]u8 = [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 128, 0, 0, 128, 63]
+    save(files[5], depth[..])
+    let back = files[6]
+    depth[4] = 0
+    save(back, depth[..])
+    expect(bin, args, html, "dimensions in 1..2048")
+    depth[4] = 1
+    depth[1] = 8
+    save(back, depth[..])
+    expect(bin, args, html, "dimensions in 1..2048")
+    depth[1] = 0
+    depth[0] = 1
+    save(back, depth[..])
+    expect(bin, args, html, "needs 12 bytes")
+    depth[0] = 2
+    let invalid: [4]u32 = [0xbf800000, 0x3f800001, 0x7f800000, 0x7fc00001]
+    for bits in invalid {
+        var w = wire.NewByteWriter(depth[12..])
+        assert(wire.WriteU32LE(&mut w, bits))
+        save(back, depth[..])
+        expect(bin, args, html, "finite depth in 0..1 at texel 1")
+    }
+    var writer = wire.NewByteWriter(depth[8..])
+    assert(wire.WriteF32LE(&mut writer, 0.0) && wire.WriteF32LE(&mut writer, 0.5))
+    save(back, depth[..])
+    expect(bin, args, html, "")
+    let page = fs.mmap_ro(html)
+    assert(page.err == 0)
+    let tags = ["id=\"texture-base\">", "id=\"texture-tint\">", "id=\"texture-glow\">", "id=\"texture-front\">", "id=\"texture-back\">"]
+    for i, tag in tags {
+        let image = fs.mmap_ro(files[i + 2])
+        assert(image.err == 0 && text.Equal(image.val, block(page.val, tag)))
+        fs.munmap(image.val)
+    }
+    let stage = block(page.val, "id=\"depth-import\">").as_str()
+    assert(stage.contains("texture-unfilterable") && stage.contains("r32float"))
+    assert(stage.contains("textureLoad(") && stage.contains("@builtin(frag_depth)"))
+    assert(stage.contains("\"depthWrite\":true") && stage.contains("\"outputs\":[]"))
+    fs.munmap(page.val)
+    fs.unlink(html)
+    // Extra files in the asset directory must not add textures or stages.
+    save(files[0], b"graph Flat(size: uvec2) { uniform view: show external base: texture2d(rgba8unorm) pass draw = render show(view, a: base) -> color(swapchain) }")
+    save(files[1], b"material Show kind screen { param a: texture2d surface(pixel) -> color { return sample(a, pixel.uv).rgb } }")
+    expect(bin, args, html, "")
+    let flat = fs.mmap_ro(html)
+    assert(flat.err == 0 && text.Equal(rgba[..], block(flat.val, "id=\"texture-base\">")))
+    assert(!flat.val.as_str().contains("id=\"depth-import\"") && !flat.val.as_str().contains("id=\"texture-front\""))
+    fs.munmap(flat.val)
+    for file in files {
+        fs.unlink(file)
+    }
+    let remove = [root.as_str()]
+    let removed = proc.run("/bin/rmdir", remove, b"", decoded, &mut n, 5000)
+    assert(removed.err == 0 && removed.val == 0)
+    println("PASS WebGPU external texture formats, depth import and invalid data")
+}
