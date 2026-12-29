@@ -1,0 +1,432 @@
+#!/usr/bin/env -S kuda run
+
+import (
+    x.font
+    x.textlayout
+)
+
+// All large buffers live in .bss so fiber stacks stay well under 32 KiB.
+var doc: font.FontDoc
+
+var doc2: font.FontDoc
+
+var doc3: font.FontDoc
+
+var kd_buf: [65536]u8
+
+var ttf_buf: [131072]u8
+
+var woff_buf: [131072]u8
+
+var dec_buf: [131072]u8
+
+var sub_buf: [131072]u8
+
+var comp_ttf: [4096]u8
+
+var comp_sub: [4096]u8
+
+var svg_buf: [262144]u8
+
+var pts_tl: [256]textlayout.OutlinePoint
+
+var cons_tl: [32]textlayout.OutlineContour
+
+var sdf_buf: [4096]u8
+
+var msdf_buf: [12288]u8
+
+var diags: [64]font.LintDiag
+
+var cli_out: [131072]u8
+
+var cli_out_len: usize
+
+func has_diag(cnt: usize, code: i32) -> bool {
+    var i: usize = 0
+    while i < cnt && i < diags.len {
+        if diags[i].code == code {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func contains_str(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > hay.len {
+        return false
+    }
+    var i: usize = 0
+    let lim = hay.len - needle.len + 1
+    while i < lim {
+        var ok = true
+        var j: usize = 0
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func wr_u16(mut b: []mut u8, off: usize, v: u16) {
+    b[off] = ((v >> 8) & 0xffu16) as u8
+    b[off + 1] = (v & 0xffu16) as u8
+}
+
+func wr_u32(mut b: []mut u8, off: usize, v: u32) {
+    b[off] = ((v >> 24) & 0xffu32) as u8
+    b[off + 1] = ((v >> 16) & 0xffu32) as u8
+    b[off + 2] = ((v >> 8) & 0xffu32) as u8
+    b[off + 3] = (v & 0xffu32) as u8
+}
+
+func build_composite_test_ttf() -> usize {
+    // Minimal 3-glyph TTF: gid 0 (.notdef empty), gid 1 (simple triangle 'a'),
+    // gid 2 (composite 'b' referencing gid 1). SubsetTTF('b') MUST keep gid 1!
+    var p: usize = 0
+    while p < comp_ttf.len {
+        comp_ttf[p] = 0u8
+        p += 1
+    }
+    // 8 tables: cmap, glyf, head, hhea, hmtx, loca, maxp, post
+    let dir_end: usize = 12 + 8 * 16
+    var pos = dir_end
+    // 0: cmap (Format 4 with 'a'=97 -> gid 1, 'b'=98 -> gid 2, sentinel)
+    let cmap_off = pos
+    wr_u16(comp_ttf, pos, 0u16)
+    wr_u16(comp_ttf, pos + 2, 1u16)
+    wr_u16(comp_ttf, pos + 4, 3u16)
+    wr_u16(comp_ttf, pos + 6, 1u16)
+    wr_u32(comp_ttf, pos + 8, 12u32)
+    let f4 = pos + 12
+    wr_u16(comp_ttf, f4, 4u16)
+    wr_u16(comp_ttf, f4 + 2, 40u16)
+    wr_u16(comp_ttf, f4 + 6, 6u16)
+    wr_u16(comp_ttf, f4 + 14, 97u16)
+    wr_u16(comp_ttf, f4 + 16, 98u16)
+    wr_u16(comp_ttf, f4 + 18, 0xffffu16)
+    wr_u16(comp_ttf, f4 + 22, 97u16)
+    wr_u16(comp_ttf, f4 + 24, 98u16)
+    wr_u16(comp_ttf, f4 + 26, 0xffffu16)
+    wr_u16(comp_ttf, f4 + 28, ((-96i32) as u16))
+    wr_u16(comp_ttf, f4 + 30, ((-96i32) as u16))
+    wr_u16(comp_ttf, f4 + 32, 1u16)
+    pos += 52
+    // 1: glyf
+    let glyf_off = pos
+    let l0: u32 = 0u32
+    let l1: u32 = 0u32
+    // gid 1 simple 3-point triangle (28 bytes)
+    let g1 = pos
+    wr_u16(comp_ttf, g1, 1u16)
+    wr_u16(comp_ttf, g1 + 6, 100u16)
+    wr_u16(comp_ttf, g1 + 8, 100u16)
+    wr_u16(comp_ttf, g1 + 10, 2u16)
+    comp_ttf[g1 + 14] = 1u8
+    comp_ttf[g1 + 15] = 1u8
+    comp_ttf[g1 + 16] = 1u8
+    pos += 32
+    let l2: u32 = (pos - glyf_off) as u32
+    // gid 2 composite referencing gid 1 (16 bytes)
+    let g2 = pos
+    wr_u16(comp_ttf, g2, 0xffffu16)
+    wr_u16(comp_ttf, g2 + 10, 0x0002u16) // ARGS_ARE_XY_VALUES, no MORE
+    wr_u16(comp_ttf, g2 + 12, 1u16) // component gid 1
+    comp_ttf[g2 + 14] = 10u8
+    comp_ttf[g2 + 15] = 0u8
+    pos += 16
+    let l3: u32 = (pos - glyf_off) as u32
+    let glyf_len = pos - glyf_off
+    // 2: head (54 bytes padded to 56)
+    let head_off = pos
+    wr_u32(comp_ttf, pos, 0x00010000u32)
+    wr_u32(comp_ttf, pos + 12, 0x5f0f3cf5u32)
+    wr_u16(comp_ttf, pos + 18, 1000u16)
+    wr_u16(comp_ttf, pos + 50, 1u16) // long loca
+    pos += 56
+    // 3: hhea (36 bytes)
+    let hhea_off = pos
+    wr_u32(comp_ttf, pos, 0x00010000u32)
+    wr_u16(comp_ttf, pos + 4, 800u16)
+    wr_u16(comp_ttf, pos + 6, ((-200i32) as u16))
+    wr_u16(comp_ttf, pos + 34, 3u16)
+    pos += 36
+    // 4: hmtx (12 bytes)
+    let hmtx_off = pos
+    wr_u16(comp_ttf, pos, 500u16)
+    wr_u16(comp_ttf, pos + 4, 500u16)
+    wr_u16(comp_ttf, pos + 8, 500u16)
+    pos += 12
+    // 5: loca (16 bytes)
+    let loca_off = pos
+    wr_u32(comp_ttf, pos, l0)
+    wr_u32(comp_ttf, pos + 4, l1)
+    wr_u32(comp_ttf, pos + 8, l2)
+    wr_u32(comp_ttf, pos + 12, l3)
+    pos += 16
+    // 6: maxp (32 bytes)
+    let maxp_off = pos
+    wr_u32(comp_ttf, pos, 0x00010000u32)
+    wr_u16(comp_ttf, pos + 4, 3u16)
+    pos += 32
+    // 7: post (32 bytes)
+    let post_off = pos
+    wr_u32(comp_ttf, pos, 0x00030000u32)
+    pos += 32
+    // SFNT header & directory
+    wr_u32(comp_ttf, 0, 0x00010000u32)
+    wr_u16(comp_ttf, 4, 8u16)
+    let tags: [8]u32 = [0x636d6170u32, 0x676c7966u32, 0x68656164u32, 0x68686561u32, 0x686d7478u32, 0x6c6f6361u32, 0x6d617870u32, 0x706f7374u32]
+    let offs: [8]usize = [cmap_off, glyf_off, head_off, hhea_off, hmtx_off, loca_off, maxp_off, post_off]
+    let lens: [8]usize = [52, glyf_len, 54, 36, 12, 16, 32, 32]
+    var i: usize = 0
+    while i < 8 {
+        wr_u32(comp_ttf, 12 + i * 16, tags[i])
+        wr_u32(comp_ttf, 12 + i * 16 + 8, offs[i] as u32)
+        wr_u32(comp_ttf, 12 + i * 16 + 12, lens[i] as u32)
+        i += 1
+    }
+    return pos
+}
+
+func test_procedural_and_kdfont() {
+    var dna = font.DefaultSansDNA()
+    font.DocInit(&mut doc, "KudaSans", "Regular", dna)
+    assert(font.GenerateParametricASCII(&mut doc, dna) == font.KF_OK)
+    assert(doc.glyph_count == 96u16)
+    // Add kerning pair AV = -80 and ligature fi -> 0xE001 plus PUA brand glyph.
+    assert(font.SetKernPair(&mut doc, 65u32, 86u32, -80i16) == font.KF_OK)
+    assert(font.AddLigature(&mut doc, 102u32, 105u32, 0xe001u32) == font.KF_OK)
+    var pua_pts: [4]font.FontPoint = [font.FontPoint.{ x: 50i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 50i16, y: 600i16, on_curve: true }, font.FontPoint.{ x: 550i16, y: 600i16, on_curve: true }, font.FontPoint.{ x: 550i16, y: 0i16, on_curve: true }]
+    var pua_cons: [1]font.FontContour = [font.FontContour.{ start: 0u16, count: 4u16 }]
+    assert(font.SetGlyphOutline(&mut doc, 0xe001u32, 600u16, pua_pts, pua_cons) == font.KF_OK)
+    assert(doc.glyph_count == 97u16)
+    // Clean lint on fresh procedural face.
+    let lr = font.LintFace(&doc, diags)
+    if lr.count != 0 {
+        var di: usize = 0
+        while di < lr.count && di < diags.len {
+            let d = diags[di]
+            println("LINT code={} cp={} other={} detail={}", d.code, d.codepoint, d.other_cp, d.detail)
+            di += 1
+        }
+    }
+    assert(lr.count == 0)
+    // Verify Mono and Serif presets differ geometrically.
+    let mono = font.DefaultMonoDNA()
+    let serif = font.DefaultSerifDNA()
+    assert(mono.mono_advance == 600i16 && serif.serif_style == font.SERIF_SLAB)
+    // Round-trip .kdfont IR.
+    let kn = font.FormatKdfont(&doc, kd_buf)
+    assert(kn > 0 && kn < kd_buf.len)
+    assert(font.ParseKdfont(kd_buf[0..kn], &mut doc2) == font.KF_OK)
+    assert(doc2.glyph_count == 97u16 && doc2.kern_count == 1u16 && doc2.ligature_count == 1u16)
+    assert(font.FindGlyph(&doc2, 0xe001u32) >= 0)
+    assert(font.FamilyName(&doc2) == "KudaSans")
+}
+
+func test_ttf_woff_subset_and_textlayout_roundtrip() {
+    let enc = font.EncodeTTF(&doc, ttf_buf)
+    assert(enc.err == font.KF_OK && enc.len > 100)
+    let ttf = ttf_buf[0..enc.len]
+    // Round-trip through x.textlayout.ParseFont -> LookupGlyph -> ExtractGlyphOutline -> LookupKernUnits -> SDF/MSDF.
+    let pr = textlayout.ParseFont(ttf)
+    assert(pr.err == textlayout.TL_OK && pr.face.num_glyphs == 97u16)
+    let gid_a = textlayout.LookupGlyph(&pr.face, ttf, 65u32)
+    let gid_v = textlayout.LookupGlyph(&pr.face, ttf, 86u32)
+    let gid_pua = textlayout.LookupGlyph(&pr.face, ttf, 0xe001u32)
+    assert(gid_a > 0u16 && gid_v > 0u16 && gid_pua > 0u16)
+    assert(textlayout.LookupKernUnits(&pr.face, ttf, gid_a, gid_v) == -80i16)
+    let er = textlayout.ExtractGlyphOutline(&pr.face, ttf, gid_a, 1.0, 4, pts_tl, cons_tl)
+    assert(er.err == textlayout.TL_OK && er.point_count > 0u32 && er.contour_count > 0u32)
+    let sdf_info = textlayout.RasterizeSDF(pts_tl[0..(er.point_count as usize)], cons_tl[0..(er.contour_count as usize)], 32, 32, 4.0, sdf_buf)
+    assert(sdf_info.err == textlayout.TL_OK && sdf_info.byte_len == 1024)
+    let msdf_info = textlayout.RasterizeMSDF(pts_tl[0..(er.point_count as usize)], cons_tl[0..(er.contour_count as usize)], 32, 32, 4.0, msdf_buf)
+    assert(msdf_info.err == textlayout.TL_OK && msdf_info.byte_len == 3072)
+    // WOFF1 byte-exact round-trip.
+    let wenc = font.EncodeWOFF1(ttf, woff_buf)
+    assert(wenc.err == font.KF_OK && wenc.len > 44)
+    let wdec = font.DecodeWOFF1(woff_buf[0..wenc.len], dec_buf)
+    assert(wdec.err == font.KF_OK && wdec.len == ttf.len)
+    var i: usize = 0
+    while i < ttf.len {
+        assert(dec_buf[i] == ttf[i])
+        i += 1
+    }
+    // Bad WOFF1 magic fails closed.
+    woff_buf[0] = 0u8
+    assert(font.DecodeWOFF1(woff_buf[0..wenc.len], dec_buf).err == font.KF_ERR_BAD_WOFF)
+    // SubsetTTF preserves requested glyphs + .notdef + kern pair, drops 'Z'.
+    var keep: [4]u32 = [65u32, 86u32, 84u32, 111u32]
+    let subr = font.SubsetTTF(ttf, keep, sub_buf)
+    assert(subr.err == font.KF_OK && subr.len < ttf.len)
+    let sub_pr = textlayout.ParseFont(sub_buf[0..subr.len])
+    assert(sub_pr.err == textlayout.TL_OK && sub_pr.face.num_glyphs == 5u16)
+    let sub_a = textlayout.LookupGlyph(&sub_pr.face, sub_buf[0..subr.len], 65u32)
+    let sub_v = textlayout.LookupGlyph(&sub_pr.face, sub_buf[0..subr.len], 86u32)
+    assert(sub_a > 0u16 && sub_v > 0u16)
+    assert(textlayout.LookupGlyph(&sub_pr.face, sub_buf[0..subr.len], 90u32) == 0u16)
+    assert(textlayout.LookupKernUnits(&sub_pr.face, sub_buf[0..subr.len], sub_a, sub_v) == -80i16)
+    // Composite glyph subsetting keeps recursive component gid 1!
+    let csz = build_composite_test_ttf()
+    var keep_comp: [1]u32 = [98u32]
+    let csub = font.SubsetTTF(comp_ttf[0..csz], keep_comp, comp_sub)
+    assert(csub.err == font.KF_OK)
+    let cpr = textlayout.ParseFont(comp_sub[0..csub.len])
+    assert(cpr.err == textlayout.TL_OK && cpr.face.num_glyphs == 3u16)
+    // TransformFace rejects invalid params and modifies geometry validly.
+    assert(font.TransformFace(&mut doc2, 0i16, 99.0, 1.0, 0i16, 0i16, 0i16) == font.KF_ERR_BAD_METRICS)
+    let orig_a = doc2.glyphs[font.FindGlyph(&doc2, 65u32) as usize].advance_width
+    assert(font.TransformFace(&mut doc2, 20i16, 8.0, 1.1, 10i16, 4i16, 2i16) == font.KF_OK)
+    let new_a = doc2.glyphs[font.FindGlyph(&doc2, 65u32) as usize].advance_width
+    assert(new_a > orig_a)
+    // DecompileFont round-trip on our generated TTF.
+    var dec_cps: [3]u32 = [65u32, 86u32, 90u32]
+    assert(font.DecompileFont(ttf, &mut doc3, dec_cps, pts_tl, cons_tl) == font.KF_OK)
+    assert(doc3.glyph_count == 4u16 && doc3.kern_count == 1u16)
+}
+
+func test_all_lint_rules_kf001_to_kf009() {
+    var dna = font.DefaultSansDNA()
+    font.DocInit(&mut doc3, "LintTest", "Regular", dna)
+    // KF001: missing .notdef
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_MISSING_NOTDEF))
+    // KF009: invalid DNA metric
+    doc3.dna.stem_weight = 0i16
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_METRIC))
+    doc3.dna = font.DefaultSansDNA()
+    // Add valid .notdef so KF001 stops firing.
+    var nd_pts: [4]font.FontPoint = [font.FontPoint.{ x: 50i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 50i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 0i16, on_curve: true }]
+    var c1: [1]font.FontContour = [font.FontContour.{ start: 0u16, count: 4u16 }]
+    font.SetGlyphOutline(&mut doc3, 0u32, 500u16, nd_pts, c1)
+    // KF002: CCW outer contour winding error
+    var ccw: [4]font.FontPoint = [font.FontPoint.{ x: 50i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 50i16, y: 500i16, on_curve: true }]
+    font.SetGlyphOutline(&mut doc3, 66u32, 500u16, ccw, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_WINDING))
+    // KF003: self-intersecting bowtie
+    var bow: [4]font.FontPoint = [font.FontPoint.{ x: 50i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 50i16, y: 500i16, on_curve: true }]
+    font.SetGlyphOutline(&mut doc3, 67u32, 500u16, bow, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_SELF_INTERSECT))
+    // KF004: missing on-curve extrema
+    var offc: [4]font.FontPoint = [font.FontPoint.{ x: 50i16, y: 0i16, on_curve: false }, font.FontPoint.{ x: 50i16, y: 500i16, on_curve: false }, font.FontPoint.{ x: 400i16, y: 500i16, on_curve: false }, font.FontPoint.{ x: 400i16, y: 0i16, on_curve: false }]
+    font.SetGlyphOutline(&mut doc3, 68u32, 500u16, offc, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_EXTREMA))
+    // KF005: baseline/overshoot violation
+    var high: [4]font.FontPoint = [font.FontPoint.{ x: 50i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 50i16, y: 1200i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 1200i16, on_curve: true }, font.FontPoint.{ x: 400i16, y: 0i16, on_curve: true }]
+    font.SetGlyphOutline(&mut doc3, 69u32, 500u16, high, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_BASELINE))
+    // KF006: zero advance on visible glyph
+    font.SetGlyphOutline(&mut doc3, 70u32, 0u16, nd_pts, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_ADVANCE))
+    // KF007: extreme bbox (> 3 * upm)
+    var huge: [4]font.FontPoint = [font.FontPoint.{ x: 0i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 0i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 4000i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 4000i16, y: 0i16, on_curve: true }]
+    font.SetGlyphOutline(&mut doc3, 71u32, 500u16, huge, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_BBOX))
+    // KF008: unkerned collision
+    var wide: [4]font.FontPoint = [font.FontPoint.{ x: 0i16, y: 0i16, on_curve: true }, font.FontPoint.{ x: 0i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 700i16, y: 500i16, on_curve: true }, font.FontPoint.{ x: 700i16, y: 0i16, on_curve: true }]
+    font.SetGlyphOutline(&mut doc3, 72u32, 400u16, wide, c1)
+    assert(has_diag(font.LintFace(&doc3, diags).count, font.KF_LINT_COLLISION))
+}
+
+func test_specimen_svg() {
+    let sn = font.RenderSpecimenSVG(&doc, 65u32, svg_buf)
+    assert(sn > 500 && sn < svg_buf.len)
+    let svg = svg_buf[0..sn].as_str()
+    assert(contains_str(svg, "<svg xmlns="))
+    assert(contains_str(svg, "#111318"))
+    assert(contains_str(svg, "#f7f6f2"))
+    assert(contains_str(svg, "<line "))
+    assert(contains_str(svg, "<circle "))
+    assert(contains_str(svg, "</svg>"))
+}
+
+func test_cli_and_mcp(bin: str) uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let dir = "/tmp/kuda-font-cli-test"
+    fs.mkdir_all(dir)
+    let kd_path = "/tmp/kuda-font-cli-test/face.kdfont"
+    let ttf_path = "/tmp/kuda-font-cli-test/face.ttf"
+    let woff_path = "/tmp/kuda-font-cli-test/face.woff"
+    let sub_path = "/tmp/kuda-font-cli-test/sub.ttf"
+    let dec_path = "/tmp/kuda-font-cli-test/dec.kdfont"
+    let svg_path = "/tmp/kuda-font-cli-test/proof.svg"
+    let kn = font.FormatKdfont(&doc, kd_buf)
+    assert(fs.write_file(kd_path, kd_buf[0..kn]).err == 0)
+    // build .ttf
+    let a1: [4]str = ["font", "build", kd_path, ttf_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a1, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    // build .woff
+    let a2: [4]str = ["font", "build", kd_path, woff_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a2, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    // inspect .ttf & .woff
+    let a3: [3]str = ["font", "inspect", ttf_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a3, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    assert(contains_str(cli_out[0..cli_out_len].as_str(), "format=ttf upm=1000 glyphs=97"))
+    let a4: [3]str = ["font", "inspect", woff_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a4, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    assert(contains_str(cli_out[0..cli_out_len].as_str(), "format=woff1 upm=1000 glyphs=97"))
+    // lint .kdfont
+    let a5: [3]str = ["font", "lint", kd_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a5, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    assert(contains_str(cli_out[0..cli_out_len].as_str(), "\"ok\":true"))
+    // specimen
+    let a6: [4]str = ["font", "specimen", kd_path, svg_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a6, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    assert(fs.exists(svg_path))
+    // subset
+    let a7: [5]str = ["font", "subset", ttf_path, sub_path, "AVTo"]
+    cli_out_len = 0
+    assert(proc.run(bin, a7, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    let a8: [3]str = ["font", "inspect", sub_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a8, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    assert(contains_str(cli_out[0..cli_out_len].as_str(), "glyphs=5"))
+    // decompile
+    let a9: [4]str = ["font", "decompile", ttf_path, dec_path]
+    cli_out_len = 0
+    assert(proc.run(bin, a9, b"", cli_out, &mut cli_out_len, 60000).val == 0)
+    assert(fs.exists(dec_path))
+    // MCP kuda_api topic=font + live kuda_font_lint
+    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"kuda_api\",\"arguments\":{\"topic\":\"font\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kuda_font_lint\",\"arguments\":{\"source\":\"kdfont 1\\nfamily M\\nstyle R\\n[dna]\\nunits_per_em 1000\\n\"}}}\n"
+    let am: [1]str = ["mcp"]
+    cli_out_len = 0
+    assert(proc.run(bin, am, mcp_req.bytes(), cli_out, &mut cli_out_len, 60000).val == 0)
+    let mres = cli_out[0..cli_out_len].as_str()
+    assert(contains_str(mres, "kuda_font_lint"))
+    assert(contains_str(mres, "\\\"ok\\\":true"))
+    fs.unlink(kd_path)
+    fs.unlink(ttf_path)
+    fs.unlink(woff_path)
+    fs.unlink(sub_path)
+    fs.unlink(dec_path)
+    fs.unlink(svg_path)
+    println("CLI + MCP font smoke tests ok")
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    test_procedural_and_kdfont()
+    test_ttf_woff_subset_and_textlayout_roundtrip()
+    test_all_lint_rules_kf001_to_kf009()
+    test_specimen_svg()
+    if os.argc() >= 2 {
+        test_cli_and_mcp(os.argv(1))
+    }
+    println("ALL FONT TESTS PASSED")
+}
