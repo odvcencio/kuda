@@ -558,6 +558,7 @@ func rewind(s: Saved, to: usize) {
     if to == s.start { references = s.refs }
     pc = to
     if sumEnd > to { sumEnd = 0 }
+    if fpEnd > to { fpEnd = 0 }
     scratchUsed = scratchUsed | s.mask
     release(s)
 }
@@ -632,6 +633,7 @@ func swapped(cc: usize) -> usize {
     return cc
 }
 func folded(t: usize, op: str, a: usize, b: usize) -> bool {
+    if floating(t) { return foldedFloat(t,op,a,b) }
     var n: usize = 0
     if op == "+" { n = a+b }
     else if op == "-" { n = a-b }
@@ -653,7 +655,7 @@ func combine(t: usize, op: str, at: usize, s: Saved, other: usize) -> usize {
     var r = pend
     var l = s.op
     pend.kind = Settled
-    if s.kept && l.kind == Number && r.kind == Number && !floating(t) {
+    if s.kept && l.kind == Number && r.kind == Number {
         if folded(t,op,l.disp,r.disp) { return t }
     }
     let cc = condition(op,signed(t))
@@ -673,6 +675,7 @@ func combine(t: usize, op: str, at: usize, s: Saved, other: usize) -> usize {
         } else { l = finish(s) }
     }
     if floating(t) {
+        if !arm64 && fpArithmetic(t,op,l,r,ready) { return t }
         fetch(1,r)
         if !ready { fetch(0,l) }
         return fpBinary(t,op)
@@ -803,4 +806,67 @@ func divideValue(t: usize, op: str, at: usize, r: Operand, other: usize) {
     }
     if op == "%" { raw(b"\x48\x89\xd0") }
     if signed(t) || !fits(other,t) { narrow(t) }
+}
+
+// Keep the bits of the last scalar arithmetic result in its XMM register
+// until another instruction or a branch target intervenes. When the next
+// instruction reads those bits directly, discard the unused copy to RAX.
+// Rewinds invalidate fpEnd.
+var fpStart: usize
+var fpEnd: usize
+var fpReg: usize
+
+func fpRead(t: usize, reg: usize, p: Operand, scratch: usize) {
+    if (p.kind == Memory || p.kind == Passed) && p.ty == t {
+        let m = reach(p,scratch)
+        prefix(t)
+        memory(0x0f10,reg,false,m)
+        return
+    }
+    var src = scratch
+    if direct(p) { src = p.base }
+    else if p.kind == Settled { src = 0 }
+    else { fetch(scratch,p) }
+    byte(102)
+    registers(0x0f6e,reg,src,t == F64)
+}
+
+func fpArithmetic(t: usize, op: str, l: Operand, r: Operand, ready: bool) -> bool {
+    var code: usize = 0
+    if op == "+" { code = 0x0f58 }
+    else if op == "-" { code = 0x0f5c }
+    else if op == "*" { code = 0x0f59 }
+    else if op == "/" { code = 0x0f5e }
+    else { return false }
+
+    // A saved left side is already in rax after rewinding an unused
+    // spill. Otherwise evaluate the right side first, as in combine.
+    let live = fpEnd == pc && labelPC != pc
+    var dst: usize = 0
+    if ready && live { dst = fpReg }
+    if r.kind == Settled && live { dst = 1-fpReg }
+    if live && (ready || r.kind == Settled) {
+        pc = fpStart
+        fpEnd = 0
+    }
+    let src = 1-dst
+    let mem = (r.kind == Memory || r.kind == Passed) && r.ty == t && (ready || direct(l))
+    if !mem && !(r.kind == Settled && live) { fpRead(t,src,r,1) }
+    if ready {
+        if !live { fpIn(t) }
+    } else { fpRead(t,dst,l,0) }
+    if mem {
+        let m = reach(r,1)
+        prefix(t)
+        memory(code,dst,false,m)
+    } else {
+        prefix(t)
+        registers(code,dst,src,false)
+    }
+    fpStart = pc
+    byte(102)
+    registers(0x0f7e,dst,0,t == F64)
+    fpEnd = pc
+    fpReg = dst
+    return true
 }

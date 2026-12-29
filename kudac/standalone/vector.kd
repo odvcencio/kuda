@@ -321,3 +321,107 @@ func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, 
     pos = body
     checkTally.loops = checkTally.loops+1
 }
+
+// Short dot products can keep the running sum in xmm0. Unroll only when
+// both streams are plain slices and all their offsets fit a displacement.
+// Leave the normal loop intact for diagnostics and for a short slice.
+struct DotStream {
+    id: usize, next: usize, start: usize, step: usize, largest: usize
+}
+
+// Match s[i], s[k*i] or s[i*k], optionally with a constant offset
+// (n + ... or n - ...). Bound all terms before doing address arithmetic.
+func dotStream(from: usize, index: usize, t: usize, first: usize, last: usize) -> DotStream {
+    let no: DotStream
+    if tokens[from].kind != 1 || mark(from+1) != "[" { return no }
+    let id = localID(mark(from))
+    if id == 0 { return no }
+    let ty = temporary[id].ty
+    if types[ty].kind != View || types[ty].elem != t { return no }
+    var at = from+2
+    var offset: usize = 0
+    var reverse = false
+    if tokens[at].kind == 2 && (mark(at+1) == "+" || mark(at+1) == "-") {
+        offset = numberAs(mark(at),U64)
+        if (literalType != 0 && literalType != U64) || offset > 0x07ffffff { return no }
+        reverse = mark(at+1) == "-"
+        at += 2
+    }
+    var step: usize = 1
+    var stride: usize = 0
+    if tokens[at].kind == 2 && mark(at+1) == "*" {
+        stride = at
+        at += 2
+    }
+    if tokens[at].kind != 1 || localID(mark(at)) != index { return no }
+    at += 1
+    if stride == 0 && mark(at) == "*" && tokens[at+1].kind == 2 {
+        stride = at+1
+        at += 2
+    }
+    if mark(at) != "]" { return no }
+    if stride != 0 {
+        step = numberAs(mark(stride),U64)
+        if (literalType != 0 && literalType != U64) || step == 0 || step > 0x7fff { return no }
+    }
+    var largest = offset+last*step
+    if reverse {
+        if offset < last*step { return no }
+        largest = offset-first*step
+        step = 0-step
+    }
+    let size = types[t].size
+    return DotStream.{ id: id, next: at+1, start: (offset+first*step)*size, step: step*size, largest: largest }
+}
+
+func dotAddress(s: DotStream, reg: usize) {
+    localPlace(s.id)
+    let m = addressed(0)
+    compareNumber(shifted(m,8),s.largest,8)
+    elementLoop(6)
+    loadWord(reg,m)
+}
+
+// Match one statement. The sum is a scalar local, so neither input
+// slice can alias it. No reassociation, fused operations or wider sums.
+func dotSteps(index: usize, first: usize, limit: usize) -> usize {
+    if arm64 || !vectors || !proofs || counting || tapeFrames || insideBranch || deferring != 0 { return 0 }
+    if limit > 4096 || first >= limit || limit-first < 3 || limit-first > 16 { return 0 }
+    let from = pos+1
+    var end = tokens[pos].mate
+    if mark(end-1) == ";" { end -= 1 }
+    if tokens[from].kind != 1 { return 0 }
+    let sum = localID(mark(from))
+    if sum == 0 || !floating(temporary[sum].ty) || temporary[sum].offset >= FixedTag { return 0 }
+    let t = temporary[sum].ty
+    var at = from+2
+    if mark(from+1) == "=" && mark(from+2) == mark(from) && mark(from+3) == "+" { at += 2 }
+    else if mark(from+1) != "+=" { return 0 }
+    let a = dotStream(at,index,t,first,limit-1)
+    if a.id == 0 || mark(a.next) != "*" { return 0 }
+    let b = dotStream(a.next+1,index,t,first,limit-1)
+    if b.id == 0 || b.next != end { return 0 }
+
+    vectorOut = 0
+    dotAddress(a,6)
+    dotAddress(b,7)
+    localPlace(sum)
+    let dest = pend
+    loadValue(t)
+    settle()
+    fpIn(t)
+    for i in 0..limit-first {
+        prefix(t)
+        memory(0x0f10,1,false,inMemory(6,a.start+i*a.step))
+        prefix(t)
+        memory(0x0f59,1,false,inMemory(7,b.start+i*b.step))
+        prefix(t)
+        raw(b"\x0f\x58\xc1")
+    }
+    fpOut(t)
+    store(dest,t)
+    let done = jump(0)
+    here(vectorOut)
+    checkTally.dots += 1
+    return done
+}
