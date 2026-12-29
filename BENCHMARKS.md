@@ -1,10 +1,26 @@
 # Kuda (`δ&`) End-to-End Benchmarks & Verification Scorecard
 
-All measurements below were collected on this Linux x86-64 host (`Intel Core Ultra 9 285`, AVX2 + FMA, `go1.26.11`, `ftlc 0.4.23 (x64-linux)`, `node v26.12.1`, `naga 29.0.3`, `CGO_ENABLED=0` where applicable) from the repository root.
+> **Toolchain note (`v0.16.0+`):** As of `v0.16.0`, the repository is 100% pure Kuda powered by the self-hosted native compiler in `kudac/standalone/`. Section 0 reports the live `v0.16` native compiler measurements from [`kudac/standalone/README.md`](kudac/standalone/README.md); Sections 1+ preserve historical baselines from the retired Stage-0 Go toolchain archived at tag `bootstrap-go-archive` (`v0.15.1`).
 
 ---
 
-## 1. Live End-to-End CLI Measurements (`e2e_test.go`)
+## 0. Current `v0.16` Native Self-Hosted Compiler Benchmarks (`linux/amd64`)
+
+Best of 15 runs (best of 9 for self-compile) on one `Intel Core Ultra 9 285` host (`kudac/standalone/README.md`, with other host work running concurrently; `gcc -O2` also used `-fno-tree-vectorize`):
+
+| Program | Locals on stack | Locals in registers | Now (`kudac/standalone`) | `gcc -O0` | `gcc -O2` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Prime sieve | 490 ms | 144 ms | **112 ms** | 488 ms | 96 ms |
+| Recursive Fibonacci | 226 ms | 112 ms | **30 ms** | 160 ms | 21 ms |
+| FNV hash over 1 MiB, 200 rounds | 307 ms | 145 ms | **145 ms** | 327 ms | 146 ms |
+| Matrix multiplication | 75 ms | 18 ms | **15 ms** | 44 ms | 14 ms |
+| Compiler compiling itself | 2,968 ms | 596 ms | **471 ms** | — | — |
+
+---
+
+## 1. Historical Stage-0 CLI Measurements (`bootstrap-go-archive` `v0.15.1`, `e2e_test.go`)
+
+All measurements in Sections 1+ were collected on this Linux x86-64 host (`Intel Core Ultra 9 285`, AVX2 + FMA, `go1.26.11`, `ftlc 0.4.23 (x64-linux)`, `node v26.12.1`, `naga 29.0.3`, `CGO_ENABLED=0` where applicable) prior to retiring the Stage-0 Go compiler.
 
 | Command / Example | Measured Artifact Size | Measured Latency | Key Verified Properties |
 | :--- | :--- | :--- | :--- |

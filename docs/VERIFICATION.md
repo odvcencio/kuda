@@ -1,5 +1,7 @@
 # Verification by Design in Kuda (`δ&`): The Lean 4 + TLA+ Ladder
 
+> **Toolchain note (`v0.16.0+`):** Active verification runs in pure Kuda via `kudac/verify.kd` and `kuda verify`. References below to Go packages (`ir/`, `frontend/`, `verify/*.go`) describe the archived Stage-0 design preserved at git tag `bootstrap-go-archive` (`v0.15.1`).
+
 > **Core Principle**: *"Formal verification should not be an afterthought bolted onto an unprovable language. In Kuda (`δ&`), everyday types, Plan 9 capability rows, and `verify` specs form one continuous ladder from millisecond static interval proofs up to TLA+ temporal liveness and Lean 4 mechanized theorems."*
 
 ---
