@@ -243,6 +243,13 @@ Use scene.Validate(layers[..]) to check every path. Compare two resolved values
 with scene.SameGeometry(&a, &b) and scene.Changes(&a, &b) before rebuilding a mesh,
 render data, physical properties or placement. See also std.selena.
 
+Edit.weights is a slice of scene.Weight.{ name: "face:smile", value: 0.5f32 }.
+ResolveWeight(layers[..], path, name) returns a channel with status, authored,
+value and origin. Zero is an explicit override. ResolveWeights(layers[..], path,
+names[..], out[..]) resolves all requested channels and ordinary fields together.
+Combine WeightChanges(&a, &b) per channel with Changes for the ordinary fields.
+A deformation can reuse the same rest mesh.
+
 <!-- topic: std.selena | Generate solids, measure mass properties and encode GPU commands. -->
 import std.selena
 Use TurnBezier and TurnPlan for a lathed profile, or LoftPlan for matching rings.

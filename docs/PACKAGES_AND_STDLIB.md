@@ -139,6 +139,46 @@ requires no rebuild. Both scene paths and references are local to this stack.
 This API implements a subset of OpenUSD composition ideas. It does not parse
 USD files, compose child namespaces or simulate rigid bodies.
 
+### Layer a pose over a shared mesh
+
+Each edit may supply a slice of `scene.Weight` records. A channel name is
+one or more ASCII identifiers separated by colons. A channel can take any
+finite `f32`, including negative weights and values above one. The consumer
+defines the range and how the mesh moves.
+
+```kuda
+pkg expression
+
+import std.scene
+
+func main() {
+    let pose = [scene.Weight.{ name: "face:smile", value: 0.8f32 },
+                scene.Weight.{ name: "face:blink", value: 0.7f32 }]
+    let open = [scene.Weight.{ name: "face:blink", value: 0.0f32 }]
+    let cast = [scene.Edit.{ path: "/Actor", weights: pose[..] },
+                scene.Edit.{ path: "/Shot/Actor", fields: scene.Reference, reference: "/Actor" }]
+    let take = [scene.Edit.{ path: "/Shot/Actor", weights: open[..] }]
+    let layers = [scene.Layer.{ name: "cast", edits: cast[..] },
+                  scene.Layer.{ name: "take", edits: take[..] }]
+    let names = ["face:smile", "face:blink"]
+    var channels: [2]scene.WeightResult
+    let actor = scene.ResolveWeights(layers[..], "/Shot/Actor", names[..], channels[..])
+    assert(actor.status == scene.Ok && channels[0].origin.layer == "cast")
+    assert(channels[1].authored && channels[1].value == 0.0f32)
+}
+```
+
+Use `ResolveWeight` for a single channel. `ResolveWeights` also resolves
+the ordinary fields, in one walk through references. Read the output only
+on success. An omitted channel has `authored == false`. A malformed name,
+nonfinite value or duplicate channel in one edit fails validation. Inspect
+`problemWeight` alongside the layer and path.
+
+Compare ordinary fields with `Changes`. Combine that result with
+`WeightChanges` for each active channel. A weight change invalidates
+deformation, rendering and any collision surface that follows the pose.
+`SameGeometry` still allows instances to share their rest mesh.
+
 ### Generate and measure a solid with std.selena
 
 Describe dimensions and positions in integer micrometres. Use `TurnPlan` for
