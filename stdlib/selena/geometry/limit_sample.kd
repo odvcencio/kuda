@@ -1,0 +1,208 @@
+pkg std.selena
+
+import std.math as trig
+
+// Cache the one-ring and the regular control stencil for one face of
+// one pose. The topology can be reused after an edit. Prepare again
+// before sampling new positions.
+struct LimitFace {
+    valid: bool,
+    regular: bool,
+    control: [16]Vec3,
+    ring: limitRing,
+}
+
+func (s: &LimitSurface) Prepare(index: usize, out: &mut LimitFace) -> bool {
+    out.valid = false
+    out.regular = false
+    guard s.valid && index < s.quads.len / 4 else {
+        return false
+    }
+    for i in 0..4 {
+        if !s.limitGather(4 * index + i, &mut out.ring.fans[i]) {
+            return false
+        }
+    }
+    var controls: [16]Vec3
+    out.regular = limitControls(&out.ring, controls[..])
+    if out.regular {
+        out.control = controls
+    }
+    out.valid = true
+    return true
+}
+
+func limitShift(f: &mut limitFan, anchor: Vec3) {
+    f.center = vecAdd(f.center, anchor, -1.0)
+    for i in 0..f.count {
+        f.neighbor[i] = vecAdd(f.neighbor[i], anchor, -1.0)
+        if i != f.gap {
+            f.diagonal[i] = vecAdd(f.diagonal[i], anchor, -1.0)
+        }
+    }
+}
+
+func limitRadius(f: &limitFan) -> f64 {
+    var size: f64
+    for i in 0..f.count {
+        size = math.max(size, pinSize(f.neighbor[i]))
+        if i != f.gap {
+            size = math.max(size, pinSize(f.diagonal[i]))
+        }
+    }
+    return size
+}
+
+// For a single infinite crease ending at this vertex, the edge rule
+// differs on one spoke. Refine only that fan until its convex hull
+// bounds the remaining error relative to the original one-ring.
+func limitDart(src: &limitFan, anchor: Vec3) -> PatchSample {
+    var f = *src
+    var g: limitFan
+    var position = anchor
+    let bound = limitRadius(src) * 4.0e-15
+    for step in 0..160 {
+        if limitRadius(&f) <= bound && vecFinite(position) {
+            return PatchSample.{ valid: true, position: position }
+        }
+        limitVertexFan(&f, &mut g)
+        position = vecAdd(position, g.center, 1.0)
+        let offset = g.center
+        limitShift(&mut g, offset)
+        f = g
+    }
+    return PatchSample.{  }
+}
+
+// Use the first angular harmonic of the smooth subdivision masks to
+// find the characteristic tangent plane. The diagonal ring is rotated
+// half a sector relative to the edge ring.
+func limitPoleNormal(f: &limitFan) -> Vec3 {
+    let angle = 3.141592653589793 / (f.count as f64)
+    let c = trig.CosF64(angle)
+    let k = 0.25 * (math.sqrt(4.0 + c * c) - c)
+    var a: Vec3
+    var b: Vec3
+    for i in 0..f.count {
+        let t = 2.0 * angle * (i as f64)
+        let e = trig.SinCosF64(t)
+        let d = trig.SinCosF64(t + angle)
+        a = vecAdd(vecAdd(a, f.neighbor[i], e.cos), f.diagonal[i], k * d.cos)
+        b = vecAdd(vecAdd(b, f.neighbor[i], e.sin), f.diagonal[i], k * d.sin)
+    }
+    return patchDirection(a, b)
+}
+
+// A stationary extraordinary point has a well-defined limit, but the
+// derivatives in the unit-square parameterization can vanish or diverge.
+// Keep regular false. A smooth fan can still furnish a geometric normal.
+func limitPole(f: &limitFan, anchor: Vec3) -> PatchSample {
+    var hard: usize
+    for i in 0..f.count {
+        if f.sharpness[i] == LimitSharp {
+            hard += 1
+        } else if f.sharpness[i] != 0.0 {
+            return PatchSample.{  }
+        }
+    }
+    if hard == 1 {
+        return limitDart(f, anchor)
+    }
+    let p = vecAdd(anchor, limitKnot(f, true), 1.0)
+    if !vecFinite(p) {
+        return PatchSample.{  }
+    }
+    var normal: Vec3
+    if hard == 0 {
+        normal = limitPoleNormal(f)
+    }
+    return PatchSample.{ valid: true, position: p, normal: normal }
+}
+
+func limitScale(p: &mut PatchSample, origin: Vec3, scale: f64) -> bool {
+    if !p.valid {
+        return false
+    }
+    p.position = vecAdd(origin, p.position, 1.0)
+    p.du = vecAdd(Vec3.{  }, p.du, scale)
+    p.dv = vecAdd(Vec3.{  }, p.dv, scale)
+    let second = scale * scale
+    p.duu = vecAdd(Vec3.{  }, p.duu, second)
+    p.duv = vecAdd(Vec3.{  }, p.duv, second)
+    p.dvv = vecAdd(Vec3.{  }, p.dvv, second)
+    return vecFinite(p.position) && vecFinite(p.du) && vecFinite(p.dv) && vecFinite(p.duu) && vecFinite(p.duv) && vecFinite(p.dvv)
+}
+
+func limitQuadrant(x: f64, y: f64) -> usize {
+    if y >= 0.5 {
+        if x >= 0.5 {
+            return 2
+        }
+        return 3
+    }
+    if x >= 0.5 {
+        return 1
+    }
+    return 0
+}
+
+// Descend only the child containing the requested coordinates. Each
+// bisection doubles the derivative scale in both local parameters.
+func (f: &LimitFace) Sample(u: f64, v: f64) -> PatchSample {
+    guard f.valid && u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 else {
+        return PatchSample.{  }
+    }
+    if f.regular {
+        return SamplePatch(f.control[..], u, v)
+    }
+    var here = f.ring
+    var child: limitRing
+    var control: [16]Vec3
+    var origin: Vec3
+    var x = u
+    var y = v
+    var scale = 1.0
+    for depth in 0..52 {
+        let i = limitQuadrant(x, y)
+        let anchor = here.fans[i].center
+        origin = vecAdd(origin, anchor, 1.0)
+        for k in 0..4 {
+            limitShift(&mut here.fans[k], anchor)
+        }
+        if (x == 0.0 || x == 1.0) && (y == 0.0 || y == 1.0) && limitKind(&here.fans[i]) == limitMode.Irregular {
+            let pole = limitPole(&here.fans[i], origin)
+            if pole.valid {
+                return pole
+            }
+        }
+        limitChild(&here, i, &mut child)
+        x = if x < 0.5 {
+            x * 2.0
+        } else {
+            x * 2.0 - 1.0
+        }
+        y = if y < 0.5 {
+            y * 2.0
+        } else {
+            y * 2.0 - 1.0
+        }
+        scale *= 2.0
+        if limitControls(&child, control[..]) {
+            var sample = SamplePatch(control[..], x, y)
+            if !limitScale(&mut sample, origin, scale) {
+                return PatchSample.{  }
+            }
+            return sample
+        }
+        here = child
+    }
+    return PatchSample.{  }
+}
+
+func (s: &LimitSurface) Evaluate(index: usize, u: f64, v: f64) -> PatchSample {
+    var face: LimitFace
+    if !s.Prepare(index, &mut face) {
+        return PatchSample.{  }
+    }
+    return face.Sample(u, v)
+}

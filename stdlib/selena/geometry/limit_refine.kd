@@ -1,0 +1,250 @@
+pkg std.selena
+
+struct limitRing {
+    fans: [4]limitFan,
+}
+
+func limitDecay(w: f64) -> f64 {
+    if w == LimitSharp {
+        return w
+    }
+    return math.max(0.0, w - 1.0)
+}
+
+func limitCenter(f: &limitFan, j: usize) -> Vec3 {
+    let a = cageMidpoint(f.center, f.diagonal[j])
+    let b = cageMidpoint(f.neighbor[j], f.neighbor[(j + 1) % f.count])
+    return cageMidpoint(a, b)
+}
+
+func limitMid(f: &limitFan, j: usize) -> Vec3 {
+    let w = f.sharpness[j]
+    let center = cageMidpoint(f.center, f.neighbor[j])
+    if w >= 1.0 {
+        return center
+    }
+    let left = limitCenter(f, (j + f.count - 1) % f.count)
+    let right = limitCenter(f, j)
+    let smooth = cageMidpoint(center, cageMidpoint(left, right))
+    return vecAdd(smooth, vecAdd(center, smooth, -1.0), w)
+}
+
+// Interpolate the smooth, two-edge crease and fixed corner masks. The
+// two strongest edges choose the crease. The second and third weights
+// control how much of the crease and corner masks enter this step.
+func limitKnot(f: &limitFan, endpoint: bool) -> Vec3 {
+    if f.count == 2 {
+        return f.center
+    }
+    var i: usize
+    var j: usize
+    var first: f64
+    var second: f64
+    var third: f64
+    for k in 0..f.count {
+        let w = math.min(f.sharpness[k], 1.0)
+        if w > first {
+            third = second
+            second = first
+            first = w
+            j = i
+            i = k
+        } else if w > second {
+            third = second
+            second = w
+            j = k
+        } else {
+            third = math.max(third, w)
+        }
+    }
+    if third >= 1.0 {
+        return f.center
+    }
+    var p = f.center
+    if second < 1.0 {
+        let n = f.count as f64
+        let amount = if endpoint {
+            (1.0 - second) / (n * (n + 5.0))
+        } else {
+            (1.0 - second) / (4.0 * n * n)
+        }
+        let near = if endpoint {
+            4.0
+        } else {
+            6.0
+        }
+        for k in 0..f.count {
+            p = vecAdd(p, vecAdd(f.neighbor[k], f.center, -1.0), near * amount)
+            p = vecAdd(p, vecAdd(f.diagonal[k], f.center, -1.0), amount)
+        }
+    }
+    if second > third {
+        let amount = if endpoint {
+            (second - third) / 6.0
+        } else {
+            (second - third) / 8.0
+        }
+        p = vecAdd(p, vecAdd(f.neighbor[i], f.center, -1.0), amount)
+        p = vecAdd(p, vecAdd(f.neighbor[j], f.center, -1.0), amount)
+    }
+    return p
+}
+
+// Following a vertex keeps its valence. Neighboring face points become
+// its new diagonal controls and split edges become its new spokes.
+func limitVertexFan(src: &limitFan, out: &mut limitFan) {
+    out.center = limitKnot(src, false)
+    out.count = src.count
+    out.gap = src.gap
+    for i in 0..src.count {
+        out.neighbor[i] = limitMid(src, i)
+        out.sharpness[i] = limitDecay(src.sharpness[i])
+        if i != src.gap {
+            out.diagonal[i] = limitCenter(src, i)
+        }
+    }
+}
+
+// The new vertex on AB sees the current face center, A, the opposing
+// face center and B in order. Omit the opposing center at a boundary.
+// Rotate when the requested child is at B instead of A.
+func limitEdgeFan(a: &limitFan, b: &limitFan, pa: Vec3, pb: Vec3, center: Vec3, reverse: bool, out: &mut limitFan) {
+    let boundary = a.gap == a.count - 1
+    let n: usize = if boundary {
+        3
+    } else {
+        4
+    }
+    let first: usize = if reverse {
+        1
+    } else {
+        0
+    }
+    let left = (first + 1) % n
+    let right = (first + n - 1) % n
+    let w = limitDecay(a.sharpness[0])
+    out.center = limitMid(a, 0)
+    out.count = n
+    out.sharpness[first] = 0.0
+    out.sharpness[left] = w
+    out.sharpness[right] = w
+    out.neighbor[first] = center
+    out.neighbor[left] = pa
+    out.neighbor[right] = pb
+    out.diagonal[first] = limitMid(a, 1)
+    out.diagonal[right] = limitMid(b, 0)
+    if boundary {
+        out.gap = left
+    } else {
+        let far = (first + 2) % n
+        out.gap = n
+        out.neighbor[far] = limitCenter(a, a.count - 1)
+        out.sharpness[far] = 0.0
+        out.diagonal[left] = limitMid(a, a.count - 1)
+        out.diagonal[far] = limitMid(b, 2)
+    }
+}
+
+// Keep the four local corners in the same UV orientation as the parent.
+// Only their one-rings survive, independent of the number of mesh faces.
+func limitChild(src: &limitRing, i: usize, out: &mut limitRing) {
+    let next = (i + 1) % 4
+    let prev = (i + 3) % 4
+    let opposite = (i + 2) % 4
+    let center = limitCenter(&src.fans[i], 0)
+    limitVertexFan(&src.fans[i], &mut out.fans[i])
+    let pi = out.fans[i].center
+    let pn = limitKnot(&src.fans[next], false)
+    let pp = limitKnot(&src.fans[prev], false)
+    limitEdgeFan(&src.fans[i], &src.fans[next], pi, pn, center, false, &mut out.fans[next])
+    limitEdgeFan(&src.fans[prev], &src.fans[i], pp, pi, center, true, &mut out.fans[prev])
+    out.fans[opposite].center = center
+    out.fans[opposite].count = 4
+    out.fans[opposite].gap = 4
+    let corners = [pi, pn, limitKnot(&src.fans[opposite], false), pp]
+    for j in 0..4 {
+        out.fans[opposite].sharpness[j] = 0.0
+        out.fans[opposite].neighbor[j] = limitMid(&src.fans[(prev + j) % 4], 0)
+        out.fans[opposite].diagonal[j] = corners[j]
+    }
+}
+
+// Interior stencils need a smooth four-valent fan. At a sharp edge the
+// two sectors on this side of a straight crease supply the same cubic
+// boundary as GridPatch. A pinned corner needs only the current face.
+enum limitMode {
+    Irregular,
+    Interior,
+    Outgoing,
+    Incoming,
+    Pinned,
+}
+
+func limitKind(f: &limitFan) -> limitMode {
+    var hard: usize
+    var fractional = false
+    for i in 0..f.count {
+        if f.sharpness[i] == LimitSharp {
+            hard += 1
+        } else if f.sharpness[i] != 0.0 {
+            fractional = true
+        }
+    }
+    if hard == 0 && !fractional && f.count == 4 {
+        return limitMode.Interior
+    }
+    if (f.count == 2 || hard >= 3) && f.sharpness[0] == LimitSharp && f.sharpness[1] == LimitSharp {
+        return limitMode.Pinned
+    }
+    if hard == 2 && !fractional {
+        if f.sharpness[0] == LimitSharp && f.sharpness[2] == LimitSharp {
+            return limitMode.Outgoing
+        }
+        if f.sharpness[1] == LimitSharp && f.sharpness[f.count - 1] == LimitSharp {
+            return limitMode.Incoming
+        }
+    }
+    return limitMode.Irregular
+}
+
+func limitGhost(a: Vec3, b: Vec3) -> Vec3 {
+    return vecAdd(a, vecAdd(a, b, -1.0), 1.0)
+}
+
+func limitOuter(f: &limitFan, id: usize, x: usize, y: usize, corner: usize, mut p: []mut Vec3) -> bool {
+    let kind = limitKind(f)
+    p[id] = f.center
+    if kind == limitMode.Interior {
+        p[x] = f.neighbor[2]
+        p[y] = f.neighbor[3]
+        p[corner] = f.diagonal[2]
+    } else if kind == limitMode.Outgoing {
+        p[x] = f.neighbor[2]
+        p[y] = limitGhost(f.center, f.neighbor[1])
+        p[corner] = limitGhost(p[x], f.diagonal[1])
+    } else if kind == limitMode.Incoming {
+        p[x] = limitGhost(f.center, f.neighbor[0])
+        p[y] = f.neighbor[f.count - 1]
+        p[corner] = limitGhost(p[y], f.diagonal[f.count - 1])
+    } else if kind == limitMode.Pinned {
+        p[x] = limitGhost(f.center, f.neighbor[0])
+        p[y] = limitGhost(f.center, f.neighbor[1])
+        p[corner] = limitGhost(p[x], limitGhost(f.neighbor[1], f.diagonal[0]))
+    } else {
+        return false
+    }
+    return true
+}
+
+func limitControls(r: &limitRing, mut dst: []mut Vec3) -> bool {
+    let ids = [5usize, 6, 10, 9]
+    for i in 0..4 {
+        let p = ids[i]
+        let x = 2 * p - ids[(i + 1) % 4]
+        let y = 2 * p - ids[(i + 3) % 4]
+        if !limitOuter(&r.fans[i], p, x, y, x + y - p, dst) {
+            return false
+        }
+    }
+    return true
+}

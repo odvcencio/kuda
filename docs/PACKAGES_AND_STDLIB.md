@@ -243,10 +243,13 @@ and 10⁻⁹ for mass in kg. Multiply the inertia terms by density and 10⁻¹�
 for kg·m². These properties describe the tessellation at the chosen tolerance.
 
 For other shapes, start with a [regular subdivision patch](SELENA_PATCHES.md)
-or [adaptive displacement](SELENA_MICROPOLYGONS.md). Build a
-[triangle hierarchy](SELENA_BVH.md) to query or upload the result. You can
+or a [quad surface with creases](SELENA_LIMITS.md), then add
+[adaptive displacement](SELENA_MICROPOLYGONS.md). Build a
+[triangle hierarchy](SELENA_BVH.md) and [trace rays](SELENA_RAYS.md)
+against it from a compute shader. You can
 also use the same [procedural field](SELENA_FRACTALS.md),
-[strand scattering](SELENA_FIBERS.md) and [volume](SELENA_VOLUME.md)
+[anisotropic GGX](SELENA_GGX.md), [strand scattering](SELENA_FIBERS.md)
+and [volume](SELENA_VOLUME.md)
 controls from Kuda and a Selena shader. The examples give the units,
 buffer layouts and numerical comparisons.
 
