@@ -388,9 +388,11 @@ pointer in `kd_q4_decode_plan`.
   first array (no wait for `CUTOFF == 0`) and all copies before
   starting the second. The preview contains the packed fills without
   the count. The host may read it after acquiring the first pipeline
-  publication and only until acknowledging the last window. Keep the
-  same preview storage out of use by other streams until the last
-  acknowledgement.
+  publication and only until acknowledging the last window. Give each
+  queued layer its own preview. A timeout lets even the same stream
+  advance before the host worker has stopped. Reuse a preview only
+  after the final acknowledgement or, on failure, after both the
+  stream and the worker have finished.
 - `kd_q4_page_copy` follows each plan, window or pipeline step on the same stream, before
   the expert projections. Pass the device fill list, mapped stage, gate/up
   and down banks, capacity, gate/up byte count and down byte count.
