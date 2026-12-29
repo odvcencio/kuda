@@ -2226,12 +2226,12 @@ func sema_signature(src: []u8, di: u32) {
     var count: u32 = 0
     var mask: u64 = 0
     let node = ast_cst_node[di]
-    let recv = fl_codec_alias(src, lw_last[fl_child(node, g_sym_param)])
-    sema_mut_receiver[di] = fl_sym(recv) == fl_ref && fl_text(src, lw_next[lw_first[recv]]) == "mut"
+    let recv = fl_layout_type(src, di, lw_last[fl_child(node, g_sym_param)])
+    sema_mut_receiver[di] = recv != 0 && fl_sym(recv) == fl_ref && fl_text(src, lw_next[lw_first[recv]]) == "mut"
     var param = fl_child(fl_child(node, g_sym_param_list), g_sym_param)
     while param != 0 {
-        let ty = fl_codec_alias(src, lw_last[param])
-        if count < 64 && ((fl_sym(ty) == fl_slice_type && fl_text(src, lw_next[lw_next[lw_first[ty]]]) == "mut") || (fl_sym(ty) == fl_ref && fl_text(src, lw_next[lw_first[ty]]) == "mut")) {
+        let ty = fl_layout_type(src, di, lw_last[param])
+        if count < 64 && ty != 0 && ((fl_sym(ty) == fl_slice_type && fl_text(src, lw_next[lw_next[lw_first[ty]]]) == "mut") || (fl_sym(ty) == fl_ref && fl_text(src, lw_next[lw_first[ty]]) == "mut")) {
             mask |= (1u64 << (count as u64))
         }
         count += 1
@@ -3002,8 +3002,8 @@ func sema_cst_slice_norm(src: []u8, nd: u32, off: u32, codec: bool) -> SemaNode 
                 break
             }
             let method = fl_text(src, lw_last[lw_first[cur.nd]])
-            if method == "slice" || method == "trim" {
-                // These views can change the starting offset.
+            if method == "slice" {
+                // slice() can change the starting offset and upper bound.
                 ok = false
                 bad = true
             }
@@ -3387,7 +3387,7 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
     }
     if sym == sema_slice_sym {
         let base = sema_cst_child(cur.nd, cur.off, 0)
-        return sema_cst_expr_origin(src, base.nd, base.off, true, true, depth + 1, sp_base)
+        return sema_cst_expr_origin(src, base.nd, base.off, allow_array_decay, true, depth + 1, sp_base)
     }
     if sym == g_ssym_struct_literal {
         if sp_base + 1 > sema_flat_nd.len {
@@ -3590,7 +3590,7 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
         let base = sema_cst_child(cur.nd, cur.off, 0)
         // A field can borrow through an indexed record even when the
         // element's declaration lives in another package.
-        let indexed = sema_has_codecs && fl_sym(sema_cst_unwrap(base.nd, base.off).nd) == sema_index_sym
+        let indexed = allow_call_arena && sema_has_codecs && fl_sym(sema_cst_unwrap(base.nd, base.off).nd) == sema_index_sym
         return sema_cst_expr_origin(src, base.nd, base.off, false, indexed, depth + 1, sp_base)
     }
     if sym == g_sym_identifier {
@@ -8475,7 +8475,11 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         if fl_sym(holder) == fl_array_type || fl_sym(holder) == fl_slice_type {
             out.shape = lw_last[holder]
             if sema_has_codecs {
-                fl_receiver[n] = out.shape
+                if fl_sym(first) == g_ssym_field_expr && fl_receiver[first] == 0 {
+                    fl_receiver[n] = 0
+                } else {
+                    fl_receiver[n] = out.shape
+                }
             }
         }
         out.named = ty_strip(ty_plain(base.named), "[]")
@@ -8520,8 +8524,13 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         let decl = fl_lookup_type(src, base.shape)
         let ty = fl_field(src, decl, lw_last[n])
         if sema_has_codecs {
-            // Keep the projected type for escape and slice alias checks.
+            // Keep the projected type for escape and slice alias checks,
+            // omitting uninstantiated type parameters so they cannot shadow
+            // package aliases.
             fl_receiver[n] = ty
+            if decl != AST_SYM_NONE && ty != 0 && fl_field_uses_param(src, decl, ty) {
+                fl_receiver[n] = 0
+            }
             if base.result != 0 {
                 fl_receiver[n] = base.result
             } else if ty == 0 {
@@ -10216,17 +10225,48 @@ func fl_codec_enum(src: []u8, di: u32) -> bool {
     return true
 }
 
+// True when ty names a type parameter declared by owner.
+func fl_is_type_param(src: []u8, owner: u32, ty: u32) -> bool {
+    if owner == AST_SYM_NONE || ty == 0 {
+        return false
+    }
+    if fl_sym(ty) != g_ssym_type_identifier || lw_start[ty] < ast_start[owner] || lw_start[ty] >= ast_end[owner] {
+        return false
+    }
+    var param = fl_child(fl_child(ast_cst_node[owner], g_ssym_type_params), g_ssym_type_param)
+    while param != 0 {
+        if fl_sym(param) == g_ssym_type_param && fl_text(src, fl_child(param, g_sym_identifier)) == fl_text(src, ty) {
+            return true
+        }
+        param = lw_next[param]
+    }
+    return false
+}
+
+// True when ty is or wraps a type parameter declared by owner.
+func fl_field_uses_param(src: []u8, owner: u32, ty: u32) -> bool {
+    var cur = ty
+    var depth: usize = 0
+    while cur != 0 && depth < 16 {
+        if fl_is_type_param(src, owner, cur) {
+            return true
+        }
+        let s = fl_sym(cur)
+        if s == fl_array_type || s == fl_slice_type || s == fl_ref || s == fl_opt {
+            cur = lw_last[cur]
+            depth += 1
+            continue
+        }
+        break
+    }
+    return false
+}
+
 // A record's type parameters shadow package aliases only inside that
 // declaration. Names reached through an alias use the alias's scope.
 func fl_layout_type(src: []u8, owner: u32, ty: u32) -> u32 {
-    if sema_type_arity[owner] != 0 && fl_sym(ty) == g_ssym_type_identifier && lw_start[ty] >= ast_start[owner] && lw_start[ty] < ast_end[owner] {
-        var param = fl_child(fl_child(ast_cst_node[owner], g_ssym_type_params), g_ssym_type_param)
-        while param != 0 {
-            if fl_sym(param) == g_ssym_type_param && fl_text(src, fl_child(param, g_sym_identifier)) == fl_text(src, ty) {
-                return 0
-            }
-            param = lw_next[param]
-        }
+    if fl_is_type_param(src, owner, ty) {
+        return 0
     }
     return fl_codec_alias(src, ty)
 }
