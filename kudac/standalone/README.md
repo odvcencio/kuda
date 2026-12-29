@@ -453,11 +453,14 @@ verify "intersection"(a: usize, outsideA: usize, b: usize, outsideB: usize) {
 ```
 
 The verifier reads the function's return expression. Give it one to
-eight unsigned parameters with matching widths and a single Boolean
-return. It has a separate parameter scope. Calls inside that expression,
-captured variables, attributes and additional statements are unsupported.
+eight Boolean or unsigned parameters with matching types and a single
+Boolean return. A predicate can call other predicates in the same file.
+Arguments are evaluated in the caller. Each function sees only its own
+parameters. Recursion, more than eight active calls, captured variables,
+attributes and additional statements leave the proof open.
 
-For a formula built from unsigned comparisons, `!`, `&&` and `||`, the
+For a formula built from unsigned comparisons, Boolean equality or
+inequality, `!`, `&&` and `||`, the
 verifier checks whether any branch can make the formula false. It
 propagates lower bounds along comparisons. A strict comparison raises
 the bound by one. A positive cycle or a bound above a term's maximum
@@ -488,12 +491,13 @@ verify "ordered"(a: u8, b: u8) {
 
 Run `kuda verify --json log.kd`. Each entry in `verify_blocks` has a
 status, a count of proved invariants, a reason and a source location.
-When a comparison fails or remains open, the verifier tries each
-combination of zero and the maximum of each unsigned parameter. It also
-tries the first 16 distinct constant values and their neighbors, varying
-one parameter while keeping the others zero. It accepts up to six
-parameters for replay and runs at most 256 trials per module. If a trial
-fails, `inputs` lists the values in declaration order.
+When a comparison fails or remains open, the verifier can replay up to
+eight parameters in at most 256 trials per module. It tries combinations
+of zero and the maximum of each parameter, then up to 16 constants and
+their neighbors with the other parameters set to zero. For seven or eight
+parameters it tries a candidate from the order solver first if available.
+If a trial fails, `inputs` lists the values in declaration order. Boolean
+inputs use 0 for false and 1 for true.
 The MCP tool `kuda_verify` returns the same `verify_blocks` entries.
 These trials can find a counterexample, but cannot prove an invariant.
 

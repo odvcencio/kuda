@@ -714,6 +714,12 @@ Kuda-written compiler that rebuilds itself and compiles DeltaDB. It uses
 the Kuda scheduler in `emit/native/linux.kd`. Use this standalone compiler
 for the native Linux server. The release CLI has different target support.
 
+Use `kuda verify --json storage/raft_safety.kd` from the DeltaDB source
+tree to check the voting and recovery rules. The verifier can follow
+calls between single-return predicates on Boolean and unsigned inputs.
+See [Prove a rule used by the program](../kudac/standalone/README.md#prove-a-rule-used-by-the-program)
+for an example and the limits on proof search and counterexample replay.
+
 It also builds programs, and itself, for macOS on Apple Silicon with
 `--platform=darwin/arm64`. Programs with `par`, channels or network calls stop
 at build time there. See
