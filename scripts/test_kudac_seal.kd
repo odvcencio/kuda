@@ -2,6 +2,8 @@
 
 // Sealed builds (build --seal). Supply the standalone compiler. Each program
 // is compiled with an empty PATH and runs outside a shell unless noted.
+import std.crypto
+
 var pool: [1048576]u8
 
 var used: usize
@@ -229,7 +231,7 @@ func basics() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func options() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if !refused("none", "--seal", "--seal-deny=wirte", "--seal-deny: unknown system call name 'wirte'\n") || !refused("none", "--seal", "--seal-deny=write,", "--seal-deny: unknown system call name ''\n") || !refused("none", "--seal-deny=write", "", "--seal-deny, --seal-ro and --seal-rw need --seal\n") || !refused("none", "--seal=landlock", "", "unknown option --seal=landlock (expected --seal, --seal=seccomp, --seal-ro=path, --seal-rw=path or --seal-deny=name,...)\n") {
+    if !refused("none", "--seal", "--seal-deny=wirte", "--seal-deny: unknown system call name 'wirte'\n") || !refused("none", "--seal", "--seal-deny=write,", "--seal-deny: unknown system call name ''\n") || !refused("none", "--seal-deny=write", "", "--seal-deny, --seal-ro and --seal-rw need --seal\n") || !refused("none", "--seal=landlock", "", "unknown option --seal=landlock (expected --seal, --seal=seccomp, --seal=strict, --seal-ro=path, --seal-rw=path or --seal-deny=name,...)\n") {
         return false
     }
     if !refused("none", "--seal", "--seal-ro=/tmp/../etc/passwd", "--seal: invalid filesystem path '/tmp/../etc/passwd' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-rw=/proc/self", "--seal: invalid filesystem path '/proc/self' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-ro=relative/path", "--seal: invalid filesystem path 'relative/path' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-ro=/", "--seal: invalid filesystem path '/' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-ro=/tmp/foo/", "--seal: invalid filesystem path '/tmp/foo/' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal=seccomp", "--seal-ro=/tmp", "--seal-ro and --seal-rw cannot be combined with --seal=seccomp\n") {
@@ -256,6 +258,169 @@ func containsBytes(hay: []u8, needle: []u8) -> bool {
         }
     }
     return false
+}
+
+func leU16(data: []u8, at: usize) -> usize {
+    return (data[at] as usize) | ((data[at + 1] as usize) << 8)
+}
+
+func leU32(data: []u8, at: usize) -> usize {
+    return leU16(data, at) | (leU16(data, at + 2) << 16)
+}
+
+func leU64(data: []u8, at: usize) -> usize {
+    return leU32(data, at) | (leU32(data, at + 4) << 32)
+}
+
+func hexDigit(v: u8) -> u8 {
+    if v < 10u8 {
+        return 48u8 + v
+    }
+    return 87u8 + v
+}
+
+func verifyElfSeal(file: str, wantMachine: usize, wantPlatform: str, wantStrict: bool) -> bool uses /fs:ro, /io/stderr:wo {
+    let fd = fs.open_ro(file)
+    if fd.err != 0 {
+        eprintln("FAIL cannot open {} (err {})", file, fd.err)
+        return false
+    }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(fd.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    fs.close(fd.val)
+    if n < 232 || n == image.len {
+        eprintln("FAIL unexpected ELF size {} for {}", n, file)
+        return false
+    }
+    if image[0..7].as_str() != "\x7fELF\x02\x01\x01" {
+        eprintln("FAIL bad ELF magic in {}", file)
+        return false
+    }
+    let machine = leU16(image[0..n], 18)
+    if machine != wantMachine {
+        eprintln("FAIL {} e_machine {} expected {}", file, machine, wantMachine)
+        return false
+    }
+    let shoff = leU64(image[0..n], 40)
+    let shentsize = leU16(image[0..n], 58)
+    let shnum = leU16(image[0..n], 60)
+    let shstrndx = leU16(image[0..n], 62)
+    if shoff == 0 || shentsize < 64 || shnum <= shstrndx || shoff + shnum * shentsize > n {
+        eprintln("FAIL invalid section table in {}", file)
+        return false
+    }
+    let strHdr = shoff + shstrndx * shentsize
+    let strOff = leU64(image[0..n], strHdr + 24)
+    let strSize = leU64(image[0..n], strHdr + 32)
+    if strOff + strSize > n {
+        eprintln("FAIL invalid .shstrtab in {}", file)
+        return false
+    }
+    var sealOff: usize = 0
+    var sealSize: usize = 0
+    for i in 0..shnum {
+        let hdr = shoff + i * shentsize
+        let nameOff = leU32(image[0..n], hdr)
+        if nameOff >= strSize {
+            continue
+        }
+        var end = strOff + nameOff
+        while end < strOff + strSize && image[end] != 0u8 {
+            end += 1
+        }
+        if image[strOff + nameOff..end].as_str() == ".kuda.seal" {
+            sealOff = leU64(image[0..n], hdr + 24)
+            sealSize = leU64(image[0..n], hdr + 32)
+            break
+        }
+    }
+    let hashPrefix = ",\n  \"seal_sha256\": \""
+    let hashSuffix = "\"\n}\n"
+    let suffixLen = hashPrefix.len + 64 + hashSuffix.len
+    if sealOff == 0 || sealSize < suffixLen || sealOff + sealSize > n {
+        eprintln("FAIL missing or malformed .kuda.seal in {}", file)
+        return false
+    }
+    let sealText = image[sealOff..sealOff + sealSize].as_str()
+    if !str.contains(sealText, wantPlatform) {
+        eprintln("FAIL .kuda.seal platform mismatch in {}:\n{}", file, sealText)
+        return false
+    }
+    if wantStrict && (!str.contains(sealText, "\"mode\": \"strict\"") || !str.contains(sealText, "\"capabilities\": {") || !str.contains(sealText, "\"auto_denied\": [\"proc\", \"net\"]")) {
+        eprintln("FAIL .kuda.seal strict metadata mismatch in {}:\n{}", file, sealText)
+        return false
+    }
+    let prefixAt = sealSize - suffixLen
+    if image[sealOff + prefixAt..sealOff + prefixAt + hashPrefix.len].as_str() != hashPrefix || !sealText.ends_with(hashSuffix) {
+        eprintln("FAIL .kuda.seal digest framing invalid in {}", file)
+        return false
+    }
+    let wantHex = image[sealOff + prefixAt + hashPrefix.len..sealOff + prefixAt + hashPrefix.len + 64].as_str()
+    let loadEnd = leU64(image[64..120], 32)
+    if loadEnd < 232 || loadEnd > n || loadEnd > sealOff {
+        eprintln("FAIL unexpected PT_LOAD end {} in {}", loadEnd, file)
+        return false
+    }
+    // Recompute SHA-256 over uint64_le(body.len) || body || loadable_segment (zeroed sh fields).
+    var lenBytes: [8]u8
+    var bl = prefixAt
+    for i in 0..8 {
+        lenBytes[i] = (bl & 255) as u8
+        bl >>= 8
+    }
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, lenBytes[..])
+    crypto.Sha256Update(&mut st, image[sealOff..sealOff + prefixAt])
+    var hdrCopy: [64]u8
+    for i in 0..64 {
+        hdrCopy[i] = image[i]
+    }
+    for i in 40..48 {
+        hdrCopy[i] = 0u8
+    }
+    for i in 58..64 {
+        hdrCopy[i] = 0u8
+    }
+    crypto.Sha256Update(&mut st, hdrCopy[..])
+    crypto.Sha256Update(&mut st, image[64..loadEnd])
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    var gotHex: [64]u8
+    for i in 0..32 {
+        gotHex[i * 2] = hexDigit((dig.bytes[i] >> 4) & 15u8)
+        gotHex[i * 2 + 1] = hexDigit(dig.bytes[i] & 15u8)
+    }
+    if gotHex[..].as_str() != wantHex {
+        eprintln("FAIL .kuda.seal SHA-256 mismatch in {}: got {} want {}", file, gotHex[..].as_str(), wantHex)
+        return false
+    }
+    return true
+}
+
+func arm64Seal() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if build("hello-arm64", hello(), "--platform=linux/arm64", "--seal") != 0 {
+        eprintln("FAIL building linux/arm64 --seal\n{}", text())
+        return false
+    }
+    if !verifyElfSeal(path("hello-arm64"), 183, "\"platform\": \"linux/arm64\"", false) {
+        return false
+    }
+    if build("hello-arm64-strict", hello(), "--platform=linux/arm64", "--seal=strict") != 0 {
+        eprintln("FAIL building linux/arm64 --seal=strict\n{}", text())
+        return false
+    }
+    if !verifyElfSeal(path("hello-arm64-strict"), 183, "\"platform\": \"linux/arm64\"", true) {
+        return false
+    }
+    println("PASS linux/arm64 --seal and --seal=strict produce EM_AARCH64 ELF with valid .kuda.seal SHA-256")
+    return true
 }
 
 func sealV2() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -654,7 +819,7 @@ func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return probe() && basics() && options() && sealV2() && programs() && network() && children() && damage()
+    return probe() && basics() && options() && arm64Seal() && sealV2() && programs() && network() && children() && damage()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

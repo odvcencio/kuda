@@ -7,6 +7,12 @@ var sealing: bool
 
 var seccompOnly: bool
 
+var strictSeal: bool
+
+var strictDeniedProc: bool
+
+var strictDeniedNet: bool
+
 var tightened: bool
 
 var denyWrites: bool
@@ -42,6 +48,10 @@ const CallLimit: usize = 512
 var emitted: [CallLimit]bool
 
 var denied: [CallLimit]bool
+
+var pendingDeny: [64]str
+
+var pendingDenyCount: usize
 
 var filterAt: usize
 
@@ -230,6 +240,9 @@ func callName(n: usize) -> str {
     if n == 57 {
         return "fork"
     }
+    if n == 58 {
+        return "vfork"
+    }
     if n == 59 {
         return "execve"
     }
@@ -311,6 +324,12 @@ func callName(n: usize) -> str {
     if n == 319 {
         return "memfd_create"
     }
+    if n == 322 {
+        return "execveat"
+    }
+    if n == 435 {
+        return "clone3"
+    }
     let ring = ringCallName(n)
     if ring != "" {
         return ring
@@ -318,9 +337,92 @@ func callName(n: usize) -> str {
     return cellCallName(n)
 }
 
-// Map Linux x86-64 syscall numbers used by the compiler runtime to Linux aarch64.
+// Generic Linux/arm64 (asm-generic/unistd.h) syscall names.
+func callNameArm64(n: usize) -> str {
+    return match n {
+        19 => "eventfd2",
+        24 => "dup3",
+        25 => "fcntl",
+        34 => "mkdirat",
+        35 => "unlinkat",
+        36 => "symlinkat",
+        38 => "renameat",
+        39 => "umount2",
+        40 => "mount",
+        41 => "pivot_root",
+        46 => "ftruncate",
+        48 => "faccessat",
+        49 => "chdir",
+        53 => "fchmodat",
+        56 => "openat",
+        57 => "close",
+        59 => "pipe2",
+        61 => "getdents64",
+        62 => "lseek",
+        63 => "read",
+        64 => "write",
+        66 => "writev",
+        67 => "pread64",
+        68 => "pwrite64",
+        73 => "ppoll",
+        78 => "readlinkat",
+        80 => "fstat",
+        82 => "fsync",
+        91 => "capset",
+        94 => "exit_group",
+        97 => "unshare",
+        98 => "futex",
+        101 => "nanosleep",
+        113 => "clock_gettime",
+        123 => "sched_getaffinity",
+        128 => "restart_syscall",
+        129 => "kill",
+        157 => "setsid",
+        163 => "getrlimit",
+        164 => "setrlimit",
+        167 => "prctl",
+        172 => "getpid",
+        175 => "geteuid",
+        177 => "getegid",
+        198 => "socket",
+        200 => "bind",
+        201 => "listen",
+        203 => "connect",
+        204 => "getsockname",
+        205 => "getpeername",
+        206 => "sendto",
+        207 => "recvfrom",
+        208 => "setsockopt",
+        209 => "getsockopt",
+        210 => "shutdown",
+        215 => "munmap",
+        220 => "clone",
+        221 => "execve",
+        222 => "mmap",
+        233 => "madvise",
+        242 => "accept4",
+        260 => "wait4",
+        277 => "seccomp",
+        278 => "getrandom",
+        279 => "memfd_create",
+        281 => "execveat",
+        425 => "io_uring_setup",
+        426 => "io_uring_enter",
+        427 => "io_uring_register",
+        435 => "clone3",
+        436 => "close_range",
+        442 => "mount_setattr",
+        444 => "landlock_create_ruleset",
+        445 => "landlock_add_rule",
+        446 => "landlock_restrict_self",
+        _ => "",
+    }
+}
+
+// Map Linux x86-64 syscall numbers used by the compiler runtime to Linux/arm64.
 // Mirrors armLinux() in runtime/system.kd and armKernelNumber() in arm64_parallel.kd.
-func sealArm64Number(n: usize) -> usize {
+// Returns CallLimit when there is no arm64 mapping.
+func arm64CallNumber(n: usize) -> usize {
     return match n {
         0 => 63, // read
         1 => 64, // write
@@ -352,6 +454,7 @@ func sealArm64Number(n: usize) -> usize {
         55 => 209, // getsockopt
         56 => 220, // clone
         57 => 220, // clone (fork)
+        58 => 220, // clone (vfork)
         59 => 221, // execve
         61 => 260, // wait4
         62 => 129, // kill
@@ -391,15 +494,17 @@ func sealArm64Number(n: usize) -> usize {
         293 => 59, // pipe2
         318 => 278, // getrandom
         319 => 279, // memfd_create
+        322 => 281, // execveat
         425 => 425, // io_uring_setup
         426 => 426, // io_uring_enter
         427 => 427, // io_uring_register
+        435 => 435, // clone3
         436 => 436, // close_range
         442 => 442, // mount_setattr
         444 => 444, // landlock_create_ruleset
         445 => 445, // landlock_add_rule
         446 => 446, // landlock_restrict_self
-        _ => 0xffffffff,
+        _ => CallLimit,
     }
 }
 
@@ -543,6 +648,11 @@ func sealOption(s: str) -> bool {
         seccompOnly = true
         return true
     }
+    if s == "--seal=strict" {
+        sealing = true
+        strictSeal = true
+        return true
+    }
     if s.starts_with("--seal-ro=") {
         explicitSealPaths = true
         return addSealPath(str.slice(s, 10, s.len), false)
@@ -553,7 +663,7 @@ func sealOption(s: str) -> bool {
     }
     let prefix = "--seal-deny="
     if !s.starts_with(prefix) {
-        eprintln("unknown option {} (expected --seal, --seal=seccomp, --seal-ro=path, --seal-rw=path or --seal-deny=name,...)", s)
+        eprintln("unknown option {} (expected --seal, --seal=seccomp, --seal=strict, --seal-ro=path, --seal-rw=path or --seal-deny=name,...)", s)
         return false
     }
     tightened = true
@@ -563,9 +673,31 @@ func sealOption(s: str) -> bool {
             continue
         }
         let name = str.slice(s, start, i)
+        if pendingDenyCount == pendingDeny.len {
+            eprintln("--seal-deny: too many denied system calls")
+            return false
+        }
+        pendingDeny[pendingDenyCount] = name
+        pendingDenyCount += 1
+        start = i + 1
+    }
+    return true
+}
+
+func resolveSealDenies() -> bool {
+    for d in 0..pendingDenyCount {
+        let name = pendingDeny[d]
         var known = false
         for n in 0..CallLimit {
-            if name != "" && callName(n) == name {
+            if name == "" {
+                continue
+            }
+            var hit = callName(n) == name
+            if !hit && arm64 {
+                let a = arm64CallNumber(n)
+                hit = a < CallLimit && callNameArm64(a) == name
+            }
+            if hit {
                 denied[n] = true
                 known = true
             }
@@ -574,7 +706,6 @@ func sealOption(s: str) -> bool {
             eprintln("--seal-deny: unknown system call name '{}'", name)
             return false
         }
-        start = i + 1
     }
     return true
 }
@@ -591,7 +722,55 @@ func sealReady() -> bool {
     if sealing && !optionReady("--seal") {
         return false
     }
+    if tightened && !resolveSealDenies() {
+        return false
+    }
     return true
+}
+
+func declaresNet() -> bool {
+    let d = lookup(root, "main")
+    let end = decls[d].body
+    var i = decls[d].start
+    while i < end && tokens[i].word != "uses" {
+        i += 1
+    }
+    while i < end {
+        if (tokens[i - 1].word == "uses" || tokens[i - 1].word == ",") && tokens[i].word == "/" && tokens[i + 1].word == "net" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func applyStrictDeny() {
+    strictDeniedProc = false
+    strictDeniedNet = false
+    if !declares("proc", "exec") {
+        strictDeniedProc = true
+        denied[56] = true // clone
+        denied[57] = true // fork
+        denied[58] = true // vfork
+        denied[59] = true // execve
+        denied[322] = true // execveat
+        denied[435] = true // clone3
+    }
+    if !declaresNet() {
+        strictDeniedNet = true
+        denied[41] = true // socket
+        denied[42] = true // connect
+        denied[44] = true // sendto
+        denied[45] = true // recvfrom
+        denied[48] = true // shutdown
+        denied[49] = true // bind
+        denied[50] = true // listen
+        denied[51] = true // getsockname
+        denied[52] = true // getpeername
+        denied[54] = true // setsockopt
+        denied[55] = true // getsockopt
+        denied[288] = true // accept4
+    }
 }
 
 func noteOperation(group: str, name: str) {
@@ -916,6 +1095,9 @@ func filterStep(code: usize, yes: usize, no: usize, k: usize) {
 }
 
 func sealFilter() {
+    if strictSeal {
+        applyStrictDeny()
+    }
     // Emit NUL-terminated path strings for per-path Landlock rules and patch refs.
     if sealUsesLandlock {
         for i in 0..sealPathCount {
@@ -936,7 +1118,7 @@ func sealFilter() {
         byte(0)
     }
     // After a stop and continue the kernel resumes poll with this number.
-    if emitted[7] {
+    if emitted[7] || (arm64 && emitted[271]) {
         emitted[219] = true
     }
     var allow: [CallLimit]bool
@@ -957,8 +1139,8 @@ func sealFilter() {
             continue
         }
         if arm64 {
-            let an = sealArm64Number(i)
-            if an >= CallLimit {
+            let an = arm64CallNumber(i)
+            if an >= CallLimit || callNameArm64(an) == "" {
                 eprintln("--seal has no arm64 number for system call {} ({})", i, callName(i))
                 problem("--seal: unmapped arm64 system call")
             }
@@ -1059,7 +1241,78 @@ func appendDeclaredRows(d: usize) {
     appendByte(34)
 }
 
+func appendBool(v: bool) {
+    if v {
+        appendText("true")
+    } else {
+        appendText("false")
+    }
+}
+
+func appendCapabilities() {
+    appendText(",\n  \"mode\": \"strict\",\n  \"capabilities\": {\n    \"fs_read\": ")
+    appendBool(declares("fs", "ro"))
+    appendText(",\n    \"fs_write\": ")
+    appendBool(declares("fs", "rw"))
+    appendText(",\n    \"net\": ")
+    appendBool(declaresNet())
+    appendText(",\n    \"proc_exec\": ")
+    appendBool(declares("proc", "exec"))
+    appendText(",\n    \"env\": ")
+    appendBool(declares("env", "ro"))
+    appendText(",\n    \"clock\": ")
+    appendBool(declares("clock", "ro"))
+    appendText(",\n    \"io_stdin\": ")
+    appendBool(declares("io", "stdin"))
+    appendText(",\n    \"io_stdout\": ")
+    appendBool(declares("io", "stdout"))
+    appendText(",\n    \"io_stderr\": ")
+    appendBool(declares("io", "stderr"))
+    appendText(",\n    \"auto_denied\": [")
+    if strictDeniedProc {
+        appendText("\"proc\"")
+    }
+    if strictDeniedNet {
+        if strictDeniedProc {
+            appendText(", ")
+        }
+        appendText("\"net\"")
+    }
+    appendText("]\n  }")
+}
+
 func appendCalls(list: []bool) {
+    if arm64 {
+        var mapped: [CallLimit]bool
+        for i in 0..CallLimit {
+            if !list[i] {
+                continue
+            }
+            let a = arm64CallNumber(i)
+            if a < CallLimit && callNameArm64(a) != "" {
+                mapped[a] = true
+            }
+        }
+        var more = false
+        for i in 0..CallLimit {
+            if !mapped[i] {
+                continue
+            }
+            if more {
+                appendText(",")
+            }
+            more = true
+            appendText("\n    {\"number\": ")
+            appendNumber(i)
+            appendText(", \"name\": ")
+            appendQuoted(callNameArm64(i))
+            appendText("}")
+        }
+        if more {
+            appendText("\n  ")
+        }
+        return
+    }
     var more = false
     for i in 0..CallLimit {
         if !list[i] {
@@ -1131,23 +1384,13 @@ func sealText() -> []u8 {
         appendText("\n  ]")
     }
     appendText(",\n  \"system_calls\": [")
-    if arm64 {
-        var armCalls: [CallLimit]bool
-        for i in 0..CallLimit {
-            if emitted[i] {
-                let an = sealArm64Number(i)
-                if an < CallLimit {
-                    armCalls[an] = true
-                }
-            }
-        }
-        appendCallsArm64(armCalls[0..armCalls.len])
-    } else {
-        appendCalls(emitted[0..emitted.len])
-    }
+    appendCalls(emitted[0..emitted.len])
     appendText("],\n  \"seal_deny\": [")
     appendCalls(denied[0..denied.len])
     appendText("]")
+    if strictSeal {
+        appendCapabilities()
+    }
     ringManifest()
     if taping {
         // Say that this file describes a tape build, not the program that ships.
@@ -1161,34 +1404,6 @@ func sealText() -> []u8 {
     }
     appendText("\n}\n")
     return spellings[start..written]
-}
-
-func appendCallsArm64(list: []bool) {
-    var more = false
-    for an in 0..CallLimit {
-        if !list[an] {
-            continue
-        }
-        var label = ""
-        for x in 0..CallLimit {
-            if emitted[x] && sealArm64Number(x) == an {
-                label = callName(x)
-                break
-            }
-        }
-        if more {
-            appendText(",")
-        }
-        more = true
-        appendText("\n    {\"number\": ")
-        appendNumber(an)
-        appendText(", \"name\": ")
-        appendQuoted(label)
-        appendText("}")
-    }
-    if more {
-        appendText("\n  ")
-    }
 }
 
 func sealNote(out: str) uses /io/stderr:wo {
