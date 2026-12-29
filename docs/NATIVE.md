@@ -18,6 +18,9 @@ find the exact compiler revision in the distribution. Arguments after
 `--` go to the program. Add the absolute path of `bin` to your `PATH` to run
 `kuda` from another directory. You can also copy the single compiler executable.
 
+The standalone compiler accepts up to 32 parameters per function. A method
+receiver counts as one parameter. A longer signature produces `KD2415`.
+
 ## Cross-compile from one compiler
 
 ```sh
