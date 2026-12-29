@@ -1,0 +1,379 @@
+pkg main
+
+// Opt-in Go-style CPU profiling (--pprof / --instrument=pprof).
+// When pprofing is false, no runtime file is unpacked, no hooks are emitted,
+// no frame-pointer pinning occurs, and zero bytes of profiling code, tables,
+// or BSS are added to the output binary.
+const (
+    PprofRingCap: usize = 4096
+    PprofSlotWords: usize = 65 // 1 depth word + 64 PC frame words
+    PprofSlotBytes: usize = 520
+    PprofHeaderWords: usize = 10
+    PprofLineCap: usize = 65536
+)
+
+var pprofing: bool
+
+var pprofRingBase: usize
+
+var pprofTablePatch: usize
+
+var pprofHandlerPC: usize
+
+var pprofRestorerPC: usize
+
+var pprofTextStart: usize
+
+var pprofTextEnd: usize
+
+var pprofLineAt: [65536]usize
+
+var pprofLineUnit: [65536]u32
+
+var pprofLineNum: [65536]u32
+
+var pprofLineCount: usize
+
+var pprofLastFn: usize
+
+var pprofLastUnit: usize
+
+var pprofLastLine: usize
+
+func pprofReady() -> bool uses /io/stderr:wo {
+    if !pprofing {
+        return true
+    }
+    if !optionReady("--pprof") {
+        return false
+    }
+    if arm64 {
+        eprintln("--pprof supports linux/amd64 only")
+        return false
+    }
+    if counting {
+        eprintln("KD3402 cannot combine --pprof with --instrument=counts")
+        return false
+    }
+    if taping {
+        eprintln("KD3402 cannot combine --pprof with --tape")
+        return false
+    }
+    return true
+}
+
+func pprofNoteLine(tok: usize) {
+    if !pprofing || currentFn == 0 || hiddenRoutine(currentFn) || tok == 0 {
+        return
+    }
+    let line = tokens[tok].line
+    let unit = tokens[tok].unit
+    if line == 0 || (currentFn == pprofLastFn && unit == pprofLastUnit && line == pprofLastLine) {
+        return
+    }
+    if pprofLineCount == PprofLineCap {
+        return
+    }
+    pprofLineAt[pprofLineCount] = pc
+    pprofLineUnit[pprofLineCount] = unit as u32
+    pprofLineNum[pprofLineCount] = line as u32
+    pprofLineCount += 1
+    pprofLastFn = currentFn
+    pprofLastUnit = unit
+    pprofLastLine = line
+}
+
+func pprofRewind(fromPC: usize) {
+    while pprofLineCount > 0 && pprofLineAt[pprofLineCount - 1] >= fromPC {
+        pprofLineCount -= 1
+    }
+    pprofLastFn = 0
+    pprofLastUnit = 0
+    pprofLastLine = 0
+}
+
+func pprofTableAddress() {
+    byte(0xb8)
+    pprofTablePatch = pc
+    int32(0)
+}
+
+func pprofHandlerAddress() {
+    byte(0xb8)
+    int32(Base + pprofHandlerPC)
+}
+
+func pprofRestorerAddress() {
+    byte(0xb8)
+    int32(Base + pprofRestorerPC)
+}
+
+// Reserve the lock-free ring buffer and emit the async-signal-safe SIGPROF
+// handler and SA_RESTORER trampoline. Only called when pprofing is true.
+func installPprof() {
+    let skip = jump(0)
+    pprofTextStart = Base + 192
+    pprofRingBase = reserve(64 + PprofRingCap * PprofSlotBytes)
+    // SA_RESTORER trampoline: rt_sigreturn (syscall 15).
+    pprofRestorerPC = pc
+    raw(b"\xb8\x0f\x00\x00\x00\x0f\x05")
+    // SIGPROF handler (System V AMD64 ABI: rdi=sig, rsi=info, rdx=ucontext).
+    // Strictly async-signal-safe: zero stack usage, zero allocations, zero locks.
+    pprofHandlerPC = pc
+    raw(b"\x41\xba")
+    int32(pprofRingBase) // mov r10d, pprofRingBase
+    raw(b"\x49\x83\x7a\x08\x00") // cmp qword [r10+8], 0 (active)
+    let inactive = jump(4)
+    raw(b"\x48\x85\xd2") // test rdx, rdx (ucontext)
+    let noCtx = jump(4)
+    // Load RIP (offset 168), RBP (offset 120), RSP (offset 160) from ucontext.
+    raw(b"\x4c\x8b\x82\xa8\x00\x00\x00") // mov r8, [rdx+168]
+    raw(b"\x4c\x8b\x4a\x78") // mov r9, [rdx+120]
+    raw(b"\x48\x8b\xb2\xa0\x00\x00\x00") // mov rsi, [rdx+160]
+    // Atomically claim a ring buffer slot index.
+    raw(b"\xb8\x01\x00\x00\x00") // mov eax, 1
+    raw(b"\xf0\x49\x0f\xc1\x02") // lock xadd [r10], rax
+    raw(b"\x25")
+    int32(PprofRingCap - 1) // and eax, ringCap-1
+    raw(b"\x48\x69\xc0")
+    int32(PprofSlotBytes) // imul rax, rax, 520
+    raw(b"\x49\x8d\x7c\x02\x40") // lea rdi, [r10+rax+64]
+    raw(b"\x48\xc7\x07\x00\x00\x00\x00") // mov qword [rdi], 0
+    raw(b"\x31\xc9") // xor ecx, ecx (depth = 0)
+    raw(b"\x4d\x8b\x5a\x20") // mov r11, [r10+32] (textStart)
+    raw(b"\x49\x8b\x52\x28") // mov rdx, [r10+40] (textEnd)
+    // Frame 0: interrupted RIP, if inside [textStart, textEnd).
+    raw(b"\x4d\x39\xd8") // cmp r8, r11
+    let skipRip1 = jump(2)
+    raw(b"\x49\x39\xd0") // cmp r8, rdx
+    let skipRip2 = jump(3)
+    raw(b"\x4c\x89\x47\x08") // mov [rdi+8], r8
+    raw(b"\xb9\x01\x00\x00\x00") // mov ecx, 1
+    here(skipRip1)
+    here(skipRip2)
+    // Select strict stack bounds: if rsp is on main stack use [rsp, mainHigh],
+    // otherwise clamp tightly to the current 4 KiB page.
+    raw(b"\x49\x8b\x42\x10") // mov rax, [r10+16] (mainLow)
+    raw(b"\x4d\x8b\x42\x18") // mov r8, [r10+24] (mainHigh)
+    raw(b"\x48\x39\xc6") // cmp rsi, rax
+    let nonMain1 = jump(2)
+    raw(b"\x4c\x39\xc6") // cmp rsi, r8
+    let nonMain2 = jump(7)
+    raw(b"\x48\x89\xf0") // mov rax, rsi (low = rsp)
+    let enterWalk = jump(0)
+    here(nonMain1)
+    here(nonMain2)
+    raw(b"\x48\x89\xf0") // mov rax, rsi
+    raw(b"\x4c\x8d\x86\x00\x10\x00\x00") // lea r8, [rsi+4096]
+    raw(b"\x49\x81\xe0\x00\xf0\xff\xff") // and r8, -4096
+    here(enterWalk)
+    let walkLoop = pc
+    raw(b"\x83\xf9\x40") // cmp ecx, 64
+    let done1 = jump(3)
+    raw(b"\x41\xf6\xc1\x07") // test r9b, 7
+    let done2 = jump(5)
+    raw(b"\x49\x39\xc1") // cmp r9, rax (rbp >= prev/rsp)
+    let done3 = jump(2)
+    raw(b"\x49\x8d\x71\x10") // lea rsi, [r9+16]
+    raw(b"\x4c\x39\xce") // cmp rsi, r9 (no overflow)
+    let done4 = jump(2)
+    raw(b"\x4c\x39\xc6") // cmp rsi, r8 (rbp+16 <= high)
+    let done5 = jump(7)
+    // Read return address at [rbp+8] and verify it lies inside [textStart, textEnd).
+    raw(b"\x49\x8b\x71\x08") // mov rsi, [r9+8]
+    raw(b"\x4c\x39\xde") // cmp rsi, r11
+    let done6 = jump(2)
+    raw(b"\x48\x39\xd6") // cmp rsi, rdx
+    let done7 = jump(3)
+    raw(b"\x48\x89\x74\xcf\x08") // mov [rdi+rcx*8+8], rsi
+    raw(b"\xff\xc1") // inc ecx
+    // Advance to saved caller rbp at [rbp+0]; must grow strictly.
+    raw(b"\x49\x8b\x31") // mov rsi, [r9]
+    raw(b"\x4c\x39\xce") // cmp rsi, r9
+    let done8 = jump(6)
+    raw(b"\x4c\x89\xc8") // mov rax, r9
+    raw(b"\x49\x89\xf1") // mov r9, rsi
+    branch(0, walkLoop)
+    here(done1)
+    here(done2)
+    here(done3)
+    here(done4)
+    here(done5)
+    here(done6)
+    here(done7)
+    here(done8)
+    raw(b"\x48\x89\x0f") // mov [rdi], rcx
+    here(inactive)
+    here(noCtx)
+    byte(0xc3) // ret -> sa_restorer
+    here(skip)
+}
+
+func pprofStartHook() {
+    raw(b"\x48\x83\xec\x10\x48\x89\xe7")
+    callFunction(routine(systemNS, "pprofStart"))
+    raw(b"\x48\x83\xc4\x10")
+}
+
+func pprofStopHook() {
+    raw(b"\x48\x83\xec\x10\x48\x89\xe7")
+    callFunction(routine(systemNS, "pprofStop"))
+    raw(b"\x48\x83\xc4\x10")
+}
+
+func pprofFullName(f: usize) -> str {
+    let d = funcs[f].decl
+    let ns = decls[d].ns
+    let short = placeName(d)
+    if ns == systemNS {
+        return join("system.", short, "")
+    }
+    if ns == netNS {
+        return join("linuxrt.", short, "")
+    }
+    let pkgName = packagePath[ns]
+    if pkgName == "" {
+        return short
+    }
+    return join(pkgName, ".", short)
+}
+
+func pprofTable() {
+    pprofTextEnd = Base + pc
+    while pc % 8 != 0 {
+        byte(0)
+    }
+    let head = pc
+    if pprofTablePatch != 0 {
+        patch(pprofTablePatch, Base + head, 4)
+    }
+    for i in 0..PprofHeaderWords {
+        int64(0)
+    }
+    // 1. Collect source file names for all used units.
+    var used: [256]bool
+    var fileAddr: [256]usize
+    var fileLen: [256]usize
+    for f in 1..nfunc + 1 {
+        if funcs[f].offset != 0 && !hiddenRoutine(f) {
+            used[tokens[decls[funcs[f].decl].name].unit] = true
+        }
+    }
+    for u in 1..unitCount + 1 {
+        if !used[u] {
+            continue
+        }
+        let s = sourceName(u)
+        fileAddr[u] = Base + pc
+        fileLen[u] = s.len
+        raw(s.bytes())
+    }
+    while pc % 8 != 0 {
+        byte(0)
+    }
+    let filesAt = Base + pc
+    for u in 0..unitCount + 1 {
+        int64(fileAddr[u])
+        int64(fileLen[u])
+    }
+    // 2. Collect and sort emitted functions by code offset (shell sort).
+    var order: [32768]usize
+    var nf: usize = 0
+    for f in 1..nfunc + 1 {
+        if funcs[f].offset != 0 {
+            order[nf] = f
+            nf += 1
+        }
+    }
+    var gap = nf / 2
+    while gap > 0 {
+        for i in gap..nf {
+            let v = order[i]
+            let vOff = funcs[v].offset
+            var j = i
+            while j >= gap && funcs[order[j - gap]].offset > vOff {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = v
+        }
+        gap /= 2
+    }
+    // 3. Emit read-only function name blob.
+    let namesBase = pc
+    var fnNameOff: [32768]usize
+    var fnNameLen: [32768]usize
+    for i in 0..nf {
+        let f = order[i]
+        let name = pprofFullName(f)
+        fnNameOff[i] = pc - namesBase
+        fnNameLen[i] = name.len
+        raw(name.bytes())
+    }
+    while pc % 8 != 0 {
+        byte(0)
+    }
+    // 4. Emit sorted function table: [offset, nameOff|(nameLen<<32), (unit<<32)|startLine].
+    let funcsAt = Base + pc
+    for i in 0..nf {
+        let f = order[i]
+        let d = funcs[f].decl
+        let tok = decls[d].name
+        var u: usize = 0
+        var line: usize = 0
+        if !hiddenRoutine(f) {
+            u = tokens[tok].unit
+            line = tokens[tok].line
+        }
+        int64(Base + funcs[f].offset)
+        int64((fnNameOff[i] & 0xffffffff) | (fnNameLen[i] << 32))
+        int64((u << 32) | (line & 0xffffffff))
+    }
+    // 5. Sort line span entries by code offset (shell sort) and deduplicate.
+    var lGap = pprofLineCount / 2
+    while lGap > 0 {
+        for i in lGap..pprofLineCount {
+            let a = pprofLineAt[i]
+            let u = pprofLineUnit[i]
+            let l = pprofLineNum[i]
+            var j = i
+            while j >= lGap && pprofLineAt[j - lGap] > a {
+                pprofLineAt[j] = pprofLineAt[j - lGap]
+                pprofLineUnit[j] = pprofLineUnit[j - lGap]
+                pprofLineNum[j] = pprofLineNum[j - lGap]
+                j -= lGap
+            }
+            pprofLineAt[j] = a
+            pprofLineUnit[j] = u
+            pprofLineNum[j] = l
+        }
+        lGap /= 2
+    }
+    let linesAt = Base + pc
+    var outLines: usize = 0
+    var i: usize = 0
+    while i < pprofLineCount {
+        let a = pprofLineAt[i]
+        // Keep the latest line recorded at the exact same PC.
+        while i + 1 < pprofLineCount && pprofLineAt[i + 1] == a {
+            i += 1
+        }
+        let u = pprofLineUnit[i] as usize
+        let l = pprofLineNum[i] as usize
+        int64(Base + a)
+        int64((u << 32) | (l & 0xffffffff))
+        outLines += 1
+        i += 1
+    }
+    // Patch header words.
+    patch(head + 0 * 8, pprofTextStart, 8)
+    patch(head + 1 * 8, pprofTextEnd, 8)
+    patch(head + 2 * 8, pprofRingBase, 8)
+    patch(head + 3 * 8, PprofRingCap, 8)
+    patch(head + 4 * 8, funcsAt, 8)
+    patch(head + 5 * 8, nf, 8)
+    patch(head + 6 * 8, linesAt, 8)
+    patch(head + 7 * 8, outLines, 8)
+    patch(head + 8 * 8, filesAt, 8)
+    patch(head + 9 * 8, unitCount + 1, 8)
+}

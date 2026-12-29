@@ -1,0 +1,289 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end verification for native Go-style CPU profiling (--pprof / --instrument=pprof).
+// Usage: test_kudac_pprof path-to-compiler [path-to-baseline-compiler]
+var pool: [262144]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var baseline: str
+
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(name: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(name, data)
+    return res.err == 0 && res.val == data.len
+}
+
+func fileSize(p: str) -> u64 uses /fs:ro {
+    let f = fs.open_ro(p)
+    if f.err != 0 {
+        return 0
+    }
+    let sz = fs.fsize(f.val)
+    fs.close(f.val)
+    if sz.err != 0 {
+        return 0
+    }
+    return sz.val
+}
+
+func hasMagicGzip(p: str) -> bool uses /fs:ro {
+    var hdr: [3]u8
+    let f = fs.open_ro(p)
+    if f.err != 0 {
+        return false
+    }
+    let r = fs.pread(f.val, 0, hdr[..])
+    fs.close(f.val)
+    return r.err == 0 && r.val == 3 && hdr[0] == 0x1f && hdr[1] == 0x8b && hdr[2] == 0x08
+}
+
+func checkPprofTop(prof: str, needLines: bool, label: str, must1: str, must2: str) -> bool uses /proc:exec, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if !hasMagicGzip(prof) {
+        eprintln("FAIL {}: missing RFC 1952 gzip header in {}", label, prof)
+        return false
+    }
+    let gz: [2]str = ["-t", prof]
+    if run("/usr/bin/gzip", gz[..]) != 0 {
+        eprintln("FAIL {}: gzip -t rejected {} [{}]", label, prof, text())
+        return false
+    }
+    var rc: i32 = 0
+    if needLines {
+        let args: [6]str = ["tool", "pprof", "-top", "-nodefraction=0", "-lines", prof]
+        rc = run("/usr/bin/env", ["go", args[0], args[1], args[2], args[3], args[4], args[5]])
+    } else {
+        let args: [5]str = ["tool", "pprof", "-top", "-nodefraction=0", prof]
+        rc = run("/usr/bin/env", ["go", args[0], args[1], args[2], args[3], args[4]])
+    }
+    if rc != 0 {
+        eprintln("FAIL {}: go tool pprof -top exited {} [{}]", label, rc, text())
+        return false
+    }
+    let out = text()
+    if !str.contains(out, must1) || !str.contains(out, must2) {
+        eprintln("FAIL {}: missing '{}' or '{}' in pprof output:\n{}", label, must1, must2, out)
+        return false
+    }
+    println("PASS {}", label)
+    return true
+}
+
+func expectReject(label: str, args: []str, must: str) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let rc = run(compiler, args)
+    if rc == 0 {
+        eprintln("FAIL {}: unexpectedly succeeded", label)
+        return false
+    }
+    if must != "" && !str.contains(text(), must) {
+        eprintln("FAIL {}: expected '{}' in output, got:\n{}", label, must, text())
+        return false
+    }
+    println("PASS {}", label)
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let hotSrc = "pkg main\n\nfunc innerBurn(n: u64) -> u64 {\n    var acc: u64 = 1\n    var i: u64 = 0\n    while i < n {\n        acc = (acc * 6364136223846793005 + 1442695040888963407) ^ i\n        i += 1\n    }\n    return acc\n}\n\nfunc midCaller(rounds: u64) -> u64 {\n    var total: u64 = 0\n    var r: u64 = 0\n    while r < rounds {\n        total ^= innerBurn(5000000)\n        r += 1\n    }\n    return total\n}\n\nfunc main() -> i32 uses /io/stdout:wo {\n    let v = midCaller(12)\n    println(\"res={}\", v)\n    return 0\n}\n"
+    let rtSrc = "pkg main\n\n@realtime(max_stack = 4KiB, alloc = 0)\nfunc tick(x: u64) -> u64 {\n    return x + 1\n}\n\nfunc main() -> i32 {\n    if tick(1) == 2 { return 0 }\n    return 1\n}\n"
+    let deepSrc = "pkg main\n\nfunc deepBurn(n: u64) -> u64 {\n    var acc: u64 = 1\n    var i: u64 = 0\n    while i < n {\n        acc = (acc * 6364136223846793005 + 1442695040888963407) ^ i\n        i += 1\n    }\n    return acc\n}\n\nfunc recurse(depth: u64, n: u64) -> u64 {\n    if depth == 0 {\n        return deepBurn(n)\n    }\n    return recurse(depth - 1, n) ^ depth\n}\n\nfunc main() -> i32 uses /io/stdout:wo {\n    var v: u64 = 0\n    var r: u64 = 0\n    while r < 8 {\n        v ^= recurse(80, 5000000)\n        r += 1\n    }\n    println(\"res={}\", v)\n    return 0\n}\n"
+    let hotFile = path("hot.kd")
+    let rtFile = path("rt.kd")
+    let deepFile = path("deep.kd")
+    if !save(hotFile, hotSrc.bytes()) || !save(rtFile, rtSrc.bytes()) || !save(deepFile, deepSrc.bytes()) {
+        eprintln("FAIL writing test fixtures")
+        return false
+    }
+    // 1. Default build has zero profiling overhead.
+    let binDefault = path("hot_default")
+    let bDef: [4]str = ["build", "-o", binDefault, hotFile]
+    if run(compiler, bDef[..]) != 0 {
+        eprintln("FAIL default build [{}]", text())
+        return false
+    }
+    if baseline != "" {
+        let binBase = path("hot_baseline")
+        let bBase: [4]str = ["build", "-o", binBase, hotFile]
+        if run(baseline, bBase[..]) != 0 {
+            eprintln("FAIL baseline build [{}]", text())
+            return false
+        }
+        let cmpArgs: [3]str = ["--", binBase, binDefault]
+        if run("/usr/bin/cmp", cmpArgs[..]) != 0 {
+            eprintln("FAIL default build differs from baseline compiler")
+            return false
+        }
+        println("PASS default build byte-identical to baseline")
+    }
+    // 2. --pprof build and hot-loop attribution with file:line.
+    let binPprof = path("hot_pprof")
+    let bProf: [5]str = ["build", "--pprof", "-o", binPprof, hotFile]
+    if run(compiler, bProf[..]) != 0 {
+        eprintln("FAIL --pprof build [{}]", text())
+        return false
+    }
+    if fileSize(binDefault) >= fileSize(binPprof) {
+        eprintln("FAIL expected default build to be smaller than --pprof build")
+        return false
+    }
+    println("PASS zero-overhead default build smaller than --pprof build")
+    // Running --pprof binary without --cpuprofile succeeds and emits no file.
+    let noArgs: [0]str = []
+    if run(binPprof, noArgs[..]) != 0 {
+        eprintln("FAIL running --pprof binary without --cpuprofile")
+        return false
+    }
+    println("PASS --pprof binary runs cleanly without --cpuprofile")
+    let prof1 = path("hot.pb.gz")
+    let pArg1 = cat("--cpuprofile=", prof1)
+    let rProf: [1]str = [pArg1]
+    if run(binPprof, rProf[..]) != 0 {
+        eprintln("FAIL running --pprof binary [{}]", text())
+        return false
+    }
+    if !checkPprofTop(prof1, true, "--pprof hot-loop attribution with file:line", "main.innerBurn", "hot.kd:7") {
+        return false
+    }
+    if !str.contains(text(), "main.midCaller") || !str.contains(text(), "main.main") {
+        eprintln("FAIL missing caller frames in pprof output:\n{}", text())
+        return false
+    }
+    println("PASS --pprof full caller chain (innerBurn <- midCaller <- main)")
+    // 3. --instrument=pprof alias.
+    let binInst = path("hot_inst")
+    let bInst: [5]str = ["build", "--instrument=pprof", "-o", binInst, hotFile]
+    if run(compiler, bInst[..]) != 0 {
+        eprintln("FAIL --instrument=pprof build [{}]", text())
+        return false
+    }
+    let prof2 = path("inst.pb.gz")
+    let rInst: [1]str = [cat("--cpuprofile=", prof2)]
+    if run(binInst, rInst[..]) != 0 {
+        eprintln("FAIL running --instrument=pprof binary [{}]", text())
+        return false
+    }
+    if !checkPprofTop(prof2, false, "--instrument=pprof alias", "main.innerBurn", "main.midCaller") {
+        return false
+    }
+    // 4. kuda run --cpuprofile=<path>.
+    let prof3 = path("run.pb.gz")
+    let rRun: [3]str = ["run", cat("--cpuprofile=", prof3), hotFile]
+    if run(compiler, rRun[..]) != 0 {
+        eprintln("FAIL kuda run --cpuprofile [{}]", text())
+        return false
+    }
+    if !checkPprofTop(prof3, false, "kuda run --cpuprofile", "main.innerBurn", "main.midCaller") {
+        return false
+    }
+    // 5. Deep recursion (depth 80 > max depth 64) truncates cleanly.
+    let binDeep = path("deep_pprof")
+    let bDeep: [5]str = ["build", "--pprof", "-o", binDeep, deepFile]
+    if run(compiler, bDeep[..]) != 0 {
+        eprintln("FAIL deep --pprof build [{}]", text())
+        return false
+    }
+    let prof4 = path("deep.pb.gz")
+    let rDeep: [1]str = [cat("--cpuprofile=", prof4)]
+    if run(binDeep, rDeep[..]) != 0 {
+        eprintln("FAIL running deep --pprof binary [{}]", text())
+        return false
+    }
+    if !checkPprofTop(prof4, false, "deep recursion max-depth truncation", "main.deepBurn", "main.recurse") {
+        return false
+    }
+    // 6. Fail-closed rejection paths.
+    let rejRt1: [5]str = ["build", "--pprof", "-o", path("rt1"), rtFile]
+    if !expectReject("@realtime rejected with --pprof (KD3402)", rejRt1[..], "KD3402") {
+        return false
+    }
+    let rejRt2: [5]str = ["build", "--instrument=pprof", "-o", path("rt2"), rtFile]
+    if !expectReject("@realtime rejected with --instrument=pprof (KD3402)", rejRt2[..], "KD3402") {
+        return false
+    }
+    let rejCounts: [6]str = ["build", "--instrument=counts", "--pprof", "-o", path("rc"), hotFile]
+    if !expectReject("--instrument=counts + --pprof rejected (KD3402)", rejCounts[..], "KD3402") {
+        return false
+    }
+    let rejTape: [6]str = ["build", "--tape", "--pprof", "-o", path("rt"), hotFile]
+    if !expectReject("--tape + --pprof rejected (KD3402)", rejTape[..], "KD3402") {
+        return false
+    }
+    let rejArm: [6]str = ["build", "--platform=linux/arm64", "--pprof", "-o", path("ra"), hotFile]
+    if !expectReject("linux/arm64 + --pprof rejected", rejArm[..], "linux/amd64") {
+        return false
+    }
+    let rejDarwin: [6]str = ["build", "--platform=darwin/arm64", "--pprof", "-o", path("rd"), hotFile]
+    if !expectReject("darwin/arm64 + --pprof rejected", rejDarwin[..], "not supported") {
+        return false
+    }
+    // 7. Fail-closed write error reports to stderr.
+    let badProf = path("no_such_dir/out.pb.gz")
+    let rBad: [1]str = [cat("--cpuprofile=", badProf)]
+    if run(binPprof, rBad[..]) != 0 || !str.contains(text(), "pprof: cannot open") {
+        eprintln("FAIL expected stderr diagnostic on unwritable --cpuprofile path, got:\n{}", text())
+        return false
+    }
+    println("PASS unwritable --cpuprofile reports diagnostic to stderr")
+    println("PASS pprof suite")
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 || os.argc() == 3 else {
+        eprintln("usage: test_kudac_pprof path-to-compiler [path-to-baseline-compiler]")
+        return 2
+    }
+    compiler = os.argv(1)
+    if os.argc() == 3 {
+        baseline = os.argv(2)
+    }
+    let mk: [3]str = ["-d", "-t", "kudac-pprof.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk[..]) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup[..]) != 0 || !ok {
+        return 1
+    }
+    return 0
+}
