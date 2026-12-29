@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--target=browser` supports local ES module imports, named function exports, libraries without `main`, and synchronous exception handling with `browser.Try` and `browser.Throw`.
+
 - `kuda lock` tracks `.kdm` sources in dependencies. `kuda check --json` reports markup errors against the original file. Use `kuda md render -` and `kuda highlight --html -` for HTML on standard output.
 - `kuda highlight` also takes a file, and the flags of the retired compiler: `kuda highlight [--html] [--lang kuda|kdm|toml|sh] <file|->`. `--grammar <file>` and `--query <file>` are accepted and not read, so the Kuda site and Shimu's `web/highlight`, which pass `--grammar`, get colours again. The input is 2,097,152 bytes at most, code of more than 65,536 bytes gets no colours, and each `&`, `<`, `>`, `"` and `'` of the code is escaped. `--lang` takes `kuda`, `toml`, `sh` and `kdm`; Kuda Markup is written without colours. `--json` is not back.
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.

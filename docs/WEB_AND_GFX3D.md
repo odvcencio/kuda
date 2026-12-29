@@ -145,7 +145,7 @@ const samples = new Float32Array(memory.buffer, at, 8);
 | `&T` or struct parameter | `i32` address |
 | Struct result | No result. The function takes one more `i32` address, last, and writes the struct there. |
 
-Every function of the package is exported under its name in the source, with or without a capital letter. `@export("name")` does not change the name. The module also exports `memory` when it uses memory.
+Free functions use their source names by default. Use `@export("name")` to give one a different name in WebAssembly. Kuda callers keep using its source name. The module also exports `memory` when it uses memory.
 
 ### What the target accepts
 
@@ -268,9 +268,49 @@ func main() {
 
 `instantiateStreaming` needs a server that sends `wave.wasm` as `application/wasm`.
 
+### Import and export ES modules
+
+Save a library as `counter.kd`. A function with an `@export` attribute is visible to other modules under the quoted name.
+
+```kuda-browser
+pkg counter
+
+@export("next")
+func Increment(value: f64) -> f64 {
+    return value + 1
+}
+```
+
+Save the entry point as `view.kd`. The alias gives access to the module’s named exports.
+
+```kuda-browser
+pkg view
+
+import (
+    x.browser
+    "./counter.js" as counter
+)
+
+func main() {
+    let button = browser.Global().document.querySelector("button")
+    var count = 0
+    button.addEventListener("click", |event: browser.Value| {
+        count = counter.next(count)
+        button.textContent = count
+    })
+}
+```
+
+```sh
+kuda build --target=browser counter.kd counter.js
+kuda build --target=browser view.kd view.js
+```
+
+Serve both files together. Load the entry with `<script type="module" src="./view.js"></script>`. Local module paths start with `./`, `../` or a single `/`. The browser resolves them relative to the emitted file or the site root. It checks exports when loading the modules. The compiler does not bundle dependencies. Import aliases are read only.
+
 ### The language of the browser target
 
-The browser target accepts a small part of Kuda. A program is one file, imports only `x.browser`, and starts at `func main()` without parameters or a result.
+Compile one file at a time. Import `x.browser` to use browser operations. A library can omit `main` if it exports a function. A file with `func main()` calls it once on load. A file with neither module imports nor exports keeps its original self-contained script format.
 
 | Part | What works |
 |---|---|
@@ -281,9 +321,11 @@ The browser target accepts a small part of Kuda. A program is one file, imports 
 | `browser.New(ctor, ...)` | JavaScript `new` |
 | `browser.Array(...)`, `browser.Object.{ ... }` | A JavaScript array or object |
 | `browser.Type(value)` | JavaScript `typeof` |
+| `browser.Try(run, recover)` | Call `run()`, returning its result. If it throws synchronously, return `recover(error)`. Handle rejected promises with `.catch`. |
+| `browser.Throw(error)` | Throw an exception to the caller |
 | `browser.Extend(Base, setup, "method", fn)` | A class that extends `Base`, for example a custom element |
 
-These do not build: `for`, `match`, `guard`, `struct`, `const`, globals, `uses`, attributes, `as`, `if` as a value, bit operators, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
+These do not build: `for`, `match`, `guard`, `struct`, `const`, globals, `uses`, attributes other than `@export`, type casts, `if` as a value, bit operators, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
 
 Use this target for events and page changes. Put the numeric work in a `wasm32` module.
 

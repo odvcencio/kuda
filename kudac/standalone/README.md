@@ -2479,7 +2479,7 @@ func main() {
 | `browser.Type(value)` | `typeof value` |
 | `\| e: browser.Value \| { ... }` | A function |
 
-The module runs in strict mode and calls `main` when it loads. Each Kuda name gets the prefix `kd_` in the module.
+The output runs in strict mode and calls `main` when present. Use `import "./view.js" as view` for a local ES module and `@export("render")` on a function to publish it. A library with exports can omit `main`. Load an ES module with `<script type="module">`. See [the two-file example](../../docs/WEB_AND_GFX3D.md#import-and-export-es-modules).
 
 The target refuses what it cannot translate and gives the position. For example, a variable without an initial value gives `browser bindings require an initializer`. A failed build writes no file. `docs/WEB_AND_GFX3D.md` has more about programs for a web page.
 
