@@ -488,6 +488,69 @@ func commitHashAndReplace() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("manifestless local node rejected for module dep KD5011", rcReuse != 0 && str.contains(text(), "KD5011"), text())
 }
 
+const (
+    ElfMag0: u8 = 0x7f
+    ElfMag1: u8 = 69 // 'E'
+    ElfMag2: u8 = 76 // 'L'
+    ElfMag3: u8 = 70 // 'F'
+    PtGnuStack: u64 = 0x6474e551
+    PfRW: u64 = 6
+    ElfHeaderBytes: usize = 512
+    ElfPhdrSize: usize = 56
+    ElfStackAlign: u64 = 16
+)
+
+func readLE(data: []u8, off: usize, width: usize) -> u64 {
+    var val: u64 = 0
+    for i in 0..width {
+        val |= (data[off + i] as u64) << ((i * 8) as u64)
+    }
+    return val
+}
+
+func hasNonExecStack(elfPath: str) -> bool uses /fs:ro {
+    var buf: [512]u8
+    let f = fs.open_ro(elfPath)
+    guard f.err == 0 else {
+        return false
+    }
+    defer fs.close(f.val)
+    let rd = fs.pread(f.val, 0, buf[..])
+    guard rd.err == 0 && rd.val >= 64 else {
+        return false
+    }
+    let data = buf[0..rd.val]
+    guard data[0] == ElfMag0 && data[1] == ElfMag1 && data[2] == ElfMag2 && data[3] == ElfMag3 else {
+        return false
+    }
+    let phoff = readLE(data, 32, 8) as usize
+    let phentsize = readLE(data, 54, 2) as usize
+    let phnum = readLE(data, 56, 2) as usize
+    guard phnum >= 3 && phentsize == ElfPhdrSize && phoff <= data.len && phnum * phentsize <= data.len - phoff && ElfHeaderBytes >= phoff + phnum * phentsize else {
+        return false
+    }
+    var found: usize = 0
+    for i in 0..phnum {
+        let off = phoff + i * phentsize
+        if readLE(data, off, 4) == PtGnuStack {
+            guard readLE(data, off + 4, 4) == PfRW && readLE(data, off + 48, 8) == ElfStackAlign else {
+                return false
+            }
+            found += 1
+        }
+    }
+    return found == 1
+}
+
+func gnuStack() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("nx.kd", "pkg main\nfunc main() -> i32 { return 0 }\n")
+    let b1 = kuda("build --platform=linux/amd64 -o nx-amd64 nx.kd")
+    let b2 = kuda("build --platform=linux/arm64 -o nx-arm64 nx.kd")
+    report("ELF PT_GNU_STACK RW on compiler", hasNonExecStack(compiler), compiler)
+    report("ELF PT_GNU_STACK RW on linux/amd64", b1 == 0 && hasNonExecStack(cat(folder, "/nx-amd64")), text())
+    report("ELF PT_GNU_STACK RW on linux/arm64", b2 == 0 && hasNonExecStack(cat(folder, "/nx-arm64")), text())
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_cli path-to-compiler")
@@ -521,6 +584,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     ownName()
     capabilityImports()
     commitHashAndReplace()
+    gnuStack()
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
     if failed != 0 {
