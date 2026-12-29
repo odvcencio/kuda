@@ -74,6 +74,7 @@ KUDA_BIN="$PWD/dist/kuda" dist/kuda run build.kd -- bootstrap
 4. **No build output.** Keep programs, images, shaders, `.kuda/` and `node_modules` out of Git.
 5. **Keep the security checks.** Do not widen a capability list or weaken a check to make a test pass.
 6. **Update the docs.** Change the pages under `docs/`, the READMEs and `CHANGELOG.md` together with the code.
+7. **The newest release builds the compiler.** Step 2 of "Build and check a change" must work when `KUDA_BIN` is the `kuda` of the newest release. Do not use a language form in the compiler's own source (`kudac/`, and the files that it compiles from `stdlib/`, `x/` and `emit/`) before a release has it.
 
 Code style is in [Idiomatic Kuda](docs/IDIOMATIC_KUDA.md); `kuda idioms` prints it.
 
