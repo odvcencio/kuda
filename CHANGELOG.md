@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
 
+### Fixed
+
+- A constant is computed exactly, and it has to be a value of its type. Before, each of these built and gave another number without a message. **Breaking** for a program that relied on one of them:
+  - With `const B = 3`, `const Half: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true.
+  - With `const Ones: u8 = ~0`, `const Wide: u32 = Ones` was 4294967295 and is 255. `const N: u8 = ~0 >> 4` was 255 and is 15.
+  - `const X: u64 = 1 << 64` was 1 and `const X: u32 = 1 << 32` was 0. Both get `KD2004`, as do `const D: u16 = 70000 as u32` and a constant without a type whose value is above the range of `i64`.
+  - `const F: f32 = 1.0e39` and `const F: f64 = 1.0e400` were infinity. They get `KD2401`, also as the first value of a package variable.
+  - An array length that names a constant of text, `bool` or a float was 0, 1 or the bits of the float. It gets `KD2015`.
+  - A tag with an operator in an enum without a signed type took only its first number: `enum E { A = 3 * 2, B }` had `A` = 3 and `B` = 6. The tag is computed now (6 and 7), and a tag outside the type of the enum gets `KD2003`.
+  - A `bool` element of a table that negates a constant without a type, as in `[-B < 0]`, was refused with `KD2015`. It builds.
+
 ### Security
 
 - The Kuda Markup compiler (`kudac/standalone/markup.kd`) refuses more markup that could run a script, load a file or cut a page. `kuda check` and `kuda build` compile the `.kdm` files of a package with it.

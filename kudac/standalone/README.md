@@ -4099,7 +4099,19 @@ The value must have the kind of the declared type: text for `str` and `[]u8`, `t
 
 A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
 
-A constant has the value that the same expression has in a function body:
+A whole-number constant is computed exactly. Each operator gives the number that it gives in arithmetic, without a limit of 8, 16 or 32 bits, and a step whose result 64 bits cannot hold gets `KD2004`. The result then has to be a value of the type of the constant:
+
+- With `const B = 3`, `const Half: i64 = -B / 2` is -1 and `const Low: bool = -B < 0` is true.
+- `const X: u32 = 1 << 32`, `const X: u64 = 1 << 64` and `const D: u16 = 70000 as u32` get `KD2004`.
+- A result of a bit operator can also be a pattern of bits: `const Top: i32 = 1 << 31` is -2147483648, and `const Mask: u64 = ~0` has all bits set.
+- A constant holds its value as its type does. With `const Ones: u8 = ~0`, `const Wide: u32 = Ones` is 255.
+- A constant without a type whose value is above the range of `i64` gets `KD2004`. Write the type: `const Big: u64 = 18446744073709551615 / 1`.
+- A float outside the range of its type gets `KD2401`: `const F: f32 = 1.0e39`. The first value of a package variable follows the same rule.
+- An array length takes a constant that is a whole number. A constant of text, `bool` or a float as a length gets `KD2015`.
+
+A tag of an enum that starts with a number takes the same operators, and it is computed exactly too: `enum Bit: u8 { Read = 1 << 0, Write = 1 << 1 }`. A tag outside the type of the enum gets `KD2003`.
+
+For a value that fits, a constant has the value that the same expression has in a function body:
 
 - A whole-number literal next to a float is a float: `const T = 2 * 1.5` is 3.0.
 - An operand takes the type of the operand on its left. `7 / 2 * 1.0` is 3.0, because `7 / 2` is a division of whole numbers. `1.0 + 7 / 2` is 4.5.
@@ -4112,6 +4124,8 @@ Limits:
 - A constant without a type that is a whole number or a sum is a `u64`, and a suffix such as `10i32` does not change that. Write the type.
 - A constant with a whole-number type fits itself to the type that a use asks for, without a range check: with `const E: i64 = -1`, `let d: u64 = E` is 18446744073709551615.
 - `%` on floats works in a function body and not in a constant.
+- In a function body a constant without a type is a `u64`, so `-B / 2` there is 9223372036854775806 for `const B = 3`. Give the constant a type, or write the expression as a constant.
+- A function body does not refuse a shift by the width of the type or more: `let x: u32 = 1 << 32` builds, and its value depends on the processor.
 
 One suite computes 121 expressions as a constant and in a function body and compares the two:
 
