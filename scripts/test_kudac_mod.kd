@@ -1,0 +1,352 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for pure-Kuda `kuda mod` (keygen, pack, verify) using FIPS 204
+// ML-DSA-65 and SHA-256 Merkle trees.
+// Usage: kuda run scripts/test_kudac_mod.kd -- <path-to-kuda>
+var pool: [2097152]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func pjoin(a: str, b: str) -> str {
+    return cat(a, cat("/", b))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(fullPath: str, data: str) uses /fs:rw {
+    let res = fs.write_file(fullPath, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func readAll(path: str) -> str uses /fs:ro {
+    let f = fs.open_ro(path)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let st = used
+    var total: usize = 0
+    while true {
+        let r = fs.pread(fd, total as u64, pool[st + total..pool.len])
+        assert(r.err == 0)
+        if r.val == 0 {
+            break
+        }
+        total += r.val
+    }
+    used = st + total
+    return pool[st..used].as_str()
+}
+
+func kuda(args: []str) -> i32 uses /proc:exec {
+    var cmd: [16]str
+    cmd[0] = compiler
+    for i in 0..args.len {
+        cmd[1 + i] = args[i]
+    }
+    return run(compiler, cmd[1..1 + args.len])
+}
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failed += 1
+    println("FAIL {}: {}", name, detail)
+}
+
+func extractField(s: str, prefix: str) -> str {
+    var start: usize = 0
+    for i in 0..s.len + 1 {
+        if i < s.len && s[i] != 10u8 {
+            continue
+        }
+        let line = str.slice(s, start, i)
+        start = i + 1
+        if line.starts_with(prefix) {
+            return str.slice(line, prefix.len, line.len)
+        }
+    }
+    return ""
+}
+
+func extractJsonStr(s: str, key: str) -> str {
+    let needle = cat("\"", cat(key, "\":\""))
+    var i: usize = 0
+    while i + needle.len <= s.len {
+        if str.slice(s, i, i + needle.len) == needle {
+            let st = i + needle.len
+            var end = st
+            while end < s.len && s[end] != 34u8 {
+                end += 1
+            }
+            return str.slice(s, st, end)
+        }
+        i += 1
+    }
+    return ""
+}
+
+func replaceOnce(src: str, old: str, repl: str) -> str {
+    var i: usize = 0
+    while i + old.len <= src.len {
+        if str.slice(src, i, i + old.len) == old {
+            let head = str.slice(src, 0, i)
+            let tail = str.slice(src, i + old.len, src.len)
+            return cat(head, cat(repl, tail))
+        }
+        i += 1
+    }
+    return src
+}
+
+func testHelpAndUsage() uses /proc:exec, /io/stdout:wo {
+    let hArgs: [2]str = ["help", "mod"]
+    let hRc = kuda(hArgs)
+    let hOut = text()
+    report("kuda help mod succeeds", hRc == 0 && str.contains(hOut, "usage: kuda mod pack") && str.contains(hOut, "kuda mod verify") && str.contains(hOut, "kuda mod keygen"), hOut)
+    let badSub: [2]str = ["mod", "bogus"]
+    report("kuda mod bogus exits 2", kuda(badSub) == 2, text())
+    let noArg: [2]str = ["mod", "verify"]
+    report("kuda mod verify missing file exits 2", kuda(noArg) == 2, text())
+}
+
+func testKeygenAndRoundtrip() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    // 1. Keygen --out + --json
+    let keyPath = pjoin(folder, "author.key")
+    let kgArgs: [5]str = ["mod", "keygen", "--out", keyPath, "--json"]
+    let kgRc = kuda(kgArgs)
+    let kgOut = text()
+    let pkHex = extractJsonStr(kgOut, "pubkey")
+    report("keygen --out --json succeeds", kgRc == 0 && str.contains(kgOut, "\"algorithm\":\"ML-DSA-65\"") && str.contains(kgOut, "\"output\":") && pkHex.len == 3904, kgOut)
+    // Generate a second key for --pubkey mismatch check.
+    let key2Path = pjoin(folder, "other.key")
+    let kg2Args: [4]str = ["mod", "keygen", "--out", key2Path]
+    let kg2Rc = kuda(kg2Args)
+    let kg2Out = text()
+    let pk2Hex = extractField(kg2Out, "pubkey=")
+    report("keygen --out human succeeds", kg2Rc == 0 && str.contains(kg2Out, "ML-DSA-65") && pk2Hex.len == 3904, kg2Out)
+    // Keygen stdout --json
+    let kgStdArgs: [3]str = ["mod", "keygen", "--json"]
+    let kgStdRc = kuda(kgStdArgs)
+    let kgStdOut = text()
+    report("keygen stdout --json includes seed and pubkey", kgStdRc == 0 && extractJsonStr(kgStdOut, "seed").len == 64 && extractJsonStr(kgStdOut, "pubkey").len == 3904, kgStdOut)
+    // 2. Pure module pack + verify roundtrip (human & json)
+    let pureDir = pjoin(folder, "puremod")
+    assert(fs.mkdir_all(pureDir).err == 0)
+    save(pjoin(pureDir, "kuda.toml"), "[package]\nname = \"puremod\"\nversion = \"1.2.3\"\n")
+    save(pjoin(pureDir, "lib.kd"), "pkg puremod\n// uses /unsafe/raw\nfunc Add(a: i32, b: i32) -> i32 {\n    let s = \"func init() { } uses /fs:rw\"\n    return a + b\n}\n")
+    let archive1 = pjoin(folder, "pure1.kdmod")
+    let archive2 = pjoin(folder, "pure2.kdmod")
+    let pArgs: [8]str = ["mod", "pack", "--out", archive1, "--key", keyPath, "--json", pureDir]
+    let pRc = kuda(pArgs)
+    let pOut = text()
+    report("pack pure module --json", pRc == 0 && str.contains(pOut, "\"name\":\"puremod\"") && str.contains(pOut, "\"version\":\"1.2.3\"") && str.contains(pOut, "\"algorithm\":\"ML-DSA-65\"") && str.contains(pOut, "\"pure\":true") && str.contains(pOut, "\"zero_build_scripts\":true") && str.contains(pOut, "\"zero_ambient_init\":true") && str.contains(pOut, "\"caps\":[]"), pOut)
+    let p2Args: [7]str = ["mod", "pack", "--out", archive2, "--key", keyPath, pureDir]
+    let p2Rc = kuda(p2Args)
+    let p2Out = text()
+    report("pack pure module human", p2Rc == 0 && str.contains(p2Out, "packed ") && str.contains(p2Out, "pure=true"), p2Out)
+    report("pack with same --key is deterministic", readAll(archive1) == readAll(archive2), "archives differed")
+    // Verify human
+    let vhArgs: [3]str = ["mod", "verify", archive1]
+    let vhRc = kuda(vhArgs)
+    let vhOut = text()
+    report("verify pure module human", vhRc == 0 && str.contains(vhOut, "proven_benign"), vhOut)
+    // Verify --pure --json
+    let vjArgs: [5]str = ["mod", "verify", "--pure", "--json", archive1]
+    let vjRc = kuda(vjArgs)
+    let vjOut = text()
+    report("verify --pure --json passes on pure module", vjRc == 0 && str.contains(vjOut, "\"proven_benign\":true") && str.contains(vjOut, "\"pure\":true") && str.contains(vjOut, "\"sig_valid\":true") && str.contains(vjOut, "\"merkle_valid\":true") && str.contains(vjOut, "\"zero_build_scripts\":true") && str.contains(vjOut, "\"zero_ambient_init\":true"), vjOut)
+    // Verify --pubkey match & mismatch
+    let pmArgs: [6]str = ["mod", "verify", "--pubkey", pkHex, "--json", archive1]
+    let pmRc = kuda(pmArgs)
+    let pmOut = text()
+    report("verify --pubkey match passes", pmRc == 0 && str.contains(pmOut, "\"sig_valid\":true"), pmOut)
+    let pmmArgs: [6]str = ["mod", "verify", "--pubkey", pk2Hex, "--json", archive1]
+    let pmmRc = kuda(pmmArgs)
+    let pmmOut = text()
+    report("verify --pubkey mismatch rejected", pmmRc == 1 && str.contains(pmmOut, "\"sig_valid\":false") && str.contains(pmmOut, "\"proven_benign\":false"), pmmOut)
+    // Ephemeral key pack + verify
+    let ephArch = pjoin(folder, "eph.kdmod")
+    let eArgs: [5]str = ["mod", "pack", "--out", ephArch, pureDir]
+    let eRc = kuda(eArgs)
+    let evArgs: [3]str = ["mod", "verify", ephArch]
+    let evRc = kuda(evArgs)
+    report("pack/verify with ephemeral ML-DSA-65 key", eRc == 0 && evRc == 0, text())
+    // Tamper file byte -> merkle_valid=false
+    let orig = readAll(archive1)
+    let badFile = pjoin(folder, "tamper_file.kdmod")
+    save(badFile, replaceOnce(orig, "return a + b", "return a - b"))
+    let tfArgs: [4]str = ["mod", "verify", "--json", badFile]
+    let tfRc = kuda(tfArgs)
+    let tfOut = text()
+    report("verify rejects tampered file byte", tfRc == 1 && str.contains(tfOut, "\"merkle_valid\":false") && str.contains(tfOut, "\"proven_benign\":false"), tfOut)
+    // Tamper header field -> sig_valid=false
+    let badHdr = pjoin(folder, "tamper_hdr.kdmod")
+    save(badHdr, replaceOnce(orig, "version=1.2.3", "version=9.9.9"))
+    let thArgs: [4]str = ["mod", "verify", "--json", badHdr]
+    let thRc = kuda(thArgs)
+    let thOut = text()
+    report("verify rejects tampered header field", thRc == 1 && str.contains(thOut, "\"sig_valid\":false") && str.contains(thOut, "\"proven_benign\":false"), thOut)
+    // Tamper signature -> sig_valid=false
+    let sigHex = extractField(orig, "sig=")
+    assert(sigHex.len == 6618)
+    let firstCh = str.slice(sigHex, 0, 1)
+    let flip = if firstCh == "0" {
+        "1"
+    } else {
+        "0"
+    }
+    let badSigHex = cat(flip, str.slice(sigHex, 1, sigHex.len))
+    let badSig = pjoin(folder, "tamper_sig.kdmod")
+    save(badSig, replaceOnce(orig, cat("sig=", sigHex), cat("sig=", badSigHex)))
+    let tsArgs: [4]str = ["mod", "verify", "--json", badSig]
+    let tsRc = kuda(tsArgs)
+    let tsOut = text()
+    report("verify rejects tampered signature", tsRc == 1 && str.contains(tsOut, "\"sig_valid\":false") && str.contains(tsOut, "\"proven_benign\":false"), tsOut)
+    // Malformed archive
+    let badArch = pjoin(folder, "malformed.kdmod")
+    save(badArch, "NOT-A-KDMOD\n")
+    let bmArgs: [4]str = ["mod", "verify", "--json", badArch]
+    let bmRc = kuda(bmArgs)
+    let bmOut = text()
+    report("verify rejects malformed archive", bmRc == 1 && str.contains(bmOut, "\"proven_benign\":false"), bmOut)
+    // Raw 32-byte seed keyfile
+    let rawKey = pjoin(folder, "raw.seed")
+    let keyContent = readAll(keyPath)
+    let seedHex = extractField(keyContent, "seed=")
+    save(rawKey, cat(seedHex, "\n"))
+    let rawArch = pjoin(folder, "rawkey.kdmod")
+    let rpArgs: [7]str = ["mod", "pack", "--out", rawArch, "--key", rawKey, pureDir]
+    let rpRc = kuda(rpArgs)
+    report("pack accepts raw 32-byte hex seed", rpRc == 0 && readAll(rawArch) == orig, text())
+}
+
+func testPoliciesAndHazards() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    // 1. Capability-using module: passes without --pure, fails with --pure
+    let capDir = pjoin(folder, "capmod")
+    assert(fs.mkdir_all(capDir).err == 0)
+    save(pjoin(capDir, "kuda.toml"), "[package]\nname = \"capmod\"\nversion = \"0.2.0\"\n")
+    save(pjoin(capDir, "io.kd"), "pkg capmod\nfunc Say() uses /io/stdout:wo {\n    println(\"hi\")\n}\n")
+    let capArch = pjoin(folder, "cap.kdmod")
+    let cpArgs: [6]str = ["mod", "pack", "--out", capArch, "--json", capDir]
+    let cpRc = kuda(cpArgs)
+    let cpOut = text()
+    report("pack cap module reports pure=false", cpRc == 0 && str.contains(cpOut, "\"pure\":false") && str.contains(cpOut, "/io/stdout:wo"), cpOut)
+    let cvOkArgs: [4]str = ["mod", "verify", "--json", capArch]
+    let cvOkRc = kuda(cvOkArgs)
+    report("verify cap module passes without --pure", cvOkRc == 0, text())
+    let cvPureArgs: [5]str = ["mod", "verify", "--pure", "--json", capArch]
+    let cvPureRc = kuda(cvPureArgs)
+    let cvPureOut = text()
+    report("verify --pure rejects capability-using module", cvPureRc == 1 && str.contains(cvPureOut, "\"proven_benign\":false"), cvPureOut)
+    // 2. /unsafe module: rejected unless --allow-unsafe
+    let unDir = pjoin(folder, "unsafemod")
+    assert(fs.mkdir_all(unDir).err == 0)
+    save(pjoin(unDir, "raw.kd"), "pkg unsafemod\nfunc Peek() uses /unsafe/raw {\n}\n")
+    let unArch = pjoin(folder, "unsafe.kdmod")
+    let upArgs: [5]str = ["mod", "pack", "--out", unArch, unDir]
+    assert(kuda(upArgs) == 0)
+    let uvDenyArgs: [4]str = ["mod", "verify", "--json", unArch]
+    let uvDenyRc = kuda(uvDenyArgs)
+    let uvDenyOut = text()
+    report("verify rejects /unsafe without --allow-unsafe", uvDenyRc == 1 && str.contains(uvDenyOut, "/unsafe/raw"), uvDenyOut)
+    let uvAllowArgs: [5]str = ["mod", "verify", "--allow-unsafe", "--json", unArch]
+    let uvAllowRc = kuda(uvAllowArgs)
+    report("verify allows /unsafe with --allow-unsafe", uvAllowRc == 0, text())
+    // 3. Build script detection (zero_build_scripts=false)
+    let shDir = pjoin(folder, "shmod")
+    assert(fs.mkdir_all(shDir).err == 0)
+    save(pjoin(shDir, "lib.kd"), "pkg shmod\nfunc Ok() -> i32 { return 1 }\n")
+    save(pjoin(shDir, "build.sh"), "#!/bin/sh\necho hi\n")
+    let shArch = pjoin(folder, "sh.kdmod")
+    let spArgs: [6]str = ["mod", "pack", "--out", shArch, "--json", shDir]
+    let spRc = kuda(spArgs)
+    let spOut = text()
+    report("pack detects build.sh zero_build_scripts=false", spRc == 0 && str.contains(spOut, "\"zero_build_scripts\":false"), spOut)
+    let svArgs: [4]str = ["mod", "verify", "--json", shArch]
+    let svRc = kuda(svArgs)
+    let svOut = text()
+    report("verify flags build.sh zero_build_scripts=false", svRc == 1 && str.contains(svOut, "\"zero_build_scripts\":false") && str.contains(svOut, "\"proven_benign\":false"), svOut)
+    // 4. Ambient init hook detection (zero_ambient_init=false)
+    let initDir = pjoin(folder, "initmod")
+    assert(fs.mkdir_all(initDir).err == 0)
+    save(pjoin(initDir, "lib.kd"), "pkg initmod\nfunc init() {\n}\n")
+    let initArch = pjoin(folder, "init.kdmod")
+    let ipArgs: [6]str = ["mod", "pack", "--out", initArch, "--json", initDir]
+    let ipRc = kuda(ipArgs)
+    let ipOut = text()
+    report("pack detects ambient init zero_ambient_init=false", ipRc == 0 && str.contains(ipOut, "\"zero_ambient_init\":false"), ipOut)
+    let ivArgs: [4]str = ["mod", "verify", "--json", initArch]
+    let ivRc = kuda(ivArgs)
+    let ivOut = text()
+    report("verify flags ambient init zero_ambient_init=false", ivRc == 1 && str.contains(ivOut, "\"zero_ambient_init\":false") && str.contains(ivOut, "\"proven_benign\":false"), ivOut)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_mod.kd -- <kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    let tmpBase = os.env("TMPDIR") ?? "/tmp"
+    let base = cat(tmpBase, "/kuda-mod-test-")
+    var digits: [24]u8
+    var pid = os.pid()
+    var di = digits.len
+    while true {
+        di -= 1
+        digits[di] = 48u8 + ((pid % 10) as u8)
+        pid /= 10
+        if pid == 0 {
+            break
+        }
+    }
+    folder = cat(base, digits[di..digits.len].as_str())
+    let _ = fs.mkdir_all(folder)
+    testHelpAndUsage()
+    testKeygenAndRoundtrip()
+    testPoliciesAndHazards()
+    println("test_kudac_mod: {} passed, {} failed", cases - failed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
