@@ -4872,6 +4872,8 @@ struct FlowValue {
     result: u32,
     iter: bool,
     moved: bool,
+    truth: bool, // the result of a comparison, of && or ||, or of !
+    bare: bool, // the result of a comparison of what can be two numbers
     named: u32,
 }
 
@@ -7479,6 +7481,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         if ty_operand(src, value.named) {
             ty_report(n, "no operator ", "-", " for ", ty_text(value.named))
         }
+        fl_negated(src, first, lw_last[n], value)
         return value
     }
     if fl_sym(lw_next[first]) == fl_bind_tuple && fl_text(src, first) == "let" {
@@ -7579,10 +7582,10 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         ty_expect(value, want)
         let v = fl_visit(src, value, true)
         let shift = fl_text(src, op) == "<<=" || fl_text(src, op) == ">>="
-        if to == base && i < fl_count && !shift {
+        let plain = fl_text(src, op) == "="
+        if to == base && i < fl_count && !shift && (plain || fl_meet(src, op, to, fl_vars[i].value, value, v)) {
             fl_type_check(src, fl_vars[i].value.shape, v.shape, n)
         }
-        let plain = fl_text(src, op) == "="
         if plain {
             ty_check(want, ty_value(src, v), value)
         }
@@ -7596,6 +7599,8 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
             let read = fl_visit(src, to, false)
             if plain {
                 ty_check(read.named, ty_value(src, v), value)
+            } else if !fl_meet(src, op, to, read, value, v) {
+                fl_mixed(src, op, to, read, value, v)
             } else if ty_operand(src, read.named) || ty_operand(src, v.named) {
                 ty_arithmetic(fl_text(src, op), read, v, n)
             }
@@ -7798,6 +7803,10 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
                 }
                 if (op == "!" || op == "~") && ty_operand(src, part.named) {
                     ty_report(n, "no operator ", op, " for ", ty_text(part.named))
+                }
+                out.truth = op == "!"
+                if op == "~" {
+                    fl_negated(src, first, ch, part)
                 }
             }
         }
@@ -8404,6 +8413,13 @@ func fl_bin(src: []u8, n: u32) -> FlowValue {
     } else if ty_operand(src, a.named) || ty_operand(src, b.named) || ty_differs(a.named, b.named) {
         ty_arithmetic(op, a, b, n)
     }
+    let at = lw_next[lw_first[n]]
+    if !fl_meet(src, at, lw_first[n], a, lw_last[n], b) {
+        fl_mixed(src, at, lw_first[n], a, lw_last[n], b)
+    }
+    let both = fl_operand(src, a) == "bool" && fl_operand(src, b) == "bool"
+    out.truth = op == "&&" || op == "||" || fl_compares(op) || (fl_bitwise(op) && both)
+    out.bare = fl_compares(op) && fl_countable(src, lw_first[n], a) && fl_countable(src, lw_last[n], b)
     out.dim = fl_product(a.dim, b.dim, op, n)
     if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
         // The result has the operand type that can hold the other one.
@@ -8413,6 +8429,186 @@ func fl_bin(src: []u8, n: u32) -> FlowValue {
         }
     }
     return out
+}
+
+// A truth value and a number do not meet in one operator. The package compiler
+// has the same rule for every type, in standalone/truth.kd, and writes the same
+// message. This one also reads a file that is not compiled, and it judges only
+// the operands whose types the checker knows.
+const SEMA_MIXED: str = "incompatible operation: "
+
+// A note that starts so stands in place of the text of its code.
+func sema_note_alone(note: str) -> bool {
+    return note.starts_with(SEMA_MIXED)
+}
+
+func fl_bitwise(op: str) -> bool {
+    return op == "&" || op == "^" || op == "|"
+}
+
+func fl_compares(op: str) -> bool {
+    return op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+}
+
+// The name of the type of a value if it is a bool or a number, or no text. A
+// number without a suffix has only the name of its kind.
+func fl_operand(src: []u8, v: FlowValue) -> str {
+    if v.truth {
+        return "bool"
+    }
+    return fl_scalar_name(src, v.shape)
+}
+
+// The same for the value v of node n, which can also be the name of a package
+// variable or a constant that declares its type.
+func fl_declared(src: []u8, n: u32, v: FlowValue) -> str {
+    if v.truth || v.shape != 0 || fl_sym(n) != g_sym_identifier || fl_named(src, lw_start[n], lw_start[n] + cst_size[n]) {
+        return fl_operand(src, v)
+    }
+    let i = fl_package_name(src, lw_start[n], lw_start[n] + cst_size[n])
+    if i == fl_globals || fl_text(src, lw_next[fl_global[i]]) != ":" {
+        return ""
+    }
+    return fl_scalar_name(src, lw_next[lw_next[fl_global[i]]])
+}
+
+func fl_scalar_name(src: []u8, ty: u32) -> str {
+    let name = ty_primitive(fl_scalar(src, ty))
+    if name == "isize" {
+        return "i64"
+    }
+    if name == "bool" || name == "f32" || name == "f64" || name == "integer" || name == "float" || sema_integer(name) {
+        return name
+    }
+    return ""
+}
+
+// Whether the value v of node n can be a number, as far as it is known.
+func fl_countable(src: []u8, n: u32, v: FlowValue) -> bool {
+    let kind = fl_sym(v.shape)
+    if fl_operand(src, v) == "bool" || fl_scalar(src, v.shape) == "str" || fl_text(src, n) == "none" {
+        return false
+    }
+    if kind == fl_opt || kind == fl_ref || kind == fl_slice_type || kind == fl_array_type {
+        return false
+    }
+    let di = fl_lookup_type(src, v.shape)
+    return di == AST_SYM_NONE || (ast_kind[di] != AST_DECL_STRUCT && ast_kind[di] != AST_DECL_ENUM)
+}
+
+// Whether operator at, or the assignment `op=`, takes the values a and b of the
+// nodes left and right, as far as their types are known.
+func fl_meet(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowValue) -> bool {
+    let x = fl_declared(src, left, a)
+    let y = fl_declared(src, right, b)
+    if x != "bool" && y != "bool" {
+        return true
+    }
+    let op = fl_text(src, at)
+    if x == "" || y == "" || op == "&&" || op == "||" || op == "??" {
+        return true
+    }
+    return x == y && (fl_bitwise(op) || op == "==" || op == "!=" || op == "&=" || op == "^=" || op == "|=")
+}
+
+func fl_mixed(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowValue) {
+    let op = fl_text(src, at)
+    var y = fl_declared(src, right, b)
+    // This is what a number without a suffix is next to a bool.
+    if y == "integer" {
+        y = "i64"
+    } else if y == "float" {
+        y = "f64"
+    }
+    ty_size = 0
+    let _put = ty_put(SEMA_MIXED) && ty_put(fl_declared(src, left, a)) && ty_put(" ") && ty_put(op) && ty_put(" ") && ty_put(y)
+    let size = ty_size
+    if fl_bitwise(op) && !fl_advice(src, op, left, a, right, b) {
+        ty_size = size
+    }
+    fl_incompatible(at)
+}
+
+func fl_negated(src: []u8, at: u32, n: u32, v: FlowValue) {
+    if fl_declared(src, n, v) != "bool" {
+        return
+    }
+    ty_size = 0
+    let _put = ty_put(SEMA_MIXED) && ty_put(fl_text(src, at)) && ty_put("bool")
+    fl_incompatible(at)
+}
+
+// Report the operation that ty_buf describes.
+func fl_incompatible(at: u32) {
+    let slot = g_sema_diag_count
+    fl_diag(2015, at)
+    if slot != g_sema_diag_count {
+        sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+    }
+}
+
+// The second line of the message when a comparison next to `&`, `^` or `|` took
+// an operand that was meant for that operator.
+func fl_advice(src: []u8, op: str, left: u32, a: FlowValue, right: u32, b: FlowValue) -> bool {
+    let from = lw_start[left]
+    let next = lw_start[right]
+    let end = next + cst_size[right]
+    if end - from > FL_QUOTED || !ty_put("\n    this means ") {
+        return false
+    }
+    if fl_sym(left) == fl_binary && a.bare {
+        let half = lw_start[lw_last[left]]
+        return ty_put("(") && fl_quote(src, from, from + cst_size[left]) && ty_put(") ") && fl_quote(src, lw_start[lw_next[left]], end) && ty_put("; write ") && fl_quote(src, from, half) && ty_put("(") && fl_quote(src, half, end) && ty_put(")")
+    }
+    if fl_sym(right) == fl_binary && b.bare {
+        let half = lw_first[right]
+        return fl_quote(src, from, next) && ty_put("(") && fl_quote(src, next, end) && ty_put("); write (") && fl_quote(src, from, lw_start[half] + cst_size[half]) && ty_put(") ") && fl_quote(src, lw_start[lw_next[half]], end)
+    }
+    return false
+}
+
+// A quoted expression has at most this many bytes, as in standalone/truth.kd.
+const (
+    FL_QUOTED: u32 = 240
+    FL_BYTE_SPACE: u8 = 32
+    FL_BYTE_SLASH: u8 = 47
+    FL_BYTE_STAR: u8 = 42
+    FL_BYTE_QUOTE: u8 = 34
+    FL_BYTE_BACKSLASH: u8 = 92
+)
+
+// The source from..to. A line break or a comment becomes one space.
+func fl_quote(src: []u8, from: u32, to: u32) -> bool {
+    var i = from as usize
+    let end = to as usize
+    var gap = false
+    while i < end {
+        let c = src[i]
+        if c <= FL_BYTE_SPACE || (c == FL_BYTE_SLASH && i + 1 < end && (src[i + 1] == FL_BYTE_SLASH || src[i + 1] == FL_BYTE_STAR)) {
+            i = asi_skip_ws_comments(src, i as u32) as usize
+            gap = true
+            continue
+        }
+        if gap && !ty_put(" ") {
+            return false
+        }
+        gap = false
+        let start = i
+        i += 1
+        if c == FL_BYTE_QUOTE {
+            while i < end && src[i] != FL_BYTE_QUOTE {
+                if src[i] == FL_BYTE_BACKSLASH {
+                    i += 1
+                }
+                i += 1
+            }
+            i += 1
+        }
+        if i > end || !ty_put(str.from_bytes(src[start..i])) {
+            return false
+        }
+    }
+    return !gap || ty_put(" ")
 }
 
 func fl_vector_call(src: []u8, n: u32, name: str, first: u32, second: u32, last: u32) {
