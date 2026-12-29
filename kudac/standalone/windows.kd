@@ -1,0 +1,272 @@
+pkg main
+
+// The package compiler keeps its own AMD64 convention inside the image.
+// Only these stubs cross the Windows x64 ABI. The PE loader fills each
+// import address slot before the Kuda entry point runs.
+var windows: bool
+var windowsUnit: usize
+var winsockUnit: usize
+
+const (
+    PEPreferred: usize = 0x140000000
+    WinImageRegister: usize = 15
+    PEEntry: usize = 4096
+    // A fixed RVA beyond the code buffer lets every codegen pass use the
+    // same RIP-relative import call, even when a routine is emitted again.
+    PEImports: usize = 0x1000000
+    PEStack: usize = 0x4000000
+)
+var winNames: [1408]str
+var winCount: [11]usize
+
+func peSlots() -> usize { return winNames.len/winCount.len }
+func peTableBytes() -> usize { return winNames.len*8 }
+
+func windowsRuntimeUnit(unit: usize) -> bool {
+    return windows && unit != 0 && (unit == windowsUnit || unit == winsockUnit)
+}
+
+func windowsImport(f: usize) -> bool {
+    let d = funcs[f].decl
+    return decls[d].body == 0 && windowsRuntimeUnit(tokens[decls[d].name].unit)
+}
+
+func windowsDLL(id: usize) -> str {
+    if id == 1 { return "SHELL32.dll" }
+    if id == 2 { return "WS2_32.dll" }
+    if id == 3 { return "USER32.dll" }
+    if id == 4 { return "GDI32.dll" }
+    if id == 5 { return "XINPUT9_1_0.dll" }
+    if id == 6 { return "OPENGL32.dll" }
+    if id == 7 { return "WINMM.dll" }
+    if id == 8 { return "MSACM32.dll" }
+    if id == 9 { return "BCRYPT.dll" }
+    if id == 10 { return "IPHLPAPI.dll" }
+    return "KERNEL32.dll"
+}
+
+func windowsCallImport(dll: usize, name: str) {
+    let base = dll*peSlots()
+    var i = 0usize
+    while i < winCount[dll] && winNames[base+i] != name { i += 1 }
+    if i == winCount[dll] {
+        if i+1 >= peSlots() { full(pos,i,"Windows imports per library") }
+        winNames[base+i] = name
+        winCount[dll] += 1
+    }
+    raw(b"\xff\x15")
+    int32(PEImports+(base+i)*8-pc-4)
+}
+
+func windowsEntry() {
+    pc = PEEntry
+    // The entry never returns. Argument decoding is lazy in runtime/windows.kd.
+    raw(b"\x48\x83\xe4\xf0\x48\x89\xe5")
+    // Win64 preserves r15 across calls. lea r15,[rip+disp32] needs no fixup.
+    raw(b"\x4c\x8d\x3d"); int32(0-pc-4)
+}
+
+// All four register arguments have home slots, including unused ones.
+func windowsHome(f: usize) -> usize {
+    if funcs[f].args <= 4 { return 32 }
+    return align(funcs[f].args*8,16)
+}
+
+// r11 points to the normal Kuda argument block. The return value occupies
+// its first word. Realign rsp below the saved block pointer. The regular
+// frame-pointer epilogue discards both padding and home slots.
+func windowsStub(f: usize, name: str) {
+    let count = funcs[f].args
+    let token = decls[funcs[f].decl].name
+    let abi = tokens[token-2].word
+    if funcs[f].result != U64 || count > 12 { errorAt(token,"expected a Windows import with up to twelve word arguments and a word result") }
+    var dll = 0usize
+    if abi == "winsock" { dll = 2 }
+    else if abi != "windows" { errorAt(token,"unsupported Windows import ABI") }
+    else if name == "CommandLineToArgvW" { dll = 1 }
+    else if name == "SetDIBitsToDevice" || name == "ChoosePixelFormat" || name == "DescribePixelFormat" || name == "SetPixelFormat" || name == "SwapBuffers" { dll = 4 }
+    else if name.starts_with("gl") || name.starts_with("wgl") { dll = 6 }
+    else if name == "XInputGetState" { dll = 5 }
+    else if name.starts_with("waveOut") { dll = 7 }
+    else if name.starts_with("acmStream") { dll = 8 }
+    else if name == "GetIpAddrTable" { dll = 10 }
+    else if name == "BCryptGenRandom" { dll = 9 }
+    else if name == "GetPointerPenInfo" || name == "ScreenToClient" { dll = 3 }
+    else if name == "OpenClipboard" || name == "CloseClipboard" || name == "GetClipboardData" { dll = 3 }
+    else if name == "CreateWindowExW" || name == "DestroyWindow" || name == "GetDC" || name == "ReleaseDC" ||
+        name == "AdjustWindowRect" || name == "PeekMessageW" || name == "TranslateMessage" || name == "DispatchMessageW" ||
+        name == "IsWindow" || name == "GetForegroundWindow" || name == "SetWindowTextW" { dll = 3 }
+    raw(b"\x48\x83\xe4\xf0\x48\x83\xec")
+    byte(windowsHome(f))
+    let regs: [4]usize = [1,2,8,9]
+    for i in 0..count {
+        if formal[funcs[f].firstArg+i].ty != U64 { errorAt(token,"expected a Windows word argument") }
+        let arg = inMemory(11,(i+1)*8)
+        if i < regs.len { loadWord(regs[i],arg) }
+        else {
+            loadWord(0,arg)
+            storeWord(0,inMemory(4,i*8))
+        }
+    }
+    windowsCallImport(dll,name)
+    raw(b"\x4c\x8b\x5d\xf8\x49\x89\x03")
+}
+
+func windowsExit() {
+    // The generic exit path passes the status in edi.
+    raw(b"\x89\xf9\x48\x83\xe4\xf0\x48\x83\xec\x20")
+    windowsCallImport(0,"ExitProcess")
+    raw(b"\x0f\x0b")
+}
+
+// The fault reporter already placed four address/length pairs at rsi.
+// Neither this path nor its caller returns to the failing instruction.
+func windowsReport() {
+    raw(b"\x48\x83\xe4\xf0\x48\x83\xec\x30")
+    byte(0xb9); int32(0xfffffff4)
+    windowsCallImport(0,"GetStdHandle")
+    raw(b"\x48\x89\xc7\xbb\x04\x00\x00\x00")
+    let again = pc
+    raw(b"\x48\x89\xf9\x48\x8b\x16\x44\x8b\x46\x08")
+    raw(b"\x4c\x8d\x4c\x24\x28\x48\xc7\x44\x24\x20\x00\x00\x00\x00")
+    windowsCallImport(0,"WriteFile")
+    raw(b"\x48\x83\xc6\x10\xff\xcb")
+    branch(5,again)
+}
+
+func peZero(size: usize) {
+    if size > image.len-pc { full(pos,image.len,"bytes of PE data") }
+    for i in pc..pc+size { image[i] = 0 }
+    pc += size
+}
+
+func peSection(index: usize, name: str, address: usize, size: usize, file: usize, bytes: usize, flags: usize) {
+    let at = 392+index*40
+    for i in 0..name.len { image[at+i] = name[i] }
+    patch(at+8,size,4)
+    patch(at+12,address,4)
+    patch(at+16,bytes,4)
+    patch(at+20,file,4)
+    patch(at+36,flags,4)
+}
+
+// Each library receives a null-terminated row in both the import lookup
+// table and the import address table. Omit descriptors for unused DLLs.
+func peImports(start: usize) -> usize {
+    let directory = start+peTableBytes()
+    let lookupAt = align(directory+(winCount.len+1)*20,8)
+    peZero(lookupAt-start+peTableBytes())
+    var next = directory
+    for dll in 0..winCount.len {
+        if winCount[dll] == 0 { continue }
+        let row = dll*peSlots()*8
+        patch(next,PEImports+lookupAt-start+row,4)
+        patch(next+12,PEImports+pc-start,4)
+        patch(next+16,PEImports+row,4)
+        next += 20
+        raw(windowsDLL(dll).bytes())
+        byte(0)
+        for i in 0..winCount[dll] {
+            if pc%2 != 0 { byte(0) }
+            let name = winNames[dll*peSlots()+i]
+            patch(start+row+i*8,PEImports+pc-start,8)
+            patch(lookupAt+row+i*8,PEImports+pc-start,8)
+            peZero(2)
+            raw(name.bytes())
+            byte(0)
+        }
+    }
+    return next-directory+20
+}
+
+// Keep literal data in .text and the loader-adjusted pointers in .idata.
+// Code addresses each descriptor relative to r15. Only its first word
+// needs IMAGE_REL_BASED_DIR64, so the relocation list is already sorted.
+func peDescriptors(start: usize) -> usize {
+    peZero(align(pc,8)-pc)
+    let first = pc
+    for id in 1..textCount+1 {
+        if texts[id].address == 0 { continue }
+        let pointer = texts[id].address
+        texts[id].address = PEImports+pc-start
+        int64(PEPreferred+pointer-Base)
+        int64(texts[id].data.len)
+    }
+    for i in 0..references {
+        let r = referenced[i]
+        patch(r.from,texts[r.text].address+r.disp,4)
+    }
+    let reloc = pc
+    if first == reloc {
+        // No literals. Use a block of padding entries for a relocatable image.
+        int32(PEEntry); int32(12); int32(0)
+    }
+    var next = PEImports+first-start
+    let end = PEImports+reloc-start
+    while next < end {
+        let page = (next>>12)<<12
+        let block = pc
+        int32(page)
+        int32(0)
+        while next < end && next-page < 4096 {
+            patch(pc,0xa000+next-page,2)
+            pc += 2
+            next += 16
+        }
+        peZero(align(pc,4)-pc)
+        patch(block+4,pc-block,4)
+    }
+    return reloc
+}
+
+func finishPE() {
+    peZero(align(pc,512)-pc)
+    let imports = pc
+    let directorySize = peImports(imports)
+    let reloc = peDescriptors(imports)
+    let relocSize = pc-reloc
+    peZero(align(pc,512)-pc)
+    // The syntax checker borrowed the front of image before emission.
+    for i in 0..PEEntry { image[i] = 0 }
+    patch(0,0x5a4d,2)
+    patch(60,128,4)
+    patch(128,0x4550,4)
+    patch(132,0x8664,2)
+    patch(134,3,2)
+    patch(148,240,2)
+    patch(150,0x22,2)
+    let opt = 152usize
+    patch(opt,0x20b,2)
+    patch(opt+4,imports-PEEntry,4)
+    patch(opt+8,pc-imports,4)
+    patch(opt+12,bss,4)
+    patch(opt+16,PEEntry,4)
+    patch(opt+20,PEEntry,4)
+    patch(opt+24,PEPreferred,8)
+    patch(opt+32,4096,4)
+    patch(opt+36,512,4)
+    patch(opt+40,6,2)
+    patch(opt+48,6,2)
+    patch(opt+56,align(Data-Base+bss,4096),4)
+    patch(opt+60,PEEntry,4)
+    patch(opt+68,3,2)
+    patch(opt+70,0x8160,2)
+    // A Kuda function can reserve a large bounded array in one step.
+    // Commit the initial thread's whole stack so it cannot skip a guard page.
+    patch(opt+72,PEStack,8)
+    patch(opt+80,PEStack,8)
+    patch(opt+88,0x100000,8)
+    patch(opt+96,4096,8)
+    patch(opt+108,16,4)
+    patch(opt+120,PEImports+peTableBytes(),4)
+    patch(opt+124,directorySize,4)
+    patch(opt+152,PEImports+reloc-imports,4)
+    patch(opt+156,relocSize,4)
+    patch(opt+208,PEImports,4)
+    patch(opt+212,peTableBytes(),4)
+    // Windows requires contiguous mapped sections. The space up to the
+    // next fixed address is zero-filled by the loader, never by the file.
+    peSection(0,".text",PEEntry,PEImports-PEEntry,PEEntry,imports-PEEntry,0x60000020)
+    peSection(1,".idata",PEImports,Data-Base-PEImports,imports,pc-imports,0xc0000040)
+    peSection(2,".bss",Data-Base,bss,0,0,0xc0000080)
+}

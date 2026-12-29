@@ -1,0 +1,343 @@
+#!/usr/bin/env -S kuda run
+
+// Supply the standalone compiler. Build both Windows fixtures with no tools
+// on PATH. The Linux package test can check the images without a Windows VM.
+import std.path
+
+var output: [16384]u8
+
+var used: usize
+
+var compiler: str
+
+func invoke(bin: str, args: []str) -> i32 uses /proc:exec {
+    used = 0
+    let status = proc.run(bin, args, b"", output, &mut used, 20000)
+    assert(status.err == 0)
+    return status.val
+}
+
+func build(src: str, out: str, platform: str, option: str) -> i32 uses /proc:exec {
+    let args: [9]str = ["-i", "PATH=", compiler, "build", platform, option, "-o", out, src]
+    return invoke("/usr/bin/env", args)
+}
+
+func little(data: []u8, at: usize, width: usize) -> usize {
+    assert(at <= data.len && width <= data.len - at)
+    var value = 0usize
+    for i in 0..width {
+        value = value * 256 + (data[at + width - 1 - i] as usize)
+    }
+    return value
+}
+
+func word(data: []u8, at: usize) -> usize {
+    return little(data, at, 4)
+}
+
+func name(data: []u8, at: usize) -> str {
+    var end = at
+    while end < data.len && data[end] != 0 {
+        end += 1
+    }
+    assert(end < data.len && end > at)
+    return data[at..end].as_str()
+}
+
+// Directory entries, lookup tables and the initial contents of the import
+// address table all hold relative virtual addresses inside .idata.
+func imports(data: []u8, opt: usize, section: usize, network: bool) {
+    let base = word(data, section + 12)
+    let raw = word(data, section + 20)
+    let table = data[raw..raw + word(data, section + 16)]
+    let address = word(data, opt + 208) - base
+    let limit = address + word(data, opt + 212)
+    let directory = word(data, opt + 120) - base
+    assert(address < limit && limit <= table.len)
+    assert(word(data, opt + 124) == 60)
+    var exit = false
+    var writer = false
+    var file = false
+    var clocked = false
+    var args = false
+    var startup = false
+    var poll = false
+    var packet = false
+    for i in 0..2 {
+        let row = directory + i * 20
+        let library = name(table, word(table, row + 12) - base)
+        if i == 0 {
+            assert(library == "KERNEL32.dll")
+        } else if network {
+            assert(library == "WS2_32.dll")
+        } else {
+            assert(library == "SHELL32.dll")
+        }
+        var lookup = word(table, row) - base
+        var slot = word(table, row + 16) - base
+        assert(slot >= address && slot % 8 == 0 && lookup % 8 == 0)
+        while true {
+            assert(slot + 8 <= limit)
+            let entry = little(table, lookup, 8)
+            assert(little(table, slot, 8) == entry)
+            if entry == 0 {
+                break
+            }
+            let symbol = name(table, entry - base + 2)
+            if i == 0 {
+                exit = exit || symbol == "ExitProcess"
+                writer = writer || symbol == "WriteFile"
+                file = file || symbol == "CreateFileW"
+                clocked = clocked || symbol == "QueryPerformanceCounter"
+            } else {
+                args = args || symbol == "CommandLineToArgvW"
+                startup = startup || symbol == "WSAStartup"
+                poll = poll || symbol == "WSAPoll"
+                packet = packet || symbol == "sendto"
+            }
+            lookup += 8
+            slot += 8
+        }
+    }
+    for i in 40..60 {
+        assert(table[directory + i] == 0)
+    }
+    assert(exit && writer)
+    if network {
+        assert(startup && poll && packet)
+    } else {
+        assert(file && clocked && args)
+    }
+}
+
+// The loader rebases only the pointer in each literal descriptor. A program
+// with no literals still has a relocation block with two padding entries.
+func relocations(data: []u8) -> usize {
+    let pe = word(data, 60)
+    let opt = pe + 24
+    let base = little(data, opt + 24, 8)
+    assert(base > 0xffffffff && (little(data, pe + 22, 2) & 1) == 0)
+    assert((little(data, opt + 70, 2) & 0x160) == 0x160)
+    let text = base + word(data, opt + 20)
+    let end = text + word(data, opt + 4)
+    let section = opt + 280
+    let rva = word(data, section + 12)
+    let file = word(data, section + 20)
+    let first = word(data, opt + 152)
+    let limit = first + word(data, opt + 156)
+    assert(first >= rva && first < limit && limit <= rva + word(data, section + 16))
+    var block = first
+    var next = 0usize
+    var count = 0usize
+    while block < limit {
+        let start = file + block - rva
+        let page = word(data, start)
+        let size = word(data, start + 4)
+        assert(page % 4096 == 0 && size >= 12 && size % 4 == 0 && size <= limit - block)
+        for i in 4..size / 2 {
+            let item = little(data, start + i * 2, 2)
+            if item == 0 {
+                continue
+            }
+            let at = page + (item & 4095)
+            assert(item >> 12 == 10 && at >= rva && at + 16 <= first)
+            assert(count == 0 || at == next)
+            let field = file + at - rva
+            let target = little(data, field, 8)
+            assert(target >= text && target < end && little(data, field + 8, 8) <= end - target)
+            next = at + 16
+            count += 1
+        }
+        block += size
+    }
+    if count == 0 {
+        assert(limit == first + 12 && word(data, file + first - rva) == text - base)
+    } else {
+        assert(next == first)
+    }
+    return count
+}
+
+func layout(data: []u8, network: bool) {
+    assert(little(data, 0, 2) == 0x5a4d)
+    let pe = word(data, 60)
+    assert(word(data, pe) == 0x4550 && little(data, pe + 4, 2) == 0x8664)
+    assert(little(data, pe + 6, 2) == 3 && word(data, pe + 8) == 0)
+    assert(little(data, pe + 20, 2) == 240)
+    let opt = pe + 24
+    assert(little(data, opt, 2) == 0x20b && little(data, opt + 68, 2) == 3)
+    assert(relocations(data) > 0)
+    assert(word(data, opt + 32) == 4096 && word(data, opt + 36) == 512)
+    let stack = little(data, opt + 72, 8)
+    assert(stack >= 32 * 1024 * 1024 && stack == little(data, opt + 80, 8))
+    let labels: [3]str = [".text", ".idata", ".bss"]
+    let flags: [3]usize = [0x60000020, 0xc0000040, 0xc0000080]
+    var raw = word(data, opt + 60)
+    var rva = (raw + 4095) / 4096 * 4096
+    for i in 0..3 {
+        let section = opt + 240 + i * 40
+        assert(name(data, section) == labels[i] && word(data, section + 36) == flags[i])
+        let size = word(data, section + 8)
+        let bytes = word(data, section + 16)
+        // Windows requires adjacent mapped sections, even when their
+        // zero-filled tails have no corresponding bytes in the file.
+        assert(word(data, section + 12) == rva && size >= bytes)
+        if i < 2 {
+            assert(word(data, section + 20) == raw && bytes > 0 && bytes % 512 == 0)
+            if i == 0 {
+                let entry = word(data, opt + 16)
+                assert(entry >= rva && entry < rva + bytes)
+            }
+            raw += bytes
+        } else {
+            assert(bytes == 0 && word(data, section + 20) == 0)
+        }
+        rva += (size + 4095) / 4096 * 4096
+    }
+    assert(raw == data.len && rva == word(data, opt + 56))
+    imports(data, opt, opt + 280, network)
+}
+
+const Windows = "--platform=windows/amd64"
+
+const Native = "--target=native"
+
+func fixture(src: str, out: str, repeat: str, network: bool) uses /fs:rw, /proc:exec {
+    assert(build(src, out, Windows, Native) == 0)
+    let first = fs.mmap_ro(out)
+    assert(first.err == 0)
+    layout(first.val, network)
+    assert(build(src, repeat, Windows, Native) == 0)
+    let second = fs.mmap_ro(repeat)
+    assert(second.err == 0 && first.val.as_str() == second.val.as_str())
+    fs.munmap(second.val)
+    fs.munmap(first.val)
+    fs.unlink(repeat)
+    fs.unlink(out)
+}
+
+func reject(src: str, out: str, code: str, diagnostic: str) uses /fs:rw, /proc:exec {
+    let saved = fs.write_file(src, code.bytes())
+    assert(saved.err == 0 && saved.val == code.len)
+    assert(build(src, out, Windows, Native) == 2)
+    assert(output[..used].as_str().contains(diagnostic) && !fs.exists(out))
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    assert(os.argc() == 2)
+    compiler = os.argv(1)
+    let tmp: [3]str = ["-d", "-t", "kudac-windows.XXXXXXXX"]
+    assert(invoke("/usr/bin/mktemp", tmp) == 0 && used > 1 && output[used - 1] == 10)
+    var dir: [4096]u8
+    let n = used - 1
+    assert(n <= dir.len)
+    for i in 0..n {
+        dir[i] = output[i]
+    }
+    let root = dir[..n]
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    let src = (path.JoinInto(root, b"main.kd", a) ?? b"").as_str()
+    let out = (path.JoinInto(root, b"out.exe", b) ?? b"").as_str()
+    let other = (path.JoinInto(root, b"repeat.exe", c) ?? b"").as_str()
+    assert(src.len != 0 && out.len != 0 && other.len != 0)
+    fixture("scripts/testdata/windows_io.kd", out, other, false)
+    let loopback = "scripts/testdata/windows_net.kd"
+    fixture(loopback, out, other, true)
+    // Exercise the same stream semantics on the release host. Sealing
+    // must retain both the operation and the recvfrom system call.
+    if !os.arm64() && !os.darwin() && !os.windows() {
+        var d: [4096]u8
+        let report = (path.JoinInto(root, b"out.exe.seal.json", d) ?? b"").as_str()
+        assert(report.len != 0)
+        assert(build(loopback, out, "--platform=linux/amd64", "--seal=seccomp") == 0)
+        let seal = fs.mmap_ro(report)
+        assert(seal.err == 0 && seal.val.as_str().contains("\"try_peek\"") && seal.val.as_str().contains("\"recvfrom\""))
+        assert(seal.val.as_str().contains("\"try_write\"") && seal.val.as_str().contains("\"sendto\""))
+        fs.munmap(seal.val)
+        let empty: [0]str = []
+        assert(invoke(out, empty) == 0)
+        fs.unlink(report)
+        fs.unlink(out)
+    }
+    println("PASS windows/amd64 PE32+ layout, ASLR, deterministic I/O and network imports")
+    assert(build("scripts/testdata/windows_window.kd", out, Windows, Native) == 0)
+    let desktop = fs.mmap_ro(out)
+    assert(desktop.err == 0)
+    let image = desktop.val.as_str()
+    assert(image.contains("USER32.dll") && image.contains("GDI32.dll") && image.contains("XINPUT9_1_0.dll"))
+    assert(image.contains("SetDIBitsToDevice") && image.contains("XInputGetState"))
+    assert(image.contains("GetPointerPenInfo") && image.contains("ScreenToClient"))
+    assert(image.contains("GetIpAddrTable") && image.contains("BCryptGenRandom"))
+    assert(image.contains("GetClipboardData") && image.contains("GlobalSize") && image.contains("CloseClipboard"))
+    fs.munmap(desktop.val)
+    fs.unlink(out)
+    reject(src, out, "pkg app\nfunc main() { window.close() }", "missing capability: main needs /window")
+    reject(src, out, "pkg app\nfunc main() { var b: [4]u8; let n = window.paste_text(b[..]) }", "missing capability: main needs /window")
+    assert(build("scripts/testdata/windows_mesh.kd", out, Windows, Native) == 0)
+    let surface = fs.mmap_ro(out)
+    assert(surface.err == 0)
+    let graphics = surface.val.as_str()
+    assert(graphics.contains("OPENGL32.dll") && graphics.contains("wglCreateContext"))
+    assert(graphics.contains("glDrawElements") && graphics.contains("SwapBuffers"))
+    fs.munmap(surface.val)
+    fs.unlink(out)
+    reject(src, out, "pkg app\nfunc main() { window.accelerate() }", "missing capability: main needs /window")
+    println("PASS windows desktop and graphics imports and window capability")
+    assert(build("scripts/testdata/windows_audio.kd", out, Windows, Native) == 0)
+    let sound = fs.mmap_ro(out)
+    assert(sound.err == 0)
+    let mixer = sound.val.as_str()
+    assert(mixer.contains("WINMM.dll") && mixer.contains("MSACM32.dll"))
+    assert(mixer.contains("waveOutWrite") && mixer.contains("acmStreamConvert"))
+    fs.munmap(sound.val)
+    fs.unlink(out)
+    reject(src, out, "pkg app\nfunc main() { audio.close() }", "missing capability: main needs /audio")
+    println("PASS Windows audio imports and device capability")
+    reject(src, out, "pkg app\nextern \"windows\" func GetTickCount64() -> usize;\nfunc main() { let n = GetTickCount64() }", "a foreign call outside Windows runtime")
+    reject(src, out, "pkg app\nextern \"winsock\" func socket(a: usize, b: usize, c: usize) -> usize;\nfunc main() { let n = socket(1,2,3) }", "a foreign call outside Windows runtime")
+    reject(src, out, "pkg app\nfunc main() { par { {} {} } }", "par on windows/amd64")
+    reject(src, out, "pkg app\nfunc main() { let c = chan<i32>(3) }", "chan on windows/amd64")
+    reject(src, out, "pkg app\nfunc main() { let fd = fs.open_ro(\"test\") }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() { let fd = net.listen(\"127.0.0.1:12345\") }", "KD4201")
+    reject(src, out, "pkg app\n@budget(stack=1B)\nfunc main() { var word: [2048]u8; word[2] = 3 }", "KD8003")
+    reject(src, out, "pkg app\n@realtime\nfunc say() uses /io/stdout:wo { println(\"hello\") }\nfunc main() uses /io/stdout:wo { say() }", "KD3405")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:wo { var b: [1]u8; let r = net.try_peek(0,b) }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() uses /net/udp:rw { var b: [1]u8; let r = net.try_peek(0,b) }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:ro { let r = net.try_peek(0,b\"x\") }", "KD2015")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:ro { let r = net.try_peek(0) }", "KD2006")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:ro { let r = net.try_write(0,b\"x\") }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() uses /net/udp:rw { let r = net.try_write(0,b\"x\") }", "KD4201")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:wo { let r = net.try_write(0,1) }", "KD2015")
+    reject(src, out, "pkg app\nfunc main() uses /net/tcp:wo { let r = net.try_write(0) }", "KD2006")
+    reject(src, out, "pkg app\n@realtime\nfunc main() uses /net/tcp:wo { let r = net.try_write(0,b\"x\") }", "KD3405")
+    reject(src, out, "pkg app\n@realtime\nfunc main() uses /net/tcp:ro { var b: [1]u8; let r = net.try_peek(0,b) }", "KD3405")
+    // macOS has the network, so the realtime rule refuses the same program there.
+    assert(build(src, out, "--platform=darwin/arm64", Native) == 2 && !fs.exists(out))
+    assert(output[..used].as_str().contains("KD3405"))
+    let clockProbe = "pkg app\n@realtime\nfunc tick() -> u64 uses /clock:ro { return clock.mono_ns() }\nfunc main() uses /clock:ro { let n = tick() }"
+    let saved = fs.write_file(src, clockProbe.bytes())
+    assert(saved.err == 0 && saved.val == clockProbe.len)
+    let disabled: [4]str = ["--seal", "--tape", "--instrument=counts", "--facts"]
+    for option in disabled {
+        assert(build(src, out, Windows, option) == 2 && !fs.exists(out))
+        assert(output[..used].as_str().contains("is not supported on windows/amd64"))
+    }
+    assert(build(src, out, "--platform=windows/arm64", Native) == 2 && !fs.exists(out))
+    assert(output[..used].as_str().contains("unsupported --platform=windows/arm64"))
+    assert(build(src, out, Windows, Native) == 0)
+    let clockImage = fs.mmap_ro(out)
+    assert(clockImage.err == 0 && relocations(clockImage.val) == 0)
+    fs.munmap(clockImage.val)
+    fs.unlink(out)
+    assert(build(src, other, "--platform=linux/amd64", Native) == 0)
+    let elf = fs.mmap_ro(other)
+    assert(elf.err == 0 && word(elf.val, 0) == 0x464c457f)
+    fs.munmap(elf.val)
+    fs.unlink(other)
+    fs.unlink(src)
+    let remove: [1]str = [root.as_str()]
+    assert(invoke("/bin/rmdir", remove) == 0)
+    println("PASS Windows runtime boundaries, unsupported options and realtime clock")
+}

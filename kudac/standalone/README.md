@@ -738,11 +738,51 @@ It defaults to the host platform. Each compiler can emit all targets.
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
 ./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
+./bin/kuda build --platform=windows/amd64 -o ./hello.exe examples/hello_cell.kd
 ```
 
 The third program is for macOS on Apple Silicon. See
 [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
 `./bin/kuda targets` prints the platforms and what each one leaves out.
+
+The Windows package target emits a PE32+ executable directly. It uses
+Windows system libraries for Unicode paths and arguments, redirected
+streams, memory maps, clocks and Winsock TCP and UDP. No C toolchain or
+Windows SDK is needed to build it. Use numeric addresses such as
+`127.0.0.1:8080` or `[::1]:8080`. A process can open up to 1,024 sockets
+and poll up to 256 at once.
+
+On Linux and Windows, `net.try_peek(fd, dst)` copies up to `dst.len`
+bytes from a TCP stream without consuming them or waiting for more. Like
+`net.read`, it needs `/net/tcp:ro` or broader read access. With a nonempty
+buffer, error 11 means no bytes are ready and a successful count of zero
+means the peer has finished sending. An empty buffer always returns zero.
+
+For a fixed-length HTTP request, call `web.ReadFixedHead(fd, buf, timeoutMs)`
+from `x.web`. Validate the route, permissions and declared length first.
+A state of 0 means a body is pending. Pass the same bytes at the start
+of a large enough buffer to `web.ReadFixedBody(fd, buf, head, timeoutMs)`.
+Read `buf[msg.body..msg.used]` only on state 1. Each read has its own
+timeout. Close after one request. These helpers reject chunked input.
+
+Use `fs.open_new(path)` to create a file without replacing existing data.
+On Linux and Windows it returns error 17 if the name is already in use.
+Linux requests mode `0600`. Close the returned descriptor after writing.
+
+Use `os.windows()` to test the target. For a path from the command line,
+`std.path.ToSlash(name, buf)` converts Windows separators to slashes. It
+returns the original string on Unix or when no conversion is needed.
+A nonempty input returns an empty string if conversion needs a larger
+buffer. Validate project members separately from this conversion.
+
+File replacement uses write-through moves.
+Directory sync checks the directory but cannot flush it as on Linux.
+
+Windows builds are single-threaded. The compiler rejects `par`, `chan`,
+`alt`, Linux syscall policies, tape, facts and instruction counts on this
+target. Only the bundled runtime can declare Windows imports. The image
+opts into high-entropy address space layout randomization (ASLR). Windows
+commits a 64 MiB stack at startup.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.

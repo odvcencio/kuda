@@ -197,8 +197,70 @@ func fixture(compiler: str, arm: bool, qemu: str, prefix: str) -> bool uses /pro
             return false
         }
     }
+    // The standalone driver supplies descriptor operations. The positional
+    // numeric backend above exercises the existing whole-file operations.
+    let privateSrc = """
+        pkg fresh
+        func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+            let fd = fs.open_new(os.argv(1))?
+            defer fs.close(fd)
+            let size = fs.pwrite(fd, 0, b"retained")?
+            fs.fsync(fd)?
+            println("private {}", size)
+            return 0
+        }
+        """
+    var privateBuf: [1024]u8
+    let fresh = j2(privateBuf, prefix, "-private")
+    var dataSrc: [1024]u8
+    let freshSrc = j2(dataSrc, prefix, "-private.kd")
+    var target = "--platform=linux/amd64"
+    if arm {
+        target = "--platform=linux/arm64"
+    }
+    let standalone: [8]str = ["-i", "PATH=", compiler, "build", target, "-o", fresh, freshSrc]
+    if !write(freshSrc, privateSrc.bytes()) || !build("/usr/bin/env", standalone) || !elf(fresh, arm) {
+        return false
+    }
+    let unsignedCasts = """
+        pkg unsigned_casts
+        func exact(a: u64, b: u64, da: u64, db: u32) -> bool {
+            let x = a as usize
+            let y = b as usize
+            return math.f64_bits(a as f64) == da && math.f64_bits(x as f64) == da &&
+                math.f32_bits(b as f32) == db && math.f32_bits(y as f32) == db
+        }
+        func probe(base: u64, signed: i64) -> i32 {
+            // Halfway between consecutive floats near 2^63. Each adjacent odd
+            // integer must round once, even when its low bit breaks a tie.
+            let d = 0x43e0000000000000u64
+            let f = 0x5f000000u32
+            let h = 1u64 << 39
+            if !exact(base + 1024, base + h, d, f) { return 1 }
+            if !exact(base + 1025, base + h + 1, d + 1, f + 1) { return 2 }
+            if !exact(base + 3071, base + h * 3 - 1, d + 1, f + 1) { return 3 }
+            if !exact(base + 3072, base + h * 3, d + 2, f + 2) { return 4 }
+            let last = 0xffffffffffffffffu64
+            if !exact(last, last, 0x43f0000000000000u64, 0x5f800000u32) { return 5 }
+            if (signed as f64) != -7.0 || (signed as f32) != -7.0f32 { return 6 }
+            return 0
+        }
+        func main() -> i32 { return probe(1u64 << 63, -7) }
+        """
+    // The rejection tests reuse src as a program that requires host I/O.
+    var castSource: [1024]u8
+    let castPath = j2(castSource, prefix, "-casts.kd")
+    var castBuf: [1024]u8
+    let castExe = j2(castBuf, prefix, "-casts")
+    let casts: [8]str = ["-i", "PATH=", compiler, "build", target, "-o", castExe, castPath]
+    if !write(castPath, unsignedCasts.bytes()) || !build("/usr/bin/env", casts) || !elf(castExe, arm) {
+        return false
+    }
     if arm && qemu.len == 0 {
         return true
+    }
+    if !expect(qemu, castExe, "", "", 0, "") {
+        return false
     }
     if !expect(qemu, multiline, "", "", 0, "0:first\tword\n\n  next!\n") || !expect(qemu, hello, "", "", 0, "HELLO_NATIVE_OK\ndiagnostic\n") || !expect(qemu, fmt, "", "", 0, "numbers -27 -9223372036854775808 18446744073709551615 -12 4294967295 0\nbcd 6 98 true true false\n3 75 K 0\n") || !expect(qemu, args, "one", "two words", 0, "3 one two words 0 true\n") || !expect(qemu, bounds, "index", "", 70, "index out of range\n") || !expect(qemu, bounds, "lo", "", 70, "slice bounds out of range\n") || !expect(qemu, bounds, "hi", "", 70, "slice bounds out of range\n") || !expect(qemu, bounds, "empty", "", 70, "index out of range\n") {
         return false
@@ -213,22 +275,32 @@ func fixture(compiler: str, arm: bool, qemu: str, prefix: str) -> bool uses /pro
     let input = j2(ib, prefix, "-in")
     let output = j2(ob, prefix, "-out")
     let exe = j2(eb, prefix, "-exe")
+    var pb: [1024]u8
+    let privateFile = j2(pb, prefix, "-new")
     let content = "line 1\nnext\n"
-    if !expect(qemu, wc, input, output, 2, "exists false\n") || fs.exists(output) || !expect(qemu, wc, longPath[..].as_str(), output, 36, "exists false\n") || !write(input, str.as_bytes(content)) || !write(output, b"old longer content") || !expect(qemu, wc, input, output, 0, "exists true\n2 lines 12 bytes full 27\n") || !expect(qemu, create, exe, "original", 0, "created 8\n") || !expect(qemu, create, exe, "replacement", 17, "") {
+    if !expect(qemu, wc, input, output, 2, "exists false\n") || fs.exists(output) || !expect(qemu, wc, longPath[..].as_str(), output, 36, "exists false\n") || !write(input, str.as_bytes(content)) || !write(output, b"old longer content") || !expect(qemu, wc, input, output, 0, "exists true\n2 lines 12 bytes full 27\n") || !expect(qemu, fresh, privateFile, "", 0, "private 8\n") || !expect(qemu, fresh, privateFile, "", 17, "") || !expect(qemu, create, exe, "original", 0, "created 8\n") || !expect(qemu, create, exe, "replacement", 17, "") {
         return false
     }
     var expected: [1200]u8
     if !expect(qemu, example, input, "", 0, j2(expected, input, ": 2 lines, 12 bytes\n")) {
         return false
     }
+    let privateMode: [3]str = ["-c", "%a", privateFile]
     let mode: [3]str = ["-c", "%a", exe]
     var buf: [128]u8
     var n: usize
+    if run("/usr/bin/stat", privateMode, buf, &mut n) != 0 || buf[0..n].as_str() != "600\n" {
+        return false
+    }
     if run("/usr/bin/stat", mode, buf, &mut n) != 0 || buf[0..n].as_str() != "700\n" {
         return false
     }
     arena files(1024) {
         let copied = fs.read_file(files, output) ?? b""
+        let owned = fs.read_file(files, privateFile) ?? b""
+        if owned.as_str() != "retained" {
+            return false
+        }
         let saved = fs.read_file(files, exe) ?? b""
         if copied.as_str() != content || saved.as_str() != "original" {
             return false

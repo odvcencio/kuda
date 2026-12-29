@@ -1986,8 +1986,17 @@ var g_asi_brace: [256]u8
 
 var g_asi_paren: [64]u8
 
+// Parentheses suppress statement boundaries in a call, but not inside a
+// callback body. Save its enclosing expression on the same bounded stack as
+// the braces. Only the outermost parenthesis can carry a declaration kind.
+struct AsiOuter {
+    depth: u32, parens: u32, angles: u32, group: u8,
+    attr: bool, attr_name: bool, pkg_imp: bool, importing: bool,
+    first: bool, keyword: bool, value_rhs: bool, match_alt: bool,
+    implementation: bool, record: bool, function: bool, arrow: bool, nonvoid: bool,
+}
+var g_asi_outer: [256]AsiOuter
 var g_asi_len: u32 = 0
-
 var g_asi_overflow: bool = false
 
 func asi_overflow() -> bool {
@@ -2169,7 +2178,8 @@ func asi_next_continues(src: []u8, start_pos: u32) -> bool {
 // g_asi_brace frame bits: bit 0 = nonStmt ({struct,enum,cap,match,alt,.{}),
 //                         bit 1 = semiAfterClose (.{ struct-lit or value block),
 //                         bit 2 = allowTail (value block / match arm / non-void func),
-//                         bit 3 = explicit statement enclosing a literal or match.
+//                         bit 3 = explicit statement enclosing a literal or match,
+//                         bit 4 = callback suspended an enclosing expression.
 // An immutable tuple binding begins with a name followed by a comma.
 // A declaration group begins with a declaration instead. Decide before
 // scanning the group so ASI also handles multiline destructuring.
@@ -2235,6 +2245,7 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
     var const_arg = false
     var next_arg = n
     var brace_sp: u32 = 0
+    var callback_open = n
     var prev_can_end: bool = false
     var prev_end_out: u32 = 0
     var prev_was_id: bool = false
@@ -2705,14 +2716,35 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             prev_was_id = false
             continue
         }
+        // A lambda block follows the closing parameter bar. Look past
+        // comments as well as newlines, without scanning literal contents.
+        if c == 124u8 && paren_depth > 0u32 {
+            callback_open = asi_skip_ws_comments(src, i + 1u32)
+        }
         if c == 123u8 {
+            let callback = i == callback_open
             asi_write(dst, c)
-            i += 1
-            if paren_depth == 0 {
-                angle_depth = 0u32
+            i = i + 1u32
+            if brace_sp == 256u32 {
+                g_asi_overflow = true
+                table_full(FULL_NEST, 256u32, i)
+                break
             }
-            var fbits: u8 = 0
-            if brace_sp > 0u32 && (g_asi_brace[(brace_sp - 1) as usize] & 1u8) != 0u8 {
+            var fbits: u8 = 0u8
+            if callback {
+                g_asi_outer[brace_sp] = AsiOuter.{
+                    depth: paren_depth, parens: paren_kind_sp, angles: angle_depth, group: g_asi_paren[0],
+                    attr: in_attr, attr_name: attr_saw_name, pkg_imp: stmt_is_pkg_imp, importing: stmt_is_import,
+                    first: stmt_has_first, keyword: stmt_is_stmt_kw, value_rhs: stmt_is_value_rhs,
+                    match_alt: stmt_is_match_or_alt, implementation: stmt_is_impl, record: stmt_is_struct_enum_cap,
+                    function: stmt_is_func, arrow: stmt_saw_arrow, nonvoid: stmt_arrow_not_void,
+                }
+                paren_depth = 0
+                paren_kind_sp = 0
+                in_attr = false
+                attr_saw_name = false
+                fbits = 4u8 | 16u8
+            } else if brace_sp > 0u32 && (g_asi_brace[(brace_sp - 1u32) as usize] & 1u8) != 0u8 {
                 // Inside match/alt arm `=> { ... }`
                 fbits = 4u8
             } else if stmt_is_struct_enum_cap || stmt_is_match_or_alt {
@@ -2727,11 +2759,7 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             } else if stmt_is_func && stmt_saw_arrow && stmt_arrow_not_void {
                 fbits = 4u8
             }
-            if brace_sp == 256u32 {
-                g_asi_overflow = true
-                table_full(FULL_NEST, 256u32, i)
-                break
-            }
+            if paren_depth == 0u32 { angle_depth = 0u32; }
             g_asi_brace[brace_sp as usize] = fbits
             brace_sp += 1
             if paren_depth == 0 {
@@ -2769,6 +2797,26 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             if brace_sp > 0u32 {
                 brace_sp -= 1
                 closed_bits = g_asi_brace[brace_sp as usize]
+            }
+            if (closed_bits & 16u8) != 0u8 {
+                let outer = g_asi_outer[brace_sp]
+                paren_depth = outer.depth
+                paren_kind_sp = outer.parens
+                angle_depth = outer.angles
+                g_asi_paren[0] = outer.group
+                in_attr = outer.attr
+                attr_saw_name = outer.attr_name
+                stmt_is_pkg_imp = outer.pkg_imp
+                stmt_is_import = outer.importing
+                stmt_has_first = outer.first
+                stmt_is_stmt_kw = outer.keyword
+                stmt_is_value_rhs = outer.value_rhs
+                stmt_is_match_or_alt = outer.match_alt
+                stmt_is_impl = outer.implementation
+                stmt_is_struct_enum_cap = outer.record
+                stmt_is_func = outer.function
+                stmt_saw_arrow = outer.arrow
+                stmt_arrow_not_void = outer.nonvoid
             }
             if paren_depth > 0u32 {
                 prev_can_end = true

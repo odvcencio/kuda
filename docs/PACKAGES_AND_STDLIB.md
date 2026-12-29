@@ -64,7 +64,7 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 
 | Directory | Use | Modules or packages |
 |---|---|---|
-| `stdlib/*.kd` | 35 modules imported as `std.*` | `aead`, `bigmod`, `cbor`, `collections`, `core`, `crypto`, `csv`, `decimal`, `ec`, `flate`, `http`, `https`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `scene`, `sci`, `selena`, `sha512`, `sort`, `space`, `tar`, `task`, `text`, `time`, `tls`, `toml`, `wire`, `x25519`, `x509`, `xml` |
+| `stdlib/*.kd` | 37 modules imported as `std.*` | `aead`, `bigmod`, `cbor`, `collections`, `core`, `crypto`, `csv`, `decimal`, `ec`, `flate`, `fs`, `http`, `https`, `json`, `keyframes`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `scene`, `sci`, `selena`, `sha512`, `sort`, `space`, `tar`, `task`, `text`, `time`, `tls`, `toml`, `wire`, `x25519`, `x509`, `xml` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
 
 Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
@@ -193,6 +193,73 @@ for kg·m². These properties describe the tessellation at the chosen tolerance.
 Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
 [standalone library manifest](../kudac/standalone/native.libs) lists the
 sources embedded in the compiler.
+
+An array length can name a constant from another module. For example,
+after `import std.keyframes`, `var values: [keyframes.MaxValue]u8`
+reserves one byte per level below the maximum. Changes to the published
+limit also change the array size at compile time.
+
+### Interpolate a control at another sample rate
+
+Use `std.keyframes` to read a control at an absolute time. For example,
+a one-second ramp from 0% to 100% reaches 50% at sample 22,050 of a
+44.1 kHz output. The control points use a 48 kHz clock.
+
+```kuda
+pkg example
+import std.keyframes
+
+func main() -> i32 {
+    let points: [2]keyframes.Point = [
+        keyframes.Point.{ Frame: 0, Value: 0 },
+        keyframes.Point.{ Frame: 48000, Value: 100 },
+    ]
+    var cursor = 0usize
+    if !keyframes.Valid(points) {
+        return 1
+    }
+    let ratio = keyframes.SampleRatio(points, 22050, 44100, 100, &mut cursor)
+    if ratio != 0.5 {
+        return 2
+    }
+    return 0
+}
+```
+
+Validate the points once. Frames are strictly increasing `u32` values.
+Each control value ranges from 0 to 10,000. For another time base,
+`Evaluate(points, clock, rate, divisor, &mut cursor)` samples at
+`clock / rate` in the points' frame units. Both functions divide the
+interpolated result by `divisor` and hold the nearest endpoint outside
+the range. Use a rate from 1 to 384,000 and a divisor from 1 to 10,000.
+
+Give each reader its own cursor. It follows sequential reads and can
+seek in either direction without a reset. The reader never allocates.
+
+To edit a lane, first pass an ordered gesture to
+`keyframes.Simplify(points, tolerance, scratch)`. The result is the
+number of points to keep from the beginning of `scratch`. At tolerance
+zero the reduced curve reproduces every sample exactly. At larger values,
+the maximum vertical error is bounded in the same units as the points.
+Both endpoints survive, even for a constant curve.
+
+Use `keyframes.Overlay(base, pass, fallback, final, dst)` to replace the
+inclusive interval from the first to the last point of the pass. The
+result keeps every exterior point. When needed, it inserts a guard one
+frame on either side, rounded to the nearest value unit. An empty base
+uses `fallback`. No guard follows the inclusive final frame.
+
+For several gestures, simplify each one separately. Concatenate the
+results in frame order and pass the index of each first point to
+`keyframes.OverlayMany(base, points, starts, fallback, final, dst)`.
+For example, `starts = [0, 3]` with five points replaces two intervals.
+The first uses points 0 through 2 and the second uses points 3 and 4.
+The lane between the gestures keeps its original points. A gap of one
+frame gets one guard sampled from the original lane.
+
+All three operations return `none` on invalid data or insufficient space.
+Supply separate slices. Discard partial scratch output if simplification
+fails. Both overlay operations check capacity before writing anything.
 
 ### Build a list, look up names and format a line
 

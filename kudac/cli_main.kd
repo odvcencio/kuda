@@ -78,6 +78,8 @@ func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac test [--list|--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|ptx|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
+    eprintln("       kudac build --target=browser (<in.kd> <out.js>|-o <out.js> <in.kd>) [blob.gtsv3raw]")
+    eprintln("       kudac check --target=browser [--json] <in.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity list [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity diff [--json] <old.kd> <new.kd> [blob.gtsv3raw]")
     eprintln("       kudac merge [--base <base.kd>] [--allow-cap-widening] [--check] [--json] [-o <out.kd>] <ours.kd> <theirs.kd> [blob.gtsv3raw]")
@@ -951,6 +953,35 @@ func cli_syntax(blob: []u8, raw: []u8, src: []u8, json: bool, errors: u32) -> i3
     return 1
 }
 
+// Both commands run the entire browser pass. Only a successful build writes
+// an artifact. Positions from the emitter refer to the normalized input.
+func cli_browser(blob: []u8, raw: []u8, src: []u8, out: str, json: bool, decls: u32) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let ok = browser_emit(blob, src)
+    if g_full != 0 { return cli_full(raw, src, json, "browser", decls) }
+    if !ok {
+        let p = cli_position(raw, cli_offset(raw, src, browser_offset()))
+        let message = browser_message()
+        if json {
+            doc_reset()
+            doc_put_json_span(message.bytes(), 0, message.len as u32)
+            print("{\"ok\":false,\"stage\":\"browser\",\"errors\":1,\"decls\":{},\"codes\":[],\"message\":\"{}\",\"locations\":[", decls, g_doc_buf[..doc_len()].as_str())
+            cli_position_json(p)
+            println("]}")
+        } else {
+            eprintln("{}:{}:{}: browser: {} (at byte {})", p.file, p.line, p.column, message, p.offset)
+        }
+        return 1
+    }
+    if out == "" { return cli_report(json, "browser", 0, decls) }
+    let data = browser_output()
+    let wrote = fs.write_file(out, data)
+    if wrote.err != 0 || wrote.val != data.len {
+        eprintln("kudac: cannot write {}", out)
+        return 2
+    }
+    return 0
+}
+
 func cli_source(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, out: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var normalized: []u8 = raw[0..0]
     if cmd == "check" || cmd == "preflight" || cmd == "verify" || cmd == "lint" {
@@ -1004,7 +1035,7 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
     }
     var sr: SemaSummary = sema_check(blob, src)
     if sr.ok && !g_sema_overflow {
-        let failed = vf_check_fusion(blob, src, cmd != "build" || direct)
+        let failed = vf_check_fusion(blob, src, backend != "browser" && (cmd != "build" || direct))
         if failed != 0 {
             sr.error_count += failed
             sr.ok = false
@@ -1048,11 +1079,14 @@ func cli_normalized(cmd: str, backend: str, flag: bool, blob: []u8, raw: []u8, o
             return cli_verify(blob, src, raw, json)
         }
     }
-    if !sr.ok || cmd == "check" {
+    if !sr.ok || (cmd == "check" && backend != "browser") {
         return cli_report_at(json, "sema", sr.error_count, ar.decl_count, raw, src)
     }
     if cmd == "verify" {
         return cli_verify(blob, src, raw, json)
+    }
+    if backend == "browser" {
+        return cli_browser(blob, raw, src, out, json, ar.decl_count)
     }
     let result: i32 = cli_build(backend, blob, src, out) ?? 2i32
     if result == 2 {
@@ -2683,6 +2717,10 @@ func cli_pkg(raw_path: str) -> !i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
+func cli_ends_with_kd(path: str) -> bool {
+    return path.len >= 3 && str.slice(path, path.len - 3, path.len) == ".kd"
+}
+
 func cli_ends_with_toml(path: str) -> bool {
     if path.len < 5 {
         return false
@@ -2817,6 +2855,7 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         println("gopkg")
         println("ptx")
         println("native")
+        println("browser")
         return 0
     }
     if argc < 3 {
@@ -2968,14 +3007,22 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         return cli_usage()
     }
     let arg: str = cli_arg(first)
-    let flag: bool = (diagnostic && arg == "--json") || (cmd == "fmt" && arg == "--check") || (cmd == "test" && arg == "--emit-harness")
+    var flag: bool = (diagnostic && arg == "--json") || (cmd == "fmt" && arg == "--check") || (cmd == "test" && arg == "--emit-harness")
     var backend: str = "bin"
     if flag || (cmd == "test" && arg == "--list") {
         first += 1
     }
+    if cmd == "check" && first < argc && cli_arg(first) == "--target=browser" {
+        backend = "browser"
+        first += 1
+        if !flag && first < argc && cli_arg(first) == "--json" {
+            flag = true
+            first += 1
+        }
+    }
     if cmd == "build" && arg.starts_with("--target=") {
         backend = str.slice(arg, 9, arg.len)
-        if backend != "bin" && backend != "wasm32" && backend != "gopkg" && backend != "ptx" && backend != "native" {
+        if backend != "bin" && backend != "wasm32" && backend != "gopkg" && backend != "ptx" && backend != "native" && backend != "browser" {
             eprintln("{}: unknown target {}", cli_program(), backend)
             return 2
         }
@@ -2992,6 +3039,13 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         }
         first += 1
     }
+    var input_index = first
+    var output_index = first + 1
+    if backend == "browser" && cmd == "build" && first < argc && cli_arg(first) == "-o" {
+        first = first + 1
+        output_index = first
+        input_index = first + 1
+    }
     var end: usize = first + 1
     if cmd == "build" {
         end += 1
@@ -3007,22 +3061,30 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         }
         i += 1
     }
-    let input: str = cli_arg(first)
+    let input: str = cli_arg(input_index)
+    if backend == "browser" && !cli_ends_with_kd(input) {
+        eprintln("{}: browser requires one .kd source file", cli_program())
+        return 2
+    }
     // A global can keep a view of argv. It cannot keep a view of a parameter.
-    cli_input_path = cli_arg(first)
+    cli_input_path = cli_arg(input_index)
     if cmd == "pkg" {
         let status: i32 = cli_pkg(input)?
         return status
     }
     var out: str = ""
     if cmd == "build" {
-        out = cli_arg(first + 1)
+        out = cli_arg(output_index)
+        if backend == "browser" && cli_ends_with_kd(out) {
+            eprintln("{}: browser output cannot be a .kd source file", cli_program())
+            return 2
+        }
         if out == input {
             return cli_usage()
         }
-        cli_target = first + 1
+        cli_target = output_index
         if cli_kept_count != 0 {
-            cli_target = cli_kept[first]
+            cli_target = cli_kept[output_index - 1]
         }
     }
     var grammar_path: str = "kuda.gtsv3raw"
