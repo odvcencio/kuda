@@ -1,14 +1,38 @@
 # Kuda Markup (`.kdm`)
 
-Kuda Markup is a language for web pages: HTML with components, loops and small interactive parts. **The `kuda` compiler does not build `.kdm` files.** This page shows how to write the same page in Kuda, and then explains the language, so that you can read and port the `.kdm` files in the repository.
+Put a `.kdm` file beside the Kuda sources in a package. Run `kuda check pages`, `kuda test pages` or build the application that imports `pages`. The native compiler reads the original component bytes for the source lock, then generates checked functions in memory. There is no extra code generation step.
 
-No `kuda` command reads a `.kdm` file. For example, `kuda web-build app.kdm -o dist` prints:
+```html
+package pages
 
-```text
-kuda web-build: KD2415 not supported by the native compiler yet: .kdm component app.kdm
+component Label(title: str) {<em>{title}</em>}
+component Card(title: str, href: []u8, count: usize) {
+  <article>
+    <style>em { font-weight: bold }</style>
+    <a href={href}><Label title={title} /></a>
+    <output>{count}</output>
+    <Slot />
+  </article>
+}
 ```
 
-The compiler that built `.kdm` is the Go-based compiler. It is retired. Its source is at the git tag `bootstrap-go-archive`, and its last release is v0.15.1.
+```kuda
+var out: [1024]u8
+let size = pages.RenderCard(out[..], b"<p>Ready</p>", b"", "A & B", b"/items", 2)
+if size <= out.len {
+    writer.Write(out[..size])
+}
+```
+
+The arguments are the destination, trusted HTML for the default slot, a reserved empty byte slice, then the props in declaration order. Pass only application-rendered HTML to the slot. A failed render returns `text.Bad()`. Discard the whole buffer on failure.
+
+- Props can be `str`, `[]u8`, `bool`, `usize`, `u32` or `i64`. A binding is a prop name in braces. Text and attribute values are escaped. Dynamic URL values also pass through `web.SafeHref`.
+- Put double quotes around static attributes. A dynamic prop supplies the entire attribute value. HTML names use lowercase. Close every non-void tag.
+- Declare a child earlier in the file. Pass its props by name in a self-closing tag. Unknown, missing, duplicate and mistyped props stop the build.
+- Put `<style>` inside the element it styles. Shimu and other consumers receive an implicit CSS `@scope` rooted at that parent. Browsers without `@scope` ignore these rules.
+- Files support up to 64 components, 12 props per component, 64 levels of HTML and 512 KiB of generated source. Use ordinary Kuda for loops, branching, event handlers and arbitrary expressions. The old standalone `web-build file.kdm` pipeline and template directives are outside this subset.
+
+For tools that receive content at runtime, pipe up to 256 KiB into `kuda md render -` or `kuda highlight --html -`. Both filters use the native Markdown and code renderers.
 
 ## Write the page in Kuda
 

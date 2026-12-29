@@ -66,7 +66,9 @@ usage: kuda lint [--strict] [--json] <file.kd>
 
 The last group of the list holds four commands that only the Go-based compiler had: `fix`, `miri`, `mod` and `verify-receipt`. That compiler is retired: its source is at the Git tag `bootstrap-go-archive`, and its last release is v0.15.1. `kuda` refuses these commands with status 2, says how to install the old compiler, and never starts it.
 
-Ten more of its commands have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. `kuda` treats them as any other unknown command.
+Use `kuda md render -` and `kuda highlight --html -` to render standard input. [Native markup](../../docs/KUDA_MARKUP.md) compiles `.kdm` components in packages.
+
+Eight more commands have no successor. `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` are unknown commands.
 
 `check`, `verify`, `build` and `run` accept `--no-cache` and ignore it, because this compiler has no cache.
 

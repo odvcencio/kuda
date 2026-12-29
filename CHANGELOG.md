@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Native package builds compile `.kdm` components with typed props, escaping, a default slot, child components and CSS scopes. `kuda md render -` and `kuda highlight --html -` render standard input.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
 
 ## [0.20.0] - 2026-12-29

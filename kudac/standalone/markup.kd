@@ -1,0 +1,518 @@
+pkg main
+
+// Lower a component file into ordinary checked Kuda before scanning the
+// package. Tokens keep borrowing storage, and the lock covers the input bytes.
+struct MarkupComponent {
+    name: str,
+    count: usize,
+    names: [12]str,
+    kinds: [12]str,
+}
+
+var kdmFile: str
+
+var kdmSource: []u8
+
+var kdmPos: usize
+
+var kdmCode: [524288]u8
+
+var kdmSize: usize
+
+var kdmComponents: [64]MarkupComponent
+
+var kdmIndex: usize
+
+func kdmError(reason: str) {
+    var line: usize = 1
+    var column: usize = 1
+    for i in 0..kdmPos {
+        if kdmSource[i] == ByteNewline {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+    }
+    eprintln("{}:{}:{}: {}", kdmFile, line, column, reason)
+    os.exit(2)
+}
+
+func kdmEmit(s: str) {
+    if s.len > kdmCode.len - kdmSize {
+        kdmError("KD6000 generated component source exceeds 512 KiB")
+    }
+    for c in s.bytes() {
+        kdmCode[kdmSize] = c
+        kdmSize += 1
+    }
+}
+
+func kdmPeek() -> u8 {
+    if kdmPos == kdmSource.len {
+        return 0
+    }
+    return kdmSource[kdmPos]
+}
+
+func kdmAccept(s: str) -> bool {
+    if s.len > kdmSource.len - kdmPos || kdmSource[kdmPos..kdmPos + s.len].as_str() != s {
+        return false
+    }
+    kdmPos += s.len
+    return true
+}
+
+func kdmNeed(s: str) {
+    if !kdmAccept(s) {
+        kdmError(join("KD6000 expected ", s, ""))
+    }
+}
+
+func kdmSpace() {
+    while kdmPeek() == ByteSpace || kdmPeek() == ByteTab || kdmPeek() == ByteNewline || kdmPeek() == ByteCR {
+        kdmPos += 1
+    }
+}
+
+func kdmName(html: bool) -> str {
+    let start = kdmPos
+    if !alpha(kdmPeek()) {
+        kdmError("KD6000 expected a name")
+    }
+    while alpha(kdmPeek()) || mdDigit(kdmPeek()) || (html && kdmPeek() == ByteDash) {
+        kdmPos += 1
+    }
+    return kdmSource[start..kdmPos].as_str()
+}
+
+func kdmLiteral(s: []u8) {
+    if s.len == 0 {
+        return
+    }
+    kdmEmit("    kdmAt = kdmText.Put(kdmOut, kdmAt, b\"")
+    var start: usize = 0
+    for i in 0..s.len {
+        let c = s[i]
+        if c == ByteBackslash || c == ByteQuote || c < ByteSpace {
+            kdmEmit(s[start..i].as_str())
+            if c == ByteNewline {
+                kdmEmit("\\n")
+            } else if c == ByteCR {
+                kdmEmit("\\r")
+            } else if c == ByteTab {
+                kdmEmit("\\t")
+            } else if c == ByteBackslash {
+                kdmEmit("\\\\")
+            } else if c == ByteQuote {
+                kdmEmit("\\\"")
+            } else {
+                kdmError("KD6000 control byte in markup")
+            }
+            start = i + 1
+        }
+    }
+    kdmEmit(s[start..s.len].as_str())
+    kdmEmit("\")\n")
+}
+
+func kdmProp(name: str, index: usize) -> usize {
+    for i in 0..kdmComponents[index].count {
+        if kdmComponents[index].names[i] == name {
+            return i
+        }
+    }
+    kdmError(join("KD6010 unknown prop ", name, ""))
+    return 0
+}
+
+func kdmExpression() -> str {
+    kdmNeed("{")
+    kdmSpace()
+    let name = kdmName(false)
+    kdmSpace()
+    kdmNeed("}")
+    return name
+}
+
+func kdmValue(attr: str) {
+    let name = kdmExpression()
+    let kind = kdmComponents[kdmIndex].kinds[kdmProp(name, kdmIndex)]
+    let url = attr == "src" || attr == "href" || attr == "action" || attr == "poster"
+    if kind == "str" || kind == "[]u8" {
+        var value = name
+        if kind == "str" {
+            value = join(name, ".bytes()", "")
+        }
+        if url {
+            kdmEmit("    guard kdmWeb.SafeHref(")
+            kdmEmit(value)
+            kdmEmit(") else { return kdmText.Bad() }\n")
+        }
+        kdmEmit("    kdmAt = kdmWeb.Escaped(kdmOut, kdmAt, ")
+        kdmEmit(value)
+        kdmEmit(")\n")
+    } else if kind == "bool" {
+        kdmEmit("    if ")
+        kdmEmit(name)
+        kdmEmit(" {\n")
+        kdmLiteral(b"true")
+        kdmEmit("    } else {\n")
+        kdmLiteral(b"false")
+        kdmEmit("    }\n")
+    } else {
+        kdmEmit("    if kdmAt <= kdmOut.len {\n        var kdmDigits: [20]u8\n        let kdmFormatted = kdmText.")
+        if kind == "i64" {
+            kdmEmit("FormatI64(")
+            kdmEmit(name)
+        } else {
+            kdmEmit("FormatU64(")
+            kdmEmit(name)
+            kdmEmit(" as u64")
+        }
+        kdmEmit(", kdmDigits[..])\n        guard kdmFormatted.is_some() else { return kdmText.Bad() }\n        kdmAt = kdmText.Put(kdmOut, kdmAt, kdmFormatted.val)\n    }\n")
+    }
+}
+
+func kdmChild(tag: str) {
+    kdmSpace()
+    if tag == "Slot" {
+        kdmNeed("/>")
+        kdmEmit("    kdmAt = kdmText.Put(kdmOut, kdmAt, kdmSlot)\n")
+        return
+    }
+    var child: usize = 0
+    while child < kdmIndex && kdmComponents[child].name != tag {
+        child += 1
+    }
+    if child == kdmIndex {
+        kdmError("KD6010 declare the child component earlier in this file")
+    }
+    var args: [12]str
+    while !kdmAccept("/>") {
+        let key = kdmProp(kdmName(false), child)
+        kdmSpace()
+        kdmNeed("=")
+        kdmSpace()
+        let value = kdmExpression()
+        let src = kdmProp(value, kdmIndex)
+        if args[key].len != 0 || kdmComponents[child].kinds[key] != kdmComponents[kdmIndex].kinds[src] {
+            kdmError("KD6010 duplicate or mistyped child prop")
+        }
+        args[key] = value
+        kdmSpace()
+    }
+    kdmEmit("    if kdmAt <= kdmOut.len {\n        let kdmChildSize = Render")
+    kdmEmit(tag)
+    kdmEmit("(kdmOut[kdmAt..], b\"\", b\"\"")
+    for i in 0..kdmComponents[child].count {
+        if args[i].len == 0 {
+            kdmError("KD6010 missing child prop")
+        }
+        kdmEmit(", ")
+        kdmEmit(args[i])
+    }
+    kdmEmit(")\n        guard kdmChildSize <= kdmOut.len - kdmAt else { return kdmText.Bad() }\n        kdmAt += kdmChildSize\n    }\n")
+}
+
+func kdmSafeURL(value: []u8) -> bool {
+    if startsAt(value, 0, "//") {
+        return false
+    }
+    var scheme = true
+    for c in value {
+        if c <= ByteSpace || c == ByteBackslash || c == 127u8 || (scheme && c == 38u8) {
+            return false
+        }
+        if c == ByteSlash || c == ByteHash || c == 63u8 {
+            scheme = false
+        }
+        if scheme && c == ByteColon {
+            return startsAt(value, 0, "https://") || startsAt(value, 0, "http://") || startsAt(value, 0, "mailto:") || startsAt(value, 0, "tel:")
+        }
+    }
+    return true
+}
+
+// Keep dynamic values in text or a whole double-quoted attribute. Never
+// interpolate into code, markup names, CSS, or a partially written URL.
+func kdmAttribute() {
+    let attr = kdmName(true)
+    if startsAt(attr.bytes(), 0, "on") || attr == "style" || attr == "srcdoc" || attr == "srcset" || attr == "formaction" || attr == "is" || attr == "ping" {
+        kdmError("KD6002 unsupported active attribute")
+    }
+    for c in attr.bytes() {
+        if c >= ByteUpperA && c <= ByteUpperZ {
+            kdmError("KD6000 write HTML attributes in lowercase")
+        }
+    }
+    if !kdmAccept("=") {
+        return
+    }
+    if kdmPeek() == ByteLBrace {
+        let start = kdmPos
+        kdmLiteral(kdmSource[kdmRun..start])
+        kdmLiteral(b"\"")
+        kdmValue(attr)
+        kdmLiteral(b"\"")
+        kdmRun = kdmPos
+        return
+    }
+    kdmNeed("\"")
+    let start = kdmPos
+    while kdmPeek() != ByteQuote {
+        if kdmPeek() == 0 || kdmPeek() == ByteLBrace || kdmPeek() == 60u8 {
+            kdmError("KD6000 expected a quoted literal or a prop in braces")
+        }
+        kdmPos += 1
+    }
+    if (attr == "href" || attr == "src" || attr == "action" || attr == "poster") && !kdmSafeURL(kdmSource[start..kdmPos]) {
+        kdmError("KD6003 unsafe URL")
+    }
+    kdmPos += 1
+}
+
+var kdmRun: usize
+
+func kdmStyle() {
+    kdmNeed(">")
+    let from = kdmPos
+    var depth: usize = 0
+    while kdmPeek() != 60u8 {
+        let c = kdmPeek()
+        if c == 0 || c == ByteBackslash || c == 64u8 || c == ByteSlash || mdStarts(kdmSource[kdmPos..], b"url") || mdStarts(kdmSource[kdmPos..], b"expression") {
+            kdmError("KD6005 only local CSS rules are supported")
+        }
+        if c == ByteLBrace {
+            depth += 1
+        } else if c == ByteRBrace {
+            if depth == 0 {
+                kdmError("KD6005 unmatched brace")
+            }
+            depth -= 1
+        }
+        kdmPos += 1
+    }
+    if depth != 0 {
+        kdmError("KD6005 unclosed rule")
+    }
+    kdmLiteral(b"<style>@scope {")
+    kdmLiteral(kdmSource[from..kdmPos])
+    kdmLiteral(b"}</style>")
+    kdmNeed("</style>")
+}
+
+// Copy contiguous static HTML with a single Put, even for a whole page.
+func kdmBody() {
+    var stack: [64]str
+    var depth: usize = 0
+    kdmRun = kdmPos
+    while kdmPeek() != ByteRBrace {
+        let mark = kdmPos
+        if kdmPeek() == 0 {
+            kdmError("KD6000 unterminated component")
+        } else if kdmPeek() == ByteLBrace {
+            kdmLiteral(kdmSource[kdmRun..mark])
+            kdmValue("")
+            kdmRun = kdmPos
+        } else if kdmAccept("</") {
+            let tag = kdmName(true)
+            if depth == 0 || stack[depth - 1] != tag {
+                kdmError("KD6000 mismatched closing tag")
+            }
+            depth -= 1
+            kdmNeed(">")
+        } else if kdmAccept("<") {
+            let tag = kdmName(true)
+            let c = tag.bytes()[0]
+            if c >= ByteUpperA && c <= ByteUpperZ {
+                kdmLiteral(kdmSource[kdmRun..mark])
+                kdmChild(tag)
+                kdmRun = kdmPos
+                continue
+            }
+            for b in tag.bytes() {
+                if b >= ByteUpperA && b <= ByteUpperZ {
+                    kdmError("KD6000 write HTML tags in lowercase")
+                }
+            }
+            if tag == "style" {
+                if depth == 0 {
+                    kdmError("KD6005 put scoped styles inside their parent element")
+                }
+                kdmLiteral(kdmSource[kdmRun..mark])
+                kdmStyle()
+                kdmRun = kdmPos
+                continue
+            }
+            if !str.contains(" a abbr address article aside audio b blockquote br button canvas caption cite code col colgroup data datalist dd details dialog div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr i img input kbd label legend li main mark menu meter nav ol optgroup option output p picture pre progress q s samp section select small source span strong sub summary sup table tbody td textarea tfoot th thead time tr u ul var video wbr ", join(" ", tag, " ")) {
+                kdmError("KD6002 unsupported HTML tag")
+            }
+            let empty = tag == "br" || tag == "hr" || tag == "img" || tag == "input" || tag == "source" || tag == "col" || tag == "wbr"
+            while true {
+                let at = kdmPos
+                kdmSpace()
+                if kdmAccept("/>") {
+                    if !empty {
+                        kdmError("KD6000 only void HTML elements can self-close")
+                    }
+                    break
+                }
+                if kdmAccept(">") {
+                    if !empty {
+                        if depth == stack.len {
+                            kdmError("KD6000 more than 64 nested elements")
+                        }
+                        stack[depth] = tag
+                        depth += 1
+                    }
+                    break
+                }
+                if kdmPos == at {
+                    kdmError("KD6000 separate attributes with whitespace")
+                }
+                kdmAttribute()
+            }
+        } else {
+            kdmPos += 1
+        }
+    }
+    if depth != 0 {
+        kdmError("KD6000 unclosed HTML element")
+    }
+    kdmLiteral(kdmSource[kdmRun..kdmPos])
+    kdmNeed("}")
+}
+
+func kdmComponent() {
+    if kdmIndex == kdmComponents.len {
+        kdmError("KD6000 more than 64 components")
+    }
+    if kdmName(false) != "component" {
+        kdmError("KD6000 expected component")
+    }
+    kdmSpace()
+    let name = kdmName(false)
+    if name == "Slot" || name.bytes()[0] < ByteUpperA || name.bytes()[0] > ByteUpperZ {
+        kdmError("KD6000 expected an uppercase component name other than Slot")
+    }
+    for i in 0..kdmIndex {
+        if kdmComponents[i].name == name {
+            kdmError("KD6000 duplicate component")
+        }
+    }
+    kdmComponents[kdmIndex].name = name
+    kdmComponents[kdmIndex].count = 0
+    kdmEmit("\nfunc Render")
+    kdmEmit(name)
+    kdmEmit("(mut kdmOut: []mut u8, kdmSlot: []u8, kdmAttrs: []u8")
+    kdmSpace()
+    kdmNeed("(")
+    kdmSpace()
+    while !kdmAccept(")") {
+        let key = kdmName(false)
+        let n = kdmComponents[kdmIndex].count
+        if n == 12 || startsAt(key.bytes(), 0, "kdm") {
+            kdmError("KD6010 up to 12 props, names starting with kdm are reserved")
+        }
+        for i in 0..n {
+            if kdmComponents[kdmIndex].names[i] == key {
+                kdmError("KD6010 duplicate prop")
+            }
+        }
+        kdmSpace()
+        kdmNeed(":")
+        kdmSpace()
+        var kind = "[]u8"
+        if !kdmAccept("[]u8") {
+            kind = kdmName(false)
+            if kind != "str" && kind != "usize" && kind != "u32" && kind != "i64" && kind != "bool" {
+                kdmError("KD6010 unsupported prop type")
+            }
+        }
+        kdmComponents[kdmIndex].names[n] = key
+        kdmComponents[kdmIndex].kinds[n] = kind
+        kdmComponents[kdmIndex].count += 1
+        kdmEmit(", ")
+        kdmEmit(key)
+        kdmEmit(": ")
+        kdmEmit(kind)
+        kdmSpace()
+        if kdmPeek() != ByteRParen {
+            kdmNeed(",")
+            kdmSpace()
+        }
+    }
+    kdmSpace()
+    kdmNeed("{")
+    kdmEmit(") -> usize {\n    var kdmAt = 0usize\n")
+    kdmBody()
+    kdmEmit("    return kdmAt\n}\n")
+    kdmIndex += 1
+}
+
+func markupSource(path: str, start: usize) {
+    kdmSource = storage[start..filled]
+    kdmFile = path
+    kdmSize = 0
+    kdmPos = 0
+    kdmIndex = 0
+    kdmSpace()
+    let header = kdmName(false)
+    if header != "package" && header != "pkg" {
+        kdmError("KD6000 expected package")
+    }
+    kdmSpace()
+    kdmEmit("pkg ")
+    kdmEmit(kdmName(false))
+    while kdmAccept(".") {
+        kdmEmit(".")
+        kdmEmit(kdmName(false))
+    }
+    kdmEmit("\nimport std.text as kdmText\nimport x.web as kdmWeb\n")
+    kdmSpace()
+    while kdmPos < kdmSource.len {
+        kdmComponent()
+        kdmSpace()
+    }
+    if kdmIndex == 0 {
+        kdmError("KD6000 expected at least one component")
+    }
+    if kdmSize > storage.len - start {
+        kdmError("KD6000 expanded component exceeds source capacity")
+    }
+    for i in 0..kdmSize {
+        storage[start + i] = kdmCode[i]
+    }
+    filled = start + kdmSize
+}
+
+// Both filters share the exact renderer used by @mdpp_file, including
+// escaping and highlighting. Do not publish a prefix after overflow.
+func markupFilter(cmd: usize, highlight: bool) -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 4 || os.argv(3) != "-" || (highlight && os.argv(2) != "--html") || (!highlight && os.argv(2) != "render") {
+        return usageOf(cmd)
+    }
+    arena input(262145) {
+        let src = io.read_stdin(input)
+        if src.len > 262144 {
+            eprintln("kuda: expected at most 256 KiB on standard input")
+            return 1
+        }
+        if highlight {
+            mdOut = image[..]
+            mdSize = 0
+            mdReason = ""
+            mdReasonLine = 0
+            mdColour("kuda", src)
+        } else {
+            let result = Markdown(src, image[..])
+        }
+        if mdReason != "" {
+            eprintln("kuda: line {}: {}", mdReasonLine, mdReason)
+            return 1
+        }
+        print("{}", image[..mdSize].as_str())
+    }
+    return 0
+}
