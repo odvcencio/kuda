@@ -41,6 +41,7 @@ const (
     GTSV3_ACT_FAST_CAP: u32 = 4096
     GTSV3_ALIAS_SLICE_CAP: u32 = 2048
     GTSV3_ALIAS_ENT_CAP: u32 = 4096
+    GTSV3_LARGE_GOTO_FAST_CAP: u32 = 256
     // One node per source byte at the package limit. The densest source in this
     // repository uses 0.63 nodes per byte.
     GTSV3_MAX_NODES: u32 = 1572864
@@ -512,6 +513,20 @@ var g_al_ent: [GTSV3_ALIAS_ENT_CAP]u16
 
 var g_alias_fast: bool = false
 
+var g_lg_state: [GTSV3_LARGE_GOTO_FAST_CAP]u32
+
+var g_lg_sym: [GTSV3_LARGE_GOTO_FAST_CAP]u16
+
+var g_lg_next: [GTSV3_LARGE_GOTO_FAST_CAP]u32
+
+var g_lg_fast: bool = false
+
+var g_sym_name_off: [GTSV3_MAX_SYMS]u32
+
+var g_sym_name_len: [GTSV3_MAX_SYMS]u32
+
+var g_sym_name_fast: bool = false
+
 // Static .bss CST slab (SoA layout, sentinel handle 0 = nil)
 // Narrowed fields: sym/parse_state <= 512/2048 fit in u16; 4 flag bits fit in u8.
 var cst_sym: [GTSV3_MAX_NODES]u16
@@ -875,6 +890,35 @@ func decode_fast_tables(blob: []u8) -> void {
         }
         g_dense_ready = true
     }
+    // 8. Pre-decoded large_gotos table
+    if g_large_goto_count <= GTSV3_LARGE_GOTO_FAST_CAP {
+        let gbase: usize = g_off_large_gotos as usize
+        for i in 0..(g_large_goto_count as usize) {
+            let o: usize = gbase + (i * 12usize)
+            g_lg_state[i] = (blob[o] as u32) | ((blob[o + 1] as u32) << 8) | ((blob[o + 2] as u32) << 16) | ((blob[o + 3] as u32) << 24)
+            g_lg_sym[i] = (blob[o + 4] as u16) | ((blob[o + 5] as u16) << 8)
+            g_lg_next[i] = (blob[o + 8] as u32) | ((blob[o + 9] as u32) << 8) | ((blob[o + 10] as u32) << 16) | ((blob[o + 11] as u32) << 24)
+        }
+        g_lg_fast = true
+    }
+    // 9. Pre-decoded symbol name offsets & lengths
+    if g_meta_count <= GTSV3_MAX_SYMS {
+        var ok_sn: bool = true
+        let nbase: usize = g_off_sym_name_offs as usize
+        let max_names: u32 = (blob.len as u32) - g_off_sym_names
+        for i in 0..(g_meta_count as usize) {
+            let o: usize = nbase + (i * 8usize)
+            let soff: u32 = (blob[o] as u32) | ((blob[o + 1] as u32) << 8) | ((blob[o + 2] as u32) << 16) | ((blob[o + 3] as u32) << 24)
+            let slen: u32 = (blob[o + 4] as u32) | ((blob[o + 5] as u32) << 8) | ((blob[o + 6] as u32) << 16) | ((blob[o + 7] as u32) << 24)
+            if soff > max_names || slen > max_names - soff {
+                ok_sn = false
+                break
+            }
+            g_sym_name_off[i] = soff
+            g_sym_name_len[i] = slen
+        }
+        g_sym_name_fast = ok_sn
+    }
 }
 
 // ── Binary GTSV3RAW Decoder ─────────────────────────────────────────────────
@@ -898,6 +942,8 @@ func gtsv3_load(blob: []u8) -> i32 {
     g_kw_fast = false
     g_act_fast = false
     g_alias_fast = false
+    g_lg_fast = false
+    g_sym_name_fast = false
     // Section offsets and all byte cursors must fit in u32.
     if blob.len < (GTSV3_MIN_BYTES as usize) || blob.len > 4294967295usize {
         return -1
@@ -1206,11 +1252,31 @@ func has_actions(blob: []u8, state: u32, sym: u32) -> bool {
 }
 
 func lookup_large_goto(blob: []u8, state: u32, sym: u32) -> u32 {
-    if g_large_goto_count == 0 {
+    if g_large_goto_count == 0u32 {
         return 0u32
     }
-    var lo: u32 = 0
+    var lo: u32 = 0u32
     var hi: u32 = g_large_goto_count
+    if g_lg_fast {
+        while lo < hi {
+            let mid: u32 = lo + ((hi - lo) >> 1)
+            let mi: usize = mid as usize
+            let ms: u32 = g_lg_state[mi]
+            let msym: u32 = g_lg_sym[mi] as u32
+            if ms < state || (ms == state && msym < sym) {
+                lo = mid + 1u32
+            } else {
+                hi = mid
+            }
+        }
+        if lo < g_large_goto_count {
+            let li: usize = lo as usize
+            if g_lg_state[li] == state && (g_lg_sym[li] as u32) == sym {
+                return g_lg_next[li]
+            }
+        }
+        return 0u32
+    }
     while lo < hi {
         let mid: u32 = lo + ((hi - lo) >> 1)
         let moff: u32 = g_off_large_gotos + (mid * 12u32)
@@ -1268,17 +1334,19 @@ func next_state_goto(blob: []u8, state: u32, sym: u32) -> u32 {
         }
         return 0u32
     }
-    let wide: u32 = lookup_large_goto(blob, state, sym)
-    if wide != 0 {
-        return wide
+    if g_large_goto_count != 0u32 {
+        let wide: u32 = lookup_large_goto(blob, state, sym)
+        if wide != 0u32 {
+            return wide
+        }
     }
-    var g: u32 = 0
+    var g: u32 = 0u32
     if g_dense_ready && state < g_state_count && sym < g_sym_count {
         g = g_dense_act[(state as usize) * (g_sym_count as usize) + (sym as usize)] as u32
     } else {
         g = tbl_act_idx(blob, state, sym)
     }
-    if g == 0 && is_extra_nt(blob, sym) {
+    if g == 0u32 && g_extra_nt_count != 0u32 && is_extra_nt(blob, sym) {
         return state
     }
     return g
@@ -1349,7 +1417,12 @@ func new_leaf(blob: []u8, sym: u32, pad: u32, size: u32, pstate: u32, is_kw: boo
     }
     let id: u32 = g_node_count
     g_node_count += 1
-    let m: u32 = sym_meta(blob, sym)
+    var m: u32 = 0u32
+    if g_meta_fast && sym < g_meta_count {
+        m = g_sym_meta[sym as usize] as u32
+    } else {
+        m = sym_meta(blob, sym)
+    }
     var fl: u32 = 0
     if (m & 1u32) != 0 {
         fl |= GTSV3_NODE_VISIBLE
@@ -1432,96 +1505,165 @@ func new_node_from_buf(blob: []u8, sym: u32, use_spliced: bool, count: u32, prod
         table_full(FULL_KIDS, GTSV3_MAX_KIDS, parse_at())
         return 0
     }
-    guard !nodes_full() && sym <= 65535 && pstate <= 65535 else {
+    guard g_node_count < GTSV3_MAX_NODES && sym <= 65535u32 && pstate <= 65535u32 else {
+        if g_node_count >= GTSV3_MAX_NODES {
+            table_full(FULL_NODES, GTSV3_MAX_NODES, parse_at())
+        }
         return 0
     }
     let id: u32 = g_node_count
-    g_node_count += 1
+    g_node_count += 1u32
     let kstart: u32 = g_kid_count
-    var pad: u32 = 0
-    var size: u32 = 0
-    var vis_desc: u32 = 0
-    var structural: u32 = 0
-    var has_alias: bool = g_alias_slice_count > 0 && prod_id < g_alias_slice_count
-    var al_start: u32 = 0
-    var al_len: u32 = 0
+    let kstart_z: usize = kstart as usize
+    var pad: u32 = 0u32
+    var size: u32 = 0u32
+    var vis_desc: u32 = 0u32
+    var has_alias: bool = g_alias_slice_count > 0u32 && prod_id < g_alias_slice_count
+    var al_start: u32 = 0u32
+    var al_len: u32 = 0u32
     let alias_fast: bool = g_alias_fast
     if has_alias && alias_fast {
         al_start = g_al_start[prod_id as usize]
         al_len = g_al_len[prod_id as usize]
-        if al_len == 0 {
+        if al_len == 0u32 {
             has_alias = false
         }
     }
-    if !use_spliced {
-        for i in 0..count {
-            let child: u32 = g_subs[i as usize]
-            cst_kids[(kstart + i) as usize] = child
+    let vis_bit: u32 = GTSV3_NODE_VISIBLE
+    let extra_bit: u32 = GTSV3_NODE_EXTRA
+    let cnt_z: usize = count as usize
+    if !has_alias && !use_spliced {
+        if cnt_z == 1usize {
+            let child: u32 = g_subs[0]
+            cst_kids[kstart_z] = child
             let ci: usize = child as usize
-            if i == 0 {
-                pad = cst_pad[ci]
-                size = cst_size[ci]
-            } else {
+            pad = cst_pad[ci]
+            size = cst_size[ci]
+            vis_desc = cst_vis_desc[ci]
+            if ((cst_flags[ci] as u32) & vis_bit) != 0u32 {
+                vis_desc += 1u32
+            }
+        } else if cnt_z > 0usize {
+            let c0: u32 = g_subs[0]
+            cst_kids[kstart_z] = c0
+            let ci0: usize = c0 as usize
+            pad = cst_pad[ci0]
+            size = cst_size[ci0]
+            vis_desc = cst_vis_desc[ci0]
+            if ((cst_flags[ci0] as u32) & vis_bit) != 0u32 {
+                vis_desc += 1u32
+            }
+            var i: usize = 1usize
+            while i < cnt_z {
+                let child: u32 = g_subs[i]
+                cst_kids[kstart_z + i] = child
+                let ci: usize = child as usize
                 size += cst_pad[ci] + cst_size[ci]
-            }
-            if cst_kids_len[ci] > 0 {
                 vis_desc += cst_vis_desc[ci]
-            }
-            let cflags: u32 = cst_flags[ci] as u32
-            let cextra: bool = (cflags & GTSV3_NODE_EXTRA) != 0
-            var al: u32 = 0
-            if has_alias && !cextra && (cst_sym[ci] as u32) != 0 {
-                if alias_fast {
-                    if structural < al_len && (al_start + structural) < g_alias_entry_count {
-                        al = g_al_ent[(al_start + structural) as usize] as u32
-                    }
-                } else {
-                    al = alias_at(blob, prod_id, structural)
+                if ((cst_flags[ci] as u32) & vis_bit) != 0u32 {
+                    vis_desc += 1u32
                 }
-            }
-            if al != 0 || (cflags & GTSV3_NODE_VISIBLE) != 0 {
-                vis_desc += 1
-            }
-            if !cextra {
-                structural += 1
+                i += 1usize
             }
         }
-    } else {
-        for i in 0..count {
-            let child: u32 = g_spliced[i as usize]
-            cst_kids[(kstart + i) as usize] = child
+    } else if !use_spliced && alias_fast {
+        var structural: u32 = 0u32
+        var i: usize = 0usize
+        while i < cnt_z {
+            let child: u32 = g_subs[i]
+            cst_kids[kstart_z + i] = child
             let ci: usize = child as usize
-            if i == 0 {
+            if i == 0usize {
                 pad = cst_pad[ci]
                 size = cst_size[ci]
             } else {
                 size += cst_pad[ci] + cst_size[ci]
             }
-            if cst_kids_len[ci] > 0 {
-                vis_desc += cst_vis_desc[ci]
-            }
+            vis_desc += cst_vis_desc[ci]
             let cflags: u32 = cst_flags[ci] as u32
-            let cextra: bool = (cflags & GTSV3_NODE_EXTRA) != 0
-            var al: u32 = 0
-            if has_alias && !cextra && (cst_sym[ci] as u32) != 0 {
+            let cextra: bool = (cflags & extra_bit) != 0u32
+            var al: u32 = 0u32
+            if !cextra && (cst_sym[ci] as u32) != 0u32 && structural < al_len {
+                al = g_al_ent[(al_start + structural) as usize] as u32
+            }
+            if al != 0u32 || (cflags & vis_bit) != 0u32 {
+                vis_desc += 1u32
+            }
+            if !cextra {
+                structural += 1u32
+            }
+            i += 1usize
+        }
+    } else if !use_spliced {
+        var structural: u32 = 0u32
+        var i: usize = 0usize
+        while i < cnt_z {
+            let child: u32 = g_subs[i]
+            cst_kids[kstart_z + i] = child
+            let ci: usize = child as usize
+            if i == 0usize {
+                pad = cst_pad[ci]
+                size = cst_size[ci]
+            } else {
+                size += cst_pad[ci] + cst_size[ci]
+            }
+            vis_desc += cst_vis_desc[ci]
+            let cflags: u32 = cst_flags[ci] as u32
+            let cextra: bool = (cflags & extra_bit) != 0u32
+            var al: u32 = 0u32
+            if has_alias && !cextra && (cst_sym[ci] as u32) != 0u32 {
+                al = alias_at(blob, prod_id, structural)
+            }
+            if al != 0u32 || (cflags & vis_bit) != 0u32 {
+                vis_desc += 1u32
+            }
+            if !cextra {
+                structural += 1u32
+            }
+            i += 1usize
+        }
+    } else {
+        var structural: u32 = 0u32
+        var i: usize = 0usize
+        while i < cnt_z {
+            let child: u32 = g_spliced[i]
+            cst_kids[kstart_z + i] = child
+            let ci: usize = child as usize
+            if i == 0usize {
+                pad = cst_pad[ci]
+                size = cst_size[ci]
+            } else {
+                size += cst_pad[ci] + cst_size[ci]
+            }
+            vis_desc += cst_vis_desc[ci]
+            let cflags: u32 = cst_flags[ci] as u32
+            let cextra: bool = (cflags & extra_bit) != 0u32
+            var al: u32 = 0u32
+            if has_alias && !cextra && (cst_sym[ci] as u32) != 0u32 {
                 if alias_fast {
-                    if structural < al_len && (al_start + structural) < g_alias_entry_count {
+                    if structural < al_len {
                         al = g_al_ent[(al_start + structural) as usize] as u32
                     }
                 } else {
                     al = alias_at(blob, prod_id, structural)
                 }
             }
-            if al != 0 || (cflags & GTSV3_NODE_VISIBLE) != 0 {
-                vis_desc += 1
+            if al != 0u32 || (cflags & vis_bit) != 0u32 {
+                vis_desc += 1u32
             }
             if !cextra {
-                structural += 1
+                structural += 1u32
             }
+            i += 1usize
         }
     }
     g_kid_count += count
-    let m: u32 = sym_meta(blob, sym)
+    var m: u32 = 0u32
+    if g_meta_fast && sym < g_meta_count {
+        m = g_sym_meta[sym as usize] as u32
+    } else {
+        m = sym_meta(blob, sym)
+    }
     var fl: u32 = 0
     if (m & 1) != 0 {
         fl |= GTSV3_NODE_VISIBLE
@@ -2535,9 +2677,29 @@ func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra
         let sub: u32 = stk_sub[ti]
         if sub != 0u32 && ((cst_flags[sub as usize] as u32) & GTSV3_NODE_EXTRA) == 0u32 {
             let base_state: u32 = stk_state[ti - 1]
-            let nxt: u32 = next_state_goto(blob, base_state, sym)
+            var nxt: u32 = 0u32
+            if g_large_goto_count == 0u32 && g_extra_nt_count == 0u32 && g_dense_ready && sym >= g_tok_count && sym < g_sym_count && base_state < g_state_count {
+                nxt = g_dense_act[(base_state as usize) * (g_sym_count as usize) + (sym as usize)] as u32
+            } else {
+                nxt = next_state_goto(blob, base_state, sym)
+            }
             var parent: u32 = 0u32
-            if !end_of_nt_extra && sym < g_sym_count && g_inline_unit[sym] && prod_no_alias(blob, prod_id) {
+            var inline_ok: bool = false
+            if !end_of_nt_extra && sym < g_sym_count && g_inline_unit[sym] {
+                if g_alias_slice_count == 0u32 {
+                    inline_ok = true
+                } else if g_alias_fast {
+                    if prod_id >= g_alias_slice_count || g_al_len[prod_id as usize] == 0u32 {
+                        inline_ok = true
+                    } else {
+                        let astart: u32 = g_al_start[prod_id as usize]
+                        inline_ok = astart >= g_alias_entry_count || g_al_ent[astart as usize] == 0u16
+                    }
+                } else {
+                    inline_ok = prod_no_alias(blob, prod_id)
+                }
+            }
+            if inline_ok {
                 parent = sub
             } else {
                 g_subs[0] = sub
@@ -2598,7 +2760,12 @@ func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra
     }
     let base_idx: usize = idx - 1
     let base_state: u32 = stk_state[base_idx]
-    let nxt: u32 = next_state_goto(blob, base_state, sym)
+    var nxt: u32 = 0u32
+    if g_large_goto_count == 0u32 && g_extra_nt_count == 0u32 && g_dense_ready && sym >= g_tok_count && sym < g_sym_count && base_state < g_state_count {
+        nxt = g_dense_act[(base_state as usize) * (g_sym_count as usize) + (sym as usize)] as u32
+    } else {
+        nxt = next_state_goto(blob, base_state, sym)
+    }
     var parent: u32 = 0u32
     if child_len == 1 && !end_of_nt_extra && sym < g_sym_count && g_inline_unit[sym] && prod_no_alias(blob, prod_id) {
         parent = g_subs[0]
@@ -2702,17 +2869,28 @@ func fnv_sym_name(blob: []u8, h: u64, sym: u32) -> u64 {
     if sym >= g_meta_count {
         return h
     }
-    let noff: u32 = g_off_sym_name_offs + (sym * 8)
-    let soff: u32 = rd_u32_le(blob, noff)
-    let slen: u32 = rd_u32_le(blob, noff + 4)
-    let base: u32 = g_off_sym_names + soff
-    guard base >= g_off_sym_names && check_span(blob, base, slen) else {
-        return h
+    var soff: u32 = 0u32
+    var slen: u32 = 0u32
+    if g_sym_name_fast {
+        let si: usize = sym as usize
+        soff = g_sym_name_off[si]
+        slen = g_sym_name_len[si]
+    } else {
+        let noff: u32 = g_off_sym_name_offs + (sym * 8u32)
+        soff = rd_u32_le(blob, noff)
+        slen = rd_u32_le(blob, noff + 4u32)
+        let base_chk: u32 = g_off_sym_names + soff
+        guard base_chk >= g_off_sym_names && check_span(blob, base_chk, slen) else {
+            return h
+        }
     }
+    let base: usize = (g_off_sym_names + soff) as usize
     var x: u64 = h
-    let bsz: usize = base as usize
-    for i in 0..(slen as usize) {
-        x = fnv_byte(x, blob[bsz + i] as u32)
+    let stop: usize = base + (slen as usize)
+    var i: usize = base
+    while i < stop {
+        x = (x ^ (blob[i] as u64)) * GTSV3_FNV_PRIME
+        i += 1usize
     }
     return x
 }
@@ -2724,103 +2902,151 @@ func compute_cst_stats(blob: []u8, root: u32) -> void {
     guard root != 0 else {
         return
     }
-    var sp: u32 = 0
+    var sp: u32 = 1u32
     g_trav_node[0] = root
     g_trav_kind[0] = 0
     g_trav_alias[0] = 0
     g_trav_start[0] = 0
-    sp = 1
     var h: u64 = GTSV3_FNV_OFFSET
-    var vis: u32 = 0
-    var named: u32 = 0
+    var vis: u32 = 0u32
+    var named: u32 = 0u32
+    let prime: u64 = GTSV3_FNV_PRIME
     let alias_fast: bool = g_alias_fast
     let alias_cnt: u32 = g_alias_slice_count
-    while sp > 0 {
-        sp -= 1
-        let nd: u32 = g_trav_node[sp as usize]
-        let kind: u32 = g_trav_kind[sp as usize]
-        let al: u32 = g_trav_alias[sp as usize]
-        let st_byte: u32 = g_trav_start[sp as usize]
-        if kind == 1 {
-            // Closing paren of a visible named node
-            h = fnv_byte(h, ASCII_RPAREN as u32)
+    let sn_fast: bool = g_sym_name_fast
+    let meta_fast: bool = g_meta_fast
+    let meta_cnt: u32 = g_meta_count
+    let names_base: usize = g_off_sym_names as usize
+    let vis_bit: u32 = GTSV3_NODE_VISIBLE
+    let named_bit: u32 = GTSV3_NODE_NAMED
+    let extra_bit: u32 = GTSV3_NODE_EXTRA
+    while sp > 0u32 {
+        sp -= 1u32
+        let sp_z: usize = sp as usize
+        let nd: u32 = g_trav_node[sp_z]
+        let kind: u32 = g_trav_kind[sp_z]
+        if kind == 1u32 {
+            h = (h ^ (ASCII_RPAREN as u64)) * prime
             continue
         }
+        let al: u32 = g_trav_alias[sp_z]
+        let st_byte: u32 = g_trav_start[sp_z]
         let ni: usize = nd as usize
+        let nflags: u32 = cst_flags[ni] as u32
         var eff_sym: u32 = cst_sym[ni] as u32
-        if al != 0 {
+        var is_vis: bool = (nflags & vis_bit) != 0u32
+        var is_named: bool = (nflags & named_bit) != 0u32
+        if al != 0u32 {
             eff_sym = al
+            is_vis = true
+            if meta_fast && al < meta_cnt {
+                is_named = (g_sym_meta[al as usize] & 2u8) != 0u8
+            } else {
+                is_named = (sym_meta(blob, al) & 2u32) != 0u32
+            }
         }
-        let m: u32 = sym_meta(blob, eff_sym)
-        let is_vis: bool = al != 0 || ((cst_flags[ni] as u32) & GTSV3_NODE_VISIBLE) != 0
-        let is_named: bool = (m & 2) != 0
-        let node_start: u32 = st_byte + cst_pad[ni]
-        let node_end: u32 = node_start + cst_size[ni]
         if is_vis {
-            vis += 1
+            vis += 1u32
             if is_named {
-                named += 1
-                h = fnv_byte(h, ASCII_LPAREN as u32)
-                h = fnv_sym_name(blob, h, eff_sym)
-                h = fnv_byte(h, ASCII_AT as u32)
-                h = fnv_u32(h, node_start)
-                h = fnv_byte(h, ASCII_COLON as u32)
-                h = fnv_u32(h, node_end)
+                named += 1u32
+                let node_start: u32 = st_byte + cst_pad[ni]
+                let node_end: u32 = node_start + cst_size[ni]
+                h = (h ^ (ASCII_LPAREN as u64)) * prime
+                if sn_fast && eff_sym < meta_cnt {
+                    let si: usize = eff_sym as usize
+                    let nstart: usize = names_base + (g_sym_name_off[si] as usize)
+                    let nstop: usize = nstart + (g_sym_name_len[si] as usize)
+                    var bi: usize = nstart
+                    while bi < nstop {
+                        h = (h ^ (blob[bi] as u64)) * prime
+                        bi += 1usize
+                    }
+                } else {
+                    h = fnv_sym_name(blob, h, eff_sym)
+                }
+                h = (h ^ (ASCII_AT as u64)) * prime
+                h = (h ^ ((node_start & 255u32) as u64)) * prime
+                h = (h ^ (((node_start >> 8) & 255u32) as u64)) * prime
+                h = (h ^ (((node_start >> 16) & 255u32) as u64)) * prime
+                h = (h ^ (((node_start >> 24) & 255u32) as u64)) * prime
+                h = (h ^ (ASCII_COLON as u64)) * prime
+                h = (h ^ ((node_end & 255u32) as u64)) * prime
+                h = (h ^ (((node_end >> 8) & 255u32) as u64)) * prime
+                h = (h ^ (((node_end >> 16) & 255u32) as u64)) * prime
+                h = (h ^ (((node_end >> 24) & 255u32) as u64)) * prime
                 if sp < GTSV3_MAX_TRAV {
-                    g_trav_node[sp as usize] = nd
-                    g_trav_kind[sp as usize] = 1
-                    g_trav_alias[sp as usize] = 0
-                    g_trav_start[sp as usize] = 0
-                    sp += 1
+                    g_trav_node[sp_z] = nd
+                    g_trav_kind[sp_z] = 1u32
+                    g_trav_alias[sp_z] = 0u32
+                    g_trav_start[sp_z] = 0u32
+                    sp += 1u32
                 }
             }
         }
         // Push children in reverse order so DFS visits left-to-right
         let kc: u32 = cst_kids_len[ni]
-        let ks: u32 = cst_kids_start[ni]
-        let pid: u32 = cst_prod_id[ni]
-        if kc > 0 {
-            var has_alias: bool = alias_cnt > 0 && pid < alias_cnt
-            var al_start: u32 = 0
-            var al_len: u32 = 0
+        if kc > 0u32 {
+            let ks: usize = cst_kids_start[ni] as usize
+            let pid: u32 = cst_prod_id[ni]
+            var has_alias: bool = alias_cnt > 0u32 && pid < alias_cnt
+            var al_start: u32 = 0u32
+            var al_len: u32 = 0u32
             if has_alias && alias_fast {
                 al_start = g_al_start[pid as usize]
                 al_len = g_al_len[pid as usize]
-                if al_len == 0 {
+                if al_len == 0u32 {
                     has_alias = false
                 }
             }
-            // First compute child start offsets and structural indices forward
+            let fits: bool = kc <= GTSV3_MAX_TRAV - sp
+            let sp_base: usize = (sp + kc - 1u32) as usize
             var cur_off: u32 = st_byte
-            var structural: u32 = 0
-            for ci in 0..kc {
-                let ch: u32 = cst_kids[(ks + ci) as usize]
-                let ch_i: usize = ch as usize
-                let ch_extra: bool = ((cst_flags[ch_i] as u32) & GTSV3_NODE_EXTRA) != 0
-                var ch_al: u32 = 0
-                if has_alias && !ch_extra && (cst_sym[ch_i] as u32) != 0 {
-                    if alias_fast {
-                        if structural < al_len && (al_start + structural) < g_alias_entry_count {
-                            ch_al = g_al_ent[(al_start + structural) as usize] as u32
+            if !has_alias && fits {
+                let kc_z: usize = kc as usize
+                var ci: usize = 0usize
+                while ci < kc_z {
+                    let ch: u32 = cst_kids[ks + ci]
+                    let ch_i: usize = ch as usize
+                    let dst: usize = sp_base - ci
+                    g_trav_node[dst] = ch
+                    g_trav_kind[dst] = 0u32
+                    g_trav_alias[dst] = 0u32
+                    g_trav_start[dst] = cur_off
+                    cur_off += cst_pad[ch_i] + cst_size[ch_i]
+                    ci += 1usize
+                }
+                sp += kc
+            } else {
+                var structural: u32 = 0u32
+                for ci in 0..kc {
+                    let ch: u32 = cst_kids[ks + (ci as usize)]
+                    let ch_i: usize = ch as usize
+                    let ch_extra: bool = ((cst_flags[ch_i] as u32) & extra_bit) != 0u32
+                    var ch_al: u32 = 0u32
+                    if has_alias && !ch_extra && (cst_sym[ch_i] as u32) != 0u32 {
+                        if alias_fast {
+                            if structural < al_len {
+                                ch_al = g_al_ent[(al_start + structural) as usize] as u32
+                            }
+                        } else {
+                            ch_al = alias_at(blob, pid, structural)
                         }
-                    } else {
-                        ch_al = alias_at(blob, pid, structural)
+                    }
+                    if fits || (sp + (kc - 1u32 - ci)) < GTSV3_MAX_TRAV {
+                        let dst: usize = (sp + (kc - 1u32 - ci)) as usize
+                        g_trav_node[dst] = ch
+                        g_trav_kind[dst] = 0u32
+                        g_trav_alias[dst] = ch_al
+                        g_trav_start[dst] = cur_off
+                    }
+                    cur_off += cst_pad[ch_i] + cst_size[ch_i]
+                    if !ch_extra {
+                        structural += 1u32
                     }
                 }
-                if (sp + (kc - 1 - ci)) < GTSV3_MAX_TRAV {
-                    let dst: usize = (sp + (kc - 1 - ci)) as usize
-                    g_trav_node[dst] = ch
-                    g_trav_kind[dst] = 0
-                    g_trav_alias[dst] = ch_al
-                    g_trav_start[dst] = cur_off
+                if fits {
+                    sp += kc
                 }
-                cur_off += cst_pad[ch_i] + cst_size[ch_i]
-                if !ch_extra {
-                    structural += 1
-                }
-            }
-            if (sp + kc) <= GTSV3_MAX_TRAV {
-                sp += kc
             }
         }
     }
@@ -2886,7 +3112,26 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                     cand_reus = rd_u8(blob, coff + 6u32) != 0
                 }
             }
-            if can_reuse_cached(blob, state, g_cache_tok, cand_cnt, cand_reus) {
+            var reuse_ok: bool = false
+            if lm_fast && state < g_lex_mode_count {
+                let lf_state: u32 = cst_parse_state[g_cache_tok as usize] as u32
+                if lf_state < g_lex_mode_count {
+                    let cs: usize = state as usize
+                    if g_lm_flags[cs] == 0u8 {
+                        let ls: usize = lf_state as usize
+                        let modes_eq: bool = g_lm_state[cs] == g_lm_state[ls] && g_lm_after_ws[cs] == g_lm_after_ws[ls] && g_lm_rw_set[cs] == g_lm_rw_set[ls]
+                        let is_kw: bool = ((cst_flags[g_cache_tok as usize] as u32) & GTSV3_NODE_KEYWORD) != 0u32
+                        if cand_cnt > 0u32 && modes_eq && (lsym != kw_cap || (!is_kw && lf_state == state)) {
+                            reuse_ok = true
+                        } else if cst_size[g_cache_tok as usize] != 0u32 || lsym == 0u32 {
+                            reuse_ok = cand_reus
+                        }
+                    }
+                }
+            } else {
+                reuse_ok = can_reuse_cached(blob, state, g_cache_tok, cand_cnt, cand_reus)
+            }
+            if reuse_ok {
                 lookahead = g_cache_tok
                 la_sym = lsym
                 act_idx = cand_idx
@@ -2995,8 +3240,21 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                     if aextra {
                         nxt = state
                     }
-                    let sh: u32 = clone_leaf_extra(lookahead, aextra)
-                    if !stk_push(nxt, sh) {
+                    var sh: u32 = lookahead
+                    if aextra {
+                        sh = clone_leaf_extra(lookahead, true)
+                    }
+                    if stk_top < GTSV3_MAX_STACK {
+                        var pos: u32 = position
+                        if sh != 0u32 {
+                            pos = pos + cst_pad[sh as usize] + cst_size[sh as usize]
+                        }
+                        let sidx: usize = stk_top as usize
+                        stk_state[sidx] = nxt
+                        stk_sub[sidx] = sh
+                        stk_pos[sidx] = pos
+                        stk_top += 1u32
+                    } else if !stk_push(nxt, sh) {
                         errors += 1
                         finished = 0
                         steps = max_steps
