@@ -2466,17 +2466,16 @@ its time from the proofs, the sieve about 2% and the hash nothing.
 
 ### Loops that handle 16 bytes per step
 
-These four loops handle 16 bytes per step instead of one element:
+These three loops handle 16 bytes per step instead of one element:
 
 ```kuda
 for i in 0..n { xs[i] = c }                                // fill
 for i in 0..n { xs[i + at] = ys[i] }                       // copy
 for i in 0..n { if xs[i] != ys[i] { return false } }       // compare
-for x in xs { total += x as usize }                        // sum
 ```
 
 The program behaves as if each loop took one element at a time. That includes
-slices that overlap, an index check that fails, and a sum that wraps.
+slices that overlap and an index check that fails.
 
 The compiler looks for these shapes and no others:
 
@@ -2485,7 +2484,6 @@ The compiler looks for these shapes and no others:
 | Fill | `xs[i] = c` | `bool` and integers of 1, 2, 4 or 8 bytes |
 | Copy | `xs[i] = ys[i]`, both with the same element type | the same |
 | Compare | `if xs[i] != ys[i] { ... }` without `else`, both with the same element type. The block can hold anything. | the same |
-| Sum | `h += xs[i] as usize` or `h = h + (xs[i] as usize)`, where `h` is a `usize` or `u64` local or parameter | `u8`, `usize` and `u64` |
 
 - `i` is a `usize`. The range can be `a..b` or `a..=b`. In `for i, x in ys`,
   `x` can stand for `ys[i]`.
@@ -2499,23 +2497,25 @@ The compiler looks for these shapes and no others:
   casts, but no call, no element of an array, `/` or `%`.
 
 A loop that differs in any point runs one element at a time, as before. So
-does a loop in a `par` branch or a `defer` body, and a loop over a constant
-range of fewer than 32 elements.
+does a loop in a `par` branch or a `defer` body, a fill or copy over a
+constant range of fewer than 32 elements, and a compare covering fewer than 64
+bytes.
 
 The compiler emits the usual loop and puts a faster one in front of it. When
 the program reaches the loop, the faster one does this:
 
-1. It counts the elements in the range. If they are fewer than 8 or fill
-   less than 16 bytes, it does nothing. It leaves out the elements that lie
-   outside a slice.
+1. It counts the elements in the range. Fill and copy do nothing below 8
+   elements or 16 bytes; compare does nothing below 64 bytes (also after
+   clamping to slice bounds). It leaves out the elements that lie outside a
+   slice.
 2. A copy compares the two addresses. If the target starts 1 to 15 bytes
    after the source, or 1 to 31 bytes on arm64, it does nothing, because each
    step would read bytes that it has yet to write. Every other overlap is
    safe.
 3. It handles as many steps of 16 bytes as fit and moves `i` past them. A
-   comparison stops before the step that holds a difference. On arm64 a fill,
-   a copy and a sum of 8-byte elements take 32 bytes per step, after one step
-   of 16 bytes if their number is odd.
+   comparison stops before the step that holds a difference. On arm64 a fill
+   and a copy take 32 bytes per step, after one step of 16 bytes if their
+   number is odd.
 
 The usual loop then does the rest: the last elements, the element that
 differs, and an index check that fails, with the same message as before.

@@ -749,13 +749,13 @@ call cannot be a stop. See
 
 This compiler passes scalar arguments in registers, expands very
 small functions at their calls, and leaves out an index or division check when
-it can prove that the check cannot fail. A loop that fills, copies, compares or
-sums bytes or integers handles 16 bytes per step, or 32 in some of these loops
-on arm64. This holds for Linux/amd64, Linux/arm64 and macOS on Apple Silicon. The
-proofs and the vector code are on by default. `--simd=scalar` leaves out the
-vector code, and `--proof-opt=off` keeps every check and every loop as
-written. In the full `kuda` CLI `--proof-opt` takes no value and is off by
-default. See
+it can prove that the check cannot fail. A loop that fills, copies or compares
+bytes or integers handles 16 bytes per step, or 32 for fill and copy on arm64
+(short comparisons below 64 bytes stay scalar). This holds for Linux/amd64,
+Linux/arm64 and macOS on Apple Silicon. The proofs and the vector code are on
+by default. `--simd=scalar` leaves out the vector code, and `--proof-opt=off`
+keeps every check and every loop as written. In the full `kuda` CLI
+`--proof-opt` takes no value and is off by default. See
 [Speed of Linux/amd64 programs](../kudac/standalone/README.md#speed-of-linuxamd64-programs)
 and [Speed of macOS programs](../kudac/standalone/README.md#speed-of-macos-programs).
 
