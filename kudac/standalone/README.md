@@ -409,7 +409,7 @@ app/main.kd:3:9: KD2415 at byte 38: not supported by the native compiler yet: th
 | Built-in functions | `mul_hi`, `money_mul_bps`, checked arithmetic such as `n.checked_add(1)` |
 | Tasks | `return`, `fail`, `?` or another `par` directly inside a `par` branch, an `alt` arm other than `timeout`, a channel of text or structs, a channel size that is computed or outside 1 to 256, and channel methods such as `c.try_send(1)` |
 | Memory | An `arena` with a computed size |
-| Initial values | A computed first value for a package variable or a field, an array or a struct as the first value of a package variable or constant, and a product of floats in a constant |
+| Initial values | A computed first value for a package variable or a field, an array or a struct as the first value of a package variable or constant, and `%` on floats or `@offsetof` in a constant |
 | `main` | Parameters, and a result other than nothing, `i32` or a result that can fail |
 | Text | The escape `\u{41}`, and a text with fields inside a field of another text |
 | Other | The clause `module name` in place of `pkg name`, and a value as the last expression of a function in place of `return` |
@@ -2131,7 +2131,7 @@ These suites in `scripts` read the same variable:
 
 | Suite | With an emulator |
 |---|---|
-| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
+| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd`, `test_kudac_const.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
 | `test_kudac_mir.kd` | Runs the programs that it builds with and without [`--mir`](#compile-through-the-intermediate-form) |
 | `test_kudac_tape.kd`, `test_kudac_where.kd` | Runs each case a second time for Linux/arm64 |
 | `test_kudac_tape_cross.kd` | Replays each tape on the platform that did not record it |
@@ -3940,21 +3940,44 @@ A declaration without a type takes its type from the value:
 | String literal | `str` |
 | Byte literal | `[]u8` |
 | Number with a decimal point, such as `0.5` or `1.0e25` | `f64` |
+| A value computed with a float in it, such as `1.5 * 2` | `f64`, or `f32` as the same expression has in a function body |
 | `true`, `false` or a comparison | `bool` |
-| Any other number, also with a suffix such as `10i32` | `u64` |
+| A value that ends with a cast, such as `(N + 1) as u8` | The type of the cast |
+| A whole number, or a sum or difference of whole numbers, also with a suffix such as `10i32` | `u64` |
+| A whole number computed with another operator, such as `4 * 16` or `1 << 5` | `i64` |
 
-Write the type of a negative constant: `const Low: i64 = -3`. Without it, `const Low = -3` is the `u64` 18446744073709551613.
+A constant below zero needs a type: `const Low: i64 = -3`. Without a type, `const Low = -3` is refused with `KD2004`, because it would be the `u64` with the same bits, 18446744073709551613.
 
 | Declaration | Values that it accepts |
 |---|---|
-| Integer or `bool` constant | Literals, other constants and the operators between them, such as `4 * 2 + N`, `1 << 5` or `(A \| 3) % 7` |
-| Float constant | A literal, another constant, or a sum or difference of them. A product or a quotient gets `KD2415` if the constant has a type. Without a type, `const A = 1.5 * 3.0` drops the fractions and gives 3 without a message, so write the result as a literal |
+| Integer or `bool` constant | Literals, other constants and the operators between them, such as `4 * 2 + N`, `1 << 5` or `(A \| 3) % 7`. A signed value compares and shifts as a signed number |
+| Float constant | Literals, other constants, parentheses, `+`, `-`, `*`, `/` and comparisons, such as `(N + 1) * 0.5` or `Rate < 1.5`. The operators `%`, `~` and `!` on a float get `KD2415` |
+| Cast | `as` between number types, such as `(N + 1) as u8` or `N as f64`. A float cast to a whole-number type drops the fraction and stops at the ends of the type, as in a function body |
+| Size of a type | `@sizeof(T)` is the size in bytes: `const N: usize = @sizeof(u64)` is 8. Each other intrinsic, such as `@offsetof`, gets `KD2415` |
 | Text or bytes constant | A literal or another constant |
 | Package variable | A literal or a constant, each with an optional minus sign |
 
-A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, an array or a product as its value gets `KD2415`. Set such a variable at the start of `main`.
+A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, an array, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
 
-**Warning:** `const N: usize = @sizeof(u64)` compiles, but `N` is 0. Write `@sizeof(u64)` where you need the size.
+A constant has the value that the same expression has in a function body:
+
+- A whole-number literal next to a float is a float: `const T = 2 * 1.5` is 3.0.
+- An operand takes the type of the operand on its left. `7 / 2 * 1.0` is 3.0, because `7 / 2` is a division of whole numbers. `1.0 + 7 / 2` is 4.5.
+- A constant with a float type converts a whole-number result: `const Half: f64 = Room * 0.5`.
+- A float value in a constant with a whole-number type gets `KD2402`. Write the cast: `const N: i64 = (1.5 * 2) as i64`.
+- A division by zero gets `KD2902`, and a float result outside the range of its type gets `KD2003`.
+
+Limits:
+
+- A constant without a type that is a whole number or a sum is a `u64`, and a suffix such as `10i32` does not change that. Write the type.
+- A constant with a whole-number type fits itself to the type that a use asks for, without a range check: with `const E: i64 = -1`, `let d: u64 = E` is 18446744073709551615.
+- `%` on floats works in a function body and not in a constant.
+
+One suite computes 121 expressions as a constant and in a function body and compares the two:
+
+```sh
+./bin/kuda run scripts/test_kudac_const.kd -- ./bin/kuda
+```
 
 #### Float output
 

@@ -92,6 +92,15 @@ func constAtom(want: usize) -> usize {
         pos += 1
         let v = constAtom(want)
         negateTruth(at, constType)
+        if floating(constType) {
+            if mark(at) == "~" {
+                errorAt(at, "the operator ~ in a floating-point constant")
+            }
+            if constType == F32 {
+                return v ^ 0x80000000
+            }
+            return v ^ 0x8000000000000000
+        }
         if mark(at) == "-" {
             return 0 - v
         }
@@ -101,17 +110,43 @@ func constAtom(want: usize) -> usize {
         return constAtom(want)
     }
     if take("!") {
+        let at = pos - 1
         let v = constAtom(want)
+        if floating(constType) {
+            errorAt(at, "the operator ! in a floating-point constant")
+        }
         constType = Bool
         if v == 0 {
             return 1
         }
         return 0
     }
+    if take("@") {
+        let at = pos
+        let op = ident()
+        if op != "sizeof" {
+            errorAt(at, join("the intrinsic @", op, " in a constant"))
+        }
+        need("(")
+        let ty = readType()
+        need(")")
+        constType = U64
+        if numeral(want) && !floating(want) {
+            constType = want
+        }
+        return types[ty].size
+    }
     if tokens[pos].kind == 2 {
-        let val = number(word())
+        // A number with a point or an exponent is a float. So is a whole
+        // number where the constant or the left operand is a float, as in a
+        // function body.
+        let val = numberAs(word(), want)
         pos += 1
         constType = plainNumber(want)
+        if floating(constType) && !floating(literalType) {
+            // numberAs kept this one whole: 0x10, or a quantity such as 5s.
+            constType = I64
+        }
         return val
     }
     if is("true") || is("false") {
@@ -142,6 +177,183 @@ func constAtom(want: usize) -> usize {
     return 0
 }
 
+const RealInWhole: str = "KD2402 implicit conversion can lose values: a floating-point value in a constant of a whole-number type; add a cast"
+
+// Whether the value that constExpr returned last is the result of a cast. A
+// constant without a type then has the type that the cast names.
+var castLast: bool
+
+const BelowZero: str = "KD2004 this constant is below zero and has no type, so it would be the u64 with the same bits: write its type, as in const Low: i64 = -3"
+
+// The result of one operator of a floating-point constant expression, as the
+// program would compute it. The operands and the result are bits of type t.
+func realOp(at: usize, t: usize, op: str, a: usize, b: usize) -> usize {
+    var out: usize = 0
+    var top: usize = 0x7ff0000000000000
+    if t == F32 {
+        top = 0x7f800000
+        if op == "/" && (b & 0x7fffffff) == 0 {
+            errorAt(at, "KD2902 division by zero in a constant expression")
+        }
+        let x = math.f32_from_bits(a as u32)
+        let y = math.f32_from_bits(b as u32)
+        var r = x + y
+        if op == "-" {
+            r = x - y
+        } else if op == "*" {
+            r = x * y
+        } else if op == "/" {
+            r = x / y
+        }
+        out = math.f32_bits(r) as usize
+    } else {
+        if op == "/" && (b & 0x7fffffffffffffff) == 0 {
+            errorAt(at, "KD2902 division by zero in a constant expression")
+        }
+        let x = math.f64_from_bits(a as u64)
+        let y = math.f64_from_bits(b as u64)
+        var r = x + y
+        if op == "-" {
+            r = x - y
+        } else if op == "*" {
+            r = x * y
+        } else if op == "/" {
+            r = x / y
+        }
+        out = math.f64_bits(r) as usize
+    }
+    // Two finite operands that give infinity or no number at all.
+    if (out & top) == top && (a & top) != top && (b & top) != top {
+        errorAt(at, "KD2003 constant expression overflow")
+    }
+    return out
+}
+
+// The value of a comparison of two floats, 1 or 0. Both are bits of type t.
+func realCompare(t: usize, op: str, a: usize, b: usize) -> usize {
+    var less = false
+    var more = false
+    var same = false
+    if t == F32 {
+        let x = math.f32_from_bits(a as u32)
+        let y = math.f32_from_bits(b as u32)
+        less = x < y
+        more = y < x
+        same = x == y
+    } else {
+        let x = math.f64_from_bits(a as u64)
+        let y = math.f64_from_bits(b as u64)
+        less = x < y
+        more = y < x
+        same = x == y
+    }
+    var yes = more || same
+    if op == "==" {
+        yes = same
+    } else if op == "!=" {
+        yes = !same
+    } else if op == "<" {
+        yes = less
+    } else if op == "<=" {
+        yes = less || same
+    } else if op == ">" {
+        yes = more
+    }
+    if yes {
+        return 1
+    }
+    return 0
+}
+
+// The value v of type src as the bits of the float type dst.
+func asReal(at: usize, v: usize, src: usize, dst: usize) -> usize {
+    if src == dst {
+        return v
+    }
+    if floating(src) {
+        return floatInitializer(v, src, dst)
+    }
+    if src != 0 && (!numeral(src) || src == Bool) {
+        errorAt(at, join("KD2015 type mismatch: ", typeName(src), " in a floating-point constant"))
+    }
+    if signed(src) || (v >> 63) == 0 {
+        return floatInitializer(v, 0, dst)
+    }
+    // An unsigned number of 2^63 or more. Halve it, keep the bit that falls
+    // off so that the float rounds the same way, and double the float.
+    let half = (v >> 1) | (v & 1)
+    if dst == F32 {
+        return math.f32_bits(((half as i64) as f32) * 2.0) as usize
+    }
+    return math.f64_bits(((half as i64) as f64) * 2.0) as usize
+}
+
+// The whole number of type dst that a cast gives for the float bits v of type
+// src. The fraction is dropped, a value outside the range of dst becomes the
+// nearest limit, and a value that is no number becomes 0, as in a function
+// body. This reads the bits, so each host computes the same value.
+func realToWhole(v: usize, src: usize, dst: usize) -> usize {
+    var bits = v
+    if src == F32 {
+        bits = floatInitializer(v, F32, F64)
+    }
+    let exponent = (bits >> 52) & 0x7ff
+    let fraction = bits & 0x000fffffffffffff
+    let size = types[dst].size
+    // The largest magnitude of dst above zero and below it.
+    var top: usize = 0xffffffffffffffff
+    var low: usize = 0
+    if signed(dst) {
+        top = 0x7fffffffffffffff
+        low = 0x8000000000000000
+        if size < 8 {
+            low = 1 << (size * 8 - 1)
+            top = low - 1
+        }
+    } else if size < 8 {
+        top = (1 << (size * 8)) - 1
+    }
+    var magnitude: usize = 0
+    var beyond = false
+    if exponent == 0x7ff {
+        if fraction != 0 {
+            return 0
+        }
+        beyond = true
+    } else if exponent >= 1023 {
+        let shift = exponent - 1023
+        let whole = fraction | 0x0010000000000000
+        if shift > 63 {
+            beyond = true
+        } else if shift <= 52 {
+            magnitude = whole >> (52 - shift)
+        } else {
+            magnitude = whole << (shift - 52)
+        }
+    }
+    if (bits >> 63) != 0 {
+        if beyond || magnitude > low {
+            magnitude = low
+        }
+        return narrowed(0 - magnitude, dst)
+    }
+    if beyond || magnitude > top {
+        magnitude = top
+    }
+    return magnitude
+}
+
+// The value v of type src after `as dst`, where one of the two is a float.
+func recast(at: usize, v: usize, src: usize, dst: usize) -> usize {
+    if floating(dst) {
+        return asReal(at, v, src, dst)
+    }
+    if !integer(dst) || dst == Bool {
+        errorAt(at, join("KD2015 type mismatch: a cast from ", typeName(src), join(" to ", typeName(dst), " in a constant")))
+    }
+    return realToWhole(v, src, dst)
+}
+
 func constExpr(minPrec: usize, want: usize) -> usize {
     let begin = pos
     var left = constAtom(want)
@@ -149,9 +361,15 @@ func constExpr(minPrec: usize, want: usize) -> usize {
     var bare: usize = 0
     while true {
         if minPrec <= 12 && take("as") {
+            let cast = pos - 1
             let dest = readType()
-            left = narrowed(left, dest)
+            if floating(t) || floating(dest) {
+                left = recast(cast, left, t, dest)
+            } else {
+                left = narrowed(left, dest)
+            }
             t = dest
+            castLast = true
             continue
         }
         let op = word()
@@ -162,7 +380,40 @@ func constExpr(minPrec: usize, want: usize) -> usize {
         let at = pos
         pos += 1
         let right = constExpr(prec + 1, t)
+        castLast = false
         bare = meetTruth(begin, bare, at, t, constType)
+        if floating(t) || floating(constType) {
+            // One float makes the operator a float operator, as in a function
+            // body. A whole operand is converted, and f32 meets f64 in f64.
+            var ft = t
+            if !floating(t) || constType == F64 {
+                ft = constType
+            }
+            let a = asReal(at, left, t, ft)
+            let b = asReal(at, right, constType, ft)
+            if op == "+" || op == "-" || op == "*" || op == "/" {
+                left = realOp(at, ft, op, a, b)
+                t = ft
+            } else if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+                left = realCompare(ft, op, a, b)
+                t = Bool
+            } else {
+                errorAt(at, join("the operator ", op, " in a floating-point constant"))
+            }
+            continue
+        }
+        // A signed operand compares and shifts as a signed number. Turning
+        // the top bit of both puts signed numbers in unsigned order.
+        var low = left
+        var high = right
+        var fill: usize = 0
+        if signed(t) {
+            low ^= 0x8000000000000000
+            high ^= 0x8000000000000000
+            if (left >> 63) != 0 && (right & 63) != 0 {
+                fill = 0xffffffffffffffff << (64 - (right & 63))
+            }
+        }
         if prec < 4 || prec == 7 || prec == 8 {
             t = Bool
         }
@@ -204,7 +455,7 @@ func constExpr(minPrec: usize, want: usize) -> usize {
         } else if op == "<<" {
             left = left << (right & 63)
         } else if op == ">>" {
-            left = left >> (right & 63)
+            left = (left >> (right & 63)) | fill
         } else if op == "&" {
             left &= right
         } else if op == "|" {
@@ -224,25 +475,25 @@ func constExpr(minPrec: usize, want: usize) -> usize {
                 left = 0
             }
         } else if op == "<" {
-            if left < right {
+            if low < high {
                 left = 1
             } else {
                 left = 0
             }
         } else if op == "<=" {
-            if left <= right {
+            if low <= high {
                 left = 1
             } else {
                 left = 0
             }
         } else if op == ">" {
-            if left > right {
+            if low > high {
                 left = 1
             } else {
                 left = 0
             }
         } else if op == ">=" {
-            if left >= right {
+            if low >= high {
                 left = 1
             } else {
                 left = 0
@@ -573,6 +824,12 @@ func scanDecl() {
                             pos += 1
                             continue
                         }
+                        // An intrinsic such as @sizeof(T) is an operand. In any
+                        // other place `@` starts the next declaration.
+                        if depth == 0 && tk == 0 && w == "@" && (pos == decls[d].initial || (tokens[pos - 1].kind == 0 && tokens[pos - 1].word != ")" && tokens[pos - 1].word != "]")) {
+                            pos += 2
+                            continue
+                        }
                         if depth == 0 && (w == "" || (tk == 0 && (w == ";" || w == "," || w == "@" || w == "}"))) {
                             break
                         }
@@ -608,6 +865,9 @@ func scanDecl() {
                 if is("as") || (tokens[pos].kind == 0 && word() != "" && !is(";") && !is(",") && !is(")") && !is("@")) {
                     problem(Computed)
                 }
+            }
+            if k == Constant && pos == decls[d].initial {
+                errorAt(pos - 1, "KD1001 expected a value after =")
             }
             decls[d].body = pos
         }
@@ -663,28 +923,40 @@ func initializer(d: usize) -> usize {
     }
     pos = decls[d].initial
     var v: usize = 0
-    if decls[d].kind == Constant && !floating(t) && tokens[decls[d].initial].kind != 3 && tokens[decls[d].initial].kind != 4 {
+    if decls[d].kind == Constant && tokens[decls[d].initial].kind != 3 && tokens[decls[d].initial].kind != 4 {
+        // An operator other than + and -, or a cast, goes to constExpr. That
+        // one computes floats and whole numbers as a function body does.
         var complex = false
         for i in decls[d].initial..decls[d].body {
             let w = tokens[i].word
-            if tokens[i].kind == 0 && w != "+" && w != "-" {
+            if (tokens[i].kind == 0 && w != "+" && w != "-") || (tokens[i].kind == 1 && w == "as") {
                 complex = true
             }
         }
         if complex {
             constSelf = d
+            castLast = false
             v = constExpr(1, t)
             constSelf = 0
             if pos != decls[d].body {
                 problem(Computed)
             }
-            decls[d].address = v
+            let got = constType
             if t == 0 {
                 t = I64
-                if constType == Bool {
+                if got == Bool {
                     t = Bool
+                } else if floating(got) || (castLast && numeral(got)) {
+                    t = got
                 }
+            } else if floating(t) {
+                // An f64 result becomes an f32 here without a cast, as it
+                // does in `let x: f32 = N * 0.5`.
+                v = asReal(decls[d].initial, v, got, t)
+            } else if floating(got) {
+                errorAt(decls[d].initial, RealInWhole)
             }
+            decls[d].address = v
             decls[d].ty = t
             initializerState[d] = 2
             pos = saved
@@ -693,6 +965,10 @@ func initializer(d: usize) -> usize {
         }
     }
     var sum: usize = 0
+    // The sign and the magnitude of a sum of whole numbers. v alone cannot
+    // tell -5 from the u64 with the same bits.
+    var below = false
+    var size: usize = 0
     while pos < decls[d].body {
         let firstTerm = pos == decls[d].initial
         let sign = pos
@@ -787,10 +1063,27 @@ func initializer(d: usize) -> usize {
             } else {
                 v += term
             }
+            var down = subtract
+            var part = term
+            if signed(from) && (term >> 63) != 0 {
+                down = !subtract
+                part = 0 - term
+            }
+            if down == below {
+                size += part
+            } else if part > size {
+                below = !below
+                size = part - size
+            } else {
+                size -= part
+            }
         }
     }
     if t == 0 && sum == Bool {
         t = Bool
+    }
+    if t == 0 && decls[d].kind == Constant && below && size != 0 {
+        errorAt(decls[d].name, BelowZero)
     }
     decls[d].ty = t
     decls[d].address = v

@@ -333,7 +333,7 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | You changed | Run |
 |---|---|
 | Checker, or what `check` and `build` accept | `test_kudac_verdict.kd`, `test_kudac_wave5_lang.kd`, `test_kudac_errors.kd`, `test_kudac_derive.kd` |
-| Enums and `match`, tuples, function values, generic code and methods, formats | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd` |
+| Enums and `match`, tuples, function values, generic code and methods, formats, constants | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd`, `test_kudac_const.kd` |
 | Command line | `test_kudac_cli.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd` |
 | Formatter | `test_kudac_fmt.kd` |
 | Editor and agent servers | `test_kudac_native_serve.kd` |

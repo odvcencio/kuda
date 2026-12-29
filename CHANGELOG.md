@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A constant computes floats as a function body does. `const A: f64 = 1.5 * 3.0` is 4.5; the self-hosted compiler refused it with `KD2415`. Without a type the compiler dropped the fractions without a message: `const A = 1.5 * 3.0` was 3 and `const T = 2 * 1.5` was 2. A comparison of floats in a constant compared the whole parts, so `1.5 < 1.7` was false and `2.5 == 2.9` was true.
+- A constant accepts a cast: `const G = (N + 1) as u8`, `const H: f64 = N as f64`. The compiler stopped with `KD2002 undefined name: as`.
+- `const N: usize = @sizeof(u64)` is 8. It was 0 without a message.
+- A signed constant compares and shifts as a signed number inside another constant. With `const NEG: i64 = -5`, `NEG < 0` was false and `NEG >> 1` was 9223372036854775805.
+- `~` on a float in a function body is refused with `KD2415`. It flipped the bits of the float, so `~1.5` was -3.0.
 - A line that starts with `(` after a line that ends with the name of a local or of a field is a new statement, or the value of a block. The self-hosted compiler read the two lines as one call and stopped with `KD2415` or `KD2002`.
 - A Windows program ends with the low 8 bits of its status, as on Linux and macOS: `os.exit(300)` gives 44 and no longer 300.
 - On Windows, a path of 260 characters or more fails with error 36 and no longer with error 2. A file that is not a program gives error 8, a pipe that nobody reads error 32, and 11 more errors of Windows have a number of their own instead of 5. `fs.mode` and `fs.unlink_checked` work.
@@ -100,6 +105,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a constant below zero needs a type. `const Low = -3` is refused with `KD2004`. It was the `u64` 18446744073709551613, so `Low < 0` was false. Write `const Low: i64 = -3`.
+- **Breaking:** a constant without a type is a float if its value has a float in it: `const A = 1.5 * 3.0` is the `f64` 4.5 and was the whole number 3. A float value in a constant with a whole-number type is refused with `KD2402`: `const N: i64 = 1.5 * 2` was 2. Write the cast, `(1.5 * 2) as i64`.
+- A constant without a type that ends with a cast has the type of the cast.
+- New suite `scripts/test_kudac_const.kd`. It computes 121 expressions as a constant and in a function body and compares the two on Linux/amd64, with `--mir=verify` and, with `KUDA_ARM64_RUNNER`, on Linux/arm64.
 - On Linux, `kuda get` fetches a public GitHub module with `git` if a program `git` is on the `PATH`. It used to take the HTTPS client built into `kuda` for each of them. Nobody outside the project has reviewed that client, and `kuda get` compares a module with no known digest, so the connection is the only protection of a first download. See "Fetch a module" in `kudac/standalone/README.md`.
   - Without `git` on the `PATH`, `kuda get` uses the built-in client as before. The new option `--https` uses it even if `git` is there. It ends with status 2 for a private module, another host, a commit or a pseudo-version, and on macOS.
   - The line `fetched:` ends with `(with git)` or `(over HTTPS with the built-in client)`. A script that takes the folder from the end of that line needs an update.

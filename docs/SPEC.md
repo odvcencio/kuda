@@ -178,7 +178,7 @@ The grammar also has forms that are not built yet: `module` as another word for 
 
 **Variables.** `let` declares a value that never changes, and `var` one that can change. Assigning to a `let` is refused (`KD3005`). Without an initializer, both start at zero: numbers at 0, `bool` at false, text and slices empty, optionals at `none`. Rule 3 of [section 3.5](#35-no-silent-zero) lists the types that have no zero value. A second `let` with the same name hides the first one.
 
-**Package variables and constants.** `const` and `var` at the top of a file belong to the package. Integer and unit constants can be computed from literals and earlier constants: `const Room = 4 * 2 + 1`. Sums and differences of floats work too. Not built yet: a cast in a constant, an array or struct literal as the value of a package constant or variable, and a product or quotient of floats in a constant. Write the result of such a product yourself: `const A: f64 = 1.5 * 3.0` is refused, but `const A = 1.5 * 3.0` drops the fractions without a message and gives 3.
+**Package variables and constants.** `const` and `var` at the top of a file belong to the package. A constant can be computed from literals and other constants: `const Room = 4 * 2 + 1`, `const Half: f64 = Room * 0.5`. Whole numbers take each operator, floats take `+`, `-`, `*`, `/` and comparisons, and a cast with `as` and `@sizeof(T)` work too. A constant has the value that the same expression has in a function body. A constant below zero needs a type: `const Low = -3` is refused with `KD2004`, so write `const Low: i64 = -3`. Not built yet: an array or struct literal as the value of a package constant or variable, `%` on floats in a constant, and `@offsetof` in a constant.
 
 **Control flow.**
 
