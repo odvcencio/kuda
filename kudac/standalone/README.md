@@ -70,9 +70,10 @@ program under another name in the same folder and renames it at the end:
 
 `app.seal.json` and `app.facts.json` are replaced in the same way, together with
 the program. They have mode 644, less the umask. A build without `--seal` or
-`--facts` leaves an earlier `app.seal.json` or `app.facts.json` where it is, so
-delete a file that describes an earlier program. The three positional forms,
-`--target=wasm32`, `gopkg` and `native`, replace their output too.
+`--facts` deletes an earlier `app.seal.json` or `app.facts.json` after the new
+program is published, so stale metadata never sits beside a rebuilt output. The
+three positional forms, `--target=wasm32`, `gopkg` and `native`, replace their
+output and remove stale side files too.
 
 The build refuses an output that is a folder, a device or a pipe, and an output
 that it also reads, such as a source file or `kuda.toml`:
@@ -1134,8 +1135,8 @@ The program is process 2 and cannot see or signal a process of the host. If
 
 `cell-run` takes the permissions from the program file itself, never from
 `<program>.seal.json`. A copy of the program keeps them. If you build the same
-name again without `--seal`, the old `.seal.json` stays, and `cell-run` refuses
-the new program:
+name again without `--seal`, the old `.seal.json` is deleted, and `cell-run`
+refuses the new program:
 
 ~~~text
 $ ./bin/kuda cell-run ./report
