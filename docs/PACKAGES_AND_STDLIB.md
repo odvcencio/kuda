@@ -64,14 +64,95 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 
 | Directory | Use | Modules or packages |
 |---|---|---|
-| `stdlib/*.kd` | 31 modules imported as `std.*` | `aead`, `bigmod`, `cbor`, `collections`, `core`, `crypto`, `csv`, `decimal`, `ec`, `http`, `https`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `sci`, `sha512`, `sort`, `space`, `task`, `text`, `time`, `tls`, `toml`, `wire`, `x25519`, `x509`, `xml` |
+| `stdlib/*.kd` | 35 modules imported as `std.*` | `aead`, `bigmod`, `cbor`, `collections`, `core`, `crypto`, `csv`, `decimal`, `ec`, `flate`, `http`, `https`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `scene`, `sci`, `selena`, `sha512`, `sort`, `space`, `tar`, `task`, `text`, `time`, `tls`, `toml`, `wire`, `x25519`, `x509`, `xml` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
 
 Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
 
 > **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
-Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
+### Compose a shared scene for rendering and physics
+
+Use `std.scene` to describe an asset once and place it by reference. Each
+path names one scene object. This program changes the finish of one placement
+without changing its dimensions or its density.
+
+```kuda
+pkg pair
+
+import std.scene
+
+func main() {
+    let hub = scene.Values.{ asset: "hub", diameterUm: 80000, densityKgM3: 7850.0 }
+    let parts = [scene.Edit.{ path: "/Parts/Hub", values: hub,
+        fields: scene.Asset | scene.Diameter | scene.Density }]
+    let layout = [
+        scene.Edit.{ path: "/Left", fields: scene.Reference, reference: "/Parts/Hub" },
+        scene.Edit.{ path: "/Right", fields: scene.Reference | scene.Position,
+            reference: "/Parts/Hub", values: scene.Values.{ positionUm: [100000i32, 0, 0] } }
+    ]
+    let paint = [scene.Edit.{ path: "/Right", fields: scene.Roughness,
+        values: scene.Values.{ roughness: 0.32f32 } }]
+    let layers = [
+        scene.Layer.{ name: "library", edits: parts[..] },
+        scene.Layer.{ name: "placement", edits: layout[..] },
+        scene.Layer.{ name: "finish", edits: paint[..] }
+    ]
+    assert(scene.Validate(layers[..]).status == scene.Ok)
+    let left = scene.Resolve(layers[..], "/Left")
+    let before = scene.Resolve(layers[..2], "/Right")
+    let right = scene.Resolve(layers[..], "/Right")
+    assert(scene.SameGeometry(&left, &right))
+    assert(scene.Changes(&before, &right) == scene.RenderChange)
+    assert(scene.Source(&right, scene.Density).path == "/Parts/Hub")
+    assert(scene.Source(&right, scene.Roughness).layer == "finish")
+}
+```
+
+1. Give each layer a unique, nonempty name and order layers from weakest to
+   strongest. A path starts with `/` and contains ASCII identifier segments.
+   Each layer can edit a given path once. Objects borrow strings and slices
+   from the caller. Keep their storage alive while reading the results.
+2. Set a bit for each field you want to write. A set bit with zero or false
+   wins over a weaker value. Omit a bit to inherit. Set `scene.Reference`
+   with an empty target to clear the reference. At each path, the strongest
+   local opinion for each field wins before any reference is followed.
+3. Call `Validate` when the stack changes. Check `status` before using
+   `values`. On error inspect `problem.layer` and `problem.path`. For a
+   missing target or cycle, `reference` gives the offending target.
+   `Resolve` scans the layers at each hop. Cache the result for each
+   placement and reuse it across frames and simulation steps.
+4. Read `fields` to distinguish absent values from explicit defaults.
+   `Source` takes one bit and returns the winning layer and path. It returns
+   an empty origin for absent fields or a mask with several bits.
+
+| Authored fields | What a change invalidates |
+|---|---|
+| `Asset`, `Diameter`, `Bore`, `Height`, `Grooves`, `Tolerance` | Geometry, rendering and physics |
+| `Position` | Transform, rendering and physics |
+| `Color`, `Metallic`, `Roughness`, `Visible` | Rendering |
+| `Density`, `Collision`, `Dynamic` | Physics |
+
+`Changes` combines `GeometryChange`, `TransformChange`, `RenderChange` and
+`PhysicsChange` bits. A different source with identical resolved inputs
+requires no rebuild. Both scene paths and references are local to this stack.
+This API implements a subset of OpenUSD composition ideas. It does not parse
+USD files, compose child namespaces or simulate rigid bodies.
+
+### Generate and measure a solid with std.selena
+
+Describe dimensions and positions in integer micrometres. Use `TurnPlan` for
+a revolved profile or `LoftPlan` for a stack of rings. Check `status` and
+allocate three `f64` values per vertex and three `u32` indices per triangle.
+`TurnMesh` and `LoftMesh` write positions in millimetres. For a closed
+triangle mesh, `SolidProperties` returns volume in mm³, centroid in mm and
+six inertia terms in mm⁵. With density in kg/m³, multiply volume by density
+and 10⁻⁹ for mass in kg. Multiply the inertia terms by density and 10⁻¹⁵
+for kg·m². These properties describe the tessellation at the chosen tolerance.
+
+Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
+[standalone library manifest](../kudac/standalone/native.libs) lists the
+sources embedded in the compiler.
 
 ### Build a list, look up names and format a line
 

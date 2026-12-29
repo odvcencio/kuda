@@ -225,3 +225,33 @@ Run 'kuda explain-error KDxxxx' for bad/good examples and exact remediation.
 6. Format project and verify in CI:
    kuda fmt
    kuda fmt --check ./...
+
+<!-- topic: std.scene | Compose layers and references for shared rendering and physics inputs. -->
+import std.scene
+let asset = [scene.Edit.{ path: "/Library/Ball", fields: scene.Diameter,
+    values: scene.Values.{ diameterUm: 25000 } }]
+let world = [scene.Edit.{ path: "/World/Ball", fields: scene.Reference | scene.Dynamic,
+    reference: "/Library/Ball", values: scene.Values.{ dynamic: true } }]
+let layers = [scene.Layer.{ name: "asset", edits: asset[..] },
+              scene.Layer.{ name: "layout", edits: world[..] }]
+let ball = scene.Resolve(layers[..], "/World/Ball")
+assert(ball.status == scene.Ok && ball.values.diameterUm == 25000)
+assert(scene.Source(&ball, scene.Diameter).layer == "asset")
+
+Order layers weakest to strongest. An authored field wins even when false or zero.
+Use scene.Validate(layers[..]) to check every path. Compare two resolved values
+with scene.SameGeometry(&a, &b) and scene.Changes(&a, &b) before rebuilding a mesh,
+render data, physical properties or placement. See also std.selena.
+
+<!-- topic: std.selena | Generate solids, measure mass properties and encode GPU commands. -->
+import std.selena
+Use TurnBezier and TurnPlan for a lathed profile, or LoftPlan for matching rings.
+TurnMesh and LoftMesh take integer micrometres and fill caller-provided buffers
+of f64 positions in millimetres and u32 triangle indices. Check status before use.
+SolidProperties(xyz, indices) gives volume in mm³, surface area in mm², centroid
+in mm and inertia for unit density. Multiply volume by 1e-9 and density in kg/m³
+for kilograms. See std.scene for composing dimensions and material overrides.
+
+AdvanceSimulation carries the remainder of a fixed time step between frames.
+Dispatch, Draw, DispatchIndirect and DrawIndirect encode 20-byte commands.
+Pass the returned byte offset to the next command. Zero means the write failed.
