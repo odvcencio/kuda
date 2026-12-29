@@ -1,0 +1,723 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end PR3 capability, rfork, cap-schema, and Grant test suite (pure Kuda).
+// Supply the path to `dist/kuda`:
+//   <kuda> run scripts/test_kudac_cap.kd -- <kuda>
+//
+// Covers:
+//   1. Native scoped rfork(mask) { body } & CAP_* bitmask constants
+//      (incl. CAP_RAND_RO, CAP_PROC_FORK, CAP_AUDIO_RW, CAP_WINDOW_RW, CAP_GPU_RW)
+//   2. Preserved origin/main v0.20.0 capability rules:
+//      - #359 /rand:ro required for os.random (positive + negative tests)
+//      - /proc/fork:ctl distinct from /proc:exec
+//      - fs.mode / fs.readlink covered by /fs:ro
+//      - bare /io:rw and /io:wo consistency
+//      - #356 postfix func(...) -> R uses /path:mode compatibility
+//   3. First-class cap schemas (KD7004), 7-verb capability interfaces (KD4210),
+//      @entry(...) impl bindings (KD4211), 16-byte stack Grant<Schema, Iface>
+//      (0 B .bss growth), delegate (KD4212/KD4215), revoke (KD4214), clunk (KD3004)
+//   4. kuda explain --caps --json including /rand:ro
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var image: [262144]u8
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func build(out: str, src: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]
+    return run("/usr/bin/env", args)
+}
+
+func passCase(name: str) uses /io/stdout:wo {
+    passed += 1
+    println("PASS {}", name)
+}
+
+func failCase(name: str, msg: str, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    failed += 1
+    println("FAIL {}: {}", name, msg)
+    if detail.len > 0 {
+        eprintln("{}", detail)
+    }
+}
+
+func okRun(name: str, source: str, wantRc: i32, wantOut: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("case.kd")
+    let out = path("case")
+    if !save(src, cat(source, "\n")) {
+        failCase(name, "could not write source", "")
+        used = mark
+        return false
+    }
+    if build(out, src) != 0 {
+        failCase(name, "build failed", text())
+        used = mark
+        return false
+    }
+    let empty: [0]str = []
+    let rc = run(out, empty[..])
+    let got = text()
+    if rc != wantRc || got != wantOut {
+        failCase(name, "run mismatch", cat("got=[", cat(got, cat("] want=[", cat(wantOut, "]")))))
+        eprintln("  rc={} expected={}", rc, wantRc)
+        used = mark
+        return false
+    }
+    passCase(name)
+    used = mark
+    return true
+}
+
+func okBuildOnly(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("case.kd")
+    let out = path("case")
+    if !save(src, cat(source, "\n")) {
+        failCase(name, "could not write source", "")
+        used = mark
+        return false
+    }
+    if build(out, src) != 0 {
+        failCase(name, "build failed", text())
+        used = mark
+        return false
+    }
+    passCase(name)
+    used = mark
+    return true
+}
+
+func reject(name: str, source: str, code: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("case.kd")
+    let out = path("case")
+    if !save(src, cat(source, "\n")) {
+        failCase(name, "could not write source", "")
+        used = mark
+        return false
+    }
+    let brc = build(out, src)
+    let btxt = text()
+    if brc == 0 || !str.contains(btxt, code) || fs.exists(out) {
+        failCase(name, cat("build did not reject with ", code), btxt)
+        used = mark
+        return false
+    }
+    passCase(name)
+    used = mark
+    return true
+}
+
+func leU16(data: []u8, at: usize) -> usize {
+    return (data[at] as usize) | ((data[at + 1] as usize) << 8)
+}
+
+func leU32(data: []u8, at: usize) -> usize {
+    return leU16(data, at) | (leU16(data, at + 2) << 16)
+}
+
+func leU64(data: []u8, at: usize) -> usize {
+    return leU32(data, at) | (leU32(data, at + 4) << 32)
+}
+
+func readElf(file: str) -> usize uses /fs:ro {
+    let fd = fs.open_ro(file)
+    if fd.err != 0 {
+        return 0
+    }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(fd.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    fs.close(fd.val)
+    if n < 232 || n == image.len {
+        return 0
+    }
+    return n
+}
+
+func elfRwMemSize(file: str) -> usize uses /fs:ro {
+    let n = readElf(file)
+    if n == 0 || image[0..7].as_str() != "\x7fELF\x02\x01\x01" {
+        return 0
+    }
+    let phoff = leU64(image[0..n], 32)
+    let phentsize = leU16(image[0..n], 54)
+    let phnum = leU16(image[0..n], 56)
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize
+        if ph + 56 > n {
+            break
+        }
+        let ptype = leU32(image[0..n], ph)
+        let pflags = leU32(image[0..n], ph + 4)
+        if ptype == 1 && (pflags & 2) != 0 {
+            return leU64(image[0..n], ph + 40)
+        }
+    }
+    return 0
+}
+
+func testRfork() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    okRun("rfork nested monotonic attenuation", """
+pkg main
+func tick() -> bool uses /clock:ro {
+    let t = clock.mono_ns()
+    return t > 0
+}
+func main() -> i32 uses /io/stdout:wo, /clock:ro, /env:ro {
+    let mask = CAP_IO_STDOUT | CAP_CLOCK_RO
+    rfork(mask) {
+        if !tick() {
+            return 1
+        }
+        rfork(CAP_IO_STDOUT) {
+            println("ok")
+        }
+    }
+    return 0
+}
+""", 0, "ok\n")
+    okRun("rfork exposes distinct v0.20.0 CAP_* constants", """
+pkg main
+func main() -> i32 uses /io/stdout:wo {
+    let a = CAP_PROC_EXEC | CAP_PROC_FORK | CAP_RAND_RO | CAP_AUDIO_RW | CAP_WINDOW_RW | CAP_GPU_RW
+    if (CAP_PROC_EXEC & CAP_PROC_FORK) != 0 {
+        return 1
+    }
+    if (CAP_RAND_RO & (CAP_AUDIO_RW | CAP_WINDOW_RW | CAP_GPU_RW)) != 0 {
+        return 2
+    }
+    if a == 0 {
+        return 3
+    }
+    println("distinct")
+    return 0
+}
+""", 0, "distinct\n")
+    reject("rfork denies direct op outside mask", """
+pkg main
+func main() -> i32 uses /io/stdout:wo, /clock:ro {
+    rfork(CAP_IO_STDOUT) {
+        let _t = clock.mono_ns()
+    }
+    return 0
+}
+""", "KD4201")
+    reject("rfork denies helper call outside mask", """
+pkg main
+func needClock() -> u64 uses /clock:ro {
+    return clock.mono_ns()
+}
+func main() -> i32 uses /io/stdout:wo, /clock:ro {
+    rfork(CAP_IO_STDOUT) {
+        let _t = needClock()
+    }
+    return 0
+}
+""", "KD4201")
+    reject("rfork denies nested escalation", """
+pkg main
+func main() -> i32 uses /io/stdout:wo, /clock:ro {
+    rfork(CAP_IO_STDOUT) {
+        rfork(CAP_IO_STDOUT | CAP_CLOCK_RO) {
+            println("bad")
+        }
+    }
+    return 0
+}
+""", "KD4201")
+    reject("rfork denies escalation beyond main uses", """
+pkg main
+func main() -> i32 uses /io/stdout:wo {
+    rfork(CAP_IO_STDOUT | CAP_CLOCK_RO) {
+        println("bad")
+    }
+    return 0
+}
+""", "KD4201")
+    reject("rfork rejects non-constant mask", """
+pkg main
+func main() -> i32 uses /io/stdout:wo {
+    var m: u64 = CAP_IO_STDOUT
+    rfork(m) {
+        println("bad")
+    }
+    return 0
+}
+""", "KD4201")
+}
+
+func testPreservedV020Caps() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // #359: os.random requires /rand:ro
+    reject("os.random without /rand:ro rejected (#359)", """
+pkg main
+func main() -> i32 uses /io/stdout:wo {
+    var buf: [8]u8
+    let _r = os.random(buf[..])
+    return 0
+}
+""", "KD4201")
+    reject("os.random inside rfork without CAP_RAND_RO rejected (#359)", """
+pkg main
+func main() -> i32 uses /io/stdout:wo, /rand:ro {
+    var buf: [8]u8
+    rfork(CAP_IO_STDOUT) {
+        let _r = os.random(buf[..])
+    }
+    return 0
+}
+""", "KD4201")
+    reject("os.random with only /proc/fork:ctl rejected (#359)", """
+pkg main
+func main() -> i32 uses /proc/fork:ctl {
+    var buf: [8]u8
+    let _r = os.random(buf[..])
+    return 0
+}
+""", "KD4201")
+    okRun("os.random with /rand:ro and rfork(CAP_RAND_RO)", """
+pkg main
+func main() -> i32 uses /rand:ro, /io/stdout:wo {
+    var buf: [8]u8
+    rfork(CAP_RAND_RO | CAP_IO_STDOUT) {
+        let r = os.random(buf[..])
+        if r.err != 0 {
+            return 1
+        }
+        println("rand-ok")
+    }
+    return 0
+}
+""", 0, "rand-ok\n")
+    // /proc/fork:ctl distinct from /proc:exec
+    reject("proc.fork with only /proc:exec rejected", """
+pkg main
+func main() -> i32 uses /proc:exec {
+    let _r = proc.fork()
+    return 0
+}
+""", "KD4201")
+    okBuildOnly("proc.fork with /proc/fork:ctl accepted", """
+pkg main
+@budget(threads = 1)
+func main() -> i32 uses /proc/fork:ctl {
+    let r = proc.fork()
+    if r.err == 0 && r.val == 0 {
+        return 0
+    }
+    return 0
+}
+""")
+    // fs.mode and fs.readlink covered by /fs:ro (no false-positive KD4201)
+    okBuildOnly("fs.mode and fs.readlink covered by /fs:ro", """
+pkg main
+func main() -> i32 uses /fs:ro {
+    var buf: [64]u8
+    let _m = fs.mode("/nonexistent")
+    let _l = fs.readlink("/nonexistent", buf[..])
+    return 0
+}
+""")
+    // bare /io:rw and /io:wo consistency with sema.kd and test_kudac_funcval.kd
+    okRun("bare /io:rw covers stdout", """
+pkg main
+func main() -> i32 uses /io:rw {
+    println("bare-io-ok")
+    return 0
+}
+""", 0, "bare-io-ok\n")
+    // #356 postfix func(...) -> R uses /path:mode compatibility
+    okRun("postfix func row type with rfork", """
+pkg main
+func say() uses /io/stdout:wo {
+    println("row-ok")
+}
+func callIt(f: func() uses /io/stdout:wo) uses /io/stdout:wo {
+    rfork(CAP_IO_STDOUT) {
+        f()
+    }
+}
+func main() -> i32 uses /io/stdout:wo {
+    callIt(say)
+    return 0
+}
+""", 0, "row-ok\n")
+    // explain --caps --json preserves /rand:ro
+    let mark = used
+    let src = path("explain_rand.kd")
+    let _ok = save(src, """
+pkg main
+func main() -> i32 uses /rand:ro, /io/stdout:wo {
+    var buf: [4]u8
+    let _r = os.random(buf[..])
+    println("ok")
+    return 0
+}
+""")
+    let args: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", src]
+    let rc = run("/usr/bin/env", args)
+    let got = text()
+    if rc == 0 && str.contains(got, "rand") {
+        passCase("explain --caps --json includes /rand:ro")
+    } else {
+        failCase("explain --caps --json includes /rand:ro", "missing rand in output", got)
+    }
+    used = mark
+}
+
+func testCapSchemasAndGrants() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let baseSrc = path("base_bss.kd")
+    let baseOut = path("base_bss")
+    let grantSrc = path("grant_bss.kd")
+    let grantOut = path("grant_bss")
+    let _s1 = save(baseSrc, "pkg main\nfunc main() -> i32 {\n    return 0\n}\n")
+    let _s2 = save(grantSrc, """
+pkg main
+cap Store at "/store" {
+    file "data": rw []u8,
+    file "meta": ro []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+    stat(dst: []mut u8) -> !usize
+    clunk() -> void
+}
+capability ReadWrite {
+    read(dst: []mut u8) -> !usize
+    write(src: []u8) -> !usize
+    stat(dst: []mut u8) -> !usize
+    clunk() -> void
+}
+@entry("data")
+impl ReadWrite for Store {}
+@entry("meta")
+impl Read for Store {}
+func main() -> i32 uses /io/stdout:wo {
+    let rw = Store_open_data_as_ReadWrite()
+    if !rw.is_active() {
+        return 1
+    }
+    let ro = Store_open_meta_as_Read()
+    if !ro.is_active() || ro.mode() != 2 || ro.stat() == 0 {
+        return 2
+    }
+    let d1: Grant<Store, Read> = delegate(ro)
+    if !d1.is_active() || d1.stat() != ro.stat() {
+        return 3
+    }
+    revoke(ro)
+    if ro.is_active() {
+        return 4
+    }
+    clunk(ro)
+    clunk(d1)
+    if d1.is_active() {
+        return 5
+    }
+    rw.clunk()
+    println("grant-ok")
+    return 0
+}
+""")
+    if build(baseOut, baseSrc) != 0 || build(grantOut, grantSrc) != 0 {
+        failCase("Grant 16B stack lifecycle and 0 B .bss", "build failed", text())
+    } else {
+        let empty: [0]str = []
+        let rc = run(grantOut, empty[..])
+        let got = text()
+        let baseBss = elfRwMemSize(baseOut)
+        let grantBss = elfRwMemSize(grantOut)
+        if rc == 0 && got == "grant-ok\n" && baseBss > 0 && grantBss == baseBss {
+            passCase("Grant 16B stack lifecycle and 0 B .bss")
+        } else {
+            failCase("Grant 16B stack lifecycle and 0 B .bss", "rc/output/.bss mismatch", got)
+            eprintln("  rc={} baseBss={} grantBss={}", rc, baseBss, grantBss)
+        }
+    }
+    reject("KD7004 rejects cap mount > 3 segments", """
+pkg main
+cap Deep at "/a/b/c/d" {
+    file x: ro []u8,
+}
+func main() -> i32 {
+    return 0
+}
+""", "KD7004")
+    reject("KD7004 rejects cap schema > 16 entries", """
+pkg main
+cap Wide at "/wide" {
+    file e0: ro []u8,
+    file e1: ro []u8,
+    file e2: ro []u8,
+    file e3: ro []u8,
+    file e4: ro []u8,
+    file e5: ro []u8,
+    file e6: ro []u8,
+    file e7: ro []u8,
+    file e8: ro []u8,
+    file e9: ro []u8,
+    file e10: ro []u8,
+    file e11: ro []u8,
+    file e12: ro []u8,
+    file e13: ro []u8,
+    file e14: ro []u8,
+    file e15: ro []u8,
+    file e16: ro []u8,
+}
+func main() -> i32 {
+    return 0
+}
+""", "KD7004")
+    reject("KD4215 rejects cap mount traversal", """
+pkg main
+cap Escape at "/a/../b" {
+    file x: ro []u8,
+}
+func main() -> i32 {
+    return 0
+}
+""", "KD4215")
+    reject("KD4210 rejects unknown capability verb", """
+pkg main
+capability Bad {
+    teleport() -> !void
+}
+func main() -> i32 {
+    return 0
+}
+""", "KD4210")
+    reject("KD4210 rejects duplicate capability verb", """
+pkg main
+capability Dup {
+    read(dst: []mut u8) -> !usize
+    read(dst: []mut u8) -> !usize
+}
+func main() -> i32 {
+    return 0
+}
+""", "KD4210")
+    reject("KD4211 rejects binding missing @entry", """
+pkg main
+cap Store at "/store" {
+    file data: rw []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+}
+impl Read for Store {}
+func main() -> i32 {
+    return 0
+}
+""", "KD4211")
+    reject("KD4211 rejects mode mismatch on binding", """
+pkg main
+cap Store at "/store" {
+    file data: ro []u8,
+}
+capability Write {
+    write(src: []u8) -> !usize
+}
+@entry("data")
+impl Write for Store {}
+func main() -> i32 {
+    return 0
+}
+""", "KD4211")
+    reject("KD4211 rejects exec entry binding", """
+pkg main
+cap Store at "/store" {
+    file run: exec []u8,
+}
+capability StatOnly {
+    stat() -> !u64
+}
+@entry("run")
+impl StatOnly for Store {}
+func main() -> i32 {
+    return 0
+}
+""", "KD4211")
+    reject("KD4212 rejects widening delegation", """
+pkg main
+cap Store at "/store" {
+    file rofile: ro []u8,
+    file rwfile: rw []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+}
+capability ReadWrite {
+    read(dst: []mut u8) -> !usize
+    write(src: []u8) -> !usize
+}
+@entry("rofile")
+impl Read for Store {}
+@entry("rwfile")
+impl ReadWrite for Store {}
+func main() -> i32 {
+    let ro = Store_open_rofile_as_Read()
+    let _rw: Grant<Store, ReadWrite> = delegate(&ro)
+    return 0
+}
+""", "KD4212")
+    reject("KD4215 rejects delegation depth > 8", """
+pkg main
+cap Store at "/store" {
+    file "data": ro []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+    clunk() -> void
+}
+@entry("data")
+impl Read for Store {}
+func main() -> i32 {
+    let g0 = Store_open_data_as_Read()
+    let g1: Grant<Store, Read> = delegate(g0)
+    let g2: Grant<Store, Read> = delegate(g1)
+    let g3: Grant<Store, Read> = delegate(g2)
+    let g4: Grant<Store, Read> = delegate(g3)
+    let g5: Grant<Store, Read> = delegate(g4)
+    let g6: Grant<Store, Read> = delegate(g5)
+    let g7: Grant<Store, Read> = delegate(g6)
+    let g8: Grant<Store, Read> = delegate(g7)
+    let g9: Grant<Store, Read> = delegate(g8)
+    clunk(g9)
+    clunk(g8)
+    clunk(g7)
+    clunk(g6)
+    clunk(g5)
+    clunk(g4)
+    clunk(g3)
+    clunk(g2)
+    clunk(g1)
+    clunk(g0)
+    return 0
+}
+""", "KD4215")
+    reject("KD4214 rejects double revoke", """
+pkg main
+cap Store at "/store" {
+    file data: ro []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+}
+@entry("data")
+impl Read for Store {}
+func main() -> i32 {
+    let g = Store_open_data_as_Read()
+    revoke(&g)
+    revoke(&g)
+    return 0
+}
+""", "KD4214")
+    reject("KD3004 rejects use after clunk", """
+pkg main
+cap Store at "/store" {
+    file data: ro []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+}
+@entry("data")
+impl Read for Store {}
+func main() -> i32 {
+    let g = Store_open_data_as_Read()
+    clunk(&g)
+    let _m = g.mode()
+    return 0
+}
+""", "KD3004")
+    reject("KD4210 rejects unimplemented native verb dispatch", """
+pkg main
+cap Store at "/store" {
+    file "data": ro []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+    clunk() -> void
+}
+@entry("data")
+impl Read for Store {}
+func main() -> i32 {
+    let g = Store_open_data_as_Read()
+    var buf: [4]u8
+    let _r = g.read(buf[..])
+    clunk(g)
+    return 0
+}
+""", "KD4210")
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_cap <kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = "/tmp/kuda-cap-test"
+    let _mk = fs.mkdir_all(folder)
+    testRfork()
+    testPreservedV020Caps()
+    testCapSchemasAndGrants()
+    println("cap suite: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
