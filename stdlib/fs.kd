@@ -1,0 +1,404 @@
+// std.fs — zero-allocation, zero-shell filesystem tree and digest utilities.
+pkg std.fs
+
+import std.crypto
+
+const (
+    DT_UNKNOWN: u8 = 0
+    DT_DIR: u8 = 4
+    DT_REG: u8 = 8
+    DT_LNK: u8 = 10
+    ASCII_DOT: u8 = 46
+    ASCII_SLASH: u8 = 47
+    ASCII_ZERO: u8 = 48
+    ASCII_LOWER_A: u8 = 97
+    MODE_EXEC: usize = 493
+    MAX_DEPTH: usize = 16
+    BUF_BYTES: usize = 16384
+    PATH_CAP: usize = 4096
+    LIST_CAP: usize = 16384
+    ERR_PERM: i32 = 1
+    ERR_NOENT: i32 = 2
+    ERR_NOTDIR: i32 = 20
+    ERR_ISDIR: i32 = 21
+    ERR_INVAL: i32 = 22
+    ERR_NOSPC: i32 = 28
+    ERR_NAMETOOLONG: i32 = 36
+    ERR_LOOP: i32 = 40
+)
+
+enum EntryKind {
+    Unknown,
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+struct DirEntry {
+    name: []u8,
+    kind: EntryKind,
+}
+
+struct DirIter {
+    raw: []u8,
+    off: usize,
+}
+
+func DirStart(it: &mut DirIter, raw: []u8) {
+    it.raw = raw
+    it.off = 0
+}
+
+func entryKind(dType: u8) -> EntryKind {
+    return match dType {
+        DT_UNKNOWN => EntryKind.Unknown,
+        DT_REG => EntryKind.File,
+        DT_DIR => EntryKind.Dir,
+        DT_LNK => EntryKind.Symlink,
+        _ => EntryKind.Other,
+    }
+}
+
+func DirNext(it: &mut DirIter) -> ?DirEntry {
+    while it.off + 19 < it.raw.len {
+        let pos = it.off
+        let reclen = (it.raw[pos + 16] as usize) | ((it.raw[pos + 17] as usize) << 8)
+        guard reclen >= 20 && pos + reclen <= it.raw.len else {
+            it.off = it.raw.len
+            return none
+        }
+        let dType = it.raw[pos + 18]
+        var end = pos + 19
+        let limit = pos + reclen
+        while end < limit && it.raw[end] != 0 {
+            end += 1
+        }
+        it.off = pos + reclen
+        let name = it.raw[pos + 19..end]
+        if name.len == 0 {
+            continue
+        }
+        if name.len == 1 && name[0] == ASCII_DOT {
+            continue
+        }
+        if name.len == 2 && name[0] == ASCII_DOT && name[1] == ASCII_DOT {
+            continue
+        }
+        return some(DirEntry.{ name: name, kind: entryKind(dType) })
+    }
+    return none
+}
+
+func copyTrimmed(src: str, mut dst: []mut u8) -> !usize {
+    let raw = src.bytes()
+    guard raw.len > 0 else {
+        fail ERR_INVAL
+    }
+    var end = raw.len
+    while end > 1 && raw[end - 1] == ASCII_SLASH {
+        end -= 1
+    }
+    guard end <= dst.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..end {
+        dst[i] = raw[i]
+    }
+    return end
+}
+
+func appendChild(mut buf: []mut u8, dirEnd: usize, name: []u8) -> !usize {
+    let needSlash = dirEnd > 0 && buf[dirEnd - 1] != ASCII_SLASH
+    var pos = dirEnd
+    if needSlash {
+        guard pos < buf.len else {
+            fail ERR_NAMETOOLONG
+        }
+        buf[pos] = ASCII_SLASH
+        pos += 1
+    }
+    guard name.len <= buf.len - pos else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..name.len {
+        buf[pos + i] = name[i]
+    }
+    return pos + name.len
+}
+
+func popSegment(buf: []u8, rootEnd: usize, curEnd: usize) -> usize {
+    var pos = curEnd
+    while pos > rootEnd && buf[pos - 1] != ASCII_SLASH {
+        pos -= 1
+    }
+    if pos > rootEnd && buf[pos - 1] == ASCII_SLASH {
+        pos -= 1
+    }
+    if pos < rootEnd {
+        return rootEnd
+    }
+    return pos
+}
+
+func readDirPartial(path: str, mut list: []mut u8) -> !usize uses /fs:ro {
+    for i in 0..list.len {
+        list[i] = 0
+    }
+    let res = fs.list(path, list)
+    if res.err == 0 {
+        return res.val
+    }
+    if res.err != ERR_NOSPC {
+        fail res.err
+    }
+    var valid: usize = 0
+    while valid + 20 <= list.len {
+        let reclen = (list[valid + 16] as usize) | ((list[valid + 17] as usize) << 8)
+        if reclen < 20 || reclen > list.len - valid {
+            break
+        }
+        valid += reclen
+    }
+    if valid == 0 {
+        fail res.err
+    }
+    return valid
+}
+
+func isDirProbe(path: str) -> !bool uses /fs:ro {
+    var probe: [64]u8
+    let res = fs.list(path, probe)
+    if res.err == ERR_NOTDIR {
+        return false
+    }
+    if res.err == 0 || res.err == ERR_NOSPC || res.err == ERR_INVAL {
+        return true
+    }
+    fail res.err
+}
+
+func CopyFile(src: str, dst: str) -> !u64 uses /fs:rw {
+    let inFd = fs.open_ro(src)?
+    defer fs.close(inFd)
+    fs.unlink(dst)
+    let outFd = fs.open_rw(dst)?
+    defer fs.close(outFd)
+    fs.truncate(outFd, 0)?
+    var buf: [BUF_BYTES]u8
+    var off: u64 = 0
+    while true {
+        let n = fs.pread(inFd, off, buf)?
+        if n == 0 {
+            return off
+        }
+        let wrote = fs.pwrite(outFd, off, buf[0..n])?
+        off += wrote as u64
+    }
+    return off
+}
+
+func CopyExecutable(src: str, dst: str) -> !u64 uses /fs:rw {
+    let n = CopyFile(src, dst)?
+    fs.chmod(dst, MODE_EXEC)?
+    return n
+}
+
+func RemoveAll(root: str) -> !void uses /fs:rw {
+    var cur: [PATH_CAP]u8
+    let rootEnd = copyTrimmed(root, cur)?
+    let first = fs.unlink_checked(cur[0..rootEnd].as_str())
+    if first.err == 0 || first.err == ERR_NOENT {
+        return
+    }
+    if first.err != ERR_ISDIR && first.err != ERR_PERM {
+        fail first.err
+    }
+    var list: [LIST_CAP]u8
+    var end = rootEnd
+    var depth: usize = 0
+    while true {
+        let count = readDirPartial(cur[0..end].as_str(), list)?
+        var it: DirIter
+        DirStart(&mut it, list[0..count])
+        var descended = false
+        var sawEntry = false
+        while true {
+            let next = DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? DirEntry.{ name: b"", kind: EntryKind.Unknown }
+            sawEntry = true
+            let childEnd = appendChild(cur, end, entry.name)?
+            let childPath = cur[0..childEnd].as_str()
+            if entry.kind == EntryKind.Dir {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_LOOP
+                }
+                end = childEnd
+                depth += 1
+                descended = true
+                break
+            }
+            let rm = fs.unlink_checked(childPath)
+            if rm.err == 0 {
+                continue
+            }
+            if rm.err == ERR_ISDIR || rm.err == ERR_PERM {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_LOOP
+                }
+                end = childEnd
+                depth += 1
+                descended = true
+                break
+            }
+            fail rm.err
+        }
+        if descended {
+            continue
+        }
+        if !sawEntry {
+            fs.rmdir(cur[0..end].as_str())?
+            if depth == 0 {
+                return
+            }
+            end = popSegment(cur, rootEnd, end)
+            depth -= 1
+        }
+    }
+}
+
+func copyLink(src: str, dst: str, mut linkBuf: []mut u8) -> !void uses /fs:rw {
+    let n = fs.readlink(src, linkBuf)?
+    fs.unlink(dst)
+    fs.symlink(linkBuf[0..n].as_str(), dst)?
+}
+
+func CopyTree(src: str, dst: str) -> !void uses /fs:rw {
+    var srcBuf: [PATH_CAP]u8
+    var dstBuf: [PATH_CAP]u8
+    var linkBuf: [PATH_CAP]u8
+    let srcRootEnd = copyTrimmed(src, srcBuf)?
+    let dstRootEnd = copyTrimmed(dst, dstBuf)?
+    let srcRoot = srcBuf[0..srcRootEnd].as_str()
+    let dstRoot = dstBuf[0..dstRootEnd].as_str()
+    let ln = fs.readlink(srcRoot, linkBuf)
+    if ln.err == 0 {
+        fs.unlink(dstRoot)
+        fs.symlink(linkBuf[0..ln.val].as_str(), dstRoot)?
+        return
+    }
+    if !isDirProbe(srcRoot)? {
+        let _ignored = CopyFile(srcRoot, dstRoot)?
+        return
+    }
+    fs.mkdir_all(dstRoot)?
+    var list: [LIST_CAP]u8
+    var skip: [MAX_DEPTH + 1]usize
+    var srcEnd = srcRootEnd
+    var dstEnd = dstRootEnd
+    var depth: usize = 0
+    while true {
+        let n = fs.list(srcBuf[0..srcEnd].as_str(), list)?
+        var it: DirIter
+        DirStart(&mut it, list[0..n])
+        var idx: usize = 0
+        var descended = false
+        while true {
+            let next = DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? DirEntry.{ name: b"", kind: EntryKind.Unknown }
+            if idx < skip[depth] {
+                idx += 1
+                continue
+            }
+            let childSrcEnd = appendChild(srcBuf, srcEnd, entry.name)?
+            let childDstEnd = appendChild(dstBuf, dstEnd, entry.name)?
+            let childSrc = srcBuf[0..childSrcEnd].as_str()
+            let childDst = dstBuf[0..childDstEnd].as_str()
+            var kind = entry.kind
+            if kind == EntryKind.Unknown {
+                let tryLink = fs.readlink(childSrc, linkBuf)
+                if tryLink.err == 0 {
+                    fs.unlink(childDst)
+                    fs.symlink(linkBuf[0..tryLink.val].as_str(), childDst)?
+                    idx += 1
+                    continue
+                }
+                if isDirProbe(childSrc)? {
+                    kind = EntryKind.Dir
+                } else {
+                    kind = EntryKind.File
+                }
+            }
+            if kind == EntryKind.Dir {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_LOOP
+                }
+                fs.mkdir_all(childDst)?
+                skip[depth] = idx + 1
+                depth += 1
+                skip[depth] = 0
+                srcEnd = childSrcEnd
+                dstEnd = childDstEnd
+                descended = true
+                break
+            } else if kind == EntryKind.Symlink {
+                copyLink(childSrc, childDst, linkBuf)?
+            } else if kind == EntryKind.File {
+                let _ignored = CopyFile(childSrc, childDst)?
+            } else {
+                fail ERR_INVAL
+            }
+            idx += 1
+        }
+        if descended {
+            continue
+        }
+        if depth == 0 {
+            return
+        }
+        srcEnd = popSegment(srcBuf, srcRootEnd, srcEnd)
+        dstEnd = popSegment(dstBuf, dstRootEnd, dstEnd)
+        depth -= 1
+    }
+}
+
+func hexNibble(v: u8) -> u8 {
+    if v < 10 {
+        return ASCII_ZERO + v
+    }
+    return ASCII_LOWER_A + (v - 10)
+}
+
+func Sha256File(path: str, mut hexOut: []mut u8) -> !usize uses /fs:ro {
+    guard hexOut.len >= 64 else {
+        fail ERR_INVAL
+    }
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    var st: crypto.Sha256State = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var buf: [BUF_BYTES]u8
+    var off: u64 = 0
+    while true {
+        let n = fs.pread(fd, off, buf)?
+        if n == 0 {
+            break
+        }
+        crypto.Sha256Update(&mut st, buf[0..n])
+        off += n as u64
+    }
+    var dig: crypto.Sha256Digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    for i in 0..32 {
+        let b = dig.bytes[i]
+        hexOut[i * 2] = hexNibble((b >> 4) & 0x0f)
+        hexOut[i * 2 + 1] = hexNibble(b & 0x0f)
+    }
+    return 64
+}

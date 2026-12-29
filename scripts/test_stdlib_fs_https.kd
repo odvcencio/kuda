@@ -1,0 +1,313 @@
+#!/usr/bin/env -S kuda run
+
+// Verification suite for Track 1 primitives: fs.rmdir, fs.chmod, fs.symlink,
+// fs.readlink, clock.sleep_ms, std.fs, and std.https.Do / DoFrom.
+import (
+    std.crypto
+    std.fs as stdfs
+    std.https
+)
+
+const (
+    ASCII_ZERO: u8 = 48
+    ASCII_LOWER_A: u8 = 97
+)
+
+var httpsClient: https.Client
+
+func failMsg(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("FAIL: {}", msg)
+    return 1
+}
+
+func appendStr(mut buf: []mut u8, pos: usize, s: str) -> usize {
+    var idx = pos
+    for i in 0..s.len {
+        buf[idx] = s[i]
+        idx += 1
+    }
+    return idx
+}
+
+func appendUsize(mut buf: []mut u8, pos: usize, n: usize) -> usize {
+    var digits: [24]u8
+    var k = digits.len
+    var v = n
+    while true {
+        k -= 1
+        digits[k] = ASCII_ZERO + ((v % 10) as u8)
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    var idx = pos
+    for i in k..digits.len {
+        buf[idx] = digits[i]
+        idx += 1
+    }
+    return idx
+}
+
+func joinPath(mut buf: []mut u8, base: str, rel: str) -> str {
+    var n = appendStr(buf, 0, base)
+    n = appendStr(buf, n, rel)
+    return buf[0..n].as_str()
+}
+
+func digestHex(d: &crypto.Sha256Digest, mut out: []mut u8) {
+    for i in 0..32 {
+        let b = d.bytes[i]
+        let hi = (b >> 4) & 0x0f
+        let lo = b & 0x0f
+        if hi < 10 {
+            out[i * 2] = ASCII_ZERO + hi
+        } else {
+            out[i * 2] = ASCII_LOWER_A + (hi - 10)
+        }
+        if lo < 10 {
+            out[i * 2 + 1] = ASCII_ZERO + lo
+        } else {
+            out[i * 2 + 1] = ASCII_LOWER_A + (lo - 10)
+        }
+    }
+}
+
+func testClock() -> !void uses /clock:ro {
+    clock.sleep_ms(0)
+    let t0 = clock.mono_ns()
+    clock.sleep_ms(15)
+    let t1 = clock.mono_ns()
+    guard t1 >= t0 + 10000000 else {
+        fail 1
+    }
+}
+
+func testFsPrimitives(root: str) -> !void uses /fs:rw {
+    var p1Buf: [256]u8
+    var p2Buf: [256]u8
+    let subDir = joinPath(p1Buf, root, "/prim-dir")
+    let filePath = joinPath(p2Buf, root, "/prim-dir/hello.txt")
+    fs.mkdir_all(subDir)?
+    let _w = fs.write_file(filePath, b"hello")?
+    fs.chmod(filePath, 493)?
+    fs.chmod(filePath, 420)?
+    var linkBuf: [256]u8
+    let linkPath = joinPath(linkBuf, root, "/prim-link")
+    fs.symlink("prim-dir/hello.txt", linkPath)?
+    var target: [256]u8
+    let tn = fs.readlink(linkPath, target)?
+    guard target[0..tn] == b"prim-dir/hello.txt" else {
+        fail 2
+    }
+    var empty: [0]u8
+    let bad = fs.readlink(linkPath, empty)
+    guard bad.err == 22 else {
+        fail 3
+    }
+    // Non-empty rmdir must fail.
+    let badRm = fs.rmdir(subDir)
+    guard badRm.err != 0 else {
+        fail 4
+    }
+    fs.unlink_checked(filePath)?
+    fs.rmdir(subDir)?
+    guard !fs.exists(subDir) else {
+        fail 5
+    }
+    fs.unlink_checked(linkPath)?
+}
+
+func testStdFs(root: str) -> !void uses /fs:rw {
+    var aBuf: [256]u8
+    var bBuf: [256]u8
+    var eBuf: [256]u8
+    var fBuf: [256]u8
+    var gBuf: [256]u8
+    var lBuf: [256]u8
+    var cBuf: [256]u8
+    var dBuf: [256]u8
+    let srcDir = joinPath(aBuf, root, "/src")
+    let nestedDir = joinPath(bBuf, root, "/src/sub/deep")
+    fs.mkdir_all(nestedDir)?
+    let fEmpty = joinPath(eBuf, root, "/src/empty.bin")
+    let _e0 = fs.write_file(fEmpty, b"")?
+    let fAbc = joinPath(fBuf, root, "/src/abc.txt")
+    let _e1 = fs.write_file(fAbc, b"abc")?
+    let fDeep = joinPath(gBuf, root, "/src/sub/deep/data.txt")
+    let _e2 = fs.write_file(fDeep, b"nested-payload-0123456789")?
+    let fLink = joinPath(lBuf, root, "/src/sym")
+    fs.symlink("abc.txt", fLink)?
+    // DirIter skips . and .. and reports entries.
+    var rawDir: [4096]u8
+    let dn = fs.list(srcDir, rawDir)?
+    var it: stdfs.DirIter
+    stdfs.DirStart(&mut it, rawDir[0..dn])
+    var seenEmpty = false
+    var seenAbc = false
+    var seenSub = false
+    var seenSym = false
+    while true {
+        let next = stdfs.DirNext(&mut it)
+        guard next != none else {
+            break
+        }
+        let ent = next ?? stdfs.DirEntry.{ name: b"", kind: stdfs.EntryKind.Unknown }
+        guard ent.name != b"." && ent.name != b".." else {
+            fail 10
+        }
+        if ent.name == b"empty.bin" && ent.kind == stdfs.EntryKind.File {
+            seenEmpty = true
+        }
+        if ent.name == b"abc.txt" && ent.kind == stdfs.EntryKind.File {
+            seenAbc = true
+        }
+        if ent.name == b"sub" && ent.kind == stdfs.EntryKind.Dir {
+            seenSub = true
+        }
+        if ent.name == b"sym" && ent.kind == stdfs.EntryKind.Symlink {
+            seenSym = true
+        }
+    }
+    guard seenEmpty && seenAbc && seenSub && seenSym else {
+        fail 11
+    }
+    // CopyFile truncates existing longer destination and handles empty files.
+    let fCopy = joinPath(cBuf, root, "/copy.txt")
+    let _wLong = fs.write_file(fCopy, b"this-is-much-longer-than-abc")?
+    let copied = stdfs.CopyFile(fAbc, fCopy)?
+    guard copied == 3 else {
+        fail 12
+    }
+    let copiedEmpty = stdfs.CopyFile(fEmpty, fCopy)?
+    guard copiedEmpty == 0 else {
+        fail 13
+    }
+    let fExec = joinPath(dBuf, root, "/exec.bin")
+    let execCopied = stdfs.CopyExecutable(fAbc, fExec)?
+    guard execCopied == 3 else {
+        fail 14
+    }
+    // Sha256File: empty, "abc", and multi-chunk > 16 KiB.
+    var hex: [64]u8
+    let h0 = stdfs.Sha256File(fEmpty, hex)?
+    guard h0 == 64 && hex[0..64] == b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" else {
+        fail 15
+    }
+    let h1 = stdfs.Sha256File(fAbc, hex)?
+    guard h1 == 64 && hex[0..64] == b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" else {
+        fail 16
+    }
+    var big: [20000]u8
+    for i in 0..big.len {
+        big[i] = (i % 251) as u8
+    }
+    let fBig = joinPath(dBuf, root, "/big.bin")
+    let _wBig = fs.write_file(fBig, big)?
+    var wantDig: crypto.Sha256Digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Oneshot(big, &mut wantDig)
+    var wantHex: [64]u8
+    digestHex(&wantDig, wantHex)
+    let h2 = stdfs.Sha256File(fBig, hex)?
+    guard h2 == 64 && hex[0..64] == wantHex[0..64] else {
+        fail 17
+    }
+    // CopyTree preserves directories, files, and symlinks.
+    let dstDir = joinPath(dBuf, root, "/dst")
+    stdfs.CopyTree(srcDir, dstDir)?
+    var dstDeepBuf: [256]u8
+    let dstDeep = joinPath(dstDeepBuf, root, "/dst/sub/deep/data.txt")
+    var dstLinkBuf: [256]u8
+    let dstLink = joinPath(dstLinkBuf, root, "/dst/sym")
+    guard fs.exists(dstDeep) else {
+        fail 18
+    }
+    var lnTarget: [256]u8
+    let lnLen = fs.readlink(dstLink, lnTarget)?
+    guard lnTarget[0..lnLen] == b"abc.txt" else {
+        fail 19
+    }
+    // RemoveAll removes tree, single file, and ignores missing path.
+    stdfs.RemoveAll(dstDir)?
+    guard !fs.exists(dstDir) else {
+        fail 20
+    }
+    guard fs.exists(fAbc) else {
+        fail 21
+    }
+    stdfs.RemoveAll(fCopy)?
+    guard !fs.exists(fCopy) else {
+        fail 22
+    }
+    stdfs.RemoveAll(dstDir)?
+}
+
+func testHttpsValidation() -> !void uses /net:rw, /fs:ro, /clock:ro {
+    // Reject invalid method containing CR/LF/space before dialing.
+    let badMethod = https.DoFrom(&mut httpsClient, b"GET\r\n", b"https://example.com/", b"", b"", b"", "")
+    guard badMethod.err != 0 else {
+        fail 30
+    }
+    // Reject empty method.
+    let emptyMethod = https.DoFrom(&mut httpsClient, b"", b"https://example.com/", b"", b"", b"", "")
+    guard emptyMethod.err != 0 else {
+        fail 31
+    }
+    // Reject non-https URL.
+    let badUrl = https.DoFrom(&mut httpsClient, b"POST", b"http://example.com/", b"Content-Type: application/json\r\n", b"{}", b"", "")
+    guard badUrl.err != 0 else {
+        fail 32
+    }
+    // Reject bare LF in extra_headers.
+    let badHdr = https.DoFrom(&mut httpsClient, b"GET", b"https://example.com/", b"Accept: */*\nX-Bad: 1\r\n", b"", b"", "")
+    guard badHdr.err != 0 else {
+        fail 33
+    }
+    // Reject blank line (request smuggling attempt) in extra_headers.
+    let smuggle = https.DoFrom(&mut httpsClient, b"GET", b"https://example.com/", b"X-A: 1\r\n\r\nX-B: 2\r\n", b"", b"", "")
+    guard smuggle.err != 0 else {
+        fail 34
+    }
+    guard httpsClient.status == 0 else {
+        fail 35
+    }
+    // Also ensure Do() signature compiles cleanly.
+    let badDo = https.Do(&mut httpsClient, b"BAD METHOD", b"https://example.com/", b"", b"")
+    guard badDo.err != 0 else {
+        fail 36
+    }
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var rootBuf: [128]u8
+    var n = appendStr(rootBuf, 0, "/tmp/kuda-stdlib-fs-test-")
+    n = appendUsize(rootBuf, n, os.pid())
+    let root = rootBuf[0..n].as_str()
+    let _clean0 = stdfs.RemoveAll(root)
+    let mk = fs.mkdir_all(root)
+    if mk.err != 0 {
+        return failMsg("mkdir_all root failed")
+    }
+    defer stdfs.RemoveAll(root)
+    let c = testClock()
+    if c.err != 0 {
+        return failMsg("clock.sleep_ms check failed")
+    }
+    let p = testFsPrimitives(root)
+    if p.err != 0 {
+        eprintln("prim err={}", p.err)
+        return failMsg("fs primitives check failed")
+    }
+    let s = testStdFs(root)
+    if s.err != 0 {
+        eprintln("stdfs err={}", s.err)
+        return failMsg("std.fs check failed")
+    }
+    let h = testHttpsValidation()
+    if h.err != 0 {
+        eprintln("https err={}", h.err)
+        return failMsg("std.https check failed")
+    }
+    println("OK: stdlib_fs_https passed")
+    return 0
+}
