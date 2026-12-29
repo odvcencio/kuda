@@ -42,6 +42,8 @@ var pprofLocUsed: [16384]bool
 
 var pprofLocPC: [8192]usize
 
+var pprofLocCaller: [8192]bool
+
 var pprofLocID: [8192]u64
 
 var pprofLocFnIdx: [8192]usize
@@ -82,6 +84,8 @@ var pprofProtoLen: usize
 var pprofGzip: [557056]u8
 
 var pprofGzipLen: usize
+
+var pprofOverflow: bool
 
 // Helper to read header fields from read-only pprofTable.
 func ppHead(i: usize) -> usize {
@@ -161,6 +165,8 @@ func ppByte(b: u8) {
     if pprofProtoLen < pprofProto.len {
         pprofProto[pprofProtoLen] = b
         pprofProtoLen += 1
+    } else {
+        pprofOverflow = true
     }
 }
 
@@ -196,6 +202,8 @@ func ppSubByte(tmp: []mut u8, pos: &mut usize, b: u8) {
     if *pos < tmp.len {
         tmp[*pos] = b
         * pos += 1
+    } else {
+        pprofOverflow = true
     }
 }
 
@@ -225,6 +233,7 @@ func ppIntern(s: str) -> i64 {
         }
     }
     if pprofStrCount >= pprofStrOff.len || s.len > pprofStrBuf.len - pprofStrBufLen {
+        pprofOverflow = true
         return 0
     }
     let idx = pprofStrCount
@@ -329,6 +338,7 @@ func ppGetFnID(fnIdx: usize) -> u64 {
         h = (h + 1) & 8191
     }
     if pprofFnCount >= pprofFnTblIdx.len {
+        pprofOverflow = true
         return 0
     }
     let id = (pprofFnCount + 1) as u64
@@ -341,15 +351,20 @@ func ppGetFnID(fnIdx: usize) -> u64 {
 }
 
 func ppGetLocID(pc: usize, isCaller: bool, funcsAddr: usize, funcCount: usize, linesAddr: usize, lineCount: usize) -> u64 {
-    var h = ((pc as u64) * 11400714819323198485) >> 50
+    var key = pc as u64
+    if isCaller {
+        key ^= 0x9e3779b97f4a7c15
+    }
+    var h = (key * 11400714819323198485) >> 50
     while pprofLocUsed[h] {
         let slot = pprofLocHash[h]
-        if pprofLocPC[slot] == pc {
+        if pprofLocPC[slot] == pc && pprofLocCaller[slot] == isCaller {
             return pprofLocID[slot]
         }
         h = (h + 1) & 16383
     }
     if pprofLocCount >= pprofLocPC.len {
+        pprofOverflow = true
         return 0
     }
     var lookupPC = pc
@@ -365,6 +380,7 @@ func ppGetLocID(pc: usize, isCaller: bool, funcsAddr: usize, funcCount: usize, l
     let line = ppLookupLine(lookupPC, fnStart, linesAddr, lineCount, fnUnit, fnLine, &mut lineUnit)
     let id = (pprofLocCount + 1) as u64
     pprofLocPC[pprofLocCount] = pc
+    pprofLocCaller[pprofLocCount] = isCaller
     pprofLocID[pprofLocCount] = id
     pprofLocFnIdx[pprofLocCount] = fnIdx
     pprofLocLine[pprofLocCount] = line
@@ -418,6 +434,8 @@ func ppGzByte(b: u8) {
     if pprofGzipLen < pprofGzip.len {
         pprofGzip[pprofGzipLen] = b
         pprofGzipLen += 1
+    } else {
+        pprofOverflow = true
     }
 }
 
@@ -489,6 +507,11 @@ func ppEncodeValueType(field: u64, typeIdx: i64, unitIdx: i64) {
 func ppWriteOutputFile(path: str, data: []u8) {
     let fd = open(path, 577, 384)
     if fd.err != 0 {
+        printText(2, "pprof: cannot open ")
+        printText(2, path)
+        printText(2, " (error ")
+        printNumber(2, fd.err as usize, false)
+        printText(2, ")\n")
         return
     }
     var p: usize = 0
@@ -498,7 +521,18 @@ func ppWriteOutputFile(path: str, data: []u8) {
             continue
         }
         if rc <= 0 {
-            break
+            fs_close(fd.val)
+            fs_unlink(path)
+            printText(2, "pprof: write failed for ")
+            printText(2, path)
+            if rc < 0 {
+                printText(2, " (error ")
+                printNumber(2, (0 - rc) as usize, false)
+                printText(2, ")\n")
+            } else {
+                printText(2, " (short write)\n")
+            }
+            return
         }
         p += rc as usize
     }
@@ -544,6 +578,7 @@ func pprofStop() {
     pprofLocCount = 0
     pprofFnCount = 0
     pprofProtoLen = 0
+    pprofOverflow = false
     // Deduplicate captured stack traces.
     for s in 0..count {
         let slotAddr = ringBase + 64 + s * PprofRtSlotBytes
@@ -687,7 +722,15 @@ func pprofStop() {
     ppEncodeValueType(11, strCpu, strNanos)
     ppTag(12, 0)
     ppVarint(PprofRtPeriodNs as u64)
-    // Wrap in RFC 1952 gzip and write output file.
+    // Wrap in RFC 1952 gzip and write output file (fail closed on overflow).
+    if pprofOverflow {
+        printText(2, "pprof: profile buffer overflow; output not written\n")
+        return
+    }
     ppGzipWrap(pprofProto[0..pprofProtoLen])
+    if pprofOverflow {
+        printText(2, "pprof: gzip buffer overflow; output not written\n")
+        return
+    }
     ppWriteOutputFile(pprofOutPath, pprofGzip[0..pprofGzipLen])
 }
