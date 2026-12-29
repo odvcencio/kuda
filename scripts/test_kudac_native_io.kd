@@ -175,6 +175,27 @@ func fixture(compiler: str, arm: bool, qemu: str, prefix: str) -> bool uses /pro
         let script = fs.read_file(source, "examples/wc_script.kd") ?? b""
         if script.len == 0 || !compile(compiler, arm, src, example, script.as_str()) { return false }
     }
+    // The standalone driver supplies descriptor operations. The positional
+    // numeric backend above exercises the existing whole-file operations.
+    let privateSrc = """
+        pkg fresh
+        func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+            let fd = fs.open_new(os.argv(1))?
+            defer fs.close(fd)
+            let size = fs.pwrite(fd, 0, b"retained")?
+            fs.fsync(fd)?
+            println("private {}", size)
+            return 0
+        }
+        """
+    var privateBuf: [1024]u8
+    let fresh = j2(privateBuf, prefix, "-private")
+    var dataSrc: [1024]u8
+    let freshSrc = j2(dataSrc, prefix, "-private.kd")
+    var target = "--platform=linux/amd64"
+    if arm { target = "--platform=linux/arm64" }
+    let standalone: [8]str = ["-i", "PATH=", compiler, "build", target, "-o", fresh, freshSrc]
+    if !write(freshSrc, privateSrc.bytes()) || !build("/usr/bin/env", standalone) || !elf(fresh, arm) { return false }
     if arm && qemu.len == 0 { return true }
     if !expect(qemu, multiline, "", "", 0, "0:first\tword\n\n  next!\n") ||
        !expect(qemu, hello, "", "", 0, "HELLO_NATIVE_OK\ndiagnostic\n") ||
@@ -192,21 +213,29 @@ func fixture(compiler: str, arm: bool, qemu: str, prefix: str) -> bool uses /pro
     let input = j2(ib, prefix, "-in")
     let output = j2(ob, prefix, "-out")
     let exe = j2(eb, prefix, "-exe")
+    var pb: [1024]u8
+    let privateFile = j2(pb, prefix, "-new")
     let content = "line 1\nnext\n"
     if !expect(qemu, wc, input, output, 2, "exists false\n") || fs.exists(output) ||
        !expect(qemu, wc, longPath[..].as_str(), output, 36, "exists false\n") ||
        !write(input, str.as_bytes(content)) || !write(output, b"old longer content") ||
        !expect(qemu, wc, input, output, 0, "exists true\n2 lines 12 bytes full 27\n") ||
+       !expect(qemu, fresh, privateFile, "", 0, "private 8\n") ||
+       !expect(qemu, fresh, privateFile, "", 17, "") ||
        !expect(qemu, create, exe, "original", 0, "created 8\n") ||
        !expect(qemu, create, exe, "replacement", 17, "") { return false }
     var expected: [1200]u8
     if !expect(qemu, example, input, "", 0, j2(expected, input, ": 2 lines, 12 bytes\n")) { return false }
+    let privateMode: [3]str = ["-c", "%a", privateFile]
     let mode: [3]str = ["-c", "%a", exe]
     var buf: [128]u8
     var n: usize
+    if run("/usr/bin/stat", privateMode, buf, &mut n) != 0 || buf[0..n].as_str() != "600\n" { return false }
     if run("/usr/bin/stat", mode, buf, &mut n) != 0 || buf[0..n].as_str() != "700\n" { return false }
     arena files(1024) {
         let copied = fs.read_file(files, output) ?? b""
+        let owned = fs.read_file(files, privateFile) ?? b""
+        if owned.as_str() != "retained" { return false }
         let saved = fs.read_file(files, exe) ?? b""
         if copied.as_str() != content || saved.as_str() != "original" { return false }
     }
