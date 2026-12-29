@@ -26,6 +26,12 @@ of PBR or tonemapping code.
 - `pbrAnisotropic(n: vec3, t: vec3, v: vec3, l: vec3, f0: vec3, roughness: float, anisotropy: float) -> vec3`
   Orthonormalized tangent/bitangent anisotropic GGX specular lobe
   (`aspect = sqrt(1 - 0.9 * |anisotropy|)`) with correlated Smith-GGX visibility.
+- `pbrEnvBRDFApprox(nv: float, roughness: float) -> vec2`
+  Karis/Lazarov analytic split-sum GGX environment BRDF approximation returning
+  `(scale, bias)` clamped to `[0, 1]`.
+- `pbrSkyIrradiance(n: vec3, groundColor: vec3, horizonColor: vec3, zenithColor: vec3) -> vec3`
+  Three-band analytical hemisphere sky irradiance blending between ground,
+  horizon, and zenith colors by normalized normal elevation.
 
 ## CPU Reference (`std.selena`)
 
@@ -38,8 +44,11 @@ of PBR or tonemapping code.
 - `PBRSubsurfaceWrap(n, v, l, scatterColor, wrap, thickness) -> Vec3`
 - `PBRSheen(n, v, l, sheenColor, sheenRoughness) -> Vec3`
 - `PBRAnisotropic(n, t, v, l, f0, roughness, anisotropy) -> Vec3`
+- `PBREnvBRDFApprox(nv, roughness) -> [2]f64`
+- `PBRSkyIrradiance(n, groundColor, horizonColor, zenithColor) -> Vec3`
 
 ## Examples
 
 - `examples/selena/pbr/sample.sel`
 - `examples/selena/pbr/fighter_materials.sel`
+- `examples/selena/pbr/studio_ibl.sel`
