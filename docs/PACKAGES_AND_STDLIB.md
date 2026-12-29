@@ -112,6 +112,23 @@ the range. Use a rate from 1 to 384,000 and a divisor from 1 to 10,000.
 Give each reader its own cursor. It follows sequential reads and can
 seek in either direction without a reset. The reader never allocates.
 
+To edit a lane, first pass an ordered gesture to
+`keyframes.Simplify(points, tolerance, scratch)`. The result is the
+number of points to keep from the beginning of `scratch`. At tolerance
+zero the reduced curve reproduces every sample exactly. At larger values,
+the maximum vertical error is bounded in the same units as the points.
+Both endpoints survive, even for a constant curve.
+
+Use `keyframes.Overlay(base, pass, fallback, final, dst)` to replace the
+inclusive interval from the first to the last point of the pass. The
+result keeps every exterior point. When needed, it inserts a guard one
+frame on either side, rounded to the nearest value unit. An empty base
+uses `fallback`. No guard follows the inclusive final frame.
+
+Both operations return `none` on invalid data or insufficient space.
+Supply separate slices. Discard partial scratch output if simplification
+fails. Overlay checks capacity before writing anything.
+
 ### Build a list, look up names and format a line
 
 Give each collection a buffer. This program looks up two notes, keeps
