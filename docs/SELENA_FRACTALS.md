@@ -38,6 +38,8 @@ material Relief kind screen {
 | `fieldNoise(p, seed)` | `selena.FieldNoise(p, seed)` | A signed sample inside [−1, 1] |
 | `fieldFractal(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldFractal(…)` | A weighted sum inside [−1, 1] |
 | `fieldRidged(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldRidged(…)` | Rounded ridges in [0, 1], strongest near each layer's zero crossings |
+| `fieldCurl(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldCurl(…)` | Divergence-free 3D curl velocity (`vec3` / `Vec3`) from three seeded `fieldFractal` gradients |
+| `fieldWarp(p, seed, octaves, lacunarity, gain, warpAmp, footprint)` | `selena.FieldWarp(…)` | Domain-warped fBM value (`w`) with exact Jacobian-transposed gradient (`xyz`) |
 
 Supply a `vec3` in Selena or `selena.Vec3` in Kuda. The seed and octave
 count are `u32`. Other parameters are `float` in Selena and `f64` in Kuda.
@@ -83,6 +85,17 @@ lacunarity preserves this period. Each added layer changes the seed and
 offset. The ridged sampler maps each signed value `v` to
 `(1 + 1/32 - sqrt(v² + (1/32)²))²` before blending, keeping the derivative
 continuous at the crest.
+
+`fieldCurl` / `FieldCurl` evaluates three independently seeded and
+dyadic-offset `fieldFractal` potentials (`(0, 0, 0)`, `(31.5, -15.75, 26.25)`,
+`(-41.25, 17.5, -13.75)`) and returns `∇ × F`, which is identically
+divergence-free because the underlying radial weight is C² smooth across
+cell boundaries. `fieldWarp` / `FieldWarp` displaces `p` by
+`warpAmp * vec3(wx, wy, wz)` using three seeded potentials, evaluates
+`fieldFractal` at the warped point `q`, and applies the exact chain rule
+`f.xyz + warpAmp * (f.x * wx.xyz + f.y * wy.xyz + f.z * wz.xyz)` so the
+returned gradient matches `q(p)` without finite differences. Passing
+`warpAmp = 0` reduces identically to `fieldFractal`.
 
 ## Compare CPU and GPU results
 

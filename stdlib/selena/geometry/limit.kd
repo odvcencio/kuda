@@ -1,0 +1,262 @@
+pkg std.selena
+
+// Corners identify outgoing directed edges. A zero twin denotes the
+// boundary. Other twins store the opposite corner plus one.
+struct LimitCorner {
+    twin: u32,
+    valence: u32,
+    sharpness: f64,
+}
+
+struct LimitCrease {
+    a: u32,
+    b: u32,
+    sharpness: f64,
+}
+
+// Build topology once. Keep quads, first and corners intact between
+// poses. A later Prepare reads the current positions of the controls.
+struct LimitSurface {
+    points: []Vec3,
+    quads: []u32,
+    corners: []mut LimitCorner,
+    first: []mut u32,
+    valid: bool,
+    problem: str,
+}
+
+const (
+    LimitValence: usize = 32
+    LimitSharp: f64 = 10.0
+    limitSeen: u32 = 2147483648
+    limitIndex: u32 = 2147483647
+)
+
+func limitNext(i: usize) -> usize {
+    return i - i % 4 + (i + 1) % 4
+}
+
+func limitPrev(i: usize) -> usize {
+    return i - i % 4 + (i + 3) % 4
+}
+
+func limitOpposite(i: usize) -> usize {
+    return i - i % 4 + (i + 2) % 4
+}
+
+func limitSlot(table: []u32, quads: []u32, a: u32, b: u32) -> usize {
+    var lo = a as u64
+    var hi = b as u64
+    if a > b {
+        lo = b as u64
+        hi = a as u64
+    }
+    let key = (lo * 2654435761u64) ^ (hi * 2246822519u64)
+    var j = ((key ^ (key >> 24)) % (table.len as u64)) as usize
+    while table[j] != 0 {
+        let i = (table[j] as usize) - 1
+        let x = quads[i]
+        let y = quads[limitNext(i)]
+        if (x == a && y == b) || (x == b && y == a) {
+            break
+        }
+        j += 1
+        if j == table.len {
+            j = 0
+        }
+    }
+    return j
+}
+
+func (s: &mut LimitSurface) limitFail(why: str) -> bool {
+    s.valid = false
+    s.problem = why
+    return false
+}
+
+// Walk one fan from an arbitrary incident corner. An open fan needs a
+// second walk in reverse. A count mismatch catches vertices touching
+// disjoint sets of faces even when every edge has at most two faces.
+func (s: &LimitSurface) limitDegree(start: usize, expected: usize) -> usize {
+    if expected == 0 || expected > LimitValence {
+        return 0
+    }
+    var n: usize = 1
+    var c = start
+    while s.corners[limitPrev(c)].twin != 0 {
+        c = (s.corners[limitPrev(c)].twin as usize) - 1
+        if c == start {
+            if n == expected && n >= 3 {
+                return n
+            }
+            return 0
+        }
+        n += 1
+        if n > expected {
+            return 0
+        }
+    }
+    c = start
+    while s.corners[c].twin != 0 {
+        c = limitNext((s.corners[c].twin as usize) - 1)
+        n += 1
+        if n > expected {
+            return 0
+        }
+    }
+    if n == expected && n < LimitValence {
+        return n + 1
+    }
+    return 0
+}
+
+// Use distinct buffers. Supply one LimitCorner per quad index, one first
+// entry per point, and four table entries per three distinct edges. Only
+// the table is scratch. Edges without a twin become sharp automatically.
+func (s: &mut LimitSurface) Build(creases: []LimitCrease, mut table: []mut u32) -> bool {
+    s.valid = false
+    s.problem = ""
+    let n = s.points.len
+    let count = s.quads.len
+    guard n >= 4 && n <= 2147483647 && count > 0 && count % 4 == 0 && count <= 2147483647 && s.first.len >= n && s.corners.len >= count && table.len >= 5 else {
+        return s.limitFail("invalid quad mesh or workspace")
+    }
+    for i in 0..n {
+        if !vecFinite(s.points[i]) {
+            return s.limitFail("nonfinite control")
+        }
+        s.first[i] = 0
+    }
+    for i in 0..table.len {
+        table[i] = 0
+    }
+    var used: usize
+    for i in 0..count {
+        let a = s.quads[i]
+        let b = s.quads[limitNext(i)]
+        guard (a as usize) < n && (b as usize) < n && a != b && a != s.quads[limitOpposite(i)] else {
+            return s.limitFail("invalid quad indices")
+        }
+        s.first[a as usize] += 1
+        s.corners[i] = LimitCorner.{ sharpness: -1.0 }
+        let slot = limitSlot(table, s.quads, a, b)
+        if table[slot] == 0 {
+            if used >= table.len - table.len / 4 {
+                return s.limitFail("edge table capacity")
+            }
+            table[slot] = (i + 1) as u32
+            used += 1
+        } else {
+            let c = (table[slot] as usize) - 1
+            if s.corners[c].twin != 0 || s.quads[c] == a {
+                return s.limitFail("nonmanifold edge or inconsistent winding")
+            }
+            s.corners[c].twin = (i + 1) as u32
+            s.corners[i].twin = (c + 1) as u32
+        }
+    }
+    for edge in creases {
+        guard edge.a != edge.b && edge.sharpness >= 0.0 && edge.sharpness <= LimitSharp else {
+            return s.limitFail("invalid crease")
+        }
+        let slot = limitSlot(table, s.quads, edge.a, edge.b)
+        if table[slot] == 0 {
+            return s.limitFail("crease outside mesh")
+        }
+        let c = (table[slot] as usize) - 1
+        if s.corners[c].sharpness >= 0.0 {
+            return s.limitFail("duplicate crease")
+        }
+        s.corners[c].sharpness = edge.sharpness
+        if s.corners[c].twin != 0 {
+            let other = (s.corners[c].twin as usize) - 1
+            s.corners[other].sharpness = edge.sharpness
+        }
+    }
+    for i in 0..count {
+        if s.corners[i].twin == 0 {
+            s.corners[i].sharpness = LimitSharp
+        } else if s.corners[i].sharpness < 0.0 {
+            s.corners[i].sharpness = 0.0
+        }
+        let p = s.quads[i] as usize
+        let head = s.first[p]
+        if (head & limitSeen) == 0 {
+            let degree = s.limitDegree(i, head as usize)
+            if degree == 0 {
+                return s.limitFail("disconnected fan or unsupported valence")
+            }
+            s.corners[i].valence = degree as u32
+            s.first[p] = limitSeen | (i as u32)
+        } else {
+            s.corners[i].valence = s.corners[(head & limitIndex) as usize].valence
+        }
+    }
+    for i in 0..n {
+        if (s.first[i] & limitSeen) == 0 {
+            return s.limitFail("isolated vertex")
+        }
+        s.first[i] &= limitIndex
+    }
+    s.valid = true
+    return true
+}
+
+// In a cyclic fan, sector j lies between neighbor j and neighbor j+1.
+// Sector zero always contains the face being evaluated. A missing
+// sector at an open boundary is identified by gap.
+struct limitFan {
+    center: Vec3,
+    neighbor: [32]Vec3,
+    diagonal: [32]Vec3,
+    sharpness: [32]f64,
+    count: usize,
+    gap: usize,
+}
+
+func (s: &LimitSurface) limitSector(c: usize, i: usize, f: &mut limitFan) -> bool {
+    f.neighbor[i] = s.points[s.quads[limitNext(c)] as usize]
+    f.diagonal[i] = s.points[s.quads[limitOpposite(c)] as usize]
+    f.sharpness[i] = s.corners[c].sharpness
+    return vecFinite(f.neighbor[i]) && vecFinite(f.diagonal[i])
+}
+
+func (s: &LimitSurface) limitGather(start: usize, f: &mut limitFan) -> bool {
+    f.center = s.points[s.quads[start] as usize]
+    if !vecFinite(f.center) {
+        return false
+    }
+    f.count = s.corners[start].valence as usize
+    f.gap = f.count
+    var c = start
+    for i in 0..f.count {
+        if !s.limitSector(c, i, f) {
+            return false
+        }
+        let other = s.corners[limitPrev(c)].twin
+        if other == 0 {
+            f.gap = i + 1
+            if f.gap >= f.count {
+                return false
+            }
+            f.neighbor[f.gap] = s.points[s.quads[limitPrev(c)] as usize]
+            f.sharpness[f.gap] = LimitSharp
+            c = start
+            var j = f.count
+            while j > f.gap + 1 {
+                let reverse = s.corners[c].twin
+                if reverse == 0 {
+                    return false
+                }
+                c = limitNext((reverse as usize) - 1)
+                j -= 1
+                if !s.limitSector(c, j, f) {
+                    return false
+                }
+            }
+            return vecFinite(f.neighbor[f.gap])
+        }
+        c = (other as usize) - 1
+    }
+    return c == start
+}
