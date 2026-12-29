@@ -94,6 +94,28 @@ parentheses and the leaf read. Other statements, attributes, types and
 index expressions fail the build. A failed build preserves the previous
 output even when earlier functions compiled successfully.
 
+### Reuse a value within a lane
+
+```kuda
+pkg maps
+
+func gate(x: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        let t = tanh(0.5f32 * x[i])
+        dst[i] = 1.0f32 - t * t
+    }
+}
+```
+
+Use up to 16 immutable `let name = expression` bindings before the final
+assignment. Each stores one FP32 value in a register for the current lane.
+A binding can read earlier bindings. Give each a distinct name that does
+not shadow a parameter, the loop index, `math` or `tanh`. Use finite decimal
+coefficients with the `f32` suffix. The compiler rounds them once to FP32.
+The `tanh` builtin uses an approximate base-2 exponential and reciprocal
+with a nonpositive exponent to avoid overflow. The example computes `tanh`
+once per element.
+
 ### Use BF16 storage with FP32 arithmetic
 
 Use `math.bf16_from_bits(u16)` to expand a BF16 word to `f32` and
