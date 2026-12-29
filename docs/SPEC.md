@@ -1356,6 +1356,7 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 |---|---|---|---|
 | `os.argc` / `os.argv` / `os.exit` | `() -> usize`, `(usize) -> str`, `(i32) -> void` | Pure | Bounds-safe `""` on OOB `argv` |
 | `os.env` | `(name: str) -> ?str` | `/env:ro` (`KD4201`) | 256 B stack buffer + `getenv`, `0` malloc |
+| `os.random` | `([]mut u8) -> !void` | `/rand:ro` (`KD4201`) | Fill the whole slice from the system's random source. Discard the bytes on error. |
 | `fs.exists` | `(path: str) -> bool` | `/fs:stat` (`KD4201`) | 4,096 B stack buffer + `access(F_OK)` |
 | `fs.read_file` | `(a: arena, path: str) -> ![]u8` | `/fs:ro` (`KD4201`) | Propagates `ArenaDepth` (`KD3002` on escape); `open`/`fstat`/`kd_arena_alloc`/`read` |
 | `fs.write_file` | `(path: str, data: []u8) -> !usize` | `/fs:wo` (`KD4201`) | Rejected under `/fs:ro`; full write loop + `close` |

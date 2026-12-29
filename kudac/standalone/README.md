@@ -3885,7 +3885,8 @@ directory exceeds 16 KiB of entries), `RemoveAll` (bounded post-order delete),
 streaming `Sha256File`, `ReadFileAll` (reads up to `fs.fsize`, failing `28` /
 `ENOSPC` if `dst` is too small), `WriteFileAtomic` (writes `<path>.tmp.<16-hex>`
 from `os.random`, calls `fs.fsync`, and renames into place, unlinking the temp file on failure),
-and `TempDir` (creates `/tmp/<prefix><16-hex>` from `os.random`). Importing
+and `TempDir` (creates `/tmp/<prefix><16-hex>` from `os.random`).
+`WriteFileAtomic` and `TempDir` need `/rand:ro` for that name. Importing
 `std.fs` binds `fs`, so callers that also call builtin `fs.*` should write
 `import std.fs as stdfs`. `std.http` adds `SendFileStream(fd, status, mime,
 extraHeaders, filePath)` to stream files of any size in 8 KiB `fs.pread`
@@ -3966,7 +3967,7 @@ var client: https.Client
 
 var data: [65536]u8
 
-func main() -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let opened = https.Get(&mut client, b"https://example.com/")
     if opened.err != 0 {
         eprintln("{}", https.Reason(opened))
@@ -3992,8 +3993,8 @@ func main() -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo
 
 `Read` returns 0 only after the whole body. If the connection breaks off, it
 returns an error, so throw away what you have. The program needs `/fs:ro` for
-the trust store, the random source and the name servers, and `/clock:ro` for the
-dates in the certificates.
+the trust store and the name servers, `/rand:ro` for the random bytes of the
+handshake, and `/clock:ro` for the dates in the certificates.
 
 ### What the client checks
 
