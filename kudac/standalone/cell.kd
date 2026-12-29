@@ -1,0 +1,550 @@
+pkg main
+
+// `kuda cell-run` starts a program built with --seal in a sandbox. The limits
+// come from the program: `build --seal` writes the rows of its main into the
+// program file, and this command turns them into namespaces and Landlock
+// rules. runtime/cell.kd has the system calls.
+//
+// The rule for every line here: what cannot be set up or understood ends the
+// command before the program starts.
+const (
+    SealNames: str = "\0.kuda.seal\0.shstrtab\0"
+    SealHead: str = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": ["
+    SealLimit: usize = 65536
+    // Landlock names each right to a file by a bit. Version 1 has the first 13,
+    // version 2 adds the move to another folder and version 3 truncation.
+    ExecuteRight: usize = 1
+    ReadFile: usize = 4
+    ReadRights: usize = 12
+    // Read, write, remove, move and truncate, and make files and folders.
+    // Not among them: devices, sockets, pipes and links.
+    WriteRights: usize = 0x61be
+    AllRights: usize = 0x7fff
+    NeededLandlock: i32 = 3
+    // The status if the sandbox cannot be set up, as for a seal.
+    CellFailed: i32 = 71
+)
+
+struct Allowed {
+    read: bool,
+    write: bool,
+    network: bool,
+    environment: bool,
+    input: bool,
+}
+
+struct Grant {
+    given: str,
+    path: str,
+    write: bool,
+    id: [2]usize,
+}
+
+var allowed: Allowed
+
+var grants: [32]Grant
+
+var grantCount: usize
+
+var sealData: [SealLimit]u8
+
+// --- The record in the program file ---
+func sectionEntry(name: usize, kind: usize, from: usize, size: usize) {
+    int64(name | (kind << 32))
+    int64(0)
+    int64(0)
+    int64(from)
+    int64(size)
+    int64(0)
+    int64(1)
+    int64(0)
+}
+
+// Add the manifest to the image as an ELF section. It comes after the part
+// that the kernel loads, so the program in memory is the same without it.
+func sealRecord(text: []u8) {
+    if text.len > SealLimit {
+        problem("--seal: the manifest is too long")
+    }
+    let at = pc
+    raw(text)
+    let names = pc
+    raw(SealNames.bytes())
+    while pc % 8 != 0 {
+        byte(0)
+    }
+    let table = pc
+    for i in 0..8 {
+        int64(0)
+    }
+    sectionEntry(1, 1, at, text.len)
+    sectionEntry(12, 3, names, SealNames.len)
+    patch(40, table, 8)
+    patch(58, 0x200030040, 6)
+    programBytes = pc
+}
+
+func readAt(fd: i32, from: usize, into: []mut u8) -> bool uses /fs:ro {
+    var n: usize = 0
+    while n < into.len {
+        let part = fs.pread(fd, (from + n) as u64, into[n..into.len])
+        if part.err != 0 || part.val == 0 {
+            return false
+        }
+        n += part.val
+    }
+    return true
+}
+
+func littleEndian(data: []u8, at: usize, width: usize) -> usize {
+    var x: usize = 0
+    for i in 0..width {
+        x = x * 256 + (data[at + width - 1 - i] as usize)
+    }
+    return x
+}
+
+// The manifest in a program, or "" if the file does not have exactly the
+// sections that sealRecord writes. A search for a text would not do: other
+// programs, such as this compiler, contain the same words.
+func sealOf(fd: i32) -> str uses /fs:ro {
+    var head: [64]u8
+    var table: [192]u8
+    var names: [22]u8 // SealNames
+    let whole = fs.fsize(fd)
+    if whole.err != 0 || !readAt(fd, 0, head) {
+        return ""
+    }
+    let size = whole.val as usize
+    let at = littleEndian(head, 40, 8)
+    // ELF, 64 bits, little endian, x86-64.
+    if littleEndian(head, 0, 6) != 0x0102464c457f || littleEndian(head, 18, 2) != 62 || littleEndian(head, 58, 6) != 0x200030040 {
+        return ""
+    }
+    if at > size || size - at != table.len || !readAt(fd, at, table) {
+        return ""
+    }
+    let from = littleEndian(table, 88, 8)
+    let length = littleEndian(table, 96, 8)
+    let strings = littleEndian(table, 152, 8)
+    if littleEndian(table, 64, 8) != 0x100000001 || littleEndian(table, 128, 8) != 0x30000000c {
+        return ""
+    }
+    if length == 0 || length > SealLimit || from > at || length > at - from {
+        return ""
+    }
+    if littleEndian(table, 160, 8) != names.len || strings > at || names.len > at - strings {
+        return ""
+    }
+    if !readAt(fd, strings, names) || names[0..names.len].as_str() != SealNames || !readAt(fd, from, sealData[0..length]) {
+        return ""
+    }
+    return sealData[0..length].as_str()
+}
+
+// Read the rows of main. A row that means nothing here grants nothing. The
+// result is false for a manifest of another form.
+func readRows(text: str) -> bool {
+    if !text.starts_with(SealHead) {
+        return false
+    }
+    var p = SealHead.len
+    while p < text.len && text[p] == ByteQuote {
+        let start = p + 1
+        p = start
+        while p < text.len && text[p] != ByteQuote {
+            if text[p] == ByteBackslash {
+                return false
+            }
+            p += 1
+        }
+        if p + 2 >= text.len {
+            return false
+        }
+        grantRow(str.slice(text, start, p))
+        p += 1
+        if text[p] == ByteComma {
+            p += 2
+        }
+    }
+    return p < text.len && text[p] == ByteRBracket
+}
+
+// The same meaning as declares() in authority.kd.
+func grantRow(row: str) {
+    if row == "/fs:ro" {
+        allowed.read = true
+    } else if row == "/fs:rw" || row == "/fs:ctl" {
+        allowed.read = true
+        allowed.write = true
+    } else if row.starts_with("/net:") || row.starts_with("/net/") {
+        allowed.network = true
+    } else if row == "/env:ro" || row == "/env:rw" || row == "/env:ctl" {
+        allowed.environment = true
+    } else if row == "/io/stdin:ro" || row == "/io/stdin:rw" || row == "/io/stdin:ctl" {
+        allowed.input = true
+    }
+}
+
+// --- Folders ---
+// An absolute path without . and .. and without a / at the end.
+func plainPath(path: str, here: str) -> str {
+    let whole = join(here, "/", path)
+    let start = written
+    var from: usize = 0
+    if path.starts_with("/") {
+        from = here.len
+    }
+    var p = from
+    for i in from..whole.len + 1 {
+        if i < whole.len && whole[i] != ByteSlash {
+            continue
+        }
+        let part = str.slice(whole, p, i)
+        p = i + 1
+        if part == "" || part == "." {
+            continue
+        }
+        if part != ".." {
+            appendByte(ByteSlash)
+            appendText(part)
+            continue
+        }
+        while written > start {
+            written -= 1
+            if spellings[written] == ByteSlash {
+                break
+            }
+        }
+    }
+    if written == start {
+        return "/"
+    }
+    return spellings[start..written].as_str()
+}
+
+func inFolder(path: str, folder: str) -> bool {
+    return path == folder || path.starts_with(join(folder, "/", ""))
+}
+
+// Check a folder and put it in its place. A folder has a shorter path than
+// the folders in it, so this order mounts the outer one first.
+func addGrant(given: str, here: str, write: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var grant = Grant.{ given: given, path: plainPath(given, here), write: write }
+    if fs.identity(given, grant.id) != Folder {
+        eprintln("cell-run: {} is not a folder that this user can open", given)
+        return false
+    }
+    if grant.path == "/" || inFolder(grant.path, "/proc") {
+        eprintln("cell-run: cannot give the program {}: name a folder below / and outside /proc", given)
+        return false
+    }
+    for i in 0..grantCount {
+        if grants[i].path == grant.path {
+            eprintln("cell-run: the folder {} is named twice", given)
+            return false
+        }
+    }
+    if grantCount == grants.len {
+        eprintln("cell-run: more than {} folders", grants.len)
+        return false
+    }
+    var at = grantCount
+    while at > 0 && grants[at - 1].path.len > grant.path.len {
+        grants[at] = grants[at - 1]
+        at -= 1
+    }
+    grants[at] = grant
+    grantCount += 1
+    return true
+}
+
+// --- The sandbox ---
+func cellFailure(what: str, code: i32) -> i32 uses /io/stderr:wo {
+    eprintln("cell-run: cannot {} (error {}); the program did not start", what, code)
+    return CellFailed
+}
+
+func inside(path: str) -> str {
+    return str.slice(path, 1, path.len)
+}
+
+// Make the folders on the way to a mount point in the empty file system.
+func makeFolder(path: str) -> i32 uses /fs:rw {
+    if path == "/" {
+        return 0
+    }
+    let made = fs.mkdir_all(inside(path))
+    return made.err
+}
+
+// A file system that holds the program, the folders of the user and nothing
+// else, each under its own path. Every mount point exists before the first
+// folder of the host is there, so nothing here can write to the host.
+func buildView(program: str, id: []usize, here: str) -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let root = proc.cell_root()
+    if root.err != 0 {
+        return cellFailure("make an empty file system", root.err)
+    }
+    var code = makeFolder(here)
+    if code == 0 {
+        code = makeFolder(parent(program))
+    }
+    for i in 0..grantCount {
+        if code == 0 {
+            code = makeFolder(grants[i].path)
+        }
+    }
+    if code == 0 {
+        // It never opens a file that exists.
+        let made = fs.create_new(inside(program), b"", PaperMode)
+        code = made.err
+    }
+    if code != 0 {
+        return cellFailure("make the mount points", code)
+    }
+    for i in 0..grantCount {
+        // nosuid, nodev and noexec, and read-only unless --rw named it.
+        var flags: usize = 15
+        if grants[i].write {
+            flags = 14
+        }
+        let bound = proc.cell_bind(grants[i].path, inside(grants[i].path), flags)
+        if bound.err != 0 {
+            return cellFailure(join("show the folder ", grants[i].given, ""), bound.err)
+        }
+    }
+    let bound = proc.cell_bind(program, inside(program), 7)
+    if bound.err != 0 {
+        return cellFailure("show the program its own file", bound.err)
+    }
+    let entered = proc.cell_enter(here)
+    if entered.err != 0 {
+        return cellFailure("leave the file system of the host", entered.err)
+    }
+    // A link, .. or a rename can make a path mean something else by now.
+    var now: [2]usize
+    for i in 0..grantCount {
+        if fs.identity(grants[i].path, now) != Folder || now[0] != grants[i].id[0] || now[1] != grants[i].id[1] {
+            return cellFailure(join("find the folder ", grants[i].given, " again: name it without links and .."), 2)
+        }
+    }
+    if fs.identity(program, now) != Regular || now[0] != id[0] || now[1] != id[1] {
+        return cellFailure("find the program again: name it without links and ..", 2)
+    }
+    return 0
+}
+
+// The rights of the program on files, whatever the mounts show.
+func applyRules(program: str, version: i32) -> i32 uses /proc:exec, /io/stderr:wo {
+    var known = AllRights
+    if version == 1 {
+        known = 0x1fff
+    } else if version == 2 {
+        known = 0x3fff
+    }
+    let rules = proc.cell_rules(known)
+    if rules.err != 0 {
+        return cellFailure("make the Landlock rules", rules.err)
+    }
+    let own = proc.cell_allow(rules.val, program, ExecuteRight | ReadFile)
+    if own.err != 0 {
+        return cellFailure("allow the program its own file", own.err)
+    }
+    for i in 0..grantCount {
+        var rights = ReadRights
+        if grants[i].write {
+            rights = WriteRights & known
+        }
+        let added = proc.cell_allow(rules.val, grants[i].path, rights)
+        if added.err != 0 {
+            return cellFailure(join("allow the folder ", grants[i].given, ""), added.err)
+        }
+    }
+    let confined = proc.cell_confine(rules.val)
+    if confined.err != 0 {
+        return cellFailure("apply the Landlock rules", confined.err)
+    }
+    return 0
+}
+
+func weakerNote(what: str) uses /io/stderr:wo {
+    eprintln("cell-run: weaker sandbox: {}", what)
+}
+
+func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.darwin() || os.arm64() {
+        eprintln("cell-run needs Linux/amd64: only there can a program have a seal")
+        return 2
+    }
+    var hereBytes: [4096]u8
+    var here = proc.cell_here(hereBytes)
+    if !here.starts_with("/") {
+        here = "/"
+    }
+    var weaker = false
+    var reads = ""
+    var writes = ""
+    var at: usize = 2
+    while at < os.argc() {
+        let s = os.argv(at)
+        if s == "--allow-weaker" {
+            weaker = true
+        } else if s == "--ro" || s == "--rw" {
+            at += 1
+            if at >= os.argc() || os.argv(at) == "" {
+                return usageOf(cmd)
+            }
+            if s == "--rw" {
+                writes = os.argv(at)
+            } else {
+                reads = os.argv(at)
+            }
+            if !addGrant(os.argv(at), here, s == "--rw") {
+                return 2
+            }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if at >= os.argc() || os.argv(at) == "" {
+        return usageOf(cmd)
+    }
+    let name = os.argv(at)
+    at += 1
+    if at < os.argc() && os.argv(at) == "--" {
+        at += 1
+    }
+    var args: [256]str
+    if os.argc() - at > args.len {
+        eprintln("cell-run: more than {} arguments", args.len)
+        return 2
+    }
+    for i in at..os.argc() {
+        args[i - at] = os.argv(i)
+    }
+    let program = fs.open_ro(name)
+    if program.err != 0 {
+        eprintln("cell-run: cannot read {} (error {})", name, program.err)
+        return 2
+    }
+    // This name stands for the open file, also if another one takes its path.
+    let held = join("/proc/self/fd/", numberText(program.val as usize), "")
+    var id: [2]usize
+    if fs.identity(held, id) != Regular {
+        eprintln("cell-run: {} is not a regular file", name)
+        return 2
+    }
+    let record = sealOf(program.val)
+    if record == "" {
+        eprintln("cell-run: {} holds no seal, so its permissions are not known: build it with kuda build --seal", name)
+        if suffix(name, ".kd") {
+            eprintln("cell-run starts a program, not its source: kuda build --seal -o app {}", name)
+        }
+        return 2
+    }
+    if !readRows(record) {
+        eprintln("cell-run: the seal in {} has a form that this compiler does not know", name)
+        return 2
+    }
+    if writes != "" && !allowed.write {
+        eprintln("cell-run: refused --rw {}: main of {} does not declare /fs:rw", writes, name)
+        return 2
+    }
+    if reads != "" && !allowed.read {
+        eprintln("cell-run: refused --ro {}: main of {} declares no /fs permission", reads, name)
+        return 2
+    }
+    let version = proc.cell_landlock()
+    if version < NeededLandlock {
+        if !weaker {
+            eprintln("cell-run: this kernel lacks Landlock ABI 3 (Linux 6.2), which limits the files of the program; --allow-weaker starts it anyway")
+            return CellFailed
+        }
+        if version == 0 {
+            weakerNote("no Landlock in this kernel, so no rules for files")
+        } else {
+            weakerNote("Landlock is too old to refuse that the program truncates a file")
+        }
+    }
+    var spaces = true
+    if weaker {
+        let probe = proc.cell_probe(allowed.network)
+        spaces = probe.err == 0 && probe.val == 0
+    }
+    var keep: usize = 0
+    var path = held
+    if spaces {
+        let made = proc.cell_spaces(allowed.network)
+        if made.err != 0 {
+            eprintln("cell-run: this user cannot make namespaces here (error {}); --allow-weaker starts the program without them", made.err)
+            return CellFailed
+        }
+        path = plainPath(name, here)
+        let code = buildView(path, id, here)
+        if code != 0 {
+            return code
+        }
+        keep = 1
+    } else {
+        weakerNote("no namespaces, so the program sees the processes of this host and the names of its files")
+        if !allowed.network {
+            weakerNote("no network namespace: only the seal keeps the program from the network")
+        }
+    }
+    let dropped = proc.cell_drop()
+    if dropped.err != 0 {
+        return cellFailure("give up privileges", dropped.err)
+    }
+    if version > 0 {
+        let code = applyRules(path, version)
+        if code != 0 {
+            return code
+        }
+    }
+    if allowed.environment {
+        keep += 2
+    }
+    if allowed.input {
+        keep += 4
+    }
+    let ended = proc.cell_start(path, name, args[0..os.argc() - at], keep)
+    if ended.err != 0 {
+        return cellFailure(join("start ", name, ""), ended.err)
+    }
+    if ended.val < 256 {
+        return ended.val
+    }
+    let signal = ended.val - 256
+    if signal == 31 {
+        eprintln("cell-run: the kernel ended {}: it made a system call that its seal does not allow", name)
+    }
+    // Like a shell, say nothing about Ctrl-C (2) and a closed output (13).
+    else if signal != 2 && signal != 13 {
+        eprintln("cell-run: signal {} ended {}", signal, name)
+    }
+    return 128 + signal
+}
+
+// The system calls that only this command makes. seal.kd has the others.
+func cellCallName(n: usize) -> str {
+    return match n {
+        80 => "chdir",
+        107 => "geteuid",
+        108 => "getegid",
+        112 => "setsid",
+        126 => "capset",
+        155 => "pivot_root",
+        157 => "prctl",
+        165 => "mount",
+        166 => "umount2",
+        272 => "unshare",
+        436 => "close_range",
+        442 => "mount_setattr",
+        444 => "landlock_create_ruleset",
+        445 => "landlock_add_rule",
+        446 => "landlock_restrict_self",
+        _ => "",
+    }
+}

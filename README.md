@@ -82,7 +82,7 @@ kuda build [--target=bin|native|gopkg|wasm32|js|ptx] [--platform=all] [--attest]
 kuda run [--target=bin|native] [--durable] [--no-cache] <file.kd|-|dir> [-- args...]
 kuda eval -e [--uses /io/stdout:wo] '<expr>'   # cached capability-safe one-liner
 kuda resume [--journal dir] [--inspect] <id>   # replay or inspect a durable run journal
-kuda cell-run <file.kd>                        # run inside Tier-1 cells sandbox
+kuda cell-run [--ro dir] [--rw dir] <program>  # run a sealed program inside a sandbox
 kuda check [--locked] [--opt] <file|dir>       # incremental check for .kd, .kdm, or [workspace]
 kuda lint [--strict] [--arch] [path...]        # KD7010-KD7014 + Watch-Out guards KD7001-KD7004
 kuda lock [dir|kuda.toml]                      # generate deterministic kuda.lock
