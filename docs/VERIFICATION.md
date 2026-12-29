@@ -1,281 +1,217 @@
-# Verification by Design in Kuda (`δ&`): The Lean 4 + TLA+ Ladder
+# What Kuda checks, proves and tests
 
-> **Toolchain note (`v0.16.0+`):** Active verification runs in pure Kuda via `kudac/verify.kd` and `kuda verify`. References below to Go packages (`ir/`, `frontend/`, `verify/*.go`) describe the archived Stage-0 design preserved at git tag `bootstrap-go-archive` (`v0.15.1`).
+This page is for people who want to know how far they can trust a Kuda program that builds. It shows how to have a rule proved, which promises the compiler enforces, and which it does not.
 
-> **Core Principle**: *"Formal verification should not be an afterthought bolted onto an unprovable language. In Kuda (`δ&`), everyday types, Plan 9 capability rows, and `verify` specs form one continuous ladder from millisecond static interval proofs up to TLA+ temporal liveness and Lean 4 mechanized theorems."*
+| Command | What a success means |
+| --- | --- |
+| `kuda check .` | The program compiles. Types, capabilities, error cases and the promises in the table below hold. |
+| `kuda verify .` | The same, and every `verify` block is proved for all inputs. |
+| `kuda test .` | The `test` blocks passed for the values that they use. |
 
----
+A program that passes all three can still fail for a reason that you did not state. Indexes, divisions and `assert` are therefore also checked while the program runs. A failed check prints the file and line and ends the program with status 70.
 
-## 1. Why Kuda (`δ&`) Is Verifiable by Construction
+## Prove a rule
 
-Retrofitting formal verification onto conventional systems languages hits immediate structural walls: C permits unrestricted pointer aliasing and ambient syscalls; Go shares mutable heap graphs across non-deterministic goroutines; Rust forces provers (`Verus`, `Creusot`, `Kani`) to encode complex borrow-checker lifetime prophecies.
-
-Kuda removes those walls in the core language design (`ir/`, `frontend/`, `verify/`):
-
-1. **Mathematical Purity Is Visible in the Signature (`uses` Empty == Referentially Transparent)**:
-   A function with no `uses` clause (`ir.Func.IsPure() == true`) cannot touch `/fs`, `/net`, `/clock`, `/dom`, `/gpu`, or mutable globals, and returns errors as explicit unboxed values (`!T`, `may_throw: null`). Every pure function lowers 1-to-1 into a total mathematical function in **Lean 4**.
-2. **Plan 9 `rfork` Turns Imperative I/O Into Closed State Machines**:
-   Stateful systems code (`uses /fs/wal:rw, /clock:ro`) interacts *only* with its mounted namespace. Mounting `verify.FaultyMemFs` (which explicitly separates volatile page-cache buffers & dentries from durable `FsCtlFsyncData` & `FsCtlFsyncDir` storage) and `verify.VirtualClock` turns crash-recovery, consensus leases, and Alef `par`/`alt`/`chan` schedules into deterministic finite-state transition systems ($Init \land \Box [Next]_{vars}$) — isomorphic to **TLA+**.
-3. **Strict Epistemic Honesty (`verify.VerdictKind`)**:
-   Kuda never claims a randomized test "proved" a theorem. Every verification artifact carries an exact algebraic verdict:
-   - `proved`: Exhaustive state graph explored (`Exhausted == true`) or static/Lean obligation discharged with `0` violations.
-   - `bounded`: State exploration completed up to `MaxStates` / `MaxDepth` with `0` violations.
-   - `sampled`: Randomized/differential property campaign passed $N$ trials with `0` violations.
-   - `violated`: Concrete counterexample found, ShortLex-shrunk to minimal steps, sealed with an `lcv1_<base64url>` replay token and `/acid/trace` forensic dump.
-   - `unknown`: Unchecked or vacuous specification (`0` accepted preconditions).
-
----
-
-## 2. The Three-Tier Verification Ladder (`verify/`)
-
-```mermaid
-flowchart TD
-    SRC["Kuda Module (.kd)<br/>@requires / @ensures / @decreases / @wire / verify"]
-    SRC --> T1["Tier 1: Static Contract &amp; Refinement Discharger (verify/proof.go)<br/>• Interval + difference-logic (x - y <= c) over pure ir.Func<br/>• Discharges slice bounds, @wire byte sizes, Dec128 scale/overflow, termination<br/>• Milliseconds, zero external SMT binary"]
-    T1 -->|"Residual / Stateful Obligations"| T2["Tier 2: Built-In TLA+ Model Checker &amp; .tla/.cfg Exporter<br/>(verify/model.go, verify/mir_runner.go, verify/tla_export.go)<br/>• Hermetic rfork(FaultyMemFs + VirtualClock) + ShortLex Tape shrinking<br/>• Exhaustive BFS + SymmetricModel quotient folding<br/>• Tarjan-SCC WF/SF Temporal Liveness (stem + cycle lasso witnesses)<br/>• kuda verify --emit-tla -> TLC / Apalache .tla + .cfg"]
-    T1 -->|"Universal Pure / Algebraic Theorems"| T3["Tier 3: Lean 4 Proof-Obligation Exporter (verify/lean_export.go)<br/>• Emits pure defs + theorems (@requires/@ensures, @wire, Dec128 conservation)<br/>• Discharged via omega / decide / simp in Lean 4<br/>• In-process CST validation via gotreesitter/grammars/lean"]
-    T1 --> LEDGER["Sealed VerificationLedger in .kdreceipt.json &amp; .port-receipt.json<br/>(ProvenStatic, UnprovenObligations, ModelCheckedStates, LassoViolations)"]
-    T2 --> LEDGER
-    T3 --> LEDGER
-```
-
----
-
-## 3. Tier 1 — Compile-Time Static Contract & Refinement Discharger (`verify/proof.go`)
-
-During compilation and `kuda verify`, `verify/proof.go` runs a zero-dependency **interval + difference-bound (`x - y <= c`) abstract interpreter** over pure `ir.Func` bodies (`uses == empty`):
-
-- **Preconditions, Postconditions & Termination**:
-  - `@requires(n > 0, n <= 16384)` (and inline `requires(...)` / `ensures(...)` assertions) establishes entry lattice bounds on parameters.
-  - `@ensures(result <= n)` asserts return-value refinements across every `Return` path.
-  - `@decreases(remaining)` proves loop and recursion termination by verifying the measure is strictly decreasing and bounded below by `0`.
-- **Automatic Structural Obligations**:
-  1. **Slice Bounds Safety**: Proves `0 <= idx < len(slice)` on `IndexGet`/`IndexSet`/`SliceSub`, feeding bounds-check elimination so `ftlc -O3` vectorizes single-block loops (`"how": "float lanes"`).
-  2. **`@wire(size=N, align=A)` Layout Exactness**: Proves field offsets partition `[0, N)` without overlap, uninitialized padding, or endian width mismatch.
-  3. **`std.decimal` `Dec128` Arithmetic Safety**: Tracks fixed-point precision/scale envelopes across `Add`/`Sub`/`Mul`/`Rescale` to prove absence of silent `PIC S9(n)V99` truncation or enforce explicit `ON SIZE ERROR` handling.
-
-Every obligation is recorded in `verify.VerificationLedger`:
-- **`ProvenStatic`**: Discharged statically at compile time.
-- **`UnprovenObligations`**: Any contract that outgrows interval/difference logic is **explicitly listed** (never silently dropped) and routed to Tier 2 (`kuda verify` state exploration) or Tier 3 (`--emit-lean`).
+Put a small decision into a function and write down what must always be true. A `verify` block takes parameters and stands for every value that they can have. Save this as `vote.kd`:
 
 ```kuda
-pkg ledger::conservation;
+pkg main
 
-@wire(size=24, align=8)
-@derive(Eq, Wire)
-struct TransferWire {
-    seq:        u64le,
-    amount_cts: u64le,
-    fee_cts:    u64le,
+// A voter gives one vote per term. 0 means "no vote yet".
+func Accepts(term: u64, vote: u64, newTerm: u64, candidate: u64) -> bool {
+    return newTerm > term || (newTerm == term && (vote == 0 || vote == candidate))
 }
 
-@requires(balance >= total_debit)
-@requires(amount <= 1_000_000_000u64, fee <= 10_000_000u64)
-@ensures(result <= balance)
-@assert_fact(allocates == none)
-fn settle_transfer(balance: u64, amount: u64, fee: u64, total_debit: u64) -> u64 {
-    requires(total_debit == amount + fee);
-    if @sizeof(TransferWire) != 24 {
-        return balance;
-    }
-    let remaining: u64 = balance - total_debit;
-    ensures(remaining + amount + fee == balance);
-    return remaining;
+verify "one vote per term"(term: u64, vote: u64, newTerm: u64, candidate: u64) {
+    verify.invariant(!Accepts(term, vote, newTerm, candidate) || newTerm != term || vote == 0 || vote == candidate, "a second candidate gets no vote")
 }
 ```
 
----
-
-## 4. Tier 2 — Built-In TLA+ Model Checking & `.tla` / `.cfg` Export (`verify/model.go`, `verify/tla_export.go`)
-
-Pure proofs verify functional math; **TLA+-style state-space exploration** catches concurrency races, torn crash-recovery windows, lost directory `fsync`s, and liveness starvation.
-
-### 4.1 Built-In State Explorer & Tarjan-SCC Temporal Liveness
-`verify/` embeds a full zero-GC-overhead model checker directly inside `kuda verify`:
-- **Guaranteed Shortest Safety Counterexamples (`ExploreModel[S, A]`)**: Breadth-first exploration over canonicalized `Model.Key(s)` states checks `Model.Check(s)` and deadlock freedom at every reachable state, reconstructing the exact minimal-depth violation path via `StateSpace.Trace`.
-- **Symmetry Quotient Folding (`SymmetricModel[S, A]`)**: Models with interchangeable worker, replica, or `Fid` IDs implement `Canonical(s) S` (`FoldSymmetry: true`), collapsing $N!$ symmetric permutations into a single quotient representative (`FoldSaves` tracked in `ProofReport`).
-- **Temporal Liveness Under Weak & Strong Fairness (`CheckLiveness`)**: Decomposes the reachable state graph into Strongly Connected Components via **iterative Tarjan SCC** and decides TLA+ temporal properties:
-  - `Eventually` ($\Diamond P$)
-  - `AlwaysEventually` ($\Box\Diamond P$)
-  - `EventuallyAlways` ($\Diamond\Box P$)
-  - `LeadsTo` ($P \leadsto Q$, e.g. *"every queued cell spawn eventually exits or times out"*)
-  filtering unfair stuttering cycles under **`FairnessWeak` ($\mathrm{WF}_{vars}(A)$)** or **`FairnessStrong` ($\mathrm{SF}_{vars}(A)$)** and returning an exact **`stem + cycle` lasso witness** when violated!
-- **Hermetic Plan 9 Crash Forensics (`FaultyMemFs` + `VirtualClock`)**: `kuda verify` executes `verify "..."` blocks over Typed MIR with `Tape`-driven ShortLex shrinking, minting deterministic `lcv1_<base64url>` replay tokens and `/acid/trace` orphaned-inode snapshots in milliseconds.
-
-### 4.2 Exporting TLC-Ready TLA+ Specifications (`kuda verify --emit-tla <dir>`)
-For multi-node consensus, distributed `arbiter` bundle rollouts, or external audit by formal-methods teams, `kuda verify --emit-tla ./specs` (`verify/tla_export.go`) exports Kuda state models and temporal specs directly to standard **TLA+ (`.tla`)** and **TLC configuration (`.cfg`)** files:
-
-```tla
----- MODULE WalCrashRecovery ----
-EXTENDS Integers, Sequences, FiniteSets
-
-VARIABLES
-  volatileLog,   \* OS page-cache WAL records
-  durableLog,    \* NVMe records committed via FsCtlFsyncData
-  dirSynced,     \* Directory dentry barrier committed via FsCtlFsyncDir
-  activeName,    \* Current visible filename ("active.log" or "none")
-  nextSeq
-
-vars == <<volatileLog, durableLog, dirSynced, activeName, nextSeq>>
-
-Init ==
-  /\ volatileLog = <<>>
-  /\ durableLog  = <<>>
-  /\ dirSynced   = TRUE
-  /\ activeName  = "active.log"
-  /\ nextSeq     = 1
-
-AppendFsync(val) ==
-  /\ nextSeq <= 4
-  /\ volatileLog' = Append(volatileLog, [seq |-> nextSeq, val |-> val])
-  /\ durableLog'  = volatileLog'
-  /\ UNCHANGED <<dirSynced, activeName>>
-  /\ nextSeq' = nextSeq + 1
-
-CompactRename ==
-  /\ Len(durableLog) > 0
-  /\ volatileLog' = durableLog
-  /\ dirSynced'   = FALSE
-  /\ activeName'  = "active.log"
-  /\ UNCHANGED <<durableLog, nextSeq>>
-
-FsyncDir ==
-  /\ dirSynced = FALSE
-  /\ dirSynced' = TRUE
-  /\ UNCHANGED <<volatileLog, durableLog, activeName, nextSeq>>
-
-PowerCutCrash ==
-  /\ volatileLog' = IF dirSynced THEN durableLog ELSE <<>>
-  /\ activeName'  = IF dirSynced THEN activeName ELSE "none"
-  /\ dirSynced'   = TRUE
-  /\ UNCHANGED <<durableLog, nextSeq>>
-
-Next ==
-  \/ \E v \in {10, 20} : AppendFsync(v)
-  \/ CompactRename
-  \/ FsyncDir
-  \/ PowerCutCrash
-
-SafetyDurableCommitted ==
-  dirSynced => (volatileLog = durableLog)
-
-LivenessDirEventuallySynced ==
-  [](~dirSynced => <>dirSynced)
-
-Spec ==
-  Init /\ [][Next]_vars /\ WF_vars(FsyncDir)
-====
-```
-
-Paired automatically with `WalCrashRecovery.cfg`:
 ```text
-SPECIFICATION Spec
-INVARIANT SafetyDurableCommitted
-PROPERTY LivenessDirEventuallySynced
+$ kuda verify vote.kd
+vote.kd:8:1: verify block 1 PROVED (1 invariants)
+verify passed
 ```
 
----
+A block can also follow values through assignments and `if`:
 
-## 5. Tier 3 — Lean 4 Theorem Export (`kuda verify --emit-lean <dir>`, `verify/lean_export.go`)
+```kuda
+pkg main
 
-When bounded model checking (`MaxStates`) is not enough — such as proving universal conservation of `Dec128` currency splits across all $2^{128}$ inputs, or proving `@wire` header non-overflow for all 64-bit offsets — `kuda verify --emit-lean ./proofs` (`verify/lean_export.go`) emits standalone **Lean 4 (`.lean`)** definitions and proof obligations.
-
-Every emitted `.lean` module is **mechanically parse-validated in-process** using `gotreesitter`'s standalone `github.com/odvcencio/gotreesitter/grammars/lean` parser (`0` CST syntax errors guaranteed on emission):
-
-```lean
-namespace Kuda.Generated.Ledger
-
-/-- Wire layout size theorem synthesized from `@wire(size=24, align=8) struct TransferWire`. -/
-def transferWireFieldSum : Nat := 8 + 8 + 8
-
-theorem transferWire_size_exact : transferWireFieldSum = 24 := by
-  decide
-
-/-- Pure functional lowering of `ledger::conservation::settle_transfer` (`uses == empty`). -/
-def settleTransfer (balance amount fee : Nat) : Nat :=
-  balance - (amount + fee)
-
-/-- Conservation postcondition synthesized from `@requires(balance >= amount + fee)`. -/
-theorem settleTransfer_conserves_funds (balance amount fee : Nat)
-    (h_solvency : balance >= amount + fee) :
-    settleTransfer balance amount fee + amount + fee = balance := by
-  unfold settleTransfer
-  omega
-
-/-- Slice index refinement obligation discharged across `0 .. n` loop bounds. -/
-theorem loop_index_in_bounds (i n : Nat) (h_lt : i < n) : i < n ∧ 0 <= i := by
-  omega
-
-end Kuda.Generated.Ledger
-```
-
----
-
-## 6. Sealed Proof Receipts & CI Governance
-
-All three tiers converge into the module's `.kdreceipt.json` under `"verification"`:
-
-```json
-{
-  "verification": {
-    "proven_static": 14,
-    "unproven_obligations": 0,
-    "model_checked_states": 4096,
-    "lasso_violations": 0,
-    "emitted_tla": ["specs/WalCrashRecovery.tla", "specs/WalCrashRecovery.cfg"],
-    "emitted_lean": ["proofs/Ledger.lean"],
-    "lean_cst_valid": true
-  }
+verify "a batch stops at the end of the log"(start: u64, end: u64, budget: u64) {
+    var from = start
+    if from > end {
+        from = end
+    }
+    var work = end - from
+    if work > budget {
+        work = budget
+    }
+    verify.invariant(from + work <= end, "never past the end")
 }
 ```
 
-### CLI Workflow (`cmd/kuda`)
+Each block has one of three results. The last two end the command with status 1.
 
-```sh
-# Run Tier 1 static contract discharger + Tier 2 hermetic PBT & BFS/Tarjan-SCC model checker:
-kuda verify examples/verify_wal.kd
+| Result | Meaning |
+| --- | --- |
+| `PROVED` | The invariants hold for all inputs. |
+| `COUNTEREXAMPLE` | One is false. The message shows inputs that break it, in the order of the parameters. |
+| `UNPROVEN` | The verifier could not decide. This is not a statement about your program. |
 
-# Replay a specific shrunk failure witness deterministically:
-kuda verify examples/verify_wal.kd --replay=lcv1_...
+What it can decide:
 
-# Export TLC-ready TLA+ (.tla + .cfg) and grammar-validated Lean 4 (.lean) proof obligations:
-kuda verify --emit-tla ./specs --emit-lean ./proofs examples/verify_wal.kd
+- Comparisons of unsigned numbers and Boolean values, joined with `!`, `&&` and `||`.
+- Sums, differences and products that cannot overflow.
+- Calls of functions in the same file with one `return` of a Boolean value and up to eight parameters.
+- State machines declared with `@fsm`, and a model of file writes that can be cut off by a crash. `examples/verify_wal.kd` shows both a log and a lease.
+
+Loops, general function calls and tasks are outside this. If a rule comes back `UNPROVEN`, move the decision into a function with a single `return`.
+
+A proof covers the block, not the code around it. The function `Accepts` is proved, and whether your program calls it at the right time is not.
+
+## Find a missing check
+
+`kuda verify` also looks at each function alone, for all values of its parameters. This one passes `kuda check`:
+
+```kuda
+pkg main
+
+func Average(total: u64, count: u64) -> u64 {
+    return total / count
+}
 ```
 
-## 7. Check one program across implementations
-
-Run the incremental checker and strict MIR interpreter on the same programs
-that drive the backend tests. Each program supplies an independent expected
-result for `Probe(3)`. The tests compare floating-point results by their bits,
-including the sign of zero.
-
-```sh
-GOWORK=off go test -count=1 -run '^TestSharedSemantics$' ./parity
+```text
+$ kuda verify average.kd
+average.kd:4:18: div_non_zero COUNTEREXAMPLE at byte 73
 ```
 
-Each run checks the source in a fresh workspace and interprets three fresh
-modules. The first has no optimizer passes, the second uses the ordinary
-optimizer, and the third uses contract proofs before optimization. A diagnostic,
-an unsupported operation or a different result fails the test.
+Handle the case first, and it passes:
 
-`verify.EvalMIRI` starts each evaluation with fresh globals. Calls in one
-evaluation share the same globals. Assigning a record or fixed array copies
-its contents. A slice retains its reference to the original storage.
-The interpreter checks a concrete execution. It cannot prove correctness for
-other inputs or explore all possible schedules.
+```kuda
+pkg main
 
-To inspect a returned record, enum, optional, result, array or slice,
-pass `verify.MiriConfig{CopyResult: true}` and check `res.OK` and
-`res.Snapshot != nil`. Read scalar values from `Value`, active payloads
-from `Fields` and the visible elements of an array or slice from `Items`.
-The snapshot owns the copied data. It contains no interpreter addresses
-or borrow tags. Copying consumes one step per value from the same
-`MaxSteps` budget as execution. A raw pointer, reference, invalid borrow
-or value nested more than 128 levels deep fails the copy. A failed copy
-leaves no partial snapshot. The default evaluation skips this work.
+func Average(total: u64, count: u64) -> u64 {
+    guard count != 0 else {
+        return 0
+    }
+    return total / count
+}
+```
 
-For a new regression, add a case to `parity/corpus_test.go`. If both compilers
-accept the program, use `parity/kudac_test.go` instead. The latter cases also
-run through the Kuda-written compiler's native, WebAssembly, Go and C23
-outputs. Run `GOWORK=off go test -count=1 ./parity` on Linux with the target
-runners installed to exercise the complete suite.
+`xs[0]` on a slice that may be empty is reported in the same way, as `slice_bounds`.
+
+## Promises that the compiler enforces
+
+Write one of these before a function or a type. If it is false, the command stops.
+
+| Promise | What it says | Code | Found by |
+| --- | --- | --- | --- |
+| `@no_panic` | No division or index in it can stop the program | `KD3204` | `check` |
+| `@realtime(max_stack = 1KiB, alloc = 0)` | It never waits, never allocates and stays within the stack | `KD3405` and others | `check` |
+| `@budget(steps = 100)` | It takes at most so many steps | `KD8005` | `check` |
+| `@budget(stack = 4KiB)` | It needs at most so much stack | `KD8003` | `check` |
+| `@budget(threads = 4)` | No `par` in it has more branches | `KD3006` | `check` |
+| `@prove_elided` | No index check is left in it at run time | `KD2505` | `check` |
+| `@assert_fact(frame_bytes <= 64)` | Its measured cost, see `kuda facts` | `KD3403` | `check` and `build` |
+| `@constant_time` | No branch, no index and no hardware division depends on a parameter | `KD4401` | `check`, `build` and `verify` |
+| `@wire(size = 8)` | The fields of the struct add up to this size | `KD2201` | `check` |
+| `@fsm` and `@transition` | Every state can be reached, and none is a dead end by mistake | `KD2702`, `KD2703` | `check` |
+| `@requires(N > 0)` on a struct | The `const` parameter `N` fits, for each use of the struct | `KD2906` | `check` |
+
+`@no_panic` accepts a division after a `guard` that excludes zero. It refuses every `xs[i]`, also after a check of the length. Use `for x in xs` in such a function.
+
+`check` and `build` look for `@constant_time` at the functions that the program uses, also in their machine code. `verify` reads the source of every function in the package. **No command measures that the code takes the same time for each secret.**
+
+`@budget(steps)` counts statements. A loop with bounds that the compiler cannot see needs `@loop_bound(n)`, which it takes on trust.
+
+## Promises that nothing enforces
+
+**`@requires` and `@ensures` on a function are not proved and not checked at run time.** The compiler checks only that the names in them exist. This program builds, `kuda verify` passes it, and it prints 18446744073709551596:
+
+```kuda
+pkg main
+
+@requires(balance >= amount)
+func Settle(balance: u64, amount: u64) -> u64 {
+    return balance - amount
+}
+
+func main() uses /io/stdout:wo {
+    println("{}", Settle(10, 30))
+}
+```
+
+The same is true for `@invariant`, `@decreases` and `@equiv_to` on a function. Use a `guard`, an `assert` or a `verify` block where you need the rule to hold.
+
+## Check the order of events
+
+For a handler that must do things in a certain order, such as "write to disk, then answer", `kuda verify --protocol` follows every path through its code. Take this program:
+
+```kuda
+pkg main
+
+var shown: usize
+
+func persist(n: usize) ! {
+    if n == 0 {
+        fail 1
+    }
+}
+
+func publish(n: usize) ! {
+    persist(n)?
+    shown = n
+}
+
+func main() ! {
+    publish(1)?
+}
+```
+
+The file `handler.protocol` says that `shown` may change only after `persist` succeeded:
+
+```text
+check main.publish
+args main.persist n
+0 ok.main.persist 1
+1 set.shown=n 2
+2 return 2
+```
+
+```text
+$ kuda verify --protocol handler.protocol main.kd
+verified 1 protocols, 3 transitions, 6 reachable states
+verify passed
+```
+
+Swap the two lines in `publish`, and it answers `forbidden transition` with the line. The [compiler manual](../kudac/standalone/README.md) describes the format, also for tasks that share a lock.
+
+## Test with values
+
+A `test` block runs code and fails at the first `assert` that is false.
+
+```kuda
+pkg calc
+
+func Add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+test "adds" {
+    assert(Add(2, 2) == 4)
+}
+```
+
+```text
+$ kuda test calc.kd
+PASS adds
+tests=1 passed=1 failed=0
+```
+
+When a test fails, you see the line and the condition, and the command ends with status 1. To repeat a failure that depends on input or time, record the program with `--tape`; [Tools around the compiler](TOOLING_AND_ENTERPRISE.md) shows how.
+
+## What is gone
+
+The Go-based compiler could also export proofs to TLA+ and Lean 4, simulate faults with `kuda test --sim`, interpret a program step by step, and write proof receipts. Today's compiler does none of this. The source of the old one is at the Git tag `bootstrap-go-archive`.

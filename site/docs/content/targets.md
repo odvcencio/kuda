@@ -1,181 +1,183 @@
-# Compilation Targets, Cells, and Self-Hosting
+# Compilation targets
 
 [[toc]]
 
-Every Kuda program is checked once, lowered to a single Typed MIR (`ir/`), and emitted by six specialized backends plus the self-hosted `kudac` compiler. This architecture guarantees consistent semantics across native servers, sandboxed micro-cells, browsers, Go services, portable cross-builds, and CUDA GPUs.
-
-| Target | Package | Primary output | Typical use |
-| --- | --- | --- | --- |
-| `bin` | `emit/c23` | Default native executable via `ftlc`, `zig cc`, `clang`, or `gcc` (or zero-C `--cc=native`) | Static ELFs, M:N fibers, `cells` sandboxes, CLI tools |
-| `wasm32` | `emit/wasm32` | Freestanding WebAssembly + `simd128` | Zero-import browser islands, WebGPU encoders, policies |
-| `gopkg` | `emit/gopkg` | `CGO_ENABLED=0` Go package (Plan 9 `.s` + pure-Go twin) | Hot kernels inside Go codebases without CGo |
-| `portable` | `emit/portable` | Pure-Go cross-builder (`9` OS/arch targets) | Zero-C builds for Plan 9, FreeBSD, macOS, Windows, WASI |
-| `js` | `emit/js` | Minified `@target(js)` MIR ES2022 modules | Core `boot.js` and lazy KGPU v2 `gpu.js` |
-| `ptx` | `emit/ptx` | CUDA PTX compute kernels (`sm_90`, `sm_120`) | Parallel loops, reductions, bfloat16, argmax, warp top-k |
-
-## Default Native Binary Backend (`bin`)
-
-The default `bin` target (implemented in `emit/c23`) emits native executables via `ftlc`, `zig cc`, `clang`, or `gcc` across six platforms (`linux`, `darwin`, and `windows` on `amd64` and `arm64`), or directly with zero C compiler via `--cc=native`. Output extensions (`.wasm`, `.js`, `.ptx`) infer their target automatically when `--target` is omitted. Runtime subsystems are strictly opt-in so small programs carry zero dead runtime bytes.
-
-```sh
-kuda build -o dist/hello examples/hello_cell.kd
-kuda build --target=bin --profile=freestanding -o dist/tiny kernel.kd
-kuda build --platform=linux/amd64,darwin/arm64,windows/amd64 -o dist/app .
-kuda build --platform=all --attest -o dist/app .
-```
-
-:::note
-`examples/hello_cell.kd` builds to an exact `1,280 B` static ELF in release mode because bare `println` calls without `uses /io/stdout:wo` are debug-exempt and elided when `debug == false`. Build with `--debug` or add `uses /io/stdout:wo` to emit stdout in release binaries.
-:::
-
-### Opt-in runtime components
-
-- **Pure leaves**: Zero libc calls, zero OS I/O, zero heap allocations. `hello_cell.kd` compiles to an exact `1,280 B` static ELF with `zero_alloc=true`.
-- **M:N fiber scheduler (`--runtime=fibers`)**: Default concurrency runtime using `4 KiB` pure stacks and automatic `32 KiB` stacks when durable `fs.*` or `net.*` primitives are referenced. Stack canaries execute inside `kd_fiber_suspend`.
-- **Linux `epoll` netpoller**: Enabled automatically when `net.*` I/O is used, providing microsecond wakeup with `EPOLLONESHOT`, 32-bit generation tags, and non-Linux POSIX `poll()` fallback.
-- **Process execution (`proc.run`)**: Enabled only when a module calls `proc.run` under `uses /proc:exec`. Uses `fork` and `execv` with zero shell invocation, bounded stack `argv` (up to 32 arguments), non-blocking `poll` pipes, and `CLOCK_MONOTONIC` timeout enforcement returning errno `110` (`ETIMEDOUT`).
-- **Capability Grant tables**: Fixed 256-entry tables outside fiber stacks, emitted only when a module declares or uses `Grant<Schema, Interface>` handles.
-
-### Native `bin` optimization and verification flags
-
-| Flag | Purpose |
-| --- | --- |
-| `--cc=auto\|native\|ftlc\|zig\|clang\|gcc\|portable` | Select C or zero-C compiler backend |
-| `--opt=-O0\|-O2\|-O3` | Override optimization level (`-O0` implied by `--debug`) |
-| `--diff-opt` | Differential check comparing `ftlc -O0` vs `ftlc -O3` |
-| `--proof-opt` | Elide proven bounds, divide-by-zero, and overflow checks |
-| `--opt-dce` | Enable call-graph dead-function elimination |
-| `--explain` | Emit pipeline optimization and fusion proof explanation |
-| `--instrument=counts` | Add saturating worker-local loop counters |
-| `--simd=auto\|scalar\|avx2\|neon\|simd128` | Select SIMD code generation mode |
-
-:::tip
-Use `--no-mir-opt` only while bisecting optimizer behavior. Default Typed MIR optimization is deterministic and verified for strict pre-/post-optimization parity.
-:::
-
-## Freestanding WebAssembly (`emit/wasm32`)
-
-The `wasm32` target emits compact, freestanding WebAssembly modules with optional `simd128` instructions and zero WASI or libc dependencies.
-
-```sh
-kuda build --target=wasm32 -o dist/client.wasm client.kd
-```
-
-- Pure compute modules and browser islands emit zero host imports.
-- Linear `Grant` handles pack `{slot: u32, generation: u32}` into `i64` values and import `env.kd_grant_*` only when reachable.
-- `proc.run` returns errno `95` (`EOPNOTSUPP`) cleanly without synthesizing host imports.
-- Wide `i128` and `u128` values, closures, fused iterators, rich error unions, and `Vec<T, N>` vectors execute identically to native `bin` builds.
+One compiler on your Linux machine builds for all systems in this chapter. You do not install a linker, an SDK or another compiler. Here is a program for four systems:
 
 ```kuda
-pkg wasm_kernel
+pkg main
 
-@export("dot4")
-@budget(stack = 4KiB, alloc = 0)
-func Dot4(xs: []f32, ys: []f32) -> f32 {
-    if xs.len < 4 || ys.len < 4 { return 0.0f32 }
-    let a: Vec<f32, 4> = simd.load(xs, 0)
-    let b: Vec<f32, 4> = simd.load(ys, 0)
-    return simd.reduce_add(a * b)
+func main() uses /io/stdout:wo {
+    println("hello, kuda")
 }
 ```
 
-## Penalty-Free Go Interop (`emit/gopkg`)
-
-Production Go services often require `CGO_ENABLED=0` for fast cross-compilation, static binaries, and `-race` visibility. Because Go's built-in assembler (`cmd/asm`) is a Plan 9 assembler, `emit/gopkg` pairs `ftlc -O3` position-independent machine code inside `NOSPLIT` Plan 9 `.s` files with an auto-generated pure-Go MIR twin from the same `.kd` source.
-
-| Workload (Linux x86-64, GOMAXPROCS=1) | Pure Go | CGo | Kuda `gopkg` (`CGO_ENABLED=0`) |
-| --- | --- | --- | --- |
-| `NoopWirePing` | `0.84 ns/op` | `47.99 - 50.24 ns/op` | `1.22 - 1.40 ns/op` (`0 allocs`) |
-| `VerifyCellMagic` (`152 B`) | `1.59 ns/op` | `53.75 ns/op` | `2.33 ns/op` (`0 allocs`) |
-| `DecodeGSXMHeader` (`24 B`) | `2.40 ns/op` | `49.20 ns/op` | `3.08 ns/op` (`0 allocs`) |
-| `DotProductF32` (`16,384` floats) | `8,334 ns/op` | `1,333 ns/op` | `866.8 - 887.4 ns/op` (`147.7 - 151.2 GB/s`) |
-| `BatchAABBFrustumCullF32` (`16K` boxes) | `9,167 ns/op` | `2,968 ns/op` | `2,852 ns/op` (`114.9 GB/s`) |
-
 ```sh
-kuda build --target=gopkg --pkg kernels --emit-parity-test -o internal/kernels kernel.kd
-kuda build --target=gopkg --purego --pkg kernels -o internal/kernels kernel.kd
+kuda build -o hello-linux hello.kd
+kuda build --platform=linux/arm64 -o hello-arm hello.kd
+kuda build --platform=windows/amd64 -o hello.exe hello.kd
+kuda build --platform=darwin/arm64 -o hello-mac hello.kd
+wc -c hello-linux hello-arm hello.exe hello-mac
 ```
 
-- Normal Go builds run the `NOSPLIT` Plan 9 assembly leaves at native AVX2 or NEON speed without CGo overhead.
-- Builds with `-race` or unsupported architectures automatically select the pure-Go twin generated from identical Typed MIR.
-- Pass `--emit-parity-test` to generate 1,000-trial differential parity and race tests alongside the package.
-
-## Portable Zero-C Builder (`emit/portable`)
-
-When a C compiler is unavailable or reproducible cross-compilation across exotic operating systems is required, `--cc=portable` compiles Typed MIR directly through Go without invoking C tooling.
-
-```sh
-kuda build --cc=portable --platform=darwin/arm64,plan9/amd64,wasip1/wasm -o dist/p .
+```text
+  754 hello-linux
+ 2812 hello-arm
+29184 hello.exe
+33320 hello-mac
+66070 total
 ```
 
-The portable builder supports nine targets: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`, `freebsd/amd64`, `plan9/amd64`, and `wasip1/wasm`. Outputs are byte-for-byte reproducible.
+Copy a file to its machine and start it. There is nothing to install there.
 
-## Pure-MIR Browser JavaScript (`emit/js`)
+## Choose a target
 
-Kuda ships zero hand-written `.js` runtime files inside `emit/js/`. Both browser ES2022 modules are lowered directly from Kuda `@target(js)` Typed MIR and minified through `emitjs.Emit` with dead-code elimination:
+The **target** says what kind of thing you get. `kuda targets` prints the list.
 
-| Module | Flag | Minified raw | Gzip-9 | Exports |
-| --- | --- | --- | --- | --- |
-| `boot.js` | `--browser-runtime` | `8,161 B` | `3,787 B` | `applyGSXM`, `createBridge`, `managedLink`, `swapPage`, `navigation`, `boot`, `connectLive` |
-| `gpu.js` | `--gpu-runtime` | `10,989 B` | `4,607 B` | `decodeKGPU`, `createGPUPlayer` |
+| Target | You give | You get |
+| --- | --- | --- |
+| `native` | A program | An executable file |
+| `wasm32` | Numeric functions | A WebAssembly module |
+| `browser` | One file that uses `x.browser` | JavaScript for a page |
+| `gopkg` | One file with numeric functions | A Go source file |
+| `ptx` | One file with loops over lists | Code for NVIDIA GPUs |
 
-```sh
-kuda build --target=js --browser-runtime -o dist/boot.js
-kuda build --target=js --gpu-runtime -o dist/gpu.js
-```
+`native` is the default. It is the only target with files, the network and the `std` modules. Leave out the `--target=bin` that you may find in older commands: it was retired, and `native` took its place.
 
-`boot.js` never statically imports `gpu.js`. It loads `gpu.js` via dynamic `import()` only when a `[data-shimu-scene]` element exists on initial load or arrives during soft navigation. Pages without islands or 3D scenes ship `0 B` of JavaScript.
+## Native programs
+
+The **platform** is the system and the processor that a native program runs on:
+
+| `--platform` | What it does not have |
+| --- | --- |
+| `linux/amd64` | This is the default, and it has everything |
+| `linux/arm64` | `--seal`, `--io=uring` |
+| `darwin/arm64` (macOS) | `--seal`, `--instrument`. `--tape` only plays a recording |
+| `windows/amd64` | `par`, `chan` and `alt`, `--seal`, `--tape`, `--facts`, `--instrument` |
+
+When a program uses something that its platform does not have, the build stops and names it. The files for macOS carry a signature without the name of a developer. To publish a program for macOS, sign it with your own.
 
 :::note
-The `js` target enforces runtime sink guards and Plan 9 `Fid` capability attenuation across `/nav`, `/dom`, and `/gpu`.
+`--platform=ios/arm64` and `--platform=ios-simulator/arm64` write the program inside an app for an iPhone or iPad, or for the simulator. You put it into an app bundle and sign it with Apple's tools. [The page on native code](https://github.com/odvcencio/kuda/blob/main/docs/NATIVE.md) says what such an app can do.
 :::
 
-## CUDA PTX GPU Compute (`emit/ptx`)
+### Replace a program that runs
 
-The `ptx` target lowers `@parallel` / `par for` loops and `@fastmath` reductions directly to CUDA PTX compute kernels targeting `sm_90` and `sm_120`.
+`kuda build -o app` writes the new program under another name and renames it at the end. A build that fails leaves the old file as it was. You can build again while the program runs: the running copy goes on with the old code, and the next start runs the new code. An output that is a folder, a device or one of the source files is refused.
 
-```sh
-kuda build --target=ptx --march=sm_90 -o dist/kernel.ptx kernel.kd
-```
+### Seal a program
 
-Specialized kernel codegen flags support modern inference and scientific workloads:
-
-| Flag | Kernel capability |
-| --- | --- |
-| `--ptx-groups=N` | Grouped PTX kernels for up to `N` jobs (`1..32`) |
-| `--ptx-rows` | Row-batched PTX entries for block reductions with a map |
-| `--ptx-block-rows` | 256-thread block per `@fastmath` PTX row sum |
-| `--ptx-split-rows` | Split PTX row argmax and fast column-major sums |
-| `--ptx-batch-rows=N` | Share one weight row across `N` vectors per warp (`2..8`) |
-| `--ptx-indexed-rows` | Select matrix banks from device indices for row sums |
-
-PTX kernels also cover `bfloat16` arithmetic, fast `exp2`/`exp`, and warp-level `top-k` selection.
-
-## Sandbox (`kuda cell-run`)
-
-`kuda cell-run` starts a program built with `--seal` inside new Linux namespaces, with Landlock rules for files. The limits come from the `uses` row of `main`: no `/net` means no network, and `--ro` and `--rw` name the folders for a program that declares `/fs`.
+On Linux for amd64, `--seal` gives the kernel a list of the system calls that the compiler put in. The kernel stops the program at any other call:
 
 ```sh
-kuda build --seal -o hello examples/hello_cell.kd
+kuda build --seal -o hello hello.kd
+./hello
 kuda cell-run ./hello
 ```
 
-The `cell-run` of the retired Go-based compiler (v0.15.1) took a source file and made `CELLBIN` artifacts instead. Its sealed `CELLBIN\x01` artifacts begin with a compile-time verified `152 B` header carrying alignment, manifest offset, table of contents offsets, unpacked size, Merkle root, and base ABI hash.
+| Option | What it does |
+| --- | --- |
+| `--seal` | Limits system calls, and the writing of files unless `main` declares it |
+| `--seal=seccomp` | Limits system calls only |
+| `--seal-deny=name,...` | Refuses these system calls too |
 
-## Self-Hosted Compiler (`selfhost/` and `kudac`)
+The list is also written to `hello.seal.json`, so you can read it before you start the program. `--seal` needs Linux 6.2 or later. On an older kernel the program ends with status 71 before `main` starts. A program that makes a call outside the list is killed, and the shell shows status 159.
 
-Kuda ships a self-hosted compiler written entirely in Kuda (`selfhost/compiler.kd`) alongside the full native `kudac` CLI (`kudac/`).
+`kuda cell-run` starts a sealed program in a sandbox: `--ro` and `--rw` name the folders that it may see, and `--timeout` limits its time in milliseconds. It refuses a program without a seal. [Capabilities](/docs/capabilities) explains what the seal does not protect.
 
-- **Bootstrap fixed point**: Stage 0 (Go compiler) compiles `selfhost/compiler.kd` into Stage 1, Stage 1 emits Stage 2, and Stage 2 emits Stage 3. Both emitted source (`253,095 B`) and static ELF binaries (`116,224 B`) match bit-for-bit (`sha256(stage2) == sha256(stage3)`), with `75/75` functions verified `allocates: null`.
-- **Stage-2 native batch parser (`emit/c23parser`)**: Passes `100/100` byte-exact CST S-expression parity against `gotreesitter` with zero engine allocations or syscalls.
-- **Native `kudac` CLI**: Achieves `33/33` oracle parity with the Go CLI on `check`, `lint`, `fmt`, `verify`, `pkg`, `build`, and `version`, producing a static ELF over `100x` smaller than the Go binary with standalone native LSP and MCP servers.
+## WebAssembly modules
 
-The commands that ran these checks, `kuda bootstrap` and `kuda emit-c23-parser`, ended with `v0.15.1`. The current compiler builds itself from a source checkout:
+The target `wasm32` turns numeric functions into a module that needs nothing from the page:
 
-```sh
-kuda build --bundle kudac/standalone/native.libs -o ./rebuilt-kuda kudac/standalone
+```kuda
+pkg kernels
+
+func Sum(values: []f32) -> f32 {
+    var total: f32 = 0.0
+    for v in values {
+        total += v
+    }
+    return total
+}
 ```
 
-:::warning
-Stage-2 and Stage-3 self-host checks verify determinism without relying on timestamps or pointer iteration order. Any non-deterministic map order or ambient syscall breaks the cryptographic fixed point.
+```sh
+kuda build --target=wasm32 sum.kd sum.wasm
+```
+
+The module exports each function under its name, and its memory. A list becomes two numbers: the place in the memory and the length. This is `run.mjs` for Node:
+
+```js
+import fs from "node:fs";
+
+const bytes = fs.readFileSync("sum.wasm");
+const { instance } = await WebAssembly.instantiate(bytes);
+const { Sum, memory } = instance.exports;
+const values = new Float32Array(memory.buffer, 1024, 4);
+values.set([1, 2, 3, 4]);
+console.log(Sum(1024, 4));
+```
+
+```text
+10
+```
+
+In a page, read the file with `fetch` and use the same three lines. Functions can use numbers, lists, structs, constants and variables of the package. They cannot use `std` modules, vectors such as `Vec<f32, 4>`, or anything that needs a capability. A folder with several files builds in the same way.
+
+`kuda web-build sum.kd -o web` writes the module together with an HTML page and a script that loads it.
+
+## JavaScript for a page
+
+The target `browser` writes JavaScript that works with the elements of a page:
+
+```sh
+kuda build --target=browser page.kd page.js
+```
+
+[Web servers and pages](/docs/web-and-kdm) has a sample with a button.
+
+## Go packages
+
+The target `gopkg` writes ordinary Go, so a Go program can call your functions without cgo:
+
+```sh
+kuda build --target=gopkg sum.kd kernels.go
+```
+
+The function `Sum` from above becomes `func Sum(l0 []float32) float32` in the package `kernels`. The limits are those of `wasm32`: numbers, lists and structs, no `std` modules, no capabilities. Put the file into a folder of your Go module and import it as usual.
+
+## GPU code for NVIDIA cards
+
+The target `ptx` turns a loop over lists into an entry that runs on a GPU, one thread for each element:
+
+```kuda
+pkg maps
+
+func residual(dst: []mut f32, delta: []f32) {
+    par for i in 0..dst.len {
+        dst[i] += delta[i]
+    }
+}
+```
+
+```sh
+kuda build --target=ptx maps.kd maps.ptx
+```
+
+The file has the format PTX 6.5 for `sm_75` and later. You can build it on a machine without a GPU, and a host program loads it through the CUDA driver. Give the entry one pointer for each list, in the order of the parameters, and then the number of elements.
+
+Each function holds one `par for` over the one list that it changes. The lists hold `f32`, or `u16` for numbers in the format BF16. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md) has the full rules.
+
+:::note
+`par for` works only with this target. In a native program, write `par` with one block for each task: [Concurrency](/docs/concurrency) shows how.
 :::
+
+## Two forms of a native build
+
+`kuda build -o out file.kd` is the form to use. It takes files, folders and modules. A second form takes one file without imports, and Linux only:
+
+```sh
+kuda build --target=native --platform=linux/amd64 total.kd total
+```
+
+It goes through another part of the compiler, which knows a few more words of the language: iterator chains, `u128` and `i128`, and `Grant` handles. The chapters say so where they show one of them. In the first form these words stop with `KD2415`. The second form in turn does not build function types such as `func(i64) -> i64`, or an enum with data outside of an error.

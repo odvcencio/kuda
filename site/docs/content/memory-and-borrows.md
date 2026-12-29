@@ -1,199 +1,278 @@
-# Memory, Ownership, and Borrows
+# Memory and borrows
 
 [[toc]]
 
-Kuda delivers deterministic zero-GC memory safety without requiring general `'a` lifetime annotations on every function signature. Memory safety rests on five explicit mechanisms: value types on the stack, lexical bump arenas, disjoint mutable slice borrows, borrowed `view` structs, and `linear` move-only handles.
-
-## Stratified Ownership Overview
-
-| Layer | Construct | Lifetime Rule | Allocation Cost |
-| --- | --- | --- | --- |
-| Values | Scalars, structs, enums, `[N]T` | Copied/moved by value; zero dangling refs | Stack only (`0` heap) |
-| Scratch Memory | `arena name(size) { ... }` | Freed atomically at block exit; no escape (`KD3002`) | O(1) bump pointer |
-| Shared Borrows | `&T`, `[]T`, `str` | Multiple concurrent readers allowed | `{ ptr, len }` (`0` heap) |
-| Exclusive Borrows | `&mut T`, `[]mut T` | Non-overlapping mutation proven statically | `{ ptr, len }` (`0` heap) |
-| Linear Resources | `linear struct`, `Fid`, `Grant` | Consumed or closed exactly once (`KD3010`, `KD3011`) | Zero-cost handle |
-
-## Lexical `arena` Blocks
-
-When a function needs temporary variable-sized storage (for example reading stdin or formatting transient messages), allocate from an explicit lexical `arena` block:
+Kuda has no garbage collector and no general heap. You decide where data lives: on the stack, in an arena, or in memory that the caller owns. This chapter shows each of them, and what the compiler checks for you.
 
 ```kuda
-pkg arena_demo
+pkg main
 
-func CountInputBytes() -> usize uses /io/stdin:ro {
+func main() uses /io/stdout:wo {
     arena scratch(4KiB) {
-        let data: []u8 = io.read_stdin(scratch)
-        return data.len
+        let names = scratch.alloc_zeroed(100)
+        let codes = scratch.alloc_zeroed(28)
+        names[0] = 75
+        println("{} + {} bytes, first {}", names.len, codes.len, names[0])
     }
 }
 ```
 
-When execution leaves the `arena` block, the bump pointer resets in a single instruction. No destructor loops run, no fragmentation accumulates, and Kuda's escape analyzer (`ArenaDepth`) guarantees that no slice, string, or pointer derived from `scratch` can escape the block.
+```text
+100 + 28 bytes, first 75
+```
 
-Attempting to return a slice or `str` pointing into a local array or inner arena fails compilation with `KD3002`.
+## Where data lives
+
+| Place | How you write it | When it goes away |
+| --- | --- | --- |
+| The stack | `var buf: [256]u8`, `let p = Point.{ x: 1, y: 2 }` | At the end of the block |
+| An arena | `arena scratch(4KiB) { ... }` | All together, at the end of the block |
+| The caller | A parameter `out: []mut u8` | The caller decides |
+| The program | `var table: [1024]u32` outside all functions | Never |
+
+Numbers, structs and arrays are values. An assignment makes a copy, and so does a call: a function that changes its array parameter changes its own copy.
+
+## Arenas
+
+Use an arena when the size of the data is only known when the program runs. You choose the capacity, and `alloc_zeroed` hands out parts of it, filled with zeros.
+
+- To free the arena costs the same for one part or for thousands.
+- An arena in a loop starts empty in each round.
+- More than the capacity stops the program with status 70. It does not grow.
+
+This function counts the bytes on standard input:
+
+```kuda
+func count_input() -> usize uses /io/stdin:ro {
+    var n: usize
+    arena scratch(64KiB) {
+        n = io.read_stdin(scratch).len
+    }
+    return n
+}
+```
+
+## Return data that has no fixed size
+
+You cannot return a slice of your own array, because the array is gone by then:
 
 ```kuda no_check
-pkg bad_escape
-
-func Dangling() -> []u8 {
+func dangling() -> []u8 {
     var local: [16]u8
-    return local[0..16]
+    return local[0..16] // KD3002: escaping or overlapping borrow
 }
 ```
 
-To return variable-length bytes or text, accept a caller-owned buffer and return a view of the written prefix:
+Let the caller bring the buffer, and return the part that you filled:
 
 ```kuda
-pkg good_escape
+pkg main
 
-func WritePrefix(dst: []mut u8) -> []u8 {
-    if dst.len >= 2 {
-        dst[0] = 79u8
-        dst[1] = 75u8
-        return dst[0..2]
+func greet(name: str, out: []mut u8) -> str {
+    let hello = "hello, "
+    var n: usize = 0
+    for b in hello.bytes() {
+        out[n] = b
+        n += 1
     }
-    return dst[0..0]
-}
-```
-
-## Disjoint Mutable Slice Borrows
-
-Mutating two non-overlapping regions of the same buffer is a classic systems pattern. Kuda proves disjointness statically for complementary range splits using the exact same unchanged index expression:
-
-```kuda
-pkg disjoint_demo
-
-func SwapHalves(buf: []mut u8, mid: usize) {
-    let left: []mut u8 = buf[0..mid]
-    let right: []mut u8 = buf[mid..buf.len]
-    if left.len > 0 && right.len > 0 {
-        let tmp: u8 = left[0]
-        left[0] = right[0]
-        right[0] = tmp
+    for b in name.bytes() {
+        out[n] = b
+        n += 1
     }
+    return out[..n].as_str()
+}
+
+func main() uses /io/stdout:wo {
+    var buf: [64]u8
+    println("{}", greet("Ada", buf))
 }
 ```
 
-Two read-only views may overlap freely. Overlapping mutable views such as `buf[0..513]` alongside `buf[512..1024]`, repeated mutable borrows of the same buffer, or unrelated dynamic bounds (`buf[a..b]` and `buf[c..d]`) are rejected with `KD3002`.
+```text
+hello, Ada
+```
 
-`split_at_mut` and `restrict` semantics lower `[]mut T` parameters to `T * restrict` in native `bin` builds, letting `ftlc`, `gcc`, and `clang` emit clean non-aliasing vector code.
+A fixed array can be returned, because it is a value: `func rows() -> [2][3]i32`.
 
-## Fixed Arrays, Slices, and String Views
+## Borrow without a copy
 
-Fixed byte arrays own their elements inline and expose read-only or mutable views explicitly:
-
-- `a.as_bytes()` borrows `[N]u8` as a read-only `[]u8`. The view cannot outlive `a`.
-- `a[..]` borrows a mutable array as `[]mut u8`.
-- `bytes.as_str()` borrows a byte slice as UTF-8 `str`, inheriting its exact lifetime through copies, slices, optionals, and `??`.
-- Storing a view of a local byte array into a caller-supplied `[]mut str` is rejected with `KD3002`, even through generic methods or struct fields.
-
-Fixed arrays return by value, so returning a `[N]T` copies the owned elements before any `defer` handlers run.
-
-## Borrowed View Structs
-
-Zero-copy parsers and frame decoders often hold multiple slices into the same caller-owned buffer. Any `struct` carrying slice fields automatically acts as a borrowed view: the compiler tracks that the struct borrows external storage and cannot escape its source buffer's lifetime or be stored in global state (`KD3002`).
+`&T` and `[]T` let a function read data that it does not own. `&mut T` and `[]mut T` let it write. A struct can hold slices as well, for example the two parts of a message:
 
 ```kuda
-pkg view_demo
+pkg main
 
-struct FrameView {
+struct Frame {
     header: []u8,
     payload: []u8,
 }
 
-func SplitFrame(raw: []u8) -> FrameView {
-    return FrameView.{
-        header: raw[0..4],
-        payload: raw[4..raw.len],
-    }
+func split(raw: []u8) -> Frame {
+    return Frame.{ header: raw[0..4], payload: raw[4..] }
+}
+
+func main() uses /io/stdout:wo {
+    let frame = split(b"KUDAhello")
+    println("{} and {}", frame.header.as_str(), frame.payload.as_str())
 }
 ```
 
-Borrowed view structs require zero heap allocation and carry zero runtime reference counts.
+```text
+KUDA and hello
+```
 
-## `linear` Move-Only Handles
+Nothing is copied here: both slices point into `raw`.
 
-External resources such as Plan 9 `Fid` handles and typed `Grant<Schema, Interface>` capability tokens must never be silently leaked or closed twice. Mark custom resource wrappers with `linear struct`:
+### Two parts of one buffer
+
+To change two parts at once, cut the buffer at one position. The parts cannot overlap then:
 
 ```kuda
-pkg linear_demo
+pkg main
 
-linear struct Handle {
-    fd: i32,
+func swap_first(a: []mut u8, b: []mut u8) {
+    let first = a[0]
+    a[0] = b[0]
+    b[0] = first
 }
 
-func CloseHandle(h: Handle) {
-    let _id: i32 = h.fd
-    let _ = h
-}
-
-func UseOnce(fd: i32) {
-    let h: Handle = Handle.{ fd: fd }
-    CloseHandle(h)
-}
-```
-
-And the corresponding leak rejected by `KD3101`:
-
-```kuda no_check
-pkg linear_leak
-
-linear struct Handle {
-    fd: i32,
-}
-
-func LeakHandle(fd: i32) {
-    let _h: Handle = Handle.{ fd: fd }
+func main() uses /io/stdout:wo {
+    var buf: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    let mid = 4
+    swap_first(buf[0..mid], buf[mid..])
+    println("{} {}", buf[0], buf[4])
 }
 ```
 
-Passing `h` by value transfers ownership. Reading `h` after the move produces a use-after-move error, and exiting scope without consuming `h` produces a resource-leak error. Always pair `linear` handles with `defer` or `errdefer` so early returns and error paths release resources deterministically.
-
-## `Idx<T>` and Generational Indices
-
-Instead of storing raw heap pointers inside graphs, trees, or ASTs, store elements in flat contiguous slices or arenas and link them with 4-byte typed indices `Idx<T>`.
-
-- `Idx<T>` prevents mixing an index for one slab with another slab at compile time.
-- The sentinel value `0xffffffff` acts as the empty niche, so `?Idx<T>` occupies exactly `4 B` with zero extra tag byte.
-- Flat index-addressed slabs stay trivial to serialize, cache-friendly, and free of cyclic ownership bugs.
-
-For capability tokens and long-lived handles where slot reuse could create stale-handle bugs, Kuda pairs slot indices with generation counters inside 8-byte `Grant<Schema, Interface>` handles so revoked or retired slots fail closed immediately.
-
-## Stack Budgets and Fiber Sizing
-
-Every function frame has a statically computed stack size. Declare explicit ceilings with `@budget(stack = ..., alloc = 0)`:
-
-```kuda
-pkg budget_demo
-
-@budget(stack = 32KiB, alloc = 0)
-func ProcessChunk(data: []u8) -> u64 {
-    var acc: u64 = 0u64
-    for b in data {
-        acc = acc + (b as u64)
-    }
-    return acc
-}
+```text
+5 1
 ```
 
-### Default Fiber Stack Sizes
+A call with `buf[0..5]` and `buf[3..8]` is the error `KD3002`.
 
-Inside the native `bin` M:N fiber runtime (`--runtime=fibers`), Kuda chooses the default stack size based on reachable runtime features:
+## What the compiler checks, and what it does not
 
-| Workload | Default Fiber Stack | Notes |
-| --- | --- | --- |
-| Pure compute fibers | `4 KiB` | Minimal footprint (`10k` fibers stay compact and zero-alloc) |
-| Durable `fs.*`, `net.*`, or `proc.run` | `32 KiB` | Automatically raised so path buffers and syscall frames never trip the stack canary |
+It refuses these mistakes with `KD3002`:
+
+- To return a slice of a local array, or a struct that holds one
+- To return memory from an arena
+- To pass two parts of one buffer that overlap, when one of them can be written
 
 :::warning
-If you override `FiberStackBytes` manually below `4096 + feat.pathScratch` for code that touches filesystem paths, the native emitter fails compilation rather than risking a runtime stack overflow.
+The check does not follow every path. These mistakes compile today, so look for them yourself:
+
+- `let s = local[..]` and then `return s`
+- `return local[..].as_str()`
+- A slice of a local array that you store in a variable outside all functions, or in an array of the caller
+- Two overlapping `[]mut` slices that you hold in variables
 :::
 
-Verify budgets across an entire module with `kuda verify`:
+An index is always checked when the program runs, whatever slice you use.
 
-```sh
-kuda verify --json .
+## Handles that must be closed
+
+A `linear struct` stands for something that you must give back, such as a lock:
+
+```kuda
+pkg main
+
+linear struct Lock {
+    id: i32,
+}
+
+func open(id: i32) -> Lock uses /io/stdout:wo {
+    println("open {id}")
+    return Lock.{ id: id }
+}
+
+func close(lock: Lock) uses /io/stdout:wo {
+    println("close {}", lock.id)
+}
+
+func main() uses /io/stdout:wo {
+    let lock = open(3)
+    println("work")
+    close(lock)
+}
 ```
 
-The verifier combines static frame sizes, arena depths, and call-graph reachability into the `budgets` report and stamps verified resource bounds into version 2 `.kdreceipt.json` receipts.
+```text
+open 3
+work
+close 3
+```
+
+Passing the value to a function hands it over. Two mistakes no longer build:
+
+- Leave out `close(lock)`, and you get `KD3101`, because the lock is never given back.
+- Call `close(lock)` twice, and you get `KD3102`, because the lock is no longer yours.
+
+`defer close(lock)` also hands the lock over at once, so you cannot use the lock after that line.
+
+## Limit the stack
+
+Each function has a stack size that the compiler knows. `@budget` sets a limit for a function together with everything it calls:
+
+```kuda
+pkg main
+
+@budget(stack = 32KiB)
+func checksum(data: []u8) -> u64 {
+    var sum: u64 = 0
+    for b in data {
+        sum += b as u64
+    }
+    return sum
+}
+
+func main() uses /io/stdout:wo {
+    println("{}", checksum(b"kuda"))
+}
+```
+
+```text
+421
+```
+
+A function that can need more, or that calls itself without a known end, is refused with `KD8003`. `kuda facts` prints the numbers for each function:
+
+```sh
+kuda facts sum.kd
+```
+
+`@budget` can also limit arenas, tasks and disk writes: `@budget(arena = 64KiB, threads = 4, disk_write = 1MiB)`. The first two are checked when you build (`KD3006`). A write past the disk limit fails when the program runs, with the error number 28, "no space left on device".
+
+:::note
+The compiler accepts `alloc = 0` in `@budget`, but does not check it. Use `@realtime(alloc = 0)` to refuse allocation. [Verification](/docs/verification) explains it.
+:::
+
+## Link items by number
+
+A tree or a graph does not need pointers. Keep the items in one array, and let each item name its neighbors by index:
+
+```kuda
+pkg main
+
+const Nobody: u32 = 0xffff_ffff
+
+struct Node {
+    value: i64,
+    next: u32,
+}
+
+func main() uses /io/stdout:wo {
+    let nodes: [3]Node = [Node.{ value: 10, next: 2 }, Node.{ value: 30, next: Nobody }, Node.{ value: 20, next: 1 }]
+    var at: u32 = 0
+    while at != Nobody {
+        println("{}", nodes[at].value)
+        at = nodes[at].next
+    }
+}
+```
+
+```text
+10
+20
+30
+```
+
+Such a structure is easy to copy, to save and to check, and it cannot point to freed memory.

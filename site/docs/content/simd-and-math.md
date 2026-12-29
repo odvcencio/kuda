@@ -1,200 +1,212 @@
-# Portable SIMD and Numerical Math
-
-Kuda provides first-class portable vectors (`Vec<T, N>`), boolean lane masks (`Mask<N>`), explicit CPU feature selection (`--simd`), ordered horizontal reductions, saturating integer arithmetic, and a libm-free math library (`std.math` and `std.sci`). Every operation executes with matching semantics across `bin`, WASM32, GoPkg, Portable Go, JS, and the Typed MIR interpreter.
+# SIMD and math
 
 [[toc]]
 
-## Portable Vectors (`Vec<T, N>`) and Masks (`Mask<N>`)
-
-`Vec<T, N>` holds `N` lanes of a scalar numeric type `T` with a total width of at most **64 bytes**. `Mask<N>` holds `N` boolean lane predicates for branchless selection and predicated operations.
+A vector holds several numbers, and one operator works on all of them. The compiler uses the vector instructions of the processor where it can.
 
 ```kuda
-pkg vecdemo
+pkg main
 
-func saxpy4(a: f32, x: []f32, y: []f32, mut out: []mut f32) {
-    let va: Vec<f32, 4> = simd.splat(a)
+func saxpy(a: f32, x: []f32, y: []mut f32) {
+    let factor: Vec<f32, 4> = simd.splat(a)
     var i: usize = 0
-    while i + 4 <= x.len && i + 4 <= y.len && i + 4 <= out.len {
+    while i + 4 <= x.len && i + 4 <= y.len {
         let vx: Vec<f32, 4> = simd.load(x, i)
         let vy: Vec<f32, 4> = simd.load(y, i)
-        simd.store(out, i, va * vx + vy)
-        i = i + 4
+        simd.store(y, i, factor * vx + vy)
+        i += 4
     }
-    while i < x.len && i < y.len && i < out.len {
-        out[i] = a * x[i] + y[i]
-        i = i + 1
+    // The rest, one number at a time.
+    while i < x.len && i < y.len {
+        y[i] += a * x[i]
+        i += 1
     }
+}
+
+func main() uses /io/stdout:wo {
+    let x: [6]f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    var y: [6]f32 = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    saxpy(2.0, x[..], y[..])
+    println("first {}, last {}", y[0], y[5])
 }
 ```
 
-### Legacy Vector Primitives
+```text
+first 12.000000, last 22.000000
+```
 
-Alongside generic `Vec<T, N>`, Kuda keeps fixed 128-bit and matrix value types aligned to 16 bytes for shader and geometry interop:
+`y = a * x + y` runs four numbers at a time here. The second loop takes the numbers that are left when the length is not a multiple of four.
 
-| Type | Lanes | Size / Align | Typical Use |
-| --- | --- | --- | --- |
-| `vec4f` | `4 x f32` | `16 B / 16 B` | 3D points, normals, RGBA colors |
-| `vec4i` | `4 x i32` | `16 B / 16 B` | Integer indices, bitmasks |
-| `vec16u8` | `16 x u8` | `16 B / 16 B` | Byte scanning, pixel rows |
-| `mat4f` | `4 x vec4f` | `64 B / 16 B` | Column-major transforms |
+## Vector types
 
-### Shape and Type Rules
+`Vec<T, N>` has `N` numbers of the type `T`. `N` is a power of two from 2 to 64, and the whole vector has at most 64 bytes. So `Vec<f32, 4>`, `Vec<f64, 8>` and `Vec<u8, 64>` work.
 
-`Vec<T, N>` and `Mask<N>` distinguish arity cleanly from `stdlib/collections.kd`'s dynamic `Vec<T>`. Invalid shapes are rejected at compile time:
+Four types have a short name, for graphics and for bytes:
 
-| Diagnostic | Rule |
+| Type | Holds | Size |
+| --- | --- | --- |
+| `vec4f` | 4 `f32` | 16 bytes |
+| `vec4i` | 4 `i32` | 16 bytes |
+| `vec16u8` | 16 `u8` | 16 bytes |
+| `mat4f` | 4 columns of `vec4f` | 64 bytes |
+
+A comparison of two vectors gives a `Mask<N>`: one `bool` for each number.
+
+## What you can do with a vector
+
+| Call | Result |
 | --- | --- |
-| `KD2410` | Unsupported vector or mask shape (total width > 64 B, non-power-of-two lanes, `bool` or unit elements such as `Duration`) |
-| `KD2411` | Incompatible operand types, mismatched mask lane count, or `simd.store` into an immutable slice |
-| `KD2412` | Non-constant or out-of-range `simd.shuffle` index |
-| `KD2413` | Unsupported saturating op (e.g. `simd.sat_add` on float) or reduction on a scalar |
-| `KD2414` | Requested `--simd` CPU feature unavailable for the selected target |
+| `simd.splat(x)` | A vector with `x` in every place |
+| `simd.make(1.0, 2.0, 3.0, 4.0)` | A vector with these numbers |
+| `simd.load(xs, i)` | `N` numbers of a slice, from index `i` |
+| `simd.store(xs, i, v)` | Writes the vector to a slice, from index `i` |
+| `a + b`, `a - b`, `a * b`, `a > b` | Works on each place |
+| `v[2]` | The number in place 2 |
+| `simd.select(mask, a, b)` | From `a` where the mask is true, else from `b` |
+| `simd.any(mask)`, `simd.all(mask)` | One `bool` |
+| `simd.shuffle(a, b, [3u8, 2u8, 1u8, 0u8])` | A new order. The indexes are constants and count through `a` and then `b` |
+| `simd.sat_add(a, b)`, `simd.sat_sub(a, b)` | Integers that stop at the limit of the type |
+| `simd.reduce_add(v)`, `simd.reduce_min(v)`, `simd.reduce_max(v)` | One number |
 
-```kuda no_check
-pkg bad_simd
+```kuda
+pkg main
 
-func too_wide(v: Vec<f64, 16>) -> f64 {
-    return simd.reduce_add(v)
-}
+func main() uses /io/stdout:wo {
+    let a: Vec<u8, 16> = simd.splat(250)
+    let b: Vec<u8, 16> = simd.splat(10)
+    println("wraps to {}", simd.reduce_max(a + b))
+    println("stops at {}", simd.reduce_max(simd.sat_add(a, b)))
 
-func wrong_lanes(a: Vec<f32, 4>, b: Vec<f32, 8>) -> Vec<f32, 4> {
-    return a + b
-}
-
-func float_sat(a: Vec<f32, 4>, b: Vec<f32, 4>) -> Vec<f32, 4> {
-    return simd.sat_add(a, b)
+    let v: vec4f = simd.make(1.0, 5.0, 3.0, 9.0)
+    let limit: vec4f = simd.splat(4.0)
+    let clipped = simd.select(v > limit, limit, v)
+    println("sum {}", simd.reduce_add(clipped))
 }
 ```
 
-## Target Dispatch (`--simd`)
+```text
+wraps to 4
+stops at 255
+sum 12.000000
+```
 
-Select the vector instruction set explicitly when building:
+`simd.reduce_add` adds from the first place to the last, so it gives the same result as a loop.
+
+A load or a store outside the slice stops the program, as an index does. `kuda verify` looks for such calls.
+
+### When the build stops
+
+| Code | Meaning |
+| --- | --- |
+| `KD2410` | The vector is too large, or its size is not a power of two |
+| `KD2411` | The two vectors have different types or sizes |
+| `KD2412` | An index of `shuffle` is not a constant or is too large |
+| `KD2413` | `sat_add` or `sat_sub` on floating-point numbers |
+| `KD2414` | `--simd` names something that this build does not have |
+
+## Turn vector instructions off
+
+The compiler uses SSE2 on amd64 and NEON on arm64. To compare with plain instructions, build with `--simd=scalar`. The results are the same.
 
 ```sh
-kuda build --target=bin --simd=auto kernel.kd -o dist/kernel
-kuda build --target=bin --simd=avx2 kernel.kd -o dist/kernel-avx2
-kuda build --target=bin --simd=neon kernel.kd -o dist/kernel-neon
-kuda build --target=wasm32 --simd=simd128 kernel.kd -o dist/kernel.wasm
-kuda build --target=bin --simd=scalar kernel.kd -o dist/kernel-scalar
+kuda build --simd=scalar -o kernel kernel.kd
 ```
 
-| `--simd` Mode | Valid Targets | Behavior |
-| --- | --- | --- |
-| `auto` | All | Selects best native vector width or portable scalar lowering |
-| `scalar` | All | Deterministic lane-by-lane scalar loops (reference baseline) |
-| `avx2` | `bin` (x86-64) | 256-bit AVX2 lowering; rejected on `wasm32` (`KD2414`) |
-| `neon` | `bin` (arm64) | 128-bit NEON lowering |
-| `simd128` | `wasm32` | WebAssembly `simd128` instructions; rejected on `bin` (`KD2414`) |
+Vectors build for native programs. The target `wasm32` does not take them yet, so write a plain loop there.
 
-:::note
-Requesting an incompatible feature (for example `avx2` on `wasm32` or `simd128` on `bin`) fails explicitly with `KD2414` rather than silently downgrading.
-:::
+## The same result every time
 
-## Lane Operations, Masks, and Reductions
+Two attributes say how exact floating-point code must be:
 
-Common vector helpers under the `simd` namespace cover memory access, lane manipulation, branchless masking, saturating integer math, and ordered horizontal reductions:
+- `@deterministic` keeps every operation as you wrote it.
+- `@fastmath` lets the compiler change the order of operations.
 
-| Operation | Signature / Behavior |
-| --- | --- |
-| `simd.splat(x)` | Broadcasts scalar `x` across all `N` lanes |
-| `simd.load(slice, idx)` | Loads `N` contiguous lanes starting at `idx` |
-| `simd.store(mut slice, idx, v)` | Stores `N` lanes into a mutable slice starting at `idx` |
-| `simd.select(mask, a, b)` | Returns lane `a[i]` where `mask[i]` is true, else `b[i]` |
-| `simd.any(mask)` / `simd.all(mask)` | Reduces `Mask<N>` to a single `bool` |
-| `simd.shuffle(a, b, [idx...])` | Permutes lanes using compile-time constant indices in `0 .. 2*N` |
-| `simd.sat_add(a, b)` / `simd.sat_sub(a, b)` | Integer addition/subtraction clamping to min/max instead of wrapping |
-| `simd.reduce_add(v)` | Ordered left-to-right horizontal sum across lanes `0 .. N-1` |
-| `simd.reduce_min(v)` / `simd.reduce_max(v)` | Horizontal minimum / maximum across lanes |
+A function cannot have both (`KD2041`).
 
 ```kuda
-pkg masked
-
-func clamp_sum_u8(a: Vec<u8, 16>, b: Vec<u8, 16>, keep: Mask<16>) -> u8 {
-    let sat = simd.sat_add(a, b)
-    let zero: Vec<u8, 16> = simd.splat(0u8)
-    let picked = simd.select(keep, sat, zero)
-    return simd.reduce_add(picked)
-}
-
-func reverse4(v: Vec<f32, 4>) -> Vec<f32, 4> {
-    return simd.shuffle(v, v, [3u8, 2u8, 1u8, 0u8])
-}
-```
-
-:::tip
-Ordered floating-point reductions (`simd.reduce_add`) accumulate lanes strictly from index `0` to `N-1` so results match scalar loops bit for bit across targets.
-:::
-
-## `@deterministic` vs `@fastmath`
-
-Kuda defaults to IEEE-754 deterministic semantics. Two function attributes explicitly state floating-point policy:
-
-- **`@deterministic`**: enforces strict IEEE-754 operations, canonical NaN handling, no FMA contraction, and no algebraic reassociation. Output bits match identically across `bin`, WASM32, GoPkg, Portable Go, JS, and MIRI.
-- **`@fastmath`**: permits backend FMA fusion and reassociation where bit-exact cross-target determinism is not required.
-
-Combining `@deterministic` and `@fastmath` on the same function is a compile-time error (`KD2041`).
-
-```kuda
-pkg numerics
+pkg main
 
 @deterministic
 func energy(x: f64, y: f64) -> f64 {
-    return (x * x) + (y * y)
+    return x * x + y * y
+}
+
+func main() uses /io/stdout:wo {
+    println("{}", energy(3.0, 4.0))
 }
 ```
 
-```kuda no_check
-pkg numerics_bad
-
-@deterministic
-@fastmath
-func conflict(x: f64) -> f64 {
-    return x + 1.0
-}
+```text
+25.000000
 ```
 
-## Libm-Free `std.math`
+## Math functions
 
-`stdlib/math.kd` ships **93 pure, libm-free math functions** written directly in Kuda. Because they carry no C `libm` dependency, freestanding ELF binaries and zero-import `wasm32` modules stay tiny and reproducible across every platform.
+These are part of the language and need no import: `math.abs`, `math.min`, `math.max`, `math.sqrt`, `math.floor`, `math.ceil`, `math.round`, `math.round_even`, `math.trunc`, `math.copysign`, `math.hypot`, `math.exp`, `math.sin`, `math.cos`, `math.tan`, `math.asin`, `math.acos` and `math.atan2`.
 
-Categories include:
-
-- **Basic and rounding**: `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `trunc`, `round`, `copysign`, `sign`, `mod`, `fract`, `lerp`
-- **Roots and powers**: `sqrt`, `cbrt`, `hypot`, `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `pow`
-- **Trigonometry**: `sin`, `cos`, `tan`, `sincos`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`
-- **Special and classification**: `erf`, `erfc`, `gamma`, `lgamma`, `is_nan`, `is_inf`, `is_finite`, `fma`
-
-On targets where native hardware instructions match strict IEEE behavior (such as `sqrt`), backends emit them directly; on targets without libm, pure Kuda polynomial and range-reduction implementations run identically.
-
-## Scientific Computing (`std.sci`)
-
-For tensor, signal-processing, and numerical linear-algebra workloads, `std/sci` and `stdlib/sci.kd` provide zero-GC building blocks over caller-provided slices and arenas:
-
-| Module Area | Capabilities |
-| --- | --- |
-| Multi-dimensional views | `ViewND` with 0- or 1-based row-major and column-major indexing |
-| Dense linear algebra | `SGEMM`, `DGEMM`, dot products, norms, Cholesky factorization |
-| Signal processing & DSP | Radix-2 FFT / inverse FFT, windowing, convolution, statistics |
-| Quantized ML kernels | `Q8_0` quantized dot products and inference helpers (paired with `std/turboquant`) |
-| Automatic differentiation | Forward-mode `Dual` numbers and arena-backed reverse-mode helpers |
+`std.math` has the rest. Its functions are written in Kuda and need no C library. Each has a name for the type it works on, such as `ExpF64` and `ExpF32`:
 
 ```kuda
-pkg dsp_sample
+pkg main
 
-func dot_f32(a: []f32, b: []f32) -> f32 {
-    var acc: Vec<f32, 4> = simd.splat(0.0f32)
-    var i: usize = 0
-    while i + 4 <= a.len && i + 4 <= b.len {
-        let va: Vec<f32, 4> = simd.load(a, i)
-        let vb: Vec<f32, 4> = simd.load(b, i)
-        acc = acc + (va * vb)
-        i = i + 4
-    }
-    var total: f32 = simd.reduce_add(acc)
-    while i < a.len && i < b.len {
-        total = total + a[i] * b[i]
-        i = i + 1
-    }
-    return total
+import std.math
+
+func main() uses /io/stdout:wo {
+    println("exp   {}", math.ExpF64(2.0))
+    println("log   {}", math.LogF64(10.0))
+    println("atan2 {}", math.Atan2F64(1.0, 1.0))
+    println("clamp {}", math.ClampF64(7.5, 0.0, 5.0))
 }
 ```
+
+```text
+exp   7.389056
+log   2.302585
+atan2 0.785398
+clamp 5.000000
+```
+
+| Group | Functions, each with `F32` and `F64` |
+| --- | --- |
+| Exponential | `Exp`, `Exp2`, `Expm1`, `Log`, `Log2`, `Log10`, `Log1p` |
+| Angles | `Sin`, `Cos`, `Tan`, `SinCos`, `Atan2`, and `AtanF64` |
+| Hyperbolic | `Sinh`, `Cosh`, `Tanh` |
+| Rounding | `Floor`, `Ceil`, `Round`, `RoundEven`, `Trunc`, `Fract` |
+| Range | `Clamp`, `Saturate`, `Lerp`, `Remap`, `Sign`, `CopySign` |
+| Inside a number | `Ldexp`, `Frexp`, `NextAfter`, `Ulp`, `IsNaN`, `IsFinite`, `IsSubnormal`, `FlushSubnormal` |
+
+The module has no arcsine and no arccosine: use the built-in ones. There is no power and no gamma function. For a positive `x`, `math.ExpF64(y * math.LogF64(x))` is `x` to the power `y`.
+
+:::note
+`FmaF64`, `SinPiF64`, `CosPiF64`, `SinTurnsF64` and their `F32` forms are in the source of `std.math`, but do not build yet (`KD2415`).
+:::
+
+## Statistics, signals and matrices
+
+`std.sci` works on slices that you own, so it allocates nothing:
+
+```kuda
+pkg main
+
+import std.sci
+
+func main() uses /io/stdout:wo {
+    let xs: [5]f64 = [2.0, 4.0, 4.0, 5.0, 10.0]
+    println("mean {}", sci.MeanF64(xs[..]))
+    println("deviation {}", sci.StdDevF64(xs[..]))
+
+    var re: [4]f64 = [1.0, 0.0, 0.0, 0.0]
+    var im: [4]f64
+    if sci.FFT(re[..], im[..]) {
+        println("spectrum {} {}", re[0], re[3])
+    }
+}
+```
+
+```text
+mean 5.000000
+deviation 2.683282
+spectrum 1.000000 1.000000
+```
+
+It has sums that lose little precision, mean, variance, median and quantiles, dot products, FFT and its inverse, convolution, resampling, and small vectors. The [standard library](/docs/stdlib) chapter lists every function.

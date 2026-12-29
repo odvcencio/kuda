@@ -1,206 +1,239 @@
-# Concurrency and Resource Budgets
-
-Kuda provides structured, data-race-free concurrency with bounded resource budgets across native `bin`, portable Go, and server runtimes. Parallel work executes inside lexical `par { ... }` fork-join blocks, communicates over typed `chan<T>` channels or lock-free atomics, and coordinates timeouts through `alt` selection.
+# Concurrency
 
 [[toc]]
 
-## Runtimes and Platform Matrix
-
-The native `bin` backend ships with two selectable execution runtimes alongside the zero-C portable builder and the direct native backend:
-
-| Mode | Flag / Target | Scheduler & I/O | Default Fiber Stack |
-| --- | --- | --- | --- |
-| M:N work-stealing fibers | `--runtime=fibers` (default `bin`) | Cooperative + Linux `epoll` netpoll | `4 KiB` compute, `8 KiB` path helpers, `32 KiB` durable FS/net |
-| OS pthread workers | `--runtime=pthread` | Native OS threads (`pthread` / `CreateThread`) | OS thread stack |
-| Zero-C portable Go | `--cc=portable` | Goroutines across 9 OS/arch targets | Go managed stack |
-| Direct native | `--target=native` | Single-threaded executable emission | Native stack |
-
-Compute fibers default to **4 KiB** of stack. A module that passes paths to ordinary file or mapping helpers reserves **8 KiB** per fiber to fit the 4 KiB path buffer. Durable filesystem and network modules default to **32 KiB** per fiber. The emitter rejects explicit stack sizes smaller than the required path buffers plus the base 4 KiB.
-
-:::note
-The direct native backend (`--target=native`) currently targets single-threaded code. Use the default `bin` target (`--target=bin`) or portable Go backend (`--cc=portable`) for `par`, `chan<T>`, and `alt`.
-:::
-
-### Cross-Platform Native Support
-
-Kuda targets 6 native platforms across 4 C compilers (`ftlc`, `zig cc`, `clang`, `gcc`):
-
-- `linux/amd64` (prefers `ftlc`, produces `1,280 B` `hello_cell` and `6,400 B` `kdgrep`)
-- `linux/arm64` (`zig cc`, static musl ELF64)
-- `darwin/arm64` and `darwin/amd64` (`zig cc`, Mach-O 64)
-- `windows/amd64` and `windows/arm64` (`zig cc`, PE32+ with `NX_COMPAT` and `DYNAMIC_BASE`)
-
-Platform primitives guard x86-64 inline assembly strictly to Linux x86-64. Non-x86 and non-Linux builds use `getrandom(2)` on Linux arm64, `arc4random_buf` on macOS, and `SystemFunction036`, `QueryPerformanceCounter`, `SRWLOCK`, `CONDITION_VARIABLE`, and `CreateThread` on Windows.
-
-```sh
-kuda build --target=bin --runtime=fibers app.kd -o dist/app
-kuda build --target=bin --runtime=pthread app.kd -o dist/app-pthread
-kuda build --platform=linux/arm64,darwin/arm64,windows/amd64 --cc=zig app.kd -o dist/app
-kuda build --cc=portable --platform=darwin/arm64,plan9/amd64,wasip1/wasm app.kd -o dist/app
-```
-
-## Structured Concurrency with `par`
-
-A `par { ... }` block launches concurrent branches that must all finish before control leaves the block. There are no detached background threads that outlive local stack buffers.
+`par` runs several blocks at the same time and waits for all of them. This program adds up two halves of a list in two tasks:
 
 ```kuda
-pkg workers
+pkg main
 
-func parallel_sum(xs: []i64) -> i64 {
-    let mid = xs.len / 2
+func sum(xs: []i64) -> i64 {
+    var total: i64 = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+func main() uses /io/stdout:wo {
+    let xs: [6]i64 = [1, 2, 3, 4, 5, 6]
     var left: i64 = 0
     var right: i64 = 0
     par {
-        {
-            for i in 0..mid {
-                left = left + xs[i]
-            }
-        }
-        {
-            for i in mid..xs.len {
-                right = right + xs[i]
-            }
-        }
+        { left = sum(xs[0..3]) }
+        { right = sum(xs[3..6]) }
     }
-    return left + right
+    println("{} + {} = {}", left, right, left + right)
 }
 ```
 
-### Compile-Time Race Freedom (`KD3007`)
+```text
+6 + 15 = 21
+```
 
-Both `frontend` and `check` run `par` data-race analysis on every branch against outer captured locals and globals. Disjoint locals, read-read sharing, typed channels, and consistent atomic accesses are allowed. Conflicting writes, read-write pairs, and mixed atomic/non-atomic accesses fail compilation with `KD3007`:
+Each inner block is a branch. No branch outlives the `par` block, so the branches can use the variables of the function safely. There are no tasks in the background.
+
+## The compiler refuses a data race
+
+Two branches must not write the same variable, and one must not read what another writes:
 
 ```kuda no_check
-pkg race_bad
-
-func bad_counter() -> i64 {
+func count() -> i64 {
     var total: i64 = 0
     par {
-        { total = total + 1 }
-        { total = total + 2 }
+        { total += 1 }
+        { total += 2 } // KD3007: data race
     }
     return total
 }
 ```
 
-:::warning
-`KD3007` identifies the conflicting variable name and branch indices. Either split writes into disjoint locals, send results across a `chan<T>`, or use `atomic.add_i64` uniformly from every branch.
-:::
+There are three ways out:
 
-## Typed Channels and `alt` Selection
+- Give each branch its own variable, and join the results after the block.
+- Send the results through a channel.
+- Use an atomic operation in every branch.
 
-Channels are linear, typed message queues created with `chan<T>(capacity)`. Capacity `0` creates an unbuffered rendezvous channel; a positive capacity creates a bounded FIFO queue.
+A branch cannot use `?`. Handle the error inside the branch, or store it in a variable for after the block.
 
-- Send with `ch <- value`.
-- Receive with `let v = <-ch`.
-- Select across multiple channels, a `default` branch, or a `timeout(duration)` arm with `alt`.
+## Channels
 
-```kuda
-pkg pipe
-
-func race_reply(a: chan<i64>, b: chan<i64>) -> i64 {
-    var out: i64 = -1
-    alt {
-        x := <-a => { out = x }
-        y := <-b => { out = y }
-        timeout(15ms) => { out = 0 }
-    }
-    return out
-}
-```
-
-In native `bin` builds, `timeout(dur)` lowers to `pthread_cond_timedwait` on POSIX and `SleepConditionVariableSRW` on Windows. In portable Go, it lowers to `<-time.After(time.Duration(dur))`.
-
-## Lock-Free Atomics and Cancellation
-
-When branches must share counters or cooperative cancellation flags, Kuda provides zero-allocation hardware primitives:
-
-| Primitive | Capability | Native (`bin`) Lowering | Portable Go Lowering |
-| --- | --- | --- | --- |
-| `atomic.load_i64`, `atomic.store_i64` | Pure | `__atomic_*` builtins | `sync/atomic` |
-| `atomic.add_i64`, `atomic.sub_i64` | Pure | `__atomic_fetch_add` / `sub` (returns old value) | `sync/atomic` (returns old value) |
-| `atomic.cas_i64`, `atomic.xchg_i64` | Pure | `__atomic_compare_exchange_n` / `exchange_n` | `sync/atomic` |
-| `atomic.fence` | Pure | `__atomic_thread_fence` | `sync/atomic` |
-| `cancel.token`, `cancel.trigger`, `cancel.is_cancelled` | Pure | Cache-line-padded (`_Alignas(64)`) 64-slot table | Lock-free `atomic.Bool` slab |
-| `os.cpu_count() -> usize` | Pure | `sysconf(_SC_NPROCESSORS_ONLN)` / `GetSystemInfo` | `runtime.NumCPU()` |
-| `mem.rss_bytes() -> Bytes` | Pure | `/proc/self/statm` / `getrusage` / `GetProcessMemoryInfo` | `runtime.ReadMemStats().Sys` |
-| `disk.set_write_budget(limit)`, `disk.bytes_written()` | Pure | Atomic counter returning `err=28` (`ENOSPC`) | CAS-reserved atomic counter (`err=28`) |
+A channel carries values from one task to another. `chan<i64>(4)` has room for four numbers.
 
 ```kuda
-pkg atomics_demo
+pkg main
 
-func count_parallel(tok: u64) -> i64 {
-    var acc: i64 = 0
+func main() uses /io/stdout:wo {
+    let numbers = chan<i64>(4)
+    var total: i64 = 0
     par {
         {
-            if !cancel.is_cancelled(tok) {
-                let _ = atomic.add_i64(&mut acc, 100)
+            for i in 1..=5 {
+                numbers <- i
+            }
+            numbers <- 0
+        }
+        {
+            while true {
+                let n = <-numbers
+                if n == 0 {
+                    break
+                }
+                total += n
+            }
+        }
+    }
+    println("total {total}")
+}
+```
+
+```text
+total 15
+```
+
+- `numbers <- i` sends. It waits while the channel is full.
+- `<-numbers` receives. It waits while the channel is empty.
+- A channel has room for 1 to 256 values. The values are numbers or `bool`.
+- A channel has no end signal. Agree on a value that means "no more", such as the 0 above.
+
+:::warning
+If every task waits for another one, the program ends with status 35 and prints no message. `kuda verify` does not look for this. Draw the order of your sends and receives when a program ends that way.
+:::
+
+## Wait for a time
+
+`alt` with a `timeout` waits for a fixed time and lets other tasks run:
+
+```kuda
+pkg main
+
+func main() uses /io/stdout:wo {
+    println("start")
+    alt {
+        timeout(20ms) => {
+            println("20 ms later")
+        }
+    }
+}
+```
+
+```text
+start
+20 ms later
+```
+
+The language also has arms for channels, such as `v := <-replies => { ... }`. They do not build yet and stop with `KD2415`.
+
+## Atomic operations
+
+Tasks can share a counter with atomic operations:
+
+```kuda
+pkg main
+
+func main() uses /io/stdout:wo {
+    var hits: i64 = 0
+    par {
+        {
+            for i in 0..1000 {
+                let _ = atomic.add_i64(&mut hits, 1)
             }
         }
         {
-            if !cancel.is_cancelled(tok) {
-                let _ = atomic.add_i64(&mut acc, 200)
+            for i in 0..1000 {
+                let _ = atomic.add_i64(&mut hits, 1)
             }
         }
     }
-    return atomic.load_i64(&acc)
+    println("{}", atomic.load_i64(&hits))
 }
 ```
 
-## Namespace Isolation with `rfork`
-
-Plan 9 `rfork` clones a lexical namespace scope so child tasks or tests can mount, bind, or restrict paths without leaking changes into the parent process. Inside `verify` blocks, `rfork` pairs with `verify.FaultyMemFs` and `verify.VirtualClock` to turn concurrent and crash-recovery logic into a deterministic finite-state model.
-
-```kuda
-pkg scoped
-
-func isolated_read(path: str) -> !usize uses /fs:ro {
-    var size: usize = 0
-    rfork(0) {
-        let data = fs.read_file(path)?
-        size = data.len
-    }
-    return size
-}
+```text
+2000
 ```
 
-## Resource Budgets (`@budget` and `KD3006`)
-
-Functions declare static and runtime resource ceilings using `@budget(...)`:
-
-```kuda
-pkg budgeted
-
-@budget(arena = 64KiB, threads = 4, disk_write = 1MiB)
-func batch_job(workers: usize) -> i64 {
-    arena scratch(16KiB) {
-        let buf = arena.alloc_bytes(scratch, 256)
-        return (buf.len + workers) as i64
-    }
-}
-```
-
-| Budget Key | Enforced Check | Failure Mode |
+| Function | What it does | Returns |
 | --- | --- | --- |
-| `arena` | Peak nested lexical `arena` capacity | `KD3006` static error |
-| `stack` | Call-chain stack bytes (ceiling `32,768 B`, `32,624 B` usable) | `KD8003` / `KD3006` |
-| `alloc` | Bytes from reachable calls of a C allocator such as `malloc`, with `kuda build --profile=freestanding` | `KD8003` / `KD3006` |
-| `threads` | Peak concurrent `par` branch count | `KD3006` static error |
-| `disk_write` | Active smallest ceiling across nested calls and cleanups | Runtime `err=28` (`ENOSPC`) |
+| `atomic.load_i64(&x)` | Reads | The value |
+| `atomic.store_i64(&mut x, v)` | Writes | Nothing |
+| `atomic.add_i64(&mut x, n)`, `atomic.sub_i64(&mut x, n)` | Adds, subtracts | The value before |
+| `atomic.xchg_i64(&mut x, v)` | Replaces | The value before |
+| `atomic.cas_i64(&mut x, old, new)` | Writes `new` if the value is `old` | `true` if it wrote |
 
-`KD3006` also reports a value that is not a size or a number, such as `alloc = x`.
+## Stop a task early
 
-`@budget(alloc = 0)` has two limits. The Go-based compiler checks it only with `--profile=freestanding`: `check`, `verify` and other builds accept the program. The self-hosted compiler accepts the key and does not check it. Memory from an `arena` does not count, because the `arena` key bounds it.
+A cancel token tells a task that it is time to stop. The task must ask:
 
-To refuse allocation in every build, use `@realtime`. The Go-based compiler then stops `verify` and `build` with `realtime contract violation: f -> g (heap allocation)`, a message without a code. The self-hosted compiler stops `check` and `build` with `KD3405` for memory from an arena. It has no calls of a C allocator to check, because it refuses `extern func` with `KD2415`.
+```kuda
+pkg main
 
-:::tip
-The `bin`, portable, and direct native backends enforce the smallest active `@budget(disk_write = ...)` ceiling through nested calls and deferred cleanups. A zero-byte ceiling rejects nonempty writes. Calling `disk.set_write_budget(0B)` clears only the separate process-wide limit.
-:::
+func main() uses /io/stdout:wo, /clock:ro {
+    let stop = cancel.token()
+    var rounds: i64 = 0
+    par {
+        {
+            while !cancel.is_cancelled(stop) {
+                rounds += 1
+                clock.sleep_ms(1)
+            }
+        }
+        {
+            clock.sleep_ms(20)
+            cancel.trigger(stop)
+        }
+    }
+    println("stopped, did some work: {}", rounds > 0)
+}
+```
 
-## Static Deadlock Verification
+```text
+stopped, did some work: true
+```
 
-Running `kuda verify` executes `VerifyConcurrency(mod)` and `VerifyResourceBudgets(mod)`:
+## How tasks run
 
-- **Deadlock freedom**: lowers `ParBlock`, `ChanMake`, `SendStmt`, `RecvExpr`, and `AltBlock` (including `default` and `timeout(...)`) into branch CFGs and runs exhaustive BFS state exploration (`ExploreModel`). It proves deadlock freedom for bounded FIFO and unbuffered rendezvous channels, emits minimal trace witnesses for AB/BA circular waits, and confirms peak `MaxOccupancy <= Capacity`.
-- **Call-graph budgets**: computes cycle-safe `PeakArenaBytes` (nested arenas and callees add; sequential blocks take the max; parallel branches add), `MaxThreads`, `disk_write` caps, and checks for leaked `mmap` views or file descriptors.
+A program with `par`, channels or the network has a small scheduler inside. It spreads the tasks over four threads and moves on to another task when one waits for a channel, a time or the network. A task that only computes keeps its thread until it is done.
+
+| Limit | Value |
+| --- | --- |
+| Tasks at the same time, `main` included | 128, or 4,096 in a build with `--io=uring` |
+| Threads | 4, or the number in `@budget(threads = N)` on `main` |
+| Room in a channel | 1 to 256 values |
+
+`--io=uring` makes a program for Linux on amd64 that hands its network and disk work to the kernel in batches. It helps a server with one task for each of many connections:
+
+```sh
+kuda build --io=uring -o server server.kd
+```
+
+Programs for Windows have no `par`, `chan` or `alt`. Programs for Linux on arm64 and for macOS have them.
+
+## Limit what a function may use
+
+```kuda
+pkg main
+
+@budget(disk_write = 4B)
+func save() -> !usize uses /fs:rw {
+    return fs.write_file("out.bin", b"12345678")
+}
+
+func main() uses /fs:rw, /io/stdout:wo {
+    let r = save()
+    println("error {}", r.err)
+}
+```
+
+```text
+error 28
+```
+
+| Budget | What it limits | When it is checked |
+| --- | --- | --- |
+| `stack` | The stack of the function and all it calls | When you build: `KD8003` |
+| `arena` | The arenas that are open at the same time | When you build: `KD3006` |
+| `threads` | The branches that run at the same time | When you build: `KD3006` |
+| `disk_write` | The bytes written to files | When the program runs: error 28, "no space left on device" |
+
+`disk.set_write_budget(1MiB)` sets a limit for the whole program while it runs.

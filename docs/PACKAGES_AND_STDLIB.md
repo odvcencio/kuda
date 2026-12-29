@@ -1,412 +1,319 @@
 # Kuda packages and embedded modules
 
-Use `import std.math` for core scalar math and `import x.slides` for presentation timing. Kuda embeds both libraries in the compiler, so you can use them offline without adding dependencies to `kuda.toml`.
+This page is for people who write Kuda programs. It shows how to lay out a project, how to use code from other projects, and which library modules the compiler contains.
+
+Library modules are inside the compiler. Import one and use it, also without a network:
+
+```kuda
+pkg main
+
+import std.text
+
+func main() uses /io/stdout:wo {
+    match text.ParseInt(b"42") {
+        Result.Ok(n) => println("{n + 1}"),
+        _ => println("not a number"),
+    }
+}
+```
 
 ---
 
-## 1. Project Layout & `kuda.toml` Manifest (`pkg/manifest.go`)
+## 1. Projects and `kuda.toml`
+
+### Start a project
+
+1. Run `kuda new svc`. It creates the folder `svc` with a `kuda.toml` and a `main.kd`. `kuda init` does the same in the current folder.
+2. Run `kuda run svc`.
+3. Add more files next to `main.kd` with the same `pkg` line, or put a package into a folder of its own.
 
 ```text
-my_service/
-├── kuda.toml
-├── .gitignore          # ignores .kuda/
-├── main.kd
-├── math.kd
-└── .kuda/
-    └── cache/          # content-addressed GOB IR cache
+svc/
+  kuda.toml         name, version, dependencies, limits
+  main.kd           pkg main
+  main_test.kd      tests of this package
+  store/
+    store.kd        pkg store
 ```
+
+`main.kd` uses the package `store` with `import svc.store`, where `svc` is the name in `kuda.toml`. The name after `pkg` must be the name of the folder (`KD5003`). [`SPEC.md`](SPEC.md) has the rules for imports, `internal` folders and exported names.
+
+`kuda build`, `run`, `check`, `test` and `verify` take a file or a folder. `kuda check` and `kuda pkg` also take the path of a `kuda.toml`.
+
+### The manifest
 
 ```toml
 [package]
-name = "workspace_demo"
+name = "svc"
 version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-# Go-style versioned module dependency (resolved from $KUDA_MOD_CACHE):
-# shimu = "github.com/odvcencio/shimu@v0.1.0"
-#
-# Full form with explicit module/version, private flag, and capability ceiling:
-# internal_auth = { module = "github.com/myorg/auth", version = "v0.3.0", private = true, caps = ["/net:ro"] }
-#
-# Monorepo local path dependency:
-# helper = { path = "../helper" }
-
-[modules]
-# Private module globs (also honored via $KUDA_PRIVATE and $GOPRIVATE):
-# private = ["github.com/myorg/*", "corp.internal/*"]
-
-[replace]
-# Local development overrides (also honored via $KUDA_REPLACE="shimu=../shimu"):
-# shimu = "../shimu"
+deltadb = "github.com/odvcencio/deltadb@v0.5.0"
+helper = { path = "../helper" }
 
 [capabilities]
-# Default Plan 9 namespace allowlist enforced with KD4202
-allow = ["/fs/workspace:ro", "/clock:ro"]
-
-[targets]
-enabled = ["bin", "gopkg", "wasm32", "js"]
+allow = ["/fs:ro", "/io/stdout:wo"]
 ```
 
-- **Go-Style & Private Module Resolution**:
-  - Resolution order: (1) `$KUDA_REPLACE` / `[replace]` override (matching alias or module path), (2) explicit `{ path = ... }`, (3) module cache `$KUDA_MOD_CACHE` (default `$XDG_CACHE_HOME/kuda/mod` or `$HOME/.cache/kuda/mod`), checking `private/<module>@<version>` before `<module>@<version>`.
-  - Fetch modules with `kuda run scripts/kuda_get.kd -- <module>@<version>` (or no args to fetch all `[dependencies]` from `kuda.toml`). Public modules resolve GitHub/GitLab/Codeberg directly or vanity domains via `?go-get=1`.
-  - **Private modules** (`private = true`, `[modules].private`, `$KUDA_PRIVATE`, or `$GOPRIVATE`) never hit public proxies or unauthenticated `?go-get=1` endpoints, auto-select SSH when `$SSH_AUTH_SOCK` or `~/.ssh/id_ed25519` is present, otherwise pass ephemeral HTTPS `Authorization: Bearer` headers from `$KUDA_GIT_TOKEN` / `$GITHUB_TOKEN` / `$GH_TOKEN` (`GIT_TERMINAL_PROMPT=0`, never written to disk), and store cached trees under `private/` with mode `0700`.
-  - Missing cached modules fail closed with actionable `KD5014`.
+| Section | Keys | Meaning |
+|---|---|---|
+| `[package]` | `name`, `version`, `edition`, `module` | `name` is the first part of an import. `module` is the full path of a published module, such as `github.com/you/svc` |
+| `[dependencies]` | one line for each package | see "Dependencies" below |
+| `[replace]` | a name or a module path | a local folder that stands in for a dependency |
+| `[modules]` | `private` | patterns for modules that `kuda get` treats as private |
+| `[capabilities]` | `allow` | the largest set of capabilities of the program (`KD4202`) |
+| `[workspace]` | `members` | folders with more projects; `kuda pkg` and `kuda check` also check their manifests |
+| `[targets]` | `enabled` | read, without an effect on a build |
 
-- **Capability Allowlist Enforcement (`KD4202`)**: When `EnforceCapabilities` is enabled, `pkg.ValidateCapabilities` verifies every function's `uses` row is subsumed by `[capabilities]` in `kuda.toml`.
-- The [package resolver](../pkg/resolver.go) loads the `.kd` files in each package directory. It resolves embedded modules, local path dependencies, and subpackages, checks for import cycles (`KD5001`), and merges exported symbols into one checked `ir.Module`.
-- **Content-Addressed Build Cache (`pkg/cache.go`)**: `.kuda/cache/` keys lossless `encoding/gob`-serialized `ir.Module` artifacts by the SHA-256 of `(sorted source hashes, manifest hash, target, compiler version)`. On `TestMultiFileProjectStdlibDepsCacheAndC23Run`, warm rebuilds drop from **`45.05 ms` -> `8.89 ms` (`5.07x` speedup)**, and any 1-byte source edit invalidates cleanly.
+Write each value on one line. A list over several lines stops the build with `KD5000`.
+
+### Limit what a program can do
+
+`allow` lists paths and modes as in a `uses` row. The build stops with `KD4202` when a function of the project, or of a package that it imports, declares more. A project without `allow` has no limit. An empty list allows nothing.
+
+- An entry covers exactly its path: `/fs:ro` does not cover a function with `uses /fs/data:ro`. A stronger mode covers a weaker one.
+- Only the manifest of the project that you build counts. The `allow` row of a dependency does not limit that dependency.
+- `caps` on a dependency limits that dependency, and `pure = true` allows it nothing. More than that stops the build with `KD4305`.
+
+These are checks of the source. To enforce limits on the running program, use `kuda build --seal` or `kuda cell-run`, which the [compiler manual](../kudac/standalone/README.md) describes.
+
+### Dependencies
+
+| Line in `[dependencies]` | Where the package comes from |
+|---|---|
+| `helper = { path = "../helper" }` | a folder; a relative path starts at this `kuda.toml` |
+| `lib = "example.com/you/lib@v1.2.0"` | the module cache, at exactly this version |
+| `lib = { module = "example.com/you/lib", version = "v1.2.0" }` | the same, in the long form |
+| `lib = { path = "../lib", caps = ["/net:ro"] }` | with a limit on its capabilities; `pure = true` allows none |
+| `lib = { module = "...", version = "...", private = true }` | a private module |
+
+The name on the left must be the `name` in the manifest of that package (`KD5000`). `import lib` uses its top folder, and `import lib.util` its folder `util`.
+
+A build uses no network. Fetch modules first:
+
+```sh
+kuda get                              # everything in [dependencies]
+kuda get github.com/odvcencio/deltadb@v0.5.0
+```
+
+The compiler looks for a package in this order:
+
+1. `KUDA_REPLACE`, a list such as `lib=../lib,db=../db`, with a name or a module path on the left;
+2. `[replace]` in the project that you build, then `[replace]` in the manifest that names the dependency;
+3. the `path` of the dependency;
+4. the module cache: `private/<module>@<version>`, then `<module>@<version>`.
+
+A relative path in the first step, or in the `[replace]` of the project, starts at the folder of the project. Any other one starts at the manifest that has it.
+
+The cache is `$KUDA_MOD_CACHE`, or `$XDG_CACHE_HOME/kuda/mod`, or `$HOME/.cache/kuda/mod`. The compiler does not choose between versions: a cached module with another version in its manifest is refused.
+
+| Code | Meaning |
+|---|---|
+| `KD5000` | `kuda.toml` cannot be read |
+| `KD5001` | packages import each other in a circle |
+| `KD5002` | no such `std.` or `x.` module |
+| `KD5003` | the package is not found or not declared |
+| `KD5004` | an `internal` package is used from outside its parent folder |
+| `KD5005` | one folder has two `pkg` names |
+| `KD5010` | a source does not match `kuda.lock` |
+| `KD5014` | the module is not in the cache, or has another name or version |
+| `KD5015` | `kuda audit`: a version is neither a version tag nor a commit |
+
+### The lockfile
+
+`kuda lock` writes `kuda.lock` with a digest of each source of your project and its dependencies:
+
+```sh
+kuda lock              # write kuda.lock
+kuda lock --verify     # compare it with the sources
+kuda audit             # the same, and check capabilities and versions
+```
+
+Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
+
+### Private modules
+
+A module is private when its line has `private = true`, when `kuda get` gets `--private`, or when a pattern in `[modules]` `private`, `$KUDA_PRIVATE` or `$GOPRIVATE` matches it.
+
+- `kuda get` always fetches a private module with `git`, never from a public archive.
+- It uses the token in `$KUDA_GIT_TOKEN`, `$GITHUB_TOKEN` or `$GH_TOKEN`, in this order, over HTTPS. Without a token it uses SSH, if `$SSH_AUTH_SOCK` is set or `~/.ssh/id_ed25519` or `~/.ssh/id_rsa` exists.
+- For the time of the download, the token is in a temporary git configuration file in the cache folder with mode 0600. It is not on a command line. `kuda get` deletes the file afterwards.
+- `git` cannot ask for a password (`GIT_TERMINAL_PROMPT=0`).
+- The files go to `private/` in the cache, in a folder with mode 0700.
+
+The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archive`, the limits for archives, and what happens on macOS.
 
 ---
 
 ## 2. Where modules live
 
-| Directory | Use | Modules or packages |
+`std.*` modules are in `stdlib/`, and `x.*` modules, which are for applications, in `x/`. An import gives a module the last part of its path as a name. `import std.collections as c` gives it another one.
+
+- `kuda doc stdlib/text.kd` prints the public declarations of a module, from a copy of this repository.
+- Modules allocate no memory. Where a result needs room, you pass a buffer.
+- A function that can fail says why with a typed error such as `NumberErr`. A search that finds nothing, and a formatter whose buffer is too short, return `none`. [`stdlib/README.md`](../stdlib/README.md) has the full rule.
+- A module needs a capability only where the table shows one.
+- `import std.fs` hides the built-in `fs` calls. Write `import std.fs as stdfs` to use both.
+
+### Text, numbers and time
+
+| Module | Use it to | One call |
 |---|---|---|
-| `stdlib/*.kd` | 37 modules imported as `std.*` | `aead`, `bigmod`, `cbor`, `collections`, `core`, `crypto`, `csv`, `decimal`, `ec`, `flate`, `fs`, `http`, `https`, `json`, `keyframes`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `scene`, `sci`, `selena`, `sha512`, `sort`, `space`, `tar`, `task`, `text`, `time`, `tls`, `toml`, `wire`, `x25519`, `x509`, `xml` |
-| `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
+| `std.text` | search, split, parse and format text; Base64, hexadecimal and URL encoding | `ParseInt(data: []u8) -> i64 ! NumberErr` |
+| `std.base64` | encode and decode Base64, and get the size of the buffer first | `Encode(src: []u8, mut dst: []mut u8) -> usize ! Base64Err` |
+| `std.core` | clamp, align and hash small values; typed IDs | `ClampI64(v: i64, lo: i64, hi: i64) -> i64` |
+| `std.sort` | sort slices in place, also with your own order | `SortU32(mut a: []mut u32)` |
+| `std.collections` | lists, maps, sets, rings, heaps and arenas over your buffers | `NewList<T>(mut data: []mut T) -> List<T>` |
+| `std.decimal` | amounts of money without rounding errors of floats | `Fee(amount: i64, bps: i64) -> i64 ! DecimalErr` |
+| `std.time` | read, write and calculate dates in UTC | `ParseTimestamp(src: []u8) -> Instant ! TimeErr` |
+| `std.math` | sine, exponential and other functions for `f32` and `f64` | `SinF64(x: f64) -> f64` |
+| `std.math3d` | vectors, matrices and fixed-point numbers for 3D | `Vec3Dot(a: Vec3f, b: Vec3f) -> f32` |
+| `std.space` | give positions and transforms a type for their space | `Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>` |
+| `std.sci` | statistics, Fourier transforms and geometry | `MeanF64(xs: []f64) -> f64` |
+| `std.keyframes` | read a control curve at any sample rate | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
 
-Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
+### Files and data formats
 
-> **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
+| Module | Use it to | One call |
+|---|---|---|
+| `std.fs` | copy and remove folders, hash files, read a whole file, replace a file in one step | `WriteFileAtomic(path: str, data: []u8) -> !usize uses /fs:rw, /rand:ro` |
+| `std.path` | join and normalize paths | `JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8` |
+| `std.json` | read and write JSON | `ReadU64(s: []u8) -> u64 ! JsonErr` |
+| `std.toml` | read and write TOML 1.0 | `Next(r: &mut TomlReader) -> TomlToken ! TomlErr` |
+| `std.csv` | read and write CSV | `NewReader(data: []u8, delimiter: u8) -> CsvReader ! CsvErr` |
+| `std.xml` | read and write XML 1.0 | `Next(r: &mut XmlReader) -> XmlTok ! XmlErr` |
+| `std.cbor` | read and write CBOR in its deterministic form | `WriteUint(w: &mut Encoder, n: u64)` |
+| `std.wire` | read and write binary fields; CRC-32 (IEEE) | `EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8` |
+| `std.flate` | unpack gzip files and DEFLATE data | `Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr` |
+| `std.tar` | read tar archives | `CheckPath(path: []u8) -> void ! TarErr` |
+| `std.plan9` | headers and open modes of 9P2000.L | `P9ModeAllowsWrite(mode: OpenMode) -> bool` |
+| `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
 
-### Limit the time for a whole HTTP request
+### Network
 
-Create a deadline once with `let budget = http.After(2500)`. Pass it to
-`http.ReceiveUntil(fd, buf[..], budget)` to give the entire request 2.5 seconds.
-Headers and the body share this time even when the client sends one byte at a
-time. The 16 KiB limit and errors match `http.Receive`. An expired deadline
-returns `http.ReceiveErr.Timeout` without another read.
+| Module | Use it to | One call |
+|---|---|---|
+| `std.http` | write an HTTP/1.1 server | `Bind(addr: str) -> !Listener uses /net:rw` |
+| `std.https` | fetch a file over HTTPS | `Read(c: &mut Client, out: []mut u8) -> usize ! (HttpErr \| tls.TlsErr \| x509.CertErr \| x509.StoreErr \| Errno) uses /net:rw, /clock:ro` |
+| `std.url` | take an `http`, `https` or `unix` address apart; percent-encoding | `Parse(raw: str) -> URL ! UrlErr` |
+| `std.tls` | connect as a TLS 1.3 client | `Connect(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr \| x509.CertErr \| Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro` |
+| `std.x509` | read certificates and verify a chain | `Parse(der: []u8) -> Certificate ! CertErr` |
+| `x.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
 
-`budget.RemainingMillis()` returns zero once the time is up. It rounds a
-positive fraction of a millisecond up to one. Use `budget.Write(fd, bytes)`
-for a raw reply with the same deadline. Close the socket if the write fails
-because the peer may already have received part of the reply. These operations
-need `/clock:ro` for the monotonic clock. The original `http.Receive` still
-takes a timeout per read and needs only `/net:rw`.
+Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whether a certificate was revoked.
 
-### Compose a shared scene for rendering and physics
+### Cryptography
 
-Use `std.scene` to describe an asset once and place it by reference. Each
-path names one scene object. This program changes the finish of one placement
-without changing its dimensions or its density.
+| Module | Use it to | One call |
+|---|---|---|
+| `std.crypto` | SHA-256, HMAC, SHA-1, CRC-32C, SipHash, comparison in constant time | `Sha256Into(data: []u8, mut out: []mut u8) -> bool` |
+| `std.sha512` | SHA-384 and SHA-512 | `Sha512Into(data: []u8, out: []mut u8) -> bool` |
+| `std.aead` | encrypt with ChaCha20-Poly1305 | `Seal(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) -> bool` |
+| `std.x25519` | agree on a key | `Shared(out: []mut u8, private: []u8, peer: []u8) -> bool` |
+| `std.ec` | verify ECDSA signatures on P-256 and P-384 | `Verify(c: Curve, key: []u8, hash: []u8, r: []u8, s: []u8) -> bool` |
+| `std.rsa` | verify RSA signatures | `VerifyPss(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool` |
+| `std.bigmod` | calculate modulo a public odd number of up to 4,096 bits | `Set(m: &mut Modulus, b: []u8) -> bool` |
+| `std.pqc` | agree on a key with ML-KEM-768, alone or together with X25519; SHA3 and SHAKE | `MlKem768Encaps(ek: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro` |
 
-```kuda
-pkg pair
+- `std.bigmod`, `std.ec` and `std.rsa` take a time that depends on their inputs. Use them with public values only.
+- `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
+- Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`.
+- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` for secret keys.
 
-import std.scene
+### Graphics, sound and games
 
-func main() {
-    let hub = scene.Values.{ asset: "hub", diameterUm: 80000, densityKgM3: 7850.0 }
-    let parts = [scene.Edit.{ path: "/Parts/Hub", values: hub,
-        fields: scene.Asset | scene.Diameter | scene.Density }]
-    let layout = [
-        scene.Edit.{ path: "/Left", fields: scene.Reference, reference: "/Parts/Hub" },
-        scene.Edit.{ path: "/Right", fields: scene.Reference | scene.Position,
-            reference: "/Parts/Hub", values: scene.Values.{ positionUm: [100000i32, 0, 0] } }
-    ]
-    let paint = [scene.Edit.{ path: "/Right", fields: scene.Roughness,
-        values: scene.Values.{ roughness: 0.32f32 } }]
-    let layers = [
-        scene.Layer.{ name: "library", edits: parts[..] },
-        scene.Layer.{ name: "placement", edits: layout[..] },
-        scene.Layer.{ name: "finish", edits: paint[..] }
-    ]
-    assert(scene.Validate(layers[..]).status == scene.Ok)
-    let left = scene.Resolve(layers[..], "/Left")
-    let before = scene.Resolve(layers[..2], "/Right")
-    let right = scene.Resolve(layers[..], "/Right")
-    assert(scene.SameGeometry(&left, &right))
-    assert(scene.Changes(&before, &right) == scene.RenderChange)
-    assert(scene.Source(&right, scene.Density).path == "/Parts/Hub")
-    assert(scene.Source(&right, scene.Roughness).layer == "finish")
-}
-```
+| Module | Use it to | One call |
+|---|---|---|
+| `std.scene` | describe objects once and place them by reference | `Resolve(layers: []Layer, path: str) -> Result` |
+| `std.selena` | compile shaders to WGSL and Metal; build and measure shapes | `CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool` |
+| `x.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
+| `x.font` | read, change and write fonts | `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
+| `x.textlayout` | shape text, break lines and draw glyphs | `ParseFont(data: []u8) -> FontParseResult` |
+| `x.media` | sound codecs, bit readers and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
+| `x.slides` | easing curves and timing for presentations | `BeatToMs(beat: f64, bpm: f64) -> i64` |
+| `x.netplay` | repeatable steps and random numbers for games over a network | `StepRngNext(state: u64) -> u64` |
+| `x.turboquant` | pack vectors into 2, 3 or 4 bits per value | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
-1. Give each layer a unique, nonempty name and order layers from weakest to
-   strongest. A path starts with `/` and contains ASCII identifier segments.
-   Each layer can edit a given path once. Objects borrow strings and slices
-   from the caller. Keep their storage alive while reading the results.
-2. Set a bit for each field you want to write. A set bit with zero or false
-   wins over a weaker value. Omit a bit to inherit. Set `scene.Reference`
-   with an empty target to clear the reference. At each path, the strongest
-   local opinion for each field wins before any reference is followed.
-3. Call `Validate` when the stack changes. Check `status` before using
-   `values`. On error inspect `problem.layer` and `problem.path`. For a
-   missing target or cycle, `reference` gives the offending target.
-   `Resolve` scans the layers at each hop. Cache the result for each
-   placement and reuse it across frames and simulation steps.
-4. Read `fields` to distinguish absent values from explicit defaults.
-   `Source` takes one bit and returns the winning layer and path. It returns
-   an empty origin for absent fields or a mask with several bits.
+`x.browser` exists only in a build with `--target=browser`. `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
 
-| Authored fields | What a change invalidates |
-|---|---|
-| `Asset`, `Diameter`, `Bore`, `Height`, `Grooves`, `Tolerance` | Geometry, rendering and physics |
-| `Position` | Transform, rendering and physics |
-| `Color`, `Metallic`, `Roughness`, `Visible` | Rendering |
-| `Density`, `Collision`, `Dynamic` | Physics |
+---
 
-`Changes` combines `GeometryChange`, `TransformChange`, `RenderChange` and
-`PhysicsChange` bits. A different source with identical resolved inputs
-requires no rebuild. Both scene paths and references are local to this stack.
-This API implements a subset of OpenUSD composition ideas. It does not parse
-USD files, compose child namespaces or simulate rigid bodies.
-
-### Layer a pose over a shared mesh
-
-Each edit may supply a slice of `scene.Weight` records. A channel name is
-one or more ASCII identifiers separated by colons. A channel can take any
-finite `f32`, including negative weights and values above one. The consumer
-defines the range and how the mesh moves.
-
-```kuda
-pkg expression
-
-import std.scene
-
-func main() {
-    let pose = [scene.Weight.{ name: "face:smile", value: 0.8f32 },
-                scene.Weight.{ name: "face:blink", value: 0.7f32 }]
-    let open = [scene.Weight.{ name: "face:blink", value: 0.0f32 }]
-    let cast = [scene.Edit.{ path: "/Actor", weights: pose[..] },
-                scene.Edit.{ path: "/Shot/Actor", fields: scene.Reference, reference: "/Actor" }]
-    let take = [scene.Edit.{ path: "/Shot/Actor", weights: open[..] }]
-    let layers = [scene.Layer.{ name: "cast", edits: cast[..] },
-                  scene.Layer.{ name: "take", edits: take[..] }]
-    let names = ["face:smile", "face:blink"]
-    var channels: [2]scene.WeightResult
-    let actor = scene.ResolveWeights(layers[..], "/Shot/Actor", names[..], channels[..])
-    assert(actor.status == scene.Ok && channels[0].origin.layer == "cast")
-    assert(channels[1].authored && channels[1].value == 0.0f32)
-}
-```
-
-Use `ResolveWeight` for a single channel. `ResolveWeights` also resolves
-the ordinary fields, in one walk through references. Read the output only
-on success. An omitted channel has `authored == false`. A malformed name,
-nonfinite value or duplicate channel in one edit fails validation. Inspect
-`problemWeight` alongside the layer and path.
-
-Compare ordinary fields with `Changes`. Combine that result with
-`WeightChanges` for each active channel. A weight change invalidates
-deformation, rendering and any collision surface that follows the pose.
-`SameGeometry` still allows instances to share their rest mesh.
-
-### Compile a shader with std.selena
-
-Save this source as `glaze.sel` and run `kuda check glaze.sel`.
-
-```selena
-material Glaze {
-    param absorption: vec3 = vec3(0.125, 0.5, 1.0)
-    surface(geo) -> color {
-        return volumeTransmittance(absorption, 0.5)
-    }
-}
-```
-
-`kuda build -o glaze glaze.sel` creates a new directory. It writes
-`render.wgsl`, `render.metal`, the uniform block in `defaults.bin` and
-`plan.json` with the bindings, entry points and layout. A compute stage
-adds `compute.wgsl` and `compute.metal`. Use `kuda selena --wgsl glaze.sel`
-or `kuda selena --metal glaze.sel` to inspect a stage. Pass `--compute` to
-select the compute stage of a mixed file, or `--material Glaze` to choose a
-material by name. The compiler emits source. Compile and validate it with
-the target graphics API before using it on a device.
-
-To compile a string in memory, see the [Kuda example](../examples/selena/compile/main.kd).
-`selena.CompileShader(source, material, &mut out)` accepts a caller-owned
-`selena.ShaderOutput` and needs no file or process capabilities. Use the
-prefix lengths below. Reusing the output clears every length on failure.
-The diagnostic is in `out.line` and `out.message[0..out.messageBytes]`.
-
-| Buffer | Number of valid bytes |
-| --- | --- |
-| `renderWGSL` | `renderBytes` |
-| `renderMetal` | `metalBytes` |
-| `computeWGSL` | `computeBytes` |
-| `computeMetal` | `kernelBytes` |
-| `plan` | `planBytes` |
-| `defaults` | `defaultBytes` |
-
-### Link shader passes with std.selena
-
-Run `kuda check examples/selena/graph/scene.sel` to link a compute kernel,
-an indirect mesh draw and a post shader. Run `kuda selena --plan` with the
-same source for a JSON schedule with budget counts and binding indices.
-See [Compile a Selena pass graph](SELENA_GRAPHS.md) for the complete example.
-
-In memory, call `selena.GraphSources(source, shaders[..], &mut out)` with
-an array of `selena.GraphShader` and a `selena.GraphOutput`. Fill in the
-source of each alias and pass the populated slice to
-`selena.CompileGraph(source, shaders[..count], &mut out)`. Read the plan
-from `out.plan[..out.planBytes]`. The compiler needs no I/O capabilities.
-
-### Generate and measure a solid with std.selena
-
-Describe dimensions and positions in integer micrometres. Use `TurnPlan` for
-a revolved profile or `LoftPlan` for a stack of rings. Check `status` and
-allocate three `f64` values per vertex and three `u32` indices per triangle.
-`TurnMesh` and `LoftMesh` write positions in millimetres. For a closed
-triangle mesh, `SolidProperties` returns volume in mm³, centroid in mm and
-six inertia terms in mm⁵. With density in kg/m³, multiply volume by density
-and 10⁻⁹ for mass in kg. Multiply the inertia terms by density and 10⁻¹⁵
-for kg·m². These properties describe the tessellation at the chosen tolerance.
-
-For other shapes, start with a [regular subdivision patch](SELENA_PATCHES.md)
-or a [quad surface with creases](SELENA_LIMITS.md), then add
-[adaptive displacement](SELENA_MICROPOLYGONS.md). Build a
-[triangle hierarchy](SELENA_BVH.md) and [trace rays](SELENA_RAYS.md)
-against it from a compute shader. You can
-also use the same [procedural field](SELENA_FRACTALS.md),
-[anisotropic GGX](SELENA_GGX.md), [strand scattering](SELENA_FIBERS.md)
-and [volume](SELENA_VOLUME.md)
-controls from Kuda and a Selena shader. For path tracing, see
-[sampling and multiple importance weights](SELENA_SAMPLING.md) and
-[ray origins and shading frames](SELENA_RAY_FRAMES.md). Save linear
-values in an OpenEXR master and export [8-bit or 16-bit PNG](SELENA_FILM.md)
-for display. [Trace a complete studio scene](SELENA_TRANSPORT.md) to compare
-the double-precision Kuda reference with a progressive Selena compute shader.
-Use [GLB export](SELENA_GLB.md) to take the textured geometry into a
-glTF viewer.
-
-Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
-[standalone library manifest](../kudac/standalone/native.libs) lists the
-sources embedded in the compiler.
-
-An array length can name a constant from another module. For example,
-after `import std.keyframes`, `var values: [keyframes.MaxValue]u8`
-reserves one byte per level below the maximum. Changes to the published
-limit also change the array size at compile time.
-
-### Interpolate a control at another sample rate
-
-Use `std.keyframes` to read a control at an absolute time. For example,
-a one-second ramp from 0% to 100% reaches 50% at sample 22,050 of a
-44.1 kHz output. The control points use a 48 kHz clock.
-
-```kuda
-pkg example
-import std.keyframes
-
-func main() -> i32 {
-    let points: [2]keyframes.Point = [
-        keyframes.Point.{ Frame: 0, Value: 0 },
-        keyframes.Point.{ Frame: 48000, Value: 100 },
-    ]
-    var cursor = 0usize
-    if !keyframes.Valid(points) {
-        return 1
-    }
-    let ratio = keyframes.SampleRatio(points, 22050, 44100, 100, &mut cursor)
-    if ratio != 0.5 {
-        return 2
-    }
-    return 0
-}
-```
-
-Validate the points once. Frames are strictly increasing `u32` values.
-Each control value ranges from 0 to 10,000. For another time base,
-`Evaluate(points, clock, rate, divisor, &mut cursor)` samples at
-`clock / rate` in the points' frame units. Both functions divide the
-interpolated result by `divisor` and hold the nearest endpoint outside
-the range. Use a rate from 1 to 384,000 and a divisor from 1 to 10,000.
-
-Give each reader its own cursor. It follows sequential reads and can
-seek in either direction without a reset. The reader never allocates.
-
-To edit a lane, first pass an ordered gesture to
-`keyframes.Simplify(points, tolerance, scratch)`. The result is the
-number of points to keep from the beginning of `scratch`. At tolerance
-zero the reduced curve reproduces every sample exactly. At larger values,
-the maximum vertical error is bounded in the same units as the points.
-Both endpoints survive, even for a constant curve.
-
-Use `keyframes.Overlay(base, pass, fallback, final, dst)` to replace the
-inclusive interval from the first to the last point of the pass. The
-result keeps every exterior point. When needed, it inserts a guard one
-frame on either side, rounded to the nearest value unit. An empty base
-uses `fallback`. No guard follows the inclusive final frame.
-
-For several gestures, simplify each one separately. Concatenate the
-results in frame order and pass the index of each first point to
-`keyframes.OverlayMany(base, points, starts, fallback, final, dst)`.
-For example, `starts = [0, 3]` with five points replaces two intervals.
-The first uses points 0 through 2 and the second uses points 3 and 4.
-The lane between the gestures keeps its original points. A gap of one
-frame gets one guard sampled from the original lane.
-
-All three operations return `none` on invalid data or insufficient space.
-Supply separate slices. Discard partial scratch output if simplification
-fails. Both overlay operations check capacity before writing anything.
+## 3. Guides
 
 ### Build a list, look up names and format a line
 
-Give each collection a buffer. This program looks up two notes, keeps
-their order and formats `61,67` in a reusable byte array.
+Give each collection a buffer. This program looks up two notes, keeps their order and formats `61,67`:
 
 ```kuda
 pkg notes
 
-import std.collections as c
-import std.text
+import (
+    std.collections as c
+    std.text
+)
 
 func main() -> i32 {
     var slots: [4]c.MapSlot<str, i32>
     var presets: c.Map<str, i32>
     presets.Init(slots[..])
-    if !presets.Put("C♯", 61) || !presets.Put("G", 67) { return 1 }
-
+    if !presets.Put("C♯", 61) || !presets.Put("G", 67) {
+        return 1
+    }
     var storage: [8]i32
     var notes = c.NewList(storage[..])
-    if !notes.Push(presets.Get("C♯") ?? -1) { return 2 }
-    if !notes.Push(presets.Get("G") ?? -1) { return 3 }
-
+    if !notes.Push(presets.Get("C♯") ?? -1) {
+        return 2
+    }
+    if !notes.Push(presets.Get("G") ?? -1) {
+        return 3
+    }
     var bytes: [32]u8
     var line = text.NewStringBuilder(bytes[..])
-    for i, note in notes {
-        if i > 0 && !line.Append(",") { return 4 }
-        if !line.AppendI64(note as i64) { return 5 }
+    for i, note in notes.Items() {
+        if i > 0 && !line.Append(",") {
+            return 4
+        }
+        if !line.AppendI64(note as i64) {
+            return 5
+        }
     }
-    if line.String() != "61,67" { return 6 }
+    if line.String() != "61,67" {
+        return 6
+    }
     return 0
 }
 ```
 
-- `Map<K, V>`, `OrderedMap<K, V>` and `Set<K>` accept integer and string
-  keys. `Get` returns `?V`, so a stored zero differs from a missing key.
-  Keep the bytes of a string key alive and unchanged while it is stored.
-  `Put` and `Insert` can update an existing key even when all slots are full.
-  Use `SetSlot<K>`, which is `MapSlot<K, u8>`, for a set. Give an ordered map a second buffer of
-  `usize` indices at least as long as the first. `At(i)` reads insertion
-  order and returns a slot with `state == 0` past the end.
-- `List<T>` starts empty. `Push` and `Extend` return false if the entire
-  addition cannot fit. `Pop`, `Remove` and `SwapRemove` return `?T`.
-  `Remove` preserves order. `SwapRemove` fills the gap with the last item.
-  `Items()` and `MutItems()` borrow the occupied part of the buffer.
-- `Contains(items, want)` searches a slice of any type that `==` accepts.
-  `Max(items)` returns the largest element as a `?T`, or `none` for an empty
-  slice. It skips NaN.
-  A loop over a list calls `Items()` once and visits the occupied elements
-  in order. The index starts at zero. Use `MutItems()` explicitly for a
-  writable slice.
-- `StringBuilder` appends strings, bytes, code points and numbers.
-  `AppendF64(value, precision)` uses fixed decimal places and rounds ties
-  to even. An append that fails leaves both the length and bytes unchanged.
-  `Bytes()` and `String()` borrow the current contents. Finish using each
-  view before calling `Reset()` and reusing the buffer.
+**Maps and sets.**
 
-The same method syntax works on `Ring`, `Deque`, `Slab`, `Heap`, `Vec` and
-`SmallVec`. Arena-backed vectors take the arena explicitly, for example
-`v.Push(&mut arena, value)`. The existing function APIs remain available.
+- A key is an integer or a `str`. Another type needs an `impl` of `collections.TableKey` (`KD2802`). Keep the bytes of a text key unchanged while it is in the map.
+- `Get` returns `?V`, so a stored zero differs from a missing key.
+- `Put` and `Insert` return false when there is no room. A key that is there already can always be updated.
+- A `Set<K>` uses slots of the type `SetSlot<K>`, which is `MapSlot<K, u8>`.
+- An `OrderedMap` also needs a buffer of `usize`, at least as long as its slots. `At(i)` reads in the order of insertion. Past the end it returns a slot with `state == 0`.
 
-### Stream a document with caller-owned buffers
+**Lists.**
 
-Use `json.NewArrIter` to read one value at a time. Each call to `Next`
-returns a slice of the input. The empty slice marks the end of the array.
+- `Push` and `Extend` return false and change nothing when the whole addition does not fit.
+- `Pop`, `Remove` and `SwapRemove` return `?T`. `Remove` keeps the order; `SwapRemove` moves the last item into the gap.
+- `Items()` is a view for reading and `MutItems()` one for writing.
+
+**`StringBuilder`.**
+
+- It appends text, bytes, code points and numbers. `AppendF64(value, precision)` rounds a tie to the even digit.
+- An append that does not fit returns false and changes nothing.
+- `Bytes()` and `String()` are views of the buffer. Stop using them before you call `Reset()`.
+
+**Search in a slice.** `Contains(items, want)` works for each element type that `==` accepts. `Max(items)` returns the largest element as a `?T`, or `none` for an empty slice. It skips NaN.
+
+`Ring`, `Deque`, `Slab`, `Heap`, `Vec` and `SmallVec` have methods in the same style. A `Vec` takes its arena as an argument: `v.Push(&mut arena, value)`.
+
+An array length can name a constant of another module: `var values: [keyframes.MaxValue]u8`.
+
+### Read JSON and other formats piece by piece
+
+Each call of `Next` returns a view of the input. For JSON, an empty view marks the end:
 
 ```kuda
 pkg example
@@ -417,24 +324,31 @@ func main() -> i32 ! json.JsonErr {
     var it = json.NewArrIter(b"[42, 1.25]")?
     let id = json.ReadU64(it.Next()?)?
     let amount = json.ReadF64(it.Next()?)?
-    if id != 42 || amount != 1.25 || it.Next()?.len != 0 { return 1 }
+    if id != 42 || amount != 1.25 || it.Next()?.len != 0 {
+        return 1
+    }
     return 0
 }
 ```
 
-Read through the end of the document to detect malformed or trailing data.
-Keep the input alive while using borrowed slices. Writers keep the first
-failure. Use the bytes only after the final call succeeds.
+Read to the end of the document, because an error can come late. Keep the input unchanged while you use the views. A writer keeps its first error, so check only its last call.
 
-| Module | Reader | Writer and limits |
+| Module | Read | Write |
 |---|---|---|
-| [`std.json`](../stdlib/json.kd) | `NewObjIter` returns raw key and value slices. An empty value marks the end. Pass a quoted string or its contents to `UnescapeString`. | `F64Val` writes finite numbers with 17 significant digits. Check `JsonText` before using the buffer. Arrays and objects nest up to 64 levels. |
-| [`std.xml`](../stdlib/xml.kd) | Call `Next` on a `NewXmlReader` through `XmlKind.EOF`. Use `NextAttr` until the name is empty. `UnescapeEntity` decodes predefined and numeric references. Literal CR and attribute whitespace are preserved rather than normalized (unlike XML 1.0 §§2.11/3.3.3). | Use `XmlInit`, `ElemBegin`, `Attr`, `Text`, `EmptyElem`, `ElemEnd` and `XmlText`. UTF-8 XML 1.0 supports 64 levels and 32 attributes per element. DTDs are rejected. |
-| [`std.toml`](../stdlib/toml.kd) | Use `NewReader` and `Next` through `TomlKind.Eof`. `Items` opens an array or inline table. `ReadFloat` accepts signed `inf` and `nan`. Floats with separators allow 1,024 bytes after removing underscores. | Start with `TomlInit` and finish with `TomlText`. Use `TablePath` or `KeyPath` for dotted paths. Limits are 32 nested containers, 32 components per path and 128 live key components. |
-| [`std.csv`](../stdlib/csv.kd) | `Next` on a `NewReader` returns `row_end` and `eof` separately. Fields with doubled quotes borrow the scratch buffer. Other fields borrow the input. | `NewWriter(out, csv.Comma, true)` selects CRLF. Use `false` for LF. Call `WriteField`, `EndRow` and `Written`. Delimiters may be a tab or a printable ASCII byte except a double quote. |
-| [`std.cbor`](../stdlib/cbor.kd) | Use `NewDecoder`, `Next` and `Finish` for one untagged item, or call `Validate`. Indefinite lengths and noncanonical encodings fail. | Supply map keys to `NewEncoder` in strictly increasing order of their encoded bytes. `Written` checks order and counts. Floats use the shortest exact width and a single NaN encoding. Containers nest up to 64 levels. |
+| [`std.json`](../stdlib/json.kd) | `NewObjIter` gives a key and a value at a time. `UnescapeString` decodes a text. | `F64Val` writes 17 significant digits. End with `JsonText`. |
+| [`std.xml`](../stdlib/xml.kd) | `Next` until `XmlKind.EOF`. `NextAttr` until the name is empty. `UnescapeEntity` decodes references. | `XmlInit`, `ElemBegin`, `Attr`, `Text`, `EmptyElem`, `ElemEnd`; end with `XmlText`. |
+| [`std.toml`](../stdlib/toml.kd) | `Next` until `TomlKind.Eof`. `Items` opens an array or an inline table. `ReadFloat` also reads `inf` and `nan`. | `TablePath` and `KeyPath` write dotted names. End with `TomlText`. |
+| [`std.csv`](../stdlib/csv.kd) | `Next` returns a field with `row_end` and `eof`. A field with doubled quotes uses the buffer that you pass. | `NewWriter(out, csv.Comma, true)` ends lines with CRLF, `false` with LF. End with `Written`. |
+| [`std.cbor`](../stdlib/cbor.kd) | `Next` and `Finish` for one item, or `Validate`. Forms that are not deterministic are refused. | Write the keys of a map in the order of their encoded bytes. `Written` checks it. |
 
-### Derive native codecs for a struct
+| Format | Limits |
+|---|---|
+| JSON, CBOR | 64 levels |
+| XML | 64 levels, 32 attributes for each element, UTF-8 only, no DTD. Line ends and white space in attributes are not normalized. |
+| TOML | 32 levels, 32 parts in a dotted name, 128 parts of keys at the same time, 1,024 bytes for a float with `_` in it |
+| CSV | the delimiter is a tab or a printable ASCII character except `"` |
+
+### Turn a struct into JSON, XML or bytes
 
 ```kuda
 @derive(Json, Xml, Wire)
@@ -446,11 +360,9 @@ struct Sample {
 }
 ```
 
-Use one codec, a list, or repeated `@derive` attributes. The native compiler
-loads the codecs. Import a module explicitly when naming its error types.
-For `Sample` the generated methods and package functions are
+The compiler adds these functions:
 
-```kuda
+```text
 func (self: &Sample) ToJson(mut out: []mut u8) -> []u8 ! json.JsonWriteErr
 func SampleFromJson(data: []u8) -> Sample ! json.JsonErr
 func (self: &Sample) ToXml(tag: []u8, mut out: []mut u8) -> []u8 ! xml.XmlErr
@@ -459,64 +371,36 @@ func (self: &Sample) ToWire(mut out: []mut u8) -> []u8 ! wire.WireErr
 func SampleFromWire(data: []u8) -> Sample ! wire.WireErr
 ```
 
-Writers return a slice of `out` or fail with `Short` if it is too small.
-Handle each codec result, propagate it with `?`, or explicitly bind it
-with `let _ =`. Discarding a call reports `KD3203`, even inside parentheses
-or in an uncalled function. This includes writers on imported records.
-Readers consume exactly one value. Keep the input alive for borrowed
-`str` and `[]u8` fields, which require UTF-8 in all three formats.
-Escaped strings and joined XML text use 64 KiB of static scratch per
-record type and text codec. The next call to that decoder can overwrite
-them. The checker reports `KD3007` when parallel branches reach the same
-static buffer through direct calls or named helpers, including imported
-package functions. For concurrent calls, larger strings or retained values,
-use `SampleFromJsonInto(data, scratch)`
-or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
-`mut scratch: []mut u8`. Give each branch its own scratch. The checker
-reports `KD3002` when it can trace overlapping input and scratch to the
-same storage, or a returned view to a local buffer. Slicing, indexing a
-record array and converting text with `.as_str()` or `.bytes()` preserve
-the borrow. Copied numbers and booleans do not borrow the buffer. These
-checks also apply to package-qualified decoders.
+For `id` 7 and `reading` -3 they write:
 
-- JSON rejects unknown, duplicate and missing required keys. `@json("name")`
-  renames a key. `@json(omitempty)` omits false, zero, empty text and absent
-  optionals. Optional fields also accept `null` or a missing key.
-- XML reads named children in field order and `@xml(attr)` scalars in any
-  order. `@xml("name")` renames either. Arrays contain `item` children.
-  An optional element contains one `item` when present and is self-closing
-  when absent. Absent optional attributes are omitted. Unknown names fail.
-  Scalar elements join ordinary text and CDATA, ignore comments and reject
-  nested elements. Only ordinary text expands character references.
-- `@json(skip)` and `@xml(skip)` exclude a field from that codec. Skipped
-  and omitted fields need a valid zero value (`KD2018`). A skipped optional
-  starts as `none`, even if its payload is a reference or an enum with data.
-  Nested records need the same derive. Plain enums require distinct tags
-  that fit the declared representation.
-- Wire packs fields in order without padding. Numbers default to little
-  endian and honor `le` and `be` suffixes. Enums use their declared width
-  (default `u32`). Booleans and optional presence flags use one byte, 0 or 1.
-  A present optional includes its value. Fixed arrays have no length prefix.
-  Text has a canonical unsigned LEB128 byte count. A struct with
-  `@wire(size = N, align = A)` requires a fixed packed size of exactly
-  `N` bytes and a power-of-two alignment that divides `N`.
+```text
+{"sensor":7,"reading":-3}
+<sample id="7"><reading><item>-3</item></reading></sample>
+00 00 00 07  01  fd ff
+```
 
-### Read a decimal length and select the highest scores
+Import `std.json`, `std.xml` or `std.wire` only to name an error type.
 
-`text.ScanU64(bytes, limit)` reads an unsigned ASCII decimal prefix. The
-limit is inclusive. A successful scan leaves the delimiter at `consumed`.
-Check that delimiter before accepting a frame. When a frame is split after
-a digit, wait for more data. If there are no digits or the value exceeds
-the limit, `ok` is false, `val` is zero and `consumed` gives the first
-rejected offset. Use `ParseUint` or `ParseInt` when the whole field must be
-a number. They fail with `text.NumberErr`, which says whether the field was
-empty, at which offset it stopped being a number, or that it was out of range.
+- **Errors.** A writer fails with `Short` when `out` is too small. A result that you ignore is refused (`KD3203`).
+- **Views.** A `str` or `[]u8` field points into the input, so keep the input. A text with escapes is decoded into a static buffer of 64 KiB for each struct type; the next call of the same reader overwrites it.
+- **Your own buffer.** `SampleFromJsonInto(data, scratch)` and `SampleFromXmlInto(data, tag, scratch)` decode into `scratch`. Use them in parallel branches (`KD3007`), for longer texts, and for values that you keep.
+- **Nested structs** need the same `@derive` (`KD2605`).
 
-`sort.PartialSortBy(&order, items, count)` puts the first `count` items
-in comparator order, leaving the suffix unordered. It uses an in-place
-heap and constant extra space. Zero is a no-op. A count larger than the
-slice returns false without changing it. If equal keys need a predictable
-order, include a tie-breaker in the comparator.
+| Format | Rules |
+|---|---|
+| JSON | Unknown, repeated and missing keys are refused. An optional can be `null` or missing. `@json("name")` renames a key, `@json(omitempty)` leaves out an empty value, `@json(skip)` leaves out the field. An enum is its number. |
+| XML | Fields are elements in the order of the struct. `@xml(attr)` makes an attribute, `@xml("name")` renames, `@xml(skip)` leaves out. An array and an optional hold `item` elements. |
+| Wire | Fields follow each other without padding, little-endian unless the type says `be`. A `bool` and the mark of an optional take one byte. An enum takes its declared width. A text starts with its length as an unsigned LEB128 number. `@wire(size = N, align = A)` checks the size. |
+
+### Read a length, or pick the highest scores
+
+`text.ScanU64(bytes, limit)` reads the digits at the start of `bytes`. `limit` is the largest value that it accepts.
+
+- On success, `consumed` is the position after the digits. Check the byte there before you accept a frame.
+- Without digits, or above the limit, `ok` is false and `consumed` is the position of the first byte that was refused.
+- `ParseUint` and `ParseInt` read a whole field instead.
+
+`sort.PartialSortBy(&order, items, count)` puts the first `count` items in order and leaves the others in any order. It returns false for a count above the length. Items that compare equal can come in any order.
 
 ```kuda
 pkg example
@@ -528,20 +412,24 @@ import (
 
 func main() -> i32 {
     let field = text.ScanU64(b"0003\r\n", 6)
-    if !field.ok || field.consumed != 4 { return 1 }
+    if !field.ok || field.consumed != 4 {
+        return 1
+    }
     let order = sort.OrderU32.{ descending: true }
     var scores: [6]u32 = [11, 6, 7, 42, 37, 8]
-    if !sort.PartialSortBy(&order, scores[0..6], field.val as usize) { return 2 }
-    if scores[0] != 42 || scores[1] != 37 || scores[2] != 11 { return 3 }
+    if !sort.PartialSortBy(&order, scores[0..6], field.val as usize) {
+        return 2
+    }
+    if scores[0] != 42 || scores[1] != 37 || scores[2] != 11 {
+        return 3
+    }
     return 0
 }
 ```
 
 ### Split a line into a name and a value
 
-`text.Cut(bytes, delim)` returns the bytes before the first delimiter and the
-bytes after it as a tuple, or `none` if there is no delimiter. Both parts are
-slices of the input, so nothing is copied.
+`text.Cut(bytes, delim)` returns the bytes before the first delimiter and the bytes after it as a tuple, or `none` if there is no delimiter. Both parts are slices of the input, so nothing is copied.
 
 ```kuda
 pkg example
@@ -555,16 +443,11 @@ func main() -> i32 uses /io/stdout:wo {
 }
 ```
 
-This prints `path is /a=b`. `examples/settings_script.kd` reads a whole file of
-such lines. `text.SplitNext` is for a list of words: it skips delimiters that
-follow each other and returns offsets.
+This prints `path is /a=b`. `examples/settings_script.kd` reads a whole file of such lines. `text.SplitNext` is for a list of words: it skips delimiters that follow each other and returns offsets.
 
 ### Check a frame as it arrives
 
-Use `std.crypto.Crc32cBytes` for CRC-32C (Castagnoli). For a stream, start at
-zero and pass the previous result to `Crc32cUpdate` for each chunk.
-Empty chunks keep the checksum unchanged. Use `std.wire.Crc32Ieee` for formats
-that specify the IEEE polynomial.
+`crypto.Crc32cBytes` computes CRC-32C (Castagnoli). For data in pieces, pass the previous result to `Crc32cUpdate`. `wire.Crc32Ieee` uses the other common polynomial.
 
 ```kuda
 pkg example
@@ -573,369 +456,325 @@ import std.crypto
 
 func main() -> i32 {
     let crc = crypto.Crc32cBytes(b"1234")
-    if crypto.Crc32cUpdate(crc, b"56789") != 0xe3069283u32 { return 1 }
+    if crypto.Crc32cUpdate(crc, b"56789") != 0xe3069283u32 {
+        return 1
+    }
     return 0
 }
 ```
 
-### Wrap a phase or take the shortest turn
+### Encode text and speak web protocols
 
-Import `std.sci` to work with periodic coordinates. For a period of one turn,
-`sci.ModF64(1.75, 1.0)` gives the phase `0.75`. To turn from `0.125` to
-`0.875`, use `sci.RemainderF64(0.875 - 0.125, 1.0)`. The result is
-`-0.25`, a quarter turn backwards.
+**`std.text`.**
 
-| Functions | Integer quotient used for the remainder |
-| --- | --- |
-| `ModF32`, `ModF64` | Truncated toward zero. A negative dividend gives a negative or zero result. |
-| `RemainderF32`, `RemainderF64` | Nearest integer, with ties going to the even integer. |
+- `EncodeBase64`, `FormatU64` and similar calls write to the start of your buffer and return the part that they wrote, or `none`.
+- `FromBase64`, `FromBase64Url`, `FromUrl` and `FromForm` fail with `CodecErr.Truncated`, `CodecErr.BadByte(offset)` or `CodecErr.Short`. Discard the output after an error.
+- `FromBase64` needs the padding `=`, and `FromBase64Url` works without it. `FromForm` reads `+` as a space, and `FromUrl` does not.
+- `Put` and `Byte` return the next position, or `text.Bad()`. A chain of them needs one test at its end.
 
-Both operations preserve the dividend's sign on zero. A finite dividend
-passes through unchanged for an infinite divisor. A zero divisor, an
-infinite dividend or either argument being NaN gives NaN.
+**`std.crypto`.**
 
-### Historical Go host helper notes (retired in `v0.12.0`)
+- SHA-1 is there for the WebSocket handshake only. Use `HmacSha256` to authenticate data.
+- `ConstTimeEq` looks at every byte of two inputs of the same length. The lengths are not secret. `ConstantTimeEq` is another name for it.
+- `HmacSha256Hex` writes the HMAC as 64 hexadecimal digits.
 
-The pre-`v0.12.0` Go helper packages documented below (`std/sci/detmath`, `std/sci/rigid`, `std/gfx3d`, and `std/netplay/replay`) were removed from this repository in the `v0.12.0` Spartan Go cut (`#140`). For current pure-Kuda modules, use `std.sci`, `std.math3d`, `x.scene3d`, and `x.netplay`.
+**`x.web`.** Writers return the end of what they wrote, or `text.Bad()`.
 
-### Replaying simulations on Go hosts (retired `std/sci/detmath`)
+| Calls | Rules |
+|---|---|
+| `Parse`, `ParseEOF`, `Unchunk` | `Parse` reads HTTP/1.1. `state` is 0 when it needs more bytes, 1 when it used `used` bytes, and -1 on an error. Pass `true` for the answer to a `HEAD` request. Call `ParseEOF` when the connection closes. `Unchunk` takes the bytes from `body` on. |
+| `Status`, `Security`, `Cookie`, `Body`, `Chunk` | They write the parts of a response into your buffer. |
+| `WsEncode`, `WsDecode` | They work on whole frames. A client passes a new mask of four bytes from `os.random` for each frame. A server passes an empty mask and refuses frames without one. |
+| `SseEncode`, `SseNext` | `SseNext` reads events from a buffer that grows. Keep the buffer and the output between calls. |
+| `GsxmBegin`, `GsxmAppend`, `GsxmOpen`, `GsxmNext` | They write and read a batch of page patches. `GsxmNext` returns 0 at the end and -1 on an error. |
+| `SignSession`, `SignCsrf` | They need a key of at least 32 bytes, an ID of 16 bytes and the end of the validity in Unix seconds. The token has 76 bytes. It is signed, not encrypted. |
+| `OpenSession`, `VerifyCsrf` | They check the signature and the time. `VerifyCsrf` also checks the ID. |
 
-The retired `github.com/odvcencio/kuda/std/sci/detmath` package computed reproducible binary64 results of `Atan2`, `Acos`, `Sin`, `Cos` and `Exp` across amd64, arm64 and Go's `js/wasm` target.
+### Limit the time for a whole HTTP request
 
-```go
-import "github.com/odvcencio/kuda/std/sci/detmath"
+`http.Receive` takes a timeout for each read. A client that sends one byte at a time can therefore hold a connection for long. Set one deadline for the request instead:
 
-func directionalWeight(y, x float64) float64 {
-    angle := detmath.Atan2(y, x)
-    return 1 / (1 + detmath.Exp(-detmath.Cos(angle)))
+```kuda
+import std.http
+
+func Serve(fd: i32) -> void ! (http.RequestErr | http.ReceiveErr | Errno) uses /net:rw, /clock:ro {
+    var buf: [16384]u8
+    let deadline = http.After(2500)
+    let request = http.ReceiveUntil(fd, buf[..], deadline)?
+    deadline.Write(fd, b"HTTP/1.1 204 No Content\r\n\r\n")?
 }
 ```
 
-Angles are in radians. The functions rounded intermediate products before
-addition to keep results stable on CPUs with fused multiply-add. Apply
-the same rule to surrounding calculations, for example
-`float64(a*b) + c`. The package used only the standard library. Kuda source
-keeps the existing `std.math` functions and their own numerical guarantees.
+- The headers and the body share the 2.5 seconds. After that the call fails with `ReceiveErr.Timeout`.
+- A request can have up to 16 KiB, as with `Receive`. `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` takes a longer body, up to the size of your buffer, but has a time limit for each read only. Its request line and headers still have at most 16 KiB.
+- `RemainingMillis()` is 0 when the time is up. It rounds a part of a millisecond up.
+- Close the socket when `Write` fails, because the other side may have a part of the answer.
 
-### Apply an impulse away from the center of mass (retired `std/sci/rigid`)
+### Send a file over HTTP
 
-The retired `rigid.PointImpulse` computed the
-velocity changes from one impact. Here a 2 N·s push along +X, one meter
-above the center of a 2 kg body, adds 1 m/s along +X and −0.5 rad/s about Z.
+`http.BeginFile` answers a request with a file, and `http.PumpFile` sends one part of it. The program can do other work between two parts:
 
-```go
-import "github.com/odvcencio/kuda/std/sci/rigid"
+```kuda
+import std.http
 
-func impact() (dv, dw [3]float64, ok bool) {
-    offset := [3]float64{0, 1, 0}
-    impulse := [3]float64{2, 0, 0}
-    invInertia := [3][3]float64{{.5, 0, 0}, {0, .5, 0}, {0, 0, .25}}
-    return rigid.PointImpulse(offset, impulse, .5, invInertia)
-}
-```
-
-Use world coordinates for the offset (contact point minus center of mass),
-impulse and three **columns** of inverse inertia. Add both deltas to the
-current velocities once. Zero inverse mass fixes translation, and a zero
-tensor fixes rotation. The function applies no minimum offset. It returns
-zero deltas and `false` for negative inverse mass, nonfinite data or overflow.
-
-### Rotate a model and sample its joints in Go (retired `std/gfx3d`)
-
-The retired `gfx3d.Quat64` provided replay quaternion calculations.
-The components are X, Y, Z, W, with W the scalar. Keep the local keys and
-the rotation about a joint axis in binary64 until the transform is ready.
-
-```go
-import "github.com/odvcencio/kuda/std/gfx3d"
-
-func joint(a, b gfx3d.Quat64, t, radians float64) gfx3d.Transform {
-    local := gfx3d.Quat64FromAxisAngle([3]float64{0, 1, 0}, radians)
-    tr := gfx3d.IdentityTransform()
-    tr.Rotation = a.Slerp(b, t).Mul(local).Normalize().Float32()
-    return tr
-}
-```
-
-`Mul` applies the right operand first. `Slerp` normalizes the two keys,
-chooses the shortest arc and normalizes the result. It uses linear
-interpolation when the absolute dot product exceeds 0.9995. The replay
-operations round products before addition and use `detmath` for trigonometry.
-Use finite inputs whose squared lengths fit in binary64. Normalization and
-axis-angle construction return the identity for lengths up to 1e-9.
-
-To blend two sampled poses, use `a.Nlerp(b, weight)`. This normalizes
-both keys, chooses the closer sign of the second key and normalizes the
-linear blend. Angular speed can vary. Animation keys with length below
-1e-12 become the identity. For an additive layer, compute the local
-change with `delta := rest.Normalize().Conjugate().Mul(key.Normalize())`.
-Apply the weighted change with
-`pose.Mul(gfx3d.Quat64{W: 1}.Nlerp(delta, weight)).Normalize()`.
-
-For glTF LINEAR rotation tracks, use `tr.SetRotationSlerp(a, b, t)` with
-unit `gfx3d.Quat` keys. It computes weights in float64 and blends components
-in float32. A twist joint can follow its sibling with
-`twist.SetHalfRotation(tr.Rotation)`. The half rotation accepts any finite
-scale and treats a zero quaternion as the identity. Both setters leave translation and
-scale alone. Call `ToMat4` for the normalized rotation matrix. The setters
-defer normalization to that call, so the intermediate components need
-not have unit length. These rendering operations use native floating-point
-rounding and can differ across hosts. All these operations reuse value
-types and allocate no heap storage.
-
-### Reach a point with two bones
-
-Use `gfx3d.SolveTwoBone` for an arm or leg with fixed bone lengths.
-Supply the current joint positions and the goal in world space. This
-example brings the wrist halfway toward a handle while easing the elbow
-toward a pole.
-
-```go
-goal := gfx3d.TwoBoneTarget{
-    Target: handle, Weight: .5,
-    Pole: &[3]float64{0, 1, -1}, FadePole: true,
-}
-first, second, ok := gfx3d.SolveTwoBone(shoulder, elbow, wrist, goal)
-if ok {
-    armWorld = first.Mul(armWorld).Normalize()
-    forearmWorld = second.Mul(first).Mul(forearmWorld).Normalize()
-}
-```
-
-The solver blends the target before finding the joint angles. A nil pole
-keeps the current bend direction. It clamps unreachable goals to 1e-4
-world units inside the folded or straight limit. Zero weight, coincident
-adjacent joints or a blended target at the shoulder leave the pose
-unchanged and return `false`. Use `gfx3d.Quat64FromTo(from, to, weight)` for
-a single joint. Its weight selects a fraction of the angle between the
-two directions.
-
-Use `gfx3d.SolveTwoBoneOutsideCapsule` to keep the end joint clear of a
-moving obstacle. Build the capsule from the current world positions on the
-other body. Include room for the hand in the radius.
-
-```go
-wall := gfx3d.Capsule{Start: chest, End: neck, Radius: .22}
-first, second, ok := gfx3d.SolveTwoBoneOutsideCapsule(shoulder, elbow, wrist, goal, wall)
-```
-
-Apply both rotations in the same order as above. Clearance acts on the
-blended, reach-limited wrist position. It can slide along the reach sphere
-or change the bend to clear the obstacle. The elbow and links have no
-collision constraints. At the centerline the pole or animated bend chooses
-the side of the correction. Coincident capsule endpoints define a sphere.
-
-Zero radius gives the ordinary solve. At zero weight only a penetrating
-wrist moves, so a released hand can clear a moving surface without pulling
-toward the old target. A clear wrist at zero weight, negative weight or
-radius, nonfinite inputs, or an obstacle enclosing every reachable point
-returns two identities and `false`.
-
-To clear the whole elbow-to-wrist segment, use the **solved** world
-positions after the reach. Include the forearm thickness in the capsule
-radius. This example allows a positive turn of up to 0.7 radians around
-the shoulder-to-wrist axis.
-
-```go
-turn, angle, clear := gfx3d.SwivelOutsideCapsule(shoulder, elbow, wrist, wall, 0, .7)
-if clear && angle != 0 {
-    armWorld = turn.Mul(armWorld).Normalize()
-    forearmWorld = turn.Mul(forearmWorld).Normalize()
-}
-```
-
-These are world rotations. In a local joint hierarchy, apply the swivel
-once at the shoulder. The elbow inherits it. The wrist position and both
-bone lengths stay fixed. The upper arm has no collision constraint.
-
-Use ordered, inclusive bounds in [−π, π]. The search starts nearest zero
-and prefers the positive angle on ties. To keep a moving elbow on one side,
-restrict the interval using its previous swivel. Each step skips an arc
-where a point on the link stays inside the capsule, then checks the whole
-link again. Contact within one ten-billionth of the radius counts as clear.
-Invalid inputs, coincident joints, or failure to verify clearance in 48
-steps per direction return the identity, zero and `false`. A failure can
-mean the search reached its limit near tangency. A wrist inside the capsule
-must move before a swivel can help.
-
-Use `gfx3d.ClosestSegmentPoints` to measure clearance between two capsule
-axes in the same world space. Subtract the sum of their radii to get the
-surface gap. A negative gap means the capsules overlap.
-
-```go
-p, q, ok := gfx3d.ClosestSegmentPoints(elbow, wrist, chest, neck)
-if ok {
-    dx, dy, dz := p[0]-q[0], p[1]-q[1], p[2]-q[2]
-    distance := math.Sqrt(dx*dx + dy*dy + dz*dz)
-    gap := distance - (armRadius + torsoRadius)
-    fmt.Println(gap)
-}
-```
-
-The vector from `q` to `p` points away from the second axis. At zero
-distance there is no unique normal. Equal endpoints describe a point.
-Parallel overlaps select the first nearest pair in X, Y, Z order, even
-when the endpoints are reversed. Nonfinite coordinates or an unrepresentable
-relative scale return two zero points and `false`.
-
-Use `gfx3d.Quat64FromToLimited(from, to, maxAngle, weight)` to bound a
-joint's turn from its animated direction. Both directions must use the same
-coordinate space. The cap is in radians and applies before the weight.
-For example, a quarter turn capped at 0.8 radians with weight 0.5 produces
-a 0.4-radian turn. Apply a world-space turn with
-`jointWorld = turn.Mul(jointWorld).Normalize()`.
-
-A cap of π or more leaves the arc unrestricted. Opposite directions use
-the same stable axis as `Quat64FromTo`. Weights above one clamp to one.
-A nonpositive cap or weight, a direction shorter than 1e-6, or any
-non-finite input gives the identity rotation.
-
-### Turn a palm toward a surface
-
-After the reach, use `gfx3d.AimEnd` with the new world rotations of the
-hand and forearm. Supply the palm direction in hand space, the direction
-from elbow to wrist in forearm space and the target normal in world space.
-
-```go
-limits := gfx3d.EndAimLimits{MaxSwing: .9, MaxTwist: .3, ForearmTwist: .7}
-handLocal, spin := gfx3d.AimEnd(handWorld, forearmWorld, handRestLocal,
-    palm, elbowToWrist, normal, weight, limits)
-forearmLocal = forearmLocal.Mul(gfx3d.Quat64FromAxisAngle(elbowToWrist, spin))
-```
-
-Use unit quaternions. Apply both local rotations together to keep the wrist
-in place. The limits are radians from the local rest pose. Twist beyond the
-wrist limit passes to the forearm up to its own allowance. Weight zero keeps
-the animation, even outside the limits. Weight one applies the full correction.
-An invalid target or a direction shorter than 1e-6 leaves the animation alone.
-
-### Animate a spring tip
-
-Keep a `gfx3d.SpringTip` per swinging joint. After posing the parent, pass
-the joint position, animated rest direction and nearby spheres in world
-space. Use the returned position to turn the joint from its animated pose.
-
-```go
-p := gfx3d.SpringParams{
-    Length: .35, Stiffness: 5, Drag: .36, Radius: .03,
-    Force: [3]float64{0, -6.4, 0},
-}
-var spring gfx3d.SpringTip
-// Each simulation tick, after refreshing root, rest and jointWorld
-spheres := []gfx3d.SpringSphere{{Center: center, Radius: .12}}
-tip, ok := spring.Step(root, rest, p, spheres, 1.0/30)
-if ok {
-    dir := [3]float64{tip[0]-root[0], tip[1]-root[1], tip[2]-root[2]}
-    jointWorld = gfx3d.Quat64FromTo(rest, dir, 1).Mul(jointWorld).Normalize()
-}
-```
-
-Use a fixed step in seconds. Drag removes a fraction of the prior tip
-displacement per 1/60 second. Each step adds the animated unit direction
-times `Stiffness * Length * dt` and the world vector `Force * dt`, then
-restores the segment length. Copy the state to checkpoint a replay.
-Call `Reset` before teleporting or starting a new sequence.
-
-The first step and changes of length start with zero velocity. Positive
-stiffness biases that starting position by `Force / (1 + 60 * Stiffness)`
-before projection. A zero time step at a moved root also initializes there.
-At an unchanged root it previews contacts without changing the history.
-
-Pass nil for free motion or a short list of nearby spheres. Contacts
-constrain the tip only. The solver checks individual contact circles and
-their intersections, keeping the first equal-distance solution in list
-order. If the spheres leave no room, `Step` returns the unconstrained tip
-and `false`. Invalid inputs return the zero vector and `false`. Neither
-failure changes the state. Use finite inputs, length and rest magnitude
-at least 1e-6, drag in [0, 1] and nonnegative stiffness, time and radii.
-
-### Updating existing projects
-
-1. Change imports for the seven application modules to `x.<name>`. Calls using the short name stay the same.
-2. Import `std.collections` for both fixed-capacity and arena-backed collections. Use the generic `Ring<T, N>`, `Ring<T>`, `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `ArrayVec<T, N>`, `SmallVec<T, N>`, and `Slab<T>` APIs with receiver methods returning `?T` / `?V`. For `Slab64` use `Slab64Init`, `Slab64Get`, and `Slab64Has`. (Legacy non-generic `Ring64`, `HashMap64`, and `MapU64` have been retired.)
-3. Use `std.math` for the `F32` and `F64` forms of `Clamp`, `Fract`, `Lerp`, `Remap`, `Saturate`, and `Sign`. Keep using `std.sci` for geometry, signal processing, and statistics.
-4. Run `kuda lock` to refresh an existing lockfile. Kuda records embedded modules with paths such as `std://math` and `x://slides` and includes both libraries' imported sources in `stdlib_digest`.
-
-### Save and replay a fixed-step simulation in Go (retired `std/netplay/replay`)
-
-The retired `github.com/odvcencio/kuda/std/netplay/replay` package was removed in `v0.12.0` (`#140`). It implemented
-`Tick(map[string]replay.Input)`, `Snapshot() []byte` and `Restore([]byte)`.
-Take the recording from the live game and play it on a separate instance.
-
-```go
-func record(live replay.Simulation, ticks []map[string]replay.Input) ([]byte, error) {
-    r := replay.NewRecorder(live, replay.Config{Interval: 24, TickRate: 30})
-    r.Mark("Start")
-    for _, inputs := range ticks {
-        r.Record(inputs)
-        if err := r.Err(); err != nil {
-            return nil, err
+func Send(socket: i32, file: i32, request: &http.Request) -> !void uses /net:rw, /fs:ro, /clock:ro {
+    var t: http.FileTransfer
+    var scratch: [16384]u8
+    let size = fs.fsize(file)? as usize
+    if !http.BeginFile(&mut t, request, size, b"audio/mpeg", b"") {
+        fail 5
+    }
+    while !http.FileDone(&t) {
+        let sent = http.PumpFile(&mut t, socket, file, scratch[..])
+        if sent < 0 {
+            fail 5
         }
-        live.Tick(inputs)
+        if sent == 0 {
+            clock.sleep_ms(1)
+        }
     }
-    r.Mark("Finish")
-    if err := r.Err(); err != nil {
-        return nil, err
-    }
-    return r.Recording().Marshal(), nil
 }
 ```
 
-Call `Record` just before each tick. It copies input bytes and sorts keys
-such as `"team0"` and `"team1"` before encoding. Read inputs by key or
-sort keys inside the simulation too. Include all state needed to continue
-the simulation in each snapshot.
+- `BeginFile` returns false for another method than `GET` or `HEAD`, and for a header that it cannot write. `HEAD` gets the headers only.
+- `PumpFile` returns the number of bytes that it sent. 0 means that the socket has no room at the moment. Below 0 the transfer has failed.
+- Several transfers can share the `scratch` buffer.
+- A request for one range of bytes gets status 206, or 416 when the range is outside the file. The whole file goes out for several ranges, for a range that cannot be read, and for a request with `If-Range`.
+- You close the socket and the file.
 
-Read saved bytes with `rec, err := replay.Unmarshal(data)`, then create
-`p, err := replay.NewPlayer(review, rec)`. Check each error. The player
-starts at `rec.Start()`. Both that tick and `rec.End()` are visible.
-`p.Seek(tick)` uses the nearest preceding snapshot for a rewind or a jump
-across snapshot intervals. To check a simulation change against the entire
-input sequence, use `p.StepForward(n)` from the start. It runs inputs without
-loading later snapshots. Check the returned step count and `p.Err()`.
-Restore bytes and tick inputs are borrowed until the respective call returns.
+If the program has nothing else to do, `http.SendFileStream(fd, 200, b"audio/mpeg", b"", path)` sends the whole file with one call, in parts of 8 KiB. It does not answer a request for a range.
 
-For a fixed-step cursor, load a `replay.Tape` with the frame count and
-`[]replay.TapeMark` in frame order. Subtract `rec.Start()` from absolute
-marker ticks to get frame indices. Call `Open` and then `Tick` once per
-fixed step. `Speed` defaults to half speed. `Jump(1)` and `Jump(-1)` pause
-at the next and previous marked frame. Seek the player to
-`rec.Start() + uint64(tape.Index())` only while the tape is active.
+`Response.EmbeddedHTML` sends an HTML page that a page of the same origin may show in a frame. Use `Send` for all other pages.
 
-The recorder discards old snapshots and their inputs when closed segments
-exceed `Config.MaxBytes` (default 64 MiB). It keeps the latest closed segment
-and the open one where hard limits allow. A v1 clip can hold up to 64 MiB
-uncompressed, 1,048,576 input ticks, 65,536 segments, 65,536 markers and
-256 participants per tick. Labels can hold 65,535 bytes. A recording failure
-sets `r.Err()` and makes `r.Recording()` return nil.
+### Compose a shared scene for rendering and physics
 
-The portable GoSX v1 format uses a little-endian header, snapshots, input
-streams, markers and an FNV-1a checksum. The checksum detects corruption.
-Bound decompression before calling `Unmarshal` and validate application
-payloads separately. Implement `RestoreSnapshot([]byte) error` to reject
-invalid snapshots without altering simulation state.
+`std.scene` describes an object once and places it by reference. This program changes the finish of one placement and leaves its size and density alone:
 
----
+```kuda
+pkg pair
 
-## 3. Scaffolding, Health Diagnostics & API Docs (`cmd/kuda`)
+import std.scene
 
-`kuda build`, `kuda run`, `kuda check`, and `kuda test` accept either a single `.kd` file **or** a directory containing `kuda.toml` (or the path to `kuda.toml` itself):
+func main() {
+    let hub = scene.Values.{ asset: "hub", diameterUm: 80000, densityKgM3: 7850.0 }
+    let parts = [scene.Edit.{ path: "/Parts/Hub", values: hub, fields: scene.Asset | scene.Diameter | scene.Density }]
+    let layout = [
+        scene.Edit.{ path: "/Left", fields: scene.Reference, reference: "/Parts/Hub" },
+        scene.Edit.{ path: "/Right", fields: scene.Reference | scene.Position, reference: "/Parts/Hub", values: scene.Values.{ positionUm: [100000i32, 0, 0] } },
+    ]
+    let paint = [scene.Edit.{ path: "/Right", fields: scene.Roughness, values: scene.Values.{ roughness: 0.32f32 } }]
+    let layers = [
+        scene.Layer.{ name: "library", edits: parts[..] },
+        scene.Layer.{ name: "placement", edits: layout[..] },
+        scene.Layer.{ name: "finish", edits: paint[..] },
+    ]
+    assert(scene.Validate(layers[..]).status == scene.Ok)
+    let left = scene.Resolve(layers[..], "/Left")
+    let before = scene.Resolve(layers[..2], "/Right")
+    let right = scene.Resolve(layers[..], "/Right")
+    assert(scene.SameGeometry(&left, &right))
+    assert(scene.Changes(&before, &right) == scene.RenderChange)
+    assert(scene.Source(&right, scene.Density).path == "/Parts/Hub")
+    assert(scene.Source(&right, scene.Roughness).layer == "finish")
+}
+```
+
+1. Give each layer its own name, and order the layers from weak to strong. A path starts with `/`. A layer edits a path once.
+2. Set a bit in `fields` for each value that you want to write. A value with its bit set wins over a weaker layer, also when it is zero or false. Leave the bit out to inherit. `scene.Reference` with an empty target removes a reference.
+3. Call `Validate` when the layers change, and check `status` before you use `values`. After an error, `problem.layer` and `problem.path` name the place, and `reference` a target that is missing or part of a circle.
+4. Keep the result of `Resolve`, because each call reads all layers.
+5. `Source` takes one bit and names the layer and the path that set the value. It is empty for a value that nobody set.
+
+The layers hold views, so keep the arrays and texts while you use the results.
+
+| Fields that changed | What `Changes` reports |
+|---|---|
+| `Asset`, `Diameter`, `Bore`, `Height`, `Grooves`, `Tolerance` | geometry, rendering and physics |
+| `Position` | transform, rendering and physics |
+| `Color`, `Metallic`, `Roughness`, `Visible` | rendering |
+| `Density`, `Collision`, `Dynamic` | physics |
+
+The layers follow ideas of OpenUSD. The module does not read USD files and does not simulate physics.
+
+### Layer a pose over a shared mesh
+
+An edit can carry weights. A name is made of identifiers with `:` between them. A weight is any finite `f32`; your program decides what it does to the mesh.
+
+```kuda
+pkg expression
+
+import std.scene
+
+func main() {
+    let pose = [
+        scene.Weight.{ name: "face:smile", value: 0.8f32 },
+        scene.Weight.{ name: "face:blink", value: 0.7f32 },
+    ]
+    let open = [scene.Weight.{ name: "face:blink", value: 0.0f32 }]
+    let cast = [
+        scene.Edit.{ path: "/Actor", weights: pose[..] },
+        scene.Edit.{ path: "/Shot/Actor", fields: scene.Reference, reference: "/Actor" },
+    ]
+    let take = [scene.Edit.{ path: "/Shot/Actor", weights: open[..] }]
+    let layers = [
+        scene.Layer.{ name: "cast", edits: cast[..] },
+        scene.Layer.{ name: "take", edits: take[..] },
+    ]
+    let names = ["face:smile", "face:blink"]
+    var channels: [2]scene.WeightResult
+    let actor = scene.ResolveWeights(layers[..], "/Shot/Actor", names[..], channels[..])
+    assert(actor.status == scene.Ok && channels[0].origin.layer == "cast")
+    assert(channels[1].authored && channels[1].value == 0.0f32)
+}
+```
+
+- `ResolveWeight` reads one weight. `ResolveWeights` also resolves the other fields. Use its output only when `status` is `scene.Ok`.
+- A weight that nobody set has `authored == false`.
+- A wrong name, a value that is not finite and a repeated name in one edit are errors. `problemWeight` names the weight.
+- `WeightChanges` compares one weight, as `Changes` does for the other fields. `SameGeometry` ignores weights, so placements can share a mesh.
+
+### Compile a shader with `std.selena`
+
+Save this source as `glaze.sel`:
+
+```selena
+material Glaze {
+    param absorption: vec3 = vec3(0.125, 0.5, 1.0)
+    surface(geo) -> color {
+        return volumeTransmittance(absorption, 0.5)
+    }
+}
+```
 
 ```sh
-# Scaffold a new multi-file project (cli | cell | web | sci | scene3d):
-kuda new my_app --template=cell
-kuda init --template=cli
-
-# Build, run, check, and test multi-file projects transparently:
-kuda check examples/workspace_demo
-kuda run examples/workspace_demo
-
-# Probe live host toolchain health (go, ftlc, cells, Vulkan, glslangValidator, spirv-val, naga, node, hypha, stdlib, x)
-kuda doctor --json
-
-# Generate structured API docs (doc comments, exported func signatures, uses rows, @wire layouts, @derive, cap, verify):
-kuda doc examples/workspace_demo --format=md
-kuda doc examples/workspace_demo --format=json
+kuda check glaze.sel
+kuda build -o glaze glaze.sel
+kuda selena --wgsl glaze.sel
 ```
 
-See [`SPEC.md`](SPEC.md) for parametric generics monomorphization (`frontend/generics.go`), transparent `@derive(Eq, Wire, Debug, Json)` synthesis (`frontend/derive.go`), and Alef structured concurrency.
+`kuda build` creates the folder `glaze` with `render.wgsl`, `render.metal`, the default values in `defaults.bin`, and `plan.json` with the bindings and the layout. A compute stage adds `compute.wgsl` and `compute.metal`. `kuda selena` prints one stage; `--metal`, `--compute` and `--material Glaze` select it. The compiler writes source text. Your graphics API still has to compile it.
+
+A program can also compile a shader in memory, without a capability: see [`examples/selena/compile/main.kd`](../examples/selena/compile/main.kd). `CompileShader` fills a `ShaderOutput`. After an error, all lengths are 0, and `line` and `message[0..messageBytes]` describe the problem.
+
+| Buffer | Its length |
+|---|---|
+| `renderWGSL` | `renderBytes` |
+| `renderMetal` | `metalBytes` |
+| `computeWGSL` | `computeBytes` |
+| `computeMetal` | `kernelBytes` |
+| `plan` | `planBytes` |
+| `defaults` | `defaultBytes` |
+
+### Link shader passes with `std.selena`
+
+A Selena graph connects compute, render and post-processing passes. This example has a compute shader that writes a draw command, a mesh and a post shader:
+
+```sh
+kuda check examples/selena/graph/scene.sel
+kuda selena --plan examples/selena/graph/scene.sel
+```
+
+`--plan` prints a JSON schedule with the memory that the graph needs and the binding numbers. [Compile a Selena pass graph](SELENA_GRAPHS.md) explains the example.
+
+A program can do the same in memory, without a capability:
+
+1. Call `selena.GraphSources(source, shaders[..], &mut out)` with an array of `selena.GraphShader` and a `selena.GraphOutput`. It writes the name of each shader that the graph uses into `alias` and returns their number.
+2. Fill in the `source` of each one.
+3. Call `selena.CompileGraph(source, shaders[..count], &mut out)`, and read the plan from `out.plan[..out.planBytes]`. [`examples/selena/graph/main.kd`](../examples/selena/graph/main.kd) is a complete program.
+
+### Build and measure a solid with `std.selena`
+
+This program turns a section around the Z axis and computes the mass of a steel ring:
+
+```kuda
+pkg ring
+
+import std.selena
+
+func main() -> i32 uses /io/stdout:wo {
+    // Bore radius 5 mm, outer radius 10 mm, height 20 mm.
+    let profile = [
+        selena.TurnPoint.{ radiusUm: 5000, zUm: 0 },
+        selena.TurnPoint.{ radiusUm: 10000, zUm: 0 },
+        selena.TurnPoint.{ radiusUm: 10000, zUm: 20000 },
+        selena.TurnPoint.{ radiusUm: 5000, zUm: 20000 },
+    ]
+    var xyz: [900]f64
+    var indices: [1800]u32
+    var normals: [1800]f64
+    let mesh = selena.TurnMesh(profile, 10, xyz[..], indices[..], normals[..])
+    if mesh.status != 0 {
+        return 1
+    }
+    let solid = selena.SolidProperties(xyz[..mesh.vertices * 3], indices[..mesh.triangles * 3])
+    println("{solid.volumeMm3} mm3, {solid.volumeMm3 * 7850.0 / 1000000000.0} kg")
+    return 0
+}
+```
+
+- Sizes go in as whole micrometers. Positions come out in millimeters.
+- `TurnPlan` and `LoftPlan` tell the number of vertices and triangles before you build. The mesh needs 3 `f64` for each vertex, and 3 indices and 3 normal values for each triangle.
+- `LoftMesh` connects a stack of outlines instead of turning one.
+- `SolidProperties` needs a closed mesh. It measures the triangles, not the ideal shape. The second argument of `TurnPlan`, in micrometers, sets how close they are.
+- For a density in kg/m³, multiply the volume by the density and 10⁻⁹ for kg, and the six inertia values by the density and 10⁻¹⁵ for kg·m².
+
+More pages about `std.selena`:
+
+| Subject | Pages |
+|---|---|
+| Shapes | [curved patches](SELENA_PATCHES.md), [quad surfaces with creases](SELENA_LIMITS.md), [displacement](SELENA_MICROPOLYGONS.md), [procedural fields](SELENA_FRACTALS.md) |
+| Materials | [physically based shading](SELENA_PBR.md), [anisotropic GGX](SELENA_GGX.md), [fibers](SELENA_FIBERS.md), [volumes](SELENA_VOLUME.md) |
+| Ray tracing | [triangle hierarchies](SELENA_BVH.md), [rays in a compute shader](SELENA_RAYS.md), [ray origins and shading frames](SELENA_RAY_FRAMES.md), [sampling and multiple importance weights](SELENA_SAMPLING.md) |
+| A whole picture | [a studio scene](SELENA_TRANSPORT.md), traced by a Kuda program in double precision and by a compute shader that improves the picture step by step |
+| Files | [linear OpenEXR, and PNG with 8 or 16 bits](SELENA_FILM.md), [GLB with textures for a glTF viewer](SELENA_GLB.md) |
+
+### Read a control at another sample rate
+
+`std.keyframes` reads a curve at any time. This ramp goes from 0% to 100% in one second. Its points count time in steps of 1/48,000 second, and the sound has 44,100 samples per second:
+
+```kuda
+pkg example
+
+import std.keyframes
+
+func main() -> i32 {
+    let points: [2]keyframes.Point = [
+        keyframes.Point.{ Frame: 0, Value: 0 },
+        keyframes.Point.{ Frame: 48000, Value: 100 },
+    ]
+    var cursor: usize = 0
+    if !keyframes.Valid(points) {
+        return 1
+    }
+    let ratio = keyframes.SampleRatio(points, 22050, 44100, 100, &mut cursor)
+    if ratio != 0.5 {
+        return 2
+    }
+    return 0
+}
+```
+
+- Check the points once with `Valid`. The frames must increase, and a value goes from 0 to 10,000.
+- `Evaluate(points, clock, rate, divisor, &mut cursor)` reads at the time `clock / rate`, for points in another time base.
+- Both calls divide the result by `divisor`. Before the first and after the last point they return the value of that point.
+- The rate goes from 1 to 384,000 and the divisor from 1 to 10,000.
+- Give each reader its own cursor. It can go forward and back.
+
+To edit a curve:
+
+- `Simplify(points, tolerance, scratch)` returns how many points at the start of `scratch` to keep. With tolerance 0 the curve stays exactly the same. The first and the last point always stay.
+- `Overlay(base, pass, fallback, final, dst)` replaces the part of `base` under `pass`. It adds a point one frame before and after, so the rest of the curve does not change. An empty base counts as a line at `fallback`. Nothing is added after the frame `final`.
+- `OverlayMany(base, points, starts, fallback, final, dst)` does so for several parts. `starts = [0, 3]` with five points means two parts: points 0 to 2, and points 3 and 4.
+
+These three return `none` for wrong data or a buffer that is too short. Use a separate buffer for each argument.
+
+### Wrap a phase or take the shortest turn
+
+For a period of one turn, `sci.ModF64(1.75, 1.0)` is 0.75. To turn from 0.125 to 0.875, `sci.RemainderF64(0.875 - 0.125, 1.0)` is -0.25, a quarter turn back.
+
+| Functions | Rounds the quotient |
+|---|---|
+| `ModF32`, `ModF64` | toward zero, so the result has the sign of the first argument |
+| `RemainderF32`, `RemainderF64` | to the nearest integer, and a tie to the even one |
+
+An infinite second argument returns the first one. A zero second argument, an infinite first one, or a NaN gives NaN. A zero result keeps the sign of the first argument.

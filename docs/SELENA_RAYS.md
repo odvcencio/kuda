@@ -1,12 +1,12 @@
-# Query a triangle mesh in Selena
+# Trace rays in a compute shader
 
-Declare `bvh scene(boxes, mesh);` in a compute block. Selena gives
-you `sceneClosest` for picking and bounced rays, and `sceneAny` for
-shadow rays. Both read the same two storage buffers.
+One declaration, `bvh scene(boxes, mesh);`, gives a compute shader two ray queries: `sceneClosest` for picking and bounced rays, and `sceneAny` for shadow rays.
 
-This kernel finds a surface below the probe and tests whether a
-point light can reach it. Dispatch one workgroup. The result holds
-the original face ID, visibility, hit distance and a hit flag.
+This page is for people who write compute shaders in Selena, the shader language of Kuda. The two buffers come from the tree that [SELENA_BVH.md](SELENA_BVH.md) builds. BVH stands for bounding volume hierarchy, a tree of boxes around triangles.
+
+## First sample
+
+This kernel finds the surface below a point and tests whether a light reaches it.
 
 ```selena
 compute {
@@ -36,67 +36,109 @@ compute {
 }
 ```
 
-For the [single triangle in the Kuda example](SELENA_BVH.md), the result
-is `(0,1,2,1)`. Allocate at least 16 bytes for `result`. Bind the exact
-packed ranges of the other two buffers so traversal sees the correct
-node and triangle counts.
+Save it as `pick.sel` and compile it. [WEB_AND_GFX3D.md](WEB_AND_GFX3D.md#write-shaders) describes the output files.
 
-## Bind the geometry
+```sh
+kuda selena --check pick.sel
+kuda selena --wgsl pick.sel
+```
 
-1. Build a bounding volume hierarchy (BVH) with `std.selena.BuildBVH`.
-   Pack its used nodes and ordered triangles with `PackBVHNodes` and
-   `PackBVHTriangles`. The [buffer layout](SELENA_BVH.md#upload-two-storage-buffers)
-   uses two `vec4` records per node and three per triangle.
-2. Declare two distinct `storage read` runtime arrays of `vec4`. Put
-   `bvh` after those declarations and before any `fn` or kernel.
-   Give the node array first and the triangle array second, regardless
-   of binding numbers.
-3. Choose a name for each tree. For example, `bvh prop(bounds, faces);`
-   provides `propClosest` and `propAny`. Several trees can share a compute
-   module. Keep the generated function names, including `propTrace`,
-   distinct from other declarations. Selena reserves the `selBvh`
-   intersection helpers and uses up to 16 KiB for all specialized
-   traversal declarations in one module.
-4. After a refit, upload both updated buffers before dispatching more
-   rays. Changing a tree's contents does not require recompiling the shader.
+Run one workgroup. `result` needs at least 16 bytes. It holds the number of the triangle, the visibility, the distance and a flag for a hit. For the triangle in the first sample of [SELENA_BVH.md](SELENA_BVH.md), the result is `(0,1,2,1)`.
 
-Selena checks the generated functions with its regular typed helpers.
-WGSL reads the storage bindings directly. Metal passes the captured
-pointers and element counts through helper calls. Leave `boxesLength`,
-`meshLength` and the other generated count names free.
+## The calls
 
-## Read a hit
-
-Both queries take `origin: vec3`, `direction: vec3` and `interval: vec2`.
-They trace `origin + direction*t` over the closed interval
-`[interval.x, interval.y]`. Use finite inputs, a nonzero direction and
-`0 <= interval.x <= interval.y`. A unit direction makes `t` a distance.
-For a ray from a point to a light, the difference vector puts the light
-at `t = 1`. The probe excludes a small fraction of that segment at both
-ends. Adjust the offset to the scale of your scene.
+For `bvh scene(nodes, triangles);` Selena writes two queries:
 
 | Call | Result |
 |---|---|
-| `sceneAny(o,d,interval)` | A boolean. Traversal stops at the first intersection. |
-| `sceneClosest(o,d,interval)` | `vec4(u,v,slot,t)` on a hit or `vec4(0,0,-1,interval.y)` on a miss. |
-| `scenePoint(hit)` | Barycentric world hit position `vec3`, or `vec3(0.0)` on a miss or invalid slot. |
-| `sceneNormal(hit)` | Unit geometric triangle normal `vec3`, or `vec3(0.0, 1.0, 0.0)` on a miss, invalid slot, or degenerate triangle. |
-| `sceneShadow(p,n,toLight,bias)` | `0.0` when `sceneAny(p + n * bias, toLight, vec2(0.0, 0.9999))` hits, else `1.0`. |
+| `sceneAny(origin, direction, interval)` | A boolean. The search stops at the first hit. |
+| `sceneClosest(origin, direction, interval)` | `vec4(u,v,slot,t)` for a hit, `vec4(0,0,-1,interval.y)` for a miss |
 
-See [examples/selena/trace/ao_shadows.sel](../examples/selena/trace/ao_shadows.sel) for a complete primary-ray, shadow, and 4-ray hemisphere ambient-occlusion example using these helpers.
+`origin` and `direction` are `vec3`. `interval` is a `vec2` with the smallest and the largest `t`. A query tests `origin + direction*t` in that interval, including both ends.
 
-Test `h.z >= 0.0` before converting the slot to `u32`. The original
-face ID is `mesh[3u*u32(h.z)].w`. Interpolate a corner attribute
-with `(1.0-h.x-h.y)*a + h.x*b + h.y*c`. An exact distance tie
-favors the smaller original face ID.
+- Inputs are finite, the direction is not zero, and `0 <= interval.x <= interval.y`.
+- With a unit direction, `t` is a distance.
+- For a ray from a point to a light, use the difference as the direction. The light is then at `t = 1`. The first sample leaves out a small part at both ends, so that the ray does not hit its own surface. Adjust that part to the size of your scene.
 
-Traversal jumps over missed subtrees without a stack. The triangle
-test accepts either winding and includes shared edges. Near cancellation
-it treats edge products within four float epsilons of their combined
-magnitude as equal. Narrow features and nearly coincident surfaces
-can resolve differently from Kuda's double-precision CPU queries.
-Use local coordinates when a model is small relative to its distance
-from the world origin.
+Selena also writes helpers that use the same two buffers:
 
-Run the [32-ray comparison](SELENA_BVH.md#run-selena-ray-queries)
-to check a GPU against Kuda's CPU reference.
+| Call | Result |
+|---|---|
+| `scenePoint(hit)` | The position of the hit as a `vec3`, from the weights of the corners. `vec3(0.0)` for a miss or a wrong slot. |
+| `sceneNormal(hit)` | The unit normal of the triangle as a `vec3`. `vec3(0.0,1.0,0.0)` for a miss, a wrong slot or a triangle without area. |
+| `sceneShadow(p, n, toLight, bias)` | `0.0` if `sceneAny(p+n*bias,toLight,vec2(0.0,0.9999))` finds a hit, otherwise `1.0` |
+| `sceneAO(p, n, radius, seed)` | Ambient occlusion: the share of four rays that hit nothing within `radius`, from 0 to 1 |
+| `sceneReflect(p, n, dir, bias, maxDist)` | The closest hit of the reflected ray, in the form of `sceneClosest` |
+
+- **`sceneAO`** spreads its rays around `n` with a cosine weight. The `u32` value `seed` turns them around `n`, and equal seeds give equal results. The function returns `1.0` if `radius` is zero, negative or NaN, or if `n` has the length zero.
+- **`sceneReflect`** makes `n` and `dir` unit vectors and starts at `p+n*max(bias,0.0)`. It returns `vec4(0,0,-1,0)` if `maxDist` is zero, negative or not finite, and `vec4(0,0,-1,maxDist)` if `n` or `dir` has the length zero.
+
+[ao_shadows.sel](../examples/selena/trace/ao_shadows.sel) is a complete shader with a first ray, a shadow and four rays for ambient occlusion.
+
+## Read a hit
+
+1. Test `h.z >= 0.0` before you convert the slot to `u32`.
+2. Read the original number of the triangle from `mesh[3u*u32(h.z)].w`.
+3. Mix a value `a`, `b`, `c` of the three corners with `(1.0-h.x-h.y)*a + h.x*b + h.y*c`.
+
+If two hits have exactly the same `t`, the triangle with the smaller number wins.
+
+## Bind the geometry
+
+1. Build the tree in Kuda with `BuildBVH`, and pack it with `PackBVHNodes` and `PackBVHTriangles`. The [buffer layout](SELENA_BVH.md#upload-two-storage-buffers) has two `vec4` per node and three per triangle.
+2. Declare two different `storage read` arrays of `vec4`. Put `bvh` after them and before any `fn` or kernel. The node array comes first and the triangle array second, whatever their binding numbers are.
+3. Bind exactly the packed bytes. The search reads the number of nodes and triangles from the buffer sizes.
+4. After a refit, upload both buffers before the next rays. The shader does not need a new compile.
+
+Several trees can share one module. The first word after `bvh` names the functions: `bvh prop(bounds, faces);` gives `propClosest`, `propAny` and the helpers, such as `propPoint`.
+
+Do not use these names for your own declarations:
+
+- the names that `bvh` makes, such as `propClosest`, `propAny`, `propPoint` and `propTrace`
+- names that start with `selBvh`
+- the array names with `Length` at the end, such as `boxesLength` and `meshLength`
+
+## How a query works
+
+The search skips the part of the tree below a box that the ray misses. It needs no stack.
+
+The triangle test projects each triangle onto the plane across the main axis of the ray, then shears its corners into the space of the ray. It accepts both sides of a triangle, and a shared edge belongs to both triangles. Two edge products that differ by at most four single-precision epsilons of their combined size count as equal.
+
+In WGSL the functions read the storage buffers directly. In Metal, Selena passes the pointers and the sizes through the calls.
+
+## Check a GPU against the CPU
+
+1. Check [the query shader](../examples/selena/trace/queries.sel), run the tests that need no GPU, and write the input files. The folder `ray-input` must not exist.
+
+   ```sh
+   kuda selena --check examples/selena/trace/queries.sel
+   kuda test examples/selena/trace/check
+   kuda run examples/selena/trace/check -- --emit ray-input
+   ```
+
+   ```text
+   9 nodes, 12 triangles, 32 rays, 23 intersections
+   ```
+
+2. On your GPU, run one workgroup of the kernel `query` (64 threads) with these storage buffers in group 0.
+
+   | Binding | Access | Contents |
+   |---|---|---|
+   | 0 | Read | `ray-input/nodes.bin` |
+   | 1 | Read | `ray-input/triangles.bin` |
+   | 2 | Read | `ray-input/rays.bin`: two `vec4` per ray, `(origin,tMin)` and `(direction,tMax)` |
+   | 3 | Read and write | 1,024 bytes for 32 pairs of results |
+
+3. Save binding 3 as `results.bin` and compare it.
+
+   ```sh
+   kuda run examples/selena/trace/check -- results.bin
+   ```
+
+Each pair has the closest hit first. The second `vec4` has 1 in X if `sceneAny` found a hit, and zeros in YZW. The [checker](../examples/selena/trace/check/main.kd) computes every result again in Kuda. `ray-input/expected.bin` has the expected results, so that you can compare single values.
+
+## Limits
+
+- The functions for all trees of one module take at most 24 KiB of Selena source together.
+- The shader works in single precision, and the Kuda queries in double precision. Very thin triangles, and surfaces that almost touch, can give different results.
+- Use local coordinates when a model is small compared to its distance from the origin.

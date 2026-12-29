@@ -1,156 +1,307 @@
-# Verification, Proofs, and Receipts
-
-Kuda treats verification as part of the normal compiler pipeline rather than an optional external tool. Pure signatures, Plan 9 `rfork` isolation, contract attributes, state-machine specs, independent loop-fusion checks, and deterministic receipts form one continuous ladder from millisecond static proofs up to TLA+ temporal liveness and Lean 4 theorems.
+# Verification
 
 [[toc]]
 
-## Why Kuda Is Verifiable by Design
-
-1. **Purity is in the signature**: any function with an empty `uses` row (`ir.Func.IsPure() == true`) cannot perform I/O or mutate globals, and returns errors as values (`!T` or `T ! E`). Pure functions map directly to total mathematical definitions in Lean 4.
-2. **Closed state machines via `rfork`**: stateful code interacts only with its mounted Plan 9 namespace. Pairing `rfork` with `verify.FaultyMemFs` (separating volatile page cache from durable `fsync` barriers) and `verify.VirtualClock` turns crash recovery and concurrent protocols into finite-state transition systems.
-3. **Explicit epistemic verdicts**: every verification output states exactly what was established:
-
-| Verdict | Meaning |
-| --- | --- |
-| `proved` | Exhaustive state exploration or static/Lean obligation discharged with `0` violations |
-| `bounded` | Model checking finished up to `MaxStates` / `MaxDepth` with `0` violations |
-| `sampled` | Property or differential testing passed `N` randomized trials |
-| `violated` | Concrete counterexample found, ShortLex-shrunk, and sealed with a replay token |
-| `unknown` | Unchecked or vacuous specification |
-
-## The Three-Tier Verification Ladder
-
-```sh
-kuda verify .
-kuda verify --json main.kd
-kuda verify --fusion .
-kuda verify --emit-tla ./specs .
-kuda verify --emit-lean ./proofs .
-```
-
-| Tier | Engine | What It Checks |
-| --- | --- | --- |
-| Tier 1 | `verify/proof.go` | Zero-dependency interval and difference-logic (`x - y <= c`) abstract interpreter for slice bounds, division by zero, `@wire` sizes, `Dec128` scale, `@requires`/`@ensures`, and `@decreases` termination |
-| Tier 2 | `verify/model.go`, `verify/tla_export.go` | Hermetic `rfork` (`FaultyMemFs` + `VirtualClock`) BFS model checking, ShortLex shrinking, iterative Tarjan-SCC `WF`/`SF` temporal liveness, and `.tla`/`.cfg` export |
-| Tier 3 | `verify/lean_export.go` | Standalone Lean 4 definitions and theorems, parse-validated in-process via `gotreesitter/grammars/lean` |
-
-## Contract Attributes
-
-Attach preconditions, postconditions, invariants, and static facts directly to declarations:
+`kuda verify` looks for input that breaks your program, before you run it. This program builds and prints the right answer, but two of its functions fail for other arguments:
 
 ```kuda
-pkg ledger
+pkg main
 
-@requires(balance >= amount)
-@ensures(result <= balance)
-func settle_transfer(balance: u64, amount: u64) -> u64 {
-    return balance - amount
+func at(xs: []i64, i: usize) -> i64 {
+    return xs[i]
 }
 
-@assert_fact(allocates = false)
-func double(x: i64) -> i64 {
+func ratio(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+func main() uses /io/stdout:wo {
+    let xs: [3]i64 = [1, 2, 3]
+    println("{} {}", at(xs[..], 2), ratio(6, 2))
+}
+```
+
+```sh
+kuda verify main.kd
+```
+
+```text
+main.kd:4:12: slice_bounds COUNTEREXAMPLE at byte 59
+main.kd:8:14: div_non_zero COUNTEREXAMPLE at byte 117
+```
+
+Handle the bad case first, and `kuda verify` prints `verify passed`. The program itself still prints `3 3`:
+
+```kuda
+pkg main
+
+func at(xs: []i64, i: usize) -> i64 {
+    guard i < xs.len else {
+        return 0
+    }
+    return xs[i]
+}
+
+func ratio(a: i64, b: i64) -> i64 {
+    guard b != 0 else {
+        return 0
+    }
+    return a / b
+}
+
+func main() uses /io/stdout:wo {
+    let xs: [3]i64 = [1, 2, 3]
+    println("{} {}", at(xs[..], 2), ratio(6, 2))
+}
+```
+
+```text
+3 3
+```
+
+:::warning
+A counterexample is a real problem. The opposite is weaker: `verify passed` means that the search found nothing, not that nothing is there. The checks at run time stay in the program in both cases.
+:::
+
+## Prove a rule
+
+A `verify` block states something that must hold for all inputs. Here, two groups that each have a majority always share a voter:
+
+```kuda
+pkg main
+
+func majority(yes: usize, others: usize) -> bool {
+    return yes > others
+}
+
+verify "two majorities share a voter"(a: usize, not_a: usize, b: usize, not_b: usize) {
+    verify.invariant(!majority(a, not_a) || !majority(b, not_b) || a > not_b || b > not_a, "majorities overlap")
+}
+
+func main() {}
+```
+
+```text
+main.kd:7:1: verify block 1 PROVED (1 invariants)
+verify passed
+```
+
+There are three answers:
+
+| Answer | Meaning |
+| --- | --- |
+| `PROVED` | The rule holds for every value of the parameters |
+| `COUNTEREXAMPLE` | The rule is false. The message lists values that break it |
+| `UNPROVEN` | The verifier cannot tell. The command fails, so that you notice |
+
+Claim that two bytes never add up to more than 300, and you get the values that do:
+
+```kuda
+pkg main
+
+verify "the sum fits"(a: u8, b: u8) {
+    let sum: u64 = (a as u64) + (b as u64)
+    verify.invariant(sum <= 300, "sum <= 300")
+}
+
+func main() {}
+```
+
+```text
+main.kd:5:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs [255,255]
+```
+
+A block can use unsigned numbers and `bool`, comparisons, additions and products that cannot overflow, a simple `if`, and small functions that return a condition. It can also model a file, a power cut and a clock.
+
+[The example with a log file](https://github.com/odvcencio/kuda/blob/main/examples/verify_wal.kd) checks that a log survives a crash. [The compiler's reference](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md) lists all limits.
+
+## Functions that must not wait
+
+Audio code and control loops must be done in time. `@realtime` refuses anything that can block, also in the functions that yours calls:
+
+```kuda no_check
+@realtime(max_stack = 1KiB, alloc = 0)
+func mix(gain: f32, out: []mut f32) uses /io/stdout:wo {
+    for i in 0..out.len {
+        out[i] *= gain
+    }
+    println("mixed") // KD3405: can block in the system call write
+}
+```
+
+It refuses memory from an arena, channels, `par`, `alt`, the network and nearly every system call. Only to read the clock and the process number is allowed. `max_stack` limits the stack of the function together with its callees (`KD8003`).
+
+`@realtime` does not measure time. A loop without an end passes, and so does an index that can be out of range.
+
+## Functions that must not stop
+
+`@no_panic` refuses a function that can end the program, for example with an index or a division:
+
+```kuda
+pkg main
+
+@no_panic
+func ratio(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    return a / b
+}
+
+func main() uses /io/stdout:wo {
+    println("{} {}", ratio(6, 2), ratio(6, 0))
+}
+```
+
+```text
+3 0
+```
+
+Without the test for zero, the build stops with `KD3204`.
+
+## Facts about the cost
+
+`@assert_fact` states what a function may cost, and the build measures it:
+
+```kuda
+pkg main
+
+@assert_fact(allocates == none, system_calls == none)
+@assert_fact(frame_bytes <= 256)
+func twice(x: i64) -> i64 {
     return x * 2
 }
+
+func main() uses /io/stdout:wo {
+    println("{}", twice(21))
+}
 ```
 
-When `kuda verify` proves a slice index or non-zero divisor statically, it marks the obligation `PROVEN_STATIC` with `guard_elided: true`, feeding directly into codegen to drop redundant runtime checks. If an input can violate the obligation, `kuda verify` prints a concrete counterexample with exact witness values and source span.
+```text
+42
+```
 
-:::tip
-For helper functions that read/write slices by index (such as `word`, `put`, or `crc32c`), explicit guards like `if b.len < 4 || p > b.len - 4 { return 0; }` turn `COUNTEREXAMPLE` findings into `PROVEN_STATIC` and let the optimizer elide the inner bounds checks.
-:::
+Add a `println` to `twice`, and the build says what it found:
 
-## Budgets and `@realtime` Proofs
+```text
+main.kd:3:1: KD3403 @assert_fact(system_calls == none) is false for main.twice: system_calls is write
+```
 
-`@budget(...)` and `@realtime` activate call-graph analyses inside `verify/freestanding.go` and `verify/realtime.go`:
+You can use `code_bytes`, `frame_bytes`, `stack_bytes_max`, `calls`, `checks`, `loops`, `allocates`, `uses_arena`, `system_calls` and `failure_calls`. `kuda facts` prints the same numbers for every function.
 
-- **`@budget(stack = 32KiB, alloc = 0)`**: computes `peak(f) = frame(f) + max(peak(callee))` across simultaneously live calls including cleanup paths and deferred calls. Hard fiber ceiling is `32,768 B` (`32,624 B` usable after 16 B canary and 128 B entry adjustment). Exceeding stack triggers `KD8003`; so does a reachable call of a C allocator such as `malloc` under `alloc = 0`. The Go-based compiler runs this analysis with `kuda build --profile=freestanding`. The self-hosted compiler checks the stack in every `check` and `build` and does not check `alloc`.
-- **`@realtime`**: checks every reachable callee for blocking filesystem/network I/O, heap allocation, blocking syscalls, unbounded locks, fiber creation, unverified indirect dispatch, hidden runtime init, and blocking channels. Also verifies zero `.context(...)` trace operations survive specialization (`KD3209`).
+## State machines
+
+`@fsm` and `@transition` describe which states follow each other. The compiler checks that every state can be reached and that only the final ones have no way out:
 
 ```kuda
-pkg dsp_rt
+pkg main
 
-@realtime
-@budget(stack = 32KiB, alloc = 0)
-func process_sample(x: f32, gain: f32) -> f32 {
-    return x * gain
+@fsm(initial = Closed, terminal = Failed)
+@transition("Closed -> Opening", "Opening -> Open | Failed", "Open -> Closed")
+enum Link : u8 {
+    Closed,
+    Opening,
+    Open,
+    Failed,
+}
+
+func main() -> !i32 uses /io/stdout:wo {
+    let first = Link_initial()
+    let next = Link_transition(first, .Opening)?
+    println("can open: {}", Link_can_transition(next, .Open))
+    println("finished: {}", Link_is_terminal(next))
+    println("states: {}", Link_state_count())
+    return 0
 }
 ```
 
-## Finite State Machines (`@fsm` and `@transition`)
-
-Declare explicit state enums and allowed transitions to verify protocol state machines statically:
-
-```kuda
-pkg proto
-
-@fsm
-enum ConnState : u8 {
-    Closed = 0,
-    Open = 1,
-    Draining = 2,
-}
-
-@transition(from = Closed, to = Open)
-func open_conn(s: ConnState) -> ConnState {
-    return ConnState.Open
-}
-
-@transition(from = Open, to = Draining)
-func begin_drain(s: ConnState) -> ConnState {
-    return ConnState.Draining
-}
+```text
+can open: true
+finished: false
+states: 4
 ```
 
-`kuda verify` checks every transition target, rejects invalid state jumps, and records `fsms.all_verified` in the JSON report.
+The compiler writes the five functions `Link_initial`, `Link_transition`, `Link_can_transition`, `Link_is_terminal` and `Link_state_count`. A step that is not in the list, such as from `Closed` to `Open`, fails when the program runs. Several final states go into one string: `terminal = "Done | Failed"`.
 
-## Loop Fusion Proofs and `--explain`
-
-To prove that iterator chains (`map`, `filter`, `sum`, `fold`) compile to a single allocation-free loop, annotate the kernel with `@prove_fused` or `@assert_fact(fused = true)` and inspect with `kuda explain` and `kuda verify --fusion`:
-
-```sh
-kuda explain --line 12 --json kernel.kd
-kuda build --explain --receipt build.receipt.json kernel.kd -o dist/kernel
-kuda verify --fusion kernel.kd
-```
-
-| Diagnostic | Rule |
+| Code | Meaning |
 | --- | --- |
-| `KD3401` | Required loop fusion could not be established |
-| `KD3402` | Unsupported `--instrument` mode or incompatible `@realtime` instrumentation |
-| `KD8101` | Independent fusion verifier detected a second traversal (or durable replay divergence) |
-| `KD8102` | Receipt binding mismatch (or non-serializable `@task` capture) |
+| `KD2701` | The attributes are not valid, for example because a state does not exist |
+| `KD2702` | A state cannot be reached |
+| `KD2703` | A state that is not final has no way out |
 
-:::note
-When `--instrument=counts` is enabled for non-realtime builds, Kuda emits fixed worker-local saturating `u64` loop counters with an overflow flag. When instrumentation is disabled (all regular builds), zero counter instructions are emitted.
+## Units
+
+`@unit` keeps meters and seconds apart, and knows that a length divided by a time is something else again:
+
+```kuda no_check
+@unit("m")
+type Meters = f64
+
+@unit("s")
+type Seconds = f64
+
+func speed(d: Meters, t: Seconds) -> f64 {
+    return d / t
+}
+
+func wrong(d: Meters, t: Seconds) -> f64 {
+    return d + t // KD2903: unit dimensions do not match
+}
+```
+
+## Secrets
+
+`@constant_time` marks a function that handles a secret, such as a key. The compiler refuses a branch or an index that depends on its arguments, and a division that the processor does in one instruction (`KD4401`). The time of these could tell an attacker something:
+
+```kuda
+pkg main
+
+@constant_time
+func same(a: []u8, b: []u8) -> bool {
+    var diff: u8 = 0
+    for i in 0..a.len {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0
+}
+
+func main() uses /io/stdout:wo {
+    println("{}", same(b"key1", b"key1"))
+}
+```
+
+```text
+true
+```
+
+`kuda check` and `kuda build` check each function that your program uses. For a library, run `kuda verify`. No command measures the time itself.
+
+## Contracts
+
+`@requires` and `@ensures` before a function say what it expects and what it promises:
+
+```kuda
+@requires(amount <= balance)
+@ensures(result <= balance)
+func withdraw(balance: u64, amount: u64) -> u64 {
+    return balance - amount
+}
+```
+
+:::warning
+The compiler checks that a contract makes sense, for example that it names real parameters (`KD2601`). It does not check that callers respect `@requires` or that the function keeps `@ensures`, neither when you build nor when the program runs. Use `guard` or `assert` for a rule that must hold, and a `verify` block for one that you want to prove.
 :::
 
-## Profiling with `--instrument=counts`
+On a generic type, `@requires(N >= 1)` is checked at each use (`KD2906`).
 
-Measure exact loop iteration counts during execution and write structured JSON output:
+## Check the order of steps in a handler
 
-```sh
-kuda build --instrument=counts kernel.kd -o dist/kernel-inst
-kuda run --profile-out run.json kernel.kd
-```
+A server must save before it answers. You can write such an order in a small file and check your code against it with `kuda verify --protocol order.txt main.kd`. The compiler follows every branch of the handler and reports a path that breaks the order. [The compiler's reference](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md) explains the format.
 
-Attempting to instrument a `@realtime` function fails explicitly with `KD3402` so no clock calls or counter writes ever enter a real-time callback.
+## Use it in a script
 
-## Sealed Receipts (Schema Version 2)
-
-`kuda build --receipt` and `--attest` emit deterministic, reproducible **v2 receipts** (backward-compatible when reading v1 receipts, marking missing v1 `resources` as `unavailable`). Receipts normalize file paths for identical hashes across separate clean build directories and carry:
-
-- `proven_static` and `unproven_obligations` counts
-- `model_checked_states` and `lasso_violations`
-- `fusion_proofs` and `counter_table` digests
-- `resources` (stack, arena, allocation proofs)
-- Binary SHA-256 and platform/toolchain attestation
+`kuda verify` ends with status 0 when it found nothing and 1 when it found something. `--json` prints the same as data:
 
 ```sh
-kuda build --platform=all --attest -o dist/app app.kd
-kuda verify-receipt dist/app-linux-amd64 dist/app-linux-amd64.slsa.json --sbom dist/app-linux-amd64.cdx.json
+kuda verify --json main.kd
 ```
-
-## Exporting TLA+ and Lean 4
-
-- **`kuda verify --emit-tla ./specs .`**: emits TLC/Apalache-ready `.tla` modules and paired `.cfg` files containing `SPECIFICATION`, `INVARIANT`, and `PROPERTY` directives for temporal specs (`Eventually`, `AlwaysEventually`, `EventuallyAlways`, `LeadsTo` under weak/strong fairness).
-- **`kuda verify --emit-lean ./proofs .`**: emits standalone Lean 4 modules with `decide` and `omega` obligations for wire layouts, conservation laws, and loop-bounds refinements. Every emitted `.lean` file is syntax-checked in-process before being written.

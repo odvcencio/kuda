@@ -1,70 +1,130 @@
-# How a library function reports failure
+# The standard library
 
-This is the rule for every public function in `stdlib/` and `x/`.
+This folder holds the `std` modules. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The modules in [`x/`](../x) are for applications and are imported as `x.web`.
 
-Return an optional, `?T`, when there is one way to have no answer and that is
-normal: `Find` found nothing, or a formatter got a buffer that is too short.
-Return a typed error, `T ! E`, when the caller can act on the cause: the text is
-cut or wrong, the number is out of range, the peer closed the connection. Also
-use a typed error for a function that is called in a chain with others that have
-one, so that `?` passes every cause on. Keep `!T` for a number that comes from
-the operating system, and put `Errno` in the set when a function can fail both
-ways. A `bool` answers a question, or says that a write did not fit. A reader or
-writer that remembers its first failure gets one typed call for the end, such as
-`ByteReader.Check`.
+To look something up:
 
-Name the enum after the topic with `Err` at the end (`NumberErr`, `JsonErr`) and
-declare it in the same file, above the first function that fails with it. Name each
-variant for the cause, never `Ok`. Use the shared words where they fit: `End` or
-`Truncated` for missing input, `Short` for an output buffer, `Syntax(offset)`,
-`Range` and `Missing`. The order of the variants can change, so do not store or
-send a code.
+- `kuda api` lists the topics of the built-in reference, and `kuda api json` prints what it says about a word.
+- `kuda doc stdlib/text.kd` prints the public functions of a file, with their comments.
+- The comment at the top of each file says what the module does and how to use it.
+- [Packages and the standard library](../docs/PACKAGES_AND_STDLIB.md) has examples.
 
-~~~kuda
-enum PortErr { Empty, BadDigit(usize), Range }
+## Modules
+
+### Text and data formats
+
+| Module | What it does |
+| --- | --- |
+| `std.text` | Search, trim, split, parse numbers and format into a buffer, all in UTF-8 |
+| `std.json` | Reads and writes JSON |
+| `std.xml` | Reads and writes XML 1.0, without DTDs |
+| `std.toml` | Reads and writes TOML 1.0 |
+| `std.csv` | Reads and writes CSV, with a separator of your choice |
+| `std.cbor` | Reads and writes CBOR in its deterministic form |
+| `std.base64` | Encodes and decodes Base64, with the usual alphabet or the one for addresses |
+| `std.wire` | Reads and writes binary integers and variable-length numbers, and checks CRC-32 |
+
+### Collections, numbers and time
+
+| Module | What it does |
+| --- | --- |
+| `std.core` | Minimum, maximum, clamp, alignment, search and sort of `i64` |
+| `std.collections` | Maps, sets, vectors, rings, heaps and lists in memory that you provide |
+| `std.sort` | Sorts and searches slices, with a comparison of your own if you need one |
+| `std.math` | Floating-point functions with the same result on every platform |
+| `std.math3d` | 3D vectors and matrices, and fixed-point numbers for physics |
+| `std.sci` | Tensor indexes, signal processing, statistics and dual numbers |
+| `std.decimal` | Exact amounts of money |
+| `std.time` | Dates and times in UTC, years 0000 to 9999 |
+
+### Files and the network
+
+| Module | What it does |
+| --- | --- |
+| `std.fs` | Lists, copies and removes folder trees, hashes files, and replaces a file in one step |
+| `std.path` | Joins, cleans and splits paths |
+| `std.tar` | Reads tar archives |
+| `std.flate` | Unpacks gzip and DEFLATE data |
+| `std.http` | HTTP/1.1 requests and responses, and a TCP listener |
+| `std.https` | Fetches a file over HTTPS |
+| `std.url` | Takes `http`, `https` and `unix` addresses apart, and has percent-encoding |
+| `std.tls` | A TLS 1.3 client. Nobody outside this project has reviewed it. |
+| `std.x509` | Reads certificates and checks a chain |
+| `std.plan9` | Message headers of the 9P2000.L protocol |
+
+### Cryptography
+
+| Module | What it does |
+| --- | --- |
+| `std.crypto` | SHA-256, HMAC, CRC-32C, SipHash, FNV and hybrid logical clocks |
+| `std.sha512` | SHA-384 and SHA-512 |
+| `std.aead` | Encryption with ChaCha20 and Poly1305 |
+| `std.x25519` | Key exchange |
+| `std.ec` | Checks ECDSA signatures on P-256 and P-384 |
+| `std.rsa` | Checks RSA signatures |
+| `std.bigmod` | Arithmetic modulo a large public number |
+| `std.pqc` | Key exchange with ML-KEM-768, alone or together with X25519, and SHA3 and SHAKE |
+
+`std.ec`, `std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key.
+
+### Graphics, animation and tasks
+
+| Module | What it does |
+| --- | --- |
+| `std.scene` | Describes a 3D scene in layers and resolves them |
+| `std.selena` | Prepares commands and buffers for GPU passes. The folder `selena/` adds shaders, solids and geometry. |
+| `std.space` | Positions and directions whose type names their space, so two spaces cannot be mixed |
+| `std.keyframes` | Values that change in straight lines between points in time |
+| `std.task` | Checks the frames of task journals, and adds up slices as a tree |
+
+## How a library function reports failure
+
+This rule holds for every public function in `stdlib/` and `x/`.
+
+| Return | When |
+| --- | --- |
+| `?T` | There is one way to have no answer, and it is normal: `Find` found nothing, or a buffer is too short. |
+| `T ! E` | The caller can act on the cause: the text is cut or wrong, a number is out of range, the peer closed the connection. |
+| `!T` | The number of the error comes from the operating system. |
+| `bool` | The function answers a question, or says whether a write fitted. |
+
+Also use `T ! E` for a function that is called in a chain with others that have one, so that `?` passes every cause on. When a function can fail in both ways, put `Errno` in its error set. A reader or writer that remembers its first failure gets one typed call for the end, such as `ByteReader.Check`.
+
+Name the enum after the topic with `Err` at the end, such as `NumberErr`, and declare it above the first function that fails with it. Name a variant for the cause, and never `Ok`. Use the shared words where they fit: `End` or `Truncated` for missing input, `Short` for an output buffer, `Syntax(offset)`, `Range` and `Missing`.
+
+```kuda
+enum PortErr {
+    Empty,
+    BadDigit(usize),
+    Range,
+}
 
 func Port(s: []u8) -> u16 ! PortErr {
-    if s.len == 0 { fail PortErr.Empty }
+    if s.len == 0 {
+        fail PortErr.Empty
+    }
     var n: u32 = 0
     for i, c in s {
-        if c < 48 || c > 57 { fail PortErr.BadDigit(i) }
+        if c < 48 || c > 57 {
+            fail PortErr.BadDigit(i)
+        }
         n = n * 10 + (c - 48) as u32
-        if n > 65535 { fail PortErr.Range }
+        if n > 65535 {
+            fail PortErr.Range
+        }
     }
     return n as u16
 }
-~~~
+```
 
-To replace a form, add the new one, mark the old one
-`@deprecated("use Port")` and keep it for one release.
+The order of the variants can change, so do not store or send the number of one.
 
-## What both compilers accept
+To replace a function, add the new one, mark the old one `@deprecated("use Port")` and keep it for one release. `kuda check` then names the replacement at each call.
 
-The shipped compiler builds these modules, and the tests in `stdlib` and `x`
-build them with the older Go compiler too. The Go compiler refuses some forms of
-typed errors, so inside a module:
+## When you change a module
 
-- write the data of a variant as `V(usize)`, not `V { at: usize }`,
-- use `match` or `?` on a typed result, not `??`, `.err` or `.val`,
-- do not write `?T ! E`: use a variant such as `Missing`,
-- do not return a slice from inside a `match` on a typed result.
-
-`std.collections` has more programs for its generic structs, traits and const
-parameters. For a change in this module:
-
-- `u64` and `usize` are one type in the shipped compiler. Two `impl` blocks for
-  them must have the same methods.
-- Write a float of 2^63 or more as a product, and convert a float of that size to
-  `u64` in two steps, as `StringBufAppendF64` does. The shipped compiler gets the
-  literal and the conversion wrong.
-- `Contains(items, want)` and `Max(items)` show the bounds `T: Eq` and `T: Ord`,
-  which the compiler answers without an `impl`. Use them instead of one function
-  for each element type.
-- Add a call of each new public function to `scripts/test_kudac_collections.kd`.
-  Its expected text is the output of the Go compiler.
-
-`TableEach` and `sort.SortWith` take a function as an argument. Only the
-shipped compiler builds a call of them.
-
-Put a `test` block for each variant in the module, and one program per module in
-`scripts/test_kudac_stdlib.kd`.
+1. Put a `test` block for each error variant into the module and run it with `kuda test stdlib/json.kd`. The files of `std.text`, `std.crypto`, `std.sort` and `x.turboquant` cannot be tested this way, because every program contains them.
+2. Add one program for the module to `scripts/test_kudac_stdlib.kd`. For `std.collections`, call each new public function in `scripts/test_kudac_collections.kd`.
+3. In `std.collections`, `u64` and `usize` are one type. Two `impl` blocks for them must have the same methods.
+4. Use the bounds `T: Eq` and `T: Ord` instead of one function for each element type. The compiler answers them without an `impl`. `Contains(items, want)` and `Max(items)` in `std.collections` show how.
+5. `TableEach` and `sort.SortWith` take a function as an argument. Only the current compiler builds a call of them.

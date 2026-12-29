@@ -1,72 +1,150 @@
-# Why Kuda (`δ&`): Plan 9 Orthogonality Without Toolchain Bloat
+# Why Kuda
 
----
+This page is for people who wonder whether Kuda is worth their time. Each section makes one claim and shows a program or a message that you can reproduce. The last section says where Kuda is not ready.
 
-## 1. What's in the Name: Bell Labs -> Lucent -> Kuda (`δ&`, *Delta Andromedae*)
+## A signature says what a function may touch
 
-Two lineages converge in this repository:
+A function that reads files says `uses /fs:ro`. One that says nothing cannot reach files, the network, other programs or the clock without a caller above it that answers for it. So you can read the first line of a program and know what it can do.
 
-### 1.1 The Bell Labs / Plan 9 / Lucent Lineage
-Between 1988 and 2000, the Computing Sciences Research Center at Bell Labs — later spun out under **Lucent Technologies**, which released Plan 9 and Inferno under the **Lucent Public License** — built four pieces of software whose clarity has rarely been matched since:
-- **Plan 9 Namespaces (`rfork`, `bind`, `mount`, 9P)** *(Rob Pike, Ken Thompson, Dave Presotto)*: Eliminated ambient global device and service APIs by representing every capability — files, network stacks (`/net`), graphics (`/dev/draw`), processes (`/proc`), and environment (`/env`) — as a per-process synthetic file hierarchy spoken to over one 7-verb protocol.
-- **Alef & Limbo (`par`, `alt`, `chan`)** *(Phil Winterbottom, Sean Dorward)*: Structured lexical fork-join concurrency (`par { ... }`) and deterministic channel multiplexing (`alt { ... }`) years before `async`/`await` colored the modern ecosystem.
-- **`8c` / `8a` / `mk`** *(Ken Thompson)*: An entire multi-architecture optimizing compiler and Plan 9 assembler in `< 25,000` lines of C — compiling whole kernels in seconds, and later surviving directly inside the Go toolchain as Go's `cmd/asm`.
-- **`acid`** *(Phil Winterbottom)*: Replaced opaque debugger black boxes with a tiny programmable structural language over typed program state.
+This function claims to work on text, but it also writes a file:
 
-### 1.2 Kuda (`δ&` / *Delta Andromedae*)
-In M31 Labs' Andromeda (`Messier 31`) ecosystem — alongside `gotreesitter`, `canopy`, `cells`, `gosx`, `eusocia`, `arbiter`, and `eos` — **Delta Andromedae (`δ And`)** gives the language its symbol **`δ&`** (*Delta And*):
-- **`δ` (Delta)**: Incremental `gotreesitter/overlay` Merkle AST/signature deltas (`0.50 ms` re-checks), `cells` `O(changed)` CoW workspace deltas, and zero-GC arena reverse-mode automatic differentiation gradients ($\delta L / \delta \theta$).
-- **`&` (And / Reference)**: Second-class non-aliasing borrows (`&T`, `&mut T` -> C23 `restrict`) that deliver Fortran-beating SIMD throughput without Rust's `<'a, 'b: 'a>` lifetime noise.
-- **Vendor-Independent Compute**: Scientific, ML, and 3D compute (`stdlib/sci.kd` tensors/math, AVX2 FMA & `wasm32+simd128` codegen, and browser/desktop `/gpu` Plan 9 capability mounts) in a compact modular toolchain — zero 4 GiB proprietary GPU SDK required.
+```kuda
+pkg main
 
----
+func Title(name: str) -> str {
+    // The next line needs `uses /fs:rw`, so this program does not build.
+    let log = fs.write_file("title.log", name.bytes())
+    return name
+}
+```
 
-## 2. Core Design Choices: Why Orthogonality Wins
+```text
+$ kuda check title.kd
+title.kd:5:15: KD4201 at byte 129: required capability is missing from uses
+```
 
-Kuda is engineered around a small set of orthogonal primitives rather than stacking separate language layers for DI, sandboxing, web rendering, serialization, and testing:
+The same rows work after the build. `kuda build --seal` makes the kernel stop a program that does more, and `kuda cell-run` starts it with only the folders you name. [The sandbox](CELLS_RUNTIME.md) shows both.
 
-| Engineering Dimension | **Kuda Design** |
-| --- | --- |
-| **Toolchain & Host Dependencies** | Single self-contained `CGO_ENABLED=0` `kuda` binary + compact zero-dependency static `ftlc` (`0` mandatory host Clang/LLVM/LLD, `0` `node_modules`) |
-| **Memory Ownership Soundness** | **3-Rule Stratified Local Discipline**: `Copy` values + linear handles (`Fid`, `Arena`, `chan`) + lexical `ArenaDepth` second-class views + 4-byte `Idx<T>` indices — linear-time local check, bit-identical deterministic builds |
-| **Authority & Isolation** | **One Primitive — Plan 9 Namespaces (`uses` + `rfork`/`mount`/`bind`)**: lowers to Linux `cells` (`cap9p` + Landlock + Seccomp-BPF), hermetic `kuda verify` (`memfs::faulty` + `simclock`), and browser `Fid` slabs |
-| **Incremental `check` & Parallel Agents** | Sub-millisecond `p50` 1-line body re-check over `gotreesitter/overlay` with lock-free `overlay.Fork()` for concurrent edits |
-| **Grammar & Polyglot Ecosystem** | Backed by **`gotreesitter`** (`GLR=0` `kuda.bin`, zero external scanners) + **`canopy`** for incremental parsing, structural queries, and LSP/highlighting |
-| **Go Ecosystem Interop** | **`--target=gopkg` Zero-CGo Dual-Mode Package**: `NOSPLIT` Plan 9 `.s` (`ftlc -O3` AVX2, `1.22–1.40 ns` call, `0 allocs`) + `-race` pure-Go MIR twin |
-| **Formal Verification & Receipts** | Static checks + TLA+ / Lean 4 obligation export + deterministic v2 `.kdreceipt.json` receipts sealing byte layouts, allocations, capabilities, and loop-fusion proofs |
+## An error has a name, and you cannot forget it
 
----
+A function returns `T ! E`: a value, or one of the errors in the enum `E`. A `match` that leaves one out does not build (`KD3201`). `?` passes an error to the caller. There are no exceptions, so every place where a function can end early is visible. The [README](../README.md) has a complete example.
 
-## 3. Seven Architectural Multipliers Across M31
+## No garbage collector, and no lifetimes to write
 
-1. **Zero-Node Web & Browser Runtime**: One `.kd` source compiles to freestanding `.wasm` modules plus minified `@target(js)` MIR ES2022 runtimes (`boot.js` `8,161 B` raw / `3,787 B` gz-9 + lazy `gpu.js` `10,989 B` raw / `4,607 B` gz-9) with zero hand-written `.js` files and zero V8 GC pauses in frame kernels.
-2. **Eliminating Go Self-Reexec & Unpack Tax in `cells`**: `ftlc -O3`-compiled C23 shims (`58.5 KiB` total across 4 binaries, `0/207` heap allocations in `ftlc --facts`) spawn Tier-1 Linux namespace+Landlock cells in `6.0 ms`, attach 32 MiB `CELLBIN\x01` images in **`58.6 µs` with `0 B` written to disk**, and serve synthetic `9P2000.L` capabilities in `36.35 KiB` RAM.
-3. **Penalty-Free Drop-In Acceleration for Pure-Go Repos**: `--target=gopkg` delivers **`147.7–151.2 GB/s` AVX2 `f32` SIMD (`9.9x` faster than `cmd/compile`)** and **`1.22 ns` wire calls (`41x` faster than CGo)** without giving up `CGO_ENABLED=0`, `go test -race`, or cross-builds.
-4. **Zero-Drift C23 Parsing (`emit/c23parser`)**: Exporting `kuda.bin` parse/lex tables directly to a standalone zero-alloc C23 batch CST parser yields a compact static parser with **100/100 byte-identical parity** against `gotreesitter`'s `ccore`.
-5. **Exact Financial Decimal Arithmetic (`std.decimal`)**: Exact scaled 128-bit fixed-point arithmetic (`Dec128`) in `stdlib/decimal.kd` avoids `float64` rounding drift. *(The pre-`v0.12.0` Go legacy-porting package was retired in `v0.12.0` `#140`.)*
-6. **Zero-GC Scientific & ML Compute (`std.sci` & `x.turboquant`)**: Pure-Kuda modules in `stdlib/sci.kd` and `x/turboquant.kd` plus CUDA PTX generators in `scripts/ptx_*.kd` run without garbage collection (`allocates: null` verified by `ftlc --facts`).
-7. **Agent-Native Determinism by Construction**: Every edit updates Merkle digests in `< 1 ms`, and every `kuda build` emits a sealed `.kdreceipt.json` proving exact byte layouts, allocations, syscalls, and vectorization decisions.
+Memory comes from the stack, from static variables, or from an arena: a block of memory that is freed as a whole at the end of its scope. You write no lifetime annotations.
 
----
+```kuda
+pkg main
 
-## 4. The M31 Grand Unification: Every Experiment Becomes a First-Class Primitive
+func Size(path: str) -> !usize uses /fs:ro {
+    var n: usize = 0
+    arena space(64KiB) {
+        let text = fs.read_file(space, path)?
+        n = text.len
+    }
+    return n
+}
 
-Kuda (`δ&` / *Delta And*) brings every M31 language, runtime, and compiler building block together as **one fast, readable, agent-native systems / web / science programming language**:
+func main() ! uses /fs:ro, /io/stdout:wo {
+    println("{} bytes", Size("notes.txt")?)
+}
+```
 
-| M31 Component | What It Proved | How Kuda (`δ&`) Integrates It |
-| --- | --- | --- |
-| **`gotreesitter` + `canopy` + `taproot`** | Compact `GLR=0` GTSV3 blobs, incremental `overlay.Layer`, structural queries | Core front-end (`grammar/kuda.bin`), `< 1 ms` Merkle `check`/`test`, turnkey `kuda lsp` |
-| **`cells`** (`dataplane`, `cap9p`, `seccomp`) | `4 KiB` `CELLBIN\x01`, zero-alloc C23 shims, `9P2000.L`, Landlock + cBPF | Plan 9 `uses` + `rfork`/`mount`/`bind` + `kuda cell-run` |
-| **`gosx`** (`SSR`, islands, `GSXM`, `scene3d`) | Server-first zero-JS web + reactive islands without app bundlers | **`x.web`** + **`.kdm`** + [`odvcencio/shimu`](https://github.com/odvcencio/shimu) (HTTP/WS/SSE, KDB, Scene3D; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md)) |
-| **`selena` + `elio` + `eos`** | One shader source across WGSL/GLSL/MSL, WebGL2 Gather, `FrameGraph`, quantized ML | **`x.scene3d`**, **`x.turboquant`**, **`std.sci`**, & pure-Kuda `scripts/ptx_*.kd` |
-| **`eusocia`** | Physical units (`Duration`, `Bytes`, `Money`), pure compile, sealed receipts | First-class nominal units & `.kdreceipt.json` merging `canopy` + `ftlc --facts` + `VerificationLedger` |
-| **`cobolift`** | Exact legacy financial/scientific migration without `float64` drift | **`std.decimal`** (`stdlib/decimal.kd`; Go legacy-port CLI retired in `v0.12.0`) |
-| **DeltaDB** | Embedded/versioned data layer for pure-Kuda apps | External repo [`odvcencio/deltadb`](https://github.com/odvcencio/deltadb) |
-| **Formal Methods** | Bounded tests alone miss crash windows & contradictions | **`verify/`** 3-tier ladder: static interval/diff-logic prover -> TLA+ BFS/Tarjan-SCC + `.tla`/`.cfg` -> Lean 4 `.lean` theorems ([`VERIFICATION.md`](VERIFICATION.md)) |
+If `Size` returned `text` itself, the slice would outlive its memory, and the compiler refuses that with `KD3002 … escaping or overlapping borrow`.
 
-### 4.1 **Arbiter (`.arb`) as a DSL Over Kuda (`δ&`)**
-`.arb` keeps its crisp, governed domain syntax (`rule`, `strategy`, `flag`, `expert`, `arbiter`, `segment`, `rollout`, `kill_switch`) and lowers directly to Kuda `ir.Module`:
-1. **Native & `CGO_ENABLED=0` Go Evaluation**: Compiling lowered decision rules via `emit/c23 -> ftlc -O3` and `emit/gopkg` (`NOSPLIT` Plan 9 `.s`) eliminates bytecode dispatch, map lookups, and heap allocations (`0 B/op`, `allocates: null`) while preserving full `-race` safety through the generated `purego` twin.
-2. **`< 4 KiB` Freestanding `wasm32` Edge & Browser Bundles**: Replaces separate bytecode VM runtimes with one tiny zero-import `.wasm` artifact emitted by `emit/wasm32` — bit-identical across `amd64`, `arm64`, and browser runtimes.
-3. **Exact `Dec128` Money & Physical Units**: Tax brackets, pricing thresholds, and fraud windows use Kuda's native `Dec128`, `Money`, and `Duration` types directly with zero `float64` rounding drift.
-4. **Formal Quiescence & Contradiction-Freedom Proofs via `kuda verify`**: Forward-chaining `expert` rule graphs lower cleanly to **TLA+ BFS / Tarjan-SCC quiescence & termination checks** and **Lean 4 contradiction-freedom / mutual-exclusion theorems**.
+An index outside a slice and a division by zero do not read wrong memory either. They end the program with a message and status 70.
+
+## Two tasks cannot write one variable by accident
+
+The branches of `par` run at the same time, and the block ends when all of them have ended. The compiler looks for a variable that two branches touch:
+
+```kuda
+pkg main
+
+func main() uses /io/stdout:wo {
+    let results = chan<i64>(2)
+    par {
+        {
+            results <- 3 * 3
+        }
+        {
+            results <- 4 * 4
+        }
+    }
+    println("{}", <-results + <-results)
+}
+```
+
+This prints `25`. If both branches added to a shared `total` instead, `kuda check` would stop with `KD3007 … data race: a par branch writes a variable that another branch uses`. [Platforms and concurrency](MULTIPLATFORM_AND_CONCURRENCY.md) says what this check does not see.
+
+## You can state a rule and have it proved
+
+A `verify` block holds conditions about your functions. `kuda verify` proves each one for all inputs, or prints inputs that break it. This function decides whether a voter gives a candidate its vote:
+
+```kuda
+pkg main
+
+func Accepts(term: u64, vote: u64, newTerm: u64, candidate: u64) -> bool {
+    return newTerm > term || (newTerm == term && (vote == 0 || vote == candidate))
+}
+
+verify "one vote per term"(term: u64, vote: u64, newTerm: u64, candidate: u64) {
+    verify.invariant(!Accepts(term, vote, newTerm, candidate) || newTerm != term || vote == 0 || vote == candidate, "a second candidate gets no vote")
+}
+```
+
+```text
+$ kuda verify vote.kd
+vote.kd:7:1: verify block 1 PROVED (1 invariants)
+verify passed
+```
+
+Replace `vote == 0 || vote == candidate` in the function with `true`, and the answer is `COUNTEREXAMPLE … inputs [0,18446744073709551615,0,0]`.
+
+[Verification](VERIFICATION.md) says which conditions it can decide.
+
+## One source, several targets
+
+The same function can run in a native program, in a web page and in a Go program:
+
+```kuda
+pkg dot
+
+func Dot(a: []f32, b: []f32) -> f32 {
+    var sum: f32 = 0.0
+    for i in 0..a.len {
+        sum += a[i] * b[i]
+    }
+    return sum
+}
+```
+
+```sh
+kuda build --target=wasm32 dot.kd dot.wasm
+kuda build --target=gopkg dot.kd dot.go
+```
+
+The WebAssembly module has 289 bytes and imports nothing. The Go file has 662 bytes and needs only the package `math`. Both targets take numeric functions only. Native programs have the whole language.
+
+## The toolchain is one file
+
+`kuda` is a static program of about 8.5 MB. It holds the compiler, the standard library, the formatter, the linter, the test runner, and the servers for editors and agents. It needs no C compiler, no assembler and no linker, also when it builds for another platform.
+
+The compiler is written in Kuda and compiles itself. The second and the third generation are the same byte for byte, and [you can check that](SELF_HOSTING.md).
+
+Programs are small because they hold only what they use. A program that prints `hello` has 746 bytes on Linux/amd64. [Benchmarks](../BENCHMARKS.md) has more sizes and the commands to measure them.
+
+## Where Kuda is not ready
+
+- The language is at `v0.x`. A new version can change it.
+- The compiler is packaged for Linux only, on amd64 and arm64.
+- On Windows, programs have no `par`, `chan` or `alt`.
+- The editor server has no completion, go to definition or rename.
+- Nobody outside the project has reviewed the TLS client.
+- Proofs cover the conditions that you write in `verify` blocks. `@requires` and `@ensures` on a function are not proved and not checked at run time.
+
+## The name
+
+Kuda's symbol is `δ&`, read "Delta And". It stands for Delta Andromedae, a star in the constellation Andromeda. The project comes from M31 Labs, and M31 is the Andromeda galaxy.
+
+Two ideas in the language are older than it. Capabilities are paths because Plan 9 showed every resource as a path. `par`, `chan` and `alt` follow the languages Alef and Limbo.

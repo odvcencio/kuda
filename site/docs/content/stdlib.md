@@ -1,168 +1,703 @@
-# Standard Library Reference (`std.*`)
+# Standard library
 
 [[toc]]
 
-Kuda embeds 16 core standard library modules directly inside the compiler binary under `stdlib/*.kd`. Every module is designed for zero heap allocation using caller-owned buffers and fixed arrays.
-
-| Module | Import | Source lines | Exported symbols | Purpose |
-| --- | --- | --- | --- | --- |
-| `stdlib/collections.kd` | `import std.collections` | 2020 | 265 | Caller-buffered zero-alloc `BitSet256`, `Ring64`, generational `Slab64`, `HashMap64`, `MapU64`, generic `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `SlabArena`, and typed arena vectors. |
-| `stdlib/core.kd` | `import std.core` | 205 | 23 | Core comparison, clamping, alignment, bit utilities, and invariant helpers. |
-| `stdlib/crypto.kd` | `import std.crypto` | 558 | 36 | Constant-time SHA-256, HMAC-SHA256, HKDF, ChaCha20, Poly1305, and AEAD helpers. |
-| `stdlib/decimal.kd` | `import std.decimal` | 216 | 19 | Exact 128-bit scaled fixed-point `Dec128` arithmetic compatible with financial ledgers. |
-| `stdlib/json.kd` | `import std.json` | 685 | 30 | Zero-allocation streaming RFC 8259 JSON scanner and buffered writer. |
-| `stdlib/math.kd` | `import std.math` | 983 | 87 | Deterministic libm-free scalar math (`ExpF64`, `LogF64`, trig, rounding, IEEE-754 bit helpers). |
-| `stdlib/math3d.kd` | `import std.math3d` | 359 | 33 | Vectors, quaternions, 4x4 matrices, projections, and transforms for graphics and simulation. |
-| `stdlib/path.kd` | `import std.path` | 333 | 13 | Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers. |
-| `stdlib/plan9.kd` | `import std.plan9` | 70 | 18 | Plan 9 wire constants, capability path helpers, and message framing utilities. |
-| `stdlib/pqc.kd` | `import std.pqc` | 378 | 25 | Post-quantum cryptographic primitives (constant-time checked). |
-| `stdlib/sci.kd` | `import std.sci` | 535 | 36 | Scientific computing kernels including FFT, DSP windows, statistics, and numerical solvers. |
-| `stdlib/space.kd` | `import std.space` | 247 | 33 | Positions, directions, transforms and colours whose types name their space. Self-hosted compiler only. |
-| `stdlib/sort.kd` | `import std.sort` | 371 | 26 | Zero-allocation in-place sorting and binary search helpers. |
-| `stdlib/task.kd` | `import std.task` | 110 | 14 | Durable task journal descriptors, frame validation, and resume metadata helpers. |
-| `stdlib/text.kd` | `import std.text` | 1266 | 91 | Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting. |
-| `stdlib/time.kd` | `import std.time` | 366 | 25 | Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and expiry checks. |
-| `stdlib/wire.kd` | `import std.wire` | 505 | 67 | Exact `GsxmHeader` / `CellbinHeader` validation, CRC32-IEEE, varint/zigzag, and endian-explicit `ByteReader`/`ByteWriter` cursors. |
-
-:::note
-Every exported symbol begins with an uppercase letter (pure Go capitalization visibility). All embedded modules ship offline inside the `kuda` compiler binary with zero external dependencies.
-:::
-
-## Quick Example
+These modules are inside the compiler. You import one by its name, and there is nothing to download:
 
 ```kuda
-pkg stdlib_demo
+pkg main
 
-import std.collections as c
-import std.text
+import std.collections
 
-func main() -> i32 {
-    var slots: [4]c.MapSlot<str, i32>
-    var presets: c.Map<str, i32>
-    presets.Init(slots[..])
-    if !presets.Put("low", 61) || !presets.Put("high", 67) { return 1 }
+func main() uses /io/stdout:wo {
+    var slots: [8]collections.MapSlot<str, i64>
+    var ages: collections.Map<str, i64>
+    ages.Init(slots)
+    ages.Put("Ada", 36)
+    ages.Put("Grace", 85)
+    println("Ada is {}, Bob is {}", ages.Get("Ada") ?? 0, ages.Get("Bob") ?? 0)
 
-    var buf: [32]u8
-    var line = text.NewStringBuilder(buf[..])
-    if !line.AppendI64((presets.Get("low") ?? 0) as i64) { return 2 }
-    if !line.Append(",") { return 3 }
-    if !line.AppendI64((presets.Get("high") ?? 0) as i64) { return 4 }
-    if line.String() != "61,67" { return 5 }
-    return 0
+    var room: [3]i64
+    var squares: collections.List<i64> = collections.NewList(room)
+    for n in 1..5 {
+        println("{} fits: {}", n * n, squares.Push(n * n))
+    }
+    println("taken out: {}", squares.Pop() ?? 0)
 }
 ```
 
-## Results that can be absent
+```text
+Ada is 36, Bob is 0
+1 fits: true
+4 fits: true
+9 fits: true
+16 fits: false
+taken out: 9
+```
 
-A function that can only fail to find a value, or to fit it in a buffer,
-returns an optional.
-Test it, or give a fallback with `??`:
+Only the functions that you call end up in your program.
+
+## The modules
+
+| Module | What it is for |
+| --- | --- |
+| `std.text` | Search, split, trim, parse and format text |
+| `std.json` | Read and write JSON |
+| `std.csv` | Read and write CSV |
+| `std.toml` | Read and write TOML |
+| `std.xml` | Read and write XML |
+| `std.cbor` | Read and write CBOR |
+| `std.base64` | Read and write Base64 |
+| `std.wire` | Read and write numbers in binary data |
+| `std.decimal` | Money and other exact decimals |
+| `std.time` | Dates and times |
+| `std.collections` | Lists, maps, sets, queues and arenas |
+| `std.sort` | Sort, search and select |
+| `std.core` | Small helpers for numbers and bytes |
+| `std.task` | Checksums and parallel sums |
+| `std.path` | Take paths apart and join them |
+| `std.fs` | Copy, delete and check whole trees, read and replace files |
+| `std.http` | Write a web server |
+| `std.https` | Fetch a file over HTTPS |
+| `std.url` | Take addresses apart and encode their parts |
+| `std.tls` | The client side of TLS 1.3 |
+| `std.tar` | Read tar archives |
+| `std.flate` | Unpack gzip and DEFLATE data |
+| `std.plan9` | Names and numbers of the 9P protocol |
+| `std.crypto` | SHA-256, HMAC, checksums and safe comparison |
+| `std.aead` | Encrypt and check a message |
+| `std.sha512` | SHA-384 and SHA-512 |
+| `std.x25519` | Agree on a key with another machine |
+| `std.x509` | Read and check certificates |
+| `std.ec` | Check ECDSA signatures |
+| `std.rsa` | Check RSA signatures |
+| `std.bigmod` | Arithmetic with very large numbers |
+| `std.pqc` | Agree on a key with ML-KEM-768 |
+| `std.math` | Exponentials, logarithms, angles and rounding |
+| `std.sci` | Statistics, signals and small vectors |
+| `std.math3d` | Vectors, rotations and matrices |
+| `std.space` | Positions that know their space |
+| `std.keyframes` | Values that change over time |
+| `std.scene` | Describe a scene in layers |
+| `std.selena` | Compile shaders and work on meshes |
+
+Some functions need no module at all. `fs`, `net`, `io`, `os`, `proc`, `clock`, `str` and parts of `math` are built in, and `kuda api builtins` lists them.
+
+## How the functions work
+
+### You give the memory
+
+A function that makes a text takes a buffer and gives back the part that it filled. Nothing allocates in secret.
+
+### The result says how it can fail
+
+Three forms cover nearly all functions:
+
+| Result | When | How to use it |
+| --- | --- | --- |
+| `?T` | There may be no answer, or the buffer is too short | `text.FindByte(line, 61) ?? line.len` |
+| `T ! Err` | The cause matters. Each cause has a name. | `?` passes it on, `match` handles each |
+| `bool` | A question, or a write that did not fit | `if !list.Push(4) { ... }` |
+
+[Errors and recovery](/docs/errors-and-recovery) explains all three. A module that has been replaced in part keeps its old names. They still work, and `kuda check .` tells you the new one with `KD7018`.
+
+### Permissions are in the signature
+
+A function with `uses /net:rw` needs the same line in your function. All others only compute.
+
+## Text and data formats
+
+### std.text
+
+The functions take and give bytes, `[]u8`. `line[..]` and `s.bytes()` make bytes from other texts, and `.as_str()` makes a `str`. `StringBuilder` builds a longer text in a buffer that you give it.
 
 ```kuda
-pkg find_demo
+pkg main
 
 import std.text
 
-func main() -> i32 {
-    let line = b"port=8080"
-    let at = text.Find(line, b"=")
-    if at.is_none() { return 1 }
+func main() uses /io/stdout:wo {
+    let line = b"port = 8080"
+    let at = text.FindByte(line, 61) ?? line.len
+    println("name: {}", text.TrimAscii(line[..at]))
 
-    var buf: [20]u8
-    let port = text.FormatU64(8080, buf[..]) ?? b""
-    if !text.Equal(port, line[at.val + 1..]) { return 2 }
-    return 0
+    match text.ParseUint(text.TrimAscii(line[at + 1..])) {
+        Result.Ok(n) => println("number: {}", n),
+        text.NumberErr.Empty => println("no number"),
+        text.NumberErr.BadDigit(place) => println("wrong digit at {}", place),
+        text.NumberErr.Range => println("too large"),
+    }
+
+    var space: [64]u8
+    println("{}", text.EscapeHtml(b"a < b", space) ?? b"")
+    println("{}", text.EncodeBase64(b"kuda", space) ?? b"")
 }
 ```
 
-## Results that name a cause
+```text
+name: port
+number: 8080
+a &lt; b
+a3VkYQ==
+```
 
-A function whose caller can act on the cause of a failure returns a typed
-error. Pass it on with `?`, or name each cause in a `match`:
+- Types: `SplitSpan`, `Parsed<T>`, `Edit`, `DecimalScan`, `Codepoint`, `StringBuilder`, `DecimalDigits`.
+- Errors of `NumberErr`: `Empty`, `BadDigit(usize)`, `Range`.
+- Errors of `Utf8Err`: `End`, `Truncated`, `Invalid`.
+- Errors of `CodecErr`: `Truncated`, `BadByte(usize)`, `Short`.
+- Old names: `IndexOfByte` (use `FindByte`), `LastIndexOfByte` (use `FindLastByte`), `IndexOfSub` (use `Find`), `ParseU64` (use `ParseUint`), `ParseI64` (use `ParseInt`), `ParseHexU64` (use `ParseHex`), `FmtU64` (use `FormatU64`), `FmtI64` (use `FormatI64`), `FmtHexU64` (use `FormatHexU64`), `UTF8Next` (use `NextCodepoint`), `AppendByte` (use `StringBuilder.AppendByte`).
+- More old names: `AppendStr` (use `StringBuilder.Append`), `AppendCodepoint` (use `StringBuilder.AppendCodepoint`), `BuilderString` (use `StringBuilder.String`), `BuilderReset` (use `StringBuilder.Reset`), `ParseF64` (use `ParseFloat`), `FmtF64` (use `FormatF64`), `Base64Encode` (use `EncodeBase64`), `Base64Decode` (use `FromBase64`).
+- More old names: `Base64UrlEncode` (use `EncodeBase64Url`), `Base64UrlDecode` (use `FromBase64Url`), `HtmlEscape` (use `EscapeHtml`), `UrlEncode` (use `EncodeUrl`), `UrlDecode` (use `FromUrl`), `FormDecode` (use `FromForm`).
+
+```text
+func IsAsciiWs(b: u8) -> bool
+func FindByte(data: []u8, needle: u8) -> ?usize
+func FindLastByte(data: []u8, needle: u8) -> ?usize
+func Find(hay: []u8, needle: []u8) -> ?usize
+func EqIgnoreAsciiCase(a: []u8, b: []u8) -> bool
+func TrimAscii(data: []u8) -> []u8
+func TrimPrefix(data: []u8, prefix: []u8) -> []u8
+func TrimSuffix(data: []u8, suffix: []u8) -> []u8
+func Splice(src: []u8, start: usize, end: usize, replacement: []u8, mut dst: []mut u8) -> ?usize
+func SpliceMany(src: []u8, edits: []Edit, mut dst: []mut u8) -> ?usize
+func SplitNextStart(data: []u8, pos: usize, delim: u8) -> usize
+func SplitNextEnd(data: []u8, start: usize, delim: u8) -> usize
+func SplitNext(data: []u8, pos: usize, delim: u8) -> ?SplitSpan
+func ScanU64(data: []u8, limit: u64) -> DecimalScan
+func ParseUint(data: []u8) -> u64 ! NumberErr
+func ParseUintList(data: []u8, separator: u8, mut out: []mut u64) -> ?usize
+func ParseInt(data: []u8) -> i64 ! NumberErr
+func ParseHex(data: []u8) -> u64 ! NumberErr
+func FormatU64(v: u64, mut out: []mut u8) -> ?[]u8
+func FormatI64(v: i64, mut out: []mut u8) -> ?[]u8
+func FormatHexU64(v: u64, mut out: []mut u8) -> ?[]u8
+func NextCodepoint(data: []u8, pos: usize) -> Codepoint ! Utf8Err
+func ValidUTF8(data: []u8) -> bool
+func LowerASCII(b: u8) -> u8
+func UpperASCII(b: u8) -> u8
+func NewStringBuilder(mut buf: []mut u8) -> StringBuilder
+func (b: &StringBuilder) Len() -> usize
+func (b: &StringBuilder) Cap() -> usize
+func (b: &StringBuilder) Remaining() -> usize
+func (b: &StringBuilder) Bytes() -> []u8
+func (b: &StringBuilder) String() -> str
+func (b: &mut StringBuilder) Reset()
+func (b: &mut StringBuilder) Append(s: str) -> bool
+func (b: &mut StringBuilder) AppendByte(value: u8) -> bool
+func (b: &mut StringBuilder) AppendCodepoint(cp: u32) -> bool
+func (b: &mut StringBuilder) AppendI64(value: i64) -> bool
+func (b: &mut StringBuilder) AppendU64(value: u64) -> bool
+func (b: &mut StringBuilder) AppendHex(value: u64) -> bool
+func (b: &mut StringBuilder) AppendF64(value: f64, precision: usize) -> bool
+func LowerUnicode(cp: u32) -> u32
+func UpperUnicode(cp: u32) -> u32
+func ParseFloat(data: []u8) -> f64 ! NumberErr
+func FormatF64(value: f64, precision: usize, scientific: bool, width: usize, pad: u8, mut out: []mut u8) -> ?[]u8
+func Bad() -> usize
+func Put(mut dst: []mut u8, at: usize, src: []u8) -> usize
+func Byte(mut dst: []mut u8, at: usize, b: u8) -> usize
+func EqIgnoreCaseASCII(a: []u8, b: []u8) -> bool
+func Equal(a: []u8, b: []u8) -> bool
+func FromBase64(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func FromBase64Url(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func FromUrl(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func FromForm(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
+func EncodeBase64(data: []u8, mut out: []mut u8) -> ?[]u8
+func EncodeBase64Url(data: []u8, mut out: []mut u8) -> ?[]u8
+func EscapeHtml(data: []u8, mut out: []mut u8) -> ?[]u8
+func EncodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
+```
+
+### std.json
+
+To turn a struct into JSON and back, use `@derive(Json)`: [Generics and traits](/docs/generics-and-traits) shows how. This module is for JSON without a fixed shape. A writer keeps its first error, so you check once, with `JsonText`.
 
 ```kuda
-pkg port_demo
+pkg main
 
-import std.text
+import std.json
 
-func port(field: []u8) -> u16 ! text.NumberErr {
-    let n = text.ParseUint(field)?
-    if n > 65535 { fail text.NumberErr.Range }
-    return n as u16
+func main() uses /io/stdout:wo {
+    var space: [128]u8
+    var w = json.JsonInit(space.len)
+    json.ObjBegin(&mut w, space)
+    json.Key(&mut w, space, b"name")
+    json.StrVal(&mut w, space, b"Ada \"the first\"")
+    json.Key(&mut w, space, b"age")
+    json.I64Val(&mut w, space, 36)
+    json.ObjEnd(&mut w, space)
+    let written = json.JsonText(&w, space)
+    guard written.err == 0 else {
+        return
+    }
+    println("{}", written.val)
+
+    match json.Field(written.val, b"age") {
+        Result.Ok(span) => println("age: {}", written.val[span.start..span.end]),
+        _ => println("no age"),
+    }
 }
+```
 
-func problem(field: []u8) -> str {
-    return match port(field) {
-        Result.Ok(_) => "",
-        text.NumberErr.Empty => "no port",
-        text.NumberErr.BadDigit(_) => "not a number",
-        text.NumberErr.Range => "above 65535",
+```text
+{"name":"Ada \"the first\"","age":36}
+age: 36
+```
+
+- Types: `JsonBuf`, `JsonSpan`, `JsonI64`, `JsonBool`, `ArrIter`, `ObjIter`, `JsonEntry`.
+- Errors of `JsonWriteErr`: `Short`, `Unbalanced`.
+- Errors of `JsonErr`: `End`, `Syntax(usize)`, `Range(usize)`, `Depth(usize)`.
+- Errors of `KeyErr`: `Missing`.
+- Constants: `MaxDepth` = 64.
+- Old names: `ScanString` (use `ReadString`), `ScanBool` (use `ReadBool`), `ScanI64` (use `ReadI64`), `SkipValue` (use `ReadValue`), `FindFieldValue` (use `Field`).
+
+```text
+func JsonInit(cap: usize) -> JsonBuf
+func JsonText(w: &JsonBuf, out: []u8) -> []u8 ! JsonWriteErr
+func ObjBegin(w: &mut JsonBuf, mut out: []mut u8)
+func ObjEnd(w: &mut JsonBuf, mut out: []mut u8)
+func ArrBegin(w: &mut JsonBuf, mut out: []mut u8)
+func ArrEnd(w: &mut JsonBuf, mut out: []mut u8)
+func Key(w: &mut JsonBuf, mut out: []mut u8, name: []u8)
+func StrVal(w: &mut JsonBuf, mut out: []mut u8, val: []u8)
+func U64Val(w: &mut JsonBuf, mut out: []mut u8, val: u64)
+func I64Val(w: &mut JsonBuf, mut out: []mut u8, val: i64)
+func F64Val(w: &mut JsonBuf, mut out: []mut u8, val: f64)
+func BoolVal(w: &mut JsonBuf, mut out: []mut u8, val: bool)
+func NullVal(w: &mut JsonBuf, mut out: []mut u8)
+func SkipWs(data: []u8, pos: usize) -> usize
+func ReadString(data: []u8, pos: usize) -> JsonSpan ! JsonErr
+func UnescapeString(raw: []u8, mut out: []mut u8) -> []u8 ! JsonErr
+func ReadBool(data: []u8, pos: usize) -> JsonBool ! JsonErr
+func ReadI64(data: []u8, pos: usize) -> JsonI64 ! JsonErr
+func ReadU64(s: []u8) -> u64 ! JsonErr
+func ReadF64(s: []u8) -> f64 ! JsonErr
+func ReadValue(data: []u8, pos: usize) -> JsonSpan ! JsonErr
+func NewArrIter(data: []u8) -> ArrIter ! JsonErr
+func (it: &mut ArrIter) Next() -> []u8 ! JsonErr
+func NewObjIter(data: []u8) -> ObjIter ! JsonErr
+func (it: &mut ObjIter) Next() -> JsonEntry ! JsonErr
+func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr)
+```
+
+### std.csv
+
+The separator is any ASCII character. 44 is the comma.
+
+```kuda
+pkg main
+
+import std.csv
+
+func show(data: []u8) -> void ! csv.CsvErr uses /io/stdout:wo {
+    var reader = csv.NewReader(data, 44)?
+    var space: [64]u8
+    while true {
+        let field = csv.Next(&mut reader, space)?
+        if field.eof {
+            return
+        }
+        println("{}, last in its row: {}", field.value, field.row_end)
     }
 }
 
-func main() -> i32 {
-    if problem(b"8080") != "" { return 1 }
-    if problem(b"80a") != "not a number" { return 2 }
-    if problem(b"70000") != "above 65535" { return 3 }
-    return 0
+func main() uses /io/stdout:wo {
+    match show(b"name,city\nAda,\"London, UK\"\n") {
+        Result.Ok => println("done"),
+        csv.CsvErr.Syntax(place) => println("wrong at byte {}", place),
+        _ => println("cannot read this"),
+    }
 }
 ```
 
-Six modules on this page have such functions: `std.text` (numbers and
-decoders), `std.json`, `std.path`, `std.time`, `std.decimal` and `std.wire`.
-`std.http` has them too, for reading a request, for query and form fields and
-for byte ranges. The rule that decides between an optional and a typed error
-is in `stdlib/README.md`.
-
-These modules still have older names that return `none`, `-1`, `0` or
-`text.Bad()` for the same case. They keep working and carry
-`@deprecated`. `kuda check <dir>` reports each call of one as `KD7018` and
-names the replacement. The tables below list them.
-
-## `std.collections` (`stdlib/collections.kd`)
-
-Caller-buffered zero-alloc `BitSet256`, `Ring64`, generational `Slab64`, `HashMap64`, `MapU64`, generic `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `SlabArena`, and typed arena vectors.
-
-### `std.collections` types and constants
-
-```kuda no_check
-struct BitSet256
-struct Ring64
-struct GenHandle
-struct Slab64
-struct HashMap64
-struct MapU64
-trait TableKey
-struct MapSlot<K, V>
-struct Map<K, V>
-struct Set<T>
-struct OrderedMap<K, V>
-enum ArenaErr : u8
-struct SlabArena
-struct ArenaBlock
-struct Vec<T>
-struct VecResult<T>
-struct ArenaMap
-struct ArenaMapResult
-struct TestingAllocator
-struct Ring<T>
-struct Deque<T>
-struct GenIdx<T>
-struct SlabSlot<T>
-struct Slab<T>
-struct SmallVec<T>
-struct Heap<T>
-struct List<T>
-struct ArrayVec<T, const N: usize>
-struct RingSegments<T>
-struct Ring<T, const N: usize>
-struct BitSet<const N: usize>
-struct SmallVec<T, const N: usize>
+```text
+name, last in its row: false
+city, last in its row: true
+Ada, last in its row: false
+London, UK, last in its row: true
+done
 ```
 
-### `std.collections` functions (233)
+- Types: `CsvReader`, `CsvField`, `CsvWriter`.
+- Errors of `CsvErr`: `Delimiter`, `Syntax(usize)`, `End`, `Short`.
+- Constants: `Comma` = 44.
 
-```kuda no_check
+```text
+func NewReader(data: []u8, delimiter: u8) -> CsvReader ! CsvErr
+func Next(r: &mut CsvReader, mut out: []mut u8) -> CsvField ! CsvErr
+func NewWriter(mut out: []mut u8, delimiter: u8, crlf: bool) -> CsvWriter ! CsvErr
+func WriteField(w: &mut CsvWriter, value: []u8)
+func EndRow(w: &mut CsvWriter)
+func Written(w: &CsvWriter) -> []u8 ! CsvErr
+```
+
+### std.toml
+
+`Next` gives one table or one key at a time. Read until `Eof` to check the whole file.
+
+```kuda
+pkg main
+
+import std.toml
+
+func show(data: []u8) -> void ! toml.TomlErr uses /io/stdout:wo {
+    var reader = toml.NewReader(data)
+    while true {
+        let token = toml.Next(&mut reader)?
+        if token.kind == toml.TomlKind.Eof {
+            return
+        }
+        if token.kind == toml.TomlKind.Table {
+            println("table {}", token.key)
+        } else if token.kind == toml.TomlKind.Integer {
+            println("{} is the number {}", token.key, toml.ReadInt(token.raw)?)
+        } else {
+            println("{} is {}", token.key, token.raw)
+        }
+    }
+}
+
+func main() uses /io/stdout:wo {
+    match show(b"[server]\nport = 8080\nname = \"kuda\"\n") {
+        Result.Ok => println("done"),
+        _ => println("this is not TOML"),
+    }
+}
+```
+
+```text
+table server
+port is the number 8080
+name is "kuda"
+done
+```
+
+- Types: `TomlToken`, `Number`, `KeyPart`, `TomlReader`, `Container`, `TomlBuf`.
+- Values of `TomlKind`: `Eof`, `Table`, `ArrayTable`, `String`, `Integer`, `Float`, `Boolean`, `Array`, `Inline`, `DateTime`.
+- Values of `KeyKind`: `Implicit`, `Dotted`, `Table`, `ArrayTable`, `Value`.
+- Errors of `TomlErr`: `Syntax`, `Range`, `Duplicate`, `Depth`, `Capacity`, `Short`.
+- Constants: `MaxDepth` = 32.
+
+```text
+func ReadString(raw: []u8, mut out: []mut u8) -> []u8 ! TomlErr
+func ReadInt(raw: []u8) -> i64 ! TomlErr
+func ReadFloat(raw: []u8) -> f64 ! TomlErr
+func ReadBool(raw: []u8) -> bool ! TomlErr
+func NewReader(data: []u8) -> TomlReader
+func Items(raw: []u8) -> TomlReader ! TomlErr
+func Next(r: &mut TomlReader) -> TomlToken ! TomlErr
+func Validate(data: []u8) -> void ! TomlErr
+func ReadValue(raw: []u8) -> TomlToken ! TomlErr
+func TomlInit(mut out: []mut u8) -> TomlBuf
+func Table(w: &mut TomlBuf, name: []u8)
+func TablePath(w: &mut TomlBuf, path: [][]u8)
+func Key(w: &mut TomlBuf, name: []u8)
+func KeyPath(w: &mut TomlBuf, path: [][]u8)
+func StringVal(w: &mut TomlBuf, data: []u8)
+func IntVal(w: &mut TomlBuf, n: i64)
+func FloatVal(w: &mut TomlBuf, n: f64)
+func BoolVal(w: &mut TomlBuf, v: bool)
+func ArrBegin(w: &mut TomlBuf)
+func ArrEnd(w: &mut TomlBuf)
+func RawVal(w: &mut TomlBuf, raw: []u8)
+func TomlText(w: &TomlBuf) -> []u8 ! TomlErr
+```
+
+### std.xml
+
+It reads one document of UTF-8 text. Document types (DTDs) and entities of your own are refused. An element can have 32 attributes, and 64 levels fit into each other. `@derive(Xml)` reads and writes structs.
+
+- Types: `Reference`, `XmlBuf`, `XmlTok`, `XmlAttr`, `XmlReader`.
+- Values of `XmlKind`: `Start`, `Empty`, `End`, `Text`, `CData`, `Comment`, `PI`, `Decl`, `EOF`.
+- Errors of `XmlErr`: `Syntax`, `End`, `Mismatch`, `Duplicate`, `Limit`, `Short`.
+
+```text
+func UnescapeEntity(raw: []u8, mut out: []mut u8) -> []u8 ! XmlErr
+func XmlInit(mut out: []mut u8) -> XmlBuf
+func Decl(w: &mut XmlBuf)
+func ElemBegin(w: &mut XmlBuf, name: []u8)
+func Attr(w: &mut XmlBuf, name: []u8, value: []u8)
+func Text(w: &mut XmlBuf, value: []u8)
+func ElemEnd(w: &mut XmlBuf, name: []u8)
+func EmptyElem(w: &mut XmlBuf, name: []u8)
+func XmlText(w: &XmlBuf) -> []u8 ! XmlErr
+func NewXmlReader(data: []u8) -> XmlReader
+func NextAttr(r: &mut XmlReader) -> XmlAttr ! XmlErr
+func Next(r: &mut XmlReader) -> XmlTok ! XmlErr
+```
+
+### std.cbor
+
+CBOR is a binary format like JSON (RFC 8949). The writer gives the same bytes for the same data each time. The keys of a map must come in order.
+
+- Types: `FloatWord`, `Encoder`, `Item`, `Frame`, `Decoder`.
+- Values of `EncodeStatus`: `Ok`, `Short`, `Reserved`.
+- Values of `Kind`: `Uint`, `Nint`, `Bytes`, `Text`, `Array`, `Map`, `Bool`, `Null`, `Undefined`, `Simple`, `Float`.
+- Errors of `CborErr`: `End`, `Short`, `Syntax`, `NonCanonical`, `Utf8`, `Depth`, `Trailing`.
+- Constants: `MajorUint` = 0, `MajorNint` = 32, `MajorBytes` = 64, `MajorText` = 96, `MajorArray` = 128, `MajorMap` = 160, `MajorSimple` = 224, `SimpleFalse` = 20, `SimpleTrue` = 21, `SimpleNull` = 22, `SimpleUndefined` = 23.
+
+```text
+func NewEncoder(mut out: []mut u8) -> Encoder
+func WriteUint(w: &mut Encoder, n: u64)
+func WriteNint(w: &mut Encoder, n: u64)
+func WriteInt(w: &mut Encoder, n: i64)
+func WriteBytes(w: &mut Encoder, data: []u8)
+func WriteText(w: &mut Encoder, data: []u8)
+func WriteArray(w: &mut Encoder, count: u64)
+func WriteMap(w: &mut Encoder, pairs: u64)
+func WriteSimple(w: &mut Encoder, n: u8)
+func WriteBool(w: &mut Encoder, value: bool)
+func WriteNull(w: &mut Encoder)
+func WriteUndefined(w: &mut Encoder)
+func WriteF64(w: &mut Encoder, value: f64)
+func WriteF32(w: &mut Encoder, value: f32)
+func Written(w: &Encoder) -> []u8 ! CborErr
+func NewDecoder(data: []u8) -> Decoder
+func Next(r: &mut Decoder) -> Item ! CborErr
+func Finish(r: &Decoder) -> void ! CborErr
+func Validate(data: []u8) -> void ! CborErr
+```
+
+### std.base64
+
+`Encode` and `Decode` use the usual alphabet with `+` and `/`. The functions with `URL` in the name use `-` and `_`, for addresses and file names. `EncodedLen` and `DecodedMaxLen` say how large your buffer must be. The decoders refuse everything that is not exact Base64.
+
+```kuda
+pkg main
+
+import std.base64
+
+func main() uses /io/stdout:wo {
+    var space: [64]u8
+    let n = base64.Encode(b"Kuda!", space)
+    println("{}", space[0..n.val].as_str())
+
+    var back: [64]u8
+    let m = base64.Decode(space[0..n.val], back)
+    println("{} bytes, error {}", m.val, m.err)
+    println("{}", back[0..m.val].as_str())
+}
+```
+
+```text
+S3VkYSE=
+5 bytes, error 0
+Kuda!
+```
+
+- Errors of `Base64Err`: `BadLength`, `BadByte(usize)`, `Short`.
+
+```text
+func EncodedLen(n: usize) -> usize
+func DecodedMaxLen(n: usize) -> usize
+func Encode(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
+func Decode(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
+func EncodeURL(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
+func EncodeURLRaw(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
+func DecodeURL(src: []u8, mut dst: []mut u8) -> usize ! Base64Err
+```
+
+### std.wire
+
+A reader keeps its first error, so you can read several values and check once. `LE` means that the lowest byte comes first, and `BE` the highest. For a fixed layout, `@wire` structs are shorter: see [Types and wire layout](/docs/types-and-wire).
+
+```kuda
+pkg main
+
+import std.wire
+
+func read(data: []u8) -> u32 ! wire.WireErr {
+    var r = wire.NewByteReader(data)
+    let kind = wire.ReadU16BE(&mut r)
+    let size = wire.ReadU32LE(&mut r)
+    r.Check()?
+    return size + kind as u32
+}
+
+func main() uses /io/stdout:wo {
+    println("{}", read(b"\x00\x01\x05\x00\x00\x00") ?? 0)
+    println("{}", read(b"\x00\x01\x05") ?? 0)
+}
+```
+
+```text
+6
+0
+```
+
+- Types: `GsxmHeader`, `CellbinHeader`, `ByteReader`, `ByteWriter`.
+- Errors of `HeaderErr`: `Magic`, `Version(u32)`, `Size(u32)`, `Alignment(u64)`.
+- Errors of `WireErr`: `End`, `Overflow`, `Short`.
+- Errors of `CursorError`: `Ok`, `Eof`, `Overflow`.
+- Constants: `GSXM_MAGIC` = 1297634119, `GSXM_VERSION` = 1, `GSXM_ABI_VERSION` = 5.
+- Old names: `GsxmHeaderValid` (use `CheckGsxmHeader`), `CellbinHeaderValid` (use `CheckCellbinHeader`), `UvarintEncode` (use `EncodeUvarint`), `UvarintDecode` (use `DecodeUvarint`).
+
+```text
+func CheckGsxmHeader(hdr: GsxmHeader) -> void ! HeaderErr
+func CheckCellbinHeader(hdr: CellbinHeader) -> void ! HeaderErr
+func WirePageAlign4k(size: u64) -> u64
+func Crc32Ieee(data: []u8) -> u32
+func UvarintLen(v: u64) -> usize
+func EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8
+func DecodeUvarint(src: []u8) -> u64 ! WireErr
+func NewByteReader(data: []u8) -> ByteReader
+func NewByteWriter(mut data: []mut u8) -> ByteWriter
+func (r: &ByteReader) Check() -> void ! WireErr
+func (w: &ByteWriter) Written() -> []u8 ! WireErr
+func ReadU8(r: &mut ByteReader) -> u8
+func WriteU8(w: &mut ByteWriter, value: u8) -> bool
+func ReadI8(r: &mut ByteReader) -> i8
+func WriteI8(w: &mut ByteWriter, value: i8) -> bool
+func ReadU16LE(r: &mut ByteReader) -> u16
+func WriteU16LE(w: &mut ByteWriter, value: u16) -> bool
+func ReadI16LE(r: &mut ByteReader) -> i16
+func WriteI16LE(w: &mut ByteWriter, value: i16) -> bool
+func ReadU16BE(r: &mut ByteReader) -> u16
+func WriteU16BE(w: &mut ByteWriter, value: u16) -> bool
+func ReadI16BE(r: &mut ByteReader) -> i16
+func WriteI16BE(w: &mut ByteWriter, value: i16) -> bool
+func ReadU32LE(r: &mut ByteReader) -> u32
+func WriteU32LE(w: &mut ByteWriter, value: u32) -> bool
+func ReadI32LE(r: &mut ByteReader) -> i32
+func WriteI32LE(w: &mut ByteWriter, value: i32) -> bool
+func ReadF32LE(r: &mut ByteReader) -> f32
+func WriteF32LE(w: &mut ByteWriter, value: f32) -> bool
+func ReadU32BE(r: &mut ByteReader) -> u32
+func WriteU32BE(w: &mut ByteWriter, value: u32) -> bool
+func ReadI32BE(r: &mut ByteReader) -> i32
+func WriteI32BE(w: &mut ByteWriter, value: i32) -> bool
+func ReadF32BE(r: &mut ByteReader) -> f32
+func WriteF32BE(w: &mut ByteWriter, value: f32) -> bool
+func ReadU64LE(r: &mut ByteReader) -> u64
+func WriteU64LE(w: &mut ByteWriter, value: u64) -> bool
+func ReadI64LE(r: &mut ByteReader) -> i64
+func WriteI64LE(w: &mut ByteWriter, value: i64) -> bool
+func ReadF64LE(r: &mut ByteReader) -> f64
+func WriteF64LE(w: &mut ByteWriter, value: f64) -> bool
+func ReadU64BE(r: &mut ByteReader) -> u64
+func WriteU64BE(w: &mut ByteWriter, value: u64) -> bool
+func ReadI64BE(r: &mut ByteReader) -> i64
+func WriteI64BE(w: &mut ByteWriter, value: i64) -> bool
+func ReadF64BE(r: &mut ByteReader) -> f64
+func WriteF64BE(w: &mut ByteWriter, value: f64) -> bool
+func ReadUvarint(r: &mut ByteReader) -> u64
+func WriteUvarint(w: &mut ByteWriter, value: u64) -> bool
+func ReadZigZag(r: &mut ByteReader) -> i64
+func WriteZigZag(w: &mut ByteWriter, value: i64) -> bool
+func ReadBytes(r: &mut ByteReader) -> []u8
+func WriteBytes(w: &mut ByteWriter, data: []u8) -> bool
+```
+
+### std.decimal
+
+Amounts are whole numbers of the smallest unit. A rate is in basis points: 250 is 2.5 percent.
+
+```kuda
+pkg main
+
+import std.decimal
+
+func main() uses /io/stdout:wo {
+    let price: i64 = 1999
+    match decimal.Fee(price, 250) {
+        Result.Ok(cents) => println("2.5 percent of 19.99 is {} cents", cents),
+        _ => println("too large"),
+    }
+}
+```
+
+```text
+2.5 percent of 19.99 is 50 cents
+```
+
+- Types: `Dec64`.
+- Values of `RoundMode`: `Trunc`, `HalfUp`, `HalfEven`.
+- Errors of `DecimalErr`: `Scale`, `Overflow`, `NoParts`.
+- Old names: `Dec64Add` (use `Dec64.Add`), `Dec64Sub` (use `Dec64.Sub`), `FeeBpsI64` (use `Fee`), `DiscountBpsI64` (use `Discount`), `SplitEven` (use `Share`).
+
+```text
+func Dec64FromCents(cents: i64) -> Dec64
+func (a: Dec64) Add(b: Dec64) -> Dec64 ! DecimalErr
+func (a: Dec64) Sub(b: Dec64) -> Dec64 ! DecimalErr
+func Dec64IsZero(d: Dec64) -> bool
+func Dec64IsNegative(d: Dec64) -> bool
+func Comp3ByteLen(total_digits: u32) -> u32
+func RoundModeIsBankers(mode: RoundMode) -> bool
+func Fee(amount: i64, bps: i64) -> i64 ! DecimalErr
+func Discount(amount: i64, bps: i64) -> i64 ! DecimalErr
+func Share(total: i64, parts: i64) -> i64 ! DecimalErr
+func ClampScaled(v: i64, lo: i64, hi: i64) -> i64
+```
+
+### std.time
+
+The calendar is UTC from the year 0000 to 9999, without leap seconds. The current time comes from the built-in function `clock.wall_ns()`.
+
+```kuda
+pkg main
+
+import std.time
+
+func main() uses /io/stdout:wo {
+    let start = time.ParseTimestamp(b"2026-12-29T08:30:00Z")
+    guard start.err == 0 else {
+        println("not a time")
+        return
+    }
+    var space: [40]u8
+    let later = time.AddDuration(start.val, 5400s) ?? start.val
+    println("{}", later.FormatRFC3339(space) ?? b"")
+    println("leap year: {}", time.IsLeapYear(2028))
+
+    match time.ParseDate(b"2026-02-30") {
+        Result.Ok(_) => println("a date"),
+        _ => println("not a date"),
+    }
+}
+```
+
+```text
+2026-12-29T10:00:00Z
+leap year: true
+not a date
+```
+
+- Types: `CivilDate`, `Instant`.
+- Errors of `TimeErr`: `Syntax(usize)`, `Range`.
+- Old names: `DaysFromCivil` (use `CivilDate.Days`), `CivilFromDays` (use `DateFromDays`), `ParseISODate` (use `ParseDate`), `ParseRFC3339` (use `ParseTimestamp`), `ParseISO8601` (use `ParseInstant`), `FormatISODate` (use `CivilDate.FormatISO`), `FormatRFC3339` (use `Instant.FormatRFC3339`), `FormatISO8601` (use `Instant.FormatRFC3339`).
+
+```text
+func IsLeapYear(y: i64) -> bool
+func ValidDate(d: CivilDate) -> bool
+func (d: CivilDate) Days() -> ?i64
+func DateFromDays(days: i64) -> ?CivilDate
+func CivilFromDaysInto(days: i64, date: &mut CivilDate) -> bool
+func UnixUTC(seconds: i64, nanos: i64) -> ?Instant
+func AddDuration(t: Instant, nanos: i64) -> ?Instant
+func DurationBetween(a: Instant, b: Instant) -> ?i64
+func ParseDate(src: []u8) -> CivilDate ! TimeErr
+func ParseTimestamp(src: []u8) -> Instant ! TimeErr
+func ParseInstant(src: []u8) -> Instant ! TimeErr
+func (d: CivilDate) FormatISO(mut dst: []mut u8) -> ?[]u8
+func (t: Instant) FormatRFC3339(mut dst: []mut u8) -> ?[]u8
+func BeforeExpiry(now: i64, expires: i64) -> bool
+```
+
+## Lists, maps and order
+
+### std.collections
+
+You give each container its memory, so a full one says `false` and never grows in secret.
+
+The program at the top of this page uses a map and a list.
+
+- Types: `BitSet256`, `GenHandle`, `Slab64`, `TableKey`, `MapSlot<K, V>`, `Map<K, V>`, `Set<T>`, `OrderedMap<K, V>`, `SlabArena`, `ArenaBlock`, `Vec<T>`, `ArenaMap`, `TestingAllocator`, `Ring<T>`, `Deque<T>`, `GenIdx<T>`, `SlabSlot<T>`, `Slab<T>`, `SmallVec<T>`, `Heap<T>`, `List<T>`, `ArrayVec<T, const N: usize>`, `RingSegments<T>`, `Ring<T, const N: usize>`.
+- More types: `BitSet<const N: usize>`, `SmallVec<T, const N: usize>`.
+- Errors of `ArenaErr`: `Ok`, `OutOfMemory`, `InvalidArg`, `Full`, `NotFound`, `LeakDetected`, `UnexpectedAlloc`.
+
+`ArenaVecU8`, `ArenaVecU32`, `ArenaVecI64`, `ArenaVecF32` and `ArenaVecF64` are other names for `Vec` with that type. Each has the functions of `Vec` under its own name, such as `ArenaVecU8Push`.
+
+```text
 func BitsetInit(bs: &mut BitSet256)
 func BitsetSet(bs: &mut BitSet256, bit: u32)
 func BitsetClear(bs: &mut BitSet256, bit: u32)
@@ -170,28 +705,11 @@ func BitsetHas(bs: &BitSet256, bit: u32) -> bool
 func BitsetCount(bs: &BitSet256) -> u32
 func BitsetPopcount(bs: &BitSet256) -> u32
 func BitsetFirstSet(bs: &BitSet256) -> i32
-func Ring64Init(r: &mut Ring64)
-func RingLen(r: &Ring64) -> u32
-func RingIsFull(r: &Ring64) -> bool
-func Ring64Push(r: &mut Ring64, val: i64) -> bool
-func Ring64Pop(r: &mut Ring64) -> i64
 func Slab64Init(s: &mut Slab64)
 func SlabAlloc(s: &mut Slab64, val: i64) -> GenHandle
 func Slab64Has(s: &Slab64, h: GenHandle) -> bool
 func Slab64Get(s: &Slab64, h: GenHandle) -> i64
 func SlabFree(s: &mut Slab64, h: GenHandle) -> bool
-func MapInit(m: &mut HashMap64)
-func MapPut(m: &mut HashMap64, key: u64, val: i64) -> bool
-func MapHas(m: &HashMap64, key: u64) -> bool
-func MapGet(m: &HashMap64, key: u64) -> i64
-func MapDel(m: &mut HashMap64, key: u64) -> bool
-func MapLen(m: &HashMap64) -> u32
-func MapU64Init(m: &mut MapU64)
-func MapU64Len(m: &MapU64) -> u32
-func MapU64Put(m: &mut MapU64, key: u64, val: u64) -> bool
-func MapU64Has(m: &MapU64, key: u64) -> bool
-func MapU64Get(m: &MapU64, key: u64) -> u64
-func MapU64Del(m: &mut MapU64, key: u64) -> bool
 func TableInit<K, V>(m: &mut Map<K, V>, mut slots: []mut MapSlot<K, V>)
 func TableFind<K, V>(m: &Map<K, V>, key: K) -> usize
 func TableGet<K, V>(m: &Map<K, V>, key: K) -> MapSlot<K, V>
@@ -219,60 +737,15 @@ func VecClear<T>(v: &mut Vec<T>)
 func VecReserve<T>(v: &mut Vec<T>, a: &mut SlabArena, needed: usize) -> ArenaErr
 func VecSet<T>(v: &Vec<T>, a: &mut SlabArena, index: usize, value: T) -> ArenaErr
 func VecPush<T>(v: &mut Vec<T>, a: &mut SlabArena, value: T) -> ArenaErr
-func VecGet<T>(v: &Vec<T>, a: &SlabArena, index: usize) -> VecResult<T>
-func VecPop<T>(v: &mut Vec<T>, a: &SlabArena) -> VecResult<T>
-func ArenaVecU8Init(v: &mut ArenaVecU8)
-func ArenaVecU8Len(v: &ArenaVecU8) -> usize
-func ArenaVecU8Cap(v: &ArenaVecU8) -> usize
-func ArenaVecU8Clear(v: &mut ArenaVecU8)
-func ArenaVecU8Reserve(v: &mut ArenaVecU8, a: &mut SlabArena, needed: usize) -> ArenaErr
-func ArenaVecU8Set(v: &ArenaVecU8, a: &mut SlabArena, index: usize, value: u8) -> ArenaErr
-func ArenaVecU8Push(v: &mut ArenaVecU8, a: &mut SlabArena, value: u8) -> ArenaErr
-func ArenaVecU8Get(v: &ArenaVecU8, a: &SlabArena, index: usize) -> VecResult<u8>
-func ArenaVecU8Pop(v: &mut ArenaVecU8, a: &SlabArena) -> VecResult<u8>
-func ArenaVecU32Init(v: &mut ArenaVecU32)
-func ArenaVecU32Len(v: &ArenaVecU32) -> usize
-func ArenaVecU32Cap(v: &ArenaVecU32) -> usize
-func ArenaVecU32Clear(v: &mut ArenaVecU32)
-func ArenaVecU32Reserve(v: &mut ArenaVecU32, a: &mut SlabArena, needed: usize) -> ArenaErr
-func ArenaVecU32Set(v: &ArenaVecU32, a: &mut SlabArena, index: usize, value: u32) -> ArenaErr
-func ArenaVecU32Push(v: &mut ArenaVecU32, a: &mut SlabArena, value: u32) -> ArenaErr
-func ArenaVecU32Get(v: &ArenaVecU32, a: &SlabArena, index: usize) -> VecResult<u32>
-func ArenaVecU32Pop(v: &mut ArenaVecU32, a: &SlabArena) -> VecResult<u32>
-func ArenaVecI64Init(v: &mut ArenaVecI64)
-func ArenaVecI64Len(v: &ArenaVecI64) -> usize
-func ArenaVecI64Cap(v: &ArenaVecI64) -> usize
-func ArenaVecI64Clear(v: &mut ArenaVecI64)
-func ArenaVecI64Reserve(v: &mut ArenaVecI64, a: &mut SlabArena, needed: usize) -> ArenaErr
-func ArenaVecI64Set(v: &ArenaVecI64, a: &mut SlabArena, index: usize, value: i64) -> ArenaErr
-func ArenaVecI64Push(v: &mut ArenaVecI64, a: &mut SlabArena, value: i64) -> ArenaErr
-func ArenaVecI64Get(v: &ArenaVecI64, a: &SlabArena, index: usize) -> VecResult<i64>
-func ArenaVecI64Pop(v: &mut ArenaVecI64, a: &SlabArena) -> VecResult<i64>
-func ArenaVecF32Init(v: &mut ArenaVecF32)
-func ArenaVecF32Len(v: &ArenaVecF32) -> usize
-func ArenaVecF32Cap(v: &ArenaVecF32) -> usize
-func ArenaVecF32Clear(v: &mut ArenaVecF32)
-func ArenaVecF32Reserve(v: &mut ArenaVecF32, a: &mut SlabArena, needed: usize) -> ArenaErr
-func ArenaVecF32Set(v: &ArenaVecF32, a: &mut SlabArena, index: usize, value: f32) -> ArenaErr
-func ArenaVecF32Push(v: &mut ArenaVecF32, a: &mut SlabArena, value: f32) -> ArenaErr
-func ArenaVecF32Get(v: &ArenaVecF32, a: &SlabArena, index: usize) -> VecResult<f32>
-func ArenaVecF32Pop(v: &mut ArenaVecF32, a: &SlabArena) -> VecResult<f32>
-func ArenaVecF64Init(v: &mut ArenaVecF64)
-func ArenaVecF64Len(v: &ArenaVecF64) -> usize
-func ArenaVecF64Cap(v: &ArenaVecF64) -> usize
-func ArenaVecF64Clear(v: &mut ArenaVecF64)
-func ArenaVecF64Reserve(v: &mut ArenaVecF64, a: &mut SlabArena, needed: usize) -> ArenaErr
-func ArenaVecF64Set(v: &ArenaVecF64, a: &mut SlabArena, index: usize, value: f64) -> ArenaErr
-func ArenaVecF64Push(v: &mut ArenaVecF64, a: &mut SlabArena, value: f64) -> ArenaErr
-func ArenaVecF64Get(v: &ArenaVecF64, a: &SlabArena, index: usize) -> VecResult<f64>
-func ArenaVecF64Pop(v: &mut ArenaVecF64, a: &SlabArena) -> VecResult<f64>
+func VecGet<T>(v: &Vec<T>, a: &SlabArena, index: usize) -> ?T
+func VecPop<T>(v: &mut Vec<T>, a: &SlabArena) -> ?T
 func ArenaMapLen(m: &ArenaMap) -> usize
 func ArenaMapCap(m: &ArenaMap) -> usize
 func ArenaMapTombstones(m: &ArenaMap) -> usize
 func ArenaMapInit(m: &mut ArenaMap, a: &mut SlabArena, slots: usize) -> ArenaErr
 func ArenaMapReclaim(m: &mut ArenaMap, a: &mut SlabArena)
 func ArenaMapPut(m: &mut ArenaMap, a: &mut SlabArena, key: u64, value: u64) -> ArenaErr
-func ArenaMapGet(m: &ArenaMap, a: &SlabArena, key: u64) -> ArenaMapResult
+func ArenaMapGet(m: &ArenaMap, a: &SlabArena, key: u64) -> ?u64
 func ArenaMapHas(m: &ArenaMap, a: &SlabArena, key: u64) -> bool
 func ArenaMapDelete(m: &mut ArenaMap, a: &mut SlabArena, key: u64) -> ArenaErr
 func StringBufInit(b: &mut StringBuf)
@@ -295,126 +768,162 @@ func TestingAllocatorAssertNoLeaks(t: &TestingAllocator) -> ArenaErr
 func TestingAllocatorAssertZeroAlloc(t: &TestingAllocator) -> ArenaErr
 func RingInit<T>(r: &mut Ring<T>, mut data: []mut T)
 func RingPush<T>(r: &mut Ring<T>, x: T) -> ArenaErr
-func RingPop<T>(r: &mut Ring<T>) -> VecResult<T>
+func RingPop<T>(r: &mut Ring<T>) -> ?T
 func DequeInit<T>(d: &mut Deque<T>, mut data: []mut T)
 func DequePushBack<T>(d: &mut Deque<T>, x: T) -> ArenaErr
-func DequePopFront<T>(d: &mut Deque<T>) -> VecResult<T>
+func DequePopFront<T>(d: &mut Deque<T>) -> ?T
 func DequePushFront<T>(d: &mut Deque<T>, x: T) -> ArenaErr
-func DequePopBack<T>(d: &mut Deque<T>) -> VecResult<T>
+func DequePopBack<T>(d: &mut Deque<T>) -> ?T
 func SlabInit<T>(s: &mut Slab<T>, mut slots: []mut SlabSlot<T>) -> ArenaErr
 func SlabInsert<T>(s: &mut Slab<T>, x: T) -> GenIdx<T>
 func SlabHas<T>(s: &Slab<T>, id: GenIdx<T>) -> bool
-func SlabGet<T>(s: &Slab<T>, id: GenIdx<T>) -> VecResult<T>
+func SlabGet<T>(s: &Slab<T>, id: GenIdx<T>) -> ?T
 func SlabRemove<T>(s: &mut Slab<T>, id: GenIdx<T>) -> ArenaErr
 func SmallVecInit<T>(v: &mut SmallVec<T>)
 func SmallVecPush<T>(v: &mut SmallVec<T>, a: &mut SlabArena, x: T) -> ArenaErr
-func SmallVecGet<T>(v: &SmallVec<T>, a: &SlabArena, i: usize) -> VecResult<T>
+func SmallVecGet<T>(v: &SmallVec<T>, a: &SlabArena, i: usize) -> ?T
 func HeapInit<T>(h: &mut Heap<T>, mut data: []mut T)
 func HeapPush<T>(h: &mut Heap<T>, x: T) -> ArenaErr
-func HeapPop<T>(h: &mut Heap<T>) -> VecResult<T>
+func HeapPop<T>(h: &mut Heap<T>) -> ?T
 func Contains<T: Eq>(items: []T, want: T) -> bool
 func Max<T: Ord>(items: []T) -> ?T
-func (m: &mut Map<K, V>) Init(mut slots: []mut MapSlot<K, V>) { TableInit(m, slots) }
-func (m: &Map<K, V>) Len() -> usize { return m.count }
-func (m: &Map<K, V>) Has(key: K) -> bool { return TableFind(m, key) < m.slots.len }
+func (m: &mut Map<K, V>) Init(mut slots: []mut MapSlot<K, V>)
+func (m: &Map<K, V>) Len() -> usize
+func (m: &Map<K, V>) Has(key: K) -> bool
 func (m: &Map<K, V>) Get(key: K) -> ?V
-func (m: &mut Map<K, V>) Put(key: K, value: V) -> bool { return TablePut(m, key, value) }
-func (m: &mut Map<K, V>) Delete(key: K) -> bool { return TableDelete(m, key) }
-func (s: &mut Set<T>) Init(mut slots: []mut SetSlot<T>) { SetInit(s, slots) }
-func (s: &Set<T>) Len() -> usize { return s.table.count }
-func (s: &Set<T>) Has(key: T) -> bool { return SetHas(s, key) }
-func (s: &mut Set<T>) Insert(key: T) -> bool { return SetInsert(s, key) }
-func (s: &mut Set<T>) Delete(key: T) -> bool { return SetDelete(s, key) }
+func (m: &mut Map<K, V>) Put(key: K, value: V) -> bool
+func (m: &mut Map<K, V>) Delete(key: K) -> bool
+func (s: &mut Set<T>) Init(mut slots: []mut SetSlot<T>)
+func (s: &Set<T>) Len() -> usize
+func (s: &Set<T>) Has(key: T) -> bool
+func (s: &mut Set<T>) Insert(key: T) -> bool
+func (s: &mut Set<T>) Delete(key: T) -> bool
 func (m: &mut OrderedMap<K, V>) Init(mut slots: []mut MapSlot<K, V>, mut order: []mut usize) -> bool
-func (m: &OrderedMap<K, V>) Len() -> usize { return m.table.count }
-func (m: &OrderedMap<K, V>) Has(key: K) -> bool { return m.table.Has(key) }
-func (m: &OrderedMap<K, V>) Get(key: K) -> ?V { return m.table.Get(key) }
-func (m: &OrderedMap<K, V>) At(index: usize) -> MapSlot<K, V> { return OrderedMapAt(m, index) }
-func (m: &mut OrderedMap<K, V>) Put(key: K, value: V) -> bool { return OrderedMapPut(m, key, value) }
-func (m: &mut OrderedMap<K, V>) Delete(key: K) -> bool { return OrderedMapDelete(m, key) }
+func (m: &OrderedMap<K, V>) Len() -> usize
+func (m: &OrderedMap<K, V>) Has(key: K) -> bool
+func (m: &OrderedMap<K, V>) Get(key: K) -> ?V
+func (m: &OrderedMap<K, V>) At(index: usize) -> MapSlot<K, V>
+func (m: &mut OrderedMap<K, V>) Put(key: K, value: V) -> bool
+func (m: &mut OrderedMap<K, V>) Delete(key: K) -> bool
 func NewList<T>(mut data: []mut T) -> List<T>
-func (v: &List<T>) Len() -> usize { return v.count }
-func (v: &List<T>) Cap() -> usize { return v.data.len }
-func (v: &mut List<T>) Clear() { v.count = 0 }
-func (v: &List<T>) Items() -> []T { return v.data[0..v.count] }
-func (v: &mut List<T>) MutItems() -> []mut T { return v.data[0..v.count] }
+func (v: &List<T>) Len() -> usize
+func (v: &List<T>) Cap() -> usize
+func (v: &mut List<T>) Clear()
+func (v: &List<T>) Items() -> []T
+func (v: &mut List<T>) MutItems() -> []mut T
 func (v: &mut List<T>) Push(value: T) -> bool
 func (v: &mut List<T>) Extend(items: []T) -> bool
 func (v: &mut List<T>) Pop() -> ?T
 func (v: &mut List<T>) Remove(index: usize) -> ?T
 func (v: &mut List<T>) SwapRemove(index: usize) -> ?T
-func (v: &mut Vec<T>) Init() { VecInit(v) }
-func (v: &Vec<T>) Len() -> usize { return VecLen(v) }
-func (v: &Vec<T>) Cap() -> usize { return VecCap(v) }
-func (v: &mut Vec<T>) Clear() { VecClear(v) }
-func (v: &mut Vec<T>) Reserve(a: &mut SlabArena, needed: usize) -> ArenaErr { return VecReserve(v, a, needed) }
-func (v: &Vec<T>) Set(a: &mut SlabArena, index: usize, value: T) -> ArenaErr { return VecSet(v, a, index, value) }
-func (v: &mut Vec<T>) Push(a: &mut SlabArena, value: T) -> ArenaErr { return VecPush(v, a, value) }
-func (v: &Vec<T>) Get(a: &SlabArena, index: usize) -> VecResult<T> { return VecGet(v, a, index) }
-func (v: &mut Vec<T>) Pop(a: &SlabArena) -> VecResult<T> { return VecPop(v, a) }
-func (v: &mut SmallVec<T>) Init() { SmallVecInit(v) }
-func (v: &SmallVec<T>) Len() -> usize { return v.count }
-func (v: &mut SmallVec<T>) Push(a: &mut SlabArena, x: T) -> ArenaErr { return SmallVecPush(v, a, x) }
-func (v: &SmallVec<T>) Get(a: &SlabArena, i: usize) -> VecResult<T> { return SmallVecGet(v, a, i) }
-func (r: &mut Ring<T>) Init(mut data: []mut T) { RingInit(r, data) }
-func (r: &Ring<T>) Len() -> usize { return r.count }
-func (r: &Ring<T>) Cap() -> usize { return r.data.len }
-func (r: &mut Ring<T>) Push(x: T) -> ArenaErr { return RingPush(r, x) }
-func (r: &mut Ring<T>) Pop() -> VecResult<T> { return RingPop(r) }
-func (d: &mut Deque<T>) Init(mut data: []mut T) { DequeInit(d, data) }
-func (d: &Deque<T>) Len() -> usize { return d.ring.count }
-func (d: &Deque<T>) Cap() -> usize { return d.ring.data.len }
-func (d: &mut Deque<T>) PushBack(x: T) -> ArenaErr { return DequePushBack(d, x) }
-func (d: &mut Deque<T>) PopFront() -> VecResult<T> { return DequePopFront(d) }
-func (d: &mut Deque<T>) PushFront(x: T) -> ArenaErr { return DequePushFront(d, x) }
-func (d: &mut Deque<T>) PopBack() -> VecResult<T> { return DequePopBack(d) }
-func (h: &mut Heap<T>) Init(mut data: []mut T) { HeapInit(h, data) }
-func (h: &Heap<T>) Len() -> usize { return h.count }
-func (h: &Heap<T>) Cap() -> usize { return h.data.len }
-func (h: &mut Heap<T>) Push(x: T) -> ArenaErr { return HeapPush(h, x) }
-func (h: &mut Heap<T>) Pop() -> VecResult<T> { return HeapPop(h) }
-func (s: &mut Slab<T>) Init(mut slots: []mut SlabSlot<T>) -> ArenaErr { return SlabInit(s, slots) }
-func (s: &Slab<T>) Len() -> usize { return s.count }
-func (s: &Slab<T>) Cap() -> usize { return s.slots.len }
-func (s: &mut Slab<T>) Insert(x: T) -> GenIdx<T> { return SlabInsert(s, x) }
-func (s: &Slab<T>) Has(id: GenIdx<T>) -> bool { return SlabHas(s, id) }
-func (s: &Slab<T>) Get(id: GenIdx<T>) -> VecResult<T> { return SlabGet(s, id) }
-func (s: &mut Slab<T>) Remove(id: GenIdx<T>) -> ArenaErr { return SlabRemove(s, id) }
-func (v: &mut ArrayVec<T, N>) push(val: T) -> bool
-func (v: &mut ArrayVec<T, N>) pop() -> ?T
-func (v: &ArrayVec<T, N>) get(idx: usize) -> ?T
-func (v: &ArrayVec<T, N>) as_slice() -> []T
-func (v: &mut ArrayVec<T, N>) clear()
-func (r: &mut Ring<T, N>) push(val: T) -> bool
-func (r: &mut Ring<T, N>) pop() -> ?T
-func (r: &Ring<T, N>) peek() -> ?T
-func (r: &Ring<T, N>) segments() -> RingSegments<T>
-func (bs: &mut BitSet<N>) set(bit: usize)
-func (bs: &mut BitSet<N>) clear(bit: usize)
-func (bs: &BitSet<N>) test(bit: usize) -> bool
-func (bs: &BitSet<N>) count() -> u32
-func (bs: &mut BitSet<N>) union(other: &BitSet<N>)
-func (bs: &mut BitSet<N>) intersect(other: &BitSet<N>)
-func (v: &mut SmallVec<T, N>) attach_spill(mut buf: []mut T) -> bool
-func (v: &mut SmallVec<T, N>) push(val: T) -> bool
-func (v: &mut SmallVec<T, N>) pop() -> ?T
-func (v: &SmallVec<T, N>) as_slice() -> []T
+func (v: &mut Vec<T>) Init()
+func (v: &Vec<T>) Len() -> usize
+func (v: &Vec<T>) Cap() -> usize
+func (v: &mut Vec<T>) Clear()
+func (v: &mut Vec<T>) Reserve(a: &mut SlabArena, needed: usize) -> ArenaErr
+func (v: &Vec<T>) Set(a: &mut SlabArena, index: usize, value: T) -> ArenaErr
+func (v: &mut Vec<T>) Push(a: &mut SlabArena, value: T) -> ArenaErr
+func (v: &Vec<T>) Get(a: &SlabArena, index: usize) -> ?T
+func (v: &mut Vec<T>) Pop(a: &SlabArena) -> ?T
+func (v: &mut SmallVec<T>) Init()
+func (v: &SmallVec<T>) Len() -> usize
+func (v: &mut SmallVec<T>) Push(a: &mut SlabArena, x: T) -> ArenaErr
+func (v: &SmallVec<T>) Get(a: &SlabArena, i: usize) -> ?T
+func (r: &mut Ring<T>) Init(mut data: []mut T)
+func (r: &Ring<T>) Len() -> usize
+func (r: &Ring<T>) Cap() -> usize
+func (r: &mut Ring<T>) Push(x: T) -> ArenaErr
+func (r: &mut Ring<T>) Pop() -> ?T
+func (d: &mut Deque<T>) Init(mut data: []mut T)
+func (d: &Deque<T>) Len() -> usize
+func (d: &Deque<T>) Cap() -> usize
+func (d: &mut Deque<T>) PushBack(x: T) -> ArenaErr
+func (d: &mut Deque<T>) PopFront() -> ?T
+func (d: &mut Deque<T>) PushFront(x: T) -> ArenaErr
+func (d: &mut Deque<T>) PopBack() -> ?T
+func (h: &mut Heap<T>) Init(mut data: []mut T)
+func (h: &Heap<T>) Len() -> usize
+func (h: &Heap<T>) Cap() -> usize
+func (h: &mut Heap<T>) Push(x: T) -> ArenaErr
+func (h: &mut Heap<T>) Pop() -> ?T
+func (s: &mut Slab<T>) Init(mut slots: []mut SlabSlot<T>) -> ArenaErr
+func (s: &Slab<T>) Len() -> usize
+func (s: &Slab<T>) Cap() -> usize
+func (s: &mut Slab<T>) Insert(x: T) -> GenIdx<T>
+func (s: &Slab<T>) Has(id: GenIdx<T>) -> bool
+func (s: &Slab<T>) Get(id: GenIdx<T>) -> ?T
+func (s: &mut Slab<T>) Remove(id: GenIdx<T>) -> ArenaErr
 ```
 
-## `std.core` (`stdlib/core.kd`)
+### std.sort
 
-Core comparison, clamping, alignment, bit utilities, and invariant helpers.
+An order is a struct with a method `less`. For plain numbers there are ready functions, such as `SortI64`.
 
-### `std.core` types and constants
+```kuda
+pkg main
 
-```kuda no_check
-struct Pair<A, B>
-struct Box<T>
+import std.sort
+
+struct Player {
+    name: str,
+    points: i64,
+}
+
+struct MostPoints {}
+
+func (o: &MostPoints) less(a: Player, b: Player) -> bool {
+    return a.points > b.points
+}
+
+func main() uses /io/stdout:wo {
+    var players: [3]Player = [
+        Player.{ name: "Ada", points: 12 },
+        Player.{ name: "Grace", points: 40 },
+        Player.{ name: "Alan", points: 27 },
+    ]
+    let order = MostPoints.{  }
+    sort.SortBy(&order, players[..])
+    for p in players {
+        println("{} {}", p.points, p.name)
+    }
+}
 ```
 
-### `std.core` functions (21)
+```text
+40 Grace
+27 Alan
+12 Ada
+```
 
-```kuda no_check
+- Types: `OrderU32`, `OrderI64`, `OrderU64`, `OrderF64`, `EqualRun`.
+- Old names: `BinarySearch` (use `Search`).
+
+```text
+func Heapify<C, T>(order: &C, mut a: []mut T)
+func HeapPush<C, T>(order: &C, mut a: []mut T)
+func HeapPop<C, T>(order: &C, mut a: []mut T) -> usize
+func Partition<C, T>(order: &C, mut a: []mut T, pivot: T) -> usize
+func SortBy<C, T>(order: &C, mut a: []mut T)
+func PartialSortBy<C, T>(order: &C, mut a: []mut T, count: usize) -> bool
+func StableSortBy<C, T>(order: &C, mut a: []mut T, mut scratch: []mut T) -> bool
+func NthElement<C, T>(order: &C, mut a: []mut T, nth: usize) -> bool
+func LowerBound<C, T>(order: &C, a: []T, key: T) -> usize
+func UpperBound<C, T>(order: &C, a: []T, key: T) -> usize
+func Search<C, T>(order: &C, a: []T, key: T) -> ?usize
+func Dedup<C, T>(order: &C, mut a: []mut T) -> usize
+func SortU32(mut a: []mut u32)
+func SortI64(mut a: []mut i64)
+func SortU64(mut a: []mut u64)
+func SortF64(mut a: []mut f64)
+```
+
+### std.core
+
+Limits, alignment, additions that stop at the largest value, and tests for ASCII characters.
+
+- Types: `Pair<A, B>`, `Box<T>`.
+
+```text
 func Id<T>(x: T) -> T
 func MinI64(a: i64, b: i64) -> i64
 func MaxI64(a: i64, b: i64) -> i64
@@ -438,30 +947,407 @@ func IsAsciiSpace(b: u8) -> bool
 func ToLowerAscii(b: u8) -> u8
 ```
 
-## `std.crypto` (`stdlib/crypto.kd`)
+### std.task
 
-Constant-time SHA-256, HMAC-SHA256, HKDF, ChaCha20, Poly1305, and AEAD helpers.
+It checks the headers of two file formats for long tasks, `KDT1` and `KDJ1`, and adds up lists in a fixed order, so the result does not depend on the machine.
 
-### `std.crypto` types and constants
-
-```kuda no_check
-const HLC_LOGICAL_BITS: u32 = 20u32
-const HLC_LOGICAL_MASK: u64 = 0xfffffu64
-const HLC_PHYS_MASK: u64 = 0xfffffffffffu64
-const FNV64A_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
-const FNV64A_PRIME: u64 = 0x00000100000001b3u64
-const CRC32C_POLY_REV: u32 = 0x82f63b78u32
-struct Sha256Digest
-struct Sha256State
-struct SipState
-struct HybridLogicalClock
-struct Sha1Digest { bytes: [20]u8 }
-struct Sha1State
+```text
+func Crc32cUpdate(seed: u32, data: []u8) -> u32
+func Crc32cFinish(crc: u32) -> u32
+func Crc32c(data: []u8) -> u32
+func Kdt1HeaderLen() -> usize
+func Kdt1MaxFrameLen() -> usize
+func Kdt1MaxEnvLen() -> usize
+func Kdj1HeaderLen() -> usize
+func Kdt1ValidateHeader(data: []u8) -> bool
+func Kdj1RecordBytes(n: usize) -> usize
+func Kdj1ValidateHeader(data: []u8) -> bool
+func ParFoldLeafSumI64(xs: []i64) -> i64
+func ParFoldTreeSumI64(xs: []i64) -> i64
+func ParFoldLeafSumF64(xs: []f64) -> f64
+func ParFoldTreeSumF64(xs: []f64) -> f64
 ```
 
-### `std.crypto` functions (24)
+## Files and the network
 
-```kuda no_check
+### std.path
+
+It works on the text of a path and opens nothing. `IsSafeRel` says whether a path from outside stays in its folder.
+
+```kuda
+pkg main
+
+import std.path
+
+func main() uses /io/stdout:wo {
+    let p = b"notes/2026/../plan.md"
+    var space: [64]u8
+    println("{} {} {}", path.Basename(p), path.Stem(p), path.Ext(p))
+    let short = path.Normalize(p, space)
+    println("{}", short.val)
+    println("{} {}", path.IsSafeRel(b"a/b.txt"), path.IsSafeRel(b"../b.txt"))
+}
+```
+
+```text
+plan.md plan .md
+notes/plan.md
+true false
+```
+
+- Errors of `PathErr`: `Short`, `TooDeep`.
+- Old names: `Join` (use `JoinInto`), `Clean` (use `Normalize`).
+
+```text
+func ToSlash(p: str, mut dst: []mut u8) -> str
+func IsAbs(p: []u8) -> bool
+func Basename(p: []u8) -> []u8
+func Dirname(p: []u8) -> []u8
+func Ext(p: []u8) -> []u8
+func Stem(p: []u8) -> []u8
+func HasExt(p: []u8, want: []u8) -> bool
+func JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8
+func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr
+func IsSafeRel(p: []u8) -> bool
+```
+
+### std.fs
+
+The built-in functions `fs.open_ro`, `fs.pread` and so on need no import. This module has the same short name and would hide them, so import it under another name: `import std.fs as files`.
+
+`ReadFileAll` reads a whole file into your buffer, and fails with error 28 if it does not fit. `WriteFileAtomic` writes a new file and then gives it the name, so a reader sees the old content or the new one. `TempDir` makes a new folder in `/tmp`.
+
+- Types: `DirEntry`, `DirIter`.
+- Values of `EntryKind`: `Unknown`, `File`, `Dir`, `Symlink`, `Other`.
+
+```text
+func DirStart(it: &mut DirIter, raw: []u8)
+func DirNext(it: &mut DirIter) -> ?DirEntry
+func CopyFile(src: str, dst: str) -> !u64 uses /fs:rw
+func CopyExecutable(src: str, dst: str) -> !u64 uses /fs:rw
+func RemoveAll(root: str) -> !void uses /fs:rw
+func CopyTree(src: str, dst: str) -> !void uses /fs:rw
+func Sha256File(path: str, mut hexOut: []mut u8) -> !usize uses /fs:ro
+func ReadFileAll(path: str, mut dst: []mut u8) -> !usize uses /fs:ro
+func WriteFileAtomic(path: str, data: []u8) -> !usize uses /fs:rw, /rand:ro
+func TempDir(prefix: str, mut dst: []mut u8) -> !str uses /fs:rw, /rand:ro
+```
+
+### std.http
+
+[Web servers and pages](/docs/web-and-kdm) builds a server with it.
+
+- Types: `Message`, `ByteSpan`, `Request`, `Response`, `ChunkWriter`, `Listener`, `Deadline`, `Reader`, `FileTransfer`.
+- Values of `Method`: `Unknown`, `Get`, `Post`, `Put`, `Delete`, `Head`, `Options`, `Patch`.
+- Errors of `RequestErr`: `Malformed`, `Incomplete`.
+- Errors of `ReceiveErr`: `Closed`, `Timeout`, `TooLarge`.
+- Errors of `AcceptErr`: `Timeout`.
+- Errors of `FieldErr`: `Missing`, `BadEscape(usize)`, `Short`.
+- Errors of `RangeErr`: `Syntax`, `Unsatisfiable`.
+- Constants: `MAX_REQ_BYTES` = 16384, `METHOD_UNKNOWN` = 0, `METHOD_GET` = 1, `METHOD_POST` = 2, `METHOD_PUT` = 3, `METHOD_DELETE` = 4, `METHOD_HEAD` = 5, `METHOD_OPTIONS` = 6, `METHOD_PATCH` = 7.
+- Old names: `ByteRange` (use `Range`), `Query` (use `QueryValue`), `FormField` (use `FormValue`), `ReadReq` (use `Receive`), `ReadRequest` (use `Receive`), `Parse` (use `Decode`), `Request.Query` (use `Request.QueryValue`), `Request.Form` (use `Request.FormValue`), `Listener.Accept` (use `Listener.AcceptClient`).
+
+```text
+func MethodFromCode(code: usize) -> Method
+func MethodCode(m: Method) -> usize
+func ParseMethod(v: []u8) -> usize
+func IsHead(method: usize) -> bool
+func (m: Method) IsSafe() -> bool
+func SafeValue(v: []u8) -> bool
+func StatusText(code: usize) -> []u8
+func EscapeHTML(mut out: []mut u8, pos: usize, src: []u8) -> usize
+func StripQuery(target: []u8) -> []u8
+func Param1(prefix: []u8, path: []u8) -> ?[]u8
+func Param2First(prefix: []u8, path: []u8) -> ?[]u8
+func Param2Second(prefix: []u8, path: []u8) -> ?[]u8
+func Range(value: []u8, size: usize) -> ByteSpan ! RangeErr
+func Header(src: []u8, headersOff: usize, key: []u8) -> []u8
+func AcceptsEncoding(src: []u8, headersOff: usize, enc: []u8) -> bool
+func Cookie(cookieHeader: []u8, name: []u8) -> ?[]u8
+func QueryValue(target: []u8, key: []u8, mut out: []mut u8) -> []u8 ! FieldErr
+func FormValue(body: []u8, key: []u8, mut out: []mut u8) -> []u8 ! FieldErr
+func ParseWire(src: []u8) -> Message
+func After(timeoutMs: u32) -> Deadline uses /clock:ro
+func (d: &Deadline) RemainingMillis() -> i32 uses /clock:ro
+func (d: &Deadline) Write(fd: i32, data: []u8) -> !void uses /net:rw, /clock:ro
+func ParseRequest(fd: i32, raw: []u8, m: Message) -> Request
+func Receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw
+func ReceiveLimit(fd: i32, mut buf: []mut u8, timeoutMs: i32, maxBytes: usize) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw
+func ReceiveUntil(fd: i32, mut buf: []mut u8, deadline: Deadline) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw, /clock:ro
+func Decode(fd: i32, raw: []u8) -> Request ! RequestErr
+func (r: &Request) IsGet() -> bool
+func (r: &Request) IsPost() -> bool
+func (r: &Request) Is(want: Method, path: []u8) -> bool
+func (r: &Request) Prefix(want: Method, prefix: []u8) -> ?[]u8
+func (r: &Request) Param(prefix: []u8) -> ?[]u8
+func (r: &Request) Param2First(prefix: []u8) -> ?[]u8
+func (r: &Request) Param2Second(prefix: []u8) -> ?[]u8
+func (r: &Request) Header(name: []u8) -> []u8
+func (r: &Request) Host() -> []u8
+func (r: &Request) Cookies() -> []u8
+func (r: &Request) Cookie(name: []u8) -> ?[]u8
+func (r: &Request) QueryValue(key: []u8, mut out: []mut u8) -> []u8 ! FieldErr
+func (r: &Request) FormValue(key: []u8, mut out: []mut u8) -> []u8 ! FieldErr
+func (r: &Request) QueryEquals(key: []u8, want: []u8) -> bool
+func (r: &Request) QueryString() -> []u8
+func (r: &Request) AcceptsEncoding(enc: []u8) -> bool
+func (r: &Request) PeerIP(mut out: []mut u8) -> []u8 uses /net:rw
+func Head(mut out: []mut u8, code: usize, extraSecurity: []u8) -> usize
+func SendBytes(fd: i32, status: usize, mime: []u8, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func SendPlain(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func SendJSON(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func SendXML(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func SendRedirect(fd: i32, status: usize, location: []u8) -> bool uses /net:rw
+func SendNotModified(fd: i32, etag: []u8, cacheControl: []u8) -> bool uses /net:rw
+func StartChunkedHead(fd: i32, status: usize, mime: []u8, extraHeaders: []u8) -> bool uses /net:rw
+func SendChunk(fd: i32, data: []u8) -> bool uses /net:rw
+func EndChunks(fd: i32) -> bool uses /net:rw
+func StreamFile(fd: i32, path: str, mime: []u8, extraHeaders: []u8, headOnly: bool) -> bool uses /net:rw, /fs:ro
+func BeginFile(t: &mut FileTransfer, req: &Request, size: usize, mime: []u8, extra: []u8) -> bool
+func PumpFile(t: &mut FileTransfer, socket: i32, file: i32, mut scratch: []mut u8) -> i32 uses /net:rw, /fs:ro
+func FileDone(t: &FileTransfer) -> bool
+func SendFileStream(fd: i32, status: usize, mime: []u8, extraHeaders: []u8, filePath: str) -> bool uses /fs:ro, /net:rw
+func NewWriter(fd: i32) -> ChunkWriter
+func (w: &mut ChunkWriter) Flush() -> bool uses /net:rw
+func (w: &mut ChunkWriter) Write(data: []u8) uses /net:rw
+func (w: &mut ChunkWriter) WriteStr(s: str) uses /net:rw
+func (w: &mut ChunkWriter) WriteEsc(data: []u8) uses /net:rw
+func (w: &mut ChunkWriter) WriteByte(b: u8) uses /net:rw
+func (w: &mut ChunkWriter) WriteU64(v: u64) uses /net:rw
+func (w: &mut ChunkWriter) Finish() -> bool uses /net:rw
+func NewResponse(fd: i32, req: &Request) -> Response
+func (res: &Response) Send(status: usize, mime: []u8, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func (res: &Response) EmbeddedHTML(status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func (res: &Response) Text(status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func (res: &Response) OK(body: []u8) -> bool uses /net:rw
+func (res: &Response) HTML(status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func (res: &Response) JSON(status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func (res: &Response) XML(status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw
+func (res: &Response) Redirect(status: usize, location: []u8) -> bool uses /net:rw
+func (res: &Response) NotModified(etag: []u8, cacheControl: []u8) -> bool uses /net:rw
+func (res: &Response) BadRequest(msg: []u8) -> bool uses /net:rw
+func (res: &Response) Unauthorized(msg: []u8) -> bool uses /net:rw
+func (res: &Response) Forbidden(msg: []u8) -> bool uses /net:rw
+func (res: &Response) NotFound(msg: []u8) -> bool uses /net:rw
+func (res: &Response) MethodNotAllowed(allow: []u8) -> bool uses /net:rw
+func (res: &Response) PayloadTooLarge(msg: []u8) -> bool uses /net:rw
+func (res: &Response) TooManyRequests(msg: []u8) -> bool uses /net:rw
+func (res: &Response) InternalError(msg: []u8) -> bool uses /net:rw
+func (res: &Response) StartStream(status: usize, mime: []u8, extraHeaders: []u8) -> bool uses /net:rw
+func (res: &Response) StartHTML(status: usize, extraHeaders: []u8) -> bool uses /net:rw
+func (res: &Response) Writer() -> ChunkWriter
+func (res: &Response) StreamFile(path: str, mime: []u8, extraHeaders: []u8) -> bool uses /net:rw, /fs:ro
+func Bind(addr: str) -> !Listener uses /net:rw
+func (l: &Listener) AcceptClient(timeoutMs: i32) -> i32 ! (AcceptErr | Errno) uses /net:rw
+func (l: &Listener) LocalPort() -> !u16 uses /net:rw
+func (l: &Listener) Close() uses /net:rw
+func NowSeconds() -> i64 uses /clock:ro
+func NowMillis() -> i64 uses /clock:ro
+```
+
+### std.https
+
+Every connection checks the certificate of the server against the trust store of the system. Nothing turns that off.
+
+```kuda
+pkg main
+
+import std.https
+
+func main() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+    var client: https.Client
+    let status = https.Get(&mut client, b"https://example.com/")
+    if status.err != 0 {
+        println("{}", https.Reason(status))
+        return
+    }
+    var buf: [4096]u8
+    while true {
+        let n = https.Read(&mut client, buf) ?? 0
+        if n == 0 {
+            break
+        }
+        print("{}", buf[0..n].as_str())
+    }
+    https.Close(&mut client)
+}
+```
+
+- Types: `Client`, `Addresses`, `Request`, `Head`.
+- Values of `Part`: `Closed`, `Length`, `Chunks`, `UntilEnd`, `Done`.
+- Errors of `HttpErr`: `Url`, `Name`, `Head`, `HeadTooLarge`, `Status(u16)`, `Redirect`, `Body`.
+- `Do` and `Get` follow one redirect. When it goes to another host or port, only these fields of `extra_headers` go along: `Accept`, `Accept-Language`, `Content-Type`, `Content-Language`, `Content-Encoding` and `User-Agent`.
+
+```text
+func DoFrom(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8, roots: []u8, address: str) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
+func Do(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
+func GetFrom(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
+func Get(c: &mut Client, url: []u8) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
+func Read(c: &mut Client, out: []mut u8) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro
+func Close(c: &mut Client) uses /net:rw, /clock:ro
+func Host(c: &Client) -> []u8
+func ResponseHeader(c: &Client, name: []u8) -> []u8
+func Reason(r: usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno)) -> str
+```
+
+### std.url
+
+`Parse` takes an address with `http`, `https` or `unix` apart. The parts are pieces of your text, so nothing is copied. An address with a user name or a password is refused. `QueryParam` gives a value as it stands in the address, and `PercentDecode` turns `%20` and the like back into bytes.
+
+```kuda
+pkg main
+
+import std.url
+
+func main() uses /io/stdout:wo {
+    let u = url.Parse("https://example.com/notes?page=2&sort=new")
+    if u.err != 0 {
+        println("not an address")
+        return
+    }
+    println("{} {} {}", u.val.scheme, u.val.host, u.val.port)
+    println("{}", u.val.path)
+    println("{}", url.QueryParam(u.val.query, "page") ?? "1")
+}
+```
+
+```text
+https example.com 443
+/notes
+2
+```
+
+- Types: `URL`.
+- Errors of `UrlErr`: `Empty`, `InvalidScheme`, `InvalidHost`, `InvalidPort`, `InvalidEscape`, `BufferTooSmall`.
+
+```text
+func Parse(raw: str) -> URL ! UrlErr
+func QueryParam(query: str, key: str) -> ?str
+func PercentEncode(src: []u8, mut dst: []mut u8) -> usize ! UrlErr
+func PercentDecode(src: []u8, mut dst: []mut u8) -> usize ! UrlErr
+```
+
+### std.tls
+
+`std.https` uses it. It has one key exchange, X25519, and one cipher suite, `TLS_CHACHA20_POLY1305_SHA256`. It has no earlier version, no session resumption, no early data and no client certificate. Nothing turns off the check of the certificate.
+
+:::warning
+Nobody outside this project has reviewed this code.
+:::
+
+- Types: `Keys`, `Conn`, `Writer`, `Reader`.
+- Values of `Phase`: `Idle`, `Hello`, `Extensions`, `Certificates`, `Proof`, `Finish`, `Open`, `Closed`, `Failed`.
+- Errors of `TlsErr`: `Random`, `Host`, `Truncated`, `Record`, `BadRecord`, `Message`, `Unexpected`, `Version`, `CipherSuite`, `Retry`, `KeyShare`, `Extension`, `Scheme`, `BadSignature`, `BadFinished`, `NoCertificate`, `ClientCertificate`, `TooLarge`, `Alert(u8)`.
+
+```text
+func HkdfExtract(salt: []u8, secret: []u8, out: []mut u8) -> bool
+func HkdfExpand(key: []u8, info: []u8, out: []mut u8) -> bool
+func ExpandLabel(secret: []u8, label: []u8, context: []u8, out: []mut u8) -> bool
+func HandshakeSecret(shared: []u8, out: []mut u8) -> bool
+func MasterSecret(handshake: []u8, out: []mut u8) -> bool
+func FinishedMac(secret: []u8, transcript: []u8, out: []mut u8) -> bool
+func RecordNonce(iv: []u8, sequence: u64, out: []mut u8)
+func Pending(c: &Conn) -> []u8
+func Sent(c: &mut Conn)
+func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr
+func Clear(c: &mut Conn)
+func Take(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr)
+func Data(c: &mut Conn, out: []mut u8) -> usize
+func IsOpen(c: &Conn) -> bool
+func Random(out: []mut u8) -> void ! TlsErr
+func Connect(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro
+func Read(c: &mut Conn, fd: i32, out: []mut u8) -> usize ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro
+func Write(c: &mut Conn, fd: i32, data: []u8) -> void ! (TlsErr | Errno) uses /net:rw, /clock:ro
+func Close(c: &mut Conn, fd: i32) uses /net:rw, /clock:ro
+```
+
+### std.tar
+
+It works on one piece at a time, so the archive does not have to fit into memory. It opens no file: you get each entry and then its data.
+
+- Types: `Step`, `Reader`.
+- Values of `Kind`: `File`, `Folder`, `Link`.
+- Values of `Event`: `More`, `Entry`, `Data`, `End`.
+- Values of `State`: `Header`, `Data`, `Padding`, `Pax`, `Global`, `LongPath`, `LongLink`, `End`.
+- Values of `Field`: `Unknown`, `Path`, `Link`, `Size`, `Comment`.
+- Errors of `TarErr`: `Magic`, `Checksum`, `Number`, `Type(u8)`, `Size`, `Extended`, `Long`, `Empty`, `Zero`, `Absolute`, `Part`, `Target`, `Truncated`, `Extra`.
+
+```text
+func Start(t: &mut Reader)
+func Path(t: &Reader) -> []u8
+func Target(t: &Reader) -> []u8
+func Comment(t: &Reader) -> []u8
+func CheckPath(path: []u8) -> void ! TarErr
+func Inside(path: []u8, target: []u8) -> bool
+func Next(t: &mut Reader, input: []u8) -> Step ! TarErr
+func Finish(t: &Reader) -> Step ! TarErr
+func Reason(r: Step ! TarErr) -> str
+```
+
+### std.flate
+
+It also works on one piece at a time. It does not pack.
+
+- Types: `Code`, `Reader`.
+- Values of `State`: `Head`, `Block`, `StoredHead`, `Stored`, `Counts`, `CodeLengths`, `Lengths`, `Symbols`, `Trailer`, `Done`.
+- Errors of `FlateErr`: `Header`, `Method`, `HeaderSum`, `BlockType`, `StoredLength`, `Lengths`, `Code`, `Distance`, `Sum`, `Length`, `Truncated`, `Extra`, `Short`.
+
+```text
+func StartGzip(z: &mut Reader)
+func StartRaw(z: &mut Reader)
+func Next(z: &mut Reader, input: []u8) -> usize ! FlateErr
+func Output(z: &Reader) -> []u8
+func Finish(z: &Reader) -> usize ! FlateErr
+func Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr
+func Reason(r: usize ! FlateErr) -> str
+```
+
+### std.plan9
+
+9P is the file protocol of the operating system Plan 9.
+
+- Types: `P9Header`, `P9Qid`.
+- Values of `OpenMode`: `Read`, `Write`, `RdWr`, `Append`.
+- Constants: `MOUNT_REPL` = 1, `MOUNT_BEFORE` = 2, `MOUNT_AFTER` = 4, `MOUNT_READONLY` = 8, `P9_TVERSION` = 100, `P9_TATTACH` = 104, `P9_TWALK` = 110, `P9_TLOPEN` = 12, `P9_TREAD` = 116, `P9_TWRITE` = 118, `P9_TCLUNK` = 120, `P9_QTFILE` = 0, `P9_QTDIR` = 128.
+
+```text
+func P9IsDir(qid: P9Qid) -> bool
+func P9ModeAllowsWrite(mode: OpenMode) -> bool
+```
+
+## Security
+
+### std.crypto
+
+Compare secrets with `ConstTimeEq` or `ConstantTimeEq`, which do the same: for two texts of one length they look at every byte, also after a difference. SHA-1, CRC-32C and FNV are here for old formats and for checksums. They do not protect against an attacker.
+
+```kuda
+pkg main
+
+import std.crypto
+
+func main() uses /io/stdout:wo {
+    var digest: [32]u8
+    crypto.Sha256Into(b"kuda", digest)
+    println("the first byte is {}", digest[0])
+
+    var tag: [32]u8
+    var other: [32]u8
+    crypto.HmacSha256Into(b"a secret key", b"a message", tag)
+    crypto.HmacSha256Into(b"a secret key", b"b message", other)
+    println("same: {}", crypto.ConstTimeEq(tag, other))
+}
+```
+
+```text
+the first byte is 26
+same: false
+```
+
+- Types: `Sha256Digest`, `Sha256State`, `SipState`, `HybridLogicalClock`, `Sha1Digest`, `Sha1State`.
+- Constants: `HLC_LOGICAL_BITS` = 20, `HLC_LOGICAL_MASK` = 1048575, `HLC_PHYS_MASK` = 17592186044415, `FNV64A_OFFSET_BASIS` = 14695981039346656037, `FNV64A_PRIME` = 1099511628211, `CRC32C_POLY_REV` = 2197175160.
+
+```text
 func Sha256Init(st: &mut Sha256State)
 func Sha256Update(st: &mut Sha256State, data: []u8)
 func Sha256Final(st: &mut Sha256State, out: &mut Sha256Digest)
@@ -478,6 +1364,7 @@ func HlcLogical(ts: u64) -> u32
 func HlcTick(prev: u64, now_ms: u64) -> u64
 func HlcMerge(local: u64, remote: u64, now_ms: u64) -> u64
 func ConstTimeEq(a: []u8, b: []u8) -> bool
+func ConstantTimeEq(a: []u8, b: []u8) -> bool
 func Sha1Init(st: &mut Sha1State)
 func Sha1Update(st: &mut Sha1State, data: []u8)
 func Sha1Final(st: &mut Sha1State, out: &mut Sha1Digest)
@@ -485,112 +1372,203 @@ func Sha1Oneshot(data: []u8, out: &mut Sha1Digest)
 func HmacSha256(key: []u8, msg: []u8, out: &mut Sha256Digest)
 func Sha1Into(data: []u8, mut out: []mut u8) -> bool
 func HmacSha256Into(key: []u8, msg: []u8, mut out: []mut u8) -> bool
+func HmacSha256Hex(key: []u8, msg: []u8, mut hexOut: []mut u8) -> !usize
 func Sha256Into(data: []u8, mut out: []mut u8) -> bool
 ```
 
-## `std.decimal` (`stdlib/decimal.kd`)
+### std.aead
 
-Exact 128-bit scaled fixed-point `Dec128` arithmetic compatible with financial ledgers.
+ChaCha20-Poly1305 (RFC 8439). `Seal` encrypts all of the buffer but its last 16 bytes, and writes a tag there. `Open` returns `false` when somebody changed the message.
 
-### `std.decimal` types and constants
+:::warning
+Never use a nonce twice with one key.
+:::
 
-```kuda no_check
-enum RoundMode : u8
-struct Dec64
-enum DecimalErr
+- Types: `Poly1305`.
+- Constants: `KEY_BYTES` = 32, `NONCE_BYTES` = 12, `TAG_BYTES` = 16.
+
+```text
+func ChaCha20Block(key: []u8, counter: u32, nonce: []u8, out: []mut u8)
+func ChaCha20Xor(key: []u8, counter: u32, nonce: []u8, data: []mut u8)
+func Poly1305Begin(p: &mut Poly1305, key: []u8)
+func Poly1305End(p: &Poly1305, tag: []mut u8)
+func Poly1305Tag(key: []u8, data: []u8, tag: []mut u8)
+func Seal(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) -> bool
+func Open(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) -> bool
 ```
 
-### `std.decimal` functions (11)
+### std.sha512
 
-```kuda no_check
-func Dec64FromCents(cents: i64) -> Dec64
-func (a: Dec64) Add(b: Dec64) -> Dec64 ! DecimalErr
-func (a: Dec64) Sub(b: Dec64) -> Dec64 ! DecimalErr
-func Dec64IsZero(d: Dec64) -> bool
-func Dec64IsNegative(d: Dec64) -> bool
-func Comp3ByteLen(total_digits: u32) -> u32
-func RoundModeIsBankers(mode: RoundMode) -> bool
-func Fee(amount: i64, bps: i64) -> i64 ! DecimalErr
-func Discount(amount: i64, bps: i64) -> i64 ! DecimalErr
-func Share(total: i64, parts: i64) -> i64 ! DecimalErr
-func ClampScaled(v: i64, lo: i64, hi: i64) -> i64
+`Begin384` or `Begin512`, `Update` for each piece, `Finish`. `Sha512Into` does it in one call.
+
+- Types: `State`.
+
+```text
+func Begin384(st: &mut State)
+func Begin512(st: &mut State)
+func Update(st: &mut State, data: []u8)
+func Finish(st: &mut State, out: []mut u8) -> bool
+func Sha384Into(data: []u8, out: []mut u8) -> bool
+func Sha512Into(data: []u8, out: []mut u8) -> bool
 ```
 
-### `std.decimal` deprecated functions (5)
+### std.x25519
 
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `Dec64Add` | `Dec64.Add` | ignores a second scale and wraps |
-| `Dec64Sub` | `Dec64.Sub` | ignores a second scale and wraps |
-| `FeeBpsI64` | `Fee` | wraps |
-| `DiscountBpsI64` | `Discount` | wraps |
-| `SplitEven` | `Share` | `0`, also for a share of 0 |
+The X25519 key exchange (RFC 7748). `Public` makes your public key from the private one, and `Shared` gives both sides the same secret.
 
-## `std.json` (`stdlib/json.kd`)
+- Constants: `KEY_BYTES` = 32.
 
-Zero-allocation streaming RFC 8259 JSON scanner and buffered writer.
-
-### `std.json` types and constants
-
-```kuda no_check
-struct JsonBuf
-struct JsonSpan
-struct JsonI64
-struct JsonBool
-enum JsonWriteErr
-enum JsonErr
-enum KeyErr
+```text
+func Shared(out: []mut u8, private: []u8, peer: []u8) -> bool
+func Public(out: []mut u8, private: []u8) -> bool
 ```
 
-### `std.json` functions (18)
+### std.x509
 
-```kuda no_check
-func JsonInit(cap: usize) -> JsonBuf
-func JsonText(w: &JsonBuf, out: []u8) -> []u8 ! JsonWriteErr
-func ObjBegin(w: &mut JsonBuf, mut out: []mut u8)
-func ObjEnd(w: &mut JsonBuf, mut out: []mut u8)
-func ArrBegin(w: &mut JsonBuf, mut out: []mut u8)
-func ArrEnd(w: &mut JsonBuf, mut out: []mut u8)
-func Key(w: &mut JsonBuf, mut out: []mut u8, name: []u8)
-func StrVal(w: &mut JsonBuf, mut out: []mut u8, val: []u8)
-func U64Val(w: &mut JsonBuf, mut out: []mut u8, val: u64)
-func I64Val(w: &mut JsonBuf, mut out: []mut u8, val: i64)
-func BoolVal(w: &mut JsonBuf, mut out: []mut u8, val: bool)
-func NullVal(w: &mut JsonBuf, mut out: []mut u8)
-func SkipWs(data: []u8, pos: usize) -> usize
-func ReadString(data: []u8, pos: usize) -> JsonSpan ! JsonErr
-func ReadBool(data: []u8, pos: usize) -> JsonBool ! JsonErr
-func ReadI64(data: []u8, pos: usize) -> JsonI64 ! JsonErr
-func ReadValue(data: []u8, pos: usize) -> JsonSpan ! JsonErr
-func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr)
+`Verify` checks the chain of a TLS server and refuses what it does not know. It does not ask whether a certificate was revoked.
+
+- Types: `PublicKey`, `Certificate`, `Der`, `Search`.
+- Values of `KeyKind`: `Other`, `Rsa`, `P256`, `P384`.
+- Values of `Algorithm`: `Other`, `Pkcs1Sha256`, `Pkcs1Sha384`, `PssSha256`, `PssSha384`, `EcdsaSha256`, `EcdsaSha384`.
+- Errors of `CertErr`: `Syntax`, `Version`, `Algorithm`, `Key`, `CriticalExtension`, `NameConstraints`, `Expired`, `NotYetValid`, `HostName`, `Purpose`, `NotAuthority`, `PathLength`, `BadSignature`, `SelfSigned`, `UnknownRoot`, `TooLong`.
+- Errors of `StoreErr`: `Unsupported`, `Missing`.
+- Constants: `STORE_PATH` = `/etc/ssl/certs/ca-certificates.crt`, `MAX_CHAIN` = 10.
+
+```text
+func Parse(der: []u8) -> Certificate ! CertErr
+func CheckSignature(key: &PublicKey, algorithm: Algorithm, message: []u8, signature: []u8) -> void ! CertErr
+func ValidHost(host: []u8) -> bool
+func NextPem(text: []u8, at: &mut usize, out: []mut u8) -> ?usize
+func SystemRoots() -> []u8 ! StoreErr uses /fs:ro
+func Verify(chain: [][]u8, host: []u8, roots: []u8, now: i64) -> PublicKey ! CertErr
 ```
 
-### `std.json` deprecated functions (5)
+### std.ec
 
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `ScanString` | `ReadString` | `none` |
-| `ScanBool` | `ReadBool` | `none` |
-| `ScanI64` | `ReadI64` | `none` |
-| `SkipValue` | `ReadValue` | `0` |
-| `FindFieldValue` | `Field` | `none` |
+For the curves P-256 and P-384. It only checks signatures and does not make them.
 
-## `std.math` (`stdlib/math.kd`)
+- Types: `Field`, `Point`.
+- Values of `Curve`: `P256`, `P384`.
 
-Deterministic libm-free scalar math (`ExpF64`, `LogF64`, trig, rounding, IEEE-754 bit helpers).
-
-### `std.math` types and constants
-
-```kuda no_check
-struct FrexpResultF64
-struct FrexpResultF32
-struct SinCosResultF64
-struct SinCosResultF32
+```text
+func Size(c: Curve) -> usize
+func ValidKey(c: Curve, key: []u8) -> bool
+func Verify(c: Curve, key: []u8, hash: []u8, r: []u8, s: []u8) -> bool
 ```
 
-### `std.math` functions (83)
+### std.rsa
 
-```kuda no_check
+PKCS #1 v1.5 and PSS, with SHA-256 or SHA-384. It only checks signatures.
+
+- Constants: `MIN_BITS` = 2048, `MAX_BITS` = 4096.
+
+```text
+func ValidKey(modulus: []u8, exponent: []u8) -> bool
+func VerifyPkcs1(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool
+func VerifyPss(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool
+```
+
+### std.bigmod
+
+For signature checks with up to 4,096 bits.
+
+:::warning
+The time of these functions depends on the values. Do not use them with a private key.
+:::
+
+- Types: `Modulus`.
+
+```text
+func Trim(b: []u8) -> []u8
+func Read(b: []u8, out: []mut u32) -> bool
+func Write(a: []u32, out: []mut u8)
+func Less(a: []u32, b: []u32) -> bool
+func IsZero(a: []u32) -> bool
+func Same(a: []u32, b: []u32) -> bool
+func Add(m: &Modulus, a: []u32, b: []u32, out: []mut u32)
+func Sub(m: &Modulus, a: []u32, b: []u32, out: []mut u32)
+func Mul(m: &Modulus, a: []u32, b: []u32, out: []mut u32)
+func Enter(m: &Modulus, a: []u32, out: []mut u32)
+func Leave(m: &Modulus, a: []u32, out: []mut u32)
+func Power(m: &Modulus, a: []u32, exponent: []u8, out: []mut u32)
+func Set(m: &mut Modulus, b: []u8) -> bool
+```
+
+### std.pqc
+
+Two machines agree on a key with ML-KEM-768 (FIPS 203), a method that is meant to resist quantum computers. One side makes a pair of keys with `MlKem768KeyGen`, the other side calls `MlKem768Encaps` with the public one, and `MlKem768Decaps` gives the first side the same secret. The functions with `X25519MlKem768` in the name add the older X25519 method. The module also has SHA3, SHAKE, choices without a branch, and intervals.
+
+:::warning
+Nobody has measured that these functions take the same time for each secret. Do not rely on them for secret keys.
+:::
+
+- Types: `IntervalI64`, `IntervalF64`.
+- Constants: `MLKEM_Q` = 3329, `MLKEM_QINV` = -3327, `MLKEM_NINV` = 3303, `MLKEM768_K` = 3, `MLKEM768_ETA1` = 2, `MLKEM768_ETA2` = 2, `MLKEM768_DU` = 10, `MLKEM768_DV` = 4, `MLKEM768_PK_BYTES` = 1184, `MLKEM768_SK_BYTES` = 2400, `MLKEM768_CT_BYTES` = 1088, `MLKEM768_SS_BYTES` = 32, `MLKEM768_D_BYTES` = 32, `MLKEM768_Z_BYTES` = 32, `MLKEM768_M_BYTES` = 32.
+- More constants: `X25519MLKEM768_PK_BYTES` = 1216, `X25519MLKEM768_SK_BYTES` = 2432, `X25519MLKEM768_CT_BYTES` = 1120, `X25519MLKEM768_SS_BYTES` = 64.
+
+```text
+func CtSelectU32(mask: u32, a: u32, b: u32) -> u32
+func CtSelectI16(mask: i32, a: i16, b: i16) -> i16
+func CtLtU32(a: u32, b: u32) -> u32
+func CtEqU64(a: u64, b: u64) -> u64
+func CtEqBytes32(a: []u8, b: []u8) -> u64
+func KeccakF1600(mut st: []mut u64)
+func Sha3256Oneshot(msg: []u8, mut st: []mut u64, st_ro: []u64, mut out32: []mut u8)
+func Sha3512Oneshot(msg: []u8, mut st: []mut u64, st_ro: []u64, mut out64: []mut u8)
+func Shake256Squeeze(msg: []u8, mut st: []mut u64, st_ro: []u64, mut out: []mut u8, out_len: usize)
+func Shake128Squeeze(msg: []u8, mut st: []mut u64, st_ro: []u64, mut out: []mut u8, out_len: usize)
+func BarrettReduce(a: i16) -> i16
+func MontgomeryReduce(a: i32) -> i16
+func Ntt256(mut r: []mut i16, r_ro: []i16)
+func InvNtt256(mut r: []mut i16, r_ro: []i16)
+func MlKem768KeyGenInternal(d: []u8, z: []u8, mut ek_out: []mut u8, mut dk_out: []mut u8) -> bool
+func MlKem768EncapsInternal(ek: []u8, m: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool
+func MlKem768Decaps(dk: []u8, ct: []u8, mut ss_out: []mut u8) -> bool
+func MlKem768KeyGen(mut ek_out: []mut u8, mut dk_out: []mut u8) -> bool uses /rand:ro
+func MlKem768Encaps(ek: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro
+func X25519MlKem768KeyGenInternal(mlkem_d: []u8, mlkem_z: []u8, x25519_sk: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8) -> bool
+func X25519MlKem768EncapsInternal(pk: []u8, mlkem_m: []u8, x25519_eph_sk: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool
+func X25519MlKem768Decaps(sk: []u8, ct: []u8, mut ss_out: []mut u8) -> bool
+func X25519MlKem768KeyGen(mut pk_out: []mut u8, mut sk_out: []mut u8) -> bool uses /rand:ro
+func X25519MlKem768Encaps(pk: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro
+func HybridCombineSha3256(ss64: []u8, mut out32: []mut u8) -> bool
+func IvI64Add(a: IntervalI64, b: IntervalI64) -> IntervalI64
+func IvI64Sub(a: IntervalI64, b: IntervalI64) -> IntervalI64
+func IvI64Mul(a: IntervalI64, b: IntervalI64) -> IntervalI64
+func IvI64Contains(iv: IntervalI64, x: i64) -> bool
+func IvF64Add(a: IntervalF64, b: IntervalF64) -> IntervalF64
+func IvF64Sub(a: IntervalF64, b: IntervalF64) -> IntervalF64
+func IvF64Mul(a: IntervalF64, b: IntervalF64) -> IntervalF64
+func IvF64Contains(iv: IntervalF64, x: f64) -> bool
+```
+
+## Numbers and graphics
+
+### std.math
+
+`math.sqrt`, `math.sin`, `math.floor` and some others are built in and need no import. [SIMD and math](/docs/simd-and-math) explains the choice.
+
+```kuda
+pkg main
+
+import std.math
+
+func main() uses /io/stdout:wo {
+    println("{}", math.ExpF64(1.0))
+    println("{}", math.LogF64(10.0))
+}
+```
+
+```text
+2.718282
+2.302585
+```
+
+- Types: `FrexpResultF64`, `FrexpResultF32`, `SinCosResultF64`, `SinCosResultF32`.
+
+These eight are in the module but do not build yet, because they need a step that the compiler refuses with `KD2415`: `FmaF64`, `FmaF32`, `SinPiF64`, `CosPiF64`, `SinPiF32`, `CosPiF32`, `SinTurnsF64` and `SinTurnsF32`.
+
+```text
 func IsFiniteF32(x: f32) -> bool
 func IsFiniteF64(x: f64) -> bool
 func IsNaNF32(x: f32) -> bool
@@ -676,27 +1654,59 @@ func CoshF32(x: f32) -> f32
 func TanhF32(x: f32) -> f32
 ```
 
-## `std.math3d` (`stdlib/math3d.kd`)
+### std.sci
 
-Vectors, quaternions, 4x4 matrices, projections, and transforms for graphics and simulation.
+Sums that lose little precision, mean and variance, FFT, resampling and more.
 
-### `std.math3d` types and constants
+- Types: `TensorShape2D`, `Dual64`, `Vec3`, `WelfordState`.
+- Values of `MemOrder`: `RowMajor`, `ColMajor`.
+- Values of `IndexBase`: `ZeroBased`, `OneBased`.
 
-```kuda no_check
-const FX_ONE: i64 = 65536
-const FX_HALF_PI: i64 = 102944
-const FX_PI: i64 = 205887
-const FX_TWO_PI: i64 = 411775
-struct Vec3f
-struct Quat
-struct Mat4f
-struct AABB3f
-struct Vec3Fx
+```text
+func TensorNumel2d(shape: TensorShape2D) -> u64
+func TensorOffset2d(shape: TensorShape2D, row: u64, col: u64) -> u64
+func DotF32Slice(a: []f32, b: []f32) -> f32
+func AxpyF32Slice(alpha: f32, x: []f32, mut y: []mut f32)
+func DualAdd(a: Dual64, b: Dual64) -> Dual64
+func DualMul(a: Dual64, b: Dual64) -> Dual64
+func SmoothstepF64(edge0: f64, edge1: f64, x: f64) -> f64
+func DotF64(a: []f64, b: []f64) -> f64
+func SumF64(xs: []f64) -> f64
+func MeanF64(xs: []f64) -> f64
+func L2SqF64(xs: []f64) -> f64
+func HypotF64(x: f64, y: f64) -> f64
+func HypotF32(x: f32, y: f32) -> f32
+func ModF64(x: f64, y: f64) -> f64
+func RemainderF64(x: f64, y: f64) -> f64
+func ModF32(x: f32, y: f32) -> f32
+func RemainderF32(x: f32, y: f32) -> f32
+func Normalize3(v: Vec3) -> Vec3
+func Cross3(a: Vec3, b: Vec3) -> Vec3
+func Distance3(a: Vec3, b: Vec3) -> f64
+func FFT(mut re: []mut f64, mut im: []mut f64) -> bool
+func IFFT(mut re: []mut f64, mut im: []mut f64) -> bool
+func Convolve1D(x: []f64, h: []f64, mut dst: []mut f64) -> usize
+func CatmullRomF64(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64
+func ResampleLinear(src: []f64, mut dst: []mut f64) -> usize
+func ResampleCubic(src: []f64, mut dst: []mut f64) -> usize
+func ResampleSinc(src: []f64, mut dst: []mut f64, radius: usize) -> usize
+func KahanSumF64(xs: []f64) -> f64
+func NeumaierSumF64(xs: []f64) -> f64
+func WelfordUpdate(s: WelfordState, x: f64) -> WelfordState
+func VarianceF64(xs: []f64) -> f64
+func StdDevF64(xs: []f64) -> f64
+func QuantileF64(xs: []f64, q: f64, mut scratch: []mut f64) -> f64
+func MedianF64(xs: []f64, mut scratch: []mut f64) -> f64
 ```
 
-### `std.math3d` functions (24)
+### std.math3d
 
-```kuda no_check
+For `f32`, and with `Fx` in the name for whole numbers with 16 binary places. Those give the same result on each machine.
+
+- Types: `Vec3f`, `Quat`, `Mat4f`, `AABB3f`, `Vec3Fx`, `Plane4f`, `Frustum6`.
+- Constants: `FX_ONE` = 65536, `FX_HALF_PI` = 102944, `FX_PI` = 205887, `FX_TWO_PI` = 411775.
+
+```text
 func Vec3Add(a: Vec3f, b: Vec3f) -> Vec3f
 func Vec3Dot(a: Vec3f, b: Vec3f) -> f32
 func Vec3Cross(a: Vec3f, b: Vec3f) -> Vec3f
@@ -721,266 +1731,59 @@ func FxSin(angle: i64) -> i64
 func FxCos(angle: i64) -> i64
 func FxVec3Dot(a: Vec3Fx, b: Vec3Fx) -> i64
 func FxVec3Dist2(a: Vec3Fx, b: Vec3Fx) -> i64
+func Vec3Sub(a: Vec3f, b: Vec3f) -> Vec3f
+func Vec3Scale(a: Vec3f, s: f32) -> Vec3f
+func Vec3Lerp(a: Vec3f, b: Vec3f, t: f32) -> Vec3f
+func Vec3Len(a: Vec3f) -> f32
+func Vec3Norm(a: Vec3f) -> Vec3f
+func Vec3Dist(a: Vec3f, b: Vec3f) -> f32
+func Vec3Reflect(v: Vec3f, n: Vec3f) -> Vec3f
+func Vec3Project(v: Vec3f, onto: Vec3f) -> Vec3f
+func QuatConj(q: Quat) -> Quat
+func QuatFromAxisAngle(axis: Vec3f, angle: f32) -> Quat
+func QuatFromEulerYXZ(yaw: f32, pitch: f32, roll: f32) -> Quat
+func QuatToMat4(q_in: Quat) -> Mat4f
+func QuatSlerpExact(a: Quat, b: Quat, t: f32) -> Quat
+func QuatLookRotation(forward: Vec3f, up: Vec3f) -> Quat
+func Mat4LookAt(eye: Vec3f, target: Vec3f, up: Vec3f) -> Mat4f
+func Mat4Ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4f
+func Mat4FromTRS(pos: Vec3f, rot: Quat, scale: Vec3f) -> Mat4f
+func Mat4InverseRigid(m: Mat4f) -> Mat4f
+func Mat4TransformPoint(m: Mat4f, p: Vec3f) -> Vec3f
+func Mat4TransformDir(m: Mat4f, d: Vec3f) -> Vec3f
+func FrustumFromViewProj(vp: Mat4f) -> Frustum6
+func FrustumTestSphere(fr: Frustum6, center: Vec3f, radius: f32) -> bool
+func FrustumTestAABB(fr: Frustum6, box_v: AABB3f) -> bool
+func SmoothstepF32(edge0: f32, edge1: f32, x: f32) -> f32
+func SmootherstepF32(edge0: f32, edge1: f32, x: f32) -> f32
+func DampF32(cur: f32, target: f32, lambda: f32, dt: f32) -> f32
+func ColorSRGBToLinear(c_in: f32) -> f32
+func ColorLinearToSRGB(c_in: f32) -> f32
 ```
 
-## `std.path` (`stdlib/path.kd`)
+### std.space
 
-Traversal-safe POSIX and Plan 9 path cleaning, joining, splitting, and extension helpers.
+A position in the world and a position on the screen are different types here, so you cannot mix them up. The type costs nothing at run time.
 
-### `std.path` types and constants
-
-```kuda no_check
-enum PathErr
-```
-
-### `std.path` functions (9)
-
-```kuda no_check
-func IsAbs(p: []u8) -> bool
-func Basename(p: []u8) -> []u8
-func Dirname(p: []u8) -> []u8
-func Ext(p: []u8) -> []u8
-func Stem(p: []u8) -> []u8
-func HasExt(p: []u8, want: []u8) -> bool
-func JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8
-func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr
-func IsSafeRel(p: []u8) -> bool
-```
-
-### `std.path` deprecated functions (2)
-
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `Join` | `JoinInto` | `0`, also for two empty inputs |
-| `Clean` | `Normalize` | `0` |
-
-## `std.plan9` (`stdlib/plan9.kd`)
-
-Plan 9 wire constants, capability path helpers, and message framing utilities.
-
-### `std.plan9` types and constants
-
-```kuda no_check
-const MOUNT_REPL: u32 = 1
-const MOUNT_BEFORE: u32 = 2
-const MOUNT_AFTER: u32 = 4
-const MOUNT_READONLY: u32 = 8
-const P9_TVERSION: u8 = 100
-const P9_TATTACH: u8 = 104
-const P9_TWALK: u8 = 110
-const P9_TLOPEN: u8 = 12
-const P9_TREAD: u8 = 116
-const P9_TWRITE: u8 = 118
-const P9_TCLUNK: u8 = 120
-const P9_QTFILE: u8 = 0
-const P9_QTDIR: u8 = 128
-enum OpenMode : u8
-struct P9Header
-struct P9Qid
-```
-
-### `std.plan9` functions (2)
-
-```kuda no_check
-func P9IsDir(qid: P9Qid) -> bool
-func P9ModeAllowsWrite(mode: OpenMode) -> bool
-```
-
-## `std.pqc` (`stdlib/pqc.kd`)
-
-Post-quantum cryptographic primitives (constant-time checked).
-
-### `std.pqc` types and constants
-
-```kuda no_check
-const MLKEM_Q: i32 = 3329
-const MLKEM_QINV: i32 = -3327
-const MLKEM_NINV: i32 = 3303
-struct IntervalI64
-struct IntervalF64
-```
-
-### `std.pqc` functions (20)
-
-```kuda no_check
-func CtSelectU32(mask: u32, a: u32, b: u32) -> u32
-func CtSelectI16(mask: i32, a: i16, b: i16) -> i16
-func CtLtU32(a: u32, b: u32) -> u32
-func CtEqU64(a: u64, b: u64) -> u64
-func CtEqBytes32(a: []u8, b: []u8) -> u64
-func KeccakF1600(mut st: []mut u64)
-func Sha3256Oneshot(msg: []u8, mut st: []mut u64, st_ro: []u64, mut out32: []mut u8)
-func Shake256Squeeze(msg: []u8, mut st: []mut u64, st_ro: []u64, mut out: []mut u8, out_len: usize)
-func BarrettReduce(a: i16) -> i16
-func MontgomeryReduce(a: i32) -> i16
-func Ntt256(mut r: []mut i16, r_ro: []i16)
-func InvNtt256(mut r: []mut i16, r_ro: []i16)
-func IvI64Add(a: IntervalI64, b: IntervalI64) -> IntervalI64
-func IvI64Sub(a: IntervalI64, b: IntervalI64) -> IntervalI64
-func IvI64Mul(a: IntervalI64, b: IntervalI64) -> IntervalI64
-func IvI64Contains(iv: IntervalI64, x: i64) -> bool
-func IvF64Add(a: IntervalF64, b: IntervalF64) -> IntervalF64
-func IvF64Sub(a: IntervalF64, b: IntervalF64) -> IntervalF64
-func IvF64Mul(a: IntervalF64, b: IntervalF64) -> IntervalF64
-func IvF64Contains(iv: IntervalF64, x: f64) -> bool
-```
-
-## `std.sci` (`stdlib/sci.kd`)
-
-Scientific computing kernels including FFT, DSP windows, statistics, and numerical solvers.
-
-### `std.sci` types and constants
-
-```kuda no_check
-enum MemOrder : u8
-enum IndexBase : u8
-struct TensorShape2D
-struct Dual64
-struct Vec3
-struct WelfordState
-```
-
-### `std.sci` functions (30)
-
-```kuda no_check
-func TensorNumel2d(shape: TensorShape2D) -> u64
-func TensorOffset2d(shape: TensorShape2D, row: u64, col: u64) -> u64
-func DotF32Slice(a: []f32, b: []f32) -> f32
-func AxpyF32Slice(alpha: f32, x: []f32, mut y: []mut f32)
-func DualAdd(a: Dual64, b: Dual64) -> Dual64
-func DualMul(a: Dual64, b: Dual64) -> Dual64
-func SmoothstepF64(edge0: f64, edge1: f64, x: f64) -> f64
-func DotF64(a: []f64, b: []f64) -> f64
-func SumF64(xs: []f64) -> f64
-func MeanF64(xs: []f64) -> f64
-func L2SqF64(xs: []f64) -> f64
-func HypotF64(x: f64, y: f64) -> f64
-func HypotF32(x: f32, y: f32) -> f32
-func Normalize3(v: Vec3) -> Vec3
-func Cross3(a: Vec3, b: Vec3) -> Vec3
-func Distance3(a: Vec3, b: Vec3) -> f64
-func FFT(mut re: []mut f64, mut im: []mut f64) -> bool
-func IFFT(mut re: []mut f64, mut im: []mut f64) -> bool
-func Convolve1D(x: []f64, h: []f64, mut dst: []mut f64) -> usize
-func CatmullRomF64(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64
-func ResampleLinear(src: []f64, mut dst: []mut f64) -> usize
-func ResampleCubic(src: []f64, mut dst: []mut f64) -> usize
-func ResampleSinc(src: []f64, mut dst: []mut f64, radius: usize) -> usize
-func KahanSumF64(xs: []f64) -> f64
-func NeumaierSumF64(xs: []f64) -> f64
-func WelfordUpdate(s: WelfordState, x: f64) -> WelfordState
-func VarianceF64(xs: []f64) -> f64
-func StdDevF64(xs: []f64) -> f64
-func QuantileF64(xs: []f64, q: f64, mut scratch: []mut f64) -> f64
-func MedianF64(xs: []f64, mut scratch: []mut f64) -> f64
-```
-
-## `std.sort` (`stdlib/sort.kd`)
-
-Zero-allocation in-place sorting and binary search helpers.
-
-### `std.sort` types and constants
-
-```kuda no_check
-struct OrderU32
-struct OrderI64
-struct OrderU64
-struct OrderF64
-struct EqualRun
-```
-
-### `std.sort` functions (20)
-
-```kuda no_check
-func (self: &OrderU32) less(x: u32, y: u32) -> bool
-func (self: &OrderI64) less(x: i64, y: i64) -> bool
-func (self: &OrderU64) less(x: u64, y: u64) -> bool
-func (self: &OrderF64) less(x: f64, y: f64) -> bool
-func Heapify<C, T>(order: &C, mut a: []mut T)
-func HeapPush<C, T>(order: &C, mut a: []mut T)
-func HeapPop<C, T>(order: &C, mut a: []mut T) -> usize
-func Partition<C, T>(order: &C, mut a: []mut T, pivot: T) -> usize
-func SortBy<C, T>(order: &C, mut a: []mut T)
-func PartialSortBy<C, T>(order: &C, mut a: []mut T, count: usize) -> bool
-func StableSortBy<C, T>(order: &C, mut a: []mut T, mut scratch: []mut T) -> bool
-func NthElement<C, T>(order: &C, mut a: []mut T, nth: usize) -> bool
-func LowerBound<C, T>(order: &C, a: []T, key: T) -> usize
-func UpperBound<C, T>(order: &C, a: []T, key: T) -> usize
-func Search<C, T>(order: &C, a: []T, key: T) -> ?usize
-func Dedup<C, T>(order: &C, mut a: []mut T) -> usize
-func SortU32(mut a: []mut u32)
-func SortI64(mut a: []mut i64)
-func SortU64(mut a: []mut u64)
-func SortF64(mut a: []mut f64)
-```
-
-### `std.sort` deprecated functions (1)
-
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `BinarySearch` | `Search` | `a.len` |
-
-## `std.space` (`stdlib/space.kd`)
-
-Positions, directions, transforms and colours whose types name their space. The
-compiler rejects a call that mixes two spaces. The space uses no memory and no
-instruction when the program runs. This module is bundled with the self-hosted
-compiler only.
-
-```kuda no_check
+```kuda
 pkg main
 
-import std.math3d
 import std.space
 
-func main() -> i32 uses /io/stdout:wo {
-    let player: space.Pos<space.World> = space.Pos.{ x: 1.0f32, y: 2.0f32, z: 3.0f32 }
-    let goal: space.Pos<space.World> = space.Pos.{ x: 1.0f32, y: 6.0f32, z: 6.0f32 }
-    // Move the world so that the camera at 0, 0, 10 is the origin.
-    let toView: space.Xform<space.World, space.View> = space.Xform.{ m: math3d.Mat4Translate(0.0f32, 0.0f32, -10.0f32) }
-    let seen = toView.Point(player)
-    println(player.Distance(goal) as i64)
-    println(seen.z as i64)
-    // seen.Distance(goal) does not build:
-    // incompatible value types: expected space.Pos<space.View>, found space.Pos<space.World>
-    return 0
+func main() uses /io/stdout:wo {
+    let eye: space.Pos<space.World> = space.Pos.{ x: 0.0, y: 0.0, z: 5.0 }
+    let door: space.Pos<space.World> = space.Pos.{ x: 3.0, y: 4.0, z: 5.0 }
+    println("{}", eye.Distance(door))
 }
 ```
 
-The program prints 5 and -7.
-
-- `Model`, `World`, `View`, `Clip` and `Tangent` are the common spaces. Declare
-  an empty struct to add one, for example `struct Shadow {}`.
-- `Compose(first, second)` applies `first` and then `second`. The space between
-  them must match.
-- `Point` is for matrices whose last row is 0, 0, 0, 1. For a perspective matrix,
-  use `Project`. It divides by w and returns none when w is not above zero.
-- `Unit` returns none for a direction with length zero.
-- Blending needs linear light, so only `Color<Linear>` has `Mix` and `Over`.
-  Convert with `ToLinear` first and `ToSrgb` last. `Over` expects colours that
-  are not multiplied by their alpha.
-- To change a space by hand, build the new value from the fields or from `Raw()`.
-- There is no inverse, because `std.math3d` has none.
-
-### `std.space` types and constants
-
-```kuda no_check
-struct Model
-struct World
-struct View
-struct Clip
-struct Tangent
-struct Linear
-struct Srgb
-struct Pos<S>
-struct Dir<S>
-struct Xform<From, To>
-struct Color<S>
+```text
+5.000000
 ```
 
-### `std.space` functions (22)
+- Types: `Model`, `World`, `View`, `Clip`, `Tangent`, `Linear`, `Srgb`, `Pos<S>`, `Dir<S>`, `Xform<From, To>`, `Color<S>`.
 
-```kuda no_check
+```text
 func (p: Pos<S>) Add(d: Dir<S>) -> Pos<S>
 func (p: Pos<S>) Sub(q: Pos<S>) -> Dir<S>
 func (p: Pos<S>) Lerp(q: Pos<S>, t: f32) -> Pos<S>
@@ -1005,261 +1808,155 @@ func (c: Color<Linear>) Mix(d: Color<Linear>, t: f32) -> Color<Linear>
 func (c: Color<Linear>) Over(d: Color<Linear>) -> Color<Linear>
 ```
 
-## `std.task` (`stdlib/task.kd`)
+### std.keyframes
 
-Durable task journal descriptors, frame validation, and resume metadata helpers.
+A list of points with straight lines between them, for animations and controls.
 
-### `std.task` functions (14)
+- Types: `Point`.
+- Constants: `MaxValue` = 10000, `MaxRate` = 384000.
 
-```kuda no_check
-func Crc32cUpdate(seed: u32, data: []u8) -> u32
-func Crc32cFinish(crc: u32) -> u32
-func Crc32c(data: []u8) -> u32
-func Kdt1HeaderLen() -> usize { return 152; }
-func Kdt1MaxFrameLen() -> usize { return 65536; }
-func Kdt1MaxEnvLen() -> usize { return 65384; }
-func Kdj1HeaderLen() -> usize { return 64; }
-func Kdt1ValidateHeader(data: []u8) -> bool
-func Kdj1RecordBytes(n: usize) -> usize
-func Kdj1ValidateHeader(data: []u8) -> bool
-func ParFoldLeafSumI64(xs: []i64) -> i64
-func ParFoldTreeSumI64(xs: []i64) -> i64
-func ParFoldLeafSumF64(xs: []f64) -> f64
-func ParFoldTreeSumF64(xs: []f64) -> f64
+```text
+func Valid(points: []Point) -> bool
+func Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64
+func SampleRatio(points: []Point, frame: usize, rate: u32, divisor: u32, cursor: &mut usize) -> f64
+func Simplify(points: []Point, tolerance: u32, mut dst: []mut Point) -> ?usize
+func Overlay(base: []Point, pass: []Point, fallback: u32, final: u32, mut dst: []mut Point) -> ?usize
+func OverlayMany(base: []Point, pass: []Point, starts: []usize, fallback: u32, final: u32, mut dst: []mut Point) -> ?usize
 ```
 
-## `std.text` (`stdlib/text.kd`)
+### std.scene
 
-Caller-buffered `StringBuilder`, UTF-8 checks, ASCII trimming, Base64/Base64URL, HTML/URL escaping, integer and float parsing/formatting.
+[3D scenes](/docs/scene3d) has a sample.
 
-### `std.text` types and constants
+- Types: `Values`, `Weight`, `Edit`, `Layer`, `Origin`, `Result`, `WeightResult`.
+- Constants: `Asset` = 1, `Position` = 2, `Diameter` = 4, `Bore` = 8, `Height` = 16, `Grooves` = 32, `Tolerance` = 64, `Color` = 128, `Metallic` = 256, `Roughness` = 512, `Visible` = 1024, `Density` = 2048, `Collision` = 4096, `Dynamic` = 8192, `Reference` = 16384, `GeometryFields` = 125, `RenderFields` = 1920, `PhysicsFields` = 14336, `Ok` = 0, `InvalidLayer` = 1.
+- More constants: `InvalidPath` = 2, `DuplicateEdit` = 3, `InvalidField` = 4, `MissingTarget` = 5, `ReferenceCycle` = 6, `InvalidValue` = 7, `InvalidWeightName` = 8, `DuplicateWeight` = 9, `ShortBuffer` = 10, `GeometryChange` = 1, `RenderChange` = 2, `PhysicsChange` = 4, `TransformChange` = 8, `DeformationChange` = 16.
 
-```kuda no_check
-struct SplitSpan
-struct Parsed
-struct DecimalScan
-enum NumberErr
-struct Codepoint
-enum Utf8Err
-struct StringBuilder
-struct DecimalDigits
-enum CodecErr
+```text
+func Source(result: &Result, field: u32) -> Origin
+func Resolve(layers: []Layer, path: str) -> Result
+func ResolveWeight(layers: []Layer, path: str, name: str) -> WeightResult
+func ResolveWeights(layers: []Layer, path: str, names: []str, mut out: []mut WeightResult) -> Result
+func Validate(layers: []Layer) -> Result
+func SameGeometry(a: &Result, b: &Result) -> bool
+func WeightChanges(before: &WeightResult, after: &WeightResult) -> u32
+func Changes(before: &Result, after: &Result) -> u32
 ```
 
-### `std.text` functions (53)
+### std.selena
 
-```kuda no_check
-func IsAsciiWs(b: u8) -> bool
-func FindByte(data: []u8, needle: u8) -> ?usize
-func FindLastByte(data: []u8, needle: u8) -> ?usize
-func Find(hay: []u8, needle: []u8) -> ?usize
-func EqIgnoreAsciiCase(a: []u8, b: []u8) -> bool
-func TrimAscii(data: []u8) -> []u8
-func TrimPrefix(data: []u8, prefix: []u8) -> []u8
-func TrimSuffix(data: []u8, suffix: []u8) -> []u8
-func SplitNextStart(data: []u8, pos: usize, delim: u8) -> usize
-func SplitNextEnd(data: []u8, start: usize, delim: u8) -> usize
-func SplitNext(data: []u8, pos: usize, delim: u8) -> ?SplitSpan
-func ScanU64(data: []u8, limit: u64) -> DecimalScan
-func ParseUint(data: []u8) -> u64 ! NumberErr
-func ParseInt(data: []u8) -> i64 ! NumberErr
-func ParseHex(data: []u8) -> u64 ! NumberErr
-func FormatU64(v: u64, mut out: []mut u8) -> ?[]u8
-func FormatI64(v: i64, mut out: []mut u8) -> ?[]u8
-func FormatHexU64(v: u64, mut out: []mut u8) -> ?[]u8
-func NextCodepoint(data: []u8, pos: usize) -> Codepoint ! Utf8Err
-func ValidUTF8(data: []u8) -> bool
-func LowerASCII(b: u8) -> u8
-func UpperASCII(b: u8) -> u8
-func NewStringBuilder(mut buf: []mut u8) -> StringBuilder
-func (b: &StringBuilder) Len() -> usize
-func (b: &StringBuilder) Cap() -> usize
-func (b: &StringBuilder) Remaining() -> usize
-func (b: &StringBuilder) Bytes() -> []u8
-func (b: &StringBuilder) String() -> str
-func (b: &mut StringBuilder) Reset()
-func (b: &mut StringBuilder) Append(s: str) -> bool
-func (b: &mut StringBuilder) AppendByte(value: u8) -> bool
-func (b: &mut StringBuilder) AppendCodepoint(cp: u32) -> bool
-func (b: &mut StringBuilder) AppendI64(value: i64) -> bool
-func (b: &mut StringBuilder) AppendU64(value: u64) -> bool
-func (b: &mut StringBuilder) AppendHex(value: u64) -> bool
-func (b: &mut StringBuilder) AppendF64(value: f64, precision: usize) -> bool
-func LowerUnicode(cp: u32) -> u32
-func UpperUnicode(cp: u32) -> u32
-func ParseFloat(data: []u8) -> f64 ! NumberErr
-func FormatF64(value: f64, precision: usize, scientific: bool, width: usize, pad: u8, mut out: []mut u8) -> ?[]u8
-func Bad() -> usize
-func Put(mut dst: []mut u8, at: usize, src: []u8) -> usize
-func Byte(mut dst: []mut u8, at: usize, b: u8) -> usize
-func EqIgnoreCaseASCII(a: []u8, b: []u8) -> bool
-func Equal(a: []u8, b: []u8) -> bool
-func FromBase64(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
-func FromBase64Url(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
-func FromUrl(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
-func FromForm(data: []u8, mut out: []mut u8) -> []u8 ! CodecErr
-func EncodeBase64(data: []u8, mut out: []mut u8) -> ?[]u8
-func EncodeBase64Url(data: []u8, mut out: []mut u8) -> ?[]u8
-func EscapeHtml(data: []u8, mut out: []mut u8) -> ?[]u8
-func EncodeUrl(data: []u8, mut out: []mut u8) -> ?[]u8
+Shaders, turned and lofted solids, sculpting, ray queries, curves, volumes and image files.
+
+- Types: `LoftPoint`, `LoftLayout`, `SolidMoments`, `SolidSum`, `TurnPoint`, `TurnLayout`, `TurnCurve`, `BakeView`, `BVHNode`, `BVHBox`, `BVHBin`, `BVHWork`, `BVHRay`, `BVHHit`, `DepthTarget`, `ExrLayout`, `FiberSample`, `Field`, `MicroEdge`, `MicroPatch`, `MicroSample`, `MicroView`, `MicroOptions`, `MicroMesh`, `PatchAxis`, `PatchStencil`, `PatchWeight`, `PatchSample`.
+- More types: `PatchFrame`, `SculptView`, `SurfaceSample`, `Pin`, `PlyCounts`, `Hit`, `Brush`, `Sculptor`, `CurveFrame`, `Strand`, `CurveOffset`, `Ribbon`, `Vec3`, `FreeFlight`, `PhaseSample`, `Volume`, `SimulationAdvance`.
+- Constants: `CommandBytes` = 20, `LoftBadCount` = 1, `LoftBadCoordinate` = 2, `LoftBadHeight` = 3, `LoftBadSection` = 4, `LoftFold` = 5, `LoftShortBuffer` = 6, `SolidBadCount` = 1, `SolidBadCoordinate` = 2, `SolidBadIndex` = 3, `SolidDegenerate` = 4, `SolidOpen` = 5, `SolidInverted` = 6, `SolidUnstable` = 7, `TurnBadCount` = 1, `TurnBadCoordinate` = 2, `TurnBadTolerance` = 3.
+- More constants: `TurnDegenerate` = 4, `TurnIntersection` = 5, `TurnBadAxis` = 6, `TurnShortBuffer` = 7, `TurnCurveLimit` = 8.
+
+```text
+func LoftPlan(zUm: []i32, rings: []LoftPoint) -> LoftLayout
+func LoftMesh(zUm: []i32, rings: []LoftPoint, mut xyz: []mut f64, mut indices: []mut u32, mut normals: []mut f64) -> LoftLayout
+func SolidProperties(xyz: []f64, indices: []u32) -> SolidMoments
+func CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool
+func TurnBezier(control: []TurnPoint, fitUm: u32, mut dst: []mut TurnPoint) -> TurnCurve
+func TurnPlan(profile: []TurnPoint, toleranceUm: u32) -> TurnLayout
+func TurnMesh(profile: []TurnPoint, toleranceUm: u32, mut xyz: []mut f64, mut indices: []mut u32, mut normals: []mut f64) -> TurnLayout
+func BakeMap(side: usize, origin: Vec3, right: Vec3, up: Vec3, span: f64, rest: []Vec3, edited: []Vec3, normals: []Vec3, indices: []u32, mut data: []mut f32) -> bool
+func BuildBVH(points: []Vec3, indices: []u32, mut nodes: []mut BVHNode, mut order: []mut u32) -> usize
+func RefitBVH(points: []Vec3, indices: []u32, mut nodes: []mut BVHNode, order: []u32) -> bool
+func PackBVHNodes(nodes: []BVHNode, mut dst: []mut u8) -> bool
+func PackBVHTriangles(points: []Vec3, indices: []u32, order: []u32, mut dst: []mut u8) -> bool
+func ClosestBVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay) -> BVHHit
+func AnyBVH(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay) -> bool
+func FitDepth(view: SculptView, targets: []DepthTarget, mut points: []mut Vec3, mut normals: []mut Vec3, indices: []u32, mask: []f64, tolerance: f64, mut scratch: []mut Vec3) -> bool
+func ExrSize(width: usize, height: usize, names: []str) -> usize
+func EncodeExr(width: usize, height: usize, names: []str, interleaved: []f32, mut dst: []mut u8) -> usize
+func FiberScatter(t: Vec3, v: Vec3, l: Vec3, sigmaA: Vec3, optics: [4]f64, h: f64) -> Vec3
+func FiberLobe(t: Vec3, v: Vec3, l: Vec3, sigmaA: Vec3, optics: [4]f64, h: f64, order: i32) -> Vec3
+func FiberPdf(t: Vec3, v: Vec3, l: Vec3, sigmaA: Vec3, optics: [4]f64, h: f64) -> f64
+func SampleFiber(t: Vec3, v: Vec3, xi: [4]f64, sigmaA: Vec3, optics: [4]f64, h: f64) -> FiberSample
+func FieldWeight(q: Vec3, radii: Vec3) -> Field
+func FieldFiber(q: Vec3, base: Vec3, tip: Vec3, radius: f64) -> Field
+func FieldSphere(q: Vec3, r: f64) -> Field
+func FieldCapsule(q: Vec3, a: Vec3, b: Vec3, r: f64) -> Field
+func FieldUnion(a: Field, b: Field, k: f64) -> Field
+func DeformNormal(n: Vec3, dx: Vec3, dy: Vec3, dz: Vec3) -> Vec3
+func FieldNoise(p: Vec3, seed: u32) -> Field
+func FieldFractal(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Field
+func FieldRidged(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Field
+func (m: &MicroMesh) Normals(mut normals: []mut Vec3) -> bool
+func (m: &mut MicroMesh) Begin(n: usize, f: usize, o: MicroOptions) -> bool
+func (m: &mut MicroMesh) Place(point: Vec3) -> bool
+func (m: &mut MicroMesh) Raise(height: f64) -> bool
+func PatchWeights(u: f64, v: f64) -> PatchStencil
+func (w: &PatchStencil) Coefficient(index: usize) -> PatchWeight
+func EvaluatePatch(control: []Vec3, weights: &PatchStencil) -> PatchSample
+func SamplePatch(control: []Vec3, u: f64, v: f64) -> PatchSample
+func OffsetPatch(p: &PatchSample, height: f64, hu: f64, hv: f64) -> PatchFrame
+func GridPatch(src: []Vec3, width: usize, rows: usize, x: usize, y: usize, wrapU: bool, wrapV: bool, mut control: []mut Vec3) -> bool
+func FrontView() -> SculptView
+func PickSurface(view: SculptView, x: f64, y: f64, points: []Vec3, normals: []Vec3, indices: []u32) -> SurfaceSample
+func FitPins(pins: []Pin, mut coefficients: []mut Vec3, mut matrix: []mut f64) -> bool
+func Pinned(p: Vec3, pins: []Pin, coefficients: []Vec3) -> Vec3
+func PinnedNormal(p: Vec3, n: Vec3, pins: []Pin, coefficients: []Vec3) -> Vec3
+func PlySize(vertices: usize, triangles: usize) -> usize
+func EncodePly(points: []Vec3, normals: []Vec3, indices: []u32, mut dst: []mut u8) -> usize
+func PlyLayout(data: []u8) -> PlyCounts
+func DecodePly(data: []u8, mut points: []mut Vec3, mut normals: []mut Vec3, mut indices: []mut u32) -> bool
+func RayTriangle(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Hit
+func Sculpt(mut points: []mut Vec3, normals: []Vec3, indices: []u32, mask: []f64, brush: Brush, mut scratch: []mut Vec3) -> bool
+func BeginSculpt(mut points: []mut Vec3, mut normals: []mut Vec3, indices: []u32, mut mask: []mut f64, mut scratch: []mut Vec3, mut log: []mut u8) -> Sculptor
+func (s: &mut Sculptor) Probe(x: f64, y: f64) -> SurfaceSample
+func (s: &mut Sculptor) ClearMask()
+func (s: &mut Sculptor) Displace(offsets: []Vec3) -> bool
+func (s: &mut Sculptor) Stamp(brush: Brush) -> bool
+func (s: &mut Sculptor) Inflate(x: f64, y: f64, radius: f64, strength: f64) -> bool
+func (s: &mut Sculptor) Flatten(x: f64, y: f64, radius: f64, strength: f64) -> bool
+func (s: &mut Sculptor) Pinch(x: f64, y: f64, radius: f64, strength: f64) -> bool
+func (s: &mut Sculptor) Crease(x: f64, y: f64, radius: f64, strength: f64) -> bool
+func (s: &mut Sculptor) Smooth(x: f64, y: f64, radius: f64, strength: f64) -> bool
+func (s: &mut Sculptor) Mask(x: f64, y: f64, radius: f64, strength: f64) -> bool
+func (s: &mut Sculptor) Fit(targets: []DepthTarget, tolerance: f64) -> bool
+func (s: &mut Sculptor) Finish() -> bool
+func CurveAt(points: []Vec3, t: f64, normal: Vec3) -> CurveFrame
+func StrandOffset(t: f64, shape: Strand) -> CurveOffset
+func TaperWidth(root: f64, tip: f64, t: f64) -> f64
+func RibbonAt(frame: CurveFrame, offset: CurveOffset, roll: f64, halfWidth: f64) -> Ribbon
+func CatmullClark(src: []Vec3, width: usize, rows: usize, wrap: bool, mut dst: []mut Vec3) -> bool
+func TransportNormals(before: []Vec3, after: []Vec3, mut normals: []mut Vec3, indices: []u32, mut scratch: []mut Vec3) -> bool
+func VolumeExtinction(absorption: Vec3, scattering: Vec3, density: f64) -> Vec3
+func VolumeTransmittance(sigmaT: Vec3, d: f64) -> Vec3
+func VolumeSource(sigmaT: Vec3, source: Vec3, d: f64) -> Vec3
+func VolumeComposite(color: Vec3, sigmaT: Vec3, source: Vec3, mediumDepth: f64, surfaceDepth: f64) -> Vec3
+func VolumeStart() -> Volume
+func VolumeStep(volume: &mut Volume, sigmaT: Vec3, source: Vec3, d: f64) -> bool
+func VolumeRatio(sigmaT: Vec3, majorant: f64) -> Vec3
+func SampleFreeFlight(sigmaT: Vec3, limit: f64, xi: [2]f64) -> FreeFlight
+func PhaseHG(cosTheta: f64, g: f64) -> f64
+func SampleHG(forward: Vec3, g: f64, xi: [2]f64) -> PhaseSample
+func AdvanceSimulation(remainder: u32, elapsedMicros: u32, hz: u32, maxSteps: u32) -> SimulationAdvance
+func Dispatch(mut dst: []mut u8, pos: usize, kernel: u32, x: u32, y: u32, z: u32) -> usize
+func Draw(mut dst: []mut u8, pos: usize, vertices: u32, instances: u32) -> usize
+func DrawIndexed(mut dst: []mut u8, pos: usize, indices: u32, instances: u32) -> usize
+func DispatchIndirect(mut dst: []mut u8, pos: usize, kernel: u32, offset: u32) -> usize
+func DrawIndirect(mut dst: []mut u8, pos: usize, offset: u32, indexed: bool) -> usize
+func GridFits(width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> bool
+func GridSize(mut out: []mut u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> bool
+func DispatchGrid(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> usize
+func DispatchGridDraw(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32, vertices: u32, instances: u32, indexed: bool) -> usize
+func DispatchGridDrawIndirect(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32, drawOffset: u32, indexed: bool) -> usize
+func DispatchDrawIndirect(mut dst: []mut u8, pos: usize, kernel: u32, dispatchOffset: u32, drawOffset: u32, indexed: bool) -> usize
+func DispatchBatch(mut dst: []mut u8, pos: usize, firstKernel: u32, count: u32, x: u32, y: u32, z: u32) -> usize
+func PackU32(mut dst: []mut u8, pos: usize, value: u32) -> bool
+func PackI32(mut dst: []mut u8, pos: usize, value: i32) -> bool
+func PackBool(mut dst: []mut u8, pos: usize, value: bool) -> bool
+func PackF32(mut dst: []mut u8, pos: usize, value: f32) -> bool
+func PackVec4(mut dst: []mut u8, pos: usize, values: []f32) -> bool
+func PackMat3(mut dst: []mut u8, pos: usize, values: []f32) -> bool
+func PackMat4(mut dst: []mut u8, pos: usize, values: []f32) -> bool
+func PackFrustum(mut dst: []mut u8, pos: usize, clip: []f32) -> bool
+func MaterialRuns(mut starts: []mut usize, records: []u8, count: usize, stride: usize, keyBytes: usize) -> usize
+func MaterialGroups(mut order: []mut usize, mut slots: []mut usize, records: []u8, count: usize, stride: usize, keyBytes: usize) -> usize
+func PackSceneBounds(mut dst: []mut u8, snapshot: []u8, bounds: []f32) -> usize
+func MaterialOrder(mut order: []mut usize, slots: []usize, bounds: []f32) -> usize
+func PoseUpdates(mut spans: []mut usize, previous: []u8, current: []u8) -> i32
 ```
-
-### `std.text` deprecated functions (29)
-
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `IndexOfByte` | `FindByte` | `-1` |
-| `LastIndexOfByte` | `FindLastByte` | `-1` |
-| `IndexOfSub` | `Find` | `-1` |
-| `ParseU64` | `ParseUint` | `none` |
-| `ParseI64` | `ParseInt` | `none` |
-| `ParseHexU64` | `ParseHex` | `none` |
-| `FmtU64` | `FormatU64` | `0` |
-| `FmtI64` | `FormatI64` | `0` |
-| `FmtHexU64` | `FormatHexU64` | `0` |
-| `UTF8Next` | `NextCodepoint` | `none` |
-| `AppendByte` | `StringBuilder.AppendByte` | `false` |
-| `AppendStr` | `StringBuilder.Append` | `false` |
-| `AppendCodepoint` | `StringBuilder.AppendCodepoint` | `false` |
-| `BuilderString` | `StringBuilder.String` | cannot fail |
-| `BuilderReset` | `StringBuilder.Reset` | cannot fail |
-| `ParseF64` | `ParseFloat` | `none` |
-| `FmtF64` | `FormatF64` | `0` |
-| `Base64Encode` | `EncodeBase64` | `text.Bad()` |
-| `Base64Decode` | `FromBase64` | `text.Bad()` |
-| `Base64UrlEncode` | `EncodeBase64Url` | `text.Bad()` |
-| `Base64UrlDecode` | `FromBase64Url` | `text.Bad()` |
-| `HtmlEscape` | `EscapeHtml` | `text.Bad()` |
-| `UrlEncode` | `EncodeUrl` | `text.Bad()` |
-| `UrlDecode` | `FromUrl` | `text.Bad()` |
-| `FormDecode` | `FromForm` | `text.Bad()` |
-
-## `std.time` (`stdlib/time.kd`)
-
-Civil date calendar conversion, RFC 3339 / ISO 8601 parsing and formatting, and expiry checks.
-
-### `std.time` types and constants
-
-```kuda no_check
-struct CivilDate
-struct Instant
-enum TimeErr
-```
-
-### `std.time` functions (14)
-
-```kuda no_check
-func IsLeapYear(y: i64) -> bool
-func ValidDate(d: CivilDate) -> bool
-func (d: CivilDate) Days() -> ?i64
-func DateFromDays(days: i64) -> ?CivilDate
-func CivilFromDaysInto(days: i64, date: &mut CivilDate) -> bool
-func UnixUTC(seconds: i64, nanos: i64) -> ?Instant
-func AddDuration(t: Instant, nanos: i64) -> ?Instant
-func DurationBetween(a: Instant, b: Instant) -> ?i64
-func ParseDate(src: []u8) -> CivilDate ! TimeErr
-func ParseTimestamp(src: []u8) -> Instant ! TimeErr
-func ParseInstant(src: []u8) -> Instant ! TimeErr
-func (d: CivilDate) FormatISO(mut dst: []mut u8) -> ?[]u8
-func (t: Instant) FormatRFC3339(mut dst: []mut u8) -> ?[]u8
-func BeforeExpiry(now: i64, expires: i64) -> bool
-```
-
-### `std.time` deprecated functions (8)
-
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `DaysFromCivil` | `CivilDate.Days` | `-719529` |
-| `CivilFromDays` | `DateFromDays` | date `0000-00-00` |
-| `ParseISODate` | `ParseDate` | `none` |
-| `ParseRFC3339` | `ParseTimestamp` | `none` |
-| `ParseISO8601` | `ParseInstant` | `none` |
-| `FormatISODate` | `CivilDate.FormatISO` | `0` |
-| `FormatRFC3339` | `Instant.FormatRFC3339` | `0` |
-| `FormatISO8601` | `Instant.FormatRFC3339` | `0` |
-
-## `std.wire` (`stdlib/wire.kd`)
-
-Exact `GsxmHeader` / `CellbinHeader` validation, CRC32-IEEE, varint/zigzag, and endian-explicit `ByteReader`/`ByteWriter` cursors.
-
-### `std.wire` types and constants
-
-```kuda no_check
-const GSXM_MAGIC: u32 = 0x4d585347
-const GSXM_VERSION: u16 = 1
-const GSXM_ABI_VERSION: u32 = 5
-struct GsxmHeader
-struct CellbinHeader
-enum HeaderErr
-enum WireErr
-enum CursorError : u8
-struct ByteReader
-struct ByteWriter
-```
-
-### `std.wire` functions (53)
-
-```kuda no_check
-func CheckGsxmHeader(hdr: GsxmHeader) -> void ! HeaderErr
-func CheckCellbinHeader(hdr: CellbinHeader) -> void ! HeaderErr
-func WirePageAlign4k(size: u64) -> u64
-func Crc32Ieee(data: []u8) -> u32
-func UvarintLen(v: u64) -> usize
-func EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8
-func DecodeUvarint(src: []u8) -> u64 ! WireErr
-func NewByteReader(data: []u8) -> ByteReader
-func NewByteWriter(mut data: []mut u8) -> ByteWriter
-func (r: &ByteReader) Check() -> void ! WireErr
-func (w: &ByteWriter) Written() -> []u8 ! WireErr
-func ReadU8(r: &mut ByteReader) -> u8
-func WriteU8(w: &mut ByteWriter, value: u8) -> bool
-func ReadI8(r: &mut ByteReader) -> i8
-func WriteI8(w: &mut ByteWriter, value: i8) -> bool
-func ReadU16LE(r: &mut ByteReader) -> u16
-func WriteU16LE(w: &mut ByteWriter, value: u16) -> bool
-func ReadI16LE(r: &mut ByteReader) -> i16
-func WriteI16LE(w: &mut ByteWriter, value: i16) -> bool
-func ReadU16BE(r: &mut ByteReader) -> u16
-func WriteU16BE(w: &mut ByteWriter, value: u16) -> bool
-func ReadI16BE(r: &mut ByteReader) -> i16
-func WriteI16BE(w: &mut ByteWriter, value: i16) -> bool
-func ReadU32LE(r: &mut ByteReader) -> u32
-func WriteU32LE(w: &mut ByteWriter, value: u32) -> bool
-func ReadI32LE(r: &mut ByteReader) -> i32
-func WriteI32LE(w: &mut ByteWriter, value: i32) -> bool
-func ReadF32LE(r: &mut ByteReader) -> f32
-func WriteF32LE(w: &mut ByteWriter, value: f32) -> bool
-func ReadU32BE(r: &mut ByteReader) -> u32
-func WriteU32BE(w: &mut ByteWriter, value: u32) -> bool
-func ReadI32BE(r: &mut ByteReader) -> i32
-func WriteI32BE(w: &mut ByteWriter, value: i32) -> bool
-func ReadF32BE(r: &mut ByteReader) -> f32
-func WriteF32BE(w: &mut ByteWriter, value: f32) -> bool
-func ReadU64LE(r: &mut ByteReader) -> u64
-func WriteU64LE(w: &mut ByteWriter, value: u64) -> bool
-func ReadI64LE(r: &mut ByteReader) -> i64
-func WriteI64LE(w: &mut ByteWriter, value: i64) -> bool
-func ReadF64LE(r: &mut ByteReader) -> f64
-func WriteF64LE(w: &mut ByteWriter, value: f64) -> bool
-func ReadU64BE(r: &mut ByteReader) -> u64
-func WriteU64BE(w: &mut ByteWriter, value: u64) -> bool
-func ReadI64BE(r: &mut ByteReader) -> i64
-func WriteI64BE(w: &mut ByteWriter, value: i64) -> bool
-func ReadF64BE(r: &mut ByteReader) -> f64
-func WriteF64BE(w: &mut ByteWriter, value: f64) -> bool
-func ReadUvarint(r: &mut ByteReader) -> u64
-func WriteUvarint(w: &mut ByteWriter, value: u64) -> bool
-func ReadZigZag(r: &mut ByteReader) -> i64
-func WriteZigZag(w: &mut ByteWriter, value: i64) -> bool
-func ReadBytes(r: &mut ByteReader) -> []u8
-func WriteBytes(w: &mut ByteWriter, data: []u8) -> bool
-```
-
-### `std.wire` deprecated functions (4)
-
-| Old name | Use | Old result on failure |
-| --- | --- | --- |
-| `GsxmHeaderValid` | `CheckGsxmHeader` | `false` |
-| `CellbinHeaderValid` | `CheckCellbinHeader` | `false`, but accepts any magic number |
-| `UvarintEncode` | `EncodeUvarint` | `0` |
-| `UvarintDecode` | `DecodeUvarint` | `0`, also for an encoded 0 |

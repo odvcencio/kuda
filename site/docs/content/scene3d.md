@@ -1,149 +1,199 @@
-# Real-Time 3D Scenes (`x.scene3d` and `KGPU v2`)
-
-Kuda's `x.scene3d` module compiles one retained-scene protocol to both **native servers (`bin`)** and **freestanding zero-import `wasm32` browser modules**. Servers serialize compact little-endian `KSCN` `@wire` packets guarded by CRC32C checksums; the browser module validates and decodes them into `KGPU v2` GPU command streams replayed by the lazy `gpu.js` WebGPU player.
+# 3D scenes
 
 [[toc]]
 
-## Architecture Overview
+`x.scene3d` describes a scene as a small packet of bytes. Your program sends a full packet first and then only what moved. The same module turns the packets into drawing commands that a page plays with WebGPU.
 
-```text
-Native Server (x.scene3d) --[ KSCN v1/v2 @wire + CRC32C ]--> Browser WASM32 (0 imports)
-                                                              |
-                                                        [ KGPU v2 frame ]
-                                                              v
-                                                     gpu.js (WebGPU / WebGL2)
-```
-
-- **Zero host imports**: the browser WASM module imports nothing from JavaScript. All state, decoding, validation, and command encoding live in pure Kuda.
-- **Disjoint caller-owned buffers**: the loader reserves separate regions for `4 KiB` of state, up to `1 MiB` of input packet bytes, and `2 MiB` of output frame bytes.
-- **Entry point**: `@export("scene_frame")` with signature `(mut state: []mut u8, packet: []u8, mut frame: []mut u8) -> u32`, returning the encoded byte count (or `0` to reject a malformed or stale packet).
-
-```sh
-kuda web-build --scene3d examples/scene3d_wasm -o dist/scene
-kuda build -o dist/server examples/scene3d_wasm
-./dist/server > dist/scene/snapshot.bin
-```
-
-:::note
-The standalone `scene3d` Go package (`github.com/odvcencio/kuda/scene3d`) has zero `std/web` imports and also renders natively via Vulkan 1.3 (SPIR-V) on Linux and Metal (MSL) on Apple Silicon with `CGO_ENABLED=0`.
-:::
-
-## Wire Framing and `CRC32C` (`KSCN` v1 & v2)
-
-All `KSCN` records are little-endian `@wire` structs with exact verified sizes and 4-byte alignment. Float values are IEEE-754 binary32 words, and matrices are column-major.
-
-| Struct | Size / Align | Contents |
-| --- | --- | --- |
-| `SceneSyncHeader` | `48 B / 4 B` | Magic (`KSCN` = `0x4e43534b`), version, 64-bit `frame_id`, `epoch`, `objects`, section counts, `total_bytes`, CRC32C (bytes `44..47` zeroed) |
-| `CameraSync` | `132 B / 4 B` | View matrix (`64 B`), projection matrix (`64 B`), flags (`bit 0` flips Y) |
-| `TransformSync` | `68 B / 4 B` | Object ID (`u32`) and column-major model matrix (`64 B`) |
-| `MaterialSync` | `32 B / 4 B` | Object ID, linear RGBA, roughness, metallic, flags (`bit 0` selects non-indexed draw) |
-| `InstanceDelta` | `16 B / 4 B` + rows | Object ID, `first`, `count`, `color` flag, then `64 B` transforms or `80 B` transforms + RGBA |
-| `MeshSurface` | `16 B / 4 B` | Atlas dimensions (`bit 31` of `atlas_width` selects external asset ID instead of inline RGBA8 pixels) |
-| `MeshSync` | `16 B / 4 B` | Mesh object ID, vertex/index counts, and vertex format descriptor |
-
-### Epoch and Frame Ordering
-
-- Every positive `epoch` begins with a complete snapshot covering cameras, transforms, materials, instances, and (for v2) mesh geometry and surface pixels.
-- Subsequent frames in the same epoch carry incremental deltas with strictly advancing `frame_id`.
-- Corrupted CRC32C checksums, truncated slices, out-of-range instance counts, or mismatched epochs return `0` without mutating live GPU state.
-
-:::tip
-Helper functions `word`, `put`, and `crc32c` in `x/scene3d.kd` enforce explicit slice bounds guards (`b.len < 4 || p > b.len - 4` and `n > b.len`), allowing `kuda verify` to prove all bounds obligations statically with zero counterexamples.
-:::
-
-## Encoding a `KSCN` Snapshot on the Server
-
-Use `SceneBeginWire` (v1) or `SceneBeginMeshWire` (v2), append sections in order, and seal with `SceneSealWire` to compute `total_bytes` and the CRC32C checksum:
-
-| Function | Role |
-| --- | --- |
-| `SceneBeginWire(b, id, epoch, objects, cameras, transforms, materials, instances)` | Writes v1 header; returns next offset or `0` on invalid counts |
-| `SceneBeginMeshWire(b, id, epoch, objects, cameras, transforms, materials, instances)` | Writes v2 mesh header |
-| `ScenePutCamera(b, p, view, projection, flags)` | Appends `CameraSync` (`132 B`) |
-| `ScenePutTransform(b, p, obj, columns)` | Appends `TransformSync` (`68 B`) |
-| `ScenePutMaterial(b, p, obj, r, g, blue, alpha, roughness, metallic, flags)` | Appends `MaterialSync` (`32 B`) |
-| `ScenePutInstances(b, p, obj, first, count, color, rows)` | Appends `InstanceDelta` + transform/color rows |
-| `ScenePutMeshDrawCount(b, p, obj, count)` | Sets mesh draw instance count for v2 snapshots |
-| `ScenePutMeshSurface(b, p, width, height, w, h, rgba)` | Embeds inline RGBA8 atlas pixels |
-| `ScenePutMeshSurfaceAsset(b, p, width, height, w, h, id)` | References an external RGBA8 texture asset by ID (`bit 31` flag) |
-| `ScenePutMesh(b, p, obj, vertices, format, indices)` | Appends vertex and `u16` index buffers |
-| `SceneSealWire(b, n)` | Writes final packet length and CRC32C over bytes `0..n` with checksum field zeroed |
+This program places two copies of a shape, moves one, and prints how much there is to send:
 
 ```kuda
-pkg scene_srv
+pkg main
 
-import x.scene3d
+import (
+    std.wire
+    x.scene3d
+)
 
-func write_camera_header(mut buf: []mut u8, id: u64, epoch: u32, view: []u8, proj: []u8) -> usize {
-    var p = scene3d.SceneBeginMeshWire(buf, id, epoch, 1, 1, 1, 1, 1)
-    if p == 0 {
-        return 0
+// place writes a matrix that scales by s and moves by x and y.
+func place(mut out: []mut u8, s: f32, x: f32, y: f32) {
+    let m: [16]f32 = [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, 0.0, 1.0]
+    var w = wire.NewByteWriter(out)
+    for value in m {
+        wire.WriteF32LE(&mut w, value)
     }
-    p = scene3d.ScenePutCamera(buf, p, view, proj, 0)
-    if p == 0 {
-        return 0
-    }
-    return scene3d.SceneSealWire(buf, p)
+}
+
+// first describes everything: a camera, one object and its two copies.
+func first(mut packet: []mut u8) -> usize {
+    var still: [64]u8
+    var copies: [128]u8
+    place(still, 1.0, 0.0, 0.0)
+    place(copies[0..64], 1.0, -0.5, 0.0)
+    place(copies[64..128], 0.5, 0.5, 0.0)
+
+    var p = scene3d.SceneBeginWire(packet, 1, 1, 1, 1, 1, 1, 1)
+    p = scene3d.ScenePutCamera(packet, p, still, still, 0)
+    p = scene3d.ScenePutTransform(packet, p, 1, still)
+    p = scene3d.ScenePutMaterial(packet, p, 1, 1.0, 0.45, 0.1, 1.0, 0.6, 0.0, 0)
+    p = scene3d.ScenePutInstances(packet, p, 1, 0, 2, 0, copies)
+    return scene3d.SceneSealWire(packet, p)
+}
+
+// second moves the second copy up and sends nothing else.
+func second(mut packet: []mut u8) -> usize {
+    var moved: [64]u8
+    place(moved, 0.5, 0.5, 0.25)
+    var p = scene3d.SceneBeginWire(packet, 2, 1, 1, 0, 0, 0, 1)
+    p = scene3d.ScenePutInstances(packet, p, 1, 1, 1, 0, moved)
+    return scene3d.SceneSealWire(packet, p)
+}
+
+func main() uses /io/stdout:wo {
+    var state: [4096]u8
+    var packet: [1024]u8
+    var frame: [16384]u8
+    scene3d.SceneInit(state)
+
+    let all = first(packet)
+    println("packet 1: {} bytes", all)
+    println("commands: {} bytes", scene3d.SceneEncodeFrameV2(state, packet[0..all], frame))
+
+    let change = second(packet)
+    println("packet 2: {} bytes", change)
+    println("commands: {} bytes", scene3d.SceneEncodeFrameV2(state, packet[0..change], frame))
+
+    println("packet 2 again: {} bytes", scene3d.SceneEncodeFrameV2(state, packet[0..change], frame))
 }
 ```
 
-### Inline vs External RGBA8 Texture Assets
+```text
+packet 1: 424 bytes
+commands: 2320 bytes
+packet 2: 128 bytes
+commands: 416 bytes
+packet 2 again: 0 bytes
+```
 
-- For small textures or self-contained snapshots, call `ScenePutMeshSurface` once on the first frame of each epoch.
-- For larger textures delivered out-of-band, call `ScenePutMeshSurfaceAsset(b, p, canvasW, canvasH, texW, texH, assetID)`.
-- In the wire format, `KGPU v2` opcode `0x35` encodes four `u32` words: texture handle, asset ID, width, and height. A snapshot may reference one asset.
-- On the browser host, pass the pixels via `replayWithTextureAsset(frame, asset)`. In Go, call `player.ReplayWithTextureAsset(frame, gfx3d.RGBA8Asset{ID: id, Width: w, Height: h, RGBA: pixels})`. A missing or mismatched asset rejects the snapshot before retiring live GPU resources.
+Every function that writes gives back the next position, and 0 means that something did not fit or was not valid. You can check once, at the end.
 
-## Decoding to `KGPU v2` on the Client
+## What a packet holds
 
-On the client (`wasm32` or native simulation), call `SceneInit` once, then encode each arriving packet into a `KGPU` command buffer:
+A packet starts with a header. `SceneBeginWire` takes the frame number, the epoch, the number of objects, and then how many cameras, transforms, materials and lists of copies follow. Write the parts in this order:
 
-| Function | Role |
+| Part | Function | Size |
+| --- | --- | --- |
+| Header | `SceneBeginWire` | 48 bytes |
+| Camera: a view and a projection matrix | `ScenePutCamera` | 132 bytes |
+| Transform: where an object is | `ScenePutTransform` | 68 bytes |
+| Material: color, roughness, metal | `ScenePutMaterial` | 32 bytes |
+| Copies of an object | `ScenePutInstances` | 16 bytes, and 64 bytes for each copy, or 80 with a color of its own |
+| The end: length and checksum | `SceneSealWire` | None: it fills in the header |
+
+A matrix is 16 numbers of the type `f32`, one column after the other, with the lowest byte first.
+
+These rules keep the two sides in step:
+
+- The first packet of an **epoch** holds the camera and all parts of all objects. Later packets hold only what changed.
+- The frame number grows with each packet. A packet that comes twice or too late is refused.
+- To start over, for example after a lost connection, send a full packet with a higher epoch.
+- `SceneEncodeFrameV2` checks the whole packet before it changes the state. It returns 0 for a packet that is damaged or does not fit the state.
+
+A scene has at most 64 objects and one camera, and a packet at most 1,048,576 bytes. `scene3d.SceneMaxInstanceRows(0)` is the number of copies that fit into one.
+
+## Send your own shapes
+
+The packets above draw a built-in triangle. For your own shapes, start with `SceneBeginMeshWire` and add these parts to the first packet of the epoch:
+
+| Function | What it adds |
 | --- | --- |
-| `SceneInit(mut state)` | Initializes retained scene state inside the caller's `4 KiB` buffer |
-| `SceneNextFrame(state) -> u64` | Returns the next monotonic `frame_id` for local animation loops |
-| `SceneApplyWire(mut state, packet) -> bool` | Validates header, CRC32C, epoch, and bounds, updating retained state |
-| `SceneEncodeFrameV2(mut state, packet, mut out) -> u32` | Decodes v1 packet into `KGPU v2` commands |
-| `SceneEncodeMeshFrameV2(mut state, packet, mut out) -> u32` | Decodes v2 mesh packet (profile 1 opaque / profile 2 alpha) into `KGPU v2` commands |
-| `SceneShader()` / `SceneMeshShader()` | Returns built-in WGSL shader bytes |
-| `SceneDigest()` / `SceneMeshDigest()` | Returns deterministic pipeline/shader digest bytes |
+| `ScenePutMeshSurface` | The picture for the surfaces, as RGBA bytes |
+| `ScenePutMeshSurfaceAsset` | A number instead of the picture, when the page loads the picture itself |
+| `ScenePutMesh` | The points and the triangles of one object |
+| `ScenePutMeshDrawCount` | How many of its copies to draw |
 
-### Mesh Profiles
+Read such packets with `SceneEncodeMeshFrameV2`. A material is opaque or lets light through: `scene3d.MeshOpaque` or `scene3d.MeshAlpha`. The file [`x/testdata/scene3d_mesh/main.kd`](https://github.com/odvcencio/kuda/blob/main/x/testdata/scene3d_mesh/main.kd) builds a complete packet with three shapes.
 
-`KGPU v2` supports two built-in mesh pipeline profiles:
+## Draw it in a page
 
-- **Profile 1 (opaque)**: depth writes enabled (`depthWriteEnabled = true`), vertex stride `32 B`, instance stride `64 B` (or `80 B` with per-instance RGBA).
-- **Profile 2 (alpha)**: depth writes disabled (`depthWriteEnabled = false`) for translucent passes.
-
-## Interactive Browser Loop (`gpu.js`)
-
-Mount a `<CanvasBoard scene="hero" />` in `.kdm` or a plain `<canvas>` element, load the generated ES module, and feed incoming SSE/WebSocket binary packets into `scene.frame(packet)`:
+The commands go to a small player in JavaScript, [`site/public/gpu.js`](https://github.com/odvcencio/kuda/blob/main/site/public/gpu.js). Let your server send the bytes in `frame`, and give them to the player:
 
 ```js
-import { createScene } from "./scene3d_wasm.js";
+import { createGPUPlayer } from "/gpu.js";
 
-const canvas = document.querySelector("canvas");
-const scene = await createScene({ canvas });
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+const context = document.querySelector("canvas").getContext("webgpu");
+const format = navigator.gpu.getPreferredCanvasFormat();
+context.configure({ device, format, alphaMode: "opaque" });
 
-// Submit a binary KSCN snapshot or delta packet fetched over HTTP/WS/SSE.
-const snapshot = new Uint8Array(await (await fetch("/snapshot.bin")).arrayBuffer());
-await scene.frame(snapshot);
-
-// Close cleanly on teardown.
-window.addEventListener("pagehide", () => scene.close(), { once: true });
+const player = createGPUPlayer({ gpuDevice: device, gpuContext: context, gpuFormat: format });
+const answer = await fetch("/frame");
+await player.replay(new Uint8Array(await answer.arrayBuffer()));
 ```
 
-:::warning
-Always await `scene.frame(packet)` before submitting the next packet. On GPU device loss, call `scene.close()`, recreate the scene on a working device, and send a fresh full snapshot (including its texture asset pixels if used).
+Wait for `replay` before you send the next frame. The page needs a browser with WebGPU.
+
+:::note
+`x.scene3d` works in programs for Linux, macOS and Windows. The targets `wasm32` and `browser` cannot import it yet, so make the commands on the server. `kuda web-build --scene3d` writes a page that asks for WebGPU and calls your function `scene_frame` for each picture. That page draws nothing by itself.
 :::
 
-## Verifying `x.scene3d`
+[Shimu](https://github.com/odvcencio/shimu) has cameras, meshes, light and particles on top of these packets.
 
-Run the compiler verifier on the WASM32 scene example to confirm wire layouts, bounds safety, realtime safety, budgets, and capability attenuation:
+## Write a shader
 
-```sh
-kuda verify --json examples/scene3d_wasm/main.kd
+Selena is a small language for materials. The compiler turns it into WGSL for WebGPU and into Metal:
+
+```text
+material Sunset {
+    param low: vec3 = vec3(1.0, 0.45, 0.1)
+    param high: vec3 = vec3(0.1, 0.2, 0.6)
+    surface(geo) -> color {
+        return mix(low, high, geo.uv.y)
+    }
+}
 ```
 
-All `@wire` struct sizes (`DrawCmdHeader`, `SceneSyncHeader`, `CameraSync`, `TransformSync`, `MaterialSync`, `InstanceDelta`, `MeshSurface`, `MeshSync`) are statically proven exact with Lean-exportable `decide` theorems, and all `word`/`put`/`crc32c` slice accesses are statically proven in bounds with zero counterexamples.
+```sh
+kuda check sunset.sel
+kuda build -o sunset sunset.sel
+kuda selena --wgsl sunset.sel
+```
+
+The second command creates the folder `sunset` with `render.wgsl`, `render.metal`, `plan.json` with the bindings, and `defaults.bin` with the values of the parameters. The third prints the WGSL. A program can do the same at run time with `selena.CompileShader` from `std.selena`.
+
+## Build a scene from layers
+
+`std.scene` keeps one description for drawing and for physics. A later layer changes what an earlier one said, and you can ask where a value came from:
+
+```kuda
+pkg main
+
+import std.scene
+
+func main() uses /io/stdout:wo {
+    let library: [1]scene.Edit = [scene.Edit.{
+        path: "/Library/Ball",
+        fields: scene.Diameter,
+        values: scene.Values.{ diameterUm: 25000 },
+    }]
+    let world: [1]scene.Edit = [scene.Edit.{
+        path: "/World/Ball",
+        reference: "/Library/Ball",
+        fields: scene.Reference | scene.Dynamic,
+        values: scene.Values.{ dynamic: true },
+    }]
+    let layers: [2]scene.Layer = [
+        scene.Layer.{ name: "library", edits: library[..] },
+        scene.Layer.{ name: "layout", edits: world[..] },
+    ]
+    let ball = scene.Resolve(layers[..], "/World/Ball")
+    let origin = scene.Source(&ball, scene.Diameter)
+    println("{} micrometers, from the layer {}", ball.values.diameterUm, origin.layer)
+}
+```
+
+```text
+25000 micrometers, from the layer library
+```
+
+[Extended modules](/docs/x-modules) lists all of `x.scene3d`, and [Standard library](/docs/stdlib) lists `std.scene`, `std.selena`, `std.math3d` and `std.keyframes`.

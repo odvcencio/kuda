@@ -1,138 +1,144 @@
-# Markdown++ and Documentation Tooling
-
-Kuda integrates Markdown++ (`m31labs.dev/mdpp@v0.6.3`) directly into the compiler, standard CLI, and documentation generator. Authors can embed pre-rendered, syntax-highlighted HTML straight into `.rodata` at compile time using `@mdpp(...)` and `@mdpp_file(...)`, and render package docs via `kuda doc --format=html`.
+# Markdown and documentation
 
 [[toc]]
 
-## Compile-Time Rendering (`@mdpp` and `@mdpp_file`)
-
-Two compile-time expressions produce immutable `[]u8` byte slices containing sanitized HTML baked into the binary's read-only data segment:
-
-| Expression | Input | Result Type | Behavior |
-| --- | --- | --- | --- |
-| `@mdpp("...")` | Inline string literal | `[]u8` | Renders Markdown++ at compile time with heading IDs and syntax highlighting |
-| `@mdpp("""...""")` | Triple-quoted multi-line string | `[]u8` | Same rendering for multi-line embedded prose and code fences |
-| `@mdpp_file("rel/path.md")` | Relative file path literal | `[]u8` | Reads file relative to the compiling `.kd` file and renders at compile time |
-
-Because rendering runs at compile time, freestanding native servers and zero-import WASM32 modules serve richly formatted documentation and highlighted code blocks with **zero runtime Markdown parsing** and **zero heap allocation**.
+Write a comment above a function, and `kuda doc` turns it into a page of your manual. The comment and the page are Markdown, so you can use lists, links and code in both.
 
 ```kuda
-pkg site
+// Package shapes measures simple shapes.
+pkg shapes
 
-const INTRO_HTML: []u8 = @mdpp("# Welcome\n\nBuilt with **Kuda**.")
+// Circle is a circle around the origin.
+struct Circle {
+    Radius: f64,
+}
 
-func guide_html() -> []u8 {
-    return @mdpp("## Quick Example\n\n:::tip\nZero runtime Markdown parser is linked into this binary.\n:::\n")
+// Area returns the area of the circle.
+func (c: &Circle) Area() -> f64 {
+    return 3.141592653589793 * c.Radius * c.Radius
+}
+
+// Grow makes the circle larger by the factor `k`.
+//
+// A factor below 1 makes it smaller.
+func Grow(c: &mut Circle, k: f64) {
+    c.Radius *= k
 }
 ```
 
-Loading an external Markdown++ file relative to the compiling source file:
-
-```kuda no_check
-pkg site_docs
-
-func load_page() -> []u8 {
-    return @mdpp_file("content/about.md")
-}
+```sh
+kuda doc shapes.kd > shapes.md
 ```
 
-### Path-Traversal Safety
+The file `shapes.md` then holds this:
 
-`@mdpp_file(...)` strictly enforces directory confinement relative to the compiling `.kd` file:
+````markdown
+# `shapes`
 
-- Empty paths are rejected.
-- Absolute paths (such as `/etc/passwd`) are rejected.
-- Parent-directory traversals (`../secret.md`, `foo/../../bar.md`) where the cleaned path starts with `..` are rejected during both `kuda check` and lowering.
+## `struct` `Circle`
+- Signature: `struct Circle`
 
-```kuda no_check
-pkg bad_mdpp
+Circle is a circle around the origin.
 
-func escaped_read() -> []u8 {
-    return @mdpp_file("../outside.md")
-}
+## `func` `Area`
+- Signature: `func (c: &Circle) Area() -> f64`
+
+Area returns the area of the circle.
+
+## `func` `Grow`
+- Signature: `func Grow(c: &mut Circle, k: f64)`
+
+Grow makes the circle larger by the factor `k`.
+
+A factor below 1 makes it smaller.
+````
+
+## What the page shows
+
+| In your source | On the page |
+| --- | --- |
+| A function, method, struct, enum or trait whose name starts with a capital letter | An entry with its signature |
+| The comment directly above it, with `//` or `///` | The text of the entry |
+| A `uses` row | A line `Uses:` with the capabilities |
+| An attribute, such as `@must_use` | A line `Attributes:` |
+| A name that starts with a small letter | Nothing |
+| A constant, a field, or the comment above `pkg` | Nothing |
+
+An empty line between the comment and the function separates them. Use that for remarks that only the readers of the source need.
+
+Start the comment with the name of the thing, and say what a caller gets. Name the errors and the limits that a caller must know.
+
+## Document a whole package
+
+`kuda doc` reads one file at a time. In a shell, a loop puts the files of a package on one page:
+
+```sh
+for file in *.kd; do kuda doc "$file"; done > API.md
 ```
 
-:::warning
-By default, Markdown++ escapes raw HTML inside source documents (`UnsafeHTML: false`). Keep raw HTML disabled for untrusted or shared documentation sources.
+For a tool that wants data instead of a page, `--json` prints the same entries:
+
+```sh
+kuda doc --json shapes.kd
+```
+
+Each entry has `kind`, `name`, `signature`, `uses`, `doc` and `attrs`.
+
+## Read the reference in the terminal
+
+| Command | What it prints |
+| --- | --- |
+| `kuda help build` | The usage and the options of a command |
+| `kuda idioms` | The style guide |
+| `kuda idioms guard` | The sections of the style guide that match a word |
+| `kuda api` | The list of reference topics |
+| `kuda api guard` | The lines of the reference that match a word |
+| `kuda explain-error KD4201` | What an error code means and how to fix it |
+
+None of them needs the network. `kuda api`, `kuda idioms` and `kuda explain-error` also take `--json`.
+
+:::note
+The topics of `kuda api` are short summaries. For the options of a command, `kuda help` is right.
 :::
 
-## Syntax Highlighting with `gotreesitter`
+## Put a page into a program
 
-When rendering code fences, Kuda registers a custom `mdpp.NodeCodeBlock` renderer in `frontend.RenderMDPP`:
+A web server can carry its pages inside the program file. Turn the Markdown into HTML with a tool that you like, and embed the result:
 
-- Fences tagged `kuda`, `kd`, or `kdm` are highlighted by Kuda's own `frontend.HighlightHTML` powered by `gotreesitter` and `grammar/kuda.bin`, emitting `<pre class="code-block"><code class="language-<lang>">...</code></pre>`.
-- All other languages (`toml`, `sh`, `go`, `json`, etc.) fall through to `mdpp`'s built-in `gotreesitter` highlighter automatically.
+```kuda
+// Check and build this with --embed about=about.html.
+pkg site
 
-The same highlighter backs the `kuda-site` documentation portal, guaranteeing exact token agreement between the parser, editor grammars, and rendered HTML pages.
+const About: []u8 = @embed_bytes("about")
 
-### Token Classes
+func Page() -> []u8 {
+    return About
+}
+```
 
-| Class | Matches |
-| --- | --- |
-| `tk-kw` | Keywords (`pkg`, `func`, `let`, `var`, `if`, `match`, `guard`, `uses`, `capability`, ...) |
-| `tk-mod` | Modifiers (`mut`, `linear`) and capability modes (`ro`, `wo`, `rw`, `ctl`, `stat`, `exec`, `none`) |
-| `tk-ty` | Built-in primitives, wire types (`u32le`..`i64be`), generic types, and type definitions |
-| `tk-fn` | Function and method declarations and calls |
-| `tk-param` | Type parameters |
-| `tk-prop` | Struct fields and properties |
-| `tk-ns` | Import aliases and namespaces |
-| `tk-path` | Plan 9 capability paths (`/fs`, `/net`, `/proc`, `/clock`, `/gpu`) |
-| `tk-at` | Attributes (`@wire`, `@realtime`, `@budget`, `@mdpp`, `@mdpp_file`, `@bytes`, `@sizeof`) |
-| `tk-str`, `tk-num`, `tk-bool`, `tk-const`, `tk-com` | Strings, literals/units, booleans, `none`/dot-enums, comments |
+```sh
+kuda build --embed about=about.html -o site .
+```
 
-## Markdown++ Authoring Features
+`--embed` gives the file `about.html` the name `about`, and `@embed_bytes("about")` is the content of that file as bytes. `kuda check`, `kuda run` and `kuda verify` take the same option. [Web servers and pages](/docs/web-and-kdm) shows how to send such a page.
 
-Kuda's manual and embedded docs use Markdown++ extensions supported natively by `m31labs.dev/mdpp@v0.6.3`:
+:::warning
+A Markdown tool may pass HTML in the source through to the page. If other people can edit the source, turn that off in the tool.
+:::
 
-### Table of Contents (`[[toc]]`)
+The Go-based compiler had a Markdown renderer of its own, with the command `kuda md` and the expressions `@mdpp` and `@mdpp_file`. This compiler has no such command, and it stops at the two expressions with `KD2415`.
 
-Place `[[toc]]` near the top of a document to emit a structured table of contents linked to generated heading IDs (enable deterministic IDs with `--heading-ids=true` and deduplicated suffixes with `--unique-heading-ids`).
+## The Markdown of this manual
 
-### Admonitions (`:::note`, `:::tip`, `:::warning`)
+The chapters that you read here are Markdown files in the folder [`site/docs/content`](https://github.com/odvcencio/kuda/tree/main/site/docs/content). They use the common forms and two more:
 
-Highlight key guidance without raw HTML:
+- `[[toc]]` becomes the table of contents.
+- `:::note`, `:::tip` and `:::warning` start a colored box, and `:::` ends it.
 
 ```markdown
 :::note
-Background details and compiler guarantees.
-:::
-
-:::tip
-Idiomatic pattern for smaller binaries or static proofs.
-:::
-
-:::warning
-Sharp edges, security rules, or breaking constraints.
+A box like this one.
 :::
 ```
 
-## Generating Package Documentation (`kuda doc`)
-
-`kuda doc` extracts package documentation directly from Kuda source files and supports four output formats:
-
-```sh
-kuda doc --format=md .
-kuda doc --format=mdpp .
-kuda doc --format=html . > api.html
-kuda doc --format=json . > api.json
-```
-
-| Format | Behavior |
-| --- | --- |
-| `md` | Plain Markdown API reference |
-| `mdpp` | Canonically formatted Markdown++ via `frontend.FormatMDPP` |
-| `html` | Full HTML rendered through `frontend.RenderMDPP` with Kuda `gotreesitter` highlighting |
-| `json` | Structured JSON for external tooling and editors |
-
-## Go Frontend API (`frontend/mdpp.go`)
-
-Tools embedding the Kuda compiler can call the Markdown++ helpers directly:
-
-| Symbol | Purpose |
-| --- | --- |
-| `MDPPRenderOptions` | Configures `HeadingIDs`, `UniqueHeadingIDs`, `HighlightCode`, `Slides`, `UnsafeHTML`, `GrammarBlobPath`, `QueryPath` |
-| `RenderMDPP(src, opts)` | Parses Markdown++ and renders HTML with Kuda `gotreesitter` highlighting |
-| `RenderMDPPFile(baseFile, relPath, opts)` | Validates relative path confinement, reads file, and renders HTML |
-| `ExtractMDPPKudaFences(src)` | Returns `[]MDPPKudaFence` (`Language`, `Meta`, `Source`, `StartLine`, `EndLine`) skipping `no_check`/`ignore` |
-| `LintMDPP(src)` | Returns `[]MDPPDiagnostic` (`Line`, `Col`, `Severity`, `Code`, `Message`) |
-| `FormatMDPP(src)` | Returns canonically formatted Markdown++ bytes |
+A sample starts with three backticks and the name of the language. The word `no_check` after `kuda` marks a sample that is not meant to pass the checks of the package compiler.
