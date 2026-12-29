@@ -1,0 +1,143 @@
+pkg main
+
+import (
+    kudac
+    selena_compiler as shader
+    std.path
+    std.text
+)
+
+// External banks are fetched beside the HTML file. Do not copy host
+// directories, query strings, URL schemes or separators into the page.
+func webBankName(name: []u8) -> bool {
+    if name.len <= 4 || !suffix(name.as_str(), ".bin") {
+        return false
+    }
+    for c in name[..name.len - 4] {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) {
+            return false
+        }
+    }
+    return true
+}
+
+// The guard reads the fixed vertex and index buffers for every draw.
+// A pass using a different vertex stream would invalidate its zero-base
+// fast path. Direct draws must not inherit the capacity of the heap.
+func webPageGraph(g: &shader.Graph, bank: &shader.MeshPages) -> bool uses /io/stderr:wo {
+    var draws = false
+    var table = false
+    var feedback = false
+    for i in 0..g.passCount {
+        let pass = &g.passes[i]
+        if pass.indexed {
+            if pass.indirectCount == 0 || pass.vertexSource != 0 {
+                eprintln("streamed geometry requires indexed indirect draws from the shared mesh in {}", pass.id)
+                return false
+            }
+            draws = true
+        }
+        if pass.kind == "compute" && !pass.once && !pass.conditional {
+            for j in 0..pass.inputCount {
+                let input = pass.inputs[j]
+                if !input.texture && input.resource < g.bufferCount {
+                    let b = g.buffers[input.resource]
+                    table = table || (b.upload && b.id == "pages" && b.ty == "u32" && b.count == bank.count * 2 && !input.writable)
+                    feedback = feedback || (b.feedback && b.ty == "u32" && b.count == 16 && input.writable)
+                }
+            }
+        }
+    }
+    if !draws || !table || !feedback {
+        eprintln("streamed geometry needs indexed indirect drawing and per-frame compute reading pages: upload(u32, {}) and writing feedback(u32, 16)", bank.count * 2)
+        return false
+    }
+    let heap = (bank.baseVertices + bank.slots * bank.slotVertices) * 32 + (bank.baseIndices + bank.slots * bank.slotIndices) * 4
+    let planned = (g.targetBytes as u64) + (g.bufferBytes as u64) + (heap as u64)
+    if g.budget != 0 && planned > g.budget as u64 {
+        eprintln("physical targets, graph buffers and geometry heap require {} bytes, exceeding the {} byte budget", planned, g.budget)
+        return false
+    }
+    return true
+}
+
+// Validate the exact bytes being encoded. For an external bank only the
+// directory and the sibling's basename are embedded. The browser runs
+// the same Kuda payload checks again before admitting a page.
+func webMeshPages(page: &mut WebPage, g: &shader.Graph, options: &WebGraph) -> bool uses /fs:rw, /io/stderr:wo {
+    let name = path.Basename(options.pages.bytes())
+    if options.external && !webBankName(name) {
+        eprintln("--stream-pages expects a simple .bin filename using letters, digits, - or _")
+        return false
+    }
+    let opened = fs.open_ro(options.pages)
+    if opened.err != 0 {
+        eprintln("cannot open mesh pages in {}", options.pages)
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    var directory: [49184]u8
+    var bank: shader.MeshPages
+    let size = fs.fsize(fd) ?? 0
+    if size < 32 || !readAt(fd, 0, directory[..32]) {
+        eprintln("expected a mesh page header in {}", options.pages)
+        return false
+    }
+    let n = shader.MeshPageDirectoryBytes(directory[..32])
+    if n < 32 || n > directory.len || n > size || !readAt(fd, 32, directory[32..n]) || !shader.ReadMeshPages(directory[..n], size, &mut bank) {
+        eprintln("invalid mesh page directory in {}", options.pages)
+        return false
+    }
+    if bank.baseVertices != page.vertices || bank.baseIndices != page.indices {
+        eprintln("mesh page prefix needs {} pinned vertices and {} indices", bank.baseVertices, bank.baseIndices)
+        return false
+    }
+    if !webPageGraph(g, &bank) || !pageData(page, "mesh-directory", "", directory[..n]) {
+        return false
+    }
+    if options.external && !pageData(page, "page-source", "", name) {
+        return false
+    }
+    var data: [webChunk]u8
+    for i in 0..bank.count {
+        let info = bank.pages[i]
+        let length = info.vertices * 32 + info.indices * 4
+        var number: [16]u8
+        let digits = text.FormatU64((i + 1) as u64, number[..]) ?? b""
+        if !options.external && (digits.len == 0 || !pageStart(page, "mesh-page-", digits.as_str())) {
+            return false
+        }
+        var offset: usize
+        var hash: u32
+        while offset < length {
+            let chunk = math.min(length - offset, data.len)
+            if !readAt(fd, info.offset + offset, data[..chunk]) || !shader.CheckMeshPageChunk(info, offset, data[..chunk], &mut hash) {
+                eprintln("invalid geometry page {} in {}", i + 1, options.pages)
+                return false
+            }
+            if !options.external && !pageChunk(page, data[..chunk]) {
+                return false
+            }
+            offset += chunk
+        }
+        if !options.external && !pageBytes(page, b"</script>") {
+            return false
+        }
+    }
+    return true
+}
+
+func webStreamScripts(page: &mut WebPage, blob: []u8) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let data = seedData()
+    let kernel = resource(data, "selena_compiler=kudac/standalone/selena/page_data.kd")
+    let stream = resource(data, "--webgpu-stream=stdlib/selena/browser/stream.kd")
+    if kernel.len == 0 || stream.len == 0 || kudac.gtsv3_load(blob) != 0 {
+        eprintln("rebuild Kuda with the bundled WebGPU streaming sources")
+        return false
+    }
+    if kudac.cli_source("build", "wasm32", false, blob, kernel, "") != 0 || !pageData(page, "page-kernel", "", kudac.Built()) {
+        return false
+    }
+    return webBrowserScript(page, blob, stream)
+}

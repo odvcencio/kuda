@@ -1,0 +1,292 @@
+// The GPU owns the residency decision. Each of the final eight words
+// in a feedback snapshot selects a one-based page for one physical slot.
+// Zero means keep the slot. A missing page always has a zero table entry.
+pkg stream
+
+import x.browser
+
+func report(p: browser.Value) {
+    let count = p.slots.length
+    let capacity = p.vertexBytes + p.indexBytes
+    p.canvas.dataset.stream = browser.Array(p.entries.length - 1, count, capacity, p.resident, p.bytes, p.uploads, p.evictions, p.pending, p.requests, p.discarded, p.failed, p.settled, p.peak).join(",")
+    p.canvas.dataset.streamSlots = p.slots.map(|slot: browser.Value| slot.current).join(",")
+    let failed = p.slots.find(|slot: browser.Value| slot.blocked != 0)
+    if failed && p.retry.hidden {
+        p.label.hidden = true
+        p.retry.hidden = false
+    } else if !failed && p.displayed != p.resident {
+        p.label.hidden = false
+        p.retry.hidden = true
+        p.displayed = p.resident
+        p.canvas.dataset.streamError = ""
+        p.label.textContent = "WebGPU · " + p.resident + "/" + count + " pages"
+        p.label.title = "Resident geometry pages"
+    }
+}
+
+// A host may ignore Range and return the whole bank. Refuse it before
+// reading the body. Bound the received bytes even with chunked responses.
+func receive(reader: browser.Value, bytes: browser.Value, offset: f64) -> browser.Value {
+    return reader.read().then(|part: browser.Value| {
+        if part.done {
+            if offset == bytes.length {
+                return bytes
+            }
+            return null
+        }
+        if part.value.length > bytes.length - offset {
+            reader.cancel()
+            return null
+        }
+        bytes.set(part.value, offset)
+        return receive(reader, bytes, offset + part.value.length)
+    })
+}
+
+func loadPage(p: browser.Value, job: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let entry = p.entries[job.id]
+    if !p.url {
+        return p.decode(job.id)
+    }
+    let span = entry.offset + "-" + (entry.offset + entry.bytes - 1)
+    let headers = browser.Object.{ Range: "bytes=" + span }
+    let options = browser.Object.{ headers: headers, mode: "same-origin", redirect: "error", signal: job.controller.signal }
+    return env.fetch(p.url, options).then(|response: browser.Value| {
+        let length = response.headers.get("Content-Length")
+        let range = response.headers.get("Content-Range")
+        if response.status != 206 || range != "bytes " + span + "/" + p.size || (length && env.Number(length) != entry.bytes) || !response.body {
+            if response.body {
+                response.body.cancel()
+            }
+            return null
+        }
+        return receive(response.body.getReader(), browser.New(env.Uint8Array, entry.bytes), 0)
+    })
+}
+
+// Reuse a single Wasm workspace across all slots. The Kuda validator
+// checks the complete payload before it rewrites any page-local indices.
+func prepared(p: browser.Value, job: browser.Value, payload: browser.Value) -> browser.Value {
+    let entry = p.entries[job.id]
+    if !payload || payload.length != entry.bytes {
+        return null
+    }
+    let env = browser.Global()
+    let memory = p.codec.memory
+    if !p.start {
+        p.start = memory.buffer.byteLength
+    }
+    let extra = p.start + entry.bytes - memory.buffer.byteLength
+    if extra > 0 {
+        memory.grow(env.Math.ceil(extra / 65536))
+    }
+    let data = browser.New(env.Uint8Array, memory.buffer, p.start, entry.bytes)
+    data.set(payload)
+    // Slice address and length use the Wasm32 ABI. Kuda usize arguments
+    // are i64 even on this target and require BigInt in the browser.
+    if !p.codec.RebaseMeshPage(p.start, entry.bytes, env.BigInt(entry.vertices), env.BigInt(entry.indices), job.slot.vertex, entry.hash) {
+        return null
+    }
+    return data
+}
+
+func release(p: browser.Value, slot: browser.Value) {
+    if slot.current != 0 {
+        let i = (slot.current - 1) * 2
+        p.table[i] = 0
+        p.table[i + 1] = 0
+        p.bytes -= p.entries[slot.current].bytes
+        p.resident -= 1
+        p.evictions += 1
+        slot.current = 0
+    }
+}
+
+func upload(s: browser.Value, p: browser.Value, job: browser.Value, bytes: browser.Value) {
+    let slot = job.slot
+    let entry = p.entries[job.id]
+    let queue = s.device.queue
+    let split = entry.vertices * 32
+    // Old submissions see the old table and geometry. The first new
+    // submission sees both writes followed by the new table. No remap or
+    // render bundle rebuild is needed, even when a page moves slots.
+    queue.writeBuffer(s.vertices, slot.vertex * 32, bytes.subarray(0, split))
+    queue.writeBuffer(s.indices, slot.first * 4, bytes.subarray(split))
+    p.slots.forEach(|other: browser.Value| {
+        if other.current == job.id {
+            release(p, other)
+        }
+    })
+    release(p, slot)
+    slot.current = job.id
+    p.table[(job.id - 1) * 2] = slot.first
+    p.table[(job.id - 1) * 2 + 1] = entry.indices
+    queue.writeBuffer(s.buffers.get("pages"), 0, p.table)
+    p.resident += 1
+    p.bytes += entry.bytes
+    p.uploads += 1
+    p.staleUntil = s.submitted
+    p.redraw(null)
+}
+
+func complete(s: browser.Value, p: browser.Value, job: browser.Value, data: browser.Value) {
+    if s.closed {
+        return
+    }
+    let slot = job.slot
+    slot.job = null
+    p.pending -= 1
+    if job.obsolete || job.id != slot.want {
+        p.discarded += 1
+        issue(s, p, slot)
+        if !s.play && !p.pending {
+            p.redraw(null)
+        }
+    } else if !data {
+        // Keep the old resident and the pinned silhouette on failure.
+        // A bad server must not produce a loop of retries at display rate.
+        slot.blocked = job.id
+        p.displayed = -1
+        p.failed += 1
+        p.canvas.dataset.streamError = "Could not load geometry page " + job.id
+    } else {
+        upload(s, p, job, data)
+    }
+    report(p)
+}
+
+func issue(s: browser.Value, p: browser.Value, slot: browser.Value) {
+    if slot.job || slot.want == 0 || slot.want == slot.current || slot.want == slot.blocked {
+        return
+    }
+    let env = browser.Global()
+    let job = browser.Object.{ slot: slot, id: slot.want, controller: browser.New(env.AbortController) }
+    slot.job = job
+    p.requests += 1
+    p.pending += 1
+    p.peak = env.Math.max(p.pending, p.peak)
+    // Deferring the decode keeps the queue and cancellation protocol
+    // identical for embedded and HTTP pages.
+    env.Promise.resolve(true).then(|unused: browser.Value| {
+        if job.obsolete || s.closed {
+            return null
+        }
+        return loadPage(p, job)
+    }).then(|bytes: browser.Value| {
+        // Preparation borrows the Wasm workspace. Queue the writes in
+        // this callback, before another completion can reuse that memory.
+        var data = null
+        if !s.closed && !job.obsolete {
+            data = browser.Try(|ignored: browser.Value| prepared(p, job, bytes), |problem: browser.Value| null)
+        }
+        complete(s, p, job, data)
+    }, |problem: browser.Value| {
+        complete(s, p, job, null)
+    })
+}
+
+func demand(s: browser.Value, p: browser.Value, words: browser.Value, ticket: f64) {
+    // Frame tickets are monotone, but the latest mapping can still
+    // describe a table that has already been replaced on the queue.
+    if ticket <= p.staleUntil {
+        return
+    }
+    p.settled = 0
+    let ids = words.subarray(8, 8 + p.slots.length)
+    var ok = true
+    ids.forEach(|id: f64, i: f64| {
+        if id >= p.entries.length || (id != 0 && ids.indexOf(id) != i) {
+            ok = false
+        }
+    })
+    if !ok {
+        s.failed(browser.New(browser.Global().Error, "Invalid geometry slot requests in GPU feedback."))
+        return
+    }
+    var ready = true
+    p.slots.forEach(|slot: browser.Value, i: f64| {
+        let want = ids[i]
+        if slot.want != want {
+            slot.want = want
+            slot.blocked = 0
+            if slot.job {
+                slot.job.obsolete = true
+                slot.job.controller.abort()
+            }
+        }
+        if want && want != slot.current {
+            ready = false
+            issue(s, p, slot)
+        }
+    })
+    if ready && !p.pending {
+        p.settled = ticket
+    }
+    report(p)
+}
+
+func open(s: browser.Value, directory: browser.Value, source: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let header = browser.New(env.DataView, directory.buffer, directory.byteOffset, directory.byteLength)
+    let count = header.getUint32(4, true)
+    let slots = header.getUint32(8, true)
+    let vertices = header.getUint32(12, true)
+    let indices = header.getUint32(16, true)
+    let baseVertex = header.getUint32(20, true)
+    let baseIndex = header.getUint32(24, true)
+    let p = browser.Object.{ canvas: s.canvas, label: env.document.querySelector("header span"), entries: browser.Array(null), slots: browser.Array(), vertexBytes: vertices * slots * 32, indexBytes: indices * slots * 4, size: header.getUint32(28, true), table: browser.New(env.Uint32Array, count * 2), resident: 0, bytes: 0, uploads: 0, evictions: 0, requests: 0, pending: 0, failed: 0, discarded: 0, peak: 0, staleUntil: 0, settled: 0 }
+    if source {
+        p.url = "./" + browser.New(env.TextDecoder).decode(source)
+        p.canvas.dataset.streamSource = "http"
+    } else {
+        p.canvas.dataset.streamSource = "embedded"
+    }
+    var offset = directory.byteLength
+    for i in 0..count {
+        let v = header.getUint32(32 + i * 12, true)
+        let n = header.getUint32(36 + i * 12, true)
+        let hash = header.getUint32(40 + i * 12, true)
+        let bytes = v * 32 + n * 4
+        p.entries.push(browser.Object.{ vertices: v, indices: n, offset: offset, bytes: bytes, hash: hash })
+        offset += bytes
+    }
+    for i in 0..slots {
+        p.slots.push(browser.Object.{ current: 0, want: 0, blocked: 0, vertex: baseVertex + vertices * i, first: baseIndex + indices * i })
+    }
+    // Retry only the most recent failed requests. Keep the view, clock,
+    // active transfers and all good resident geometry on the device.
+    p.retry = env.document.getElementById("retry-pages")
+    p.retry.onclick = |event: browser.Value| {
+        if !s.closed {
+            p.slots.forEach(|slot: browser.Value| {
+                if slot.blocked {
+                    slot.blocked = 0
+                    issue(s, p, slot)
+                }
+            })
+            report(p)
+            p.canvas.focus()
+        }
+    }
+    p.update = |words: browser.Value, ticket: f64| {
+        demand(s, p, words, ticket)
+    }
+    p.close = |unused: browser.Value| {
+        p.retry.hidden = true
+        p.retry.onclick = null
+        p.label.hidden = false
+        p.slots.forEach(|slot: browser.Value| {
+            if slot.job {
+                slot.job.controller.abort()
+            }
+        })
+    }
+    report(p)
+    return p
+}
+
+func main() {
+    let canvas = browser.Global().document.getElementById("frame")
+    canvas.selenaPages = |s: browser.Value, directory: browser.Value, source: browser.Value| open(s, directory, source)
+}
