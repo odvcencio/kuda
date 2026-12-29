@@ -1,0 +1,346 @@
+#!/usr/bin/env -S kuda run
+
+// Regression test for default ppoll runtime wake-up when another task closes
+// a socket descriptor that a task is blocked waiting on (net.read, net.accept,
+// net.poll). Supply the path to the compiler binary.
+var pool: [4194304]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputLen: usize
+
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    for i in 0..a.len {
+        pool[used] = a[i]
+        used += 1
+    }
+    for i in 0..b.len {
+        pool[used] = b[i]
+        used += 1
+    }
+    return str.from_bytes(pool[start..used])
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str, timeoutMs: i32) -> i32 uses /proc:exec {
+    outputLen = 0
+    let r = proc.run(bin, args, b"", output, &mut outputLen, timeoutMs)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputLen].as_str()
+}
+
+func writeFile(file: str, data: []u8) -> bool uses /fs:rw {
+    let r = fs.write_file(file, data)
+    return r.err == 0 && r.val == data.len
+}
+
+func build(compiler: str, name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path(cat(name, ".kd"))
+    let bin = path(name)
+    if !writeFile(src, source.bytes()) {
+        eprintln("FAIL writing {}", src)
+        return false
+    }
+    let args: [4]str = ["build", "-o", bin, src]
+    let rc = run(compiler, args, 60000)
+    if rc != 0 {
+        eprintln("FAIL building {} (rc={}): {}", name, rc, text())
+        return false
+    }
+    return true
+}
+
+func runExpect(compiler: str, name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !build(compiler, name, source) {
+        return false
+    }
+    let args: [0]str = []
+    let rc = run(path(name), args, 5000)
+    if rc != 0 || text() != want {
+        eprintln("FAIL {}: rc={} out=[{}] want=[{}]", name, rc, text(), want)
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+func loopbackHelper() -> str {
+    return """
+        var addrBuf: [32]u8
+        var addrLen: usize
+
+        func setEndpoint(l: i32) -> !void uses /net:stat {
+            let host = "127.0.0.1:"
+            for i, c in host {
+                addrBuf[i] = c
+            }
+            let port = net.local_port(l)? as usize
+            var scale: usize = 10000
+            addrLen = host.len
+            while scale > 0 {
+                if port >= scale || addrLen > host.len || scale == 1 {
+                    addrBuf[addrLen] = (48 + port / scale % 10) as u8
+                    addrLen += 1
+                }
+                scale /= 10
+            }
+        }
+
+        func endpoint() -> str {
+            return addrBuf[0..addrLen].as_str()
+        }
+
+        func pauseMs(ms: u64) uses /clock:ro {
+            alt {
+                timeout(ms * 1000000) => {}
+            }
+        }
+
+        struct Pair {
+            near: i32,
+            far: i32,
+        }
+
+        func pair(l: i32) -> !Pair uses /net/tcp:rw {
+            let a = net.dial(endpoint())?
+            let b = net.accept(l)?
+            return Pair.{ near: a, far: b }
+        }
+        """
+}
+
+func readCloseSrc(threads: str, reuse: bool) -> str {
+    var reuseVal = "false"
+    if reuse {
+        reuseVal = "true"
+    }
+    let head = cat("pkg repro\n\n@budget(threads = ", cat(threads, ")\n\n"))
+    let mid = cat(loopbackHelper(), cat("\nconst REUSE: bool = ", cat(reuseVal, "\n")))
+    let tail = """
+
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")
+            if l.err != 0 {
+                return 1
+            }
+            if setEndpoint(l.val).err != 0 {
+                net.close(l.val)
+                return 2
+            }
+            var bad: usize = 0
+            for round in 0..20 {
+                let pr = pair(l.val)
+                if pr.err != 0 {
+                    net.close(l.val)
+                    return 3
+                }
+                let p = pr.val
+                let started = chan<i32>(1)
+                let done = chan<i32>(1)
+                let res = chan<i32>(1)
+                par {
+                    {
+                        var buf: [16]u8
+                        started <- 1
+                        let r = net.read(p.far, buf)
+                        if r.err != 0 {
+                            res <- r.err
+                        } else {
+                            res <- -(r.val as i32) - 1
+                        }
+                        if REUSE {
+                            done <- 1
+                        }
+                    }
+                    {
+                        let _s = <-started
+                        pauseMs(10)
+                        net.close(p.far)
+                        if REUSE {
+                            let q = pair(l.val)
+                            if q.err == 0 {
+                                let _w = net.write(q.val.near, b"NEW!")
+                                let _d = <-done
+                                net.close(q.val.near)
+                                net.close(q.val.far)
+                            } else {
+                                let _d = <-done
+                            }
+                        }
+                    }
+                }
+                let got = <-res
+                net.close(p.near)
+                if got != 9 {
+                    println("round {} got {}", round, got)
+                    bad += 1
+                }
+            }
+            net.close(l.val)
+            if bad != 0 {
+                return 4
+            }
+            println("ok")
+            return 0
+        }
+        """
+    return cat(head, cat(mid, tail))
+}
+
+func acceptCloseSrc(threads: str) -> str {
+    let head = cat("pkg repro\n\n@budget(threads = ", cat(threads, ")\n\n"))
+    let tail = """
+        func main() -> i32 uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+            for round in 0..10 {
+                let l = net.listen("127.0.0.1:0")
+                if l.err != 0 {
+                    return 1
+                }
+                let started = chan<i32>(1)
+                let res = chan<i32>(1)
+                par {
+                    {
+                        started <- 1
+                        let r = net.accept(l.val)
+                        if r.err != 0 {
+                            res <- r.err
+                        } else {
+                            net.close(r.val)
+                            res <- -1
+                        }
+                    }
+                    {
+                        let _s = <-started
+                        pauseMs(10)
+                        net.close(l.val)
+                    }
+                }
+                let got = <-res
+                if got != 9 {
+                    println("round {} got {}", round, got)
+                    return 2
+                }
+            }
+            println("ok")
+            return 0
+        }
+        """
+    return cat(head, cat(loopbackHelper(), tail))
+}
+
+func pollCloseSrc(threads: str) -> str {
+    let head = cat("pkg repro\n\n@budget(threads = ", cat(threads, ")\n\n"))
+    let tail = """
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")
+            if l.err != 0 {
+                return 1
+            }
+            if setEndpoint(l.val).err != 0 {
+                net.close(l.val)
+                return 2
+            }
+            for round in 0..10 {
+                let pr = pair(l.val)
+                if pr.err != 0 {
+                    net.close(l.val)
+                    return 3
+                }
+                let p = pr.val
+                let started = chan<i32>(1)
+                let res = chan<i32>(1)
+                par {
+                    {
+                        var fds: [1]i32 = [p.far]
+                        var events: [1]u16 = [1u16]
+                        var out: [1]u16 = [0u16]
+                        started <- 1
+                        let r = net.poll(fds, events, out, 60000)
+                        if r.err == 0 && r.val == 1 && (out[0] & 32u16) != 0 {
+                            res <- 0
+                        } else {
+                            res <- -1
+                        }
+                    }
+                    {
+                        let _s = <-started
+                        pauseMs(10)
+                        net.close(p.far)
+                    }
+                }
+                let got = <-res
+                net.close(p.near)
+                if got != 0 {
+                    net.close(l.val)
+                    println("round {} got {}", round, got)
+                    return 4
+                }
+            }
+            net.close(l.val)
+            println("ok")
+            return 0
+        }
+        """
+    return cat(head, cat(loopbackHelper(), tail))
+}
+
+func suite(compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = true
+    if !runExpect(compiler, "read-close-4", readCloseSrc("4", false), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "read-close-1", readCloseSrc("1", false), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "read-close-reuse-4", readCloseSrc("4", true), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "read-close-reuse-1", readCloseSrc("1", true), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "accept-close-4", acceptCloseSrc("4"), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "poll-close-4", pollCloseSrc("4"), "ok\n") {
+        ok = false
+    }
+    return ok
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_net_wakeup path-to-compiler")
+        return 2
+    }
+    let mk: [3]str = ["-d", "-t", "kudac-net-wakeup.XXXXXXXX"]
+    var buf: [1024]u8
+    outputLen = 0
+    let r = proc.run("/usr/bin/mktemp", mk, b"", buf, &mut outputLen, 10000)
+    if r.err != 0 || r.val != 0 || outputLen < 2 || buf[outputLen - 1] != 10u8 {
+        eprintln("FAIL creating temp directory")
+        return 1
+    }
+    folder = buf[0..outputLen - 1].as_str()
+    let ok = suite(os.argv(1))
+    let rm: [3]str = ["-rf", "--", folder]
+    let _c = run("/bin/rm", rm, 10000)
+    if !ok {
+        eprintln("FAIL net wakeup suite")
+        return 1
+    }
+    return 0
+}
