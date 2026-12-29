@@ -1,6 +1,6 @@
 # Markdown++ and Documentation Tooling
 
-Kuda integrates Markdown++ (`m31labs.dev/mdpp@v0.6.3`) directly into the compiler, standard CLI, and documentation generator. Authors can embed pre-rendered, syntax-highlighted HTML straight into `.rodata` at compile time using `@mdpp(...)` and `@mdpp_file(...)`, lint and format documentation with `kuda md`, verify fenced Kuda code examples against the real GLR=0 grammar, and render package docs via `kuda doc --format=html`.
+Kuda integrates Markdown++ (`m31labs.dev/mdpp@v0.6.3`) directly into the compiler, standard CLI, and documentation generator. Authors can embed pre-rendered, syntax-highlighted HTML straight into `.rodata` at compile time using `@mdpp(...)` and `@mdpp_file(...)`, and render package docs via `kuda doc --format=html`.
 
 [[toc]]
 
@@ -63,7 +63,7 @@ When rendering code fences, Kuda registers a custom `mdpp.NodeCodeBlock` rendere
 - Fences tagged `kuda`, `kd`, or `kdm` are highlighted by Kuda's own `frontend.HighlightHTML` powered by `gotreesitter` and `grammar/kuda.bin`, emitting `<pre class="code-block"><code class="language-<lang>">...</code></pre>`.
 - All other languages (`toml`, `sh`, `go`, `json`, etc.) fall through to `mdpp`'s built-in `gotreesitter` highlighter automatically.
 
-The same highlighter backs `kuda highlight --html` and the `kuda-site` documentation portal, guaranteeing exact token agreement between the parser, editor grammars, and rendered HTML pages.
+The same highlighter backs the `kuda-site` documentation portal, guaranteeing exact token agreement between the parser, editor grammars, and rendered HTML pages.
 
 ### Token Classes
 
@@ -105,43 +105,6 @@ Idiomatic pattern for smaller binaries or static proofs.
 Sharp edges, security rules, or breaking constraints.
 :::
 ```
-
-### Fenced Code Example Checking
-
-Mark intentionally invalid diagnostic demonstrations with `no_check` or `ignore` on the fence info string so `kuda md check-examples` skips them while validating every other `kuda` and `kd` fence:
-
-````markdown
-```kuda no_check
-pkg bad_example
-func broken( {
-```
-````
-
-## The `kuda md` CLI
-
-The `kuda md` (alias `kuda mdpp`) command group brings rendering, formatting, linting, AST inspection, and example verification into one tool:
-
-```sh
-kuda md render --heading-ids=true --unique-heading-ids docs/guide.md
-kuda md render --format slides deck.md > deck.html
-kuda md fmt --check docs/guide.md
-kuda md fmt --write docs/guide.md
-kuda md lint --json docs/guide.md
-kuda md parse --json docs/guide.md
-kuda md check-examples docs/content/*.md
-```
-
-| Subcommand | Flags | Purpose |
-| --- | --- | --- |
-| `kuda md render` | `--heading-ids=true`, `--unique-heading-ids`, `--format html\|slides`, `--grammar <kuda.bin>`, `--query <highlights.scm>` | Renders Markdown++ file or `-` (stdin) to HTML or slide HTML |
-| `kuda md fmt` | `--check`, `--write` | Formats Markdown++ canonically via `mdppfmt.Format` |
-| `kuda md lint` | `--json` | Runs `mdpplint.Lint` and reports structured diagnostics |
-| `kuda md parse` | `--json` | Emits parsed Markdown++ AST JSON |
-| `kuda md check-examples` | `[file.md...]` | Extracts every `kuda`/`kd` fence (skipping `no_check`/`ignore`), parses each with `frontend.Parse`, prints `file:line: ...`, and exits `1` on any syntax error |
-
-:::tip
-Run `kuda md lint` and `kuda md check-examples` in CI on every documentation directory so code samples stay parse-clean as the language evolves.
-:::
 
 ## Generating Package Documentation (`kuda doc`)
 

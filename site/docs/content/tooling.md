@@ -2,7 +2,7 @@
 
 [[toc]]
 
-The `kuda` command-line toolchain bundles compilation, checking, linting, formatting, tree-sitter highlighting, formal verification, profiling, package signing, Kubernetes manifest synthesis, LSP 3.17, and MCP 2025-03-26 into one `CGO_ENABLED=0` binary. Flags are accepted before or after positional paths, and arguments for guest programs follow `--`.
+The `kuda` command-line toolchain bundles compilation, checking, linting, formatting, formal verification, profiling, package signing, LSP 3.17, and MCP 2025-03-26 into one `CGO_ENABLED=0` binary. Flags are accepted before or after positional paths, and arguments for guest programs follow `--`.
 
 ## Complete CLI Subcommand Reference
 
@@ -15,13 +15,10 @@ The `kuda` command-line toolchain bundles compilation, checking, linting, format
 | `doc [--short] [--format=md\|mdpp\|html\|json] <target> [Sym]` | Render truth-first GoDoc API docs across files, `std.*`, and `x.*` |
 | `build [flags] <target>` | Compile to `bin` (default), `native`, `gopkg`, `wasm32`, `js`, or `ptx` |
 | `run [flags] <file\|project> [-- args...]` | Compile and execute a project, file, or shebang script |
-| `eval`, `-e '<expr-or-stmts>'` | Evaluate a capability-safe Kuda one-liner (`--uses /io/stdout:wo`) |
 | `check [--locked] [--opt] <path>` | Incremental Merkle check for files, `.kdm`, projects, or workspaces |
 | `lint [--strict] [--arch] [--json] [path...]` | Run quality lints (`KD7010`-`KD7014`) and architecture guards (`KD7001`-`KD7004`) |
 | `fmt [-w] [--check] <file.kd\|file.kdm>` | Zero-config canonical formatter for `.kd` and `.kdm` |
-| `highlight [--html\|--json] [file.kd\|-]` | Emit tree-sitter HTML or JSON spans from `kuda.bin` and `highlights.scm` |
 | `test [flags] <file\|dir\|./...>` | Run unit/property/simulation tests and `--bench` comparisons |
-| `pprof [--top\|--web\|--list REGEX] FILE` | Inspect CPU or memory profiles collected by `run`/`test` |
 | `verify [flags] <file.kd\|file.kdm>` | Discharge contracts, `@fsm`, `@realtime`, fusion proofs, TLA+, and Lean 4 |
 | `miri [--fn name] [--max-steps N] [--json]` | Interpret Typed MIR with strict overflow, aliasing, and enum checks |
 | `explain [--line N] <file.kd>` | Expand `@derive`, `@wire` layouts, `uses` rows, and sandbox policy |
@@ -31,23 +28,19 @@ The `kuda` command-line toolchain bundles compilation, checking, linting, format
 | `lock [dir\|kuda.toml]` | Write deterministic cryptographic `kuda.lock` v2 |
 | `audit [--strict] [--json] [dir]` | Check capability-diff supply-chain firewall (`KD4305`, `KD4306`) |
 | `mod <pack\|verify> <dir\|file.kdmod>` | Pack or verify Ed25519 / hybrid signed `.kdmod` archives |
-| `k8s emit [flags] <file.kd\|dir>` | Derive least-privilege Kubernetes/CellPool YAML from receipts |
 | `cell-run [--ro dir] [--rw dir] <program>` | Start a program built with `--seal` in a sandbox made from its `uses` row |
 | `web-build <file.kdm\|file.kd> -o <dir>` | Build HTML, islands, WASM, CSS, and WebGPU shader bundles |
 | `dev <file.kdm>` | Live SSE hot-reload development server with diagnostic overlay |
 | `serve <file.kdm>` | Fail-closed production HTTP server for `.kdm` apps |
 | `scene-render --backend=vulkan -o out.ppm` | Direct `CGO_ENABLED=0` Vulkan 1.3 offscreen frame render |
-| `task manifest\|inspect` | Emit task manifests and inspect durable journal frames |
-| `resume [--journal dir] [--inspect] <id>` | Replay or inspect a durable execution journal |
 | `arb <compile\|verify\|eval> <file.arb>` | Compile, verify, or evaluate Arbiter policy DSL files |
 | `eos <verify\|compile> <file.eos>` | Verify VRAM/Lean 4 proofs or 6-target compile Eos pipelines |
-| `bootstrap [--emit-kudac] [--json]` | Run Stage 1->2->3 self-hosting fixed-point bootstrap |
-| `emit-c23-parser [-o dir]` | Generate Stage-2 C23 batch parser and verify CST parity |
 | `port <cobol\|fortran> [--verify] <file>` | Agent-verifiable COBOL/Fortran porting with differential oracle |
 | `lsp [--root dir] [--probe] [--json]` | Run LSP 3.17 server or offline capability probe |
 | `mcp [--workspace dir]` | Run zero-dependency MCP 2025-03-26 stdio server |
-| `acid <file.kd:line>` | Inspect inferred signature, `uses`, Merkle digest, and callers |
 | `version` | Print toolchain version |
+
+Ten commands of the retired Go-based compiler have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. `v0.15.1` is the last release that has them.
 
 ## Single-File KudaScript (`#!/usr/bin/env -S kuda run`)
 
@@ -78,41 +71,6 @@ func main() -> i32 uses /io/stdout:wo, /io/stdin:ro {
 :::tip
 In scripts that read unbounded input, bound `scratch` explicitly and handle truncation rather than assuming stdin fits in memory.
 :::
-
-## Tree-Sitter Highlighting (`kuda highlight`)
-
-`kuda highlight` exposes Kuda's canonical `gotreesitter` syntax highlighter backed directly by `grammar/kuda.bin` and `grammar/highlights.scm`. It handles Go-style ASI newlines automatically via `InsertSemicolonsWithMap`, projects byte ranges back onto the exact input bytes, escapes all HTML, and coalesces adjacent spans with matching classes (so `@` + `wire` emits one `@wire` span and `.` + `Invalid` emits one `.Invalid` span).
-
-```sh
-kuda highlight --html examples/hello_cell.kd
-kuda highlight --json - < snippet.kd
-kuda highlight --html --grammar assets/grammar/kuda.bin --query grammar/highlights.scm file.kd
-```
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--html` | `true` | Emit raw HTML fragment (`<span class="tk-...">...</span>`) with no `<pre>` wrapper |
-| `--json` | `false` | Emit JSON array of `{start, end, capture, class}` spans |
-| `--grammar` | embedded | Load an explicit `kuda.bin` blob from disk |
-| `--query` | embedded | Load an explicit `highlights.scm` query from disk |
-| `[file.kd\|-]` | stdin | Read from file path, or stdin when omitted or `-` |
-
-| Tree-sitter capture | HTML class |
-| --- | --- |
-| `comment` | `tk-com` |
-| `keyword` | `tk-kw` |
-| `keyword.modifier` | `tk-mod` |
-| `type`, `type.builtin`, `type.definition`, `type.parameter` | `tk-ty` |
-| `function`, `function.call`, `function.method` | `tk-fn` |
-| `attribute` | `tk-at` |
-| `string.special.path` | `tk-path` |
-| `constant`, `constant.builtin` | `tk-const` |
-| `boolean` | `tk-bool` |
-| `string` | `tk-str` |
-| `number`, `number.float` | `tk-num` |
-| `property` | `tk-prop` |
-| `variable.parameter` | `tk-param` |
-| `namespace` | `tk-ns` |
 
 ## Offline API Reference (`kuda api`) and Cross-File GoDoc (`kuda doc`)
 
@@ -149,10 +107,6 @@ The self-hosted `kuda` binary has its own, smaller server. Start it with `kuda l
 
 The self-hosted `kuda` binary has its own, smaller server. Start it with `kuda mcp` and no options. It offers 6 tools: `kuda_check`, `kuda_lint`, `kuda_fmt`, `kuda_verify`, `kuda_symbols` and `kuda_api`. Pass source text of up to 49,152 bytes, not a path. It has no resources or prompts. It speaks protocol version `2024-11-05` with one JSON object per line, and answers `ping`.
 
-## Plan 9 `acid` Inspection
-
-Inspired by Plan 9's `acid` debugger, `kuda acid <file.kd:line>` inspects the enclosing function's inferred signature, exact `uses` capability row, two-tier Merkle digest, and known callers directly from the compiler's checked index.
-
 ## Supply-Chain Security and Attestation
 
 Every build can emit verifiable provenance and hardening metadata:
@@ -170,7 +124,3 @@ kuda mod verify dist/pkg.kdmod
 - **CycloneDX 1.5 SBOM**: Minimal dependency bill of materials written to `.cdx.json`.
 - **Capability firewall (`kuda audit`)**: Fails with `KD4305` or `KD4306` if a dependency silently widens its capability row compared to `kuda.lock`.
 - **Signed `.kdmod` archives**: Supports Ed25519 and hybrid `ed25519+wots-sha256` signatures with zero arbitrary build scripts.
-
-:::note
-`kuda k8s emit` reads the verified build receipt, `uses` rows, `@budget` annotations, and `kuda.lock` to generate least-privilege Kubernetes manifests with read-only root filesystems and restricted network policies.
-:::

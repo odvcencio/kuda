@@ -162,10 +162,10 @@ Use @deterministic for bit-exact reductions; @fastmath enables reassociation/FMA
 Interactive @island components emit freestanding WASM32 + GSXM 24-byte DOM patches using data-shimu-* attributes and X-Shimu-Nav/X-Shimu-Redirect headers.
 x.scene3d encodes KSCN v2 -> KGPU v2 binary frames for WebGPU replay (0 host imports in client.wasm).
 
-<!-- topic: mdpp | Compile-time @mdpp / @mdpp_file intrinsics and kuda md subcommands. -->
+<!-- topic: mdpp | Compile-time @mdpp / @mdpp_file intrinsics. -->
 @mdpp("# Title\n...") and @mdpp_file("rel.md") render Markdown++ HTML into .rodata ([]u8) at compile time with gotreesitter Kuda/.kdm fence highlighting.
 @mdpp_file rejects absolute paths and .. traversal (KD5003).
-CLI: kuda md render|fmt|lint|parse|check-examples; kuda doc --format=md|mdpp|html|json.
+CLI: kuda doc --format=md|mdpp|html|json.
 
 <!-- topic: cli | Core kuda CLI commands and flags. -->
 kuda api [topic|std.mod|x.mod|mod.Sym|search <q>] [--json|--compact|--all|--source]
@@ -176,8 +176,6 @@ kuda run [--debug|-g] [--log-level=...] <file.kd|dir> [-- args...]
 kuda test [--filter re] [--sim] [--bench re] <file|dir>
 kuda verify [--emit-tla dir] [--emit-lean dir] <file.kd|.kdm>
 kuda fmt [-w] [-l] [--check] [--stdout] [path|dir|./...|-]
-kuda highlight [--html|--json] [--lang kuda|kdm] [file|-]
-kuda md <render|fmt|lint|parse|check-examples> [file.md|-]
 kuda explain-error <KDxxxx|--all>
 kuda lsp / kuda mcp / kuda doctor
 

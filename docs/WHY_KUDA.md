@@ -30,7 +30,7 @@ Kuda is engineered around a small set of orthogonal primitives rather than stack
 | **Toolchain & Host Dependencies** | Single self-contained `CGO_ENABLED=0` `kuda` binary + compact zero-dependency static `ftlc` (`0` mandatory host Clang/LLVM/LLD, `0` `node_modules`) |
 | **Memory Ownership Soundness** | **3-Rule Stratified Local Discipline**: `Copy` values + linear handles (`Fid`, `Arena`, `chan`) + lexical `ArenaDepth` second-class views + 4-byte `Idx<T>` indices — linear-time local check, bit-identical deterministic builds |
 | **Authority & Isolation** | **One Primitive — Plan 9 Namespaces (`uses` + `rfork`/`mount`/`bind`)**: lowers to Linux `cells` (`cap9p` + Landlock + Seccomp-BPF), hermetic `kuda verify` (`memfs::faulty` + `simclock`), and browser `Fid` slabs |
-| **Incremental `check` & Parallel Agents** | Sub-millisecond `p50` 1-line body re-check over `gotreesitter/overlay` with lock-free `overlay.Fork()` for concurrent edits and `acid` structural inspection |
+| **Incremental `check` & Parallel Agents** | Sub-millisecond `p50` 1-line body re-check over `gotreesitter/overlay` with lock-free `overlay.Fork()` for concurrent edits |
 | **Grammar & Polyglot Ecosystem** | Backed by **`gotreesitter`** (`GLR=0` `kuda.bin`, zero external scanners) + **`canopy`** for incremental parsing, structural queries, and LSP/highlighting |
 | **Go Ecosystem Interop** | **`--target=gopkg` Zero-CGo Dual-Mode Package**: `NOSPLIT` Plan 9 `.s` (`ftlc -O3` AVX2, `1.22–1.40 ns` call, `0 allocs`) + `-race` pure-Go MIR twin |
 | **Formal Verification & Receipts** | Static checks + TLA+ / Lean 4 obligation export + deterministic v2 `.kdreceipt.json` receipts sealing byte layouts, allocations, capabilities, and loop-fusion proofs |
@@ -45,7 +45,7 @@ Kuda is engineered around a small set of orthogonal primitives rather than stack
 4. **Zero-Drift C23 Parsing (`emit/c23parser`)**: Exporting `kuda.bin` parse/lex tables directly to a standalone zero-alloc C23 batch CST parser yields a compact static parser with **100/100 byte-identical parity** against `gotreesitter`'s `ccore`.
 5. **Exact Financial Decimal Arithmetic (`std.decimal`)**: Exact scaled 128-bit fixed-point arithmetic (`Dec128`) in `stdlib/decimal.kd` avoids `float64` rounding drift. *(The pre-`v0.12.0` Go legacy-porting package was retired in `v0.12.0` `#140`.)*
 6. **Zero-GC Scientific & ML Compute (`std.sci` & `x.turboquant`)**: Pure-Kuda modules in `stdlib/sci.kd` and `x/turboquant.kd` plus CUDA PTX generators in `scripts/ptx_*.kd` run without garbage collection (`allocates: null` verified by `ftlc --facts`).
-7. **Agent-Native Determinism by Construction**: Every edit updates Merkle digests in `< 1 ms`, `acid` answers capability and blast-radius queries in microseconds, and every `kuda build` emits a sealed `.kdreceipt.json` proving exact byte layouts, allocations, syscalls, and vectorization decisions.
+7. **Agent-Native Determinism by Construction**: Every edit updates Merkle digests in `< 1 ms`, and every `kuda build` emits a sealed `.kdreceipt.json` proving exact byte layouts, allocations, syscalls, and vectorization decisions.
 
 ---
 
@@ -55,7 +55,7 @@ Kuda (`δ&` / *Delta And*) brings every M31 language, runtime, and compiler buil
 
 | M31 Component | What It Proved | How Kuda (`δ&`) Integrates It |
 | --- | --- | --- |
-| **`gotreesitter` + `canopy` + `taproot`** | Compact `GLR=0` GTSV3 blobs, incremental `overlay.Layer`, structural queries | Core front-end (`grammar/kuda.bin`), `< 1 ms` Merkle `check`/`test`, turnkey `kuda lsp`, `kuda highlight`, & `/acid` |
+| **`gotreesitter` + `canopy` + `taproot`** | Compact `GLR=0` GTSV3 blobs, incremental `overlay.Layer`, structural queries | Core front-end (`grammar/kuda.bin`), `< 1 ms` Merkle `check`/`test`, turnkey `kuda lsp` |
 | **`cells`** (`dataplane`, `cap9p`, `seccomp`) | `4 KiB` `CELLBIN\x01`, zero-alloc C23 shims, `9P2000.L`, Landlock + cBPF | Plan 9 `uses` + `rfork`/`mount`/`bind` + `kuda cell-run` |
 | **`gosx`** (`SSR`, islands, `GSXM`, `scene3d`) | Server-first zero-JS web + reactive islands without app bundlers | **`x.web`** + **`.kdm`** + [`odvcencio/shimu`](https://github.com/odvcencio/shimu) (HTTP/WS/SSE, KDB, Scene3D; see [`WEB_AND_GFX3D.md`](WEB_AND_GFX3D.md)) |
 | **`selena` + `elio` + `eos`** | One shader source across WGSL/GLSL/MSL, WebGL2 Gather, `FrameGraph`, quantized ML | **`x.scene3d`**, **`x.turboquant`**, **`std.sci`**, & pure-Kuda `scripts/ptx_*.kd` |

@@ -34,9 +34,9 @@ bench "single call" { assert(fold(128) != 0) }
 kuda test audio_test.kd
 kuda test --cover audio_test.kd
 kuda test --bench render --cpuprofile cpu.pprof audio_test.kd
-kuda pprof --top cpu.pprof
-kuda pprof --list fold cpu.pprof
-kuda pprof --web cpu.pprof
+go tool pprof -top cpu.pprof
+go tool pprof -list=fold cpu.pprof
+go tool pprof -http=localhost:8080 cpu.pprof
 ```
 
 ## Choose what runs
@@ -79,7 +79,7 @@ kuda run --cpuprofile app.pprof main.kd
 kuda run --profile realtime=callbacks.pprof main.kd
 kuda test --bench render --memprofile memory.pprof audio_test.kd
 kuda test --bench render --profile realtime=latency.pprof audio_test.kd
-kuda pprof --top --diff before.pprof after.pprof
+go tool pprof -top -diff_base before.pprof after.pprof
 ```
 
 | `--profile KIND=FILE` | What the native worker records |
@@ -93,7 +93,7 @@ kuda pprof --top --diff before.pprof after.pprof
 | `cap`, `gpu` | Bytes and elapsed nanoseconds in successful Plan 9 reads and writes, with `gpu` restricted to `/gpu`. GPU device execution time is outside this measurement. |
 | `realtime` | Individual operation durations or annotated callback samples. |
 
-The observer captures up to 32,768 events with up to 32 frames each. Check the dropped count. The standard compressed pprof file includes Kuda source locations. Run `kuda pprof` from the source directory for annotated listings. It uses `go tool pprof` for interactive reports, comparison and the loopback web viewer. Graph views may require Graphviz.
+The observer captures up to 32,768 events with up to 32 frames each. Check the dropped count. The standard compressed pprof file includes Kuda source locations. Run `go tool pprof` from the source directory for annotated listings. It also has interactive reports, comparison and a web viewer. Graph views may require Graphviz.
 
 ## Editor and MCP
 
