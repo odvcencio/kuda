@@ -355,6 +355,14 @@ func symbol(i: usize) -> str {
 // Apple's SDK declares it and macOS 11 has it.
 func allowed(s: str) -> bool {
     let names: [34]str = ["___error", "__NSGetExecutablePath", "__exit", "_access", "_close", "_closedir", "_dup2", "_execve", "_fcntl", "_fdopendir", "_fork", "_fstat", "_fsync", "_ftruncate", "_getpid", "_gettimeofday", "_kill", "_lseek", "_lstat", "_mkdir", "_open", "_pipe", "_poll", "_pread", "_pwrite", "_read", "_readdir", "_rename", "_realpath", "_stat", "_unlink", "_wait4", "_write", "_writev"]
+    // Only a program with tasks imports these.
+    let tasks: [5]str = ["_kevent", "_kqueue", "_os_unfair_lock_lock", "_os_unfair_lock_unlock", "_pthread_create"]
+    // Only a program with net imports these, and poll.
+    let network: [12]str = ["_accept", "_bind", "_connect", "_getpeername", "_getsockname", "_getsockopt", "_listen", "_recvfrom", "_sendto", "_setsockopt", "_shutdown", "_socket"]
+    return among(names, s) || among(tasks, s) || among(network, s)
+}
+
+func among(names: []str, s: str) -> bool {
     for one in names {
         if one == s {
             return true
@@ -384,8 +392,8 @@ func imports(name: str) -> bool uses /io/stderr:wo {
     if bad(name, "size of the starts", little(at + 56, 4), 24) || bad(name, "page size of the starts", little(at + 60, 2), Page) || bad(name, "form of the words", little(at + 62, 2), 6) || bad(name, "segment of the words", little(at + 64, 8), wordsAt - Four) || bad(name, "largest pointer", little(at + 72, 4), 0) || bad(name, "pages of words", little(at + 76, 2), 1) || bad(name, "first word", little(at + 78, 2), 0) {
         return false
     }
-    if importCount == 0 || importCount > 32 {
-        eprintln("FAIL {}: {} imports, expected 1 to 32", name, importCount)
+    if importCount == 0 || importCount > 64 {
+        eprintln("FAIL {}: {} imports, expected 1 to 64", name, importCount)
         return false
     }
     for i in 0..importCount {
@@ -485,7 +493,7 @@ func calls(name: str) -> bool uses /io/stderr:wo {
     if literals != 0 {
         end = little(pair(entry + 8) - Four, 4)
     }
-    var called: [32]bool
+    var called: [64]bool
     var at = Start
     while at + 4 <= end {
         let word = little(at, 4)
@@ -622,25 +630,91 @@ func refused(name: str, option: str, source: str, want: str) -> bool uses /proc:
     return false
 }
 
-func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    let native = "--target=native"
-    let both = "pkg main\nvar n: i64\nfunc add() { atomic.add_i64(&mut n, 1) }\nfunc main() { par { add(); add() } }\n"
-    if !refused("par", native, both, "par.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64") || !refused("chan", native, "pkg main\nfunc main() -> i32 {\n    let c = chan<i64>(4)\n    c <- 5\n    return (<-c) as i32\n}\n", "chan.kd:3 near 'chan': KD2415 not supported by the native compiler yet: chan on darwin/arm64") || !refused("alt", native, "pkg main\nfunc main() {\n    alt { timeout(1000000) => { return } }\n}\n", "alt.kd:3 near 'alt': KD2415 not supported by the native compiler yet: alt on darwin/arm64") || !refused("net", native, "pkg main\nfunc main() -> i32 uses /net/tcp:rw {\n    return net.listen(\"127.0.0.1:0\").err\n}\n", "net.kd:3 near 'net': KD2415 not supported by the native compiler yet: net on darwin/arm64") {
+// Programs with par, chan and alt. With one worker they start no thread and
+// take no lock. test_kudac_darwin_tasks.kd runs such programs.
+func tasks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let both = "pkg both\nvar n: i64\nfunc add() { atomic.add_i64(&mut n, 1) }\nfunc main() -> i32 { par { add(); add() }\nreturn n as i32 }\n"
+    if !build("both", both) || !valid("both", "") || dataSize < 127 * 1048576 || !inside("cannot start a worker thread\n") || !inside("stack overflow\n") {
+        eprintln("FAIL both: build/valid/data/messages check failed (imports={})", importCount)
         return false
     }
-    println("PASS par, chan, alt and net stop the build at their line")
+    if importCount != 9 {
+        return !bad("both", "number of imports", importCount, 9)
+    }
+    println("PASS a program with par starts threads and imports nine functions")
+    let one = """
+        pkg one
+        func give(c: chan<i64>) { c <- 5 }
+        func take(c: chan<i64>) -> i64 { alt { timeout(1ms) => {}, } return <-c }
+        @budget(threads = 1)
+        func main() -> i32 { let c = chan<i64>(4)
+            give(c)
+            return take(c) as i32 }
+        """
+    if !build("one", one) || !valid("one", "") {
+        return false
+    }
+    for i in 0..importCount {
+        if symbol(i) == "_pthread_create" || symbol(i).starts_with("_os_unfair_lock") {
+            return !bad("one", "import of a program with one worker", i, 99)
+        }
+    }
+    println("PASS a program with channels and one worker imports no thread and no lock")
+    let network = """
+        pkg network
+        @budget(threads = 1)
+        func main() -> !i32 uses /net/tcp:rw, /net/udp:rw, /net:stat {
+            var buf: [100]u8
+            var out: [1]u16
+            let l = net.listen("127.0.0.1:20000")?
+            let events: [1]u16 = [1]
+            let fds: [1]i32 = [l]
+            net.poll(fds, events, out, 1000)?
+            let c = net.accept(l)?
+            let d = net.dial("127.0.0.1:20001")?
+            net.write(d, buf[0..net.read(c, buf)?])?
+            net.shutdown(d, 1)?
+            let u = net.udp_bind("127.0.0.1:20002")?
+            net.udp_send_to(u, "[::1]:20003", buf[0..net.udp_recv_from(u, buf, buf, 10)?])?
+            net.close(c)
+            return net.local_port(l)? as i32 + net.peer_addr(d, buf)? as i32
+        }
+        """
+    if !build("network", network) || !valid("network", "") {
+        return false
+    }
+    var sockets: usize = 0
+    for i in 0..importCount {
+        if symbol(i) == "_socket" || symbol(i) == "_setsockopt" || symbol(i) == "_kevent" || symbol(i) == "_accept" {
+            sockets += 1
+        }
+    }
+    if sockets != 4 {
+        return !bad("network", "imports of a program with net", sockets, 4)
+    }
+    println("PASS a program with net takes its sockets from libSystem")
+    let promise = """
+        pkg promise
+        @realtime
+        func next(c: chan<i64>) -> i64 { return <-c }
+        func main() -> i32 { let c = chan<i64>(1); c <- 3; return next(c) as i32 }
+        """
+    let src = path("promise.kd")
+    if !save(src, promise.bytes()) || compile("promise", "darwin/arm64", "--target=native", src) == 0 || !contains(text(), "KD3405 next is @realtime but can block in a channel operation") {
+        eprintln("FAIL a channel in a realtime function, output [{}]", text())
+        return false
+    }
+    println("PASS a realtime function that reads a channel is refused")
+    return true
+}
+
+func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let plain = "pkg main\nfunc main() -> i32 { return 0 }\n"
     if !refused("seal", "--seal", plain, "--seal is not supported on darwin/arm64") || !refused("seccomp", "--seal=seccomp", plain, "--seal is not supported on darwin/arm64") || !refused("tape", "--tape", plain, "--tape is not supported on darwin/arm64") || !refused("counts", "--instrument=counts", plain, "--instrument=counts is not supported on darwin/arm64") {
         return false
     }
     println("PASS --seal, --tape and --instrument=counts stop the build")
-    // Code that main cannot reach is not compiled, as on Linux.
-    let dead = "pkg main\nvar n: i64\nfunc add() { atomic.add_i64(&mut n, 1) }\nfunc never() { par { add(); add() } }\nfunc main() -> i32 { return 0 }\n"
-    if !build("dead", dead) || !valid("dead", "") {
-        return false
-    }
-    println("PASS a par block that main cannot reach does not matter")
-    if compile("intel", "darwin/amd64", "--target=native", path("dead.kd")) != 2 || !contains(text(), "darwin/amd64") || fs.exists(path("intel")) {
+    if compile("intel", "darwin/amd64", "--target=native", path("tape.kd")) != 2 || !contains(text(), "darwin/amd64") || fs.exists(path("intel")) {
         return false
     }
     println("PASS darwin/amd64 is refused")
@@ -649,7 +723,7 @@ func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 
 func targets() -> bool uses /proc:exec, /io/stdout:wo {
     let args: [4]str = ["-i", "PATH=", compiler, "targets"]
-    if run("/usr/bin/env", args) != 0 || !contains(text(), "native\nwasm32\ngopkg\n") || !contains(text(), "darwin/arm64 (without par, chan, alt, net, --seal, --tape and --instrument)\n") {
+    if run("/usr/bin/env", args) != 0 || !contains(text(), "native\nwasm32\ngopkg\n") || !contains(text(), "darwin/arm64 (without --seal, --tape and --instrument)\n") {
         return false
     }
     println("PASS kuda targets lists darwin/arm64 and its limits")
@@ -1871,7 +1945,7 @@ func darwinFacts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return small() && larger() && repeatable() && refusals() && targets() && darwinFacts() && shapes() && profiled() && programs() && compilerItself()
+    return small() && larger() && repeatable() && tasks() && refusals() && targets() && darwinFacts() && shapes() && profiled() && programs() && compilerItself()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {

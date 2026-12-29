@@ -42,7 +42,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `numeric.kd`, `operand.kd`, `registers.kd`, `stack.kd`, `convention.kd`, `sequence.kd`, `machine.kd` | x86-64 code generation, precedence/condition tables, register/stack layout, ABI, scheduling |
 | `arm64.kd`, `arm64_operand.kd`, `arm64_image.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, string literals and check messages in the image, concurrency, and NEON vector lowering |
 | `vector.kd`, `lanes.kd`, `parallel.kd`, `authority.kd`, `realtime.kd` | Auto-vectorization, SIMD lane ops, `par`/`chan`/`alt`, capability enforcement, `@budget`/realtime checks |
-| `linux.kd`, `darwin.kd`, `macho.kd`, `libsystem.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, imports from libSystem on macOS, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
+| `linux.kd`, `darwin.kd`, `darwin_parallel.kd`, `macho.kd`, `libsystem.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, imports from libSystem and threads on macOS, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
 | `mir.kd`, `mir_ssa.kd`, `mir_build.kd`, `mir_expr.kd`, `mir_call.kd` | Intermediate form for `build --mir`: data model and driver, SSA construction, builder for statements, expressions and calls |
 | `mir_opt.kd`, `mir_loops.kd`, `mir_verify.kd`, `mir_print.kd`, `mir_read.kd` | Passes, loop passes, verifier, printer and reader of the intermediate form |
 | `mir_alloc.kd`, `mir_emit.kd`, `mir_amd64.kd`, `mir_arm64.kd` | Linear-scan register allocation, shared emitter, and the instructions of each processor |
@@ -54,6 +54,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `runtime/modules.kd`, `runtime/grammar.kd`, `runtime/serve.kd` | Embedded `pkg kudac` glue for module resolution, grammar table loading, and LSP/MCP serving |
 | `runtime/math_str.kd` | Deterministic pure-Kuda math (`sin`/`cos`/`exp`/`log`/etc.), string, and cancellation helpers |
 | `runtime/system.kd`, `runtime/darwin.kd`, `runtime/channel.kd`, `runtime/process.kd`, `runtime/output.kd`, `runtime/cell.kd` | OS syscall shims, channels, process execution, formatting output, namespaces and Landlock |
+| `runtime/darwin_tasks.kd`, `runtime/darwin_net.kd` | The scheduler and the network on macOS, with `kqueue` |
 | `runtime/tape.kd`, `runtime/tape_turns.kd`, `runtime/tape_where.kd` | Runtime execution recording, thread turns, and replay `where` index |
 
 ## Self-Hosting Fixed Point
@@ -90,6 +91,7 @@ kuda run scripts/test_kudac_codegen.kd -- "$S3"
 kuda run scripts/test_kudac_arm64.kd -- "$S3"
 kuda run scripts/test_kudac_mir.kd -- "$S3"
 kuda run scripts/test_kudac_darwin.kd -- "$S3"
+kuda run scripts/test_kudac_darwin_tasks.kd -- "$S3"
 kuda run scripts/test_kudac_fmt.kd -- "$S3"
 kuda run scripts/test_kudac_seal.kd -- "$S3"
 kuda run scripts/test_kudac_cell.kd -- "$S3"

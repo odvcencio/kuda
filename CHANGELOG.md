@@ -56,7 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Each error that `kuda build` finds in a program now has a code, and several texts changed. Messages about a compiler limit or a build option still have none. A script that compares the old text of a message needs an update.
   - `kuda check <dir>` accepts scripts that start with `#!`, as `kuda build` does.
   - `kuda check` of a program checks `@assert_fact` and stops with `KD3403` or `KD3404`, as `kuda build` does.
-  - For macOS, `par`, `chan`, `alt` and `net` are refused with `KD2415` and a text such as `par on darwin/arm64`.
 - In the self-hosted compiler, a comparison of the `.err` of a typed result with a number other than 0 stops the build with the new code `KD3211`. The error of an enum is a code that names the variant, so `r.err == 22` was false for every enum error without a message. Compare `.err` with 0, or match the result. `fail r.err` on a typed result stops the build with `KD3210`; it used to stop the program with status 70.
 - `kuda test` in the self-hosted compiler runs tests. It used to list them and exit with status 0, even when a test would fail. It now builds the `test` blocks of a file or a package directory, runs each one in its own process, prints `PASS` or `FAIL` per test and a summary such as `tests=3 passed=2 failed=1`, and exits with status 1 when a test fails. `kuda test --list` prints the old listing. See "Run tests" in `kudac/standalone/README.md`.
 - `kuda check` and `kuda build` in the self-hosted toolchain accept a package of up to 1,572,864 bytes of source. The limit was 262,144 bytes.
@@ -169,9 +168,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
 - `kuda build --platform=darwin/arm64` in the self-hosted compiler makes programs for macOS on Apple Silicon. The compiler writes the Mach-O file and its ad-hoc signature itself, on Linux or on a Mac.
   - Files, child processes, standard input, clocks, `kuda run` and `kuda test` work, and the compiler builds itself on a Mac.
-  - Programs that use `par`, `chan`, `alt` or `net` stop at build time, and so do `--seal`, `--tape` and `--instrument=counts`. The message names the feature and the platform.
+  - `--seal`, `--tape` and `--instrument=counts` stop the build. The message names the feature and the platform.
   - `kuda targets` lists the platforms and what each one leaves out.
   - Output for Linux/amd64 and Linux/arm64 is unchanged. See "Build for macOS on Apple Silicon" in `kudac/standalone/README.md`.
+- `par`, channels, `alt` and `net` work in macOS programs built by the self-hosted package compiler with `kuda build --platform=darwin/arm64 -o`. Such a program used to stop the build with `KD2415`. Tasks run in the order of Linux, and error numbers, addresses and the bits of `net.poll` are those of Linux. See "Tasks and the network on macOS" in `kudac/standalone/README.md`.
+  - Threads come from `libSystem`. A thread without work waits in `kevent`. A program with tasks and one thread imports two functions more than before, and one with `net` also the functions for sockets. A program without tasks keeps its bytes.
+  - A write to a closed connection returns an error. It does not end the program with SIGPIPE.
+  - `net.close` ends the waits of all tasks for that connection with error 9, also on other threads.
+  - `kuda fetch` still stops on macOS, because there is no trust store that it can read.
+  - The new suite `scripts/test_kudac_darwin_tasks.kd` runs 22 checks on Linux/amd64. On a Mac it runs the same programs, each one 20 times, and compares the results.
+  - Output for Linux/amd64 and Linux/arm64 is unchanged.
 - `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
   - With `KUDA_RECORD=<file>` the program runs normally and writes the result of each system call to a new file. With `KUDA_REPLAY=<file>` it repeats the run from that file: same output, same exit status. The clock, environment, arguments, files, standard input and child results come from the file. A replay changes no file and starts no process.
   - A replay that asks for something else, and a tape that was cut or changed, stop the program with a message and status 72.

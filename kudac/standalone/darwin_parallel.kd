@@ -1,0 +1,101 @@
+pkg main
+
+// Tasks in a program for macOS. The scheduler is the one of Linux, and
+// runtime/darwin_tasks.kd replaces the parts of it that wait or wake. This
+// file holds what the generated code does itself: it starts the threads, takes
+// the lock and reaches addresses in an image that macOS moves.
+//
+// A worker runs on a thread of libSystem. Its record lies in x19, as on Linux,
+// and a function of libSystem keeps that register.
+const (
+    // The place in a worker record where pthread_create puts its result.
+    ThreadPlace: usize = 40
+)
+
+// The variable `mine` of the scheduler lies in the worker record. Programs
+// without tasks then have the same variables as before there were tasks.
+func globalBytes(d: usize, t: usize) -> usize {
+    if darwin && decls[d].ns == netNS && tokens[decls[d].name].word == "mine" {
+        return 0
+    }
+    return types[t].size
+}
+
+// Load the address of branch code into x0. The two instructions at `at` are
+// empty until then.
+func branchAddress(at: usize) {
+    if !darwin {
+        armPatch(at, 0, Base + pc)
+        return
+    }
+    let to = Base + pc
+    let pages = (to >> 12) - ((Base + at) >> 12)
+    patch(at, 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5), 4)
+    patch(at + 4, 0x91000000 | ((to & 4095) << 10), 4)
+}
+
+// Add a link address to x0.
+func addAddress(address: usize) {
+    if !darwin {
+        armAdd(0, address)
+        return
+    }
+    armSymbol(9, address)
+    arm(0x8b090000) // add x0, x0, x9
+}
+
+// Start one thread for each worker after the first. Go to failed if one does
+// not start. A thread begins on the stack that libSystem gives it and leaves
+// it for good when it first waits for work.
+func darwinStart(workers: usize, failed: usize) {
+    armSymbol(19, workers)
+    scheduler("Start")
+    if threads == 1 {
+        return
+    }
+    let past = jump(0)
+    let begin = Base + pc
+    arm(0xaa0003f3) // mov x19, x0
+    arm(0xa9bf7fff) // stp xzr, xzr, [sp, #-16]!
+    arm(0x910003fd) // mov x29, sp
+    scheduler("Start")
+    branch(0, trapPC)
+    here(past)
+    for i in 1..threads {
+        armSymbol(3, workers + i * WorkerSize)
+        armImm(9, i)
+        arm(0xf9000069) // str x9, [x3]
+        armSymbol(2, begin)
+        armImm(1, 0)
+        arm(0x91000060 | (ThreadPlace << 10)) // add x0, x3, #ThreadPlace
+        callLibrary("pthread_create")
+        arm(0x2a0003e0) // mov w0, w0
+        test()
+        branch(5, failed)
+    }
+}
+
+// The lock of the scheduler. A worker releases it on the thread that took it,
+// which os_unfair_lock requires. One worker needs no lock.
+func darwinMutex(enter: bool) {
+    if threads == 1 {
+        return
+    }
+    armSymbol(0, lockAddr)
+    if enter {
+        callLibrary("os_unfair_lock_lock")
+    } else {
+        callLibrary("os_unfair_lock_unlock")
+    }
+}
+
+// The operations that runtime/darwin_tasks.kd declares. x7 points at the
+// result and the arguments, and the result belongs in x0. False means that
+// the operation is not one of them.
+func darwinNetwork(f: usize, name: str) -> bool {
+    if !name.starts_with("mac_") {
+        return false
+    }
+    libraryFunction(f, name)
+    return true
+}

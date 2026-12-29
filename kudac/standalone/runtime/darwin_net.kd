@@ -1,0 +1,605 @@
+pkg linuxrt
+
+// The network of programs for macOS on Apple Silicon. Other builds do not
+// read this file. The functions of net, their time limits and the parsing of
+// addresses are those of emit/native/linux.kd. The declarations here replace
+// what differs: the calls, their constants, and the wait for a descriptor.
+//
+// Constants, error numbers and the form of an address are those of Linux
+// outside of this file. macOS starts an address with its length in one byte
+// and has the family in the next, where Linux has the family in both.
+extern "linux" func mac_socket(family: usize, kind: usize, protocol: usize) -> i32;
+
+extern "linux" func mac_close(fd: usize) -> i32;
+
+extern "linux" func mac_fcntl(fd: usize, command: usize, value: usize) -> i32;
+
+extern "linux" func mac_setsockopt(fd: usize, level: usize, option: usize, value: usize, size: usize) -> i32;
+
+extern "linux" func mac_getsockopt(fd: usize, level: usize, option: usize, value: usize, size: usize) -> i32;
+
+extern "linux" func mac_bind(fd: usize, addr: usize, size: usize) -> i32;
+
+extern "linux" func mac_connect(fd: usize, addr: usize, size: usize) -> i32;
+
+extern "linux" func mac_listen(fd: usize, backlog: usize) -> i32;
+
+extern "linux" func mac_accept(fd: usize, addr: usize, size: usize) -> i32;
+
+extern "linux" func mac_getsockname(fd: usize, addr: usize, size: usize) -> i32;
+
+extern "linux" func mac_getpeername(fd: usize, addr: usize, size: usize) -> i32;
+
+extern "linux" func mac_shutdown(fd: usize, how: usize) -> i32;
+
+extern "linux" func mac_sendto(fd: usize, from: usize, n: usize, flags: usize, addr: usize, size: usize) -> i64;
+
+extern "linux" func mac_recvfrom(fd: usize, to: usize, n: usize, flags: usize, addr: usize, size: usize) -> i64;
+
+extern "linux" func mac_poll(list: usize, n: usize, timeout: usize) -> i32;
+
+// From darwin.kd: the negative error number of Linux for one of macOS.
+extern "linux" func linuxError(errno: i32) -> i64;
+
+const (
+    // SOL_SOCKET and its options.
+    SocketLevel: usize = 0xffff
+    ReuseAddress: usize = 4
+    SendBuffer: usize = 0x1001
+    SocketError: usize = 0x1007
+    NoSigPipe: usize = 0x1022
+    // MSG_DONTWAIT.
+    DontWait: usize = 0x80
+    // What is known about an entry of net.poll, next to the bits of Linux:
+    // the other side sends nothing more, or this side cannot send.
+    ReadEnd: u64 = 0x200
+    WriteEnd: u64 = 0x400
+)
+
+func family(linux: i32) -> usize {
+    if linux == 10 {
+        return 30
+    }
+    return linux as usize
+}
+
+// Every socket is closed on exec and never waits in a call. A write to a
+// connection that the other side has closed gives error 32. Without
+// SO_NOSIGPIPE macOS would end the program there. Fails closed by closing fd
+// and returning the negative Linux error if any required option fails.
+func adopt(fd: i64) -> i64 {
+    let one: i32 = 1
+    var rc = linuxResult(mac_fcntl(fd as usize, 2, 1))
+    if rc < 0 {
+        let _ignored = mac_close(fd as usize)
+        return rc
+    }
+    let flags = linuxResult(mac_fcntl(fd as usize, 3, 0))
+    if flags < 0 {
+        let _ignored = mac_close(fd as usize)
+        return flags
+    }
+    rc = linuxResult(mac_fcntl(fd as usize, 4, ((flags as usize) | 4)))
+    if rc < 0 {
+        let _ignored = mac_close(fd as usize)
+        return rc
+    }
+    rc = linuxResult(mac_setsockopt(fd as usize, SocketLevel, NoSigPipe, (&one) as usize, 4))
+    if rc < 0 {
+        let _ignored = mac_close(fd as usize)
+        return rc
+    }
+    return fd
+}
+
+func socket(kin: i32, kind: i32, protocol: i32) -> i64 {
+    let fd = linuxResult(mac_socket(family(kin), (kind & 15) as usize, protocol as usize))
+    if fd < 0 {
+        return fd
+    }
+    let adopted = adopt(fd)
+    if adopted < 0 {
+        return adopted
+    }
+    if kind == DATAGRAM {
+        // Linux sends datagrams of up to 65,507 bytes, and macOS no more than
+        // the send buffer holds, which starts with 9,216.
+        let room: i32 = 131072
+        let _ignored = mac_setsockopt(adopted as usize, SocketLevel, SendBuffer, (&room) as usize, 4)
+    }
+    return adopted
+}
+
+// A connection has the options of the socket that accepts it. That matters
+// when the other side has closed it already, because then macOS lets nobody
+// set an option.
+func acceptFD(fd: i32, addr: u64, size: u64, flags: i32) -> i64 {
+    let n = linuxResult(mac_accept(fd as usize, 0, 0))
+    if n >= 0 {
+        return adopt(n)
+    }
+    return n
+}
+
+func closeFD(fd: i32) -> i64 {
+    return linuxResult(mac_close(fd as usize))
+}
+
+// The callers set TCP_NODELAY, which has the numbers of Linux, and
+// SO_REUSEADDR, and read SO_ERROR.
+func setOpt(fd: i32, level: i32, option: i32, value: &i32, size: u32) -> i64 {
+    if level == 6 {
+        return linuxResult(mac_setsockopt(fd as usize, 6, option as usize, value as usize, size as usize))
+    }
+    return linuxResult(mac_setsockopt(fd as usize, SocketLevel, ReuseAddress, value as usize, size as usize))
+}
+
+func getOpt(fd: i32, level: i32, option: i32, value: &mut i32, size: &mut u32) -> i64 {
+    let rc = linuxResult(mac_getsockopt(fd as usize, SocketLevel, SocketError, value as usize, size as usize))
+    if rc == 0 && *value != 0 {
+        *value = (0 - linuxError(*value)) as i32
+    }
+    return rc
+}
+
+func toMac(addr: &[28]u8, size: u32) -> [28]u8 {
+    var there = *addr
+    there[0] = size as u8
+    there[1] = family(addr[0] as i32) as u8
+    return there
+}
+
+func fromMac(addr: &mut [28]u8) {
+    addr[0] = addr[1]
+    if addr[1] == 30 {
+        addr[0] = 10
+    }
+    addr[1] = 0
+}
+
+func bindFD(fd: i32, addr: &[28]u8, size: u32) -> i64 {
+    let there = toMac(addr, size)
+    return linuxResult(mac_bind(fd as usize, (&there) as usize, size as usize))
+}
+
+// Port 0 has no listener. Linux says that it refuses the connection.
+func connectFD(fd: i32, addr: &[28]u8, size: u32) -> i64 {
+    let there = toMac(addr, size)
+    let rc = linuxResult(mac_connect(fd as usize, (&there) as usize, size as usize))
+    if rc == -99 && addr[2] == 0 && addr[3] == 0 {
+        return -111
+    }
+    return rc
+}
+
+func listenFD(fd: i32, backlog: i32) -> i64 {
+    return linuxResult(mac_listen(fd as usize, backlog as usize))
+}
+
+func localFD(fd: i32, addr: &mut [28]u8, size: &mut u32) -> i64 {
+    let rc = linuxResult(mac_getsockname(fd as usize, addr as usize, size as usize))
+    fromMac(addr)
+    return rc
+}
+
+// macOS has another error for a connection that both sides have ended.
+func peerFD(fd: i32, addr: &mut [28]u8, size: &mut u32) -> i64 {
+    let rc = linuxResult(mac_getpeername(fd as usize, addr as usize, size as usize))
+    fromMac(addr)
+    if rc == -22 {
+        return -107
+    }
+    return rc
+}
+
+func shutdownFD(fd: i32, how: i32) -> i64 {
+    return linuxResult(mac_shutdown(fd as usize, how as usize))
+}
+
+// The address of the first byte. An empty slice has none.
+func place(data: []u8) -> usize {
+    if data.len == 0 {
+        return 0
+    }
+    return (&data[0]) as usize
+}
+
+// A transfer above 2 GiB fails on macOS. Linux shortens it.
+func portion(n: usize) -> usize {
+    if n > 0x40000000 {
+        return 0x40000000
+    }
+    return n
+}
+
+func recvFD(fd: i32, mut data: []mut u8, flags: i32, addr: u64, size: u64) -> i64 {
+    return linuxResult(mac_recvfrom(fd as usize, place(data), portion(data.len), DontWait, 0, 0))
+}
+
+func sendFD(fd: i32, data: []u8, flags: i32, addr: u64, size: u64) -> i64 {
+    return linuxResult(mac_sendto(fd as usize, place(data), portion(data.len), DontWait, 0, 0))
+}
+
+func datagramIn(fd: i32, mut data: []mut u8, flags: i32, addr: &mut [28]u8, size: &mut u32) -> i64 {
+    let rc = linuxResult(mac_recvfrom(fd as usize, place(data), portion(data.len), DontWait, addr as usize, size as usize))
+    fromMac(addr)
+    return rc
+}
+
+// Error 105 means that macOS has no buffer at the moment. Linux waits then.
+// Port 0 is an invalid argument on Linux, and macOS takes the datagram.
+func datagramOut(fd: i32, data: []u8, flags: i32, addr: &[28]u8, size: u32) -> i64 {
+    var there = toMac(addr, size)
+    if addr[2] == 0 && addr[3] == 0 {
+        var room: u32 = 28
+        let rc = localFD(fd, &mut there, &mut room)
+        if rc < 0 {
+            return rc
+        }
+        return -22
+    }
+    let rc = linuxResult(mac_sendto(fd as usize, place(data), portion(data.len), DontWait, (&there) as usize, size as usize))
+    if rc == -105 {
+        return -11
+    }
+    return rc
+}
+
+// Atomically release the in-flight syscall marker, register kqueue watch and
+// wait under the scheduler lock, and re-check close state before retrying so
+// Close(fd) can never recycle fd between wakeup and the next syscall.
+func fdWait(fd: i32, events: u64, until: u64) -> !void {
+    let key = (fd as u32) + 1
+    acquire()
+    inSyscall[current] = false
+    if closed[current] {
+        clearLeaseLocked(key)
+        release()
+        fail ErrBadFD
+    }
+    if until != 0 && ticks() >= until {
+        clearLeaseLocked(key)
+        release()
+        fail ErrTimedOut
+    }
+    wakeClosersLocked(key)
+    requests[current] = (fd as u32 as u64) | (events << 32)
+    deadline[current] = until
+    expired[current] = false
+    ioErr[current] = 0
+    state[current] = StateIO
+    if events == 4 {
+        watch(fd, WriteFilter)
+    } else {
+        watch(fd, ReadFilter)
+    }
+    park()
+    acquire()
+    let wasClosed = closed[current]
+    let wasExpired = expired[current]
+    let wasErr = ioErr[current]
+    ioErr[current] = 0
+    if wasClosed || hasClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
+        fail ErrBadFD
+    }
+    if wasErr != 0 {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
+        fail wasErr
+    }
+    if wasExpired {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
+        fail ErrTimedOut
+    }
+    expired[current] = false
+    inSyscall[current] = true
+    release()
+    quantum = 0
+}
+
+// Mark why a task goes on. Only a task in a channel uses this otherwise.
+func waitIO(fd: i32, events: u64, until: u64) -> !void {
+    if until != 0 && ticks() >= until {
+        fail ErrTimedOut
+    }
+    let key = (fd as u32) + 1
+    acquire()
+    if hasClosingLocked(key) {
+        release()
+        fail ErrBadFD
+    }
+    activeFDPlus1[current] = key
+    closed[current] = false
+    requests[current] = (fd as u32 as u64) | (events << 32)
+    deadline[current] = until
+    expired[current] = false
+    ioErr[current] = 0
+    state[current] = StateIO
+    if events == 4 {
+        watch(fd, WriteFilter)
+    } else {
+        watch(fd, ReadFilter)
+    }
+    park()
+    acquire()
+    let wasClosed = closed[current] || hasClosingLocked(key)
+    let wasExpired = expired[current]
+    let wasErr = ioErr[current]
+    activeFDPlus1[current] = 0
+    closed[current] = false
+    expired[current] = false
+    ioErr[current] = 0
+    release()
+    if wasClosed {
+        fail ErrBadFD
+    }
+    if wasErr != 0 {
+        fail wasErr
+    }
+    if wasExpired {
+        fail ErrTimedOut
+    }
+}
+
+// Single-owner close contract matching emit/native/linux.kd (#269): hold the
+// scheduler lock across closeFD(fd), wake StateIO/StatePoll waiters, catch
+// ready/running lease holders (activeFDPlus1), and wait in StateClosing while
+// any in-flight syscall holds key so a recycled fd never crosses connections.
+func Close(fd: i32) {
+    guard fd >= 0 else {
+        let _ignored = closeFD(fd)
+        return
+    }
+    let key = (fd as u32) + 1
+    let fdKey = fd as u32
+    acquire()
+    if hasClosingLocked(key) {
+        release()
+        return
+    }
+    closingFDPlus1[current] = key
+    while true {
+        var busy = false
+        for i in 0..highest + 1 {
+            if i == current {
+                continue
+            }
+            let s = state[i]
+            if activeFDPlus1[i] == key {
+                closed[i] = true
+                if s == StateIO {
+                    runnable(i)
+                } else if inSyscall[i] {
+                    busy = true
+                }
+            }
+            let len = lengths[i]
+            if (s == StatePoll || s == StateReady || s == StateRunning) && len != 0 {
+                let base = i * PollBatch
+                var woke = false
+                for j in 0..len {
+                    if (batches[base + j] as u32) == fdKey {
+                        batches[base + j] = (batches[base + j] & PollEntryMask) | (PollNval << 48)
+                        woke = true
+                    }
+                }
+                if woke && s == StatePoll {
+                    runnable(i)
+                }
+            }
+        }
+        if !busy {
+            break
+        }
+        state[current] = StateClosing
+        park()
+        acquire()
+    }
+    closingFDPlus1[current] = 0
+    let _ignored = closeFD(fd)
+    release()
+}
+
+// Note an event in the entries of slot i, which waits in net.poll or has just
+// been woken there. bits is POLLIN or POLLOUT.
+func noted(i: usize, e: &Event, bits: u64) {
+    var news = bits
+    if (e.kind & EventError) != 0 {
+        // Error 9 is POLLNVAL. For any other error poll has the answer.
+        news = 0
+        if e.data == 9 {
+            news = 32
+        }
+    } else if (e.kind & EventEnd) != 0 {
+        // The error of the connection is in the flags of the filter.
+        if (e.kind >> 32) != 0 {
+            news |= 8
+        }
+        if bits == 1 {
+            news |= ReadEnd
+        } else {
+            news |= WriteEnd
+        }
+    }
+    let start = i * 256
+    for j in start..start + lengths[i] {
+        if (batches[j] as u32 as u64) == e.ident {
+            if ((batches[j] >> 48) & PollNval) != 0 {
+                continue
+            }
+            if news == PollNval {
+                batches[j] = (batches[j] & PollEntryMask) | (PollNval << 48)
+            } else {
+                batches[j] |= news << 48
+            }
+            state[i] = 1
+        }
+    }
+}
+
+// The answer of Linux for one entry. POLLIN comes with POLLRDNORM, POLLOUT
+// with POLLWRNORM, and the end of what the other side sends with POLLRDHUP.
+// Nobody asks for POLLERR, POLLHUP and POLLNVAL.
+func answer(entry: u64) -> u16 {
+    let known = entry >> 48
+    if (known & PollNval) != 0 {
+        return PollNval as u16
+    }
+    let asked = (entry >> 32) & 65535
+    var bits: u64 = 0
+    if (known & (1 | ReadEnd)) != 0 {
+        bits |= 0x41
+    }
+    if (known & 2) != 0 {
+        bits |= 2
+    }
+    if (known & (4 | WriteEnd)) != 0 {
+        bits |= 0x104
+    }
+    if (known & ReadEnd) != 0 {
+        bits |= 0x2000
+    }
+    bits = (bits & asked) | (known & 40)
+    if (known & ReadEnd) != 0 && (known & WriteEnd) != 0 {
+        bits |= 16
+    }
+    return bits as u16
+}
+
+// Ask poll about each entry of the current task that is incomplete, or about
+// all of them. macOS says POLLHUP when one direction has ended, so each
+// direction gets a question of its own.
+func ask(mut entries: []mut u64, all: bool) {
+    var list: [512]u64
+    var from: [256]u64
+    var count: usize = 0
+    for j in 0..entries.len {
+        let known = entries[j] >> 48
+        let asked = (entries[j] >> 32) & 65535
+        let half = ((known & ReadEnd) != 0) != ((known & WriteEnd) != 0)
+        let wantPri = (asked & 2) != 0
+        if (entries[j] as u32) >= 0x80000000 || (known & 32) != 0 || !(all || half || wantPri) {
+            continue
+        }
+        var inEvents: u64 = 0x100000000
+        if wantPri {
+            inEvents |= 0x200000000
+        }
+        list[count * 2] = (entries[j] as u32 as u64) | inEvents
+        list[count * 2 + 1] = (entries[j] as u32 as u64) | 0x400000000
+        from[count] = j as u64
+        count += 1
+    }
+    if count == 0 || mac_poll((&list) as usize, count * 2, 0) <= 0 {
+        return
+    }
+    for k in 0..count {
+        let input = list[k * 2] >> 48
+        let output = list[k * 2 + 1] >> 48
+        var news = (input & 43) | (output & 44)
+        if (input & 16) != 0 {
+            news |= ReadEnd
+        }
+        if (output & 16) != 0 {
+            news |= WriteEnd
+        }
+        entries[from[k] as usize] |= news << 48
+    }
+}
+
+func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
+    if fds.len > PollBatch || events.len != fds.len || out.len < fds.len {
+        fail 22
+    }
+    let start = current * PollBatch
+    let until = ticks() + (ms as u64) * 1000000
+    var pause: u64 = 0
+    var snap: [256]u64
+    acquire()
+    while true {
+        var anyClosed = false
+        for i in 0..fds.len {
+            let fd = fds[i]
+            var entry = (fd as u32 as u64) | ((events[i] as u64) << 32)
+            if fd >= 0 && hasClosingLocked((fd as u32) + 1) {
+                entry = (entry & PollEntryMask) | (PollNval << 48)
+                anyClosed = true
+            }
+            batches[start + i] = entry
+        }
+        if anyClosed {
+            var ready: usize = 0
+            for i in 0..fds.len {
+                out[i] = answer(batches[start + i])
+                if out[i] != 0 {
+                    ready += 1
+                }
+            }
+            lengths[current] = 0
+            release()
+            return ready
+        }
+        lengths[current] = fds.len
+        deadline[current] = until
+        expired[current] = false
+        state[current] = StatePoll
+        if pause != 0 && pause < until {
+            // Something happened that the caller did not ask for, and the
+            // queue would report it again at once.
+            deadline[current] = pause
+        } else {
+            for i in 0..fds.len {
+                if fds[i] < 0 {
+                    continue
+                }
+                let output = (events[i] & 0x104) != 0
+                if output {
+                    watch(fds[i], WriteFilter)
+                }
+                if !output || (events[i] & 0x2043) != 0 {
+                    watch(fds[i], ReadFilter)
+                }
+            }
+        }
+        park()
+        acquire()
+        let wasExpired = expired[current]
+        for i in 0..fds.len {
+            snap[i] = batches[start + i]
+        }
+        // Keep lengths[current] set across ask() and retries so a concurrent
+        // Close(fd) always marks batches[start + i] with PollNval; clear only
+        // when returning from Poll.
+        release()
+        let over = ticks() >= until
+        ask(snap[0..fds.len], over && wasExpired)
+        acquire()
+        var ready: usize = 0
+        for i in 0..fds.len {
+            let fd = fds[i]
+            if ((batches[start + i] >> 48) & PollNval) != 0 || (fd >= 0 && hasClosingLocked((fd as u32) + 1)) {
+                snap[i] = (snap[i] & PollEntryMask) | (PollNval << 48)
+            }
+            out[i] = answer(snap[i])
+            if out[i] != 0 {
+                ready += 1
+            }
+        }
+        if ready != 0 || over {
+            lengths[current] = 0
+            release()
+            return ready
+        }
+        pause = 0
+        if !wasExpired {
+            pause = ticks() + 1000000
+        }
+    }
+    fail 5
+}

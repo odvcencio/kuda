@@ -1,0 +1,285 @@
+pkg linuxrt
+
+// The scheduler of programs for macOS on Apple Silicon. Other builds do not
+// read this file. The compiler loads it before emit/native/linux.kd, and a
+// declaration here replaces the one with the same name there. The tasks,
+// their order and the channels are the same as on Linux.
+//
+// Each worker has a kqueue. It waits there when no task is ready, and one
+// call of kevent hands over what its tasks wait for and takes what has
+// happened. A user event in the queue of a worker is the bell that other
+// workers ring. As in darwin.kd, mac_x is the function x of libSystem.
+// darwin_net.kd has the network.
+extern "linux" func mac_kqueue() -> i32;
+
+extern "linux" func mac_kevent(queue: usize, changes: usize, n: usize, events: usize, room: usize, limit: usize) -> i32;
+
+// From darwin.kd: a negative error number of Linux after a failure.
+extern "linux" func linuxResult(rc: i64) -> i64;
+
+const (
+    // The filter is in the low 16 bits of the second word of an event, as a
+    // negative number, then come 16 bits of flags. The upper half has flags
+    // that belong to the filter.
+    ReadFilter: u64 = 0xffff
+    WriteFilter: u64 = 0xfffe
+    BellFilter: u64 = 0xfff6
+    // EV_ADD, EV_ENABLE and EV_DISPATCH: report once what is ready now or
+    // becomes ready, then wait for the next change of this kind.
+    WatchOnce: u64 = 0x850000
+    // Flags of a result: EV_ERROR, with the error number in data, and EV_EOF.
+    EventError: u64 = 0x40000000
+    EventEnd: u64 = 0x80000000
+    // EV_ADD and EV_CLEAR.
+    AddBell: u64 = 0x210000
+    // NOTE_TRIGGER.
+    RingBell: u64 = 0x100000000000000
+)
+
+// struct kevent of <sys/event.h>.
+struct Event {
+    ident: u64,
+    kind: u64,
+    data: i64,
+    mark: u64,
+}
+
+// Worker-local, like current.
+struct Worker {
+    // Every ready task had its turn since the last look at the queue.
+    round: bool,
+    // Changes that kevent has not seen yet.
+    count: usize,
+    changes: [2048]Event,
+    events: [2048]Event,
+}
+
+var mine: Worker
+
+// Last kevent EV_ERROR errno (positive Linux error) per task slot.
+var ioErr: [128]i32
+
+// The descriptor in bells is the kqueue of a worker.
+func Start() {
+    if workerIndex() == 0 {
+        state[0] = 6
+        for i in 0..workerCount() {
+            let fd = linuxResult(mac_kqueue())
+            assert(fd >= 0)
+            bells[i] = fd as i32
+            if workerCount() > 1 {
+                bell(i, AddBell)
+            }
+        }
+        return
+    }
+    current = 128
+    acquire()
+    park()
+    assert(false)
+}
+
+func bell(w: usize, action: u64) {
+    var change = Event.{ ident: 0, kind: BellFilter | action }
+    let rc = mac_kevent(bells[w] as usize, (&change) as usize, 1, 0, 0, 0)
+    assert(rc == 0)
+}
+
+func runnable(i: usize) {
+    state[i] = 1
+    let w = owner[i]
+    if w != workerIndex() && asleep[w] {
+        bell(w, RingBell)
+        asleep[w] = false
+    }
+}
+
+// Ask the queue of this worker about a descriptor from its next look on.
+// Called with the lock held.
+func watch(fd: i32, filter: u64) {
+    if mine.count == mine.changes.len {
+        take(look(0))
+    }
+    mine.changes[mine.count] = Event.{ ident: fd as u32 as u64, kind: filter | WatchOnce }
+    mine.count += 1
+}
+
+// Hand the changes of this worker to its queue and take what has happened.
+// ns is the longest wait. A number below zero sets no limit.
+func look(ns: i64) -> usize {
+    var limit: [2]i64
+    var at: usize = 0
+    if ns >= 0 {
+        limit[0] = ns / 1000000000
+        limit[1] = ns % 1000000000
+        at = (&limit) as usize
+    }
+    let n = mine.count
+    mine.count = 0
+    let rc = linuxResult(mac_kevent(bells[workerIndex()] as usize, (&mine.changes) as usize, n, (&mine.events) as usize, mine.events.len, at))
+    // After an interruption the queue has the changes, and nothing happened.
+    assert(rc >= 0 || rc == -4)
+    if rc < 0 {
+        return 0
+    }
+    return rc as usize
+}
+
+// Wake the tasks of this worker that wait for the first n events. An event
+// belongs to every task that waits for its descriptor, and to none if the
+// task has gone on for another reason. The result says that the queue can
+// hold more: a call of kevent that reports an error reports nothing else.
+func take(n: usize) -> bool {
+    let w = workerIndex()
+    var more = n == mine.events.len
+    for k in 0..n {
+        let e = &mine.events[k]
+        let filter = e.kind & 65535
+        if filter == BellFilter {
+            continue
+        }
+        var bits: u64 = 1
+        if filter == WriteFilter {
+            bits = 4
+        }
+        let request = e.ident | (bits << 32)
+        let isError = (e.kind & EventError) != 0
+        var errCode: i32 = 0
+        if isError {
+            more = true
+            if e.data == 0 {
+                errCode = ErrBadFD
+            } else {
+                errCode = (0 - linuxError(e.data as i32)) as i32
+            }
+        }
+        for i in 0..highest + 1 {
+            if owner[i] != w {
+                continue
+            }
+            if state[i] == 3 && requests[i] == request {
+                if isError {
+                    ioErr[i] = errCode
+                    if errCode == ErrBadFD {
+                        closed[i] = true
+                    }
+                }
+                state[i] = 1
+            } else if lengths[i] != 0 && (state[i] == 5 || state[i] == 1) {
+                noted(i, e, bits)
+            }
+        }
+    }
+    return more
+}
+
+// Enter on the scheduler stack with the lock held. Only this worker
+// dispatches its fibers.
+func Pick(sp: u64, limit: u64) -> u64 {
+    let w = workerIndex()
+    if current < 128 && state[current] != 0 {
+        stack[current] = sp
+        disk[current] = limit
+    }
+    while highest > 0 && state[highest] == 0 {
+        highest -= 1
+    }
+    while true {
+        var progress = false
+        var ready = false
+        var watching = false
+        var end: u64 = 0
+        for i in 0..highest + 1 {
+            let s = state[i]
+            if s == 1 || s == 3 || s == 5 || s == 6 || s == StateClosing || (s == 4 && deadline[i] != 0) {
+                progress = true
+            }
+            if s == 1 && (owner[i] == w || unstarted[i]) {
+                ready = true
+            }
+            if owner[i] != w || s < 3 || s > 5 {
+                continue
+            }
+            if s != 4 {
+                watching = true
+            }
+            if deadline[i] != 0 && (end == 0 || deadline[i] < end) {
+                end = deadline[i]
+            }
+        }
+        if !progress {
+            os.exit(35)
+        }
+        var now: u64 = 0
+        if end != 0 {
+            now = ticks()
+        }
+        let due = end != 0 && end <= now
+        // Descriptors get a look when each ready task had its turn, and before
+        // a time limit ends: what is ready then still counts.
+        if (!ready && !due) || (watching && (mine.round || due)) {
+            var ns: i64 = -1
+            if ready || due {
+                ns = 0
+            } else if end != 0 {
+                ns = (end - now) as i64
+            }
+            mine.round = false
+            asleep[w] = ns != 0
+            var more = true
+            while more {
+                release()
+                let n = look(ns)
+                acquire()
+                asleep[w] = false
+                more = take(n)
+                ns = 0
+            }
+            if end != 0 {
+                now = ticks()
+            }
+        }
+        if end != 0 && end <= now {
+            for i in 0..highest + 1 {
+                if owner[i] == w && state[i] >= 3 && state[i] <= 5 && deadline[i] != 0 && deadline[i] <= now {
+                    expired[i] = true
+                    state[i] = 1
+                }
+            }
+        }
+        // Recheck after the wait. Another worker can claim new work while
+        // the lock is released. Prefer this worker's own ready fibers.
+        var next = current
+        var chosen: usize = 128
+        for step in 0..highest + 1 {
+            next += 1
+            if next > highest {
+                next = 0
+            }
+            if state[next] != 1 {
+                continue
+            }
+            if owner[next] == w {
+                chosen = next
+                break
+            }
+            if chosen == 128 && unstarted[next] {
+                chosen = next
+            }
+        }
+        if chosen < 128 {
+            unstarted[chosen] = false
+            owner[chosen] = w
+            state[chosen] = 6
+            if chosen <= current {
+                mine.round = true
+            }
+            current = chosen
+            restore(chosen, disk[chosen])
+            let saved = stack[chosen]
+            release()
+            return saved
+        }
+    }
+    return 0
+}
