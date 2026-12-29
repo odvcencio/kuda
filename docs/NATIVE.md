@@ -741,6 +741,13 @@ calls between single-return predicates on Boolean and unsigned inputs.
 See [Prove a rule used by the program](../kudac/standalone/README.md#prove-a-rule-used-by-the-program)
 for an example and the limits on proof search and counterexample replay.
 
+To check request handling alongside those predicates, run
+`kuda verify --protocol tests/server.protocol cmd/deltadbd` from DeltaDB.
+The [handler protocol guide](../kudac/standalone/README.md#check-handler-protocols)
+explains how to constrain successful writes, guard outcomes and permit
+ownership, and how the scheduler checks paths back to idle. Use
+`kuda verify tests/deltadb_verify.kd` for the separate crash model.
+
 It also builds programs, and itself, for macOS on Apple Silicon with
 `--platform=darwin/arm64`. Programs with `par`, channels or network calls stop
 at build time there. See

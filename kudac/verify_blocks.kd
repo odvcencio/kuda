@@ -310,7 +310,7 @@ func vb_machine_call(src: []u8, n: u32, name: str, a: usize, b: usize, tried: bo
     return 0
 }
 
-// A fresh, isolated namespace with one mounted file and a virtual clock.
+// One mounted file, one optional atomic replacement and a virtual clock.
 // The file model distinguishes durable bytes from a durable directory entry.
 // No path is opened on the host. Reject operations outside the model.
 struct BlockWorld {
@@ -326,10 +326,15 @@ struct BlockWorld {
     length: u64,
     synced: u64,
     linked: bool,
+    prior: str,
+    prior_size: u64,
+    replaced: bool,
+    uncertain: bool,
     cut: bool,
 }
 
 var vb_world: BlockWorld
+var vb_keep_rename: bool
 
 func vb_literal_text(src: []u8, n: u32) -> str {
     let raw = fl_text(src,n)
@@ -378,6 +383,16 @@ func vb_mount(src: []u8, n: u32) -> bool {
 
 func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
     if !vb_world.isolated || vb_world.root == "" || a == 0 { return 0 }
+    if op == "rename" && tried && !vb_world.cut && !vb_world.replaced &&
+        vb_world.fd == 0 && vb_world.prior != "" && vb_literal_text(src,a) == vb_world.file &&
+        vb_literal_text(src,b) == vb_world.prior {
+        // Before the directory sync a crash can leave either name
+        // binding. File sync alone cannot choose between them.
+        vb_world.file = vb_world.prior
+        vb_world.replaced = true
+        vb_world.linked = false
+        return vb_fixed(VBEffect,0)
+    }
     if op == "open" || op == "read_file" {
         let path = vb_literal_text(src,a)
         let root = vb_world.root
@@ -393,6 +408,16 @@ func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
         if leaf == "ctl" && fl_text(src,b) == "5" && vb_world.dir == 0 && vb_world.file != "" {
             vb_world.dir = vb_fixed(VBDirectory,0)
             return vb_world.dir
+        }
+        if leaf != "ctl" && fl_text(src,b) == "4" && vb_world.file != "" &&
+            path != vb_world.file && vb_world.prior == "" && vb_world.fd == 0 &&
+            vb_world.linked && vb_world.synced == vb_world.length {
+            vb_world.prior = vb_world.file
+            vb_world.prior_size = vb_world.synced
+            vb_world.file = ""
+            vb_world.length = 0
+            vb_world.synced = 0
+            vb_world.linked = false
         }
         if leaf != "ctl" && fl_text(src,b) == "4" && vb_world.file == "" {
             vb_world.file = path
@@ -500,6 +525,14 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
     }
     if receiver == vb_world.fs && op == "simulate_power_cut" && a == 0 && !vb_world.cut && vb_world.root != "" {
         vb_world.length = vb_world.synced
+        if vb_world.prior != "" {
+            vb_world.uncertain = vb_world.replaced && !vb_world.linked
+            if !vb_world.replaced || (vb_world.uncertain && !vb_keep_rename) {
+                vb_world.file = vb_world.prior
+                vb_world.length = vb_world.prior_size
+            }
+            vb_world.linked = true
+        }
         vb_world.fd = 0
         vb_world.dir = 0
         vb_world.cut = true
@@ -836,7 +869,15 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
 func vb_block(src: []u8, n: u32) {
     if vb_count == vb_results.len { g_vf_overflow = true; return }
     vb_has_model = false
+    vb_keep_rename = false
     vb_evaluate(src,n,false)
+    // Universal over both possible survivors of a pending rename.
+    // Count each invariant once. Replay any failure in the same world.
+    if vb_reason == "" && vb_world.uncertain {
+        vb_keep_rename = true
+        vb_has_model = false
+        vb_evaluate(src,n,false)
+    }
     let proved = vb_good
     let site = vb_site
     let reason = vb_reason
