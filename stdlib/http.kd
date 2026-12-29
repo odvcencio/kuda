@@ -1244,11 +1244,20 @@ func (r: &Request) PeerIP(mut out: []mut u8) -> []u8 uses /net:rw {
 // Head writes an HTTP/1.1 status line and baseline security headers.
 // No CORS headers are added implicitly; callers opt in via extraHeaders.
 func Head(mut out: []mut u8, code: usize, extraSecurity: []u8) -> usize {
+    return responseHead(out,code,extraSecurity,false)
+}
+
+func responseHead(mut out: []mut u8, code: usize, extraSecurity: []u8, sameOriginFrame: bool) -> usize {
     var n = putBytes(out, 0, b"HTTP/1.1 ")
     n = fmtU64(out, n, code as u64)
     n = putByte(out, n, B_SPACE)
     n = putBytes(out, n, StatusText(code))
-    n = putBytes(out, n, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-Frame-Options: DENY\r\n")
+    n = putBytes(out, n, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n")
+    if sameOriginFrame {
+        n = putBytes(out,n,b"X-Frame-Options: SAMEORIGIN\r\nContent-Security-Policy: frame-ancestors 'self'\r\n")
+    } else {
+        n = putBytes(out,n,b"X-Frame-Options: DENY\r\n")
+    }
     if extraSecurity.len > 0 {
         n = putBytes(out, n, extraSecurity)
     }
@@ -1403,6 +1412,109 @@ func StreamFile(fd: i32, path: str, mime: []u8, extraHeaders: []u8, headOnly: bo
     return true
 }
 
+// A seekable response can be advanced a bounded piece at a time. The caller
+// owns the file and socket. No borrow from the request survives BeginFile.
+struct FileTransfer {
+    first: usize,
+    end: usize,
+    status: usize,
+    sent: usize,
+    used: usize,
+    header: [2048]u8,
+}
+
+// A second Range field is also a multiple range. Header returns only
+// the first value and cannot distinguish an empty If-Range from absence.
+func singleFileRange(req: &Request) -> []u8 {
+    var p = req.headersOff
+    var value: []u8 = b""
+    while p < req.raw.len {
+        let h = nextHeader(req.raw,p)
+        if h.next == 0 { break }
+        let name = req.raw[h.name..h.end]
+        if eqFold(name,b"If-Range") { return b"" }
+        if eqFold(name,b"Range") {
+            if value.len != 0 || h.value == h.stop { return b"" }
+            value = req.raw[h.value..h.stop]
+        }
+        p = h.next
+    }
+    return value
+}
+
+// A malformed or multiple range is ignored. Without a validator, If-Range
+// must fall back to the entire representation. HEAD describes a full GET.
+func BeginFile(t: &mut FileTransfer, req: &Request, size: usize, mime: []u8, extra: []u8) -> bool {
+    if !req.IsGet() { return false }
+    t.first = 0
+    t.end = size
+    t.sent = 0
+    t.used = 0
+    t.status = 200
+    if !req.headOnly {
+        match Range(singleFileRange(req),size) {
+            Result.Ok(span) => {
+                t.first = span.first
+                t.end = span.end
+                t.status = 206
+            },
+            RangeErr.Unsatisfiable => {
+                t.end = 0
+                t.status = 416
+            },
+            _ => {},
+        }
+    }
+    let out = t.header[..]
+    var n = Head(out,t.status,extra)
+    n = putBytes(out,n,b"Accept-Ranges: bytes\r\n")
+    if t.status != 200 {
+        n = putBytes(out,n,b"Content-Range: bytes ")
+        if t.status == 416 {
+            n = putBytes(out,n,b"*/")
+        } else {
+            n = fmtU64(out,n,t.first as u64)
+            n = putByte(out,n,B_DASH)
+            n = fmtU64(out,n,(t.end-1) as u64)
+            n = putByte(out,n,B_SLASH)
+        }
+        n = fmtU64(out,n,size as u64)
+        n = putBytes(out,n,b"\r\n")
+    }
+    t.used = bodyHeaders(out,n,mime,t.end-t.first,false)
+    if req.headOnly { t.end = 0 }
+    return t.used <= out.len
+}
+
+// One nonblocking send per call, with a shared scratch buffer for file data.
+// Return bytes committed, zero for backpressure, or a negative value on error.
+// A short write advances by exactly the accepted prefix.
+func PumpFile(t: &mut FileTransfer, socket: i32, file: i32, mut scratch: []mut u8) -> i32 uses /net:rw, /fs:ro {
+    if t.used > t.header.len || t.sent > t.used || t.used == 0 || t.first > t.end { return -1 }
+    if t.sent < t.used {
+        let h = net.try_write(socket,t.header[t.sent..t.used])
+        if h.err == 11 { return 0 }
+        if h.err != 0 || h.val == 0 { return -1 }
+        t.sent += h.val
+        return h.val as i32
+    }
+    if t.first == t.end { return 0 }
+    var count = t.end - t.first
+    if count > scratch.len { count = scratch.len }
+    if count > 65536 { count = 65536 }
+    let got = fs.pread(file,t.first as u64,scratch[..count])
+    if got.err != 0 || got.val == 0 { return -1 }
+    let wrote = net.try_write(socket,scratch[..got.val])
+    if wrote.err == 11 { return 0 }
+    if wrote.err != 0 || wrote.val == 0 { return -1 }
+    t.first += wrote.val
+    return wrote.val as i32
+}
+
+func FileDone(t: &FileTransfer) -> bool {
+    return t.sent == t.used && t.first == t.end
+}
+
 // ── ChunkWriter ─────────────────────────────────────────────────────────────
 func NewWriter(fd: i32) -> ChunkWriter {
     var w: ChunkWriter
@@ -1525,8 +1637,17 @@ func NewResponse(fd: i32, req: &Request) -> Response {
 }
 
 func (res: &Response) Send(status: usize, mime: []u8, extraHeaders: []u8, body: []u8) -> bool uses /net:rw {
+    return sendResponse(res,status,mime,extraHeaders,body,false)
+}
+
+// Explicit opt-in for an HTML document inside a same-origin shell.
+func (res: &Response) EmbeddedHTML(status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw {
+    return sendResponse(res,status,b"text/html; charset=utf-8",extraHeaders,body,true)
+}
+
+func sendResponse(res: &Response, status: usize, mime: []u8, extraHeaders: []u8, body: []u8, sameOriginFrame: bool) -> bool uses /net:rw {
     var head: [1536]u8
-    var n = Head(head[..], status, extraHeaders)
+    var n = responseHead(head[..], status, extraHeaders,sameOriginFrame)
     n = bodyHeaders(head[..], n, mime, body.len, false)
     if n > head.len || !sendAll(res.fd, head[0..n]) {
         return false
@@ -1756,4 +1877,42 @@ test "Receive and AcceptClient name what is wrong" {
     }
     assert(match Receive(-1, buf[..], 10) { .Errno(code) => code > 0, _ => false, })
     l.Close()
+}
+
+test "seekable files respect range, suffix, HEAD, validators and unsatisfiable requests" {
+    var t: FileTransfer
+    let part = Decode(0,b"GET /song HTTP/1.1\r\nRange: bytes=3-6\r\n\r\n").val
+    assert(BeginFile(&mut t,&part,10,b"audio/mpeg",b""))
+    assert(t.status == 206 && t.first == 3 && t.end == 7 && !FileDone(&t))
+    let suffix = Decode(0,b"GET /song HTTP/1.1\r\nRange: bytes=-4\r\n\r\n").val
+    assert(BeginFile(&mut t,&suffix,10,b"audio/mpeg",b""))
+    assert(t.status == 206 && t.first == 6 && t.end == 10)
+    let head = Decode(0,b"HEAD /song HTTP/1.1\r\nRange: bytes=2-\r\n\r\n").val
+    assert(BeginFile(&mut t,&head,10,b"audio/mpeg",b""))
+    assert(t.status == 200 && t.end == 0 && !FileDone(&t))
+    let changed = Decode(0,b"GET /song HTTP/1.1\r\nRange: bytes=2-\r\nIf-Range: \"old\"\r\n\r\n").val
+    assert(BeginFile(&mut t,&changed,10,b"audio/mpeg",b""))
+    assert(t.status == 200 && t.first == 0 && t.end == 10)
+    assert(BeginFile(&mut t,&part,3,b"audio/mpeg",b""))
+    assert(t.status == 416 && t.first == 0 && t.end == 0)
+    assert(!BeginFile(&mut t,&part,10,b"broken\r\nheader",b""))
+}
+
+test "same-origin embedding is explicit and normal pages still deny framing" {
+    var buf: [512]u8
+    let normal = Head(buf[..],200,b"")
+    assert(buf[..normal].as_str().contains("X-Frame-Options: DENY\r\n"))
+    let child = responseHead(buf[..],200,b"",true)
+    assert(buf[..child].as_str().contains("X-Frame-Options: SAMEORIGIN\r\n"))
+    assert(buf[..child].as_str().contains("frame-ancestors 'self'"))
+}
+
+test "incremental responses ignore duplicate ranges and any If-Range" {
+    var t: FileTransfer
+    let duplicate = Decode(0,b"GET /clip HTTP/1.1\r\nRange: bytes=2-4\r\nrAnGe: bytes=7-8\r\n\r\n").val
+    assert(BeginFile(&mut t,&duplicate,10,b"audio/mpeg",b""))
+    assert(t.status == 200 && t.first == 0 && t.end == 10)
+    let empty = Decode(0,b"GET /clip HTTP/1.1\r\nRange: bytes=2-4\r\nIf-Range:\r\n\r\n").val
+    assert(BeginFile(&mut t,&empty,10,b"audio/mpeg",b""))
+    assert(t.status == 200 && t.first == 0 && t.end == 10)
 }
