@@ -462,8 +462,13 @@ A block with no invariant is unproven. Both `UNPROVEN` and
 
 - `PROVED` covers the stated invariants in the supported model. The
   verifier uses the full ranges of unsigned parameters. It tracks
-  nonoverflowing additions and products, upper bounds established by
-  a conditional assignment, and simple comparisons of deadlines.
+  nonoverflowing additions and products, bounds from conditional
+  assignments, and comparisons of deadlines. Subtraction requires a
+  proof that the result is nonnegative. For a log cursor `start` at or
+  below `end`, capping `end - start` by a budget makes the advance safe
+  even if `start + budget` could overflow. The verifier tracks the
+  values used in the subtraction, so changing the cursor invalidates
+  that argument.
 - The finite state model follows the declared `@fsm` graph, including
   explicit enum tags, terminal states and fallible transitions.
 - The storage model covers one new file in an isolated `rfork(1)`.

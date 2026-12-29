@@ -16,6 +16,7 @@ const (
     VBDirectory: usize = 10
     VBBytes: usize = 11
     VBEffect: usize = 12
+    VBSub: usize = 13
     VBMax: u64 = 0xffffffffffffffffu64
 )
 
@@ -82,7 +83,7 @@ func vb_bool(value: bool) -> usize {
 }
 
 func vb_numeric(id: usize) -> bool {
-    return id != 0 && vb_terms[id].kind <= VBMin
+    return id != 0 && (vb_terms[id].kind <= VBMin || vb_terms[id].kind == VBSub)
 }
 
 func vb_limit(name: str) -> u64 {
@@ -129,6 +130,29 @@ func vb_same(a: usize, b: usize) -> bool {
     return x.left == b || y.left == a || (x.left != 0 && x.left == y.left)
 }
 
+// Return an upper bound for base + step when step is a checked
+// difference end - base, possibly capped by conditional assignments.
+// Compare immutable terms, never variable names. Never wrap the sum to
+// find its bound. Both operands have already been evaluated.
+func vb_sum_limit(base: usize, step: usize, depth: usize) -> usize {
+    if depth > 48 || vb_budget == 0 { return 0 }
+    vb_budget -= 1
+    let d = vb_terms[step]
+    if d.kind == VBSub && vb_same(base,d.right) { return d.left }
+    if d.kind == VBMin {
+        let viaLeft = vb_sum_limit(base,d.left,depth+1)
+        if viaLeft != 0 { return viaLeft }
+        return vb_sum_limit(base,d.right,depth+1)
+    }
+    return 0
+}
+
+func vb_sum_end(a: usize, b: usize) -> usize {
+    let end = vb_sum_limit(a,b,0)
+    if end != 0 { return end }
+    return vb_sum_limit(b,a,0)
+}
+
 var vb_guard_left: usize
 var vb_guard_right: usize
 var vb_guard_strict: bool
@@ -143,7 +167,11 @@ func vb_order(a: usize, b: usize, strict: bool, depth: usize) -> bool {
     if x.high < y.low || (!strict && (x.high == y.low || vb_same(a,b))) { return true }
     if vb_guard_left != 0 && (!strict || vb_guard_strict) && vb_same(a,vb_guard_left) && vb_same(b,vb_guard_right) { return true }
     if x.kind == VBMin {
-        return vb_order(x.left,b,strict,depth+1) || vb_order(x.right,b,strict,depth+1)
+        if vb_order(x.left,b,strict,depth+1) || vb_order(x.right,b,strict,depth+1) { return true }
+    }
+    if x.kind == VBAdd {
+        let cap = vb_sum_end(x.left,x.right)
+        if cap != 0 && vb_order(cap,b,strict,depth+1) { return true }
     }
     if y.kind == VBAdd {
         let leftStrict = strict && vb_terms[y.right].low == 0
@@ -162,9 +190,29 @@ func vb_arithmetic(op: str, a: usize, b: usize) -> usize {
     let y = vb_terms[b]
     let limit = min(x.limit,y.limit)
     if x.high > limit || y.high > limit { return 0 }
+    if op == "-" {
+        if vb_same(a,b) { return vb_widen(vb_fixed(VBNumber,0),limit) }
+        if x.kind == VBAdd {
+            if vb_same(x.left,b) { return vb_widen(x.right,limit) }
+            if vb_same(x.right,b) { return vb_widen(x.left,limit) }
+        }
+        if x.high < y.low || !vb_order(b,a,false,0) { return 0 }
+        var low: u64
+        if x.low > y.high { low = x.low-y.high }
+        return vb_new(BlockValue.{kind:VBSub,low:low,high:x.high-y.low,limit:limit,left:a,right:b})
+    }
     if op == "+" {
-        if x.high > limit - y.high { return 0 }
-        return vb_new(BlockValue.{kind: VBAdd, low: x.low+y.low, high: x.high+y.high, limit: limit, left: a, right: b})
+        let end = vb_sum_end(a,b)
+        var high: u64
+        if x.high > limit-y.high {
+            if end == 0 || vb_terms[end].high > limit { return 0 }
+            high = vb_terms[end].high
+        } else {
+            high = x.high+y.high
+            if end != 0 { high = min(high,vb_terms[end].high) }
+        }
+        if x.low > high || y.low > high-x.low { return 0 }
+        return vb_new(BlockValue.{kind:VBAdd,low:x.low+y.low,high:high,limit:limit,left:a,right:b})
     }
     if op == "*" {
         if y.high > 0 && x.high > limit/y.high { return 0 }
