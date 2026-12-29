@@ -390,6 +390,23 @@ func mirWithin(kind: usize, a: usize, b: usize, at: usize) {
 func mirPropagate(x: Node) -> !Node {
     let t = x.ty
     let ret = funcs[currentFn].result
+    if types[t].kind == Optional {
+        if types[ret].kind != Optional {
+            errorAt(pos - 1, "KD3202 ? on an optional needs a function that returns an optional")
+        }
+        if x.kind != NPlace || mirInside.depth != 0 {
+            fail mirNo("? here")
+        }
+        let present = mirLoadFrom(x.a, x.n, U64)
+        let ok = mirTest(mirPlain(mirCompare(5, present, mirNumberOf(0)), Bool))
+        mirOpen(ok.b)
+        let out = mirLeaf(MOut, MirPtr, 0)
+        mirClear(out, 0, types[ret].size)
+        mirCleanup(0)?
+        mirMake(MRet, Void, 0, 0)
+        mirOpen(ok.a)
+        return mirPart(x, 8, types[t].elem)
+    }
     if x.kind != NPlace || mirInside.depth != 0 {
         fail mirNo("? here")
     }
@@ -875,6 +892,9 @@ func mirMember(from: Node) -> !Node {
         needSym(SymRParen)
         return x
     }
+    if k == Result && name == "context" {
+        return mirContext(from)?
+    }
     if t == String && name == "trim" {
         return mirInvoke(lookup(systemNS, "str_trim"), from, String, 0)?
     }
@@ -1014,7 +1034,14 @@ func mirPrimary(want: usize) -> !Node {
     }
     if takeSym(SymAmp) {
         let writes = takeSym(SymMut)
-        let x = mirExpr(0, 13)?
+        var elemHint: usize = 0
+        if types[want].kind == Ref {
+            elemHint = types[want].elem
+        }
+        let x = mirExpr(elemHint, 13)?
+        if writes && x.kind != NPlace && !block(x.ty) {
+            fail mirNo("a mutable reference to a value that is not in a variable")
+        }
         let p = mirReference(x)?
         return mirPlain(p, refType(x.ty, writes))
     }
@@ -1147,6 +1174,16 @@ func mirIntrinsic() -> !Node {
         needSym(SymRParen)
         return mirPlain(mirNumberOf(members[m].offset), U64)
     }
+    if op == "bytes" {
+        needSym(SymLParen)
+        if tokens[pos].kind != 3 && tokens[pos].kind != 4 {
+            fail mirNo("expected string literal for @bytes")
+        }
+        let x = mirLiteral(str.as_bytes(word()), compound(View, Byte, 0))
+        pos += 1
+        needSym(SymRParen)
+        return x
+    }
     if op == "at" {
         needSym(SymLParen)
         let to = readType()
@@ -1223,6 +1260,187 @@ func mirList(want: usize) -> !Node {
         t = compound(Array, element, n)
     }
     return Node.{ kind: NPlace, ty: t, a: base, fresh: true }
+}
+
+func mirContext(from: Node) -> !Node {
+    let ctxAt = pos - 1
+    let fnDecl = funcs[currentFn].decl
+    let tTok = traceParam[fnDecl]
+    if tTok == 0 {
+        errorAt(ctxAt, "KD3207 .context() requires @trace(param) on the enclosing function")
+    }
+    let traceLocal = localIDTok(tTok)
+    if traceLocal == 0 {
+        errorAt(ctxAt, "KD3207 @trace parameter not found")
+    }
+    let traceRefTy = temporary[traceLocal].ty
+    if types[traceRefTy].kind != Ref || types[traceRefTy].length != 1 || types[traceRefTy].elem != errorTraceTy {
+        errorAt(ctxAt, "KD3207 @trace parameter must have type &mut ErrorTrace")
+    }
+    needSym(SymLParen)
+    if from.kind != NPlace {
+        fail mirNo(".context() on a non-place result")
+    }
+    let code = mirLoadFrom(from.a, from.n, U32)
+    let ok = mirTest(mirPlain(mirCompare(4, code, mirNumberOf(0)), Bool))
+    mirOpen(ok.b)
+    let msgAt = pos
+    let msgNode = mirValue(String)?
+    requireType(msgNode.ty, String, msgAt)
+    let msgPair = mirPairOf(mirLoad(msgNode))
+    needSym(SymRParen)
+    let tracePtr = mirScalar(mirAt(temporary[traceLocal].offset, traceRefTy))
+    let bufPtr = mirLoadFrom(tracePtr, 0, MirPtr)
+    let bufLen = mirLoadFrom(tracePtr, 8, U64)
+    let used0 = mirConvert(mirLoadFrom(tracePtr, 16, U32), U32, U64)
+    let hasSpace = mirTest(mirPlain(mirCompare(2, used0, bufLen), Bool))
+    mirOpen(hasSpace.b)
+    mirStoreTo(tracePtr, 20, Byte, mirNumberOf(1))
+    let doneFull = mirEnd(MJump, 0)
+    mirOpen(hasSpace.a)
+    let usedVar = mirHomeOf(U64)
+    mirKeep(usedVar, mirPlain(used0, U64), U64)?
+    let needNl = mirTest(mirPlain(mirCompare(5, used0, mirNumberOf(0)), Bool))
+    mirOpen(needNl.a)
+    let nlAddr = mirMake(MAdd, MirPtr, bufPtr, used0)
+    mirStoreTo(nlAddr, 0, Byte, mirNumberOf(10))
+    let used1 = mirMake(MAdd, U64, used0, mirNumberOf(1))
+    mirKeep(usedVar, mirPlain(used1, U64), U64)?
+    mirStoreTo(tracePtr, 16, U32, mirConvert(used1, U64, U32))
+    let roomAfterNl = mirTest(mirPlain(mirCompare(2, used1, bufLen), Bool))
+    mirOpen(roomAfterNl.b)
+    mirStoreTo(tracePtr, 20, Byte, mirNumberOf(1))
+    let doneAfterNl = mirEnd(MJump, 0)
+    mirOpen(roomAfterNl.a)
+    let noNlJump = mirEnd(MJump, 0)
+    mirOpen(needNl.b)
+    mirMeet(noNlJump)
+    let curUsed = mirScalar(mirKept(usedVar, U64))
+    let rem = mirMake(MSub, U64, bufLen, curUsed)
+    let fits = mirTest(mirPlain(mirCompare(6, msgPair.b, rem), Bool))
+    let copyLenVar = mirHomeOf(U64)
+    mirOpen(fits.a)
+    mirKeep(copyLenVar, mirPlain(msgPair.b, U64), U64)?
+    let fitsDone = mirEnd(MJump, 0)
+    mirOpen(fits.b)
+    mirKeep(copyLenVar, mirPlain(rem, U64), U64)?
+    mirStoreTo(tracePtr, 20, Byte, mirNumberOf(1))
+    mirMeet(fitsDone)
+    let copyLen = mirScalar(mirKept(copyLenVar, U64))
+    let dstPtr = mirMake(MAdd, MirPtr, bufPtr, curUsed)
+    var args: [3]usize = [dstPtr, msgPair.a, copyLen]
+    mirRun(routine(systemNS, "memCopy"), args[..])
+    let newUsed = mirMake(MAdd, U64, curUsed, copyLen)
+    mirStoreTo(tracePtr, 16, U32, mirConvert(newUsed, U64, U32))
+    mirMeet(mirJoined(doneAfterNl, doneFull))
+    mirMeet(ok.a)
+    return from
+}
+
+func mirCopy() -> !Node {
+    needSym(SymLParen)
+    let dstAt = pos
+    let dst = mirValue(0)?
+    var elem: usize = 0
+    if types[dst.ty].kind == Array {
+        elem = types[dst.ty].elem
+    } else if types[dst.ty].kind == View {
+        if types[dst.ty].length == 0 {
+            errorAt(dstAt, join("KD3005 cannot copy into immutable ", typeName(dst.ty), ""))
+        }
+        elem = types[dst.ty].elem
+    } else {
+        errorAt(dstAt, join("KD2015 copy expects []mut T or [N]T destination, found ", typeName(dst.ty), ""))
+    }
+    let mutSlice = sliceType(elem, true)
+    let dstPair = mirPairOf(mirCoerce(dst, mutSlice)?)
+    needSym(SymComma)
+    let srcAt = pos
+    let src = mirValue(0)?
+    let srcSlice = sliceType(elem, false)
+    if types[src.ty].kind == Array && types[src.ty].elem == elem {
+        // coerce below
+    } else if elem == Byte && src.ty == String {
+        // str shares (ptr, len) layout with []u8
+    } else if view(src.ty) && types[src.ty].elem == elem {
+        // ok
+    } else {
+        errorAt(srcAt, join("KD2015 copy source type mismatch: expected []", typeName(elem), join(", found ", typeName(src.ty), "")))
+    }
+    var srcNorm = src
+    if !(elem == Byte && src.ty == String) {
+        srcNorm = mirCoerce(src, srcSlice)?
+    }
+    let srcPair = mirPairOf(srcNorm)
+    takeSym(SymComma)
+    needSym(SymRParen)
+    let n = mirBound(dstPair.b, srcPair.b, U64, true)
+    let stride = types[elem].size
+    if stride != 0 {
+        var bytes = n.a
+        if stride != 1 {
+            bytes = mirMake(MMul, U64, n.a, mirNumberOf(stride))
+        }
+        var args: [3]usize = [dstPair.a, srcPair.a, bytes]
+        mirRun(routine(systemNS, "memCopy"), args[..])
+    }
+    return n
+}
+
+func mirFill() -> !Node {
+    needSym(SymLParen)
+    let dstAt = pos
+    let dst = mirValue(0)?
+    var elem: usize = 0
+    if types[dst.ty].kind == Array {
+        elem = types[dst.ty].elem
+    } else if types[dst.ty].kind == View {
+        if types[dst.ty].length == 0 {
+            errorAt(dstAt, join("KD3005 cannot fill immutable ", typeName(dst.ty), ""))
+        }
+        elem = types[dst.ty].elem
+    } else {
+        errorAt(dstAt, join("KD2015 fill expects []mut T or [N]T destination, found ", typeName(dst.ty), ""))
+    }
+    let mutSlice = sliceType(elem, true)
+    let dstPair = mirPairOf(mirCoerce(dst, mutSlice)?)
+    needSym(SymComma)
+    let val = mirCoerce(mirValue(elem)?, elem)?
+    takeSym(SymComma)
+    needSym(SymRParen)
+    let stride = types[elem].size
+    if stride == 0 {
+        return Node.{ ty: Void }
+    }
+    var helper = ""
+    if stride == 1 {
+        helper = "memFill1"
+    } else if stride == 2 {
+        helper = "memFill2"
+    } else if stride == 4 {
+        helper = "memFill4"
+    } else if stride == 8 {
+        helper = "memFill8"
+    }
+    if helper != "" {
+        var v = mirScalar(val)
+        if floating(elem) {
+            var bitTy = U64
+            if stride == 4 {
+                bitTy = U32
+            }
+            v = mirMake(MBits, bitTy, v, 0)
+        }
+        var args: [3]usize = [dstPair.a, dstPair.b, v]
+        mirRun(routine(systemNS, helper), args[..])
+    } else {
+        let tmpSlot = mirSlot(align(stride, 8))
+        let tmpPtr = mirLeaf(MFrame, MirPtr, tmpSlot)
+        mirPut(mirMemory(tmpPtr, 0, elem), val, elem)
+        var args: [4]usize = [dstPair.a, tmpPtr, mirNumberOf(stride), dstPair.b]
+        mirRun(routine(systemNS, "memFillBlock"), args[..])
+    }
+    return Node.{ ty: Void }
 }
 
 func mirConstruct(t: usize) -> !Node {
@@ -1335,6 +1553,10 @@ func mirNamed(want: usize) -> !Node {
         if name == "math" && pos == at + 3 && isSym(SymLParen) {
             return mirBuiltin(name, tokens[pos - 1].word)?
         }
+        if name == "ErrorTrace" && pos == at + 1 && isSym(SymDot) && tokenSym[pos + 1] == SymLBrace {
+            needSym(SymDot)
+            return mirConstruct(errorTraceType(at))?
+        }
         if takeSym(SymDot) {
             return mirBuiltin(name, ident())?
         }
@@ -1346,6 +1568,12 @@ func mirNamed(want: usize) -> !Node {
         }
         if isSym(SymLParen) && name == "format" {
             return mirFormatCall()?
+        }
+        if isSym(SymLParen) && name == "copy" {
+            return mirCopy()?
+        }
+        if isSym(SymLParen) && name == "fill" {
+            return mirFill()?
         }
         if isSym(SymLParen) && name == "panic" {
             needSym(SymLParen)
@@ -1413,6 +1641,9 @@ func mirGlobal(d: usize) -> !Node {
             pos = resume
             namespace = space
             return x
+        }
+        if (types[t].kind == Array || types[t].kind == Record) && decls[d].initial != 0 {
+            return mirMemory(mirLeaf(MGlobal, MirPtr, decls[d].address), 0, t)
         }
         if block(t) {
             fail mirNo("a constant that is not a number")
@@ -1638,6 +1869,9 @@ func mirConsole(fd: usize, newline: bool) -> !Node {
 }
 
 func mirBuiltin(group: str, name: str) -> !Node {
+    if group == "fmt" && name == "append" {
+        return mirFmtAppendCall()?
+    }
     if group == "math" && (name == "bf16_bits" || name == "bf16_from_bits") {
         let f = routine(systemNS, join("math_", name, ""))
         let input = formal[funcs[f].firstArg].ty

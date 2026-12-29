@@ -9,6 +9,7 @@ const (
     ErrorLast: usize = 0x5fffffff
     OkCase: usize = 0
     ErrnoCase: usize = 1
+    ErrAllCase: usize = 2
 )
 
 // The length of a Result type is its set. Set 0 is the untyped result.
@@ -49,6 +50,19 @@ struct ErrorCase {
     code: usize,
     owner: usize,
     data: usize,
+    whole: bool,
+}
+
+func enumMaxVariant(d: usize) -> usize {
+    var last: usize = 0
+    var v = firstVariant(d)
+    while v.label != 0 {
+        if v.number > last {
+            last = v.number
+        }
+        v = nextVariant(d, v)
+    }
+    return last
 }
 
 // Read one variant of an enum body. The label is zero after the last one.
@@ -625,7 +639,8 @@ func resultPattern(set: usize) -> ErrorCase {
         return p
     }
     if name == "Err" {
-        errorAt(pos - 1, "an arm for every error (write one arm for each variant, or _)")
+        p.code = ErrAllCase
+        return p
     }
     if name == "" {
         p.owner = enumName()
@@ -634,10 +649,13 @@ func resultPattern(set: usize) -> ErrorCase {
         pos = at
         takeSym(SymDot)
         let d = qualified(namespace, ident())
-        if d != 0 && hasMember(set, d) {
-            errorAt(pos - 1, "an arm for a whole enum (write one arm for each variant, or _)")
+        if d != 0 && decls[d].kind == Enum && hasMember(set, d) {
+            p.owner = d
+            p.code = errorCode(d, 0)
+            p.whole = true
+            return p
         }
-        errorAt(at, "KD2302 expected Result.Ok, Enum.Variant, .Errno or _ in a match on a result")
+        errorAt(at, "KD2302 expected Result.Ok, Enum.Variant, Enum, Result.Err, .Errno or _ in a match on a result")
     }
     if !hasMember(set, p.owner) {
         errorAt(at, "KD3206 duplicate or unreachable error pattern")
@@ -782,6 +800,144 @@ func leaves(open: usize) -> bool {
     return false
 }
 
+func bindErrorEnum(name: usize, d: usize, x: usize, code: usize) {
+    if tokens[name].word == "_" {
+        return
+    }
+    let et = decls[d].ty
+    let dataSize = errorData(d)
+    if dataSize == 0 {
+        reload(code)
+        addOff(0 - errorCode(d, 0))
+        narrow(et)
+        let off = home(name, et)
+        store(placeOf(off, et, 0), et)
+        bindHome(name, et, off, lastHome)
+        return
+    }
+    layout(d, et)
+    let tagType = types[et].elem
+    var payloadOff = align(types[tagType].size, types[et].alignment)
+    for ci in firstCase[et]..firstCase[et] + caseCount[et] {
+        if cases[ci].count != 0 {
+            payloadOff = members[cases[ci].first].offset
+            break
+        }
+    }
+    let evSlot = slot(types[et].size)
+    clear(evSlot, types[et].size)
+    reload(code)
+    addOff(0 - errorCode(d, 0))
+    narrow(tagType)
+    storeAt(evSlot, tagType)
+    reload(x)
+    addOff(8)
+    settle()
+    let srcPayload = spill()
+    loadWord(0, inFrame(srcPayload))
+    blockCopy(inFrame(evSlot - payloadOff), inMemory(0, 0), dataSize)
+    bindHome(name, et, evSlot, 0)
+}
+
+func bindErrAllPattern(set: usize, x: usize, code: usize) {
+    needSym(SymLParen)
+    let name = pos
+    if tokens[pos].kind != 1 {
+        problem("a value in the pattern of an error (write a name)")
+    }
+    pos += 1
+    takeSym(SymComma)
+    needSym(SymRParen)
+    if tokens[name].word == "_" {
+        return
+    }
+    if errorSets[set].count == 1 && !hasErrno(set) {
+        bindErrorEnum(name, errorMembers[errorSets[set].first], x, code)
+        return
+    }
+    addr(code)
+    nameValue(name, I32)
+}
+
+func bindAltParts(p: ErrorCase, x: usize, firstAlt: bool, names: []mut usize, tys: []mut usize, slots: []mut usize, prevCount: usize) -> usize {
+    let f = variantFields(p.owner, p.data)
+    let byName = takeSym(SymLBrace)
+    if !byName {
+        needSym(SymLParen)
+    }
+    var n: usize = 0
+    var seen: [32]bool
+    while !takeSym(SymRBrace) && !takeSym(SymRParen) {
+        let name = pos
+        if tokens[pos].kind != 1 {
+            problem("a value in the pattern of an error (write a name)")
+        }
+        pos += 1
+        var i = n
+        if byName {
+            i = 0
+            while i < f.count && (f.name[i] == 0 || tokens[f.name[i]].word != tokens[name].word) {
+                i += 1
+            }
+            if i == f.count {
+                errorAt(name, "KD2030 unknown field")
+            }
+        }
+        if i >= f.count {
+            errorAt(name, "KD2302 too many names in the pattern")
+        }
+        let fieldTy = f.ty[i]
+        if tokens[name].word != "_" {
+            if firstAlt {
+                if n >= names.len {
+                    problem("too many bindings in alternative error pattern")
+                }
+                let off = slot(align(types[fieldTy].size, 8))
+                reload(x)
+                addOff(8 + f.offset[i])
+                place = true
+                loadValue(fieldTy)
+                storeAt(off, fieldTy)
+                names[n] = name
+                tys[n] = fieldTy
+                slots[n] = off
+                seen[n] = true
+                bindHome(name, fieldTy, off, 0)
+            } else {
+                var k: usize = 0
+                while k < prevCount && tokens[names[k]].word != tokens[name].word {
+                    k += 1
+                }
+                if k == prevCount {
+                    errorAt(name, "KD2302 alternative error patterns must bind identical names and types")
+                }
+                if tys[k] != fieldTy {
+                    errorAt(name, "KD2302 alternative error patterns must bind identical names and types")
+                }
+                seen[k] = true
+                reload(x)
+                addOff(8 + f.offset[i])
+                place = true
+                loadValue(fieldTy)
+                storeAt(slots[k], fieldTy)
+            }
+        }
+        n += 1
+        if !takeSym(SymComma) && !isSym(SymRBrace) && !isSym(SymRParen) {
+            syntax()
+        }
+    }
+    if firstAlt {
+        return n
+    }
+    for k in 0..prevCount {
+        if tokens[names[k]].word != "_" && !seen[k] {
+            errorAt(pos - 1, "KD2302 alternative error patterns must bind identical names and types")
+        }
+    }
+    return prevCount
+}
+
 // Match a result. Slot x points at it and at is the match token. Each arm is
 // one comparison with the code and a jump.
 func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
@@ -809,6 +965,11 @@ func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
         var count: usize = 0
         var miss: usize = 0
         var zero: usize = 0
+        var altBindActive = false
+        var nAltBind: usize = 0
+        var altBindNames: [32]usize
+        var altBindTypes: [32]usize
+        var altBindSlots: [32]usize
         if takeSym(SymUnderscore) {
             wild = true
         } else if !hasMember(set, lookup(namespace, word())) && namesValue() {
@@ -821,54 +982,105 @@ func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
             while true {
                 let start = pos
                 let p = resultPattern(set)
-                for i in 0..cases {
-                    if covered[i] == p.code {
-                        errorAt(start, "KD3206 duplicate or unreachable error pattern")
+                if p.whole {
+                    var v = firstVariant(p.owner)
+                    while v.label != 0 {
+                        let vc = errorCode(p.owner, v.number)
+                        for i in 0..cases {
+                            if covered[i] == vc {
+                                errorAt(start, "KD3206 duplicate or unreachable error pattern")
+                            }
+                        }
+                        if cases == covered.len {
+                            problem("a match with more than 1024 patterns, or an arm with more than 256")
+                        }
+                        covered[cases] = vc
+                        cases += 1
+                        v = nextVariant(p.owner, v)
                     }
+                } else {
+                    for i in 0..cases {
+                        if covered[i] == p.code {
+                            errorAt(start, "KD3206 duplicate or unreachable error pattern")
+                        }
+                    }
+                    if cases == covered.len {
+                        problem("a match with more than 1024 patterns, or an arm with more than 256")
+                    }
+                    covered[cases] = p.code
+                    cases += 1
                 }
-                if cases == covered.len || count == hits.len {
+                if count == hits.len {
                     problem("a match with more than 1024 patterns, or an arm with more than 256")
                 }
-                covered[cases] = p.code
-                cases += 1
+                var altMiss: usize = 0
                 if p.code == OkCase {
                     reload(code)
                     test()
-                    miss = jump(5)
+                    altMiss = jump(5)
                 } else if p.code == ErrnoCase {
                     reload(code)
                     test()
-                    zero = jump(4)
+                    altMiss = joined(altMiss, jump(4))
                     if errorSets[set].count != 0 {
                         compareSlot(code, ErrorBase)
                         let low = jump(2)
                         compareSlot(code, ErrorLast)
-                        miss = jump(6)
+                        altMiss = joined(altMiss, jump(6))
                         here(low)
                     }
+                } else if p.code == ErrAllCase {
+                    reload(code)
+                    test()
+                    altMiss = jump(4)
+                } else if p.whole {
+                    let lo = errorCode(p.owner, 0)
+                    let hi = errorCode(p.owner, enumMaxVariant(p.owner))
+                    compareSlot(code, lo)
+                    altMiss = joined(altMiss, jump(2))
+                    compareSlot(code, hi)
+                    altMiss = joined(altMiss, jump(7))
                 } else {
                     compareSlot(code, p.code)
-                    if !isSym(SymPipe) {
-                        miss = jump(5)
-                    }
+                    altMiss = jump(5)
                 }
                 if isSym(SymLParen) || isSym(SymLBrace) {
-                    if count != 0 {
+                    if p.code == ErrAllCase {
+                        bindErrAllPattern(set, x, code)
+                    } else if p.whole {
+                        if count != 0 || tokenSym[tokens[pos].mate + 1] == SymPipe {
+                            problem("an arm with alternatives that names data")
+                        }
+                        if !isSym(SymLParen) {
+                            errorAt(pos, "KD2302 expected ( in this pattern")
+                        }
+                        needSym(SymLParen)
+                        let nameTok = pos
+                        if tokens[pos].kind != 1 {
+                            problem("a value in the pattern of an error (write a name)")
+                        }
+                        pos += 1
+                        takeSym(SymComma)
+                        needSym(SymRParen)
+                        bindErrorEnum(nameTok, p.owner, x, code)
+                    } else if count == 0 && tokenSym[tokens[pos].mate + 1] != SymPipe {
+                        nameParts(p, t, x, code)
+                    } else if p.owner == 0 {
                         problem("an arm with alternatives that names data")
+                    } else {
+                        altBindActive = true
+                        nAltBind = bindAltParts(p, x, count == 0, altBindNames[..], altBindTypes[..], altBindSlots[..], nAltBind)
                     }
-                    nameParts(p, t, x, code)
-                    if isSym(SymPipe) {
-                        problem("an arm with alternatives that names data")
-                    }
-                }
-                if (count != 0 || isSym(SymPipe)) && p.owner == 0 {
-                    errorAt(start, "an alternative that is not an error variant in a match arm")
+                } else if altBindActive {
+                    errorAt(start, "KD2302 alternative error patterns must bind identical names and types")
                 }
                 if !takeSym(SymPipe) {
+                    miss = joined(miss, altMiss)
                     break
                 }
-                hits[count] = jump(4)
+                hits[count] = jump(0)
                 count += 1
+                here(altMiss)
             }
             for i in 0..count {
                 here(hits[i])
@@ -938,6 +1150,9 @@ func holds(covered: []usize, code: usize) -> bool {
 func uncovered(set: usize, covered: []usize) -> str {
     if !holds(covered, OkCase) {
         return "Result.Ok"
+    }
+    if holds(covered, ErrAllCase) {
+        return ""
     }
     if hasErrno(set) && !holds(covered, ErrnoCase) {
         return ".Errno"

@@ -3,6 +3,16 @@ pkg main
 func globalExpr(d: usize) -> usize {
     let t = decls[d].ty
     if decls[d].kind == Constant && !tabled(d) {
+        if types[t].kind == Record && decls[d].initial != 0 {
+            drop()
+            if arm64 {
+                armSymbol(0, decls[d].address)
+            } else {
+                loadAddress(0, imagePlace(decls[d].address))
+            }
+            place = true
+            return t
+        }
         if compiled(t) && decls[d].initial != 0 {
             return constantValue(d)
         }
@@ -470,6 +480,17 @@ func primary(want: usize) -> usize {
             place = false
             return U64
         }
+        if op == "bytes" {
+            needSym(SymLParen)
+            if tokens[pos].kind != 3 && tokens[pos].kind != 4 {
+                problem("expected string literal for @bytes")
+            }
+            literal(str.as_bytes(word()))
+            pos += 1
+            needSym(SymRParen)
+            place = false
+            return compound(View, Byte, 0)
+        }
         if op == "at" {
             return overlay()
         }
@@ -645,13 +666,26 @@ func primary(want: usize) -> usize {
     if takeSym(SymAmp) {
         let at = pos - 1
         let writes = takeSym(SymMut)
-        let t = expr(0, 13)
+        var elemHint: usize = 0
+        if types[want].kind == Ref {
+            elemHint = types[want].elem
+        }
+        let t = expr(elemHint, 13)
         if writes {
             borrowing(at)
         }
         placeResult(t)
         if !place && !block(t) {
-            errorAt(pos - 1, "a reference to a value that is not in a variable")
+            if writes || t == Void {
+                errorAt(pos - 1, "a reference to a value that is not in a variable")
+            }
+            let sz = align(types[t].size, 8)
+            let tmp = slot(sz)
+            loadValue(t)
+            storeAt(tmp, t)
+            addr(tmp)
+            place = false
+            return refType(t, false)
         }
         place = false
         return refType(t, writes)
@@ -845,6 +879,10 @@ func primary(want: usize) -> usize {
         if pos != at + 1 {
             errorAt(at, join("KD2002 undefined name: ", name, join(".", tokens[pos - 1].word, "")))
         }
+        if name == "ErrorTrace" && isSym(SymDot) && tokenSym[pos + 1] == SymLBrace {
+            needSym(SymDot)
+            return construct(errorTraceType(at))
+        }
         if takeSym(SymDot) {
             return builtin(name, ident(), want)
         }
@@ -856,6 +894,12 @@ func primary(want: usize) -> usize {
         }
         if isSym(SymLParen) && name == "format" {
             return formatCall(at)
+        }
+        if isSym(SymLParen) && name == "copy" {
+            return copyCall()
+        }
+        if isSym(SymLParen) && name == "fill" {
+            return fillCall()
         }
         if isSym(SymLParen) && name == "panic" {
             return panicCall(at)
@@ -974,6 +1018,138 @@ func optionalTest(present: bool) -> usize {
     }
     place = false
     return Bool
+}
+
+func emitContext(initial: usize) -> usize {
+    let ctxAt = pos - 1
+    let fnDecl = funcs[currentFn].decl
+    let tTok = traceParam[fnDecl]
+    if tTok == 0 {
+        errorAt(ctxAt, "KD3207 .context() requires @trace(param) on the enclosing function")
+    }
+    let traceLocal = localIDTok(tTok)
+    if traceLocal == 0 {
+        errorAt(ctxAt, "KD3207 @trace parameter not found")
+    }
+    let traceRefTy = temporary[traceLocal].ty
+    if types[traceRefTy].kind != Ref || types[traceRefTy].length != 1 || types[traceRefTy].elem != errorTraceTy {
+        errorAt(ctxAt, "KD3207 @trace parameter must have type &mut ErrorTrace")
+    }
+    needSym(SymLParen)
+    let resSlot = spill()
+    reload(resSlot)
+    place = true
+    loadValue(U32)
+    test()
+    let ok = jump(4)
+    let msgAt = pos
+    let mt = value(String)
+    requireType(mt, String, msgAt)
+    let msgSlot = slot(16)
+    storeAt(msgSlot, String)
+    needSym(SymRParen)
+    localPlace(traceLocal)
+    place = true
+    loadValue(traceRefTy)
+    let traceSlot = spill()
+    let bufPtrSlot = slot(8)
+    let bufLenSlot = slot(8)
+    let usedSlot = slot(8)
+    let remSlot = slot(8)
+    let copyLenSlot = slot(8)
+    reload(traceSlot)
+    place = true
+    loadValue(U64)
+    save(bufPtrSlot)
+    reload(traceSlot)
+    addOff(8)
+    place = true
+    loadValue(U64)
+    save(bufLenSlot)
+    reload(traceSlot)
+    addOff(16)
+    place = true
+    loadValue(U32)
+    save(usedSlot)
+    drop()
+    compareOperands(loaded(inFrame(usedSlot), U64), loaded(inFrame(bufLenSlot), U64))
+    let hasSpace = jump(2)
+    loadWord(0, inFrame(traceSlot))
+    drop()
+    pend = constant(1)
+    store(inMemory(0, 20), Byte)
+    let doneFull = jump(0)
+    here(hasSpace)
+    drop()
+    compareNumber(inFrame(usedSlot), 0, 8)
+    let noNl = jump(4)
+    loadWord(0, inFrame(bufPtrSlot))
+    loadWord(1, inFrame(usedSlot))
+    addRegister(0, 1)
+    drop()
+    pend = constant(10)
+    store(inMemory(0, 0), Byte)
+    loadWord(0, inFrame(usedSlot))
+    arith(0, 0, constant(1), true)
+    storeWord(0, inFrame(usedSlot))
+    drop()
+    compareOperands(loaded(inFrame(usedSlot), U64), loaded(inFrame(bufLenSlot), U64))
+    let hasRoomAfterNl = jump(2)
+    loadWord(0, inFrame(traceSlot))
+    drop()
+    pend = loaded(inFrame(usedSlot), U32)
+    store(inMemory(0, 16), U32)
+    loadWord(0, inFrame(traceSlot))
+    drop()
+    pend = constant(1)
+    store(inMemory(0, 20), Byte)
+    let doneAfterNl = jump(0)
+    here(hasRoomAfterNl)
+    here(noNl)
+    loadWord(0, inFrame(bufLenSlot))
+    arith(5, 0, loaded(inFrame(usedSlot), U64), true)
+    storeWord(0, inFrame(remSlot))
+    drop()
+    compareOperands(loaded(inFrame(msgSlot - 8), U64), loaded(inFrame(remSlot), U64))
+    let fits = jump(6)
+    loadWord(0, inFrame(remSlot))
+    storeWord(0, inFrame(copyLenSlot))
+    loadWord(0, inFrame(traceSlot))
+    drop()
+    pend = constant(1)
+    store(inMemory(0, 20), Byte)
+    let haveCopyLen = jump(0)
+    here(fits)
+    loadWord(0, inFrame(msgSlot - 8))
+    storeWord(0, inFrame(copyLenSlot))
+    here(haveCopyLen)
+    let cp = slot(24)
+    loadWord(0, inFrame(bufPtrSlot))
+    loadWord(1, inFrame(usedSlot))
+    addRegister(0, 1)
+    storeWord(0, inFrame(cp))
+    loadWord(0, inFrame(msgSlot))
+    storeWord(0, inFrame(cp - 8))
+    loadWord(0, inFrame(copyLenSlot))
+    storeWord(0, inFrame(cp - 16))
+    callToken = ctxAt
+    rawCall(routine(systemNS, "memCopy"), cp)
+    callToken = 0
+    loadWord(0, inFrame(usedSlot))
+    loadWord(1, inFrame(copyLenSlot))
+    addRegister(0, 1)
+    storeWord(0, inFrame(usedSlot))
+    loadWord(0, inFrame(traceSlot))
+    drop()
+    pend = loaded(inFrame(usedSlot), U32)
+    store(inMemory(0, 16), U32)
+    here(doneAfterNl)
+    here(doneFull)
+    here(ok)
+    reload(resSlot)
+    place = false
+    held = 0
+    return initial
 }
 
 // Evaluate a single-expression or single-expression-block lambda body.
@@ -1328,7 +1504,7 @@ func memberAccess(initial: usize) -> usize {
             return emitCapGrantMethod(initial, name)
         }
         if types[initial].kind == Result && name == "context" {
-            errorAt(pos - 1, "ErrorTrace and .context()")
+            return emitContext(initial)
         }
         if (initial == U64 && name == "as_u64") || (initial == I64 && name == "as_i64") {
             needSym(SymLParen)

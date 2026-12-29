@@ -191,7 +191,74 @@ func primitive(s: str) -> usize {
     }
 }
 
+var errorTraceTy: usize
+
+var foldTop: usize
+
+func emitFoldedDefault(val: usize, ty: usize, at: usize) -> usize {
+    if foldTop == 0 {
+        foldTop = tokens.len
+    }
+    if ty == Bool {
+        if foldTop < count + 2 {
+            full(at, count, "tokens")
+        }
+        foldTop -= 2
+        let p = foldTop
+        tokens[p] = tokens[at]
+        tokens[p].kind = 0
+        if val != 0 {
+            tokens[p].word = "true"
+            tokenSym[p] = SymTrue
+        } else {
+            tokens[p].word = "false"
+            tokenSym[p] = SymFalse
+        }
+        tokens[p + 1] = tokens[at]
+        tokens[p + 1].kind = 0
+        tokens[p + 1].word = ","
+        tokenSym[p + 1] = SymComma
+        return p
+    }
+    if signed(ty) && (val as isize) < 0 {
+        if foldTop < count + 3 {
+            full(at, count, "tokens")
+        }
+        foldTop -= 3
+        let p = foldTop
+        tokens[p] = tokens[at]
+        tokens[p].kind = 0
+        tokens[p].word = "-"
+        tokenSym[p] = SymMinus
+        tokens[p + 1] = tokens[at]
+        tokens[p + 1].kind = 2
+        tokens[p + 1].word = numberText(0 - val)
+        tokenSym[p + 1] = 0
+        tokens[p + 2] = tokens[at]
+        tokens[p + 2].kind = 0
+        tokens[p + 2].word = ","
+        tokenSym[p + 2] = SymComma
+        return p
+    }
+    if foldTop < count + 2 {
+        full(at, count, "tokens")
+    }
+    foldTop -= 2
+    let p = foldTop
+    tokens[p] = tokens[at]
+    tokens[p].kind = 2
+    tokens[p].word = numberText(val)
+    tokenSym[p] = 0
+    tokens[p + 1] = tokens[at]
+    tokens[p + 1].kind = 0
+    tokens[p + 1].word = ","
+    tokenSym[p + 1] = SymComma
+    return p
+}
+
 func initTypes() {
+    errorTraceTy = 0
+    foldTop = 0
     for i in 1..14 {
         var n: usize = 8
         if i == Void {
@@ -743,8 +810,8 @@ func readTypeName() -> usize {
     if d == 0 && name == "Grant" && pos == start + 1 && isSym(SymLT) {
         return readGrantType(start)
     }
-    if d == 0 && name == "ErrorTrace" {
-        errorAt(start, "ErrorTrace and .context()")
+    if d == 0 && name == "ErrorTrace" && pos == start + 1 {
+        return errorTraceType(start)
     }
     if decls[d].kind == Alias {
         if decls[d].initial != 0 {
@@ -828,14 +895,39 @@ func layout(d: usize, t: usize) {
             refuseBorrowed(names[fields], "a field")
         }
         if takeSym(SymEq) {
-            values[fields] = pos
+            let start = pos
+            values[fields] = start
+            var isSimple = false
             let neg = takeSym(SymMinus)
-            if tokens[pos].kind != 2 && (neg || (tokens[pos].kind != 3 && tokens[pos].kind != 4 && !isSym(SymTrue) && !isSym(SymFalse))) {
-                problem("a computed field default")
+            if tokens[pos].kind == 2 || (!neg && (tokens[pos].kind == 3 || tokens[pos].kind == 4 || isSym(SymTrue) || isSym(SymFalse))) {
+                pos += 1
+                if pos >= end || tokens[pos].kind != 0 || isSym(SymComma) || isSym(SymSemi) {
+                    isSimple = true
+                }
             }
-            pos += 1
-            if pos < end && tokens[pos].kind == 0 && !isSym(SymComma) && !isSym(SymSemi) {
-                problem("a computed field default")
+            if !isSimple {
+                pos = start
+                let k = kinds[fields]
+                if !integer(k) && k != Bool {
+                    problem("a computed field default")
+                }
+                let savedSelf = constSelf
+                constSelf = 0
+                let val = constExpr(1, k)
+                constSelf = savedSelf
+                if pos < end && tokens[pos].kind == 0 && !isSym(SymComma) && !isSym(SymSemi) {
+                    problem("a computed field default")
+                }
+                if (k == Bool && constType != Bool) || (k != Bool && constType == Bool) {
+                    errorAt(start, join("KD2015 type mismatch: expected ", typeName(k), join(", found ", typeName(constType), "")))
+                }
+                if integer(k) && k != Bool && types[k].size < 8 {
+                    let limit = literalLimit(k, false)
+                    if !(val <= limit || (signed(k) && val >= 0 - (limit + 1))) {
+                        errorAt(start, join("KD2004 this first value overflows type ", typeName(k), ""))
+                    }
+                }
+                values[fields] = emitFoldedDefault(val, k, start)
             }
         }
         fields += 1
@@ -869,7 +961,53 @@ func layout(d: usize, t: usize) {
     pos = saved
 }
 
+func errorTraceType(at: usize) -> usize {
+    if errorTraceTy != 0 {
+        return errorTraceTy
+    }
+    if ndecl + 1 == decls.len {
+        full(at, ndecl, "declarations")
+    }
+    if nmember + 3 > members.len {
+        full(at, nmember, "struct fields")
+    }
+    ndecl += 1
+    let d = ndecl
+    decls[d].kind = Record
+    decls[d].name = at
+    decls[d].ns = namespace
+    let t = newType(Record)
+    decls[d].ty = t
+    types[t].decl = d
+    types[t].first = nmember
+    types[t].fields = 3
+    types[t].size = 24
+    types[t].alignment = 8
+    defaults[nmember] = 0
+    members[nmember] = Member.{ ty: sliceType(Byte, true), offset: 0 }
+    defaults[nmember + 1] = 0
+    members[nmember + 1] = Member.{ ty: U32, offset: 16 }
+    defaults[nmember + 2] = 0
+    members[nmember + 2] = Member.{ ty: Bool, offset: 20 }
+    nmember += 3
+    errorTraceTy = t
+    return t
+}
+
 func field(t: usize, s: str) -> usize {
+    if errorTraceTy != 0 && t == errorTraceTy {
+        if s == "bytes" {
+            return types[t].first
+        }
+        if s == "used" {
+            return types[t].first + 1
+        }
+        if s == "truncated" {
+            return types[t].first + 2
+        }
+        errorAt(pos - 1, join("KD2030 unknown field: ", s, ""))
+        return 0
+    }
     for i in types[t].first..types[t].first + types[t].fields {
         if spelling(members[i].name) == s {
             return i
