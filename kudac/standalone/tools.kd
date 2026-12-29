@@ -1836,20 +1836,44 @@ func newCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
-// --- kuda explain <file.kd> ---
-func tl_decl_uses_str(d: usize) -> str {
+// --- kuda explain [--caps] [--json] <file.kd> ---
+var tl_cg_names: [64]str
+
+var tl_cg_name_count: usize
+
+var tl_cg_direct: [32768]u64
+
+var tl_cg_trans: [32768]u64
+
+var tl_cg_buf: [4096]u8
+
+func tl_decl_uses_start(d: usize) -> usize {
     let end = decls[d].body
     if end == 0 {
-        return ""
+        return 0
     }
     var i = decls[d].start
-    while i < end && tokens[i].word != "uses" {
+    var depth: usize = 0
+    while i < end {
+        let w = tokens[i].word
+        if w == "(" || w == "[" || w == "{" {
+            depth += 1
+        } else if (w == ")" || w == "]" || w == "}") && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && w == "uses" && i + 1 < end && tokens[i + 1].word == "/" {
+            return i + 1
+        }
         i += 1
     }
-    if i >= end {
-        return ""
+    return 0
+}
+
+func tl_decl_uses_into(d: usize, mut dst: []mut u8) -> usize {
+    let end = decls[d].body
+    var i = tl_decl_uses_start(d)
+    if i == 0 {
+        return 0
     }
-    i += 1
     var n: usize = 0
     while i < end {
         let w = tokens[i].word
@@ -1857,21 +1881,556 @@ func tl_decl_uses_str(d: usize) -> str {
             break
         }
         if w == "," {
-            n = tl_put(tl_buf, n, ", ")
+            n = tl_put(dst, n, ", ")
         } else {
-            n = tl_put(tl_buf, n, w)
+            n = tl_put(dst, n, w)
         }
         i += 1
     }
+    return n
+}
+
+func tl_decl_uses_str(d: usize) -> str {
+    let n = tl_decl_uses_into(d, tl_buf)
     return tl_buf[0..n].as_str()
 }
 
-func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if os.argc() != 3 {
-        return usageOf(cmd)
+func tl_cg_intern(capName: str) -> usize {
+    for i in 0..tl_cg_name_count {
+        if tl_cg_names[i] == capName {
+            return i
+        }
     }
-    let path = os.argv(2)
-    if path == "" || path.starts_with("-") {
+    if tl_cg_name_count >= 64 {
+        return 64
+    }
+    let idx = tl_cg_name_count
+    tl_cg_names[idx] = capName
+    tl_cg_name_count += 1
+    return idx
+}
+
+func tl_intern_str_slice(s: str) -> str {
+    let start = written
+    appendText(s)
+    return spellings[start..written].as_str()
+}
+
+func tl_decl_uses_bits(d: usize) -> u64 {
+    let end = decls[d].body
+    var i = tl_decl_uses_start(d)
+    if i == 0 {
+        return 0u64
+    }
+    var bits: u64 = 0u64
+    while i < end {
+        if tokens[i].word == "{" || tokens[i].word == ";" {
+            break
+        }
+        var n: usize = 0
+        while i < end && tokens[i].word != "," && tokens[i].word != "{" && tokens[i].word != ";" {
+            n = tl_put(tl_cg_buf, n, tokens[i].word)
+            i += 1
+        }
+        if n > 0 {
+            let capName = tl_cg_buf[0..n].as_str()
+            var idx: usize = 64
+            for k in 0..tl_cg_name_count {
+                if tl_cg_names[k] == capName {
+                    idx = k
+                    break
+                }
+            }
+            if idx == 64 && tl_cg_name_count < 64 {
+                idx = tl_cg_intern(tl_intern_str_slice(capName))
+            }
+            if idx < 64 {
+                bits |= 1u64 << (idx as u64)
+            }
+        }
+        if i < end && tokens[i].word == "," {
+            i += 1
+        }
+    }
+    return bits
+}
+
+func tl_build_cap_graph() {
+    tl_cg_name_count = 0
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        let b = tl_decl_uses_bits(d)
+        tl_cg_direct[f] = b
+        tl_cg_trans[f] = b
+    }
+    var changed = true
+    var passes: usize = 0
+    while changed && passes < 128 {
+        changed = false
+        passes += 1
+        var f = nfunc
+        while f >= 1 {
+            var next = tl_cg_trans[f]
+            for j in stackStart[f]..stackEnd[f] {
+                let target = linkTo[j]
+                if target >= 1 && target <= nfunc {
+                    next |= tl_cg_trans[target]
+                }
+            }
+            if next != tl_cg_trans[f] {
+                tl_cg_trans[f] = next
+                changed = true
+            }
+            f -= 1
+        }
+    }
+}
+
+func tl_func_name_str(f: usize) -> str {
+    factSize = 0
+    putName(f)
+    return factText[0..factSize].as_str()
+}
+
+func tl_print_bits_text(bits: u64) uses /io/stdout:wo {
+    var first = true
+    for i in 0..tl_cg_name_count {
+        if (bits & (1u64 << (i as u64))) == 0u64 {
+            continue
+        }
+        if !first {
+            print(", ")
+        }
+        first = false
+        print("{}", tl_cg_names[i])
+    }
+    if first {
+        print("(none)")
+    }
+}
+
+func tl_print_bits_json(bits: u64) uses /io/stdout:wo {
+    print("[")
+    var first = true
+    for i in 0..tl_cg_name_count {
+        if (bits & (1u64 << (i as u64))) == 0u64 {
+            continue
+        }
+        if !first {
+            print(",")
+        }
+        first = false
+        tl_print_json_str(tl_cg_names[i])
+    }
+    print("]")
+}
+
+func tl_print_syscalls_json(set: usize) uses /io/stdout:wo {
+    print("[")
+    var first = true
+    if darwin {
+        for i in 0..importCount {
+            if i >= 61 || (set & (1 << i)) == 0 {
+                continue
+            }
+            if !first {
+                print(",")
+            }
+            first = false
+            tl_print_json_str(importName[i])
+        }
+    } else {
+        for i in 0..CallLimit {
+            if (set & callBits[i]) == 0 {
+                continue
+            }
+            if !first {
+                print(",")
+            }
+            first = false
+            tl_print_json_str(callName(i))
+        }
+    }
+    print("]")
+}
+
+func tl_print_cap_schemas_text() uses /io/stdout:wo {
+    println("cap schemas:")
+    var found: usize = 0
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        var depth: usize = 0
+        var i = first[u]
+        while i <= last[u] {
+            let w = tokens[i].word
+            if tokens[i].kind < 3 && w == "{" {
+                depth += 1
+            } else if tokens[i].kind < 3 && w == "}" {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokens[i].kind == 1 && w == "cap" && i + 4 <= last[u] {
+                let sname = tokens[i + 1].word
+                if tokens[i + 2].word == "at" && tokens[i + 3].kind == 3 && tokens[i + 4].word == "{" {
+                    let mount = tokens[i + 3].word
+                    let close = tokens[i + 4].mate
+                    if close > i + 4 && close <= last[u] {
+                        println("  cap {} at \"{}\":", sname, mount)
+                        var p = i + 5
+                        while p < close {
+                            let ek = tokens[p].word
+                            if (ek == "file" || ek == "dir") && p + 4 < close && tokens[p + 1].kind == 3 && tokens[p + 2].word == ":" {
+                                let epath = tokens[p + 1].word
+                                let emode = tokens[p + 3].word
+                                p += 4
+                                var tn: usize = 0
+                                while p < close && tokens[p].word != "," && tokens[p].word != ";" {
+                                    if tn > 0 && tokens[p].word != "[" && tokens[p].word != "]" && tl_cg_buf[tn - 1] != 93u8 && tl_cg_buf[tn - 1] != 32u8 {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    tn = tl_put(tl_cg_buf, tn, tokens[p].word)
+                                    if tokens[p].word == "mut" {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    p += 1
+                                }
+                                println("    {} \"{}\": {} {}", ek, epath, emode, tl_cg_buf[0..tn].as_str())
+                                if p < close && (tokens[p].word == "," || tokens[p].word == ";") {
+                                    p += 1
+                                }
+                            } else {
+                                p += 1
+                            }
+                        }
+                        found += 1
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if found == 0 {
+        println("  (none declared)")
+    }
+}
+
+func tl_print_cap_schemas_json() uses /io/stdout:wo {
+    print("[")
+    var firstSchema = true
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        var depth: usize = 0
+        var i = first[u]
+        while i <= last[u] {
+            let w = tokens[i].word
+            if tokens[i].kind < 3 && w == "{" {
+                depth += 1
+            } else if tokens[i].kind < 3 && w == "}" {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokens[i].kind == 1 && w == "cap" && i + 4 <= last[u] {
+                let sname = tokens[i + 1].word
+                if tokens[i + 2].word == "at" && tokens[i + 3].kind == 3 && tokens[i + 4].word == "{" {
+                    let mount = tokens[i + 3].word
+                    let close = tokens[i + 4].mate
+                    if close > i + 4 && close <= last[u] {
+                        if !firstSchema {
+                            print(",")
+                        }
+                        firstSchema = false
+                        print("{\"name\":")
+                        tl_print_json_str(sname)
+                        print(",\"mount\":")
+                        tl_print_json_str(mount)
+                        print(",\"entries\":[")
+                        var firstEntry = true
+                        var p = i + 5
+                        while p < close {
+                            let ek = tokens[p].word
+                            if (ek == "file" || ek == "dir") && p + 4 < close && tokens[p + 1].kind == 3 && tokens[p + 2].word == ":" {
+                                let epath = tokens[p + 1].word
+                                let emode = tokens[p + 3].word
+                                p += 4
+                                var tn: usize = 0
+                                while p < close && tokens[p].word != "," && tokens[p].word != ";" {
+                                    if tn > 0 && tokens[p].word != "[" && tokens[p].word != "]" && tl_cg_buf[tn - 1] != 93u8 && tl_cg_buf[tn - 1] != 32u8 {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    tn = tl_put(tl_cg_buf, tn, tokens[p].word)
+                                    if tokens[p].word == "mut" {
+                                        tn = tl_put(tl_cg_buf, tn, " ")
+                                    }
+                                    p += 1
+                                }
+                                if !firstEntry {
+                                    print(",")
+                                }
+                                firstEntry = false
+                                print("{\"kind\":")
+                                tl_print_json_str(ek)
+                                print(",\"path\":")
+                                tl_print_json_str(epath)
+                                print(",\"mode\":")
+                                tl_print_json_str(emode)
+                                print(",\"type\":")
+                                tl_print_json_str(tl_cg_buf[0..tn].as_str())
+                                print("}")
+                                if p < close && (tokens[p].word == "," || tokens[p].word == ";") {
+                                    p += 1
+                                }
+                            } else {
+                                p += 1
+                            }
+                        }
+                        print("]}")
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    print("]")
+}
+
+func tl_print_explain_caps_text(path: str) uses /io/stdout:wo {
+    tl_build_cap_graph()
+    println("package: {} ({})", tokens[packages[root]].word, path)
+    println("")
+    println("capabilities:")
+    var capCount: usize = 0
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let u = tl_decl_uses_str(d)
+        if u != "" {
+            println("  func {}: uses {}", tokens[decls[d].name].word, u)
+            capCount += 1
+        }
+    }
+    if capCount == 0 {
+        println("  (none declared)")
+    }
+    println("")
+    tl_print_cap_schemas_text()
+    println("")
+    println("call graph:")
+    var fnCount: usize = 0
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let name = tl_func_name_str(f)
+        print("  {}: direct=", name)
+        tl_print_bits_text(tl_cg_direct[f])
+        print(" transitive=")
+        tl_print_bits_text(tl_cg_trans[f])
+        print(" calls=[")
+        var firstCallee = true
+        for j in stackStart[f]..stackEnd[f] {
+            let target = linkTo[j]
+            if target < 1 || target > nfunc {
+                continue
+            }
+            var dup = false
+            for k in stackStart[f]..j {
+                if linkTo[k] == target {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            let td = funcs[target].decl
+            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
+                continue
+            }
+            if !firstCallee {
+                print(", ")
+            }
+            firstCallee = false
+            print("{}", tl_func_name_str(target))
+        }
+        print("] syscalls=[")
+        factSize = 0
+        putCalls(normalCalls(f), 64, false)
+        print("{}", factText[0..factSize].as_str())
+        println("]")
+        fnCount += 1
+    }
+    if fnCount == 0 {
+        println("  (no compiled functions)")
+    }
+}
+
+func tl_print_explain_json(path: str, showCaps: bool) uses /io/stdout:wo {
+    tl_build_cap_graph()
+    print("{\"package\":")
+    tl_print_json_str(tokens[packages[root]].word)
+    print(",\"path\":")
+    tl_print_json_str(path)
+    print(",\"capabilities\":[")
+    var firstCap = true
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let bits = tl_decl_uses_bits(d)
+        if bits == 0u64 {
+            continue
+        }
+        if !firstCap {
+            print(",")
+        }
+        firstCap = false
+        print("{\"function\":")
+        tl_print_json_str(tokens[decls[d].name].word)
+        print(",\"uses\":")
+        tl_print_bits_json(bits)
+        print("}")
+    }
+    print("],\"cap_schemas\":")
+    tl_print_cap_schemas_json()
+    print(",\"call_graph\":[")
+    var firstFn = true
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        if !firstFn {
+            print(",")
+        }
+        firstFn = false
+        print("{\"function\":")
+        tl_print_json_str(tl_func_name_str(f))
+        print(",\"declared_uses\":")
+        tl_print_bits_json(tl_cg_direct[f])
+        print(",\"transitive_uses\":")
+        tl_print_bits_json(tl_cg_trans[f])
+        print(",\"callees\":[")
+        var firstCallee = true
+        for j in stackStart[f]..stackEnd[f] {
+            let target = linkTo[j]
+            if target < 1 || target > nfunc {
+                continue
+            }
+            var dup = false
+            for k in stackStart[f]..j {
+                if linkTo[k] == target {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            let td = funcs[target].decl
+            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
+                continue
+            }
+            if !firstCallee {
+                print(",")
+            }
+            firstCallee = false
+            tl_print_json_str(tl_func_name_str(target))
+        }
+        print("],\"syscalls\":")
+        tl_print_syscalls_json(normalCalls(f))
+        print("}")
+    }
+    print("]")
+    if !showCaps {
+        print(",\"layouts\":[")
+        var firstLayout = true
+        for d in 1..ndecl + 1 {
+            if decls[d].ns != root || decls[d].kind != Record || decls[d].start != 0 {
+                continue
+            }
+            let t = decls[d].ty
+            if types[t].alignment == 0 {
+                layout(d, t)
+            }
+            if !firstLayout {
+                print(",")
+            }
+            firstLayout = false
+            print("{\"name\":")
+            tl_print_json_str(tokens[decls[d].name].word)
+            print(",\"size\":{},\"align\":{},\"fields\":[", types[t].size, types[t].alignment)
+            var firstField = true
+            for m in types[t].first..types[t].first + types[t].fields {
+                let ft = members[m].ty
+                if !firstField {
+                    print(",")
+                }
+                firstField = false
+                print("{\"offset\":{},\"name\":", members[m].offset)
+                tl_print_json_str(tokens[members[m].name].word)
+                print(",\"type\":")
+                tl_print_json_str(typeName(ft))
+                print(",\"size\":{}}", types[ft].size)
+            }
+            print("]}")
+        }
+        print("],\"functions\":[")
+        let n = rankFunctions("")
+        for i in 0..n {
+            if i > 0 {
+                print(",")
+            }
+            let f = ranked[i]
+            print("{\"name\":")
+            tl_print_json_str(tl_func_name_str(f))
+            print(",\"code\":{},\"frame\":{},\"stack\":", facts[f].code, ownBytes(f))
+            if facts[f].stack != Unbounded {
+                print("{}", facts[f].stack)
+            } else {
+                print("\"unbounded\"")
+            }
+            print(",\"callees\":{},\"checks\":{},\"loops\":{},\"arena\":", facts[f].callees, checkCount(f), facts[f].loops)
+            if (facts[f].reach & ArenaBit) != 0 {
+                print("true")
+            } else {
+                print("false")
+            }
+            print(",\"syscalls\":")
+            tl_print_syscalls_json(normalCalls(f))
+            print("}")
+        }
+        print("]")
+    }
+    println("}")
+}
+
+func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var showCaps = false
+    var showJson = false
+    var path = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--caps" {
+            showCaps = true
+        } else if a == "--json" {
+            showJson = true
+        } else if a == "" || a.starts_with("-") || path != "" {
+            return usageOf(cmd)
+        } else {
+            path = a
+        }
+    }
+    if path == "" {
         return usageOf(cmd)
     }
     if !fs.exists(path) {
@@ -1888,6 +2447,14 @@ func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo
     compile()
     if programLast == 0 {
         compileRest(0)
+    }
+    if showJson {
+        tl_print_explain_json(path, showCaps)
+        return 0
+    }
+    if showCaps {
+        tl_print_explain_caps_text(path)
+        return 0
     }
     println("package: {} ({})", tokens[packages[root]].word, path)
     println("")
@@ -1930,16 +2497,575 @@ func explainCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo
     println("")
     println("functions:")
     let n = rankFunctions("")
+    for i in 0..n {
+        let f = ranked[i]
+        factSize = 0
+        putName(f)
+        print("  {}: code={} B, frame={} B, stack=", factText[0..factSize].as_str(), facts[f].code, ownBytes(f))
+        if facts[f].stack != Unbounded {
+            print("{} B", facts[f].stack)
+        } else {
+            print("unbounded")
+        }
+        print(", callees={}, checks={}, loops={}", facts[f].callees, checkCount(f), facts[f].loops)
+        if (facts[f].reach & ArenaBit) != 0 {
+            print(", arena")
+        }
+        factSize = 0
+        putCalls(normalCalls(f), 64, false)
+        let sc = factText[0..factSize].as_str()
+        if sc != "" {
+            print(", syscalls={}", sc)
+        }
+        println("")
+    }
     if n == 0 {
         println("  (no compiled functions)")
-    } else {
-        factSize = 0
-        factsTable(n)
-        if programLast != 0 {
-            factsSummary()
-        }
-        print("{}", factText[0..factSize].as_str())
     }
+    return 0
+}
+
+// --- kuda acid [--json] <file.kd>:<line> ---
+func tl_acid_strip_dot_slash(s: str) -> str {
+    if s.len >= 2 && s[0] == 46u8 && s[1] == ByteSlash {
+        return str.slice(s, 2, s.len)
+    }
+    return s
+}
+
+func tl_acid_basename(s: str) -> str {
+    var i = s.len
+    while i > 0 {
+        i -= 1
+        if s[i] == ByteSlash {
+            return str.slice(s, i + 1, s.len)
+        }
+    }
+    return s
+}
+
+func tl_acid_parse_spec(spec: str, outPath: &mut str, outLine: &mut usize) -> bool {
+    var colon: usize = spec.len
+    var i = spec.len
+    while i > 0 {
+        i -= 1
+        if spec[i] == ByteColon {
+            colon = i
+            break
+        }
+    }
+    if colon == 0 || colon >= spec.len - 1 {
+        return false
+    }
+    let filePart = str.slice(spec, 0, colon)
+    let linePart = str.slice(spec, colon + 1, spec.len)
+    var lineNum: usize = 0
+    for k in 0..linePart.len {
+        let ch = linePart[k]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        let d = (ch - 48u8) as usize
+        if lineNum > (10000000 - d) / 10 {
+            return false
+        }
+        lineNum = lineNum * 10 + d
+    }
+    if lineNum == 0 {
+        return false
+    }
+    * outPath = filePart
+    * outLine = lineNum
+    return true
+}
+
+func tl_acid_pkg_of_bytes(data: []u8) -> str {
+    var i: usize = 0
+    while i < data.len {
+        while i < data.len && (data[i] == 32u8 || data[i] == 9u8 || data[i] == 13u8 || data[i] == 10u8) {
+            i += 1
+        }
+        if i + 1 < data.len && data[i] == ByteSlash && data[i + 1] == ByteSlash {
+            while i < data.len && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if i + 1 < data.len && data[i] == 35u8 && data[i + 1] == 33u8 {
+            while i < data.len && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if i + 4 <= data.len && data[i] == 112u8 && data[i + 1] == 107u8 && data[i + 2] == 103u8 && (data[i + 3] == 32u8 || data[i + 3] == 9u8) {
+            var p = i + 3
+            while p < data.len && (data[p] == 32u8 || data[p] == 9u8) {
+                p += 1
+            }
+            let st = p
+            while p < data.len && data[p] > 32u8 && data[p] != 59u8 {
+                p += 1
+            }
+            return data[st..p].as_str()
+        }
+        return ""
+    }
+    return ""
+}
+
+func tl_acid_has_main_chunk(data: []u8, atStart: bool) -> bool {
+    var i: usize = 0
+    while i + 10 <= data.len {
+        if (atStart && i == 0) || (i > 0 && data[i - 1] == 10u8) {
+            if data[i] == 102u8 && data[i + 1] == 117u8 && data[i + 2] == 110u8 && data[i + 3] == 99u8 && data[i + 4] == 32u8 && data[i + 5] == 109u8 && data[i + 6] == 97u8 && data[i + 7] == 105u8 && data[i + 8] == 110u8 && (data[i + 9] == 40u8 || data[i + 9] == 32u8) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func tl_acid_load_target(filePath: str) -> str uses /fs:rw {
+    var dir = parent(filePath)
+    if dir == "" {
+        dir = "."
+    }
+    if dir == filePath {
+        return filePath
+    }
+    var listBuf: [65536]u8
+    let listed = fs.list(dir, listBuf)
+    if listed.err != 0 {
+        return filePath
+    }
+    var kdCount: usize = 0
+    var mainCount: usize = 0
+    var firstPkg: [128]u8
+    var firstPkgLen: usize = 0
+    var samePkg = true
+    var p: usize = 0
+    while p < listed.val {
+        if listed.val - p < 20 {
+            break
+        }
+        let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+        if width < 20 || width > listed.val - p {
+            break
+        }
+        let st = p + 19
+        var en = st
+        while en < p + width && listBuf[en] != 0 {
+            en += 1
+        }
+        let name = listBuf[st..en].as_str()
+        if listBuf[p + 18] == 8 && listBuf[st] != ByteDot && suffix(name, ".kd") && !suffix(name, "_test.kd") {
+            kdCount += 1
+            let fullPath = join(dir, "/", name)
+            let fd = fs.open_ro(fullPath)
+            if fd.err == 0 {
+                var fileBuf: [16384]u8
+                var off: usize = 0
+                var carry: usize = 0
+                var sawPkg = false
+                var foundMain = false
+                while true {
+                    let r = fs.pread(fd.val, off, fileBuf[carry..fileBuf.len])
+                    if r.err != 0 {
+                        samePkg = false
+                        break
+                    }
+                    if r.val == 0 {
+                        break
+                    }
+                    let total = carry + r.val
+                    if !sawPkg {
+                        sawPkg = true
+                        let pkgName = tl_acid_pkg_of_bytes(fileBuf[0..total])
+                        if pkgName == "" {
+                            samePkg = false
+                        } else if firstPkgLen == 0 {
+                            var copyLen = pkgName.len
+                            if copyLen > firstPkg.len {
+                                copyLen = firstPkg.len
+                            }
+                            for k in 0..copyLen {
+                                firstPkg[k] = pkgName[k]
+                            }
+                            firstPkgLen = copyLen
+                        } else if firstPkg[0..firstPkgLen].as_str() != pkgName {
+                            samePkg = false
+                        }
+                    }
+                    if !foundMain && tl_acid_has_main_chunk(fileBuf[0..total], off == 0) {
+                        foundMain = true
+                    }
+                    if foundMain && sawPkg {
+                        break
+                    }
+                    off += r.val
+                    if total >= 11 {
+                        carry = 11
+                        for k in 0..11 {
+                            fileBuf[k] = fileBuf[total - 11 + k]
+                        }
+                    } else {
+                        carry = total
+                    }
+                }
+                if foundMain {
+                    mainCount += 1
+                }
+                fs.close(fd.val)
+            } else {
+                samePkg = false
+            }
+        }
+        p += width
+    }
+    if kdCount > 1 && samePkg && mainCount <= 1 {
+        return dir
+    }
+    return filePath
+}
+
+func tl_acid_find_unit(filePath: str) -> usize {
+    let want = tl_acid_strip_dot_slash(filePath)
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        if tl_acid_strip_dot_slash(unitName[u]) == want {
+            return u
+        }
+    }
+    let base = tl_acid_basename(want)
+    var matchUnit: usize = 0
+    var matchCount: usize = 0
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != root {
+            continue
+        }
+        if tl_acid_basename(unitName[u]) == base {
+            matchUnit = u
+            matchCount += 1
+        }
+    }
+    if matchCount == 1 {
+        return matchUnit
+    }
+    return 0
+}
+
+func tl_acid_find_decl(targetUnit: usize, lineNum: usize, outStart: &mut usize, outEnd: &mut usize) -> usize {
+    var bestDecl: usize = 0
+    var bestSpan: usize = 100000000
+    for d in 1..ndecl + 1 {
+        if decls[d].ns != root || decls[d].kind != Function {
+            continue
+        }
+        let u = tokens[decls[d].name].unit
+        if targetUnit != 0 && u != targetUnit {
+            continue
+        }
+        var stTok = decls[d].start
+        if stTok == 0 {
+            stTok = decls[d].name
+        }
+        let stLine = tokens[stTok].line
+        var enLine = stLine
+        if decls[d].body != 0 && tokens[decls[d].body].mate > decls[d].body {
+            enLine = tokens[tokens[decls[d].body].mate].line
+        }
+        if stLine <= lineNum && lineNum <= enLine {
+            let span = enLine - stLine
+            if span < bestSpan {
+                bestSpan = span
+                bestDecl = d
+                * outStart = stLine
+                * outEnd = enLine
+            }
+        }
+    }
+    return bestDecl
+}
+
+func tl_acid_find_func(d: usize) -> usize {
+    if d == 0 {
+        return 0
+    }
+    for f in 1..nfunc + 1 {
+        if funcs[f].decl == d {
+            return f
+        }
+    }
+    return 0
+}
+
+func tl_acid_print_rfork_scopes(d: usize, asJson: bool) uses /io/stdout:wo {
+    if asJson {
+        print("[")
+    } else {
+        println("rfork scopes:")
+    }
+    var found: usize = 0
+    if d != 0 && decls[d].body != 0 && tokens[decls[d].body].mate > decls[d].body {
+        let close = tokens[decls[d].body].mate
+        var i = decls[d].body
+        while i < close {
+            if tokens[i].kind == 1 && tokens[i].word == "rfork" && i + 1 < close && tokens[i + 1].word == "(" {
+                let mClose = tokens[i + 1].mate
+                if mClose > i + 1 && mClose <= close {
+                    var n: usize = 0
+                    var p = i + 2
+                    while p < mClose {
+                        let w = tokens[p].word
+                        if w == "|" || w == "&" || w == "^" {
+                            n = tl_put(tl_cg_buf, n, " ")
+                            n = tl_put(tl_cg_buf, n, w)
+                            n = tl_put(tl_cg_buf, n, " ")
+                        } else {
+                            n = tl_put(tl_cg_buf, n, w)
+                        }
+                        p += 1
+                    }
+                    let maskStr = tl_cg_buf[0..n].as_str()
+                    let ln = tokens[i].line
+                    if asJson {
+                        if found > 0 {
+                            print(",")
+                        }
+                        print("{\"line\":{},\"mask\":", ln)
+                        tl_print_json_str(maskStr)
+                        print("}")
+                    } else {
+                        println("  line {}: rfork({})", ln, maskStr)
+                    }
+                    found += 1
+                    i = mClose + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    if asJson {
+        print("]")
+    } else if found == 0 {
+        println("  (none)")
+    }
+}
+
+func tl_acid_print_callers(fnIdx: usize, asJson: bool) uses /io/stdout:wo {
+    if asJson {
+        print("[")
+    } else {
+        print("callers: ")
+    }
+    var firstCaller = true
+    if fnIdx != 0 {
+        for c in 1..nfunc + 1 {
+            let cd = funcs[c].decl
+            if decls[cd].ns != root || decls[cd].kind != Function {
+                continue
+            }
+            var calls = false
+            for j in stackStart[c]..stackEnd[c] {
+                if linkTo[j] == fnIdx {
+                    calls = true
+                    break
+                }
+            }
+            if !calls {
+                continue
+            }
+            if !firstCaller {
+                if asJson {
+                    print(",")
+                } else {
+                    print(", ")
+                }
+            }
+            firstCaller = false
+            if asJson {
+                tl_print_json_str(tl_func_name_str(c))
+            } else {
+                print("{}", tl_func_name_str(c))
+            }
+        }
+    }
+    if asJson {
+        print("]")
+    } else if firstCaller {
+        println("(none)")
+    } else {
+        println("")
+    }
+}
+
+func tl_acid_print_callees(fnIdx: usize, asJson: bool) uses /io/stdout:wo {
+    if asJson {
+        print("[")
+    } else {
+        print("callees: ")
+    }
+    var firstCallee = true
+    if fnIdx != 0 {
+        for j in stackStart[fnIdx]..stackEnd[fnIdx] {
+            let target = linkTo[j]
+            if target < 1 || target > nfunc {
+                continue
+            }
+            var dup = false
+            for k in stackStart[fnIdx]..j {
+                if linkTo[k] == target {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            let td = funcs[target].decl
+            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
+                continue
+            }
+            if !firstCallee {
+                if asJson {
+                    print(",")
+                } else {
+                    print(", ")
+                }
+            }
+            firstCallee = false
+            if asJson {
+                tl_print_json_str(tl_func_name_str(target))
+            } else {
+                print("{}", tl_func_name_str(target))
+            }
+        }
+    }
+    if asJson {
+        print("]")
+    } else if firstCallee {
+        println("(none)")
+    } else {
+        println("")
+    }
+}
+
+func acidCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var showJson = false
+    var spec = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--json" {
+            showJson = true
+        } else if a == "" || a.starts_with("-") || spec != "" {
+            return usageOf(cmd)
+        } else {
+            spec = a
+        }
+    }
+    if spec == "" {
+        return usageOf(cmd)
+    }
+    var filePath = ""
+    var lineNum: usize = 0
+    if !tl_acid_parse_spec(spec, &mut filePath, &mut lineNum) {
+        eprintln("kuda acid: expected <file.kd>:<line>, got \"{}\"", spec)
+        return 2
+    }
+    if !fs.exists(filePath) {
+        eprintln("kuda acid: {} does not exist", filePath)
+        return 2
+    }
+    let loadTarget = tl_acid_load_target(filePath)
+    facting = true
+    factsOnly = true
+    dryBuild = true
+    if !loadProgram(loadTarget) {
+        return 2
+    }
+    compile()
+    if programLast == 0 {
+        compileRest(0)
+    }
+    tl_build_cap_graph()
+    let targetUnit = tl_acid_find_unit(filePath)
+    var startLine: usize = 0
+    var endLine: usize = 0
+    let declIdx = tl_acid_find_decl(targetUnit, lineNum, &mut startLine, &mut endLine)
+    let fnIdx = tl_acid_find_func(declIdx)
+    var fnName = ""
+    var declUsesBits: u64 = 0u64
+    var transUsesBits: u64 = 0u64
+    if declIdx != 0 {
+        if fnIdx != 0 {
+            fnName = tl_func_name_str(fnIdx)
+            declUsesBits = tl_cg_direct[fnIdx]
+            transUsesBits = tl_cg_trans[fnIdx]
+        } else {
+            fnName = tokens[decls[declIdx].name].word
+            declUsesBits = tl_decl_uses_bits(declIdx)
+            transUsesBits = declUsesBits
+        }
+    }
+    if showJson {
+        print("{\"file\":")
+        tl_print_json_str(filePath)
+        print(",\"line\":{},\"package\":", lineNum)
+        tl_print_json_str(tokens[packages[root]].word)
+        print(",\"function\":")
+        tl_print_json_str(fnName)
+        print(",\"start_line\":{},\"end_line\":{},\"declared_uses\":", startLine, endLine)
+        tl_print_bits_json(declUsesBits)
+        print(",\"transitive_uses\":")
+        tl_print_bits_json(transUsesBits)
+        print(",\"callers\":")
+        tl_acid_print_callers(fnIdx, true)
+        print(",\"callees\":")
+        tl_acid_print_callees(fnIdx, true)
+        print(",\"syscalls\":")
+        if fnIdx != 0 {
+            tl_print_syscalls_json(normalCalls(fnIdx))
+        } else {
+            print("[]")
+        }
+        print(",\"rfork_scopes\":")
+        tl_acid_print_rfork_scopes(declIdx, true)
+        print(",\"cap_schemas\":")
+        tl_print_cap_schemas_json()
+        println("}")
+        return 0
+    }
+    println("location: {}:{} (package {})", filePath, lineNum, tokens[packages[root]].word)
+    if declIdx == 0 {
+        println("function: (none enclosing line)")
+    } else {
+        println("function: {} (lines {}-{})", fnName, startLine, endLine)
+    }
+    print("declared uses: ")
+    tl_print_bits_text(declUsesBits)
+    println("")
+    print("transitive uses: ")
+    tl_print_bits_text(transUsesBits)
+    println("")
+    tl_acid_print_callers(fnIdx, false)
+    tl_acid_print_callees(fnIdx, false)
+    if fnIdx != 0 {
+        print("syscalls: ")
+        factSize = 0
+        putCalls(normalCalls(fnIdx), 64, false)
+        let sc = factText[0..factSize].as_str()
+        if sc == "" {
+            println("(none)")
+        } else {
+            println("{}", sc)
+        }
+    }
+    tl_acid_print_rfork_scopes(declIdx, false)
+    tl_print_cap_schemas_text()
     return 0
 }
 
@@ -2873,5 +3999,1310 @@ func webBuildCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /
         fs.close(fd.val)
     }
     println("built {} ({} bytes), {}/boot.js, {}/index.html", wasmPath, wasmSize, outDir, outDir)
+    return 0
+}
+
+// --- kuda verify-receipt [--json] <binary> ---
+func sealExtractObject(text: str, key: str) -> str {
+    let n = key.len
+    if text.len < n {
+        return ""
+    }
+    let lim = text.len - n + 1
+    var found = text.len
+    for i in 0..lim {
+        var ok = true
+        for j in 0..n {
+            if text[i + j] != key[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            found = i + n
+            break
+        }
+    }
+    if found >= text.len || text[found] != 123u8 {
+        return ""
+    }
+    var depth: usize = 0
+    var inStr = false
+    var i = found
+    while i < text.len {
+        let c = text[i]
+        if inStr {
+            if c == ByteBackslash {
+                i += 1
+            } else if c == ByteQuote {
+                inStr = false
+            }
+        } else {
+            if c == ByteQuote {
+                inStr = true
+            } else if c == 123u8 {
+                depth += 1
+            } else if c == 125u8 {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if depth == 0 {
+                    return str.slice(text, found, i + 1)
+                }
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+func sealHasUse(mainUses: str, want: str) -> bool {
+    return str.contains(mainUses, want)
+}
+
+func sealReceiptError(name: str, asJson: bool, msg: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if asJson {
+        print("{\"valid\":false,\"binary\":")
+        tl_print_json_str(name)
+        print(",\"error\":")
+        tl_print_json_str(msg)
+        println("}")
+    } else {
+        eprintln("kuda verify-receipt: {}: {}", name, msg)
+    }
+    return 2
+}
+
+// `kuda verify-receipt [--json] <binary>`: offline verification of .kuda.seal
+// ELF receipts for both linux/amd64 and linux/arm64 binaries.
+func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var asJson = false
+    var name = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--json" {
+            asJson = true
+        } else if a == "" || a.starts_with("-") || name != "" {
+            return usageOf(cmd)
+        } else {
+            name = a
+        }
+    }
+    if name == "" {
+        return usageOf(cmd)
+    }
+    allowed = Allowed.{ read: false, write: false, scopedRead: false, scopedWrite: false, network: false, environment: false, input: false }
+    let opened = fs.open_ro(name)
+    if opened.err != 0 {
+        return sealReceiptError(name, asJson, join("cannot read file (error ", numberText(opened.err as usize), ")"))
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let held = join("/proc/self/fd/", numberText(fd as usize), "")
+    var id: [2]usize
+    if fs.identity(held, id) != Regular {
+        return sealReceiptError(name, asJson, "not a regular file")
+    }
+    let record = sealOf(fd)
+    if record == "" {
+        return sealReceiptError(name, asJson, "unsigned or missing valid .kuda.seal receipt")
+    }
+    if !readRows(record) {
+        return sealReceiptError(name, asJson, "malformed .kuda.seal manifest header")
+    }
+    var expectedHash: [8]u32
+    if !readSealHash(record, expectedHash) {
+        return sealReceiptError(name, asJson, "missing or malformed seal_sha256 digest")
+    }
+    let bodyLen = record.len - (SealHashPrefix.len + 64 + SealHashSuffix.len)
+    if !verifySealDigest(fd, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
+        return sealReceiptError(name, asJson, "tampered binary or receipt digest mismatch")
+    }
+    var platform = "linux/amd64"
+    var headLen = SealHead.len
+    if record.starts_with(SealHeadArm64) {
+        platform = "linux/arm64"
+        headLen = SealHeadArm64.len
+    }
+    var usesEnd = headLen
+    while usesEnd < record.len && record[usesEnd] != ByteRBracket {
+        usesEnd += 1
+    }
+    if usesEnd >= record.len {
+        return sealReceiptError(name, asJson, "malformed main_uses array in .kuda.seal receipt")
+    }
+    let mainUsesJson = str.slice(record, headLen - 1, usesEnd + 1)
+    var mode = "seccomp"
+    if str.contains(record, "\"mode\": \"strict\"") {
+        mode = "strict"
+    }
+    var fileWrites = "not restricted"
+    if str.contains(record, "\"file_writes\": \"denied\"") {
+        fileWrites = "denied"
+    }
+    let hexAt = bodyLen + SealHashPrefix.len
+    let shaHex = str.slice(record, hexAt, hexAt + 64)
+    let rawCaps = sealExtractObject(record, "\"capabilities\": ")
+    let hasProc = sealHasUse(mainUsesJson, "\"/proc:exec\"") || sealHasUse(mainUsesJson, "\"/proc:ctl\"")
+    let hasClock = sealHasUse(mainUsesJson, "\"/clock:ro\"") || sealHasUse(mainUsesJson, "\"/clock:rw\"") || sealHasUse(mainUsesJson, "\"/clock:ctl\"")
+    let hasStdout = sealHasUse(mainUsesJson, "\"/io/stdout:wo\"") || sealHasUse(mainUsesJson, "\"/io/stdout:rw\"") || sealHasUse(mainUsesJson, "\"/io/stdout:ctl\"")
+    let hasStderr = sealHasUse(mainUsesJson, "\"/io/stderr:wo\"") || sealHasUse(mainUsesJson, "\"/io/stderr:rw\"") || sealHasUse(mainUsesJson, "\"/io/stderr:ctl\"")
+    if asJson {
+        print("{\"valid\":true,\"binary\":")
+        tl_print_json_str(name)
+        print(",\"format\":\"kuda-seal-1\",\"platform\":")
+        tl_print_json_str(platform)
+        print(",\"mode\":")
+        tl_print_json_str(mode)
+        print(",\"file_writes\":")
+        tl_print_json_str(fileWrites)
+        print(",\"main_uses\":{}", mainUsesJson)
+        print(",\"capabilities\":")
+        if rawCaps != "" {
+            print("{}", rawCaps)
+        } else {
+            print("{\"fs_read\":{},\"fs_write\":{},\"net\":{},\"proc_exec\":{},\"env\":{},\"clock\":{},\"io_stdin\":{},\"io_stdout\":{},\"io_stderr\":{},\"auto_denied\":[]}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
+        }
+        print(",\"seal_sha256\":")
+        tl_print_json_str(shaHex)
+        println("}")
+        return 0
+    }
+    println("valid: true")
+    println("binary: {}", name)
+    println("format: kuda-seal-1")
+    println("platform: {}", platform)
+    println("mode: {}", mode)
+    println("file_writes: {}", fileWrites)
+    println("main_uses: {}", mainUsesJson)
+    if rawCaps != "" {
+        println("capabilities: {}", rawCaps)
+    } else {
+        println("capabilities: fs_read={} fs_write={} net={} proc_exec={} env={} clock={} io_stdin={} io_stdout={} io_stderr={}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
+    }
+    println("seal_sha256: {}", shaHex)
+    return 0
+}
+
+// --- kuda fix [--write] [--json] <file.kd> ---
+const (
+    FxCapFsStat: u64 = 1
+    FxCapFsRo: u64 = 2
+    FxCapFsWo: u64 = 4
+    FxCapFsRw: u64 = 6
+    FxCapFsExec: u64 = 8
+    FxCapNetPoll: u64 = 16
+    FxCapNetTcpStat: u64 = 256
+    FxCapNetTcpRo: u64 = 512
+    FxCapNetTcpWo: u64 = 1024
+    FxCapNetTcpOpen: u64 = 2048
+    FxCapNetUdpStat: u64 = 4096
+    FxCapNetUdpRo: u64 = 8192
+    FxCapNetUdpWo: u64 = 16384
+    FxCapNetUdpOpen: u64 = 32768
+    FxCapProcExec: u64 = 65536
+    FxCapClockRo: u64 = 131072
+    FxCapEnvRo: u64 = 262144
+    FxCapIoStdin: u64 = 524288
+    FxCapIoStdout: u64 = 1048576
+    FxCapIoStderr: u64 = 2097152
+    FxCapProcFork: u64 = 4194304
+    FxCapRandRo: u64 = 8388608
+    FxCapAudioRw: u64 = 16777216
+    FxCapGpuRw: u64 = 33554432
+    FxCapWindowRw: u64 = 67108864
+    FxUnsafeMmioRo: u64 = 1
+    FxUnsafeMmioRw: u64 = 2
+    FxUnsafeAsm: u64 = 4
+    FxUnsafeFfi: u64 = 8
+    FxUnsafeRawRo: u64 = 16
+    FxUnsafeRawRw: u64 = 32
+    FxMaxFns: usize = 256
+    FxMaxEdges: usize = 1024
+)
+
+struct FxFn {
+    name: str,
+    declLine: usize,
+    usesStart: usize,
+    usesEnd: usize,
+    hasUses: bool,
+    isMain: bool,
+    hasCustom: bool,
+    bodyStart: usize,
+    bodyEnd: usize,
+    declMask: u64,
+    declUnsafe: u64,
+    directMask: u64,
+    directUnsafe: u64,
+    transMask: u64,
+    transUnsafe: u64,
+}
+
+struct FxEdit {
+    fnIdx: usize,
+    start: usize,
+    end: usize,
+    line: usize,
+    replStart: usize,
+    replLen: usize,
+    missStart: usize,
+    missLen: usize,
+}
+
+var fx_fns: [256]FxFn
+
+var fx_fn_count: usize
+
+var fx_edge_from: [1024]u16
+
+var fx_edge_to: [1024]u16
+
+var fx_edge_count: usize
+
+var fx_edits: [256]FxEdit
+
+var fx_edit_count: usize
+
+var fx_text_pool: [16384]u8
+
+var fx_text_len: usize
+
+var fx_text_overflow: bool
+
+func fx_put(dst: []mut u8, at: usize, s: str) -> usize {
+    if at > dst.len || s.len > dst.len - at {
+        fx_text_overflow = true
+        return dst.len
+    }
+    return tl_put(dst, at, s)
+}
+
+func fx_is_id_start(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+func fx_is_id_cont(b: u8) -> bool {
+    return fx_is_id_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+func fx_is_cap_char(b: u8) -> bool {
+    return fx_is_id_cont(b) || b == 47u8 || b == 58u8 || b == 45u8 || b == 46u8
+}
+
+func fx_skip_ws_cmt(src: []u8, pos: usize) -> usize {
+    var i = pos
+    while i < src.len {
+        let b = src[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1
+        } else if b == 47u8 && i + 1 < src.len && src[i + 1] == 47u8 {
+            i += 2
+            while i < src.len && src[i] != 10u8 {
+                i += 1
+            }
+        } else if b == 47u8 && i + 1 < src.len && src[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < src.len && !(src[i] == 42u8 && src[i + 1] == 47u8) {
+                i += 1
+            }
+            if i + 1 < src.len {
+                i += 2
+            } else {
+                i = src.len
+            }
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+func fx_net_mode_rights(mode: str) -> u64 {
+    if mode == "stat" {
+        return 1
+    }
+    if mode == "ro" {
+        return 3
+    }
+    if mode == "wo" {
+        return 5
+    }
+    if mode == "rw" {
+        return 15
+    }
+    return 0
+}
+
+func fx_net_grant_mask(protocol: str, mode: str) -> u64 {
+    let rights = fx_net_mode_rights(mode)
+    if rights == 0 {
+        return 0
+    }
+    if protocol == "tcp" {
+        return rights << 8
+    }
+    if protocol == "udp" {
+        return rights << 12
+    }
+    if protocol == "" {
+        return (rights << 4) | (rights << 8) | (rights << 12)
+    }
+    return 0
+}
+
+func fx_net_op_mask(name: str) -> u64 {
+    if name == "poll" {
+        return FxCapNetPoll
+    }
+    if name == "udp_bind" {
+        return FxCapNetUdpOpen
+    }
+    if name == "udp_send_to" {
+        return FxCapNetUdpWo
+    }
+    if name == "udp_recv_from" {
+        return FxCapNetUdpRo
+    }
+    if name == "peer_addr" || name == "local_port" || name == "close" {
+        return FxCapNetTcpStat
+    }
+    if name == "read" || name == "read_timeout" {
+        return FxCapNetTcpRo
+    }
+    if name == "write" || name == "write_timeout" {
+        return FxCapNetTcpWo
+    }
+    if name == "listen" || name == "accept" || name == "accept_timeout" || name == "dial" || name == "dial_timeout" || name == "shutdown" {
+        return FxCapNetTcpOpen
+    }
+    return 0
+}
+
+func fx_cap_entry_mask(resource: str, sub: str, mode: str) -> u64 {
+    if resource == "fs" {
+        if mode == "ctl" {
+            return FxCapFsStat | FxCapFsRo | FxCapFsWo | FxCapFsExec
+        }
+        if mode == "rw" {
+            return FxCapFsStat | FxCapFsRo | FxCapFsWo
+        }
+        if mode == "ro" {
+            return FxCapFsStat | FxCapFsRo
+        }
+        if mode == "wo" {
+            return FxCapFsStat | FxCapFsWo
+        }
+        if mode == "stat" {
+            return FxCapFsStat
+        }
+        if mode == "exec" {
+            return FxCapFsExec
+        }
+        return 0
+    }
+    if resource == "net" {
+        return fx_net_grant_mask(sub, mode)
+    }
+    if resource == "proc" {
+        if sub == "fork" {
+            if mode == "ctl" {
+                return FxCapProcFork
+            }
+            return 0
+        }
+        if sub == "" {
+            if mode == "ctl" {
+                return FxCapProcExec | FxCapProcFork
+            }
+            if mode == "exec" {
+                return FxCapProcExec
+            }
+        }
+        return 0
+    }
+    if resource == "clock" {
+        if mode == "ctl" || mode == "rw" || mode == "ro" {
+            return FxCapClockRo
+        }
+        return 0
+    }
+    if resource == "env" {
+        if mode == "ctl" || mode == "rw" || mode == "ro" {
+            return FxCapEnvRo
+        }
+        return 0
+    }
+    if resource == "rand" {
+        if mode == "ctl" || mode == "rw" || mode == "ro" {
+            return FxCapRandRo
+        }
+        return 0
+    }
+    if resource == "audio" {
+        if mode == "ctl" || mode == "rw" {
+            return FxCapAudioRw
+        }
+        return 0
+    }
+    if resource == "gpu" {
+        if mode == "ctl" || mode == "rw" {
+            return FxCapGpuRw
+        }
+        return 0
+    }
+    if resource == "window" {
+        if mode == "ctl" || mode == "rw" {
+            return FxCapWindowRw
+        }
+        return 0
+    }
+    if resource == "io" {
+        if sub == "stdin" {
+            if mode == "ctl" || mode == "rw" || mode == "ro" || mode == "stdin" {
+                return FxCapIoStdin
+            }
+        } else if sub == "stdout" {
+            if mode == "ctl" || mode == "rw" || mode == "wo" || mode == "stdout" {
+                return FxCapIoStdout
+            }
+        } else if sub == "stderr" {
+            if mode == "ctl" || mode == "rw" || mode == "wo" || mode == "stderr" {
+                return FxCapIoStderr
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+func fx_skip_str(src: []u8, pos: usize) -> usize {
+    var i = pos
+    if i >= src.len {
+        return i
+    }
+    let b = src[i]
+    if b == 34u8 {
+        if i + 2 < src.len && src[i + 1] == 34u8 && src[i + 2] == 34u8 {
+            i += 3
+            while i + 2 < src.len && !(src[i] == 34u8 && src[i + 1] == 34u8 && src[i + 2] == 34u8) {
+                i += 1
+            }
+            if i + 2 < src.len {
+                return i + 3
+            }
+            return src.len
+        }
+        i += 1
+        while i < src.len && src[i] != 34u8 {
+            if src[i] == 92u8 {
+                i += 1
+            }
+            i += 1
+        }
+        if i < src.len {
+            return i + 1
+        }
+        return src.len
+    }
+    if b == 39u8 || b == 96u8 {
+        i += 1
+        while i < src.len && src[i] != b {
+            if b == 39u8 && src[i] == 92u8 {
+                i += 1
+            }
+            i += 1
+        }
+        if i < src.len {
+            return i + 1
+        }
+        return src.len
+    }
+    return i
+}
+
+func fx_skip_balanced(src: []u8, pos: usize, open: u8, close: u8) -> usize {
+    var i = pos
+    if i >= src.len || src[i] != open {
+        return i
+    }
+    var depth: usize = 0
+    while i < src.len {
+        i = fx_skip_ws_cmt(src, i)
+        if i >= src.len {
+            break
+        }
+        let b = src[i]
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            i = fx_skip_str(src, i)
+            continue
+        }
+        if b == open {
+            depth += 1
+        } else if b == close {
+            if depth > 0 {
+                depth -= 1
+            }
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    return src.len
+}
+
+func fx_read_ident(src: []u8, pos: usize, outEnd: &mut usize) -> str {
+    var i = pos
+    while i < src.len && fx_is_id_cont(src[i]) {
+        i += 1
+    }
+    * outEnd = i
+    return src[pos..i].as_str()
+}
+
+func fx_parse_cap_entry(entry: str, outMask: &mut u64, outUnsafe: &mut u64) -> bool {
+    if entry.len < 3 || entry[0] != 47u8 {
+        return false
+    }
+    let colon = tl_find_byte(entry.bytes(), 58u8)
+    if colon >= entry.len || colon <= 1 {
+        return false
+    }
+    let path = str.slice(entry, 1, colon)
+    let mode = str.slice(entry, colon + 1, entry.len)
+    var resource = path
+    var sub = ""
+    let slash = tl_find_byte(path.bytes(), 47u8)
+    if slash < path.len {
+        resource = str.slice(path, 0, slash)
+        let rest = str.slice(path, slash + 1, path.len)
+        let slash2 = tl_find_byte(rest.bytes(), 47u8)
+        if slash2 < rest.len {
+            sub = str.slice(rest, 0, slash2)
+        } else {
+            sub = rest
+        }
+    }
+    if resource == "unsafe" {
+        if sub == "mmio" {
+            if mode == "ro" || mode == "stat" {
+                *outUnsafe |= FxUnsafeMmioRo
+                return true
+            }
+            if mode == "rw" || mode == "wo" || mode == "ctl" {
+                *outUnsafe |= FxUnsafeMmioRo | FxUnsafeMmioRw
+                return true
+            }
+            return false
+        }
+        if sub == "asm" {
+            *outUnsafe |= FxUnsafeAsm
+            return true
+        }
+        if sub == "ffi" {
+            *outUnsafe |= FxUnsafeFfi
+            return true
+        }
+        if sub == "raw" {
+            if mode == "ro" || mode == "stat" {
+                *outUnsafe |= FxUnsafeRawRo
+                return true
+            }
+            if mode == "rw" || mode == "wo" || mode == "ctl" {
+                *outUnsafe |= FxUnsafeRawRo | FxUnsafeRawRw
+                return true
+            }
+            return false
+        }
+        return false
+    }
+    let m = fx_cap_entry_mask(resource, sub, mode)
+    if m == 0u64 {
+        return false
+    }
+    * outMask |= m
+    return true
+}
+
+func fx_line_of(src: []u8, pos: usize) -> usize {
+    var line: usize = 1
+    var i: usize = 0
+    while i < pos && i < src.len {
+        if src[i] == 10u8 {
+            line += 1
+        }
+        i += 1
+    }
+    return line
+}
+
+func fx_line_bounds(src: []u8, pos: usize, outStart: &mut usize, outEnd: &mut usize) {
+    var st = pos
+    while st > 0 && src[st - 1] != 10u8 {
+        st -= 1
+    }
+    var en = pos
+    while en < src.len && src[en] != 10u8 {
+        en += 1
+    }
+    if en > st && src[en - 1] == 13u8 {
+        en -= 1
+    }
+    * outStart = st
+    * outEnd = en
+}
+
+func fx_is_keyword(w: str) -> bool {
+    return w == "if" || w == "else" || w == "while" || w == "for" || w == "match" || w == "guard" || w == "return" || w == "sizeof" || w == "alignof" || w == "assert" || w == "rfork" || w == "defer" || w == "arena" || w == "spawn" || w == "func" || w == "fail" || w == "break" || w == "continue"
+}
+
+func fx_is_fs_ro_auth(name: str) -> bool {
+    return name == "read_file" || name == "open_ro" || name == "fsize" || name == "exists" || name == "mode" || name == "pread" || name == "read_fd" || name == "list" || name == "close" || name == "mmap_ro" || name == "munmap" || name == "readlink"
+}
+
+func fx_parse_functions(src: []u8) {
+    fx_fn_count = 0
+    var i: usize = 0
+    var depth: usize = 0
+    var prevWord = ""
+    while i < src.len {
+        i = fx_skip_ws_cmt(src, i)
+        if i >= src.len {
+            break
+        }
+        let b = src[i]
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            i = fx_skip_str(src, i)
+            prevWord = ""
+            continue
+        }
+        if b == 123u8 {
+            depth += 1
+            prevWord = ""
+            i += 1
+            continue
+        }
+        if b == 125u8 {
+            if depth > 0 {
+                depth -= 1
+            }
+            prevWord = ""
+            i += 1
+            continue
+        }
+        if depth == 0 && fx_is_id_start(b) {
+            var we: usize = 0
+            let w = fx_read_ident(src, i, &mut we)
+            if w == "func" && prevWord != "." {
+                let funcPos = i
+                var j = fx_skip_ws_cmt(src, we)
+                // Optional method receiver: func (r: T) name(...)
+                if j < src.len && src[j] == 40u8 {
+                    j = fx_skip_ws_cmt(src, fx_skip_balanced(src, j, 40u8, 41u8))
+                }
+                if j < src.len && fx_is_id_start(src[j]) {
+                    var ne: usize = 0
+                    let fnName = fx_read_ident(src, j, &mut ne)
+                    j = fx_skip_ws_cmt(src, ne)
+                    // Optional generic parameters: func name[T](...)
+                    if j < src.len && src[j] == 91u8 {
+                        j = fx_skip_ws_cmt(src, fx_skip_balanced(src, j, 91u8, 93u8))
+                    }
+                    if j < src.len && src[j] == 40u8 {
+                        j = fx_skip_balanced(src, j, 40u8, 41u8)
+                        var hasUses = false
+                        var usesStart: usize = 0
+                        var usesEnd: usize = 0
+                        var declMask: u64 = 0u64
+                        var declUnsafe: u64 = 0u64
+                        var hasCustom = false
+                        var sigDepth: usize = 0
+                        var foundBrace: usize = src.len
+                        while j < src.len {
+                            j = fx_skip_ws_cmt(src, j)
+                            if j >= src.len {
+                                break
+                            }
+                            let c = src[j]
+                            if c == 34u8 || c == 39u8 || c == 96u8 {
+                                j = fx_skip_str(src, j)
+                                continue
+                            }
+                            if c == 40u8 || c == 91u8 {
+                                sigDepth += 1
+                                j += 1
+                                continue
+                            }
+                            if c == 41u8 || c == 93u8 {
+                                if sigDepth > 0 {
+                                    sigDepth -= 1
+                                }
+                                j += 1
+                                continue
+                            }
+                            if sigDepth == 0 && c == 123u8 {
+                                foundBrace = j
+                                break
+                            }
+                            if sigDepth == 0 && c == 59u8 {
+                                break
+                            }
+                            if sigDepth == 0 && fx_is_id_start(c) {
+                                var ke: usize = 0
+                                let kw = fx_read_ident(src, j, &mut ke)
+                                if kw == "uses" {
+                                    let afterUses = fx_skip_ws_cmt(src, ke)
+                                    if afterUses < src.len && src[afterUses] == 47u8 {
+                                        hasUses = true
+                                        usesStart = j
+                                        var u = afterUses
+                                        var lastEnd = afterUses
+                                        while u < src.len && src[u] == 47u8 {
+                                            let cs = u
+                                            while u < src.len && fx_is_cap_char(src[u]) {
+                                                u += 1
+                                            }
+                                            let capText = src[cs..u].as_str()
+                                            if !fx_parse_cap_entry(capText, &mut declMask, &mut declUnsafe) {
+                                                hasCustom = true
+                                            }
+                                            lastEnd = u
+                                            u = fx_skip_ws_cmt(src, u)
+                                            if u >= src.len || src[u] != 44u8 {
+                                                break
+                                            }
+                                            u = fx_skip_ws_cmt(src, u + 1)
+                                        }
+                                        usesEnd = lastEnd
+                                        j = lastEnd
+                                        continue
+                                    }
+                                }
+                                j = ke
+                                continue
+                            }
+                            j += 1
+                        }
+                        if foundBrace < src.len {
+                            let bodyClose = fx_skip_balanced(src, foundBrace, 123u8, 125u8)
+                            if !hasUses {
+                                var ins = foundBrace
+                                while ins > 0 && (src[ins - 1] == 32u8 || src[ins - 1] == 9u8) {
+                                    ins -= 1
+                                }
+                                usesStart = ins
+                                usesEnd = ins
+                            }
+                            if fx_fn_count < fx_fns.len {
+                                fx_fns[fx_fn_count] = FxFn.{ name: fnName, declLine: fx_line_of(src, funcPos), usesStart: usesStart, usesEnd: usesEnd, hasUses: hasUses, isMain: fnName == "main", hasCustom: hasCustom, bodyStart: foundBrace + 1, bodyEnd: bodyClose - 1, declMask: declMask, declUnsafe: declUnsafe, directMask: 0u64, directUnsafe: 0u64, transMask: 0u64, transUnsafe: 0u64 }
+                                fx_fn_count += 1
+                            }
+                            i = bodyClose
+                            prevWord = ""
+                            continue
+                        }
+                    }
+                }
+            }
+            prevWord = w
+            i = we
+            continue
+        }
+        prevWord = ""
+        i += 1
+    }
+}
+
+func fx_find_fn(name: str) -> usize {
+    for f in 0..fx_fn_count {
+        if fx_fns[f].name == name {
+            return f
+        }
+    }
+    return fx_fn_count
+}
+
+func fx_scan_bodies(src: []u8) {
+    fx_edge_count = 0
+    for f in 0..fx_fn_count {
+        var i = fx_fns[f].bodyStart
+        let end = fx_fns[f].bodyEnd
+        var prevDot = false
+        while i < end {
+            i = fx_skip_ws_cmt(src, i)
+            if i >= end {
+                break
+            }
+            let b = src[i]
+            if b == 34u8 || b == 39u8 || b == 96u8 {
+                i = fx_skip_str(src, i)
+                prevDot = false
+                continue
+            }
+            if fx_is_id_start(b) {
+                var we: usize = 0
+                let w = fx_read_ident(src, i, &mut we)
+                let after = fx_skip_ws_cmt(src, we)
+                if !prevDot && after < end && src[after] == 40u8 {
+                    if w == "print" || w == "println" {
+                        fx_fns[f].directMask |= FxCapIoStdout
+                    } else if w == "eprint" || w == "eprintln" {
+                        fx_fns[f].directMask |= FxCapIoStderr
+                    } else if w == "volatile_load" || w.starts_with("volatile_load_") {
+                        fx_fns[f].directUnsafe |= FxUnsafeMmioRo
+                    } else if w == "volatile_store" || w.starts_with("volatile_store_") {
+                        fx_fns[f].directUnsafe |= FxUnsafeMmioRo | FxUnsafeMmioRw
+                    } else if w == "asm" {
+                        fx_fns[f].directUnsafe |= FxUnsafeAsm
+                    } else if !fx_is_keyword(w) {
+                        let callee = fx_find_fn(w)
+                        if callee < fx_fn_count && callee != f && fx_edge_count < fx_edge_from.len {
+                            fx_edge_from[fx_edge_count] = f as u16
+                            fx_edge_to[fx_edge_count] = callee as u16
+                            fx_edge_count += 1
+                        }
+                    }
+                } else if !prevDot && after < end && src[after] == 46u8 {
+                    let ms = fx_skip_ws_cmt(src, after + 1)
+                    if ms < end && fx_is_id_start(src[ms]) {
+                        var me: usize = 0
+                        let mname = fx_read_ident(src, ms, &mut me)
+                        let paren = fx_skip_ws_cmt(src, me)
+                        if paren < end && src[paren] == 40u8 {
+                            if w == "fs" {
+                                if fx_is_fs_ro_auth(mname) {
+                                    fx_fns[f].directMask |= FxCapFsRo
+                                } else {
+                                    fx_fns[f].directMask |= FxCapFsRw
+                                }
+                            } else if w == "io" && (mname == "read_stdin" || mname == "read_stdin_some") {
+                                fx_fns[f].directMask |= FxCapIoStdin
+                            } else if w == "net" {
+                                let nm = fx_net_op_mask(mname)
+                                if nm != 0u64 {
+                                    fx_fns[f].directMask |= nm
+                                } else {
+                                    fx_fns[f].directMask |= fx_cap_entry_mask("net", "", "rw")
+                                }
+                            } else if w == "proc" {
+                                if mname == "fork" || mname == "try_wait" {
+                                    fx_fns[f].directMask |= FxCapProcFork
+                                } else {
+                                    fx_fns[f].directMask |= FxCapProcExec
+                                }
+                            } else if w == "clock" {
+                                fx_fns[f].directMask |= FxCapClockRo
+                            } else if w == "audio" {
+                                fx_fns[f].directMask |= FxCapAudioRw
+                            } else if w == "window" {
+                                fx_fns[f].directMask |= FxCapWindowRw
+                            } else if w == "gpu" && (mname == "dispatch" || mname == "graph") {
+                                fx_fns[f].directMask |= FxCapGpuRw
+                            } else if w == "os" && mname == "env" {
+                                fx_fns[f].directMask |= FxCapEnvRo
+                            } else if w == "os" && mname == "random" {
+                                fx_fns[f].directMask |= FxCapRandRo
+                            } else if w == "os" && mname == "local_ipv4" {
+                                fx_fns[f].directMask |= FxCapNetUdpOpen
+                            } else if w == "asm" {
+                                fx_fns[f].directUnsafe |= FxUnsafeAsm
+                            } else if w == "ffi" {
+                                fx_fns[f].directUnsafe |= FxUnsafeFfi
+                            } else if w == "mmio" {
+                                if mname == "read" || mname.starts_with("load") {
+                                    fx_fns[f].directUnsafe |= FxUnsafeMmioRo
+                                } else {
+                                    fx_fns[f].directUnsafe |= FxUnsafeMmioRo | FxUnsafeMmioRw
+                                }
+                            } else if w == "raw" {
+                                if str.contains(mname, "write") || str.contains(mname, "store") || str.contains(mname, "set") {
+                                    fx_fns[f].directUnsafe |= FxUnsafeRawRo | FxUnsafeRawRw
+                                } else {
+                                    fx_fns[f].directUnsafe |= FxUnsafeRawRo
+                                }
+                            }
+                        }
+                    }
+                }
+                prevDot = false
+                i = we
+                continue
+            }
+            prevDot = b == 46u8
+            i += 1
+        }
+        fx_fns[f].transMask = fx_fns[f].directMask
+        fx_fns[f].transUnsafe = fx_fns[f].directUnsafe
+    }
+    var changed = true
+    var passes: usize = 0
+    while changed && passes < 64 {
+        changed = false
+        passes += 1
+        for e in 0..fx_edge_count {
+            let from = fx_edge_from[e] as usize
+            let to = fx_edge_to[e] as usize
+            let nm = fx_fns[from].transMask | fx_fns[to].transMask
+            let nu = fx_fns[from].transUnsafe | fx_fns[to].transUnsafe
+            if nm != fx_fns[from].transMask || nu != fx_fns[from].transUnsafe {
+                fx_fns[from].transMask = nm
+                fx_fns[from].transUnsafe = nu
+                changed = true
+            }
+        }
+    }
+}
+
+func fx_put_cap_item(dst: []mut u8, at: usize, first: &mut bool, text: str) -> usize {
+    var n = at
+    if !*first {
+        n = fx_put(dst, n, ", ")
+    }
+    * first = false
+    return fx_put(dst, n, text)
+}
+
+func fx_format_masks(dst: []mut u8, at: usize, mask: u64, umask: u64) -> usize {
+    var n = at
+    var first = true
+    let fsBits = mask & 15u64
+    if fsBits != 0u64 {
+        if fsBits == 15u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/fs:ctl")
+        } else if (fsBits & FxCapFsRw) == FxCapFsRw {
+            n = fx_put_cap_item(dst, n, &mut first, "/fs:rw")
+        } else if (fsBits & FxCapFsRo) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/fs:ro")
+        } else if (fsBits & FxCapFsWo) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/fs:wo")
+        } else if (fsBits & FxCapFsExec) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/fs:exec")
+        } else {
+            n = fx_put_cap_item(dst, n, &mut first, "/fs:stat")
+        }
+    }
+    let tcpBits = (mask >> 8u64) & 15u64
+    if tcpBits != 0u64 {
+        if tcpBits == 15u64 || (tcpBits & 6u64) == 6u64 || (tcpBits & 8u64) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/tcp:rw")
+        } else if (tcpBits & 2u64) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/tcp:ro")
+        } else if (tcpBits & 4u64) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/tcp:wo")
+        } else {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/tcp:stat")
+        }
+    }
+    let udpBits = (mask >> 12u64) & 15u64
+    if udpBits != 0u64 {
+        if udpBits == 15u64 || (udpBits & 6u64) == 6u64 || (udpBits & 8u64) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/udp:rw")
+        } else if (udpBits & 2u64) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/udp:ro")
+        } else if (udpBits & 4u64) != 0u64 {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/udp:wo")
+        } else {
+            n = fx_put_cap_item(dst, n, &mut first, "/net/udp:stat")
+        }
+    }
+    if tcpBits == 0u64 && udpBits == 0u64 && (mask & FxCapNetPoll) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/net:stat")
+    }
+    if (mask & FxCapProcExec) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/proc:exec")
+    }
+    if (mask & FxCapProcFork) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/proc/fork:ctl")
+    }
+    if (mask & FxCapClockRo) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/clock:ro")
+    }
+    if (mask & FxCapEnvRo) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/env:ro")
+    }
+    if (mask & FxCapRandRo) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/rand:ro")
+    }
+    if (mask & FxCapAudioRw) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/audio:rw")
+    }
+    if (mask & FxCapGpuRw) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/gpu:rw")
+    }
+    if (mask & FxCapWindowRw) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/window:rw")
+    }
+    if (mask & FxCapIoStdin) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/io/stdin:ro")
+    }
+    if (mask & FxCapIoStdout) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/io/stdout:wo")
+    }
+    if (mask & FxCapIoStderr) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/io/stderr:wo")
+    }
+    if (umask & FxUnsafeMmioRw) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/unsafe/mmio:rw")
+    } else if (umask & FxUnsafeMmioRo) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/unsafe/mmio:ro")
+    }
+    if (umask & FxUnsafeAsm) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/unsafe/asm:ctl")
+    }
+    if (umask & FxUnsafeFfi) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/unsafe/ffi:ctl")
+    }
+    if (umask & FxUnsafeRawRw) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/unsafe/raw:rw")
+    } else if (umask & FxUnsafeRawRo) != 0u64 {
+        n = fx_put_cap_item(dst, n, &mut first, "/unsafe/raw:ro")
+    }
+    return n
+}
+
+func fx_needs_widen(declMask: u64, missMask: u64, declUnsafe: u64, missUnsafe: u64) -> bool {
+    if (declMask & 15u64) != 0u64 && (missMask & 15u64) != 0u64 {
+        return true
+    }
+    if (declMask & (15u64 << 8u64)) != 0u64 && (missMask & (15u64 << 8u64)) != 0u64 {
+        return true
+    }
+    if (declMask & (15u64 << 12u64)) != 0u64 && (missMask & (15u64 << 12u64)) != 0u64 {
+        return true
+    }
+    if (declMask & FxCapNetPoll) != 0u64 && (missMask & ((15u64 << 8u64) | (15u64 << 12u64))) != 0u64 {
+        return true
+    }
+    if (declUnsafe & FxUnsafeMmioRo) != 0u64 && (missUnsafe & FxUnsafeMmioRw) != 0u64 {
+        return true
+    }
+    if (declUnsafe & FxUnsafeRawRo) != 0u64 && (missUnsafe & FxUnsafeRawRw) != 0u64 {
+        return true
+    }
+    return false
+}
+
+func fx_append_custom_caps(src: []u8, usesStart: usize, usesEnd: usize, dst: []mut u8, at: usize) -> usize {
+    var n = at
+    var u = fx_skip_ws_cmt(src, usesStart + 4)
+    while u < usesEnd && src[u] == 47u8 {
+        let cs = u
+        while u < usesEnd && fx_is_cap_char(src[u]) {
+            u += 1
+        }
+        let capText = src[cs..u].as_str()
+        var dm: u64 = 0u64
+        var du: u64 = 0u64
+        if !fx_parse_cap_entry(capText, &mut dm, &mut du) {
+            if n > 0 && n <= dst.len && dst[n - 1] != 32u8 {
+                n = fx_put(dst, n, ", ")
+            }
+            n = fx_put(dst, n, capText)
+        }
+        u = fx_skip_ws_cmt(src, u)
+        if u >= usesEnd || src[u] != 44u8 {
+            break
+        }
+        u = fx_skip_ws_cmt(src, u + 1)
+    }
+    return n
+}
+
+func fx_print_caps_json_csv(csv: str) uses /io/stdout:wo {
+    print("[")
+    var first = true
+    var p: usize = 0
+    while p < csv.len {
+        while p < csv.len && (csv[p] == 32u8 || csv[p] == 44u8) {
+            p += 1
+        }
+        let st = p
+        while p < csv.len && csv[p] != 44u8 && csv[p] != 32u8 {
+            p += 1
+        }
+        if p > st {
+            if !first {
+                print(",")
+            }
+            first = false
+            tl_print_json_str(str.slice(csv, st, p))
+        }
+    }
+    print("]")
+}
+
+func fx_build_new_line(src: []u8, ed: FxEdit, dst: []mut u8) -> str {
+    var ls: usize = 0
+    var le: usize = 0
+    fx_line_bounds(src, ed.start, &mut ls, &mut le)
+    var n: usize = 0
+    if ed.start > ls {
+        n = tl_put_bytes(dst, n, src[ls..ed.start])
+    }
+    n = tl_put_bytes(dst, n, fx_text_pool[ed.replStart..ed.replStart + ed.replLen])
+    if ed.end < le {
+        n = tl_put_bytes(dst, n, src[ed.end..le])
+    }
+    return dst[0..n].as_str()
+}
+
+func fixCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var writeMode = false
+    var json = false
+    var path = ""
+    for i in 2..os.argc() {
+        let a = os.argv(i)
+        if a == "--write" {
+            writeMode = true
+        } else if a == "--json" {
+            json = true
+        } else if a == "" || a.starts_with("-") || path != "" {
+            return usageOf(cmd)
+        } else {
+            path = a
+        }
+    }
+    if path == "" {
+        return usageOf(cmd)
+    }
+    if !fs.exists(path) {
+        if json {
+            print("{\"file\":")
+            tl_print_json_str(path)
+            println(",\"ok\":false,\"applied\":false,\"fixes\":[],\"error\":\"file not found\"}")
+        } else {
+            eprintln("kuda fix: {} does not exist", path)
+        }
+        return 2
+    }
+    let rd = tl_read_file_into(path, tl_buf)
+    if rd.err != 0 {
+        eprintln("kuda fix: cannot read {} (error {})", path, rd.err)
+        return 2
+    }
+    let src = tl_buf[0..rd.val]
+    fx_parse_functions(src)
+    fx_scan_bodies(src)
+    fx_edit_count = 0
+    fx_text_len = 0
+    fx_text_overflow = false
+    for f in 0..fx_fn_count {
+        if !fx_fns[f].isMain && !fx_fns[f].hasUses {
+            continue
+        }
+        let missMask = fx_fns[f].transMask & ~fx_fns[f].declMask
+        let missUnsafe = fx_fns[f].transUnsafe & ~fx_fns[f].declUnsafe
+        if missMask == 0u64 && missUnsafe == 0u64 {
+            continue
+        }
+        if fx_edit_count >= fx_edits.len {
+            eprintln("kuda fix: too many edits in {}", path)
+            return 2
+        }
+        let missStart = fx_text_len
+        fx_text_len = fx_format_masks(fx_text_pool, fx_text_len, missMask, missUnsafe)
+        let missLen = fx_text_len - missStart
+        let replStart = fx_text_len
+        var editStart = fx_fns[f].usesStart
+        var editEnd = fx_fns[f].usesEnd
+        if !fx_fns[f].hasUses {
+            fx_text_len = fx_put(fx_text_pool, fx_text_len, " uses ")
+            fx_text_len = fx_format_masks(fx_text_pool, fx_text_len, missMask, missUnsafe)
+        } else if fx_needs_widen(fx_fns[f].declMask, missMask, fx_fns[f].declUnsafe, missUnsafe) {
+            fx_text_len = fx_put(fx_text_pool, fx_text_len, "uses ")
+            fx_text_len = fx_format_masks(fx_text_pool, fx_text_len, fx_fns[f].declMask | missMask, fx_fns[f].declUnsafe | missUnsafe)
+            if fx_fns[f].hasCustom {
+                fx_text_len = fx_append_custom_caps(src, fx_fns[f].usesStart, fx_fns[f].usesEnd, fx_text_pool, fx_text_len)
+            }
+        } else {
+            editStart = fx_fns[f].usesEnd
+            editEnd = fx_fns[f].usesEnd
+            fx_text_len = fx_put(fx_text_pool, fx_text_len, ", ")
+            fx_text_len = fx_format_masks(fx_text_pool, fx_text_len, missMask, missUnsafe)
+        }
+        if fx_text_overflow {
+            eprintln("kuda fix: edit text exceeds buffer capacity in {}", path)
+            return 2
+        }
+        let replLen = fx_text_len - replStart
+        fx_edits[fx_edit_count] = FxEdit.{ fnIdx: f, start: editStart, end: editEnd, line: fx_line_of(src, editStart), replStart: replStart, replLen: replLen, missStart: missStart, missLen: missLen }
+        fx_edit_count += 1
+    }
+    var outLen: usize = 0
+    if fx_edit_count > 0 {
+        var cursor: usize = 0
+        for e in 0..fx_edit_count {
+            let ed = fx_edits[e]
+            if outLen + (ed.start - cursor) + ed.replLen > tl_out.len {
+                eprintln("kuda fix: patched output exceeds buffer capacity")
+                return 2
+            }
+            outLen = tl_put_bytes(tl_out, outLen, src[cursor..ed.start])
+            outLen = tl_put_bytes(tl_out, outLen, fx_text_pool[ed.replStart..ed.replStart + ed.replLen])
+            cursor = ed.end
+        }
+        if outLen + (src.len - cursor) > tl_out.len {
+            eprintln("kuda fix: patched output exceeds buffer capacity")
+            return 2
+        }
+        outLen = tl_put_bytes(tl_out, outLen, src[cursor..src.len])
+    }
+    var applied = false
+    if writeMode && fx_edit_count > 0 {
+        if !stageFile(path, tl_out[0..outLen], PaperMode) || !publish() {
+            return 1
+        }
+        applied = true
+    }
+    var lineBuf: [2048]u8
+    if json {
+        print("{\"file\":")
+        tl_print_json_str(path)
+        print(",\"ok\":true,\"applied\":{},\"fixes\":[", applied)
+        for e in 0..fx_edit_count {
+            let ed = fx_edits[e]
+            var ls: usize = 0
+            var le: usize = 0
+            fx_line_bounds(src, ed.start, &mut ls, &mut le)
+            let oldLine = src[ls..le].as_str()
+            let newLine = fx_build_new_line(src, ed, lineBuf)
+            let missCsv = fx_text_pool[ed.missStart..ed.missStart + ed.missLen].as_str()
+            if e > 0 {
+                print(",")
+            }
+            print("{\"function\":")
+            tl_print_json_str(fx_fns[ed.fnIdx].name)
+            print(",\"line\":{},\"missing\":", ed.line)
+            fx_print_caps_json_csv(missCsv)
+            print(",\"old_line\":")
+            tl_print_json_str(oldLine)
+            print(",\"new_line\":")
+            tl_print_json_str(newLine)
+            print("}")
+        }
+        println("]}")
+        return 0
+    }
+    if fx_edit_count == 0 {
+        println("kuda fix: no missing capabilities in {}", path)
+        return 0
+    }
+    println("--- a/{}", path)
+    println("+++ b/{}", path)
+    for e in 0..fx_edit_count {
+        let ed = fx_edits[e]
+        var ls: usize = 0
+        var le: usize = 0
+        fx_line_bounds(src, ed.start, &mut ls, &mut le)
+        let oldLine = src[ls..le].as_str()
+        let newLine = fx_build_new_line(src, ed, lineBuf)
+        println("@@ -{},1 +{},1 @@", ed.line, ed.line)
+        println("-{}", oldLine)
+        println("+{}", newLine)
+    }
+    if applied {
+        println("kuda fix: applied {} fix(es) to {}", fx_edit_count, path)
+    }
     return 0
 }

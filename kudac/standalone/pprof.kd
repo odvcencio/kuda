@@ -377,3 +377,1621 @@ func pprofTable() {
     patch(head + 8 * 8, filesAt, 8)
     patch(head + 9 * 8, unitCount + 1, 8)
 }
+
+// Self-contained RFC 1952 gzip + RFC 1951 DEFLATE inflate (stored, fixed, and
+// dynamic Huffman, multi-member streams, CRC32 + ISIZE verification).
+// Avoids importing std.flate into pkg main so Stage-1 bootstraps cleanly on
+// v0.20.0 without triggering errors.kd:31 (errorState[8192] vs decls[32768]).
+var ppgData: []u8
+
+var ppgPos: usize
+
+var ppgBitBuf: u64
+
+var ppgBitCnt: u32
+
+var ppgErr: str
+
+var ppgLitCnt: [16]u16
+
+var ppgLitSym: [288]u16
+
+var ppgDistCnt: [16]u16
+
+var ppgDistSym: [32]u16
+
+var ppgClCnt: [16]u16
+
+var ppgClSym: [19]u16
+
+var ppgLens: [320]u8
+
+var ppgOffs: [16]u16
+
+var ppgCrcTab: [256]u32
+
+var ppgCrcReady: bool
+
+func ppgCrcInit() {
+    if ppgCrcReady {
+        return
+    }
+    for i in 0..256 {
+        var c = i as u32
+        for j in 0..8 {
+            if (c & 1u32) != 0u32 {
+                c = 0xedb88320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+        ppgCrcTab[i] = c
+    }
+    ppgCrcReady = true
+}
+
+func ppgCrcUpdate(crc: u32, data: []u8) -> u32 {
+    var c = crc
+    for i in 0..data.len {
+        let idx = ((c ^ (data[i] as u32)) & 255u32) as usize
+        c = ppgCrcTab[idx] ^ (c >> 8u32)
+    }
+    return c
+}
+
+func ppgU16LE(data: []u8, at: usize) -> u32 {
+    return (data[at] as u32) | ((data[at + 1] as u32) << 8u32)
+}
+
+func ppgU32LE(data: []u8, at: usize) -> u32 {
+    return (data[at] as u32) | ((data[at + 1] as u32) << 8u32) | ((data[at + 2] as u32) << 16u32) | ((data[at + 3] as u32) << 24u32)
+}
+
+func ppgReadBits(n: u32, out: &mut u32) -> bool {
+    while ppgBitCnt < n {
+        if ppgPos >= ppgData.len {
+            ppgErr = "truncated deflate stream"
+            return false
+        }
+        ppgBitBuf |= (ppgData[ppgPos] as u64) << (ppgBitCnt as u64)
+        ppgPos += 1
+        ppgBitCnt += 8u32
+    }
+    let mask = (1u64 << (n as u64)) - 1u64
+    * out = (ppgBitBuf & mask) as u32
+    ppgBitBuf = ppgBitBuf >> (n as u64)
+    ppgBitCnt -= n
+    return true
+}
+
+func ppgAlignByte() {
+    let drop = ppgBitCnt & 7u32
+    if drop > 0u32 {
+        ppgBitBuf = ppgBitBuf >> (drop as u64)
+        ppgBitCnt -= drop
+    }
+}
+
+func ppgBuildTree(lengths: []u8, count: usize, cntOut: []mut u16, symOut: []mut u16, allowSingle: bool) -> bool {
+    for i in 0..16 {
+        cntOut[i] = 0u16
+    }
+    var used: i32 = 0
+    for s in 0..count {
+        let len = lengths[s] as usize
+        if len > 15 {
+            ppgErr = "invalid huffman code length"
+            return false
+        }
+        if len > 0 {
+            cntOut[len] += 1u16
+            used += 1
+        }
+    }
+    var left: i32 = 1
+    for len in 1..16 {
+        left = left * 2 - (cntOut[len] as i32)
+        if left < 0 {
+            ppgErr = "oversubscribed huffman tree"
+            return false
+        }
+    }
+    if left != 0 && used != 0 && (!allowSingle || used != 1 || cntOut[1] != 1u16) {
+        ppgErr = "incomplete huffman tree"
+        return false
+    }
+    ppgOffs[1] = 0u16
+    for len in 1..15 {
+        ppgOffs[len + 1] = ppgOffs[len] + cntOut[len]
+    }
+    for s in 0..count {
+        let len = lengths[s] as usize
+        if len != 0 {
+            let at = ppgOffs[len] as usize
+            if at < symOut.len {
+                symOut[at] = s as u16
+            }
+            ppgOffs[len] += 1u16
+        }
+    }
+    return true
+}
+
+func ppgDecodeSym(cnt: []u16, sym: []u16, out: &mut u32) -> bool {
+    var code: i32 = 0
+    var first: i32 = 0
+    var index: i32 = 0
+    for len in 1..16 {
+        var bit: u32 = 0
+        if !ppgReadBits(1u32, &mut bit) {
+            return false
+        }
+        code = (code << 1) | (bit as i32)
+        let c = cnt[len] as i32
+        if code - c < first {
+            let at = (index + (code - first)) as usize
+            if at >= sym.len {
+                ppgErr = "huffman symbol out of range"
+                return false
+            }
+            * out = sym[at] as u32
+            return true
+        }
+        index += c
+        first = (first + c) << 1
+    }
+    ppgErr = "invalid huffman code"
+    return false
+}
+
+func ppgLenBase(sym: u32) -> usize {
+    return match sym {
+        257u32 => 3,
+        258u32 => 4,
+        259u32 => 5,
+        260u32 => 6,
+        261u32 => 7,
+        262u32 => 8,
+        263u32 => 9,
+        264u32 => 10,
+        265u32 => 11,
+        266u32 => 13,
+        267u32 => 15,
+        268u32 => 17,
+        269u32 => 19,
+        270u32 => 23,
+        271u32 => 27,
+        272u32 => 31,
+        273u32 => 35,
+        274u32 => 43,
+        275u32 => 51,
+        276u32 => 59,
+        277u32 => 67,
+        278u32 => 83,
+        279u32 => 99,
+        280u32 => 115,
+        281u32 => 131,
+        282u32 => 163,
+        283u32 => 195,
+        284u32 => 227,
+        285u32 => 258,
+        _ => 0,
+    }
+}
+
+func ppgLenExtra(sym: u32) -> u32 {
+    if sym < 265u32 || sym == 285u32 {
+        return 0u32
+    }
+    return (sym - 261u32) / 4u32
+}
+
+func ppgDistBase(sym: u32) -> usize {
+    return match sym {
+        0u32 => 1,
+        1u32 => 2,
+        2u32 => 3,
+        3u32 => 4,
+        4u32 => 5,
+        5u32 => 7,
+        6u32 => 9,
+        7u32 => 13,
+        8u32 => 17,
+        9u32 => 25,
+        10u32 => 33,
+        11u32 => 49,
+        12u32 => 65,
+        13u32 => 97,
+        14u32 => 129,
+        15u32 => 193,
+        16u32 => 257,
+        17u32 => 385,
+        18u32 => 513,
+        19u32 => 769,
+        20u32 => 1025,
+        21u32 => 1537,
+        22u32 => 2049,
+        23u32 => 3073,
+        24u32 => 4097,
+        25u32 => 6145,
+        26u32 => 8193,
+        27u32 => 12289,
+        28u32 => 16385,
+        29u32 => 24577,
+        _ => 0,
+    }
+}
+
+func ppgDistExtra(sym: u32) -> u32 {
+    if sym < 4u32 {
+        return 0u32
+    }
+    return (sym - 2u32) / 2u32
+}
+
+func ppgClOrder(i: usize) -> usize {
+    return match i {
+        0 => 16,
+        1 => 17,
+        2 => 18,
+        3 => 0,
+        4 => 8,
+        5 => 7,
+        6 => 9,
+        7 => 6,
+        8 => 10,
+        9 => 5,
+        10 => 11,
+        11 => 4,
+        12 => 12,
+        13 => 3,
+        14 => 13,
+        15 => 2,
+        16 => 14,
+        17 => 1,
+        _ => 15,
+    }
+}
+
+func ppgLoadFixed() -> bool {
+    for i in 0..144 {
+        ppgLens[i] = 8u8
+    }
+    for i in 144..256 {
+        ppgLens[i] = 9u8
+    }
+    for i in 256..280 {
+        ppgLens[i] = 7u8
+    }
+    for i in 280..288 {
+        ppgLens[i] = 8u8
+    }
+    if !ppgBuildTree(ppgLens[0..288], 288, ppgLitCnt[..], ppgLitSym[..], false) {
+        return false
+    }
+    for i in 0..32 {
+        ppgLens[i] = 5u8
+    }
+    return ppgBuildTree(ppgLens[0..32], 32, ppgDistCnt[..], ppgDistSym[..], true)
+}
+
+func ppgLoadDynamic() -> bool {
+    var v: u32 = 0
+    if !ppgReadBits(5u32, &mut v) {
+        return false
+    }
+    let hlit = (v as usize) + 257
+    if !ppgReadBits(5u32, &mut v) {
+        return false
+    }
+    let hdist = (v as usize) + 1
+    if !ppgReadBits(4u32, &mut v) {
+        return false
+    }
+    let hclen = (v as usize) + 4
+    if hlit > 286 || hdist > 30 || hclen > 19 {
+        ppgErr = "invalid dynamic huffman header"
+        return false
+    }
+    for i in 0..19 {
+        ppgLens[i] = 0u8
+    }
+    for i in 0..hclen {
+        if !ppgReadBits(3u32, &mut v) {
+            return false
+        }
+        ppgLens[ppgClOrder(i)] = v as u8
+    }
+    if !ppgBuildTree(ppgLens[0..19], 19, ppgClCnt[..], ppgClSym[..], true) {
+        return false
+    }
+    let total = hlit + hdist
+    var idx: usize = 0
+    while idx < total {
+        var sym: u32 = 0
+        if !ppgDecodeSym(ppgClCnt[..], ppgClSym[..], &mut sym) {
+            return false
+        }
+        if sym < 16u32 {
+            ppgLens[idx] = sym as u8
+            idx += 1
+        } else {
+            var repeatVal: u8 = 0u8
+            var repeatCnt: usize = 0
+            if sym == 16u32 {
+                if idx == 0 {
+                    ppgErr = "invalid code length repeat"
+                    return false
+                }
+                repeatVal = ppgLens[idx - 1]
+                if !ppgReadBits(2u32, &mut v) {
+                    return false
+                }
+                repeatCnt = (v as usize) + 3
+            } else if sym == 17u32 {
+                if !ppgReadBits(3u32, &mut v) {
+                    return false
+                }
+                repeatCnt = (v as usize) + 3
+            } else {
+                if !ppgReadBits(7u32, &mut v) {
+                    return false
+                }
+                repeatCnt = (v as usize) + 11
+            }
+            if idx + repeatCnt > total {
+                ppgErr = "code length repeat overflow"
+                return false
+            }
+            for k in 0..repeatCnt {
+                ppgLens[idx + k] = repeatVal
+            }
+            idx += repeatCnt
+        }
+    }
+    if ppgLens[256] == 0u8 {
+        ppgErr = "missing end-of-block code"
+        return false
+    }
+    if !ppgBuildTree(ppgLens[0..hlit], hlit, ppgLitCnt[..], ppgLitSym[..], false) {
+        return false
+    }
+    return ppgBuildTree(ppgLens[hlit..total], hdist, ppgDistCnt[..], ppgDistSym[..], true)
+}
+
+func ppgInflateMember(out: []mut u8, memberStart: usize, outPos: &mut usize) -> bool {
+    var bfinal: u32 = 0
+    while bfinal == 0u32 {
+        if !ppgReadBits(1u32, &mut bfinal) {
+            return false
+        }
+        var btype: u32 = 0
+        if !ppgReadBits(2u32, &mut btype) {
+            return false
+        }
+        if btype == 0u32 {
+            ppgAlignByte()
+            if ppgBitCnt != 0u32 {
+                ppgErr = "internal bit buffer error"
+                return false
+            }
+            if ppgData.len - ppgPos < 4 {
+                ppgErr = "truncated stored block"
+                return false
+            }
+            let len = ppgU16LE(ppgData, ppgPos) as usize
+            let nlen = ppgU16LE(ppgData, ppgPos + 2) as usize
+            ppgPos += 4
+            if (len ^ nlen) != 0xffff {
+                ppgErr = "invalid stored block length"
+                return false
+            }
+            if len > ppgData.len - ppgPos {
+                ppgErr = "truncated stored block data"
+                return false
+            }
+            if len > out.len - *outPos {
+                ppgErr = "output buffer exceeded"
+                return false
+            }
+            for k in 0..len {
+                out[*outPos + k] = ppgData[ppgPos + k]
+            }
+            ppgPos += len
+            * outPos += len
+        } else if btype == 1u32 || btype == 2u32 {
+            if btype == 1u32 {
+                if !ppgLoadFixed() {
+                    return false
+                }
+            } else {
+                if !ppgLoadDynamic() {
+                    return false
+                }
+            }
+            while true {
+                var sym: u32 = 0
+                if !ppgDecodeSym(ppgLitCnt[..], ppgLitSym[..], &mut sym) {
+                    return false
+                }
+                if sym < 256u32 {
+                    if *outPos >= out.len {
+                        ppgErr = "output buffer exceeded"
+                        return false
+                    }
+                    out[*outPos] = sym as u8
+                    * outPos += 1
+                } else if sym == 256u32 {
+                    break
+                } else {
+                    if sym > 285u32 {
+                        ppgErr = "invalid length symbol"
+                        return false
+                    }
+                    var copyLen = ppgLenBase(sym)
+                    let lextra = ppgLenExtra(sym)
+                    if lextra > 0u32 {
+                        var ev: u32 = 0
+                        if !ppgReadBits(lextra, &mut ev) {
+                            return false
+                        }
+                        copyLen += ev as usize
+                    }
+                    var dsym: u32 = 0
+                    if !ppgDecodeSym(ppgDistCnt[..], ppgDistSym[..], &mut dsym) {
+                        return false
+                    }
+                    if dsym > 29u32 {
+                        ppgErr = "invalid distance symbol"
+                        return false
+                    }
+                    var dist = ppgDistBase(dsym)
+                    let dextra = ppgDistExtra(dsym)
+                    if dextra > 0u32 {
+                        var dev: u32 = 0
+                        if !ppgReadBits(dextra, &mut dev) {
+                            return false
+                        }
+                        dist += dev as usize
+                    }
+                    if dist == 0 || dist > *outPos - memberStart {
+                        ppgErr = "invalid back-reference distance"
+                        return false
+                    }
+                    if copyLen > out.len - *outPos {
+                        ppgErr = "output buffer exceeded"
+                        return false
+                    }
+                    for k in 0..copyLen {
+                        out[*outPos] = out[*outPos - dist]
+                        * outPos += 1
+                    }
+                }
+            }
+        } else {
+            ppgErr = "reserved deflate block type"
+            return false
+        }
+    }
+    ppgAlignByte()
+    return true
+}
+
+func ppgUnpackGzip(src: []u8, out: []mut u8, outLen: &mut usize) -> bool {
+    ppgCrcInit()
+    ppgData = src
+    ppgPos = 0
+    ppgBitBuf = 0u64
+    ppgBitCnt = 0u32
+    ppgErr = ""
+    * outLen = 0
+    if src.len == 0 {
+        ppgErr = "empty gzip stream"
+        return false
+    }
+    while ppgPos < src.len {
+        let headStart = ppgPos
+        if src.len - ppgPos < 10 {
+            ppgErr = "truncated gzip header"
+            return false
+        }
+        if src[ppgPos] != 0x1fu8 || src[ppgPos + 1] != 0x8bu8 {
+            ppgErr = "bad gzip magic"
+            return false
+        }
+        if src[ppgPos + 2] != 8u8 {
+            ppgErr = "unsupported gzip method"
+            return false
+        }
+        let flg = src[ppgPos + 3]
+        if (flg & 0xe0u8) != 0u8 {
+            ppgErr = "reserved gzip header flags"
+            return false
+        }
+        ppgPos += 10
+        if (flg & 0x04u8) != 0u8 {
+            if src.len - ppgPos < 2 {
+                ppgErr = "truncated gzip extra field"
+                return false
+            }
+            let xlen = ppgU16LE(src, ppgPos) as usize
+            ppgPos += 2
+            if xlen > src.len - ppgPos {
+                ppgErr = "truncated gzip extra data"
+                return false
+            }
+            ppgPos += xlen
+        }
+        if (flg & 0x08u8) != 0u8 {
+            while ppgPos < src.len && src[ppgPos] != 0u8 {
+                ppgPos += 1
+            }
+            if ppgPos >= src.len {
+                ppgErr = "unterminated gzip filename"
+                return false
+            }
+            ppgPos += 1
+        }
+        if (flg & 0x10u8) != 0u8 {
+            while ppgPos < src.len && src[ppgPos] != 0u8 {
+                ppgPos += 1
+            }
+            if ppgPos >= src.len {
+                ppgErr = "unterminated gzip comment"
+                return false
+            }
+            ppgPos += 1
+        }
+        if (flg & 0x02u8) != 0u8 {
+            if src.len - ppgPos < 2 {
+                ppgErr = "truncated gzip header crc"
+                return false
+            }
+            let want = ppgU16LE(src, ppgPos)
+            let got = (ppgCrcUpdate(0xffffffffu32, src[headStart..ppgPos]) ^ 0xffffffffu32) & 0xffffu32
+            if got != want {
+                ppgErr = "gzip header crc mismatch"
+                return false
+            }
+            ppgPos += 2
+        }
+        ppgBitBuf = 0u64
+        ppgBitCnt = 0u32
+        let memberStart = *outLen
+        if !ppgInflateMember(out, memberStart, outLen) {
+            return false
+        }
+        // Any unread whole bytes in ppgBitBuf must be pushed back before trailer.
+        let back = (ppgBitCnt / 8u32) as usize
+        if back > ppgPos {
+            ppgErr = "invalid trailer alignment"
+            return false
+        }
+        ppgPos -= back
+        ppgBitBuf = 0u64
+        ppgBitCnt = 0u32
+        if src.len - ppgPos < 8 {
+            ppgErr = "truncated gzip trailer"
+            return false
+        }
+        let wantCrc = ppgU32LE(src, ppgPos)
+        let wantSize = ppgU32LE(src, ppgPos + 4)
+        ppgPos += 8
+        let gotCrc = ppgCrcUpdate(0xffffffffu32, out[memberStart..* outLen]) ^ 0xffffffffu32
+        if gotCrc != wantCrc {
+            ppgErr = "gzip crc32 mismatch"
+            return false
+        }
+        let gotSize = ((*outLen - memberStart) as u64 & 0xffffffffu64) as u32
+        if gotSize != wantSize {
+            ppgErr = "gzip size mismatch"
+            return false
+        }
+    }
+    return true
+}
+
+// --- Native pure-Kuda `kuda pprof top [-n N] [--cum] [--json] <file.prof>` ---
+const (
+    PpdMaxStr: usize = 8192
+    PpdMaxFn: usize = 4096
+    PpdFnHashSize: usize = 8192
+    PpdMaxLoc: usize = 16384
+    PpdLocHashSize: usize = 32768
+    PpdMaxSamples: usize = 16384
+    PpdMaxSampleLocs: usize = 65536
+)
+
+var ppdStrOff: [8192]u32
+
+var ppdStrLen: [8192]u32
+
+var ppdStrCount: usize
+
+var ppdFnID: [4096]u64
+
+var ppdFnNameIdx: [4096]u32
+
+var ppdFnSysIdx: [4096]u32
+
+var ppdFnFileIdx: [4096]u32
+
+var ppdFnCount: usize
+
+var ppdFnHash: [8192]u32
+
+var ppdLocID: [16384]u64
+
+var ppdLocFnID: [16384]u64
+
+var ppdLocLine: [16384]u32
+
+var ppdLocCount: usize
+
+var ppdLocHash: [32768]u32
+
+var ppdSampleLoc: [65536]u64
+
+var ppdSampleLocStart: [16384]u32
+
+var ppdSampleLocLen: [16384]u16
+
+var ppdSampleLocCount: usize
+
+var ppdSampleVal0: [16384]i64
+
+var ppdSampleVal1: [16384]i64
+
+var ppdSampleHas1: [16384]bool
+
+var ppdSampleCount: usize
+
+var ppdFlatVal: [4096]i64
+
+var ppdFlatSamp: [4096]i64
+
+var ppdCumVal: [4096]i64
+
+var ppdCumSamp: [4096]i64
+
+var ppdSeenGen: [4096]u32
+
+var ppdOrder: [4096]u32
+
+var ppdType0: u64
+
+var ppdUnit0: u64
+
+var ppdType1: u64
+
+var ppdUnit1: u64
+
+var ppdTypeCount: usize
+
+var ppdDurationNs: u64
+
+var ppdPeriod: u64
+
+var ppdTruncated: bool
+
+func ppdReset() {
+    ppdStrCount = 0
+    ppdFnCount = 0
+    ppdLocCount = 0
+    ppdSampleLocCount = 0
+    ppdSampleCount = 0
+    ppdType0 = 0
+    ppdUnit0 = 0
+    ppdType1 = 0
+    ppdUnit1 = 0
+    ppdTypeCount = 0
+    ppdDurationNs = 0
+    ppdPeriod = 0
+    ppdTruncated = false
+    for i in 0..PpdFnHashSize {
+        ppdFnHash[i] = 0
+    }
+    for i in 0..PpdLocHashSize {
+        ppdLocHash[i] = 0
+    }
+}
+
+func ppdReadVarint(data: []u8, pos: &mut usize, end: usize, out: &mut u64) -> bool {
+    var result: u64 = 0
+    var shift: u64 = 0
+    while true {
+        if *pos >= end || shift >= 64 {
+            return false
+        }
+        let b = data[*pos]
+        * pos += 1
+        result |= ((b & 127) as u64) << shift
+        if (b & 128) == 0 {
+            *out = result
+            return true
+        }
+        shift += 7
+    }
+    return false
+}
+
+func ppdSkipField(data: []u8, pos: &mut usize, end: usize, wire: u64) -> bool {
+    if wire == 0 {
+        var dummy: u64 = 0
+        return ppdReadVarint(data, pos, end, &mut dummy)
+    }
+    if wire == 1 {
+        if end - *pos < 8 {
+            return false
+        }
+        * pos += 8
+        return true
+    }
+    if wire == 2 {
+        var n: u64 = 0
+        if !ppdReadVarint(data, pos, end, &mut n) {
+            return false
+        }
+        if n > (end - *pos) as u64 {
+            return false
+        }
+        * pos += n as usize
+        return true
+    }
+    if wire == 5 {
+        if end - *pos < 4 {
+            return false
+        }
+        * pos += 4
+        return true
+    }
+    return false
+}
+
+func ppdFnInsert(id: u64, idx: usize) {
+    var h = (id * 11400714819323198485) >> 51
+    var probes: usize = 0
+    while probes < PpdFnHashSize {
+        let slot = ppdFnHash[h]
+        if slot == 0 {
+            ppdFnHash[h] = (idx + 1) as u32
+            return
+        }
+        if ppdFnID[(slot - 1) as usize] == id {
+            ppdFnHash[h] = (idx + 1) as u32
+            return
+        }
+        h = (h + 1) & (PpdFnHashSize - 1)
+        probes += 1
+    }
+}
+
+func ppdFnLookup(id: u64) -> usize {
+    if id == 0 {
+        return PpdMaxFn
+    }
+    var h = (id * 11400714819323198485) >> 51
+    var probes: usize = 0
+    while probes < PpdFnHashSize {
+        let slot = ppdFnHash[h]
+        if slot == 0 {
+            return PpdMaxFn
+        }
+        let idx = (slot - 1) as usize
+        if ppdFnID[idx] == id {
+            return idx
+        }
+        h = (h + 1) & (PpdFnHashSize - 1)
+        probes += 1
+    }
+    return PpdMaxFn
+}
+
+func ppdLocInsert(id: u64, idx: usize) {
+    var h = (id * 11400714819323198485) >> 49
+    var probes: usize = 0
+    while probes < PpdLocHashSize {
+        let slot = ppdLocHash[h]
+        if slot == 0 {
+            ppdLocHash[h] = (idx + 1) as u32
+            return
+        }
+        if ppdLocID[(slot - 1) as usize] == id {
+            ppdLocHash[h] = (idx + 1) as u32
+            return
+        }
+        h = (h + 1) & (PpdLocHashSize - 1)
+        probes += 1
+    }
+}
+
+func ppdLocLookup(id: u64) -> usize {
+    if id == 0 {
+        return PpdMaxLoc
+    }
+    var h = (id * 11400714819323198485) >> 49
+    var probes: usize = 0
+    while probes < PpdLocHashSize {
+        let slot = ppdLocHash[h]
+        if slot == 0 {
+            return PpdMaxLoc
+        }
+        let idx = (slot - 1) as usize
+        if ppdLocID[idx] == id {
+            return idx
+        }
+        h = (h + 1) & (PpdLocHashSize - 1)
+        probes += 1
+    }
+    return PpdMaxLoc
+}
+
+func ppdStrAt(data: []u8, idx: u64) -> str {
+    if idx >= ppdStrCount as u64 {
+        return ""
+    }
+    let off = ppdStrOff[idx as usize] as usize
+    let n = ppdStrLen[idx as usize] as usize
+    if off > data.len || n > data.len - off {
+        return ""
+    }
+    return data[off..off + n].as_str()
+}
+
+func ppdFnDisplayName(data: []u8, idx: usize) -> str {
+    let name = ppdStrAt(data, ppdFnNameIdx[idx] as u64)
+    if name != "" {
+        return name
+    }
+    let sysName = ppdStrAt(data, ppdFnSysIdx[idx] as u64)
+    if sysName != "" {
+        return sysName
+    }
+    return "<unknown>"
+}
+
+func ppdParseValueType(data: []u8, start: usize, end: usize, outType: &mut u64, outUnit: &mut u64) -> bool {
+    var p = start
+    while p < end {
+        var tag: u64 = 0
+        if !ppdReadVarint(data, &mut p, end, &mut tag) {
+            return false
+        }
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, outType) {
+                return false
+            }
+        } else if field == 2 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, outUnit) {
+                return false
+            }
+        } else if !ppdSkipField(data, &mut p, end, wire) {
+            return false
+        }
+    }
+    return true
+}
+
+func ppdParseSample(data: []u8, start: usize, end: usize) -> bool {
+    var p = start
+    let locStart = ppdSampleLocCount
+    var locLen: usize = 0
+    var val0: i64 = 0
+    var val1: i64 = 0
+    var valCount: usize = 0
+    while p < end {
+        var tag: u64 = 0
+        if !ppdReadVarint(data, &mut p, end, &mut tag) {
+            return false
+        }
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 0 {
+            var lid: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut lid) {
+                return false
+            }
+            if ppdSampleLocCount < PpdMaxSampleLocs && locLen < 65535 {
+                ppdSampleLoc[ppdSampleLocCount] = lid
+                ppdSampleLocCount += 1
+                locLen += 1
+            } else {
+                ppdTruncated = true
+            }
+        } else if field == 1 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            while p < subEnd {
+                var lid: u64 = 0
+                if !ppdReadVarint(data, &mut p, subEnd, &mut lid) {
+                    return false
+                }
+                if ppdSampleLocCount < PpdMaxSampleLocs && locLen < 65535 {
+                    ppdSampleLoc[ppdSampleLocCount] = lid
+                    ppdSampleLocCount += 1
+                    locLen += 1
+                } else {
+                    ppdTruncated = true
+                }
+            }
+        } else if field == 2 && wire == 0 {
+            var v: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut v) {
+                return false
+            }
+            if valCount == 0 {
+                val0 = v as i64
+            } else if valCount == 1 {
+                val1 = v as i64
+            }
+            valCount += 1
+        } else if field == 2 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            while p < subEnd {
+                var v: u64 = 0
+                if !ppdReadVarint(data, &mut p, subEnd, &mut v) {
+                    return false
+                }
+                if valCount == 0 {
+                    val0 = v as i64
+                } else if valCount == 1 {
+                    val1 = v as i64
+                }
+                valCount += 1
+            }
+        } else if !ppdSkipField(data, &mut p, end, wire) {
+            return false
+        }
+    }
+    if ppdSampleCount < PpdMaxSamples {
+        let idx = ppdSampleCount
+        ppdSampleLocStart[idx] = locStart as u32
+        ppdSampleLocLen[idx] = locLen as u16
+        ppdSampleVal0[idx] = val0
+        ppdSampleVal1[idx] = val1
+        ppdSampleHas1[idx] = valCount >= 2
+        ppdSampleCount += 1
+    } else {
+        ppdTruncated = true
+    }
+    return true
+}
+
+func ppdParseLine(data: []u8, start: usize, end: usize, outFn: &mut u64, outLine: &mut u64) -> bool {
+    var p = start
+    while p < end {
+        var tag: u64 = 0
+        if !ppdReadVarint(data, &mut p, end, &mut tag) {
+            return false
+        }
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, outFn) {
+                return false
+            }
+        } else if field == 2 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, outLine) {
+                return false
+            }
+        } else if !ppdSkipField(data, &mut p, end, wire) {
+            return false
+        }
+    }
+    return true
+}
+
+func ppdParseLocation(data: []u8, start: usize, end: usize) -> bool {
+    var p = start
+    var id: u64 = 0
+    var fnID: u64 = 0
+    var lineNum: u64 = 0
+    var hasLine = false
+    while p < end {
+        var tag: u64 = 0
+        if !ppdReadVarint(data, &mut p, end, &mut tag) {
+            return false
+        }
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut id) {
+                return false
+            }
+        } else if field == 4 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            if !hasLine {
+                if !ppdParseLine(data, p, subEnd, &mut fnID, &mut lineNum) {
+                    return false
+                }
+                hasLine = true
+            }
+            p = subEnd
+        } else if !ppdSkipField(data, &mut p, end, wire) {
+            return false
+        }
+    }
+    if id != 0 {
+        if ppdLocCount < PpdMaxLoc {
+            let idx = ppdLocCount
+            ppdLocID[idx] = id
+            ppdLocFnID[idx] = fnID
+            ppdLocLine[idx] = lineNum as u32
+            ppdLocInsert(id, idx)
+            ppdLocCount += 1
+        } else {
+            ppdTruncated = true
+        }
+    }
+    return true
+}
+
+func ppdParseFunction(data: []u8, start: usize, end: usize) -> bool {
+    var p = start
+    var id: u64 = 0
+    var nameIdx: u64 = 0
+    var sysIdx: u64 = 0
+    var fileIdx: u64 = 0
+    while p < end {
+        var tag: u64 = 0
+        if !ppdReadVarint(data, &mut p, end, &mut tag) {
+            return false
+        }
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut id) {
+                return false
+            }
+        } else if field == 2 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut nameIdx) {
+                return false
+            }
+        } else if field == 3 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut sysIdx) {
+                return false
+            }
+        } else if field == 4 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut fileIdx) {
+                return false
+            }
+        } else if !ppdSkipField(data, &mut p, end, wire) {
+            return false
+        }
+    }
+    if id != 0 {
+        if ppdFnCount < PpdMaxFn {
+            let idx = ppdFnCount
+            ppdFnID[idx] = id
+            ppdFnNameIdx[idx] = nameIdx as u32
+            ppdFnSysIdx[idx] = sysIdx as u32
+            ppdFnFileIdx[idx] = fileIdx as u32
+            ppdFnInsert(id, idx)
+            ppdFnCount += 1
+        } else {
+            ppdTruncated = true
+        }
+    }
+    return true
+}
+
+func ppdParseProfile(data: []u8) -> bool {
+    ppdReset()
+    var p: usize = 0
+    let end = data.len
+    while p < end {
+        var tag: u64 = 0
+        if !ppdReadVarint(data, &mut p, end, &mut tag) {
+            return false
+        }
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            var t: u64 = 0
+            var u: u64 = 0
+            if !ppdParseValueType(data, p, subEnd, &mut t, &mut u) {
+                return false
+            }
+            if ppdTypeCount == 0 {
+                ppdType0 = t
+                ppdUnit0 = u
+            } else if ppdTypeCount == 1 {
+                ppdType1 = t
+                ppdUnit1 = u
+            }
+            ppdTypeCount += 1
+            p = subEnd
+        } else if field == 2 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            if !ppdParseSample(data, p, subEnd) {
+                return false
+            }
+            p = subEnd
+        } else if field == 4 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            if !ppdParseLocation(data, p, subEnd) {
+                return false
+            }
+            p = subEnd
+        } else if field == 5 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            let subEnd = p + (n as usize)
+            if !ppdParseFunction(data, p, subEnd) {
+                return false
+            }
+            p = subEnd
+        } else if field == 6 && wire == 2 {
+            var n: u64 = 0
+            if !ppdReadVarint(data, &mut p, end, &mut n) || n > (end - p) as u64 {
+                return false
+            }
+            if ppdStrCount < PpdMaxStr && p <= 0xffffffff && n <= 0xffffffffu64 {
+                ppdStrOff[ppdStrCount] = p as u32
+                ppdStrLen[ppdStrCount] = n as u32
+                ppdStrCount += 1
+            } else {
+                ppdTruncated = true
+            }
+            p += n as usize
+        } else if field == 10 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut ppdDurationNs) {
+                return false
+            }
+        } else if field == 12 && wire == 0 {
+            if !ppdReadVarint(data, &mut p, end, &mut ppdPeriod) {
+                return false
+            }
+        } else if !ppdSkipField(data, &mut p, end, wire) {
+            return false
+        }
+    }
+    return true
+}
+
+func ppdParseUint(s: str, out: &mut usize) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    var v: usize = 0
+    for i in 0..s.len {
+        let ch = s[i]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        let d = (ch - 48u8) as usize
+        if v > (1000000 - d) / 10 {
+            return false
+        }
+        v = v * 10 + d
+    }
+    * out = v
+    return true
+}
+
+func ppdFmtInt(mut buf: []mut u8, val: u64) -> str {
+    var p: usize = buf.len
+    var x = val
+    while true {
+        p -= 1
+        buf[p] = (48u8 + (x % 10u64) as u8)
+        x /= 10u64
+        if x == 0u64 {
+            break
+        }
+    }
+    return buf[p..buf.len].as_str()
+}
+
+func ppdFmtDec2(mut buf: []mut u8, whole: u64, frac: u64, unit: str) -> str {
+    var p: usize = 0
+    var tmp: [24]u8
+    let w = ppdFmtInt(tmp[..], whole)
+    for i in 0..w.len {
+        buf[p] = w[i]
+        p += 1
+    }
+    buf[p] = 46u8
+    p += 1
+    buf[p] = (48u8 + ((frac / 10u64) % 10u64) as u8)
+    p += 1
+    buf[p] = (48u8 + (frac % 10u64) as u8)
+    p += 1
+    for i in 0..unit.len {
+        buf[p] = unit[i]
+        p += 1
+    }
+    return buf[0..p].as_str()
+}
+
+func ppdFmtValue(mut buf: []mut u8, val: i64, isNanos: bool) -> str {
+    var u: u64 = 0
+    if val > 0 {
+        u = val as u64
+    }
+    if !isNanos {
+        return ppdFmtInt(buf, u)
+    }
+    if u >= 1000000000u64 {
+        let secs = u / 1000000000u64
+        let rem = ((u % 1000000000u64) + 5000000u64) / 10000000u64
+        if rem >= 100u64 {
+            return ppdFmtDec2(buf, secs + 1u64, 0u64, "s")
+        }
+        return ppdFmtDec2(buf, secs, rem, "s")
+    }
+    if u >= 1000000u64 {
+        let ms = u / 1000000u64
+        let frac = ((u % 1000000u64) + 5000u64) / 10000u64
+        if frac == 0u64 {
+            var tmp: [24]u8
+            let w = ppdFmtInt(tmp[..], ms)
+            for i in 0..w.len {
+                buf[i] = w[i]
+            }
+            buf[w.len] = 109u8
+            buf[w.len + 1] = 115u8
+            return buf[0..w.len + 2].as_str()
+        }
+        if frac >= 100u64 {
+            return ppdFmtDec2(buf, ms + 1u64, 0u64, "ms")
+        }
+        return ppdFmtDec2(buf, ms, frac, "ms")
+    }
+    if u >= 1000u64 {
+        let us = u / 1000u64
+        var tmp: [24]u8
+        let w = ppdFmtInt(tmp[..], us)
+        for i in 0..w.len {
+            buf[i] = w[i]
+        }
+        buf[w.len] = 117u8
+        buf[w.len + 1] = 115u8
+        return buf[0..w.len + 2].as_str()
+    }
+    var tmp: [24]u8
+    let w = ppdFmtInt(tmp[..], u)
+    for i in 0..w.len {
+        buf[i] = w[i]
+    }
+    buf[w.len] = 110u8
+    buf[w.len + 1] = 115u8
+    return buf[0..w.len + 2].as_str()
+}
+
+func ppdFmtPct(mut buf: []mut u8, num: i64, den: i64) -> str {
+    if den <= 0 || num <= 0 {
+        return "0.00%"
+    }
+    let bp = ((num as u64) * 10000u64 + (den as u64) / 2u64) / (den as u64)
+    return ppdFmtDec2(buf, bp / 100u64, bp % 100u64, "%")
+}
+
+func ppdPrintPctJson(num: i64, den: i64) uses /io/stdout:wo {
+    if den <= 0 || num <= 0 {
+        print("0.00")
+        return
+    }
+    let bp = ((num as u64) * 10000u64 + (den as u64) / 2u64) / (den as u64)
+    let whole = bp / 100u64
+    let frac = bp % 100u64
+    if frac < 10u64 {
+        print("{}.0{}", whole, frac)
+    } else {
+        print("{}.{}", whole, frac)
+    }
+}
+
+func ppdPrintPadRight(s: str, width: usize) uses /io/stdout:wo {
+    if s.len < width {
+        for i in 0..width - s.len {
+            print(" ")
+        }
+    }
+    print("{}", s)
+}
+
+func ppdFnLess(data: []u8, a: usize, b: usize, sortByCum: bool) -> bool {
+    var pa = ppdFlatVal[a]
+    var pb = ppdFlatVal[b]
+    var sa = ppdCumVal[a]
+    var sb = ppdCumVal[b]
+    if sortByCum {
+        pa = ppdCumVal[a]
+        pb = ppdCumVal[b]
+        sa = ppdFlatVal[a]
+        sb = ppdFlatVal[b]
+    }
+    if pa != pb {
+        return pa > pb
+    }
+    if sa != sb {
+        return sa > sb
+    }
+    let na = ppdFnDisplayName(data, a)
+    let nb = ppdFnDisplayName(data, b)
+    var n = na.len
+    if nb.len < n {
+        n = nb.len
+    }
+    for i in 0..n {
+        if na[i] != nb[i] {
+            return na[i] < nb[i]
+        }
+    }
+    return na.len < nb.len
+}
+
+func pprofCommand(cmd: usize) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 3 || os.argv(2) != "top" {
+        return usageOf(cmd)
+    }
+    var topN: usize = 20
+    var sortByCum = false
+    var asJson = false
+    var path = ""
+    var i: usize = 3
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--cum" {
+            sortByCum = true
+        } else if a == "--json" {
+            asJson = true
+        } else if a == "-n" {
+            i += 1
+            if i >= os.argc() || !ppdParseUint(os.argv(i), &mut topN) {
+                eprintln("kuda pprof: invalid -n count")
+                return 2
+            }
+        } else if a.starts_with("-") || path != "" || a == "" {
+            return usageOf(cmd)
+        } else {
+            path = a
+        }
+        i += 1
+    }
+    if path == "" {
+        return usageOf(cmd)
+    }
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        eprintln("kuda pprof: cannot open {} (error {})", path, fd.err)
+        return 2
+    }
+    let fsize = fs.fsize(fd.val)
+    if fsize.err != 0 {
+        fs.close(fd.val)
+        eprintln("kuda pprof: cannot stat {} (error {})", path, fsize.err)
+        return 2
+    }
+    if fsize.val > storage.len as u64 {
+        fs.close(fd.val)
+        eprintln("kuda pprof: {} exceeds {} bytes", path, storage.len)
+        return 2
+    }
+    let rawLen = fsize.val as usize
+    var got: usize = 0
+    while got < rawLen {
+        let chunk = fs.pread(fd.val, got as u64, storage[got..rawLen])
+        if chunk.err != 0 || chunk.val == 0 {
+            fs.close(fd.val)
+            eprintln("kuda pprof: failed to read {}", path)
+            return 2
+        }
+        got += chunk.val
+    }
+    fs.close(fd.val)
+    var protoLen = rawLen
+    if rawLen >= 2 && storage[0] == 0x1fu8 && storage[1] == 0x8bu8 {
+        if !ppgUnpackGzip(storage[0..rawLen], image[..], &mut protoLen) {
+            eprintln("kuda pprof: gzip error in {}: {}", path, ppgErr)
+            return 2
+        }
+    } else {
+        if rawLen > image.len {
+            eprintln("kuda pprof: {} exceeds {} bytes", path, image.len)
+            return 2
+        }
+        for k in 0..rawLen {
+            image[k] = storage[k]
+        }
+    }
+    let data = image[0..protoLen]
+    if !ppdParseProfile(data) {
+        eprintln("kuda pprof: invalid protobuf profile in {}", path)
+        return 2
+    }
+    let type0Name = ppdStrAt(data, ppdType0)
+    let unit0Name = ppdStrAt(data, ppdUnit0)
+    let type1Name = ppdStrAt(data, ppdType1)
+    let unit1Name = ppdStrAt(data, ppdUnit1)
+    let useVal1 = ppdTypeCount >= 2 && (type1Name == "cpu" || unit1Name == "nanoseconds")
+    var valueType = type0Name
+    var valueUnit = unit0Name
+    if useVal1 {
+        valueType = type1Name
+        valueUnit = unit1Name
+    }
+    if valueType == "" {
+        valueType = "samples"
+    }
+    if valueUnit == "" {
+        valueUnit = "count"
+    }
+    let isNanos = valueUnit == "nanoseconds"
+    for f in 0..ppdFnCount {
+        ppdFlatVal[f] = 0
+        ppdFlatSamp[f] = 0
+        ppdCumVal[f] = 0
+        ppdCumSamp[f] = 0
+        ppdSeenGen[f] = 0
+    }
+    var totalVal: i64 = 0
+    var totalSamples: i64 = 0
+    var gen: u32 = 0
+    for s in 0..ppdSampleCount {
+        let samp = ppdSampleVal0[s]
+        var val = ppdSampleVal0[s]
+        if useVal1 && ppdSampleHas1[s] {
+            val = ppdSampleVal1[s]
+        }
+        totalSamples += samp
+        totalVal += val
+        gen += 1
+        let start = ppdSampleLocStart[s] as usize
+        let count = ppdSampleLocLen[s] as usize
+        var leafDone = false
+        for k in 0..count {
+            let lid = ppdSampleLoc[start + k]
+            let lidx = ppdLocLookup(lid)
+            if lidx == PpdMaxLoc {
+                continue
+            }
+            let fidx = ppdFnLookup(ppdLocFnID[lidx])
+            if fidx == PpdMaxFn {
+                continue
+            }
+            if !leafDone {
+                ppdFlatVal[fidx] += val
+                ppdFlatSamp[fidx] += samp
+                leafDone = true
+            }
+            if ppdSeenGen[fidx] != gen {
+                ppdSeenGen[fidx] = gen
+                ppdCumVal[fidx] += val
+                ppdCumSamp[fidx] += samp
+            }
+        }
+    }
+    var activeCount: usize = 0
+    for f in 0..ppdFnCount {
+        if ppdFlatVal[f] != 0 || ppdCumVal[f] != 0 {
+            ppdOrder[activeCount] = f as u32
+            activeCount += 1
+        }
+    }
+    // Sort active functions (shell sort).
+    var gap = activeCount / 2
+    while gap > 0 {
+        for j in gap..activeCount {
+            let v = ppdOrder[j]
+            var k = j
+            while k >= gap && ppdFnLess(data, v as usize, ppdOrder[k - gap] as usize, sortByCum) {
+                ppdOrder[k] = ppdOrder[k - gap]
+                k -= gap
+            }
+            ppdOrder[k] = v
+        }
+        gap /= 2
+    }
+    var limit = activeCount
+    if topN > 0 && topN < limit {
+        limit = topN
+    }
+    if asJson {
+        var sortName = "flat"
+        if sortByCum {
+            sortName = "cum"
+        }
+        print("{\"file\":")
+        tl_print_json_str(path)
+        print(",\"type\":")
+        tl_print_json_str(valueType)
+        print(",\"unit\":")
+        tl_print_json_str(valueUnit)
+        print(",\"total\":{},\"total_samples\":{},\"duration_ns\":{},\"period_ns\":{},\"sort\":", totalVal, totalSamples, ppdDurationNs, ppdPeriod)
+        tl_print_json_str(sortName)
+        print(",\"truncated\":")
+        if ppdTruncated {
+            print("true")
+        } else {
+            print("false")
+        }
+        print(",\"rows\":[")
+        var runFlat: i64 = 0
+        for r in 0..limit {
+            let f = ppdOrder[r] as usize
+            runFlat += ppdFlatVal[f]
+            if r > 0 {
+                print(",")
+            }
+            print("{\"flat\":{},\"flat_samples\":{},\"flat_pct\":", ppdFlatVal[f], ppdFlatSamp[f])
+            ppdPrintPctJson(ppdFlatVal[f], totalVal)
+            print(",\"sum_pct\":")
+            ppdPrintPctJson(runFlat, totalVal)
+            print(",\"cum\":{},\"cum_samples\":{},\"cum_pct\":", ppdCumVal[f], ppdCumSamp[f])
+            ppdPrintPctJson(ppdCumVal[f], totalVal)
+            print(",\"function\":")
+            tl_print_json_str(ppdFnDisplayName(data, f))
+            print("}")
+        }
+        println("]}")
+        return 0
+    }
+    var vBuf: [32]u8
+    var pBuf: [32]u8
+    let totalStr = ppdFmtValue(vBuf[..], totalVal, isNanos)
+    let durStr = ppdFmtValue(pBuf[..], ppdDurationNs as i64, true)
+    println("Type: {} ({})", valueType, valueUnit)
+    if ppdDurationNs > 0u64 {
+        println("Duration: {}, Total samples = {} ({} samples)", durStr, totalStr, totalSamples)
+    } else {
+        println("Total = {} ({} samples)", totalStr, totalSamples)
+    }
+    if ppdTruncated {
+        println("Note: profile exceeded fixed table capacity; results truncated")
+    }
+    println("      flat  flat%   sum%        cum   cum%  function")
+    var runFlat: i64 = 0
+    for r in 0..limit {
+        let f = ppdOrder[r] as usize
+        runFlat += ppdFlatVal[f]
+        var b1: [32]u8
+        var b2: [32]u8
+        var b3: [32]u8
+        var b4: [32]u8
+        var b5: [32]u8
+        ppdPrintPadRight(ppdFmtValue(b1[..], ppdFlatVal[f], isNanos), 10)
+        print(" ")
+        ppdPrintPadRight(ppdFmtPct(b2[..], ppdFlatVal[f], totalVal), 6)
+        print(" ")
+        ppdPrintPadRight(ppdFmtPct(b3[..], runFlat, totalVal), 6)
+        print(" ")
+        ppdPrintPadRight(ppdFmtValue(b4[..], ppdCumVal[f], isNanos), 10)
+        print(" ")
+        ppdPrintPadRight(ppdFmtPct(b5[..], ppdCumVal[f], totalVal), 6)
+        println("  {}", ppdFnDisplayName(data, f))
+    }
+    if activeCount == 0 {
+        println("(no samples)")
+    }
+    return 0
+}
