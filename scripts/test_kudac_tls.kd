@@ -2020,6 +2020,341 @@ func building() uses /fs:rw, /proc:exec, /io/stdout:wo {
     report("unknown command does not suggest fetch", run(compiler, typo) == 2 && !str.contains(text(), "did you mean \"fetch\""))
 }
 
+func copyDer(src: []u8, dst: []mut u8) -> []mut u8 {
+    assert(src.len <= dst.len)
+    for i in 0..src.len {
+        dst[i] = src[i]
+    }
+    return dst[0..src.len]
+}
+
+func hardening() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
+    // 1. x509.readUsage rejects non-zero unused BIT STRING padding bits.
+    var badUsage: [2048]u8
+    let gBytes = copyDer(certificate(goodCert), badUsage[..])
+    var patchedUsage = false
+    for i in 0..gBytes.len - 8 {
+        if gBytes[i] == 0x55 && gBytes[i + 1] == 0x1d && gBytes[i + 2] == 0x0f {
+            // Skip OID (06 03 55 1d 0f), critical bool (01 01 ff), OCTET STRING (04 04), BIT STRING (03 02)
+            for j in i + 3..i + 16 {
+                if j + 3 < gBytes.len && gBytes[j] == 0x03 && gBytes[j + 1] == 0x02 {
+                    badUsage[j + 2] = 3
+                    badUsage[j + 3] = 0x81
+                    patchedUsage = true
+                    break
+                }
+            }
+            break
+        }
+    }
+    report("x509 fixture located KeyUsage BIT STRING", patchedUsage)
+    let rUsage = x509.Parse(gBytes)
+    report("x509.readUsage rejects non-zero unused padding bits", match rUsage {
+        x509.CertErr.Syntax => true,
+        _ => false,
+    }
+    )
+    // 2. x509.Verify rejects weak/even RSA and off-curve EC leaf keys with CertErr.Key.
+    var badEc: [2048]u8
+    let ecBytes = copyDer(certificate(goodCert), badEc[..])
+    var patchedEc = false
+    for i in 0..ecBytes.len - 70 {
+        if ecBytes[i] == 0x03 && ecBytes[i + 1] == 0x42 && ecBytes[i + 2] == 0x00 && ecBytes[i + 3] == 0x04 {
+            badEc[i + 67] ^= 0xff
+            patchedEc = true
+            break
+        }
+    }
+    report("x509 fixture located EC leaf point", patchedEc)
+    let ecChain: [2][]u8 = [ecBytes, certificate(midCert)]
+    let rEc = x509.Verify(ecChain[..], b"kuda.test", store.bytes(), 1700000000)
+    report("x509.Verify rejects off-curve EC leaf key", match rEc {
+        x509.CertErr.Key => true,
+        _ => false,
+    }
+    )
+    var badRsa: [4096]u8
+    let rsaBytes = copyDer(certificate(rsaGoodCert), badRsa[..])
+    var patchedRsa = false
+    for i in 0..rsaBytes.len - 270 {
+        if rsaBytes[i] == 0x02 && rsaBytes[i + 1] == 0x82 && rsaBytes[i + 2] == 0x01 && rsaBytes[i + 3] == 0x01 && rsaBytes[i + 4] == 0x00 {
+            badRsa[i + 260] &= 0xfe // make modulus even
+            patchedRsa = true
+            break
+        }
+    }
+    report("x509 fixture located RSA leaf modulus", patchedRsa)
+    let rsaChain: [2][]u8 = [rsaBytes, certificate(rsaMidCert)]
+    let rRsa = x509.Verify(rsaChain[..], b"kuda.test", store.bytes(), 1700000000)
+    report("x509.Verify rejects even RSA leaf key", match rRsa {
+        x509.CertErr.Key => true,
+        _ => false,
+    }
+    )
+    // 3. tls.Random works via OS CSPRNG without /fs capability.
+    let rndSrc = path("rnd_nofs.kd")
+    let rndBin = path("rnd_nofs")
+    save("rnd_nofs.kd", "pkg main\nimport std.tls\nfunc main() -> i32 {\n    var b: [32]u8\n    let r = tls.Random(b[..])\n    if r.err != 0 { return 1 }\n    var any: u8 = 0\n    for x in b { any |= x }\n    if any == 0 { return 2 }\n    return 0\n}\n")
+    let rndBuild: [4]str = ["build", "-o", rndBin, rndSrc]
+    let rndRun: [0]str = []
+    report("tls.Random works via getrandom without /fs:ro", run(compiler, rndBuild[..]) == 0 && run(rndBin, rndRun[..]) == 0)
+    if os.arm64() {
+        println("SKIP tls.Random --seal check: --seal supports linux/amd64 only")
+    } else {
+        let rndSealedBin = path("rnd_nofs_sealed")
+        let rndSealedBuild: [5]str = ["build", "--seal", "-o", rndSealedBin, rndSrc]
+        let sbRC = run(compiler, rndSealedBuild[..])
+        var srRC: i32 = -1
+        if sbRC == 0 {
+            srRC = run(rndSealedBin, rndRun[..])
+            if srRC == 71 && str.contains(text(), "seal: cannot deny file writes") {
+                println("SKIP Landlock on tls.Random --seal check: this kernel lacks Landlock ABI 3")
+                let rndSeccompBuild: [5]str = ["build", "--seal=seccomp", "-o", rndSealedBin, rndSrc]
+                let scbRC = run(compiler, rndSeccompBuild[..])
+                srRC = -1
+                if scbRC == 0 {
+                    srRC = run(rndSealedBin, rndRun[..])
+                }
+            }
+        }
+        report("tls.Random works in a --seal build", sbRC == 0 && srRC == 0)
+    }
+    // 4. tls sequence wraparound fails closed before nonce reuse.
+    var conn: tls.Conn
+    conn.phase = tls.Phase.Open
+    conn.reading.on = true
+    conn.writing.on = true
+    for i in 0..32 {
+        conn.writing.key[i] = 0x5a
+        conn.writing.secret[i] = 0x3c
+    }
+    for i in 0..12 {
+        conn.writing.iv[i] = 0x12
+    }
+    conn.writing.sequence = 0xffffffffffffffff
+    let rw = tls.Write(&mut conn, -1, b"x")
+    var wiped = true
+    for i in 0..32 {
+        if conn.writing.key[i] != 0 || conn.writing.secret[i] != 0 {
+            wiped = false
+        }
+    }
+    for i in 0..12 {
+        if conn.writing.iv[i] != 0 {
+            wiped = false
+        }
+    }
+    report("tls seal fails closed and wipes keys at u64::MAX sequence", (match rw {
+        tls.TlsErr.Unexpected => true,
+        _ => false,
+    }
+    ) && wiped)
+    conn.phase = tls.Phase.Open
+    conn.reading.on = true
+    conn.writing.on = true
+    for i in 0..32 {
+        conn.reading.key[i] = 0x44
+        conn.writing.key[i] = 0x77
+    }
+    conn.reading.sequence = 0xffffffffffffffff
+    var fakeRec: [22]u8
+    fakeRec[0] = 23
+    fakeRec[1] = 3
+    fakeRec[2] = 3
+    fakeRec[3] = 0
+    fakeRec[4] = 17
+    let rr = tls.Take(&mut conn, fakeRec[..])
+    var bothCleared = !conn.reading.on && !conn.writing.on && conn.phase == tls.Phase.Failed
+    for i in 0..32 {
+        if conn.reading.key[i] != 0 || conn.writing.key[i] != 0 {
+            bothCleared = false
+        }
+    }
+    report("tls open fails closed and wipes both keys at u64::MAX sequence", (match rr {
+        tls.TlsErr.Unexpected => true,
+        _ => false,
+    }
+    ) && bothCleared)
+    // 5. DNS peer IP+port validation (unit + real loopback UDP IPv4/IPv6).
+    let httpsFile = fs.open_ro("stdlib/https.kd")
+    if httpsFile.err != 0 {
+        println("SKIP DNS loopback tests: stdlib/https.kd not in cwd")
+        return
+    }
+    var httpsBuf: [65536]u8
+    let hSize = fs.fsize(httpsFile.val)
+    let hRead = fs.pread(httpsFile.val, 0, httpsBuf[0..hSize.val as usize])
+    fs.close(httpsFile.val)
+    if hSize.err != 0 || hRead.err != 0 || hRead.val == 0 {
+        report("read stdlib/https.kd for DNS loopback test", false)
+        return
+    }
+    let hText = httpsBuf[0..hRead.val].as_str()
+    let pkgLine = "pkg std.https"
+    var pkgAt: usize = 0
+    while pkgAt + pkgLine.len <= hText.len && str.slice(hText, pkgAt, pkgAt + pkgLine.len) != pkgLine {
+        pkgAt += 1
+    }
+    guard pkgAt + pkgLine.len <= hText.len else {
+        report("locate pkg std.https in stdlib/https.kd", false)
+        return
+    }
+    let dnsSrc = path("dns_check.kd")
+    let dnsBin = path("dns_check")
+    let dnsMain = """
+
+func makeReply(asked: []u8, txid0: u8, txid1: u8, a0: u8, out: []mut u8) -> usize {
+    for i in 0..asked.len { out[i] = asked[i] }
+    out[0] = txid0
+    out[1] = txid1
+    out[2] = 0x81
+    out[3] = 0x80
+    out[6] = 0
+    out[7] = 1
+    var n = asked.len
+    out[n] = 0xc0
+    out[n + 1] = 0x0c
+    out[n + 2] = 0
+    out[n + 3] = 1
+    out[n + 4] = 0
+    out[n + 5] = 1
+    out[n + 6] = 0
+    out[n + 7] = 0
+    out[n + 8] = 0
+    out[n + 9] = 60
+    out[n + 10] = 0
+    out[n + 11] = 4
+    out[n + 12] = a0
+    out[n + 13] = 2
+    out[n + 14] = 3
+    out[n + 15] = 4
+    return n + 16
+}
+
+func main() -> i32 uses /net:rw, /io/stdout:wo {
+    // Exact parsePeer checks (IPv4 prefix spoofing, IPv6 compression/expanded match).
+    var ipA: [16]u8
+    var ipB: [16]u8
+    var sA = false
+    var sB = false
+    var pA: u32 = 0
+    var pB: u32 = 0
+    var dummyList: Addresses
+    if !parsePeer(b"127.0.0.1:53", &mut ipA, &mut sA, &mut pA) || pA != 53 || sA { return 10 }
+    if !parsePeer(b"127.0.0.1:53000", &mut ipB, &mut sB, &mut pB) || pB != 53000 || pA == pB { return 11 }
+    if !parsePeer(b"[::1]:53", &mut ipA, &mut sA, &mut pA) || !sA || pA != 53 { return 12 }
+    if !parsePeer(b"[0:0:0:0:0:0:0:1]:53", &mut ipB, &mut sB, &mut pB) || !sB || pB != 53 || !sameIP(&ipA, &ipB, true) { return 13 }
+    if !parsePeer(b"[0:0:0:0:0:0:0:1]:5300", &mut ipB, &mut sB, &mut pB) || pB == 53 { return 14 }
+    if !parsePeer(b"[0:0:0:0:0:0:0:2]:53", &mut ipB, &mut sB, &mut pB) || sameIP(&ipA, &ipB, true) { return 15 }
+    if parsePeer(b"01.2.3.4:53", &mut ipA, &mut sA, &mut pA) { return 16 }
+    if parsePeer(b"[1:2:3:4:5:6:7:8::]:53", &mut ipA, &mut sA, &mut pA) { return 17 }
+    if parsePeer(b"127.0.0.1:65536", &mut ipA, &mut sA, &mut pA) { return 18 }
+    if !parsePeer(b"[::ffff:127.0.0.1]:53", &mut ipA, &mut sA, &mut pA) || !sA || pA != 53 { return 19 }
+    if !parsePeer(b"[0:0:0:0:0:ffff:7f00:1]:53", &mut ipB, &mut sB, &mut pB) || !sameIP(&ipA, &ipB, true) { return 25 }
+    if askPort(b"127.0.0.1", 65536, b"", &mut dummyList) { return 26 }
+    // Real loopback UDP IPv4 server: spoofed port + wrong TXID rejected, valid accepted.
+    let srv4 = net.udp_bind("127.0.0.1:0")
+    if srv4.err != 0 { return 20 }
+    defer net.close(srv4.val)
+    let spoof4 = net.udp_bind("127.0.0.1:0")
+    if spoof4.err != 0 { return 21 }
+    defer net.close(spoof4.val)
+    let srvPortRes = net.local_port(srv4.val)
+    if srvPortRes.err != 0 || srvPortRes.val == 0 { return 22 }
+    let srvPort = srvPortRes.val as u32
+    var asked: [300]u8
+    let id: [2]u8 = [0xab, 0xcd]
+    let qLen = question(b"kuda.test", id[..], &mut asked)
+    let q = asked[0..qLen]
+    let done4 = chan<i32>(1)
+    var list4: Addresses
+    par {
+        {
+            let ok = askPort(b"127.0.0.1", srvPort, q, &mut list4)
+            if !ok || list4.n != 4 || list4.b[0] != 1 || list4.b[1] != 2 || list4.b[2] != 3 || list4.b[3] != 4 {
+                done4 <- 1
+            } else {
+                done4 <- 0
+            }
+        }
+        {
+            var req: [512]u8
+            var cli: [64]u8
+            let r = net.udp_recv_from(srv4.val, req[..], cli[..], 2000)
+            if r.err == 0 {
+                var cliLen: usize = 0
+                while cliLen < cli.len && cli[cliLen] != 0 { cliLen += 1 }
+                let cliAddr = cli[0..cliLen].as_str()
+                var badPort: [512]u8
+                let n1 = makeReply(q, 0xab, 0xcd, 9, badPort[..])
+                let _s1 = net.udp_send_to(spoof4.val, cliAddr, badPort[0..n1])
+                var badTx: [512]u8
+                let n2 = makeReply(q, 0xde, 0xad, 8, badTx[..])
+                let _s2 = net.udp_send_to(srv4.val, cliAddr, badTx[0..n2])
+                var good: [512]u8
+                let n3 = makeReply(q, 0xab, 0xcd, 1, good[..])
+                let _s3 = net.udp_send_to(srv4.val, cliAddr, good[0..n3])
+            }
+        }
+    }
+    if (<-done4) != 0 { return 23 }
+    // Also check real IPv6 loopback UDP when available.
+    let srv6 = net.udp_bind("[::1]:0")
+    if srv6.err == 0 {
+        defer net.close(srv6.val)
+        let spoof6 = net.udp_bind("[::1]:0")
+        if spoof6.err == 0 {
+            defer net.close(spoof6.val)
+            let p6 = net.local_port(srv6.val)
+            if p6.err == 0 && p6.val != 0 {
+                let srv6Port = p6.val as u32
+                let done6 = chan<i32>(1)
+                var list6: Addresses
+                par {
+                    {
+                        let ok6 = askPort(b"::1", srv6Port, q, &mut list6)
+                        if !ok6 || list6.n != 4 || list6.b[0] != 1 || list6.b[1] != 2 || list6.b[2] != 3 || list6.b[3] != 4 {
+                            done6 <- 1
+                        } else {
+                            done6 <- 0
+                        }
+                    }
+                    {
+                        var req6: [512]u8
+                        var cli6: [64]u8
+                        let r6 = net.udp_recv_from(srv6.val, req6[..], cli6[..], 2000)
+                        if r6.err == 0 {
+                            var cliLen6: usize = 0
+                            while cliLen6 < cli6.len && cli6[cliLen6] != 0 { cliLen6 += 1 }
+                            let cliAddr6 = cli6[0..cliLen6].as_str()
+                            var badPort6: [512]u8
+                            let m1 = makeReply(q, 0xab, 0xcd, 9, badPort6[..])
+                            let _t1 = net.udp_send_to(spoof6.val, cliAddr6, badPort6[0..m1])
+                            var badTx6: [512]u8
+                            let m2 = makeReply(q, 0x11, 0x22, 8, badTx6[..])
+                            let _t2 = net.udp_send_to(srv6.val, cliAddr6, badTx6[0..m2])
+                            var good6: [512]u8
+                            let m3 = makeReply(q, 0xab, 0xcd, 1, good6[..])
+                            let _t3 = net.udp_send_to(srv6.val, cliAddr6, good6[0..m3])
+                        }
+                    }
+                }
+                if (<-done6) != 0 { return 24 }
+            }
+        }
+    }
+    return 0
+}
+"""
+    let patchedHttps = cat(str.slice(hText, 0, pkgAt), cat("pkg main", cat(str.slice(hText, pkgAt + pkgLine.len, hText.len), dnsMain)))
+    save("dns_check.kd", patchedHttps)
+    let dnsBuild: [4]str = ["build", "-o", dnsBin, dnsSrc]
+    let dBuildRC = run(compiler, dnsBuild[..])
+    let dnsRun: [0]str = []
+    let dRunRC = run(dnsBin, dnsRun[..])
+    report("DNS source IP+port+TXID validation (unit + loopback UDP)", dBuildRC == 0 && dRunRC == 0)
+}
+
 func suite() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     store = cat(pem(rootCert), pem(rsaRootCert))
     curve25519()
@@ -2037,6 +2372,7 @@ func suite() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     opened()
     loopback()
     building()
+    hardening()
 }
 
 func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {

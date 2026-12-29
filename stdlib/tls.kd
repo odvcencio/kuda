@@ -119,6 +119,8 @@ struct Conn {
     changed: bool,
     // The server sent its one change_cipher_spec record.
     spec: bool,
+    // Suppress sending a fatal alert on the next stop() (e.g. write-side failure).
+    noAlert: bool,
 }
 
 const (
@@ -138,10 +140,15 @@ const (
     SCHEMES: []u8 = b"\x00\x0c\x04\x03\x05\x03\x08\x04\x08\x05\x04\x01\x05\x01"
 )
 
+const MAX_SEQUENCE: u64 = 0xffffffffffffffff
+
+var wipeFence: i64
+
 func wipe(b: []mut u8) {
     for i in 0..b.len {
         b[i] = 0
     }
+    atomic.store_i64(&mut wipeFence, 0)
 }
 
 // ── Key schedule (RFC 5869 and RFC 8446, section 7) ──────────────────────────
@@ -267,11 +274,11 @@ func setKeys(k: &mut Keys, secret: []u8) -> void ! TlsErr {
 // The key after a KeyUpdate message.
 func update(k: &mut Keys) -> void ! TlsErr {
     var secret: [32]u8
+    defer wipe(secret[..])
     if !ExpandLabel(k.secret[..], b"traffic upd", b"", secret[..]) {
         fail TlsErr.Unexpected
     }
     setKeys(k, secret[..])?
-    wipe(secret[..])
 }
 
 func digest(c: &Conn, out: &mut [32]u8) {
@@ -310,11 +317,17 @@ func queue(c: &mut Conn, kind: u8, data: []u8) -> void ! TlsErr {
 }
 
 func seal(k: &mut Keys, header: []u8, body: []mut u8) -> void ! TlsErr {
+    if k.sequence == MAX_SEQUENCE {
+        clearKeys(k)
+        fail TlsErr.Unexpected
+    }
     var nonce: [12]u8
     RecordNonce(k.iv[..], k.sequence, nonce[..])
     if !aead.Seal(k.key[..], nonce[..], header, body) {
+        wipe(nonce[..])
         fail TlsErr.TooLarge
     }
+    wipe(nonce[..])
     k.sequence += 1
 }
 
@@ -427,6 +440,7 @@ func Clear(c: &mut Conn) {
     c.idle = 0
     c.changed = false
     c.spec = false
+    c.noAlert = false
     c.keyKind = x509.KeyKind.Other
 }
 
@@ -739,7 +753,11 @@ func keyUpdate(c: &mut Conn, body: []u8) -> void ! TlsErr {
     update(&mut c.reading)?
     c.changed = true
     if body[0] == 1 {
-        queue(c, HANDSHAKE, b"\x18\x00\x00\x01\x00")?
+        let qr = queue(c, HANDSHAKE, b"\x18\x00\x00\x01\x00")
+        if qr.err != 0 {
+            c.noAlert = true
+        }
+        qr?
         update(&mut c.writing)?
     }
 }
@@ -877,9 +895,17 @@ func open(c: &mut Conn, n: usize) -> void ! (TlsErr | x509.CertErr) {
         if kind != DATA || n < 17 {
             fail TlsErr.Record
         }
+        if c.reading.sequence == MAX_SEQUENCE {
+            clearKeys(&mut c.reading)
+            clearKeys(&mut c.writing)
+            c.noAlert = true
+            fail TlsErr.Unexpected
+        }
         var nonce: [12]u8
         RecordNonce(c.reading.iv[..], c.reading.sequence, nonce[..])
-        if !aead.Open(c.reading.key[..], nonce[..], c.record[0..HEADER], body) {
+        let opened = aead.Open(c.reading.key[..], nonce[..], c.record[0..HEADER], body)
+        wipe(nonce[..])
+        if !opened {
             fail TlsErr.BadRecord
         }
         c.reading.sequence += 1
@@ -934,7 +960,12 @@ func Take(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr) {
     for i in 0..record.len {
         c.record[i] = record[i]
     }
-    accept(c, n)?
+    let r = accept(c, n)
+    if r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+    }
+    r?
 }
 
 // Data copies application data that has arrived and returns its size. It is 0
@@ -956,17 +987,10 @@ func IsOpen(c: &Conn) -> bool {
 }
 
 // ── Sockets ──────────────────────────────────────────────────────────────────
-// Fill `out` from the random source of the system.
-func Random(out: []mut u8) -> void ! TlsErr uses /fs:ro {
-    let f = fs.open_ro("/dev/urandom")
-    if f.err != 0 {
-        fail TlsErr.Random
-    }
-    // A device has no size. A file in its place has one, and is not random.
-    let size = fs.fsize(f.val)
-    let got = fs.pread(f.val, 0, out)
-    fs.close(f.val)
-    if size.err != 0 || size.val != 0 || got.err != 0 || got.val != out.len {
+// Fill `out` from the OS CSPRNG (getrandom on Linux, getentropy on macOS).
+func Random(out: []mut u8) -> void ! TlsErr {
+    let r = os.random(out)
+    if r.err != 0 {
         fail TlsErr.Random
     }
 }
@@ -1099,10 +1123,18 @@ func Read(c: &mut Conn, fd: i32, out: []mut u8) -> usize ! (TlsErr | x509.CertEr
         let until = clock.mono_ns() + (c.timeout as u64) * 1000000
         let r = receive(c, fd, until)
         if r.err != 0 {
-            stop(c, fd, alertFor(r))
+            var code = alertFor(r)
+            if c.noAlert {
+                code = 0
+            }
+            stop(c, fd, code)
         }
         r?
-        flush(c, fd, until)?
+        let rFlush = flush(c, fd, until)
+        if rFlush.err != 0 {
+            stop(c, fd, 0)
+        }
+        rFlush?
     }
     return 0
 }
@@ -1119,8 +1151,16 @@ func Write(c: &mut Conn, fd: i32, data: []u8) -> void ! (TlsErr | Errno) uses /n
         if end > data.len {
             end = data.len
         }
-        queue(c, DATA, data[at..end])?
-        flush(c, fd, until)?
+        let qr = queue(c, DATA, data[at..end])
+        if qr.err != 0 {
+            stop(c, fd, 0)
+        }
+        qr?
+        let fr = flush(c, fd, until)
+        if fr.err != 0 {
+            stop(c, fd, 0)
+        }
+        fr?
         at = end
     }
 }
