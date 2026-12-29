@@ -1,0 +1,145 @@
+pkg main
+
+// Calls from a program for macOS into libSystem. Apple keeps the functions
+// of this library stable from one macOS to the next, and not the numbers of
+// the kernel calls below them.
+//
+// Each function that the program calls has one word in the segment
+// __DATA_CONST. dyld writes the addresses there when it loads the program
+// and makes the segment read-only before the program starts. The file lists
+// the names in the form that Apple calls chained fixups: each word holds the
+// number of its name and the distance to the next word.
+const (
+    // The page of the words, 16 KiB below the text descriptors in darwin.kd.
+    Imports: usize = 0x23fc000
+    // Header, starts in the image, starts in the segment.
+    FixupHeader: usize = 80
+    // __PAGEZERO, __TEXT, __DATA_CONST, __DATA and __LINKEDIT.
+    MachSegments: usize = 5
+)
+
+// Names as in C, in the order of their first use.
+var importName: [256]str
+
+var importCount: usize
+
+// Bit for an already-imported libSystem symbol (0 if not imported or past 61).
+func importBit(name: str) -> usize {
+    for i in 0..importCount {
+        if importName[i] == name {
+            if i >= 61 {
+                return 0
+            }
+            return 1 << i
+        }
+    }
+    return 0
+}
+
+// The link address of the word for a function.
+func importWord(name: str) -> usize {
+    for i in 0..importCount {
+        if importName[i] == name {
+            return Imports + i * 8
+        }
+    }
+    if importCount == importName.len {
+        full(pos, importCount, "functions of libSystem")
+    }
+    importName[importCount] = name
+    importCount += 1
+    return Imports + importCount * 8 - 8
+}
+
+// Call a function of libSystem. Arguments and result travel in x0 to x5, as
+// in C. The function can change x0 to x17 and x30. It keeps x19 to x29. The
+// stack pointer must be a multiple of 16, as it is in every frame for macOS.
+func callLibrary(name: str) {
+    if pend.kind != 0 {
+        settle()
+    }
+    let word = importWord(name)
+    if facting {
+        let idx = (word - Imports) / 8
+        if idx >= 61 {
+            problem("too many different libSystem functions in one program")
+        }
+        noteReach(1 << idx)
+    }
+    let pages = (word >> 12) - ((Base + pc) >> 12)
+    arm(0x90000010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5)) // adrp x16, word
+    arm(0xf9400210 | (((word & 4095) >> 3) << 10)) // ldr x16, [x16, #word]
+    arm(0xd63f0200) // blr x16
+}
+
+// The body of a function mac_name in runtime/darwin.kd: call name of
+// libSystem with the arguments in the block at x7. The declared result tells
+// a C int, which leaves the upper half of x0 undefined, from a 64-bit result.
+func libraryFunction(f: usize, name: str) {
+    for i in 0..funcs[f].args {
+        arm(0xf94000e0 | ((formal[funcs[f].firstArg + i].offset / 8) << 10) | i) // ldr xi, [x7, #offset]
+    }
+    // Apple's convention passes the arguments of "..." in C on the stack.
+    let variable = name == "mac_open" || name == "mac_fcntl"
+    if variable {
+        arm(0xf81f0fe2) // str x2, [sp, #-16]!
+    }
+    callLibrary(name[4..name.len].as_str())
+    if variable {
+        arm(0x910043ff) // add sp, sp, #16
+    }
+    blockAddress()
+}
+
+func nameBytes() -> usize {
+    var n: usize = 1
+    for i in 0..importCount {
+        n += importName[i].len + 2
+    }
+    return n
+}
+
+func fixupBytes() -> usize {
+    return align(FixupHeader + importCount * 4 + nameBytes(), 8)
+}
+
+// Write the words at offset words and the list of names at offset at. Both
+// places hold zeros.
+func writeImports(words: usize, at: usize) {
+    let names = FixupHeader + importCount * 4
+    // The version is 0. Offsets count from the start of the header.
+    patch(at + 4, 32, 4)
+    patch(at + 8, FixupHeader, 4)
+    patch(at + 12, names, 4)
+    patch(at + 16, importCount, 4)
+    // DYLD_CHAINED_IMPORT: library, weak and place of the name in one word.
+    patch(at + 20, 1, 4)
+    // Only the third segment has anything to fix.
+    patch(at + 32, MachSegments, 4)
+    patch(at + 44, 24, 4)
+    // One page of 16 KiB in the form DYLD_CHAINED_PTR_64_OFFSET. The first
+    // word to fix is at its start.
+    let starts = at + 56
+    patch(starts, 24, 4)
+    patch(starts + 4, MachPage, 2)
+    patch(starts + 6, 6, 2)
+    patch(starts + 8, Imports - Base, 8)
+    patch(starts + 20, 1, 2)
+    // The first byte of the names is the empty name.
+    var place: usize = 1
+    for i in 0..importCount {
+        // Library 1 is libSystem, the only one that the file names.
+        patch(at + FixupHeader + i * 4, 1 | (place << 9), 4)
+        image[at + names + place] = 95
+        for j, c in importName[i] {
+            image[at + names + place + 1 + j] = c
+        }
+        place += importName[i].len + 2
+        // The top bit asks for a name. The distance counts units of 4 bytes.
+        var word = i | (1 << 63)
+        if i + 1 < importCount {
+            word |= (2 << 51)
+        }
+        patch(words + i * 8, word, 8)
+    }
+}

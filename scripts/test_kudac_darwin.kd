@@ -2,8 +2,9 @@
 
 // Programs for macOS on Apple Silicon (build --platform=darwin/arm64), checked
 // on Linux. Supply the standalone compiler. Each program is compiled with an
-// empty PATH. The suite reads the file format, the signature and the table of
-// literals. It runs none of these programs: README.md has the cases for a Mac.
+// empty PATH. The suite reads the file format, the signature, the table of
+// literals and the functions that the program imports from libSystem. It runs
+// none of these programs: README.md has the cases for a Mac.
 //
 // The programs in programs() are built for the machine that the suite runs on
 // and run there. With a folder as the second argument the suite does only
@@ -166,7 +167,19 @@ var dataSize: usize
 
 var literals: usize
 
+var linkAt: usize
+
 var linkSize: usize
+
+// The segment for the addresses of functions of libSystem, in memory. In the
+// file it follows __TEXT.
+var wordsAt: usize
+
+var wordsSize: usize
+
+var fixupSize: usize
+
+var importCount: usize
 
 var entry: usize
 
@@ -178,14 +191,14 @@ var uuidAt: usize
 
 // The header and every load command, with all fields that are not zero.
 func commands(name: str) -> bool uses /io/stderr:wo {
-    if bad(name, "magic", little(0, 4), 0xfeedfacf) || bad(name, "processor", little(4, 4), 0x0100000c) || bad(name, "processor subtype", little(8, 4), 0) || bad(name, "file type", little(12, 4), 2) || bad(name, "flags", little(24, 4), 0x200085) || bad(name, "number of commands", little(16, 4), 13) {
+    if bad(name, "magic", little(0, 4), 0xfeedfacf) || bad(name, "processor", little(4, 4), 0x0100000c) || bad(name, "processor subtype", little(8, 4), 0) || bad(name, "file type", little(12, 4), 2) || bad(name, "flags", little(24, 4), 0x200085) || bad(name, "number of commands", little(16, 4), 14) {
         return false
     }
-    let order: [13]u32 = [0x19, 0x19, 0x19, 0x19, 0x80000022, 2, 0xb, 0xe, 0x32, 0x80000028, 0xc, 0x1b, 0x1d]
-    let sizes: [13]usize = [72, 152, 232, 72, 48, 24, 80, 32, 24, 24, 56, 24, 16]
+    let order: [14]u32 = [0x19, 0x19, 0x19, 0x19, 0x19, 0x80000034, 2, 0xb, 0xe, 0x32, 0x80000028, 0xc, 0x1b, 0x1d]
+    let sizes: [14]usize = [72, 152, 152, 232, 72, 16, 24, 80, 32, 24, 24, 56, 24, 16]
     var at: usize = 32
-    var place: [13]usize
-    for i in 0..13 {
+    var place: [14]usize
+    for i in 0..14 {
         if bad(name, "load command", little(at, 4), order[i] as usize) || bad(name, "size of a command", little(at + 4, 4), sizes[i]) {
             return false
         }
@@ -200,12 +213,14 @@ func commands(name: str) -> bool uses /io/stderr:wo {
             return !bad(name, "byte after the commands", 1, 0)
         }
     }
-    let names: [4]str = ["__PAGEZERO", "__TEXT", "__DATA", "__LINKEDIT"]
+    let names: [5]str = ["__PAGEZERO", "__TEXT", "__DATA_CONST", "__DATA", "__LINKEDIT"]
     // Read and execute, read and write, read. No segment has write and execute.
-    let access: [4]usize = [0, 5, 3, 1]
+    let access: [5]usize = [0, 5, 3, 3, 1]
+    // dyld makes __DATA_CONST read-only after it has written the addresses.
+    let flags: [5]usize = [0, 0, 0x10, 0, 0]
     var address: usize = 0
     var offset: usize = 0
-    for i in 0..4 {
+    for i in 0..5 {
         let p = place[i]
         let from = little(p + 24, 8)
         let memory = little(p + 32, 8)
@@ -214,14 +229,15 @@ func commands(name: str) -> bool uses /io/stderr:wo {
             eprintln("FAIL {}: segment {} is {}", name, i, named(p + 8, 16))
             return false
         }
-        if bad(name, "first and largest access", little(p + 56, 4) * 16 + little(p + 60, 4), access[i] * 17) || bad(name, "segment flags", little(p + 68, 4), 0) || bad(name, "page alignment of an address", from % Page, 0) || bad(name, "page alignment of a size", memory % Page, 0) || bad(name, "page alignment of an offset", little(p + 40, 8) % Page, 0) {
+        if bad(name, "first and largest access", little(p + 56, 4) * 16 + little(p + 60, 4), access[i] * 17) || bad(name, "segment flags", little(p + 68, 4), flags[i]) || bad(name, "page alignment of an address", from % Page, 0) || bad(name, "page alignment of a size", memory % Page, 0) || bad(name, "page alignment of an offset", little(p + 40, 8) % Page, 0) {
             return false
         }
         if from < address || (i > 0 && memory == 0) || bytes > memory {
             return !bad(name, "segment that overlaps or is too small", i, 99)
         }
         address = from + memory
-        // Only __TEXT and __LINKEDIT have bytes in the file, without a gap.
+        // __TEXT, __DATA_CONST and __LINKEDIT have bytes in the file, without
+        // a gap.
         if bytes != 0 {
             if bad(name, "file offset of a segment", little(p + 40, 8), offset) {
                 return false
@@ -230,55 +246,56 @@ func commands(name: str) -> bool uses /io/stderr:wo {
         }
     }
     textSize = little(place[1] + 48, 8)
-    dataAt = little(place[2] + 24, 8)
-    dataSize = little(place[2] + 32, 8)
-    linkSize = little(place[3] + 48, 8)
-    if bad(name, "size of page zero", little(place[0] + 32, 8), Four) || bad(name, "address of __TEXT", little(place[1] + 24, 8), Four) || bad(name, "file and memory size of __TEXT", textSize, little(place[1] + 32, 8)) || bad(name, "file size of __DATA", little(place[2] + 48, 8), 0) || bad(name, "address of __DATA", dataAt, Four + 0x2000000) || bad(name, "address after __DATA", little(place[3] + 24, 8), dataAt + dataSize) || bad(name, "end of the file", offset, size) {
+    wordsAt = little(place[2] + 24, 8)
+    dataAt = little(place[3] + 24, 8)
+    dataSize = little(place[3] + 32, 8)
+    linkAt = little(place[4] + 40, 8)
+    linkSize = little(place[4] + 48, 8)
+    if bad(name, "size of page zero", little(place[0] + 32, 8), Four) || bad(name, "address of __TEXT", little(place[1] + 24, 8), Four) || bad(name, "file and memory size of __TEXT", textSize, little(place[1] + 32, 8)) || bad(name, "size of __DATA_CONST in the file", little(place[2] + 48, 8), Page) || bad(name, "address of __DATA_CONST", wordsAt, Four + 0x1ffc000) || bad(name, "file size of __DATA", little(place[3] + 48, 8), 0) || bad(name, "address of __DATA", dataAt, Four + 0x2000000) || bad(name, "address after __DATA", little(place[4] + 24, 8), dataAt + dataSize) || bad(name, "end of the file", offset, size) {
         return false
     }
     // The sections.
     let code = place[1] + 72
-    let lits = place[2] + 72
+    let words = place[2] + 72
+    let lits = place[3] + 72
     let bss = lits + 80
     codeSize = little(code + 40, 8)
     literals = little(lits + 40, 8)
-    if named(code, 16) != "__text" || named(code + 16, 16) != "__TEXT" || named(lits, 16) != "__literals" || named(lits + 16, 16) != "__DATA" || named(bss, 16) != "__bss" || named(bss + 16, 16) != "__DATA" {
+    wordsSize = little(words + 40, 8)
+    if named(code, 16) != "__text" || named(code + 16, 16) != "__TEXT" || named(words, 16) != "__got" || named(words + 16, 16) != "__DATA_CONST" || named(lits, 16) != "__literals" || named(lits + 16, 16) != "__DATA" || named(bss, 16) != "__bss" || named(bss + 16, 16) != "__DATA" {
         return !bad(name, "name of a section", 0, 1)
     }
-    if bad(name, "number of sections", little(place[0] + 64, 4) * 1000 + little(place[1] + 64, 4) * 100 + little(place[2] + 64, 4) * 10 + little(place[3] + 64, 4), 120) || bad(name, "address of the code", little(code + 32, 8), Four + Start) || bad(name, "offset of the code", little(code + 48, 4), Start) || bad(name, "kind of the code section", little(code + 64, 4), 0x80000400) || bad(name, "pages of code", (Start + codeSize + Page - 1) / Page * Page, textSize) || bad(name, "address of the literals", little(lits + 32, 8), dataAt) || bad(name, "kind of the literal section", little(lits + 64, 4), 1) || bad(name, "kind of the variable section", little(bss + 64, 4), 1) || bad(name, "address of the variables", little(bss + 32, 8), Four + 0x3c00000) {
+    if bad(name, "number of sections", little(place[0] + 64, 4) * 10000 + little(place[1] + 64, 4) * 1000 + little(place[2] + 64, 4) * 100 + little(place[3] + 64, 4) * 10 + little(place[4] + 64, 4), 1120) || bad(name, "address of the imported functions", little(words + 32, 8), wordsAt) || bad(name, "offset of the imported functions", little(words + 48, 4), textSize) || bad(name, "kind of the section for imported functions", little(words + 64, 4), 0) || bad(name, "address of the code", little(code + 32, 8), Four + Start) || bad(name, "offset of the code", little(code + 48, 4), Start) || bad(name, "kind of the code section", little(code + 64, 4), 0x80000400) || bad(name, "pages of code", (Start + codeSize + Page - 1) / Page * Page, textSize) || bad(name, "address of the literals", little(lits + 32, 8), dataAt) || bad(name, "kind of the literal section", little(lits + 64, 4), 1) || bad(name, "kind of the variable section", little(bss + 64, 4), 1) || bad(name, "address of the variables", little(bss + 32, 8), Four + 0x3c00000) {
         return false
     }
     if dataAt + literals > little(bss + 32, 8) || little(bss + 32, 8) + little(bss + 40, 8) > dataAt + dataSize {
         return !bad(name, "section outside __DATA", 1, 0)
     }
-    // dyld finds nothing to bind and no symbol.
-    for i in 8..48 {
-        if bad(name, "dyld information", image[place[4] + i] as usize, 0) {
-            return false
-        }
-    }
+    // The names of the imported functions are for dyld alone. The table of
+    // symbols is empty.
+    fixupSize = little(place[5] + 12, 4)
     for i in 8..80 {
-        if bad(name, "dynamic symbol table", image[place[6] + i] as usize, 0) {
+        if bad(name, "dynamic symbol table", image[place[7] + i] as usize, 0) {
             return false
         }
     }
-    if bad(name, "place of the symbols", little(place[5] + 8, 4), textSize) || bad(name, "number of symbols", little(place[5] + 12, 4), 0) || bad(name, "place of the strings", little(place[5] + 16, 4), textSize) || bad(name, "size of the strings", little(place[5] + 20, 4), 16) || bad(name, "place of the loader name", little(place[7] + 8, 4), 12) || bad(name, "platform", little(place[8] + 8, 4), 1) || bad(name, "oldest macOS", little(place[8] + 12, 4), 0xb0000) || bad(name, "place of the library name", little(place[10] + 8, 4), 24) {
+    if bad(name, "place of the imports", little(place[5] + 8, 4), linkAt) || bad(name, "place of the symbols", little(place[6] + 8, 4), linkAt + fixupSize) || bad(name, "number of symbols", little(place[6] + 12, 4), 0) || bad(name, "place of the strings", little(place[6] + 16, 4), linkAt + fixupSize) || bad(name, "size of the strings", little(place[6] + 20, 4), 16) || bad(name, "place of the loader name", little(place[8] + 8, 4), 12) || bad(name, "platform", little(place[9] + 8, 4), 1) || bad(name, "oldest macOS", little(place[9] + 12, 4), 0xc0000) || bad(name, "place of the library name", little(place[11] + 8, 4), 24) {
         return false
     }
-    if named(place[7] + 12, 20) != "/usr/lib/dyld" || named(place[10] + 24, 32) != "/usr/lib/libSystem.B.dylib" {
+    if named(place[8] + 12, 20) != "/usr/lib/dyld" || named(place[11] + 24, 32) != "/usr/lib/libSystem.B.dylib" {
         return !bad(name, "loader or library name", 0, 1)
     }
-    entry = little(place[9] + 8, 8)
+    entry = little(place[10] + 8, 8)
     if entry < Start || entry >= Start + codeSize || entry % 4 != 0 {
         return !bad(name, "entry", entry, Start)
     }
-    if bad(name, "stack of the main thread", little(place[9] + 16, 8), 16777216) {
+    if bad(name, "stack of the main thread", little(place[10] + 16, 8), 16777216) {
         return false
     }
-    uuidAt = place[11] + 8
-    signAt = little(place[12] + 8, 4)
-    signSize = little(place[12] + 12, 4)
-    return !bad(name, "place of the signature", signAt, textSize + 16) && !bad(name, "end of the signature", signAt + signSize, size)
+    uuidAt = place[12] + 8
+    signAt = little(place[13] + 8, 4)
+    signSize = little(place[13] + 12, 4)
+    return !bad(name, "place of the signature", signAt, (linkAt + fixupSize + 16 + 15) / 16 * 16) && !bad(name, "end of the signature", signAt + signSize, size)
 }
 
 // The digest at `at` equals SHA-256 of image[from..to], by the library's own
@@ -309,24 +326,110 @@ func signature(name: str) -> bool uses /io/stderr:wo {
             return !bad(name, "wrong hash of page", i, 99999)
         }
     }
-    if !hashed(Start, Start + codeSize, uuidAt, 16) {
+    // Two programs that differ only in the names of their imports have two
+    // UUIDs.
+    if !hashed(Start, linkAt + fixupSize, uuidAt, 16) {
         return !bad(name, "UUID", 0, 1)
+    }
+    return true
+}
+
+// The symbol number i that the program imports, with the underscore that C
+// puts before each name.
+func symbol(i: usize) -> str {
+    return named(linkAt + 80 + importCount * 4 + (little(linkAt + 80 + i * 4, 4) >> 9), 64)
+}
+
+// Functions of libSystem that Apple documents or declares in its headers. A
+// program may import no other. A new name belongs here only if a header of
+// Apple's SDK declares it and macOS 11 has it.
+func allowed(s: str) -> bool {
+    let names: [34]str = ["___error", "__NSGetExecutablePath", "__exit", "_access", "_close", "_closedir", "_dup2", "_execve", "_fcntl", "_fdopendir", "_fork", "_fstat", "_fsync", "_ftruncate", "_getpid", "_gettimeofday", "_kill", "_lseek", "_lstat", "_mkdir", "_open", "_pipe", "_poll", "_pread", "_pwrite", "_read", "_readdir", "_rename", "_realpath", "_stat", "_unlink", "_wait4", "_write", "_writev"]
+    for one in names {
+        if one == s {
+            return true
+        }
+    }
+    return false
+}
+
+// The list of names for dyld (chained fixups) and the word of each name in
+// __DATA_CONST. dyld follows the words and replaces each with an address.
+func imports(name: str) -> bool uses /io/stderr:wo {
+    let at = linkAt
+    importCount = little(at + 16, 4)
+    let words = textSize
+    if bad(name, "version of the imports", little(at, 4), 0) || bad(name, "place of the starts", little(at + 4, 4), 32) || bad(name, "place of the import list", little(at + 8, 4), 80) || bad(name, "place of the names", little(at + 12, 4), 80 + importCount * 4) || bad(name, "form of the imports", little(at + 20, 4), 1) || bad(name, "form of the names", little(at + 24, 4), 0) || bad(name, "number of segments", little(at + 32, 4), 5) || bad(name, "bytes of imported functions", wordsSize, importCount * 8) {
+        return false
+    }
+    for i in 0..5 {
+        var want: usize = 0
+        if i == 2 {
+            want = 24
+        }
+        if bad(name, "starts of a segment", little(at + 36 + i * 4, 4), want) {
+            return false
+        }
+    }
+    if bad(name, "size of the starts", little(at + 56, 4), 24) || bad(name, "page size of the starts", little(at + 60, 2), Page) || bad(name, "form of the words", little(at + 62, 2), 6) || bad(name, "segment of the words", little(at + 64, 8), wordsAt - Four) || bad(name, "largest pointer", little(at + 72, 4), 0) || bad(name, "pages of words", little(at + 76, 2), 1) || bad(name, "first word", little(at + 78, 2), 0) {
+        return false
+    }
+    if importCount == 0 || importCount > 32 {
+        eprintln("FAIL {}: {} imports, expected 1 to 32", name, importCount)
+        return false
+    }
+    for i in 0..importCount {
+        // Library 1 of the file, and not weak: dyld refuses to start a program
+        // when the function is missing.
+        if bad(name, "library of an import", little(at + 80 + i * 4, 4) & 511, 1) {
+            return false
+        }
+        if !allowed(symbol(i)) {
+            eprintln("FAIL {}: imports {}, which is not in the list of this suite", name, symbol(i))
+            return false
+        }
+        for j in 0..i {
+            if symbol(i) == symbol(j) {
+                return !bad(name, "import that occurs twice", i, 99999)
+            }
+        }
+        // The top bit asks for a name, and the next word is 2 * 4 bytes on.
+        var want = i | 0x8000000000000000
+        if i + 1 < importCount {
+            want |= 0x10000000000000
+        }
+        if bad(name, "word of an import", little(words + i * 8, 8), want) {
+            return false
+        }
+    }
+    for i in importCount * 8..Page {
+        if image[words + i] != 0 {
+            return !bad(name, "byte after the words", i, 0)
+        }
     }
     return true
 }
 
 // The link address in an ADRP and ADD pair, as an address in memory.
 func pair(at: usize) -> usize {
-    let adrp = little(at, 4)
     let add = little(at + 4, 4)
-    if (adrp & 0x9f000000) != 0x90000000 || (add & 0xffc00000) != 0x91000000 {
+    if (add & 0xffc00000) != 0x91000000 || page(at) == 0 {
+        return 0
+    }
+    return page(at) + ((add >> 10) & 4095)
+}
+
+// The address in an ADRP instruction, or 0.
+func page(at: usize) -> usize {
+    let adrp = little(at, 4)
+    if (adrp & 0x9f000000) != 0x90000000 {
         return 0
     }
     var pages = ((adrp >> 29) & 3) | (((adrp >> 5) & 0x7ffff) << 2)
     if (pages & 0x100000) != 0 {
         pages |= ~0x1fffff
     }
-    return ((((Four + at) >> 12) + pages) << 12) + ((add >> 10) & 4095)
+    return (((Four + at) >> 12) + pages) << 12
 }
 
 // The entry turns a table of offsets and lengths into descriptors. Check
@@ -360,29 +463,46 @@ func literalTable(name: str, wanted: str) -> bool uses /io/stderr:wo {
 }
 
 func valid(name: str, wanted: str) -> bool uses /io/stderr:wo {
-    return size > Start && commands(name) && signature(name) && literalTable(name, wanted)
+    return size > Start && commands(name) && signature(name) && imports(name) && literalTable(name, wanted) && calls(name)
 }
 
-// Linux and macOS use different immediate values in the instruction for a
-// system call. Look at the words before the first literal.
+// The words before the first literal hold no instruction that enters the
+// kernel, with any number in it (svc #0x80 is the word 0xd4001001). Every call
+// through a register takes the address of an imported function, and every
+// import has such a call.
 func calls(name: str) -> bool uses /io/stderr:wo {
     var end = Start + codeSize
     if literals != 0 {
         end = little(pair(entry + 8) - Four, 4)
     }
-    var mac: usize = 0
+    var called: [32]bool
     var at = Start
     while at + 4 <= end {
         let word = little(at, 4)
-        if word == 0xd4000001 {
-            return !bad(name, "Linux system call", at, 0)
+        if (word & 0xffe0001f) == 0xd4000001 {
+            return !bad(name, "system call instruction", at, 0)
         }
-        if word == 0xd4001001 {
-            mac += 1
+        if (word & 0xfffffc1f) == 0xd63f0000 {
+            // adrp x16, page / ldr x16, [x16, #offset] / blr x16
+            let load = little(at - 4, 4)
+            if bad(name, "register of a call", word, 0xd63f0200) || bad(name, "load before a call", load & 0xffc003ff, 0xf9400210) || bad(name, "register of the page", little(at - 8, 4) & 31, 16) {
+                return false
+            }
+            let to = page(at - 8) + ((load >> 10) & 4095) * 8
+            if to < wordsAt || to >= wordsAt + wordsSize {
+                return !bad(name, "call outside the imported functions", to, wordsAt)
+            }
+            called[(to - wordsAt) / 8] = true
         }
         at += 4
     }
-    return mac > 0
+    for i in 0..importCount {
+        if !called[i] {
+            eprintln("FAIL {}: imports {} without a call", name, symbol(i))
+            return false
+        }
+    }
+    return true
 }
 
 func inside(s: str) -> bool {
@@ -398,14 +518,14 @@ func inside(s: str) -> bool {
 }
 
 func small() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if !build("none", "pkg none\nfunc main() -> i32 { return 7 }\n") || !valid("none", "") || !calls("none") || literals != 0 || size != 16680 {
+    if !build("none", "pkg none\nfunc main() -> i32 { return 7 }\n") || !valid("none", "") || literals != 0 || bad("none", "size of the file", size, 33288) || importCount != 1 || symbol(0) != "__exit" {
         return false
     }
     println("PASS a program without literals: header, load commands, segments and signature")
-    if !build("hello", "pkg hello\nfunc main() -> i32 uses /io/stdout:wo { println(\"hello from kuda\")\nprintln(\"{}\", os.argc())\nprintln(\"hello from kuda\")\nreturn 7 }\n") || !valid("hello", "hello from kuda") || !calls("hello") {
+    if !build("hello", "pkg hello\nfunc main() -> i32 uses /io/stdout:wo { println(\"hello from kuda\")\nprintln(\"{}\", os.argc())\nprintln(\"hello from kuda\")\nreturn 7 }\n") || !valid("hello", "hello from kuda") || importCount != 4 || symbol(1) != "_writev" || symbol(2) != "_write" || symbol(3) != "___error" {
         return false
     }
-    println("PASS a hello program: a text used twice has one descriptor")
+    println("PASS a hello program: a text used twice has one descriptor, and it imports four functions")
     return true
 }
 
@@ -438,7 +558,7 @@ func larger() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return names[n] as i32
         }
         """
-    if !build("files", source) || !valid("files", "from a package variable") || !calls("files") || dataSize < 320000000 {
+    if !build("files", source) || !valid("files", "from a package variable") || dataSize < 320000000 {
         return false
     }
     if !inside(": index out of range\n") || !inside(": assertion failed: ") || !inside("add(2, 2) == 5\n") || !inside("files.kd:") {
@@ -537,10 +657,10 @@ func compilerItself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr
         return false
     }
     size = load(path("kuda"), image)
-    if !valid("kuda", "darwin/arm64") || !calls("kuda") || size < 1000000 {
+    if !valid("kuda", "darwin/arm64") || size < 1000000 {
         return false
     }
-    println("PASS the compiler for macOS: {} pages signed", (signAt + SignPage - 1) / SignPage)
+    println("PASS the compiler for macOS: {} pages signed, {} functions of libSystem, no system call", (signAt + SignPage - 1) / SignPage, importCount)
     return true
 }
 
@@ -872,6 +992,221 @@ func numbers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return 0
         }
         """, "4591870180066957722 4599075939470750516 4610774909304939336 4845873199050653696\n4461442080421002358 4950912855330343670 4599075939470750515\n9218868437227405311 4503599627370496 1 1\n4895412794951729152 1036831949 1266679808 1050253722 1 2139095039 1065353217\n4890909195324358656 1593835520\n4890909195324358656 1593835520\n4890909195324358657 1593835520\n4895412794951729152 1602224128\n4895194658196988160 1601817817\n4890909195592794112 1593835521\n1 1\n9223372036854775808 9223372036854775808\n13835058055282163712 13835058055282163712\n18446742974197923840 18446742974197923840\n9000000000000000000 9000000202358128640\n18446744073709549568\n9000000000000000000\n")
+}
+
+// The next two programs reach every function of the runtime that asks the
+// system for something: files, folders, child processes, pipes and clocks.
+// They print results and error numbers, which are those of Linux on a Mac too.
+func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg paths
+        var names: [65536]u8
+        var bytes: [200000]u8
+        var back: [200000]u8
+        var pool: [262144]u8
+        var used: usize
+        var root: str
+        func join(a: str, b: str) -> str {
+            let from = used
+            for c in a { pool[used] = c; used += 1 }
+            for c in b { pool[used] = c; used += 1 }
+            return pool[from..used].as_str()
+        }
+        func number(n: usize) -> str {
+            var digits: [4]u8
+            for i in 0..4 { digits[i] = 48 }
+            var x = n
+            var i: usize = 4
+            while x > 0 { i -= 1; digits[i] = (48 + x % 10) as u8; x /= 10 }
+            return join("", digits[..].as_str())
+        }
+        func at(name: str) -> str { return join(root, name) }
+        // The records of a folder: how many, how many of each kind, and a sum
+        // of the bytes of all names, which does not depend on their order.
+        func folder(name: str) uses /fs:ro, /io/stdout:wo {
+            let r = fs.list(at(name), names)
+            if r.err != 0 { println("list error {}", r.err); return }
+            var p: usize = 0
+            var count = 0
+            var files = 0
+            var folders = 0
+            var sum: usize = 0
+            while p < r.val {
+                count += 1
+                if names[p + 18] == 8 { files += 1 }
+                if names[p + 18] == 4 { folders += 1 }
+                var i = p + 19
+                while names[i] != 0 { sum += (names[i] as usize) * (names[i] as usize); i += 1 }
+                p += (names[p + 16] as usize) + (names[p + 17] as usize) * 256
+            }
+            println("{} records, {} files, {} folders, {}, {}", count, files, folders, sum, p == r.val)
+        }
+        func text(name: str) uses /fs:ro, /io/stdout:wo {
+            arena a(1000) {
+                let r = fs.read_file(a, at(name))
+                if r.err != 0 { println("read error {}", r.err); return }
+                println("[{}]", r.val.as_str())
+            }
+        }
+        func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+            root = join(join(os.argv(1), "/paths-"), join(number(os.pid() % 10000), "/"))
+            println("{} {}", fs.mkdir_all(at("a/b/c")).err, fs.mkdir_all(at("a/b/c")).err)
+            println("{} {} {}", fs.write_file(at("a/one"), b"0123456789")?, fs.exists(at("a/one")), fs.exists(at("a/two")))
+            println("{} {}", fs.mkdir_all(at("a/one")).err, fs.mkdir_all(at("a/one/x")).err)
+            let f = fs.open_rw(at("a/one"))?
+            var part: [6]u8
+            println("{} {} {}", fs.fsize(f)?, fs.pwrite(f, 4, b"abc")?, fs.pread(f, 2, part)?)
+            println("{}", part[..].as_str())
+            fs.truncate(f, 5)?
+            println("{} {} {}", fs.fsize(f)?, fs.pread(f, 100, part)?, fs.fsync(f).err)
+            fs.close(f)
+            println("{} {} {} {}", fs.fsync(f).err, fs.fsize(f).err, fs.pread(f, 0, part).err, fs.append(f, b"x").err)
+            let g = fs.open_append(at("a/one"))?
+            println("{} {}", fs.append(g, b"xyz")?, fs.append(g, b"!")?)
+            fs.close(g)
+            text("a/one")
+            println("{}", fs.sync_dir(at("a")).err)
+            folder("a")
+            println("{} {}", fs.rename(at("a/one"), at("a/b/two")).err, fs.rename(at("a/one"), at("a/b/two")).err)
+            text("a/b/two")
+            text("a/one")
+            println("{} {} {}", fs.mkdir_all(at("d/e")).err, fs.rename(at("a/b"), at("d")).err, fs.rename(at("a/b"), at("d/e")).err)
+            folder("d")
+            folder("d/e")
+            folder("d/e/two")
+            folder("nothing")
+            println("{} {} {} {}", fs.open_ro(at("nothing")).err, fs.open_ro(at("d/e/two/x")).err, fs.open_rw(at("d")).err, fs.open_ro("").err)
+            for i in 0..300 { names[i] = 97 }
+            println("{} {}", fs.open_ro(at(names[0..300].as_str())).err, fs.create_executable(at("d/e/two"), b"x").err)
+            var small: [40]u8
+            println("{}", fs.list(at("d"), small).err)
+            // More records than one read of a folder returns.
+            println("{}", fs.mkdir_all(at("many")).err)
+            for i in 0..700 { fs.write_file(at(join("many/file", number(i))), b"")? }
+            folder("many")
+            for i in 0..700 { fs.unlink(at(join("many/file", number(i)))) }
+            folder("many")
+            for i in 0..bytes.len { bytes[i] = (i * 7 + i / 251) as u8 }
+            println("{}", fs.write_file(at("big"), bytes)?)
+            let h = fs.open_ro(at("big"))?
+            println("{} {} {}", fs.fsize(h)?, fs.pread(h, 0, back)?, bytes[..] == back[..])
+            println("{} {}", fs.append(h, b"x").err, fs.truncate(h, 1).err)
+            fs.close(h)
+            fs.unlink(at("big"))
+            fs.unlink(at("d/e/two"))
+            println("{} {} {}", fs.exists(at("big")), fs.exists(at("d/e/two")), fs.exists(at("d/e")))
+            return 0
+        }
+        """
+    let args: [1]str = [folder]
+    let want = "0 0\n10 true false\n20 20\n10 3 6\n23abc7\n5 0 0\n9 9 9 9\n3 1\n[0123axyz!]\n0\n4 records, 1 files, 3 folders, 50574, true\n0 2\n[0123axyz!]\nread error 2\n0 39 0\n3 records, 0 files, 3 folders, 16549, true\n4 records, 1 files, 3 folders, 56087, true\nlist error 20\nlist error 2\n2 20 21 22\n36 17\n22\n0\n702 records, 700 files, 2 folders, 37618748, true\n2 records, 0 files, 2 folders, 6348, true\n200000\n200000 200000 true\n9 22\nfalse false true\n"
+    if !runs("paths", source, args[..], 0, want, want) || outputSize != want.len {
+        return false
+    }
+    println("PASS files and folders: create, read, write, list, rename, remove and their error numbers")
+    return true
+}
+
+func children() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg child
+        var out: [300000]u8
+        var input: [200000]u8
+        var name: [4096]u8
+        var pool: [8192]u8
+        var count: usize
+        func join(a: str, b: str) -> str {
+            for i, c in a { pool[i] = c }
+            for i, c in b { pool[a.len + i] = c }
+            return pool[0..a.len + b.len].as_str()
+        }
+        // Descriptors that this process has open, apart from the first three.
+        func descriptors() -> i32 uses /fs:ro {
+            var n: i32 = 0
+            for fd in 3..60 { if fs.fsize(fd as i32).err != 9 { n += 1 } }
+            return n
+        }
+        func ask(me: str, role: str, given: []u8, timeout: i32) -> i32 uses /proc:exec {
+            count = 0
+            let args: [2]str = [role, "more"]
+            let r = proc.run(me, args, given, out, &mut count, timeout)
+            if r.err != 0 { return -r.err }
+            return r.val
+        }
+        func main() -> !i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /clock:ro {
+            let role = os.argv(1)
+            if role == "copy" {
+                arena a(250000) { print("{}", io.read_stdin(a).as_str()) }
+                return 0
+            }
+            if role == "both" { println("out {}", os.argc()); eprintln("err {}", os.argv(2)); return 3 }
+            if role == "wait" { while true { count += 1 } }
+            if role == "open" { return descriptors() }
+            if role == "home" { print("{}", os.env("HOME") ?? "none"); return 0 }
+            if role == "pid" { print("{}", os.pid()); return 0 }
+            if role == "fault" { assert(count == 1); return 0 }
+            let me = os.self_exe(name)
+            if role == "exec" {
+                let last: [2]str = ["both", "after exec"]
+                proc.exec(me, last)?
+            }
+            println("{} {}", me.starts_with("/"), me.contains("/child"))
+            println("{} [{}]", ask(me, "both", b"", 5000), out[0..count].as_str())
+            println("{} [{}]", ask(me, "copy", b"some input", 5000), out[0..count].as_str())
+            for i in 0..input.len { input[i] = (i * 5 + i / 253) as u8 }
+            println("{} {} {}", ask(me, "copy", input, 20000), count, out[0..count] == input[..])
+            println("{} [{}]", ask(me, "exec", b"", 5000), out[0..count].as_str())
+            println("{} {}", ask(me, "fault", b"", 5000), out[0..count].as_str().contains(": assertion failed: count == 1"))
+            println("{} {}", ask(me, "home", b"", 5000), out[0..count].as_str() == (os.env("HOME") ?? "none"))
+            var own: usize = 0
+            println("{}", ask(me, "pid", b"", 5000))
+            for c in out[0..count] { own = own * 10 + ((c - 48) as usize) }
+            println("{} {}", own > 1, own != os.pid())
+            // The pipe and the input of a child close when it starts.
+            println("{}", ask(me, "open", b"x", 5000) == descriptors())
+            var tiny: [4]u8
+            let args: [2]str = ["both", "of a spawn"]
+            println("{} {}", proc.run(me, args, b"", tiny, &mut count, 5000).err, tiny[..].as_str())
+            println("{}", proc.spawn(me, args)?)
+            println("{} {}", ask("/nothing/here", "x", b"", 5000), proc.spawn("/nothing/here", args)?)
+            println("{} {}", proc.exec("/nothing/here", args).err, proc.exec("", args).err)
+            // create_executable sets the mode of a program and write_file does
+            // not.
+            let copy = join(os.argv(1), "/child-copy")
+            fs.unlink(copy)
+            let f = fs.open_ro(me)?
+            let size = fs.pread(f, 0, out)?
+            println("{}", size == (fs.fsize(f)? as usize) && fs.create_executable(copy, out[0..size])? == size)
+            println("{}", proc.spawn(copy, args)?)
+            fs.unlink(copy)
+            fs.write_file(copy, out[0..size])?
+            println("{}", proc.spawn(copy, args)?)
+            fs.unlink(copy)
+            let wall = clock.wall_ns()
+            let start = clock.mono_ns()
+            println("{}", ask(me, "wait", b"", 300))
+            let took = clock.mono_ns() - start
+            let passed = clock.wall_ns() - wall
+            println("{} {}", took >= 300000000 && took < 20000000000, passed + 100000000 > took && passed < took + 100000000)
+            println("{}", wall > 1750000000000000000 && wall < 4000000000000000000)
+            var before = clock.mono_ns()
+            var order = true
+            for i in 0..100000 {
+                let now = clock.mono_ns()
+                if now < before { order = false }
+                before = now
+            }
+            println("{}", order)
+            return 0
+        }
+        """
+    let args: [1]str = [folder]
+    let want = "true true\n3 [out 3\nerr more\n]\n0 [some input]\n0 200000 true\n3 [out 3\nerr after exec\n]\n70 true\n0 true\n0\ntrue true\ntrue\n75 out \nout 3\nerr of a spawn\n3\n127 127\n2 22\ntrue\nout 3\nerr of a spawn\n3\n127\n-110\ntrue true\ntrue\ntrue\n"
+    if !runs("child", source, args[..], 0, want, want) || outputSize != want.len {
+        return false
+    }
+    println("PASS child processes, pipes, exec, a timeout, file modes and the clocks")
+    return true
 }
 
 func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -1426,11 +1761,45 @@ func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     println("PASS failing checks in loops name their line and exit with status 70")
-    return wide()
+    return wide() && files() && children()
+}
+
+func darwinFacts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let src = path("macfacts.kd")
+    if !save(src, b"pkg main\nfunc pick(a: [2]i32, i: usize) -> i32 {\n    return a[i]\n}\nfunc main() uses /io/stdout:wo {\n    let xs: [2]i32 = [1, 2]\n    println(\"{}\", pick(xs, os.argc()))\n}\n") {
+        return false
+    }
+    let jsonCmd: [5]str = [compiler, "facts", "--json", "--platform=darwin/arm64", src]
+    if run("/usr/bin/env", jsonCmd) != 0 {
+        return false
+    }
+    let json = text()
+    if !contains(json, "\"platform\": \"darwin/arm64\"") || !contains(json, "\"address\": \"0x10000") || !contains(json, "\"write\"") || !contains(json, "\"__error\"") || !contains(json, "\"_exit\"") || !contains(json, "\"failure_calls\": [\"_exit\", \"writev\"]") || contains(json, "proc_pidpath") {
+        return false
+    }
+    let tableCmd: [4]str = [compiler, "facts", "--platform=darwin/arm64", src]
+    if run("/usr/bin/env", tableCmd) != 0 || !contains(text(), "[libSystem calls]") {
+        return false
+    }
+    let out = path("macfacts")
+    let buildCmd: [7]str = [compiler, "build", "--platform=darwin/arm64", "--facts", "-o", out, src]
+    if run("/usr/bin/env", buildCmd) != 0 {
+        return false
+    }
+    let readBytes = load(cat(out, ".facts.json"), large)
+    if readBytes == 0 {
+        return false
+    }
+    let side = large[0..readBytes].as_str()
+    if !contains(side, "\"platform\": \"darwin/arm64\"") || !contains(side, "\"address\": \"0x10000") || !contains(side, "\"write\"") || !contains(side, "\"_exit\"") || !contains(side, "\"failure_calls\": [\"_exit\", \"writev\"]") {
+        return false
+    }
+    println("PASS kuda facts and build --facts report libSystem imports on darwin/arm64")
+    return true
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return small() && larger() && repeatable() && refusals() && targets() && shapes() && profiled() && programs() && compilerItself()
+    return small() && larger() && repeatable() && refusals() && targets() && darwinFacts() && shapes() && profiled() && programs() && compilerItself()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

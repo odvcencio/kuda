@@ -42,7 +42,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `numeric.kd`, `operand.kd`, `registers.kd`, `stack.kd`, `convention.kd`, `sequence.kd`, `machine.kd` | x86-64 code generation, precedence/condition tables, register/stack layout, ABI, scheduling |
 | `arm64.kd`, `arm64_operand.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, concurrency, and NEON vector lowering |
 | `vector.kd`, `lanes.kd`, `parallel.kd`, `authority.kd`, `realtime.kd` | Auto-vectorization, SIMD lane ops, `par`/`chan`/`alt`, capability enforcement, `@budget`/realtime checks |
-| `linux.kd`, `darwin.kd`, `macho.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
+| `linux.kd`, `darwin.kd`, `macho.kd`, `libsystem.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, imports from libSystem on macOS, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
 | `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
 | `generator/` (`generate.kd`, `generate_lex.kd`, `generate_blob.kd`) | Pure-Kuda GTSV3 lexer/LR(1) parser table generator (`kuda grammar`) |

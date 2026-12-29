@@ -80,7 +80,7 @@ func noteReach(bits: usize) {
 // The numbers of sys calls are read from the source, which stops at a
 // number that is not a literal. A build that needs no list skips that.
 func numbering() -> bool {
-    return sealing || taping || facting || callsAsserted || (realtimed && !darwin)
+    return sealing || taping || (facting && !darwin) || callsAsserted || (realtimed && !darwin)
 }
 
 // The bundled function d receives this number from its caller.
@@ -108,7 +108,7 @@ func noteFunction(f: usize) {
     facts[f].asserts = tally[AssertFault]
     facts[f].numbers = tally[ErrorFault]
     facts[f].loops = loopOrdinal
-    if !arm64 && (parallel || checked != 0) {
+    if (darwin || !arm64) && (parallel || checked != 0) {
         noteReach(MessageBit | StopBit)
     }
     ownReach[f] = facts[f].reach
@@ -195,7 +195,7 @@ func checkCount(f: usize) -> usize {
 
 // Memory from the kernel (mmap/brk, including read-only file mappings) or from an arena block/region.
 func allocates(f: usize) -> bool {
-    return ((normalCalls(f) & (callBits[9] | callBits[12])) != 0) || ((facts[f].reach & ArenaBit) != 0)
+    return (!darwin && (normalCalls(f) & (callBits[9] | callBits[12])) != 0) || ((facts[f].reach & ArenaBit) != 0)
 }
 
 func normalCalls(f: usize) -> usize {
@@ -204,6 +204,15 @@ func normalCalls(f: usize) -> usize {
 
 func failureCalls(f: usize) -> usize {
     var set: usize = 0
+    if darwin {
+        if (facts[f].reach & MessageBit) != 0 {
+            set = importBit("writev")
+        }
+        if (facts[f].reach & StopBit) != 0 {
+            set |= importBit("_exit")
+        }
+        return set
+    }
     if (facts[f].reach & MessageBit) != 0 {
         set = callBit(20)
     }
@@ -313,6 +322,32 @@ func appendName(f: usize) {
 }
 
 func putCalls(set: usize, most: usize, quoted: bool) {
+    if darwin {
+        var n: usize = 0
+        for i in 0..importCount {
+            if i >= 61 || (set & (1 << i)) == 0 {
+                continue
+            }
+            if n > 0 && n <= most {
+                put(", ")
+            }
+            n += 1
+            if n > most {
+                continue
+            }
+            if quoted {
+                putQuoted(importName[i])
+            } else {
+                put(importName[i])
+            }
+        }
+        if n > most {
+            put("+")
+            putCount(n - most)
+            put(" more")
+        }
+        return
+    }
     var n: usize = 0
     for i in 0..CallLimit {
         if (set & callBits[i]) == 0 {
@@ -358,7 +393,7 @@ func putBool(b: bool) {
 
 func putAddress(n: usize) {
     put("\"0x")
-    var shift: usize = 32
+    var shift: usize = 64
     var started = false
     while shift > 0 {
         shift -= 4
@@ -371,16 +406,15 @@ func putAddress(n: usize) {
             put(str.slice(digits, x, x + 1))
         }
     }
+    if !started {
+        put("0")
+    }
     put("\"")
 }
 
 func factsJson(wanted: str) {
-    put("{\n  \"format\": \"kuda-facts-1\",\n  \"platform\": \"linux/")
-    if arm64 {
-        put("arm64")
-    } else {
-        put("amd64")
-    }
+    put("{\n  \"format\": \"kuda-facts-1\",\n  \"platform\": \"")
+    put(platformName())
     put("\",\n  \"package\": ")
     putQuoted(tokens[packages[root]].word)
     put(",\n  \"program\": ")
@@ -444,7 +478,7 @@ func programJson() {
     put(",\n    \"startup_calls\": [")
     putCalls(facts[0].reach & CallBits, 64, true)
     // The kernel resumes an interrupted poll with a call of its own.
-    if (set & callBit(7)) != 0 {
+    if !darwin && (set & callBit(7)) != 0 {
         set |= callBit(219)
     }
     put("],\n    \"system_calls\": [")
@@ -462,7 +496,11 @@ func functionJson(f: usize) {
     putCount(at.line)
     put(", \"address\": ")
     if f <= programLast && !codeless(f) {
-        putAddress(Base + funcs[f].offset)
+        var addr = Base + funcs[f].offset
+        if darwin {
+            addr += MachShift
+        }
+        putAddress(addr)
     } else {
         put("null")
     }
@@ -603,7 +641,11 @@ func numberColumn(n: usize, width: usize) {
 }
 
 func factsTable(n: usize) {
-    put("   code   frame      stack  calls  checks  loops  arena  function  [system calls]\n")
+    if darwin {
+        put("   code   frame      stack  calls  checks  loops  arena  function  [libSystem calls]\n")
+    } else {
+        put("   code   frame      stack  calls  checks  loops  arena  function  [system calls]\n")
+    }
     for i in 0..n {
         let f = ranked[i]
         numberColumn(facts[f].code, 7)
@@ -757,7 +799,11 @@ func lensTitle(last: usize) {
     }
     let set = normalCalls(f)
     if set == 0 {
-        put("no system calls")
+        if darwin {
+            put("no libSystem calls")
+        } else {
+            put("no system calls")
+        }
     } else {
         putCalls(set, 5, false)
     }
@@ -1091,9 +1137,6 @@ func factsRefused() {
 // --- Command ---
 // Counters and the recorder add code of their own.
 func factsReady() -> bool uses /io/stderr:wo {
-    if facting && !optionReady("--facts") {
-        return false
-    }
     if !facting || (!counting && !taping) {
         return true
     }
@@ -1126,6 +1169,8 @@ func factsCommand() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             choosePlatform(false, false)
         } else if option == "--platform=linux/arm64" {
             choosePlatform(true, false)
+        } else if option == "--platform=darwin/arm64" {
+            choosePlatform(true, true)
         } else if option == "--fn" {
             wanted = os.argv(i)
             i += 1
@@ -1147,9 +1192,6 @@ func factsCommand() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     while path.len > 1 && path[path.len - 1] == ByteSlash {
         path = str.slice(path, 0, path.len - 1)
-    }
-    if !optionReady("kuda facts") {
-        return 2
     }
     facting = true
     factsOnly = true
