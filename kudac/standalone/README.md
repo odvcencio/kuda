@@ -3031,7 +3031,7 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
 | Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml` |
-| Files and archives | `std.flate`, `std.fs`, `std.path`, `std.tar` |
+| Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
 | Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
 | Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
@@ -3075,6 +3075,8 @@ app.kd:11 near '(': KD2802 type bool does not satisfy trait bound TableKey (in s
 
 **`std.crypto`** compares two secrets with `ConstantTimeEq(a, b)`, which looks at every byte and carries [`@constant_time`](#check-code-that-handles-secrets). `ConstTimeEq` is the same function. `HmacSha256Hex(key, msg, out)` writes an HMAC-SHA256 (RFC 2104) as 64 lower-case hexadecimal digits, and fails with `ENOSPC` (28) if `out` is shorter. `HmacSha256` and `HmacSha256Into` give the 32 bytes.
 
+**`std.env`** reads and parses environment variables with no allocation. `Get`, `GetOr`, `Has`, `Bool`, `Int` and `Uint` wrap `os.env` and declare `/env:ro`. Pure helpers `ParseBool`, `ParseInt` and `ParseUint` trim ASCII whitespace, accept case-insensitive `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` for booleans, and perform overflow-safe base-10 signed/unsigned 64-bit integer parsing.
+
 **`std.flate` and `std.tar`** unpack and do not pack. `std.flate` reads gzip files and DEFLATE data, and checks the CRC-32 and the length of a gzip file. `std.tar` reads ustar, pax and GNU long names. Both work on pieces and take no memory of their own, so a program can unpack a file of any size while it arrives. This function unpacks a small file that is in memory:
 
 ```kuda
@@ -3105,6 +3107,8 @@ The comments at the top of `stdlib/flate.kd` and `stdlib/tar.kd` have the loops 
 | `RemoveAll` | Deletes a folder and what is in it |
 | `Sha256File` | Digest of a file |
 | `ReadFileAll(path, dst)` | Reads a whole file. It fails with `ENOSPC` (28) if `dst` is smaller than the file |
+| `ReadTrimmed(path, dst)` | Reads a file via `ReadFileAll` and returns the slice trimmed of leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) |
+| `AppendFile(path, data)` | Appends `data` to `path`, creating the file if it does not exist |
 | `WriteFileAtomic(path, data)` | Writes a file `<path>.tmp.` with 16 random hexadecimal digits, flushes it with `fs.fsync` and renames it to `path`. A reader sees the old content or the new one. After an error it deletes the new file. The result has mode 600 |
 | `TempDir(prefix, dst)` | Makes the folder `/tmp/<prefix>` with 16 random hexadecimal digits at the end, and returns its path in `dst`. It refuses a prefix with `/` or `..` |
 
@@ -3120,6 +3124,8 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
 | `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
+| `BearerToken(wire, hdrEnd)` | Extracts the trimmed token from a case-insensitive `Authorization: Bearer ` header inside raw HTTP/1.1 headers up to `hdrEnd`, returning `?[]u8` |
+| `QueryString(target)` | Returns the query slice after `?` and before any `#`, or `b""` when absent |
 | `StatusText(code)` | Returns the canonical HTTP/1.1 reason phrase for `code`, or `"Status"` if unknown |
 | `WriteJSON(fd, status, body)`, `WriteText(fd, status, body)` | Write HTTP/1.1 responses with `Content-Type`, `Content-Length`, and `Connection: close` |
 | `WriteNoContent(fd)` | Writes an `HTTP/1.1 204 No Content` response with `Content-Length: 0` and `Connection: close` |
