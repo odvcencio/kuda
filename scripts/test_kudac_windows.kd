@@ -110,6 +110,54 @@ func imports(data: []u8, opt: usize, section: usize, network: bool) {
     }
 }
 
+// The loader rebases only the pointer in each literal descriptor. A program
+// with no literals still has a relocation block with two padding entries.
+func relocations(data: []u8) -> usize {
+    let pe = word(data, 60)
+    let opt = pe + 24
+    let base = little(data, opt + 24, 8)
+    assert(base > 0xffffffff && (little(data, pe + 22, 2) & 1) == 0)
+    assert((little(data, opt + 70, 2) & 0x160) == 0x160)
+    let text = base + word(data, opt + 20)
+    let end = text + word(data, opt + 4)
+    let section = opt + 280
+    let rva = word(data, section + 12)
+    let file = word(data, section + 20)
+    let first = word(data, opt + 152)
+    let limit = first + word(data, opt + 156)
+    assert(first >= rva && first < limit && limit <= rva + word(data, section + 16))
+    var block = first
+    var next = 0usize
+    var count = 0usize
+    while block < limit {
+        let start = file + block - rva
+        let page = word(data, start)
+        let size = word(data, start + 4)
+        assert(page % 4096 == 0 && size >= 12 && size % 4 == 0 && size <= limit - block)
+        for i in 4..size / 2 {
+            let item = little(data, start + i * 2, 2)
+            if item == 0 {
+                continue
+            }
+            let at = page + (item & 4095)
+            assert(item >> 12 == 10 && at >= rva && at + 16 <= first)
+            assert(count == 0 || at == next)
+            let field = file + at - rva
+            let target = little(data, field, 8)
+            assert(target >= text && target < end && little(data, field + 8, 8) <= end - target)
+            next = at + 16
+            count += 1
+        }
+        block += size
+    }
+    if count == 0 {
+        assert(limit == first + 12 && word(data, file + first - rva) == text - base)
+    } else {
+        assert(next == first)
+    }
+    return count
+}
+
 func layout(data: []u8, network: bool) {
     assert(little(data, 0, 2) == 0x5a4d)
     let pe = word(data, 60)
@@ -118,7 +166,7 @@ func layout(data: []u8, network: bool) {
     assert(little(data, pe + 20, 2) == 240)
     let opt = pe + 24
     assert(little(data, opt, 2) == 0x20b && little(data, opt + 68, 2) == 3)
-    assert((little(data, opt + 70, 2) & 0x100) != 0)
+    assert(relocations(data) > 0)
     assert(word(data, opt + 32) == 4096 && word(data, opt + 36) == 512)
     let stack = little(data, opt + 72, 8)
     assert(stack >= 32 * 1024 * 1024 && stack == little(data, opt + 80, 8))
@@ -196,7 +244,7 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
     assert(src.len != 0 && out.len != 0 && other.len != 0)
     fixture("scripts/testdata/windows_io.kd", out, other, false)
     fixture("scripts/testdata/windows_net.kd", out, other, true)
-    println("PASS windows/amd64 PE32+ layout, deterministic I/O and network imports")
+    println("PASS windows/amd64 PE32+ layout, ASLR, deterministic I/O and network imports")
     reject(src, out, "pkg app\nextern \"windows\" func GetTickCount64() -> usize;\nfunc main() { let n = GetTickCount64() }", "a foreign call outside Windows runtime")
     reject(src, out, "pkg app\nextern \"winsock\" func socket(a: usize, b: usize, c: usize) -> usize;\nfunc main() { let n = socket(1,2,3) }", "a foreign call outside Windows runtime")
     reject(src, out, "pkg app\nfunc main() { par { {} {} } }", "par on windows/amd64")
@@ -216,6 +264,9 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
     assert(build(src, out, "--platform=windows/arm64", Native) == 2 && !fs.exists(out))
     assert(output[..used].as_str().contains("unsupported --platform=windows/arm64"))
     assert(build(src, out, Windows, Native) == 0)
+    let clockImage = fs.mmap_ro(out)
+    assert(clockImage.err == 0 && relocations(clockImage.val) == 0)
+    fs.munmap(clockImage.val)
     fs.unlink(out)
     assert(build(src, other, "--platform=linux/amd64", Native) == 0)
     let elf = fs.mmap_ro(other)

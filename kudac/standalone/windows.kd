@@ -8,6 +8,8 @@ var windowsUnit: usize
 var winsockUnit: usize
 
 const (
+    PEPreferred: usize = 0x140000000
+    WinImageRegister: usize = 15
     PEEntry: usize = 4096
     // A fixed RVA beyond the code buffer lets every codegen pass use the
     // same RIP-relative import call, even when a routine is emitted again.
@@ -52,6 +54,8 @@ func windowsEntry() {
     pc = PEEntry
     // The entry never returns. Argument decoding is lazy in runtime/windows.kd.
     raw(b"\x48\x83\xe4\xf0\x48\x89\xe5")
+    // Win64 preserves r15 across calls. lea r15,[rip+disp32] needs no fixup.
+    raw(b"\x4c\x8d\x3d"); int32(0-pc-4)
 }
 
 // All four register arguments have home slots, including unused ones.
@@ -155,10 +159,52 @@ func peImports(start: usize) -> usize {
     return next-directory+20
 }
 
+// Keep literal data in .text and the loader-adjusted pointers in .idata.
+// Code addresses each descriptor relative to r15. Only its first word
+// needs IMAGE_REL_BASED_DIR64, so the relocation list is already sorted.
+func peDescriptors(start: usize) -> usize {
+    peZero(align(pc,8)-pc)
+    let first = pc
+    for id in 1..textCount+1 {
+        if texts[id].address == 0 { continue }
+        let pointer = texts[id].address
+        texts[id].address = PEImports+pc-start
+        int64(PEPreferred+pointer-Base)
+        int64(texts[id].data.len)
+    }
+    for i in 0..references {
+        let r = referenced[i]
+        patch(r.from,texts[r.text].address+r.disp,4)
+    }
+    let reloc = pc
+    if first == reloc {
+        // No literals. Use a block of padding entries for a relocatable image.
+        int32(PEEntry); int32(12); int32(0)
+    }
+    var next = PEImports+first-start
+    let end = PEImports+reloc-start
+    while next < end {
+        let page = (next>>12)<<12
+        let block = pc
+        int32(page)
+        int32(0)
+        while next < end && next-page < 4096 {
+            patch(pc,0xa000+next-page,2)
+            pc += 2
+            next += 16
+        }
+        peZero(align(pc,4)-pc)
+        patch(block+4,pc-block,4)
+    }
+    return reloc
+}
+
 func finishPE() {
     peZero(align(pc,512)-pc)
     let imports = pc
     let directorySize = peImports(imports)
+    let reloc = peDescriptors(imports)
+    let relocSize = pc-reloc
     peZero(align(pc,512)-pc)
     // The syntax checker borrowed the front of image before emission.
     for i in 0..PEEntry { image[i] = 0 }
@@ -168,9 +214,7 @@ func finishPE() {
     patch(132,0x8664,2)
     patch(134,3,2)
     patch(148,240,2)
-    // Like the ELF backend this uses absolute addresses in its code and
-    // literal descriptors. Request the link address, with no relocations.
-    patch(150,0x23,2)
+    patch(150,0x22,2)
     let opt = 152usize
     patch(opt,0x20b,2)
     patch(opt+4,imports-PEEntry,4)
@@ -178,7 +222,7 @@ func finishPE() {
     patch(opt+12,bss,4)
     patch(opt+16,PEEntry,4)
     patch(opt+20,PEEntry,4)
-    patch(opt+24,Base,8)
+    patch(opt+24,PEPreferred,8)
     patch(opt+32,4096,4)
     patch(opt+36,512,4)
     patch(opt+40,6,2)
@@ -186,7 +230,7 @@ func finishPE() {
     patch(opt+56,align(Data-Base+bss,4096),4)
     patch(opt+60,PEEntry,4)
     patch(opt+68,3,2)
-    patch(opt+70,0x8100,2)
+    patch(opt+70,0x8160,2)
     // A Kuda function can reserve a large bounded array in one step.
     // Commit the initial thread's whole stack so it cannot skip a guard page.
     patch(opt+72,PEStack,8)
@@ -196,6 +240,8 @@ func finishPE() {
     patch(opt+108,16,4)
     patch(opt+120,PEImports+peTableBytes(),4)
     patch(opt+124,directorySize,4)
+    patch(opt+152,PEImports+reloc-imports,4)
+    patch(opt+156,relocSize,4)
     patch(opt+208,PEImports,4)
     patch(opt+212,peTableBytes(),4)
     // Windows requires contiguous mapped sections. The space up to the

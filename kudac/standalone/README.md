@@ -401,7 +401,8 @@ Directory sync checks the directory but cannot flush it as on Linux.
 Windows builds are single-threaded. The compiler rejects `par`, `chan`,
 `alt`, Linux syscall policies, tape, facts and instruction counts on this
 target. Only the bundled runtime can declare Windows imports. The image
-uses a fixed base without address randomization and commits a 64 MiB stack.
+opts into high-entropy address space layout randomization (ASLR). Windows
+commits a 64 MiB stack at startup.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.
