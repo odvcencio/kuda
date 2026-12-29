@@ -1223,7 +1223,9 @@ legacy Go CLI and its `kudac` companion.
 
 ## Incremental TCP and HTTP responses
 
-Use `net.try_read(fd, buffer)` to consume the available prefix of a TCP stream on Linux or Windows without waiting. With a nonempty buffer, a successful zero means end of stream. Error 11 means no bytes are available yet. `net.try_peek` leaves the prefix queued. Both need read access and are excluded from `@realtime` functions.
+Use `net.try_read(fd, buffer)` to consume the available prefix of a TCP stream on Linux, macOS on Apple Silicon, or Windows without waiting. With a nonempty buffer, a successful zero means end of stream. Error 11 means no bytes are available yet. `net.try_peek` leaves the prefix queued. Both need read access and are excluded from `@realtime` functions.
+
+Use `net.try_write(fd, bytes)` to send one chunk. If it accepts only part of the slice, keep the remaining bytes for the next writable event. On error 11, keep the entire slice.
 
 For a seekable recording, open the file and call `http.BeginFile(&mut transfer, &request, length, mime, headers)` with a fresh `http.FileTransfer`. On success, call `http.PumpFile(&mut transfer, socket, file, scratch)` when the socket is writable. Give it nonempty scratch space. It sends one part of the headers or up to 64 KiB of file data per call. A negative result ends the transfer. On zero, check `http.FileDone(&transfer)` before waiting for the next writable event. The caller closes both descriptors.
 
