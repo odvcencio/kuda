@@ -65,12 +65,31 @@ func family(linux: i32) -> usize {
 
 // Every socket is closed on exec and never waits in a call. A write to a
 // connection that the other side has closed gives error 32. Without
-// SO_NOSIGPIPE macOS would end the program there.
-func adopt(fd: i64) {
+// SO_NOSIGPIPE macOS would end the program there. Fails closed by closing fd
+// and returning the negative Linux error if any required option fails.
+func adopt(fd: i64) -> i64 {
     let one: i32 = 1
-    mac_fcntl(fd as usize, 2, 1)
-    mac_fcntl(fd as usize, 4, 4)
-    mac_setsockopt(fd as usize, SocketLevel, NoSigPipe, (&one) as usize, 4)
+    var rc = linuxResult(mac_fcntl(fd as usize, 2, 1))
+    if rc < 0 {
+        let _ignored = mac_close(fd as usize)
+        return rc
+    }
+    let flags = linuxResult(mac_fcntl(fd as usize, 3, 0))
+    if flags < 0 {
+        let _ignored = mac_close(fd as usize)
+        return flags
+    }
+    rc = linuxResult(mac_fcntl(fd as usize, 4, ((flags as usize) | 4)))
+    if rc < 0 {
+        let _ignored = mac_close(fd as usize)
+        return rc
+    }
+    rc = linuxResult(mac_setsockopt(fd as usize, SocketLevel, NoSigPipe, (&one) as usize, 4))
+    if rc < 0 {
+        let _ignored = mac_close(fd as usize)
+        return rc
+    }
+    return fd
 }
 
 func socket(kin: i32, kind: i32, protocol: i32) -> i64 {
@@ -78,14 +97,17 @@ func socket(kin: i32, kind: i32, protocol: i32) -> i64 {
     if fd < 0 {
         return fd
     }
-    adopt(fd)
+    let adopted = adopt(fd)
+    if adopted < 0 {
+        return adopted
+    }
     if kind == DATAGRAM {
         // Linux sends datagrams of up to 65,507 bytes, and macOS no more than
         // the send buffer holds, which starts with 9,216.
         let room: i32 = 131072
-        mac_setsockopt(fd as usize, SocketLevel, SendBuffer, (&room) as usize, 4)
+        let _ignored = mac_setsockopt(adopted as usize, SocketLevel, SendBuffer, (&room) as usize, 4)
     }
-    return fd
+    return adopted
 }
 
 // A connection has the options of the socket that accepts it. That matters
@@ -94,7 +116,7 @@ func socket(kin: i32, kind: i32, protocol: i32) -> i64 {
 func acceptFD(fd: i32, addr: u64, size: u64, flags: i32) -> i64 {
     let n = linuxResult(mac_accept(fd as usize, 0, 0))
     if n >= 0 {
-        adopt(n)
+        return adopt(n)
     }
     return n
 }
@@ -223,59 +245,150 @@ func datagramOut(fd: i32, data: []u8, flags: i32, addr: &[28]u8, size: u32) -> i
     return rc
 }
 
-// Mark why a task goes on. Only a task in a channel uses this otherwise.
-func waitIO(fd: i32, events: u64, until: u64) -> !void {
-    if until != 0 && ticks() >= until {
-        fail 110
-    }
+// Atomically release the in-flight syscall marker, register kqueue watch and
+// wait under the scheduler lock, and re-check close state before retrying so
+// Close(fd) can never recycle fd between wakeup and the next syscall.
+func fdWait(fd: i32, events: u64, until: u64) -> !void {
+    let key = (fd as u32) + 1
     acquire()
+    inSyscall[current] = false
+    if closed[current] {
+        clearLeaseLocked(key)
+        release()
+        fail ErrBadFD
+    }
+    if until != 0 && ticks() >= until {
+        clearLeaseLocked(key)
+        release()
+        fail ErrTimedOut
+    }
+    wakeClosersLocked(key)
     requests[current] = (fd as u32 as u64) | (events << 32)
     deadline[current] = until
     expired[current] = false
-    waiting[current] = 0
-    state[current] = 3
+    state[current] = StateIO
     if events == 4 {
         watch(fd, WriteFilter)
     } else {
         watch(fd, ReadFilter)
     }
     park()
-    if waiting[current] != 0 {
-        fail 9
+    acquire()
+    let wasClosed = closed[current]
+    let wasExpired = expired[current]
+    if wasClosed || hasClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
+        fail ErrBadFD
     }
-    if expired[current] {
-        fail 110
+    if wasExpired {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
+        fail ErrTimedOut
+    }
+    expired[current] = false
+    inSyscall[current] = true
+    release()
+    quantum = 0
+}
+
+// Mark why a task goes on. Only a task in a channel uses this otherwise.
+func waitIO(fd: i32, events: u64, until: u64) -> !void {
+    if until != 0 && ticks() >= until {
+        fail ErrTimedOut
+    }
+    let key = (fd as u32) + 1
+    acquire()
+    if hasClosingLocked(key) {
+        release()
+        fail ErrBadFD
+    }
+    activeFDPlus1[current] = key
+    closed[current] = false
+    requests[current] = (fd as u32 as u64) | (events << 32)
+    deadline[current] = until
+    expired[current] = false
+    state[current] = StateIO
+    if events == 4 {
+        watch(fd, WriteFilter)
+    } else {
+        watch(fd, ReadFilter)
+    }
+    park()
+    acquire()
+    let wasClosed = closed[current] || hasClosingLocked(key)
+    let wasExpired = expired[current]
+    activeFDPlus1[current] = 0
+    closed[current] = false
+    expired[current] = false
+    release()
+    if wasClosed {
+        fail ErrBadFD
+    }
+    if wasExpired {
+        fail ErrTimedOut
     }
 }
 
-// A queue forgets a descriptor when it is closed, and says nothing. So wake
-// the tasks that wait for it. They get error 9, as from a closed descriptor.
+// Single-owner close contract matching emit/native/linux.kd (#269): hold the
+// scheduler lock across closeFD(fd), wake StateIO/StatePoll waiters, catch
+// ready/running lease holders (activeFDPlus1), and wait in StateClosing while
+// any in-flight syscall holds key so a recycled fd never crosses connections.
 func Close(fd: i32) {
-    if fd >= 0 {
-        acquire()
+    guard fd >= 0 else {
+        let _ignored = closeFD(fd)
+        return
+    }
+    let key = (fd as u32) + 1
+    let fdKey = fd as u32
+    acquire()
+    if hasClosingLocked(key) {
+        release()
+        return
+    }
+    closingFDPlus1[current] = key
+    while true {
+        var busy = false
         for i in 0..highest + 1 {
-            if state[i] == 3 && (requests[i] as u32) == (fd as u32) {
-                waiting[i] = 1
-                runnable(i)
-            } else if state[i] == 5 && lengths[i] != 0 && forget(i, fd) {
-                runnable(i)
+            if i == current {
+                continue
+            }
+            let s = state[i]
+            if activeFDPlus1[i] == key {
+                closed[i] = true
+                if s == StateIO {
+                    runnable(i)
+                } else if inSyscall[i] {
+                    busy = true
+                }
+            }
+            let len = lengths[i]
+            if (s == StatePoll || s == StateReady || s == StateRunning) && len != 0 {
+                let base = i * PollBatch
+                var woke = false
+                for j in 0..len {
+                    if (batches[base + j] as u32) == fdKey {
+                        batches[base + j] = (batches[base + j] & PollEntryMask) | (PollNval << 48)
+                        woke = true
+                    }
+                }
+                if woke && s == StatePoll {
+                    runnable(i)
+                }
             }
         }
-        release()
-    }
-    let _ignored = closeFD(fd)
-}
-
-// Mark the entries of slot i for a descriptor that is closed (POLLNVAL).
-func forget(i: usize, fd: i32) -> bool {
-    var found = false
-    for j in i * 256..i * 256 + lengths[i] {
-        if (batches[j] as u32) == (fd as u32) {
-            batches[j] |= 32 << 48
-            found = true
+        if !busy {
+            break
         }
+        state[current] = StateClosing
+        park()
+        acquire()
     }
-    return found
+    closingFDPlus1[current] = 0
+    let _ignored = closeFD(fd)
+    release()
 }
 
 // Note an event in the entries of slot i, which waits in net.poll or has just
@@ -318,6 +431,9 @@ func answer(entry: u64) -> u16 {
     if (known & (1 | ReadEnd)) != 0 {
         bits |= 0x41
     }
+    if (known & 2) != 0 {
+        bits |= 2
+    }
     if (known & (4 | WriteEnd)) != 0 {
         bits |= 0x104
     }
@@ -334,18 +450,24 @@ func answer(entry: u64) -> u16 {
 // Ask poll about each entry of the current task that is incomplete, or about
 // all of them. macOS says POLLHUP when one direction has ended, so each
 // direction gets a question of its own.
-func ask(start: usize, n: usize, all: bool) {
+func ask(mut entries: []mut u64, all: bool) {
     var list: [512]u64
     var from: [256]u64
     var count: usize = 0
-    for j in start..start + n {
-        let known = batches[j] >> 48
+    for j in 0..entries.len {
+        let known = entries[j] >> 48
+        let asked = (entries[j] >> 32) & 65535
         let half = ((known & ReadEnd) != 0) != ((known & WriteEnd) != 0)
-        if (batches[j] as u32) >= 0x80000000 || (known & 32) != 0 || !(all || half) {
+        let wantPri = (asked & 2) != 0
+        if (entries[j] as u32) >= 0x80000000 || (known & 32) != 0 || !(all || half || wantPri) {
             continue
         }
-        list[count * 2] = (batches[j] as u32 as u64) | 0x100000000
-        list[count * 2 + 1] = (batches[j] as u32 as u64) | 0x400000000
+        var inEvents: u64 = 0x100000000
+        if wantPri {
+            inEvents |= 0x200000000
+        }
+        list[count * 2] = (entries[j] as u32 as u64) | inEvents
+        list[count * 2 + 1] = (entries[j] as u32 as u64) | 0x400000000
         from[count] = j as u64
         count += 1
     }
@@ -355,33 +477,53 @@ func ask(start: usize, n: usize, all: bool) {
     for k in 0..count {
         let input = list[k * 2] >> 48
         let output = list[k * 2 + 1] >> 48
-        var news = (input & 41) | (output & 44)
+        var news = (input & 43) | (output & 44)
         if (input & 16) != 0 {
             news |= ReadEnd
         }
         if (output & 16) != 0 {
             news |= WriteEnd
         }
-        batches[from[k] as usize] |= news << 48
+        entries[from[k] as usize] |= news << 48
     }
 }
 
 func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
-    if fds.len > 256 || events.len != fds.len || out.len < fds.len {
+    if fds.len > PollBatch || events.len != fds.len || out.len < fds.len {
         fail 22
     }
-    let start = current * 256
+    let start = current * PollBatch
     let until = ticks() + (ms as u64) * 1000000
     var pause: u64 = 0
+    var snap: [256]u64
     while true {
-        for i in 0..fds.len {
-            batches[start + i] = (fds[i] as u32 as u64) | ((events[i] as u64) << 32)
-        }
         acquire()
+        var anyClosed = false
+        for i in 0..fds.len {
+            let fd = fds[i]
+            var entry = (fd as u32 as u64) | ((events[i] as u64) << 32)
+            if fd >= 0 && hasClosingLocked((fd as u32) + 1) {
+                entry = (entry & PollEntryMask) | (PollNval << 48)
+                anyClosed = true
+            }
+            batches[start + i] = entry
+        }
+        if anyClosed {
+            var ready: usize = 0
+            for i in 0..fds.len {
+                out[i] = answer(batches[start + i])
+                if out[i] != 0 {
+                    ready += 1
+                }
+            }
+            lengths[current] = 0
+            release()
+            return ready
+        }
         lengths[current] = fds.len
         deadline[current] = until
         expired[current] = false
-        state[current] = 5
+        state[current] = StatePoll
         if pause != 0 && pause < until {
             // Something happened that the caller did not ask for, and the
             // queue would report it again at once.
@@ -401,12 +543,18 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
             }
         }
         park()
+        acquire()
+        let wasExpired = expired[current]
+        for i in 0..fds.len {
+            snap[i] = batches[start + i]
+        }
         lengths[current] = 0
+        release()
         let over = ticks() >= until
-        ask(start, fds.len, over && expired[current])
+        ask(snap[0..fds.len], over && wasExpired)
         var ready: usize = 0
         for i in 0..fds.len {
-            out[i] = answer(batches[start + i])
+            out[i] = answer(snap[i])
             if out[i] != 0 {
                 ready += 1
             }
@@ -415,7 +563,7 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
             return ready
         }
         pause = 0
-        if !expired[current] {
+        if !wasExpired {
             pause = ticks() + 1000000
         }
     }
