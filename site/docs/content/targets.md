@@ -53,7 +53,7 @@ The **platform** is the system and the processor that a native program runs on:
 | `linux/amd64` | This is the default, and it has everything |
 | `linux/arm64` | `--seal`, `--io=uring` |
 | `darwin/arm64` (macOS) | `--seal`, `--instrument`. `--tape` only plays a recording |
-| `windows/amd64` | `par`, `chan` and `alt`, `--seal`, `--tape`, `--facts`, `--instrument` |
+| `windows/amd64` | `--seal`, `--tape`, `--facts`, `--instrument` |
 
 When a program uses something that its platform does not have, the build stops and names it. The files for macOS carry a signature without the name of a developer. To publish a program for macOS, sign it with your own.
 

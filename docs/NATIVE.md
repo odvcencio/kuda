@@ -24,7 +24,7 @@ kuda build --platform=windows/amd64 -o wc.exe examples/wc_script.kd
 | `linux/amd64` | static ELF file | - |
 | `linux/arm64` | static ELF file | `--seal`, `--io=uring` |
 | `darwin/arm64` | Mach-O file for macOS with an ad hoc signature | `--seal`, `--instrument`; `--tape` only replays |
-| `windows/amd64` | console program (PE32+) | `par`, `chan`, `alt`, `--seal`, `--tape`, `--facts`, `--instrument` |
+| `windows/amd64` | console program (PE32+) | `--seal`, `--tape`, `--facts`, `--instrument` |
 | `ios/arm64`, `ios-simulator/arm64` | executable for the bundle of a UIKit app, see [iOS apps](#ios-apps) | `par`, `chan`, `alt`, TCP, `--seal`, `--tape`, `--facts`, `--instrument` |
 
 - Without `--platform`, the build is for the machine that runs it. `kuda targets` prints this list.

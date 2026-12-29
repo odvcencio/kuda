@@ -205,6 +205,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/macho.kd` | Program file and signature for macOS and iOS |
 | `standalone/ios.kd` | Functions of UIKit that the iOS runtime calls |
 | `standalone/windows.kd` | Calls into Windows, and the Windows program file |
+| `standalone/windows_parallel.kd` | Tasks on Windows |
 
 ### The intermediate form of `build --mir`
 
@@ -310,6 +311,7 @@ The compiler carries these files and puts the parts that a program uses into it.
 | `standalone/runtime/ios_net.kd` | Datagrams on iOS |
 | `standalone/runtime/windows.kd` | The functions of `system.kd` that differ on Windows |
 | `standalone/runtime/windows_net.kd` | The network on Windows |
+| `standalone/runtime/windows_tasks.kd` | The scheduler on Windows, and the network in a program with tasks |
 | `standalone/runtime/uring.kd` | The scheduler and the network with `--io=uring` |
 | `standalone/runtime/uring_files.kd` | Files with `--io=uring` |
 | `standalone/runtime/tape.kd` | Records and plays a tape |

@@ -844,7 +844,8 @@ This manual calls it the single-file driver. It covers other parts of the langua
 
 `--platform=windows/amd64` writes a program for 64-bit Windows directly, with no Windows SDK. It uses the system libraries for Unicode paths and arguments, redirected streams, memory maps, clocks, and TCP and UDP sockets.
 
-- A program has one thread. The build refuses `par`, `chan` and `alt`, and the options `--seal`, `--tape`, `--facts`, `--instrument`, `--pprof` and `--io=uring`.
+- `par`, channels and `alt` work as on Linux. See [Tasks on Windows](#tasks-on-windows).
+- The build refuses the options `--seal`, `--tape`, `--facts`, `--instrument`, `--pprof` and `--io=uring`.
 - Network addresses are numeric, such as `127.0.0.1:8080` or `[::1]:8080`. A process can have 1,024 open sockets and wait for 256 at once.
 - The program supports address randomization (ASLR) and commits a stack of 64 MiB at its start.
 - A file replacement goes through to the disk. A directory sync checks the folder but cannot flush it as on Linux.
@@ -870,6 +871,49 @@ Three functions help a program that runs on several systems:
 - The child gets three standard streams, and no file or connection that this program opened. If the processor stops it, the status is the one of Linux, such as 139 after a stack overflow.
 
 `proc.fork`, `proc.start`, `proc.start_pipes` and the calls that go with them fail with error 38.
+
+#### Tasks on Windows
+
+Programs with `par`, channels and `alt` need no change for Windows:
+
+```kuda
+pkg main
+
+func send(to: chan<i32>) {
+    for i in 0..3 { to <- i * 10 }
+}
+
+func show(from: chan<i32>) uses /io/stdout:wo {
+    for i in 0..3 { println("got {}", <-from) }
+}
+
+func run() uses /io/stdout:wo {
+    let items = chan<i32>(4)
+    par {
+        send(items)
+        show(items)
+    }
+}
+
+func main() uses /io/stdout:wo { run() }
+```
+
+```sh
+./bin/kuda build --platform=windows/amd64 -o ./items.exe items.kd
+```
+
+The [limits](#runtime-limits) are those of Linux, such as 128 tasks at the same time. With `@budget(threads = 1)` the tasks also run in the same order. `@budget(threads = N)` sets the number of threads, from 1 to 64, and without it there are four.
+
+A task that waits in `net` lets the other tasks run. A thread with no task to run waits in Windows until there is work, in `WaitForMultipleObjects` or, if its tasks wait for sockets, in `WSAPoll`.
+
+These points differ from Linux:
+
+- `clock.sleep_ms` lets the other tasks run. On Linux it stops every task of its thread. In a program without tasks it returns at once.
+- A program that uses `net` without `par`, `chan` and `alt` has one thread and no scheduler, so a wait in `net` stops the whole program.
+- `net.listen("unix:/path")` and `net.dial("unix:/path")` fail with error 97.
+- `net.poll` can return up to 1 ms late when a descriptor has news that the caller did not ask for.
+- A task takes 1.25 MiB of memory when it starts. A later task uses the same memory again.
+- Use the functions of `window` from `main` only. Windows sends the events of a window to the thread that opened it, and `main` stays on the first thread.
 
 #### Run the compiler on Windows
 
@@ -3361,7 +3405,7 @@ X25519 and ChaCha20-Poly1305 have no branch and no array index that depends on a
 
 ### Programs that use the network through a library
 
-A program that calls `net` only through a bundled library, such as `std.https` or `std.http`, gets the scheduler that `net` needs. It need not name `net`, `par`, `chan` or `alt` itself.
+A program that calls `net` only through a bundled library, such as `std.https` or `std.http`, gets the scheduler that `net` needs. It need not name `net`, `par`, `chan` or `alt` itself. In a program for Windows, `net` works without the scheduler.
 
 ## Generic types and functions
 
@@ -4970,7 +5014,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### On Windows
 
-[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` returns at once.
+[`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits in a program [with tasks](#tasks-on-windows), and returns at once in one without.
 
 ## Select native source files by target
 

@@ -1,0 +1,191 @@
+pkg main
+
+// Tasks in a program for Windows. The scheduler is the one of Linux, and
+// runtime/windows_tasks.kd replaces the parts of it that wait or wake. This
+// file holds what the generated code does itself: it starts the threads,
+// changes stacks and reads the bounds of a stack that Windows knows.
+//
+// r15 holds the address of the image, as in a program without tasks, so the
+// record of the worker is in r14. Windows keeps both over a call. The record
+// has the layout of Linux: the number of the worker, the end of the stack of
+// the running task, its limit on written bytes, current and quantum, and from
+// 48 on the variable mine. The stack of the scheduler is at its high end.
+const WindowsWorker: usize = 14
+
+// The register with the record of the worker in a program for amd64.
+func workerRegister() -> usize {
+    if windows {
+        return WindowsWorker
+    }
+    return 15
+}
+
+// A word in the record of the worker.
+func workerWord(at: usize) -> Operand {
+    return inMemory(workerRegister(), at)
+}
+
+// rbx and r12 to r15 hold locals, except the registers with a use of their own.
+func keepsLocals(r: usize) -> bool {
+    if r == 15 {
+        return !parallel && !windows
+    }
+    return r != WindowsWorker || !parallel || !windows
+}
+
+// The variables of runtime/windows_tasks.kd take no room in a program without
+// tasks, and mine lies in the record of the worker. The locks of the files are
+// only for programs with several threads.
+func windowsBytes(d: usize) -> bool {
+    if !windows {
+        return false
+    }
+    let name = tokens[decls[d].name]
+    if name.unit == windowsUnit {
+        return name.word == "winLocks" && (!parallel || threads == 1)
+    }
+    return name.unit == tasksUnit && (!parallel || name.word == "mine")
+}
+
+// Two threads can use the table of the open files at the same moment, or the
+// cursor of one file, or start a program. If a program has several threads,
+// a call of such a function in the runtime goes to shared_ and its name,
+// which takes a lock first.
+func sharedTarget(d: usize) -> usize {
+    if !windows || !parallel || threads == 1 || decls[d].ns != systemNS {
+        return d
+    }
+    let name = tokens[decls[d].name].word
+    if name != "open" && name != "sys_0" && name != "sys_1" && name != "windowsCall" && name != "winStart" {
+        return d
+    }
+    let own = lookup(systemNS, join("shared_", "", name))
+    if own == 0 || funcs[currentFn].decl == own {
+        return d
+    }
+    return own
+}
+
+// Does any function of the program or of a library that it imports use net?
+func callsNetwork() -> bool {
+    for d in 1..ndecl + 1 {
+        if decls[d].kind == Function && decls[d].body != 0 && decls[d].ns != systemNS && decls[d].ns != netNS && namesNetwork(d) {
+            return true
+        }
+    }
+    return false
+}
+
+// Start one thread for each worker after the first. Go to failed if one does
+// not start. A thread begins on a small stack that Windows gives it and leaves
+// it for good when it first waits for work.
+func windowsStart(workers: usize, failed: usize) {
+    loadAddress(WindowsWorker, imagePlace(workers))
+    scheduler("Start")
+    if threads == 1 {
+        return
+    }
+    let past = jump(0)
+    let begin = pc
+    raw(b"\x49\x89\xce\x48\x83\xe4\xf0\x48\x89\xe5") // mov r14, rcx; and rsp, -16; mov rbp, rsp
+    raw(b"\x4c\x8d\x3d") // lea r15, [rip + n]
+    int32(0 - pc - 4)
+    scheduler("Start")
+    branch(0, trapPC)
+    here(past)
+    // The entry code has no frame, so make room for the arguments.
+    raw(b"\x48\x83\xec\x20\x48\x8d\x05") // sub rsp, 32; lea rax, [rip + n]
+    int32(begin - pc - 4)
+    raw(b"\x48\x89\x44\x24\x08") // mov [rsp+8], rax
+    scheduler("StartThreads")
+    raw(b"\x0f\xb6\x04\x24\x48\x83\xc4\x20") // movzx eax, byte [rsp]; add rsp, 32
+    test()
+    branch(4, failed)
+}
+
+// Load the address of branch code into rax. The place is patched later.
+func windowsBranch() -> usize {
+    raw(b"\x48\x8d\x05") // lea rax, [rip + n], because the image moves
+    let at = pc
+    int32(0)
+    return at
+}
+
+// The operations that runtime/windows_tasks.kd and the scheduler declare. r11
+// points at the result and the arguments, or at the first argument if there is
+// no result.
+func windowsNetwork(f: usize, name: str) {
+    if !parallel {
+        errorAt(decls[funcs[f].decl].name, "Linux scheduler operation on Windows")
+    }
+    if name == "workerIndex" {
+        loadWord(0, workerWord(0))
+    } else if name == "workerCount" {
+        imm(threads)
+    } else if name == "workerRecord" {
+        raw(b"\x4c\x89\xf0") // mov rax, r14
+    } else if name == "recordBytes" {
+        imm(WorkerSize)
+    } else if name == "ticks" {
+        raw(b"\x4c\x89\xdf")
+        callFunction(routine(systemNS, "clock_mono_ns"))
+        return
+    } else if name == "fileHandle" {
+        raw(b"\x4c\x89\xdf")
+        callFunction(routine(systemNS, "winHandle"))
+        return
+    } else if name == "threadWord" {
+        // The word of the thread information block at an offset.
+        raw(b"\x49\x8b\x43\x08\x65\x48\x8b\x00") // mov rax, gs:[rax]
+    } else if name == "setThreadWord" {
+        raw(b"\x49\x8b\x03\x49\x8b\x4b\x08\x65\x48\x89\x08") // mov gs:[rax], rcx
+        return
+    } else if name == "freshFrame" {
+        // Below the top of a stack, put the frame of the parent and the start
+        // of the branch where the epilogue of park finds them.
+        raw(b"\x49\x8b\x43\x08\x48\x83\xe8\x10")
+        raw(b"\x49\x8b\x4b\x10\x48\x89\x08\x49\x8b\x4b\x18\x48\x89\x48\x08")
+    } else if name == "words" {
+        // An address and a length are a slice.
+        raw(b"\x49\x8b\x43\x18\x49\x89\x43\x08\x49\x8b\x43\x10")
+    } else if name == "network" {
+        if callsNetwork() {
+            raw(b"\x4c\x89\xdf")
+            callFunction(routine(netNS, "netStep"))
+        }
+        return
+    } else if name == "park" {
+        // The other task's functions use the same callee-saved registers. A
+        // new task loads unused stack words and never reads them. r14 is the
+        // same for all tasks of a worker.
+        savedRegs = 0x3008
+        savedMask[f] = savedRegs
+        savedAt = frame
+        frame += 24
+        peak = frame
+        eachSaved(false)
+        loadAddress(4, workerWord(WorkerSize - 32))
+        raw(b"\x48\x89\x6c\x24\x08")
+        loadWord(0, workerWord(16))
+        raw(b"\x48\x89\x44\x24\x10")
+        // The stack of the scheduler has no limit.
+        raw(b"\x31\xc0")
+        storeWord(0, workerWord(8))
+        scheduler("Pick")
+        raw(b"\x48\x8b\x2c\x24")
+        eachSaved(true)
+        savedRegs = 0
+        return
+    } else if name == "resume" {
+        // The end of the stack of a task and its limit on written bytes.
+        raw(b"\x49\x8b\x03")
+        storeWord(0, workerWord(8))
+        raw(b"\x49\x8b\x43\x08")
+        storeWord(0, workerWord(16))
+        return
+    } else {
+        errorAt(decls[funcs[f].decl].name, "Linux scheduler operation on Windows")
+    }
+    settle()
+    raw(b"\x49\x89\x03")
+}
