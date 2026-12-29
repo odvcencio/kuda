@@ -250,8 +250,12 @@ against it from a compute shader. You can
 also use the same [procedural field](SELENA_FRACTALS.md),
 [anisotropic GGX](SELENA_GGX.md), [strand scattering](SELENA_FIBERS.md)
 and [volume](SELENA_VOLUME.md)
-controls from Kuda and a Selena shader. The examples give the units,
-buffer layouts and numerical comparisons.
+controls from Kuda and a Selena shader. For path tracing, see
+[sampling and multiple importance weights](SELENA_SAMPLING.md) and
+[ray origins and shading frames](SELENA_RAY_FRAMES.md). Save linear
+values in an OpenEXR master and export [8-bit or 16-bit PNG](SELENA_FILM.md)
+for display. The examples give the units, buffer layouts and numerical
+comparisons.
 
 Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
 [standalone library manifest](../kudac/standalone/native.libs) lists the
