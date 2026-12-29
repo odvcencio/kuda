@@ -36,13 +36,13 @@ To run fewer tests while you work:
 
 ## Set up an editor
 
-`kuda lsp` is a language server. It reports errors while you type, shows a signature on hover, lists the declarations of a file, formats a document, and shows above each function what it costs:
+`kuda lsp` is a language server. It reports errors while you type, shows a type or a signature on hover, lists the declarations of a file, formats a document, and shows above each function what it costs:
 
 ```text
 code 107 B · frame 64 B · 3 calls · no allocation · write
 ```
 
-It has no completion, go to definition or rename.
+It also completes names, goes to a definition, finds references, and renames a declaration in all files of its package. Where it is not sure what a name means, it gives no answer, and it refuses a rename that could miss a use. [The compiler manual](../kudac/standalone/README.md#names) lists what is refused.
 
 | Editor | How |
 | --- | --- |

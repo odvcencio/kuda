@@ -1,0 +1,1665 @@
+pkg kudac
+
+// The requests about names: definition, references, prepareRename, rename,
+// completion, and hover on a name. names_run in kudac/names.kd says which
+// declaration each name means. This file turns a position into a name and the
+// answer into a reply.
+//
+// The other files of the package count too, and only the host can read them. A
+// request therefore leaves its kind in ask_kind and its slot plus one in
+// ask_slot. The host answers it before it feeds more input. Without such a
+// host the document is answered alone.
+const (
+    ASK_HOVER: u32 = 1
+    ASK_DEFINITION: u32 = 2
+    ASK_REFERENCES: u32 = 3
+    ASK_PREPARE: u32 = 4
+    ASK_RENAME: u32 = 5
+    ASK_COMPLETION: u32 = 6
+    ASK_MAX_HITS: u32 = 65536
+    ASK_MAX_ITEMS: u32 = 200
+)
+
+var ask_kind: u32
+
+var ask_slot: u32
+
+// A file of the package: its start in the joined text, the slot plus one of
+// the document that holds it, or else its name in ask_names.
+struct AskPlace {
+    start: u32,
+    slot: u32,
+    from: u32,
+    to: u32,
+    platform: bool,
+    native: bool,
+}
+
+var ask_files: [NAME_MAX_FILES]AskPlace
+
+var ask_file_count: usize
+
+var ask_starts: [NAME_MAX_FILES]u32
+
+var ask_names: [131072]u8
+
+var ask_names_used: u32
+
+// Not every file of the package could be read.
+var ask_partial: bool
+
+// A document of another kind in the folder holds the word of a rename.
+var ask_other: bool
+
+// The text with the changes of a rename, or with the name that completion
+// puts at the cursor.
+var ask_text: [NAME_MAX_BYTES]u8
+
+var ask_size: usize
+
+// The joined text that the tables of kudac/names.kd speak of.
+var ask_raw: []u8
+
+var ask_root: u32
+
+var ask_left: u32
+
+var ask_right: u32
+
+// Definition and hover on `store.Open` need the package that the document
+// imports as `store`. The request then leaves the path of the import and the
+// name here, and the host answers a second time with the files of that package.
+// ask_folder is their folder.
+var ask_far: [2048]u8
+
+var ask_far_path: str
+
+var ask_far_name: str
+
+var ask_far_kind: u32
+
+var ask_folder: [4096]u8
+
+var ask_folder_size: usize
+
+// The places of a symbol in the joined text. They are in order.
+var ask_hits: [ASK_MAX_HITS]u32
+
+var ask_spots: [ASK_MAX_HITS]u32
+
+var ask_count: usize
+
+var ask_over: bool
+
+func ask_kind_of() -> u32 {
+    if lsp_is(LSP_METHOD, "textDocument/hover") {
+        return ASK_HOVER
+    }
+    if lsp_is(LSP_METHOD, "textDocument/definition") {
+        return ASK_DEFINITION
+    }
+    if lsp_is(LSP_METHOD, "textDocument/references") {
+        return ASK_REFERENCES
+    }
+    if lsp_is(LSP_METHOD, "textDocument/prepareRename") {
+        return ASK_PREPARE
+    }
+    if lsp_is(LSP_METHOD, "textDocument/rename") {
+        return ASK_RENAME
+    }
+    if lsp_is(LSP_METHOD, "textDocument/completion") {
+        return ASK_COMPLETION
+    }
+    return 0
+}
+
+// The reply of a request that finds nothing.
+func ask_nothing(kind: u32) {
+    if kind == ASK_REFERENCES {
+        lsp_write("[]")
+    } else if kind == ASK_COMPLETION {
+        lsp_write("{\"isIncomplete\":false,\"items\":[]}")
+    } else {
+        lsp_write("null")
+    }
+}
+
+func ask_empty(kind: u32) {
+    lsp_result()
+    ask_nothing(kind)
+    lsp_put(125)
+}
+
+func ask_fail(first: str, name: str, last: str) {
+    lsp_begin()
+    lsp_write(",\"error\":{\"code\":-32602,\"message\":\"")
+    lsp_text(first.bytes())
+    lsp_text(name.bytes())
+    lsp_text(last.bytes())
+    lsp_write("\"}}")
+}
+
+func ask_begin(slot: u32) {
+    ask_far_path = ""
+    ask_folder_size = 0
+    ask_partial = false
+    ask_other = false
+    ask_names_used = 0
+    ask_file_count = 1
+    ask_files[0] = AskPlace.{ start: 0, slot: slot + 1, from: 0, to: 0, platform: false, native: true }
+}
+
+// The next file of the package. start is its place in the text of the other
+// files. slot is 0 or the open document, plus one, that holds the file. Report
+// false if the tables are full.
+func ask_add(name: str, slot: u32, start: usize, platform: bool, native: bool) -> bool {
+    if ask_file_count == ask_files.len || name.len > ask_names.len - ask_names_used as usize {
+        return false
+    }
+    let from = ask_names_used
+    for c in name {
+        ask_names[ask_names_used] = c
+        ask_names_used += 1
+    }
+    let own = lsp_lengths[ask_files[0].slot - 1] + 1
+    ask_files[ask_file_count] = AskPlace.{ start: own + start as u32, slot: slot, from: from, to: ask_names_used, platform: platform, native: native }
+    ask_file_count += 1
+    return true
+}
+
+func ask_file_of(at: u32) -> usize {
+    var low: usize = 0
+    var high = ask_file_count
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if ask_files[mid].start <= at {
+            low = mid
+        } else {
+            high = mid
+        }
+    }
+    return low
+}
+
+// The normalized position of a byte of the text.
+func ask_normal(at: u32) -> u32 {
+    var low: u32 = 0
+    var high = lsp_added
+    while low < high {
+        let mid = (low + high) / 2
+        if lsp_insertions[mid] <= at {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    return at + low
+}
+
+const (
+    ASK_OK: u32 = 0
+    ASK_SYNTAX: u32 = 1
+    ASK_LARGE: u32 = 2
+)
+
+func ask_parse(blob: []u8, raw: []u8) -> u32 {
+    let src = asi_check(raw)
+    if asi_overflow() {
+        return ASK_LARGE
+    }
+    let pr = gtsv3_parse(blob, src)
+    if !pr.ok || gtsv3_error_count() > 0 {
+        if g_full != 0 {
+            return ASK_LARGE
+        }
+        return ASK_SYNTAX
+    }
+    ask_root = pr.root
+    return ASK_OK
+}
+
+// Read the text into the tables. probe is a place in it, or LSP_NOWHERE.
+func ask_read(blob: []u8, raw: []u8, probe: u32) -> u32 {
+    let state = ask_parse(blob, raw)
+    if state != ASK_OK {
+        return state
+    }
+    let src = g_asi_buf[0..ASILength()]
+    lsp_index(raw, src)
+    names_begin()
+    for i in 0..ask_file_count {
+        let file = ask_files[i]
+        if file.start < raw.len as u32 || i == 0 {
+            let _more = names_file(ask_normal(file.start), file.platform, file.native)
+        }
+    }
+    var place = NAME_NONE
+    if probe != LSP_NOWHERE {
+        place = ask_normal(probe)
+    }
+    if !names_run(blob, ask_root, src, place) {
+        return ASK_LARGE
+    }
+    return ASK_OK
+}
+
+// Read the document and the other files of its package. A file that does not
+// parse is left out, and so are all files if the tables cannot hold them.
+// ask_partial says so. Report false if the document itself cannot be read.
+func ask_open(blob: []u8, own: []u8, rest: []u8, probe: u32) -> bool {
+    ask_raw = own
+    if rest.len == 0 || ask_file_count < 2 || own.len + 1 + rest.len > lsp_joined.len {
+        ask_partial = ask_partial || rest.len != 0
+        ask_file_count = 1
+        return ask_read(blob, own, probe) == ASK_OK
+    }
+    let from = own.len + 1
+    let end = from + rest.len
+    for i, c in own {
+        lsp_joined[i] = c
+    }
+    lsp_joined[own.len] = ASCII_NL
+    for i, c in rest {
+        lsp_joined[from + i] = c
+    }
+    // The document can be longer than the stored one: completion adds a name.
+    let moved = (own.len as u32) + 1 - ask_files[1].start
+    for i in 1..ask_file_count {
+        ask_files[i].start += moved
+    }
+    ask_raw = lsp_joined[0..end]
+    let state = ask_read(blob, ask_raw, probe)
+    if state == ASK_OK {
+        return true
+    }
+    ask_partial = true
+    if ask_parse(blob, own) != ASK_OK {
+        return false
+    }
+    if state == ASK_SYNTAX {
+        for i in 1..ask_file_count {
+            var stop = end
+            if i + 1 < ask_file_count {
+                stop = ask_files[i + 1].start as usize
+            }
+            let start = ask_files[i].start as usize
+            if ask_parse(blob, lsp_joined[start..stop]) != ASK_OK {
+                for k in start..stop {
+                    lsp_joined[k] = ASCII_SP
+                }
+            }
+        }
+        if ask_read(blob, ask_raw, probe) == ASK_OK {
+            return true
+        }
+    }
+    ask_file_count = 1
+    ask_raw = own
+    return ask_read(blob, own, probe) == ASK_OK
+}
+
+// --- Places ---
+func ask_uri(i: usize) {
+    let file = ask_files[i]
+    if file.slot != 0 {
+        let from = ((file.slot - 1) * 1024) as usize
+        lsp_text(lsp_uris[from..from + lsp_uri_lengths[file.slot - 1] as usize])
+        return
+    }
+    if ask_folder_size != 0 {
+        lsp_write("file://")
+        ask_encode(ask_folder[0..ask_folder_size])
+        lsp_put(ASCII_SLASH)
+        ask_encode(ask_names[file.from as usize..file.to as usize])
+        return
+    }
+    // The folder of the document, as the client spells it.
+    let from = ((ask_files[0].slot - 1) * 1024) as usize
+    var end = from + lsp_uri_lengths[ask_files[0].slot - 1] as usize
+    while end > from && lsp_uris[end - 1] != ASCII_SLASH {
+        end -= 1
+    }
+    lsp_text(lsp_uris[from..end])
+    ask_encode(ask_names[file.from as usize..file.to as usize])
+}
+
+// A path as a part of a URI.
+func ask_encode(path: []u8) {
+    let digits: str = "0123456789ABCDEF"
+    for c in path {
+        if asi_is_id_cont(c) || c == 45 || c == 46 || c == ASCII_SLASH || c == 126 {
+            lsp_put(c)
+        } else {
+            lsp_put(37)
+            lsp_put(digits[(c / 16) as usize])
+            lsp_put(digits[(c % 16) as usize])
+        }
+    }
+}
+
+// The lines of a range count from the start of its file.
+func ask_range(start: u32, end: u32) {
+    lsp_first = 0
+    lsp_first = lsp_line(ask_files[ask_file_of(start)].start)
+    lsp_range(ask_raw, start, end)
+    lsp_first = 0
+}
+
+func ask_place(start: u32, end: u32) {
+    lsp_write("{\"uri\":\"")
+    ask_uri(ask_file_of(start))
+    lsp_write("\",\"range\":")
+    ask_range(start, end)
+    lsp_put(125)
+}
+
+// --- Symbols ---
+// The word that holds or ends at byte `at` of the document.
+func ask_word(raw: []u8, at: u32) {
+    ask_left = at
+    ask_right = at
+    while ask_left > 0 && asi_is_id_cont(raw[ask_left - 1]) {
+        ask_left -= 1
+    }
+    while ask_right < raw.len as u32 && asi_is_id_cont(raw[ask_right]) {
+        ask_right += 1
+    }
+    if ask_left < ask_right && !asi_is_id_start(raw[ask_left]) {
+        ask_right = ask_left
+    }
+}
+
+// The declaration that stands for s: the first of the files for several
+// platforms, or the method of the trait.
+func ask_top(s: u32) -> u32 {
+    var x = s
+    for _ in 0..4 {
+        let base = name_sym[x].base
+        if !name_is_symbol(base) || name_sym[x].kind == NAME_LOCAL {
+            return x
+        }
+        x = base
+    }
+    return x
+}
+
+func ask_is_local(s: u32) -> bool {
+    let kind = name_sym[s].kind
+    return kind == NAME_LOCAL || kind == NAME_PARAM || ((kind == NAME_TYPE_PARAM || kind == NAME_CONST_PARAM) && name_sym[s].ns == 0)
+}
+
+// The field that names local s in a pattern such as `Rect { w }`, or 0.
+func ask_field(s: u32) -> u32 {
+    if name_sym[s].kind == NAME_LOCAL {
+        return name_sym[s].base
+    }
+    return 0
+}
+
+// Collect the places of symbol `want`. With `whole`, a field and the locals
+// that patterns name after it are one thing, because a rename changes both.
+func ask_collect(want: u32, whole: bool, declared: bool) {
+    ask_count = 0
+    ask_over = false
+    var top = ask_top(want)
+    if whole && ask_field(want) != 0 {
+        top = ask_top(ask_field(want))
+    }
+    for at in 0..name_src.len {
+        let s = name_at[at]
+        if !name_is_symbol(s) {
+            continue
+        }
+        let here = name_sym[s].at == at as u32
+        let field = ask_field(s)
+        var hit = ask_top(s) == top
+        if field != 0 && ask_top(field) == top && (whole || here) {
+            hit = true
+        } else if hit && here && !declared {
+            hit = false
+        }
+        if !hit {
+            continue
+        }
+        if ask_count == ask_hits.len {
+            ask_over = true
+            return
+        }
+        ask_hits[ask_count] = at as u32
+        ask_spots[ask_count] = lsp_offset(at as u32)
+        ask_count += 1
+    }
+}
+
+// The platform in a file name such as sound.linux.kd, or "".
+func ask_platform(i: usize) -> str {
+    let file = ask_files[i]
+    var name = ask_names[file.from as usize..file.to as usize]
+    if i == 0 {
+        let from = ((file.slot - 1) * 1024) as usize
+        name = lsp_uris[from..from + lsp_uri_lengths[file.slot - 1] as usize]
+    }
+    var end = name.len
+    while end > 0 && name[end - 1] != 46 {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    end -= 1
+    var from = end
+    while from > 0 && name[from - 1] != 46 {
+        from -= 1
+    }
+    let word = name[from..end].as_str()
+    let tags: [4]str = ["linux", "windows", "darwin", "ios"]
+    for tag in tags {
+        if word.starts_with(tag) && (word.len == tag.len || str.slice(word, tag.len, word.len) == "_test") {
+            return tag
+        }
+    }
+    return ""
+}
+
+// Whether the file of s is for the platform of the document. A document for
+// every platform gets the files for this machine.
+func ask_fits(s: u32) -> bool {
+    let file = ask_file_of(lsp_offset(name_sym[s].at))
+    let own = ask_platform(0)
+    if own == "" || !ask_files[file].platform {
+        return ask_files[file].native
+    }
+    return ask_platform(file) == own
+}
+
+// The declaration to show for s. Of a declaration in several files for
+// platforms, it is the one that fits the document, else the one for this
+// machine, else the first.
+func ask_native(s: u32) -> u32 {
+    if ask_fits(s) {
+        return s
+    }
+    let top = ask_top(s)
+    let owner = name_sym[s].owner
+    if name_sym[s].twice {
+        var first = s
+        var native: u32 = 0
+        for i in 1..name_count {
+            if name_sym[i].ns != name_sym[s].ns || ask_top(i) != top || name_symbol_text(i) != name_symbol_text(s) {
+                continue
+            }
+            if ask_fits(i) {
+                return i
+            }
+            if name_files[name_file_of(name_sym[i].at)].native {
+                native = i
+            }
+            if i < first {
+                first = i
+            }
+        }
+        if native != 0 {
+            return native
+        }
+        return first
+    } else if name_sym[s].ns >= NS_MEMBER && name_is_symbol(owner) && name_sym[owner].twice {
+        let other = ask_native(owner)
+        if other != owner {
+            let member = name_lookup(NS_MEMBER + other, name_symbol_text(s))
+            if member != 0 {
+                return member
+            }
+        }
+    }
+    return s
+}
+
+// --- Texts ---
+// The innermost item that holds node n. An item is a declaration, or a method
+// in a block, with its attributes.
+func ask_item_of(n: u32) -> u32 {
+    var found = n
+    var at = ask_root
+    while at != 0 && at != n {
+        var ch = lw_first[at]
+        while ch != 0 && lw_start[ch] + cst_size[ch] <= lw_start[n] {
+            ch = lw_next[ch]
+        }
+        let form = name_form(ch)
+        if form == NF_ITEM || form == NF_IMPL_METHOD || form == NF_TRAIT_METHOD {
+            found = ch
+        }
+        at = ch
+    }
+    return found
+}
+
+// The text of a declaration up to its body.
+func ask_head(from: u32, after: u32, end: u32) -> []u8 {
+    let start = lsp_offset(from)
+    var stop = lsp_offset(after)
+    let last = lsp_offset(end)
+    while stop < last && ask_raw[stop] != 123 && ask_raw[stop] != ASCII_SEMI {
+        stop += 1
+    }
+    while stop > start && lsp_space(ask_raw[stop - 1] as u32) {
+        stop -= 1
+    }
+    return ask_raw[start as usize..stop as usize]
+}
+
+// A text on one line, without its comments.
+func ask_flat(text: []u8) {
+    var i: u32 = 0
+    while i < text.len as u32 {
+        let next = asi_skip_ws_comments(text, i)
+        if next > i {
+            if i > 0 && next < text.len as u32 {
+                lsp_put(ASCII_SP)
+            }
+            i = next
+            continue
+        }
+        lsp_escape(text[i])
+        i += 1
+    }
+}
+
+// The comment lines directly above a place, without their slashes.
+func ask_comment(at: u32) {
+    let raw = ask_raw
+    var start = lsp_offset(at)
+    while start > 0 && raw[start - 1] != ASCII_NL {
+        if !lsp_space(raw[start - 1] as u32) {
+            return
+        }
+        start -= 1
+    }
+    let end = start
+    while start > 0 {
+        var line = start - 1
+        while line > 0 && raw[line - 1] != ASCII_NL {
+            line -= 1
+        }
+        var from = line
+        while from < start && (raw[from] == ASCII_SP || raw[from] == ASCII_TAB) {
+            from += 1
+        }
+        if from + 1 >= start || raw[from] != ASCII_SLASH || raw[from + 1] != ASCII_SLASH {
+            break
+        }
+        start = line
+    }
+    if start == end {
+        return
+    }
+    lsp_write("\\n")
+    while start < end {
+        while raw[start] == ASCII_SP || raw[start] == ASCII_TAB {
+            start += 1
+        }
+        while raw[start] == ASCII_SLASH {
+            start += 1
+        }
+        if raw[start] == ASCII_SP {
+            start += 1
+        }
+        lsp_write("\\n")
+        while raw[start] != ASCII_NL {
+            if raw[start] != ASCII_CR {
+                lsp_escape(raw[start])
+            }
+            start += 1
+        }
+        start += 1
+    }
+}
+
+// The type of a local, or the text that declares it if the type is not known.
+func ask_type(s: u32) {
+    let kind = name_sym[s].kind
+    var ty = name_sym[s].ty
+    if ty.ends_with("<_>") {
+        ty = str.slice(ty, 0, ty.len - 3)
+    }
+    if ty != "" && ty != NAME_FAR {
+        ask_flat(ty.bytes())
+    } else if kind == NAME_TYPE_PARAM {
+        lsp_write("type")
+    } else {
+        lsp_write("unknown type")
+    }
+}
+
+func ask_member_name(s: u32) {
+    let owner = name_sym[s].owner
+    if name_sym[owner].kind == NAME_VARIANT {
+        lsp_text(name_symbol_text(name_sym[owner].owner).bytes())
+        lsp_put(46)
+    }
+    lsp_text(name_symbol_text(owner).bytes())
+    lsp_put(46)
+}
+
+// The variant with its data, without attributes.
+func ask_variant(s: u32) {
+    ask_member_name(s)
+    let node = name_sym[s].node
+    let from = lsp_offset(name_sym[s].at)
+    let end = lsp_offset(lw_start[node] + cst_size[node])
+    ask_flat(ask_raw[from as usize..end as usize])
+}
+
+// One line of a const or var declaration, up to a body or a literal.
+func ask_spec(s: u32) {
+    if name_sym[s].kind == NAME_CONST {
+        lsp_write("const ")
+    } else {
+        lsp_write("var ")
+    }
+    let node = name_sym[s].node
+    let from = lsp_offset(lw_start[node])
+    let end = lsp_offset(lw_start[node] + cst_size[node])
+    var stop = from
+    while stop < end && ask_raw[stop] != 123 && ask_raw[stop] != ASCII_NL {
+        stop += 1
+    }
+    ask_flat(ask_raw[from as usize..stop as usize])
+}
+
+func ask_is_spec(s: u32) -> bool {
+    return name_sym[s].kind == NAME_CONST || name_sym[s].kind == NAME_GLOBAL
+}
+
+func ask_hover_text(s: u32) {
+    let kind = name_sym[s].kind
+    let node = name_sym[s].node
+    if ask_is_local(s) {
+        lsp_text(name_symbol_text(s).bytes())
+        lsp_write(": ")
+        ask_type(s)
+        return
+    }
+    if kind == NAME_FIELD {
+        ask_member_name(s)
+        lsp_text(name_symbol_text(s).bytes())
+        lsp_write(": ")
+        ask_type(s)
+        return
+    }
+    if kind == NAME_VARIANT {
+        ask_variant(s)
+        return
+    }
+    if kind == NAME_IMPORT {
+        lsp_write("import ")
+        ask_flat(name_text(node).bytes())
+        return
+    }
+    if ask_is_spec(s) {
+        ask_spec(s)
+        let whole = ask_item_of(node)
+        if name_text(lw_next[lw_first[name_inside(whole)]]) == "(" {
+            ask_comment(lw_start[node])
+        } else {
+            ask_comment(lw_start[whole])
+        }
+        return
+    }
+    let item = ask_item_of(node)
+    lsp_text(ask_head(lw_start[item], name_sym[s].end, lw_start[item] + cst_size[item]))
+    ask_comment(lw_start[item])
+}
+
+// --- Requests ---
+// Answer the request that ask_kind and the fields of the last message hold.
+func ask_answer(blob: []u8, slot: u32, rest: []u8) {
+    let kind = ask_kind
+    ask_kind = 0
+    ask_slot = 0
+    let own = lsp_source(slot)
+    let start = lsp_size
+    lsp_last = 0
+    lsp_starts[0] = 0
+    if kind == ASK_COMPLETION {
+        ask_complete(blob, own, rest)
+    } else {
+        ask_named(blob, own, rest, kind)
+    }
+    if lsp_full || lsp_size > lsp_reply_max - 160 {
+        lsp_size = start
+        lsp_full = false
+        if kind == ASK_RENAME {
+            ask_fail("the edits do not fit in one reply", "", "")
+        } else {
+            ask_empty(kind)
+        }
+    }
+}
+
+func ask_named(blob: []u8, own: []u8, rest: []u8, kind: u32) {
+    var at = lsp_locate(own, LSP_LINE, LSP_COL)
+    if kind == ASK_HOVER {
+        at = lsp_cursor(own)
+    }
+    ask_left = 0
+    ask_right = 0
+    if at <= own.len as u32 {
+        ask_word(own, at)
+        if kind == ASK_HOVER && !asi_is_id_cont(own[at]) {
+            ask_right = ask_left
+        }
+    }
+    var s: u32 = 0
+    if ask_left < ask_right && ask_open(blob, own, rest, LSP_NOWHERE) {
+        lsp_lines(ask_raw)
+        s = name_at[ask_normal(ask_left)]
+    }
+    if kind == ASK_RENAME {
+        ask_rename(blob, s)
+        return
+    }
+    if kind == ASK_HOVER && s == 0 {
+        // Not a name: show the declaration around the cursor.
+        lsp_query(blob, own, true, false)
+        return
+    }
+    lsp_result()
+    if !name_is_symbol(s) {
+        ask_nothing(kind)
+        if s == NAME_NONE && (kind == ASK_HOVER || kind == ASK_DEFINITION) {
+            ask_outside(ask_normal(ask_left), kind)
+        }
+    } else if kind == ASK_HOVER {
+        ask_shown(ask_native(s))
+    } else if kind == ASK_DEFINITION {
+        var to = s
+        if ask_field(s) != 0 && name_sym[s].at == ask_normal(ask_left) {
+            // The name in the pattern `Rect { w }` is that of a field.
+            to = ask_field(s)
+        }
+        to = ask_native(to)
+        ask_place(lsp_offset(name_sym[to].at), lsp_offset(name_sym[to].end))
+    } else if kind == ASK_REFERENCES {
+        ask_references(s)
+    } else if ask_fixed(s) != "" {
+        ask_nothing(kind)
+    } else {
+        lsp_write("{\"range\":")
+        ask_range(ask_left, ask_right)
+        lsp_write(",\"placeholder\":\"")
+        lsp_text(ask_raw[ask_left as usize..ask_right as usize])
+        lsp_write("\"}")
+    }
+    lsp_put(125)
+}
+
+func ask_shown(s: u32) {
+    lsp_write("{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+    ask_hover_text(s)
+    lsp_write("\"}}")
+}
+
+// If the name at a place follows the name of an imported package and a dot,
+// leave the path of the import and the name for the host.
+func ask_outside(at: u32, kind: u32) {
+    let src = name_src
+    if at < 2 || src[at - 1] != 46 {
+        return
+    }
+    var from = at - 1
+    while from > 0 && asi_is_id_cont(src[from - 1]) {
+        from -= 1
+    }
+    let s = name_at[from]
+    if !name_is_symbol(s) || name_sym[s].kind != NAME_IMPORT {
+        return
+    }
+    let path = name_text(lw_first[name_sym[s].node])
+    var end = at
+    while asi_is_id_cont(src[end]) {
+        end += 1
+    }
+    let name = src[at..end]
+    if path.len + name.len > ask_far.len {
+        return
+    }
+    var size: usize = 0
+    for c in path {
+        if c != ASCII_QUOTE {
+            ask_far[size] = c
+            size += 1
+        }
+    }
+    ask_far_path = ask_far[0..size].as_str()
+    for i, c in name {
+        ask_far[size + i] = c
+    }
+    ask_far_name = ask_far[size..size + name.len].as_str()
+    ask_far_kind = kind
+}
+
+// Answer the last request again, with the files of an imported package.
+func ask_imported(blob: []u8, rest: []u8) {
+    var s: u32 = 0
+    if ask_file_count > 1 && ask_open(blob, lsp_data[0..0], rest, LSP_NOWHERE) {
+        lsp_lines(ask_raw)
+        s = name_lookup(NS_VALUE, ask_far_name)
+        let ty = name_lookup(NS_TYPE, ask_far_name)
+        if s == 0 {
+            s = ty
+        } else if ty != 0 {
+            s = NAME_UNSURE
+        }
+        s = name_pick(s)
+    }
+    ask_far_path = ""
+    lsp_result()
+    if !name_is_symbol(s) {
+        lsp_write("null")
+    } else if ask_far_kind == ASK_HOVER {
+        ask_shown(ask_native(s))
+    } else {
+        let to = ask_native(s)
+        ask_place(lsp_offset(name_sym[to].at), lsp_offset(name_sym[to].end))
+    }
+    lsp_put(125)
+}
+
+func ask_references(s: u32) {
+    // A list without the uses in a file that was left out would look complete.
+    if ask_partial && !ask_is_local(s) {
+        lsp_write("[]")
+        return
+    }
+    ask_collect(s, false, lsp_type[LSP_DECLARED] == 116)
+    lsp_put(91)
+    if !ask_over {
+        let size = (name_sym[s].end - name_sym[s].at)
+        for i in 0..ask_count {
+            if i > 0 {
+                lsp_put(ASCII_COMMA)
+            }
+            ask_place(ask_spots[i], ask_spots[i] + size)
+            if lsp_full {
+                return
+            }
+        }
+    }
+    lsp_put(93)
+}
+
+// Why s keeps its name, or "".
+func ask_fixed(s: u32) -> str {
+    let kind = name_sym[s].kind
+    let name = name_symbol_text(s)
+    if kind == NAME_IMPORT {
+        return "it comes from an imported package"
+    }
+    if kind == NAME_FUNC && name == "main" {
+        return "a program starts at main"
+    }
+    if kind == NAME_FUNC && name_form(name_sym[s].node) == NF_EXTERN {
+        return "it is declared outside of Kuda"
+    }
+    if kind == NAME_CAP || kind == 0 {
+        return "it is the name of a capability"
+    }
+    if kind == NAME_PARAM && name == "self" {
+        return "self is the receiver of a method"
+    }
+    if !name_choices(s) {
+        return "the package declares it more than once"
+    }
+    if kind == NAME_METHOD && name_sym[ask_top(s)].base == NAME_NONE {
+        return "a trait of another package declares it"
+    }
+    return ""
+}
+
+const ASK_KEYWORDS: str = "|alt|arena|as|break|cap|chan|const|continue|defer|else|enum|errdefer|extern|fail|false|for|func|guard|if|impl|import|in|let|linear|match|module|mut|none|par|pkg|return|rfork|struct|test|trait|true|type|uses|var|verify|while|"
+
+// A call of one of these, or a type with one of these names, is the built-in
+// one, also if the package declares the name. Fields, methods and variants are
+// free to use them.
+const ASK_BUILT_IN: str = "|Bytes|Duration|Vec|asm|assert|eprintln|f32be|f32le|f64be|f64le|i16be|i16le|i32be|i32le|i64be|i64le|mat4f|print|println|simd|some|u16be|u16le|u32be|u32le|u64be|u64le|vec16u8|vec4f|vec4i|"
+
+func ask_built_in(name: str) -> bool {
+    if !name_listed(ASK_BUILT_IN, name) && !name.starts_with("volatile_load") && !name.starts_with("volatile_store") {
+        return false
+    }
+    for i in 0..ask_count {
+        let s = name_at[ask_hits[i]]
+        if name_sym[s].at == ask_hits[i] && name_sym[s].ns < NS_MEMBER {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the package uses the name for something that it does not declare,
+// such as the built-in function min.
+func ask_foreign_use(name: str) -> bool {
+    let src = name_src
+    for at in 0..src.len {
+        if name_at[at] != NAME_NONE || (at > 0 && src[at - 1] == 46) || src.len - at < name.len {
+            continue
+        }
+        let end = at + name.len
+        if src[at..end].as_str() == name && (end == src.len || !asi_is_id_cont(src[end])) {
+            return true
+        }
+    }
+    return false
+}
+
+func ask_valid(name: str) -> bool {
+    if name.len == 0 || !asi_is_id_start(name[0]) {
+        return false
+    }
+    for c in name {
+        if !asi_is_id_cont(c) {
+            return false
+        }
+    }
+    return name != "_"
+}
+
+// Why the symbols in ask_hits cannot have the name, or "".
+func ask_taken(want: u32, name: str) -> str {
+    if name_lookup(NS_VALUE, name) != 0 || name_lookup(NS_TYPE, name) != 0 || name_lookup(NS_CAP, name) != 0 {
+        return "the package already declares "
+    }
+    for i in 0..ask_count {
+        let s = name_at[ask_hits[i]]
+        if name_sym[s].at != ask_hits[i] {
+            continue
+        }
+        if name_sym[s].ns >= NS_MEMBER && name_lookup(name_sym[s].ns, name) != 0 {
+            return "the type already has a member "
+        }
+        if name_sym[s].ns != 0 {
+            continue
+        }
+        for other in 1..name_count {
+            if name_sym[other].ns == 0 && name_sym[other].kind != 0 && name_sym[other].owner == name_sym[s].owner && name_symbol_text(other) == name {
+                return "the function already has a local "
+            }
+        }
+    }
+    return ""
+}
+
+// A number for the meaning of all names. A rename must not change it. The
+// places count as if each of the first `count` hits had grown by `more` bytes.
+func ask_digest(count: usize, more: u32) -> u64 {
+    var hash: u64 = 14695981039346656037
+    var passed: usize = 0
+    for at in 0..name_src.len {
+        let s = name_at[at]
+        if s == 0 {
+            continue
+        }
+        while passed < count && ask_hits[passed] < at as u32 {
+            passed += 1
+        }
+        hash = (hash ^ (at as u32 + more * passed as u32) as u64) * 1099511628211
+        var means = s
+        if name_is_symbol(s) {
+            means = ask_moved(name_sym[s].at, count, more)
+            let base = name_sym[s].base
+            if name_is_symbol(base) {
+                hash = (hash ^ ask_moved(name_sym[base].at, count, more) as u64) * 1099511628211
+            }
+        }
+        hash = (hash ^ means as u64) * 1099511628211
+    }
+    return hash
+}
+
+func ask_moved(at: u32, count: usize, more: u32) -> u32 {
+    var low: usize = 0
+    var high = count
+    while low < high {
+        let mid = (low + high) / 2
+        if ask_hits[mid] < at {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    return at + more * low as u32
+}
+
+// Write a place for a message: `, file line`.
+func ask_refuse_at(at: u32, name: str) {
+    let spot = lsp_offset(at)
+    let file = ask_file_of(spot)
+    lsp_begin()
+    lsp_write(",\"error\":{\"code\":-32602,\"message\":\"the meaning of ")
+    lsp_text(name.bytes())
+    lsp_write(" in line ")
+    lsp_uint(lsp_line(spot) - lsp_line(ask_files[file].start) + 1)
+    if file != 0 {
+        lsp_write(" of ")
+        lsp_text(ask_names[ask_files[file].from as usize..ask_files[file].to as usize])
+    }
+    lsp_write(" is not known, so the rename could miss it\"}}")
+}
+
+// The place of a use that a rename of s could miss, or NAME_NONE. A local is
+// used in its function only, and never after a dot.
+func ask_hidden(s: u32, name: str) -> u32 {
+    if ask_is_local(s) && ask_field(s) == 0 {
+        let around = name_sym[s].owner
+        return names_hidden(name, false, false, lw_start[around], lw_start[around] + cst_size[around])
+    }
+    let kind = name_sym[ask_top(s)].kind
+    let member = name_sym[s].ns >= NS_MEMBER || ask_field(s) != 0
+    return names_hidden(name, kind == NAME_STRUCT || kind == NAME_ENUM || kind == NAME_FUNC, member, 0, name_src.len as u32)
+}
+
+func ask_rename(blob: []u8, s: u32) {
+    if lsp_type[LSP_NAME] != 34 {
+        lsp_error(32602)
+        return
+    }
+    let name = lsp_get(LSP_NAME).as_str()
+    if !name_is_symbol(s) {
+        ask_fail("there is no name here that can change", "", "")
+        return
+    }
+    let old = name_symbol_text(s)
+    let fixed = ask_fixed(s)
+    if fixed != "" {
+        ask_fail(old, " cannot change: ", fixed)
+        return
+    }
+    if !ask_valid(name) {
+        ask_fail("not a valid name: ", name, "")
+        return
+    }
+    if name_listed(ASK_KEYWORDS, name) || name_primitive(name) || name == "Self" || name == "self" || name == "null" {
+        ask_fail(name, " is a word of the language", "")
+        return
+    }
+    if ask_partial && !ask_is_local(s) {
+        ask_fail("a file of the package cannot be read, so the rename could miss a use of ", old, "")
+        return
+    }
+    if ask_other && !ask_is_local(s) {
+        ask_fail("a .kdm document of the package uses ", old, ", and a rename does not change it")
+        return
+    }
+    if asi_field_reason != 0 {
+        ask_fail("a text with fields cannot be read, so the rename could miss a use of ", old, "")
+        return
+    }
+    ask_collect(s, true, true)
+    if ask_built_in(name) {
+        ask_fail(name, " is a word of the language", "")
+        return
+    }
+    let taken = ask_taken(s, name)
+    if taken != "" {
+        ask_fail(taken, name, "")
+        return
+    }
+    let hidden = ask_hidden(s, old)
+    if hidden != NAME_NONE {
+        ask_refuse_at(hidden, old)
+        return
+    }
+    let everywhere = name_sym[s].ns < NS_MEMBER && !ask_is_local(s)
+    if everywhere && ask_foreign_use(name) {
+        ask_fail(name, " would change what another name means", "")
+        return
+    }
+    if ask_over || !ask_replace(name, old.len) {
+        ask_fail("the rename has too many edits", "", "")
+        return
+    }
+    // The program with the new name must mean the same.
+    let count = ask_count
+    let size = old.len as u32
+    let before = ask_digest(count, name.len as u32 - size)
+    let raw = ask_raw
+    let moved = name.len as u32 - size
+    var passed: usize = 0
+    for i in 1..ask_file_count {
+        ask_starts[i] = ask_files[i].start
+        while passed < count && ask_spots[passed] < ask_starts[i] {
+            passed += 1
+        }
+        ask_files[i].start += moved * passed as u32
+    }
+    let state = ask_read(blob, ask_text[0..ask_size], LSP_NOWHERE)
+    if state != ASK_OK || before != ask_digest(0, 0) {
+        ask_fail(name, " would change what another name means", "")
+        return
+    }
+    for i in 1..ask_file_count {
+        ask_files[i].start = ask_starts[i]
+    }
+    ask_raw = raw
+    ask_edits(name, size, count)
+}
+
+// Write the text with the new name into ask_text.
+func ask_replace(name: str, old: usize) -> bool {
+    ask_size = 0
+    if ask_raw.len + ask_count * name.len > ask_text.len {
+        return false
+    }
+    var from: usize = 0
+    for i in 0..ask_count {
+        ask_put(ask_raw[from..ask_spots[i] as usize])
+        ask_put(name.bytes())
+        from = ask_spots[i] as usize + old
+    }
+    ask_put(ask_raw[from..ask_raw.len])
+    return true
+}
+
+func ask_put(text: []u8) {
+    for c in text {
+        ask_text[ask_size] = c
+        ask_size += 1
+    }
+}
+
+func ask_edits(name: str, size: u32, count: usize) {
+    lsp_result()
+    lsp_write("{\"changes\":{")
+    var file = ask_file_count
+    for i in 0..count {
+        let spot = ask_spots[i]
+        let here = ask_file_of(spot)
+        if here != file {
+            if file != ask_file_count {
+                lsp_write("],")
+            }
+            lsp_put(ASCII_QUOTE)
+            ask_uri(here)
+            lsp_write("\":[")
+            file = here
+        } else {
+            lsp_put(ASCII_COMMA)
+        }
+        lsp_write("{\"range\":")
+        ask_range(spot, spot + size)
+        lsp_write(",\"newText\":\"")
+        lsp_write(name)
+        lsp_write("\"}")
+        if lsp_full {
+            return
+        }
+    }
+    lsp_write("]}}}")
+}
+
+// --- Completion ---
+// The name that stands at the cursor while the text is read.
+const ASK_PROBE: str = "kudaProbe__"
+
+var ask_items: u32
+
+var ask_writes: bool
+
+var ask_prefix: str
+
+// Add own[from..to] to ask_text.
+func ask_keep(own: []u8, from: u32, to: u32) {
+    ask_put(own[from as usize..to as usize])
+}
+
+// The brackets that close those left open in a part of a line.
+func ask_close(own: []u8, from: u32, to: u32) {
+    var open: [64]u8
+    var count: usize = 0
+    var i = from
+    var text = false
+    while i < to {
+        let c = own[i]
+        if c == ASCII_QUOTE {
+            text = !text
+        } else if text {
+            if c == ASCII_BSLASH {
+                i += 1
+            }
+        } else if (c == 40 || c == 91) && count < open.len {
+            open[count] = c
+            count += 1
+        } else if (c == 41 || c == 93) && count > 0 {
+            count -= 1
+        }
+        i += 1
+    }
+    while count > 0 {
+        count -= 1
+        if open[count] == 40 {
+            ask_put(b")")
+        } else {
+            ask_put(b"]")
+        }
+    }
+    let first = asi_skip_ws_comments(own, from)
+    var end = first
+    while end < to && asi_is_id_cont(own[end]) {
+        end += 1
+    }
+    let word = own[first as usize..end as usize].as_str()
+    if word == "if" || word == "while" || word == "for" || word == "match" || word == "par" {
+        ask_put(b" {}")
+    } else if word == "guard" {
+        ask_put(b" else { return }")
+    }
+}
+
+// The start of the value in front of the dot at `dot`, such as `a.b(c)[d]`.
+func ask_chain(own: []u8, dot: u32, line: u32) -> u32 {
+    var i = dot
+    while i > line {
+        let c = own[i - 1]
+        if asi_is_id_cont(c) || c == 46 {
+            i -= 1
+            continue
+        }
+        if c != 41 && c != 93 {
+            break
+        }
+        var depth: u32 = 0
+        while i > line {
+            i -= 1
+            if own[i] == 41 || own[i] == 93 {
+                depth += 1
+            } else if own[i] == 40 || own[i] == 91 {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+        }
+    }
+    return i
+}
+
+// How many braces are open at a place, or LSP_NOWHERE inside a comment or a
+// text.
+func ask_depth(own: []u8, at: u32) -> u32 {
+    var depth: u32 = 0
+    var i: u32 = 0
+    while true {
+        i = asi_skip_ws_comments(own, i)
+        if i >= at {
+            // A comment that began before the cursor and ends after it.
+            if i > at && ask_covered(own, at) {
+                return LSP_NOWHERE
+            }
+            return depth
+        }
+        let c = own[i]
+        if c == ASCII_QUOTE {
+            if i + 2 < own.len as u32 && own[i + 1] == ASCII_QUOTE && own[i + 2] == ASCII_QUOTE {
+                i = asi_text_end(own, i + 3) + 3
+            } else {
+                i += 1
+                while i < own.len as u32 && own[i] != ASCII_QUOTE && own[i] != ASCII_NL {
+                    if own[i] == ASCII_BSLASH {
+                        i += 1
+                    }
+                    i += 1
+                }
+                i += 1
+            }
+            if i > at {
+                return LSP_NOWHERE
+            }
+            continue
+        }
+        if c == 123 {
+            depth += 1
+        } else if c == 125 && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    return depth
+}
+
+// Whether the white space and comments before `at` end inside a comment.
+func ask_covered(own: []u8, at: u32) -> bool {
+    var i = at
+    while i > 0 && own[i - 1] != ASCII_NL {
+        i -= 1
+        if own[i] == ASCII_SLASH && own[i + 1] == ASCII_SLASH && i + 1 < at {
+            return true
+        }
+    }
+    i = at
+    while i > 1 {
+        i -= 1
+        if own[i] == 42 && own[i - 1] == ASCII_SLASH {
+            return true
+        }
+        if own[i] == ASCII_SLASH && own[i - 1] == 42 {
+            return false
+        }
+    }
+    return false
+}
+
+// Put a name at the cursor and make the text around it complete. Each attempt
+// changes more of the line. Report where the name is, or LSP_NOWHERE.
+func ask_attempt(own: []u8, attempt: u32) -> u32 {
+    let size = own.len as u32
+    var line = ask_left
+    while line > 0 && own[line - 1] != ASCII_NL {
+        line -= 1
+    }
+    var end = ask_right
+    while end < size && own[end] != ASCII_NL {
+        end += 1
+    }
+    ask_size = 0
+    var probe = ask_left
+    if attempt < 3 {
+        ask_keep(own, 0, ask_left)
+        ask_put(ASK_PROBE.bytes())
+        if attempt == 0 {
+            ask_keep(own, ask_right, size)
+            return probe
+        }
+        ask_close(own, line, ask_left)
+        if attempt == 1 {
+            ask_keep(own, ask_right, size)
+        } else {
+            ask_keep(own, end, size)
+        }
+        return probe
+    }
+    ask_keep(own, 0, line)
+    if attempt == 3 {
+        if ask_left > line && own[ask_left - 1] == 46 {
+            ask_keep(own, ask_chain(own, ask_left - 1, line), ask_left)
+        }
+        probe = ask_size as u32
+        ask_put(ASK_PROBE.bytes())
+        // Keep the block that the line opens.
+        if end > line && own[end - 1] == 123 {
+            ask_put(b"\nif true {")
+        }
+    }
+    ask_keep(own, end, size)
+    return probe
+}
+
+// Whether the word at the cursor is the new name of a declaration.
+func ask_declares(own: []u8) -> bool {
+    var end = ask_left
+    while end > 0 && (own[end - 1] == ASCII_SP || own[end - 1] == ASCII_TAB) {
+        end -= 1
+    }
+    var from = end
+    while from > 0 && asi_is_id_cont(own[from - 1]) {
+        from -= 1
+    }
+    let word = own[from as usize..end as usize].as_str()
+    return end < ask_left && word != "" && name_listed("|cap|const|enum|func|import|let|pkg|struct|test|trait|type|var|", word)
+}
+
+func ask_complete(blob: []u8, own: []u8, rest: []u8) {
+    let at = lsp_locate(own, LSP_LINE, LSP_COL)
+    if at > own.len as u32 {
+        ask_empty(ASK_COMPLETION)
+        return
+    }
+    ask_word(own, at)
+    if ask_right == ask_left {
+        // Not a name: a number, or nothing yet.
+        if at > 0 && asi_is_id_cont(own[at - 1]) {
+            ask_empty(ASK_COMPLETION)
+            return
+        }
+        ask_left = at
+        ask_right = at
+    }
+    if ask_declares(own) {
+        ask_empty(ASK_COMPLETION)
+        return
+    }
+    var probe = LSP_NOWHERE
+    var last: u32 = 4
+    for attempt in 0..5 {
+        if attempt == 1 {
+            let depth = ask_depth(own, at)
+            if depth == LSP_NOWHERE {
+                break
+            }
+            if depth > 0 {
+                last = 3
+            }
+        }
+        if attempt > last || own.len + 128 > lsp_document_max as usize {
+            break
+        }
+        let place = ask_attempt(own, attempt)
+        if ask_parse(blob, ask_text[0..ask_size]) == ASK_OK {
+            probe = place
+            last = attempt
+            break
+        }
+    }
+    if probe == LSP_NOWHERE || !ask_open(blob, ask_text[0..ask_size], rest, probe) {
+        ask_empty(ASK_COMPLETION)
+        return
+    }
+    if last == 4 && name_probed == PROBE_MISS {
+        name_probed = PROBE_SCOPE
+    }
+    ask_items = 0
+    ask_writes = false
+    ask_prefix = ""
+    ask_list()
+    let all = ask_items <= ASK_MAX_ITEMS
+    if !all {
+        // Too many for one list: only those that begin like the word.
+        ask_prefix = own[ask_left as usize..at as usize].as_str()
+    }
+    lsp_result()
+    if all {
+        lsp_write("{\"isIncomplete\":false,\"items\":[")
+    } else {
+        lsp_write("{\"isIncomplete\":true,\"items\":[")
+    }
+    ask_items = 0
+    ask_writes = true
+    ask_list()
+    lsp_write("]}}")
+}
+
+func ask_list() {
+    if name_probed == PROBE_SCOPE {
+        ask_list_scope()
+    } else if name_probed != PROBE_MISS {
+        if name_is_symbol(name_probe_owner) {
+            ask_list_members(name_probe_owner)
+        }
+    }
+}
+
+func ask_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+// Begin an item. Report false if the list leaves it out.
+func ask_item_begin(label: str, kind: u32) -> bool {
+    if label.len < ask_prefix.len || label == ASK_PROBE {
+        return false
+    }
+    for i in 0..ask_prefix.len {
+        if ask_lower(label[i]) != ask_lower(ask_prefix[i]) {
+            return false
+        }
+    }
+    ask_items += 1
+    if !ask_writes || ask_items > ASK_MAX_ITEMS {
+        return false
+    }
+    if ask_items > 1 {
+        lsp_put(ASCII_COMMA)
+    }
+    lsp_write("{\"label\":\"")
+    lsp_text(label.bytes())
+    lsp_write("\",\"kind\":")
+    lsp_uint(kind)
+    lsp_write(",\"detail\":\"")
+    return true
+}
+
+func ask_offer(s: u32) {
+    let kind = name_sym[s].kind
+    var shown: u32 = 6
+    if kind == NAME_FUNC {
+        shown = 3
+    } else if kind == NAME_METHOD {
+        shown = 2
+    } else if kind == NAME_STRUCT || kind == NAME_ALIAS {
+        shown = 22
+    } else if kind == NAME_ENUM {
+        shown = 13
+    } else if kind == NAME_TRAIT || kind == NAME_CAP {
+        shown = 8
+    } else if kind == NAME_CONST || kind == NAME_CONST_PARAM {
+        shown = 21
+    } else if kind == NAME_FIELD {
+        shown = 5
+    } else if kind == NAME_VARIANT {
+        shown = 20
+    } else if kind == NAME_TYPE_PARAM {
+        shown = 25
+    } else if kind == NAME_IMPORT {
+        shown = 9
+    }
+    if !ask_item_begin(name_symbol_text(s), shown) {
+        return
+    }
+    let node = name_sym[s].node
+    if ask_is_local(s) || kind == NAME_FIELD {
+        ask_type(s)
+    } else if ask_is_spec(s) {
+        if name_type_of(s) != "" && name_sym[s].ty != NAME_FAR {
+            ask_type(s)
+        } else {
+            ask_spec(s)
+        }
+    } else if kind == NAME_VARIANT {
+        ask_variant(s)
+    } else if kind == NAME_IMPORT {
+        lsp_write("import ")
+        ask_flat(name_text(node).bytes())
+    } else {
+        ask_flat(ask_head(lw_start[node], name_sym[s].end, lw_start[node] + cst_size[node]))
+    }
+    lsp_write("\"}")
+}
+
+// The fields and methods of a type, or the variants after `Type.`.
+func ask_list_members(owner: u32) {
+    let value = name_probed == PROBE_MEMBER
+    var holder = owner
+    if name_sym[owner].twice {
+        holder = ask_native(owner)
+    }
+    for s in 1..name_count {
+        let kind = name_sym[s].kind
+        if name_sym[s].ns != NS_MEMBER + holder || (name_sym[s].twice && ask_native(s) != s) {
+            continue
+        }
+        if kind == NAME_METHOD {
+            let bound = name_receiver(s) != "" || name_takes_self(s)
+            if (value && bound) || (name_probed == PROBE_STATIC && !bound) {
+                ask_offer(s)
+            }
+        } else if value == (kind == NAME_FIELD) {
+            ask_offer(s)
+        }
+    }
+    if name_sym[holder].kind == NAME_TYPE_PARAM {
+        ask_list_bounds(name_child(name_sym[holder].node, NF_IDENT), holder, 0)
+        return
+    }
+    if name_sym[holder].kind == NAME_TRAIT {
+        ask_list_bounds(name_child(name_sym[holder].node, NF_IDENT), holder, 0)
+    }
+    for i in 0..name_impl_count {
+        if name_impls[i].owner == owner && name_is_symbol(name_impls[i].trait_sym) {
+            ask_list_trait(name_impls[i].trait_sym, holder, 0)
+        }
+    }
+}
+
+// The methods that type `holder` has from a trait and does not declare.
+func ask_list_trait(from: u32, holder: u32, depth: u32) {
+    if name_probed != PROBE_MEMBER || depth > 8 {
+        return
+    }
+    for s in 1..name_count {
+        if name_sym[s].ns == NS_MEMBER + from && !name_sym[s].twice && name_lookup(NS_MEMBER + holder, name_symbol_text(s)) == 0 {
+            ask_offer(s)
+        }
+    }
+    ask_list_bounds(name_child(name_sym[from].node, NF_IDENT), holder, depth + 1)
+}
+
+// The same for each trait after the name of a type parameter or of a trait.
+func ask_list_bounds(name: u32, holder: u32, depth: u32) {
+    var ch = lw_next[name]
+    while ch != 0 && name_text(ch) != "{" {
+        if name_form(ch) == NF_IDENT {
+            let from = name_lookup(NS_TYPE, name_text(ch))
+            if from != 0 && name_sym[from].kind == NAME_TRAIT {
+                ask_list_trait(from, holder, depth)
+            }
+        }
+        ch = lw_next[ch]
+    }
+}
+
+func ask_list_scope() {
+    for i in 0..name_seen_count {
+        ask_offer(name_seen[i])
+    }
+    for s in 1..name_count {
+        let ns = name_sym[s].ns
+        let kind = name_sym[s].kind
+        let own = kind == NAME_IMPORT && ns == NS_PARAM - 1
+        if !own && ns != NS_VALUE && ns != NS_TYPE {
+            continue
+        }
+        if name_sym[s].twice && ask_native(s) != s {
+            continue
+        }
+        var hidden = false
+        for i in 0..name_seen_count {
+            if name_symbol_text(name_seen[i]) == name_symbol_text(s) {
+                hidden = true
+            }
+        }
+        if !hidden {
+            ask_offer(s)
+        }
+    }
+    var from: usize = 1
+    for i in 1..ASK_KEYWORDS.len {
+        if ASK_KEYWORDS[i] == 124 {
+            if ask_item_begin(str.slice(ASK_KEYWORDS, from, i), 14) {
+                lsp_write("keyword\"}")
+            }
+            from = i + 1
+        }
+    }
+}

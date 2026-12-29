@@ -1,0 +1,315 @@
+pkg main
+
+import kudac
+
+// The other files of a package for the requests of `kuda lsp` about names:
+// definition, references, rename, completion and hover. For definition and
+// hover also the files of an imported package of the same module.
+//
+// packageRest in serve.kd reads files for the diagnostics. A request about
+// names needs more. It must know where each file begins, it uses the text of a
+// file that is open in the editor, and test files count too, because a rename
+// has to change them.
+struct NamesFile {
+    // The name of the file, in namesList.
+    from: usize,
+    to: usize,
+    // The open document that holds the file, plus one, or 0.
+    open: usize,
+}
+
+var namesList: [65536]u8
+
+var namesFiles: [512]NamesFile
+
+var namesCount: usize
+
+var namesDir: [4096]u8
+
+var namesDirSize: usize
+
+// The rule is that of packageRest: the folder is one package if all its files
+// name the same package and at most one has a main. The files of other
+// platforms belong to it, but their main does not count. Anything else leaves
+// the document alone.
+func namesRest(uri: str, own: []u8) -> []u8 uses /fs:rw {
+    let alone = restText[0..0]
+    let path = documentPath(uri)
+    if path == "" || suffix(path, ".kdm") {
+        return alone
+    }
+    // documentPath uses the same memory for each path. Keep a copy.
+    let mark = written
+    let file = join("", "", namesLast(path))
+    let folder = parent(path)
+    namesDirSize = folder.len
+    for i, c in folder {
+        namesDir[i] = c
+    }
+    kudac.AskOwn(namesPlatform(file), targetSource(file))
+    let got = fs.list(folder, namesList)
+    var size: usize = 0
+    if got.err != 0 {
+        written = mark
+        return alone
+    }
+    // One entry takes at most 280 bytes. A fuller list can be cut short.
+    if got.val + 280 > namesList.len || !namesFind(namesList[0..got.val], file) {
+        kudac.AskPartial()
+    } else {
+        namesMatch()
+        size = namesRead(own, targetSource(file))
+    }
+    written = mark
+    return restText[0..size]
+}
+
+// The files of an imported package, if it belongs to the module of the document
+// and its folder is on disk.
+func namesImport(uri: str, name: str) -> []u8 uses /fs:rw {
+    let mark = written
+    let root = project(join("", "", documentPath(uri)))
+    let folder = namesFolder(root, name)
+    var size: usize = 0
+    if folder != "" && folder.len <= namesDir.len {
+        namesDirSize = folder.len
+        for i, c in folder {
+            namesDir[i] = c
+        }
+        kudac.AskFolder(folder)
+        let got = fs.list(folder, namesList)
+        if got.err == 0 && got.val + 280 <= namesList.len && namesFind(namesList[0..got.val], "") {
+            namesMatch()
+            size = namesReadImport()
+        }
+    }
+    written = mark
+    return restText[0..size]
+}
+
+// The folder of package app.store.codec in the module app is store/codec.
+// Without a manifest, or for another module, there is none.
+func namesFolder(root: str, name: str) -> str uses /fs:rw {
+    if root == "." {
+        return ""
+    }
+    let n = readInto(join(root, "/", "kuda.toml"), restText[0..restText.len - 1])
+    if n == restText.len {
+        return ""
+    }
+    let manifest = kudac.pkg_parse_manifest(restText[0..n])
+    let own = restText[manifest.name_start as usize..manifest.name_end as usize].as_str()
+    if !manifest.ok || own == "" || !name.starts_with(own) || name.len < own.len + 2 || (name[own.len] != ByteDot && name[own.len] != ByteSlash) {
+        return ""
+    }
+    let start = written
+    appendText(root)
+    for i in own.len..name.len {
+        if name[i] == ByteDot && name[own.len] == ByteDot {
+            appendByte(ByteSlash)
+        } else {
+            appendByte(name[i])
+        }
+    }
+    return spellings[start..written].as_str()
+}
+
+// Put the plain files of an imported package into restText.
+func namesReadImport() -> usize uses /fs:rw {
+    let dir = namesDir[0..namesDirSize].as_str()
+    var size: usize = 0
+    for k in 0..namesCount {
+        let entry = namesList[namesFiles[k].from..namesFiles[k].to].as_str()
+        if suffix(entry, "_test.kd") {
+            continue
+        }
+        let n = namesLoad(join(dir, "/", entry), namesFiles[k].open, size)
+        if n == restText.len || !kudac.AskFile(entry, namesFiles[k].open, size, namesPlatform(entry), targetSource(entry)) {
+            return 0
+        }
+        size += n
+        restText[size] = ByteNewline
+        size += 1
+    }
+    return size
+}
+
+func namesLast(path: str) -> str {
+    var i = path.len
+    while i > 0 && path[i - 1] != ByteSlash {
+        i -= 1
+    }
+    return str.slice(path, i, path.len)
+}
+
+// Whether a file such as sound.linux.kd is for one platform.
+func namesPlatform(name: str) -> bool {
+    var stem = str.slice(name, 0, name.len - 3)
+    if suffix(name, "_test.kd") {
+        stem = str.slice(name, 0, name.len - 8)
+    }
+    return suffix(stem, ".linux") || suffix(stem, ".windows") || suffix(stem, ".darwin") || suffix(stem, ".ios")
+}
+
+// List the Kuda files of the folder except the document. They are sorted by
+// name, so that a reply does not depend on the order of the entries. Report
+// false if there are too many.
+func namesFind(list: []u8, own: str) -> bool uses /fs:rw {
+    namesCount = 0
+    var at: usize = 0
+    while at < list.len {
+        let from = at + 19
+        let kind = list[at + 18]
+        at += (list[at + 16] as usize) + (list[at + 17] as usize) * 256
+        var to = from
+        while to < at && list[to] != 0 {
+            to += 1
+        }
+        let entry = list[from..to].as_str()
+        if kind != 8 || entry == "" || entry[0] == ByteDot || entry == own {
+            continue
+        }
+        if suffix(entry, ".kdm") && kudac.AskRenames() && namesMentions(entry, kudac.AskName()) {
+            kudac.AskElsewhere()
+        }
+        if !suffix(entry, ".kd") {
+            continue
+        }
+        if namesCount == namesFiles.len {
+            return false
+        }
+        var place = namesCount
+        while place > 0 && namesAfter(list[namesFiles[place - 1].from..namesFiles[place - 1].to], list[from..to]) {
+            namesFiles[place] = namesFiles[place - 1]
+            place -= 1
+        }
+        namesFiles[place] = NamesFile.{ from: from, to: to, open: 0 }
+        namesCount += 1
+    }
+    return true
+}
+
+func namesAfter(a: []u8, b: []u8) -> bool {
+    var i: usize = 0
+    while i < a.len && i < b.len && a[i] == b[i] {
+        i += 1
+    }
+    if i == a.len || i == b.len {
+        return a.len > b.len
+    }
+    return a[i] > b[i]
+}
+
+// Whether a page holds the word. A page can use the declarations of the
+// package, and a rename does not change pages.
+func namesMentions(entry: str, word: str) -> bool uses /fs:rw {
+    let mark = written
+    let n = readInto(join(namesDir[0..namesDirSize].as_str(), "/", entry), restText[0..restText.len - 1])
+    written = mark
+    if n == restText.len {
+        return true
+    }
+    var i: usize = 0
+    while i < n {
+        let from = i
+        while i < n && lk_is_id_cont(restText[i]) {
+            i += 1
+        }
+        if i > from && restText[from..i].as_str() == word {
+            return true
+        }
+        if i == from {
+            i += 1
+        }
+    }
+    return false
+}
+
+// Find the open document of each file.
+func namesMatch() {
+    let dir = namesDir[0..namesDirSize].as_str()
+    for i in 0..128 {
+        let uri = kudac.AskOpen(i)
+        if uri == "" {
+            continue
+        }
+        let path = documentPath(uri)
+        if path == "" || parent(path) != dir {
+            continue
+        }
+        let name = namesLast(path)
+        for k in 0..namesCount {
+            if namesList[namesFiles[k].from..namesFiles[k].to].as_str() == name {
+                namesFiles[k].open = i + 1
+            }
+        }
+    }
+}
+
+// Put the files into restText and return their size.
+func namesRead(own: []u8, native: bool) -> usize uses /fs:rw {
+    let dir = namesDir[0..namesDirSize].as_str()
+    let name = kudac.package_name(own, "main")
+    let starts = native && namesHasMain(own)
+    var mains: usize = 0
+    if starts {
+        mains = 1
+    }
+    var size: usize = 0
+    var others = false
+    var plain = false
+    for k in 0..namesCount {
+        let entry = namesList[namesFiles[k].from..namesFiles[k].to].as_str()
+        let n = namesLoad(join(dir, "/", entry), namesFiles[k].open, size)
+        if n == restText.len {
+            kudac.AskPartial()
+            return 0
+        }
+        let source = restText[size..size + n]
+        let tests = suffix(entry, "_test.kd")
+        if kudac.package_name(source, "main") != name {
+            others = others || !tests
+            continue
+        }
+        plain = plain || !tests
+        if targetSource(entry) && namesHasMain(source) {
+            mains += 1
+        }
+        if !kudac.AskFile(entry, namesFiles[k].open, size, namesPlatform(entry), targetSource(entry)) {
+            kudac.AskPartial()
+            return 0
+        }
+        size += n
+        restText[size] = ByteNewline
+        size += 1
+    }
+    if mains > 1 || others {
+        // A file with its own main is a program. Any other could belong to one
+        // of the files that were left out.
+        if (mains > 1 && !starts) || (mains < 2 && plain) {
+            kudac.AskPartial()
+        }
+        return 0
+    }
+    return size
+}
+
+func namesHasMain(source: []u8) -> bool {
+    return str.contains(source.as_str(), "\nfunc main(")
+}
+
+// The number of bytes of a file, or restText.len if it cannot be read or does
+// not fit.
+func namesLoad(path: str, open: usize, at: usize) -> usize uses /fs:rw {
+    if open == 0 {
+        return readInto(path, restText[at..restText.len - 1])
+    }
+    let text = kudac.AskText(open - 1)
+    if !kudac.AskKept(open - 1) || text.len >= restText.len - 1 - at {
+        return restText.len
+    }
+    for i, c in text {
+        restText[at + i] = c
+    }
+    return text.len
+}

@@ -26,7 +26,10 @@ const (
     LSP_START_COL: u32 = 19
     LSP_END_LINE: u32 = 20
     LSP_END_COL: u32 = 21
-    LSP_FIELDS: u32 = 22
+    LSP_NAME: u32 = 22
+    LSP_CONTEXT: u32 = 23
+    LSP_DECLARED: u32 = 24
+    LSP_FIELDS: u32 = 25
 )
 
 // An invalid coordinate, or a position outside the document.
@@ -56,11 +59,11 @@ var lsp_pos: u32
 // The wire offset of the first element of contentChanges.
 var lsp_changes: u32
 
-var lsp_type: [22]u32
+var lsp_type: [25]u32
 
-var lsp_lo: [22]u32
+var lsp_lo: [25]u32
 
-var lsp_hi: [22]u32
+var lsp_hi: [25]u32
 
 var lsp_out: [1048576]u8
 
@@ -374,6 +377,17 @@ func lsp_key(parent: u32, key: []u8) -> u32 {
         if asi_word_eq(key, 0u32, n, "contentChanges") {
             return LSP_CHANGES
         }
+        if asi_word_eq(key, 0u32, n, "newName") {
+            return LSP_NAME
+        }
+        if asi_word_eq(key, 0u32, n, "context") {
+            return LSP_CONTEXT
+        }
+    }
+    if parent == LSP_CONTEXT {
+        if asi_word_eq(key, 0u32, n, "includeDeclaration") {
+            return LSP_DECLARED
+        }
     }
     if parent == LSP_DOC {
         if asi_word_eq(key, 0u32, n, "uri") {
@@ -429,7 +443,7 @@ func lsp_key(parent: u32, key: []u8) -> u32 {
 // Every element of contentChanges uses the same fields.
 func lsp_forget_change() {
     var i: u32 = LSP_NEW
-    while i < LSP_FIELDS {
+    while i < LSP_NAME {
         lsp_type[i] = 0u32
         i += 1
     }
@@ -576,7 +590,8 @@ func lsp_error(code: u32) {
 // ASI inserts terminators and preserves the width of the leading script line.
 // Store raw insertion offsets. Adding the insertion index recovers the
 // corresponding normalized position for binary search.
-var lsp_insertions: [262144]u32
+// The text can be a whole package, and each byte can bring a terminator.
+var lsp_insertions: [1310721]u32
 
 var lsp_added: u32
 
@@ -698,6 +713,7 @@ func lsp_reset() {
     lsp_lens_slot = 0u32
     lsp_packages = false
     lsp_check_slot = 0u32
+    ask_slot = 0u32
     lsp_own = 0u32
     for i in 0..LSP_SLOTS {
         lsp_uri_lengths[i] = 0u32
@@ -920,7 +936,8 @@ func lsp_feed(blob: []u8, chunk: []u8) -> u32 {
 
 // The wire uses UTF-16 columns. Source slabs and compiler spans use bytes.
 // Keep line starts for binary search and count only leading UTF-8 bytes.
-var lsp_starts: [262145]u32
+// A whole package can have one line for each byte.
+var lsp_starts: [1310721]u32
 
 var lsp_last: u32
 
@@ -957,7 +974,10 @@ func lsp_units(c: u8) -> u32 {
     return 1u32
 }
 
-func lsp_position(raw: []u8, off: u32) {
+// The line of the joined text where the file of a position begins.
+var lsp_first: u32
+
+func lsp_line(off: u32) -> u32 {
     var line: u32 = 0
     var end: u32 = lsp_last + 1
     while line + 1 < end {
@@ -968,6 +988,11 @@ func lsp_position(raw: []u8, off: u32) {
             end = mid
         }
     }
+    return line
+}
+
+func lsp_position(raw: []u8, off: u32) {
+    let line: u32 = lsp_line(off)
     var col: u32 = 0
     var i: u32 = lsp_starts[line]
     while i < off && i < (raw.len as u32) {
@@ -975,7 +1000,7 @@ func lsp_position(raw: []u8, off: u32) {
         i += 1
     }
     lsp_write("{\"line\":")
-    lsp_uint(line)
+    lsp_uint(line - lsp_first)
     lsp_write(",\"character\":")
     lsp_uint(col)
     lsp_put(125u8)
@@ -1749,10 +1774,10 @@ func lsp_document(blob: []u8, body: []u8) {
     let lens: bool = lsp_lenses && lsp_is(LSP_METHOD, "textDocument/codeLens")
     let opening: bool = lsp_is(LSP_METHOD, "textDocument/didOpen")
     let change: bool = lsp_is(LSP_METHOD, "textDocument/didChange")
-    let hover: bool = lsp_is(LSP_METHOD, "textDocument/hover")
     let format: bool = lsp_is(LSP_METHOD, "textDocument/formatting")
     let closing: bool = lsp_is(LSP_METHOD, "textDocument/didClose")
-    if !opening && !change && !closing && !hover && !format && !lens && !lsp_is(LSP_METHOD, "textDocument/documentSymbol") {
+    let ask: u32 = ask_kind_of()
+    if !opening && !change && !closing && ask == 0 && !format && !lens && !lsp_is(LSP_METHOD, "textDocument/documentSymbol") {
         if lsp_type[LSP_ID] != 0 {
             lsp_error(32601u32)
         }
@@ -1784,15 +1809,42 @@ func lsp_document(blob: []u8, body: []u8) {
         lsp_error(32602u32)
     } else if change {
         lsp_check(blob, uri, slot)
+    } else if ask > ASK_HOVER && (lsp_lost[slot] || lsp_is_kdm(uri)) {
+        lsp_no_names(ask, lsp_lost[slot])
     } else if lsp_lost[slot] {
         lsp_error(32602u32)
     } else if lens {
         lsp_lens_slot = slot + 1
     } else if lsp_is_kdm(uri) {
-        lsp_query_kdm(lsp_source(slot), hover, format)
+        lsp_query_kdm(lsp_source(slot), ask == ASK_HOVER, format)
+    } else if ask != 0 {
+        lsp_ask(blob, ask, slot)
     } else {
-        lsp_query(blob, lsp_source(slot), hover, format)
+        lsp_query(blob, lsp_source(slot), false, format)
     }
+}
+
+// A document that is too large, or one of another kind.
+func lsp_no_names(ask: u32, large: bool) {
+    if large && ask == ASK_RENAME {
+        ask_fail("the document is too large", "", "")
+    } else if large {
+        ask_empty(ask)
+    } else {
+        lsp_result()
+        lsp_write("null}")
+    }
+}
+
+// Answer now, or leave it to a host that reads the rest of the package.
+func lsp_ask(blob: []u8, ask: u32, slot: u32) {
+    ask_kind = ask
+    ask_begin(slot)
+    if lsp_packages {
+        ask_slot = slot + 1
+        return
+    }
+    ask_answer(blob, slot, lsp_out[0..0])
 }
 
 func lsp_dispatch(blob: []u8, body: []u8) {
@@ -1812,6 +1864,7 @@ func lsp_dispatch(blob: []u8, body: []u8) {
         lsp_write("{\"capabilities\":{\"textDocumentSync\":")
         lsp_uint(lsp_sync)
         lsp_write(",\"documentSymbolProvider\":true,\"hoverProvider\":true,\"documentFormattingProvider\":true")
+        lsp_write(",\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]}")
         if lsp_lenses {
             lsp_write(",\"codeLensProvider\":{\"resolveProvider\":false}")
         }

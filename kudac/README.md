@@ -80,6 +80,8 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `entity.kd` | `kuda entity`, `kuda merge` and `kuda merge-driver` |
 | `test_runner.kd` | Finds `test` and `verify` blocks |
 | `lsp.kd` | Replies of the language server |
+| `lsp_names.kd` | Its replies about names: definition, references, rename, completion and hover |
+| `names.kd` | What each name in a package stands for, and the types of values |
 | `mcp.kd` | Replies of the agent server |
 | `cli_main.kd` | The commands that work on one file, and the entry point of the package `kudac` |
 
@@ -117,6 +119,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/report.kd` | Error messages of the loader and the native compiler |
 | `standalone/deprecated.kd` | Deprecated functions of imported packages |
 | `standalone/serve.kd` | Input and output of `lsp` and `mcp` |
+| `standalone/serve_names.kd` | Reads the files of a package for the requests about names |
 | `standalone/testing.kd` | `kuda test` |
 | `standalone/embed.kd` | `--embed`, and reading the pages of `@mdpp_file` |
 | `standalone/mdpp.kd` | `@mdpp` and `@mdpp_file`: the path rules, and the HTML as a value of the program |
