@@ -119,6 +119,123 @@ func plainPattern(from: usize, to: usize) -> bool {
     return true
 }
 
+func losesValues(from: usize, to: usize) -> bool {
+    if from == to {
+        return false
+    }
+    if integer(from) && integer(to) {
+        if types[to].size < types[from].size {
+            return true
+        }
+        if signed(from) != signed(to) {
+            return !signed(to) || types[to].size == types[from].size
+        }
+        return false
+    }
+    if floating(from) && floating(to) {
+        return types[to].size < types[from].size
+    }
+    return false
+}
+
+func ifExprEnd(open: usize) -> usize {
+    var p = tokens[open].mate + 1
+    while p < count && mark(p) == "else" {
+        p += 1
+        if mark(p) == "if" {
+            p += 1
+            while p < count && mark(p) != "{" {
+                if mark(p) == "(" || mark(p) == "[" {
+                    p = tokens[p].mate + 1
+                } else if mark(p) == "." && p + 1 < count && mark(p + 1) == "{" {
+                    p = tokens[p + 1].mate + 1
+                } else {
+                    p += 1
+                }
+            }
+        }
+        guard p < count && mark(p) == "{" else {
+            return p
+        }
+        p = tokens[p].mate + 1
+    }
+    return p
+}
+
+func ifArm(want: usize) -> usize {
+    need("{")
+    let armAt = pos
+    let actual = value(want)
+    let plainActual = unspanned(actual)
+    var target = want
+    if target == 0 {
+        target = plainActual
+    }
+    let plainTarget = unspanned(target)
+    if plainTarget == Void || plainActual == Void {
+        typeError(pos - 1, "a value", actual)
+    }
+    if (plainActual == Bool) != (plainTarget == Bool) {
+        typeError(pos - 1, typeName(target), actual)
+    }
+    let arrayToView = view(plainTarget) && types[plainActual].kind == Array && types[plainTarget].elem == types[plainActual].elem
+    if plainActual != plainTarget && !arrayToView && !(integer(plainActual) && integer(plainTarget)) && !(floating(plainActual) && floating(plainTarget)) {
+        typeError(pos - 1, typeName(target), actual)
+    }
+    if losesValues(plainActual, plainTarget) {
+        errorAt(armAt, "KD2402 implicit conversion can lose values: add a cast")
+    }
+    coerce(actual, target)
+    need("}")
+    return target
+}
+
+func ifValue(want: usize) -> usize {
+    let from = pos
+    let condition = value(0)
+    let to = pos
+    if condition != Bool {
+        errorAt(from, "KD2020 condition must be a bool")
+    }
+    test()
+    let no = jump(4)
+    let before = holdFacts()
+    assume(from, to, true)
+    // Follow the whole else/else-if chain before checking whether a non-bool
+    // operator consumes this conditional value instead of an outer Bool hint.
+    var armWant = want
+    if want == Bool && is("{") && dropsBoolHint(ifExprEnd(pos)) {
+        armWant = 0
+    }
+    var armHeld: usize = 0
+    let t = ifArm(armWant)
+    if readOnly() {
+        armHeld = held
+    }
+    need("else")
+    let done = jump(0)
+    factCount = before.count
+    let first = holdFacts()
+    returnFacts(before)
+    here(no)
+    assume(from, to, false)
+    if take("if") {
+        ifValue(t)
+    } else {
+        ifArm(t)
+    }
+    if readOnly() && armHeld == 0 {
+        armHeld = held
+    }
+    mergeFacts(first)
+    releaseFacts(first)
+    releaseFacts(before)
+    here(done)
+    place = false
+    held = armHeld
+    return t
+}
+
 func declReturnsBool(d: usize) -> bool {
     guard d != 0 && decls[d].kind == Function && decls[d].body > 0 else {
         return false
@@ -282,6 +399,7 @@ func matchValue(want: usize) -> usize {
     need("{")
     var exits: [256]usize
     var n: usize = 0
+    var armHeld: usize = 0
     var fallback = false
     var labels: [256]usize
     var covered: usize = 0
@@ -388,9 +506,16 @@ func matchValue(want: usize) -> usize {
         if is("{") {
             problem("a block as a match arm")
         }
+        let armAt = pos
         let actual = value(t)
         if t == 0 {
             t = unspanned(actual)
+        }
+        if losesValues(unspanned(actual), unspanned(t)) {
+            errorAt(armAt, "KD2402 implicit conversion can lose values: add a cast")
+        }
+        if readOnly() && armHeld == 0 {
+            armHeld = held
         }
         coerce(actual, t)
         exits[n] = jump(0)
@@ -421,6 +546,7 @@ func matchValue(want: usize) -> usize {
         here(exits[i])
     }
     place = false
+    held = armHeld
     return t
 }
 
@@ -428,8 +554,8 @@ func atom(want: usize) -> usize {
     let first = pos
     held = 0
     let t = primary(want)
-    // Of these forms only a name, `*x` and `(x)` lead to a place with a holder.
-    if pos != first + 1 && mark(first) != "*" && mark(first) != "(" && mark(first) != "@" {
+    // Of these forms only a name, `*x`, `(x)`, `if` and `match` lead to a place with a holder.
+    if pos != first + 1 && mark(first) != "*" && mark(first) != "(" && mark(first) != "@" && mark(first) != "if" && mark(first) != "match" {
         held = 0
     }
     return t
@@ -668,6 +794,9 @@ func primary(want: usize) -> usize {
         place = false
         return t
     }
+    if take("if") {
+        return ifValue(want)
+    }
     if take("match") {
         return matchValue(want)
     }
@@ -839,9 +968,6 @@ func primary(want: usize) -> usize {
         }
         if is("(") && (suffix(name, "_transition") || suffix(name, "_initial") || suffix(name, "_state_count") || suffix(name, "_is_terminal")) {
             return stateCall(name)
-        }
-        if name == "if" {
-            errorAt(at, "if as a value")
         }
         // The checker finds a call of an undefined function, so the language
         // has this one. It does not look for undefined variables.

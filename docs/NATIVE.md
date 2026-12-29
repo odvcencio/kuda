@@ -21,6 +21,11 @@ find the exact compiler revision in the distribution. Arguments after
 The standalone compiler accepts up to 32 parameters per function. A method
 receiver counts as one parameter. A longer signature produces `KD2415`.
 
+To choose a value, write `let n = if ready { 1 } else { 0 }`. The condition
+must be a boolean. Each arm supplies one expression, and only the selected arm
+runs. Arms must match types without silent narrowing (`KD2402`), and a
+read-only arm keeps the result read-only (`KD3005`).
+
 ## Cross-compile from one compiler
 
 ```sh
