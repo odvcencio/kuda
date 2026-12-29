@@ -770,6 +770,34 @@ bad.kd:7:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs
 
 These trials can find a counterexample. They cannot prove an invariant.
 
+Within one branch, known zero or positive operands can establish
+additional order relations. For example, if `take == 0`, no rank can
+be both at least `offset` and below `offset + take`. These facts apply
+only within the branch that established them.
+
+For equality and inequality (`==` and `!=`), the verifier can recognize
+identical polynomials built with unsigned addition and multiplication.
+It collects equal monomials and compares their exact coefficients.
+For example, it can prove the following equality for every combination
+of three row counts without enumerating all 64 bits of input.
+
+```kuda
+pkg bags
+
+verify "partition"(a: u32, b: u16, c: u16) {
+    let x = a as u64
+    let y = b as u64
+    let z = c as u64
+    verify.invariant(x * (y + z) == x * y + x * z)
+}
+```
+
+Every intermediate operation must already be safe in its original
+width. Each comparison can store 2,048 monomials across all its terms.
+The verifier budgets 4,194,304 steps per unit for this check. A
+different polynomial or an exhausted budget leaves the comparison to
+the other checks. Neither outcome establishes that two values differ.
+
 When the order search finds a candidate model, the verifier can also check
 every combination of the inputs that affect it. This works for up to
 65,536 combinations, such as two bytes or one 16-bit value. It runs
@@ -2479,7 +2507,7 @@ func main() {
 | `browser.Type(value)` | `typeof value` |
 | `\| e: browser.Value \| { ... }` | A function |
 
-The module runs in strict mode and calls `main` when it loads. Each Kuda name gets the prefix `kd_` in the module.
+The output runs in strict mode and calls `main` when present. Use `import "./view.js" as view` for a local ES module and `@export("render")` on a function to publish it. A library with exports can omit `main`. Load an ES module with `<script type="module">`. See [the two-file example](../../docs/WEB_AND_GFX3D.md#import-and-export-es-modules).
 
 The target refuses what it cannot translate and gives the position. For example, a variable without an initial value gives `browser bindings require an initializer`. A failed build writes no file. `docs/WEB_AND_GFX3D.md` has more about programs for a web page.
 

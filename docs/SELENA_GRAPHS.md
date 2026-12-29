@@ -303,8 +303,21 @@ triples to check the center before and after resizing the canvas from
 reading order. Add a
 final integer to set the graph's conditional count. The third command
 checks a counter in word zero and the given value in word one on both
-sides of a play and pause cycle. On WSL, put
-`--windows` before the page path or mode to open a drive-mounted
+sides of a play and pause cycle.
+
+For a longer run, count new frames after pressing Play. For example,
+verify that Pulse still reports the latest GPU result
+after at least 600 more submissions.
+
+```sh
+kuda run scripts/selena_webgpu -- --frames 600 --feedback "$PWD/pulse.html" 10
+```
+
+Use `--frames N` before the brooch path or `--feedback`. The minimum
+and default are four so at least one slot gets reused. The checker
+waits for GPU completions and fails if playback stops making progress
+for 20 seconds. The browser can present extra frames before pause
+takes effect. On WSL, put `--windows` first to open a drive-mounted
 file in Windows Chromium.
 
 Compare a native reference PNG with the initial 1024 × 1024 canvas

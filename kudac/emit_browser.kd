@@ -9,15 +9,25 @@ var br_error: str
 
 var br_at: u32
 
+const BrBindings: usize = 2048
+
+var br_host: bool
+
+var br_exports: usize
+
+var br_export_names: [BrBindings]str
+
 var br_count: usize
 
-var br_symbols: [2048]u32
+var br_symbols: [BrBindings]u32
 
-var br_mutable: [2048]bool
+var br_mutable: [BrBindings]bool
 
-var br_function: [2048]bool
+var br_function: [BrBindings]bool
 
-var br_arity: [2048]usize
+var br_namespace: [BrBindings]bool
+
+var br_arity: [BrBindings]usize
 
 func browser_output() -> []u8 {
     if br_error != "" {
@@ -105,6 +115,7 @@ func br_bind(src: []u8, n: u32, mutable: bool, fn: bool, arity: usize) {
     }
     br_symbols[br_count] = n
     br_mutable[br_count] = mutable
+    br_namespace[br_count] = false
     br_function[br_count] = fn
     br_arity[br_count] = arity
     br_count += 1
@@ -112,6 +123,9 @@ func br_bind(src: []u8, n: u32, mutable: bool, fn: bool, arity: usize) {
 
 func br_type(src: []u8, n: u32) {
     let ty = fl_text(src, n)
+    if ty == "browser.Value" && !br_host {
+        br_fail(n, "expected import x.browser")
+    }
     if ty != "browser.Value" && ty != "f64" && ty != "bool" && ty != "str" {
         br_fail(n, "browser bindings support browser.Value, f64, bool and str")
     }
@@ -198,7 +212,7 @@ func br_next_arg(src: []u8, n: u32) -> u32 {
 }
 
 func br_record(src: []u8, n: u32, depth: u32) {
-    if !lw_eq(src, lw_first[n], "browser.Object") {
+    if !br_host || !lw_eq(src, lw_first[n], "browser.Object") {
         br_fail(n, "expected a browser.Object literal")
         return
     }
@@ -279,6 +293,10 @@ func br_call(src: []u8, n: u32, depth: u32) {
     let arg = lw_arg_node(n)
     let end = lw_last[n]
     if fl_sym(callee) == lw_s_field_expr && lw_eq(src, lw_first[callee], "browser") {
+        guard br_host else {
+            br_fail(callee, "expected import x.browser")
+            return
+        }
         let name = fl_text(src, lw_last[callee])
         if name == "Global" && arg == end {
             br_put("globalThis")
@@ -301,6 +319,21 @@ func br_call(src: []u8, n: u32, depth: u32) {
         if name == "Type" && arg != end && br_next_arg(src, arg) == 0 {
             br_put("(typeof ")
             br_expr(src, arg, depth + 1)
+            br_put(")")
+            return
+        }
+        // Evaluate each argument exactly once, before entering the handler.
+        // Only exceptions from the protected callback are caught.
+        if name == "Try" || name == "Throw" {
+            if name == "Try" {
+                br_put("((run,fail)=>{try{return run()}catch(e){return fail(e)}})(")
+            } else {
+                br_put("((e)=>{throw e})(")
+            }
+            let count = br_args(src, arg, end, depth)
+            if (name == "Try" && count != 2) || (name == "Throw" && count != 1) {
+                br_fail(n, "wrong number of browser exception arguments")
+            }
             br_put(")")
             return
         }
@@ -502,6 +535,13 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
             br_fail(n, "invalid browser assignment target")
             return
         }
+        if fl_sym(first) == lw_s_field_expr || fl_sym(first) == lw_s_index_expr {
+            let slot = br_find(src, fl_text(src, lw_first[first]))
+            if slot < br_count && br_namespace[slot] {
+                br_fail(first, "browser module bindings are read only")
+                return
+            }
+        }
         let op = lw_next[first]
         let text = fl_text(src, op)
         if text != "=" && text != "+=" && text != "-=" && text != "*=" && text != "/=" && text != "%=" {
@@ -553,14 +593,81 @@ func br_declare(src: []u8, n: u32) {
     br_bind(src, name, false, true, count)
 }
 
+// One alias per imported module. Keep the path literal in the output so
+// browser resolution, caching and live bindings work across modules.
+func br_import(src: []u8, spec: u32) {
+    let path = lw_first[spec]
+    let alias = fl_after(src, spec, "as")
+    if lw_eq(src, path, "x.browser") {
+        if br_host || alias != 0 {
+            br_fail(spec, "expected one unaliased import x.browser")
+        }
+        br_host = true
+        return
+    }
+    guard fl_sym(path) == lw_s_string_literal && alias != 0 && !lw_eq(src, alias, "main") else {
+        br_fail(spec, "expected a local module path with an alias")
+        return
+    }
+    let quoted = fl_text(src, path)
+    guard quoted.len > 2 else {
+        br_fail(path, "empty browser module path")
+        return
+    }
+    let url = str.slice(quoted, 1, quoted.len - 1)
+    guard (url.starts_with("./") || url.starts_with("../") || url.starts_with("/")) && !url.starts_with("//") && !url.contains("\\") else {
+        br_fail(path, "expected a local browser module path")
+        return
+    }
+    let slot = br_count
+    br_bind(src, alias, false, false, 0)
+    if br_error != "" {
+        return
+    }
+    br_namespace[slot] = true
+    br_put("import * as kd_")
+    br_put(br_identifier(src, alias))
+    br_put(" from ")
+    br_string(src, path)
+    br_put(";\n")
+}
+
+func br_export(src: []u8, decl: u32, node: u32) {
+    let attr = ast_attr_start[decl]
+    guard ast_attr_count[decl] == 1 && ast_src_eq(src, attr_name_start[attr], attr_name_end[attr], "export") else {
+        br_fail(node, "expected one @export with a quoted identifier")
+        return
+    }
+    let name = lw_export_name(src, attr).as_str()
+    guard name.len != 0 else {
+        br_fail(node, "expected one @export with a quoted identifier")
+        return
+    }
+    for i in 0..br_exports {
+        if br_export_names[i] == name {
+            br_fail(node, "duplicate browser export")
+            return
+        }
+    }
+    // br_declare has already reserved a symbol for this function.
+    br_export_names[br_exports] = name
+    br_exports += 1
+    br_put("export {kd_")
+    br_put(br_identifier(src, lw_next[lw_first[node]]))
+    br_put(" as ")
+    br_put(name)
+    br_put("};\n")
+}
+
 func browser_emit(blob: []u8, src: []u8) -> bool {
     br_count = 0
     br_used = 0
     br_error = ""
     br_at = 0
+    br_exports = 0
+    br_host = false
     lw_init_syms(blob)
     let spec = ast_find_sym(blob, "import_spec")
-    var imported = false
     for i in 0..g_ast_decl_count {
         let node = ast_cst_node[i]
         if !ast_index_visible(i, sema_compute_cst_decl_start(i)) {
@@ -568,13 +675,21 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
             return false
         }
         if ast_kind[i] == AST_DECL_IMPORT {
-            let part = fl_child(node, spec)
-            if imported || part == 0 || lw_last[node] != part || !lw_eq(src, lw_first[part], "x.browser") || (lw_first[part] != lw_last[part] && !lw_eq(src, lw_next[lw_first[part]], ";")) {
-                br_fail(node, "only import x.browser is supported")
+            var part = fl_child(node, spec)
+            if part == 0 {
+                br_fail(node, "expected a browser import")
             }
-            imported = true
-        } else if ast_kind[i] == AST_DECL_FN && ast_attr_count[i] == 0 && (ast_flags[i] & (AST_FLAG_RECEIVER | AST_FLAG_USES | AST_FLAG_ERR_UNION)) == 0 {
+            while part != 0 && br_error == "" {
+                if fl_sym(part) == spec {
+                    br_import(src, part)
+                }
+                part = lw_next[part]
+            }
+        } else if ast_kind[i] == AST_DECL_FN && (ast_flags[i] & (AST_FLAG_RECEIVER | AST_FLAG_USES | AST_FLAG_ERR_UNION)) == 0 {
             br_declare(src, node)
+            if ast_attr_count[i] != 0 && br_error == "" {
+                br_export(src, i, node)
+            }
         } else if ast_kind[i] != AST_DECL_PKG {
             br_fail(node, "unsupported browser declaration")
         }
@@ -582,11 +697,17 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
             return false
         }
     }
-    if !imported || br_find(src, "main") == br_count {
-        br_error = "expected import x.browser and func main()"
+    let entry = br_find(src, "main") != br_count
+    guard (br_host || br_used > 0) && (entry || br_exports > 0) else {
+        br_error = "expected a browser entry point or an exported function"
         return false
     }
-    br_put("\"use strict\";\n(()=>{\n")
+    // A plain script still runs with a private scope. A real ES module
+    // already has strict mode and its own scope.
+    let module = br_used != 0
+    if !module {
+        br_put("\"use strict\";\n(()=>{\n")
+    }
     for i in 0..g_ast_decl_count {
         if ast_kind[i] != AST_DECL_FN {
             continue
@@ -603,6 +724,11 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
             return false
         }
     }
-    br_put("kd_main();\n})();\n")
+    if entry {
+        br_put("kd_main();\n")
+    }
+    if !module {
+        br_put("})();\n")
+    }
     return br_error == ""
 }
