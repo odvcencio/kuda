@@ -380,13 +380,16 @@ func main() -> i32 {
   keys. `Get` returns `?V`, so a stored zero differs from a missing key.
   Keep the bytes of a string key alive and unchanged while it is stored.
   `Put` and `Insert` can update an existing key even when all slots are full.
-  Use `MapSlot<K, u8>` for a set. Give an ordered map a second buffer of
+  Use `SetSlot<K>`, which is `MapSlot<K, u8>`, for a set. Give an ordered map a second buffer of
   `usize` indices at least as long as the first. `At(i)` reads insertion
   order and returns a slot with `state == 0` past the end.
 - `List<T>` starts empty. `Push` and `Extend` return false if the entire
   addition cannot fit. `Pop`, `Remove` and `SwapRemove` return `?T`.
   `Remove` preserves order. `SwapRemove` fills the gap with the last item.
   `Items()` and `MutItems()` borrow the occupied part of the buffer.
+- `Contains(items, want)` searches a slice of any type that `==` accepts.
+  `Max(items)` returns the largest element as a `?T`, or `none` for an empty
+  slice. It skips NaN.
   A loop over a list calls `Items()` once and visits the occupied elements
   in order. The index starts at zero. Use `MutItems()` explicitly for a
   writable slice.

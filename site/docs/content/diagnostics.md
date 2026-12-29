@@ -82,8 +82,8 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD2702` | `error` | `fsm` | Unreachable @fsm state | Add a `@transition` path from `initial` reaching the variant, or remove the unreachable variant. |
 | `KD2703` | `error` | `fsm` | Non-terminal dead-end @fsm state | Add an outgoing `@transition` edge from the state, or mark it as terminal in `@fsm(terminal = \"...\")`. |
 | `KD2801` | `error` | `traits` | Missing required trait method | Implement every abstract method required by the trait (or provide a default body on the trait). |
-| `KD2802` | `error` | `traits` | Unsatisfied trait bound at generic call site | Define an `impl Trait for Type` in the current package or import the module providing the impl witness. |
-| `KD2803` | `error` | `traits` | Ambiguous lexically imported impl witness | Keep a single unambiguous impl witness in scope, or narrow the import to select the intended implementation. |
+| `KD2802` | `error` | `traits` | Unsatisfied trait bound at generic call site | Define an `impl Trait for Type` in the current package or import the module providing the impl witness. For the bounds `Eq` and `Ord`, pass a type that has `==` or `<`. |
+| `KD2803` | `error` | `traits` | Name that a type has twice, or ambiguous impl witness | Declare a name once for a type. Keep a single unambiguous impl witness in scope, or narrow the import to select the intended implementation. |
 | `KD2804` | `error` | `traits` | Overlapping or invalid @specialize impl | Provide at most one `@specialize` implementation per concrete target type. |
 | `KD2805` | `error` | `traits` | Trait method receiver or signature mismatch | Match the trait method's receiver mode, parameter list, return type, and compatible `uses` effect row exactly. |
 | `KD2806` | `error` | `traits` | Recursive trait bound cycle | Break the cycle so trait bounds form a strict directed acyclic graph. |

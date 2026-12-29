@@ -38,7 +38,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | --- | --- |
 | `packages.kd`, `commands.kd`, `tools.kd` | CLI dispatch, command registry/help/flags, package loader, and Wave 5 CLI tools (`get`, `api`, `init`, `new`, `explain`, `explain-error`, `doctor`, `web-build`) |
 | `scan.kd`, `literals.kd`, `decimal.kd`, `expand.kd` | Lexer, shared ASCII byte constants, string/multiline unescaping, decimal conversion, macro/inline expansion |
-| `types.kd`, `tuple.kd`, `constants.kd`, `enum.kd`, `union.kd`, `traits.kd`, `infer.kd`, `access.kd`, `deprecated.kd` | Type table, tuples, const-generic parameters, enums, enums with data, traits, inference, visibility/borrow checks, deprecations |
+| `types.kd`, `tuple.kd`, `constants.kd`, `enum.kd`, `union.kd`, `traits.kd`, `methods.kd`, `infer.kd`, `access.kd`, `deprecated.kd` | Type table, tuples, const-generic parameters, enums, enums with data, traits, `impl` blocks with defaults, bounds and generic aliases, inference, visibility/borrow checks, deprecations |
 | `expression.kd`, `statement.kd`, `calls.kd`, `index.kd`, `match.kd`, `errors.kd`, `bounds.kd`, `truth.kd` | Single-pass expression/statement compilation, calls, slicing/indexing, `match`, typed errors, bounds/proof elision, `bool` and number operands |
 | `numeric.kd`, `operand.kd`, `registers.kd`, `stack.kd`, `convention.kd`, `sequence.kd`, `machine.kd` | x86-64 code generation, precedence/condition tables, register/stack layout, ABI, scheduling |
 | `arm64.kd`, `arm64_operand.kd`, `arm64_image.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, string literals and check messages in the image, concurrency, and NEON vector lowering |
@@ -90,6 +90,7 @@ kuda run scripts/test_kudac_facts.kd -- "$S3"
 kuda run scripts/test_kudac_collections.kd -- "$S3"
 kuda run scripts/test_kudac_tuple.kd -- "$S3"
 kuda run scripts/test_kudac_funcval.kd -- "$S3"
+kuda run scripts/test_kudac_generic.kd -- "$S3"
 kuda run scripts/test_kudac_vector.kd -- "$S3"
 kuda run scripts/test_kudac_codegen.kd -- "$S3"
 kuda run scripts/test_kudac_arm64.kd -- "$S3"

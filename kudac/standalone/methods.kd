@@ -1,0 +1,1126 @@
+pkg main
+
+// What impl blocks and traits give to a type beyond the methods that a trait
+// asks for: methods and functions of an `impl Rect { ... }`, blocks with type
+// parameters, bodies in a trait, functions without self, and the bounds Eq and
+// Ord of the language. traits.kd reads the blocks and compares signatures.
+//
+// Nothing here exists at run time. A body in a trait is compiled for each type
+// that uses it, as a generic function whose first type parameter is Self.
+//
+// The most type parameters of a struct, of an enum, of an alias, of an impl
+// block and of a function together with those of its type.
+const TypeLimit: usize = 16
+
+// The type arguments of all instances of structs, enums and functions, one list
+// after the other.
+var argumentList: [262144]usize
+
+var argumentsUsed: usize = 1
+
+var genericAt: [16384]usize
+
+var genericCount: [16384]usize
+
+func listArguments(args: []usize) -> usize {
+    if args.len == 0 {
+        return 0
+    }
+    if args.len > argumentList.len - argumentsUsed {
+        full(pos, argumentList.len, "type arguments")
+    }
+    let start = argumentsUsed
+    for i in 0..args.len {
+        argumentList[start + i] = args[i]
+    }
+    argumentsUsed += args.len
+    return start
+}
+
+func keepArguments(t: usize, args: []usize) {
+    genericAt[t] = listArguments(args)
+    genericCount[t] = args.len
+}
+
+// Type argument i of struct or enum type t, or 0.
+func argumentOf(t: usize, i: usize) -> usize {
+    if i >= genericCount[t] {
+        return 0
+    }
+    return argumentList[genericAt[t] + i]
+}
+
+func sameArguments(t: usize, args: []usize) -> bool {
+    for i in 0..args.len {
+        if argumentOf(t, i) != args[i] {
+            return false
+        }
+    }
+    return genericCount[t] == args.len
+}
+
+// Read `<A, B>` for the parameters whose list starts at token first. The type
+// is named at token at.
+func readArguments(first: usize, args: []mut usize, at: usize) -> usize {
+    let n = parameterCount(first)
+    if !is("<") {
+        errorAt(at, join("KD2503 ", tokens[at].word, " needs its type arguments here"))
+    }
+    if argumentCount(pos) != n {
+        errorAt(at, join("KD2501 wrong number of type parameters: ", tokens[at].word, join(" takes ", numberText(n), "")))
+    }
+    need("<")
+    var p = first
+    for i in 0..n {
+        if i != 0 {
+            need(",")
+        }
+        args[i] = readArgument(p)
+        p = nextParameter(p)
+    }
+    closeTypes()
+    return n
+}
+
+// Step over a list of type parameters after the `<`. Returns its first token.
+func passParameters(what: str) -> usize {
+    let first = pos
+    var n: usize = 0
+    while !take(">") {
+        if n == TypeLimit {
+            problem(join(what, " with more than ", join(numberText(TypeLimit), " type parameters", "")))
+        }
+        passParameter()
+        n += 1
+    }
+    return first
+}
+
+// The names of types that are open while a declaration is read.
+struct OpenNames {
+    name: [TypeLimit]usize,
+    bound: [TypeLimit]usize,
+    number: [TypeLimit]usize,
+    count: usize,
+    block: usize,
+    half: bool,
+}
+
+// The token of the type that Self stands for in an impl block, or 0. In a
+// trait, Self is a type parameter.
+var selfAt: usize
+
+func noNames() {
+    nparam = 0
+    selfAt = 0
+}
+
+// Another declaration is read next. That can happen between the two halves of
+// a `>>`, so keep that state too.
+func openNames() -> OpenNames {
+    let half = halfClosed
+    halfClosed = false
+    return OpenNames.{ name: typeParam, bound: binding, number: countOf, count: nparam, block: selfAt, half: half }
+}
+
+// A layout that ran in between can have used more places than were open.
+func closeNames(outer: &OpenNames) {
+    for i in 0..TypeLimit {
+        typeParam[i] = outer.name[i]
+        binding[i] = outer.bound[i]
+        countOf[i] = outer.number[i]
+    }
+    nparam = outer.count
+    selfAt = outer.block
+    halfClosed = outer.half
+}
+
+// List the parameters whose first token is first.
+func listNames(first: usize) {
+    var p = first
+    while p != 0 && tokens[p].word != ">" {
+        addParameter(parameterName(p), p)
+        p = nextParameter(p)
+    }
+}
+
+func selfType() -> usize {
+    let at = pos
+    let target = selfAt
+    pos = target
+    selfAt = 0
+    let t = readTypeName()
+    selfAt = target
+    pos = at
+    return t
+}
+
+func inferSelf(t: usize) -> bool {
+    let at = pos
+    let target = selfAt
+    pos = target
+    selfAt = 0
+    let same = infer(t)
+    selfAt = target
+    pos = at
+    return same
+}
+
+// --- Bounds that wait for the impl blocks ---
+// A field, a package variable or the type of an impl block can name a type
+// with a bound before the blocks are read. Its bounds are checked after that.
+struct Waiting {
+    first: usize,
+    ns: usize,
+    args: usize,
+    count: usize,
+    at: usize,
+}
+
+var implsRead: bool
+
+var waiting: [4096]Waiting
+
+var waitCount: usize
+
+func askBounds(first: usize, ns: usize, args: []usize, at: usize) {
+    if shaping {
+        return
+    }
+    if implsRead {
+        checkBounds(first, ns, args, at)
+        return
+    }
+    var bounded = false
+    var p = first
+    while tokens[p].word != ">" {
+        bounded = bounded || (tokens[p].word != "const" && tokens[p + 1].word == ":")
+        p = nextParameter(p)
+    }
+    if !bounded {
+        return
+    }
+    if waitCount == waiting.len {
+        full(at, waitCount, "bounds of types in declarations")
+    }
+    waiting[waitCount] = Waiting.{ first: first, ns: ns, args: listArguments(args), count: args.len, at: at }
+    waitCount += 1
+}
+
+func answerBounds() {
+    implsRead = true
+    for i in 0..waitCount {
+        let w = waiting[i]
+        namespace = module[tokens[w.at].unit]
+        checkBounds(w.first, w.ns, argumentList[w.args..w.args + w.count], w.at)
+    }
+}
+
+// --- The bounds of the language ---
+var equalBound: usize
+
+var orderBound: usize
+
+// The declaration that stands for Eq or Ord, or 0. No package has it, so a
+// package that declares a trait with this name uses its own.
+func languageBound(name: str) -> usize {
+    if name == "Eq" {
+        if equalBound == 0 {
+            equalBound = hiddenBound(name)
+        }
+        return equalBound
+    }
+    if name == "Ord" {
+        if orderBound == 0 {
+            orderBound = hiddenBound(name)
+        }
+        return orderBound
+    }
+    return 0
+}
+
+func hiddenBound(name: str) -> usize {
+    if ndecl + 1 == decls.len {
+        full(pos, ndecl, "declarations")
+    }
+    let d = hiddenDecl(Trait, addToken(1, name, 0, 0, 0))
+    decls[d].ns = 0
+    return d
+}
+
+// Whether `==` builds for two values of type t. The rules are those of
+// checkOperands, checkViews and truthFits. A reference and a channel have
+// `==`, too, but it compares addresses, so they do not count.
+func equatable(t: usize) -> bool {
+    if view(t) {
+        let e = types[t].elem
+        return !block(e) && !floating(e) && strideShift(t) <= 4
+    }
+    return t == Bool || orderable(t)
+}
+
+// Whether `<` builds for two values of type t. A text has an order too: a
+// str and a slice of bytes, see needOrder in operators.kd.
+func orderable(t: usize) -> bool {
+    return numeral(t) || (types[t].kind == Enum && !block(t)) || t == String || (view(t) && types[t].elem == Byte)
+}
+
+// Whether type t lacks what the bound d of the language asks for.
+func lacksOperator(t: usize, d: usize) -> bool {
+    if d == equalBound {
+        return !equatable(t)
+    }
+    return !orderable(t)
+}
+
+// --- Blocks ---
+// The trait whose body d is, or 0.
+var traitOf: [32768]usize
+
+var inTrait: usize
+
+// The token Self that names the type parameter of a body in a trait.
+var selfName: usize
+
+// Whether some impl block has no trait.
+var ownBlocks: bool
+
+// Whether d stands in an impl block or a trait.
+func inBlock(d: usize) -> bool {
+    return implOf[d] != 0 || traitOf[d] != 0
+}
+
+// Whether a method belongs to its type and not to a trait.
+func ownMethod(d: usize) -> bool {
+    return traitOf[d] == 0 && (implOf[d] == 0 || impls[implOf[d]].iface == 0)
+}
+
+// Declare a function of an impl block or a trait. No plain name reaches a
+// function without self.
+func memberDecl(name: usize, receiver: usize) -> usize {
+    var d: usize = 0
+    unprovenPromise(attrStart, name)
+    if receiver != 0 {
+        d = declare(Function, name, receiver)
+    } else {
+        if ndecl + 1 == decls.len {
+            full(name, ndecl, "declarations")
+        }
+        d = hiddenDecl(Function, name)
+    }
+    implOf[d] = inImpl
+    traitOf[d] = inTrait
+    if inTrait != 0 && selfName == 0 {
+        selfName = addToken(1, "Self", 0, 0, 0)
+    }
+    return d
+}
+
+// The checker proves these promises for functions outside of a block only, so
+// a block cannot make them.
+func unprovenPromise(from: usize, to: usize) {
+    for i in from + 1..to {
+        let name = tokens[i].word
+        if mark(i - 1) == "@" && (name == "no_panic" || name == "deterministic" || name == "grad" || name == "target") {
+            errorAt(i, join("@", name, " on a function of an impl block or a trait"))
+        }
+        if name == "steps" && mark(i + 1) == "=" {
+            errorAt(i, "@budget(steps = N) on a function of an impl block or a trait")
+        }
+    }
+}
+
+// List the type parameters that declaration d has from its block.
+func blockNames(d: usize) {
+    if traitOf[d] != 0 {
+        addParameter(selfName, selfName)
+        return
+    }
+    openBlock(implOf[d])
+}
+
+func openBlock(i: usize) {
+    selfAt = impls[i].target
+    listNames(impls[i].params)
+}
+
+// Match type t against the type of block i and find the arguments of the block.
+func blockArguments(i: usize, t: usize, found: []mut usize) -> bool {
+    let saved = pos
+    let ns = namespace
+    let outer = openNames()
+    noNames()
+    listNames(impls[i].params)
+    namespace = impls[i].ns
+    pos = impls[i].target
+    var same = infer(t)
+    for j in 0..nparam {
+        found[j] = binding[j]
+        same = same && binding[j] != 0
+    }
+    if same {
+        pos = impls[i].target
+        same = readTypeName() == t
+    }
+    closeNames(&outer)
+    namespace = ns
+    pos = saved
+    return same
+}
+
+// Whether block i is for type t, whatever its bounds say.
+func blockIs(i: usize, t: usize) -> bool {
+    if impls[i].params == 0 {
+        return impls[i].ty == t
+    }
+    var found: [TypeLimit]usize
+    return blockArguments(i, t, found)
+}
+
+// Whether block i is for type t and the arguments satisfy its bounds.
+func blockFits(i: usize, t: usize) -> bool {
+    if impls[i].params == 0 {
+        return impls[i].ty == t
+    }
+    var found: [TypeLimit]usize
+    if !blockArguments(i, t, found) {
+        return false
+    }
+    var p = impls[i].params
+    var n: usize = 0
+    while tokens[p].word != ">" {
+        if tokens[p].word != "const" && tokens[p + 1].word == ":" && missingAt(found[n], p + 2, impls[i].ns) != 0 {
+            return false
+        }
+        p = nextParameter(p)
+        n += 1
+    }
+    return true
+}
+
+// The impl block of trait d for type t, or 0.
+func implementor(t: usize, d: usize) -> usize {
+    var found: usize = 0
+    for i in 1..implCount + 1 {
+        if impls[i].of != d || !blockFits(i, t) {
+            continue
+        }
+        if found != 0 && (impls[i].params != 0 || impls[found].params != 0) {
+            twoImpls(i, found)
+        }
+        if found == 0 {
+            found = i
+        }
+    }
+    return found
+}
+
+// The function called name in block i, or 0.
+func member(i: usize, name: str) -> usize {
+    for j in impls[i].first..impls[i].last {
+        if implOf[j] == i && tokens[decls[j].name].word == name {
+            return j
+        }
+    }
+    return 0
+}
+
+// Whether type t gets the body d of a trait: its impl block lacks the method.
+func defaultFor(d: usize, t: usize) -> bool {
+    let i = implementor(t, traitOf[d])
+    return i != 0 && member(i, tokens[decls[d].name].word) == 0
+}
+
+// The bounds of the block of function d, for a call at token at.
+func checkBlock(d: usize, found: []usize, at: usize) {
+    let i = implOf[d]
+    if i != 0 && impls[i].params != 0 {
+        checkBounds(impls[i].params, impls[i].ns, found[..parameterCount(impls[i].params)], at)
+    }
+}
+
+// --- Functions of a type ---
+// The type on which the next call of invoke names its function, or 0.
+var ownedBy: usize
+
+func takeOwner() -> usize {
+    let t = ownedBy
+    ownedBy = 0
+    return t
+}
+
+// Bind the type parameters of function d that its type settles.
+func bindOwner(d: usize, t: usize, found: []mut usize) {
+    if t == 0 {
+        return
+    }
+    let saved = pos
+    let ns = namespace
+    enterTypes(d, noTypes)
+    if traitOf[d] != 0 {
+        binding[0] = t
+    } else {
+        inferSelf(t)
+    }
+    for i in 0..nparam {
+        found[i] = binding[i]
+    }
+    leaveTypes(ns)
+    pos = saved
+}
+
+// A statement cannot drop the fallible result of a function of a block without
+// a trait, of a body in a trait or of a function without self. The checker says
+// this for a call of a plain function.
+func kept(d: usize, t: usize) -> usize {
+    if traitOf[d] != 0 || (implOf[d] != 0 && (impls[implOf[d]].iface == 0 || decls[d].receiver == 0)) {
+        codecCallEnd = pos
+    }
+    return t
+}
+
+// The routine that a call at token at reaches if function d of a block gets all
+// its type arguments from the receiver or from the type before the name. Such
+// a call compiles like the call of a plain function. 0 if d is another
+// function or the arguments of the call settle a type.
+func settled(d: usize, receiver: usize, owner: usize, at: usize) -> usize {
+    if !inBlock(d) || tokens[decls[d].start].word == "<" || (traitOf[d] == 0 && impls[implOf[d]].params == 0) {
+        return 0
+    }
+    var found: [TypeLimit]usize
+    if owner != 0 {
+        bindOwner(d, owner, found)
+    } else {
+        var t = receiver
+        if types[t].kind == Ref {
+            t = types[t].elem
+        }
+        if traitOf[d] != 0 {
+            found[0] = t
+        } else if t == 0 || !blockArguments(implOf[d], t, found) {
+            return 0
+        }
+    }
+    let f = known(d, found)
+    if f != 0 {
+        checkBlock(d, found, at)
+    }
+    return f
+}
+
+// Whether pos is at `.name(`. A `(` that starts a line calls nothing, as in
+// callFollows.
+func callsName() -> bool {
+    return is(".") && tokens[pos + 1].kind == 1 && mark(pos + 2) == "(" && tokens[pos + 2].line == tokens[pos + 1].line
+}
+
+// The type that name stands for in the function that is compiled, or 0: a type
+// parameter or Self.
+func openType(name: str) -> usize {
+    for i in 0..nparam {
+        if tokens[typeParam[i]].word == name && types[binding[i]].kind != Count {
+            completeType(binding[i])
+            return binding[i]
+        }
+    }
+    if name == "Self" && selfAt != 0 {
+        let t = selfType()
+        completeType(t)
+        return t
+    }
+    return 0
+}
+
+// `Self.{ ... }` and `Self.Variant` name the type of an impl block.
+func namesBlock(name: str) -> bool {
+    return name == "Self" && selfAt != 0
+}
+
+// The declaration that the name before the dot of a pattern stands for.
+func patternOwner() -> usize {
+    let name = ident()
+    if namesBlock(name) {
+        return types[selfType()].decl
+    }
+    return behind(qualified(namespace, name))
+}
+
+// The function that `.name(` at pos calls for the declaration named, or 0 if
+// this is no call of a function of a type. The place moves to the `(`.
+func calledOn(named: usize, want: usize) -> usize {
+    if named == 0 || !callsName() {
+        return 0
+    }
+    let d = behind(named)
+    if decls[d].kind != Record && decls[d].kind != Enum {
+        return 0
+    }
+    var t = decls[d].ty
+    if decls[named].kind == Alias {
+        t = aliasWanted(named, want)
+    } else if decls[d].start != 0 {
+        t = 0
+        let held = heldType(want)
+        if nominal(held) && sameName(types[held].decl, d) {
+            t = held
+        }
+    }
+    // A variant with data has the same form.
+    if decls[d].kind == Enum && typeFunction(t, d, tokens[pos + 1].word) == 0 {
+        return 0
+    }
+    pos += 1
+    return functionOn(t, d)
+}
+
+// The value inside an optional or a result.
+func heldType(want: usize) -> usize {
+    var t = want
+    while types[t].kind == Optional || types[t].kind == Result {
+        t = types[t].elem
+    }
+    return t
+}
+
+// The same for the name of a number type, `bool` or `str`. The operations of
+// the language on a type, such as `str.eq`, come first.
+func calledOnNumber(name: str) -> usize {
+    let t = primitive(name)
+    if t == 0 || implCount == 0 || !callsName() {
+        return 0
+    }
+    let key = tokens[pos + 1].word
+    if t == String && (key == "eq" || key == "as_bytes" || key == "from_bytes") || lookup(systemNS, join(name, "_", key)) != 0 {
+        return 0
+    }
+    if typeFunction(t, 0, key) == 0 {
+        return 0
+    }
+    pos += 1
+    return functionOn(t, 0)
+}
+
+// The function whose name is at pos, of type t, or of declaration d when its
+// type arguments are not known.
+func functionOn(t: usize, d: usize) -> usize {
+    let at = pos
+    let name = ident()
+    let f = typeFunction(t, d, name)
+    if f == 0 {
+        noFunction(t, d, name, at)
+    }
+    ownedBy = t
+    return f
+}
+
+func typeFunction(t: usize, d: usize, name: str) -> usize {
+    var own: usize = 0
+    var found: usize = 0
+    for i in 1..ndecl + 1 {
+        if decls[i].kind != Function || decls[i].receiver != 0 || !inBlock(i) || tokens[decls[i].name].word != name {
+            continue
+        }
+        if t == 0 {
+            // `Box.New(1)`: the arguments or the result settle the type.
+            if implOf[i] == 0 || !sameName(impls[implOf[i]].head, d) {
+                continue
+            }
+            if found != 0 {
+                errorAt(pos - 1, join("KD2503 more than one type ", tokens[decls[d].name].word, join("<...> has a function ", name, ": write the type arguments")))
+            }
+            found = i
+            continue
+        }
+        if traitOf[i] != 0 {
+            if !defaultFor(i, t) {
+                continue
+            }
+        } else if !blockIs(implOf[i], t) {
+            continue
+        }
+        if ownMethod(i) {
+            if own != 0 {
+                twoMethods(own, i, pos - 1)
+            }
+            own = i
+        } else if found == 0 {
+            found = i
+        } else {
+            found = nearer(found, i)
+        }
+    }
+    if own != 0 {
+        return own
+    }
+    return found
+}
+
+func noFunction(t: usize, d: usize, name: str, at: usize) {
+    var owner = ""
+    if t != 0 {
+        owner = typeName(t)
+    } else {
+        owner = tokens[decls[d].name].word
+    }
+    for i in 1..ndecl + 1 {
+        if decls[i].receiver != 0 && tokens[decls[i].name].word == name && t != 0 && receives(i, t) {
+            errorAt(at, join("KD2002 ", name, join(" of ", owner, " takes self: call it on a value")))
+        }
+    }
+    let needed = traitWith(name)
+    if t != 0 && needed != 0 && missing(t, needed) != 0 {
+        unmet(t, missing(t, needed), at)
+    }
+    errorAt(at, join("KD2002 no function ", name, join(" for ", owner, "")))
+}
+
+// The method error of a call `value.name()` whose function has no self.
+func calledOnValue(t: usize, name: str) {
+    if types[t].kind == View || typeFunction(t, 0, name) == 0 {
+        return
+    }
+    errorAt(pos - 1, join("KD2002 ", name, join(" has no self: call it as ", typeName(t), join(".", name, "()"))))
+}
+
+// --- One name, one method ---
+// The place in a message where d is declared.
+func declaredAt(d: usize) -> str {
+    let n = decls[d].name
+    return join(unitName[tokens[n].unit], ":", numberText(tokens[n].line))
+}
+
+func twoMethods(a: usize, b: usize, at: usize) {
+    errorAt(at, join("KD2803 two declarations of ", placeName(b), join(": ", declaredAt(a), join(" and ", declaredAt(b), ""))))
+}
+
+// The type that a method with a receiver before its name belongs to, or 0 if
+// the receiver has type parameters.
+func receiverType(d: usize) -> usize {
+    let saved = pos
+    let ns = namespace
+    var t: usize = 0
+    enterTypes(d, noTypes)
+    if nparam == 0 {
+        pos = decls[d].receiver + 1
+        while !take(":") {
+            pos += 1
+        }
+        t = readTypeName()
+        if types[t].kind == Ref {
+            t = types[t].elem
+        }
+    }
+    leaveTypes(ns)
+    pos = saved
+    return t
+}
+
+// Whether the function d of another block, or the method d with a receiver, is
+// for the type of block i. A block with type parameters stands for the type
+// that shapeBlock made.
+func sharesType(i: usize, d: usize) -> bool {
+    var found: [TypeLimit]usize
+    let j = implOf[d]
+    if j != 0 {
+        if impls[j].params == 0 {
+            if impls[i].params == 0 {
+                return impls[j].ty == impls[i].ty
+            }
+            return blockArguments(i, impls[j].ty, found)
+        }
+        return blockArguments(j, impls[i].ty, found)
+    }
+    let t = receiverType(d)
+    if t != 0 && impls[i].params != 0 {
+        return blockArguments(i, t, found)
+    }
+    return t == impls[i].ty || (t == 0 && receives(d, impls[i].ty))
+}
+
+// A block without a trait cannot give a name that the type has already.
+func ownNames(i: usize) {
+    for d in impls[i].first..impls[i].last {
+        if implOf[d] != i {
+            continue
+        }
+        let name = tokens[decls[d].name].word
+        if decls[d].receiver == 0 {
+            variantNamed(i, decls[d].name)
+        }
+        if impls[i].iface != 0 {
+            for e in impls[i].first..d {
+                if implOf[e] == i && tokens[decls[e].name].word == name {
+                    twoMethods(e, d, decls[d].name)
+                }
+            }
+            continue
+        }
+        for e in 1..ndecl + 1 {
+            if e == d || decls[e].kind != Function || tokens[decls[e].name].word != name || !ownMethod(e) || (implOf[e] == 0 && decls[e].receiver == 0) {
+                continue
+            }
+            if (implOf[e] == i && e < d) || (implOf[e] != i && sharesType(i, e)) {
+                if e < d {
+                    twoMethods(e, d, decls[d].name)
+                }
+                twoMethods(d, e, decls[e].name)
+            }
+        }
+    }
+}
+
+// A function without self that is called like a variant of the enum of block i.
+// `Shape.Circle(...)` would mean two things. at is the token of its name.
+func variantNamed(i: usize, at: usize) {
+    if decls[impls[i].head].kind != Enum {
+        return
+    }
+    let open = decls[impls[i].head].body
+    var v = open + 1
+    while v < tokens[open].mate {
+        // Any other name follows an `@`, a dot or an operator.
+        let label = tokens[v].kind == 1 && (tokens[v - 1].kind != 0 || opens(mark(v - 1)) || mark(v - 1) == "," || mark(v - 1) == ";" || mark(v - 1) == ")" || mark(v - 1) == "}")
+        if label && tokens[v].word == tokens[at].word {
+            errorAt(at, join("KD2803 ", typeName(impls[i].ty), join(" has a variant ", tokens[v].word, "")))
+        }
+        if opens(mark(v)) {
+            v = tokens[v].mate
+        }
+        v += 1
+    }
+}
+
+// Self is of the type of its block, or a reference to it.
+func selfForm(i: usize) {
+    for d in impls[i].first..impls[i].last {
+        if implOf[d] != i || decls[d].receiver == 0 {
+            continue
+        }
+        var t = memberType(i, decls[d].receiver + 1)
+        if types[t].kind == Ref {
+            t = types[t].elem
+        }
+        if t != impls[i].ty {
+            errorAt(decls[d].receiver + 1, join("KD2015 type mismatch: self of an impl block for ", typeName(impls[i].ty), join(" has the type ", typeName(t), "")))
+        }
+    }
+}
+
+// The declared type of the parameter at token at of a function in block i.
+func memberType(i: usize, at: usize) -> usize {
+    blockOpen(i)
+    let t = parameterAt(at)
+    noNames()
+    return t
+}
+
+func memberResult(i: usize, at: usize) -> usize {
+    blockOpen(i)
+    pos = at
+    let t = returned()
+    noNames()
+    return t
+}
+
+// --- Shapes ---
+// A block with type parameters has no type of its own. To compare its
+// signatures, each parameter stands for a type that no program has. The types
+// that this makes have no layout and go away after the comparison. The number
+// is that of no other kind: types.kd has 1 to 27, union.kd 28, lanes.kd 31 and
+// 32, tuple.kd 40.
+const Placeholder: usize = 41
+
+var shaping: bool
+
+var shapes: [TypeLimit]usize
+
+var shapedFrom: usize
+
+func blockOpen(i: usize) {
+    noNames()
+    openBlock(i)
+    for j in 0..nparam {
+        binding[j] = shapes[j]
+    }
+    namespace = impls[i].ns
+}
+
+func shapeBlock(i: usize) {
+    if impls[i].params == 0 {
+        return
+    }
+    shapedFrom = ntype
+    shaping = true
+    noNames()
+    listNames(impls[i].params)
+    for j in 0..nparam {
+        if countOf[j] != 0 {
+            shapes[j] = countFor(10007 + 97 * j)
+        } else {
+            shapes[j] = newType(Placeholder)
+            types[shapes[j]].decl = parameterToken(i, j)
+        }
+        binding[j] = shapes[j]
+    }
+    namespace = impls[i].ns
+    pos = impls[i].target
+    impls[i].ty = readTypeName()
+    impls[i].head = types[impls[i].ty].decl
+    let end = pos
+    for j in 0..nparam {
+        var used = false
+        for k in impls[i].target..end {
+            used = used || (tokens[k].kind == 1 && tokens[k].word == tokens[typeParam[j]].word)
+        }
+        if !used {
+            errorAt(typeParam[j], join("KD2503 cannot infer type parameter ", tokens[typeParam[j]].word, join(": the type ", typeName(impls[i].ty), " does not name it")))
+        }
+    }
+    if !nominal(impls[i].ty) {
+        errorAt(impls[i].target, "an impl block with type parameters for a type that is not a generic struct or enum")
+    }
+    noNames()
+}
+
+func parameterToken(i: usize, index: usize) -> usize {
+    var p = impls[i].params
+    for j in 0..index {
+        p = nextParameter(p)
+    }
+    return parameterName(p)
+}
+
+func dropShapes(i: usize) {
+    if !shaping {
+        return
+    }
+    for t in shapedFrom + 1..ntype + 1 {
+        types[t] = Type.{  }
+        genericAt[t] = 0
+        genericCount[t] = 0
+    }
+    ntype = shapedFrom
+    impls[i].ty = 0
+    shaping = false
+}
+
+// --- Aliases with type parameters ---
+// `type Table<V> = collections.Map<str, V>`. The parameters of alias d start
+// at token decls[d].initial.
+func aliasType(d: usize) -> usize {
+    let at = pos - 1
+    let first = decls[d].initial
+    var args: [TypeLimit]usize
+    let n = readArguments(first, args, at)
+    askBounds(first, decls[d].ns, args[..n], at)
+    let outer = openNames()
+    noNames()
+    listNames(first)
+    for i in 0..n {
+        binding[i] = args[i]
+    }
+    let t = aliasBody(d)
+    closeNames(&outer)
+    return t
+}
+
+// Read the type behind alias d. Its parameters are bound.
+func aliasBody(d: usize) -> usize {
+    enterAlias(d)
+    let saved = pos
+    let ns = namespace
+    pos = decls[d].start
+    namespace = decls[d].ns
+    let t = readTypeName()
+    pos = saved
+    namespace = ns
+    decls[d].address = 0
+    return t
+}
+
+func enterAlias(d: usize) {
+    if decls[d].address != 0 {
+        errorAt(decls[d].name, "KD2504 a type alias cannot name itself")
+    }
+    decls[d].address = 1
+}
+
+// Match the type behind alias d against t. The result has the arguments in
+// found, or 0 where t does not settle one.
+func aliasArguments(d: usize, t: usize, found: []mut usize) -> bool {
+    let outer = openNames()
+    let saved = pos
+    let ns = namespace
+    noNames()
+    listNames(decls[d].initial)
+    enterAlias(d)
+    pos = decls[d].start
+    namespace = decls[d].ns
+    let same = infer(t)
+    decls[d].address = 0
+    for i in 0..nparam {
+        found[i] = binding[i]
+    }
+    closeNames(&outer)
+    pos = saved
+    namespace = ns
+    return same
+}
+
+// The counterpart of infer for `Items<T>`, with pos at the `<`.
+func inferAlias(d: usize, t: usize) -> bool {
+    let first = decls[d].initial
+    if first == 0 {
+        return true
+    }
+    var found: [TypeLimit]usize
+    var same = aliasArguments(d, t, found)
+    need("<")
+    var p = first
+    var i: usize = 0
+    while tokens[p].word != ">" {
+        if i != 0 {
+            need(",")
+        }
+        if !inferArgument(p, found[i]) {
+            same = false
+        }
+        p = nextParameter(p)
+        i += 1
+    }
+    closeTypes()
+    return same
+}
+
+// The type of alias d where an expression names it without type arguments, or
+// 0 if the wanted type does not settle them.
+func aliasWanted(d: usize, want: usize) -> usize {
+    if decls[d].initial == 0 {
+        return aliased(d)
+    }
+    let held = heldType(want)
+    var found: [TypeLimit]usize
+    if held == 0 || !aliasArguments(d, held, found) {
+        return 0
+    }
+    let outer = openNames()
+    noNames()
+    listNames(decls[d].initial)
+    var open = false
+    for i in 0..nparam {
+        binding[i] = found[i]
+        open = open || found[i] == 0
+    }
+    var t: usize = 0
+    if !open {
+        t = aliasBody(d)
+    }
+    closeNames(&outer)
+    if t == held {
+        return t
+    }
+    return 0
+}
+
+// The type of the literal `Table<u32>.{ ... }` or `Table.{ ... }`.
+func aliasLiteral(d: usize, want: usize, at: usize) -> usize {
+    if is("<") {
+        let t = aliasType(d)
+        completeType(t)
+        return t
+    }
+    let t = aliasWanted(d, want)
+    if t == 0 {
+        errorAt(at, "KD2503 generic record requires a type argument or expected type")
+    }
+    return t
+}
+
+// The value `Maybe.Some(3)`, from the dot on, where alias d with type parameters
+// stands for an enum with data.
+func aliasCase(d: usize, want: usize, at: usize) -> usize {
+    var t: usize = 0
+    if !is("<") {
+        t = aliasWanted(d, want)
+    }
+    if t == 0 {
+        errorAt(at, "KD2503 generic enum requires an expected type: name the type where the value goes")
+    }
+    need(".")
+    return makeCase(t)
+}
+
+// The struct or enum that starts the type behind alias d, or d.
+func aliasHead(d: usize) -> usize {
+    let saved = pos
+    let ns = namespace
+    pos = decls[d].start
+    namespace = decls[d].ns
+    var found = d
+    if tokens[pos].kind == 1 && primitive(word()) == 0 {
+        enterAlias(d)
+        let named = behind(qualified(namespace, ident()))
+        decls[d].address = 0
+        if is("<") && decls[named].kind == Record {
+            found = arity(named, argumentCount(pos))
+        } else if named != 0 {
+            found = named
+        }
+    }
+    pos = saved
+    namespace = ns
+    return found
+}
+
+// --- Names of functions in messages and reports ---
+// The token that names the type of a function in a block. For a body in a
+// trait this is the trait.
+func blockName(d: usize) -> usize {
+    if traitOf[d] != 0 {
+        return decls[traitOf[d]].name
+    }
+    var i = impls[implOf[d]].target
+    while tokens[i].kind != 1 || tokens[i].word == "mut" {
+        i += 1
+    }
+    while tokens[i + 1].word == "." {
+        i += 2
+    }
+    return i
+}
+
+// The type of routine f if its function stands in a block.
+func blockType(f: usize) -> usize {
+    let d = funcs[f].decl
+    if traitOf[d] != 0 {
+        return argumentList[funcs[f].generic]
+    }
+    let outer = openNames()
+    let ns = namespace
+    generics(f)
+    namespace = decls[d].ns
+    let t = selfType()
+    namespace = ns
+    closeNames(&outer)
+    return t
+}
+
+// Compile the bodies of traits that the blocks of the root package use. A
+// package without main has no other caller for them.
+func libraryDefaults() {
+    for i in 1..implCount + 1 {
+        if impls[i].ns != root || impls[i].of == 0 || impls[i].params != 0 {
+            continue
+        }
+        for d in 1..ndecl + 1 {
+            if traitOf[d] != impls[i].of || member(i, tokens[decls[d].name].word) != 0 || tokens[decls[d].start].word == "<" {
+                continue
+            }
+            pos = impls[i].target
+            namespace = root
+            var args: [TypeLimit]usize
+            args[0] = impls[i].ty
+            let _f = instance(d, args)
+        }
+    }
+}

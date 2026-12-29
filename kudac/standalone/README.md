@@ -4051,8 +4051,10 @@ it also named `net`, `par`, `chan` or `alt` itself.
 
 ## Generic types and functions
 
-A struct or an enum takes at most two parameters and a function at most four. A
-parameter does not have to appear in a field. "Phantom type parameters" in
+A struct, an enum, a function, an `impl` block and a type alias take at most 16
+parameters each, const parameters included. One more stops the build with
+`KD2415` and a message that names the limit. A parameter does not have to appear
+in a field. "Phantom type parameters" in
 section 5.1 of `docs/SPEC.md` explains when that is useful.
 
 The compiler infers type arguments from the declared parameter types and then
@@ -4112,10 +4114,96 @@ Two structs can have one name if they take a different number of parameters, as
 `Ring<T>` and `Ring<T, N>` do in `std.collections`. Give their methods different
 names.
 
+### Methods in an impl block
+
+`impl Rect { ... }` declares the methods of a type together. A function whose
+first parameter is `self` is a method, and `r.Area()` calls it. A function
+without `self` belongs to the type, and `Rect.Square(3)` calls it. Inside the
+block, `Self` is the type.
+
+~~~kuda
+pkg main
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Rect {
+    func Square(side: i64) -> Self {
+        return Self.{ w: side, h: side }
+    }
+    func Area(self: &Self) -> i64 {
+        return self.w * self.h
+    }
+}
+
+struct Stack<T, const N: usize> {
+    items: [N]T,
+    used: usize,
+}
+
+impl<T, const N: usize> Stack<T, N> {
+    func Empty() -> Self {
+        var s: Stack<T, N>
+        return s
+    }
+    func Push(self: &mut Self, item: T) -> bool {
+        if self.used == N {
+            return false
+        }
+        self.items[self.used] = item
+        self.used += 1
+        return true
+    }
+    func Top(self: &Self) -> ?T {
+        if self.used == 0 {
+            return none
+        }
+        return some(self.items[self.used - 1])
+    }
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    println("area {}", Rect.Square(3).Area())
+    var s: Stack<str, 1> = Stack.Empty()
+    println("{} {} {}", s.Push("one"), s.Push("two"), s.Top() ?? "nothing")
+    return 0
+}
+~~~
+
+~~~text
+area 9
+true false one
+~~~
+
+- A method in a block and `func (r: &Rect) Area() -> i64` are the same thing. A
+  type can have both forms and several blocks. A name that a block declares and
+  the type has already stops the build with `KD2803`.
+- `impl<T> Box<T>` gives its functions to each instance of `Box`, and
+  `impl Box<i64>` to that one only. `impl<T: Eq> Box<T>` gives them to the
+  instances whose argument satisfies the bound. A function in a block can have
+  type parameters of its own.
+- The arguments of the call, or the type that the call must produce, settle the
+  type parameters of the block: `Box.New(1)`, and `let b: Box<u8> = Box.New(1)`.
+  An expression cannot name them, as `Box<u8>.New(1)` would. Give the type a name
+  with an alias: `type Bytes = Box<u8>`, and then `Bytes.New(1)`.
+- An enum can have a block too, also one with data and a generic one:
+  `impl<T> Opt<T>`. Inside, `Self.Some(x)` names a variant in a value and in a
+  pattern. A function without `self` cannot have the name of a variant
+  (`KD2803`).
+- The rules of a function hold in a block too, among them `uses`, `@requires`,
+  `@budget(stack = ...)`, `@realtime` and `@deprecated`. The checker proves
+  `@no_panic`, `@deterministic`, `@grad`, `@target` and `@budget(steps = N)` only
+  for a function outside of a block. In a block they stop the build with
+  `KD2415`. Declare such a method with a receiver.
+- `@no_panic` before a function outside of a block does not look into the methods
+  that the function calls, in a block or with a receiver.
+
 ### Traits and impl blocks
 
 A trait names methods. An `impl` block gives these methods for one type, which
-can be a struct, an enum, a number type, `bool` or `str`. A bound such as
+can be a struct, an enum, a tuple, a number type, `bool` or `str`. A bound such as
 `T: Area` accepts the types that have an `impl`, and the function can then call
 the methods.
 
@@ -4144,16 +4232,168 @@ func Total<T: Area>(items: []T) -> i64 {
 
 | Message | Cause |
 |---|---|
-| `KD2801` | The `impl` block lacks a method of the trait |
+| `KD2801` | The `impl` block lacks a method of the trait that has no default |
 | `KD2802 type P does not satisfy trait bound Area` | A type argument without an `impl`. The message shows the first call that needs it |
-| `KD2803` | Two `impl` blocks of one trait for one type, or a call that can mean the method of two traits |
+| `KD2803` | Two `impl` blocks of one trait for one type, a name that a type has twice, or a call that can mean the method of two traits |
 | `KD2805` | A method whose parameters or result differ from the trait |
+
+### Default methods and trait functions without self
+
+A method with a body in a trait is a default. An `impl` that does not give the
+method gets the default, compiled for its type. A trait function without `self`
+is called on a type: `Dot.Unit()`, or `T.Unit()` in generic code whose bound has
+the function.
+
+~~~kuda
+pkg main
+
+trait Shape {
+    func Area(self: &Self) -> i64
+    func Unit() -> Self
+    func Name(self: &Self) -> str {
+        return "shape"
+    }
+    func Describe(self: &Self) uses /io/stdout:wo {
+        println("{} of {}, unit {}", self.Name(), self.Area(), Self.Unit().Area())
+    }
+}
+
+struct Dot {
+    x: i64,
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Dot {
+    func Area(self: &Dot) -> i64 {
+        return 0
+    }
+    func Unit() -> Dot {
+        return Dot.{ x: 5 }
+    }
+}
+
+impl Shape for Rect {
+    func Area(self: &Rect) -> i64 {
+        return self.w * self.h
+    }
+    func Unit() -> Rect {
+        return Rect.{ w: 1, h: 1 }
+    }
+    func Name(self: &Rect) -> str {
+        return "rect"
+    }
+}
+
+func Fresh<T: Shape>() -> T {
+    return T.Unit()
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let d: Dot = Fresh()
+    d.Describe()
+    let r = Rect.{ w: 3, h: 4 }
+    r.Describe()
+    return 0
+}
+~~~
+
+~~~text
+shape of 0, unit 0
+rect of 12, unit 1
+~~~
+
+A default calls the other methods of its trait, and those of the traits that its
+trait asks for. It has no fields to read, because each type has its own.
+
+If more than one declaration has the name of a call, the compiler takes the first
+of these that has one:
+
+1. the type itself, in a block or with a receiver
+2. a trait of the package that makes the call, or a bound of the function
+3. another trait
+
+Two traits in one of these steps stop the build with `KD2803`.
+
+### The bounds Eq and Ord
+
+`T: Eq` allows `==` and `!=` on values of `T`. `T: Ord` allows `<`, `<=`, `>` and
+`>=` too. The compiler answers these two bounds, so a type needs no `impl`.
+
+~~~kuda
+pkg main
+
+func Largest<T: Ord>(items: []T, least: T) -> T {
+    var best = least
+    for v in items {
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let xs: [3]i64 = [4, 11, 7]
+    let fs: [2]f64 = [0.5, -1.0]
+    println("{} {}", Largest(xs[..], 0), Largest(fs[..], 0.0))
+    return 0
+}
+~~~
+
+~~~text
+11 0.500000
+~~~
+
+| Type | `Eq` | `Ord` |
+|---|---|---|
+| Whole numbers, floats and enums without data or type parameters | yes | yes |
+| `str` and `[]u8` | yes | yes |
+| `bool` | yes | no |
+| Other slices whose elements compare, see "Comparisons of slices and text" | yes | no |
+| Slices of floats, structs, tuples, enums with data, arrays, optionals and references | no | no |
+
+- `@derive(Eq)` does not give a struct or an enum with data the operator `==`, so
+  such a type does not satisfy `Eq`.
+- A type that does not satisfy the bound stops the build with `KD2802` at the
+  first call that needs it.
+- A package that declares a trait of its own with the name `Eq` or `Ord` uses its
+  own. An `impl Eq for Rect` for the bound of the language gets `KD2415`.
+- Floats compare as in other code: NaN equals nothing, itself included.
+
+`std.collections` has `Contains(items, want)` for a type with `Eq` and
+`Max(items)` for a type with `Ord`.
 
 ### Type aliases
 
 `type Table = collections.Map<str, u32>` gives a type a second name. Both names
 mean the same type. An alias that leads back to itself stops the build with
 `KD2504`.
+
+An alias can have type parameters and const parameters, up to 16:
+
+~~~kuda
+import std.collections
+
+type Row<T> = []T
+type Table<V> = collections.Map<str, V>
+type Block<const N: usize> = [N]u8
+type Pair<T> = (T, T)
+
+func Sum(xs: Row<i64>) -> i64 {
+    var sum: i64 = 0
+    for x in xs { sum += x }
+    return sum
+}
+~~~
+
+`Table<u32>` and `collections.Map<str, u32>` are the same type, also in a message.
+`std.collections` uses `type SetSlot<T> = MapSlot<T, u8>` for the memory of a
+set. With `type Maybe<T> = Opt<T>` for a generic enum, `Maybe.Some(3)` is a value
+and `Maybe.Some(x)` a pattern where the type is known.
 
 ### The bytes of a value
 
@@ -4180,12 +4420,13 @@ result it is a plain `*u8`, whose only valid index is 0.
 
 Each of these stops the build with `KD2415` and its own text:
 
-- a struct or an enum with three or more parameters
-- a trait with type parameters, a trait method with type parameters, a method
-  body in a trait, and a trait function without `self`
-- `impl<T>`, and an `impl` block without a trait
-- a bound that no package declares, such as `T: Eq`
-- `type Items<T> = []T`
+- more than 16 parameters
+- a trait with type parameters, and a trait method with type parameters
+- an `impl` block for every type, as in `impl<T> Named for T`
+- a bound that no package declares, such as `T: Hash`
+- type arguments in an expression, as in `Box<i64>.New(1)`
+- `@no_panic`, `@deterministic`, `@grad`, `@target` and `@budget(steps = N)` in an
+  `impl` block or a trait
 - an `impl` for `u64` and another one for `usize` with different methods. These
   are one type in this compiler, and so are `i64` and `isize`. Two `impl` blocks
   with the same methods, as in `std.collections`, are accepted.
@@ -4256,6 +4497,10 @@ bob 7
 cy 30
 ann 41
 ~~~
+
+`r.run(request)` calls the function in the field `run`. If the type also has a
+method `run`, the call could mean both, so it stops the build with `KD2803`:
+give the field or the method another name.
 
 ### Which type to write
 
@@ -4900,7 +5145,7 @@ or `var`, a field, an array element, a type argument, an optional such as
 `?(usize, i64)` and a result that can fail such as `!(i64, bool)` or
 `(i64, bool) ! ReadErr`. Two tuple types are the same type if they have the
 same element types in the same order. `type Span = (usize, usize)` gives the
-type a second name.
+type a second name, and `type Pair<T> = (T, T)` names a tuple for each `T`.
 
 A tuple is a value. It has the size and the alignment of a struct with the
 same fields, goes through a call in the same way, and is copied when you
@@ -5113,8 +5358,8 @@ the address, so no arm with a number was ever taken.
 
 ### Generic enums
 
-An enum can take one or two type parameters. The place where the value goes
-names the types, as for a generic struct:
+An enum can take up to 16 type parameters. The place where the value goes names
+the types, as for a generic struct:
 
 ```kuda
 pkg main
@@ -5154,8 +5399,7 @@ code.
   `.Circle(r) if r == 5`.
 - A name for the data in one of several alternatives, such as
   `.Circle(r) | .Square(r)`.
-- A generic enum with three or more parameters, and a generic enum as an error
-  type.
+- A generic enum as an error type.
 - A default value or an attribute on the data of a variant, and more than 256
   parts in one variant.
 - A comparison of two values with `==` (`KD2015`). `@derive(Eq)` does not change

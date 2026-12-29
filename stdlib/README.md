@@ -57,6 +57,9 @@ parameters. For a change in this module:
 - Write a float of 2^63 or more as a product, and convert a float of that size to
   `u64` in two steps, as `StringBufAppendF64` does. The shipped compiler gets the
   literal and the conversion wrong.
+- `Contains(items, want)` and `Max(items)` show the bounds `T: Eq` and `T: Ord`,
+  which the compiler answers without an `impl`. Use them instead of one function
+  for each element type.
 - Add a call of each new public function to `scripts/test_kudac_collections.kd`.
   Its expected text is the output of the Go compiler.
 
