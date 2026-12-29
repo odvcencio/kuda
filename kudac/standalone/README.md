@@ -72,11 +72,14 @@ func residual(dst: []mut f32, delta: []f32) {
 }
 ```
 
-Each function becomes an entry with the same name. Pass one 64-bit device
+Each function becomes an entry with the same name. PTX reserves the name
+`_`, so give every function a name with at least one other character.
+Pass one 64-bit device
 pointer per slice in declaration order, followed by **one** unsigned 32-bit
 element count shared by every slice. For `residual`, pass `dst`, `delta` and
 the count. Provide disjoint buffers of that length, aligned to four bytes.
-Launch a one-dimensional grid with enough threads to cover the count.
+Use a one-dimensional grid of one-dimensional blocks. Launch at least
+as many threads as there are elements.
 Extra threads exit before loading data. Skip the launch for zero elements.
 
 Use one to sixteen `f32` slices with exactly one mutable slice. Each function
@@ -105,7 +108,7 @@ program under another name in the same folder and renames it at the end:
 the program. They have mode 644, less the umask. A build without `--seal` or
 `--facts` deletes an earlier `app.seal.json` or `app.facts.json` after the new
 program is published, so stale metadata never sits beside a rebuilt output. The
-three positional forms, `--target=wasm32`, `gopkg` and `native`, replace their
+positional forms, `--target=wasm32`, `gopkg`, `ptx` and `native`, replace their
 output and remove stale side files too.
 
 The build refuses an output that is a folder, a device or a pipe, and an output
