@@ -2330,8 +2330,9 @@ They need no flag:
 - It leaves out an index or division check when a stated rule proves that
   the check cannot fail.
 - It expands a very small function at its calls.
-- It handles 16 bytes per step in a loop that fills, copies, compares or
-  sums an array or slice.
+- It handles 16 bytes per step in a loop that fills, copies or compares an
+  array or slice (`sum` is retired per ADR-0013; short compares below 64 bytes
+  stay scalar per ADR-0015).
 
 Output for Linux/arm64 and macOS has all five, see "Speed of macOS programs".
 
@@ -2529,7 +2530,6 @@ Mac.
 | Fill | 44.8 ms | 4.9 ms | 5.2 ms | 5.2 ms |
 | Copy | 108.3 ms | 6.7 ms | 6.0 ms | 6.2 ms |
 | Compare | 134.6 ms | 10.6 ms | 57.7 ms | 58.6 ms |
-| Sum | 75.7 ms | 7.8 ms | 34.5 ms | 76.1 ms |
 
 GCC calls `memset` and `memcpy` for the first two. These use wider registers
 where the processor has them, so with 16 KiB of data they take half the time
@@ -2620,27 +2620,22 @@ the C program because the compiler expands the function into itself five deep.
 Vector code then takes the sieve from 100 ms to 83 ms, because the sieve fills
 an array of 4 million bytes, and changes the other four lines by less than 1%.
 
-[Vector code](#loops-that-handle-16-bytes-per-step) changes the four loops
-that have it. This table shows the best of 15 runs on the same Mac. Each
-program repeats its loop 400 times over 1 MiB, or 25,600 times over 16 KiB.
-The time includes the start of the program, about 2 ms:
+[Vector code](#loops-that-handle-16-bytes-per-step) changes the three loops
+that have it (`sum` is retired per ADR-0013). This table shows the best of 15
+runs on the same Mac. Each program repeats its loop 400 times over 1 MiB, or
+25,600 times over 16 KiB. The time includes the start of the program, about
+2 ms:
 
 | Loop | Data | One element at a time | Now | `cc -O2` | `cc -O2`, no vectors |
 | --- | --- | --- | --- | --- | --- |
 | Fill, `u8` | 1 MiB | 95.1 ms | 5.3 ms | 4.8 ms | 4.7 ms |
 | Copy, `u8` | 1 MiB | 191.4 ms | 8.5 ms | 6.7 ms | 6.9 ms |
 | Compare, `u8` | 1 MiB | 200.3 ms | 9.2 ms | 10.2 ms | 97.9 ms |
-| Sum, `u8` | 1 MiB | 102.4 ms | 9.2 ms | 19.5 ms | 97.5 ms |
-| Sum, `usize` | 1 MiB | 13.9 ms | 7.8 ms | 5.2 ms | 13.8 ms |
 | Fill, `u8` | 16 KiB | 95.3 ms | 5.1 ms | 4.9 ms | 4.9 ms |
 | Copy, `u8` | 16 KiB | 142.0 ms | 5.6 ms | 5.5 ms | 5.3 ms |
 | Compare, `u8` | 16 KiB | 190.8 ms | 9.3 ms | 9.8 ms | 93.7 ms |
-| Sum, `u8` | 16 KiB | 97.0 ms | 8.4 ms | 19.4 ms | 95.3 ms |
-| Sum, `usize` | 16 KiB | 13.6 ms | 7.0 ms | 4.5 ms | 13.7 ms |
 
-The C compiler calls `memset` and `memcpy` for a fill and a copy. With 16
-bytes per step the sum of `usize` over 1 MiB took 13.6 ms, about as long as one
-element at a time, so it takes 32.
+The C compiler calls `memset` and `memcpy` for a fill and a copy.
 
 Short loops: a copy of 16 bytes takes 2.6 ns instead of 6.6 ns, and a fill of
 64 bytes 2.8 ns instead of 17 ns. Below 16 bytes the time stays about the
