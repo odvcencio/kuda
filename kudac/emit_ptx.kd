@@ -9,6 +9,12 @@ const (
     KpMaxLocals: u32 = 16
     KpMaxExprDepth: u32 = 32
     KpMaxRegs: u32 = 32
+    KpByteLowerE: u8 = 101
+    KpByteUpperE: u8 = 69
+    KpBytePlus: u8 = 43
+    KpByteMinus: u8 = 45
+    KpByteZero: u8 = 48
+    KpByteNine: u8 = 57
 )
 
 var kp_len: u32
@@ -156,21 +162,32 @@ func kp_float(src: []u8, n: u32, reg: u32) -> bool {
     }
     let start = lw_start[n]
     let end = start + cst_size[n] - 3
-    // The scanner permits separators after the exponent marker. Match
-    // the native literal validator before DecimalBits skips underscores.
+    // Match native exponent rules (no underscores after e/E) and detect
+    // nonzero mantissas so FP32 underflow to zero fails closed.
+    var has_nonzero = false
     for i in start..end {
-        if src[i] == 101u8 || src[i] == 69u8 {
+        if src[i] == KpByteLowerE || src[i] == KpByteUpperE {
             var j = i + 1
-            if j < end && (src[j] == 43u8 || src[j] == 45u8) {
+            if j < end && (src[j] == KpBytePlus || src[j] == KpByteMinus) {
                 j += 1
             }
-            if j >= end || src[j] < 48u8 || src[j] > 57u8 {
+            if j >= end || src[j] < KpByteZero || src[j] > KpByteNine {
                 return false
             }
+            while j < end {
+                if src[j] < KpByteZero || src[j] > KpByteNine {
+                    return false
+                }
+                j += 1
+            }
+            break
+        }
+        if src[i] > KpByteZero && src[i] <= KpByteNine {
+            has_nonzero = true
         }
     }
     let bits = DecimalBits(src[start..end], false) as u32
-    if bits >= 0x7f800000u32 {
+    if bits >= 0x7f800000u32 || (has_nonzero && (bits & 0x7fffffffu32) == 0u32) {
         return false
     }
     kp_id("    mov.f32 %v", reg)
@@ -187,22 +204,26 @@ func kp_float(src: []u8, n: u32, reg: u32) -> bool {
 }
 
 // tanh.approx loses too much precision in the tails of GELU gradients.
-// For z = exp(-2*abs(x)), compute 1 - 2*z/(1+z) then restore the sign.
-// The exponent is nonpositive. The final FMA rounds once near saturation.
+// For |x| > 2^-3, compute 1 - 2*z/(1+z) with z = exp(-2*abs(x)) and restore
+// the sign. For |x| <= 2^-3, evaluate x*(1 + x^2*(-1/3 + 2/15*x^2)) to avoid
+// cancellation while preserving signed zero and subnormals.
 func kp_tanh(reg: u32) {
     kp_uses_tanh = true
-    kp_put("    {\n    .reg .f32 %z, %r;\n    .reg .pred %tiny;\n")
-    kp_id("    abs.f32 %z, %v", reg)
-    // For |x| <= 2^-12, tanh(x) rounds to x. Preserve signed zero
-    // and subnormals even when the exponential rounded to one.
-    kp_put(";\n    setp.le.f32 %tiny, %z, 0f39800000;\n")
+    kp_put("    {\n    .reg .f32 %x, %z, %r, %p;\n    .reg .pred %small;\n")
+    kp_id("    mov.f32 %x, %v", reg)
+    kp_put(";\n    abs.f32 %z, %x;\n")
+    kp_put("    setp.le.f32 %small, %z, 0f3e000000;\n")
     kp_put("    mul.rn.f32 %z, %z, 0fc038aa3b;\n    ex2.approx.f32 %z, %z;\n")
     kp_put("    add.rn.f32 %r, %z, 0f3f800000;\n    rcp.approx.f32 %r, %r;\n")
     kp_put("    add.rn.f32 %z, %z, %z;\n    neg.f32 %z, %z;\n")
     kp_put("    fma.rn.f32 %r, %z, %r, 0f3f800000;\n")
-    kp_id("    @!%tiny copysign.f32 %v", reg)
-    kp_id(", %v", reg)
-    kp_put(", %r;\n    }\n")
+    kp_put("    copysign.f32 %r, %x, %r;\n")
+    kp_put("    mul.rn.f32 %z, %x, %x;\n")
+    kp_put("    fma.rn.f32 %p, %z, 0f3e088889, 0fbeaaaaab;\n")
+    kp_put("    fma.rn.f32 %p, %z, %p, 0f3f800000;\n")
+    kp_put("    mul.rn.f32 %p, %x, %p;\n")
+    kp_id("    selp.f32 %v", reg)
+    kp_put(", %p, %r, %small;\n    }\n")
 }
 
 func kp_expr(src: []u8, n: u32, reg: u32, depth: u32) -> bool {
