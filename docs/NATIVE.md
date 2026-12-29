@@ -747,15 +747,15 @@ from its tape prints the same, and so does a failed check. A line without a
 call cannot be a stop. See
 [Look inside a replay](../kudac/standalone/README.md#look-inside-a-replay).
 
-For Linux/amd64 this compiler passes scalar arguments in registers, expands very
+This compiler passes scalar arguments in registers, expands very
 small functions at their calls, and leaves out an index or division check when
-it can prove that the check cannot fail. A loop that fills, copies, compares or
-sums bytes or integers handles 16 bytes per step. Programs for macOS on Apple
-Silicon get the same, with 32 bytes per step in some of these loops. The
-proofs and the vector code are on by default. `--simd=scalar` leaves out the
-vector code, and `--proof-opt=off` keeps every check and every loop as
-written. In the full `kuda` CLI `--proof-opt` takes no value and is off by
-default. See
+it can prove that the check cannot fail. A loop that fills, copies or compares
+bytes or integers handles 16 bytes per step, or 32 for fill and copy on arm64
+(short comparisons below 64 bytes stay scalar). This holds for Linux/amd64,
+Linux/arm64 and macOS on Apple Silicon. The proofs and the vector code are on
+by default. `--simd=scalar` leaves out the vector code, and `--proof-opt=off`
+keeps every check and every loop as written. In the full `kuda` CLI
+`--proof-opt` takes no value and is off by default. See
 [Speed of Linux/amd64 programs](../kudac/standalone/README.md#speed-of-linuxamd64-programs)
 and [Speed of macOS programs](../kudac/standalone/README.md#speed-of-macos-programs).
 
@@ -943,19 +943,23 @@ preview, run the suites against the compiler you want to test.
 ./codegen ./bin/kuda
 ./bin/kuda build -o ./vector scripts/test_kudac_vector.kd
 ./vector ./bin/kuda
+./bin/kuda build -o ./arm64 scripts/test_kudac_arm64.kd
+./arm64 ./bin/kuda
 ~~~
 
 The capacity suite generates packages of up to 1.1 MB in a temporary
 folder. It takes about 15 seconds on an x86-64 desktop.
 The darwin suite builds programs for macOS and checks the files, but runs
 none of them on Linux. The vector suite runs its programs on Linux/amd64 and
-counts the loops with vector code in the macOS build of each. "Check a build
+counts the loops with vector code in the Linux/arm64 and the macOS build of each. "Check a build
 on a Mac" in `kudac/standalone/README.md` runs the programs of both suites on
 a Mac.
 The verdict suite runs `check` and `build` on about 250 small packages and programs
 and compares the code, the position and the reason. It takes about 5 seconds.
 The seal, tape, where, error, facts, realtime, codegen, vector and standard library suites need a Linux/amd64
-host; the tape and standard library suites also need a loopback network. The seal suite skips
+host; the tape and standard library suites also need a loopback network. The arm64 suite compares
+programs for Linux/arm64 with those for Linux/amd64, and runs them if `KUDA_ARM64_RUNNER` holds the
+path of an emulator. See [Test these programs without an Arm machine](../kudac/standalone/README.md#test-these-programs-without-an-arm-machine). The seal suite skips
 the Landlock checks on a kernel older than 6.2. The first two suites passed on
 Linux AMD64 with an empty `PATH` for the native compiler and its programs. The
 feature suite also verified ARM64 ELF64 output. ARM64 execution was skipped
