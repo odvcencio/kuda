@@ -613,9 +613,26 @@ release just because it has the same protocol state.
 The scheduler interleaves the listed tasks' projected transitions. A
 busy permit blocks acquisition. Returning or failing resets a task to
 state zero. Every reachable combination must have a path back to all
-zeroes. This tests possible recovery. It cannot guarantee fairness,
-termination, correct channel initialization or progress on real I/O.
-Nested calls are summarized at the caller. Work inside unselected
+zeroes.
+
+Add `liveness strong` immediately after the schedule to require each
+instance to return to zero on every strongly fair run. A task enabled
+infinitely often must run infinitely often. This allows repeated
+competition for a permit. It does not require a task to choose each
+enabled branch. Each task must reach a nonzero state at least once
+in the search.
+
+For each instance the verifier removes its idle states, then looks for
+strongly connected components with a cycle. If every task enabled in
+the component has an internal move, a fair run can stay there forever.
+Otherwise it removes the states enabling tasks without an internal move
+and repeats. JSON reports `strong_fair_tasks` on success. The search
+fails if it needs more than 33,554,432 edge visits during decomposition.
+
+This guarantee covers the projected transitions. It assumes eventual
+completion of internal work and I/O, correct permit initialization and
+a fair runtime. It gives no time bound or guarantee of admission from
+idle. Nested calls are summarized at the caller. Work inside unselected
 functions, machine traps and unlisted effects are outside the proof.
 
 Use up to 8 permits, 2–8 scheduled instances, 127 checks, 64 states per
