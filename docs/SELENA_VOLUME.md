@@ -93,6 +93,46 @@ uniform variates to `sampleHG(forward,g,xi)`. It returns a unit direction
 in `xyz` and the phase density in `w`. A zero incident direction returns
 a zero vector.
 
+## Sample fog near a light
+
+Use `equiangular(light,direction,reach,xi)` to estimate single scattering
+along a camera ray. It concentrates samples near a point light, where
+inverse-square falloff makes the lighting change quickly. Pass the light
+position **relative to the ray origin**, a unit direction from the eye,
+the distance to the nearer surface or fog boundary and one uniform
+variate. The returned `vec2` contains distance and probability density
+per unit distance. Kuda's `selena.Equiangular` returns `[2]f64` in the
+same order.
+
+For a point light with radiant intensity `intensity`, this estimates
+the scattered radiance when both paths lie in the same homogeneous fog.
+Set `visibility` from a shadow ray between the sampled point and the light.
+
+```selena
+let light = lightPosition-origin
+let p = equiangular(light,direction,reach,xi)
+let toLight = light-direction*p.x
+let r2 = dot(toLight,toLight)
+if p.y > 0.0 && r2 > 0.0 {
+    let r = sqrt(r2)
+    let phase = phaseHG(dot(direction,toLight/r),g)
+    let tr = volumeTransmittance(sigmaT,p.x+r)
+    radiance = radiance+tr*sigmaS*intensity*(visibility*phase/(r2*p.y))
+}
+```
+
+The sample always lies on the segment. Divide by its density once.
+There is no escape probability or extra segment-length factor. For an
+area light, also account for the emitter's sampling density and cosine.
+
+Nonpositive or nonfinite `reach` returns zeros. The sampler switches to
+uniform distance with density `1/reach` if the light's perpendicular
+distance to the ray or the segment length is at most `1e-5` times the
+largest of `reach` and the absolute light coordinates. This avoids
+precision loss near the ray and for distant lights. Use a finite emitter
+when the ray can pass through the light itself. An ideal point source
+has a singular inverse-square integral on that ray.
+
 ## Estimate visibility with ratio tracking
 
 For a heterogeneous medium, choose a positive scalar bound `M` on every

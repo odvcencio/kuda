@@ -75,7 +75,10 @@ reflected paths. Each hit samples a light and a mixture of diffuse and
 density for [multiple importance sampling](SELENA_SAMPLING.md). Negative
 slopes in `pigment` select anisotropic conductors. Positive slopes select
 a dielectric over a tinted diffuse base. The speckles, veining and glaze
-come from [procedural fields](SELENA_FRACTALS.md).
+come from [procedural fields](SELENA_FRACTALS.md). The fog uses
+[equiangular sampling](SELENA_VOLUME.md) along each ray segment. It spends
+more samples near the selected point on the light and accounts for that
+choice in the estimated radiance.
 
 The [CPU integrator](../examples/selena/transport/reference.kd) uses
 double precision and the same sample dimensions. Keep the [CPU materials](../examples/selena/transport/surfaces.kd)
