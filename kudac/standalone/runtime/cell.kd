@@ -196,7 +196,39 @@ const (
     CellLimitNofile: u64 = 1024
     CellLimitAs: u64 = 2147483648
     CellTimedOut: i32 = 512
+    CellMaxU64: u64 = 0xffffffffffffffffu64
 )
+
+// Terminate a child process and reap it, reporting kill or wait4 failures.
+func cellKillAndWait(pid: usize) -> i64 {
+    let killed = sys(62, pid, 9, 0, 0, 0, 0)
+    if killed < 0 && killed != -3 {
+        return killed
+    }
+    var waited = sys(61, pid, 0, 0, 0, 0, 0)
+    while waited == -4 {
+        waited = sys(61, pid, 0, 0, 0, 0, 0)
+    }
+    if waited < 0 && waited != -10 {
+        return waited
+    }
+    return 0
+}
+
+func cellReapHolder(holder: i64, lifeWrite: i32) -> i64 {
+    fs_close(lifeWrite)
+    if holder <= 0 {
+        return 0
+    }
+    var waited = sys(61, holder as usize, 0, 0, 0, 0, 0)
+    while waited == -4 {
+        waited = sys(61, holder as usize, 0, 0, 0, 0, 0)
+    }
+    if waited < 0 && waited != -10 {
+        return waited
+    }
+    return 0
+}
 
 // Clamp one resource limit to at most ceiling without raising an existing hard limit.
 func cellClampLimit(resource: usize, ceiling: u64) -> i64 {
@@ -320,7 +352,8 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms:
         n = sys(0, word[0] as usize, (&reason) as usize, 8, 0, 0, 0)
     }
     if n != 0 {
-        cancelChild(pid as usize)
+        let _killErr = cellKillAndWait(pid as usize)
+        let _holdErr = cellReapHolder(holder, life[1])
         if n == 8 && reason > 0 {
             fail reason as i32
         }
@@ -333,10 +366,16 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms:
             rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
         }
         if rc < 0 {
+            let _holdErr = cellReapHolder(holder, life[1])
             fail(0 - rc) as i32
         }
     } else {
-        let deadline = clock_mono_ns() + timeout_ms * 1000000
+        let now0 = clock_mono_ns()
+        let span = timeout_ms * 1000000
+        var deadline = CellMaxU64
+        if span <= CellMaxU64 - now0 {
+            deadline = now0 + span
+        }
         var done = false
         while !done {
             let rc = sys(61, pid as usize, (&status) as usize, 1, 0, 0, 0)
@@ -344,10 +383,7 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms:
                 continue
             }
             if rc < 0 {
-                fs_close(life[1])
-                if holder > 0 {
-                    while sys(61, holder as usize, 0, 0, 0, 0, 0) == -4 {}
-                }
+                let _holdErr = cellReapHolder(holder, life[1])
                 fail(0 - rc) as i32
             }
             if rc > 0 {
@@ -355,10 +391,13 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms:
             } else {
                 let now = clock_mono_ns()
                 if now >= deadline {
-                    cancelChild(pid as usize)
-                    fs_close(life[1])
-                    if holder > 0 {
-                        while sys(61, holder as usize, 0, 0, 0, 0, 0) == -4 {}
+                    let killErr = cellKillAndWait(pid as usize)
+                    let holdErr = cellReapHolder(holder, life[1])
+                    if killErr < 0 {
+                        fail(0 - killErr) as i32
+                    }
+                    if holdErr < 0 {
+                        fail(0 - holdErr) as i32
                     }
                     return CellTimedOut
                 }
@@ -371,9 +410,9 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms:
         }
     }
     // Wait until the namespace is gone, with everything that is still in it.
-    fs_close(life[1])
-    if holder > 0 {
-        while sys(61, holder as usize, 0, 0, 0, 0, 0) == -4 {}
+    let holdErr = cellReapHolder(holder, life[1])
+    if holdErr < 0 {
+        fail(0 - holdErr) as i32
     }
     if (status & 127) != 0 {
         return 256 + (status & 127)

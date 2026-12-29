@@ -86,11 +86,11 @@ func formatSha256Hex(mut out: []mut u8) {
 }
 
 func hexNibble(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 {
-        return (b - 48u8) as i32
+    if b >= ByteZero && b <= ByteNine {
+        return (b - ByteZero) as i32
     }
-    if b >= 97u8 && b <= 102u8 {
-        return (b - 87u8) as i32
+    if b >= ByteLowerA && b <= ByteLowerF {
+        return (b - ByteLowerA + 10u8) as i32
     }
     return -1
 }
@@ -114,8 +114,14 @@ func readSealHash(text: str, mut expected: []mut u32) -> bool {
     if str.slice(text, prefixAt, prefixAt + SealHashPrefix.len) != SealHashPrefix {
         return false
     }
-    // Reject duplicate "seal_sha256" keys anywhere earlier in the record.
+    // Reject backslash escapes and duplicate "seal_sha256" keys earlier in the
+    // record so escaped forms like "\u0073eal_sha256" cannot duplicate the key.
     let earlier = str.slice(text, 0, prefixAt)
+    for i in 0..earlier.len {
+        if earlier[i] == ByteBackslash {
+            return false
+        }
+    }
     if str.contains(earlier, SealHashKey) {
         return false
     }
@@ -168,7 +174,9 @@ func verifySealDigest(fd: i32, loadEnd: usize, manifestBody: []u8, expected: []u
         kudac.pkg_sha256_update(buf[0..take])
         off += take
     }
-    kudac.pkg_sha256_final()
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
     var diff: u32 = 0u32
     for i in 0..8 {
         diff |= kudac.pkg_sha_word(i as u32) ^ expected[i]
@@ -198,7 +206,9 @@ func sealRecord(text: []u8) {
     kudac.pkg_sha256_update(lenBytes)
     kudac.pkg_sha256_update(body)
     kudac.pkg_sha256_update(image[0..pc])
-    kudac.pkg_sha256_final()
+    if !kudac.pkg_sha256_final() {
+        problem("--seal: digest input too large")
+    }
     var digestHex: [64]u8
     formatSha256Hex(digestHex)
     let at = pc
@@ -242,6 +252,10 @@ func littleEndian(data: []u8, at: usize, width: usize) -> usize {
     return x
 }
 
+func validSectionEntry(table: []u8, base: usize, nameKind: usize, from: usize, size: usize) -> bool {
+    return littleEndian(table, base, 8) == nameKind && littleEndian(table, base + 8, 8) == 0 && littleEndian(table, base + 16, 8) == 0 && littleEndian(table, base + 24, 8) == from && littleEndian(table, base + 32, 8) == size && littleEndian(table, base + 40, 8) == 0 && littleEndian(table, base + 48, 8) == 1 && littleEndian(table, base + 56, 8) == 0
+}
+
 // The manifest in a program, or "" if the file does not have exactly the
 // sections and program-header layout that sealRecord writes. A search for a
 // text would not do: other programs, such as this compiler, contain the same
@@ -251,6 +265,7 @@ func sealOf(fd: i32) -> str uses /fs:ro {
     var phdrs: [168]u8
     var table: [192]u8
     var names: [22]u8 // SealNames
+    var pad: [8]u8
     sealLoadEnd = 0
     let whole = fs.fsize(fd)
     if whole.err != 0 || !readAt(fd, 0, head) {
@@ -265,17 +280,17 @@ func sealOf(fd: i32) -> str uses /fs:ro {
     if size < SealMinLoadEnd || !readAt(fd, 64, phdrs) {
         return ""
     }
-    // ph0 must be PT_LOAD starting at file offset 0; ph1 (BSS) and ph2
+    // ph0 must be PT_LOAD starting at file offset 0; ph1 (PT_LOAD BSS) and ph2
     // (PT_GNU_STACK) must carry no file bytes so nothing outside [0..loadEnd]
     // is mapped by the kernel.
     let loadEnd = littleEndian(phdrs, 32, 8)
     if littleEndian(phdrs, 0, 4) != 1 || littleEndian(phdrs, 8, 8) != 0 || loadEnd < SealMinLoadEnd {
         return ""
     }
-    if littleEndian(phdrs, 56 + 32, 8) != 0 || littleEndian(phdrs, 112, 4) != 0x6474e551 || littleEndian(phdrs, 112 + 32, 8) != 0 {
+    if littleEndian(phdrs, 56, 4) != 1 || littleEndian(phdrs, 56 + 32, 8) != 0 || littleEndian(phdrs, 112, 4) != 0x6474e551 || littleEndian(phdrs, 112 + 32, 8) != 0 {
         return ""
     }
-    if at > size || size - at != table.len || !readAt(fd, at, table) {
+    if at % 8 != 0 || at > size || size - at != table.len || !readAt(fd, at, table) {
         return ""
     }
     for i in 0..64 {
@@ -286,14 +301,28 @@ func sealOf(fd: i32) -> str uses /fs:ro {
     let from = littleEndian(table, 88, 8)
     let length = littleEndian(table, 96, 8)
     let strings = littleEndian(table, 152, 8)
-    if littleEndian(table, 64, 8) != 0x100000001 || littleEndian(table, 128, 8) != 0x30000000c {
-        return ""
-    }
     if from != loadEnd || length == 0 || length > SealLimit || from > at || length > at - from {
         return ""
     }
-    if strings != from + length || littleEndian(table, 160, 8) != names.len || strings > at || names.len > at - strings || at - (strings + names.len) >= 8 {
+    if !validSectionEntry(table, 64, 0x100000001, from, length) || !validSectionEntry(table, 128, 0x30000000c, strings, names.len) {
         return ""
+    }
+    if strings != from + length || strings > at || names.len > at - strings {
+        return ""
+    }
+    let padLen = at - (strings + names.len)
+    if padLen >= 8 {
+        return ""
+    }
+    if padLen > 0 {
+        if !readAt(fd, strings + names.len, pad[0..padLen]) {
+            return ""
+        }
+        for i in 0..padLen {
+            if pad[i] != 0u8 {
+                return ""
+            }
+        }
     }
     if !readAt(fd, strings, names) || names[0..names.len].as_str() != SealNames || !readAt(fd, from, sealData[0..length]) {
         return ""
@@ -535,10 +564,10 @@ func parseTimeoutMs(raw: str) -> u64 {
     var value: u64 = 0u64
     for i in 0..raw.len {
         let ch = raw[i]
-        if ch < 48u8 || ch > 57u8 {
+        if ch < ByteZero || ch > ByteNine {
             return 0u64
         }
-        let digit = (ch - 48u8) as u64
+        let digit = (ch - ByteZero) as u64
         if value > (CellMaxTimeoutMs - digit) / 10u64 {
             return 0u64
         }

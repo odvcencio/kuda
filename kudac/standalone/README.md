@@ -1174,8 +1174,14 @@ nothing. Without Landlock, a program that does not declare `/fs:rw` also needs
 
 - A program with any `/net` permission uses the network of the host, also its
   local services. `/net/udp:rw` gives as much as `/net:rw`.
-- There is no limit on memory, processor time, processes or disk space.
-- The program installs its seal itself. `cell-run` does not check that it did.
+- There is no limit on disk space. `cell-run` applies baseline `setrlimit`
+  caps before `execve` (`RLIMIT_NOFILE=1024`, `RLIMIT_AS=2 GiB`,
+  `RLIMIT_NPROC=4096`, clamped without raising inherited hard limits) and
+  supports `--timeout=<ms>` (exit status `124` on expiry).
+- `.kuda.seal` carries a domain-separated `seal_sha256` binding the manifest
+  body and the loadable ELF segment; `cell-run` verifies it from the open file
+  descriptor before launch, though the program still installs its own seccomp
+  filter at startup.
 - Standard output and standard error always pass, also a terminal. The program
   has a session of its own, so that terminal is not its controlling terminal
   and it cannot put input into it. A Ctrl-C therefore reaches `cell-run`, and
