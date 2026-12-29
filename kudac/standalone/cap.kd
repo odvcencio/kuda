@@ -232,6 +232,9 @@ func capConstValue(name: str) -> u64 {
     if name == "CAP_GPU_RW" {
         return CapGpuRw
     }
+    if name == "CAP_ISOLATE" {
+        return CapIsolate
+    }
     capConstFound = false
     return 0
 }
@@ -349,6 +352,236 @@ func recordCapLocalMask(id: usize, from: usize, to: usize) {
     pos = saved
 }
 
+// Enforce monotonic attenuation of a capability mask (with CAP_ISOLATE excluded)
+// against the enclosing scope, main uses, and current function uses.
+func checkCapAttenuation(mask: u64, maskAt: usize, label: str) {
+    if capScopeDepth > 0 {
+        let scopeMask = currentCapScope()
+        if (mask & ~scopeMask) != 0 {
+            errorAt(maskAt, join("KD4201 ", label, join(" escalation: scope denies ", capMaskText(mask & ~scopeMask), "")))
+        }
+    }
+    if !testing && !wholePackage && !wholeLibrary {
+        let mainMask = declCapMask(lookup(root, "main"))
+        if (mask & ~mainMask) != 0 {
+            errorAt(maskAt, join("KD4201 ", label, join(" escalation: main lacks ", capMaskText(mask & ~mainMask), " in uses")))
+        }
+        if lambdaCapDepth == 0 && currentFn != 0 && !hiddenRoutine(currentFn) {
+            let curDecl = funcs[currentFn].decl
+            if declHasUses(curDecl) {
+                let fnMask = declCapMask(curDecl)
+                if (mask & ~fnMask) != 0 {
+                    errorAt(maskAt, join("KD4201 ", label, join(" escalation: function lacks ", capMaskText(mask & ~fnMask), " in uses")))
+                }
+            }
+        }
+    }
+}
+
+func emitRforkIsolate(mask: u64) {
+    let enterFn = routine(systemNS, "isolateEnter")
+    let waitFn = routine(systemNS, "isolateWait")
+    let finishFn = routine(systemNS, "isolateFinish")
+    let pidSlot = slot(8)
+    let waitSlot = slot(8)
+    let maskArgs: [1]Argument = [Argument.{ ty: U64, kept: true, op: constant(mask as usize) }]
+    let er = emitCall(enterFn, maskArgs, 0)
+    loadValue(er)
+    save(pidSlot)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let notChild = jump(5)
+    body()
+    if reached() {
+        let zeroArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: constant(0) }]
+        let _fr = emitCall(finishFn, zeroArgs, 0)
+        drop()
+    }
+    here(notChild)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let forkErr = jump(12)
+    let pidArgs: [1]Argument = [Argument.{ ty: I64, kept: true, op: loaded(inFrame(pidSlot), I64) }]
+    let wr = emitCall(waitFn, pidArgs, 0)
+    loadValue(wr)
+    save(waitSlot)
+    compareNumber(inFrame(waitSlot), 0, 4)
+    let ok = jump(4)
+    here(forkErr)
+    let failArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: constant(71) }]
+    let _ff = emitCall(finishFn, failArgs, 0)
+    drop()
+    here(ok)
+}
+
+func emitDirectZeroI32Call(fnSlot: usize) {
+    drop()
+    if arm64 {
+        loadWord(ArmPlace, inFrame(fnSlot))
+        arm(0xd63f0200) // blr x16
+    } else if taping {
+        loadWord(0, inFrame(fnSlot))
+        byte(232)
+        int32(throughPC - pc - 4)
+    } else {
+        loadWord(0, inFrame(fnSlot))
+        raw(b"\xff\xd0") // call rax
+    }
+    noteCall()
+}
+
+func emitOsIsolate() -> usize {
+    let callAt = pos - 1
+    needSym(SymLParen)
+    let maskAt = pos
+    capMaskEvalOk = true
+    let rawMask = capEvalOr(true)
+    if !capMaskEvalOk || !isSym(SymComma) {
+        errorAt(maskAt, "KD4201 os.isolate mask must be a constant capability mask expression")
+    }
+    let mask = rawMask & ~CapIsolate
+    checkCapAttenuation(mask, maskAt, "os.isolate")
+    needSym(SymComma)
+    let fnAt = pos
+    var isDirect = false
+    var directFn: usize = 0
+    if tokens[fnAt].kind == 1 && localIDTok(fnAt) == 0 {
+        let saved = pos
+        pos += 1
+        let d = qualifiedTok(namespace, fnAt)
+        if d != 0 && decls[d].kind == Function && (isSym(SymRParen) || isSym(SymComma)) {
+            if decls[d].ns == systemNS || decls[d].ns == netNS || decls[d].body == 0 {
+                errorAt(fnAt, "KD2015 os.isolate cannot invoke a built-in function")
+            }
+            if isGeneric(d) {
+                errorAt(fnAt, "KD2015 os.isolate cannot invoke a generic function")
+            }
+            let f = instance(d, noTypes)
+            if funcs[f].args != 0 || funcs[f].result != I32 {
+                errorAt(fnAt, "KD2015 os.isolate expects a function of type func() -> i32")
+            }
+            directFn = f
+            isDirect = true
+        } else {
+            pos = saved
+        }
+    }
+    let fnSlot = slot(8)
+    if isDirect {
+        takeAddress(directFn)
+        save(fnSlot)
+    } else {
+        var noneParts: [1]usize
+        let wantTy = callableType(noneParts[0..0], I32, 0)
+        let ft = value(wantTy)
+        if !callable(ft) || signatures[signatureOf(ft)].count != 0 || signatures[signatureOf(ft)].result != I32 {
+            errorAt(fnAt, "KD2015 os.isolate expects a function of type func() -> i32")
+        }
+        save(fnSlot)
+        noteValued()
+        indirectCall[currentFn] = true
+        indirectCall[stubFn] = true
+    }
+    takeSym(SymComma)
+    needSym(SymRParen)
+    let pipeOpenFn = routine(systemNS, "isolatePipeOpen")
+    let pipeWriteFn = routine(systemNS, "isolatePipeWriteI32")
+    let pipeReadFn = routine(systemNS, "isolatePipeReadI32")
+    let closeFn = routine(systemNS, "isolateClose")
+    let enterFn = routine(systemNS, "isolateEnter")
+    let waitFn = routine(systemNS, "isolateWait")
+    let finishFn = routine(systemNS, "isolateFinish")
+    let fdsSlot = slot(8)
+    let pidSlot = slot(8)
+    let waitSlot = slot(8)
+    let resSlot = slot(8)
+    let valSlot = slot(8)
+    let pipeReady = slot(funcs[pipeOpenFn].size)
+    let fdsParam = formal[funcs[pipeOpenFn].firstArg]
+    // fds slice descriptor { ptr = &fdsSlot, len = 2 } stored straight into pipeOpen's arg block.
+    addr(fdsSlot)
+    save(pipeReady - fdsParam.offset)
+    imm(2)
+    save(pipeReady - fdsParam.offset - 8)
+    let _p = callAt
+    let pipeArgs: [1]Argument = [Argument.{ ty: sliceType(I32, true), stored: true }]
+    let pr = emitCall(pipeOpenFn, pipeArgs, pipeReady)
+    loadValue(pr)
+    save(resSlot)
+    compareNumber(inFrame(resSlot), 0, 4)
+    let pipeFail = jump(12)
+    let maskArgs: [1]Argument = [Argument.{ ty: U64, kept: true, op: constant(mask as usize) }]
+    let er = emitCall(enterFn, maskArgs, 0)
+    loadValue(er)
+    save(pidSlot)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let notChild = jump(5)
+    // Child path
+    let rfdArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let _c0 = emitCall(closeFn, rfdArgs, 0)
+    emitDirectZeroI32Call(fnSlot)
+    save(valSlot)
+    let wArgs: [2]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }, Argument.{ ty: I32, kept: true, op: loaded(inFrame(valSlot), I32) }]
+    let _wr = emitCall(pipeWriteFn, wArgs, 0)
+    let zArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: constant(0) }]
+    let _fi = emitCall(finishFn, zArgs, 0)
+    drop()
+    // Parent or fork error
+    here(notChild)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let forkErr = jump(12)
+    // Parent path
+    let cwArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }]
+    let _c1 = emitCall(closeFn, cwArgs, 0)
+    let pidArgs: [1]Argument = [Argument.{ ty: I64, kept: true, op: loaded(inFrame(pidSlot), I64) }]
+    let wt = emitCall(waitFn, pidArgs, 0)
+    loadValue(wt)
+    save(waitSlot)
+    compareNumber(inFrame(waitSlot), 0, 4)
+    let childBad = jump(5)
+    // Child exited 0: read i32 from pipe
+    let rdArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let rv = emitCall(pipeReadFn, rdArgs, 0)
+    loadValue(rv)
+    save(resSlot)
+    let doneRead = jump(0)
+    // Child failed or killed by signal
+    here(childBad)
+    let crArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let _c2 = emitCall(closeFn, crArgs, 0)
+    compareNumber(inFrame(waitSlot), 0, 4)
+    let killed = jump(12)
+    // Positive exit code -> -(128 + code)
+    drop()
+    load(0, inFrame(waitSlot), I32)
+    arith(0, 0, constant(128), true)
+    if arm64 {
+        arm(0x4b0003e0) // neg w0, w0
+    } else {
+        raw(b"\xf7\xd8") // neg eax
+    }
+    save(resSlot)
+    let doneExit = jump(0)
+    here(killed)
+    load(0, inFrame(waitSlot), I32)
+    save(resSlot)
+    let doneSig = jump(0)
+    // Fork error
+    here(forkErr)
+    let fe0Args: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let _fc0 = emitCall(closeFn, fe0Args, 0)
+    let fe1Args: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }]
+    let _fc1 = emitCall(closeFn, fe1Args, 0)
+    load(0, inFrame(pidSlot), I32)
+    save(resSlot)
+    here(pipeFail)
+    here(doneRead)
+    here(doneExit)
+    here(doneSig)
+    drop()
+    load(0, inFrame(resSlot), I32)
+    place = false
+    return I32
+}
+
 // --- Native scoped rfork(mask) { body } ---
 func rforkStmt() {
     pos += 1
@@ -357,35 +590,20 @@ func rforkStmt() {
     let maskAt = pos
     let end = tokens[open].mate
     capMaskEvalOk = true
-    let mask = capEvalOr(true)
+    let rawMask = capEvalOr(true)
     if !capMaskEvalOk || pos != end {
         errorAt(maskAt, "KD4201 rfork mask must be a constant capability mask expression")
     }
     needSym(SymRParen)
-    // Enforce monotonic attenuation against enclosing scope and function/main uses.
-    if capScopeDepth > 0 {
-        let scopeMask = currentCapScope()
-        if (mask & ~scopeMask) != 0 {
-            errorAt(maskAt, join("KD4201 rfork escalation: scope denies ", capMaskText(mask & ~scopeMask), ""))
-        }
-    }
-    if !testing && !wholePackage && !wholeLibrary {
-        let mainMask = declCapMask(lookup(root, "main"))
-        if (mask & ~mainMask) != 0 {
-            errorAt(maskAt, join("KD4201 rfork escalation: main lacks ", capMaskText(mask & ~mainMask), " in uses"))
-        }
-        if lambdaCapDepth == 0 && currentFn != 0 && !hiddenRoutine(currentFn) {
-            let curDecl = funcs[currentFn].decl
-            if declHasUses(curDecl) {
-                let fnMask = declCapMask(curDecl)
-                if (mask & ~fnMask) != 0 {
-                    errorAt(maskAt, join("KD4201 rfork escalation: function lacks ", capMaskText(mask & ~fnMask), " in uses"))
-                }
-            }
-        }
-    }
+    let isolated = (rawMask & CapIsolate) != 0
+    let mask = rawMask & ~CapIsolate
+    checkCapAttenuation(mask, maskAt, "rfork")
     pushCapScope(mask)
-    body()
+    if isolated {
+        emitRforkIsolate(mask)
+    } else {
+        body()
+    }
     popCapScope()
 }
 

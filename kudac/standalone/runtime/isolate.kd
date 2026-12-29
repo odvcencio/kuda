@@ -1,0 +1,306 @@
+pkg system
+
+// Pure-Kuda, stack-only Linux kernel isolation helpers for rfork(CAP_ISOLATE | ...)
+// and os.isolate(mask, fn) -> i32.
+//
+// Invariants:
+//   - Zero global vars (0 B .bss).
+//   - Zero heap / mmap calls.
+//   - Fail-closed: if prctl(PR_SET_NO_NEW_PRIVS) or seccomp(SECCOMP_SET_MODE_FILTER)
+//     fails in the child, exit_group(71) immediately. On non-Linux hosts, return -38.
+const (
+    IsoCapFsRo: u64 = 2
+    IsoCapFsWo: u64 = 4
+    IsoCapNetAll: u64 = 0xfff0
+    IsoCapProcExec: u64 = 65536
+    IsoPrSetNoNewPrivs: usize = 38
+    IsoSeccompSetModeFilter: usize = 1
+    IsoAuditArchX86_64: u32 = 0xc000003e
+    IsoAuditArchAarch64: u32 = 0xc00000b7
+    IsoSeccompRetKillProcess: u32 = 0x80000000
+    IsoSeccompRetAllow: u32 = 0x7fff0000
+    IsoBpfLdWAbs: u16 = 0x20
+    IsoBpfJmpJeqK: u16 = 0x15
+    IsoBpfRetK: u16 = 0x06
+    IsoOCloexec: usize = 0x80000
+    IsoLandlockVersionFlag: usize = 1
+    IsoLandlockAbi1WriteMask: u64 = 0x1ff2
+    IsoLandlockAccessRefer: u64 = 1u64 << 13
+    IsoLandlockAccessTruncate: u64 = 1u64 << 14
+)
+
+func isoBpfStmt(code: u16, k: u32) -> u64 {
+    return (code as u64) | ((k as u64) << 32)
+}
+
+func isoBpfJump(code: u16, k: u32, jt: u8, jf: u8) -> u64 {
+    return (code as u64) | ((jt as u64) << 16) | ((jf as u64) << 24) | ((k as u64) << 32)
+}
+
+func isoPush(mut list: []mut u32, count: usize, nr: u32) -> usize {
+    if count < list.len {
+        list[count] = nr
+        return count + 1
+    }
+    return count
+}
+
+func isoApplyLandlockReadOnly() {
+    let abi = sys(444, 0, 0, IsoLandlockVersionFlag, 0, 0, 0)
+    if abi < 1 {
+        return
+    }
+    var fsMask: u64 = IsoLandlockAbi1WriteMask
+    if abi >= 2 {
+        fsMask |= IsoLandlockAccessRefer
+    }
+    if abi >= 3 {
+        fsMask |= IsoLandlockAccessTruncate
+    }
+    var attr: [1]u64 = [fsMask]
+    let rs = sys(444, (&attr[0]) as usize, 8, 0, 0, 0, 0)
+    if rs < 0 {
+        return
+    }
+    sys(446, rs as usize, 0, 0, 0, 0, 0)
+    sys(3, rs as usize, 0, 0, 0, 0, 0)
+}
+
+func isoInstallFilter(mask: u64) -> bool {
+    if sys(157, IsoPrSetNoNewPrivs, 1, 0, 0, 0, 0) < 0 {
+        return false
+    }
+    let hasNet = (mask & IsoCapNetAll) != 0
+    let hasExec = (mask & IsoCapProcExec) != 0
+    let hasFsRead = (mask & IsoCapFsRo) != 0
+    let hasFsWrite = (mask & IsoCapFsWo) != 0
+    let hasFsAny = hasFsRead || hasFsWrite
+    if hasFsAny && !hasFsWrite {
+        isoApplyLandlockReadOnly()
+    }
+    var blocked: [48]u32
+    var n: usize = 0
+    var arch: u32 = IsoAuditArchX86_64
+    if os_arm64() {
+        arch = IsoAuditArchAarch64
+        // Always block dangerous admin syscalls (aarch64).
+        n = isoPush(blocked, n, 117) // ptrace
+        n = isoPush(blocked, n, 40) // mount
+        n = isoPush(blocked, n, 39) // umount2
+        n = isoPush(blocked, n, 280) // bpf
+        n = isoPush(blocked, n, 105) // init_module
+        n = isoPush(blocked, n, 104) // kexec_load
+        n = isoPush(blocked, n, 142) // reboot
+        n = isoPush(blocked, n, 146) // setuid
+        n = isoPush(blocked, n, 144) // setgid
+        if !hasNet {
+            n = isoPush(blocked, n, 198) // socket
+            n = isoPush(blocked, n, 203) // connect
+            n = isoPush(blocked, n, 200) // bind
+            n = isoPush(blocked, n, 201) // listen
+            n = isoPush(blocked, n, 202) // accept
+            n = isoPush(blocked, n, 242) // accept4
+            n = isoPush(blocked, n, 206) // sendto
+            n = isoPush(blocked, n, 207) // recvfrom
+            n = isoPush(blocked, n, 199) // socketpair
+        }
+        if !hasExec {
+            n = isoPush(blocked, n, 221) // execve
+            n = isoPush(blocked, n, 281) // execveat
+            n = isoPush(blocked, n, 220) // clone
+            n = isoPush(blocked, n, 435) // clone3
+        }
+        if !hasFsAny {
+            n = isoPush(blocked, n, 56) // openat
+            n = isoPush(blocked, n, 437) // openat2
+        }
+        if !hasFsWrite {
+            n = isoPush(blocked, n, 35) // unlinkat
+            n = isoPush(blocked, n, 38) // renameat
+            n = isoPush(blocked, n, 276) // renameat2
+            n = isoPush(blocked, n, 34) // mkdirat
+            n = isoPush(blocked, n, 53) // fchmodat
+            n = isoPush(blocked, n, 54) // fchownat
+            n = isoPush(blocked, n, 37) // linkat
+            n = isoPush(blocked, n, 36) // symlinkat
+        }
+    } else {
+        // Always block dangerous admin syscalls (x86_64).
+        n = isoPush(blocked, n, 101) // ptrace
+        n = isoPush(blocked, n, 165) // mount
+        n = isoPush(blocked, n, 166) // umount2
+        n = isoPush(blocked, n, 321) // bpf
+        n = isoPush(blocked, n, 175) // init_module
+        n = isoPush(blocked, n, 246) // kexec_load
+        n = isoPush(blocked, n, 169) // reboot
+        n = isoPush(blocked, n, 105) // setuid
+        n = isoPush(blocked, n, 106) // setgid
+        if !hasNet {
+            n = isoPush(blocked, n, 41) // socket
+            n = isoPush(blocked, n, 42) // connect
+            n = isoPush(blocked, n, 49) // bind
+            n = isoPush(blocked, n, 50) // listen
+            n = isoPush(blocked, n, 43) // accept
+            n = isoPush(blocked, n, 288) // accept4
+            n = isoPush(blocked, n, 44) // sendto
+            n = isoPush(blocked, n, 45) // recvfrom
+            n = isoPush(blocked, n, 53) // socketpair
+        }
+        if !hasExec {
+            n = isoPush(blocked, n, 59) // execve
+            n = isoPush(blocked, n, 322) // execveat
+            n = isoPush(blocked, n, 57) // fork
+            n = isoPush(blocked, n, 58) // vfork
+            n = isoPush(blocked, n, 56) // clone
+            n = isoPush(blocked, n, 435) // clone3
+        }
+        if !hasFsAny {
+            n = isoPush(blocked, n, 2) // open
+            n = isoPush(blocked, n, 257) // openat
+            n = isoPush(blocked, n, 437) // openat2
+        }
+        if !hasFsWrite {
+            n = isoPush(blocked, n, 85) // creat
+            n = isoPush(blocked, n, 87) // unlink
+            n = isoPush(blocked, n, 263) // unlinkat
+            n = isoPush(blocked, n, 82) // rename
+            n = isoPush(blocked, n, 264) // renameat
+            n = isoPush(blocked, n, 316) // renameat2
+            n = isoPush(blocked, n, 83) // mkdir
+            n = isoPush(blocked, n, 258) // mkdirat
+            n = isoPush(blocked, n, 84) // rmdir
+            n = isoPush(blocked, n, 90) // chmod
+            n = isoPush(blocked, n, 268) // fchmodat
+            n = isoPush(blocked, n, 92) // chown
+            n = isoPush(blocked, n, 260) // fchownat
+            n = isoPush(blocked, n, 86) // link
+            n = isoPush(blocked, n, 265) // linkat
+            n = isoPush(blocked, n, 88) // symlink
+            n = isoPush(blocked, n, 266) // symlinkat
+        }
+    }
+    var filter: [64]u64
+    var flen: usize = 0
+    // Verify syscall architecture matches the binary's ABI.
+    filter[flen] = isoBpfStmt(IsoBpfLdWAbs, 4) // offsetof(seccomp_data, arch)
+    flen += 1
+    filter[flen] = isoBpfJump(IsoBpfJmpJeqK, arch, 1, 0)
+    flen += 1
+    filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+    flen += 1
+    filter[flen] = isoBpfStmt(IsoBpfLdWAbs, 0) // offsetof(seccomp_data, nr)
+    flen += 1
+    for i in 0..n {
+        let jt = (n - i) as u8
+        filter[flen] = isoBpfJump(IsoBpfJmpJeqK, blocked[i], jt, 0)
+        flen += 1
+    }
+    filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+    flen += 1
+    filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+    flen += 1
+    var prog: [2]u64 = [flen as u64, (&filter[0]) as u64]
+    return sys(317, IsoSeccompSetModeFilter, 0, (&prog[0]) as usize, 0, 0, 0) == 0
+}
+
+func isolateEnter(mask: u64) -> i64 {
+    if os_darwin() || os_windows() {
+        return -38
+    }
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid != 0 {
+        return pid
+    }
+    if !isoInstallFilter(mask) {
+        isolateFinish(71)
+    }
+    return 0
+}
+
+func isolateWait(pid: i64) -> i32 {
+    if os_darwin() || os_windows() {
+        return -38
+    }
+    if pid <= 0 {
+        return -22
+    }
+    var status: i32
+    var rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    while rc == -4 {
+        rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    }
+    if rc < 0 {
+        return rc as i32
+    }
+    if (status & 127) != 0 {
+        return 0 - (status & 127)
+    }
+    return (status >> 8) & 255
+}
+
+func isolateFinish(code: i32) {
+    if os_darwin() || os_windows() {
+        os.exit(code)
+    }
+    sys(231, code as usize, 0, 0, 0, 0, 0)
+}
+
+func isolateClose(fd: i32) {
+    if fd >= 0 {
+        sys(3, fd as usize, 0, 0, 0, 0, 0)
+    }
+}
+
+func isolatePipeOpen(mut fds: []mut i32) -> i32 {
+    if os_darwin() || os_windows() {
+        return -38
+    }
+    if fds.len < 2 {
+        return -22
+    }
+    let rc = sys(293, (&fds[0]) as usize, IsoOCloexec, 0, 0, 0, 0)
+    if rc < 0 {
+        return rc as i32
+    }
+    return 0
+}
+
+func isolatePipeWriteI32(fd: i32, v: i32) {
+    var buf: [4]u8
+    let u = v as u32
+    buf[0] = (u & 255) as u8
+    buf[1] = ((u >> 8) & 255) as u8
+    buf[2] = ((u >> 16) & 255) as u8
+    buf[3] = ((u >> 24) & 255) as u8
+    var written: usize = 0
+    while written < 4 {
+        let rc = sys(1, fd as usize, (&buf[written]) as usize, 4 - written, 0, 0, 0)
+        if rc == -4 {
+            continue
+        }
+        if rc <= 0 {
+            break
+        }
+        written += rc as usize
+    }
+    isolateClose(fd)
+}
+
+func isolatePipeReadI32(fd: i32) -> i32 {
+    var buf: [4]u8
+    var got: usize = 0
+    while got < 4 {
+        let rc = sys(0, fd as usize, (&buf[got]) as usize, 4 - got, 0, 0, 0)
+        if rc == -4 {
+            continue
+        }
+        if rc <= 0 {
+            isolateClose(fd)
+            return -71
+        }
+        got += rc as usize
+    }
+    isolateClose(fd)
+    let u = (buf[0] as u32) | ((buf[1] as u32) << 8) | ((buf[2] as u32) << 16) | ((buf[3] as u32) << 24)
+    return u as i32
+}
