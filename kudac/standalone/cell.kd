@@ -12,6 +12,7 @@ import kudac
 const (
     SealNames: str = "\0.kuda.seal\0.shstrtab\0"
     SealHead: str = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": ["
+    SealHeadArm64: str = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/arm64\",\n  \"main_uses\": ["
     SealHashKey: str = "\"seal_sha256\""
     SealHashPrefix: str = ",\n  \"seal_sha256\": \""
     SealHashSuffix: str = "\"\n}\n"
@@ -40,10 +41,21 @@ const (
 struct Allowed {
     read: bool,
     write: bool,
+    scopedRead: bool,
+    scopedWrite: bool,
     network: bool,
     environment: bool,
     input: bool,
 }
+
+struct ScopedGrant {
+    path: str,
+    write: bool,
+}
+
+var sealScopes: [16]ScopedGrant
+
+var sealScopeCount: usize
 
 struct Grant {
     given: str,
@@ -273,8 +285,9 @@ func sealOf(fd: i32) -> str uses /fs:ro {
     }
     let size = whole.val as usize
     let at = littleEndian(head, 40, 8)
-    // ELF, 64 bits, little endian, x86-64, exact header & section table sizes.
-    if littleEndian(head, 0, 6) != 0x0102464c457f || littleEndian(head, 18, 2) != 62 || littleEndian(head, 32, 8) != 64 || littleEndian(head, 52, 6) != 0x000300380040 || littleEndian(head, 58, 6) != 0x200030040 {
+    // ELF, 64 bits, little endian, x86-64 (62) or aarch64 (183), exact header & section table sizes.
+    let arch = littleEndian(head, 18, 2)
+    if littleEndian(head, 0, 6) != 0x0102464c457f || (arch != 62 && arch != 183) || littleEndian(head, 32, 8) != 64 || littleEndian(head, 52, 6) != 0x000300380040 || littleEndian(head, 58, 6) != 0x200030040 {
         return ""
     }
     if size < SealMinLoadEnd || !readAt(fd, 64, phdrs) {
@@ -334,10 +347,16 @@ func sealOf(fd: i32) -> str uses /fs:ro {
 // Read the rows of main. A row that means nothing here grants nothing. The
 // result is false for a manifest of another form.
 func readRows(text: str) -> bool {
-    if !text.starts_with(SealHead) {
+    var headLen: usize = 0
+    if text.starts_with(SealHead) {
+        headLen = SealHead.len
+    } else if text.starts_with(SealHeadArm64) {
+        headLen = SealHeadArm64.len
+    } else {
         return false
     }
-    var p = SealHead.len
+    sealScopeCount = 0
+    var p = headLen
     while p < text.len && text[p] == ByteQuote {
         let start = p + 1
         p = start
@@ -350,7 +369,9 @@ func readRows(text: str) -> bool {
         if p + 2 >= text.len {
             return false
         }
-        grantRow(str.slice(text, start, p))
+        if !grantRow(str.slice(text, start, p)) {
+            return false
+        }
         p += 1
         if text[p] == ByteComma {
             p += 2
@@ -359,13 +380,44 @@ func readRows(text: str) -> bool {
     return p < text.len && text[p] == ByteRBracket
 }
 
-// The same meaning as declares() in authority.kd.
-func grantRow(row: str) {
+// The same meaning as declares() in authority.kd, including scoped /fs/<subpath>:ro|rw.
+func grantRow(row: str) -> bool {
     if row == "/fs:ro" {
         allowed.read = true
     } else if row == "/fs:rw" || row == "/fs:ctl" {
         allowed.read = true
         allowed.write = true
+    } else if row.starts_with("/fs/") {
+        var colon = row.len
+        for k in 0..row.len {
+            if row[k] == ByteColon {
+                colon = k
+                break
+            }
+        }
+        if colon == row.len {
+            return false
+        }
+        let sub = str.slice(row, 3, colon)
+        let mode = str.slice(row, colon + 1, row.len)
+        if !validSealPath(sub) {
+            return false
+        }
+        var isWrite = false
+        if mode == "rw" || mode == "ctl" {
+            isWrite = true
+            allowed.scopedRead = true
+            allowed.scopedWrite = true
+        } else if mode == "ro" {
+            allowed.scopedRead = true
+        } else {
+            return false
+        }
+        if sealScopeCount >= sealScopes.len {
+            return false
+        }
+        sealScopes[sealScopeCount] = ScopedGrant.{ path: sub, write: isWrite }
+        sealScopeCount += 1
     } else if row.starts_with("/net:") || row.starts_with("/net/") {
         allowed.network = true
     } else if row == "/env:ro" || row == "/env:rw" || row == "/env:ctl" {
@@ -373,6 +425,16 @@ func grantRow(row: str) {
     } else if row == "/io/stdin:ro" || row == "/io/stdin:rw" || row == "/io/stdin:ctl" {
         allowed.input = true
     }
+    return true
+}
+
+func scopeAllows(path: str, needWrite: bool) -> bool {
+    for i in 0..sealScopeCount {
+        if (!needWrite || sealScopes[i].write) && inFolder(path, sealScopes[i].path) {
+            return true
+        }
+    }
+    return false
 }
 
 // --- Folders ---
@@ -581,8 +643,8 @@ func weakerNote(what: str) uses /io/stderr:wo {
 }
 
 func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
-    if os.darwin() || os.arm64() {
-        eprintln("cell-run needs Linux/amd64: only there can a program have a seal")
+    if os.darwin() {
+        eprintln("cell-run needs Linux: only there can a program have a seal")
         return 2
     }
     var hereBytes: [4096]u8
@@ -675,13 +737,19 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
         eprintln("cell-run: the seal in {} does not match its program digest", name)
         return 2
     }
-    if writes != "" && !allowed.write {
-        eprintln("cell-run: refused --rw {}: main of {} does not declare /fs:rw", writes, name)
-        return 2
-    }
-    if reads != "" && !allowed.read {
-        eprintln("cell-run: refused --ro {}: main of {} declares no /fs permission", reads, name)
-        return 2
+    // Enforce declared /fs capability ceiling on EVERY --ro and --rw grant.
+    for i in 0..grantCount {
+        if grants[i].write {
+            if !allowed.write && !scopeAllows(grants[i].path, true) {
+                eprintln("cell-run: refused --rw {}: main of {} does not declare /fs:rw", grants[i].given, name)
+                return 2
+            }
+        } else {
+            if !allowed.read && !scopeAllows(grants[i].path, false) {
+                eprintln("cell-run: refused --ro {}: main of {} declares no /fs permission", grants[i].given, name)
+                return 2
+            }
+        }
     }
     let version = proc.cell_landlock()
     if version < NeededLandlock {

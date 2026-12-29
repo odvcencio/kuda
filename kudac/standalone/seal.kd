@@ -11,6 +11,32 @@ var tightened: bool
 
 var denyWrites: bool
 
+var explicitSealPaths: bool
+
+const MaxSealPaths: usize = 16
+
+struct SealPath {
+    path: str,
+    write: bool,
+    patchAt: usize,
+}
+
+var sealPaths: [MaxSealPaths]SealPath
+
+var sealPathCount: usize
+
+var sealHandledRights: usize
+
+var sealUsesLandlock: bool
+
+const (
+    SealLandlockReadDir: usize = 0x000c
+    SealLandlockWriteDir: usize = 0x61be
+    SealLandlockFileMask: usize = 0x4006
+    SealLandlockWriteAll: usize = 0x7ff2
+    SealLandlockAll: usize = 0x7fff
+)
+
 const CallLimit: usize = 512
 
 var emitted: [CallLimit]bool
@@ -273,6 +299,9 @@ func callName(n: usize) -> str {
     if n == 293 {
         return "pipe2"
     }
+    if n == 35 {
+        return "nanosleep"
+    }
     if n == 318 {
         return "getrandom"
     }
@@ -286,6 +315,219 @@ func callName(n: usize) -> str {
     return cellCallName(n)
 }
 
+// Map Linux x86-64 syscall numbers used by the compiler runtime to Linux aarch64.
+// Mirrors armLinux() in runtime/system.kd and armKernelNumber() in arm64_parallel.kd.
+func sealArm64Number(n: usize) -> usize {
+    return match n {
+        0 => 63, // read
+        1 => 64, // write
+        2 => 56, // openat
+        3 => 57, // close
+        5 => 80, // fstat
+        7 => 73, // ppoll
+        8 => 62, // lseek
+        9 => 222, // mmap
+        11 => 215, // munmap
+        17 => 67, // pread64
+        18 => 68, // pwrite64
+        20 => 66, // writev
+        21 => 48, // faccessat
+        28 => 233, // madvise
+        33 => 24, // dup3
+        35 => 101, // nanosleep
+        39 => 172, // getpid
+        41 => 198, // socket
+        42 => 203, // connect
+        44 => 206, // sendto
+        45 => 207, // recvfrom
+        48 => 210, // shutdown
+        49 => 200, // bind
+        50 => 201, // listen
+        51 => 204, // getsockname
+        52 => 205, // getpeername
+        54 => 208, // setsockopt
+        55 => 209, // getsockopt
+        56 => 220, // clone
+        57 => 220, // clone (fork)
+        59 => 221, // execve
+        61 => 260, // wait4
+        62 => 129, // kill
+        72 => 25, // fcntl
+        74 => 82, // fsync
+        77 => 46, // ftruncate
+        80 => 49, // chdir
+        82 => 38, // renameat
+        83 => 34, // mkdirat
+        84 => 35, // unlinkat (rmdir)
+        87 => 35, // unlinkat
+        88 => 36, // symlinkat
+        89 => 78, // readlinkat
+        90 => 53, // fchmodat
+        97 => 163, // getrlimit
+        107 => 175, // geteuid
+        108 => 177, // getegid
+        112 => 157, // setsid
+        126 => 91, // capset
+        155 => 41, // pivot_root
+        157 => 167, // prctl
+        160 => 164, // setrlimit
+        165 => 40, // mount
+        166 => 39, // umount2
+        202 => 98, // futex
+        204 => 123, // sched_getaffinity
+        217 => 61, // getdents64
+        219 => 128, // restart_syscall
+        228 => 113, // clock_gettime
+        231 => 94, // exit_group
+        257 => 56, // openat
+        271 => 73, // ppoll
+        272 => 97, // unshare
+        288 => 242, // accept4
+        290 => 19, // eventfd2
+        293 => 59, // pipe2
+        318 => 278, // getrandom
+        319 => 279, // memfd_create
+        425 => 425, // io_uring_setup
+        426 => 426, // io_uring_enter
+        427 => 427, // io_uring_register
+        436 => 436, // close_range
+        442 => 442, // mount_setattr
+        444 => 444, // landlock_create_ruleset
+        445 => 445, // landlock_add_rule
+        446 => 446, // landlock_restrict_self
+        _ => 0xffffffff,
+    }
+}
+
+// Validate an absolute Landlock path: rejects empty, relative, root "/",
+// "/proc", traversal (".."), "." segments, "//", trailing "/", backslashes,
+// and control characters.
+func validSealPath(path: str) -> bool {
+    if path.len < 2 || path[0] != ByteSlash || path[path.len - 1] == ByteSlash {
+        return false
+    }
+    if path == "/proc" || path.starts_with("/proc/") {
+        return false
+    }
+    var segStart: usize = 1
+    for i in 1..path.len + 1 {
+        if i < path.len {
+            let b = path[i]
+            if b < 32 || b == 127 || b == ByteBackslash {
+                return false
+            }
+            if b != ByteSlash {
+                continue
+            }
+        }
+        let seg = str.slice(path, segStart, i)
+        if seg == "" || seg == "." || seg == ".." {
+            return false
+        }
+        segStart = i + 1
+    }
+    return true
+}
+
+func addSealPath(path: str, write: bool) -> bool {
+    if !validSealPath(path) {
+        eprintln("--seal: invalid filesystem path '{}' (expected normalized absolute path outside /proc without ..)", path)
+        return false
+    }
+    for i in 0..sealPathCount {
+        if sealPaths[i].path == path {
+            if write {
+                sealPaths[i].write = true
+            }
+            return true
+        }
+    }
+    if sealPathCount >= MaxSealPaths {
+        eprintln("--seal: more than {} Landlock paths", MaxSealPaths)
+        return false
+    }
+    sealPaths[sealPathCount] = SealPath.{ path: path, write: write, patchAt: 0 }
+    sealPathCount += 1
+    return true
+}
+
+// Collect scoped /fs/<subpath>:ro|rw declarations from main.
+func collectDeclaredSealPaths() -> bool {
+    let d = lookup(root, "main")
+    let end = decls[d].body
+    var i = decls[d].start
+    while i < end && tokens[i].word != "uses" {
+        i += 1
+    }
+    i += 1
+    var hasBroadRo = false
+    var hasBroadRw = false
+    var scopedCount: usize = 0
+    while i < end {
+        let start = written
+        while i < end && !(tokens[i].kind < 3 && tokens[i].word == ",") {
+            appendEscaped(storage[tokens[i].from..tokens[i].to])
+            i += 1
+        }
+        let row = spellings[start..written].as_str()
+        written = start
+        if row == "/fs:ro" {
+            hasBroadRo = true
+        } else if row == "/fs:rw" || row == "/fs:ctl" {
+            hasBroadRw = true
+        } else if row.starts_with("/fs/") {
+            var colon = row.len
+            for k in 0..row.len {
+                if row[k] == ByteColon {
+                    colon = k
+                    break
+                }
+            }
+            if colon == row.len {
+                eprintln("--seal: malformed capability row '{}'", row)
+                return false
+            }
+            let sub = str.slice(row, 3, colon)
+            let mode = str.slice(row, colon + 1, row.len)
+            var isWrite = false
+            if mode == "rw" || mode == "ctl" {
+                isWrite = true
+            } else if mode != "ro" {
+                eprintln("--seal: unsupported /fs mode '{}' in '{}'", mode, row)
+                return false
+            }
+            let saved = written
+            let copy = join(sub, "", "")
+            if !addSealPath(copy, isWrite) {
+                written = saved
+                return false
+            }
+            scopedCount += 1
+        }
+        if i < end {
+            i += 1
+        }
+    }
+    if explicitSealPaths || scopedCount > 0 {
+        sealUsesLandlock = !seccompOnly
+        if explicitSealPaths || (!hasBroadRo && !hasBroadRw) {
+            sealHandledRights = SealLandlockAll
+            denyWrites = !seccompOnly
+        } else if !hasBroadRw {
+            sealHandledRights = SealLandlockWriteAll
+            denyWrites = !seccompOnly
+        } else {
+            sealHandledRights = SealLandlockAll
+            denyWrites = !seccompOnly
+        }
+    } else {
+        denyWrites = !seccompOnly && !hasBroadRw
+        sealUsesLandlock = denyWrites
+        sealHandledRights = SealLandlockWriteAll
+    }
+    return true
+}
+
 // Returns false after reporting a usage error.
 func sealOption(s: str) -> bool {
     if s == "--seal" {
@@ -297,9 +539,17 @@ func sealOption(s: str) -> bool {
         seccompOnly = true
         return true
     }
+    if s.starts_with("--seal-ro=") {
+        explicitSealPaths = true
+        return addSealPath(str.slice(s, 10, s.len), false)
+    }
+    if s.starts_with("--seal-rw=") {
+        explicitSealPaths = true
+        return addSealPath(str.slice(s, 10, s.len), true)
+    }
     let prefix = "--seal-deny="
     if !s.starts_with(prefix) {
-        eprintln("unknown option {} (expected --seal, --seal=seccomp or --seal-deny=name,...)", s)
+        eprintln("unknown option {} (expected --seal, --seal=seccomp, --seal-ro=path, --seal-rw=path or --seal-deny=name,...)", s)
         return false
     }
     tightened = true
@@ -326,15 +576,15 @@ func sealOption(s: str) -> bool {
 }
 
 func sealReady() -> bool {
-    if tightened && !sealing {
-        eprintln("--seal-deny needs --seal")
+    if (tightened || explicitSealPaths) && !sealing {
+        eprintln("--seal-deny, --seal-ro and --seal-rw need --seal")
+        return false
+    }
+    if seccompOnly && explicitSealPaths {
+        eprintln("--seal-ro and --seal-rw cannot be combined with --seal=seccomp")
         return false
     }
     if sealing && !optionReady("--seal") {
-        return false
-    }
-    if sealing && arm64 {
-        eprintln("--seal supports linux/amd64 only")
         return false
     }
     return true
@@ -361,17 +611,35 @@ func noteOperation(group: str, name: str) {
     operationCount += 1
 }
 
+func armSealCall(n: usize) {
+    armImm(8, n)
+    arm(0xd4000001)
+}
+
+func armSealPatchSlot(reg: usize) -> usize {
+    let at = pc
+    arm(0xd2800000 | reg)
+    arm(0xf2a00000 | reg)
+    return at
+}
+
 // Runs once at process entry, before the first other system call and
 // before any worker thread starts. The kernel copies the filter to every
 // thread and child. A step that fails prints one line and exits with 71.
 func installSeal() {
-    denyWrites = !seccompOnly && !declares("fs", "rw")
+    if !collectDeclaredSealPaths() {
+        problem("--seal: invalid filesystem capability path")
+    }
+    if arm64 {
+        installSealArm64()
+        return
+    }
     // prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)
     raw(b"\xbf\x26\x00\x00\x00\xbe\x01\x00\x00\x00\x31\xd2\x45\x31\xd2\x45\x31\xc0")
     setupCall(157)
     test()
     let first = jump(5)
-    if denyWrites {
+    if sealUsesLandlock {
         denyFileWrites()
     }
     // seccomp(SECCOMP_GET_ACTION_AVAIL,0,&SECCOMP_RET_KILL_PROCESS)
@@ -394,34 +662,236 @@ func installSeal() {
     here(done)
 }
 
-// A Landlock ruleset that handles each right to change a file and has no
-// rule denies them all. Truncation needs Landlock ABI 3 (Linux 6.2).
-// An older kernel rejects the ruleset.
+func installSealArm64() {
+    // prctl(PR_SET_NO_NEW_PRIVS=38, 1, 0, 0, 0)
+    armImm(0, 38)
+    armImm(1, 1)
+    armImm(2, 0)
+    armImm(3, 0)
+    armImm(4, 0)
+    armSealCall(167)
+    test()
+    let first = jump(5)
+    if sealUsesLandlock {
+        denyFileWritesArm64()
+    }
+    // seccomp(SECCOMP_GET_ACTION_AVAIL=2, 0, &SECCOMP_RET_KILL_PROCESS)
+    armImm(0, 2)
+    armImm(1, 0)
+    actionAt = armSealPatchSlot(2)
+    armSealCall(277)
+    test()
+    let second = jump(5)
+    // seccomp(SECCOMP_SET_MODE_FILTER=1, 0, &program)
+    armImm(0, 1)
+    armImm(1, 0)
+    filterAt = armSealPatchSlot(2)
+    armSealCall(277)
+    test()
+    let done = jump(4)
+    here(first)
+    here(second)
+    sealFailure("seal: cannot install system call filter\n")
+    here(done)
+}
+
+// A Landlock ruleset that handles sealHandledRights and grants only
+// sealPaths (or denies all writes when sealPaths is empty). Truncation needs
+// Landlock ABI 3 (Linux 6.2).
 func denyFileWrites() {
-    // The attribute is a u64 on the stack: write, remove, make, refer, truncate.
+    // The attribute is a u64 on the stack.
     byte(104)
-    int32(0x7ff2)
+    int32(sealHandledRights)
     // landlock_create_ruleset(rsp,8,0)
     raw(b"\x48\x89\xe7\xbe\x08\x00\x00\x00\x31\xd2")
     setupCall(444)
     test()
     let first = jump(12)
-    // landlock_restrict_self(fd,0), then close(fd)
-    raw(b"\x89\xc3\x89\xc7\x31\xf6")
+    // Save ruleset_fd in r12d.
+    raw(b"\x41\x89\xc4")
+    var ruleFails: [MaxSealPaths]usize
+    var ruleFailCount: usize = 0
+    var statFails: [MaxSealPaths * 2]usize
+    var statFailCount: usize = 0
+    for i in 0..sealPathCount {
+        var dirRights = SealLandlockReadDir & sealHandledRights
+        if sealPaths[i].write {
+            dirRights = SealLandlockWriteDir & sealHandledRights
+        }
+        let fileRights = dirRights & SealLandlockFileMask
+        // openat(AT_FDCWD=-100, path, O_PATH|O_CLOEXEC=0x280000, 0)
+        raw(b"\xbf\x9c\xff\xff\xff\xbe")
+        sealPaths[i].patchAt = pc
+        int32(0)
+        raw(b"\xba\x00\x00\x28\x00\x45\x31\xd2")
+        setupCall(257)
+        test()
+        ruleFails[ruleFailCount] = jump(12)
+        ruleFailCount += 1
+        // Save path_fd in r13d.
+        raw(b"\x41\x89\xc5")
+        // Allocate struct stat (144 B) + landlock_path_beneath_attr (16 B).
+        raw(b"\x48\x81\xec\xa0\x00\x00\x00")
+        // fstat(path_fd, rsp)
+        raw(b"\x44\x89\xef\x48\x89\xe6")
+        setupCall(5)
+        test()
+        statFails[statFailCount] = jump(12)
+        statFailCount += 1
+        // st_mode is u32 at offset 24 on Linux amd64.
+        raw(b"\x8b\x44\x24\x18\x25\x00\xf0\x00\x00\x3d\x00\x40\x00\x00\xb9")
+        int32(dirRights)
+        byte(0xba)
+        int32(fileRights)
+        raw(b"\x48\x0f\x45\xca")
+        // attr.allowed_access = rcx; attr.parent_fd = r13d
+        raw(b"\x48\x89\x8c\x24\x90\x00\x00\x00\x44\x89\xac\x24\x98\x00\x00\x00")
+        // landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH=1, &attr, 0)
+        raw(b"\x44\x89\xe7\xbe\x01\x00\x00\x00\x48\x8d\x94\x24\x90\x00\x00\x00\x45\x31\xd2")
+        setupCall(445)
+        test()
+        statFails[statFailCount] = jump(12)
+        statFailCount += 1
+        raw(b"\x48\x81\xc4\xa0\x00\x00\x00\x44\x89\xef")
+        setupCall(3)
+    }
+    // landlock_restrict_self(ruleset_fd, 0), then close(ruleset_fd)
+    raw(b"\x44\x89\xe7\x31\xf6")
     setupCall(446)
     test()
     let second = jump(5)
-    raw(b"\x89\xdf")
+    raw(b"\x44\x89\xe7")
     setupCall(3)
     raw(b"\x58")
     let done = jump(0)
+    if statFailCount > 0 {
+        for i in 0..statFailCount {
+            here(statFails[i])
+        }
+        raw(b"\x48\x81\xc4\xa0\x00\x00\x00")
+    }
+    for i in 0..ruleFailCount {
+        here(ruleFails[i])
+    }
     here(first)
     here(second)
-    sealFailure("seal: cannot deny file writes: needs Landlock ABI 3 (Linux 6.2); --seal=seccomp omits this\n")
+    if sealPathCount > 0 {
+        sealFailure("seal: cannot apply per-path Landlock rules: needs Landlock ABI 3 (Linux 6.2) and existing paths; --seal=seccomp omits this\n")
+    } else {
+        sealFailure("seal: cannot deny file writes: needs Landlock ABI 3 (Linux 6.2); --seal=seccomp omits this\n")
+    }
+    here(done)
+}
+
+func denyFileWritesArm64() {
+    arm(0xd10043ff) // sub sp, sp, #16
+    armImm(9, sealHandledRights)
+    arm(0xf90003e9) // str x9, [sp]
+    // landlock_create_ruleset(sp, 8, 0)
+    arm(0x910003e0) // mov x0, sp
+    armImm(1, 8)
+    armImm(2, 0)
+    armSealCall(444)
+    test()
+    let first = jump(12)
+    arm(0xaa0003f4) // mov x20, x0 (ruleset_fd)
+    var ruleFails: [MaxSealPaths]usize
+    var ruleFailCount: usize = 0
+    var statFails: [MaxSealPaths * 2]usize
+    var statFailCount: usize = 0
+    for i in 0..sealPathCount {
+        var dirRights = SealLandlockReadDir & sealHandledRights
+        if sealPaths[i].write {
+            dirRights = SealLandlockWriteDir & sealHandledRights
+        }
+        let fileRights = dirRights & SealLandlockFileMask
+        // openat(AT_FDCWD=-100, path, O_PATH|O_CLOEXEC=0x280000, 0)
+        armImm(0, 0 - 100)
+        sealPaths[i].patchAt = armSealPatchSlot(1)
+        armImm(2, 0x280000)
+        armImm(3, 0)
+        armSealCall(56)
+        test()
+        ruleFails[ruleFailCount] = jump(12)
+        ruleFailCount += 1
+        arm(0xaa0003f5) // mov x21, x0 (path_fd)
+        arm(0xd10283ff) // sub sp, sp, #160
+        // fstat(path_fd, sp)
+        arm(0xaa1503e0)
+        arm(0x910003e1)
+        armSealCall(80)
+        test()
+        statFails[statFailCount] = jump(12)
+        statFailCount += 1
+        // st_mode is u32 at offset 16 on Linux arm64.
+        arm(0xb94013e9) // ldr w9, [sp, #16]
+        armImm(10, 0xf000)
+        arm(0x0a0a0129) // and w9, w9, w10
+        armImm(10, 0x4000)
+        arm(0x6b0a013f) // cmp w9, w10
+        armImm(11, dirRights)
+        armImm(12, fileRights)
+        arm(0x9a8c016b) // csel x11, x11, x12, eq
+        arm(0xf90043eb) // str x11, [sp, #128]
+        arm(0xb9008bf5) // str w21, [sp, #136]
+        // landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH=1, sp+128, 0)
+        arm(0xaa1403e0)
+        armImm(1, 1)
+        arm(0x910203e2) // add x2, sp, #128
+        armImm(3, 0)
+        armSealCall(445)
+        test()
+        statFails[statFailCount] = jump(12)
+        statFailCount += 1
+        arm(0x910283ff) // add sp, sp, #160
+        arm(0xaa1503e0)
+        armSealCall(57) // close(path_fd)
+    }
+    // landlock_restrict_self(ruleset_fd, 0), then close(ruleset_fd)
+    arm(0xaa1403e0)
+    armImm(1, 0)
+    armSealCall(446)
+    test()
+    let second = jump(5)
+    arm(0xaa1403e0)
+    armSealCall(57)
+    arm(0x910043ff) // add sp, sp, #16
+    let done = jump(0)
+    if statFailCount > 0 {
+        for i in 0..statFailCount {
+            here(statFails[i])
+        }
+        arm(0x910283ff)
+    }
+    for i in 0..ruleFailCount {
+        here(ruleFails[i])
+    }
+    here(first)
+    here(second)
+    if sealPathCount > 0 {
+        sealFailure("seal: cannot apply per-path Landlock rules: needs Landlock ABI 3 (Linux 6.2) and existing paths; --seal=seccomp omits this\n")
+    } else {
+        sealFailure("seal: cannot deny file writes: needs Landlock ABI 3 (Linux 6.2); --seal=seccomp omits this\n")
+    }
     here(done)
 }
 
 func sealFailure(msg: str) {
+    if arm64 {
+        armImm(0, 2)
+        let text = armSealPatchSlot(1)
+        armImm(2, msg.len)
+        armSealCall(64)
+        armImm(0, 71)
+        armSealCall(94)
+        arm(0xd4200000)
+        armPatch(text, 1, Base + pc)
+        raw(msg.bytes())
+        while pc % 4 != 0 {
+            byte(0)
+        }
+        return
+    }
     raw(b"\xbf\x02\x00\x00\x00\xbe")
     let text = pc
     int32(0)
@@ -442,10 +912,30 @@ func filterStep(code: usize, yes: usize, no: usize, k: usize) {
 }
 
 func sealFilter() {
+    // Emit NUL-terminated path strings for per-path Landlock rules and patch refs.
+    if sealUsesLandlock {
+        for i in 0..sealPathCount {
+            if sealPaths[i].patchAt == 0 {
+                continue
+            }
+            let addr = Base + pc
+            if arm64 {
+                armPatch(sealPaths[i].patchAt, 1, addr)
+            } else {
+                patch(sealPaths[i].patchAt, addr, 4)
+            }
+            raw(sealPaths[i].path.bytes())
+            byte(0)
+        }
+    }
+    while pc % 8 != 0 {
+        byte(0)
+    }
     // After a stop and continue the kernel resumes poll with this number.
     if emitted[7] {
         emitted[219] = true
     }
+    var allow: [CallLimit]bool
     var n: usize = 0
     for i in 0..CallLimit {
         if taping && recorderCall(i) {
@@ -460,7 +950,20 @@ func sealFilter() {
         }
         if denied[i] {
             emitted[i] = false
+            continue
+        }
+        if arm64 {
+            let an = sealArm64Number(i)
+            if an >= CallLimit {
+                eprintln("--seal has no arm64 number for system call {} ({})", i, callName(i))
+                problem("--seal: unmapped arm64 system call")
+            }
+            if !allow[an] {
+                allow[an] = true
+                n += 1
+            }
         } else {
+            allow[i] = true
             n += 1
         }
     }
@@ -468,20 +971,29 @@ func sealFilter() {
     if n > 250 {
         problem("--seal: too many system calls")
     }
-    while pc % 8 != 0 {
-        byte(0)
+    var arch: usize = 0xc000003e // AUDIT_ARCH_X86_64
+    if arm64 {
+        arch = 0xc00000b7 // AUDIT_ARCH_AARCH64
     }
-    patch(filterAt, Base + pc, 4)
+    if arm64 {
+        armPatch(filterAt, 2, Base + pc)
+    } else {
+        patch(filterAt, Base + pc, 4)
+    }
     int64(n + 6)
     int64(Base + pc + 8)
     filterStep(0x20, 0, 0, 4) // load the architecture
-    filterStep(0x15, 1, 0, 0xc000003e) // AUDIT_ARCH_X86_64
-    patch(actionAt, Base + pc + 4, 4)
+    filterStep(0x15, 1, 0, arch)
+    if arm64 {
+        armPatch(actionAt, 2, Base + pc + 4)
+    } else {
+        patch(actionAt, Base + pc + 4, 4)
+    }
     filterStep(6, 0, 0, 0x80000000) // SECCOMP_RET_KILL_PROCESS
     filterStep(0x20, 0, 0, 0) // load the number
     var left = n
     for i in 0..CallLimit {
-        if !emitted[i] {
+        if !allow[i] {
             continue
         }
         filterStep(0x15, left, 0, i)
@@ -567,7 +1079,9 @@ func appendCalls(list: []bool) {
 // The manifest, a file beside the program.
 func sealText() -> []u8 {
     let start = written
-    appendText("{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": [")
+    appendText("{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"")
+    appendText(platformName())
+    appendText("\",\n  \"main_uses\": [")
     appendRows()
     appendText("],\n  \"operations\": {")
     for i in 0..operationCount {
@@ -587,13 +1101,46 @@ func sealText() -> []u8 {
         appendText("]\n  ")
     }
     appendText("},\n  \"file_writes\": ")
-    if denyWrites {
+    if sealPathCount > 0 && !seccompOnly {
+        appendText("\"scoped\"")
+    } else if denyWrites {
         appendText("\"denied\"")
     } else {
         appendText("\"not restricted\"")
     }
+    if sealPathCount > 0 && !seccompOnly {
+        appendText(",\n  \"landlock_paths\": [")
+        for i in 0..sealPathCount {
+            if i > 0 {
+                appendText(",")
+            }
+            appendText("\n    {\"path\": ")
+            appendQuoted(sealPaths[i].path)
+            appendText(", \"access\": ")
+            if sealPaths[i].write {
+                appendQuoted("rw")
+            } else {
+                appendQuoted("ro")
+            }
+            appendText("}")
+        }
+        appendText("\n  ]")
+    }
     appendText(",\n  \"system_calls\": [")
-    appendCalls(emitted[0..emitted.len])
+    if arm64 {
+        var armCalls: [CallLimit]bool
+        for i in 0..CallLimit {
+            if emitted[i] {
+                let an = sealArm64Number(i)
+                if an < CallLimit {
+                    armCalls[an] = true
+                }
+            }
+        }
+        appendCallsArm64(armCalls[0..armCalls.len])
+    } else {
+        appendCalls(emitted[0..emitted.len])
+    }
     appendText("],\n  \"seal_deny\": [")
     appendCalls(denied[0..denied.len])
     appendText("]")
@@ -610,6 +1157,34 @@ func sealText() -> []u8 {
     }
     appendText("\n}\n")
     return spellings[start..written]
+}
+
+func appendCallsArm64(list: []bool) {
+    var more = false
+    for an in 0..CallLimit {
+        if !list[an] {
+            continue
+        }
+        var label = ""
+        for x in 0..CallLimit {
+            if emitted[x] && sealArm64Number(x) == an {
+                label = callName(x)
+                break
+            }
+        }
+        if more {
+            appendText(",")
+        }
+        more = true
+        appendText("\n    {\"number\": ")
+        appendNumber(an)
+        appendText(", \"name\": ")
+        appendQuoted(label)
+        appendText("}")
+    }
+    if more {
+        appendText("\n  ")
+    }
 }
 
 func sealNote(out: str) uses /io/stderr:wo {
