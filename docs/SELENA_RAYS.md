@@ -79,6 +79,11 @@ ends. Adjust the offset to the scale of your scene.
 |---|---|
 | `sceneAny(o,d,interval)` | A boolean. Traversal stops at the first intersection. |
 | `sceneClosest(o,d,interval)` | `vec4(u,v,slot,t)` on a hit or `vec4(0,0,-1,interval.y)` on a miss. |
+| `scenePoint(hit)` | Barycentric world hit position `vec3`, or `vec3(0.0)` on a miss or invalid slot. |
+| `sceneNormal(hit)` | Unit geometric triangle normal `vec3`, or `vec3(0.0, 1.0, 0.0)` on a miss, invalid slot, or degenerate triangle. |
+| `sceneShadow(p,n,toLight,bias)` | `0.0` when `sceneAny(p + n * bias, toLight, vec2(0.0, 0.9999))` hits, else `1.0`. |
+
+See [examples/selena/trace/ao_shadows.sel](../examples/selena/trace/ao_shadows.sel) for a complete primary-ray, shadow, and 4-ray hemisphere ambient-occlusion example using these helpers.
 
 Test `h.z >= 0.0` before converting the slot to `u32`. The original
 face ID is `mesh[3u*u32(h.z)].w`. Interpolate a corner attribute
