@@ -250,7 +250,20 @@ func ptxMaps() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("residual entry guard/stride/load/store order", ptxEntryOrderOk(resBlock, "st.global.f32 [%addr0], %v0;") && str.contains(resBlock, ".param .u64 ptr0,\n    .param .u64 ptr1,\n    .param .u32 elements") && str.contains(resBlock, "add.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr0], %v0;"), resBlock)
     report("mix entry guard/stride/arithmetic/store order", ptxEntryOrderOk(mixBlock, "st.global.f32 [%addr2], %v0;") && str.contains(mixBlock, "sub.rn.f32") && str.contains(mixBlock, "mul.rn.f32") && str.contains(mixBlock, "div.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr2], %v0;"), mixBlock)
     report("mut param entry guard/stride/load/store order", ptxEntryOrderOk(mutBlock, "st.global.f32 [%addr0], %v0;") && str.contains(mutBlock, ".param .u64 ptr0,\n    .param .u64 ptr1,\n    .param .u32 elements"), mutBlock)
-    let bad: [10]str = ["for i in 0..y.len { y[i] = x[i] }", "par for i in 1..y.len { y[i] = x[i] }", "par for i in 0..=y.len { y[i] = x[i] }", "par for i in 0..x.len { y[i] = x[i] }", "par for i in 0..y.len { y[i] = x[i+1] }", "par for i in 0..y.len { y[0] = x[i] }", "par for i in 0..y.len { y[i] += x[i] }", "par for i in 0..y.len { y[i] = x[i]; y[i] = x[i] }", "par for i in 0..y.len { y[i] = -x[i] }", "par for i in 0..y.len { y[i] = x[i] }; return"]
+    let ops: [4]str = ["+", "-", "*", "/"]
+    let prefix = "func residual(y: []mut f32, x: []f32) { par for i in 0..y.len { y[i] "
+    let suffix = " (x[i] * y[i]) } }\n"
+    let buildUpdate = "build --target=ptx update.kd update.ptx"
+    for op in ops {
+        save("update.kd", cat(prefix, cat("= y[i] ", cat(op, suffix))))
+        expect(cat("compile expanded ", op), kuda(buildUpdate), 0, "")
+        let rc = shell("cat update.ptx")
+        let expanded = text()
+        save("update.kd", cat(prefix, cat(op, cat("=", suffix))))
+        expect(cat("compile update ", op), kuda(buildUpdate), 0, "")
+        report(cat("same PTX for ", cat(op, "=")), rc == 0 && shell("cat update.ptx") == 0 && text() == expanded, text())
+    }
+    let bad: [10]str = ["for i in 0..y.len { y[i] = x[i] }", "par for i in 1..y.len { y[i] = x[i] }", "par for i in 0..=y.len { y[i] = x[i] }", "par for i in 0..x.len { y[i] = x[i] }", "par for i in 0..y.len { y[i] = x[i+1] }", "par for i in 0..y.len { y[0] = x[i] }", "par for i in 0..y.len { y[i] %= x[i] }", "par for i in 0..y.len { y[i] = x[i]; y[i] = x[i] }", "par for i in 0..y.len { y[i] = -x[i] }", "par for i in 0..y.len { y[i] = x[i] }; return"]
     for body in bad {
         save("map.kd", cat(valid, cat("func other(x: []f32, y: []mut f32) {\n", cat(body, "\n}\n"))))
         report(cat("reject ", body), kuda(build) == 1, text())
@@ -262,6 +275,80 @@ func ptxMaps() uses /proc:exec, /fs:rw, /io/stdout:wo {
     save("map.kd", "func _(y: []mut f32) { par for i in 0..y.len { y[i] = y[i] } }\n")
     report("reject PTX discard operand as entry", kuda(build) == 1, text())
     report("no partial image on failed PTX builds", shell("cat map.ptx") == 0 && text() == image, text())
+}
+
+func bf16Maps() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("bits.kd", """
+        pkg main
+        func main() {
+            for i in 0..65536 {
+                let x = math.bf16_from_bits(i as u16)
+                assert(math.f32_bits(x) == (i as u32) << 16)
+                var want = i as u16
+                if (want & 0x7fff) > 0x7f80 {
+                    want |= 64
+                }
+                assert(math.bf16_bits(x) == want)
+            }
+            assert(math.bf16_bits(math.f32_from_bits(0x3f808000)) == 0x3f80)
+            assert(math.bf16_bits(math.f32_from_bits(0xbf818000)) == 0xbf82)
+            assert(math.bf16_bits(math.f32_from_bits(0x7f800001)) == 0x7fc0)
+            assert(math.bf16_bits(math.f32_from_bits(0xff800001)) == 0xffc0)
+            assert(math.bf16_bits(math.f32_from_bits(0x00008001)) == 1)
+            assert(math.bf16_from_bits(0x3f80) == 1.0f32)
+            assert(math.bf16_bits(1.0) == 0x3f80)
+            let wide: u32 = 0x3f80
+            let double: f64 = 1.0
+            assert(math.bf16_from_bits(wide as u16) == 1.0f32)
+            assert(math.bf16_bits(double as f32) == 0x3f80)
+        }
+        """)
+    expect("all BF16 bit patterns and halfway cases", kuda("run bits.kd"), 0, "")
+    expect("build BF16 helpers with MIR", kuda("build --mir -o bits bits.kd"), 0, "")
+    expect("BF16 bit patterns with MIR", start("PATH=", path("bits"), ""), 0, "")
+    let wrong: [2]str = ["let x: u32 = 0x3f800000; let y = math.bf16_from_bits(x)", "let x: f64 = 1.25; let y = math.bf16_bits(x)"]
+    for body in wrong {
+        save("wide.kd", cat("pkg main\nfunc main() { ", cat(body, " }\n")))
+        report(cat("require explicit cast: ", body), kuda("build -o wide wide.kd") != 0 && text().contains("KD2015"), text())
+        report(cat("require explicit cast with MIR: ", body), kuda("build --mir -o wide wide.kd") != 0 && text().contains("KD2015"), text())
+    }
+    let build = "build --target=ptx packed.kd packed.ptx"
+    save("packed.kd", """
+        pkg bf
+        func add(a: []u16, b: []u16, dst: []mut u16) {
+            par for i in 0..dst.len {
+                dst[i] = math.bf16_bits(math.bf16_from_bits(a[i]) + math.bf16_from_bits(b[i]))
+            }
+        }
+        func expand(x: []u16, dst: []mut f32) {
+            par for i in 0..dst.len {
+                dst[i] = math.bf16_from_bits(x[i])
+            }
+        }
+        func pack(x: []f32, dst: []mut u16) {
+            par for i in 0..dst.len {
+                dst[i] = math.bf16_bits(x[i])
+            }
+        }
+        """)
+    expect("mixed BF16 and f32 storage", kuda(build), 0, "")
+    let rc = shell("cat packed.ptx")
+    let image = text()
+    report("BF16 input stride and expansion", rc == 0 && image.contains("ld.global.u16 %bits, [%addr1]") && image.contains("shl.b64 %narrow, %i, 1") && image.contains("shl.b32 %bits, %bits, 16"), image)
+    report("BF16 output rounds ties and quiets NaNs", image.contains("and.b32 %temp, %high, 1") && image.contains("selp.u32 %bits, %high, %bits, %nan") && image.contains("st.global.u16 [%addr2]"), image)
+    report("mixed input and output widths", image.contains("add.u64 %addr1, %addr1, %offset") && image.contains("add.u64 %addr1, %addr1, %narrow"), image)
+    let bad: [7]str = ["x[i]", "math.bf16_bits(x[i])", "math.bf16_bits(math.bf16_from_bits(x[i+1]))", "math.bf16_bits(math.bf16_from_bits(f[i]))", "math.bf16_bits(math.bf16_from_bits(x[i], x[i]))", "math.bf16_bits(f[i], f[i])", "other.bf16_bits(f[i])"]
+    for expr in bad {
+        save("packed.kd", cat("func test(x: []u16, f: []f32, dst: []mut u16) { par for i in 0..dst.len { dst[i] = ", cat(expr, " } }\n")))
+        report(cat("reject invalid BF16 map: ", expr), kuda(build) == 1, text())
+    }
+    save("packed.kd", "func shadow(math: []u16, dst: []mut f32) { par for i in 0..dst.len { dst[i] = math.bf16_from_bits(math[i]) } }\n")
+    report("reject parameter shadowing math", kuda(build) == 1, text())
+    save("packed.kd", "func shadow(x: []u16, dst: []mut f32) { par for math in 0..dst.len { dst[math] = math.bf16_from_bits(x[math]) } }\n")
+    report("reject index shadowing math", kuda(build) == 1, text())
+    save("packed.kd", "func raw(x: []u16, dst: []mut u16) { par for i in 0..dst.len { dst[i] += x[i] } }\n")
+    report("reject compound arithmetic on packed bits", kuda(build) == 1, text())
+    report("failed BF16 maps preserve output", shell("cat packed.ptx") == 0 && text() == image, text())
 }
 
 func otherOutputs() uses /proc:exec, /fs:rw, /io/stdout:wo {
@@ -693,6 +780,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     whileRunning()
     beside()
     ptxMaps()
+    bf16Maps()
     otherOutputs()
     help()
     unknownCommands()

@@ -58,6 +58,14 @@ cross-build writes `SHA256SUMS` alongside the executables. Use
 `--proof-opt` to record proven check eliminations. The usual manifest
 capability checks and `build --locked` checks apply to projects.
 
+## Convert BF16 storage
+
+`math.bf16_from_bits(word)` expands a `u16` to `f32` exactly.
+`math.bf16_bits(value)` packs `f32` as `u16` with round-to-nearest-even
+and quiets NaNs while retaining their sign and upper payload. See the
+[PTX map example](../kudac/standalone/README.md#use-bf16-storage-with-fp32-arithmetic)
+for the same operations on GPU buffers.
+
 ## Read arguments and files
 
 Use `os.argc()` and `os.argv(i)` for command-line arguments. The first
