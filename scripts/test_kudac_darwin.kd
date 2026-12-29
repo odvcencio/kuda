@@ -10,6 +10,11 @@
 // and run there. With a folder as the second argument the suite does only
 // this, starts no program but the compiler and what it built, and leaves its
 // files in that folder. This is the form to use on a Mac.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs on this machine, such as an emulator. The suite on Linux then also
+// builds the programs in programs() for linux/arm64, whose functions have the
+// same code generator as those for macOS, and runs them.
 import std.crypto
 
 const (
@@ -39,6 +44,11 @@ var folder: str
 
 // Set when a folder was given.
 var alone: bool
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
 
 var large: [262144]u8
 
@@ -667,7 +677,8 @@ func compilerItself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr
 // Apple reserves x18. No instruction of a program may name it as a target or
 // as a base. The numbers in a jump or an address are not register numbers.
 // Use it for a program without texts and checks, whose messages lie between
-// the functions.
+// the functions. A conditional select works on intermediate values: x8 to x15
+// can hold operands that a later operation needs.
 func reserved(name: str) -> bool uses /io/stderr:wo {
     var end = Start + codeSize
     if literals != 0 {
@@ -677,6 +688,9 @@ func reserved(name: str) -> bool uses /io/stderr:wo {
     while at + 4 <= end {
         let word = little(at, 4)
         at += 4
+        if (word & 0x3fe00000) == 0x1a800000 && ((word & 24) == 8 || ((word >> 5) & 24) == 8 || ((word >> 16) & 24) == 8) {
+            return !bad(name, "select of a register that can hold an operand", at - 4, 0)
+        }
         let jump = (word & 0x7c000000) == 0x14000000 || (word & 0xff000000) == 0x54000000 || (word & 0xfc000000) == 0xd4000000
         if jump {
             continue
@@ -748,8 +762,11 @@ func shapes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m ^ o
         }
         func copy(b: Block, x: f64) -> Block { var r = b; r.n[3] += (x * 1.5) as i64; return r }
+        func clip(a: f64, b: f64, c: f64) -> f64 { return (a - min(b, c)) * (b - max(a, c)) + (c * sqrt(a)) }
+        func cut(a: i32, b: i32, x: f64) -> i32 { return (a ^ 3) - ((b ^ 5) + ((a + 1) ^ (x as i32))) }
         func main() -> i32 {
             block = copy(block, busy(3) as f64)
+            total += cut(3, 4, clip(1.5, 2.5, block.n[2] as f64)) as i64
             let old = atomic.add_i64(&mut total, block.n[3] / 1000003)
             return ((old ^ total) & 63) as i32
         }
@@ -757,7 +774,7 @@ func shapes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !build("bare", bare) || !valid("bare", "") || literals != 0 || !reserved("bare") {
         return false
     }
-    println("PASS no instruction names x18")
+    println("PASS no instruction names x18, and no select a register for operands")
     let off = path("shape.kd")
     if compile("checked", "darwin/arm64", "--proof-opt=off", off) == 0 || !contains(text(), "@assert_fact(checks == 0) is false for shape.total: checks is 1") {
         return false
@@ -841,13 +858,36 @@ func runs(name: str, source: str, args: []str, status: i32, first: str, last: st
         if !alone && (!build(name, source) || !valid(name, "")) {
             return false
         }
+        if runner != "" && compile(cat(name, "-arm"), "linux/arm64", "--target=native", src) != 0 {
+            eprintln("FAIL building {} for linux/arm64\n{}", name, text())
+            return false
+        }
     }
     let rc = run(out, args)
     if rc == status && str.starts_with(text(), first) && str.ends_with(text(), last) {
-        return true
+        return runner == "" || onArm(name, args, status)
     }
     eprintln("FAIL {}: status {}, expected {}, output [{}], expected [{}] and [{}]", name, rc, status, text(), first, last)
     return false
+}
+
+// The program for Linux/arm64 prints the last output and exits with status.
+func onArm(name: str, args: []str, status: i32) -> bool uses /proc:exec, /io/stderr:wo {
+    let mark = used
+    let said = cat(text(), "")
+    var all: [8]str
+    all[0] = path(cat(name, "-arm"))
+    for i, a in args {
+        all[i + 1] = a
+    }
+    let rc = run(runner, all[..args.len + 1])
+    emulated += 1
+    if rc != status || text() != said {
+        eprintln("FAIL {} for linux/arm64: status {}, expected {}, output [{}], expected [{}]", name, rc, status, text(), said)
+        return false
+    }
+    used = mark
+    return true
 }
 
 func gives(name: str, what: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -929,6 +969,10 @@ func wide() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     if rc != 0 {
         eprintln("FAIL building wide\n{}", text())
+        return false
+    }
+    if runner != "" && compile("wide-arm", "linux/arm64", "--target=native", src) != 0 {
+        eprintln("FAIL building wide for linux/arm64\n{}", text())
         return false
     }
     let empty: [0]str = []
@@ -1761,7 +1805,35 @@ func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     println("PASS failing checks in loops name their line and exit with status 70")
-    return wide() && files() && children()
+    if !gives("operands", "operands stay in registers across casts, roots, min and max", """
+        pkg kept
+        func cast(p: i32, r: i32, a: i32, q: i32, x: f64) -> i32 { return (a ^ 3) - ((q ^ 5) + ((a + 1) ^ (x as i32))) + p * q + r * q }
+        func byte(p: u8, r: u8, a: u8, q: u8, x: f64) -> u8 { return (a ^ 3) - ((q ^ 5) + ((a + 1) ^ (x as u8))) + p * q + r * q }
+        func root(p: f64, r: f64, a: f64, q: f64, x: f64) -> f64 { return (a * 3.0) - ((q * 5.0) + ((a + 1.0) * sqrt(x))) + p * 2.0 + r * 2.0 }
+        func least(a: f64, b: f64, c: f64) -> f64 { return max(a, b * c) - min(a + b, c) }
+        func most(p: f32, r: f32, a: f32, q: f32) -> f32 { return (a * 3.0) - ((q * 5.0) + max(a, p)) + p * 2.0 + r * 2.0 }
+        func lanes(p: i64, r: i64, q: i64, s: []i64) -> i64 {
+            let a: Vec<i64, 2> = simd.load(s, 0)
+            return ((q ^ 5) + ((q * 3) - simd.reduce_max(simd.sat_mul(a, a)))) + p * q + r * q
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let few: [2]i64 = [9, 4]
+            println("{}", lanes(2, 3, 17, few[..]))
+            println("{} {} {}", cast(2, 3, 91, 17, 77.5), byte(2, 3, 91, 17, 77.5), root(0.5, 1.5, 9.5, 17.25, 2.25))
+            println("{} {}", least(1.5, 2.0, 4.0), most(0.5, 1.5, 9.5, 17.25))
+            return 0
+        }
+        """, "75\n136 136 -69.500000\n4.500000 -63.250000\n") {
+        return false
+    }
+    if !wide() || !files() {
+        return false
+    }
+    // This program starts itself, and Linux on another processor cannot start
+    // a program for arm64 without the runner. test_kudac_arm64.kd has a
+    // program that starts others.
+    runner = ""
+    return children()
 }
 
 func darwinFacts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
@@ -1802,7 +1874,7 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return small() && larger() && repeatable() && refusals() && targets() && darwinFacts() && shapes() && profiled() && programs() && compilerItself()
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 || os.argc() == 3 else {
         eprintln("usage: test_kudac_darwin path-to-compiler [folder-for-the-programs]")
         return 2
@@ -1816,6 +1888,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         }
         return 1
     }
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
     let mk: [3]str = ["-d", "-t", "kudac-darwin.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
@@ -1826,6 +1899,9 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let last = text()
     if !ok {
         eprintln("FAIL macOS suite, last output [{}]", last)
+    }
+    if emulated != 0 {
+        println("{} programs for linux/arm64 ran", emulated)
     }
     let cleanup: [3]str = ["-rf", "--", folder]
     if run("/bin/rm", cleanup) != 0 || !ok {

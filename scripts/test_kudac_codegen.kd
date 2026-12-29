@@ -3,6 +3,10 @@
 // Calls, frames and proven checks of the Linux/amd64 code generator. Supply
 // the standalone compiler. Each program is compiled with an empty PATH, with
 // the proofs and with --proof-opt=off. Both must behave the same.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs on this machine, such as an emulator. The suite then also builds
+// each program for linux/arm64 and runs it: it must behave as on Linux/amd64.
 var pool: [1048576]u8
 
 var used: usize
@@ -18,6 +22,14 @@ var folder: str
 var passed: usize
 
 var failed: usize
+
+// The program that runs Linux/arm64 programs, or empty.
+var runner: str
+
+// The platform to build for, and how many programs for arm64 have run.
+var platform: str = "linux/amd64"
+
+var emulated: usize
 
 func cat(a: str, b: str) -> str {
     let start = used
@@ -49,6 +61,17 @@ func text() -> str {
     return output[0..outputSize].as_str()
 }
 
+// Runs a program that build made.
+func start(out: str) -> i32 uses /proc:exec {
+    if platform == "linux/arm64" {
+        emulated += 1
+        let args: [1]str = [out]
+        return run(runner, args)
+    }
+    let empty: [0]str = []
+    return run(out, empty[..])
+}
+
 // Builds folder/name.kd from source as folder/out with one option.
 func build(name: str, source: str, option: str, out: str) -> i32 uses /proc:exec, /fs:rw {
     let src = path(cat(name, ".kd"))
@@ -57,7 +80,7 @@ func build(name: str, source: str, option: str, out: str) -> i32 uses /proc:exec
     if res.err != 0 || res.val != source.len {
         return -1
     }
-    let args: [8]str = ["-i", "PATH=", compiler, "build", option, "-o", out, src]
+    let args: [9]str = ["-i", "PATH=", compiler, "build", cat("--platform=", platform), option, "-o", out, src]
     return run("/usr/bin/env", args)
 }
 
@@ -72,25 +95,47 @@ func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
 }
 
 // Runs source built with and without the proofs. Both must exit with status
-// and print the same text, which starts with first and ends with last.
+// and print the same text, which starts with first and ends with last. With a
+// runner, the program for arm64 must print that text too.
 func same(what: str, source: str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return sameWith(what, source, source, status, first, last)
+}
+
+func sameWith(what: str, source: str, armSource: str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     let mark = used
+    if !proofs(what, source, status, first, last) {
+        return false
+    }
+    if runner != "" {
+        let said = cat(text(), "")
+        platform = "linux/arm64"
+        let ok = proofs(what, armSource, status, first, last)
+        platform = "linux/amd64"
+        if !ok || said != text() {
+            eprintln("{}: linux/amd64 printed [{}]", what, said)
+            return false
+        }
+    }
+    used = mark
+    return true
+}
+
+func proofs(what: str, source: str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     var said = ""
-    let empty: [0]str = []
     let options: [2]str = ["--proof-opt=off", "--proof-opt=on"]
     for option in options {
         let out = path("program")
         if build("t", source, option, out) != 0 {
-            eprintln("{}: build with {} failed", what, option)
+            eprintln("{}: build for {} with {} failed", what, platform, option)
             return false
         }
-        let rc = run(out, empty[..])
+        let rc = start(out)
         if rc != status {
-            eprintln("{}: {} exit {} expected {}", what, option, rc, status)
+            eprintln("{}: {} {} exit {} expected {}", what, platform, option, rc, status)
             return false
         }
         if !str.starts_with(text(), first) || !str.ends_with(text(), last) {
-            eprintln("{}: {} expected [{}] and [{}]", what, option, first, last)
+            eprintln("{}: {} {} expected [{}] and [{}]", what, platform, option, first, last)
             return false
         }
         if option == options[0] {
@@ -100,7 +145,6 @@ func same(what: str, source: str, status: i32, first: str, last: str) -> bool us
             return false
         }
     }
-    used = mark
     return true
 }
 
@@ -326,9 +370,18 @@ func gives(what: str, source: str, want: str) uses /proc:exec, /fs:rw, /io/stdou
     verdict(cat("calls: ", what), same(what, source, 0, want, want))
 }
 
-// A program that builds only while its frames are this small.
-func budgeted(what: str, source: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    verdict(cat("stack: ", what), same(what, source, 0, want, want))
+// A program that builds only while its frames are this small. LIMIT stands for
+// the budget. Frames on arm64 are multiples of 16 bytes.
+func budgeted(what: str, limit: str, armLimit: str, source: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    verdict(cat("stack: ", what), sameWith(what, limited(source, limit), limited(source, armLimit), 0, want, want))
+}
+
+func limited(source: str, limit: str) -> str {
+    var i: usize = 0
+    while source[i..i + 5].as_str() != "LIMIT" {
+        i += 1
+    }
+    return cat(source[0..i].as_str(), cat(limit, source[i + 5..].as_str()))
 }
 
 func calls() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -836,18 +889,23 @@ func hot() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if ok {
         let counts = fs.write_file(report, output[0..outputSize])
         ok = counts.err == 0 && build("t", source, cat("--pgo=", report), path("program")) == 0 && run(path("program"), empty[..]) == 0 && text() == want
+        if ok && runner != "" {
+            platform = "linux/arm64"
+            ok = build("t", source, cat("--pgo=", report), path("program")) == 0 && start(path("program")) == 0 && text() == want
+            platform = "linux/amd64"
+        }
     }
     verdict("calls: a body that a counts report shows to be hot", ok)
 }
 
 func stacks() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    budgeted("a frame holds what the function uses", """
+    budgeted("a frame holds what the function uses", "376", "384", """
         pkg main
         func bump(n: &mut i64) -> i64 { *n = *n+1; return *n }
         func four(mut a: i64, mut b: i64, mut c: i64, mut d: i64) -> i64 {
             return bump(&mut a)+bump(&mut b)+bump(&mut c)+bump(&mut d)
         }
-        @budget(stack = 376)
+        @budget(stack = LIMIT)
         func work(x: i64) -> i64 {
             var r: i64 = 0
             if x > 0 {
@@ -858,17 +916,17 @@ func stacks() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         }
         func main() -> i32 uses /io/stdout:wo { println(work(5)); return 0 }
         """, "272\n")
-    budgeted("an expanded function has no frame", """
+    budgeted("an expanded function has no frame", "96", "96", """
         pkg main
         func add(a: i64, b: i64) -> i64 { return a + b }
         func mul(a: i64, b: i64) -> i64 { return add(a, a) * b }
-        @budget(stack = 96)
+        @budget(stack = LIMIT)
         func work(x: i64) -> i64 { return add(mul(x, x), mul(x + 1, x)) }
         func main() -> i32 uses /io/stdout:wo { println(work(5)); return 0 }
         """, "110\n")
     // With l1 to l5 expanded the frame of work is too large. The compiler
     // then emits the program without register arguments and expansions.
-    budgeted("a budget that holds only without expansions", """
+    budgeted("a budget that holds only without expansions", "600", "600", """
         pkg main
         func l1(a: i64, b: i64, c: i64) -> i64 { return (a ^ b) * l2(a + b, b - c, c * a) }
         func l2(a: i64, b: i64, c: i64) -> i64 { return (a & c) - l3(a * b, a | c, b) }
@@ -882,7 +940,7 @@ func stacks() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             for i in 0..60 { r = r * 3 + t[(i * 7) % 60] }
             return r
         }
-        @budget(stack = 600)
+        @budget(stack = LIMIT)
         func work(x: i64) -> i64 { return l1(x, x + 1, x + 2) + deep(x) }
         func main() -> i32 uses /io/stdout:wo { println(work(5)); return 0 }
         """, "8288095712476420427\n")
@@ -902,6 +960,10 @@ func stacks() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
 }
 
+func counts(source: str) -> bool uses /proc:exec, /fs:rw {
+    return build("t", source, "--instrument=counts", path("program")) == 0 && start(path("program")) == 0 && str.contains(text(), "t.one:call#0 line=2 count=9")
+}
+
 // The counts name every call, so a build that counts expands none.
 func counting() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let source = """
@@ -914,8 +976,12 @@ func counting() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return 0
         }
         """
-    let empty: [0]str = []
-    let ok = build("t", source, "--instrument=counts", path("program")) == 0 && run(path("program"), empty[..]) == 0 && str.contains(text(), "t.one:call#0 line=2 count=9")
+    var ok = counts(source)
+    if ok && runner != "" {
+        platform = "linux/arm64"
+        ok = counts(source)
+        platform = "linux/amd64"
+    }
     verdict("calls: --instrument=counts counts calls of small functions", ok)
 }
 
@@ -1171,12 +1237,13 @@ func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     counting()
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_codegen path-to-compiler")
         return 2
     }
     compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
     let mk: [3]str = ["-d", "-t", "kudac-codegen.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
@@ -1187,6 +1254,9 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let cleanup: [3]str = ["-rf", "--", folder]
     if run("/bin/rm", cleanup) != 0 {
         return 1
+    }
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
     }
     println("{} passed, {} failed", passed, failed)
     if failed != 0 {

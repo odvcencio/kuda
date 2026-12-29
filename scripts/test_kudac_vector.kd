@@ -1,11 +1,15 @@
 #!/usr/bin/env -S kuda run
 
-// Loops with vector code on Linux/amd64 and macOS: fill, copy, compare and
-// sum. Supply the standalone compiler. Each program is compiled with an
-// empty PATH, with vector code and with --proof-opt=off, which handles one
-// element at a time. Both must print the same text and end with the same
-// status. Further builds report how many loops got vector code, for this
-// machine and for macOS.
+// Loops with vector code on Linux and macOS: fill, copy, compare and sum.
+// Supply the standalone compiler. Each program is compiled with an empty
+// PATH, with vector code and with --proof-opt=off, which handles one element
+// at a time. Both must print the same text and end with the same status.
+// Further builds report how many loops got vector code, for this machine, for
+// Linux/arm64 and for macOS.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs on this machine, such as an emulator. The suite then also builds
+// each program for linux/arm64 and runs it: it must behave as on Linux/amd64.
 //
 // With a folder as the second argument, the suite on Linux/amd64 also writes
 // what each program printed and its status to results.txt in that folder. On
@@ -32,6 +36,11 @@ var failed: usize
 
 // The platform to build for.
 var target: str = "linux/amd64"
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
 
 // The suite runs on a Mac.
 var mac: bool
@@ -122,17 +131,46 @@ func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
     eprintln("FAIL {}, last output [{}]", what, text())
 }
 
-// The program with one element at a time and the program built with option
-// print the same text, which ends with last, and exit with status.
-func same(what: str, source: str, option: str, status: i32, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+// Runs the program that build made.
+func start() -> i32 uses /proc:exec {
+    if target == "linux/arm64" {
+        emulated += 1
+        let args: [1]str = [path("program")]
+        return run(runner, args)
+    }
     let empty: [0]str = []
+    return run(path("program"), empty[..])
+}
+
+// The program with one element at a time and the program built with option
+// print the same text, which ends with last, and exit with status. With a
+// runner, both programs for Linux/arm64 must print that text too.
+func same(what: str, source: str, option: str, status: i32, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return agree(what, source, option, status, last) && (runner == "" || onArm(what, source, option, status)) && agreed(what, status)
+}
+
+// The last output came from Linux/amd64. Both programs for Linux/arm64 print
+// the same.
+func onArm(what: str, source: str, option: str, status: i32) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let said = cat(text(), "")
+    target = "linux/arm64"
+    let ok = agree(what, source, option, status, said)
+    target = "linux/amd64"
+    if ok && said != text() {
+        eprintln("{}: linux/amd64 printed [{}]", what, said)
+        return false
+    }
+    return ok
+}
+
+func agree(what: str, source: str, option: str, status: i32, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     if build(source, "--proof-opt=off", "--simd=auto") != 0 {
         eprintln("{}: build with --proof-opt=off failed", what)
         return false
     }
-    var rc = run(path("program"), empty[..])
+    var rc = start()
     if rc != status || !str.ends_with(text(), last) {
-        eprintln("{}: --proof-opt=off exit {} expected {} and [{}]", what, rc, status, last)
+        eprintln("{}: {} --proof-opt=off exit {} expected {} and [{}]", what, target, rc, status, last)
         return false
     }
     let said = cat(text(), "")
@@ -140,12 +178,12 @@ func same(what: str, source: str, option: str, status: i32, last: str) -> bool u
         eprintln("{}: build with {} failed", what, option)
         return false
     }
-    rc = run(path("program"), empty[..])
+    rc = start()
     if rc != status || said != text() {
-        eprintln("{}: {} exit {} expected {} and [{}]", what, option, rc, status, said)
+        eprintln("{}: {} {} exit {} expected {} and [{}]", what, target, option, rc, status, said)
         return false
     }
-    return agreed(what, status)
+    return true
 }
 
 // A failed check names the source with its folder, which differs.
@@ -228,9 +266,9 @@ func countedFor(platform: str, what: str, source: str, option: str, want: usize)
     return ok
 }
 
-// Want loops get vector code, here and on macOS.
+// Want loops get vector code, here and on both arm64 systems.
 func everywhere(what: str, source: str, want: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
-    return counted(what, source, "--simd=auto", want) && (mac || countedFor("darwin/arm64", what, source, "--simd=auto", want))
+    return counted(what, source, "--simd=auto", want) && (mac || (countedFor("linux/arm64", what, source, "--simd=auto", want) && countedFor("darwin/arm64", what, source, "--simd=auto", want)))
 }
 
 // The behaviour is that of the element loop, and want loops got vector code.
@@ -595,8 +633,17 @@ func atTheEnd(length: usize, loop: str) -> str {
 // program ends: a step past it is a memory fault (status 139) and not the
 // message of the index check (status 70).
 func edge(what: str, loop: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = outside(what, loop)
+    if ok && runner != "" {
+        target = "linux/arm64"
+        ok = outside(what, loop)
+        target = "linux/amd64"
+    }
+    verdict(what, ok)
+}
+
+func outside(what: str, loop: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     let mark = used
-    let empty: [0]str = []
     var ok = build(atTheEnd(8192, loop), "--proof-opt=on", "--simd=auto") == 0
     // Lengthen `last` until the memory ends with a page.
     var page: usize = 4096
@@ -611,16 +658,16 @@ func edge(what: str, loop: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stde
         ok = false
     }
     if ok {
-        let rc = run(path("program"), empty[..])
+        let rc = start()
         if rc != 70 || !str.ends_with(text(), ": index out of range\n") {
             eprintln("{}: exit {} expected 70 and the message of the index check", what, rc)
             ok = false
         }
-        ok = ok && agreed(what, rc)
+        ok = ok && (target == "linux/arm64" || agreed(what, rc))
     }
     ok = ok && everywhere(what, atTheEnd(length, loop), 1)
-    verdict(what, ok)
     used = mark
+    return ok
 }
 
 func edges() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -696,8 +743,8 @@ func builds() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     ok = ok && build(small, "--proof-opt=on", "--simd=auto") != 0 && str.contains(text(), "code_bytes is ")
     target = "linux/amd64"
     verdict("build: code_bytes counts the vector code for macOS", ok)
-    ok = countedFor("linux/arm64", "--platform=linux/arm64", source, "--simd=auto", 999)
-    verdict("build: --platform=linux/arm64 reports no vector code", ok)
+    ok = countedFor("linux/arm64", "--simd=scalar", source, "--simd=scalar", 0) && countedFor("linux/arm64", "--proof-opt=off", source, "--proof-opt=off", 0)
+    verdict("build: --simd=scalar and --proof-opt=off for Linux/arm64", ok)
     ok = same("--tape", source, "--proof-opt=on", 0, "")
     let plain = cat(text(), "")
     let tape = path("run.tape")
@@ -764,7 +811,7 @@ func onMac() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return 0
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 || os.argc() == 3 else {
         eprintln("usage: test_kudac_vector path-to-compiler [folder-of-results.txt]")
         return 2
@@ -782,6 +829,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if mac {
         return onMac()
     }
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
     let mk: [3]str = ["-d", "-t", "kudac-vector.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
@@ -808,6 +856,9 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             eprintln("FAIL writing results.txt in {}", shared)
             return 1
         }
+    }
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
     }
     println("{} passed, {} failed", passed, failed)
     if failed != 0 {

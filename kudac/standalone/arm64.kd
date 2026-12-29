@@ -1,8 +1,9 @@
 pkg main
 
-// Linux AArch64 backend for package builds. The frame layout and caller's
-// argument block are shared with amd64. x0 holds the value or place, x1 the
-// right operand, x7 the destination. x9-x13 are temporary registers.
+// arm64 instructions that both systems share: constants, addresses, floating
+// point, the runtime's system calls and the entry code of Linux. The use of
+// the registers is described in arm64_operand.kd. The layout of the caller's
+// argument block is the same as on amd64.
 var arm64: bool
 
 func arm(ins: usize) {
@@ -39,24 +40,6 @@ func armAddress(reg: usize, off: usize) {
     } else {
         armImm(9, off)
         arm(0xcb0903a0 | reg)
-    }
-}
-
-func armReload(reg: usize, off: usize) {
-    if off <= 256 {
-        arm(0xf84003a0 | (((0 - off) & 511) << 12) | reg)
-    } else {
-        armAddress(10, off)
-        arm(0xf9400140 | reg)
-    }
-}
-
-func armSave(off: usize) {
-    if off <= 256 {
-        arm(0xf80003a0 | (((0 - off) & 511) << 12))
-    } else {
-        armAddress(10, off)
-        arm(0xf9000140)
     }
 }
 
@@ -128,140 +111,12 @@ func armReloc(at: usize, dest: usize) {
     patch(at, op | (((dest - at) >> 2) & 0x3ffffff), 4)
 }
 
-func armNarrow(t: usize) {
-    let n = types[t].size
-    if n == 0 || n > 4 {
-        return
-    }
-    var op: usize = 0xd3400000
-    if signed(t) {
-        op = 0x93400000
-    }
-    arm(op | ((n * 8 - 1) << 10))
-}
-
-func armLoad(t: usize) {
-    let n = types[t].size
-    var op: usize = 0x39400000
-    if signed(t) {
-        op = 0x39800000
-    }
-    if n == 2 {
-        op += 0x40000000
-    } else if n == 4 {
-        op += 0x80000000
-    } else if n == 8 {
-        op = 0xf9400000
-    } else if n != 1 {
-        problem("invalid ARM64 load")
-    }
-    arm(op)
-}
-
-func armStore(n: usize) {
-    if n == 8 {
-        arm(0xf90000e0)
-    } else if n == 4 {
-        arm(0xb90000e0)
-    } else if n == 2 {
-        arm(0x790000e0)
-    } else if n == 1 {
-        arm(0x390000e0)
-    } else {
-        problem("invalid ARM64 store")
-    }
-}
-
-func armBlock(n: usize, zero: bool) {
-    if n == 0 {
-        return
-    }
-    if n <= 64 && n % 8 == 0 {
-        for i in 0..n / 8 {
-            if zero {
-                arm(0xf90000ff | (i << 10))
-            } else {
-                arm(0xf9400009 | (i << 10))
-                arm(0xf90000e9 | (i << 10))
-            }
-        }
-        return
-    }
-    armImm(9, n)
-    arm(0xaa0003ea)
-    let again = pc
-    if zero {
-        arm(0x380014ff)
-    } else {
-        arm(0x3840154b)
-        arm(0x380014eb)
-    }
-    arm(0xf1000529)
-    branch(5, again)
-}
-
-func armCompareBytes(op: str, shift: usize) {
-    if stacked {
-        armSameBytes(shift)
-    } else {
-        armCompareViews(shift)
-    }
-    if op == "==" {
-        flag(4)
-    } else if op == "!=" {
-        flag(5)
-    } else {
-        errorAt(pos - 1, join("the operator ", op, " on text or a slice"))
-    }
-}
-
-// Descriptors in x0 and x1. The zero flag is set when the bytes match.
-// An element takes 1 << shift bytes.
-func armSameBytes(shift: usize) {
-    arm(0xf9400409)
-    arm(0xf940042a)
-    arm(0xeb0a013f)
-    let lengths = jump(5)
-    arm(0xf100013f)
-    let empty = jump(4)
-    // lsl x9, x9, #shift: the loop below counts bytes.
-    if shift != 0 {
-        arm(0xd3400129 | ((64 - shift) << 16) | ((63 - shift) << 10))
-    }
-    arm(0xf940000a)
-    arm(0xf940002b)
-    let again = pc
-    arm(0x3840154c)
-    arm(0x3840156d)
-    arm(0x6b0d019f)
-    let diff = jump(5)
-    arm(0xf1000529)
-    branch(5, again)
-    here(diff)
-    here(empty)
-    here(lengths)
-}
-
 func armExit() {
-    if darwin {
-        darwinExit()
-        return
+    if !darwin {
+        recordCall(231)
     }
-    recordCall(231)
-    armImm(8, 94)
-    arm(0xd4000001)
+    armSystem("_exit", 94)
     arm(0xd4200000)
-}
-
-func armEnter() -> usize {
-    arm(0xa9bf7bfd)
-    arm(0x910003fd)
-    let mark = pc
-    arm(0)
-    arm(0)
-    arm(0xcb2963ff)
-    arm(0xf81f83a7)
-    return mark
 }
 
 func armLeave() {
@@ -303,7 +158,7 @@ func armRuntime(f: usize, name: str) {
     } else if name == "readByte" {
         arm(0xf94004e0)
         arm(0x39400000)
-    } else if name == "borrow" || (darwin && name == "lend") {
+    } else if name == "borrow" || name == "lend" {
         arm(0xf9400ce0)
         arm(0xf90004e0)
         arm(0xf94008e0)
@@ -313,90 +168,6 @@ func armRuntime(f: usize, name: str) {
         problem("unknown ARM64 system operation")
     }
     arm(0xf90000e0)
-}
-
-// Use the base ARMv8.0 exclusive pair. No dependency on LSE instructions.
-// x7 points to the cell. Return the observed value for exchange and add,
-// and a boolean for compare-and-swap.
-func armAtomic(op: str) {
-    if !stacked {
-        armExchange(op)
-        return
-    }
-    let again = pc
-    arm(0xc85ffce9) // ldaxr x9, [x7]
-    var mismatch: usize = 0
-    if op == "cas_i64" {
-        arm(0xeb00013f)
-        mismatch = jump(5)
-        arm(0xaa0103ea)
-    } else if op == "add_i64" {
-        arm(0x8b00012a)
-    } else if op == "sub_i64" {
-        arm(0xcb00012a)
-    } else {
-        arm(0xaa0003ea)
-    }
-    arm(0xc80bfcea) // stlxr w11, x10, [x7]
-    arm(0x7100017f)
-    branch(5, again)
-    if op == "cas_i64" {
-        here(mismatch)
-        arm(0xd5033f5f) // clrex on mismatch
-        flag(4)
-    } else {
-        arm(0xaa0903e0)
-    }
-}
-
-func armBinary(t: usize, op: str) -> usize {
-    let cc = condition(op, signed(t))
-    if cc != 0 {
-        arm(0xeb01001f)
-        flag(cc)
-        return Bool
-    }
-    if op == "+" {
-        arm(0x8b010000)
-    } else if op == "-" {
-        arm(0xcb010000)
-    } else if op == "*" {
-        arm(0x9b017c00)
-    } else if op == "&" {
-        arm(0x8a010000)
-    } else if op == "|" {
-        arm(0xaa010000)
-    } else if op == "^" {
-        arm(0xca010000)
-    } else if op == "<<" || op == ">>" {
-        if types[t].size < 8 {
-            arm(0x92401021)
-        }
-        if op == "<<" {
-            arm(0x9ac12000)
-        } else if signed(t) {
-            arm(0x9ac12800)
-        } else {
-            arm(0x9ac12400)
-        }
-    } else if op == "/" || op == "%" {
-        arm(0xf100003f)
-        trapIf(4, DivideFault, operatorAt)
-        if signed(t) {
-            arm(0x9ac10c09)
-        } else {
-            arm(0x9ac10809)
-        }
-        if op == "%" {
-            arm(0x9b018120)
-        } else {
-            arm(0xaa0903e0)
-        }
-    } else {
-        errorAt(pos - 1, join("the operator ", op, ""))
-    }
-    narrow(t)
-    return t
 }
 
 func armFloatIn(t: usize) {
@@ -415,6 +186,8 @@ func armFloatOut(t: usize) {
     }
 }
 
+// Conversions and the functions after them keep intermediate values in x16 and
+// x17 only: x8 to x15 can hold operands that a later operation needs.
 func armConvert(from: usize, to: usize) {
     if floating(from) {
         armFloatIn(from)
@@ -565,24 +338,13 @@ func armFloatBinary(t: usize, op: str) -> usize {
     let sz = armFloatPair(t)
     if condition(op, false) != 0 {
         arm(0x1e212000 | sz)
-        if !stacked {
-            var cc = condition(op, true)
-            if op == "<" {
-                cc = 8
-            } else if op == "<=" {
-                cc = 6
-            }
-            pend = Operand.{ kind: Truth, base: cc }
-            return Bool
-        }
-        // Unordered has V set. MI and LS exclude NaN for < and <=.
+        var cc = condition(op, true)
         if op == "<" {
-            arm(0x9a9f57e0)
+            cc = 8
         } else if op == "<=" {
-            arm(0x9a9f87e0)
-        } else {
-            flag(condition(op, true))
+            cc = 6
         }
+        pend = Operand.{ kind: Truth, base: cc }
         return Bool
     }
     if op == "+" {
