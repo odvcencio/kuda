@@ -312,6 +312,16 @@ pointer in `kd_q4_decode_plan`.
   one extra word per route. Each request uses the high 16 bits for the
   slot and the low 16 bits for the expert ID. Finish all fills before
   consuming slots. Reset if a fill fails.
+- `kuda run scripts/ptx_readout.kd -- segmented` emits the optional
+  `kd_q4_segmented_page_plan` and `kd_q4_segmented_decode_plan` kernels.
+  They use the corresponding planner arguments and need
+  `2 * capacity + 2` state words. Reset on first use and after any error.
+  Use the same policy for both kernels sharing a directory. New pages
+  enter a probationary list. Reuse promotes a page to the protected
+  list, which demotes its oldest page when full. At least 512 slots or
+  one eighth of capacity, whichever is larger, stay available for
+  probationary pages. At 512 slots or fewer the whole cache is
+  probationary. This policy favors reuse across scans of other experts.
 - `kd_q4_decode_plan` takes the page planner arguments followed by
   a pointer to a mapped, pinned host control area. Set both count and
   top-k to eight. Use a single 256-thread block and issue layers in

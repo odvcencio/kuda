@@ -871,12 +871,77 @@ func q4_expert(mapped: bool, batch: bool) uses /io/stdout:wo {
     """)
 }
 
+// The list runs from free through probationary to protected slots.
+// A miss inserts before the first protected slot. A hit moves to the
+// tail once, in pass zero. Bit eight of the tag marks protected pages.
+// The fill and slot encodings are identical to the ordinary LRU planner.
+func segmented_touch() uses /io/stdout:wo {
+    line("""
+            mov.u32 %before, %first;
+            bra SEGMENT_MOVE;
+        SEGMENT_HIT:
+            setp.ne.u32 %a, %pass, 0;
+            @%a bra EMIT;
+            mov.u32 %before, %n;
+            setp.eq.u32 %a, %limit, 0;
+            @%a bra SEGMENT_MOVE;
+            mad.wide.u32 %tagp, %slot, 4, %tags;
+            ld.global.u32 %key, [%tagp];
+            and.b32 %t, %key, 256;
+            setp.eq.u32 %a, %t, 0;
+            @%a add.u32 %used, %used, 1;
+            @%a or.b32 %key, %key, 256;
+            @%a st.global.u32 [%tagp], %key;
+        SEGMENT_MOVE:
+            mad.lo.u32 %p, %slot, 4, %base;
+            ld.shared.u32 %link, [%p];
+            and.b32 %next, %link, 65535;
+            shr.u32 %prev, %link, 16;
+            mad.lo.u32 %q, %prev, 4, %base;
+            st.shared.u16 [%q], %next;
+            mad.lo.u32 %q, %next, 4, %base;
+            st.shared.u16 [%q+2], %prev;
+            mad.lo.u32 %q, %before, 4, %base;
+            ld.shared.u16 %last, [%q+2];
+            st.shared.u16 [%q+2], %slot;
+            mad.lo.u32 %q, %last, 4, %base;
+            st.shared.u16 [%q], %slot;
+            mad.lo.u32 %link, %last, 65536, %before;
+            st.shared.u32 [%p], %link;
+            setp.ne.u32 %a, %pass, 0;
+            @%a bra EMIT;
+            setp.eq.u32 %a, %limit, 0;
+            @%a bra EMIT;
+            setp.eq.u32 %a, %first, %slot;
+            @%a mov.u32 %first, %next;
+            setp.eq.u32 %a, %first, %n;
+            @%a mov.u32 %first, %slot;
+            setp.le.u32 %a, %used, %limit;
+            @%a bra EMIT;
+            // The oldest protected page is already at the probationary
+            // tail. Move the boundary without changing any links.
+            mad.wide.u32 %tagp, %first, 4, %tags;
+            ld.global.u32 %key, [%tagp];
+            and.b32 %key, %key, 0xfffffeff;
+            st.global.u32 [%tagp], %key;
+            mad.lo.u32 %q, %first, 4, %base;
+            ld.shared.u16 %first, [%q];
+            sub.u32 %used, %used, 1;
+    """)
+}
+
 // One CTA owns a global circular LRU for the duration of one layer.
 // Each packed link holds two 16-bit indices. The extra index is the
 // sentinel, with next = oldest and prev = newest. Empty slots start at
 // the front of the list. Only lane zero mutates links and plans fills.
-func paged_cache(decode: bool) uses /io/stdout:wo {
-    if decode {
+func paged_cache(decode: bool, segmented: bool) uses /io/stdout:wo {
+    if segmented {
+        if decode {
+            line("    .visible .entry kd_q4_segmented_decode_plan(")
+        } else {
+            line("    .visible .entry kd_q4_segmented_page_plan(")
+        }
+    } else if decode {
         line("    .visible .entry kd_q4_decode_plan(")
     } else {
         line("    .visible .entry kd_q4_page_plan(")
@@ -892,6 +957,10 @@ func paged_cache(decode: bool) uses /io/stdout:wo {
     line("    {")
     if decode {
         line("        .reg .u64 %ctrl, %begin, %elapsed;")
+    }
+    if segmented {
+        line("        .reg .u64 %meta;")
+        line("        .reg .u32 %first, %used, %limit, %before;")
     }
     line("""
             .shared .align 4 .b8 links[32772];
@@ -1009,6 +1078,24 @@ func paged_cache(decode: bool) uses /io/stdout:wo {
             bar.sync 0;
             setp.ne.u32 %a, %thread, 0;
             @%a bra SAVE;
+    """)
+    if segmented {
+        // One extra word stores the protected head and length. Reserve
+        // room for every route in a group, even at the smallest capacity.
+        line("""
+            mad.wide.u32 %meta, %n, 4, %tags;
+            shr.u32 %limit, %n, 3;
+            max.u32 %limit, %limit, 512;
+            min.u32 %limit, %limit, %n;
+            sub.u32 %limit, %n, %limit;
+            mov.u32 %t, %n;
+            setp.eq.u32 %a, %reset, 0;
+            @%a ld.global.u32 %t, [%meta];
+            shr.u32 %used, %t, 16;
+            and.b32 %first, %t, 65535;
+        """)
+    }
+    line("""
             mov.u32 %start, 0;
             mov.u32 %nf, 0;
         TOKEN:
@@ -1024,7 +1111,13 @@ func paged_cache(decode: bool) uses /io/stdout:wo {
             mad.lo.u32 %addr, %id, 4, %table;
             ld.shared.u32 %slot, [%addr];
             setp.lt.u32 %a, %slot, %n;
-            @%a bra TOUCH;
+    """)
+    if segmented {
+        line("        @%a bra SEGMENT_HIT;")
+    } else {
+        line("        @%a bra TOUCH;")
+    }
+    line("""
             // Protect every existing member of this token before a miss.
             setp.eq.u32 %a, %pass, 0;
             @%a bra ADVANCE;
@@ -1046,24 +1139,32 @@ func paged_cache(decode: bool) uses /io/stdout:wo {
             add.u32 %nf, %nf, 1;
             mad.wide.u32 %ptr, %nf, 4, %fills;
             st.global.u32 [%ptr], %t;
-        TOUCH:
-            mad.lo.u32 %p, %slot, 4, %base;
-            ld.shared.u32 %link, [%p];
-            ld.shared.u16 %last, [%root+2];
-            setp.eq.u32 %a, %last, %slot;
-            @%a bra EMIT;
-            and.b32 %next, %link, 65535;
-            shr.u32 %prev, %link, 16;
-            mad.lo.u32 %q, %prev, 4, %base;
-            st.shared.u16 [%q], %next;
-            mad.lo.u32 %q, %next, 4, %base;
-            st.shared.u16 [%q+2], %prev;
-            mad.lo.u32 %q, %last, 4, %base;
-            st.shared.u16 [%q], %slot;
-            st.shared.u16 [%root+2], %slot;
-            shl.b32 %link, %last, 16;
-            or.b32 %link, %link, %n;
-            st.shared.u32 [%p], %link;
+    """)
+    if segmented {
+        segmented_touch()
+    } else {
+        line("""
+            TOUCH:
+                mad.lo.u32 %p, %slot, 4, %base;
+                ld.shared.u32 %link, [%p];
+                ld.shared.u16 %last, [%root+2];
+                setp.eq.u32 %a, %last, %slot;
+                @%a bra EMIT;
+                and.b32 %next, %link, 65535;
+                shr.u32 %prev, %link, 16;
+                mad.lo.u32 %q, %prev, 4, %base;
+                st.shared.u16 [%q], %next;
+                mad.lo.u32 %q, %next, 4, %base;
+                st.shared.u16 [%q+2], %prev;
+                mad.lo.u32 %q, %last, 4, %base;
+                st.shared.u16 [%q], %slot;
+                st.shared.u16 [%root+2], %slot;
+                shl.b32 %link, %last, 16;
+                or.b32 %link, %link, %n;
+                st.shared.u32 [%p], %link;
+        """)
+    }
+    line("""
         EMIT:
             setp.eq.u32 %a, %pass, 0;
             @%a bra ADVANCE;
@@ -1085,6 +1186,10 @@ func paged_cache(decode: bool) uses /io/stdout:wo {
         DONE:
             st.global.u32 [%fills], %nf;
     """)
+    if segmented {
+        line("        mad.lo.u32 %t, %used, 65536, %first;")
+        line("        st.global.u32 [%meta], %t;")
+    }
     if decode {
         exchange_pages()
     }
@@ -1506,6 +1611,11 @@ func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
+    if os.argc() == 2 && os.argv(1) == "segmented" {
+        paged_cache(false, true)
+        paged_cache(true, true)
+        return 0
+    }
     experts(false)
     tq3(false, false)
     tq3(true, false)
@@ -1515,13 +1625,13 @@ func main() -> i32 uses /io/stdout:wo {
     tq3(false, true)
     codec()
     pool()
-    paged_cache(false)
+    paged_cache(false, false)
     q4_expert(false, true)
     experts(true)
     router2048()
     router2048_warp()
     top8()
-    paged_cache(true)
+    paged_cache(true, false)
     copy_pages()
     return 0
 }
