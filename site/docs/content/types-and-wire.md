@@ -12,7 +12,7 @@ Kuda's type system is static, unboxed by default, and explicit about byte widths
 | Unsigned Ints | `u8`, `u16`, `u32`, `u64`, `u128`, `usize` | `1..16 B` (`usize=8`) | `1..16 B` (`usize=4`) | Explicit casts with `as` |
 | Signed Ints | `i8`, `i16`, `i32`, `i64`, `i128`, `isize` | `1..16 B` (`isize=8`) | `1..16 B` (`isize=4`) | Two's complement arithmetic |
 | Endian Wire Ints | `u16le`, `u32le`, `u64le`, `i16le`, `i32le`, `i64le`, `u16be`, `u32be`, `u64be`, `i16be`, `i32be`, `i64be` | `2, 4, 8 B` | `2, 4, 8 B` | Exact byte order in `@wire` structs |
-| Floating Point | `f32`, `f64` | `4 B`, `8 B` | `4 B`, `8 B` | IEEE-754; strict quiet NaN canonicalization |
+| Floating Point | `f32`, `f64` | `4 B`, `8 B` | `4 B`, `8 B` | IEEE-754; target-defined quiet-NaN sign |
 | Physical Units | `Duration`, `Bytes`, `Money` | `8 B` | `8 B` | Nominal types preventing unit mixups |
 | SIMD Values | `vec4f`, `vec4i`, `vec16u8`, `mat4f` | `16 B` (`mat4f=64 B`) | `16 B` (`mat4f=64 B`) | 16-byte aligned; portable `Vec<T, N>` also supported |
 | Slices & Strings | `str`, `[]T`, `[]mut T` | `16 B` (`{ptr, len}`) | `8 B` (`{ptr, len}`) | Zero implicit reallocation |
@@ -65,7 +65,7 @@ const (
 
 In `HalfF64`, division happens in `f64` and yields `0.5`. In `IntFirst`, `(1 / 2)` finishes in integer arithmetic first (`0`) before the cast produces `0.0`. Decimal literals in an `f32` context round directly to the nearest `f32` (ties to even significand).
 
-Strict scalar `+`, `-`, `*`, `/`, and `sqrt` canonicalize newly produced NaNs to negative quiet NaN (`0xffc00000` for `f32`, `0xfff8000000000000` for `f64`). Code marked `@fastmath` relaxes that guarantee.
+Strict scalar `+`, `-`, `*`, `/`, and `sqrt` produce a quiet NaN whose sign bit is target-defined (`amd64`: negative `0xffc00000` for `f32` and `0xfff8000000000000` for `f64`; `arm64`: positive `0x7fc00000` for `f32` and `0x7ff8000000000000` for `f64`). Code marked `@fastmath` relaxes that guarantee.
 
 ## Physical Unit Literals
 

@@ -1,12 +1,11 @@
 pkg main
 
 // Loops that handle 16 bytes per step. This compiler
-// knows four shapes of a `for` loop whose body is one statement:
+// knows three shapes of a `for` loop whose body is one statement:
 //
 //   fill     xs[i] = c
 //   copy     xs[i] = ys[i]
 //   compare  if xs[i] != ys[i] { ... }
-//   sum      h += xs[i] as usize
 //
 // The element loop is always emitted, unchanged. The code here runs before
 // it. It handles whole steps at the start of the range and moves the index
@@ -26,14 +25,15 @@ const (
     FillShape: usize = 1
     CopyShape: usize = 2
     CompareShape: usize = 3
-    SumShape: usize = 4
     StepBytes: usize = 16
     // A shorter range is as fast one by one. The first limit is for a length
     // that is known when the loop starts, the second one for a constant. A
     // short copy right after its source was written is even slower in steps,
-    // because the processor cannot join several stores into one load.
+    // because the processor cannot join several stores into one load. Short
+    // slice comparisons stay scalar below LeastCompareBytes (ADR-0015 s1).
     LeastCount: usize = 8
     LeastConstant: usize = 32
+    LeastCompareBytes: usize = 64
 )
 
 // False with --simd=scalar. With --proof-opt=off every index is checked, so
@@ -57,7 +57,6 @@ struct VectorLoop {
     to: Stream, // written, or the left side of a comparison
     source: Stream,
     value: usize, // the first token of what a fill stores
-    total: usize, // the local that a sum adds to
 }
 
 // A sum of terms that ends before token at. It is the loop index times
@@ -196,8 +195,15 @@ func steadyValue(from: usize, to: usize, elem: usize, index: usize, item: usize)
 }
 
 // The range has a constant length that is too short for steps to pay.
-func brief(first: Operand, limit: Operand) -> bool {
-    return first.kind == Number && limit.kind == Number && limit.disp - first.disp < LeastConstant
+func brief(v: VectorLoop, first: Operand, limit: Operand) -> bool {
+    guard first.kind == Number && limit.kind == Number else {
+        return false
+    }
+    let count = limit.disp - first.disp
+    if v.shape == CompareShape {
+        return count * v.size < LeastCompareBytes
+    }
+    return count < LeastConstant
 }
 
 // Recognise the loop whose body opens at pos. Index and item are its locals,
@@ -234,7 +240,7 @@ func vectorShape(index: usize, item: usize, over: usize) -> VectorLoop {
     } else {
         v.to = streamAt(from, index, item)
         if v.to.next == 0 {
-            return sumShape(from, end, index, item, element)
+            return plain
         }
         if mark(v.to.next) != "=" {
             return plain
@@ -268,49 +274,6 @@ func operandAt(from: usize, index: usize, item: usize, element: Stream) -> Strea
         return s
     }
     return streamAt(from, index, item)
-}
-
-// `h += x` or `h = h + x`, where x can be in parentheses and can have the
-// suffix `as usize`.
-func sumShape(from: usize, end: usize, index: usize, item: usize, element: Stream) -> VectorLoop {
-    let plain: VectorLoop
-    var v: VectorLoop
-    v.shape = SumShape
-    if tokens[from].kind != 1 {
-        return plain
-    }
-    v.total = localID(tokens[from].word)
-    if v.total == 0 || v.total == index || v.total == item || temporary[v.total].ty != U64 {
-        return plain
-    }
-    var at = from + 2
-    if mark(from + 1) == "=" && mark(from + 2) == mark(from) && mark(from + 3) == "+" {
-        at = from + 4
-    } else if mark(from + 1) != "+=" {
-        return plain
-    }
-    var last = end
-    if mark(at) == "(" && tokens[at].mate + 1 == end {
-        at += 1
-        last = end - 1
-    }
-    for i in at..last {
-        if mark(i) == mark(from) {
-            return plain
-        }
-    }
-    v.source = operandAt(at, index, item, element)
-    if v.source.next == 0 {
-        return plain
-    }
-    if v.source.next != last && (mark(v.source.next) != "as" || primitive(mark(v.source.next + 1)) != U64 || v.source.next + 2 != last) {
-        return plain
-    }
-    if v.source.elem != Byte && v.source.elem != U64 {
-        return plain
-    }
-    v.size = types[v.source.elem].size
-    return v
 }
 
 // The jumps to the element loop.
@@ -425,13 +388,15 @@ func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, 
         lessen(2, index)
         elementLoop(6)
     }
+    var minCount = LeastCount
+    if v.shape == CompareShape {
+        minCount = LeastCompareBytes / v.size
+    }
     if !zero || limit.kind != Number {
-        arith(7, 2, constant(more(step as i64, LeastCount as i64) as usize), true)
+        arith(7, 2, constant(more(step as i64, minCount as i64) as usize), true)
         elementLoop(2)
     }
-    if v.shape != SumShape {
-        streamAddress(v.to, 7, start)
-    }
+    streamAddress(v.to, 7, start)
     if v.shape == FillShape {
         pos = v.value
         coerce(value(v.to.elem), v.to.elem)
@@ -471,9 +436,6 @@ func vectorSteps(v: VectorLoop, index: Operand, first: Operand, limit: Operand, 
 
 // The steps for amd64, in the registers that vectorSteps names.
 func sseSteps(v: VectorLoop, index: Operand, step: usize) {
-    if v.shape == SumShape {
-        raw(b"\x0f\x57\xc9\x0f\x57\xd2")
-    }
     registers(0x33, 0, 0, false)
     let top = label()
     var differs: usize = 0
@@ -485,11 +447,6 @@ func sseSteps(v: VectorLoop, index: Operand, step: usize) {
         raw(b"\x66\x0f\x74\xc1\x66\x0f\xd7\xc8")
         raw(b"\x81\xf9\xff\xff\x00\x00")
         differs = jump(5)
-    } else if v.shape == SumShape {
-        if v.size == 1 {
-            raw(b"\x66\x0f\xf6\xc2")
-        }
-        raw(b"\x66\x0f\xd4\xc8")
     } else {
         memory(0x0f11, 0, false, stepAt(7, v.size))
     }
@@ -501,17 +458,5 @@ func sseSteps(v: VectorLoop, index: Operand, step: usize) {
         registers(3, index.base, 0, true)
     } else {
         memory(1, 0, true, index)
-    }
-    if v.shape == SumShape {
-        raw(b"\x66\x0f\x70\xc1\xee\x66\x0f\xd4\xc1\x66\x48\x0f\x7e\xc0")
-        localPlace(v.total)
-        let h = pend
-        pend.kind = Settled
-        place = false
-        if h.kind == Held {
-            registers(3, h.base, 0, true)
-        } else {
-            memory(1, 0, true, reach(h, 1))
-        }
     }
 }
