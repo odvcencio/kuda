@@ -1,0 +1,202 @@
+// std.x25519 — the X25519 key exchange (RFC 7748).
+//
+// The private key and the shared secret are secret. The code below has no
+// branch and no array index that depends on them. A field element is 16 words
+// of 16 bits, so every product fits in an i64.
+pkg std.x25519
+
+const (
+    KEY_BYTES: usize = 32
+)
+
+// Bring each word back to 16 bits. The carry out of the last word has the
+// weight 2^256, and 2^256 is 38 modulo 2^255 - 19.
+@constant_time
+func carry(o: &mut [16]i64) {
+    for i in 0..15 {
+        let c = o[i] >> 16
+        o[i + 1] += c
+        o[i] -= c << 16
+    }
+    let c = o[15] >> 16
+    o[0] += 38 * c
+    o[15] -= c << 16
+}
+
+// Swap p and q if bit is 1. bit is 0 or 1.
+@constant_time
+func swap(p: &mut [16]i64, q: &mut [16]i64, bit: i64) {
+    let mask = 0 - bit
+    for i in 0..16 {
+        let t = mask & (p[i] ^ q[i])
+        p[i] ^= t
+        q[i] ^= t
+    }
+}
+
+@constant_time
+func add(a: &[16]i64, b: &[16]i64) -> [16]i64 {
+    var o: [16]i64
+    for i in 0..16 {
+        o[i] = a[i] + b[i]
+    }
+    return o
+}
+
+@constant_time
+func sub(a: &[16]i64, b: &[16]i64) -> [16]i64 {
+    var o: [16]i64
+    for i in 0..16 {
+        o[i] = a[i] - b[i]
+    }
+    return o
+}
+
+@constant_time
+func mul(a: &[16]i64, b: &[16]i64) -> [16]i64 {
+    var t: [32]i64
+    for i in 0..16 {
+        let x = a[i]
+        for j in 0..16 {
+            t[i + j] += x * b[j]
+        }
+    }
+    var o: [16]i64
+    for i in 0..16 {
+        o[i] = t[i] + 38 * t[i + 16]
+    }
+    carry(&mut o)
+    carry(&mut o)
+    return o
+}
+
+// a^(p - 2), which is 1/a. The exponent 2^255 - 21 has only the bits 2 and 4
+// clear.
+@constant_time
+func invert(a: &[16]i64) -> [16]i64 {
+    var c = *a
+    for step in 0..254 {
+        c = mul(&c, &c)
+        // The number of the step is public.
+        if step != 251 && step != 249 {
+            c = mul(&c, a)
+        }
+    }
+    return c
+}
+
+@constant_time
+func load(b: []u8) -> [16]i64 {
+    assert(b.len == 32)
+    var o: [16]i64
+    for i in 0..16 {
+        o[i] = (b[2 * i] as i64) | ((b[2 * i + 1] as i64) << 8)
+    }
+    // RFC 7748, section 5: ignore the top bit of the coordinate.
+    o[15] &= 0x7fff
+    return o
+}
+
+// Reduce to the one value below 2^255 - 19 and write 32 bytes.
+@constant_time
+func store(out: []mut u8, a: &[16]i64) {
+    assert(out.len == 32)
+    var t = *a
+    var m: [16]i64
+    carry(&mut t)
+    carry(&mut t)
+    carry(&mut t)
+    for _round in 0..2 {
+        m[0] = t[0] - 0xffed
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] &= 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let borrow = (m[15] >> 16) & 1
+        m[14] &= 0xffff
+        swap(&mut t, &mut m, 1 - borrow)
+    }
+    for i in 0..16 {
+        out[2 * i] = (t[i] & 0xff) as u8
+        out[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8
+    }
+}
+
+// out = scalar * point. The three slices hold 32 bytes each. The result is 0 if
+// `out` is the point at infinity, which happens for a public key of small
+// order. Then the exchange must stop (RFC 8446, section 7.4.2).
+@constant_time
+func ladder(out: []mut u8, scalar: []u8, point: []u8) -> u8 {
+    assert(out.len == 32 && scalar.len == 32)
+    var z: [32]u8
+    for i in 0..32 {
+        z[i] = scalar[i]
+    }
+    z[0] &= 248
+    z[31] = (z[31] & 127) | 64
+    let x = load(point)
+    var k: [16]i64
+    k[0] = 0xdb41
+    k[1] = 1
+    // (a : c) and (b : d) are two neighbouring multiples of the point.
+    var a: [16]i64
+    var b = x
+    var c: [16]i64
+    var d: [16]i64
+    a[0] = 1
+    d[0] = 1
+    for step in 0..255 {
+        let i = 254 - step
+        let bit = ((z[i >> 3] >> ((i & 7) as u8)) & 1) as i64
+        swap(&mut a, &mut b, bit)
+        swap(&mut c, &mut d, bit)
+        let ac = add(&a, &c)
+        let am = sub(&a, &c)
+        let bd = add(&b, &d)
+        let bm = sub(&b, &d)
+        let s = mul(&ac, &ac)
+        let t = mul(&am, &am)
+        let u = mul(&bd, &am)
+        let v = mul(&bm, &ac)
+        let sum = add(&u, &v)
+        let gap = sub(&u, &v)
+        let square = mul(&gap, &gap)
+        let e = sub(&s, &t)
+        let f = mul(&e, &k)
+        let g = add(&f, &s)
+        a = mul(&s, &t)
+        b = mul(&sum, &sum)
+        c = mul(&e, &g)
+        d = mul(&square, &x)
+        swap(&mut a, &mut b, bit)
+        swap(&mut c, &mut d, bit)
+    }
+    let inverse = invert(&c)
+    let result = mul(&a, &inverse)
+    store(out, &result)
+    var any: u8 = 0
+    for i in 0..32 {
+        any |= out[i]
+        z[i] = 0
+    }
+    return any
+}
+
+// Shared writes the shared secret of a private key and the public key of the
+// peer. False means that a length is wrong or that the peer sent a key of small
+// order: stop the exchange and do not use `out`.
+func Shared(out: []mut u8, private: []u8, peer: []u8) -> bool {
+    if out.len != KEY_BYTES || private.len != KEY_BYTES || peer.len != KEY_BYTES {
+        return false
+    }
+    return ladder(out, private, peer) != 0
+}
+
+// Public writes the public key of a private key: 32 bytes from the random
+// source of the system.
+func Public(out: []mut u8, private: []u8) -> bool {
+    var base: [32]u8
+    base[0] = 9
+    return Shared(out, private, base[..])
+}

@@ -1,0 +1,2175 @@
+#!/usr/bin/env -S kuda run
+
+// std.tls, std.x509, std.https and the packages below them: published test
+// vectors, certificate chains that must fail, a server that breaks the rules of
+// TLS 1.3, and a real server on 127.0.0.1. Supply the standalone compiler.
+//
+// Nothing here uses another network than 127.0.0.1. The part with a real server
+// needs /usr/bin/openssl. Without it, the suite prints SKIP for that part.
+//
+// The certificates and signatures were made with openssl for this suite. The
+// key of the server certificates is below, so never trust these certificates.
+import (
+    std.aead
+    std.bigmod
+    std.crypto
+    std.ec
+    std.https
+    std.rsa
+    std.sha512
+    std.tls
+    std.x25519
+    std.x509
+)
+
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(name: str, data: str) uses /fs:rw {
+    let res = fs.write_file(path(name), data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func report(name: str, good: bool) uses /io/stdout:wo {
+    cases += 1
+    if good {
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        println("FAIL {}", name)
+    }
+}
+
+// A case with a word as its result.
+func expect(name: str, got: str, want: str) uses /io/stdout:wo {
+    report(name, got == want)
+    if got != want {
+        println("     got [{}], expected [{}]", got, want)
+    }
+}
+
+func nibble(c: u8) -> u8 {
+    if c >= 97 {
+        return c - 87
+    }
+    if c >= 65 {
+        return c - 55
+    }
+    return c - 48
+}
+
+// The bytes of a hexadecimal text. Blanks do not count.
+func hex(s: str) -> []u8 {
+    let start = used
+    var high: u8 = 0
+    var half = false
+    for c in s.bytes() {
+        if c <= 32 {
+            continue
+        }
+        if half {
+            pool[used] = high * 16 + nibble(c)
+            used += 1
+        }
+        high = nibble(c)
+        half = !half
+    }
+    assert(!half)
+    return pool[start..used]
+}
+
+func copyOf(b: []u8) -> []mut u8 {
+    let start = used
+    for x in b {
+        pool[used] = x
+        used += 1
+    }
+    return pool[start..used]
+}
+
+func tlsName(r: void ! (tls.TlsErr | x509.CertErr)) -> str {
+    return match r {
+        Result.Ok => "ok",
+        tls.TlsErr.Random => "Random",
+        tls.TlsErr.Host => "Host",
+        tls.TlsErr.Truncated => "Truncated",
+        tls.TlsErr.Record => "Record",
+        tls.TlsErr.BadRecord => "BadRecord",
+        tls.TlsErr.Message => "Message",
+        tls.TlsErr.Unexpected => "Unexpected",
+        tls.TlsErr.Version => "Version",
+        tls.TlsErr.CipherSuite => "CipherSuite",
+        tls.TlsErr.Retry => "Retry",
+        tls.TlsErr.KeyShare => "KeyShare",
+        tls.TlsErr.Extension => "Extension",
+        tls.TlsErr.Scheme => "Scheme",
+        tls.TlsErr.BadSignature => "BadSignature",
+        tls.TlsErr.BadFinished => "BadFinished",
+        tls.TlsErr.NoCertificate => "NoCertificate",
+        tls.TlsErr.ClientCertificate => "ClientCertificate",
+        tls.TlsErr.TooLarge => "TooLarge",
+        tls.TlsErr.Alert(code) => alertName(code),
+        x509.CertErr.Syntax => "certificate Syntax",
+        x509.CertErr.Version => "certificate Version",
+        x509.CertErr.Algorithm => "certificate Algorithm",
+        x509.CertErr.Key => "certificate Key",
+        x509.CertErr.CriticalExtension => "certificate CriticalExtension",
+        x509.CertErr.NameConstraints => "certificate NameConstraints",
+        x509.CertErr.Expired => "certificate Expired",
+        x509.CertErr.NotYetValid => "certificate NotYetValid",
+        x509.CertErr.HostName => "certificate HostName",
+        x509.CertErr.Purpose => "certificate Purpose",
+        x509.CertErr.NotAuthority => "certificate NotAuthority",
+        x509.CertErr.PathLength => "certificate PathLength",
+        x509.CertErr.BadSignature => "certificate BadSignature",
+        x509.CertErr.SelfSigned => "certificate SelfSigned",
+        x509.CertErr.UnknownRoot => "certificate UnknownRoot",
+        x509.CertErr.TooLong => "certificate TooLong",
+    }
+}
+
+func alertName(code: u8) -> str {
+    return match code {
+        0 => "Alert 0",
+        40 => "Alert 40",
+        _ => "Alert",
+    }
+}
+
+// The numbers of the last bytes of a message, the lowest digit first.
+func seconds() -> i64 {
+    return 1798000000
+}
+
+// ── X25519, RFC 7748 ─────────────────────────────────────────────────────────
+func exchange(name: str, scalar: str, point: str, want: str) uses /io/stdout:wo {
+    let mark = used
+    var out: [32]u8
+    let good = x25519.Shared(out[..], hex(scalar), hex(point))
+    report(name, good && out[..] == hex(want))
+    used = mark
+}
+
+func curve25519() uses /io/stdout:wo {
+    exchange("X25519, RFC 7748 5.2, first vector", "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+    exchange("X25519, RFC 7748 5.2, second vector with the top bit set", "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+    var k: [32]u8
+    var u: [32]u8
+    k[0] = 9
+    u[0] = 9
+    for i in 0..1000 {
+        var out: [32]u8
+        if !x25519.Shared(out[..], k[..], u[..]) {
+            break
+        }
+        u = k
+        k = out
+        if i == 0 {
+            report("X25519, RFC 7748 5.2, one iteration", k[..] == hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"))
+        }
+    }
+    report("X25519, RFC 7748 5.2, 1,000 iterations", k[..] == hex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"))
+    let alice = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    var a: [32]u8
+    var b: [32]u8
+    var out: [32]u8
+    report("X25519, RFC 7748 6.1, public key of Alice", x25519.Public(a[..], alice) && a[..] == hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+    report("X25519, RFC 7748 6.1, public key of Bob", x25519.Public(b[..], bob) && b[..] == hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))
+    report("X25519, RFC 7748 6.1, secret of Alice", x25519.Shared(out[..], alice, b[..]) && out[..] == shared)
+    report("X25519, RFC 7748 6.1, secret of Bob", x25519.Shared(out[..], bob, a[..]) && out[..] == shared)
+    // The points of small order: 0, 1, p - 1, p, p + 1 and two of order 8.
+    let small: [7]str = ["0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"]
+    var refused = true
+    for s in small {
+        refused = refused && !x25519.Shared(out[..], alice, hex(s))
+    }
+    report("X25519 refuses seven public keys of small order", refused)
+    report("X25519 refuses a key of 31 bytes", !x25519.Shared(out[..], alice, b[0..31]))
+}
+
+// ── ChaCha20 and Poly1305, RFC 8439 ──────────────────────────────────────────
+func chacha() uses /io/stdout:wo {
+    let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    var block: [64]u8
+    aead.ChaCha20Block(key, 1, hex("000000090000004a00000000"), block[..])
+    report("ChaCha20 block, RFC 8439 2.3.2", block[..] == hex("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"))
+    let sunscreen = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let sealed = copyOf(sunscreen)
+    aead.ChaCha20Xor(key, 1, hex("000000000000004a00000000"), sealed)
+    report("ChaCha20 encryption, RFC 8439 2.4.2", sealed == hex("6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d"))
+    var tag: [16]u8
+    aead.Poly1305Tag(hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), b"Cryptographic Forum Research Group", tag[..])
+    report("Poly1305, RFC 8439 2.5.2", tag[..] == hex("a8061dc1305136c6c22b8baf0c0127a9"))
+    // Section 2.8.2.
+    let secret = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce = hex("070000004041424344454647")
+    let aad = hex("50515253c0c1c2c3c4c5c6c7")
+    let want = hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    var buf: [130]u8
+    for i, c in sunscreen {
+        buf[i] = c
+    }
+    report("AEAD seals, RFC 8439 2.8.2", aead.Seal(secret, nonce, aad, buf[..]) && buf[..] == want)
+    report("AEAD opens, RFC 8439 2.8.2", aead.Open(secret, nonce, aad, buf[..]) && buf[0..114] == sunscreen)
+    var refused = true
+    for i in 0..130 {
+        let bad = copyOf(want)
+        bad[i] ^= 1 << (i % 8) as u8
+        let before = copyOf(bad)
+        // A refused message stays encrypted.
+        refused = refused && !aead.Open(secret, nonce, aad, bad) && bad == before
+    }
+    report("AEAD refuses a changed bit in each of 130 bytes", refused)
+    let good = copyOf(want)
+    report("AEAD refuses other additional data", !aead.Open(secret, nonce, aad[0..11], good))
+    report("AEAD refuses another nonce", !aead.Open(secret, hex("070000004041424344454648"), aad, good))
+    report("AEAD refuses a message without its last byte", !aead.Open(secret, nonce, aad, good[0..129]))
+    report("AEAD refuses fewer than 16 bytes", !aead.Open(secret, nonce, aad, good[0..15]))
+}
+
+// ── HKDF, RFC 5869 ───────────────────────────────────────────────────────────
+func hkdf(name: str, secret: []u8, salt: []u8, info: []u8, prk: str, okm: str) uses /io/stdout:wo {
+    var key: [32]u8
+    let want = hex(okm)
+    let out = copyOf(want)
+    for i in 0..out.len {
+        out[i] = 0
+    }
+    report(name, tls.HkdfExtract(salt, secret, key[..]) && key[..] == hex(prk) && tls.HkdfExpand(key[..], info, out) && out == want)
+}
+
+func derivation() uses /io/stdout:wo {
+    let ones = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    hkdf("HKDF, RFC 5869 case 1", ones, hex("000102030405060708090a0b0c"), hex("f0f1f2f3f4f5f6f7f8f9"), "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+    var long: [240]u8
+    for i in 0..80 {
+        long[i] = i as u8
+        long[80 + i] = (0x60 + i) as u8
+        long[160 + i] = (0xb0 + i) as u8
+    }
+    hkdf("HKDF, RFC 5869 case 2", long[0..80], long[80..160], long[160..240], "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244", "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+    hkdf("HKDF, RFC 5869 case 3", ones, b"", b"", "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04", "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+}
+
+// ── SHA-384 and SHA-512, FIPS 180-4 ──────────────────────────────────────────
+func hashes() uses /io/stdout:wo {
+    let two = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    var out: [64]u8
+    report("SHA-512 of abc", sha512.Sha512Into(b"abc", out[..]) && out[..] == hex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"))
+    report("SHA-512 of two blocks", sha512.Sha512Into(two, out[..]) && out[..] == hex("8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"))
+    report("SHA-384 of abc", sha512.Sha384Into(b"abc", out[0..48]) && out[0..48] == hex("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"))
+    report("SHA-384 of two blocks", sha512.Sha384Into(two, out[0..48]) && out[0..48] == hex("09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"))
+    var st: sha512.State
+    sha512.Begin512(&mut st)
+    for i in 0..1000 {
+        var part: [1000]u8
+        for k in 0..1000 {
+            part[k] = 97
+        }
+        sha512.Update(&mut st, part[..])
+    }
+    report("SHA-512 of a million times a", sha512.Finish(&mut st, out[..]) && out[..] == hex("e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"))
+}
+
+// ── ECDSA, RFC 6979 ──────────────────────────────────────────────────────────
+func ecdsa(name: str, c: ec.Curve, key: []u8, order: str, message: []u8, r: []u8, s: []u8) uses /io/stdout:wo {
+    let mark = used
+    let size = ec.Size(c)
+    var h: [48]u8
+    if size == 32 {
+        assert(crypto.Sha256Into(message, h[0..32]))
+    } else {
+        assert(sha512.Sha384Into(message, h[..]))
+    }
+    let hash = h[0..size]
+    report(cat(name, " verifies"), ec.Verify(c, key, hash, r, s))
+    var changed = true
+    for i in 0..size {
+        let x = copyOf(hash)
+        x[i] ^= 1 << (i % 8) as u8
+        let y = copyOf(r)
+        y[i] ^= 1 << (i % 8) as u8
+        let z = copyOf(s)
+        z[i] ^= 1 << (i % 8) as u8
+        changed = changed && !ec.Verify(c, key, x, r, s) && !ec.Verify(c, key, hash, y, s) && !ec.Verify(c, key, hash, r, z)
+    }
+    report(cat(name, ": a changed bit in each byte of the hash, r and s"), changed)
+    report(cat(name, ": r and s in the wrong order"), !ec.Verify(c, key, hash, s, r))
+    let zero: [1]u8 = [0]
+    report(cat(name, ": r is 0"), !ec.Verify(c, key, hash, zero[..], s))
+    report(cat(name, ": s is 0"), !ec.Verify(c, key, hash, r, zero[..]))
+    let n = hex(order)
+    report(cat(name, ": r is the order"), !ec.Verify(c, key, hash, n, s))
+    report(cat(name, ": s is the order"), !ec.Verify(c, key, hash, r, n))
+    // s + n does not fit into the size of the order, so take n + 1.
+    let more = copyOf(n)
+    more[size - 1] += 1
+    report(cat(name, ": r and s above the order"), !ec.Verify(c, key, hash, more, s) && !ec.Verify(c, key, hash, r, more))
+    let off = copyOf(key)
+    off[2 * size] ^= 1
+    report(cat(name, ": a key that is not on the curve"), !ec.ValidKey(c, off) && !ec.Verify(c, off, hash, r, s))
+    let form = copyOf(key)
+    form[0] = 2
+    report(cat(name, ": a key in the compressed form"), !ec.ValidKey(c, form) && !ec.ValidKey(c, form[0..1 + size]))
+    used = mark
+}
+
+// r is x modulo the order, where x is the first coordinate of a point. Two
+// signatures at the edge: one with an x above the order, and one with an s so
+// small that s plus the order still fits into the bytes of s.
+func edge(name: str, c: ec.Curve, key: str, hash: str, r: str, s: str, wrong: str) uses /io/stdout:wo {
+    report(cat(name, " a point with x above the order verifies"), ec.Verify(c, hex(key), hex(hash), hex(r), hex(s)))
+    report(cat(name, " x itself as r is refused"), !ec.Verify(c, hex(key), hex(hash), hex(wrong), hex(s)))
+}
+
+func smallS(name: str, c: ec.Curve, key: str, hash: str, r: str, wrong: str) uses /io/stdout:wo {
+    report(cat(name, " an s of 5 verifies"), ec.Verify(c, hex(key), hex(hash), hex(r), hex("05")))
+    report(cat(name, " 5 plus the order as s is refused"), !ec.Verify(c, hex(key), hex(hash), hex(r), hex(wrong)))
+}
+
+func signatures() uses /io/stdout:wo {
+    edge("P-256:", ec.Curve.P256, p256EdgeKey, p256EdgeHash, p256EdgeR, p256EdgeS, p256EdgeWrongR)
+    edge("P-384:", ec.Curve.P384, p384EdgeKey, p384EdgeHash, p384EdgeR, p384EdgeS, p384EdgeWrongR)
+    smallS("P-256:", ec.Curve.P256, p256SmallKey, p256SmallHash, p256SmallR, p256SmallWrongS)
+    smallS("P-384:", ec.Curve.P384, p384SmallKey, p384SmallHash, p384SmallR, p384SmallWrongS)
+    let small = hex("0460FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB67903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")
+    let large = hex("04EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC138015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720")
+    let n256 = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+    let n384 = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+    ecdsa("P-256, RFC 6979 A.2.5, sample", ec.Curve.P256, small, n256, b"sample", hex("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716"), hex("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8"))
+    ecdsa("P-256, RFC 6979 A.2.5, test", ec.Curve.P256, small, n256, b"test", hex("F1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367"), hex("019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083"))
+    ecdsa("P-384, RFC 6979 A.2.6, sample", ec.Curve.P384, large, n384, b"sample", hex("94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46"), hex("99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8"))
+    ecdsa("P-384, RFC 6979 A.2.6, test", ec.Curve.P384, large, n384, b"test", hex("8203B63D3C853E8D77227FB377BCF7B7B772E97892A80F36AB775D509D7A5FEB0542A7F0812998DA8F1DD3CA3CF023DB"), hex("DDD0760448D42D8A43AF45AF836FCE4DE8BE06B485E9B61B827C2F13173923E06A739F040649A667BF3B828246BAA5A5"))
+    var h: [32]u8
+    assert(crypto.Sha256Into(b"sample", h[..]))
+    report("P-384 with a hash of 32 bytes", !ec.Verify(ec.Curve.P384, large, h[..], hex("01"), hex("01")))
+}
+
+// ── RSA ──────────────────────────────────────────────────────────────────────
+func rsaCase(name: str, good: bool, want: bool) uses /io/stdout:wo {
+    report(name, good == want)
+}
+
+func signaturesRsa() uses /io/stdout:wo {
+    let mark = used
+    let leaf = x509.Parse(certificate(rsaGoodCert))
+    if leaf.err != 0 {
+        report("the RSA certificate parses", false)
+        return
+    }
+    let m = leaf.val.key.modulus
+    let e = leaf.val.key.exponent
+    var small: [32]u8
+    var large: [48]u8
+    assert(crypto.Sha256Into(b"kuda", small[..]) && sha512.Sha384Into(b"kuda", large[..]))
+    let pkcs = hex(rsaPkcs256)
+    let pss = hex(rsaPss256)
+    rsaCase("RSA PKCS #1 with SHA-256 verifies", rsa.VerifyPkcs1(m, e, small[..], pkcs), true)
+    rsaCase("RSA PKCS #1 with SHA-384 verifies", rsa.VerifyPkcs1(m, e, large[..], hex(rsaPkcs384)), true)
+    rsaCase("RSA-PSS with SHA-256 verifies", rsa.VerifyPss(m, e, small[..], pss), true)
+    rsaCase("RSA-PSS with SHA-384 verifies", rsa.VerifyPss(m, e, large[..], hex(rsaPss384)), true)
+    rsaCase("RSA PKCS #1 with SHA-512 is refused", rsa.VerifyPkcs1(m, e, large[..], hex(rsaPkcs512)), false)
+    rsaCase("a PSS signature is not a PKCS #1 signature", rsa.VerifyPkcs1(m, e, small[..], pss), false)
+    rsaCase("a PKCS #1 signature is not a PSS signature", rsa.VerifyPss(m, e, small[..], pkcs), false)
+    rsaCase("RSA-PSS with a salt of 20 bytes is refused", rsa.VerifyPss(m, e, small[..], hex(rsaPssSalt20)), false)
+    rsaCase("RSA padding of 8 bytes with data behind the hash is refused", rsa.VerifyPkcs1(m, e, small[..], hex(rsaShortPadding)), false)
+    rsaCase("RSA padding without the NULL of the algorithm is refused", rsa.VerifyPkcs1(m, e, small[..], hex(rsaNoNull)), false)
+    rsaCase("RSA padding of block type 2 is refused", rsa.VerifyPkcs1(m, e, small[..], hex(rsaBlockType2)), false)
+    // One flaw each, and everything else right.
+    rsaCase("RSA PKCS #1 with one padding byte of 0xfe is refused", rsa.VerifyPkcs1(m, e, small[..], hex(flawPad)), false)
+    rsaCase("RSA PKCS #1 with another algorithm in front of the hash is refused", rsa.VerifyPkcs1(m, e, small[..], hex(flawInfo)), false)
+    rsaCase("RSA-PSS with another last byte is refused", rsa.VerifyPss(m, e, small[..], hex(flawTrailer)), false)
+    rsaCase("RSA-PSS with a byte that should be 0 is refused", rsa.VerifyPss(m, e, small[..], hex(flawZero)), false)
+    rsaCase("RSA-PSS with a 2 in front of the salt is refused", rsa.VerifyPss(m, e, small[..], hex(flawSeparator)), false)
+    rsaCase("RSA-PSS with its first bit set is refused", rsa.VerifyPss(m, e, small[..], hex(flawTop)), false)
+    var changed = false
+    for i in 0..pkcs.len {
+        if i % 8 == 0 {
+            let x = copyOf(pkcs)
+            x[i] ^= 1
+            let y = copyOf(pss)
+            y[i] ^= 1
+            changed = changed || rsa.VerifyPkcs1(m, e, small[..], x) || rsa.VerifyPss(m, e, small[..], y)
+        }
+    }
+    rsaCase("RSA refuses a changed bit in 32 places of the signature", changed, false)
+    small[0] ^= 1
+    rsaCase("RSA refuses another message", rsa.VerifyPkcs1(m, e, small[..], pkcs) || rsa.VerifyPss(m, e, small[..], pss), false)
+    small[0] ^= 1
+    let long = copyOf(cat("\0", pkcs.as_str()).bytes())
+    rsaCase("RSA refuses a signature of 255 or 257 bytes", rsa.VerifyPkcs1(m, e, small[..], pkcs[1..256]) || rsa.VerifyPkcs1(m, e, small[..], long), false)
+    rsaCase("RSA refuses a signature that is not below the modulus", rsa.VerifyPkcs1(m, e, small[..], m[m.len - 256..m.len]), false)
+    let one: [1]u8 = [1]
+    let two: [1]u8 = [2]
+    rsaCase("RSA refuses the exponents 1 and 2", rsa.ValidKey(m, one[..]) || rsa.ValidKey(m, two[..]), false)
+    // 1024 bits, from the certificate in RFC 8448.
+    let old = x509.Parse(hex(traceCertificate)[11..443])
+    rsaCase("RSA refuses a key of 1024 bits", old.err != 0 || rsa.ValidKey(old.val.key.modulus, old.val.key.exponent), false)
+    used = mark
+}
+
+// ── Certificates ─────────────────────────────────────────────────────────────
+func pem(cert: str) -> str {
+    return cat("-----BEGIN CERTIFICATE-----\n", cat(cert, "\n-----END CERTIFICATE-----\n"))
+}
+
+func certificate(cert: str) -> []u8 {
+    let text = pem(cert).bytes()
+    let start = used
+    var at: usize = 0
+    let n = x509.NextPem(text, &mut at, pool[start..pool.len]) ?? 0
+    assert(n != 0)
+    used += n
+    return pool[start..used]
+}
+
+func verdict(chain: [][]u8, host: str, roots: str, now: i64) -> str {
+    let r = x509.Verify(chain, host.bytes(), roots.bytes(), now)
+    if r.err == 0 {
+        return "ok"
+    }
+    return tlsName(kept(r))
+}
+
+func kept(r: x509.PublicKey ! x509.CertErr) -> void ! (tls.TlsErr | x509.CertErr) {
+    let _key = r?
+}
+
+// `rest` holds the names of the certificates after the first one.
+func chain(name: str, host: str, first: str, rest: []str, want: str) uses /io/stdout:wo {
+    let mark = used
+    var list: [11][]u8
+    list[0] = certificate(first)
+    for i in 0..rest.len {
+        list[1 + i] = certificate(rest[i])
+    }
+    expect(name, verdict(list[0..1 + rest.len], host, store, seconds()), want)
+    used = mark
+}
+
+var store: str
+
+func chains() uses /clock:ro, /io/stdout:wo {
+    let nobody: [0]str = []
+    let mid: [1]str = [midCert]
+    chain("chain: valid", "kuda.test", goodCert, mid, "ok")
+    chain("chain: the host in capitals", "KUDA.TEST", goodCert, mid, "ok")
+    let withRoot: [2]str = [midCert, rootCert]
+    chain("chain: with its root", "kuda.test", goodCert, withRoot, "ok")
+    let mixed: [3]str = [oldMidCert, strangerCert, midCert]
+    chain("chain: other certificates in between", "kuda.test", goodCert, mixed, "ok")
+    chain("chain: a name with a wildcard", "a.wild.test", goodCert, mid, "ok")
+    chain("chain: a wildcard does not stand for no label", "wild.test", goodCert, mid, "certificate HostName")
+    chain("chain: a wildcard does not stand for two labels", "a.b.wild.test", goodCert, mid, "certificate HostName")
+    chain("chain: another host", "other.test", goodCert, mid, "certificate HostName")
+    chain("chain: a host that is only in the common name", "kuda.test", otherHostCert, mid, "certificate HostName")
+    chain("chain: the start of a name", "uda.test", goodCert, mid, "certificate HostName")
+    chain("chain: an IP address", "127.0.0.1", goodCert, mid, "certificate HostName")
+    chain("chain: expired", "kuda.test", expiredCert, mid, "certificate Expired")
+    chain("chain: not valid yet", "kuda.test", earlyCert, mid, "certificate NotYetValid")
+    let oldMid: [1]str = [oldMidCert]
+    chain("chain: an expired issuer", "kuda.test", underOldMidCert, oldMid, "certificate Expired")
+    chain("chain: for clients only", "kuda.test", clientCert, mid, "certificate Purpose")
+    chain("chain: an unknown critical extension", "kuda.test", criticalCert, mid, "certificate CriticalExtension")
+    chain("chain: the same extension, not critical", "kuda.test", harmlessCert, mid, "ok")
+    let notCa: [1]str = [notCaCert]
+    chain("chain: an issuer that is not a CA", "kuda.test", underNotCaCert, notCa, "certificate NotAuthority")
+    let noSign: [1]str = [noSignCert]
+    chain("chain: an issuer that may not sign certificates", "kuda.test", underNoSignCert, noSign, "certificate NotAuthority")
+    let clientCa: [1]str = [clientCaCert]
+    chain("chain: an issuer for clients only", "kuda.test", underClientCaCert, clientCa, "certificate Purpose")
+    chain("chain: a key that may not sign", "kuda.test", agreeCert, mid, "certificate Purpose")
+    chain("chain: a certificate of version 1", "kuda.test", oldCert, mid, "certificate Version")
+    // Nine issuers with one name and key make 9! paths. The search stops early.
+    let maze: [9]str = [strangerCert, strangerCert, strangerCert, strangerCert, strangerCert, strangerCert, strangerCert, strangerCert, strangerCert]
+    let start = clock.mono_ns()
+    chain("chain: nine issuers with the same name", "kuda.test", underStrangerCert, maze, "certificate TooLong")
+    report("chain: and that ends within 2 seconds", clock.mono_ns() - start < 2000000000)
+    let deep: [2]str = [deepCert, midCert]
+    chain("chain: a CA below a CA with path length 0", "kuda.test", underDeepCert, deep, "certificate PathLength")
+    let limited: [1]str = [limitedCert]
+    chain("chain: an issuer with name constraints", "kuda.test", underLimitedCert, limited, "certificate NameConstraints")
+    let stranger: [1]str = [strangerCert]
+    chain("chain: a root that is not in the store", "kuda.test", underStrangerCert, stranger, "certificate UnknownRoot")
+    chain("chain: no issuer", "kuda.test", goodCert, nobody, "certificate UnknownRoot")
+    chain("chain: self-signed", "kuda.test", selfCert, nobody, "certificate SelfSigned")
+    let fake: [1]str = [fakeCert]
+    chain("chain: a root with the name of a trusted one", "kuda.test", underFakeCert, fake, "certificate BadSignature")
+    let rsaMid: [1]str = [rsaMidCert]
+    chain("chain: RSA PKCS #1 with SHA-256", "kuda.test", rsaGoodCert, rsaMid, "ok")
+    chain("chain: RSA PKCS #1 with SHA-384", "kuda.test", rsa384Cert, rsaMid, "ok")
+    chain("chain: RSA-PSS with SHA-256", "kuda.test", rsaPssCert, rsaMid, "ok")
+    chain("chain: RSA-PSS with SHA-384", "kuda.test", rsaPss384Cert, rsaMid, "ok")
+    chain("chain: RSA-PSS with a salt of 100 bytes", "kuda.test", rsaPssLongCert, rsaMid, "certificate Algorithm")
+    chain("chain: RSA with SHA-1", "kuda.test", rsaSha1Cert, rsaMid, "certificate Algorithm")
+    chain("chain: RSA with SHA-512", "kuda.test", rsaSha512Cert, rsaMid, "certificate Algorithm")
+    let weak: [1]str = [weakCert]
+    chain("chain: an RSA key of 1024 bits", "kuda.test", underWeakCert, weak, "certificate Key")
+    chain("chain: a P-384 key", "kuda.test", p384Cert, mid, "ok")
+    chain("chain: an Ed25519 key", "kuda.test", edCert, mid, "certificate Algorithm")
+    let ten: [10]str = [midCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert]
+    chain("chain: eleven certificates", "kuda.test", goodCert, ten, "certificate TooLong")
+    chain("chain: ten certificates", "kuda.test", goodCert, ten[0..9], "ok")
+}
+
+func damage() uses /io/stdout:wo {
+    let mark = used
+    let good = certificate(goodCert)
+    let mid = certificate(midCert)
+    var list: [2][]u8 = [good, mid]
+    let roots = pem(rootCert)
+    let one = list[..]
+    expect("the store with one root is enough", verdict(one, "kuda.test", roots, seconds()), "ok")
+    // The last byte belongs to the signature.
+    let bad = copyOf(good)
+    bad[bad.len - 1] ^= 1
+    list[0] = bad
+    expect("chain: a changed byte in the signature of the server", verdict(list[..], "kuda.test", roots, seconds()), "certificate BadSignature")
+    let other = copyOf(mid)
+    other[other.len - 1] ^= 1
+    list[0] = good
+    list[1] = other
+    expect("chain: a changed byte in the signature of the issuer", verdict(list[..], "kuda.test", roots, seconds()), "certificate BadSignature")
+    var accepted: usize = 0
+    for i in 0..good.len {
+        let x = copyOf(good)
+        x[i] ^= 1 << (i % 8) as u8
+        list[0] = x
+        list[1] = mid
+        if verdict(list[..], "kuda.test", roots, seconds()) == "ok" {
+            accepted += 1
+        }
+        used -= good.len
+    }
+    for i in 0..mid.len {
+        let x = copyOf(mid)
+        x[i] ^= 1 << (i % 8) as u8
+        list[0] = good
+        list[1] = x
+        if verdict(list[..], "kuda.test", roots, seconds()) == "ok" {
+            accepted += 1
+        }
+        used -= mid.len
+    }
+    report("a changed bit in each byte of both certificates is refused", accepted == 0)
+    var parsed: usize = 0
+    for n in 0..good.len {
+        let r = x509.Parse(good[0..n])
+        if r.err == 0 {
+            parsed += 1
+        }
+    }
+    let longer = copyOf(cat(good.as_str(), "\0").bytes())
+    let r = x509.Parse(longer)
+    report("a certificate that is cut anywhere, or one byte longer, is refused", parsed == 0 && r.err != 0)
+    list[0] = good
+    list[1] = mid
+    expect("an empty store trusts nothing", verdict(list[..], "kuda.test", "", seconds()), "certificate UnknownRoot")
+    expect("the time before the certificate", verdict(list[..], "kuda.test", roots, 1000000000), "certificate NotYetValid")
+    expect("the time after the certificate", verdict(list[..], "kuda.test", roots, 4733510401), "certificate Expired")
+    let nothing: [0][]u8 = []
+    expect("no certificate at all", verdict(nothing[..], "kuda.test", roots, seconds()), "certificate Syntax")
+    // Certificates in the store need the same rights as others.
+    list[0] = certificate(underOldMidCert)
+    expect("an expired certificate in the store", verdict(list[0..1], "kuda.test", pem(oldMidCert), seconds()), "certificate Expired")
+    list[0] = certificate(selfCert)
+    expect("a server certificate in the store is not a CA", verdict(list[0..1], "kuda.test", pem(selfCert), seconds()), "certificate NotAuthority")
+    // A damaged entry does not hide the good one behind it.
+    list[0] = good
+    expect("a store with a damaged entry", verdict(list[..], "kuda.test", cat("-----BEGIN CERTIFICATE-----\nMIIB*\n-----END CERTIFICATE-----\n", roots), seconds()), "ok")
+    var names = x509.ValidHost(b"a.example") && x509.ValidHost(b"x--y.example")
+    let wrong: [9]str = ["", ".", "a..b", ".a.b", "a b.c", "a.b\0.c", "a/b.c", "10.0.0.1", "*.example"]
+    for w in wrong {
+        names = names && !x509.ValidHost(w.bytes())
+    }
+    report("host names of a wrong form are refused", names)
+    used = mark
+}
+
+// ── The trace of RFC 8448, section 3 ─────────────────────────────────────────
+// The trace uses AES-128-GCM. The library does not have it, because a fast AES
+// in plain code leaks its key through the cache. This one is only for the test.
+var sbox: [256]u8
+
+var roundKeys: [176]u8
+
+func doubled(x: u8) -> u8 {
+    if x >= 128 {
+        return (x << 1) ^ 0x1b
+    }
+    return x << 1
+}
+
+func turn(x: u8, n: u8) -> u8 {
+    return (x << n) | (x >> (8 - n))
+}
+
+func aesKey(key: []u8) {
+    var p: u8 = 1
+    var q: u8 = 1
+    while true {
+        // p goes through all numbers but 0, and q is always 1/p.
+        p ^= doubled(p)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        if q >= 128 {
+            q ^= 0x09
+        }
+        sbox[p as usize] = q ^ turn(q, 1) ^ turn(q, 2) ^ turn(q, 3) ^ turn(q, 4) ^ 0x63
+        if p == 1 {
+            break
+        }
+    }
+    sbox[0] = 0x63
+    for i in 0..16 {
+        roundKeys[i] = key[i]
+    }
+    var add: u8 = 1
+    for w in 4..44 {
+        var t: [4]u8
+        for i in 0..4 {
+            t[i] = roundKeys[4 * w - 4 + i]
+        }
+        if w % 4 == 0 {
+            let first = t[0]
+            t[0] = sbox[t[1] as usize] ^ add
+            t[1] = sbox[t[2] as usize]
+            t[2] = sbox[t[3] as usize]
+            t[3] = sbox[first as usize]
+            add = doubled(add)
+        }
+        for i in 0..4 {
+            roundKeys[4 * w + i] = roundKeys[4 * w - 16 + i] ^ t[i]
+        }
+    }
+}
+
+func aesBlock(input: [16]u8) -> [16]u8 {
+    var s = input
+    for i in 0..16 {
+        s[i] ^= roundKeys[i]
+    }
+    for round in 1..11 {
+        var t: [16]u8
+        for i in 0..16 {
+            // The rows move by 0 to 3 columns.
+            t[i] = sbox[s[(i + 4 * (i % 4)) % 16] as usize]
+        }
+        for c in 0..4 {
+            let a = t[4 * c]
+            let b = t[4 * c + 1]
+            let d = t[4 * c + 2]
+            let e = t[4 * c + 3]
+            if round == 10 {
+                s[4 * c] = a
+                s[4 * c + 1] = b
+                s[4 * c + 2] = d
+                s[4 * c + 3] = e
+            } else {
+                s[4 * c] = doubled(a) ^ doubled(b) ^ b ^ d ^ e
+                s[4 * c + 1] = a ^ doubled(b) ^ doubled(d) ^ d ^ e
+                s[4 * c + 2] = a ^ b ^ doubled(d) ^ doubled(e) ^ e
+                s[4 * c + 3] = doubled(a) ^ a ^ b ^ d ^ doubled(e)
+            }
+        }
+        for i in 0..16 {
+            s[i] ^= roundKeys[16 * round + i]
+        }
+    }
+    return s
+}
+
+// One step of GHASH: y = (y ^ x) * h.
+func ghash(y: &mut [16]u8, x: []u8, h: [16]u8) {
+    var a = *y
+    for i in 0..x.len {
+        a[i] ^= x[i]
+    }
+    var v = h
+    var z: [16]u8
+    for i in 0..128 {
+        if (a[i / 8] >> (7 - i % 8) as u8) & 1 == 1 {
+            for k in 0..16 {
+                z[k] ^= v[k]
+            }
+        }
+        let low = v[15] & 1
+        for k in 0..15 {
+            v[15 - k] = (v[15 - k] >> 1) | (v[14 - k] << 7)
+        }
+        v[0] >>= 1
+        if low == 1 {
+            v[0] ^= 0xe1
+        }
+    }
+    for i in 0..16 {
+        y[i] = z[i]
+    }
+}
+
+// Encrypt data in place and write its tag behind it.
+func aesGcm(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) {
+    aesKey(key)
+    let size = buf.len - 16
+    var zero: [16]u8
+    let h = aesBlock(zero)
+    var count: [16]u8
+    for i in 0..12 {
+        count[i] = nonce[i]
+    }
+    var at: usize = 0
+    var n: usize = 2
+    var y: [16]u8
+    ghash(&mut y, aad, h)
+    while at < size {
+        count[14] = (n >> 8) as u8
+        count[15] = n as u8
+        n += 1
+        let k = aesBlock(count)
+        let start = at
+        while at < size && at < start + 16 {
+            buf[at] ^= k[at - start]
+            at += 1
+        }
+        ghash(&mut y, buf[start..at], h)
+    }
+    var sizes: [16]u8
+    sizes[6] = ((aad.len * 8) >> 8) as u8
+    sizes[7] = (aad.len * 8) as u8
+    sizes[14] = ((size * 8) >> 8) as u8
+    sizes[15] = (size * 8) as u8
+    ghash(&mut y, sizes[..], h)
+    count[14] = 0
+    count[15] = 1
+    let last = aesBlock(count)
+    for i in 0..16 {
+        buf[size + i] = y[i] ^ last[i]
+    }
+}
+
+// The record that RFC 8448 shows for some content: key and iv from the traffic
+// secret, the nonce from the number of the record, the header as additional
+// data and the type behind the content.
+func traceRecord(secret: []u8, sequence: u64, kind: u8, content: []u8) -> []u8 {
+    var key: [16]u8
+    var iv: [12]u8
+    var nonce: [12]u8
+    assert(tls.ExpandLabel(secret, b"key", b"", key[..]) && tls.ExpandLabel(secret, b"iv", b"", iv[..]))
+    tls.RecordNonce(iv[..], sequence, nonce[..])
+    let n = content.len + 17
+    let out = copyOf(cat("\x17\x03\x03..", content.as_str()).bytes())
+    out[3] = (n >> 8) as u8
+    out[4] = n as u8
+    pool[used] = kind
+    used += 17
+    let whole = pool[used - n - 5..used]
+    aesGcm(key[..], nonce[..], out[0..5], pool[used - n..used])
+    return whole
+}
+
+func transcriptOf(parts: []str) -> [32]u8 {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    for p in parts {
+        crypto.Sha256Update(&mut st, hex(p))
+    }
+    var sum: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut sum)
+    return sum.bytes
+}
+
+func derived(name: str, secret: []u8, label: []u8, context: []u8, want: str) uses /io/stdout:wo {
+    let wanted = hex(want)
+    let out = copyOf(wanted)
+    out[0] ^= 1
+    report(cat("RFC 8448, ", name), tls.ExpandLabel(secret, label, context, out) && out == wanted)
+}
+
+func trace() uses /io/stdout:wo {
+    var out: [32]u8
+    var shared: [32]u8
+    report("RFC 8448, public key of the client", x25519.Public(out[..], hex(traceClientKey)) && out[..] == hex(traceClientShare))
+    report("RFC 8448, shared key", x25519.Shared(shared[..], hex(traceClientKey), hex(traceServerShare)) && shared[..] == hex(traceShared))
+    var secret: [32]u8
+    report("RFC 8448, handshake secret", tls.HandshakeSecret(shared[..], secret[..]) && secret[..] == hex(traceHandshake))
+    let helloParts: [2]str = [traceClientHello, traceServerHello]
+    let hello = transcriptOf(helloParts)
+    derived("client handshake traffic secret", secret[..], b"c hs traffic", hello[..], traceClientTraffic)
+    derived("server handshake traffic secret", secret[..], b"s hs traffic", hello[..], traceServerTraffic)
+    derived("server handshake key", hex(traceServerTraffic), b"key", b"", "3fce516009c21727d0f2e4e86ee403bc")
+    derived("server handshake iv", hex(traceServerTraffic), b"iv", b"", "5d313eb2671276ee13000b30")
+    var master: [32]u8
+    report("RFC 8448, master secret", tls.MasterSecret(secret[..], master[..]) && master[..] == hex(traceMaster))
+    let proofParts: [5]str = [traceClientHello, traceServerHello, traceExtensions, traceCertificate, traceProof]
+    let proof = transcriptOf(proofParts)
+    report("RFC 8448, Finished of the server", tls.FinishedMac(hex(traceServerTraffic), proof[..], out[..]) && out[..] == hex(traceServerFinished)[4..36])
+    let allParts: [6]str = [traceClientHello, traceServerHello, traceExtensions, traceCertificate, traceProof, traceServerFinished]
+    let all = transcriptOf(allParts)
+    report("RFC 8448, Finished of the client", tls.FinishedMac(hex(traceClientTraffic), all[..], out[..]) && out[..] == hex(traceClientFinished)[4..36])
+    derived("client application traffic secret", master[..], b"c ap traffic", all[..], traceClientData)
+    derived("server application traffic secret", master[..], b"s ap traffic", all[..], traceServerData)
+    var content: [50]u8
+    for i in 0..50 {
+        content[i] = i as u8
+    }
+    let flight = hex(cat(traceExtensions, cat(traceCertificate, cat(traceProof, traceServerFinished))))
+    let start = hex(traceFlightStart)
+    let whole = traceRecord(hex(traceServerTraffic), 0, 22, flight)
+    report("RFC 8448, start of the encrypted messages of the server", whole.len == 679 && whole[0..start.len] == start)
+    report("RFC 8448, record 0 of the client with 50 bytes of data", traceRecord(hex(traceClientData), 0, 23, content[..]) == hex(traceClientRecord))
+    report("RFC 8448, record 1 of the server with 50 bytes of data", traceRecord(hex(traceServerData), 1, 23, content[..]) == hex(traceServerRecord))
+}
+
+// ── A server that breaks the rules ───────────────────────────────────────────
+// The server is part of this program, so the client runs without a socket. The
+// fault of a case says where the server leaves the rules of RFC 8446.
+struct Side {
+    on: bool,
+    secret: [32]u8,
+    key: [32]u8,
+    iv: [12]u8,
+    sequence: u64,
+}
+
+var conn: tls.Conn
+
+var fault: str
+
+var sum: crypto.Sha256State
+
+var server: Side
+
+var peer: Side
+
+var secret: [32]u8
+
+// Messages that wait for a record.
+var msg: [70000]u8
+
+var size: usize
+
+var answer: [32]u8
+
+// The byte that the fault "one bit" changes.
+var spot: usize
+
+func is(name: str) -> bool {
+    return fault == name
+}
+
+func put(data: []u8) {
+    for b in data {
+        msg[size] = b
+        size += 1
+    }
+}
+
+func put16(n: usize) {
+    msg[size] = (n >> 8) as u8
+    msg[size + 1] = n as u8
+    size += 2
+}
+
+// Write the length of everything behind a field of `width` bytes at `at`.
+func close(at: usize, width: usize) {
+    var n = size - at - width
+    for i in 0..width {
+        msg[at + width - 1 - i] = n as u8
+        n >>= 8
+    }
+}
+
+func note(data: []u8) {
+    crypto.Sha256Update(&mut sum, data)
+}
+
+func soFar() -> [32]u8 {
+    var copy = sum
+    var d: crypto.Sha256Digest
+    crypto.Sha256Final(&mut copy, &mut d)
+    return d.bytes
+}
+
+func message(kind: u8, body: []u8) {
+    let start = size
+    msg[size] = kind
+    size += 4
+    put(body)
+    close(start + 1, 3)
+    note(msg[start..size])
+}
+
+func arm(s: &mut Side, from: []u8) {
+    for i in 0..32 {
+        s.secret[i] = from[i]
+    }
+    assert(tls.ExpandLabel(from, b"key", b"", s.key[..]) && tls.ExpandLabel(from, b"iv", b"", s.iv[..]))
+    s.sequence = 0
+    s.on = true
+}
+
+func renew(s: &mut Side) {
+    var next: [32]u8
+    assert(tls.ExpandLabel(s.secret[..], b"traffic upd", b"", next[..]))
+    arm(s, next[..])
+}
+
+// Give the client one record, encrypted once the server has keys.
+func record(kind: u8, data: []u8, zeros: usize) -> void ! (tls.TlsErr | x509.CertErr) {
+    let mark = used
+    let start = used
+    let plain = !server.on
+    used += 5
+    for b in data {
+        pool[used] = b
+        used += 1
+    }
+    pool[start] = kind
+    if !plain {
+        pool[used] = kind
+        if zeros == 99 {
+            pool[used] = 0
+        }
+        for i in 0..zeros + 16 {
+            pool[used + 1 + i] = 0
+        }
+        used += 1 + zeros + 16
+        pool[start] = 23
+    }
+    let n = used - start - 5
+    pool[start + 1] = 3
+    pool[start + 2] = 3
+    pool[start + 3] = (n >> 8) as u8
+    pool[start + 4] = n as u8
+    if !plain {
+        var nonce: [12]u8
+        tls.RecordNonce(server.iv[..], server.sequence, nonce[..])
+        assert(aead.Seal(server.key[..], nonce[..], pool[start..start + 5], pool[start + 5..used]))
+        server.sequence += 1
+        if is("record: a changed bit in the tag") {
+            pool[used - 1] ^= 1
+        }
+        if is("record: a changed bit in the data") {
+            pool[start + 9] ^= 1
+        }
+        if is("record: another version in the header") {
+            pool[start + 2] = 4
+        }
+        if is("record: the same number twice") {
+            server.sequence -= 1
+        }
+    }
+    let r = tls.Take(&mut conn, pool[start..used])
+    used = mark
+    return r
+}
+
+// A record as it is.
+func raw(data: []u8) -> void ! (tls.TlsErr | x509.CertErr) {
+    return tls.Take(&mut conn, data)
+}
+
+// Sign a hash with the key of the test certificates. The secret number is the
+// same every time, so this is no way to sign anything else.
+func sign(hash: []u8) -> []u8 {
+    var n: bigmod.Modulus
+    assert(bigmod.Set(&mut n, hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")))
+    var z: [8]u32
+    var d: [8]u32
+    var r: [8]u32
+    var k: [8]u32
+    assert(bigmod.Read(hash, z[..]) && bigmod.Read(hex(testKey), d[..]) && bigmod.Read(hex(signR), r[..]) && bigmod.Read(hex(signInverse), k[..]))
+    bigmod.Enter(&n, z[..], z[..])
+    bigmod.Enter(&n, d[..], d[..])
+    bigmod.Enter(&n, k[..], k[..])
+    var s: [8]u32
+    bigmod.Enter(&n, r[..], s[..])
+    bigmod.Mul(&n, s[..], d[..], s[..])
+    bigmod.Add(&n, s[..], z[..], s[..])
+    bigmod.Mul(&n, s[..], k[..], s[..])
+    bigmod.Leave(&n, s[..], s[..])
+    var a: [33]u8
+    var b: [33]u8
+    bigmod.Write(r[..], a[1..33])
+    bigmod.Write(s[..], b[1..33])
+    let start = used
+    used += 2
+    let list1: [2][33]u8 = [a, b]
+    for x in list1 {
+        var from: usize = 1
+        while from < 32 && x[from] == 0 {
+            from += 1
+        }
+        if x[from] >= 128 {
+            from -= 1
+        }
+        pool[used] = 2
+        pool[used + 1] = (33 - from) as u8
+        used += 2
+        for i in from..33 {
+            pool[used] = x[i]
+            used += 1
+        }
+    }
+    pool[start] = 0x30
+    pool[start + 1] = (used - start - 2) as u8
+    return pool[start..used]
+}
+
+// Start the client and read its first message.
+func greet() -> void ! (tls.TlsErr | x509.CertErr) {
+    var random: [32]u8
+    var private: [32]u8
+    for i in 0..32 {
+        random[i] = i as u8
+        private[i] = (100 + i) as u8
+    }
+    server.on = false
+    peer.on = false
+    size = 0
+    tls.Start(&mut conn, b"kuda.test", store.bytes(), seconds(), random[..], private[..])?
+    let hello = tls.Pending(&conn)
+    crypto.Sha256Init(&mut sum)
+    note(hello[5..hello.len])
+    var key: [32]u8
+    key[0] = 7
+    var shared: [32]u8
+    assert(x25519.Public(answer[..], key[..]) && x25519.Shared(shared[..], key[..], hello[hello.len - 32..hello.len]))
+    assert(tls.HandshakeSecret(shared[..], secret[..]))
+    tls.Sent(&mut conn)
+}
+
+// Fill in a ServerHello: * stands for a random number and ~ for the key.
+func fillIn(form: str) -> []u8 {
+    let start = used
+    var from: usize = 0
+    let b = form.bytes()
+    for i in 0..b.len + 1 {
+        if i == b.len || b[i] == 42 || b[i] == 126 {
+            let part = hex(form[from..i])
+            assert(part.len < 200)
+            from = i + 1
+            if i < b.len {
+                for k in 0..32 {
+                    pool[used] = answer[k]
+                    if b[i] == 42 {
+                        pool[used] = 0x5a
+                    }
+                    used += 1
+                }
+            }
+        }
+    }
+    return pool[start..used]
+}
+
+const goodHello: str = "0303*00130300002e002b00020304003300240 01d0020~"
+
+func helloCase(name: str, form: str, want: str) uses /io/stdout:wo {
+    let mark = used
+    fault = ""
+    expect(cat("ServerHello: ", name), tlsName(tryHello(form)), want)
+    let again = record(22, b"\x08\x00\x00\x02\x00\x00", 0)
+    if want != "ok" && (again.err == 0 || tls.IsOpen(&conn)) {
+        report("the connection stays closed after an error", false)
+    }
+    used = mark
+}
+
+func tryHello(form: str) -> void ! (tls.TlsErr | x509.CertErr) {
+    greet()?
+    message(2, fillIn(form))
+    return record(22, msg[0..size], 0)
+}
+
+func hellos() uses /io/stdout:wo {
+    helloCase("correct", goodHello, "ok")
+    helloCase("a HelloRetryRequest", "0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001303000 00c002b00020304003300020017", "Retry")
+    helloCase("TLS 1.2 with an extension", "0303*00cca9000005ff01000100", "Version")
+    helloCase("TLS 1.2 without extensions", "0303*00cca900", "Version")
+    helloCase("TLS 1.1", "0302*00c00900", "Version")
+    helloCase("TLS 1.2 in supported_versions", "0303*00130300002e002b00020303003300240 01d0020~", "Version")
+    helloCase("no supported_versions", "0303*0013030000280033002 4001d0020~", "Version")
+    helloCase("AES-128-GCM", "0303*00130100002e002b00020304003300240 01d0020~", "CipherSuite")
+    helloCase("AES-256-GCM", "0303*00130200002e002b00020304003300240 01d0020~", "CipherSuite")
+    helloCase("a session", "0303*01aa130300002e002b00020304003300240 01d0020~", "Message")
+    helloCase("a compression", "0303*00130301002e002b00020304003300240 01d0020~", "Message")
+    helloCase("no key", "0303*001303000006002b00020304", "KeyShare")
+    helloCase("a key for P-256", "0303*00130300002e002b0002030400330024 00170020~", "KeyShare")
+    helloCase("a key of 31 bytes", "0303*00130300002d002b0002030400330023001d001f 07070707070707070707070707070707070707070707070707070707070707", "KeyShare")
+    helloCase("a key of zeros", "0303*00130300002e002b0002030400330024001d0020 0000000000000000000000000000000000000000000000000000000000000000", "KeyShare")
+    helloCase("two keys", "0303*001303000056002b0002030400330024001d0020~00330024001d0020~", "Extension")
+    helloCase("two versions", "0303*001303000034002b00020304002b0002030400330024001d0020~", "Extension")
+    helloCase("a session that the client did not offer", "0303*001303000034002b00020304002900020000 00330024001d0020~", "Extension")
+    helloCase("an unknown extension", "0303*001303000032002b00020304fafa0000 00330024001d0020~", "Extension")
+    helloCase("a byte behind the extensions", "0303*00130300002e002b0002030400330024001d0020~00", "Message")
+    helloCase("a length that is too large", "0303*00130300002f002b0002030400330024001d0020~", "Message")
+    helloCase("a length that is too small", "0303*00130300002d002b0002030400330024001d0020~", "Message")
+    helloCase("cut in the random number", "03035a5a", "Message")
+}
+
+// The messages after the ServerHello, up to the Finished message.
+func flight() {
+    size = 0
+    if is("message: Certificate before EncryptedExtensions") {
+        message(11, b"\x00\x00\x00\x00")
+        return
+    }
+    if is("message: a second ServerHello") {
+        message(2, fillIn(goodHello))
+        return
+    }
+    if is("message: an unknown type") {
+        message(99, b"")
+        return
+    }
+    if is("message: 40000 bytes long") {
+        put(b"\x08\x00\x9c\x40")
+        return
+    }
+    let forms: [9]str = ["extensions: the name and the groups", "extensions: an application protocol", "extensions: a key", "extensions: early data", "extensions: the name twice", "extensions: a name with a value", "extensions: groups with an odd length", "extensions: a byte behind the list", "extensions: no list"]
+    let bodies: [9]str = ["000e00000000000a00060004001d0017", "0009 0010 0005 0003 02 6832", "0004 0033 0000", "0004 002a 0000", "0008 0000 0000 0000 0000", "0005 0000 0001 00", "0009 000a 0005 0003 001d 00", "0000 00", ""]
+    var body = "0000"
+    for i, f in forms {
+        if is(f) {
+            body = bodies[i]
+        }
+    }
+    message(8, hex(body))
+    if is("message: a request for a certificate of the client") {
+        message(13, hex("00 0008 000d 0004 0002 0403"))
+    }
+    if !is("message: no Certificate") && !is("message: Finished right after EncryptedExtensions") {
+        certificates()
+    }
+    if !is("message: no CertificateVerify") && !is("message: Finished right after EncryptedExtensions") {
+        proof()
+    }
+    var mac: [33]u8
+    let hash = soFar()
+    assert(tls.FinishedMac(server.secret[..], hash[..], mac[0..32]))
+    var n: usize = 32
+    if is("Finished: a changed bit") {
+        mac[31] ^= 128
+    }
+    if is("Finished: 31 bytes") {
+        n = 31
+    }
+    if is("Finished: 33 bytes") {
+        n = 33
+    }
+    if is("Finished: empty") {
+        n = 0
+    }
+    if is("Finished: the MAC of the client") {
+        assert(tls.FinishedMac(peer.secret[..], hash[..], mac[0..32]))
+    }
+    message(20, mac[0..n])
+}
+
+func certificates() {
+    var list: [11]str = [goodCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert, midCert]
+    var n: usize = 2
+    if is("Certificate: none") {
+        n = 0
+    }
+    if is("Certificate: eleven") {
+        n = 11
+    }
+    if is("Certificate: only the one of the server") {
+        n = 1
+    }
+    if is("Certificate: expired") {
+        list[0] = expiredCert
+    }
+    if is("Certificate: for another host") {
+        list[0] = otherHostCert
+    }
+    if is("Certificate: self-signed") {
+        list[0] = selfCert
+        n = 1
+    }
+    if is("Certificate: an unknown root") {
+        list[0] = underStrangerCert
+        list[1] = strangerCert
+    }
+    if is("Certificate: an issuer that is not a CA") {
+        list[0] = underNotCaCert
+        list[1] = notCaCert
+    }
+    let start = size
+    put(b"\x0b\x00\x00\x00\x00")
+    if is("Certificate: a request number") {
+        msg[size - 1] = 1
+        put(b"\x07")
+    }
+    let from = size
+    put(b"\x00\x00\x00")
+    for i in 0..n {
+        let mark = used
+        let der = copyOf(certificate(list[i]))
+        if is("Certificate: a changed bit") && i == 0 {
+            der[der.len - 1] ^= 1
+        }
+        let at = size
+        put(b"\x00\x00\x00")
+        put(der)
+        close(at, 3)
+        if is("Certificate: a stapled OCSP answer") {
+            put(b"\x00\x04\x00\x05\x00\x00")
+        } else {
+            put(b"\x00\x00")
+        }
+        used = mark
+    }
+    close(from, 3)
+    if is("Certificate: a byte behind the list") {
+        put(b"\x00")
+    }
+    close(start + 1, 3)
+    note(msg[start..size])
+}
+
+func proof() {
+    let mark = used
+    var signed: [130]u8
+    for i in 0..64 {
+        signed[i] = 32
+    }
+    var label = b"TLS 1.3, server CertificateVerify"
+    if is("CertificateVerify: the text for a client") {
+        label = b"TLS 1.3, client CertificateVerify"
+    }
+    for i, b in label {
+        signed[64 + i] = b
+    }
+    let hash = soFar()
+    for i in 0..32 {
+        signed[98 + i] = hash[i]
+    }
+    if is("CertificateVerify: of other messages") {
+        signed[98] ^= 1
+    }
+    var digest: [32]u8
+    assert(crypto.Sha256Into(signed[..], digest[..]))
+    var signature = copyOf(sign(digest[..]))
+    if is("CertificateVerify: a changed bit") {
+        signature[signature.len - 1] ^= 1
+    }
+    if is("CertificateVerify: empty") {
+        signature = signature[0..0]
+    }
+    if is("CertificateVerify: a byte behind the signature") {
+        let more = copyOf(cat(signature.as_str(), "\0").bytes())
+        signature = more
+    }
+    let names: [6]str = ["CertificateVerify: ECDSA with SHA-384", "CertificateVerify: RSA-PSS", "CertificateVerify: RSA PKCS #1", "CertificateVerify: Ed25519", "CertificateVerify: ECDSA with SHA-1", "CertificateVerify: ECDSA with SHA-512"]
+    let codes: [6]usize = [0x0503, 0x0804, 0x0401, 0x0807, 0x0203, 0x0603]
+    var scheme: usize = 0x0403
+    for i, name in names {
+        if is(name) {
+            scheme = codes[i]
+        }
+    }
+    let start = size
+    put(b"\x0f\x00\x00\x00")
+    put16(scheme)
+    put16(signature.len)
+    put(signature)
+    close(start + 1, 3)
+    note(msg[start..size])
+    used = mark
+}
+
+// The whole handshake. Without a fault it ends with an open connection.
+func play() -> void ! (tls.TlsErr | x509.CertErr) {
+    greet()?
+    if is("record: application data first") {
+        return raw(b"\x17\x03\x03\x00\x01\x00")
+    }
+    if is("record: change_cipher_spec first") {
+        return raw(b"\x14\x03\x03\x00\x01\x01")
+    }
+    if is("alert: handshake_failure in the clear") {
+        return raw(b"\x15\x03\x03\x00\x02\x02\x28")
+    }
+    if is("alert: a warning in the clear") {
+        return raw(b"\x15\x03\x03\x00\x02\x01\x70")
+    }
+    if is("alert: close_notify in the clear") {
+        return raw(b"\x15\x03\x03\x00\x02\x01\x00")
+    }
+    if is("record: empty") {
+        return raw(b"\x16\x03\x03\x00\x00")
+    }
+    if is("record: a version of SSL 2") {
+        return raw(b"\x16\x02\x00\x00\x01\x02")
+    }
+    if is("record: a header with a wrong length") {
+        return raw(b"\x16\x03\x03\x00\x02\x02")
+    }
+    if is("record: 4 bytes") {
+        return raw(b"\x16\x03\x03\x00")
+    }
+    message(2, fillIn(goodHello))
+    if is("one bit of the ServerHello") {
+        msg[spot] ^= 1 << (spot % 8) as u8
+    }
+    if is("record: a message behind the ServerHello") {
+        message(8, b"\x00\x00")
+    }
+    if is("record: the ServerHello in 9 parts") {
+        for i in 0..9 {
+            var end = 10 * (i + 1)
+            if i == 8 {
+                end = size
+            }
+            record(22, msg[10 * i..end], 0)?
+        }
+    } else {
+        record(22, msg[0..size], 0)?
+    }
+    let hash = soFar()
+    var from: [32]u8
+    assert(tls.ExpandLabel(secret[..], b"s hs traffic", hash[..], from[..]))
+    arm(&mut server, from[..])
+    assert(tls.ExpandLabel(secret[..], b"c hs traffic", hash[..], from[..]))
+    arm(&mut peer, from[..])
+    if is("record: a change_cipher_spec record") || is("record: two change_cipher_spec records") {
+        raw(b"\x14\x03\x03\x00\x01\x01")?
+    }
+    if is("record: two change_cipher_spec records") {
+        raw(b"\x14\x03\x03\x00\x01\x01")?
+    }
+    if is("record: a change_cipher_spec record with a 2") {
+        raw(b"\x14\x03\x03\x00\x01\x02")?
+    }
+    if is("record: a change_cipher_spec record of 2 bytes") {
+        raw(b"\x14\x03\x03\x00\x02\x01\x01")?
+    }
+    if is("record: a handshake message in the clear") {
+        return raw(b"\x16\x03\x03\x00\x06\x08\x00\x00\x02\x00\x00")
+    }
+    if is("record: an alert in the clear after the keys") {
+        return raw(b"\x15\x03\x03\x00\x02\x02\x28")
+    }
+    if is("record: encrypted, with nothing but zeros") {
+        return record(0, b"", 99)
+    }
+    if is("record: encrypted, with an empty handshake message") {
+        return record(22, b"", 0)
+    }
+    if is("record: encrypted, of an unknown type") {
+        return record(24, b"abc", 0)
+    }
+    if is("record: application data before Finished") {
+        return record(23, b"abc", 0)
+    }
+    if is("record: shorter than a tag") {
+        return raw(b"\x17\x03\x03\x00\x10abcdefghabcdefgh")
+    }
+    if is("alert: close_notify before Finished") {
+        return record(21, b"\x01\x00", 0)
+    }
+    if is("alert: 3 bytes long") {
+        return record(21, b"\x01\x00\x00", 0)
+    }
+    flight()
+    if is("one bit") {
+        if spot >= size {
+            return
+        }
+        msg[spot] ^= 1 << (spot % 8) as u8
+    }
+    if is("record: parts of 90 bytes") {
+        var at: usize = 0
+        while at < size {
+            var end = at + 90
+            if end > size {
+                end = size
+            }
+            record(22, msg[at..end], 0)?
+            at = end
+        }
+    } else if is("record: 100 zeros behind the content") {
+        record(22, msg[0..size], 100)?
+    } else if is("record: an alert between the parts of a message") {
+        record(22, msg[0..3], 0)?
+        record(21, b"\x01\x00", 0)?
+    } else if is("record: data between the parts of a message") {
+        record(22, msg[0..3], 0)?
+        record(23, b"abc", 0)?
+    } else if is("record: the same number twice") {
+        record(22, msg[0..10], 0)?
+        record(22, msg[10..size], 0)?
+    } else if is("record: a message behind Finished") {
+        message(4, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01a\x00\x00")
+        record(22, msg[0..size], 0)?
+    } else if is("record: 40 empty parts") {
+        for i in 0..40 {
+            record(22, msg[i..i + 1], 0)?
+        }
+    } else {
+        record(22, msg[0..size], 0)?
+    }
+}
+
+func playCase(name: str, want: str) uses /io/stdout:wo {
+    let mark = used
+    fault = name
+    let r = play()
+    var got = tlsName(r)
+    if got == "ok" && !tls.IsOpen(&conn) {
+        got = "not open"
+    }
+    expect(name, got, want)
+    if want != "ok" {
+        fault = ""
+        let again = record(22, b"\x08\x00\x00\x02\x00\x00", 0)
+        if again.err == 0 || tls.IsOpen(&conn) || conn.queued != 0 {
+            report("the connection stays closed after an error, and sends nothing", false)
+        }
+    }
+    used = mark
+}
+
+// Change one bit in every byte of the ServerHello, and in every fifth byte of
+// the messages after it. No such handshake may end with an open connection.
+func flips() uses /io/stdout:wo {
+    var tried: usize = 0
+    var opened: usize = 0
+    let mark = used
+    for i in 0..90 {
+        spot = i
+        fault = "one bit of the ServerHello"
+        let r = play()
+        if r.err == 0 || tls.IsOpen(&conn) {
+            opened += 1
+        }
+        used = mark
+    }
+    fault = "one bit"
+    spot = 0
+    while true {
+        let r = play()
+        used = mark
+        if spot >= size {
+            break
+        }
+        tried += 1
+        if r.err == 0 || tls.IsOpen(&conn) {
+            opened += 1
+        }
+        spot += 5
+    }
+    report("a changed bit in each byte of the ServerHello, and in 200 places of the other messages", opened == 0 && tried >= 200)
+}
+
+func handshakes() uses /io/stdout:wo {
+    playCase("handshake: correct", "ok")
+    playCase("record: the ServerHello in 9 parts", "ok")
+    playCase("record: parts of 90 bytes", "ok")
+    playCase("record: 100 zeros behind the content", "ok")
+    playCase("record: a change_cipher_spec record", "ok")
+    playCase("extensions: the name and the groups", "ok")
+    let unexpected: [20]str = ["message: Certificate before EncryptedExtensions", "message: a second ServerHello", "message: an unknown type", "message: no Certificate", "message: no CertificateVerify", "message: Finished right after EncryptedExtensions", "record: a message behind the ServerHello", "record: two change_cipher_spec records", "record: a change_cipher_spec record with a 2", "record: a change_cipher_spec record of 2 bytes", "record: encrypted, with nothing but zeros", "record: encrypted, with an empty handshake message", "record: encrypted, of an unknown type", "record: application data before Finished", "record: an alert between the parts of a message", "record: data between the parts of a message", "record: a message behind Finished", "record: 40 empty parts", "record: empty", "message: -"]
+    for name in unexpected[0..19] {
+        playCase(name, "Unexpected")
+    }
+    let records: [7]str = ["record: application data first", "record: change_cipher_spec first", "record: a version of SSL 2", "record: a header with a wrong length", "record: 4 bytes", "record: a handshake message in the clear", "record: an alert in the clear after the keys"]
+    for name in records {
+        playCase(name, "Record")
+    }
+    playCase("record: shorter than a tag", "Record")
+    playCase("record: a changed bit in the tag", "BadRecord")
+    playCase("record: a changed bit in the data", "BadRecord")
+    playCase("record: another version in the header", "BadRecord")
+    playCase("record: the same number twice", "BadRecord")
+    playCase("message: 40000 bytes long", "TooLarge")
+    playCase("message: a request for a certificate of the client", "ClientCertificate")
+    let list2: [4]str = ["extensions: an application protocol", "extensions: a key", "extensions: early data", "extensions: the name twice"]
+    for name in list2 {
+        playCase(name, "Extension")
+    }
+    let list3: [4]str = ["extensions: a name with a value", "extensions: groups with an odd length", "extensions: a byte behind the list", "extensions: no list"]
+    for name in list3 {
+        playCase(name, "Message")
+    }
+    playCase("Certificate: none", "NoCertificate")
+    playCase("Certificate: eleven", "TooLarge")
+    playCase("Certificate: a request number", "Message")
+    playCase("Certificate: a byte behind the list", "Message")
+    playCase("Certificate: a stapled OCSP answer", "Extension")
+    playCase("Certificate: only the one of the server", "certificate UnknownRoot")
+    playCase("Certificate: expired", "certificate Expired")
+    playCase("Certificate: for another host", "certificate HostName")
+    playCase("Certificate: self-signed", "certificate SelfSigned")
+    playCase("Certificate: an unknown root", "certificate UnknownRoot")
+    playCase("Certificate: an issuer that is not a CA", "certificate NotAuthority")
+    playCase("Certificate: a changed bit", "certificate BadSignature")
+    let list4: [3]str = ["CertificateVerify: a changed bit", "CertificateVerify: of other messages", "CertificateVerify: the text for a client"]
+    for name in list4 {
+        playCase(name, "BadSignature")
+    }
+    let list5: [6]str = ["CertificateVerify: ECDSA with SHA-384", "CertificateVerify: RSA-PSS", "CertificateVerify: RSA PKCS #1", "CertificateVerify: Ed25519", "CertificateVerify: ECDSA with SHA-1", "CertificateVerify: ECDSA with SHA-512"]
+    for name in list5 {
+        playCase(name, "Scheme")
+    }
+    playCase("CertificateVerify: empty", "certificate Syntax")
+    playCase("CertificateVerify: a byte behind the signature", "certificate Syntax")
+    let list6: [5]str = ["Finished: a changed bit", "Finished: 31 bytes", "Finished: 33 bytes", "Finished: empty", "Finished: the MAC of the client"]
+    for name in list6 {
+        playCase(name, "BadFinished")
+    }
+    playCase("alert: handshake_failure in the clear", "Alert 40")
+    playCase("alert: a warning in the clear", "Alert")
+    playCase("alert: close_notify in the clear", "Alert 0")
+    playCase("alert: close_notify before Finished", "Alert 0")
+    playCase("alert: 3 bytes long", "Message")
+}
+
+// ── After the handshake ──────────────────────────────────────────────────────
+// Open one record of the client with the keys of the client. Return its content
+// and leave its type in the byte behind it.
+func fromClient(at: &mut usize) -> []u8 {
+    let out = tls.Pending(&conn)
+    if out.len < *at + 5 {
+        return b""
+    }
+    let start = *at
+    let n = (out[start + 3] as usize) * 256 + out[start + 4] as usize
+    var nonce: [12]u8
+    * at = start + 5 + n
+    let copy = copyOf(out[start..* at])
+    tls.RecordNonce(peer.iv[..], peer.sequence, nonce[..])
+    if copy[0] != 23 || !aead.Open(peer.key[..], nonce[..], copy[0..5], copy[5..copy.len]) {
+        return b""
+    }
+    peer.sequence += 1
+    return copy[5..copy.len - 16]
+}
+
+// Finish the handshake on the side of the server too.
+func establish() -> bool {
+    fault = ""
+    let r = play()
+    if r.err != 0 {
+        return false
+    }
+    let hash = soFar()
+    var want: [37]u8
+    want[0] = 20
+    want[3] = 32
+    want[36] = 22
+    assert(tls.FinishedMac(peer.secret[..], hash[..], want[4..36]))
+    var at: usize = 0
+    if fromClient(&mut at) != want[..] || at != tls.Pending(&conn).len {
+        return false
+    }
+    tls.Sent(&mut conn)
+    var master: [32]u8
+    var from: [32]u8
+    assert(tls.MasterSecret(secret[..], master[..]) && tls.ExpandLabel(master[..], b"s ap traffic", hash[..], from[..]))
+    arm(&mut server, from[..])
+    assert(tls.ExpandLabel(master[..], b"c ap traffic", hash[..], from[..]))
+    arm(&mut peer, from[..])
+    return true
+}
+
+func got(want: str) -> bool {
+    var buf: [100]u8
+    let n = tls.Data(&mut conn, buf[..])
+    return buf[0..n] == want.bytes()
+}
+
+// One record after a new handshake.
+func after(name: str, kind: u8, content: []u8, want: str) uses /io/stdout:wo {
+    let mark = used
+    if !establish() {
+        report("a handshake", false)
+        return
+    }
+    let r = record(kind, content, 0)
+    expect(cat("after the handshake: ", name), tlsName(r), want)
+    if want != "ok" && tls.IsOpen(&conn) {
+        report("the connection stays closed after an error", false)
+    }
+    used = mark
+}
+
+func begin(host: str, random: []u8) -> void ! (tls.TlsErr | x509.CertErr) {
+    tls.Start(&mut conn, host.bytes(), store.bytes(), seconds(), random, random)?
+}
+
+func opened() uses /io/stdout:wo {
+    report("the client sends the right Finished message", establish())
+    var r = record(23, b"hello", 0)
+    report("data from the server", r.err == 0 && got("hello") && got(""))
+    r = record(23, b"padded", 300)
+    report("data with padding", r.err == 0 && got("padded"))
+    r = record(23, b"", 0)
+    report("a record without data", r.err == 0 && got(""))
+    // Two tickets in one record.
+    r = record(22, b"\x04\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01a\x00\x00\x04\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01b\x00\x00", 0)
+    report("tickets for another session are dropped", r.err == 0 && got("") && tls.IsOpen(&conn))
+    r = record(22, b"\x18\x00\x00\x01\x00", 0)
+    renew(&mut server)
+    let r2 = record(23, b"new key", 0)
+    report("KeyUpdate: the server has a new key", r.err == 0 && r2.err == 0 && got("new key") && tls.Pending(&conn).len == 0)
+    r = record(22, b"\x18\x00\x00\x01\x01", 0)
+    renew(&mut server)
+    var at: usize = 0
+    let reply = fromClient(&mut at)
+    renew(&mut peer)
+    report("KeyUpdate: the client answers with one and changes its key", r.err == 0 && reply == b"\x18\x00\x00\x01\x00\x16" && at == tls.Pending(&conn).len && conn.writing.key[..] == peer.key[..] && conn.writing.iv[..] == peer.iv[..] && conn.writing.sequence == 0)
+    tls.Sent(&mut conn)
+    r = record(23, b"last", 0)
+    report("KeyUpdate: data after the second one", r.err == 0 && got("last"))
+    r = record(21, b"\x01\x00", 0)
+    let late = record(23, b"late", 0)
+    report("nothing follows close_notify", r.err == 0 && !tls.IsOpen(&conn) && tlsName(late) == "Unexpected" && got(""))
+    after("a warning alert is an error", 21, b"\x01\x5a", "Alert")
+    after("an unknown type of record", 99, b"abc", "Unexpected")
+    after("change_cipher_spec in a record", 20, b"\x01", "Unexpected")
+    after("a request for a certificate of the client", 22, hex("0d00000b 00 0008 000d 0004 0002 0403"), "Unexpected")
+    after("a second Finished message", 22, hex("14000020 0000000000000000000000000000000000000000000000000000000000000000"), "Unexpected")
+    after("a KeyUpdate with a 2", 22, b"\x18\x00\x00\x01\x02", "Message")
+    after("an empty KeyUpdate", 22, b"\x18\x00\x00\x00", "Message")
+    after("two KeyUpdate messages in one record", 22, b"\x18\x00\x00\x01\x00\x18\x00\x00\x01\x00", "Unexpected")
+    after("an empty ticket", 22, b"\x04\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "Message")
+    report("a handshake for the next case", establish())
+    r = raw(b"\x14\x03\x03\x00\x01\x01")
+    expect("after the handshake: change_cipher_spec in the clear", tlsName(r), "Unexpected")
+    report("a handshake for the next case", establish())
+    r = record(23, b"data", 0)
+    report("data before many empty records", r.err == 0 && got("data"))
+    var refused: usize = 0
+    while refused < 100 {
+        r = record(23, b"", 0)
+        if r.err != 0 {
+            break
+        }
+        refused += 1
+    }
+    report("after the handshake: 32 records without data are the most", refused == 32 && tlsName(r) == "Unexpected")
+    report("a handshake for the next case", establish())
+    let large = copyOf(output[0..16385])
+    r = record(23, large[0..16384], 0)
+    var total: usize = 0
+    while true {
+        let n = tls.Data(&mut conn, output[0..5000])
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    report("a record with 16384 bytes", r.err == 0 && total == 16384)
+    r = record(23, large, 0)
+    expect("a record with 16385 bytes", tlsName(r), "Record")
+    var random: [32]u8
+    let short = begin("kuda.test", random[0..31])
+    let address = begin("10.0.0.1", random[..])
+    report("no handshake without 32 random bytes, and none with an IP address", tlsName(short) == "Random" && tlsName(address) == "Host" && conn.queued == 0)
+}
+
+// ── A real server on 127.0.0.1 ───────────────────────────────────────────────
+var client: https.Client
+
+var body: [1200000]u8
+
+// Start openssl s_server with these options in the folder of the suite. It gets
+// a free port. The result is its address, or empty if it did not start.
+func serve(options: str) -> str uses /proc:exec {
+    let script = cat("cd \"$1\" && rm -f log && { timeout 60 /usr/bin/openssl s_server -accept 127.0.0.1:0 ", cat(options, " </dev/null >log 2>&1 & echo $! >pid; }; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do grep -m 1 ACCEPT log && exit 0; sleep 0.1; done; cat log; exit 1"))
+    let args: [4]str = ["-c", script, "sh", folder]
+    if run("/bin/sh", args) != 0 || outputSize < 12 || output[0..7] != b"ACCEPT " {
+        return ""
+    }
+    return cat(output[7..outputSize - 1].as_str(), "")
+}
+
+func stopServer() uses /proc:exec {
+    let args: [4]str = ["-c", "kill $(cat \"$1/pid\"); while kill -0 $(cat \"$1/pid\") 2>/dev/null; do sleep 0.02; done", "sh", folder]
+    let _ = run("/bin/sh", args)
+}
+
+// Fetch a page and return its body, or the reason why not.
+func page(url: str, address: str, roots: str) -> str uses /net:rw, /fs:ro, /clock:ro {
+    let r = https.GetFrom(&mut client, url.bytes(), roots.bytes(), address)
+    if r.err != 0 {
+        return https.Reason(r)
+    }
+    var n: usize = 0
+    while true {
+        let part = https.Read(&mut client, body[n..body.len])
+        if part.err != 0 {
+            return https.Reason(part)
+        }
+        if part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    https.Close(&mut client)
+    return body[0..n].as_str()
+}
+
+func pageCase(name: str, file: str, address: str, want: str) uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
+    let mark = used
+    expect(cat("HTTPS: ", name), page(cat("https://kuda.test/", file), address, store), want)
+    used = mark
+}
+
+func answerFile(name: str, head: str, content: str) uses /fs:rw {
+    save(name, cat(head, cat("\r\n\r\n", content)))
+}
+
+// A server with another certificate or other options.
+func serverCase(name: str, options: str, host: str, want: str) uses /net:rw, /fs:ro, /clock:ro, /proc:exec, /io/stdout:wo {
+    let address = serve(cat("-HTTP ", options))
+    if address == "" {
+        report(cat("openssl starts: ", name), false)
+        println("     {}", text())
+        return
+    }
+    expect(cat("openssl: ", name), page(cat("https://", cat(host, "/small")), address, store), want)
+    stopServer()
+}
+
+func pages() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
+    let ok = "HTTP/1.1 200 OK\r\n"
+    answerFile("small", cat(ok, "Content-Type: text/plain\r\nContent-Length: 5"), "hello")
+    answerFile("empty", cat(ok, "Content-Length: 0"), "")
+    answerFile("chunked", cat(ok, "Transfer-Encoding: chunked"), "5\r\nhello\r\nA\r\n big world\r\n0\r\n\r\n")
+    answerFile("end", "HTTP/1.1 200 OK", "until the end")
+    answerFile("short", cat(ok, "Content-Length: 50"), "short")
+    answerFile("missing", "HTTP/1.1 404 Not Found\r\nContent-Length: 2", "no")
+    answerFile("moved", "HTTP/1.1 302 Found\r\nLocation: https://a.wild.test/small\r\nContent-Length: 0", "")
+    answerFile("path", "HTTP/1.1 301 Moved\r\nLocation: /small\r\nContent-Length: 0", "")
+    answerFile("twice", "HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0", "")
+    answerFile("plain", "HTTP/1.1 302 Found\r\nLocation: http://a.wild.test/small\r\nContent-Length: 0", "")
+    answerFile("away", "HTTP/1.1 302 Found\r\nLocation: https://other.test/small\r\nContent-Length: 0", "")
+    answerFile("nowhere", "HTTP/1.1 302 Found\r\nContent-Length: 0", "")
+    answerFile("two", cat(ok, "Content-Length: 0\r\nContent-Length: 5"), "hello")
+    answerFile("both", cat(ok, "Content-Length: 5\r\nTransfer-Encoding: chunked"), "5\r\nhello\r\n0\r\n\r\n")
+    answerFile("negative", cat(ok, "Content-Length: -5"), "hello")
+    answerFile("gzip", cat(ok, "Content-Encoding: gzip\r\nContent-Length: 5"), "hello")
+    answerFile("coding", cat(ok, "Transfer-Encoding: gzip, chunked"), "5\r\nhello\r\n0\r\n\r\n")
+    answerFile("cut", cat(ok, "Transfer-Encoding: chunked"), "5\r\nhello\r\n")
+    answerFile("extended", cat(ok, "Transfer-Encoding: chunked"), "5;a=b\r\nhello\r\n0\r\n\r\n")
+    answerFile("digits", cat(ok, "Transfer-Encoding: chunked"), "x\r\nhello\r\n0\r\n\r\n")
+    answerFile("behind", cat(ok, "Transfer-Encoding: chunked"), "5\r\nhelloo\r\n0\r\n\r\n")
+    answerFile("old", "HTTP/1.0 200 OK\r\nContent-Length: 5", "hello")
+    answerFile("fold", cat(ok, "Content-Length : 5"), "hello")
+    save("lines", "HTTP/1.1 200 OK\nContent-Length: 5\n\nhello")
+    for i in 0..body.len {
+        body[i] = 97
+    }
+    answerFile("wide", cat(ok, cat("X-Long: ", body[0..17000].as_str())), "hello")
+    let address = serve("-HTTP -tls1_3 -cert good.pem -key good.key -cert_chain mid.pem")
+    if address == "" {
+        report("openssl starts", false)
+        println("     {}", text())
+        return
+    }
+    let wrongBody = "the body has a length, a coding or a chunk that is not valid here"
+    let wrongHead = "the head of the answer is not valid HTTP/1.1"
+    let redirect = "the server redirects more than once, or not to an https address"
+    pageCase("a body with a length", "small", address, "hello")
+    pageCase("a body of 0 bytes", "empty", address, "")
+    pageCase("a body in chunks", "chunked", address, "hello big world")
+    pageCase("a body up to the end of the connection", "end", address, "until the end")
+    pageCase("one redirect to another host", "moved", address, "hello")
+    report("HTTPS: the host after the redirect", https.Host(&client) == b"a.wild.test")
+    pageCase("one redirect to a path", "path", address, "hello")
+    pageCase("two redirects", "twice", address, redirect)
+    pageCase("a redirect to http", "plain", address, redirect)
+    pageCase("a redirect without an address", "nowhere", address, redirect)
+    pageCase("a redirect to a host that the certificate does not name", "away", address, "certificate refused: it is for another host name")
+    pageCase("a status of 404", "missing", address, "the server answered with another status than 200")
+    pageCase("a body that breaks off", "short", address, wrongBody)
+    pageCase("two lengths", "two", address, wrongBody)
+    pageCase("a length and chunks", "both", address, wrongBody)
+    pageCase("a negative length", "negative", address, wrongBody)
+    pageCase("a compressed body", "gzip", address, wrongBody)
+    pageCase("a compressed body in chunks", "coding", address, wrongBody)
+    pageCase("chunks that break off", "cut", address, wrongBody)
+    pageCase("a chunk with an extension", "extended", address, wrongBody)
+    pageCase("a chunk without a size", "digits", address, wrongBody)
+    pageCase("a chunk that is longer than its size", "behind", address, wrongBody)
+    pageCase("HTTP/1.0", "old", address, wrongHead)
+    pageCase("a blank before the colon", "fold", address, wrongHead)
+    pageCase("lines that end without a carriage return", "lines", address, wrongHead)
+    pageCase("a head of 17000 bytes", "wide", address, "the head of the answer is larger than 16384 bytes")
+    let start = cat(ok, "Content-Length: 1000000\r\n\r\n").bytes()
+    for i, b in start {
+        body[i] = b
+    }
+    for i in 0..1000000 {
+        body[start.len + i] = (i * 7 + i / 256) as u8
+    }
+    let file = body[0..start.len + 1000000]
+    let saved = fs.write_file(path("big"), file)
+    assert(saved.err == 0)
+    let big = page("https://kuda.test/big", address, store).bytes()
+    var same = big.len == 1000000
+    for i, b in big {
+        same = same && b == (i * 7 + i / 256) as u8
+    }
+    report("HTTPS: a body of 1000000 bytes", same)
+    let list1: [8]str = ["http://kuda.test/small", "https://127.0.0.1/small", "https://user@kuda.test/small", "https://kuda.test:0/small", "https://kuda.test:70000/small", "https://kuda.test/a b", "https:///small", ""]
+    for url in list1 {
+        expect(cat("HTTPS: refused address ", url), page(url, address, store), "the address must have the form https://host/path")
+    }
+    expect("openssl: a host that the certificate does not name", page("https://other.test/small", address, store), "certificate refused: it is for another host name")
+    expect("openssl: a root that is not in the store", page("https://kuda.test/small", address, pem(rsaRootCert)), "certificate refused: the chain does not end at a trusted root")
+    let system = x509.SystemRoots()
+    if system.err != 0 {
+        println("SKIP openssl: the trust store of the system, because it has none")
+    } else {
+        defer fs.munmap(system.val)
+        expect("openssl: the trust store of the system does not hold the test root", page("https://kuda.test/small", address, system.val.as_str()), "certificate refused: the chain does not end at a trusted root")
+    }
+    stopServer()
+    expect("HTTPS: no server", page("https://kuda.test/small", address, store), "the system reported an error on the connection")
+}
+
+func servers() uses /net:rw, /fs:ro, /clock:ro, /proc:exec, /io/stdout:wo {
+    let refused = "TLS: the server refused the handshake; perhaps it does not speak TLS 1.3 with X25519 and ChaCha20-Poly1305"
+    serverCase("an RSA key", "-tls1_3 -cert rsagood.pem -key rsagood.key -cert_chain rsamid.pem", "kuda.test", "hello")
+    serverCase("a P-384 key", "-tls1_3 -cert p384.pem -key p384.key -cert_chain mid.pem", "kuda.test", "hello")
+    serverCase("an expired certificate", "-tls1_3 -cert expired.pem -key good.key -cert_chain mid.pem", "kuda.test", "certificate refused: it has expired")
+    serverCase("a certificate for another host", "-tls1_3 -cert otherhost.pem -key good.key -cert_chain mid.pem", "kuda.test", "certificate refused: it is for another host name")
+    serverCase("a self-signed certificate", "-tls1_3 -cert self.pem -key good.key", "kuda.test", "certificate refused: the server signed it itself")
+    serverCase("a chain to an unknown root", "-tls1_3 -cert understranger.pem -key good.key -cert_chain stranger.pem", "kuda.test", "certificate refused: the chain does not end at a trusted root")
+    serverCase("an issuer that is not a CA", "-tls1_3 -cert undernotca.pem -key good.key -cert_chain notca.pem", "kuda.test", "certificate refused: an issuer is not a certificate authority")
+    serverCase("a request for a certificate of the client", "-tls1_3 -verify 1 -cert good.pem -key good.key -cert_chain mid.pem", "kuda.test", "TLS: the server asks for a certificate of the client")
+    serverCase("no cipher suite but AES-128-GCM", "-tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 -cert good.pem -key good.key -cert_chain mid.pem", "kuda.test", refused)
+    serverCase("no key exchange but P-256", "-tls1_3 -groups P-256 -cert good.pem -key good.key -cert_chain mid.pem", "kuda.test", refused)
+    serverCase("nothing above TLS 1.2", "-tls1_2 -cert good.pem -key good.key -cert_chain mid.pem", "kuda.test", "TLS: the server does not speak TLS 1.3")
+}
+
+// std.tls alone: s_server sends each line back in reverse.
+func lines() uses /net:rw, /fs:ro, /clock:ro, /proc:exec, /io/stdout:wo {
+    let address = serve("-rev -msg -tls1_3 -cert good.pem -key good.key -cert_chain mid.pem")
+    if address == "" {
+        report("openssl starts with -rev", false)
+        println("     {}", text())
+        return
+    }
+    let fd = net.dial_timeout(address, 5000)
+    if fd.err != 0 {
+        report("a connection to openssl", false)
+        return
+    }
+    let r = tls.Connect(&mut conn, fd.val, b"kuda.test", store.bytes(), 5000)
+    report("tls.Connect", r.err == 0 && tls.IsOpen(&conn))
+    // 9000 letters go out in three records.
+    var line: [9001]u8
+    for i in 0..9000 {
+        line[i] = 97 + (i % 26) as u8
+    }
+    line[9000] = 10
+    let sent = tls.Write(&mut conn, fd.val, line[..])
+    var n: usize = 0
+    while n < 9001 {
+        let k = tls.Read(&mut conn, fd.val, body[n..n + 1000])
+        if k.err != 0 || k.val == 0 {
+            break
+        }
+        n += k.val
+    }
+    var same = sent.err == 0 && n == 9001
+    for i in 0..9000 {
+        same = same && body[i] == line[8999 - i]
+    }
+    report("tls.Write and tls.Read with 9001 bytes in three records", same)
+    tls.Close(&mut conn, fd.val)
+    report("tls.Close forgets the keys", !tls.IsOpen(&conn) && conn.writing.key[..] == conn.writing.secret[..] && conn.reading.key[..] == conn.reading.secret[..] && !conn.writing.on)
+    net.close(fd.val)
+    let look: [4]str = ["-c", "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -A 1 'read from.*Alert\\|<<< .*Alert' \"$1/log\" | grep -q 'close_notify\\|01 00' && exit 0; sleep 0.1; done; exit 1", "sh", folder]
+    report("tls.Close sends close_notify", run("/bin/sh", look) == 0)
+    stopServer()
+}
+
+func loopback() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
+    let version: [1]str = ["version"]
+    if run("/usr/bin/openssl", version) != 0 || !text().starts_with("OpenSSL 3") {
+        println("SKIP the cases with a server on 127.0.0.1: they need /usr/bin/openssl of version 3")
+        return
+    }
+    let names: [13]str = ["good.pem", "mid.pem", "expired.pem", "otherhost.pem", "self.pem", "understranger.pem", "stranger.pem", "undernotca.pem", "notca.pem", "rsagood.pem", "rsamid.pem", "p384.pem", "root.pem"]
+    let certs: [13]str = [goodCert, midCert, expiredCert, otherHostCert, selfCert, underStrangerCert, strangerCert, underNotCaCert, notCaCert, rsaGoodCert, rsaMidCert, p384Cert, rootCert]
+    for i, name in names {
+        save(name, folded("CERTIFICATE", certs[i]))
+    }
+    save("good.key", folded("PRIVATE KEY", goodKey))
+    save("rsagood.key", folded("PRIVATE KEY", rsaGoodKey))
+    save("p384.key", folded("PRIVATE KEY", p384Key))
+    pages()
+    servers()
+    lines()
+}
+
+// PEM with lines of 64 letters, which openssl needs.
+func folded(kind: str, data: str) -> str {
+    var s = cat("-----BEGIN ", cat(kind, "-----\n"))
+    var at: usize = 0
+    while at < data.len {
+        var end = at + 64
+        if end > data.len {
+            end = data.len
+        }
+        s = cat(s, cat(data[at..end], "\n"))
+        at = end
+    }
+    return cat(s, cat("-----END ", cat(kind, "-----\n")))
+}
+
+// ── The compiler ─────────────────────────────────────────────────────────────
+const fetcher: str = "pkg main\n\nimport std.https\n\nvar client: https.Client\n\nfunc main() uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {\n    let r = https.GetFrom(&mut client, b\"https://kuda.test/\", b\"\", \"127.0.0.1:1\")\n    println(\"{}\", https.Reason(r))\n}\n"
+
+func building() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    save("fetcher.kd", fetcher)
+    let source = path("fetcher.kd")
+    let bin = path("fetcher")
+    // The program never names net itself. It still needs the scheduler.
+    let build: [4]str = ["build", "-o", bin, source]
+    let built = run(compiler, build)
+    let nothing: [0]str = []
+    report("a program that uses the network only through std.https runs", built == 0 && run(bin, nothing) == 0 && text() == "the system reported an error on the connection\n")
+    let arm: [5]str = ["build", "--platform=linux/arm64", "-o", bin, source]
+    report("the same program builds for linux/arm64", run(compiler, arm) == 0)
+    let mac: [5]str = ["build", "--platform=darwin/arm64", "-o", bin, source]
+    let refused = run(compiler, mac)
+    report("the same program is refused for darwin/arm64", refused != 0 && str.contains(text(), "KD2415") && str.contains(text(), "net"))
+    let bare: [1]str = ["fetch"]
+    report("kuda fetch without an address shows its usage", run(compiler, bare) == 2 && str.contains(text(), "<https-url> -o <file>"))
+    let target = path("fetched")
+    let list2: [3]str = ["http://kuda.test/small", "https://127.0.0.1/small", "ftp://kuda.test/small"]
+    for url in list2 {
+        let fetch: [4]str = ["fetch", url, "-o", target]
+        let rc = run(compiler, fetch)
+        let said = text()
+        let look: [4]str = ["-c", "ls \"$1\" | grep fetched", "sh", folder]
+        report(cat("kuda fetch refuses ", url), rc == 1 && str.contains(said, "https") && run("/bin/sh", look) == 1)
+    }
+    // From a checkout: the functions with secrets have no branch and no index that
+    // depends on them.
+    let files: [2]str = ["stdlib/aead.kd", "stdlib/x25519.kd"]
+    for file in files {
+        let there = fs.open_ro(file)
+        if there.err != 0 {
+            println("SKIP kuda verify {}: there is no such file here", file)
+            continue
+        }
+        fs.close(there.val)
+        let verify: [2]str = ["verify", file]
+        report(cat("kuda verify ", file), run(compiler, verify) == 0)
+    }
+    let help: [1]str = ["help"]
+    report("the help does not list kuda fetch", run(compiler, help) == 0 && !str.contains(text(), "\n  fetch"))
+    let helpFetch: [2]str = ["help", "fetch"]
+    report("kuda help fetch stays hidden", run(compiler, helpFetch) == 2 && str.contains(text(), "unknown command \"fetch\""))
+    let typo: [1]str = ["fetc"]
+    report("unknown command does not suggest fetch", run(compiler, typo) == 2 && !str.contains(text(), "did you mean \"fetch\""))
+}
+
+func suite() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
+    store = cat(pem(rootCert), pem(rsaRootCert))
+    curve25519()
+    chacha()
+    derivation()
+    hashes()
+    signatures()
+    signaturesRsa()
+    chains()
+    damage()
+    trace()
+    hellos()
+    handshakes()
+    flips()
+    opened()
+    loopback()
+    building()
+}
+
+func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_tls path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-tls.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    suite()
+    println("{} cases, {} failed", cases, failed)
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || failed != 0 {
+        return 1
+    }
+    return 0
+}
+
+// ── Data ─────────────────────────────────────────────────────────────────────
+// The certificates as base64 of their DER form. Each one was signed by the one
+// that its name points to.
+const (
+    rootCert: str = "MIIBozCCASmgAwIBAgICEAAwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDkt1ZGEgVGVzdCBSb290MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEDvlCUxj/m3y9V1gK1QUyjTJyjhxOd+hmHE3Us91mPzN+JTjOIfyZ3vEgioI4dMDw5fqw/dS1+QluVAq6wfWPQtlkrTtHjxbBpb1++m3KyGbGuDMDcBcYc5gzko6mUI7eo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUbKM1D3ZJzdVvBl03fJRwbUOcJQYwCgYIKoZIzj0EAwMDaAAwZQIwLhpB0FDE/ptzIUJjqo12/+p3qWVB75mUYvOwGx3A1Srx2tdJkCzl2WGPbTfZMWCTAjEAmtnidAj7INShQR95vQLVr6l7XsrTaOM3GNv66gVLai+OWZIk/e4bxicbIBCk6I/c"
+    midCert: str = "MIIBpzCCAS6gAwIBAgICEAEwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBcxFTATBgNVBAMMDEt1ZGEgVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBnt6ZLGRwrjudXkSHywAIL/lJtYi2lxxFN/nCCRNJtDcDjseiI3zMIyAhOXuH02lmxXg4yEtSs/t4o6cA3HaUijZjBkMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgIEMB0GA1UdDgQWBBQ07oWshIyEDUUN/L+MOYbyB5AGwTAfBgNVHSMEGDAWgBRsozUPdknN1W8GXTd8lHBtQ5wlBjAKBggqhkjOPQQDAwNnADBkAjBQZc5RRrkSkcCQ/4CkWVoQ1zO5d057BUnHRDkNq4QdNmHzcdiHKu7W3a8SJRCTCwgCMFwZYkrFnxZ62MO3pHx3r49z72phKEdw7mLyVI2wLVvMYmlmJWN1jcSkee/6T4Y9Bw=="
+    goodCert: str = "MIIBtDCCAVqgAwIBAgICEAIwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GZMIGWMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCEGA1UdEQQaMBiCCWt1ZGEudGVzdIILKi53aWxkLnRlc3QwHQYDVR0OBBYEFOoRpkOCbnJAOIpKTtT10+CPTIVDMB8GA1UdIwQYMBaAFDTuhayEjIQNRQ38v4w5hvIHkAbBMAoGCCqGSM49BAMCA0gAMEUCIQC8JowjJqxaHURzYLMf4joJ3NbeF7JW2nbdZbXiWflf5AIgadeD0DokqrHLpk3D0Gv3hwLevHP36V1jvd3m1nvWgaI="
+    expiredCert: str = "MIIBsjCCAVigAwIBAgICEAMwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowETEPMA0GA1UEAwwGc2VydmVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEr1TNBYZFM0hnPkEXKHKfG6PDSYH99LpAYYvQlCt7AwKz2i18ArJhTCBt75gbJsOQLtRwy0Z2S1EQcZkAxUi+lqOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTqEaZDgm5yQDiKSk7U9dPgj0yFQzAfBgNVHSMEGDAWgBQ07oWshIyEDUUN/L+MOYbyB5AGwTAKBggqhkjOPQQDAgNIADBFAiBgCfe0DDbAttHnvXw9sPkq8VBB3Yyb9zphv+NeYJTV+AIhAP75DoipJ+qh+F74q1Xiv3+ybsOsFmzpa2krzEDjZkUu"
+    earlyCert: str = "MIIBtTCCAVygAwIBAgICEAQwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCIYDzIxMDAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABK9UzQWGRTNIZz5BFyhynxujw0mB/fS6QGGL0JQrewMCs9otfAKyYUwgbe+YGybDkC7UcMtGdktREHGZAMVIvpajgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU6hGmQ4JuckA4ikpO1PXT4I9MhUMwHwYDVR0jBBgwFoAUNO6FrISMhA1FDfy/jDmG8geQBsEwCgYIKoZIzj0EAwIDRwAwRAIgHxlBC5/HlWJMTBvotHYTHWZjlghAbiDFsw6MFWoM5RkCIE0AFcimyVlfwWKaQAm2tJKkjf6jGSDMWVGJsPR/ZZ/Z"
+    otherHostCert: str = "MIIBqzCCAVGgAwIBAgICEAUwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAUMRIwEAYDVQQDDAlrdWRhLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GNMIGKMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBUGA1UdEQQOMAyCCm90aGVyLnRlc3QwHQYDVR0OBBYEFOoRpkOCbnJAOIpKTtT10+CPTIVDMB8GA1UdIwQYMBaAFDTuhayEjIQNRQ38v4w5hvIHkAbBMAoGCCqGSM49BAMCA0gAMEUCIGxOYlZjSjXqqr0+LFmOOIAQfdM5QF5rwb+oTxzzcA6iAiEAndncpoga2sp8+b2Gt7WBaunLzU6NE11DFNKYg8rt5ck="
+    clientCert: str = "MIIBoTCCAUegAwIBAgICEAYwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GGMIGDMAkGA1UdEwQCMAAwCwYDVR0PBAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMBQGA1UdEQQNMAuCCWt1ZGEudGVzdDAdBgNVHQ4EFgQU6hGmQ4JuckA4ikpO1PXT4I9MhUMwHwYDVR0jBBgwFoAUNO6FrISMhA1FDfy/jDmG8geQBsEwCgYIKoZIzj0EAwIDSAAwRQIgAulJ82YONPo9wlHheElQv7DhlmRmSV6l/pxffe6fNTMCIQCwaGe1p7429mPhsLpNxkBYtun5A9O3fh0LSieYwpIpZg=="
+    criticalCert: str = "MIIBwjCCAWmgAwIBAgICEAcwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GoMIGlMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCEGA1UdEQQaMBiCCWt1ZGEudGVzdIILKi53aWxkLnRlc3QwDQYEKgMEBQEB/wQCBQAwHQYDVR0OBBYEFOoRpkOCbnJAOIpKTtT10+CPTIVDMB8GA1UdIwQYMBaAFDTuhayEjIQNRQ38v4w5hvIHkAbBMAoGCCqGSM49BAMCA0cAMEQCIC61pZOpQXad/J/R0YJuesjD7gdLbEFhTnrXCm7WFjCWAiABxsMkjnSZn1PEHgirYY8LfNzLm13XWcVNjvoaKpazlg=="
+    harmlessCert: str = "MIIBvzCCAWagAwIBAgICEAgwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GlMIGiMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCEGA1UdEQQaMBiCCWt1ZGEudGVzdIILKi53aWxkLnRlc3QwCgYEKgMEBQQCBQAwHQYDVR0OBBYEFOoRpkOCbnJAOIpKTtT10+CPTIVDMB8GA1UdIwQYMBaAFDTuhayEjIQNRQ38v4w5hvIHkAbBMAoGCCqGSM49BAMCA0cAMEQCIGEYqmEVJLJUqR5oIjlndGBJdiW8RZQOfyElqw+md9bKAiAzE1hgbQ4NL4ac4qTIr09MZ4GUq3brtjcMaW1WA+UZYw=="
+    notCaCert: str = "MIIBjjCCARSgAwIBAgICEAkwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBMxETAPBgNVBAMMCE5vdCBBIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBLcmp4+25ZrjiBxZ+p+kyzVhdZp34kqD9Ugj1Tqu6UDWRrwr9g5dhovZD40+7jhrYDRLlLMUACkFZogW1T8Y5aNQME4wDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQUY+xRdan/2kga+AzgAx/G0txCgNEwHwYDVR0jBBgwFoAUbKM1D3ZJzdVvBl03fJRwbUOcJQYwCgYIKoZIzj0EAwMDaAAwZQIxAOnWd4SxiX2TAUBPlJPg0eyMZP28pvXc56tPJqRSDPQlmIszArHiew010HBr8u1CXgIwLeSLt855tWugEyCSpd5VmvK8bNfBQ6lnTmoAAkF2egFmUlaIpFevATEkcGbMvZ6t"
+    underNotCaCert: str = "MIIBsDCCAVagAwIBAgICEAowCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwITm90IEEgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABK9UzQWGRTNIZz5BFyhynxujw0mB/fS6QGGL0JQrewMCs9otfAKyYUwgbe+YGybDkC7UcMtGdktREHGZAMVIvpajgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU6hGmQ4JuckA4ikpO1PXT4I9MhUMwHwYDVR0jBBgwFoAUY+xRdan/2kga+AzgAx/G0txCgNEwCgYIKoZIzj0EAwIDSAAwRQIgImLb3rfIr30lgJhAhr/ugNoWkYoY5pwd6AsolZZdSEICIQCj4Ge5hKN2v9cXfpelMN2zY6Ft1wZ+bfh7kzcQeN/jlA=="
+    noSignCert: str = "MIIBozCCASmgAwIBAgICEAswCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBUxEzARBgNVBAMMCk5vIFNpZ25pbmcwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARyjWiwPZwvXZAE4MmblVKoY/Lr6P3+eHE8yM5jqrdpXRgZVWMid6coKZLlEHqJtBFgA9QnbvrWTkw4bTsXE1LLo2MwYTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIHgDAdBgNVHQ4EFgQUlnCgwye41Wi3KsgNK0yDUDobkWMwHwYDVR0jBBgwFoAUbKM1D3ZJzdVvBl03fJRwbUOcJQYwCgYIKoZIzj0EAwMDaAAwZQIwVH4YR9Doey+kTMbJSOvhlX1HCYXIsGjjF1FBuoMs9sjeJwEVSPnqb3yonQrXJBi6AjEAmbSGM56FVsK6nmjOfZ+oB6dYBwHHtSDJ90c5deZ6oguzHG3WQC7G4pG3T3OZ2CiM"
+    underNoSignCert: str = "MIIBsjCCAVigAwIBAgICEAwwCgYIKoZIzj0EAwIwFTETMBEGA1UEAwwKTm8gU2lnbmluZzAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowETEPMA0GA1UEAwwGc2VydmVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEr1TNBYZFM0hnPkEXKHKfG6PDSYH99LpAYYvQlCt7AwKz2i18ArJhTCBt75gbJsOQLtRwy0Z2S1EQcZkAxUi+lqOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTqEaZDgm5yQDiKSk7U9dPgj0yFQzAfBgNVHSMEGDAWgBSWcKDDJ7jVaLcqyA0rTINQOhuRYzAKBggqhkjOPQQDAgNIADBFAiEA5cOXOLUiQ6szQ/Lb4S8reJWY83bV+MShw3847v1FR3QCIA9dbJ7W3ZirPVbza9g9TpmjrnK/Nz2sxgvSX54WRYoT"
+    deepCert: str = "MIIBfzCCASWgAwIBAgICEA0wCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjATMREwDwYDVQQDDAhUb28gRGVlcDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDp4m+E67+7D5Cf5RpgPXQUxJFSSLf8qZf12mHaZJU+rCesQ776Vm4EbJk7SHN0NsbQF863hg/qRVwX4k3InCbSjYzBhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQGS/TXoZnp8fflBY8GqiIiJzyWxjAfBgNVHSMEGDAWgBQ07oWshIyEDUUN/L+MOYbyB5AGwTAKBggqhkjOPQQDAgNIADBFAiBCiDsayqGs3z2NEw43gZhtAAEZ6qVYvMo9Lg5SHRU2tgIhAIf0wcSfOKbT5F36nBI+5MGsNpamaHp4hKIDe0UklO+u"
+    underDeepCert: str = "MIIBsDCCAVagAwIBAgICEA4wCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIVG9vIERlZXAwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABK9UzQWGRTNIZz5BFyhynxujw0mB/fS6QGGL0JQrewMCs9otfAKyYUwgbe+YGybDkC7UcMtGdktREHGZAMVIvpajgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU6hGmQ4JuckA4ikpO1PXT4I9MhUMwHwYDVR0jBBgwFoAUBkv016GZ6fH35QWPBqoiIic8lsYwCgYIKoZIzj0EAwIDSAAwRQIgcGSnKcxwuBhDqyYAfcUas+DY8D6MetGg5CUnlYTNLdQCIQDjn0rl8fN+BhT8Kjh6vz0s64I6Gx7cKwDds6V5/v6OPQ=="
+    limitedCert: str = "MIIBvzCCAUSgAwIBAgICEA8wCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBIxEDAOBgNVBAMMB0xpbWl0ZWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARwO8LD2KBuerYfW97nS0MlCw5giIm5UO0d7aDR5wma/xTU+eXbdHc09ve9VuNXiiv5V1ylSydnqn5Q/kCEJDYio4GAMH4wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwGwYDVR0eAQH/BBEwD6ANMAuCCWt1ZGEudGVzdDAdBgNVHQ4EFgQUxlXxVAkNkju8cZwORrvVmyWNC04wHwYDVR0jBBgwFoAUbKM1D3ZJzdVvBl03fJRwbUOcJQYwCgYIKoZIzj0EAwMDaQAwZgIxAM7KSvVAwEAkqGSa8WW1j+OptNUGcNOd3rb3rnI/lA9W4Hv333+EtFjgwV/j0/NAFQIxAPEiPg4CQEOQe48doTg/4CzorhIK3c4/6lZrnko/xt3l0zwKezkG2pbEVE5PE7YXcA=="
+    underLimitedCert: str = "MIIBrzCCAVWgAwIBAgICEBAwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHTGltaXRlZDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowETEPMA0GA1UEAwwGc2VydmVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEr1TNBYZFM0hnPkEXKHKfG6PDSYH99LpAYYvQlCt7AwKz2i18ArJhTCBt75gbJsOQLtRwy0Z2S1EQcZkAxUi+lqOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTqEaZDgm5yQDiKSk7U9dPgj0yFQzAfBgNVHSMEGDAWgBTGVfFUCQ2SO7xxnA5Gu9WbJY0LTjAKBggqhkjOPQQDAgNIADBFAiAJotwxUZ6OeHPj6YuEigdfFbGU2BkKthzjwe9C9zi0lAIhAJS/7rIP3gz405hQHPloDvxlKALCwX9zMrBRnFiE+VXT"
+    oldMidCert: str = "MIIBnzCCASagAwIBAgICEBEwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZPbGQgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATNc6zWfn/2a/YVZXEIrG88w7YnwDmVqlrj400SawdnxQJhAk8lv0h+Eo+CfQpcUSijkrZ4AZKv6Na0big05GNno2YwZDASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwICBDAdBgNVHQ4EFgQU0VjRI/Vl+WJUG6rwUF69e+gVHxQwHwYDVR0jBBgwFoAUbKM1D3ZJzdVvBl03fJRwbUOcJQYwCgYIKoZIzj0EAwMDZwAwZAIwDtJLSmVbYBGBjN9EmuBvASLV+jJuuwpdIBXj276SxDsZQE2Y+e04I5A32150xst+AjBvy/QVRb6Y62Vd6rqnePZnfixy+I4mjWWFJOEwZIl9WqvzXNvgA/0XsOHIQ7xW7kQ="
+    underOldMidCert: str = "MIIBrjCCAVSgAwIBAgICEBIwCgYIKoZIzj0EAwIwETEPMA0GA1UEAwwGT2xkIENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GZMIGWMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCEGA1UdEQQaMBiCCWt1ZGEudGVzdIILKi53aWxkLnRlc3QwHQYDVR0OBBYEFOoRpkOCbnJAOIpKTtT10+CPTIVDMB8GA1UdIwQYMBaAFNFY0SP1ZfliVBuq8FBevXvoFR8UMAoGCCqGSM49BAMCA0gAMEUCIAW2iQTJNE7HG/79SJ92pBD2zcr0LBNOjge2ytUQjFviAiEAhRMVd2xrpUNh74F9wTXS1CXr4HyOJu/hkfJg9tSYUTk="
+    strangerCert: str = "MIIBZDCCAQqgAwIBAgICEBMwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNU3RyYW5nZXIgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowGDEWMBQGA1UEAwwNU3RyYW5nZXIgUm9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCy7oU86/ZSaWQGZgPRs4r/w9JWuomDa+DLYggZmvo/RtCkCwrD2YqdH/8pPu6deHkoeF18hgSr72P8JZnke752jQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSKY4nHHXEHf8vN6ibZNgM28DVq+jAKBggqhkjOPQQDAgNIADBFAiBmxD4wBw7F3tnLOb0XH8mtXZXQlaNTfRBDc30r5pUrRwIhAK5/4bPVYevVO2o2ob4apdLsuvBUL4vEmnTH3EDZD8TC"
+    underStrangerCert: str = "MIIBtjCCAVugAwIBAgICEBQwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNU3RyYW5nZXIgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowETEPMA0GA1UEAwwGc2VydmVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEr1TNBYZFM0hnPkEXKHKfG6PDSYH99LpAYYvQlCt7AwKz2i18ArJhTCBt75gbJsOQLtRwy0Z2S1EQcZkAxUi+lqOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTqEaZDgm5yQDiKSk7U9dPgj0yFQzAfBgNVHSMEGDAWgBSKY4nHHXEHf8vN6ibZNgM28DVq+jAKBggqhkjOPQQDAgNJADBGAiEA7RAe36mmkAmhOnotyiozVrmyTqsMxKEMrx/wPAWZ8pICIQDgmviwtYsiCx1Eh35Nf8A0UJo5/JFbokfHx0Qu47YCBQ=="
+    selfCert: str = "MIIBijCCATGgAwIBAgICEBUwCgYIKoZIzj0EAwIwETEPMA0GA1UEAwwGc2VydmVyMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo3cwdTAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTqEaZDgm5yQDiKSk7U9dPgj0yFQzAKBggqhkjOPQQDAgNHADBEAiAdjddx8o9kvUUfklBu+Q7qtLLHaA/H1z644UiZJBnbjQIgBcHvDATdQH+iUT9aNutwpNejHLN7TViYhFZnuyp3Yro="
+    fakeCert: str = "MIIBpDCCASmgAwIBAgICEBYwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDkt1ZGEgVGVzdCBSb290MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE/SKT4upAC4kJdQti7Hvn81Z3pZii71PisWrMM9mVEaUJfbe0b6KHCo181AzuuYwd3/HJ7y9cf+HShtvLaAM8fhpPw401AQSNy5HTop14briJAVkQZY5kF9tOdk4NA7IWo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUiY9dZzg6HlWQXhUh3ooP6Bmq+O4wCgYIKoZIzj0EAwMDaQAwZgIxAJUKZVDyw5ey/wByeGkmdLCb3khSuUyW3yE7FWeTEdAcs9ZI99T98OfBpm8qiXTm9wIxAL/PvmWAE04FTgOiI7Mk36m8yA7zF28aKars7MRE4m9rcRZb+vO6hAdSRlIauiLbbw=="
+    underFakeCert: str = "MIIB1zCCAVygAwIBAgICEBcwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABK9UzQWGRTNIZz5BFyhynxujw0mB/fS6QGGL0JQrewMCs9otfAKyYUwgbe+YGybDkC7UcMtGdktREHGZAMVIvpajgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU6hGmQ4JuckA4ikpO1PXT4I9MhUMwHwYDVR0jBBgwFoAUiY9dZzg6HlWQXhUh3ooP6Bmq+O4wCgYIKoZIzj0EAwMDaQAwZgIxAJMj4XuC06cknETtxiBELwYRvj3a0qn3L9EddiDge9kvdtfT/AvRkRCSSCai0150EgIxAJpAeJJiMrNBmZVVMRAcDyFQ11qIzQSHUJjQ86c697HxcaDRq0G/kkZBRAt+2xMALQ=="
+    p384Cert: str = "MIIB0TCCAXegAwIBAgICECMwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAATTciAtIMUcNQMxRQ3lSjrPWXTaTzlKEz4Jor7zcXV1OkbasHBGtppke8bP8PSXg49SGm3ttmIU+vSHQM3xjJ/J6TomPsLX005OY6ug3IOykb16UNvWaUHGPK2zhDMPVjCjgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQUvIKUcTwtLvo0VFw8xc4QoDXGdCgwHwYDVR0jBBgwFoAUNO6FrISMhA1FDfy/jDmG8geQBsEwCgYIKoZIzj0EAwIDSAAwRQIgFe1HNZN5rQRBGpNFTEGBxFb2OPut3z/wCJ31rLY+YzYCIQD3vGQbx/McDZu+O4LWVw9+Cjx+K86nzSxHwxw7RntTAQ=="
+    edCert: str = "MIIBhDCCASugAwIBAgICECQwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwKjAFBgMrZXADIQDstDVTis5jPB01aATZ+zLYBOp8EXFz0+qGiCV0BhFxBKOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBS7VWJ1DueTeIbLbXKdPXsCmkRGUjAfBgNVHSMEGDAWgBQ07oWshIyEDUUN/L+MOYbyB5AGwTAKBggqhkjOPQQDAgNHADBEAiBB0TbwqusFmndvk6wnC1FEbZBjeuljMe6uAbeOT9nA3AIgIyZOoBy8tb5j0oCA1ogr46AkjAvJjgUjQ+JoYdTzimE="
+    rsaRootCert: str = "MIIC8DCCAdigAwIBAgICEBgwDQYJKoZIhvcNAQELBQAwGDEWMBQGA1UEAwwNS3VkYSBSU0EgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowGDEWMBQGA1UEAwwNS3VkYSBSU0EgUm9vdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJuIcOjfpz1TW1hQh2Kjfal8OR48GFcYhkkJvtdaCWHk8/mjWoQUEg3Q369Ff7IdsI/p5MSf+RgZk9TDGX33Vz4SyXyUkP9uRPWm5GaQ/bKe7ZIv3PGbQhpJkBLaJIKdutoqlb8MTSe0pYX9CMZn5pTJYEpbyEWOE9uadNvwOkE2T9TNOA1+B2MxGe8/pD5Vh1FhZ78w3oNGUGjufYw8d8bHkqaup8Y7BE98c/L4HLrtVnjqzGAcMhrFO0CyG5gqaN3A3sYg8/vc0bAXBZWx2HoNEvo3wUopnQth/WmhJVDDiIHafCOkIDFdFXpYzENaHVYZyMYw7eNldwEKoEg8L7kCAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFJKveaHi7eQnSQ52wdFIZllolubDMA0GCSqGSIb3DQEBCwUAA4IBAQBwtmAgQ+mW4TT/hqrG/g4xoNII7rWcUiyANbPWqyDfjoUIjCQYBmOd/O/HvjHUSJjMhYmoau7CRmt2HuOG5jWqnYHTtvnhZK6wgptYh/vj7C5cO3KMcUIqIuOiM6I5B7zoQb7wn4fjqoF+TrMvjpeHwA3fHdp5cGTO65QREP7x3Z5/E9dsnjEuNCPivPkoSYA2LuYEEjvOD1gAqB1lxzFMFOotTnG37Yywuzdh9NEg1PRrQ1OHNlTKalSfpcvWIsXkjsik8VBp8irypKU8tr3K1te9EmfWlq8aPMXS/37Ebhoof7M+E5YjyHv6lW1sLXh5Uta4g50bCKQDBE73UlZQ"
+    rsaMidCert: str = "MIIDkjCCAnqgAwIBAgICEBkwDQYJKoZIhvcNAQEMBQAwGDEWMBQGA1UEAwwNS3VkYSBSU0EgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLS3VkYSBSU0EgQ0EwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCaXjWJQTseHy84G2aaxu2z5tKMG5rlP9AvxPsTuTe9I1ewRqpSfwAV0vgV3qBzdVcnlDbu2T0hE+vN5vKw68EBwdwsN+fx8ZJMGHEzQzuMDLNlAwH2LOqHxKRMFjkceNViuAfTXIptACkjnULpmFPbFVeCnlUsso7MYBcJ1+D8Rk3Kc8+k0Z94cDq4WsvbrV5A0D0X9hM1zRcKI/Ljrb1OWJ3sVhNm1riADF4Dk8nHz3S20f7paimXc0gqIFF+ovWYkL/2kiCDK7Ac6nmBcMOp8M1FKprv3d3ghHWY5zygkLt6imYDCnGDcyQIjRm1qhf9sobe7MGW+2vJ1Y7KjXJ4uF+T0QNLWRukhBX0J3K+90Yfbos7s5TDTHpRk476G33Cu88fKc9FlgA04wFLnnfuJV3+jrVtroaiC3B1B4wx726ZPxMj3WRG91X2crco0Nv6TG8QJC2Vst5qGeOeO/LrOLVpLywcw4IKBC/gdn5RyZETRp02afV3iFapWxAkXmkCAwEAAaNmMGQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAgQwHQYDVR0OBBYEFAX5l03fXqWntbRBgnJYF4trW4iDMB8GA1UdIwQYMBaAFJKveaHi7eQnSQ52wdFIZllolubDMA0GCSqGSIb3DQEBDAUAA4IBAQBC7jnpjJFL6G4I0sjk9Apbx/VNfnP4xi7lzlkkS6gPC1lyTGeUShQwNz6bqW42dOfLr7MtPpZdb+AWHy3PgRcqCxvm8mb4Lkgq+HvUlCFWaWymNOB9c1aufN9f5pYNrPn9Rt9z5mmPe0VT7ufwq692ESlExM/NQf8YhkYvjv//V1qTV+Pa8juE/Pb+YtPAIbetxZYjj+ROmcCGoqe8/pffPHLWGeSS3NI7ELMEbpJaTVoHGiucPyI1o8XgYebrsDOpqIuPcLYEiU0cPltrl/qBPypbE4ctZZUWg7xwwIUZwgeLo9OwPfQF5u2DdApbOm12KxxKWFIGNAEFnO3vXjqu"
+    rsaGoodCert: str = "MIIDvzCCAiegAwIBAgICEBowDQYJKoZIhvcNAQELBQAwFjEUMBIGA1UEAwwLS3VkYSBSU0EgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANKie37YZsh+fivrm+4SD2lGWsHoAb4sYYRtsADa6Uc+w2BEIjbodh3+R8lvBJIKr6ALzVgQc7/HN52Ntf/C2fhvqoGfUln/7UT73O8koJeRfFPfejeLYpQY1mQSUh5KldmvpYTo9TByslUVgLB5EA+GJxf0tVwul3Dee08xxQksMrxxGV8edvah0ztPc3GvnwrwNSjvDb7KCKI2zOcnYG3v+IJgQWhytEhuFACgK13ARaEMtNyEK9COje1mIyh7BgbxdF/fx2GMcPraEESl28omvZqhGhtRqruq4JxEgE1e9dtTg25teK+GKlJg/QQXBjBI/DwC/+ERgUBhFi7sIzkCAwEAAaOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTznfxXZdcNFPnSR7CZcDjMqMln/zAfBgNVHSMEGDAWgBQF+ZdN316lp7W0QYJyWBeLa1uIgzANBgkqhkiG9w0BAQsFAAOCAYEAIjWT40Jrv87zkpeaTnITH6ZCl2SeslYgmPFpGdoiJTF2TDUOa439hvmGWsR2WKPClPPg41lMG+QyaoOv/wAShcjXSNozn+iseyilYrLzQGRSTCydaU/zY0kF822JJJR1wc5QV7WD4d8yKMY7HHcikOOFxo0wpmBAbuSk94ZlKh32iBQh2w1wdpKOxQA4NopYdPWd13r0yMyr+nV/AJ3mzX+OQV8hzdYSJio6clgeECkeSgdFYBpjz7yLBlg1a+kb8qWwGqSIw50cVji8QzjDKzoH4XPgRXhzdrFzGggVdTxKB+nYdeksXBSGXm30Bqg4Mn6qtBx2HmWsRdSk3BYLk9D+jOh880NDTnth51BDQqCEc2BVMhCPxcqo3bWszeadpDOZAXrf2lBxEsrx5tKfCD1JfyLFbD0+UruNjDTE3gwRVTczFe2WQg8OwLsV9AS/TyKAx2YFkjF7NtPULM1wfDsC/JYEagCmxLW6chCW1mSptBo9IQDNUSZrwIqOyDrZ"
+    rsa384Cert: str = "MIIDvzCCAiegAwIBAgICEBswDQYJKoZIhvcNAQEMBQAwFjEUMBIGA1UEAwwLS3VkYSBSU0EgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANKie37YZsh+fivrm+4SD2lGWsHoAb4sYYRtsADa6Uc+w2BEIjbodh3+R8lvBJIKr6ALzVgQc7/HN52Ntf/C2fhvqoGfUln/7UT73O8koJeRfFPfejeLYpQY1mQSUh5KldmvpYTo9TByslUVgLB5EA+GJxf0tVwul3Dee08xxQksMrxxGV8edvah0ztPc3GvnwrwNSjvDb7KCKI2zOcnYG3v+IJgQWhytEhuFACgK13ARaEMtNyEK9COje1mIyh7BgbxdF/fx2GMcPraEESl28omvZqhGhtRqruq4JxEgE1e9dtTg25teK+GKlJg/QQXBjBI/DwC/+ERgUBhFi7sIzkCAwEAAaOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTznfxXZdcNFPnSR7CZcDjMqMln/zAfBgNVHSMEGDAWgBQF+ZdN316lp7W0QYJyWBeLa1uIgzANBgkqhkiG9w0BAQwFAAOCAYEAPhEn06tiaNKh3PjwrzuDJedSVwUCWKioLBXh2LRAZh92XH3SD4C4bhHo//UGbBCM+jPy6G6BnOi4X/5LZ2t5oQGHNU8iNaLTlOvp2Nnfj0qWXqvivhHIZIUQzprM/WmsfyMPEYGL1vMy7Gi7+Y9wUPplNlTOnstWivLsFIOS3YmwOehe23KQ0Y9XgZMl94izsV2sDvgs6sQv74mpu9Pvi+ArDub9VJWbMGl4XyXvqjbg5O3gKLiVSUlAC0dUz4BBg4Yz6Btnenf7eXzbMrRIbvj0heWF1hkGGyaH61sR4i4ec8gA9rauakOtaDnep0WEluan/DbT1455Sx66+ZxQEZu69oRhzu4v1+U3wUK/LUE/hyzhGJLA0uJo0QkVEZs0mKFr3qHamg1L2BWmPPQkNeHHo4i/cZG8RArs73DF6uoCutiAlEvM20j/SvyCRwx7BjUutgwlDdevQjTzd/WfbwUfi1UmzAbLCuSCXil8ElsjVPl0uyxZE+adRDDEkfXX"
+    rsaPssCert: str = "MIIEJzCCAlugAwIBAgICEBwwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgMBYxFDASBgNVBAMMC0t1ZGEgUlNBIENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDSont+2GbIfn4r65vuEg9pRlrB6AG+LGGEbbAA2ulHPsNgRCI26HYd/kfJbwSSCq+gC81YEHO/xzedjbX/wtn4b6qBn1JZ/+1E+9zvJKCXkXxT33o3i2KUGNZkElIeSpXZr6WE6PUwcrJVFYCweRAPhicX9LVcLpdw3ntPMcUJLDK8cRlfHnb2odM7T3Nxr58K8DUo7w2+ygiiNsznJ2Bt7/iCYEFocrRIbhQAoCtdwEWhDLTchCvQjo3tZiMoewYG8XRf38dhjHD62hBEpdvKJr2aoRobUaq7quCcRIBNXvXbU4NubXivhipSYP0EFwYwSPw8Av/hEYFAYRYu7CM5AgMBAAGjgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU8538V2XXDRT50kewmXA4zKjJZ/8wHwYDVR0jBBgwFoAUBfmXTd9epae1tEGCclgXi2tbiIMwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgA4IBgQCA/bc3x9xWFtu6dOP+sXZFObC8ldToeSZZVh9At4ctXuw2pFWBvkdl/ISaZhwsuxufuKF+/no4pia5qOtXRkabtfOMjSg4H7ZqF/oF6/ZnvaogP2WcFp5fIQD4cX0FViM115mvFGSdUD7K1jtBTCbHMmKEVtGgPdIIxfuSJK50EtHr19z7NuS10Q/WeFrt1yxhRxn1au0j7FoSLWi2QqrfAJOV9u3CHNWMzmpOIVuBXna+XLlp22pSWcEeg1mhR45OrjS0wAJNSeHtcNWIZVlL2ylX3lGwS0fDEcgeByA22dn3TCT4lC9JRLAD45JhXSVmSWCF8FExF1xyX92qsUuP8Oyqs43DPmU9dN/zIBVAqrg8SAjfAUrhfoVNBrYsafqHqH0cd8dydqwojQVSTCeZTgqd0N+MLmmFa22AmcFP5mySrMVTvoKowauhjS86LaHADM8XZW0vfvORKntKWHuGnzGPWOI+x0eMPc669laat8l2fx8nrZ+pTfKYz8WShP8="
+    rsaPss384Cert: str = "MIIEJzCCAlugAwIBAgICEB0wQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgIFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgIFAKIDAgEwMBYxFDASBgNVBAMMC0t1ZGEgUlNBIENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDSont+2GbIfn4r65vuEg9pRlrB6AG+LGGEbbAA2ulHPsNgRCI26HYd/kfJbwSSCq+gC81YEHO/xzedjbX/wtn4b6qBn1JZ/+1E+9zvJKCXkXxT33o3i2KUGNZkElIeSpXZr6WE6PUwcrJVFYCweRAPhicX9LVcLpdw3ntPMcUJLDK8cRlfHnb2odM7T3Nxr58K8DUo7w2+ygiiNsznJ2Bt7/iCYEFocrRIbhQAoCtdwEWhDLTchCvQjo3tZiMoewYG8XRf38dhjHD62hBEpdvKJr2aoRobUaq7quCcRIBNXvXbU4NubXivhipSYP0EFwYwSPw8Av/hEYFAYRYu7CM5AgMBAAGjgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU8538V2XXDRT50kewmXA4zKjJZ/8wHwYDVR0jBBgwFoAUBfmXTd9epae1tEGCclgXi2tbiIMwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgIFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgIFAKIDAgEwA4IBgQCWHRs+x88yOr3aTkji4tt5GTiH7RY0tx6cqSOEeqY43e6BXHEhU+mIzprITmGkA8dXx3WGCWAf3ta2oCnazZlfjPzpoIf57H2JZb0G44u+aNH6DNOFyJ6+qyFmmdw9b9c1/NTB8SwTVk5VG9oQ38xXhlx7Fd0qjDyGAwO0hmwv3GybZSuIRCp2FsZm7f7xCKUyBP8aHARLsf9WWK574Y+9QTv7oihzz3v663i1aIuTNorxaBVy8b8lA/YI4ULVvuo2D7vpKQO+9+v1EsxldA3IaSQlPPkFfTWtfekXxSknQ8BKl6KHnVka90oOSBitQer3Kbdbofr0woSzQ5CaHCNqaGHlYHMMDZZrIBFF1XTKNMiw6/ORLiQWQVdrmvZQrguThLGcXOJzBQsDF/myYA1K1hMEA6mnxRQO21Og3UUfsaTkJOrlBM2fxeVQcvBLzGUYjyXO7+VwdN1c9OYQl+w7YiNBSY86fog+4rPADz2LxZ1g7ksnrZXOkoHyRGCogCM="
+    rsaPssLongCert: str = "MIIEJzCCAlugAwIBAgICEB4wQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgFkMBYxFDASBgNVBAMMC0t1ZGEgUlNBIENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDSont+2GbIfn4r65vuEg9pRlrB6AG+LGGEbbAA2ulHPsNgRCI26HYd/kfJbwSSCq+gC81YEHO/xzedjbX/wtn4b6qBn1JZ/+1E+9zvJKCXkXxT33o3i2KUGNZkElIeSpXZr6WE6PUwcrJVFYCweRAPhicX9LVcLpdw3ntPMcUJLDK8cRlfHnb2odM7T3Nxr58K8DUo7w2+ygiiNsznJ2Bt7/iCYEFocrRIbhQAoCtdwEWhDLTchCvQjo3tZiMoewYG8XRf38dhjHD62hBEpdvKJr2aoRobUaq7quCcRIBNXvXbU4NubXivhipSYP0EFwYwSPw8Av/hEYFAYRYu7CM5AgMBAAGjgZkwgZYwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwIQYDVR0RBBowGIIJa3VkYS50ZXN0ggsqLndpbGQudGVzdDAdBgNVHQ4EFgQU8538V2XXDRT50kewmXA4zKjJZ/8wHwYDVR0jBBgwFoAUBfmXTd9epae1tEGCclgXi2tbiIMwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgFkA4IBgQA2xRRQARJqcCe3t9aOQywdXpxh4U7Ve74RXpRjcbDKZtQsxxrHnnAVCkGBHBCumUPQS52EGtHV+eS/yYzrdwBSgSjtZyvO7ydKGVuNsoglm47Gjk+dMLCLj+7MIHBC61rKLbtBbA9lW8kwUoIoPm69TiKrjooeGmdPLBW6FUAb9KEzy8xC1eQ51SL7ATJj5Lvs088ErAqUb6AyewCoWeCjYM52lV8/q9uw7uG7ZNEAqdMFgxcKimLF4FsqYMp9394NGxd2Dx9RZPeaR4UZ8F60nZOOegGTHw3+09RcCW95+3LoXjjyzQpkp38RHknQ+EGOo2cBElSl7Gvu3evgNvV36uh7dLD6PWzMSwffY0/QQM/oIOM4iK4mkDcUigfenlmwTKZ4qiudo9ckr5dyHwi8SyiDh8yIMaiOxTS7iAhv1f40TfYiYZXPTo8VJnl2pUfWobXRVOF3Jvxlz+vbzbPXJd+SFK4VWVd+x53JC/ZDgpjDKJy+ENe9fQ6vVr4EgOg="
+    rsaSha1Cert: str = "MIIDvzCCAiegAwIBAgICEB8wDQYJKoZIhvcNAQEFBQAwFjEUMBIGA1UEAwwLS3VkYSBSU0EgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANKie37YZsh+fivrm+4SD2lGWsHoAb4sYYRtsADa6Uc+w2BEIjbodh3+R8lvBJIKr6ALzVgQc7/HN52Ntf/C2fhvqoGfUln/7UT73O8koJeRfFPfejeLYpQY1mQSUh5KldmvpYTo9TByslUVgLB5EA+GJxf0tVwul3Dee08xxQksMrxxGV8edvah0ztPc3GvnwrwNSjvDb7KCKI2zOcnYG3v+IJgQWhytEhuFACgK13ARaEMtNyEK9COje1mIyh7BgbxdF/fx2GMcPraEESl28omvZqhGhtRqruq4JxEgE1e9dtTg25teK+GKlJg/QQXBjBI/DwC/+ERgUBhFi7sIzkCAwEAAaOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTznfxXZdcNFPnSR7CZcDjMqMln/zAfBgNVHSMEGDAWgBQF+ZdN316lp7W0QYJyWBeLa1uIgzANBgkqhkiG9w0BAQUFAAOCAYEAgC7UEiUq11+iTsz8D0AaDQsOyFdDcgA2qfu4q6S6hWsQvJpU+daTCjIdlDshWOA02bZqwtzSEQOE7oEUi6Biik3C49YSX0INKgBeNQQwbfnqHng9GFOjGnUPp/u5cKhElvxdbCUDsR1cO0cXgAgatOguu79PD4kmDLgYL3uRYXVb+YJYSnMgLXDd84j8OJLvZH4DKayzTYxvYCIuZkSHJOlNMVPhsHHoeQ+QpRt2zkkcCR0MbO1nA8sG97aWqRwXcKMTuQCOcdHkm60vDIhvjHYW6+eUOx3OutY8KJAQvzFjezJQqmanLjg7nFKW/A4WXdwwOJ+nTjusF/QwAGunmkNEoK/UyGYT81RmqKNpkaXaKfzzWgvDAlRrGYsffaFhK0U1HMrzx+rr7SeTkgvXOLvCUBh2f8/Gky5IlrtYp14weHhTR09C0MPE78jH9WRcGS/zfsXKMKu87j1pll/udIV1OLO4eSo56+jnrS7GkNrBK8xebpJPs8JICks30RHV"
+    rsaSha512Cert: str = "MIIDvzCCAiegAwIBAgICECAwDQYJKoZIhvcNAQENBQAwFjEUMBIGA1UEAwwLS3VkYSBSU0EgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBnNlcnZlcjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANKie37YZsh+fivrm+4SD2lGWsHoAb4sYYRtsADa6Uc+w2BEIjbodh3+R8lvBJIKr6ALzVgQc7/HN52Ntf/C2fhvqoGfUln/7UT73O8koJeRfFPfejeLYpQY1mQSUh5KldmvpYTo9TByslUVgLB5EA+GJxf0tVwul3Dee08xxQksMrxxGV8edvah0ztPc3GvnwrwNSjvDb7KCKI2zOcnYG3v+IJgQWhytEhuFACgK13ARaEMtNyEK9COje1mIyh7BgbxdF/fx2GMcPraEESl28omvZqhGhtRqruq4JxEgE1e9dtTg25teK+GKlJg/QQXBjBI/DwC/+ERgUBhFi7sIzkCAwEAAaOBmTCBljAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAhBgNVHREEGjAYgglrdWRhLnRlc3SCCyoud2lsZC50ZXN0MB0GA1UdDgQWBBTznfxXZdcNFPnSR7CZcDjMqMln/zAfBgNVHSMEGDAWgBQF+ZdN316lp7W0QYJyWBeLa1uIgzANBgkqhkiG9w0BAQ0FAAOCAYEAeD9PZmNBGDPL+udZKNspPIXe9p0MxvFs2LgTEPMNHkKfeJSKd9XRRP+nmWJ4OCA/+XGFjZqyACFC7nFRyd34CuFhiWK4scq25ea3iWrsRz9GzKumjdtwMk1oUr0Ah4sYGwCml5IMHZoxfR1tKtpKhQVM3xbhMUe7CfMAwpBnYJEmbNeGuMq6vajil63kT+QK3JP95HDm4/mWmPA9viyxoWIG30W3AWNMkym4pvGHLURJE9agjvcR4xs1TTOQjULn9V1QRdF97/XLb4EhJc0FEH4htRK5GtR6hmNkgy/vWQnM/AVHXJiIcjphwZOdZQsU2iU+MdrDd/2diUEAf8v2BWP4xPffjje1VdZO1C01SFrtzDWl+8F9U6Epe4YLRFhDr+rGi4tbBSApWs10oPfPz+4sf9gLr7eRgLA06Fpz0V5Ls3TMiSEPFPe8OryadLH0pCyLx+zdg3wcY0QysV0DHdbZVg+kfTFCoBDAOYNv95tibKv3qqI0SFBce1BMv4sS"
+    weakCert: str = "MIICijCCAXKgAwIBAgICECEwDQYJKoZIhvcNAQELBQAwGDEWMBQGA1UEAwwNS3VkYSBSU0EgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowEjEQMA4GA1UEAwwHV2VhayBDQTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAyMmd8J8rHAmDxptvZP1+AvZRfxdgubKI7ZA5ioxIUWarV7GYcrGrSaL8Gx3RAWoRDT9FkXGk+PbXIqkRPoRWxtpN37mwk0pAEYDoxvRrSiZM7uwUcKjibIb+K7YpPb0hWbTzxraeMpOFwfJ3buYsBfRZFLCVOniAqyhwZnQZSu8CAwEAAaNmMGQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAgQwHQYDVR0OBBYEFFqHJN7NEoQGqSeEm/LYny0Wf72MMB8GA1UdIwQYMBaAFJKveaHi7eQnSQ52wdFIZllolubDMA0GCSqGSIb3DQEBCwUAA4IBAQApvnVEl1JPEC0tPiX6L+0XTf46RQmjGgtGA0gaWNGZIOlQ8jhgaPVbGfZinF5fdv+sK8cIMkGuhmAnv7rPNMURtdhWnJD97DwDbsnu/wzZH8CuFZHChxPx2JO/bQhYyFHlptIADlCe0yYbsaUGO8XqZ2dr/0nnbd8ptNcv/F4wXaZUIAOUBQrnKIWKJi0F5WIdWF/UzaTI7AdOmN/Z+ewKUYI7ZJjGOtm+MnFwmozIiE+PRYpE4B680+gvq/RaNsTb8PLLjXG0MA7OWUhfTH1ifSgFAx+/IIpHaG9Bwxrxd7deonqCFNWeZDZnlQnJb5DLEsJuc5vq95ErIU0r1bP9"
+    underWeakCert: str = "MIICujCCAiOgAwIBAgICECIwDQYJKoZIhvcNAQELBQAwEjEQMA4GA1UEAwwHV2VhayBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowETEPMA0GA1UEAwwGc2VydmVyMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0qJ7fthmyH5+K+ub7hIPaUZawegBvixhhG2wANrpRz7DYEQiNuh2Hf5HyW8EkgqvoAvNWBBzv8c3nY21/8LZ+G+qgZ9SWf/tRPvc7ySgl5F8U996N4tilBjWZBJSHkqV2a+lhOj1MHKyVRWAsHkQD4YnF/S1XC6XcN57TzHFCSwyvHEZXx529qHTO09zca+fCvA1KO8NvsoIojbM5ydgbe/4gmBBaHK0SG4UAKArXcBFoQy03IQr0I6N7WYjKHsGBvF0X9/HYYxw+toQRKXbyia9mqEaG1Gqu6rgnESATV7121ODbm14r4YqUmD9BBcGMEj8PAL/4RGBQGEWLuwjOQIDAQABo4GZMIGWMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCEGA1UdEQQaMBiCCWt1ZGEudGVzdIILKi53aWxkLnRlc3QwHQYDVR0OBBYEFPOd/Fdl1w0U+dJHsJlwOMyoyWf/MB8GA1UdIwQYMBaAFFqHJN7NEoQGqSeEm/LYny0Wf72MMA0GCSqGSIb3DQEBCwUAA4GBACTHkrG4rUjSvoSd8+3suHHdV5YNwmGTCyBOrJgJqfBPl57FDgirnNNQ4ouKTzcDSXsBXC6qLN/CICFtG6ValCoNg/uNLkZwpdc4a1XEb3ZYAELnnmBKkQDSc6ahC4wxwzmXTWjS40xIpvY5jnJr9J62Nbx8Xn3sTt1U9IX+KlRJ"
+    clientCaCert: str = "MIIBuTCCAUCgAwIBAgICEAAwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOS3VkYSBUZXN0IFJvb3QwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCUNsaWVudCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABItZzS9UKdtAiT+MhQ22699rULgaVSOqDVDuleCM84KV8QVXP1lDw9TxvRuzPB9VP/kiPt8SxhUgeVmGXmLRmGqjezB5MBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgIEMBMGA1UdJQQMMAoGCCsGAQUFBwMCMB0GA1UdDgQWBBTz+Hx9oni03BkT7qPyljuAjoxo8zAfBgNVHSMEGDAWgBRsozUPdknN1W8GXTd8lHBtQ5wlBjAKBggqhkjOPQQDAwNnADBkAjA8pdW4Y1oY5xpNi2OILdKxJMdA858+EClhcavUk85iWrI5NJe0X2tPsooHWALBpcYCMGdUAYL6cbYs9a80S97BR2a/DVAHsxCWlU6mXT3cz9Q2j2p1maSM/LFXqK9hCRsbGw=="
+    underClientCaCert: str = "MIIBsTCCAVegAwIBAgICEAEwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJQ2xpZW50IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GZMIGWMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCEGA1UdEQQaMBiCCWt1ZGEudGVzdIILKi53aWxkLnRlc3QwHQYDVR0OBBYEFOoRpkOCbnJAOIpKTtT10+CPTIVDMB8GA1UdIwQYMBaAFPP4fH2ieLTcGRPuo/KWO4COjGjzMAoGCCqGSM49BAMCA0gAMEUCIER30Lv2SYg04zkKPYKoTP7X6OaK/BSvaS1LpQh/W28ZAiEArCLkD1PNR7sAzUdV/MHKRKociN1HZ/NJPlWL0yfcA+U="
+    agreeCert: str = "MIIBpjCCAU2gAwIBAgICEAIwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6Wo4GMMIGJMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgMIMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBQGA1UdEQQNMAuCCWt1ZGEudGVzdDAdBgNVHQ4EFgQU6hGmQ4JuckA4ikpO1PXT4I9MhUMwHwYDVR0jBBgwFoAUNO6FrISMhA1FDfy/jDmG8geQBsEwCgYIKoZIzj0EAwIDRwAwRAIgCDUrEMXBco3TFnfwwLJXMJPV4jmeuEIlU/iiNOxTwUECIFl23GjQTDc9kZLMzKTLhp3rflkDs00j0FGVEGnQP6t4"
+    oldCert: str = "MIIBEjCBuQICEJIwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMS3VkYSBUZXN0IENBMCAXDTI2MTIyOTAwNTMxNloYDzIxMjYxMjA1MDA1MzE2WjARMQ8wDQYDVQQDDAZzZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6WMAoGCCqGSM49BAMCA0gAMEUCIQC7eqYtAUxVpFCxG2NZO+4yHH5eJYr0geQEZSkerHFb2gIgFjeKVzLXe+S/eQ0MtbFsiSkv5oDnHMfPo+uU1ZyEIog="
+    // The private keys of three of them, in the same form.
+    goodKey: str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUXuFekkpSeXZwQobAm3B5D9hR+Z7r7GpPR3Nw4u1WyehRANCAASvVM0FhkUzSGc+QRcocp8bo8NJgf30ukBhi9CUK3sDArPaLXwCsmFMIG3vmBsmw5Au1HDLRnZLURBxmQDFSL6W"
+    p384Key: str = "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAPsSZucfWJKrppGKUdKPr8QC5u60HkV7bRJk1p+nuJd3mDRZJFIXGwFt4WTI2QTzOhZANiAATTciAtIMUcNQMxRQ3lSjrPWXTaTzlKEz4Jor7zcXV1OkbasHBGtppke8bP8PSXg49SGm3ttmIU+vSHQM3xjJ/J6TomPsLX005OY6ug3IOykb16UNvWaUHGPK2zhDMPVjA="
+    rsaGoodKey: str = "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDSont+2GbIfn4r65vuEg9pRlrB6AG+LGGEbbAA2ulHPsNgRCI26HYd/kfJbwSSCq+gC81YEHO/xzedjbX/wtn4b6qBn1JZ/+1E+9zvJKCXkXxT33o3i2KUGNZkElIeSpXZr6WE6PUwcrJVFYCweRAPhicX9LVcLpdw3ntPMcUJLDK8cRlfHnb2odM7T3Nxr58K8DUo7w2+ygiiNsznJ2Bt7/iCYEFocrRIbhQAoCtdwEWhDLTchCvQjo3tZiMoewYG8XRf38dhjHD62hBEpdvKJr2aoRobUaq7quCcRIBNXvXbU4NubXivhipSYP0EFwYwSPw8Av/hEYFAYRYu7CM5AgMBAAECggEAA/ta2s3D+afR15+LXH+JEjbTLzsP0gocPijlrMp2olMTK0jLyHPHYdnv/k9D4UU5nIyvO9TfH0xokSj/5wnGXZjc0A5UkUt82d2UsmJOn+GPSGBJ5ZlpX76Cyl8B9ZJ4N+aHD5a+Jdrmjfm2AQAKN++Ttx34PLnLwUWPbrKUlI+xd9WzKZ75axHDbOSU4nGxfwseYu+U8b6ceGyL+cs4/B9rJwnI4QfacC7jfcdIL0ZhauJYv0j72qAXKJ2on652gCMh37rv7wD5OBKX2E98EVTAFBIeUMFYbHlmH+ySAAJ23xmviCGvdQNI2kZ6yCXPdgMcGxelawHnuhtibtM/ZQKBgQDwnad7WbM1s1W3UIf7KMSDZiP64/SS+OnNlGVZ6DlaDh937zsnJc3kPP8LNm7gMsDC2LYigopL0QD+N4xvhrc17Jhd2C3GJof9U/q+YLZ09yzcW1UwyRq6CNmJh42Z5tObzXys+c+dFvlLwm9RpbxOrbhEObAc9G/YIy77lV3kRQKBgQDgGhqIEa9veHexOmrOkM9ufR4r91Nj/kH9/KWcu+fR6/K/DjUU/rMuFtWS7F4+ZYwwBfsBqh5rjkLbWMQTis+SDuMMDf5bILDkU2FO+6Wf7VeSYptvx1d/3OvWZyM5sPTcrxHAkrSjTKHEW/nsQlqXT+Qw5hVpRbn6P8QvQRAEZQKBgE5qMqDCdOL1VOPu/MHfYVupN+SV0ajsMdXrnLQWOEqe+6Zscoyph1XwgvW2gZ/TKnrVgVXx0PwwWvB+TegysRaDyowa3aAMApmOetL8Vbn8q8QMh9DkWS9znuFxKbaUQTYvW4hLyVtal1gXP4wORTYm6zxgyIJHLwPzQ2Z+ISE5AoGADiO3ftRW1FqueqEr8gKTA+6jA7UkLs/xC/xv2pbEhqszcriLwtpbJdJNAWsmextfH/yQnMdGChU8xKgyHuWIOTf1PWJ4pPlID+/u2NPp3FBWUScllYTnUWr3+lwhjddLa80j+pmHCjKglkoTV8PMAXYJ+Mfbm/vJQy/Yyf556z0CgYAuyUi+w5LaI9IRtqPzVDSw/zXLojsBdGlZHHdpxS7sFEnhrkjoFqOY/bRihf9X9eolyynTnAG20+8Ec55AWTzldeJR/lzJcnlNG9TlJciC9YKZyN/J8Q7cOdO8wATm7L0lKcmCGBYjBb1V0U5r7m/63mlUazQUQ+AuBKtZX6vIvg=="
+    // The secret number of goodKey, and for the signatures of the server in this
+    // program the number r and the inverse of k for a fixed k.
+    testKey: str = "517b857a492949e5d9c10a1b026dc1e43f6147e67bafb1a93d1dcdc38bb55b27"
+    signR: str = "471c3e758c4904285bba7e53118ed0f524adeb0757d25bd2f8e7b0d76dfa714c"
+    signInverse: str = "ddbe67fb14714ab5c0d909913a16bb6a2af63adfab8d3a5be98658011a910777"
+    // Signatures of the text "kuda" with rsaGoodKey.
+    rsaPkcs256: str = "c98854f8628eb749677bb443625027e7e78af16ba5ba52bca5424bd95a1b8f06634e681a492b93c67bf90f43dd78afe32a89cabc107ad4591312ee79638239c1f2b71a8f2b90c9c7005189056e6462702cacd380ff617f14ddf4ef45e475b22ce8b2004433149593a5b7d398ae4935b175e840b09525abe82be942acf75171ae90737afe5ef968e035a60ea4a5cb8c76e8a2e4c4d410934c55842ead14cd9d57f02a8d4a31343e2cf1a49d0d57ed490d4dac6b2d87c21ee458c67de48d5b4731cadba540628bc8bd9a36c3bdff450bfc03bd53438936b948a3475a6a43043bbdf6c3eaca59498765b61e166dea61394bf7af3f17f2f0f2ef7baa0d7f25a5af04"
+    rsaPkcs384: str = "d24c5befd826e33e95632f4e4871c83081011f39962afc8cc4753a0fa9c22622c250b87300dc93e9f8f9ef9765b45cccf0c8e56e675536c695dad5ae1a3b1222f00c2c46f12e3b5664a1399baecdc214fb8fe34cbdaa920b7126a7e155fc787851ddd6d0f874d804ecb7e718b719e02f2807f5351423d6bfb7f30cf0d942528871eebf0efc2207fc17ad6e5e62774b91c626b2700b8a32f6d1e83923ae1c6c1e6daf6100bef45c8bb821e3dc46f2f5105c1abe28a23cf6299fbbb4e11d6a00175e1068a0f299e0175d2fc93187727fb4c1baa0eda4773fabfbb1d0f91486d68dc30b4b6c85d318179365e7b810959da233de618c87f2dad518f885fb236a01fe"
+    rsaPkcs512: str = "910fc0a625f3957a8c5ccac12f72db4752ba9a2a1535af75410654498128ca21083adea5760bda2da36156e9c8cb9966502b9fb933abcb455fd0f5fbb81838dfdce08deb52c13fcc764ad43fdf598fa84808d5c88253750379e0f8300b93c203f259f2c686075600d9db81bdebf2fe407b5b03145517e61d40410322956d05f5193d0a2c888c9baaf11db30571ffb0a1ff69c2e778e378ef9cb86f2394160b7b4cfa0297278ccab45b0ee76824fff79ad52b6b478669373311307a0457095a1bc8e81c2c0017c362897d1e8728c45d9aa84c4d86dcbc49bf532098c6a8bcf781fd23fcbe69df9949f0acffc19c99f1d8d335e74ee905d92fb91952804bcc96ce"
+    rsaPss256: str = "aa0bc9059b93c5fd6159f616c7d33c391744117ddf0da403038fca989663e924cd2dcca34dc532f874663bb23897687e5a6032caf95660f0ba3f6a9b90a8410cb893b9e3384a0355834e453db608a4491c567f654f8065b173bb112522d44fadd0e607a7a9f8fd29c103bc3e8dd80298589f4045a9dc5ccd46229173a09aa55423bb1b709002a3716ae4e2b9c042a6c3f425587e2e9a2c3e39287607d054b3d55fb54c33dcdf4da0ee7627deac98a85f0995ac0363efe9bf467821bdda9db0b2d0d6cc707ac862a0ab54f0deb61855ceefb84e5523436dfce36a416023cbf95a14745516817a29ec838104f34a21b0bd35c353d9247740c8d5eb76e251e6a834"
+    rsaPss384: str = "7bd17804efc5ae2b85644ad1b35141911edb4f0c0980f47494f3b0d470b726631541d2490ee0481627180d9c0e3e02d390c501dc0e995e1b7170ca7e4ecf2ec973fc06121d405e49b6f8573fcdeda1c68ea906637b7328e67523e0e32ab47e125aa3702a6c334b5e5139fcd166cf8f3d0466d522b4b59851d3c2c5fe0f0edc517fd8f0743c02e86e0a3e4b8b64a8e3ab3e8b0f0fd80f2ff0a7889a5a317c74dafe4fb3cdeb8205f7074400314d1de14072f5ee12ee2c235308fc544c735dbddb5c53256377737b88508d649cab8abd7259e6dafc7d5d96c7cb8a3258d97f32433d91c2e1084d264ab022465b3cb3f274255a648d0ee152ce2813910d28c037c2"
+    rsaPssSalt20: str = "a38e4bcca3db1f2c0df4d24e4406954aa49f23cc02a8c977c987dea7af27963261f8af6e233c08a933ab4db07011075ecac4197996bb960020b4c5e5b9b7135dcc3298b4488e2a8f4532f0e504f4208129ffb6a35383f543be425525769a26c92f928ef5519c69c0113f396f831044221c310b9939ae49f3d7484ec451ec1cb3b68539af926c24cb523296cac62095a9e4dec93ce0894d89121b9462aac4460bbe5c36e0f22e893bf5dc408c6928757a4bb17a433851f6b0587519aec0b669f4a07b23668572b9efae6501ac735e306a08b7c76e59d7ac64faaf00a5ab4585d2e1ed8a4aab119971b321e57f859f48e2661c91ede6c626e4ddaf6d509e515d2a"
+    rsaShortPadding: str = "06330a817ca4e6657d248d5cbf69e72dd410139b1cceb87da25acfdac0b875fd3837d63f98e16e142baac68e71c7bae85ffce49db663986dc65cd08aee7c339d6b602e56e173c21610366f87bdac1e095307edca285b8060cd9469cb90d923d1b6fa786b1c0a0700c32cd9aa24b3fd2e511368809c63fabbb5a2da5fa7d6365bddcc1d3a25ec3e2e8281a160f186ea41b1384f984d1706075f6905eaf0ef4af97f9539f07e8434ddccc5ad1ddeba2e375c0a4f2788d435162d571361f0782d457e44ec0b503317798a061caaba9ccad5b057e57c347bfa49dfb901fed0177fd78410096d8fe66ccb341b778d46ba44d2a3d834b63a64dc84da10b3edf281220d"
+    rsaNoNull: str = "b3037fd61d931a3a29d20137777fac39fc362b34af3a869ab414220e9cc874a2cdcf49d4e229a5dc8f6d72eea74f477aa602ce7efd1033f4bdc48cf64e8a77e6c5f2df5ef621835cc8ac57c02c1816660c9f62e545eb3a48b0a3a2d7a5e48eb0e4dd4b8deb3cca9c78d95c91540791b3528f3c9ada18aae80ae6d5cd100ea5cdeb9f8c7d82e849233503988dbcd73c81725c319ca6fb62fb65d92becf354a399118c72135e839bbdba2ec1ce510e833a4de16a59e10b1660b0bd3ba2f350d55092f5e245fec0373938aced73ec1e46bdc59f2a8d6c7265e4accab0d360b0b48d86beb7ada8ac559de0af192bdbb899c6fa6cc25035fabc65859022bd57a47650"
+    rsaBlockType2: str = "0f804f5e87cb9d5101bd5719f2cbbe973ef2d9e98d6799f69ebb1282e9d856b567644960831ee66d707b5118f268cfc6bf6f1ec019adf9aa2c946d4c197fb88c14c4e9a3bd925ea204485daec073dec598449de8efd9c280ecba4148cbcb550844cf2d76c04203dbdfbbf096cfe8dd8d4a61ea360399b46cdd7638df75aa0683c5752e6993755b2494714d6ab97bcfc2a308f8a6bb8bc74acb02499670fe59bada1096f3c70b271d91a1b2a5468cc04a82386e01240a5b8c2ef390429144ce64fd3c39b87ce7af8bd20ffa971ebc09ad9695512cb58306d83cbde108d93138de19b47a1de098c36b2fecfb48ca38f8405e24e440749b53e963a556181cd8ef2b"
+    // The same key and text, with one flaw in the padding each.
+    flawPad: str = "59e58d4d16f1e5be20e3fe21fedf9a62a038edfce92f417448e279c60cbbf0a0d7130e4a88cf99936d7675061353e0ea26cdc146e0869ed719e9f455d5b63b4b8edf2a81deed30b9eccce7ac921813e3b70e02f2d6e000043b5ba73f2f38b84bab8b670fe880599fcf5d57ad929ed3272e9893e0718157f10f774f6c412a10a29715401590347844719397cb6e9b24b3aeb53dc0dda55f2ebb59499facf99d9bea73a238cfb7617933e674538e60bb33fc979c6c1ad46acbf525b9758a96d8645ceb820b02b6183d081df8df3fd3e845a41b74d7e877b0d142b133dbc90fd071a798b95f570b2c1970d10c98e898b4f3090bab51f9eb031b4b728b43c73c07a9"
+    flawInfo: str = "07c4f41bbd844c8134ac5d681cb80499c8ebc8d3d0e57eceb9a95ef9c011de70dc1720eabc2ead284b263577223ca2abbee92e7367864695be322e0f5370eae08781c076b2de370dee1e07cb78bae88f4b2ee134c7e37e9a78fdea48abec2a2b236ea398014f1ea4a3ea739c30cca8122a59f0dd08f03f22c1a226974480a249eb860104b0ed050414e03ef8131b0606011f749a8af27125b55016fcfd03165c596ca90ff5b83c267791843a6fe5a9803157a7d98a249ae356051ea9ad13fc5c22e32b8cd63d26379f6bbb1044a8163cbdee36d23e7a153ccf182998ecaa8577fe80efbdc46bc4f4ee0bc1d9510359186ace7196e9f0e3255ac05b7a2c16de43"
+    flawTrailer: str = "887aa93a09b1cdb0459b8807ea6f2a87044bccf09e63d643e79e7efc330f103f5c7dda829c1ae3e14f31921d2f1c75478ea485ab25a93a4935c1356216fad5149a9d178712d7b8c6811918718d0d0fef202c573e23aca4b183ad69e34683e554339dfd5c54841ae83b42d7aaf874f99923e294df9e5dd72368de1ee3b3a117b85cf9b003eabcde83c56e335ac9485029b275aee3d87a29bbe9a2b0fc08de0e5723d09f09695d9fffb68be72af424a7e4121411a90bf6ce44538b48c3781ac117c0ffd6081bdf1ad0e2d2822682f033fe749b0245d7657850882bdf3cc61aec9b0c33a05f307ddaa0e86e5ffa996fe5f90e4af46b220121d47d048b327dcb3b23"
+    flawZero: str = "a2ddfc9149690cfb22505fa13673d5b80d6b52cc5ca6e423beee1107a41c65058bdb0ed741c88e048d96cff1100c5265f4ecb096e22c20715987767ef28321399eee8834f613482a8074fa2c0eb463ae3eaab9469953849d0bfaf1c0fc95de819fc2a350f71e8b33a7862844af558e7a38ea475fe9aad08c0f043a6358abdc433ffc60b18220d5980aef9d2ac016486bd0e7e99ed3a21507b270f03ea219344aba5b4d079f7af7d7f5009985f9025f360e7e6394ba88109dbc91f8692e696674c481403d739bbf0cbf00b1463648a04bac44fcdafcc79969ba7d0acfad8cf8d24fe5db80d49dc49ebae26af10f25b347f1c70cdbea7888c964e6f966c8e9af1e"
+    flawSeparator: str = "6d41cdc2692c9c0fc60f1a6e37ae5c8bf96af32790699133661d28400872d4d044e3fe55ad5f70ec431bc34f954d60d3caa68b42475199bec01a9afdc089c83bbabf4905fa22184722a0e7eb6cb404545a2bc6334f502f60026c4aaecd05560366f72dd0f7d3c39170e9a903633012474984066c2fa9a834a60b94dad03396a848bad20e6cbc6b361b738f3d6f1628831303bc1d1cff6f2df26844ecc2a31bb2a97a259cfec235fcd1794ea5870af7211108bbc77a27f8e4fa77584c027947548feaf5448af665c4c8aeab9f75ef5e2ef734d8dc6abeea1c608ba3c78712736ebcb0622faf1733b7a1524a21c9cb06fbfe6b8f5e09f4a5c7cf4613f688449b12"
+    flawTop: str = "55ad85d23a18c6cba394d6397a584ffb7b8ea84c6eba91121a2e8a79e1cff41f0effc712e8980a62f50b7cf1a569d72efbb3eb2b6647c9f50de7ecdb339bf92b9da66732f7c256df35bd40a9a9ac4b5171ea7de3aabc9d376ddf716a645ca453f3e364844846ae45bb9a955e4a3b8e8dc6613203e95973432294500ac91c460e4d4f17e1f8cc25f2c100e09cf2f4d6e377ec4c8c3275023b8a6590d2692a9e0e5760ac831d6fb07ecba3891957df4776ac44bb259e701fe657f2c7e76b00d104f755800d4ebeb6a9ca77a8e0ea784bb3f402e4249542af8e168905e014a473b57d755c1a41c23f86462f8ed59c667b6773358cd689329eb48dfb6ea8fe4dec27"
+    // Signatures at the edge of the group order. Nobody knows the private keys.
+    p256EdgeKey: str = "0453d70546f43a2734fbcf75e44e097094091d358dbf7abf42ebbeb6e8650b46fbad77c41fb8abe13a16b311886a38088f894f224a2d1b1713aa351e25804d1283"
+    p256EdgeHash: str = "92492491b6db6db76db6db6db6db6db6b516461a1656a3b9afd7e193fdef830b"
+    p256EdgeR: str = "0000000000000000000000000000000000000000000000000000000000000003"
+    p256EdgeS: str = "db6db6da9249249324924924924924920fa169272181f59687c3d25dfce7448f"
+    p256EdgeWrongR: str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632554"
+    p256SmallKey: str = "048fd46279d5294b27637054176ee6affa3f2e34713b50defdd254c31d2952b9695fa95e193e15986cc1e49c15fceaba2cbcf41acffd837766ae1506d8c75009b0"
+    p256SmallHash: str = "0000000000000000000000000000000000000000000000000000000000000037"
+    p256SmallR: str = "ea68d7b6fedf0b71878938d51d71f8729e0acb8c2c6df8b3d79e8a4b90949ee0"
+    p256SmallWrongS: str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632556"
+    p384EdgeKey: str = "04b5b29c2beb64cfd5a7c622cb3d1bc3685986deec0ac9446423b592235cf5d455b063e3bcfb3e53bbb92c58629989a5a7a6a333c6e7f1fc0cdc5588c54abfb423da220a1bfd02941fecdb3ac434df2ab30ad437228790bd0fdf2295186dc9b126"
+    p384EdgeHash: str = "2492492492492492492492492492492492492492492492491c7be680477598d6c3716fabc13dcec86afd2833d41c2a7f"
+    p384EdgeR: str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+    p384EdgeS: str = "b6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6d8e6b8081654bfc31d1372e5ac63509ea16f1c903248cd477"
+    p384EdgeWrongR: str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52975"
+    p384SmallKey: str = "04e71693695695173aee228e0195c2f6d1254a419c4185ffe699bfaf22557aee5d1a9b24d2f08726365e08444e143cd9c0d5b566121bfb81f28a56e6d4519a8aae1a35038fcec06dee989da169a690389732cebc785a0ebf3547abcb58fdd2ee92"
+    p384SmallHash: str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000037"
+    p384SmallR: str = "8f0a39a4049bcb3ef1bf29b8b025b78f2216f7291e6fd3bac6cb1ee285fb6e21c388528bfee2b9535c55e4461079118b"
+    p384SmallWrongS: str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52978"
+    // RFC 8448, section 3.
+    traceClientKey: str = "49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005"
+    traceClientShare: str = "99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c"
+    traceServerShare: str = "c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f"
+    traceShared: str = "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"
+    traceHandshake: str = "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
+    traceClientTraffic: str = "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+    traceServerTraffic: str = "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+    traceMaster: str = "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
+    traceClientData: str = "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+    traceServerData: str = "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
+    traceClientHello: str = "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+    traceServerHello: str = "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
+    traceExtensions: str = "080000240022000a00140012001d00170018001901000101010201030104001c0002400100000000"
+    traceCertificate: str = "0b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de10000"
+    traceProof: str = "0f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3"
+    traceServerFinished: str = "140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718"
+    traceClientFinished: str = "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"
+    traceFlightStart: str = "17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb3609872"
+    traceClientRecord: str = "1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4"
+    traceServerRecord: str = "17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d"
+)

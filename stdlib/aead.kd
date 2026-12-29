@@ -1,0 +1,343 @@
+// std.aead — ChaCha20, Poly1305 and AEAD_CHACHA20_POLY1305 (RFC 8439).
+//
+// Keys and plain text are secret. No branch and no array index below depends
+// on them. The length of a message is public.
+pkg std.aead
+
+import std.crypto
+
+const (
+    KEY_BYTES: usize = 32
+    NONCE_BYTES: usize = 12
+    TAG_BYTES: usize = 16
+)
+
+@constant_time
+func rotl(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n))
+}
+
+// The four bytes of b, the lowest first.
+@constant_time
+func word(b: []u8) -> u32 {
+    assert(b.len == 4)
+    return (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)
+}
+
+// ── ChaCha20 ─────────────────────────────────────────────────────────────────
+// The words of a state: four constants, the key, the counter and the nonce.
+@constant_time
+func setup(s: &mut [16]u32, key: []u8, counter: u32, nonce: []u8) {
+    assert(key.len == KEY_BYTES && nonce.len == NONCE_BYTES)
+    s[0] = 0x61707865
+    s[1] = 0x3320646e
+    s[2] = 0x79622d32
+    s[3] = 0x6b206574
+    for i in 0..8 {
+        s[4 + i] = word(key[4 * i..4 * i + 4])
+    }
+    s[12] = counter
+    for i in 0..3 {
+        s[13 + i] = word(nonce[4 * i..4 * i + 4])
+    }
+}
+
+// x = the 20 rounds of s, plus s.
+@constant_time
+func rounds(x: &mut [16]u32, s: &[16]u32) {
+    for i in 0..16 {
+        x[i] = s[i]
+    }
+    // Each half round works on four columns, and then on four diagonals.
+    for _round in 0..10 {
+        for half in 0..2 {
+            for i in 0..4 {
+                let j = 4 + ((i + half) & 3)
+                let k = 8 + ((i + 2 * half) & 3)
+                let l = 12 + ((i + 3 * half) & 3)
+                var a = x[i]
+                var b = x[j]
+                var c = x[k]
+                var d = x[l]
+                a += b
+                d = rotl(d ^ a, 16)
+                c += d
+                b = rotl(b ^ c, 12)
+                a += b
+                d = rotl(d ^ a, 8)
+                c += d
+                b = rotl(b ^ c, 7)
+                x[i] = a
+                x[j] = b
+                x[k] = c
+                x[l] = d
+            }
+        }
+    }
+    for i in 0..16 {
+        x[i] += s[i]
+    }
+}
+
+// ChaCha20Block writes the 64 bytes of one block of the key stream. The key has
+// 32 bytes and the nonce 12.
+@constant_time
+func ChaCha20Block(key: []u8, counter: u32, nonce: []u8, out: []mut u8) {
+    assert(out.len == 64)
+    var s: [16]u32
+    var x: [16]u32
+    setup(&mut s, key, counter, nonce)
+    rounds(&mut x, &s)
+    for i in 0..16 {
+        let w = x[i]
+        out[4 * i] = (w & 0xff) as u8
+        out[4 * i + 1] = ((w >> 8) & 0xff) as u8
+        out[4 * i + 2] = ((w >> 16) & 0xff) as u8
+        out[4 * i + 3] = (w >> 24) as u8
+    }
+}
+
+// ChaCha20Xor encrypts or decrypts data in place. The counter is the number of
+// the first block. A message has less than 2^32 blocks.
+@constant_time
+func ChaCha20Xor(key: []u8, counter: u32, nonce: []u8, data: []mut u8) {
+    var s: [16]u32
+    var x: [16]u32
+    setup(&mut s, key, counter, nonce)
+    let whole = data.len / 64
+    for b in 0..whole {
+        rounds(&mut x, &s)
+        s[12] += 1
+        let part = data[64 * b..64 * b + 64]
+        for i in 0..16 {
+            let w = x[i]
+            part[4 * i] ^= (w & 0xff) as u8
+            part[4 * i + 1] ^= ((w >> 8) & 0xff) as u8
+            part[4 * i + 2] ^= ((w >> 16) & 0xff) as u8
+            part[4 * i + 3] ^= (w >> 24) as u8
+        }
+    }
+    let rest = data.len - 64 * whole
+    if rest != 0 {
+        rounds(&mut x, &s)
+        for i in 0..rest {
+            data[64 * whole + i] ^= ((x[i / 4] >> (((i % 4) * 8) as u32)) & 0xff) as u8
+        }
+    }
+}
+
+// ── Poly1305 ─────────────────────────────────────────────────────────────────
+// The accumulator and the key have five words of 26 bits.
+struct Poly1305 {
+    r: [5]u64,
+    h: [5]u64,
+    s: [4]u32,
+}
+
+@constant_time
+func Poly1305Begin(p: &mut Poly1305, key: []u8) {
+    assert(key.len == KEY_BYTES)
+    let a = word(key[0..4]) as u64
+    let b = word(key[4..8]) as u64
+    let c = word(key[8..12]) as u64
+    let d = word(key[12..16]) as u64
+    p.r[0] = a & 0x3ffffff
+    p.r[1] = ((a >> 26) | (b << 6)) & 0x3ffff03
+    p.r[2] = ((b >> 20) | (c << 12)) & 0x3ffc0ff
+    p.r[3] = ((c >> 14) | (d << 18)) & 0x3f03fff
+    p.r[4] = (d >> 8) & 0x00fffff
+    for i in 0..5 {
+        p.h[i] = 0
+    }
+    for i in 0..4 {
+        p.s[i] = word(key[16 + 4 * i..20 + 4 * i])
+    }
+}
+
+// Add 16-byte blocks. `top` is 1 << 24, the bit after a full block, or 0 for a
+// last block that holds its own bit.
+@constant_time
+func blocks(p: &mut Poly1305, data: []u8, top: u64) {
+    let r0 = p.r[0]
+    let r1 = p.r[1]
+    let r2 = p.r[2]
+    let r3 = p.r[3]
+    let r4 = p.r[4]
+    let s1 = r1 * 5
+    let s2 = r2 * 5
+    let s3 = r3 * 5
+    let s4 = r4 * 5
+    var h0 = p.h[0]
+    var h1 = p.h[1]
+    var h2 = p.h[2]
+    var h3 = p.h[3]
+    var h4 = p.h[4]
+    for i in 0..data.len / 16 {
+        let part = data[16 * i..16 * i + 16]
+        let a = word(part[0..4]) as u64
+        let b = word(part[4..8]) as u64
+        let c = word(part[8..12]) as u64
+        let d = word(part[12..16]) as u64
+        h0 += a & 0x3ffffff
+        h1 += ((a >> 26) | (b << 6)) & 0x3ffffff
+        h2 += ((b >> 20) | (c << 12)) & 0x3ffffff
+        h3 += ((c >> 14) | (d << 18)) & 0x3ffffff
+        h4 += (d >> 8) | top
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        d1 += d0 >> 26
+        d2 += d1 >> 26
+        d3 += d2 >> 26
+        d4 += d3 >> 26
+        h0 = (d0 & 0x3ffffff) + (d4 >> 26) * 5
+        h1 = (d1 & 0x3ffffff) + (h0 >> 26)
+        h0 &= 0x3ffffff
+        h2 = d2 & 0x3ffffff
+        h3 = d3 & 0x3ffffff
+        h4 = d4 & 0x3ffffff
+    }
+    p.h[0] = h0
+    p.h[1] = h1
+    p.h[2] = h2
+    p.h[3] = h3
+    p.h[4] = h4
+}
+
+// Add data and zeros up to the next multiple of 16 bytes.
+@constant_time
+func padded(p: &mut Poly1305, data: []u8) {
+    let whole = data.len / 16 * 16
+    blocks(p, data[0..whole], 1 << 24)
+    if whole != data.len {
+        var last: [16]u8
+        for i in 0..data.len - whole {
+            last[i] = data[whole + i]
+        }
+        blocks(p, last[..], 1 << 24)
+    }
+}
+
+@constant_time
+func Poly1305End(p: &Poly1305, tag: []mut u8) {
+    assert(tag.len == TAG_BYTES)
+    var h: [5]u64
+    for i in 0..5 {
+        h[i] = p.h[i]
+    }
+    // Two passes bring every word below 2^26.
+    for _pass in 0..2 {
+        for i in 0..4 {
+            h[i + 1] += h[i] >> 26
+            h[i] &= 0x3ffffff
+        }
+        h[0] += (h[4] >> 26) * 5
+        h[4] &= 0x3ffffff
+    }
+    h[1] += h[0] >> 26
+    h[0] &= 0x3ffffff
+    // g = h - (2^130 - 5). Keep h if that is below zero.
+    var g: [5]u64
+    var c: u64 = 5
+    for i in 0..5 {
+        c += h[i]
+        g[i] = c & 0x3ffffff
+        c >>= 26
+    }
+    // c is 1 if h is at least 2^130 - 5.
+    let mask = 0 - c
+    for i in 0..5 {
+        h[i] = (h[i] & ~mask) | (g[i] & mask)
+    }
+    var w: [4]u64
+    w[0] = (h[0] | (h[1] << 26)) & 0xffffffff
+    w[1] = ((h[1] >> 6) | (h[2] << 20)) & 0xffffffff
+    w[2] = ((h[2] >> 12) | (h[3] << 14)) & 0xffffffff
+    w[3] = ((h[3] >> 18) | (h[4] << 8)) & 0xffffffff
+    var sum: u64 = 0
+    for i in 0..4 {
+        sum += w[i] + (p.s[i] as u64)
+        for j in 0..4 {
+            tag[4 * i + j] = ((sum >> ((8 * j) as u64)) & 0xff) as u8
+        }
+        sum >>= 32
+    }
+}
+
+// Poly1305Tag writes the 16-byte tag of a message for a one-time key of 32
+// bytes.
+@constant_time
+func Poly1305Tag(key: []u8, data: []u8, tag: []mut u8) {
+    var p: Poly1305
+    Poly1305Begin(&mut p, key)
+    let whole = data.len / 16 * 16
+    blocks(&mut p, data[0..whole], 1 << 24)
+    if whole != data.len {
+        var last: [16]u8
+        for i in 0..data.len - whole {
+            last[i] = data[whole + i]
+        }
+        last[data.len - whole] = 1
+        blocks(&mut p, last[..], 0)
+    }
+    Poly1305End(&p, tag)
+}
+
+// ── AEAD_CHACHA20_POLY1305 ───────────────────────────────────────────────────
+@constant_time
+func authenticate(key: []u8, nonce: []u8, aad: []u8, sealed: []u8, tag: []mut u8) {
+    var block: [64]u8
+    ChaCha20Block(key, 0, nonce, block[..])
+    var p: Poly1305
+    Poly1305Begin(&mut p, block[0..32])
+    padded(&mut p, aad)
+    padded(&mut p, sealed)
+    var sizes: [16]u8
+    for i in 0..8 {
+        sizes[i] = (((aad.len as u64) >> ((8 * i) as u64)) & 0xff) as u8
+        sizes[8 + i] = (((sealed.len as u64) >> ((8 * i) as u64)) & 0xff) as u8
+    }
+    blocks(&mut p, sizes[..], 1 << 24)
+    Poly1305End(&p, tag)
+    for i in 0..64 {
+        block[i] = 0
+    }
+    for i in 0..5 {
+        p.r[i] = 0
+    }
+    for i in 0..4 {
+        p.s[i] = 0
+    }
+}
+
+// Seal encrypts all of `buf` but its last 16 bytes in place and writes the tag
+// into these 16 bytes. False means that a length is wrong. Never use a nonce
+// twice with one key.
+func Seal(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) -> bool {
+    if key.len != KEY_BYTES || nonce.len != NONCE_BYTES || buf.len < TAG_BYTES || buf.len > 0x3fffffff00 {
+        return false
+    }
+    let n = buf.len - TAG_BYTES
+    ChaCha20Xor(key, 1, nonce, buf[0..n])
+    authenticate(key, nonce, aad, buf[0..n], buf[n..buf.len])
+    return true
+}
+
+// Open checks the tag in the last 16 bytes of `buf` and then decrypts the rest
+// in place. False means that a length or the tag is wrong. Then `buf` keeps the
+// encrypted bytes.
+func Open(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) -> bool {
+    if key.len != KEY_BYTES || nonce.len != NONCE_BYTES || buf.len < TAG_BYTES || buf.len > 0x3fffffff00 {
+        return false
+    }
+    let n = buf.len - TAG_BYTES
+    var tag: [16]u8
+    authenticate(key, nonce, aad, buf[0..n], tag[..])
+    if !crypto.ConstTimeEq(tag[..], buf[n..buf.len]) {
+        return false
+    }
+    ChaCha20Xor(key, 1, nonce, buf[0..n])
+    return true
+}

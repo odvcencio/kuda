@@ -1,0 +1,930 @@
+// std.https — fetches one file over HTTPS, with std.tls and std.x509 for the
+// connection and HTTP/1.1 (RFC 9112) on top.
+//
+// Every connection, also the one after a redirect, checks the certificate of
+// its server against the trust store of the system. Nothing turns that off.
+//
+//     var client: https.Client
+//     https.Get(&mut client, "https://example.com/a.tar.gz".bytes())?
+//     while true {
+//         let n = https.Read(&mut client, buf[..])?
+//         if n == 0 { break }
+//     }
+//     https.Close(&mut client)
+//
+// Read returns 0 only after the whole body. A body that breaks off is an error.
+pkg std.https
+
+import (
+    std.tls
+    std.x509
+)
+
+enum HttpErr {
+    // Not an address of the form https://host[:port]/path.
+    Url,
+    // The host has no IPv4 address, or no name server answered.
+    Name,
+    // The answer of the server is not HTTP/1.1, or its head has a wrong form.
+    Head,
+    // The head has more than 16384 bytes.
+    HeadTooLarge,
+    // Another status than 200, for example 404.
+    Status(u16),
+    // A second redirect, or one that is not to an https address.
+    Redirect,
+    // A length, a coding or a chunk of the body that the client does not know.
+    Body,
+}
+
+enum Part {
+    Closed,
+    Length,
+    Chunks,
+    UntilEnd,
+    Done,
+}
+
+// One fetch. It takes about 80 KB, so keep it in a package variable.
+struct Client {
+    conn: tls.Conn,
+    fd: i32,
+    // fd is an open socket.
+    live: bool,
+    // The address of the page, and the parts of it.
+    url: [4096]u8,
+    urlSize: usize,
+    host: usize,
+    hostEnd: usize,
+    path: usize,
+    port: u32,
+    // The head of the answer, then bytes of the body that Read has not returned.
+    buf: [16384]u8,
+    at: usize,
+    end: usize,
+    part: Part,
+    // Bytes that are left of the body or of the chunk.
+    rest: u64,
+    // Nanoseconds for the name lookups and connections, and for the handshakes.
+    dialNs: u64,
+    handshakeNs: u64,
+}
+
+const (
+    MAX_REDIRECTS: usize = 1
+    // Milliseconds for a connection with its handshake, and for each record.
+    PATIENCE: u32 = 30000
+)
+
+// ── Addresses ────────────────────────────────────────────────────────────────
+func lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+// Does `text` start with `word`? Letters match in both cases, and `word` is in
+// lower case.
+func startsWith(text: []u8, word: []u8) -> bool {
+    if text.len < word.len {
+        return false
+    }
+    for i in 0..word.len {
+        if lower(text[i]) != word[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Keep an address and find its parts. It has no user name, and nothing that
+// could end the request line early.
+func setUrl(c: &mut Client, url: []u8) -> bool {
+    if url.len > c.url.len || !startsWith(url, b"https://") {
+        return false
+    }
+    c.urlSize = 0
+    for b in url {
+        // A fragment stays with the client.
+        if b == 35 {
+            break
+        }
+        if b <= 32 || b >= 127 || b == 92 {
+            return false
+        }
+        c.url[c.urlSize] = b
+        c.urlSize += 1
+    }
+    var i: usize = 8
+    c.host = i
+    while i < c.urlSize && c.url[i] != 47 && c.url[i] != 58 && c.url[i] != 63 {
+        i += 1
+    }
+    c.hostEnd = i
+    if !x509.ValidHost(c.url[c.host..c.hostEnd]) {
+        return false
+    }
+    c.port = 443
+    if i < c.urlSize && c.url[i] == 58 {
+        i += 1
+        let first = i
+        c.port = 0
+        while i < c.urlSize && c.url[i] >= 48 && c.url[i] <= 57 && i - first < 5 {
+            c.port = c.port * 10 + (c.url[i] - 48) as u32
+            i += 1
+        }
+        if c.port == 0 || c.port > 65535 {
+            return false
+        }
+    }
+    c.path = i
+    return i == c.urlSize || c.url[i] == 47
+}
+
+// ── Name lookup ──────────────────────────────────────────────────────────────
+// IPv4 addresses, four bytes each.
+struct Addresses {
+    b: [32]u8,
+    n: usize,
+}
+
+func readFile(path: str, out: []mut u8) -> []u8 uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return out[0..0]
+    }
+    let got = fs.pread(f.val, 0, out)
+    fs.close(f.val)
+    if got.err != 0 {
+        return out[0..0]
+    }
+    return out[0..got.val]
+}
+
+// The next line without its comment, and *at behind it.
+func line(text: []u8, at: &mut usize) -> []u8 {
+    let start = *at
+    var i = start
+    while i < text.len && text[i] != 10 {
+        i += 1
+    }
+    * at = i + 1
+    var end = start
+    while end < i && text[end] != 35 {
+        end += 1
+    }
+    return text[start..end]
+}
+
+// The next word of a line, and empty at its end.
+func word(text: []u8, at: &mut usize) -> []u8 {
+    var i = *at
+    while i < text.len && (text[i] == 32 || text[i] == 9 || text[i] == 13) {
+        i += 1
+    }
+    let start = i
+    while i < text.len && text[i] != 32 && text[i] != 9 && text[i] != 13 {
+        i += 1
+    }
+    * at = i
+    return text[start..i]
+}
+
+func same(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if lower(a[i]) != lower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func add(list: &mut Addresses, ip: []u8) {
+    if ip.len == 4 && list.n + 4 <= list.b.len {
+        for i in 0..4 {
+            list.b[list.n + i] = ip[i]
+        }
+        list.n += 4
+    }
+}
+
+// Read a dotted address. False if it is not one.
+func dotted(text: []u8, out: &mut [4]u8) -> bool {
+    var part: usize = 0
+    var n: u32 = 0
+    var size: usize = 0
+    for i in 0..text.len + 1 {
+        if i < text.len && text[i] >= 48 && text[i] <= 57 {
+            n = n * 10 + (text[i] - 48) as u32
+            size += 1
+            if size > 3 {
+                return false
+            }
+            continue
+        }
+        if size == 0 || n > 255 || part == 4 || (i < text.len && text[i] != 46) {
+            return false
+        }
+        out[part] = n as u8
+        part += 1
+        n = 0
+        size = 0
+    }
+    return part == 4
+}
+
+func fromHostsFile(host: []u8, list: &mut Addresses) uses /fs:ro {
+    var buf: [65536]u8
+    let text = readFile("/etc/hosts", buf[..])
+    var at: usize = 0
+    while at < text.len {
+        let row = line(text, &mut at)
+        var i: usize = 0
+        var ip: [4]u8
+        if !dotted(word(row, &mut i), &mut ip) {
+            continue
+        }
+        while true {
+            let name = word(row, &mut i)
+            if name.len == 0 {
+                break
+            }
+            if same(name, host) {
+                add(list, ip[..])
+                break
+            }
+        }
+    }
+}
+
+// A question for the IPv4 addresses of a host (RFC 1035).
+func question(host: []u8, id: []u8, out: &mut [300]u8) -> usize {
+    out[0] = id[0]
+    out[1] = id[1]
+    // Recursion, and one question.
+    out[2] = 1
+    out[5] = 1
+    var size: usize = 12
+    var n: usize = 13
+    for b in host {
+        if b == 46 {
+            out[size] = (n - size - 1) as u8
+            size = n
+        } else {
+            out[n] = b
+        }
+        n += 1
+    }
+    out[size] = (n - size - 1) as u8
+    // The empty label, type A and class IN.
+    out[n] = 0
+    out[n + 1] = 0
+    out[n + 2] = 1
+    out[n + 3] = 0
+    out[n + 4] = 1
+    return n + 5
+}
+
+func pair(b: []u8, at: usize) -> usize {
+    if at + 2 > b.len {
+        return 0
+    }
+    return (b[at] as usize) * 256 + b[at + 1] as usize
+}
+
+// Step over a name. The end of the message is the mark of a mistake.
+func skipName(b: []u8, start: usize) -> usize {
+    var at = start
+    while at < b.len {
+        let n = b[at] as usize
+        if n >= 192 {
+            return at + 2
+        }
+        at += n + 1
+        if n == 0 {
+            return at
+        }
+    }
+    return b.len
+}
+
+// Take the addresses of an answer to a question. A wrong address cannot harm:
+// its server has no certificate for the host.
+func answers(b: []u8, asked: []u8, list: &mut Addresses) -> bool {
+    if b.len < asked.len || b[0] != asked[0] || b[1] != asked[1] {
+        return false
+    }
+    // An answer, not cut short, without an error, to one question.
+    if (b[2] & 0x82) != 0x80 || (b[3] & 15) != 0 || pair(b, 4) != 1 || !same(b[12..asked.len], asked[12..asked.len]) {
+        return false
+    }
+    var at = asked.len
+    for _i in 0..pair(b, 6) {
+        at = skipName(b, at)
+        if at + 10 > b.len {
+            break
+        }
+        let kind = pair(b, at)
+        let class = pair(b, at + 2)
+        let size = pair(b, at + 8)
+        at += 10
+        if size > b.len - at {
+            break
+        }
+        if kind == 1 && class == 1 {
+            add(list, b[at..at + size])
+        }
+        at += size
+    }
+    return true
+}
+
+// Ask one name server. False if there is no usable answer.
+func ask(server: []u8, asked: []u8, list: &mut Addresses) -> bool uses /net:rw {
+    var text: [64]u8
+    var n: usize = 0
+    var six = false
+    for b in server {
+        if b == 58 {
+            six = true
+        }
+    }
+    if server.len > 45 {
+        return false
+    }
+    if six {
+        text[0] = 91
+        n = 1
+    }
+    for b in server {
+        text[n] = b
+        n += 1
+    }
+    if six {
+        text[n] = 93
+        n += 1
+    }
+    for b in b":53" {
+        text[n] = b
+        n += 1
+    }
+    var from = "0.0.0.0:0"
+    if six {
+        from = "[::]:0"
+    }
+    let fd = net.udp_bind(from)
+    if fd.err != 0 {
+        return false
+    }
+    defer net.close(fd.val)
+    let sent = net.udp_send_to(fd.val, text[0..n].as_str(), asked)
+    if sent.err != 0 {
+        return false
+    }
+    // Drop what is not the answer to this question.
+    for _try in 0..8 {
+        var b: [1500]u8
+        var peer: [64]u8
+        let got = net.udp_recv_from(fd.val, b[..], peer[..], 3000)
+        if got.err != 0 {
+            return false
+        }
+        if !six && peer[0..n] != text[0..n] {
+            continue
+        }
+        if got.val >= asked.len && b[0] == asked[0] && b[1] == asked[1] {
+            return answers(b[0..got.val], asked, list)
+        }
+    }
+    return false
+}
+
+// Find the IPv4 addresses of a host in /etc/hosts, and then with the name
+// servers of /etc/resolv.conf.
+func lookup(host: []u8, list: &mut Addresses) -> void ! (HttpErr | tls.TlsErr) uses /net:rw, /fs:ro {
+    fromHostsFile(host, list)
+    if list.n != 0 {
+        return
+    }
+    var id: [2]u8
+    tls.Random(id[..])?
+    var asked: [300]u8
+    let size = question(host, id[..], &mut asked)
+    var buf: [8192]u8
+    let text = readFile("/etc/resolv.conf", buf[..])
+    for _round in 0..2 {
+        var at: usize = 0
+        while at < text.len {
+            let row = line(text, &mut at)
+            var i: usize = 0
+            if word(row, &mut i) != b"nameserver" {
+                continue
+            }
+            if ask(word(row, &mut i), asked[0..size], list) {
+                if list.n == 0 {
+                    fail HttpErr.Name
+                }
+                return
+            }
+        }
+    }
+    fail HttpErr.Name
+}
+
+func decimal(n: usize, out: []mut u8, at: usize) -> usize {
+    var digits: usize = 1
+    var top: usize = 10
+    while top <= n {
+        top *= 10
+        digits += 1
+    }
+    var rest = n
+    for i in 0..digits {
+        out[at + digits - 1 - i] = 48 + (rest % 10) as u8
+        rest /= 10
+    }
+    return at + digits
+}
+
+// ── The request ──────────────────────────────────────────────────────────────
+// Open a connection to `address`, or to the host of the page if it is empty.
+func dial(c: &mut Client, address: str) -> void ! (HttpErr | tls.TlsErr | Errno) uses /net:rw, /fs:ro {
+    if address != "" {
+        c.fd = net.dial_timeout(address, 10000)?
+        c.live = true
+        return
+    }
+    var list: Addresses
+    lookup(c.url[c.host..c.hostEnd], &mut list)?
+    var code: i32 = 0
+    for i in 0..list.n / 4 {
+        var text: [32]u8
+        var n: usize = 0
+        for k in 0..4 {
+            n = decimal(list.b[4 * i + k] as usize, text[..], n)
+            text[n] = 46
+            n += 1
+        }
+        text[n - 1] = 58
+        n = decimal(c.port as usize, text[..], n)
+        let fd = net.dial_timeout(text[0..n].as_str(), 10000)
+        if fd.err == 0 {
+            c.fd = fd.val
+            c.live = true
+            return
+        }
+        code = fd.err
+    }
+    fail code
+}
+
+struct Request {
+    b: [4600]u8,
+    n: usize,
+}
+
+func put(r: &mut Request, data: []u8) {
+    for x in data {
+        r.b[r.n] = x
+        r.n += 1
+    }
+}
+
+func request(c: &mut Client) -> void ! (tls.TlsErr | Errno) uses /net:rw, /clock:ro {
+    var r: Request
+    put(&mut r, b"GET ")
+    if c.path == c.urlSize {
+        put(&mut r, b"/")
+    }
+    put(&mut r, c.url[c.path..c.urlSize])
+    put(&mut r, b" HTTP/1.1\r\nHost: ")
+    // The port belongs to the Host field unless it is the usual one.
+    if c.port == 443 {
+        put(&mut r, c.url[c.host..c.hostEnd])
+    } else {
+        put(&mut r, c.url[c.host..c.path])
+    }
+    put(&mut r, b"\r\nUser-Agent: kuda\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    tls.Write(&mut c.conn, c.fd, r.b[0..r.n])?
+}
+
+// ── The head of the answer ───────────────────────────────────────────────────
+struct Head {
+    status: u16,
+    length: u64,
+    hasLength: bool,
+    chunked: bool,
+    // The bounds of the Location field in the buffer.
+    place: usize,
+    placeEnd: usize,
+}
+
+// Read until the empty line after the head. Return where the body starts.
+func readHead(c: &mut Client) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | Errno) uses /net:rw, /clock:ro {
+    c.at = 0
+    c.end = 0
+    var seen: usize = 0
+    while true {
+        while seen + 4 <= c.end {
+            if c.buf[seen..seen + 4] == b"\r\n\r\n" {
+                return seen + 4
+            }
+            seen += 1
+        }
+        if c.end == c.buf.len {
+            fail HttpErr.HeadTooLarge
+        }
+        let n = tls.Read(&mut c.conn, c.fd, c.buf[c.end..c.buf.len])?
+        if n == 0 {
+            fail HttpErr.Head
+        }
+        c.end += n
+    }
+    fail HttpErr.Head
+}
+
+// A field name has letters, digits and a few signs, and no blank.
+func fieldName(b: []u8) -> bool {
+    for x in b {
+        if x <= 32 || x >= 127 || x == 58 || x == 34 || x == 40 || x == 41 || x == 44 || x == 47 {
+            return false
+        }
+    }
+    return b.len != 0
+}
+
+// Read the status line and the fields in buf[0..size].
+func parseHead(c: &Client, size: usize) -> Head ! HttpErr {
+    var h: Head
+    let b = c.buf[0..size - 2]
+    // HTTP/1.1 200 OK
+    if b.len < 14 || b[0..9] != b"HTTP/1.1 " || (b[12] != 32 && b[12] != 13) {
+        fail HttpErr.Head
+    }
+    for i in 9..12 {
+        if b[i] < 48 || b[i] > 57 {
+            fail HttpErr.Head
+        }
+        h.status = h.status * 10 + (b[i] - 48) as u16
+    }
+    var at: usize = 0
+    var first = true
+    while at < b.len {
+        var end = at
+        while end < b.len && b[end] != 13 && b[end] != 10 {
+            end += 1
+        }
+        // Each line ends with both bytes, and with no other line end inside.
+        if end + 2 > b.len || b[end] != 13 || b[end + 1] != 10 {
+            fail HttpErr.Head
+        }
+        let row = b[at..end]
+        let start = at
+        at = end + 2
+        if first {
+            first = false
+            continue
+        }
+        var colon: usize = 0
+        while colon < row.len && row[colon] != 58 {
+            colon += 1
+        }
+        if colon == row.len || !fieldName(row[0..colon]) {
+            fail HttpErr.Head
+        }
+        var from = colon + 1
+        var to = row.len
+        while from < to && (row[from] == 32 || row[from] == 9) {
+            from += 1
+        }
+        while to > from && (row[to - 1] == 32 || row[to - 1] == 9) {
+            to -= 1
+        }
+        let name = row[0..colon]
+        let value = row[from..to]
+        if same(name, b"content-length") {
+            // Two lengths can hide a second answer, so they are an error.
+            if h.hasLength || value.len == 0 || value.len > 18 {
+                fail HttpErr.Body
+            }
+            h.hasLength = true
+            for x in value {
+                if x < 48 || x > 57 {
+                    fail HttpErr.Body
+                }
+                h.length = h.length * 10 + (x - 48) as u64
+            }
+        } else if same(name, b"transfer-encoding") {
+            if h.chunked || !same(value, b"chunked") {
+                fail HttpErr.Body
+            }
+            h.chunked = true
+        } else if same(name, b"content-encoding") {
+            if !same(value, b"identity") {
+                fail HttpErr.Body
+            }
+        } else if same(name, b"location") {
+            if h.placeEnd != 0 {
+                fail HttpErr.Head
+            }
+            h.place = start + from
+            h.placeEnd = start + to
+        }
+    }
+    if h.chunked && h.hasLength {
+        fail HttpErr.Body
+    }
+    return h
+}
+
+// Go to the address in a Location field: https://... or a path on this host.
+func follow(c: &mut Client, h: &Head) -> bool {
+    var next: [4096]u8
+    var n: usize = 0
+    let place = c.buf[h.place..h.placeEnd]
+    if place.len == 0 {
+        return false
+    }
+    if place[0] == 47 && !startsWith(place, b"//") {
+        for i in 0..c.path {
+            next[n] = c.url[i]
+            n += 1
+        }
+    }
+    if place.len > next.len - n {
+        return false
+    }
+    for b in place {
+        next[n] = b
+        n += 1
+    }
+    return setUrl(c, next[0..n])
+}
+
+// ── Calls ────────────────────────────────────────────────────────────────────
+func hangUp(c: &mut Client) uses /net:rw, /clock:ro {
+    if c.live {
+        tls.Close(&mut c.conn, c.fd)
+        net.close(c.fd)
+        c.live = false
+    }
+}
+
+func open(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    if !setUrl(c, url) {
+        fail HttpErr.Url
+    }
+    c.dialNs = 0
+    c.handshakeNs = 0
+    for hop in 0..MAX_REDIRECTS + 1 {
+        let start = clock.mono_ns()
+        dial(c, address)?
+        let connected = clock.mono_ns()
+        tls.Connect(&mut c.conn, c.fd, c.url[c.host..c.hostEnd], roots, PATIENCE)?
+        c.dialNs += connected - start
+        c.handshakeNs += clock.mono_ns() - connected
+        request(c)?
+        let body = readHead(c)?
+        let h = parseHead(c, body)?
+        c.at = body
+        if h.status == 200 {
+            c.part = Part.UntilEnd
+            if h.chunked {
+                c.part = Part.Chunks
+                c.rest = 0
+            } else if h.hasLength {
+                c.part = Part.Length
+                c.rest = h.length
+            }
+            return h.length as usize
+        }
+        let moved = h.status == 301 || h.status == 302 || h.status == 303 || h.status == 307 || h.status == 308
+        if !moved {
+            fail HttpErr.Status(h.status)
+        }
+        if hop == MAX_REDIRECTS || !follow(c, &h) {
+            fail HttpErr.Redirect
+        }
+        hangUp(c)
+    }
+    fail HttpErr.Redirect
+}
+
+// GetFrom is Get with a trust store and a server of the caller. `roots` holds
+// certificates in PEM, and the chain of the server must end at one of them.
+// `address` is an address such as "127.0.0.1:8443" for every connection, or
+// empty to look up the host. The certificate must be for the host in the URL in
+// every case.
+func GetFrom(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    hangUp(c)
+    c.part = Part.Closed
+    let r = open(c, url, roots, address)
+    if r.err != 0 {
+        hangUp(c)
+        c.part = Part.Closed
+    }
+    return r
+}
+
+// Get asks for a file. It follows one redirect to another https address. The
+// result is the length of the body if the server says it, and 0 if not. Then
+// call Read until it returns 0, and Close.
+func Get(c: &mut Client, url: []u8) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    let roots = x509.SystemRoots()?
+    defer fs.munmap(roots)
+    return GetFrom(c, url, roots, "")?
+}
+
+// The next byte of the body, for the lines between the chunks.
+func byte(c: &mut Client) -> u8 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
+    if c.at == c.end {
+        c.at = 0
+        c.end = tls.Read(&mut c.conn, c.fd, c.buf[..])?
+        if c.end == 0 {
+            fail HttpErr.Body
+        }
+    }
+    c.at += 1
+    return c.buf[c.at - 1]
+}
+
+func newline(c: &mut Client) -> void ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
+    if byte(c)? != 13 || byte(c)? != 10 {
+        fail HttpErr.Body
+    }
+}
+
+// The size of the next chunk: hexadecimal digits and a line end, without the
+// extensions that nobody uses.
+func chunk(c: &mut Client) -> void ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
+    var digits: usize = 0
+    var n: u64 = 0
+    while true {
+        let b = lower(byte(c)?)
+        if b == 13 && digits != 0 {
+            if byte(c)? != 10 {
+                fail HttpErr.Body
+            }
+            break
+        }
+        var v: u8 = 0
+        if b >= 48 && b <= 57 {
+            v = b - 48
+        } else if b >= 97 && b <= 102 {
+            v = b - 87
+        } else {
+            fail HttpErr.Body
+        }
+        n = n * 16 + v as u64
+        digits += 1
+        if digits > 15 {
+            fail HttpErr.Body
+        }
+    }
+    c.rest = n
+    if n == 0 {
+        // The end has no trailing fields.
+        newline(c)?
+        c.part = Part.Done
+    }
+}
+
+// Move data into `out`, at most `most` bytes: first what stands in the buffer.
+func take(c: &mut Client, out: []mut u8, most: u64) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
+    var n = out.len
+    if n as u64 > most {
+        n = most as usize
+    }
+    if c.at == c.end {
+        return tls.Read(&mut c.conn, c.fd, out[0..n])?
+    }
+    if n > c.end - c.at {
+        n = c.end - c.at
+    }
+    for i in 0..n {
+        out[i] = c.buf[c.at + i]
+    }
+    c.at += n
+    return n
+}
+
+func body(c: &mut Client, out: []mut u8) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
+    if c.part == Part.Closed {
+        fail tls.TlsErr.Unexpected
+    }
+    if c.part == Part.UntilEnd {
+        // tls.Read gives 0 only for the closing message of TLS.
+        let n = take(c, out, 0xffffffffffffffffu64)?
+        if n == 0 {
+            c.part = Part.Done
+        }
+        return n
+    }
+    if c.part == Part.Chunks && c.rest == 0 {
+        chunk(c)?
+    }
+    if c.part == Part.Length && c.rest == 0 {
+        c.part = Part.Done
+    }
+    if c.part == Part.Done {
+        return 0
+    }
+    let n = take(c, out, c.rest)?
+    if n == 0 {
+        fail HttpErr.Body
+    }
+    c.rest -= n as u64
+    if c.rest == 0 && c.part == Part.Chunks {
+        newline(c)?
+    }
+    return n
+}
+
+// Read puts the next part of the body into `out` and returns its size. 0 means
+// that the body is complete. After an error, throw away what you have.
+func Read(c: &mut Client, out: []mut u8) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
+    if out.len == 0 {
+        return 0
+    }
+    let r = body(c, out)
+    if r.err != 0 {
+        hangUp(c)
+        c.part = Part.Closed
+    }
+    return r
+}
+
+func Close(c: &mut Client) uses /net:rw, /clock:ro {
+    hangUp(c)
+    c.part = Part.Closed
+}
+
+// Host is the host that the last request went to, after a redirect.
+func Host(c: &Client) -> []u8 {
+    return c.url[c.host..c.hostEnd]
+}
+
+// Reason says in words why Get or Read failed.
+func Reason(r: usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno)) -> str {
+    return match r {
+        Result.Ok(n) => "no error",
+        .Errno(code) => "the system reported an error on the connection",
+        HttpErr.Url => "the address must have the form https://host/path",
+        HttpErr.Name => "the host has no IPv4 address, or no name server answered",
+        HttpErr.Head => "the head of the answer is not valid HTTP/1.1",
+        HttpErr.HeadTooLarge => "the head of the answer is larger than 16384 bytes",
+        HttpErr.Status(code) => "the server answered with another status than 200",
+        HttpErr.Redirect => "the server redirects more than once, or not to an https address",
+        HttpErr.Body => "the body has a length, a coding or a chunk that is not valid here",
+        x509.StoreErr.Unsupported => "this system has no trust store that can be read yet",
+        x509.StoreErr.Missing => "the trust store /etc/ssl/certs/ca-certificates.crt cannot be read",
+        x509.CertErr.Syntax => "certificate refused: its form is wrong",
+        x509.CertErr.Version => "certificate refused: it does not have version 3",
+        x509.CertErr.Algorithm => "certificate refused: its key or signature has an algorithm that is not supported",
+        x509.CertErr.Key => "certificate refused: a key in the chain is too weak or not valid",
+        x509.CertErr.CriticalExtension => "certificate refused: it has an unknown critical extension",
+        x509.CertErr.NameConstraints => "certificate refused: an issuer limits its names, and that is not supported",
+        x509.CertErr.Expired => "certificate refused: it has expired",
+        x509.CertErr.NotYetValid => "certificate refused: it is not valid yet",
+        x509.CertErr.HostName => "certificate refused: it is for another host name",
+        x509.CertErr.Purpose => "certificate refused: it is not for a TLS server",
+        x509.CertErr.NotAuthority => "certificate refused: an issuer is not a certificate authority",
+        x509.CertErr.PathLength => "certificate refused: an issuer allows fewer certificates below it",
+        x509.CertErr.BadSignature => "certificate refused: a signature in the chain is wrong",
+        x509.CertErr.SelfSigned => "certificate refused: the server signed it itself",
+        x509.CertErr.UnknownRoot => "certificate refused: the chain does not end at a trusted root",
+        x509.CertErr.TooLong => "certificate refused: the chain is too long",
+        tls.TlsErr.Random => "the system gave no random bytes",
+        tls.TlsErr.Host => "the host is not a DNS name",
+        tls.TlsErr.Truncated => "the connection broke off",
+        tls.TlsErr.Record => "TLS: a record has a wrong form",
+        tls.TlsErr.BadRecord => "TLS: a record does not decrypt",
+        tls.TlsErr.Message => "TLS: a handshake message has a wrong form",
+        tls.TlsErr.Unexpected => "TLS: an unexpected or unknown message",
+        tls.TlsErr.Version => "TLS: the server does not speak TLS 1.3",
+        tls.TlsErr.CipherSuite => "TLS: the server chose a cipher suite that the client did not offer",
+        tls.TlsErr.Retry => "TLS: the server asked for another key exchange than X25519",
+        tls.TlsErr.KeyShare => "TLS: the key of the server is not valid",
+        tls.TlsErr.Extension => "TLS: the server sent an extension that the client did not ask for",
+        tls.TlsErr.Scheme => "TLS: the server signed with an algorithm that does not fit its key",
+        tls.TlsErr.BadSignature => "TLS: the server does not have the key of its certificate",
+        tls.TlsErr.BadFinished => "TLS: the handshake was changed on its way",
+        tls.TlsErr.NoCertificate => "TLS: the server sent no certificate",
+        tls.TlsErr.ClientCertificate => "TLS: the server asks for a certificate of the client",
+        tls.TlsErr.TooLarge => "TLS: a message is too large",
+        tls.TlsErr.Alert(code) => alert(code),
+    }
+}
+
+func alert(code: u8) -> str {
+    return match code {
+        40 => "TLS: the server refused the handshake; perhaps it does not speak TLS 1.3 with X25519 and ChaCha20-Poly1305",
+        70 => "TLS: the server does not speak TLS 1.3",
+        112 => "TLS: the server does not know the host name",
+        _ => "TLS: the server ended the connection with an alert",
+    }
+}

@@ -1,0 +1,918 @@
+// std.x509 — reads X.509 certificates and verifies a chain for a TLS server
+// (RFC 5280, RFC 6125).
+//
+// Verify refuses a chain unless every check passes. What it does not know, it
+// refuses: an algorithm, a critical extension, a name constraint. It does not
+// ask whether a certificate was revoked.
+pkg std.x509
+
+import (
+    std.crypto
+    std.ec
+    std.rsa
+    std.sha512
+)
+
+// Why a certificate or a chain is refused.
+enum CertErr {
+    // The bytes are not a certificate.
+    Syntax,
+    // Only version 3 has the extensions that the checks need.
+    Version,
+    // An algorithm or a key type that this package does not verify.
+    Algorithm,
+    // An RSA key below 2048 or above 4096 bits, or a point off its curve.
+    Key,
+    // An extension that is marked critical and that this package does not know.
+    CriticalExtension,
+    // An issuer limits the names below it. This package cannot check that.
+    NameConstraints,
+    Expired,
+    NotYetValid,
+    HostName,
+    // The usage in the certificate does not allow a TLS server.
+    Purpose,
+    // An issuer that is not a certificate authority.
+    NotAuthority,
+    // More certificates below an issuer than it allows.
+    PathLength,
+    BadSignature,
+    // The server signed its own certificate, and it is not in the store.
+    SelfSigned,
+    // The chain does not end at a root of the store.
+    UnknownRoot,
+    // Too many certificates, or too many signatures to check.
+    TooLong,
+}
+
+enum StoreErr {
+    // This system has no trust store that the package can read.
+    Unsupported,
+    Missing,
+}
+
+enum KeyKind {
+    Other,
+    Rsa,
+    P256,
+    P384,
+}
+
+struct PublicKey {
+    kind: KeyKind,
+    // RSA.
+    modulus: []u8,
+    exponent: []u8,
+    // The curves: 4, x and y.
+    point: []u8,
+}
+
+enum Algorithm {
+    Other,
+    Pkcs1Sha256,
+    Pkcs1Sha384,
+    PssSha256,
+    PssSha384,
+    EcdsaSha256,
+    EcdsaSha384,
+}
+
+// The fields that the checks need. The slices point into the bytes of the
+// certificate.
+struct Certificate {
+    signed: []u8,
+    algorithm: Algorithm,
+    signature: []u8,
+    version: u8,
+    issuer: []u8,
+    subject: []u8,
+    // Seconds since 1970, both inside the validity.
+    notBefore: i64,
+    notAfter: i64,
+    key: PublicKey,
+    names: []u8,
+    // -1 stands for no limit.
+    pathLimit: i64,
+    authority: bool,
+    hasUsage: bool,
+    signsData: bool,
+    signsCertificates: bool,
+    hasPurpose: bool,
+    servesTls: bool,
+    constrained: bool,
+    unknownCritical: bool,
+}
+
+const (
+    STORE_PATH: str = "/etc/ssl/certs/ca-certificates.crt"
+    MAX_CHAIN: usize = 10
+    MAX_CHECKS: usize = 32
+    MAX_CERTIFICATE: usize = 8192
+)
+
+// ── DER ──────────────────────────────────────────────────────────────────────
+struct Der {
+    data: []u8,
+    at: usize,
+}
+
+// The tag of the next element, and 0 at the end.
+func next(d: &Der) -> u8 {
+    if d.at < d.data.len {
+        return d.data[d.at]
+    }
+    return 0
+}
+
+// Step over the next element and return its content. DER has one form for each
+// length, so a longer form is an error.
+func content(d: &mut Der, tag: u8) -> []u8 ! CertErr {
+    let b = d.data
+    if b.len < 2 || d.at > b.len - 2 || b[d.at] != tag {
+        fail CertErr.Syntax
+    }
+    var n = b[d.at + 1] as usize
+    var start = d.at + 2
+    if n >= 128 {
+        let count = n - 128
+        if count == 0 || count > 3 || b.len - start < count {
+            fail CertErr.Syntax
+        }
+        n = 0
+        for i in 0..count {
+            n = n * 256 + (b[start + i] as usize)
+        }
+        start += count
+        if n < 128 || (n >> ((8 * (count - 1)) as usize)) == 0 {
+            fail CertErr.Syntax
+        }
+    }
+    if b.len - start < n {
+        fail CertErr.Syntax
+    }
+    d.at = start + n
+    return b[start..start + n]
+}
+
+// The same with the tag and the length in front.
+func element(d: &mut Der, tag: u8) -> []u8 ! CertErr {
+    let start = d.at
+    let _body = content(d, tag)?
+    return d.data[start..d.at]
+}
+
+func inside(data: []u8) -> Der {
+    return Der.{ data: data, at: 0 }
+}
+
+func ended(d: &Der) -> void ! CertErr {
+    if d.at != d.data.len {
+        fail CertErr.Syntax
+    }
+}
+
+// An INTEGER above or equal to zero, without the zero byte of its sign.
+func positive(d: &mut Der) -> []u8 ! CertErr {
+    let b = content(d, 0x02)?
+    if b.len == 0 || b[0] >= 128 || (b.len > 1 && b[0] == 0 && b[1] < 128) {
+        fail CertErr.Syntax
+    }
+    if b[0] == 0 && b.len > 1 {
+        return b[1..b.len]
+    }
+    return b
+}
+
+func boolean(d: &mut Der) -> bool ! CertErr {
+    let b = content(d, 0x01)?
+    if b.len != 1 || (b[0] != 0 && b[0] != 0xff) {
+        fail CertErr.Syntax
+    }
+    return b[0] != 0
+}
+
+func digit(b: []u8, at: usize) -> i64 ! CertErr {
+    var n: i64 = 0
+    for i in at..at + 2 {
+        if b[i] < 48 || b[i] > 57 {
+            fail CertErr.Syntax
+        }
+        n = n * 10 + (b[i] - 48) as i64
+    }
+    return n
+}
+
+// UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ, the only two forms
+// that RFC 5280 allows, as seconds since 1970.
+func moment(d: &mut Der) -> i64 ! CertErr {
+    var year: i64 = 0
+    var b: []u8 = b""
+    if next(d) == 0x17 {
+        b = content(d, 0x17)?
+        if b.len != 13 {
+            fail CertErr.Syntax
+        }
+        year = 1900 + digit(b, 0)?
+        if year < 1950 {
+            year += 100
+        }
+        b = b[2..13]
+    } else {
+        b = content(d, 0x18)?
+        if b.len != 15 {
+            fail CertErr.Syntax
+        }
+        year = digit(b, 0)? * 100 + digit(b, 2)?
+        b = b[4..15]
+    }
+    let month = digit(b, 0)?
+    let day = digit(b, 2)?
+    let hour = digit(b, 4)?
+    let minute = digit(b, 6)?
+    let second = digit(b, 8)?
+    if b[10] != 90 || month < 1 || month > 12 || day < 1 || day > monthDays(year, month) || hour > 23 || minute > 59 || second > 59 {
+        fail CertErr.Syntax
+    }
+    return daysBefore(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+func leap(year: i64) -> bool {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+func monthDays(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if leap(year) {
+            return 29
+        }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    return 31
+}
+
+// Days from 1970-01-01 to a date.
+func daysBefore(year: i64, month: i64, day: i64) -> i64 {
+    // Years and months counted from March 1 of year 0.
+    var y = year
+    var m = month - 3
+    if month < 3 {
+        y -= 1
+        m += 12
+    }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1
+    return days - 719468
+}
+
+// ── Certificates ─────────────────────────────────────────────────────────────
+const (
+    OID_RSA: []u8 = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+    OID_RSA_SHA256: []u8 = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b"
+    OID_RSA_SHA384: []u8 = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c"
+    // RSASSA-PSS with its parameters: one hash, MGF1 with the same hash, and a
+    // salt of 32 or 48 bytes.
+    PSS_SHA256: []u8 = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\xa2\x03\x02\x01\x20"
+    PSS_SHA384: []u8 = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\xa2\x03\x02\x01\x30"
+    OID_ECDSA_SHA256: []u8 = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+    OID_ECDSA_SHA384: []u8 = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03"
+    KEY_P256: []u8 = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+    KEY_P384: []u8 = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22"
+    OID_SERVER: []u8 = b"\x2b\x06\x01\x05\x05\x07\x03\x01"
+    OID_ANY_PURPOSE: []u8 = b"\x55\x1d\x25\x00"
+)
+
+// The algorithm with no parameters or with NULL. RFC 4055 allows both for RSA.
+func plain(id: []u8, oid: []u8) -> bool {
+    if id.len == oid.len {
+        return id == oid
+    }
+    return id.len == oid.len + 2 && id[0..oid.len] == oid && id[oid.len] == 5 && id[oid.len + 1] == 0
+}
+
+func algorithmOf(id: []u8) -> Algorithm {
+    if plain(id, OID_RSA_SHA256) {
+        return Algorithm.Pkcs1Sha256
+    }
+    if plain(id, OID_RSA_SHA384) {
+        return Algorithm.Pkcs1Sha384
+    }
+    if id == PSS_SHA256 {
+        return Algorithm.PssSha256
+    }
+    if id == PSS_SHA384 {
+        return Algorithm.PssSha384
+    }
+    if id == OID_ECDSA_SHA256 {
+        return Algorithm.EcdsaSha256
+    }
+    if id == OID_ECDSA_SHA384 {
+        return Algorithm.EcdsaSha384
+    }
+    return Algorithm.Other
+}
+
+// A BIT STRING of whole bytes.
+func bits(d: &mut Der) -> []u8 ! CertErr {
+    let b = content(d, 0x03)?
+    if b.len == 0 || b[0] != 0 {
+        fail CertErr.Syntax
+    }
+    return b[1..b.len]
+}
+
+func readKey(data: []u8, key: &mut PublicKey) -> void ! CertErr {
+    var d = inside(data)
+    let id = content(&mut d, 0x30)?
+    let body = bits(&mut d)?
+    ended(&d)?
+    key.kind = KeyKind.Other
+    if plain(id, OID_RSA) {
+        var k = inside(body)
+        var pair = inside(content(&mut k, 0x30)?)
+        ended(&k)?
+        key.modulus = positive(&mut pair)?
+        key.exponent = positive(&mut pair)?
+        ended(&pair)?
+        key.kind = KeyKind.Rsa
+    } else if id == KEY_P256 {
+        key.point = body
+        key.kind = KeyKind.P256
+    } else if id == KEY_P384 {
+        key.point = body
+        key.kind = KeyKind.P384
+    }
+}
+
+func readUsage(data: []u8, c: &mut Certificate) -> void ! CertErr {
+    var d = inside(data)
+    let b = content(&mut d, 0x03)?
+    ended(&d)?
+    if b.len < 2 || b.len > 3 || b[0] > 7 {
+        fail CertErr.Syntax
+    }
+    c.hasUsage = true
+    c.signsData = (b[1] & 0x80) != 0
+    c.signsCertificates = (b[1] & 0x04) != 0
+}
+
+func readConstraints(data: []u8, c: &mut Certificate) -> void ! CertErr {
+    var d = inside(data)
+    var s = inside(content(&mut d, 0x30)?)
+    ended(&d)?
+    if next(&s) == 0x01 {
+        c.authority = boolean(&mut s)?
+    }
+    if next(&s) == 0x02 {
+        let b = positive(&mut s)?
+        if b.len > 2 || !c.authority {
+            fail CertErr.Syntax
+        }
+        c.pathLimit = 0
+        for x in b {
+            c.pathLimit = c.pathLimit * 256 + x as i64
+        }
+    }
+    ended(&s)?
+}
+
+func readPurpose(data: []u8, c: &mut Certificate) -> void ! CertErr {
+    var d = inside(data)
+    var s = inside(content(&mut d, 0x30)?)
+    ended(&d)?
+    c.hasPurpose = true
+    while next(&s) != 0 {
+        let oid = content(&mut s, 0x06)?
+        if oid == OID_SERVER || oid == OID_ANY_PURPOSE {
+            c.servesTls = true
+        }
+    }
+    ended(&s)?
+}
+
+func readExtensions(data: []u8, c: &mut Certificate) -> void ! CertErr {
+    var d = inside(data)
+    var list = inside(content(&mut d, 0x30)?)
+    ended(&d)?
+    var seen: [32][]u8
+    var count: usize = 0
+    while next(&list) != 0 {
+        var e = inside(content(&mut list, 0x30)?)
+        let oid = content(&mut e, 0x06)?
+        var critical = false
+        if next(&e) == 0x01 {
+            critical = boolean(&mut e)?
+        }
+        let value = content(&mut e, 0x04)?
+        ended(&e)?
+        for i in 0..count {
+            if seen[i] == oid {
+                fail CertErr.Syntax
+            }
+        }
+        if count == seen.len {
+            fail CertErr.Syntax
+        }
+        seen[count] = oid
+        count += 1
+        // The extensions with a number of their own, 2.5.29.n.
+        var id: u8 = 0
+        if oid.len == 3 && oid[0] == 0x55 && oid[1] == 0x1d {
+            id = oid[2]
+        }
+        if id == 15 {
+            readUsage(value, c)?
+        } else if id == 17 {
+            var v = inside(value)
+            c.names = content(&mut v, 0x30)?
+            ended(&v)?
+        } else if id == 19 {
+            readConstraints(value, c)?
+        } else if id == 30 {
+            c.constrained = true
+        } else if id == 37 {
+            readPurpose(value, c)?
+        } else if critical {
+            c.unknownCritical = true
+        }
+    }
+    ended(&list)?
+}
+
+// Parse reads one certificate in DER. It checks the form only. A certificate
+// with an unknown algorithm or key parses, and every use of it fails.
+func Parse(der: []u8) -> Certificate ! CertErr {
+    var c: Certificate
+    c.pathLimit = -1
+    var file = inside(der)
+    var d = inside(content(&mut file, 0x30)?)
+    ended(&file)?
+    c.signed = element(&mut d, 0x30)?
+    let outer = content(&mut d, 0x30)?
+    c.signature = bits(&mut d)?
+    ended(&d)?
+    var whole = inside(c.signed)
+    var t = inside(content(&mut whole, 0x30)?)
+    c.version = 1
+    if next(&t) == 0xa0 {
+        var v = inside(content(&mut t, 0xa0)?)
+        let number = positive(&mut v)?
+        ended(&v)?
+        if number.len != 1 || number[0] == 0 || number[0] > 2 {
+            fail CertErr.Syntax
+        }
+        c.version = number[0] + 1
+    }
+    if content(&mut t, 0x02)?.len == 0 {
+        fail CertErr.Syntax
+    }
+    // The signed copy of the algorithm must be the one outside.
+    if content(&mut t, 0x30)? != outer {
+        fail CertErr.Syntax
+    }
+    c.algorithm = algorithmOf(outer)
+    c.issuer = element(&mut t, 0x30)?
+    var life = inside(content(&mut t, 0x30)?)
+    c.notBefore = moment(&mut life)?
+    c.notAfter = moment(&mut life)?
+    ended(&life)?
+    c.subject = element(&mut t, 0x30)?
+    readKey(content(&mut t, 0x30)?, &mut c.key)?
+    if c.version == 3 && next(&t) == 0xa3 {
+        readExtensions(content(&mut t, 0xa3)?, &mut c)?
+    }
+    // The unique identifiers of version 2 would stand here. Nobody uses them.
+    ended(&t)?
+    return c
+}
+
+// ── Signatures ───────────────────────────────────────────────────────────────
+// CheckSignature verifies the signature of a message. The algorithm must fit
+// the key: P-256 with SHA-256, P-384 with SHA-384, or RSA with either.
+func CheckSignature(key: &PublicKey, algorithm: Algorithm, message: []u8, signature: []u8) -> void ! CertErr {
+    var digest: [48]u8
+    var size: usize = 32
+    if algorithm == Algorithm.Other || key.kind == KeyKind.Other {
+        fail CertErr.Algorithm
+    }
+    if algorithm == Algorithm.Pkcs1Sha384 || algorithm == Algorithm.PssSha384 || algorithm == Algorithm.EcdsaSha384 {
+        size = 48
+        if !sha512.Sha384Into(message, digest[..]) {
+            fail CertErr.Algorithm
+        }
+    } else if !crypto.Sha256Into(message, digest[0..32]) {
+        fail CertErr.Algorithm
+    }
+    let hash = digest[0..size]
+    if key.kind == KeyKind.Rsa {
+        if !rsa.ValidKey(key.modulus, key.exponent) {
+            fail CertErr.Key
+        }
+        var good = false
+        if algorithm == Algorithm.Pkcs1Sha256 || algorithm == Algorithm.Pkcs1Sha384 {
+            good = rsa.VerifyPkcs1(key.modulus, key.exponent, hash, signature)
+        } else if algorithm == Algorithm.PssSha256 || algorithm == Algorithm.PssSha384 {
+            good = rsa.VerifyPss(key.modulus, key.exponent, hash, signature)
+        } else {
+            fail CertErr.Algorithm
+        }
+        if !good {
+            fail CertErr.BadSignature
+        }
+        return
+    }
+    var curve = ec.Curve.P256
+    if key.kind == KeyKind.P384 {
+        curve = ec.Curve.P384
+    }
+    if (key.kind == KeyKind.P256 && algorithm != Algorithm.EcdsaSha256) || (key.kind == KeyKind.P384 && algorithm != Algorithm.EcdsaSha384) {
+        fail CertErr.Algorithm
+    }
+    if !ec.ValidKey(curve, key.point) {
+        fail CertErr.Key
+    }
+    var d = inside(signature)
+    var pair = inside(content(&mut d, 0x30)?)
+    ended(&d)?
+    let r = positive(&mut pair)?
+    let s = positive(&mut pair)?
+    ended(&pair)?
+    if !ec.Verify(curve, key.point, hash, r, s) {
+        fail CertErr.BadSignature
+    }
+}
+
+// ── Host names ───────────────────────────────────────────────────────────────
+func lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+// ValidHost says whether the bytes are a DNS name: labels of letters, digits
+// and hyphens with a dot between them, and not a number as the last label.
+// That leaves out IP addresses.
+func ValidHost(host: []u8) -> bool {
+    if host.len == 0 || host.len > 253 {
+        return false
+    }
+    var label: usize = 0
+    var digits = true
+    for i in 0..host.len {
+        let c = lower(host[i])
+        if c == 46 {
+            if label == 0 || host[i - 1] == 45 {
+                return false
+            }
+            label = 0
+            digits = true
+            continue
+        }
+        let number = c >= 48 && c <= 57
+        if !number && (c < 97 || c > 122) && (c != 45 || label == 0) && c != 95 {
+            return false
+        }
+        digits = digits && number
+        label += 1
+        if label > 63 {
+            return false
+        }
+    }
+    return label != 0 && !digits && host[host.len - 1] != 45
+}
+
+func same(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if lower(a[i]) != lower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// A name matches itself, and `*.` in front of two or more labels stands for
+// exactly one label.
+func matches(pattern: []u8, host: []u8) -> bool {
+    if pattern.len < 2 || pattern[0] != 42 {
+        return ValidHost(pattern) && same(pattern, host)
+    }
+    let rest = pattern[1..pattern.len]
+    if rest[0] != 46 || !ValidHost(rest[1..rest.len]) {
+        return false
+    }
+    var dots: usize = 0
+    for c in rest {
+        if c == 46 {
+            dots += 1
+        }
+    }
+    var first: usize = 0
+    while first < host.len && host[first] != 46 {
+        first += 1
+    }
+    return dots >= 2 && first > 0 && same(rest, host[first..host.len])
+}
+
+// The host must be one of the DNS names in the certificate. The common name in
+// the subject does not count.
+func nameMatches(names: []u8, host: []u8) -> bool ! CertErr {
+    var d = inside(names)
+    var found = false
+    while next(&d) != 0 {
+        let tag = next(&d)
+        let name = content(&mut d, tag)?
+        if tag == 0x82 && matches(name, host) {
+            found = true
+        }
+    }
+    ended(&d)?
+    return found
+}
+
+// ── Trust stores ─────────────────────────────────────────────────────────────
+func startsAt(b: []u8, at: usize, word: []u8) -> bool {
+    return b.len >= word.len && at <= b.len - word.len && b[at..at + word.len] == word
+}
+
+func sextet(c: u8) -> u32 {
+    if c >= 65 && c <= 90 {
+        return (c - 65) as u32
+    }
+    if c >= 97 && c <= 122 {
+        return (c - 71) as u32
+    }
+    if c >= 48 && c <= 57 {
+        return (c + 4) as u32
+    }
+    if c == 43 {
+        return 62
+    }
+    if c == 47 {
+        return 63
+    }
+    return 64
+}
+
+// NextPem decodes the next certificate of a PEM text into `out`, from *at, and
+// moves *at behind it. The result is the number of bytes, 0 for a certificate
+// that is damaged or does not fit, and none at the end of the text.
+func NextPem(text: []u8, at: &mut usize, out: []mut u8) -> ?usize {
+    let head = b"-----BEGIN CERTIFICATE-----"
+    let tail = b"-----END CERTIFICATE-----"
+    var i = *at
+    while i < text.len && !(text[i] == 45 && startsAt(text, i, head)) {
+        i += 1
+    }
+    if i >= text.len {
+        *at = text.len
+        return none
+    }
+    i += head.len
+    var n: usize = 0
+    var acc: u32 = 0
+    var held: usize = 0
+    var pads: usize = 0
+    var good = true
+    while i < text.len && text[i] != 45 {
+        let c = text[i]
+        i += 1
+        if c == 10 || c == 13 {
+            continue
+        }
+        if c == 61 {
+            pads += 1
+            continue
+        }
+        let v = sextet(c)
+        if v == 64 || pads != 0 {
+            good = false
+            continue
+        }
+        acc = (acc << 6) | v
+        held += 1
+        if held == 4 {
+            if n + 3 > out.len {
+                good = false
+                acc = 0
+                held = 0
+                continue
+            }
+            out[n] = (acc >> 16) as u8
+            out[n + 1] = (acc >> 8) as u8
+            out[n + 2] = acc as u8
+            n += 3
+            acc = 0
+            held = 0
+        }
+    }
+    if !startsAt(text, i, tail) || pads > 2 || (held + pads) % 4 != 0 || held == 1 {
+        good = false
+    }
+    if good && held != 0 {
+        if n + held - 1 > out.len {
+            good = false
+        } else {
+            acc <<= ((4 - held) * 6) as u32
+            for k in 0..held - 1 {
+                out[n + k] = (acc >> ((16 - 8 * k) as u32)) as u8
+            }
+            n += held - 1
+        }
+    }
+    * at = i
+    if !good {
+        return some(0)
+    }
+    return some(n)
+}
+
+// SystemRoots returns the trust store of the system, as PEM. No setting and no
+// environment variable changes the path. macOS keeps its roots in another form
+// that this package cannot read, so it has no store there.
+func SystemRoots() -> []u8 ! StoreErr uses /fs:ro {
+    if os.darwin() {
+        fail StoreErr.Unsupported
+    }
+    let store = fs.mmap_ro(STORE_PATH)
+    if store.err != 0 || store.val.len == 0 {
+        fail StoreErr.Missing
+    }
+    return store.val
+}
+
+// ── Chains ───────────────────────────────────────────────────────────────────
+struct Search {
+    given: [10]Certificate,
+    count: usize,
+    used: [10]bool,
+    roots: []u8,
+    now: i64,
+    checks: usize,
+    // The first thing that was wrong with an issuer whose name fits.
+    why: CertErr,
+}
+
+func inTime(c: &Certificate, now: i64) -> void ! CertErr {
+    if now < c.notBefore {
+        fail CertErr.NotYetValid
+    }
+    if now > c.notAfter {
+        fail CertErr.Expired
+    }
+}
+
+func understood(c: &Certificate) -> void ! CertErr {
+    if c.version != 3 {
+        fail CertErr.Version
+    }
+    if c.unknownCritical {
+        fail CertErr.CriticalExtension
+    }
+    if c.constrained {
+        fail CertErr.NameConstraints
+    }
+}
+
+// May `issuer` stand above `child`, with `below` authorities between it and the
+// certificate of the server? A certificate whose issuer and subject are the
+// same does not count (RFC 5280, section 6.1.4).
+func issued(s: &mut Search, issuer: &Certificate, child: &Certificate, below: i64) -> void ! CertErr {
+    understood(issuer)?
+    if !issuer.authority || (issuer.hasUsage && !issuer.signsCertificates) {
+        fail CertErr.NotAuthority
+    }
+    if issuer.pathLimit >= 0 && below > issuer.pathLimit {
+        fail CertErr.PathLength
+    }
+    if issuer.hasPurpose && !issuer.servesTls {
+        fail CertErr.Purpose
+    }
+    inTime(issuer, s.now)?
+    if s.checks == MAX_CHECKS {
+        fail CertErr.TooLong
+    }
+    s.checks += 1
+    CheckSignature(&issuer.key, child.algorithm, child.signed, child.signature)?
+}
+
+// Keep the first reason: a later one is about a less likely issuer.
+func note(s: &mut Search, r: void ! CertErr) -> bool {
+    if r.err == 0 {
+        return true
+    }
+    if s.why == CertErr.UnknownRoot {
+        s.why = reason(r)
+    }
+    return false
+}
+
+func reason(r: void ! CertErr) -> CertErr {
+    return match r {
+        CertErr.Version => CertErr.Version,
+        CertErr.Algorithm => CertErr.Algorithm,
+        CertErr.Key => CertErr.Key,
+        CertErr.CriticalExtension => CertErr.CriticalExtension,
+        CertErr.NameConstraints => CertErr.NameConstraints,
+        CertErr.Expired => CertErr.Expired,
+        CertErr.NotYetValid => CertErr.NotYetValid,
+        CertErr.Purpose => CertErr.Purpose,
+        CertErr.NotAuthority => CertErr.NotAuthority,
+        CertErr.PathLength => CertErr.PathLength,
+        CertErr.BadSignature => CertErr.BadSignature,
+        CertErr.TooLong => CertErr.TooLong,
+        _ => CertErr.Syntax,
+    }
+}
+
+func signedByRoot(s: &mut Search, child: &Certificate, below: i64) -> bool {
+    var buf: [8192]u8
+    var at: usize = 0
+    while true {
+        let n = NextPem(s.roots, &mut at, buf[..])
+        if !n.has_val {
+            return false
+        }
+        let root = Parse(buf[0..n.val])
+        if root.err != 0 || root.val.subject != child.issuer {
+            continue
+        }
+        let c = root.val
+        if note(s, issued(s, &c, child, below)) {
+            return true
+        }
+    }
+    return false
+}
+
+// Look for a path from a certificate to a root: first in the store, then
+// through the certificates of the server that are not on the path yet.
+func trusted(s: &mut Search, child: &Certificate, below: i64) -> bool {
+    if signedByRoot(s, child, below) {
+        return true
+    }
+    for i in 0..s.count {
+        if s.used[i] || s.given[i].subject != child.issuer {
+            continue
+        }
+        let c = s.given[i]
+        if !note(s, issued(s, &c, child, below)) {
+            continue
+        }
+        var more = below
+        if c.subject != c.issuer {
+            more += 1
+        }
+        s.used[i] = true
+        if trusted(s, &c, more) {
+            return true
+        }
+        s.used[i] = false
+    }
+    return false
+}
+
+// Verify checks the certificates that a TLS server sent, its own first, and
+// returns the public key of the server. The chain must end at one of the roots,
+// which are certificates in PEM. `now` is the time in seconds since 1970, and
+// `host` the DNS name that the client asked for.
+func Verify(chain: [][]u8, host: []u8, roots: []u8, now: i64) -> PublicKey ! CertErr {
+    var s: Search
+    s.roots = roots
+    s.now = now
+    s.why = CertErr.UnknownRoot
+    if chain.len == 0 {
+        fail CertErr.Syntax
+    }
+    if chain.len > MAX_CHAIN {
+        fail CertErr.TooLong
+    }
+    for i in 0..chain.len {
+        s.given[i] = Parse(chain[i])?
+        s.count += 1
+    }
+    let leaf = s.given[0]
+    s.used[0] = true
+    understood(&leaf)?
+    inTime(&leaf, now)?
+    if !ValidHost(host) || !nameMatches(leaf.names, host)? {
+        fail CertErr.HostName
+    }
+    if (leaf.hasUsage && !leaf.signsData) || (leaf.hasPurpose && !leaf.servesTls) {
+        fail CertErr.Purpose
+    }
+    if leaf.key.kind == KeyKind.Other {
+        fail CertErr.Algorithm
+    }
+    if !trusted(&mut s, &leaf, 0) {
+        if s.why == CertErr.UnknownRoot && leaf.issuer == leaf.subject {
+            fail CertErr.SelfSigned
+        }
+        fail s.why
+    }
+    return leaf.key
+}

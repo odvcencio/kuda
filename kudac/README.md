@@ -45,6 +45,8 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `linux.kd`, `darwin.kd`, `macho.kd`, `libsystem.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, imports from libSystem on macOS, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
 | `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
+| `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden until `kuda get` adopts it) |
+| `scheduler.kd` | Finds programs that use `net` only through a bundled library, so that they get the scheduler |
 | `generator/` (`generate.kd`, `generate_lex.kd`, `generate_blob.kd`) | Pure-Kuda GTSV3 lexer/LR(1) parser table generator (`kuda grammar`) |
 | `runtime/modules.kd`, `runtime/grammar.kd`, `runtime/serve.kd` | Embedded `pkg kudac` glue for module resolution, grammar table loading, and LSP/MCP serving |
 | `runtime/math_str.kd` | Deterministic pure-Kuda math (`sin`/`cos`/`exp`/`log`/etc.), string, and cancellation helpers |
