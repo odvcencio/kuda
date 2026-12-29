@@ -23,7 +23,7 @@ var importName: [256]str
 
 var importCount: usize
 
-// Bit for an already-imported libSystem symbol (0 if not imported or past 61).
+// Bit for an already-imported symbol (0 if not imported or past 61).
 func importBit(name: str) -> usize {
     for i in 0..importCount {
         if importName[i] == name {
@@ -44,14 +44,14 @@ func importWord(name: str) -> usize {
         }
     }
     if importCount == importName.len {
-        full(pos, importCount, "functions of libSystem")
+        full(pos, importCount, "functions of macOS")
     }
     importName[importCount] = name
     importCount += 1
     return Imports + importCount * 8 - 8
 }
 
-// Call a function of libSystem. Arguments and result travel in x0 to x5, as
+// Call a system function. Arguments and result travel in x0 to x5, as
 // in C. The function can change x0 to x17 and x30. It keeps x19 to x29. The
 // stack pointer must be a multiple of 16, as it is in every frame for macOS.
 func callLibrary(name: str) {
@@ -62,7 +62,7 @@ func callLibrary(name: str) {
     if facting {
         let idx = (word - Imports) / 8
         if idx >= 61 {
-            problem("too many different libSystem functions in one program")
+            problem("too many different macOS functions in one program")
         }
         noteReach(1 << idx)
     }
@@ -76,19 +76,59 @@ func callLibrary(name: str) {
 // libSystem with the arguments in the block at x7. The declared result tells
 // a C int, which leaves the upper half of x0 undefined, from a 64-bit result.
 func libraryFunction(f: usize, name: str) {
+    callDarwinWords(f, name[4..name.len].as_str(), name == "mac_open" || name == "mac_fcntl")
+}
+
+// The four private Metal stubs take and return machine words. In
+// particular, send uses a fixed prototype and places its three trailing
+// arguments in x2, x3 and x4. It is not a C variadic call.
+func metalFunction(f: usize, symbol: str, args: usize) {
+    if funcs[f].args != args || funcs[f].result != U64 {
+        problem("invalid Metal runtime signature")
+    }
+    for i in 0..args {
+        if formal[funcs[f].firstArg + i].ty != U64 {
+            problem("Metal runtime arguments must be words")
+        }
+    }
+    callDarwinWords(f, symbol, false)
+}
+
+func callDarwinWords(f: usize, symbol: str, variable: bool) {
     for i in 0..funcs[f].args {
         arm(0xf94000e0 | ((formal[funcs[f].firstArg + i].offset / 8) << 10) | i) // ldr xi, [x7, #offset]
     }
     // Apple's convention passes the arguments of "..." in C on the stack.
-    let variable = name == "mac_open" || name == "mac_fcntl"
     if variable {
         arm(0xf81f0fe2) // str x2, [sp, #-16]!
     }
-    callLibrary(name[4..name.len].as_str())
+    callLibrary(symbol)
     if variable {
         arm(0x910043ff) // add sp, sp, #16
     }
     blockAddress()
+}
+
+// Library ordinals follow the order of LC_LOAD_DYLIB in macho.kd.
+// CoreGraphics initializes the default device in a command-line program
+// and contributes no symbol of its own.
+func darwinOrdinal(symbol: str) -> usize {
+    if symbol == "MTLCreateSystemDefaultDevice" {
+        return 2
+    }
+    if symbol == "objc_getClass" || symbol == "sel_registerName" || symbol == "objc_msgSend" {
+        return 3
+    }
+    return 1
+}
+
+func importsMetal() -> bool {
+    for i in 0..importCount {
+        if darwinOrdinal(importName[i]) != 1 {
+            return true
+        }
+    }
+    return false
 }
 
 func nameBytes() -> usize {
@@ -128,8 +168,7 @@ func writeImports(words: usize, at: usize) {
     // The first byte of the names is the empty name.
     var place: usize = 1
     for i in 0..importCount {
-        // Library 1 is libSystem, the only one that the file names.
-        patch(at + FixupHeader + i * 4, 1 | (place << 9), 4)
+        patch(at + FixupHeader + i * 4, darwinOrdinal(importName[i]) | (place << 9), 4)
         image[at + names + place] = 95
         for j, c in importName[i] {
             image[at + names + place + 1 + j] = c

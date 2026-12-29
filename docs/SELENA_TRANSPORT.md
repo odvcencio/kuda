@@ -12,6 +12,54 @@ radiance, including values above 1. The PNG uses a filmic display curve.
 Pass `--16` for 16 bits per channel or `--exposure 1` for one extra stop
 in the PNG. Low sample counts give a noisy preview.
 
+## Run directly on an Apple Silicon GPU
+
+```text
+kuda run examples/selena/dispatch
+kuda run examples/selena/transport -- gpu dist/native --size 480 600 --samples 256 --bounces 6 --aperture 2.2 --16
+```
+
+The first command computes 67 running sums to check the device and the
+partial last workgroup. The second builds geometry, compiles the Selena
+shader, dispatches it through Metal and writes the EXR and PNG. Both use
+Kuda's native Darwin arm64 runtime. Other platforms report
+`selena.ComputeUnsupported`. You can still use `render` there.
+
+For a small numerical check, retain the raw film with `--save-film`.
+
+```text
+kuda run examples/selena/transport -- gpu dist/test --draft --size 37 45 --samples 4 --save-film
+kuda run examples/selena/transport -- compare dist/test/film.bin --draft --size 37 45 --samples 4
+```
+
+### Dispatch a kernel from your own program
+
+Declare `uses /gpu:rw` on the entry point and compile a standalone compute
+shader with `selena.CompileShader`. See the [running sums example](../examples/selena/dispatch/main.kd).
+
+```kuda
+let inputs: [1][]u8 = [input[..]]
+let result = selena.DispatchCompute(&shader, inputs[..], output[..], 67, 3)
+if result.err != 0 {
+    eprintln("{}", selena.ComputeMessage(result.err))
+    return result.err
+}
+```
+
+Use one kernel, zero to seven read-only storage arrays, then one read-write
+storage array. Bindings start at zero and every array is runtime-sized.
+Supply complete elements in native Metal layout. The compiled
+`shader.dispatch` records the entry name, workgroup width, number of bindings
+and byte strides. A `vec3` occupies 16 bytes and a `mat3` occupies 48.
+Zero bindings means the shader requires another host.
+
+The final arguments specify the number of items and repeats. Always guard
+the final partial workgroup in the kernel. The runtime copies the initial
+output, keeps the buffers resident across repeats, and copies the result
+back once after successful completion. On error, caller bytes stay unchanged.
+For long integrations, keep each dispatch small. The studio automatically
+splits the total sample count into equal batches.
+
 ## Change the geometry, light and material
 
 The [studio](../examples/selena/transport/studio.kd) builds a fluted vessel
@@ -37,7 +85,7 @@ the area and coordinates used by `lampSample` and `lampPDF`.
 | Option | Default | Effect |
 | --- | --- | --- |
 | `--size W H` | 256 × 320 | At most 4,096 per side and 1,800,000 pixels |
-| `--samples N` | 4 | 1 to 4,096 samples per pixel, per dispatch on the GPU |
+| `--samples N` | 4 | 1 to 4,096 per pixel in total for `render` or `gpu`, per dispatch for `pack` |
 | `--bounces N` | 5 | 1 to 12 surface hits. Use 1 for direct lighting |
 | `--fog RATE` | 0.00036 | Homogeneous extinction per mm with single scattering. Use 0 for clear air |
 | `--aperture MM` | 1.4 | Lens radius. Use 0 for a pinhole |
