@@ -40,6 +40,8 @@ using it as the surface cutoff.
 | `volumeTransmittance(sigmaT, d)` | Fraction of the background reaching the eye, `exp(-sigmaT*d)`. |
 | `volumeSource(sigmaT, source, d)` | Radiance from a constant source integrated over distance `d`, with attenuation. |
 | `volumeComposite(color, sigmaT, source, mediumDepth, surfaceDepth)` | Integrated source plus attenuated background, stopping at the nearer endpoint. |
+| `volumeHeightOpticalDepth(y0, dy, dist, density, falloff)` | Analytic exponential height-fog optical depth with Taylor fallback near `falloff*dy*dist == 0`. |
+| `volumeGodRay(origin, dir, lightPos, lightColor, sigmaS, sigmaT, g, maxDist, steps)` | Bounded (`1..32` step) single-scattering point-light volumetric beam march using `phaseHG` and `volumeTransmittance`. |
 
 `source` is radiance added per unit distance. Sum emission and the light
 scattered into the ray. For a direct light, multiply the incident light by
@@ -155,9 +157,19 @@ for the ratio tracking estimator.
 
 The [Kuda reference](../stdlib/selena/geometry/volume.kd) uses the same
 argument order and uppercases each initial letter, including `PhaseHG`,
-`SampleHG` and `SampleFreeFlight`. Use `selena.Vec3`, `f64` and `[2]f64`.
+`SampleHG`, `SampleFreeFlight`, `VolumeHeightOpticalDepth` and
+`VolumeGodRay`. Use `selena.Vec3`, `f64` and `[2]f64`.
 A free flight has `distance`, `pdf` and `event` fields. A phase sample has
 `direction` and `pdf` fields.
+
+For exponential height fog (`density(y) = density * exp(-falloff * y)`),
+`volumeHeightOpticalDepth` integrates analytically along the ray segment
+`[0, dist]` and switches to a 5-term Taylor series when
+`|falloff * dy * dist| < 0.001` so horizontal rays remain exact and free of
+cancellation. `volumeGodRay` marches `clamp(steps, 1u, 32u)` midpoint samples
+against a point light with `phaseHG`, `volumeTransmittance`, and clamped
+inverse-square attenuation `1.0 / max(dist2, 0.25)`, emitting zero bytes when
+unreferenced.
 
 ```sh
 kuda selena --check examples/selena/volume/sample.sel
