@@ -3557,12 +3557,12 @@ skipping `.` and `..`), `CopyFile`, `CopyExecutable` (`0755`), `CopyTree`
 (bounded depth `<= 16`, preserving symlinks; fails with `ENOSPC` if a single
 directory exceeds 16 KiB of entries), `RemoveAll` (bounded post-order delete),
 streaming `Sha256File`, `ReadFileAll` (reads up to `fs.fsize`, failing `28` /
-`ENOSPC` if `dst` is too small), `WriteFileAtomic` (writes `<path>.tmp.<pid>`,
-calls `fs.fsync`, and renames into place, unlinking the temp file on failure),
+`ENOSPC` if `dst` is too small), `WriteFileAtomic` (writes `<path>.tmp.<16-hex>`
+from `os.random`, calls `fs.fsync`, and renames into place, unlinking the temp file on failure),
 and `TempDir` (creates `/tmp/<prefix><16-hex>` from `os.random`). Importing
 `std.fs` binds `fs`, so callers that also call builtin `fs.*` should write
 `import std.fs as stdfs`. `std.http` adds `SendFileStream(fd, status, mime,
-extraHeaders, filePath)` to stream files of any size in 32 KiB `fs.pread`
+extraHeaders, filePath)` to stream files of any size in 8 KiB `fs.pread`
 chunks via `net.write_timeout` without buffering the whole file in RAM. The
 runtime also
 exposes `fs.rmdir`, `fs.chmod`, `fs.symlink`, `fs.readlink`, and
