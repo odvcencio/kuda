@@ -75,6 +75,11 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
 
+An array length can name a constant from another module. For example,
+after `import std.keyframes`, `var values: [keyframes.MaxValue]u8`
+reserves one byte per level below the maximum. Changes to the published
+limit also change the array size at compile time.
+
 ### Interpolate a control at another sample rate
 
 Use `std.keyframes` to read a control at an absolute time. For example,
