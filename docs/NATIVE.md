@@ -185,8 +185,10 @@ kuda build --target=wasm32 twice.kd twice.wasm
 
 The module exports `Twice` and imports nothing. A folder also works: `kuda build --target=wasm32 geometry geometry.wasm`.
 
-- Every exported function of the top package becomes an export. Functions of imported packages do not.
-- The code can only compute. Printing, files, `str` values and `std` modules are refused.
+- Top-level functions in the root package become exports. Methods and functions from imported packages stay internal.
+- Call a method on a local or global record or a borrowed record. A method with an `&mut T` receiver needs writable storage. A `guard` can return early.
+- A function can return a typed optional such as `?usize`. Use `some(0usize)` or `none` and check `.is_some()` or `.is_none()` before reading `.val`.
+- Build a folder to link reachable numeric and byte helpers from `std.text`, `std.math` and `x.web`. For example, `text.Put` writes a byte literal into a mutable slice. Printing, files, `str` values and host calls are refused.
 - A slice parameter becomes two `i32` values: the offset in bytes and the number of elements. A function cannot return a slice.
 - A `&T` or `&mut T` parameter for a struct becomes one `i32` offset. A reference to a number is refused.
 - A `b"..."` literal can be passed as a `[]u8`.
