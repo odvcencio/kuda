@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `std.http` adds `After`, `ReceiveUntil` and `Deadline.Write` for one monotonic time budget across reads and writes. Status 408 now reads `Request Timeout`.
+
 ### Fixed
 
 - In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.

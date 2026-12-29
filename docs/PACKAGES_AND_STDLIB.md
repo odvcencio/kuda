@@ -71,6 +71,21 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 > **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
+### Limit the time for a whole HTTP request
+
+Create a deadline once with `let budget = http.After(2500)`. Pass it to
+`http.ReceiveUntil(fd, buf[..], budget)` to give the entire request 2.5 seconds.
+Headers and the body share this time even when the client sends one byte at a
+time. The 16 KiB limit and errors match `http.Receive`. An expired deadline
+returns `http.ReceiveErr.Timeout` without another read.
+
+`budget.RemainingMillis()` returns zero once the time is up. It rounds a
+positive fraction of a millisecond up to one. Use `budget.Write(fd, bytes)`
+for a raw reply with the same deadline. Close the socket if the write fails
+because the peer may already have received part of the reply. These operations
+need `/clock:ro` for the monotonic clock. The original `http.Receive` still
+takes a timeout per read and needs only `/net:rw`.
+
 ### Compose a shared scene for rendering and physics
 
 Use `std.scene` to describe an asset once and place it by reference. Each
