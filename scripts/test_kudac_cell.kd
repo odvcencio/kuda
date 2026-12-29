@@ -142,6 +142,43 @@ func edit(name: str, copy: str, old: str, new: str) -> bool uses /fs:rw {
     return made.err == 0 && count == 1
 }
 
+// Copy a program and flip the first hex byte immediately after marker.
+func editHexAfter(name: str, copy: str, marker: str) -> bool uses /fs:rw {
+    let file = fs.open_ro(path(name))
+    if file.err != 0 {
+        return false
+    }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(file.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    fs.close(file.val)
+    if n == image.len || n <= marker.len {
+        return false
+    }
+    let hexA: u8 = 97u8
+    let hexB: u8 = 98u8
+    var count: usize = 0
+    for i in 0..n - marker.len {
+        if image[i..i + marker.len].as_str() == marker {
+            let at = i + marker.len
+            if image[at] == hexA {
+                image[at] = hexB
+            } else {
+                image[at] = hexA
+            }
+            count += 1
+        }
+    }
+    fs.unlink(path(copy))
+    let made = fs.create_executable(path(copy), image[0..n])
+    return made.err == 0 && count == 1
+}
+
 // Prints one line for each argument: + writes a file, / after a name lists a
 // folder, and any other name reads a file.
 func filesSource(name: str, row: str) -> str {
@@ -209,10 +246,8 @@ func fileCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("no way back to the root of the host", gives(cell("./reader /../etc/hostname /../../proc/version"), 0, "/../etc/hostname 2 false\n/../../proc/version 2 false\n"))
     if build("closed", source, "--seal") {
         report("a program without /fs gets no folder", gives(cell("--ro in ./closed"), 2, "cell-run: refused --ro in: main of ./closed declares no /fs permission\n"))
-        // The code of the reader with a record that has no /fs row: what a
-        // program without the permission would see if it tried.
-        report("a program without /fs cannot open /etc/hostname", edit("reader", "nofs", "\"/fs:ro\"", "\"/xx:ro\"") && gives(cell("./nofs /etc/hostname"), 0, "/etc/hostname 2 false\n") && cell("--ro in ./nofs in/a") == 2)
-        report("the same program outside the sandbox can", shell("./nofs /etc/hostname") == 0 && text().starts_with("/etc/hostname ["))
+        // Binary-patching .kuda.seal to drop /fs must be rejected by the digest check.
+        report("patching .kuda.seal to remove /fs is rejected", edit("reader", "nofs", "\"/fs:ro\"", "\"/xx:ro\"") && gives(cell("./nofs /etc/hostname"), 2, "cell-run: the seal in ./nofs does not match its program digest\n") && cell("--ro in ./nofs in/a") == 2)
     }
     report("the program can read its own file", cell("./reader ./reader") == 0 && text() == "./reader 28 true\n")
     report("--ro shows a folder and what is in it", gives(cell("--ro in ./reader in/a in/deep/b in/"), 0, "in/a [inside]\nin/deep/b [deep]\nin/ 0\n"))
@@ -252,6 +287,10 @@ func recordCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
         report("a program that lost its last byte is refused", shell("head -c -1 app > cut && chmod +x cut && \"$0\" cell-run ./cut") == 2 && !str.contains(text(), "started"))
         report("a program with bytes added is refused", shell("{ cat app; echo; } > long && chmod +x long && \"$0\" cell-run ./long") == 2 && !str.contains(text(), "started"))
         report("a record of another form is refused", edit("app", "form", "kuda-seal-1", "kuda-seal-9") && gives(cell("./form"), 2, "cell-run: the seal in ./form has a form that this compiler does not know\n"))
+        report("a record without seal_sha256 is refused", edit("app", "nohash", "\"seal_sha256\"", "\"seal_sha999\"") && gives(cell("./nohash"), 2, "cell-run: the seal in ./nohash has a form that this compiler does not know\n"))
+        report("patching a manifest row in .kuda.seal is rejected", edit("app", "tamper-row", "\"/io/stdout:wo\"", "\"/xx/stdout:wo\"") && gives(cell("./tamper-row"), 2, "cell-run: the seal in ./tamper-row does not match its program digest\n"))
+        report("patching executable load-segment bytes is rejected", edit("app", "tamper-code", "started", "hacked!") && gives(cell("./tamper-code"), 2, "cell-run: the seal in ./tamper-code does not match its program digest\n"))
+        report("patching the embedded seal_sha256 value is rejected", editHexAfter("app", "tamper-hash", "\"seal_sha256\": \"") && gives(cell("./tamper-hash"), 2, "cell-run: the seal in ./tamper-hash does not match its program digest\n"))
     }
     // The compiler holds the words of the record as text.
     report("the compiler itself has no seal", shell("\"$0\" cell-run \"$0\"") == 2 && str.contains(text(), "holds no seal"))
@@ -305,6 +344,11 @@ func processCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
     let look = cat(start, "grep -E '^(CapPrm|CapEff|CapAmb|NoNewPrivs|Seccomp):' /proc/$app/status | tr -d '\\t'; kill $cell")
     let locked = "CapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000\nNoNewPrivs:1\nSeccomp:2\n"
     report("the program has no capability", gives(shell(look), 0, locked))
+    let checkLimits = cat(start, "awk '/^Max open files/ { o=($4<=1024 && $5<=1024) } /^Max address space/ { a=($4<=2147483648 && $5<=2147483648) } /^Max processes/ { p=($3<=4096 && $4<=4096) } END { exit !(o && a && p) }' /proc/$app/limits; rc=$?; kill $cell; exit $rc")
+    report("baseline resource limits are applied", shell(checkLimits) == 0)
+    report("--timeout kills a spinning program", gives(shell("\"$0\" cell-run --timeout=200 ./spin >/dev/null"), 124, "cell-run: timed out after 200 ms; killed ./spin\n"))
+    report("--timeout allows a fast program to finish", gives(cell("--timeout=5000 ./hello"), 0, "hello 2\n"))
+    report("invalid --timeout values are rejected", cell("--timeout=0 ./hello") == 2 && cell("--timeout=-5 ./hello") == 2 && cell("--timeout=abc ./hello") == 2 && cell("--timeout= ./hello") == 2 && cell("--timeout=999999999 ./hello") == 2)
     // A program of root gets its capabilities back at its start, unless
     // cell-run gave them up before.
     if !save("look.sh", look.bytes()) || shell("unshare -Ur true") != 0 {
@@ -323,8 +367,8 @@ func inputCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
     let source = "pkg open\nfunc main() uses /env:ro, /io/stdin:ro, /io/stdout:wo {\n    arena input(64) {\n        println(\"[{}] [{}]\", os.env(\"CELL_TEST\") ?? \"unset\", io.read_stdin(input).as_str())\n    }\n}\n"
     if build("open", source, "--seal") {
         report("/env and /io/stdin pass the environment and the input", gives(shell("printf typed | CELL_TEST=yes \"$0\" cell-run ./open"), 0, "[yes] [typed]\n"))
-        // The same code with a record that lacks the two rows.
-        report("a program without them gets neither", edit("open", "shut", "\"/env:ro\", \"/io/stdin:ro\"", "\"/xxx:ro\", \"/xx/stdin:ro\"") && gives(shell("printf typed | CELL_TEST=yes \"$0\" cell-run ./shut"), 0, "[unset] []\n") && gives(shell("printf typed | CELL_TEST=yes ./shut"), 0, "[yes] [typed]\n"))
+        // Binary-patching .kuda.seal to remove /env and /io/stdin must be rejected.
+        report("patching .kuda.seal to drop /env and /io/stdin is rejected", edit("open", "shut", "\"/env:ro\", \"/io/stdin:ro\"", "\"/xxx:ro\", \"/xx/stdin:ro\"") && gives(shell("printf typed | CELL_TEST=yes \"$0\" cell-run ./shut"), 2, "cell-run: the seal in ./shut does not match its program digest\n"))
     }
     if build("handles", "pkg handles\nfunc main() uses /fs:ro, /io/stdout:wo {\n    var data: [4]u8\n    let got = fs.pread(9, 0, data)\n    println(\"{} {}\", got.err, got.val)\n}\n", "--seal") {
         report("an open file of the shell does not pass", gives(shell("./handles 9<in/a; \"$0\" cell-run ./handles 9<in/a"), 0, "0 4\n9 0\n"))
@@ -363,9 +407,9 @@ func networkCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
         return
     }
     let start = "./server > port & for i in 1 2 3 4 5 6 7 8 9 10; do [ -s port ] && break; sleep 0.1; done; to=127.0.0.1:$(cat port); "
-    // The code is the same. Only the record differs.
+    // Binary-patching .kuda.seal to remove /net:rw must be rejected before launch.
     let made = edit("client", "offline", "\"/net:rw\"", "\"/xxx:rw\"")
-    report("/net:rw reaches a server of the host, and without /net nothing does", made && gives(shell(cat(start, "\"$0\" cell-run ./client $to; \"$0\" cell-run ./offline $to; ./offline $to; wait")), 0, "served\ndial 101\nserved\n"))
+    report("/net:rw reaches a server of the host, and patched .kuda.seal is rejected", made && gives(shell(cat(start, "\"$0\" cell-run ./client $to; \"$0\" cell-run ./offline $to; ./offline $to; wait")), 0, "served\ncell-run: the seal in ./offline does not match its program digest\nserved\n"))
 }
 
 // Take a feature of the kernel away.
@@ -393,7 +437,7 @@ func weakerCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
 }
 
 func usageCases() uses /proc:exec, /io/stdout:wo {
-    let usage = "usage: kuda cell-run [--ro <folder>] [--rw <folder>] [--allow-weaker] <program> [--] [args...]\n"
+    let usage = "usage: kuda cell-run [--ro <folder>] [--rw <folder>] [--allow-weaker] [--timeout=<ms>] <program> [--] [args...]\n"
     report("no program prints the usage", gives(cell(""), 2, usage))
     report("a flag without its folder", gives(cell("--ro"), 2, usage))
     report("--help", gives(cell("--help"), 0, usage))
