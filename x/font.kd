@@ -38,10 +38,16 @@ const (
     KF_MAX_KERNS: usize = 64
     KF_MAX_LIGATURES: usize = 32
     KF_MAX_AXES: usize = 8
+    KF_MAX_AVAR_STOPS: usize = 8
+    KF_MAX_VAR_REGIONS: usize = 16
+    KF_MAX_MASTERS: usize = 8
+    KF_MAX_MASTER_DELTAS: usize = 256
+    KF_MAX_MASTER_DPTS: usize = 2048
     KF_MAX_LINT: usize = 64
     KF_MAX_GLYPH_PTS: usize = 128
     KF_MAX_GLYPH_CONTOURS: usize = 16
     KF_WOFF_MAGIC: u32 = 0x774f4646u32
+    KF_WOFF2_MAGIC: u32 = 0x774f4632u32
     KF_SFNT_VERSION: u32 = 0x00010000u32
     KF_CHECKSUM_ADJ_MAGIC: u32 = 0xb1b0afbau32
     KF_PI: f64 = 3.14159265358979323846
@@ -77,6 +83,25 @@ struct VarAxis {
     min_val: f64,
     def_val: f64,
     max_val: f64,
+}
+
+struct VarAxisMap {
+    from_val: i16,
+    to_val: i16,
+}
+
+struct VarPointDelta {
+    dx: i16,
+    dy: i16,
+}
+
+struct VarGlyphDelta {
+    codepoint: u32,
+    d_adv: i16,
+    pt_start: u16,
+    pt_count: u16,
+    master_idx: u8,
+    valid: bool,
 }
 
 struct ParametricDNA {
@@ -157,6 +182,15 @@ struct FontDoc {
     kern_count: u16,
     ligatures: [32]LigatureRule,
     ligature_count: u16,
+    avar_counts: [8]u8,
+    avar_maps: [64]VarAxisMap,
+    master_count: u8,
+    master_axis_idx: [8]u8,
+    master_peak: [8]i16,
+    var_deltas: [256]VarGlyphDelta,
+    var_delta_count: u16,
+    var_dpts: [2048]VarPointDelta,
+    var_dpt_count: u16,
     has_dna: bool,
 }
 
@@ -446,6 +480,14 @@ func DocInit(doc: &mut FontDoc, family: str, style: str, dna: ParametricDNA) {
     doc.point_count = 0u16
     doc.kern_count = 0u16
     doc.ligature_count = 0u16
+    doc.master_count = 0u8
+    doc.var_delta_count = 0u16
+    doc.var_dpt_count = 0u16
+    var ai: usize = 0
+    while ai < KF_MAX_AXES {
+        doc.avar_counts[ai] = 0u8
+        ai += 1
+    }
     doc.has_dna = true
     var flen = family.len
     if flen > 64 {
@@ -1581,6 +1623,539 @@ func AddLigature(doc: &mut FontDoc, first_cp: u32, second_cp: u32, glyph_cp: u32
     return KF_OK
 }
 
+// ── Variable Font Axes, avar Maps, Master Deltas & Static Instancing ──────────
+func kf_f64_to_fixed_16_16(v: f64) -> u32 {
+    if !kf_is_finite(v) {
+        return 0u32
+    }
+    var s = v * 65536.0
+    if s > 2147483647.0 {
+        s = 2147483647.0
+    }
+    if s < -2147483648.0 {
+        s = -2147483648.0
+    }
+    if s >= 0.0 {
+        return ((s + 0.5) as i32) as u32
+    }
+    return ((s - 0.5) as i32) as u32
+}
+
+func kf_f64_to_f2dot14(v: f64) -> i16 {
+    if !kf_is_finite(v) {
+        return 0i16
+    }
+    var c = v
+    if c < -2.0 {
+        c = -2.0
+    }
+    if c > 1.99993896484375 {
+        c = 1.99993896484375
+    }
+    let s = c * 16384.0
+    if s >= 0.0 {
+        return (s + 0.5) as i16
+    }
+    return (s - 0.5) as i16
+}
+
+func kf_find_axis(doc: &FontDoc, tag: u32) -> i32 {
+    var i: usize = 0
+    while i < (doc.dna.axis_count as usize) {
+        if doc.dna.axes[i].tag == tag {
+            return i as i32
+        }
+        i += 1
+    }
+    return -1
+}
+
+func kf_axis_display_name(tag: u32, mut buf: []mut u8) -> usize {
+    var s: str = ""
+    if tag == kf_tag(119u8, 103u8, 104u8, 116u8) {
+        s = "Weight"
+    } else if tag == kf_tag(119u8, 100u8, 116u8, 104u8) {
+        s = "Width"
+    } else if tag == kf_tag(111u8, 112u8, 115u8, 122u8) {
+        s = "Optical Size"
+    } else if tag == kf_tag(115u8, 108u8, 110u8, 116u8) {
+        s = "Slant"
+    } else if tag == kf_tag(84u8, 82u8, 65u8, 80u8) {
+        s = "Ink Trap"
+    }
+    if s.len > 0 {
+        var i: usize = 0
+        while i < s.len && i < buf.len {
+            buf[i] = s[i]
+            i += 1
+        }
+        return i
+    }
+    if buf.len >= 4 {
+        buf[0] = ((tag >> 24) & 0xffu32) as u8
+        buf[1] = ((tag >> 16) & 0xffu32) as u8
+        buf[2] = ((tag >> 8) & 0xffu32) as u8
+        buf[3] = (tag & 0xffu32) as u8
+        return 4
+    }
+    return 0
+}
+
+func SetAxisAvar(doc: &mut FontDoc, tag: u32, from_vals: []f64, to_vals: []f64) -> i32 {
+    let ai = kf_find_axis(doc, tag)
+    if ai < 0 || from_vals.len != to_vals.len || from_vals.len < 3 || from_vals.len > KF_MAX_AVAR_STOPS {
+        return KF_ERR_INVALID_ARG
+    }
+    var has_neg = false
+    var has_zero = false
+    var has_pos = false
+    var prev_f: f64 = -2.0
+    var i: usize = 0
+    while i < from_vals.len {
+        let fv = from_vals[i]
+        let tv = to_vals[i]
+        if !kf_is_finite(fv) || !kf_is_finite(tv) || fv < -1.0 || fv > 1.0 || tv < -1.0 || tv > 1.0 {
+            return KF_ERR_BAD_METRICS
+        }
+        if i > 0 && fv <= prev_f {
+            return KF_ERR_BAD_METRICS
+        }
+        prev_f = fv
+        if fv == -1.0 && tv == -1.0 {
+            has_neg = true
+        }
+        if fv == 0.0 && tv == 0.0 {
+            has_zero = true
+        }
+        if fv == 1.0 && tv == 1.0 {
+            has_pos = true
+        }
+        i += 1
+    }
+    if !has_neg || !has_zero || !has_pos {
+        return KF_ERR_BAD_METRICS
+    }
+    let base = (ai as usize) * KF_MAX_AVAR_STOPS
+    i = 0
+    while i < from_vals.len {
+        doc.avar_maps[base + i] = VarAxisMap.{ from_val: kf_f64_to_f2dot14(from_vals[i]), to_val: kf_f64_to_f2dot14(to_vals[i]) }
+        i += 1
+    }
+    doc.avar_counts[ai as usize] = from_vals.len as u8
+    return KF_OK
+}
+
+func kf_normalize_raw_coord(ax: VarAxis, user_val: f64) -> f64 {
+    if !kf_is_finite(user_val) {
+        return 0.0
+    }
+    var v = user_val
+    if v < ax.min_val {
+        v = ax.min_val
+    }
+    if v > ax.max_val {
+        v = ax.max_val
+    }
+    if v < ax.def_val && ax.def_val > ax.min_val {
+        return (v - ax.def_val) / (ax.def_val - ax.min_val)
+    }
+    if v > ax.def_val && ax.max_val > ax.def_val {
+        return (v - ax.def_val) / (ax.max_val - ax.def_val)
+    }
+    return 0.0
+}
+
+func kf_apply_avar(doc: &FontDoc, axis_idx: usize, coord: f64) -> f64 {
+    let cnt = doc.avar_counts[axis_idx] as usize
+    if cnt < 3 {
+        return coord
+    }
+    let base = axis_idx * KF_MAX_AVAR_STOPS
+    var prev_f = (doc.avar_maps[base].from_val as f64) / 16384.0
+    var prev_t = (doc.avar_maps[base].to_val as f64) / 16384.0
+    if coord <= prev_f {
+        return prev_t
+    }
+    var i: usize = 1
+    while i < cnt {
+        let cf = (doc.avar_maps[base + i].from_val as f64) / 16384.0
+        let ct = (doc.avar_maps[base + i].to_val as f64) / 16384.0
+        if coord <= cf {
+            let span = cf - prev_f
+            if span <= 0.0 {
+                return ct
+            }
+            return prev_t + (ct - prev_t) * ((coord - prev_f) / span)
+        }
+        prev_f = cf
+        prev_t = ct
+        i += 1
+    }
+    return prev_t
+}
+
+func kf_ensure_master(doc: &mut FontDoc, axis_idx: usize, peak_f214: i16) -> i32 {
+    var i: usize = 0
+    while i < (doc.master_count as usize) {
+        if (doc.master_axis_idx[i] as usize) == axis_idx && doc.master_peak[i] == peak_f214 {
+            return i as i32
+        }
+        i += 1
+    }
+    if (doc.master_count as usize) >= KF_MAX_MASTERS {
+        return -1
+    }
+    let mi = doc.master_count as usize
+    doc.master_axis_idx[mi] = axis_idx as u8
+    doc.master_peak[mi] = peak_f214
+    doc.master_count += 1u8
+    return mi as i32
+}
+
+func SetMasterDelta(doc: &mut FontDoc, tag: u32, peak_user_val: f64, cp: u32, d_adv: i16, dpts: []VarPointDelta) -> i32 {
+    let ai = kf_find_axis(doc, tag)
+    if ai < 0 {
+        return KF_ERR_NOT_FOUND
+    }
+    let raw_norm = kf_normalize_raw_coord(doc.dna.axes[ai as usize], peak_user_val)
+    if kf_abs_f64(raw_norm) < 0.001 {
+        return KF_ERR_INVALID_ARG
+    }
+    var peak_i: i16 = 16384i16
+    if raw_norm < 0.0 {
+        peak_i = -16384i16
+    }
+    let mi = kf_ensure_master(doc, ai as usize, peak_i)
+    if mi < 0 {
+        return KF_ERR_BUFFER_FULL
+    }
+    var di: usize = 0
+    while di < (doc.var_delta_count as usize) {
+        let vd = doc.var_deltas[di]
+        if vd.valid && (vd.master_idx as i32) == mi && vd.codepoint == cp {
+            if dpts.len <= (vd.pt_count as usize) {
+                var pi: usize = 0
+                while pi < dpts.len {
+                    doc.var_dpts[(vd.pt_start as usize) + pi] = dpts[pi]
+                    pi += 1
+                }
+                while pi < (vd.pt_count as usize) {
+                    doc.var_dpts[(vd.pt_start as usize) + pi] = VarPointDelta.{ dx: 0i16, dy: 0i16 }
+                    pi += 1
+                }
+                doc.var_deltas[di].d_adv = d_adv
+                return KF_OK
+            }
+            break
+        }
+        di += 1
+    }
+    if (doc.var_delta_count as usize) >= KF_MAX_MASTER_DELTAS || (doc.var_dpt_count as usize) + dpts.len > KF_MAX_MASTER_DPTS {
+        return KF_ERR_BUFFER_FULL
+    }
+    let st = doc.var_dpt_count
+    var k: usize = 0
+    while k < dpts.len {
+        doc.var_dpts[(st as usize) + k] = dpts[k]
+        k += 1
+    }
+    doc.var_dpt_count = ((st as usize) + dpts.len) as u16
+    doc.var_deltas[doc.var_delta_count as usize] = VarGlyphDelta.{ codepoint: cp, d_adv: d_adv, pt_start: st, pt_count: dpts.len as u16, master_idx: mi as u8, valid: true }
+    doc.var_delta_count += 1u16
+    return KF_OK
+}
+
+// Compute deltas for glyph doc_gi for a single-axis peak region (axis_idx, pole = -1 or +1).
+// Uses authored explicit master deltas if present; otherwise synthesizes clean parametric deltas.
+func kf_compute_region_glyph_deltas(doc: &FontDoc, doc_gi: usize, axis_idx: usize, pole: i32, mut out_dx: []mut i16, mut out_dy: []mut i16, d_adv_out: &mut i16) -> bool {
+    let g = doc.glyphs[doc_gi]
+    let npts = g.point_count as usize
+    var pi: usize = 0
+    while pi < npts && pi < out_dx.len {
+        out_dx[pi] = 0i16
+        out_dy[pi] = 0i16
+        pi += 1
+    }
+    * d_adv_out = 0i16
+    if axis_idx >= (doc.dna.axis_count as usize) {
+        return false
+    }
+    let peak_i: i16 = if pole < 0 {
+        -16384i16
+    } else {
+        16384i16
+    }
+    var mi: i32 = -1
+    var m: usize = 0
+    while m < (doc.master_count as usize) {
+        if (doc.master_axis_idx[m] as usize) == axis_idx && doc.master_peak[m] == peak_i {
+            mi = m as i32
+            break
+        }
+        m += 1
+    }
+    if mi >= 0 {
+        var di: usize = 0
+        while di < (doc.var_delta_count as usize) {
+            let vd = doc.var_deltas[di]
+            if vd.valid && (vd.master_idx as i32) == mi && vd.codepoint == g.codepoint {
+                *d_adv_out = vd.d_adv
+                var k: usize = 0
+                while k < npts && k < (vd.pt_count as usize) && k < out_dx.len {
+                    out_dx[k] = doc.var_dpts[(vd.pt_start as usize) + k].dx
+                    out_dy[k] = doc.var_dpts[(vd.pt_start as usize) + k].dy
+                    k += 1
+                }
+                return true
+            }
+            di += 1
+        }
+    }
+    let ax = doc.dna.axes[axis_idx]
+    let target_val = if pole < 0 {
+        ax.min_val
+    } else {
+        ax.max_val
+    }
+    let delta_val = target_val - ax.def_val
+    if kf_abs_f64(delta_val) < 1.0e-6 {
+        return false
+    }
+    var any = false
+    let tag_wght = kf_tag(119u8, 103u8, 104u8, 116u8)
+    let tag_wdth = kf_tag(119u8, 100u8, 116u8, 104u8)
+    let tag_slnt = kf_tag(115u8, 108u8, 110u8, 116u8)
+    let tag_opsz = kf_tag(111u8, 112u8, 115u8, 122u8)
+    let tag_trap = kf_tag(84u8, 82u8, 65u8, 80u8)
+    let cx = ((g.x_min as f64) + (g.x_max as f64)) * 0.5
+    if ax.tag == tag_wght {
+        let ratio = delta_val / 500.0
+        var dadv: f64 = 0.0
+        if g.advance_width > 0u16 {
+            dadv = ratio * 36.0
+        }
+        * d_adv_out = kf_round_i16(dadv)
+        if *d_adv_out != 0i16 {
+            any = true
+        }
+        var ci: usize = 0
+        var oi: usize = 0
+        while ci < (g.contour_count as usize) {
+            let con = doc.contours[(g.contour_start as usize) + ci]
+            var k: usize = 0
+            while k < (con.count as usize) && oi < out_dx.len {
+                let pt = doc.points[(con.start as usize) + k]
+                let off_x = (pt.x as f64) - cx
+                let dx = kf_round_i16(off_x * ratio * 0.14 + dadv * 0.5)
+                out_dx[oi] = dx
+                if dx != 0i16 {
+                    any = true
+                }
+                oi += 1
+                k += 1
+            }
+            ci += 1
+        }
+        return any
+    }
+    if ax.tag == tag_wdth {
+        var scale = 1.0
+        if ax.def_val > 1.0e-3 {
+            scale = target_val / ax.def_val
+        }
+        if scale < 0.5 {
+            scale = 0.5
+        }
+        if scale > 1.8 {
+            scale = 1.8
+        }
+        let dscale = scale - 1.0
+        * d_adv_out = kf_round_i16((g.advance_width as f64) * dscale)
+        if *d_adv_out != 0i16 {
+            any = true
+        }
+        var ci: usize = 0
+        var oi: usize = 0
+        while ci < (g.contour_count as usize) {
+            let con = doc.contours[(g.contour_start as usize) + ci]
+            var k: usize = 0
+            while k < (con.count as usize) && oi < out_dx.len {
+                let pt = doc.points[(con.start as usize) + k]
+                let dx = kf_round_i16((pt.x as f64) * dscale)
+                out_dx[oi] = dx
+                if dx != 0i16 {
+                    any = true
+                }
+                oi += 1
+                k += 1
+            }
+            ci += 1
+        }
+        return any
+    }
+    if ax.tag == tag_slnt {
+        let tn = kf_tan_deg(-delta_val)
+        var ci: usize = 0
+        var oi: usize = 0
+        while ci < (g.contour_count as usize) {
+            let con = doc.contours[(g.contour_start as usize) + ci]
+            var k: usize = 0
+            while k < (con.count as usize) && oi < out_dx.len {
+                let pt = doc.points[(con.start as usize) + k]
+                let dx = kf_round_i16((pt.y as f64) * tn)
+                out_dx[oi] = dx
+                if dx != 0i16 {
+                    any = true
+                }
+                oi += 1
+                k += 1
+            }
+            ci += 1
+        }
+        return any
+    }
+    if ax.tag == tag_opsz {
+        if g.advance_width > 0u16 {
+            *d_adv_out = kf_round_i16((delta_val / 30.0) * 10.0)
+            if *d_adv_out != 0i16 {
+                any = true
+            }
+        }
+        return any
+    }
+    if ax.tag == tag_trap {
+        let mid_y = (doc.dna.x_height as f64) * 0.5
+        let trap_amp = (delta_val / 100.0) * 18.0
+        var ci: usize = 0
+        var oi: usize = 0
+        while ci < (g.contour_count as usize) {
+            let con = doc.contours[(g.contour_start as usize) + ci]
+            var k: usize = 0
+            while k < (con.count as usize) && oi < out_dx.len {
+                let pt = doc.points[(con.start as usize) + k]
+                let dist_mid = kf_abs_f64((pt.y as f64) - mid_y)
+                if dist_mid < 140.0 {
+                    var dy_f = trap_amp * (1.0 - dist_mid / 140.0)
+                    if (pt.y as f64) < mid_y {
+                        dy_f = -dy_f
+                    }
+                    let dy = kf_round_i16(dy_f)
+                    out_dy[oi] = dy
+                    if dy != 0i16 {
+                        any = true
+                    }
+                }
+                oi += 1
+                k += 1
+            }
+            ci += 1
+        }
+        return any
+    }
+    return false
+}
+
+// Instantiate a variable FontDoc at user-space axis coordinates into out_doc (static TTF-ready).
+func InstanceVariableFace(doc: &FontDoc, tags: []u32, vals: []f64, out_doc: &mut FontDoc) -> i32 {
+    if tags.len != vals.len || !ValidateDNA(&doc.dna) {
+        return KF_ERR_INVALID_ARG
+    }
+    * out_doc = *doc
+    let n_axes = doc.dna.axis_count as usize
+    if n_axes == 0 {
+        return KF_OK
+    }
+    var norm: [8]f64
+    var ai: usize = 0
+    while ai < n_axes && ai < 8 {
+        var uval = doc.dna.axes[ai].def_val
+        var ti: usize = 0
+        while ti < tags.len {
+            if tags[ti] == doc.dna.axes[ai].tag {
+                uval = vals[ti]
+                break
+            }
+            ti += 1
+        }
+        norm[ai] = kf_apply_avar(doc, ai, kf_normalize_raw_coord(doc.dna.axes[ai], uval))
+        ai += 1
+    }
+    var dx_buf: [128]i16
+    var dy_buf: [128]i16
+    var acc_dx: [128]f64
+    var acc_dy: [128]f64
+    var gi: usize = 0
+    while gi < (out_doc.glyph_count as usize) {
+        if !out_doc.glyphs[gi].valid {
+            gi += 1
+            continue
+        }
+        var acc_adv: f64 = 0.0
+        let g = out_doc.glyphs[gi]
+        let npts = g.point_count as usize
+        var p0: usize = 0
+        while p0 < npts && p0 < 128 {
+            acc_dx[p0] = 0.0
+            acc_dy[p0] = 0.0
+            p0 += 1
+        }
+        ai = 0
+        while ai < n_axes && ai < 8 {
+            let n = norm[ai]
+            if kf_abs_f64(n) > 1.0e-6 {
+                var pole: i32 = 1
+                var scalar = n
+                if n < 0.0 {
+                    pole = -1
+                    scalar = -n
+                }
+                var dadv: i16 = 0i16
+                if kf_compute_region_glyph_deltas(doc, gi, ai, pole, dx_buf, dy_buf, &mut dadv) {
+                    acc_adv += (dadv as f64) * scalar
+                    var k: usize = 0
+                    while k < npts && k < 128 {
+                        acc_dx[k] += (dx_buf[k] as f64) * scalar
+                        acc_dy[k] += (dy_buf[k] as f64) * scalar
+                        k += 1
+                    }
+                }
+            }
+            ai += 1
+        }
+        var next_adv = (g.advance_width as i32) + (kf_round_i16(acc_adv) as i32)
+        if next_adv < 0 {
+            next_adv = 0
+        }
+        if next_adv > 65535 {
+            next_adv = 65535
+        }
+        out_doc.glyphs[gi].advance_width = next_adv as u16
+        var ci: usize = 0
+        var oi: usize = 0
+        while ci < (g.contour_count as usize) {
+            let con = out_doc.contours[(g.contour_start as usize) + ci]
+            var k: usize = 0
+            while k < (con.count as usize) && oi < 128 {
+                let pt = out_doc.points[(con.start as usize) + k]
+                let nx = kf_clamp_i16((pt.x as i32) + (kf_round_i16(acc_dx[oi]) as i32))
+                let ny = kf_clamp_i16((pt.y as i32) + (kf_round_i16(acc_dy[oi]) as i32))
+                out_doc.points[(con.start as usize) + k] = FontPoint.{ x: nx, y: ny, on_curve: pt.on_curve }
+                oi += 1
+                k += 1
+            }
+            ci += 1
+        }
+        kf_recompute_bbox(out_doc, gi)
+        gi += 1
+    }
+    out_doc.dna.axis_count = 0u8
+    out_doc.master_count = 0u8
+    out_doc.var_delta_count = 0u16
+    out_doc.var_dpt_count = 0u16
+    out_doc.has_dna = false
+    return KF_OK
+}
+
 func TransformFace(doc: &mut FontDoc, weight_delta: i16, italic_deg: f64, width_scale: f64, tracking_delta: i16, ink_trap: i16, corner_radius: i16) -> i32 {
     if !kf_is_finite(italic_deg) || italic_deg < -45.0 || italic_deg > 45.0 {
         return KF_ERR_BAD_METRICS
@@ -1958,8 +2533,69 @@ func FormatKdfont(doc: &FontDoc, mut out: []mut u8) -> usize {
             p = kf_put_byte(out, p, KF_BYTE_SP)
             p = kf_put_f64_2(out, p, ax.max_val)
             p = kf_put_byte(out, p, KF_BYTE_NL)
+            let ac = doc.avar_counts[ai] as usize
+            if ac >= 3 {
+                p = kf_put_str(out, p, "avar ")
+                p = kf_put_tag_str(out, p, ax.tag)
+                var si: usize = 0
+                while si < ac {
+                    let mp = doc.avar_maps[ai * KF_MAX_AVAR_STOPS + si]
+                    p = kf_put_byte(out, p, KF_BYTE_SP)
+                    p = kf_put_f64_2(out, p, (mp.from_val as f64) / 16384.0)
+                    p = kf_put_byte(out, p, 58u8)
+                    p = kf_put_f64_2(out, p, (mp.to_val as f64) / 16384.0)
+                    si += 1
+                }
+                p = kf_put_byte(out, p, KF_BYTE_NL)
+            }
             ai += 1
         }
+    }
+    var mi: usize = 0
+    while mi < (doc.master_count as usize) {
+        let aix = doc.master_axis_idx[mi] as usize
+        if aix >= (d.axis_count as usize) {
+            mi += 1
+            continue
+        }
+        let ax = d.axes[aix]
+        let peak_u = if doc.master_peak[mi] < 0i16 {
+            ax.min_val
+        } else {
+            ax.max_val
+        }
+        var wrote_hdr = false
+        var di: usize = 0
+        while di < (doc.var_delta_count as usize) {
+            let vd = doc.var_deltas[di]
+            if vd.valid && (vd.master_idx as usize) == mi {
+                if !wrote_hdr {
+                    p = kf_put_str(out, p, "[master ")
+                    p = kf_put_tag_str(out, p, ax.tag)
+                    p = kf_put_byte(out, p, KF_BYTE_EQ)
+                    p = kf_put_f64_2(out, p, peak_u)
+                    p = kf_put_str(out, p, "]\n")
+                    wrote_hdr = true
+                }
+                p = kf_put_str(out, p, "delta ")
+                p = kf_put_u64(out, p, vd.codepoint as u64)
+                p = kf_put_byte(out, p, KF_BYTE_SP)
+                p = kf_put_i64(out, p, vd.d_adv as i64)
+                p = kf_put_byte(out, p, KF_BYTE_NL)
+                var pi: usize = 0
+                while pi < (vd.pt_count as usize) {
+                    let dp = doc.var_dpts[(vd.pt_start as usize) + pi]
+                    p = kf_put_str(out, p, "D ")
+                    p = kf_put_i64(out, p, dp.dx as i64)
+                    p = kf_put_byte(out, p, KF_BYTE_SP)
+                    p = kf_put_i64(out, p, dp.dy as i64)
+                    p = kf_put_byte(out, p, KF_BYTE_NL)
+                    pi += 1
+                }
+            }
+            di += 1
+        }
+        mi += 1
     }
     var ki: usize = 0
     while ki < (doc.kern_count as usize) {
@@ -2162,6 +2798,26 @@ func ParseKdfont(src: []u8, doc: &mut FontDoc) -> i32 {
     var has_dna = false
     var procedural = true
     var in_glyph = false
+    var in_axis_block = false
+    var ab_tag: u32 = 0u32
+    var ab_min: f64 = 0.0
+    var ab_def: f64 = 0.0
+    var ab_max: f64 = 0.0
+    var ab_has_tag = false
+    var ab_has_min = false
+    var ab_has_def = false
+    var ab_has_max = false
+    var ab_avar_f: [8]f64
+    var ab_avar_t: [8]f64
+    var ab_avar_n: usize = 0
+    var in_master = false
+    var m_tag: u32 = 0u32
+    var m_peak: f64 = 0.0
+    var in_delta = false
+    var d_cp: u32 = 0u32
+    var d_adv: i16 = 0i16
+    var d_pts: [128]VarPointDelta
+    var d_pn: usize = 0
     var cur_cp: u32 = 0u32
     var cur_adv: u16 = 0u16
     var cur_pts: [128]FontPoint
@@ -2334,9 +2990,198 @@ func ParseKdfont(src: []u8, doc: &mut FontDoc) -> i32 {
             if tag_s.len != 4 || !ok1 || !ok2 || !ok3 || (doc.dna.axis_count as usize) >= KF_MAX_AXES {
                 return KF_ERR_BAD_KDFONT
             }
+            if mn > df || df > mx {
+                return KF_ERR_BAD_KDFONT
+            }
             doc.dna.axes[doc.dna.axis_count as usize] = VarAxis.{ tag: kf_tag(tag_s[0], tag_s[1], tag_s[2], tag_s[3]), min_val: mn, def_val: df, max_val: mx }
             doc.dna.axis_count += 1u8
+        } else if hs == "[[axis]]" {
+            if in_axis_block {
+                if !ab_has_tag || !ab_has_min || !ab_has_def || !ab_has_max || ab_min > ab_def || ab_def > ab_max || (doc.dna.axis_count as usize) >= KF_MAX_AXES {
+                    return KF_ERR_BAD_KDFONT
+                }
+                doc.dna.axes[doc.dna.axis_count as usize] = VarAxis.{ tag: ab_tag, min_val: ab_min, def_val: ab_def, max_val: ab_max }
+                doc.dna.axis_count += 1u8
+                if ab_avar_n >= 3 {
+                    let av_err = SetAxisAvar(doc, ab_tag, ab_avar_f[0..ab_avar_n], ab_avar_t[0..ab_avar_n])
+                    if av_err != KF_OK {
+                        return av_err
+                    }
+                }
+            }
+            if in_delta {
+                let merr = SetMasterDelta(doc, m_tag, m_peak, d_cp, d_adv, d_pts[0..d_pn])
+                if merr != KF_OK {
+                    return merr
+                }
+                in_delta = false
+            }
+            in_master = false
+            in_axis_block = true
+            ab_has_tag = false
+            ab_has_min = false
+            ab_has_def = false
+            ab_has_max = false
+            ab_avar_n = 0
+        } else if hs == "avar" {
+            let tag_s = kf_split_tok(line, &mut p)
+            if tag_s.len != 4 {
+                return KF_ERR_BAD_KDFONT
+            }
+            var af: [8]f64
+            var at: [8]f64
+            var an: usize = 0
+            while p < line.len {
+                let tok = kf_split_tok(line, &mut p)
+                if tok.len == 0 {
+                    break
+                }
+                var colon: usize = 0
+                while colon < tok.len && tok[colon] != 58u8 {
+                    colon += 1
+                }
+                if colon == 0 || colon + 1 >= tok.len || an >= KF_MAX_AVAR_STOPS {
+                    return KF_ERR_BAD_KDFONT
+                }
+                var okf = false
+                var okt = false
+                af[an] = kf_parse_f64(tok[0..colon], &mut okf)
+                at[an] = kf_parse_f64(tok[(colon + 1)..tok.len], &mut okt)
+                if !okf || !okt {
+                    return KF_ERR_BAD_KDFONT
+                }
+                an += 1
+            }
+            let av_err = SetAxisAvar(doc, kf_tag(tag_s[0], tag_s[1], tag_s[2], tag_s[3]), af[0..an], at[0..an])
+            if av_err != KF_OK {
+                return av_err
+            }
+        } else if hs == "[master" {
+            if in_axis_block {
+                if !ab_has_tag || !ab_has_min || !ab_has_def || !ab_has_max || ab_min > ab_def || ab_def > ab_max || (doc.dna.axis_count as usize) >= KF_MAX_AXES {
+                    return KF_ERR_BAD_KDFONT
+                }
+                doc.dna.axes[doc.dna.axis_count as usize] = VarAxis.{ tag: ab_tag, min_val: ab_min, def_val: ab_def, max_val: ab_max }
+                doc.dna.axis_count += 1u8
+                if ab_avar_n >= 3 {
+                    let av_err = SetAxisAvar(doc, ab_tag, ab_avar_f[0..ab_avar_n], ab_avar_t[0..ab_avar_n])
+                    if av_err != KF_OK {
+                        return av_err
+                    }
+                }
+                in_axis_block = false
+            }
+            if in_delta {
+                let merr = SetMasterDelta(doc, m_tag, m_peak, d_cp, d_adv, d_pts[0..d_pn])
+                if merr != KF_OK {
+                    return merr
+                }
+                in_delta = false
+            }
+            let spec = kf_split_tok(line, &mut p)
+            var send = spec.len
+            if send > 0 && spec[send - 1] == KF_BYTE_RBRACK {
+                send -= 1
+            }
+            var eq: usize = 0
+            while eq < send && spec[eq] != KF_BYTE_EQ {
+                eq += 1
+            }
+            if eq != 4 || eq + 1 >= send {
+                return KF_ERR_BAD_KDFONT
+            }
+            var okp = false
+            let pk = kf_parse_f64(spec[(eq + 1)..send], &mut okp)
+            if !okp {
+                return KF_ERR_BAD_KDFONT
+            }
+            m_tag = kf_tag(spec[0], spec[1], spec[2], spec[3])
+            m_peak = pk
+            in_master = true
+        } else if in_master && hs == "delta" {
+            if in_delta {
+                let merr = SetMasterDelta(doc, m_tag, m_peak, d_cp, d_adv, d_pts[0..d_pn])
+                if merr != KF_OK {
+                    return merr
+                }
+            }
+            var ok1 = false
+            var ok2 = false
+            let cpv = kf_parse_i64(kf_split_tok(line, &mut p), &mut ok1)
+            let advv = kf_parse_i64(kf_split_tok(line, &mut p), &mut ok2)
+            if !ok1 || !ok2 || cpv < 0i64 || cpv > 0x10ffffi64 || advv < -32768i64 || advv > 32767i64 {
+                return KF_ERR_BAD_KDFONT
+            }
+            d_cp = cpv as u32
+            d_adv = advv as i16
+            d_pn = 0
+            in_delta = true
+        } else if in_delta && hs == "D" {
+            var ok1 = false
+            var ok2 = false
+            let dxv = kf_parse_i64(kf_split_tok(line, &mut p), &mut ok1)
+            let dyv = kf_parse_i64(kf_split_tok(line, &mut p), &mut ok2)
+            if !ok1 || !ok2 || d_pn >= KF_MAX_GLYPH_PTS || dxv < -32768i64 || dxv > 32767i64 || dyv < -32768i64 || dyv > 32767i64 {
+                return KF_ERR_BAD_KDFONT
+            }
+            d_pts[d_pn] = VarPointDelta.{ dx: dxv as i16, dy: dyv as i16 }
+            d_pn += 1
+        } else if in_axis_block && (hs == "tag" || hs == "min" || hs == "default" || hs == "max") {
+            let eq_tok = kf_split_tok(line, &mut p)
+            if eq_tok.len != 1 || eq_tok[0] != KF_BYTE_EQ {
+                return KF_ERR_BAD_KDFONT
+            }
+            let val_tok = kf_split_tok(line, &mut p)
+            if hs == "tag" {
+                var ts = val_tok
+                if ts.len >= 2 && ts[0] == 34u8 && ts[ts.len - 1] == 34u8 {
+                    ts = ts[1..(ts.len - 1)]
+                }
+                if ts.len != 4 {
+                    return KF_ERR_BAD_KDFONT
+                }
+                ab_tag = kf_tag(ts[0], ts[1], ts[2], ts[3])
+                ab_has_tag = true
+            } else {
+                var okv = false
+                let fv = kf_parse_f64(val_tok, &mut okv)
+                if !okv {
+                    return KF_ERR_BAD_KDFONT
+                }
+                if hs == "min" {
+                    ab_min = fv
+                    ab_has_min = true
+                } else if hs == "default" {
+                    ab_def = fv
+                    ab_has_def = true
+                } else {
+                    ab_max = fv
+                    ab_has_max = true
+                }
+            }
         } else if hs == "kern" {
+            if in_axis_block {
+                if !ab_has_tag || !ab_has_min || !ab_has_def || !ab_has_max || ab_min > ab_def || ab_def > ab_max || (doc.dna.axis_count as usize) >= KF_MAX_AXES {
+                    return KF_ERR_BAD_KDFONT
+                }
+                doc.dna.axes[doc.dna.axis_count as usize] = VarAxis.{ tag: ab_tag, min_val: ab_min, def_val: ab_def, max_val: ab_max }
+                doc.dna.axis_count += 1u8
+                if ab_avar_n >= 3 {
+                    let av_err = SetAxisAvar(doc, ab_tag, ab_avar_f[0..ab_avar_n], ab_avar_t[0..ab_avar_n])
+                    if av_err != KF_OK {
+                        return av_err
+                    }
+                }
+                in_axis_block = false
+            }
+            if in_delta {
+                let merr = SetMasterDelta(doc, m_tag, m_peak, d_cp, d_adv, d_pts[0..d_pn])
+                if merr != KF_OK {
+                    return merr
+                }
+                in_delta = false
+                in_master = false
+            }
             var ok1 = false
             var ok2 = false
             var ok3 = false
@@ -2365,6 +3210,28 @@ func ParseKdfont(src: []u8, doc: &mut FontDoc) -> i32 {
                 return lerr
             }
         } else if hs == "[glyph" {
+            if in_axis_block {
+                if !ab_has_tag || !ab_has_min || !ab_has_def || !ab_has_max || ab_min > ab_def || ab_def > ab_max || (doc.dna.axis_count as usize) >= KF_MAX_AXES {
+                    return KF_ERR_BAD_KDFONT
+                }
+                doc.dna.axes[doc.dna.axis_count as usize] = VarAxis.{ tag: ab_tag, min_val: ab_min, def_val: ab_def, max_val: ab_max }
+                doc.dna.axis_count += 1u8
+                if ab_avar_n >= 3 {
+                    let av_err = SetAxisAvar(doc, ab_tag, ab_avar_f[0..ab_avar_n], ab_avar_t[0..ab_avar_n])
+                    if av_err != KF_OK {
+                        return av_err
+                    }
+                }
+                in_axis_block = false
+            }
+            if in_delta {
+                let merr = SetMasterDelta(doc, m_tag, m_peak, d_cp, d_adv, d_pts[0..d_pn])
+                if merr != KF_OK {
+                    return merr
+                }
+                in_delta = false
+                in_master = false
+            }
             if has_dna && procedural && doc.glyph_count == 0u16 {
                 let gerr = GenerateParametricASCII(doc, doc.dna)
                 if gerr != KF_OK {
@@ -2391,6 +3258,25 @@ func ParseKdfont(src: []u8, doc: &mut FontDoc) -> i32 {
             con_st = 0
         } else {
             return KF_ERR_BAD_KDFONT
+        }
+    }
+    if in_axis_block {
+        if !ab_has_tag || !ab_has_min || !ab_has_def || !ab_has_max || ab_min > ab_def || ab_def > ab_max || (doc.dna.axis_count as usize) >= KF_MAX_AXES {
+            return KF_ERR_BAD_KDFONT
+        }
+        doc.dna.axes[doc.dna.axis_count as usize] = VarAxis.{ tag: ab_tag, min_val: ab_min, def_val: ab_def, max_val: ab_max }
+        doc.dna.axis_count += 1u8
+        if ab_avar_n >= 3 {
+            let av_err = SetAxisAvar(doc, ab_tag, ab_avar_f[0..ab_avar_n], ab_avar_t[0..ab_avar_n])
+            if av_err != KF_OK {
+                return av_err
+            }
+        }
+    }
+    if in_delta {
+        let merr = SetMasterDelta(doc, m_tag, m_peak, d_cp, d_adv, d_pts[0..d_pn])
+        if merr != KF_OK {
+            return merr
         }
     }
     if in_glyph {
@@ -2792,12 +3678,592 @@ func kf_sort_kern(mut pairs: []mut u32, mut vals: []mut i16, n: usize) {
     }
 }
 
+func kf_sort_table_recs(mut recs: []mut TableRec, n: usize) {
+    var i: usize = 1
+    while i < n {
+        let kr = recs[i]
+        var j = i
+        while j > 0 && recs[j - 1].tag > kr.tag {
+            recs[j] = recs[j - 1]
+            j -= 1
+        }
+        recs[j] = kr
+        i += 1
+    }
+}
+
+func kf_write_name_var(doc: &FontDoc, mut out: []mut u8, base: usize) -> usize {
+    let family = FamilyName(doc)
+    let style = StyleName(doc)
+    let n_axes = doc.dna.axis_count as usize
+    if n_axes == 0 {
+        return kf_write_name(family, style, out, base)
+    }
+    let nrecs: usize = (3 + n_axes) * 2
+    let str_base = base + 6 + nrecs * 12
+    var sp = str_base
+    if str_base + (family.len + style.len) * 8 + n_axes * 64 + 32 > out.len {
+        return out.len + 1
+    }
+    kf_wr_u16(out, base, 0u16)
+    kf_wr_u16(out, base + 2, nrecs as u16)
+    kf_wr_u16(out, base + 4, (6 + nrecs * 12) as u16)
+    var r = base + 6
+    // Platform 1 strings: 1, 2, 4, then 256+i for each axis.
+    let p1_fam_off = sp - str_base
+    sp = kf_put_mac_ascii(out, sp, family)
+    let p1_fam_len = family.len
+    let p1_sty_off = sp - str_base
+    sp = kf_put_mac_ascii(out, sp, style)
+    let p1_sty_len = style.len
+    let p1_full_off = sp - str_base
+    sp = kf_put_mac_ascii(out, sp, family)
+    if style.len > 0 {
+        sp = kf_put_byte(out, sp, KF_BYTE_SP)
+        sp = kf_put_mac_ascii(out, sp, style)
+    }
+    let p1_full_len = (sp - str_base) - p1_full_off
+    var ax_p1_off: [8]usize
+    var ax_p1_len: [8]usize
+    var ax_p3_off: [8]usize
+    var ax_p3_len: [8]usize
+    var nbuf: [32]u8
+    var ai: usize = 0
+    while ai < n_axes && ai < 8 {
+        let nl = kf_axis_display_name(doc.dna.axes[ai].tag, nbuf)
+        ax_p1_off[ai] = sp - str_base
+        sp = kf_put_mac_ascii(out, sp, nbuf[0..nl].as_str())
+        ax_p1_len[ai] = nl
+        ai += 1
+    }
+    // Platform 3 UTF-16BE strings: 1, 2, 4, then 256+i for each axis.
+    let p3_fam_off = sp - str_base
+    sp = kf_put_utf16be_from_utf8(out, sp, family)
+    if sp > out.len {
+        return out.len + 1
+    }
+    let p3_fam_len = (sp - str_base) - p3_fam_off
+    let p3_sty_off = sp - str_base
+    sp = kf_put_utf16be_from_utf8(out, sp, style)
+    if sp > out.len {
+        return out.len + 1
+    }
+    let p3_sty_len = (sp - str_base) - p3_sty_off
+    let p3_full_off = sp - str_base
+    sp = kf_put_utf16be_from_utf8(out, sp, family)
+    if sp > out.len {
+        return out.len + 1
+    }
+    if style.len > 0 {
+        if sp + 2 > out.len {
+            return out.len + 1
+        }
+        kf_wr_u16(out, sp, 0x0020u16)
+        sp += 2
+        sp = kf_put_utf16be_from_utf8(out, sp, style)
+        if sp > out.len {
+            return out.len + 1
+        }
+    }
+    let p3_full_len = (sp - str_base) - p3_full_off
+    ai = 0
+    while ai < n_axes && ai < 8 {
+        let nl = kf_axis_display_name(doc.dna.axes[ai].tag, nbuf)
+        ax_p3_off[ai] = sp - str_base
+        sp = kf_put_utf16be_from_utf8(out, sp, nbuf[0..nl].as_str())
+        if sp > out.len {
+            return out.len + 1
+        }
+        ax_p3_len[ai] = (sp - str_base) - ax_p3_off[ai]
+        ai += 1
+    }
+    // Emit sorted Platform 1 records.
+    kf_wr_u16(out, r, 1u16)
+    kf_wr_u16(out, r + 2, 0u16)
+    kf_wr_u16(out, r + 4, 0u16)
+    kf_wr_u16(out, r + 6, 1u16)
+    kf_wr_u16(out, r + 8, p1_fam_len as u16)
+    kf_wr_u16(out, r + 10, p1_fam_off as u16)
+    r += 12
+    kf_wr_u16(out, r, 1u16)
+    kf_wr_u16(out, r + 2, 0u16)
+    kf_wr_u16(out, r + 4, 0u16)
+    kf_wr_u16(out, r + 6, 2u16)
+    kf_wr_u16(out, r + 8, p1_sty_len as u16)
+    kf_wr_u16(out, r + 10, p1_sty_off as u16)
+    r += 12
+    kf_wr_u16(out, r, 1u16)
+    kf_wr_u16(out, r + 2, 0u16)
+    kf_wr_u16(out, r + 4, 0u16)
+    kf_wr_u16(out, r + 6, 4u16)
+    kf_wr_u16(out, r + 8, p1_full_len as u16)
+    kf_wr_u16(out, r + 10, p1_full_off as u16)
+    r += 12
+    ai = 0
+    while ai < n_axes && ai < 8 {
+        kf_wr_u16(out, r, 1u16)
+        kf_wr_u16(out, r + 2, 0u16)
+        kf_wr_u16(out, r + 4, 0u16)
+        kf_wr_u16(out, r + 6, (256 + ai) as u16)
+        kf_wr_u16(out, r + 8, ax_p1_len[ai] as u16)
+        kf_wr_u16(out, r + 10, ax_p1_off[ai] as u16)
+        r += 12
+        ai += 1
+    }
+    // Emit sorted Platform 3 records.
+    kf_wr_u16(out, r, 3u16)
+    kf_wr_u16(out, r + 2, 1u16)
+    kf_wr_u16(out, r + 4, 0x0409u16)
+    kf_wr_u16(out, r + 6, 1u16)
+    kf_wr_u16(out, r + 8, p3_fam_len as u16)
+    kf_wr_u16(out, r + 10, p3_fam_off as u16)
+    r += 12
+    kf_wr_u16(out, r, 3u16)
+    kf_wr_u16(out, r + 2, 1u16)
+    kf_wr_u16(out, r + 4, 0x0409u16)
+    kf_wr_u16(out, r + 6, 2u16)
+    kf_wr_u16(out, r + 8, p3_sty_len as u16)
+    kf_wr_u16(out, r + 10, p3_sty_off as u16)
+    r += 12
+    kf_wr_u16(out, r, 3u16)
+    kf_wr_u16(out, r + 2, 1u16)
+    kf_wr_u16(out, r + 4, 0x0409u16)
+    kf_wr_u16(out, r + 6, 4u16)
+    kf_wr_u16(out, r + 8, p3_full_len as u16)
+    kf_wr_u16(out, r + 10, p3_full_off as u16)
+    r += 12
+    ai = 0
+    while ai < n_axes && ai < 8 {
+        kf_wr_u16(out, r, 3u16)
+        kf_wr_u16(out, r + 2, 1u16)
+        kf_wr_u16(out, r + 4, 0x0409u16)
+        kf_wr_u16(out, r + 6, (256 + ai) as u16)
+        kf_wr_u16(out, r + 8, ax_p3_len[ai] as u16)
+        kf_wr_u16(out, r + 10, ax_p3_off[ai] as u16)
+        r += 12
+        ai += 1
+    }
+    return sp
+}
+
+func kf_write_fvar(doc: &FontDoc, mut out: []mut u8, base: usize) -> usize {
+    let n_axes = doc.dna.axis_count as usize
+    let inst_sz = 4 + n_axes * 4
+    let total = 16 + n_axes * 20 + inst_sz
+    if base + total > out.len {
+        return out.len + 1
+    }
+    kf_wr_u16(out, base, 1u16) // majorVersion
+    kf_wr_u16(out, base + 2, 0u16) // minorVersion
+    kf_wr_u16(out, base + 4, 16u16) // axesArrayOffset
+    kf_wr_u16(out, base + 6, 2u16) // reserved
+    kf_wr_u16(out, base + 8, n_axes as u16)
+    kf_wr_u16(out, base + 10, 20u16) // axisSize
+    kf_wr_u16(out, base + 12, 1u16) // instanceCount (default named instance)
+    kf_wr_u16(out, base + 14, inst_sz as u16)
+    var p = base + 16
+    var i: usize = 0
+    while i < n_axes {
+        let ax = doc.dna.axes[i]
+        kf_wr_u32(out, p, ax.tag)
+        kf_wr_u32(out, p + 4, kf_f64_to_fixed_16_16(ax.min_val))
+        kf_wr_u32(out, p + 8, kf_f64_to_fixed_16_16(ax.def_val))
+        kf_wr_u32(out, p + 12, kf_f64_to_fixed_16_16(ax.max_val))
+        kf_wr_u16(out, p + 16, 0u16)
+        kf_wr_u16(out, p + 18, (256 + i) as u16)
+        p += 20
+        i += 1
+    }
+    kf_wr_u16(out, p, 2u16) // subfamilyNameID = Regular
+    kf_wr_u16(out, p + 2, 0u16) // flags
+    p += 4
+    i = 0
+    while i < n_axes {
+        kf_wr_u32(out, p, kf_f64_to_fixed_16_16(doc.dna.axes[i].def_val))
+        p += 4
+        i += 1
+    }
+    return p
+}
+
+func kf_has_avar(doc: &FontDoc) -> bool {
+    var i: usize = 0
+    while i < (doc.dna.axis_count as usize) {
+        if doc.avar_counts[i] >= 3u8 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func kf_write_avar(doc: &FontDoc, mut out: []mut u8, base: usize) -> usize {
+    let n_axes = doc.dna.axis_count as usize
+    if base + 8 > out.len {
+        return out.len + 1
+    }
+    kf_wr_u16(out, base, 1u16)
+    kf_wr_u16(out, base + 2, 0u16)
+    kf_wr_u16(out, base + 4, 0u16)
+    kf_wr_u16(out, base + 6, n_axes as u16)
+    var p = base + 8
+    var ai: usize = 0
+    while ai < n_axes {
+        let cnt = doc.avar_counts[ai] as usize
+        if cnt >= 3 {
+            if p + 2 + cnt * 4 > out.len {
+                return out.len + 1
+            }
+            kf_wr_u16(out, p, cnt as u16)
+            p += 2
+            var si: usize = 0
+            while si < cnt {
+                let mp = doc.avar_maps[ai * KF_MAX_AVAR_STOPS + si]
+                kf_wr_i16(out, p, mp.from_val)
+                kf_wr_i16(out, p + 2, mp.to_val)
+                p += 4
+                si += 1
+            }
+        } else {
+            if p + 14 > out.len {
+                return out.len + 1
+            }
+            kf_wr_u16(out, p, 3u16)
+            p += 2
+            kf_wr_i16(out, p, -16384i16)
+            kf_wr_i16(out, p + 2, -16384i16)
+            kf_wr_i16(out, p + 4, 0i16)
+            kf_wr_i16(out, p + 6, 0i16)
+            kf_wr_i16(out, p + 8, 16384i16)
+            kf_wr_i16(out, p + 10, 16384i16)
+            p += 12
+        }
+        ai += 1
+    }
+    return p
+}
+
+func kf_write_stat(doc: &FontDoc, mut out: []mut u8, base: usize) -> usize {
+    let n_axes = doc.dna.axis_count as usize
+    let axes_off: usize = 20
+    let av_offs_off: usize = axes_off + n_axes * 8
+    let total = av_offs_off + n_axes * 2 + n_axes * 12
+    if base + total > out.len {
+        return out.len + 1
+    }
+    kf_wr_u16(out, base, 1u16) // majorVersion
+    kf_wr_u16(out, base + 2, 2u16) // minorVersion
+    kf_wr_u16(out, base + 4, 8u16) // designAxisSize
+    kf_wr_u16(out, base + 6, n_axes as u16)
+    kf_wr_u32(out, base + 8, axes_off as u32)
+    kf_wr_u16(out, base + 12, n_axes as u16) // axisValueCount
+    kf_wr_u32(out, base + 14, av_offs_off as u32)
+    kf_wr_u16(out, base + 18, 2u16) // elidedFallbackNameID = Regular
+    var i: usize = 0
+    while i < n_axes {
+        let ap = base + axes_off + i * 8
+        kf_wr_u32(out, ap, doc.dna.axes[i].tag)
+        kf_wr_u16(out, ap + 4, (256 + i) as u16)
+        kf_wr_u16(out, ap + 6, i as u16)
+        // Offset relative to start of axisValueOffsets array
+        let rel = n_axes * 2 + i * 12
+        kf_wr_u16(out, base + av_offs_off + i * 2, rel as u16)
+        let vp = base + av_offs_off + rel
+        kf_wr_u16(out, vp, 1u16) // Format 1 AxisValueTable
+        kf_wr_u16(out, vp + 2, i as u16)
+        kf_wr_u16(out, vp + 4, 0x0002u16) // ELIDABLE_AXIS_VALUE_NAME
+        kf_wr_u16(out, vp + 6, 2u16) // valueNameID = Regular
+        kf_wr_u32(out, vp + 8, kf_f64_to_fixed_16_16(doc.dna.axes[i].def_val))
+        i += 1
+    }
+    return base + total
+}
+
+func kf_write_hvar(doc: &FontDoc, order: []usize, out_ng: usize, reg_axes: []usize, reg_poles: []i32, n_reg: usize, mut out: []mut u8, base: usize) -> usize {
+    let n_axes = doc.dna.axis_count as usize
+    let ivs_off: usize = 20
+    let reg_list_rel: usize = 12
+    let reg_list_len: usize = 4 + n_reg * n_axes * 6
+    let ivd_rel: usize = reg_list_rel + reg_list_len
+    let ivd_len: usize = 6 + n_reg * 2 + out_ng * n_reg * 2
+    let total = ivs_off + ivd_rel + ivd_len
+    if base + total > out.len {
+        return out.len + 1
+    }
+    // HVAR header (20 bytes)
+    kf_wr_u16(out, base, 1u16)
+    kf_wr_u16(out, base + 2, 0u16)
+    kf_wr_u32(out, base + 4, ivs_off as u32)
+    kf_wr_u32(out, base + 8, 0u32) // implicit identity advance mapping
+    kf_wr_u32(out, base + 12, 0u32)
+    kf_wr_u32(out, base + 16, 0u32)
+    // ItemVariationStore
+    let ivs = base + ivs_off
+    kf_wr_u16(out, ivs, 1u16)
+    kf_wr_u32(out, ivs + 2, reg_list_rel as u32)
+    kf_wr_u16(out, ivs + 6, 1u16)
+    kf_wr_u32(out, ivs + 8, ivd_rel as u32)
+    // VariationRegionList
+    let rl = ivs + reg_list_rel
+    kf_wr_u16(out, rl, n_axes as u16)
+    kf_wr_u16(out, rl + 2, n_reg as u16)
+    var ri: usize = 0
+    while ri < n_reg {
+        var ai: usize = 0
+        while ai < n_axes {
+            let rp = rl + 4 + (ri * n_axes + ai) * 6
+            if ai == reg_axes[ri] {
+                if reg_poles[ri] < 0 {
+                    kf_wr_i16(out, rp, -16384i16)
+                    kf_wr_i16(out, rp + 2, -16384i16)
+                    kf_wr_i16(out, rp + 4, 0i16)
+                } else {
+                    kf_wr_i16(out, rp, 0i16)
+                    kf_wr_i16(out, rp + 2, 16384i16)
+                    kf_wr_i16(out, rp + 4, 16384i16)
+                }
+            } else {
+                kf_wr_i16(out, rp, 0i16)
+                kf_wr_i16(out, rp + 2, 0i16)
+                kf_wr_i16(out, rp + 4, 0i16)
+            }
+            ai += 1
+        }
+        ri += 1
+    }
+    // ItemVariationData
+    let ivd = ivs + ivd_rel
+    kf_wr_u16(out, ivd, out_ng as u16)
+    kf_wr_u16(out, ivd + 2, n_reg as u16) // wordDeltaCount (all i16)
+    kf_wr_u16(out, ivd + 4, n_reg as u16) // regionIndexCount
+    ri = 0
+    while ri < n_reg {
+        kf_wr_u16(out, ivd + 6 + ri * 2, ri as u16)
+        ri += 1
+    }
+    var dx_buf: [128]i16
+    var dy_buf: [128]i16
+    var dp = ivd + 6 + n_reg * 2
+    var oi: usize = 0
+    while oi < out_ng {
+        let di = order[oi]
+        ri = 0
+        while ri < n_reg {
+            var dadv: i16 = 0i16
+            if di < KF_MAX_GLYPHS {
+                let _ = kf_compute_region_glyph_deltas(doc, di, reg_axes[ri], reg_poles[ri], dx_buf, dy_buf, &mut dadv)
+            }
+            kf_wr_i16(out, dp, dadv)
+            dp += 2
+            ri += 1
+        }
+        oi += 1
+    }
+    return base + total
+}
+
+func kf_pack_gvar_deltas(vals: []i16, count: usize, mut out: []mut u8, pos: usize) -> usize {
+    var p = pos
+    var i: usize = 0
+    while i < count {
+        if vals[i] == 0i16 {
+            var rlen: usize = 1
+            while i + rlen < count && rlen < 64 && vals[i + rlen] == 0i16 {
+                rlen += 1
+            }
+            if p + 1 > out.len {
+                return out.len + 1
+            }
+            out[p] = (0x80 | (rlen - 1)) as u8
+            p += 1
+            i += rlen
+        } else if vals[i] >= -128i16 && vals[i] <= 127i16 {
+            var rlen: usize = 1
+            while i + rlen < count && rlen < 64 && vals[i + rlen] != 0i16 && vals[i + rlen] >= -128i16 && vals[i + rlen] <= 127i16 {
+                rlen += 1
+            }
+            if p + 1 + rlen > out.len {
+                return out.len + 1
+            }
+            out[p] = (rlen - 1) as u8
+            p += 1
+            var k: usize = 0
+            while k < rlen {
+                out[p] = (vals[i + k] as i8) as u8
+                p += 1
+                k += 1
+            }
+            i += rlen
+        } else {
+            var rlen: usize = 1
+            while i + rlen < count && rlen < 64 && (vals[i + rlen] < -128i16 || vals[i + rlen] > 127i16) {
+                rlen += 1
+            }
+            if p + 1 + rlen * 2 > out.len {
+                return out.len + 1
+            }
+            out[p] = (0x40 | (rlen - 1)) as u8
+            p += 1
+            var k: usize = 0
+            while k < rlen {
+                kf_wr_i16(out, p, vals[i + k])
+                p += 2
+                k += 1
+            }
+            i += rlen
+        }
+    }
+    return p
+}
+
+func kf_write_gvar(doc: &FontDoc, order: []usize, out_ng: usize, reg_axes: []usize, reg_poles: []i32, n_reg: usize, mut out: []mut u8, base: usize) -> usize {
+    let n_axes = doc.dna.axis_count as usize
+    let offs_off = base + 20
+    let offs_bytes = (out_ng + 1) * 4
+    let shared_off = offs_off + offs_bytes
+    let shared_bytes = n_reg * n_axes * 2
+    let data_arr_off = shared_off + shared_bytes
+    if data_arr_off > out.len {
+        return out.len + 1
+    }
+    kf_wr_u16(out, base, 1u16) // majorVersion
+    kf_wr_u16(out, base + 2, 0u16) // minorVersion
+    kf_wr_u16(out, base + 4, n_axes as u16)
+    kf_wr_u16(out, base + 6, n_reg as u16) // sharedTupleCount
+    kf_wr_u32(out, base + 8, (shared_off - base) as u32) // sharedTuplesOffset
+    kf_wr_u16(out, base + 12, out_ng as u16) // glyphCount
+    kf_wr_u16(out, base + 14, 1u16) // flags = 1 (32-bit offsets)
+    kf_wr_u32(out, base + 16, (data_arr_off - base) as u32) // glyphVariationDataArrayOffset
+    // Write shared peak tuples.
+    var ri: usize = 0
+    while ri < n_reg {
+        var ai: usize = 0
+        while ai < n_axes {
+            let sp = shared_off + (ri * n_axes + ai) * 2
+            if ai == reg_axes[ri] {
+                if reg_poles[ri] < 0 {
+                    kf_wr_i16(out, sp, -16384i16)
+                } else {
+                    kf_wr_i16(out, sp, 16384i16)
+                }
+            } else {
+                kf_wr_i16(out, sp, 0i16)
+            }
+            ai += 1
+        }
+        ri += 1
+    }
+    var p = data_arr_off
+    var dx_all: [132]i16
+    var dy_all: [132]i16
+    var active_ri: [16]usize
+    var active_sizes: [16]usize
+    var oi: usize = 0
+    while oi < out_ng {
+        kf_wr_u32(out, offs_off + oi * 4, (p - data_arr_off) as u32)
+        let di = order[oi]
+        if di >= KF_MAX_GLYPHS {
+            oi += 1
+            continue
+        }
+        let npts = doc.glyphs[di].point_count as usize
+        let tot_pts = npts + 4
+        var act_n: usize = 0
+        ri = 0
+        while ri < n_reg {
+            var dadv: i16 = 0i16
+            let has = kf_compute_region_glyph_deltas(doc, di, reg_axes[ri], reg_poles[ri], dx_all, dy_all, &mut dadv)
+            if has && act_n < 16 {
+                active_ri[act_n] = ri
+                act_n += 1
+            }
+            ri += 1
+        }
+        if act_n == 0 {
+            oi += 1
+            continue
+        }
+        let gstart = p
+        let hdr_size = 4 + act_n * 4
+        if gstart + hdr_size + 1 > out.len {
+            return out.len + 1
+        }
+        kf_wr_u16(out, gstart, (0x8000 | act_n) as u16) // SHARED_POINT_NUMBERS | tupleCount
+        kf_wr_u16(out, gstart + 2, hdr_size as u16) // dataOffset
+        p = gstart + hdr_size
+        out[p] = 0u8 // shared points: 0x00 = ALL points
+        p += 1
+        var ak: usize = 0
+        while ak < act_n {
+            let ridx = active_ri[ak]
+            var dadv: i16 = 0i16
+            var zi: usize = 0
+            while zi < tot_pts && zi < 132 {
+                dx_all[zi] = 0i16
+                dy_all[zi] = 0i16
+                zi += 1
+            }
+            let _ = kf_compute_region_glyph_deltas(doc, di, reg_axes[ridx], reg_poles[ridx], dx_all, dy_all, &mut dadv)
+            // Phantom point #1 (index npts + 1) carries advance width delta.
+            if npts + 1 < 132 {
+                dx_all[npts + 1] = dadv
+            }
+            let dstart = p
+            p = kf_pack_gvar_deltas(dx_all[0..tot_pts], tot_pts, out, p)
+            if p > out.len {
+                return out.len + 1
+            }
+            p = kf_pack_gvar_deltas(dy_all[0..tot_pts], tot_pts, out, p)
+            if p > out.len {
+                return out.len + 1
+            }
+            active_sizes[ak] = p - dstart
+            let hp = gstart + 4 + ak * 4
+            kf_wr_u16(out, hp, active_sizes[ak] as u16)
+            kf_wr_u16(out, hp + 2, ridx as u16) // shared tuple index
+            ak += 1
+        }
+        oi += 1
+    }
+    kf_wr_u32(out, offs_off + out_ng * 4, (p - data_arr_off) as u32)
+    return p
+}
+
 func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     let ng = doc.glyph_count as usize
     if ng == 0 || !ValidateDNA(&doc.dna) {
         return EncodeResult.{ len: 0, err: KF_ERR_BAD_METRICS }
     }
-    let ntables: usize = 11
+    let n_axes = doc.dna.axis_count as usize
+    var reg_axes: [16]usize
+    var reg_poles: [16]i32
+    var n_reg: usize = 0
+    if n_axes > 0 {
+        var rai: usize = 0
+        while rai < n_axes && rai < KF_MAX_AXES {
+            let ax = doc.dna.axes[rai]
+            if ax.min_val < ax.def_val && n_reg < 16 {
+                reg_axes[n_reg] = rai
+                reg_poles[n_reg] = -1
+                n_reg += 1
+            }
+            if ax.max_val > ax.def_val && n_reg < 16 {
+                reg_axes[n_reg] = rai
+                reg_poles[n_reg] = 1
+                n_reg += 1
+            }
+            rai += 1
+        }
+    }
+    let emit_var = n_axes > 0 && n_reg > 0
+    let emit_avar = emit_var && kf_has_avar(doc)
+    var ntables: usize = 11
+    if emit_var {
+        ntables = 15
+        if emit_avar {
+            ntables = 16
+        }
+    }
     let dir_end: usize = 12 + ntables * 16
     if dir_end > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -2836,7 +4302,7 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         }
         gi += 1
     }
-    var recs: [11]TableRec
+    var recs: [16]TableRec
     var pos = dir_end
     // Compute overall bbox, max points/contours, and horizontal metrics.
     var gx0: i16 = 32767i16
@@ -2952,8 +4418,19 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
             last_cp = 0u32
         }
     }
-    // Sorted table tags: OS/2, cmap, glyf, head, hhea, hmtx, kern, loca, maxp, name, post
-    // 0: OS/2 (96 bytes v4)
+    // Sorted table tags: [HVAR], OS/2, [STAT], [avar], cmap, [fvar], glyf, [gvar], head, hhea, hmtx, kern, loca, maxp, name, post
+    var ti_w: usize = 0
+    if emit_var {
+        let hvar_off = pos
+        let hvar_end = kf_write_hvar(doc, order[0..out_ng], out_ng, reg_axes[0..n_reg], reg_poles[0..n_reg], n_reg, out, hvar_off)
+        if hvar_end > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        recs[ti_w] = TableRec.{ tag: kf_tag(72u8, 86u8, 65u8, 82u8), off: hvar_off as u32, len: (hvar_end - hvar_off) as u32 }
+        ti_w += 1
+        pos = kf_pad4(out, hvar_end)
+    }
+    // OS/2 (96 bytes v4)
     let os2_off = pos
     if pos + 96 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -2982,8 +4459,29 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     kf_wr_i16(out, pos + 86, doc.dna.x_height)
     kf_wr_i16(out, pos + 88, doc.dna.cap_height)
     pos += 96
-    recs[0] = TableRec.{ tag: kf_tag(79u8, 83u8, 47u8, 50u8), off: os2_off as u32, len: 96u32 }
-    // 1: cmap (format 4 + format 12)
+    recs[ti_w] = TableRec.{ tag: kf_tag(79u8, 83u8, 47u8, 50u8), off: os2_off as u32, len: 96u32 }
+    ti_w += 1
+    if emit_var {
+        let stat_off = pos
+        let stat_end = kf_write_stat(doc, out, stat_off)
+        if stat_end > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        recs[ti_w] = TableRec.{ tag: kf_tag(83u8, 84u8, 65u8, 84u8), off: stat_off as u32, len: (stat_end - stat_off) as u32 }
+        ti_w += 1
+        pos = kf_pad4(out, stat_end)
+        if emit_avar {
+            let avar_off = pos
+            let avar_end = kf_write_avar(doc, out, avar_off)
+            if avar_end > out.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            recs[ti_w] = TableRec.{ tag: kf_tag(97u8, 118u8, 97u8, 114u8), off: avar_off as u32, len: (avar_end - avar_off) as u32 }
+            ti_w += 1
+            pos = kf_pad4(out, avar_end)
+        }
+    }
+    // cmap (format 4 + format 12)
     var cps: [128]u32
     var gids: [128]u16
     var cn: usize = 0
@@ -3003,9 +4501,20 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     if cmap_end > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
     }
-    recs[1] = TableRec.{ tag: kf_tag(99u8, 109u8, 97u8, 112u8), off: cmap_off as u32, len: (cmap_end - cmap_off) as u32 }
+    recs[ti_w] = TableRec.{ tag: kf_tag(99u8, 109u8, 97u8, 112u8), off: cmap_off as u32, len: (cmap_end - cmap_off) as u32 }
+    ti_w += 1
     pos = kf_pad4(out, cmap_end)
-    // 2: glyf (record offsets for loca)
+    if emit_var {
+        let fvar_off = pos
+        let fvar_end = kf_write_fvar(doc, out, fvar_off)
+        if fvar_end > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        recs[ti_w] = TableRec.{ tag: kf_tag(102u8, 118u8, 97u8, 114u8), off: fvar_off as u32, len: (fvar_end - fvar_off) as u32 }
+        ti_w += 1
+        pos = kf_pad4(out, fvar_end)
+    }
+    // glyf (record offsets for loca)
     var loca_offs: [129]u32
     let glyf_off = pos
     oi = 0
@@ -3021,8 +4530,19 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         oi += 1
     }
     loca_offs[out_ng] = (pos - glyf_off) as u32
-    recs[2] = TableRec.{ tag: kf_tag(103u8, 108u8, 121u8, 102u8), off: glyf_off as u32, len: (pos - glyf_off) as u32 }
-    // 3: head (54 bytes, zero checkSumAdjustment initially)
+    recs[ti_w] = TableRec.{ tag: kf_tag(103u8, 108u8, 121u8, 102u8), off: glyf_off as u32, len: (pos - glyf_off) as u32 }
+    ti_w += 1
+    if emit_var {
+        let gvar_off = pos
+        let gvar_end = kf_write_gvar(doc, order[0..out_ng], out_ng, reg_axes[0..n_reg], reg_poles[0..n_reg], n_reg, out, gvar_off)
+        if gvar_end > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        recs[ti_w] = TableRec.{ tag: kf_tag(103u8, 118u8, 97u8, 114u8), off: gvar_off as u32, len: (gvar_end - gvar_off) as u32 }
+        ti_w += 1
+        pos = kf_pad4(out, gvar_end)
+    }
+    // head (54 bytes, zero checkSumAdjustment initially)
     let head_off = pos
     if pos + 56 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -3044,8 +4564,9 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     kf_wr_u16(out, pos + 46, 8u16)
     kf_wr_i16(out, pos + 50, 1i16) // loca format 1 (long u32 offsets)
     pos += 56
-    recs[3] = TableRec.{ tag: kf_tag(104u8, 101u8, 97u8, 100u8), off: head_off as u32, len: 54u32 }
-    // 4: hhea (36 bytes)
+    recs[ti_w] = TableRec.{ tag: kf_tag(104u8, 101u8, 97u8, 100u8), off: head_off as u32, len: 54u32 }
+    ti_w += 1
+    // hhea (36 bytes)
     let hhea_off = pos
     if pos + 36 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -3066,8 +4587,9 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     kf_wr_i16(out, pos + 18, 1i16)
     kf_wr_u16(out, pos + 34, out_ng as u16)
     pos += 36
-    recs[4] = TableRec.{ tag: kf_tag(104u8, 104u8, 101u8, 97u8), off: hhea_off as u32, len: 36u32 }
-    // 5: hmtx
+    recs[ti_w] = TableRec.{ tag: kf_tag(104u8, 104u8, 101u8, 97u8), off: hhea_off as u32, len: 36u32 }
+    ti_w += 1
+    // hmtx
     let hmtx_off = pos
     if pos + out_ng * 4 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -3084,8 +4606,9 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         oi += 1
     }
     pos += out_ng * 4
-    recs[5] = TableRec.{ tag: kf_tag(104u8, 109u8, 116u8, 120u8), off: hmtx_off as u32, len: (out_ng * 4) as u32 }
-    // 6: kern (format 0, sorted pairs mapped through output GIDs)
+    recs[ti_w] = TableRec.{ tag: kf_tag(104u8, 109u8, 116u8, 120u8), off: hmtx_off as u32, len: (out_ng * 4) as u32 }
+    ti_w += 1
+    // kern (format 0, sorted pairs mapped through output GIDs)
     var kpairs: [64]u32
     var kvals: [64]i16
     var kn: usize = 0
@@ -3141,8 +4664,9 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         ki += 1
     }
     pos = kf_pad4(out, pos + kern_len)
-    recs[6] = TableRec.{ tag: kf_tag(107u8, 101u8, 114u8, 110u8), off: kern_off as u32, len: kern_len as u32 }
-    // 7: loca (format 1: out_ng+1 u32 offsets)
+    recs[ti_w] = TableRec.{ tag: kf_tag(107u8, 101u8, 114u8, 110u8), off: kern_off as u32, len: kern_len as u32 }
+    ti_w += 1
+    // loca (format 1: out_ng+1 u32 offsets)
     let loca_off = pos
     if pos + (out_ng + 1) * 4 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -3153,8 +4677,9 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         oi += 1
     }
     pos += (out_ng + 1) * 4
-    recs[7] = TableRec.{ tag: kf_tag(108u8, 111u8, 99u8, 97u8), off: loca_off as u32, len: ((out_ng + 1) * 4) as u32 }
-    // 8: maxp (v1.0, 32 bytes)
+    recs[ti_w] = TableRec.{ tag: kf_tag(108u8, 111u8, 99u8, 97u8), off: loca_off as u32, len: ((out_ng + 1) * 4) as u32 }
+    ti_w += 1
+    // maxp (v1.0, 32 bytes)
     let maxp_off = pos
     if pos + 32 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -3170,16 +4695,22 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     kf_wr_u16(out, pos + 8, max_cons)
     kf_wr_u16(out, pos + 14, 1u16) // maxZones
     pos += 32
-    recs[8] = TableRec.{ tag: kf_tag(109u8, 97u8, 120u8, 112u8), off: maxp_off as u32, len: 32u32 }
-    // 9: name
+    recs[ti_w] = TableRec.{ tag: kf_tag(109u8, 97u8, 120u8, 112u8), off: maxp_off as u32, len: 32u32 }
+    ti_w += 1
+    // name
     let name_off = pos
-    let name_end = kf_write_name(FamilyName(doc), StyleName(doc), out, name_off)
+    let name_end = if emit_var {
+        kf_write_name_var(doc, out, name_off)
+    } else {
+        kf_write_name(FamilyName(doc), StyleName(doc), out, name_off)
+    }
     if name_end > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
     }
-    recs[9] = TableRec.{ tag: kf_tag(110u8, 97u8, 109u8, 101u8), off: name_off as u32, len: (name_end - name_off) as u32 }
+    recs[ti_w] = TableRec.{ tag: kf_tag(110u8, 97u8, 109u8, 101u8), off: name_off as u32, len: (name_end - name_off) as u32 }
+    ti_w += 1
     pos = kf_pad4(out, name_end)
-    // 10: post (v3.0, 32 bytes)
+    // post (v3.0, 32 bytes)
     let post_off = pos
     if pos + 32 > out.len {
         return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
@@ -3201,7 +4732,8 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     kf_wr_u16(out, pos + 8, 50u16)
     kf_wr_u32(out, pos + 12, (doc.dna.mono_advance > 0i16) as u32)
     pos += 32
-    recs[10] = TableRec.{ tag: kf_tag(112u8, 111u8, 115u8, 116u8), off: post_off as u32, len: 32u32 }
+    recs[ti_w] = TableRec.{ tag: kf_tag(112u8, 111u8, 115u8, 116u8), off: post_off as u32, len: 32u32 }
+    kf_sort_table_recs(recs[0..ntables], ntables)
     // Write SFNT offset table & directory entries with checksums.
     var search: usize = 16
     var esel: u16 = 0u16
@@ -3348,6 +4880,2640 @@ func DecodeWOFF1(woff: []u8, mut out: []mut u8) -> EncodeResult {
         return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
     }
     return EncodeResult.{ len: pos, err: KF_OK }
+}
+
+// ── Pure-Kuda Brotli (RFC 7932) & W3C WOFF 2.0 Encoder/Decoder ───────────────
+// Zero globals, zero heap allocations, <16 KiB fiber stack usage.
+struct KfBrWriter {
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_len: u32,
+    overflow: bool,
+}
+
+func kf_br_wr_bits(w: &mut KfBrWriter, mut out: []mut u8, val: u64, nbits: u32) {
+    if nbits == 0u32 {
+        return
+    }
+    w.bit_buf |= (val << w.bit_len)
+    w.bit_len += nbits
+    while w.bit_len >= 8u32 {
+        if w.byte_pos < out.len {
+            out[w.byte_pos] = (w.bit_buf & 0xffu64) as u8
+        } else {
+            w.overflow = true
+        }
+        w.byte_pos += 1
+        w.bit_buf >>= 8
+        w.bit_len -= 8u32
+    }
+}
+
+func kf_br_wr_align(w: &mut KfBrWriter, mut out: []mut u8) {
+    if w.bit_len > 0u32 {
+        if w.byte_pos < out.len {
+            out[w.byte_pos] = (w.bit_buf & 0xffu64) as u8
+        } else {
+            w.overflow = true
+        }
+        w.byte_pos += 1
+        w.bit_buf = 0u64
+        w.bit_len = 0u32
+    }
+}
+
+struct KfBrReader {
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_len: u32,
+    err: bool,
+}
+
+func kf_br_rd_fill(r: &mut KfBrReader, src: []u8) {
+    while r.bit_len <= 56u32 && r.byte_pos < src.len {
+        r.bit_buf |= ((src[r.byte_pos] as u64) << r.bit_len)
+        r.byte_pos += 1
+        r.bit_len += 8u32
+    }
+}
+
+func kf_br_rd_bits(r: &mut KfBrReader, src: []u8, nbits: u32) -> u64 {
+    if nbits == 0u32 {
+        return 0u64
+    }
+    kf_br_rd_fill(r, src)
+    if r.bit_len < nbits {
+        r.err = true
+        return 0u64
+    }
+    let mask: u64 = (1u64 << nbits) - 1u64
+    let v = r.bit_buf & mask
+    r.bit_buf = r.bit_buf >> nbits
+    r.bit_len -= nbits
+    return v
+}
+
+func kf_br_rd_align(r: &mut KfBrReader) {
+    let rem = r.bit_len & 7u32
+    if rem > 0u32 {
+        r.bit_buf = r.bit_buf >> rem
+        r.bit_len -= rem
+    }
+}
+
+func kf_bit_rev(code: u32, nbits: u32) -> u32 {
+    var r: u32 = 0u32
+    var c = code
+    var i: u32 = 0u32
+    while i < nbits {
+        r = (r << 1) | (c & 1u32)
+        c >>= 1
+        i += 1u32
+    }
+    return r
+}
+
+func kf_br_ins_base(idx: usize) -> usize {
+    var t: [24]u16 = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 8u16, 10u16, 14u16, 18u16, 26u16, 34u16, 50u16, 66u16, 98u16, 130u16, 194u16, 322u16, 578u16, 1090u16, 2114u16, 6210u16, 22594u16]
+    return t[idx] as usize
+}
+
+func kf_br_ins_extra(idx: usize) -> u32 {
+    var t: [24]u8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 12u8, 14u8, 24u8]
+    return t[idx] as u32
+}
+
+func kf_br_copy_base(idx: usize) -> usize {
+    var t: [24]u16 = [2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 12u16, 14u16, 18u16, 22u16, 30u16, 38u16, 54u16, 70u16, 102u16, 134u16, 198u16, 326u16, 582u16, 1094u16, 2118u16]
+    return t[idx] as usize
+}
+
+func kf_br_copy_extra(idx: usize) -> u32 {
+    var t: [24]u8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 24u8]
+    return t[idx] as u32
+}
+
+func kf_br_ins_code(val: usize) -> usize {
+    var i: usize = 0
+    while i < 23 {
+        if val < kf_br_ins_base(i + 1) {
+            return i
+        }
+        i += 1
+    }
+    return 23
+}
+
+func kf_br_copy_code(val: usize) -> usize {
+    var i: usize = 0
+    while i < 23 {
+        if val < kf_br_copy_base(i + 1) {
+            return i
+        }
+        i += 1
+    }
+    return 23
+}
+
+func kf_br_encode_cmd(ins_idx: usize, copy_idx: usize, dist_zero: bool) -> usize {
+    var cell: usize = 0
+    if dist_zero && ins_idx < 8 && copy_idx < 8 {
+        cell = 0
+    } else if dist_zero && ins_idx < 8 && copy_idx < 16 {
+        cell = 1
+    } else if ins_idx < 8 && copy_idx < 8 {
+        cell = 2
+    } else if ins_idx < 8 && copy_idx < 16 {
+        cell = 3
+    } else if ins_idx < 16 && copy_idx < 8 {
+        cell = 4
+    } else if ins_idx < 16 && copy_idx < 16 {
+        cell = 5
+    } else if ins_idx < 8 && copy_idx >= 16 {
+        cell = 6
+    } else if ins_idx >= 16 && copy_idx < 8 {
+        cell = 7
+    } else if ins_idx < 16 && copy_idx >= 16 {
+        cell = 8
+    } else if ins_idx >= 16 && copy_idx < 16 {
+        cell = 9
+    } else {
+        cell = 10
+    }
+    return (cell << 6) | ((ins_idx & 7) << 3) | (copy_idx & 7)
+}
+
+func kf_br_decode_cmd(cmd: usize, ins_idx_out: &mut usize, copy_idx_out: &mut usize, dz_out: &mut bool) {
+    let cell = cmd >> 6
+    var ib: usize = 0
+    var cb: usize = 0
+    var dz = false
+    if cell == 0 {
+        ib = 0
+        cb = 0
+        dz = true
+    } else if cell == 1 {
+        ib = 0
+        cb = 8
+        dz = true
+    } else if cell == 2 {
+        ib = 0
+        cb = 0
+    } else if cell == 3 {
+        ib = 0
+        cb = 8
+    } else if cell == 4 {
+        ib = 8
+        cb = 0
+    } else if cell == 5 {
+        ib = 8
+        cb = 8
+    } else if cell == 6 {
+        ib = 0
+        cb = 16
+    } else if cell == 7 {
+        ib = 16
+        cb = 0
+    } else if cell == 8 {
+        ib = 8
+        cb = 16
+    } else if cell == 9 {
+        ib = 16
+        cb = 8
+    } else {
+        ib = 16
+        cb = 16
+    }
+    * ins_idx_out = ib + ((cmd >> 3) & 7)
+    * copy_idx_out = cb + (cmd & 7)
+    * dz_out = dz
+}
+
+// Compute distance code + extra bits (NPOSTFIX=0, NDIRECT=0) for dist >= 1.
+func kf_br_encode_dist(dist: usize, d0: usize, d1: usize, d2: usize, d3: usize, dcode_out: &mut usize, extra_out: &mut u64, nbits_out: &mut u32) {
+    if dist == d0 {
+        *dcode_out = 0
+        * extra_out = 0u64
+        * nbits_out = 0u32
+        return
+    }
+    if dist == d1 {
+        *dcode_out = 1
+        * extra_out = 0u64
+        * nbits_out = 0u32
+        return
+    }
+    if dist == d2 {
+        *dcode_out = 2
+        * extra_out = 0u64
+        * nbits_out = 0u32
+        return
+    }
+    if dist == d3 {
+        *dcode_out = 3
+        * extra_out = 0u64
+        * nbits_out = 0u32
+        return
+    }
+    let dm1 = dist - 1
+    var n_extra: u32 = 1u32
+    while n_extra < 24u32 {
+        let base = ((2usize << n_extra) - 4)
+        let top = ((4usize << n_extra) - 4)
+        if dm1 >= base && dm1 < top {
+            let rem = dm1 - base
+            let half = 1usize << n_extra
+            if rem < half {
+                *dcode_out = 16 + ((n_extra - 1u32) as usize) * 2
+                * extra_out = rem as u64
+            } else {
+                *dcode_out = 16 + ((n_extra - 1u32) as usize) * 2 + 1
+                * extra_out = (rem - half) as u64
+            }
+            * nbits_out = n_extra
+            return
+        }
+        n_extra += 1u32
+    }
+    * dcode_out = 16
+    * extra_out = 0u64
+    * nbits_out = 1u32
+}
+
+// Build length-limited canonical Huffman codes from freqs[0..n] (max_bits <= 15).
+// Uses package-free bounded heuristic + exact Kraft sum adjustment (guaranteed valid).
+func kf_huff_build(freqs: []u32, n: usize, max_bits: u32, mut lens: []mut u8, mut codes: []mut u16) -> usize {
+    var i: usize = 0
+    var active: usize = 0
+    var total_freq: u64 = 0u64
+    while i < n {
+        lens[i] = 0u8
+        codes[i] = 0u16
+        if freqs[i] > 0u32 {
+            active += 1
+            total_freq += freqs[i] as u64
+        }
+        i += 1
+    }
+    if active == 0 {
+        return 0
+    }
+    if active == 1 {
+        i = 0
+        while i < n {
+            if freqs[i] > 0u32 {
+                lens[i] = 1u8
+                codes[i] = 0u16
+                break
+            }
+            i += 1
+        }
+        return 1
+    }
+    // Initial length estimate from log2(total_freq / freq), clamped to [1, max_bits].
+    let max_kraft: u64 = 1u64 << max_bits
+    var kraft: u64 = 0u64
+    i = 0
+    while i < n {
+        if freqs[i] > 0u32 {
+            var l: u32 = 1u32
+            let f = freqs[i] as u64
+            while l < max_bits && (f << l) < total_freq {
+                l += 1u32
+            }
+            lens[i] = l as u8
+            kraft += 1u64 << (max_bits - l)
+        }
+        i += 1
+    }
+    // Reduce Kraft sum if oversubscribed by lengthening lowest-frequency symbols.
+    var guard_it: usize = 0
+    while kraft > max_kraft && guard_it < 10000 {
+        var best_i: usize = n
+        var best_f: u32 = 0xffffffffu32
+        var best_l: u8 = max_bits as u8
+        i = 0
+        while i < n {
+            if lens[i] > 0u8 && (lens[i] as u32) < max_bits {
+                if freqs[i] < best_f || (freqs[i] == best_f && lens[i] > best_l) {
+                    best_f = freqs[i]
+                    best_l = lens[i]
+                    best_i = i
+                }
+            }
+            i += 1
+        }
+        if best_i == n {
+            break
+        }
+        let ol = lens[best_i] as u32
+        kraft -= 1u64 << (max_bits - ol - 1u32)
+        lens[best_i] = (ol + 1u32) as u8
+        guard_it += 1
+    }
+    // If undersubscribed, shorten highest-frequency symbols while keeping kraft <= max_kraft.
+    guard_it = 0
+    while kraft < max_kraft && guard_it < 10000 {
+        let slack = max_kraft - kraft
+        var best_i: usize = n
+        var best_f: u32 = 0u32
+        var best_l: u8 = 0u8
+        i = 0
+        while i < n {
+            let l = lens[i] as u32
+            if l > 1u32 {
+                let inc = 1u64 << (max_bits - l)
+                if inc <= slack && (freqs[i] > best_f || (freqs[i] == best_f && l > (best_l as u32))) {
+                    best_f = freqs[i]
+                    best_l = lens[i]
+                    best_i = i
+                }
+            }
+            i += 1
+        }
+        if best_i == n {
+            break
+        }
+        let ol = lens[best_i] as u32
+        kraft += 1u64 << (max_bits - ol)
+        lens[best_i] = (ol - 1u32) as u8
+        guard_it += 1
+    }
+    // Canonical code assignment (bit-reversed LSB-first for RFC 7932).
+    var bl_count: [16]u32
+    var next_code: [16]u32
+    i = 0
+    while i < 16 {
+        bl_count[i] = 0u32
+        next_code[i] = 0u32
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if lens[i] > 0u8 {
+            bl_count[lens[i] as usize] += 1u32
+        }
+        i += 1
+    }
+    var c: u32 = 0u32
+    var b: usize = 1
+    while b <= (max_bits as usize) {
+        c = (c + bl_count[b - 1]) << 1
+        next_code[b] = c
+        b += 1
+    }
+    i = 0
+    while i < n {
+        let l = lens[i] as usize
+        if l > 0 {
+            let raw = next_code[l]
+            next_code[l] = raw + 1u32
+            codes[i] = kf_bit_rev(raw, l as u32) as u16
+        }
+        i += 1
+    }
+    return active
+}
+
+func kf_br_cl_order(idx: usize) -> usize {
+    var ord: [18]u8 = [1u8, 2u8, 3u8, 4u8, 0u8, 5u8, 17u8, 6u8, 16u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    return ord[idx] as usize
+}
+
+// RFC 7932 §3.5 code-length-of-code-length table (LSB-first).
+func kf_br_wr_cl_sym(w: &mut KfBrWriter, mut out: []mut u8, sym: u8) {
+    if sym == 0u8 {
+        kf_br_wr_bits(w, out, 0u64, 2u32) // 00
+    } else if sym == 4u8 {
+        kf_br_wr_bits(w, out, 1u64, 2u32) // 01
+    } else if sym == 3u8 {
+        kf_br_wr_bits(w, out, 2u64, 2u32) // 10
+    } else if sym == 2u8 {
+        kf_br_wr_bits(w, out, 3u64, 3u32) // 011
+    } else if sym == 1u8 {
+        kf_br_wr_bits(w, out, 7u64, 4u32) // 0111
+    } else {
+        kf_br_wr_bits(w, out, 15u64, 4u32) // 1111 (sym == 5)
+    }
+}
+
+func kf_br_rd_cl_sym(r: &mut KfBrReader, src: []u8) -> u8 {
+    let b0 = kf_br_rd_bits(r, src, 2u32)
+    if b0 == 0u64 {
+        return 0u8
+    }
+    if b0 == 1u64 {
+        return 4u8
+    }
+    if b0 == 2u64 {
+        return 3u8
+    }
+    let b2 = kf_br_rd_bits(r, src, 1u32)
+    let bits3 = b0 | (b2 << 2)
+    if bits3 == 3u64 {
+        return 2u8
+    }
+    let b3 = kf_br_rd_bits(r, src, 1u32)
+    let bits4 = bits3 | (b3 << 3)
+    if bits4 == 7u64 {
+        return 1u8
+    }
+    if bits4 == 15u64 {
+        return 5u8
+    }
+    r.err = true
+    return 0u8
+}
+
+// Emit RFC 7932 prefix code (simple for 1..4 active symbols, complex for >4).
+func kf_br_wr_prefix_code(w: &mut KfBrWriter, mut out: []mut u8, lens: []u8, n: usize, alpha_bits: u32) {
+    var syms: [4]usize
+    var active: usize = 0
+    var i: usize = 0
+    while i < n {
+        if lens[i] > 0u8 {
+            if active < 4 {
+                syms[active] = i
+            }
+            active += 1
+        }
+        i += 1
+    }
+    if active == 0 {
+        kf_br_wr_bits(w, out, 1u64, 2u32) // simple
+        kf_br_wr_bits(w, out, 0u64, 2u32) // 1 sym
+        kf_br_wr_bits(w, out, 0u64, alpha_bits)
+        return
+    }
+    if active <= 4 {
+        // Simple prefix code: HSkip=1, NSYM-1, symbols (sorted by length then value).
+        if active == 4 {
+            // Sort syms by (lens[sym], sym).
+            var a: usize = 0
+            while a < 4 {
+                var b = a + 1
+                while b < 4 {
+                    if lens[syms[b]] < lens[syms[a]] || (lens[syms[b]] == lens[syms[a]] && syms[b] < syms[a]) {
+                        let tmp = syms[a]
+                        syms[a] = syms[b]
+                        syms[b] = tmp
+                    }
+                    b += 1
+                }
+                a += 1
+            }
+            let tree_sel: u64 = if lens[syms[0]] == 1u8 {
+                1u64
+            } else {
+                0u64
+            }
+            kf_br_wr_bits(w, out, 1u64, 2u32)
+            kf_br_wr_bits(w, out, 3u64, 2u32)
+            kf_br_wr_bits(w, out, syms[0] as u64, alpha_bits)
+            kf_br_wr_bits(w, out, syms[1] as u64, alpha_bits)
+            kf_br_wr_bits(w, out, syms[2] as u64, alpha_bits)
+            kf_br_wr_bits(w, out, syms[3] as u64, alpha_bits)
+            kf_br_wr_bits(w, out, tree_sel, 1u32)
+            return
+        }
+        if active == 3 {
+            // First symbol MUST be the length-1 symbol.
+            if lens[syms[1]] == 1u8 {
+                let tmp = syms[0]
+                syms[0] = syms[1]
+                syms[1] = tmp
+            } else if lens[syms[2]] == 1u8 {
+                let tmp = syms[0]
+                syms[0] = syms[2]
+                syms[2] = tmp
+            }
+        }
+        kf_br_wr_bits(w, out, 1u64, 2u32)
+        kf_br_wr_bits(w, out, (active - 1) as u64, 2u32)
+        i = 0
+        while i < active {
+            kf_br_wr_bits(w, out, syms[i] as u64, alpha_bits)
+            i += 1
+        }
+        return
+    }
+    // Complex prefix code: HSkip = 0, code-length Huffman tree over 0..15.
+    var cl_freq: [18]u32
+    var cl_len: [18]u8
+    var cl_code: [18]u16
+    i = 0
+    while i < 18 {
+        cl_freq[i] = 0u32
+        i += 1
+    }
+    var last_nz = n
+    while last_nz > 0 && lens[last_nz - 1] == 0u8 {
+        last_nz -= 1
+    }
+    i = 0
+    while i < last_nz {
+        cl_freq[lens[i] as usize] += 1u32
+        i += 1
+    }
+    var cl_active: usize = 0
+    i = 0
+    while i < 18 {
+        if cl_freq[i] > 0u32 {
+            cl_active += 1
+        }
+        i += 1
+    }
+    if cl_active == 1 {
+        // Ensure at least 2 CL codes so space hits 0 cleanly.
+        if cl_freq[0] == 0u32 {
+            cl_freq[0] = 1u32
+        } else {
+            cl_freq[1] = 1u32
+        }
+    }
+    let _ = kf_huff_build(cl_freq, 18, 5u32, cl_len, cl_code)
+    kf_br_wr_bits(w, out, 0u64, 2u32) // HSkip = 0
+    var cl_last: usize = 18
+    while cl_last > 1 && cl_len[kf_br_cl_order(cl_last - 1)] == 0u8 {
+        cl_last -= 1
+    }
+    var space: i32 = 32
+    i = 0
+    while i < cl_last && space > 0 {
+        let sym = kf_br_cl_order(i)
+        let l = cl_len[sym]
+        kf_br_wr_cl_sym(w, out, l)
+        if l > 0u8 {
+            space -= (32 >> l) as i32
+        }
+        i += 1
+    }
+    // Emit raw symbol code lengths up to last_nz.
+    i = 0
+    while i < last_nz {
+        let l = lens[i] as usize
+        kf_br_wr_bits(w, out, cl_code[l] as u64, cl_len[l] as u32)
+        i += 1
+    }
+}
+
+struct KfHuffDec {
+    count: [16]u16,
+    off: [16]u16,
+    syms: [704]u16,
+    max_len: u32,
+}
+
+func kf_huff_dec_build(dec: &mut KfHuffDec, lens: []u8, n: usize) -> bool {
+    var i: usize = 0
+    while i < 16 {
+        dec.count[i] = 0u16
+        dec.off[i] = 0u16
+        i += 1
+    }
+    var max_l: u32 = 0u32
+    var active: usize = 0
+    i = 0
+    while i < n {
+        let l = lens[i] as usize
+        if l > 15 {
+            return false
+        }
+        if l > 0 {
+            dec.count[l] += 1u16
+            active += 1
+            if (l as u32) > max_l {
+                max_l = l as u32
+            }
+        }
+        i += 1
+    }
+    if active == 0 {
+        dec.max_len = 0u32
+        return false
+    }
+    var sum: u16 = 0u16
+    var b: usize = 1
+    while b <= 15 {
+        dec.off[b] = sum
+        sum += dec.count[b]
+        b += 1
+    }
+    var next_off: [16]u16
+    b = 0
+    while b < 16 {
+        next_off[b] = dec.off[b]
+        b += 1
+    }
+    i = 0
+    while i < n {
+        let l = lens[i] as usize
+        if l > 0 {
+            dec.syms[next_off[l] as usize] = i as u16
+            next_off[l] += 1u16
+        }
+        i += 1
+    }
+    dec.max_len = max_l
+    return true
+}
+
+func kf_huff_dec_sym(dec: &KfHuffDec, r: &mut KfBrReader, src: []u8) -> usize {
+    if dec.max_len == 0u32 {
+        r.err = true
+        return 0
+    }
+    var code: u32 = 0u32
+    var first: u32 = 0u32
+    var l: usize = 1
+    while l <= (dec.max_len as usize) {
+        let bit = kf_br_rd_bits(r, src, 1u32) as u32
+        if r.err {
+            return 0
+        }
+        code = (code << 1) | bit
+        let cnt = dec.count[l] as u32
+        if code >= first && (code - first) < cnt {
+            let idx = (dec.off[l] as u32) + (code - first)
+            return dec.syms[idx as usize] as usize
+        }
+        first = (first + cnt) << 1
+        l += 1
+    }
+    r.err = true
+    return 0
+}
+
+func kf_br_rd_prefix_code(r: &mut KfBrReader, src: []u8, dec: &mut KfHuffDec, n: usize, alpha_bits: u32) -> bool {
+    var lens: [704]u8
+    var i: usize = 0
+    while i < n {
+        lens[i] = 0u8
+        i += 1
+    }
+    let hskip = kf_br_rd_bits(r, src, 2u32) as usize
+    if r.err {
+        return false
+    }
+    if hskip == 1 {
+        let nsym = (kf_br_rd_bits(r, src, 2u32) as usize) + 1
+        var syms: [4]usize
+        i = 0
+        while i < nsym {
+            syms[i] = kf_br_rd_bits(r, src, alpha_bits) as usize
+            if r.err || syms[i] >= n {
+                return false
+            }
+            i += 1
+        }
+        if nsym == 1 {
+            dec.max_len = 0u32
+            dec.syms[0] = syms[0] as u16
+            dec.count[0] = 1u16
+            return true
+        }
+        if nsym == 2 {
+            lens[syms[0]] = 1u8
+            lens[syms[1]] = 1u8
+        } else if nsym == 3 {
+            lens[syms[0]] = 1u8
+            lens[syms[1]] = 2u8
+            lens[syms[2]] = 2u8
+        } else {
+            let sel = kf_br_rd_bits(r, src, 1u32)
+            if sel == 0u64 {
+                lens[syms[0]] = 2u8
+                lens[syms[1]] = 2u8
+                lens[syms[2]] = 2u8
+                lens[syms[3]] = 2u8
+            } else {
+                lens[syms[0]] = 1u8
+                lens[syms[1]] = 2u8
+                lens[syms[2]] = 3u8
+                lens[syms[3]] = 3u8
+            }
+        }
+        return kf_huff_dec_build(dec, lens[0..n], n)
+    }
+    // Complex prefix code.
+    var cl_lens: [18]u8
+    i = 0
+    while i < 18 {
+        cl_lens[i] = 0u8
+        i += 1
+    }
+    var space: i32 = 32
+    var num_codes: usize = 0
+    var single_cl: usize = 0
+    i = hskip
+    while i < 18 && space > 0 {
+        let sym = kf_br_cl_order(i)
+        let l = kf_br_rd_cl_sym(r, src)
+        if r.err {
+            return false
+        }
+        cl_lens[sym] = l
+        if l > 0u8 {
+            space -= (32 >> l) as i32
+            num_codes += 1
+            single_cl = sym
+        }
+        i += 1
+    }
+    if num_codes == 0 || (num_codes == 1 && cl_lens[single_cl] != 1u8) || (num_codes > 1 && space != 0) {
+        return false
+    }
+    var cl_dec: KfHuffDec
+    if num_codes > 1 && !kf_huff_dec_build(&mut cl_dec, cl_lens, 18) {
+        return false
+    }
+    var sym_idx: usize = 0
+    var prev_len: u8 = 8u8
+    var repeat: usize = 0
+    var repeat_code: usize = 0
+    space = 32768
+    while sym_idx < n && space > 0 {
+        var cs: usize = single_cl
+        if num_codes > 1 {
+            cs = kf_huff_dec_sym(&cl_dec, r, src)
+            if r.err {
+                return false
+            }
+        }
+        if cs < 16 {
+            repeat = 0
+            lens[sym_idx] = cs as u8
+            if cs != 0 {
+                prev_len = cs as u8
+                space -= 32768 >> cs
+            }
+            sym_idx += 1
+        } else {
+            let extra_bits: u32 = if cs == 16 {
+                2u32
+            } else {
+                3u32
+            }
+            let new_len: u8 = if cs == 16 {
+                prev_len
+            } else {
+                0u8
+            }
+            if repeat_code != cs {
+                repeat = 0
+                repeat_code = cs
+            }
+            let old_rep = repeat
+            if repeat > 0 {
+                repeat -= 2
+                repeat = repeat << extra_bits
+            }
+            repeat += (kf_br_rd_bits(r, src, extra_bits) as usize) + 3
+            if r.err {
+                return false
+            }
+            let delta = repeat - old_rep
+            if sym_idx + delta > n {
+                return false
+            }
+            var k: usize = 0
+            while k < delta {
+                lens[sym_idx] = new_len
+                if new_len != 0u8 {
+                    space -= 32768 >> new_len
+                }
+                sym_idx += 1
+                k += 1
+            }
+        }
+    }
+    if space != 0 {
+        return false
+    }
+    return kf_huff_dec_build(dec, lens[0..n], n)
+}
+
+func kf_br_rd_sym_fast(dec: &KfHuffDec, r: &mut KfBrReader, src: []u8) -> usize {
+    if dec.max_len == 0u32 {
+        return dec.syms[0] as usize
+    }
+    return kf_huff_dec_sym(dec, r, src)
+}
+
+func kf_br_hash4(src: []u8, pos: usize) -> usize {
+    let v = (src[pos] as u32) | ((src[pos + 1] as u32) << 8) | ((src[pos + 2] as u32) << 16) | ((src[pos + 3] as u32) << 24)
+    return (((v * 0x1e35a7bdu32) >> 22) & 1023u32) as usize
+}
+
+// Pure-Kuda RFC 7932 Brotli compressor (LZ77 + canonical Huffman, uncompressed fallback).
+func BrotliCompress(src: []u8, mut out: []mut u8) -> EncodeResult {
+    if src.len == 0 {
+        if out.len < 1 {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        out[0] = 0x06u8 // WBITS=16 (0), ISLAST=1 (1), ISLASTEMPTY=1 (1) -> 0b00000110 = 0x06
+        return EncodeResult.{ len: 1, err: KF_OK }
+    }
+    // For single chunk <= 65536 bytes, attempt LZ77 + Huffman compressed meta-block.
+    if src.len <= 65536 && src.len >= 32 {
+        var head: [1024]i32
+        var lit_freq: [256]u32
+        var cmd_freq: [704]u32
+        var dist_freq: [64]u32
+        var hi: usize = 0
+        while hi < 1024 {
+            head[hi] = -1
+            hi += 1
+        }
+        hi = 0
+        while hi < 256 {
+            lit_freq[hi] = 0u32
+            hi += 1
+        }
+        hi = 0
+        while hi < 704 {
+            cmd_freq[hi] = 0u32
+            hi += 1
+        }
+        hi = 0
+        while hi < 64 {
+            dist_freq[hi] = 0u32
+            hi += 1
+        }
+        // Pass 1: LZ77 match scan & histogram accumulation.
+        var d0: usize = 4
+        var d1: usize = 11
+        var d2: usize = 15
+        var d3: usize = 16
+        var pos: usize = 0
+        var lit_start: usize = 0
+        while pos + 4 <= src.len {
+            let h = kf_br_hash4(src, pos)
+            let prev = head[h]
+            head[h] = pos as i32
+            var match_len: usize = 0
+            var match_dist: usize = 0
+            if prev >= 0 && pos - (prev as usize) <= 65535 && pos - (prev as usize) >= 1 {
+                let mp = prev as usize
+                if src[mp] == src[pos] && src[mp + 1] == src[pos + 1] && src[mp + 2] == src[pos + 2] && src[mp + 3] == src[pos + 3] {
+                    match_len = 4
+                    while pos + match_len < src.len && src[mp + match_len] == src[pos + match_len] && match_len < 2117 {
+                        match_len += 1
+                    }
+                    match_dist = pos - mp
+                }
+            }
+            if match_len >= 4 {
+                let ins_len = pos - lit_start
+                let ic = kf_br_ins_code(ins_len)
+                let cc = kf_br_copy_code(match_len)
+                let is_dz = match_dist == d0 && ic < 8 && cc < 16
+                let cmd = kf_br_encode_cmd(ic, cc, is_dz)
+                cmd_freq[cmd] += 1u32
+                var li = lit_start
+                while li < pos {
+                    lit_freq[src[li] as usize] += 1u32
+                    li += 1
+                }
+                if !is_dz {
+                    var dc: usize = 0
+                    var ex: u64 = 0u64
+                    var nb: u32 = 0u32
+                    kf_br_encode_dist(match_dist, d0, d1, d2, d3, &mut dc, &mut ex, &mut nb)
+                    dist_freq[dc] += 1u32
+                    if dc != 0 {
+                        d3 = d2
+                        d2 = d1
+                        d1 = d0
+                        d0 = match_dist
+                    }
+                }
+                pos += match_len
+                lit_start = pos
+            } else {
+                pos += 1
+            }
+        }
+        if lit_start < src.len {
+            let ins_len = src.len - lit_start
+            let ic = kf_br_ins_code(ins_len)
+            let cmd = kf_br_encode_cmd(ic, 0, true)
+            cmd_freq[cmd] += 1u32
+            var li = lit_start
+            while li < src.len {
+                lit_freq[src[li] as usize] += 1u32
+                li += 1
+            }
+        }
+        var lit_len: [256]u8
+        var lit_code: [256]u16
+        var cmd_len: [704]u8
+        var cmd_code: [704]u16
+        var dist_len: [64]u8
+        var dist_code: [64]u16
+        let lit_act = kf_huff_build(lit_freq, 256, 15u32, lit_len, lit_code)
+        let cmd_act = kf_huff_build(cmd_freq, 704, 15u32, cmd_len, cmd_code)
+        let dist_act = kf_huff_build(dist_freq, 64, 15u32, dist_len, dist_code)
+        // Pass 2: emit RFC 7932 stream.
+        var w = KfBrWriter.{ byte_pos: 0, bit_buf: 0u64, bit_len: 0u32, overflow: false }
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // WBITS = 16
+        kf_br_wr_bits(&mut w, out, 1u64, 1u32) // ISLAST = 1
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // ISLASTEMPTY = 0
+        kf_br_wr_bits(&mut w, out, 0u64, 2u32) // MNIBBLES = 4
+        kf_br_wr_bits(&mut w, out, (src.len - 1) as u64, 16u32)
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // NBLTYPESL = 1
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // NBLTYPESI = 1
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // NBLTYPESD = 1
+        kf_br_wr_bits(&mut w, out, 0u64, 2u32) // NPOSTFIX = 0
+        kf_br_wr_bits(&mut w, out, 0u64, 4u32) // NDIRECT = 0
+        kf_br_wr_bits(&mut w, out, 0u64, 2u32) // context mode LSB6
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // NTREESL = 1
+        kf_br_wr_bits(&mut w, out, 0u64, 1u32) // NTREESD = 1
+        kf_br_wr_prefix_code(&mut w, out, lit_len, 256, 8u32)
+        kf_br_wr_prefix_code(&mut w, out, cmd_len, 704, 10u32)
+        kf_br_wr_prefix_code(&mut w, out, dist_len, 64, 6u32)
+        // Per RFC 7932 §3.4, a single-symbol simple prefix code consumes 0 bits per symbol.
+        if lit_act == 1 {
+            var z0: usize = 0
+            while z0 < 256 {
+                lit_len[z0] = 0u8
+                z0 += 1
+            }
+        }
+        if cmd_act == 1 {
+            var z0: usize = 0
+            while z0 < 704 {
+                cmd_len[z0] = 0u8
+                z0 += 1
+            }
+        }
+        if dist_act == 1 {
+            var z0: usize = 0
+            while z0 < 64 {
+                dist_len[z0] = 0u8
+                z0 += 1
+            }
+        }
+        // Re-run identical LZ77 scan to emit commands.
+        hi = 0
+        while hi < 1024 {
+            head[hi] = -1
+            hi += 1
+        }
+        d0 = 4
+        d1 = 11
+        d2 = 15
+        d3 = 16
+        pos = 0
+        lit_start = 0
+        while pos + 4 <= src.len {
+            let h = kf_br_hash4(src, pos)
+            let prev = head[h]
+            head[h] = pos as i32
+            var match_len: usize = 0
+            var match_dist: usize = 0
+            if prev >= 0 && pos - (prev as usize) <= 65535 && pos - (prev as usize) >= 1 {
+                let mp = prev as usize
+                if src[mp] == src[pos] && src[mp + 1] == src[pos + 1] && src[mp + 2] == src[pos + 2] && src[mp + 3] == src[pos + 3] {
+                    match_len = 4
+                    while pos + match_len < src.len && src[mp + match_len] == src[pos + match_len] && match_len < 2117 {
+                        match_len += 1
+                    }
+                    match_dist = pos - mp
+                }
+            }
+            if match_len >= 4 {
+                let ins_len = pos - lit_start
+                let ic = kf_br_ins_code(ins_len)
+                let cc = kf_br_copy_code(match_len)
+                let is_dz = match_dist == d0 && ic < 8 && cc < 16
+                let cmd = kf_br_encode_cmd(ic, cc, is_dz)
+                kf_br_wr_bits(&mut w, out, cmd_code[cmd] as u64, cmd_len[cmd] as u32)
+                kf_br_wr_bits(&mut w, out, (ins_len - kf_br_ins_base(ic)) as u64, kf_br_ins_extra(ic))
+                kf_br_wr_bits(&mut w, out, (match_len - kf_br_copy_base(cc)) as u64, kf_br_copy_extra(cc))
+                var li = lit_start
+                while li < pos {
+                    let b = src[li] as usize
+                    kf_br_wr_bits(&mut w, out, lit_code[b] as u64, lit_len[b] as u32)
+                    li += 1
+                }
+                if !is_dz {
+                    var dc: usize = 0
+                    var ex: u64 = 0u64
+                    var nb: u32 = 0u32
+                    kf_br_encode_dist(match_dist, d0, d1, d2, d3, &mut dc, &mut ex, &mut nb)
+                    kf_br_wr_bits(&mut w, out, dist_code[dc] as u64, dist_len[dc] as u32)
+                    kf_br_wr_bits(&mut w, out, ex, nb)
+                    if dc != 0 {
+                        d3 = d2
+                        d2 = d1
+                        d1 = d0
+                        d0 = match_dist
+                    }
+                }
+                pos += match_len
+                lit_start = pos
+            } else {
+                pos += 1
+            }
+        }
+        if lit_start < src.len {
+            let ins_len = src.len - lit_start
+            let ic = kf_br_ins_code(ins_len)
+            let cmd = kf_br_encode_cmd(ic, 0, true)
+            kf_br_wr_bits(&mut w, out, cmd_code[cmd] as u64, cmd_len[cmd] as u32)
+            kf_br_wr_bits(&mut w, out, (ins_len - kf_br_ins_base(ic)) as u64, kf_br_ins_extra(ic))
+            var li = lit_start
+            while li < src.len {
+                let b = src[li] as usize
+                kf_br_wr_bits(&mut w, out, lit_code[b] as u64, lit_len[b] as u32)
+                li += 1
+            }
+        }
+        kf_br_wr_align(&mut w, out)
+        if !w.overflow && w.byte_pos < src.len {
+            return EncodeResult.{ len: w.byte_pos, err: KF_OK }
+        }
+    }
+    // Uncompressed RFC 7932 meta-block fallback (guaranteed <= src.len + 6 * ceil(src.len/65536)).
+    var uw = KfBrWriter.{ byte_pos: 0, bit_buf: 0u64, bit_len: 0u32, overflow: false }
+    kf_br_wr_bits(&mut uw, out, 0u64, 1u32) // WBITS = 16
+    var off: usize = 0
+    while off < src.len {
+        var chunk = src.len - off
+        if chunk > 65536 {
+            chunk = 65536
+        }
+        kf_br_wr_bits(&mut uw, out, 0u64, 1u32) // ISLAST = 0
+        kf_br_wr_bits(&mut uw, out, 0u64, 2u32) // MNIBBLES = 4
+        kf_br_wr_bits(&mut uw, out, (chunk - 1) as u64, 16u32)
+        kf_br_wr_bits(&mut uw, out, 1u64, 1u32) // ISUNCOMPRESSED = 1
+        kf_br_wr_align(&mut uw, out)
+        if uw.byte_pos + chunk > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        var ci: usize = 0
+        while ci < chunk {
+            out[uw.byte_pos + ci] = src[off + ci]
+            ci += 1
+        }
+        uw.byte_pos += chunk
+        off += chunk
+    }
+    kf_br_wr_bits(&mut uw, out, 1u64, 1u32) // ISLAST = 1
+    kf_br_wr_bits(&mut uw, out, 1u64, 1u32) // ISLASTEMPTY = 1
+    kf_br_wr_align(&mut uw, out)
+    if uw.overflow {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    return EncodeResult.{ len: uw.byte_pos, err: KF_OK }
+}
+
+// Pure-Kuda RFC 7932 Brotli decompressor (uncompressed + compressed single-block-type streams).
+func BrotliDecompress(src: []u8, mut out: []mut u8) -> EncodeResult {
+    if src.len == 0 {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    var r = KfBrReader.{ byte_pos: 0, bit_buf: 0u64, bit_len: 0u32, err: false }
+    // Parse WBITS (RFC 7932 §9.1).
+    let b0 = kf_br_rd_bits(&mut r, src, 1u32)
+    if b0 != 0u64 {
+        let b123 = kf_br_rd_bits(&mut r, src, 3u32)
+        if b123 == 0u64 {
+            let b456 = kf_br_rd_bits(&mut r, src, 3u32)
+            if b456 == 1u64 {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+        }
+    }
+    if r.err {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    var out_pos: usize = 0
+    var d0: usize = 4
+    var d1: usize = 11
+    var d2: usize = 15
+    var d3: usize = 16
+    while true {
+        let is_last = kf_br_rd_bits(&mut r, src, 1u32)
+        if r.err {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        if is_last == 1u64 {
+            let is_empty = kf_br_rd_bits(&mut r, src, 1u32)
+            if r.err {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            if is_empty == 1u64 {
+                return EncodeResult.{ len: out_pos, err: KF_OK }
+            }
+        }
+        let mn = kf_br_rd_bits(&mut r, src, 2u32) as usize
+        if r.err {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        if mn == 3 {
+            // Metadata block
+            if kf_br_rd_bits(&mut r, src, 1u32) != 0u64 {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            let mskip = kf_br_rd_bits(&mut r, src, 2u32) as usize
+            var mlen: usize = 0
+            if mskip > 0 {
+                mlen = (kf_br_rd_bits(&mut r, src, (mskip * 8) as u32) as usize) + 1
+            }
+            kf_br_rd_align(&mut r)
+            if r.err || mlen > src.len - r.byte_pos + ((r.bit_len / 8u32) as usize) {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            var k: usize = 0
+            while k < mlen {
+                let _ = kf_br_rd_bits(&mut r, src, 8u32)
+                k += 1
+            }
+            if is_last == 1u64 {
+                return EncodeResult.{ len: out_pos, err: KF_OK }
+            }
+            continue
+        }
+        let nbits_len: u32 = ((mn + 4) * 4) as u32
+        let mlen = (kf_br_rd_bits(&mut r, src, nbits_len) as usize) + 1
+        if r.err {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        if is_last == 0u64 {
+            let is_uncomp = kf_br_rd_bits(&mut r, src, 1u32)
+            if r.err {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            if is_uncomp == 1u64 {
+                kf_br_rd_align(&mut r)
+                if out_pos + mlen > out.len {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+                }
+                var k: usize = 0
+                while k < mlen {
+                    let b = kf_br_rd_bits(&mut r, src, 8u32)
+                    if r.err {
+                        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+                    }
+                    out[out_pos] = b as u8
+                    out_pos += 1
+                    k += 1
+                }
+                continue
+            }
+        }
+        // Compressed meta-block (NBLTYPES = 1, NTREES = 1).
+        let nbl_l = kf_br_rd_bits(&mut r, src, 1u32)
+        let nbl_i = kf_br_rd_bits(&mut r, src, 1u32)
+        let nbl_d = kf_br_rd_bits(&mut r, src, 1u32)
+        let npostfix = kf_br_rd_bits(&mut r, src, 2u32) as u32
+        let ndirect = (kf_br_rd_bits(&mut r, src, 4u32) as usize) << npostfix
+        let _ = kf_br_rd_bits(&mut r, src, 2u32) // context mode
+        let ntrees_l = kf_br_rd_bits(&mut r, src, 1u32)
+        let ntrees_d = kf_br_rd_bits(&mut r, src, 1u32)
+        if r.err || nbl_l != 0u64 || nbl_i != 0u64 || nbl_d != 0u64 || ntrees_l != 0u64 || ntrees_d != 0u64 {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        let dist_alpha = 16 + ndirect + (48usize << npostfix)
+        if dist_alpha > 704 {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        var lit_dec: KfHuffDec
+        var cmd_dec: KfHuffDec
+        var dist_dec: KfHuffDec
+        if !kf_br_rd_prefix_code(&mut r, src, &mut lit_dec, 256, 8u32) {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        if !kf_br_rd_prefix_code(&mut r, src, &mut cmd_dec, 704, 10u32) {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        var da_bits: u32 = 1u32
+        while (1usize << da_bits) < dist_alpha {
+            da_bits += 1u32
+        }
+        if !kf_br_rd_prefix_code(&mut r, src, &mut dist_dec, dist_alpha, da_bits) {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        var written: usize = 0
+        while written < mlen {
+            let cmd = kf_br_rd_sym_fast(&cmd_dec, &mut r, src)
+            if r.err || cmd >= 704 {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            var ii: usize = 0
+            var ci: usize = 0
+            var dz = false
+            kf_br_decode_cmd(cmd, &mut ii, &mut ci, &mut dz)
+            let ins_len = kf_br_ins_base(ii) + (kf_br_rd_bits(&mut r, src, kf_br_ins_extra(ii)) as usize)
+            let copy_len = kf_br_copy_base(ci) + (kf_br_rd_bits(&mut r, src, kf_br_copy_extra(ci)) as usize)
+            if r.err || out_pos + ins_len > out.len || written + ins_len > mlen {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            var k: usize = 0
+            while k < ins_len {
+                let lb = kf_br_rd_sym_fast(&lit_dec, &mut r, src)
+                if r.err || lb >= 256 {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+                }
+                out[out_pos] = lb as u8
+                out_pos += 1
+                written += 1
+                k += 1
+            }
+            if written >= mlen {
+                break
+            }
+            var dist = d0
+            if !dz {
+                let dc = kf_br_rd_sym_fast(&dist_dec, &mut r, src)
+                if r.err || dc >= dist_alpha {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+                }
+                if dc == 0 {
+                    dist = d0
+                } else if dc == 1 {
+                    dist = d1
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                } else if dc == 2 {
+                    dist = d2
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                } else if dc == 3 {
+                    dist = d3
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                } else if dc < 16 {
+                    var base_d = d0
+                    if dc >= 10 {
+                        base_d = d1
+                    }
+                    var off_idx = dc - 4
+                    if dc >= 10 {
+                        off_idx = dc - 10
+                    }
+                    var delta: i32 = 1
+                    if off_idx == 0 {
+                        delta = -1
+                    } else if off_idx == 1 {
+                        delta = 1
+                    } else if off_idx == 2 {
+                        delta = -2
+                    } else if off_idx == 3 {
+                        delta = 2
+                    } else if off_idx == 4 {
+                        delta = -3
+                    } else {
+                        delta = 3
+                    }
+                    let nd = (base_d as i64) + (delta as i64)
+                    if nd <= 0i64 {
+                        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+                    }
+                    dist = nd as usize
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                } else if dc < 16 + ndirect {
+                    dist = dc - 15
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                } else {
+                    let adj = dc - 16 - ndirect
+                    let nbits_d = 1u32 + ((adj >> npostfix) >> 1) as u32
+                    let hcode = (adj >> npostfix) & 1
+                    let lcode = adj & ((1usize << npostfix) - 1)
+                    let ex = kf_br_rd_bits(&mut r, src, nbits_d) as usize
+                    if r.err {
+                        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+                    }
+                    let offset = ((2 + hcode) << nbits_d) - 4
+                    dist = ((offset + ex) << npostfix) + lcode + ndirect + 1
+                    d3 = d2
+                    d2 = d1
+                    d1 = d0
+                    d0 = dist
+                }
+            }
+            if dist == 0 || dist > out_pos || out_pos + copy_len > out.len || written + copy_len > mlen {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            k = 0
+            while k < copy_len {
+                out[out_pos] = out[out_pos - dist]
+                out_pos += 1
+                written += 1
+                k += 1
+            }
+        }
+        if is_last == 1u64 {
+            return EncodeResult.{ len: out_pos, err: KF_OK }
+        }
+    }
+    return EncodeResult.{ len: out_pos, err: KF_OK }
+}
+
+// ── WOFF 2.0 Helpers (UIntBase128, 255UInt16, Known Tags, Transform) ──────────
+func kf_wr_base128(mut out: []mut u8, pos: usize, val: u32) -> usize {
+    var buf: [5]u8
+    var n: usize = 0
+    if val == 0u32 {
+        if pos + 1 > out.len {
+            return out.len + 1
+        }
+        out[pos] = 0u8
+        return pos + 1
+    }
+    var v = val
+    while v > 0u32 {
+        buf[n] = (v & 0x7fu32) as u8
+        v >>= 7
+        n += 1
+    }
+    if pos + n > out.len {
+        return out.len + 1
+    }
+    var p = pos
+    var i = n
+    while i > 0 {
+        i -= 1
+        var b = buf[i]
+        if i > 0 {
+            b |= 0x80u8
+        }
+        out[p] = b
+        p += 1
+    }
+    return p
+}
+
+func kf_rd_base128(src: []u8, pos: &mut usize, ok: &mut bool) -> u32 {
+    var accum: u32 = 0u32
+    var i: usize = 0
+    while i < 5 {
+        if *pos >= src.len {
+            *ok = false
+            return 0u32
+        }
+        let b = src[*pos]
+        * pos += 1
+        if i == 0 && b == 0x80u8 {
+            *ok = false
+            return 0u32
+        }
+        if (accum & 0xfe000000u32) != 0u32 {
+            *ok = false
+            return 0u32
+        }
+        accum = (accum << 7) | ((b & 0x7fu8) as u32)
+        if (b & 0x80u8) == 0u8 {
+            *ok = true
+            return accum
+        }
+        i += 1
+    }
+    * ok = false
+    return 0u32
+}
+
+func kf_wr_255u16(mut out: []mut u8, pos: usize, val: u16) -> usize {
+    if val < 253u16 {
+        if pos + 1 > out.len {
+            return out.len + 1
+        }
+        out[pos] = val as u8
+        return pos + 1
+    }
+    if pos + 3 > out.len {
+        return out.len + 1
+    }
+    out[pos] = 253u8
+    kf_wr_u16(out, pos + 1, val)
+    return pos + 3
+}
+
+func kf_rd_255u16(src: []u8, pos: &mut usize, ok: &mut bool) -> u16 {
+    if *pos >= src.len {
+        *ok = false
+        return 0u16
+    }
+    let code = src[*pos]
+    * pos += 1
+    if code == 253u8 {
+        if *pos + 2 > src.len {
+            *ok = false
+            return 0u16
+        }
+        let v = kf_rd_u16(src, *pos)
+        * pos += 2
+        * ok = true
+        return v
+    }
+    if code == 255u8 {
+        if *pos >= src.len {
+            *ok = false
+            return 0u16
+        }
+        let v = (src[*pos] as u16) + 253u16
+        * pos += 1
+        * ok = true
+        return v
+    }
+    if code == 254u8 {
+        if *pos >= src.len {
+            *ok = false
+            return 0u16
+        }
+        let v = (src[*pos] as u16) + 506u16
+        * pos += 1
+        * ok = true
+        return v
+    }
+    * ok = true
+    return code as u16
+}
+
+func kf_woff2_known_tag(idx: usize) -> u32 {
+    if idx == 0 {
+        return kf_tag(99u8, 109u8, 97u8, 112u8) // cmap
+    }
+    if idx == 1 {
+        return kf_tag(104u8, 101u8, 97u8, 100u8) // head
+    }
+    if idx == 2 {
+        return kf_tag(104u8, 104u8, 101u8, 97u8) // hhea
+    }
+    if idx == 3 {
+        return kf_tag(104u8, 109u8, 116u8, 120u8) // hmtx
+    }
+    if idx == 4 {
+        return kf_tag(109u8, 97u8, 120u8, 112u8) // maxp
+    }
+    if idx == 5 {
+        return kf_tag(110u8, 97u8, 109u8, 101u8) // name
+    }
+    if idx == 6 {
+        return kf_tag(79u8, 83u8, 47u8, 50u8) // OS/2
+    }
+    if idx == 7 {
+        return kf_tag(112u8, 111u8, 115u8, 116u8) // post
+    }
+    if idx == 8 {
+        return kf_tag(99u8, 118u8, 116u8, 32u8) // cvt
+    }
+    if idx == 9 {
+        return kf_tag(102u8, 112u8, 103u8, 109u8) // fpgm
+    }
+    if idx == 10 {
+        return kf_tag(103u8, 108u8, 121u8, 102u8) // glyf
+    }
+    if idx == 11 {
+        return kf_tag(108u8, 111u8, 99u8, 97u8) // loca
+    }
+    if idx == 12 {
+        return kf_tag(112u8, 114u8, 101u8, 112u8) // prep
+    }
+    if idx == 13 {
+        return kf_tag(67u8, 70u8, 70u8, 32u8) // CFF
+    }
+    if idx == 17 {
+        return kf_tag(103u8, 97u8, 115u8, 112u8) // gasp
+    }
+    if idx == 19 {
+        return kf_tag(107u8, 101u8, 114u8, 110u8) // kern
+    }
+    if idx == 26 {
+        return kf_tag(71u8, 68u8, 69u8, 70u8) // GDEF
+    }
+    if idx == 27 {
+        return kf_tag(71u8, 80u8, 79u8, 83u8) // GPOS
+    }
+    if idx == 28 {
+        return kf_tag(71u8, 83u8, 85u8, 66u8) // GSUB
+    }
+    if idx == 39 {
+        return kf_tag(97u8, 118u8, 97u8, 114u8) // avar
+    }
+    if idx == 47 {
+        return kf_tag(102u8, 118u8, 97u8, 114u8) // fvar
+    }
+    if idx == 48 {
+        return kf_tag(103u8, 118u8, 97u8, 114u8) // gvar
+    }
+    return 0u32
+}
+
+func kf_woff2_tag_index(tag: u32) -> i32 {
+    if tag == kf_tag(99u8, 109u8, 97u8, 112u8) {
+        return 0
+    }
+    if tag == kf_tag(104u8, 101u8, 97u8, 100u8) {
+        return 1
+    }
+    if tag == kf_tag(104u8, 104u8, 101u8, 97u8) {
+        return 2
+    }
+    if tag == kf_tag(104u8, 109u8, 116u8, 120u8) {
+        return 3
+    }
+    if tag == kf_tag(109u8, 97u8, 120u8, 112u8) {
+        return 4
+    }
+    if tag == kf_tag(110u8, 97u8, 109u8, 101u8) {
+        return 5
+    }
+    if tag == kf_tag(79u8, 83u8, 47u8, 50u8) {
+        return 6
+    }
+    if tag == kf_tag(112u8, 111u8, 115u8, 116u8) {
+        return 7
+    }
+    if tag == kf_tag(99u8, 118u8, 116u8, 32u8) {
+        return 8
+    }
+    if tag == kf_tag(102u8, 112u8, 103u8, 109u8) {
+        return 9
+    }
+    if tag == kf_tag(103u8, 108u8, 121u8, 102u8) {
+        return 10
+    }
+    if tag == kf_tag(108u8, 111u8, 99u8, 97u8) {
+        return 11
+    }
+    if tag == kf_tag(112u8, 114u8, 101u8, 112u8) {
+        return 12
+    }
+    if tag == kf_tag(67u8, 70u8, 70u8, 32u8) {
+        return 13
+    }
+    if tag == kf_tag(103u8, 97u8, 115u8, 112u8) {
+        return 17
+    }
+    if tag == kf_tag(107u8, 101u8, 114u8, 110u8) {
+        return 19
+    }
+    if tag == kf_tag(71u8, 68u8, 69u8, 70u8) {
+        return 26
+    }
+    if tag == kf_tag(71u8, 80u8, 79u8, 83u8) {
+        return 27
+    }
+    if tag == kf_tag(71u8, 83u8, 85u8, 66u8) {
+        return 28
+    }
+    if tag == kf_tag(97u8, 118u8, 97u8, 114u8) {
+        return 39
+    }
+    if tag == kf_tag(102u8, 118u8, 97u8, 114u8) {
+        return 47
+    }
+    if tag == kf_tag(103u8, 118u8, 97u8, 114u8) {
+        return 48
+    }
+    return 63
+}
+
+func kf_w2_wr_triplet(dx: i32, dy: i32, on_curve: bool, mut tmp: []mut u8, fl_off: usize, gl_off: usize, cap: usize, fpos: &mut usize, gpos: &mut usize) -> bool {
+    var flag_hi: u8 = 0x80u8
+    if on_curve {
+        flag_hi = 0u8
+    }
+    let sx: u8 = if dx >= 0 {
+        1u8
+    } else {
+        0u8
+    }
+    let sy: u8 = if dy >= 0 {
+        1u8
+    } else {
+        0u8
+    }
+    let ax: u32 = (if dx >= 0 {
+        dx
+    } else {
+        -dx
+    }
+    ) as u32
+    let ay: u32 = (if dy >= 0 {
+        dy
+    } else {
+        -dy
+    }
+    ) as u32
+    if *fpos >= cap {
+        return false
+    }
+    if dx == 0 && ay < 1280u32 {
+        if *gpos + 1 > cap {
+            return false
+        }
+        let code = (((ay >> 8) << 1) as u8) | sy
+        tmp[fl_off + *fpos] = flag_hi | code
+        * fpos += 1
+        tmp[gl_off + *gpos] = (ay & 0xffu32) as u8
+        * gpos += 1
+        return true
+    }
+    if dy == 0 && ax < 1280u32 {
+        if *gpos + 1 > cap {
+            return false
+        }
+        let code = 10u8 + (((ax >> 8) << 1) as u8) | sx
+        tmp[fl_off + *fpos] = flag_hi | code
+        * fpos += 1
+        tmp[gl_off + *gpos] = (ax & 0xffu32) as u8
+        * gpos += 1
+        return true
+    }
+    if ax < 4096u32 && ay < 4096u32 {
+        if *gpos + 3 > cap {
+            return false
+        }
+        let code = 120u8 | sx | (sy << 1)
+        tmp[fl_off + *fpos] = flag_hi | code
+        * fpos += 1
+        tmp[gl_off + *gpos] = (ax >> 4) as u8
+        tmp[gl_off + *gpos + 1] = (((ax & 0xfu32) << 4) | (ay >> 8)) as u8
+        tmp[gl_off + *gpos + 2] = (ay & 0xffu32) as u8
+        * gpos += 3
+        return true
+    }
+    if *gpos + 4 > cap {
+        return false
+    }
+    let code = 124u8 | sx | (sy << 1)
+    tmp[fl_off + *fpos] = flag_hi | code
+    * fpos += 1
+    tmp[gl_off + *gpos] = ((ax >> 8) & 0xffu32) as u8
+    tmp[gl_off + *gpos + 1] = (ax & 0xffu32) as u8
+    tmp[gl_off + *gpos + 2] = ((ay >> 8) & 0xffu32) as u8
+    tmp[gl_off + *gpos + 3] = (ay & 0xffu32) as u8
+    * gpos += 4
+    return true
+}
+
+func kf_w2_rd_triplet(fbuf: []u8, fpos: &mut usize, gbuf: []u8, gpos: &mut usize, dx_out: &mut i32, dy_out: &mut i32, on_out: &mut bool) -> bool {
+    if *fpos >= fbuf.len {
+        return false
+    }
+    let raw = fbuf[*fpos]
+    * fpos += 1
+    * on_out = (raw & 0x80u8) == 0u8
+    let f = (raw & 0x7fu8) as u32
+    if f < 10u32 {
+        if *gpos + 1 > gbuf.len {
+            return false
+        }
+        let b0 = gbuf[*gpos] as i32
+        * gpos += 1
+        let mag: i32 = (((f & 14u32) << 7) as i32) + b0
+        * dx_out = 0
+        if (f & 1u32) != 0u32 {
+            *dy_out = mag
+        } else {
+            *dy_out = -mag
+        }
+        return true
+    }
+    if f < 20u32 {
+        if *gpos + 1 > gbuf.len {
+            return false
+        }
+        let b0 = gbuf[*gpos] as i32
+        * gpos += 1
+        let mag: i32 = ((((f - 10u32) & 14u32) << 7) as i32) + b0
+        if (f & 1u32) != 0u32 {
+            *dx_out = mag
+        } else {
+            *dx_out = -mag
+        }
+        * dy_out = 0
+        return true
+    }
+    if f < 84u32 {
+        if *gpos + 1 > gbuf.len {
+            return false
+        }
+        let b0 = (f - 20u32) as i32
+        let b1 = gbuf[*gpos] as i32
+        * gpos += 1
+        let mx: i32 = 1 + (b0 & 0x30) + (b1 >> 4)
+        let my: i32 = 1 + ((b0 & 0x0c) << 2) + (b1 & 0x0f)
+        if (f & 1u32) != 0u32 {
+            *dx_out = mx
+        } else {
+            *dx_out = -mx
+        }
+        if (f & 2u32) != 0u32 {
+            *dy_out = my
+        } else {
+            *dy_out = -my
+        }
+        return true
+    }
+    if f < 120u32 {
+        if *gpos + 2 > gbuf.len {
+            return false
+        }
+        let b0 = (f - 84u32) as i32
+        let t0 = gbuf[*gpos] as i32
+        let t1 = gbuf[*gpos + 1] as i32
+        * gpos += 2
+        let mx: i32 = 1 + ((b0 / 12) << 8) + t0
+        let my: i32 = 1 + (((b0 % 12) >> 2) << 8) + t1
+        if (f & 1u32) != 0u32 {
+            *dx_out = mx
+        } else {
+            *dx_out = -mx
+        }
+        if (f & 2u32) != 0u32 {
+            *dy_out = my
+        } else {
+            *dy_out = -my
+        }
+        return true
+    }
+    if f < 124u32 {
+        if *gpos + 3 > gbuf.len {
+            return false
+        }
+        let t0 = gbuf[*gpos] as i32
+        let t1 = gbuf[*gpos + 1] as i32
+        let t2 = gbuf[*gpos + 2] as i32
+        * gpos += 3
+        let mx: i32 = (t0 << 4) + (t1 >> 4)
+        let my: i32 = ((t1 & 0x0f) << 8) + t2
+        if (f & 1u32) != 0u32 {
+            *dx_out = mx
+        } else {
+            *dx_out = -mx
+        }
+        if (f & 2u32) != 0u32 {
+            *dy_out = my
+        } else {
+            *dy_out = -my
+        }
+        return true
+    }
+    if *gpos + 4 > gbuf.len {
+        return false
+    }
+    let mx: i32 = ((gbuf[*gpos] as i32) << 8) + (gbuf[*gpos + 1] as i32)
+    let my: i32 = ((gbuf[*gpos + 2] as i32) << 8) + (gbuf[*gpos + 3] as i32)
+    * gpos += 4
+    if (f & 1u32) != 0u32 {
+        *dx_out = mx
+    } else {
+        *dx_out = -mx
+    }
+    if (f & 2u32) != 0u32 {
+        *dy_out = my
+    } else {
+        *dy_out = -my
+    }
+    return true
+}
+
+// Transform SFNT glyf+loca into WOFF2 §5.1 7-stream format inside scratch.
+func kf_w2_transform_glyf(ttf: []u8, glyf_off: usize, glyf_len: usize, loca_off: usize, loca_len: usize, ng: usize, loca_fmt: i16, mut dst: []mut u8, mut tmp: []mut u8) -> EncodeResult {
+    // Partition tmp into sub-streams (zero heap, zero globals).
+    if tmp.len < ng * 2 + 256 || dst.len < 36 {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    let cap_sub = tmp.len / 6
+    let nc_off: usize = 0
+    let np_off = nc_off + cap_sub
+    let fl_off = np_off + cap_sub
+    let gl_off = fl_off + cap_sub
+    let co_off = gl_off + cap_sub
+    let bb_off = co_off + cap_sub
+    let in_off = bb_off + (tmp.len - 6 * cap_sub) / 2
+    let in_cap = tmp.len - in_off
+    let bb_cap = in_off - bb_off
+    let bmap_sz = ((ng + 31) >> 5) << 2
+    if nc_off + ng * 2 > np_off || bmap_sz > bb_cap {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    var zi: usize = 0
+    while zi < bmap_sz {
+        tmp[bb_off + zi] = 0u8
+        zi += 1
+    }
+    var np_len: usize = 0
+    var fl_len: usize = 0
+    var gl_len: usize = 0
+    var co_len: usize = 0
+    var bb_len: usize = bmap_sz
+    var in_len: usize = 0
+    var gp: [128]FontPoint
+    var gc: [16]FontContour
+    var gi: usize = 0
+    while gi < ng {
+        var g0: usize = 0
+        var g1: usize = 0
+        if loca_fmt == 0i16 {
+            if loca_off + (gi + 2) * 2 > ttf.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            g0 = (kf_rd_u16(ttf, loca_off + gi * 2) as usize) * 2
+            g1 = (kf_rd_u16(ttf, loca_off + (gi + 1) * 2) as usize) * 2
+        } else {
+            if loca_off + (gi + 2) * 4 > ttf.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            g0 = kf_rd_u32(ttf, loca_off + gi * 4) as usize
+            g1 = kf_rd_u32(ttf, loca_off + (gi + 1) * 4) as usize
+        }
+        if g1 < g0 || g1 > glyf_len || g0 == g1 {
+            kf_wr_i16(tmp, nc_off + gi * 2, 0i16)
+            gi += 1
+            continue
+        }
+        let gabs = glyf_off + g0
+        let gsz = g1 - g0
+        if gsz < 10 {
+            kf_wr_i16(tmp, nc_off + gi * 2, 0i16)
+            gi += 1
+            continue
+        }
+        let nc = kf_rd_i16(ttf, gabs)
+        let xmin = kf_rd_i16(ttf, gabs + 2)
+        let ymin = kf_rd_i16(ttf, gabs + 4)
+        let xmax = kf_rd_i16(ttf, gabs + 6)
+        let ymax = kf_rd_i16(ttf, gabs + 8)
+        kf_wr_i16(tmp, nc_off + gi * 2, nc)
+        if nc < 0i16 {
+            // Composite glyph: copy raw bytes after 10B header + set bbox bit!
+            if bb_len + 8 > bb_cap || co_len + (gsz - 10) > cap_sub {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            tmp[bb_off + (gi >> 3)] |= (0x80u8 >> (gi & 7))
+            kf_wr_i16(tmp, bb_off + bb_len, xmin)
+            kf_wr_i16(tmp, bb_off + bb_len + 2, ymin)
+            kf_wr_i16(tmp, bb_off + bb_len + 4, xmax)
+            kf_wr_i16(tmp, bb_off + bb_len + 6, ymax)
+            bb_len += 8
+            var ci: usize = 10
+            while ci < gsz {
+                tmp[co_off + co_len] = ttf[gabs + ci]
+                co_len += 1
+                ci += 1
+            }
+        } else if nc > 0i16 {
+            let n_con = nc as usize
+            var ptn: usize = 0
+            var con_n: usize = 0
+            let sp = textlayout.TableSpan.{ off: gabs as u32, len: gsz as u32 }
+            if !kf_decode_simple_glyph(ttf, sp, gp, gc, &mut ptn, &mut con_n) {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            // Write nPointsStream
+            var ci: usize = 0
+            while ci < con_n {
+                let np_end = kf_wr_255u16(tmp[np_off..(np_off + cap_sub)], np_len, gc[ci].count)
+                if np_end > cap_sub {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+                }
+                np_len = np_end
+                ci += 1
+            }
+            // Write flags + triplets
+            var px: i32 = 0
+            var py: i32 = 0
+            var pi: usize = 0
+            while pi < ptn {
+                let dx = (gp[pi].x as i32) - px
+                let dy = (gp[pi].y as i32) - py
+                px = gp[pi].x as i32
+                py = gp[pi].y as i32
+                if !kf_w2_wr_triplet(dx, dy, gp[pi].on_curve, tmp, fl_off, gl_off, cap_sub, &mut fl_len, &mut gl_len) {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+                }
+                pi += 1
+            }
+            // Instructions length + raw instructions
+            let il_pos = 10 + n_con * 2
+            var ilen: u16 = 0u16
+            if il_pos + 2 <= gsz {
+                ilen = kf_rd_u16(ttf, gabs + il_pos)
+            }
+            let gl_end = kf_wr_255u16(tmp[gl_off..(gl_off + cap_sub)], gl_len, ilen)
+            if gl_end > cap_sub {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            gl_len = gl_end
+            if ilen > 0u16 {
+                if il_pos + 2 + (ilen as usize) > gsz || in_len + (ilen as usize) > in_cap {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+                }
+                var k: usize = 0
+                while k < (ilen as usize) {
+                    tmp[in_off + in_len] = ttf[gabs + il_pos + 2 + k]
+                    in_len += 1
+                    k += 1
+                }
+            }
+            // Always emit explicit bbox for bit-exact bbox reconstruction.
+            if bb_len + 8 > bb_cap {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            tmp[bb_off + (gi >> 3)] |= (0x80u8 >> (gi & 7))
+            kf_wr_i16(tmp, bb_off + bb_len, xmin)
+            kf_wr_i16(tmp, bb_off + bb_len + 2, ymin)
+            kf_wr_i16(tmp, bb_off + bb_len + 4, xmax)
+            kf_wr_i16(tmp, bb_off + bb_len + 6, ymax)
+            bb_len += 8
+        }
+        gi += 1
+    }
+    let nc_len = ng * 2
+    let total = 36 + nc_len + np_len + fl_len + gl_len + co_len + bb_len + in_len
+    if total > dst.len {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    kf_wr_u16(dst, 0, 0u16) // reserved
+    kf_wr_u16(dst, 2, 0u16) // optionFlags
+    kf_wr_u16(dst, 4, ng as u16)
+    kf_wr_u16(dst, 6, loca_fmt as u16)
+    kf_wr_u32(dst, 8, nc_len as u32)
+    kf_wr_u32(dst, 12, np_len as u32)
+    kf_wr_u32(dst, 16, fl_len as u32)
+    kf_wr_u32(dst, 20, gl_len as u32)
+    kf_wr_u32(dst, 24, co_len as u32)
+    kf_wr_u32(dst, 28, bb_len as u32)
+    kf_wr_u32(dst, 32, in_len as u32)
+    var p: usize = 36
+    p = kf_put_bytes(dst, p, tmp[nc_off..(nc_off + nc_len)])
+    p = kf_put_bytes(dst, p, tmp[np_off..(np_off + np_len)])
+    p = kf_put_bytes(dst, p, tmp[fl_off..(fl_off + fl_len)])
+    p = kf_put_bytes(dst, p, tmp[gl_off..(gl_off + gl_len)])
+    p = kf_put_bytes(dst, p, tmp[co_off..(co_off + co_len)])
+    p = kf_put_bytes(dst, p, tmp[bb_off..(bb_off + bb_len)])
+    p = kf_put_bytes(dst, p, tmp[in_off..(in_off + in_len)])
+    return EncodeResult.{ len: p, err: KF_OK }
+}
+
+func kf_w2_reconstruct_glyf(xglyf: []u8, mut glyf_out: []mut u8, mut loca_out: []mut u8, out_ng: usize, loca_fmt: i16, glyf_len_out: &mut usize) -> bool {
+    if xglyf.len < 36 {
+        return false
+    }
+    let opt = kf_rd_u16(xglyf, 2)
+    let ng = kf_rd_u16(xglyf, 4) as usize
+    if ng != out_ng {
+        return false
+    }
+    let nc_sz = kf_rd_u32(xglyf, 8) as usize
+    let np_sz = kf_rd_u32(xglyf, 12) as usize
+    let fl_sz = kf_rd_u32(xglyf, 16) as usize
+    let gl_sz = kf_rd_u32(xglyf, 20) as usize
+    let co_sz = kf_rd_u32(xglyf, 24) as usize
+    let bb_sz = kf_rd_u32(xglyf, 28) as usize
+    let in_sz = kf_rd_u32(xglyf, 32) as usize
+    var off: usize = 36
+    if off + nc_sz > xglyf.len {
+        return false
+    }
+    let nc_st = off
+    off += nc_sz
+    if off + np_sz > xglyf.len {
+        return false
+    }
+    let np_st = off
+    off += np_sz
+    if off + fl_sz > xglyf.len {
+        return false
+    }
+    let fl_st = off
+    off += fl_sz
+    if off + gl_sz > xglyf.len {
+        return false
+    }
+    let gl_st = off
+    off += gl_sz
+    if off + co_sz > xglyf.len {
+        return false
+    }
+    let co_st = off
+    off += co_sz
+    if off + bb_sz > xglyf.len {
+        return false
+    }
+    let bb_st = off
+    off += bb_sz
+    if off + in_sz > xglyf.len {
+        return false
+    }
+    let in_st = off
+    off += in_sz
+    if (opt & 1u16) != 0u16 {
+        off += (ng + 7) >> 3
+    }
+    if off != xglyf.len || nc_sz != ng * 2 {
+        return false
+    }
+    let bmap_sz = ((ng + 31) >> 5) << 2
+    if bb_sz < bmap_sz {
+        return false
+    }
+    var np_pos: usize = 0
+    var fl_pos: usize = 0
+    var gl_pos: usize = 0
+    var co_pos: usize = 0
+    var bb_pos: usize = bmap_sz
+    var in_pos: usize = 0
+    var g_out: usize = 0
+    var xs: [256]i16
+    var ys: [256]i16
+    var ons: [256]bool
+    var ends: [64]u16
+    var gi: usize = 0
+    while gi < ng {
+        if loca_fmt == 0i16 {
+            if (gi + 1) * 2 > loca_out.len || g_out > 131070 || (g_out & 1) != 0 {
+                return false
+            }
+            kf_wr_u16(loca_out, gi * 2, (g_out / 2) as u16)
+        } else {
+            if (gi + 1) * 4 > loca_out.len {
+                return false
+            }
+            kf_wr_u32(loca_out, gi * 4, g_out as u32)
+        }
+        let nc = kf_rd_i16(xglyf, nc_st + gi * 2)
+        let has_bbox = (xglyf[bb_st + (gi >> 3)] & (0x80u8 >> (gi & 7))) != 0u8
+        if nc == 0i16 {
+            gi += 1
+            continue
+        }
+        if nc < 0i16 {
+            // Composite glyph: bbox required by WOFF2 spec.
+            if !has_bbox || bb_pos + 8 > bb_sz {
+                return false
+            }
+            let xmin = kf_rd_i16(xglyf, bb_st + bb_pos)
+            let ymin = kf_rd_i16(xglyf, bb_st + bb_pos + 2)
+            let xmax = kf_rd_i16(xglyf, bb_st + bb_pos + 4)
+            let ymax = kf_rd_i16(xglyf, bb_st + bb_pos + 6)
+            bb_pos += 8
+            let gs = g_out
+            if g_out + 10 > glyf_out.len {
+                return false
+            }
+            kf_wr_i16(glyf_out, g_out, -1i16)
+            kf_wr_i16(glyf_out, g_out + 2, xmin)
+            kf_wr_i16(glyf_out, g_out + 4, ymin)
+            kf_wr_i16(glyf_out, g_out + 6, xmax)
+            kf_wr_i16(glyf_out, g_out + 8, ymax)
+            g_out += 10
+            var more = true
+            var has_instr = false
+            while more {
+                if co_pos + 4 > co_sz || g_out + 4 > glyf_out.len {
+                    return false
+                }
+                let flags = kf_rd_u16(xglyf, co_st + co_pos)
+                var csz: usize = 4
+                if (flags & TT_ARG_WORDS) != 0u16 {
+                    csz += 4
+                } else {
+                    csz += 2
+                }
+                if (flags & TT_SCALE) != 0u16 {
+                    csz += 2
+                } else if (flags & TT_XY_SCALE) != 0u16 {
+                    csz += 4
+                } else if (flags & TT_TWO_BY_TWO) != 0u16 {
+                    csz += 8
+                }
+                if co_pos + csz > co_sz || g_out + csz > glyf_out.len {
+                    return false
+                }
+                var k: usize = 0
+                while k < csz {
+                    glyf_out[g_out] = xglyf[co_st + co_pos + k]
+                    g_out += 1
+                    k += 1
+                }
+                co_pos += csz
+                if (flags & 0x0100u16) != 0u16 {
+                    has_instr = true
+                }
+                more = (flags & TT_MORE) != 0u16
+            }
+            if has_instr {
+                var ok_il = false
+                let il = kf_rd_255u16(xglyf[gl_st..(gl_st + gl_sz)], &mut gl_pos, &mut ok_il) as usize
+                if !ok_il || in_pos + il > in_sz || g_out + 2 + il > glyf_out.len {
+                    return false
+                }
+                kf_wr_u16(glyf_out, g_out, il as u16)
+                g_out += 2
+                var k: usize = 0
+                while k < il {
+                    glyf_out[g_out] = xglyf[in_st + in_pos + k]
+                    g_out += 1
+                    k += 1
+                }
+                in_pos += il
+            }
+            g_out = kf_pad4(glyf_out, g_out)
+            let _ = gs
+            gi += 1
+            continue
+        }
+        // Simple glyph
+        let n_con = nc as usize
+        if n_con > 64 {
+            return false
+        }
+        var total_pts: usize = 0
+        var ci: usize = 0
+        while ci < n_con {
+            var ok_np = false
+            let cnt = kf_rd_255u16(xglyf[np_st..(np_st + np_sz)], &mut np_pos, &mut ok_np) as usize
+            if !ok_np || cnt == 0 || total_pts + cnt > 256 {
+                return false
+            }
+            total_pts += cnt
+            ends[ci] = (total_pts - 1) as u16
+            ci += 1
+        }
+        var cx: i32 = 0
+        var cy: i32 = 0
+        var xmin: i16 = 32767i16
+        var ymin: i16 = 32767i16
+        var xmax: i16 = -32768i16
+        var ymax: i16 = -32768i16
+        var pi: usize = 0
+        while pi < total_pts {
+            var dx: i32 = 0
+            var dy: i32 = 0
+            var on = false
+            if !kf_w2_rd_triplet(xglyf[fl_st..(fl_st + fl_sz)], &mut fl_pos, xglyf[gl_st..(gl_st + gl_sz)], &mut gl_pos, &mut dx, &mut dy, &mut on) {
+                return false
+            }
+            cx += dx
+            cy += dy
+            if cx < -32768 || cx > 32767 || cy < -32768 || cy > 32767 {
+                return false
+            }
+            xs[pi] = cx as i16
+            ys[pi] = cy as i16
+            ons[pi] = on
+            if xs[pi] < xmin {
+                xmin = xs[pi]
+            }
+            if ys[pi] < ymin {
+                ymin = ys[pi]
+            }
+            if xs[pi] > xmax {
+                xmax = xs[pi]
+            }
+            if ys[pi] > ymax {
+                ymax = ys[pi]
+            }
+            pi += 1
+        }
+        if has_bbox {
+            if bb_pos + 8 > bb_sz {
+                return false
+            }
+            xmin = kf_rd_i16(xglyf, bb_st + bb_pos)
+            ymin = kf_rd_i16(xglyf, bb_st + bb_pos + 2)
+            xmax = kf_rd_i16(xglyf, bb_st + bb_pos + 4)
+            ymax = kf_rd_i16(xglyf, bb_st + bb_pos + 6)
+            bb_pos += 8
+        }
+        var ok_il = false
+        let il = kf_rd_255u16(xglyf[gl_st..(gl_st + gl_sz)], &mut gl_pos, &mut ok_il) as usize
+        if !ok_il || in_pos + il > in_sz {
+            return false
+        }
+        if g_out + 12 + n_con * 2 + il + total_pts * 5 + 4 > glyf_out.len {
+            return false
+        }
+        kf_wr_i16(glyf_out, g_out, nc)
+        kf_wr_i16(glyf_out, g_out + 2, xmin)
+        kf_wr_i16(glyf_out, g_out + 4, ymin)
+        kf_wr_i16(glyf_out, g_out + 6, xmax)
+        kf_wr_i16(glyf_out, g_out + 8, ymax)
+        g_out += 10
+        ci = 0
+        while ci < n_con {
+            kf_wr_u16(glyf_out, g_out, ends[ci])
+            g_out += 2
+            ci += 1
+        }
+        kf_wr_u16(glyf_out, g_out, il as u16)
+        g_out += 2
+        var ik: usize = 0
+        while ik < il {
+            glyf_out[g_out] = xglyf[in_st + in_pos + ik]
+            g_out += 1
+            ik += 1
+        }
+        in_pos += il
+        pi = 0
+        while pi < total_pts {
+            glyf_out[g_out] = if ons[pi] {
+                TT_ON_CURVE
+            } else {
+                0u8
+            }
+            g_out += 1
+            pi += 1
+        }
+        var prev_x: i32 = 0
+        pi = 0
+        while pi < total_pts {
+            kf_wr_i16(glyf_out, g_out, ((xs[pi] as i32) - prev_x) as i16)
+            prev_x = xs[pi] as i32
+            g_out += 2
+            pi += 1
+        }
+        var prev_y: i32 = 0
+        pi = 0
+        while pi < total_pts {
+            kf_wr_i16(glyf_out, g_out, ((ys[pi] as i32) - prev_y) as i16)
+            prev_y = ys[pi] as i32
+            g_out += 2
+            pi += 1
+        }
+        g_out = kf_pad4(glyf_out, g_out)
+        gi += 1
+    }
+    if loca_fmt == 0i16 {
+        if (ng + 1) * 2 > loca_out.len || g_out > 131070 || (g_out & 1) != 0 {
+            return false
+        }
+        kf_wr_u16(loca_out, ng * 2, (g_out / 2) as u16)
+    } else {
+        if (ng + 1) * 4 > loca_out.len {
+            return false
+        }
+        kf_wr_u32(loca_out, ng * 4, g_out as u32)
+    }
+    * glyf_len_out = g_out
+    return true
+}
+
+// Encode SFNT/TTF into spec-compliant W3C WOFF 2.0 (transformed glyf/loca + Brotli).
+func EncodeWOFF2WithScratch(ttf: []u8, mut out: []mut u8, mut raw_stream: []mut u8, mut xform_buf: []mut u8, mut sub_buf: []mut u8) -> EncodeResult {
+    if ttf.len < 12 {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    let flavor = kf_rd_u32(ttf, 0)
+    let nt = kf_rd_u16(ttf, 4) as usize
+    if nt == 0 || nt > 32 || nt > (ttf.len - 12) / 16 {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    // Locate glyf, loca, head, maxp for transformed glyf/loca streams.
+    var glyf_idx: i32 = -1
+    var loca_idx: i32 = -1
+    var head_off: usize = 0
+    var maxp_off: usize = 0
+    var tags: [32]u32
+    var offs: [32]usize
+    var lens: [32]usize
+    var total_sfnt: usize = 12 + nt * 16
+    var i: usize = 0
+    while i < nt {
+        let dp = 12 + i * 16
+        let tg = kf_rd_u32(ttf, dp)
+        let of = kf_rd_u32(ttf, dp + 8) as usize
+        let ln = kf_rd_u32(ttf, dp + 12) as usize
+        if of > ttf.len || ln > ttf.len - of {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        tags[i] = tg
+        offs[i] = of
+        lens[i] = ln
+        total_sfnt += kf_align4(ln)
+        if tg == kf_tag(103u8, 108u8, 121u8, 102u8) {
+            glyf_idx = i as i32
+        } else if tg == kf_tag(108u8, 111u8, 99u8, 97u8) {
+            loca_idx = i as i32
+        } else if tg == kf_tag(104u8, 101u8, 97u8, 100u8) {
+            head_off = of
+        } else if tg == kf_tag(109u8, 97u8, 120u8, 112u8) {
+            maxp_off = of
+        }
+        i += 1
+    }
+    var do_xform = glyf_idx >= 0 && loca_idx >= 0 && head_off > 0 && maxp_off > 0
+    var xglyf_len: usize = 0
+    if do_xform {
+        if head_off + 54 > ttf.len || maxp_off + 6 > ttf.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        let ng = kf_rd_u16(ttf, maxp_off + 4) as usize
+        let loca_fmt = kf_rd_i16(ttf, head_off + 50)
+        let xr = kf_w2_transform_glyf(ttf, offs[glyf_idx as usize], lens[glyf_idx as usize], offs[loca_idx as usize], lens[loca_idx as usize], ng, loca_fmt, xform_buf, sub_buf)
+        if xr.err == KF_OK {
+            xglyf_len = xr.len
+        } else {
+            do_xform = false
+        }
+    }
+    // Write 48-byte header placeholder + variable-length table directory into out.
+    if out.len < 48 {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    var dir_pos: usize = 48
+    var stream_pos: usize = 0
+    i = 0
+    while i < nt {
+        let kidx = kf_woff2_tag_index(tags[i])
+        let is_glyf = (i as i32) == glyf_idx
+        let is_loca = (i as i32) == loca_idx
+        var flags: u8 = kidx as u8
+        if do_xform && (is_glyf || is_loca) {
+            flags = kidx as u8 // transformVersion = 0 (transformed)
+        } else if is_glyf || is_loca {
+            flags = (kidx as u8) | 0xc0u8 // transformVersion = 3 (untransformed)
+        }
+        if dir_pos + 1 > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        out[dir_pos] = flags
+        dir_pos += 1
+        if kidx == 63 {
+            if dir_pos + 4 > out.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            kf_wr_u32(out, dir_pos, tags[i])
+            dir_pos += 4
+        }
+        dir_pos = kf_wr_base128(out, dir_pos, lens[i] as u32)
+        if dir_pos > out.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+        }
+        if do_xform && is_glyf {
+            dir_pos = kf_wr_base128(out, dir_pos, xglyf_len as u32)
+            if dir_pos > out.len || stream_pos + xglyf_len > raw_stream.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            stream_pos = kf_put_bytes(raw_stream, stream_pos, xform_buf[0..xglyf_len])
+        } else if do_xform && is_loca {
+            dir_pos = kf_wr_base128(out, dir_pos, 0u32)
+            if dir_pos > out.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+        } else {
+            if stream_pos + lens[i] > raw_stream.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            stream_pos = kf_put_bytes(raw_stream, stream_pos, ttf[offs[i]..(offs[i] + lens[i])])
+        }
+        i += 1
+    }
+    let br = BrotliCompress(raw_stream[0..stream_pos], out[dir_pos..out.len])
+    if br.err != KF_OK {
+        return br
+    }
+    let comp_sz = br.len
+    let total_len = kf_align4(dir_pos + comp_sz)
+    if total_len > out.len {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    var pi = dir_pos + comp_sz
+    while pi < total_len {
+        out[pi] = 0u8
+        pi += 1
+    }
+    kf_wr_u32(out, 0, KF_WOFF2_MAGIC)
+    kf_wr_u32(out, 4, flavor)
+    kf_wr_u32(out, 8, total_len as u32)
+    kf_wr_u16(out, 12, nt as u16)
+    kf_wr_u16(out, 14, 0u16)
+    kf_wr_u32(out, 16, total_sfnt as u32)
+    kf_wr_u32(out, 20, comp_sz as u32)
+    kf_wr_u16(out, 24, 1u16)
+    kf_wr_u16(out, 26, 0u16)
+    kf_wr_u32(out, 28, 0u32)
+    kf_wr_u32(out, 32, 0u32)
+    kf_wr_u32(out, 36, 0u32)
+    kf_wr_u32(out, 40, 0u32)
+    kf_wr_u32(out, 44, 0u32)
+    return EncodeResult.{ len: total_len, err: KF_OK }
+}
+
+func DecodeWOFF2WithScratch(woff2: []u8, mut out: []mut u8, mut raw_stream: []mut u8) -> EncodeResult {
+    if woff2.len < 48 || kf_rd_u32(woff2, 0) != KF_WOFF2_MAGIC {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    let flavor = kf_rd_u32(woff2, 4)
+    let file_len = kf_rd_u32(woff2, 8) as usize
+    let nt = kf_rd_u16(woff2, 12) as usize
+    let total_comp = kf_rd_u32(woff2, 20) as usize
+    if file_len != woff2.len || nt == 0 || nt > 32 {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    var pos: usize = 48
+    var tags: [32]u32
+    var orig_lens: [32]usize
+    var src_offs: [32]usize
+    var src_lens: [32]usize
+    var xforms: [32]bool
+    var expected_raw: usize = 0
+    var glyf_i: i32 = -1
+    var loca_i: i32 = -1
+    var head_i: i32 = -1
+    var maxp_i: i32 = -1
+    var i: usize = 0
+    while i < nt {
+        if pos >= woff2.len {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        let fb = woff2[pos]
+        pos += 1
+        let kidx = (fb & 0x3fu8) as usize
+        let xver = (fb >> 6) & 3u8
+        var tg: u32 = 0u32
+        if kidx == 63 {
+            if pos + 4 > woff2.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            tg = kf_rd_u32(woff2, pos)
+            pos += 4
+        } else {
+            tg = kf_woff2_known_tag(kidx)
+            if tg == 0u32 {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+        }
+        var ok1 = false
+        let ol = kf_rd_base128(woff2, &mut pos, &mut ok1) as usize
+        if !ok1 {
+            return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+        }
+        var is_x = false
+        let is_gl = kidx == 10 || kidx == 11
+        if is_gl {
+            is_x = xver == 0u8
+        } else if xver != 0u8 {
+            is_x = true
+        }
+        var sl = ol
+        if is_x {
+            var ok2 = false
+            sl = kf_rd_base128(woff2, &mut pos, &mut ok2) as usize
+            if !ok2 {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+        }
+        tags[i] = tg
+        orig_lens[i] = ol
+        src_offs[i] = expected_raw
+        src_lens[i] = sl
+        xforms[i] = is_x
+        expected_raw += sl
+        if tg == kf_tag(103u8, 108u8, 121u8, 102u8) {
+            glyf_i = i as i32
+        } else if tg == kf_tag(108u8, 111u8, 99u8, 97u8) {
+            loca_i = i as i32
+        } else if tg == kf_tag(104u8, 101u8, 97u8, 100u8) {
+            head_i = i as i32
+        } else if tg == kf_tag(109u8, 97u8, 120u8, 112u8) {
+            maxp_i = i as i32
+        }
+        i += 1
+    }
+    if pos + total_comp > woff2.len || expected_raw > raw_stream.len {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    let br = BrotliDecompress(woff2[pos..(pos + total_comp)], raw_stream)
+    if br.err != KF_OK || br.len != expected_raw {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    var out_pos: usize = 12 + nt * 16
+    if out_pos > out.len {
+        return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+    }
+    var recs: [32]TableRec
+    var head_out_off: usize = 0
+    var glyf_out_off: usize = 0
+    var glyf_out_len: usize = 0
+    var loca_out_off: usize = 0
+    var loca_out_len: usize = 0
+    var tail_limit: usize = out.len
+    var do_recon = glyf_i >= 0 && loca_i >= 0 && head_i >= 0 && maxp_i >= 0 && xforms[glyf_i as usize] && xforms[loca_i as usize]
+    if do_recon && loca_i < glyf_i {
+        return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+    }
+    i = 0
+    while i < nt {
+        if (i as i32) == glyf_i && do_recon {
+            glyf_out_off = out_pos
+            // Reserve space dynamically; write glyf after scanning loca size from raw head/maxp.
+            let ho = src_offs[head_i as usize]
+            let mo = src_offs[maxp_i as usize]
+            if ho + 54 > expected_raw || mo + 6 > expected_raw {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            let ng = kf_rd_u16(raw_stream, mo + 4) as usize
+            let loca_fmt = kf_rd_i16(raw_stream, ho + 50)
+            let loca_sz = if loca_fmt == 0i16 {
+                (ng + 1) * 2
+            } else {
+                (ng + 1) * 4
+            }
+            if loca_sz > out.len || out_pos + loca_sz > out.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            // Temporarily stash reconstructed loca at tail of out and protect it with tail_limit.
+            let tmp_loca_off = out.len - loca_sz
+            if tmp_loca_off < out_pos {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            var gl_out: usize = 0
+            if !kf_w2_reconstruct_glyf(raw_stream[src_offs[i]..(src_offs[i] + src_lens[i])], out[out_pos..tmp_loca_off], out[tmp_loca_off..out.len], ng, loca_fmt, &mut gl_out) {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            glyf_out_len = gl_out
+            loca_out_len = loca_sz
+            tail_limit = tmp_loca_off
+            recs[i] = TableRec.{ tag: tags[i], off: glyf_out_off as u32, len: gl_out as u32 }
+            if out_pos + kf_align4(gl_out) > tail_limit {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            out_pos = kf_pad4(out, out_pos + gl_out)
+        } else if (i as i32) == loca_i && do_recon {
+            loca_out_off = out_pos
+            if loca_out_len == 0 || loca_out_len > out.len {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            let tmp_loca_off = out.len - loca_out_len
+            if out_pos + kf_align4(loca_out_len) > tmp_loca_off {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            var k: usize = 0
+            while k < loca_out_len {
+                out[out_pos + k] = out[tmp_loca_off + k]
+                k += 1
+            }
+            tail_limit = out.len
+            recs[i] = TableRec.{ tag: tags[i], off: loca_out_off as u32, len: loca_out_len as u32 }
+            out_pos = kf_pad4(out, out_pos + loca_out_len)
+        } else {
+            if xforms[i] {
+                return EncodeResult.{ len: 0, err: KF_ERR_BAD_WOFF }
+            }
+            if out_pos + kf_align4(orig_lens[i]) > tail_limit {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
+            let start = out_pos
+            out_pos = kf_put_bytes(out, out_pos, raw_stream[src_offs[i]..(src_offs[i] + src_lens[i])])
+            out_pos = kf_pad4(out, out_pos)
+            recs[i] = TableRec.{ tag: tags[i], off: start as u32, len: orig_lens[i] as u32 }
+            if (i as i32) == head_i {
+                head_out_off = start
+            }
+        }
+        i += 1
+    }
+    kf_sort_table_recs(recs[0..nt], nt)
+    var search: usize = 16
+    var esel: u16 = 0u16
+    while search * 2 <= nt * 16 {
+        search *= 2
+        esel += 1u16
+    }
+    kf_wr_u32(out, 0, flavor)
+    kf_wr_u16(out, 4, nt as u16)
+    kf_wr_u16(out, 6, search as u16)
+    kf_wr_u16(out, 8, esel)
+    kf_wr_u16(out, 10, (nt * 16 - search) as u16)
+    if head_out_off > 0 && head_out_off + 12 <= out_pos {
+        kf_wr_u32(out, head_out_off + 8, 0u32)
+    }
+    i = 0
+    while i < nt {
+        let rc = recs[i]
+        let sum = kf_table_checksum(out[(rc.off as usize)..((rc.off + rc.len) as usize)])
+        let dp = 12 + i * 16
+        kf_wr_u32(out, dp, rc.tag)
+        kf_wr_u32(out, dp + 4, sum)
+        kf_wr_u32(out, dp + 8, rc.off)
+        kf_wr_u32(out, dp + 12, rc.len)
+        i += 1
+    }
+    if head_out_off > 0 && head_out_off + 12 <= out_pos {
+        let full_sum = kf_table_checksum(out[0..out_pos])
+        kf_wr_u32(out, head_out_off + 8, KF_CHECKSUM_ADJ_MAGIC - full_sum)
+    }
+    return EncodeResult.{ len: out_pos, err: KF_OK }
 }
 
 // ── Composite-Safe TTF Subsetter ──────────────────────────────────────────────
