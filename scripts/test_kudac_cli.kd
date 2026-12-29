@@ -387,6 +387,81 @@ func capabilityImports() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("KD4202 ignores unimported transitive dep (build)", kuda("build -o cap-a-unimp-bin cap-a-unimp") == 0, text())
 }
 
+func commitHashAndReplace() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let rcRepo = shell("mkdir -p mod_src mod_cache mod_app mod_wip mod_bad mod_leaf_ok mod_leaf_env mod_leaf_bad mod_leaf_stale && printf '[package]\\nname = \"demo\"\\nmodule = \"example.com/demo\"\\nversion = \"0.1.0\"\\n' > mod_src/kuda.toml && printf 'pkg demo\\nfunc Value() -> i32 { return 42 }\\n' > mod_src/demo.kd && git -C mod_src init -b main >/dev/null 2>&1 && git -C mod_src config user.email t@kuda.dev && git -C mod_src config user.name test && git -C mod_src add kuda.toml demo.kd && git -C mod_src commit -m init >/dev/null 2>&1 && git clone --bare mod_src demo_mod.git >/dev/null 2>&1 && git -C demo_mod.git rev-parse HEAD")
+    let fullSha = str.trim(text())
+    report("commit/replace fixture bare repo", rcRepo == 0 && fullSha.len == 40, text())
+    let shortSha = str.slice(fullSha, 0, 7)
+    let sha12 = str.slice(fullSha, 0, 12)
+    let pseudo = cat("v0.0.0-20261228000000-", sha12)
+    let repoURL = cat("file://", path("demo_mod.git"))
+    let cacheDir = path("mod_cache")
+    let rcGet1 = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, cat(" \"$0\" get --repo ", cat(repoURL, cat(" example.com/demo@", fullSha))))))
+    let rcGet2 = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, cat(" \"$0\" get --repo ", cat(repoURL, cat(" example.com/demo@", shortSha))))))
+    let rcGet3 = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, cat(" \"$0\" get --repo ", cat(repoURL, cat(" example.com/demo@", pseudo))))))
+    report("fetch 40-char, 7-char, and pseudo-version", rcGet1 == 0 && rcGet2 == 0 && rcGet3 == 0, text())
+    save("mod_app/main.kd", "pkg main\nimport demo\nfunc main() -> i32 { return demo.Value() }\n")
+    // Full 40-char SHA
+    save("mod_app/kuda.toml", cat("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/demo@", cat(fullSha, "\"\n")))
+    let rcB1 = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_40 mod_app")))
+    let rcR1 = run(path("mod_app_40"), [])
+    report("build+run full 40-char SHA dep", rcB1 == 0 && rcR1 == 42, text())
+    // Short 7-char SHA
+    save("mod_app/kuda.toml", cat("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/demo@", cat(shortSha, "\"\n")))
+    let rcB2 = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_7 mod_app")))
+    let rcR2 = run(path("mod_app_7"), [])
+    report("build+run short 7-char SHA dep", rcB2 == 0 && rcR2 == 42, text())
+    // Go pseudo-version against version = "0.1.0"
+    save("mod_app/kuda.toml", cat("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/demo@", cat(pseudo, "\"\n")))
+    let rcB3 = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_pv mod_app")))
+    let rcR3 = run(path("mod_app_pv"), [])
+    report("build+run Go pseudo-version dep", rcB3 == 0 && rcR3 == 42, text())
+    // Wrong module identity in commit-pinned repo fails closed with KD5014.
+    let rcBadMod = shell("mkdir -p mod_wrong && printf '[package]\\nname = \"demo\"\\nmodule = \"example.com/wrong\"\\nversion = \"0.1.0\"\\n' > mod_wrong/kuda.toml && printf 'pkg demo\\nfunc Value() -> i32 { return 1 }\\n' > mod_wrong/demo.kd && git -C mod_wrong init -b main >/dev/null 2>&1 && git -C mod_wrong config user.email t@kuda.dev && git -C mod_wrong config user.name test && git -C mod_wrong add kuda.toml demo.kd && git -C mod_wrong commit -m init >/dev/null 2>&1 && git clone --bare mod_wrong wrong_mod.git >/dev/null 2>&1 && git -C wrong_mod.git rev-parse HEAD")
+    let wrongSha = str.trim(text())
+    let rcGetW = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, cat(" \"$0\" get --repo file://", cat(path("wrong_mod.git"), cat(" example.com/expect@", wrongSha))))))
+    save("mod_app/kuda.toml", cat("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/expect@", cat(wrongSha, "\"\n")))
+    let rcBW = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_bad mod_app")))
+    report("commit-pinned wrong module fails KD5014", rcBadMod == 0 && rcGetW == 0 && rcBW != 0 && str.contains(text(), "KD5014"), text())
+    // Local replace by alias & quoted full module path allow WIP version mismatch.
+    save("mod_wip/kuda.toml", "[package]\nname = \"demo\"\nmodule = \"example.com/demo\"\nversion = \"0.9.9-wip\"\n")
+    save("mod_wip/demo.kd", "pkg demo\nfunc Value() -> i32 { return 55 }\n")
+    save("mod_bad/kuda.toml", "[package]\nname = \"demo\"\nmodule = \"example.com/other\"\nversion = \"0.9.9-wip\"\n")
+    save("mod_bad/demo.kd", "pkg demo\nfunc Value() -> i32 { return 66 }\n")
+    save("mod_app/kuda.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/demo@v0.1.0\"\n[replace]\ndemo = \"../mod_wip\"\n")
+    let rcRepA = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_repa mod_app")))
+    let rcRepAR = run(path("mod_app_repa"), [])
+    report("[replace] alias allows WIP version", rcRepA == 0 && rcRepAR == 55, text())
+    save("mod_app/kuda.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/demo@v0.1.0\"\n[replace]\n\"example.com/demo\" = \"../mod_wip\"\n")
+    let rcRepM = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_repm mod_app")))
+    let rcRepMR = run(path("mod_app_repm"), [])
+    report("[replace] quoted module path allows WIP version", rcRepM == 0 && rcRepMR == 55, text())
+    save("mod_app/kuda.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo = \"example.com/demo@v0.1.0\"\n[replace]\n\"example.com/demo\" = \"../mod_bad\"\n")
+    let rcRepBad = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_app_repbad mod_app")))
+    report("[replace] wrong module fails KD5014", rcRepBad != 0 && str.contains(text(), "KD5014"), text())
+    // Transitive [replace] (root overrides mid's [replace] and resolves relative to root),
+    // and KUDA_REPLACE overrides root [replace].
+    let rcMid = shell("mkdir -p mod_cache/example.com/mid@v0.1.0 mod_trans && printf '[package]\\nname = \"mid\"\\nmodule = \"example.com/mid\"\\nversion = \"0.1.0\"\\n[dependencies]\\nleaf = \"example.com/leaf@v0.1.0\"\\n[replace]\\n\"example.com/leaf\" = \"../../../mod_leaf_stale\"\\n' > mod_cache/example.com/mid@v0.1.0/kuda.toml && printf 'pkg mid\\nimport leaf\\nfunc Value() -> i32 { return leaf.Value() }\\n' > mod_cache/example.com/mid@v0.1.0/mid.kd")
+    save("mod_leaf_stale/kuda.toml", "[package]\nname = \"leaf\"\nmodule = \"example.com/leaf\"\nversion = \"0.1.0\"\n")
+    save("mod_leaf_stale/leaf.kd", "pkg leaf\nfunc Value() -> i32 { return 11 }\n")
+    save("mod_leaf_ok/kuda.toml", "[package]\nname = \"leaf\"\nmodule = \"example.com/leaf\"\nversion = \"0.9.9-wip\"\n")
+    save("mod_leaf_ok/leaf.kd", "pkg leaf\nfunc Value() -> i32 { return 77 }\n")
+    save("mod_leaf_env/kuda.toml", "[package]\nname = \"leaf\"\nmodule = \"example.com/leaf\"\nversion = \"0.8.8-wip\"\n")
+    save("mod_leaf_env/leaf.kd", "pkg leaf\nfunc Value() -> i32 { return 88 }\n")
+    save("mod_leaf_bad/kuda.toml", "[package]\nname = \"leaf\"\nmodule = \"example.com/wrong\"\nversion = \"0.8.8-wip\"\n")
+    save("mod_leaf_bad/leaf.kd", "pkg leaf\nfunc Value() -> i32 { return 99 }\n")
+    save("mod_trans/main.kd", "pkg main\nimport mid\nfunc main() -> i32 { return mid.Value() }\n")
+    save("mod_trans/kuda.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmid = \"example.com/mid@v0.1.0\"\n[replace]\n\"example.com/leaf\" = \"../mod_leaf_ok\"\n")
+    let rcTr = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " \"$0\" build -o mod_trans_ok mod_trans")))
+    let rcTrR = run(path("mod_trans_ok"), [])
+    report("transitive root [replace] overrides dep [replace]", rcMid == 0 && rcTr == 0 && rcTrR == 77, text())
+    let rcEnv = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " KUDA_REPLACE=example.com/leaf=../mod_leaf_env \"$0\" build -o mod_trans_env mod_trans")))
+    let rcEnvR = run(path("mod_trans_env"), [])
+    report("KUDA_REPLACE overrides root [replace] transitively", rcEnv == 0 && rcEnvR == 88, text())
+    let rcEnvBad = shell(cat("KUDA_MOD_CACHE=", cat(cacheDir, " KUDA_REPLACE=example.com/leaf=../mod_leaf_bad \"$0\" build -o mod_trans_bad mod_trans")))
+    report("KUDA_REPLACE wrong module fails KD5014", rcEnvBad != 0 && str.contains(text(), "KD5014"), text())
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_cli path-to-compiler")
@@ -419,6 +494,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     noCache()
     ownName()
     capabilityImports()
+    commitHashAndReplace()
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
     if failed != 0 {

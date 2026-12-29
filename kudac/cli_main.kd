@@ -1192,9 +1192,132 @@ func module_component(s: str, path: bool) -> bool {
     return true
 }
 
-func module_override(src: []u8, alias: str, mod: str) -> str {
-    // Inside each tier the alias takes priority over a shared module key,
-    // regardless of declaration order.
+// Lowercase hex SHA and Go-style pseudo-version parsing bounds.
+const (
+    ModByteDash: u8 = 45
+    ModByteDot: u8 = 46
+    ModByteZero: u8 = 48
+    ModByteNine: u8 = 57
+    ModByteUpperA: u8 = 65
+    ModByteUpperZ: u8 = 90
+    ModByteLowerA: u8 = 97
+    ModByteLowerF: u8 = 102
+    ModByteLowerV: u8 = 118
+    ModByteLowerZ: u8 = 122
+    ModShortShaMin: usize = 7
+    ModPseudoShaMin: usize = 12
+    ModFullShaMax: usize = 40
+    ModTimestampLen: usize = 14
+)
+
+struct ModuleOverride {
+    path: str,
+    from_root: bool,
+}
+
+func module_is_digits(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for c in s {
+        if c < ModByteZero || c > ModByteNine {
+            return false
+        }
+    }
+    return true
+}
+
+func module_is_lower_hex(s: str, minLen: usize, maxLen: usize) -> bool {
+    guard s.len >= minLen && s.len <= maxLen else {
+        return false
+    }
+    for c in s {
+        let isDigit = c >= ModByteZero && c <= ModByteNine
+        let isHex = c >= ModByteLowerA && c <= ModByteLowerF
+        if !isDigit && !isHex {
+            return false
+        }
+    }
+    return true
+}
+
+func module_is_prerelease(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for c in s {
+        let ok = (c >= ModByteZero && c <= ModByteNine) || (c >= ModByteUpperA && c <= ModByteUpperZ) || (c >= ModByteLowerA && c <= ModByteLowerZ) || c == ModByteDot || c == ModByteDash
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+// Returns the trailing commit hex SHA for a Go-style pseudo-version
+// (v0.0.0-YYYYMMDDHHMMSS-<hex>, vX.Y.Z-0.YYYYMMDDHHMMSS-<hex>, or
+// vX.Y.Z-pre.0.YYYYMMDDHHMMSS-<hex>), or "" if s is not a pseudo-version.
+func module_pseudo_sha(s: str) -> str {
+    guard s.len >= 3 && s[0] == ModByteLowerV else {
+        return ""
+    }
+    var i: usize = 1
+    var dots: usize = 0
+    var digits: usize = 0
+    while i < s.len {
+        let c = s[i]
+        if c >= ModByteZero && c <= ModByteNine {
+            digits += 1
+        } else if c == ModByteDot && digits > 0 && dots < 2 {
+            dots += 1
+            digits = 0
+        } else if c == ModByteDash && digits > 0 && dots == 2 {
+            break
+        } else {
+            return ""
+        }
+        i += 1
+    }
+    guard i < s.len && s[i] == ModByteDash else {
+        return ""
+    }
+    let prefixEnd = i + 1
+    var lastDash = s.len
+    var j = prefixEnd
+    while j < s.len {
+        if s[j] == ModByteDash {
+            lastDash = j
+        }
+        j += 1
+    }
+    guard lastDash < s.len && lastDash >= prefixEnd + ModTimestampLen else {
+        return ""
+    }
+    let sha = str.slice(s, lastDash + 1, s.len)
+    guard module_is_lower_hex(sha, ModPseudoShaMin, ModFullShaMax) else {
+        return ""
+    }
+    let tsStart = lastDash - ModTimestampLen
+    guard module_is_digits(str.slice(s, tsStart, lastDash)) else {
+        return ""
+    }
+    let middle = str.slice(s, prefixEnd, tsStart)
+    if middle == "" || middle == "0." {
+        return sha
+    }
+    if middle.len >= 4 && middle.ends_with(".0.") && module_is_prerelease(str.slice(middle, 0, middle.len - 3)) {
+        return sha
+    }
+    return ""
+}
+
+func module_is_commit_or_pseudo(s: str) -> bool {
+    return module_is_lower_hex(s, ModShortShaMin, ModFullShaMax) || module_pseudo_sha(s) != ""
+}
+
+func module_override(src: []u8, alias: str, mod: str) -> ModuleOverride {
+    // Precedence: KUDA_REPLACE > root [replace] > declaring package [replace].
+    // Inside each tier, an alias match wins over a full module path match.
     let pairs = cli_string(cli_env_replace)
     var byModule = ""
     var first: usize = 0
@@ -1211,7 +1334,7 @@ func module_override(src: []u8, alias: str, mod: str) -> str {
             let key = fl_word(pairs, first, eq)
             let value = fl_word(pairs, eq + 1, end)
             if value != "" && key == alias {
-                return value
+                return ModuleOverride.{ path: value, from_root: true }
             }
             if mod != "" && key == mod && byModule == "" {
                 byModule = value
@@ -1220,28 +1343,28 @@ func module_override(src: []u8, alias: str, mod: str) -> str {
         first = end + 1
     }
     if byModule != "" {
-        return byModule
-    }
-    let local = pkg_replacement(src, alias)
-    if local != "" {
-        return local
-    }
-    if mod != "" {
-        byModule = pkg_replacement(src, mod)
-    }
-    if byModule != "" {
-        return byModule
+        return ModuleOverride.{ path: byModule, from_root: true }
     }
     for i in 0..cli_root_overrides {
         let key = cli_string(cli_root_keys[i])
         if key == alias {
-            return cli_string(cli_root_values[i])
+            return ModuleOverride.{ path: cli_string(cli_root_values[i]), from_root: true }
         }
-        if mod != "" && key == mod {
+        if mod != "" && key == mod && byModule == "" {
             byModule = cli_string(cli_root_values[i])
         }
     }
-    return byModule
+    if byModule != "" {
+        return ModuleOverride.{ path: byModule, from_root: true }
+    }
+    let local = pkg_replacement(src, alias)
+    if local != "" {
+        return ModuleOverride.{ path: local, from_root: false }
+    }
+    if mod != "" {
+        byModule = pkg_replacement(src, mod)
+    }
+    return ModuleOverride.{ path: byModule, from_root: false }
 }
 
 func module_directory(src: []u8, id: u32, i: u32, edge: u32) -> u32 uses /fs:ro {
@@ -1259,9 +1382,9 @@ func module_directory(src: []u8, id: u32, i: u32, edge: u32) -> u32 uses /fs:ro 
             return PKG_ERR_OVERFLOW
         }
     }
-    let replace = module_override(src, alias, mod)
-    if replace != "" {
-        path = replace
+    let ovr = module_override(src, alias, mod)
+    if ovr.path != "" {
+        path = ovr.path
     } else if mod != "" {
         // Offline resolution only. Never fall back to an unversioned
         // source path when the requested cache entry is absent.
@@ -1296,6 +1419,9 @@ func module_directory(src: []u8, id: u32, i: u32, edge: u32) -> u32 uses /fs:ro 
     }
     if path != "" {
         var base = cli_string(cli_dirs[id])
+        if ovr.path != "" && ovr.from_root {
+            base = cli_string(cli_dirs[0])
+        }
         if path[0] == 47 {
             base = ""
         }
@@ -1320,9 +1446,13 @@ func module_declaration(src: []u8, m: ManifestSummary, id: u32) -> u32 {
     if mod != "" && cli_module[id].size == 0 {
         return PKG_ERR_OVERFLOW
     }
+    if cli_expected_module[id].size != 0 && cli_string(cli_expected_module[id]) != mod {
+        return 5014
+    }
     if cli_expected_version[id].size != 0 {
+        let expectedVer = cli_string(cli_expected_version[id])
         let version = src[m.version_start..m.version_end].as_str()
-        if cli_string(cli_expected_module[id]) != mod || module_version(version) != module_version(cli_string(cli_expected_version[id])) {
+        if !module_is_commit_or_pseudo(expectedVer) && module_version(version) != module_version(expectedVer) {
             return 5014
         }
     }
@@ -1457,6 +1587,9 @@ func cli_resolve(edge: u32) -> u32 {
     }
     cli_dep[edge] = child
     if child < cli_nodes {
+        if cli_dep_module[edge].size != 0 && cli_expected_module[child].size != 0 && cli_string(cli_dep_module[edge]) != cli_string(cli_expected_module[child]) {
+            return 5011
+        }
         if cli_dep_version[edge].size != 0 || cli_expected_version[child].size != 0 {
             if cli_string(cli_dep_dir[edge]) != cli_string(cli_dirs[child]) || cli_string(cli_dep_version[edge]) != cli_string(cli_expected_version[child]) {
                 return 5011

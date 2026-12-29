@@ -432,6 +432,166 @@ func tl_repo_url(mod: str, isPriv: bool, overrideURL: str) -> str uses /env:ro, 
     return tl_url_buf[0..n].as_str()
 }
 
+// Commit-hash and Go-style pseudo-version parsing bounds for kuda get.
+const (
+    TlByteDash: u8 = 45
+    TlByteDot: u8 = 46
+    TlByteZero: u8 = 48
+    TlByteNine: u8 = 57
+    TlByteUpperA: u8 = 65
+    TlByteUpperZ: u8 = 90
+    TlByteLowerA: u8 = 97
+    TlByteLowerF: u8 = 102
+    TlByteLowerV: u8 = 118
+    TlByteLowerZ: u8 = 122
+    TlShortShaMin: usize = 7
+    TlPseudoShaMin: usize = 12
+    TlFullShaMax: usize = 40
+    TlTimestampLen: usize = 14
+    TlSecNone: usize = 0
+    TlSecDeps: usize = 1
+    TlSecReplace: usize = 2
+)
+
+func tl_is_digits(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for c in s {
+        if c < TlByteZero || c > TlByteNine {
+            return false
+        }
+    }
+    return true
+}
+
+func tl_is_lower_hex(s: str, minLen: usize, maxLen: usize) -> bool {
+    guard s.len >= minLen && s.len <= maxLen else {
+        return false
+    }
+    for c in s {
+        let isDigit = c >= TlByteZero && c <= TlByteNine
+        let isHex = c >= TlByteLowerA && c <= TlByteLowerF
+        if !isDigit && !isHex {
+            return false
+        }
+    }
+    return true
+}
+
+func tl_is_prerelease(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for c in s {
+        let ok = (c >= TlByteZero && c <= TlByteNine) || (c >= TlByteUpperA && c <= TlByteUpperZ) || (c >= TlByteLowerA && c <= TlByteLowerZ) || c == TlByteDot || c == TlByteDash
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+func tl_extract_commit_sha(ver: str) -> str {
+    if tl_is_lower_hex(ver, TlShortShaMin, TlFullShaMax) {
+        return ver
+    }
+    guard ver.len >= 3 && ver[0] == TlByteLowerV else {
+        return ""
+    }
+    var i: usize = 1
+    var dots: usize = 0
+    var digits: usize = 0
+    while i < ver.len {
+        let c = ver[i]
+        if c >= TlByteZero && c <= TlByteNine {
+            digits += 1
+        } else if c == TlByteDot && digits > 0 && dots < 2 {
+            dots += 1
+            digits = 0
+        } else if c == TlByteDash && digits > 0 && dots == 2 {
+            break
+        } else {
+            return ""
+        }
+        i += 1
+    }
+    guard i < ver.len && ver[i] == TlByteDash else {
+        return ""
+    }
+    let prefixEnd = i + 1
+    var lastDash = ver.len
+    var j = prefixEnd
+    while j < ver.len {
+        if ver[j] == TlByteDash {
+            lastDash = j
+        }
+        j += 1
+    }
+    guard lastDash < ver.len && lastDash >= prefixEnd + TlTimestampLen else {
+        return ""
+    }
+    let sha = str.slice(ver, lastDash + 1, ver.len)
+    guard tl_is_lower_hex(sha, TlPseudoShaMin, TlFullShaMax) else {
+        return ""
+    }
+    let tsStart = lastDash - TlTimestampLen
+    guard tl_is_digits(str.slice(ver, tsStart, lastDash)) else {
+        return ""
+    }
+    let middle = str.slice(ver, prefixEnd, tsStart)
+    if middle == "" || middle == "0." {
+        return sha
+    }
+    if middle.len >= 4 && middle.ends_with(".0.") && tl_is_prerelease(str.slice(middle, 0, middle.len - 3)) {
+        return sha
+    }
+    return ""
+}
+
+func tl_fetch_commit(url: str, sha: str, tmpDest: str, useAuth: bool, header: str, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec {
+    let mk = fs.mkdir_all(tmpDest)
+    var rc: i32 = 1
+    if mk.err == 0 {
+        let initCmd: [6]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "init"]
+        rc = tl_run("/usr/bin/env", initCmd, 30000, outLen)
+        if rc == 0 {
+            let remoteCmd: [9]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "remote", "add", "origin", url]
+            rc = tl_run("/usr/bin/env", remoteCmd, 30000, outLen)
+        }
+        if rc == 0 {
+            if useAuth {
+                let fetchCmd: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "-c", header, "fetch", "--depth", "1", "origin", sha]
+                rc = tl_run("/usr/bin/env", fetchCmd, 120000, outLen)
+            } else {
+                let fetchCmd: [10]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "fetch", "--depth", "1", "origin", sha]
+                rc = tl_run("/usr/bin/env", fetchCmd, 120000, outLen)
+            }
+        }
+        if rc == 0 {
+            let coCmd: [8]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "checkout", "--detach", "FETCH_HEAD"]
+            rc = tl_run("/usr/bin/env", coCmd, 60000, outLen)
+        }
+    }
+    if rc == 0 {
+        return 0
+    }
+    // Fallback for servers or short SHAs that reject shallow SHA fetches.
+    tl_remove_tree(tmpDest)
+    if useAuth {
+        let cloneCmd: [9]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", header, "clone", "--no-checkout", url, tmpDest]
+        rc = tl_run("/usr/bin/env", cloneCmd, 120000, outLen)
+    } else {
+        let cloneCmd: [7]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--no-checkout", url, tmpDest]
+        rc = tl_run("/usr/bin/env", cloneCmd, 120000, outLen)
+    }
+    if rc != 0 {
+        return rc
+    }
+    let coCmd: [8]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "checkout", "--detach", sha]
+    return tl_run("/usr/bin/env", coCmd, 60000, outLen)
+}
+
 func tl_fetch_one(mod: str, ver: str, forcePriv: bool, overrideURL: str, privList: []u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
     if mod.len == 0 || ver.len == 0 {
         eprintln("kuda get: expected <module>@<version>")
@@ -489,12 +649,20 @@ func tl_fetch_one(mod: str, ver: str, forcePriv: bool, overrideURL: str, privLis
     let tmpDest = tl_path_b[0..tn].as_str()
     tl_remove_tree(tmpDest)
     let tok = tl_git_token()
-    var outLen: usize = 0
-    var rc: i32 = 0
-    if isPriv && tok.len > 0 && url.starts_with("https://") {
+    let useAuth = isPriv && tok.len > 0 && url.starts_with("https://")
+    var header = ""
+    if useAuth {
         var hn = tl_put(tl_hdr_buf, 0, "http.extraheader=AUTHORIZATION: Bearer ")
         hn = tl_put(tl_hdr_buf, hn, tok)
-        let args: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", tl_hdr_buf[0..hn].as_str(), "clone", "--depth", "1", "--branch", ver, url, tmpDest]
+        header = tl_hdr_buf[0..hn].as_str()
+    }
+    let commitSha = tl_extract_commit_sha(ver)
+    var outLen: usize = 0
+    var rc: i32 = 0
+    if commitSha != "" {
+        rc = tl_fetch_commit(url, commitSha, tmpDest, useAuth, header, &mut outLen)
+    } else if useAuth {
+        let args: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", header, "clone", "--depth", "1", "--branch", ver, url, tmpDest]
         rc = tl_run("/usr/bin/env", args, 120000, &mut outLen)
     } else {
         let args: [10]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--depth", "1", "--branch", ver, url, tmpDest]
@@ -502,7 +670,7 @@ func tl_fetch_one(mod: str, ver: str, forcePriv: bool, overrideURL: str, privLis
     }
     if rc != 0 {
         tl_remove_tree(tmpDest)
-        eprintln("kuda get: git clone failed (rc={}) for {}@{} from {}", rc, mod, ver, url)
+        eprintln("kuda get: git fetch failed (rc={}) for {}@{} from {}", rc, mod, ver, url)
         if outLen > 0 {
             var end = outLen
             while end > 0 && (tl_out[end - 1] == 10u8 || tl_out[end - 1] == 13u8) {
@@ -537,9 +705,96 @@ func tl_fetch_one(mod: str, ver: str, forcePriv: bool, overrideURL: str, privLis
     return 0
 }
 
+func tl_find_replace(alias: str, mod: str, repKeys: []str, repVals: []str, envReplace: str) -> str {
+    var byModule = ""
+    var first: usize = 0
+    while first < envReplace.len {
+        var end = first
+        while end < envReplace.len && envReplace[end] != 44 {
+            end += 1
+        }
+        var eq = first
+        while eq < end && envReplace[eq] != 61 {
+            eq += 1
+        }
+        if eq < end {
+            let key = tl_trim(envReplace[first..eq].bytes()).as_str()
+            let val = tl_trim(envReplace[eq + 1..end].bytes()).as_str()
+            if val != "" && alias != "" && key == alias {
+                return val
+            }
+            if val != "" && mod != "" && key == mod && byModule == "" {
+                byModule = val
+            }
+        }
+        first = end + 1
+    }
+    if byModule != "" {
+        return byModule
+    }
+    for i in 0..repKeys.len {
+        if alias != "" && repKeys[i] == alias {
+            return repVals[i]
+        }
+        if mod != "" && repKeys[i] == mod && byModule == "" {
+            byModule = repVals[i]
+        }
+    }
+    return byModule
+}
+
+func tl_unquote(raw: []u8) -> str {
+    let t = tl_trim(raw)
+    if t.len >= 2 && t[0] == 34u8 && t[t.len - 1] == 34u8 {
+        return t[1..t.len - 1].as_str()
+    }
+    return t.as_str()
+}
+
 func tl_fetch_manifest(manifest: []u8, privList: []u8) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
-    var sec: usize = 0
+    let envReplace = os.env("KUDA_REPLACE") ?? ""
+    var repKeys: [128]str
+    var repVals: [128]str
+    var repCount: usize = 0
+    var sec = TlSecNone
     var p: usize = 0
+    while p < manifest.len {
+        let ls = p
+        while p < manifest.len && manifest[p] != 10u8 {
+            p += 1
+        }
+        let line = tl_trim(manifest[ls..p])
+        if p < manifest.len {
+            p += 1
+        }
+        if line.len == 0 || line[0] == 35u8 {
+            continue
+        }
+        if line[0] == 91u8 {
+            if line.as_str() == "[replace]" {
+                sec = TlSecReplace
+            } else {
+                sec = TlSecNone
+            }
+            continue
+        }
+        if sec != TlSecReplace || repCount >= repKeys.len {
+            continue
+        }
+        let eq = tl_find_byte(line, 61u8)
+        if eq >= line.len {
+            continue
+        }
+        let key = tl_unquote(line[0..eq])
+        let val = tl_unquote(line[eq + 1..line.len])
+        if key != "" && val != "" {
+            repKeys[repCount] = key
+            repVals[repCount] = val
+            repCount += 1
+        }
+    }
+    sec = TlSecNone
+    p = 0
     var fetched: usize = 0
     while p < manifest.len {
         let ls = p
@@ -555,19 +810,20 @@ func tl_fetch_manifest(manifest: []u8, privList: []u8) -> i32 uses /fs:rw, /proc
         }
         if line[0] == 91u8 {
             if line.as_str() == "[dependencies]" {
-                sec = 1
+                sec = TlSecDeps
             } else {
-                sec = 0
+                sec = TlSecNone
             }
             continue
         }
-        if sec != 1 {
+        if sec != TlSecDeps {
             continue
         }
         let eq = tl_find_byte(line, 61u8)
         if eq >= line.len {
             continue
         }
+        let alias = tl_trim(line[0..eq]).as_str()
         let val = tl_trim(line[eq + 1..line.len])
         if val.len >= 3 && val[0] == 34u8 {
             let endq = tl_find_byte(val[1..val.len], 34u8) + 1
@@ -575,7 +831,15 @@ func tl_fetch_manifest(manifest: []u8, privList: []u8) -> i32 uses /fs:rw, /proc
                 let inner = val[1..endq]
                 let at = tl_find_byte(inner, 64u8)
                 if at > 0 && at + 1 < inner.len {
-                    let rc = tl_fetch_one(inner[0..at].as_str(), inner[at + 1..inner.len].as_str(), false, "", privList)
+                    let modStr = inner[0..at].as_str()
+                    let verStr = inner[at + 1..inner.len].as_str()
+                    let rep = tl_find_replace(alias, modStr, repKeys[0..repCount], repVals[0..repCount], envReplace)
+                    if rep != "" {
+                        println("replaced: {} -> {}", modStr, rep)
+                        fetched += 1
+                        continue
+                    }
+                    let rc = tl_fetch_one(modStr, verStr, false, "", privList)
                     if rc != 0 {
                         return rc
                     }
@@ -626,6 +890,12 @@ func tl_fetch_manifest(manifest: []u8, privList: []u8) -> i32 uses /fs:rw, /proc
                 }
             }
             if modStr != "" && verStr != "" {
+                let rep = tl_find_replace(alias, modStr, repKeys[0..repCount], repVals[0..repCount], envReplace)
+                if rep != "" {
+                    println("replaced: {} -> {}", modStr, rep)
+                    fetched += 1
+                    continue
+                }
                 let rc = tl_fetch_one(modStr, verStr, depPriv, "", privList)
                 if rc != 0 {
                     return rc
