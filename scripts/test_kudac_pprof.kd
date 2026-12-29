@@ -75,31 +75,253 @@ func hasMagicGzip(p: str) -> bool uses /fs:ro {
     return r.err == 0 && r.val == 3 && hdr[0] == 0x1f && hdr[1] == 0x8b && hdr[2] == 0x08
 }
 
-func checkPprofTop(prof: str, needLines: bool, label: str, must1: str, must2: str) -> bool uses /proc:exec, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+// Decode the profile.proto subset produced by the native sampler. The test
+// fixtures fit in output. All nested fields must end at their declared size.
+// Samples precede their tables, so resolve them in a second pass.
+struct Span {
+    pos: usize,
+    end: usize,
+}
+
+func number(c: &mut Span) -> !usize {
+    var n: usize
+    for i in 0..10 {
+        if c.pos >= c.end {
+            fail 1
+        }
+        let b = output[c.pos] as usize
+        c.pos += 1
+        if i == 9 && b > 1 {
+            fail 1
+        }
+        n |= (b & 127) << (7 * i)
+        if b < 128 {
+            return n
+        }
+    }
+    fail 1
+}
+
+func value(c: &mut Span, field: usize) -> !usize {
+    let tag = number(c)?
+    if tag != field * 8 {
+        fail 2
+    }
+    return number(c)?
+}
+
+func message(c: &mut Span, field: usize) -> !Span {
+    let tag = number(c)?
+    if tag != field * 8 + 2 {
+        fail 3
+    }
+    let n = number(c)?
+    if n > c.end - c.pos {
+        fail 3
+    }
+    let begin = c.pos
+    c.pos += n
+    return Span.{ pos: begin, end: c.pos }
+}
+
+func atField(c: Span, field: usize) -> bool {
+    return c.pos < c.end && output[c.pos] as usize == field * 8 + 2
+}
+
+struct Frame {
+    id: usize,
+    line: usize,
+}
+
+struct Symbol {
+    name: usize,
+    file: usize,
+}
+
+struct ValueType {
+    kind: usize,
+    unit: usize,
+}
+
+func valueType(c: &mut Span, field: usize) -> !ValueType {
+    var sub = message(c, field)?
+    let name = value(&mut sub, 1)?
+    let unit = value(&mut sub, 2)?
+    if sub.pos != sub.end {
+        fail 4
+    }
+    return ValueType.{ kind: name, unit: unit }
+}
+
+// Return the byte offset of the first location ID for a negative test.
+func inspectProfile(size: usize, deep: bool) -> !usize {
+    if size == 0 || size >= output.len {
+        fail 5
+    }
+    var top = Span.{ end: size }
+    let samples = valueType(&mut top, 1)?
+    let cpu = valueType(&mut top, 1)?
+    var stacks = top
+    while atField(top, 2) {
+        let ignored = message(&mut top, 2)?
+    }
+    stacks.end = top.pos
+    var mapping = message(&mut top, 3)?
+    let segment = value(&mut mapping, 1)?
+    let low = value(&mut mapping, 2)?
+    let high = value(&mut mapping, 3)?
+    let offset = value(&mut mapping, 4)?
+    let exe = value(&mut mapping, 5)?
+    if segment != 1 || low >= high || offset != 0 || mapping.pos != mapping.end {
+        fail 6
+    }
+    // Kuda numbers both tables densely from one. Limit these tiny fixtures
+    // independently of the runtime's buffer sizes.
+    var frames: [256]Frame
+    var locs: usize
+    while atField(top, 4) {
+        var loc = message(&mut top, 4)?
+        let id = value(&mut loc, 1)?
+        let mid = value(&mut loc, 2)?
+        let pc = value(&mut loc, 3)?
+        locs += 1
+        if id != locs || id >= frames.len || mid != segment || pc < low || pc >= high {
+            fail 7
+        }
+        var line = message(&mut loc, 4)?
+        let fid = value(&mut line, 1)?
+        var row: usize
+        if line.pos < line.end {
+            row = value(&mut line, 2)?
+        }
+        if loc.pos != loc.end || line.pos != line.end {
+            fail 8
+        }
+        frames[id] = Frame.{ id: fid, line: row }
+    }
+    var funcs: [256]Symbol
+    var count: usize
+    while atField(top, 5) {
+        var fn = message(&mut top, 5)?
+        let id = value(&mut fn, 1)?
+        let name = value(&mut fn, 2)?
+        let system = value(&mut fn, 3)?
+        let file = value(&mut fn, 4)?
+        if fn.pos < fn.end {
+            let start = value(&mut fn, 5)?
+        }
+        count += 1
+        if id != count || id >= funcs.len || name != system || fn.pos != fn.end {
+            fail 9
+        }
+        funcs[id] = Symbol.{ name: name, file: file }
+    }
+    var strings: [256]str
+    var n: usize
+    while atField(top, 6) {
+        if n == strings.len {
+            fail 10
+        }
+        let s = message(&mut top, 6)?
+        strings[n] = output[s.pos..s.end].as_str()
+        n += 1
+    }
+    let started = value(&mut top, 9)?
+    let duration = value(&mut top, 10)?
+    let clock = valueType(&mut top, 11)?
+    let period = value(&mut top, 12)?
+    if top.pos != top.end || duration == 0 || period == 0 || exe == 0 || exe >= n || strings[0] != "" {
+        fail 11
+    }
+    if samples.kind >= n || samples.unit >= n || cpu.kind >= n || cpu.unit >= n {
+        fail 12
+    }
+    if strings[samples.kind] != "samples" || strings[samples.unit] != "count" {
+        fail 13
+    }
+    if strings[cpu.kind] != "cpu" || strings[cpu.unit] != "nanoseconds" || clock.kind != cpu.kind || clock.unit != cpu.unit {
+        fail 14
+    }
+    for i in 1..count + 1 {
+        if funcs[i].name == 0 || funcs[i].name >= n || funcs[i].file >= n {
+            fail 15
+        }
+    }
+    for i in 1..locs + 1 {
+        if frames[i].id == 0 || frames[i].id > count {
+            fail 16
+        }
+    }
+    var found: bool
+    var firstId: usize
+    while stacks.pos < stacks.end {
+        var stack = message(&mut stacks, 2)?
+        var depth: usize
+        var matches = true
+        while stack.pos < stack.end && output[stack.pos] == 8 {
+            if firstId == 0 {
+                firstId = stack.pos + 1
+            }
+            let loc = value(&mut stack, 1)?
+            if loc == 0 || loc > locs || depth >= 64 {
+                fail 17
+            }
+            let frame = frames[loc]
+            let f = funcs[frame.id]
+            let name = strings[f.name]
+            if deep {
+                if depth == 0 {
+                    matches = name == "main.deepBurn"
+                } else if name != "main.recurse" {
+                    matches = false
+                }
+            } else if depth == 0 {
+                matches = name == "main.innerBurn" && frame.line == 7 && strings[f.file].ends_with("hot.kd")
+            } else if depth == 1 && name != "main.midCaller" {
+                matches = false
+            } else if depth == 2 && name != "main.main" {
+                matches = false
+            }
+            depth += 1
+        }
+        let hits = value(&mut stack, 2)?
+        let nanos = value(&mut stack, 2)?
+        if depth == 0 || stack.pos != stack.end || hits == 0 || nanos / hits != period || nanos % hits != 0 {
+            fail 18
+        }
+        if matches && ((deep && depth == 64) || (!deep && depth >= 3)) {
+            found = true
+        }
+    }
+    if !found {
+        fail 19
+    }
+    return firstId
+}
+
+func checkProfile(prof: str, deep: bool, label: str) -> bool uses /proc:exec, /fs:ro, /io/stdout:wo, /io/stderr:wo {
     if !hasMagicGzip(prof) {
         eprintln("FAIL {}: missing RFC 1952 gzip header in {}", label, prof)
         return false
     }
-    let gz: [2]str = ["-t", prof]
+    // Decompression checks both the stream and its trailer.
+    let gz: [2]str = ["-dc", prof]
     if run("/usr/bin/gzip", gz[..]) != 0 {
-        eprintln("FAIL {}: gzip -t rejected {} [{}]", label, prof, text())
+        eprintln("FAIL {}: gzip rejected {}", label, prof)
         return false
     }
-    var rc: i32 = 0
-    if needLines {
-        let args: [6]str = ["tool", "pprof", "-top", "-nodefraction=0", "-lines", prof]
-        rc = run("/usr/bin/env", ["go", args[0], args[1], args[2], args[3], args[4], args[5]])
-    } else {
-        let args: [5]str = ["tool", "pprof", "-top", "-nodefraction=0", prof]
-        rc = run("/usr/bin/env", ["go", args[0], args[1], args[2], args[3], args[4]])
-    }
-    if rc != 0 {
-        eprintln("FAIL {}: go tool pprof -top exited {} [{}]", label, rc, text())
+    let result = inspectProfile(outputSize, deep)
+    if result.err != 0 {
+        eprintln("FAIL {}: profile check {} ({} bytes)", label, result.err, outputSize)
         return false
     }
-    let out = text()
-    if !str.contains(out, must1) || !str.contains(out, must2) {
-        eprintln("FAIL {}: missing '{}' or '{}' in pprof output:\n{}", label, must1, must2, out)
+    if inspectProfile(outputSize - 1, deep).err == 0 || inspectProfile(outputSize, !deep).err == 0 {
+        eprintln("FAIL {}: accepted truncation or the wrong stack", label)
+        return false
+    }
+    output[result.val] = 0
+    if inspectProfile(outputSize, deep).err != 17 {
+        eprintln("FAIL {}: unreferenced symbols hid a broken sample", label)
         return false
     }
     println("PASS {}", label)
@@ -178,11 +400,7 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL running --pprof binary [{}]", text())
         return false
     }
-    if !checkPprofTop(prof1, true, "--pprof hot-loop attribution with file:line", "main.innerBurn", "hot.kd:7") {
-        return false
-    }
-    if !str.contains(text(), "main.midCaller") || !str.contains(text(), "main.main") {
-        eprintln("FAIL missing caller frames in pprof output:\n{}", text())
+    if !checkProfile(prof1, false, "--pprof hot-loop attribution with file:line") {
         return false
     }
     println("PASS --pprof full caller chain (innerBurn <- midCaller <- main)")
@@ -199,7 +417,7 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL running --instrument=pprof binary [{}]", text())
         return false
     }
-    if !checkPprofTop(prof2, false, "--instrument=pprof alias", "main.innerBurn", "main.midCaller") {
+    if !checkProfile(prof2, false, "--instrument=pprof alias") {
         return false
     }
     // 4. kuda run --cpuprofile=<path>.
@@ -209,7 +427,7 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL kuda run --cpuprofile [{}]", text())
         return false
     }
-    if !checkPprofTop(prof3, false, "kuda run --cpuprofile", "main.innerBurn", "main.midCaller") {
+    if !checkProfile(prof3, false, "kuda run --cpuprofile") {
         return false
     }
     // 5. Deep recursion (depth 80 > max depth 64) truncates cleanly.
@@ -225,7 +443,7 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL running deep --pprof binary [{}]", text())
         return false
     }
-    if !checkPprofTop(prof4, false, "deep recursion max-depth truncation", "main.deepBurn", "main.recurse") {
+    if !checkProfile(prof4, true, "deep recursion max-depth truncation") {
         return false
     }
     // 6. Fail-closed rejection paths.
