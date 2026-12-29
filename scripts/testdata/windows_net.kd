@@ -32,6 +32,49 @@ func prefix(fd: i32, expected: str) uses /net/tcp:ro, /clock:ro {
     assert(again.err == 0 && again.val == 1 && data[0] == expected[0])
 }
 
+func offer(fd: i32, data: []u8) -> !usize uses /net/tcp:wo {
+    return net.try_write(fd, data)?
+}
+
+// Withhold reads until the sender would block. Short sends must report
+// exactly the prefix accepted so the receiver sees neither gaps nor repeats.
+func pressure(client: i32, peer: i32) ! uses /net:rw {
+    var data: [65537]u8
+    for i in 0..data.len {
+        data[i] = (i % 251) as u8
+    }
+    assert(offer(client, b"")? == 0)
+    var sent = 0usize
+    var blocked = false
+    for _ in 0..1024 {
+        let start = sent % data.len
+        let r = offer(client, data[start..])
+        if r.err == 11 {
+            blocked = true
+            break
+        }
+        assert(r.err == 0 && r.val > 0 && r.val <= data.len - start)
+        sent += r.val
+    }
+    assert(blocked && sent > 0)
+    var buf: [16384]u8
+    var got = 0usize
+    while got < sent {
+        let n = net.read_timeout(peer, buf, 2000)?
+        assert(n > 0 && n <= sent - got)
+        for i in 0..n {
+            assert(buf[i] == data[(got + i) % data.len])
+        }
+        got += n
+    }
+    var fds: [1]i32 = [client]
+    var masks: [1]u16 = [4]
+    var ready: [1]u16
+    assert(net.poll(fds, masks, ready, 2000)? == 1 && ready[0] == 4)
+    assert(offer(client, b"!")? == 1)
+    assert(net.read_timeout(peer, buf, 2000)? == 1 && buf[0] == 33)
+}
+
 func stream() ! uses /net:rw, /clock:ro {
     let server = net.listen("127.0.0.1:0")?
     defer net.close(server)
@@ -70,6 +113,7 @@ func stream() ! uses /net:rw, /clock:ro {
     }
     assert(body[..got].as_str() == "ping")
     assert(net.try_peek(peer, body).err == 11)
+    pressure(client, peer)?
     let _rc = net.shutdown(client, 1)?
     assert(net.poll(fds, mask, ready, 2000)? > 0)
     assert(net.try_peek(peer, body)? == 0)
@@ -111,6 +155,7 @@ func descriptors() ! uses /net:rw {
     assert(m == 1 && ready[0] == 0 && ready[1] == 32)
     var dst: [1]u8
     assert(net.try_peek(fd, dst).err == 9)
+    assert(offer(fd, b"x").err == 9)
     let gone = net.local_port(fd)
     assert(gone.err == 9)
     let bad = net.poll(fds, mask[..1], ready, 0)
