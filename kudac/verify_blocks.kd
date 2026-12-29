@@ -478,6 +478,7 @@ struct BlockWorld {
     linked: bool,
     prior: str,
     prior_size: u64,
+    start: usize,
     replaced: bool,
     uncertain: bool,
     cut: bool,
@@ -555,6 +556,147 @@ func vb_mount(src: []u8, n: u32) -> bool {
     return true
 }
 
+// Both files are immutable after a cut. Keep the old bytes while a
+// replacement is in flight so either binding can be replayed exactly.
+var vb_media: [65536]u8
+
+var vb_literal: [65536]u8
+
+// Zero denotes a concrete byte. Otherwise keep the exact input term.
+var vb_symbols: [65536]usize
+
+func vb_append_array(src: []u8, array: u32) -> bool {
+    var item = lw_next[lw_first[array]]
+    let end = lw_last[array]
+    if item == end {
+        return false
+    }
+    while item != end {
+        let pos = vb_world.start + (vb_world.length as usize)
+        if pos >= vb_media.len || item == 0 {
+            return false
+        }
+        if !lw_is_ident_sym(fl_sym(item)) && fl_sym(item) != g_vs_int_lit {
+            return false
+        }
+        let value = vb_widen(vb_expr(src, item, 0), 255)
+        if value == 0 {
+            return false
+        }
+        vb_symbols[pos] = value
+        vb_world.length += 1
+        item = lw_next[item]
+        if item != end {
+            if fl_text(src, item) != "," {
+                return false
+            }
+            item = lw_next[item]
+        }
+    }
+    return true
+}
+
+func vb_decode_bytes(src: []u8, n: u32) -> usize {
+    let bad = vb_literal.len + 1
+    if n == 0 || fl_sym(n) != vb_bytes {
+        return bad
+    }
+    let raw = fl_text(src, n)
+    if raw.len < 3 || !raw.starts_with("b\"") || raw[raw.len - 1] != 34 {
+        return bad
+    }
+    var i: usize = 2
+    var size: usize
+    let end = raw.len - 1
+    while i < end {
+        if size == vb_literal.len {
+            return bad
+        }
+        var c = raw[i]
+        i += 1
+        if c == 34 || c == 10 || c == 13 {
+            return bad
+        }
+        if c == 92 {
+            if i == end {
+                return bad
+            }
+            c = raw[i]
+            i += 1
+            if c == 120 {
+                if i + 2 > end {
+                    return bad
+                }
+                let hi = cli_hex(raw[i])
+                let lo = cli_hex(raw[i + 1])
+                if hi > 15 || lo > 15 {
+                    return bad
+                }
+                c = (hi << 4) | lo
+                i += 2
+            } else if c == 110 {
+                c = 10
+            } else if c == 114 {
+                c = 13
+            } else if c == 116 {
+                c = 9
+            } else if c == 48 {
+                c = 0
+            } else if c != 34 && c != 92 && c != 123 && c != 125 {
+                return bad
+            }
+        }
+        vb_literal[size] = c
+        size += 1
+    }
+    return size
+}
+
+func vb_survivor(src: []u8, n: u32) -> bool {
+    if !vb_world.cut || n == 0 || !lw_is_ident_sym(fl_sym(n)) {
+        return false
+    }
+    let i = vb_lookup(fl_text(src, n))
+    return i != vb_bound && vb_terms[vb_names[i].value].kind == VBBytes
+}
+
+func vb_equal_bytes(src: []u8, a: u32, b: u32) -> usize {
+    if !vb_survivor(src, a) {
+        return 0
+    }
+    let size = vb_decode_bytes(src, b)
+    if size > vb_literal.len {
+        return 0
+    }
+    if size != vb_world.length as usize {
+        return vb_bool(false)
+    }
+    var result = vb_bool(true)
+    for i in 0..size {
+        let pos = vb_world.start + i
+        if vb_symbols[pos] == 0 {
+            if vb_media[pos] != vb_literal[i] {
+                return vb_bool(false)
+            }
+        } else {
+            let same = vb_arithmetic("==", vb_symbols[pos], vb_fixed(VBNumber, vb_literal[i] as u64))
+            if same == 0 || result == 0 {
+                return 0
+            }
+            if vb_terms[same].kind == VBBool {
+                if vb_terms[same].low == 0 {
+                    return same
+                }
+            } else if vb_terms[result].kind == VBBool {
+                result = same
+            } else {
+                result = vb_logic(VBAnd, result, same)
+            }
+        }
+    }
+    return result
+}
+
 func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
     if !vb_world.isolated || vb_world.root == "" || a == 0 {
         return 0
@@ -596,6 +738,7 @@ func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
         if leaf != "ctl" && fl_text(src, b) == "4" && vb_world.file != "" && path != vb_world.file && vb_world.prior == "" && vb_world.fd == 0 && vb_world.linked && vb_world.synced == vb_world.length {
             vb_world.prior = vb_world.file
             vb_world.prior_size = vb_world.synced
+            vb_world.start = vb_world.length as usize
             vb_world.file = ""
             vb_world.length = 0
             vb_world.synced = 0
@@ -616,12 +759,21 @@ func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
     if id != vb_world.fd && id != vb_world.dir {
         return 0
     }
-    if op == "write_all" && tried && id == vb_world.fd && fl_sym(b) == vb_bytes {
-        let literal = fl_text(src, b)
-        if !literal.starts_with("b\"") || literal.contains("\\") || literal.len < 3 {
+    if op == "write_all" && tried && id == vb_world.fd && b != 0 && fl_sym(b) == fl_array {
+        if !vb_append_array(src, b) {
             return 0
         }
-        vb_world.length += (literal.len - 3) as u64
+    } else if op == "write_all" && tried && id == vb_world.fd && fl_sym(b) == vb_bytes {
+        let size = vb_decode_bytes(src, b)
+        let off = vb_world.start + (vb_world.length as usize)
+        if size > vb_media.len - off {
+            return 0
+        }
+        for i in 0..size {
+            vb_media[off + i] = vb_literal[i]
+            vb_symbols[off + i] = 0
+        }
+        vb_world.length += size as u64
     } else if op == "ctl" && !tried && id == vb_world.fd && fl_text(src, b) == "0" {
         vb_world.synced = vb_world.length
     } else if op == "ctl" && !tried && id == vb_world.dir && fl_text(src, b) == "1" {
@@ -726,6 +878,9 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
         return 0
     }
     if binding == vb_bound {
+        if base == "verify" && op == "bytes_equal" && !tried {
+            return vb_equal_bytes(src, a, b)
+        }
         if base == "plan9" {
             return vb_io(src, n, op, a, b, tried)
         }
@@ -771,6 +926,7 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
             vb_world.uncertain = vb_world.replaced && !vb_world.linked
             if !vb_world.replaced || (vb_world.uncertain && !vb_keep_rename) {
                 vb_world.file = vb_world.prior
+                vb_world.start = 0
                 vb_world.length = vb_world.prior_size
             }
             vb_world.linked = true
@@ -887,6 +1043,26 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     }
     if vb_pure {
         return 0
+    }
+    if kind == g_vs_index_expr && vb_survivor(src, first) {
+        let key = lw_next[lw_next[first]]
+        if key == 0 || lw_next[key] != last {
+            return 0
+        }
+        let index = vb_expr(src, key, depth + 1)
+        if !vb_numeric(index) || vb_terms[index].low != vb_terms[index].high {
+            return 0
+        }
+        let off = vb_terms[index].low
+        if off >= vb_world.length {
+            return vb_stop(n, "byte_out_of_bounds", true)
+        }
+        let pos = vb_world.start + (off as usize)
+        if vb_symbols[pos] != 0 {
+            return vb_symbols[pos]
+        }
+        let value = vb_media[pos]
+        return vb_widen(vb_fixed(VBNumber, value as u64), 255)
     }
     if kind == g_ssym_field_expr && lw_is_ident_sym(fl_sym(first)) {
         let name = fl_text(src, first)

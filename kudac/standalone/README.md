@@ -727,13 +727,20 @@ A block with no invariant is unproven. Both `UNPROVEN` and
   explicit enum tags, terminal states and fallible transitions.
 - The storage model covers one file and one optional atomic replacement
   in an isolated `rfork(1)`. A write appends literal bytes. File control
-  0 makes the current length durable. Directory control 1 makes the
+  0 makes the written prefix durable. Directory control 1 makes the
   name durable. Once the original file and its name are durable, write
   and close a second file and call `plan9.rename(temp, original)?`.
   A simulated cut before directory sync checks both the old binding and
   the replacement. After sync only the replacement survives. In either
-  case unsynced bytes are lost. This model checks lengths only. The model also supports a virtual
-  clock advanced by an unsigned duration. It performs no host I/O.
+  case the model discards unsynced bytes. Writes can use byte strings
+  or arrays such as `[a, 0, b]` with unsigned byte parameters. At most
+  65,536 bytes fit across the original and replacement together.
+  After `let data = plan9.read_file("/fs/log/commit")?`, use
+  `verify.bytes_equal(data, b"\x00A\xff")` for exact content and
+  length or `data[0] == a` for an individual byte. An index must have
+  a known value. An out-of-range read fails verification.
+  The model also supports a virtual clock advanced by an unsigned
+  duration. It performs no host I/O.
 - `COUNTEREXAMPLE` identifies a false condition, rejected transition
   or lost directory entry. Unsupported operations, possible overflow
   and conditions the verifier cannot establish give `UNPROVEN`.
