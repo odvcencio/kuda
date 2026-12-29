@@ -142,7 +142,7 @@ func winAdopt(s: usize) -> !i32 {
     fail 24
 }
 
-func winSocket(family: u8, kind: usize) -> !i32 {
+func winStartup() -> !void {
     if !wsaReady {
         var info: [64]u64
         let rc = WSAStartup(0x202, (&info[0]) as usize)
@@ -151,6 +151,10 @@ func winSocket(family: u8, kind: usize) -> !i32 {
         }
         wsaReady = true
     }
+}
+
+func winSocket(family: u8, kind: usize) -> !i32 {
+    winStartup()?
     // WSA_FLAG_NO_HANDLE_INHERIT
     return winAdopt(WSASocketW(family as usize, kind, 0, 0, 0, 128))?
 }
@@ -565,4 +569,164 @@ func winNetPoll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usiz
         }
     }
     return ready
+}
+
+// Hand one connected TCP socket to another instance of this executable.
+// Only a small control record travels over the pipe. The immutable job is
+// copied once from scatter buffers into an unnamed page-file mapping.
+// No command or path is supplied by the caller.
+extern "windows" func GetModuleFileNameW(module: usize, dst: usize, size: usize) -> usize
+extern "windows" func GetStdHandle(which: usize) -> usize
+extern "windows" func GetFileType(file: usize) -> usize
+extern "windows" func CreatePipe(input: usize, output: usize, sa: usize, size: usize) -> usize
+extern "windows" func SetHandleInformation(file: usize, mask: usize, flags: usize) -> usize
+extern "windows" func ReadFile(file: usize, dst: usize, size: usize, done: usize, overlap: usize) -> usize
+extern "windows" func WriteFile(file: usize, src: usize, size: usize, done: usize, overlap: usize) -> usize
+extern "windows" func CloseHandle(file: usize) -> usize
+extern "windows" func CreateFileMappingW(file: usize, sa: usize, mode: usize, hi: usize, lo: usize, name: usize) -> usize
+extern "windows" func MapViewOfFile(mapping: usize, mode: usize, hi: usize, lo: usize, size: usize) -> usize
+extern "windows" func UnmapViewOfFile(data: usize) -> usize
+extern "windows" func RtlMoveMemory(dst: usize, src: usize, count: usize) -> usize
+extern "windows" func InitializeProcThreadAttributeList(list: usize, count: usize, flags: usize, size: usize) -> usize
+extern "windows" func UpdateProcThreadAttribute(list: usize, flags: usize, attr: usize, value: usize, size: usize, old: usize, used: usize) -> usize
+extern "windows" func DeleteProcThreadAttributeList(list: usize) -> usize
+extern "windows" func CreateProcessW(image: usize, command: usize, process: usize, thread: usize, inherit: usize, flags: usize, env: usize, cwd: usize, startup: usize, info: usize) -> usize
+extern "windows" func WaitForSingleObject(file: usize, ms: usize) -> usize
+extern "windows" func GetExitCodeProcess(process: usize, code: usize) -> usize
+extern "winsock" func WSADuplicateSocketW(s: usize, pid: usize, info: usize) -> usize
+
+struct SocketJob {
+    Pid: i32,
+    Process: usize,
+}
+
+var socketJobs: [32]SocketJob
+const SnapshotLimit: usize = 134217728
+const TicketBytes: usize = 672
+
+func winSnapshot(parts: [][]u8, size: usize) -> !usize {
+    let mapping = CreateFileMappingW(0xffffffffffffffff, 0, 4, 0, size, 0)
+    if mapping == 0 { fail 12 }
+    errdefer CloseHandle(mapping)
+    let data = MapViewOfFile(mapping, 2, 0, 0, size)
+    if data == 0 { fail 12 }
+    defer UnmapViewOfFile(data)
+    var pos = 0usize
+    for part in parts {
+        if part.len > size - pos { fail 22 }
+        if part.len != 0 {
+            RtlMoveMemory(data + pos, (&part[0]) as usize, part.len)
+            pos += part.len
+        }
+    }
+    return mapping
+}
+
+// STARTUPINFOEXW restricts inheritance to the read end and mapping.
+// The socket itself crosses only through WSADuplicateSocketW after the
+// child has a PID. A failed launch leaves the parent's socket untouched.
+func winLaunch(input: usize, mapping: usize, child: &mut [3]usize) -> bool {
+    var path: [32768]u16
+    let n = GetModuleFileNameW(0, (&path[0]) as usize, path.len)
+    if n == 0 || n >= path.len { return false }
+    var command: [32]u16
+    for i, c in b"kuda --kuda-net-worker" { command[i] = c as u16 }
+    var attributes: [128]usize
+    let list = (&attributes[0]) as usize
+    var bytes: usize = 1024
+    if InitializeProcThreadAttributeList(list, 1, 0, (&bytes) as usize) == 0 { return false }
+    defer DeleteProcThreadAttributeList(list)
+    let pass: [2]usize = [input, mapping]
+    if UpdateProcThreadAttribute(list, 0, 0x20002, (&pass[0]) as usize, 16, 0, 0) == 0 { return false }
+    var startup: [14]usize
+    startup[0] = 112
+    startup[7] = 0x10000000000
+    startup[10] = input
+    startup[13] = list
+    if SetHandleInformation(input, 1, 1) == 0 || SetHandleInformation(mapping, 1, 1) == 0 { return false }
+    return CreateProcessW((&path[0]) as usize, (&command[0]) as usize, 0, 0, 1, 0x08080000, 0, 0, (&startup[0]) as usize, (&(*child)[0]) as usize) != 0
+}
+
+func winNetStartWorker(fd: i32, parts: [][]u8) -> !i32 {
+    let s = winHandle(fd)?
+    var peer: [16]usize
+    var length: u32 = 128
+    if getpeername(s, (&peer[0]) as usize, (&length) as usize) != 0 { fail 107 }
+    var kind: u32
+    length = 4
+    if getsockopt(s, 0xffff, 0x1008, (&kind) as usize, (&length) as usize) != 0 || kind != 1 { fail 22 }
+    var slot = 0usize
+    while slot < socketJobs.len && socketJobs[slot].Pid != 0 { slot += 1 }
+    if slot == socketJobs.len { fail 11 }
+    var size = 0usize
+    for part in parts {
+        if part.len > SnapshotLimit - size { fail 7 }
+        size += part.len
+    }
+    if size == 0 { fail 22 }
+    let mapping = winSnapshot(parts, size)?
+    defer CloseHandle(mapping)
+    var input: usize
+    var output: usize
+    if CreatePipe((&input) as usize, (&output) as usize, 0, 4096) == 0 { fail 24 }
+    defer CloseHandle(input)
+    defer CloseHandle(output)
+    var child: [3]usize
+    if !winLaunch(input, mapping, &mut child) { fail 11 }
+    defer CloseHandle(child[1])
+    errdefer CloseHandle(child[0])
+    let pid = child[2] as i32
+    if pid <= 0 { fail 11 }
+    var ticket: [84]usize
+    ticket[0] = 0x4b574e31
+    ticket[1] = mapping
+    ticket[2] = size
+    if WSADuplicateSocketW(s, pid as usize, (&ticket[4]) as usize) != 0 { fail winLast() }
+    var done: u32
+    if WriteFile(output, (&ticket[0]) as usize, TicketBytes, (&done) as usize, 0) == 0 || done as usize != TicketBytes { fail 5 }
+    socketJobs[slot] = SocketJob.{ Pid: pid, Process: child[0] }
+    return pid
+}
+
+var workerClaimed: bool
+
+func winNetWorkerInput(mut dst: []mut u8, used: &mut usize) -> !i32 {
+    *used = 0
+    if workerClaimed || os.argc() != 2 || os.argv(1) != "--kuda-net-worker" { fail 22 }
+    workerClaimed = true
+    let input = GetStdHandle(0xfffffff6)
+    if GetFileType(input) != 3 { fail 9 }
+    defer CloseHandle(input)
+    var ticket: [84]usize
+    var done: u32
+    if ReadFile(input, (&ticket[0]) as usize, TicketBytes, (&done) as usize, 0) == 0 || done as usize != TicketBytes || ticket[0] != 0x4b574e31 { fail 5 }
+    let mapping = ticket[1]
+    defer CloseHandle(mapping)
+    let size = ticket[2]
+    if size == 0 || size > SnapshotLimit || size > dst.len { fail 7 }
+    let data = MapViewOfFile(mapping, 4, 0, 0, size)
+    if data == 0 { fail 12 }
+    defer UnmapViewOfFile(data)
+    RtlMoveMemory((&dst[0]) as usize, data, size)
+    winStartup()?
+    let fd = winAdopt(WSASocketW(0xffffffff, 0xffffffff, 0xffffffff, (&ticket[4]) as usize, 0, 128))?
+    *used = size
+    return fd
+}
+
+// Reap only our own outstanding worker handles. PIDs are never opened.
+func winTryWait(pid: i32) -> !i32 {
+    if pid <= 0 { fail 22 }
+    for i in 0..socketJobs.len {
+        let job = socketJobs[i]
+        if job.Pid != pid { continue }
+        let state = WaitForSingleObject(job.Process, 0)
+        if state == 258 { fail 11 }
+        socketJobs[i] = SocketJob.{ }
+        defer CloseHandle(job.Process)
+        var code: u32
+        if state != 0 || GetExitCodeProcess(job.Process, (&code) as usize) == 0 { fail 5 }
+        return code as i32
+    }
+    fail 10
 }

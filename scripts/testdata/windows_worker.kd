@@ -1,0 +1,62 @@
+// A real loopback handoff on Windows. The caller closes its copy before
+// waiting for an answer. Only the worker can serve this client.
+pkg winworker
+
+import std.text
+
+func child() -> !i32 uses /net/tcp:rw, /proc/fork:ctl {
+    var buf: [8192]u8
+    var used: usize
+    let fd = net.worker_input(buf[..], &mut used)?
+    defer net.close(fd)
+    assert(used == 8192 && buf[..4].as_str() == "head")
+    for i in 4..used {
+        assert(buf[i] == ((i - 4) % 251) as u8)
+    }
+    assert(net.worker_input(buf[..], &mut used).err == 22 && used == 0)
+    assert(net.read_timeout(fd, buf[..1], 5000)? == 1 && buf[0] == 65)
+    assert(net.write_timeout(fd, b"Z", 5000)? == 1)
+    return 37
+}
+
+@budget(threads = 1)
+func main() -> !i32 uses /net/tcp:rw, /proc/fork:ctl, /clock:ro {
+    if os.argc() == 2 && os.argv(1) == "--kuda-net-worker" {
+        return child()?
+    }
+    var bytes: [8188]u8
+    for i in 0..bytes.len {
+        bytes[i] = (i % 251) as u8
+    }
+    let parts: [3][]u8 = [b"head", b"", bytes[..]]
+    var used: usize
+    assert(net.worker_input(bytes[..], &mut used).err == 22)
+    assert(net.start_worker(-1, parts[..]).err == 9)
+    let server = net.listen("127.0.0.1:0")?
+    defer net.close(server)
+    var dest: [32]u8
+    let n = text.Put(dest[..], 0, b"127.0.0.1:")
+    let digits = text.FormatU64(net.local_port(server)? as u64, dest[n..]) ?? b""
+    assert(digits.len != 0)
+    let client = net.dial_timeout(dest[..n + digits.len].as_str(), 2000)?
+    defer net.close(client)
+    let fd = net.accept_timeout(server, 2000)?
+    assert(net.start_worker(fd, parts[..0]).err == 22)
+    let pid = net.start_worker(fd, parts[..])?
+    net.close(fd)
+    assert(pid > 0 && proc.try_wait(pid).err == 11)
+    bytes[17] = 0
+    assert(net.write_timeout(client, b"A", 2000)? == 1)
+    assert(net.read_timeout(client, bytes[..1], 5000)? == 1 && bytes[0] == 90)
+    let start = clock.mono_ns()
+    while true {
+        let done = proc.try_wait(pid)
+        if done.err != 11 {
+            assert(done.err == 0 && done.val == 37)
+            break
+        }
+        assert(clock.mono_ns() - start < 5000000000)
+    }
+    assert(proc.try_wait(pid).err == 10)
+    return 0
+}
