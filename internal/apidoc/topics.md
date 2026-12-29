@@ -85,7 +85,7 @@ See `kuda api sugar` for receiver methods, guard, ?T/??, multiline strings, grou
    # project directory; module identity is still enforced (KD5014).
    [modules]
    private = ["github.com/your-org/*"]   # or $KUDA_PRIVATE
-   kuda get <module>@<tag|sha|pseudo-version> [--repo <url>] skips replaced deps.
+   kuda get (manifest mode) skips replaced deps; explicit kuda get <module>@<tag|sha|pseudo-version> [--repo <url>] fetches the requested ref.
 
 9. Common gotchas:
    - `at` is a reserved grammar keyword (cap X at "/path"); never name variables `at`.
