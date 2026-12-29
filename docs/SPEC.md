@@ -633,8 +633,10 @@ The default limit is four workers. Set `@budget(threads = M)` on the function to
 
 #### CUDA kernels from `par for`
 
-Save this as `axpy.kd` and run `kuda build --target=ptx --march=sm_80 -o axpy.ptx axpy.kd`.
-The compiler emits PTX and a `.kdreceipt.json` file in pure Go. To check the
+> **Standalone CLI (`v0.17.0+`):** The pure-Kuda standalone compiler supports `kuda build --target=ptx <input.kd> <output.ptx>`, emitting PTX 6.5 for `.target sm_75` directly without `--march`, `-o`, or `@export` (see [`kudac/standalone/README.md`](../kudac/standalone/README.md)). The `--march=sm_80`, `-o`, and `@export` interface documented below applies to the **archived** Go Stage-0 backend at git tag `bootstrap-go-archive` (`v0.15.1`).
+
+*Archived Stage-0 interface (`bootstrap-go-archive`, `v0.15.1`):* save this as `axpy.kd` and run `kuda build --target=ptx --march=sm_80 -o axpy.ptx axpy.kd`.
+The archived Go compiler emits PTX and a `.kdreceipt.json` file in pure Go. To check the
 module with the NVIDIA toolkit, run `ptxas -arch=sm_80 axpy.ptx -o axpy.cubin`.
 
 ```kuda
