@@ -1095,6 +1095,7 @@ slice spans are validated in 64 bits so `ptr + len * stride` cannot wrap `i32`.
 The wasm32 runtime provides sine and cosine for both `f32` and `f64`, using
 Kuda range reduction. These routines link on demand as private symbols without
 host imports.
+Ordinary calls on the WebAssembly target can pass up to 32 Kuda source arguments, distinct from their binary encoding.
 
 ## Reproduce a Linux release
 
