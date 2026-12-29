@@ -1,0 +1,693 @@
+pkg system
+
+// Runtime support for native Go-style CPU profiling (--pprof).
+// Unpacked ONLY when a program is built with --pprof or --instrument=pprof.
+// Activated at runtime by passing --cpuprofile=<path>.
+extern "linux" func pprofTable() -> usize;
+
+extern "linux" func pprofHandler() -> usize;
+
+extern "linux" func pprofRestorer() -> usize;
+
+extern "linux" func lend(p: usize, n: usize) -> []mut u8;
+
+const (
+    PprofRtRingCap: usize = 4096
+    PprofRtMaxDepth: usize = 64
+    PprofRtSlotBytes: usize = 520
+    PprofRtPeriodNs: i64 = 10000000 // 100 Hz = 10 ms
+    PprofRtSigProf: usize = 27
+    PprofRtSaFlags: usize = 0x14000004 // SA_SIGINFO | SA_RESTORER | SA_RESTART
+)
+
+var pprofOutPath: str
+
+var pprofActive: bool
+
+var pprofStartNs: u64
+
+// Deduplicated unique stacks (open-addressed hash table, power of 2).
+var pprofStkHash: [8192]u64
+
+var pprofStkSlot: [8192]usize
+
+var pprofStkUsed: [8192]bool
+
+var pprofStkCount: [8192]i64
+
+// Deduplicated locations by PC.
+var pprofLocHash: [16384]usize
+
+var pprofLocUsed: [16384]bool
+
+var pprofLocPC: [8192]usize
+
+var pprofLocID: [8192]u64
+
+var pprofLocFnIdx: [8192]usize
+
+var pprofLocLine: [8192]i64
+
+var pprofLocFileUnit: [8192]usize
+
+var pprofLocCount: usize
+
+// Deduplicated functions by function table index.
+var pprofFnMap: [8192]usize
+
+var pprofFnMapUsed: [8192]bool
+
+var pprofFnTblIdx: [2048]usize
+
+var pprofFnID: [2048]u64
+
+var pprofFnCount: usize
+
+// Deduplicated string table (entry 0 is always "").
+var pprofStrBuf: [131072]u8
+
+var pprofStrBufLen: usize
+
+var pprofStrOff: [4096]usize
+
+var pprofStrLen: [4096]usize
+
+var pprofStrCount: usize
+
+// Protobuf & gzip output buffers (in BSS; zero file overhead).
+var pprofProto: [524288]u8
+
+var pprofProtoLen: usize
+
+var pprofGzip: [557056]u8
+
+var pprofGzipLen: usize
+
+// Helper to read header fields from read-only pprofTable.
+func ppHead(i: usize) -> usize {
+    return readWord(pprofTable() + i * 8)
+}
+
+func ppWriteRingWord(off: usize, val: usize) {
+    let ring = ppHead(2)
+    let dst = lend(ring + off, 8)
+    var x = val
+    for i in 0..8 {
+        dst[i] = x as u8
+        x >>= 8
+    }
+}
+
+func ppFindArg() -> str {
+    let n = os_argc()
+    var i: usize = 1
+    while i < n {
+        let s = os_argv(i)
+        if s.len > 13 && s.starts_with("--cpuprofile=") {
+            return str.slice(s, 13, s.len)
+        }
+        i += 1
+    }
+    return ""
+}
+
+func pprofStart() {
+    pprofOutPath = ppFindArg()
+    if pprofOutPath == "" {
+        return
+    }
+    let textStart = ppHead(0)
+    let textEnd = ppHead(1)
+    let stackTop = initialStack()
+    var stackLow: usize = 0
+    if stackTop > 67108864 {
+        stackLow = stackTop - 67108864
+    }
+    ppWriteRingWord(0, 0)
+    ppWriteRingWord(8, 1)
+    ppWriteRingWord(16, stackLow)
+    ppWriteRingWord(24, stackTop)
+    ppWriteRingWord(32, textStart)
+    ppWriteRingWord(40, textEnd)
+    ppWriteRingWord(48, 0)
+    // Install SIGPROF handler with SA_SIGINFO | SA_RESTORER | SA_RESTART.
+    var act: [4]usize
+    act[0] = pprofHandler()
+    act[1] = PprofRtSaFlags
+    act[2] = pprofRestorer()
+    act[3] = 0
+    let saRC = sys(13, PprofRtSigProf, (&act[0]) as usize, 0, 8, 0, 0)
+    if saRC != 0 {
+        ppWriteRingWord(8, 0)
+        return
+    }
+    // Start ITIMER_PROF at 100 Hz (10,000 us interval and initial delay).
+    var itv: [4]usize
+    itv[0] = 0
+    itv[1] = 10000
+    itv[2] = 0
+    itv[3] = 10000
+    let itRC = sys(38, 2, (&itv[0]) as usize, 0, 0, 0, 0)
+    if itRC != 0 {
+        ppWriteRingWord(8, 0)
+        return
+    }
+    pprofStartNs = clock_wall_ns()
+    pprofActive = true
+}
+
+// --- Protobuf wire helpers ---
+func ppByte(b: u8) {
+    if pprofProtoLen < pprofProto.len {
+        pprofProto[pprofProtoLen] = b
+        pprofProtoLen += 1
+    }
+}
+
+func ppVarint(v: u64) {
+    var x = v
+    while x >= 128 {
+        ppByte(((x & 127) | 128) as u8)
+        x >>= 7
+    }
+    ppByte(x as u8)
+}
+
+func ppTag(field: u64, wire: u64) {
+    ppVarint((field << 3) | wire)
+}
+
+func ppBytes(data: []u8) {
+    ppVarint(data.len as u64)
+    for i in 0..data.len {
+        ppByte(data[i])
+    }
+}
+
+func ppWriteSub(field: u64, tmp: []u8, n: usize) {
+    ppTag(field, 2)
+    ppVarint(n as u64)
+    for i in 0..n {
+        ppByte(tmp[i])
+    }
+}
+
+func ppSubByte(tmp: []mut u8, pos: &mut usize, b: u8) {
+    if *pos < tmp.len {
+        tmp[*pos] = b
+        * pos += 1
+    }
+}
+
+func ppSubVarint(tmp: []mut u8, pos: &mut usize, v: u64) {
+    var x = v
+    while x >= 128 {
+        ppSubByte(tmp, pos, ((x & 127) | 128) as u8)
+        x >>= 7
+    }
+    ppSubByte(tmp, pos, x as u8)
+}
+
+func ppSubTag(tmp: []mut u8, pos: &mut usize, field: u64, wire: u64) {
+    ppSubVarint(tmp, pos, (field << 3) | wire)
+}
+
+// --- String table (index 0 is always "") ---
+func ppIntern(s: str) -> i64 {
+    if s.len == 0 {
+        return 0
+    }
+    for i in 1..pprofStrCount {
+        let off = pprofStrOff[i]
+        let n = pprofStrLen[i]
+        if n == s.len && pprofStrBuf[off..off + n].as_str() == s {
+            return i as i64
+        }
+    }
+    if pprofStrCount >= pprofStrOff.len || s.len > pprofStrBuf.len - pprofStrBufLen {
+        return 0
+    }
+    let idx = pprofStrCount
+    let off = pprofStrBufLen
+    for i in 0..s.len {
+        pprofStrBuf[off + i] = s[i]
+    }
+    pprofStrOff[idx] = off
+    pprofStrLen[idx] = s.len
+    pprofStrBufLen += s.len
+    pprofStrCount += 1
+    return idx as i64
+}
+
+// --- Symbol table lookup ---
+func ppLookupFn(pc: usize, funcsAddr: usize, funcCount: usize) -> usize {
+    if funcCount == 0 {
+        return 0
+    }
+    var lo: usize = 0
+    var hi = funcCount
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = readWord(funcsAddr + mid * 24)
+        if off <= pc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return 0
+    }
+    return lo - 1
+}
+
+func ppLookupLine(pc: usize, fnStart: usize, linesAddr: usize, lineCount: usize, defaultUnit: usize, defaultLine: usize, outUnit: &mut usize) -> i64 {
+    *outUnit = defaultUnit
+    if lineCount == 0 {
+        return defaultLine as i64
+    }
+    var lo: usize = 0
+    var hi = lineCount
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = readWord(linesAddr + mid * 16)
+        if off <= pc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return defaultLine as i64
+    }
+    let idx = lo - 1
+    let linePC = readWord(linesAddr + idx * 16)
+    if linePC < fnStart {
+        return defaultLine as i64
+    }
+    let meta = readWord(linesAddr + idx * 16 + 8)
+    let u = meta >> 32
+    let l = meta & 0xffffffff
+    if u != 0 {
+        *outUnit = u
+    }
+    if l != 0 {
+        return l as i64
+    }
+    return defaultLine as i64
+}
+
+func ppFnNameAt(idx: usize, funcsAddr: usize, namesAddr: usize) -> str {
+    let packed = readWord(funcsAddr + idx * 24 + 8)
+    let off = packed & 0xffffffff
+    let n = packed >> 32
+    if n == 0 {
+        return "unknown"
+    }
+    return borrow(namesAddr + off, n)
+}
+
+func ppFileNameAt(unit: usize, filesAddr: usize, fileCount: usize) -> str {
+    if unit == 0 || unit >= fileCount {
+        return ""
+    }
+    let addr = readWord(filesAddr + unit * 16)
+    let n = readWord(filesAddr + unit * 16 + 8)
+    if addr == 0 || n == 0 {
+        return ""
+    }
+    return borrow(addr, n)
+}
+
+func ppGetFnID(fnIdx: usize) -> u64 {
+    var h = ((fnIdx as u64) * 11400714819323198485) >> 51
+    while pprofFnMapUsed[h] {
+        let slot = pprofFnMap[h]
+        if pprofFnTblIdx[slot] == fnIdx {
+            return pprofFnID[slot]
+        }
+        h = (h + 1) & 8191
+    }
+    if pprofFnCount >= pprofFnTblIdx.len {
+        return 0
+    }
+    let id = (pprofFnCount + 1) as u64
+    pprofFnTblIdx[pprofFnCount] = fnIdx
+    pprofFnID[pprofFnCount] = id
+    pprofFnMapUsed[h] = true
+    pprofFnMap[h] = pprofFnCount
+    pprofFnCount += 1
+    return id
+}
+
+func ppGetLocID(pc: usize, isCaller: bool, funcsAddr: usize, funcCount: usize, linesAddr: usize, lineCount: usize) -> u64 {
+    var h = ((pc as u64) * 11400714819323198485) >> 50
+    while pprofLocUsed[h] {
+        let slot = pprofLocHash[h]
+        if pprofLocPC[slot] == pc {
+            return pprofLocID[slot]
+        }
+        h = (h + 1) & 16383
+    }
+    if pprofLocCount >= pprofLocPC.len {
+        return 0
+    }
+    var lookupPC = pc
+    if isCaller && lookupPC > 0 {
+        lookupPC -= 1
+    }
+    let fnIdx = ppLookupFn(lookupPC, funcsAddr, funcCount)
+    let fnStart = readWord(funcsAddr + fnIdx * 24)
+    let fnMeta = readWord(funcsAddr + fnIdx * 24 + 16)
+    let fnUnit = fnMeta >> 32
+    let fnLine = fnMeta & 0xffffffff
+    var lineUnit = fnUnit
+    let line = ppLookupLine(lookupPC, fnStart, linesAddr, lineCount, fnUnit, fnLine, &mut lineUnit)
+    let id = (pprofLocCount + 1) as u64
+    pprofLocPC[pprofLocCount] = pc
+    pprofLocID[pprofLocCount] = id
+    pprofLocFnIdx[pprofLocCount] = fnIdx
+    pprofLocLine[pprofLocCount] = line
+    pprofLocFileUnit[pprofLocCount] = lineUnit
+    pprofLocUsed[h] = true
+    pprofLocHash[h] = pprofLocCount
+    pprofLocCount += 1
+    return id
+}
+
+func ppSlotEqual(a: usize, b: usize) -> bool {
+    let da = readWord(a)
+    let db = readWord(b)
+    if da != db {
+        return false
+    }
+    for i in 0..da {
+        if readWord(a + 8 + i * 8) != readWord(b + 8 + i * 8) {
+            return false
+        }
+    }
+    return true
+}
+
+func ppSlotHash(slot: usize) -> u64 {
+    let d = readWord(slot)
+    var h: u64 = 14695981039346656037
+    for i in 0..d {
+        h = (h ^ (readWord(slot + 8 + i * 8) as u64)) * 1099511628211
+    }
+    return h
+}
+
+// --- RFC 1952 gzip with stored DEFLATE blocks (RFC 1951 type 00) + IEEE CRC32 ---
+func ppCrc32(data: []u8) -> u32 {
+    var crc: u32 = 0xffffffff
+    for i in 0..data.len {
+        crc ^= data[i] as u32
+        for b in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb88320
+            } else {
+                crc >>= 1
+            }
+        }
+    }
+    return crc ^ 0xffffffff
+}
+
+func ppGzByte(b: u8) {
+    if pprofGzipLen < pprofGzip.len {
+        pprofGzip[pprofGzipLen] = b
+        pprofGzipLen += 1
+    }
+}
+
+func ppGzU16(v: usize) {
+    ppGzByte((v & 255) as u8)
+    ppGzByte(((v >> 8) & 255) as u8)
+}
+
+func ppGzU32(v: u32) {
+    ppGzByte((v & 255) as u8)
+    ppGzByte(((v >> 8) & 255) as u8)
+    ppGzByte(((v >> 16) & 255) as u8)
+    ppGzByte(((v >> 24) & 255) as u8)
+}
+
+func ppGzipWrap(src: []u8) {
+    pprofGzipLen = 0
+    // 10-byte RFC 1952 gzip header.
+    ppGzByte(0x1f)
+    ppGzByte(0x8b)
+    ppGzByte(0x08)
+    ppGzByte(0x00)
+    ppGzByte(0x00)
+    ppGzByte(0x00)
+    ppGzByte(0x00)
+    ppGzByte(0x00)
+    ppGzByte(0x00)
+    ppGzByte(0xff)
+    // Stored DEFLATE blocks (max 65535 bytes each).
+    if src.len == 0 {
+        ppGzByte(0x01)
+        ppGzU16(0)
+        ppGzU16(0xffff)
+    } else {
+        var off: usize = 0
+        while off < src.len {
+            var chunk = src.len - off
+            if chunk > 65535 {
+                chunk = 65535
+            }
+            let isLast = off + chunk == src.len
+            if isLast {
+                ppGzByte(0x01)
+            } else {
+                ppGzByte(0x00)
+            }
+            ppGzU16(chunk)
+            ppGzU16(chunk ^ 0xffff)
+            for i in 0..chunk {
+                ppGzByte(src[off + i])
+            }
+            off += chunk
+        }
+    }
+    ppGzU32(ppCrc32(src))
+    ppGzU32(src.len as u32)
+}
+
+func ppEncodeValueType(field: u64, typeIdx: i64, unitIdx: i64) {
+    var tmp: [32]u8
+    var n: usize = 0
+    ppSubTag(tmp, &mut n, 1, 0)
+    ppSubVarint(tmp, &mut n, typeIdx as u64)
+    ppSubTag(tmp, &mut n, 2, 0)
+    ppSubVarint(tmp, &mut n, unitIdx as u64)
+    ppWriteSub(field, tmp, n)
+}
+
+func ppWriteOutputFile(path: str, data: []u8) {
+    let fd = open(path, 577, 384)
+    if fd.err != 0 {
+        return
+    }
+    var p: usize = 0
+    while p < data.len {
+        let rc = sys(1, fd.val as usize, (&data[p]) as usize, data.len - p, 0, 0, 0)
+        if rc == -4 {
+            continue
+        }
+        if rc <= 0 {
+            break
+        }
+        p += rc as usize
+    }
+    fs_close(fd.val)
+}
+
+func pprofStop() {
+    if !pprofActive {
+        return
+    }
+    pprofActive = false
+    // Disable ITIMER_PROF and mark ring inactive before reading.
+    var zero: [4]usize
+    sys(38, 2, (&zero[0]) as usize, 0, 0, 0, 0)
+    ppWriteRingWord(8, 0)
+    let endNs = clock_wall_ns()
+    var durNs: i64 = 0
+    if endNs > pprofStartNs {
+        durNs = (endNs - pprofStartNs) as i64
+    }
+    let textStart = ppHead(0)
+    let textEnd = ppHead(1)
+    let ringBase = ppHead(2)
+    let ringCap = ppHead(3)
+    let funcsAddr = ppHead(4)
+    let funcCount = ppHead(5)
+    let linesAddr = ppHead(6)
+    let lineCount = ppHead(7)
+    let filesAddr = ppHead(8)
+    let fileCount = ppHead(9)
+    // Function names blob sits directly between files table and funcs table.
+    let namesAddr = filesAddr + fileCount * 16
+    var totalSeq = readWord(ringBase)
+    var count = totalSeq
+    if count > ringCap {
+        count = ringCap
+    }
+    // Reset encoder tables.
+    pprofStrCount = 1
+    pprofStrOff[0] = 0
+    pprofStrLen[0] = 0
+    pprofStrBufLen = 0
+    pprofLocCount = 0
+    pprofFnCount = 0
+    pprofProtoLen = 0
+    // Deduplicate captured stack traces.
+    for s in 0..count {
+        let slotAddr = ringBase + 64 + s * PprofRtSlotBytes
+        let depth = readWord(slotAddr)
+        if depth == 0 || depth > PprofRtMaxDepth {
+            continue
+        }
+        let h0 = ppSlotHash(slotAddr)
+        var idx = (h0 ^ (h0 >> 32)) as usize & 8191
+        while pprofStkUsed[idx] {
+            if pprofStkHash[idx] == h0 && ppSlotEqual(pprofStkSlot[idx], slotAddr) {
+                pprofStkCount[idx] += 1
+                break
+            }
+            idx = (idx + 1) & 8191
+        }
+        if !pprofStkUsed[idx] {
+            pprofStkUsed[idx] = true
+            pprofStkHash[idx] = h0
+            pprofStkSlot[idx] = slotAddr
+            pprofStkCount[idx] = 1
+        }
+    }
+    // Intern standard sample_type and period_type strings.
+    let strSamples = ppIntern("samples")
+    let strCount = ppIntern("count")
+    let strCpu = ppIntern("cpu")
+    let strNanos = ppIntern("nanoseconds")
+    var exeBuf: [1024]u8
+    let exePath = os_self_exe(exeBuf)
+    let strExe = ppIntern(exePath)
+    // Field 1: sample_type (samples/count, cpu/nanoseconds).
+    ppEncodeValueType(1, strSamples, strCount)
+    ppEncodeValueType(1, strCpu, strNanos)
+    // Field 2: sample entries (and collect locations/functions on demand).
+    var sBuf: [1024]u8
+    for idx in 0..8192 {
+        if !pprofStkUsed[idx] {
+            continue
+        }
+        let slotAddr = pprofStkSlot[idx]
+        let depth = readWord(slotAddr)
+        let n = pprofStkCount[idx]
+        var sn: usize = 0
+        for d in 0..depth {
+            let pc = readWord(slotAddr + 8 + d * 8)
+            let locID = ppGetLocID(pc, d > 0, funcsAddr, funcCount, linesAddr, lineCount)
+            if locID != 0 {
+                ppSubTag(sBuf, &mut sn, 1, 0)
+                ppSubVarint(sBuf, &mut sn, locID)
+            }
+        }
+        // value[0] = sample count, value[1] = estimated CPU nanoseconds
+        ppSubTag(sBuf, &mut sn, 2, 0)
+        ppSubVarint(sBuf, &mut sn, n as u64)
+        ppSubTag(sBuf, &mut sn, 2, 0)
+        ppSubVarint(sBuf, &mut sn, (n * PprofRtPeriodNs) as u64)
+        ppWriteSub(2, sBuf, sn)
+    }
+    // Field 3: mapping (executable text segment).
+    var mBuf: [128]u8
+    var mn: usize = 0
+    ppSubTag(mBuf, &mut mn, 1, 0)
+    ppSubVarint(mBuf, &mut mn, 1) // id = 1
+    ppSubTag(mBuf, &mut mn, 2, 0)
+    ppSubVarint(mBuf, &mut mn, textStart as u64)
+    ppSubTag(mBuf, &mut mn, 3, 0)
+    ppSubVarint(mBuf, &mut mn, textEnd as u64)
+    ppSubTag(mBuf, &mut mn, 4, 0)
+    ppSubVarint(mBuf, &mut mn, 0) // file_offset = 0
+    ppSubTag(mBuf, &mut mn, 5, 0)
+    ppSubVarint(mBuf, &mut mn, strExe as u64)
+    ppWriteSub(3, mBuf, mn)
+    // Field 4: locations.
+    var lBuf: [128]u8
+    var lineSub: [32]u8
+    for i in 0..pprofLocCount {
+        let fnID = ppGetFnID(pprofLocFnIdx[i])
+        var ln: usize = 0
+        ppSubTag(lBuf, &mut ln, 1, 0)
+        ppSubVarint(lBuf, &mut ln, pprofLocID[i])
+        ppSubTag(lBuf, &mut ln, 2, 0)
+        ppSubVarint(lBuf, &mut ln, 1) // mapping_id = 1
+        ppSubTag(lBuf, &mut ln, 3, 0)
+        ppSubVarint(lBuf, &mut ln, pprofLocPC[i] as u64)
+        if fnID != 0 {
+            var lsn: usize = 0
+            ppSubTag(lineSub, &mut lsn, 1, 0)
+            ppSubVarint(lineSub, &mut lsn, fnID)
+            if pprofLocLine[i] > 0 {
+                ppSubTag(lineSub, &mut lsn, 2, 0)
+                ppSubVarint(lineSub, &mut lsn, pprofLocLine[i] as u64)
+            }
+            ppSubTag(lBuf, &mut ln, 4, 2)
+            ppSubVarint(lBuf, &mut ln, lsn as u64)
+            for k in 0..lsn {
+                ppSubByte(lBuf, &mut ln, lineSub[k])
+            }
+        }
+        ppWriteSub(4, lBuf, ln)
+    }
+    // Field 5: functions.
+    var fBuf: [128]u8
+    for i in 0..pprofFnCount {
+        let fIdx = pprofFnTblIdx[i]
+        let name = ppFnNameAt(fIdx, funcsAddr, namesAddr)
+        let fnMeta = readWord(funcsAddr + fIdx * 24 + 16)
+        let fnUnit = fnMeta >> 32
+        let fnStartLine = fnMeta & 0xffffffff
+        let file = ppFileNameAt(fnUnit, filesAddr, fileCount)
+        let nameID = ppIntern(name)
+        let fileID = ppIntern(file)
+        var fnN: usize = 0
+        ppSubTag(fBuf, &mut fnN, 1, 0)
+        ppSubVarint(fBuf, &mut fnN, pprofFnID[i])
+        ppSubTag(fBuf, &mut fnN, 2, 0)
+        ppSubVarint(fBuf, &mut fnN, nameID as u64)
+        ppSubTag(fBuf, &mut fnN, 3, 0)
+        ppSubVarint(fBuf, &mut fnN, nameID as u64)
+        ppSubTag(fBuf, &mut fnN, 4, 0)
+        ppSubVarint(fBuf, &mut fnN, fileID as u64)
+        if fnStartLine > 0 {
+            ppSubTag(fBuf, &mut fnN, 5, 0)
+            ppSubVarint(fBuf, &mut fnN, fnStartLine as u64)
+        }
+        ppWriteSub(5, fBuf, fnN)
+    }
+    // Field 6: string_table (written last so all interned strings are present).
+    for i in 0..pprofStrCount {
+        ppTag(6, 2)
+        let off = pprofStrOff[i]
+        let n = pprofStrLen[i]
+        ppBytes(pprofStrBuf[off..off + n])
+    }
+    // Field 9: time_nanos, Field 10: duration_nanos.
+    ppTag(9, 0)
+    ppVarint(pprofStartNs)
+    ppTag(10, 0)
+    ppVarint(durNs as u64)
+    // Field 11: period_type, Field 12: period.
+    ppEncodeValueType(11, strCpu, strNanos)
+    ppTag(12, 0)
+    ppVarint(PprofRtPeriodNs as u64)
+    // Wrap in RFC 1952 gzip and write output file.
+    ppGzipWrap(pprofProto[0..pprofProtoLen])
+    ppWriteOutputFile(pprofOutPath, pprofGzip[0..pprofGzipLen])
+}
