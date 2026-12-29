@@ -1,7 +1,6 @@
 pkg brooch
 
 import (
-    std.math as trig
     std.selena
     std.wire
 )
@@ -36,20 +35,9 @@ func parameters(camera: f64, spin: f64, count: usize, mut view: []mut u8, mut sp
     if count > indices.len / 4 || count % 3 != 0 || !selena.GraphDefaults(&program, data[..], "view", view) {
         return false
     }
-    // Column-major orthographic projection into Metal's 0..1 depth
-    // range, then a mat3 with each column padded to four floats.
-    let a = trig.SinCosF64(camera)
-    let c = a.cos
-    let s = a.sin
-    let matrices = [1.0, 0.0, 0.0, 0.0, 0.0, c, -s, 0.0, 0.0, -s, -c, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0]
-    var u = wire.NewByteWriter(view)
-    for value in matrices {
-        if !wire.WriteF32LE(&mut u, value as f32) {
-            return false
-        }
-    }
-    var defaults = wire.NewByteReader(view[u.pos..])
-    if !wire.WriteF32LE(&mut u, wire.ReadF32LE(&mut defaults) + (spin as f32)) {
+    var defaults = wire.NewByteReader(view[112..])
+    let angle = wire.ReadF32LE(&mut defaults) + (spin as f32)
+    if !cameraBlock(camera, angle as f64, view) {
         return false
     }
     var w = wire.NewByteWriter(span)
@@ -88,28 +76,41 @@ func draw(verify: bool) -> bool uses /gpu:rw, /io/stderr:wo {
 func save(path: str) -> bool uses /fs:rw {
     // Preserve the post pass's sRGB bytes and reuse the verification frame.
     let size = selena.EncodePngRGBA8(side, side, picture[..frameBytes], picture[frameBytes..frameBytes + workspace])
-    if size == 0 {
+    return size != 0 && saveNew(path, picture[frameBytes..frameBytes + size])
+}
+
+func saveNew(path: str, bytes: []u8) -> bool uses /fs:rw {
+    if bytes.len == 0 {
         return false
     }
     let file = fs.open_excl(path, 384)
     if file.err != 0 {
         return false
     }
-    let result = fs.pwrite(file.val, 0, picture[frameBytes..frameBytes + size])
+    let result = fs.pwrite(file.val, 0, bytes)
     fs.close(file.val)
-    if result.err != 0 || result.val != size {
+    if result.err != 0 || result.val != bytes.len {
         fs.unlink(path)
         return false
     }
     return true
 }
 
-func main() -> i32 uses /gpu:rw, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    let loop = os.argc() == 3 && os.argv(2) == "--loop"
-    if os.argc() < 2 || os.argc() > 3 || os.argv(1) == "--loop" || (os.argc() == 3 && (os.argv(1) == "--verify" || (!loop && os.argv(2) != "--verify"))) {
+func main() -> i32 uses /gpu:rw, /window:rw, /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var args: [3]str
+    var command: Options
+    if os.argc() >= 2 && os.argc() <= 4 {
+        for i in 1..os.argc() {
+            args[i - 1] = os.argv(i)
+        }
+        command = options(args[..os.argc() - 1])
+    }
+    if command.action == Action.Invalid {
         eprintln("kuda run examples/selena/metal -- NEW.png [--verify]")
         eprintln("kuda run examples/selena/metal -- NEW.png --loop")
         eprintln("kuda run examples/selena/metal -- --verify")
+        eprintln("kuda run examples/selena/metal -- --live [--frames N]")
+        eprintln("kuda run examples/selena/metal -- --web DIR")
         return 2
     }
     arena sources(64KiB) {
@@ -129,14 +130,30 @@ func main() -> i32 uses /gpu:rw, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         guard mesh() else {
             return 1
         }
-        if loop {
-            guard saveLoop(os.argv(1)) else {
+        if command.action == Action.Live {
+            let code = live(command.frames)
+            if code != 0 {
+                eprintln("{}", selena.GraphMessage(code))
                 return 1
             }
-            println("Wrote {} frames at {} fps to {}.", totalFrames, batch, os.argv(1))
             return 0
         }
-        let verify = os.argc() == 3 || os.argv(1) == "--verify"
+        if command.action == Action.Web {
+            guard saveWeb(command.path) else {
+                eprintln("Cannot export assets to {}. Choose a new, writable directory.", command.path)
+                return 1
+            }
+            println("Wrote the mesh and initial GPU bindings to {}.", command.path)
+            return 0
+        }
+        if command.action == Action.Loop {
+            guard saveLoop(command.path) else {
+                return 1
+            }
+            println("Wrote {} frames at {} fps to {}.", totalFrames, batch, command.path)
+            return 0
+        }
+        let verify = command.action == Action.Verify
         guard draw(verify) else {
             return 1
         }
@@ -145,12 +162,12 @@ func main() -> i32 uses /gpu:rw, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return 1
         }
     }
-    if os.argv(1) != "--verify" {
-        if !save(os.argv(1)) {
-            eprintln("Cannot save {}. Choose a new, writable file.", os.argv(1))
+    if command.path.len != 0 {
+        if !save(command.path) {
+            eprintln("Cannot save {}. Choose a new, writable file.", command.path)
             return 1
         }
-        println("Wrote {} pixels to {}.", pixels, os.argv(1))
+        println("Wrote {} pixels to {}.", pixels, command.path)
     }
     return 0
 }

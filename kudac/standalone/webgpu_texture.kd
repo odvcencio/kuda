@@ -21,9 +21,45 @@ const depthImport = """
     }
     """
 
-// An external texture stores two little-endian u32 dimensions followed
-// by tightly packed rows. Map one file at a time so pageData can encode
-// it in chunks without allocating a second image-sized buffer.
+// Validate each block before encoding it. The first has two little-endian
+// dimensions. Subsequent blocks start on a texel boundary.
+func textureBlock(name: str, format: str, size: usize, offset: usize, data: []u8) -> bool uses /io/stderr:wo {
+    var reader = wire.NewByteReader(data)
+    if offset == 0 {
+        let width = wire.ReadU32LE(&mut reader) as usize
+        let height = wire.ReadU32LE(&mut reader) as usize
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
+            eprintln("{}.bin needs dimensions in 1..2048, got {} by {}", name, width, height)
+            return false
+        }
+        var texel: usize = 4
+        if format == "rgba16float" {
+            texel = 8
+        } else if format != "rgba8unorm" && format != "rgba8unorm-srgb" && format != "depth32float" {
+            eprintln("unsupported external texture format {} for {}", format, name)
+            return false
+        }
+        let expected = 8 + width * height * texel
+        if size != expected {
+            eprintln("{}.bin needs {} bytes for {} by {} {}, got {}", name, expected, width, height, format, size)
+            return false
+        }
+    }
+    if format == "depth32float" {
+        while reader.pos < data.len {
+            // Nonnegative f32 bit patterns are ordered. Accept signed
+            // zero too, and reject all infinities and NaN encodings.
+            let i = (offset + reader.pos - 8) / 4
+            let bits = wire.ReadU32LE(&mut reader)
+            if bits > 0x3f800000 && bits != 0x80000000 {
+                eprintln("{}.bin needs finite depth in 0..1 at texel {}", name, i)
+                return false
+            }
+        }
+    }
+    return true
+}
+
 func pageTexture(page: &mut WebPage, t: &shader.GraphResource) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [4096]u8
     let file = join(t.id, ".bin", "")
@@ -32,48 +68,19 @@ func pageTexture(page: &mut WebPage, t: &shader.GraphResource) -> bool uses /fs:
         eprintln("WebGPU needs {} in --assets", file)
         return false
     }
-    let mapped = fs.mmap_ro(key.as_str())
-    if mapped.err != 0 {
-        eprintln("cannot read external texture {} (error {})", key.as_str(), mapped.err)
+    let opened = fs.open_ro(key.as_str())
+    if opened.err != 0 {
+        eprintln("cannot read external texture {} (error {})", key.as_str(), opened.err)
         return false
     }
-    let data = mapped.val
-    defer fs.munmap(data)
-    if data.len < 8 {
+    let fd = opened.val
+    defer fs.close(fd)
+    let size = fs.fsize(fd) ?? 0
+    if size < 8 {
         eprintln("{} needs an 8-byte width and height header", file)
         return false
     }
-    var reader = wire.NewByteReader(data)
-    let width = wire.ReadU32LE(&mut reader) as usize
-    let height = wire.ReadU32LE(&mut reader) as usize
-    if width == 0 || height == 0 || width > 2048 || height > 2048 {
-        eprintln("{} needs dimensions in 1..2048, got {} by {}", file, width, height)
-        return false
-    }
-    var texel: usize = 4
-    if t.format == "rgba16float" {
-        texel = 8
-    } else if t.format != "rgba8unorm" && t.format != "rgba8unorm-srgb" && t.format != "depth32float" {
-        eprintln("unsupported external texture format {} for {}", t.format, file)
-        return false
-    }
-    let expected = 8 + width * height * texel
-    if data.len != expected {
-        eprintln("{} needs {} bytes for {} by {} {}, got {}", file, expected, width, height, t.format, data.len)
-        return false
-    }
-    if t.format == "depth32float" {
-        for i in 0..width * height {
-            // Nonnegative f32 bit patterns are ordered. Accept signed
-            // zero too, and reject all infinities and NaN encodings.
-            let bits = wire.ReadU32LE(&mut reader)
-            if bits > 0x3f800000 && bits != 0x80000000 {
-                eprintln("{} needs finite depth in 0..1 at texel {}", file, i)
-                return false
-            }
-        }
-    }
-    return pageData(page, "texture-", t.id, data)
+    return pageFile(page, fd, size, "texture-", t.id, t.format)
 }
 
 func pageExternalTextures(page: &mut WebPage, g: &shader.Graph) -> bool uses /fs:rw, /io/stderr:wo {

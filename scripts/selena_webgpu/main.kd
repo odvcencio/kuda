@@ -1,0 +1,333 @@
+pkg webgpu_check
+
+import std.text
+
+func pageURL(path: str, windows: bool, gate: str, mut dst: []mut u8) -> str {
+    if !str.starts_with(path, "/") || str.starts_with(path, "//") || !str.ends_with(path, ".html") {
+        return ""
+    }
+    let hex = "0123456789ABCDEF"
+    var b = text.NewStringBuilder(dst)
+    if !b.Append("{\"url\":\"file://") {
+        return ""
+    }
+    var from: usize
+    if windows {
+        // WSL can read the file through its drive mount. The Windows
+        // browser needs the corresponding local drive URL.
+        if !path.starts_with("/mnt/") || path.len < 8 || path[5] < 97 || path[5] > 122 || path[6] != 47 {
+            return ""
+        }
+        if !b.Append("/") || !b.AppendByte(path[5] - 32) || !b.Append(":") {
+            return ""
+        }
+        from = 6
+    }
+    for c in path.bytes()[from..] {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 47 || c == 45 || c == 46 || c == 95 {
+            if !b.AppendByte(c) {
+                return ""
+            }
+        } else if !b.AppendByte(37) || !b.AppendByte(hex[(c / 16) as usize]) || !b.AppendByte(hex[(c % 16) as usize]) {
+            return ""
+        }
+    }
+    if !b.Append("?paused") {
+        return ""
+    }
+    if gate != "" {
+        let n = text.ParseUint(gate.bytes())
+        if n.err != 0 || n.val > 9007199254740991u64 || !b.Append("&count=") || !b.AppendU64(n.val) {
+            return ""
+        }
+    }
+    if !b.Append("\"}") {
+        return ""
+    }
+    return b.String()
+}
+
+func cameraControls(page: &Page, first: usize) -> usize uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if node("DOM.focus", page.canvas, "").len == 0 {
+        return 0
+    }
+    let right = cameraStep(page, first, "ArrowRight")
+    if right == 0 {
+        return 0
+    }
+    let turned = canvasChange("", "", 12)
+    if turned < 10000 {
+        eprintln("ArrowRight only changed {} pixels.", turned)
+        return 0
+    }
+    let home = cameraStep(page, right, "Home")
+    if home == 0 {
+        return 0
+    }
+    let minus = cameraStep(page, home, "Minus")
+    if minus == 0 {
+        return 0
+    }
+    let smaller = zoomArea()
+    if smaller < 65 || smaller > 90 {
+        eprintln("Minus left {}% of the initial bright area, expected 65–90%.", smaller)
+        return 0
+    }
+    let wheel = cameraStep(page, minus, "wheel")
+    if wheel == 0 {
+        return 0
+    }
+    let larger = zoomArea()
+    if larger < 100 || larger > 125 {
+        eprintln("Wheel left {}% of the initial bright area, expected 100–125%.", larger)
+        return 0
+    }
+    let restored = cameraStep(page, wheel, "Home")
+    // Move the keyboard focus ring off the canvas before comparing all edges.
+    if restored == 0 || node("DOM.focus", page.play, "").len == 0 {
+        return 0
+    }
+    let residual = canvasChange("", "", 12)
+    if residual != 0 {
+        eprintln("Home left {} pixels different from the initial image.", residual)
+        return 0
+    }
+    println("ArrowRight changed {} pixels. Minus and wheel produced {}% and {}% of the initial bright area.", turned, smaller, larger)
+    println("Each paused input submitted one frame. Home restored the original view.")
+    return restored
+}
+
+func exercise(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let first = waitFor(page, "paused", 1)
+    if first == 0 || !backing(page, 1024) {
+        return false
+    }
+    let desktop = visible(dir, "desktop.png", desktopWidth, desktopHeight)
+    if desktop < 10000 || canvasChange(dir, "canvas.png", 12) < 10000 || !gesture(page.canvas, 72) {
+        eprintln("Desktop frame or camera drag failed, {} bright pixels.", desktop)
+        return false
+    }
+    let dragged = waitFor(page, "paused", first + 1)
+    if dragged == 0 {
+        return false
+    }
+    let changed = canvasChange(dir, "", 12)
+    if changed < 10000 || !gesture(page.reset, 0) {
+        eprintln("Camera did not change the picture or reset failed, {} changed pixels.", changed)
+        return false
+    }
+    let reset = waitFor(page, "paused", dragged + 1)
+    if reset == 0 {
+        return false
+    }
+    let residual = canvasChange(dir, "", 12)
+    if residual != 0 {
+        eprintln("Reset left {} RGB pixels different from the initial view.", residual)
+        return false
+    }
+    let ready = cameraControls(page, reset)
+    if ready == 0 {
+        return false
+    }
+    if !gesture(page.play, 0) {
+        eprintln("Could not activate playback.")
+        return false
+    }
+    let running = waitFor(page, "playing", ready + 4)
+    if running == 0 || !gesture(page.play, 0) {
+        return false
+    }
+    let paused = waitFor(page, "paused", running)
+    if paused == 0 {
+        return false
+    }
+    let moved = canvasChange(dir, "motion.png", 12)
+    if moved < 10000 {
+        eprintln("Playback only changed {} pixels.", moved)
+        return false
+    }
+    clock.sleep_ms(250)
+    let drift = canvasChange(dir, "", 0)
+    let after = waitFor(page, "paused", paused)
+    if drift != 0 || after != paused {
+        eprintln("Pause changed {} RGB pixels. Completed frame count went from {} to {}.", drift, paused, after)
+        return false
+    }
+    if !gesture(page.reset, 0) {
+        eprintln("Reset button failed after pause.")
+        return false
+    }
+    let restored = waitFor(page, "paused", paused + 1)
+    if restored == 0 || !viewport(true) {
+        return false
+    }
+    let small = waitFor(page, "paused", restored + 1)
+    if small == 0 || !backing(page, 390) {
+        return false
+    }
+    let phone = visible(dir, "mobile.png", 390, 844)
+    if phone < 1000 {
+        eprintln("Mobile frame has only {} bright pixels.", phone)
+        return false
+    }
+    let still = waitFor(page, "paused", small)
+    if still != small {
+        eprintln("After resize the paused frame count went from {} to {}.", small, still)
+        return false
+    }
+    println("WebGPU completed {} frames across four passes. Drag changed {} pixels, playback changed {} and pause changed none.", small, changed, moved)
+    println("Reset restored the initial view. The canvas resized from 1024 x 1024 to 390 x 390.")
+    println("Desktop and mobile screenshots have {} and {} bright center pixels.", desktop, phone)
+    return true
+}
+
+// Attach only to the new blank target and leave the runner's browser open.
+func inspect(navigation: str, dir: str, expected: []u8) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let created = command("Target.createTarget", "{\"url\":\"about:blank\"}")
+    let target = plain(field(created, "targetId"))
+    if !identifier(target) {
+        return false
+    }
+    var a: [128]u8
+    var b: [128]u8
+    var close = text.NewStringBuilder(a[..])
+    var attach = text.NewStringBuilder(b[..])
+    if !close.Append("{\"targetId\":\"") || !close.Append(target) || !close.Append("\"}") {
+        return false
+    }
+    defer command("Target.closeTarget", close.String())
+    if !attach.Append("{\"flatten\":true,\"targetId\":\"") || !attach.Append(target) || !attach.Append("\"}") {
+        return false
+    }
+    let attached = command("Target.attachToTarget", attach.String())
+    let session = plain(field(attached, "sessionId"))
+    if !identifier(session) {
+        return false
+    }
+    client.used = text.Put(client.session[..], 0, session.bytes())
+    if !viewport(false) {
+        return false
+    }
+    let result = command("Page.navigate", navigation)
+    if field(result, "frameId").len == 0 || field(result, "errorText").len != 0 {
+        eprintln("Cannot navigate to the supplied HTML file.")
+        return false
+    }
+    let page = document(expected.len == 0)
+    if page.canvas == 0 {
+        eprintln("Could not find the Selena canvas and status in the generated page.")
+        return false
+    }
+    if expected.len != 0 {
+        return checkPixel(&page, expected)
+    }
+    return exercise(&page, dir)
+}
+
+func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() == 4 && os.argv(1) == "--compare" {
+        return compare(os.argv(2), os.argv(3))
+    }
+    var params: [6144]u8
+    var from = 1usize
+    let windows = os.argc() > from && os.argv(from) == "--windows"
+    if windows {
+        from += 1
+    }
+    let pixel = os.argc() > from && os.argv(from) == "--pixel"
+    if pixel {
+        from += 1
+    }
+    let n = os.argc() - from
+    if (pixel && n != 4 && n != 5 && n != 13 && n != 14) || (!pixel && n != 2) {
+        eprintln("kuda run scripts/selena_webgpu -- [--windows] /absolute/index.html NEW_DIRECTORY")
+        eprintln("kuda run scripts/selena_webgpu -- [--windows] --pixel /absolute/scene.html R G B [COUNT]")
+        eprintln("Give four RGB triples to check upper left, upper right, lower left and lower right.")
+        eprintln("kuda run scripts/selena_webgpu -- --compare native.png canvas.png")
+        return 2
+    }
+    let file = os.argv(from)
+    var rgb: [12]u8
+    var size: usize
+    var gate = ""
+    var dir = ""
+    if pixel {
+        size = 3
+        if n >= 13 {
+            size = 12
+        }
+        for i in 0..size {
+            let c = text.ParseUint(os.argv(from + 1 + i).bytes()) ?? 256
+            if c > 255 {
+                eprintln("Expected decimal RGB values from 0 to 255.")
+                return 2
+            }
+            rgb[i] = c as u8
+        }
+        if n == size + 2 {
+            gate = os.argv(from + 1 + size)
+            if gate == "" {
+                eprintln("Expected a nonnegative integer count.")
+                return 2
+            }
+        }
+    } else {
+        dir = os.argv(from + 1)
+        if dir.len == 0 || fs.exists(dir) {
+            eprintln("Supply a new directory for screenshots.")
+            return 2
+        }
+    }
+    let navigation = pageURL(file, windows, gate, params[..])
+    if navigation == "" || !fs.exists(file) {
+        eprintln("Expected an absolute path to an existing HTML file and an optional nonnegative integer count.")
+        return 2
+    }
+    let endpoint = os.env("GPU_CHROME_ENDPOINT") ?? ""
+    let end = portEnd(endpoint)
+    if end == 0 {
+        eprintln("GPU_CHROME_ENDPOINT must be the runner's ws://127.0.0.1 browser endpoint.")
+        return 2
+    }
+    let host = endpoint[5..end]
+    let socket = net.dial_timeout(host, 5000)
+    if socket.err != 0 {
+        eprintln("Cannot reach the supplied headless browser on loopback, error {}.", socket.err)
+        return 1
+    }
+    client.fd = socket.val
+    defer net.close(client.fd)
+    if !upgrade(host, endpoint[end..]) {
+        eprintln("Browser WebSocket upgrade failed.")
+        return 1
+    }
+    if (!pixel && fs.mkdir_all(dir).err != 0) || !inspect(navigation, dir, rgb[..size]) {
+        eprintln("WebGPU browser verification failed.")
+        return 1
+    }
+    return 0
+}
+
+test "only runner loopback endpoints and absolute local HTML pages are accepted" {
+    assert(portEnd("ws://127.0.0.1:9200/devtools/browser/abcdef-1234") > 0)
+    assert(portEnd("ws://127.0.0.1:0/devtools/browser/abc") == 0)
+    assert(portEnd("ws://127.0.0.1:65536/devtools/browser/abc") == 0)
+    assert(portEnd("ws://127.0.0.1:9200/devtools/page/1234") == 0)
+    assert(portEnd("ws://192.0.2.1:9200/devtools/browser/1234") == 0)
+    var url: [256]u8
+    assert(pageURL("/tmp/my page.html", false, "", url[..]) == "{\"url\":\"file:///tmp/my%20page.html?paused\"}")
+    assert(pageURL("relative.html", false, "", url[..]) == "" && pageURL("//host/page.html", false, "", url[..]) == "")
+    assert(pageURL("/example.html", false, "", url[..4]) == "")
+    assert(pageURL("/mnt/d/my page.html", true, "", url[..]) == "{\"url\":\"file:///D:/my%20page.html?paused\"}")
+    assert(pageURL("/mnt/share/demo.html", true, "", url[..]) == "" && pageURL("/mnt/1/demo.html", true, "", url[..]) == "")
+}
+
+test "gate counts are exact browser integers and cannot add query fields" {
+    var url: [256]u8
+    assert(pageURL("/sky.html", false, "0", url[..]) == "{\"url\":\"file:///sky.html?paused&count=0\"}")
+    assert(pageURL("/mnt/c/sky.html", true, "17", url[..]) == "{\"url\":\"file:///C:/sky.html?paused&count=17\"}")
+    let invalid = ["-1", "1.5", "1&size=3", "9007199254740992"]
+    for bad in invalid {
+        assert(pageURL("/sky.html", false, bad, url[..]) == "")
+    }
+}

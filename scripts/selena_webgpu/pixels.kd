@@ -1,0 +1,332 @@
+pkg webgpu_check
+
+import (
+    std.flate
+    std.path
+    std.text
+    std.wire
+)
+
+const (
+    desktopWidth: usize = 1440
+    desktopHeight: usize = 1168
+    area: usize = desktopWidth * desktopHeight
+)
+
+var image: [4718592]u8
+
+var rows: [4 * area + desktopHeight]u8
+
+var reference: [3 * 1024 * 1024]u8
+
+func word(src: []u8, at: usize) -> usize {
+    var r = wire.NewByteReader(src[at..at + 4])
+    return wire.ReadU32BE(&mut r) as usize
+}
+
+func difference(a: i32, b: i32) -> i32 {
+    if a >= b {
+        return a - b
+    }
+    return b - a
+}
+
+func paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let da = difference(p, a)
+    let db = difference(p, b)
+    let dc = difference(p, c)
+    if da <= db && da <= dc {
+        return a
+    }
+    if db <= dc {
+        return b
+    }
+    return c
+}
+
+// Decode Chromium's noninterlaced, 8-bit RGB(A) captures. Reuse the
+// WebSocket message buffer as IDAT storage after decoding the base64.
+func decode(png: []u8, width: usize, height: usize) -> usize {
+    if png.len < 45 || png[..8] != b"\x89PNG\r\n\x1a\n" || word(png, 8) != 13 || png[12..16] != b"IHDR" || word(png, 16) != width || word(png, 20) != height {
+        return 0
+    }
+    if width == 0 || width > desktopWidth || height == 0 || height > desktopHeight || png[24] != 8 || (png[25] != 2 && png[25] != 6) || png[26] != 0 || png[27] != 0 || png[28] != 0 {
+        return 0
+    }
+    var channels = 3usize
+    if png[25] == 6 {
+        channels = 4
+    }
+    var n: usize
+    var pos: usize = 8
+    while pos + 12 <= png.len {
+        let size = word(png, pos)
+        if size > png.len - pos - 12 {
+            return 0
+        }
+        let start = pos + 8
+        if wire.Crc32Ieee(png[pos + 4..start + size]) != (word(png, start + size) as u32) {
+            return 0
+        }
+        if png[pos + 4..start] == b"IDAT" {
+            if size > message.len - n {
+                return 0
+            }
+            n = text.Put(message[..], n, png[start..start + size])
+        }
+        pos = start + size + 4
+    }
+    if n < 7 || pos != png.len || png[pos - 8..pos - 4] != b"IEND" {
+        return 0
+    }
+    let stride = 1 + width * channels
+    var z: flate.Reader
+    flate.StartRaw(&mut z)
+    let inflated = flate.Unpack(&mut z, message[2..n - 4], rows[..stride * height])
+    if inflated.err != 0 || inflated.val != stride * height {
+        return 0
+    }
+    for y in 0..height {
+        let filter = rows[y * stride]
+        if filter > 4 {
+            return 0
+        }
+        for x in 0..stride - 1 {
+            let k = y * stride + 1 + x
+            var left: i32
+            var up: i32
+            var diagonal: i32
+            if x >= channels {
+                left = rows[k - channels] as i32
+            }
+            if y > 0 {
+                up = rows[k - stride] as i32
+                if x >= channels {
+                    diagonal = rows[k - stride - channels] as i32
+                }
+            }
+            var prediction: i32
+            if filter == 1 {
+                prediction = left
+            } else if filter == 2 {
+                prediction = up
+            } else if filter == 3 {
+                prediction = (left + up) / 2
+            } else if filter == 4 {
+                prediction = paeth(left, up, diagonal)
+            }
+            rows[k] = ((rows[k] as i32) + prediction) as u8
+        }
+    }
+    return channels
+}
+
+func save(dir: str, name: str, data: []u8) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    let file = path.JoinInto(dir.bytes(), name.bytes(), buf[..]) ?? b""
+    if file.len == 0 {
+        return false
+    }
+    let fd = fs.open_excl(file.as_str(), 384)
+    if fd.err != 0 {
+        return false
+    }
+    let written = fs.pwrite(fd.val, 0, data)
+    fs.close(fd.val)
+    if written.err != 0 || written.val != data.len {
+        fs.unlink(file.as_str())
+        return false
+    }
+    return true
+}
+
+func capture(dir: str, name: str, width: usize, height: usize, clipped: bool) -> usize uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo {
+    // Allow the completed GPU frame to reach the compositor. At DPR 1 the
+    // desktop canvas occupies exactly the box checked by canvasBox().
+    clock.sleep_ms(100)
+    var params = "{\"format\":\"png\",\"fromSurface\":true,\"captureBeyondViewport\":false}"
+    if clipped {
+        params = "{\"format\":\"png\",\"fromSurface\":true,\"clip\":{\"x\":208,\"y\":72,\"width\":1024,\"height\":1024,\"scale\":1}}"
+    }
+    let reply = command("Page.captureScreenshot", params)
+    let encoded = plain(field(reply, "data"))
+    let png = text.FromBase64(encoded.bytes(), image[..])
+    if png.err != 0 {
+        return 0
+    }
+    let channels = decode(png.val, width, height)
+    if channels == 0 {
+        eprintln("Expected an RGB screenshot at {} x {}, got {} bytes.", width, height, png.val.len)
+        return 0
+    }
+    if name != "" && !save(dir, name, png.val) {
+        return 0
+    }
+    return channels
+}
+
+func nearRGB(actual: []u8, expected: []u8) -> bool {
+    for i in 0..3 {
+        if difference(actual[i] as i32, expected[i] as i32) > 1 {
+            return false
+        }
+    }
+    return true
+}
+
+// Probe one center or four quarter centers in reading order. These scenes
+// need neither a camera kernel nor the brooch's four-pass layout.
+func checkPixel(page: &Page, expected: []u8) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let completed = waitFor(page, "paused", 1)
+    if completed == 0 || !canvasBox(page, 1024) {
+        return false
+    }
+    let channels = capture("", "", 1024, 1024, true)
+    if channels == 0 {
+        eprintln("Could not capture the completed WebGPU frame.")
+        return false
+    }
+    var ok = true
+    for i in 0..expected.len / 3 {
+        var x = 512usize
+        var y = 512usize
+        if expected.len == 12 {
+            x = 256 + i % 2 * 512
+            y = 256 + i / 2 * 512
+        }
+        let start = 1 + y + (1024 * y + x) * channels
+        let got = rows[start..start + 3]
+        let want = expected[3 * i..3 * i + 3]
+        if !nearRGB(got, want) {
+            eprintln("At ({}, {}) expected RGB ({}, {}, {}) within 1, got ({}, {}, {}).", x, y, want[0], want[1], want[2], got[0], got[1], got[2])
+            ok = false
+        } else {
+            println("At ({}, {}) measured RGB ({}, {}, {}).", x, y, got[0], got[1], got[2])
+        }
+    }
+    return ok
+}
+
+test "RGB probes allow one unit of rounding on each channel" {
+    assert(nearRGB(b"\x00\x80\xff", b"\x01\x7f\xfe"))
+    assert(!nearRGB(b"\x00\x80\xff", b"\x01\x7e\xfe"))
+    assert(!nearRGB(b"\xff\x80\xff", b"\x00\x80\xff"))
+}
+
+// Only sample the middle of the page, away from labels and playback controls.
+func visible(dir: str, name: str, width: usize, height: usize) -> usize uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo {
+    let channels = capture(dir, name, width, height, false)
+    if channels == 0 {
+        return 0
+    }
+    var count: usize
+    for y in height / 4..3 * height / 4 {
+        for x in width / 4..3 * width / 4 {
+            if rows[y + 2 + (y * width + x) * channels] > 64 {
+                count += 1
+            }
+        }
+    }
+    return count
+}
+
+// The background stays dark. Projected area varies with the square of
+// the scale, so the 0.9 zoom should cover about 81% of the original.
+// Skip the edge where a keyboard focus ring may be visible.
+func zoomArea() -> usize uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo {
+    let channels = capture("", "", 1024, 1024, true)
+    if channels == 0 {
+        return 0
+    }
+    var original: usize
+    var current: usize
+    for y in 12..1012 {
+        for x in 12..1012 {
+            let i = y * 1024 + x
+            if reference[3 * i + 1] > 64 {
+                original += 1
+            }
+            if rows[2 + y + channels * i] > 64 {
+                current += 1
+            }
+        }
+    }
+    return current * 100 / math.max(1usize, original)
+}
+
+// Count RGB changes across the canvas alone. Each saved capture becomes
+// the reference for later comparisons, including exact stability on pause.
+func canvasChange(dir: str, name: str, threshold: i32) -> i32 uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stderr:wo {
+    let channels = capture(dir, name, 1024, 1024, true)
+    return compareRows(channels, name != "", threshold).changed
+}
+
+struct Difference {
+    changed: i32,
+    total: i32,
+    peak: i32,
+}
+
+func compareRows(channels: usize, remember: bool, threshold: i32) -> Difference {
+    if channels == 0 {
+        return Difference.{ changed: -1 }
+    }
+    var diff: Difference
+    for i in 0..1048576 {
+        let start = 1 + i / 1024 + i * channels
+        var different = false
+        for c in 0..3 {
+            let v = rows[start + c]
+            let distance = difference(v as i32, reference[3 * i + c] as i32)
+            diff.total += distance
+            diff.peak = math.max(diff.peak, distance)
+            if distance > threshold {
+                different = true
+            }
+            if remember {
+                reference[3 * i + c] = v
+            }
+        }
+        if different {
+            diff.changed += 1
+        }
+    }
+    return diff
+}
+
+func measure(file: str, remember: bool) -> Difference uses /fs:ro {
+    arena data(5MiB) {
+        let png = fs.read_file(data, file) ?? b""
+        return compareRows(decode(png, 1024, 1024), remember, 0)
+    }
+}
+
+// Native readbacks include alpha, Chromium captures may omit it.
+func compare(native: str, canvas: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let source = measure(native, true)
+    let diff = measure(canvas, false)
+    if source.changed < 0 || diff.changed < 0 {
+        eprintln("Expected two noninterlaced 1024 x 1024 RGB or RGBA 8-bit PNG files.")
+        return 1
+    }
+    let average = (diff.total as f64) / 3145728.0
+    println("{} of 1048576 pixels matched exactly. {} RGB pixels differed.", 1048576 - diff.changed, diff.changed)
+    println("Mean absolute channel error {:.8} out of 255. Maximum {}.", average, diff.peak)
+    return 0
+}
+
+test "RGB comparison counts each pixel once and ignores alpha" {
+    assert(compareRows(0, false, 0).changed < 0)
+    for i in 1..5 {
+        rows[i] = 0
+    }
+    compareRows(4, true, 0)
+    rows[1] = 10
+    rows[2] = 12
+    rows[3] = 8
+    rows[4] = 255
+    let diff = compareRows(4, false, 0)
+    assert(diff.changed == 1 && diff.peak == 12 && diff.total == 30)
+    assert(compareRows(4, false, 12).changed == 0)
+}

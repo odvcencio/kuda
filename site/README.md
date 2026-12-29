@@ -89,4 +89,4 @@ The playground runs the real compiler on text from strangers. These limits are i
 
 **The last rule only compares text. It is not a sandbox.** The container protects the machine: `k8s/deployment.yaml` runs the server without root, without extra rights, and with a file system that it cannot change except `/tmp`. `k8s/network-policy.yaml` forbids connections from the server to other machines. `scripts/deploy.kd` applies only `deployment.yaml`, so apply the other files in `k8s/` yourself.
 
-The buttons for a binary and for WebAssembly pass flags that the current compiler refuses (`--target=bin`, and `-o` with `wasm32`).
+The button for WebAssembly builds only what the `wasm32` target accepts: numeric functions without host operations such as `println`. Of the nine samples, "Real-time math, also for WebAssembly" is the one that builds.

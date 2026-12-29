@@ -1,0 +1,191 @@
+pkg brooch
+
+import (
+    std.math as numeric
+    std.selena
+)
+
+const queueDepth: usize = 3
+
+struct Playback {
+    frames: usize,
+    limit: usize,
+    last: u64,
+    elapsed: u64,
+    paused: bool,
+    dirty: bool,
+    yaw: f64,
+    pitch: f64,
+    zoom: f64,
+    view: [viewBytes]u8,
+}
+
+// Consume each input snapshot exactly once, including when all three
+// tickets are busy. Pause and minimization stop the animation clock.
+func updateView(play: &mut Playback, w: &selena.DisplayWindow, now: u64) {
+    if w.minimized || w.width == 0 || w.height == 0 {
+        play.last = 0
+        play.dirty = true
+        return
+    }
+    if !play.paused && play.last != 0 && now > play.last {
+        play.elapsed += now - play.last
+    }
+    play.last = now
+    if play.limit != 0 {
+        return
+    }
+    if w.spacePressed {
+        play.paused = !play.paused
+        play.dirty = true
+    }
+    if w.rPressed || w.homePressed || w.doubleClicked {
+        play.elapsed = 0
+        play.yaw = 0.0
+        play.pitch = 0.0
+        play.zoom = 1.0
+        play.dirty = true
+        return
+    }
+    if w.dragX != 0 || w.dragY != 0 || w.arrowX != 0 || w.arrowY != 0 {
+        play.yaw += 5.0 * (w.dragX as f64) / (w.width as f64) + 0.12 * (w.arrowX as f64)
+        let dy = (w.dragY as f64) / (w.height as f64) + 0.06 * (w.arrowY as f64)
+        play.pitch = math.max(-0.6, math.min(0.6, play.pitch - dy))
+        play.dirty = true
+    }
+    if w.scrollY != 0 || w.plusMinus != 0 {
+        // Combine all the wheel and repeated +/- steps in log space.
+        let step = if w.plusMinus > 0 {
+            numeric.LogF64(1.1)
+        } else {
+            -numeric.LogF64(0.9)
+        }
+        let delta = step * (w.plusMinus as f64) - 0.001 * (w.scrollY as f64)
+        let scale = numeric.ExpF64(math.max(-1.0, math.min(1.0, delta)))
+        play.zoom = math.max(0.45, math.min(1.2, play.zoom * scale))
+        play.dirty = true
+    }
+}
+
+// Submit only the time-varying uniform. The mesh, index range and
+// pipelines stay on the device until the drawable size changes.
+func present(session: &selena.GraphSession, display: &mut selena.DisplayWindow, play: &mut Playback) -> i32 uses /gpu:rw, /window:rw, /clock:ro {
+    var tickets: [queueDepth]usize
+    var sent = play.frames
+    var draining = false
+    play.dirty = true
+    play.last = 0
+    while true {
+        let event = selena.PollGraphWindow(display)
+        if event.err != 0 {
+            return event.err
+        }
+        updateView(play, display, clock.mono_ns())
+        draining = draining || display.closed || display.resized || (play.limit != 0 && sent == play.limit)
+        // Collect in submission order without a CPU readback. Keep
+        // servicing window events while the oldest frame is pending.
+        while play.frames < sent {
+            let ticket = tickets[play.frames % queueDepth]
+            let rc = selena.CollectGraph(session, ticket, picture[..0], picture[..0])
+            if rc == selena.GraphPending {
+                break
+            }
+            if rc != 0 {
+                return rc
+            }
+            play.frames += 1
+        }
+        if draining && play.frames == sent {
+            return 0
+        }
+        if draining || sent - play.frames == queueDepth || display.minimized {
+            clock.sleep_ms(if display.minimized {
+                16u32
+            } else {
+                1u32
+            })
+            continue
+        }
+        if play.paused && !play.dirty {
+            clock.sleep_ms(8)
+            continue
+        }
+        let seconds = (play.elapsed as f64) / 1000000000.0
+        if !Animate(seconds, play.yaw, play.pitch, play.zoom, play.view[..]) {
+            return selena.GraphBindings
+        }
+        let updates = [selena.GraphBinding.{ name: "view", bytes: play.view[..] }]
+        let result = selena.SubmitGraph(session, updates[..])
+        if result.err == selena.GraphBusy {
+            clock.sleep_ms(1)
+            continue
+        }
+        if result.err != 0 {
+            return result.err
+        }
+        tickets[sent % queueDepth] = result.val
+        play.dirty = false
+        sent += 1
+    }
+    return 0
+}
+
+func playback(display: &mut selena.DisplayWindow, play: &mut Playback) -> i32 uses /gpu:rw, /window:rw, /clock:ro {
+    var span: [8]u8
+    if !parameters(tilt, 0.0, indices.len / 4, play.view[..], span[..]) {
+        return selena.GraphBindings
+    }
+    while !display.closed && (play.limit == 0 || play.frames < play.limit) {
+        let event = selena.PollGraphWindow(display)
+        if event.err != 0 {
+            return event.err
+        }
+        if display.closed {
+            break
+        }
+        updateView(play, display, clock.mono_ns())
+        if display.minimized {
+            clock.sleep_ms(16)
+            continue
+        }
+        var session: selena.GraphSession
+        let frame = selena.GraphFrame.{ width: display.width, height: display.height, vertices: vertices[..], indices: indices[..] }
+        let inputs = [selena.GraphBinding.{ name: "view", bytes: play.view[..], perFrame: true }, selena.GraphBinding.{ name: "span", bytes: span[..] }]
+        let opened = selena.OpenWindowGraph(&program, data[..], &frame, inputs[..], queueDepth, display.handle, &mut session)
+        if opened != 0 {
+            return opened
+        }
+        let shown = present(&session, display, play)
+        let closed = selena.CloseGraph(&mut session)
+        if shown != 0 {
+            return shown
+        }
+        if closed != 0 {
+            return closed
+        }
+    }
+    return 0
+}
+
+func live(limit: usize) -> i32 uses /gpu:rw, /window:rw, /clock:ro, /io/stdout:wo {
+    var mode = selena.WindowForeground
+    if limit != 0 {
+        mode = selena.WindowPassive
+    }
+    let opened = selena.OpenGraphWindowMode("Kuda Selena - Cloisonne", side, side, mode | selena.WindowLockAspect)
+    if opened.err != 0 {
+        return opened.err
+    }
+    var display = opened.val
+    var play = Playback.{ limit: limit, zoom: 1.0 }
+    let shown = playback(&mut display, &mut play)
+    let closed = selena.CloseGraphWindow(&mut display)
+    if shown != 0 {
+        return shown
+    }
+    if closed.err != 0 {
+        return closed.err
+    }
+    println("Presented {} frames.", play.frames)
+    return 0
+}

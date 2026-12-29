@@ -1,0 +1,201 @@
+pkg webgpu_check
+
+import (
+    std.json
+    std.text
+    x.web
+)
+
+// One connection, one outstanding command, one target created by this test.
+// The endpoint comes from the headless browser runner, never discovery.
+struct Connection {
+    fd: i32,
+    id: usize,
+    start: usize,
+    end: usize,
+    session: [64]u8,
+    used: usize,
+}
+
+var client: Connection
+
+var incoming: [6291472]u8
+
+var message: [6291456]u8
+
+var outgoing: [16384]u8
+
+func identifier(s: str) -> bool {
+    if s.len == 0 || s.len > 64 {
+        return false
+    }
+    for c in s.bytes() {
+        if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && c != 45 {
+            return false
+        }
+    }
+    return true
+}
+
+func portEnd(endpoint: str) -> usize {
+    let prefix = "ws://127.0.0.1:"
+    let path = "/devtools/browser/"
+    if !str.starts_with(endpoint, prefix) {
+        return 0
+    }
+    let end = web.Find(endpoint.bytes(), prefix.len, 47)
+    if end <= prefix.len || end > prefix.len + 5 || end + path.len >= endpoint.len {
+        return 0
+    }
+    let port = text.ParseUint(endpoint.bytes()[prefix.len..end])
+    if port.err != 0 || port.val == 0 || port.val > 65535 || endpoint[end..end + path.len] != path || !identifier(endpoint[end + path.len..]) {
+        return 0
+    }
+    return end
+}
+
+func writeAll(data: []u8) -> bool uses /net:rw {
+    var n: usize
+    while n < data.len {
+        let sent = net.write_timeout(client.fd, data[n..], 5000)
+        if sent.err != 0 || sent.val == 0 {
+            return false
+        }
+        n += sent.val
+    }
+    return true
+}
+
+func readMore() -> bool uses /net:rw {
+    if client.start > 0 {
+        let n = client.end - client.start
+        for i in 0..n {
+            incoming[i] = incoming[client.start + i]
+        }
+        client.start = 0
+        client.end = n
+    }
+    if client.end == incoming.len {
+        return false
+    }
+    let chunk = net.read_timeout(client.fd, incoming[client.end..], 10000)
+    if chunk.err != 0 || chunk.val == 0 {
+        return false
+    }
+    client.end += chunk.val
+    return true
+}
+
+func upgrade(host: str, path: str) -> bool uses /net:rw, /rand:ro {
+    var nonce: [16]u8
+    var encoded: [24]u8
+    var accept: [28]u8
+    if os.random(nonce[..]).err != 0 {
+        return false
+    }
+    let key = text.EncodeBase64(nonce[..], encoded[..]) ?? b""
+    if web.WsAcceptKey(key, accept[..]) != accept.len {
+        return false
+    }
+    var b = text.NewStringBuilder(outgoing[..])
+    let parts = ["GET ", path, " HTTP/1.1\r\nHost: ", host, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ", key.as_str(), "\r\n\r\n"]
+    for s in parts {
+        if !b.Append(s) {
+            return false
+        }
+    }
+    if !writeAll(b.Bytes()) {
+        return false
+    }
+    while client.end < 8192 && readMore() {
+        let data = incoming[..client.end]
+        for i in 0..data.len {
+            if i + 4 <= data.len && data[i..i + 4] == b"\r\n\r\n" {
+                client.start = i + 4
+                let line = web.Find(data, 0, 10)
+                return line < i && str.starts_with(data.as_str(), "HTTP/1.1 101 ") && web.Header(data[..client.start], line + 1, b"Sec-WebSocket-Accept") == accept[..]
+            }
+        }
+    }
+    return false
+}
+
+func send(op: u8, bytes: []u8) -> bool uses /net:rw, /rand:ro {
+    var mask: [4]u8
+    if os.random(mask[..]).err != 0 {
+        return false
+    }
+    let n = web.WsEncode(outgoing[..], op, bytes, mask[..])
+    return n <= outgoing.len && writeAll(outgoing[..n])
+}
+
+func receive() -> []u8 uses /net:rw, /rand:ro {
+    while true {
+        let packet = web.WsDecode(incoming[client.start..client.end], false, message[..])
+        if packet.state == 0 && readMore() {
+            continue
+        }
+        if packet.state != 1 {
+            break
+        }
+        client.start += packet.used
+        if packet.op == 1 {
+            return message[..packet.length]
+        }
+        if packet.op == 10 || (packet.op == 9 && send(10, message[..packet.length])) {
+            continue
+        }
+        break
+    }
+    return b""
+}
+
+func field(data: []u8, key: str) -> []u8 {
+    let span = json.Field(data, key.bytes())
+    if span.err != 0 {
+        return b""
+    }
+    return data[span.val.start..span.val.end]
+}
+
+func plain(raw: []u8) -> str {
+    if raw.len >= 2 && raw[0] == 34 && raw[raw.len - 1] == 34 {
+        return raw[1..raw.len - 1].as_str()
+    }
+    return ""
+}
+
+// The result borrows message until the next command.
+func command(method: str, params: str) -> []u8 uses /net:rw, /rand:ro, /io/stderr:wo {
+    client.id += 1
+    var request: [8192]u8
+    var b = text.NewStringBuilder(request[..])
+    if !b.Append("{\"id\":") || !b.AppendU64(client.id as u64) || !b.Append(",\"method\":\"") || !b.Append(method) || !b.Append("\"") {
+        return b""
+    }
+    if !str.starts_with(method, "Target.") {
+        if client.used == 0 || !b.Append(",\"sessionId\":\"") || !b.Append(client.session[..client.used].as_str()) || !b.Append("\"") {
+            return b""
+        }
+    }
+    if !b.Append(",\"params\":") || !b.Append(params) || !b.Append("}") || !send(1, b.Bytes()) {
+        return b""
+    }
+    for i in 0..1024 {
+        let reply = receive()
+        if reply.len == 0 {
+            break
+        }
+        let id = text.ParseUint(field(reply, "id"))
+        if id.err == 0 && id.val == client.id as u64 {
+            let error = field(reply, "error")
+            if error.len > 0 {
+                eprintln("{} failed. {}", method, error[..math.min(512usize, error.len)].as_str())
+                return b""
+            }
+            return field(reply, "result")
+        }
+    }
+    eprintln("No reply to {}.", method)
+    return b""
+}
