@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `--mir`, widening `math.f32_bits(x)` to `u64` could include bits from a previous value in the same stack slot. The compiler now clears the high 32 bits on both amd64 and ARM64.
+- On ARM64, an optimized copy or sum built with `--mir` could change an unrelated instruction. The compiler now clears the previous pass’s branch links when it emits each jump.
 - ARM64 stores to indexed fields at offsets of 16 MiB or more could write part of the field offset in place of a constant. This affected all four integer widths.
 - A caller could take a channel item or a free cell ahead of an older waiter. The default scheduler now admits waiting receivers and senders in order, with separate queues for each direction.
 - Verifying a package after its imports could read child links from a previous syntax tree and stop with a slice bounds error. Hidden nodes and comments now clear their links on reuse.
