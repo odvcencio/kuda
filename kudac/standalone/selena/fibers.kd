@@ -1,0 +1,225 @@
+pkg selena_compiler
+
+// Cylinder scattering in d(sin theta) d(phi), including the projected
+// cosine. Columns are R, TT, TRT and the sum of all longer internal paths.
+// See docs/SELENA_FIBERS.md for units, sign conventions and references.
+func fiberHead(w: &mut Code, m: &mut Code, sampling: bool) {
+    fiberWGSL(w, sampling)
+    fiberMetal(m, sampling)
+}
+
+func fiberWGSL(w: &mut Code, sampling: bool) {
+    put(w, """
+        struct SelFiber { A: mat4x3f, so: vec4f, k: vec4f, phi: vec4f, s: f32 }
+        fn selFiberBasis(t: vec3f, v: vec3f) -> vec3f {
+          var u=v-dot(t,v)*t;
+          if (dot(u,u)<1e-10) {
+            u=cross(t,select(vec3f(0,0,1),vec3f(1,0,0),abs(t.z)>0.8));
+          }
+          return normalize(u);
+        }
+        fn selFiberInit(t: vec3f,v: vec3f,a: vec3f,o: vec4f,x: f32) -> SelFiber {
+          let h=clamp(x,-1.0,1.0);
+          let eta=clamp(o.x,1.0001,3.0);
+          let sv=clamp(dot(t,v),-1.0,1.0);
+          let cv=sqrt(1.0-sv*sv);
+          let ci=cv*sqrt(1.0-h*h);
+          let ct=sqrt(eta*eta-1.0+ci*ci);
+          let r=(ci-ct)/(ci+ct);
+          let p=(eta*eta*ci-ct)/(eta*eta*ci+ct);
+          let f=0.5*(r*r+p*p);
+          let d=sqrt(eta*eta-sv*sv);
+          let g=h*cv/d;
+          let tr=exp(-max(a,vec3f(0))*(2.0*eta*sqrt(1.0-g*g)/d));
+          let tt=(1.0-f)*(1.0-f)*tr;
+          let j=f*tr;
+          let A=mat4x3f(vec3f(f),tt,tt*j,tt*j*j/max(vec3f(1e-7),vec3f(1)-j));
+          let b=clamp(o.y,0.02,1.0);
+          let n=clamp(o.z,0.02,1.0);
+          let w=0.726*b+0.812*b*b+3.7*pow(b,20.0);
+          let s=0.62665707*(0.265*n+1.194*n*n+5.372*pow(n,22.0));
+          let so=sin(vec4f(asin(sv))+vec4f(-2,1,4,0)*o.w);
+          let phi=vec4f(0,1,2,3)*(2.0*asin(g)+3.14159265)-vec4f(2.0*asin(h));
+          return SelFiber(A,so,vec4f(1,4,0.25,0.25)/(w*w),phi,s);
+        }
+        fn selFiberI0e(x: f32) -> f32 {
+          if (x<8.0) {
+            var y=1.0;
+            for (var i=14;i>0;i--) { y=1.0+x*x*y/(4.0*f32(i*i)); }
+            return exp(-x)*y;
+          }
+          let z=1.0/x;
+          return sqrt(0.15915494*z)*(1.0+z*(0.125+z*(0.0703125+z*(0.07324219+z*(0.1121521+z*(0.227108+z*0.572501))))));
+        }
+        fn selFiberDensity(f: SelFiber,t: vec3f,v: vec3f,l: vec3f) -> vec4f {
+          let u=selFiberBasis(t,v);
+          let x=dot(u,l);
+          let y=dot(cross(t,u),l);
+          let phi=atan2(y,select(x,1.0,abs(x)+abs(y)<1e-7));
+          let one=vec4f(1);
+          let r=fract((vec4f(phi)-f.phi)*0.15915494+vec4f(0.5))-vec4f(0.5);
+          let q=exp((-6.28318531/f.s)*abs(r));
+          let a=exp(-3.14159265/f.s);
+          var n=q*((1.0+a)/((1.0-a)*f.s))/((one+q)*(one+q));
+          n.w=0.15915494;
+          let si=clamp(dot(t,l),-1.0,1.0);
+          let ci=sqrt(1.0-si*si);
+          let co=sqrt(max(vec4f(0),one-f.so*f.so));
+          let dc=co-vec4f(ci);
+          let ds=f.so+vec4f(si);
+          let b=co*ci*f.k;
+          let i0=vec4f(selFiberI0e(b.x),selFiberI0e(b.y),selFiberI0e(b.z),selFiberI0e(b.w));
+          return n*i0*f.k*exp(-0.5*f.k*(dc*dc+ds*ds))/(one-exp(-2.0*f.k));
+        }
+        fn selFiberScatter(t: vec3f,v: vec3f,l: vec3f,a: vec3f,o: vec4f,h: f32) -> vec3f {
+          let f=selFiberInit(t,v,a,o,h);
+          return f.A*selFiberDensity(f,t,v,l);
+        }
+        fn selFiberLobe(t: vec3f,v: vec3f,l: vec3f,a: vec3f,o: vec4f,h: f32,p: i32) -> vec3f {
+          if (p<0 || p>3) { return vec3f(0); }
+          let f=selFiberInit(t,v,a,o,h);
+          return f.A[p]*selFiberDensity(f,t,v,l)[p];
+        }
+        """)
+    if !sampling {
+        return
+    }
+    put(w, """
+        fn selFiberWeights(f: SelFiber) -> vec4f {
+          let w=vec3f(1)*f.A;
+          return w/dot(w,vec4f(1));
+        }
+        fn selFiberPdf(t: vec3f,v: vec3f,l: vec3f,a: vec3f,o: vec4f,h: f32) -> f32 {
+          let f=selFiberInit(t,v,a,o,h);
+          return dot(selFiberWeights(f),selFiberDensity(f,t,v,l));
+        }
+        fn selSampleFiber(t: vec3f,v: vec3f,xi: vec4f,a: vec3f,o: vec4f,h: f32) -> vec4f {
+          let f=selFiberInit(t,v,a,o,h);
+          let w=selFiberWeights(f);
+          let u=clamp(xi,vec4f(1e-7),vec4f(0.9999999));
+          var x=u.x;
+          var p=0;
+          while (p<3 && x>=w[p]) { x-=w[p]; p++; }
+          let k=f.k[p];
+          let c=clamp(1.0+log(mix(exp(-2.0*k),1.0,u.y))/k,-1.0,1.0);
+          let s=f.so[p];
+          let si=clamp(-c*s+sqrt(max(0.0,(1.0-c*c)*(1.0-s*s)))*cos(6.28318531*u.z),-1.0,1.0);
+          var phi=6.28318531*u.w;
+          if (p<3) {
+            let q=exp(-3.14159265/f.s);
+            phi=f.phi[p]+f.s*log(mix(q,1.0,u.w)/mix(1.0,q,u.w));
+          }
+          let b=selFiberBasis(t,v);
+          let l=normalize(t*si+sqrt(1.0-si*si)*(b*cos(phi)+cross(t,b)*sin(phi)));
+          return vec4f(l,dot(w,selFiberDensity(f,t,v,l)));
+        }
+        """)
+}
+
+func fiberMetal(m: &mut Code, sampling: bool) {
+    put(m, """
+        struct SelFiber { float4x3 A; float4 so,k,phi; float s; };
+        inline float3 selFiberBasis(float3 t,float3 v) {
+          float3 u=v-dot(t,v)*t;
+          if (dot(u,u)<1e-10f) {
+            u=cross(t,abs(t.z)>0.8f ? float3(1,0,0) : float3(0,0,1));
+          }
+          return normalize(u);
+        }
+        inline SelFiber selFiberInit(float3 t,float3 v,float3 a,float4 o,float x) {
+          float h=clamp(x,-1.0f,1.0f);
+          float eta=clamp(o.x,1.0001f,3.0f);
+          float sv=clamp(dot(t,v),-1.0f,1.0f);
+          float cv=sqrt(1.0f-sv*sv);
+          float ci=cv*sqrt(1.0f-h*h);
+          float ct=sqrt(eta*eta-1.0f+ci*ci);
+          float r=(ci-ct)/(ci+ct);
+          float p=(eta*eta*ci-ct)/(eta*eta*ci+ct);
+          float f=0.5f*(r*r+p*p);
+          float d=sqrt(eta*eta-sv*sv);
+          float g=h*cv/d;
+          float3 tr=exp(-max(a,float3(0))*(2.0f*eta*sqrt(1.0f-g*g)/d));
+          float3 tt=(1.0f-f)*(1.0f-f)*tr;
+          float3 j=f*tr;
+          float4x3 A=float4x3(float3(f),tt,tt*j,tt*j*j/max(float3(1e-7f),float3(1)-j));
+          float b=clamp(o.y,0.02f,1.0f);
+          float n=clamp(o.z,0.02f,1.0f);
+          float w=0.726f*b+0.812f*b*b+3.7f*pow(b,20.0f);
+          float s=0.62665707f*(0.265f*n+1.194f*n*n+5.372f*pow(n,22.0f));
+          float4 so=sin(float4(asin(sv))+float4(-2,1,4,0)*o.w);
+          float4 phi=float4(0,1,2,3)*(2.0f*asin(g)+3.14159265f)-float4(2.0f*asin(h));
+          return SelFiber{A,so,float4(1,4,0.25f,0.25f)/(w*w),phi,s};
+        }
+        inline float selFiberI0e(float x) {
+          if (x<8.0f) {
+            float y=1.0f;
+            for (int i=14;i>0;i--) { y=1.0f+x*x*y/(4.0f*float(i*i)); }
+            return exp(-x)*y;
+          }
+          float z=1.0f/x;
+          return sqrt(0.15915494f*z)*(1.0f+z*(0.125f+z*(0.0703125f+z*(0.07324219f+z*(0.1121521f+z*(0.227108f+z*0.572501f))))));
+        }
+        inline float4 selFiberDensity(SelFiber f,float3 t,float3 v,float3 l) {
+          float3 u=selFiberBasis(t,v);
+          float x=dot(u,l);
+          float y=dot(cross(t,u),l);
+          float phi=atan2(y,abs(x)+abs(y)<1e-7f ? 1.0f : x);
+          float4 one=float4(1);
+          float4 r=fract((float4(phi)-f.phi)*0.15915494f+float4(0.5f))-float4(0.5f);
+          float4 q=exp((-6.28318531f/f.s)*abs(r));
+          float a=exp(-3.14159265f/f.s);
+          float4 n=q*((1.0f+a)/((1.0f-a)*f.s))/((one+q)*(one+q));
+          n.w=0.15915494f;
+          float si=clamp(dot(t,l),-1.0f,1.0f);
+          float ci=sqrt(1.0f-si*si);
+          float4 co=sqrt(max(float4(0),one-f.so*f.so));
+          float4 dc=co-float4(ci);
+          float4 ds=f.so+float4(si);
+          float4 b=co*ci*f.k;
+          float4 i0=float4(selFiberI0e(b.x),selFiberI0e(b.y),selFiberI0e(b.z),selFiberI0e(b.w));
+          return n*i0*f.k*exp(-0.5f*f.k*(dc*dc+ds*ds))/(one-exp(-2.0f*f.k));
+        }
+        inline float3 selFiberScatter(float3 t,float3 v,float3 l,float3 a,float4 o,float h) {
+          SelFiber f=selFiberInit(t,v,a,o,h);
+          return f.A*selFiberDensity(f,t,v,l);
+        }
+        inline float3 selFiberLobe(float3 t,float3 v,float3 l,float3 a,float4 o,float h,int p) {
+          if (p<0 || p>3) { return float3(0); }
+          SelFiber f=selFiberInit(t,v,a,o,h);
+          return f.A[p]*selFiberDensity(f,t,v,l)[p];
+        }
+        """)
+    if !sampling {
+        return
+    }
+    put(m, """
+        inline float4 selFiberWeights(SelFiber f) {
+          float4 w=float3(1)*f.A;
+          return w/dot(w,float4(1));
+        }
+        inline float selFiberPdf(float3 t,float3 v,float3 l,float3 a,float4 o,float h) {
+          SelFiber f=selFiberInit(t,v,a,o,h);
+          return dot(selFiberWeights(f),selFiberDensity(f,t,v,l));
+        }
+        inline float4 selSampleFiber(float3 t,float3 v,float4 xi,float3 a,float4 o,float h) {
+          SelFiber f=selFiberInit(t,v,a,o,h);
+          float4 w=selFiberWeights(f);
+          float4 u=clamp(xi,float4(1e-7f),float4(0.9999999f));
+          float x=u.x;
+          int p=0;
+          while (p<3 && x>=w[p]) { x-=w[p]; p++; }
+          float k=f.k[p];
+          float c=clamp(1.0f+log(mix(exp(-2.0f*k),1.0f,u.y))/k,-1.0f,1.0f);
+          float s=f.so[p];
+          float si=clamp(-c*s+sqrt(max(0.0f,(1.0f-c*c)*(1.0f-s*s)))*cos(6.28318531f*u.z),-1.0f,1.0f);
+          float phi=6.28318531f*u.w;
+          if (p<3) {
+            float q=exp(-3.14159265f/f.s);
+            phi=f.phi[p]+f.s*log(mix(q,1.0f,u.w)/mix(1.0f,q,u.w));
+          }
+          float3 b=selFiberBasis(t,v);
+          float3 l=normalize(t*si+sqrt(1.0f-si*si)*(b*cos(phi)+cross(t,b)*sin(phi)));
+          return float4(l,dot(w,selFiberDensity(f,t,v,l)));
+        }
+        """)
+}

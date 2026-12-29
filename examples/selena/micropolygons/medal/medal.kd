@@ -1,0 +1,135 @@
+pkg medal
+
+import (
+    std.selena as geometry
+    std.math as trig
+)
+
+// The dimensions of the plate and the displacement function are in mm.
+// The profile coordinate t runs from -2 on the back to +2 on the face.
+const (
+    sectors: usize = 12
+    radius: f64 = 18.0
+    rim: f64 = 17.4
+    round: f64 = 0.6
+    shoulder: f64 = 1.2
+    plate: f64 = 1.8
+)
+
+func vertex(r: f64, z: f64, t: f64, angle: f64) -> geometry.MicroSample {
+    let a = trig.SinCosF64(angle)
+    return geometry.MicroSample.{ rest: geometry.Vec3.{ x: r * a.cos, y: r * a.sin, z: z }, uv: geometry.Vec3.{ x: r, y: t } }
+}
+
+// Form harmonics from a unit vector without a cut at the 0/2π seam.
+func multiply(a: geometry.Vec3, b: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.Vec3.{ x: a.x * b.x - a.y * b.y, y: a.x * b.y + a.y * b.x }
+}
+
+func profile(d: f64, width: f64) -> f64 {
+    let u = d / width
+    let w = math.max(0.0, 1.0 - u * u)
+    return w * w * w
+}
+
+// A raised center, six swept petals and two interlaced border curves.
+func relief(r: f64, six: geometry.Vec3) -> f64 {
+    if r < 3.8 {
+        return 0.82 * profile(r, 3.05) + 0.16 * profile(r - 3.38, 0.32)
+    }
+    if r > 12.5 {
+        let twelve = multiply(six, six)
+        let twist = multiply(twelve, twelve)
+        let braid = 0.62 * twist.x
+        let weight = 0.50 + 0.45 * twelve.y
+        return 0.13 * profile(r - 12.95, 0.29) + 0.24 * profile(r - 16.54, 0.38) + (0.12 + 0.12 * weight) * profile(r - 14.60 - braid, 0.37) + (0.24 - 0.12 * weight) * profile(r - 14.60 + braid, 0.37)
+    }
+    let turn = trig.SinCosF64((r - 8.1) * 0.31)
+    let scroll = six.x * turn.cos - six.y * turn.sin
+    let span = profile(r - 8.1, 4.25)
+    let line = r - 8.1 - 3.45 * scroll
+    return 0.52 * span * profile(scroll - 0.93, 0.93) + 0.22 * profile(line, 0.76) - 0.075 * span * profile(line, 0.27)
+}
+
+// The same analytic surface is sampled at original vertices, edge
+// midpoints and triangle centroids. The wall carries 96 axial flutes.
+func Surface(s: geometry.MicroSample) -> geometry.Vec3 {
+    let t = s.uv.y
+    let p = s.rest
+    let length = math.sqrt(p.x * p.x + p.y * p.y)
+    var axis = geometry.Vec3.{ x: 1.0 }
+    if length > 0.0 {
+        axis = geometry.Vec3.{ x: p.x / length, y: p.y / length }
+    }
+    let two = multiply(axis, axis)
+    let six = multiply(two, multiply(two, two))
+    var r = s.uv.x
+    var z = plate
+    if t == 2.0 {
+        z += relief(r, six)
+    } else if t == -2.0 {
+        z = -plate
+    } else if math.abs(t) > 1.0 {
+        let a = trig.SinCosF64((math.abs(t) - 1.0) * 1.5707963267948966)
+        r = rim + round * a.cos
+        z = shoulder + round * a.sin
+        if t < 0.0 {
+            z = -z
+        }
+    } else {
+        var ridge = six
+        for i in 0..4 {
+            ridge = multiply(ridge, ridge)
+        }
+        r = radius - 0.052 * (1.0 - ridge.x) * profile(t, 1.0)
+        z = shoulder * t
+    }
+    return geometry.Vec3.{ x: r * axis.x, y: r * axis.y, z: z }
+}
+
+// Four closed rings and two centers. The seam and both ends of every
+// bevel use shared vertex indices. Each level can split them just once.
+func Build(m: &mut geometry.MicroMesh, options: geometry.MicroOptions) -> bool {
+    let n = 4 * sectors + 2
+    let triangles = 8 * sectors
+    if m.samples.len < n || m.indices.len < 3 * triangles {
+        m.problem = "workspace smaller than the seed mesh"
+        return false
+    }
+    m.samples[0] = vertex(0.0, plate, 2.0, 0.0)
+    m.samples[n - 1] = vertex(0.0, -plate, -2.0, 0.0)
+    for i in 0..sectors {
+        let angle = 6.283185307179586 * (i as f64) / (sectors as f64)
+        let a = 1 + i
+        let b = 1 + (i + 1) % sectors
+        m.samples[a] = vertex(rim, plate, 2.0, angle)
+        m.samples[a + sectors] = vertex(radius, shoulder, 1.0, angle)
+        m.samples[a + 2 * sectors] = vertex(radius, -shoulder, -1.0, angle)
+        m.samples[a + 3 * sectors] = vertex(rim, -plate, -2.0, angle)
+        let k = 24 * i
+        m.indices[k] = 0
+        m.indices[k + 1] = a as u32
+        m.indices[k + 2] = b as u32
+        for j in 0..3 {
+            let start = k + 3 + 6 * j
+            let u = a + j * sectors
+            let v = b + j * sectors
+            let ids = [v, u, u + sectors, v, u + sectors, v + sectors]
+            for h in 0..6 {
+                m.indices[start + h] = ids[h] as u32
+            }
+        }
+        m.indices[k + 21] = (n - 1) as u32
+        m.indices[k + 22] = (b + 3 * sectors) as u32
+        m.indices[k + 23] = (a + 3 * sectors) as u32
+    }
+    if !m.Begin(n, triangles, options) {
+        return false
+    }
+    while !m.done {
+        if !m.Place(Surface(m.sample)) {
+            return false
+        }
+    }
+    return true
+}

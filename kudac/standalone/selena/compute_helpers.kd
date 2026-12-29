@@ -1,0 +1,175 @@
+pkg selena_compiler
+
+// A helper can read runtime arrays that were bound before its declaration.
+// WGSL accesses the module binding. Metal receives the same pointer and
+// element count as the kernel. No extra GPU binding or runtime copy is used.
+func readSlot(s: &Shader, id: str) -> usize {
+    for i in 0..s.bindings {
+        let b = s.buffers[i]
+        let ty = canonical(b.ty)
+        if b.id == id && b.kind == "read-only-storage" && b.array && b.count == 0 && (builtinFloating(ty) || ty == "u32" || ty == "i32") {
+            return i
+        }
+    }
+    return s.bindings
+}
+
+func helperReads(p: &Parser, id: str) -> u32 {
+    for i in 0..p.ir.fnCount {
+        if p.ir.functions[i].id == id {
+            return p.ir.functions[i].reads
+        }
+    }
+    return 0
+}
+
+// Parameters precede the body in Metal. Determine the required resources
+// before emitting the header. Calls to earlier functions inherit their set.
+func capturedArrays(p: &Parser) -> u32 {
+    if !p.ir.compute || p.shader.bindings == 0 || p.tok != "{" {
+        return 0
+    }
+    var scope = ShaderCursor.{ src: p.src, at: p.at }
+    var depth: usize = 1
+    var result: u32
+    var previous = ""
+    var before = ""
+    while depth > 0 && scope.at < scope.src.len {
+        shaderToken(&mut scope)
+        let id = scope.token
+        if id == "{" {
+            depth += 1
+        }
+        if id == "}" {
+            depth -= 1
+        }
+        if id == "(" && before != "." {
+            result |= helperReads(p, previous)
+        }
+        if id == "[" || (before == "storageLength" && previous == "(") {
+            var slot = readSlot(&p.shader, previous)
+            if previous == "(" {
+                slot = readSlot(&p.shader, id)
+            }
+            if slot < p.shader.bindings {
+                result |= 1u32 << (slot as u32)
+            }
+        }
+        before = previous
+        previous = id
+    }
+    return result
+}
+
+func metalReads(s: &Shader, m: &mut Code, mask: u32, signature: bool, more: bool) {
+    var comma = false
+    for i in 0..s.bindings {
+        if (mask & (1u32 << (i as u32))) == 0 {
+            continue
+        }
+        let b = s.buffers[i]
+        if comma {
+            put(m, ", ")
+        }
+        if signature {
+            put(m, "const device ")
+            put(m, typeName(b.ty, true))
+            put(m, "* ")
+        }
+        put(m, b.id)
+        put(m, ", ")
+        if signature {
+            put(m, "uint ")
+        }
+        put(m, b.id)
+        put(m, "Length")
+        comma = true
+    }
+    if comma && more {
+        put(m, ", ")
+    }
+}
+
+func storageRead(p: &mut Parser, i: usize) -> bool {
+    let slot = readSlot(&p.shader, p.ir.nodes[i].text)
+    if slot >= p.shader.bindings || !need(p, "[") {
+        return diagnose(p, "read-only numeric storage array")
+    }
+    let ix = expression(p, 1)
+    if ix == 0 || p.ir.nodes[ix].ty != "u32" || !need(p, "]") {
+        return diagnose(p, "u32 storage index")
+    }
+    p.ir.nodes[i].ty = canonical(p.shader.buffers[slot].ty)
+    p.ir.nodes[i].op = "storageIndex"
+    p.ir.nodes[i].args[0] = ix
+    return true
+}
+
+func storageCount(p: &mut Parser, i: usize) -> bool {
+    let id = name(p)
+    if readSlot(&p.shader, id) >= p.shader.bindings || symbolType(p, id) != "" || !need(p, ")") {
+        return diagnose(p, "storageLength of a bound read-only numeric runtime array")
+    }
+    p.ir.nodes[i].op = "storageLength"
+    p.ir.nodes[i].text = id
+    p.ir.nodes[i].ty = "u32"
+    return true
+}
+
+func arrayElements(out: &mut Code, id: str, metal: bool) {
+    if metal {
+        put(out, id)
+        put(out, "Length")
+    } else {
+        put(out, "arrayLength(&")
+        put(out, id)
+        put(out, ")")
+    }
+}
+
+func computeHelperChecks() -> bool {
+    let scene = """
+        compute {
+            @group(0) @binding(0) storage read rows: []vec4;
+            @group(0) @binding(1) storage read_write outVals: []vec4;
+            fn readOne(k: u32) -> vec3 { return rows[k].xyz }
+            fn countOf() -> u32 { return storageLength(rows) }
+            fn falloff(id: u32) -> vec3 {
+                let k = id ^ (id >> 16u)
+                return transmittance(readOne(k),float(countOf()))
+            }
+            @workgroup(64) kernel tint(gid: global_invocation_id) {
+                if gid.x < arrayLength(&outVals) {
+                    outVals[gid.x] = vec4(falloff(gid.x),float(countOf()));
+                }
+            }
+        }
+        fn falloff(k: float) -> float { return k*k }
+        material Check { surface(geo) -> color { return vec3(falloff(0.5)) } }
+        """
+    var p = Parser.{ src: scene }
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    var d: [4096]u8
+    var compute = Code.{ data: a[..] }
+    var kernel = Code.{ data: b[..] }
+    var render = Code.{ data: c[..] }
+    var vertex = Code.{ data: d[..] }
+    if !translate(&mut p, &mut compute, &mut render, &mut kernel, &mut vertex) {
+        return false
+    }
+    let w = str.from_bytes(a[..compute.n])
+    let m = str.from_bytes(b[..kernel.n])
+    let v = str.from_bytes(c[..render.n])
+    if !str.contains(w, "fn transmittance(") || !str.contains(w, "rows[min(v_k, arrayLength(&rows) - 1u)]") || !str.contains(m, "falloff(const device float4* rows, uint rowsLength, uint v_id)") || !str.contains(m, "readOne(rows, rowsLength, v_k)") || !str.contains(m, "countOf(rows, rowsLength)") || str.contains(v, "transmittance") || !str.contains(v, "fn falloff(v_k: f32)") {
+        return false
+    }
+    let bad = ["compute { fn f(x: float) -> u32 { return x } @workgroup(1) kernel k(g: global_invocation_id) {} }", "compute { fn f(x: vec3) -> float { return dpdx(x.x) } @workgroup(1) kernel k(g: global_invocation_id) {} }", "compute { @group(0) @binding(0) storage read_write v: []vec4; fn f() -> vec4 { return v[0u] } @workgroup(1) kernel k(g: global_invocation_id) {} }", "compute { @group(0) @binding(0) storage read v: []vec4; fn f() -> vec4 { return v[1.0] } @workgroup(1) kernel k(g: global_invocation_id) {} }", "compute { fn f() -> u32 { return storageLength(noBuffer) } @workgroup(1) kernel k(g: global_invocation_id) {} }", "compute { @workgroup(1) kernel k(g: global_invocation_id) {} fn f() -> bool { return true } }", "compute { fn f() -> vec3 { return vec3(0) } @workgroup(1) kernel k(g: global_invocation_id) {} } material X { surface(geo) -> color { return f() } }"]
+    for item in bad {
+        if !sample(item, false, 4096, "", "") {
+            return false
+        }
+    }
+    return true
+}

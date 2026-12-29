@@ -1,0 +1,244 @@
+pkg std.selena
+
+import std.math as numeric
+
+func patchClose(a: Vec3, b: Vec3, tolerance: f64) -> bool {
+    return pinSize(vecAdd(a, b, -1.0)) < tolerance
+}
+
+// The second moment of a cardinal cubic basis is t²+1/3. Subtract
+// 1/3 at each control to reproduce an exact quadratic on the surface.
+func patchQuadratic(mut control: []mut Vec3) {
+    for j in 0..4 {
+        for i in 0..4 {
+            let x = (i as f64) - 1.0
+            let y = (j as f64) - 1.0
+            let z = 2.0 * x * x + 3.0 * x * y + 4.0 * y * y - 2.0
+            control[4 * j + i] = Vec3.{ x: x, y: y, z: z }
+        }
+    }
+}
+
+test "Catmull-Clark patch reproduces a quadratic, including both orders of derivatives" {
+    var control: [16]Vec3
+    patchQuadratic(control[..])
+    let coords = [0.0, 0.19, 0.5, 0.93, 1.0]
+    for u in coords {
+        for v in coords {
+            let p = SamplePatch(control[..], u, v)
+            let a = 4.0 * u + 3.0 * v
+            let b = 3.0 * u + 8.0 * v
+            assert(p.valid && p.regular)
+            assert(patchClose(p.position, Vec3.{ x: u, y: v, z: 2.0 * u * u + 3.0 * u * v + 4.0 * v * v }, 1.0e-12))
+            assert(patchClose(p.du, Vec3.{ x: 1.0, z: a }, 1.0e-12))
+            assert(patchClose(p.dv, Vec3.{ y: 1.0, z: b }, 1.0e-12))
+            assert(patchClose(p.duu, Vec3.{ z: 4.0 }, 1.0e-12))
+            assert(patchClose(p.duv, Vec3.{ z: 3.0 }, 1.0e-12))
+            assert(patchClose(p.dvv, Vec3.{ z: 8.0 }, 1.0e-12))
+            assert(patchClose(p.normal, vecUnit(Vec3.{ x: -a, y: -b, z: 1.0 }), 1.0e-12))
+        }
+    }
+}
+
+test "PatchStencil coefficient sums and direct evaluation agree across animated controls" {
+    var control: [16]Vec3
+    patchQuadratic(control[..])
+    let weights = PatchWeights(0.31, 0.71)
+    var total: [6]f64
+    for frame in 0..4 {
+        var result: [6]Vec3
+        for i in 0..16 {
+            let w = weights.Coefficient(i)
+            let factors = [w.value, w.du, w.dv, w.duu, w.duv, w.dvv]
+            control[i].x += (frame as f64) * 0.01 * (((i * i + 7) % 11) as f64)
+            control[i].z -= (frame as f64) * 0.05 * (((i * i + 3) % 17) as f64)
+            for k in 0..6 {
+                if frame == 0 {
+                    total[k] += factors[k]
+                }
+                result[k] = vecAdd(result[k], control[i], factors[k])
+            }
+        }
+        let p = EvaluatePatch(control[..], &weights)
+        let actual = [p.position, p.du, p.dv, p.duu, p.duv, p.dvv]
+        assert(p.valid)
+        for k in 0..6 {
+            assert(patchClose(actual[k], result[k], 1.0e-12))
+        }
+    }
+    assert(math.abs(total[0] - 1.0) < 1.0e-14)
+    for i in 1..6 {
+        assert(math.abs(total[i]) < 1.0e-14)
+    }
+    assert(weights.Coefficient(16).value == 0.0)
+}
+
+test "Patch derivatives retain precision under large translations and detect singular charts" {
+    var control: [16]Vec3
+    patchQuadratic(control[..])
+    let a = SamplePatch(control[..], 0.23, 0.58)
+    for i in 0..16 {
+        control[i].x += 1.0e13
+        control[i].y -= 1.0e13
+        control[i].z += 1.0e13
+    }
+    let b = SamplePatch(control[..], 0.23, 0.58)
+    assert(b.valid && b.regular && patchClose(a.du, b.du, 1.0e-13) && patchClose(a.dv, b.dv, 1.0e-13))
+    assert(patchClose(a.duv, b.duv, 1.0e-13) && patchClose(a.normal, b.normal, 1.0e-13))
+    for i in 0..16 {
+        control[i] = Vec3.{ x: 4.0 }
+    }
+    let collapsed = SamplePatch(control[..], 0.5, 0.5)
+    assert(collapsed.valid && !collapsed.regular && collapsed.position.x == 4.0 && collapsed.normal.z == 0.0)
+    assert(!OffsetPatch(&collapsed, 1.0, 0.0, 0.0).valid)
+    assert(!SamplePatch(control[..15], 0.0, 0.0).valid)
+    assert(!SamplePatch(control[..], -0.1, 0.5).valid)
+    assert(!SamplePatch(control[..], 0.5, 1.1).valid)
+    let inf = numeric.LdexpF64(1.0, 1024)
+    assert(!PatchWeights(0.5, inf - inf).valid)
+    control[15].y = inf
+    assert(!SamplePatch(control[..], 0.0, 0.0).valid)
+}
+
+func patchOffsetExample(control: []Vec3, u: f64, v: f64) -> PatchFrame {
+    let s = SamplePatch(control, u, v)
+    return OffsetPatch(&s, 0.12 + 0.08 * u * v, 0.08 * v, 0.08 * u)
+}
+
+test "OffsetPatch differentiates height and the rotating normal" {
+    var control: [16]Vec3
+    patchQuadratic(control[..])
+    let u = 0.16
+    let v = 0.21
+    let h = 1.0e-6
+    let p = patchOffsetExample(control[..], u, v)
+    let a = patchOffsetExample(control[..], u + h, v)
+    let b = patchOffsetExample(control[..], u - h, v)
+    let c = patchOffsetExample(control[..], u, v + h)
+    let d = patchOffsetExample(control[..], u, v - h)
+    assert(p.valid && a.valid && b.valid && c.valid && d.valid)
+    let x = vecAdd(Vec3.{  }, vecAdd(a.position, b.position, -1.0), 0.5 / h)
+    let y = vecAdd(Vec3.{  }, vecAdd(c.position, d.position, -1.0), 0.5 / h)
+    assert(patchClose(p.du, x, 1.0e-8) && patchClose(p.dv, y, 1.0e-8))
+    assert(patchClose(p.normal, vecUnit(vecCross(x, y)), 1.0e-8))
+}
+
+test "GridPatch commutes with Catmull-Clark refinement on open and periodic axes" {
+    var cage: [20]Vec3
+    var refined: [70]Vec3
+    var parent: [16]Vec3
+    var child: [16]Vec3
+    for i in 0..20 {
+        cage[i] = Vec3.{ x: (i % 5) as f64, y: (i / 5) as f64, z: ((11 * i * i + 17 * i + 3) % 13) as f64 }
+    }
+    let wraps = [false, true]
+    for wrap in wraps {
+        let width: usize = if wrap {
+            10
+        } else {
+            9
+        }
+        let cells: usize = if wrap {
+            5
+        } else {
+            4
+        }
+        assert(CatmullClark(cage[..], 5, 4, wrap, refined[..]))
+        for y in 0..3 {
+            for x in 0..cells {
+                assert(GridPatch(cage[..], 5, 4, x, y, wrap, false, parent[..]))
+                for i in 0..4 {
+                    let u = 0.28 + 0.5 * ((i % 2) as f64)
+                    let v = 0.09 + 0.5 * ((i / 2) as f64)
+                    let a = SamplePatch(parent[..], u, v)
+                    assert(GridPatch(refined[..], width, 7, 2 * x + i % 2, 2 * y + i / 2, wrap, false, child[..]))
+                    let b = SamplePatch(child[..], 0.56, 0.18)
+                    assert(a.valid && b.valid && patchClose(a.position, b.position, 1.0e-12))
+                    assert(patchClose(a.du, vecAdd(Vec3.{  }, b.du, 2.0), 1.0e-12))
+                    assert(patchClose(a.dv, vecAdd(Vec3.{  }, b.dv, 2.0), 1.0e-12))
+                    assert(patchClose(a.duu, vecAdd(Vec3.{  }, b.duu, 4.0), 1.0e-12))
+                    assert(patchClose(a.duv, vecAdd(Vec3.{  }, b.duv, 4.0), 1.0e-12))
+                    assert(patchClose(a.dvv, vecAdd(Vec3.{  }, b.dvv, 4.0), 1.0e-12))
+                }
+            }
+        }
+    }
+}
+
+test "GridPatch wraps both seams smoothly and rejects bad gathers without writing" {
+    var cage: [20]Vec3
+    var first: [16]Vec3
+    var last: [16]Vec3
+    for i in 0..20 {
+        cage[i] = Vec3.{ x: (i % 4) as f64, y: (i / 4) as f64, z: ((7 * i * i + 3 * i) % 11) as f64 }
+    }
+    assert(GridPatch(cage[..], 4, 5, 0, 0, true, true, first[..]))
+    assert(GridPatch(cage[..], 4, 5, 3, 4, true, true, last[..]))
+    let a = SamplePatch(first[..], 0.0, 0.0)
+    let b = SamplePatch(last[..], 1.0, 1.0)
+    assert(patchClose(a.position, b.position, 1.0e-12))
+    assert(patchClose(a.du, b.du, 1.0e-12) && patchClose(a.dv, b.dv, 1.0e-12))
+    assert(patchClose(a.duu, b.duu, 1.0e-12) && patchClose(a.duv, b.duv, 1.0e-12) && patchClose(a.dvv, b.dvv, 1.0e-12))
+    let saved = first[0]
+    assert(!GridPatch(cage[..], 4, 5, 3, 4, false, true, first[..]))
+    assert(!GridPatch(cage[..], 0, 5, 0, 0, true, true, first[..]))
+    assert(!GridPatch(cage[..19], 4, 5, 0, 0, false, false, first[..]))
+    assert(!GridPatch(cage[..], 4, 5, 0, 0, false, false, first[..15]))
+    cage[19].x = numeric.LdexpF64(1.0, 1024)
+    assert(!GridPatch(cage[..], 4, 5, 3, 4, true, true, first[..]))
+    assert(patchClose(first[0], saved, 1.0e-12))
+}
+
+test "Two displaced limit patches dice into one indexed MicroMesh along the common edge" {
+    var cage: [20]Vec3
+    var left: [16]Vec3
+    var right: [16]Vec3
+    for j in 0..4 {
+        for i in 0..5 {
+            let x = (i as f64) - 1.0
+            let y = (j as f64) - 1.0
+            cage[5 * j + i] = Vec3.{ x: x, y: y, z: 0.15 * x * y }
+        }
+    }
+    assert(GridPatch(cage[..], 5, 4, 1, 1, false, false, left[..]))
+    assert(GridPatch(cage[..], 5, 4, 2, 1, false, false, right[..]))
+    var samples: [512]MicroSample
+    var points: [512]Vec3
+    var indices: [3072]u32
+    var edges: [2200]MicroEdge
+    for i in 0..6 {
+        let p = Vec3.{ x: (i % 3) as f64, y: (i / 3) as f64 }
+        samples[i] = MicroSample.{ rest: p, uv: p }
+    }
+    let seed = [0u32, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4]
+    for i in 0..12 {
+        indices[i] = seed[i]
+    }
+    var m = MicroMesh.{ samples: samples[..], points: points[..], indices: indices[..], edges: edges[..] }
+    assert(m.Begin(6, 4, MicroOptions.{ levels: 7, error: 0.002, maxEdge: 0.31, rejectFlips: true }))
+    while !m.done {
+        let u = m.sample.uv.x
+        let v = m.sample.uv.y
+        let p = if u <= 1.0 {
+            SamplePatch(left[..], u, v)
+        } else {
+            SamplePatch(right[..], u - 1.0, v)
+        }
+        let offset = OffsetPatch(&p, 0.12 * u * (2.0 - u) * v, 0.24 * (1.0 - u) * v, 0.12 * u * (2.0 - u))
+        assert(offset.valid && m.Place(offset.position))
+    }
+    assert(m.vertices + m.triangles == m.edgeCount + 1 && m.maxError <= 0.002)
+    var shared: usize
+    for e in edges {
+        if e.a == e.b {
+            continue
+        }
+        let a = samples[e.a as usize].uv
+        let b = samples[e.b as usize].uv
+        if a.x == 1.0 && b.x == 1.0 {
+            assert(e.shared)
+            shared += 1
+        }
+    }
+    assert(shared >= 4)
+}

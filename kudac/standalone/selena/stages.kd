@@ -1,0 +1,250 @@
+pkg selena_compiler
+
+func computeScope(p: &Parser) -> str {
+    let start = p.at - p.tok.len
+    var scan = ShaderCursor.{ src: p.src, at: start }
+    var depth: usize = 1
+    while scan.at < scan.src.len {
+        shaderToken(&mut scan)
+        if scan.token == "{" {
+            depth += 1
+        }
+        if scan.token == "}" {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+    }
+    return str.slice(p.src, start, scan.at)
+}
+
+func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
+    if !need(p, "{") {
+        return false
+    }
+    if p.shader.metal {
+        put(out, "#include <metal_stdlib>\nusing namespace metal;\n")
+    }
+    // Compute has one parser per target. Typed helper bodies and the
+    // shared library still use the same checker as material functions.
+    p.ir.compute = true
+    var unused: Code
+    if p.shader.metal {
+        if !shapeFunctions(p, &mut unused, out) {
+            return false
+        }
+    } else if !shapeFunctions(p, out, &mut unused) {
+        return false
+    }
+    var layouts: [32]BindingLayout
+    var records: [32]ComputeUniform
+    var layoutCount: usize
+    var helpers = false
+    while !take(p, "}") {
+        if take(p, "bvh") {
+            if helpers || p.shader.dispatches != 0 {
+                return diagnose(p, "BVH declarations before compute functions and kernels")
+            }
+            if !queryDeclaration(p, out, layouts[..layoutCount]) {
+                return false
+            }
+            continue
+        }
+        if take(p, "fn") {
+            helpers = true
+            if p.shader.dispatches != 0 {
+                return diagnose(p, "compute functions before kernels")
+            }
+            if p.shader.metal {
+                if !functionDecl(p, &mut unused, out) {
+                    return false
+                }
+            } else if !functionDecl(p, out, &mut unused) {
+                return false
+            }
+            continue
+        }
+        if take(p, "struct") {
+            let id = name(p)
+            if p.queries.used != 0 && userFunction(p, id) {
+                return diagnose(p, "distinct BVH function and struct names")
+            }
+            var layout = BindingLayout.{ id: id, alignment: 1 }
+            put(out, "struct ")
+            put(out, id)
+            put(out, " { ")
+            if !need(p, "{") {
+                return false
+            }
+            var members: usize
+            while !take(p, "}") {
+                var f: Buffer
+                if !declaration(p, &mut f) {
+                    return false
+                }
+                let shape = bufferLayout(layouts[0..layoutCount], f)
+                appendBindingMember(&mut layout, shape)
+                if layout.alignment != 0 && layoutCount < records.len && members < records[layoutCount].fields.len {
+                    records[layoutCount].fields[members] = ComputeMember.{ id: f.id, ty: canonical(f.ty), offset: layout.bytes - shape.bytes, count: f.count, array: f.array }
+                }
+                members += 1
+                field(out, f, p.shader.metal)
+                if p.shader.metal {
+                    put(out, "; ")
+                } else {
+                    put(out, ", ")
+                }
+            }
+            if layout.alignment != 0 && layoutCount < layouts.len {
+                layout.bytes = bindingRound(layout.bytes, layout.alignment)
+                layouts[layoutCount] = layout
+                records[layoutCount].count = members
+                layoutCount += 1
+            }
+            put(out, "};\n")
+            continue
+        }
+        if !need(p, "@") {
+            return false
+        }
+        if take(p, "group") {
+            if p.shader.bindings >= 8 || p.shader.dispatches != 0 {
+                return diagnose(p, "up to eight bindings before kernels")
+            }
+            if !need(p, "(") || !need(p, "0") || !need(p, ")") || !need(p, "@") || !need(p, "binding") || !need(p, "(") {
+                return false
+            }
+            if size(p) != p.shader.bindings || !need(p, ")") {
+                return diagnose(p, "consecutive bindings from zero")
+            }
+            var item: Buffer
+            var qualifier = "uniform"
+            item.kind = "uniform"
+            if take(p, "textureDepth2d") {
+                item.kind = "texture-depth"
+            } else if !take(p, "uniform") {
+                if !need(p, "storage") {
+                    return false
+                }
+                if take(p, "read") {
+                    qualifier = "storage, read"
+                    item.kind = "read-only-storage"
+                } else if take(p, "read_write") {
+                    qualifier = "storage, read_write"
+                    item.kind = "storage"
+                } else {
+                    return diagnose(p, "storage access mode")
+                }
+            }
+            if !declaration(p, &mut item) {
+                return false
+            }
+            if p.queries.used != 0 && userFunction(p, item.id) {
+                return diagnose(p, "distinct BVH function and resource names")
+            }
+            for i in 0..p.shader.bindings {
+                if p.shader.buffers[i].id == item.id {
+                    return diagnose(p, "distinct resource names")
+                }
+            }
+            if item.id == "instances" && (item.ty != "vec4" || !item.array || item.kind != "storage") {
+                return diagnose(p, "read_write instances: []vec4")
+            }
+            if !p.shader.metal {
+                put(out, "@group(0) @binding(")
+                number(out, p.shader.bindings)
+                put(out, ") var")
+                if item.kind == "texture-depth" {
+                    put(out, " ")
+                    put(out, item.id)
+                    put(out, ": texture_depth_2d")
+                } else {
+                    put(out, "<")
+                    put(out, qualifier)
+                    put(out, "> ")
+                    field(out, item, false)
+                }
+                put(out, ";\n")
+            }
+            p.shader.buffers[p.shader.bindings] = item
+            p.shader.bindings += 1
+            continue
+        }
+        if !need(p, "workgroup") || !need(p, "(") {
+            return false
+        }
+        if p.queries.used != 0 && p.shader.dispatches == 0 && !queryResourceNames(&p.shader) {
+            return diagnose(p, "distinct BVH binding and array length names")
+        }
+        let width = size(p)
+        if p.shader.dispatches >= 16 || width == 0 || width > 256 {
+            return diagnose(p, "up to 16 kernels with width 1..256")
+        }
+        if !need(p, ")") || !need(p, "kernel") {
+            return false
+        }
+        let id = name(p)
+        if p.queries.used != 0 && userFunction(p, id) {
+            return diagnose(p, "distinct BVH function and kernel names")
+        }
+        for i in 0..p.shader.dispatches {
+            if p.shader.kernels[i] == id {
+                return diagnose(p, "distinct kernel names")
+            }
+        }
+        p.shader.kernels[p.shader.dispatches] = id
+        p.shader.widths[p.shader.dispatches] = width
+        p.shader.dispatches += 1
+        if !need(p, "(") {
+            return false
+        }
+        let gid = name(p)
+        if !need(p, ":") || !need(p, "global_invocation_id") || !need(p, ")") || !need(p, "{") {
+            return false
+        }
+        if p.shader.metal {
+            kernelHead(out, &p.shader, id, gid, width)
+        }
+        while take(p, "shared") {
+            var sharedItem: Buffer
+            if !declaration(p, &mut sharedItem) || sharedItem.count == 0 {
+                return diagnose(p, "sized shared array")
+            }
+            if p.shader.metal {
+                put(out, "threadgroup ")
+                field(out, sharedItem, true)
+            } else {
+                put(out, "var<workgroup> ")
+                field(out, sharedItem, false)
+            }
+            put(out, ";\n")
+        }
+        if !p.shader.metal {
+            kernelHead(out, &p.shader, id, gid, width)
+        }
+        if !body(p, out, "compute") {
+            return false
+        }
+    }
+    // A following material has an independent namespace.
+    p.ir.compute = false
+    p.ir.fnCount = 0
+    // Resolve after all declarations, including structs below their binding.
+    for i in 0..p.shader.bindings {
+        if p.shader.buffers[i].kind == "texture-depth" {
+            continue
+        }
+        let layout = bufferLayout(layouts[0..layoutCount], p.shader.buffers[i])
+        p.shader.buffers[i].minimum = layout.bytes
+    }
+    if p.shader.bindings > 0 && p.shader.buffers[0].kind == "uniform" && !p.shader.buffers[0].array {
+        for i in 0..layoutCount {
+            if p.shader.buffers[0].ty == layouts[i].id {
+                p.shader.computeUniform = records[i]
+                break
+            }
+        }
+    }
+    return p.shader.dispatches > 0 || diagnose(p, "at least one kernel")
+}

@@ -1,0 +1,196 @@
+pkg selena_compiler
+
+func sample(src: str, metal: bool, limit: usize, expected: str, excluded: str) -> bool {
+    var p: Parser
+    p.src = src
+    var mb: [4096]u8
+    var vb: [12288]u8
+    var kernel = Code.{ data: mb[..], n: 0 }
+    var vertex = Code.{ data: vb[0..limit], n: 0 }
+    var cb: [4096]u8
+    var rb: [12288]u8
+    var compute = Code.{ data: cb[..], n: 0 }
+    var render = Code.{ data: rb[0..limit], n: 0 }
+    if !translate(&mut p, &mut compute, &mut render, &mut kernel, &mut vertex) {
+        return expected == "" && p.problem != ""
+    }
+    if metal {
+        let m = str.from_bytes(vb[0..vertex.n])
+        return expected != "" && str.contains(m, expected) && !str.contains(m, excluded)
+    }
+    let result = str.from_bytes(rb[0..render.n])
+    return expected != "" && str.contains(result, expected) && !str.contains(result, excluded)
+}
+
+func frontFacingChecks() -> bool {
+    let face = "material A { surface(geo) -> color { if !geo.frontFacing { discard } return vec3(1.0) } }"
+    if !sample(face, false, 4096, "@builtin(front_facing) selFrontFacing: bool", "input.frontFacing") || !sample(face, false, 4096, "! selFrontFacing", "(!selFrontFacing)") {
+        return false
+    }
+    if !sample(face, true, 4096, "bool selFrontFacing [[front_facing]]", "input.frontFacing") || !sample(face, true, 4096, "(!selFrontFacing)", "input.frontFacing") {
+        return false
+    }
+    let collision = """
+        fn selFrontFacing1(x: vec3) -> vec3 { return x }
+        material A {
+            param selFrontFacing: texture2d
+            surface(g) -> color {
+                let texel = sample(selFrontFacing, g.uv)
+                if !g.frontFacing { discard }
+                return selFrontFacing1(texel.xyz)
+            }
+        }
+        """
+    if !sample(collision, false, 4096, "! selFrontFacing2", "selFrontFacing: bool") || !sample(collision, true, 4096, "(!selFrontFacing2)", "selFrontFacing [[front_facing]]") {
+        return false
+    }
+    let depth = "material A { depth z: float surface(pixel) -> Fragment { if !pixel.frontFacing { discard } return Fragment(pixel.fragCoord.z) } }"
+    if !sample(depth, false, 4096, "front_facing", "input.frontFacing") || !sample(depth, true, 4096, "front_facing", "input.frontFacing") {
+        return false
+    }
+    let inherited = """
+        material A { surface(g) -> color { if !g.frontFacing { discard } return vec3(1.0) } }
+        material B extends A { surface(g) -> color { return super.surface(g) } }
+        """
+    let replaced = """
+        material A { surface(g) -> color { if !g.frontFacing { discard } return vec3(1.0) } }
+        material B extends A { surface(g) -> color { return vec3(0.0) } }
+        """
+    let ordinary = """
+        material A {
+            // geo.frontFacing is not used.
+            surface(geo) -> color { let frontFacing = 0.0 return vec3(frontFacing) }
+        }
+        """
+    if !sample(inherited, false, 4096, "front_facing", "input.frontFacing") || !sample(replaced, false, 4096, "fragmentMain", "front_facing") || !sample(ordinary, true, 4096, "fragmentMain", "front_facing") {
+        return false
+    }
+    let bad = ["material A { vertex(geo) -> vec4 { if geo.frontFacing { let a = 1.0 } return vec4(1.0) } surface(geo) -> color { return vec3(0.0) } }", "material A { varying frontFacing: vec4 vertex() -> vec4 { frontFacing = vec4(0.0) return vec4(1.0) } surface(geo) -> color { return geo.frontFacing.xyz } }", "material A { surface(geo) -> color { return vec3(geo.frontFacing) } }", "material A { surface(geo) -> color { return geo.frontFacing.xyz } }", "material A kind feedback { state s feedback(cell) -> vec4 { if cell.frontFacing { let a = 1.0 } return vec4(1.0) } }", "compute { @workgroup(1) kernel k(gid: global_invocation_id) { let side = geo.frontFacing; } }"]
+    for i in 0..bad.len {
+        if !sample(bad[i], false, 4096, "", "") {
+            return false
+        }
+    }
+    return true
+}
+
+func valueChecks() -> bool {
+    let pixel = "material A { surface(geo) -> color { return geo.fragCoord.xyz } }"
+    let inVertex = "material A { vertex(geo) -> vec4 { return geo.fragCoord } surface(geo) -> color { return vec3(0.0) } }"
+    let duplicate = "material A { varying fragCoord : vec4 vertex() -> vec4 { fragCoord = vec4(0.0) return fragCoord } surface(geo) -> color { return geo.fragCoord.xyz } }"
+    if !sample(pixel, false, 4096, "input.position.xyz", "input.fragCoord") || !sample(pixel, true, 4096, "input.position.xyz", "input.fragCoord") || !sample(inVertex, false, 4096, "", "") || !sample(duplicate, false, 4096, "", "") {
+        return false
+    }
+    let updates = """
+        material Swatches {
+            param ink : color = srgb8(9, 26, 51)
+            surface(geo) -> color {
+                var a: array<vec3, 2>
+                var total = vec3(0.0)
+                for (var i = 0i; i < 2i; i += 1i) {
+                    if (i == 0i) { continue }
+                    a[i] += ink
+                    total += a[i]
+                }
+                total *= 0.5
+                return saturate(faceForward(total, ink, ink))
+            }
+        }
+        """
+    if !sample(updates, false, 4096, "clamp(faceForward(", "saturate(") || !sample(updates, true, 4096, "clamp(faceforward(", "saturate(") {
+        return false
+    }
+    let wrongStart = "material A { surface(geo) -> color { for (var i = vec2(0); true; i += vec2(1)) {} return rgb(0,0,0) } }"
+    let wrongTest = "material A { surface(geo) -> color { for (var i = 0i; i; i += 1i) {} return rgb(0,0,0) } }"
+    let wrongStep = "material A { surface(geo) -> color { for (var i = 0i; i < 2i; i += 1u) {} return rgb(0,0,0) } }"
+    let wrongTarget = "material A { surface(geo) -> color { var j = 0i; for (var i = 0i; i < 2i; j += 1i) {} return rgb(0,0,0) } }"
+    let outside = "material A { surface(geo) -> color { continue; return rgb(0,0,0) } }"
+    let wrongIndex = "material A { surface(geo) -> color { var a: array<float,3>; a[0.5] = 1; return vec3(a[1i]) } }"
+    let wrongValue = "material A { surface(geo) -> color { var a: array<float,3>; a[0u] += vec2(1); return vec3(a[1i]) } }"
+    let wrongChannel = "material A { surface(geo) -> color { return srgb8(255,0,1.5) } }"
+    let wrongDefault = "material A { param k: float = 1/0 surface(geo) -> color { return vec3(k) } }"
+    let invalid = [wrongStart, wrongTest, wrongStep, wrongTarget, outside, wrongIndex, wrongValue, wrongChannel, wrongDefault]
+    for i in 0..invalid.len {
+        if !sample(invalid[i], false, 4096, "", "") {
+            return false
+        }
+    }
+    return true
+}
+
+func fieldChecks() -> bool {
+    let scene = """
+        material Fields {
+            surface(geo) -> color {
+                let p = geo.worldPos
+                let ball = fieldSphere(p,0.6)
+                let rod = fieldCapsule(p,vec3(0.1),vec3(-0.5),0.4)
+                let d = fieldUnion(ball,rod,0.2)
+                let w = fieldWeight(p,vec3(0.4,0.3,0.5))
+                let fiber = fieldFiber(p,vec3(0.0),vec3(0.5),0.35)
+                let pull = vec3(0.0,0.12,0.1)*fiber.w
+                let n = deformNormal(d.xyz,pull*w.x,pull*w.y,pull*w.z)
+                let f = fresnelSchlick(1.0,1.50,0.9)
+                let s = ggxDielectric(0.8,0.5,0.6,f,0.3)
+                let albedo = transmittance(vec3(0.4),w.w)*diffusionTail(0.35,vec3(0.6,0.25,0.1))
+                return diffuseWrap(n.y,vec3(0.2))*albedo+vec3(s+d.w)
+            }
+        }
+        """
+    let invalid = "material A { surface(geo) -> color { return fieldWeight(geo.uv,vec3(1.0)).xyz } }"
+    let badProfile = "material A { surface(geo) -> color { return diffusionTail(0.5,1.0) } }"
+    let own = "fn fieldSphere(x: float) -> float { return x } material A { surface(geo) -> color { return vec3(fieldSphere(1.0)) } }"
+    return sample(scene, false, 12288, "fn deformNormal(", "sdRevolve") && sample(scene, true, 12288, "float4 fieldWeight(", "selGGX") && sample(scene, false, 12288, "fn diffusionTail(", "selSoftShadow") && sample(scene, true, 12288, "float3 diffusionTail(", "selSoftShadow") && sample(badProfile, false, 4096, "", "") && sample(own, false, 4096, "fn fieldSphere(v_x", "fieldWeight") && sample(invalid, false, 4096, "", "")
+}
+
+func shapeChecks() -> bool {
+    let model = """
+        material Gauge {
+            surface(geo) -> color {
+                let q = geo.worldPos
+                let p = sdRevolve(q,0.6)
+                let outer = sdUnion(sdBox(q,vec3(1.0),0.1),sdSphere(q,1.1),0.2)
+                let groove = sdShell(sdTorus(q,0.7,0.2),0.03)
+                let core = sdCylinder(q,0.2,1.0)
+                let mark = sdRect(p,vec2(0.2),0.01)
+                let arc = sdCircle(p,0.19)
+                let stamp = sdExtrude(min(mark,arc),q.z,0.02)
+                let d = sdSegment(p,vec2(0.0),vec2(0.2),0.02)
+                let a = bezier3(q,q,q,q,0.5)
+                let b = sdCapsule(q,a,a,0.1)
+                let cut = sdIntersection(min(stamp,d),b,0.0)
+                return vec3(sdSubtract(outer,min(min(core,groove),cut),0.1))
+            }
+        }
+        """
+    let shadow = "fn sdBox(n: float) -> float { return n } material A { surface(geo) -> color { return vec3(sdBox(0.1)) } }"
+    let invalid = "material A { surface(geo) -> color { return vec3(sdSphere(geo.uv,0.4)) } }"
+    return sample(model, false, 12288, "fn sdCapsule(", "sdUnused") && sample(model, true, 12288, "float sdCapsule(", "sdUnused") && sample(shadow, false, 4096, "fn sdBox(v_n", "sdSphere") && sample(invalid, false, 4096, "", "")
+}
+
+func softShadowChecks() -> bool {
+    let basic = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24)) } }"
+    let slope = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24,geo.uv)) } }"
+    let color = "material Sun { param atlas : texture2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24)) } }"
+    let array = "material Sun { param atlas : textureDepth2dArray surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24)) } }"
+    let missing = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5)) } }"
+    let badWidth = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,1i)) } }"
+    let badSlope = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24,geo.worldNormal)) } }"
+    return sample(basic, false, 4096, "0.24, vec2f(0))", "selShadow(") && sample(basic, true, 4096, "float2(0)))", "selShadow(") && sample(slope, false, 4096, "dot(slope, delta)) - textureLoad(tex, p, 0)", "sampler") && sample(slope, true, 4096, "dot(slope, delta)) - tex.read(p, 0)", "sampler") && sample(color, false, 4096, "", "") && sample(array, true, 4096, "", "") && sample(missing, false, 4096, "", "") && sample(badWidth, true, 4096, "", "") && sample(badSlope, false, 4096, "", "")
+}
+
+func selfTest() -> bool uses /io/stderr:wo {
+    if !volumeChecks() {
+        eprintln("volume translation failed")
+        return false
+    }
+    if !fractalChecks() {
+        eprintln("fractal field translation failed")
+        return false
+    }
+    if !computeHelperChecks() {
+        eprintln("compute helper types, storage captures or stage scope failed")
+        return false
+    }
+    return frontFacingChecks() && valueChecks() && fieldChecks() && shapeChecks() && softShadowChecks() && fiberChecks()
+}

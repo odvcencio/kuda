@@ -437,6 +437,7 @@ func StatusText(code: usize) -> []u8 {
         403 => b"Forbidden",
         404 => b"Not Found",
         405 => b"Method Not Allowed",
+        408 => b"Request Timeout",
         409 => b"Conflict",
         411 => b"Length Required",
         413 => b"Payload Too Large",
@@ -977,32 +978,87 @@ func ParseWire(src: []u8) -> Message {
     return m
 }
 
-func receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
+// A monotonic deadline can cover multiple reads and writes. A timeout of zero
+// expires immediately, even if the socket already has data.
+struct Deadline {
+    untilNs: u64,
+}
+
+func After(timeoutMs: u32) -> Deadline uses /clock:ro {
+    return Deadline.{ untilNs: clock.mono_ns() + (timeoutMs as u64) * 1000000 }
+}
+
+func remaining(untilNs: u64, now: u64) -> i32 {
+    if now >= untilNs {
+        return 0
+    }
+    let ms = 1 + (untilNs - now - 1) / 1000000
+    if ms > 2147483647 {
+        return 2147483647
+    }
+    return ms as i32
+}
+
+func (d: &Deadline) RemainingMillis() -> i32 uses /clock:ro {
+    return remaining(d.untilNs, clock.mono_ns())
+}
+
+// Send all bytes within the same budget. The caller must close a connection
+// after a failure as some bytes may already have reached the peer.
+func (d: &Deadline) Write(fd: i32, data: []u8) -> !void uses /net:rw, /clock:ro {
+    var off: usize = 0
+    while off < data.len {
+        let wait = d.RemainingMillis()
+        if wait == 0 {
+            fail ERR_TIMEDOUT
+        }
+        let n = net.write_timeout(fd, data[off..data.len], wait)?
+        if n == 0 {
+            fail 5
+        }
+        off += n
+    }
+}
+
+// Keep the existing per-read API free of a clock requirement.
+struct Reader {
+    have: usize,
+}
+
+func (r: &mut Reader) next(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
     var limit = buf.len
     if limit > MAX_REQ_BYTES {
         limit = MAX_REQ_BYTES
     }
-    var have: usize = 0
-    while have < limit {
-        let r = net.read_timeout(fd, buf[have..limit], timeoutMs)
-        let code = r.err
-        if code == ERR_TIMEDOUT {
-            fail ReceiveErr.Timeout
+    if r.have >= limit {
+        fail ReceiveErr.TooLarge
+    }
+    let read = net.read_timeout(fd, buf[r.have..limit], timeoutMs)
+    let code = read.err
+    if code == ERR_TIMEDOUT {
+        fail ReceiveErr.Timeout
+    }
+    if code != 0 {
+        fail code
+    }
+    if read.val == 0 {
+        if r.have == 0 {
+            fail ReceiveErr.Closed
         }
-        if code != 0 {
-            fail code
-        }
-        if r.val == 0 {
-            if have == 0 {
-                fail ReceiveErr.Closed
-            }
-            fail RequestErr.Incomplete
-        }
-        have += r.val
-        let msg = ParseWire(buf[0..have])
-        if msg.state < 0 {
-            fail RequestErr.Malformed
-        }
+        fail RequestErr.Incomplete
+    }
+    r.have += read.val
+    let msg = ParseWire(buf[0..r.have])
+    if msg.state < 0 {
+        fail RequestErr.Malformed
+    }
+    return msg
+}
+
+func receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
+    var reader: Reader
+    while true {
+        let msg = reader.next(fd, buf, timeoutMs)?
         if msg.state == 1 {
             return msg
         }
@@ -1032,6 +1088,23 @@ func ParseRequest(fd: i32, raw: []u8, m: Message) -> Request {
 func Receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
     let m = receive(fd, buf, timeoutMs)?
     return ParseRequest(fd, buf[0..m.used], m)
+}
+
+// ReceiveUntil uses a single monotonic budget for the headers and body.
+// A partial read never extends the deadline. Limits and errors match Receive.
+func ReceiveUntil(fd: i32, mut buf: []mut u8, deadline: Deadline) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw, /clock:ro {
+    var reader: Reader
+    while true {
+        let wait = deadline.RemainingMillis()
+        if wait == 0 {
+            fail ReceiveErr.Timeout
+        }
+        let m = reader.next(fd, buf, wait)?
+        if m.state == 1 {
+            return ParseRequest(fd, buf[0..m.used], m)
+        }
+    }
+    fail ReceiveErr.TooLarge
 }
 
 // Decode does the same for bytes that the caller already has.
@@ -1810,4 +1883,53 @@ test "Receive and AcceptClient name what is wrong" {
     }
     )
     l.Close()
+}
+
+test "deadlines round up submillisecond waits and never wrap" {
+    assert(StatusText(408).as_str() == "Request Timeout")
+    assert(remaining(1, 2) == 0)
+    assert(remaining(7, 7) == 0)
+    assert(remaining(8, 7) == 1)
+    assert(remaining(1000007, 7) == 1)
+    assert(remaining(1000008, 7) == 2)
+    assert(remaining(18446744073709551615u64, 1) == 2147483647)
+}
+
+test "one budget covers the request and reply without consuming data on expiry" {
+    let l = Bind("127.0.0.1:0")?
+    defer l.Close()
+    var text: [24]u8
+    let n = fmtU64(text[..], putBytes(text[..], 0, b"127.0.0.1:"), l.LocalPort()? as u64)
+    let peer = net.dial(text[0..n].as_str())?
+    defer net.close(peer)
+    let fd = match l.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(fd >= 0)
+    defer net.close(fd)
+    let budget = After(1000)
+    let expired = After(0)
+    var buf: [64]u8
+    budget.Write(peer, b"GET / HTTP/1.1\r\n\r\n")?
+    assert(match ReceiveUntil(fd, buf[..], expired) {
+        ReceiveErr.Timeout => true,
+        _ => false,
+    }
+    )
+    assert(match ReceiveUntil(fd, buf[..], budget) {
+        Result.Ok(r) => r.Is(.Get, b"/"),
+        _ => false,
+    }
+    )
+    assert(expired.Write(fd, b"late").err == ERR_TIMEDOUT)
+    budget.Write(fd, b"ok")?
+    assert(net.read_timeout(peer, buf[..], 500)? == 2)
+    assert(buf[0..2].as_str() == "ok")
+    budget.Write(peer, b"GET /")?
+    assert(match ReceiveUntil(fd, buf[..], After(20)) {
+        ReceiveErr.Timeout => true,
+        _ => false,
+    }
+    )
 }

@@ -1,0 +1,141 @@
+pkg std.selena
+
+import std.wire
+
+// Single-part, uncompressed scan lines with full-resolution FLOAT channels.
+// https://openexr.com/en/latest/OpenEXRFileLayout.html
+struct ExrLayout {
+    size: usize,
+    rowBytes: usize,
+    channelBytes: usize,
+    version: u32,
+}
+
+func exrBefore(a: str, b: str) -> bool {
+    for i in 0..a.len {
+        if i == b.len {
+            return false
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func exrLayout(width: usize, height: usize, names: []str) -> ExrLayout {
+    // OpenEXR bounds window coordinates below INT_MAX/2. The channel
+    // attribute and the byte count in each scan line are signed int32.
+    if width == 0 || height == 0 || height > 0x3fffffff || names.len == 0 || width > 0x7fffffff / 4 / names.len {
+        return ExrLayout.{  }
+    }
+    var version: u32 = 2
+    var list: usize = 1
+    for i in 0..names.len {
+        let name = names[i]
+        if name.len == 0 || name.len > 255 || (i != 0 && !exrBefore(names[i - 1], name)) {
+            return ExrLayout.{  }
+        }
+        for j in 0..name.len {
+            if name[j] < 32 || name[j] > 126 {
+                return ExrLayout.{  }
+            }
+        }
+        if name.len > 31 {
+            version |= 0x400
+        }
+        if list > 0x7fffffff - 17 - name.len {
+            return ExrLayout.{  }
+        }
+        list += name.len + 17
+    }
+    // The fixed header occupies 258 bytes including magic and version.
+    // Each row adds one 64-bit offset, two 32-bit words and its samples.
+    let row = width * names.len * 4
+    let bytes = 258u64 + (list as u64) + (height as u64) * (16u64 + (row as u64))
+    if ((bytes as usize) as u64) != bytes {
+        return ExrLayout.{  }
+    }
+    return ExrLayout.{ size: bytes as usize, rowBytes: row, channelBytes: list, version: version }
+}
+
+// Return the exact encoded byte count, or zero for unsupported dimensions
+// or names. Supply strictly ascending printable ASCII names of 1..255 bytes.
+func ExrSize(width: usize, height: usize, names: []str) -> usize {
+    return exrLayout(width, height, names).size
+}
+
+func exrString(w: &mut wire.ByteWriter, s: str) {
+    for i in 0..s.len {
+        wire.WriteU8(w, s[i])
+    }
+    wire.WriteU8(w, 0)
+}
+
+func exrAttribute(w: &mut wire.ByteWriter, name: str, kind: str, size: u32) {
+    exrString(w, name)
+    exrString(w, kind)
+    wire.WriteU32LE(w, size)
+}
+
+func exrWindow(w: &mut wire.ByteWriter, name: str, width: usize, height: usize) {
+    exrAttribute(w, name, "box2i", 16)
+    wire.WriteU32LE(w, 0)
+    wire.WriteU32LE(w, 0)
+    wire.WriteU32LE(w, (width - 1) as u32)
+    wire.WriteU32LE(w, (height - 1) as u32)
+}
+
+// Input is a row-major array starting at the top left. Each pixel stores
+// one f32 per name, in order. Preserve signed and out-of-gamut samples.
+// Return the byte count, or zero without writing for invalid inputs.
+func EncodeExr(width: usize, height: usize, names: []str, interleaved: []f32, mut dst: []mut u8) -> usize {
+    let plan = exrLayout(width, height, names)
+    if plan.size == 0 || dst.len < plan.size || interleaved.len != (plan.rowBytes / 4) * height {
+        return 0
+    }
+    var w = wire.NewByteWriter(dst[..plan.size])
+    wire.WriteU32LE(&mut w, 20000630)
+    wire.WriteU32LE(&mut w, plan.version)
+    exrAttribute(&mut w, "channels", "chlist", plan.channelBytes as u32)
+    for i in 0..names.len {
+        exrString(&mut w, names[i])
+        wire.WriteU32LE(&mut w, 2) // FLOAT
+        wire.WriteU32LE(&mut w, 0) // pLinear and three reserved bytes
+        wire.WriteU32LE(&mut w, 1) // xSampling
+        wire.WriteU32LE(&mut w, 1) // ySampling
+    }
+    wire.WriteU8(&mut w, 0)
+    exrAttribute(&mut w, "compression", "compression", 1)
+    wire.WriteU8(&mut w, 0)
+    exrWindow(&mut w, "dataWindow", width, height)
+    exrWindow(&mut w, "displayWindow", width, height)
+    exrAttribute(&mut w, "lineOrder", "lineOrder", 1)
+    wire.WriteU8(&mut w, 0)
+    exrAttribute(&mut w, "pixelAspectRatio", "float", 4)
+    wire.WriteF32LE(&mut w, 1.0f32)
+    exrAttribute(&mut w, "screenWindowCenter", "v2f", 8)
+    wire.WriteF32LE(&mut w, 0.0f32)
+    wire.WriteF32LE(&mut w, 0.0f32)
+    exrAttribute(&mut w, "screenWindowWidth", "float", 4)
+    wire.WriteF32LE(&mut w, 1.0f32)
+    wire.WriteU8(&mut w, 0)
+    let first = w.pos + 8 * height
+    for y in 0..height {
+        wire.WriteU64LE(&mut w, (first + y * (8 + plan.rowBytes)) as u64)
+    }
+    for y in 0..height {
+        wire.WriteU32LE(&mut w, y as u32)
+        wire.WriteU32LE(&mut w, plan.rowBytes as u32)
+        for c in 0..names.len {
+            let start = y * width * names.len + c
+            for x in 0..width {
+                wire.WriteF32LE(&mut w, interleaved[start + x * names.len])
+            }
+        }
+    }
+    if w.err != wire.CursorError.Ok || w.pos != plan.size {
+        return 0
+    }
+    return w.pos
+}

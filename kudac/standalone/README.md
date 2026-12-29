@@ -4329,3 +4329,21 @@ The native scheduler has
 Buffered scalar channels
 accept capacities of 1 through 256. The supported `alt` form is a single
 timeout arm.
+
+## Core process, descriptor, Unix socket, and cell primitives
+
+The core native runtime (`kudac/standalone/runtime/system.kd`, `process.kd`,
+`cell.kd`, and `emit/native/linux.kd`) exposes the following primitives to all
+programs (gated by standard `uses` capabilities):
+
+- **Streaming descriptor and stdin I/O**:
+  - `io.read_stdin_some(mut data: []mut u8) -> !usize` (`/io/stdin:ro`): single `EINTR`-retrying `read(0, ...)`.
+  - `fs.read_fd(fd: i32, mut data: []mut u8) -> !usize` (`/fs:ro`): single `EINTR`-retrying `read(fd, ...)`.
+  - `fs.write_fd(fd: i32, data: []u8) -> !usize` (`/fs:rw`): writes all bytes to an open descriptor.
+- **Async process lifecycle and bidirectional pipes** (`/proc:exec`):
+  - `proc.start(bin: str, args: []str, env: []str, cwd: str, stdin_path: str, stdout_path: str, stderr_path: str) -> !i32`: forks and execs immediately, with optional `cwd`, scrubbed `env` (inherits parent when empty), and file redirections (identical non-empty `stdout_path` and `stderr_path` share one descriptor). Returns the child PID.
+  - `proc.start_pipes(bin: str, args: []str, env: []str, cwd: str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32`: forks and execs with `O_CLOEXEC` stdin/stdout pipes, returning the child PID and parent pipe ends.
+  - `proc.wait_nb(pid: i32, exit_code: &mut i32) -> !bool`: non-blocking `waitpid(..., WNOHANG)` returning `false` while running or `true` with the decoded exit status (`128 + sig` for signaled exits).
+  - `proc.kill(pid: i32, sig: i32) -> !void`: sends `sig` to `pid`.
+- **`AF_UNIX` stream sockets**: `net.listen("unix:/path")` and `net.dial("unix:/path")` accept paths of 1 to 103 bytes (no embedded NUL) across Linux (`amd64`, `arm64`) and macOS (`darwin/arm64`). Remove socket files with `fs.unlink`.
+- **Kernel sandbox helpers** (`/proc:exec`): `proc.cell_*` (including `proc.cell_landlock()`, `proc.cell_rules`, `proc.cell_allow`, `proc.cell_confine`, `proc.cell_probe`, `proc.cell_spaces`, `proc.cell_root`, `proc.cell_bind`, `proc.cell_enter`, `proc.cell_drop`, `proc.cell_start`) are bundled in the core runtime with Linux `arm64` syscall translations in `armLinux`. On macOS, unsupported sandbox syscalls return `-38` (`ENOSYS`), so `proc.cell_landlock()` returns `0`.
