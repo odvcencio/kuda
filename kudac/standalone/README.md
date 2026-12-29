@@ -4201,8 +4201,9 @@ rings, and the build prints a note.
   close cut short does not reach that connection. A write that is complete
   when the close overtakes it reports its bytes. A call that begins while
   another task closes the descriptor fails with error 9, and a call on the
-  next descriptor that gets the number does not. All of this holds with rings
-  and without them, for descriptors below 1,048,576.
+  next descriptor that gets the number does not. This holds for all descriptor
+  numbers, with rings and without them. A call to `net.shutdown` holds a
+  descriptor lease until the system call returns.
 - After a program ends, the kernel needs some milliseconds to free its ports.
   `net.listen` therefore tries for 100 ms before it reports error 98 (address
   in use).
@@ -4250,12 +4251,11 @@ ls -l /proc/<pid>/fd | grep io_uring
 - `net.poll` still takes at most 256 descriptors, and a program that uses it
   for its connections gains little. Write one task for each connection.
 - A task that computes without waiting keeps its thread, as before.
-- A descriptor of 1,048,576 or above has no guard against its number's next
-  use: a call on it that began before a close can go on with the next
-  connection that gets the number. The kernel gives out such numbers only if
-  `fs.nr_open` is above its default.
-- Close each descriptor once. A second `net.close` of a descriptor below
-  1,048,576 while the first one runs returns at once.
+- The process limit on open files also limits the total number of entries
+  a worker can pass to `ppoll`, including its ring and wakeup descriptor.
+  If the set exceeds the limit, the waiting calls return error 22.
+- Close each descriptor once. A second `net.close` while the first one
+  holds the descriptor returns at once.
 
 To test programs built with the flag, run this suite. It compares each program
 without the flag, with rings, and with rings that the kernel refuses. The
