@@ -2800,6 +2800,46 @@ func main() -> i32 { return down(0) as i32 }
 | `./kuda-mac build --platform=linux/amd64 -o ./kuda-linux kudac/standalone` | none | 0 |
 | `cmp bin/kuda kuda-linux` | none, if `bin/kuda` was built from this source for Linux/amd64 | 0 |
 
+## Build a browser module
+
+`kuda build --target=browser <file.kd> <output.js>` writes one JavaScript
+module from a file that imports `x.browser`. `kuda check --target=browser
+<file.kd>` reports the same errors and writes nothing.
+
+```kuda
+pkg view
+
+import x.browser
+
+func connect(panel: browser.Value) {
+    let env = browser.Global()
+    let opts = browser.Object.{ scale: 2, values: browser.Array(1, 2) }
+    let item = browser.New(env.Widget, panel, opts)
+    item.oninput = | e: browser.Value | {
+        if browser.Type(e.data) == "number" {
+            panel.value = e.data * opts.scale
+        }
+    }
+}
+
+func main() {
+    let env = browser.Global()
+    connect(env.document)
+}
+```
+
+- `browser.Global()` is `globalThis`. A field of a `browser.Value` is a
+  property of the JavaScript object.
+- `browser.Object.{ ... }` is an object literal, `browser.Array(...)` is an
+  array, `browser.New(class, arguments...)` is a `new` expression, and
+  `browser.Type(value)` is `typeof`.
+- `| e: browser.Value | { ... }` is a function value.
+- The module runs in strict mode and calls `main` when it loads. Each Kuda
+  name gets the prefix `kd_` in the module.
+- The target refuses what it cannot translate and gives the position. For
+  example, a variable without an initial value gives `browser bindings
+  require an initializer`. A failed build writes no file.
+
 ## Speed of Linux/amd64 programs
 
 The package compiler does five things to make Linux/amd64 programs faster.
@@ -3997,6 +4037,37 @@ to 2^64 converts to the `u64` below it. A float outside the range of a
 whole-number type converts to the nearest value of that type, so `-5.5 as u64`
 is 0, and a value that is not a number converts to 0. This is the same on every
 platform.
+
+## Keep two copies of a package variable
+
+`@banked` before a package variable gives it two copies. Both are zero at
+the start. `storage.select_bank(false)` selects the first copy and
+`storage.select_bank(true)` selects the second, for every `@banked` variable
+of the program at once. A variable without `@banked` has one copy.
+
+```kuda
+pkg main
+
+@banked var count: i64
+
+func main() -> i32 uses /io/stdout:wo {
+    count = 7
+    storage.select_bank(true)
+    println("{count}")
+    storage.select_bank(false)
+    println("{count}")
+    return 0
+}
+```
+
+This prints `0` and then `7`.
+
+- A `@banked` variable takes no initial value: `@banked var x: usize = 1`
+  is refused with `KD2415`.
+- The selection is one setting for the whole process. If more than one
+  task uses `@banked` variables, one owner must make every switch.
+- A reference that was taken before a switch still points at the copy it
+  was taken from. A switch copies nothing and moves nothing.
 
 ## Size limits
 

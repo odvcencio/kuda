@@ -17,10 +17,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An item sent on a channel reaches a task whose thread sleeps in `net.poll` at once. It used to arrive when the `net.poll` returned.
   - A program no longer stops when a task whose call a close ended computes without another wait while the closing task waits for it.
   - A task that asks `net.poll` again and again about a descriptor that another thread closes no longer keeps that close from its end.
+- A cast from `u64` to a float is correct for values of 2^63 and above. It used the signed conversion.
+- `kuda verify` reads a float literal as an operand and treats a negated zero as zero, so a division by `0.0` or `-0.0` is reported as a zero divisor.
+- A program that reaches the network only through a bundled library, such as `std.http`, starts its worker threads on Linux.
 
 ### Added
 
 - WebAssembly libraries can pass byte literals to read-only slice parameters and import numeric code from a package with unused records or functions that need unsupported slice features.
+- `kuda build --platform=windows/amd64` writes a Windows PE32+ program directly, with no C toolchain and no Windows SDK. The runtime covers Unicode paths and arguments, redirected streams, memory maps, clocks, and Winsock TCP and UDP, and the image opts into high-entropy ASLR. A Windows program has one thread: the compiler refuses `par`, `chan`, `alt`, `--seal`, `--tape`, `--facts` and `--instrument` for this platform.
+- Windows programs can open a window (`window.open`, `window.poll`, `window.present`, `window.wait`) with an optional OpenGL backend, play audio and decode MPEG Layer III (`audio.open`, `audio.write`, `audio.decode`), read Windows Ink pen input through `window.poll`, and paste text with `window.paste_text`. The programs in `scripts/testdata/windows_window.kd`, `windows_audio.kd` and `windows_mesh.kd` show the calls.
+- `--platform=ios/arm64` and `--platform=ios-simulator/arm64` write a UIKit executable for an app bundle. `window.launch` starts it and UIKit calls the package's `frame()`; `window.touches`, `window.tile` and `window.picture` read contacts and place labels and one image. The iOS runtime has one numeric IPv4 UDP socket.
+- `kuda build --target=browser <file.kd> <output.js>` writes one JavaScript module from a file that imports `x.browser`, and `kuda check --target=browser` checks it. A construct the target cannot translate is refused with its position, and a failed build writes no file.
+- `net.try_peek`, `net.try_read` and `net.try_write` copy, consume or send the part of a TCP stream that is ready, without waiting. Error 11 means that nothing is ready. `net.try_peek` and `net.try_read` are refused in `@realtime` functions.
+- `std.http` sends a file in parts: `http.BeginFile`, `http.PumpFile` and `http.FileDone` work on an `http.FileTransfer` and answer a single byte range with 206 or 416. `Response.EmbeddedHTML` allows a page inside a same-origin parent.
+- `x.web` adds `web.ReadFixedHead` and `web.ReadFixedBody` for a request of fixed length, and `web.SecurityWithBlobMedia`, which allows `blob:` for media only.
+- `fs.open_new(path)` creates a file and fails with error 17 when the name is in use. `os.windows()` tells whether the target is Windows, and `std.path.ToSlash` converts Windows separators. `os.local_ipv4` lists the machine's IPv4 addresses and masks.
+- `std.text` adds `Splice`, `SpliceMany` and `ParseUintList`. The new module `std.keyframes` reads a piecewise linear control: `Valid`, `Evaluate`, `SampleRatio`, `Simplify`, `Overlay` and `OverlayMany`.
+- `@banked` before a package variable gives it two zero-initialized copies, and `storage.select_bank(bool)` selects the copy that later code reads and writes. With `--mir`, a function that uses such a variable is built by the direct path.
+- An array length can name a constant of another module, such as `[keyframes.MaxValue]u8`.
 
 ## [0.18.0] - 2026-12-29
 
