@@ -1,6 +1,6 @@
 # Kuda (`δ&`) Public Roadmap
 
-High-level milestone plan from `v0.5.0` through `v0.14.0` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
+High-level milestone plan from `v0.5.0` through `v0.16.0` toward `v1.0.0`. For the canonical language specification, see [`docs/SPEC.md`](docs/SPEC.md); for shipped release details, see [`CHANGELOG.md`](CHANGELOG.md); for verified numbers, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Milestones
 
@@ -16,7 +16,9 @@ High-level milestone plan from `v0.5.0` through `v0.14.0` toward `v1.0.0`. For t
 | `v0.12.0` | Spartan pure-Kuda pivot (~74k net Go lines cut), hard No-New-Go / zero-Makefile / zero-shell policy, `--target=bin` & `--target=native`, `kuda api` + cross-file `kuda doc`, `@mdpp`/`kuda md`, `@stream component`, `kudac` host absorption | Shipped |
 | `v0.13.0` | Pure-Kuda tooling (`build.kd`, `scripts/*.kd`), `kudac/entity.kd` CRDT merge, Linux native host I/O + v0.11 features, Go-style + smart private module deps (`scripts/kuda_get.kd`, `[replace]`, `$KUDA_PRIVATE`), PTX attention/projection kernels, README + `docs/` sweep | Shipped |
 | `v0.14.0` | `std/http` stdlib (17th `std.*` module), Go-style module-path imports (`[package].module`, `"std/..."`, `"github.com/..."`), grouped `kuda fmt` imports, C23 niche optional `??` & struct `*out = next` fixes, `kudac` `some(A.{...})` ASI & comment fmt parity | Shipped |
-| `v0.15.0+` | Remaining native pure-Kuda subcommands, cross-platform installers, and continued Stage-0 Go retirement | Planned |
+| `v0.15.0`–`v0.15.1` | Final Stage-0 Go baseline (archived at immutable tag `bootstrap-go-archive`) | Shipped (archived) |
+| `v0.16.0` | Zero-Go pure-Kuda self-hosted standalone compiler (`kudac/standalone/`), Stage-2 == Stage-3 fixed point, zero `.go`/Makefiles/`.sh` | Shipped |
+| `v0.17.0` | Post-`v0.16.0` frontier convergence (native `pprof`, `cell-run`, `libSystem` Darwin ABI, TLS client, imported-only `KD4202`, `PT_GNU_STACK`, soundness fixes) | In progress |
 | `v1.0.0` | Stability guarantee — **held** until external users, battle-tested production workloads, and explicit maintainer sign-off | Gated |
 
 ## `v0.5.0` — Shipped Foundation
@@ -81,9 +83,15 @@ High-level milestone plan from `v0.5.0` through `v0.14.0` toward `v1.0.0`. For t
 - Expanded pure-Kuda PTX generators (`scripts/ptx_*.kd`) for decode, prefill, batched KV rows, projection, and Q8 quantization, plus deterministic float remainders in `stdlib/sci.kd`.
 - Complete `README.md`, root governance docs, and `docs/*.md` accuracy sweep (`#158`).
 
-## `v0.14.0+` — Planned
+## `v0.16.0` — Shipped Zero-Go Self-Hosted Compiler
 
-- Continue retiring Stage-0 Go code as `kudac/` absorbs remaining subcommands and cross-platform installers.
+- Retired `*.go`, `go.mod`, `go.sum`, and Stage-0 release scripts from `main` (preserved at immutable tag `bootstrap-go-archive` / `v0.15.1`).
+- Shipped the standalone pure-Kuda native compiler (`kudac/standalone/`) targeting `linux/amd64`, `linux/arm64`, and `darwin/arm64` with cryptographic `stage2 == stage3` fixed-point reproducibility.
+- Automated builds, checks, packaging, and policy enforcement entirely in pure Kuda (`build.kd`, `scripts/*.kd`).
+
+## `v0.17.0` — In Progress
+
+- Native opt-in Go-style `pprof`, `cell-run` sandboxing, imported-only `KD4202` capability checks, default `ppoll` `net.read` wake-on-close fix, `libSystem` macOS ABI, pure-Kuda TLS client, and soundness hardening.
 
 ## `v1.0.0` — Held Stability Guarantee
 

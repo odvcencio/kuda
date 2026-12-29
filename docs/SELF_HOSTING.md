@@ -1,10 +1,22 @@
-# Self-Hosting & Cryptographic Fixed Point (`selfhost/`)
+# Self-Hosting & Cryptographic Fixed Point (`kudac/standalone/` & archived `selfhost/`)
 
-Kuda (`δ&`) ships a real, non-trivial **self-hosted Kuda compiler written in Kuda** (`selfhost/compiler.kd`: **`4,997` LOC**, `170,417 B`, `0` CST ERROR/MISSING nodes under `grammar/kuda.bin`) that compiles itself through **Stage 0 -> Stage 1 -> Stage 2 -> Stage 3** to a **bit-for-bit cryptographic fixed point** across both generated C23 source and static x86-64 ELF binaries.
+> **Active `v0.16.0+` self-hosting:** The repository is now 100% pure Kuda (zero `.go`, zero Makefiles, zero `.sh`). The active zero-Go self-hosted native compiler lives in [`kudac/standalone/`](../kudac/standalone/README.md) and bootstraps via `scripts/selfhost_native.kd` and `scripts/package_selfhost_native.kd` (also wrapped by `selfhost/run_bootstrap.kd`), verifying `sha256(stage2) == sha256(stage3) == sha256(stage4)`.
+>
+> Sections 1–4 below record the **historical** Stage-0 Go -> `selfhost/compiler.kd` C23 bootstrap preserved at immutable git tag `bootstrap-go-archive` (`v0.15.1`).
 
 ---
 
-## 1. Compiler Architecture (`selfhost/compiler.kd`)
+## 0. Current Zero-Go Standalone Bootstrap (`kudac/standalone/`)
+
+```sh
+KUDA_BIN=/abs/path/to/kuda kuda run selfhost/run_bootstrap.kd -- /tmp/kuda-pkg --both
+```
+
+`kudac/standalone/` compiles full Kuda packages directly to `linux/amd64`, `linux/arm64`, and `darwin/arm64` machine code without Go, C, an assembler, or a linker.
+
+---
+
+## 1. Historical Compiler Architecture (`selfhost/compiler.kd`)
 
 `compiler.kd` is a genuine Plan 9-style stdin/stdout filter (`read`/`write` externs, static `.bss` arenas, zero `malloc`) implementing the full four-phase pipeline over the self-hosting subset of Kuda (`pkg`, `const` with compile-time expression folding, physical unit literals `ns`/`us`/`ms`/`s`/`m`/`h`, `B`/`KB`/`MB`/`GB`/`KiB`/`MiB`/`GiB`, `$` money, `struct`, `@wire`, `enum`, `match`, `fn`, `uses`, `@requires(...)` runtime contract guards, `let`/`var`, `defer` LIFO unwinding, lexical `arena name(cap) { ... }` bump allocators, `if`/`else`, `while`/`for`, `return`, `break`/`continue`, arrays/slices/pointers, calls, structs/fields, arithmetic/bitwise/comparison/logical ops, string/char/int literals, `extern`, `println("{}")`, and `assert`):
 
@@ -39,7 +51,9 @@ Measured at the `4,214`-LOC milestone via `selfhost.RunBootstrap` / `kuda run se
 
 ---
 
-## 4. CLI & Go API
+## 4. Historical CLI & Go API (`bootstrap-go-archive`, `v0.15.1`)
+
+The commands below apply to the retired Stage-0 Go binary archived at tag `bootstrap-go-archive` (`v0.15.1`), not the `v0.16.0+` pure-Kuda CLI:
 
 ```sh
 # Run Stage 0 -> 1 -> 2 -> 3 cryptographic fixed-point verification + novel program + CST parity:
@@ -51,6 +65,6 @@ kuda bootstrap --skip-parser-parity
 kuda emit-c23-parser -o /tmp/kuda-c23parser
 ```
 
-In Go, `github.com/odvcencio/kuda/selfhost` exposes `DefaultCompilerSource() []byte` and `RunBootstrap(ctx, BootstrapOptions) (*BootstrapReport, error)`.
+In the archived Go module, `github.com/odvcencio/kuda/selfhost` exposed `DefaultCompilerSource() []byte` and `RunBootstrap(ctx, BootstrapOptions) (*BootstrapReport, error)`.
 
 See [`SPEC.md`](SPEC.md) and [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for the surrounding toolchain.
