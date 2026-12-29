@@ -1,0 +1,161 @@
+pkg main
+
+import (
+    std.uuid
+    std.fs as stdfs
+    std.http
+)
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func joinPath(mut dst: []mut u8, dir: str, suffix: str) -> str {
+    var n = appendBytes(dst, 0, dir.bytes())
+    n = appendBytes(dst, n, suffix.bytes())
+    return dst[0..n].as_str()
+}
+
+func testUuid() -> !void uses /rand:ro {
+    let a = uuid.V4()?
+    let b = uuid.V4()?
+    assert((a.bytes[6] & 0xf0) == 0x40)
+    assert((a.bytes[8] & 0xc0) == 0x80)
+    assert((b.bytes[6] & 0xf0) == 0x40)
+    assert((b.bytes[8] & 0xc0) == 0x80)
+    assert(uuid.Equal(a, a))
+    assert(!uuid.Equal(a, b))
+    var buf: [36]u8
+    let fmtLen = match uuid.Format(a, buf[..]) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+    assert(fmtLen == 36)
+    assert(buf[8] == 45u8 && buf[13] == 45u8 && buf[18] == 45u8 && buf[23] == 45u8)
+    assert(uuid.IsValid(buf[..]))
+    let parsedA = match uuid.Parse(buf[..]) {
+        Result.Ok(v) => v,
+        _ => uuid.Uuid.{  },
+    }
+    assert(uuid.Equal(a, parsedA))
+    let upper = b"550E8400-E29B-41D4-A716-446655440000"
+    assert(uuid.IsValid(upper))
+    let u = match uuid.Parse(upper) {
+        Result.Ok(v) => v,
+        _ => uuid.Uuid.{  },
+    }
+    let uLen = match uuid.Format(u, buf[..]) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+    assert(uLen == 36 && buf[0..36].as_str() == "550e8400-e29b-41d4-a716-446655440000")
+    var shortBuf: [35]u8
+    assert(match uuid.Format(u, shortBuf[..]) {
+        uuid.UuidErr.BufferTooSmall => true,
+        _ => false,
+    })
+    assert(match uuid.Parse(b"short") {
+        uuid.UuidErr.InvalidLength => true,
+        _ => false,
+    })
+    assert(match uuid.Parse(b"550e8400_e29b-41d4-a716-446655440000") {
+        uuid.UuidErr.InvalidDash => true,
+        _ => false,
+    })
+    assert(match uuid.Parse(b"550e840g-e29b-41d4-a716-446655440000") {
+        uuid.UuidErr.InvalidHex => true,
+        _ => false,
+    })
+    assert(!uuid.IsValid(b"550e840g-e29b-41d4-a716-446655440000"))
+}
+
+func testFsHelpers() -> !void uses /fs:rw, /rand:ro {
+    var dirBuf: [128]u8
+    let dir = stdfs.TempDir("kuda-uuid-fs-http-", dirBuf[..])?
+    defer {
+        let _rm = stdfs.RemoveAll(dir)
+    }
+    var fileBuf: [192]u8
+    var subBuf: [192]u8
+    var missBuf: [192]u8
+    let filePath = joinPath(fileBuf[..], dir, "/data.bin")
+    let subDir = joinPath(subBuf[..], dir, "/nested/sub")
+    let missing = joinPath(missBuf[..], dir, "/missing")
+    let _w = fs.write_file(filePath, b"hello world!")?
+    assert(stdfs.FileSize(filePath)? == 12u64)
+    assert(stdfs.FileSize(missing).err != 0)
+    // EnsureDir creates nested dirs, is idempotent on dirs, and fails EEXIST on a file.
+    stdfs.EnsureDir(subDir)?
+    assert(stdfs.IsDir(subDir))
+    stdfs.EnsureDir(subDir)?
+    let conflict = stdfs.EnsureDir(filePath)
+    assert(conflict.err == 17)
+    // RemoveIfExists removes existing files, ignores ENOENT, and propagates EISDIR.
+    stdfs.RemoveIfExists(filePath)?
+    assert(!fs.exists(filePath))
+    stdfs.RemoveIfExists(filePath)?
+    let dirErr = stdfs.RemoveIfExists(subDir)
+    assert(dirErr.err != 0)
+}
+
+func readAll(fd: i32, mut dst: []mut u8) -> !usize uses /net:rw {
+    var total: usize = 0
+    while total < dst.len {
+        let n = net.read_timeout(fd, dst[total..dst.len], 1000)?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    return total
+}
+
+func testHttpHelpers() -> !void uses /net:rw {
+    assert(http.StatusText(101).as_str() == "Switching Protocols")
+    assert(http.StatusText(200).as_str() == "OK")
+    assert(http.StatusText(201).as_str() == "Created")
+    assert(http.StatusText(204).as_str() == "No Content")
+    assert(http.StatusText(404).as_str() == "Not Found")
+    assert(http.StatusText(500).as_str() == "Internal Server Error")
+    assert(http.StatusText(999).as_str() == "Status")
+    let ln = http.Bind("127.0.0.1:0")?
+    defer ln.Close()
+    let port = ln.LocalPort()?
+    var addrBuf: [32]u8
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var rx: [256]u8
+    let client = net.dial(addr)?
+    defer net.close(client)
+    let srv = match ln.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(srv >= 0)
+    assert(http.WriteNoContent(srv))
+    net.close(srv)
+    let n = readAll(client, rx[..])?
+    assert(rx[0..n].as_str() == "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+func main() -> i32 uses /fs:rw, /rand:ro, /net:rw, /io/stdout:wo {
+    let u = testUuid()
+    if u.err != 0 {
+        println("uuid test err={}", u.err)
+        return u.err
+    }
+    let f = testFsHelpers()
+    if f.err != 0 {
+        println("fs test err={}", f.err)
+        return f.err
+    }
+    let h = testHttpHelpers()
+    if h.err != 0 {
+        println("http test err={}", h.err)
+        return h.err
+    }
+    println("OK: stdlib_uuid_fs_http passed")
+    return 0
+}

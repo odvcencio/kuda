@@ -3030,7 +3030,7 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Purpose | Modules |
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
-| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.wire`, `std.xml` |
+| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml` |
 | Files and archives | `std.flate`, `std.fs`, `std.path`, `std.tar` |
 | Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
@@ -3065,6 +3065,8 @@ To try them:
 
 **`std.hex`** encodes, decodes and validates hexadecimal text with no allocation. `EncodedLen(n)` returns `n * 2` and `DecodedLen(n)` returns `n / 2`. `Encode` writes lowercase digits, `EncodeUpper` writes uppercase digits, `Decode` accepts either case, and `IsValid` reports whether the slice has even length and contains only ASCII hex digits. The errors are `HexErr.OddLength`, `HexErr.InvalidByte` and `HexErr.BufferTooSmall`.
 
+**`std.uuid`** generates, formats, parses and validates RFC 4122 UUID v4 values with no allocation. `V4()` fills 16 bytes via `os.random` (needs `/rand:ro`) and sets the version 4 and variant 1 bits. `Format` writes 36 canonical lowercase bytes, `Parse` strictly parses 36-byte lower or upper hex UUID strings, `IsValid` checks canonical syntax, and `Equal` compares two values byte-for-byte. The errors are `UuidErr.InvalidLength`, `UuidErr.InvalidHex`, `UuidErr.InvalidDash` and `UuidErr.BufferTooSmall`.
+
 **`std.collections`** has maps, sets, vectors, rings, heaps and lists over memory that the caller provides. A key is an integer, a `str` or an enum with an `impl` of `collections.TableKey`. A struct cannot be a key, because the map compares keys with `==`. Another type stops the build at the first call of a map function:
 
 ```text
@@ -3096,6 +3098,9 @@ The comments at the top of `stdlib/flate.kd` and `stdlib/tar.kd` have the loops 
 | `DirStart`, `DirNext` | Go through the entries that `fs.list` returned, without `.` and `..` |
 | `CopyFile`, `CopyExecutable`, `CopyFilePreserveMode` | Copy one file. The second gives the copy mode 755; the third copies `fs.mode(src) & 0o7777` |
 | `IsDir`, `IsRegular`, `IsExecutable` | Check the file type and execute bits via `fs.mode`, returning `false` on error |
+| `FileSize(path)` | Opens `path` read-only and returns its byte size via `fs.fsize` |
+| `EnsureDir(path)` | Returns ok if `path` is already a directory, fails with `EEXIST` (17) if a non-directory exists at `path`, otherwise creates it with `fs.mkdir_all` |
+| `RemoveIfExists(path)` | Unlinks `path`, succeeding when `path` does not exist (`ENOENT`, 2) and propagating other errors |
 | `CopyTree` | Copies a folder of up to 16 levels and keeps symbolic links. It fails with `ENOSPC` if one folder has more than 16 KiB of entries |
 | `RemoveAll` | Deletes a folder and what is in it |
 | `Sha256File` | Digest of a file |
@@ -3115,7 +3120,9 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
 | `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
+| `StatusText(code)` | Returns the canonical HTTP/1.1 reason phrase for `code`, or `"Status"` if unknown |
 | `WriteJSON(fd, status, body)`, `WriteText(fd, status, body)` | Write HTTP/1.1 responses with `Content-Type`, `Content-Length`, and `Connection: close` |
+| `WriteNoContent(fd)` | Writes an `HTTP/1.1 204 No Content` response with `Content-Length: 0` and `Connection: close` |
 
 **`std.pqc`** has key exchange that is meant to resist quantum computers, and the hash functions that it needs:
 
