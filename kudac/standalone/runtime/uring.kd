@@ -16,8 +16,8 @@ const (
     End: u32 = 4096
     // Entries of one net.poll.
     Batch: usize = 256
-    // The ppoll table of one worker, in whole pages: one entry of the worker
-    // and Batch entries for each slot.
+    // The ppoll table of one worker, in whole pages: two entries of the worker
+    // (its ring and its bell) and Batch entries for each slot.
     TableBytes: usize = 8392704
     // Task switches between two visits to the kernel while tasks are ready.
     Round: usize = 64
@@ -26,6 +26,9 @@ const (
     Results: u32 = 8192
     // Buckets that count the operations in flight by descriptor.
     Buckets: usize = 1024
+    // Descriptors below this number have an era. The kernel gives out no
+    // higher number unless fs.nr_open is raised above its default.
+    Guarded: usize = 1048576
     // Lists of tasks that wait for channels, by the address of the channel.
     Lists: usize = 64
     // In cycles of the processor: 0.4 ms at 5 GHz, 2 ms at 1 GHz.
@@ -33,8 +36,14 @@ const (
     // The marks of entries that belong to no task.
     BellMark: u64 = 0x8000000000000000
     CancelMark: u64 = 0xc000000000000000
-    // The event POLLIN in an entry for ppoll.
+    // The event POLLIN in an entry for ppoll, and the answer POLLNVAL.
     Readable: u64 = 0x100000000
+    Invalid: u64 = 0x20000000000000
+    // The descriptor of a slot that waits in net.poll, which can have many.
+    Many: i32 = -1
+    // In closed: the task of another worker closes the descriptor in the low
+    // half, which a net.poll of this slot may have.
+    Gone: u64 = 0x8000000000000000
     // States of a slot. 0 is free.
     Ready: u8 = 1
     Joining: u8 = 2
@@ -149,12 +158,11 @@ struct Slot {
     // above zero also says that the task has called net.poll.
     offset: u32,
     length: u32,
-    // Active descriptor lease and close coordination (matching #269).
-    leaseFDPlus1: u32,
-    inSyscall: bool,
-    leaseClosed: bool,
-    leaseWaiting: bool,
-    closingFDPlus1: u32,
+    // The era of the descriptor when the call of the task began, and the
+    // bucket in which its plain calls count while leased is true. See fdTry.
+    era: i64,
+    bucket: u32,
+    leased: bool,
 }
 
 var slots: [4096]Slot
@@ -196,6 +204,15 @@ var closers: [64]u32
 
 // Operations in flight for each worker and bucket. Only that worker writes.
 var flights: [65536]u32
+
+// The era of each descriptor. Close adds one when it starts and one when the
+// kernel has closed the descriptor. So an odd number means that a task closes
+// the descriptor right now, and another number than before means that it is
+// not the same connection any more. The kernel gives the number to the next
+// open as soon as its close begins, so Close makes that call and the second
+// add under the lock: an odd era that a task reads under the lock belongs to
+// a descriptor that is still open.
+var eras: [1048576]i64
 
 struct RingPlace {
     fd: i64,
@@ -900,10 +917,17 @@ func dropClosed(w: usize) {
     closing[w] = false
     var closer = closers[w]
     closers[w] = End
+    var polled = false
     for i in 0..highest + 1 {
         let s = &mut slots[i]
         if s.closed != 0 && (s.owner as usize) == w {
-            if s.state == Moving && s.mark == s.closed {
+            if (s.closed & Gone) != 0 {
+                // The task waits, or its wait is over and it has not copied
+                // the answers yet: see answer.
+                if gone(i, (s.closed & 0xffffffff) as u32 as i32) && s.state == Polling {
+                    polled = true
+                }
+            } else if s.state == Moving && s.mark == s.closed {
                 cancel(i, EBADF)
             }
             s.closed = 0
@@ -911,7 +935,7 @@ func dropClosed(w: usize) {
     }
     release()
     endCanceled()
-    if mine.pollers != End {
+    if polled {
         endPolls()
     }
     acquire()
@@ -974,6 +998,41 @@ func expire(w: usize, now: u64) {
     }
 }
 
+// True if the net.poll of slot i has an entry for fd.
+func lists(i: usize, fd: i32) -> bool {
+    let from = i * Batch
+    for j in 0..slots[i].length as usize {
+        if (batches[from + j] & 0xffffffff) == (fd as u32 as u64) {
+            return true
+        }
+    }
+    return false
+}
+
+// Answer POLLNVAL in the net.poll of slot i, which belongs to this worker,
+// for fd and for each entry whose descriptor a task closes right now: more
+// than one task can close descriptors of one net.poll at the same time, and
+// closed holds only the last of them. The caller holds the lock, so an odd
+// era is exact. True if the poll has such an entry. The task copies the
+// answers when it goes on, and endPolls resumes it if it still waits.
+func gone(i: usize, fd: i32) -> bool {
+    let from = i * Batch
+    var found = false
+    for j in 0..slots[i].length as usize {
+        let entry = (batches[from + j] & 0xffffffff) as u32 as i32
+        if entry == fd || closingNow(eraOf(entry)) {
+            // Only this answer: the wait can be over with another one, and
+            // a task that saw that one would use the number after its close.
+            batches[from + j] = (batches[from + j] & 0xffffffffffff) | Invalid
+            found = true
+        }
+    }
+    if found {
+        slots[i].fired = true
+    }
+    return found
+}
+
 // Resume the tasks in the ppoll list that have a result or no time left.
 func endPolls() {
     var before = End
@@ -995,14 +1054,22 @@ func endPolls() {
     }
 }
 
-// Ask ppoll about the descriptors in the list. The ring is one more entry.
-// Without rings every wait of this worker is in the list.
+// Ask ppoll about the descriptors in the list. The ring is one more entry,
+// and so is the bell. Without rings every wait of this worker is in the list.
 func poll(w: usize, ns: i64) {
     let set = words(mine.table, TableBytes / 8)
     var n: usize = 0
+    var bell: usize = 0
     if mine.on {
         set[0] = (mine.fd as u64) | Readable
         n = 1
+        if mine.multi {
+            // The ring finishes its read of the bell only in enter, so its
+            // descriptor does not show that another worker rang.
+            set[1] = (bells[w] as u64) | Readable
+            bell = 1
+            n = 2
+        }
     } else if mine.multi {
         set[0] = (bells[w] as u64) | Readable
         n = 1
@@ -1023,7 +1090,7 @@ func poll(w: usize, ns: i64) {
         return
     }
     if mine.on {
-        mine.due = (set[0] >> 48) != 0
+        mine.due = (set[0] >> 48) != 0 || (bell != 0 && (set[bell] >> 48) != 0)
     } else if mine.multi && (set[0] >> 48) != 0 {
         let drained = drainFD(bells[w], &mut mine.bell, 8)
         assert(drained == 8 || drained == EINTR || drained == EAGAIN)
@@ -1129,8 +1196,8 @@ func Pick(sp: u64, limit: u64) -> u64 {
         if mine.head == End || mine.steps >= Round {
             mine.steps = 0
             serve(w)
-        }
-        if mine.head == End {
+            // Another worker can have asked for something during the visit.
+            // Answer before a task runs, because the task may compute for long.
             continue
         }
         let next = mine.head as usize
@@ -1151,6 +1218,89 @@ func nextMark() -> u64 {
     return (mine.serial << 16) | (current as u64)
 }
 
+// The era of fd, or -1 for a descriptor that has none.
+func eraOf(fd: i32) -> i64 {
+    if fd < 0 || (fd as usize) >= Guarded {
+        return -1
+    }
+    return atomic.load_i64(&eras[fd as usize])
+}
+
+// True if a task closes the descriptor of this era right now.
+func closingNow(era: i64) -> bool {
+    return era > 0 && (era & 1) != 0
+}
+
+// The era of fd for a call that begins. A call that begins while a task
+// closes fd fails with error 9, as in a build without the flag. An odd era
+// read without the lock can be out of date: the kernel may have given the
+// number to a new descriptor of this task already. Under the lock it is
+// exact, see eras.
+func entering(fd: i32) -> !i64 {
+    if fd < 0 {
+        fail 9
+    }
+    var era = eraOf(fd)
+    if closingNow(era) {
+        acquire()
+        era = eraOf(fd)
+        release()
+        if closingNow(era) {
+            pass()
+            fail 9
+        }
+    }
+    return era
+}
+
+// Let the worker visit its scheduler once. The task that closes a descriptor
+// can wait for this worker, and a caller that asks again at once after the
+// answer 9 or 32 would keep the worker from it for ever.
+func pass() {
+    ready(current)
+    mine.open = true
+    park()
+}
+
+// True if a task closes the descriptor fd right now. See entering.
+func closes(fd: i32) -> bool {
+    if !closingNow(eraOf(fd)) {
+        return false
+    }
+    acquire()
+    let era = eraOf(fd)
+    release()
+    return closingNow(era)
+}
+
+// True if Close has started for fd since era. The caller has counted its wait
+// in flights. Close changes the era before it reads flights, so one of the
+// two sees the other. The add is there for its barrier: without it the
+// processor could read the era before other threads see the count.
+func left(fd: i32, era: i64) -> bool {
+    if era < 0 {
+        return false
+    }
+    var gate: i64
+    atomic.add_i64(&mut gate, 0)
+    return atomic.load_i64(&eras[fd as usize]) != era
+}
+
+// The wait or the plain call of the current task is over, and its mark is
+// gone. A Close on another worker that found the mark parks until this worker
+// answers, and the task could go on without a wait. So the task lets the
+// worker answer here. Close sets closed and then reads the mark once more, and
+// the add is there for its barrier: one of the two sees the other.
+func answer() {
+    var gate: i64
+    atomic.add_i64(&mut gate, 0)
+    while slots[current].closed != 0 {
+        ready(current)
+        mine.open = true
+        park()
+    }
+}
+
 // Record that the current task waits for fd, and return the bucket in which
 // it counts.
 func begin(fd: i32, mark: u64) -> usize {
@@ -1167,14 +1317,25 @@ func begin(fd: i32, mark: u64) -> usize {
 
 // Do one operation in the ring and return its result, a number below zero
 // for an error. until is the end of the time limit, or span is its length
-// from now on. Zero in both sets no limit.
-func perform(op: u64, fd: i32, offset: u64, at: u64, tail: u64, until: u64, span: u64) -> i64 {
+// from now on. Zero in both sets no limit. era is the era of fd when the call
+// of the task began, or -1 for a file.
+func perform(op: u64, fd: i32, offset: u64, at: u64, tail: u64, until: u64, span: u64, era: i64) -> i64 {
     let s = &mut slots[current]
     var end = until
     while true {
         let mark = nextMark()
-        queue(op | ((fd as u32 as u64) << 32), offset, at, tail, mark)
         let bucket = begin(fd, mark)
+        if left(fd, era) {
+            // Close has started for fd since the call began, or the number
+            // belongs to another connection by now. The operation must not
+            // reach the kernel: a send that is in the queue runs at the next
+            // visit there, before a cancel can end it.
+            s.mark = 0
+            flights[bucket] -= 1
+            answer()
+            return EBADF
+        }
+        queue(op | ((fd as u32 as u64) << 32), offset, at, tail, mark)
         s.deadline = end
         if end != 0 {
             endsAt(end)
@@ -1185,6 +1346,7 @@ func perform(op: u64, fd: i32, offset: u64, at: u64, tail: u64, until: u64, span
         mine.open = true
         park()
         flights[bucket] -= 1
+        answer()
         if s.result != EINTR && s.result != ECANCELED {
             return s.result
         }
@@ -1213,142 +1375,49 @@ func listed(kind: u8, until: u64) {
     park()
 }
 
-func hasLeaseClosingLocked(key: u32) -> bool {
-    for i in 0..highest + 1 {
-        if slots[i].closingFDPlus1 == key {
-            return true
-        }
-    }
-    return false
-}
-
-func wakeLeaseClosersLocked(key: u32) {
-    for i in 0..highest + 1 {
-        if slots[i].state == Closing && slots[i].leaseWaiting && slots[i].closingFDPlus1 == key {
-            var busy = false
-            for j in 0..highest + 1 {
-                if j != i && slots[j].inSyscall && slots[j].leaseFDPlus1 == key {
-                    busy = true
-                    break
-                }
-            }
-            if !busy {
-                slots[i].leaseWaiting = false
-                runnable(i)
-            }
-        }
-    }
-}
-
-func clearLeaseLocked(key: u32) {
-    let s = &mut slots[current]
-    s.inSyscall = false
-    s.leaseFDPlus1 = 0
-    s.leaseClosed = false
-    s.expired = false
-    wakeLeaseClosersLocked(key)
-}
-
-func fdKey(fd: i32) -> u32 {
-    if fd < 0 || fd == 0x7fffffff {
-        return 0
-    }
-    return (fd as u32) + 1
-}
-
+// The loops of linux.kd make plain system calls between fdTry and fdDone.
+// Such a call belongs to the era of fd when it began. While leased is true it
+// counts as a wait, so a Close on another worker lets a plain call finish
+// before the number becomes free, and no later plain call reaches a
+// connection that got the number.
 func fdTry(fd: i32) -> !void {
-    let key = fdKey(fd)
-    guard key != 0 else {
-        fail 9
-    }
-    acquire()
-    if hasLeaseClosingLocked(key) {
-        release()
-        fail 9
-    }
+    slots[current].era = entering(fd)?
+    lease(fd)?
+}
+
+// Count the plain calls that follow. Fails with error 9 if Close has started
+// for fd since the call began.
+func lease(fd: i32) -> !void {
     let s = &mut slots[current]
-    s.leaseFDPlus1 = key
-    s.inSyscall = true
-    s.leaseClosed = false
-    s.reason = 0
-    release()
+    s.bucket = begin(fd, nextMark()) as u32
+    if left(fd, s.era) {
+        s.mark = 0
+        flights[s.bucket as usize] -= 1
+        answer()
+        fail 9
+    }
+    s.leased = true
+}
+
+// The plain calls are over for now.
+func unlease() {
+    let s = &mut slots[current]
+    if s.leased {
+        s.leased = false
+        s.mark = 0
+        flights[s.bucket as usize] -= 1
+        answer()
+    }
 }
 
 func fdDone(fd: i32) {
-    let key = fdKey(fd)
-    guard key != 0 else {
-        return
-    }
-    acquire()
-    let s = &mut slots[current]
-    if s.leaseFDPlus1 == key {
-        s.inSyscall = false
-        s.leaseFDPlus1 = 0
-        s.leaseClosed = false
-        wakeLeaseClosersLocked(key)
-    }
-    release()
+    unlease()
 }
 
-// Atomically release the in-flight syscall marker, enter Polling under the
-// scheduler lock so Close(fd) cannot recycle fd in the gap, and re-enter the
-// syscall lease on wakeup only if fd was not closed.
 func fdWait(fd: i32, events: u64, until: u64) -> !void {
-    let key = fdKey(fd)
-    guard key != 0 else {
-        fail 9
-    }
-    let start = current * Batch
-    acquire()
-    let s = &mut slots[current]
-    s.inSyscall = false
-    if s.leaseClosed || hasLeaseClosingLocked(key) {
-        clearLeaseLocked(key)
-        release()
-        fail 9
-    }
-    if until != 0 && ticks() >= until {
-        clearLeaseLocked(key)
-        release()
-        fail 110
-    }
-    wakeLeaseClosersLocked(key)
-    let savedLen = s.length
-    let savedEntry = batches[start]
-    batches[start] = (fd as u32 as u64) | (events << 32)
-    s.length = 1
-    s.reason = 0
-    s.expired = false
-    s.fired = false
-    s.deadline = until
-    if until != 0 {
-        endsAt(until)
-    }
-    s.link = mine.pollers
-    mine.pollers = current as u32
-    s.state = Polling
-    park()
-    acquire()
-    let wasFired = s.fired
-    let wasReason = s.reason
-    let wasClosed = s.leaseClosed || hasLeaseClosingLocked(key)
-    batches[start] = savedEntry
-    s.length = savedLen
-    s.reason = 0
-    s.expired = false
-    s.fired = false
-    if wasClosed || wasReason != 0 {
-        clearLeaseLocked(key)
-        release()
-        fail 9
-    }
-    if !wasFired {
-        clearLeaseLocked(key)
-        release()
-        fail 110
-    }
-    s.inSyscall = true
-    release()
+    unlease()
+    waitEra(fd, events, until, slots[current].era)?
+    lease(fd)?
 }
 
 func fdCooperate(fd: i32) -> !void {
@@ -1360,54 +1429,46 @@ func fdCooperate(fd: i32) -> !void {
         return
     }
     quantum = 0
-    let key = fdKey(fd)
-    guard key != 0 else {
-        fail 9
-    }
-    acquire()
-    let s = &mut slots[current]
-    s.inSyscall = false
-    if s.leaseClosed || hasLeaseClosingLocked(key) {
-        clearLeaseLocked(key)
-        release()
-        fail 9
-    }
-    wakeLeaseClosersLocked(key)
+    unlease()
     ready(current)
+    mine.open = true
     park()
-    acquire()
-    if slots[current].leaseClosed || hasLeaseClosingLocked(key) {
-        clearLeaseLocked(key)
-        release()
-        fail 9
-    }
-    slots[current].inSyscall = true
-    release()
+    lease(fd)?
 }
 
-func waitIO(fd: i32, events: u64, until: u64) -> !void {
+// Wait until fd is ready for events, for a call that began in era.
+func waitEra(fd: i32, events: u64, until: u64, era: i64) -> !void {
     if until != 0 && ticks() >= until {
         fail 110
     }
     let op = opPoll()
     if mine.on && op != 0 {
-        // Any other result means that the next call on fd will not wait.
-        let rc = perform(op, fd, 0, 0, events << 32, until, 0)
-        if rc == ETIMEDOUT {
+        let result = perform(op, fd, 0, 0, events << 32, until, 0, era)
+        if result == ETIMEDOUT {
             fail 110
         }
-        if rc == EBADF {
+        // Another task closed fd, or it was not open. A caller that tried
+        // again could start a wait that nothing ends.
+        if result == EBADF {
             fail 9
         }
+        // Any other result means that the next call on fd will not wait.
         return
     }
     batches[current * Batch] = (fd as u32 as u64) | (events << 32)
     let s = &mut slots[current]
     s.length = 1
     let bucket = begin(fd, nextMark())
+    if left(fd, era) {
+        s.mark = 0
+        flights[bucket] -= 1
+        answer()
+        fail 9
+    }
     listed(Moving, until)
     s.mark = 0
     flights[bucket] -= 1
+    answer()
     if s.reason != 0 {
         fail 9
     }
@@ -1467,9 +1528,10 @@ func receive(fd: i32, mut data: []mut u8, span: u64) -> !usize {
     if direct(op) {
         return readUntil(fd, data, endOf(span))?
     }
+    let era = entering(fd)?
     var end: u64 = 0
     while true {
-        let n = perform(op, fd, 0, (&data[0]) as u64, portion(data.len), end, span)
+        let n = perform(op, fd, 0, (&data[0]) as u64, portion(data.len), end, span, era)
         if n >= 0 {
             return n as usize
         }
@@ -1478,7 +1540,7 @@ func receive(fd: i32, mut data: []mut u8, span: u64) -> !usize {
         }
         // The ring does not wait on this socket itself.
         end = slots[current].deadline
-        waitIO(fd, 1, end)?
+        waitEra(fd, 1, end, era)?
     }
     fail 5
 }
@@ -1496,16 +1558,23 @@ func transmit(fd: i32, data: []u8, span: u64) -> !usize {
     if direct(op) {
         return writeUntil(fd, data, endOf(span))?
     }
+    let era = entering(fd)?
     var end: u64 = 0
     var pos: usize = 0
     while pos < data.len {
         // MSG_NOSIGNAL. The ring waits for room in the send buffer.
-        let n = perform(op, fd, 0, (&data[pos]) as u64, portion(data.len - pos) | 0x400000000000, end, span)
+        let n = perform(op, fd, 0, (&data[pos]) as u64, portion(data.len - pos) | 0x400000000000, end, span, era)
         end = slots[current].deadline
         if n > 0 {
             pos += (n as usize)
+            // A task closed fd during this part. The rest must not go to the
+            // next connection that gets the number. A write that is complete
+            // reports its bytes: the peer has them.
+            if slots[current].reason == EBADF && pos < data.len {
+                fail 9
+            }
         } else if n == EAGAIN {
-            waitIO(fd, 4, end)?
+            waitEra(fd, 4, end, era)?
         } else {
             if n == 0 {
                 fail 32
@@ -1529,16 +1598,17 @@ func admit(fd: i32, span: u64) -> !i32 {
     if direct(op) {
         return acceptUntil(fd, endOf(span))?
     }
+    let era = entering(fd)?
     var end: u64 = 0
     while true {
-        let n = perform(op, fd, 0, 0, (FLAGS as u64) << 32, end, span)
+        let n = perform(op, fd, 0, 0, (FLAGS as u64) << 32, end, span, era)
         if n >= 0 {
             noDelay(n as i32)
             return n as i32
         }
         end = slots[current].deadline
         if n == EAGAIN {
-            waitIO(fd, 1, end)?
+            waitEra(fd, 1, end, era)?
         } else if n != -103 {
             fail(0 - n) as i32
         }
@@ -1585,39 +1655,45 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
         fail 22
     }
     let start = current * Batch
-    var immediate: usize = 0
-    acquire()
-    for i in 0..fds.len {
-        let fd = fds[i]
-        let key = fdKey(fd)
-        if fd >= 0 && key != 0 && hasLeaseClosingLocked(key) {
-            out[i] = 32
-            batches[start + i] = (fd as u32 as u64) | (32u64 << 48)
-            immediate += 1
-        } else {
-            out[i] = 0
-            batches[start + i] = (fd as u32 as u64) | ((events[i] as u64) << 32)
+    let count = fds.len
+    for i in 0..count {
+        batches[start + i] = (fds[i] as u32 as u64) | ((events[i] as u64) << 32)
+    }
+    let s = &mut slots[current]
+    s.length = count as u32
+    // In this order, as in begin, because endWaits reads without a lock. A
+    // task that closes one of the descriptors ends this wait. From here on
+    // the descriptors come from batches: the list of the caller can change
+    // during the wait, and the counts must go down where they went up.
+    s.descriptor = Many
+    s.mark = nextMark()
+    let base = workerIndex() * Buckets
+    for i in 0..count {
+        flights[base + ((batches[start + i] as usize) & (Buckets - 1))] += 1
+    }
+    // As in left: after this, Close sees the counts or this task sees the era.
+    var gate: i64
+    atomic.add_i64(&mut gate, 0)
+    var early = false
+    for i in 0..count {
+        if closes((batches[start + i] & 0xffffffff) as u32 as i32) {
+            batches[start + i] |= Invalid
+            early = true
         }
     }
-    if immediate != 0 {
-        release()
-        return immediate
+    if !early {
+        listed(Polling, ticks() + (ms as u64) * 1000000)
     }
-    let until = ticks() + (ms as u64) * 1000000
-    let s = &mut slots[current]
-    s.length = fds.len as u32
-    s.expired = false
-    s.fired = false
-    s.deadline = until
-    if until != 0 {
-        endsAt(until)
+    s.mark = 0
+    for i in 0..count {
+        flights[base + ((batches[start + i] as usize) & (Buckets - 1))] -= 1
     }
-    s.link = mine.pollers
-    mine.pollers = current as u32
-    s.state = Polling
-    park()
+    answer()
+    if early {
+        pass()
+    }
     var found: usize = 0
-    for i in 0..fds.len {
+    for i in 0..count {
         out[i] = (batches[start + i] >> 48) as u16
         if out[i] != 0 {
             found += 1
@@ -1627,90 +1703,99 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
 }
 
 // An operation in flight keeps its file open, and its task would wait for
-// ever. So end the operations on fd first. Their tasks get error 9. The
-// number of the descriptor becomes free only when no worker has an entry or
-// active fd lease with it, so an old entry never reaches a new connection.
-// Callers must close each descriptor once (single-owner close contract).
+// ever. So end the operations on fd first. Their tasks get error 9, and a
+// net.poll answers 32 for fd. The number of the descriptor becomes free only
+// when no worker has an entry with it, so an old entry never reaches a new
+// connection. A call that begins while this runs sees the odd era and fails
+// with error 9. One that began in an earlier era does not go on with the
+// number.
 func Close(fd: i32) {
-    let key = fdKey(fd)
-    if key == 0 {
+    if fd < 0 {
+        let _refused = closeFD(fd)
+        return
+    }
+    let guarded = (fd as usize) < Guarded
+    if guarded {
+        // A second Close of the number during the first returns: the first
+        // one closes the descriptor.
+        acquire()
+        if closingNow(eras[fd as usize]) {
+            release()
+            return
+        }
+        atomic.add_i64(&mut eras[fd as usize], 1)
+        release()
+    }
+    endWaits(fd)
+    if !guarded {
         let _ignored = closeFD(fd)
         return
     }
+    // See eras: no task may take the odd era of this descriptor for the era
+    // of the next one that gets the number.
     acquire()
-    if hasLeaseClosingLocked(key) {
-        release()
-        return
-    }
-    slots[current].closingFDPlus1 = key
-    for i in 0..highest + 1 {
-        if slots[i].leaseFDPlus1 == key {
-            slots[i].leaseClosed = true
-        }
-    }
-    release()
-    endWaits(fd)
-    acquire()
-    while true {
-        var busy = false
-        for i in 0..highest + 1 {
-            if i != current && slots[i].inSyscall && slots[i].leaseFDPlus1 == key {
-                busy = true
-                break
-            }
-        }
-        if !busy {
-            break
-        }
-        slots[current].leaseWaiting = true
-        slots[current].state = Closing
-        park()
-        acquire()
-        slots[current].leaseWaiting = false
-    }
     let _ignored = closeFD(fd)
-    slots[current].closingFDPlus1 = 0
+    atomic.add_i64(&mut eras[fd as usize], 1)
     release()
+}
+
+// Close has set closed in slot i of another worker. True if the wait with
+// this mark is still there: then its task sees closed when the wait is over,
+// and lets its worker answer. See answer. If the wait is over, closed gets
+// the value from before again: that can be the request of another task that
+// closes a descriptor of the same net.poll, and that task waits for it.
+func still(i: usize, mark: u64, before: u64) -> bool {
+    var gate: i64
+    atomic.add_i64(&mut gate, 0)
+    if slots[i].mark == mark {
+        return true
+    }
+    slots[i].closed = before
+    return false
 }
 
 func endWaits(fd: i32) {
     let w = workerIndex()
     let bucket = (fd as usize) & (Buckets - 1)
     for v in 0..workerCount() {
-        var found = false
-        acquire()
-        if flights[v * Buckets + bucket] != 0 {
-            for i in 0..highest + 1 {
-                let s = &mut slots[i]
-                let mark = s.mark
-                if mark == 0 || s.descriptor != fd || s.mark != mark || (s.owner as usize) != v {
-                    continue
-                }
-                found = true
-                if v == w {
-                    cancel(i, EBADF)
-                } else {
-                    s.closed = mark
-                }
-            }
+        if flights[v * Buckets + bucket] == 0 {
+            continue
         }
-        // Mark matching Polling entries (both net.poll and fdWait) with
-        // POLLNVAL and wake worker v so fd is not recycled while still polled.
+        var found = false
+        var polled = false
+        acquire()
         for i in 0..highest + 1 {
             let s = &mut slots[i]
-            if s.state == Polling && s.length != 0 && (s.owner as usize) == v {
-                let from = i * Batch
-                var hit = false
-                for j in 0..s.length as usize {
-                    let entry = batches[from + j]
-                    if (entry as u32 as i32) == fd {
-                        batches[from + j] = (fd as u32 as u64) | (32u64 << 48)
-                        hit = true
-                    }
+            let mark = s.mark
+            if mark == 0 || s.mark != mark || (s.owner as usize) != v {
+                continue
+            }
+            if s.descriptor == Many {
+                // A net.poll. Only its own worker may change its entries.
+                if !lists(i, fd) {
+                    continue
                 }
-                if hit {
-                    s.fired = true
-                    s.reason = EBADF
+                if v != w {
+                    let before = s.closed
+                    s.closed = Gone | (fd as u32 as u64)
+                    if still(i, mark, before) {
+                        found = true
+                    }
+                } else if gone(i, fd) && s.state == Polling {
+                    polled = true
+                }
+                continue
+            }
+            if s.descriptor != fd {
+                continue
+            }
+            if v == w {
+                found = true
+                cancel(i, EBADF)
+            } else {
+                let before = s.closed
+                s.closed = mark
+                if still(i, mark, before) {
                     found = true
                 }
             }
@@ -1728,9 +1813,9 @@ func endWaits(fd: i32) {
         release()
         if found {
             endCanceled()
-            if mine.pollers != End {
-                endPolls()
-            }
+        }
+        if polled {
+            endPolls()
         }
     }
 }
@@ -1751,7 +1836,7 @@ func FileRead(fd: i32, at: usize, size: usize, offset: usize) -> i64 {
     if op == 0 {
         return ENOSYS
     }
-    return perform(op, fd, offset as u64, at as u64, portion(size), 0, 0)
+    return perform(op, fd, offset as u64, at as u64, portion(size), 0, 0, -1)
 }
 
 func FileSync(fd: i32) -> i64 {
@@ -1759,5 +1844,5 @@ func FileSync(fd: i32) -> i64 {
     if op == 0 {
         return ENOSYS
     }
-    return perform(op, fd, 0, 0, 0, 0, 0)
+    return perform(op, fd, 0, 0, 0, 0, 0, -1)
 }

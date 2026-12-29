@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.
+  - A UDP receive of a task on another thread ends with error 9. It used to run to its time limit.
+  - A call that begins while another task closes the descriptor fails with error 9, as in a build without the flag. With rings it could start an operation on the number after the close. A call on the next descriptor that gets the number is not affected.
+  - An item sent on a channel reaches a task whose thread sleeps in `net.poll` at once. It used to arrive when the `net.poll` returned.
+  - A program no longer stops when a task whose call a close ended computes without another wait while the closing task waits for it.
+  - A task that asks `net.poll` again and again about a descriptor that another thread closes no longer keeps that close from its end.
+
 ## [0.18.0] - 2026-12-29
 
 ### Added
