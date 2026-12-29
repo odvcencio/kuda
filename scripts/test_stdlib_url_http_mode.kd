@@ -1,0 +1,474 @@
+#!/usr/bin/env -S kuda run
+
+// Verification suite for std.url, std.http.ReceiveLimit, and fs.mode.
+import (
+    std.http
+    std.url
+)
+
+const (
+    ASCII_ZERO: u8 = 48
+    ASCII_LOWER_A: u8 = 97
+    LARGE_BODY_LEN: usize = 70000
+    MODE_TYPE_MASK: usize = 61440 // 0o170000
+    MODE_PERM_MASK: usize = 511 // 0o777
+    MODE_REG: usize = 32768 // 0o100000
+    MODE_DIR: usize = 16384 // 0o040000
+    MODE_644: usize = 420 // 0o644
+    MODE_755: usize = 493 // 0o755
+)
+
+var reqBuf: [131072]u8
+
+var sendBuf: [131072]u8
+
+var tinyBuf: [2048]u8
+
+func failMsg(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("FAIL: {}", msg)
+    return 1
+}
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func appendUsize(mut dst: []mut u8, pos: usize, n: usize) -> usize {
+    var digits: [24]u8
+    var k = digits.len
+    var v = n
+    while true {
+        k -= 1
+        digits[k] = ASCII_ZERO + ((v % 10) as u8)
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    var idx = pos
+    for i in k..digits.len {
+        dst[idx] = digits[i]
+        idx += 1
+    }
+    return idx
+}
+
+func writeAll(fd: i32, data: []u8) -> !void uses /net:rw {
+    var off: usize = 0
+    while off < data.len {
+        let n = net.write_timeout(fd, data[off..data.len], 2000)?
+        guard n > 0 else {
+            fail 5
+        }
+        off += n
+    }
+}
+
+func testUrl() -> !void {
+    match url.Parse("http://example.com") {
+        Result.Ok(u1) => {
+            guard u1.scheme == "http" && u1.host == "example.com" && u1.port == 80 && !u1.has_port && u1.path == "" && u1.query == "" && u1.fragment == "" && u1.raw == "http://example.com" else {
+                fail 2
+            }
+        },
+        _ => {
+            fail 1
+        },
+    }
+    match url.Parse("https://api.example.com:8443/v1/items?a=1&b=two#sec") {
+        Result.Ok(u2) => {
+            guard u2.scheme == "https" && u2.host == "api.example.com" && u2.port == 8443 && u2.has_port && u2.path == "/v1/items" && u2.query == "a=1&b=two" && u2.fragment == "sec" else {
+                fail 4
+            }
+        },
+        _ => {
+            fail 3
+        },
+    }
+    match url.Parse("http://[::1]:8080/health?ok=1") {
+        Result.Ok(u3) => {
+            guard u3.scheme == "http" && u3.host == "::1" && u3.port == 8080 && u3.has_port && u3.path == "/health" && u3.query == "ok=1" else {
+                fail 6
+            }
+        },
+        _ => {
+            fail 5
+        },
+    }
+    match url.Parse("https://[::1]/") {
+        Result.Ok(u4) => {
+            guard u4.scheme == "https" && u4.host == "::1" && u4.port == 443 && !u4.has_port && u4.path == "/" else {
+                fail 8
+            }
+        },
+        _ => {
+            fail 7
+        },
+    }
+    match url.Parse("unix:///var/run/kuda.sock?mode=ro#frag") {
+        Result.Ok(u5) => {
+            guard u5.scheme == "unix" && u5.host == "" && u5.port == 0 && !u5.has_port && u5.path == "/var/run/kuda.sock" && u5.query == "mode=ro" && u5.fragment == "frag" else {
+                fail 10
+            }
+        },
+        _ => {
+            fail 9
+        },
+    }
+    match url.Parse("") {
+        url.UrlErr.Empty => {},
+        _ => {
+            fail 11
+        },
+    }
+    match url.Parse("ftp://example.com/") {
+        url.UrlErr.InvalidScheme => {},
+        _ => {
+            fail 12
+        },
+    }
+    match url.Parse("ht tp://example.com/") {
+        url.UrlErr.InvalidScheme => {},
+        _ => {
+            fail 13
+        },
+    }
+    match url.Parse("http:///missing-host") {
+        url.UrlErr.InvalidHost => {},
+        _ => {
+            fail 14
+        },
+    }
+    match url.Parse("http://bad host/") {
+        url.UrlErr.InvalidHost => {},
+        _ => {
+            fail 15
+        },
+    }
+    match url.Parse("http://[::1/bad") {
+        url.UrlErr.InvalidHost => {},
+        _ => {
+            fail 16
+        },
+    }
+    match url.Parse("http://example.com:0/") {
+        url.UrlErr.InvalidPort => {},
+        _ => {
+            fail 17
+        },
+    }
+    match url.Parse("http://example.com:65536/") {
+        url.UrlErr.InvalidPort => {},
+        _ => {
+            fail 18
+        },
+    }
+    match url.Parse("http://example.com:xyz/") {
+        url.UrlErr.InvalidPort => {},
+        _ => {
+            fail 19
+        },
+    }
+    match url.Parse("http://example.com:/") {
+        url.UrlErr.InvalidPort => {},
+        _ => {
+            fail 20
+        },
+    }
+    guard (url.QueryParam("a=1&b=2&a=3", "a") ?? "") == "1" else {
+        fail 21
+    }
+    guard (url.QueryParam("a=1&empty=&flag&b=2", "b") ?? "") == "2" else {
+        fail 22
+    }
+    guard url.QueryParam("a=1&empty=&flag", "empty").is_some() && (url.QueryParam("a=1&empty=&flag", "empty") ?? "x") == "" else {
+        fail 23
+    }
+    guard url.QueryParam("a=1&empty=&flag", "flag").is_some() && (url.QueryParam("a=1&empty=&flag", "flag") ?? "x") == "" else {
+        fail 24
+    }
+    guard url.QueryParam("a=1&b=2", "missing").is_none() else {
+        fail 25
+    }
+    var enc: [128]u8
+    var dec: [128]u8
+    let sample = b"AZaz09-._~ hello/world?a=1&b=2%"
+    var en: usize = 0
+    match url.PercentEncode(sample, enc[..]) {
+        Result.Ok(n) => {
+            en = n
+        },
+        _ => {
+            fail 26
+        },
+    }
+    guard enc[0..en].as_str() == "AZaz09-._~%20hello%2Fworld%3Fa%3D1%26b%3D2%25" else {
+        fail 27
+    }
+    var dn: usize = 0
+    match url.PercentDecode(enc[0..en], dec[..]) {
+        Result.Ok(n) => {
+            dn = n
+        },
+        _ => {
+            fail 28
+        },
+    }
+    guard dec[0..dn] == sample else {
+        fail 29
+    }
+    var ln: usize = 0
+    match url.PercentDecode(b"%2f%3a", dec[..]) {
+        Result.Ok(n) => {
+            ln = n
+        },
+        _ => {
+            fail 30
+        },
+    }
+    guard dn > 0 && ln == 2 && dec[0] == 47 && dec[1] == 58 else {
+        fail 31
+    }
+    match url.PercentDecode(b"abc%2", dec[..]) {
+        url.UrlErr.InvalidEscape => {},
+        _ => {
+            fail 32
+        },
+    }
+    match url.PercentDecode(b"%ZZ", dec[..]) {
+        url.UrlErr.InvalidEscape => {},
+        _ => {
+            fail 33
+        },
+    }
+    var small: [2]u8
+    match url.PercentEncode(b" ", small[..]) {
+        url.UrlErr.BufferTooSmall => {},
+        _ => {
+            fail 34
+        },
+    }
+    match url.PercentDecode(b"abc", small[..]) {
+        url.UrlErr.BufferTooSmall => {},
+        _ => {
+            fail 35
+        },
+    }
+}
+
+func testHttpReceiveLimit() -> !void uses /net:rw {
+    let listener = http.Bind("127.0.0.1:0")?
+    defer listener.Close()
+    let port = listener.LocalPort()?
+    var addrBuf: [32]u8
+    var an = appendBytes(addrBuf[..], 0, b"127.0.0.1:")
+    an = appendUsize(addrBuf[..], an, port as usize)
+    let addr = addrBuf[0..an].as_str()
+    // 1. Large POST body (> 64 KiB) succeeds with ReceiveLimit.
+    var pos = appendBytes(sendBuf[..], 0, b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ")
+    pos = appendUsize(sendBuf[..], pos, LARGE_BODY_LEN)
+    pos = appendBytes(sendBuf[..], pos, b"\r\n\r\n")
+    let bodyStart = pos
+    for i in 0..LARGE_BODY_LEN {
+        sendBuf[pos + i] = ASCII_LOWER_A + ((i % 26) as u8)
+    }
+    pos += LARGE_BODY_LEN
+    let c1 = net.dial(addr)?
+    let s1 = match listener.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    guard s1 >= 0 else {
+        net.close(c1)
+        fail 40
+    }
+    writeAll(c1, sendBuf[0..pos])?
+    net.close(c1)
+    let ok = match http.ReceiveLimit(s1, reqBuf[..], 2000, sendBuf.len) {
+        Result.Ok(r) => r.Is(.Post, b"/upload") && r.body.len == LARGE_BODY_LEN && r.body[0] == sendBuf[bodyStart] && r.body[LARGE_BODY_LEN - 1] == sendBuf[pos - 1],
+        _ => false,
+    }
+    net.close(s1)
+    guard ok else {
+        fail 41
+    }
+    // 2. Same large body fails with ReceiveErr.TooLarge when maxBytes is smaller than total.
+    let c2 = net.dial(addr)?
+    let s2 = match listener.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    guard s2 >= 0 else {
+        net.close(c2)
+        fail 42
+    }
+    writeAll(c2, sendBuf[0..pos])?
+    net.close(c2)
+    let capped = match http.ReceiveLimit(s2, reqBuf[..], 2000, 32768) {
+        http.ReceiveErr.TooLarge => true,
+        _ => false,
+    }
+    net.close(s2)
+    guard capped else {
+        fail 43
+    }
+    // 3. Same large body fails with ReceiveErr.TooLarge when buf.len < maxBytes.
+    let c3 = net.dial(addr)?
+    let s3 = match listener.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    guard s3 >= 0 else {
+        net.close(c3)
+        fail 44
+    }
+    writeAll(c3, sendBuf[0..pos])?
+    net.close(c3)
+    let bufCapped = match http.ReceiveLimit(s3, tinyBuf[..], 2000, 131072) {
+        http.ReceiveErr.TooLarge => true,
+        _ => false,
+    }
+    net.close(s3)
+    guard bufCapped else {
+        fail 45
+    }
+    // 4. Existing Receive still enforces 16 KiB limit on the > 64 KiB body.
+    let c5 = net.dial(addr)?
+    let s5 = match listener.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    guard s5 >= 0 else {
+        net.close(c5)
+        fail 48
+    }
+    writeAll(c5, sendBuf[0..pos])?
+    net.close(c5)
+    let compatTooLarge = match http.Receive(s5, reqBuf[..], 2000) {
+        http.ReceiveErr.TooLarge => true,
+        _ => false,
+    }
+    net.close(s5)
+    guard compatTooLarge else {
+        fail 49
+    }
+    // 5. Oversized headers (> MAX_REQ_BYTES = 16384) are still rejected.
+    var hpos = appendBytes(sendBuf[..], 0, b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: ")
+    for i in 0..17000 {
+        sendBuf[hpos + i] = ASCII_LOWER_A
+    }
+    hpos += 17000
+    hpos = appendBytes(sendBuf[..], hpos, b"\r\n\r\n")
+    let c4 = net.dial(addr)?
+    let s4 = match listener.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    guard s4 >= 0 else {
+        net.close(c4)
+        fail 46
+    }
+    writeAll(c4, sendBuf[0..hpos])?
+    net.close(c4)
+    let hdrTooLarge = match http.ReceiveLimit(s4, reqBuf[..], 2000, 131072) {
+        http.ReceiveErr.TooLarge => true,
+        _ => false,
+    }
+    net.close(s4)
+    guard hdrTooLarge else {
+        fail 47
+    }
+    // A chunk larger than the header window still fits when the complete
+    // encoded request, including the final chunk, meets the exact limit.
+    var n = appendBytes(sendBuf[..], 0, b"POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let begin = n
+    n = appendBytes(sendBuf[..], n, b"4001\r\n")
+    for i in 0..16385 {
+        sendBuf[n + i] = ASCII_LOWER_A
+    }
+    n = appendBytes(sendBuf[..], n + 16385, b"\r\n0\r\n\r\n")
+    for delta in 0..2 {
+        let client = net.dial(addr)?
+        let server = match listener.AcceptClient(1000) {
+            Result.Ok(fd) => fd,
+            _ => -1,
+        }
+        guard server >= 0 else {
+            net.close(client)
+            fail 50
+        }
+        writeAll(client, sendBuf[..n])?
+        net.close(client)
+        let fits = match http.ReceiveLimit(server, reqBuf[..], 2000, n - delta) {
+            Result.Ok(req) => delta == 0 && req.chunked && req.body == sendBuf[begin..n],
+            http.ReceiveErr.TooLarge => delta == 1,
+            _ => false,
+        }
+        net.close(server)
+        guard fits else {
+            fail 51
+        }
+    }
+}
+
+func testFsMode() -> !void uses /fs:rw {
+    var dirBuf: [128]u8
+    var dn = appendBytes(dirBuf[..], 0, b"/tmp/kuda-fs-mode-test-")
+    dn = appendUsize(dirBuf[..], dn, os.pid())
+    let dir = dirBuf[0..dn].as_str()
+    var fileBuf: [160]u8
+    var fnLen = appendBytes(fileBuf[..], 0, str.as_bytes(dir))
+    fnLen = appendBytes(fileBuf[..], fnLen, b"/sample.txt")
+    let file = fileBuf[0..fnLen].as_str()
+    var missBuf: [160]u8
+    var mn = appendBytes(missBuf[..], 0, str.as_bytes(dir))
+    mn = appendBytes(missBuf[..], mn, b"/missing")
+    let miss = missBuf[0..mn].as_str()
+    let _r0 = fs.unlink_checked(file)
+    let _r1 = fs.rmdir(dir)
+    fs.mkdir_all(dir)?
+    defer fs.rmdir(dir)
+    let _w = fs.write_file(file, b"mode-check")?
+    defer fs.unlink_checked(file)
+    fs.chmod(file, MODE_644)?
+    let m1 = fs.mode(file)?
+    guard (m1 & MODE_TYPE_MASK) == MODE_REG && (m1 & MODE_PERM_MASK) == MODE_644 else {
+        fail 60
+    }
+    fs.chmod(file, MODE_755)?
+    let m2 = fs.mode(file)?
+    guard (m2 & MODE_TYPE_MASK) == MODE_REG && (m2 & MODE_PERM_MASK) == MODE_755 else {
+        fail 61
+    }
+    let md = fs.mode(dir)?
+    guard (md & MODE_TYPE_MASK) == MODE_DIR else {
+        fail 62
+    }
+    let bad = fs.mode(miss)
+    guard bad.err != 0 else {
+        fail 63
+    }
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    let u = testUrl()
+    if u.err != 0 {
+        eprintln("url err={}", u.err)
+        return failMsg("std.url check failed")
+    }
+    let h = testHttpReceiveLimit()
+    if h.err != 0 {
+        eprintln("http err={}", h.err)
+        return failMsg("std.http.ReceiveLimit check failed")
+    }
+    let m = testFsMode()
+    if m.err != 0 {
+        eprintln("fs.mode err={}", m.err)
+        return failMsg("fs.mode check failed")
+    }
+    println("OK: stdlib_url_http_mode passed")
+    return 0
+}

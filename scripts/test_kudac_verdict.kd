@@ -1612,6 +1612,13 @@ func protocolCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let ok = "if !allowed(n) { fail 2 }\npersist(n)?; shown = n"
     let good = cat(head, cat(ok, tail))
     flowCase("guarded durable publish", good, rules, 0, "\"checks\":1")
+    let ordered = "check main.work\n0 call.main.persist(n) 1\n1 call.main.persist(n+1) 2\n2 return 0\n"
+    let pair = cat(head, cat("persist(n)?; persist(n+1)?", tail))
+    flowCase("two arguments in order", pair, ordered, 0, "\"checks\":1")
+    flowCase("two arguments reversed", cat(head, cat("persist(n+1)?; persist(n)?", tail)), ordered, 1, "forbidden transition")
+    flowCase("unlisted argument before the pair", cat(head, cat("persist(n+2)?; persist(n)?; persist(n+1)?", tail)), ordered, 1, "argument mismatch")
+    flowCase("no plain call fallback", pair, cat(ordered, "0 call.main.persist 0\n"), 1, "mixed plain")
+    flowCase("global args still apply", pair, cat(ordered, "args main.persist n\n"), 1, "argument mismatch")
     let values = "check main.work\n0 let.saved=n 1\n1 set.shown=saved 2\n2 return 0\n"
     flowCase("publish the bound value", cat(head, cat("let saved = n; shown = saved", tail)), values, 0, "\"checks\":1")
     flowCase("wrong publication", cat(head, cat("let saved = n; shown = n; shown = saved", tail)), values, 1, "assignment mismatch")
@@ -1636,6 +1643,8 @@ func protocolCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let nested = cat(helpers, lockTail)
     let selected = "check main.serve\n0 return 0\ncheck main.mid\n0 return 0\ncheck main.low\n0 return 0\n"
     flowCase("nested inversion", nested, cat("locks gate db\n", selected), 1, "nested lock order")
+    let precise = "locks gate db\ncheck main.serve\n0 call.main.mid(gate) 1\n1 return 0\ncheck main.mid\n0 return 0\ncheck main.low\n0 return 0\n"
+    flowCase("argument-specific calls preserve lock order", nested, precise, 1, "nested lock order")
     flowCase("nested ascending", nested, cat("locks db gate\n", selected), 0, "\"checks\":3")
     flowCase("blocked schedule", cat(lockHead, cat("let x = <-gate; while true {}", lockTail)), "locks gate db\nschedule main.serve main.serve\ncheck main.serve\nforever\n0 take.gate 1\n", 1, "cannot drain")
     // Regression tests for #1620 findings:
@@ -1668,8 +1677,28 @@ func protocolCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     flowCase("idle release must be reachable", loop, cat(service, "idle 2 give.gate\n"), 1, "unreachable idle")
     flowCase("idle cannot name an acquisition", loop, cat(service, "idle 1 take.gate\n"), 1, "idle needs a release")
     flowCase("idle cannot retain a permit", cat(lockHead, cat("let x = <-gate; let y = <-db; db <- y; gate <- x", lockTail)), cat(plan, "idle 2 give.db\n"), 1, "idle must release")
+    let fair = "locks gate db\nschedule main.serve main.serve\nliveness strong\ncheck main.serve\n"
+    flowCase("repeated competition for one permit", loop, cat(fair, "forever\n0 take.gate 1\n1 give.gate 0\nidle 1 give.gate\n"), 0, "\"strong_fair_tasks\":2")
+    let cycling = cat(lockHead, cat("let x = <-gate; while x > 0 { let y = <-db; db <- y }\ngate <- x", lockTail))
+    let exits = "0 take.gate 1\n1 take.db 2\n2 give.db 1\n1 give.gate 0\n0 return 0\n"
+    flowCase("an exit exists", cycling, cat("locks gate db\nschedule main.serve main.serve\ncheck main.serve\n", exits), 0, "\"schedules\":")
+    flowCase("a fair cycle can ignore that exit", cycling, cat(fair, exits), 1, "fair schedule can starve")
+    flowCase("empty service is vacuous", cat(lockHead, lockTail), cat(fair, "0 return 0\n"), 1, "reachable nonidle")
+    flowCase("liveness needs a schedule", good, cat("liveness strong\n", rules), 1, "after schedule")
     let strCmpNoLoop = "pkg main\nfunc same(a: str, b: str) -> bool { return a == b }\nfunc main() -> i32 { if same(\"a\", \"b\") { return 1 }\nreturn 0 }\n"
     flowCase("forever rejects internal string compare loop", strCmpNoLoop, "check main.same\nforever\n0 return 0\n", 1, "expected a loop without a normal exit")
+}
+
+func byteCase(label: str, sample: str, expected: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let input = path("bytes.kd")
+    save(input, sample)
+    let rc = command("verify", "--json", input)
+    let output = text()
+    var err = ""
+    if (expected == "PROVED" && rc != 0) || (expected != "PROVED" && rc != 1) || !output.contains(expected) {
+        err = "wrong byte verdict"
+    }
+    report(label, err, output, "")
 }
 
 func diskCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -1720,6 +1749,31 @@ func diskCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         err4 = "wrong survivor"
     }
     report("missing file sync", err4, out4, "")
+    let disk = "pkg tests\nverify \"disk\" {\nrfork(1) {\nlet media = memfs.faulty()\nmount(media,\"/fs/log\")\nlet first = plan9.open(\"/fs/log/commit\",4)?\nplan9.write_all(first,b\"\\x00A\\xff\")?\nplan9.ctl(first,0)\nplan9.clunk(first)\nlet dir = plan9.open(\"/fs/log/ctl\",5)?\nplan9.ctl(dir,1)\nlet temp = plan9.open(\"/fs/log/next\",4)?\n"
+    let chunks = "plan9.write_all(temp,b\"\\0\")?\nplan9.write_all(temp,b\"B\\xff\")?\nplan9.ctl(temp,0)\nplan9.write_all(temp,b\"lost\")?\n"
+    let pending = cat(disk, cat(chunks, rename))
+    let stable = cat(pending, "plan9.ctl(dir,1)\n")
+    let old = "verify.bytes_equal(data,b\"\\0A\\xff\")"
+    let fresh = "verify.bytes_equal(data,b\"\\x00B\\xFF\")"
+    let either = cat(old, cat(" || ", fresh))
+    byteCase("same size before directory sync", cat(pending, cat(after, cat(either, tail))), "PROVED")
+    byteCase("stale bytes are possible", cat(pending, cat(after, cat(fresh, tail))), "COUNTEREXAMPLE")
+    byteCase("new bytes are possible", cat(pending, cat(after, cat(old, tail))), "COUNTEREXAMPLE")
+    byteCase("synced prefix in two chunks", cat(stable, cat(after, cat(fresh, tail))), "PROVED")
+    byteCase("equal length with wrong content", cat(stable, cat(after, cat(old, tail))), "COUNTEREXAMPLE")
+    byteCase("read individual bytes", cat(stable, cat(after, cat("data[0] == 0 && data[1] == 66 && data[2] == 255", tail))), "PROVED")
+    byteCase("unsynced tail is gone", cat(stable, cat(after, cat("data[3] == 108", tail))), "COUNTEREXAMPLE")
+    byteCase("length is not contents", cat(stable, cat(after, cat("verify.bytes_equal(data,b\"\\0B\")", tail))), "COUNTEREXAMPLE")
+    let frame = "pkg tests\nfunc valid(n: u32, end: u64) -> bool { return (n as u64) + 80 == end }\nverify \"span\"(n:u32,m:u32,end:u64) {\nverify.invariant("
+    byteCase("predicate and caller recompute the same length", cat(frame, "!valid(n,end) || (n as u64)+80 == end)\n}\n"), "PROVED")
+    byteCase("different parameters with equal ranges", "pkg tests\nverify \"lengths\"(a:u8,b:u8){ verify.invariant((a as u64)+80 == (b as u64)+80) }\n", "COUNTEREXAMPLE")
+    byteCase("distinct constants cannot alias", "pkg tests\nverify \"lengths\"(a:u8){ verify.invariant((a as u64)+80 == (a as u64)+81) }\n", "COUNTEREXAMPLE")
+    byteCase("identical expressions still require safe arithmetic", "pkg tests\nverify \"overflow\"(a:u64){ verify.invariant(a+80 == a+80) }\n", "UNPROVEN")
+    let arbitrary = "pkg tests\nverify \"symbolic\"(a: u8,b: u8) {\nrfork(1) {\nlet media = memfs.faulty()\nmount(media,\"/fs/log\")\nlet f = plan9.open(\"/fs/log/commit\",4)?\nplan9.write_all(f,[a,0,b])?\nplan9.ctl(f,0)\nplan9.clunk(f)\nlet dir = plan9.open(\"/fs/log/ctl\",5)?\nplan9.ctl(dir,1)\n"
+    byteCase("arbitrary payload survives", cat(arbitrary, cat(after, cat("data[0] == a && data[1] == 0 && data[2] == b", tail))), "PROVED")
+    byteCase("swapped payload has a witness", cat(arbitrary, cat(after, cat("data[0] == b && data[2] == a", tail))), "COUNTEREXAMPLE")
+    byteCase("symbolic payload is not constant", cat(arbitrary, cat(after, cat("verify.bytes_equal(data,b\"\\0\\0\\0\")", tail))), "COUNTEREXAMPLE")
+    byteCase("file handles are not bytes", cat(stable, cat(after, cat("verify.bytes_equal(first,b\"\")", tail))), "UNPROVEN")
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
