@@ -31,6 +31,7 @@ struct EffectPoint {
     event: str,
     jump: bool,
     split: bool,
+    sourceLoop: bool,
     target: usize,
 }
 
@@ -91,6 +92,8 @@ var effectBindingCount: usize
 
 var protocolLine: usize
 
+var protocolSourceLoop: bool
+
 // Zero means no call. Other entries are one plus the union of permits
 // held across the call in addition to the target's entry requirements.
 var callExtras: [16384]usize
@@ -113,10 +116,10 @@ func protocolState(s: str) -> usize {
     }
     var n: usize
     for b in s {
-        if b < 48 || b > 57 {
+        if b < ByteZero || b > ByteNine {
             invalidProtocol("expected a decimal state")
         }
-        n = 10 * n + (b - 48) as usize
+        n = 10 * n + (b - ByteZero) as usize
     }
     if n >= 64 {
         invalidProtocol("state exceeds 63")
@@ -222,29 +225,29 @@ func readProtocol() uses /fs:rw {
         }
         got += chunk.val
     }
-    protocolData[got] = 10
+    protocolData[got] = ByteNewline
     var parts: [10]str
     var n: usize
     var i: usize
     protocolLine = 1
     while i <= got {
         let c = protocolData[i]
-        if c == 35 {
-            while protocolData[i] != 10 {
+        if c == ByteHash {
+            while protocolData[i] != ByteNewline {
                 i += 1
             }
-        } else if c == 10 {
+        } else if c == ByteNewline {
             if n > 0 {
                 protocolRow(parts[0..n])
             }
             n = 0
             protocolLine += 1
             i += 1
-        } else if c == 32 || c == 9 || c == 13 {
+        } else if c == ByteSpace || c == ByteTab || c == ByteCR {
             i += 1
         } else {
             let start = i
-            while protocolData[i] > 32 && protocolData[i] != 35 {
+            while protocolData[i] > ByteSpace && protocolData[i] != ByteHash {
                 i += 1
             }
             if start == i || n == parts.len || (n == 9 && parts[0] == "locks") {
@@ -262,7 +265,12 @@ func readProtocol() uses /fs:rw {
 
 func effectName(f: usize) -> str {
     let d = funcs[f].decl
-    return join(spelling(packages[decls[d].ns]), ".", spelling(decls[d].name))
+    let pkgName = spelling(packages[decls[d].ns])
+    let fnName = spelling(decls[d].name)
+    if decls[d].receiver != 0 {
+        return join(pkgName, ".", join(ownerName(d), ".", fnName))
+    }
+    return join(pkgName, ".", fnName)
 }
 
 func beginProtocol(f: usize) {
@@ -434,15 +442,36 @@ func protocolOk(at: usize) {
 // Silently treating an unexpected right-hand side as an unobserved
 // event would let a later correct write hide the earlier one.
 func protocolStore(start: usize, end: usize, rhs: usize, binding: bool) {
+    var from = start
+    var to = end
+    var hasParen = false
+    while to > from + 1 && tokens[from].word == "(" && partner(from) == to - 1 {
+        from += 1
+        to -= 1
+        hasParen = true
+    }
     let base = written
     if binding {
         appendText("let.")
     } else {
         appendText("set.")
     }
-    for i in start..end {
+    for i in from..to {
         if tokens[i].kind != 1 && spelling(i) != "." {
+            if tokens[i].word == "(" || tokens[i].word == ")" {
+                hasParen = true
+            }
             written = base
+            if hasParen {
+                let p = protocols[tracingProtocol]
+                for j in p.first..p.end {
+                    let ev = transitions[j].event
+                    if ev.starts_with("set.") || ev.starts_with("let.") {
+                        protocolLine = tokens[start].line
+                        invalidProtocol("parenthesized destination in checked assignment")
+                    }
+                }
+            }
             return
         }
         appendText(spelling(i))
@@ -502,9 +531,25 @@ func protocolChannel(at: usize, read: bool) {
     protocolMark(join(prefix, spelling(at), ""), at)
 }
 
+func rejectZeroFail(at: usize, end: usize) {
+    if tracingProtocol == 0 {
+        return
+    }
+    var lit = at
+    var stop = end
+    while stop > lit + 1 && tokens[lit].word == "(" && partner(lit) == stop - 1 {
+        lit += 1
+        stop -= 1
+    }
+    if tokens[lit].kind == 2 && lit + 1 == stop && number(tokens[lit].word) == 0 {
+        protocolLine = tokens[at].line
+        invalidProtocol("fail 0 stores success code")
+    }
+}
+
 func protocolJump(at: usize, cond: usize, dest: usize) -> usize {
     if tracingProtocol != 0 {
-        addEffect(EffectPoint.{ offset: at, token: pos, jump: true, split: cond != 0, target: dest })
+        addEffect(EffectPoint.{ offset: at, token: pos, jump: true, split: cond != 0, sourceLoop: protocolSourceLoop, target: dest })
     }
     return at
 }
@@ -562,15 +607,16 @@ func protocolRefuse(reason: str, event: str, prior: usize) {
     os.exit(1)
 }
 
-func enqueueEffect(point: usize, state: usize, held: usize, prior: usize) {
+func enqueueEffect(point: usize, state: usize, held: usize, prior: usize) -> usize {
     if point >= pointsUsed {
         protocolRefuse("missing exit", "", prior)
     }
     var index = (point * 31337 + state * 65537 + held * 991) % visitSlots.len
     while visitSlots[index] > 0 {
-        let item = effectVisits[visitSlots[index]]
+        let existing = visitSlots[index]
+        let item = effectVisits[existing]
         if item.point == point && item.state == state && item.held == held {
-            return
+            return existing
         }
         index = (index + 1) % visitSlots.len
     }
@@ -580,6 +626,22 @@ func enqueueEffect(point: usize, state: usize, held: usize, prior: usize) {
     visitCount += 1
     effectVisits[visitCount] = EffectVisit.{ point: point, state: state, held: held, prior: prior }
     visitSlots[index] = visitCount
+    return visitCount
+}
+
+var cfgEdges: usize
+
+func recordCfgEdge(fromV: usize, toV: usize) {
+    if toV == 0 {
+        return
+    }
+    if cfgEdges + 1 == reverseSource.len {
+        protocolRefuse("cfg edge limit", "", fromV)
+    }
+    cfgEdges += 1
+    reverseSource[cfgEdges] = fromV
+    reverseNext[cfgEdges] = incoming[toV]
+    incoming[toV] = cfgEdges
 }
 
 // Strictly ascending acquisition rules out a circular wait among
@@ -621,6 +683,7 @@ func verifyProjection(end: usize) {
     }
     enqueueEffect(0, 0, p.held, 0)
     var v: usize
+    cfgEdges = 0
     var returns = false
     var cycle = false
     while v < visitCount {
@@ -634,13 +697,28 @@ func verifyProjection(end: usize) {
             // A bounds or arithmetic trap terminates this execution.
             if step.target >= funcs[p.routine].offset && step.target < end {
                 let to = effectIndex(step.target)
-                if to <= item.point {
+                if step.sourceLoop && to <= item.point {
                     cycle = true
                 }
-                enqueueEffect(to, item.state, item.held, v)
+                let toV = enqueueEffect(to, item.state, item.held, v)
+                if scheduled {
+                    recordCfgEdge(v, toV)
+                }
+            } else if scheduled && !step.split && !step.sourceLoop {
+                // Non-loop jump back to the function entry (stack-growth retry
+                // trampoline) or out-of-function trap terminates/retries safely.
+                if step.target < funcs[p.routine].offset {
+                    let retryV = enqueueEffect(0, item.state, item.held, v)
+                    recordCfgEdge(v, retryV)
+                } else if step.target == trapPC {
+                    drain[v] = true
+                }
             }
             if step.split {
-                enqueueEffect(item.point + 1, item.state, item.held, v)
+                let fallV = enqueueEffect(item.point + 1, item.state, item.held, v)
+                if scheduled {
+                    recordCfgEdge(v, fallV)
+                }
             }
             continue
         }
@@ -694,6 +772,9 @@ func verifyProjection(end: usize) {
             taskStep(v, next, held, event, observed)
         }
         if leaving {
+            if scheduled {
+                drain[v] = true
+            }
             if held != p.held {
                 protocolRefuse("permit leaked across exit", event, v)
             }
@@ -701,7 +782,50 @@ func verifyProjection(end: usize) {
                 returns = true
             }
         } else {
-            enqueueEffect(item.point + 1, next, held, v)
+            let nextV = enqueueEffect(item.point + 1, next, held, v)
+            if scheduled {
+                recordCfgEdge(v, nextV)
+            }
+        }
+    }
+    if scheduled {
+        // Check program-point drainability before taskStep's state-merged
+        // transitions feed checkSchedules(), so a looping branch cannot
+        // inherit another branch's release through a shared automaton state.
+        var qUsed: usize
+        for i in 1..visitCount + 1 {
+            if drain[i] {
+                visitSlots[qUsed] = i
+                qUsed += 1
+            }
+        }
+        var qi: usize
+        while qi < qUsed {
+            var edge = incoming[visitSlots[qi]]
+            qi += 1
+            while edge > 0 {
+                let srcV = reverseSource[edge]
+                if !drain[srcV] {
+                    drain[srcV] = true
+                    visitSlots[qUsed] = srcV
+                    qUsed += 1
+                }
+                edge = reverseNext[edge]
+            }
+        }
+        var badV: usize
+        for i in 1..visitCount + 1 {
+            if !drain[i] {
+                badV = i
+                break
+            }
+        }
+        for i in 1..visitCount + 1 {
+            incoming[i] = 0
+            drain[i] = false
+        }
+        if badV != 0 {
+            protocolRefuse("reachable path cannot drain", effectPoints[effectVisits[badV].point].event, badV)
         }
     }
     if p.closed {
@@ -764,10 +888,10 @@ func protocolReport() {
         }
         total += protocols[i].visits
     }
+    checkCallOrder()
+    checkSchedules()
     if !checkJson {
         println("verified {} protocols, {} transitions, {} reachable states", protocolCount, transitionCount, total)
     }
-    checkCallOrder()
-    checkSchedules()
     kudac.ProtocolTotals(protocolCount, transitionCount, total, scheduleCount, scheduleSteps)
 }
