@@ -269,7 +269,21 @@ mono.ttf: 17200 bytes, 0 findings
 | Compress with Brotli | `BrotliCompress`, `BrotliDecompress` |
 | Check and show | `LintFace`, `RenderSpecimenSVG` |
 
-`DecompileFont` takes a list of code points, so a program can import characters outside ASCII, up to 128 glyphs. The two `WithScratch` calls also need work buffers from you.
+`DecompileFont` takes a list of code points, so a program can import characters outside ASCII, up to `KF_MAX_GLYPHS` (384) glyphs. The two `WithScratch` calls also need work buffers from you.
+
+### Expressive `.kdfont` directives and OS-level OpenType tables
+
+`ParseKdfont` and `FormatKdfont` support:
+
+- **Native cubic Beziers:** `C x1 y1 x2 y2 x y` inside `[glyph ...]` or `[component ...]`, lowered via deterministic De Casteljau split into two quadratics so variable-master topology stays locked.
+- **Reusable components:** `[component <name>]` followed by contour ops, instantiated inside glyphs with `use <name> <dx> <dy>`.
+- **OS metadata (`[meta]`):** `copyright`, `version`, `designer`, `vendor`, `vendor_url`, `license`, `postscript_name`, `panose <10 ints>`, `family_class <u16>`, `underline_pos <i16>`, `underline_thick <i16>`, and `use_typo_metrics <0|1>`.
+- **Class kerning:** `class <@name> <cp1> <cp2> ...` and `kern_class <@left> <@right> <val>`, with exact `kern <l> <r> <val>` overrides taking precedence.
+- **OpenType features:** `[feature <4-char-tag>]` with `sub <cp1> [cp2 [cp3]] -> <target_cp>` (1→1 single substitution and 2–3 glyph ligatures; legacy `ligature` maps into `liga`).
+- **Mark anchors:** `anchor <cp> <group> <x> <y>` and `mark_anchor <cp> <group> <x> <y>`.
+- **Named instances:** `instance <Name> <axis=val> [...]` emitted into `fvar` and `name`.
+
+`EncodeTTF` emits sorted SFNT tables including `GDEF` (Base/Ligature/Mark classes), `GPOS` (`DFLT`/`latn`, `kern` PairPos Format 1 overrides + Format 2 class kerning, plus `mark` MarkBasePos Format 1), `GSUB` (longest-first LigatureSubst and SingleSubst), `gasp` (`GASP_DOGRAY | GASP_SYMMETRIC_SMOOTHING`), `OS/2` (weight/fsSelection/PANOSE/unicode/codepage ranges/win ascent/descent), `name` (Mac + Windows UTF-16BE IDs `0,1,2,3,4,5,6,9,11,13,16,17` + axis/instance names), `post` (underline position/thickness), `head` (modern timestamps), and a legacy `kern` Format 0 fallback (up to 512 highest-magnitude pairs). WOFF 1.0 and WOFF 2.0 encoders pass all tables through.
 
 ### Shape and draw text
 
