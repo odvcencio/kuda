@@ -16,6 +16,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `gtsv3.kd` | GTSV3 GLR=0 table-driven lexer and LR(1) CST parser with FNV-64a structural digests |
 | `ast.kd` | Zero-copy CST-to-SoA declaration builder over `gtsv3.kd` slabs |
 | `sema.kd` | Symbol table, Plan 9 capability propagation, `@wire`/`@fsm`, and type checking |
+| `match.kd` | Rules for enums with data and for the arms of `match`, called from `sema.kd` |
 | `verify.kd` | Static verifier (`@constant_time` KD4401, proofs, contracts, layout invariants) |
 | `lint.kd` | Watch-Out and quality linter (`KD7001`, `KD7003`, `KD7004`, `KD7010`, `KD7011`) |
 | `fmt.kd` | Canonical idempotent source formatter over CST leaf spans (`fmt(fmt(src)) == fmt(src)`) |
@@ -37,8 +38,8 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | --- | --- |
 | `packages.kd`, `commands.kd`, `tools.kd` | CLI dispatch, command registry/help/flags, package loader, and Wave 5 CLI tools (`get`, `api`, `init`, `new`, `explain`, `explain-error`, `doctor`, `web-build`) |
 | `scan.kd`, `literals.kd`, `decimal.kd`, `expand.kd` | Lexer, shared ASCII byte constants, string/multiline unescaping, decimal conversion, macro/inline expansion |
-| `types.kd`, `tuple.kd`, `constants.kd`, `enum.kd`, `traits.kd`, `infer.kd`, `access.kd`, `deprecated.kd` | Type table, tuples, const-generic parameters, enums, traits, inference, visibility/borrow checks, deprecations |
-| `expression.kd`, `statement.kd`, `calls.kd`, `index.kd`, `errors.kd`, `bounds.kd`, `truth.kd` | Single-pass expression/statement compilation, calls, slicing/indexing, typed `Result`/`match` errors, bounds/proof elision, `bool` and number operands |
+| `types.kd`, `tuple.kd`, `constants.kd`, `enum.kd`, `union.kd`, `traits.kd`, `infer.kd`, `access.kd`, `deprecated.kd` | Type table, tuples, const-generic parameters, enums, enums with data, traits, inference, visibility/borrow checks, deprecations |
+| `expression.kd`, `statement.kd`, `calls.kd`, `index.kd`, `match.kd`, `errors.kd`, `bounds.kd`, `truth.kd` | Single-pass expression/statement compilation, calls, slicing/indexing, `match`, typed errors, bounds/proof elision, `bool` and number operands |
 | `numeric.kd`, `operand.kd`, `registers.kd`, `stack.kd`, `convention.kd`, `sequence.kd`, `machine.kd` | x86-64 code generation, precedence/condition tables, register/stack layout, ABI, scheduling |
 | `arm64.kd`, `arm64_operand.kd`, `arm64_image.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, string literals and check messages in the image, concurrency, and NEON vector lowering |
 | `vector.kd`, `lanes.kd`, `parallel.kd`, `authority.kd`, `realtime.kd` | Auto-vectorization, SIMD lane ops, `par`/`chan`/`alt`, capability enforcement, `@budget`/realtime checks |

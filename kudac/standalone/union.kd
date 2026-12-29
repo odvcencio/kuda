@@ -1,0 +1,480 @@
+pkg main
+
+// Enums that carry data, as values: `enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }`.
+// A generic enum is one of them too, with or without data. An enum of names only
+// stays a number, see enum.kd. Errors with data have their own code, see errors.kd.
+//
+// The tag starts at byte 0. The data of every variant starts at one offset, which
+// is aligned for the most demanding part of any variant. The parts of a variant
+// follow each other like the fields of a struct. A value is moved, stored, passed
+// and returned like a struct.
+const Union: usize = 28
+
+// One variant of one type. An instance of a generic enum has its own variants.
+struct Case {
+    label: usize, // the token of its name
+    number: usize, // the tag
+    data: usize, // the token that opens the data, or 0
+    first: usize, // its parts in members
+    count: usize,
+}
+
+const PartLimit: usize = 256
+
+var cases: [16384]Case
+
+var ncase: usize
+
+var firstCase: [16384]usize
+
+var caseCount: [16384]usize
+
+// A type with a declaration and a place in memory.
+func nominal(t: usize) -> bool {
+    return types[t].kind == Record || types[t].kind == Union
+}
+
+// A variant in this body has data. `Name(5)` gives the tag of the variant.
+func holdsData(body: usize) -> bool {
+    var i = body + 1
+    while i < tokens[body].mate {
+        if opens(mark(i)) {
+            if tokens[i - 1].kind == 1 && mark(i - 2) != "@" && (mark(i) == "{" || (mark(i) == "(" && tokens[i + 1].kind != 2 && mark(i + 1) != "-")) {
+                return true
+            }
+            i = tokens[i].mate
+        }
+        i += 1
+    }
+    return false
+}
+
+// Called by layout() with pos and the parameters of declaration d.
+func layoutUnion(d: usize, t: usize) {
+    if firstCase[t] == cases.len {
+        errorAt(decls[d].name, "KD2504 recursive enum layout: store a slice or an index instead")
+    }
+    firstCase[t] = cases.len
+    let rep = types[t].elem
+    if !counted(rep) {
+        errorAt(decls[d].name, "KD2005 the tag of an enum needs an integer type")
+    }
+    // The first pass completes the types of all parts, so the second one adds
+    // the parts without a gap.
+    let most = readCases(d, t, 0)
+    let offset = align(types[rep].size, most)
+    firstCase[t] = ncase
+    let end = readCases(d, t, offset)
+    var a = most
+    if types[rep].alignment > a {
+        a = types[rep].alignment
+    }
+    types[t].size = align(end, a)
+    types[t].alignment = a
+}
+
+// Read the variants. Without an offset, give the largest alignment of a part.
+// Else record the variants of type t and give the end of the longest one.
+func readCases(d: usize, t: usize, offset: usize) -> usize {
+    let rep = types[t].elem
+    let close = tokens[decls[d].body].mate
+    var most: usize = 1
+    if offset != 0 {
+        most = offset
+    }
+    var next: usize = 0
+    var over = false
+    pos = decls[d].body + 1
+    while pos < close {
+        if take(",") || take(";") {
+            continue
+        }
+        while take("@") {
+            ident()
+            if is("(") {
+                skipGroup()
+            }
+        }
+        var c = Case.{ label: pos, number: next, first: nmember }
+        ident()
+        if is("=") || (is("(") && (tokens[pos + 1].kind == 2 || mark(pos + 1) == "-")) {
+            c.number = tagValue(rep)
+        } else if over {
+            errorAt(c.label, "KD2003 enum discriminant out of range")
+        }
+        if is("(") || is("{") {
+            c.data = pos
+            let end = readParts(offset)
+            if end > most {
+                most = end
+            }
+            c.count = nmember - c.first
+        }
+        over = c.number == literalLimit(rep, false)
+        next = c.number + 1
+        if offset != 0 {
+            addCase(t, c)
+        }
+    }
+    return most
+}
+
+func tagValue(rep: usize) -> usize {
+    take("=")
+    let at = pos
+    let negative = mark(at) == "-" || (mark(at) == "(" && mark(at + 1) == "-")
+    let n = constExpr(1, rep)
+    let limit = literalLimit(rep, false)
+    if signed(rep) && n > limit && n < 0 - literalLimit(rep, true) || !signed(rep) && (n > limit || negative && n != 0) {
+        errorAt(at, "KD2003 enum discriminant out of range")
+    }
+    return n
+}
+
+func addCase(t: usize, c: Case) {
+    for i in firstCase[t]..ncase {
+        if tokens[cases[i].label].word == tokens[c.label].word {
+            errorAt(c.label, "KD2001 duplicate variant name")
+        }
+        if cases[i].number == c.number {
+            errorAt(c.label, join("KD2203 the variants ", tokens[cases[i].label].word, join(" and ", tokens[c.label].word, " have the same tag")))
+        }
+    }
+    if ncase == cases.len {
+        full(c.label, ncase, "enum variants")
+    }
+    cases[ncase] = c
+    ncase += 1
+    caseCount[t] = ncase - firstCase[t]
+}
+
+// Read the data of a variant. Without an offset, give the largest alignment.
+// Else record the parts from there on and give their end.
+func readParts(offset: usize) -> usize {
+    let close = tokens[pos].mate
+    let named = is("{")
+    pos += 1
+    var result = offset
+    if offset == 0 {
+        result = 1
+    }
+    var n: usize = 0
+    while pos < close {
+        if take(",") || take(";") {
+            continue
+        }
+        if is("@") {
+            problem("an attribute on the data of a variant")
+        }
+        let name = pos
+        if named {
+            ident()
+            need(":")
+        }
+        let k = resultType()
+        if is("=") {
+            problem("a default value in the data of a variant")
+        }
+        if types[k].kind == Ref {
+            errorAt(name, join("KD3001 an enum cannot store a reference: ", typeName(k), ""))
+        }
+        n += 1
+        if n > PartLimit {
+            problem("a variant with more than 256 parts")
+        }
+        if offset == 0 {
+            if types[k].alignment > result {
+                result = types[k].alignment
+            }
+            continue
+        }
+        if nmember >= members.len {
+            full(name, nmember, "struct fields")
+        }
+        let at = align(result, types[k].alignment)
+        defaults[nmember] = 0
+        members[nmember] = Member.{ ty: k, offset: at }
+        if named {
+            for i in nmember + 1 - n..nmember {
+                if tokens[members[i].name].word == tokens[name].word {
+                    errorAt(name, "KD2001 duplicate field name")
+                }
+            }
+            members[nmember].name = name
+        }
+        nmember += 1
+        result = at + types[k].size
+    }
+    pos = close + 1
+    return result
+}
+
+func caseNamed(t: usize, name: str, at: usize) -> usize {
+    for i in firstCase[t]..firstCase[t] + caseCount[t] {
+        if tokens[cases[i].label].word == name {
+            return i
+        }
+    }
+    errorAt(at, join("KD2302 unknown enum variant: ", name, ""))
+    return 0
+}
+
+// Say what a variant holds, for a value or a pattern that does not fit.
+func wrongData(t: usize, c: usize, at: usize) {
+    var data = "takes no data"
+    if cases[c].data != 0 {
+        data = "takes a value in ( )"
+        if tokens[cases[c].data].word == "{" {
+            data = "takes the fields"
+            for i in cases[c].first..cases[c].first + cases[c].count {
+                data = join(data, " ", tokens[members[i].name].word)
+            }
+            data = join(data, " in { }", "")
+        } else if cases[c].count != 1 {
+            data = join("takes ", numberText(cases[c].count), " values in ( )")
+        }
+    }
+    errorAt(at, join("KD2040 the variant ", join(typeName(t), ".", tokens[cases[c].label].word), join(" ", data, "")))
+}
+
+// `Enum.Variant` in an expression, from the dot on.
+func unionNamed(d: usize, want: usize, at: usize) -> usize {
+    var t = decls[d].ty
+    if decls[d].start != 0 {
+        if is("<") || types[want].kind != Union || types[want].decl != d {
+            errorAt(at, "KD2503 generic enum requires an expected type: name the type where the value goes")
+        }
+        t = want
+    }
+    need(".")
+    return makeCase(t)
+}
+
+// Build a value of type t from the name of a variant and its data.
+func makeCase(t: usize) -> usize {
+    completeType(t)
+    let label = pos
+    let c = caseNamed(t, ident(), label)
+    let open = cases[c].data
+    let record = is(".") && mark(pos + 1) == "{"
+    if (open == 0 && (record || is("("))) || (open != 0 && mark(open) == "(" && !is("(")) || (open != 0 && mark(open) == "{" && !record) {
+        wrongData(t, c, label)
+    }
+    let p = slot(types[t].size)
+    clear(p, types[t].size)
+    if open != 0 {
+        if record {
+            pos += 1
+        }
+        pos += 1
+        var given: [PartLimit]bool
+        var n: usize = 0
+        while !take(")") && !take("}") {
+            if n == cases[c].count {
+                wrongData(t, c, label)
+            }
+            var i = n
+            if record {
+                i = partNamed(t, c)
+                need(":")
+                if given[i] {
+                    wrongData(t, c, label)
+                }
+            }
+            given[i] = true
+            n += 1
+            let part = members[cases[c].first + i]
+            let at = pos
+            let actual = value(part.ty)
+            fitPart(actual, part.ty, at)
+            coerce(actual, part.ty)
+            storeAt(p - part.offset, part.ty)
+            if !take(",") && !is(")") && !is("}") {
+                syntax()
+            }
+        }
+        if n != cases[c].count {
+            wrongData(t, c, label)
+        }
+    }
+    // A clear value has the tag 0.
+    if cases[c].number != 0 {
+        imm(cases[c].number)
+        storeAt(p, types[t].elem)
+    }
+    addr(p)
+    place = false
+    return t
+}
+
+// The current value becomes a part of type want. It must keep its value: a
+// number that is known here must fit, any other one needs a type that fits.
+func fitPart(actual: usize, want: usize, at: usize) {
+    let from = unspanned(actual)
+    if from == want || block(from) || block(want) {
+        return
+    }
+    if !numeral(from) || !numeral(want) {
+        typeError(at, typeName(want), actual)
+    }
+    if !losesValues(from, want) && (floating(want) || !floating(from)) {
+        return
+    }
+    var fixed = pend.kind == Number && integer(from) && integer(want)
+    for i in at..pos {
+        // An inlined call can know the value of a local. The rule must not
+        // depend on that.
+        if tokens[i].kind == 1 && localID(mark(i)) != 0 {
+            fixed = false
+        }
+    }
+    if fixed {
+        let n = pend.disp
+        let limit = literalLimit(want, false)
+        if signed(from) && n > 9223372036854775807 {
+            if signed(want) && n >= 0 - literalLimit(want, true) {
+                return
+            }
+        } else if n <= limit {
+            return
+        }
+    }
+    errorAt(at, "KD2402 implicit conversion can lose values: add a cast")
+}
+
+// The part of variant c that the name at pos stands for.
+func partNamed(t: usize, c: usize) -> usize {
+    let at = pos
+    let name = ident()
+    for i in 0..cases[c].count {
+        if tokens[members[cases[c].first + i].name].word == name {
+            return i
+        }
+    }
+    errorAt(at, join("KD2030 unknown field: ", name, ""))
+    return 0
+}
+
+// `fail e` with a value of an enum that has data. A result keeps the data of an
+// error behind its code, laid out from one offset as in the enum itself.
+func failUnion(t: usize) {
+    let d = types[t].decl
+    let x = spill()
+    let size = 8 + align(errorData(d), 8)
+    let p = slot(size)
+    clear(p, size)
+    let offset = align(types[types[t].elem].size, types[t].alignment)
+    reload(x)
+    addOff(offset)
+    target(p - 8)
+    copy(errorData(d))
+    let n = tagSlot(t, x)
+    var last: usize = 0
+    for i in firstCase[t]..firstCase[t] + caseCount[t] {
+        if cases[i].number > last {
+            last = cases[i].number
+        }
+    }
+    // Raw storage can hold a tag that belongs to no variant.
+    compareSlot(n, last)
+    stopSilently(7, pos)
+    reload(n)
+    addOff(errorCode(d, 0))
+    storeAt(p, U32)
+    addr(p)
+    blockAddress()
+    copy(size)
+}
+
+// The tag of the value whose address is in slot x, in a slot of its own.
+func tagSlot(t: usize, x: usize) -> usize {
+    matchedPlace(x, 0)
+    loadValue(types[t].elem)
+    return spill()
+}
+
+// Compare the tag in slot tag with the variant at pos. Returns the variant.
+func unionPattern(t: usize, tag: usize, seen: &mut Covered) -> usize {
+    let start = pos
+    if !take(".") {
+        if behind(qualified(namespace, ident())) != types[t].decl {
+            errorAt(start, "KD2302 wrong enum in match arm")
+        }
+        need(".")
+    }
+    cover(seen, pos, 0, start)
+    let c = caseNamed(t, ident(), start)
+    imm(cases[c].number)
+    rcx(tag)
+    if arm64 {
+        arm(0xeb01001f)
+    } else {
+        raw(b"\x48\x39\xc8")
+    }
+    return c
+}
+
+func missingCase(t: usize, seen: &Covered) -> str {
+    for i in firstCase[t]..firstCase[t] + caseCount[t] {
+        if !covers(seen, cases[i].label, 0) {
+            return tokens[cases[i].label].word
+        }
+    }
+    return ""
+}
+
+// Copy the data that the pattern names into locals. The value is of variant c.
+// alone is false for a pattern with alternatives, which cannot name data.
+func nameData(t: usize, c: usize, x: usize, alone: bool) {
+    let open = cases[c].data
+    let at = pos
+    if open == 0 || mark(open) != mark(pos) {
+        wrongData(t, c, at - 1)
+    }
+    pos += 1
+    var n: usize = 0
+    while !take(")") && !take("}") {
+        let name = pos
+        var i = n
+        if mark(open) == "{" {
+            if is("_") {
+                errorAt(name, "KD2030 a pattern in { } names the fields that it needs: leave the others out")
+            }
+            i = partNamed(t, c)
+        } else {
+            if n == cases[c].count {
+                wrongData(t, c, at - 1)
+            }
+            if tokens[pos].kind != 1 || is("true") || is("false") || mark(pos + 1) == "." {
+                problem("a value in the data of a pattern (write a name, and a condition such as `if x == 1`)")
+            }
+            pos += 1
+        }
+        n += 1
+        if mark(name) != "_" {
+            if !alone {
+                errorAt(name, "an arm with alternatives that names data")
+            }
+            freeName(name)
+            let part = members[cases[c].first + i]
+            matchedPlace(x, part.offset)
+            nameValue(name, part.ty)
+        }
+        if !take(",") && !is(")") && !is("}") {
+            syntax()
+        }
+    }
+    if mark(open) == "(" && n != cases[c].count {
+        wrongData(t, c, at - 1)
+    }
+}
+
+// A name in a pattern stands for the data. Someone who writes the name of a
+// constant or of a local means a comparison.
+func freeName(name: usize) {
+    let word = mark(name)
+    let d = lookup(namespace, word)
+    if localID(word) != 0 || countNamed(word) != 0 || decls[d].kind == Constant || decls[d].kind == Global {
+        errorAt(name, join("KD2302 the name ", word, " has a value already: use another name, and compare in a condition"))
+    }
+}

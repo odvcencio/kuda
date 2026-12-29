@@ -1,0 +1,1298 @@
+#!/usr/bin/env -S kuda run
+
+// `match` and enums that carry data in the package compiler. Supply the
+// standalone compiler. The expected text of each program follows from the rules
+// in docs/SPEC.md and was worked out by hand.
+//
+// Each program is first formatted. The suite builds what `kuda fmt` prints, so a
+// change of meaning in the formatter fails too. Then the program is built once
+// more with --mir, which must give the same output, and with --mir=verify.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs on this machine, such as an emulator. The suite then also builds
+// each program for linux/arm64 and runs it: it must behave as on Linux/amd64.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func build(source: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+func buildWith(flag: str, out: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    fs.unlink(out)
+    let args: [8]str = ["-i", "PATH=", compiler, "build", flag, "-o", out, source]
+    if run("/usr/bin/env", args) == 0 && fs.exists(out) {
+        return true
+    }
+    eprintln("FAIL building with {}: [{}]", flag, text())
+    return false
+}
+
+func gives(name: str, way: str, bin: str, args: []str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let rc = run(bin, args)
+    if rc == status && text() == want {
+        return true
+    }
+    eprintln("FAIL {} {}: status {}, expected {}; output [{}], expected [{}]", name, way, rc, status, text(), want)
+    return false
+}
+
+// Format a program, check the result, build it in each way and run it.
+func works(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}: [{}]", name, text())
+        return false
+    }
+    let format: [5]str = ["-i", "PATH=", compiler, "fmt", src]
+    if run("/usr/bin/env", format) != 0 || !save(src, text()) {
+        eprintln("FAIL formatting {}: [{}]", name, text())
+        return false
+    }
+    let again: [6]str = ["-i", "PATH=", compiler, "fmt", "--check", src]
+    if run("/usr/bin/env", again) != 0 {
+        eprintln("FAIL {}: the formatter changes its own output", name)
+        return false
+    }
+    if check(src) != 0 || build(src) != 0 {
+        eprintln("FAIL building {}: [{}]", name, text())
+        return false
+    }
+    let empty: [0]str = []
+    if !gives(name, "", path("program"), empty[..], status, want) {
+        return false
+    }
+    let other = path("other")
+    if !buildWith("--mir", other, src) || !gives(name, "with --mir", other, empty[..], status, want) {
+        return false
+    }
+    if !buildWith("--mir=verify", other, src) || !buildWith("--platform=darwin/arm64", other, src) {
+        return false
+    }
+    if runner == "" {
+        return true
+    }
+    emulated += 1
+    let args: [1]str = [other]
+    return buildWith("--platform=linux/arm64", other, src) && gives(name, "for linux/arm64", runner, args[..], status, want)
+}
+
+func prints(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !works(name, source, 0, want) {
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+func stops(name: str, src: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build(src)
+    if rc > 0 && contains(text(), code) && contains(text(), reason) && !fs.exists(path("program")) {
+        return true
+    }
+    eprintln("FAIL {}: status {}, expected a build error with [{}] [{}], got [{}]", name, rc, code, reason, text())
+    return false
+}
+
+// check and build must both refuse the program with the code and the reason.
+func refused(name: str, source: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 1 || !contains(text(), code) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    return stops(name, src, code, reason)
+}
+
+// The program must build, and must stop at run time with this message.
+func traps(name: str, source: str, before: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) || build(src) != 0 {
+        eprintln("FAIL building {}: [{}]", name, text())
+        return false
+    }
+    let empty: [0]str = []
+    var ways: usize = 1
+    if runner != "" {
+        ways = 2
+        if !buildWith("--platform=linux/arm64", path("other"), src) {
+            return false
+        }
+    }
+    for way in 0..ways {
+        var rc: i32 = 0
+        if way == 0 {
+            rc = run(path("program"), empty[..])
+        } else {
+            let args: [1]str = [path("other")]
+            rc = run(runner, args[..])
+        }
+        if rc != 70 || !text().starts_with(before) || !contains(text(), reason) {
+            eprintln("FAIL {}: status {}, expected 70 after [{}] with [{}], got [{}]", name, rc, before, reason, text())
+            return false
+        }
+    }
+    return true
+}
+
+func arms() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("a block, a name and a condition in an arm on a number", """
+        pkg main
+
+        func f(x: i64) -> i64 {
+            return match x {
+                1 => {
+                    let a = x + 10
+                    a * 2
+                }
+                2 => { return 77 }
+                3 | 4 if x == 4 => 40,
+                n if n > 100 => n - 100,
+                n => {
+                    var s: i64 = 0
+                    for i in 0..n { s += i }
+                    s
+                }
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {}", f(1), f(2), f(3), f(4), f(105), f(5))
+            return 0
+        }
+        """, "22 77 3 40 5 10\n") && prints("the same arms on bool, text, bytes, a float and an enum", """
+        pkg main
+
+        enum Color { Red, Green, Blue }
+
+        func onBool(b: bool) -> i64 { return match b { true => 1, false => { 2 } } }
+
+        func onText(s: str) -> str uses /io/stdout:wo {
+            return match s {
+                "a" | "b" => "ab",
+                t if t.len > 3 => {
+                    println("long {}", t)
+                    t
+                }
+                _ => "short",
+            }
+        }
+
+        func onBytes(b: []u8) -> usize {
+            return match b { b"xy" => 100, x if x.len == 2 => 200, x => { x.len } }
+        }
+
+        func onFloat(x: f64) -> f64 {
+            return match x { 1.5 => { let a = x * 2.0
+                a } n if n > 10.0 => n / 2.0, _ => 0.25, }
+        }
+
+        func onEnum(c: Color, k: i64) -> i64 {
+            return match c {
+                .Red if k > 1 => 100,
+                .Red | .Green => {
+                    let z = k * 2
+                    z + 1
+                }
+                other => (other as i64) * 1000,
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {}", onBool(true), onBool(false))
+            let long = onText("hello")
+            println("{} {} {}", onText("b"), long, onText("xyz"))
+            println("{} {} {}", onBytes(b"xy"), onBytes(b"ab"), onBytes(b"abc"))
+            println("{} {} {}", onFloat(1.5), onFloat(20.0), onFloat(3.0))
+            println("{} {} {} {}", onEnum(.Red, 5), onEnum(.Red, 1), onEnum(.Green, 7), onEnum(.Blue, 1))
+            return 0
+        }
+        """, "1 2\nlong hello\nab hello short\n100 200 3\n3.000000 10.000000 0.250000\n100 3 15 2000\n")
+}
+
+func values() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("the block of an arm gives a struct, an optional, a text and a nested match", """
+        pkg main
+
+        struct P { x: i64, y: i64 }
+
+        func point(k: i64) -> P {
+            return match k { 1 => { let a = 5
+                P.{ x: a, y: 2 } } 2 => {
+                var p: P
+                p.x = 9
+                p
+            } _ => P.{ x: 1, y: 1 }, }
+        }
+
+        func maybe(k: i64) -> ?i64 {
+            return match k { 1 => {
+                let a = 5
+                some(a)
+            } _ => none, }
+        }
+
+        func nested(a: i64, b: i64) -> i64 {
+            return match a {
+                1 => {
+                    let c = b + 1
+                    match c {
+                        2 => 20,
+                        3 => {
+                            let d = c * 100
+                            d
+                        }
+                        _ => { return -9 }
+                    }
+                }
+                _ => { if b > 3 { b } else { a } }
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let a = point(1)
+            let b = point(2)
+            println("{} {} {} {}", a.x, a.y, b.x, b.y)
+            println("{} {}", maybe(1) ?? 0, maybe(2) ?? 7)
+            println("{} {} {} {} {}", nested(1, 1), nested(1, 2), nested(1, 7), nested(2, 9), nested(2, 1))
+            return 0
+        }
+        """, "5 2 9 0\n5 7\n20 300 -9 9 2\n") && prints("an arm leaves: return, fail, break, continue, and defer runs", """
+        pkg main
+
+        func total() -> i64 {
+            var total: i64 = 0
+            for i in 0..10 {
+                total += match i % 4 {
+                    0 => { continue }
+                    1 => {
+                        if i > 6 { break }
+                        100
+                    }
+                    n => {
+                        let q = n * 2
+                        q as i64
+                    }
+                }
+            }
+            return total
+        }
+
+        func late(k: i64) -> i64 uses /io/stdout:wo {
+            let v = match k {
+                1 => {
+                    defer println("bye")
+                    println("hi")
+                    k + 41
+                }
+                _ => 0,
+            }
+            println("after")
+            return v
+        }
+
+        func strict(k: i64) -> !i64 {
+            let v = match k { 1 => { fail 5 } n => n * 2, }
+            return v + 1
+        }
+
+        func last(k: i64) -> i64 {
+            match k {
+                1 => { return 5 }
+                _ => { return 6 }
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{}", total())
+            println("{}", late(1))
+            println("{} {} {} {}", strict(1).err, strict(4) ?? 0, last(1), last(2))
+            return 0
+        }
+        """, "220\nhi\nbye\nafter\n42\n5 9 5 6\n")
+}
+
+func results() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("the same arms on a typed and an untyped result", """
+        pkg main
+
+        enum E { Bad(i64), Where { line: i64, col: i64 }, Eof }
+
+        func read(k: i64) -> i64 ! E {
+            if k == 1 { fail E.Bad(7) }
+            if k == 2 { fail E.Eof }
+            if k == 3 { fail E.Where.{ line: 3, col: 9 } }
+            if k == 4 { fail E.Where.{ line: 4, col: 4 } }
+            return k
+        }
+
+        func typed(k: i64) -> i64 uses /io/stdout:wo {
+            return match read(k) {
+                .Ok(v) if v > 10 => v,
+                .Ok(v) => {
+                    let d = v * 2
+                    d
+                }
+                E.Bad(n) if n > 100 => 1,
+                E.Bad(n) => n * 10,
+                E.Where { line, col } if line == col => { line * 1000 }
+                E.Where { col, line } => line * 100 + col,
+                other => {
+                    println("other {}", other.err != 0)
+                    0 - 1
+                }
+            }
+        }
+
+        func half(k: i64) -> !i64 {
+            if k % 2 != 0 { fail 22 }
+            return k / 2
+        }
+
+        func plain(k: i64) -> i64 {
+            return match half(k) {
+                .Ok(v) if v == 0 => 1000,
+                .Ok(v) => v,
+                .Errno(n) if k > 5 => n as i64,
+                .Errno(_) => { -1 }
+            }
+        }
+
+        // An arm of a match that is a statement can hand the result on.
+        func last(from: i64) -> i64 ! E {
+            var k = from
+            while k > 0 {
+                let r = read(k)
+                match r {
+                    E.Eof => {}
+                    other => { return other }
+                }
+                k -= 1
+            }
+            return read(0)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {}", last(2) ?? 70, last(5) ?? 71)
+            let last = typed(2)
+            println("{} {} {} {} {} {}", typed(50), typed(5), typed(1), last, typed(3), typed(4))
+            println("{} {} {} {}", plain(0), plain(8), plain(3), plain(7))
+            return 0
+        }
+        """, "70 5\nother true\n50 10 70 -1 309 4000\n1000 4 -1 22\n")
+}
+
+func once() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("the input is evaluated once, and a false condition tries the next arm", """
+        pkg main
+
+        var n: i64 = 0
+
+        struct S { t: str }
+
+        func next() -> i64 {
+            n = n + 1
+            return n
+        }
+
+        func odd() -> bool {
+            n = n + 10
+            return false
+        }
+
+        func change(s: &mut S) -> bool {
+            s.t = "b"
+            return false
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let r = match next() { 1 if odd() => 100, 1 if odd() => 200, 1 => 300, _ => 400, }
+            println("{} {}", r, n)
+            var s = S.{ t: "a" }
+            let q = match s.t { "a" if change(&mut s) => 1, "b" => 2, "a" => 3, _ => 4, }
+            println("{} {}", q, s.t)
+            return 0
+        }
+        """, "300 21\n3 b\n") && prints("an assignment in an arm does not change an operand that was read before", """
+        pkg main
+
+        func sum(k: i64) -> i64 {
+            var n: i64 = 10
+            return n + (match k { 1 => { n = 100; 1 } _ => { 2 } }) + n
+        }
+
+        func digits(a: i64, b: i64, c: i64) -> i64 { return a * 10000 + b * 100 + c }
+
+        func args(k: i64) -> i64 {
+            var n: i64 = 10
+            return digits(n, match k { 1 => { n = 20; 1 } _ => { 2 } }, n)
+        }
+
+        func place(k: i64) -> i64 {
+            var xs: [4]i64
+            var i: usize = 2
+            xs[i] = match k {
+                1 => {
+                    i = 3
+                    xs[3] = 50
+                    5
+                }
+                _ => 2,
+            }
+            return xs[2] * 100 + xs[3]
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {}", sum(1), sum(2), args(1), args(2), place(1), place(2))
+            return 0
+        }
+        """, "111 22 100120 100210 550 200\n")
+}
+
+// A block of an arm takes a tuple apart, and its value can start with '('
+// on the line after a name.
+func blocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("a block takes a tuple apart, and its value starts with ( after a name", """
+        pkg main
+
+        enum Span { One(i64), Two((i64, i64)), Named { at: (usize, usize), label: str } }
+
+        func width(s: Span) -> i64 {
+            return match s {
+                .One(a) => a,
+                .Two(t) => {
+                    let (a, b) = t
+                    a + b
+                }
+                .Named { at, label } => {
+                    let (lo, hi) = at
+                    (hi - lo) as i64 + label.len as i64
+                }
+            }
+        }
+
+        func twice(n: i64) -> i64 {
+            return match n {
+                k => {
+                    let half = k
+                    (half + 1) * 2
+                }
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {}", width(.One(5)), width(.Two((6, 7))), width(.Named.{ at: (2, 10), label: "abc" }), twice(7))
+            return 0
+        }
+        """, "5 13 11 16\n")
+}
+
+func indexes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let tail = """
+        func main() -> i32 uses /io/stdout:wo {
+            let a: [2]i64 = [7, 8]
+            println("{}", f(a[..], 2))
+            println("{}", f(a[..], 1))
+            return 0
+        }
+        """
+    let block = cat("""
+        pkg main
+        func f(xs: []i64, k: i64) -> i64 {
+            var i: usize = 1
+            if i < xs.len && (match k { 1 => { i = 50000; true } _ => true, }) {
+                return xs[i]
+            }
+            return -1
+        }
+        """, tail)
+    let condition = cat("""
+        pkg main
+        func f(xs: []i64, k: i64) -> i64 {
+            var i: usize = 1
+            if i < xs.len {
+                return match k { 1 if (match k { 1 => { i = 900000; false } _ => true, }) => 5, n => xs[i] + n, }
+            }
+            return -1
+        }
+        """, tail)
+    let name = """
+        pkg main
+        func main() -> i32 uses /io/stdout:wo {
+            let a: [2]i64 = [7, 8]
+            for k in 0i64..3 {
+                match k { 9 => {} n => { println("{}", a[n]) } }
+            }
+            return 0
+        }
+        """
+    if !traps("an index that a block arm changed", block, "8\n", "index out of range") || !traps("an index that a condition changed", condition, "10\n", "index out of range") || !traps("an index that an arm named", name, "7\n8\n", "index out of range") {
+        return false
+    }
+    println("PASS an index is checked after an assignment in an arm and in a condition")
+    return true
+}
+
+func body(before: str, lines: str) -> str {
+    return cat("pkg main\n", cat(before, cat("func main() -> i32 {\n    let x: i64 = 5\n", cat(lines, "\n}\n"))))
+}
+
+func coverage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let color = "enum Color { Red, Green }\n"
+    if !refused("a number", body("", "return match x { 1 => 1, 2 => 2, }"), "KD2301", "match does not cover every case") || !refused("one bool", body("", "return match x == 1 { true => 1, }"), "KD2301", "match does not cover every case") || !refused("a condition on the last arm", body("", "return match x { 1 => 1, n if n > 3 => 2, }"), "KD2301", "match does not cover every case") || !refused("a condition covers no variant", body(color, "return match Color.Red { .Red => 1, .Green if x > 1 => 2, }"), "KD2301", "no arm for Green") {
+        return false
+    }
+    println("PASS a match without an arm for every value is refused (KD2301)")
+    if !refused("a number twice", body("", "return match x { 16 => 1, 0x10 => 2, _ => 0, }"), "KD2302", "an earlier arm takes 0x10") || !refused("a text twice", body("", "return match \"x\" { \"a\" | \"b\" => 1, \"b\" => 2, _ => 0, }"), "KD2302", "an earlier arm takes \"b\"") || !refused("an arm after a name", body("", "return match x { n => 1, 3 => 2, }"), "KD2302", "an earlier arm takes every value") || !refused("an arm after _", body(color, "return match Color.Red { _ => 1, .Red => 2, }"), "KD2302", "") || !refused("a variant without a dot", body(color, "return match Color.Red { Red => 1, .Green => 2, }"), "KD2302", "the name Red takes every value, write a dot before it") || !refused("the name of a local", body("", "let k: i64 = 5\nreturn match x { k => 1, }"), "KD2302", "the name k is a local already") {
+        return false
+    }
+    println("PASS a repeated arm, an arm that cannot match and a misread name are refused (KD2302)")
+    return true
+}
+
+func rules() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !refused("a block without a value", body("", "return match x { 1 => { let a = 4 } _ => 5, }"), "KD2015", "expected a value at the end of this block, found void") || !refused("a condition that is a number", body("", "return match x { 1 if x => 1, _ => 0, }"), "KD2020", "condition must be a bool") || !refused("an assignment to a name", body("", "return match x { n => {\n n = 4\n n as i32 } }"), "KD3005", "cannot assign to immutable binding \"n\"") || !refused("arms of two types", body("", "return match x { 1 => { \"a\" } _ => 0, }"), "KD2015", "") {
+        return false
+    }
+    println("PASS the value, the condition and the name of an arm keep the rules of the language")
+    let uses = """
+        pkg main
+        func say(k: i64) -> bool uses /io/stdout:wo {
+            println("{}", k)
+            return true
+        }
+        """
+    if !refused("a block without uses", cat(uses, "func f(k: i64) -> i64 { return match k { 1 => { println(\"x\")\n 2 } _ => 0, } }\nfunc main() -> i32 { return f(1) as i32 }\n"), "KD4201", "") || !refused("a condition without uses", cat(uses, "func f(k: i64) -> i64 { return match k { 1 if say(k) => 2, _ => 0, } }\nfunc main() -> i32 { return f(1) as i32 }\n"), "KD4201", "") {
+        return false
+    }
+    println("PASS a block arm and a condition need the uses clause (KD4201)")
+    let lost = "func r(k: i64) -> !void { if k > 2 { fail 5 } }\n"
+    if !refused("an error dropped at the end of a block", body(lost, "match x {\n 1 => {\n r(9)\n }\n _ => {}\n }\n return 0"), "KD3203", "") || !refused("an error dropped by an arm", body(lost, "match x { 1 => r(9), _ => {} }\n return 0"), "KD3203", "") {
+        return false
+    }
+    println("PASS an arm cannot drop an error (KD3203)")
+    let part = "func f(k: i64) -> []u8 {\n var a: [4]u8\n return match k { 1 => "
+    if !refused("a slice of a local", body(cat(part, "a[..], _ => b\"x\", }\n}\n"), "return f(x).len as i32"), "KD3002", "") || !refused("a slice of a local of the block", body(cat("func f(k: i64) -> []u8 {\n return match k { 1 => { var a: [4]u8\n", " a[..] } _ => b\"x\", }\n}\n"), "return f(x).len as i32"), "KD3002", "") {
+        return false
+    }
+    println("PASS a borrowed value cannot leave through an arm (KD3002)")
+    let behind = "func f(p: &i64) -> i32 { return match "
+    let mode = "enum Mode { On, Off }\nfunc f(p: &Mode) -> i32 { return match "
+    if !refused("a number for a reference", body(cat(behind, "p { 4 => 1, _ => 0, } }\n"), "return f(&x)"), "KD2015", "a pattern cannot match a reference") || !refused("a variant for a reference", body(cat(mode, "p { Mode.On => 1, _ => 0, } }\n"), "let m = Mode.On\nreturn f(&m)"), "KD2015", "a pattern cannot match a reference") || !works("the value behind a reference", body(cat(behind, "*p { 4 => 9, _ => 0, } }\n"), "let y: i64 = 4\nlet z = match &y { q if *q == 4 => 1, _ => 0, }\nreturn f(&y) + z"), 10, "") {
+        return false
+    }
+    println("PASS a pattern does not compare the address in a reference (KD2015)")
+    return true
+}
+
+const shape = """
+    pkg main
+
+    enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 }, Pair(u8, str) }
+
+    func Area(s: Shape) -> i64 {
+        return match s {
+            Shape.Dot => 0,
+            Shape.Circle(r) => 3 * r * r,
+            Shape.Rect { w, h } if w == h => {
+                let side = w
+                side * side
+            }
+            Shape.Rect { h, w } => w * h,
+            .Pair(n, t) => (n as i64) + (t.len as i64),
+        }
+    }
+
+    """
+
+func shapes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("an enum that carries data: construction, match and the short forms", cat(shape, """
+        func main() -> i32 uses /io/stdout:wo {
+            let shapes: [5]Shape = [.Dot, .Circle(2), Shape.Rect.{ w: 2, h: 5 }, Shape.Rect.{ h: 4, w: 4 }, .Pair(9, "four")]
+            for s in shapes { println("{}", Area(s)) }
+            let one = Shape.Circle(1)
+            println("{} {}", Area(one), Area(.Circle(10)))
+            return 0
+        }
+        """), "0\n12\n10\n16\n13\n3 300\n") && prints("a copy, a field, an array, a parameter, a result, an optional and a package variable", cat(shape, """
+        struct Box { a: i64, s: Shape, b: i64 }
+
+        var kept: Shape
+
+        var row: [4]Shape
+
+        func make(k: i64) -> Shape {
+            if k == 0 { return .Dot }
+            if k == 1 { return .Circle(k + 4) }
+            if k == 2 { return Shape.Rect.{ h: 3, w: 7 } }
+            return .Pair(9, "four")
+        }
+
+        func pick(b: &Box) -> Shape { return b.s }
+
+        func put(b: &mut Box, s: Shape) { b.s = s }
+
+        func maybe(k: i64) -> ?Shape {
+            if k == 0 { return none }
+            return some(make(k))
+        }
+
+        func tried(k: i64) -> !Shape {
+            if k == 0 { fail 3 }
+            return make(k)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var b = Box.{ a: 1, s: .Circle(2), b: 3 }
+            println("{} {} {}", Area(b.s), b.a, b.b)
+            put(&mut b, make(2))
+            println("{} {} {}", Area(pick(&b)), b.a, b.b)
+            var c = b
+            c.s = .Pair(1, "xy")
+            println("{} {}", Area(b.s), Area(c.s))
+            for i in 0..4 { row[i] = make(i as i64) }
+            kept = row[3]
+            row[3] = .Dot
+            var sum: i64 = 0
+            for s in row { sum = sum * 100 + Area(s) }
+            println("{} {}", sum, Area(kept))
+            println("{} {} {} {}", Area(maybe(1) ?? .Dot), Area(maybe(0) ?? .Circle(1)), Area(tried(2) ?? .Dot), tried(0).err)
+            var zero: Shape
+            println("{}", Area(zero))
+            return 0
+        }
+        """), "12 1 3\n21 1 3\n21 3\n752100 13\n75 3 21 3\n0\n") && prints("a change of the input in an arm does not change what the pattern named", cat(shape, """
+        func grow(s: &mut Shape) {
+            match *s {
+                .Circle(r) => {
+                    *s = .Circle(r + 1)
+                }
+                _ => {}
+            }
+        }
+
+        func (s: &Shape) Kind() -> i64 {
+            return match *s { .Dot => 0, .Circle(_) => 1, .Rect { w } => w, .Pair(_, _) => 3, }
+        }
+
+        func (s: Shape) Twice() -> i64 {
+            return match s { .Circle(r) => r * 2, _ => 0, }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var s: Shape = .Circle(4)
+            let r = match s {
+                .Circle(r) => {
+                    s = Shape.Rect.{ w: 100, h: 200 }
+                    r
+                }
+                _ => 0,
+            }
+            let q = match s {
+                .Rect { w, h } => {
+                    s = .Dot
+                    w + h
+                }
+                _ => 0,
+            }
+            println("{} {} {}", r, q, s.Kind())
+            s = .Circle(8)
+            grow(&mut s)
+            println("{} {}", s.Kind(), s.Twice())
+            return 0
+        }
+        """), "4 300 0\n1 18\n")
+}
+
+func parts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("data of every kind, with nested enums, arms with alternatives and conditions", cat(shape, """
+        struct V { x: f32, y: f32 }
+
+        enum Node {
+            Leaf(Shape), Vec(V), Arr([3]i16), Opt(?i64), Kids { a: Shape, b: Shape }, F(f64, f32), T(bool), Bytes([]u8), None
+        }
+
+        func show(n: Node) uses /io/stdout:wo {
+            match n {
+                .Leaf(s) => { println("leaf {}", Area(s)) }
+                .Vec(v) => println("{} {}", v.x, v.y),
+                .Arr(a) if a[0] > 5 => println("large"),
+                .Arr(a) => println("{} {} {}", a[0], a[1], a[2]),
+                .Opt(o) => println("{}", o ?? 0),
+                .Kids { b, a } => println("{} {}", Area(a), Area(b)),
+                .F(a, b) => println("{} {}", a, b),
+                .Bytes(_) | .T(_) => println("bytes or bool"),
+                rest => {
+                    match rest {
+                        .None => println("none"),
+                        _ => println("not reached"),
+                    }
+                }
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let nodes: [10]Node = [.Leaf(.Circle(3)), .Vec(V.{ x: 1.5, y: 2.5 }), .Arr([1, -2, 3]), .Arr([9, 9, 9]), .Opt(some(9)), Node.Kids.{ a: .Dot, b: Shape.Rect.{ w: 1, h: 2 } }, .F(0.5, 0.25), .T(true), .Bytes(b"abc"), .None]
+            for n in nodes { show(n) }
+            return 0
+        }
+        """), "leaf 27\n1.500000 2.500000\n1 -2 3\nlarge\n9\n0 2\n0.500000 0.250000\nbytes or bool\nbytes or bool\nnone\n") && prints("the layout: the tag at 0, one offset for all data, and the tags that the program names", """
+        pkg main
+
+        enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }
+
+        enum B : u8 { A(u8), B(i64) }
+
+        enum S : u8 { N, C(u8, u16), T(u8) }
+
+        enum D { X([3]u8), Y }
+
+        enum T : i8 { A = -5, B(u8), C = 100, D(u8, u8), E }
+
+        struct P { a: u8, s: S, b: u8 }
+
+        func f(t: T) -> i64 {
+            return match t { .A => 1, .B(b) => b as i64, .C => 3, .D(x, y) => (x as i64) * 1000 + (y as i64), .E => 5, }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {}", @sizeof(Shape), @sizeof(B), @sizeof(S), @sizeof(D), @sizeof(T))
+            println("{} {} {}", @sizeof(P), @offsetof(P, s), @offsetof(P, b))
+            println("{} {} {} {} {}", f(.A), f(.B(250)), f(.C), f(.D(4, 200)), f(.E))
+            return 0
+        }
+        """, "24 16 6 8 3\n10 2 8\n1 250 3 4200 5\n") && prints("a tree through slices, and an interpreter", """
+        pkg main
+
+        enum Tree { Leaf(i64), Node([]Tree) }
+
+        enum Op { Push(i64), Add, Mul, Jump { to: usize }, Halt }
+
+        func sum(t: Tree) -> i64 {
+            return match t {
+                .Leaf(n) => n,
+                .Node(kids) => {
+                    var s: i64 = 0
+                    for k in kids { s += sum(k) }
+                    s
+                }
+            }
+        }
+
+        func eval(ops: []Op) -> i64 {
+            var stack: [8]i64
+            var n: usize = 0
+            var pc: usize = 0
+            while true {
+                let op = ops[pc]
+                pc += 1
+                match op {
+                    .Push(v) => {
+                        stack[n] = v
+                        n += 1
+                    }
+                    .Add => {
+                        n -= 1
+                        stack[n - 1] = stack[n - 1] + stack[n]
+                    }
+                    .Mul => {
+                        n -= 1
+                        stack[n - 1] = stack[n - 1] * stack[n]
+                    }
+                    .Jump { to } => { pc = to }
+                    .Halt => { break }
+                }
+            }
+            return stack[0]
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let low: [2]Tree = [.Leaf(3), .Leaf(4)]
+            let top: [3]Tree = [.Node(low[..]), .Leaf(5), .Node(low[1..])]
+            println("{}", sum(.Node(top[..])))
+            let ops: [8]Op = [.Push(3), .Push(4), .Add, Op.Jump.{ to: 5 }, .Push(100), .Push(6), .Mul, .Halt]
+            println("{}", eval(ops[..]))
+            return 0
+        }
+        """, "16\n42\n")
+}
+
+// One enum as an error type and as a value.
+func errors() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("one enum as an error and as a value", """
+        pkg main
+
+        enum Bad { Number(i64), Where { line: i64, col: u8 }, Eof, Text(str) }
+
+        enum Other { Lost(u16) }
+
+        func f(k: i64) -> i64 ! Bad {
+            let e: Bad = match k {
+                1 => .Number(77),
+                2 => Bad.Where.{ line: 5, col: 6 },
+                3 => .Eof,
+                4 => .Text("word"),
+                _ => { return k }
+            }
+            fail e
+        }
+
+        func wide(k: i64) -> i64 ! (Bad | Other) {
+            if k == 0 {
+                let o = Other.Lost(9)
+                fail o
+            }
+            return f(k)?
+        }
+
+        func value(k: i64) -> Bad {
+            return match f(k) {
+                .Ok(v) => .Number(v),
+                Bad.Number(n) => .Number(n + 1),
+                Bad.Where { line, col } => Bad.Where.{ line: col as i64, col: line as u8 },
+                Bad.Eof => .Eof,
+                Bad.Text(t) => .Text(t),
+            }
+        }
+
+        func show(b: Bad) -> i64 {
+            return match b { .Number(n) => n, .Where { line, col } => line * 100 + (col as i64), .Eof => -1, .Text(t) => t.len as i64, }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            for k in 0i64..6 {
+                let code = match wide(k) {
+                    .Ok(v) => v * 1000,
+                    Bad.Number(n) => n,
+                    Bad.Where { col, line } => line * 10 + (col as i64),
+                    Bad.Text(t) => t.len as i64,
+                    Bad.Eof => 1,
+                    Other.Lost(n) => (n as i64) * 11,
+                }
+                println("{} {}", code, show(value(k)))
+            }
+            return 0
+        }
+        """, "99 0\n77 78\n56 605\n1 -1\n4 4\n5000 5\n")
+}
+
+func generics() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("a generic enum in functions, methods, structs and other enums", """
+        pkg main
+
+        enum Opt<T> { None, Some(T) }
+
+        enum Res<T, E> { Good(T), Bad { why: E, at: usize } }
+
+        enum Small<T, const N: usize> { Empty, Many([N]T) }
+
+        type IntOpt = Opt<i64>
+
+        struct Box<T> { v: Opt<T>, n: i64 }
+
+        func Or<T>(o: Opt<T>, d: T) -> T { return match o { .None => d, .Some(v) => v, } }
+
+        func Find<T>(xs: []T, i: usize) -> Opt<T> {
+            if i < xs.len { return .Some(xs[i]) }
+            return .None
+        }
+
+        func (o: Opt<T>) Has<T>() -> bool { return match o { .None => false, _ => true, } }
+
+        func (o: &mut Opt<T>) Take<T>() -> Opt<T> {
+            let v = *o
+            *o = .None
+            return v
+        }
+
+        func parse(k: i64) -> Res<i64, str> {
+            if k > 3 { return Res.Bad.{ why: "big", at: 4 } }
+            return Res.Good(k)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let words: [3]str = ["a", "bcd", "e"]
+            println("{} {}", Or(Find(words[..], 1), "none"), Or(Find(words[..], 3), "none"))
+            var a: Opt<i64> = .Some(4)
+            let b = a.Take()
+            println("{} {} {}", a.Has(), b.Has(), Or(b, 9))
+            for k in 3i64..5 {
+                match parse(k) {
+                    Res.Good(v) => println("{}", v),
+                    Res.Bad { why, at } => println("{} {}", why, at),
+                }
+            }
+            let s: Small<u8, 4> = .Many([1, 2, 3, 4])
+            println("{} {} {}", match s { .Empty => 0, .Many(x) => x[2], }, @sizeof(Small<u16, 5>), @sizeof(Opt<u8>))
+            let box: Box<u8> = Box.{ v: .Some(5), n: 6 }
+            println("{} {}", Or(box.v, 0), box.n)
+            let deep: Opt<Opt<i64>> = .Some(.Some(7))
+            println("{}", match deep { .Some(o) => { Or(o, 1) } .None => 0, })
+            println("{} {}", Or(IntOpt.Some(8), 0), Or(IntOpt.Some(9), 0))
+            return 0
+        }
+        """, "bcd none\nfalse true 4\n3\nbig 4\n3 16 8\n5 6\n7\n8 9\n") && prints("a trait on an enum, and a bound on the parameter of an enum", """
+        pkg main
+
+        trait Sized { func Size(self: &Self) -> i64; }
+
+        enum Item { One, Many(i64) }
+
+        impl Sized for Item {
+            func Size(self: &Item) -> i64 { return match *self { .One => 1, .Many(n) => n, } }
+        }
+
+        enum Held<T: Sized> { Nothing, Thing(T) }
+
+        func total<T: Sized>(a: &T, b: &T) -> i64 { return a.Size() + b.Size() }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let a = Item.One
+            let b = Item.Many(6)
+            println("{}", total(&a, &b))
+            let h: Held<Item> = .Thing(b)
+            println("{}", match h { .Nothing => 0, .Thing(t) => t.Size(), })
+            return 0
+        }
+        """, "7\n6\n")
+}
+
+func inMain(lines: str) -> str {
+    return cat(shape, cat("func main() -> i32 {\n    var s: Shape = .Circle(4)\n", cat(lines, "\n    return Area(s) as i32\n}\n")))
+}
+
+func building() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let lines: [12]str = ["s = Shape.Circle(1, 2)", "s = .Circle()", "s = .Circle", "s = Shape.Circle", "s = .Dot(4)", "s = Shape.Dot.{ }", "s = Shape.Rect(1, 2)", "s = Shape.Rect.{ w: 1 }", "s = Shape.Rect.{ w: 1, w: 2 }", "s = .Rect", "match s { .Pair(a) => {} _ => {} }", "match s { .Rect(w, h) => {} _ => {} }"]
+    for line in lines {
+        if !refused(line, inMain(line), "KD2040", "") {
+            return false
+        }
+    }
+    println("PASS a variant needs exactly its data, in a value and in a pattern (KD2040)")
+    if !refused("a text for a number", inMain("s = .Circle(\"a\")"), "KD2015", "expected i64, found str") || !refused("a number that does not fit", inMain("s = .Pair(300, \"a\")"), "KD2004", "") || !refused("a wide variable", inMain("let x: i64 = 5\ns = .Pair(x, \"a\")"), "KD2402", "") || !refused("a wide variable in the long form", inMain("let x: i64 = 5\ns = Shape.Pair(x, \"a\")"), "KD2402", "") || !refused("a bool for a number", inMain("s = .Circle(1 == 1)"), "KD2015", "expected i64, found bool") || !refused("an unknown field", inMain("s = Shape.Rect.{ w: 1, h: 2, z: 3 }"), "KD2030", "") || !refused("an unknown field in a pattern", inMain("match s { .Rect { w, z } => {} _ => {} }"), "KD2030", "") || !refused("an unknown variant", inMain("s = Shape.Oval(1)"), "KD2302", "") || !refused("no expected type", inMain("let t = .Circle(4)"), "KD2503", "") || !refused("a type argument in an expression", withMain("enum Opt<T> { None, Some(T) }", "let o: Opt<i64> = Opt<i64>.Some(4)"), "KD2503", "generic enum requires an expected type") || !refused("no type for a generic enum", withMain("enum Opt<T> { None, Some(T) }", "let o = Opt.Some(4)"), "KD2503", "generic enum requires an expected type") {
+        return false
+    }
+    println("PASS the data of a variant keeps the rules for types and conversions")
+    return true
+}
+
+// A program with more declarations before main.
+func withMain(head: str, lines: str) -> str {
+    return cat(shape, cat(head, cat("\nfunc main() -> i32 {\n    var s: Shape = .Circle(4)\n", cat(lines, "\n    return Area(s) as i32\n}\n"))))
+}
+
+// Each way to read data other than through a match, and each other wrong use.
+func reading() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let other = "enum Other { A(i64), B }"
+    if !refused("a field of a variant", inMain("let n = s.w"), "KD2030", "unknown field: w") || !refused("an index", inMain("let n = s[0]"), "KD2015", "cannot index a value of type Shape") || !refused("a cast to a number", inMain("let n = s as u32"), "KD2015", "invalid cast: Shape as u32") || !refused("a number for an enum", inMain("s = 4"), "KD2015", "expected Shape, found i64") || !refused("an enum for a number", inMain("let n: i64 = s"), "KD2015", "expected i64, found Shape") || !refused("another enum", withMain(other, "let o: Other = s"), "KD2015", "expected Other, found Shape") || !refused("an arm of another enum", withMain(other, "match s { Other.A(n) => {} _ => {} }"), "KD2302", "") || !refused("@at", inMain("var raw: [32]u8\nlet t = @at(Shape, raw)"), "KD2015", "@at needs a struct, found Shape") {
+        return false
+    }
+    println("PASS only a match reads the data of a variant")
+    if !refused("==", inMain("if s == s { return 1 }"), "KD2015", "Shape == Shape: use match on an enum with data") || !refused("!= a variant", inMain("if s != .Dot { return 1 }"), "KD2015", "Shape != Shape: use match on an enum with data") || !refused("printing", cat(shape, "func main() -> i32 uses /io/stdout:wo {\n let s = Shape.Circle(4)\n println(\"{} {s}\", Area(s))\n return 0\n}\n"), "KD2015", "a value of type Shape cannot be printed") || !refused("a minus", inMain("let n = -s"), "KD2015", "") || !refused("a condition", inMain("if s { return 1 }"), "KD2020", "") {
+        return false
+    }
+    println("PASS an enum with data has no ==, no print and no operator")
+    let wire = "@wire(size = 40)\nstruct W { n: i64, s: "
+    if !refused("a @wire struct", withMain(cat(wire, "Shape }"), ""), "KD2201", "a @wire struct cannot hold an enum with data") || !refused("an array in a @wire struct", withMain(cat(wire, "[2]Shape }"), ""), "KD2201", "a @wire struct cannot hold an enum with data") {
+        return false
+    }
+    println("PASS a @wire struct holds no enum with data")
+    if !refused("a name that is a local", inMain("let r = 4\nmatch s { .Circle(r) => {} _ => {} }"), "KD2302", "the name r") || !refused("a name that is a constant", withMain("const Four: i64 = 4", "match s { .Circle(Four) => {} _ => {} }"), "KD2302", "the name Four has a value already") || !refused("an assignment to a name", inMain("match s { .Circle(r) => { r = 5 } _ => {} }"), "KD3005", "") {
+        return false
+    }
+    println("PASS a name in a pattern is new and read-only")
+    return true
+}
+
+func cases() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let generic = "enum Opt<T> { None, Some(T) }\nfunc Or<T>(o: Opt<T>, d: T) -> T { return match o { .Some(v) => v, } }"
+    if !refused("a missing variant", inMain("match s { .Dot => {} .Circle(_) => {} .Rect { } => {} }"), "KD1001", "") || !refused("no arm for Pair", inMain("match s { .Dot => {} .Circle(_) => {} .Rect { w } => {} }"), "KD2301", "no arm for Pair") || !refused("a variant behind a condition", inMain("match s { .Dot | .Rect { w } => {} .Circle(r) if r > 1 => {} .Pair(_, _) => {} }"), "KD2301", "no arm for Circle") || !refused("a missing variant in generic code", withMain(generic, "let o: Opt<i64> = .Some(4)\nlet n = Or(o, 1)"), "KD2301", "no arm for None") || !refused("a repeated variant", inMain("match s { .Circle(_) => {} .Circle(r) => {} _ => {} }"), "KD2302", "") || !refused("a variant after _", inMain("match s { _ => {} .Circle(r) => {} }"), "KD2302", "") || !refused("a variant after a name", inMain("match s { t => {} .Circle(r) => {} }"), "KD2302", "") {
+        return false
+    }
+    println("PASS a match on an enum with data has one arm for each variant")
+    let empty = "func main() -> i32 { return 0 }\n"
+    if !refused("an enum in itself", cat("pkg main\nenum L { E, N(L) }\n", empty), "KD2504", "recursive enum layout") || !refused("an enum in itself through a struct", cat("pkg main\nstruct Q { l: L }\nenum L { E, N([2]Q) }\n", empty), "KD2504", "recursive") || !refused("a generic enum in itself", "pkg main\nenum L<T> { E, N(T, L<T>) }\nfunc main() -> i32 { let l: L<u8> = .E\n return 0 }\n", "KD2504", "recursive enum layout") || !refused("a reference", cat("pkg main\nenum L { E, N(&i64) }\n", empty), "KD3001", "") || !refused("a reference for T", "pkg main\nenum L<T> { E, N(T) }\nfunc main() -> i32 { let i: i64 = 5\n let l: L<&i64> = .N(&i)\n return 0 }\n", "KD3001", "") || !refused("two variants with one tag", cat("pkg main\nenum L : u8 { A = 1, N(i64), C = 2 }\n", empty), "KD2203", "the variants N and C have the same tag") || !refused("a tag that does not fit", cat("pkg main\nenum L : u8 { A = 255, N(i64) }\n", empty), "KD2003", "") || !refused("no zero value", "pkg main\nenum M { X = 1 }\nenum L { A(M), B }\nfunc main() -> i32 { var l: L\n return 0 }\n", "KD2018", "") {
+        return false
+    }
+    println("PASS an enum needs a finite size, tags that differ and no stored reference")
+    let part = "enum L { E, N([]u8) }\nfunc f() -> L {\n var a: [4]u8\n"
+    if !refused("a slice of a local in a variant", withMain(cat(part, " return .N(a[..])\n}"), "let l = f()"), "KD3002", "") || !refused("a slice of a local out of a variant", withMain("enum L { E, N([]u8) }\nfunc f() -> []u8 {\n var a: [4]u8\n let l = L.N(a[..])\n return match l { .N(b) => b, .E => b\"\", }\n}", "let l = f()"), "KD3002", "") || !refused("a slice of a local in a generic variant", withMain("enum O<T> { E, N(T) }\nfunc f() -> O<[]u8> {\n var a: [4]u8\n return .N(a[..])\n}", "let l = f()"), "KD3002", "") {
+        return false
+    }
+    println("PASS a borrowed value cannot leave in a variant (KD3002)")
+    return true
+}
+
+func unbuilt() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let form = "not supported by the native compiler yet: "
+    if !refused("a value in a pattern", inMain("match s { .Circle(4) => {} _ => {} }"), "KD2415", cat(form, "a value in the data of a pattern")) || !refused("a pattern in a pattern", withMain("enum In { A(Shape), B }", "let i: In = .A(s)\nmatch i { .A(.Dot) => {} _ => {} }"), "KD2415", cat(form, "a value in the data of a pattern")) || !refused("names in alternatives", withMain("enum In { A(i64), B(i64) }", "let i: In = .A(4)\nmatch i { .A(n) | .B(n) => {} }"), "KD2415", cat(form, "an arm with alternatives that names data")) || !refused("three parameters", withMain("enum Three<A, B, C> { X(A), Y(B), Z(C) }", ""), "KD2415", cat(form, "an enum with more than two type parameters")) || !refused("a constant", withMain("const Unit: Shape = .Circle(1)", ""), "KD2415", form) || !refused("a match on a struct", withMain("struct P { a: i64 }", "let p = P.{ a: 1 }\nmatch p { _ => {} }"), "KD2415", cat(form, "a match on a value of type P")) {
+        return false
+    }
+    println("PASS the forms that a package build does not have yet are named (KD2415)")
+    return true
+}
+
+// Raw storage can hold a tag that no variant has. The program must stop.
+func strays() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = cat(shape, """
+        struct Raw { s: Shape }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var raw: [32]u8
+            raw[0] = 2
+            println("{}", Area(@at(Raw, raw).s))
+            raw[0] = 9
+            println("{}", Area(@at(Raw, raw).s))
+            return 0
+        }
+        """)
+    if !traps("a tag of no variant", source, "0\n", "") {
+        return false
+    }
+    println("PASS a tag that no variant has stops the program")
+    return true
+}
+
+func folderFor(name: str) -> bool uses /proc:exec {
+    let args: [3]str = ["-p", "--", path(name)]
+    return run("/bin/mkdir", args) == 0
+}
+
+func packages() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let shapes = """
+        pkg shapes
+
+        enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 }, Named(str) }
+
+        enum Opt<T> { None, Some(T) }
+
+        func Area(s: Shape) -> i64 {
+            return match s { .Dot => 0, .Circle(r) => 3 * r * r, .Rect { w, h } => w * h, .Named(n) => n.len as i64, }
+        }
+
+        func First<T>(xs: []T) -> Opt<T> {
+            if xs.len == 0 { return .None }
+            return .Some(xs[0])
+        }
+        """
+    if !folderFor("app/shapes") || !folderFor("app/cmd") || !save(path("app/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\nedition = \"2026\"\n") || !save(path("app/shapes/shapes.kd"), shapes) {
+        return false
+    }
+    let head = "pkg main\n\nimport \"example.com/app/shapes\"\n\n"
+    let source = cat(head, """
+        enum Shape { Mine(shapes.Shape), Dot }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let s = shapes.Shape.Circle(2)
+            let t = shapes.Shape.Rect.{ w: 2, h: 3 }
+            let u: shapes.Shape = .Named("abcd")
+            println("{} {} {}", shapes.Area(s), shapes.Area(t), match u { shapes.Shape.Named(n) => n, _ => "", })
+            let xs: [2]i64 = [7, 8]
+            println("{}", match shapes.First(xs[..]) { .Some(x) => x, .None => 0, })
+            let mine: Shape = .Mine(u)
+            println("{}", match mine { Shape.Mine(v) => shapes.Area(v), Shape.Dot => 0, })
+            return 0
+        }
+        """)
+    let src = path("app/cmd")
+    let file = path("app/cmd/main.kd")
+    let empty: [0]str = []
+    if !save(file, source) || check(src) != 0 || build(src) != 0 {
+        eprintln("FAIL an enum of another package: [{}]", text())
+        return false
+    }
+    if !gives("an enum of another package", "", path("program"), empty[..], 0, "12 6 abcd\n7\n4\n") {
+        return false
+    }
+    let bodies: [6]str = ["let s = shapes.Shape.Dot\nreturn match s { .Dot => 1, .Circle(_) => 2, .Named(_) => 3, }", "let xs: [2]i64 = [7, 8]\nreturn match shapes.First(xs[..]) { .Some(x) => x as i32, }", "let s = shapes.Shape.Circle\nreturn 0", "let n: u64 = 5\nlet s = shapes.Shape.Circle(n)\nreturn 0", "let s = shapes.Shape.Circle(1)\nreturn match s { .Circle(x, y) => 1, _ => 0, }", "let s = shapes.Shape.Circle(1)\nreturn match s { .Circle(x) => 1, .Circle(y) => 3, _ => 0, }"]
+    let codes: [6]str = ["KD2301", "KD2301", "KD2040", "KD2402", "KD2040", "KD2302"]
+    let wants: [6]str = ["no arm for Rect", "no arm for None", "shapes.Shape.Circle takes a value in ( )", "can lose values", "shapes.Shape.Circle takes a value in ( )", "duplicate match pattern"]
+    for i in 0..bodies.len {
+        if !save(file, cat(head, cat("func main() -> i32 {\n", cat(bodies[i], "\n}\n")))) {
+            return false
+        }
+        if check(src) != 1 || !contains(text(), codes[i]) || !contains(text(), wants[i]) {
+            eprintln("FAIL package case {}: check did not report {} {}: [{}]", i, codes[i], wants[i], text())
+            return false
+        }
+        if !stops("a package case", src, codes[i], wants[i]) {
+            return false
+        }
+    }
+    println("PASS an enum of another package, and the rules for it")
+    return true
+}
+
+// The formatter keeps a space before a short form and one line for a pattern.
+func spaces() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    let program = """
+        pkg main
+
+        enum E {
+            Bad,
+        }
+
+        enum S {
+            A(i64),
+            B {
+                w: i64,
+                h: i64,
+            },
+        }
+
+        struct H {
+            s: S,
+            n: i64,
+        }
+
+        func f(h: ?H) -> S ! E {
+            if h == none {
+                fail .Bad
+            }
+            let k = H.{ s: .A(1), n: 2 }
+            return match k.s {
+                .A(n) if n > 1 => .B.{ w: 1, h: 2 },
+                .B { w, h } => {
+                    return .A(w * h)
+                },
+                other => other,
+            }
+        }
+
+        """
+    let args: [5]str = ["-i", "PATH=", compiler, "fmt", src]
+    if !save(src, program) || run("/usr/bin/env", args) != 0 || text() != program {
+        eprintln("FAIL the formatter changes the program: [{}]", text())
+        return false
+    }
+    println("PASS the formatter keeps the usual layout of short forms and patterns")
+    return true
+}
+
+func facts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, cat(shape, "func main() -> i32 {\n    let s = Shape.Circle(3)\n    return Area(s) as i32\n}\n")) {
+        return false
+    }
+    let args: [6]str = ["-i", "PATH=", compiler, "facts", "--json", src]
+    if run("/usr/bin/env", args) != 0 || !contains(text(), "main.Area") || !contains(text(), "\"allocates\": false") || contains(text(), "\"allocates\": true") {
+        eprintln("FAIL facts: [{}]", text())
+        return false
+    }
+    let head = """
+        pkg main
+        enum Shape { Dot, Circle(i64) }
+        @assert_fact(allocates == false)
+        func Area(s: Shape) -> i64 { return match s { .Circle(r) if r > 1 => { r * r } _ => 0, } }
+        func main() -> i32 { return Area(.Circle(3)) as i32 }
+        """
+    if !save(src, head) || check(src) != 0 {
+        eprintln("FAIL an asserted fact: [{}]", text())
+        return false
+    }
+    println("PASS a value of an enum and a match on it allocate nothing")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return arms() && values() && results() && once() && blocks() && indexes() && coverage() && rules() && shapes() && parts() && errors() && generics() && building() && reading() && cases() && unbuilt() && strays() && packages() && spaces() && facts()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_enum path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-enum.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

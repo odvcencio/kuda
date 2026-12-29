@@ -20,8 +20,11 @@ struct ErrorSet {
 }
 
 var errorSets: [1024]ErrorSet
+
 var errorSetCount: usize = 1
+
 var errorMembers: [8192]usize
+
 var memberCount: usize
 
 // The data size of a checked error enum, plus two. One marks a check in progress.
@@ -276,6 +279,9 @@ func resultType() -> usize {
             if decls[d].kind != Enum {
                 errorAt(at, "KD2005 unknown error type")
             }
+            if decls[d].start != 0 {
+                errorAt(at, "a generic enum in an error set")
+            }
             if n == found.len {
                 errorAt(at, "an error set with more than 64 types")
             }
@@ -453,7 +459,7 @@ func untypedFail() {
     typedErr = 0
     let t = value(I32)
     failsTypedErr(at)
-    if types[t].kind == Enum {
+    if types[t].kind == Enum || types[t].kind == Union {
         let name = errorName(types[t].decl)
         errorAt(at, join("KD3210 error is not declared: to fail with this enum, name it in the result type, as in T ! ", "", name))
     }
@@ -480,17 +486,18 @@ func typedFail(ret: usize) {
     typedErr = 0
     let t = value(I32)
     failsTypedErr(at)
-    if types[t].kind == Enum {
+    if types[t].kind == Enum || types[t].kind == Union {
         let d = types[t].decl
         if !hasMember(set, d) {
             errorAt(at, "KD3210 error is not declared or its payload is wrong")
         }
+        if types[t].kind == Union {
+            failUnion(t)
+            return
+        }
         var last: usize = 0
         var v = firstVariant(d)
         while v.label != 0 {
-            if v.data != 0 {
-                errorAt(at, "fail with a variable of an enum that has data")
-            }
             if v.number > last {
                 last = v.number
             }
@@ -713,6 +720,15 @@ func leaves(open: usize) -> bool {
         if tokens[i].kind == 1 && s == "os" && tokens[i + 1].word == "." && tokens[i + 2].word == "exit" {
             return true
         }
+        if tokens[i].kind == 1 && s == "match" {
+            i = headEnd(i + 1, tokens[open].mate)
+            if i == tokens[open].mate {
+                return false
+            }
+            if armsLeave(i) {
+                return true
+            }
+        }
         if tokens[i].kind == 1 && s == "if" {
             var all = true
             while true {
@@ -755,7 +771,7 @@ func leaves(open: usize) -> bool {
 // Match a result. Slot x points at it and at is the match token. Each arm is
 // one comparison with the code and a jump.
 func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
-    let unused = unusedMatch == at
+    var m = Arms.{ at: at, out: want, unused: unusedMatch == at }
     let set = types[t].length
     reload(x)
     place = true
@@ -763,30 +779,30 @@ func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
     let code = spill()
     var covered: [1024]usize
     var cases: usize = 0
-    var exits: [1024]usize
-    var n: usize = 0
-    var armHeld: usize = 0
-    var out = want
-    var known = want != 0
     var wild = false
     let arms = pos
     let before = holdFacts()
     need("{")
     while !take("}") {
-        if n == exits.len {
-            problem("a match with more than 1024 arms")
-        }
         if wild {
             problem("KD3206 duplicate or unreachable error pattern")
         }
         let scope = locals
         let mark = frame
+        let first = cases
+        let start = pos
         var hits: [256]usize
         var count: usize = 0
         var miss: usize = 0
         var zero: usize = 0
         if take("_") {
             wild = true
+        } else if !hasMember(set, lookup(namespace, word())) && namesValue() {
+            namesResult(set)
+            wild = true
+            pos += 1
+            matchedPlace(x, 0)
+            nameValue(start, t)
         } else {
             while true {
                 let start = pos
@@ -845,56 +861,20 @@ func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
             }
         }
         if is("if") {
-            problem("a condition on an arm of a result match")
+            miss = joined(miss, armCondition())
+            wild = false
+            cases = first
         }
         need("=>")
-        if is("{") {
-            if !unused && !leaves(pos) {
-                problem("a block arm of a match that gives a value (end the block with return, fail, break or continue)")
-            }
-            // A block forgets the scratch registers of earlier arms.
-            let busy = scratchUsed
-            body()
-            scratchUsed |= busy
-            if !unused && reached() {
-                stopSilently(0, at)
-            }
-        } else if unused {
-            expr(0, 1)
-            drop()
-        } else {
-            let armAt = pos
-            let actual = value(out)
-            if !known {
-                out = actual
-                known = true
-            }
-            if (actual == Bool && numeral(out)) || (numeral(actual) && out == Bool) {
-                if at == condMatch && out == Bool {
-                    errorAt(armAt, "KD2020 condition must be a bool")
-                }
-                errorAt(armAt, join("KD2015 incompatible operation: ", typeName(out), join(" and ", typeName(actual), "")))
-            } else if losesValues(unspanned(actual), unspanned(out)) {
-                errorAt(armAt, "KD2402 implicit conversion can lose values: add a cast")
-            }
-            if readOnly() && armHeld == 0 {
-                armHeld = held
-            }
-            coerce(actual, out)
-        }
+        armValue(&mut m)
         if reached() {
-            exits[n] = jump(0)
-            n += 1
+            m.exits = joined(m.exits, jump(0))
         }
         returnFacts(before)
-        if miss != 0 {
-            here(miss)
-        }
-        if zero != 0 {
-            here(zero)
-        }
-        forget(scope)
-        if unused || !block(out) {
+        here(miss)
+        here(zero)
+        endArm(&mut m, scope)
+        if m.unused || !block(m.out) && types[m.out].kind != Ref {
             frame = mark
         }
         take(",")
@@ -908,15 +888,28 @@ func matchResult(t: usize, x: usize, want: usize, at: usize) -> usize {
     }
     dropAssigned(arms, pos)
     releaseFacts(before)
-    for i in 0..n {
-        here(exits[i])
+    if m.exits == 0 {
+        leavePC = pc
     }
+    here(m.exits)
     place = false
-    held = armHeld
-    if unused || out == 0 {
+    held = m.held
+    if m.unused || m.out == 0 {
         return Void
     }
-    return out
+    return m.out
+}
+
+// A name on its own takes every result. Someone who means a case forgot the
+// dot.
+func namesResult(set: usize) {
+    if is("Ok") || is("Errno") || is("Err") {
+        problem(join("KD2302 the name ", word(), join(" matches every result here: write .", word(), "")))
+    }
+    let s = errorSets[set]
+    for i in s.first..s.first + s.count {
+        namesVariant(errorMembers[i])
+    }
 }
 
 func holds(covered: []usize, code: usize) -> bool {

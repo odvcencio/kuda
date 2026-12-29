@@ -1365,6 +1365,30 @@ func sema_record_constructor(src: []u8, symbol: u32) -> bool {
 
 // Resolve unqualified named types and struct constructors after registration,
 // so forward references work. Generic applications have their own CST node.
+// Check what an assignment or a return at the current node lets out. If its
+// value holds blocks, this waits until the walk has left them.
+func sema_check_stored(src: []u8, di: u32, sym: u32) {
+    let nd = walk_node() as u32
+    let off = g_ast_stk_off[walk_depth]
+    if sym == safety_assign_sym {
+        let op = walk_child(1)
+        if ast_src_eq(src, op.st, op.en, "=") {
+            let lhs_n = sema_cst_child(nd, off, 0)
+            let rhs_n = sema_cst_child(nd, off, 2)
+            sema_check_assign_escape(src, di, lhs_n.nd, lhs_n.off, rhs_n.nd, rhs_n.off)
+        }
+        return
+    }
+    let ret_n = sema_cst_child(nd, off, 1)
+    if ret_n.nd == 0 {
+        return
+    }
+    let orig = sema_cst_expr_origin(src, ret_n.nd, ret_n.off, sema_fn_ret_slice, sema_fn_ret_borrow, 0, 0)
+    if orig != SEMA_ORIGIN_NONE {
+        sema_push_diag(3002, SEMA_SEV_ERROR, ret_n.st, di)
+    }
+}
+
 func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     var params: usize = 0
     let receiver = ast_kind[di] == AST_DECL_FN && (ast_flags[di] & AST_FLAG_RECEIVER) != 0
@@ -1396,6 +1420,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 if bparent == sema_if_sym || bparent == sema_match_arm_sym || bparent == sema_for_sym || bparent == sema_while_sym {
                     sema_arm_finish()
                 }
+                if bparent == sema_if_sym || bparent == sema_match_arm_sym {
+                    mt_leave_block(src, di)
+                }
                 for j in sema_call_scope[walk_depth]..sema_call_local_count {
                     if sema_owned[j] != 0 && sema_life[j] != 2 && !sema_deferred[j] {
                         sema_push_diag(3003, SEMA_SEV_ERROR, sema_call_locals[j].st, di)
@@ -1411,6 +1438,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 if sema_cond_depth > 0 {
                     sema_cond_depth -= 1
                 }
+            }
+            if (current == sema_return_sym || current == safety_assign_sym) && mt_blocks(walk_node() as u32, 0) {
+                sema_check_stored(src, di, current)
             }
             if current == safety_arena_sym {
                 sema_call_local_count = sema_arena_scope[walk_depth]
@@ -1603,12 +1633,8 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             }
         }
         if sym == safety_assign_sym {
-            let op = walk_child(1)
-            if ast_src_eq(src, op.st, op.en, "=") {
-                let base_off = g_ast_stk_off[walk_depth]
-                let lhs_n = sema_cst_child(walk_node() as u32, base_off, 0)
-                let rhs_n = sema_cst_child(walk_node() as u32, base_off, 2)
-                sema_check_assign_escape(src, di, lhs_n.nd, lhs_n.off, rhs_n.nd, rhs_n.off)
+            if !mt_blocks(walk_node() as u32, 0) {
+                sema_check_stored(src, di, sym)
             }
         }
         if sym == sema_return_sym {
@@ -1618,12 +1644,10 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 if slot < sema_call_local_count && sema_owned[slot] != 0 {
                     sema_consume(di, slot, result.st, true)
                 }
-                let ret_n = sema_cst_child(walk_node() as u32, g_ast_stk_off[walk_depth], 1)
-                sema_want = sema_tuple_type(src, fl_after(src, nd, "->"))
-                let orig = sema_cst_expr_origin(src, ret_n.nd, ret_n.off, sema_fn_ret_slice, sema_fn_ret_borrow, 0, 0)
-                sema_want = SEMA_WANT_ANY
-                if orig != SEMA_ORIGIN_NONE {
-                    sema_push_diag(3002, SEMA_SEV_ERROR, result.st, di)
+                if !mt_blocks(walk_node() as u32, 0) {
+                    sema_want = sema_tuple_type(src, fl_after(src, nd, "->"))
+                    sema_check_stored(src, di, sym)
+                    sema_want = SEMA_WANT_ANY
                 }
             }
         }
@@ -3176,6 +3200,11 @@ var sema_fld_nd: [1024]u32
 var sema_fld_off: [1024]u32
 
 func sema_struct_field_kind(src: []u8, lit_nd: u32, lit_off: u32, field_name: ChildSpan) -> u8 {
+    let made = mt_enum(src, lw_first[lit_nd])
+    if made != AST_SYM_NONE {
+        let data = mt_data(src, mt_variant(src, made, fl_text(src, lw_last[lw_first[lit_nd]])))
+        return mt_borrows(src, mt_field(src, data, src[field_name.st..field_name.en].as_str()))
+    }
     let si = sema_resolve_struct_decl(src, lit_nd, lit_off)
     guard si != AST_SYM_NONE else {
         return 0
@@ -3451,6 +3480,10 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
         return sema_cst_expr_origin(src, inner.nd, inner.off, allow_array_decay, allow_call_arena, depth + 1, sp_base)
     }
     if sym == g_sym_block {
+        if mt_origin[cur.nd as usize] != SEMA_ORIGIN_NONE {
+            sema_orig_depth = mt_origin_depth[cur.nd as usize]
+            return mt_origin[cur.nd as usize]
+        }
         let ks = cst_kids_start[cur.nd as usize]
         let kc = cst_kids_len[cur.nd as usize]
         var pos_off = cur.off
@@ -3521,8 +3554,8 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                 continue
             }
             if fnd != cur.nd && fsym == sema_match_arm_sym {
-                let body = sema_cst_child(fnd, foff, 2)
-                let orig = sema_cst_expr_origin(src, body.nd, body.off, allow_array_decay, allow_call_arena, depth + 1, sp)
+                let body = fl_after(src, fnd, "=>")
+                let orig = sema_cst_expr_origin(src, body, lw_start[body] - cst_pad[body], allow_array_decay, allow_call_arena, depth + 1, sp)
                 if orig != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_orig_depth > best_depth) {
                     best = orig
                     best_depth = sema_orig_depth
@@ -3726,6 +3759,29 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
             let held = lw_next[lw_next[callee]]
             return sema_cst_expr_origin(src, held, lw_start[held] - cst_pad[held], allow_array_decay, allow_call_arena, depth + 1, sp_base)
         }
+        let variant = mt_callee(src, cur.nd)
+        if variant != 0 {
+            // The value holds each argument, as a struct literal holds its fields.
+            let open = mt_data(src, variant)
+            var best = SEMA_ORIGIN_NONE
+            var level: u32 = 0
+            var index: usize = 0
+            var arg = lw_next[lw_next[callee]]
+            while arg != 0 && arg != lw_last[cur.nd] {
+                if fl_sym(arg) != g_ssym_comma {
+                    let kind = mt_lends(src, open, index, arg)
+                    let origin = sema_cst_expr_origin(src, arg, lw_start[arg] - cst_pad[arg], kind == 2, kind != 0, depth + 1, sp_base)
+                    if origin != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_orig_depth > level) {
+                        best = origin
+                        level = sema_orig_depth
+                    }
+                    index += 1
+                }
+                arg = lw_next[arg]
+            }
+            sema_orig_depth = level
+            return best
+        }
         let codec = fl_codec_call(src, cur.nd)
         if codec.arity != 0 {
             // Only data and scratch can back decoded text. A writer's
@@ -3861,9 +3917,9 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
         return sema_cst_expr_origin(src, base.nd, base.off, false, indexed, depth + 1, sp_base)
     }
     if sym == g_sym_identifier {
-        // A Result.Ok pattern borrows the success value of its subject.
+        // A name in a pattern borrows what the value of the match borrows.
         let subject = fl_receiver[cur.nd]
-        if sema_has_codecs && subject != 0 {
+        if subject != 0 {
             return sema_cst_expr_origin(src, subject, lw_start[subject] - cst_pad[subject], allow_array_decay, allow_call_arena, depth + 1, sp_base)
         }
         let slot = sema_local_index(src, ChildSpan.{ sym: sym, st: cur.st, en: en })
@@ -6574,7 +6630,7 @@ func fl_no_zero(src: []u8, named: u32, depth: u32) -> bool {
             }
             if value == 0 {
                 if first {
-                    return false
+                    return mt_no_zero(src, ch, depth)
                 }
             } else {
                 if fl_sym(value) != fl_int || fl_zero_text(fl_text(src, value)) {
@@ -6612,42 +6668,6 @@ func fl_require_fields(src: []u8, n: u32) {
             }
         }
         field = lw_next[field]
-    }
-}
-
-// Literal arms cannot cover every integer or string. Without a wildcard
-// or a binding arm the match used to yield zero for the missing cases.
-func fl_pattern_bits(src: []u8, pat: u32, depth: u32) -> u32 {
-    if depth >= 64 {
-        return 2
-    }
-    let sym = fl_sym(pat)
-    if sym == fl_or {
-        return fl_pattern_bits(src, lw_first[pat], depth + 1) | fl_pattern_bits(src, lw_last[pat], depth + 1)
-    }
-    if sym == g_sym_identifier || fl_text(src, pat) == "_" {
-        return 2
-    }
-    if sym == fl_int || sym == fl_float || sym == g_sym_string_lit {
-        return 1
-    }
-    return 0
-}
-
-func fl_literal_match(src: []u8, n: u32) {
-    var bits: u32 = 0
-    var arm = fl_child(n, fl_arm)
-    while arm != 0 && arm != lw_last[n] {
-        if fl_sym(arm) == fl_arm {
-            let one = fl_pattern_bits(src, lw_first[arm], 0)
-            if one == 1 || fl_text(src, lw_next[lw_first[arm]]) != "if" {
-                bits |= one
-            }
-        }
-        arm = lw_next[arm]
-    }
-    if bits == 1 {
-        fl_diag(2301, n)
     }
 }
 
@@ -7550,8 +7570,10 @@ func sema_flow(blob: []u8, src: []u8) {
         cost_target[i] = AST_SYM_NONE
         cost_receiver[i] = 0
         fl_receiver[i] = 0
+        mt_origin[i] = SEMA_ORIGIN_NONE
     }
     fl_is_negative = 0
+    mt_failing = 0
     fl_import_count = 0
     fl_globals = 0
     fl_constant_count = 0
@@ -8013,6 +8035,15 @@ func fl_cover(src: []u8, ty: u32, pat: u32, depth: u32) {
         fl_wild = true
         return
     }
+    if fl_sym(pat) == g_sym_identifier {
+        // A name takes every result. The name of a case lacks its dot.
+        let word = fl_text(src, pat)
+        if word == "Ok" || word == "Err" || word == "Errno" || mt_case(src, ty, word) {
+            mt_say(2302, pat, MT_ARM, "the name ", word, " takes every result, write a dot before it")
+        }
+        fl_wild = true
+        return
+    }
     var head = lw_first[pat]
     if head == 0 {
         head = pat
@@ -8188,6 +8219,10 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
     let goal = ty_take(n)
     if fl_in_drop && fl_blocked(text) {
         fl_diag(3106, n)
+    }
+    let made = mt_enum(src, name)
+    if made != AST_SYM_NONE && fl_find(src, lw_first[name]) == fl_count {
+        return mt_construct(src, n, name, made, goal)
     }
     var callee = AST_SYM_NONE
     var recv: FlowValue
@@ -8430,6 +8465,7 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
     let arms = isAlt || sym == fl_match
     let outer = fl_racing
     let direct = fl_stmt == n
+    let kept = mt_keeps(n, direct)
     var tested: u32 = 0
     var arm = fl_child(n, g_sym_block)
     if loop {
@@ -8456,9 +8492,11 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
         } else {
             subject = fl_visit(src, lw_next[lw_first[n]], false)
             fl_match_errors(src, n, subject.result)
-            if subject.result == 0 {
+            if subject.result == 0 && !mt_reference(src, n, subject.shape) {
                 fl_enum_match(src, n, subject.shape)
-                fl_literal_match(src, n)
+                if mt_subject(src, subject) == AST_SYM_NONE {
+                    mt_literals(src, n)
+                }
             }
             arm = fl_child(n, fl_arm)
         }
@@ -8510,22 +8548,14 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
             }
             if !isAlt {
                 fl_patterns(lw_first[arm], 0)
-                let pat = lw_first[arm]
-                let name = fl_child(pat, g_sym_identifier)
-                if sema_has_codecs && (fl_sym(subject.result) == g_ssym_call_expr || fl_sym(subject.result) == g_sym_err_union) && name != 0 && fl_text(src, lw_last[lw_first[pat]]) == "Ok" {
-                    var payload = subject
-                    if fl_sym(subject.result) == g_sym_err_union {
-                        payload = fl_value(src, lw_first[subject.result])
-                    }
-                    payload.result = 0
-                    fl_bind(name, payload, false)
-                    if fl_count > count {
-                        fl_vars[count].subject = lw_next[lw_first[n]]
-                    }
-                }
+                mt_names(src, lw_first[arm], subject, lw_next[lw_first[n]], 0)
             }
             if !isAlt && fl_text(src, lw_next[lw_first[arm]]) == "if" {
-                let _guard = fl_visit(src, lw_next[lw_next[lw_first[arm]]], false)
+                let test = lw_next[lw_next[lw_first[arm]]]
+                let ty = fl_scalar(src, fl_visit(src, test, false).shape)
+                if ty != "" && ty != "bool" && ty != "any" {
+                    fl_diag(2020, test)
+                }
             }
         }
         if sym == fl_for {
@@ -8551,7 +8581,13 @@ func fl_branches(src: []u8, n: u32, take: bool) -> FlowValue {
                 fl_facts(src, tested, arm == block, 0)
             }
         }
+        if kept {
+            mt_kept = body
+        }
         let branch = fl_visit(src, body, take)
+        if sym == fl_match && !kept {
+            mt_dropped(src, body, branch)
+        }
         fl_count = count
         if tested != 0 {
             let stops = fl_exited || !fl_falls(src, body, 0)
@@ -8695,13 +8731,16 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         let cleanup = fl_error_count
         let before = fl_count
         let known = fl_known_count
+        let around = mt_block
         var item = lw_next[first]
         while item != 0 && item != lw_last[n] {
             fl_guard_div(src, item, lw_next[item])
             fl_stmt = item
+            mt_block = n
             out = fl_visit(src, item, lw_next[item] == lw_last[n])
             item = lw_next[item]
         }
+        mt_block = around
         if !fl_exited {
             fl_finish(before)
         }
@@ -8859,11 +8898,13 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
     if (sym == g_ssym_field_expr || sym == g_ssym_scoped_ident) && fl_sym(first) == g_sym_identifier && fl_find(src, first) == fl_count {
         let di = fl_decl(src, first, SEMA_NS_TYPE)
         if di != AST_SYM_NONE && ast_kind[di] == AST_DECL_ENUM {
-            if fl_variant(src, first, fl_text(src, lw_last[n])) == 0 {
+            let variant = fl_variant(src, first, fl_text(src, lw_last[n]))
+            if variant == 0 {
                 fl_diag(2302, lw_last[n])
+            } else if n != mt_failing && mt_data(src, variant) != 0 {
+                mt_takes(src, di, variant, "", 0, n)
             }
-            out.shape = first
-            return out
+            return mt_made(src, di, first, ty_take(n))
         }
     }
     if sym == g_ssym_field_expr {
@@ -8927,6 +8968,10 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
     }
     if sym == g_ssym_struct_literal {
         let holder = ty_take(n)
+        let made = mt_enum(src, first)
+        if made != AST_SYM_NONE {
+            return mt_record(src, n, first, made, holder)
+        }
         var ch = lw_next[first]
         while ch != 0 {
             if fl_sym(ch) == fl_struct_field {
@@ -8994,6 +9039,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
                 fl_diag(3106, n)
             }
             fl_validate_fail(src, x)
+            mt_failing = x
         }
         if sym == sema_return_sym && fl_capture == 0 {
             ty_expect(x, ty_success(ty_of(src, fl_result)))
@@ -9519,6 +9565,15 @@ func fl_enum_arm(src: []u8, di: u32, pat: u32, guarded: bool, depth: u32) -> boo
     if fl_text(src, pat) == "_" {
         return !guarded
     }
+    if fl_sym(pat) == g_sym_identifier {
+        // A name takes every value. The name of a variant lacks its dot.
+        if mt_variant(src, di, fl_text(src, pat)) != 0 {
+            mt_say(2302, pat, MT_ARM, "the name ", fl_text(src, pat), " takes every value, write a dot before it")
+        } else if fl_package_name(src, lw_start[pat], lw_start[pat] + cst_size[pat]) != fl_globals {
+            fl_diag(2302, pat)
+        }
+        return !guarded
+    }
     let head = lw_first[pat]
     var variant = pat
     if head != 0 {
@@ -9533,8 +9588,9 @@ func fl_enum_arm(src: []u8, di: u32, pat: u32, guarded: bool, depth: u32) -> boo
     while item != 0 {
         if fl_sym(item) == g_sym_enum_variant && fl_text(src, fl_child(item, g_sym_identifier)) == fl_text(src, variant) {
             if fl_covered[item] {
-                fl_diag(2302, pat)
+                mt_say(2302, pat, MT_ARM, "an earlier arm takes ", fl_text(src, variant), "")
             }
+            mt_fits(src, di, item, pat)
             if !guarded {
                 fl_covered[item] = true
             }
@@ -9563,7 +9619,7 @@ func fl_enum_match(src: []u8, n: u32, shape: u32) {
         if fl_sym(arm) == fl_arm {
             let guarded = fl_text(src, lw_next[lw_first[arm]]) == "if"
             if wild {
-                fl_diag(2302, lw_first[arm])
+                mt_say(2302, lw_first[arm], MT_ARM, MT_LATE, "", "")
             } else if fl_enum_arm(src, di, lw_first[arm], guarded, 0) {
                 wild = true
             }
@@ -9576,7 +9632,7 @@ func fl_enum_match(src: []u8, n: u32, shape: u32) {
     variant = lw_first[root]
     while variant != 0 {
         if fl_sym(variant) == g_sym_enum_variant && !fl_covered[variant] {
-            fl_diag(2301, n)
+            mt_say(2301, n, "no arm for ", fl_text(src, fl_child(variant, g_sym_identifier)), "", "")
             return
         }
         variant = lw_next[variant]
@@ -9699,7 +9755,7 @@ const SEMA_MIXED: str = "incompatible operation: "
 
 // A note that starts so stands in place of the text of its code.
 func sema_note_alone(note: str) -> bool {
-    return note.starts_with(SEMA_MIXED)
+    return note.starts_with(SEMA_MIXED) || note.starts_with(MT_ARM) || note.starts_with(MT_VALUE)
 }
 
 func fl_bitwise(op: str) -> bool {
@@ -10863,6 +10919,9 @@ func fl_wire(src: []u8, di: u32) {
             if fl_sym(ty) == fl_array_type {
                 count = fl_decimal(fl_text(src, lw_next[lw_first[ty]]))
                 ty = lw_last[ty]
+            }
+            if mt_in_wire(src, ty) {
+                return
             }
             var width = fl_width(src, ty)
             if derive && width == 0 {

@@ -72,6 +72,22 @@ func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr {
 
 Keep `match` arms exhaustive; prefer explicit variants over catch-all `_ =>` unless intentionally discarding remaining cases.
 
+When a value is one of several things with different data, give each variant its data instead of a struct with a `kind` and the fields of every kind. The compiler then refuses a read of data that the kind does not have.
+
+```kuda
+// stdlib/toml.kd
+enum Number { Integer(i64), Real(f64) }
+
+func ReadFloat(raw: []u8) -> f64 ! TomlErr {
+    return match number(raw)? {
+        .Real(x) => x,
+        .Integer(_) => {
+            fail TomlErr.Syntax
+        },
+    }
+}
+```
+
 ## 4. `for..in` & Compound Assignment
 
 Use `for i in 0..n` for counted loops and `for x in xs` for slice iteration. Use compound operators (`+=`, `-=`, `|=`, `&=`) for updates.
