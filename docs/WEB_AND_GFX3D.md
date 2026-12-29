@@ -9,6 +9,7 @@ This page is for people who want to serve a web page, run Kuda code in a browser
 | Get a page that loads a WebAssembly module | [`kuda web-build`](#create-a-page-with-kuda-web-build) |
 | Handle clicks and change the page | [`--target=browser`](#write-browser-code-in-kuda) |
 | Draw triangles and meshes | [`x.scene3d`](#draw-a-3d-scene) |
+| Present a live GPU graph | [WebGPU with Selena](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | Write shaders | [Selena](#write-shaders) |
 | Get routes, sessions, live updates and deployment | [Shimu](#build-a-larger-app-with-shimu) |
 
@@ -501,7 +502,7 @@ kuda selena -o dist/material material.sel
 | `plan.json` | What your program needs to set up a pipeline: entry points, bindings, buffer layout, blending and depth |
 | `defaults.bin` | The uniform block with the default values of a `material` |
 
-If a file has several materials, choose one with `--material <name>`. A Kuda program can compile shaders with `selena.CompileShader` from `std.selena`; [`examples/selena/compile`](../examples/selena/compile/main.kd) shows it. This repository has no program that runs a compiled Selena shader on a GPU. Use the output in your own WebGPU or Metal code.
+If a file has several materials, choose one with `--material <name>`. A Kuda program can compile shaders with `selena.CompileShader` from `std.selena`; [`examples/selena/compile`](../examples/selena/compile/main.kd) shows it. Run a whole graph with the [WebGPU page target](SELENA_GRAPHS.md#open-a-graph-in-a-browser) or the [native Metal runtime](SELENA_GRAPHS.md#run-a-graph-on-metal).
 
 | Topic | Page |
 |---|---|

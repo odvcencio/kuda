@@ -135,6 +135,79 @@ shader slice. A graph can contain up to 64 passes. The graph source is
 limited to 128 KiB, and the CLI reads the graph and its shaders into a
 shared 6 MiB source buffer.
 
+## Open a graph in a browser
+
+Save this graph as `sky.sel`.
+
+```selena
+graph Sky(size: uvec2) {
+    uniform view: paint
+    pass show = render paint(view) -> color(swapchain)
+}
+```
+
+Put `paint.sel` beside it.
+
+```selena
+material Sky kind screen {
+    surface(screen) -> color { return vec3(0.12, 0.45, 0.72) }
+}
+```
+
+```sh
+kuda build --target=webgpu -o sky.html sky.sel
+```
+
+Open the new file in a browser with WebGPU and hardware acceleration.
+If the browser blocks WebGPU on local files, serve the file over HTTPS
+or localhost. The page embeds the linked graph, WGSL, data and player.
+It needs no network requests. Kuda compiles the
+[player](../stdlib/selena/browser/player.kd) with its browser backend.
+
+For a mesh or simulation, add `--assets directory`. The compiler reads
+only files named by the graph. Use little-endian binary blocks.
+
+| File | Contents |
+| --- | --- |
+| `vertices.bin` | Eight `f32` values per vertex for position, normal and UV. Omit it if a compute pass supplies every vertex buffer. |
+| `indices.bin` | Three `u32` indices per triangle for indexed draws |
+| `<name>.bin` | A required block for each `upload`. An optional override for a uniform, history or feedback buffer. Each block has the declared byte size. |
+
+A render uniform starts with identity transforms and the shader defaults
+unless you supply an override. The page keeps storage and feedback on
+the GPU. This target currently rejects external textures.
+
+### Animate a view
+
+Add `--motion motion.kd` to compile a numeric Kuda file to WebAssembly.
+The graph needs a uniform named `view`. Kuda checks the following signature
+and the exported memory when it builds the page.
+
+```kd
+func Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool
+```
+
+The function gets elapsed seconds, rotation in radians, a zoom factor
+and the same mutable block on each frame. Start with the layout of
+`view`, as listed by `kuda selena --plan paint.sel`. Return false to stop
+on an invalid block. Drag to turn, scroll to zoom and use Reset to return
+to time zero. With focus on the picture, use Space, the arrow keys,
+plus, minus and Home. The page starts paused for reduced motion.
+
+Append `?paused&size=1024` to inspect the first frame at a fixed resolution.
+Otherwise, the square canvas follows the display scale up to the graph's
+`maxSide`. Use `?count=8` for a graph with conditional passes. The default
+of zero skips those passes and uses their fallback buffers.
+
+The player compiles pipelines asynchronously and records reusable WebGPU
+render bundles. It keeps the mesh, pipelines, buffers and fixed targets
+across frames and rebuilds size-dependent views on resize. At most three
+frames can await completion. A full queue delays the next animation frame
+and preserves the latest input. Only a current canvas texture is presented.
+The same Selena bounds kernel checks indirect arguments on both platforms.
+Use zero for the first instance on adapters without
+[`indirect-first-instance`](https://www.w3.org/TR/webgpu/#indirect-first-instance).
+
 ## Run a graph on Metal
 
 To render a [cloisonné brooch](../examples/selena/metal/main.kd) on
@@ -172,6 +245,63 @@ to check actual pixel values, indirect draw ranges and GPU feedback.
 ```sh
 kuda run examples/selena/graph_tests
 ```
+
+### Keep GPU resources between frames
+
+For continuous rendering, compile the graph once. A `GraphSession` keeps
+the device, command queue, compiled pipelines, buffers and targets alive.
+The [offscreen example](../examples/selena/graph_tests/live.kd) exercises
+out-of-order collection. The [window example](../examples/selena/window_tests/main.kd)
+renders directly to a Metal layer and reads back a small feedback buffer.
+
+1. For offscreen work, call `OpenGraph` with a compiled graph, its stage
+   bytes, one `GraphFrame`, the initial bindings, one to three slots and an
+   empty session. Use `/gpu:rw`. The runtime copies the inputs. You may
+   release the caller's buffers after the call.
+2. For a window, call `OpenGraphWindow` and then `OpenWindowGraph`. Pass
+   the window handle immediately before the session. Both calls require
+   `/window:rw` and `/gpu:rw`. Use the main thread. One window can have
+   one attached session. `OpenGraphWindowMode` also supports
+   `WindowPassive` for a visible window without focus and `WindowHidden`
+   for testing. Combine either mode with `WindowLockAspect` to preserve
+   the aspect ratio.
+3. Mark each changing uniform or upload with `perFrame: true` at open.
+   Each `SubmitGraph` supplies exactly those blocks, in any order.
+   A successful result carries a ticket. Frame slots have separate input
+   storage and feedback. Submissions advance shared history in queue order.
+   A `once` pass runs on the first submission.
+4. Call `PollGraph` to check a ticket or `CollectGraph` to check and
+   release it in one call. Both return `GraphPending` until completion.
+   Pass empty pixel and feedback slices to discard outputs. An offscreen
+   capture needs exactly `width * height * 4` bytes for RGBA8. Window
+   sessions present BGRA8 directly and require an empty pixel slice.
+   Either path accepts 64 bytes for a declared feedback buffer.
+5. Call `CloseGraph` to drain outstanding submissions. Then call
+   `CloseGraphWindow` if you opened a window. Closing the window while
+   a session owns it returns `GraphBusy`.
+
+Poll the window with `PollGraphWindow` even when the queue is full.
+Skip minimized frames. On resize, drain and reopen the session with
+the new pixel dimensions. The gate count, mesh and texture extents stay
+fixed for the lifetime of the session. The current limits are eight
+sessions per process and 2,048 pixels per axis, subject to `maxSide`.
+
+Polling and collection never wait for GPU completion. If every frame
+slot is in use, submission returns `GraphBusy`. Collect a ticket and
+retry with the latest inputs. Window submission can still wait up to
+one second for a [Metal drawable](https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout).
+A collected ticket or a closed handle returns `GraphStale`. Use
+`GraphMessage` for a description of a status code.
+
+To test presentation on Apple Silicon macOS, run either command.
+
+```sh
+kuda run examples/selena/window_tests
+kuda run examples/selena/window_tests -- --visible
+```
+
+The first uses a hidden layer. The second briefly shows a window without
+taking focus. Both check depth feedback before and after a resize.
 
 ### Render a three-second loop
 

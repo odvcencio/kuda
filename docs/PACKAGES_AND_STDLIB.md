@@ -696,6 +696,11 @@ read them on the GPU. A final post pass produces RGBA8 pixels. See
 [running a graph on Metal](SELENA_GRAPHS.md#run-a-graph-on-metal) for a
 complete Kuda program and the frame layout.
 
+For live rendering, `OpenGraph` or `OpenWindowGraph` creates a persistent
+session. `SubmitGraph` returns a ticket for later polling and collection.
+See [persistent GPU resources](SELENA_GRAPHS.md#keep-gpu-resources-between-frames)
+for input lifetimes, backpressure and window resizing.
+
 ### Build and measure a solid with `std.selena`
 
 This program turns a section around the Z axis and computes the mass of a steel ring:

@@ -1,0 +1,167 @@
+#!/usr/bin/env -S kuda run
+
+// Build standalone pages with only the packaged compiler. No browser or
+// checkout assets are required. The mesh case exercises the draw guard.
+import (
+    std.path
+    std.wire
+)
+
+const (
+    screen = "graph Sky(size: uvec2) { uniform view: paint pass show = render paint(view) -> color(swapchain) }"
+    sky = "material Sky kind screen { surface(screen) -> color { return vec3(0.5) } }"
+    scene = """
+        graph Triangle(size: uvec2) {
+            uniform view: paint
+            buffer span: upload(u32, 1)
+            buffer poses: storage(vec4, 1)
+            buffer draws: storage(u32, 5)
+            resource z: textureDepth2d(size)
+            pass show = render paint(view) indirect(poses, draws, 1) -> color(swapchain), depth(z)
+            pass init = compute paint.place(frame: view, counts: span, rows: poses, args: draws) dispatch(1, 1, 1)
+        }
+        """
+    paint = """
+        compute {
+            struct Frame { mvp: mat4; normalMatrix: mat3; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read counts: []u32;
+            @group(0) @binding(2) storage read_write rows: []vec4;
+            @group(0) @binding(3) storage read_write args: []u32;
+            @workgroup(1) kernel place(gid: global_invocation_id) {
+                rows[gid.x] = vec4(0.0);
+                args[0u] = counts[0u];
+                args[1u] = 1u;
+                args[2u] = 0u;
+                args[3u] = 0u;
+                args[4u] = 0u;
+            }
+        }
+        material Paint {
+            instance pose: vec4
+            vertex(geo) -> vec4 { return mvp * vec4(geo.position + pose.xyz, 1.0) }
+            surface(geo) -> color { return vec3(1.0) }
+        }
+        """
+    motion = """
+        pkg motion
+        func Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool {
+            if view.len != 112 { return false }
+            let x = math.f32_bits((0.1 * math.sin(seconds + yaw + pitch) * zoom) as f32)
+            for i in 0..4 { view[48 + i] = (x >> ((8 * i) as u32)) as u8 }
+            return true
+        }
+        """
+)
+
+func fixture(root: []u8, name: str, mut buf: []mut u8) -> str {
+    let file = path.JoinInto(root, name.bytes(), buf) ?? b""
+    assert(file.len > 0)
+    return file.as_str()
+}
+
+func save(file: str, bytes: []u8) uses /fs:rw {
+    let r = fs.write_file(file, bytes)
+    assert(r.err == 0 && r.val == bytes.len)
+}
+
+func expect(bin: str, args: []str, code: i32, message: str) uses /proc:exec, /io/stderr:wo {
+    var output: [16384]u8
+    var n: usize
+    let r = proc.run(bin, args, b"", output, &mut n, 30000)
+    if r.err != 0 || r.val != code || (message != "" && !output[..n].as_str().contains(message)) {
+        eprintln("Expected exit {} and '{}', got {} (errno {})\n{}", code, message, r.val, r.err, output[..n].as_str())
+        assert(false)
+    }
+}
+
+func page(file: str, animated: bool) uses /fs:ro {
+    let mapped = fs.mmap_ro(file)
+    assert(mapped.err == 0)
+    defer fs.munmap(mapped.val)
+    let body = mapped.val.as_str()
+    assert(body.contains("id=\"graph\"") && body.contains("id=\"shader-paint\"") && body.contains("requestAdapter"))
+    assert(body.contains("id=\"motion\"") == animated)
+    assert(body.contains("id=\"motion\">AGFzbQ") == animated)
+    assert(body.contains("id=\"draw-guard\"") == animated)
+    assert(body.contains("id=\"input-span\">AwAAAA==") == animated)
+    assert(body.contains("id=\"mesh-vertices\"") == animated)
+    assert(body.contains("id=\"mesh-indices\">AAAAAAEAAAACAAAA") == animated)
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    assert(os.argc() == 2)
+    let bin = os.argv(1)
+    let mk = ["-d", "-t", "kudac-webgpu.XXXXXXXX"]
+    var dir: [4096]u8
+    var n: usize
+    let made = proc.run("/usr/bin/mktemp", mk, b"", dir, &mut n, 5000)
+    assert(made.err == 0 && made.val == 0 && n > 1 && dir[n - 1] == 10)
+    let root = dir[..n - 1]
+    var paths: [7][4096]u8
+    let graph = fixture(root, "scene.sel", paths[0][..])
+    let shader = fixture(root, "paint.sel", paths[1][..])
+    let kernel = fixture(root, "motion.kd", paths[2][..])
+    let mesh = fixture(root, "vertices.bin", paths[3][..])
+    let indices = fixture(root, "indices.bin", paths[4][..])
+    let span = fixture(root, "span.bin", paths[5][..])
+    let html = fixture(root, "page.html", paths[6][..])
+    let plain = ["build", "--target=webgpu", "-o", html, graph]
+    let animated = ["build", "--target=webgpu", "--assets", root.as_str(), "--motion", kernel, "-o", html, graph]
+    save(graph, screen.bytes())
+    save(shader, sky.bytes())
+    save(html, b"keep")
+    expect(bin, plain, 1, "new writable HTML")
+    let kept = fs.mmap_ro(html)
+    assert(kept.err == 0 && kept.val.as_str() == "keep")
+    fs.munmap(kept.val)
+    fs.unlink(html)
+    expect(bin, plain, 0, "")
+    page(html, false)
+    fs.unlink(html)
+    // Reuse the same output path after each rejected mesh or upload.
+    save(graph, scene.bytes())
+    save(shader, paint.bytes())
+    save(kernel, motion.bytes())
+    var vertices: [96]u8
+    var w = wire.NewByteWriter(vertices[..])
+    let xy = [-0.5, -0.5, 0.5, -0.5, 0.0, 0.5]
+    for i in 0..3 {
+        let row = [xy[2 * i], xy[2 * i + 1], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        for value in row {
+            assert(wire.WriteF32LE(&mut w, value as f32))
+        }
+    }
+    save(mesh, vertices[..])
+    var triangle: [12]u8
+    triangle[4] = 1
+    triangle[8] = 3
+    save(indices, triangle[..])
+    expect(bin, animated, 1, "mesh index outside")
+    assert(!fs.exists(html))
+    triangle[8] = 2
+    save(indices, triangle[..])
+    expect(bin, animated, 1, "span.bin")
+    assert(!fs.exists(html))
+    save(span, b"\x03")
+    expect(bin, animated, 1, "needs 4 bytes")
+    assert(!fs.exists(html))
+    save(span, b"\x03\x00\x00\x00")
+    expect(bin, animated, 0, "")
+    page(html, true)
+    fs.unlink(html)
+    // This has the same machine signature, but its slice is read-only.
+    save(kernel, b"pkg motion\nfunc Animate(t: f64, x: f64, y: f64, z: f64, view: []u8) -> bool { return view[0] == 0 }\n")
+    expect(bin, animated, 1, "must export func Animate")
+    assert(!fs.exists(html))
+    save(kernel, b"pkg motion\nfunc Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool { return unknown() }\n")
+    expect(bin, animated, 1, "motion kernel")
+    assert(!fs.exists(html))
+    let files = [graph, shader, kernel, mesh, indices, span]
+    for file in files {
+        fs.unlink(file)
+    }
+    let remove = [root.as_str()]
+    expect("/bin/rmdir", remove, 0, "")
+    println("PASS WebGPU export, animated indirect mesh, asset checks and output protection")
+}

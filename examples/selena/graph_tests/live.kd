@@ -1,0 +1,296 @@
+pkg graph_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+// Only the test harness waits. Applications can render other work while
+// PollGraph reports a pending ticket.
+func liveReady(session: &selena.GraphSession, ticket: usize) -> i32 uses /gpu:rw, /clock:ro {
+    let start = clock.mono_ns()
+    while clock.mono_ns() - start < 10000000000 {
+        let rc = selena.PollGraph(session, ticket)
+        if rc != selena.GraphPending {
+            return rc
+        }
+        clock.sleep_ms(1)
+    }
+    return selena.GraphPending
+}
+
+func liveCounter() -> bool uses /gpu:rw, /clock:ro, /io/stderr:wo {
+    var f: Fixture
+    guard counters(&mut f) else {
+        return false
+    }
+    let frame = selena.GraphFrame.{ width: width, height: height, count: 1 }
+    var values: [20]u8
+    var inputs: [3]selena.GraphBinding
+    counterInputs(values[..], inputs[..])
+    inputs[0].perFrame = true
+    var s: selena.GraphSession
+    let rc = selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..], 3, &mut s)
+    if rc != 0 {
+        eprintln("Open counter session failed with {}", selena.GraphMessage(rc))
+        return false
+    }
+    defer selena.CloseGraph(&mut s)
+    if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..], 1, &mut s) != selena.GraphBusy {
+        return false
+    }
+    if selena.SubmitGraph(&s, inputs[..0]).err != selena.GraphBindings || selena.SubmitGraph(&s, inputs[1..2]).err != selena.GraphBindings {
+        return false
+    }
+    var tickets: [4]usize
+    for i in 0..3 {
+        values[8] = (i + 1) as u8
+        let frameID = selena.SubmitGraph(&s, inputs[..1])
+        if frameID.err != 0 {
+            eprintln("Counter submit {} failed with {}", i, selena.GraphMessage(frameID.err))
+            return false
+        }
+        tickets[i] = frameID.val
+    }
+    if selena.SubmitGraph(&s, inputs[..1]).err != selena.GraphBusy {
+        return false
+    }
+    var image: [bytes]u8
+    var mailbox: [64]u8
+    image[0] = 97
+    mailbox[0] = 98
+    if selena.CollectGraph(&s, tickets[0], image[..bytes - 1], mailbox[..]) != selena.GraphExtent || selena.CollectGraph(&s, tickets[0], image[..], mailbox[..63]) != selena.GraphExtent {
+        return false
+    }
+    if selena.CollectGraph(&s, tickets[0], image[..], image[..64]) != selena.GraphInvalid || image[0] != 97 || mailbox[0] != 98 {
+        return false
+    }
+    // Reuse the third slot immediately, before collecting frames 1 and 2.
+    let order: [4]usize = [2, 0, 3, 1]
+    for i in order {
+        let id = tickets[i]
+        if liveReady(&s, id) != 0 || selena.PollGraph(&s, id) != 0 || selena.CollectGraph(&s, id, image[..], mailbox[..]) != 0 {
+            eprintln("Counter ticket {} did not complete", id)
+            return false
+        }
+        if selena.PollGraph(&s, id) != selena.GraphStale || selena.CollectGraph(&s, id, image[..], mailbox[..]) != selena.GraphStale {
+            return false
+        }
+        let n = (i + 1) as u32
+        var reader = wire.NewByteReader(mailbox[..])
+        if wire.ReadU32LE(&mut reader) != 3 * n || wire.ReadU32LE(&mut reader) != n * (n + 6) || wire.ReadU32LE(&mut reader) != 16 || wire.ReadU32LE(&mut reader) != 5 {
+            eprintln("Counter feedback does not match submission {}", n)
+            return false
+        }
+        if !pixel(image[..], 0, 0, 255, 0, 0) || !pixel(image[..], width - 1, height - 1, 0, 255, 0) {
+            return false
+        }
+        if i == 2 {
+            values[8] = 4
+            let next = selena.SubmitGraph(&s, inputs[..1])
+            if next.err != 0 || next.val == id {
+                return false
+            }
+            tickets[3] = next.val
+        }
+    }
+    return true
+}
+
+// Alter the same two source blocks immediately after each submission.
+// Their order differs from declaration order. Every slot must retain its
+// own copies while using the same pipelines and intermediate resources.
+func liveMaterials() -> bool uses /gpu:rw, /clock:ro, /io/stderr:wo {
+    var f: Fixture
+    guard pair(&mut f) else {
+        return false
+    }
+    let frame = selena.GraphFrame.{ width: width, height: height }
+    var first: [128]u8
+    var second: [128]u8
+    if !selena.GraphDefaults(&f.program, f.code[..], "first", first[..]) || !selena.GraphDefaults(&f.program, f.code[..], "second", second[..]) {
+        return false
+    }
+    var inputs = [selena.GraphBinding.{ name: "second", bytes: second[..], perFrame: true }, selena.GraphBinding.{ name: "first", bytes: first[..], perFrame: true }]
+    var s: selena.GraphSession
+    if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..], 2, &mut s) != 0 {
+        return false
+    }
+    defer selena.CloseGraph(&mut s)
+    inputs[1].name = "second"
+    if selena.SubmitGraph(&s, inputs[..]).err != selena.GraphBindings {
+        return false
+    }
+    inputs[1].name = "first"
+    inputs[0].bytes = second[..127]
+    if selena.SubmitGraph(&s, inputs[..]).err != selena.GraphBindings {
+        return false
+    }
+    inputs[0].bytes = second[..]
+    var ids: [2]usize
+    for i in 0..2 {
+        for j in 112..124 {
+            first[j] = 0
+            second[j] = 0
+        }
+        var a = wire.NewByteWriter(first[112 + 4 * i..])
+        var b = wire.NewByteWriter(second[120 - 4 * i..])
+        if !wire.WriteF32LE(&mut a, 1.0) || !wire.WriteF32LE(&mut b, 1.0) {
+            return false
+        }
+        let ticket = selena.SubmitGraph(&s, inputs[..])
+        if ticket.err != 0 {
+            return false
+        }
+        ids[i] = ticket.val
+    }
+    var image: [bytes]u8
+    for step in 0..2 {
+        let ticket = ids[1 - step]
+        if liveReady(&s, ticket) != 0 || selena.CollectGraph(&s, ticket, image[..], first[..0]) != 0 {
+            return false
+        }
+        for i in 0..width * height {
+            let x = i % width
+            let y = i / width
+            if step == 0 {
+                if !pixel(image[..], x, y, 0, 255, 0) {
+                    return false
+                }
+            } else if x < width / 2 {
+                if !pixel(image[..], x, y, 255, 0, 0) {
+                    return false
+                }
+            } else if !pixel(image[..], x, y, 0, 0, 255) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func liveIndirect() -> bool uses /gpu:rw, /clock:ro, /io/stderr:wo {
+    var f: Fixture
+    var vertices: [128]u8
+    var indices: [24]u8
+    guard bounds(&mut f) && triangleMesh(vertices[..], indices[..]) else {
+        return false
+    }
+    indices[12] = 1
+    indices[16] = 2
+    indices[20] = 3
+    let frame = selena.GraphFrame.{ width: width, height: height, vertices: vertices[..], indices: indices[..] }
+    var mode: [4]u8
+    let inputs = [selena.GraphBinding.{ name: "mode", bytes: mode[..], perFrame: true }]
+    var s: selena.GraphSession
+    if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..], 3, &mut s) != 0 {
+        return false
+    }
+    defer selena.CloseGraph(&mut s)
+    var ids: [3]usize
+    for i in 0..3 {
+        mode[0] = (i + 2) as u8
+        let id = selena.SubmitGraph(&s, inputs[..])
+        if id.err != 0 {
+            return false
+        }
+        ids[i] = id.val
+    }
+    // Only the second command has an invalid signed base vertex. The
+    // third submission must not clear its pending validation result.
+    var image: [bytes]u8
+    var words: [64]u8
+    image[0] = 92
+    words[0] = 93
+    if liveReady(&s, ids[2]) != 0 || selena.PollGraph(&s, ids[1]) != selena.GraphIndirect || selena.CollectGraph(&s, ids[1], image[..], words[..]) != selena.GraphIndirect {
+        return false
+    }
+    if image[0] != 92 || words[0] != 93 || selena.PollGraph(&s, ids[1]) != selena.GraphStale {
+        return false
+    }
+    if selena.CollectGraph(&s, ids[2], image[..], words[..]) != 0 || words[0] != 3 || !pixel(image[..], 4, 3, 255, 255, 0) {
+        return false
+    }
+    let copy = s
+    let pending = selena.SubmitGraph(&s, inputs[..])
+    if pending.err != 0 || selena.CloseGraph(&mut s) != 0 || selena.CloseGraph(&mut s) != selena.GraphStale {
+        return false
+    }
+    if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..], 1, &mut s) != 0 || selena.SubmitGraph(&copy, inputs[..]).err != selena.GraphStale {
+        return false
+    }
+    if selena.PollGraph(&s, ids[0]) != selena.GraphStale || selena.PollGraph(&copy, pending.val) != selena.GraphStale {
+        return false
+    }
+    let fresh = selena.SubmitGraph(&s, inputs[..])
+    return fresh.err == 0 && liveReady(&s, fresh.val) == 0 && selena.CollectGraph(&s, fresh.val, image[..0], words[..]) == 0 && words[0] == 1
+}
+
+func liveCleanup(mut sessions: []mut selena.GraphSession) uses /gpu:rw {
+    for i in 0..sessions.len {
+        if sessions[i].handle != 0 {
+            selena.CloseGraph(&mut sessions[i])
+        }
+    }
+}
+
+// Saturate the pool with two-pixel surfaces. A failed ninth open must
+// leave every live session usable and release its temporary reservation.
+func livePool() -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    let source = "graph Tiny(size: uvec2) { uniform view: base pass draw = render base(view) -> color(swapchain) }"
+    let shaders = [selena.GraphShader.{ alias: "base", source: baseShader }]
+    if !link(&mut f, source, shaders[..]) {
+        return false
+    }
+    let frame = selena.GraphFrame.{ width: 2, height: 1 }
+    var sessions: [9]selena.GraphSession
+    var inputs: [1]selena.GraphBinding
+    defer liveCleanup(sessions[..])
+    for i in 0..8 {
+        if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..0], 1, &mut sessions[i]) != 0 {
+            return false
+        }
+    }
+    if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..0], 1, &mut sessions[8]) != selena.GraphBusy || sessions[8].handle != 0 {
+        return false
+    }
+    let expired = sessions[0]
+    let prior = selena.SubmitGraph(&sessions[0], inputs[..0])
+    if prior.err != 0 || selena.CloseGraph(&mut sessions[0]) != 0 || selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..0], 1, &mut sessions[8]) != 0 {
+        return false
+    }
+    if selena.PollGraph(&sessions[8], prior.val) != selena.GraphStale || selena.SubmitGraph(&expired, inputs[..0]).err != selena.GraphStale {
+        return false
+    }
+    // Session creation must not keep the caller's shader code alive.
+    for i in 0..f.program.bytes {
+        f.code[i] = 0
+    }
+    for i in 1..9 {
+        if selena.SubmitGraph(&sessions[i], inputs[..0]).err != 0 || selena.CloseGraph(&mut sessions[i]) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func liveGraphs() -> bool uses /gpu:rw, /clock:ro, /io/stderr:wo {
+    if !livePool() {
+        eprintln("Live graph session exhaustion or recovery failed.")
+        return false
+    }
+    if !liveCounter() {
+        eprintln("Live graph history, snapshots or ticket lifecycle failed.")
+        return false
+    }
+    if !liveMaterials() {
+        eprintln("Live graph uniform updates or pixel collection failed.")
+        return false
+    }
+    if !liveIndirect() {
+        eprintln("Live graph indirect validation or stale handle check failed.")
+        return false
+    }
+    return true
+}
