@@ -157,7 +157,9 @@ tone maps and encodes the final 1024 × 1024 image. The intermediate
 textures occupy 52 MiB.
 
 Use `--verify` alone to check the draw, shadow, post samples, camera and
-instance updates without saving an image. On a machine without Metal,
+instance updates without saving an image. The program submits four frames
+together. They share the mesh, shadow map, transient textures and pipelines.
+On a machine without Metal,
 `kuda test examples/selena/metal` checks the mesh, schedule, uniforms
 and application bindings. To build a Mac executable from another host,
 run `kuda build --platform=darwin/arm64 -o brooch examples/selena/metal`.
@@ -223,7 +225,7 @@ distinct pipeline once for that call, uploads inputs, and allocates one
 texture per physical slot. One command buffer per frame runs compute,
 draw and post passes in schedule order. GPU-generated instance and draw
 buffers stay on the device between passes. The call waits for completion
-and copies the last display image into the caller's tightly packed,
+and by default copies the last display image into the caller's tightly packed,
 top-down RGBA8 buffer. It opens no window. To save display-ready sRGB
 codes, use [EncodePngRGBA8](SELENA_FILM.md#save-a-display-ready-gpu-frame).
 
@@ -235,6 +237,7 @@ codes, use [EncodePngRGBA8](SELENA_FILM.md#save-a-display-ready-gpu-frame).
 | `vertices`, `indices` | One shared mesh. A vertex has eight little-endian floats for position, normal and UV. Each triangle has three little-endian u32 indices. A pass with `vertices(buffer)` takes its vertex stream from that graph buffer. |
 | `count` | Zero skips `when` passes. A positive count enables them and sets their direct instance range. Leave it zero when the graph has no gate. |
 | `repeats` | Zero or one for a single frame, up to 256 to advance the same simulation before readback |
+| `captureAll` | Return one image per frame in chronological order. The default returns only the final image. |
 | `GraphBinding` | One entry per required upload or external texture, plus optional uniform overrides and history seeds. Each entry uses the declaration's name. |
 
 Supply the exact declared byte size for each block. With no override,
@@ -247,6 +250,29 @@ A storage buffer starts at zero. History and feedback buffers keep their
 writes between repeats. A `once` pass runs only on the first frame of the
 call. To read the final 16 feedback words, pass a separate 64-byte output
 slice as the last argument of `RenderGraphWithFeedback` after the pixels.
+
+### Change the camera or uploads between frames
+
+Set `perFrame: true` on a uniform or upload binding and supply one complete
+block per frame in a single byte slice. This includes `mapped` uploads.
+With zero repeats, supply one block. The encoder advances the binding by
+the declared block size each frame. History seeds and external textures
+are static. Budget separately for the extra upload blocks and display
+surfaces when batching frames.
+
+For example, the [brooch program](../examples/selena/metal/main.kd) packs
+four views and four index ranges. The second index range draws nothing,
+the third view changes the placement angle, and the fourth tilts the camera.
+It sets `repeats: 4, captureAll: true` and supplies room for four RGBA8
+images. For 1024 × 1024 frames this needs a 16 MiB output slice and
+16 MiB of display surfaces on the GPU. The application receives the
+images only after all four frames succeed. A later error leaves the
+entire output slice unchanged. The optional feedback still describes the
+last frame.
+
+For a simulation where only the last frame matters, leave `captureAll`
+off. All the frames reuse a single display surface and the output size
+is `4 * width * height` bytes.
 
 ### Generate draws in a compute shader
 

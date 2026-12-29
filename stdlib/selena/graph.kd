@@ -17,6 +17,7 @@ func CompileNativeGraph(source: str, shaders: []GraphShader, mut data: []mut u8,
 // Mesh records are position.xyz, normal.xyz and uv.xy in little-endian
 // f32, followed in a separate stream by little-endian u32 triangle indices.
 // A zero count skips when(count) passes. Zero repeats means one frame.
+// captureAll returns consecutive RGBA frames instead of the last one.
 struct GraphFrame {
     width: usize,
     height: usize,
@@ -24,15 +25,18 @@ struct GraphFrame {
     indices: []u8,
     count: usize,
     repeats: usize,
+    captureAll: bool,
 }
 
 // Supply uploads, uniform overrides or external textures by graph name.
 // Only textures specify width and height. Rows are tightly packed.
+// A perFrame uniform or upload holds one complete block per repetition.
 struct GraphBinding {
     name: str,
     bytes: []u8,
     width: usize,
     height: usize,
+    perFrame: bool,
 }
 
 // Copy a complete uniform block including the default transform matrices.
@@ -149,7 +153,7 @@ func graphBinding(q: &mut GraphPacket, inputs: []GraphBinding, name: str) -> usi
     return inputs.len
 }
 
-func graphBuffer(q: &mut GraphPacket, inputs: []GraphBinding, name: str, index: usize, size: usize, required: bool, defaults: []u8) -> bool {
+func graphBuffer(q: &mut GraphPacket, inputs: []GraphBinding, name: str, index: usize, size: usize, required: bool, defaults: []u8, frames: usize) -> bool {
     let i = graphBinding(q, inputs, name)
     if i == inputs.len {
         if required {
@@ -157,7 +161,14 @@ func graphBuffer(q: &mut GraphPacket, inputs: []GraphBinding, name: str, index: 
         }
         q.inputs[index] = defaults
     } else {
-        if inputs[i].bytes.len != size || inputs[i].width != 0 || inputs[i].height != 0 {
+        var expected = size
+        if inputs[i].perFrame {
+            if frames == 0 {
+                return false
+            }
+            expected *= frames
+        }
+        if inputs[i].bytes.len != expected || inputs[i].width != 0 || inputs[i].height != 0 {
             return false
         }
         q.inputs[index] = inputs[i].bytes
@@ -186,10 +197,11 @@ func graphBuffers(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: 
     q.inputs[1] = frame.indices
     graphWord(q, frame.vertices.len)
     graphWord(q, frame.indices.len)
+    let frames = math.max(1usize, frame.repeats)
     for i in 0..g.uniformCount {
         let stage = &native.stages[native.uniformStages[i]]
         let block = data[stage.defaultOffset..stage.defaultOffset + stage.uniformBytes]
-        if !graphBuffer(q, inputs, g.uniforms[i].id, 2 + i, block.len, false, block) {
+        if !graphBuffer(q, inputs, g.uniforms[i].id, 2 + i, block.len, false, block, frames) {
             return GraphBindings
         }
     }
@@ -206,7 +218,12 @@ func graphBuffers(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: 
             q.feedback = slot
         }
         if b.upload || b.history {
-            if !graphBuffer(q, inputs, b.id, slot, b.bytes, b.upload, data[0..0]) {
+            let updates = if b.upload {
+                frames
+            } else {
+                0usize
+            }
+            if !graphBuffer(q, inputs, b.id, slot, b.bytes, b.upload, data[0..0], updates) {
                 return GraphBindings
             }
         } else {
@@ -285,7 +302,7 @@ func graphTargets(q: &mut GraphPacket, g: &shader.Graph, frame: &GraphFrame, inp
         } else {
             4
         }
-        if t.bytes.len != t.width * t.height * texel {
+        if t.perFrame || t.bytes.len != t.width * t.height * texel {
             return GraphBindings
         }
         q.textures[id] = q.targets
@@ -436,14 +453,21 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
         return GraphInvalid
     }
     let g = &native.graph
-    if g.maxSide > 2048 || frame.width == 0 || frame.height == 0 || frame.width > g.maxSide || frame.height > g.maxSide || pixels != 4 * frame.width * frame.height || frame.repeats > 256 {
+    if g.maxSide > 2048 || frame.width == 0 || frame.height == 0 || frame.width > g.maxSide || frame.height > g.maxSide || frame.repeats > 256 {
+        return GraphExtent
+    }
+    var captures: usize = 1
+    if frame.captureAll {
+        captures = math.max(1usize, frame.repeats)
+    }
+    if pixels != 4 * frame.width * frame.height * captures {
         return GraphExtent
     }
     if (g.gate == "" && frame.count != 0) || (g.gateLimit > 0 && frame.count > g.gateLimit) {
         return GraphExtent
     }
     q.buffers = 2 + g.uniformCount + g.bufferCount
-    q.n = 10
+    q.n = 11
     let buffers = graphBuffers(q, native, data, frame, inputs)
     if buffers != 0 {
         return buffers
@@ -489,7 +513,7 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
     if q.n >= q.words.len || passes == 0 {
         return GraphInvalid
     }
-    q.words[0] = 0x3147464b
+    q.words[0] = 0x3247464b // KFG2 adds the number of captured display surfaces.
     q.words[1] = frame.width as u32
     q.words[2] = frame.height as u32
     q.words[3] = math.max(1usize, frame.repeats) as u32
@@ -499,6 +523,7 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
     q.words[7] = q.feedback as u32
     q.words[8] = g.uniformCount as u32
     q.words[9] = native.guardBytes as u32
+    q.words[10] = captures as u32
     return 0
 }
 

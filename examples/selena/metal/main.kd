@@ -20,9 +20,9 @@ var program: selena.NativeGraph
 
 var data: [131072]u8
 
-var picture: [frameBytes]u8
-
-var scratch: [workspace]u8
+// The reference and the three comparison frames share one submission.
+// Reuse the comparison region for PNG output after verification.
+var picture: [4 * frameBytes]u8
 
 func compileScene(graph: str, enamel: str, shadow: str, resolve: str, out: &mut selena.GraphOutput) -> bool {
     var shaders: [3]selena.GraphShader
@@ -56,16 +56,28 @@ func parameters(camera: f64, spin: f64, count: usize, mut view: []mut u8, mut sp
     return wire.WriteU32LE(&mut w, 0) && wire.WriteU32LE(&mut w, count as u32)
 }
 
-func draw(camera: f64, spin: f64, count: usize, mut rgba: []mut u8) -> bool uses /gpu:rw, /io/stderr:wo {
-    var view: [viewBytes]u8
-    var span: [8]u8
-    if !parameters(camera, spin, count, view[..], span[..]) {
-        eprintln("Invalid view layout or index range.")
-        return false
+func draw(verify: bool) -> bool uses /gpu:rw, /io/stderr:wo {
+    let count = indices.len / 4
+    let cameras = [tilt, tilt, tilt, -tilt]
+    let rotations = [0.0, 0.0, 0.29, 0.0]
+    let sizes = [count, 0, count, count]
+    var view: [4 * viewBytes]u8
+    var span: [32]u8
+    var frames: usize = 1
+    if verify {
+        frames = 4
     }
-    let frame = selena.GraphFrame.{ width: side, height: side, vertices: vertices[..], indices: indices[..] }
-    let inputs = [selena.GraphBinding.{ name: "view", bytes: view[..] }, selena.GraphBinding.{ name: "span", bytes: span[..] }]
-    let result = selena.RenderGraph(&program, data[..], &frame, inputs[..], rgba)
+    for i in 0..frames {
+        let v = i * viewBytes
+        let s = i * 8
+        if !parameters(cameras[i], rotations[i], sizes[i], view[v..v + viewBytes], span[s..s + 8]) {
+            eprintln("Invalid view layout or index range.")
+            return false
+        }
+    }
+    let frame = selena.GraphFrame.{ width: side, height: side, vertices: vertices[..], indices: indices[..], repeats: frames, captureAll: verify }
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: view[..frames * viewBytes], perFrame: true }, selena.GraphBinding.{ name: "span", bytes: span[..frames * 8], perFrame: true }]
+    let result = selena.RenderGraph(&program, data[..], &frame, inputs[..], picture[..frames * frameBytes])
     if result.err != 0 {
         eprintln("{}", selena.GraphMessage(result.err))
         return false
@@ -75,7 +87,7 @@ func draw(camera: f64, spin: f64, count: usize, mut rgba: []mut u8) -> bool uses
 
 func save(path: str) -> bool uses /fs:rw {
     // Preserve the post pass's sRGB bytes and reuse the verification frame.
-    let size = selena.EncodePngRGBA8(side, side, picture[..], scratch[..])
+    let size = selena.EncodePngRGBA8(side, side, picture[..frameBytes], picture[frameBytes..frameBytes + workspace])
     if size == 0 {
         return false
     }
@@ -83,7 +95,7 @@ func save(path: str) -> bool uses /fs:rw {
     if file.err != 0 {
         return false
     }
-    let result = fs.pwrite(file.val, 0, scratch[0..size])
+    let result = fs.pwrite(file.val, 0, picture[frameBytes..frameBytes + size])
     fs.close(file.val)
     if result.err != 0 || result.val != size {
         fs.unlink(path)
@@ -112,10 +124,11 @@ func main() -> i32 uses /gpu:rw, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             eprintln("line {}: {}", out.line, out.message[..out.messageBytes].as_str())
             return 1
         }
-        guard mesh() && draw(tilt, 0.0, indices.len / 4, picture[..]) else {
+        let verify = os.argc() == 3 || os.argv(1) == "--verify"
+        guard mesh() && draw(verify) else {
             return 1
         }
-        if (os.argc() == 3 || os.argv(1) == "--verify") && !verifyFrames() {
+        if verify && !verifyFrames() {
             eprintln("GPU frame verification failed.")
             return 1
         }
