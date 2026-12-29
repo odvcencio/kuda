@@ -1,0 +1,575 @@
+#!/usr/bin/env -S kuda run
+
+// Compile each program with the supplied standalone compiler. Check byte
+// layouts as well as values, so symmetric writer and reader bugs fail too.
+const jsonProgram = """
+    pkg app
+    import std.json
+
+    enum Shade : u8 { Dark = 1, Light = 7 }
+
+    @derive(Json)
+    struct Numbers {
+        active: bool, a: i8, b: i16, c: i32, d: i64, e: isize,
+        f: u8, g: u16, h: u32, i: u64, j: usize, x: f32, y: f64,
+    }
+
+    @derive(Json)
+    struct Row {
+        values: Numbers, raw: []u8, title: str, samples: [2]i16,
+        shade: Shade, count: ?u8,
+    }
+
+    @derive(Json)
+    struct Sample { a: [2]u8, ratio: f32, shade: Shade }
+
+    @derive(Json)
+    struct Key {
+        @json("id") n: u8,
+        @json(skip) cache: u8,
+        @json("note", omitempty) note: str,
+        @json(omitempty) key: ?u16,
+    }
+
+    @assert_fact(allocates == none)
+    func main() -> i32 ! json.JsonErr {
+        var out: [1024]u8
+        var key = Key.{ n: 42, cache: 1 }
+        let small = key.ToJson(out[..]) ?? b""
+        assert(small == b"{\\"id\\":42}")
+        let first = KeyFromJson(small)?
+        assert(first.n == 42 && first.cache == 0 && first.note == "" && !first.key.has_val)
+        assert(match key.ToJson(out[..small.len - 1]) { json.JsonWriteErr.Short => true, _ => false, })
+        key.note = "test"
+        key.key = some(777)
+        assert((key.ToJson(out[..]) ?? b"") == b"{\\"id\\":42,\\"note\\":\\"test\\",\\"key\\":777}")
+        let reordered = KeyFromJson(b"{\\"note\\":\\"\\\\uD83D\\\\uDE80\\",\\"key\\":8,\\"\\\\u0069d\\":1}")?
+        assert(reordered.n == 1 && reordered.note == "\\xf0\\x9f\\x9a\\x80" && (reordered.key ?? 0) == 8)
+        assert(!(KeyFromJson(b"{\\"key\\":null,\\"id\\":1}")?).key.has_val)
+        let numbers = Numbers.{ active: true, a: -128, b: -32000, c: -123456789, d: -9000000000000000000, e: -17, f: 255, g: 65535, h: 4294967295, i: 18446744073709551615u64, j: 123, x: -1.25, y: 2.5 }
+        let row = Row.{ values: numbers, raw: b"\\\\\\"\\n", title: "a\\tb", samples: [-1, 2], shade: Shade.Light, count: some(9) }
+        let data = row.ToJson(out[..]) ?? b""
+        let got = RowFromJson(data)?
+        let v = got.values
+        assert(v.active && v.a == numbers.a && v.b == numbers.b && v.c == numbers.c && v.d == numbers.d && v.e == numbers.e)
+        assert(v.f == numbers.f && v.g == numbers.g && v.h == numbers.h && v.i == numbers.i && v.j == numbers.j)
+        assert(v.x == numbers.x && v.y == numbers.y && got.raw == row.raw && got.title == row.title)
+        assert(got.samples[0] == -1 && got.samples[1] == 2 && got.shade == Shade.Light && (got.count ?? 0) == 9)
+        var scratch: [6]u8
+        let saved = RowFromJsonInto(data, scratch[..])?
+        assert(saved.raw == row.raw && saved.title == row.title)
+        assert(RowFromJsonInto(data, scratch[..1]).err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1,}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1} []").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1,\\"id\\":2}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1,\\"\\\\u0069d\\":2}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1,\\"other\\":2}").err != 0)
+        assert(KeyFromJson(b"{}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":true}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":256}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":-1}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":18446744073709551616}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1,\\"note\\":\\"\\\\ud800\\"}").err != 0)
+        assert(KeyFromJson(b"{\\"id\\":1,\\"note\\":\\"\\xff\\"}").err != 0)
+        assert(SampleFromJson(b"{\\"a\\":[1,2],\\"ratio\\":1e309,\\"shade\\":1}").err != 0)
+        let valid = SampleFromJson(b"{\\"a\\":[1,2],\\"ratio\\":0.5,\\"shade\\":1}")?
+        assert(valid.ratio == 0.5 && valid.shade == Shade.Dark)
+        assert(SampleFromJson(b"{\\"a\\":[1],\\"ratio\\":0.5,\\"shade\\":1}").err != 0)
+        assert(SampleFromJson(b"{\\"a\\":[1,2,3],\\"ratio\\":0.5,\\"shade\\":1}").err != 0)
+        assert(SampleFromJson(b"{\\"a\\":[1,2],\\"ratio\\":1e40,\\"shade\\":1}").err != 0)
+        assert(SampleFromJson(b"{\\"a\\":[1,2],\\"ratio\\":0.5,\\"shade\\":2}").err != 0)
+        assert(SampleFromJson(b"{\\"a\\":[1,2],\\"ratio\\":0.5,\\"shade\\":257}").err != 0)
+        for i in 0..data.len { assert(RowFromJson(data[..i]).err != 0) }
+        for i in 0..data.len { assert(row.ToJson(out[..i]).err != 0) }
+        var invalid = numbers
+        invalid.y = math.f64_from_bits(0x7ff0000000000000)
+        assert(invalid.ToJson(out[..]).err != 0)
+        key.note = "\\xff"
+        assert(key.ToJson(out[..]).err != 0)
+        return 0
+    }
+    """
+
+const xmlProgram = """
+    pkg app
+    import std.xml
+
+    enum Level : u8 { Low = 1, High = 3 }
+
+    @derive(Xml)
+    struct Child { ok: bool, score: f32 }
+
+    @derive(Xml)
+    struct Item {
+        @xml("caption") name: []u8,
+        @xml(attr) @xml("key") id: str,
+        @xml(skip) cache: u8,
+        samples: [2]i16, child: Child, limit: ?u8, level: Level,
+    }
+
+    @derive(Xml)
+    struct Entry { @xml(attr) n: u8, title: str }
+
+    @derive(Xml)
+    struct Node { @xml(attr) id: ?u8, node: Entry }
+
+    @assert_fact(allocates == none)
+    func main() -> i32 ! xml.XmlErr {
+        var out: [512]u8
+        var item = Item.{ name: b"a<b>", id: "\\"&'", cache: 9, samples: [-2, 4], child: Child.{ ok: true, score: 1.5 }, limit: some(7), level: Level.High }
+        let data = item.ToXml(b"row", out[..]) ?? b""
+        assert(str.contains(data.as_str(), "<row key=\\"&quot;&amp;&apos;\\"><caption>a&lt;b&gt;</caption>"))
+        assert(!str.contains(data.as_str(), "cache"))
+        let got = ItemFromXml(data, b"row")?
+        assert(got.name == item.name && got.id == item.id && got.cache == 0)
+        assert(got.samples[0] == -2 && got.samples[1] == 4 && got.child.ok && got.child.score == 1.5)
+        assert((got.limit ?? 0) == 7 && got.level == Level.High)
+        for i in 0..data.len { assert(ItemFromXml(data[..i], b"row").err != 0) }
+        for i in 0..data.len { assert(item.ToXml(b"row", out[..i]).err != 0) }
+        let restored = item.ToXml(b"row", out[..]) ?? b""
+        assert(restored.len == data.len)
+        assert(ItemFromXml(data, b"other").err != 0)
+        assert(match item.ToXml(b"row", out[..data.len - 1]) { xml.XmlErr.Short => true, _ => false, })
+        item.limit = none
+        let second = item.ToXml(b"row", out[..]) ?? b""
+        let absent = ItemFromXml(second, b"row")?
+        assert(!absent.limit.has_val)
+        let doc = b"<r n='7'><title>&amp;&#65;</title></r>"
+        var scratch: [2]u8
+        let named = EntryFromXmlInto(doc, b"r", scratch[..])?
+        assert(named.n == 7 && named.title == "&A")
+        assert(EntryFromXmlInto(doc, b"r", scratch[..1]).err != 0)
+        let literal = b"<r n='1'><title><![CDATA[a&b]]></title></r>"
+        assert(EntryFromXmlInto(literal, b"r", scratch[..0])?.title == "a&b")
+        let split = b"<r n='1'><title>a<!--x-->b</title></r>"
+        assert(EntryFromXmlInto(split, b"r", scratch[..])?.title == "ab")
+        let chunks = b"<r n='1'><title>a&amp;<!--x--><![CDATA[&b]]></title></r>"
+        var joined: [4]u8
+        assert(EntryFromXmlInto(chunks, b"r", joined[..])?.title == "a&&b")
+        assert(match EntryFromXmlInto(chunks, b"r", joined[..3]) { xml.XmlErr.Short => true, _ => false, })
+        assert(EntryFromXml(b"<r n='1'><title>a<title>b</title></title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title><![CDATA[unfinished</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>a<!--x-->b", b"r").err != 0)
+        var nested = Node.{ node: Entry.{ n: 3, title: "x" } }
+        let plain = nested.ToXml(b"node", out[..]) ?? b""
+        assert(plain == b"<node><node n=\\"3\\"><title>x</title></node></node>")
+        assert(!NodeFromXml(plain, b"node")?.id.has_val)
+        nested.id = some(7)
+        let tagged = nested.ToXml(b"node", out[..]) ?? b""
+        let copy = NodeFromXml(tagged, b"node")?
+        assert((copy.id ?? 0) == 7 && copy.node.title == "x")
+        assert(match EntryFromXml(b"<r n='7' n='8'><title>ok</title></r>", b"r") { xml.XmlErr.Duplicate => true, _ => false, })
+        assert(EntryFromXml(b"<r n='256'><title>ok</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1' extra='bad'><title>ok</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>a</title><title>b</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>ok</name></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>ok</title>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>&bad;</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>\\xff</title></r>", b"r").err != 0)
+        assert(EntryFromXml(b"<r n='1'><title>ok</title></r><r/>", b"r").err != 0)
+        item.child.score = math.f32_from_bits(0x7fc00000)
+        assert(item.ToXml(b"row", out[..]).err != 0)
+        item.child.score = 0.0
+        item.name = b"\\xff"
+        assert(item.ToXml(b"row", out[..]).err != 0)
+        return 0
+    }
+    """
+
+const wireProgram = """
+    pkg app
+    import std.wire
+
+    enum Kind : u8 { Small = 2, Large = 5 }
+
+    @wire(size = 28, align = 4)
+    @derive(Wire)
+    struct Header {
+        a: u16le, b: u32le, c: u64le, d: u16be, e: u32be, f: u64be,
+    }
+
+    @derive(Wire)
+    struct Packet {
+        good: bool, kind: Kind, part: ?u16, header: Header, sizes: [2]u8, name: str,
+    }
+
+    @wire(size = 44, align = 4)
+    @derive(Wire)
+    struct Frame {
+        words: [2]i16be, x: f32be, y: f64le, header: Header,
+    }
+
+    @assert_fact(allocates == none)
+    func main() -> i32 ! wire.WireErr {
+        var out: [128]u8
+        let header = Header.{ a: 0x0102, b: 0x03040506, c: 0x0708090a0b0c0d0e, d: 0x0102, e: 0x03040506, f: 0x0708090a0b0c0d0e }
+        let bytes = header.ToWire(out[..28]) ?? b""
+        assert(bytes == b"\\x02\\x01\\x06\\x05\\x04\\x03\\x0e\\x0d\\x0c\\x0b\\x0a\\x09\\x08\\x07\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\x09\\x0a\\x0b\\x0c\\x0d\\x0e")
+        assert(match header.ToWire(out[..27]) { wire.WireErr.Short => true, _ => false, })
+        let frame = Frame.{ words: [-2, 333], x: 1.0, y: -2.0, header: header }
+        let binary = frame.ToWire(out[..]) ?? b""
+        assert(binary.len == 44 && binary[..8] == b"\\xff\\xfe\\x01\\x4d\\x3f\\x80\\x00\\x00")
+        let decoded = FrameFromWire(binary)?
+        assert(decoded.words[0] == -2 && decoded.words[1] == 333 && decoded.x == 1.0 && decoded.y == -2.0)
+        var packet = Packet.{ good: true, kind: Kind.Large, part: some(600), header: header, sizes: [3, 8], name: "ab" }
+        let data = packet.ToWire(out[..]) ?? b""
+        assert(data[..5] == b"\\x01\\x05\\x01\\x58\\x02")
+        let got = PacketFromWire(data)?
+        assert(got.good && got.kind == Kind.Large && (got.part ?? 0) == 600 && got.name == "ab")
+        assert(got.sizes[0] == 3 && got.sizes[1] == 8)
+        let h = got.header
+        assert(h.a == header.a && h.b == header.b && h.c == header.c && h.d == header.d && h.e == header.e && h.f == header.f)
+        for i in 0..data.len { assert(PacketFromWire(data[..i]).err != 0) }
+        assert(PacketFromWire(out[..data.len + 1]).err != 0)
+        out[0] = 2
+        assert(PacketFromWire(data).err != 0)
+        out[0] = 1
+        out[1] = 3
+        assert(PacketFromWire(data).err != 0)
+        out[1] = 5
+        out[2] = 2
+        assert(PacketFromWire(data).err != 0)
+        packet.part = none
+        let empty = packet.ToWire(out[..]) ?? b""
+        let absent = PacketFromWire(empty)?
+        assert(!absent.part.has_val && absent.name == "ab")
+        out[empty.len - 1] = 255
+        assert(PacketFromWire(empty).err != 0)
+        for i in 0..empty.len { assert(packet.ToWire(out[..i]).err != 0) }
+        packet.name = "\\xff"
+        assert(packet.ToWire(out[..]).err != 0)
+        return 0
+    }
+    """
+
+const combined = """
+    pkg app
+
+    @derive(Json)
+    @derive(Xml)
+    @derive(Wire)
+    struct Pair {
+        x: u8,
+        y: i16,
+    }
+
+    @derive(Json, Xml, Wire)
+    struct All {
+        @json("code")
+        @xml(attr)
+        id: u8,
+        pair: Pair,
+    }
+
+    func main() {
+        let a = All.{ id: 4, pair: Pair.{ x: 2, y: -8 } }
+        var buf: [128]u8
+        let j = a.ToJson(buf[..]) ?? b""
+        assert(j == b"{\\"code\\":4,\\"pair\\":{\\"x\\":2,\\"y\\":-8}}")
+        let b = AllFromJson(j) ?? All.{  }
+        assert(b.id == 4 && b.pair.x == 2 && b.pair.y == -8)
+        let x = b.ToXml(b"a", buf[..]) ?? b""
+        assert(x == b"<a id=\\"4\\"><pair><x>2</x><y>-8</y></pair></a>")
+        let c = AllFromXml(x, b"a") ?? All.{  }
+        assert(c.id == 4 && c.pair.x == 2 && c.pair.y == -8)
+        let w = c.ToWire(buf[..]) ?? b""
+        assert(w == b"\\x04\\x02\\xf8\\xff")
+        let d = AllFromWire(w) ?? All.{  }
+        assert(d.id == 4 && d.pair.x == 2 && d.pair.y == -8)
+    }
+    """
+
+const tags = """
+    pkg app
+    enum Tag : i8 { Negative = -0b101, Zero = 0, Binary = 0b101, Octal = 0o1_0, Hex = 0x0_f }
+
+    @derive(Json, Xml, Wire)
+    struct Row { @json(omitempty) tag: Tag, @json(omitempty) n: i32 }
+
+    @assert_fact(allocates == none)
+    func main() {
+        var out: [64]u8
+        var v = Row.{ tag: Tag.Negative, n: -1 }
+        assert((Tag.Negative as i64) == -5 && (v.tag as i64) == -5)
+        let j = v.ToJson(out[..]) ?? b""
+        assert(j == b"{\\"tag\\":-5,\\"n\\":-1}")
+        assert((RowFromJson(j) ?? Row.{}).tag == Tag.Negative)
+        let x = v.ToXml(b"r", out[..]) ?? b""
+        assert(x == b"<r><tag>-5</tag><n>-1</n></r>")
+        assert((RowFromXml(x, b"r") ?? Row.{}).tag == Tag.Negative)
+        let w = v.ToWire(out[..]) ?? b""
+        assert(w[0] == 251)
+        let decoded = RowFromWire(w) ?? Row.{}
+        assert(decoded.tag == Tag.Negative && (decoded.tag as i64) == -5)
+        v.tag = Tag.Zero
+        v.n = 0
+        assert((v.ToJson(out[..2]) ?? b"") == b"{}")
+        v.tag = Tag.Octal
+        assert((v.ToJson(out[..]) ?? b"") == b"{\\"tag\\":8}")
+        assert((RowFromJson(b"{\\"tag\\":5}") ?? Row.{}).tag == Tag.Binary)
+        assert((RowFromJson(b"{\\"tag\\":15}") ?? Row.{}).tag == Tag.Hex)
+    }
+    """
+
+const genericLayout = """
+    pkg app
+    type X = u64
+    type P = Plain
+    struct Box<X> { p: P, x: X }
+    type B = Box<u8>
+    struct Plain { n: X }
+    struct Link<X> { ptr: &X }
+    struct Node { links: []Link<Node> }
+
+    @assert_fact(allocates == none)
+    func main() {
+        assert(@sizeof(Plain) == 8 && @sizeof(B) == 16)
+        assert(@sizeof(Node) == 16 && @sizeof(Link<Node>) == 8)
+    }
+    """
+
+const recursiveRows = """
+    pkg app
+    type Rows = [2]T
+    @derive(Json) struct T { n: u8, @json(skip) links: []Rows }
+    @derive(Json) struct Page { rows: Rows, end: u8 }
+    enum Err { Code(u8) }
+    @derive(Json) struct Status { ok: bool, @json(skip) err: ?Err, @json(skip) p: ?&u8 }
+
+    @assert_fact(allocates == none)
+    func main() {
+        assert(@sizeof(T) == 24 && @sizeof(Rows) == 48 && @sizeof(Page) == 56)
+        var out: [128]u8
+        let page = Page.{ rows: [T.{ n: 1 }, T.{ n: 2 }], end: 3 }
+        let data = page.ToJson(out[..]) ?? b""
+        assert(data == b"{\\"rows\\":[{\\"n\\":1},{\\"n\\":2}],\\"end\\":3}")
+        let got = PageFromJson(data) ?? Page.{}
+        assert(got.rows[0].n == 1 && got.rows[1].n == 2 && got.end == 3)
+        assert(got.rows[0].links.len == 0 && got.rows[1].links.len == 0)
+        let status = StatusFromJson(b"{\\"ok\\":true}") ?? Status.{}
+        assert(status.ok && !status.err.has_val && !status.p.has_val)
+    }
+    """
+
+const parallel = """
+    pkg app
+    import std.json
+    @derive(Json, Xml) struct T { a: str }
+    @derive(Json, Xml) struct S { n: u8, @json(skip) @xml(skip) cache: str }
+    func decode(data: []u8, mut scratch: []mut u8) -> T ! json.JsonErr {
+        let r: T ! json.JsonErr = TFromJsonInto(data, scratch)
+        return r?
+    }
+    func main() {
+        var left: [3]u8
+        var right: [3]u8
+        let data = b"{\\"a\\":\\"a\\\\nb\\"}"
+        par {
+            { let a = TFromJsonInto(data, left[..]) }
+            { let b = TFromJsonInto(data, right[..]) }
+        }
+        assert(left[..] == b"a\\nb" && right[..] == b"a\\nb")
+        par {
+            { let a = decode(data, left[..]) }
+            { let b = decode(data, right[..]) }
+        }
+        assert((decode(data, left[..]) ?? T.{}).a == "a\\nb")
+        par {
+            { let a = TFromXmlInto(b"<r><a>a&amp;b</a></r>", b"r", left[..]) }
+            { let b = TFromXmlInto(b"<r><a>a&amp;b</a></r>", b"r", right[..]) }
+        }
+        assert(left[..] == b"a&b" && right[..] == b"a&b")
+        par {
+            { let a = SFromJson(b"{\\"n\\":1}") }
+            { let b = SFromJson(b"{\\"n\\":1}") }
+        }
+        par {
+            { let a = TFromJson(data) }
+            { let b = TFromXml(b"<r><a>x</a></r>", b"r") }
+        }
+    }
+    """
+
+var compiler: str
+
+var file: str
+
+var program: str
+
+var seal: str
+
+var pool: [32768]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var size: usize
+
+func cat(a: str, b: str) -> str {
+    assert(a.len + b.len <= pool.len - used)
+    let start = used
+    for c in a {
+        pool[used] = c
+        used += 1
+    }
+    for c in b {
+        pool[used] = c
+        used += 1
+    }
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    size = 0
+    let status = proc.run(bin, args, b"", output, &mut size, 60000)
+    if status.err != 0 {
+        return -status.err
+    }
+    return status.val
+}
+
+func text() -> str {
+    return output[..size].as_str()
+}
+
+func save(source: str) -> bool uses /fs:rw {
+    let r = fs.write_file(file, source.bytes())
+    return r.err == 0 && r.val == source.len
+}
+
+func build(option: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(program)
+    fs.unlink(seal)
+    let args: [5]str = ["build", "-o", program, file, option]
+    if option == "" {
+        return run(compiler, args[..4])
+    }
+    return run(compiler, args)
+}
+
+func exercise(name: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    guard build(option) == 0 && fs.exists(program) else {
+        eprintln("FAIL building {} {} [{}]", name, option, text())
+        return false
+    }
+    if option == "--seal" {
+        return fs.exists(seal)
+    }
+    if option == "--tape" || option.starts_with("--platform=") {
+        return true
+    }
+    let empty: [0]str = []
+    let status = run(program, empty)
+    guard status == 0 else {
+        eprintln("FAIL running {} {} with status {} [{}]", name, option, status, text())
+        return false
+    }
+    return true
+}
+
+func accept(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let check: [2]str = ["check", file]
+    guard save(source) && run(compiler, check) == 0 else {
+        eprintln("FAIL checking {} [{}]", name, text())
+        return false
+    }
+    guard exercise(name, "") else {
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+func platforms() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard accept("combined and repeated @derive", cat(combined, "\n")) else {
+        return false
+    }
+    let fmt: [3]str = ["fmt", "--check", file]
+    guard run(compiler, fmt) == 0 else {
+        eprintln("FAIL fmt --check [{}]", text())
+        return false
+    }
+    println("PASS fmt --check")
+    let options: [6]str = ["--mir=verify", "--seal", "--pprof", "--tape", "--platform=linux/arm64", "--platform=darwin/arm64"]
+    for option in options {
+        guard exercise("combined", option) else {
+            return false
+        }
+        println("PASS {}", option)
+    }
+    return true
+}
+
+func reject(decl: str, code: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let check: [2]str = ["check", file]
+    guard save(cat("pkg app\n", cat(decl, "\nfunc main() {}\n"))) && run(compiler, check) > 0 && str.contains(text(), code) else {
+        eprintln("FAIL check expected {} for {} [{}]", code, decl, text())
+        return false
+    }
+    guard build("") > 0 && str.contains(text(), code) && !fs.exists(program) else {
+        eprintln("FAIL build expected {} for {} [{}]", code, decl, text())
+        return false
+    }
+    return true
+}
+
+func invalid() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !reject("@derive(Unknown) struct T { n: u8 }", "KD2603") || !reject("@derive(Json, Json) struct T { n: u8 }", "KD2603") {
+        return false
+    }
+    if !reject("@derive(Json) struct T { @json(bad) n: u8 }", "KD2604") || !reject("@derive(Xml) struct T { @xml(42) n: u8 }", "KD2604") {
+        return false
+    }
+    if !reject("@derive(Json) struct T { @json(\"x\") n: u8, x: u8 }", "KD2604") || !reject("@derive(Xml) struct T { @xml(\"bad name\") n: u8 }", "KD2604") {
+        return false
+    }
+    if !reject("@derive(Json) struct T { n: []u16 }", "KD2605") || !reject("@derive(Wire) struct T { n: &u8 }", "KD2605") {
+        return false
+    }
+    if !reject("@derive(Json) struct T { @json(skip, omitempty) n: u8 }", "KD2604") || !reject("@derive(Xml) struct T { @xml(attr) n: [2]u8 }", "KD2605") {
+        return false
+    }
+    if !reject("struct V { n: u32 }\n@derive(Wire) struct T { x: V }", "KD2605") || !reject("enum V { A(u8), B }\n@derive(Json) struct T { x: V }", "KD2605") {
+        return false
+    }
+    if !reject("@wire(size = 4, align = 2) @derive(Wire) struct T { n: u16le }", "KD2201") || !reject("@wire(size = 2, align = 3) @derive(Wire) struct T { n: u16le }", "KD2202") {
+        return false
+    }
+    println("PASS check and build reject invalid attributes, layouts and field types")
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_derive path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-derive.XXXXXXXX"]
+    guard run("/usr/bin/mktemp", mk) == 0 && size > 1 && output[size - 1] == 10 else {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    let folder = cat(output[..size - 1].as_str(), "")
+    file = cat(folder, "/main.kd")
+    program = cat(folder, "/program")
+    seal = cat(program, ".seal.json")
+    var ok = accept("JSON", jsonProgram)
+    ok = accept("XML", xmlProgram) && ok
+    ok = accept("Wire", wireProgram) && ok
+    ok = accept("enum tags and numeric omitempty", tags) && ok
+    ok = accept("generic binding scope and indirect recursion", genericLayout) && ok
+    ok = accept("recursive slice layout and skipped optional payload", recursiveRows) && ok
+    ok = accept("parallel decoders and exact-fit scratch", parallel) && ok
+    ok = platforms() && ok
+    ok = invalid() && ok
+    fs.unlink(program)
+    fs.unlink(seal)
+    fs.unlink(file)
+    let remove: [1]str = [folder]
+    if run("/bin/rmdir", remove) != 0 || !ok {
+        return 1
+    }
+    return 0
+}
