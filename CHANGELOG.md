@@ -166,6 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Programs for macOS (`darwin/arm64`) could compute a wrong number without a message. `min`, `max`, `math.sqrt`, a cast of a float to an integer of 4 bytes or less, and `simd.sat_mul` on 64-bit lanes used the registers x9 and x10 for their own work, and those registers can hold another value of the same expression. Example: `max(a, b * c) - min(a + b, c)` with 1.5, 2.0 and 4.0 as the parameters of a function gave 8.0, and the right result is 4.5. These operations now use x16 and x17. Rebuild macOS programs that use them.
 - Float literals in the self-hosted compiler are the nearest value of their type. The compiler now finds the bits while it builds, with whole-number arithmetic, and the program loads them. Before, the program divided the digits by a power of ten at run time.
   - A literal with 17 or more significant digits could be one unit in the last place off: `1.7976931348623157` and `9007199254740993.0` were.
   - A literal whose digits reach 2^63 was a wrong number, with no message: `9300000000000000000.0`, `1.5e-18` and `1.9082149292705877e-10`, which `std.math` uses.
