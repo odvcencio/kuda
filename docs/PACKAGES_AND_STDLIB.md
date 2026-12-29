@@ -231,6 +231,19 @@ The diagnostic is in `out.line` and `out.message[0..out.messageBytes]`.
 | `plan` | `planBytes` |
 | `defaults` | `defaultBytes` |
 
+### Link shader passes with std.selena
+
+Run `kuda check examples/selena/graph/scene.sel` to link a compute kernel,
+an indirect mesh draw and a post shader. Run `kuda selena --plan` with the
+same source for a JSON schedule with budget counts and binding indices.
+See [Compile a Selena pass graph](SELENA_GRAPHS.md) for the complete example.
+
+In memory, call `selena.GraphSources(source, shaders[..], &mut out)` with
+an array of `selena.GraphShader` and a `selena.GraphOutput`. Fill in the
+source of each alias and pass the populated slice to
+`selena.CompileGraph(source, shaders[..count], &mut out)`. Read the plan
+from `out.plan[..out.planBytes]`. The compiler needs no I/O capabilities.
+
 ### Generate and measure a solid with std.selena
 
 Describe dimensions and positions in integer micrometres. Use `TurnPlan` for
