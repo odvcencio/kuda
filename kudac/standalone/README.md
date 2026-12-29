@@ -539,8 +539,7 @@ It defaults to the host platform. Each compiler can emit all targets.
 ./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
 ```
 
-The third program is for macOS on Apple Silicon. That platform has no
-threads, channels or network yet. See
+The third program is for macOS on Apple Silicon. See
 [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
 `./bin/kuda targets` prints the platforms and what each one leaves out.
 
@@ -2155,13 +2154,13 @@ The build stops with a message that names the feature and the platform:
 
 | Feature | Message |
 | --- | --- |
-| `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64` |
 | `--seal`, `--tape`, `--io=uring`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
 | `--facts` and `kuda facts` | Supported on `darwin/arm64`; reports imported `libSystem` functions in place of Linux system calls |
 | Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
+| `kuda fetch` | `kuda fetch is not supported on darwin/arm64`. There is no trust store on macOS that it can read |
 
-`atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
+`par`, channels, `alt`, `net`, `atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
 input, the environment and the clocks work. macOS on Intel processors is not
 a target.
 
@@ -2184,6 +2183,56 @@ a target.
   the program's own functions. What a function of macOS uses while it runs is
   not included.
 
+### Tasks and the network on macOS
+
+Programs with `par`, channels, `alt` and `net` need no change for macOS. Tasks
+have the same limits as on Linux, such as 128 at the same time, and with one
+thread they run in the same order. `@budget(threads = N)` sets the number of
+threads, and without it there are four, as on Linux.
+
+A thread with no task to run waits in `kevent` and uses no processor time. One
+call of `kevent` says which descriptors the tasks wait for and returns those
+that are ready, so many connections do not need a call each.
+
+Error numbers of `net` and the bits that `net.poll` returns are those of Linux.
+A write to a connection that the other side has closed returns an error and
+does not end the program with SIGPIPE. These points differ:
+
+- The first write after the other side has reset the connection returns 32 on
+  macOS, where Linux returns 104 once and then 32. Treat both as closed.
+- `net.close` ends the waits of other tasks for that connection with error 9
+  on all threads. Do not close a connection with `fs.close`: a task that waits
+  for it then waits until its time limit, or for good.
+- A Mac drops some of the connections that wait for `net.accept` when more than
+  128 of them wait. `net.dial` can then return 104, or succeed for a connection
+  that the server never sees. Linux makes the client wait instead. Accept in
+  several tasks if many clients connect at the same moment.
+- macOS lets a program open 256 descriptors unless the shell says otherwise.
+  Run `ulimit -Sn 4096` before you start a server with 1,000 connections.
+- When a connection ends in the usual way, macOS keeps its port for 30 seconds
+  on the side that closed first, and it has 16,384 ports for outgoing
+  connections. A program that opens and closes more than about 500 connections
+  per second for a long time can run out of them.
+- `net.poll` can return up to 1 ms late when a descriptor has news that the
+  caller did not ask for, such as an end that only `0x2000` reports.
+
+We measured an echo server with one task for each of 64 connections and
+messages of 64 bytes, on 127.0.0.1 of one Apple Silicon Mac with macOS 27.3.1.
+The load came from a second Kuda program with four threads. The table has the
+middle one of five runs of 5 seconds, and the range. The C server uses `kqueue`
+too and ran three times. Other work ran on the Mac at the same time.
+
+| Server | Requests per second | Range |
+| --- | --- | --- |
+| Kuda, `@budget(threads = 1)` | 271,000 | 218,000 to 281,000 |
+| Kuda, `@budget(threads = 2)` | 216,000 | 214,000 to 221,000 |
+| C, `cc -O2`, one thread | 243,000 | 191,000 to 266,000 |
+| C, `cc -O2`, two threads | 217,000 | 217,000 to 218,000 |
+
+So a second thread does not help a server that does nothing but echo. In both
+languages, more than 90% of the processor time was spent in the kernel, where
+two threads slowed each other down.
+
 ### How a program calls macOS
 
 A program calls functions of `/usr/lib/libSystem.B.dylib`, such as `open`,
@@ -2193,7 +2242,10 @@ does not promise that for the numbers of the kernel calls. Programs from a
 compiler without this change call the kernel directly, so build them again.
 
 The file names only the functions that the program uses, three for one that
-prints a text: `write`, `__error` and `_exit`. dyld, the loader of macOS, looks
+prints a text: `write`, `__error` and `_exit`. A program with tasks adds
+`kqueue` and `kevent`, and with more than one thread `pthread_create`,
+`os_unfair_lock_lock` and `os_unfair_lock_unlock`. One with `net` adds `socket`
+and the functions that belong to it. dyld, the loader of macOS, looks
 them up before the program starts, and refuses to start a program when one is
 missing. Then it makes the table of their addresses read-only. To see the names
 on a Mac:
@@ -2207,8 +2259,10 @@ instead of 17 KB. The start of a program takes 0.03 to 0.07 ms longer. In all
 it takes 1.0 to 1.5 ms on the Mac that we measured.
 
 The file uses the form that Apple calls chained fixups and declares macOS 12.0
-as the oldest version (`DYLD_CHAINED_PTR_64_OFFSET` requires macOS 12). We ran
-it on macOS 27.3.1 only.
+as the oldest version (`DYLD_CHAINED_PTR_64_OFFSET` requires macOS 12). All
+functions that a program can name are in macOS 12.0 too: the newest is
+`os_unfair_lock_lock`, from macOS 10.12. We ran the programs on macOS 27.3.1
+only.
 
 This section is about `kuda build -o`. The other form of the command,
 `kuda build --target=native --platform=darwin/arm64 <file.kd> <output>`, builds
@@ -2232,7 +2286,12 @@ itself, and the kernel of an x86-64 machine cannot start an arm64 program.
 
 ```sh
 ./bin/kuda run scripts/test_kudac_darwin.kd -- ./bin/kuda
+./bin/kuda run scripts/test_kudac_darwin_tasks.kd -- ./bin/kuda
 ```
+
+The second suite has the programs with tasks and the network. On Linux it
+builds each one for both systems, runs the one for Linux and checks its output,
+and reads the names that the one for macOS imports.
 
 ### Check a build on a Mac
 
@@ -2285,6 +2344,32 @@ each program to a file, and the Mac must give the same.
 It ends with `399 passed, 0 failed` and status 0 after about two minutes.
 It starts only the compiler and the programs that it built. Linux runs 407
 cases, because eight of them need Linux, for example those for `--tape`.
+
+Next run the programs with tasks and the network. An error in a scheduler can
+show once in many runs, so the suite runs each program 20 times and stops at
+the first run that differs from Linux.
+
+1. On Linux, build the suite for macOS, and run it with a new folder as the
+   second argument:
+
+   ```sh
+   ./bin/kuda build --platform=darwin/arm64 -o ./tasks-mac scripts/test_kudac_darwin_tasks.kd
+   mkdir ./tasks
+   ./bin/kuda run scripts/test_kudac_darwin_tasks.kd -- ./bin/kuda ./tasks
+   ```
+
+2. Copy `tasks-mac`, `kuda-mac` and the folder `tasks` to the Mac.
+3. On the Mac, run the suite with the compiler and the folder:
+
+   ```sh
+   ./tasks-mac ./kuda-mac ./tasks
+   ```
+
+It prints 22 `PASS` lines and `each program ran 20 times`, and exits with status
+0 after about two minutes. A number after the folder sets another number of
+runs. The programs listen on 127.0.0.1 only, on ports from 20000 to 29999. The
+suite starts `/bin/sh` for the program that has 1,000 connections at the same
+time, because that one needs more than 256 descriptors.
 
 Then run these cases by hand. Start in the
 folder of the bundle or the checkout, with the three programs from the start
@@ -3102,8 +3187,8 @@ These parts are missing:
 
 - The client does not ask whether a certificate was revoked (CRL, OCSP).
 - It refuses an issuer with name constraints, because it does not check them.
-- On macOS there is no trust store that it can read, and programs that use `net`
-  do not build for macOS yet.
+- On macOS there is no trust store that it can read. `https.Get` returns an
+  error there before it connects.
 - It does not use a proxy.
 - A server with TLS 1.2 only, or with AES only, cannot be reached.
 
