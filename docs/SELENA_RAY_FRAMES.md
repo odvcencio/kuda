@@ -96,6 +96,28 @@ ray placement. A frame derived from one normal alone can change
 orientation across the equator. Supply a continuous mesh tangent when
 an anisotropic material must follow a particular texture direction.
 
+## Generate camera rays and dielectric refraction
+
+Selena also provides three on-demand camera and dielectric optics helpers
+(zero bytes emitted when unreferenced via `librarySelection`):
+
+- `cameraRay(uv, right, up, forward, tanHalfFov, aspect)` returns a unit
+  primary ray for viewport `uv` in `[0, 1]^2` (`vec3(0.0)` when `forward`
+  is zero-length).
+- `refractRay(incident, normal, eta)` returns `vec4(dir, valid)` using
+  relative index ratio `eta = etaI / etaT` (`normal` facing against
+  `incident`). Total internal reflection or invalid inputs return
+  `vec4(0.0)` (`w == 0.0`).
+- `fresnelDielectric(cosThetaI, etaI, etaT)` returns exact unpolarized
+  dielectric Fresnel reflectance in `[0, 1]`. Negative `cosThetaI`
+  automatically swaps `etaI` and `etaT`, and total internal reflection
+  returns `1.0`.
+
+See [`examples/selena/trace/refraction.sel`](../examples/selena/trace/refraction.sel)
+for a complete shader example. Matching CPU reference functions in
+`std.selena` are `CameraRay`, `RefractRay` (returning `RefractSample`),
+and `FresnelDielectric`.
+
 ## Compare with Kuda
 
 The six [`std.selena` functions](../stdlib/selena/geometry/rayframe.kd)
