@@ -389,6 +389,12 @@ Windows SDK is needed to build it. Use numeric addresses such as
 `127.0.0.1:8080` or `[::1]:8080`. A process can open up to 1,024 sockets
 and poll up to 256 at once.
 
+On Linux and Windows, `net.try_peek(fd, dst)` copies up to `dst.len`
+bytes from a TCP stream without consuming them or waiting for more. Like
+`net.read`, it needs `/net/tcp:ro` or broader read access. With a nonempty
+buffer, error 11 means no bytes are ready and a successful count of zero
+means the peer has finished sending. An empty buffer always returns zero.
+
 Use `os.windows()` to test the target. For a path from the command line,
 `std.path.ToSlash(name, buf)` converts Windows separators to slashes. It
 returns the original string on Unix or when no conversion is needed.

@@ -4,11 +4,35 @@ import std.text
 
 func endpoint(port: u16, mut buf: []mut u8) -> str {
     let n = text.Put(buf, 0, b"127.0.0.1:")
-    let m = text.FmtU64(port as u64, buf[n..])
-    return buf[..n + m].as_str()
+    let digits = text.FormatU64(port as u64, buf[n..]) ?? b""
+    assert(digits.len > 0)
+    return buf[..n + digits.len].as_str()
 }
 
-func stream() ! uses /net:rw {
+// A stream may deliver one write in pieces. Wait only in the test, and
+// verify each visible prefix without consuming it.
+func prefix(fd: i32, expected: str) uses /net/tcp:ro, /clock:ro {
+    var data: [10]u8
+    data[0] = 17
+    data[9] = 23
+    let start = clock.mono_ns()
+    while true {
+        let r = net.try_peek(fd, data[1..9])
+        if r.err != 11 {
+            assert(r.err == 0 && r.val > 0 && r.val <= expected.len)
+            assert(data[1..1 + r.val].as_str() == expected.bytes()[..r.val].as_str())
+            if r.val == expected.len {
+                break
+            }
+        }
+        assert(clock.mono_ns() - start < 2000000000)
+    }
+    assert(data[0] == 17 && data[9] == 23)
+    let again = net.try_peek(fd, data[..1])
+    assert(again.err == 0 && again.val == 1 && data[0] == expected[0])
+}
+
+func stream() ! uses /net:rw, /clock:ro {
     let server = net.listen("127.0.0.1:0")?
     defer net.close(server)
     var dest: [32]u8
@@ -25,13 +49,19 @@ func stream() ! uses /net:rw {
     var body: [8]u8
     let empty = net.read_timeout(peer, body, 10)
     assert(empty.err == 110)
-    let n = net.write_timeout(client, b"ping", 2000)?
-    assert(n == 4)
+    let idle = net.try_peek(peer, body)
+    assert(idle.err == 11)
+    assert(net.try_peek(peer, body[..0])? == 0)
+    let n = net.write_timeout(client, b"pi", 2000)?
+    assert(n == 2)
     var fds: [2]i32 = [peer, client]
     var mask: [2]u16 = [1, 1]
     var ready: [2]u16
     let count = net.poll(fds, mask, ready, 2000)?
     assert(count == 1 && ready[0] == 1 && ready[1] == 0)
+    prefix(peer, "pi")
+    assert(net.write_timeout(client, b"ng", 2000)? == 2)
+    prefix(peer, "ping")
     var got: usize
     while got < 4 {
         let bytes = net.read_timeout(peer, body[got..], 1000)?
@@ -39,7 +69,10 @@ func stream() ! uses /net:rw {
         got += bytes
     }
     assert(body[..got].as_str() == "ping")
+    assert(net.try_peek(peer, body).err == 11)
     let _rc = net.shutdown(client, 1)?
+    assert(net.poll(fds, mask, ready, 2000)? > 0)
+    assert(net.try_peek(peer, body)? == 0)
     let end = net.read(peer, body)?
     assert(end == 0)
 }
@@ -76,13 +109,15 @@ func descriptors() ! uses /net:rw {
     net.close(fd)
     let m = net.poll(fds, mask, ready, 0)?
     assert(m == 1 && ready[0] == 0 && ready[1] == 32)
+    var dst: [1]u8
+    assert(net.try_peek(fd, dst).err == 9)
     let gone = net.local_port(fd)
     assert(gone.err == 9)
     let bad = net.poll(fds, mask[..1], ready, 0)
     assert(bad.err == 22)
 }
 
-func main() ! uses /net:rw, /io/stdout:wo, /io/stderr:wo {
+func main() ! uses /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     stream()?
     println("PASS TCP")
     packets()?
