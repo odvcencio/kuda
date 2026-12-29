@@ -46,7 +46,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `mir.kd`, `mir_ssa.kd`, `mir_build.kd`, `mir_expr.kd`, `mir_call.kd` | Intermediate form for `build --mir`: data model and driver, SSA construction, builder for statements, expressions and calls |
 | `mir_opt.kd`, `mir_loops.kd`, `mir_verify.kd`, `mir_print.kd`, `mir_read.kd` | Passes, loop passes, verifier, printer and reader of the intermediate form |
 | `mir_alloc.kd`, `mir_emit.kd`, `mir_amd64.kd`, `mir_arm64.kd` | Linear-scan register allocation, shared emitter, and the instructions of each processor |
-| `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tape_arm64.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
+| `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tape_arm64.kd`, `tape_env.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
 | `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden; [`kuda get`](standalone/README.md#fetch-a-module) uses the same client) |
 | `get.kd`, `get/main.kd`, `runtime/get.kd` | `kuda get` without `git`: the program that downloads and unpacks a module, and its operations on files |

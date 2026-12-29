@@ -1361,8 +1361,272 @@ func itself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+// The environment of the recordings below, one variable on each line. The
+// values with "canary" belong to names that a program does not have.
+const Scenery = "WILLOWBARK=canary-1\nWILLOW=leaf\nSECRET_CANARY=canary-2\nBARE=\n=nameless\nOAKS=canary-3\n"
+
+func readerText(reads: str) -> str {
+    return cat("pkg reads\nfunc main() uses /env:ro, /io/stdout:wo {\n    ", cat(reads, "\n}\n"))
+}
+
+// Records folder/name in the environment `lines`. The program must end with
+// status 0 and print want.
+func recordedIn(lines: str, name: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    var args: [10]str
+    args[0] = "-i"
+    args[1] = cat("KUDA_RECORD=", tape(name))
+    var n: usize = 2
+    var from: usize = 0
+    for i, c in lines {
+        if c == 10 {
+            args[n] = lines[from..i].as_str()
+            n += 1
+            from = i + 1
+        }
+    }
+    args[n] = path(name)
+    fs.unlink(tape(name))
+    return expect(cat("record ", name), start(args[0..n + 1], ""), 0, want)
+}
+
+// Whether the bytes of the tape hold a text.
+func onTape(name: str, part: str) -> bool uses /fs:ro {
+    assert(load(cat(name, ".tape")))
+    return str.contains(image[0..imageSize].as_str(), part)
+}
+
+// Event 0 of the tape must hold the path of the program and exactly these
+// variables, one on each line of want.
+func keeps(name: str, want: str) -> bool uses /fs:ro, /io/stderr:wo {
+    assert(load(cat(name, ".tape")))
+    // The header has 24 bytes, and the size is the fourth word of the event.
+    let first = 64 + path(name).len + 1
+    var size: usize = 0
+    for i in 0..8 {
+        size |= ((image[48 + i] as usize) << (i * 8))
+    }
+    for i in first..64 + size {
+        if image[i] == 0 {
+            image[i] = 10
+        }
+    }
+    let kept = image[first..64 + size].as_str()
+    var same = kept.len == want.len
+    // The emulator gives a program its variables in another order.
+    var from: usize = 0
+    for i, c in want {
+        if c == 10 {
+            same = same && str.contains(kept, want[from..i + 1].as_str())
+            from = i + 1
+        }
+    }
+    if same && (arm || kept == want) {
+        return true
+    }
+    eprintln("FAIL {}.tape keeps [{}] expected [{}]", name, kept, want)
+    return false
+}
+
+// kuda tape list prints this for event 0 after the number of bytes.
+func shows(name: str, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    return tool("list", tape(name), "", 0, cat(" args=1 vars=", cat(want, "\n1 write "))) && !str.contains(text(), "canary-") && !str.contains(text(), "leaf")
+}
+
+func namedOnly() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let reads = "println(\"{} {} [{}]\", os.env(\"W\\x49LLOW\") ?? \"unset\", os.env(\"OAK\") ?? \"unset\", os.env(\"BARE\",) ?? \"unset\")"
+    if !taped("named", readerText(reads)) || !recordedIn(Scenery, "named", "leaf unset []\n") {
+        return false
+    }
+    if onTape("named", "canary") || onTape("named", "SECRET") || onTape("named", "KUDA_RECORD") {
+        eprintln("FAIL the tape holds a variable that the program does not name")
+        return false
+    }
+    if !keeps("named", "WILLOW=leaf\nBARE=\n") || !expect("replay named", replayed("named", "named"), 0, "leaf unset []\n") {
+        return false
+    }
+    let other: [5]str = ["-i", cat("KUDA_REPLAY=", tape("named")), "OAK=now", "WILLOW=now", path("named")]
+    if !expect("replay named elsewhere", start(other, ""), 0, "leaf unset []\n") {
+        return false
+    }
+    println("PASS a tape holds only the variables that the program names")
+    if !taped("silent", "pkg silent\nfunc main() uses /io/stdout:wo { println(\"quiet\") }\n") || !recordedIn(Scenery, "silent", "quiet\n") || !keeps("silent", "") || !expect("replay silent", replayed("silent", "silent"), 0, "quiet\n") {
+        return false
+    }
+    println("PASS a program that reads no variable has none on its tape")
+    // The comparison is that of os.env: the bytes of the name, then `=`.
+    let odd = "println(\"{} {}\", os.env(\"\") ?? \"unset\", os.env(\"KEY=part\") ?? \"unset\")"
+    if !taped("odd", readerText(odd)) || !recordedIn("KEY=part=rest\n=nameless\nOTHER=canary-4\n", "odd", "nameless rest\n") || !keeps("odd", "KEY=part=rest\n=nameless\n") || !expect("replay odd", replayed("odd", "odd"), 0, "nameless rest\n") {
+        return false
+    }
+    println("PASS an empty name and a name with an equals sign keep what they read")
+    return true
+}
+
+// os.env(argument) in a tape build without --tape-env. The other builds of
+// the program go through.
+func refusedRead(argument: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let source = cat("pkg none\nconst Name = \"WILLOW\"\nfunc main() uses /env:ro, /io/stdout:wo {\n    var data: [8]u8\n    println(\"{} {}\", data.len, os.env(", cat(argument, ") ?? \"unset\")\n}\n"))
+    let want = "no.kd:5 near 'env': --tape cannot tell which variable os.env reads here: add --tape-env=NAME,... to keep the variables with these names on the tape, or --tape-env=all to keep the whole environment\n"
+    let rc = build("no", source, "--tape", "")
+    if rc != 2 || !str.ends_with(text(), want) || fs.exists(path("no")) {
+        eprintln("FAIL refusing os.env({}) exit {}, output [{}] expected [{}]", argument, rc, text(), want)
+        return false
+    }
+    if build("no", source, "", "") == 0 && build("no", source, "--tape", "--tape-env=WILLOW") == 0 {
+        return true
+    }
+    eprintln("FAIL building os.env({}): {}", argument, text())
+    return false
+}
+
+func badOption(first: str, second: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build("no", "pkg none\nfunc main() {}\n", first, second)
+    if rc == 2 && text() == want && !fs.exists(path("no")) {
+        return true
+    }
+    eprintln("FAIL {} {} exit {}, output [{}] expected [{}]", first, second, rc, text(), want)
+    return false
+}
+
+func computedNames() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let computed: [5]str = ["os.argv(1)", "Name", "(\"WILLOW\")", "\"WILLOW BARK\"[0..6].as_str()", "data[0..0].as_str()"]
+    for argument in computed {
+        if !refusedRead(argument) {
+            return false
+        }
+    }
+    println("PASS a name that is not a plain string literal needs --tape-env")
+    let lists: [6]str = ["", "A,,B", "A,", "A=1", "A,all", "all,A"]
+    for list in lists {
+        if !badOption("--tape", cat("--tape-env=", list), cat("unknown option --tape-env=", cat(list, " (expected names with a comma between them, or all)\n"))) {
+            return false
+        }
+    }
+    if !badOption("--tape-env=WILLOW", "", "--tape-env needs --tape\n") {
+        return false
+    }
+    println("PASS --tape-env needs --tape and names, or all on its own")
+    // OAKS is not kept, so a computed name finds nothing in both runs.
+    let reads = "let names: [3]str = [\"WILLOW\", \"OAKS\", \"BARE\"]\n    for name in names { println(\"[{}]\", os.env(name) ?? \"unset\") }\n    println(os.env(\"BARE\") ?? \"unset\")"
+    if build("asked", readerText(reads), "--tape", "--tape-env=WILLOW,SPRUCE") != 0 {
+        eprintln("FAIL building with --tape-env: {}", text())
+        return false
+    }
+    let few = "[leaf]\n[unset]\n[]\n\n"
+    if !recordedIn(Scenery, "asked", few) || onTape("asked", "canary") || !keeps("asked", "WILLOW=leaf\nBARE=\n") || !expect("replay asked", replayed("asked", "asked"), 0, few) {
+        return false
+    }
+    println("PASS --tape-env adds names, and os.env finds no other variable in both runs")
+    if build("whole", readerText(reads), "--tape", "--tape-env=all") != 0 {
+        eprintln("FAIL building with --tape-env=all: {}", text())
+        return false
+    }
+    let all = "[leaf]\n[canary-3]\n[]\n\n"
+    if !recordedIn(Scenery, "whole", all) || !keeps("whole", Scenery) || onTape("whole", "KUDA_RECORD") || !expect("replay whole", replayed("whole", "whole"), 0, all) {
+        return false
+    }
+    println("PASS --tape-env=all keeps every variable but the settings of the tape")
+    // Earlier compilers kept everything, and a program sees all of its tape.
+    if !expect("replay a tape with all", replayed("asked", "whole"), 0, all) {
+        return false
+    }
+    println("PASS a program sees every variable of a tape that kept them all")
+    return true
+}
+
+func childSees() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // The child says only with its status which variables it sees.
+    let child = """
+        pkg child
+        func main() -> i32 uses /env:ro {
+            var seen: i32 = 0
+            if (os.env("SECRET_CANARY") ?? "") == "canary-2" { seen += 1 }
+            if (os.env("WILLOW") ?? "") == "leaf" { seen += 2 }
+            if (os.env("OAKS") ?? "") == "canary-3" { seen += 4 }
+            if (os.env("KUDA_RECORD") ?? os.env("KUDA_REPLAY") ?? "hidden") != "hidden" { seen += 8 }
+            return seen
+        }
+        """
+    let parent = """
+        pkg parent
+        func main() -> !i32 uses /proc:exec, /env:ro, /io/stdout:wo {
+            let empty: [0]str = []
+            var data: [64]u8
+            var n: usize
+            println("{}", os.env("WILLOW") ?? "unset")
+            println("run {}", proc.run("CHILD", empty[..], b"", data, &mut n, 5000)?)
+            println("spawn {}", proc.spawn("CHILD", empty[..])?)
+            return 0
+        }
+        """
+    let source = filled(filled(parent, "CHILD", path("sees")), "CHILD", path("sees"))
+    if childBuild("sees", child) != 0 || !taped("asks", source) {
+        eprintln("FAIL building the child: {}", text())
+        return false
+    }
+    let args: [9]str = ["-i", cat("KUDA_RECORD=", tape("asks")), "WILLOW=leaf", "SECRET_CANARY=canary-2", "KUDA_REPLAY_BREAK=", "OAKS=canary-3", "KUDA_REPLAY=", path("asks"), "one"]
+    let want = "leaf\nrun 7\nspawn 7\n"
+    fs.unlink(tape("asks"))
+    if !expect("record asks", start(args, ""), 0, want) {
+        return false
+    }
+    if onTape("asks", "canary") || onTape("asks", "SECRET") {
+        eprintln("FAIL the tape holds a variable that only the child reads")
+        return false
+    }
+    fs.unlink(path("sees"))
+    if !expect("replay asks", replayed("asks", "asks"), 0, want) {
+        return false
+    }
+    println("PASS a child sees the whole environment without the settings of the tape, and the tape does not")
+    return true
+}
+
+func lineEnd(s: str) -> usize {
+    var n: usize = 0
+    while n < s.len && s[n] != 10 {
+        n += 1
+    }
+    return n
+}
+
+func listedNames() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !shows("silent", "0") {
+        return false
+    }
+    if arm {
+        // The order is that of the emulator.
+        if !tool("list", tape("named"), "", 0, " args=1 vars=2 names=") || str.contains(text(), "leaf") {
+            return false
+        }
+    } else if !shows("whole", "6 names=WILLOWBARK,WILLOW,SECRET_CANARY,BARE,\"\",OAKS") || !shows("odd", "2 names=KEY,\"\"") {
+        return false
+    }
+    // A name can hold any byte but `=` and zero.
+    let strange = "A,B\\C\x1b[2J\x7f \xc3\xa9=leaf\n"
+    if !recordedIn(strange, "whole", "[unset]\n[unset]\n[unset]\nunset\n") || !shows("whole", "1 names=A\\x2cB\\x5cC\\x1b[2J\\x7f\\x20\\xc3\\xa9") {
+        return false
+    }
+    println("PASS kuda tape list prints the names of the variables and no value")
+    // A trace starts with the same line.
+    let line = text()[0..lineEnd(text())].as_str()
+    let kept = cat(line, "\n")
+    let out = path("whole.trace")
+    fs.unlink(out)
+    let args: [4]str = ["-i", cat("KUDA_REPLAY=", tape("whole")), cat("KUDA_REPLAY_TRACE=", out), path("whole")]
+    if !expect("trace whole", start(args, ""), 0, "[unset]\n[unset]\n[unset]\nunset\n") || !load("whole.trace") {
+        return false
+    }
+    if !str.starts_with(image[0..imageSize].as_str(), kept) {
+        eprintln("FAIL trace [{}] expected at its start [{}]", image[0..imageSize].as_str(), kept)
+        return false
+    }
+    println("PASS a trace starts with the line of kuda tape list for event 0")
+    return true
+}
+
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return inputs() && endings() && files() && damage() && settings() && refusals() && plain() && branches() && waits() && branchEndings() && network() && service() && childClient() && sealed() && reader() && itself()
+    return inputs() && endings() && files() && damage() && settings() && refusals() && plain() && namedOnly() && computedNames() && childSees() && listedNames() && branches() && waits() && branchEndings() && network() && service() && childClient() && sealed() && reader() && itself()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {

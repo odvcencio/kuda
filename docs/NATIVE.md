@@ -834,7 +834,8 @@ It can also make a Linux program that records a run and repeats it.
 With `build --tape`, the program writes the result of each system call to the
 file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
 same output and exit status. A server replays a session without its clients and
-without a network. The replay can run on Linux/amd64, on Linux/arm64 or on a
+without a network. Of the environment, a tape keeps only the variables that the
+program names. The replay can run on Linux/amd64, on Linux/arm64 or on a
 Mac, whichever of the two Linux platforms made the tape. Branches of `par` take
 turns on one thread in such a build.
 `kuda tape list` prints the system calls on a tape, and `kuda tape diff` prints

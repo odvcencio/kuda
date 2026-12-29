@@ -1882,9 +1882,76 @@ Without a variable, or with both, the program prints how to set them and does
 not run `main`. An empty value counts as not set. The program itself and its
 children never see the two variables, nor those of "Look inside a replay".
 
-A tape holds the whole environment and everything the program read, so it can
-hold passwords. It is created with mode 0600. Look at it before you send it to
-anyone.
+A tape holds the arguments and everything the program read, so it can hold
+passwords. It is created with mode 0600. Look at it before you send it to
+anyone. Of the environment it holds only the variables that the program can
+read, see below.
+
+### Choose the variables on a tape
+
+A tape is made to be sent to someone else, and the environment of a shell often
+holds keys. A tape therefore keeps a variable only if the program names it. The
+compiler collects the name in each call `os.env("NAME")` that it compiles into
+the program: your functions, the packages they use and the runtime. A program
+without such a call keeps no variable. You need no option for this:
+
+```kuda
+pkg report
+
+func main() uses /env:ro, /io/stdout:wo {
+    println("region {}", os.env("REGION") ?? "none")
+}
+```
+
+```text
+$ ./bin/kuda build --tape -o ./report report.kd
+$ env -i REGION=north API_KEY=0123 KUDA_RECORD=run.tape ./report
+region north
+$ ./bin/kuda tape list run.tape
+0 start result=1 bytes=22 args=1 vars=1 names=REGION
+1 write result=7 bytes=0
+2 write result=5 bytes=0
+3 write result=1 bytes=0
+4 exit_group result=0 bytes=0
+calls=4 bytes=22 tape=246 platform=linux/amd64 exit=0
+```
+
+`API_KEY` is not on the tape, neither its name nor its value.
+
+If a program computes a name, as in `os.env(os.argv(1))`, the compiler cannot
+know which variables it reads. A constant counts as computed too. The build then
+stops and names the call:
+
+```text
+report.kd:4 near 'env': --tape cannot tell which variable os.env reads here: add --tape-env=NAME,... to keep the variables with these names on the tape, or --tape-env=all to keep the whole environment
+```
+
+| Option of `build --tape` | The tape keeps |
+|---|---|
+| none | the variables that the program names |
+| `--tape-env=NAME,NAME,...` | these too |
+| `--tape-env=all` | the whole environment, with every password in it |
+
+- In a tape build, `os.env` finds the variables on the tape and no others, in a
+  recording as in a replay. With `--tape-env=REGION`, `os.env(os.argv(1))`
+  gives `none` for `API_KEY` even if it is set. The same program built without
+  `--tape` finds it.
+- A child of `proc.run` or `proc.spawn` gets the whole environment without the
+  settings of the tape, as in a normal build.
+- A variable that the program names is on the tape with its value, also if it is
+  a password. The DeltaDB server names `DELTADB_PASSWORD`, so its tapes hold
+  the password. A replay needs the value, because the program can do anything
+  with it. Record with a password that you use nowhere else.
+- Other ways to the environment are not covered. What a child prints to
+  `proc.run` is on the tape, and so is what the program reads from a file such as
+  `/proc/self/environ`. Arguments are on the tape as they are.
+- If you replay a tape with a changed build that names one more variable, that
+  variable is not on the tape and `os.env` gives `none`.
+- A program can name 1,024 variables. The arguments and the kept variables take
+  at most 2 MiB together. With more, a recording stops with status 72 before it
+  makes the tape. Variables that are not kept do not count.
+- Compilers up to 0.18.0 kept the whole environment. `kuda tape list` shows
+  what an old tape has. A program that replays such a tape sees all its variables.
 
 ### What a replay does
 
@@ -2162,17 +2229,17 @@ apply to it.
 
 | Program | Size without | Size with `--tape` |
 |---|---|---|
-| One that prints a line | 0.7 KB | 36.9 KB |
-| The DeltaDB server | 305 KB | 350 KB |
-| This compiler | 5,352 KB | 5,495 KB |
+| One that prints a line | 0.7 KB | 40.1 KB |
+| The DeltaDB server | 309 KB | 356 KB |
+| This compiler | 6,230 KB | 6,385 KB |
 
 A KB is 1,000 bytes here. The programs are for Linux/amd64. For Linux/arm64
-the first one has 37.0 KB with `--tape` and the DeltaDB server 388 KB, and for
-macOS 66.4 KB and 413 KB. On arm64, 16 bytes of code before each call in the
+the first one has 39.9 KB with `--tape` and the DeltaDB server 395 KB, and for
+macOS 66.4 KB and 430 KB. On arm64, 16 bytes of code before each call in the
 source ask whether the replay stops there. The DeltaDB server has 2,021 such
 places.
 
-Of these bytes, 36 KB are code that every tape build has. The rest is the
+Of these bytes, 39 KB are code that every tape build has. The rest is the
 table of places: 9 to 12 bytes for each call in the source, including the names
 and the locals. The program reads the table only for a stop, a trace or a
 message.
@@ -2214,8 +2281,9 @@ All numbers are little-endian words of 8 bytes.
 - `check` is a digest of all events up to and including this one, and of the
   platform.
 
-Event 0 is not a call. Its data holds the arguments and then the environment.
-Each string ends in a zero byte. Its result is the number of arguments. The
+Event 0 is not a call. Its data holds the arguments and then the kept variables
+that were set, each as `NAME=value`, in the order of the environment. Each
+string ends in a zero byte. Its result is the number of arguments. The
 result of `exit_group` is the exit status.
 
 If a call returns data in more than one place, such as the bytes of a datagram
@@ -2236,11 +2304,11 @@ earlier compiler built cannot replay version 2 and says so.
 
 ```text
 $ ./bin/kuda tape list run.tape
-0 start result=1 bytes=1318
+0 start result=1 bytes=21 args=1 vars=1 names=REGION
 1 clock_gettime result=0 bytes=16
 2 write result=5 bytes=0
 3 exit_group result=0 bytes=0
-calls=3 bytes=1334 tape=1518 platform=linux/amd64 exit=0
+calls=3 bytes=37 tape=221 platform=linux/amd64 exit=0
 ```
 
 Each line has the event number, the system call, its result, and the number of
@@ -2248,7 +2316,12 @@ bytes that the kernel returned. The summary has the number of calls, the bytes
 returned, the size of the tape, the platform of the recording and the exit
 status. `exit=none` means that the
 program did not end by itself. The command does not print the data, but the tape
-file itself holds the environment and all input.
+file itself holds the arguments, the kept variables and all input.
+
+The line of event 0 also has the number of arguments, the number of variables
+and their names, never a value. A byte of a name that is not a plain character
+is printed as `\x2c`, an empty name as `""`, and a string without an equals sign
+as `?`.
 
 `kuda tape diff` compares two tapes and prints the first event that differs:
 
