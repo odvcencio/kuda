@@ -1,0 +1,219 @@
+pkg selena_compiler
+
+import std.wire
+
+// SGP1 stores a flat directory before its tightly packed page payloads.
+// The mesh already supplied to the graph stays resident at the start of
+// both buffers. Only streamed pages appear in the directory.
+const (
+    pageMagic: u32 = 0x31504753
+    pageHeaderBytes: usize = 32
+    pageEntryBytes: usize = 12
+    pageCountLimit: usize = 4096
+    pageSlotLimit: usize = 8
+)
+
+// Each vertex contains eight finite little-endian f32 values: position,
+// normal and UV. Indices are little-endian u32 triangle triples, relative
+// to the first vertex in this page.
+struct MeshPage {
+    vertices: []u8,
+    indices: []u8,
+}
+
+// Offset is absolute in the file. Vertices and indices count elements.
+// The FNV-1a checksum covers both streams in their on-disk order.
+struct MeshPageInfo {
+    offset: usize,
+    vertices: usize,
+    indices: usize,
+    hash: u32,
+}
+
+struct MeshPages {
+    count: usize,
+    slots: usize,
+    slotVertices: usize,
+    slotIndices: usize,
+    baseVertices: usize,
+    baseIndices: usize,
+    fileBytes: usize,
+    pages: [4096]MeshPageInfo,
+}
+
+func pageFits(vertices: usize, indices: usize) -> bool {
+    return vertices > 0 && vertices <= pageVertexLimit && indices > 0 && indices <= pageIndexLimit && indices % 3 == 0
+}
+
+// Check the physical allocations independently of the virtual file size.
+// Divide remaining capacity so no multiplication can wrap.
+func heapFits(count: usize, slots: usize, vertices: usize, indices: usize, baseVertices: usize, baseIndices: usize) -> bool {
+    return count > 0 && count <= pageCountLimit && slots > 0 && slots <= count && slots <= pageSlotLimit && pageFits(baseVertices, baseIndices) && pageFits(vertices, indices) && vertices <= (pageVertexLimit - baseVertices) / slots && indices <= (pageIndexLimit - baseIndices) / slots
+}
+
+// Read only the fixed header. The returned byte count includes the header
+// and all descriptors, so one more read can fill the rest of the directory.
+func MeshPageDirectoryBytes(header: []u8) -> usize {
+    if header.len < pageHeaderBytes {
+        return 0
+    }
+    var r = wire.NewByteReader(header)
+    if wire.ReadU32LE(&mut r) != pageMagic {
+        return 0
+    }
+    let count = wire.ReadU32LE(&mut r) as usize
+    let slots = wire.ReadU32LE(&mut r) as usize
+    let vertices = wire.ReadU32LE(&mut r) as usize
+    let indices = wire.ReadU32LE(&mut r) as usize
+    let baseVertices = wire.ReadU32LE(&mut r) as usize
+    let baseIndices = wire.ReadU32LE(&mut r) as usize
+    let size = wire.ReadU32LE(&mut r) as usize
+    if !heapFits(count, slots, vertices, indices, baseVertices, baseIndices) {
+        return 0
+    }
+    let n = pageHeaderBytes + count * pageEntryBytes
+    // Every page has at least one vertex and one triangle.
+    if size % 4 != 0 || size < n + count * 44 {
+        return 0
+    }
+    return n
+}
+
+// Validate every range without reading any payload. The caller supplies
+// the actual file size separately, so truncated or trailing data fails
+// even when only the directory has been fetched.
+func ReadMeshPages(directory: []u8, fileBytes: usize, out: &mut MeshPages) -> bool {
+    let n = MeshPageDirectoryBytes(directory)
+    if n == 0 || directory.len < n {
+        return false
+    }
+    var r = wire.NewByteReader(directory[4..n])
+    var plan: MeshPages
+    plan.count = wire.ReadU32LE(&mut r) as usize
+    plan.slots = wire.ReadU32LE(&mut r) as usize
+    plan.slotVertices = wire.ReadU32LE(&mut r) as usize
+    plan.slotIndices = wire.ReadU32LE(&mut r) as usize
+    plan.baseVertices = wire.ReadU32LE(&mut r) as usize
+    plan.baseIndices = wire.ReadU32LE(&mut r) as usize
+    plan.fileBytes = wire.ReadU32LE(&mut r) as usize
+    if plan.fileBytes != fileBytes {
+        return false
+    }
+    var at = n
+    for i in 0..plan.count {
+        let v = wire.ReadU32LE(&mut r) as usize
+        let k = wire.ReadU32LE(&mut r) as usize
+        let hash = wire.ReadU32LE(&mut r)
+        if !pageFits(v, k) || v > plan.slotVertices || k > plan.slotIndices {
+            return false
+        }
+        let size = v * 32 + k * 4
+        if size > fileBytes - at {
+            return false
+        }
+        plan.pages[i] = MeshPageInfo.{ offset: at, vertices: v, indices: k, hash: hash }
+        at += size
+    }
+    if at != fileBytes {
+        return false
+    }
+    *out = plan
+    return true
+}
+
+// Pass consecutive, nonempty chunks at four-byte boundaries. Offset is
+// relative to the start of this page, not the file. The first chunk resets
+// the checksum. The last compares it with the descriptor.
+func CheckMeshPageChunk(info: MeshPageInfo, offset: usize, bytes: []u8, hash: &mut u32) -> bool {
+    if !pageFits(info.vertices, info.indices) || offset % 4 != 0 || bytes.len == 0 || bytes.len % 4 != 0 {
+        return false
+    }
+    let size = info.vertices * 32 + info.indices * 4
+    if offset > size || bytes.len > size - offset {
+        return false
+    }
+    let seed = if offset == 0 {
+        pageHashSeed
+    } else {
+        *hash
+    }
+    let h = UpdatePageHash(info.vertices, offset, bytes, seed)
+    if h == pageBadWord || (bytes.len == size - offset && h != info.hash as u64) {
+        return false
+    }
+    *hash = h as u32
+    return true
+}
+
+func CheckMeshPage(info: MeshPageInfo, payload: []u8) -> bool {
+    var h: u32
+    return pageFits(info.vertices, info.indices) && payload.len == info.vertices * 32 + info.indices * 4 && CheckMeshPageChunk(info, 0, payload, &mut h)
+}
+
+// The two stream capacities are independent maxima. Never pad a payload
+// to its slot size on disk. Do not touch dst until the whole input fits
+// and validates. Source slices must be disjoint from dst.
+func PackMeshPages(meshes: []MeshPage, slots: usize, baseVertices: usize, baseIndices: usize, mut dst: []mut u8) -> usize {
+    let count = meshes.len
+    if count == 0 || count > pageCountLimit || slots == 0 || slots > count || slots > pageSlotLimit {
+        return 0
+    }
+    var size = pageHeaderBytes + count * pageEntryBytes
+    var vertices: usize
+    var indices: usize
+    var hashes: [4096]u32
+    for mesh in meshes {
+        let v = mesh.vertices.len / 32
+        let k = mesh.indices.len / 4
+        if mesh.vertices.len % 32 != 0 || mesh.indices.len % 4 != 0 || !pageFits(v, k) {
+            return 0
+        }
+        let bytes = mesh.vertices.len + mesh.indices.len
+        if bytes > 0xffffffff - size {
+            return 0
+        }
+        size += bytes
+        vertices = math.max(vertices, v)
+        indices = math.max(indices, k)
+    }
+    if size > dst.len || !heapFits(count, slots, vertices, indices, baseVertices, baseIndices) {
+        return 0
+    }
+    for i, mesh in meshes {
+        let v = mesh.vertices.len / 32
+        let h = UpdatePageHash(v, 0, mesh.vertices, pageHashSeed)
+        if h == pageBadWord {
+            return 0
+        }
+        let check = UpdatePageHash(v, mesh.vertices.len, mesh.indices, h as u32)
+        if check == pageBadWord {
+            return 0
+        }
+        hashes[i] = check as u32
+    }
+    var w = wire.NewByteWriter(dst[..size])
+    wire.WriteU32LE(&mut w, pageMagic)
+    wire.WriteU32LE(&mut w, count as u32)
+    wire.WriteU32LE(&mut w, slots as u32)
+    wire.WriteU32LE(&mut w, vertices as u32)
+    wire.WriteU32LE(&mut w, indices as u32)
+    wire.WriteU32LE(&mut w, baseVertices as u32)
+    wire.WriteU32LE(&mut w, baseIndices as u32)
+    wire.WriteU32LE(&mut w, size as u32)
+    for i, mesh in meshes {
+        wire.WriteU32LE(&mut w, (mesh.vertices.len / 32) as u32)
+        wire.WriteU32LE(&mut w, (mesh.indices.len / 4) as u32)
+        wire.WriteU32LE(&mut w, hashes[i])
+    }
+    for mesh in meshes {
+        for b in mesh.vertices {
+            dst[w.pos] = b
+            w.pos += 1
+        }
+        for b in mesh.indices {
+            dst[w.pos] = b
+            w.pos += 1
+        }
+    }
+    return size
+}

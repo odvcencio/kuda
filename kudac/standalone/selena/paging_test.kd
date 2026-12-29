@@ -1,0 +1,143 @@
+pkg selena_compiler
+
+import std.wire
+
+func writePageWord(mut data: []mut u8, at: usize, value: u32) {
+    var w = wire.NewByteWriter(data[at..])
+    assert(wire.WriteU32LE(&mut w, value))
+}
+
+test "SGP1 keeps the fallback outside the file and sizes streams independently" {
+    var vertices: [128]u8
+    var indices: [24]u8
+    vertices[127] = 0x3f
+    indices[4] = 1
+    indices[8] = 2
+    let meshes = [MeshPage.{ vertices: vertices[..96], indices: indices[..] }, MeshPage.{ vertices: vertices[..], indices: indices[..12] }]
+    var file: [320]u8
+    file[316] = 42
+    let size = PackMeshPages(meshes[..], 1, 6, 9, file[..])
+    assert(size == 316 && file[316] == 42 && file[..4].as_str() == "SGP1")
+    assert(MeshPageDirectoryBytes(file[..31]) == 0)
+    assert(MeshPageDirectoryBytes(file[..32]) == 56)
+    var plan: MeshPages
+    assert(ReadMeshPages(file[..56], size, &mut plan))
+    assert(plan.count == 2 && plan.slots == 1 && plan.baseVertices == 6 && plan.baseIndices == 9)
+    assert(plan.slotVertices == 4 && plan.slotIndices == 6 && plan.fileBytes == size)
+    let first = plan.pages[0]
+    let second = plan.pages[1]
+    assert(first.offset == 56 && first.vertices == 3 && first.indices == 6)
+    assert(second.offset == 176 && second.vertices == 4 && second.indices == 3)
+    assert(CheckMeshPage(first, file[first.offset..second.offset]))
+    assert(CheckMeshPage(second, file[second.offset..size]))
+    assert(file[second.offset..second.offset + 128].as_str() == vertices[..].as_str())
+    assert(!CheckMeshPage(second, file[second.offset..]))
+    assert(!CheckMeshPage(second, file[second.offset..size - 4]))
+}
+
+test "SGP1 rejects invalid counts, inflated descriptors and overflow without publishing a plan" {
+    var vertices: [96]u8
+    var indices: [12]u8
+    var file: [156]u8
+    let meshes = [MeshPage.{ vertices: vertices[..], indices: indices[..] }]
+    let n = PackMeshPages(meshes[..], 1, 3, 3, file[..])
+    assert(n == 152)
+    var plan: MeshPages
+    plan.count = 99
+    assert(!ReadMeshPages(file[..43], n, &mut plan))
+    assert(!ReadMeshPages(file[..44], n + 4, &mut plan))
+    assert(!ReadMeshPages(file[..44], n - 4, &mut plan))
+    for i in 0..10 {
+        let saved = pageWord(file[..], 4 * i)
+        writePageWord(file[..], 4 * i, 0)
+        assert(!ReadMeshPages(file[..44], n, &mut plan))
+        writePageWord(file[..], 4 * i, 0xffffffff)
+        assert(!ReadMeshPages(file[..44], n, &mut plan))
+        writePageWord(file[..], 4 * i, saved)
+    }
+    writePageWord(file[..], 28, 156)
+    assert(!ReadMeshPages(file[..], 156, &mut plan))
+    writePageWord(file[..], 28, 152)
+    writePageWord(file[..], 32, 2)
+    assert(!ReadMeshPages(file[..44], n, &mut plan))
+    writePageWord(file[..], 32, 4)
+    assert(!ReadMeshPages(file[..44], n, &mut plan))
+    writePageWord(file[..], 32, 3)
+    writePageWord(file[..], 36, 2)
+    assert(!ReadMeshPages(file[..44], n, &mut plan))
+    assert(plan.count == 99)
+}
+
+test "SGP1 checks slot capacity, index locality and all float lanes before writing" {
+    var vertices: [96]u8
+    var indices: [12]u8
+    var dst: [152]u8
+    let meshes = [MeshPage.{ vertices: vertices[..], indices: indices[..] }]
+    assert(PackMeshPages(meshes[..], 0, 3, 3, dst[..]) == 0)
+    assert(PackMeshPages(meshes[..], 2, 3, 3, dst[..]) == 0)
+    assert(PackMeshPages(meshes[..], 1, 3, 4, dst[..]) == 0)
+    assert(PackMeshPages(meshes[..], 1, 8388606, 3, dst[..]) == 0)
+    assert(PackMeshPages(meshes[..], 1, 3, 33554430, dst[..]) == 0)
+    assert(PackMeshPages(meshes[..], 1, 3, 3, dst[..151]) == 0)
+    indices[8] = 3
+    assert(PackMeshPages(meshes[..], 1, 3, 3, dst[..]) == 0)
+    indices[8] = 2
+    let invalid = [0x7f800000u32, 0xff800000u32, 0x7fc00001u32]
+    for bits in invalid {
+        writePageWord(vertices[..], 92, bits)
+        assert(PackMeshPages(meshes[..], 1, 3, 3, dst[..]) == 0)
+    }
+    for b in dst {
+        assert(b == 0)
+    }
+    writePageWord(vertices[..], 92, 0x7f7fffff)
+    assert(PackMeshPages(meshes[..], 1, 8388605, 33554427, dst[..]) == 152)
+}
+
+test "SGP1 chunk validation spans a 48 KiB boundary and crosses into triangle indices" {
+    var verts: [49184]u8
+    var indices: [12]u8
+    var file: [49240]u8
+    let meshes = [MeshPage.{ vertices: verts[..], indices: indices[..] }]
+    writePageWord(indices[..], 8, 1536)
+    assert(PackMeshPages(meshes[..], 1, 3, 3, file[..]) == file.len)
+    var plan: MeshPages
+    assert(ReadMeshPages(file[..], file.len, &mut plan))
+    let page = plan.pages[0]
+    let bytes = file[page.offset..]
+    var hash = 1u32
+    assert(!CheckMeshPageChunk(page, 0, bytes[..0], &mut hash))
+    assert(!CheckMeshPageChunk(page, 0, bytes[..5], &mut hash))
+    assert(!CheckMeshPageChunk(page, 1, bytes[..4], &mut hash))
+    assert(!CheckMeshPageChunk(page, bytes.len, bytes[..4], &mut hash))
+    assert(CheckMeshPageChunk(page, 0, bytes[..49152], &mut hash))
+    let prefix = hash
+    bytes[49153] = 1
+    assert(!CheckMeshPageChunk(page, 49152, bytes[49152..], &mut hash))
+    assert(hash == prefix)
+    bytes[49153] = 0
+    assert(CheckMeshPageChunk(page, 49152, bytes[49152..], &mut hash))
+    assert(hash == page.hash)
+}
+
+test "page rebasing validates the entire delivery before modifying any index" {
+    var payload: [108]u8
+    payload[100] = 1
+    payload[104] = 2
+    // 96 zero bytes followed by little-endian indices 0, 1, 2.
+    let expected = 0x7c71bd36u32
+    assert(UpdatePageHash(3, 0, payload[..], 2166136261) == expected as u64)
+    assert(!RebaseMeshPage(payload[..], 3, 3, 12, expected + 1u32))
+    assert(!RebaseMeshPage(payload[..], 3, 3, 0xfffffffe, expected))
+    assert(!RebaseMeshPage(payload[..107], 3, 3, 12, expected))
+    payload[104] = 3
+    // The checksum matches the corrupt page, but index 3 is not local.
+    assert(!RebaseMeshPage(payload[..], 3, 3, 12, 0xcc9dfc47))
+    assert(pageWord(payload[..], 96) == 0 && pageWord(payload[..], 100) == 1 && pageWord(payload[..], 104) == 3)
+    payload[104] = 2
+    assert(RebaseMeshPage(payload[..], 3, 3, 0xfffffffd, expected))
+    assert(pageWord(payload[..], 96) == 0xfffffffd && pageWord(payload[..], 100) == 0xfffffffe && pageWord(payload[..], 104) == 0xffffffff)
+    for b in payload[..96] {
+        assert(b == 0)
+    }
+}
