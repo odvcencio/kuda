@@ -1,0 +1,102 @@
+pkg selena_compiler
+
+// Visible normal sampling in stretched space. The density and BRDF use
+// the same anisotropic slopes and Smith projected area, but different
+// masking terms. See docs/SELENA_GGX.md for the sampling convention.
+func ggxFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> bool {
+    let slopes = """
+        selGGXSlopes(alpha: vec2) -> vec2 {
+            return clamp(alpha,vec2(0.01),vec2(1.0))
+        }
+        """
+    let area = """
+        selGGXArea(v: vec3, a: vec2) -> float {
+            return length(vec3(v.xy*a,v.z))
+        }
+        """
+    let distribution = """
+        selGGXDistribution(h: vec3, a: vec2) -> float {
+            let slope = vec3(h.xy/a,h.z)
+            let d = dot(slope,slope)
+            return 1.0/(3.14159265359*a.x*a.y*d*d)
+        }
+        """
+    // A reflected direction sampled uniformly on the spherical cap
+    // z > -w.z gives a visible microfacet normal after unstretching.
+    let visible = """
+        ggxVisible(v: vec3, alpha: vec2, xi: vec2) -> vec3 {
+            if v.z <= 0.0 { return vec3(0.0) }
+            let a = selGGXSlopes(alpha)
+            let w = normalize(vec3(v.xy*a,v.z))
+            let u = clamp(xi.x,0.0,0.99999994)
+            let span = (1.0+w.z)*u
+            let radial = sqrt(max(0.0,span*(2.0-span)))
+            let phi = 6.28318530718*fract(xi.y)
+            let xy = w.xy+radial*vec2(cos(phi),sin(phi))
+            return normalize(vec3(xy*a,(1.0+w.z)*(1.0-u)))
+        }
+        """
+    let density = """
+        ggxPDF(v: vec3, l: vec3, alpha: vec2) -> float {
+            if v.z <= 0.0 || l.z <= 0.0 { return 0.0 }
+            let a = selGGXSlopes(alpha)
+            let wo = normalize(v)
+            let sum = wo+normalize(l)
+            if dot(sum,sum) < 0.00000000000000000001 { return 0.0 }
+            let d = selGGXDistribution(normalize(sum),a)
+            return d/(2.0*(wo.z+selGGXArea(wo,a)))
+        }
+        """
+    let reflection = """
+        ggxReflection(v: vec3, alpha: vec2, xi: vec2) -> vec4 {
+            if v.z <= 0.0 { return vec4(0.0) }
+            let h = ggxVisible(v,alpha,xi)
+            let l = normalize(reflect(-v,h))
+            if l.z <= 0.0 { return vec4(0.0) }
+            let pdf = ggxPDF(v,l,alpha)
+            if pdf <= 0.0 { return vec4(0.0) }
+            return vec4(l,pdf)
+        }
+        """
+    let brdf = """
+        ggxBRDF(v: vec3, l: vec3, alpha: vec2, f0: vec3) -> vec3 {
+            if v.z <= 0.0 || l.z <= 0.0 { return vec3(0.0) }
+            let a = selGGXSlopes(alpha)
+            let wo = normalize(v)
+            let wi = normalize(l)
+            let sum = wo+wi
+            if dot(sum,sum) < 0.00000000000000000001 { return vec3(0.0) }
+            let d = selGGXDistribution(normalize(sum),a)
+            let fresnel = mix(saturate(f0),vec3(1.0),pow(1.0-saturate(0.5*length(sum)),5.0))
+            let masking = wi.z*selGGXArea(wo,a)+wo.z*selGGXArea(wi,a)
+            return fresnel*d/max(0.000001,2.0*masking)
+        }
+        """
+    let defs = [slopes, area, distribution, visible, density, reflection, brdf]
+    let selected = librarySelection(scope, defs[..])
+    for i in 0..defs.len {
+        if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func ggxChecks() -> bool {
+    let scene = """
+        material Metal {
+            surface(g) -> color {
+                let v = vec3(0.0,0.0,1.0)
+                let a = vec2(0.14,0.35)
+                let s = ggxReflection(v,a,g.uv)
+                if s.w <= 0.0 { return vec3(0.0) }
+                let bsdf = ggxBRDF(v,s.xyz,a,vec3(0.92,0.62,0.31))
+                return bsdf*(s.z/s.w)
+            }
+        }
+        """
+    let one = "material M { surface(g) -> color { return ggxVisible(vec3(0,0,1),vec2(0.2),g.uv) } }"
+    let own = "fn ggxPDF(a: float) -> float { return a } material M { surface(g) -> color { return vec3(ggxPDF(0.5)) } }"
+    let wrong = "material M { surface(g) -> color { return ggxBRDF(vec3(1),vec3(1),0.1,vec3(0.04)) } }"
+    return sample(scene, false, 12288, "fn ggxPDF(", "ggxDielectric") && sample(scene, true, 12288, "float3 ggxBRDF(", "selFiber") && sample(one, false, 4096, "fn ggxVisible(", "selGGXDistribution") && sample(own, false, 4096, "fn ggxPDF(v_a", "selGGXArea") && sample(wrong, true, 4096, "", "")
+}

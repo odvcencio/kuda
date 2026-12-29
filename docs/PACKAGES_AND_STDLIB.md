@@ -71,6 +71,21 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 
 > **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
+### Limit the time for a whole HTTP request
+
+Create a deadline once with `let budget = http.After(2500)`. Pass it to
+`http.ReceiveUntil(fd, buf[..], budget)` to give the entire request 2.5 seconds.
+Headers and the body share this time even when the client sends one byte at a
+time. The 16 KiB limit and errors match `http.Receive`. An expired deadline
+returns `http.ReceiveErr.Timeout` without another read.
+
+`budget.RemainingMillis()` returns zero once the time is up. It rounds a
+positive fraction of a millisecond up to one. Use `budget.Write(fd, bytes)`
+for a raw reply with the same deadline. Close the socket if the write fails
+because the peer may already have received part of the reply. These operations
+need `/clock:ro` for the monotonic clock. The original `http.Receive` still
+takes a timeout per read and needs only `/net:rw`.
+
 ### Compose a shared scene for rendering and physics
 
 Use `std.scene` to describe an asset once and place it by reference. Each
@@ -179,6 +194,43 @@ Compare ordinary fields with `Changes`. Combine that result with
 deformation, rendering and any collision surface that follows the pose.
 `SameGeometry` still allows instances to share their rest mesh.
 
+### Compile a shader with std.selena
+
+Save this source as `glaze.sel` and run `kuda check glaze.sel`.
+
+```selena
+material Glaze {
+    param absorption: vec3 = vec3(0.125, 0.5, 1.0)
+    surface(geo) -> color {
+        return volumeTransmittance(absorption, 0.5)
+    }
+}
+```
+
+`kuda build -o glaze glaze.sel` creates a new directory. It writes
+`render.wgsl`, `render.metal`, the uniform block in `defaults.bin` and
+`plan.json` with the bindings, entry points and layout. A compute stage
+adds `compute.wgsl` and `compute.metal`. Use `kuda selena --wgsl glaze.sel`
+or `kuda selena --metal glaze.sel` to inspect a stage. Pass `--compute` to
+select the compute stage of a mixed file, or `--material Glaze` to choose a
+material by name. The compiler emits source. Compile and validate it with
+the target graphics API before using it on a device.
+
+To compile a string in memory, see the [Kuda example](../examples/selena/compile/main.kd).
+`selena.CompileShader(source, material, &mut out)` accepts a caller-owned
+`selena.ShaderOutput` and needs no file or process capabilities. Use the
+prefix lengths below. Reusing the output clears every length on failure.
+The diagnostic is in `out.line` and `out.message[0..out.messageBytes]`.
+
+| Buffer | Number of valid bytes |
+| --- | --- |
+| `renderWGSL` | `renderBytes` |
+| `renderMetal` | `metalBytes` |
+| `computeWGSL` | `computeBytes` |
+| `computeMetal` | `kernelBytes` |
+| `plan` | `planBytes` |
+| `defaults` | `defaultBytes` |
+
 ### Generate and measure a solid with std.selena
 
 Describe dimensions and positions in integer micrometres. Use `TurnPlan` for
@@ -189,6 +241,17 @@ triangle mesh, `SolidProperties` returns volume in mm³, centroid in mm and
 six inertia terms in mm⁵. With density in kg/m³, multiply volume by density
 and 10⁻⁹ for mass in kg. Multiply the inertia terms by density and 10⁻¹⁵
 for kg·m². These properties describe the tessellation at the chosen tolerance.
+
+For other shapes, start with a [regular subdivision patch](SELENA_PATCHES.md)
+or a [quad surface with creases](SELENA_LIMITS.md), then add
+[adaptive displacement](SELENA_MICROPOLYGONS.md). Build a
+[triangle hierarchy](SELENA_BVH.md) and [trace rays](SELENA_RAYS.md)
+against it from a compute shader. You can
+also use the same [procedural field](SELENA_FRACTALS.md),
+[anisotropic GGX](SELENA_GGX.md), [strand scattering](SELENA_FIBERS.md)
+and [volume](SELENA_VOLUME.md)
+controls from Kuda and a Selena shader. The examples give the units,
+buffer layouts and numerical comparisons.
 
 Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
 [standalone library manifest](../kudac/standalone/native.libs) lists the

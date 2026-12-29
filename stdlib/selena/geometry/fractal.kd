@@ -1,0 +1,168 @@
+pkg std.selena
+
+import std.math as numeric
+
+// Integer cell coordinates repeat every 65536 cells. Split off the
+// fractional part first to retain detail at negative coordinates near zero.
+// The offset keeps both neighbor keys positive before the unsigned cast.
+func noiseGridKey(x: f64) -> f64 {
+    return x - numeric.FloorF64(x * 0.0000152587890625) * 65536.0 + 65536.0
+}
+
+// The same wrapping u32 mixer in Selena supplies one offset and three
+// slope components. Binary scale factors make every coefficient exact
+// at both single and double precision.
+func noisePlane(cell: Vec3, seed: u32) -> Field {
+    let a = ((cell.x as u32) & 65535) * 1924867219
+    let b = ((cell.y as u32) & 65535) * 1274126177
+    let c = ((cell.z as u32) & 65535) * 277803737
+    let key = (seed ^ a ^ b ^ c) + 1640531527
+    let u = (key ^ (key >> 15)) * 2246822519u32
+    let v = (u ^ (u >> 13)) * 3266489917u32
+    let word = v ^ (v >> 16)
+    let slope = Vec3.{ x: (((word >> 8) & 255) as f64 - 127.5) * 0.0029296875, y: (((word >> 16) & 255) as f64 - 127.5) * 0.0029296875, z: ((word >> 24) as f64 - 127.5) * 0.0029296875 }
+    return Field.{ gradient: slope, value: ((word & 255) as f64 - 127.5) * 0.00390625 }
+}
+
+func noiseNeighbor(x: f64) -> f64 {
+    return if x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+// Blend local planes from two cubic grids displaced by half a cell in
+// every axis. At squared radius 1/2 the nearest site and three face
+// neighbors cover all nonzero contributions on each grid.
+func FieldNoise(p: Vec3, seed: u32) -> Field {
+    guard vecFinite(p) else {
+        return Field.{  }
+    }
+    let whole = Vec3.{ x: numeric.FloorF64(p.x), y: numeric.FloorF64(p.y), z: numeric.FloorF64(p.z) }
+    let local = vecAdd(p, whole, -1.0)
+    let key = Vec3.{ x: noiseGridKey(whole.x), y: noiseGridKey(whole.y), z: noiseGridKey(whole.z) }
+    var numerator: Field
+    var denominator: Field
+    for layer in 0..2 {
+        let shift = 0.5 * (layer as f64)
+        let bias = 0.5 - shift
+        let center = Vec3.{ x: numeric.FloorF64(local.x + bias), y: numeric.FloorF64(local.y + bias), z: numeric.FloorF64(local.z + bias) }
+        let cell = vecAdd(key, center, 1.0)
+        let delta = Vec3.{ x: local.x - (center.x + shift), y: local.y - (center.y + shift), z: local.z - (center.z + shift) }
+        let offsets = [Vec3.{  }, Vec3.{ x: noiseNeighbor(delta.x) }, Vec3.{ y: noiseNeighbor(delta.y) }, Vec3.{ z: noiseNeighbor(delta.z) }]
+        for offset in offsets {
+            let r = vecAdd(delta, offset, -1.0)
+            let t = 0.5 - vecLength2(r)
+            if t <= 0.0 {
+                continue
+            }
+            let h = noisePlane(vecAdd(cell, offset, 1.0), seed + (layer as u32) * 1597334677)
+            let sample = h.value + fieldDot(r, h.gradient)
+            let weight = t * t * t
+            let slope = -6.0 * t * t
+            denominator.value += weight
+            denominator.gradient = vecAdd(denominator.gradient, r, slope)
+            numerator.value += sample * weight
+            numerator.gradient = vecAdd(vecAdd(numerator.gradient, r, slope * sample), h.gradient, weight)
+        }
+    }
+    // At least one active site covers each point. Differentiate both the
+    // sum and its normalization to avoid seams at lattice boundaries.
+    let value = numerator.value / denominator.value
+    let delta = vecAdd(numerator.gradient, denominator.gradient, -value)
+    return Field.{ gradient: vecAdd(Vec3.{  }, delta, 1.0 / denominator.value), value: value }
+}
+
+func noiseLayers(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64, ridged: bool) -> Field {
+    guard octaves > 0 && vecFinite(p) && numeric.IsFiniteF64(lacunarity) && numeric.IsFiniteF64(gain) && math.abs(footprint) < 0.5 else {
+        return Field.{  }
+    }
+    let count = if octaves > 16 {
+        16usize
+    } else {
+        octaves as usize
+    }
+    let stepSize = numeric.ClampF64(lacunarity, 1.0, 8.0)
+    let falloff = numeric.SaturateF64(gain)
+    var frequency = 1.0
+    var amplitude = 1.0
+    var norm: f64
+    var result: Field
+    for i in 0..count {
+        if amplitude == 0.0 {
+            break
+        }
+        // Keep the unfiltered amplitude sum. Dividing by visible weights
+        // would amplify the remaining octaves as finer detail fades out.
+        norm += amplitude
+        let span = math.abs(footprint) * frequency
+        if span < 0.5 {
+            let offset = Vec3.{ x: 0.1875, y: 0.6875, z: 0.3125 }
+            let q = vecAdd(vecAdd(Vec3.{  }, p, frequency), offset, i as f64)
+            var f = FieldNoise(q, seed + (i as u32) * 1013904223)
+            if ridged {
+                let radial = math.sqrt(f.value * f.value + 0.0009765625)
+                let peak = 1.03125 - radial
+                f.gradient = vecAdd(Vec3.{  }, f.gradient, -2.0 * peak * f.value / radial)
+                f.value = peak * peak
+            }
+            let x = numeric.SaturateF64(4.0 * span - 1.0)
+            let weight = amplitude * (1.0 - x * x * (3.0 - 2.0 * x))
+            result.gradient = vecAdd(result.gradient, f.gradient, frequency * weight)
+            result.value += f.value * weight
+        }
+        frequency *= stepSize
+        amplitude *= falloff
+    }
+    return Field.{ gradient: vecAdd(Vec3.{  }, result.gradient, 1.0 / norm), value: result.value / norm }
+}
+
+// Footprint is the sample width in input cells. Hold it fixed when using
+// the returned spatial derivative. Pass zero to retain every octave.
+func FieldFractal(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Field {
+    return noiseLayers(p, seed, octaves, lacunarity, gain, footprint, false)
+}
+
+// Smooth the crest over 1/32 of a scalar unit so the normal stays finite
+// as a layer crosses zero. The same footprint window applies to each crest.
+func FieldRidged(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Field {
+    return noiseLayers(p, seed, octaves, lacunarity, gain, footprint, true)
+}
+
+// Divergence-free 3D curl velocity computed from three independently
+// seeded and offset analytic FieldFractal gradients.
+func FieldCurl(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, footprint: f64) -> Vec3 {
+    guard octaves > 0 && vecFinite(p) && numeric.IsFiniteF64(lacunarity) && numeric.IsFiniteF64(gain) && math.abs(footprint) < 0.5 else {
+        return Vec3.{  }
+    }
+    let offY = Vec3.{ x: 31.5, y: -15.75, z: 26.25 }
+    let offZ = Vec3.{ x: -41.25, y: 17.5, z: -13.75 }
+    let gx = FieldFractal(p, seed, octaves, lacunarity, gain, footprint).gradient
+    let gy = FieldFractal(vecAdd(p, offY, 1.0), seed + 1597334677u32, octaves, lacunarity, gain, footprint).gradient
+    let gz = FieldFractal(vecAdd(p, offZ, 1.0), seed + 3194669354u32, octaves, lacunarity, gain, footprint).gradient
+    return Vec3.{ x: gz.y - gy.z, y: gx.z - gz.x, z: gy.x - gx.y }
+}
+
+// Analytic domain-warped fBM field: warps p by warpAmp * (wx, wy, wz) and
+// applies the exact Jacobian transpose to return the gradient with respect
+// to the unwarped coordinate p.
+func FieldWarp(p: Vec3, seed: u32, octaves: u32, lacunarity: f64, gain: f64, warpAmp: f64, footprint: f64) -> Field {
+    guard octaves > 0 && vecFinite(p) && numeric.IsFiniteF64(lacunarity) && numeric.IsFiniteF64(gain) && numeric.IsFiniteF64(warpAmp) && math.abs(footprint) < 0.5 else {
+        return Field.{  }
+    }
+    if warpAmp == 0.0 {
+        return FieldFractal(p, seed, octaves, lacunarity, gain, footprint)
+    }
+    let offY = Vec3.{ x: 5.25, y: -1.75, z: 2.5 }
+    let offZ = Vec3.{ x: -3.5, y: 4.125, z: -2.25 }
+    let wx = FieldFractal(p, seed + 1013904223u32, octaves, lacunarity, gain, footprint)
+    let wy = FieldFractal(vecAdd(p, offY, 1.0), seed + 2027808446u32, octaves, lacunarity, gain, footprint)
+    let wz = FieldFractal(vecAdd(p, offZ, 1.0), seed + 3041712669u32, octaves, lacunarity, gain, footprint)
+    let q = Vec3.{ x: p.x + warpAmp * wx.value, y: p.y + warpAmp * wy.value, z: p.z + warpAmp * wz.value }
+    let f = FieldFractal(q, seed, octaves, lacunarity, gain, footprint)
+    let g0 = vecAdd(f.gradient, wx.gradient, warpAmp * f.gradient.x)
+    let g1 = vecAdd(g0, wy.gradient, warpAmp * f.gradient.y)
+    let g2 = vecAdd(g1, wz.gradient, warpAmp * f.gradient.z)
+    return Field.{ gradient: g2, value: f.value }
+}

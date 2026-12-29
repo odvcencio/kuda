@@ -206,6 +206,208 @@ func proc_run(bin: str, args: []str, input: []u8, out: []mut u8, count: &mut usi
     return finishChild(pid as usize, until)?
 }
 
+// Environment block passed to execve. Must stay alive through fork().
+struct EnvBlock {
+    envp: [128]usize,
+    data: [16384]u8,
+    used: usize,
+    count: usize,
+}
+
+func envEntry(e: &mut EnvBlock, s: str) -> !void {
+    if e.count + 1 >= e.envp.len || s.len >= e.data.len - e.used {
+        fail 7
+    }
+    e.envp[e.count] = (&e.data[e.used]) as usize
+    for i in 0..s.len {
+        if s[i] == 0 {
+            fail 22
+        }
+        e.data[e.used] = s[i]
+        e.used += 1
+    }
+    e.data[e.used] = 0
+    e.used += 1
+    e.count += 1
+}
+
+func buildCommandEnv(bin: str, args: []str, env: []str, c: &mut Command, e: &mut EnvBlock) -> !usize {
+    if bin.len == 0 {
+        fail 22
+    }
+    commandArg(c, bin)?
+    for i in 0..args.len {
+        commandArg(c, args[i])?
+    }
+    if env.len == 0 {
+        return initialStack() + 16 + os_argc() * 8
+    }
+    for i in 0..env.len {
+        envEntry(e, env[i])?
+    }
+    e.envp[e.count] = 0
+    return (&e.envp[0]) as usize
+}
+
+func childChdir(cwd: str) {
+    if cwd.len == 0 {
+        return
+    }
+    var b: [4096]u8
+    let p = copyPath(cwd, b)
+    if p.err != 0 || sys(80, p.val, 0, 0, 0, 0, 0) < 0 {
+        os.exit(126)
+    }
+}
+
+func runStartChild(c: &Command, envPtr: usize, cwd: str, stdin_path: str, stdout_path: str, stderr_path: str) {
+    childChdir(cwd)
+    if stdin_path.len > 0 {
+        let inFD = open(stdin_path, 0, 0)
+        if inFD.err != 0 {
+            os.exit(126)
+        }
+        if sys(33, inFD.val as usize, 0, 0, 0, 0, 0) < 0 {
+            os.exit(126)
+        }
+        if inFD.val != 0 {
+            fs_close(inFD.val)
+        }
+    }
+    let shareErr = stdout_path.len > 0 && stderr_path == stdout_path
+    if stdout_path.len > 0 {
+        let outFD = open(stdout_path, 577, 420)
+        if outFD.err != 0 {
+            os.exit(126)
+        }
+        if sys(33, outFD.val as usize, 1, 0, 0, 0, 0) < 0 {
+            os.exit(126)
+        }
+        if shareErr && sys(33, outFD.val as usize, 2, 0, 0, 0, 0) < 0 {
+            os.exit(126)
+        }
+        if outFD.val != 1 && !(shareErr && outFD.val == 2) {
+            fs_close(outFD.val)
+        }
+    }
+    if stderr_path.len > 0 && !shareErr {
+        let errFD = open(stderr_path, 577, 420)
+        if errFD.err != 0 {
+            os.exit(126)
+        }
+        if sys(33, errFD.val as usize, 2, 0, 0, 0, 0) < 0 {
+            os.exit(126)
+        }
+        if errFD.val != 2 {
+            fs_close(errFD.val)
+        }
+    }
+    sys(59, c.argv[0], (&c.argv[0]) as usize, envPtr, 0, 0, 0)
+    os.exit(127)
+}
+
+// Start a child process asynchronously with optional working directory,
+// explicit environment (inherits parent when env is empty), and file
+// redirections. Returns the child PID immediately.
+func proc_start(bin: str, args: []str, env: []str, cwd: str, stdin_path: str, stdout_path: str, stderr_path: str) -> !i32 {
+    var c: Command
+    var e: EnvBlock
+    let envPtr = buildCommandEnv(bin, args, env, &mut c, &mut e)?
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        runStartChild(&c, envPtr, cwd, stdin_path, stdout_path, stderr_path)
+    }
+    if pid < 0 {
+        fail(0 - pid) as i32
+    }
+    return pid as i32
+}
+
+// Start a child process asynchronously with bidirectional stdin/stdout pipes.
+// Parent receives the writable stdin end in *stdin_w and readable stdout end
+// in *stdout_r; caller owns closing both descriptors.
+func proc_start_pipes(bin: str, args: []str, env: []str, cwd: str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
+    var c: Command
+    var e: EnvBlock
+    let envPtr = buildCommandEnv(bin, args, env, &mut c, &mut e)?
+    var inPipe: [2]i32
+    check(sys(293, (&inPipe[0]) as usize, 524288, 0, 0, 0, 0))?
+    var outPipe: [2]i32
+    let rc2 = sys(293, (&outPipe[0]) as usize, 524288, 0, 0, 0, 0)
+    if rc2 < 0 {
+        fs_close(inPipe[0])
+        fs_close(inPipe[1])
+        fail(0 - rc2) as i32
+    }
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        childChdir(cwd)
+        if sys(33, inPipe[0] as usize, 0, 0, 0, 0, 0) < 0 {
+            os.exit(126)
+        }
+        if sys(33, outPipe[1] as usize, 1, 0, 0, 0, 0) < 0 {
+            os.exit(126)
+        }
+        if inPipe[0] != 0 && inPipe[0] != 1 {
+            fs_close(inPipe[0])
+        }
+        if inPipe[1] != 0 && inPipe[1] != 1 {
+            fs_close(inPipe[1])
+        }
+        if outPipe[0] != 0 && outPipe[0] != 1 {
+            fs_close(outPipe[0])
+        }
+        if outPipe[1] != 0 && outPipe[1] != 1 {
+            fs_close(outPipe[1])
+        }
+        sys(59, c.argv[0], (&c.argv[0]) as usize, envPtr, 0, 0, 0)
+        os.exit(127)
+    }
+    if pid < 0 {
+        fs_close(inPipe[0])
+        fs_close(inPipe[1])
+        fs_close(outPipe[0])
+        fs_close(outPipe[1])
+        fail(0 - pid) as i32
+    }
+    fs_close(inPipe[0])
+    fs_close(outPipe[1])
+    * stdin_w = inPipe[1]
+    * stdout_r = outPipe[0]
+    return pid as i32
+}
+
+// Non-blocking waitpid(pid, &status, WNOHANG). Returns false while still
+// running; when reaped returns true and writes decoded exit status (128+sig
+// if terminated by a signal) into *exit_code.
+func proc_wait_nb(pid: i32, exit_code: &mut i32) -> !bool {
+    if pid <= 0 {
+        fail 22
+    }
+    var status: i32
+    var rc = sys(61, pid as usize, (&status) as usize, 1, 0, 0, 0)
+    while rc == -4 {
+        rc = sys(61, pid as usize, (&status) as usize, 1, 0, 0, 0)
+    }
+    if rc < 0 {
+        fail(0 - rc) as i32
+    }
+    if rc == 0 {
+        return false
+    }
+    if (status & 127) != 0 {
+        *exit_code = 128 + (status & 127)
+    } else {
+        *exit_code = (status >> 8) & 255
+    }
+    return true
+}
+
+// Send signal sig to process pid.
+func proc_kill(pid: i32, sig: i32) -> !void {
+    check(sys(62, pid as usize, sig as usize, 0, 0, 0, 0))?
+}
+
 func str_slice(s: str, start: usize, end: usize) -> str {
     return s[start..end].as_str()
 }

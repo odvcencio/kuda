@@ -1100,6 +1100,29 @@ when needed. It includes no bundled library imports or host calls, and
 `_test.kd` files are excluded. The build does not invoke an external
 toolchain.
 
+For a library without `main`, the linker uses the functions reached from
+all root exports. An imported package can contain unused functions that
+return slices and unused records with slice fields. Calling those functions
+or using those records still fails the WebAssembly build.
+
+A byte literal can supply a read-only `[]u8` parameter. For example, a
+package with a dependency named `shimu` can export this function.
+
+```kuda
+pkg labels
+
+import shimu.web.kdb
+
+func Label() -> u32 {
+    return kdb.HashID(b"label")
+}
+```
+
+The module initializes the decoded bytes in linear memory after the
+shadow stack and globals. Host code should allocate its own buffer by
+growing memory so it cannot overwrite the literals. Ordinary `str` values
+and host operations remain unsupported.
+
 WebAssembly kernels accept record parameters of type `&T` and `&mut T`.
 Each takes one `i32` byte offset into linear memory. Only `&mut T` permits
 writes. The caller owns the storage, so even a record larger than the stack

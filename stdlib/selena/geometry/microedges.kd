@@ -1,0 +1,253 @@
+pkg std.selena
+
+// One entry per undirected edge. The linked order follows insertion,
+// so changing the size of the hash table never changes the vertex IDs.
+struct MicroEdge {
+    a: u32,
+    b: u32,
+    opposite: u32,
+    other: u32,
+    next: u32,
+    pending: u32,
+    mid: u32,
+    shared: bool,
+    wanted: bool,
+}
+
+func microLookup(edges: []MicroEdge, a: u32, b: u32) -> usize {
+    var x = a as u64
+    var y = b as u64
+    if a > b {
+        x = b as u64
+        y = a as u64
+    }
+    let key = (x * 2654435761u64) ^ (y * 2246822519u64)
+    var i = ((key ^ (key >> 24)) % (edges.len as u64)) as usize
+    while edges[i].a != edges[i].b {
+        let e = edges[i]
+        if (e.a == a && e.b == b) || (e.a == b && e.b == a) {
+            break
+        }
+        i += 1
+        if i == edges.len {
+            i = 0
+        }
+    }
+    return i
+}
+
+func (m: &mut MicroMesh) microInsert(a: u32, b: u32, opposite: u32) -> bool {
+    let i = microLookup(m.edges, a, b)
+    let e = m.edges[i]
+    if e.a != e.b {
+        if e.shared || e.a == a {
+            return m.microReject("nonmanifold edge or inconsistent winding")
+        }
+        if e.opposite == opposite {
+            return m.microReject("duplicate triangle")
+        }
+        m.edges[i].shared = true
+        m.edges[i].other = opposite
+        return true
+    }
+    if m.edgeCount >= m.edges.len - m.edges.len / 4 {
+        return m.microReject("edge capacity")
+    }
+    m.edges[i] = MicroEdge.{ a: a, b: b, opposite: opposite, next: m.head as u32 }
+    m.head = i + 1
+    m.edgeCount += 1
+    return true
+}
+
+func microArea(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    return vecCross(vecUnit(vecAdd(b, a, -1.0)), vecUnit(vecAdd(c, a, -1.0)))
+}
+
+func (m: &mut MicroMesh) microAdjacency() -> bool {
+    m.head = 0
+    m.edgeCount = 0
+    for t in 0..m.triangles {
+        let a = m.indices[3 * t]
+        let b = m.indices[3 * t + 1]
+        let c = m.indices[3 * t + 2]
+        if (a as usize) >= m.vertices || (b as usize) >= m.vertices || (c as usize) >= m.vertices || a == b || a == c || b == c {
+            return m.microReject("invalid triangle index")
+        }
+        if m.level == 0 {
+            let area = microArea(m.samples[a as usize].rest, m.samples[b as usize].rest, m.samples[c as usize].rest)
+            if pinSize(area) == 0.0 {
+                return m.microReject("degenerate rest triangle")
+            }
+        }
+        if !m.microInsert(a, b, c) || !m.microInsert(b, c, a) || !m.microInsert(c, a, b) {
+            return false
+        }
+    }
+    return true
+}
+
+func (m: &MicroMesh) microFace(a: usize, b: usize, c: usize) -> bool {
+    let n = microArea(m.points[a], m.points[b], m.points[c])
+    if pinSize(n) == 0.0 {
+        return false
+    }
+    if !m.options.rejectFlips {
+        return true
+    }
+    let base = microArea(m.samples[a].rest, m.samples[b].rest, m.samples[c].rest)
+    return fieldDot(n, base) > 0.0
+}
+
+func (m: &MicroMesh) microSpan(a: u32, b: u32) -> f64 {
+    return microLength(vecAdd(m.samples[a as usize].rest, m.samples[b as usize].rest, -1.0))
+}
+
+// Splitting a short edge alone can leave a sliver whose height shrinks
+// much faster than its base. Propagate requests to the longest rest edge
+// of each incident triangle. An edge enters the queue at most once.
+func (m: &mut MicroMesh) microClose(a: u32, b: u32, c: u32, span: f64) {
+    let ac = m.microSpan(a, c)
+    let bc = m.microSpan(b, c)
+    if math.max(ac, bc) <= span * (1.0 + 1.0e-12) {
+        return
+    }
+    let start = if ac > bc {
+        a
+    } else {
+        b
+    }
+    let slot = microLookup(m.edges, start, c)
+    if m.edges[slot].mid == 0 && !m.edges[slot].wanted {
+        m.edges[slot].wanted = true
+        m.edges[slot].pending = m.pending as u32
+        m.pending = slot + 1
+    }
+}
+
+// Split a triangle once per marked edge. With two marked edges, bisect
+// the remaining quad across its shorter diagonal in rest space.
+struct MicroPatch {
+    corners: [12]u32,
+    count: usize,
+}
+
+func (m: &MicroMesh) microPatch(t: usize) -> MicroPatch {
+    let p = [m.indices[3 * t], m.indices[3 * t + 1], m.indices[3 * t + 2]]
+    var mid: [3]u32
+    var marked: usize
+    var start: usize
+    for i in 0..3 {
+        mid[i] = m.edges[microLookup(m.edges, p[i], p[(i + 1) % 3])].mid
+        if mid[i] != 0 {
+            marked += 1
+            start = i
+        }
+    }
+    if marked == 0 {
+        return MicroPatch.{ corners: [p[0], p[1], p[2], 0, 0, 0, 0, 0, 0, 0, 0, 0], count: 1 }
+    }
+    if marked == 2 && mid[(start + 1) % 3] == 0 {
+        start = (start + 2) % 3
+    }
+    let a = p[start]
+    let b = p[(start + 1) % 3]
+    let c = p[(start + 2) % 3]
+    let u = mid[start]
+    let v = mid[(start + 1) % 3]
+    let w = mid[(start + 2) % 3]
+    if marked == 3 {
+        return MicroPatch.{ corners: [a, u, w, u, b, v, w, v, c, u, v, w], count: 4 }
+    }
+    if marked == 1 {
+        return MicroPatch.{ corners: [a, u, c, u, b, c, 0, 0, 0, 0, 0, 0], count: 2 }
+    }
+    let av = m.microSpan(a, v)
+    let uc = m.microSpan(u, c)
+    if av <= uc {
+        return MicroPatch.{ corners: [u, b, v, a, u, v, a, v, c, 0, 0, 0], count: 3 }
+    }
+    return MicroPatch.{ corners: [u, b, v, a, u, c, u, v, c, 0, 0, 0], count: 3 }
+}
+
+func (m: &mut MicroMesh) microSplit() -> bool {
+    if m.children > m.indices.len / 3 - m.triangles || m.children > 2147483647 - m.triangles || (m.roots.len != 0 && m.children > m.roots.len - m.triangles) {
+        return m.microReject("triangle capacity")
+    }
+    let next = m.triangles + m.children
+    // Each split replaces one edge by two. Each new triangle also adds
+    // one internal edge. Reserve all slots before changing the index list.
+    let capacity = m.edges.len - m.edges.len / 4
+    if m.added > capacity - m.edgeCount || m.children > capacity - m.edgeCount - m.added {
+        return m.microReject("edge capacity")
+    }
+    for t in 0..m.triangles {
+        let patch = m.microPatch(t)
+        if patch.count == 1 {
+            continue
+        }
+        for i in 0..patch.count {
+            if !m.microFace(patch.corners[3 * i] as usize, patch.corners[3 * i + 1] as usize, patch.corners[3 * i + 2] as usize) {
+                return m.microReject("invalid displaced triangle")
+            }
+        }
+    }
+    // Expand backwards. Every face emits at least one child, so the
+    // unprocessed prefix is safe without a spare index array.
+    var end = next
+    var t = m.triangles
+    while t > 0 {
+        t -= 1
+        let patch = m.microPatch(t)
+        end -= patch.count
+        for i in 0..(3 * patch.count) {
+            m.indices[end * 3 + i] = patch.corners[i]
+        }
+        if m.roots.len != 0 {
+            let root = m.roots[t]
+            for i in 0..patch.count {
+                m.roots[end + i] = root
+            }
+        }
+    }
+    while m.head != 0 {
+        let i = m.head - 1
+        m.head = m.edges[i].next as usize
+        m.edges[i] = MicroEdge.{  }
+    }
+    m.vertices += m.added
+    m.triangles = next
+    m.level += 1
+    return m.microAdjacency()
+}
+
+// Area-weighted vertex normals of the actual displaced facets. Rescale
+// the full mesh once to preserve relative areas at small or large units.
+func (m: &MicroMesh) Normals(mut normals: []mut Vec3) -> bool {
+    if !m.done || normals.len < m.vertices {
+        return false
+    }
+    var scale: f64
+    for i in 0..m.vertices {
+        scale = math.max(scale, pinSize(vecAdd(m.points[i], m.points[0], -1.0)))
+        normals[i] = Vec3.{  }
+    }
+    if scale == 0.0 {
+        return false
+    }
+    for i in 0..m.triangles {
+        let a = m.indices[i * 3] as usize
+        let b = m.indices[i * 3 + 1] as usize
+        let c = m.indices[i * 3 + 2] as usize
+        let n = transportArea(m.points, a, b, c, scale)
+        normals[a] = vecAdd(normals[a], n, 1.0)
+        normals[b] = vecAdd(normals[b], n, 1.0)
+        normals[c] = vecAdd(normals[c], n, 1.0)
+    }
+    for i in 0..m.vertices {
+        normals[i] = vecUnit(normals[i])
+        if pinSize(normals[i]) == 0.0 {
+            return false
+        }
+    }
+    return true
+}

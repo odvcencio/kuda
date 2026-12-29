@@ -1,0 +1,198 @@
+pkg tracecheck
+
+import (
+    std.path
+    std.selena
+    std.wire
+)
+
+struct Probe {
+    nodes: [736]u8,
+    triangles: [576]u8,
+    rays: [1024]u8,
+    expected: [1024]u8,
+    nodeBytes: usize,
+    hits: usize,
+}
+
+func xyz(x: f64, y: f64, z: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: x, y: y, z: z }
+}
+
+func ray(x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, near: f64, far: f64) -> selena.BVHRay {
+    return selena.BVHRay.{ origin: xyz(x, y, z), direction: xyz(dx, dy, dz), tMin: near, tMax: far }
+}
+
+func record(w: &mut wire.ByteWriter, x: f64, y: f64, z: f64, t: f64) -> bool {
+    return wire.WriteF32LE(w, x as f32) && wire.WriteF32LE(w, y as f32) && wire.WriteF32LE(w, z as f32) && wire.WriteF32LE(w, t as f32)
+}
+
+// Use dyadic inputs so the GPU receives the same triangles and rays.
+// The last two faces stress edge products below and above float range.
+func makeProbe(probe: &mut Probe) -> bool {
+    let tiny = 8.2718061255302767487140869206996e-25
+    let huge = 1208925819614629174706176.0
+    let p = [xyz(0, 0, 0), xyz(1, 0, 0), xyz(0, 1, 0), xyz(1, 1, 0), xyz(-0.5, -0.5, -1), xyz(1.5, -0.5, -1), xyz(-0.5, 1.5, -1), xyz(1.5, 1.5, -1), xyz(3, 0, 0), xyz(3, 1, 0), xyz(3, 0, 1), xyz(3, 1, 1), xyz(0, 4, 0), xyz(1, 4, 0), xyz(0, 4, 1), xyz(1, 4, 1), xyz(-5, 0, 0), xyz(-5, tiny, 0), xyz(-5, 0, tiny), xyz(6, 0, 0), xyz(6, huge, 0), xyz(6, 0, huge)]
+    let faces = [0u32, 1, 2, 3, 2, 1, 4, 5, 6, 7, 6, 5, 8, 9, 10, 11, 10, 9, 12, 13, 14, 15, 14, 13, 0, 0, 1, 2, 1, 0, 16, 17, 18, 19, 20, 21]
+    var nodes: [23]selena.BVHNode
+    var order: [12]u32
+    let used = selena.BuildBVH(p[..], faces[..], nodes[..], order[..])
+    guard used > 0 && selena.PackBVHNodes(nodes[..used], probe.nodes[..]) && selena.PackBVHTriangles(p[..], faces[..], order[..], probe.triangles[..]) else {
+        return false
+    }
+    probe.nodeBytes = used * 32
+    probe.hits = 0
+    let rays = [
+    // Front, back, shared edge and two vertex hits.
+    ray(0.25, 0.25, 1, 0, 0, -1, 0, 2), ray(0.25, 0.25, -0.5, 0, 0, 1, 0, 2), ray(0.5, 0.5, 1, 0, 0, -1, 1, 1), ray(0, 0, 1, 0, 0, -1, 0, 1), ray(1, 1, 1, 0, 0, -1, 0, 1),
+    // Start on a surface, skip a self-hit, stop before the first
+    // face, then use the lower endpoint to select the second face.
+    ray(0.25, 0.25, 0, 0, 0, -1, 0, 0), ray(0.25, 0.25, 0, 0, 0, -1, 0.01, 2), ray(0.25, 0.25, 1, 0, 0, -1, 0, 0.99), ray(0.25, 0.25, 1, 0, 0, -1, 1.01, 2), ray(0.25, 0.25, 1, 0, 0, -1, 1.01, 1.99),
+    // Parallel, grazing, zero direction and reversed interval.
+    ray(0.25, 0.25, 0, 1, 0, 0, 0, 1), ray(-0.75, 0.25, 0.000244140625, 1, 0, -0.000244140625, 0, 1), ray(-0.75, 0.25, -0.000244140625, 1, 0, 0.000244140625, 0, 1), ray(0.25, 0.25, 1, 0, 0, 0, 0, 3), ray(0.25, 0.25, 1, 0, 0, -1, 2, 1), ray(0.25, 0.25, 1, 0, 0, -1, -1, 2),
+    // Exercise both other dominant axes and threaded escapes.
+    ray(2, 0.5, 0.5, 1, 0, 0, 0, 7), ray(4, 1, 0.5, -2, 0, 0, 0, 1), ray(2, 0.75, 0.75, 1, 0, 0, 0, 1), ray(2, 1.25, 0.25, 1, 0, 0, 0, 1), ray(0.25, 2, 0.5, 0, 2, 0, 0, 1), ray(0.75, 5, 0.75, 0, -1, 0, 0, 2), ray(0.25, 2, 0.25, 0.125, 1, 0.125, 0, 3), ray(0, 4, 0, 1, 0, 0, 0, 1),
+    // Oblique edges, outside the mesh, scaled directions, far plane.
+    ray(-0.5, 0, 1, 1, 0.5, -1, 0, 2), ray(1.25, 0.25, 1, 0, 0, -1, 0, 3), ray(-2, -2, 2, 0, 0, -1, 0, 4), ray(0.25, 0.25, 2, 0, 0, -4, 0, 0.5), ray(0.25, 0.25, -2, 0, 0, 1, 0, 2), ray(0.75, 0.5, 0.5, 1, 0, 0, 3, 6), ray(-4, tiny * 0.25, tiny * 0.25, -1, 0, 0, 0, 1), ray(4, huge * 0.25, huge * 0.25, 2, 0, 0, 0, 1)]
+    var input = wire.NewByteWriter(probe.rays[..])
+    var output = wire.NewByteWriter(probe.expected[..])
+    for r in rays {
+        let o = r.origin
+        let d = r.direction
+        guard record(&mut input, o.x, o.y, o.z, (r.tMin as f32) as f64) && record(&mut input, d.x, d.y, d.z, (r.tMax as f32) as f64) else {
+            return false
+        }
+        var sent = r
+        sent.tMin = (r.tMin as f32) as f64
+        sent.tMax = (r.tMax as f32) as f64
+        let hit = selena.ClosestBVH(p[..], faces[..], nodes[..used], order[..], sent)
+        guard hit.valid == selena.AnyBVH(p[..], faces[..], nodes[..used], order[..], sent) else {
+            return false
+        }
+        if hit.valid {
+            var slot: usize
+            while slot < order.len && (order[slot] as usize) != hit.face {
+                slot += 1
+            }
+            guard slot < order.len && record(&mut output, hit.weights.y, hit.weights.z, slot as f64, hit.t) && record(&mut output, 1, 0, 0, 0) else {
+                return false
+            }
+            probe.hits += 1
+        } else {
+            guard record(&mut output, 0, 0, -1, sent.tMax) && record(&mut output, 0, 0, 0, 0) else {
+                return false
+            }
+        }
+    }
+    return input.pos == 1024 && output.pos == 1024
+}
+
+func save(dir: str, name: str, data: []u8) -> bool uses /fs:rw {
+    var buffer: [4096]u8
+    let target = path.JoinInto(dir.bytes(), name.bytes(), buffer[..]) ?? b""
+    guard target.len > 0 else {
+        return false
+    }
+    let written = fs.write_file(str.from_bytes(target), data)
+    return written.err == 0 && written.val == data.len
+}
+
+// Each result contains eight floats. Only barycentrics and distance
+// permit rounding. A wrong triangle slot or visibility bit always fails.
+func mismatch(got: []u8, expected: []u8) -> usize {
+    guard got.len == 1024 && expected.len == got.len else {
+        return 0
+    }
+    var a = wire.NewByteReader(got)
+    var b = wire.NewByteReader(expected)
+    for i in 0..256 {
+        let x = wire.ReadF32LE(&mut a)
+        let y = wire.ReadF32LE(&mut b)
+        let lane = i % 8
+        if lane == 2 || lane >= 4 {
+            if x != y {
+                return i
+            }
+        } else if !(math.abs(x - y) <= 0.00001f32 * math.max(1.0f32, math.abs(y))) {
+            return i
+        }
+    }
+    return 256
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var data: Probe
+    guard makeProbe(&mut data) else {
+        eprintln("could not build the Kuda ray fixture")
+        return 1
+    }
+    if os.argc() == 3 && os.argv(1) == "--emit" {
+        let dir = os.argv(2)
+        guard !fs.exists(dir) && fs.mkdir_all(dir).err == 0 && save(dir, "nodes.bin", data.nodes[..data.nodeBytes].as_bytes()) && save(dir, "triangles.bin", data.triangles[..].as_bytes()) && save(dir, "rays.bin", data.rays[..].as_bytes()) && save(dir, "expected.bin", data.expected[..].as_bytes()) else {
+            eprintln("expected a fresh output directory at {}", dir)
+            return 1
+        }
+        println("{} nodes, 12 triangles, 32 rays, {} intersections", data.nodeBytes / 32, data.hits)
+        return 0
+    }
+    guard os.argc() == 2 else {
+        eprintln("pass --emit OUTPUT_DIR or a GPU results.bin")
+        return 2
+    }
+    let actual = fs.mmap_ro(os.argv(1))
+    guard actual.err == 0 else {
+        eprintln("cannot read {}", os.argv(1))
+        return 1
+    }
+    defer fs.munmap(actual.val)
+    guard actual.val.len == 1024 else {
+        eprintln("expected 1024 bytes of query results")
+        return 1
+    }
+    let at = mismatch(actual.val, data.expected[..].as_bytes())
+    guard at == 256 else {
+        eprintln("ray {} lane {} disagrees with Kuda", at / 8, at % 8)
+        return 1
+    }
+    println("All 32 closest and visibility queries agree with Kuda")
+    return 0
+}
+
+test "ray probes include edges, grazing paths, parallel misses and extreme scales" {
+    var data: Probe
+    assert(makeProbe(&mut data))
+    var records = wire.NewByteReader(data.expected[..].as_bytes())
+    for i in 0..32 {
+        records.pos = i * 32 + 8
+        let slot = wire.ReadF32LE(&mut records)
+        let t = wire.ReadF32LE(&mut records)
+        let visible = wire.ReadF32LE(&mut records)
+        let missed = i == 7 || i == 9 || i == 10 || i == 13 || i == 14 || i == 15 || i == 19 || i == 23 || i == 26
+        assert((slot < 0) == missed && (visible == 0) == missed)
+        if i == 0 || i == 1 || i == 27 {
+            // Faces 0 and 9 cover the same points in opposite orders.
+            // Equal depth must preserve the smaller original face ID.
+            var faces = wire.NewByteReader(data.triangles[..].as_bytes())
+            faces.pos = (slot as usize) * 48 + 12
+            assert(wire.ReadF32LE(&mut faces) == 0)
+        }
+        if i == 2 || i == 11 || i == 12 || i >= 30 {
+            assert(t == 1)
+        }
+    }
+    assert(data.hits == 23)
+}
+
+test "ray checker rejects bad lengths, wrong slots and nonfinite coordinates" {
+    var data: Probe
+    assert(makeProbe(&mut data))
+    var copy = data.expected
+    let ref = data.expected[..].as_bytes()
+    assert(mismatch(copy[..].as_bytes(), ref) == 256)
+    assert(mismatch(copy[..1023].as_bytes(), ref) != 256)
+    var w = wire.NewByteWriter(copy[..])
+    w.pos = 8
+    assert(wire.WriteF32LE(&mut w, -9.0f32) && mismatch(copy[..].as_bytes(), ref) == 2)
+    w.pos = 0
+    assert(wire.WriteU32LE(&mut w, 0x7fc00000) && mismatch(copy[..].as_bytes(), ref) == 0)
+}

@@ -1,0 +1,220 @@
+pkg std.selena
+
+// A sample lives in a face-local chart. Adjacent faces use opposite
+// parameter directions along a common edge.
+struct LimitCoordinate {
+    valid: bool,
+    face: usize,
+    u: f64,
+    v: f64,
+}
+
+// Use one u32 per MicroEdge slot to record the owning chart. On a shared
+// edge the lower face ID supplies the point and any caller displacement.
+struct LimitDicer {
+    owners: []mut u32,
+    chart: LimitCoordinate,
+    sample: PatchSample,
+    round: usize,
+    active: usize,
+    cache: LimitFace,
+}
+
+func limitOnEdge(c: usize, t: f64) -> Vec3 {
+    let face = (c / 4) as f64
+    if c % 4 == 0 {
+        return Vec3.{ x: t, z: face }
+    }
+    if c % 4 == 1 {
+        return Vec3.{ x: 1.0, y: t, z: face }
+    }
+    if c % 4 == 2 {
+        return Vec3.{ x: 1.0 - t, y: 1.0, z: face }
+    }
+    return Vec3.{ y: 1.0 - t, z: face }
+}
+
+func (s: &LimitSurface) limitMap(m: &MicroMesh, i: usize, face: usize) -> Vec3 {
+    let bad = Vec3.{ z: -1.0 }
+    if i < s.points.len {
+        for j in 0..4 {
+            let c = face * 4 + j
+            if s.quads[c] as usize == i {
+                return limitOnEdge(c, 0.0)
+            }
+        }
+        return bad
+    }
+    let p = m.samples[i].uv
+    guard p.z >= 0.0 && p.z < ((s.quads.len / 4) as f64) else {
+        return bad
+    }
+    let origin = p.z as usize
+    if origin == face {
+        return p
+    }
+    // Midpoints are dyadic. Only coordinates exactly on an original
+    // edge can need a second chart. Base vertices were handled above.
+    var c = origin * 4
+    var t = p.x
+    if p.y == 0.0 {
+        t = p.x
+    } else if p.x == 1.0 {
+        c += 1
+        t = p.y
+    } else if p.y == 1.0 {
+        c += 2
+        t = 1.0 - p.x
+    } else if p.x == 0.0 {
+        c += 3
+        t = 1.0 - p.y
+    } else {
+        return bad
+    }
+    let twin = s.corners[c].twin as usize
+    if twin == 0 || (twin - 1) / 4 != face {
+        return bad
+    }
+    return limitOnEdge(twin - 1, 1.0 - t)
+}
+
+// Recover per-corner parameters for one-sided normals, textures or
+// evaluating a new pose on an existing tessellation.
+func (s: &LimitSurface) Coordinate(m: &MicroMesh, triangle: usize, corner: usize) -> LimitCoordinate {
+    guard s.valid && m.done && triangle < m.triangles && corner < 3 && triangle < m.roots.len else {
+        return LimitCoordinate.{  }
+    }
+    let face = m.roots[triangle] as usize
+    guard face < s.quads.len / 4 else {
+        return LimitCoordinate.{  }
+    }
+    let i = m.indices[3 * triangle + corner] as usize
+    if i >= m.vertices {
+        return LimitCoordinate.{  }
+    }
+    let uv = s.limitMap(m, i, face)
+    if uv.z < 0.0 {
+        return LimitCoordinate.{  }
+    }
+    return LimitCoordinate.{ valid: true, face: face, u: uv.x, v: uv.y }
+}
+
+func (d: &mut LimitDicer) limitOwners(m: &MicroMesh) {
+    // Split rounds preserve the input face order. Walking backwards
+    // leaves the smaller face ID in the slot shared by two charts.
+    var i = m.triangles
+    while i > 0 {
+        i -= 1
+        let a = m.indices[3 * i]
+        let b = m.indices[3 * i + 1]
+        let c = m.indices[3 * i + 2]
+        let face = m.roots[i]
+        d.owners[microLookup(m.edges, a, b)] = face
+        d.owners[microLookup(m.edges, b, c)] = face
+        d.owners[microLookup(m.edges, c, a)] = face
+    }
+    d.round = m.level + 1
+}
+
+func (d: &mut LimitDicer) limitRequest(s: &LimitSurface, m: &mut MicroMesh) -> bool {
+    var uv = m.sample.uv
+    if m.phase == 2 {
+        let t = m.cursor
+        let face = m.roots[t] as usize
+        let a = s.limitMap(m, m.indices[3 * t] as usize, face)
+        let b = s.limitMap(m, m.indices[3 * t + 1] as usize, face)
+        let c = s.limitMap(m, m.indices[3 * t + 2] as usize, face)
+        if a.z < 0.0 || b.z < 0.0 || c.z < 0.0 {
+            return m.microReject("invalid limit face chart")
+        }
+        uv = microCenter(a, b, c)
+        uv.z = face as f64
+    } else if m.phase >= 3 {
+        if d.round != m.level + 1 {
+            d.limitOwners(m)
+        }
+        let slot = m.cursor - 1
+        let face = d.owners[slot] as usize
+        let e = m.edges[slot]
+        let a = s.limitMap(m, e.a as usize, face)
+        let b = s.limitMap(m, e.b as usize, face)
+        if a.z < 0.0 || b.z < 0.0 {
+            return m.microReject("invalid limit edge chart")
+        }
+        uv = cageMidpoint(a, b)
+    }
+    let face = uv.z as usize
+    if d.active != face + 1 {
+        if !s.Prepare(face, &mut d.cache) {
+            return m.microReject("cannot prepare limit face")
+        }
+        d.active = face + 1
+    }
+    d.sample = d.cache.Sample(uv.x, uv.y)
+    if !d.sample.valid {
+        return m.microReject("cannot evaluate limit surface")
+    }
+    d.chart = LimitCoordinate.{ valid: true, face: face, u: uv.x, v: uv.y }
+    m.sample.uv = uv
+    m.sample.normal = d.sample.normal
+    if m.phase == 1 {
+        m.samples[m.cursor].normal = d.sample.normal
+    }
+    return true
+}
+
+// Use shared control indices, including along sharp creases. roots
+// contains the source quad ID throughout refinement.
+func (d: &mut LimitDicer) Seed(s: &LimitSurface, m: &mut MicroMesh, options: MicroOptions) -> bool {
+    d.active = 0
+    d.round = 0
+    d.chart = LimitCoordinate.{  }
+    d.sample = PatchSample.{  }
+    m.done = false
+    let faces = s.quads.len / 4
+    guard s.valid && s.points.len <= m.samples.len && faces <= m.indices.len / 6 && faces <= m.roots.len / 2 && d.owners.len >= m.edges.len else {
+        return m.microReject("invalid limit topology or dicing workspace")
+    }
+    for i in 0..s.points.len {
+        let uv = limitOnEdge(s.first[i] as usize, 0.0)
+        m.samples[i] = MicroSample.{ rest: s.points[i], uv: uv }
+    }
+    for i in 0..faces {
+        let q = s.quads[4 * i..4 * i + 4]
+        let ids = [q[0], q[1], q[2], q[0], q[2], q[3]]
+        for j in 0..6 {
+            m.indices[6 * i + j] = ids[j]
+        }
+    }
+    if !m.Begin(s.points.len, faces * 2, options) {
+        return false
+    }
+    for i in 0..m.triangles {
+        m.roots[i] = (i / 2) as u32
+    }
+    return d.limitRequest(s, m)
+}
+
+func (d: &mut LimitDicer) Submit(s: &LimitSurface, m: &mut MicroMesh, point: Vec3) -> bool {
+    if !m.Place(point) {
+        return false
+    }
+    if m.done {
+        return true
+    }
+    return d.limitRequest(s, m)
+}
+
+func (s: &LimitSurface) Dice(m: &mut MicroMesh, options: MicroOptions, mut owners: []mut u32) -> bool {
+    var d = LimitDicer.{ owners: owners }
+    if !d.Seed(s, m, options) {
+        return false
+    }
+    while !m.done {
+        let p = d.sample.position
+        if !d.Submit(s, m, p) {
+            return false
+        }
+    }
+    return true
+}

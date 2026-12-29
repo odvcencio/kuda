@@ -1,0 +1,348 @@
+pkg std.selena
+
+import std.math as numeric
+
+// Interpolate rest attributes affinely, even when the displaced surface
+// curves sharply. Raise normalizes the interpolated direction at evaluation.
+struct MicroSample {
+    rest: Vec3,
+    normal: Vec3,
+    uv: Vec3,
+}
+
+// With a perspective view, focal is the focal length in pixels and near
+// is a positive distance from origin. Set pixelsPerUnit for orthographic
+// projection. A zero view measures lengths directly in model units.
+struct MicroView {
+    origin: Vec3,
+    forward: Vec3,
+    focal: f64,
+    near: f64,
+    pixelsPerUnit: f64,
+}
+
+struct MicroOptions {
+    levels: usize,
+    error: f64,
+    maxEdge: f64,
+    maxRestEdge: f64,
+    view: MicroView,
+    rejectFlips: bool,
+}
+
+// Store samples and points separately so a caller can attach fields to
+// the original surface or pass the displaced vertices directly to a ray
+// tracer. The first vertices and 3*triangles entries are the live mesh.
+struct MicroMesh {
+    samples: []mut MicroSample,
+    points: []mut Vec3,
+    indices: []mut u32,
+    roots: []mut u32,
+    edges: []mut MicroEdge,
+    vertices: usize,
+    triangles: usize,
+    level: usize,
+    queries: usize,
+    maxError: f64,
+    maxEdge: f64,
+    maxRestEdge: f64,
+    sample: MicroSample,
+    done: bool,
+    valid: bool,
+    problem: str,
+    options: MicroOptions,
+    edgeCount: usize,
+    head: usize,
+    pending: usize,
+    cursor: usize,
+    phase: usize,
+    added: usize,
+    children: usize,
+}
+
+func microLength(v: Vec3) -> f64 {
+    let s = pinSize(v)
+    if s == 0.0 || !numeric.IsFiniteF64(s) {
+        return s
+    }
+    let u = Vec3.{ x: v.x / s, y: v.y / s, z: v.z / s }
+    return s * math.sqrt(vecLength2(u))
+}
+
+// A motion straight toward the eye can be invisible at one pixel while
+// changing the silhouette viewed from elsewhere. Retain a depth-sensitive
+// lower bound as well as measuring the actual projected separation.
+func microDistance(v: MicroView, a: Vec3, b: Vec3) -> f64 {
+    let delta = vecAdd(b, a, -1.0)
+    let length = microLength(delta)
+    if v.pixelsPerUnit > 0.0 {
+        return length * v.pixelsPerUnit
+    }
+    if v.focal == 0.0 {
+        return length
+    }
+    let u = vecAdd(a, v.origin, -1.0)
+    let w = vecAdd(b, v.origin, -1.0)
+    let x = math.max(v.near, fieldDot(u, v.forward))
+    let y = math.max(v.near, fieldDot(w, v.forward))
+    // Multiply by the cross product with the optical axis to discard
+    // the parallel component without choosing a screen-space basis.
+    let d = vecAdd(vecAdd(Vec3.{  }, u, 1.0 / x), w, -1.0 / y)
+    let screen = microLength(vecCross(d, v.forward))
+    if !numeric.IsFiniteF64(screen) {
+        return screen
+    }
+    return v.focal * math.max(screen, length / math.min(x, y))
+}
+
+func microMid(a: MicroSample, b: MicroSample) -> MicroSample {
+    return MicroSample.{ rest: cageMidpoint(a.rest, b.rest), normal: cageMidpoint(a.normal, b.normal), uv: cageMidpoint(a.uv, b.uv) }
+}
+
+func microCenter(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x / 3.0 + b.x / 3.0 + c.x / 3.0, y: a.y / 3.0 + b.y / 3.0 + c.y / 3.0, z: a.z / 3.0 + b.z / 3.0 + c.z / 3.0 }
+}
+
+func microSettings(o: MicroOptions) -> bool {
+    let v = o.view
+    if o.levels > 32 || !numeric.IsFiniteF64(o.error) || !numeric.IsFiniteF64(o.maxEdge) || !numeric.IsFiniteF64(o.maxRestEdge) || o.error < 0.0 || o.maxEdge < 0.0 || o.maxRestEdge < 0.0 || (o.error == 0.0 && o.maxEdge == 0.0 && o.maxRestEdge == 0.0) {
+        return false
+    }
+    if !numeric.IsFiniteF64(v.focal) || !numeric.IsFiniteF64(v.pixelsPerUnit) || v.focal < 0.0 || v.pixelsPerUnit < 0.0 {
+        return false
+    }
+    if v.focal == 0.0 {
+        return true
+    }
+    return v.pixelsPerUnit == 0.0 && numeric.IsFiniteF64(v.near) && v.near > 0.0 && vecFinite(v.origin) && vecFinite(v.forward) && pinSize(v.forward) > 0.0
+}
+
+func (m: &mut MicroMesh) microReject(why: str) -> bool {
+    m.problem = why
+    m.valid = false
+    return false
+}
+
+// Supply the original samples and triangle indices in the first n and
+// 3*f entries. All buffers must be distinct. roots is optional. A failure
+// leaves the last complete topology in place and reports the reason.
+func (m: &mut MicroMesh) Begin(n: usize, f: usize, o: MicroOptions) -> bool {
+    m.valid = false
+    m.done = false
+    m.problem = ""
+    m.level = 0
+    m.queries = 0
+    m.maxEdge = 0.0
+    m.maxRestEdge = 0.0
+    m.maxError = 0.0
+    m.edgeCount = 0
+    m.vertices = 0
+    m.triangles = 0
+    if !microSettings(o) {
+        return m.microReject("invalid refinement settings")
+    }
+    if n < 3 || n > 2147483647 || n > m.samples.len || n > m.points.len || f == 0 || f > 2147483647 || f > m.indices.len / 3 || (m.roots.len != 0 && f > m.roots.len) || m.edges.len < 4 || m.edges.len > 2147483647 {
+        return m.microReject("invalid mesh or workspace")
+    }
+    for i in 0..n {
+        let s = m.samples[i]
+        if !vecFinite(s.rest) || !vecFinite(s.normal) || !vecFinite(s.uv) {
+            return m.microReject("nonfinite sample")
+        }
+    }
+    m.vertices = n
+    m.triangles = f
+    m.options = o
+    if o.view.focal > 0.0 {
+        m.options.view.forward = vecUnit(o.view.forward)
+    }
+    for i in 0..m.edges.len {
+        m.edges[i] = MicroEdge.{  }
+    }
+    if !m.microAdjacency() {
+        return false
+    }
+    if m.roots.len != 0 {
+        for i in 0..f {
+            m.roots[i] = i as u32
+        }
+    }
+    m.phase = 1
+    m.cursor = 0
+    m.sample = m.samples[0]
+    m.valid = true
+    return true
+}
+
+func (m: &mut MicroMesh) microFaceSample() -> bool {
+    let base = 3 * m.cursor
+    let a = m.samples[m.indices[base] as usize]
+    let b = m.samples[m.indices[base + 1] as usize]
+    let c = m.samples[m.indices[base + 2] as usize]
+    m.sample = MicroSample.{ rest: microCenter(a.rest, b.rest, c.rest), normal: microCenter(a.normal, b.normal, c.normal), uv: microCenter(a.uv, b.uv, c.uv) }
+    if !vecFinite(m.sample.rest) || !vecFinite(m.sample.normal) || !vecFinite(m.sample.uv) {
+        return m.microReject("centroid overflow")
+    }
+    return true
+}
+
+func (m: &mut MicroMesh) microRound() -> bool {
+    m.pending = 0
+    m.maxEdge = 0.0
+    m.maxRestEdge = 0.0
+    m.maxError = 0.0
+    m.added = 0
+    m.children = 0
+    // Interior probes catch features missed by all three edge midpoints.
+    if m.options.error > 0.0 {
+        m.phase = 2
+        m.cursor = 0
+        return m.microFaceSample()
+    }
+    m.phase = 3
+    m.cursor = m.head
+    return m.microNextEdge()
+}
+
+func (m: &mut MicroMesh) microNextEdge() -> bool {
+    while m.cursor != 0 {
+        let e = m.edges[m.cursor - 1]
+        let a = e.a as usize
+        let b = e.b as usize
+        let size = microDistance(m.options.view, m.points[a], m.points[b])
+        let span = microLength(vecAdd(m.samples[b].rest, m.samples[a].rest, -1.0))
+        if !numeric.IsFiniteF64(size) || !numeric.IsFiniteF64(span) {
+            return m.microReject("edge overflow")
+        }
+        m.maxEdge = math.max(m.maxEdge, size)
+        m.maxRestEdge = math.max(m.maxRestEdge, span)
+        let over = (m.options.maxEdge > 0.0 && size > m.options.maxEdge) || (m.options.maxRestEdge > 0.0 && span > m.options.maxRestEdge)
+        if over {
+            m.edges[m.cursor - 1].wanted = true
+        }
+        if over || e.wanted || m.options.error > 0.0 {
+            m.sample = microMid(m.samples[a], m.samples[b])
+            return true
+        }
+        m.cursor = e.next as usize
+    }
+    // Longest-edge propagation can revisit an edge that passed its own
+    // tests before a neighbor requested a split. Finish these first.
+    while m.pending != 0 {
+        let e = m.edges[m.pending - 1]
+        m.cursor = m.pending
+        m.pending = e.pending as usize
+        if e.mid == 0 {
+            m.phase = 4
+            m.sample = microMid(m.samples[e.a as usize], m.samples[e.b as usize])
+            return true
+        }
+    }
+    if m.added == 0 {
+        m.done = true
+        return true
+    }
+    if !m.microSplit() {
+        return false
+    }
+    return m.microRound()
+}
+
+// Supply one absolute position from an arbitrary Kuda function over
+// m.sample. Points in accepted triangles share all edge evaluations.
+func (m: &mut MicroMesh) Place(point: Vec3) -> bool {
+    if !m.valid || m.done {
+        return false
+    }
+    if !vecFinite(point) {
+        return m.microReject("nonfinite displacement")
+    }
+    m.queries += 1
+    if m.phase == 1 {
+        m.points[m.cursor] = point
+        m.cursor += 1
+        if m.cursor < m.vertices {
+            m.sample = m.samples[m.cursor]
+            return true
+        }
+        for i in 0..m.triangles {
+            if !m.microFace(m.indices[3 * i] as usize, m.indices[3 * i + 1] as usize, m.indices[3 * i + 2] as usize) {
+                return m.microReject("invalid displaced triangle")
+            }
+        }
+        return m.microRound()
+    }
+    if m.phase == 2 {
+        let base = m.cursor * 3
+        let a = m.indices[base]
+        let b = m.indices[base + 1]
+        let c = m.indices[base + 2]
+        let center = microCenter(m.points[a as usize], m.points[b as usize], m.points[c as usize])
+        let error = microDistance(m.options.view, center, point)
+        if !numeric.IsFiniteF64(error) {
+            return m.microReject("centroid error overflow")
+        }
+        m.maxError = math.max(m.maxError, error)
+        if error > m.options.error {
+            let ab = microLookup(m.edges, a, b)
+            let bc = microLookup(m.edges, b, c)
+            let ca = microLookup(m.edges, c, a)
+            m.edges[ab].wanted = true
+            m.edges[bc].wanted = true
+            m.edges[ca].wanted = true
+        }
+        m.cursor += 1
+        if m.cursor < m.triangles {
+            return m.microFaceSample()
+        }
+        m.cursor = m.head
+        m.phase = 3
+        return m.microNextEdge()
+    }
+    let slot = m.cursor - 1
+    let e = m.edges[slot]
+    let chord = cageMidpoint(m.points[e.a as usize], m.points[e.b as usize])
+    let error = microDistance(m.options.view, chord, point)
+    if !numeric.IsFiniteF64(error) {
+        return m.microReject("midpoint error overflow")
+    }
+    m.maxError = math.max(m.maxError, error)
+    if e.wanted || (m.options.error > 0.0 && error > m.options.error) {
+        if m.level >= m.options.levels {
+            return m.microReject("refinement limit")
+        }
+        let i = m.vertices + m.added
+        if i >= m.points.len || i >= m.samples.len || i >= 2147483647 {
+            return m.microReject("vertex capacity")
+        }
+        m.samples[i] = m.sample
+        m.points[i] = point
+        m.edges[slot].mid = i as u32
+        let span = m.microSpan(e.a, e.b)
+        m.microClose(e.a, e.b, e.opposite, span)
+        m.added += 1
+        m.children += 1
+        if e.shared {
+            m.microClose(e.a, e.b, e.other, span)
+            m.children += 1
+        }
+    }
+    m.cursor = if m.phase == 4 {
+        0usize
+    } else {
+        e.next as usize
+    }
+    return m.microNextEdge()
+}
+
+// Signed distance in model units, independent of the length of normal.
+func (m: &mut MicroMesh) Raise(height: f64) -> bool {
+    if !m.valid || m.done {
+        return false
+    }
+    let axis = vecUnit(m.sample.normal)
+    if pinSize(axis) == 0.0 {
+        return m.microReject("missing displacement direction")
+    }
+    return m.Place(vecAdd(m.sample.rest, axis, height))
+}

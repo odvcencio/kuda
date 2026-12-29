@@ -1,0 +1,144 @@
+pkg std.selena
+
+import std.math as trig
+
+// FreeFlight.pdf is a density per unit length at an event. At the end
+// of the segment it is the discrete probability of escape.
+struct FreeFlight {
+    distance: f64,
+    pdf: f64,
+    event: bool,
+}
+
+struct PhaseSample {
+    direction: Vec3,
+    pdf: f64,
+}
+
+struct Volume {
+    radiance: Vec3,
+    transmittance: Vec3,
+}
+
+func volumePositive(v: Vec3) -> Vec3 {
+    return Vec3.{ x: math.max(0.0, v.x), y: math.max(0.0, v.y), z: math.max(0.0, v.z) }
+}
+
+// Absorption and scattering are inverse distances at unit density.
+func VolumeExtinction(absorption: Vec3, scattering: Vec3, density: f64) -> Vec3 {
+    let sum = vecAdd(volumePositive(absorption), volumePositive(scattering), 1.0)
+    return vecAdd(Vec3.{  }, sum, math.max(0.0, density))
+}
+
+func VolumeTransmittance(sigmaT: Vec3, d: f64) -> Vec3 {
+    let s = volumePositive(sigmaT)
+    let t = -math.max(0.0, d)
+    return Vec3.{ x: trig.ExpF64(s.x * t), y: trig.ExpF64(s.y * t), z: trig.ExpF64(s.z * t) }
+}
+
+func volumePath(rate: f64, d: f64) -> f64 {
+    if rate <= 0.0 {
+        return d
+    }
+    return -trig.Expm1F64(-rate * d) / rate
+}
+
+// Constant source radiance per unit length. Include both emission and
+// any incident light scattered into the ray in this source.
+func VolumeSource(sigmaT: Vec3, source: Vec3, d: f64) -> Vec3 {
+    let t = math.max(d, 0.0)
+    return Vec3.{ x: source.x * volumePath(sigmaT.x, t), y: source.y * volumePath(sigmaT.y, t), z: source.z * volumePath(sigmaT.z, t) }
+}
+
+// Clip both absorption and source to the first opaque surface.
+func VolumeComposite(color: Vec3, sigmaT: Vec3, source: Vec3, mediumDepth: f64, surfaceDepth: f64) -> Vec3 {
+    let d = math.min(mediumDepth, surfaceDepth)
+    return vecAdd(VolumeSource(sigmaT, source, d), vecProduct(VolumeTransmittance(sigmaT, d), color), 1.0)
+}
+
+func VolumeStart() -> Volume {
+    return Volume.{ transmittance: Vec3.{ x: 1.0, y: 1.0, z: 1.0 } }
+}
+
+// Integrate one constant cell, nearest first. Reject invalid inputs and
+// any overflow without altering the cumulative radiance or throughput.
+func VolumeStep(volume: &mut Volume, sigmaT: Vec3, source: Vec3, d: f64) -> bool {
+    guard d >= 0.0 && trig.IsFiniteF64(d) && vecFinite(sigmaT) && vecFinite(source) else {
+        return false
+    }
+    let light = vecProduct(volume.transmittance, VolumeSource(sigmaT, source, d))
+    let radiance = vecAdd(volume.radiance, light, 1.0)
+    let tr = vecProduct(volume.transmittance, VolumeTransmittance(sigmaT, d))
+    guard vecFinite(radiance) && vecFinite(tr) else {
+        return false
+    }
+    volume.radiance = radiance
+    volume.transmittance = tr
+    return true
+}
+
+// Ratio tracking at one null collision candidate. A negative result
+// reports an invalid majorant rather than silently biasing the estimate.
+func VolumeRatio(sigmaT: Vec3, majorant: f64) -> Vec3 {
+    let s = volumePositive(sigmaT)
+    if majorant < math.max(s.x, math.max(s.y, s.z)) || !trig.IsFiniteF64(majorant) || !vecFinite(sigmaT) {
+        return Vec3.{ x: -1.0, y: -1.0, z: -1.0 }
+    }
+    let one = Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    if majorant == 0.0 {
+        return one
+    }
+    return Vec3.{ x: 1.0 - s.x / majorant, y: 1.0 - s.y / majorant, z: 1.0 - s.z / majorant }
+}
+
+// Sample one uniformly chosen RGB channel. Return the mixture density
+// over all channels so a single event can update the entire spectrum.
+func SampleFreeFlight(sigmaT: Vec3, limit: f64, xi: [2]f64) -> FreeFlight {
+    let s = volumePositive(sigmaT)
+    let d = math.max(0.0, limit)
+    var rate = s.x
+    if xi[0] >= 1.0 / 3.0 {
+        rate = s.y
+    }
+    if xi[0] >= 2.0 / 3.0 {
+        rate = s.z
+    }
+    let u = trig.ClampF64(xi[1], 0.0, 0.99999994)
+    let depth = -trig.Log1pF64(-u)
+    if rate > 0.0 && depth < rate * d {
+        let t = depth / rate
+        let pdf = fieldDot(s, VolumeTransmittance(s, t)) / 3.0
+        return FreeFlight.{ distance: t, pdf: pdf, event: true }
+    }
+    let tr = VolumeTransmittance(s, d)
+    return FreeFlight.{ distance: d, pdf: (tr.x + tr.y + tr.z) / 3.0 }
+}
+
+// Henyey-Greenstein scattering per steradian. Positive g favors rays
+// continuing along the direction of propagation.
+func PhaseHG(cosTheta: f64, g: f64) -> f64 {
+    let a = math.min(math.abs(g), 0.999)
+    let c = trig.SignF64(g) * trig.ClampF64(cosTheta, -1.0, 1.0)
+    let d = (1.0 - a) * (1.0 - a) + 2.0 * a * (1.0 - c)
+    return (1.0 - a) * (1.0 + a) / (12.566370614359172 * d * math.sqrt(d))
+}
+
+func SampleHG(forward: Vec3, g: f64, xi: [2]f64) -> PhaseSample {
+    let n = vecUnit(forward)
+    guard vecLength2(n) > 0.0 && trig.IsFiniteF64(g) && trig.IsFiniteF64(xi[0]) && trig.IsFiniteF64(xi[1]) else {
+        return PhaseSample.{  }
+    }
+    var axis = Vec3.{ z: 1.0 }
+    if math.abs(n.z) > 0.8 {
+        axis = Vec3.{ x: 1.0 }
+    }
+    let t = vecUnit(vecCross(n, axis))
+    let u = trig.SaturateF64(xi[0])
+    let a = trig.ClampF64(g, -0.999, 0.999)
+    let lo = (1.0 - a) * (1.0 - a) * (1.0 - u) * (1.0 + a * u)
+    let hi = (1.0 + a) * (1.0 + a) * u * (1.0 - a * (1.0 - u))
+    let angle = trig.SinCosF64(6.283185307179586 * xi[1])
+    let radial = vecAdd(vecAdd(Vec3.{  }, t, angle.cos), vecCross(n, t), angle.sin)
+    let l = vecUnit(vecAdd(vecAdd(Vec3.{  }, n, hi - lo), radial, 2.0 * math.sqrt(hi * lo)))
+    return PhaseSample.{ direction: l, pdf: PhaseHG(fieldDot(n, l), a) }
+}

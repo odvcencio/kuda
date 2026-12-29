@@ -1,0 +1,111 @@
+pkg std.selena
+
+import (
+    std.math as numeric
+    std.wire
+)
+
+func bvhFits(v: Vec3) -> bool {
+    let limit = math.f32_from_bits(0x7f7fffff) as f64
+    return math.abs(v.x) <= limit && math.abs(v.y) <= limit && math.abs(v.z) <= limit
+}
+
+// Step one float outward from round-to-nearest. Expand subnormal endpoints
+// to cover vertices on devices that flush subnormal values to zero.
+func bvhOutward(x: f64, upper: bool) -> f32 {
+    let sign = if upper {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    let tiny = math.f32_from_bits(0x00800000)
+    let f = x as f32
+    if math.abs(f) < tiny {
+        return sign * tiny
+    }
+    return numeric.NextAfterF32(f, sign * math.f32_from_bits(0x7f7fffff))
+}
+
+func bvhWriteBound(w: &mut wire.ByteWriter, p: Vec3, upper: bool, value: u32) -> bool {
+    return wire.WriteF32LE(w, bvhOutward(p.x, upper)) && wire.WriteF32LE(w, bvhOutward(p.y, upper)) && wire.WriteF32LE(w, bvhOutward(p.z, upper)) && wire.WriteF32LE(w, value as f32)
+}
+
+func bvhBefore(a: Vec3, b: Vec3) -> bool {
+    return a.x <= b.x && a.y <= b.y && a.z <= b.z
+}
+
+func bvhEncloses(parent: BVHNode, child: BVHNode) -> bool {
+    return bvhBefore(parent.lo, child.lo) && bvhBefore(child.hi, parent.hi)
+}
+
+// Two little-endian float4s per node. With count zero, lo.w is the
+// absolute escape index. Otherwise lo.w is the first triangle slot,
+// hi.w is the number of triangles, and the escape is the next node.
+// All addresses are exact numeric f32s, including the end sentinel.
+func PackBVHNodes(nodes: []BVHNode, mut dst: []mut u8) -> bool {
+    if nodes.len > dst.len / 32 || nodes.len > 16777216 {
+        return false
+    }
+    let slots = bvhSlots(nodes)
+    if slots == 0 || slots > 16777216 {
+        return false
+    }
+    for i in 0..nodes.len {
+        let node = nodes[i]
+        if !bvhFits(node.lo) || !bvhFits(node.hi) || !bvhBefore(node.lo, node.hi) {
+            return false
+        }
+        if node.count == 0 {
+            let right = nodes[i + 1].skip as usize
+            if !bvhEncloses(node, nodes[i + 1]) || !bvhEncloses(node, nodes[right]) {
+                return false
+            }
+        }
+    }
+    var w = wire.NewByteWriter(dst)
+    for node in nodes {
+        let address = if node.count == 0 {
+            node.skip
+        } else {
+            node.first
+        }
+        if !bvhWriteBound(&mut w, node.lo, false, address) || !bvhWriteBound(&mut w, node.hi, true, node.count) {
+            return false
+        }
+    }
+    return w.pos == nodes.len * 32
+}
+
+// Three little-endian float4s per triangle in BVH slot order. Keep the
+// same original face number as ClosestBVH in A.w. B.w and C.w are zero
+// for caller-defined material data. Shared vertices round identically.
+func PackBVHTriangles(points: []Vec3, indices: []u32, order: []u32, mut dst: []mut u8) -> bool {
+    if order.len > dst.len / 48 || order.len > 16777216 || indices.len / 3 != order.len || !bvhMesh(points, indices) {
+        return false
+    }
+    for p in points {
+        if !bvhFits(p) {
+            return false
+        }
+    }
+    for face in order {
+        if (face as usize) >= order.len {
+            return false
+        }
+    }
+    var w = wire.NewByteWriter(dst)
+    for face in order {
+        for j in 0..3 {
+            let p = points[indices[(face as usize) * 3 + j] as usize]
+            let id = if j == 0 {
+                face as f32
+            } else {
+                0.0f32
+            }
+            if !wire.WriteF32LE(&mut w, p.x as f32) || !wire.WriteF32LE(&mut w, p.y as f32) || !wire.WriteF32LE(&mut w, p.z as f32) || !wire.WriteF32LE(&mut w, id) {
+                return false
+            }
+        }
+    }
+    return w.pos == order.len * 48
+}
