@@ -270,7 +270,7 @@ func main() {
 
 ### Import and export ES modules
 
-Save a library as `counter.kd`. A function with an `@export` attribute is visible to other modules under the quoted name.
+Save a library as `counter.kd`. A function or single constant with an `@export` attribute is visible to other modules under the quoted name.
 
 ```kuda-browser
 pkg counter
@@ -310,25 +310,32 @@ Serve both files together. Load the entry with `<script type="module" src="./vie
 
 ### The language of the browser target
 
-Compile one file at a time. Import `x.browser` to use browser operations. A library can omit `main` if it exports a function. A file with `func main()` calls it once on load. A file with neither module imports nor exports keeps its original self-contained script format.
+To ship text such as WGSL with the module, write `@export("SHADER")` above `const Shader: str = @embed_str("paint")`. Run `kuda build --target=browser --embed paint=paint.wgsl paint.kd paint.mjs`. Pass the same `--embed` arguments to `check`. The compiler quotes the UTF-8 content and preserves line breaks. Embedded files together can occupy up to 1 MiB and the emitted module must also fit in 1 MiB.
+
+Compile one file at a time. Import `x.browser` to use browser operations. A library can omit `main` if it exports a function or a constant. A file with `func main()` calls it once on load. A file with neither module imports nor exports keeps its original self-contained script format.
 
 | Part | What works |
 |---|---|
 | Types | `browser.Value`, `f64`, `bool`, `str` |
-| Constants | `const Size: f64 = 16` or grouped constants with decimal, boolean or string literals |
-| Statements | `let`, `var`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `if`, `else`, `guard`, `while`, `for i in a..b`, `for i in a..=b`, `return`, calls |
+| Constants | `const Size: f64 = 16` or grouped constants with decimal, hexadecimal (up to eight digits), boolean or string literals. A `const` typed `browser.Value` evaluates its initializer once in declaration order. Use `browser.Global().Object.freeze` to freeze an object |
+| Statements | `let`, `var`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `if`, `else`, `guard`, `while`, `for i in a..b`, `for i in a..=b`, `for item in items`, `break`, `continue`, `return`, calls |
 | Functions | Top-level functions, and lambdas such as the click handler above |
 | `browser.Global()` | The global object of the page |
 | `browser.New(ctor, ...)` | JavaScript `new` |
 | `browser.Array(...)`, `browser.Object.{ ... }` | A JavaScript array or object |
-| `browser.Type(value)` | JavaScript `typeof` |
+| `browser.Type(value)`, `browser.IsInstance(value, ctor)` | JavaScript `typeof` and `instanceof` |
+| `browser.Get(options, "width") ?? 640` | Read a property if the receiver exists. Use the fallback only for null or undefined. |
+| `browser.Undefined()` | Distinguish an omitted argument from an explicit null. |
+| `browser.U32(value)`, `browser.I32(value)` | Convert to an unsigned or signed 32-bit number. Bitwise operators use JavaScript's 32-bit semantics. |
 | `browser.Try(run, recover)` | Call `run()`, returning its result. If it throws synchronously, return `recover(error)`. Handle rejected promises with `.catch`. |
 | `browser.Throw(error)` | Throw an exception to the caller |
 | `browser.Extend(Base, setup, "method", fn)` | A class that extends `Base`, for example a custom element |
 
 A range evaluates its bounds once, left to right. Both must be safe integers in JavaScript. Each iteration gives callbacks their own copy of the index. Use `guard test else { return }` for an early exit.
 
-These do not build: collection loops, `match`, `struct`, mutable globals, `uses`, attributes other than `@export`, type casts, `if` as a value, bit operators, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
+Use `let width = if wide { 640 } else { 320 }` to choose between two expressions. Only the selected branch runs. Collection loops accept any synchronous JavaScript iterable. Each iteration binds a new read-only value.
+
+The browser target does not support `match`, `struct`, mutable globals, `uses`, attributes other than `@export`, type casts, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
 
 Use this target for events and page changes. Put the numeric work in a `wasm32` module.
 

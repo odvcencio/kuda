@@ -13,6 +13,8 @@ const BrBindings: usize = 2048
 
 var br_host: bool
 
+var br_loops: usize
+
 var br_exports: usize
 
 var br_export_names: [BrBindings]str
@@ -28,6 +30,69 @@ var br_function: [BrBindings]bool
 var br_namespace: [BrBindings]bool
 
 var br_arity: [BrBindings]usize
+
+// Only --embed supplies file paths. Source programs select an opaque name.
+// Bound all inputs together by the maximum output size, including empty files.
+struct BrowserAsset {
+    name: str,
+    path: str,
+    start: usize,
+    end: usize,
+}
+
+var br_assets: [256]BrowserAsset
+
+var br_asset_count: usize
+
+var br_data: [1048576]u8
+
+var br_embed_sym: u32
+
+// Quoted strings keep shader braces and backticks literal. Escape '<' too
+// so the same output can safely appear inside an inline script element.
+func br_asset_text(n: u32, data: []u8) {
+    let hex = "0123456789abcdef"
+    br_put("\"")
+    var at = 0u32
+    var start = 0usize
+    while (at as usize) < data.len && br_error == "" {
+        let cp = decode_utf8(data, at)
+        if cp < 0 {
+            br_fail(n, "expected UTF-8 text for @embed_str")
+            return
+        }
+        if cp < 32 || cp == 34 || cp == 60 || cp == 92 {
+            br_put(data[start..(at as usize)].as_str())
+            br_put("\\x")
+            let hi = (cp as usize) >> 4
+            let lo = (cp as usize) & 15
+            br_put(str.slice(hex, hi, hi + 1))
+            br_put(str.slice(hex, lo, lo + 1))
+            start = (at as usize) + 1
+        }
+        at += g_utf8_len
+    }
+    br_put(data[start..].as_str())
+    br_put("\"")
+}
+
+func br_embed(src: []u8, n: u32) {
+    let literal = fl_child(n, lw_s_string_literal)
+    if literal != 0 {
+        let key = fl_text(src, literal)
+        if key.len >= 2 {
+            let name = str.slice(key, 1, key.len - 1)
+            for i in 0..br_asset_count {
+                let asset = br_assets[i]
+                if name == asset.name {
+                    br_asset_text(n, br_data[asset.start..asset.end])
+                    return
+                }
+            }
+        }
+    }
+    br_fail(n, "unknown embedded asset (use --embed name=path)")
+}
 
 func browser_output() -> []u8 {
     if br_error != "" {
@@ -163,6 +228,16 @@ func br_string(src: []u8, n: u32) {
 
 func br_number(src: []u8, n: u32) {
     let s = fl_text(src, n)
+    if s.len > 2 && s.len <= 10 && (s.starts_with("0x") || s.starts_with("0X")) {
+        for i in 2..s.len {
+            if cli_hex(s[i]) == 255 {
+                br_fail(n, "expected a hexadecimal browser number")
+                return
+            }
+        }
+        br_put(s)
+        return
+    }
     var whole = true
     if s.len == 0 || (s.len > 1 && s[0] == 48 && s[1] != 46) {
         br_fail(n, "expected a decimal browser number")
@@ -316,9 +391,40 @@ func br_call(src: []u8, n: u32, depth: u32) {
             br_put("]")
             return
         }
-        if name == "Type" && arg != end && br_next_arg(src, arg) == 0 {
-            br_put("(typeof ")
+        if name == "Undefined" && arg == end {
+            br_put("(void 0)")
+            return
+        }
+        if arg != end && br_next_arg(src, arg) == 0 && (name == "Type" || name == "U32" || name == "I32") {
+            br_put("(")
+            if name == "Type" {
+                br_put("typeof ")
+            }
             br_expr(src, arg, depth + 1)
+            if name == "U32" {
+                br_put(">>>0")
+            } else if name == "I32" {
+                br_put("|0")
+            }
+            br_put(")")
+            return
+        }
+        if arg != end && (name == "Get" || name == "IsInstance") {
+            let other = br_next_arg(src, arg)
+            guard other != 0 && br_next_arg(src, other) == 0 else {
+                br_fail(n, "expected two browser arguments")
+                return
+            }
+            br_put("(")
+            br_expr(src, arg, depth + 1)
+            if name == "Get" {
+                br_put("?.[")
+                br_expr(src, other, depth + 1)
+                br_put("]")
+            } else {
+                br_put(" instanceof ")
+                br_expr(src, other, depth + 1)
+            }
             br_put(")")
             return
         }
@@ -379,6 +485,15 @@ func br_parameters(src: []u8, params: u32, stop: u32) {
     br_put(")")
 }
 
+func br_value_block(src: []u8, n: u32, depth: u32) {
+    let value = lw_next[lw_first[n]]
+    guard fl_sym(n) == g_sym_block && value != lw_last[n] && lw_next[value] == lw_last[n] else {
+        br_fail(n, "expected one expression in a browser value branch")
+        return
+    }
+    br_expr(src, value, depth + 1)
+}
+
 func br_expr(src: []u8, n: u32, depth: u32) {
     if !br_enter(n, depth) {
         return
@@ -394,12 +509,32 @@ func br_expr(src: []u8, n: u32, depth: u32) {
         }
         br_put("kd_")
         br_put(name)
+    } else if sym == br_embed_sym {
+        br_embed(src, n)
     } else if sym == lw_s_string_literal {
         br_string(src, n)
     } else if sym == lw_s_int_literal || sym == lw_s_float_literal {
         br_number(src, n)
     } else if sym == lw_s_bool_literal || sym == lw_s_null_literal {
         br_put(fl_text(src, n))
+    } else if sym == lw_s_if_expr {
+        let test = lw_next[first]
+        let body = lw_next[test]
+        if body == last {
+            br_fail(n, "a browser if value requires an else branch")
+            return
+        }
+        br_put("(")
+        br_expr(src, test, depth + 1)
+        br_put("?")
+        br_value_block(src, body, depth)
+        br_put(":")
+        if fl_sym(last) == lw_s_if_expr {
+            br_expr(src, last, depth + 1)
+        } else {
+            br_value_block(src, last, depth)
+        }
+        br_put(")")
     } else if sym == lw_s_binary_expr {
         let op = fl_text(src, lw_next[first])
         br_put("(")
@@ -408,7 +543,7 @@ func br_expr(src: []u8, n: u32, depth: u32) {
             br_put("===")
         } else if op == "!=" {
             br_put("!==")
-        } else if op == "&&" || op == "||" || op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+        } else if op == "&&" || op == "||" || op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "??" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
             br_put(op)
         } else {
             br_fail(n, "unsupported browser operator")
@@ -419,7 +554,7 @@ func br_expr(src: []u8, n: u32, depth: u32) {
         br_put("(")
         if sym == lw_s_unary_expr {
             let op = fl_text(src, first)
-            if op != "-" && op != "!" {
+            if op != "-" && op != "!" && op != "~" {
                 br_fail(n, "unsupported browser prefix operator")
             }
             br_put(op)
@@ -446,6 +581,8 @@ func br_expr(src: []u8, n: u32, depth: u32) {
     } else if sym == lw_s_lambda {
         let saved = br_count
         br_put("(")
+        let loops = br_loops
+        br_loops = 0
         br_parameters(src, n, last)
         br_put("=>")
         if fl_sym(last) == g_sym_block {
@@ -455,6 +592,7 @@ func br_expr(src: []u8, n: u32, depth: u32) {
         }
         br_put(")")
         br_count = saved
+        br_loops = loops
     } else {
         br_fail(n, "unsupported browser expression")
     }
@@ -463,14 +601,30 @@ func br_expr(src: []u8, n: u32, depth: u32) {
 // Snapshot both bounds before binding the index. The generated limit
 // cannot collide with a source name, and each iteration gets its own index
 // so event handlers capture the value they were registered with.
-func br_range(src: []u8, n: u32, depth: u32) {
+func br_for(src: []u8, n: u32, depth: u32) {
     let item = lw_next[lw_first[n]]
     let in_token = lw_next[item]
     let low = lw_next[in_token]
     let op = lw_next[low]
     let high = lw_next[op]
     let body = lw_last[n]
-    guard lw_is_ident_sym(fl_sym(item)) && lw_eq(src, in_token, "in") && (lw_eq(src, op, "..") || lw_eq(src, op, "..=")) && lw_next[high] == body else {
+    guard lw_is_ident_sym(fl_sym(item)) && lw_eq(src, in_token, "in") else {
+        br_fail(n, "expected a single browser loop variable")
+        return
+    }
+    if op == body {
+        let saved = br_count
+        br_put("for(const kd_")
+        br_put(br_identifier(src, item))
+        br_put(" of ")
+        br_expr(src, low, depth + 1)
+        br_put(")")
+        br_bind(src, item, false, false, 0)
+        br_stmt(src, body, depth + 1)
+        br_count = saved
+        return
+    }
+    guard (lw_eq(src, op, "..") || lw_eq(src, op, "..=")) && lw_next[high] == body else {
         br_fail(n, "expected a browser range such as for i in 0..count")
         return
     }
@@ -544,7 +698,19 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
         br_put(";\n")
         br_bind(src, name, sym == lw_s_var_stmt, false, 0)
     } else if sym == lw_s_for_stmt {
-        br_range(src, n, depth)
+        br_loops += 1
+        br_for(src, n, depth)
+        br_loops -= 1
+    } else if sym == lw_s_break_stmt || sym == lw_s_continue_stmt {
+        if br_loops == 0 {
+            br_fail(n, "expected a loop in this browser function")
+            return
+        }
+        if sym == lw_s_break_stmt {
+            br_put("break;\n")
+        } else {
+            br_put("continue;\n")
+        }
     } else if sym == lw_s_guard_stmt {
         br_put("if(!(")
         br_expr(src, lw_next[first], depth + 1)
@@ -556,11 +722,15 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
         if sym == lw_s_if_expr {
             br_put("if(")
         } else {
+            br_loops += 1
             br_put("while(")
         }
         br_expr(src, test, depth + 1)
         br_put(")")
         br_stmt(src, body, depth + 1)
+        if sym == lw_s_while_stmt {
+            br_loops -= 1
+        }
         if body != last {
             br_put("else ")
             br_stmt(src, last, depth + 1)
@@ -591,7 +761,7 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
         }
         let op = lw_next[first]
         let text = fl_text(src, op)
-        if text != "=" && text != "+=" && text != "-=" && text != "*=" && text != "/=" && text != "%=" {
+        if text != "=" && text != "+=" && text != "-=" && text != "*=" && text != "/=" && text != "%=" && text != "&=" && text != "|=" && text != "^=" {
             br_fail(op, "unsupported browser assignment")
             return
         }
@@ -679,7 +849,7 @@ func br_import(src: []u8, spec: u32) {
     br_put(";\n")
 }
 
-func br_export(src: []u8, decl: u32, node: u32) {
+func br_export(src: []u8, decl: u32, node: u32, binding: u32) {
     let attr = ast_attr_start[decl]
     guard ast_attr_count[decl] == 1 && ast_src_eq(src, attr_name_start[attr], attr_name_end[attr], "export") else {
         br_fail(node, "expected one @export with a quoted identifier")
@@ -696,18 +866,21 @@ func br_export(src: []u8, decl: u32, node: u32) {
             return
         }
     }
-    // br_declare has already reserved a symbol for this function.
+    if br_exports == br_export_names.len {
+        br_fail(node, "too many browser exports")
+        return
+    }
     br_export_names[br_exports] = name
     br_exports += 1
     br_put("export {kd_")
-    br_put(br_identifier(src, lw_next[lw_first[node]]))
+    br_put(br_identifier(src, binding))
     br_put(" as ")
     br_put(name)
     br_put("};\n")
 }
 
-// Only primitive literals are constant in the browser subset. Collect them
-// ahead of function bodies so functions can refer to later declarations.
+// A browser.Value constant binds a host value once at module initialization.
+// Bind after emitting its initializer so it cannot reference itself.
 func br_constants(src: []u8, node: u32) {
     var spec = fl_child(node, lw_s_const_spec)
     guard spec != 0 else {
@@ -720,7 +893,9 @@ func br_constants(src: []u8, node: u32) {
             let value = fl_after(src, spec, "=")
             let kind = fl_sym(value)
             var ty = "f64"
-            if kind == lw_s_string_literal {
+            if br_host && lw_eq(src, lw_next[name], ":") && lw_eq(src, lw_next[lw_next[name]], "browser.Value") {
+                ty = "browser.Value"
+            } else if kind == lw_s_string_literal || kind == br_embed_sym {
                 ty = "str"
             } else if kind == lw_s_bool_literal {
                 ty = "bool"
@@ -732,11 +907,11 @@ func br_constants(src: []u8, node: u32) {
                 br_fail(spec, "invalid browser constant name or type")
                 return
             }
-            br_bind(src, name, false, false, 0)
             br_put("const kd_")
             br_put(br_identifier(src, name))
             br_put("=")
             br_expr(src, value, 0)
+            br_bind(src, name, false, false, 0)
             br_put(";\n")
         }
         spec = lw_next[spec]
@@ -749,8 +924,10 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
     br_error = ""
     br_at = 0
     br_exports = 0
+    br_loops = 0
     br_host = false
     lw_init_syms(blob)
+    br_embed_sym = ast_find_sym(blob, "embed_str_expr")
     let spec = ast_find_sym(blob, "import_spec")
     for i in 0..g_ast_decl_count {
         let node = ast_cst_node[i]
@@ -772,11 +949,17 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
         } else if ast_kind[i] == AST_DECL_FN && (ast_flags[i] & (AST_FLAG_RECEIVER | AST_FLAG_USES | AST_FLAG_ERR_UNION)) == 0 {
             br_declare(src, node)
             if ast_attr_count[i] != 0 && br_error == "" {
-                br_export(src, i, node)
+                br_export(src, i, node, lw_next[lw_first[node]])
             }
-        } else if ast_kind[i] == AST_DECL_CONST && ast_attr_count[i] == 0 {
-            // Emit constants inside the chosen script or module scope.
-            continue
+        } else if ast_kind[i] == AST_DECL_CONST {
+            if ast_attr_count[i] != 0 {
+                let item = fl_child(node, lw_s_const_spec)
+                if item == 0 || item != lw_last[node] {
+                    br_fail(node, "expected a single exported browser constant")
+                    return false
+                }
+                br_export(src, i, node, lw_first[item])
+            }
         } else if ast_kind[i] != AST_DECL_PKG {
             br_fail(node, "unsupported browser declaration")
         }
@@ -786,7 +969,7 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
     }
     let entry = br_find(src, "main") != br_count
     guard (br_host || br_used > 0) && (entry || br_exports > 0) else {
-        br_error = "expected a browser entry point or an exported function"
+        br_error = "expected a browser entry point or an export"
         return false
     }
     // A plain script still runs with a private scope. A real ES module
