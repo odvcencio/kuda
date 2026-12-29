@@ -225,8 +225,10 @@ func codecImports(ns: usize, raw: []u8) {
         var edge = importHead[u]
         while edge != 0 {
             let binding = imported[edge]
-            codecBindings[n] = kudac.CodecBinding.{ file: file, alias: binding.name, target: binding.target }
-            n += 1
+            if binding.name != "" {
+                codecBindings[n] = kudac.CodecBinding.{ file: file, alias: binding.name, target: binding.target }
+                n += 1
+            }
             edge = binding.next
         }
         file += 1
@@ -299,6 +301,10 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             if wasmLinkPass {
                 var edge = importHead[u]
                 while edge != 0 {
+                    if imported[edge].name == "" {
+                        edge = imported[edge].next
+                        continue
+                    }
                     let target = imported[edge].target
                     if !bundled && trusted[tokens[packages[target]].unit] && !wasmLibrary(target) {
                         eprintln("kuda: wasm32 cannot link trusted package import {}", imported[edge].name)
@@ -772,6 +778,81 @@ func bindImport(u: usize, name: str, target: usize) {
     importHead[u] = bindingCount
 }
 
+func hasImportBinding(u: usize, name: str) -> bool {
+    var b = importHead[u]
+    while b != 0 {
+        if imported[b].name != "" && imported[b].name == name {
+            return true
+        }
+        b = imported[b].next
+    }
+    return false
+}
+
+func hasSelectBinding(u: usize, sym: u32) -> bool {
+    if sym == 0 {
+        return false
+    }
+    var s = selectHead[u]
+    while s != 0 {
+        if selected[s].sym == sym {
+            return true
+        }
+        s = selected[s].next
+    }
+    return false
+}
+
+func bindSelectEdge(u: usize, target: usize) {
+    var b = importHead[u]
+    while b != 0 {
+        if imported[b].target == target {
+            return
+        }
+        b = imported[b].next
+    }
+    bindImport(u, "", target)
+}
+
+func bindSelect(u: usize, tok: usize, target: usize) {
+    let sym = tokenSym[tok]
+    let name = tokens[tok].word
+    if hasImportBinding(u, name) || hasSelectBinding(u, sym) {
+        errorAt(tok, "KD5011 duplicate import binding")
+    }
+    if selectCount + 1 == selected.len {
+        problem("selective import capacity")
+    }
+    selectCount += 1
+    selected[selectCount] = SelectBinding.{ local: name, sym: sym, target: target, at: tok, next: selectHead[u] }
+    selectHead[u] = selectCount
+}
+
+func isExportedName(name: str) -> bool {
+    if name.len == 0 {
+        return false
+    }
+    let b = name[0]
+    return b >= 65 && b <= 90
+}
+
+func validateSelects() {
+    for u in 1..unitCount + 1 {
+        var s = selectHead[u]
+        while s != 0 {
+            let sel = selected[s]
+            let d = lookupDeclSym(sel.target, sel.sym)
+            if d == 0 {
+                errorAt(sel.at, join("KD2002 undefined name: ", sel.local, ""))
+            }
+            if !isExportedName(sel.local) {
+                errorAt(sel.at, join("KD5003 unexported import item: ", sel.local, ""))
+            }
+            s = sel.next
+        }
+    }
+}
+
 func sourcePath(path: str) -> str {
     var start: usize = 0
     while start + 1 < path.len && path[start] == ByteDot && path[start + 1] == ByteSlash {
@@ -822,7 +903,8 @@ func importPath() -> str {
         }
     } else {
         appendText(ident())
-        while takeSym(SymDot) {
+        while isSym(SymDot) && tokenSym[pos + 1] != SymLBrace {
+            pos += 1
             appendByte(47)
             appendText(ident())
         }
@@ -851,16 +933,41 @@ func resolveImport(u: usize) uses /fs:rw {
     }
     let name = str.slice(path, leaf, path.len)
     var alias = name
-    if takeSym(SymAs) {
-        alias = ident()
-    }
-    // Duplicate bindings are local to this file, independent of path lookup.
-    var binding = importHead[u]
-    while binding != 0 {
-        if imported[binding].name == alias {
+    var selective = false
+    var selToks: [128]usize
+    var selCount: usize = 0
+    if tokens[at].kind != 3 && isSym(SymDot) && tokenSym[pos + 1] == SymLBrace {
+        selective = true
+        pos += 2
+        if isSym(SymRBrace) {
+            errorAt(pos, "KD5003 empty selective import list")
+        }
+        while !takeSym(SymRBrace) {
+            if selCount == selToks.len {
+                problem("selective import capacity")
+            }
+            selToks[selCount] = pos
+            ident()
+            selCount += 1
+            if !takeSym(SymComma) {
+                needSym(SymRBrace)
+                break
+            }
+            if takeSym(SymRBrace) {
+                break
+            }
+        }
+        if isSym(SymAs) {
+            errorAt(pos, "KD5003 cannot alias a selective import")
+        }
+    } else {
+        if takeSym(SymAs) {
+            alias = ident()
+        }
+        // Duplicate bindings are local to this file, independent of path lookup.
+        if hasImportBinding(u, alias) || hasSelectBinding(u, findSym(alias)) {
             errorAt(pos - 1, "KD5011 duplicate import binding")
         }
-        binding = imported[binding].next
     }
     let saved = pos
     var prefix = str.slice(path, 0, split)
@@ -970,7 +1077,14 @@ func resolveImport(u: usize) uses /fs:rw {
     if other == systemNS || other == netNS {
         errorAt(at, "KD5002 private runtime module")
     }
-    bindImport(u, alias, other)
+    if selective {
+        bindSelectEdge(u, other)
+        for i in 0..selCount {
+            bindSelect(u, selToks[i], other)
+        }
+    } else {
+        bindImport(u, alias, other)
+    }
 }
 
 var wasmLinkPass: bool

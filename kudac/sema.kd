@@ -1243,6 +1243,9 @@ func sema_check_application(src: []u8, di: u32) {
     } else if !ast_src_eq(src, name.st, name.en, "Idx") {
         let si = sema_lookup_type_arity(src, name.st, name.en, n)
         if si == AST_SYM_NONE {
+            if fl_selective_import(src, name) {
+                return
+            }
             sema_push_diag(SEMA_DIAG_UNKNOWN_TYPE, SEMA_SEV_ERROR, name.st, di)
             return
         }
@@ -1854,7 +1857,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
         }
         let si: u32 = sema_lookup(src, SEMA_NS_TYPE, name.st, name.en)
         if sym == g_ssym_struct_literal {
-            if sema_record_constructor(src, si) || ast_src_eq(src, name.st, name.en, "ErrorTrace") || (ast_kind[di] == AST_DECL_IMPL && ast_src_eq(src, name.st, name.en, "Self")) {
+            if sema_record_constructor(src, si) || fl_selective_import(src, name) || ast_src_eq(src, name.st, name.en, "ErrorTrace") || (ast_kind[di] == AST_DECL_IMPL && ast_src_eq(src, name.st, name.en, "Self")) {
                 continue
             }
         } else {
@@ -1891,6 +1894,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 continue
             }
             if si == AST_SYM_NONE && sema_count_argument(src, name) {
+                continue
+            }
+            if si == AST_SYM_NONE && fl_selective_import(src, name) {
                 continue
             }
             // The package compiler says that no block can give these bounds.
@@ -5004,7 +5010,7 @@ func sema_check_call(src: []u8, di: u32) {
         if codec.arity != 0 && n - 1 != codec.arity {
             sema_push_diag(2006, SEMA_SEV_ERROR, name.st, di)
         }
-        if codec.arity != 0 || sema_builtin_call(src[name.st..name.en].as_str()) || sema_helper_call(src, name) {
+        if codec.arity != 0 || sema_builtin_call(src[name.st..name.en].as_str()) || sema_helper_call(src, name) || fl_selective_import(src, name) {
             sema_check_call_borrows(src, di, n, true, codec.mutable)
             return
         }
@@ -8544,8 +8550,9 @@ func sema_flow(blob: []u8, src: []u8) {
                 }
                 let current = walk_node() as u32
                 if fl_import_count != 0 && ast_kind[di] != AST_DECL_IMPORT && fl_sym(current) == g_sym_identifier {
+                    let curUnit = fl_unit_of(lw_start[current])
                     for k in 0..fl_import_count {
-                        if !fl_import_used[k] && fl_text(src, current) == fl_string(fl_imports[k]) {
+                        if !fl_import_used[k] && (!fl_import_sel[k] || fl_import_unit[k] == curUnit) && fl_text(src, current) == fl_string(fl_imports[k]) {
                             fl_import_used[k] = true
                         }
                     }
@@ -10753,7 +10760,7 @@ func fl_enum_arm(src: []u8, di: u32, pat: u32, guarded: bool, depth: u32) -> boo
         // A name takes every value. The name of a variant lacks its dot.
         if mt_variant(src, di, fl_text(src, pat)) != 0 {
             mt_say(2302, pat, MT_ARM, "the name ", fl_text(src, pat), " takes every value, write a dot before it")
-        } else if fl_package_name(src, lw_start[pat], lw_start[pat] + cst_size[pat]) != fl_globals {
+        } else if fl_package_name(src, lw_start[pat], lw_start[pat] + cst_size[pat]) != fl_globals || fl_sel_node(src, pat) {
             fl_diag(2302, pat)
         }
         return !guarded
@@ -12515,9 +12522,42 @@ var fl_import_decl: [SEMA_MAX_IMPORTS]u32
 
 var fl_import_used: [SEMA_MAX_IMPORTS]bool
 
+var fl_import_sel: [SEMA_MAX_IMPORTS]bool
+
+var fl_import_unit: [SEMA_MAX_IMPORTS]usize
+
 var fl_import_count: usize
 
-func fl_register_import(name: str, node: u32, di: u32) {
+func fl_unit_of(off: u32) -> usize {
+    var file: usize = 0
+    if cli_unit_count > 1 {
+        let at = off as usize
+        while file < cli_unit_count && at >= cli_unit_ends[file] {
+            file += 1
+        }
+    }
+    return file
+}
+
+func fl_sel_span(word: str, off: u32) -> bool {
+    let unit = fl_unit_of(off)
+    for i in 0..fl_import_count {
+        if fl_import_sel[i] && fl_import_unit[i] == unit && fl_string(fl_imports[i]) == word {
+            return true
+        }
+    }
+    return false
+}
+
+func fl_selective_import(src: []u8, name: ChildSpan) -> bool {
+    return fl_sel_span(src[name.st..name.en].as_str(), name.st)
+}
+
+func fl_sel_node(src: []u8, pat: u32) -> bool {
+    return fl_sel_span(fl_text(src, pat), lw_start[pat])
+}
+
+func fl_register_import(name: str, node: u32, di: u32, selective: bool) {
     if name == "" || name == "_" {
         return
     }
@@ -12530,6 +12570,8 @@ func fl_register_import(name: str, node: u32, di: u32) {
     fl_import_site[i] = lw_start[node]
     fl_import_decl[i] = di
     fl_import_used[i] = false
+    fl_import_sel[i] = selective
+    fl_import_unit[i] = fl_unit_of(lw_start[node])
     fl_import_count = i + 1
 }
 
@@ -12540,7 +12582,7 @@ func fl_import_specs(src: []u8, di: u32, sym: u32) {
             let path = lw_first[spec]
             let alias = fl_after(src, spec, "as")
             if alias != 0 {
-                fl_register_import(fl_text(src, alias), alias, di)
+                fl_register_import(fl_text(src, alias), alias, di, false)
             } else if fl_sym(path) == g_sym_string_lit {
                 let text = fl_text(src, path)
                 var start: usize = 1
@@ -12549,15 +12591,16 @@ func fl_import_specs(src: []u8, di: u32, sym: u32) {
                         start = p + 1
                     }
                 }
-                fl_register_import(str.slice(text, start, text.len - 1), path, di)
+                fl_register_import(str.slice(text, start, text.len - 1), path, di, false)
             } else if fl_sym(path) == g_sym_import_path {
                 var item = fl_after(src, path, ".{")
-                if item == 0 {
+                let selective = item != 0
+                if !selective {
                     item = lw_last[path]
                 }
                 while item != 0 {
                     if fl_sym(item) == g_sym_identifier {
-                        fl_register_import(fl_text(src, item), item, di)
+                        fl_register_import(fl_text(src, item), item, di, selective)
                     }
                     item = lw_next[item]
                 }
