@@ -1,0 +1,888 @@
+pkg main
+
+// C from MIR, for `build --target=c`: the third emitter, next to mir_amd64.kd
+// and mir_arm64.kd. Each MIR function becomes one C function, and each MIR
+// value one C variable. An integer or a pointer is a u64 that holds the
+// 64-bit number of MIR, and a float is a float or a double. An address is a
+// number too, so address arithmetic wraps and is always defined. Memory is
+// only read and written through memcpy and its relatives, see c_prelude.kd.
+//
+// Constants, slots, package variables and literals are written where they
+// are used. c_program.kd puts the pieces of the file together.
+var cText: [67108864]u8
+
+var cSize: usize
+
+func cPut(s: str) {
+    if s.len > cText.len - cSize {
+        full(pos, cText.len, "bytes of C text")
+    }
+    for i in 0..s.len {
+        cText[cSize + i] = s[i]
+    }
+    cSize += s.len
+}
+
+func cByte(c: u8) {
+    if cSize == cText.len {
+        full(pos, cText.len, "bytes of C text")
+    }
+    cText[cSize] = c
+    cSize += 1
+}
+
+func cNumber(n: usize) {
+    if n > 9 {
+        cNumber(n / 10)
+    }
+    cByte((48 + n % 10) as u8)
+}
+
+func cHex(n: usize) {
+    if n > 15 {
+        cHex(n >> 4)
+    }
+    cByte("0123456789abcdef"[n & 15])
+}
+
+// One byte inside a C string literal. An octal escape has three digits, so
+// the next byte cannot become a part of it. `?` could start a trigraph.
+func cEscape(c: u8) {
+    if c == 10 {
+        cPut("\\n")
+    } else if c == 34 || c == 92 || c == 63 {
+        cByte(92)
+        cByte(c)
+    } else if c < 32 || c > 126 {
+        cByte(92)
+        cByte(48 + (c >> 6))
+        cByte(48 + ((c >> 3) & 7))
+        cByte(48 + (c & 7))
+    } else {
+        cByte(c)
+    }
+}
+
+func cEscapes(s: str) {
+    for i in 0..s.len {
+        cEscape(s[i])
+    }
+}
+
+// Text for a comment. Nothing in it can end the line.
+func cRemark(s: str) {
+    for i in 0..s.len {
+        if s[i] < 32 || s[i] > 126 || s[i] == 92 || s[i] == 63 {
+            cByte(95)
+        } else {
+            cByte(s[i])
+        }
+    }
+}
+
+// The letters, digits and underscores of a name.
+func cWord(s: str) {
+    for i in 0..s.len {
+        let c = s[i]
+        if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 {
+            cByte(c)
+        } else {
+            cByte(95)
+        }
+    }
+}
+
+func cFunctionName(f: usize) {
+    cPut("f")
+    cNumber(f)
+    cPut("_")
+    cWord(tokens[decls[funcs[f].decl].name].word)
+}
+
+// --- Types ---
+func cType(t: usize) -> str {
+    if t == F64 {
+        return "double"
+    }
+    if t == F32 {
+        return "float"
+    }
+    return "u64"
+}
+
+// The C type with the width and the sign of a machine type.
+func cWidth(t: usize) -> str {
+    let names: [13]str = ["", "", "uint8_t", "uint8_t", "uint16_t", "uint32_t", "u64", "int8_t", "int16_t", "int32_t", "int64_t", "float", "double"]
+    return names[mirPlainType(t)]
+}
+
+// The ending of a function of the prelude that loads a value of type t.
+func cSuffix(t: usize) -> str {
+    let names: [13]str = ["", "", "u8", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "u64", "f32", "f64"]
+    return names[mirPlainType(t)]
+}
+
+// --- Values ---
+func cValue(x: usize) {
+    let op = insts[x].op
+    let n = insts[x].n
+    if op == MConst && floating(insts[x].ty) {
+        if insts[x].ty == F32 {
+            cPut("f32(0x")
+        } else {
+            cPut("f64(0x")
+        }
+        cHex(n)
+        cPut("ull)")
+    } else if op == MConst && n > 0xffffffff80000000 {
+        cPut("(u64)-")
+        cNumber(0 - n)
+    } else if op == MConst {
+        cNumber(n)
+        cPut("ull")
+    } else if op == MFrame {
+        cSum("F", n)
+    } else if op == MGlobal {
+        cGlobal(n)
+    } else if op == MText {
+        cTextUsed[n] = true
+        cPut("A(t")
+        cNumber(n)
+        cPut(")")
+    } else if op == MParam {
+        cPut("p")
+        cNumber(n)
+    } else if op == MOut {
+        cPut("out")
+    } else {
+        cPut("v")
+        cNumber(x)
+    }
+}
+
+func cSum(base: str, n: usize) {
+    if n == 0 {
+        cPut(base)
+        return
+    }
+    cPut("(")
+    cPut(base)
+    cPut(" + ")
+    cNumber(n)
+    cPut(")")
+}
+
+// A value behind an operator with a u64 before it: a small number needs no
+// suffix.
+func cRight(x: usize, first: usize) {
+    if insts[x].op == MConst && !floating(insts[x].ty) && insts[x].n < 0x7fffffff && insts[first].op != MConst {
+        cNumber(insts[x].n)
+    } else {
+        cValue(x)
+    }
+}
+
+// a + (b << s) + n
+func cPlace(i: usize) {
+    cValue(insts[i].a)
+    let b = insts[i].b
+    if b != 0 {
+        if insts[i].s == 0 {
+            cPut(" + ")
+            cValue(b)
+        } else {
+            cPut(" + (")
+            cValue(b)
+            cPut(" << ")
+            cNumber(insts[i].s)
+            cPut(")")
+        }
+    }
+    let n = insts[i].n
+    if (n as i64) < 0 {
+        cPut(" - ")
+        cNumber(0 - n)
+        cPut("ull")
+    } else if n != 0 {
+        cPut(" + ")
+        cNumber(n)
+    }
+}
+
+func cRelation(rel: usize) -> str {
+    return match rel {
+        4 => " == ",
+        5 => " != ",
+        2 | 12 => " < ",
+        7 | 15 => " > ",
+        6 | 14 => " <= ",
+        _ => " >= ",
+    }
+}
+
+// The comparison i, without parentheses around it.
+func cCompare(i: usize) {
+    let a = insts[i].a
+    let b = insts[i].b
+    let rel = insts[i].s
+    if insts[i].op == MSame {
+        cPut("same(")
+        cValue(a)
+        cPut(", ")
+        cValue(b)
+        cPut(", ")
+        cValue(insts[i].c)
+        cPut(")")
+        return
+    }
+    // A comparison of a value with itself, which a C compiler warns about. A
+    // float is not always equal to itself.
+    if insts[i].op == MCmp && a == b {
+        if rel == 4 || rel == 6 || rel == 14 || rel == 3 || rel == 13 {
+            cPut("1")
+        } else {
+            cPut("0")
+        }
+        return
+    }
+    if insts[i].op == MCmp && rel >= 12 {
+        cPut("(int64_t)")
+        cValue(a)
+        cPut(cRelation(rel))
+        cPut("(int64_t)")
+        cValue(b)
+        return
+    }
+    cValue(a)
+    cPut(cRelation(rel))
+    cRight(b, a)
+}
+
+// The value x as a condition of C.
+func cCondition(x: usize) {
+    if mirFused[x] {
+        cCompare(x)
+        return
+    }
+    cValue(x)
+    cPut(" != 0")
+}
+
+// --- Messages ---
+// The text of a failed check, as linux.kd writes it: file, line and kind.
+func cFault(kind: usize, at: usize) {
+    cPut("stop(\"")
+    let unit = tokens[at].unit
+    if unit != 0 {
+        cEscapes(sourceName(unit))
+        cPut(":")
+    }
+    if at != 0 {
+        cNumber(tokens[at].line)
+    }
+    cEscapes(faultName(kind))
+    if kind == AssertFault {
+        cCondition1(at + 1)
+        cPut("\\n")
+    }
+    cPut("\");\n")
+}
+
+// The source between the parentheses, as conditionText writes it.
+func cCondition1(open: usize) {
+    for i in open + 1..tokens[open].mate {
+        if i > open + 1 && tokens[i].from > tokens[i - 1].to {
+            cPut(" ")
+        }
+        for p in tokens[i].from..tokens[i].to {
+            if storage[p] < 32 {
+                cPut(" ")
+            } else {
+                cEscape(storage[p])
+            }
+        }
+    }
+}
+
+// --- Instructions ---
+func cArithmetic(i: usize) {
+    let op = insts[i].op
+    let ty = insts[i].ty
+    let a = insts[i].a
+    let b = insts[i].b
+    if floating(ty) {
+        cValue(a)
+        cPut(cOperator(op))
+        cValue(b)
+        cPut(";\n")
+        return
+    }
+    let narrow = mirBytes(ty) < 8
+    if narrow {
+        cPut("(")
+        cPut(cWidth(ty))
+        cPut(")(")
+    }
+    let sign = signed(mirPlainType(ty))
+    if (op == MDiv || op == MRem) && (sign || insts[b].op != MConst || insts[b].n == 0) {
+        let names: [4]str = ["udiv(", "urem(", "sdiv(", "srem("]
+        var k: usize = 0
+        if op == MRem {
+            k = 1
+        }
+        if sign {
+            k += 2
+        }
+        cPut(names[k])
+        cValue(a)
+        cPut(", ")
+        cValue(b)
+        cPut(")")
+    } else if op == MShl || op == MShr {
+        cShift(op, a, b, sign, narrow)
+    } else {
+        cValue(a)
+        cPut(cOperator(op))
+        cRight(b, a)
+    }
+    if narrow {
+        cPut(")")
+    }
+    cPut(";\n")
+}
+
+func cOperator(op: usize) -> str {
+    return match op {
+        MAdd => " + ",
+        MSub => " - ",
+        MMul => " * ",
+        MDiv => " / ",
+        MRem => " % ",
+        MAnd => " & ",
+        MOr => " | ",
+        _ => " ^ ",
+    }
+}
+
+// The count is taken modulo 32 for a type of fewer than 64 bits.
+func cShift(op: usize, a: usize, b: usize, sign: bool, narrow: bool) {
+    var mask: usize = 63
+    if narrow {
+        mask = 31
+    }
+    if op == MShr && sign {
+        cPut("(int64_t)")
+    }
+    cValue(a)
+    if op == MShl {
+        cPut(" << ")
+    } else {
+        cPut(" >> ")
+    }
+    if insts[b].op == MConst {
+        cNumber(insts[b].n & mask)
+        return
+    }
+    cPut("(")
+    cValue(b)
+    cPut(" & ")
+    cNumber(mask)
+    cPut(")")
+}
+
+func cConversion(i: usize) {
+    let to = mirPlainType(insts[i].ty)
+    let from = mirPlainType(insts[i].s)
+    let a = insts[i].a
+    if floating(to) {
+        cPut("(")
+        cPut(cType(to))
+        cPut(")")
+        if !floating(from) && from != U64 {
+            cPut("(int64_t)")
+        }
+        cValue(a)
+        cPut(";\n")
+        return
+    }
+    if floating(from) {
+        if to == Bool {
+            mirStop("a float as a bool")
+        }
+        cPut("to_")
+        cPut(cWidthName(to))
+        cPut("(")
+        cValue(a)
+        cPut(");\n")
+        return
+    }
+    cPut("(")
+    cPut(cWidth(to))
+    cPut(")")
+    cValue(a)
+    cPut(";\n")
+}
+
+func cWidthName(t: usize) -> str {
+    if t == I64 {
+        return "i64"
+    }
+    return cSuffix(t)
+}
+
+// The bits of value x as a u64.
+func cBits(x: usize) {
+    if insts[x].ty == F64 {
+        cPut("f64_bits(")
+    } else if insts[x].ty == F32 {
+        cPut("f32_bits(")
+    } else {
+        cValue(x)
+        return
+    }
+    cValue(x)
+    cPut(")")
+}
+
+func cBitsOf(i: usize) {
+    let to = insts[i].ty
+    let from = insts[insts[i].a].ty
+    if floating(to) && !floating(from) {
+        if to == F64 {
+            cPut("f64(")
+        } else {
+            cPut("f32(")
+        }
+        cValue(insts[i].a)
+        cPut(")")
+    } else if to == from {
+        cValue(insts[i].a)
+    } else {
+        cBits(insts[i].a)
+    }
+    cPut(";\n")
+}
+
+func cStore(i: usize) {
+    let c = insts[i].c
+    cPut("    store_")
+    cPut(cStored(insts[i].ty))
+    cPut("(")
+    cPlace(i)
+    cPut(", ")
+    cValue(c)
+    cPut(");\n")
+}
+
+func cStored(t: usize) -> str {
+    if floating(t) {
+        return cSuffix(t)
+    }
+    return match mirBytes(t) {
+        1 => "u8",
+        2 => "u16",
+        4 => "u32",
+        _ => "u64",
+    }
+}
+
+func cCheck(i: usize) {
+    let a = insts[i].a
+    let b = insts[i].b
+    if insts[i].s == SliceFault && a == b {
+        return
+    }
+    cPut("    if (")
+    if insts[i].s != DivideFault && a == b {
+        cPut("1) ")
+        cFault(insts[i].s, insts[i].at)
+        return
+    }
+    cValue(a)
+    if insts[i].s == DivideFault {
+        cPut(" == 0")
+    } else {
+        if insts[i].s == SliceFault {
+            cPut(" > ")
+        } else {
+            cPut(" >= ")
+        }
+        cRight(b, a)
+    }
+    cPut(") ")
+    cFault(insts[i].s, insts[i].at)
+}
+
+func cCall(i: usize) {
+    let f = insts[i].n
+    cNoteCall(f)
+    cFunctionName(f)
+    cPut("(")
+    var first = true
+    if funcs[f].size != 0 {
+        cSum("F", insts[i].s - 1)
+        first = false
+    }
+    for k in insts[i].a..insts[i].a + insts[i].b {
+        if !first {
+            cPut(", ")
+        }
+        first = false
+        cValue(mirArgs[k])
+    }
+    cPut(");\n")
+}
+
+// --- Blocks ---
+// The phis of the block behind an edge take their values, all at once. A
+// value that another move of the edge overwrites is read first.
+func cMoves(edge: usize, indent: str) {
+    let to = mirTarget(edge)
+    var held: usize = 0
+    var i = blocks[to].first
+    while i != 0 && insts[i].op == MPhi {
+        let x = mirIncoming(i, edge)
+        if mirUseCount[i] != 0 && x != i && insts[x].op == MPhi && insts[x].block == to && mirUseCount[x] != 0 {
+            cPut(indent)
+            if held == 0 {
+                cPut("{\n")
+                cPut(indent)
+            }
+            held += 1
+            cPut(cType(insts[x].ty))
+            cPut(" t")
+            cNumber(i)
+            cPut(" = ")
+            cValue(x)
+            cPut(";\n")
+        }
+        i = insts[i].next
+    }
+    // Every operand that is not a phi of this block keeps its value.
+    i = blocks[to].first
+    while i != 0 && insts[i].op == MPhi {
+        let x = mirIncoming(i, edge)
+        if mirUseCount[i] != 0 && x != i {
+            cPut(indent)
+            cValue(i)
+            cPut(" = ")
+            if insts[x].op == MPhi && insts[x].block == to && mirUseCount[x] != 0 {
+                cPut("t")
+                cNumber(i)
+            } else {
+                cValue(x)
+            }
+            cPut(";\n")
+        }
+        i = insts[i].next
+    }
+    if held != 0 {
+        cPut(indent)
+        cPut("}\n")
+    }
+}
+
+func cHasMoves(edge: usize) -> bool {
+    var i = blocks[mirTarget(edge)].first
+    while i != 0 && insts[i].op == MPhi {
+        if mirUseCount[i] != 0 && mirIncoming(i, edge) != i {
+            return true
+        }
+        i = insts[i].next
+    }
+    return false
+}
+
+func cGoto(b: usize) {
+    cPut("goto b")
+    cNumber(b)
+    cPut(";\n")
+}
+
+func cLeap(edge: usize, next: usize) {
+    cMoves(edge, "    ")
+    if mirTarget(edge) != next {
+        cPut("    ")
+        cGoto(mirTarget(edge))
+    }
+}
+
+func cEnd(i: usize, next: usize) {
+    let op = insts[i].op
+    let b = insts[i].block
+    if op == MJump {
+        cLeap(b * 2, next)
+    } else if op == MBranch {
+        cPut("    if (")
+        cCondition(insts[i].a)
+        cPut(") ")
+        if cHasMoves(b * 2) {
+            cPut("{\n")
+            cMoves(b * 2, "        ")
+            cPut("        ")
+            cGoto(insts[i].n)
+            cPut("    }\n")
+        } else {
+            cGoto(insts[i].n)
+        }
+        cLeap(b * 2 + 1, next)
+    } else if op == MRet {
+        cPut("    return")
+        if insts[i].a != 0 {
+            cPut(" ")
+            cValue(insts[i].a)
+        }
+        cPut(";\n")
+    } else if insts[i].a != 0 {
+        cPut("    end(")
+        cValue(insts[i].a)
+        cPut(");\n")
+    } else if insts[i].s != 0 {
+        cPut("    ")
+        cFault(insts[i].s, insts[i].at)
+    } else {
+        cPut("    end(70);\n")
+    }
+}
+
+func cOne(i: usize) {
+    let op = insts[i].op
+    if op == MStore {
+        cStore(i)
+        return
+    }
+    if op == MCheck {
+        cCheck(i)
+        return
+    }
+    if op == MCopy || op == MZero {
+        if op == MCopy {
+            cPut("    copy(")
+        } else {
+            cPut("    zero(")
+        }
+        cValue(insts[i].a)
+        cPut(", ")
+        if op == MCopy {
+            cValue(insts[i].b)
+            cPut(", ")
+        }
+        cNumber(insts[i].n)
+        cPut(");\n")
+        return
+    }
+    if op == MFill {
+        cPut("    fill_u")
+        cNumber(insts[i].n * 8)
+        cPut("(")
+        cValue(insts[i].a)
+        cPut(", ")
+        cValue(insts[i].b)
+        cPut(", ")
+        cBits(insts[i].c)
+        cPut(");\n")
+        return
+    }
+    cPut("    ")
+    if insts[i].ty != Void && mirUseCount[i] != 0 {
+        cValue(i)
+        cPut(" = ")
+    }
+    if op == MCall {
+        cCall(i)
+    } else if op >= MAdd && op <= MShr {
+        cArithmetic(i)
+    } else if op == MNeg || op == MNot {
+        cNegate(i)
+    } else if op == MCmp || op == MFcmp || op == MSame {
+        cCompare(i)
+        cPut(";\n")
+    } else if op == MConv {
+        cConversion(i)
+    } else if op == MBits {
+        cBitsOf(i)
+    } else if op == MPick {
+        cCondition(insts[i].c)
+        cPut(" ? ")
+        cValue(insts[i].a)
+        cPut(" : ")
+        cValue(insts[i].b)
+        cPut(";\n")
+    } else if op == MAddr {
+        cPlace(i)
+        cPut(";\n")
+    } else if op == MLoad {
+        cPut("load_")
+        cPut(cSuffix(insts[i].ty))
+        cPut("(")
+        cPlace(i)
+        cPut(");\n")
+    } else {
+        mirStop(join("the MIR instruction ", mirWord(op), ""))
+    }
+}
+
+func cNegate(i: usize) {
+    let ty = insts[i].ty
+    let a = insts[i].a
+    if floating(ty) {
+        cPut("-")
+        cValue(a)
+        cPut(";\n")
+        return
+    }
+    let narrow = mirBytes(ty) < 8
+    if narrow {
+        cPut("(")
+        cPut(cWidth(ty))
+        cPut(")(")
+    }
+    if insts[i].op == MNeg {
+        cPut("0 - ")
+    } else {
+        cPut("~")
+    }
+    cValue(a)
+    if narrow {
+        cPut(")")
+    }
+    cPut(";\n")
+}
+
+// --- Functions ---
+// The first line of function f without the end.
+func cHead(f: usize) {
+    cPut("static ")
+    if funcs[f].direct && funcs[f].result != Void {
+        cPut(cType(mirType(funcs[f].result)))
+    } else {
+        cPut("void")
+    }
+    cPut(" ")
+    cFunctionName(f)
+    cPut("(")
+    var first = true
+    if funcs[f].size != 0 {
+        cPut("u64 out")
+        first = false
+    }
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg == 0 {
+            continue
+        }
+        if !first {
+            cPut(", ")
+        }
+        first = false
+        cPut(cType(mirType(p.ty)))
+        cPut(" p")
+        cNumber(j)
+    }
+    if first {
+        cPut("void")
+    }
+    cPut(")")
+}
+
+func cTitle(f: usize) {
+    let d = funcs[f].decl
+    let from = written
+    appendName(f)
+    cPut("\n// ")
+    cRemark(spellings[from..written].as_str())
+    written = from
+    cPut(", ")
+    cRemark(sourceName(tokens[decls[d].name].unit))
+    cPut(":")
+    cNumber(tokens[decls[d].name].line)
+    cPut("\n")
+}
+
+// The value has a variable of its own.
+func cNamed(i: usize) -> bool {
+    let op = insts[i].op
+    return insts[i].ty != Void && op != MStore && op != MParam && op != MOut && !mirCheap(i) && !mirFused[i] && mirUseCount[i] != 0
+}
+
+func cVariables(ty: usize) {
+    var n: usize = 0
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            if cNamed(i) && cType(insts[i].ty) == cType(ty) {
+                if n == 0 {
+                    cPut("    ")
+                    cPut(cType(ty))
+                    cPut(" ")
+                } else if n % 12 == 0 {
+                    cPut(",\n        ")
+                } else {
+                    cPut(", ")
+                }
+                cValue(i)
+                n += 1
+            }
+            i = insts[i].next
+        }
+    }
+    if n != 0 {
+        cPut(";\n")
+    }
+}
+
+// An edge into block b is a `goto`. The other ones come from the block before.
+func cLabeled(b: usize) -> bool {
+    var e = blocks[b].preds
+    while e != 0 {
+        let p = (e - 1) / 2
+        let last = mirExits(p) - 1
+        if blocks[p].order + 1 != blocks[b].order || (e - 1) % 2 != last {
+            return true
+        }
+        e = edgeLink[e - 1]
+    }
+    return false
+}
+
+func cFunction(f: usize) {
+    mirEdges()
+    mirNumberUses()
+    if mirHalted {
+        return
+    }
+    cTitle(f)
+    cHead(f)
+    cPut(" {\n")
+    if mirPeak != 0 {
+        cPut("    _Alignas(16) unsigned char frame[")
+        cNumber(mirPeak)
+        cPut("];\n    const u64 F = A(frame);\n")
+    }
+    cVariables(U64)
+    cVariables(F64)
+    cVariables(F32)
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var next: usize = 0
+        if k + 1 < placed {
+            next = mirOrder[k + 1]
+        }
+        if cLabeled(b) {
+            cPut("b")
+            cNumber(b)
+            cPut(":\n")
+        }
+        var i = blocks[b].first
+        while i != 0 {
+            let op = insts[i].op
+            if mirEnds(op) {
+                cEnd(i, next)
+            } else if op > MPhi && !mirCheap(i) && !mirFused[i] && (mirUseCount[i] != 0 || !mirPure(op) && op != MSame) {
+                cOne(i)
+            }
+            i = insts[i].next
+        }
+    }
+    cPut("}\n")
+}

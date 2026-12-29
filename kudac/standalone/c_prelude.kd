@@ -1,0 +1,108 @@
+pkg main
+
+// The part of a C file that is the same for every program: loads and stores
+// of little-endian values, arithmetic that C leaves undefined, conversions of
+// floats, system calls and the end of the program. See mir_c.kd.
+const CPrelude: str = """
+    #if !defined(__linux__) || !defined(__x86_64__)
+    #error "This file is for Linux/amd64: it makes system calls by their numbers."
+    #endif
+    #ifdef __FAST_MATH__
+    #error "Compile this file without -ffast-math: it needs the rules of IEEE 754."
+    #endif
+    #define _DEFAULT_SOURCE 1
+    #include <stdint.h>
+    #include <string.h>
+    #include <unistd.h>
+    #ifdef __clang__
+    #pragma STDC FP_CONTRACT OFF
+    #endif
+
+    typedef uint64_t u64;
+    _Static_assert(sizeof(void *) == 8, "an address has 64 bits");
+
+    // The address of an object as a number, and back.
+    #define A(x) ((u64)(uintptr_t)(x))
+    #define P(x) ((void *)(uintptr_t)(x))
+
+    // Memory. An integer is loaded as a 64-bit number, extended by zeros or by
+    // its sign. A store takes the low bytes.
+    static inline u64 load_u8(u64 at) { uint8_t x; memcpy(&x, P(at), 1); return x; }
+    static inline u64 load_u16(u64 at) { uint16_t x; memcpy(&x, P(at), 2); return x; }
+    static inline u64 load_u32(u64 at) { uint32_t x; memcpy(&x, P(at), 4); return x; }
+    static inline u64 load_u64(u64 at) { u64 x; memcpy(&x, P(at), 8); return x; }
+    static inline u64 load_i8(u64 at) { int8_t x; memcpy(&x, P(at), 1); return (u64)x; }
+    static inline u64 load_i16(u64 at) { int16_t x; memcpy(&x, P(at), 2); return (u64)x; }
+    static inline u64 load_i32(u64 at) { int32_t x; memcpy(&x, P(at), 4); return (u64)x; }
+    static inline float load_f32(u64 at) { float x; memcpy(&x, P(at), 4); return x; }
+    static inline double load_f64(u64 at) { double x; memcpy(&x, P(at), 8); return x; }
+    static inline void store_u8(u64 at, u64 v) { uint8_t x = (uint8_t)v; memcpy(P(at), &x, 1); }
+    static inline void store_u16(u64 at, u64 v) { uint16_t x = (uint16_t)v; memcpy(P(at), &x, 2); }
+    static inline void store_u32(u64 at, u64 v) { uint32_t x = (uint32_t)v; memcpy(P(at), &x, 4); }
+    static inline void store_u64(u64 at, u64 v) { memcpy(P(at), &v, 8); }
+    static inline void store_f32(u64 at, float v) { memcpy(P(at), &v, 4); }
+    static inline void store_f64(u64 at, double v) { memcpy(P(at), &v, 8); }
+    static inline void copy(u64 to, u64 from, u64 n) { memmove(P(to), P(from), n); }
+    static inline void zero(u64 at, u64 n) { memset(P(at), 0, n); }
+    static inline u64 same(u64 a, u64 b, u64 n) { return n == 0 || memcmp(P(a), P(b), n) == 0; }
+    static inline void fill_u8(u64 at, u64 count, u64 v) { memset(P(at), (int)(v & 255), count); }
+    static inline void fill_u16(u64 at, u64 count, u64 v) { for (u64 i = 0; i < count; i++) store_u16(at + i * 2, v); }
+    static inline void fill_u32(u64 at, u64 count, u64 v) { for (u64 i = 0; i < count; i++) store_u32(at + i * 4, v); }
+    static inline void fill_u64(u64 at, u64 count, u64 v) { for (u64 i = 0; i < count; i++) store_u64(at + i * 8, v); }
+
+    // Division. The divisor is not 0. The lowest number divided by -1 wraps.
+    static inline u64 udiv(u64 a, u64 b) { return a / b; }
+    static inline u64 urem(u64 a, u64 b) { return a % b; }
+    static inline u64 sdiv(u64 a, u64 b) { return b == (u64)-1 ? 0 - a : (u64)((int64_t)a / (int64_t)b); }
+    static inline u64 srem(u64 a, u64 b) { return b == (u64)-1 ? 0 : (u64)((int64_t)a % (int64_t)b); }
+
+    // Floats and their bits.
+    static inline float f32(u64 bits) { uint32_t b = (uint32_t)bits; float x; memcpy(&x, &b, 4); return x; }
+    static inline double f64(u64 bits) { double x; memcpy(&x, &bits, 8); return x; }
+    static inline u64 f32_bits(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+    static inline u64 f64_bits(double x) { u64 b; memcpy(&b, &x, 8); return b; }
+
+    // A float as an integer: the part before the point, the nearest number that
+    // the type has, and 0 for a value that is not a number.
+    static inline u64 to_signed(double x, int64_t low, int64_t high) {
+        if (x != x) return 0;
+        if (x <= (double)low) return (u64)low;
+        if (x >= (double)high) return (u64)high;
+        return (u64)(int64_t)x;
+    }
+    static inline u64 to_unsigned(double x, u64 high) {
+        if (!(x > 0)) return 0;
+        if (x >= (double)high) return high;
+        return (u64)x;
+    }
+    static inline u64 to_i8(double x) { return to_signed(x, INT8_MIN, INT8_MAX); }
+    static inline u64 to_i16(double x) { return to_signed(x, INT16_MIN, INT16_MAX); }
+    static inline u64 to_i32(double x) { return to_signed(x, INT32_MIN, INT32_MAX); }
+    static inline u64 to_i64(double x) { return to_signed(x, INT64_MIN, INT64_MAX); }
+    static inline u64 to_u8(double x) { return to_unsigned(x, UINT8_MAX); }
+    static inline u64 to_u16(double x) { return to_unsigned(x, UINT16_MAX); }
+    static inline u64 to_u32(double x) { return to_unsigned(x, UINT32_MAX); }
+    static inline u64 to_u64(double x) { return to_unsigned(x, UINT64_MAX); }
+
+    // System calls. The result below 0 is the number of an error, as the kernel
+    // returns it. The C library puts that number where this function points.
+    extern int *__errno_location(void);
+    static u64 kernel(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+        long r = syscall((long)n, a, b, c, d, e, f);
+        return r == -1 ? 0 - (u64)*__errno_location() : (u64)r;
+    }
+
+    // The end of the program. A failed check says where it stands.
+    static _Noreturn void end(u64 status) {
+        for (;;) kernel(231, status, 0, 0, 0, 0, 0);
+    }
+    static _Noreturn void stop(const char *text) {
+        kernel(1, 2, A(text), strlen(text), 0, 0, 0);
+        end(70);
+    }
+
+    // The argument count, the arguments and the environment, as the kernel lays
+    // them out for a new process.
+    static u64 start_words;
+
+    """

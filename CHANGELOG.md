@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kuda build --target=c -o app.c app.kd` in the self-hosted compiler writes the program as one C11 file for Linux/amd64. `gcc` and `clang` make a program of it that prints the same text, stops at the same checks and ends with the same status as the native program. See "Write a program as C" in `kudac/standalone/README.md`.
+  - The compiler itself goes through C. `kuda build --target=c --bundle kudac/standalone/native.libs -o stage0.c kudac/standalone` writes 16 MB of C, and the compiler that `gcc` or `clang` makes of it, with `-O0` or `-O2`, builds the source to the same bytes as the native compiler. Anyone with a C compiler can now build a first compiler from text and compare it with a released binary. See "Build the compiler from C".
+  - `scripts/bootstrap_stage0.kd` writes `stage0.c`, compiles it with each C compiler that you name, builds the compiler twice from there and prints `gcc: same bytes`, or which file differs and where.
+  - A program with parallel branches, channels, the network, vector values, most `math` functions, an `if` with a value, `@assert_fact` or `@realtime` is refused with `KD2415`, the reason and the name of the function. So are the flags `--seal`, `--tape`, `--io=uring` and `--pprof`.
+  - The intermediate form of `--mir` now covers `arena`, atomic operations in a program without parallel code, `min` and `max` of integers, and `os.resources`. All 3,161 functions of the compiler go through it.
+  - New suite `scripts/test_kudac_c.kd`. It builds the programs of the codegen suite, 600 generated programs and the compiler natively and with `gcc` and `clang` at `-O0` and `-O2`, and compares what they print. It needs one of the two C compilers.
+
 ### Fixed
 
 - In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.

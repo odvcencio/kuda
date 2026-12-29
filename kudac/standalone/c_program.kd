@@ -1,0 +1,543 @@
+pkg main
+
+// `build --target=c`: one C file for a program with one thread on Linux/amd64.
+// The functions come from mir_c.kd, and all of them go through MIR. A form
+// that MIR does not have stops the build, because there is no direct path to
+// C. Only the functions that the program reaches are in the file.
+var cOn: bool
+
+var cTextUsed: [65536]bool
+
+// The text of each function and the calls that it makes.
+struct CPart {
+    from: usize,
+    to: usize,
+    firstCall: usize,
+    lastCall: usize,
+    why: str,
+    whyAt: usize,
+    reached: bool,
+}
+
+var cParts: [32768]CPart
+
+var cCalls: [262144]usize
+
+var cCallCount: usize
+
+// The first values of package variables: nothing, a number or a literal.
+const (
+    CNone: u8 = 0
+    CPlain: u8 = 1
+    CLiteral: u8 = 2
+)
+
+var cInitialKind: [32768]u8
+
+var cInitial: [32768]usize
+
+// Returns false after reporting a usage error.
+func cReady() -> bool uses /io/stderr:wo {
+    if !cOn {
+        return true
+    }
+    var option = ""
+    if sealing {
+        option = "--seal"
+    } else if taping {
+        option = "--tape"
+    } else if ringing {
+        option = "--io=uring"
+    } else if counting {
+        option = "--instrument=counts"
+    } else if facting {
+        option = "--facts"
+    } else if pprofing {
+        option = "--pprof"
+    } else if profilePath != "" {
+        option = "--pgo"
+    } else if mirPath != "" {
+        option = "--mir=check"
+    }
+    if option != "" {
+        eprintln("kuda: --target=c cannot be combined with {}", option)
+        return false
+    }
+    for i in 2..os.argc() {
+        let s = os.argv(i)
+        if s.starts_with("--platform=") && s != "--platform=linux/amd64" {
+            eprintln("kuda: --target=c writes a C file for linux/amd64 only, not {}", str.slice(s, 11, s.len))
+            return false
+        }
+    }
+    // The file does not depend on the machine that writes it.
+    return setPlatform("linux/amd64")
+}
+
+// --- First values ---
+func cInitialNumber(d: usize, n: usize) {
+    if cOn {
+        cInitialKind[d] = CPlain
+        cInitial[d] = n
+    }
+}
+
+// The entry code has just asked for the text of variable d.
+func cInitialText(d: usize) {
+    if !cOn {
+        return
+    }
+    if !literalText(pend) {
+        errorAt(decls[d].initial, "this first value of a package variable with --target=c")
+    }
+    cInitialKind[d] = CLiteral
+    cInitial[d] = pend.text - 1
+}
+
+// --- Functions ---
+func cNoteCall(f: usize) {
+    called[f] = true
+    if cCallCount == cCalls.len {
+        full(pos, cCallCount, "calls in a C file")
+    }
+    cCalls[cCallCount] = f
+    cCallCount += 1
+}
+
+func cRefuses(f: usize) -> str {
+    let d = funcs[f].decl
+    if decls[d].ns == netNS {
+        return "a function of the scheduler"
+    }
+    return cClaim(d)
+}
+
+// What declaration d claims about its machine code, which this compiler does
+// not see here.
+func cClaim(d: usize) -> str {
+    if asserted(d) {
+        return "@assert_fact"
+    }
+    if realtimeAt(d) != 0 {
+        return "@realtime"
+    }
+    if decls[d].diskLimit != 0 {
+        return "a budget for disk writes"
+    }
+    return ""
+}
+
+// Write function f as C in place of the code since from.
+func cMade(f: usize, from: Mark) {
+    let begin = cSize
+    let call = cCallCount
+    let d = funcs[f].decl
+    mirReset(f)
+    mirHaltedAt = decls[d].name
+    let bar = cRefuses(f)
+    if bar != "" {
+        mirStop(bar)
+        mirHaltedAt = decls[d].name
+    } else if !cRuntime(f) {
+        mirBuild(f)
+        if !mirHalted {
+            mirImprove()
+        }
+        if !mirHalted {
+            mirConvention()
+            mirVerifyAfter("the calling convention")
+            cFunction(f)
+        }
+    }
+    mirDone[f] = !mirHalted
+    if mirHalted {
+        cSize = begin
+        cCallCount = call
+        mirWhy[f] = mirReason
+    }
+    cParts[f] = CPart.{ from: begin, to: cSize, firstCall: call, lastCall: cCallCount, why: mirReason, whyAt: mirHaltedAt }
+    let calls = edgeCount
+    rewindState(from)
+    edgeCount = calls
+    funcs[f].offset = pc
+}
+
+// The functions of the runtime that have no body, or one that reads the
+// header of an ELF file. Each keeps its result and its parameters in the
+// block `out`.
+func cRuntime(f: usize) -> bool {
+    let d = funcs[f].decl
+    let name = tokens[decls[d].name].word
+    if decls[d].ns != systemNS {
+        if decls[d].body == 0 {
+            mirStop("a function without a body")
+            return true
+        }
+        return false
+    }
+    let text = match name {
+        "sys" | "kernel" => "    store_u64(out, kernel(load_u64(out + 8), load_u64(out + 16), load_u64(out + 24), load_u64(out + 32),\n        load_u64(out + 40), load_u64(out + 48), load_u64(out + 56)));\n",
+        "initialStack" => "    store_u64(out, start_words);\n",
+        "readWord" => "    store_u64(out, load_u64(load_u64(out + 8)));\n",
+        "readByte" => "    store_u64(out, load_u8(load_u64(out + 8)));\n",
+        "borrow" | "lend" => "    copy(out, out + 16, 16);\n",
+        "scopedLimit" => "    store_u64(out, UINT64_MAX);\n",
+        "os_arm64" => "    store_u64(out, 0);\n",
+        "os_image_sum" => "    store_u64(out, image_sum);\n",
+        _ => "",
+    }
+    if text == "" {
+        if decls[d].body != 0 {
+            return false
+        }
+        mirStop(join("the runtime function ", name, ""))
+        return true
+    }
+    cTitle(f)
+    cHead(f)
+    cPut(" {\n")
+    cPut(text)
+    cPut("}\n")
+    return true
+}
+
+// Emit every function. A stack budget is a promise about native code, so it
+// is checked on that code first.
+func cProgram(from: Mark, known: usize) uses /io/stderr:wo {
+    if budgeted() {
+        cOn = false
+        mirOn = false
+        emitCalled(1)
+        if !stacksHold() {
+            thrifty = true
+            emitAgain(from, known)
+        }
+        checkStacks()
+        thrifty = false
+        mirOn = true
+        cOn = true
+        emitAgain(from, known)
+        eprintln("note: @budget(stack) holds for the native program. With --target=c the C compiler chooses the frames")
+    } else {
+        emitCalled(1)
+    }
+    budgetsHeld = true
+    cReach(entryRoutine())
+}
+
+var cQueue: [32768]usize
+
+// Find the functions that the entry reaches, and stop at the first one that
+// has no C form.
+func cReach(entry: usize) {
+    var n: usize = 1
+    var at: usize = 0
+    cQueue[0] = entry
+    cParts[entry].reached = true
+    while at < n {
+        let f = cQueue[at]
+        at += 1
+        let part = cParts[f]
+        if part.why != "" {
+            cUnfit(f, part.why, part.whyAt)
+        }
+        for k in part.firstCall..part.lastCall {
+            let g = cCalls[k]
+            if !cParts[g].reached {
+                cParts[g].reached = true
+                cQueue[n] = g
+                n += 1
+            }
+        }
+    }
+    // A function that was expanded at each of its calls is not in the queue,
+    // and its claim does not hold any better there.
+    for f in 1..nfunc + 1 {
+        if !called[f] && cClaim(funcs[f].decl) != "" {
+            cUnfit(f, cClaim(funcs[f].decl), decls[funcs[f].decl].name)
+        }
+    }
+}
+
+// Stop: function f has no C form because of what stands at token at.
+func cUnfit(f: usize, why: str, at: usize) {
+    let from = written
+    appendName(f)
+    let name = join("", spellings[from..written].as_str(), "")
+    errorAt(at, join(why, " in ", join(name, " with --target=c", "")))
+}
+
+// --- Package variables ---
+// The variables with a size, in the order of their addresses.
+var cGlobals: [32768]usize
+
+var cGlobalCount: usize
+
+func cListGlobals() {
+    for d in 1..ndecl + 1 {
+        if decls[d].kind == Global && types[decls[d].ty].size != 0 {
+            cGlobals[cGlobalCount] = d
+            cGlobalCount += 1
+        }
+    }
+}
+
+// Address n of the native program, as a variable and an offset.
+func cGlobal(n: usize) {
+    if cGlobalCount == 0 {
+        cListGlobals()
+    }
+    if cGlobalCount == 0 {
+        // Only the address of a variable without bytes comes here.
+        cPut("0ull")
+        return
+    }
+    var low: usize = 0
+    var high = cGlobalCount
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if decls[cGlobals[middle]].address <= n {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    let d = cGlobals[low]
+    cGlobalUsed[d] = true
+    if n == decls[d].address {
+        cGlobalName(d)
+        return
+    }
+    cPut("(")
+    cGlobalName(d)
+    cPut(" + ")
+    cNumber(n - decls[d].address)
+    cPut(")")
+}
+
+var cGlobalUsed: [32768]bool
+
+func cGlobalName(d: usize) {
+    cPut("A(")
+    cGlobalWord(d)
+    cPut(")")
+}
+
+func cGlobalWord(d: usize) {
+    cPut("g")
+    cNumber(d)
+    cPut("_")
+    cWord(tokens[decls[d].name].word)
+}
+
+// --- The file ---
+// The parts follow the text of all functions in cText. The result is the file.
+func cFile() -> []u8 {
+    let start = cSize
+    cPut("// Written by `kuda build --target=c`. Each function below stands behind a\n// comment with its Kuda name and the place of its source.\n")
+    cPut(CPrelude)
+    cPut("// The sum of the text of the functions. It names this build.\nstatic const u64 image_sum = ")
+    cNumber(cSumOfText())
+    cPut("ull;\n\n// Package variables.\n")
+    for i in 0..cGlobalCount {
+        let d = cGlobals[i]
+        if cGlobalUsed[d] {
+            cPut("static _Alignas(16) unsigned char ")
+            cGlobalWord(d)
+            cPut("[")
+            cNumber(types[decls[d].ty].size)
+            cPut("];\n")
+        }
+    }
+    cPut("\n// Literals.\n")
+    let main = cSize
+    // The first values of variables need literals, too.
+    cMain()
+    let end = cSize
+    for id in 1..textCount + 1 {
+        if cTextUsed[id] {
+            cLiteral(id)
+        }
+    }
+    cPut("\n")
+    for f in 1..nfunc + 1 {
+        if cParts[f].reached {
+            cHead(f)
+            cPut(";\n")
+        }
+    }
+    for f in 1..nfunc + 1 {
+        if cParts[f].reached {
+            cAgain(cParts[f].from, cParts[f].to)
+        }
+    }
+    // Close the gap that the text of main left.
+    let size = end - main
+    cAgain(main, end)
+    for i in end..cSize {
+        cText[i - size] = cText[i]
+    }
+    cSize -= size
+    return cText[start..cSize]
+}
+
+// Write the text between two places again, at the end.
+func cAgain(from: usize, to: usize) {
+    if to - from > cText.len - cSize {
+        full(pos, cText.len, "bytes of C text")
+    }
+    for i in from..to {
+        cText[cSize + i - from] = cText[i]
+    }
+    cSize += to - from
+}
+
+func cSumOfText() -> usize {
+    var sum: u64 = 14695981039346656037
+    for f in 1..nfunc + 1 {
+        if cParts[f].reached {
+            for i in cParts[f].from..cParts[f].to {
+                sum = (sum ^ (cText[i] as u64)) * 1099511628211
+            }
+        }
+    }
+    return sum as usize
+}
+
+// C11 promises 4,095 bytes for one string literal. A longer text is an array
+// of rows, which stand behind each other in memory.
+const CRow: usize = 4000
+
+func cLiteral(id: usize) {
+    let data = texts[id].data
+    let rows = data.len > CRow
+    cPut("static const unsigned char t")
+    cNumber(id)
+    if rows {
+        cPut("[")
+        cNumber((data.len + CRow - 1) / CRow)
+        cPut("][")
+        cNumber(CRow)
+        cPut("] = {\n    \"")
+    } else {
+        cPut("[")
+        cNumber(data.len + 1)
+        cPut("] = \"")
+    }
+    var line = cSize
+    for i in 0..data.len {
+        cEscape(data[i])
+        if i + 1 == data.len {
+            break
+        }
+        if rows && (i + 1) % CRow == 0 {
+            cPut("\",\n    \"")
+            line = cSize
+        } else if data[i] == 10 || cSize - line > 100 {
+            cPut("\"\n    \"")
+            line = cSize
+        }
+    }
+    if rows {
+        cPut("\"\n}")
+    } else {
+        cPut("\"")
+    }
+    cPut(";\n")
+}
+
+func cMain() {
+    cPut("\nextern char **environ;\nint main(int argc, char **argv) {\n")
+    cPut("    u64 count = 0;\n    while (environ[count] != 0) count++;\n")
+    cPut("    u64 words[(u64)argc + count + 3];\n    words[0] = (u64)argc;\n")
+    cPut("    for (int i = 0; i < argc; i++) words[i + 1] = A(argv[i]);\n    words[argc + 1] = 0;\n")
+    cPut("    for (u64 i = 0; i <= count; i++) words[(u64)argc + 2 + i] = A(environ[i]);\n    start_words = A(words);\n")
+    for i in 0..cGlobalCount {
+        let d = cGlobals[i]
+        if !cGlobalUsed[d] || cInitialKind[d] == CNone {
+            continue
+        }
+        if cInitialKind[d] == CLiteral {
+            let id = cInitial[d]
+            cTextUsed[id] = true
+            cPut("    store_u64(")
+            cGlobalName(d)
+            cPut(", A(t")
+            cNumber(id)
+            cPut("));\n    store_u64(")
+            cGlobalName(d)
+            cPut(" + 8, ")
+            cNumber(texts[id].data.len)
+        } else {
+            cPut("    store_u")
+            cNumber(types[decls[d].ty].size * 8)
+            cPut("(")
+            cGlobalName(d)
+            cPut(", ")
+            cNumber(cInitial[d])
+            cPut("ull")
+        }
+        cPut(");\n")
+    }
+    let entry = entryRoutine()
+    let ret = funcs[entry].result
+    if funcs[entry].size != 0 {
+        cPut("    _Alignas(16) unsigned char result[")
+        cNumber(funcs[entry].size)
+        cPut("] = {0};\n")
+    }
+    cPut("    ")
+    cFunctionName(entry)
+    if funcs[entry].size != 0 {
+        cPut("(A(result));\n")
+    } else {
+        cPut("();\n")
+    }
+    if ret == Void {
+        cPut("    end(0);\n")
+    } else if typed(ret) {
+        cStatus(ret)
+    } else if types[ret].kind == Result && types[ret].elem == I32 {
+        cPut("    u64 error = load_u32(A(result));\n    end(error != 0 ? error : load_u32(A(result) + 8));\n")
+    } else {
+        cPut("    end(load_u32(A(result)));\n")
+    }
+    cPut("}\n")
+}
+
+// The status of a typed result, as exitTyped gives it: the position of the
+// type of the error in the sorted set.
+func cStatus(ret: usize) {
+    let s = errorSets[types[ret].length]
+    cPut("    u64 error = load_u32(A(result));\n    if (error == 0) end(")
+    if types[ret].elem == I32 {
+        cPut("load_u32(A(result) + 8)")
+    } else {
+        cPut("0")
+    }
+    cPut(");\n")
+    var tag: usize = 1
+    var numbers: usize = 0
+    for i in s.first..s.first + s.count {
+        let d = errorMembers[i]
+        if s.errno && numbers == 0 && afterName(tokens[decls[d].name].word, "Errno") {
+            numbers = tag
+            tag += 1
+        }
+        cPut("    if (error >> 16 == ")
+        cNumber(errorCode(d, 0) / 65536)
+        cPut(") end(")
+        cNumber(tag)
+        cPut(");\n")
+        tag += 1
+    }
+    if numbers == 0 {
+        numbers = tag
+    }
+    if !s.errno {
+        numbers = 70
+    }
+    cPut("    end(")
+    cNumber(numbers)
+    cPut(");\n")
+}

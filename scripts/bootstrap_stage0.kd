@@ -1,0 +1,228 @@
+#!/usr/bin/env -S kuda run
+
+// Build the compiler from C and compare it with the one that builds itself.
+//
+// 1. The compiler that you name builds kudac/standalone until two builds in a
+//    row have the same bytes. That is the fixed point.
+// 2. It writes the same source as one C file, stage0.c.
+// 3. Each C compiler makes a program of stage0.c. That program builds
+//    kudac/standalone, and the result builds it once more.
+// 4. Both results must have the bytes of the fixed point.
+//
+// Usage, in the root of a checkout on Linux/amd64:
+// kuda run scripts/bootstrap_stage0.kd -- <path-to-kuda> <new-folder> <C compiler>...
+//
+// A C compiler can have flags: "gcc -O2". One line per C compiler says "same
+// bytes" or what differs, and the status is 1 if any differs. The new folder
+// keeps stage0.c and the fixed point under the name kuda.
+var pool: [262144]u8
+
+var used: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+// Run a command of env and keep what it says. A result below 0 is an error
+// number.
+func run(args: []str, limit: i32) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run("/usr/bin/env", args, b"", output, &mut outputSize, limit)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+// Build the compiler with `compiler`, in an empty environment. target is an
+// option or empty.
+func build(compiler: str, target: str, result: str) -> bool uses /proc:exec, /io/stderr:wo {
+    var args: [11]str = ["-i", "PATH=", compiler, "build", "--bundle", "kudac/standalone/native.libs", "-o", result, "kudac/standalone", target, ""]
+    var n: usize = 10
+    if target == "" {
+        n = 9
+    }
+    let status = run(args[0..n], 600000)
+    if status != 0 {
+        eprintln("{} cannot build kudac/standalone (status {}): {}", compiler, status, text())
+    }
+    return status == 0
+}
+
+var left: [65536]u8
+
+var right: [65536]u8
+
+// Whether two files have the same bytes. If not, `where` gets the offset of
+// the first byte that differs, or the length of the shorter file.
+func same(a: str, b: str, where: &mut usize) -> !bool uses /fs:ro {
+    let x = fs.open_ro(a)?
+    defer fs.close(x)
+    let y = fs.open_ro(b)?
+    defer fs.close(y)
+    var at: usize = 0
+    while true {
+        let n = fs.pread(x, at, left)?
+        let m = fs.pread(y, at, right)?
+        for i in 0..min(n, m) {
+            if left[i] != right[i] {
+                *where = at + i
+                return false
+            }
+        }
+        if n != m {
+            *where = at + min(n, m)
+            return false
+        }
+        if n == 0 {
+            return true
+        }
+        at += n
+    }
+    return true
+}
+
+// Says which file differs from the fixed point, and where.
+func agrees(who: str, what: str, file: str) -> !bool uses /fs:ro, /io/stdout:wo {
+    var where: usize = 0
+    if same(file, path("kuda"), &mut where)? {
+        return true
+    }
+    println("{}: {} differs from the fixed point at offset {}: {} and {}", who, what, where, file, path("kuda"))
+    return false
+}
+
+// Split "gcc -O2" into words behind the first n of args.
+func words(s: str, mut args: []mut str, from: usize) -> usize {
+    var n = from
+    var i: usize = 0
+    while i < s.len {
+        while i < s.len && s[i] == 32 {
+            i += 1
+        }
+        let start = i
+        while i < s.len && s[i] != 32 {
+            i += 1
+        }
+        if i > start {
+            args[n] = str.slice(s, start, i)
+            n += 1
+        }
+    }
+    return n
+}
+
+// The whole chain for C compiler number k.
+func chain(cc: str, k: usize) -> !bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let digit: [1]u8 = [(48 + k) as u8]
+    let stage0 = path(cat("stage0-", digit[0..1].as_str()))
+    let one = cat(stage0, "-one")
+    let two = cat(stage0, "-two")
+    var args: [32]str
+    var n = words(cc, args[0..28], 0)
+    args[n] = "-o"
+    args[n + 1] = stage0
+    args[n + 2] = path("stage0.c")
+    let status = run(args[0..n + 3], 1800000)
+    if status != 0 {
+        println("{}: does not compile stage0.c (status {})", cc, status)
+        if outputSize != 0 {
+            eprintln("{}", text())
+        }
+        return false
+    }
+    if !build(stage0, "", one) {
+        println("{}: its stage0 does not build the compiler", cc)
+        return false
+    }
+    if !agrees(cc, "the build of its stage0", one)? {
+        return false
+    }
+    if !build(one, "", two) || !agrees(cc, "the second build", two)? {
+        return false
+    }
+    println("{}: same bytes", cc)
+    fs.unlink(stage0)
+    fs.unlink(one)
+    fs.unlink(two)
+    return true
+}
+
+func main() -> !i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 4 || os.argc() > 12 {
+        eprintln("usage: bootstrap_stage0 path-to-kuda new-folder C-compiler... (at most 9, with flags as in \"gcc -O2\")")
+        return 2
+    }
+    if !fs.exists("kudac/standalone/native.libs") {
+        eprintln("bootstrap_stage0: there is no kudac/standalone/native.libs here. Start in the root of a checkout")
+        return 2
+    }
+    let given = os.argv(1)
+    folder = os.argv(2)
+    if fs.exists(folder) {
+        eprintln("bootstrap_stage0: {} exists. Name a new folder", folder)
+        return 2
+    }
+    let made = fs.mkdir_all(folder)
+    if made.err != 0 {
+        eprintln("bootstrap_stage0: cannot create {} (error {})", folder, made.err)
+        return 2
+    }
+    // The compiler can be older than the source. Then its first build is not
+    // the fixed point yet, but the second one is.
+    let first = path("first")
+    let fixed = path("kuda")
+    let again = path("again")
+    if !build(given, "", first) || !build(first, "", fixed) || !build(fixed, "", again) {
+        return 1
+    }
+    var where: usize = 0
+    if !same(fixed, again, &mut where)? {
+        println("{} has no fixed point: the second and the third build differ at offset {}", given, where)
+        return 1
+    }
+    fs.unlink(first)
+    fs.unlink(again)
+    if !build(given, "--target=c", path("stage0.c")) {
+        return 1
+    }
+    let sums: [3]str = ["sha256sum", fixed, path("stage0.c")]
+    if run(sums, 60000) == 0 {
+        print("{}", text())
+    }
+    var bad: usize = 0
+    for i in 3..os.argc() {
+        let mark = used
+        if !chain(os.argv(i), i - 2)? {
+            bad += 1
+        }
+        used = mark
+    }
+    if bad != 0 {
+        return 1
+    }
+    return 0
+}

@@ -2749,6 +2749,106 @@ func main() -> i32 { return down(0) as i32 }
 | `./kuda-mac build --platform=linux/amd64 -o ./kuda-linux kudac/standalone` | none | 0 |
 | `cmp bin/kuda kuda-linux` | none, if `bin/kuda` was built from this source for Linux/amd64 | 0 |
 
+## Write a program as C
+
+`--target=c` writes one C file in place of a program:
+
+```sh
+./bin/kuda build --target=c -o app.c app.kd
+gcc -O2 -o app app.c        # or: clang -O2 -o app app.c
+./app
+```
+
+The program that the C compiler makes prints the same text, stops at the same
+checks with the same messages and ends with the same status as the program that
+`kuda build -o app app.kd` makes. The same source gives the same C file, byte
+for byte. The file is for Linux/amd64 and for a program with one thread.
+
+You need no flag of the C compiler. The tests use `gcc` 13.3 and `clang` 18 with
+`-O0` and with `-O2`, and both accept the file with `-std=c11
+-pedantic-errors`. Three things to know about flags:
+
+- `-ffast-math` stops with an `#error`, because floats must follow IEEE 754.
+- With `-march=native` or `-mfma`, `gcc` can join a multiplication and an
+  addition into one instruction with another rounding. Add `-ffp-contract=off`
+  for the results of the native program. `clang` gets this from the file.
+- `-fno-strict-aliasing` is not needed. The file reads and writes memory only
+  with `memcpy`, `memmove`, `memset` and `memcmp`.
+
+This is `func at(xs: []i64, i: usize) -> i64 { return xs[i] }` in C. A slice is
+a block in memory, here at `out`, and a number is a parameter:
+
+```text
+// app.at, app.kd:2
+static u64 f8_at(u64 out, u64 p1) {
+    u64 v2, v3, v8;
+    v2 = load_u64(out);
+    v3 = load_u64(out + 8);
+    if (p1 >= v3) stop("app.kd:3: index out of range\n");
+    v8 = load_u64(v2 + (p1 << 3));
+    return v8;
+}
+```
+
+The functions come from the intermediate form of `--mir`, so `--mir=count`,
+`--mir=print` and `--mir=verify` work together with `--target=c`. The one known
+form that gives another result with `--mir` gives that result in C too, see
+"Compile through the intermediate form". There is no other way to C. A program
+that needs a function outside the intermediate form stops with status 2 and a
+message with the reason and the name of the function, and no file is written:
+
+```text
+app.kd:6 near 'par': KD2415 not supported by the native compiler yet: the statement par in app.pair with --target=c
+```
+
+These forms stop the build:
+
+| Form | Why |
+| --- | --- |
+| `par`, `alt`, channels, `net` | They need threads or the scheduler. |
+| `if` with a value, as in `let n = if big { 2 } else { 1 }` | The intermediate form does not have it yet. Write an `if` statement that assigns. |
+| Vector values, matrices, `math` functions other than `min`, `max` and the bits of a float | The intermediate form does not have them. |
+| `@assert_fact`, `@realtime`, a budget for disk writes | They are claims about machine code that this compiler does not make here. |
+| A function with more than 32,768 instructions, 2,048 blocks or 512 variables | It is larger than a table of the intermediate form. |
+
+`--seal`, `--tape`, `--io=uring`, `--instrument=counts`, `--pprof`, `--facts`,
+`--pgo` and `--mir=check:FILE` cannot be combined with `--target=c`, nor can another
+platform than `linux/amd64`. `@budget(stack = N)` is checked on the native
+program, and a note says so: the C compiler chooses the frames of its program.
+A deep recursion that fits the stack of the native program can need more in a
+program that was compiled with `-O0`.
+
+### What a port to another system must replace
+
+The file includes only `stdint.h`, `string.h` and `unistd.h`. All input and
+output goes through one function, `kernel`. It calls `syscall` of the C library
+with the numbers of Linux/amd64, and a result from -4095 to -1 is an error
+number. A port replaces that function. It gets the arguments as `u64`, and
+addresses are numbers too.
+
+A build of the compiler with a compiler made from C uses these ten system
+calls:
+
+| Number | Name | Use |
+| --- | --- | --- |
+| 1 | `write` | messages and the program |
+| 2 | `open` | sources and the output, with Linux values for the flags |
+| 3 | `close` | |
+| 5 | `fstat` | the size and the identity of a file, in the layout of Linux/amd64 |
+| 17 | `pread64` | sources |
+| 21 | `access` | whether a file exists |
+| 39 | `getpid` | the name of the temporary output |
+| 82 | `rename` | the output gets its name at the end |
+| 217 | `getdents64` | the files of a package directory, as Linux lays them out |
+| 231 | `exit_group` | the status |
+
+`kuda run` and `kuda test` also start programs, with `fork`, `execve` and
+`wait4`, and remove a file with `unlink`. For any other program, `kuda build
+--seal -o app app.kd` writes the list to `app.seal.json`.
+
+The file also expects an address of 64 bits and numbers in little-endian order
+in memory.
+
 ## Speed of Linux/amd64 programs
 
 The package compiler does five things to make Linux/amd64 programs faster.
@@ -3094,11 +3194,12 @@ b3:
 
 MIR covers numbers, text, slices, arrays, structs, references, optionals,
 results with `?` and `??`, `match`, `if`, `while`, `for`, `break`, `continue`,
-`defer`, `return`, `fail`, calls and `print`. A function falls back when it
-uses `par`, `alt`, channels, `arena`, network calls, atomics, vector values,
-matrices, `math` functions, `@assert_fact` or a budget for disk writes. It
-also falls back when it needs more than 32,768 instructions, 2,048 blocks or
-512 variables.
+`defer`, `return`, `fail`, calls, `print`, `arena`, and `min` and `max` of
+integers. It covers atomic operations in a program without `par` and without
+the network. A function falls back when it uses `par`, `alt`, channels, network
+calls, vector values, matrices, other `math` functions, an `if` with a value,
+`@assert_fact` or a budget for disk writes. It also falls back when it needs more than 32,768
+instructions, 2,048 blocks or 512 variables.
 
 The passes compute constants, remove copies, repeated and unused work, and
 move work that does not change out of a loop. In a loop that calls nothing and
@@ -3393,6 +3494,72 @@ separately with Python.
 python3 "$db/tests/e2e_live_test.py" --binary ./proof/serverB/program
 ```
 
+## Build the compiler from C
+
+You can build the compiler without a Kuda binary: from a C file that Kuda wrote,
+with `gcc` or `clang` on Linux/amd64. Use it to check a released binary, or to
+start on a machine that has a C compiler and no `kuda`.
+
+The file `stage0.c` is the whole compiler, 16 MB in 457,000 lines. It is not in
+the repository. A compiler writes it from the source tree:
+
+```sh
+kuda build --target=c --bundle kudac/standalone/native.libs -o stage0.c kudac/standalone
+```
+
+Run these commands in the root of a checkout with the same source:
+
+```sh
+gcc -O2 -o stage0 stage0.c        # or: clang -O2 -o stage0 stage0.c
+./stage0 build --bundle kudac/standalone/native.libs -o ./next kudac/standalone
+./next build --bundle kudac/standalone/native.libs -o ./again kudac/standalone
+cmp next again
+```
+
+`stage0` is a complete compiler, and `next` is the native compiler that it
+builds. `cmp` prints nothing. `next` also has the same bytes as the compiler of
+the archive that was built from this source:
+
+```sh
+cmp next bin/kuda
+```
+
+`gcc -O2` takes 30 to 50 seconds and about 820 MB of memory, and `gcc -O0` 6 to
+14 seconds. A `stage0` that was compiled with `-O0` takes 5 to 10 seconds for
+`next`, and one with `-O2` about one second. The higher numbers are from a host
+with other work running.
+
+A script does all of it for each C compiler that you name, and compares:
+
+```sh
+kuda run scripts/bootstrap_stage0.kd -- "$(command -v kuda)" ./proof gcc "gcc -O2" clang "clang -O2"
+```
+
+It builds the compiler until two builds in a row have the same bytes, writes
+`stage0.c`, and prints one line per C compiler:
+
+```text
+gcc: same bytes
+gcc -O2: same bytes
+clang: same bytes
+clang -O2: same bytes
+```
+
+If a result differs, the line names the file and the offset of the first byte
+that differs, and the status is 1. The new folder keeps `stage0.c` and the
+native compiler, with the name `kuda`.
+
+What this shows, and what it does not:
+
+- A compiler binary can add code to what it compiles, also to the next compiler,
+  and leave no trace in the source. Such an addition by `gcc` or by `clang`
+  would have to give the same bytes with both. An addition in the Kuda binary
+  that wrote `stage0.c` would have to stand in `stage0.c`, as text.
+- Kuda wrote `stage0.c`, and nobody reads 457,000 lines. The text is evidence
+  that you can search and compare, for example with the `stage0.c` that another
+  Kuda binary writes from the same source. It is not a proof that the first
+  compiler was honest.
+
 ## Package a verified compiler
 
 Run the following from a clean Linux/amd64 Kuda checkout with the preview compiler
@@ -3425,7 +3592,8 @@ seed was bootstrapped with the earlier Go-based Kuda native compiler.
 The compiler in this archive generates its parser tables in Kuda.
 Rebuilding from the packaged sources requires only the supplied ELF. A fixed
 point establishes reproducibility for the given seed. Verify the seed's
-provenance independently before trusting it.
+provenance independently before trusting it, or build the first compiler from
+text: see "Build the compiler from C".
 
 Use trusted programs. This compiler implements the language subset used
 by its own sources and the DeltaDB server. It checks access to runtime
@@ -3970,10 +4138,11 @@ The compiler then has limits for the whole program, with all imported
 packages: 1,048,576 tokens, 32,768 functions, 32,768 declarations, 4,194,304
 bytes of source and 16,777,216 bytes of machine code and data. A program with
 `@realtime` can contain 131,071 calls, where a call inside an expanded
-function counts at each place where it is expanded. The message starts with
-`compiler capacity:` and also names the limit.
+function counts at each place where it is expanded. A file of `--target=c` can
+have about 33 million bytes, and the compiler's own has 14 million. The message
+starts with `compiler capacity:` and also names the limit.
 
-The tables have a fixed size, so the compiler reserves 478 MB of address space
+The tables have a fixed size, so the compiler reserves 615 MB of address space
 at each start. It uses only the part that a package fills: 9 MB of memory for a
 check of a small file, 58 MB for a check of `kudac/standalone`.
 

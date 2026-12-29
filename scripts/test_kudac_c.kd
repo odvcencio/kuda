@@ -1,0 +1,806 @@
+#!/usr/bin/env -S kuda run
+
+// Suite for `kuda build --target=c`. A program that goes through C must print
+// the same text and end with the same status as the native program. Each
+// program is built natively, and once with each C compiler at -O0 and at -O2.
+//
+// The programs are those of the codegen suite and the generated ones of the
+// MIR suite, which a recorder saves while those suites run, and the ones
+// below. A program of the codegen suite with parallel code must be refused
+// with a message that names the function and the reason. The compiler itself
+// goes through C as well: scripts/bootstrap_stage0.kd must find the same bytes
+// with each C compiler.
+//
+// The C compilers are gcc and clang on the PATH. One that is not installed is
+// skipped. The suite fails if there is none.
+//
+// Usage, in the root of the checkout:
+// kuda run scripts/test_kudac_c.kd -- <path-to-kuda> [programs [seed]]
+var pool: [4194304]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var expected: [65536]u8
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+// The C compilers that are installed, and their number.
+var cc: [2]str
+
+var ccCount: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func runWith(bin: str, args: []str, input: []u8, limit: i32) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, input, output, &mut outputSize, limit)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func run(bin: str, args: []str, limit: i32) -> i32 uses /proc:exec {
+    return runWith(bin, args, b"", limit)
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(name: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(name)
+    let res = fs.write_file(name, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}, last output [{}]", what, text())
+}
+
+func has(needle: str) -> bool {
+    return str.contains(text(), needle)
+}
+
+func keep() -> usize {
+    for i in 0..outputSize {
+        expected[i] = output[i]
+    }
+    return outputSize
+}
+
+func number(s: str) -> usize {
+    var n: usize = 0
+    for i in 0..s.len {
+        n = n * 10 + (s[i] - 48u8) as usize
+    }
+    return n
+}
+
+// --- One program, built five times ---
+// The programs are compared in groups, so that the C compilers can work on
+// several of them at the same time. Program k of a group is the file plain<k>
+// and the C file p<k>.c.
+const (
+    Differs: usize = 0
+    Matches: usize = 1
+    Refused: usize = 2
+    // The native build refuses the program too, with the same words.
+    Alike: usize = 3
+    Group: usize = 32
+)
+
+var sources: [32]str
+
+var results: [32]usize
+
+var lastStatus: i32
+
+func level(k: usize) -> str {
+    if k == 0 {
+        return "-O0"
+    }
+    return "-O2"
+}
+
+func numbered(name: str, k: usize) -> str {
+    let digits: [2]u8 = [(48 + k / 10) as u8, (48 + k % 10) as u8]
+    return path(cat(name, digits[0..2].as_str()))
+}
+
+func file(k: usize) -> str {
+    return cat(numbered("p", k), ".c")
+}
+
+// The program that C compiler i makes of file(k) at a level.
+func made(k: usize, i: usize, at: usize) -> str {
+    return cat(file(k), cat("-", cat(cc[i], level(at))))
+}
+
+// Build program k natively and as C. Both must succeed, or both fail alike,
+// or the build for C refuses a form with a message.
+func prepare(k: usize) uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let source = sources[k]
+    let direct: [4]str = ["build", "-o", numbered("plain", k), source]
+    let other: [6]str = ["build", "--target=c", "--mir=verify", "-o", file(k), source]
+    results[k] = Differs
+    let built = run(compiler, direct, 60000)
+    let size = keep()
+    let again = run(compiler, other, 60000)
+    if built == 0 && again == 0 {
+        results[k] = Matches
+        return
+    }
+    if built != 0 && again == built && text() == expected[0..size].as_str() {
+        results[k] = Alike
+        return
+    }
+    if built == 0 && again == 2 && !fs.exists(file(k)) && has(": KD2415 not supported by the native compiler yet: ") && has(" with --target=c\n") {
+        results[k] = Refused
+        return
+    }
+    eprintln("{}: the native build ends with {} [{}], the one for C with {} [{}]", source, built, expected[0..size].as_str(), again, text())
+}
+
+// Compile every C file of the folder with every C compiler and level, eight at
+// a time. A compiler must accept a file without a word.
+func compileAll() uses /proc:exec, /io/stderr:wo {
+    var line = cat("cd \"", cat(folder, "\" && for f in p[0-9][0-9].c; do test -f $f || continue; "))
+    for i in 0..ccCount {
+        for at in 0..2 {
+            line = cat(line, cat("echo ", cat(cc[i], cat(" ", cat(level(at), " $f; ")))))
+        }
+    }
+    let args: [2]str = ["-c", cat(line, "done | xargs -P 8 -L 1 sh -c '$0 $1 -o $2-$0$1 $2'")]
+    if run("/bin/sh", args, 600000) != 0 || outputSize != 0 {
+        eprintln("the C compilers say [{}]", text())
+        for k in 0..Group {
+            let mark = used
+            let name = file(k)
+            if has(name[folder.len + 1..name.len].as_str()) {
+                eprintln("{} is {}", name, sources[k])
+                results[k] = Differs
+            }
+            used = mark
+        }
+    }
+}
+
+// Run program k in its five forms.
+func execute(k: usize, args: []str, input: []u8) uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if results[k] != Matches {
+        return
+    }
+    lastStatus = runWith(numbered("plain", k), args, input, 30000)
+    let length = keep()
+    for i in 0..ccCount {
+        for at in 0..2 {
+            let status = runWith(made(k, i, at), args, input, 60000)
+            if status != lastStatus || text() != expected[0..length].as_str() {
+                eprintln("{}: status {} and [{}], through {} {} status {} and [{}]", sources[k], lastStatus, expected[0..length].as_str(), cc[i], level(at), status, text())
+                results[k] = Differs
+                return
+            }
+        }
+    }
+}
+
+// Remove what a group left behind.
+func clear() uses /proc:exec {
+    let args: [2]str = ["-c", cat("cd \"", cat(folder, "\" && rm -f p[0-9][0-9].c* plain[0-9][0-9]"))]
+    run("/bin/sh", args, 60000)
+}
+
+func compare(source: str, args: []str, input: []u8) -> usize uses /proc:exec, /fs:rw, /io/stderr:wo {
+    clear()
+    sources[0] = source
+    prepare(0)
+    // What the build says stays in `output` for a program that is refused.
+    if results[0] == Matches {
+        compileAll()
+    }
+    execute(0, args, input)
+    return results[0]
+}
+
+// --- The programs of other suites ---
+// Stands in for the compiler: it saves the source of each build under a name
+// made from its bytes, and then runs the compiler.
+const Recorder = """
+    pkg recorder
+    var source: [1048576]u8
+    var said: [1048576]u8
+    func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo {
+        var args: [32]str
+        let n = os.argc() - 1
+        for i in 0..n { args[i] = os.argv(i + 1) }
+        if n > 1 && args[0] == "build" && args[n - 1].ends_with(Suffix) {
+            let f = fs.open_ro(args[n - 1])
+            if f.err == 0 {
+                let got = fs.pread(f.val, 0, source)
+                fs.close(f.val)
+                if got.err == 0 {
+                    var h: u64 = 1469598103934665603
+                    for c in source[0..got.val] { h = (h ^ (c as u64)) * 1099511628211 }
+                    var name: [1024]u8
+                    var at: usize = 0
+                    for _, c in Folder { name[at] = c; at += 1 }
+                    for i in 0..16 {
+                        name[at] = 97 + ((h >> ((i * 4) as u64)) & 15) as u8
+                        at += 1
+                    }
+                    for _, c in ".kd" { name[at] = c; at += 1 }
+                    fs.write_file(name[0..at].as_str(), source[0..got.val])
+                }
+            }
+        }
+        var size: usize = 0
+        let r = proc.run(Compiler, args[0..n], b"", said, &mut size, 60000)
+        print("{}", said[0..size].as_str())
+        if r.err != 0 { return 99 }
+        return r.val
+    }
+
+    """
+
+var listing: [65536]u8
+
+// Run a suite with the recorder and compare the programs whose file ends with
+// `suffix`. The suite may get two more arguments.
+func recorded(suite: str, suffix: str, more: []str, least: usize, parallel: usize) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let corpus = path(suite)
+    let shim = path(cat("record-", suite))
+    let source = cat(shim, ".kd")
+    let names = cat("\"\nconst Suffix = \"", cat(suffix, cat("\"\nconst Folder = \"", cat(corpus, "/\"\n"))))
+    let head = cat("const Compiler = \"", cat(compiler, names))
+    let build: [4]str = ["build", "-o", shim, source]
+    if fs.mkdir_all(corpus).err != 0 || !save(source, cat(Recorder, head)) || run(compiler, build, 60000) != 0 {
+        verdict(cat("a recorder for the suite ", suite), false)
+        return
+    }
+    var args: [6]str
+    args[0] = "run"
+    args[1] = cat("scripts/test_kudac_", cat(suite, ".kd"))
+    args[2] = "--"
+    args[3] = shim
+    for i in 0..more.len {
+        args[4 + i] = more[i]
+    }
+    verdict(cat(suite, " suite with a recorder"), run(compiler, args[0..4 + more.len], 1200000) == 0)
+    let list = fs.list(corpus, listing)
+    if list.err != 0 {
+        verdict(cat("the recorded programs of ", suite), false)
+        return
+    }
+    let empty: [0]str = []
+    let start = used
+    var count: usize = 0
+    var refused: usize = 0
+    var conditional: usize = 0
+    var alike: usize = 0
+    var traps: usize = 0
+    var bad: usize = 0
+    var at: usize = 0
+    while at < list.val {
+        var n: usize = 0
+        clear()
+        while at < list.val && n < Group {
+            // A directory record: its width at 16, the name at 19.
+            let name = at + 19
+            at += (listing[at + 16] as usize) + (listing[at + 17] as usize) * 256
+            if listing[name] == 46u8 {
+                continue
+            }
+            sources[n] = cat(corpus, cat("/", listing[name..name + 19].as_str()))
+            prepare(n)
+            // MIR has no `par` and no `if` with a value yet.
+            if results[n] == Refused && has("not supported by the native compiler yet: the operation if in ") {
+                conditional += 1
+            } else if results[n] == Refused && !has("not supported by the native compiler yet: the statement par in ") {
+                eprintln("refused for another reason than parallel code or an if with a value: [{}]", text())
+                results[n] = Differs
+            }
+            n += 1
+        }
+        compileAll()
+        for k in 0..n {
+            execute(k, empty, b"")
+            count += 1
+            if results[k] == Differs {
+                bad += 1
+            } else if results[k] == Refused {
+                refused += 1
+            } else if results[k] == Alike {
+                alike += 1
+            } else if lastStatus == 70 {
+                traps += 1
+            }
+        }
+        used = start
+    }
+    clear()
+    println("{}: {} programs, {} end with status 70, {} are refused for C ({} for an if with a value), {} for both", suite, count, traps, refused, conditional, alike)
+    verdict(cat("the same text and status through C: ", suite), bad == 0 && count >= least + alike)
+    verdict(cat("only programs with parallel code or an if with a value are refused: ", suite), refused == parallel + conditional)
+    verdict(cat("some programs stop at a check: ", suite), traps * 50 >= count)
+}
+
+// --- Programs of this suite ---
+// Folder/one.kd as a native program and through C. The text must also be
+// `want`, so that both cannot be wrong alike.
+func one(what: str, source: str, status: i32, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let args: [3]str = ["first", "", "a \"b\" \\ c"]
+    let mark = used
+    let file = path("one.kd")
+    let ok = save(file, source) && compare(file, args, b"typed text\n") == Matches
+    if ok && (lastStatus != status || text() != want) {
+        eprintln("{}: status {}", what, lastStatus)
+    }
+    verdict(what, ok && lastStatus == status && text() == want)
+    used = mark
+}
+
+func programs() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    one("arguments, the environment and standard input", """
+        pkg world
+        func main() -> i32 uses /env:ro, /io/stdin:ro, /io/stdout:wo {
+            println("{} [{}] [{}] [{}] [{}]", os.argc(), os.argv(1), os.argv(2), os.argv(3), os.argv(4))
+            println("{} {}", (os.env("PATH") ?? "").len > 0, (os.env("KUDA_NOT_THERE") ?? "none"))
+            arena a(4096) { print("{}", io.read_stdin(a).as_str()) }
+            return 3
+        }
+        """, 3, "4 [first] [] [a \"b\" \\ c] []\ntrue none\ntyped text\n")
+    one("the first values of package variables", """
+        pkg first
+        enum Side { Left, Right, Both }
+        const Name: str = "const"
+        var word: str = "a word"
+        var raw: []u8 = b"\\x00\\xff?"
+        var small: i8 = -5
+        var wide: u64 = 18446744073709551615u64
+        var half: u16 = 65535
+        var low: i64 = -9223372036854775808
+        var yes: bool = true
+        var pi: f64 = 3.25
+        var tiny: f32 = 0.5
+        var none1: [4]u32
+        var after: u8 = 7
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {} {}", word, raw.len, raw[1], small, wide, half, low)
+            println("{} {} {} {} {} {}", yes, pi, tiny, none1[3], after, Name)
+            word = "other"
+            small -= 124
+            println("{} {}", word, small)
+            return 0
+        }
+        """, 0, "a word 3 255 -5 18446744073709551615 65535 -9223372036854775808\ntrue 3.250000 0.500000 0 7 const\nother 127\n")
+    one("text with bytes that C reads in its own way", """
+        pkg quotes
+        func main() -> i32 uses /io/stdout:wo {
+            println("??/ ??= \\\\ \\" % %s \\x011 \\x7f8 äö € \\t| /* */ //")
+            let raw = b"\\x00\\x001\\xff9"
+            for c in raw { print("{} ", c) }
+            println("{}", raw.len)
+            assert("a\\"b" == "??/%d")
+            return 0
+        }
+        """, 70, "??/ ??= \\ \" % %s \x011 \x7f8 äö € \t| /* */ //\n0 0 49 255 57 5\nw/one.kd:7: assertion failed: \"a\\\"b\" == \"??/%d\"\n")
+    one("integers wrap, divide and shift as in the native program", """
+        pkg whole
+        func low() -> i64 { return -9223372036854775808 }
+        func bytes(a: u8, b: i8, c: i16, d: i32) uses /io/stdout:wo {
+            println("{} {} {} {}", a + 200, b * 100, c - 32767 - 3, d + 2147483647)
+            println("{} {} {} {}", a << 7, b >> 1, -(c - 32767 - 1), ~d)
+            println("{} {} {} {}", b / -1, b % 7, d / b as i32, a / 3)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            // 0, but no pass of the compiler can know that.
+            let hidden = os.argc() as i64 - 4
+            let m = low() + hidden
+            let one = hidden - 1
+            println("{} {} {} {}", m / one, m % one, -m, m >> 63)
+            println("{} {} {}", (m as u64) / 10, (m as u64) % 10, (m as u64) >> 63)
+            bytes(201, -128, -1, 5)
+            var n: u64 = 60
+            while n < 70 { print("{} {} ", 3u64 << n, (3u32 << (n as u32)) as u64); n += 3 }
+            println("")
+            return 0
+        }
+        """, 0, "-9223372036854775808 0 -9223372036854775808 -1\n922337203685477580 8 1\n145 0 32765 -2147483644\n128 -64 -32767 -6\n-128 -2 0 67\n3458764513820540928 805306368 9223372036854775808 2147483648 12 12 96 96 \n")
+    one("floats become the nearest integer that the type has", """
+        pkg floats
+        func show(x: f64) uses /io/stdout:wo {
+            println("{} {} {} {}", x as i8, x as i16, x as i32, x as i64)
+            println("{} {} {} {}", x as u8, x as u16, x as u32, x as u64)
+        }
+        func narrow(x: f32) uses /io/stdout:wo { println("{} {} {}", x as i64, x as u64, x as u8) }
+        func back(n: u64, m: i64) uses /io/stdout:wo {
+            println("{} {} {} {}", math.f64_bits(n as f64), math.f32_bits(n as f32), math.f64_bits(m as f64), math.f32_bits(m as f32))
+        }
+        func order(a: f64, b: f64) uses /io/stdout:wo {
+            println("{} {} {} {} {} {}", a < b, a > b, a <= b, a >= b, a == b, a != b)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let zero = 0.0
+            show(-1.9)
+            show(300.75)
+            show(-1.0e30)
+            show(1.0e30)
+            show(9223372036854775808.0)
+            show(zero / zero)
+            narrow(4294967296.0)
+            narrow(-0.5)
+            back(18446744073709551615, -9223372036854775807)
+            back(9223372036854776833, 16777217)
+            back(9007199254740993, -9007199254740993)
+            order(zero / zero, 1.0)
+            order(-zero, zero)
+            println("{} {} {}", 1.0 / zero, -1.0 / zero, math.f64_bits(-zero))
+            println("{}", math.f32_bits((0.1 as f32) * 3.0))
+            return 0
+        }
+        """, 0, "-1 -1 -1 -1\n0 0 0 0\n127 300 300 300\n255 300 300 300\n-128 -32768 -2147483648 -9223372036854775808\n0 0 0 0\n127 32767 2147483647 9223372036854775807\n255 65535 4294967295 18446744073709551615\n127 32767 2147483647 9223372036854775807\n255 65535 4294967295 9223372036854775808\n0 0 0 0\n0 0 0 0\n4294967296 4294967296 255\n0 0 0\n4895412794951729152 1602224128 14114281232179134464 3741319168\n4890909195324358657 1593835520 4715268810125344768 1266679808\n4845873199050653696 1509949440 14069245235905429504 3657433088\nfalse false false false false true\nfalse false true true true false\ninf -inf 9223372036854775808\n1050253722\n")
+    one("an arena, atomic operations, min and max", """
+        pkg forms
+        var count: i64 = 40
+        func squares(n: usize) -> usize {
+            var sum: usize = 0
+            for round in 0..3 {
+                arena a(256) {
+                    let xs = a.alloc_zeroed(n)
+                    for i in 0..n { xs[i] += (i * i) as u8 }
+                    for x in a.alloc_zeroed(20) { sum += x as usize }
+                    if round == 1 { continue }
+                    for x in xs { sum += x as usize }
+                }
+            }
+            return sum
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{}", squares(10))
+            let a = atomic.add_i64(&mut count, 2)
+            let b = atomic.sub_i64(&mut count, 5)
+            let c = atomic.xchg_i64(&mut count, 100)
+            let d = atomic.cas_i64(&mut count, 99, 1)
+            let e = atomic.cas_i64(&mut count, 100, 7)
+            println("{} {} {} {} {} {}", a, b, c, d, e, atomic.load_i64(&count))
+            atomic.store_i64(&mut count, -3)
+            println("{} {} {}", count, min(count, 5), max(count, -9))
+            let u: u8 = 200
+            println("{} {} {}", min(u, 100), max(u, 100), math.min(u, 201))
+            return 0
+        }
+        """, 0, "570\n40 42 37 false true 7\n-3 -3 -3\n100 200 200\n")
+    one("values that change places in a loop", """
+        pkg places
+        func turned(n: usize) -> usize {
+            var a: usize = 1
+            var b: usize = 2
+            var c: usize = 3
+            var last: usize = 0
+            for i in 0..n {
+                last = a
+                a = b
+                b = c
+                c = last
+            }
+            return last * 1000 + a * 100 + b * 10 + c
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {}", turned(0), turned(1), turned(2), turned(5))
+            return 0
+        }
+        """, 0, "123 1231 2312 2312\n")
+    one("files, a child process and a number as the status", """
+        pkg outside
+        func main() -> !i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
+            let name = "/proc/self/no-such-file"
+            println("{}", fs.open_ro(name).err)
+            var said: [64]u8
+            var size: usize = 0
+            let args: [2]str = ["-c", "echo child; exit 5"]
+            let status = proc.run("/bin/sh", args, b"", said, &mut size, 5000)?
+            print("{} {}", status, said[0..size].as_str())
+            fs.open_ro(name)?
+            return 9
+        }
+        """, 2, "2\n5 child\n")
+    one("typed errors, and their number as the status", """
+        pkg kinds
+        enum Disk { Full, Gone(u64) }
+        enum Net { Down }
+        func step(k: usize) -> u32 ! (Net | Disk | Errno) {
+            if k == 0 { fail Net.Down }
+            if k == 1 { fail Disk.Gone(7) }
+            if k == 2 { fail 13 }
+            return 40
+        }
+        func main() -> void ! (Net | Disk | Errno) uses /io/stdout:wo {
+            for i in 0..4 {
+                match step(3 - i) {
+                    Result.Ok(n) => println("fine {}", n),
+                    .Errno(n) => println("number {}", n),
+                    Net.Down => println("net"),
+                    Disk.Full => println("full"),
+                    Disk.Gone(at) => println("gone {}", at),
+                }
+            }
+            step(1)?
+        }
+        """, 1, "fine 40\nnumber 13\ngone 7\nnet\n")
+    long()
+    // More than the C compiler keeps in registers, and a deep recursion.
+    one("a recursive function", """
+        pkg deep
+        func ack(m: u64, n: u64) -> u64 {
+            if m == 0 { return n + 1 }
+            if n == 0 { return ack(m - 1, 1) }
+            return ack(m - 1, ack(m, n - 1))
+        }
+        func main() -> i32 uses /io/stdout:wo { println("{}", ack(2, 300)); return 0 }
+        """, 0, "603\n")
+}
+
+// C11 promises 4,095 bytes for one string literal, and the bundled sources of
+// the compiler are one text of 2.7 MB.
+func long() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var letters: [9000]u8
+    for i in 0..letters.len {
+        letters[i] = (97 + i % 26) as u8
+    }
+    let mark = used
+    let source = cat("pkg long\nconst Text = \"", cat(letters[0..letters.len].as_str(), """
+        "
+        func main() -> i32 uses /io/stdout:wo {
+            var sum: usize = 0
+            for c in Text { sum += c as usize }
+            println("{} {} {} {} {}", Text.len, sum, Text[3999], Text[4000], Text[7999])
+            return 0
+        }
+        """))
+    one("a text of 9,000 bytes", source, 0, "9000 985456 118 119 114\n")
+    for i in 0..ccCount {
+        let strict: [4]str = ["-std=c11", "-pedantic-errors", "-fsyntax-only", file(0)]
+        verdict(cat("the file with the long text is strict C11 for ", cc[i]), run("/usr/bin/env", withName(cc[i], strict), 60000) == 0 && outputSize == 0)
+    }
+    used = mark
+}
+
+// --- The file and the options ---
+// Builds folder/one.kd as folder/name with up to two options.
+func built(source: str, name: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw {
+    let file = path("one.kd")
+    fs.unlink(path(name))
+    if !save(file, source) {
+        return -1
+    }
+    var args: [7]str = ["build", "--target=c", "-o", path(name), file, first, second]
+    var n: usize = 7
+    if second == "" {
+        n = 6
+    }
+    if first == "" {
+        n = 5
+    }
+    return run(compiler, args[0..n], 60000)
+}
+
+const Small = """
+    pkg small
+    func half(n: usize) -> usize { return n / 2 }
+    func main() -> i32 uses /io/stdout:wo { println("{}", half(9)); return 0 }
+    """
+
+func refused(what: str, source: str, reason: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let status = built(source, "no.c", "", "")
+    verdict(cat("refused: ", what), status == 2 && has(cat(": KD2415 not supported by the native compiler yet: ", cat(reason, " with --target=c\n"))) && !fs.exists(path("no.c")))
+}
+
+func option(first: str, message: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let status = built(Small, "no.c", first, "")
+    verdict(cat("refused with ", first), status == 2 && text() == cat("kuda: --target=c ", cat(message, "\n")) && !fs.exists(path("no.c")))
+}
+
+func files() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let same: [2]str = [path("a.c"), path("b.c")]
+    let first = built(Small, "a.c", "", "") == 0 && built(Small, "b.c", "--simd=scalar", "--platform=linux/amd64") == 0
+    verdict("two builds of one source give the same file", first && run("/usr/bin/cmp", same, 10000) == 0)
+    let mode: [3]str = ["-c", "%a", same[0]]
+    verdict("the file is no program", run("/usr/bin/stat", mode, 10000) == 0 && text() == "644\n")
+    // Nothing that only one C compiler has.
+    for i in 0..ccCount {
+        let strict: [9]str = ["-std=c11", "-pedantic-errors", "-Wall", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-const-variable", "-fsyntax-only", same[0]]
+        verdict(cat("the file is strict C11 for ", cc[i]), run("/usr/bin/env", withName(cc[i], strict), 60000) == 0 && outputSize == 0)
+    }
+    let targets: [1]str = ["targets"]
+    let help: [2]str = ["help", "build"]
+    let listed = run(compiler, targets, 10000) == 0 && has("\nc\n")
+    verdict("kuda targets and kuda help build name the target c", listed && run(compiler, help, 10000) == 0 && has("  --target=c "))
+    option("--seal", "cannot be combined with --seal")
+    option("--tape", "cannot be combined with --tape")
+    option("--io=uring", "cannot be combined with --io=uring")
+    option("--instrument=counts", "cannot be combined with --instrument=counts")
+    option("--facts", "cannot be combined with --facts")
+    option("--pprof", "cannot be combined with --pprof")
+    option("--instrument=pprof", "cannot be combined with --pprof")
+    option("--platform=linux/arm64", "writes a C file for linux/amd64 only, not linux/arm64")
+    let missing: [4]str = ["build", "--target=c", path("one.kd"), path("no.c")]
+    verdict("--target=c needs -o", run(compiler, missing, 60000) == 2 && has("kuda: a build needs -o <output>\n") && !fs.exists(path("no.c")))
+    refused("parallel branches", """
+        pkg p
+        func work() { }
+        func pair() { par { work(); work(); } }
+        func main() -> i32 { pair(); return 0 }
+        """, "the statement par in p.pair")
+    refused("the network", """
+        pkg n
+        func main() -> i32 uses /net/tcp:rw {
+            let c = net.dial("127.0.0.1:1")
+            if c.err != 0 { return 1 }
+            return 0
+        }
+        """, "net.dial in n.main")
+    refused("vector values", """
+        pkg v
+        func main() -> i32 uses /io/stdout:wo {
+            let a: Vec<f32, 4> = simd.splat(1.5f32)
+            println("{}", simd.reduce_add(a))
+            return 0
+        }
+        """, "a vector in v.main")
+    refused("a function of the math library", """
+        pkg m
+        func main() -> i32 uses /io/stdout:wo { println("{}", math.sqrt(2.0)); return 0 }
+        """, "math.sqrt in m.main")
+    refused("a claim about machine code", """
+        pkg f
+        @assert_fact(checks == 0)
+        func one(n: usize) -> usize { return n + 1 }
+        func main() -> i32 uses /io/stdout:wo { println("{}", one(os.argc())); return 0 }
+        """, "@assert_fact in f.one")
+    refused("a realtime function", """
+        pkg r
+        @realtime(max_stack = 512)
+        func tick(n: usize) -> usize { return n * 3 }
+        func main() -> i32 uses /io/stdout:wo { println("{}", tick(os.argc())); return 0 }
+        """, "@realtime in r.tick")
+    // The native code keeps a stack budget or not. The C compiler has its own.
+    let budget = """
+        pkg b
+        @budget(stack = 4096)
+        func deep(n: usize) uses /io/stdout:wo { println("{}", n) }
+        func main() -> i32 uses /io/stdout:wo { deep(os.argc()); return 0 }
+        """
+    verdict("a stack budget is checked on the native program", built(budget, "no.c", "", "") == 0 && has("note: @budget(stack) holds for the native program."))
+    let tight = """
+        pkg b
+        @budget(stack = 200)
+        func deep(n: usize) uses /io/stdout:wo { println("{}", n) }
+        func main() -> i32 uses /io/stdout:wo { deep(os.argc()); return 0 }
+        """
+    verdict("a stack budget that the native program breaks stops the build", built(tight, "no.c", "", "") != 0 && has("KD8003 emitted stack exceeds @budget(stack)") && !fs.exists(path("no.c")))
+    verdict("--mir=count counts the functions of the C file", built(Small, "no.c", "--mir=count", "") == 0 && has(" functions (100.0 percent) went through MIR, 0 fell back\n"))
+}
+
+// The compiler itself, written as C and compiled by each C compiler.
+func bootstrap() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var args: [8]str = ["run", "scripts/bootstrap_stage0.kd", "--", compiler, path("boot"), "", "", ""]
+    var n: usize = 5
+    for i in 0..ccCount {
+        args[n] = cc[i]
+        n += 1
+    }
+    var ok = run(compiler, args[0..n], 1800000) == 0
+    for i in 0..ccCount {
+        ok = ok && has(cat(cc[i], ": same bytes\n"))
+    }
+    verdict("a compiler made of stage0.c builds the fixed point", ok)
+    args[4] = path("no")
+    args[5] = "false"
+    let status = run(compiler, args[0..6], 1800000)
+    verdict("bootstrap_stage0 fails if one C compiler does", status == 1 && has("false: does not compile stage0.c (status 1)\n"))
+}
+
+var words: [16]str
+
+func withName(name: str, args: []str) -> []str {
+    words[0] = name
+    for i in 0..args.len {
+        words[i + 1] = args[i]
+    }
+    return words[0..args.len + 1]
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() >= 2 && os.argc() <= 4 else {
+        eprintln("usage: test_kudac_c path-to-compiler [programs [seed]]")
+        return 2
+    }
+    compiler = os.argv(1)
+    var count = "600"
+    var seed = "1"
+    if os.argc() > 2 {
+        count = os.argv(2)
+    }
+    if os.argc() > 3 {
+        seed = os.argv(3)
+    }
+    let known: [2]str = ["gcc", "clang"]
+    for name in known {
+        let args: [2]str = [name, "--version"]
+        if run("/usr/bin/env", args, 60000) == 0 {
+            cc[ccCount] = name
+            ccCount += 1
+        } else {
+            println("SKIP {}: not installed", name)
+        }
+    }
+    if ccCount == 0 {
+        eprintln("FAIL there is no C compiler: install gcc or clang")
+        return 1
+    }
+    let mk: [3]str = ["-d", "-t", "kudac-c.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk, 60000) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(cat(output[0..outputSize - 1].as_str(), ""), "/w")
+    if fs.mkdir_all(folder).err != 0 {
+        eprintln("FAIL creating {}", folder)
+        return 1
+    }
+    let empty: [0]str = []
+    let some: [2]str = [count, seed]
+    programs()
+    files()
+    // With a number of programs, the compiler does not go through C.
+    if os.argc() == 2 {
+        bootstrap()
+    }
+    recorded("codegen", ".kd", empty, 130, 4)
+    recorded("mir", "/fuzz.kd", some, number(count), 0)
+    if failed != 0 && os.argc() > 2 {
+        eprintln("the programs stay in {}", folder)
+        return 1
+    }
+    let cleanup: [3]str = ["-rf", "--", str.slice(folder, 0, folder.len - 2)]
+    if run("/bin/rm", cleanup, 60000) != 0 {
+        return 1
+    }
+    println("{} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

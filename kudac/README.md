@@ -46,6 +46,8 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `mir.kd`, `mir_ssa.kd`, `mir_build.kd`, `mir_expr.kd`, `mir_call.kd` | Intermediate form for `build --mir`: data model and driver, SSA construction, builder for statements, expressions and calls |
 | `mir_opt.kd`, `mir_loops.kd`, `mir_verify.kd`, `mir_print.kd`, `mir_read.kd` | Passes, loop passes, verifier, printer and reader of the intermediate form |
 | `mir_alloc.kd`, `mir_emit.kd`, `mir_amd64.kd`, `mir_arm64.kd` | Linear-scan register allocation, shared emitter, and the instructions of each processor |
+| `mir_system.kd` | Forms of the builder that need the system library or one thread: `arena`, atomic operations, `min` and `max` |
+| `mir_c.kd`, `c_program.kd`, `c_prelude.kd` | `build --target=c`: the C of each instruction and function, the file with its variables, literals and refusals, and the part that is the same in every file |
 | `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tape_arm64.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
 | `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden; [`kuda get`](standalone/README.md#fetch-a-module) uses the same client) |
@@ -69,6 +71,8 @@ seed (stage0/1) -> stage2 -> stage3 -> stage4
 Reproducibility is verified cryptographically: **`sha256(stage2) == sha256(stage3) == sha256(stage4)`**.
 (A 3-stage check verifies `sha256(stage2) == sha256(stage3)` from the pinned bootstrap seed.)
 
+`scripts/bootstrap_stage0.kd` reaches the same bytes from C: it writes the compiler as `stage0.c`, compiles that with each C compiler that you name, and compares what those compilers build.
+
 ## Common Checks
 
 Check both layers:
@@ -91,6 +95,7 @@ kuda run scripts/test_kudac_vector.kd -- "$S3"
 kuda run scripts/test_kudac_codegen.kd -- "$S3"
 kuda run scripts/test_kudac_arm64.kd -- "$S3"
 kuda run scripts/test_kudac_mir.kd -- "$S3"
+kuda run scripts/test_kudac_c.kd -- "$S3"
 kuda run scripts/test_kudac_darwin.kd -- "$S3"
 kuda run scripts/test_kudac_darwin_tasks.kd -- "$S3"
 kuda run scripts/test_kudac_fmt.kd -- "$S3"
