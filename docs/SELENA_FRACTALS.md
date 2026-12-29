@@ -59,6 +59,8 @@ gradient -1.800215 1.316774 -2.075997
 | `fieldRidged(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldRidged(...)` | Rounded ridges from 0 to 1. They are highest where a layer crosses zero. |
 | `fieldCurl(p, seed, octaves, lacunarity, gain, footprint)` | `selena.FieldCurl(...)` | A velocity in 3D without divergence, as a `vec3` or `selena.Vec3` |
 | `fieldWarp(p, seed, octaves, lacunarity, gain, warpAmp, footprint)` | `selena.FieldWarp(...)` | A `fieldFractal` sample at a position that other noise has moved |
+| `fieldVoronoi(p, seed, jitter)` | `selena.FieldVoronoi(p, seed, jitter)` | 3x3x3 cellular Voronoi: nearest feature offset in XYZ and border distance `F2 - F1` in W (`edge`) |
+| `fieldDissolveMask(fieldVal, threshold, edgeWidth)` | `selena.FieldDissolveMask(fieldVal, threshold, edgeWidth)` | Dissolve coverage alpha in X (`alpha`) and glowing edge band in Y (`edge`), clamped to `[0, 1]` |
 
 Except for `fieldCurl`, Selena returns a `vec4` with the gradient in XYZ and the value in W, and Kuda returns `Field.{ gradient, value }`. The gradient is the change of the value per input cell, for a fixed footprint.
 
@@ -101,6 +103,14 @@ The [studio shader](../examples/selena/transport/path.sel) uses a height of 0.03
 `fieldWarp` moves `p` by `warpAmp*vec3(wx.w,wy.w,wz.w)`, where `wx`, `wy` and `wz` are three `fieldFractal` samples with their own seeds. It then samples `fieldFractal` at the new position as `f`. Its gradient is `f.xyz+warpAmp*(f.x*wx.xyz+f.y*wy.xyz+f.z*wz.xyz)`: the exact derivative with respect to `p`, not a difference of two samples. With `warpAmp = 0` the result equals `fieldFractal`.
 
 [curl_warp.sel](../examples/selena/fields/curl_warp.sel) uses both.
+
+## Cellular cracks and dissolve masks
+
+`fieldVoronoi(p, seed, jitter)` searches the 3x3x3 integer neighborhood around `p` with the same 65,536-cell unsigned wrap as `fieldNoise`. `jitter` is clamped to `[0, 1]`; zero places every feature at its cell center, and one allows full jitter inside the cell. It returns `(nearestFeatureOffset.xyz, F2 - F1)` as a `vec4` (`VoronoiSample.{ offset, edge }` in `std.selena`).
+
+`fieldDissolveMask(fieldVal, threshold, edgeWidth)` returns `(coverageAlpha, moltenEdgeBand)` clamped to `[0, 1]` (`DissolveMask.{ alpha, edge }` in `std.selena`). At `threshold - edgeWidth` both are zero; at `threshold` both reach one; at `threshold + edgeWidth` alpha stays one and the edge band fades back to zero. An `edgeWidth` at or below `0.000001` falls back to a hard step with zero edge band.
+
+[molten_dissolve.sel](../examples/selena/fields/molten_dissolve.sel) combines both to draw cracked basalt with glowing lava seams.
 
 ## How the field stays smooth
 
