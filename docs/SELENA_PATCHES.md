@@ -1,11 +1,12 @@
-# Sample a Catmull–Clark limit surface in Kuda
+# Evaluate a smooth surface from a control grid
 
-Use `std.selena.SamplePatch` to evaluate a regular bicubic Catmull–Clark
-face at any local coordinate. The result includes position, tangents, a
-unit normal and all three second derivatives. You can use these to place
-a contact point, orient a material or drive true geometry displacement.
+`SamplePatch` computes a point on the smooth surface that a grid of control points describes. It returns the position, the tangents, the normal and all second derivatives.
 
-```kd
+Use it to place an object on a surface, to orient a material, or to displace the surface itself. The surface is the limit of Catmull-Clark subdivision: the shape that you get when you subdivide the grid without end. The code is in the Kuda library `std.selena`.
+
+## First sample
+
+```kuda
 pkg shape
 
 import std.selena as geometry
@@ -15,26 +16,53 @@ func main() -> i32 uses /io/stdout:wo {
     for i in 0..16 {
         let x = ((i % 4) as f64) - 1.0
         let y = ((i / 4) as f64) - 1.0
-        cage[i] = geometry.Vec3.{ x: x, y: y, z: 0.25*x*y }
+        cage[i] = geometry.Vec3.{ x: x, y: y, z: 0.25 * x * y }
     }
     let p = geometry.SamplePatch(cage[..], 0.5, 0.5)
-    guard p.regular else { return 1; }
+    guard p.regular else {
+        return 1
+    }
     let raised = geometry.OffsetPatch(&p, 0.05, 0.0, 0.0)
-    guard raised.valid else { return 1; }
-    println("Height {}  raised height {}", p.position.z, raised.position.z)
+    guard raised.valid else {
+        return 1
+    }
+    println("height {}, raised height {}", p.position.z, raised.position.z)
     return 0
 }
 ```
 
-The first height is 0.0625 model units. The offset moves along the
-surface normal, so the increase in Z is slightly less than 0.05.
+```text
+height 0.062500, raised height 0.111737
+```
+
+The offset moves the point along the normal, so the height grows by a little less than 0.05.
+
+## The calls
+
+| Call | Result |
+|---|---|
+| `SamplePatch(controls, u, v)` | The surface at one position of a face |
+| `PatchWeights(u, v)` | The weights for one position, for use with many control grids |
+| `EvaluatePatch(controls, &weights)` | The surface with stored weights |
+| `GridPatch(grid, columns, rows, x, y, wrapU, wrapV, controls)` | Copies the 16 controls of one face from a larger grid |
+| `OffsetPatch(&sample, h, hu, hv)` | The surface moved along its normal by a height field |
+
+`SamplePatch` and `EvaluatePatch` need exactly 16 finite controls. `u` and `v` are from 0 to 1, including both ends.
+
+| Field of a sample | Meaning |
+|---|---|
+| `valid` | `false` when the input was refused. Check it before you use the other fields. |
+| `regular` | `false` when the tangents do not span a plane. Check it before you use the normal or displace the surface. |
+| `position` | The point, in the unit of the controls |
+| `du`, `dv` | Change of the position per unit of `u` and `v` |
+| `duu`, `duv`, `dvv` | Second derivatives |
+| `normal` | The normalized cross product of `du` and `dv`. Zero if the sample is not regular. |
+
+A sample is not regular when a tangent is zero, or when the sine of the angle between the tangents is at most 10⁻¹². To turn the normal around, reverse one of the two directions.
 
 ## Choose the control points
 
-The stencil uses **16 controls in row-major order**. U increases to the
-right, V increases downward in this diagram. The unit-square domain
-covers the middle face. The surface generally passes near its four
-corners. Moving any surrounding control can affect the evaluated point.
+The 16 controls are in rows. `u` grows to the right and `v` grows downward. The surface covers the middle face. It passes near the four corners of that face, not through them, and every control can move it.
 
 ```text
  0     1     2     3
@@ -44,94 +72,69 @@ corners. Moving any surrounding control can affect the evaluated point.
 12    13    14    15
 ```
 
-Use `GridPatch` to gather the stencil from a rectangular control grid.
-In this example the grid has 10 columns and 8 rows and closes around U.
+`GridPatch` takes the controls from a larger grid. This grid has 10 columns and 8 rows, and it closes around `u`:
 
-```kd
-var controls: [16]geometry.Vec3
-guard geometry.GridPatch(grid, 10, 8, 9, 3, true, false, controls[..]) else {
-    return false
+```kuda
+import std.selena as geometry
+
+func seam(grid: []geometry.Vec3) -> geometry.PatchSample {
+    var controls: [16]geometry.Vec3
+    guard geometry.GridPatch(grid, 10, 8, 9, 3, true, false, controls[..]) else {
+        return geometry.PatchSample.{  }
+    }
+    return geometry.SamplePatch(controls[..], 1.0, 0.5)
 }
-let seam = geometry.SamplePatch(controls[..], 1.0, 0.5)
 ```
 
-- Face coordinates are zero-based. On a periodic axis of size N the
-  last face joins controls N−1 and 0. Omit the duplicate seam row or
-  column and supply at least three controls on that axis.
-- An open axis has N−1 faces and needs at least two controls.
-  `GridPatch` extrapolates one neighboring row at the boundary. This
-  reproduces the pinned corners and cubic boundary rule used by
-  `geometry.CatmullClark`.
-- Invalid dimensions, out-of-range cells, short buffers and nonfinite
-  gathered controls return `false` without changing the output.
+- Faces count from zero. On an axis of N controls that closes, the last face joins the controls N-1 and 0. Leave out the second copy of the seam, and supply at least three controls.
+- An axis that does not close has N-1 faces and needs at least two controls. At the border, `GridPatch` adds one row by extrapolation. This gives the same corners and border curves as `geometry.CatmullClark`.
+- `GridPatch` returns `false` and changes nothing for wrong sizes, a face outside the grid, a short buffer or a control that is not finite.
 
-## Reuse a stencil across animation frames
+## Reuse the weights for an animation
 
-Call `PatchWeights(u, v)` once for a fixed position on a face, then
-pass that stencil to `EvaluatePatch` for every updated control grid.
+The weights depend only on the position on the face. Compute them once and use them for each pose.
 
-```kd
-let w = geometry.PatchWeights(0.37, 0.61)
-guard w.valid else { return false; }
-let start = geometry.EvaluatePatch(rest[..], &w)
-let end = geometry.EvaluatePatch(animated[..], &w)
+```kuda
+import std.selena as geometry
+
+// Return how much the height of one point changes between two poses.
+func lift(rest: []geometry.Vec3, posed: []geometry.Vec3) -> f64 {
+    let w = geometry.PatchWeights(0.37, 0.61)
+    let start = geometry.EvaluatePatch(rest, &w)
+    let end = geometry.EvaluatePatch(posed, &w)
+    guard start.valid && end.valid else {
+        return 0.0
+    }
+    return end.position.z - start.position.z
+}
 ```
 
-The stencil stores two sets of one-dimensional basis factors. To
-apply the same interpolation to a scalar attribute, sum
-`w.Coefficient(i).value * attribute[i]` over the 16 controls. The
-coefficient also carries `du`, `dv`, `duu`, `duv` and `dvv` weights.
-An invalid stencil or an index outside 0 through 15 returns zero weights.
+For another value per control, such as a color, add up `w.Coefficient(i).value * value[i]` over the 16 controls. `Coefficient` also returns the weights `du`, `dv`, `duu`, `duv` and `dvv`. It returns zeros for invalid weights and for an index above 15.
 
-## Use the derivatives
+## Displace the surface
 
-Both coordinates lie in [0, 1], including endpoints. Pass exactly
-16 finite controls. Check `p.valid` before using positions or derivatives.
-On a singular chart the result can still contain finite values. Check
-`p.regular` before using the normal or applying a displacement.
+For a height field `h`, call `OffsetPatch(&p, h, hu, hv)`. `hu` and `hv` are the derivatives of the height in patch coordinates. The new point is `P + h N`. The new tangent along `u` is `Pᵤ + hᵤ N + h Nᵤ`. The last term follows the bend of the surface, so the normal for shading is right. If the sample or the new surface is not regular, the result has `valid = false`.
 
-| Field | Meaning |
-|---|---|
-| `position` | Limit point in the same units as the controls |
-| `du`, `dv` | Change of position per unit of local U and V |
-| `duu`, `duv`, `dvv` | Second derivatives in local coordinates |
-| `normal` | Normalized cross product of `du` and `dv`, or zero at a singular sample |
+When you divide a face in two along each axis, multiply the first derivatives of the small face by two and the second derivatives by four to compare them with the large face.
 
-A zero tangent or a sine of the tangent angle at most 10⁻¹² marks a
-sample singular. Change the winding by reversing one parameter axis.
-If a parent face is divided in two along each axis, multiply the child
-first derivatives by two and second derivatives by four to compare them
-in the parent's coordinates.
+## Turn the surface into triangles
 
-For a height field h, call `OffsetPatch(&p, h, hu, hv)`, where `hu` and
-`hv` are its first derivatives in patch coordinates. The displaced point
-is P + h N. The U tangent is Pᵤ + hᵤ N + h Nᵤ. Including that last term
-keeps the shading frame aligned with the actual surface as it bends.
-A singular base or offset frame returns `valid = false`.
+1. Store the position on the surface in the field `uv` of each `MicroSample`, and share the indices along patch borders. [SELENA_MICROPOLYGONS.md](SELENA_MICROPOLYGONS.md) describes `MicroMesh`.
+2. For each requested sample, find the patch that owns the position and evaluate it.
+3. Add the displacement, and pass `raised.position` to `m.Place`.
+4. For smooth shading, evaluate the same function at the final points and use `raised.normal`. For normals of the flat triangles, use `m.Normals`.
 
-## Dice into triangles
-
-Store a continuous parameter chart in each `MicroSample.uv` and share
-indices across patch boundaries. Resolve the owning patch from each
-requested coordinate. Evaluate the limit, apply any displacement and
-pass `raised.position` to `MicroMesh.Place`. For a smooth shaded normal,
-evaluate the same field at the accepted vertices and use `raised.normal`.
-For area-weighted normals of the displaced facets, use `MicroMesh.Normals`.
-
-The [patch tests](../stdlib/selena/geometry/patch_test.kd) include two
-displaced patches joined along one edge. Run them with the rest of
-[Selena geometry](SELENA_MICROPOLYGONS.md) from the Kuda checkout.
+## Run the tests
 
 ```sh
 kuda test stdlib/selena/geometry
 ```
 
-## Scope
+[`patch_test.kd`](../stdlib/selena/geometry/patch_test.kd) includes two displaced patches that share an edge.
 
-These functions evaluate the regular B-spline patch described in the
-[OpenSubdiv patch table overview](https://opensubdiv.org/docs/far_overview.html).
-The [OpenSubdiv surface guide](https://opensubdiv.org/docs/subdivision_surfaces.html)
-explains the distinction between a limit surface and its tessellation.
-Kuda computes the samples directly with binary64 arithmetic. The 4×4
-stencil assumes a regular chart and carries no crease sharpness or
-extraordinary-vertex topology. It requires no external library.
+## Limits
+
+- The functions work on a regular grid, where four faces meet at each inner point. They do not handle creases or points where another number of faces meet.
+- They compute the surface directly with 64-bit floats and use no other library.
+
+The [OpenSubdiv patch overview](https://opensubdiv.org/docs/far_overview.html) describes this kind of patch. The [OpenSubdiv surface guide](https://opensubdiv.org/docs/subdivision_surfaces.html) explains the difference between a limit surface and its triangles.

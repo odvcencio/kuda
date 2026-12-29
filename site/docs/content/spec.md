@@ -1,146 +1,190 @@
-# Kuda v0.11.0 Language Specification
+# Specification
 
 [[toc]]
 
-This chapter summarizes the authoritative lexical, syntactic, typing, precedence, capability, and invariant specification for Kuda (`delta andromedae`, `.kd` source files) as implemented at `v0.11.0`.
+This page collects the rules of the language: words, operators, types, statements and attributes. To learn Kuda, begin with the [language tour](/docs/tour). The [reference in the repository](https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md) has more detail.
 
-## Verified Grammar and Build Invariants
-
-| Invariant | Verified value |
-| --- | --- |
-| Grammar blob (`grammar/kuda.bin`) | `30,895 B` GTSV3 (`1,295` states, `351` symbols, `0` external tokens) |
-| LR conflicts | `glr_conflicts=0` (strictly canonical `GLR=0`) |
-| Diagnostic catalog | `155` `KDxxxx` entries with valid `GoodExample` |
-| Minimal static ELF (`hello_cell.kd`) | `1,280 B`, `zero_alloc=true`, `os_io=false` |
-| Build cache schema | `kuda.buildcache.v7` (content-addressed GOB) |
-| Browser core (`boot.js`) | `8,161 B` raw, `3,787 B` gzip-9 (zero `.js` source files) |
-| Lazy GPU runtime (`gpu.js`) | `10,989 B` raw, `4,607 B` gzip-9 |
-| Embedded modules | `16` `std.*` modules + `7` `x.*` modules |
-| Visibility keyword | None (pure Go capitalization: uppercase exports) |
-| Release status | `v0.11.0` published; `v1.0.0` explicitly held |
-
-:::note
-The grammar accepts optional semicolons and Go-style automatic semicolon insertion (ASI) at line endings. Single-file scripts invoked via `#!/usr/bin/env -S kuda run` may omit `pkg main`.
-:::
-
-## Six Core Invariants
-
-1. **Namespaces are capabilities**: Functions have zero ambient authority. External effects appear explicitly in the `uses` row and bind lexically via `rfork`, `mount`, and `bind`.
-2. **Zero GC, zero lifetime sigils**: Memory safety uses `Copy` values, linear move-only handles, lexical `arena` blocks, typed `Idx<T>` slab indices, and second-class borrowed views without `'a` lifetime annotations.
-3. **Wire truth is type truth**: `@wire(size = N, align = A)` structs declare explicit endian fields and reject implicit padding mismatches at compile time.
-4. **Canonical `GLR=0` syntax**: `grammar/grammar.go` builds with zero shift/reduce or reduce/reduce conflicts, and `kuda fmt` takes zero configuration flags.
-5. **Sealed build receipts**: Every compile records capability rows, `@wire` offsets, Merkle digests, verification ledger counts, and `ftlc --facts` machine-code proofs.
-6. **Penalty-free Go interop**: `--target=gopkg` emits `CGO_ENABLED=0` Go packages pairing `NOSPLIT` Plan 9 assembly leaves with an identical pure-Go MIR twin.
-
-## Lexical Elements
-
-- **Comments**: Line comments `// ...` and non-nested block comments `/* ... */`. Both are preserved in the concrete syntax tree for formatting and LSP features.
-- **Identifiers**: ASCII letters, digits, and underscore starting with a letter or underscore. Uppercase first letter exports across packages; lowercase stays package-private.
-- **Strings**: Regular `"..."`, byte strings `b"..."`, and Swift-style triple-quoted multi-line dedented strings `"""..."""` with `"{expr}"` interpolation.
-- **Numeric literals**: Decimal, hex (`0x...`), binary (`0b...`), floats, explicit suffixes (`u8`..`u128`, `i8`..`i128`, `usize`, `isize`, `f32`, `f64`), and physical unit literals (`ns`, `us`, `ms`, `s`, `m`, `h`, `B`, `KB`, `MB`, `GB`, `KiB`, `MiB`, `GiB`, `$10.00`).
-- **Attributes**: `@name` or `@name(args...)`, including `@wire`, `@repr`, `@derive`, `@budget`, `@realtime`, `@deterministic`, `@fastmath`, `@requires`, `@ensures`, `@decreases`, `@assert_fact`, `@prove_fused`, `@entry`, `@export`, `@fsm`, `@transition`, `@grad`, `@step`, `@unit`, and `@specialize`.
-
-## Complete Keyword Set
-
-| Category | Keywords |
-| --- | --- |
-| Declarations | `pkg`, `module`, `import`, `as`, `func`, `extern`, `struct`, `enum`, `trait`, `impl`, `view`, `const`, `type`, `cap`, `capability`, `at`, `file`, `dir` |
-| Bindings and modifiers | `let`, `var`, `mut`, `linear`, `uses` |
-| Control flow | `if`, `else`, `guard`, `match`, `while`, `for`, `in`, `return`, `fail`, `break`, `continue`, `defer`, `errdefer` |
-| Memory and Plan 9 | `arena`, `rfork`, `mount`, `bind` |
-| Concurrency | `par`, `alt`, `timeout`, `chan` |
-| Literals | `true`, `false`, `none`, `null` |
-| Verification and testing | `verify`, `test`, `bench`, `unit`, `integration`, `e2e`, `table`, `property`, `before`, `after`, `each`, `all`, `given`, `when`, `then`, `expect`, `reject`, `matches` |
-| Capability modes | `ro`, `wo`, `rw`, `ctl`, `stat`, `exec`, `none` |
-
-:::warning
-The pre-v0.10.0 `pub` keyword and legacy `fn` keyword are removed. Using `pub` fails parsing with `KD1001` in `.kd` files and `KD6000` in `.kdm` files.
-:::
-
-## Operator Precedence (Lowest `1` to Highest `13`)
-
-| Prec | Category | Operators | Associativity |
-| --- | --- | --- | --- |
-| `1` | Logical OR | `\|\|` | Left |
-| `2` | Logical AND | `&&` | Left |
-| `3` | Bitwise OR | `\|` | Left |
-| `4` | Bitwise XOR | `^` | Left |
-| `5` | Bitwise AND | `&` | Left |
-| `6` | Equality | `==`, `!=` | Left |
-| `7` | Relational | `<`, `<=`, `>`, `>=` | Left |
-| `8` | Bitwise shift | `<<`, `>>` | Left |
-| `9` | Additive | `+`, `-` | Left |
-| `10` | Multiplicative | `*`, `/`, `%` | Left |
-| `11` | Explicit cast | `expr as Type` | Left |
-| `12` | Prefix unary / receive | `-`, `!`, `~`, `*`, `&`, `&mut`, `<-ch` | Prefix |
-| `13` | Postfix try / coalesce / call / access | `expr?`, `expr ?? fallback`, `f(...)`, `a[i]`, `a[lo..hi]`, `x.field`, `T.{...}` | Left |
-
-## Primitive and Built-In Types
-
-| Category | Types | 64-bit size | 32-bit size | Notes |
-| --- | --- | --- | --- | --- |
-| Unit and bool | `void`, `bool` | `0 B`, `1 B` | `0 B`, `1 B` | `bool` is strictly `0` or `1` |
-| Signed integers | `i8`, `i16`, `i32`, `i64`, `i128`, `isize` | `1..16 B` | `1..16 B` | `isize` matches pointer width |
-| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `u128`, `usize` | `1..16 B` | `1..16 B` | `usize` matches pointer width |
-| Endian wire ints | `u16le..u64le`, `i16le..i64le`, `u16be..u64be`, `i16be..i64be` | `2..8 B` | `2..8 B` | Authoritative byte order inside `@wire` |
-| Floating-point | `f32`, `f64` | `4 B`, `8 B` | `4 B`, `8 B` | IEEE 754 with typed literal precision |
-| Physical units | `Duration`, `Bytes`, `Money` | `8 B` | `8 B` | Nominal types prevent raw unit mixing |
-| Fixed SIMD | `vec4f`, `vec4i`, `vec16u8`, `mat4f` | `16 B` (`mat4f=64 B`) | `16 B` (`mat4f=64 B`) | 16-byte aligned hardware vectors |
-| Portable SIMD | `Vec<T, N>`, `Mask<N>` | `N * sizeof(T)` | `N * sizeof(T)` | Ordered reductions, scalar fallback |
-| Slices and strings | `str`, `[]T`, `[]mut T` | `16 B` | `8 B` | `{ptr, len}`, never reallocate implicitly |
-| Handles | `Fid`, `Idx<T>`, `Arena`, `chan<T>`, `Grant<S, I>` | `4`, `4`, `24`, `8`, `8 B` | `4`, `4`, `12`, `4`, `8 B` | `Grant` is linear `{slot: u32, gen: u32}` |
-| Sums and results | `enum`, `?T`, `!T`, `T ! (A \| B)` | Unboxed inline | Unboxed inline | Canonical sorted error-set identity |
-
-### Typed numeric expressions
-
-An explicit floating-point binding gives unsuffixed numeric literals their precision, and each operation rounds at its own precision:
+One program with most kinds of declarations:
 
 ```kuda
-pkg numeric_spec
+pkg main
 
-const rate: f64 = 44100
-const half: f64 = 1 / 2
-const truncated: f64 = (1 / 2) as f64
-const rounded: f32 = 16777217.0
+const Limit: usize = 3
 
-func Check() -> bool {
-    return rate == 44100.0 && half == 0.5 && truncated == 0.0 && rounded == 16777216.0
+enum Side {
+    Left,
+    Right,
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+func (p: &Point) Side() -> Side {
+    return if p.x < 0 { Side.Left } else { Side.Right }
+}
+
+func main() uses /io/stdout:wo {
+    let points: [Limit]Point = [
+        Point.{ x: 4, y: 1 },
+        Point.{ x: -2, y: 7 },
+        Point.{ x: 0, y: 0 },
+    ]
+    for i, p in points {
+        match p.Side() {
+            Side.Left => println("{} is left", i),
+            Side.Right => println("{} is right", i),
+        }
+    }
 }
 ```
 
-## Layout Attributes
+```text
+0 is right
+1 is left
+2 is right
+```
 
-- **`@wire(size = N, align = A)`**: Zero implicit compiler padding. Rejects any mismatch between summed field sizes and `N`, reporting exact byte offsets.
-- **`@repr(c)`**: Matches C ABI alignment and tail padding; emits `_Static_assert` checks in native `bin` builds and offset assertions in `gopkg`.
-- **`@repr(packed)`**: 1-byte field alignment without padding.
-- **`@soa`**: Structure-of-arrays layout for SIMD-friendly batch storage.
+## Files and names
 
-## Plan 9 Capability Lattice
+- A file ends in `.kd` and begins with `pkg` and the name of its package. All files in one folder form one package.
+- A line end finishes a statement, unless a bracket is open, the line ends with an operator, or the next line begins with `.` or an operator. Use `;` to put two statements on one line.
+- `//` begins a comment that ends with the line. `/*` begins one that ends at the next `*/`.
+- A name has ASCII letters, digits and `_`, and does not begin with a digit.
+- A capital first letter makes a name visible in other packages. There is no word such as `public`.
+- Every import must be used (`KD2050`).
 
-| Mode | Subsumes | Typical primitives |
-| --- | --- | --- |
-| `none` | `none` | Pure mathematical functions |
-| `stat` | `stat` | Metadata inspection |
-| `ro` | `ro`, `stat` | `fs.open_ro`, `fs.pread`, `clock.wall_ns`, `rand.fill` |
-| `wo` | `wo` | `io.write`, stdout logging |
-| `rw` | `rw`, `ro`, `wo`, `stat` | `fs.open_rw`, `fs.pwrite`, `net.listen`, `net.read`, `net.write` |
-| `exec` | `exec` | `proc.run` (zero-shell `fork` + `execv`) |
-| `ctl` | `ctl`, `rw`, `ro`, `wo`, `stat`, `exec` | Full administrative control |
+[Getting started](/docs/getting-started) shows a project with several packages.
 
-Prefix subsumption ensures `/fs:rw` satisfies `/fs/data:ro`, while `/proc:rw` does NOT satisfy `/proc:exec`.
+## Words
 
-## Package and Module Layout
+You cannot use these words as names:
 
-- One directory equals one package. Mixed `pkg` declarations in the same directory fail with `KD5005`.
-- `*_test.kd` files are excluded from non-test builds.
-- `FindModuleRoot` walks upward to the nearest `kuda.toml`.
-- Module-rooted dotted imports resolve embedded `std.*` and `x.*` modules, local path dependencies, and subpackages; relative quoted imports fail with `KD5003`.
-- `internal/` package visibility is enforced across canonical symlink-resolved paths (`KD5004`).
+| Group | Words |
+| --- | --- |
+| Declarations | `pkg`, `module`, `import`, `as`, `const`, `type`, `func`, `extern`, `struct`, `enum`, `trait`, `impl`, `cap`, `test`, `verify` |
+| Variables | `let`, `var`, `mut`, `linear` |
+| Choices and loops | `if`, `else`, `guard`, `match`, `while`, `for`, `in` |
+| Errors and cleaning up | `fail`, `defer`, `errdefer` |
+| Memory, tasks and rights | `arena`, `par`, `alt`, `chan`, `rfork`, `uses` |
+| Values | `true`, `false` |
 
-## Release Hold Criteria for `v1.0.0`
+Other words have a meaning in their place only: `return`, `break`, `continue`, `none`, `capability`, `at`, `file`, `dir`, `mount`, `bind`, `timeout`, and the modes `ro`, `wo`, `rw`, `stat`, `ctl` and `exec`. The compiler accepts them as names, but they make a program hard to read.
 
-Kuda `v0.11.0` is published and verified, while `v1.0.0` remains explicitly held until:
+## Numbers and text
 
-1. Sustained production usage by external teams across real workloads.
-2. Stabilization of standard library and `x.*` module surfaces under real compatibility pressure.
-3. Explicit maintainer sign-off closing remaining parity or verification gaps.
+| You write | You get |
+| --- | --- |
+| `1_000`, `0xff`, `0b1010`, `0o17` | Integers |
+| `2.5`, `1.0e3` | Floating-point numbers |
+| `5u8`, `1.0f32` | A number with its type |
+| `250ms`, `5m`, `64KiB`, `1MB`, `$2.50` | A `Duration`, a `Bytes`, a `Money` |
+| `"text"` | A `str`, with `\n`, `\t`, `\"`, `\\` and `\x41` inside |
+| `b"text"` | The same as bytes, `[]u8` |
+| `""" ... """` | A text with several lines. The spaces before the closing quotes are removed from each line |
+| `"{name} {1 + 2} {n:04}"` | In `print`, `println`, `eprint`, `eprintln` and `format`, the values in the braces. A format such as `:04` can follow a value |
+
+A number without a type takes the type that its place needs. [Types and wire layout](/docs/types-and-wire) says how to choose one, and what happens when a result does not fit.
+
+## Operators
+
+The first row binds the tightest. Operators in one row group from left to right.
+
+| Operators | What they are |
+| --- | --- |
+| `f(x)`, `a[i]`, `a[i..j]`, `s.field`, `x?` | Calls, indexes, fields, passing an error on |
+| `-x`, `!x`, `~x`, `*p`, `&x`, `&mut x`, `<-c` | Operators with one operand |
+| `x as T` | A cast |
+| `*`, `/`, `%` | |
+| `+`, `-` | |
+| `<<`, `>>` | Shifts |
+| `<`, `<=`, `>`, `>=` | |
+| `==`, `!=` | |
+| `&` | Bits |
+| `^` | Bits |
+| `\|` | Bits |
+| `&&` | Logic |
+| `\|\|` | Logic |
+| `x ?? y` | A value for a missing one |
+
+`a & 3 == 2` therefore means `a & (3 == 2)`. The compiler refuses it and proposes `(a & 3) == 2`. And `find() ?? 1 + 2` means `find() ?? (1 + 2)`.
+
+Assignments are statements: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. There is no `++`.
+
+## Types
+
+| Type | What it is |
+| --- | --- |
+| `bool`, `i64`, `u8`, `f64`, ... | The built-in types: [Types and wire layout](/docs/types-and-wire) lists them with their sizes |
+| `[4]T` | An array. A copy is a copy of every element |
+| `[]T`, `[]mut T` | A slice, which borrows memory. With `mut` you can write to it |
+| `str` | Bytes in UTF-8, borrowed and fixed |
+| `&T`, `&mut T` | A reference to one value |
+| `?T` | A value or `none` |
+| `(A, B)` | A tuple: `let (a, b) = pair` takes it apart |
+| `func(T) -> R` | A [function](/docs/closures-and-iterators) as a value |
+| `T ! E` | A result or an error of the enum `E` |
+| `!T` | A result or an error number of the system |
+| `Vec<T, N>`, `Mask<N>` | [Vectors](/docs/simd-and-math) |
+| `chan<T>` | A [channel](/docs/concurrency) between tasks |
+| `Box<T>` | A type of your own [with a parameter](/docs/generics-and-traits) |
+| `*T` | A raw pointer, only with `uses /unsafe/raw` |
+
+`type Id = u64` gives a type a second name.
+
+## Statements
+
+| You write | What it does |
+| --- | --- |
+| `let x = 1` | Names a value that stays the same |
+| `var x: i64` | Makes a variable. Without a value it begins as zero, if its type has a zero |
+| `if c { } else if d { } else { }` | Chooses. It can also give a value: `let y = if c { 1 } else { 2 }` |
+| `guard c else { return }` | Leaves when `c` is false |
+| `match v { A => ..., n if n > 9 => ..., _ => ... }` | Chooses by value or variant, also with a condition, and must cover every case |
+| `while c { }` | Repeats while `c` is true |
+| `for i in 0..n { }`, `0..=n` | Counts, without or with the last number |
+| `for x in xs { }`, `for i, x in xs { }` | Goes through a slice or an array, also with the index |
+| `break`, `continue` | Ends the loop, or begins its next round |
+| `return x`, `fail E.Reason` | Ends the function with a result or an error |
+| `defer close()`, `errdefer undo()` | Runs at the end of the block, `errdefer` only after an error |
+| `arena space(64KiB) { }` | Memory that is free again at the end of the block |
+| `par { { } { } }` | Runs its blocks at the same time |
+
+A function with a result must end with `return` or `fail` on every path. The value of the last line alone is not enough.
+
+## Attributes
+
+An attribute stands before a declaration. The compiler checks these:
+
+| Attribute | What it is for |
+| --- | --- |
+| `@wire(size = N, align = A)`, `@repr(c)` | The layout of a struct: [Types and wire layout](/docs/types-and-wire) |
+| `@derive(Json)` | Functions that the compiler writes for a struct: [Generics and traits](/docs/generics-and-traits) |
+| `@json("name")` | The name of a field in JSON, before the field |
+| `@specialize` | Marks an `impl` for one type. Each type can have one (`KD2804`) |
+| `@unit(m)`, `@fsm`, `@transition`, `@typestate` | Units and state machines: [Verification](/docs/verification) |
+| `@requires`, `@ensures` | Conditions for the parameters and the result |
+| `@assert_fact(frame_bytes <= 256)` | Facts about the machine code |
+| `@realtime`, `@budget`, `@loop_bound(N)` | Limits for memory, stack and steps |
+| `@no_panic`, `@prove_elided`, `@prove_fused` | No stop, no range check, one loop |
+| `@constant_time` | The time does not depend on a secret |
+| `@deterministic`, `@fastmath` | How to compute with [floating-point numbers](/docs/simd-and-math) |
+| `@grad` | The function must be a plain computation with a floating-point result |
+| `@deprecated("use fresh")` | A warning for everybody who calls the function |
+
+:::warning
+The compiler ignores an attribute that it does not know. A spelling mistake in `@no_panic` gives no message, and nothing is checked.
+:::
+
+## Limits
+
+A program that goes past one of these gets a message, not a wrong result:
+
+| What | At most |
+| --- | --- |
+| Parameters of a function | 32 |
+| Fields of a struct | 256 |
+| Variants of an enum | 1,024 |
+| Local names in a function | 2,048 |
+| `if` blocks inside each other | 32 |

@@ -1,188 +1,243 @@
-# Closures, Iterators, and Loop Fusion
+# Closures and iterators
 
 [[toc]]
 
-Kuda v0.11.0 brings expressive functional pipelines (`|x| ...`, `map`, `filter`, `fold`, `reduce`, `zip`, `enumerate`) to zero-GC systems code. Non-escaping closures and iterator chains lower directly into single-traversal structured loops in Typed MIR before any backend sees them, producing zero heap allocations and zero intermediate buffers.
+This chapter is about walking over data: with loops, which build everywhere, and with chains such as `xs.iter().map(...).sum()`, which build in one form of the compiler only. It also shows how to pass a function to a function, and how to return two values.
 
-## Non-Escaping Closures
+## Loops
 
-Closure literals use `|params| body` syntax. Bodies can be a single expression or a `{ ... }` block:
-
-```kuda
-pkg closures_demo
-
-func ApplyTwice(xs: []i32, scale: i32) -> i32 {
-    return xs.iter().map(|x| x * scale).map(|x| x + 1i32).sum()
-}
-```
-
-Because closures are strictly non-escaping inside lowered iterator pipelines:
-
-- Captures stay in stack locals directly inside the enclosing function frame.
-- Zero closure environment objects are heap-allocated.
-- Zero indirect function pointers are emitted, preserving `@realtime` compatibility and enabling full backend optimization.
-
-### Capture Rules
-
-Closures capture enclosing bindings by value or borrow according to use. Capturing a mutable outer variable inside a single fused pipeline works deterministically in source order. Attempting to store or return an unboxed escaping closure is rejected during lowering.
-
-:::note
-Run `kuda explain --line <N> --json <file.kd>` on any fused iterator function to inspect the exact capture layout (`name`, `type`, `offset`, `size`) recorded by the compiler without executing user code.
-:::
-
-## Composable Iterator Combinators
-
-Start an iterator chain with `.iter()` on a slice or fixed array, compose any sequence of lazy adapters, and terminate with a sink.
-
-### Adapters and Sinks
-
-| Kind | Combinator | Behavior |
-| --- | --- | --- |
-| Source | `xs.iter()` | Streams elements from `[]T` or `[N]T` in index order |
-| Adapter | `.map(\|x\| ...)` | Transforms each element |
-| Adapter | `.filter(\|x\| ...)` | Keeps only elements where predicate is `true` |
-| Adapter | `.enumerate()` | Pairs each surviving element with its 0-based index `(idx, val)` |
-| Adapter | `.zip(other)` | Pairs elements from two inputs, stopping at the shorter length |
-| Sink | `.sum()` | Sums all surviving elements |
-| Sink | `.fold(init, \|acc, x\| ...)` | Reduces surviving elements starting from `init` |
-| Sink | `.reduce(\|a, b\| ...)` | Combines elements, returning `?T` (`none` when empty) |
-| Sink | `.any(\|x\| ...)` | Returns `true` if any element matches (short-circuits) |
-| Sink | `.all(\|x\| ...)` | Returns `true` if all elements match (short-circuits) |
-| Sink | `.find(\|x\| ...)` | Returns `?T` for the first matching element |
-
-### Complete Pipeline Examples
+A loop over a slice is the usual way. This one adds a bias to each number, keeps the results above 3 and adds them up:
 
 ```kuda
-pkg iter_examples
+pkg main
 
-@budget(stack = 32KiB, alloc = 0)
-func Total(xs: []i32, bias: i32) -> i32 {
-    return xs.iter().map(|x| x + bias).filter(|x| x > 3).sum()
-}
-
-@budget(stack = 32KiB, alloc = 0)
-func FoldWeighted(k: i64) -> i64 {
-    let arr: [4]i32 = [1i32, 2i32, 3i32, 4i32]
-    return arr.iter().map(|x| (x as i64) + k).fold(10i64, |acc, x| acc + x * 2i64)
-}
-
-@budget(stack = 32KiB, alloc = 0)
-func SafeReduce(xs: []i32) -> i32 {
-    return xs.iter().reduce(|a, b| a + b).unwrap_or(-1i32)
-}
-
-@budget(stack = 32KiB, alloc = 0)
-func CheckPredicates(xs: []i32, target: i32) -> i32 {
-    let has = xs.iter().any(|x| x == target)
-    let even = xs.iter().all(|x| (x % 2i32) == 0i32)
-    let found = xs.iter().find(|x| x > target).unwrap_or(-1i32)
-    if has && even {
-        return found + 100i32
+func total(xs: []i64, bias: i64) -> i64 {
+    var sum: i64 = 0
+    for x in xs {
+        let shifted = x + bias
+        if shifted > 3 {
+            sum += shifted
+        }
     }
-    return found
+    return sum
+}
+
+func main() uses /io/stdout:wo {
+    let xs: [4]i64 = [1, 2, 3, 4]
+    println("total {}", total(xs[..], 1))
 }
 ```
 
-### Ordering of `enumerate` and `zip`
+```text
+total 9
+```
 
-Adapters execute strictly in pipeline order. Calling `.filter(...).enumerate()` numbers only the elements that pass the filter:
+### Number the items, or walk over two slices
+
+`for i, x in xs` gives you the position too. For two slices, count up to the shorter length:
 
 ```kuda
-pkg iter_order
+pkg main
 
-func FilteredEnumerateSum() -> i64 {
-    let arr: [5]i32 = [1i32, 2i32, 3i32, 4i32, 5i32]
-    return arr.iter().filter(|x| (x % 2i32) == 0i32).enumerate().fold(0i64, |acc, p| {
-        let (idx, val) = p;
-        acc + (idx as i64) * 10i64 + (val as i64)
-    })
+func dot(a: []i64, b: []i64) -> i64 {
+    let n = if a.len < b.len { a.len } else { b.len }
+    var sum: i64 = 0
+    for i in 0..n {
+        sum += a[i] * b[i]
+    }
+    return sum
 }
 
-func ZipShortSum() -> i64 {
-    let a: [4]i32 = [1i32, 2i32, 3i32, 4i32]
-    let b: [2]i32 = [10i32, 20i32]
-    return a.iter().zip(b).fold(0i64, |acc, p| {
-        let (x, y) = p;
-        acc + (x as i64) * (y as i64)
-    })
+func main() uses /io/stdout:wo {
+    let names: [3]str = ["one", "two", "three"]
+    for i, name in names {
+        println("{i} {name}")
+    }
+    let a: [4]i64 = [1, 2, 3, 4]
+    let b: [2]i64 = [10, 20]
+    println("dot {}", dot(a[..], b[..]))
 }
 ```
 
-In `FilteredEnumerateSum`, the filtered elements `2` and `4` receive indices `0` and `1`, yielding `(0 * 10 + 2) + (1 * 10 + 4) = 16`. In `ZipShortSum`, iteration stops at `b.len == 2`, yielding `1 * 10 + 2 * 20 = 50`.
+```text
+0 one
+1 two
+2 three
+dot 50
+```
 
-## Tuple Destructuring
+### Stop early
 
-Destructure tuples directly in `let` bindings and inside iterator pipelines such as `.zip(...).fold(...)`:
+Return from the loop as soon as you know the answer:
 
 ```kuda
-pkg tuple_destructure
+pkg main
 
-func SplitAndSum(a: []i64, b: []i64) -> i64 {
-    return a.iter().zip(b).fold(0i64, |acc, p| {
-        let (x, y) = p;
-        acc + x + y
-    })
+func first_above(xs: []i32, limit: i32) -> ?i32 {
+    for x in xs {
+        if x > limit {
+            return some(x)
+        }
+    }
+    return none
+}
+
+func main() uses /io/stdout:wo {
+    let xs: [4]i32 = [2, 5, 8, 3]
+    println("{} {}", first_above(xs[..], 4) ?? -1, first_above(xs[..], 9) ?? -1)
 }
 ```
 
-Tuple types also work cleanly as function return values (`func Stats(xs: []i64) -> (i64, i64)`) and inside `match` arms.
+```text
+5 -1
+```
 
-## Guaranteed Fusion Proofs with `@prove_fused`
+## Iterator chains
 
-Performance regressions often happen silently when an innocent edit breaks loop fusion and introduces a second pass or heap buffer. Kuda v0.11.0 turns fusion into an independently verified compiler property.
+The same total as a chain. `|x| x + bias` is a closure: a small function that can use the names around it.
 
-Annotate a function with `@prove_fused` or `@assert_fact(fused = true)`:
-
-```kuda
-pkg fused_proof
+```kuda no_check
+// Builds with --target=native for a single file only. See below.
+pkg main
 
 @prove_fused
-@assert_fact(fused = true)
-@budget(stack = 32KiB, alloc = 0)
-func Total(xs: []i64, bias: i64) -> i64 {
-    return xs.iter().map(|x| x + bias).filter(|x| x > 3i64).sum()
+func total(xs: []i32, bias: i32) -> i32 {
+    return xs.iter().map(|x| x + bias).filter(|x| x > 3).sum()
 }
 ```
 
-Every fused pipeline emits a `FusionProof` bound to a stable loop ID (`pkg.Func#L0`), recording:
+The compiler turns a chain into one loop. It makes no list between the steps and allocates nothing. `@prove_fused` makes that a promise: if the function has no such loop, the build fails with `KD3401`.
 
-- `source`, `stages`, and `sink`
-- `captures` byte layout (`name`, `type`, `offset`, `size`)
-- `before_digest` (pre-fusion pipeline specification SHA-256)
-- `after_digest` (post-fusion MIR loop body SHA-256)
-- `checks`: `single_traversal`, `ordered`, `no_escape`, `no_intermediate`, `effects_preserved`, `bounds_preserved`
+:::note
+Chains build with the single-file form of the compiler only:
 
-### Independent Fusion Verifier (`verify/fusion.go`)
+`kuda build --target=native --platform=linux/amd64 total.kd total`
 
-`verify.VerifyFusion` inspects the lowered loop CFG and storage operations directly instead of trusting the lowering pass. After `ir.OptimizeModule`, `verify.VerifyFusionPostOpt` re-verifies all structural invariants and rebinds `after_digest` to the final emitted loop.
-
-| Code | Trigger | Remediation |
-| --- | --- | --- |
-| `KD3401` | `@prove_fused` or `@assert_fact(fused = true)` function produced no verified fused loop | Rewrite as a fused `iter().map(...).filter(...).sum()` pipeline or remove `@prove_fused` |
-| `KD3402` | Invalid `--instrument` mode or profiling counter injected inside `@realtime` | Use `--instrument=counts` only on non-`@realtime` functions |
-| `KD8101` | Loop MIR digest mismatch, nested loop, or intermediate allocation inside a fused loop | Restore single-traversal structure without intermediate slices or nested loops |
-| `KD8102` | Receipt target or Merkle digest does not match the compiled artifact | Rebuild receipt and artifact together from the same source and target |
-
-## Inspecting Fusion Proofs and Profiling Counters
-
-Inspect the exact fusion proof without running user code:
-
-```sh
-kuda explain --line 5 --json app.kd
-kuda verify --fusion app.kd
-```
-
-Emit deterministic v2 build receipts alongside optional saturating `u64` execution counters:
-
-```sh
-kuda build --target=bin --explain --instrument=counts --receipt app.kdreceipt.json -o app app.kd
-kuda run --profile-out run.json app.kd
-```
-
-:::tip
-`CounterAdd` nodes are excluded from `HashLoopBody`, so enabling `--instrument=counts` never invalidates a fusion proof. When instrumentation is disabled, all five backends (`bin`, `wasm32`, `gopkg`, `portable`, `js`) emit zero counter declarations and zero extra instructions.
+All other builds, and `kuda run` and `kuda check`, refuse `iter()` with `KD2415`. Use a loop there.
 :::
 
-## Cross-Backend Parity
+### The steps of a chain
 
-Every fused pipeline obeys identical evaluation order, short-circuiting, overflow, and capture semantics across `miri`, `bin`, `wasm32`, `gopkg`, `portable`, and `js`. For example, a `1,003`-element workload executed under `--instrument=counts` matches the scalar MIRI interpreter exactly (`loop_entry == 1`, `source_elem == 1003`) with zero counter overflow.
+A chain starts with `xs.iter()` on an array or a slice.
+
+| Step | What it does |
+| --- | --- |
+| `.map(\|x\| ...)` | Changes each item |
+| `.filter(\|x\| ...)` | Keeps the items for which the closure is true |
+| `.enumerate()` | Pairs each item with its number, from 0 |
+| `.zip(other)` | Pairs the items of two lists, up to the shorter one |
+
+It ends with one of these:
+
+| End | Result |
+| --- | --- |
+| `.sum()` | The sum |
+| `.fold(start, \|acc, x\| ...)` | One value, built up from `start` |
+| `.reduce(\|a, b\| ...)` | One value, or nothing for an empty list |
+| `.any(\|x\| ...)`, `.all(\|x\| ...)` | A `bool`. They stop as soon as they know |
+| `.find(\|x\| ...)` | The first item that fits, or nothing |
+
+`reduce` and `find` may have no result, so add `.unwrap_or(-1)` or `??`.
+
+The steps run in the order that you write them. After a `filter`, `enumerate` numbers only the items that are left:
+
+```kuda no_check
+// Builds with --target=native for a single file only. The result is 16.
+pkg main
+
+func numbered() -> i64 {
+    let xs: [5]i32 = [1, 2, 3, 4, 5]
+    return xs.iter().filter(|x| (x % 2i32) == 0i32).enumerate().fold(0i64, |acc, p| {
+        let (i, value) = p;
+        acc + (i as i64) * 10i64 + (value as i64)
+    })
+}
+```
+
+The items 2 and 4 get the numbers 0 and 1, so the result is `(0 * 10 + 2) + (1 * 10 + 4)`.
+
+## Tuples
+
+A tuple returns two values without a struct:
+
+```kuda
+pkg main
+
+func split(a: i64, b: i64) -> (i64, i64) {
+    return (a / b, a % b)
+}
+
+func main() uses /io/stdout:wo {
+    let (quotient, rest) = split(17, 5)
+    println("{quotient} rest {rest}")
+}
+```
+
+```text
+3 rest 2
+```
+
+`let (quotient, rest) = ...` is the way to read the parts in every native build. When a reader must know what each value means, return a small struct with named fields.
+
+## Closures as arguments
+
+A parameter of the type `&func(i64) -> bool` takes a function, or a closure that uses the names around it. Write the type of each parameter of the closure:
+
+```kuda
+pkg main
+
+import std.sort
+
+func count(xs: []i64, keep: &func(i64) -> bool) -> usize {
+    var n: usize = 0
+    for x in xs {
+        if keep(x) {
+            n += 1
+        }
+    }
+    return n
+}
+
+func main() uses /io/stdout:wo {
+    let limit = 10
+    var xs: [4]i64 = [3, 12, 40, 7]
+    println("{} above {limit}", count(xs[..], |x: i64| x > limit))
+    sort.SortWith(xs[..], |a: &i64, b: &i64| *a < *b)
+    for x in xs {
+        println("{x}")
+    }
+}
+```
+
+```text
+2 above 10
+3
+7
+12
+40
+```
+
+A function that you store in a struct or return has the type `func(i64) -> bool`, without `&`. A closure of that type cannot use local names (`KD3302`, `KD2015`). [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#function-values-and-closures) has all rules.
+
+## Closures as event handlers
+
+The target `browser` takes closures too. There they become JavaScript functions, and you assign them to an event of the page. [Web servers and pages](/docs/web-and-kdm) has an example.
+
+## Count what a loop does
+
+Build with `--instrument=counts`, and the program prints at its end how often each loop and call ran:
+
+```sh
+kuda build --instrument=counts -o counted total.kd
+./counted
+```
+
+```text
+total 9
+kuda-count main.main:call#0 line=14 count=1
+kuda-count main.total:call#0 line=3 count=1
+kuda-count main.total:loop_entry#0 line=5 count=1
+kuda-count main.total:source_elem#0 line=5 count=4
+```
+
+`source_elem` counts the items: the loop saw each of the four once. A function marked `@realtime` cannot be counted (`KD3402`).

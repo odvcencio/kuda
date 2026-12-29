@@ -1,123 +1,139 @@
-# Extended Application Modules (`x.*`)
+# Extended modules
 
 [[toc]]
 
-Alongside `std.*`, Kuda embeds 7 application and incubator modules under `x/*.kd` covering web protocols, 3D WebGPU framing, media codecs, deterministic netplay, text layout, slides, and TurboQuant quantization.
-
-| Module | Import | Source lines | Exported symbols | Purpose |
-| --- | --- | --- | --- | --- |
-| `x/media.kd` | `import x.media` | 198 | 14 | Bit reader, Golomb-Rice decoding, IMA-ADPCM audio codec, 4x4 SAD, YUV-to-RGB conversion, and audio ring indices. |
-| `x/netplay.kd` | `import x.netplay` | 69 | 15 | Deterministic rollback netcode frames, StepRng, FNV-64a hashing, and world-step checksums. |
-| `x/scene3d.kd` | `import x.scene3d` | 995 | 60 | Freestanding 3D scene state, `@wire` `SceneSyncHeader` and mesh sync packets, `KGPU v2` WebGPU frame encoding, and shader digests. |
-| `x/slides.kd` | `import x.slides` | 276 | 22 | Presentation timeline, cue calculation, and transition timing helpers. |
-| `x/textlayout.kd` | `import x.textlayout` | 3319 | 103 | Typography metrics, line breaking, glyph shaping, and paragraph layout structures. |
-| `x/turboquant.kd` | `import x.turboquant` | 186 | 10 | FWHT transforms, 2/3/4-bit quantization packing/unpacking, QJL sign dot products, and ADC LUT scoring. |
-| `x/web.kd` | `import x.web` | 1011 | 71 | Zero-alloc HTTP/1.1 parser/builder, WebSocket framing, SSE encoding, HMAC sessions/CSRF/flash, weak ETag, scoped CSS, and 24-byte GSXM shared `$`-signals. |
-
-:::note
-Every exported symbol begins with an uppercase letter (pure Go capitalization visibility). All embedded modules ship offline inside the `kuda` compiler binary with zero external dependencies.
-:::
-
-## Quick Example
+The `x` modules are for larger jobs: web servers, 3D scenes, fonts, sound and games. Like the [standard library](/docs/stdlib), they are inside the compiler, and you import one by its name:
 
 ```kuda
-pkg web_demo
+pkg main
 
-import x.web
+import (
+    std.text
+    x.web
+)
 
-func BuildOk(mut out: []mut u8) -> usize {
-    return web.Response(out, 200, web.Mime(b"index.html"), b"<h1>Hello from Kuda</h1>")
+func main() uses /io/stdout:wo {
+    var space: [128]u8
+    let n = web.SseEncode(space, b"7", b"price", -1, b"42")
+    guard n != text.Bad() else {
+        return
+    }
+    print("{}", space[0..n].as_str())
 }
-
-func SafeLink(href: []u8) -> bool {
-    return web.SafeHref(href)
-}
 ```
 
-## `x.media` (`x/media.kd`)
-
-Bit reader, Golomb-Rice decoding, IMA-ADPCM audio codec, 4x4 SAD, YUV-to-RGB conversion, and audio ring indices.
-
-### `x.media` types and constants
-
-```kuda no_check
-struct BitReaderState
-struct ImaAdpcmState
-struct AudioRingIdx
+```text
+id: 7
+event: price
+data: 42
 ```
 
-### `x.media` functions (11)
+The same rules hold as for the standard library: you give each function its memory, and only what you call ends up in your program.
 
-```kuda no_check
-func BitReaderNew(byte_len: usize) -> BitReaderState
-func ReadBit(data: []u8, mut st: BitReaderState) -> i32
-func ReadBits(data: []u8, start_bit: usize, n: usize) -> u32
-func ReadUe(data: []u8, start_bit: usize) -> u32
-func ReadRice(data: []u8, start_bit: usize, k: usize) -> u32
-func AdpcmEncodeSample(sample: i32, st: ImaAdpcmState) -> u8
-func AdpcmDecodeSample(nib: u8, st: ImaAdpcmState) -> i32
-func Sad4x4(a: []u8, stride_a: usize, b: []u8, stride_b: usize) -> u32
-func YuvToRgbPixel(y: u8, u: u8, v: u8) -> u32
-func AudioRingAvail(r: AudioRingIdx) -> u64
-func AudioRingNextSlot(pos: u64, mask: u64) -> usize
+## The modules
+
+| Module | What it is for |
+| --- | --- |
+| `x.web` | HTTP messages, WebSocket, server-sent events, signed sessions |
+| `x.scene3d` | 3D scenes as bytes, and commands for WebGPU |
+| `x.textlayout` | Read fonts, place letters, break lines, draw glyphs |
+| `x.font` | Make, check and change font files |
+| `x.slides` | Times and movements for presentations |
+| `x.media` | Pieces of audio and video decoders |
+| `x.netplay` | Games that play the same on each machine |
+| `x.turboquant` | Pack vectors into a few bits per number |
+| `x.browser` | The page and its elements, only with `--target=browser` |
+
+## x.web
+
+Building blocks for web servers and clients: HTTP messages, WebSocket frames, server-sent events, signed sessions and cache headers. The program at the top of this page writes one server-sent event.
+
+The functions that write take your buffer and give back the position after the last byte, or `text.Bad()` when the buffer is too short. Do not use the output then.
+
+[Web servers and pages](/docs/web-and-kdm) has a complete server and a signed session. The functions with `Gsxm` in the name read and write small updates for a page: the server sends which text or attribute changes, and the page changes only that.
+
+- Types: `Message`, `Field`, `WsFrame`, `SseCursor`, `PatchCursor`, `Signal`, `SharedSignal`.
+- Values of `HttpMethod`: `Get`, `Post`, `Put`, `Delete`, `Head`.
+- Values of `PatchKind`: `SetText`, `SetAttr`, `RemoveAttr`, `CreateElement`, `CreateText`, `RemoveElement`, `ReplaceElement`, `Reorder`, `SetValue`, `SetHtml`, `SetDispatch`, `RemoveDispatch`.
+- Constants: `GSXM_MAGIC` = 1297634119, `GSXM_VERSION_HEADER` = 196609.
+
+```text
+func PatchMutatesTopology(kind: PatchKind) -> bool
+func HttpStatusOk(code: i32) -> bool
+func HttpMethodIsSafe(m: HttpMethod) -> bool
+func Ends(a: []u8, suffix: []u8) -> bool
+func Find(a: []u8, pos: usize, b: u8) -> usize
+func Digit(b: u8) -> usize
+func Number(src: []u8, base: usize) -> usize
+func Format(mut dst: []mut u8, pos: usize, v: usize, base: usize) -> usize
+func Method(v: []u8) -> usize
+func SafeValue(v: []u8) -> bool
+func Next(src: []u8, at: usize) -> Field
+func Header(src: []u8, at: usize, key: []u8) -> []u8
+func Has(v: []u8, item: []u8) -> bool
+func Unchunk(src: []u8, mut out: []mut u8) -> usize
+func Chunk(mut out: []mut u8, pos: usize, data: []u8) -> usize
+func ParseEOF(src: []u8, headResponse: bool) -> Message
+func Parse(src: []u8, headResponse: bool) -> Message
+func ReadFixedHead(fd: i32, mut dst: []mut u8, timeoutMs: i32) -> Message uses /net/tcp:ro
+func ReadFixedBody(fd: i32, mut dst: []mut u8, head: Message, timeoutMs: i32) -> Message uses /net/tcp:ro
+func Query(target: []u8, name: []u8, mut out: []mut u8) -> usize
+func Mime(path: []u8) -> []u8
+func Request(mut out: []mut u8, verb: []u8, path: []u8, host: []u8, body: []u8) -> usize
+func Status(mut out: []mut u8, code: usize) -> usize
+func Security(mut out: []mut u8, at: usize) -> usize
+func SecurityWithBlobMedia(mut out: []mut u8, at: usize) -> usize
+func Cookie(mut out: []mut u8, at: usize, value: []u8) -> usize
+func Cache(mut out: []mut u8, at: usize, tag: []u8, policy: []u8) -> usize
+func Body(mut out: []mut u8, at: usize, mime: []u8, length: usize, chunked: bool, keep: bool) -> usize
+func Response(mut out: []mut u8, code: usize, mime: []u8, data: []u8) -> usize
+func WsAcceptKey(key: []u8, mut out: []mut u8) -> usize
+func WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize
+func WsDecode(src: []u8, masked: bool, mut out: []mut u8) -> WsFrame
+func SignSession(key: []u8, id: []u8, expires: i64, mut out: []mut u8) -> usize
+func OpenSession(key: []u8, signed: []u8, now: i64, mut id: []mut u8) -> bool
+func SignCsrf(key: []u8, id: []u8, expires: i64, mut out: []mut u8) -> usize
+func VerifyCsrf(key: []u8, id: []u8, signed: []u8, now: i64) -> bool
+func SseEncode(mut out: []mut u8, id: []u8, event: []u8, retry: i32, data: []u8) -> usize
+func LastEventID(req: []u8, headers: usize) -> []u8
+func SseNext(s: &mut SseCursor, src: []u8, mut out: []mut u8) -> i32
+func GsxmBegin(mut dst: []mut u8, island: []u8, request: u32) -> usize
+func GsxmAppend(mut dst: []mut u8, at: usize, kind: u8, path: []u8, tag: []u8, value: []u8, attr: []u8, children: []u32) -> usize
+func GsxmText(mut dst: []mut u8, island: []u8, request: u32, path: []u8, value: []u8) -> usize
+func GsxmOpen(src: []u8, c: &mut PatchCursor) -> bool
+func GsxmField(src: []u8, p: usize) -> []u8
+func GsxmNext(src: []u8, c: &mut PatchCursor) -> i32
+func GsxmChild(src: []u8, c: &PatchCursor, i: usize) -> u32
+func SetSignal(s: &mut Signal, value: i32) -> bool
+func Derived(s: &Signal, scale: i32, offset: i32) -> i32
+func FormField(body: []u8, name: []u8, mut out: []mut u8) -> usize
+func ReturnTarget(path: []u8) -> []u8
+func WantsJSON(req: []u8, headers: usize) -> bool
+func WeakETag(body: []u8, mut out: []mut u8) -> usize
+func IfNoneMatch(value: []u8, tag: []u8) -> bool
+func CacheControl(personal: bool, immutable: bool) -> []u8
+func NavHeaders(mut out: []mut u8, at: usize, partial: bool, target: []u8) -> usize
+func SignFlash(key: []u8, msg: []u8, expires: i64, mut out: []mut u8) -> usize
+func OpenFlash(key: []u8, signed: []u8, now: i64, mut out: []mut u8) -> usize
+func CssValue(value: []u8) -> bool
+func CssRule(mut out: []mut u8, at: usize, scope: []u8, class: []u8, property: []u8, value: []u8) -> usize
+func CssToken(mut out: []mut u8, at: usize, scope: []u8, name: []u8, value: []u8) -> usize
+func Publish(s: &mut SharedSignal, value: i32) -> u32
+func SharedBegin(mut out: []mut u8, id: []u8, s: &SharedSignal) -> usize
+func SharedText(mut out: []mut u8, at: usize, s: &mut SharedSignal, bit: u32, path: []u8, value: []u8) -> usize
+func Escaped(mut out: []mut u8, at: usize, value: []u8) -> usize
+func SafeHref(value: []u8) -> bool
 ```
 
-## `x.netplay` (`x/netplay.kd`)
+## x.scene3d
 
-Deterministic rollback netcode frames, StepRng, FNV-64a hashing, and world-step checksums.
+[3D scenes](/docs/scene3d) explains the two kinds of bytes, with samples: `Scene...` functions describe the scene, and `Gpu...` functions write commands for the graphics card.
 
-### `x.netplay` types and constants
+- Types: `DrawCmdHeader`, `Aabb`, `SceneSyncHeader`, `CameraSync`, `TransformSync`, `MaterialSync`, `InstanceDelta`, `MeshSurface`, `MeshSync`.
+- Values of `RenderPass`: `Opaque`, `AlphaMask`, `Transparent`, `Shadow`, `PostFX`.
+- Constants: `MeshOpaque` = 0, `MeshAlpha` = 1, `MeshIndexUint16` = 0, `MeshIndexUint32` = 1, `SceneMaxPacketBytes` = 1048576.
 
-```kuda no_check
-const NETPLAY_MAGIC: u16 = 0x4b44
-const NETPLAY_VERSION: u8 = 1
-const PKT_INPUT_FRAME: u8 = 1
-const PKT_INPUT_ACK: u8 = 2
-const PKT_CHECKSUM_SYNC: u8 = 3
-const PKT_ROLLBACK_REQ: u8 = 4
-const FNV64_OFFSET: u64 = 14695981039346656037
-const FNV64_PRIME: u64 = 1099511628211
-struct InputFrame
-struct StepRng
-struct RollbackSlot
-```
-
-### `x.netplay` functions (4)
-
-```kuda no_check
-func StepRngNext(state: u64) -> u64
-func Fnv64aStep(hash: u64, b: u8) -> u64
-func InputFrameValid(f: InputFrame) -> bool
-func RollbackStepWorld(state_hash: u64, frame: u32, ax: i16, ay: i16, buttons: u16) -> u64
-```
-
-## `x.scene3d` (`x/scene3d.kd`)
-
-Freestanding 3D scene state, `@wire` `SceneSyncHeader` and mesh sync packets, `KGPU v2` WebGPU frame encoding, and shader digests.
-
-### `x.scene3d` types and constants
-
-```kuda no_check
-enum RenderPass : u8
-struct DrawCmdHeader
-struct Aabb
-struct SceneSyncHeader
-struct CameraSync
-struct TransformSync
-struct MaterialSync
-struct InstanceDelta
-const SceneMaxPacketBytes: usize = 1048576
-const MeshOpaque: u32 = 0
-const MeshAlpha: u32 = 1
-const MeshIndexUint16: u32 = 0
-const MeshIndexUint32: u32 = 1
-struct MeshSurface
-struct MeshSync
-```
-
-### `x.scene3d` functions (45)
-
-```kuda no_check
+```text
 func RenderPassWritesDepth(pass: RenderPass) -> bool
 func TransformPoint(m: mat4f, p: vec4f) -> vec4f
 func AabbOverlaps(a: Aabb, b: Aabb) -> bool
@@ -161,120 +177,34 @@ func ScenePutMeshSurface(mut b: []mut u8, p: usize, width: u32, height: u32, w: 
 func ScenePutMeshSurfaceAsset(mut b: []mut u8, p: usize, width: u32, height: u32, w: u32, h: u32, id: u32) -> usize
 func ScenePutMesh(mut b: []mut u8, p: usize, obj: u32, vertices: []u8, format: u32, indices: []u8) -> usize
 func SceneMeshShader() -> []u8
+func SceneMeshLitShader() -> []u8
 func SceneMeshDigest() -> []u8
 func SceneEncodeMeshFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32
+func SceneEncodeMeshFrameWithShaderV2(mut state: []mut u8, packet: []u8, mut b: []mut u8, shader: []u8) -> u32
 ```
 
-## `x.slides` (`x/slides.kd`)
+## x.textlayout
 
-Presentation timeline, cue calculation, and transition timing helpers.
+It reads TrueType fonts, places the letters with their kerning, breaks lines, and draws letters into a bitmap or an atlas for the graphics card. The sample under `x.font` measures a word with it.
 
-### `x.slides` functions (22)
+Results with an `err` field use the numbers of the `TL_ERR_...` constants. 0 means that all went well.
 
-```kuda no_check
-func Clamp01(x: f64) -> f64
-func FrameToMs(frame: i64, fps: i64) -> i64
-func MsToFrame(ms: i64, fps: i64) -> i64
-func BeatToMs(beat: f64, bpm: f64) -> i64
-func MsToBeat(ms: i64, bpm: f64) -> f64
-func CueProgress(elapsed_ms: i64, delay_ms: i64, duration_ms: i64) -> f64
-func EaseLinear(t: f64) -> f64
-func EaseInCubic(t: f64) -> f64
-func EaseOutCubic(t: f64) -> f64
-func EaseInOutCubic(t: f64) -> f64
-func EaseCubicBezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
-func EaseSteps(t: f64, steps: i64) -> f64
-func SpringDamped(t: f64, stiffness: f64, damping: f64) -> f64
-func BeatPulse(beat_phase: f64) -> f64
-func TransitionWeight(kind: i64, progress: f64) -> f64
-func KineticOpacity(preset: i64, p: f64) -> f64
-func KineticOffsetY(preset: i64, p: f64) -> f64
-func KineticScale(preset: i64, p: f64) -> f64
-func KineticBlur(preset: i64, p: f64) -> f64
-func MixPcm16Clamped(a: i32, b: i32) -> i32
-func SynthAudioCueSample(cue_kind: i64, sample_idx: i64, sample_rate: i64) -> i32
-func FillAudioCueBuf(cue_kind: i64, sample_rate: i64, mut out: []mut i16)
-```
+- Types: `Utf8Rune`, `TableSpan`, `FontFace`, `FontParseResult`, `GlyphMetrics`, `OutlinePoint`, `OutlineContour`, `OutlineExtractResult`, `LigatureMatch`, `VarAxisInfo`, `OutlineCursor`, `CompFrame`, `ClusterOffset`, `ShapedGlyph`, `ShapeResult`, `LayoutToken`, `PrepareOptions`, `LayoutOptions`, `LineRange`, `LayoutMetrics`, `PrepareResult`, `LayoutResult`, `TokenCursor`.
+- More types: `GlyphKey`, `AtlasRect`, `AtlasEntry`, `AtlasPackResult`, `AtlasLookupResult`, `GlyphAtlas`, `ShelfCursor`, `GlyphBitmapInfo`.
+- Constants: `TL_OK` = 0, `TL_ERR_TRUNCATED` = 1, `TL_ERR_TTC` = 2, `TL_ERR_TABLE_DIR` = 3, `TL_ERR_TABLE_OOB` = 4, `TL_ERR_MISSING_TABLE` = 5, `TL_ERR_INVALID_METRICS` = 6, `TL_ERR_NO_CMAP` = 7, `TL_ERR_INVALID_UTF8` = 8, `TL_ERR_INVALID_GLYPH` = 9, `TL_ERR_BUFFER_FULL` = 10, `TL_ERR_INVALID_ARG` = 11, `TL_ERR_ATLAS_FULL` = 12, `TL_ERR_INVALID_OUTLINE` = 13.
+- More constants: `TL_ERR_INVALID_RANGE` = 14, `WS_NORMAL` = 0, `WS_NOWRAP` = 1, `WS_PRE` = 2, `WS_PRE_WRAP` = 3, `WS_PRE_LINE` = 4, `OVERFLOW_CLIP` = 0, `OVERFLOW_ELLIPSIS` = 1, `DIR_LTR` = 0, `DIR_RTL` = 1, `DIR_TTB` = 2, `TOK_WORD` = 0, `TOK_SPACE` = 1, `TOK_TAB` = 2, `TOK_NEWLINE` = 3, `TOK_SOFT_HYPHEN` = 4, `TOK_BREAK` = 5, `MAX_COMPOSITE_DEPTH` = 4.
+- More constants: `MAX_COMPOSITE_COMPONENTS` = 64.
 
-## `x.textlayout` (`x/textlayout.kd`)
-
-Typography metrics, line breaking, glyph shaping, and paragraph layout structures.
-
-### `x.textlayout` types and constants
-
-```kuda no_check
-const TL_OK: i32 = 0
-const TL_ERR_TRUNCATED: i32 = 1
-const TL_ERR_TTC: i32 = 2
-const TL_ERR_TABLE_DIR: i32 = 3
-const TL_ERR_TABLE_OOB: i32 = 4
-const TL_ERR_MISSING_TABLE: i32 = 5
-const TL_ERR_INVALID_METRICS: i32 = 6
-const TL_ERR_NO_CMAP: i32 = 7
-const TL_ERR_INVALID_UTF8: i32 = 8
-const TL_ERR_INVALID_GLYPH: i32 = 9
-const TL_ERR_BUFFER_FULL: i32 = 10
-const TL_ERR_INVALID_ARG: i32 = 11
-const TL_ERR_ATLAS_FULL: i32 = 12
-const TL_ERR_INVALID_OUTLINE: i32 = 13
-const TL_ERR_INVALID_RANGE: i32 = 14
-const WS_NORMAL: i32 = 0
-const WS_NOWRAP: i32 = 1
-const WS_PRE: i32 = 2
-const WS_PRE_WRAP: i32 = 3
-const WS_PRE_LINE: i32 = 4
-const OVERFLOW_CLIP: i32 = 0
-const OVERFLOW_ELLIPSIS: i32 = 1
-const DIR_LTR: i32 = 0
-const DIR_RTL: i32 = 1
-const DIR_TTB: i32 = 2
-const TOK_WORD: i32 = 0
-const TOK_SPACE: i32 = 1
-const TOK_TAB: i32 = 2
-const TOK_NEWLINE: i32 = 3
-const TOK_SOFT_HYPHEN: i32 = 4
-const TOK_BREAK: i32 = 5
-const MAX_COMPOSITE_DEPTH: usize = 4
-const MAX_COMPOSITE_COMPONENTS: i32 = 64
-struct Utf8Rune
-struct TableSpan
-struct FontFace
-struct FontParseResult
-struct GlyphMetrics
-struct OutlinePoint
-struct OutlineContour
-struct OutlineExtractResult
-struct LigatureMatch
-struct OutlineCursor
-struct CompFrame
-struct ClusterOffset
-struct ShapedGlyph
-struct ShapeResult
-struct LayoutToken
-struct PrepareOptions
-struct LayoutOptions
-struct LineRange
-struct LayoutMetrics
-struct PrepareResult
-struct LayoutResult
-struct TokenCursor
-struct GlyphKey
-struct AtlasRect
-struct AtlasEntry
-struct AtlasPackResult
-struct AtlasLookupResult
-struct GlyphAtlas
-struct ShelfCursor
-struct GlyphBitmapInfo
-```
-
-### `x.textlayout` functions (40)
-
-```kuda no_check
+```text
 func DecodeUtf8(text: []u8, pos: usize) -> Utf8Rune
 func IsValidUtf8(text: []u8) -> bool
 func CountUtf8Runes(text: []u8) -> usize
 func ParseFont(data: []u8) -> FontParseResult
+func HasVariableTables(face: &FontFace) -> bool
+func GetVarAxisCount(face: &FontFace) -> u16
+func GetVarAxis(face: &FontFace, data: []u8, idx: u16) -> VarAxisInfo
+func NormalizeVarCoord(face: &FontFace, data: []u8, axis_idx: u16, user_val: f64) -> f64
+func GetVarAdvanceDelta(face: &FontFace, data: []u8, gid: u16, norm_coords: []f64) -> i16
 func LookupGlyph(face: &FontFace, data: []u8, cp: u32) -> u16
 func GetGlyphMetrics(face: &FontFace, data: []u8, gid: u16) -> GlyphMetrics
 func GlyphAdvanceEm(face: &FontFace, data: []u8, gid: u16) -> f64
@@ -313,13 +243,237 @@ func RasterizeSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, h
 func RasterizeMSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, height: i32, pixel_range: f64, mut pixels_out: []mut u8) -> GlyphBitmapInfo
 ```
 
-## `x.turboquant` (`x/turboquant.kd`)
+## x.font
 
-FWHT transforms, 2/3/4-bit quantization packing/unpacking, QJL sign dot products, and ADC LUT scoring.
+This program draws a simple sans-serif font, writes it as a TrueType file in memory and measures a word with it:
 
-### `x.turboquant` functions (10)
+```kuda
+pkg main
 
-```kuda no_check
+import (
+    x.font
+    x.textlayout
+)
+
+var doc: font.FontDoc
+var file: [200000]u8
+
+func main() uses /io/stdout:wo {
+    let dna = font.DefaultSansDNA()
+    font.DocInit(&mut doc, "Demo", "Regular", dna)
+    font.GenerateParametricASCII(&mut doc, dna)
+    let made = font.EncodeTTF(&doc, file)
+    println("{} bytes, error {}", made.len, made.err)
+
+    let data = file[0..made.len]
+    let parsed = textlayout.ParseFont(data)
+    println("{} pixels wide", textlayout.MeasureTextWidth(&parsed.face, data, b"hello", 16.0, true))
+}
+```
+
+```text
+17156 bytes, error 0
+38.080000 pixels wide
+```
+
+The module also reads fonts, checks them, and keeps only the letters that you need. The command `kuda font` does the same with files:
+
+```sh
+kuda font inspect demo.ttf
+kuda font subset demo.ttf small.ttf hello
+kuda font inspect small.ttf
+```
+
+```text
+format=ttf upm=1000 glyphs=96 ascender=800 descender=-200 cmap_format=12 axes=1
+format=ttf upm=1000 glyphs=5 ascender=800 descender=-200 cmap_format=12 axes=0
+```
+
+| Command | What it does |
+| --- | --- |
+| `kuda font inspect` | Shows the format, the number of glyphs, the heights and the number of variable axes |
+| `kuda font lint` | Looks for nine kinds of mistakes, `KF001` to `KF009` |
+| `kuda font decompile` | Turns a TrueType, WOFF or WOFF 2.0 font into a text file, `.kdfont`, that you can edit |
+| `kuda font build` | Turns a `.kdfont` file into TrueType, WOFF or WOFF 2.0. `--instance wght=700` fixes the axes of a variable font. |
+| `kuda font subset` | Keeps only the letters of a text |
+| `kuda font specimen` | Draws a sheet with the letters as SVG |
+
+- Types: `VarAxis`, `VarAxisMap`, `VarPointDelta`, `VarGlyphDelta`, `ParametricDNA`, `FontPoint`, `FontContour`, `GlyphEntry`, `KernPair`, `LigatureRule`, `FontDoc`, `EncodeResult`, `LintDiag`, `LintResult`, `TableRec`, `GlyphBuilder`, `KfBrWriter`, `KfBrReader`, `KfHuffDec`.
+- Constants: `KF_OK` = 0, `KF_ERR_INVALID_ARG` = 1, `KF_ERR_BUFFER_FULL` = 2, `KF_ERR_PARSE` = 3, `KF_ERR_NOT_FOUND` = 4, `KF_ERR_BAD_WOFF` = 5, `KF_ERR_BAD_METRICS` = 6, `KF_ERR_BAD_KDFONT` = 7, `SERIF_NONE` = 0, `SERIF_SLAB` = 1, `SERIF_BRACKETED` = 2, `SERIF_WEDGE` = 3, `KF_LINT_MISSING_NOTDEF` = 1, `KF_LINT_WINDING` = 2, `KF_LINT_SELF_INTERSECT` = 3, `KF_LINT_EXTREMA` = 4.
+- More constants: `KF_LINT_BASELINE` = 5, `KF_LINT_ADVANCE` = 6, `KF_LINT_BBOX` = 7, `KF_LINT_COLLISION` = 8, `KF_LINT_METRIC` = 9, `KF_MAX_GLYPHS` = 128, `KF_MAX_CONTOURS` = 1024, `KF_MAX_POINTS` = 4096, `KF_MAX_KERNS` = 64, `KF_MAX_LIGATURES` = 32, `KF_MAX_AXES` = 8, `KF_MAX_LINT` = 64.
+- Constants for variable fonts: `KF_MAX_AVAR_STOPS` = 8, `KF_MAX_VAR_REGIONS` = 16, `KF_MAX_MASTERS` = 8, `KF_MAX_MASTER_DELTAS` = 256, `KF_MAX_MASTER_DPTS` = 2048.
+
+```text
+func DefaultSansDNA() -> ParametricDNA
+func DefaultMonoDNA() -> ParametricDNA
+func DefaultSerifDNA() -> ParametricDNA
+func DocInit(doc: &mut FontDoc, family: str, style: str, dna: ParametricDNA)
+func FamilyName(doc: &FontDoc) -> str
+func StyleName(doc: &FontDoc) -> str
+func ValidateDNA(dna: &ParametricDNA) -> bool
+func FindGlyph(doc: &FontDoc, cp: u32) -> i32
+func GenerateParametricASCII(doc: &mut FontDoc, dna: ParametricDNA) -> i32
+func SetGlyphOutline(doc: &mut FontDoc, cp: u32, advance: u16, pts: []FontPoint, contours: []FontContour) -> i32
+func SetKernPair(doc: &mut FontDoc, left_cp: u32, right_cp: u32, value: i16) -> i32
+func AddLigature(doc: &mut FontDoc, first_cp: u32, second_cp: u32, glyph_cp: u32) -> i32
+func SetAxisAvar(doc: &mut FontDoc, tag: u32, from_vals: []f64, to_vals: []f64) -> i32
+func SetMasterDelta(doc: &mut FontDoc, tag: u32, peak_user_val: f64, cp: u32, d_adv: i16, dpts: []VarPointDelta) -> i32
+func InstanceVariableFace(doc: &FontDoc, tags: []u32, vals: []f64, out_doc: &mut FontDoc) -> i32
+func TransformFace(doc: &mut FontDoc, weight_delta: i16, italic_deg: f64, width_scale: f64, tracking_delta: i16, ink_trap: i16, corner_radius: i16) -> i32
+func DecompileFont(data: []u8, doc: &mut FontDoc, codepoints: []u32, mut pts_scratch: []mut textlayout.OutlinePoint, mut cons_scratch: []mut textlayout.OutlineContour) -> i32
+func FormatKdfont(doc: &FontDoc, mut out: []mut u8) -> usize
+func ParseKdfont(src: []u8, doc: &mut FontDoc) -> i32
+func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult
+func EncodeWOFF1(ttf: []u8, mut out: []mut u8) -> EncodeResult
+func DecodeWOFF1(woff: []u8, mut out: []mut u8) -> EncodeResult
+func BrotliCompress(src: []u8, mut out: []mut u8) -> EncodeResult
+func BrotliDecompress(src: []u8, mut out: []mut u8) -> EncodeResult
+func EncodeWOFF2WithScratch(ttf: []u8, mut out: []mut u8, mut raw_stream: []mut u8, mut xform_buf: []mut u8, mut sub_buf: []mut u8) -> EncodeResult
+func DecodeWOFF2WithScratch(woff2: []u8, mut out: []mut u8, mut raw_stream: []mut u8) -> EncodeResult
+func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult
+func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult
+func RenderSpecimenSVG(doc: &FontDoc, hero_cp: u32, mut out: []mut u8) -> usize
+```
+
+## x.slides
+
+It answers questions such as: how far is this step after 250 milliseconds, and where is the picture then? This program follows one movement of a second:
+
+```kuda
+pkg main
+
+import x.slides
+
+func main() uses /io/stdout:wo {
+    var ms: i32 = 0
+    while ms <= 1000 {
+        let p = slides.CueProgress(ms, 0, 1000)
+        println("{} ms: {}", ms, slides.EaseInOutCubic(p))
+        ms += 250
+    }
+}
+```
+
+```text
+0 ms: 0.000000
+250 ms: 0.062500
+500 ms: 0.500000
+750 ms: 0.937500
+1000 ms: 1.000000
+```
+
+```text
+func Clamp01(x: f64) -> f64
+func FrameToMs(frame: i64, fps: i64) -> i64
+func MsToFrame(ms: i64, fps: i64) -> i64
+func BeatToMs(beat: f64, bpm: f64) -> i64
+func MsToBeat(ms: i64, bpm: f64) -> f64
+func CueProgress(elapsed_ms: i64, delay_ms: i64, duration_ms: i64) -> f64
+func EaseLinear(t: f64) -> f64
+func EaseInCubic(t: f64) -> f64
+func EaseOutCubic(t: f64) -> f64
+func EaseInOutCubic(t: f64) -> f64
+func EaseCubicBezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
+func EaseSteps(t: f64, steps: i64) -> f64
+func SpringDamped(t: f64, stiffness: f64, damping: f64) -> f64
+func BeatPulse(beat_phase: f64) -> f64
+func TransitionWeight(kind: i64, progress: f64) -> f64
+func KineticOpacity(preset: i64, p: f64) -> f64
+func KineticOffsetY(preset: i64, p: f64) -> f64
+func KineticScale(preset: i64, p: f64) -> f64
+func KineticBlur(preset: i64, p: f64) -> f64
+func MixPcm16Clamped(a: i32, b: i32) -> i32
+func SynthAudioCueSample(cue_kind: i64, sample_idx: i64, sample_rate: i64) -> i32
+func FillAudioCueBuf(cue_kind: i64, sample_rate: i64, mut out: []mut i16)
+```
+
+## x.media
+
+Reading single bits, a small audio codec (IMA ADPCM), comparing blocks of pixels, turning YUV colors into RGB, and positions in an audio ring buffer. The module also declares two capabilities, `MediaVideo` and `MediaAudio`.
+
+- Types: `BitReaderState`, `ImaAdpcmState`, `AudioRingIdx`.
+
+```text
+func BitReaderNew(byte_len: usize) -> BitReaderState
+func ReadBit(data: []u8, mut st: BitReaderState) -> i32
+func ReadBits(data: []u8, start_bit: usize, n: usize) -> u32
+func ReadUe(data: []u8, start_bit: usize) -> u32
+func ReadRice(data: []u8, start_bit: usize, k: usize) -> u32
+func AdpcmEncodeSample(sample: i32, st: ImaAdpcmState) -> u8
+func AdpcmDecodeSample(nib: u8, st: ImaAdpcmState) -> i32
+func Sad4x4(a: []u8, stride_a: usize, b: []u8, stride_b: usize) -> u32
+func YuvToRgbPixel(y: u8, u: u8, v: u8) -> u32
+func AudioRingAvail(r: AudioRingIdx) -> u64
+func AudioRingNextSlot(pos: u64, mask: u64) -> usize
+```
+
+## x.netplay
+
+In a game over the network, each machine computes the world from the same inputs, and a checksum shows whether they still agree:
+
+```kuda
+pkg main
+
+import x.netplay
+
+func play(presses: [3]u16) -> u64 {
+    var state: u64 = 1
+    for i, buttons in presses {
+        state = netplay.RollbackStepWorld(state, i as u32, 0, 0, buttons)
+    }
+    return state
+}
+
+func main() uses /io/stdout:wo {
+    println("same keys: {}", play([1, 0, 2]) == play([1, 0, 2]))
+    println("other keys: {}", play([1, 0, 2]) == play([1, 1, 2]))
+}
+```
+
+```text
+same keys: true
+other keys: false
+```
+
+`StepRngNext` gives random numbers that are the same everywhere for the same start. The functions compute only: you send the inputs yourself.
+
+- Types: `InputFrame`, `StepRng`, `RollbackSlot`.
+- Constants: `NETPLAY_MAGIC` = 19268, `NETPLAY_VERSION` = 1, `PKT_INPUT_FRAME` = 1, `PKT_INPUT_ACK` = 2, `PKT_CHECKSUM_SYNC` = 3, `PKT_ROLLBACK_REQ` = 4, `FNV64_OFFSET` = 14695981039346656037, `FNV64_PRIME` = 1099511628211.
+
+```text
+func StepRngNext(state: u64) -> u64
+func Fnv64aStep(hash: u64, b: u8) -> u64
+func InputFrameValid(f: InputFrame) -> bool
+func RollbackStepWorld(state_hash: u64, frame: u32, ax: i16, ay: i16, buttons: u16) -> u64
+```
+
+## x.turboquant
+
+For search in large lists of vectors, as in the TurboQuant paper (arXiv 2504.19874). This program packs four numbers of 4 bits into two bytes and unpacks them again:
+
+```kuda
+pkg main
+
+import x.turboquant
+
+func main() uses /io/stdout:wo {
+    let codes: [4]u8 = [3, 15, 0, 7]
+    var packed: [2]u8
+    println("{} bytes", turboquant.Pack4bit(codes, packed))
+    var back: [4]u8
+    turboquant.Unpack4bit(packed, back, 4)
+    println("{} {} {} {}", back[0], back[1], back[2], back[3])
+}
+```
+
+```text
+2 bytes
+3 15 0 7
+```
+
+The other functions rotate a vector so that its numbers have similar sizes, pack 2 and 3 bits, and compare packed vectors without unpacking them.
+
+```text
 func L2NormSqF32(v: []f32) -> f32
 func FwhtInplaceF32(mut v: []mut f32)
 func Pack2bit(indices: []u8, mut dst: []mut u8) -> usize
@@ -332,87 +486,17 @@ func QjlSignDotU64(a: []u64, b: []u64) -> i64
 func AdcScoreLut4bit(packed: []u8, lut: []f32, dim: usize) -> f32
 ```
 
-## `x.web` (`x/web.kd`)
+## x.browser
 
-Zero-alloc HTTP/1.1 parser/builder, WebSocket framing, SSE encoding, HMAC sessions/CSRF/flash, weak ETag, scoped CSS, and 24-byte GSXM shared `$`-signals.
+This module exists only in programs for the target `browser`. [Web servers and pages](/docs/web-and-kdm) has a sample. Values of the page have the type `browser.Value`, and you use their fields and methods as in JavaScript. Six more names do what Kuda has no words for:
 
-### `x.web` types and constants
+| Kuda | JavaScript |
+| --- | --- |
+| `browser.Global()` | `globalThis` |
+| `browser.New(host.Date, 0)` | `new Date(0)` |
+| `browser.Object.{ mode: "open", size: 3 }` | `{ mode: "open", size: 3 }` |
+| `browser.Array(1, 2, 3)` | `[1, 2, 3]` |
+| `browser.Type(value)` | `typeof value` |
+| `browser.Extend(host.Object, setup, "bump", bump)` | A class that extends `Object`, with one method `bump` |
 
-```kuda no_check
-enum HttpMethod : u8
-enum PatchKind : u8
-struct Message
-struct Field { name: usize, end: usize, value: usize, stop: usize, next: usize }
-struct WsFrame { state: i32, op: u8, used: usize, length: usize }
-struct SseCursor
-struct PatchCursor
-struct Signal { value: i32, version: u32 }
-struct SharedSignal { value: i32, version: u32, subscribers: u32, dirty: u32 }
-```
-
-### `x.web` functions (62)
-
-```kuda no_check
-func PatchMutatesTopology(kind: PatchKind) -> bool
-func HttpStatusOk(code: i32) -> bool
-func HttpMethodIsSafe(m: HttpMethod) -> bool
-func Ends(a: []u8, suffix: []u8) -> bool
-func Find(a: []u8, pos: usize, b: u8) -> usize
-func Digit(b: u8) -> usize
-func Number(src: []u8, base: usize) -> usize
-func Format(mut dst: []mut u8, pos: usize, v: usize, base: usize) -> usize
-func Method(v: []u8) -> usize
-func SafeValue(v: []u8) -> bool
-func Next(src: []u8, at: usize) -> Field
-func Header(src: []u8, at: usize, key: []u8) -> []u8
-func Has(v: []u8, item: []u8) -> bool
-func Unchunk(src: []u8, mut out: []mut u8) -> usize
-func Chunk(mut out: []mut u8, pos: usize, data: []u8) -> usize
-func ParseEOF(src: []u8, headResponse: bool) -> Message
-func Parse(src: []u8, headResponse: bool) -> Message
-func Query(target: []u8, name: []u8, mut out: []mut u8) -> usize
-func Mime(path: []u8) -> []u8
-func Request(mut out: []mut u8, verb: []u8, path: []u8, host: []u8, body: []u8) -> usize
-func Status(mut out: []mut u8, code: usize) -> usize
-func Security(mut out: []mut u8, at: usize) -> usize
-func Cookie(mut out: []mut u8, at: usize, value: []u8) -> usize
-func Cache(mut out: []mut u8, at: usize, tag: []u8, policy: []u8) -> usize
-func Body(mut out: []mut u8, at: usize, mime: []u8, length: usize, chunked: bool, keep: bool) -> usize
-func Response(mut out: []mut u8, code: usize, mime: []u8, data: []u8) -> usize
-func WsAcceptKey(key: []u8, mut out: []mut u8) -> usize
-func WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize
-func WsDecode(src: []u8, masked: bool, mut out: []mut u8) -> WsFrame
-func SignSession(key: []u8, id: []u8, expires: i64, mut out: []mut u8) -> usize
-func OpenSession(key: []u8, signed: []u8, now: i64, mut id: []mut u8) -> bool
-func SignCsrf(key: []u8, id: []u8, expires: i64, mut out: []mut u8) -> usize
-func VerifyCsrf(key: []u8, id: []u8, signed: []u8, now: i64) -> bool
-func SseEncode(mut out: []mut u8, id: []u8, event: []u8, retry: i32, data: []u8) -> usize
-func LastEventID(req: []u8, headers: usize) -> []u8
-func SseNext(s: &mut SseCursor, src: []u8, mut out: []mut u8) -> i32
-func GsxmBegin(mut dst: []mut u8, island: []u8, request: u32) -> usize
-func GsxmAppend(mut dst: []mut u8, at: usize, kind: u8, path: []u8, tag: []u8, value: []u8, attr: []u8, children: []u32) -> usize
-func GsxmText(mut dst: []mut u8, island: []u8, request: u32, path: []u8, value: []u8) -> usize
-func GsxmOpen(src: []u8, c: &mut PatchCursor) -> bool
-func GsxmField(src: []u8, p: usize) -> []u8
-func GsxmNext(src: []u8, c: &mut PatchCursor) -> i32
-func GsxmChild(src: []u8, c: &PatchCursor, i: usize) -> u32
-func SetSignal(s: &mut Signal, value: i32) -> bool
-func Derived(s: &Signal, scale: i32, offset: i32) -> i32
-func FormField(body: []u8, name: []u8, mut out: []mut u8) -> usize
-func ReturnTarget(path: []u8) -> []u8
-func WantsJSON(req: []u8, headers: usize) -> bool
-func WeakETag(body: []u8, mut out: []mut u8) -> usize
-func IfNoneMatch(value: []u8, tag: []u8) -> bool
-func CacheControl(personal: bool, immutable: bool) -> []u8
-func NavHeaders(mut out: []mut u8, at: usize, partial: bool, target: []u8) -> usize
-func SignFlash(key: []u8, msg: []u8, expires: i64, mut out: []mut u8) -> usize
-func OpenFlash(key: []u8, signed: []u8, now: i64, mut out: []mut u8) -> usize
-func CssValue(value: []u8) -> bool
-func CssRule(mut out: []mut u8, at: usize, scope: []u8, class: []u8, property: []u8, value: []u8) -> usize
-func CssToken(mut out: []mut u8, at: usize, scope: []u8, name: []u8, value: []u8) -> usize
-func Publish(s: &mut SharedSignal, value: i32) -> u32
-func SharedBegin(mut out: []mut u8, id: []u8, s: &SharedSignal) -> usize
-func SharedText(mut out: []mut u8, at: usize, s: &mut SharedSignal, bit: u32, path: []u8, value: []u8) -> usize
-func Escaped(mut out: []mut u8, at: usize, value: []u8) -> usize
-func SafeHref(value: []u8) -> bool
-```
+In this table `host` is `browser.Global()`. `setup` and `bump` are functions of your program. Their first parameter is the object itself.

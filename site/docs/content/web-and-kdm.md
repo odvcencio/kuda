@@ -1,181 +1,240 @@
-# Web Applications and `.kdm` Markup
-
-Kuda replaces JSX/TSX, Virtual DOM trees, bundlers, and `node_modules` with **`.kdm` (Kuda Markup)**, the `x.web` protocol primitives, and **Shimu** (ζ Andromedae · *Tiānshǐmù* 天豕目, "eye of the heavenly pig"), Kuda's pure-Kuda web framework. Static pages ship **zero bytes of JavaScript**. Interactive `@island` components compile to tiny freestanding `wasm32` modules driven by a minimal Plan 9 `/dom` and `/nav` bridge (`boot.js`, `data-shimu-*` attributes, `X-Shimu-Nav` headers) and 24-byte `GSXM` binary DOM patches.
-
-Add Shimu as a local path dependency in `kuda.toml`:
-
-```toml
-[dependencies]
-shimu = { path = "../shimu" }
-```
+# Web servers and pages
 
 [[toc]]
 
-## The Three-Tier Client JavaScript Budget
-
-Pages only pay for what they actually use:
-
-| Tier | Page Kind | Client JS / WASM | Runtime Path |
-| --- | --- | --- | --- |
-| Tier 0 | Pure static SSR pages | **`0 B` JS / `0 B` WASM / `0` `<script>`** | Pre-escaped static chunks fused directly at compile time |
-| Tier 1 | Interactive `@island` / soft-nav pages | **`3.7 KB` gz `boot.js`** + `< 2 KiB` `wasm32` islands | Plan 9 `/dom` & `/nav` `Fid` bridge + 24-byte `GSXM` binary patches |
-| Tier 2 | 3D WebGPU / WebGL2 pages | Lazy **`4.6 KB` gz `gpu.js`** | Loaded on demand for `<CanvasBoard>` / `scene3d` surfaces |
-
-Static-chunk fusion eliminates VDOM tree allocation and static-node hydration entirely, keeping static fragment SSR allocation-free.
-
-## `.kdm` Component Syntax
-
-A `.kdm` file declares server-first `component` definitions and capability-gated `@island` components with scoped `<style>` blocks and structural directives:
-
-```kdm
-package demo;
-
-import "ui/tokens.kdm";
-
-component Layout(title: str) {
-  <style>
-    .shell { max-width: 960px; margin: 0 auto; padding: 1.5rem; }
-    .nav { display: flex; gap: 1rem; }
-  </style>
-  <main class="shell">
-    <header class="nav">
-      <h1>{title}</h1>
-      <nav aria-label="Primary">
-        <Link href="/about" prefetch="hover" transition>About</Link>
-        <Link href="/docs" prefetch="viewport">Docs</Link>
-      </nav>
-      <div class="actions"><Slot name="actions" /></div>
-    </header>
-    <section class="content"><Slot /></section>
-  </main>
-}
-
-@island component Counter(initial: i64) uses /dom/counter:rw {
-  signal count: i64 = initial;
-  derived doubled: i64 = count * 2;
-
-  func increment() { count = count + 1; }
-  func decrement() { count = count - 1; }
-
-  <style>
-    .counter { display: inline-flex; gap: 0.75rem; align-items: center; }
-  </style>
-  <div class="counter">
-    <output>{count}</output>
-    <span>Double: {doubled}</span>
-    <button type="button" @click={decrement}>-</button>
-    <button type="button" @click={increment}>+</button>
-  </div>
-}
-```
-
-### Built-In Elements and Directives
-
-| Construct | Purpose |
-| --- | --- |
-| `component Name(props...)` | Server-first component compiled to pre-escaped static byte chunks and dynamic slots |
-| `@island component Name(props...) uses /dom/...:rw` | Interactive component lowered to freestanding `wasm32` |
-| `<Slot />` / `<Slot name="actions" />` | Default and named content projection |
-| `<Link href="/..." prefetch="hover\|viewport\|none" transition>` | Same-origin enhanced navigation with `prefers-reduced-motion` support |
-| `<CanvasBoard scene="..." />` | Declarative mount slot for `scene3d` WebGPU/WebGL2 surfaces |
-| `@if` / `@else if` / `@else` | Structural conditional rendering |
-| `@for (item in items) key={item.id}` | Keyed loop stamping `data-kd-key` (missing `key` is an error in `@island`, warning in static components) |
-| `@match (expr) { Variant(x) => { ... }, _ => { ... } }` | Variant branching over tagged values |
-| `@click={fn}`, `@input={fn}`, `@submit={fn}` | Typed event bindings (raw `on*` string attributes are forbidden) |
-| `<style>...</style>` | Sanitized and hash-scoped to `[data-kd-s="<8hex>"]` inside `@layer components` |
-
-## Calling `.kd` Modules from `.kdm`
-
-`.kdm` components can import sibling `.kd` modules directly and iterate over returned structs or slices:
+With `std.http` a web server is an ordinary Kuda program: one file to build and one file to copy to the machine. This one answers with a page and greets a visitor by name:
 
 ```kuda
-pkg voices
+pkg main
 
-struct Strip {
-    level: i64
-    label: str
-}
+import std.http
 
-func Strips(x: i64) -> [2]Strip {
-    let rows: [2]Strip = [
-        Strip.{level: x, label: "<lead>"},
-        Strip.{level: x + 1, label: "pad"},
-    ]
-    return rows
-}
-
-func Sum(rows: []Strip) -> i64 {
-    var total: i64 = 0
-    for row in rows {
-        total = total + row.level
+func answer(client: i32) uses /net:rw {
+    defer net.close(client)
+    var buf: [16384]u8
+    let got = http.Receive(client, buf, 5000)
+    guard got.err == 0 else {
+        return
     }
-    return total
+    let req = got.val
+    let res = http.NewResponse(client, &req)
+
+    if req.Is(http.Method.Get, b"/") {
+        res.HTML(200, b"", b"<h1>Hello from Kuda</h1>")
+        return
+    }
+    if req.Is(http.Method.Get, b"/hello") {
+        var space: [256]u8
+        let name = req.QueryValue(b"name", space) ?? b"stranger"
+        res.StartHTML(200, b"")
+        var page = res.Writer()
+        page.Write(b"<p>Hello, ")
+        page.WriteEsc(name)
+        page.Write(b"</p>")
+        page.Finish()
+        return
+    }
+    res.NotFound(b"There is no such page.")
+}
+
+func main() -> !void uses /net:rw, /io/stdout:wo {
+    let server = http.Bind("127.0.0.1:8080")?
+    println("open http://127.0.0.1:8080")
+    while true {
+        let client = net.accept(server.fd)
+        if client.err == 0 {
+            answer(client.val)
+        }
+    }
 }
 ```
-
-```kdm
-package app;
-import "./voices.kd";
-
-component Preview() {
-  <section>
-    @for (row in voices.Strips(8)) key={row.level} {
-      <p>{row.label}</p><b>{row.level}</b>
-    }
-    <i>{voices.Sum(voices.Strips(8))}</i>
-  </section>
-}
-```
-
-Text interpolation escapes `<lead>` automatically. Read-only slices and fixed arrays cross the SSR boundary safely; mutable slices and raw pointers are rejected.
-
-## Reactive Signals and 24-Byte `GSXM` Patches
-
-Inside `@island` components:
-
-- `signal` declares reactive state backed by compact linear-memory slots.
-- `derived` computes pure dependent expressions in topological order (cycles fail with `KD6007`).
-- Event handlers mutate signals and emit exact **24-byte `GSXM` binary DOM patches** through Plan 9 `p9.write` handles to `/dom/<island>`.
-- `boot.js` reads the binary patch buffer and updates only the targeted text nodes, attributes, or keyed rows without diffing a Virtual DOM.
-
-Build and verify `.kdm` components with:
 
 ```sh
-kuda web-build --verify -o site preview.kdm
-kuda build --emit-kd page.kdm -o page.kd
-kuda build --target=js --browser-runtime -o dist/boot.js
+kuda build -o server server.kd
+./server
 ```
 
-## Security, CSS, and Accessibility Gates
+In a second terminal:
 
-Every `.kdm` file is checked at compile time by `KD6000`–`KD6010`:
+```sh
+curl 'http://127.0.0.1:8080/hello?name=<b>Mia'
+```
 
-| Code | Rule |
-| --- | --- |
-| `KD6000` | `.kdm` syntax error or duplicate component name |
-| `KD6001` | Raw HTML inline `on*` event attribute forbidden |
-| `KD6002` | Dangerous raw tag forbidden (`<script>`, `<object>`, `<embed>`, `<applet>`, `<base>`, `<iframe srcdoc>`, `<meta refresh>`) |
-| `KD6003` | Unsafe URL scheme (`javascript:`, `vbscript:`, `data:text/html`, obfuscated variants) |
-| `KD6004` | Missing accessibility metadata (`<img alt>`, labeled `<button>`) or missing `@for` `key` |
-| `KD6005` | Unsafe or malformed CSS (`@import`, `expression(`, `behavior:`, unbalanced braces) |
-| `KD6006` | Missing `/dom` or `/nav` capability or invalid `@island` binding |
-| `KD6007` | Cyclic `derived` reactive dependency graph |
-| `KD6008` | Component formal verification failure (`@invariant`, `@ensures(old(...))`, `@eventually`, `@fair`) |
-| `KD6009` | Invalid imported `.kd` module or call |
-| `KD6010` | Unknown, missing, or mistyped child component prop |
+```text
+<p>Hello, &lt;b&gt;Mia</p>
+```
 
-### Built-In Web Hardening (`std/web`)
+`http.Receive` reads one request into `buf` and gives up after 5,000 milliseconds. The request points into `buf`, so nothing is copied. The answer has a `Content-Length` or is sent in chunks, and it carries the headers `X-Content-Type-Options: nosniff`, `Referrer-Policy` and `X-Frame-Options: DENY`.
 
-- **Nonce CSP Level 3 & Trusted Types**: `DefaultCSPPolicy` emits `script-src 'nonce-...' 'strict-dynamic' 'wasm-unsafe-eval'`, `require-trusted-types-for 'script'`, `object-src 'none'`, `base-uri 'none'`, and `frame-ancestors 'none'`.
-- **Integrity & Isolation**: automatic `sha384-...` Subresource Integrity (SRI) on scripts and WASM assets, plus COOP `same-origin`, COEP `require-corp`, HSTS, and Permissions-Policy middleware.
-- **CSRF & HMAC Sessions**: typed `FormSchema` validation with CSRF tokens, UTF-8 length bounds, exact `FieldDec128`, enum allowlists, and `aria-invalid` / `aria-describedby` wiring.
-- **Contrast & A11y Auditing**: `AuditContrast` enforces WCAG 2.1 AA (`>= 4.5:1` normal text, `>= 3.0:1` large text) and `AuditA11y` checks 7 structural accessibility rules.
-- **Streaming & Realtime Protocols**: supports progressive SSR (`RenderStream`), Server-Sent Events (SSE with CRLF injection protection), WebSockets (upgrade `101` + binary frames for KSCN/GSXM updates), and `ETag` / `If-None-Match` `304` caching.
-
-:::tip
-For pure-Kuda web servers using `x.web`, build static assets with `kuda build --emit-kd` to lower `.kdm` components into caller-buffered, zero-allocation (`allocates: null`) SSR functions.
+:::warning
+Send everything that came from a visitor with `WriteEsc`. It replaces the characters that have a meaning in HTML. `Write` sends the bytes as they are.
 :::
 
-## Scoped Styles and Reduced Motion
+## Choose the answer
 
-CSS inside `<style>` blocks is parsed, sanitized, and rewritten into `@layer components` with deterministic `[data-kd-s="<8hex>"]` scoping. Layer order follows `@layer reset, tokens, base, components, utilities`, with light/dark theme tokens via `prefers-color-scheme` and `[data-theme="dark"]`, and spring presets (`MotionCrisp`, `MotionSmooth`, `MotionSnappy`, `MotionGentle`) wrapped in `@media (prefers-reduced-motion:reduce)`.
+| Call | What it sends |
+| --- | --- |
+| `res.HTML(200, headers, body)` | A page |
+| `res.JSON(200, headers, body)` | JSON |
+| `res.Text(200, headers, body)` | Plain text |
+| `res.Send(200, type, headers, body)` | Any other content type |
+| `res.StreamFile(path, type, headers)` | A file, piece by piece. The function needs `/fs:ro`. |
+| `res.Redirect(303, b"/")` | A new address |
+| `res.BadRequest(text)`, `res.NotFound(text)`, `res.InternalError(text)` | An error with a short text |
+
+`headers` holds complete lines, each with `\r\n` at its end, such as `b"Cache-Control: no-cache\r\n"`. Use `b""` when you have none. [Standard library](/docs/stdlib) lists the rest of `std.http`.
+
+## Read a form
+
+`FormValue` finds a field in the body of a `POST` request and decodes it into your buffer. Each way to fail has a name:
+
+```kuda
+pkg notes
+
+import std.http
+
+func save(req: &http.Request, res: &http.Response) uses /net:rw {
+    var space: [200]u8
+    match req.FormValue(b"note", space) {
+        Result.Ok(note) => {
+            // Store the note here.
+            res.Redirect(303, b"/")
+        },
+        http.FieldErr.Missing => {
+            res.BadRequest(b"Write a note first.")
+        },
+        http.FieldErr.Short => {
+            res.PayloadTooLarge(b"A note has at most 200 bytes.")
+        },
+        _ => {
+            res.BadRequest(b"The form is damaged.")
+        },
+    }
+}
+```
+
+`req.QueryValue` does the same for the part after `?` in the address, `req.Cookie` reads a cookie, and `req.Header` reads any header.
+
+## Serve many visitors
+
+The server above answers one visitor at a time, so a slow one holds up the others. Give the work to several tasks. They all wait for the same address:
+
+```kuda
+pkg workers
+
+// answer is the function from the first sample.
+func answer(client: i32) uses /net:rw {
+    net.close(client)
+}
+
+func work(server: i32) uses /net:rw {
+    while true {
+        let client = net.accept(server)
+        if client.err == 0 {
+            answer(client.val)
+        }
+    }
+}
+
+func serve(server: i32) uses /net:rw {
+    par {
+        {
+            work(server)
+        }
+        {
+            work(server)
+        }
+        {
+            work(server)
+        }
+    }
+}
+```
+
+A task that waits for the network takes no thread. [Concurrency](/docs/concurrency) explains `par`, and the `--io=uring` option for servers with many connections.
+
+## Remember a visitor
+
+`x.web` signs a session, so that a visitor cannot change the cookie:
+
+```kuda
+pkg main
+
+import (
+    std.text
+    x.web
+)
+
+func main() uses /io/stdout:wo, /clock:ro {
+    let key = b"a secret of at least 32 bytes ..."
+    let id = b"0123456789abcdef"
+    let now = clock.wall_ns() / 1000000000
+
+    var space: [76]u8
+    let n = web.SignSession(key, id, now + 3600, space)
+    guard n != text.Bad() else {
+        return
+    }
+    let cookie = space[0..n]
+
+    var back: [16]u8
+    println("today: {}", web.OpenSession(key, cookie, now, back))
+    println("in two hours: {}", web.OpenSession(key, cookie, now + 7200, back))
+    space[20] ^= 1
+    println("changed: {}", web.OpenSession(key, space[0..n], now, back))
+}
+```
+
+```text
+today: true
+in two hours: false
+changed: false
+```
+
+Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `x.web` also has WebSocket frames, server-sent events and cache tags: [Extended modules](/docs/x-modules) lists them.
+
+## Write the page's program in Kuda
+
+The target `browser` turns a Kuda file into JavaScript. The page and its elements are values that you can use directly, and a closure handles an event:
+
+```kuda no_check
+// To build it, add a last line: func main() { start() }
+pkg page
+
+import x.browser
+
+func start() {
+    let page = browser.Global().document
+    let button = page.querySelector("#save")
+    button.onclick = |event: browser.Value| {
+        button.textContent = "Saved"
+    }
+}
+```
+
+```sh
+kuda check --target=browser page.kd
+kuda build --target=browser page.kd page.js
+```
+
+Load the file at the end of the page with `<script src="/page.js"></script>`. A program for the browser cannot open files or sockets, and a program for the server cannot import `x.browser`.
+
+To send `page.js` and your HTML from the server, embed them with `--embed`. [Markdown and documentation](/docs/markdown-and-docs) shows how.
+
+For heavy math in the page, build a WebAssembly module instead. [Compilation targets](/docs/targets) has a sample.
+
+## Shimu, the web framework
+
+[Shimu](https://github.com/odvcencio/shimu) is a web framework in Kuda on top of `std.http`. It adds pages from a folder of files, HTML templates, signed forms, live updates and 3D scenes. Its command creates a project that you can change:
+
+```sh
+shimu new nightwatch --template dashboard --name nightwatch
+cd nightwatch
+shimu dev
+```
+
+Its README explains how to build the command and how to add a page.
+
+## Kuda Markup
+
+Kuda also has a language for page components, in files that end in `.kdm`. This compiler does not build such files yet: it stops with `KD2415`. Write pages with `std.http` or with Shimu's HTML templates. The [Kuda Markup reference](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md) describes the language.

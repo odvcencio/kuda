@@ -1,109 +1,66 @@
-# Architectural Invariants & the Four Watch-Outs (`KD7001`–`KD7004`)
+# Design rules
 
-Plan 9 namespaces, 9P-style capability handles, and freestanding WebAssembly are extraordinarily clean when placed at **real trust and hardware boundaries** — and disastrously slow or complex when forced inside tight inner loops or pure algorithms.
+These are the rules that keep Kuda code fast and easy to read at its borders: the GPU, the browser, files and the network. This page is for people who write libraries or change the compiler. Each rule says why it exists and whether `kuda lint` checks it.
 
-This document codifies Kuda's four permanent architectural watch-outs, mechanically enforced by `kuda lint` (`lint/`) and `lint/arch_guard_test.go` (`AuditRepoArchitecture`).
+The idea behind all four: a capability marks a real border, where data leaves the program. Cross it rarely, with a lot of data at once. Inside the program, use plain types.
 
----
+## Send work to the GPU in batches (`KD7001`)
 
-## 1. `KD7001` — Keep `/gpu` as a Coarse Command/Buffer Boundary
+Collect the commands and data of a frame in memory, and pass them across `/gpu` in one call. Do not make a call for each pixel, vertex or tensor inside a loop, because each crossing costs far more than the work that it carries.
 
-**Rule**: Pass bulk buffers and `FrameGraph` command streams across `/gpu`. Never perform element-wise, per-pixel, or per-tensor 9P I/O inside loops.
-
-**Why**: Crossing a capability/IPC boundary (9P2000.L, WebGPU host call, Vulkan command submission, or JS `Fid` slab) costs hundreds of nanoseconds to microseconds per call. Uploading a 64 KiB `UniformSlab` or submitting one batched command stream amortizes that cost across millions of FLOPs; writing one `vec4f` or pixel at a time stalls both CPU and GPU pipelines.
-
-**Don't (`KD7001` violation)**:
+`kuda lint` reports a `plan9.` or `p9.` call inside a loop of a function that uses `/gpu`:
 
 ```kuda
-fn upload_per_item(fd: &mut Fid, buf: []u8, count: usize) uses /gpu:wo {
+func Upload(fd: &mut Fid, buf: []u8, count: usize) uses /gpu:wo {
     for i in 0..count {
-        let _n = p9::write(fd, buf);
+        let _n = plan9.write(fd, buf)
     }
 }
 ```
 
-**Do (coarse batched upload outside the loop)**:
+```text
+$ kuda lint upload.kd
+upload.kd:3:18: KD7001 at byte 107: GPU I/O inside a loop: batch the commands
+```
+
+Build the whole command stream first and write it once:
 
 ```kuda
-fn upload_batch(fd: &mut Fid, cmd_stream: []u8) -> !usize uses /gpu:wo {
-    return p9::write(fd, cmd_stream);
+func Upload(fd: &mut Fid, commands: []u8) -> !usize uses /gpu:wo {
+    return plan9.write(fd, commands)
 }
 ```
 
-In `x/scene3d.kd` (and the app-layer 3D/web framework in [`odvcencio/shimu`](https://github.com/odvcencio/shimu)), all per-frame work packs into aligned `UniformSlab` buffers and a single `FrameGraph` binary command stream before one `/gpu` submit.
+`std.selena` works this way: `selena.Dispatch` and `selena.Draw` append commands to a buffer that you own. The native compiler does not compile the type `Fid` yet, so these two functions pass `kuda check` for a file but cannot be part of a native program.
 
----
+## Update the page once per event (`KD7002`)
 
-## 2. `KD7002` — Keep `.kdm` DOM Patches Coarse and Batched
+An interactive component should compute its whole new state first and then send one update to the page. Several small updates make the page show states that never existed, and each one costs a call from WebAssembly to JavaScript.
 
-**Rule**: Keep all `signal`, `derived`, and state-machine logic inside pure WASM locals/globals and emit **at most one fused 24-byte `GSXM` diff per event dispatch** across `/dom/<island>/patches`.
+`kuda lint` does not check this rule. `kuda explain-error KD7002` still describes it, but the check belonged to the markup compiler of the retired Go-based toolchain.
 
-**Why**: Each WASM-to-JS boundary crossing pays ABI marshaling and DOM scheduler overhead. Emitting one `p9.write` per updated field turns a single button click into N host calls and intermediate inconsistent DOM states. Fusing all dirty bindings into a single atomic `GSXM` frame keeps interactive `@island` bundles tiny (`Counter.wasm` `906 B`, verified `Checkout.wasm` `1,277 B`) and updates live DOM `textContent` cleanly in one pass (`0` `innerHTML`, `0` leaked `Fid`s).
+## Do not turn data in memory into files (`KD7003`)
 
-**Don't (chatty multi-write mental model)**: Calling `p9.write` separately after updating `step`, again after `locked`, and again after `items` inside one `submit` dispatch (`> 1` `/dom/.../patches` writes per handler).
+Use typed structs, slices and arenas inside a program. Do not model a compiler pass, a tensor or a cache as a tree of files: paths and byte streams hide the types from the checker and add copying. `memfs`, a file system in memory, is for tests and for replacing a real border.
 
-**Do (single fused state update & single `GSXM` frame per event)**:
-
-```kdm
-package demo;
-
-@island component Counter(initial: i64) uses /dom/counter:rw {
-  signal count: i64 = initial;
-  derived doubled: i64 = count * 2;
-
-  fn increment() {
-    count = count + 1;
-  }
-
-  <div class="counter">
-    <output>{count}</output>
-    <span>{doubled}</span>
-    <button type="button" @click={increment}>+</button>
-  </div>
-}
-```
-
-`kdm/client.go` computes `count` and `doubled` inside freestanding WASM32 globals, packs both binding diffs into one arena-allocated `GSXM` buffer, and executes exactly one `p9.write` before `defer clunk` unwinds.
-
----
-
-## 3. `KD7003` — Never Wrap Pure In-Memory Data Structures or Compiler Passes as Synthetic Files
-
-**Rule**: Use `memfs` strictly for **testing**, **sandboxing**, and **genuine `rfork` boundary substitution**. Never design internal algorithms, AST/MIR passes, tensor kernels, or self-hosted compiler stages around synthetic file hierarchies.
-
-**Why**: Turning in-memory graphs into string paths and `read`/`write` streams destroys static typing, defeats `ArenaDepth` escape checking, obscures data flow from optimizers (`ir/opt.go`, `ftlc -O3`), and creates unnecessary serialization overhead. Plan 9 shines where a process meets the outside world (`/fs`, `/net`, `/clock`, `/dom`, `/gpu`) — inside memory, typed structs, slices, `arena` bump allocators, and 4-byte `Idx<T>` slabs are faster, simpler, and statically verified.
-
-**Don't (`KD7003` violation)**:
+`kuda lint` reports a `memfs.` call in a function that has no `uses` row:
 
 ```kuda
-fn bad_pure_pass(x: i64) {
-    let _f = memfs::faulty(x as u64);
+func Pass(x: i64) {
+    let _f = memfs.faulty(x as u64)
 }
 ```
 
-**Do (pure typed in-memory arenas and slices)**:
-
-```kuda
-fn pure_pass(xs: []mut i64) -> i64 {
-    var acc: i64 = 0;
-    for i in 0..xs.len {
-        acc = acc + xs[i];
-    }
-    return acc;
-}
+```text
+$ kuda lint pass.kd
+pass.kd:2:14: KD7003 at byte 33: function without uses performs I/O
 ```
 
-Kuda's own `ir/`, `frontend/`, `stdlib/sci.kd`, `x/turboquant.kd`, and `selfhost/compiler.kd` contain zero `memfs` usage.
+The native compiler does not compile `memfs` yet.
 
----
+## Keep capability schemas small (`KD7004`)
 
-## 4. `KD7004` — Keep `cap` Schemas Minimal
-
-**Rule**: Expose small, stable **7-verb** Plan 9 capability interfaces (`open`/`walk`, `read`, `write`, `ctl`, `stat`, `watch`, `clunk`) with shallow paths (`<= 3` segments) and bounded entry counts (`<= 16` entries per `cap` block).
-
-**Why**: Deep virtual hierarchies and proliferating bespoke `ctl` sub-protocols recreate the very API sprawl that Plan 9 eliminated. Minimal `cap` schemas make `uses /path:mode` rows immediately readable to humans, easy for agents to audit, trivial to enforce via Landlock/Seccomp/browser `allowedCaps`, and stable across compiler versions.
-
-**Do (compact, shallow 7-verb schema)**:
+A `cap` block describes the files that a capability offers. A small one can be read at a glance and checked by hand.
 
 ```kuda
 cap WalStore at "/fs/wal" {
@@ -112,33 +69,24 @@ cap WalStore at "/fs/wal" {
 }
 ```
 
-Avoid >16 entries in a single `cap` declaration or nested paths deeper than three segments; split genuinely independent trust domains into separate minimal `cap` blocks instead.
+`kuda lint` reports a block with more than 16 entries, with more than one `ctl` entry, or with a path of more than three parts, counted with the path after `at`. Split a larger one along lines of trust.
 
----
+## What `kuda lint` checks
 
-## 5. Additional Code-Quality Lints (`KD7010`–`KD7018`) & Enforcement
+`kuda lint <file.kd>` reads one file. `kuda explain-error <code>` describes a code.
 
-| Code | Rule |
-|---|---|
-| `KD7001` | Coarse `/gpu` boundary (no per-element `p9::read`/`p9::write` in loops) |
-| `KD7002` | Coarse batched `.kdm` DOM patches (`<= 1` `p9.write` to `/dom/.../patches` per handler) |
-| `KD7003` | No `memfs::*` / `p9::*` inside pure algorithmic functions or core packages |
-| `KD7004` | Minimal 7-verb `cap` schemas (`<= 16` entries, `<= 3` path segments) |
-| `KD7010` | Unused local variable (ignoring `_`-prefixed names) |
-| `KD7011` | Dead constant branch (`if true`, `if false`, `while false`) |
-| `KD7012` | `fs::write_file` in `fn` without `@budget(disk_write=...)` or `disk::set_write_budget` |
-| `KD7013` | `.kdm` `@island` with `signal`s lacking `@invariant` or `@eventually` specs |
-| `KD7014` | Unused `import` declaration |
-| `KD7015` | Self-assignment with a compound form (`x = x + y`; write `x += y`). Self-hosted linter, `--strict` only |
-| `KD7016` | `module` used as the package clause (write `pkg`). Self-hosted linter, `--strict` only |
-| `KD7017` | `{name}` in a string outside a print call, where `name` is a parameter or local. Self-hosted linter, `--strict` only |
-| `KD7018` | Call of a function marked `@deprecated`. Self-hosted linter and `kuda check <dir>`; fails only under `--strict` |
+| Code | It reports | When |
+| --- | --- | --- |
+| `KD7001` | GPU I/O inside a loop | always |
+| `KD7003` | `memfs` in a function without `uses` | always |
+| `KD7004` | A `cap` block that is too large or too deep | always |
+| `KD7010` | A local variable that nothing uses. A name that starts with `_` is allowed. | always |
+| `KD7011` | A branch or loop that never runs, such as `if false` | always |
+| `KD7015` | `x = x + y`, where `x += y` is shorter | with `--strict` |
+| `KD7016` | `module` in place of `pkg` | with `--strict` |
+| `KD7017` | `{name}` in a text that is not printed, so it stays as it is | with `--strict` |
+| `KD7018` | A call of a function marked `@deprecated` | always, but it fails only with `--strict` |
 
-`KD7015`, `KD7016` and `KD7017` ask for one spelling where the language accepts
-several. The self-hosted linter reports them only with `kuda lint --strict
-<file.kd>`. Plain `kuda lint` keeps the same findings as the Go linter's
-`--strict` mode, which does not have these rules.
+A finding ends the command with status 1. An import that nothing uses is an error of `kuda check` (`KD2050`), not a lint finding.
 
-Run `kuda lint <path>` in CI and locally; `lint/arch_guard_test.go` (`AuditRepoArchitecture`) continuously verifies Kuda's own repository against `KD7001`–`KD7004`.
-
-See [`SPEC.md`](SPEC.md), [`KUDA_MARKUP.md`](KUDA_MARKUP.md), and [`MULTIPLATFORM_AND_CONCURRENCY.md`](MULTIPLATFORM_AND_CONCURRENCY.md).
+These codes are described by `kuda explain-error`, but no command reports them today: `KD7002`, `KD7012`, `KD7013` and `KD7014`.

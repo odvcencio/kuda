@@ -1,261 +1,296 @@
-# Diagnostic Code Reference (`KDxxxx`)
+# Diagnostics
 
 [[toc]]
 
-Kuda v0.11.0 ships **155 cataloged diagnostic codes** defined in `frontend/diag_catalog.go`, each paired with a valid `GoodExample`, severity, category, and remediation hint. Inspect any code directly from the command line:
-
-```sh
-kuda explain-error KD3001
-kuda explain-error --json KD4212
-kuda explain-error --all
-```
-
-:::tip
-Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnostics that support automated repairs.
-:::
-
-## Diagnostic Prefix Overview
-
-| Prefix | Domain | Count |
-| --- | --- | --- |
-| `KD1xxx` | Syntax and Grammar | 4 |
-| `KD2xxx` | Types, Generics, SIMD, and Symbols | 49 |
-| `KD3xxx` | Memory, Ownership, Borrows, and Closures | 31 |
-| `KD4xxx` | Capabilities, Grants, Concurrency, and Security | 16 |
-| `KD5xxx` | Packages, Manifests, and Lockfiles | 7 |
-| `KD6xxx` | Kuda Markup `.kdm` Components | 11 |
-| `KD7xxx` | Lint and Architecture Guards | 9 |
-| `KD8xxx` | Verification, MIRI, Testing, and Tooling | 27 |
-| `KD9xxx` | Internal / Reserved | 1 |
-
-## Syntax and Grammar (`KD1xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD1000` | `error` | `syntax` | Grammar initialization failure | Rebuild the toolchain from a clean checkout and verify `grammar/kuda.bin` passes `go test ./grammar`. |
-| `KD1001` | `error` | `syntax` | Syntax error | Fix the unexpected token at the reported line and column; run `kuda fmt` after correcting delimiters. |
-| `KD1002` | `error` | `syntax` | Missing token | Insert the missing token named in the diagnostic message (for example `;`, `)`, `}`, or `:`). |
-| `KD1003` | `error` | `syntax` | Invalid physical unit literal | Use a supported unit suffix (`ns`, `us`, `ms`, `s`, `m`, `h`, `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`) or dollar amount (`$2.50`). |
-
-## Types, Generics, SIMD, and Symbols (`KD2xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD2001` | `error` | `type` | Duplicate declaration or unknown type | Rename duplicate type declarations or declare/import the missing struct or enum type before referencing it. |
-| `KD2002` | `error` | `type` | Invalid enum repr or undefined symbol | Use an integer enum repr (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`), or declare/import the missing variable or function. |
-| `KD2003` | `error` | `type` | Invalid enum discriminant or missing member | Specify a constant integer discriminant on enum variants, and verify field or variant names match the type declaration. |
-| `KD2004` | `error` | `type` | Duplicate struct field or type mismatch | Keep struct field names unique and ensure expressions match their declared parameter, field, condition, or return types. |
-| `KD2005` | `error` | `type` | Unknown type or unimported package | Fix the type spelling, declare the type in the module, or add the missing `import` declaration. |
-| `KD2006` | `error` | `type` | Wrong argument count | Pass the exact number of arguments required by the callee signature. |
-| `KD2010` | `error` | `attribute` | Unknown @target backend | Use one or more supported `@target` names: `bin`, `gopkg`, `wasm32`, `js`, or `all`. |
-| `KD2015` | `error` | `type` | Type mismatch | Change the expression type, fix the annotation, or perform an explicit cast (`as T`) when a conversion is intended. |
-| `KD2016` | `error` | `type` | Function with a result can end without returning a value | Return a value, `fail`, or call a function that never returns on every path. Self-hosted compiler only. |
-| `KD2017` | `error` | `type` | Optional `.val` read without a presence test in force | Test `.has_val`, `.is_some()` or `.is_none()` first, or use `??` or `.unwrap_or(...)`. Self-hosted compiler only. |
-| `KD2018` | `error` | `type` | Declaration without an initializer, where the type has no zero value | Give the variable a value. The rule covers references, enums that do not name zero and structs that hold either. Self-hosted compiler only. |
-| `KD2020` | `error` | `type` | Non-boolean condition | Write an explicit boolean comparison such as `n != 0` or `flag == true`. |
-| `KD2030` | `error` | `type` | Unknown struct field | Correct the field name to match the struct definition, or add the field to the struct. |
-| `KD2040` | `error` | `type` | Function call arity mismatch | Match the number of call arguments to the function's parameter list. |
-| `KD2041` | `error` | `type` | Conflicting floating-point modes | Remove @fastmath from the callee or use a deterministic implementation. |
-| `KD2050` | `error` | `imports` | Unused import | Remove the unused import, reference the imported symbol, or mark an intentional side-effect/placeholder import with `as _`. |
-| `KD2101` | `error` | `units` | Incompatible physical unit operation | Keep unit operands homogeneous, use unit literals (`10ms`, `64KiB`, `$2.50`), or unwrap explicitly via `.as_u64()` / `.as_i64()`. |
-| `KD2201` | `error` | `layout` | Struct layout or @wire size mismatch | Adjust `@wire(size = N)` to match the exact field byte sum or insert explicit padding fields (e.g. `_pad: [N]u8`). |
-| `KD2202` | `error` | `layout` | Invalid @wire attribute parameter | Pass positive decimal integer literals to `@wire(size = N, align = A)`. |
-| `KD2203` | `error` | `layout` | Enum layout computation error | Ensure every enum payload type is defined, sized, and non-recursive (use `Idx<T>` or `*T` to break cycles). |
-| `KD2301` | `error` | `match` | Non-exhaustive match expression | Add match arms for every missing variant or add a `_ => ...` fallback arm. |
-| `KD2302` | `error` | `match` | Invalid or mismatched enum variant pattern | Use a variant belonging to the scrutinee's enum type and check spelling. |
-| `KD2401` | `error` | `numerics` | Integer literal magnitude exceeds contextual type | Use a literal value within the destination type's range, or choose a wider integer type such as `u128`. |
-| `KD2402` | `error` | `numerics` | Invalid wide integer intrinsic or unsupported conversion | Pass two matching integer arguments (`u64`/`i64` for `mul_wide`, or matching `u64`/`i64`/`u128`/`i128` for `mul_hi`). |
-| `KD2410` | `error` | `type` | Unsupported portable SIMD vector or mask shape | Choose a supported scalar element type and lane count so sizeof(T) * N <= 64. |
-| `KD2411` | `error` | `type` | Incompatible portable SIMD operands, mask, or index shape | Match operand element types, lane counts, Mask<N> widths, and [N]u32 index arrays. |
-| `KD2412` | `error` | `type` | Non-constant or out-of-range SIMD shuffle index | Supply N constant integer indices in [0, 2*N). |
-| `KD2413` | `error` | `type` | Unsupported SIMD saturating or reduction operation | Use integer vectors for saturating ops and Vec<T, N> for reductions. |
-| `KD2414` | `error` | `type` | Requested SIMD CPU feature unavailable for target | Pass --simd=auto, --simd=scalar, or a feature matching the target (avx2/neon for bin/gopkg/native, simd128 for wasm32/js). |
-| `KD2415` | `error` | `type` | Form of the language that the native compiler does not support yet | The message names the form. The program can be correct. Write it without that form, or build it with another toolchain. Self-hosted compiler only. |
-| `KD2501` | `error` | `generics` | Generic type argument arity mismatch | Provide one concrete type argument for each declared type parameter `<T, U, ...>`. |
-| `KD2502` | `error` | `generics` | Conflicting generic type inference | Ensure all arguments mapped to the same type parameter share the same concrete type or cast explicitly. |
-| `KD2503` | `error` | `generics` | Uninferred generic type parameter | Add an explicit concrete type annotation on the binding, e.g. `let b: Box<i64> = Box.{ val: 1i64 };`. |
-| `KD2504` | `error` | `generics` | Recursive generic cycle or instantiation limit | Break recursive value cycles using arena handles (`Idx<T>`) or pointers (`*T`). Check whether recursive calls grow their types or the package uses too many distinct specializations. |
-| `KD2505` | `error` | `contracts` | @prove_elided check could not be proven static | Add a dominating `@requires(...)` precondition or guard branch establishing `0 <= i < xs.len` / `d != 0`, or remove `@prove_elided` if the runtime check is intended. |
-| `KD2601` | `error` | `contracts` | Invalid @requires or @ensures contract | Write a valid boolean expression over parameters (and `result` in non-void `@ensures`), quoting compound expressions such as `@requires(\"a > 0 && b != 0\")`. |
-| `KD2602` | `error` | `autodiff` | Invalid @grad function signature or effect | Keep `@grad` functions pure (no `uses` rows) and return `f64` or `f32`. |
-| `KD2701` | `error` | `fsm` | Invalid @fsm or @transition specification | Declare `@fsm(initial = <State>, terminal = \"...\")` and quote every edge as `\"From -> To\"` or `\"From -> To1 \| To2\"` using declared enum variants. |
-| `KD2702` | `error` | `fsm` | Unreachable @fsm state | Add a `@transition` path from `initial` reaching the variant, or remove the unreachable variant. |
-| `KD2703` | `error` | `fsm` | Non-terminal dead-end @fsm state | Add an outgoing `@transition` edge from the state, or mark it as terminal in `@fsm(terminal = \"...\")`. |
-| `KD2801` | `error` | `traits` | Missing required trait method | Implement every abstract method required by the trait (or provide a default body on the trait). |
-| `KD2802` | `error` | `traits` | Unsatisfied trait bound at generic call site | Define an `impl Trait for Type` in the current package or import the module providing the impl witness. For the bounds `Eq` and `Ord`, pass a type that has `==` or `<`. |
-| `KD2803` | `error` | `traits` | Name that a type has twice, or ambiguous impl witness | Declare a name once for a type. Keep a single unambiguous impl witness in scope, or narrow the import to select the intended implementation. |
-| `KD2804` | `error` | `traits` | Overlapping or invalid @specialize impl | Provide at most one `@specialize` implementation per concrete target type. |
-| `KD2805` | `error` | `traits` | Trait method receiver or signature mismatch | Match the trait method's receiver mode, parameter list, return type, and compatible `uses` effect row exactly. |
-| `KD2806` | `error` | `traits` | Recursive trait bound cycle | Break the cycle so trait bounds form a strict directed acyclic graph. |
-| `KD2901` | `error` | `const_generics` | Const generic argument mismatch or invalid expression | Supply the exact number and type of compile-time constant arguments required by the generic declaration. |
-| `KD2902` | `error` | `const_generics` | Const expression overflow or division by zero | Fix the constant expression so every intermediate result stays within bounds and divisors are non-zero. |
-| `KD2903` | `error` | `units` | Incompatible physical or currency dimension operation | Convert operands explicitly to matching dimensions before adding, subtracting, or comparing. |
-| `KD2904` | `error` | `units` | Non-dimensionless argument to unitless function | Divide out the unit to produce a dimensionless scalar ratio before calling transcendental math functions. |
-| `KD2905` | `error` | `layout` | Invalid @wire @bits bitfield layout | Pad or adjust `@bits(N)` widths so they sum cleanly to the declared `@wire` byte/word boundary with `@bitorder(lsb)` or `@bitorder(msb)`. |
-| `KD2906` | `error` | `const_generics` | Failed const parameter bound | Supply a const generic argument that satisfies the declared `@requires(...)` constraint. |
-| `KD2907` | `error` | `const_generics` | Concrete layout exceeds target range | Reduce the const generic capacity or element size so total byte size and offsets fit within target layout limits. |
-
-## Memory, Ownership, Borrows, and Closures (`KD3xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD3001` | `error` | `memory` | Unsupported reference storage | Keep borrowed references in a local struct or store an owned value or typed index in the enum. |
-| `KD3002` | `error` | `memory` | Escaping or overlapping borrow | Keep the view local or borrow storage supplied by the caller. For mutable slices, use non-overlapping constant ranges or share one split index. |
-| `KD3003` | `error` | `memory` | Unconsumed linear handle (Rule 2) | Consume the handle explicitly with `plan9.clunk(fd)` or register `defer plan9.clunk(fd);` immediately after opening. |
-| `KD3004` | `error` | `memory` | Use after move of linear handle (Rule 2) | Move or close each linear handle exactly once; remove the duplicate use after consumption. |
-| `KD3005` | `error` | `memory` | Invalid mutation or overlapping references | Use a mutable binding or view for writes. Pass references to separate variables or disjoint fields. |
-| `KD3006` | `error` | `budget` | Static @budget resource limit exceeded | Shrink nested arena capacities, reduce concurrent `par` branches, or raise the declared `@budget(...)` limit. |
-| `KD3007` | `error` | `concurrency` | Data race across par branches | Write to disjoint branch-local variables, communicate via bounded `chan<T>`, or synchronize shared counters with `atomic.*`. |
-| `KD3101` | `error` | `linear` | Unconsumed linear value at scope exit or overwrite | Consume every `linear` value along all control-flow paths or implement a deterministic `func drop(self: &mut T)` destructor. |
-| `KD3102` | `error` | `linear` | Use after move of linear value | Use or consume each `linear` value exactly once, or pass `&T` before the final consuming call. |
-| `KD3103` | `error` | `typestate` | Illegal typestate @fsm transition | Follow a declared `@transition` path from the handle's current state to the target state. |
-| `KD3104` | `error` | `typestate` | Typestate handle dropped in non-terminal state | Transition the typestate handle to a declared terminal state before returning or leaving scope. |
-| `KD3105` | `error` | `concurrency` | Cancellation-unsafe mutation inside alt arm | Add a `defer` rollback handler, keep mutations arm-local until completion, or annotate the step `@atomic_step`. |
-| `KD3106` | `error` | `linear` | Linear drop violates @no_drop_alloc or @no_panic | Keep `drop` strictly non-allocating and panic-free; surface fallible cleanup via an explicit consuming `func close(self: T)`. |
-| `KD3201` | `error` | `errors` | Non-exhaustive error union match | Handle every variant in the error union explicitly or add a wildcard `_ => ...` arm. |
-| `KD3202` | `error` | `errors` | Incompatible error propagation via ? | Widen the caller's error union to include the propagated error variant, or map/handle the error locally. |
-| `KD3203` | `error` | `errors` | Discarded unhandled T ! E result | Propagate the error with `?`, inspect it with `match`, or handle it explicitly. |
-| `KD3204` | `error` | `errors` | @no_panic function can panic | Guard partial operations explicitly or return a `T ! E` error union instead of trapping. |
-| `KD3205` | `error` | `errors` | errdefer requires a fallible function | Use defer for unconditional cleanup or declare a fallible return type. |
-| `KD3206` | `error` | `errors` | Duplicate or unreachable error pattern | Remove or merge the duplicate error arm, or move any guarded arm before the unguarded catch-all arm. |
-| `KD3207` | `error` | `errors` | Missing, escaping, or aliased context buffer | Add `@trace(trace)` and a `trace: &mut ErrorTrace` parameter, and avoid returning or aliasing the trace buffer. |
-| `KD3208` | `error` | `errors` | Nonliteral or oversized error context | Replace the dynamic argument with a static UTF-8 string literal no longer than 65,535 bytes. |
-| `KD3209` | `error` | `errors` | Trace operation survives @realtime specialization | Ensure `@realtime` callers strip trace appends and trace-only literals transitively. |
-| `KD3210` | `error` | `errors` | Undeclared error member or malformed payload | Widen the function's return error set to include the error type and supply matching payload fields. |
-| `KD3211` | `error` | `errors` | The `.err` of a typed result compared with a number | Compare `.err` with 0, or match the result: `.Errno(n) => n == 22`. The code of an enum error is not an error number. |
-| `KD3301` | `error` | `closures` | Closure parameter or return type cannot be inferred | Annotate lambda parameters explicitly (` |
-| `KD3302` | `error` | `closures` | Closure or captured view escapes its region | A closure that names a local lives as long as the function around it. Pass it down as `&func(T) -> R`, or name no local and store it as `func(T) -> R`. |
-| `KD3303` | `error` | `closures` | Invalid linear capture or unsupported callback storage | Pass a linear handle or a channel to the closure as a parameter, and do not discard linear values with `_`. |
-| `KD3304` | `error` | `closures` | Tuple shape, binding count, or duplicate binding mismatch | Match the number of bindings to the tuple arity and ensure each non-wildcard binding name is unique. |
-| `KD3305` | `error` | `iterators` | Consumed iterator reused or invalid stage signature | Pass the expected stage closure/argument and build a fresh `.iter()` pipeline for each traversal. |
-| `KD3306` | `error` | `iterators` | Structural mutation during collection iteration | Finish iterating over the collection before mutating or rehashing it. |
-| `KD3401` | `error` | `fusion` | Required loop fusion could not be established | Rewrite the computation as a fused iterator pipeline (e.g. `iter().map(...).filter(...).sum()`) or remove `@prove_fused`. |
-| `KD3402` | `error` | `profiling` | Unsupported instrumentation mode or incompatible @realtime instrumentation | Use `--instrument=counts` on non-realtime workloads or keep clock/profiling calls outside `@realtime` kernels. |
-| `KD3403` | `error` | `facts` | `@assert_fact` is false for the compiled function | Change the function until the measured value satisfies the assertion, or change the assertion. `kuda facts` prints the measured values. Self-hosted compiler only. |
-| `KD3404` | `error` | `facts` | `@assert_fact` that the compiler cannot check | Use a fact, a comparison and a value from "Assert a fact" in `kudac/standalone/README.md`, on a function. Self-hosted compiler only. |
-| `KD3405` | `error` | `facts` | A `@realtime` function can block, end the program or take memory from an arena | Follow the calls in the message to the cause and move that work to a function that has no deadline. Self-hosted compiler only. |
-| `KD3406` | `error` | `facts` | `@realtime` that the compiler cannot verify | Use only `max_stack` with a number of bytes and `alloc = 0`, once, on a function. Self-hosted compiler only. |
-
-## Capabilities, Grants, Concurrency, and Security (`KD4xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD4200` | `error` | `capability` | Invalid Plan 9 capability mode | Use a valid capability mode from the lattice: `none`, `stat`, `ro`, `wo`, `rw`, `ctl`, or `exec`. |
-| `KD4201` | `error` | `capability` | Missing Plan 9 capability in uses row | Add the minimal required `uses /path:mode` row to the enclosing function signature, or remove the capability-bearing call. |
-| `KD4202` | `error` | `capability` | Capability exceeds kuda.toml manifest allowlist | Grant the minimal required `/path:mode` under `[capabilities]` in `kuda.toml`, or downgrade the function's `uses` row. |
-| `KD4210` | `error` | `capability` | Unknown capability verb or invalid interface signature | Use one of `open`, `walk`, `read`, `write`, `ctl`, `stat`, `watch`, or `clunk` with its checked signature. |
-| `KD4211` | `error` | `capability` | Missing, ambiguous, or incompatible capability schema binding | Bind to an existing schema entry with `@entry(\"name\")` whose access mode subsumes every method in the interface. |
-| `KD4212` | `error` | `capability` | Delegation widens path, mode, or verb authority | Delegate only to an equal or descendant path, a subsumed mode (e.g. `rw` to `ro`), and a subset of verbs. |
-| `KD4213` | `error` | `capability` | Capability constraint lacks a valid witness | Provide an `@entry(\"...\") impl Interface for Schema {}` binding for the schema. |
-| `KD4214` | `error` | `capability` | Statically known revoked grant use | Call `clunk(g)` after revoking instead of invoking operations on the revoked handle. |
-| `KD4215` | `error` | `capability` | Invalid delegation depth or namespace escape | Keep delegation depth at or below 8 and restrict paths inside the parent grant prefix. |
-| `KD4301` | `error` | `unsafe` | Raw pointer dereference without /unsafe/raw | Prefer safe references (`&T`) or slices (`[]T`), or explicitly declare `uses /unsafe/raw:ro` / `/unsafe/raw:rw` on the function. |
-| `KD4302` | `error` | `unsafe` | extern \"C\" call without /unsafe/ffi | Declare `uses /unsafe/ffi:ctl` on the caller or wrap the FFI call behind a small audited safe adapter. |
-| `KD4303` | `error` | `unsafe` | volatile / MMIO access without /unsafe/mmio | Declare `uses /unsafe/mmio:ro` or `uses /unsafe/mmio:rw` to isolate hardware register access in the capability row. |
-| `KD4304` | `error` | `unsafe` | Inline assembly without /unsafe/asm | Declare `uses /unsafe/asm:ctl` on the function and keep inline assembly wrapped in minimal target-gated helpers. |
-| `KD4305` | `error` | `supply_chain` | Dependency capability, budget, or @shareable regression vs kuda.lock | Inspect the capability diff printed by `kuda audit` / `--locked`, revert unexpected authority widening, or explicitly approve the change. |
-| `KD4306` | `error` | `supply_chain` | Unapproved /unsafe capability introduced in dependency | Audit the dependency's new `/unsafe/*` sites before approving the updated envelope in `kuda.lock`. |
-| `KD4401` | `error` | `security` | Constant-time timing side-channel violation | Replace secret-dependent branches, loop bounds, table indices, and `/` or `%` with branchless bitwise masks (`ct_select` / `std.pqc` primitives) and re-run `VerifyConstantTimeAfterOpt`. |
-
-## Packages, Manifests, and Lockfiles (`KD5xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD5001` | `error` | `package` | Circular package import cycle | Extract shared types or functions into a third lower-level package imported by both modules. |
-| `KD5002` | `error` | `package` | Unknown embedded module | Run `kuda doctor` to list the embedded modules. Use the correct namespace, such as `std.core` or `x.web`. |
-| `KD5003` | `error` | `package` | Imported package path not found or unsupported relative import | Use module-rooted dotted imports (for example `import myapp.storage` or `import std.wire`), check spelling, or add external dependencies under `[dependencies]` in `kuda.toml`. |
-| `KD5004` | `error` | `package` | Use of internal package outside allowed parent tree | Move the importing package beneath the parent directory of `internal/`, or expose a public wrapper package outside `internal/`. |
-| `KD5005` | `error` | `package` | Mixed package declarations in one directory | Give every `.kd` file in the same directory the same `pkg <name>` declaration, or move files for distinct packages into their own directories. |
-| `KD5010` | `error` | `package` | Lockfile verification failure | Inspect the modified files reported by the lockfile diff, revert unintended edits, or regenerate `kuda.lock` explicitly. |
-| `KD5011` | `error` | `package` | Duplicate workspace member name | Give every workspace member package a unique name in its `kuda.toml`. |
-
-## Kuda Markup `.kdm` Components (`KD6xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD6000` | `error` | `kdm` | Kuda Markup (.kdm) syntax error or duplicate component | Close every open tag, match directive braces cleanly, and give each component a unique name within the `.kdm` file. |
-| `KD6001` | `error` | `kdm` | Raw HTML inline event attribute forbidden | Replace raw `on*=\"...\"` attributes with typed `@click={handler}`, `@input={handler}`, or `@submit={handler}` bindings inside an `@island` component. |
-| `KD6002` | `error` | `kdm` | Dangerous raw HTML tag forbidden in .kdm | Remove raw executable/embedding tags; express interactivity via capability-gated `@island` components compiled to freestanding WASM32. |
-| `KD6003` | `error` | `kdm` | Unsafe URL scheme in .kdm attribute | Use safe relative paths, `https://`, `http://`, or `mailto:` URLs; dynamic URLs are also fail-closed validated by `SafeURL` during SSR. |
-| `KD6004` | `warning` | `kdm` | Accessibility or @for key requirement in .kdm | Provide `alt` text on every `<img>`, text or `aria-label` on every `<button>`, and a stable `key={item.id}` on every `@for` loop. |
-| `KD6005` | `error` | `kdm` | Unsafe or malformed CSS in .kdm <style> | Keep component CSS strictly scoped inside `<style>` with balanced braces and safe property values free of `@import`, `expression(`, `behavior:`, or script URLs. |
-| `KD6006` | `error` | `kdm` | Missing Plan 9 capability or invalid @island binding | Declare `@island` on stateful/event-handling components and add the minimal required `uses /dom/<name>:rw` (or `/nav:ctl` / path) capability row. |
-| `KD6007` | `error` | `kdm` | Cyclic reactive derived dependency graph | Break the cycle so every `derived` value depends strictly on `signal` inputs or earlier acyclic `derived` bindings. |
-| `KD6008` | `error` | `kdm` | Component formal verification failure | Inspect the reported counterexample trace or fairness lasso, add the missing state guard or transition, and keep `@fair(handler)` referencing declared handlers and `old(...)` strictly inside `@ensures(...)`. |
-| `KD6009` | `error` | `kdm` | Invalid .kd module import or call in .kdm | Ensure the imported `.kd` file exists, export the target function with an uppercase leading letter, and match the declared parameter arity. |
-| `KD6010` | `error` | `kdm` | Invalid child component prop in .kdm | Pass every required prop with a compatible type and remove unknown prop names. |
-
-## Lint and Architecture Guards (`KD7xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD7001` | `error` | `arch` | Coarse GPU boundary violation (per-iteration /gpu I/O) | Batch per-draw or per-op commands into a `FrameGraph` or `GPUCommandEncoder` and submit once outside the loop. |
-| `KD7002` | `error` | `arch` | Coarse .kdm DOM patch violation | Compute signal, derived, and FSM updates in WASM locals/globals and flush a single fused GSXM patch batch per dispatch. |
-| `KD7003` | `error` | `arch` | memfs or Plan 9 I/O inside pure code | Keep pure compiler passes, math libraries, and `@grad` functions strictly in memory; restrict `memfs` to testing, sandboxing, and `rfork` boundaries. |
-| `KD7004` | `error` | `arch` | Capability schema exceeds minimal 7-verb limits | Collapse bespoke endpoints into a shallow minimal 7-verb Plan 9 capability tree with at most one canonical `ctl` file. |
-| `KD7010` | `warning` | `lint` | Unused local variable | Remove the unused binding or prefix its name with `_` if it is intentionally discarded. |
-| `KD7011` | `warning` | `lint` | Dead branch or unreachable loop | Remove the dead loop/branch or replace the constant literal with the intended runtime condition. |
-| `KD7012` | `warning` | `lint` | Unbudgeted disk write in public function | Declare `@budget(disk_write = <size>)` on the function or call `disk.set_write_budget(<size>)` before writing. |
-| `KD7013` | `warning` | `lint` | Unverified .kdm @island component | Add `@invariant(...)` or `@eventually(...)` properties so `kuda kdm verify` can prove safety and liveness for the island. |
-| `KD7014` | `warning` | `lint` | Unused import or imported item | Remove the unused import declaration or unused item from the import list. |
-| `KD7015` | `warning` | `lint` | Assignment repeats its target (`x = x + y`) | Write the compound form, for example `x += y`. |
-| `KD7016` | `warning` | `lint` | `module` used as the package clause | Write `pkg name`. |
-| `KD7017` | `warning` | `lint` | `{name}` in a string outside a print call | Pass the string directly to `print`, `println`, `eprint` or `eprintln`, or build the text explicitly. |
-| `KD7018` | `warning` | `lint` | Call of a function marked `@deprecated` | Call the replacement that the message names. |
-
-`KD2016` to `KD2018`, `KD2415`, `KD3211` and `KD3403` to `KD3406` come from the
-self-hosted compiler, and `KD7015` to `KD7018` from its linter. `KD7015` to `KD7017` need `kuda lint --strict`.
-`KD7018` also appears in plain `kuda lint` and in `kuda check <dir>`, where it
-does not change the exit status. These codes are not in
-`frontend/diag_catalog.go`, so the count of 155 does not include them and
-`kuda explain-error` does not list them.
-
-## Verification, MIRI, Testing, and Tooling (`KD8xxx`)
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD8001` | `error` | `miri` | Undefined behavior detected by kuda miri | Fix the offending operation or guard bounds, initialization, lifetimes, and divisors before executing. |
-| `KD8002` | `error` | `miri` | Pointer provenance or aliasing violation in /unsafe/raw | Preserve disjoint mutable ownership and derive pointers only from their originating allocation. |
-| `KD8003` | `error` | `freestanding` | Freestanding call-graph stack budget exceeded or unbounded recursion | Convert unbounded recursion to iteration, reduce frame-local buffer sizes, or raise the declared `@budget(stack = ...)` ceiling. |
-| `KD8004` | `error` | `dst` | Deterministic simulation testing (DST) invariant failure | Replay the minimal `kdv1_` token with `kuda test --sim --replay=...` to isolate and fix the fault-handling bug. |
-| `KD8005` | `error` | `budget` | Loop-fuel WCET @budget(steps = N) exceeded or unproven | Bound loop trip counts explicitly or raise `@budget(steps = N)` to cover the proven worst-case path. |
-| `KD8006` | `error` | `opt_cert` | Optimizer equivalence certificate mismatch | Disable the offending optimization pass with `--no-mir-opt` and file a minimal reproducer for the optimizer divergence. |
-| `KD8101` | `error` | `durability` | Durable replay divergence | Restore the recorded step keys and order or start a new run. |
-| `KD8102` | `error` | `task` | Non-serializable @task capture | Replace borrowed data with fixed arrays or bounded @wire fields. |
-| `KD8103` | `error` | `task` | Illegal linear capture or transfer in @task | Consume the resource to produce a transferable descriptor before capture. |
-| `KD8104` | `error` | `task` | Task capability escalation | Declare the required uses and check that the parent grants them. |
-| `KD8105` | `error` | `task` | Unsupported @task entry or unresolved layout | Use one concrete @wire parameter and resolve all field and result layouts. |
-| `KD8106` | `error` | `task` | Task environment exceeds the KDT1 inline limit | Reduce the environment to at most 65,384 bytes. |
-| `KD8107` | `error` | `task` | Unprovable @task budget containment | Use positive thread and timeout limits and keep all limits within the parent budget. |
-| `KD8108` | `error` | `task` | Capability dictionary exceeds 64-bit UsesMask capacity | Remove unused capability requests or split tasks across modules. |
-| `KD8201` | `error` | `testing` | Invalid test declaration or discovery | Give each case a distinct literal description. |
-| `KD8202` | `error` | `testing` | Invalid assertion or matcher | Check the operand types and pass the arguments the matcher requires. |
-| `KD8203` | `error` | `testing` | Invalid fixture, factory, or double | Create mutable state in a setup hook for each case. |
-| `KD8204` | `error` | `testing` | Invalid capability substitution | Declare the required path and restrict access to the modes the test needs. |
-| `KD8205` | `error` | `testing` | Invalid generator, corpus, or replay | Match input types to the parameters and replay the saved example. |
-| `KD8206` | `error` | `testing` | Execution resource or budget failure | Bound the work in each case and check the configured limit. |
-| `KD8207` | `error` | `testing` | Invalid snapshot or comparison artifact | Check the saved result and regenerate it only after reviewing the change. |
-| `KD8208` | `error` | `testing` | Silent-drop contract violation | Report the unsupported node with a small example and stop compilation. |
-| `KD8210` | `error` | `testing` | Uncovered meaningful source bytes | Inspect the reported byte range and the preceding delimiter. |
-| `KD8211` | `error` | `testing` | Semantic preservation failure | Trace its source ID and retain the check or record why it was removed. |
-| `KD8212` | `error` | `testing` | Test inventory mismatch | Compare the discovered, selected and executed IDs for missing or repeated entries. |
-| `KD8213` | `error` | `tooling` | Stale snapshot targeted by tooling operation | Refresh the document and request a new edit, CodeLens, or command against the current snapshot. |
-| `KD8214` | `warning` | `tooling` | Tooling capability unavailable or incompatible | Check the reported capability, enable compatible client settings or open a valid workspace, then run kuda lsp --probe again. |
-
-## KD9xxx
-
-| Code | Severity | Category | Summary | Remediation |
-| --- | --- | --- | --- | --- |
-| `KD9000` | `error` | `backend` | Native / ftlc backend diagnostic | Inspect the attached `ftlc` message, notes, and `#line`-mapped source location to resolve the backend error. |
-
-## Example Diagnostic Inspection
-
-Common invalid patterns intentionally marked with `no_check` trigger cataloged errors before code generation:
+Every error of the compiler has a code: `KD` and four digits. This page says what each code means and what you can do about it.
 
 ```kuda no_check
-// Triggers KD4201: missing capability row
-func ReadLog(path: str) -> !usize {
-    let f = fs.open_ro(path)?
-    return fs.fsize(f)? as usize
+pkg door
+
+func area(width: i32, height: i32) -> i32 {
+    return width * height
+}
+
+func door() -> i32 {
+    return area(3, "4") // KD2015
 }
 ```
+
+```text
+kuda: sema failed (1 errors)
+door.kd:8:20: KD2015 at byte 123: type mismatch
+```
+
+The second line gives the file, line 8, column 20, the code and the reason. Here `"4"` is a text, and `area` wants a number.
+
+The compiler explains each code itself:
+
+```sh
+kuda explain-error KD2015
+```
+
+```text
+KD2015 [error] (type)
+  cause: Type mismatch
+  fix:   Change the expression type, fix the annotation, or perform an explicit cast (as T) when a conversion is intended.
+```
+
+`kuda explain-error --all` prints all codes, and `--json` prints them for a program. `kuda check --json` gives the place of each error in the same way.
+
+## The first digit
+
+| Code | About |
+| --- | --- |
+| `KD1` | Syntax |
+| `KD2` | Names, types, layout and generics |
+| `KD3` | Memory, errors, closures and promises about functions |
+| `KD4` | Capabilities |
+| `KD5` | Packages |
+| `KD6` | Kuda Markup |
+| `KD7` | Style and likely mistakes, from `kuda lint` |
+| `KD8` | Limits on stack and steps |
+
+The `KD7` codes come from `kuda lint` and are advice. Only `KD7004` also stops a build, when the `cap` block has an `impl`. All other codes on this page are errors, and an error stops the build.
+
+## Syntax and names
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD1001` | The text at this place is not Kuda | Look at the line and the one before it. Often a bracket is missing. |
+| `KD2001` | Two things have the same name | Rename one of them. |
+| `KD2002` | This name is not known, or a type after `@repr` is not a whole number | Check the spelling, declare it or import its package. |
+| `KD2004` | A struct has two fields, or an enum two variants, with the same name | Rename one of them. |
+| `KD2005` | This type is not known | Check the spelling, declare it or import its package. |
+| `KD2010` | `@target` names a target that does not exist | Use `native`, `gopkg`, `wasm32`, `ptx` or `all`. |
+| `KD2050` | Nothing uses this import | Remove it. |
+
+## Types and values
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2003` | The value of an enum variant is not a constant whole number | Write a number. |
+| `KD2006`, `KD2040` | The call has too many or too few arguments, or the data does not fit the variant of an enum | Compare it with the declaration of the function or the enum. |
+| `KD2015` | A value has a different type from the one that is needed here | Change the value or the type, or convert with `as`. |
+| `KD2016` | A function with a result can end without giving one | Add a `return` or a `fail` on every path. |
+| `KD2017` | The program reads `.val` of an optional value that may be empty | Test `.has_val` first, or use `??`. |
+| `KD2018` | A variable has no first value, and its type has no zero value | Give it a value. |
+| `KD2020` | A condition is not a `bool` | Write a comparison, such as `n != 0`. |
+| `KD2030` | The struct has no field with this name | Check the spelling. |
+| `KD2301` | A `match` does not cover every case. An arm with a condition does not count | Add the missing arms, or `_ => ...`. |
+| `KD2302` | A pattern names a variant that does not exist, or one of another enum. Or an arm is never taken, or its new name is taken already | Check the spelling and the type. Remove the arm, or choose another name. |
+| `KD2401` | A number does not fit into its type | Use a larger type or a smaller number. |
+| `KD2402` | A conversion could lose part of the value | Write it out with `as`. |
+| `KD2902` | A constant expression overflows or divides by zero | Correct the expression. |
+| `KD2415` | The program uses a part of the language that this compiler does not build yet | The message names the part. The program can be correct. Write it in another way. |
+
+## Units
+
+[Verification](/docs/verification) shows how to give a number a unit.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2101` | An operation mixes units, such as a time and a size | Use the same unit on both sides. |
+| `KD2903` | Two values with `@unit` do not match | Convert one of them before you add or compare. |
+| `KD2904` | A function such as `sin` gets a value with a unit | Divide by the unit first. |
+
+## Layout
+
+[Types and wire layout](/docs/types-and-wire) explains the attributes.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2201` | The fields do not add up to the size in `@wire` | Correct the size, or add a field for the space between. |
+| `KD2202` | A size in `@wire` is not a whole number | Write a number. |
+| `KD2203` | The compiler cannot work out the size of an enum | Check that each type in it exists and that it does not contain itself. |
+| `KD2603` | `@derive` has an unknown or repeated name | Use each name once: [Generics and traits](/docs/generics-and-traits) lists them. |
+| `KD2604` | Two fields get the same name in JSON or XML, or an attribute of a field is wrong | Correct the attribute. |
+| `KD2605` | `@derive` cannot handle the type of a field | Use another type. A struct inside needs the same `@derive`. |
+| `KD2905` | The widths of `@bits` do not fill the struct | Make them add up to the size in `@wire`. |
+| `KD2907` | A type is larger than the target allows | Use a smaller size. |
+
+## Vectors
+
+[SIMD and math](/docs/simd-and-math) explains vectors.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2410` | This type and number of lanes do not make a vector | A vector has at most 64 bytes. |
+| `KD2411` | Two vectors have different types or numbers of lanes | Make them the same. |
+| `KD2412` | `shuffle` needs one constant index for each lane | Write the numbers out, inside the range. |
+| `KD2413` | The operation does not exist for this kind of vector | Saturating arithmetic needs whole numbers. |
+| `KD2414` | The value of `--simd` does not work for this build | Use `auto` or `scalar`. |
+
+## Generics and traits
+
+[Generics and traits](/docs/generics-and-traits) has working samples.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2501` | The number of type arguments is wrong | Give one for each parameter. |
+| `KD2502` | The arguments give two different types for one parameter | Convert one of them. |
+| `KD2503` | The compiler cannot find out a type parameter | Give the variable a type. |
+| `KD2504` | A type contains itself, or a generic call never ends | Store an index in place of the value. |
+| `KD2801` | An `impl` lacks a method of the trait | Add it. |
+| `KD2802` | The type does not have the trait that is needed here | Write an `impl` for it, or import the module that has one. For `Eq` and `Ord`, use a type that has `==` or `<`. |
+| `KD2803` | A type has one name twice, or more than one `impl` fits | Declare the name once, and keep one `impl`. |
+| `KD2804` | Two `impl` blocks with `@specialize` are for the same type | Keep one. |
+| `KD2805` | A method differs from the one in the trait | Copy the line from the trait: parameters, result and `uses`. |
+| `KD2806` | A trait requires itself | Break the circle. |
+| `KD2901` | A constant argument has the wrong type, or one is missing | Compare it with the declaration. |
+| `KD2906` | A constant argument breaks the rule in `@requires` | Use a value that the rule allows. |
+
+## Memory and borrows
+
+[Memory and borrows](/docs/memory-and-borrows) explains the rules.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD3001` | An enum holds a reference | Store the value itself or an index. |
+| `KD3002` | A slice or a reference lives longer than its memory, or two that can write overlap | Let the caller give the memory, or use parts that do not overlap. |
+| `KD3003` | A handle that you must close is not closed on every path | Close it with `defer`. |
+| `KD3004` | The program uses a handle after it was closed or given away | Close it once, at the end. |
+| `KD3005` | One call gets two references to the same variable, and one can write, or the program writes to a fixed value | Pass different variables, or use `var`. |
+| `KD3006` | `@budget` is wrong, or the function needs more than it allows | Use less, or raise the limit. |
+| `KD3101` | A value of a `linear struct` is never used up | Give it to a function that takes it, on every path. |
+| `KD3102` | The program uses a value after giving it away | Use it before, or pass a reference. |
+| `KD3106` | A `drop` method allocates memory or can stop the program | Move that work into a method that you call yourself. |
+| `KD3306` | A loop changes the list that it goes through | Change the list after the loop. |
+
+## Errors
+
+[Errors and recovery](/docs/errors-and-recovery) explains results with errors.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD3201` | A `match` does not cover every error | Add the missing arms, or `_ => ...`. |
+| `KD3202` | `?` passes on an error that the function does not declare | Add it after `!`, or handle it here. |
+| `KD3203` | The program ignores a result that can be an error | Use `?` or `match`, or write `let _ = ...`. |
+| `KD3205` | `errdefer` stands in a function that cannot fail | Use `defer`. |
+| `KD3206` | Two arms handle the same error, or an arm can never run | Remove one. |
+| `KD3207` | `.context()` needs a buffer for the trace | Add `@trace(trace)` and the parameter `trace: &mut ErrorTrace`. |
+| `KD3208` | The text for `.context()` is not a fixed string | Write the text between quotes. |
+| `KD3209` | `.context()` stands in a `@realtime` function | Leave it out there. |
+| `KD3210` | The function does not declare this error, or its values are wrong | Add it after `!`, or correct the values. |
+| `KD3211` | `.err` of a result with named errors is not a number | Compare it with 0, or use `match`. |
+
+## Closures, tuples and iterators
+
+[Closures and iterators](/docs/closures-and-iterators) says what builds today.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD3301` | The parameter of a closure has no type | Write `\|x: i32\|`. |
+| `KD3302` | A closure that names a local variable leaves the function that made it | Pass it down as `&func(T) -> R`. Or name no local variable, and store it as `func(T) -> R`. |
+| `KD3303` | A closure captures a linear value or a channel | Pass it as an argument. |
+| `KD3304` | The names and the parts of a tuple do not match | Write one different name for each part. |
+| `KD3305` | A step of an iterator chain has the wrong arguments, or the chain is used twice | Correct the step, or begin a new chain. |
+| `KD3401` | The compiler cannot join the steps of a `@prove_fused` function into one loop | Use one chain, or remove the attribute. |
+
+## Tasks and channels
+
+[Concurrency](/docs/concurrency) has samples.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD3007` | A branch of `par` writes a variable that another branch uses | Give each branch its own, or use `atomic`. |
+| `KD3105` | An arm of `alt` changes a variable outside without a way back | Change it after the `alt`. |
+
+## State machines
+
+[Verification](/docs/verification) explains `@fsm`.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2701` | The enum has no `@fsm`, or its description is wrong | Name the first state and write each `@transition`. |
+| `KD2702` | A state can never be reached | Add a transition to it, or remove it. |
+| `KD2703` | A state has no way out and is not marked as an end | Add a transition, or name it in `terminal`. |
+| `KD3103` | This step from one state to the next is not allowed | Follow the transitions of the enum. |
+| `KD3104` | A value is dropped before it reached an end | Bring it to an end first. |
+
+## Promises about a function
+
+These codes say that a function does not keep what its attribute promises. [Verification](/docs/verification) explains the attributes.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD2041` | A `@deterministic` function calls one with `@fastmath` | Call another function. |
+| `KD2505` | A `@prove_elided` function still needs a check while it runs | Test the range first, with `if` or `guard`. |
+| `KD2601` | `@requires` or `@ensures` is not a condition about the parameters | Correct it. Put a longer condition in quotes. |
+| `KD2602` | A `@grad` function does not return a floating-point number, or has `uses` | Keep it a plain computation. |
+| `KD3204` | A `@no_panic` function can stop the program | Check the values first, or return an error. |
+| `KD3402` | Counting or profiling does not work with this code or these flags | Use one at a time, and not with `@realtime`. |
+| `KD3403` | An `@assert_fact` about the machine code is false | The message shows the real number. |
+| `KD3404` | An `@assert_fact` is not written correctly | Write a comparison, such as `frame_bytes <= 64`. |
+| `KD3405` | A `@realtime` function does something that it promised not to | The message names the call. |
+| `KD3406` | `@realtime` has an argument that the compiler does not know | Use `max_stack` and `alloc`. |
+| `KD4401` | A `@constant_time` function depends on a secret value | Compute without `if`, indexes or division on the secret. |
+| `KD8003` | The stack is larger than `@budget` allows, or has no limit because of recursion, or a `@no_panic` function can stop | Use less stack, or a loop in place of recursion. |
+| `KD8005` | The compiler cannot show that `@budget(steps = N)` holds | Give each loop a fixed limit, or raise `N`. |
+
+## Capabilities
+
+[Capabilities](/docs/capabilities) explains `uses`.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD4200` | This word is not a mode | Use `ro`, `wo`, `rw`, `stat`, `ctl`, `exec` or `none`. |
+| `KD4201` | The function does something that its `uses` line does not name | Add the path and mode, or remove the call. |
+| `KD4202` | The program needs a capability that `kuda.toml` does not allow | Add it to `allow` after a look at the code that needs it. |
+| `KD4301` | A raw pointer needs `/unsafe/raw` | Use a slice or a reference, or declare it. |
+| `KD4302` | A call of a C function needs `/unsafe/ffi:ctl` | Declare it in one small function. |
+| `KD4303` | Direct access to a device needs `/unsafe/mmio` | Declare it in one small function. |
+| `KD4304` | Assembly needs `/unsafe/asm:ctl` | Declare it in one small function. |
+| `KD4305` | A module asks for more than the lock file recorded | Read what changed before you accept it. |
+| `KD4306` | A module asks for an unsafe capability that nobody allowed | Read its code before you accept it. |
+
+## Grants
+
+A grant is a value that gives a function access to one entry of a `cap` block. [Capabilities](/docs/capabilities) shows one.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD4210` | A `capability` has an unknown verb or a wrong method | Use `open`, `walk`, `read`, `write`, `ctl`, `stat`, `watch` or `clunk`. |
+| `KD4211` | `@entry` does not name an entry of the `cap` block | Use the name of an entry with a mode that allows it. |
+| `KD4212` | A grant would give more rights than the one it came from | Ask for the same or less. |
+| `KD4213` | The `cap` block has no `impl` for this capability | Write `@entry(...) impl Name for Block {}`. |
+| `KD4214` | The program uses a grant after `revoke` | Only `clunk` is allowed then. |
+| `KD4215` | The path of a grant leaves its folder | Use a path below it, without `..`. |
+
+## Packages
+
+[Commands and editors](/docs/tooling) explains `kuda.toml`, the lock file and `kuda get`.
+
+| Code | What it means | What to do |
+| --- | --- | --- |
+| `KD5000` | The compiler cannot read a file, or the folder has no Kuda files | Check the path. |
+| `KD5001` | Packages import each other in a circle | Move the shared part into a third package. |
+| `KD5002` | The import does not exist here | Check the spelling. `x.browser` needs `--target=browser`. |
+| `KD5003` | The compiler does not find the package, or the path starts with `./` | Write the path from the name of the module, such as `app.storage`. |
+| `KD5004` | The package is inside an `internal` folder of somebody else | Use the public part of the module. |
+| `KD5005` | Files in one folder have different `pkg` names | Give them the same name. |
+| `KD5010` | A file differs from the lock file | Undo the change, or write the lock again. |
+| `KD5011` | Two packages or two imports have the same name | Rename one with `as`. |
+| `KD5012` | A project has more packages or settings than the compiler can hold | Split it. |
+| `KD5014` | The module is not in the cache, or in another version | Run `kuda get`. |
+| `KD5015` | `kuda audit`: a version is neither a version tag nor a commit, so its content can change | Name a tag or a commit. |
+
+`kuda explain-error` does not know `KD2603`, `KD2604`, `KD2605` and `KD5015`.
+
+## Lint warnings
+
+`KD7001` to `KD7018` come from `kuda lint`. [Commands and editors](/docs/tooling) lists what it looks for.
+
+## Codes that you will not see
+
+`kuda explain-error` knows these codes too, but this compiler does not report them:
+
+| Code | About |
+| --- | --- |
+| `KD1000`, `KD1002`, `KD1003` | Grammar, missing word, unknown unit. Mistakes of this kind are `KD1001`. |
+| `KD6000` to `KD6010` | Kuda Markup, the language of `.kdm` files. The compiler does not build them yet. |
+| `KD7002`, `KD7012` to `KD7014` | Lint rules. An import that nothing uses is the error `KD2050`. |
+| `KD8001`, `KD8002` | Undefined behavior and pointer rules, from an interpreter that is gone |
+| `KD8004`, `KD8101` to `KD8108` | Simulated runs and tasks that can continue after a crash |
+| `KD8006`, `KD9000` | Checks of the optimizer and messages of another code generator |
+| `KD8201` to `KD8212` | Messages of the older test runner. `kuda test` reports in plain words. |
+| `KD8213`, `KD8214` | Messages for editors |

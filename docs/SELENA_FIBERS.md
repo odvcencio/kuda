@@ -1,8 +1,10 @@
-# Shade a strand in Selena
+# Light hair, fur and thread
 
-Use `fiberScatter` to light hair or fur. This screen material shows one
-cylindrical strand. Each column moves across its width. Each row changes
-the elevation of the light so you can see how the highlights spread.
+`fiberScatter` computes how a thin transparent fiber scatters light. Use it in Selena, the shader language of Kuda, to shade hair, fur or thread. The same functions are in the Kuda library `std.selena`, so you can test a renderer without a GPU.
+
+## First sample
+
+This material shows one strand. Each column is a position across the strand. Each row is another height of the light, so you can see how the highlights spread.
 
 ```selena
 material Strand kind screen {
@@ -21,54 +23,57 @@ material Strand kind screen {
 }
 ```
 
-For a mesh, use the root-to-tip tangent `t`, the direction to the camera
-`v` and the direction to the light `l`. Supply finite unit vectors in a
-common coordinate system. The result is linear RGB scattering per
-steradian with the projected cosine included. Multiply it by incident
-lighting and visibility. A second surface cosine would darken grazing
-light and discard transmission from behind.
+Save it as `strand.sel` and compile it. [WEB_AND_GFX3D.md](WEB_AND_GFX3D.md#write-shaders) describes the output files.
 
-## Control the fiber
+```sh
+kuda selena --check strand.sel
+kuda selena --wgsl strand.sel
+```
+
+## The calls
+
+| Selena | Result |
+|---|---|
+| `fiberScatter(t, v, l, sigmaA, optics, h)` | Scattered light per steradian, linear RGB |
+| `fiberLobe(t, v, l, sigmaA, optics, h, order)` | The part of that light from one path |
+| `sampleFiber(t, v, xi, sigmaA, optics, h)` | A random direction in `xyz` and its probability density in `w` |
+| `fiberPdf(t, v, l, sigmaA, optics, h)` | The probability density of a direction that you chose another way |
+
+- `t` is the tangent of the strand from root to tip, `v` is the direction to the camera, and `l` is the direction to the light. All three are finite unit vectors in the same coordinate system.
+- Multiply the result by the incoming light and its visibility. It already includes the cosine of the light angle. A second cosine would darken light at a low angle and remove light that comes through from behind.
 
 | Input | Meaning |
-| --- | --- |
-| `h` | Signed offset across a camera-facing ribbon, clamped to −1 through 1. Zero crosses the center. Positive points along `cross(v,t)`. |
-| `sigmaA` | RGB absorption per fiber radius. Negative channels clamp to zero. Higher absorption darkens that channel after transmission. |
-| `optics.x` | Relative index of refraction, clamped to 1.0001 through 3. Start at 1.55 for hair. |
-| `optics.y` | Longitudinal roughness. Raising it broadens highlights along the strand. |
-| `optics.z` | Azimuthal roughness. Raising it spreads highlights around the strand. |
-| `optics.w` | Signed cuticle tilt in radians. A tilt of 0.035 is about two degrees. |
+|---|---|
+| `h` | Position across a ribbon that faces the camera, from -1 to 1. Zero is the center. Positive values lie along `cross(v,t)`. |
+| `sigmaA` | RGB absorption per fiber radius. Negative values count as zero. More absorption darkens light that passes through. |
+| `optics.x` | Relative index of refraction, 1.0001 to 3. Start with 1.55 for hair. |
+| `optics.y` | Roughness along the strand, 0.02 to 1. A higher value makes highlights longer. |
+| `optics.z` | Roughness around the strand, 0.02 to 1. A higher value spreads highlights around it. |
+| `optics.w` | Tilt of the surface scales in radians, with a sign. 0.035 is about two degrees. |
 
-Both roughness inputs clamp to 0.02 through 1. At normal incidence
-through the center, one crossing transmits `exp(-2.0*sigmaA)` before
-interface losses. To specify this transmittance directly, choose a
-positive linear RGB value `tr` at most one and use `-0.5*log(tr)`.
+A value outside a range is set to the nearest limit.
 
-## Isolate the light paths
+To choose a color, start from the light that one crossing lets through at the center. That fraction is `exp(-2.0*sigmaA)`, before losses at the surface. For a wanted linear RGB fraction `tr` above 0 and at most 1, use `sigmaA = -0.5*log(tr)`.
 
-`fiberLobe(t,v,l,sigmaA,optics,h,order)` returns one RGB contribution.
-The four contributions sum to `fiberScatter(t,v,l,sigmaA,optics,h)`.
-Each path includes its Fresnel weight and absorption.
+## Look at one light path
+
+The four paths add up to `fiberScatter`. Each path includes its reflection at the surface (Fresnel) and its absorption.
 
 | Order | Path | What it shows |
-| --- | --- | --- |
-| `0i` | R | Reflection from the outer cuticle, independent of the pigment. |
-| `1i` | TT | Transmission through the interior, visible in backlighting. |
-| `2i` | TRT | One internal reflection, with two pigment crossings. |
-| `3i` | Higher orders | All longer paths summed with a uniform azimuth. |
+|---|---|---|
+| `0i` | R | Reflection from the surface. The pigment does not change it. |
+| `1i` | TT | Light through the fiber, visible when the light is behind it |
+| `2i` | TRT | One reflection inside, so the light crosses the pigment twice |
+| `3i` | Longer paths | All other paths together, spread evenly around the strand |
 
-Other integer orders return black. For a stronger colored glint, add a
-fraction of the TRT contribution. This artistic adjustment can increase
-the total reflected energy.
+Any other order returns black. For a stronger colored glint, add a fraction of the TRT path. This is an artistic change and can add energy.
 
 ## Sample a bounce
 
-Pass four independent uniform variates as `xi: vec4`. The sampler selects a
-path according to its total RGB attenuation, then samples elevation and
-azimuth. Its `xyz` is the unit direction to trace. Its `w` is the full
-mixture density per steradian, including the other paths.
+Pass four independent random numbers from 0 to 1 as `xi`. The sampler chooses a path by its share of the RGB light, then an angle along and around the strand. The density in `w` covers all paths, not only the chosen one.
 
 ```selena
+// Part of a surface or kernel function. The inputs are the ones above.
 let s = sampleFiber(t,v,xi,sigmaA,optics,h)
 if s.w > 0.0 {
     let weight = fiberScatter(t,v,s.xyz,sigmaA,optics,h)/s.w
@@ -76,52 +81,51 @@ if s.w > 0.0 {
 }
 ```
 
-Use `fiberPdf(t,v,l,sigmaA,optics,h)` when another sampler selected the
-light direction. The density and color are separate. In particular, a
-direction with weak transmitted color can still have nonzero density.
+The density and the color are separate. A direction with little color can still have a density above zero.
 
-This model treats one circular fiber with a homogeneous absorbing core.
-Lighting between different strands requires separate visibility and
-bounce calculations. The model follows [Chiang et al. on hair and
-fur](https://media.disneyanimation.com/uploads/production/publication_asset/152/asset/eurographics2016Fur_Smaller.pdf)
-and the [hair scattering chapter of Physically Based Rendering](https://pbr-book.org/4ed/Reflection_Models/Scattering_from_Hair).
+## Use the functions in Kuda
 
-## Check a renderer
+`import std.selena` gives `FiberScatter`, `FiberLobe`, `FiberPdf` and `SampleFiber` ([source](../stdlib/selena/geometry/fiber.kd)). The arguments have the same order as in the shader.
 
-The [standalone shader](../examples/selena/fibers/sample.sel) evaluates
-eight cases, including clear and pigmented fibers, an edge hit and a view
-parallel to the tangent. To compile it from the checkout, run
+| Shader type | Kuda type |
+|---|---|
+| `vec3` directions and absorption | `selena.Vec3` |
+| `optics` and `xi` | `[4]f64` |
+| `h` | `f64` |
+| `order` | `i32` |
+| Result of the sampler | A struct with `direction` and `pdf` |
 
-```sh
-kuda selena --check examples/selena/fibers/sample.sel
-kuda selena --wgsl examples/selena/fibers/sample.sel
-kuda selena --metal examples/selena/fibers/sample.sel
-```
+## Check a GPU against the CPU
 
-Render a 256 by 256 image into linear RGBA8 with opaque writes. Preserve
-alpha and save the raw bytes without gamma correction, a display transform
-or row padding. Compare the image with the double-precision Kuda reference
-using
+1. Run the tests that need no GPU, and compile [the probe shader](../examples/selena/fibers/sample.sel).
 
-```sh
-kuda run examples/selena/fibers/check -- first.rgba
-```
+   ```sh
+   kuda test stdlib/selena/geometry
+   kuda test examples/selena/fibers/check
+   kuda selena --check examples/selena/fibers/sample.sel
+   kuda selena --wgsl examples/selena/fibers/sample.sel
+   kuda selena --metal examples/selena/fibers/sample.sel
+   ```
 
-Each case uses four eight-pixel stripes for the total scattering and PDF,
-the four path strengths, the sampled direction and PDF, and the residuals
-of the lobe sum and PDF identities. The checker allows one encoded byte
-step per channel. The residual stripe uses 4096 steps per unit of error.
+2. On your GPU, draw a 256 by 256 image in linear RGBA with 8 bits per channel. Turn blending off and keep the alpha channel.
+3. Save the raw bytes as `first.rgba`, without gamma, a display transform or padding, and compare the image.
 
-The [CPU functions](../stdlib/selena/geometry/fiber.kd) are available
-through `import std.selena` as `FiberScatter`, `FiberLobe`, `FiberPdf` and
-`SampleFiber`. The arguments follow shader order. Use `selena.Vec3` for
-vectors and absorption, `[4]f64` for optics and random samples, `f64` for
-the offset and `i32` for the order. The sampled result has `direction`
-and `pdf` fields.
+   ```sh
+   kuda run examples/selena/fibers/check -- first.rgba
+   ```
 
-Run the integration, sampling and checker tests without a GPU.
+The shader has eight cases, among them clear and pigmented fibers, a hit at the edge and a view along the tangent. Each case has four stripes that are eight pixels wide:
 
-```sh
-kuda test stdlib/selena/geometry
-kuda test examples/selena/fibers/check
-```
+1. The total light and the density.
+2. The four paths.
+3. The sampled direction and its density.
+4. The error of two sums: the paths against the total, and the density of the sampler against `fiberPdf`. One unit of error is 4,096 steps.
+
+The checker allows a difference of one step per channel.
+
+## Limits
+
+- The model is one round fiber with an even, absorbing core.
+- Light between different strands needs its own visibility and bounce calculation.
+
+The model follows [Chiang et al. on hair and fur](https://media.disneyanimation.com/uploads/production/publication_asset/152/asset/eurographics2016Fur_Smaller.pdf) and the [chapter on hair in Physically Based Rendering](https://pbr-book.org/4ed/Reflection_Models/Scattering_from_Hair).

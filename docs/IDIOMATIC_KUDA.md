@@ -1,187 +1,245 @@
 # Idiomatic Kuda Guide
 
-A concise, practical standard for humans and coding agents writing pure Kuda (`.kd`). Follow these rules across `kudac/`, `stdlib/`, `x/`, `scripts/`, and downstream packages.
+How to write Kuda that reads like the compiler and the libraries in this repository. It is for people and coding agents who write `.kd` files here or in their own packages.
 
-Kuda self-documents offline with no external files or network required: run `kuda idioms`, `kuda api idioms`, `kuda api`, or `kuda explain-error`.
+The guide is inside the compiler, so it works offline:
 
-See also: [`SPEC.md`](SPEC.md), [`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), [`NATIVE.md`](NATIVE.md), and [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md).
+```sh
+kuda idioms            # the whole guide
+kuda idioms guard      # the first section whose heading contains "guard"
+```
 
-## 1. Grouped `const (...)` Blocks & Named Constants
+`kuda api` prints short topics on the language, and `kuda explain-error KD3203` explains one diagnostic. [`SPEC.md`](SPEC.md) has the full rules.
 
-Group related constants in `const (...)` blocks instead of scattering standalone `const` lines or raw magic numbers. Name ASCII byte values instead of embedding integer codes (`47`, `10`, `61`).
+The samples are parts of files. To build one, put a line such as `pkg sample` in front of it.
 
-- `kudac/standalone/scan.kd` defines shared ASCII constants (`ByteNewline`, `ByteSlash`, `ByteEqual`, `ByteZero`, ...).
-- `kudac/standalone/pprof.kd` groups sizing constants (`PprofRingCap`, `PprofSlotWords`, `PprofSlotBytes`, `PprofHeaderWords`, `PprofLineCap`).
-- `scripts/check_policy.kd` groups its local byte constants (`ByteTab`, `ByteLF`, `ByteSlash`, `ByteZero`, `ByteNine`).
+## 1. Group and name constants
+
+Put related constants in one `const (...)` block. Give a name to every byte value and every limit; Kuda has no character literal, so `47` alone tells a reader nothing.
 
 ```kuda
 const (
     ByteNewline: u8 = 10
     ByteSlash: u8 = 47
-    ByteEqual: u8 = 61
+)
+
+func slashes(path: str) -> usize {
+    var count: usize = 0
+    for b in path {
+        if b == ByteSlash {
+            count += 1
+        }
+    }
+    return count
+}
+```
+
+Write sizes and durations with a unit, and give the constant its unit type.
+
+```kuda
+const (
+    BlockSize: Bytes = 4KiB
+    RetryDelay: Duration = 10ms
 )
 ```
 
-Use unit literals where they carry meaning (`4KiB`, `10ms`, `$2.50`) instead of bare integers.
+## 2. `guard` first, then the work
 
-## 2. `guard cond else { ... }` Early Returns
-
-Validate preconditions, bounds, and errors up front with `guard` so the happy path stays flat. The compiler also uses dominating `guard` branches to prove bounds and elide redundant checks.
+Check preconditions and errors at the top with `guard`, so the main path stays at one level of indentation. End the body with `return`, `fail`, `continue` or `break`; the compiler does not check that you do.
 
 ```kuda
-// kudac/standalone/embed.kd
-let file = fs.open_ro(path)
-guard file.err == 0 else {
-    sourceError(path, "cannot open embedded asset")
-}
-defer fs.close(file.val)
-let size = fs.fsize(file.val)
-guard size.err == 0 else {
-    sourceError(path, "cannot read embedded asset size")
-}
-guard size.val <= assetBytes.len - start else {
-    sourceError(path, "embedded asset exceeds native image limit")
-}
-```
-
-Use `defer` immediately after acquiring a resource so every early return cleans it up.
-
-## 3. `match` & Named Error Enums
-
-Model finite domains and failure modes with typed enums (`enum OpenMode : u8`, `enum PathErr`) and error unions (`T ! PathErr`). Propagate errors with `?` and fail with named variants rather than raw integers (`0`/`-1`/`9`). When wrapping OS errno codes, name them in an `enum Errno` or grouped `const (...)` block.
-
-```kuda
-// stdlib/plan9.kd
-func P9ModeAllowsWrite(mode: OpenMode) -> bool {
-    return match mode {
-        OpenMode.Read => false,
-        OpenMode.Write | OpenMode.RdWr | OpenMode.Append => true,
+func fileSize(path: str) -> !u64 uses /fs:ro {
+    let file = fs.open_ro(path)?
+    defer fs.close(file)
+    let size = fs.fsize(file)?
+    guard size > 0 else {
+        fail 22
     }
-}
-
-// stdlib/path.kd
-enum PathErr {
-    Short,
-    TooDeep,
-}
-
-func Normalize(p: []u8, mut out: []mut u8) -> []u8 ! PathErr {
-    return front(out, normalize(p, out)?)
+    return size
 }
 ```
 
-Keep `match` arms exhaustive; prefer explicit variants over catch-all `_ =>` unless intentionally discarding remaining cases.
+- Put `defer` on the line after the call that acquires the resource.
+- Use `errdefer` for a clean-up that must run only when the function fails.
+- A `guard` on an index also removes the bounds check behind it. `kuda build --proof-opt=count` prints how many checks were removed.
 
-When a value is one of several things with different data, give each variant its data instead of a struct with a `kind` and the fields of every kind. The compiler then refuses a read of data that the kind does not have.
+## 3. Enums, `match` and named errors
+
+Use an enum for a fixed set of cases, and `match` to handle them. Name each case instead of writing `_`: when someone adds a case, the compiler then reports every `match` that misses it (`KD2301`).
 
 ```kuda
-// stdlib/toml.kd
-enum Number { Integer(i64), Real(f64) }
+enum Access : u8 {
+    Read,
+    Write,
+    Append,
+}
 
-func ReadFloat(raw: []u8) -> f64 ! TomlErr {
-    return match number(raw)? {
-        .Real(x) => x,
-        .Integer(_) => {
-            fail TomlErr.Syntax
-        },
+func canWrite(access: Access) -> bool {
+    return match access {
+        .Read => false,
+        .Write | .Append => true,
     }
 }
 ```
 
-## 4. `for..in` & Compound Assignment
-
-Use `for i in 0..n` for counted loops and `for x in xs` for slice iteration. Use compound operators (`+=`, `-=`, `|=`, `&=`) for updates.
+Give a function its own error enum when callers need to tell failures apart. Return `!T` when the error is an operating-system number.
 
 ```kuda
-// stdlib/collections.kd
-for i in 0..4 {
-    total += popcount_u64(bs.words[i])
+enum PortErr {
+    Empty,
+    NotDigit,
+    TooLarge,
 }
 
-// x/turboquant.kd
-var acc: f32 = 0.0f32
-for i in 0..v.len {
-    let x: f32 = v[i]
-    acc += x * x
+func parsePort(text: str) -> u16 ! PortErr {
+    guard text.len > 0 else {
+        fail PortErr.Empty
+    }
+    var port: u32 = 0
+    for b in text {
+        guard b >= 48 && b <= 57 else {
+            fail PortErr.NotDigit
+        }
+        port = port * 10 + (b - 48) as u32
+        guard port <= 65535 else {
+            fail PortErr.TooLarge
+        }
+    }
+    return port as u16
 }
 ```
 
-Reserve `while` for loops whose index advances irregularly (e.g., skipping `/` runs in `stdlib/path.kd` or doubling stride `h = h + h` in `x/turboquant.kd`).
+Pass an error on with `?`. Take a default with `??` or `unwrap_or`. Do not return `-1` or `0` to mean "failed".
 
-## 5. Clean Type Inference & Minimal Suffixes
+When a value is one of several things with different data, give each variant its data instead of a struct with a `kind` and the fields of every kind. The compiler then refuses a read of data that the kind does not have. `stdlib/toml.kd` does this for numbers:
 
-Let inference carry obvious types from context instead of annotating redundant suffixes on every literal:
+```kuda
+enum Number {
+    Integer(i64),
+    Real(f64),
+}
 
-- Prefer `0`, `1`, `n + 1` over `0usize`, `1u64`, `0i32` when the expected type is already known from the binding, parameter, or return type.
-- Append `...u64` only when a literal exceeds `i64::MAX` (`0x7fff_ffff_ffff_ffff`) or when an untyped shift/mask expression would otherwise be ambiguous (e.g., `1u64 << shift` in `stdlib/collections.kd`).
-- Use explicit `as` casts at width boundaries; do not rely on silent narrowing.
-- Use `let` for bindings that never change and `var` only when mutated. Both `let x: T` and `var x: T` auto-zero-initialize (no `= 0` or `= null` boilerplate for zero values).
+func wholeNumber(value: Number) -> ?i64 {
+    return match value {
+        .Integer(n) => some(n),
+        .Real(_) => none,
+    }
+}
+```
 
-## 6. Explicit Plan 9 Capabilities & Least Privilege
+## 4. Loops and updates
 
-Declare the narrowest capability mode each function actually needs (`uses /fs:ro`, `uses /io/stderr:wo`) and keep `kuda.toml` allowlists minimal.
+Use `for x in xs` for elements, `for i, x in xs` when you also need the index, and `for i in 0..n` for a count. Update with `+=`, `-=`, `|=` and the other compound operators.
 
-- **Pay-only-for-what-you-use (`KD4202`, ADR-0016 §7):** For `build`, `run`, `test`, `check`, and `verify`, `kudac/standalone/runtime/modules.kd` checks manifest capabilities only on **transitively imported** packages (`cli_seen[id]`). Do not widen a package's allowlist just because an unimported sibling or dependency uses a stronger capability (e.g., `/fs:rw`).
-- Prefer `uses /fs:ro` over `/fs:rw`, and pass opaque asset names via `--embed name=path` (`kudac/standalone/embed.kd`) rather than granting general filesystem access.
-- Keep pure algorithms (`stdlib/collections.kd`, `x/turboquant.kd`) completely free of `uses` clauses.
+```kuda
+func energy(xs: []f32) -> f32 {
+    var total: f32 = 0
+    for x in xs {
+        total += x * x
+    }
+    return total
+}
+```
 
-## 7. `@realtime`, `arena`, & Zero-Alloc Discipline
+Keep `while` for loops whose step is irregular, such as a stride that doubles.
 
-Default to fixed-capacity buffers, caller-provided output slices (`mut out: []mut u8`), or scoped `arena` blocks (`arena a(64) { ... }`). Mark hard-deadline entry points with `@realtime` so the compiler verifies the call graph statically:
+## 5. Types and literals
 
-- `@realtime(max_stack = 4KiB, alloc = 0)` rejects recursion and excessive stack frames (`KD8003`).
-- It also rejects arenas, channels, `par`, `alt`, `os.exit`, prints, and capability accesses in its callee graph (`KD3405`).
-- Opt-in profiling (`--pprof` / `--instrument=pprof`) is rejected on `@realtime` functions (`KD3402`) and adds zero bytes or overhead when disabled.
+- Leave the suffix off a literal when the context gives the type: `var total: u64 = 0`, not `0u64`.
+- A literal without a context is `i64`. Above the `i64` maximum it needs a type or a `u64` suffix (`KD2004`).
+- Write `as` where a value gets narrower. The compiler refuses a silent narrowing (`KD2402`).
+- Use `let` for a value that never changes, and `var` only when you assign to it again.
+- `let x: T` and `var x: T` start at zero. Do not write `= 0` for them.
 
-## 8. Fail-Closed Error & Overflow Handling
+## 6. Ask for the smallest capability
 
-Never silently drop bytes, ignore syscall errors, truncate output, or write corrupt artifacts on failure.
+A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors. Functions that only compute need no `uses` clause; most of `stdlib/` and `x/` has none.
 
-- **Buffer & table overflow:** Track overflow explicitly and abort output instead of emitting partial data. In `kudac/standalone/runtime/pprof.kd`, `pprofOverflow` is set whenever any protobuf, gzip, string-table, or location buffer fills, and `pprofStop()` refuses to write a truncated `.pb.gz`:
+Keep the `allow` list in `kuda.toml` as short. The compiler compares it only with the packages that your program imports, so you do not need to widen it for a package that sits next to them (`KD4202`).
 
-  ```kuda
-  if pprofOverflow {
-      printText(2, "pprof: profile buffer overflow; output not written\n")
-      return
-  }
-  ```
-
-- **File writes:** Check `open` and every `write` return value (including short writes). On write failure, close, unlink any partial file, and report to stderr.
-- **Arithmetic bounds:** Check subtraction/addition against capacity *before* computing indices (`guard size.val <= assetBytes.len - start else { ... }` instead of `start + size.val <= assetBytes.len`).
-- **Stale metadata:** Never let a rebuild without `--seal` or `--facts` leave stale `.seal.json` / `.facts.json` files behind (ADR-0015 §3).
-
-## 9. Formatting & Spartan Policy Gate
-
-Before opening a PR, run both canonical checks on every change:
+To ship a file inside the program, embed it instead of opening it at run time:
 
 ```sh
-kuda fmt --check <modified-files.kd>
+kuda build --embed page=page.html -o server server.kd
+```
+
+The program reads it with `@embed_bytes("page")` or `@embed_str("page")`, and needs no `/fs` capability.
+
+## 7. Memory and `@realtime`
+
+Let the caller own the memory. Take an output slice and return the part that you filled.
+
+```kuda
+func upper(text: []u8, mut out: []mut u8) -> []u8 {
+    guard out.len >= text.len else {
+        return out[0..0]
+    }
+    for i, b in text {
+        out[i] = if b >= 97 && b <= 122 {
+            b - 32
+        } else {
+            b
+        }
+    }
+    return out[0..text.len]
+}
+```
+
+When the size is known only at run time, use an `arena name(size) { ... }` block. Everything in it is released at the end of the block.
+
+Mark code with a deadline `@realtime`. The compiler then refuses, in that function and everything it calls:
+
+- recursion, and a stack frame larger than `max_stack` (`KD8003`);
+- arenas, channels, `par`, `alt`, `os.exit`, prints and file calls (`KD3405`);
+- `--pprof` and `--instrument` builds (`KD3402`).
+
+## 8. Fail loudly
+
+Never drop bytes, cut output short or leave a broken file without saying so.
+
+The compiler refuses a call that drops the result of a fallible function in the same package (`KD3203`). It does not refuse that for a method that you wrote, a function of another package or a runtime call such as `fs.write_file`, so check those results yourself. This function removes its partial file when a step fails:
+
+```kuda
+func save(path: str, partial: str, data: []u8) -> !void uses /fs:rw {
+    errdefer fs.unlink(partial)
+    fs.write_file(partial, data)?
+    fs.rename(partial, path)?
+}
+```
+
+- When a fixed buffer fills up, record it and refuse to write the result. `kudac/standalone/runtime/pprof.kd` does this with `pprofOverflow`.
+- Compare against the space that is left. `start + size <= limit` wraps around for a large `size`; `size <= limit - start` does not, once you know that `start <= limit`.
+
+## 9. Formatting and the policy check
+
+Run both before you open a pull request in this repository. `kuda fmt --check` takes one file and exits with status 1 when the file is not in canonical form.
+
+```sh
+kuda fmt --check stdlib/path.kd
 kuda run scripts/check_policy.kd -- origin/main
 ```
 
-`scripts/check_policy.kd` enforces the Spartan pure-Kuda repository law:
-
-- **0** new `.go` files (and net Go line delta `<= 0`)
-- **0** Makefiles (`Makefile`, `makefile`, `GNUmakefile`)
-- **0** `.sh` scripts anywhere
-
-Automation lives in `build.kd` and `scripts/*.kd`.
+`scripts/check_policy.kd` compares your branch with the given base. It refuses a new `.go` file, a net growth of Go lines, a Makefile and a `.sh` script. Automation belongs in `build.kd` and `scripts/*.kd`.
 
 ## Patterns: Prefer vs Avoid
 
-| Topic | Avoid | Prefer | Repo Reference |
-| --- | --- | --- | --- |
-| ASCII bytes | `if arg[n] != 61` / `if p[i] == 47` | `const ( ByteEqual: u8 = 61; ByteSlash: u8 = 47 )` then `arg[n] != ByteEqual` | `kudac/standalone/scan.kd`, `kudac/standalone/embed.kd`, `scripts/check_policy.kd` |
-| Preconditions | Deep nested `if file.err == 0 { if size.err == 0 { ... } }` | `guard file.err == 0 else { ... }`, `defer fs.close(file.val)` | `kudac/standalone/embed.kd` |
-| Bounds math | `if start + size.val <= cap` (can overflow) | `guard size.val <= assetBytes.len - start else { ... }` | `kudac/standalone/embed.kd` |
-| Errors & enums | Magic integers `-1`, `0`, `1` with chained `if/else` | `enum PathErr { Short, TooDeep }`, `-> []u8 ! PathErr`, `fail PathErr.Short`, `match` | `stdlib/path.kd`, `stdlib/plan9.kd` |
-| Loops & updates | `var i: usize = 0; while i < 4 { total = total + f(i); i = i + 1 }` | `for i in 0..4 { total += popcount_u64(bs.words[i]) }` | `stdlib/collections.kd`, `x/turboquant.kd` |
-| Integer suffixes | `var acc: u64 = 0u64; for i in 0usize..4usize { ... }` | `var total: u64 = 0; for i in 0..4 { ... }` (`u64` suffix only above `i64::MAX` or ambiguous shifts) | `stdlib/collections.kd` |
-| Capabilities | Widening `kuda.toml` to `/fs:rw` for an unimported sibling dep | Keep `/fs:ro`; imported-only `KD4202` skips unimported deps | `kudac/standalone/runtime/modules.kd` |
-| Output slices | Allocating or using global scratch for pure transforms | Caller buffer `mut out: []mut u8`, return slice or error union | `stdlib/path.kd`, `x/turboquant.kd` |
-| Text from parts | One call or loop for each part: a digit writer, a `put` helper, `text.FormatU64` and a copy | `format(line[..], "{host}:{port}")`, then `.has_val` or `??` for a buffer that is too small | `stdlib/https.kd`, `stdlib/http.kd` |
-| Failed checks | `assert(ok)` that says nothing about the values | `assert(n == 4, "{n} of 4 rows")`, `panic("{n} is odd")` | `kudac/standalone/README.md` |
-| Overflow / I/O | Silently dropping bytes or ignoring short `write()` | Set `pprofOverflow = true`, refuse corrupt output, unlink partial file, print to stderr | `kudac/standalone/runtime/pprof.kd` |
-| Functions as arguments | A one-method struct such as `OrderI64` for each order | `less: &func(a: &T, b: &T) -> bool` and a closure at the call. Not inside `kudac/`, which the last release must build | `stdlib/sort.kd` (`SortWith`), `stdlib/collections.kd` (`TableEach`) |
-| Handlers in a table | `match` on a name in each dispatcher | A field `run: func([]u8) -> i32 uses /io/stdout:wo` | `kudac/standalone/README.md`, "Function values and closures" |
-| Repo scripts | Adding `run.sh`, `Makefile`, or Go helper tools | `kuda run scripts/*.kd`, `build.kd`, verified by `scripts/check_policy.kd` | `scripts/check_policy.kd` |
+| Topic | Avoid | Prefer |
+| --- | --- | --- |
+| Byte values | `if path[i] == 47` | `if path[i] == ByteSlash` with a named constant |
+| Preconditions | `if file.err == 0 { if size.err == 0 { ... } }` | `guard file.err == 0 else { ... }` |
+| Bounds | `start + size <= limit` | `start <= limit && size <= limit - start` |
+| Failure | `return -1` | `fail PortErr.Empty` in a function that returns `T ! PortErr` |
+| Cases | `_ => false` over an enum | one arm per case: `.Read => false` |
+| Counting | `var i: usize = 0; while i < n { ...; i = i + 1 }` | `for i in 0..n { ... }` |
+| Literals | `var total: u64 = 0u64` | `var total: u64` |
+| Output | a global buffer | `mut out: []mut u8` from the caller |
+| Capabilities | `/fs:rw` in a function that only reads | `/fs:ro` |
+| Text from parts | one call or loop for each part: a digit writer, a `put` helper, `text.FormatU64` and a copy | `format(line[..], "{host}:{port}")`, then `.has_val` or `??` for a buffer that is too small |
+| Failed checks | `assert(ok)`, which says nothing about the values | `assert(n == 4, "{n} of 4 rows")`, `panic("{n} is odd")` |
+| Functions as arguments | a struct with one method, such as `OrderI64`, for each order | a parameter `less: &func(a: &T, b: &T) -> bool`, and a closure at the call |
+| Handlers in a table | a `match` on a name in each dispatcher | a field `run: func([]u8) -> i32 uses /io/stdout:wo` |
+| Scripts | `run.sh`, `Makefile` | a `.kd` file that runs with `kuda run` |
+
+Files that show these patterns: `kudac/standalone/embed.kd` (guards and bounds), `stdlib/path.kd` (named errors and output slices), `stdlib/plan9.kd` (`match`), `stdlib/collections.kd` (loops, and `TableEach` with a function as an argument), `stdlib/sort.kd` (`SortWith`), `stdlib/https.kd` and `stdlib/http.kd` (`format`), `scripts/check_policy.kd` (a script). The [compiler manual](../kudac/standalone/README.md#function-values-and-closures) has a table of handlers.
+
+Do not use functions as arguments inside `kudac/` yet, because the last release must be able to build the compiler.

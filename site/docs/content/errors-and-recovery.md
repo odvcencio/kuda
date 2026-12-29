@@ -1,216 +1,303 @@
-# Errors, Optionals, and Deterministic Cleanup
+# Errors and recovery
 
 [[toc]]
 
-Kuda has no exceptions, no hidden stack unwinding, and no implicit heap allocations for error values. Every failure path is explicit in the function signature, unboxed inline, exhaustively checked by `match`, and paired with deterministic LIFO cleanup via `defer` and `errdefer`.
-
-## Errno Results (`!T`)
-
-Native OS, filesystem, networking, and subprocess builtins return `!T`, pairing a 32-bit `err` field (`0` on success, POSIX errno on failure) with a value `val`:
+A function that can fail says so in its signature. There are no exceptions, and the compiler tells you when you forget an error.
 
 ```kuda
-pkg errno_demo
+pkg main
 
-func ReadMagic(path: str, buf: []mut u8) -> !usize uses /fs:ro {
-    let fd: i32 = fs.open_ro(path)?
-    defer fs.close(fd)
-    return fs.pread(fd, 0, buf)?
+enum PortError {
+    Empty,
+    NotADigit(u8),
+    TooLarge(u32),
+}
+
+func parse_port(text: str) -> u16 ! PortError {
+    guard text.len > 0 else {
+        fail PortError.Empty
+    }
+    var n: u32 = 0
+    for b in text.bytes() {
+        guard b >= 48 && b <= 57 else {
+            fail PortError.NotADigit(b)
+        }
+        n = n * 10 + (b - 48) as u32
+        guard n <= 65535 else {
+            fail PortError.TooLarge(n)
+        }
+    }
+    return n as u16
+}
+
+func show(text: str) uses /io/stdout:wo {
+    match parse_port(text) {
+        Result.Ok(port) => println("port {}", port),
+        PortError.Empty => println("no port given"),
+        PortError.NotADigit(b) => println("byte {} is not a digit", b),
+        PortError.TooLarge(n) => println("{} is too large", n),
+    }
+}
+
+func main() uses /io/stdout:wo {
+    show("8080")
+    show("80a")
+    show("70000")
+    show("")
 }
 ```
 
-You can inspect `.err` and `.val` directly when handling expected errors without propagating them:
-
-```kuda
-pkg errno_inspect
-
-func RunChecked(out: []mut u8, out_len: &mut usize) -> i32 uses /proc:exec {
-    let args: [1]str = ["hello"]
-    let res = proc.run("/bin/echo", args[0..1], b"", out, out_len, 1000)
-    if res.err == 110 {
-        return -2
-    }
-    if res.err != 0 {
-        return -1
-    }
-    return res.val
-}
+```text
+port 8080
+byte 97 is not a digit
+70000 is too large
+no port given
 ```
 
-## Typed Error Unions (`T ! (A | B)`)
+`u16 ! PortError` is a `u16` or a `PortError`. `fail` returns the error. A `match` must have an arm for `Result.Ok` and for each error (`KD3201`).
 
-For domain errors richer than an integer errno, declare named error enums with unit, tuple, or struct payloads and combine them in union return types `T ! (ErrA | ErrB)`:
+## Guard
+
+`guard condition else { ... }` handles the bad case first and keeps the rest of the function at the left margin. End the block with `return`, `fail`, `break` or `continue`.
+
+:::warning
+The compiler does not check that the block leaves. If it does not, the function goes on after it.
+:::
+
+## Pass an error on
+
+`?` after a call returns the value, or leaves the function with the error. A function can join the errors of all functions it calls:
 
 ```kuda
-pkg errorset_demo
+pkg main
+
+enum ReadError {
+    Closed,
+}
 
 enum ParseError {
-    InvalidByte { offset: u32, byte: u8 }
-    MissingParameter { index: u32 }
-    UnterminatedQuote
+    BadByte(u8),
 }
 
-enum IoErr {
-    Timeout
-    Reset
+func read(n: i64) -> i64 ! ReadError {
+    guard n >= 0 else {
+        fail ReadError.Closed
+    }
+    return n
 }
 
-func LegacyErrno(x: i64) -> !i64 {
-    if x < 0 {
-        fail 22
+func parse(n: i64) -> i64 ! ParseError {
+    guard n < 100 else {
+        fail ParseError.BadByte(n as u8)
     }
-    return x
+    return n * 2
 }
 
-@budget(stack = 32KiB, alloc = 0)
-func ParseByte(x: i64) -> i64 ! ParseError {
-    guard x >= 0 else {
-        fail ParseError.InvalidByte.{ offset: 7u32, byte: 0x21u8 }
-    }
-    guard x != 99 else {
-        fail ParseError.MissingParameter.{ index: 3u32 }
-    }
-    guard x != 77 else {
-        fail ParseError.UnterminatedQuote
-    }
-    return x + 10
-}
-```
-
-### Canonical Sorting and Widening with `?`
-
-Error union sets canonicalize alphabetically regardless of declaration order. `IoErr | Errno | ParseError` and `ParseError | IoErr | Errno` produce the exact same `ir.ErrorSetDef` (`Errno|IoErr|ParseError`) with deterministic tag IDs `[1, 2, 3]`.
-
-The `?` operator automatically widens any subset error (including `!T` errno results) into a wider union return type:
-
-```kuda
-pkg errorset_widen
-
-@budget(stack = 32KiB, alloc = 0)
-func WidenAndHandle(x: i64) -> i64 ! (IoErr | Errno | ParseError) {
-    if x == 55 {
-        fail IoErr.Timeout
-    }
-    if x == -5 {
-        return LegacyErrno(-1)?
-    }
-    let v = ParseByte(x)?
-    return v * 2
+func load(n: i64) -> i64 ! (ReadError | ParseError) {
+    return parse(read(n)?)?
 }
 
-func Probe(x: i64) -> i64 {
-    let r = WidenAndHandle(x)
-    return match r {
-        Result.Ok(v) => v,
-        ParseError.InvalidByte { offset, byte } => (offset as i64) * 1000 + (byte as i64),
-        ParseError.MissingParameter { index } => 400 + (index as i64),
-        ParseError.UnterminatedQuote => 500,
-        IoErr.Timeout => 601,
-        IoErr.Reset => 602,
-        .Errno(code) => 900 + (code as i64),
+func show(n: i64) uses /io/stdout:wo {
+    match load(n) {
+        Result.Ok(v) => println("ok {}", v),
+        ReadError.Closed => println("closed"),
+        ParseError.BadByte(b) => println("bad byte {}", b),
     }
+}
+
+func main() uses /io/stdout:wo {
+    show(21)
+    show(-1)
+    show(120)
 }
 ```
 
-On the JavaScript backend, typed error sets emit zero exception-throwing `__kd$Failure` allocations, maintaining parity with `bin`, `wasm32`, `gopkg`, `portable`, and `miri`.
+```text
+ok 42
+closed
+bad byte 120
+```
 
-### With the self-hosted compiler
+The order in `(ReadError | ParseError)` does not matter. An error that is not in the list is refused with `KD3202`.
 
-The standalone Linux compiler builds typed error unions, including `match`, `?` widening, `Errno` and variants with data. The enums can come from other packages. It does not build `.context()` traces, and stops with a message that says so.
+## Error numbers
 
-When `main` returns a typed error, the exit status is the tag ID of the error type: for `main() -> i32 ! (IoErr | Errno | ParseError)`, a `ParseError` gives status 3.
-
-`kuda check` also compiles the program in memory, so `kuda check` and `kuda build` both report a missing case (`KD3201`), an error type outside the set (`KD3202`) and a repeated arm (`KD3206`), also for the result of a function in another package. See "Typed errors" in `kudac/standalone/README.md`.
-
-## Optionals (`?T`) and Coalescing (`??`)
-
-Represent absent values cleanly with `?T` (`none` when empty). Use `??` for lazy fallback evaluation: the right-hand side executes only when the left side is `none`.
+The functions for files, the network and other programs fail with a number of the system. Their result is `!T`: a `T` or an error number.
 
 ```kuda
-pkg optional_demo
+pkg main
 
-func FirstPositive(xs: []i64) -> ?i64 {
-    for v in xs {
-        if v > 0 {
-            return v
+func size(path: str) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    var buf: [64]u8
+    return fs.pread(fd, 0, buf)
+}
+
+func main() uses /fs:ro, /io/stdout:wo {
+    let found = size("/proc/self/exe")
+    println("error {}, read {} bytes", found.err, found.val)
+
+    match size("/no/such/file") {
+        Result.Ok(n) => println("{} bytes", n),
+        .Errno(code) => println("error number {}", code),
+    }
+}
+```
+
+```text
+error 0, read 64 bytes
+error number 2
+```
+
+You can look at `.err` and `.val` yourself. `.err` is 0 when the call worked, and 2 means that there is no such file. In a union the name for these numbers is `Errno`: `T ! (ParseError | Errno)`.
+
+Your own functions can use the short form too, with `fail 22`.
+
+## You cannot forget an error
+
+A call that can fail must be used. This does not build:
+
+```kuda no_check
+func save() -> !i32 {
+    return 0
+}
+
+func finish() {
+    save() // KD3203: fallible result discarded
+}
+```
+
+Handle the error, pass it on with `?`, or say that you do not care: `let _ = save()`.
+
+## Values that may be missing
+
+Use `?T` when nothing went wrong but there may be no answer:
+
+```kuda
+pkg main
+
+func first_positive(xs: []i64) -> ?i64 {
+    for x in xs {
+        if x > 0 {
+            return some(x)
         }
     }
     return none
 }
 
-func PickOrDefault(xs: []i64, fallback: i64) -> i64 {
-    return FirstPositive(xs) ?? fallback
+func main() uses /io/stdout:wo {
+    let xs: [3]i64 = [-4, 6, 8]
+    println("{}", first_positive(xs[..]) ?? 0)
+
+    let found = first_positive(xs[0..1])
+    if found.has_val {
+        println("found {}", found.val)
+    } else {
+        println("nothing positive")
+    }
 }
 ```
 
-`value.unwrap_or(fallback())` shares the same short-circuit rule as `??`. `Fid` and `Idx<T>` use the sentinel `0xffffffff` niche so `?Fid` and `?Idx<T>` stay `4 B`.
+```text
+6
+nothing positive
+```
 
-## Early Exits with `guard ... else`
+- `??` gives the value for the missing case. The right side runs only when it is needed, and it also works on a result that failed.
+- `??` binds less than any other operator, so write `(maybe ?? 1) + 2` with parentheses.
+- `maybe.unwrap_or(0)` means the same as `maybe ?? 0`.
+- To read `.val` without a test of `.has_val` is refused with `KD2017`.
 
-`guard cond else { ... }` keeps happy-path logic flat and unindented. The `else` block must exit the current path (`return`, `fail`, `break`, or `continue`):
+## Clean up
+
+`defer` runs a statement when the block ends, in the reverse order. In a loop it runs at the end of each round:
 
 ```kuda
-pkg guard_demo
+pkg main
 
-func ValidatePort(port: i32) -> i32 ! ParseError {
-    guard port > 0 && port <= 65535 else {
-        fail ParseError.MissingParameter.{ index: 0u32 }
+func main() uses /io/stdout:wo {
+    defer println("last")
+    defer println("second to last")
+    for i in 0..2 {
+        defer println("end of round {i}")
+        println("round {i}")
     }
-    return port
+    println("body done")
 }
 ```
 
-## Deterministic Cleanup: `defer` and `errdefer`
+```text
+round 0
+end of round 0
+round 1
+end of round 1
+body done
+second to last
+last
+```
 
-Every block maintains its own LIFO cleanup stack.
-
-- `defer` runs on both normal exit and error exit.
-- `errdefer` runs only on error exit (`fail`, a failed `?`, or returning a result with a nonzero error tag).
-- Using `errdefer` inside an infallible function is rejected with `KD3205`.
-- Each loop iteration has its own cleanup scope: `continue` and `break` run active `defer` handlers for that iteration (and any nested blocks exited) without triggering `errdefer` or draining outer function cleanups.
-- Return expressions evaluate before cleanup handlers run.
+`errdefer` runs only when the function leaves with an error. Use it to undo work that is half done:
 
 ```kuda
-pkg errdefer_demo
+pkg main
 
-func StepDirect(out: &mut i64) -> i64 ! ParseError {
+func build(steps: &mut i64, ok: bool) -> !i64 {
+    *steps += 1
     errdefer {
-        *out = *out + 1
+        *steps -= 1
     }
-    fail ParseError.UnterminatedQuote
+    guard ok else {
+        fail 5
+    }
+    return *steps
 }
 
-func StepPropagate(out: &mut i64) -> i64 ! (ParseError | IoErr) {
-    errdefer {
-        *out = *out + 10
-    }
-    let v = StepDirect(out)?
-    return v
+func main() uses /io/stdout:wo {
+    var steps: i64 = 0
+    let _ = build(&mut steps, true)
+    println("after success {steps}")
+    let _ = build(&mut steps, false)
+    println("after failure {steps}")
 }
 ```
 
-When `StepPropagate` propagates the failure from `StepDirect`, `out` increments first by `1` (inner handler) and then by `10` (outer handler), producing `11` in exact reverse registration order.
+```text
+after success 1
+after failure 1
+```
 
-## Caller-Buffered `.context()` Traces
+A function that cannot fail cannot have an `errdefer` (`KD3205`).
 
-Rich error diagnostics often need breadcrumb context without allocating strings on the heap. Kuda supports caller-buffered `.context()` traces using a fixed `ErrorTrace` buffer passed in by the caller.
+## An error that leaves main
 
-- Context strings must be static literals (`KD3208` rejects non-literal context text).
-- Functions adding `.context()` must bind a trace buffer (`KD3207` catches missing bindings).
-- Fixed-size traces truncate deterministically rather than overflowing memory or invoking `malloc`.
-- Inside `@realtime` functions, trace recording is automatically stripped at compile time so zero trace operations survive into hard-realtime code (`KD3209` verifies no trace survives).
+`main` can return an error too. The program then ends with a status that is not 0:
 
-## Error-Handling Diagnostics
+- With `-> !i32`, the status is the error number: `fail 7` gives 7.
+- With named errors, the status is the place of the error type in the alphabet: for `-> i32 ! (ReadError | ParseError)`, a `ParseError` gives 1 and a `ReadError` gives 2.
+
+## When the program stops by itself
+
+Some mistakes have no error value. The program prints the file and the line, and ends with status 70:
+
+- An index or a slice out of range
+- A division by zero
+- An `assert` that is false, and every `panic("text")`
+- An arena that is full. Here the message names a line of the runtime, not one of yours.
+
+[Verification](/docs/verification) shows how to find these before you run the program.
+
+## When the build stops
 
 | Code | Meaning |
 | --- | --- |
-| `KD3201` | Missing `Result.Ok` arm in exhaustive result match |
-| `KD3205` | `errdefer` used inside an infallible function |
-| `KD3206` | Duplicate error pattern in `match` |
-| `KD3207` | Missing trace buffer binding for `.context()` |
-| `KD3208` | Non-literal text passed to `.context()` |
-| `KD3209` | Trace operation survived `@realtime` specialization |
-| `KD3210` | Undeclared error set member |
+| `KD3201` | A `match` misses `Result.Ok` or an error |
+| `KD3202` | An error is not in the signature |
+| `KD3203` | A result that can fail is ignored |
+| `KD3205` | `errdefer` in a function that cannot fail |
+| `KD3206` | A `match` has the same error twice |
+| `KD3207` | `.context()` without a buffer for the trace |
 
-:::tip
-Prefer `T ! (A | B)` for library and domain APIs where callers branch on distinct failure cases, and `!T` for thin POSIX/Plan 9 wrappers that directly surface OS errno codes.
+:::note
+`.context()`, which adds a note to an error on its way up, does not build with this compiler. Put the information into a variant of your error instead, as `NotADigit(u8)` does.
 :::

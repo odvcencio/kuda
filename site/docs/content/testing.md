@@ -1,217 +1,200 @@
-# Testing, BDD Suites, and Profiling
-
-Kuda includes a built-in test runner, BDD-style suites, table-driven tests, property tests, compiled coverage, ThreadSanitizer race runs, repeatable microbenchmarks, and `pprof`-compatible profiling. No third-party test framework is required.
+# Testing and profiling
 
 [[toc]]
 
-## Writing Tests
-
-Declare standalone tests with `test "name" { ... }`. Assertion statements (`assert`, `expect`, `reject`, `matches`) live inside test bodies and are disallowed inside ordinary runtime functions by the grammar.
+A test is a block in your source. `kuda test` runs all of them, and `kuda build` leaves them out.
 
 ```kuda
-pkg audio_test
+pkg main
 
 func fold(seed: usize) -> usize {
     var value = seed
     for i in 0..4096 {
-        value = (value ^ (value >> 7)) + (i as usize)
+        value = (value ^ (value >> 7)) + i
     }
     return value
 }
 
-test "nonzero fold" {
+test "fold is never zero" {
     assert(fold(128) != 0)
+}
+
+test "fold of zero" {
+    assert(fold(0) == 1)
 }
 ```
 
-Run tests with:
-
 ```sh
-kuda test audio_test.kd
-kuda test ./...
-kuda test --sim .
-kuda test --filter nonzero audio_test.kd
-```
-
-Use `--sim` to run tests inside the deterministic simulation environment (`FaultyMemFs` + `VirtualClock`).
-
-### With the self-hosted compiler
-
-The standalone Linux compiler runs `test` blocks with `assert`. It has none of the options above, and no suites, tables, properties or benchmarks yet.
-
-```sh
-kuda test audio_test.kd
-kuda test ./audio
-kuda test --fn fold audio_test.kd
-kuda test --changed ./audio
-kuda test --list audio_test.kd
+kuda test fold.kd
 ```
 
 ```text
-PASS nonzero fold
-tests=1 passed=1 failed=0
+PASS fold is never zero
+fold.kd:16: assertion failed: fold(0) == 1
+FAIL fold of zero
+tests=2 passed=1 failed=1
 ```
 
-| Command | What it does |
-| --- | --- |
-| `kuda test FILE` or `DIR` | Runs every `test` block of the file or package, each in its own process |
-| `--fn NAME` | Runs the tests that reach the function `NAME`, directly or through other functions |
-| `--changed` | Runs the tests whose code changed since they last passed. The digests are in `.kuda/test-digests` |
-| `--list FILE` | Prints the tests and runs nothing |
+The second test is wrong on purpose. The message names the line and repeats the condition. Each test runs in a process of its own, so a failure does not stop the others.
 
-The exit status is `0` when all tests pass, `1` when a test fails, and `2` when the command line is wrong or the tests do not compile. A failure prints its source line first, for example `audio_test.kd:12: assertion failed: fold(128) == 0`.
+## Where tests live
 
-## BDD Suites, Tables, and Properties
+- In the same file as the code, as above.
+- In a file that ends in `_test.kd`, in the same folder. It starts with the same `pkg` line and can use the private names of the package.
 
-The grammar supports structured test tiers (`unit`, `integration`, `e2e`), lifecycle hooks (`before`/`after` with `each`/`all`), BDD scenarios (`given`, `when`, `then`), table-driven tests, and property-based tests:
+`kuda test .` runs the tests of the package in the current folder.
+
+## Write a good test
+
+A test has one tool: `assert`. Put a small function around a check that you repeat:
 
 ```kuda
-pkg math_suite
+pkg main
 
-func add(a: i64, b: i64) -> i64 {
-    return a + b
+func clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo
+    }
+    return if x > hi { hi } else { x }
 }
 
-unit "arithmetic basics" {
-    given "positive operands" {
-        expect(add(2, 3) == 5)
-    }
-    when "adding zero" {
-        expect(add(7, 0) == 7)
-    }
-    then "commutativity holds" {
-        expect(add(4, 9) == add(9, 4))
-    }
+struct Case {
+    x: i64,
+    want: i64,
 }
 
-table "addition cases" [
-    { a: 1, b: 2, want: 3 },
-    { a: 0, b: 5, want: 5 },
-    { a: -3, b: 3, want: 0 },
-] |row| {
-    assert(add(row.a, row.b) == row.want)
-}
-
-property "add commutes" (a: i32, b: i32) {
-    assert(add(a as i64, b as i64) == add(b as i64, a as i64))
+test "clamp" {
+    let cases: [3]Case = [Case.{ x: -5, want: 0 }, Case.{ x: 5, want: 5 }, Case.{ x: 42, want: 10 }]
+    for c in cases {
+        assert(clamp(c.x, 0, 10) == c.want)
+    }
 }
 ```
 
-| Keyword | Purpose |
-| --- | --- |
-| `test "desc" { ... }` | Standalone test block |
-| `unit` / `integration` / `e2e` | Tiered suite container |
-| `before` / `after` (`each` / `all`) | Suite setup and teardown hooks |
-| `given` / `when` / `then` | Structured BDD scenario blocks |
-| `table "desc" [ ... ] \|row\| { ... }` | Parameterized row-by-row test |
-| `property "desc" (params) { ... }` | Shrunk property-based test |
-| `assert`, `expect`, `reject`, `matches` | Test assertions |
+For a rule that must hold for all inputs, use a `verify` block instead: [Verification](/docs/verification) shows how.
 
 :::note
-Suites, tables, properties, `expect`, `reject`, `@skip`, and `@slow` run on the default runner. Compiled `--cover` mode executes `test` blocks using `assert(...)` and fails before execution if `--filter` also selects a suite, table, or property.
+Kuda has words for test suites, tables, properties and benchmarks: `unit`, `table`, `property`, `bench` and `expect`. This compiler does not run them and stops with `KD2415`. Write `test` blocks with `assert`.
 :::
 
-## Coverage and Race Detection
+## Run some of the tests
+
+| Command | What it runs |
+| --- | --- |
+| `kuda test fold.kd` | All tests of a file |
+| `kuda test .` | All tests of the package in this folder |
+| `kuda test --fn fold .` | The tests that reach the function `fold`, also through other functions |
+| `kuda test --changed .` | The tests whose code changed since they last passed |
+| `kuda test --list fold.kd` | None: it prints their names |
+
+`--changed` keeps its notes in `.kuda/test-digests`. Leave that file out of version control.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | All tests passed |
+| 1 | A test failed |
+| 2 | The command line is wrong, or the tests do not compile |
+
+## See what a function costs
+
+`kuda facts` needs no run. It reads the finished machine code:
 
 ```sh
-kuda test --cover audio_test.kd
-kuda test --coverprofile coverage.json audio_test.kd
-kuda test --race ./...
+kuda facts hello.kd
 ```
 
-- **`--cover` / `--coverprofile`**: compiles `test` blocks with `assert(...)` and records hit counts per emitted function entry and statement. The denominator is the reachable code emitted for each selected test.
-- **`--race`**: compiles and runs tests with the host C compiler's ThreadSanitizer (preferring Clang on Linux when available). Run `--race`, `--cover`, and timing benchmarks in separate passes so instrumentation never skews timings.
+```text
+   code   frame      stack  calls  checks  loops  arena  function  [system calls]
+    246     128        168      2       0      1     no  system.printText  [write]
+     73      64        240      1       0      0     no  main.main  [write]
+     58      16         32      0       0      0     no  system.sys  [write]
+     31      16         32      0       0      0     no  system.readWord  []
+functions=4 code=408 file=754 data=578904 stack=240
+```
 
-## Benchmarks and `@performance`
+`code` and `frame` are bytes. `stack` is the most that the function and everything below it can need. `checks` counts the tests for indexes, divisions and `assert`.
 
-Write automatic benchmarks (one operation per invocation) or explicit batch benchmarks taking `(b: &mut Bench)`:
+`--json` prints this as data, and `kuda build --facts` writes it next to the program. To keep a number from growing, use [`@assert_fact`](/docs/verification).
+
+## Count loops and calls
+
+A count is the same on every machine, so it is good for comparing two versions:
+
+```sh
+kuda build --instrument=counts -o counted fold.kd
+./counted
+```
+
+At its end the program prints one line for each call and loop, with the number of times it ran. [Closures and iterators](/docs/closures-and-iterators) has an example.
+
+## Find the slow part
+
+`--cpuprofile` stops the program 100 times a second and notes where it is:
+
+```sh
+kuda run --cpuprofile=cpu.pprof fold.kd
+```
+
+The file has the format of `pprof`. Open it with `go tool pprof -top cpu.pprof` or another program that reads that format. To build a program that can do this later, add `--pprof`:
+
+```sh
+kuda build --pprof -o fold fold.kd
+./fold --cpuprofile=cpu.pprof
+```
+
+## Measure a time
+
+Read the clock before and after. Use the results, so that the compiler cannot leave the work out:
 
 ```kuda
-pkg bench_demo
+pkg main
 
 func fold(seed: usize) -> usize {
     var value = seed
     for i in 0..4096 {
-        value = (value ^ (value >> 7)) + (i as usize)
+        value = (value ^ (value >> 7)) + i
     }
     return value
 }
 
-@performance(p99 = 2ms, allocs = 0)
-bench "render block" (b: &mut Bench) {
-    arena scratch(4KiB) {
-        let frame = arena.alloc_bytes(scratch, 128)
-        b.ResetTimer()
-        for i in 0..b.N {
-            b.Consume(fold(frame.len + i))
-        }
-        b.StopTimer()
+func main() uses /io/stdout:wo, /clock:ro {
+    let rounds = 20000
+    let start = clock.mono_ns()
+    var total: usize = 0
+    for i in 0..rounds {
+        total ^= fold(i)
     }
-}
-
-bench "single call" {
-    assert(fold(128) != 0)
+    let spent = clock.mono_ns() - start
+    println("{} ns for each call", spent / rounds)
+    println("checksum {}", total % 1000)
 }
 ```
 
-Rules for explicit `&mut Bench` handles:
+Run it several times and compare the middle value. Other programs on the machine change the numbers.
 
-- Execute one serial `0..b.N` loop to completion (no skipped, interrupted, or repeated loops).
-- Keep `b.ResetTimer()` and `b.StopTimer()` outside the timed loop.
-- Pass computed results to `b.Consume(...)` so dead-code elimination cannot drop the kernel.
+## Record a run and play it again
 
-### Running and Comparing Benchmarks
+A program built with `--tape` can write down everything that it reads from the system. A second run takes it all from the file, so it repeats a bug exactly, even on another day:
 
 ```sh
-kuda test --bench render --list audio_test.kd
-kuda test --bench render --count 7 --bench-time 250ms --json audio_test.kd > before.json
-kuda test --bench render --count 7 --bench-time 250ms --compare before.json --max-regression 5 audio_test.kd
-kuda test --bench render --bench-time 20000x --deadline 2666666ns audio_test.kd
+kuda build --tape -o hello hello.kd
+KUDA_RECORD=run.tape ./hello
+KUDA_REPLAY=run.tape ./hello
+kuda tape list run.tape
 ```
 
-| Flag | Behavior |
-| --- | --- |
-| `--bench REGEX` | Selects named `bench` blocks, `@bench` functions, and `bench_*` functions |
-| `--list` | Prints matched benchmarks without executing |
-| `--count N` | Number of measured serial rounds (default `5`; `--compare` requires at least `3`) |
-| `--bench-time D\|Nx` | Target duration per round or exact iteration count up to `1,000,000` |
-| `--compare FILE` | Compares schema, host, target, compiler, and case ID against baseline JSON |
-| `--max-regression PCT` | Fails only when median slowdown exceeds threshold and every current round is slower than every baseline round |
-| `--deadline DUR` | Measures individual operations after throughput rounds; fails on a single miss |
-| `--target bin\|gopkg\|wasm32` | Runs automatic benchmarks across targets (explicit timers require `bin`) |
+```text
+hello, kuda
+hello, kuda
+0 start result=1 bytes=8 args=1 vars=0
+1 write result=11 bytes=0
+2 write result=1 bytes=0
+3 exit_group result=0 bytes=0
+calls=3 bytes=8 tape=192 platform=linux/amd64 exit=0
+```
 
-:::tip
-A 128-frame audio buffer at 48 kHz gives roughly `2.667 ms` per block. Always leave headroom for the rest of the audio graph, and note that sampled percentiles cannot substitute for a hard deadline proof.
+The `start` line has the number of arguments and of environment variables, and the bytes that they take. A tape keeps only the variables that your program names, as in `os.env("HOME")`. `kuda tape diff a.tape b.tape` finds the first difference between two runs.
+
+:::warning
+A tape holds every byte that the program read, and the values of the variables that it names. Treat it like the data in it, and do not share one that may hold a password.
 :::
-
-## Profiling (`kuda run --profile`)
-
-Record a single profile per invocation using standard compressed `pprof` output with full Kuda source locations:
-
-```sh
-kuda run --cpuprofile app.pprof main.kd
-kuda run --profile realtime=callbacks.pprof main.kd
-kuda test --bench render --memprofile memory.pprof audio_test.kd
-go tool pprof -top cpu.pprof
-go tool pprof -list=fold cpu.pprof
-go tool pprof -top -diff_base before.pprof after.pprof
-go tool pprof -http=localhost:8080 cpu.pprof
-```
-
-| `--profile KIND=FILE` | What the Native Worker Records |
-| --- | --- |
-| `cpu` | CPU timer samples of Kuda call stacks |
-| `allocs` | Allocation count and cumulative bytes (`--memprofile` selects this) |
-| `arena` | Arena allocation count, cumulative bytes, and peak offset |
-| `heap` | Direct heap allocations still live at exit on Linux |
-| `stack` | Instrumented stack depth at Kuda call sites (diagnostic estimate) |
-| `fiber`, `steal`, `block` | Fiber dispatches, successful work steals, and park/reschedule times |
-| `cap`, `gpu` | Bytes and elapsed nanoseconds in Plan 9 reads/writes (`/gpu` for `gpu`) |
-| `realtime` | Individual operation durations or `@performance` callback samples |
-
-The observer captures up to **32,768 events** with up to **32 frames** each. Always inspect the reported dropped count. Regular release builds emit zero observation hooks.
-
-## Editor and MCP Integration
-
-- **VS Code**: enable workspace trust and `kuda.workspace.trusted` to unlock **Bench** and **Profile CPU** code lenses over the current file snapshot. Inline CPU hints expire as soon as the source changes.
-- **MCP**: start `kuda mcp --workspace . --allow-benchmarks` only for trusted workspaces. The `kuda_benchmark` tool accepts a workspace-relative `.kd` path, exact benchmark name, and optional profile kind, returning JSON timings and hotspots with no shell command or arbitrary output path.

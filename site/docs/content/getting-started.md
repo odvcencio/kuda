@@ -1,224 +1,239 @@
-# Getting Started with Kuda
+# Getting started
 
 [[toc]]
 
-Kuda is a zero-GC systems, web, 3D, scientific, and formal-verification language built around Plan 9 capability discipline and a single Typed MIR. One source tree compiles to native binaries (`bin`, via `ftlc`, `zig cc`, `clang`, or `gcc`), pure-Go `portable` binaries, `gopkg` dual-mode Go packages, freestanding `wasm32` modules, minified `@target(js)` ES modules, and CUDA PTX compute kernels.
+Kuda is a language for programs that you want small, fast and easy to reason about: servers, command-line tools, numeric code and graphics. In this chapter you install it, write a program, run a script and start a project.
 
-This guide walks from installation through creating a project, configuring `kuda.toml`, building a `1,280 B` static ELF binary, running the daily toolchain loop, and writing single-file executable KudaScripts.
-
-## Install and Verify the Toolchain
-
-Build the `kuda` CLI from source using Go 1.25 or later, then verify every detected backend and optional C compiler with `kuda doctor`.
-
-```sh
-git clone https://github.com/odvcencio/kuda.git
-cd kuda
-GOWORK=off go build -o kuda ./cmd/kuda
-./kuda version
-./kuda doctor
-```
-
-`kuda version` prints the active compiler release (`kuda 0.11.0`, Delta Andromedae). `kuda doctor` checks available host C compilers (`ftlc`, `zig`, `clang`, `gcc`), Go toolchain support, and target availability.
-
-| Command | Purpose |
-| --- | --- |
-| `kuda version` | Print compiler version and optional release revision |
-| `kuda doctor` | Probe host compilers, linkers, and target backends |
-| `kuda new <name>` | Scaffold a new project directory with `kuda.toml` and starter files |
-| `kuda init` | Initialize `kuda.toml` inside an existing directory |
-| `kuda help` | Show the complete CLI command reference |
-
-:::tip
-For static zero-libc Linux binaries down to `1,280 B`, install `ftlc` alongside `kuda`. When `ftlc` is absent, `kuda build` (`--target=bin`) automatically falls back to `zig cc`, `clang`, or `gcc`, and `--cc=native` or `--cc=portable` builds cross-platform binaries with no C compiler at all.
-:::
-
-## Create a Project
-
-Scaffold a project with `kuda new`:
-
-```sh
-kuda new hello_cell
-cd hello_cell
-```
-
-Kuda uses a flat Go-style package layout. One directory equals one package, test files end in `*_test.kd` and are excluded from production builds, and mixing different `pkg` declarations in the same directory is rejected with `KD5005`.
-
-```text
-hello_cell/
-├── kuda.toml
-├── kuda.lock
-├── main.kd
-└── main_test.kd
-```
-
-Exports use pure Go capitalization visibility with zero visibility keywords. An identifier starting with an uppercase letter (`Open`, `Header`, `ReadFrame`) is exported from its package. An identifier starting with a lowercase letter (`parse_len`, `slot`) is private to its package. Packages placed under an `internal/` directory can only be imported by sibling or descendant packages rooted at the parent of `internal/` (`KD5004`).
-
-:::warning
-Kuda has no `pub` keyword and rejects legacy `fn`, `let mut`, and `::` path syntax at parse time. Always write `func`, `var` or `mut` bindings, and dotted `.` paths.
-:::
-
-## The `kuda.toml` Manifest Schema
-
-`kuda.toml` lives at the module root. Commands such as `kuda build`, `kuda check`, `kuda run`, and `kuda verify` walk upward to find the nearest `kuda.toml`, so running commands from subdirectories works seamlessly.
-
-```toml
-[package]
-name = "hello_cell"
-version = "0.1.0"
-edition = "2026"
-
-[dependencies]
-shimu = { path = "../shimu" }
-codec = { path = "../codec", caps = ["/fs/data:ro"], pure = false }
-
-[capabilities]
-allow = ["/fs/data:ro", "/io/stdout:wo", "/proc:exec"]
-
-[targets]
-enabled = ["bin", "wasm32"]
-
-[profile]
-opt = "O3"
-```
-
-### Manifest Sections
-
-| Table | Key | Description |
-| --- | --- | --- |
-| `[package]` | `name`, `version`, `edition`, `src_dir` | Module identity, semver version, edition (`"2026"`), optional source root |
-| `[workspace]` | `members` | List of member directory paths for multi-package workspace builds |
-| `[dependencies]` | `path`, `version`, `caps`, `pure`, `unsafe`, `max_arena` | Local path or versioned dependencies with default-deny capability and arena ceilings |
-| `[capabilities]` | `allow` | Module-wide Plan 9 capability allowlist (`KD4202` rejects functions exceeding it) |
-| `[targets]` | `enabled` | Target names enabled for builds (`bin`, `wasm32`, `gopkg`, `portable`, `js`, `ptx`) |
-| `[profile]` | `opt` | Default optimization profile applied to builds |
-
-:::note
-Quoted relative imports are rejected with `KD5003`. Use module-rooted dotted imports such as `import std.math` or `import shimu.net.http`, and keep every resolved path inside the module root or declared dependency directories.
-:::
-
-## Build the `1,280 B` `hello_cell` Binary
-
-A minimal Kuda program with no ambient OS I/O or optional runtimes compiles to a static `1,280 B` ELF binary via `ftlc`:
+Here is a whole program:
 
 ```kuda
 pkg main
 
-func main() -> i32 {
-    return 0
+func main() uses /io/stdout:wo {
+    println("hello, kuda")
 }
 ```
 
-Compile and inspect the build receipt (`bin` is the default target, and `-o` infers `.wasm`, `.js`, and `.ptx` automatically):
+```text
+hello, kuda
+```
+
+`uses /io/stdout:wo` says that `main` may write to standard output. Every function in Kuda declares what it may touch, and the compiler checks it. Leave that part out, and the program does not build:
+
+```text
+hello.kd:4 near '(': KD4201 missing capability: main needs /io (stdout) in uses
+```
+
+## Install Kuda
+
+Kuda is one program, `kuda`. It needs no C compiler, linker, assembler or Go. The release archives are for Linux: `kuda-selfhost-linux-amd64.tar.gz` and `kuda-selfhost-linux-arm64.tar.gz`, from the [Kuda repository](https://github.com/odvcencio/kuda).
+
+1. Unpack the archive and go to its folder.
+2. Check the files with `sha256sum`.
+3. Put the folder `bin` on your `PATH`.
+4. Check that the compiler starts.
 
 ```sh
-kuda build -o dist/hello_cell .
-kuda build --target=bin -o dist/hello_cell .
-ls -lh dist/hello_cell
-kuda verify-receipt dist/hello_cell dist/hello_cell.kdreceipt.json
+tar -xzf kuda-selfhost-linux-amd64.tar.gz
+cd kuda-selfhost-linux-amd64
+sha256sum -c SHA256SUMS
+export PATH="$PWD/bin:$PATH"
+kuda version
+kuda doctor
 ```
 
-Kuda tree-shakes every optional runtime subsystem (Plan 9 namespace mounts, string helpers, networking, durable filesystem, atomics, subprocess execution, 128-bit math helpers, and fiber scheduling) unless the reachable call graph actually uses it. As a result, `hello_cell` emits zero heap allocations (`"allocates": null`), zero optional runtimes, and a byte-for-byte reproducible `1,280 B` static ELF.
+`kuda doctor` shows the version, the platform, the folder for downloaded modules and whether `git` is there.
 
-In `examples/hello_cell.kd`, `println` calls do not declare `uses /io/stdout:wo`, so default release builds elide them to keep `os_io=false` and the exact `1,280 B` binary size. Pass `--debug` (or add `uses /io/stdout:wo` to `main`) when you want stdout emitted in release builds.
-
-Cross-compile multiple OS/arch artifacts in a single invocation with `--platform`, or infer `wasm32` from the output extension:
-
-```sh
-kuda build --platform=linux/amd64,darwin/arm64,windows/amd64 -o dist/app .
-kuda build --platform=all -o dist/app .
-kuda build -o dist/hello_cell.wasm .
-```
-
-## Reproducible Builds and `kuda.lock` v2
-
-Kuda locks source hashes, manifests, dependency capabilities, and stdlib digests in `kuda.lock` (v2). Run `kuda lock` to record or refresh the lockfile, `kuda audit` to verify dependency capability ceilings (`KD4305` and `KD4306`), and pass `--locked` on CI builds to fail closed on any drift (`KD5010`).
-
-```sh
-kuda lock
-kuda audit
-kuda build --locked --target=bin -o dist/app .
-```
-
-Packaged `.kdmod` archives support Ed25519 and hybrid `ed25519+wots-sha256` signatures via `kuda mod pack` and `kuda mod verify`. Incremental builds store content-addressed artifacts inside `.kuda/cache/` keyed by compiler version (`kuda-0.11.0`, cache schema `v7`), target, pointer width, manifest digest, and source hashes. Pass `--no-cache` whenever you want a clean build from scratch.
-
-## Daily CLI Loop
-
-Most projects use a tight six-command workflow:
-
-```sh
-kuda fmt --check .
-kuda check .
-kuda lint .
-kuda test .
-kuda verify --fusion .
-kuda build --target=bin -o dist/app .
-```
-
-| Command | Role in the Loop |
-| --- | --- |
-| `kuda fmt [--check]` | Format `.kd` source files deterministically (`--check` exits non-zero on drift) |
-| `kuda check` | Run full type, ownership, borrow, and capability checking |
-| `kuda lint` | Audit architectural and style rules (`KD7001`–`KD7014`) |
-| `kuda test` | Execute built-in `test`, `unit`, `integration`, `table`, `property`, and `bench` suites |
-| `kuda verify [--fusion]` | Verify `@realtime`, contracts, `@fsm`, budgets, constant-time rules, and loop-fusion proofs |
-| `kuda explain --line N --json` | Inspect `@wire` layouts, capability rows, and fusion proofs without executing user code |
-| `kuda build` | Optimize Typed MIR and emit target output plus deterministic v2 `.kdreceipt.json` |
-| `kuda run` | Compile (with caching) and execute a project or single-file script |
-
-Use `kuda build --explain --instrument=counts --receipt out.kdreceipt.json` to attach proof explanations and deterministic saturating execution counters during profiling. Pass `--profile-out run.json` to `kuda run` to write counter measurements separately from the deterministic build receipt.
-
-## Single-File KudaScript (`#!/usr/bin/env -S kuda run`)
-
-For automation, build helpers, and CLI filters, Kuda supports executable single-file scripts that omit `pkg main`. Add a shebang line at the top, mark the file executable (`chmod +x hello.kd`), and run it directly.
-
-```kuda
-#!/usr/bin/env -S kuda run
-
-func main() -> i32 uses /io/stdout:wo, /io/stdin:ro {
-    let arg: str = if os.argc() > 1 { os.argv(1) } else { "none" }
-    arena scratch(4KiB) {
-        let data: []u8 = io.read_stdin(scratch)
-        let text: str = str.from_bytes(data)
-        println("arg={} stdin={} len={}", arg, text, data.len)
-    }
-    return 0
-}
-```
-
-Execute it with piped input and command-line arguments:
-
-```sh
-chmod +x hello.kd
-printf 'stream-payload' | ./hello.kd delta
-```
-
-You can also pipe a script straight from stdin using `-`:
-
-```sh
-printf 'func main() -> i32 uses /io/stdout:wo { println("FROM_STDIN"); return 0; }\n' | kuda run --no-cache -
-```
-
-### Script Cache and Capabilities
-
-Kuda compiles scripts into native ELF binaries stored with mode `0700` inside `KUDA_SCRIPT_CACHE` (or the default user cache directory). Warm invocations reuse the exact cached binary without recompiling. Even inside single-file scripts, capability rules fail closed: reading stdin uses an `arena` buffer and `io.read_stdin(scratch)`, writing stdout requires `uses /io/stdout:wo`, and executing external binaries without a shell requires `uses /proc:exec` with `proc.run`.
-
-```kuda
-#!/usr/bin/env -S kuda run
-
-func main() -> i32 uses /proc:exec, /io/stdout:wo {
-    let args: [1]str = ["kuda-script"]
-    var out: [256]u8
-    var out_len: usize = 0
-    let res = proc.run("/bin/echo", args[0..1], b"", out[0..256], &mut out_len, 2000)
-    if res.err != 0 {
-        return res.err
-    }
-    let text: str = str.from_bytes(out[0..out_len])
-    println("exit={} out={}", res.val, text)
-    return 0
-}
-```
-
-:::note
-Single-file scripts can also import `std.*` and `x.*` modules directly (for example `import ( x.web )`). The CLI detects those imports and automatically routes the script through the package resolver.
+:::tip
+You can also copy `bin/kuda` alone to a folder that is on your `PATH`. The standard library is inside the program.
 :::
+
+## Write your first program
+
+Save the program from the top of this page as `hello.kd`, then run it and build it:
+
+```sh
+kuda run hello.kd
+kuda build -o hello hello.kd
+./hello
+wc -c hello
+```
+
+```text
+hello, kuda
+hello, kuda
+754 hello
+```
+
+The built program is one static file for Linux. It loads no libraries, not even the C library. To build for another system, add `--platform`, for example `--platform=darwin/arm64`. [Compilation targets](/docs/targets) lists all of them.
+
+## Write a script
+
+A script is a file that you start by its name. Its first line names the program that runs it:
+
+```text
+#!/usr/bin/env -S kuda run
+```
+
+Save that line as `greet.kd`, and put this program below it. A script needs no `pkg` line.
+
+```kuda
+func main() uses /io/stdout:wo {
+    if os.argc() < 2 {
+        println("usage: greet.kd <name>")
+        return
+    }
+    println("hello, {}", os.argv(1))
+}
+```
+
+```sh
+chmod +x greet.kd
+./greet.kd Ada
+```
+
+```text
+hello, Ada
+```
+
+`kuda run` compiles the script in memory each time and then starts it. There is no cache to clear.
+
+### Read standard input
+
+This script counts lines, like `wc -l`. An arena is a block of memory with a size that you choose. Kuda frees it at the end of the block.
+
+```kuda
+func main() uses /io/stdin:ro, /io/stdout:wo {
+    var lines = 0
+    arena scratch(64KiB) {
+        let text = io.read_stdin(scratch)
+        for b in text {
+            if b == 10 {
+                lines += 1
+            }
+        }
+        println("{} lines, {} bytes", lines, text.len)
+    }
+}
+```
+
+```sh
+printf 'one\ntwo\n' | kuda run lines.kd
+```
+
+```text
+2 lines, 8 bytes
+```
+
+### Start another program
+
+`proc.run` starts a program without a shell, so a space or a `$` in an argument has no special meaning. It needs the permission `/proc:exec`.
+
+```kuda
+func main() uses /proc:exec, /io/stdout:wo {
+    let args: [1]str = ["from echo"]
+    var out: [256]u8
+    var n: usize
+    let status = proc.run("/bin/echo", args, b"", out, &mut n, 2000) ?? -1
+    print("status {}: {}", status, out[0..n].as_str())
+}
+```
+
+```text
+status 0: from echo
+```
+
+The arguments are the program, its arguments, its standard input, a buffer for its output, a place for the length of the output, and a time limit in milliseconds.
+
+## Start a project
+
+`kuda new` makes a folder with a manifest and a program:
+
+```sh
+kuda new hello
+cd hello
+kuda run .
+```
+
+```text
+created kuda project "hello" in hello
+hello from kuda
+```
+
+`kuda init` does the same in the folder where you are. The manifest is `kuda.toml`:
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2026"
+
+[capabilities]
+allow = ["/io/stdout:wo"]
+```
+
+The list `allow` is an upper limit for the whole project. A program that needs more is refused with `KD4202`. When you give your program a new permission, add it here too.
+
+One folder is one package:
+
+- All files of a folder start with the same `pkg` line. A different name is the error `KD5005`.
+- A name that starts with a capital letter, such as `ReadFrame`, can be used from other packages. Any other name is private to its folder.
+- A folder called `internal` can only be imported from inside the folder that holds it (`KD5004`).
+- Files that end in `_test.kd` hold tests. `kuda build` skips them.
+
+### Add a test
+
+Save this as `math_test.kd` next to `main.kd`, and run `kuda test .`:
+
+```kuda
+pkg main
+
+test "two and two" {
+    assert(2 + 2 == 4)
+}
+```
+
+```text
+PASS two and two
+tests=1 passed=1 failed=0
+```
+
+### Add a dependency
+
+Name a module and its version in `kuda.toml`, and let `kuda get` fetch it:
+
+```toml
+[dependencies]
+deltadb = "github.com/odvcencio/deltadb@v0.5.0"
+```
+
+```sh
+kuda get
+```
+
+Builds never use the network. They read the module from the cache and stop with `KD5014` if it is not there. [Commands and editors](/docs/tooling) covers local copies, private modules and the lock file.
+
+## The daily loop
+
+| Command | What it does |
+| --- | --- |
+| `kuda fmt main.kd` | Print the file in the standard format |
+| `kuda fmt --check main.kd` | Print nothing, and fail if the format differs |
+| `kuda check .` | Report errors, and write no program |
+| `kuda lint .` | Report code that is allowed but doubtful |
+| `kuda test .` | Run the `test` blocks |
+| `kuda verify .` | Look for input that breaks a rule, such as an index out of range |
+| `kuda run .` | Build the program and start it |
+| `kuda build -o hello .` | Write the program to a file |
+
+Each of them takes one file, and all but `fmt` also take a folder. When a message has a code such as `KD4201`, ask for its meaning:
+
+```sh
+kuda explain-error KD4201
+```
+
+## Where to go next
+
+- [Language tour](/docs/tour) shows the language in one page.
+- [Capabilities](/docs/capabilities) explains the words after `uses`.
+- The [playground](/playground) runs Kuda without an installation.

@@ -1,57 +1,84 @@
 # Contributing to Kuda
 
-Thank you for contributing to Kuda (`δ&`). Every change should preserve Kuda's core invariants: zero-GC default execution, strict Plan 9 capability safety, reproducible multi-target lowering, and minimal dependency footprint.
+This page is for people who change the compiler, the library or the docs in this repository. It says what you need, how to build and test a change, and which rules every change follows. [AGENTS.md](AGENTS.md) holds the same rules in more detail.
 
-## Developer Setup
+## What you need
 
-### Prerequisites
+- A Linux/amd64 machine and Git.
+- A `kuda` binary. The [README](README.md) says how to install one. The compiler is written in Kuda, so it takes a compiler to build the compiler.
 
-- **Go** `1.26.11` or newer (for the frozen Stage-0 host bootstrap)
-- **Dependencies** (zero `replace` directives in `go.mod`):
-  - `github.com/odvcencio/gotreesitter v1.0.0-rc.4`
-  - `github.com/odvcencio/cells v0.5.0`
-  - `m31labs.dev/mdpp v0.6.3`
-- **Optional toolchain binaries** (auto-discovered via env vars, `PATH`, and standard user install paths):
-  - `ftlc` (`$FTLC`, `PATH`, `~/.local/bin/ftlc`, or `~/.ftlc/bin/ftlc`) — required for `bin` (`c23`), `gopkg` AVX2 `.s`, `cellrun`, `selfhost`, and `kudac` C23 parity checks
-  - `node` (`$KUDA_NODE`, `$NODE`, `PATH`, or latest `~/.nvm/versions/node/*/bin/node`) — required for WASM32/JS runtime parity tests
-  - `naga` (`PATH` or `~/.cargo/bin/naga`), `glslangValidator`, `spirv-val`, `libvulkan.so.1` — required for live Vulkan & shader validation tests
+Nothing else is needed to build and check the compiler. Some test suites use more tools, for example Bubblewrap, or QEMU for Linux/arm64 programs. The comment at the top of each suite in `scripts/` says what it uses.
 
-Verify your local environment with:
+## Build and check a change
+
+Run these from the top folder of a checkout. `KUDA_BIN` must be an absolute path.
+
+1. Point `KUDA_BIN` at a compiler that you trust.
+
+   ```sh
+   export KUDA_BIN="$(command -v kuda)"
+   ```
+
+2. Build the compiler from your sources. This compiles it twice, compares the two results byte for byte, and writes `dist/kuda`.
+
+   ```sh
+   "$KUDA_BIN" run build.kd -- build
+   ```
+
+3. Check each file and package that you changed.
+
+   ```sh
+   dist/kuda fmt --check stdlib/text.kd
+   dist/kuda check kudac/standalone
+   ```
+
+4. Run the suites that cover the change. Most suites in `scripts/` take the path of the compiler to test.
+
+   ```sh
+   dist/kuda run scripts/test_kudac_cli.kd -- "$PWD/dist/kuda"
+   ```
+
+5. Check the repository rules against the branch that you will merge into. The last line must start with `check_policy: PASS`.
+
+   ```sh
+   dist/kuda run scripts/check_policy.kd -- origin/main
+   ```
+
+If you changed the compiler or its runtime, also run the isolated rebuild. It needs Bubblewrap.
 
 ```sh
-kuda run build.kd -- doctor
+KUDA_BIN="$PWD/dist/kuda" dist/kuda run build.kd -- bootstrap
 ```
 
-## Coding & Repository Rules
+`kuda run build.kd -- help` lists the other tasks. [How the compiler builds itself](docs/SELF_HOSTING.md) explains the rebuild.
 
-0. **No new Go code, no Makefiles, no shell scripts**: Zero new `.go` files, zero net Go line growth (`go_added <= go_deleted`), zero Makefiles, and zero shell scripts. Implement all new features and automation in pure Kuda (`kudac/*.kd`, `stdlib/*.kd`, `x/*.kd`, `build.kd`, `scripts/*.kd`). See [`AGENTS.md`](AGENTS.md) section 0 for the strictly bounded exceptions.
-1. **No root `gotreesitter/grammars` catalog imports**: Never import `github.com/odvcencio/gotreesitter/grammars` in production or test code. Import only `grammar.Blob()` (`grammar/kuda.bin`) or standalone single-language grammars (`gotreesitter/grammars/{cobol,fortran,lean}`).
-2. **No host-specific paths or machine names**: Never commit absolute home paths (`/home/...`), temporary scratch paths, or local hostnames. Resolve external tools via env vars, `PATH`, or user-home relative fallbacks.
-3. **Document every `KDxxxx` diagnostic code**: Every diagnostic code emitted under `frontend/`, `pkg/`, `check/`, `emit/`, `kdm/`, or `lint/` uses the `KDxxxx` prefix and must have a matching catalog entry in `frontend/diag_catalog.go` (enforced by `frontend/diag_catalog_test.go`).
-4. **Pure Kuda identifiers**: Use `kd_` / `_kd_` / `__kd_` / `KD_` prefixes for emitted C23/WASM runtime symbols.
-5. **No stray artifacts**: Keep compiled binaries, `.ppm`, `.spv`, `.kuda/`, `.slsa.json`, `.cdx.json`, and `node_modules` out of git.
+### Which suite covers what
 
-## Required Verification Gates
+| You changed | Start with |
+| --- | --- |
+| Rules of the checker | `test_kudac_verdict.kd`, `test_kudac_errors.kd` |
+| The code generator | `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_mir.kd` |
+| Commands and flags | `test_kudac_cli.kd`, `test_kudac_tools.kd` |
+| The formatter | `test_kudac_fmt.kd` |
+| The editor and agent servers | `test_kudac_native_serve.kd` |
+| `std` modules | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_tls.kd` |
+| Seals and the sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
+| Tasks, channels and the network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
+| Another platform | `test_kudac_arm64.kd`, `test_kudac_darwin.kd`, `test_kudac_windows.kd` |
 
-Run all commands with `GOWORK=off` from the repository root:
+## Rules for every change
 
-```sh
-# Enforce the pure-Kuda policy (0 new .go, net <= 0, 0 Makefiles, 0 shell scripts)
-kuda run scripts/check_policy.kd -- origin/main
+1. **Kuda only.** Add no `.go` file, no Makefile and no shell script. Automation goes into `build.kd` and `scripts/*.kd`. `check_policy.kd` enforces this.
+2. **No host paths.** Commit no home folder, temporary path or machine name. Find tools through environment variables or `PATH`.
+3. **Document each error code.** A new `KDxxxx` code needs an entry in the catalogue in `kudac/standalone/tools.kd`, so that `kuda explain-error` can describe it.
+4. **No build output.** Keep programs, images, shaders, `.kuda/` and `node_modules` out of Git.
+5. **Keep the security checks.** Do not widen a capability list or weaken a check to make a test pass.
+6. **Update the docs.** Change the pages under `docs/`, the READMEs and `CHANGELOG.md` together with the code.
 
-# Static checks (both pure-Go and CGo paths)
-kuda run build.kd -- vet
+Code style is in [Idiomatic Kuda](docs/IDIOMATIC_KUDA.md); `kuda idioms` prints it.
 
-# Full race-detector test suite (all packages)
-kuda run build.kd -- test-race
+## Open a pull request
 
-# Self-hosting Stage-1 -> Stage-2 -> Stage-3 fixed-point check
-kuda run build.kd -- bootstrap
+The [pull request template](.github/pull_request_template.md) asks what changed and why, which rules and platforms it touches, which commands you ran with their results, and what you did not verify. Its checklist names the checks above. Section 5 of [AGENTS.md](AGENTS.md) says how `buckley pr` fills it in.
 
-# Fuzz smoke tests (parser/checker/lowerer, manifest)
-kuda run build.kd -- fuzz-smoke
-```
-
-## Pull Request Checklist
-
-Pull requests follow [`.github/pull_request_template.md`](.github/pull_request_template.md): what changed and why, the invariants and platforms it affects, the commands you ran with their results, what you did not verify, and a short checklist of the gates. [`AGENTS.md`](AGENTS.md) section 5 says how `buckley pr` fills it.
+To report a vulnerability, follow [SECURITY.md](SECURITY.md) and do not open a pull request or an issue.

@@ -1,70 +1,73 @@
-# Self-Hosting & Cryptographic Fixed Point (`kudac/standalone/` & archived `selfhost/`)
+# How the compiler builds itself
 
-> **Active `v0.16.0+` self-hosting:** The repository is now 100% pure Kuda (zero `.go`, zero Makefiles, zero `.sh`). The active zero-Go self-hosted native compiler lives in [`kudac/standalone/`](../kudac/standalone/README.md) and bootstraps via `scripts/selfhost_native.kd` and `scripts/package_selfhost_native.kd` (also wrapped by `selfhost/run_bootstrap.kd`), verifying `sha256(stage2) == sha256(stage3) == sha256(stage4)`.
->
-> Sections 1–4 below record the **historical** Stage-0 Go -> `selfhost/compiler.kd` C23 bootstrap preserved at immutable git tag `bootstrap-go-archive` (`v0.15.1`).
+Kuda's compiler is written in Kuda. To build it you need one file: an earlier `kuda` program, called the **seed**. No C compiler, assembler or linker takes part. This page shows how to rebuild the compiler and how to check that the result is the same every time.
 
----
+## Rebuild it with one command
 
-## 0. Current Zero-Go Standalone Bootstrap (`kudac/standalone/`)
+From the top folder of the repository, with `kuda` on your `PATH`:
 
 ```sh
-KUDA_BIN=/abs/path/to/kuda kuda run selfhost/run_bootstrap.kd -- /tmp/kuda-pkg --both
+KUDA_BIN="$(command -v kuda)" kuda run build.kd -- build
 ```
 
-`kudac/standalone/` compiles full Kuda packages directly to `linux/amd64`, `linux/arm64`, and `darwin/arm64` machine code without Go, C, an assembler, or a linker.
+```text
+==> dist/.kuda-first-1180443
+==> dist/.kuda-second-1180443
+Installed byte-identical rebuild in dist/kuda
+```
 
----
+The seed builds a first compiler, and the first compiler builds a second. The task writes `dist/kuda` only if the two are the same, byte for byte. Otherwise it prints `compiler rebuild mismatch` and stops.
 
-## 1. Historical Compiler Architecture (`selfhost/compiler.kd`)
+## Rebuild it by hand
 
-`compiler.kd` is a genuine Plan 9-style stdin/stdout filter (`read`/`write` externs, static `.bss` arenas, zero `malloc`) implementing the full four-phase pipeline over the self-hosting subset of Kuda (`pkg`, `const` with compile-time expression folding, physical unit literals `ns`/`us`/`ms`/`s`/`m`/`h`, `B`/`KB`/`MB`/`GB`/`KiB`/`MiB`/`GiB`, `$` money, `struct`, `@wire`, `enum`, `match`, `fn`, `uses`, `@requires(...)` runtime contract guards, `let`/`var`, `defer` LIFO unwinding, lexical `arena name(cap) { ... }` bump allocators, `if`/`else`, `while`/`for`, `return`, `break`/`continue`, arrays/slices/pointers, calls, structs/fields, arithmetic/bitwise/comparison/logical ops, string/char/int literals, `extern`, `println("{}")`, and `assert`):
-
-1. **Lexer** — Tokenizes arbitrary `.kd` source from stdin into a static token arena with line/column spans.
-2. **Recursive-Descent Parser** — Builds an indexed AST arena (`Idx`-style integer indices, zero pointers/GC).
-3. **Semantic Checker** — Validates types, locals, functions, structs (including `@wire(size=N, align=A)` exact sizes and field defaults), `uses` rows, and reports line-numbered errors on stderr.
-4. **Deterministic C23 Emitter** — Emits clean GNU23/C23 (`-std=gnu23 -O3 -Wall -Wextra -Werror`) with zero timestamps, zero pointer-hash iteration order, and dead-field-clean telemetry headers.
-
----
-
-## 2. Historical Stage 0 -> Stage 3 Fixed-Point Receipts (`ftlc 0.4.23`)
-
-Measured at the `4,214`-LOC milestone via `selfhost.RunBootstrap` / `kuda run selfhost/run_bootstrap.kd` (`0.375 s` total 3-stage bootstrap, `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --cache=off --facts=...`, **0 warnings**):
-
-| Stage | Driver | Emitted C23 Bytes | C23 Source SHA-256 | Static ELF Bytes | ELF Binary SHA-256 | Emit / Compile Time | `ftlc --facts` Zero-Alloc |
-|---|---|---:|---|---:|---|---|---|
-| **Stage 1** | Stage 0 (Go `frontend` + `emit/c23`) | `485,766 B` | `1ad62564f91544d731485cfd7b846ebfec3062c7ceae32167aa65b42d3294d13` | `118,208 B` | `fb2111ada0461a7948a808dc67cf2a94780063366d3f642f6bc20876edc2ca11` | `24.645 ms` / `69.449 ms` | **`75 / 75` `allocates: null`** |
-| **Stage 2** | `stage1` (self-hosted Kuda) | **`253,095 B`** | **`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`** | **`116,224 B`** | **`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`** | `2.360 ms` / `52.273 ms` | **`75 / 75` `allocates: null`** |
-| **Stage 3** | `stage2` (self-hosted Kuda) | **`253,095 B`** | **`0543934da7b9f5e7e0dff8a172e201a5ffe8d779a41540b1b8ebbceda0a8830f`** | **`116,224 B`** | **`af0699e178b9b5d49197d7240f38eef68c7fa6c2e3e07f6d600f4a86440c5cc8`** | **`2.165 ms` / `68.605 ms`** | **`75 / 75` `allocates: null`** |
-
-- **`FixedPointC = true`**: `sha256(stage2.c) == sha256(stage3.c)` (reproduced identically across non-race, `-race`, and `run_bootstrap.kd` runs).
-- **`FixedPointBin = true`**: `sha256(stage2) == sha256(stage3)`.
-
----
-
-## 3. Non-Quine Proof, Negative Diagnostics & C23 Batch Parser Parity
-
-- **Novel External Program Compilation (`stage3`)**: Compiles an unseen multi-function `.kd` program (`@wire(size=8, align=4)` struct with default field, `enum OpKind : i32`, `match`, `fib_iter`, LIFO `defer`, lexical `arena` with folded `BASE_ARENA=64KiB*2`, physical unit literals, `@requires(n > 0)` + `@requires("d != 0")`, `println("{}")`, and 15 `assert`s) -> **`2,560 B` static ELF** -> executes cleanly with exact stdout `fib10=55 fib15=610 sum10=55 pkt=742 defer=93421 scale=50 arena=130976 dur=5250000000 tick=500100 money=1475 bytes=1049088` (exit `0`).
-- **Live `@requires` Contract Trap (`ContractTrapOK=true`)**: Calling `positive_double(0)` exits non-zero with stderr `kuda-selfhost: contract @requires failed at line 3: n > 0`.
-- **Negative Diagnostics (`3 / 3` PASS)**: Rejects `syntax`, `undefined_ident`, and `wire_size_mismatch` inputs with non-zero exit codes and line-numbered diagnostics on stderr.
-- **Stage-2 Exported C23 Batch Parser Parity (`emit/c23parser`)**: `100 / 100` exact byte-for-byte S-expression parity against `gotreesitter` `internal/ccore` (`828,785 B` S-exprs, `121 / 121` named decl FieldMaps, SHA-256 `1c70a0acd36efc065c3fc0a9983f1a522416d8a6b883e969287ee30e9b2656c1`, `25.222 ms`, `0 / 16` engine allocs/syscalls).
-
----
-
-## 4. Historical CLI & Go API (`bootstrap-go-archive`, `v0.15.1`)
-
-The commands below apply to the retired Stage-0 Go binary archived at tag `bootstrap-go-archive` (`v0.15.1`), not the `v0.16.0+` pure-Kuda CLI:
+Each step is a normal `kuda build`. Here every compiler starts with an empty environment, so it cannot find any other tool:
 
 ```sh
-# Run Stage 0 -> 1 -> 2 -> 3 cryptographic fixed-point verification + novel program + CST parity:
-kuda bootstrap --json
-kuda bootstrap --keep-dir /tmp/kuda-boot
-kuda bootstrap --skip-parser-parity
-
-# Export standalone zero-alloc C23 batch CST parser from grammar/kuda.bin:
-kuda emit-c23-parser -o /tmp/kuda-c23parser
+libs=kudac/standalone/native.libs
+seed="$(command -v kuda)"
+mkdir -p dist
+env -i "$seed" build --bundle "$libs" -o dist/k1 kudac/standalone
+env -i dist/k1 build --bundle "$libs" -o dist/k2 kudac/standalone
+env -i dist/k2 build --bundle "$libs" -o dist/k3 kudac/standalone
+cmp dist/k2 dist/k3
 ```
 
-In the archived Go module, `github.com/odvcencio/kuda/selfhost` exposed `DefaultCompilerSource() []byte` and `RunBootstrap(ctx, BootstrapOptions) (*BootstrapReport, error)`.
+1. The seed builds `k1` from the sources. If the seed is another version, `k1` can differ from `k2`, because another compiler made it.
+2. `k1` builds `k2`. Now the compiler and the sources are the same version.
+3. `k2` builds `k3`. `cmp` prints nothing, because the two files are equal.
 
-See [`SPEC.md`](SPEC.md) and [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md) for the surrounding toolchain.
+A compiler that builds an exact copy of itself has reached a **fixed point**.
+
+`--bundle` puts the files that `native.libs` lists into the compiler: the library, the grammar and the parts that go into each program. That is why `kuda` works as one file with no folder beside it.
+
+To build the compiler for Linux on arm64, add `--platform=linux/arm64` to a step.
+
+## Check it in isolation
+
+```sh
+KUDA_BIN="$(command -v kuda)" kuda run build.kd -- bootstrap
+```
+
+This task needs [Bubblewrap](https://github.com/containers/bubblewrap), a tool that starts a program in a sandbox. Each step sees one compiler, the source files as read-only, an empty environment and no network. It runs four steps. The last uses only the sources inside the third compiler, and compilers two, three and four must be equal. Then it runs tests on the result.
+
+The [compiler manual](../kudac/standalone/README.md) describes this check and the release archives in full.
+
+## What a fixed point tells you
+
+It shows that this source builds this compiler, and that nothing from your machine gets into it. It does not show that the seed is honest: a changed seed could put the same change into each compiler that it builds. Check where your seed comes from. A release archive has a `.sha256` file beside it.
+
+The first seed was built with the Go-based compiler, which is retired. Its source is at the Git tag `bootstrap-go-archive`.
+
+## Where the parts are
+
+| Path | What it holds |
+| --- | --- |
+| `kudac/standalone/` | The compiler program: commands, machine code, output files |
+| `kudac/` | The parser, the checker and other parts that the compiler and its tools share |
+| `kudac/standalone/native.libs` | The list of files that go into the compiler |
+| `scripts/selfhost_native.kd` | The check in isolation |
+| `scripts/package_selfhost_native.kd` | The check, then a release archive |
+
+## The first compiler in Kuda
+
+`selfhost/compiler.kd` is an earlier compiler in one file. It handles a part of the language and writes C. The Go-based compiler built it, and it reached a fixed point too. It stays as a record: today's compiler does not build it. [selfhost/RESULTS.md](../selfhost/RESULTS.md) has its measurements, and [Benchmarks](../BENCHMARKS.md) has the checksums of an earlier version of it.

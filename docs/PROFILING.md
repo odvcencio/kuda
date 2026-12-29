@@ -1,102 +1,141 @@
-# Testing and profiling a Kuda program
+# Find out what a program costs
 
-Save this file as `audio_test.kd`. The benchmark builds its input once per batch. Only the loop contributes to the time and allocation counts.
+Kuda has three tools for this. Each answers another question:
+
+| Question | Tool | Runs the program |
+| --- | --- | --- |
+| Where does the time go? | `kuda build --pprof` | yes |
+| How often does each part run? | `kuda build --instrument=counts` | yes |
+| What do the functions need: code, stack, checks, system calls? | `kuda facts` | no |
+
+The examples on this page use this program, saved as `work.kd`:
 
 ```kuda
-pkg audio
+pkg main
 
-func fold(seed: usize) -> usize {
+func Mix(seed: u64) -> u64 {
     var value = seed
     for i in 0..4096 {
-        value = (value ^ (value >> 7)) + (i as usize)
+        value = (value ^ (value >> 7)) + (i as u64)
     }
     return value
 }
 
-test "nonzero" { assert(fold(128) != 0) }
-
-@performance(p99 = 2ms, allocs = 0)
-bench "render block" (b: &mut Bench) {
-    arena scratch(4KiB) {
-        let frame = arena.alloc_bytes(scratch, 128)
-        b.ResetTimer()
-        for i in 0..b.N {
-            b.Consume(fold(frame.len + i))
-        }
-        b.StopTimer()
+func main() uses /io/stdout:wo {
+    var total: u64 = 0
+    for i in 0..200000 {
+        total = total ^ Mix(i as u64)
     }
+    println("{total}")
 }
-
-bench "single call" { assert(fold(128) != 0) }
 ```
+
+## See where the time goes
+
+1. Build with `--pprof`, then run with `--cpuprofile`:
+
+   ```sh
+   kuda build --pprof -o work work.kd
+   ./work --cpuprofile=cpu.pb.gz
+   ```
+
+2. Open the profile. It is in the pprof format, which `go tool pprof` and other viewers read. The viewer is not a part of Kuda.
+
+   ```sh
+   go tool pprof -top cpu.pb.gz
+   go tool pprof -list Mix cpu.pb.gz
+   ```
+
+   ```text
+         flat  flat%   sum%        cum   cum%
+        650ms   100%   100%      650ms   100%  main.Mix
+            0     0%   100%      650ms   100%  main.main
+   ```
+
+`flat` is time in the function itself, `cum` is time in the function and everything it calls. `-list` shows the time for each source line, so start it in the folder of the source. `go tool pprof -http=localhost:8080 cpu.pb.gz` shows the profile in a browser; its graphs can need Graphviz. `go tool pprof -top -diff_base before.pb.gz after.pb.gz` compares two profiles.
+
+For a short look, one command builds and runs: `kuda run --cpuprofile=cpu.pb.gz work.kd`.
+
+Good to know:
+
+- This works on `linux/amd64` only.
+- The program takes 100 samples in a second of processor time. If it ends sooner than that, run it with more work.
+- It keeps the newest 4,096 samples, about 41 seconds of processor time, with up to 64 callers for each.
+- It writes the file when `main` returns. A program that ends with `os.exit` writes none.
+- Only you can read the file (mode 600).
+- `os.argv` still contains the `--cpuprofile` argument.
+- `--pprof` does not go together with `--instrument=counts` or `--tape`.
+
+## Count calls and loops
+
+Counts do not depend on the machine or its load, so two runs with the same input give the same numbers.
 
 ```sh
-kuda test audio_test.kd
-kuda test --cover audio_test.kd
-kuda test --bench render --cpuprofile cpu.pprof audio_test.kd
-go tool pprof -top cpu.pprof
-go tool pprof -list=fold cpu.pprof
-go tool pprof -http=localhost:8080 cpu.pprof
+kuda build --instrument=counts -o counted work.kd
+./counted 2> counts.txt
 ```
 
-## Choose what runs
+```text
+kuda-count main.main:call#0 line=11 count=1
+kuda-count main.main:loop_entry#0 line=13 count=1
+kuda-count main.main:source_elem#0 line=13 count=200000
+kuda-count main.Mix:call#0 line=3 count=200000
+kuda-count main.Mix:loop_entry#0 line=5 count=200000
+kuda-count main.Mix:source_elem#0 line=5 count=819200000
+```
 
-- `kuda test` keeps the existing test, property and verification runner. Use `--sim` for deterministic simulations.
-- `--bench REGEX` selects named benchmarks, `@bench` functions and functions beginning with `bench_`. Use `--list` to check selection. A file selects a single source. A directory includes its ordinary files and `*_test.kd`. Use `./...` to descend into packages.
-- An automatic benchmark performs one operation each time the harness calls it. The runner chooses the loop count. With an explicit `&mut Bench` handle the body runs once per batch. Run one serial `0..b.N` loop to completion. The runner rejects skipped, interrupted or repeated loops. Keep timer calls outside that loop. `ResetTimer` discards setup time and allocation counts, `Consume` keeps a computed value observable, and `StopTimer` excludes cleanup.
-- `--cover` and `--coverprofile coverage.json` run compiled `test` blocks with `assert(...)` and report hits per emitted function entry and statement. The denominator is the reachable code emitted for each selected test. Suites, tables, properties, `expect`, `reject`, `@skip` and `@slow` need the default runner. Use `--filter REGEX` to select tests. A filter that also selects a suite, table or property fails before execution.
-- `--race` runs compiled tests with the host C compiler's ThreadSanitizer. Linux prefers Clang when installed. This requires a working sanitizer runtime. Run race, coverage and timing passes separately.
-- `--target bin` uses the host's POSIX `cc` at `-O3`. If the workload uses `@assert_fact`, FTLC checks the uninstrumented functions first. `--target gopkg` runs the generated pure Go package. `--target wasm32` uses Node and includes the JS-to-Wasm call. Use automatic benchmarks for cross-target runs. Native instrumentation and explicit timers require C23. Wasm omits unsupported memory measurements.
+`call` counts how often a function starts, `loop_entry` how often a loop starts, and `source_elem` how many times its body runs. The report goes to standard error when `main` returns. This works on `linux/amd64` and `linux/arm64`, and not for a program with `@realtime`.
 
-The compiled modes execute application code with the current user's permissions. Use trusted sources. The native worker uses a private directory and an inherited file descriptor for measurements. A timeout or failed assertion stops the run. Regular release builds include no observation hooks.
-
-## Compare repeatable runs
+The compiler can use the report to choose which functions to expand and which variables to keep in registers:
 
 ```sh
-kuda test --bench render --count 7 --bench-time 250ms --json audio_test.kd > before.json
-kuda test --bench render --count 7 --bench-time 250ms --compare before.json --max-regression 5 audio_test.kd
-kuda test --bench render --bench-time 20000x --deadline 2666666ns audio_test.kd
+kuda build --pgo=counts.txt -o tuned work.kd
 ```
 
-Each benchmark has a fresh worker process. After warmup, the runner calibrates a batch, then measures five serial rounds by default. `--bench-time` accepts a target duration per round or an exact iteration count up to one million. The report includes the median, raw times in nanoseconds per operation, and the peak resident set size of the native worker. Native allocation counters include successful arena reservations and, on Linux, direct calls linked through the malloc family wrappers. Private allocations inside external libraries can escape those wrappers. Go memory counters cover the worker process.
+Measure before you keep it. A loop that calls a small function gains the most, and many programs gain nothing. After you edit the source, make a new report.
 
-Use the same workload, hardware and timing settings for both runs. The comparison checks the schema, host, target, compiler and case ID. It requires at least three rounds on each side. A regression fails when the median slowdown exceeds the threshold and every current round is slower than every baseline round. The rule is conservative. Inspect raw samples when the ranges overlap.
-
-## Check callbacks
-
-`@realtime` activates static call-chain checks during verification, compilation and benchmarking. `@performance(p99 = 2ms, allocs = 0)` declares a measured budget. Put it on a benchmark or a function called by a benchmark. Callbacks receive inputs from their caller. A budget alone never registers a function as a benchmark. A separate native pass records callback latency and maximum allocation count per call. Unexercised callback budgets and incomplete traces fail.
-
-For a benchmark with a deadline or p99 budget, the harness measures individual operations after the throughput rounds. The default latency sample count is between 100 and 4,096. An exact iteration count also sets the latency sample count. The report gives the median, p95, p99, p99.9, maximum and number of misses. A single deadline miss fails the command. A percentile budget uses the nearest rank. The allocation budget on the benchmark itself uses allocations per operation across timed rounds.
-
-A 128-frame buffer at 48 kHz has about 2.667 ms until the next buffer. Reserve time for the rest of the audio path. Test under realistic device load. Sampled percentiles cannot certify a deadline.
-
-## Inspect a regression
-
-Use a single profile per invocation. Profiling a benchmark reruns it in a fresh process. Profiling `kuda run` runs the program once and preserves its arguments and standard streams.
+## See the cost without a run
 
 ```sh
-kuda run --cpuprofile app.pprof main.kd
-kuda run --profile realtime=callbacks.pprof main.kd
-kuda test --bench render --memprofile memory.pprof audio_test.kd
-kuda test --bench render --profile realtime=latency.pprof audio_test.kd
-go tool pprof -top -diff_base before.pprof after.pprof
+kuda facts --fn Mix work.kd
 ```
 
-| `--profile KIND=FILE` | What the native worker records |
-| --- | --- |
-| `cpu` | CPU timer samples of Kuda call stacks. Very short workloads can yield no samples. |
-| `allocs` | Allocation count and cumulative bytes. `--memprofile` selects this mode. |
-| `arena` | Arena allocation count, cumulative bytes and peak offset within an arena. |
-| `heap` | Direct heap allocations still live at exit on Linux. |
-| `stack` | Instrumented stack depth at Kuda call sites. Treat it as a diagnostic estimate. |
-| `fiber`, `steal`, `block` | Fiber dispatches, successful work steals and elapsed park times including rescheduling. |
-| `cap`, `gpu` | Bytes and elapsed nanoseconds in successful Plan 9 reads and writes, with `gpu` restricted to `/gpu`. GPU device execution time is outside this measurement. |
-| `realtime` | Individual operation durations or annotated callback samples. |
+```text
+   code   frame      stack  calls  checks  loops  arena  function  [system calls]
+     49       8         16      0       0      1     no  main.Mix  []
+```
 
-The observer captures up to 32,768 events with up to 32 frames each. Check the dropped count. The standard compressed pprof file includes Kuda source locations. Run `go tool pprof` from the source directory for annotated listings. It also has interactive reports, comparison and a web viewer. Graph views may require Graphviz.
+`code`, `frame` and `stack` are in bytes, and `stack` includes the functions it calls. `checks` counts the tests that stay in the program, for example for an index. `arena` says whether the function uses an arena. Without `--fn` you get every function and the size of the file.
 
-## Editor and MCP
+`--json` prints the same as JSON, and `kuda build --facts` writes it beside the program. `--platform` gives the numbers for `linux/arm64` or `darwin/arm64`.
 
-In VS Code, enable workspace trust and `kuda.workspace.trusted` for a project you control. The **Bench** and **Profile CPU** code lenses measure the current single-file source snapshot. CPU hints show each sampled line's share of samples and expire when the source changes.
+To keep a cost from growing, state it in the source. The build stops when it is no longer true:
 
-Start `kuda mcp --workspace . --allow-benchmarks` only for a workspace you trust to execute native code. The optional `kuda_benchmark` tool accepts a workspace-relative `.kd` path, an exact benchmark name and an optional profile kind. It returns JSON timings and source hotspots. It accepts no shell command, inline source or output path.
+```kuda
+@assert_fact(frame_bytes <= 64, system_calls == none)
+func Mix(seed: u64) -> u64 {
+    return seed ^ (seed >> 7)
+}
+```
+
+[What Kuda checks, proves and tests](VERIFICATION.md) has this and the other promises, such as `@realtime` and `@budget(stack)`.
+
+## Measure time yourself
+
+`kuda test` has no benchmarks, no coverage and no race detector. To time a part of a program, read the clock before and after it:
+
+```kuda
+pkg main
+
+func main() uses /clock:ro, /io/stdout:wo {
+    let start = clock.mono_ns()
+    var total: u64 = 0
+    for i in 0..1000000 {
+        total += i as u64
+    }
+    let took = clock.mono_ns() - start
+    println("{total} in {took} ns")
+}
+```
+
+[Benchmarks](../BENCHMARKS.md) shows how to compare the sizes of programs.

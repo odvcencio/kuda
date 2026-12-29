@@ -8,69 +8,154 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a Plan 9-flavoured, zero-GC systems language with explicit capabilities, deterministic memory, formal verification, and direct native compilation. Source files use `.kd` (and `.kdm` for zero-VDOM markup), projects use `kuda.toml`, and as of **`v0.16.0`** the repository is **100% pure Kuda (zero `.go` files, zero Makefiles, zero shell scripts)** powered by the self-hosting native compiler in [`kudac/standalone/`](kudac/standalone/README.md). The retired Go-based Stage-0 compiler is archived at the git tag `bootstrap-go-archive` (last release `v0.15.1`).
+Kuda is a systems language with no garbage collector. A function declares what it may touch, such as `uses /fs:ro`, and the compiler refuses a program that touches more. The compiler is one static program of about 8.5 MB that runs on Linux. It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser and NVIDIA GPUs, and needs no other toolchain. It also compiles shaders written in Selena, the shader language of Kuda.
 
-> **Docs, live playground & WebGPU Scene3D:** **[kuda.m31labs.dev](https://kuda.m31labs.dev)** (built in pure Kuda + Shimu — source in [`site/`](site/)).
->
-> Companion stack: for full-stack web apps, HTTP/WebSocket/SSE servers, KDB, DeltaDB integration, and WebGPU Scene3D, see **[Shimu](https://github.com/odvcencio/shimu)** ([shimu.m31labs.dev](https://shimu.m31labs.dev)). For ACID SQL, RESP3, and vector storage, see **[DeltaDB](https://github.com/odvcencio/deltadb)**.
+The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
-## Compilation Targets
+## What it looks like
 
-As of `v0.16.0` (current line **`v0.17.0`**), the active compiler on `main` is the self-hosted pure-Kuda native compiler in [`kudac/standalone/`](kudac/standalone/README.md) and [`kudac/`](kudac/README.md) — zero Go, zero C, zero assembler, and zero linker required:
+This program counts the lines of a file. Save it as `count.kd`:
 
-| Target | Backend | Output |
-| --- | --- | --- |
-| `native` (default) | `kudac/standalone/` + `kudac/emit_native.kd` | Direct in-memory machine code: ELF64 (`linux/amd64`, `linux/arm64`, static self-hosting) and Mach-O 64 (`darwin/arm64`, ad-hoc signed, `libSystem` chained fixups). |
-| `wasm32` | `kudac/emit_wasm32.kd` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc required. |
-| `gopkg` | `kudac/emit_gopkg.kd` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` plus a pure-Go twin for `-race` and cross-builds. |
-| `bin` (C23) | `kudac/emit_c23.kd` | Portable GNU23 C emission for `ftlc`/`zig cc`/`clang`/`gcc` (also supported via `bootstrap-go-archive` `v0.15.1`). |
-| `ptx` | `scripts/ptx_*.kd` | Pure-Kuda CUDA PTX compute kernel generators (`sm_75`/`sm_80`/`sm_86`/`sm_90`/`sm_120`). |
+```kuda
+pkg main
 
-The retired Go-based Stage-0 compiler (including the earlier `emit/js` and `emit/portable` packages) is preserved in git history at immutable tag `bootstrap-go-archive` (`v0.15.1`).
+const Newline: u8 = 10
 
-## Architecture & Highlights
+enum CountErr {
+    NotFound,
+    Empty,
+}
 
-- **Self-Hosted Pure-Kuda Compiler (`kudac/standalone/`, `kudac/`, `selfhost/`)**: `v0.17.0` ships a standalone zero-Go, zero-C native compiler for `linux/amd64`, `linux/arm64`, and `darwin/arm64` that passes Stage-2 == Stage-3 cryptographic fixed-point self-hosting. It includes the pure-Kuda CLI (`check`, `verify`, `build`, `run`, `test`, `facts`, `fmt`, `lint`, `doc`, `lsp`, `mcp`, `pkg`, `grammar`, `entity`, `merge`, `tape`), direct machine-code emission (`kudac/standalone/` and `kudac/emit_native.kd`), and **entity-native CRDT merge** (`kudac/entity.kd`). The retired Go-based frontend and MIR are preserved in git history under tag `bootstrap-go-archive` (`v0.15.1`).
-- **Pure-Kuda Syntax & Type System**: Strictly `GLR=0` grammar (`grammar/kuda.rules` / `grammar/kuda.bin`, `0` external tokens, `glr_conflicts=0`). Features `func`, Go capitalization exports (no visibility keyword), Swift `"""..."""` dedented multiline strings, grouped `import`/`const`/`var`/`let (...)`, Go-style ASI, `guard ... else`, `errdefer`, `??`, `.Variant`, `@soa struct`, `for i, b in data`, `par for`, zero-alloc `"{expr}"` interpolation, `i128`/`u128` + `mul_hi`/`mul_wide`, `const` generics with arithmetic array dimensions, portable SIMD `Vec<T, N>`/`Mask<N>`, zero-alloc closures, fused iterators, tuple destructuring, static `trait`s + `@law` / `@equiv_to`, `linear` handles with LIFO `drop`, typed `T ! E` error unions, `@unit` dimensional algebra, `@wire @bits(N)` bitfields, `@fsm`/`@transition`, `@grad` autodiff, `@realtime` call-graph verification, and typed Plan 9 `capability` interfaces with linear generational `Grant` handles.
-- **Pure-Kuda Repo Tooling (`build.kd`, `scripts/*.kd`)**: Zero `.go` files, zero Makefiles, and zero shell scripts anywhere in the repository. Task running (`build.kd`), policy gating (`scripts/check_policy.kd`), release packaging (`scripts/release_native.kd`, `scripts/release_zero_go_tarball.kd`), PTX generators, and native verification suites are all written in pure KudaScript.
-- **Packages, Embedded Libraries & Go-Style / Smart Private Dependencies (`stdlib/`, `x/`)**: Flat Go-style packages with symlink-proof `internal/` enforcement (`KD5004`/`KD5005`), capability allowlists (`KD4202`), and `[workspace]` builds. Includes **`18` embedded `std.*` modules** (`collections`, `core`, `crypto`, `decimal`, `http`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `space`, `task`, `text`, `time`, `wire`) and **`7` embedded `x.*` modules** (`media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web`). For external packages, Kuda adopts Go-style versioned dependencies in `kuda.toml` (e.g. `shimu = "github.com/odvcencio/shimu@v0.6.0"`), `[replace]` / `$KUDA_REPLACE` local overrides, and smart private module handling (`private = true`, `[modules].private`, `$KUDA_PRIVATE` / `$GOPRIVATE`, SSH or ephemeral HTTPS bearer tokens, `0700` isolated `private/` storage under `$KUDA_MOD_CACHE`, fail-closed `KD5014`), fetched with [`scripts/kuda_get.kd`](scripts/kuda_get.kd) (see [`docs/PACKAGES_AND_STDLIB.md`](docs/PACKAGES_AND_STDLIB.md)).
-- **Kuda Markup (`.kdm`, `kdm/`)**: Zero-VDOM, compile-time-safe UI markup with composable `.kdm`/`.kd` imports, typed prop checks (`KD6010`), scoped CSS, opt-in `@stream component` zero-alloc 2 KiB coalescing chunked SSR, `@embed_bytes` / `@embed_str`, OWASP/A11y checks (`KD6000`–`KD6010`), `0 B` client JS on static pages, freestanding WASM32 `@island` components, and formal verification (`@invariant`, `@eventually`, `@fair`, Tarjan-SCC liveness, TLA+/Lean 4 export, `.kdmproof.json`).
-- **Concurrency, Safety, Verification & Supply Chain (`verify/`, `lint/`, `attest/`, `cellrun/`)**: Default M:N work-stealing fibers (`--runtime=fibers`) with opt-in Linux `epoll` + `eventfd` netpoller, `par for` data-race freedom (`KD3007`), `@budget` resource caps (`KD3006`), deterministic simulation (`kuda test --sim`), Typed MIR UB interpreter (`kuda miri`), static constant-time verification (`KD4401`), loop-fusion verification (`verify/fusion.go`), `kuda.lock` capability-diff firewall (`kuda audit`), Ed25519/hybrid `.kdmod` archives (`kuda mod pack|verify`), Tier-1 `cells v0.5.0` sandboxing (`kuda cell-run`), SLSA v1.0 / CycloneDX 1.5 attestation (`kuda verify-receipt`), and `155` documented `KDxxxx` diagnostics.
-- **Self-Documenting CLI, LSP & MCP (`kudac/standalone/tools.kd`, `kudac/lsp.kd`, `kudac/mcp.kd`, `editors/`)**: Offline embedded `kuda idioms` ([`docs/IDIOMATIC_KUDA.md`](docs/IDIOMATIC_KUDA.md)), `kuda api` reference (including `api idioms`/`api style`), `kuda doc`, `kuda explain-error`, LSP 3.17 (`editors/{vscode,neovim,zed}`), and pure-Kuda MCP `2025-03-26` stdio server (`kuda_api` with `idioms`/`sugar`/`fmt`/`syntax`/`capabilities`/`errors`/`modules`, `kuda_fmt`, and diagnostics).
+// It may read files, and nothing else.
+func Lines(path: str) -> usize ! CountErr uses /fs:ro {
+    guard fs.exists(path) else {
+        fail CountErr.NotFound
+    }
+    let text = fs.mmap_ro(path)
+    guard text.err == 0 && text.val.len > 0 else {
+        fail CountErr.Empty
+    }
+    defer fs.munmap(text.val)
+    var n: usize = 0
+    for b in text.val {
+        if b == Newline {
+            n += 1
+        }
+    }
+    return n
+}
 
-## Ecosystem
+func main() uses /fs:ro, /io/stdout:wo {
+    let path = os.argv(1)
+    match Lines(path) {
+        Result.Ok(n) => println("{path}: {n} lines"),
+        CountErr.NotFound => println("{path}: no such file"),
+        CountErr.Empty => println("{path}: nothing to count"),
+    }
+}
+```
 
-- **[Shimu](https://github.com/odvcencio/shimu)** — Full-stack web framework built on Kuda: HTTP/1.1, WebSocket, SSE, KDB, DeltaDB integration, and WebGPU Scene3D.
-- **[DeltaDB](https://github.com/odvcencio/deltadb)** — ACID SQL, RESP3, and vector storage engine.
+```text
+$ printf 'one\ntwo\nthree\n' > notes.txt
+$ kuda run count.kd -- notes.txt
+notes.txt: 3 lines
+$ kuda run count.kd -- nope
+nope: no such file
+```
 
-## Quickstart
+Three things to notice:
 
-From a Linux release archive ([`docs/NATIVE.md`](docs/NATIVE.md)), run directly with no Go or C toolchain installed:
+- **Capabilities.** `uses /fs:ro` says that `Lines` reads files. Take it out and `kuda check` stops with `KD4201 … required capability is missing from uses`.
+- **Typed errors.** `usize ! CountErr` is a count or one of two errors. Leave out an arm of the `match` and `kuda check` stops with `KD3201 … match does not cover every error case`.
+- **No garbage collector.** The file is mapped into memory, and `defer` unmaps it when the function returns. `kuda build -o count count.kd` makes a static program of 4,921 bytes.
+
+## Install
+
+You need a Linux machine. The steps below are for amd64. On arm64, write `arm64` in place of `amd64`.
+
+**From a release archive.** Take `kuda-selfhost-linux-amd64.tar.gz` and the `.sha256` file beside it from the [releases page](https://github.com/odvcencio/kuda/releases), then:
 
 ```sh
+sha256sum -c kuda-selfhost-linux-amd64.tar.gz.sha256
+tar -xzf kuda-selfhost-linux-amd64.tar.gz
+cd kuda-selfhost-linux-amd64
 sha256sum -c SHA256SUMS
-./bin/kuda run --target=native examples/hello_cell.kd
-./bin/kuda build --target=native --platform=all --attest -o apps/ examples/hello_cell.kd
+install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 ```
 
-For the [standalone Linux compiler for amd64 and arm64](kudac/standalone/README.md), start
-with a trusted Kuda ELF in `KUDA_BIN` and a fresh output name. Run these
-commands from a source checkout. The first build supplies the current
-runtime and grammar to the seed.
+`bin/kuda` is all you need: the standard library is inside it. Put `~/.local/bin` on your `PATH` and check:
+
+```text
+$ kuda version
+kuda 0.19.0 (pure-Kuda native compiler, linux/amd64)
+```
+
+**From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
 
 ```sh
-"$KUDA_BIN" build --bundle kudac/standalone/native.libs -o ./rebuilt-kuda kudac/standalone
-KUDA_BIN="$PWD/rebuilt-kuda" ./rebuilt-kuda run build.kd -- build
-./dist/kuda run examples/hello_cell.kd
-./dist/kuda run examples/wc_script.kd -- README.md
+export KUDA_BIN="$(command -v kuda)"
+"$KUDA_BIN" run build.kd -- build
+"$KUDA_BIN" run build.kd -- install
 ```
 
-The standalone driver runs all `v0.17.0` commands locally with zero Go required. Four commands exist only in the retired Go-based compiler (archived at git tag `bootstrap-go-archive`, last release `v0.15.1`): `fix`, `miri`, `mod` and `verify-receipt`. They exit with status 2 and explain how to invoke the archived binary explicitly.
+`build` compiles the compiler twice, checks that both results are the same, and writes `dist/kuda`. `install` copies it to `~/.local/bin`; set `PREFIX` for another place.
 
-### Compile a shader and render a scene
+## First steps
 
-Selena ships with Kuda. From the root of this checkout, choose fresh output
-names and run these commands.
+```text
+$ kuda new hello
+created kuda project "hello" in hello
+$ cd hello
+$ kuda run .
+hello from kuda
+$ kuda check .
+check passed (1 declarations)
+```
+
+The folder holds `main.kd` and `kuda.toml`, the project file with its name, version and allowed capabilities. `kuda init` makes the same project in the current folder.
+
+Tests live beside the code. Add a function and a test to `main.kd`:
+
+```kuda
+func Greeting(polite: bool) -> str {
+    if polite {
+        return "good morning"
+    }
+    return "hey"
+}
+
+test "greets politely" {
+    assert(Greeting(true) == "good morning")
+}
+```
+
+```text
+$ kuda test .
+PASS greets politely
+tests=1 passed=1 failed=0
+```
+
+`kuda check --json` prints the errors as JSON. `kuda fmt main.kd` prints the file in the standard format, and `kuda fmt --check main.kd` fails if the file differs from it. `kuda build -o hello .` writes the program. `kuda help` lists every command, and `kuda help build` explains one.
+
+## What it builds for
+
+| Build with | You get |
+| --- | --- |
+| `kuda build -o app .` | A static Linux/amd64 program |
+| `--platform=linux/arm64` | A static Linux/arm64 program |
+| `--platform=darwin/arm64` | A macOS program for Apple silicon |
+| `--platform=windows/amd64` | A Windows program, without `par`, `chan` and `alt` |
+| `--platform=ios/arm64` | The program inside an iOS app. `ios-simulator/arm64` is for the simulator. |
+| `--target=wasm32` | A WebAssembly module of numeric functions |
+| `--target=browser` | A JavaScript file that works with the page |
+| `--target=gopkg` | A Go source file of numeric functions |
+| `--target=ptx` | Kernels for NVIDIA GPUs |
+
+[Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md) says what each platform leaves out.
+
+## Compile a shader and render a scene
+
+Run these commands in a checkout of this repository. The output names must be new.
 
 ```sh
 kuda check examples/selena/transport/path.sel
@@ -79,76 +164,73 @@ kuda run examples/selena/limits -- porcelain.glb --preview --texture 512
 kuda run examples/selena/transport -- render studio --draft --size 160 200 --samples 8
 ```
 
-The first two commands check the [path tracer](examples/selena/transport/path.sel)
-and write WGSL, Metal and a binding plan to `studio-shader/`. The third
-exports the vessel as a [textured GLB](docs/SELENA_GLB.md). The last runs
-the Kuda CPU renderer and saves `studio/image.png` and `studio/linear.exr`.
-On Apple Silicon, replace `render` with `gpu` to run the [Selena compute
-shader on Metal](docs/SELENA_TRANSPORT.md).
+1. The first command checks a [path tracer](examples/selena/transport/path.sel) and writes nothing.
+2. The second writes the shader as WGSL and Metal, and a plan of its bindings, to `studio-shader/`.
+3. The third writes a vessel as a [GLB model with textures](docs/SELENA_GLB.md).
+4. The last draws the scene on the CPU and writes `studio/image.png` and `studio/linear.exr`. On Apple Silicon, write `gpu` in place of `render` to run the [shader on Metal](docs/SELENA_TRANSPORT.md).
 
-Use `kuda check examples/selena/graph/scene.sel` to check a
-[pass graph](docs/SELENA_GRAPHS.md) with compute, an indirect mesh draw
-and HDR post-processing. Use `import std.selena` to
-[compile a shader in memory](docs/PACKAGES_AND_STDLIB.md#compile-a-shader-with-stdselena)
-or [shape a subdivision surface](docs/SELENA_LIMITS.md). Run
-`kuda api std.selena` for the offline reference.
+| Command | Result |
+| --- | --- |
+| `kuda check <file.sel>` | The errors of a shader or a pass graph |
+| `kuda build -o <new-directory> <file.sel>` | WGSL, Metal and the bindings |
+| `kuda selena [--material <name>] [--compute] --wgsl <file.sel>` | One stage on the terminal. `--metal` prints Metal. |
+| `kuda selena --plan <file.sel>` | The bindings of a shader, or the order of the passes of a graph, as JSON |
 
-## CLI Subcommands
+`examples/selena/graph/scene.sel` is a [pass graph](docs/SELENA_GRAPHS.md) with a compute shader, an indirect mesh draw and HDR effects. With `import std.selena`, a program can also [compile a shader in memory](docs/PACKAGES_AND_STDLIB.md#compile-a-shader-with-stdselena) or [shape a subdivision surface](docs/SELENA_LIMITS.md).
 
-Run `kuda help` for all flags. Flags are accepted before or after positional paths; guest arguments follow `--`.
+## Where to read next
 
-```sh
-kuda new my_app --template=cli                 # cli | cell | web | sci | scene3d (or --script)
-kuda init --template=cli                       # initialize kuda.toml in current directory
-kuda doctor [--json]                           # probe toolchains, cells, Vulkan, naga, node, stdlib, x
-kuda api [topic|query] [--json]               # offline reference, e.g. kuda api std.selena
-kuda doc [--format=md|mdpp|html|json] <path>   # GoDoc-style cross-file API docs
-kuda build [--target=bin|native|gopkg|wasm32|js|ptx] [--platform=all] [--attest] -o out <path>
-kuda build -o <new-directory> <file.sel>      # WGSL, Metal and shader bindings
-kuda selena [--material <name>] [--compute] --wgsl|--metal <file.sel>
-kuda selena --plan <file.sel>                 # shader reflection or a scheduled pass graph
-kuda run [--target=bin|native] [--durable] [--no-cache] <file.kd|-|dir> [-- args...]
-kuda cell-run [--ro dir] [--rw dir] <program>  # run a sealed program inside a sandbox
-kuda check [--json] [--no-cache] <file|dir>  # check a program or package
-kuda check <file.sel>                         # check a shader without writing output
-kuda lint [--strict] [--arch] [path...]        # KD7010-KD7014 + Watch-Out guards KD7001-KD7004
-kuda lock [dir|kuda.toml]                      # generate deterministic kuda.lock
-kuda audit [--strict] [dir]                    # capability-diff supply-chain firewall (KD4305/KD4306)
-kuda mod <pack|verify> <dir|file.kdmod>        # Ed25519-signed build-script-free .kdmod archives
-kuda miri [--fn name] <file.kd>                # Typed MIR UB interpreter (KD8001/KD8002)
-kuda fix [--json] <file.kd>                    # structured AutoFix suggestions
-kuda test [--sim|--bench RE|--cover|--race]    # reverse-DAG tests, DST (KD8004), benchmarks
-kuda verify [--emit-tla dir] [--emit-lean dir] <file.kd|file.kdm>
-kuda web-build [--verify|--scene3d] -o dir <file.kdm|file.kd>
-kuda fmt [-w] [-l] [--check] [--stdout] [path|dir|./...|-]  # canonical formatter (defaults to . in-place)
-kuda explain [--line N] <file.kd>              # expand @derive, @wire, uses, sandbox policy
-kuda explain-error [--all] <KDxxxx>            # diagnostic catalog docs & examples
-kuda verify-receipt <artifact> <file.slsa.json> [--sbom file.cdx.json]
-kuda lsp --root .                              # LSP 3.17 server (editors/{vscode,neovim,zed})
-kuda mcp --workspace .                         # MCP 2025-03-26 stdio server (kuda_api sugar/fmt, kuda_fmt)
-```
+Learn:
 
-## Repository Layout
+- [Why Kuda](docs/WHY_KUDA.md): what the language is for, with a sample for each claim.
+- [Idiomatic Kuda](docs/IDIOMATIC_KUDA.md): how to write code that reads well. `kuda idioms` prints it.
+- [Packages and the standard library](docs/PACKAGES_AND_STDLIB.md): projects, imports and dependencies.
+- [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md): cross-builds, `par` and channels.
+- [Web pages and 3D graphics](docs/WEB_AND_GFX3D.md) and [Kuda markup](docs/KUDA_MARKUP.md).
 
-- `kudac/standalone/` — Self-hosted zero-Go native compiler for `linux/amd64`, `linux/arm64`, and `darwin/arm64` (see [`kudac/standalone/README.md`](kudac/standalone/README.md)).
-- `kudac/` — Pure-Kuda compiler library, direct native backend (`emit_native.kd`, `native_*.kd`), entity-native CRDT merge (`entity.kd`), and CLI (`cli_main.kd`, `doc`, `fmt`, `lint`, `verify`, `test_runner`, `lsp`, `mcp`, `pkg`).
-- `build.kd`, `scripts/` — Pure-KudaScript task runner, policy check (`check_policy.kd`), release packagers, PTX generators, and native verification suites.
-- `grammar/` — Canonical `GLR=0` grammar (`kuda.rules`, `kuda.gtsv3raw`, `kuda.bin`) and tree-sitter queries.
-- `stdlib/`, `x/` — Embedded pure-Kuda standard and extended modules (`std.*` and `x.*`).
-- `emit/` — Pure-Kuda native Linux runtime helper (`emit/native/linux.kd`).
-- `kdm/`, `mcp/`, `editors/`, `slides/` — Markup assets, MCP metadata, editor integrations, and slides.
-- `internal/`, `cmd/` — Remaining non-Go assets and scaffolding.
-- `selfhost/`, `corpus/`, `bench/`, `examples/` — Stage-1/Stage-3 self-host archives (`selfhost/kudac_stage1_main.kd`, `selfhost/compiler.kd`), multi-language CST corpus, benchmarks, and examples.
-- `docs/`: [SPEC](docs/SPEC.md), [IDIOMATIC_KUDA](docs/IDIOMATIC_KUDA.md), [NATIVE](docs/NATIVE.md), [PACKAGES_AND_STDLIB](docs/PACKAGES_AND_STDLIB.md), [ARCHITECTURE_INVARIANTS](docs/ARCHITECTURE_INVARIANTS.md), [MULTIPLATFORM_AND_CONCURRENCY](docs/MULTIPLATFORM_AND_CONCURRENCY.md), [KUDA_MARKUP](docs/KUDA_MARKUP.md), [TOOLING_AND_ENTERPRISE](docs/TOOLING_AND_ENTERPRISE.md), [PROFILING](docs/PROFILING.md), [VERIFICATION](docs/VERIFICATION.md), [SELF_HOSTING](docs/SELF_HOSTING.md), [GO_INTEROP](docs/GO_INTEROP.md), [CELLS_RUNTIME](docs/CELLS_RUNTIME.md), [WHY_KUDA](docs/WHY_KUDA.md).
-- Governance: [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), [CONTRIBUTING.md](CONTRIBUTING.md), [ROADMAP.md](ROADMAP.md), [BENCHMARKS.md](BENCHMARKS.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [LICENSE](LICENSE).
+Look up:
 
-## Standalone Install & Checks
+- [Language specification](docs/SPEC.md).
+- [The compiler manual](kudac/standalone/README.md): every command in detail.
+- [Standard library map](stdlib/README.md). `kuda api <topic or word>` searches the reference offline, for example `kuda api std.selena`. `--json` prints JSON.
+- [Tools around the compiler](docs/TOOLING_AND_ENTERPRISE.md): editors, agents, merge and CI.
+- [Verification](docs/VERIFICATION.md): what `kuda verify` proves, and what it does not.
+- [Profiling](docs/PROFILING.md), [the sandbox](docs/CELLS_RUNTIME.md) and [Kuda from Go](docs/GO_INTEROP.md).
+- [Model inference](docs/EOS_AND_TURBOQUANT.md): packed vectors and GPU kernels.
+- [Fonts](docs/TYPEFACES_AND_FONTS.md), and shaders in Selena: [rays](docs/SELENA_RAYS.md), [volumes](docs/SELENA_VOLUME.md), [fibers](docs/SELENA_FIBERS.md), [patches](docs/SELENA_PATCHES.md), [fractals](docs/SELENA_FRACTALS.md), [micropolygons](docs/SELENA_MICROPOLYGONS.md), [BVH](docs/SELENA_BVH.md), [ray origins](docs/SELENA_RAY_FRAMES.md), [materials](docs/SELENA_PBR.md), [brushed metal](docs/SELENA_GGX.md), [sampling](docs/SELENA_SAMPLING.md), [subdivision surfaces](docs/SELENA_LIMITS.md), [pass graphs](docs/SELENA_GRAPHS.md), [path tracing](docs/SELENA_TRANSPORT.md), [PNG images](docs/SELENA_FILM.md) and [GLB models](docs/SELENA_GLB.md).
+- [Move a GoSX app to Kuda](docs/GOSX_MIGRATION.md).
+- [Benchmarks](BENCHMARKS.md), [changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
 
-Set `KUDA_BIN` to an absolute path to a trusted standalone compiler. From a clean Linux/amd64 checkout, run `"$KUDA_BIN" run build.kd -- release`. The two archives in `dist/standalone` contain the standalone `bin/kuda`, library sources, grammar, and runnable examples. [Release prerequisites and checks](docs/NATIVE.md#reproduce-a-linux-release) include running the ARM64 compiler under QEMU.
+Internals:
 
-The retired Go-based compiler and its `go.mod` are archived at git tag `bootstrap-go-archive` (`v0.15.1`). In `v0.17.0`, all builds and checks run in pure Kuda:
+- [How the compiler builds itself](docs/SELF_HOSTING.md) and [native code](docs/NATIVE.md).
+- [Design rules](docs/ARCHITECTURE_INVARIANTS.md).
 
-```sh
-KUDA_BIN=/path/to/kuda /path/to/kuda run scripts/check_policy.kd -- origin/main
-KUDA_BIN=/path/to/kuda /path/to/kuda run build.kd -- build
-```
+## Built with Kuda
+
+- [Shimu](https://github.com/odvcencio/shimu): a web framework with HTTP, WebSocket, server-sent events and WebGPU scenes. Its site is [shimu.m31labs.dev](https://shimu.m31labs.dev).
+- [DeltaDB](https://github.com/odvcencio/deltadb): a database server with SQL transactions, the RESP3 protocol and vector storage.
+
+## Repository layout
+
+| Folder | What it holds |
+| --- | --- |
+| `kudac/` | The compiler. The program is in `kudac/standalone/`, the library that it uses is in `kudac/`. |
+| `stdlib/`, `x/` | The `std` and `x` modules that the compiler embeds |
+| `emit/` | The Linux part of the runtime library |
+| `grammar/` | The grammar, its parser table, and highlighting queries |
+| `scripts/` | Test suites, release scripts and GPU kernel generators. `build.kd` in the root runs the common tasks. |
+| `docs/` | The documents listed above |
+| `examples/` | Sample programs. Start with `hello_cell.kd`, `wc_script.kd` and `kdgrep/`. |
+| `editors/` | Support for VS Code, Neovim, Zed and Helix |
+| `site/`, `slides/` | The documentation site and a slide renderer, both written in Kuda |
+| `bench/`, `selfhost/`, `corpus/` | A 3D scene benchmark, the bootstrap record and test inputs for parsers |
+| `internal/` | The text behind `kuda api` |
+| `cmd/`, `mcp/`, `kdm/` | Files left from the earlier compiler, which was written in Go |
+| `assets/` | Logos |
+
+The source of that earlier compiler is at the Git tag `bootstrap-go-archive`; its last release was `v0.15.1`. Four of its commands are still in `kuda help`: `fix`, `miri`, `mod` and `verify-receipt`. `kuda` refuses them with status 2 and says how to install `v0.15.1`.
+
+## Contributing, security and licence
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request, and [SECURITY.md](SECURITY.md) to report a vulnerability. Kuda is under the [MIT licence](LICENSE).

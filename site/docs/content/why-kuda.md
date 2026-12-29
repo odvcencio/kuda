@@ -2,127 +2,86 @@
 
 [[toc]]
 
-Most languages ask you to pick two of three properties: low-level memory control without garbage collection, fast and pleasant day-to-day ergonomics, and strong compile-time safety guarantees across deployments. Kuda (`δ&`, Delta Andromedae) is engineered to deliver all three from a single small specification by borrowing the cleanest ideas from Plan 9, Go, Swift, and verified native systems compilation.
+Kuda is for programs that should be small, predictable and easy to check: command-line tools, servers, numeric code and graphics. This chapter shows what you get, what you give up, and when another language is the better choice.
 
-## The Design Problem
+## You can see what a function may do
 
-Modern systems teams often split one product across four toolchains: C or Rust for hot paths, Go for servers and CLIs, TypeScript plus a bundler for the browser, and CUDA or WGSL for compute and 3D rendering. Every boundary introduces serialization glue, divergent error semantics, duplicated validation, and fresh security exposure.
-
-Kuda collapses those boundaries by compiling one source language into one Typed MIR (`ir/`), then emitting six specialized backends from that single source of truth:
-
-| Target | Backend | Primary Role |
-| --- | --- | --- |
-| `bin` | `emit/c23` | Tiny static ELFs (`1,280 B` minimum), M:N fibers, `epoll`, `proc.run`, native libs |
-| `portable` | `emit/portable` | Zero-C `CGO_ENABLED=0` cross-builds across 9 platforms (`~100 ms` each) |
-| `gopkg` | `emit/gopkg` | Dual-mode Go package: `NOSPLIT` Plan 9 `.s` + pure-Go MIR twin for `-race` |
-| `wasm32` | `emit/wasm32` | Freestanding `wasm32` + `simd128` modules with zero WASI or libc |
-| `js` | `emit/js` | Zero hand-written `.js` files: minified `@target(js)` MIR split `boot.js` + lazy `gpu.js` |
-| `ptx` | `emit/ptx` | CUDA PTX compute kernels (`sm_90`/`sm_120`) for parallel loops and reductions |
-
-## Plan 9 Capability Roots
-
-Plan 9 from Bell Labs replaced ambient global authority with small, explicit, per-process namespaces. Kuda brings that discipline into the type system and compiler receipts.
-
-Every side-effecting function declares its exact authority in a `uses` clause:
+This program reads the first four bytes of its own file:
 
 ```kuda
-pkg philosophy
+pkg main
 
-func ReadHeader(path: str, buf: []mut u8) -> !usize uses /fs:ro {
-    let fd: i32 = fs.open_ro(path)?
+func read_header(path: str, buf: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(path)?
     defer fs.close(fd)
-    return fs.pread(fd, 0, buf)?
+    return fs.pread(fd, 0, buf)
+}
+
+func main() -> !i32 uses /fs:ro, /io/stdout:wo {
+    var buf: [4]u8
+    let n = read_header("/proc/self/exe", buf)?
+    println("{} bytes, second byte is {}", n, buf[1])
+    return 0
 }
 ```
 
-A function without `uses` is statically pure. It cannot open files, create sockets, read the system clock, sample entropy, or spawn subprocesses. At the project level, `kuda.toml` enforces `[capabilities]` allowlists (`KD4202`), and `kuda.lock` v2 records capability ceilings for every dependency (`KD4305` and `KD4306`).
-
-Unlike coarse process-level sandboxes written as separate YAML files after the fact, Kuda synthesizes capability tables, Landlock/Seccomp descriptions, and browser bridge guards directly from the verified function rows.
-
-## Zero-GC Without `'a` Lifetime Annotations
-
-Garbage collectors simplify code at the cost of tail-latency spikes, hidden heap churn, and runtime weight that disqualifies freestanding WASM or `1,280 B` ELFs. Manual `malloc`/`free` avoids GC pauses but opens use-after-free, double-free, and leak bugs. Full Hindley-Milner lifetime annotations (`'a`) prevent those bugs at the cost of heavy cognitive load inside ordinary application code.
-
-Kuda uses **stratified ownership** instead of general lifetime parameters:
-
-1. **Stack and value types by default**: Scalars, structs, enums, and fixed arrays live on the stack and pass/return by value with zero implicit heap allocation.
-2. **Lexical `arena` blocks**: Bulk dynamic work allocates from explicit bump-pointer arenas (`arena scratch(4KiB) { ... }`). Escape analysis (`ArenaDepth`) guarantees no reference or slice escapes a shorter-lived arena (`KD3002`).
-3. **Disjoint mutable slice borrows**: `split_at_mut_left` / `split_at_mut_right` and range checks (`[0..mid]` alongside `[mid..buf.len]`) prove non-overlapping mutation statically without runtime locks.
-4. **Borrowed `view` structs**: Temporary projections carry explicit ownership discipline so parsers and serializers stay zero-copy.
-5. **`linear` move-only handles**: File descriptors, Plan 9 `Fid`s, and typed `Grant` handles must be consumed or closed exactly once (`KD3010`, `KD3011`).
-
-The result is deterministic zero-GC memory safety with function signatures that read like Go or Swift.
-
-## One Typed MIR, Six Verified Targets
-
-In Kuda, type checking, ownership verification, capability checking, const evaluation, closure lowering, iterator fusion, and error-set canonicalization all happen before backend emission. Backends never re-invent language semantics.
-
 ```text
-.kd / .kdm source
-      │
-      ▼  grammar/kuda.bin (GLR=0)
-  Syntax Tree
-      │
-      ▼  frontend/ (sema, borrows, caps, closures, errors)
-  Typed MIR (ir/) ◄──► verify/ (realtime, fusion, contracts, FSM, MIRI)
-      │
-      ├──► emit/c23       (static ELF, ftlc/zig/clang/gcc)
-      ├──► emit/portable  (zero-C 9-target builder)
-      ├──► emit/gopkg     (Go package + Plan 9 asm)
-      ├──► emit/wasm32    (freestanding wasm32 + simd128)
-      ├──► emit/js        (minified ES2022 MIR runtime)
-      └──► emit/ptx       (CUDA PTX kernels)
+4 bytes, second byte is 69
 ```
 
-Because every backend consumes the exact same Typed MIR, Kuda runs differential parity suites across `miri`, `bin`, `wasm32`, `gopkg`, `portable`, and `js` simultaneously. A subtle shift bug, overflow trap, or iterator ordering mismatch is caught before merge.
+`uses /fs:ro` says that `read_header` may read files. Its caller must say so too, up to `main`. A function without `uses` cannot open a file, use the network, read the clock or start a program: the build fails with `KD4201`.
 
-## Strictly `GLR=0` Grammar
+The idea comes from Plan 9, where a program sees only the resources in its own namespace. In a project, the list `allow` in `kuda.toml` sets a limit for the whole program. [Capabilities](/docs/capabilities) explains the rules and their limits.
 
-A language meant for both humans and coding tools must parse unambiguously, quickly, and reproducibly. Kuda's grammar (`grammar/grammar.go`) compiles to a compact binary blob (`grammar/kuda.bin`, `30,895 B` with `1,295` states and `351` symbols) with **zero GLR conflicts** (`glr_conflicts=0`).
+## There is no garbage collector, and you write no lifetimes
 
-- Zero external C scanner code is required.
-- The exact same `kuda.bin` blob drives Go `frontend/`, the freestanding native parser (`emit/c23parser`, `100/100` parity at `88+ MB/s`), `lsp`, `gotreesitter` syntax highlighting, and the self-hosted `kudac` compiler.
-- Ambiguous constructs and legacy aliases are rejected outright rather than patched with fragile parser hacks.
+Data lives in one of these places:
 
-## Core Architectural Invariants
+- **Values.** Numbers, structs and fixed arrays live on the stack, and a copy is a new value.
+- **Arenas.** `arena scratch(64KiB) { ... }` gives you a block of memory. Kuda frees all of it at the end of the block.
+- **Linear structs.** A value of a `linear struct` must be used up exactly once. Put a connection or a key in one, and the build fails with `KD3101` when you forget it.
 
-Kuda guards its own architecture automatically in CI via `lint/arch_guard_test.go` (`AuditRepoArchitecture`) and enforces the same rules on user code via `kuda lint`.
+A slice borrows memory from one of them. The compiler refuses to return a slice of an array that is about to go away (`KD3002`). It does not find every such mistake, so [Memory and borrows](/docs/memory-and-borrows) lists the cases to check yourself.
 
-| Code | Invariant | Why It Matters |
-| --- | --- | --- |
-| `KD7001` | Coarse `/gpu` boundary | Never call `p9.read` or `p9.write` element-by-element inside loops. Batch work into framed GPU commands. |
-| `KD7002` | Coarse batched `.kdm` DOM patches | Emit at most one fused 24-byte `GSXM` frame per event dispatch rather than chatty per-field writes. |
-| `KD7003` | No synthetic `memfs` inside pure passes | Use typed structs, slices, arenas, and `Idx<T>` slabs in memory. Reserve `memfs` for tests and `rfork` boundaries. |
-| `KD7004` | Minimal 7-verb `cap` schemas | Keep `cap` blocks compact (`<= 16` entries, `<= 3` path segments) so authority remains auditable. |
-| `KD7010` | No unused locals | Flag dead local bindings (ignoring `_`-prefixed names) to reduce accidental bugs. |
-| `KD7011` | No dead constant branches | Surface `if true`, `if false`, and `while false` branches. |
-| `KD7012` | Budgeted disk writes | Warn when filesystem writes omit `@budget(disk_write=...)` or `disk.set_write_budget`. |
-| `KD7013` | Verified `.kdm` islands | Flag interactive `@island` signals lacking `@invariant` or `@eventually` specifications. |
-| `KD7014` | No unused imports | Keep dependency graphs minimal and explicit. |
+## Errors are part of the signature
 
-:::note
-Good engineering stays small at rest. In Kuda, unused features cost zero bytes in the emitted binary, zero milliseconds in the build, and zero entries in the capability table.
-:::
+`-> u8 ! ParseError` returns a byte or a `ParseError`. You pass an error on with `?` or handle it with `match`. A `match` that misses an error does not build. There are no exceptions.
 
-## Built-In Proofs Without a Separate Tool
+## The result is small, and you can look inside
 
-Formal verification often dies because it lives in an optional second language nobody keeps in sync. Kuda attaches lightweight proofs directly to functions:
+`kuda build` writes the executable itself. It needs no C compiler, assembler or linker. A program that prints one line is under 1 KB on Linux, because a feature that you do not use adds nothing.
 
-- **`@realtime`** proves no heap allocation, blocking I/O, locks, spawns, or unbounded channels exist anywhere in the reachable call graph.
-- **`@deterministic`** verifies bit-reproducible math across platforms using Kuda's zero-libm `std.math` library.
-- **`@prove_fused`** and **`@assert_fact(fused = true)`** run an independent CFG/storage verifier (`verify/fusion.go`) confirming single traversal and zero intermediate allocation.
-- **`@budget(stack = 32KiB, alloc = 0)`** bounds the stack and the C allocator calls of a function in a freestanding build. The self-hosted compiler checks the stack bound in every build. It does not check `alloc`.
-- **`@fsm` / `@transition`** verifies state-machine reachability and exports TLA+ or Lean 4 obligations.
+`kuda facts` shows the cost of each function: its code size, its stack use and the system calls it can reach.
 
-Every build records those verified facts in a deterministic version 2 `.kdreceipt.json` receipt so reviewers, deployment gates, and CI pipelines can verify artifact properties without trusting prose claims.
+```sh
+kuda facts hello.kd
+```
 
-## When Kuda Fits Best
+## Checks that go further than types
 
-:::tip
-Reach for Kuda when you need deterministic latency, tiny deployable binaries, auditable capability boundaries, or shared logic across native servers, freestanding WASM, browser islands, and GPU kernels.
-:::
+| You write | You get |
+| --- | --- |
+| `@realtime(alloc = 0)` | The build refuses allocation, locks and system calls in that function |
+| `@budget(stack = 4KiB)` | The build refuses a function that can use more stack |
+| `@wire(size = 24)` | The build refuses a struct that does not have exactly that size |
+| `@deterministic` | Floating-point code that may not use the shortcuts of `@fastmath` |
+| `kuda verify` | A search for indexes out of range, zero divisors and broken invariants |
 
-- **Edge and embedded services**: `1,280 B` to `200 KiB` static ELFs with zero GC pauses and explicit stack budgets.
-- **Security-sensitive daemons and sandboxes**: Plan 9 capability rows, fail-closed `kuda.lock` allowlists, and zero-shell `proc.run`.
-- **Full-stack zero-Node web apps**: Native SSR, 3-tier JS budgets (`0 B` static, `3.7 KB` gz `boot.js`, lazy `4.6 KB` gz `gpu.js`), and `GSXM` reactive islands.
-- **Scientific, DSP, and 3D pipelines**: Portable SIMD `Vec<T, N>`, deterministic math, CUDA PTX kernels, and `KGPU v2` WebGPU replay from one codebase.
+[Verification](/docs/verification) shows each of them in a program.
+
+## One language, several places to run
+
+The same compiler builds programs for Linux, Windows and macOS, WebAssembly modules, Go source, GPU code for NVIDIA cards and JavaScript for a page. Native programs can use the most of the language, and the others take smaller pieces of it. [Compilation targets](/docs/targets) says what fits where.
+
+## What you give up
+
+- **Kuda is young.** Iterator chains, 128-bit integers, function values and enums with data do not work in every kind of build. The compiler says so with `KD2415` and does not guess.
+- **The library is small.** It covers HTTP, JSON, cryptography, math and more, but you will write things that other languages have ready.
+- **Some code has had no outside review.** Nobody outside the project has reviewed the TLS client.
+- **You decide about memory.** There is no general heap. You choose a size for an array or an arena before you fill it.
+
+## When Kuda fits
+
+Choose Kuda for a small tool or server that you want to copy as one file, for code whose permissions somebody will audit, or for math that must run without pauses.
+
+Choose something else when you need a large ecosystem of libraries, a mature debugger, or an interface that will not change.

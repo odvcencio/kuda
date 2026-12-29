@@ -1,126 +1,218 @@
-# Tooling, CLI, KudaScript, and Editor Integration
+# Commands and editors
 
 [[toc]]
 
-The `kuda` command-line toolchain bundles compilation, checking, linting, formatting, formal verification, profiling, package signing, LSP 3.17, and MCP 2025-03-26 into one `CGO_ENABLED=0` binary. Flags are accepted before or after positional paths, and arguments for guest programs follow `--`.
+Everything in Kuda is one program with many commands. These five carry a normal day:
 
-## Complete CLI Subcommand Reference
-
-| Command | Purpose |
-| --- | --- |
-| `new [--script] <name> [--template=...]` | Scaffold a `kuda.toml` project (`cli`, `cell`, `web`, `sci`, `scene3d`) or executable script |
-| `init [--template=...]` | Initialize `kuda.toml` in the current directory |
-| `doctor [--json]` | Probe `go`, `ftlc`, `zig`, `clang`, `gcc`, `cells`, Vulkan, `naga`, `node`, `hypha`, `stdlib`, and `x` |
-| `api [--json\|--compact\|--all\|--source] <topic\|mod\|sym>` | Query the embedded offline v0.11.0 API reference and ranked `search` |
-| `doc [--short] [--format=md\|mdpp\|html\|json] <target> [Sym]` | Render truth-first GoDoc API docs across files, `std.*`, and `x.*` |
-| `build [flags] <target>` | Compile to `bin` (default), `native`, `gopkg`, `wasm32`, `js`, or `ptx` |
-| `run [flags] <file\|project> [-- args...]` | Compile and execute a project, file, or shebang script |
-| `check [--locked] [--opt] <path>` | Incremental Merkle check for files, `.kdm`, projects, or workspaces |
-| `lint [--strict] [--arch] [--json] [path...]` | Run quality lints (`KD7010`-`KD7014`) and architecture guards (`KD7001`-`KD7004`) |
-| `fmt [-w] [--check] <file.kd\|file.kdm>` | Zero-config canonical formatter for `.kd` and `.kdm` |
-| `test [flags] <file\|dir\|./...>` | Run unit/property/simulation tests and `--bench` comparisons |
-| `verify [flags] <file.kd\|file.kdm>` | Discharge contracts, `@fsm`, `@realtime`, fusion proofs, TLA+, and Lean 4 |
-| `miri [--fn name] [--max-steps N] [--json]` | Interpret Typed MIR with strict overflow, aliasing, and enum checks |
-| `explain [--line N] <file.kd>` | Expand `@derive`, `@wire` layouts, `uses` rows, and sandbox policy |
-| `explain-error [--all] [--json] <KDxxxx>` | Display catalog docs, bad/good examples, and remediation |
-| `fix [--json] <file.kd>` | Emit structured AutoFix edits for compiler and lint diagnostics |
-| `verify-receipt <bin> <receipt.json>` | Verify SLSA v1.0 provenance and optional CycloneDX SBOM |
-| `lock [dir\|kuda.toml]` | Write deterministic cryptographic `kuda.lock` v2 |
-| `audit [--strict] [--json] [dir]` | Check capability-diff supply-chain firewall (`KD4305`, `KD4306`) |
-| `mod <pack\|verify> <dir\|file.kdmod>` | Pack or verify Ed25519 / hybrid signed `.kdmod` archives |
-| `cell-run [--ro dir] [--rw dir] <program>` | Start a program built with `--seal` in a sandbox made from its `uses` row |
-| `web-build <file.kdm\|file.kd> -o <dir>` | Build HTML, islands, WASM, CSS, and WebGPU shader bundles |
-| `dev <file.kdm>` | Live SSE hot-reload development server with diagnostic overlay |
-| `serve <file.kdm>` | Fail-closed production HTTP server for `.kdm` apps |
-| `scene-render --backend=vulkan -o out.ppm` | Direct `CGO_ENABLED=0` Vulkan 1.3 offscreen frame render |
-| `arb <compile\|verify\|eval> <file.arb>` | Compile, verify, or evaluate Arbiter policy DSL files |
-| `eos <verify\|compile> <file.eos>` | Verify VRAM/Lean 4 proofs or 6-target compile Eos pipelines |
-| `port <cobol\|fortran> [--verify] <file>` | Agent-verifiable COBOL/Fortran porting with differential oracle |
-| `lsp [--root dir] [--probe] [--json]` | Run LSP 3.17 server or offline capability probe |
-| `mcp [--workspace dir]` | Run zero-dependency MCP 2025-03-26 stdio server |
-| `version` | Print toolchain version |
-
-Ten commands of the retired Go-based compiler have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. `v0.15.1` is the last release that has them.
-
-## Single-File KudaScript (`#!/usr/bin/env -S kuda run`)
-
-For quick automation, log filters, and ops tools, Kuda runs executable `.kd` scripts directly via OS shebang dispatch with zero `kuda.toml` manifest required.
-
-```kuda
-#!/usr/bin/env -S kuda run
-
-func main() -> i32 uses /io/stdout:wo, /io/stdin:ro {
-    let arg: str = if os.argc() > 1 { os.argv(1) } else { "world" }
-    arena scratch(4KiB) {
-        let data: []u8 = io.read_stdin(scratch)
-        let text: str = str.from_bytes(data)
-        println("arg={} stdin={} len={}", arg, text, data.len)
-    }
-    return 0
-}
+```sh
+kuda run .
+kuda check .
+kuda test .
+kuda fmt main.kd
+kuda build -o app .
 ```
 
-### Script execution rules and environment
+The dot is the package in the folder where you are. You can also name one file. Arguments for your own program follow `--`, as in `kuda run . -- --port 8080`.
 
-- **Optional package header**: Single-file scripts may omit `pkg main`. Kuda synthesizes the entry package automatically.
-- **Content-addressed script cache**: Compiled script ELFs are stored under `KUDA_SCRIPT_CACHE` (mode `0700`) keyed by content hash. Warm re-runs skip compilation and execute the cached ELF directly.
-- **CLI arguments and stdin**: Access positional arguments with `os.argc()` and `os.argv(i)`. Read streaming stdin into a lexical arena with `io.read_stdin(scratch)`.
-- **Zero-shell subprocess execution**: Combine scripts with `uses /proc:exec` and `proc.run(bin, args, stdin, out, &mut out_len, timeout_ms)` to invoke external tools safely without `/bin/sh`.
-- **Scaffolding**: Create a new executable script with `kuda new --script mytool.kd`.
+## All commands
 
-:::tip
-In scripts that read unbounded input, bound `scratch` explicitly and handle truncation rather than assuming stdin fits in memory.
+`kuda help` prints this list, and `kuda help build` prints the options of one command.
+
+| Build and run | |
+| --- | --- |
+| `kuda build` | Write a program, a module or a shader to a file: [Compilation targets](/docs/targets) |
+| `kuda run` | Compile a program and start it |
+| `kuda cell-run` | Start a sealed program in a sandbox |
+| `kuda web-build` | Write a WebAssembly module with a page around it |
+| `kuda selena` | Turn a Selena shader into WGSL or Metal, or check a graph of passes |
+| `kuda targets` | List the targets and platforms |
+
+| Check and test | |
+| --- | --- |
+| `kuda check` | Report errors, and write no program |
+| `kuda lint` | Report code that is allowed but doubtful |
+| `kuda test` | Run the `test` blocks: [Testing and profiling](/docs/testing) |
+| `kuda verify` | Look for input that breaks a rule: [Verification](/docs/verification) |
+| `kuda facts` | Print what each function costs |
+| `kuda tape` | List a recorded run, or compare two |
+
+| Read and learn | |
+| --- | --- |
+| `kuda explain-error` | Say what an error code means: [Diagnostics](/docs/diagnostics) |
+| `kuda explain` | Show the permissions, the layouts and the costs of a file |
+| `kuda api` | Search the reference |
+| `kuda idioms` | Print the style guide |
+| `kuda doc` | Print the documentation of a file: [Markdown and documentation](/docs/markdown-and-docs) |
+
+| Projects and files | |
+| --- | --- |
+| `kuda new`, `kuda init` | Make a project in a new folder, or in this one |
+| `kuda get` | Fetch the modules of a project |
+| `kuda pkg` | Check a manifest and its modules |
+| `kuda lock` | Write the lock file, or compare it with the sources |
+| `kuda audit` | Check the lock file, the permissions and the versions of the modules |
+| `kuda doctor` | Show the version, the module cache and what this machine has |
+| `kuda fmt` | Print a file in the standard format |
+| `kuda entity`, `kuda merge`, `kuda merge-driver` | Compare and merge files by declaration |
+| `kuda font` | Inspect, check, draw, build or shrink a font |
+| `kuda grammar` | Make a parser table from grammar rules |
+| `kuda mll-dir` | List the sections of an MLL file |
+| `kuda lsp`, `kuda mcp` | Serve an editor or an agent |
+| `kuda help`, `kuda version` | Print the help, or the version |
+
+Commands that report something take `--json`, for example `kuda check --json .`, so that a script can read the result.
+
+:::note
+At its end, `kuda help` names four more commands: `fix`, `miri`, `mod` and `verify-receipt`. They belong to the older compiler, which was written in Go and is retired. This program does not run them. Ten other commands of that compiler have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. Its last release is `v0.15.1`, and its source is at the Git tag `bootstrap-go-archive`.
 :::
 
-## Offline API Reference (`kuda api`) and Cross-File GoDoc (`kuda doc`)
+## Scripts
 
-The full Kuda v0.11.0 API reference lives inside the `kuda` binary itself, parsed directly from the 16 embedded `std.*` modules, 7 embedded `x.*` modules, built-ins, attributes, and `KDxxxx` diagnostic catalog so agents never need a repository checkout or network access.
+A Kuda file can be a script. Put this line at its top, and leave out `pkg` if you like:
 
-```sh
-kuda api
-kuda api capabilities
-kuda api std.math.SinF64
-kuda api --compact std.collections
-kuda api --json std.wire
-kuda api search split_at_mut_left
-kuda doc std.math.SinF64
-kuda doc --short . MyStruct
+```text
+#!/usr/bin/env -S kuda run
 ```
 
-- **Truth-first ordering**: Every symbol leads with compiler-extracted facts (signature, attributes, `uses` capabilities, fields/variants, attached cross-file `impl` methods, and `file:line`), followed by the first-sentence summary and GoDoc comment.
-- **Zero-prose agent mode**: Pass `--compact` to `kuda api` or `--short` to `kuda doc` to emit only signatures, attributes, and capability rows without prose comments.
-- **Cross-file GoDoc links**: Reference symbols across files and embedded modules with `[Symbol]`, `[Type.Member]`, `[pkg.Symbol]`, `[std.mod.Sym]`, or `[x.mod.Sym]` in doc comments; both `kuda doc` and LSP hover resolve them and attach `impl` methods declared in sibling files.
-- **14 embedded guide topics**: `overview`, `syntax`, `types`, `memory`, `errors`, `capabilities`, `concurrency`, `simd`, `web`, `mdpp`, `cli`, `builtins`, `diagnostics`, and `recipes`.
+After `chmod +x report.kd` you start it as `./report.kd`. [Getting started](/docs/getting-started) has scripts that read arguments, read the standard input and start other programs.
 
-## LSP 3.17 Server and Editor Support
+## Format
 
-Run `kuda lsp --root .` to launch the Language Server Protocol 3.17 server over stdio. Ready-to-install editor configurations live under `editors/vscode`, `editors/neovim`, and `editors/zed`.
-
-- **Offline capability probe**: `kuda lsp --probe --client neovim --json` verifies client settings without starting an editor session.
-- **Editor grammars**: Both `grammar/highlights.scm` (plus `grammar/tags.scm`) and TextMate grammars (`editors/vscode/syntaxes/kuda.tmLanguage.json` and `kdm.tmLanguage.json`) match Kuda v0.11.0 tokens including `i128`/`u128`, `func`, `guard`, `errdefer`, `trait`, `impl`, `linear`, `capability`, `timeout`, `"""..."""`, `??`, and `exec` capability mode.
-
-The self-hosted `kuda` binary has its own, smaller server. Start it with `kuda lsp` and no options. It publishes diagnostics and answers hover, document symbol and formatting requests for up to 128 open documents of 262,144 bytes each. It accepts incremental changes, so the VS Code extension works with it: set `kuda.lsp.command` to the path of the binary. Completion, go to definition, rename and the other features need the Go-based server. The server checks each document alone, so a name from a sibling file gives `KD2002` or `KD2005`.
-
-## Agent-Native MCP Server (`mcp/`)
-
-`kuda mcp --workspace .` starts a zero-dependency Model Context Protocol (`2025-03-26`) stdio server providing 24 structured compiler tools (25 with `--allow-benchmarks`), including `kuda_api` and `kuda_doc`, 26 read-only resources (including `kuda://api`), and 4 guided prompts for coding agents. Agents can check, lint, format, verify, explain diagnostics, inspect wire layouts, and query capability graphs without shelling out to fragile regex parsers.
-
-The self-hosted `kuda` binary has its own, smaller server. Start it with `kuda mcp` and no options. It offers 6 tools: `kuda_check`, `kuda_lint`, `kuda_fmt`, `kuda_verify`, `kuda_symbols` and `kuda_api`. Pass source text of up to 49,152 bytes, not a path. It has no resources or prompts. It speaks protocol version `2024-11-05` with one JSON object per line, and answers `ping`.
-
-## Supply-Chain Security and Attestation
-
-Every build can emit verifiable provenance and hardening metadata:
+`kuda fmt main.kd` prints the file in the standard format and does not change it. To change the file, write the result next to it first:
 
 ```sh
-kuda lock .
-kuda audit --strict .
-kuda build --target=bin --attest -o dist/app .
-kuda verify-receipt dist/app dist/app.slsa.json --sbom dist/app.cdx.json
-kuda mod pack --out dist/pkg.kdmod .
-kuda mod verify dist/pkg.kdmod
+kuda fmt main.kd > main.new && mv main.new main.kd
 ```
 
-- **SLSA v1.0 / in-toto provenance**: Written to `.slsa.json` with reproducible source, manifest, and target digests.
-- **CycloneDX 1.5 SBOM**: Minimal dependency bill of materials written to `.cdx.json`.
-- **Capability firewall (`kuda audit`)**: Fails with `KD4305` or `KD4306` if a dependency silently widens its capability row compared to `kuda.lock`.
-- **Signed `.kdmod` archives**: Supports Ed25519 and hybrid `ed25519+wots-sha256` signatures with zero arbitrary build scripts.
+`kuda fmt --check main.kd` prints nothing and fails if the format differs. It takes one file at a time.
+
+## Lint
+
+`kuda lint .` finds code that builds but looks like a mistake:
+
+```text
+report.kd:9:5: KD7010 at byte 111: unused local variable
+report.kd:13:8: KD7011 at byte 197: branch or loop never runs
+report.kd:10:18: KD7018 at byte 143: old is deprecated: use fresh
+```
+
+| Code | What it finds | With `--strict` only |
+| --- | --- | --- |
+| `KD7001` | A call on `/gpu` files inside a loop. Collect the work and send it once. | |
+| `KD7003` | `memfs` in a function that should only compute | |
+| `KD7004` | A `cap` block that is too large, too deep or has more than one `ctl` file | |
+| `KD7010` | A local variable that nothing uses. Start its name with `_` if you want to keep it. | |
+| `KD7011` | A branch or a loop that can never run | |
+| `KD7015` | `x = x + y`, where `x += y` is shorter | Yes |
+| `KD7016` | `module` in place of `pkg` in the first line | Yes |
+| `KD7017` | `"{name}"` outside a print call, where it stays as it is | Yes |
+| `KD7018` | A call of a function marked `@deprecated("use fresh")` | |
+
+`kuda lint` ends with status 1 when it finds something. With `KD7018` alone, it does so only under `--strict`.
+
+`kuda lint` looks at your own functions. Calls of deprecated functions in `std` and in other modules are reported by `kuda check .`, also as `KD7018`.
+
+## Modules
+
+Name a module and a version in `kuda.toml`, and run `kuda get`:
+
+```toml
+[dependencies]
+deltadb = "github.com/odvcencio/deltadb@v0.5.0"
+```
+
+The version is a Git tag. Import a package of the module by its short name, for example `import deltadb.client`.
+
+### Work on two projects at once
+
+To use a copy on your own disk, set a replacement. The first that exists wins:
+
+1. The variable `KUDA_REPLACE`, for one command: `KUDA_REPLACE=deltadb=../deltadb kuda run .`
+2. A line `deltadb = "../deltadb"` under `[replace]` in `kuda.toml`.
+3. A dependency that is a folder: `deltadb = { path = "../deltadb" }`.
+4. The version in the cache.
+
+A folder in `kuda.toml` starts at the folder of that file.
+
+### Where modules come from
+
+| Module | Command |
+| --- | --- |
+| A public module on GitHub | `kuda get`. It uses `git` if that is installed. Without `git` it uses its own HTTPS client, on Linux only. `--https` chooses that client. |
+| A private module | `kuda get --private <module>@<version>`, which uses your `git` and its keys |
+| A module on another server | `kuda get --repo <url> <module>@<version>`, which uses `git` |
+| A file on your disk | `kuda get <module>@<version> --archive module.tar.gz`, without a network |
+
+Modules are stored in `$XDG_CACHE_HOME/kuda/mod` or `$HOME/.cache/kuda/mod`. Set `KUDA_MOD_CACHE` to choose another folder. Private modules have a folder of their own in the cache, `private`.
+
+`check`, `build` and `run` only read the cache. If a version is missing, they stop with `KD5014`.
+
+:::warning
+`kuda get` has no digest to compare a new module with, so the connection is what protects you from a changed one. Nobody outside this project has reviewed the TLS client in `kuda`, so install `git`: the command then uses the TLS client of your system.
+:::
+
+### The lock file
+
+If a project has a `kuda.lock`, every build compares the sources with the digests in it and stops with `KD5010` when one differs. A lock of version 2 also stops a module that asks for more permissions than before (`KD4305`), or for unsafe ones that nobody approved (`KD4306`). `kuda lock` writes the file, in version 1, and `kuda lock --verify` compares it with the sources. `kuda audit` also reports a version that is neither a version tag nor a commit (`KD5015`).
+
+## Compare and merge by declaration
+
+Git compares lines. `kuda entity diff` compares functions and types, so moving a function or changing its format is not a change:
+
+```sh
+kuda entity diff old.kd new.kd
+```
+
+```text
+body_changed main::fn::length
+```
+
+`kuda merge` joins two versions of a file in the same way. Two people can change two functions next to each other without a conflict:
+
+```sh
+kuda merge --base base.kd ours.kd theirs.kd
+```
+
+It prints the result, or writes it with `-o`. When both sides changed the same declaration, it marks the place as Git does and ends with status 1. The order of the declarations can change.
+
+A change that gives a function more permissions is also a conflict, so that a person looks at it. `--allow-cap-widening` turns that off.
+
+To let Git use it for all `.kd` files:
+
+```sh
+git config merge.kuda.driver 'kuda merge-driver %O %A %B %P'
+echo '*.kd merge=kuda' >> .gitattributes
+```
+
+## Editors
+
+`kuda lsp` is a language server. It shows errors and lint findings while you type, the signature under the cursor, the outline of a file, and the standard format. Above each function it shows what the function costs:
+
+```text
+code 113 B · frame 112 B · 3 calls · no allocation · write
+```
+
+Settings for four editors are in the folder [`editors`](https://github.com/odvcencio/kuda/tree/main/editors) of the repository:
+
+| Editor | File |
+| --- | --- |
+| VS Code | `editors/vscode`: copy the folder into your extensions folder |
+| Neovim | `editors/neovim/kuda.lua` |
+| Zed | `editors/zed` |
+| Helix | `editors/helix/languages.toml` |
+
+For another editor, start `kuda lsp` without options and speak to it over its standard input and output. The server has no completion, no jump to a definition and no renaming. It looks at the other files of the package on the disk, so save a file to make its new names known.
+
+## Agents
+
+`kuda mcp` serves a coding agent with the Model Context Protocol. It also takes no options, uses no network and opens no files. An agent sends the text of a file and gets the result as data:
+
+| Tool | Result |
+| --- | --- |
+| `kuda_check`, `kuda_lint`, `kuda_verify` | Findings with codes and places |
+| `kuda_fmt` | The text in the standard format |
+| `kuda_symbols` | The declarations |
+| `kuda_api` | A page of the reference |
+| `kuda_font_lint`, `kuda_font_specimen` | The check or a picture of a font |
+
+One call takes up to 49,152 bytes of source. The tools see only the text that they get, so let the agent run `kuda check .` for the whole package.
