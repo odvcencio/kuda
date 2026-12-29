@@ -1,0 +1,189 @@
+pkg main
+
+// The product uses the transitions reached during control-flow checking.
+// Each selected task has an idle state zero. A successful return starts
+// another request. Taking an occupied permit disables just that edge.
+// A backward search checks that every reachable tuple can drain.
+var taskNames: [8]str
+
+var taskIds: [8]usize
+
+var taskCount: usize
+
+var taskLocks: [8192]usize
+
+var taskNext: [8192]u64
+
+var scheduleCount: usize
+
+var scheduleSteps: usize
+
+var tuples: [65536]usize
+
+var incoming: [65536]usize
+
+var drain: [65536]bool
+
+var reverseSource: [524288]usize
+
+var reverseNext: [524288]usize
+
+func selectTasks(fields: []str) {
+    if taskCount != 0 || protocolCount != 0 || fields.len < 3 || fields.len > 9 {
+        invalidProtocol("schedule two to eight tasks before the checks")
+    }
+    for i in 1..fields.len {
+        taskNames[taskCount] = fields[i]
+        taskCount += 1
+    }
+}
+
+func taskStart(p: Protocol) -> bool {
+    var found = false
+    for i in 0..taskCount {
+        if taskNames[i] == p.name {
+            if p.held != 0 {
+                invalidProtocol("a scheduled task must start without permits")
+            }
+            taskIds[i] = tracingProtocol
+            found = true
+        }
+    }
+    if found {
+        for j in 0..64 {
+            taskNext[tracingProtocol * 64 + j] = 0
+            taskLocks[tracingProtocol * 64 + j] = 0
+        }
+    }
+    return found
+}
+
+func taskState(state: usize, held: usize, v: usize) {
+    let i = tracingProtocol * 64 + state
+    if taskLocks[i] != 0 && taskLocks[i] != held + 1 {
+        protocolRefuse("one scheduled state has different permits", "", v)
+    }
+    taskLocks[i] = held + 1
+}
+
+func taskStep(v: usize, next: usize, held: usize, event: str, observed: bool) {
+    let item = effectVisits[v]
+    taskState(item.state, item.held, v)
+    if !observed && event != "fail" {
+        if held != item.held {
+            protocolRefuse("missing permit transition", event, v)
+        }
+        return
+    }
+    var dest = next
+    if event == "return" || event == "fail" {
+        dest = 0
+    }
+    taskState(dest, held, v)
+    taskNext[tracingProtocol * 64 + item.state] |= 1u64 << dest
+}
+
+func internSchedule(key: usize) -> usize {
+    var i = ((key ^ (key >> 17) ^ (key >> 34)) * 31337) % visitSlots.len
+    while visitSlots[i] != 0 {
+        let n = visitSlots[i]
+        if tuples[n] == key {
+            return n
+        }
+        i = (i + 1) % visitSlots.len
+    }
+    if scheduleCount + 1 == tuples.len {
+        invalidProtocol("schedule state limit")
+    }
+    scheduleCount += 1
+    tuples[scheduleCount] = key
+    visitSlots[i] = scheduleCount
+    return scheduleCount
+}
+
+func scheduleMoves(current: usize) {
+    let key = tuples[current]
+    var held: usize
+    for t in 0..taskCount {
+        let state = (key >> (t * 6)) & 63
+        let owns = taskLocks[taskIds[t] * 64 + state] - 1
+        if (held & owns) != 0 {
+            invalidProtocol("two tasks own one permit")
+        }
+        held |= owns
+    }
+    for t in 0..taskCount {
+        let shift = t * 6
+        let state = (key >> shift) & 63
+        let base = taskIds[t] * 64
+        let others = held ^ (taskLocks[base + state] - 1)
+        var choices = taskNext[base + state]
+        var next: usize
+        while choices != 0 {
+            if (choices & 1) != 0 && ((taskLocks[base + next] - 1) & others) == 0 {
+                let dest = internSchedule(key ^ ((state ^ next) << shift))
+                if scheduleSteps + 1 == reverseSource.len {
+                    invalidProtocol("schedule edge limit")
+                }
+                scheduleSteps += 1
+                reverseSource[scheduleSteps] = current
+                reverseNext[scheduleSteps] = incoming[dest]
+                incoming[dest] = scheduleSteps
+            }
+            choices >>= 1
+            next += 1
+        }
+    }
+}
+
+func checkSchedules() {
+    if taskCount == 0 {
+        return
+    }
+    for i in 0..taskCount {
+        if taskIds[i] == 0 {
+            invalidProtocol("scheduled task has no check")
+        }
+    }
+    for i in 0..visitSlots.len {
+        visitSlots[i] = 0
+    }
+    let idle = internSchedule(0)
+    var n: usize
+    while n < scheduleCount {
+        n += 1
+        scheduleMoves(n)
+    }
+    // The forward hash table is dead. Reuse it for the reverse queue.
+    var used: usize = 1
+    visitSlots[0] = idle
+    drain[idle] = true
+    n = 0
+    while n < used {
+        var edge = incoming[visitSlots[n]]
+        n += 1
+        while edge > 0 {
+            let src = reverseSource[edge]
+            if !drain[src] {
+                drain[src] = true
+                visitSlots[used] = src
+                used += 1
+            }
+            edge = reverseNext[edge]
+        }
+    }
+    if used != scheduleCount {
+        for j in 1..scheduleCount + 1 {
+            if drain[j] {
+                continue
+            }
+            for t in 0..taskCount {
+                eprintln("{} state {}", taskNames[t], (tuples[j] >> (6 * t)) & 63)
+            }
+            invalidProtocol("reachable schedule cannot drain")
+        }
+    }
+    if !checkJson {
+        println("{} schedules, {} enabled transitions, all can drain", scheduleCount, scheduleSteps)
+    }
+}

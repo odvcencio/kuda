@@ -1571,6 +1571,125 @@ func soundness() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     one("", "forwarded shared record ref duplication allowed", "func twoRead(a: &i32, b: &i32) -> i32 { return 0 }\n", "func ok(c: &i32) -> i32 { return twoRead(c, c) }\nfunc main() -> i32 { return 0 }\n")
 }
 
+func flowCase(name: str, src: str, model: str, want: i32, needle: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let input = path("handler.kd")
+    let rules = path("handler.protocol")
+    save(input, src)
+    save(rules, model)
+    let args: [8]str = ["-i", "PATH=", compiler, "verify", "--json", "--protocol", rules, input]
+    let rc = run("/usr/bin/env", args)
+    let out = text()
+    var problem = ""
+    if rc != want || !out.contains(needle) {
+        problem = "wrong protocol verdict"
+    }
+    report(name, problem, out, "")
+    used = mark
+}
+
+func protocolCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = "pkg main\nvar shown: usize\nfunc allowed(n: usize) -> bool { return n > 0 }\nfunc persist(n: usize) ! { if n == 0 { fail 1 } }\nfunc work(n: usize) ! { "
+    let tail = " }\nfunc main() ! { work(1)? }\n"
+    let rules = "check main.work\nargs main.allowed n\n0 guard.main.allowed 1\n1 ok.main.persist 2\n2 set.shown 3\n3 return 3\n"
+    let ok = "if !allowed(n) { fail 2 }\npersist(n)?; shown = n"
+    let good = cat(head, cat(ok, tail))
+    flowCase("guarded durable publish", good, rules, 0, "\"checks\":1")
+    let values = "check main.work\n0 let.saved=n 1\n1 set.shown=saved 2\n2 return 0\n"
+    flowCase("publish the bound value", cat(head, cat("let saved = n; shown = saved", tail)), values, 0, "\"checks\":1")
+    flowCase("wrong publication", cat(head, cat("let saved = n; shown = n; shown = saved", tail)), values, 1, "assignment mismatch")
+    flowCase("wrong binding", cat(head, cat("let saved = n+1; shown = saved", tail)), values, 1, "assignment mismatch")
+    flowCase("guard missing", cat(head, cat("persist(n)?; shown = n", tail)), rules, 1, "forbidden transition")
+    flowCase("guard ignored", cat(head, cat("let unused = allowed(n); persist(n)?; shown = n", tail)), rules, 1, "forbidden transition")
+    flowCase("wrong argument", cat(head, cat("if !allowed(2) { fail 2 }\npersist(n)?; shown = n", tail)), rules, 1, "argument mismatch")
+    flowCase("branch bypasses sync", cat(head, cat("if !allowed(n) { fail 2 }\nif n > 1 { persist(n)? }\nshown = n", tail)), rules, 1, "forbidden transition")
+    flowCase("unchecked result", cat(head, cat("if !allowed(n) { fail 2 }\nlet r = persist(n); shown = n", tail)), rules, 1, "immediate propagation")
+    flowCase("loop repeats publish", cat(head, cat("if !allowed(n) { fail 2 }\npersist(n)?; for i in 0..n { shown = i }\nshown = n", tail)), rules, 1, "forbidden transition")
+    flowCase("no vacuous checks", good, cat(rules, "3 call.main.missing 3\n"), 1, "unreachable transition")
+    flowCase("no duplicate edge", good, cat(rules, "3 return 0\n"), 1, "ambiguous transition")
+    flowCase("name must resolve", good, "check main.gone\n0 return 0\n", 1, "function was not compiled")
+    let lockHead = "pkg main\nfunc serve(gate: chan<u8>, db: chan<u8>) { "
+    let lockTail = " }\nfunc main(){ let a = chan<u8>(1); let b = chan<u8>(1); serve(a,b) }\n"
+    let plan = "locks gate db\nschedule main.serve main.serve\ncheck main.serve\n0 take.gate 1\n1 take.db 2\n2 give.db 3\n3 give.gate 4\n4 return 0\n"
+    flowCase("two clients can drain", cat(lockHead, cat("let x = <-gate; let y = <-db; db <- y; gate <- x", lockTail)), plan, 0, "\"schedules\":")
+    flowCase("opposite order", cat(lockHead, cat("let y = <-db; let x = <-gate; db <- y; gate <- x", lockTail)), "locks gate db\ncheck main.serve\n0 return 0\n", 1, "lock order")
+    flowCase("leaked permit", cat(lockHead, cat("let x = <-gate", lockTail)), "locks gate db\ncheck main.serve\n0 return 0\n", 1, "permit leaked")
+    flowCase("release without acquire", cat(lockHead, cat("db <- 1", lockTail)), "locks gate db\ncheck main.serve\n0 return 0\n", 1, "unowned release")
+    let helpers = "pkg main\nfunc low(gate: chan<u8>){ let x = <-gate; gate <- x }\nfunc mid(gate: chan<u8>){ low(gate) }\nfunc serve(gate: chan<u8>, db: chan<u8>){ let y = <-db; mid(gate); db <- y"
+    let nested = cat(helpers, lockTail)
+    let selected = "check main.serve\n0 return 0\ncheck main.mid\n0 return 0\ncheck main.low\n0 return 0\n"
+    flowCase("nested inversion", nested, cat("locks gate db\n", selected), 1, "nested lock order")
+    flowCase("nested ascending", nested, cat("locks db gate\n", selected), 0, "\"checks\":3")
+    flowCase("blocked schedule", cat(lockHead, cat("let x = <-gate; while true {}", lockTail)), "locks gate db\nschedule main.serve main.serve\ncheck main.serve\nforever\n0 take.gate 1\n", 1, "cannot drain")
+    // Regression tests for #1620 findings:
+    flowCase("parenthesized destination cannot bypass store check", cat(head, cat("if !allowed(n) { fail 2 }\n(shown) = n; persist(n)?; shown = n", tail)), rules, 1, "forbidden transition")
+    let nestedParen = cat(head, cat("if !allowed(n) { fail 2 }\npersist(n)?; ((shown)) = n", tail))
+    flowCase("nested parenthesized destination matches store check", nestedParen, rules, 0, "\"checks\":1")
+    let auditHead = "pkg main\nfunc audit() {}\nfunc check(n: usize) -> i32 { if n == 0 { return 0 }\naudit(); return 1 }\nfunc main() -> i32 { return check(1) }\n"
+    flowCase("leadingExits disabled during protocol trace", auditHead, "check main.check\n0 call.main.audit 1\n1 return 0\n", 1, "forbidden transition")
+    let countHead = "pkg main\nfunc check(n: usize) -> usize { var c: u64\nif n > 0 { c += 1 }\nreturn c as usize }\nfunc main() -> i32 { return check(1) as i32 }\n"
+    flowCase("countedIf disabled during protocol trace", countHead, "check main.check\n0 yes.n>0 1\n0 not.n>0 2\n1 set.c 2\n2 return 0\n", 0, "\"checks\":1")
+    flowCase("direct fallible return rejected", cat(head, cat("return persist(n)", tail)), "check main.work\n0 call.main.persist 1\n1 return 0\n", 1, "cannot verify fallible return")
+    flowCase("fail 0 rejected in protocol", cat(head, cat("fail 0", tail)), "check main.work\n0 fail 0\n", 1, "fail 0 stores success code")
+    let mockHead = "pkg main\nstruct Mock { v: usize }\nfunc (m: &Mock) persist(n: usize) ! { if n == 0 { fail 1 } }\nvar shown: usize\nfunc allowed(n: usize) -> bool { return n > 0 }\nfunc persist(n: usize) ! { if n == 0 { fail 1 } }\nfunc work(n: usize) ! { "
+    let mockBody = "var m: Mock\nif !allowed(n) { fail 2 }\nm.persist(n)?; shown = n"
+    flowCase("method call cannot satisfy free-function obligation", cat(mockHead, cat(mockBody, tail)), rules, 1, "forbidden transition")
+    let partialStuck = "pkg main\nfunc serve(gate: chan<u8>, stuck: bool) { let x = <-gate\nif stuck { while true {} }\ngate <- x }\nfunc main(){ let a = chan<u8>(1); serve(a, false) }\n"
+    flowCase("looping branch cannot inherit sibling release", partialStuck, "locks gate\nschedule main.serve main.serve\ncheck main.serve\n0 take.gate 1\n1 give.gate 2\n2 return 0\n", 1, "cannot drain")
+    let strCmpNoLoop = "pkg main\nfunc same(a: str, b: str) -> bool { return a == b }\nfunc main() -> i32 { if same(\"a\", \"b\") { return 1 }\nreturn 0 }\n"
+    flowCase("forever rejects internal string compare loop", strCmpNoLoop, "check main.same\nforever\n0 return 0\n", 1, "expected a loop without a normal exit")
+}
+
+func diskCases() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = "pkg tests\nverify \"power\" {\n    rfork(1) {\n        let media = memfs.faulty()\n        mount(media, \"/fs/log\")\n        let first = plan9.open(\"/fs/log/commit\", 4)?\n        plan9.write_all(first, b\"old\")?\n        plan9.ctl(first, 0)\n        plan9.clunk(first)\n        let dir = plan9.open(\"/fs/log/ctl\", 5)?\n        plan9.ctl(dir, 1)\n        let temp = plan9.open(\"/fs/log/next\", 4)?\n        plan9.write_all(temp, b\"published\")?\n"
+    let rename = "        plan9.clunk(temp)\n        plan9.rename(\"/fs/log/next\", \"/fs/log/commit\")?\n"
+    let sync = cat(head, cat("        plan9.ctl(temp, 0)\n", rename))
+    let both = cat(sync, "        plan9.ctl(dir, 1)\n")
+    let after = "        plan9.clunk(dir)\n        media.simulate_power_cut()\n        let data = plan9.read_file(\"/fs/log/commit\")?\n        verify.invariant("
+    let tail = ", \"survivor\")\n    }\n}\n"
+    let input = path("power.kd")
+    save(input, cat(sync, cat(after, cat("data.len == 3 || data.len == 9", tail))))
+    let rc0 = command("verify", "--json", input)
+    let out0 = text()
+    var err0 = ""
+    if rc0 != 0 || !out0.contains("PROVED") {
+        err0 = "wrong survivor"
+    }
+    report("both allowed renames", err0, out0, "")
+    save(input, cat(sync, cat(after, cat("data.len == 9", tail))))
+    let rc1 = command("verify", "--json", input)
+    let out1 = text()
+    var err1 = ""
+    if rc1 != 1 || !out1.contains("COUNTEREXAMPLE") {
+        err1 = "wrong survivor"
+    }
+    report("lose pending rename", err1, out1, "")
+    save(input, cat(sync, cat(after, cat("data.len == 3", tail))))
+    let rc2 = command("verify", "--json", input)
+    let out2 = text()
+    var err2 = ""
+    if rc2 != 1 || !out2.contains("COUNTEREXAMPLE") {
+        err2 = "wrong survivor"
+    }
+    report("retain pending rename", err2, out2, "")
+    save(input, cat(both, cat(after, cat("data.len == 9", tail))))
+    let rc3 = command("verify", "--json", input)
+    let out3 = text()
+    var err3 = ""
+    if rc3 != 0 || !out3.contains("PROVED") {
+        err3 = "wrong survivor"
+    }
+    report("durable rename", err3, out3, "")
+    save(input, cat(cat(head, cat(rename, "        plan9.ctl(dir, 1)\n")), cat(after, cat("data.len == 9", tail))))
+    let rc4 = command("verify", "--json", input)
+    let out4 = text()
+    var err4 = ""
+    if rc4 != 1 || !out4.contains("COUNTEREXAMPLE") {
+        err4 = "wrong survivor"
+    }
+    report("missing file sync", err4, out4, "")
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_verdict path-to-compiler")
@@ -1599,6 +1718,8 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     save(path("app/parse/parse.kd"), parsePackage())
     save(path("app/back/back.kd"), "pkg back\nimport \"example.com/app/lib\"\nfunc F() -> i32 { return lib.F() }\n")
     save(path("app/use/main.kd"), useSource)
+    protocolCases()
+    diskCases()
     typedErrors()
     importedNames()
     untypedFailures()

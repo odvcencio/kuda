@@ -538,6 +538,81 @@ an entry length check with `?`. An assertion that stops this input increments
 `assertion_exits` in JSON. It still traps at runtime. An empty list of
 counterexamples does not establish safety for every input.
 
+### Check handler protocols
+
+Run `kuda verify --protocol handler.protocol --json main.kd` on a program
+or pass its package directory. The compiler follows branches and loops in
+native control flow, with inlining disabled. It never runs the handler.
+For example, put these functions in `main.kd`.
+
+```kuda
+pkg main
+var shown: usize
+func persist(n: usize) ! { if n == 0 { fail 1 } }
+func publish(n: usize) ! {
+    persist(n)?
+    shown = n
+}
+func main() ! { publish(1)? }
+```
+
+Use this `handler.protocol` to require a successful write before publication.
+
+```text
+check main.publish
+args main.persist n
+0 ok.main.persist 1
+1 set.shown=n 2
+2 return 2
+```
+
+A check starts in state 0. Each row gives a source state, event and
+destination. A listed event needs an edge from the current state.
+Normal return always needs one. Other events leave the state unchanged.
+Every edge must be reachable. Use `forever` inside a check to require a
+reachable loop with no normal exit. Use `fail` edges to constrain error
+exits. Both sides of a branch may be explored, even for correlated tests.
+
+| Event | Meaning |
+|---|---|
+| `call.pkg.f` | Direct call |
+| `ok.pkg.f` | Success path of an immediately propagated call with `?` |
+| `unchecked.pkg.f` | Result without immediate propagation. List an explicit edge for this case if the check also uses `ok.pkg.f`. |
+| `okvar.r` | Success path of `r?` |
+| `guard.pkg.f` | Continuation after `if !f(args) { ... }` with no fallthrough from the body and no `else` |
+| `yes.x>y`, `not.x>y` | Outcomes of a simple field or name comparison against a field, name or integer |
+| `let.x=expr`, `set.x=expr` | Immutable initializer or direct assignment to a name or field path. Omit `=expr` to check only the destination. |
+| `take.name`, `give.name` | Receive from or send to a named permit channel |
+
+Use qualified names for non-generic free functions. Write arguments and
+expressions as concatenated source tokens without spaces or string
+literals. The verifier compares spellings. It cannot infer value equality,
+resolve aliases or establish that two identical names refer to the same
+storage. Pair call checks with predicate proofs for the values they use.
+
+For concurrent handlers, put `locks gate db` and
+`schedule main.serve main.serve` before the first check. This models two
+instances of the handler sharing two distinct, single-permit channels.
+List required entry permits after a function name, as in
+`check main.flush gate db`. Each exit must restore the entry set.
+Acquisitions must follow declaration order, including through selected
+callees. Check each task separately. The checker rejects an inline
+`par` group in a selected function.
+
+The scheduler interleaves the listed tasks' projected transitions. A
+busy permit blocks acquisition. Returning or failing resets a task to
+state zero. Every reachable combination must have a path back to all
+zeroes. This tests possible recovery. It cannot guarantee fairness,
+termination, correct channel initialization or progress on real I/O.
+Nested calls are summarized at the caller. Work inside unselected
+functions, machine traps and unlisted effects are outside the proof.
+
+Use up to 8 permits, 2–8 scheduled instances, 127 checks, 64 states per
+check and 2,048 transitions total. The search stops with an error above
+65,535 reachable tuples or 524,287 enabled transitions. JSON includes
+the counts under `protocols`. A rejected trace prints its recent events
+on standard error.
+
 ### Verify declarations
 
 #### Prove a rule used by the program
@@ -622,10 +697,14 @@ A block with no invariant is unproven. Both `UNPROVEN` and
   that argument.
 - The finite state model follows the declared `@fsm` graph, including
   explicit enum tags, terminal states and fallible transitions.
-- The storage model covers one new file in an isolated `rfork(1)`.
-  A write appends literal bytes. File control 0 makes the current length
-  durable. Directory control 1 makes the entry durable. One simulated
-  power cut discards unsynced bytes. The model also supports a virtual
+- The storage model covers one file and one optional atomic replacement
+  in an isolated `rfork(1)`. A write appends literal bytes. File control
+  0 makes the current length durable. Directory control 1 makes the
+  name durable. Once the original file and its name are durable, write
+  and close a second file and call `plan9.rename(temp, original)?`.
+  A simulated cut before directory sync checks both the old binding and
+  the replacement. After sync only the replacement survives. In either
+  case unsynced bytes are lost. This model checks lengths only. The model also supports a virtual
   clock advanced by an unsigned duration. It performs no host I/O.
 - `COUNTEREXAMPLE` identifies a false condition, rejected transition
   or lost directory entry. Unsupported operations, possible overflow
