@@ -14,6 +14,8 @@ struct LowerSummary {
 
 var lw_native: bool
 
+var lw_wasm_records: bool
+
 // Messages for native asserts and vector bounds, each ended by a newline.
 // They stay out of the literal pool, which has a documented limit. Once
 // this table is full a failure exits without a message.
@@ -1705,7 +1707,16 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
             if fi < g_ir_fn_count {
                 pt = mir_loc_ty(mir_fn_param(fi, count))
             }
-            let arg: u32 = lw_expr(src, ch, pt, depth + 1)
+            var arg: u32 = IR_NONE
+            if lw_wasm_records && fi < g_ir_fn_count && mir_ty_kind(pt) == IR_TY_REF && mir_ty_kind(mir_ty_elem(pt)) == IR_TY_STRUCT {
+                arg = lw_wasm_call_arg(src, ch, mir_fn_param(fi, count), depth + 1)
+            } else {
+                arg = lw_expr(src, ch, pt, depth + 1)
+            }
+            // Reject mutable slice parameters when their argument aliases readonly storage.
+            if lw_wasm_records && fi < g_ir_fn_count && mir_ty_kind(pt) == IR_TY_SLICE && lw_mutable[mir_fn_param(fi, count)] && lw_wasm_readonly(arg) {
+                return lw_bad()
+            }
             if pt == IR_NONE {
                 pt = mir_ex_ty(arg)
             }
@@ -2077,7 +2088,11 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         } else {
             obj = lw_expr(src, a, IR_NONE, d)
         }
-        let obj_ty: u32 = mir_ex_ty(obj)
+        var obj_ty: u32 = mir_ex_ty(obj)
+        if lw_wasm_records && mir_ty_kind(obj_ty) == IR_TY_REF && mir_ty_kind(mir_ty_elem(obj_ty)) == IR_TY_STRUCT {
+            obj = mir_expr_node(IR_EXPR_DEREF, mir_ty_elem(obj_ty), obj, 0)
+            obj_ty = mir_ex_ty(obj)
+        }
         if mir_ty_kind(obj_ty) == IR_TY_VEC {
             if lw_eq(src, z, "x") {
                 return lw_lane(obj, 0)
@@ -2440,7 +2455,7 @@ func lw_zero_block(t: u32) -> bool {
 // Check the owner before replacing a slice expression with a temporary.
 func lw_writable(ex: u32) -> bool {
     var base = ex
-    while mir_expr_kind(base) == IR_EXPR_SLICE || mir_expr_kind(base) == IR_EXPR_FIELD {
+    while mir_expr_kind(base) == IR_EXPR_SLICE || mir_expr_kind(base) == IR_EXPR_FIELD || (lw_wasm_records && (mir_expr_kind(base) == IR_EXPR_INDEX || mir_expr_kind(base) == IR_EXPR_DEREF)) {
         // Mutating a record does not grant write access to borrowed data.
         if mir_expr_kind(base) == IR_EXPR_FIELD && mir_ty_kind(mir_ex_ty(base)) == IR_TY_SLICE {
             return false
@@ -2451,6 +2466,20 @@ func lw_writable(ex: u32) -> bool {
         return true
     }
     return mir_expr_kind(base) == IR_EXPR_LOCAL && lw_mutable[mir_expr_lhs(base)]
+}
+
+func lw_wasm_readonly(ex: u32) -> bool {
+    var base = ex
+    while mir_expr_kind(base) == IR_EXPR_FIELD || mir_expr_kind(base) == IR_EXPR_DEREF || mir_expr_kind(base) == IR_EXPR_INDEX || mir_expr_kind(base) == IR_EXPR_SLICE {
+        base = mir_expr_lhs(base)
+    }
+    if mir_expr_kind(base) != IR_EXPR_LOCAL {
+        return false
+    }
+    let local: u32 = mir_expr_lhs(base)
+    // Slice locals can preserve aliases into readonly borrowed records.
+    let kind: u32 = mir_ty_kind(mir_loc_ty(local))
+    return (kind == IR_TY_REF || kind == IR_TY_SLICE) && !lw_mutable[local]
 }
 
 func lw_local_binding(src: []u8, n: u32, depth: u32, mutable: bool) {
@@ -2562,12 +2591,22 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
     } else if sym == lw_s_assign_stmt {
         let place: u32 = lw_expr(src, a, IR_NONE, d)
         let t: u32 = mir_ex_ty(place)
+        // A writable slice local must not be rebound to a readonly alias.
+        if lw_wasm_records && lw_wasm_readonly(place) {
+            lw_error()
+            return
+        }
         if mir_ty_kind(t) == IR_TY_GRANT || mir_ty_kind(t) == IR_TY_REF {
             lw_error()
             return
         }
         let op: u32 = lw_compound_op(src, lw_start[b], lw_start[b] + cst_size[b])
         let val: u32 = lw_expr(src, lw_next[b], t, d)
+        // Writable slice locals cannot take aliases from readonly storage.
+        if lw_wasm_records && mir_ty_kind(t) == IR_TY_SLICE && lw_writable(place) && lw_wasm_readonly(val) {
+            lw_error()
+            return
+        }
         var v: u32 = lw_cast(val, t)
         if op != 0 {
             v = mir_expr_binop(t, op, place, v)
@@ -3045,10 +3084,11 @@ func lw_signature(src: []u8, di: u32) {
     var ch: u32 = lw_first[lw_child(n, g_sym_param_list)]
     while ch != 0 {
         if (cst_sym[ch] as u32) == g_sym_param {
-            let t: u32 = lw_type(src, lw_after(src, ch, ":"), 0u32)
+            let type_node: u32 = lw_after(src, ch, ":")
+            let t: u32 = lw_wasm_param_type(src, type_node, 0u32)
             let local = lw_local(src, lw_child(ch, g_sym_identifier), t, 1u8)
             if local != IR_NONE {
-                lw_mutable[local] = lw_after(src, lw_after(src, ch, ":"), "mut") != 0
+                lw_mutable[local] = lw_after(src, type_node, "mut") != 0
             }
         }
         ch = lw_next[ch]
@@ -4084,6 +4124,48 @@ func lw_ref(t: u32) -> u32 {
         return old
     }
     return mir_add_type(IR_TY_REF, t, 8)
+}
+
+func lw_wasm_param_type(src: []u8, n: u32, depth: u32) -> u32 {
+    if lw_wasm_records && (cst_sym[n] as u32) == lw_s_ref_type {
+        let t: u32 = lw_type(src, lw_last[n], depth + 1)
+        if mir_ty_kind(t) != IR_TY_STRUCT {
+            return lw_bad()
+        }
+        return lw_ref(t)
+    }
+    return lw_type(src, n, depth)
+}
+
+func lw_wasm_call_arg(src: []u8, n: u32, param: u32, depth: u32) -> u32 {
+    let pt: u32 = mir_loc_ty(param)
+    let mutable_param: bool = lw_mutable[param]
+    let first: u32 = lw_first[n]
+    if (cst_sym[n] as u32) == lw_s_unary_expr {
+        let op: u32 = first
+        let operand: u32 = lw_next[op]
+        let local_expr: u32 = lw_expr(src, lw_last[n], IR_NONE, depth)
+        if mir_expr_kind(local_expr) != IR_EXPR_LOCAL || mir_ex_ty(local_expr) != mir_ty_elem(pt) {
+            return lw_bad()
+        }
+        let local: u32 = mir_expr_lhs(local_expr)
+        if mutable_param {
+            if !lw_eq(src, op, "&") || !lw_eq(src, operand, "mut") || !lw_mutable[local] {
+                return lw_bad()
+            }
+        } else if !lw_eq(src, op, "&") || (lw_eq(src, operand, "mut") && !lw_mutable[local]) {
+            return lw_bad()
+        }
+        return mir_expr_node(IR_EXPR_BORROW, pt, local_expr, 0)
+    }
+    let ex: u32 = lw_expr(src, n, IR_NONE, depth)
+    if mir_expr_kind(ex) == IR_EXPR_LOCAL && mir_ex_ty(ex) == pt {
+        if mutable_param && !lw_mutable[mir_expr_lhs(ex)] {
+            return lw_bad()
+        }
+        return ex
+    }
+    return lw_bad()
 }
 
 func lw_trace(message: u32) {
