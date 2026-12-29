@@ -42,9 +42,16 @@ struct TapeFill {
     counted: bool,
 }
 
-// 0 passes calls to the kernel, 1 records and 2 replays. It is 0 while the
-// tape itself is at work and in a child after fork.
+// 0 passes calls to the kernel, 1 records, 2 replays, and 3 simulates
+// deterministically (seeded RNG, virtual clock, optional fault injection).
+// It is 0 while the tape itself is at work and in a child after fork.
 var tapeMode: usize
+
+var simRng: u64
+
+var simClockNs: u64
+
+var simFaultRate: u64
 
 var tapeFile: usize
 
@@ -365,6 +372,15 @@ func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f:
         }
         return kernel(n, a, b, c, d, e, f)
     }
+    if mode == 3 {
+        tapeMode = 0
+        let simResult = simCall(n, a, b, c, d, e, f)
+        if n == 57 && simResult == 0 {
+            return 0
+        }
+        tapeMode = 3
+        return simResult
+    }
     tapeMode = 0
     tapeCount += 1
     let rule = readWord(tapeFind(n) + 8)
@@ -487,6 +503,148 @@ func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f:
     return result
 }
 
+// SplitMix64 deterministic PRNG for simulation mode (tapeMode == 3).
+func simNextU64() -> u64 {
+    simRng += 0x9e3779b97f4a7c15
+    var z = simRng
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+func simFillRandom(buf: usize, len: usize) {
+    if buf == 0 || len == 0 {
+        return
+    }
+    let out = lend(buf, len)
+    var i: usize = 0
+    while i < len {
+        var v = simNextU64()
+        var j: usize = 0
+        while j < 8 && i < len {
+            out[i] = (v & 255) as u8
+            v >>= 8
+            i += 1
+            j += 1
+        }
+    }
+}
+
+func simAddNs(base: u64, delta: u64) -> u64 {
+    if delta > 0xffffffffffffffff - base {
+        return 0xffffffffffffffff
+    }
+    return base + delta
+}
+
+func simTimespecNs(addr: usize) -> u64 {
+    let sec = readWord(addr) as u64
+    let nsec = readWord(addr + 8) as u64
+    if sec > 0xffffffffffffffff / 1000000000 {
+        return 0xffffffffffffffff
+    }
+    return simAddNs(sec * 1000000000, nsec)
+}
+
+func simShouldFault(n: usize, a: usize) -> bool {
+    if simFaultRate == 0 {
+        return false
+    }
+    if (n == 0 || n == 1 || n == 17) && a > 2 {
+        return true
+    }
+    return n == 42 || n == 44 || n == 45
+}
+
+// Handles syscalls in deterministic simulation mode (tapeMode == 3).
+// All syscall numbers entering tapeCall are canonical Linux/amd64 numbers
+// on both linux/amd64 and linux/arm64 (see tape_arm64.kd and tape_system.kd).
+func simCall(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
+    if n == 231 {
+        kernel(n, a, 0, 0, 0, 0, 0)
+    }
+    if n == 59 && c == tapeView {
+        return kernel(n, a, b, tapeOutside, d, e, f)
+    }
+    // getrandom (318 amd64 / translated from 278 arm64).
+    if n == 318 {
+        simFillRandom(a, b)
+        return b as i64
+    }
+    // clock_gettime (228 amd64 / translated from 113 arm64).
+    if n == 228 {
+        simClockNs = simAddNs(simClockNs, 1000)
+        if b != 0 {
+            tapeStoreBytes(b, (simClockNs / 1000000000) as usize, 8)
+            tapeStoreBytes(b + 8, (simClockNs % 1000000000) as usize, 8)
+        }
+        return 0
+    }
+    // nanosleep (35 amd64 / translated from 101 arm64).
+    if n == 35 {
+        if a != 0 {
+            simClockNs = simAddNs(simClockNs, simTimespecNs(a))
+        }
+        if b != 0 {
+            tapeStoreBytes(b, 0, 8)
+            tapeStoreBytes(b + 8, 0, 8)
+        }
+        return 0
+    }
+    // clock_nanosleep (230 amd64 / translated from 115 arm64).
+    if n == 230 {
+        if c != 0 {
+            let req = simTimespecNs(c)
+            if (b & 1) == 0 {
+                simClockNs = simAddNs(simClockNs, req)
+            } else if req > simClockNs {
+                simClockNs = req
+            }
+        }
+        if d != 0 && (b & 1) == 0 {
+            tapeStoreBytes(d, 0, 8)
+            tapeStoreBytes(d + 8, 0, 8)
+        }
+        return 0
+    }
+    // Deterministic fault injection on non-stdio I/O and socket syscalls.
+    if simShouldFault(n, a) {
+        let roll = simNextU64()
+        if (roll % 1000) < simFaultRate {
+            if ((roll / 1000) & 1) == 0 {
+                return -4
+            }
+            return -11
+        }
+    }
+    return kernel(n, a, b, c, d, e, f)
+}
+
+func tapeParseU64(s: str, name: str) -> u64 {
+    if s.len == 0 {
+        tapeSay(name)
+        tapeSay(" must be an unsigned integer")
+        tapeStop()
+    }
+    var v: u64 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        if c < 48 || c > 57 {
+            tapeSay(name)
+            tapeSay(" must be an unsigned integer")
+            tapeStop()
+        }
+        let d = (c - 48) as u64
+        if v > (0xffffffffffffffff - d) / 10 {
+            tapeSay(name)
+            tapeSay(" is out of range for u64")
+            tapeStop()
+        }
+        v = v * 10 + d
+    }
+    return v
+}
+
 // Runs before main and before any other system call. Returns the address
 // of the arguments and the environment for the program.
 func tapeStart(stack: usize) -> usize {
@@ -496,6 +654,9 @@ func tapeStart(stack: usize) -> usize {
     let until = tapeSetting(stack, "KUDA_REPLAY_UNTIL=")
     let trace = tapeSetting(stack, "KUDA_REPLAY_TRACE=")
     let stop = tapeSetting(stack, "KUDA_REPLAY_BREAK=")
+    let simSeed = tapeSetting(stack, "KUDA_SIM_SEED=")
+    let simTime = tapeSetting(stack, "KUDA_SIM_TIME=")
+    let simFault = tapeSetting(stack, "KUDA_SIM_FAULT_RATE=")
     if replay == "" && (until != "" || trace != "" || stop != "") {
         tapeSay("KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>")
         tapeStop()
@@ -505,14 +666,38 @@ func tapeStart(stack: usize) -> usize {
         tapeSay("this program was built with --tape for macOS, where it can only replay: set KUDA_REPLAY=<file> to a tape from Linux")
         tapeStop()
     }
-    if (record == "") == (replay == "") {
-        tapeSay("this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both")
-        tapeStop()
-    }
     var argc = readWord(stack)
     var header = TapeHeader.{ name: 0x455041544144554b, version: 2, platform: own }
     tapeVersion = 2
     tapePlatform = own
+    if record == "" && replay == "" && simSeed != "" {
+        let seed = tapeParseU64(simSeed, "KUDA_SIM_SEED")
+        var startTime: u64 = 1700000000000000000
+        if simTime != "" {
+            startTime = tapeParseU64(simTime, "KUDA_SIM_TIME")
+        }
+        var faultRate: u64 = 0
+        if simFault != "" {
+            faultRate = tapeParseU64(simFault, "KUDA_SIM_FAULT_RATE")
+            if faultRate > 1000 {
+                tapeSay("KUDA_SIM_FAULT_RATE must be between 0 and 1000")
+                tapeStop()
+            }
+        }
+        simRng = seed
+        simClockNs = startTime
+        simFaultRate = faultRate
+        tapeKeep(stack)
+        tapeHide(stack)
+        tapeArrange(argc)
+        tapeView = (&tapeWords) as usize + 16 + argc * 8
+        tapeMode = 3
+        return (&tapeWords) as usize
+    }
+    if (record == "") == (replay == "") {
+        tapeSay("this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both")
+        tapeStop()
+    }
     if record != "" {
         tapeKeep(stack)
         tapeHide(stack)
@@ -623,9 +808,9 @@ func tapeOpen(what: str, file: str, flags: usize) -> usize {
     return high as usize
 }
 
-// The settings of the tape. A child must not write to this tape.
+// The settings of the tape. A child must not write to this tape or see harness vars.
 func tapeOwn(s: str) -> bool {
-    return str_starts_with(s, "KUDA_RECORD=") || str_starts_with(s, "KUDA_REPLAY=") || str_starts_with(s, "KUDA_REPLAY_UNTIL=") || str_starts_with(s, "KUDA_REPLAY_TRACE=") || str_starts_with(s, "KUDA_REPLAY_BREAK=")
+    return str_starts_with(s, "KUDA_RECORD=") || str_starts_with(s, "KUDA_REPLAY=") || str_starts_with(s, "KUDA_REPLAY_UNTIL=") || str_starts_with(s, "KUDA_REPLAY_TRACE=") || str_starts_with(s, "KUDA_REPLAY_BREAK=") || str_starts_with(s, "KUDA_SIM_SEED=") || str_starts_with(s, "KUDA_SIM_TIME=") || str_starts_with(s, "KUDA_SIM_FAULT_RATE=")
 }
 
 // Whether the program can read this variable. The names follow the end of the

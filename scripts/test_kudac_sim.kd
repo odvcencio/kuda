@@ -1,0 +1,358 @@
+pkg main
+
+// End-to-end test suite for deterministic simulation testing (DST):
+//   KUDA_SIM_SEED / KUDA_SIM_TIME / KUDA_SIM_FAULT_RATE on --tape builds
+//   and native `kuda sim`.
+//
+// Usage: kuda run scripts/test_kudac_sim.kd -- <path-to-kuda>
+var compiler: str = ""
+
+var tmpDir: str = ""
+
+var passed: usize = 0
+
+var failed: usize = 0
+
+var outA: [65536]u8
+
+var outB: [65536]u8
+
+var envBufA: [256]u8
+
+var envBufB: [256]u8
+
+var tmpPathBuf: [4096]u8
+
+func check(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        eprintln("FAIL {}: {}", name, detail)
+    }
+}
+
+func joinPath(dir: str, file: str) -> str {
+    var n: usize = 0
+    for i in 0..dir.len {
+        tmpPathBuf[n] = dir[i]
+        n += 1
+    }
+    tmpPathBuf[n] = 47
+    n += 1
+    for i in 0..file.len {
+        tmpPathBuf[n] = file[i]
+        n += 1
+    }
+    return tmpPathBuf[0..n].as_str()
+}
+
+func writeFile(path: str, text: str) -> !void uses /fs:rw {
+    fs.write_file(path, text.bytes())?
+}
+
+func runOut(bin: str, args: []str, mut buf: []mut u8, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+    let rc = proc.run(bin, args, b"", buf, outLen, 60000)
+    if rc.err != 0 {
+        return -1
+    }
+    return rc.val
+}
+
+func runEnv(bin: str, env: []str, mut buf: []mut u8, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+    *outLen = 0
+    var emptyArgs: [1]str
+    var stdinW: i32 = -1
+    var stdoutR: i32 = -1
+    let pid = proc.start_pipes(bin, emptyArgs[0..0], env, "", &mut stdinW, &mut stdoutR)
+    if pid.err != 0 {
+        return -1
+    }
+    fs.close(stdinW)
+    var used: usize = 0
+    while used < buf.len {
+        let rd = fs.read_fd(stdoutR, buf[used..buf.len])
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+        used += rd.val
+    }
+    fs.close(stdoutR)
+    * outLen = used
+    var code: i32 = 0
+    while true {
+        let done = proc.wait_nb(pid.val, &mut code)
+        if done.err != 0 {
+            return -1
+        }
+        if done.val {
+            return code
+        }
+    }
+    return -1
+}
+
+func copyBytes(src: []u8, mut dst: []mut u8) -> usize {
+    for i in 0..src.len {
+        dst[i] = src[i]
+    }
+    return src.len
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func strVal(buf: []u8, n: usize) -> str {
+    return buf[0..n].as_str()
+}
+
+func parseU64(s: str) -> u64 {
+    var v: u64 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        if c < 48 || c > 57 {
+            break
+        }
+        v = v * 10 + (c - 48) as u64
+    }
+    return v
+}
+
+func findAfter(hay: str, needle: str) -> str {
+    for i in 0..hay.len {
+        if i + needle.len <= hay.len && hay[i..i + needle.len].as_str() == needle {
+            return hay[i + needle.len..hay.len].as_str()
+        }
+    }
+    return ""
+}
+
+func fmtU64(v: u64, mut buf: []mut u8) -> str {
+    var i = buf.len
+    var x = v
+    while true {
+        i -= 1
+        buf[i] = (48 + x % 10) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return buf[i..buf.len].as_str()
+}
+
+func cleanupTmp() uses /fs:rw, /proc:exec, /env:ro {
+    let rmArgs: [2]str = ["-rf", tmpDir]
+    var rmLen: usize = 0
+    runOut("/bin/rm", rmArgs[..], outB[..], &mut rmLen)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_sim.kd -- <path-to-kuda>")
+        return 2
+    }
+    var argIdx: usize = 1
+    if os.argv(1) == "--" && os.argc() >= 3 {
+        argIdx = 2
+    }
+    compiler = os.argv(argIdx)
+    var pidBuf: [24]u8
+    let pidStr = fmtU64(os.pid() as u64, pidBuf[..])
+    var dirArr: [128]u8
+    var dn: usize = 0
+    let pfx = "/tmp/kuda-sim-test-"
+    for i in 0..pfx.len {
+        dirArr[dn] = pfx[i]
+        dn += 1
+    }
+    for i in 0..pidStr.len {
+        dirArr[dn] = pidStr[i]
+        dn += 1
+    }
+    tmpDir = dirArr[0..dn].as_str()
+    fs.mkdir_all(tmpDir)
+    defer cleanupTmp()
+    // 1. kuda help sim
+    let hArgs: [2]str = ["help", "sim"]
+    var hn: usize = 0
+    let hrc = runOut(compiler, hArgs[..], outA[..], &mut hn)
+    let hs = strVal(outA[..], hn)
+    check("help sim", hrc == 0 && str.contains(hs, "usage: kuda sim") && str.contains(hs, "--seed="), hs)
+    // 2. Seeded RNG determinism + env stripping (tapeOwn)
+    var rngSrcBuf: [256]u8
+    var rngBinBuf: [256]u8
+    let rngSrcRaw = joinPath(tmpDir, "rng.kd")
+    for i in 0..rngSrcRaw.len {
+        rngSrcBuf[i] = rngSrcRaw[i]
+    }
+    let rngSrc = rngSrcBuf[0..rngSrcRaw.len].as_str()
+    let rngBinRaw = joinPath(tmpDir, "rng.elf")
+    for i in 0..rngBinRaw.len {
+        rngBinBuf[i] = rngBinRaw[i]
+    }
+    let rngBin = rngBinBuf[0..rngBinRaw.len].as_str()
+    let rngCode = "pkg main\nfunc main() -> i32 uses /rand:ro, /env:ro, /io/stdout:wo {\n    var b: [16]u8\n    let r = os.random(b[..])\n    if r.err != 0 {\n        return 2\n    }\n    for i in 0..b.len {\n        print(\"{} \", b[i])\n    }\n    println(\"seed=[{}]\", os.env(\"KUDA_SIM_SEED\") ?? \"\")\n    return 0\n}\n"
+    let _ = writeFile(rngSrc, rngCode)
+    let rbArgs: [6]str = ["build", "--tape", "--tape-env=all", "-o", rngBin, rngSrc]
+    var rbn: usize = 0
+    let rbrc = runOut(compiler, rbArgs[..], outA[..], &mut rbn)
+    check("build rng --tape", rbrc == 0, strVal(outA[..], rbn))
+    let re1: [1]str = ["KUDA_SIM_SEED=42"]
+    var rn1: usize = 0
+    var rn2: usize = 0
+    var rn3: usize = 0
+    let rr1 = runEnv(rngBin, re1[..], outA[..], &mut rn1)
+    let rsaved = copyBytes(outA[0..rn1], envBufA[..])
+    let rr2 = runEnv(rngBin, re1[..], outB[..], &mut rn2)
+    let rs1 = strVal(envBufA[..], rsaved)
+    check("rng same seed identical", rr1 == 0 && rr2 == 0 && bytesEq(envBufA[0..rsaved], outB[0..rn2]), rs1)
+    check("rng guest cannot see KUDA_SIM_SEED", str.contains(rs1, "seed=[]"), rs1)
+    let re2: [1]str = ["KUDA_SIM_SEED=43"]
+    let rr3 = runEnv(rngBin, re2[..], outB[..], &mut rn3)
+    check("rng different seeds differ", rr1 == 0 && rr3 == 0 && rn3 > 0 && !bytesEq(envBufA[0..rsaved], outB[0..rn3]), rs1)
+    // 3. Virtual clock determinism + instant 5s sleep
+    var clockSrcBuf: [256]u8
+    var clockBinBuf: [256]u8
+    let clockSrcRaw = joinPath(tmpDir, "clock.kd")
+    for i in 0..clockSrcRaw.len {
+        clockSrcBuf[i] = clockSrcRaw[i]
+    }
+    let clockSrc = clockSrcBuf[0..clockSrcRaw.len].as_str()
+    let clockBinRaw = joinPath(tmpDir, "clock.elf")
+    for i in 0..clockBinRaw.len {
+        clockBinBuf[i] = clockBinRaw[i]
+    }
+    let clockBin = clockBinBuf[0..clockBinRaw.len].as_str()
+    let clockCode = "pkg main\nfunc main() -> i32 uses /clock:ro, /io/stdout:wo {\n    let t0 = clock.wall_ns()\n    clock.sleep_ms(5000)\n    let t1 = clock.wall_ns()\n    println(\"{}\", t1 - t0)\n    return 0\n}\n"
+    let _ = writeFile(clockSrc, clockCode)
+    let cbArgs: [5]str = ["build", "--tape", "-o", clockBin, clockSrc]
+    var cbn: usize = 0
+    let cbrc = runOut(compiler, cbArgs[..], outA[..], &mut cbn)
+    check("build clock --tape", cbrc == 0, strVal(outA[..], cbn))
+    let cenv: [2]str = ["KUDA_SIM_SEED=7", "KUDA_SIM_TIME=1700000000000000000"]
+    var cn1: usize = 0
+    var cn2: usize = 0
+    let wall0 = clock.mono_ns()
+    let cr1 = runEnv(clockBin, cenv[..], outA[..], &mut cn1)
+    let wall1 = clock.mono_ns()
+    let elapsedMs = (wall1 - wall0) / 1000000
+    let delta = parseU64(strVal(outA[..], cn1))
+    let cr2 = runEnv(clockBin, cenv[..], outB[..], &mut cn2)
+    check("virtual sleep 5s instant", cr1 == 0 && elapsedMs < 200 && delta >= 5000000000, strVal(outA[..], cn1))
+    check("virtual clock deterministic", cr2 == 0 && bytesEq(outA[0..cn1], outB[0..cn2]), strVal(outB[..], cn2))
+    // 4. Deterministic fault injection on file read (fd > 2)
+    var faultSrcBuf: [256]u8
+    var faultBinBuf: [256]u8
+    var dataFileBuf: [256]u8
+    let faultSrcRaw = joinPath(tmpDir, "fault.kd")
+    for i in 0..faultSrcRaw.len {
+        faultSrcBuf[i] = faultSrcRaw[i]
+    }
+    let faultSrc = faultSrcBuf[0..faultSrcRaw.len].as_str()
+    let faultBinRaw = joinPath(tmpDir, "fault.elf")
+    for i in 0..faultBinRaw.len {
+        faultBinBuf[i] = faultBinRaw[i]
+    }
+    let faultBin = faultBinBuf[0..faultBinRaw.len].as_str()
+    let dataFileRaw = joinPath(tmpDir, "data.txt")
+    for i in 0..dataFileRaw.len {
+        dataFileBuf[i] = dataFileRaw[i]
+    }
+    let dataFile = dataFileBuf[0..dataFileRaw.len].as_str()
+    let _ = writeFile(dataFile, "hello fault injection world\n")
+    var fcodeBuf: [1024]u8
+    var fcn: usize = 0
+    let fp1 = "pkg main\nfunc main() -> i32 uses /fs:ro, /io/stdout:wo {\n    var eintr_or_eagain: usize = 0\n    for i in 0..20 {\n        let fd = fs.open_ro(\""
+    let fp2 = "\")\n        if fd.err != 0 {\n            return 2\n        }\n        var b: [16]u8\n        let rd = fs.pread(fd.val, 0, b[..])\n        fs.close(fd.val)\n        if rd.err == 4 || rd.err == 11 {\n            eintr_or_eagain += 1\n        }\n    }\n    println(\"faults={}\", eintr_or_eagain)\n    return 0\n}\n"
+    for i in 0..fp1.len {
+        fcodeBuf[fcn] = fp1[i]
+        fcn += 1
+    }
+    for i in 0..dataFile.len {
+        fcodeBuf[fcn] = dataFile[i]
+        fcn += 1
+    }
+    for i in 0..fp2.len {
+        fcodeBuf[fcn] = fp2[i]
+        fcn += 1
+    }
+    let _ = writeFile(faultSrc, fcodeBuf[0..fcn].as_str())
+    let fbArgs: [5]str = ["build", "--tape", "-o", faultBin, faultSrc]
+    var fbn: usize = 0
+    let fbrc = runOut(compiler, fbArgs[..], outA[..], &mut fbn)
+    check("build fault --tape", fbrc == 0, strVal(outA[..], fbn))
+    let fenv: [2]str = ["KUDA_SIM_SEED=123", "KUDA_SIM_FAULT_RATE=500"]
+    var fn1: usize = 0
+    var fn2: usize = 0
+    let fr1 = runEnv(faultBin, fenv[..], outA[..], &mut fn1)
+    let fr2 = runEnv(faultBin, fenv[..], outB[..], &mut fn2)
+    let fs1 = strVal(outA[..], fn1)
+    let fcount = parseU64(findAfter(fs1, "faults="))
+    check("fault injection triggers", fr1 == 0 && fcount > 0 && fcount < 20, fs1)
+    check("fault injection deterministic", fr2 == 0 && bytesEq(outA[0..fn1], outB[0..fn2]), fs1)
+    // 5. kuda sim --seed=10 --runs=5 --json passes on deterministic program
+    let pArgs: [5]str = ["sim", "--seed=10", "--runs=5", "--json", rngSrc]
+    var pn: usize = 0
+    let prc = runOut(compiler, pArgs[..], outA[..], &mut pn)
+    let ps = strVal(outA[..], pn)
+    check("kuda sim pass --json", prc == 0 && str.contains(ps, "\"ok\":true") && str.contains(ps, "\"passed\":5") && str.contains(ps, "\"failed\":0") && str.contains(ps, "\"deterministic\":true"), ps)
+    // 6. kuda sim --seed=1 --runs=50 --json catches seeded failure and reports exact failing_seed
+    var bugSrcBuf: [256]u8
+    let bugSrcRaw = joinPath(tmpDir, "bug.kd")
+    for i in 0..bugSrcRaw.len {
+        bugSrcBuf[i] = bugSrcRaw[i]
+    }
+    let bugSrc = bugSrcBuf[0..bugSrcRaw.len].as_str()
+    var expectedSeed: u64 = 0
+    var probe: u64 = 1
+    while probe <= 50 {
+        var z = probe + 0x9e3779b97f4a7c15
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+        z ^= (z >> 31)
+        if (z & 31) == 7 {
+            expectedSeed = probe
+            break
+        }
+        probe += 1
+    }
+    let bugCode = "pkg main\nfunc main() -> i32 uses /rand:ro, /io/stdout:wo {\n    var b: [1]u8\n    let r = os.random(b[..])\n    if r.err != 0 {\n        return 2\n    }\n    if (b[0] & 31) == 7 {\n        return 1\n    }\n    return 0\n}\n"
+    let _ = writeFile(bugSrc, bugCode)
+    let gArgs: [5]str = ["sim", "--seed=1", "--runs=50", "--json", bugSrc]
+    var gn: usize = 0
+    let grc = runOut(compiler, gArgs[..], outA[..], &mut gn)
+    let gs = strVal(outA[..], gn)
+    var eb: [24]u8
+    let expStr = fmtU64(expectedSeed, eb[..])
+    var needBuf: [64]u8
+    let npfx = "\"failing_seed\":"
+    var nn: usize = 0
+    for i in 0..npfx.len {
+        needBuf[nn] = npfx[i]
+        nn += 1
+    }
+    for i in 0..expStr.len {
+        needBuf[nn] = expStr[i]
+        nn += 1
+    }
+    needBuf[nn] = 44
+    nn += 1
+    let need = needBuf[0..nn].as_str()
+    check("kuda sim catches seeded bug", grc == 1 && expectedSeed > 0 && str.contains(gs, "\"ok\":false") && str.contains(gs, need), gs)
+    println("sim tests: passed={} failed={}", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
