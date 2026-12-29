@@ -1192,9 +1192,207 @@ func module_component(s: str, path: bool) -> bool {
     return true
 }
 
-func module_override(src: []u8, alias: str, mod: str) -> str {
-    // Inside each tier the alias takes priority over a shared module key,
-    // regardless of declaration order.
+// Lowercase hex SHA and Go-style pseudo-version parsing bounds.
+const (
+    ModByteDash: u8 = 45
+    ModByteDot: u8 = 46
+    ModByteSlash: u8 = 47
+    ModByteZero: u8 = 48
+    ModByteNine: u8 = 57
+    ModByteUpperA: u8 = 65
+    ModByteUpperZ: u8 = 90
+    ModByteLowerA: u8 = 97
+    ModByteLowerF: u8 = 102
+    ModByteLowerV: u8 = 118
+    ModByteLowerZ: u8 = 122
+    ModShortShaMin: usize = 7
+    ModPseudoShaMin: usize = 12
+    ModFullShaMax: usize = 40
+    ModTimestampLen: usize = 14
+)
+
+struct ModuleOverride {
+    path: str,
+    from_root: bool,
+}
+
+func module_is_digits(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for c in s {
+        if c < ModByteZero || c > ModByteNine {
+            return false
+        }
+    }
+    return true
+}
+
+func module_parse_uint(s: str) -> u32 {
+    var v: u32 = 0
+    for c in s {
+        v = v * 10 + ((c - ModByteZero) as u32)
+    }
+    return v
+}
+
+func module_is_valid_timestamp(ts: str) -> bool {
+    guard ts.len == ModTimestampLen && module_is_digits(ts) else {
+        return false
+    }
+    let year = module_parse_uint(str.slice(ts, 0, 4))
+    let month = module_parse_uint(str.slice(ts, 4, 6))
+    let day = module_parse_uint(str.slice(ts, 6, 8))
+    let hour = module_parse_uint(str.slice(ts, 8, 10))
+    let minute = module_parse_uint(str.slice(ts, 10, 12))
+    let second = module_parse_uint(str.slice(ts, 12, 14))
+    guard year >= 1970 && month >= 1 && month <= 12 && hour <= 23 && minute <= 59 && second <= 59 else {
+        return false
+    }
+    var maxDay: u32 = 31
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        maxDay = 30
+    } else if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        if leap {
+            maxDay = 29
+        } else {
+            maxDay = 28
+        }
+    }
+    return day >= 1 && day <= maxDay
+}
+
+func module_is_lower_hex(s: str, minLen: usize, maxLen: usize) -> bool {
+    guard s.len >= minLen && s.len <= maxLen else {
+        return false
+    }
+    for c in s {
+        let isDigit = c >= ModByteZero && c <= ModByteNine
+        let isHex = c >= ModByteLowerA && c <= ModByteLowerF
+        if !isDigit && !isHex {
+            return false
+        }
+    }
+    return true
+}
+
+func module_is_prerelease(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    var segStart: usize = 0
+    var segNumeric = true
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == ModByteDot {
+            let segLen = i - segStart
+            guard segLen > 0 else {
+                return false
+            }
+            if segNumeric && segLen > 1 && s[segStart] == ModByteZero {
+                return false
+            }
+            segStart = i + 1
+            segNumeric = true
+            continue
+        }
+        let c = s[i]
+        let isDigit = c >= ModByteZero && c <= ModByteNine
+        let isAlpha = (c >= ModByteUpperA && c <= ModByteUpperZ) || (c >= ModByteLowerA && c <= ModByteLowerZ)
+        guard isDigit || isAlpha || c == ModByteDash else {
+            return false
+        }
+        if !isDigit {
+            segNumeric = false
+        }
+    }
+    return true
+}
+
+// Returns the trailing commit hex SHA for a strict Go-style pseudo-version
+// (v0.0.0-YYYYMMDDHHMMSS-<hex>, vX.Y.Z-0.YYYYMMDDHHMMSS-<hex>, or
+// vX.Y.Z-pre.0.YYYYMMDDHHMMSS-<hex>), or "" if s is not a pseudo-version.
+func module_pseudo_sha(s: str) -> str {
+    guard s.len >= 3 && s[0] == ModByteLowerV else {
+        return ""
+    }
+    var i: usize = 1
+    var dots: usize = 0
+    var segStart: usize = 1
+    while i < s.len {
+        let c = s[i]
+        if c >= ModByteZero && c <= ModByteNine {
+            i += 1
+            continue
+        }
+        let segLen = i - segStart
+        guard segLen > 0 && !(segLen > 1 && s[segStart] == ModByteZero) else {
+            return ""
+        }
+        if c == ModByteDot && dots < 2 {
+            dots += 1
+            i += 1
+            segStart = i
+        } else if c == ModByteDash && dots == 2 {
+            break
+        } else {
+            return ""
+        }
+    }
+    guard i < s.len && s[i] == ModByteDash else {
+        return ""
+    }
+    let base = str.slice(s, 1, i)
+    let prefixEnd = i + 1
+    var lastDash = s.len
+    var j = prefixEnd
+    while j < s.len {
+        if s[j] == ModByteDash {
+            lastDash = j
+        }
+        j += 1
+    }
+    guard lastDash < s.len && lastDash >= prefixEnd + ModTimestampLen else {
+        return ""
+    }
+    let sha = str.slice(s, lastDash + 1, s.len)
+    guard module_is_lower_hex(sha, ModPseudoShaMin, ModFullShaMax) else {
+        return ""
+    }
+    let tsStart = lastDash - ModTimestampLen
+    guard module_is_valid_timestamp(str.slice(s, tsStart, lastDash)) else {
+        return ""
+    }
+    let middle = str.slice(s, prefixEnd, tsStart)
+    if middle == "" {
+        if base == "0.0.0" {
+            return sha
+        }
+        return ""
+    }
+    if middle == "0." {
+        return sha
+    }
+    if middle.len >= 4 && middle.ends_with(".0.") && module_is_prerelease(str.slice(middle, 0, middle.len - 3)) {
+        return sha
+    }
+    return ""
+}
+
+func module_commit_sha(ver: str) -> str {
+    if module_is_lower_hex(ver, ModShortShaMin, ModFullShaMax) {
+        return ver
+    }
+    return module_pseudo_sha(ver)
+}
+
+func module_is_commit_or_pseudo(s: str) -> bool {
+    return module_commit_sha(s) != ""
+}
+
+func module_override(src: []u8, alias: str, mod: str) -> ModuleOverride {
+    // Precedence: KUDA_REPLACE > root [replace] > declaring package [replace].
+    // Inside each tier, an alias match wins over a full module path match.
     let pairs = cli_string(cli_env_replace)
     var byModule = ""
     var first: usize = 0
@@ -1211,7 +1409,7 @@ func module_override(src: []u8, alias: str, mod: str) -> str {
             let key = fl_word(pairs, first, eq)
             let value = fl_word(pairs, eq + 1, end)
             if value != "" && key == alias {
-                return value
+                return ModuleOverride.{ path: value, from_root: true }
             }
             if mod != "" && key == mod && byModule == "" {
                 byModule = value
@@ -1220,28 +1418,28 @@ func module_override(src: []u8, alias: str, mod: str) -> str {
         first = end + 1
     }
     if byModule != "" {
-        return byModule
-    }
-    let local = pkg_replacement(src, alias)
-    if local != "" {
-        return local
-    }
-    if mod != "" {
-        byModule = pkg_replacement(src, mod)
-    }
-    if byModule != "" {
-        return byModule
+        return ModuleOverride.{ path: byModule, from_root: true }
     }
     for i in 0..cli_root_overrides {
         let key = cli_string(cli_root_keys[i])
         if key == alias {
-            return cli_string(cli_root_values[i])
+            return ModuleOverride.{ path: cli_string(cli_root_values[i]), from_root: true }
         }
-        if mod != "" && key == mod {
+        if mod != "" && key == mod && byModule == "" {
             byModule = cli_string(cli_root_values[i])
         }
     }
-    return byModule
+    if byModule != "" {
+        return ModuleOverride.{ path: byModule, from_root: true }
+    }
+    let local = pkg_replacement(src, alias)
+    if local != "" {
+        return ModuleOverride.{ path: local, from_root: false }
+    }
+    if mod != "" {
+        byModule = pkg_replacement(src, mod)
+    }
+    return ModuleOverride.{ path: byModule, from_root: false }
 }
 
 func module_directory(src: []u8, id: u32, i: u32, edge: u32) -> u32 uses /fs:ro {
@@ -1259,9 +1457,9 @@ func module_directory(src: []u8, id: u32, i: u32, edge: u32) -> u32 uses /fs:ro 
             return PKG_ERR_OVERFLOW
         }
     }
-    let replace = module_override(src, alias, mod)
-    if replace != "" {
-        path = replace
+    let ovr = module_override(src, alias, mod)
+    if ovr.path != "" {
+        path = ovr.path
     } else if mod != "" {
         // Offline resolution only. Never fall back to an unversioned
         // source path when the requested cache entry is absent.
@@ -1296,6 +1494,9 @@ func module_directory(src: []u8, id: u32, i: u32, edge: u32) -> u32 uses /fs:ro 
     }
     if path != "" {
         var base = cli_string(cli_dirs[id])
+        if ovr.path != "" && ovr.from_root {
+            base = cli_string(cli_dirs[0])
+        }
         if path[0] == 47 {
             base = ""
         }
@@ -1320,9 +1521,13 @@ func module_declaration(src: []u8, m: ManifestSummary, id: u32) -> u32 {
     if mod != "" && cli_module[id].size == 0 {
         return PKG_ERR_OVERFLOW
     }
+    if cli_expected_module[id].size != 0 && cli_string(cli_expected_module[id]) != mod {
+        return 5014
+    }
     if cli_expected_version[id].size != 0 {
+        let expectedVer = cli_string(cli_expected_version[id])
         let version = src[m.version_start..m.version_end].as_str()
-        if cli_string(cli_expected_module[id]) != mod || module_version(version) != module_version(cli_string(cli_expected_version[id])) {
+        if !module_is_commit_or_pseudo(expectedVer) && module_version(version) != module_version(expectedVer) {
             return 5014
         }
     }
@@ -1447,6 +1652,70 @@ func cli_dependencies(id: u32, src: []u8, m: ManifestSummary) -> u32 uses /fs:ro
     return PKG_OK
 }
 
+// Normalizes duplicate slashes, "." and ".." segments so equivalent
+// relative and root-relative replacement paths compare equal in cli_resolve.
+// Returns false on overflow so callers fail closed instead of comparing raw paths.
+func module_norm_dir(raw: str, mut out: []mut u8, mut outLen: &mut usize) -> bool {
+    var segStart: [256]usize
+    var segEnd: [256]usize
+    var depth: usize = 0
+    let abs = raw.len > 0 && raw[0] == ModByteSlash
+    var i: usize = 0
+    while i < raw.len {
+        while i < raw.len && raw[i] == ModByteSlash {
+            i += 1
+        }
+        if i >= raw.len {
+            break
+        }
+        let s = i
+        while i < raw.len && raw[i] != ModByteSlash {
+            i += 1
+        }
+        let seg = str.slice(raw, s, i)
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if depth > 0 && str.slice(raw, segStart[depth - 1], segEnd[depth - 1]) != ".." {
+                depth -= 1
+                continue
+            }
+            if abs {
+                continue
+            }
+        }
+        if depth >= segStart.len {
+            return false
+        }
+        segStart[depth] = s
+        segEnd[depth] = i
+        depth += 1
+    }
+    var n: usize = 0
+    if abs {
+        guard n < out.len else {
+            return false
+        }
+        out[n] = ModByteSlash
+        n += 1
+    }
+    for k in 0..depth {
+        let len = segEnd[k] - segStart[k]
+        guard n + len + 1 < out.len else {
+            return false
+        }
+        for j in 0..len {
+            out[n] = raw[segStart[k] + j]
+            n += 1
+        }
+        out[n] = ModByteSlash
+        n += 1
+    }
+    *outLen = n
+    return true
+}
+
 // Resolve edges only after all workspace members have supplied their names.
 // An external dependency adds one more local manifest to the queue.
 func cli_resolve(edge: u32) -> u32 {
@@ -1457,8 +1726,23 @@ func cli_resolve(edge: u32) -> u32 {
     }
     cli_dep[edge] = child
     if child < cli_nodes {
+        if cli_dep_dir[edge].size != 0 {
+            var aBuf: [4096]u8
+            var bBuf: [4096]u8
+            var aLen: usize = 0
+            var bLen: usize = 0
+            if !module_norm_dir(cli_string(cli_dep_dir[edge]), aBuf, &mut aLen) || !module_norm_dir(cli_string(cli_dirs[child]), bBuf, &mut bLen) {
+                return PKG_ERR_OVERFLOW
+            }
+            if aBuf[0..aLen].as_str() != bBuf[0..bLen].as_str() {
+                return 5011
+            }
+        }
+        if cli_dep_module[edge].size != 0 && cli_string(cli_module[child]) != cli_string(cli_dep_module[edge]) {
+            return 5011
+        }
         if cli_dep_version[edge].size != 0 || cli_expected_version[child].size != 0 {
-            if cli_string(cli_dep_dir[edge]) != cli_string(cli_dirs[child]) || cli_string(cli_dep_version[edge]) != cli_string(cli_expected_version[child]) {
+            if cli_string(cli_dep_version[edge]) != cli_string(cli_expected_version[child]) {
                 return 5011
             }
         }
@@ -2207,6 +2491,10 @@ func cli_load_packages(path: str, lock: []u8) -> !u32 uses /fs:ro, /io/stdout:wo
             file = cli_join(cli_string(cli_dirs[id]), "kuda.toml", "")
         }
         if !fs.exists(file) {
+            if cli_expected_module[id].size != 0 {
+                eprintln("{}: missing manifest {} for module {}", cli_program(), file, cli_string(cli_expected_module[id]))
+                return 5014
+            }
             // Only an explicit local path dependency may omit its manifest.
             // Its directory and source declarations are checked by the loader.
             if cli_native_graph && cli_external[id] && file != "" && lock.len == 0 && fs.exists(cli_string(cli_dirs[id])) {

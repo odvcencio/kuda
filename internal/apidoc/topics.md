@@ -74,10 +74,18 @@ See `kuda api sugar` for receiver methods, guard, ?T/??, multiline strings, grou
 8. Go-style module deps in kuda.toml:
    [dependencies]
    shimu = "github.com/odvcencio/shimu@v0.1.0"
+   # Unpublished commits: full 40-char or short 7..39-char lowercase hex SHA,
+   # or Go-style pseudo-version (v0.0.0-YYYYMMDDHHMMSS-<12..40 hex>,
+   # vX.Y.Z-0.YYYYMMDDHHMMSS-<hex>, or vX.Y.Z-pre.0.YYYYMMDDHHMMSS-<hex>).
    [replace]
+   shimu = "../shimu"
    "github.com/odvcencio/shimu" = "../shimu"
+   # Precedence: KUDA_REPLACE > root [replace] > dependency [replace].
+   # Relative paths in KUDA_REPLACE and root [replace] resolve against the root
+   # project directory; module identity is still enforced (KD5014).
    [modules]
    private = ["github.com/your-org/*"]   # or $KUDA_PRIVATE
+   kuda get (manifest mode) skips replaced deps; explicit kuda get <module>@<tag|sha|pseudo-version> [--repo <url>] fetches the requested ref.
 
 9. Common gotchas:
    - `at` is a reserved grammar keyword (cap X at "/path"); never name variables `at`.
