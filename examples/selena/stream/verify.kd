@@ -1,0 +1,209 @@
+pkg parallax
+
+import (
+    std.selena
+    std.text
+    std.wire
+)
+
+const (
+    side: usize = 1024
+    imageBytes: usize = 4 * side * side
+)
+
+var program: selena.NativeGraph
+
+var data: [131072]u8
+
+// NativeGraph borrows identifiers. Keep every source alive for all
+// submissions, even after the file reader releases its arena.
+var sources: [65536]u8
+
+func compileScene(out: &mut selena.GraphOutput) -> bool uses /fs:ro {
+    let names = ["examples/selena/stream/scene.sel", "examples/selena/stream/current.sel", "examples/selena/stream/school.sel", "examples/selena/stream/residency.sel", "examples/selena/stream/manta.sel", "examples/selena/stream/ocean.sel"]
+    var files: [6]str
+    var at: usize = 0
+    arena reader(64KiB) {
+        for i in 0..names.len {
+            let file = fs.read_file(reader, names[i])
+            if file.err != 0 || file.val.len > sources.len - at {
+                return false
+            }
+            let end = text.Put(sources[..], at, file.val)
+            files[i] = sources[at..end].as_str()
+            at = end
+        }
+    }
+    var shaders: [5]selena.GraphShader
+    shaders[0] = selena.GraphShader.{ alias: "current", source: files[1] }
+    shaders[1] = selena.GraphShader.{ alias: "school", source: files[2] }
+    shaders[2] = selena.GraphShader.{ alias: "residency", source: files[3] }
+    shaders[3] = selena.GraphShader.{ alias: "manta", source: files[4], target: "rgba16float" }
+    shaders[4] = selena.GraphShader.{ alias: "ocean", source: files[5] }
+    return selena.CompileNativeGraph(files[0], shaders[..], data[..], &mut program, out)
+}
+
+// The native offscreen proof submits snapshots of the same bounded
+// heap as the browser. Only the four page IDs from feedback are copied.
+struct Heap {
+    vertices: [(slots + 1) * vertexBytes]u8,
+    indices: [(slots + 1) * indexBytes]u8,
+    table: [pageCount * 8]u8,
+}
+
+var heap: Heap
+
+func pin(proxy: selena.MeshPage, fileBytes: usize, directory: &mut selena.MeshPages) -> bool {
+    let n = selena.MeshPageDirectoryBytes(archive[..32])
+    if n == 0 || n > fileBytes || !selena.ReadMeshPages(archive[..n], fileBytes, directory) {
+        return false
+    }
+    if directory.count != pageCount || directory.slots != slots || directory.slotVertices > vertexLimit || directory.slotIndices > indexLimit {
+        return false
+    }
+    for i in 0..heap.table.len {
+        heap.table[i] = 0
+    }
+    return text.Put(heap.vertices[..], 0, proxy.vertices) == directory.baseVertices * 32 && text.Put(heap.indices[..], 0, proxy.indices) == directory.baseIndices * 4
+}
+
+func validSlots(ids: []u32) -> bool {
+    if ids.len != slots {
+        return false
+    }
+    for i in 0..slots {
+        if ids[i] == 0 || ids[i] > (pageCount as u32) {
+            return false
+        }
+        for j in 0..i {
+            if ids[i] == ids[j] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func deliver(directory: &selena.MeshPages, ids: []u32) -> bool {
+    if !validSlots(ids) {
+        return false
+    }
+    var table: [pageCount * 8]u8
+    var payload: [vertexBytes + indexBytes]u8
+    for slot in 0..slots {
+        let page = (ids[slot] as usize) - 1
+        let entry = directory.pages[page]
+        let base = directory.baseVertices + slot * directory.slotVertices
+        let first = directory.baseIndices + slot * directory.slotIndices
+        let split = entry.vertices * 32
+        let n = split + entry.indices * 4
+        if text.Put(payload[..], 0, archive[entry.offset..entry.offset + n]) != n || !selena.RebaseMeshPage(payload[..n], entry.vertices, entry.indices, base as u32, entry.hash) {
+            return false
+        }
+        if text.Put(heap.vertices[..], base * 32, payload[..split]) != base * 32 + split || text.Put(heap.indices[..], first * 4, payload[split..n]) != first * 4 + n - split {
+            return false
+        }
+        var w = wire.NewByteWriter(table[page * 8..])
+        if !wire.WriteU32LE(&mut w, first as u32) || !wire.WriteU32LE(&mut w, entry.indices as u32) {
+            return false
+        }
+    }
+    heap.table = table
+    return true
+}
+
+func snapshot(directory: &selena.MeshPages, view: []u8, mut rgba: []mut u8, mut words: []mut u32) -> bool uses /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    let v = 32 * (directory.baseVertices + slots * directory.slotVertices)
+    let ix = 4 * (directory.baseIndices + slots * directory.slotIndices)
+    let frame = selena.GraphFrame.{ width: side, height: side, vertices: heap.vertices[..v], indices: heap.indices[..ix] }
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: view }, selena.GraphBinding.{ name: "pages", bytes: heap.table[..] }]
+    var feedback: [64]u8
+    let result = selena.RenderGraphWithFeedback(&program, data[..], &frame, inputs[..], rgba, feedback[..])
+    if result.err != 0 {
+        let packet = selena.CheckGraphFrame(&program, data[..], &frame, inputs[..], rgba.len, feedback.len)
+        eprintln("Frame check {}, GPU error {}. {}", packet, result.err, selena.GraphMessage(result.err))
+        return false
+    }
+    var r = wire.NewByteReader(feedback[..])
+    for i in 0..16 {
+        words[i] = wire.ReadU32LE(&mut r)
+    }
+    println("{} visible, {} culled, {} full, {} proxies, {} near, {} pages requested, slots [{}, {}, {}, {}]", words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9], words[10], words[11])
+    return words[0] == 1 && words[1] == 16384 && words[2] > 0 && words[3] > 0 && words[2] + words[3] == words[1] && words[4] + words[5] == words[2] && words[4] <= words[6] && words[6] <= words[2] && words[7] <= words[6] && words[7] >= 4 && words[7] <= 32 && validSlots(words[8..12]) && words[12] == 0 && words[13] == 0 && words[14] == 0 && words[15] == 0
+}
+
+func promoted(before: []u32, after: []u32) -> bool {
+    // Without changing the view, adding pages may only change the two
+    // draw counters. It must not change visibility or streaming demand.
+    for i in 0..16 {
+        if i != 4 && i != 5 && before[i] != after[i] {
+            return false
+        }
+    }
+    return after[4] > before[4] && after[5] < before[5]
+}
+
+func changed(a: []u8, b: []u8) -> usize {
+    var count: usize = 0
+    for i in 0..(imageBytes / 4) {
+        for k in 0..3 {
+            let at = 4 * i + k
+            if math.abs((a[at] as i32) - (b[at] as i32)) > 8 {
+                count += 1
+                break
+            }
+        }
+    }
+    return count
+}
+
+// Keep the promoted frame for optional PNG output. The extra 2 KiB
+// accommodates per-row filters and PNG framing in a reused image slot.
+var pictures: [3][imageBytes + 2048]u8
+
+func verify(proxy: selena.MeshPage, length: usize, file: str) -> bool uses /gpu:rw, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var directory: selena.MeshPages
+    var out: selena.GraphOutput
+    var view: [144]u8
+    if !pin(proxy, length, &mut directory) || !compileScene(&mut out) || !selena.GraphDefaults(&program, data[..], "view", view[..]) {
+        eprintln("Cannot prepare the mesh or shaders. Run from the Kuda root. {}", out.message[..out.messageBytes].as_str())
+        return false
+    }
+    var cold: [16]u32
+    var warm: [16]u32
+    var moved: [16]u32
+    var next: [16]u32
+    var animated: [16]u32
+    if !Animate(0.0, 0.0, 0.0, 1.0, view[..]) || !snapshot(&directory, view[..], pictures[0][..imageBytes], cold[..]) || cold[4] != 0 || !deliver(&directory, cold[8..12]) || !snapshot(&directory, view[..], pictures[1][..imageBytes], warm[..]) || !promoted(cold[..], warm[..]) {
+        eprintln("Expected cold proxies followed by full meshes at identical visibility.")
+        return false
+    }
+    let first = changed(pictures[0][..], pictures[1][..])
+    // A 300 x 100 drag and a -150 wheel tick on a 1024 x 1024 canvas.
+    if !Animate(0.0, 1.46484375, -0.09765625, 1.161834242728283, view[..]) || !snapshot(&directory, view[..], pictures[0][..imageBytes], moved[..]) || moved[2] == warm[2] || !deliver(&directory, moved[8..12]) || !snapshot(&directory, view[..], pictures[2][..imageBytes], next[..]) || !promoted(moved[..], next[..]) {
+        eprintln("Expected a different visible set and new resident geometry after orbiting.")
+        return false
+    }
+    let orbit = changed(pictures[1][..], pictures[0][..])
+    let second = changed(pictures[0][..], pictures[2][..])
+    // Advance only the animation phase to separate motion from camera
+    // movement and page delivery.
+    putFloat(view[..], 124, tau / 60.0)
+    if !snapshot(&directory, view[..], pictures[0][..imageBytes], animated[..]) {
+        return false
+    }
+    let motion = changed(pictures[0][..], pictures[2][..])
+    println("Changed pixels for promotion {}, orbit {}, replacement {}, animation {}.", first, orbit, second, motion)
+    if first < 1024 || orbit < 65536 || second < 1024 || motion < 4096 {
+        eprintln("The rendered images did not respond to paging, camera and motion.")
+        return false
+    }
+    if file.len != 0 {
+        let n = selena.EncodePngRGBA8(side, side, pictures[1][..imageBytes], pictures[0][..])
+        if n == 0 || !writeNew(file, pictures[0][..n]) {
+            eprintln("Cannot save the promoted frame. Supply a new output path.")
+            return false
+        }
+    }
+    return true
+}

@@ -1,0 +1,145 @@
+pkg parallax
+
+import (
+    std.math3d as m
+    std.selena
+    std.wire
+)
+
+func triple(r: &mut wire.ByteReader) -> V {
+    return V.{ x: wire.ReadF32LE(r), y: wire.ReadF32LE(r), z: wire.ReadF32LE(r) }
+}
+
+// Each closed genus-zero sweep has 2V - 4 triangles including end caps.
+func checkShape(shape: selena.MeshPage, sweeps: usize) {
+    let count = shape.vertices.len / 32
+    assert(count > 4 && count <= vertexLimit && shape.indices.len == (2 * count - 4 * sweeps) * 12)
+    var p: [vertexLimit]V
+    var v = wire.NewByteReader(shape.vertices)
+    for i in 0..count {
+        p[i] = triple(&mut v)
+        let norm = m.Vec3Len(triple(&mut v))
+        let u = wire.ReadF32LE(&mut v)
+        let t = wire.ReadF32LE(&mut v)
+        assert(norm > 0.999 && norm < 1.001 && m.Vec3Len(p[i]) < 1.16)
+        assert((math.abs(u) <= 1.0 || (u >= 2.0 && u <= 3.0) || (u >= 3.5 && u <= 4.5)) && t >= 0.0 && t <= 1.0)
+    }
+    var ix = wire.NewByteReader(shape.indices)
+    var volume = 0.0
+    for i in 0..(shape.indices.len / 12) {
+        let a = wire.ReadU32LE(&mut ix) as usize
+        let b = wire.ReadU32LE(&mut ix) as usize
+        let c = wire.ReadU32LE(&mut ix) as usize
+        assert(a < count && b < count && c < count)
+        let face = m.Vec3Cross(m.Vec3Sub(p[b], p[a]), m.Vec3Sub(p[c], p[a]))
+        assert(m.Vec3Len(face) > 0.0000001)
+        volume += m.Vec3Dot(face, p[a]) as f64
+    }
+    assert(volume > 0.0 && ix.pos == shape.indices.len && v.pos == shape.vertices.len)
+}
+
+test "all 32 variable-sized ray meshes fit four reusable slots and the proxy stays pinned" {
+    let proxy = mesh(pageCount)
+    checkShape(proxy, 2)
+    let length = pack(proxy)
+    assert(length > 0 && length <= packBytes)
+    let n = selena.MeshPageDirectoryBytes(archive[..32])
+    var directory: selena.MeshPages
+    assert(selena.ReadMeshPages(archive[..n], length, &mut directory))
+    assert(directory.count == pageCount && directory.slots == slots)
+    assert(directory.baseVertices == proxy.vertices.len / 32 && directory.baseIndices == proxy.indices.len / 4)
+    let heap = slots * (directory.slotVertices * 32 + directory.slotIndices * 4)
+    assert(heap < length / 4)
+    var distinctSize = false
+    var end = n
+    for i in 0..pageCount {
+        let page = directory.pages[i]
+        assert(page.offset == end && page.vertices <= directory.slotVertices && page.indices <= directory.slotIndices)
+        assert(page.vertices > directory.baseVertices && page.indices > directory.baseIndices)
+        distinctSize = distinctSize || page.vertices != directory.pages[0].vertices
+        let split = page.offset + page.vertices * 32
+        end = split + page.indices * 4
+        assert(selena.CheckMeshPage(page, archive[page.offset..end]))
+        for j in 0..i {
+            assert(page.hash != directory.pages[j].hash)
+        }
+        checkShape(selena.MeshPage.{ vertices: archive[page.offset..split], indices: archive[split..end] }, 4)
+    }
+    assert(distinctSize && end == length && mesh(pageCount + 1).vertices.len == 0)
+}
+
+test "Parallax links five passes and an empty residency table on a cold frame" {
+    var out: selena.GraphOutput
+    assert(compileScene(&mut out))
+    assert(out.passCount == 5 && out.programCount == 5)
+    assert(out.needs[1] == 1 && out.needs[2] == 2 && out.needs[3] == 2 && out.needs[4] == 8)
+    var view: [144]u8
+    assert(selena.GraphDefaults(&program, data[..], "view", view[..]))
+    let proxy = mesh(pageCount)
+    var lens = wire.NewByteReader(view[128..])
+    assert(wire.ReadF32LE(&mut lens) as usize == proxy.indices.len / 4)
+    var table: [pageCount * 8]u8
+    let frame = selena.GraphFrame.{ width: 1024, height: 1024, vertices: proxy.vertices, indices: proxy.indices }
+    var inputs = [selena.GraphBinding.{ name: "view", bytes: view[..] }, selena.GraphBinding.{ name: "pages", bytes: table[..] }]
+    assert(selena.CheckGraphFrame(&program, data[..], &frame, inputs[..], 4194304, 64) == 0)
+    inputs[1].bytes = table[..table.len - 4]
+    assert(selena.CheckGraphFrame(&program, data[..], &frame, inputs[..], 4194304, 64) == selena.GraphBindings)
+}
+
+test "page delivery rebases every index, clears retired mappings and preserves graph sources" {
+    let proxy = mesh(pageCount)
+    let length = pack(proxy)
+    var directory: selena.MeshPages
+    var out: selena.GraphOutput
+    var view: [144]u8
+    assert(pin(proxy, length, &mut directory) && compileScene(&mut out))
+    assert(selena.GraphDefaults(&program, data[..], "view", view[..]))
+    let v = 32 * (directory.baseVertices + slots * directory.slotVertices)
+    let ix = 4 * (directory.baseIndices + slots * directory.slotIndices)
+    let frame = selena.GraphFrame.{ width: side, height: side, vertices: heap.vertices[..v], indices: heap.indices[..ix] }
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: view[..] }, selena.GraphBinding.{ name: "pages", bytes: heap.table[..] }]
+    let first = [1u32, 29u32, 5u32, 32u32]
+    let second = [9u32, 13u32, 5u32, 8u32]
+    let requests = [first, second]
+    for ids in requests {
+        assert(deliver(&directory, ids[..]))
+        assert(selena.CheckGraphFrame(&program, data[..], &frame, inputs[..], imageBytes, 64) == 0)
+        assert(heap.vertices[..proxy.vertices.len] == proxy.vertices && heap.indices[..proxy.indices.len] == proxy.indices)
+        for slot in 0..slots {
+            let page = (ids[slot] as usize) - 1
+            let info = directory.pages[page]
+            let base = directory.baseVertices + slot * directory.slotVertices
+            let start = directory.baseIndices + slot * directory.slotIndices
+            var mapping = wire.NewByteReader(heap.table[page * 8..])
+            assert(wire.ReadU32LE(&mut mapping) as usize == start)
+            assert(wire.ReadU32LE(&mut mapping) as usize == info.indices)
+            var local = wire.NewByteReader(archive[info.offset + info.vertices * 32..])
+            var absolute = wire.NewByteReader(heap.indices[start * 4..])
+            for i in 0..info.indices {
+                assert(wire.ReadU32LE(&mut absolute) == wire.ReadU32LE(&mut local) + (base as u32))
+            }
+        }
+    }
+    var empty: [8]u8
+    assert(heap.table[..8] == empty[..])
+    let duplicate = [3u32, 7u32, 2u32, 3u32]
+    let invalid = [3u32, 7u32, 2u32, 33u32]
+    assert(!deliver(&directory, duplicate[..]) && !deliver(&directory, invalid[..]))
+}
+
+test "orbit and zoom never overwrite the transforms or projection limits" {
+    var view: [144]u8
+    assert(Animate(0.0, 0.0, 0.0, 1.0, view[..]))
+    let start = view
+    assert(Animate(7.0, 0.0, 0.0, 1.0, view[..]) && view[112..128] != start[112..128])
+    assert(Animate(60.0, 0.0, 0.0, 1.0, view[..]) && view[..] == start[..])
+    assert(Animate(0.0, 0.72, 0.21, 1.3, view[..]))
+    assert(view[..112] == start[..112] && view[128..] == start[128..])
+    var camera = wire.NewByteReader(view[112..128])
+    assert(wire.ReadF32LE(&mut camera) == 0.72f32 && wire.ReadF32LE(&mut camera) == 0.21f32)
+    assert(wire.ReadF32LE(&mut camera) > 1.78 && wire.ReadF32LE(&mut camera) == 0.0)
+    let prior = view
+    assert(!Animate(0.0, 0.0, 0.0, 0.0, view[..]))
+    assert(!Animate(-1.0, 0.0, 0.0, 1.0, view[..]))
+    assert(!Animate(0.0, 0.0, 0.0, 1.0, view[..143]) && view[..] == prior[..])
+}

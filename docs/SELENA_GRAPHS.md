@@ -35,6 +35,43 @@ Close the Mac window or press Escape to exit. For an unattended preview,
 use `--live --frames 120`. It opens without requesting focus, ignores
 camera controls and closes after 120 frames.
 
+## Swim through a streamed scene
+
+[Parallax](../examples/selena/stream/scene.sel) animates 16,384 manta rays
+in 32 schools. The GPU moves each ray, culls by viewing frustum and projected
+size, compacts the visible poses and picks four detail pages. The material
+deforms the fins and tail. A final pass adds water, light and depth haze.
+
+Run these commands from the Kuda checkout or an unpacked native kit. Use
+a new asset directory and new HTML files.
+
+```sh
+kuda run examples/selena/stream -- reef
+kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o parallax.html examples/selena/stream/scene.sel
+```
+
+Open `parallax.html` in a WebGPU browser. Drag to turn, scroll to zoom,
+press Space to pause and Home to reset. Add `?paused` to inspect the first
+pose. To fetch only the detail pages the camera needs, build a smaller
+page and serve it with the same bank.
+
+```sh
+kuda build --target=webgpu --assets reef --stream-pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o reef/live.html examples/selena/stream/scene.sel
+kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080
+```
+
+Visit [the local preview](http://127.0.0.1:8080/index.html). To watch
+silhouettes give way to detailed geometry, append `--delay-ms 1500` to
+the server command before starting it. Turn quickly to change demand
+during the transfers. The [streaming interface](#stream-geometry-from-gpu-requests)
+also works with your own meshes and ranker.
+
+On an Apple Silicon Mac, `kuda run examples/selena/stream -- --verify ray.png`
+renders the same graph offscreen on Metal. It checks the cold, promoted,
+moved and animated frames and saves a snapshot. The native example feeds
+pages from memory between renders. The browser example exercises live
+network delivery.
+
 ## Inspect a smaller graph
 
 Start with a fresh output directory.

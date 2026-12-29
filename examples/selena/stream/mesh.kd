@@ -1,0 +1,226 @@
+pkg parallax
+
+import (
+    std.math as trig
+    std.math3d as m
+    std.selena
+    std.wire
+)
+
+const (
+    pageCount: usize = 32
+    slots: usize = 4
+    vertexLimit: usize = 89 * 20 + 25 * 8 + 2 * 9 * 12 + 8
+    indexLimit: usize = (vertexLimit - 8) * 6
+    vertexBytes: usize = vertexLimit * 32
+    indexBytes: usize = indexLimit * 4
+    packBytes: usize = 32 + pageCount * (12 + vertexBytes + indexBytes)
+    tau: f64 = 6.283185307179586
+)
+
+type V = m.Vec3f
+
+enum Part {
+    Disc,
+    Spine,
+    LeftEye,
+    RightEye,
+}
+
+struct Sample {
+    p: V,
+    u: f32,
+    v: f32,
+}
+
+// One additional mesh stays resident even before the first page arrives.
+var vertices: [pageCount + 1][vertexBytes]u8
+
+var indices: [pageCount + 1][indexBytes]u8
+
+var points: [vertexLimit]Sample
+
+var archive: [packBytes]u8
+
+// Sweep a closed, cambered section from one wingtip to the other.
+// Shape the cephalic lobes at the leading edge independently of the
+// trailing edge. Vary the outline and fluting between schools.
+func wing(s: f64, phase: f64, kind: f64) -> Sample {
+    let c = trig.SinCosF64(phase)
+    let t = 0.5 * (1.0 - c.cos)
+    let r = math.sqrt(s * s + 0.0016) - 0.04
+    let taper = math.sqrt(math.max(0.0, 1.0 - s * s))
+    let horns = (r - 0.10) * 19.0
+    let lobe = (0.148 + 0.04 * trig.CosF64(kind)) * trig.ExpF64(-horns * horns)
+    let shoulders = 0.34 - 0.19 * r - (0.26 + 0.068 * trig.SinF64(kind)) * r * r
+    let chord = 0.021 + taper * (0.710 - 0.445 * math.sqrt(r + 0.004))
+    let fringe = 0.029 * trig.SinF64(29.0 * r + kind) + 0.008 * trig.CosF64(65.0 * r)
+    let y = shoulders - chord * t + (1.0 - t) * lobe + t * t * fringe * taper * r
+    let keel = trig.ExpF64(-43.0 * s * s)
+    let thickness = 0.004 + 0.024 * taper + 0.089 * keel + 0.046 * lobe
+    let flute = trig.SinF64(61.0 * r + 1.4 * kind + t + r * t * 6.0)
+    let ridge = 0.006 * taper * flute * (0.34 + t) + 0.038 * trig.ExpF64(-770.0 * s * s) * c.sin
+    // Straighten the camber at the wingtip so a cap fan stays convex.
+    let camber = t * (1.0 - taper * (1.0 - t))
+    let z = c.sin * thickness * (1.0 + 0.31 * c.cos) + 0.048 * r * r - 0.052 * camber + ridge
+    return Sample.{ p: V.{ x: s as f32, y: y as f32, z: z as f32 }, u: s as f32, v: t as f32 }
+}
+
+// A tapering spine, with u in [2, 3] to distinguish its material.
+func tail(t: f64, phase: f64, kind: f64) -> Sample {
+    let c = trig.SinCosF64(phase)
+    let radius = 0.003 + 0.031 * (1.0 - t) * (1.0 - t) * (1.0 - t)
+    let x = 0.111 * t * trig.SinF64(5.0 * t + kind) - c.sin * radius
+    let y = -0.26 - (0.79 + 0.051 * trig.CosF64(kind)) * t
+    let fin = 0.077 * trig.ExpF64(-115.0 * (t - 0.092) * (t - 0.092))
+    let z = -0.011 + 0.069 * t * t + c.cos * radius + fin * (0.5 + 0.5 * c.cos)
+    return Sample.{ p: V.{ x: x as f32, y: y as f32, z: z as f32 }, u: (2.0 + t) as f32, v: (0.5 + 0.5 * c.cos) as f32 }
+}
+
+// Each eye is a closed lens following its own lobe. UVs encode the
+// iris coordinate around (4, 0.5), separate from both body and tail.
+func eye(center: V, t: f64, phase: f64) -> Sample {
+    let c = trig.SinCosF64(phase)
+    let a = trig.SinCosF64((t - 0.5) * 2.95)
+    let offset = V.{ x: (0.028 * a.sin) as f32, y: (0.034 * a.cos * c.cos) as f32, z: (0.024 * a.cos * c.sin) as f32 }
+    return Sample.{ p: m.Vec3Add(center, offset), u: (4.0 + 0.5 * a.sin) as f32, v: (0.5 + 0.5 * a.cos * c.cos) as f32 }
+}
+
+func vertex(v: &mut wire.ByteWriter, p: Sample, n: V) -> bool {
+    let fields = [p.p.x, p.p.y, p.p.z, n.x, n.y, n.z, p.u, p.v]
+    for field in fields {
+        if !wire.WriteF32LE(v, field) {
+            return false
+        }
+    }
+    return true
+}
+
+func triangle(ix: &mut wire.ByteWriter, a: usize, b: usize, c: usize) -> bool {
+    return wire.WriteU32LE(ix, a as u32) && wire.WriteU32LE(ix, b as u32) && wire.WriteU32LE(ix, c as u32)
+}
+
+// Estimate both tangents from adjacent samples. Wrap only around each
+// section, with a one-sided difference at the ends of the sweep.
+func skin(v: &mut wire.ByteWriter, ix: &mut wire.ByteWriter, steps: usize, sides: usize, kind: f64, part: Part) -> bool {
+    let first = v.pos / 32
+    var socket: V
+    if part == Part.LeftEye || part == Part.RightEye {
+        let side = if part == Part.LeftEye {
+            -0.16
+        } else {
+            0.16
+        }
+        socket = wing(side, 1.1, kind).p
+        socket.z += 0.004
+    }
+    for i in 0..(steps + 1) {
+        let t = (i as f64) / (steps as f64)
+        var s = 2.0 * t - 1.0
+        // Keep the silhouette and lobes smooth without oversampling
+        // the broad panels halfway along each wing.
+        if steps > 12 {
+            s -= 0.078 * trig.SinF64(tau * s)
+        }
+        for j in 0..sides {
+            let phase = tau * (j as f64) / (sides as f64)
+            points[i * sides + j] = if part == Part.Spine {
+                tail(t, phase, kind)
+            } else if part == Part.Disc {
+                wing(s, phase, kind)
+            } else {
+                eye(socket, t, phase)
+            }
+        }
+    }
+    for i in 0..(steps + 1) {
+        let row = i * sides
+        let lo = if i == 0 {
+            0usize
+        } else {
+            row - sides
+        }
+        let hi = if i == steps {
+            row
+        } else {
+            row + sides
+        }
+        for j in 0..sides {
+            let next = (j + 1) % sides
+            let du = m.Vec3Sub(points[hi + j].p, points[lo + j].p)
+            let dv = m.Vec3Sub(points[row + next].p, points[row + (j + sides - 1) % sides].p)
+            let n = m.Vec3Norm(m.Vec3Cross(dv, du))
+            if !vertex(v, points[row + j], n) {
+                return false
+            }
+            if i < steps {
+                let a = first + row + j
+                let b = first + row + next
+                if !triangle(ix, a, b, a + sides) || !triangle(ix, a + sides, b, b + sides) {
+                    return false
+                }
+            }
+        }
+    }
+    for end in 0..2 {
+        let row = end * steps * sides
+        let axis = 2.0 * (end as f32) - 1.0
+        let normal = if part == Part.Spine {
+            V.{ y: -axis }
+        } else {
+            V.{ x: axis }
+        }
+        var center = points[row]
+        var sum: V
+        for j in 0..sides {
+            sum = m.Vec3Add(sum, points[row + j].p)
+        }
+        center.p = m.Vec3Scale(sum, 1.0 / (sides as f32))
+        center.v = 0.5
+        let cap = v.pos / 32
+        if !vertex(v, center, normal) {
+            return false
+        }
+        for j in 0..sides {
+            let a = first + row + j
+            let b = first + row + (j + 1) % sides
+            if end == 0 {
+                if !triangle(ix, cap, b, a) {
+                    return false
+                }
+            } else if !triangle(ix, cap, a, b) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func mesh(page: usize) -> selena.MeshPage {
+    if page > pageCount {
+        return selena.MeshPage.{  }
+    }
+    var v = wire.NewByteWriter(vertices[page][..])
+    var ix = wire.NewByteWriter(indices[page][..])
+    if page == pageCount {
+        if !skin(&mut v, &mut ix, 12, 6, 0.0, Part.Disc) || !skin(&mut v, &mut ix, 4, 3, 0.0, Part.Spine) {
+            return selena.MeshPage.{  }
+        }
+    } else {
+        let kind = tau * (page as f64) / (pageCount as f64)
+        let span = 64 + 8 * (page % 4)
+        let rings = 12 + 2 * (page % 5)
+        if !skin(&mut v, &mut ix, span, rings, kind, Part.Disc) || !skin(&mut v, &mut ix, 24, 8, kind, Part.Spine) || !skin(&mut v, &mut ix, 8, 12, kind, Part.LeftEye) || !skin(&mut v, &mut ix, 8, 12, kind, Part.RightEye) {
+            return selena.MeshPage.{  }
+        }
+    }
+    return selena.MeshPage.{ vertices: vertices[page][..v.pos], indices: indices[page][..ix.pos] }
+}
+
+func pack(proxy: selena.MeshPage) -> usize {
+    var meshes: [pageCount]selena.MeshPage
+    for page in 0..pageCount {
+        meshes[page] = mesh(page)
+    }
+    return selena.PackMeshPages(meshes[..], slots, proxy.vertices.len / 32, proxy.indices.len / 4, archive[..])
+}
