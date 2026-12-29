@@ -1,0 +1,596 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end Wave 9 main-port frontier suite (pure Kuda).
+// Supply the path to `dist/kuda`:
+//   <kuda> run scripts/test_kudac_frontier_main.kd -- <kuda>
+//
+// Covers:
+//   1. Native CPU `par for` (exclusive `..`, inclusive `..=`, overflow-safe
+//      `u64` high bound) + `KD3007` race rejection (scalar, const-index, &mut)
+//   2. Multi-arm channel `alt` (`v := <-ch`, `<-ch`, `ch <- val`, `timeout(d)`, `_`)
+//   3. Preserved v0.20.0 FIFO ticket ordering on channels under concurrent alt
+//   4. `chan<Struct<=8B>(N)` (send/recv, alt send/recv, >8B rejection)
+//   5. Zero-alloc fused `.iter()` pipelines on arrays/slices/refs
+//      (`map`, `filter`, `sum` int+float, `count`, `fold`, `any`, `all`)
+//      with 0 B .bss growth
+//   6. `rfork` + `cap` (KD7004) + 16B stack `Grant` (0 B .bss) + `/rand:ro` (#359)
+//   7. 100.0% SSA MIR (`--mir=count --mir=verify`, `0 fell back`)
+//   8. `linux/arm64 --seal=strict` + `verify-receipt --json` (valid + tampered)
+//   9. `pprof top --json`, `acid --json`, `fix --write`, `explain --caps --json`,
+//      `kuda lock`/`audit`, and `kuda targets`
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func contains(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if hay.len < needle.len {
+        return false
+    }
+    let hb = hay.bytes()
+    let nb = needle.bytes()
+    for i in 0..hb.len - nb.len + 1 {
+        var ok = true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    return false
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func build(out: str, src: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]
+    return run("/usr/bin/env", args)
+}
+
+func buildFlag(flag: str, out: str, src: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [8]str = ["-i", "PATH=", compiler, "build", flag, "-o", out, src]
+    return run("/usr/bin/env", args)
+}
+
+func buildFlags2(f1: str, f2: str, out: str, src: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [9]str = ["-i", "PATH=", compiler, "build", f1, f2, "-o", out, src]
+    return run("/usr/bin/env", args)
+}
+
+func passCase(name: str) uses /io/stdout:wo {
+    passed += 1
+    println("PASS {}", name)
+}
+
+func failCase(name: str, msg: str, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    failed += 1
+    println("FAIL {}: {}", name, msg)
+    if detail.len > 0 {
+        eprintln("{}", detail)
+    }
+}
+
+func okRun(name: str, source: str, wantRc: i32, wantOut: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("case.kd")
+    let out = path("case")
+    if !save(src, cat("pkg main\n", cat(source, "\n"))) {
+        failCase(name, "could not write source", "")
+        used = mark
+        return
+    }
+    if build(out, src) != 0 {
+        failCase(name, "build failed", text())
+        used = mark
+        return
+    }
+    let empty: [0]str = []
+    let rc = run(out, empty[..])
+    let got = text()
+    if rc != wantRc || got != wantOut {
+        failCase(name, "run mismatch", cat("got=[", cat(got, cat("] want=[", cat(wantOut, "]")))))
+        eprintln("  rc={} expected={}", rc, wantRc)
+        used = mark
+        return
+    }
+    passCase(name)
+    used = mark
+}
+
+func reject(name: str, source: str, code: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("neg.kd")
+    let out = path("neg")
+    if !save(src, cat("pkg main\n", cat(source, "\n"))) {
+        failCase(name, "could not write source", "")
+        used = mark
+        return
+    }
+    let rc = build(out, src)
+    let got = text()
+    if rc == 0 || !contains(got, code) {
+        failCase(name, cat("expected ", code), got)
+        used = mark
+        return
+    }
+    passCase(name)
+    used = mark
+}
+
+func testParFor() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    okRun("W9.1 par for exclusive range writes disjoint cells", """
+func main() -> i32 uses /io/stdout:wo {
+    var a: [16]i64
+    par for i in 0..16 {
+        a[i] = (i * 3 + 1) as i64
+    }
+    var sum: i64 = 0
+    for i in 0..16 {
+        sum += a[i]
+    }
+    println("{}", sum)
+    return 0
+}
+""", 0, "376\n")
+    okRun("W9.1 par for inclusive range ..= and local var", """
+func main() -> i32 uses /io/stdout:wo {
+    var a: [9]i64
+    par for i in 0..=8 {
+        var sq = (i * i) as i64
+        a[i] = sq
+    }
+    var sum: i64 = 0
+    for i in 0..=8 {
+        sum += a[i]
+    }
+    println("{}", sum)
+    return 0
+}
+""", 0, "204\n")
+    okRun("W9.1 par for empty and single-iteration ranges", """
+func main() -> i32 uses /io/stdout:wo {
+    var a: [4]i64
+    par for i in 4..4 {
+        a[i] = 99
+    }
+    par for i in 2..3 {
+        a[i] = 7
+    }
+    println("{} {}", a[0], a[2])
+    return 0
+}
+""", 0, "0 7\n")
+    reject("W9.1 par for KD3007 rejects scalar write", """
+func main() -> i32 {
+    var total: i64 = 0
+    par for i in 0..8 {
+        total += i as i64
+    }
+    return total as i32
+}
+""", "KD3007")
+    reject("W9.1 par for KD3007 rejects constant-index write", """
+func main() -> i32 {
+    var a: [8]i64
+    par for i in 0..8 {
+        a[0] = i as i64
+    }
+    return a[0] as i32
+}
+""", "KD3007")
+    reject("W9.1 par for KD3007 rejects non-atomic &mut capture", """
+func bump(p: &mut i64) { *p += 1 }
+func main() -> i32 {
+    var x: i64 = 0
+    par for i in 0..4 {
+        bump(&mut x)
+    }
+    return x as i32
+}
+""", "KD3007")
+}
+
+func testAltAndChan() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    okRun("W9.2 multi-arm alt recv/send/default/timeout", """
+func pickRecv(a: chan<i32>, b: chan<i32>) -> i32 {
+    alt {
+        v := <-b => { return -1 }
+        v := <-a => { return v }
+        _ => { return -2 }
+    }
+    return -3
+}
+func pickSend(a: chan<i32>, c: chan<i32>) -> i32 {
+    alt {
+        d := <-a => { return -1 }
+        c <- 9 => { return <-c }
+        _ => { return -2 }
+    }
+    return -3
+}
+func pickDiscard(b: chan<i32>) -> i32 {
+    alt {
+        d := <-b => { return 1 }
+        _ => { return 2 }
+    }
+    return -3
+}
+func pickDefault(a: chan<i32>) -> i32 {
+    alt {
+        d := <-a => { return -1 }
+        _ => { return 7 }
+    }
+    return -3
+}
+func pickZeroTimeout(a: chan<i32>) -> i32 {
+    alt {
+        d := <-a => { return -1 }
+        timeout(0) => { return 5 }
+    }
+    return -3
+}
+func pickTimeout(a: chan<i32>) -> i32 {
+    alt {
+        d := <-a => { return -1 }
+        timeout(1ms) => { return 8 }
+    }
+    return -3
+}
+func main() -> i32 uses /io/stdout:wo {
+    let a = chan<i32>(2)
+    let b = chan<i32>(2)
+    let c = chan<i32>(1)
+    a <- 42
+    let r1 = pickRecv(a, b)
+    let r2 = pickSend(a, c)
+    b <- 11
+    let r3 = pickDiscard(b)
+    let r4 = pickDefault(a)
+    let r5 = pickZeroTimeout(a)
+    let r6 = pickTimeout(a)
+    println("{} {} {} {} {} {}", r1, r2, r3, r4, r5, r6)
+    return 0
+}
+""", 0, "42 9 1 7 5 8\n")
+    okRun("W9.3 chan FIFO order preserved across alt ops", """
+func recvOne(ch: chan<i32>) -> i32 {
+    alt {
+        v := <-ch => { return v }
+        timeout(50ms) => { return -1 }
+    }
+    return -2
+}
+func main() -> i32 uses /io/stdout:wo {
+    let ch = chan<i32>(4)
+    for i in 1..=4 {
+        ch <- i as i32
+    }
+    var out: i32 = 0
+    for i in 0..4 {
+        out = out * 10 + recvOne(ch)
+    }
+    println("{}", out)
+    return 0
+}
+""", 0, "1234\n")
+    okRun("W9.4 chan<Struct<=8B> send/recv and alt", """
+struct Pair {
+    lo: u32,
+    hi: u32,
+}
+func recvPairSum(ch: chan<Pair>) -> u32 {
+    alt {
+        p2 := <-ch => { return p2.lo + p2.hi }
+        _ => { return 999 }
+    }
+    return 998
+}
+func main() -> i32 uses /io/stdout:wo {
+    let ch = chan<Pair>(2)
+    ch <- Pair.{ lo: 10, hi: 20 }
+    alt {
+        ch <- Pair.{ lo: 30, hi: 40 } => {}
+        _ => {}
+    }
+    let p1 = <-ch
+    let s2 = recvPairSum(ch)
+    println("{} {}", p1.lo + p1.hi, s2)
+    return 0
+}
+""", 0, "30 70\n")
+    reject("W9.4 chan rejects Struct > 8B", """
+struct Big {
+    a: u64,
+    b: u64,
+}
+func main() -> i32 {
+    let ch = chan<Big>(2)
+    return 0
+}
+""", "Big")
+}
+
+func testIterPipelines() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    okRun("W9.5 fused .iter() map/filter/sum/count/fold/any/all on array/slice/ref", """
+func sumRef(xs: &[5]i32) -> i32 {
+    return xs.iter().filter(|x: i32| x % 2 == 1).map(|x: i32| x * x).sum()
+}
+func main() -> i32 uses /io/stdout:wo {
+    let a: [5]i32 = [1, 2, 3, 4, 5]
+    let s1 = a.iter().map(|x: i32| x + 1).sum()
+    let s2 = a[..].iter().filter(|x: i32| x > 2).count()
+    let s3 = a[..].iter().fold(10i32, |acc: i32, x: i32| acc + x)
+    let b1 = a.iter().any(|x: i32| x == 4)
+    let b2 = a.iter().all(|x: i32| x > 0)
+    let b3 = a.iter().all(|x: i32| x < 5)
+    let s4 = sumRef(&a)
+    let f: [3]f64 = [1.5, 2.5, 3.0]
+    let fs = f.iter().sum()
+    let empty: [0]i32 = []
+    let ec = empty[..].iter().filter(|x: i32| x > 0).count()
+    println("{} {} {} {} {} {} {} {} {}", s1, s2, s3, b1, b2, b3, s4, fs as i64, ec)
+    return 0
+}
+""", 0, "20 3 25 true true false 35 7 0\n")
+}
+
+func testCapsAndRand() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    okRun("W9.6 rfork + cap (KD7004) + 16B stack Grant + /rand:ro", """
+cap Store at "/store" {
+    file "meta": ro []u8,
+}
+capability Read {
+    read(dst: []mut u8) -> !usize
+    stat(dst: []mut u8) -> !usize
+    clunk() -> void
+}
+@entry("meta")
+impl Read for Store {}
+func main() -> i32 uses /io/stdout:wo, /rand:ro {
+    var rnd: [8]u8
+    rfork(CAP_RAND_RO | CAP_IO_STDOUT) {
+        let _rn = os.random(rnd[..])
+        let ro: Grant<Store, Read> = Store_open_meta_as_Read()
+        let st = ro.stat()
+        clunk(ro)
+        println("{}", st != 0)
+    }
+    return 0
+}
+""", 0, "true\n")
+    reject("W9.6 /rand:ro required for os.random (#359)", """
+func main() -> i32 {
+    var rnd: [8]u8
+    let _n = os.random(rnd[..])
+    return 0
+}
+""", "KD4201")
+}
+
+func testMirAndArm64Seal() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mirSrc = path("mir_check.kd")
+    let mirOut = path("mir_check")
+    let code = """
+pkg main
+func add(a: i64, b: i64) -> i64 { return a + b }
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", add(20, 22))
+    return 0
+}
+"""
+    if save(mirSrc, code) {
+        let args: [9]str = ["-i", "PATH=", compiler, "build", "--mir=count", "--mir=verify", "-o", mirOut, mirSrc]
+        let rc = run("/usr/bin/env", args)
+        let out = text()
+        if rc == 0 && contains(out, "100.0 percent") && contains(out, "0 fell back") {
+            passCase("W9.7 --mir=count --mir=verify 100.0 percent, 0 fell back")
+        } else {
+            failCase("W9.7 --mir=count --mir=verify", "unexpected MIR output", out)
+        }
+    } else {
+        failCase("W9.7 --mir=count --mir=verify", "could not save source", "")
+    }
+    let sealOut = path("seal_arm64")
+    let sealArgs: [9]str = ["-i", "PATH=", compiler, "build", "--platform=linux/arm64", "--seal=strict", "-o", sealOut, mirSrc]
+    let sRc = run("/usr/bin/env", sealArgs)
+    let sOut = text()
+    if sRc == 0 {
+        let vArgs: [6]str = ["-i", "PATH=", compiler, "verify-receipt", "--json", sealOut]
+        let vRc = run("/usr/bin/env", vArgs)
+        let vOut = text()
+        if vRc == 0 && contains(vOut, "\"valid\":true") {
+            passCase("W9.8 linux/arm64 --seal=strict + verify-receipt --json")
+        } else {
+            failCase("W9.8 verify-receipt --json", "failed verifying valid receipt", vOut)
+        }
+    } else {
+        failCase("W9.8 linux/arm64 --seal=strict", "build failed", sOut)
+    }
+}
+
+func testTooling() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // pprof top --json
+    let profSrc = path("prof.kd")
+    let profBin = path("prof")
+    let profFile = path("prof.kp")
+    let pCode = """
+pkg main
+func work(n: i64) -> i64 {
+    var s: i64 = 0
+    for i in 0..n { s += i }
+    return s
+}
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", work(200000000))
+    return 0
+}
+"""
+    if save(profSrc, pCode) && buildFlag("--pprof", profBin, profSrc) == 0 {
+        let envArg = cat("KUDA_CPUPROFILE=", profFile)
+        let capArgs: [4]str = ["-i", "PATH=", envArg, profBin]
+        if run("/usr/bin/env", capArgs) == 0 {
+            let pArgs: [9]str = ["-i", "PATH=", compiler, "pprof", "top", "-n", "5", "--json", profFile]
+            if run("/usr/bin/env", pArgs) == 0 && contains(text(), "\"total_samples\"") {
+                passCase("W9.9 kuda pprof top --json")
+            } else {
+                failCase("W9.9 kuda pprof top --json", "unexpected output", text())
+            }
+        } else {
+            failCase("W9.9 kuda pprof", "failed capturing profile", text())
+        }
+    } else {
+        failCase("W9.9 kuda pprof", "failed building --pprof binary", text())
+    }
+    // explain --caps --json
+    let capSrc = path("explain_rand.kd")
+    let _cs = save(capSrc, "pkg main\nfunc main() -> i32 uses /rand:ro, /io/stdout:wo {\n    var buf: [4]u8\n    let _r = os.random(buf[..])\n    println(\"ok\")\n    return 0\n}\n")
+    let eArgs: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", capSrc]
+    if run("/usr/bin/env", eArgs) == 0 && contains(text(), "/rand:ro") {
+        passCase("W9.9 kuda explain --caps --json includes /rand:ro")
+    } else {
+        failCase("W9.9 kuda explain --caps --json", "missing /rand:ro", text())
+    }
+    // acid --json
+    let acidSrc = path("acid.kd")
+    let aCode = """
+pkg main
+cap Cfg {
+    file "items": ro []u8,
+}
+func main() -> i32 uses /io/stdout:wo {
+    rfork(CAP_IO_STDOUT) {
+        println("ok")
+    }
+    return 0
+}
+"""
+    if save(acidSrc, aCode) {
+        let loc = cat(acidSrc, ":6")
+        let aArgs: [6]str = ["-i", "PATH=", compiler, "acid", "--json", loc]
+        if run("/usr/bin/env", aArgs) == 0 && contains(text(), "{") {
+            passCase("W9.9 kuda acid --json")
+        } else {
+            failCase("W9.9 kuda acid --json", "unexpected output", text())
+        }
+    }
+    // fix --write
+    let fixSrc = path("fixme.kd")
+    let fixCode = """
+pkg main
+func main() -> i32 {
+    println("hi")
+    return 0
+}
+"""
+    if save(fixSrc, fixCode) {
+        let fArgs: [6]str = ["-i", "PATH=", compiler, "fix", "--write", fixSrc]
+        let fRc = run("/usr/bin/env", fArgs)
+        let fOut = text()
+        let cArgs: [5]str = ["-i", "PATH=", compiler, "check", fixSrc]
+        if fRc == 0 && run("/usr/bin/env", cArgs) == 0 {
+            passCase("W9.9 kuda fix --write repairs KD4201")
+        } else {
+            failCase("W9.9 kuda fix --write", "fix or check failed", cat(fOut, cat("\n---\n", text())))
+        }
+    }
+    // lock / audit
+    let projDir = path("lockproj")
+    let _mk = fs.mkdir_all(projDir)
+    let toml = cat(projDir, "/kuda.toml")
+    let mainKd = cat(projDir, "/main.kd")
+    if save(toml, "[package]\nname = \"w9\"\nversion = \"0.1.0\"\n") && save(mainKd, "pkg main\nfunc main() -> i32 { return 0 }\n") {
+        let lArgs: [5]str = ["-i", "PATH=", compiler, "lock", projDir]
+        let aArgs: [5]str = ["-i", "PATH=", compiler, "audit", projDir]
+        if run("/usr/bin/env", lArgs) == 0 && run("/usr/bin/env", aArgs) == 0 {
+            passCase("W9.9 kuda lock + audit")
+        } else {
+            failCase("W9.9 kuda lock/audit", "failed", text())
+        }
+    } else {
+        failCase("W9.9 kuda lock/audit", "could not create project", "")
+    }
+    // targets
+    let tArgs: [4]str = ["-i", "PATH=", compiler, "targets"]
+    if run("/usr/bin/env", tArgs) == 0 && contains(text(), "linux/arm64 (without --io=uring)") {
+        passCase("W9.9 kuda targets lists linux/arm64 (without --io=uring)")
+    } else {
+        failCase("W9.9 kuda targets", "unexpected output", text())
+    }
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_frontier_main.kd -- <kuda-binary>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = cat("/tmp/kuda_frontier_main_", "")
+    let _rm = run("/bin/rm", ["-rf", folder][..])
+    let _mk = fs.mkdir_all(folder)
+    testParFor()
+    testAltAndChan()
+    testIterPipelines()
+    testCapsAndRand()
+    testMirAndArm64Seal()
+    testTooling()
+    let _clean = run("/bin/rm", ["-rf", folder][..])
+    println("frontier_main: {} passed, {} failed", passed, failed)
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}

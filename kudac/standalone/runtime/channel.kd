@@ -63,3 +63,117 @@ func Pause(duration: u64) {
     Block(1, ticks() + duration)
     release()
 }
+
+struct AltOp {
+    kind: u64,
+    ch: u64,
+    item: u64,
+}
+
+// Preserve v0.20.0 FIFO ticket ordering: non-blocking alt/try ops must never
+// jump ahead of a blocked reader or sender holding a ticket.
+func tryReceiveLocked(c: &mut Ring, out: &mut u64) -> bool {
+    if c.length == 0 || c.readIn != c.readOut {
+        return false
+    }
+    *out = c.items[c.head]
+    c.head = (c.head + 1) % c.capacity
+    c.length -= 1
+    Wake(c as u64)
+    return true
+}
+
+func trySendLocked(c: &mut Ring, item: u64) -> bool {
+    if c.length == c.capacity || c.writeIn != c.writeOut {
+        return false
+    }
+    c.items[(c.head + c.length) % c.capacity] = item
+    c.length += 1
+    Wake(c as u64)
+    return true
+}
+
+func TryReceive(c: &mut Ring, out: &mut u64) -> bool {
+    acquire()
+    let ok = tryReceiveLocked(c, out)
+    release()
+    return ok
+}
+
+func TrySend(c: &mut Ring, item: u64) -> bool {
+    acquire()
+    let ok = trySendLocked(c, item)
+    release()
+    return ok
+}
+
+func AltWait(ops: &mut [16]AltOp, count: usize, hasDefault: bool, deadlineNs: u64) -> usize {
+    if count == 0 {
+        if hasDefault {
+            return 0
+        }
+        if deadlineNs != 0 {
+            var now = ticks()
+            while now < deadlineNs {
+                var rem = deadlineNs - now
+                if rem > 250000 {
+                    rem = 250000
+                }
+                Pause(rem)
+                now = ticks()
+            }
+        }
+        return 0
+    }
+    var start = ((ticks() ^ ((ops as u64) >> 4)) % (count as u64)) as usize
+    var backoffNs: u64 = 50000
+    while true {
+        acquire()
+        for step in 0..count {
+            let k = (start + step) % count
+            let c = ops[k].ch as *mut Ring
+            if ops[k].kind == 0 {
+                var val: u64 = 0
+                if tryReceiveLocked(c, &mut val) {
+                    ops[k].item = val
+                    release()
+                    return k
+                }
+            } else {
+                if trySendLocked(c, ops[k].item) {
+                    release()
+                    return k
+                }
+            }
+        }
+        if hasDefault {
+            release()
+            return count
+        }
+        var sleepNs: u64 = backoffNs
+        if deadlineNs != 0 {
+            let now = ticks()
+            if now >= deadlineNs {
+                release()
+                return count
+            }
+            let rem = deadlineNs - now
+            if rem < sleepNs {
+                sleepNs = rem
+            }
+        }
+        release()
+        Pause(sleepNs)
+        if backoffNs < 250000 {
+            backoffNs *= 2
+            if backoffNs > 250000 {
+                backoffNs = 250000
+            }
+        }
+        start += 1
+        if start >= count {
+            start = 0
+        }
+    }
+    return count
+}

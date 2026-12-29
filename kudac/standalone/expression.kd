@@ -976,12 +976,354 @@ func optionalTest(present: bool) -> usize {
     return Bool
 }
 
+// Evaluate a single-expression or single-expression-block lambda body.
+func iterBodyValue(want: usize) -> usize {
+    if takeSym(SymLBrace) {
+        let open = pos - 1
+        let close = tokens[open].mate
+        while takeSym(SymSemi) {}
+        let t = value(want)
+        takeSym(SymSemi)
+        if pos != close {
+            needSym(SymRBrace)
+        } else {
+            pos += 1
+        }
+        return t
+    }
+    return value(want)
+}
+
+// Zero-alloc fused iterator pipeline lowering for slice/array sources:
+//   xs.iter()[.map(|x| ...) | .filter(|x| ...)]*.(sum|count|fold|any|all)(...)
+// Emits a single inline scalar loop with zero heap allocation, zero indirect
+// calls, and zero .bss growth on both amd64 and arm64.
+func iterPipeline(base: usize) -> usize {
+    let at = pos - 1
+    let ptrSlot = slot(8)
+    let lenSlot = slot(8)
+    let idxSlot = slot(8)
+    let m = addressed(0)
+    if view(base) {
+        loadWord(1, shifted(m, 8))
+        storeWord(1, inFrame(lenSlot))
+        loadWord(0, m)
+        storeWord(0, inFrame(ptrSlot))
+    } else {
+        loadAddress(0, m)
+        storeWord(0, inFrame(ptrSlot))
+        imm(types[base].length)
+        save(lenSlot)
+    }
+    needSym(SymLParen)
+    needSym(SymRParen)
+    // Record up to 16 map/filter stages in stack arrays (0 B .bss).
+    var stageKind: [16]usize
+    var stageParam: [16]usize
+    var stageBody: [16]usize
+    var stageCount: usize = 0
+    var term: usize = 0
+    var foldInitStart: usize = 0
+    var foldAccTok: usize = 0
+    var foldElemTok: usize = 0
+    var termBody: usize = 0
+    var afterPos: usize = 0
+    while takeSym(SymDot) {
+        let mTok = pos
+        let mname = ident()
+        if !isSym(SymLParen) {
+            errorAt(mTok, join("KD2415 expected iterator call after .", mname, ""))
+        }
+        let open = pos
+        let close = tokens[open].mate
+        if mname == "map" || mname == "filter" {
+            if stageCount >= 16 {
+                errorAt(mTok, "KD2415 iterator pipeline has more than 16 stages")
+            }
+            pos = open + 1
+            needSym(SymPipe)
+            let pTok = pos
+            let _pn = ident()
+            if takeSym(SymColon) {
+                let _pt = readType()
+            }
+            needSym(SymPipe)
+            if mname == "map" {
+                stageKind[stageCount] = 1
+            } else {
+                stageKind[stageCount] = 2
+            }
+            stageParam[stageCount] = pTok
+            stageBody[stageCount] = pos
+            stageCount += 1
+            pos = close + 1
+            continue
+        }
+        if mname == "sum" {
+            term = 1
+            afterPos = close + 1
+            break
+        }
+        if mname == "count" {
+            term = 2
+            afterPos = close + 1
+            break
+        }
+        if mname == "fold" {
+            term = 3
+            pos = open + 1
+            foldInitStart = pos
+            var i = pos
+            while i < close {
+                let s = tokenSym[i]
+                if s == SymComma {
+                    break
+                }
+                if s == SymLParen || s == SymLBracket || s == SymLBrace {
+                    i = tokens[i].mate + 1
+                } else {
+                    i += 1
+                }
+            }
+            if i >= close {
+                errorAt(mTok, "KD1001 fold requires (init, |acc, x| body)")
+            }
+            pos = i + 1
+            needSym(SymPipe)
+            foldAccTok = pos
+            let _an = ident()
+            if takeSym(SymColon) {
+                let _at = readType()
+            }
+            needSym(SymComma)
+            foldElemTok = pos
+            let _en = ident()
+            if takeSym(SymColon) {
+                let _et = readType()
+            }
+            needSym(SymPipe)
+            termBody = pos
+            afterPos = close + 1
+            break
+        }
+        if mname == "any" || mname == "all" {
+            if mname == "any" {
+                term = 4
+            } else {
+                term = 5
+            }
+            pos = open + 1
+            needSym(SymPipe)
+            foldElemTok = pos
+            let _en = ident()
+            if takeSym(SymColon) {
+                let _et = readType()
+            }
+            needSym(SymPipe)
+            termBody = pos
+            afterPos = close + 1
+            break
+        }
+        errorAt(mTok, join("KD2415 unsupported iterator method: ", mname, ""))
+    }
+    if term == 0 {
+        errorAt(at, "KD2415 iterator pipeline requires a terminal (.sum, .count, .fold, .any, .all)")
+    }
+    // Reserve accumulator slot and initialize it before the loop.
+    var accSlot: usize = 0
+    var accTy: usize = U64
+    if term == 1 {
+        accSlot = slot(8)
+        imm(0)
+        save(accSlot)
+    } else if term == 2 {
+        accSlot = slot(8)
+        accTy = U64
+        imm(0)
+        save(accSlot)
+    } else if term == 3 {
+        let savedPos = pos
+        pos = foldInitStart
+        let it = value(0)
+        accTy = unspanned(it)
+        let asz = align(types[accTy].size, 8)
+        accSlot = slot(asz)
+        if block(accTy) {
+            store(inFrame(accSlot), accTy)
+        } else {
+            storeAt(accSlot, accTy)
+        }
+        pos = savedPos
+    } else if term == 4 {
+        accSlot = slot(8)
+        accTy = Bool
+        imm(0)
+        save(accSlot)
+    } else {
+        accSlot = slot(8)
+        accTy = Bool
+        imm(1)
+        save(accSlot)
+    }
+    // Clear pre-loop facts so loop-carried values are never assumed constant.
+    let savedFacts = holdFacts()
+    imm(0)
+    save(idxSlot)
+    let top = label()
+    compareOperands(loaded(inFrame(idxSlot), U64), loaded(inFrame(lenSlot), U64))
+    let doneJmp = jump(condition(">=", false))
+    let elemTy = types[base].elem
+    let stride = types[elemTy].size
+    let elemSlot = slot(align(stride, 8))
+    loadWord(0, inFrame(idxSlot))
+    element(loaded(inFrame(ptrSlot), U64), Operand.{  }, stride)
+    place = true
+    if block(elemTy) {
+        store(inFrame(elemSlot), elemTy)
+    } else {
+        loadValue(elemTy)
+        storeAt(elemSlot, elemTy)
+    }
+    var curTy = elemTy
+    var curSlot = elemSlot
+    var skipList: usize = 0
+    var shortExit: usize = 0
+    let baseLocals = locals
+    for si in 0..stageCount {
+        pos = stageBody[si]
+        bindLocal(stageParam[si], curTy, curSlot)
+        if stageKind[si] == 1 {
+            let nt = iterBodyValue(0)
+            let nextTy = unspanned(nt)
+            let nextSlot = slot(align(types[nextTy].size, 8))
+            if block(nextTy) {
+                store(inFrame(nextSlot), nextTy)
+            } else {
+                storeAt(nextSlot, nextTy)
+            }
+            forget(baseLocals)
+            curTy = nextTy
+            curSlot = nextSlot
+        } else {
+            let pt = iterBodyValue(Bool)
+            if pt != Bool {
+                errorAt(stageBody[si], "KD2020 filter predicate must return bool")
+            }
+            test()
+            skipList = joined(jump(4), skipList)
+            forget(baseLocals)
+        }
+    }
+    if term == 1 {
+        if block(curTy) || (!integer(curTy) && !floating(curTy)) {
+            errorAt(at, "KD2015 sum requires numeric elements")
+        }
+        accTy = curTy
+        pend = inFrame(accSlot)
+        place = true
+        loadValue(accTy)
+        settle()
+        loadWord(1, inFrame(curSlot))
+        if floating(accTy) {
+            let _sf = fpBinary(accTy, "+")
+        } else {
+            if arm64 {
+                arm(0x8b010000) // add x0, x0, x1
+            } else {
+                raw(b"\x48\x01\xc8") // add rax, rcx
+            }
+            narrow(accTy)
+        }
+        pend.kind = Settled
+        storeWord(0, inFrame(accSlot))
+    } else if term == 2 {
+        loadWord(0, inFrame(accSlot))
+        if arm64 {
+            arm(0x91000400) // add x0, x0, #1
+        } else {
+            raw(b"\x48\xff\xc0") // inc rax
+        }
+        storeWord(0, inFrame(accSlot))
+    } else if term == 3 {
+        pos = termBody
+        bindLocal(foldAccTok, accTy, accSlot)
+        bindLocal(foldElemTok, curTy, curSlot)
+        let bt = iterBodyValue(accTy)
+        coerce(bt, accTy)
+        if block(accTy) {
+            store(inFrame(accSlot), accTy)
+        } else {
+            storeAt(accSlot, accTy)
+        }
+        forget(baseLocals)
+    } else if term == 4 {
+        pos = termBody
+        bindLocal(foldElemTok, curTy, curSlot)
+        let pt = iterBodyValue(Bool)
+        if pt != Bool {
+            errorAt(termBody, "KD2020 any predicate must return bool")
+        }
+        test()
+        let notYet = jump(4)
+        imm(1)
+        save(accSlot)
+        shortExit = joined(jump(0), shortExit)
+        here(notYet)
+        forget(baseLocals)
+    } else {
+        pos = termBody
+        bindLocal(foldElemTok, curTy, curSlot)
+        let pt = iterBodyValue(Bool)
+        if pt != Bool {
+            errorAt(termBody, "KD2020 all predicate must return bool")
+        }
+        test()
+        let stillOk = jump(5)
+        imm(0)
+        save(accSlot)
+        shortExit = joined(jump(0), shortExit)
+        here(stillOk)
+        forget(baseLocals)
+    }
+    here(skipList)
+    loadWord(0, inFrame(idxSlot))
+    if arm64 {
+        arm(0x91000400) // add x0, x0, #1
+    } else {
+        raw(b"\x48\xff\xc0") // inc rax
+    }
+    storeWord(0, inFrame(idxSlot))
+    branch(0, top)
+    here(doneJmp)
+    here(shortExit)
+    returnFacts(savedFacts)
+    releaseFacts(savedFacts)
+    pos = afterPos
+    if block(accTy) {
+        addr(accSlot)
+        place = false
+    } else {
+        pend = inFrame(accSlot)
+        place = true
+        loadValue(accTy)
+        place = false
+    }
+    held = 0
+    return accTy
+}
+
 func memberAccess(initial: usize) -> usize {
     if types[initial].kind == Enum && isSym(SymLBrace) {
         errorAt(pos - 2, join("KD2040 a variant of ", typeName(initial), " takes no data"))
     }
     let name = ident()
     if callFollows() {
+        if name == "iter" && tokenSym[pos + 1] == SymRParen && tokenSym[pos + 2] == SymDot {
+            let iterBase = indirect(initial)
+            if view(iterBase) || types[iterBase].kind == Array {
+                return iterPipeline(iterBase)
+            }
+        }
         if types[initial].kind == GrantType {
             return emitCapGrantMethod(initial, name)
         }
