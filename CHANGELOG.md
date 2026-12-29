@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A program no longer stops when a task whose call a close ended computes without another wait while the closing task waits for it.
   - A task that asks `net.poll` again and again about a descriptor that another thread closes no longer keeps that close from its end.
 
+### Added
+
+- WebAssembly libraries can pass byte literals to read-only slice parameters and import numeric code from a package with unused records or functions that need unsupported slice features.
+
 ## [0.18.0] - 2026-12-29
 
 ### Added
