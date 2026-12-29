@@ -1,0 +1,114 @@
+pkg main
+
+import (
+    std.env
+    std.fs as stdfs
+    std.http
+)
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func joinPath(mut dst: []mut u8, dir: str, suffix: str) -> str {
+    var n = appendBytes(dst, 0, dir.bytes())
+    n = appendBytes(dst, n, suffix.bytes())
+    return dst[0..n].as_str()
+}
+
+func testEnv() uses /env:ro {
+    assert(env.ParseBool(b"1", false))
+    assert(env.ParseBool(b"true", false))
+    assert(env.ParseBool(b"YES", false))
+    assert(env.ParseBool(b"  On\r\n", false))
+    assert(!env.ParseBool(b"0", true))
+    assert(!env.ParseBool(b"false", true))
+    assert(!env.ParseBool(b"No", true))
+    assert(!env.ParseBool(b"\toff ", true))
+    assert(env.ParseBool(b"invalid", true))
+    assert(!env.ParseBool(b"", false))
+    assert(env.ParseInt(b" -42 \n", 0) == -42)
+    assert(env.ParseInt(b"+9223372036854775807", 0) == 9223372036854775807i64)
+    assert(env.ParseInt(b"9223372036854775808", -1) == -1)
+    assert(env.ParseInt(b"-9223372036854775808", 0) == (-1i64) - 9223372036854775807i64)
+    assert(env.ParseInt(b"-9223372036854775809", 7) == 7)
+    assert(env.ParseInt(b"abc", 99) == 99)
+    assert(env.ParseUint(b" 18446744073709551615\t", 0u64) == 18446744073709551615u64)
+    assert(env.ParseUint(b"18446744073709551616", 5u64) == 5u64)
+    assert(env.ParseUint(b"-1", 5u64) == 5u64)
+    let missing = "KUDA_STDLIB_ENV_WAVE2_UNSET_7C1A"
+    assert(env.Get(missing).len == 0)
+    assert(env.GetOr(missing, "fallback") == "fallback")
+    assert(!env.Has(missing))
+    assert(env.Bool(missing, true))
+    assert(env.Int(missing, -7) == -7)
+    assert(env.Uint(missing, 7u64) == 7u64)
+    // PATH is present in normal environments; verify Get/Has/GetOr stay consistent.
+    if env.Has("PATH") {
+        assert(env.Get("PATH").len > 0)
+        assert(env.GetOr("PATH", "fallback") == env.Get("PATH"))
+    }
+}
+
+func testFsHelpers() -> !void uses /fs:rw, /rand:ro {
+    var dirBuf: [128]u8
+    let dir = stdfs.TempDir("kuda-env-fs-http-", dirBuf[..])?
+    defer {
+        let _rm = stdfs.RemoveAll(dir)
+    }
+    var trimBuf: [192]u8
+    var logBuf: [192]u8
+    var emptyBuf: [192]u8
+    let trimPath = joinPath(trimBuf[..], dir, "/trimmed.txt")
+    let logPath = joinPath(logBuf[..], dir, "/append.log")
+    let emptyPath = joinPath(emptyBuf[..], dir, "/empty.txt")
+    let _w = fs.write_file(trimPath, b"  \t\r\nhello world \t\r\n")?
+    var data: [64]u8
+    let trimmed = stdfs.ReadTrimmed(trimPath, data[..])?
+    assert(trimmed.as_str() == "hello world")
+    let _ws = fs.write_file(emptyPath, b" \t\r\n ")?
+    let emptyTrim = stdfs.ReadTrimmed(emptyPath, data[..])?
+    assert(emptyTrim.len == 0)
+    // AppendFile creates a missing file and appends subsequent writes.
+    assert(stdfs.AppendFile(logPath, b"")? == 0)
+    assert(fs.exists(logPath))
+    assert(stdfs.AppendFile(logPath, b"first ")? == 6)
+    assert(stdfs.AppendFile(logPath, b"second\n")? == 7)
+    let logTrim = stdfs.ReadTrimmed(logPath, data[..])?
+    assert(logTrim.as_str() == "first second")
+    let logLen = stdfs.ReadFileAll(logPath, data[..])?
+    assert(data[0..logLen].as_str() == "first second\n")
+}
+
+func testHttpHelpers() {
+    let raw1: []u8 = b"GET /a HTTP/1.1\r\nAuthorization: Bearer tok_abc\r\nHost: x\r\n\r\n"
+    assert((http.BearerToken(raw1, raw1.len) ?? b"").as_str() == "tok_abc")
+    let raw2: []u8 = b"GET /a HTTP/1.1\r\nHost: x\r\nauthorization: bearer  xyz \t\r\n\r\n"
+    assert((http.BearerToken(raw2, raw2.len) ?? b"").as_str() == "xyz")
+    let raw3: []u8 = b"GET /a HTTP/1.1\r\nAuthorization: Basic abc\r\n\r\n"
+    assert(http.BearerToken(raw3, raw3.len).is_none())
+    let raw4: []u8 = b"GET /a HTTP/1.1\r\nAuthorization: Bearer   \r\n\r\n"
+    assert(http.BearerToken(raw4, raw4.len).is_none())
+    let raw5: []u8 = b"GET /a HTTP/1.1\r\nAuthorization: Bearer a b\r\n\r\n"
+    assert(http.BearerToken(raw5, raw5.len).is_none())
+    assert(http.QueryString(b"/items").len == 0)
+    assert(http.QueryString(b"/items?").len == 0)
+    assert(http.QueryString(b"/items?a=1&b=2").as_str() == "a=1&b=2")
+    assert(http.QueryString(b"/items?a=1#frag").as_str() == "a=1")
+    assert(http.QueryString(b"/items#frag?a=1").len == 0)
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /rand:ro, /io/stdout:wo {
+    testEnv()
+    let f = testFsHelpers()
+    if f.err != 0 {
+        println("fs test err={}", f.err)
+        return f.err
+    }
+    testHttpHelpers()
+    println("OK: stdlib_env_fs_http passed")
+    return 0
+}

@@ -43,7 +43,8 @@ To look something up:
 
 | Module | What it does |
 | --- | --- |
-| `std.fs` | Lists, copies and removes folder trees, hashes files, and replaces a file in one step |
+| `std.fs` | Lists, copies and removes folder trees, hashes files, reads trimmed files, appends and replaces a file in one step |
+| `std.env` | Reads and parses environment variables with zero allocation |
 | `std.path` | Joins, cleans and splits paths |
 | `std.tar` | Reads tar archives |
 | `std.flate` | Unpacks gzip and DEFLATE data |
