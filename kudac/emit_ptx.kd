@@ -156,6 +156,19 @@ func kp_float(src: []u8, n: u32, reg: u32) -> bool {
     }
     let start = lw_start[n]
     let end = start + cst_size[n] - 3
+    // The scanner permits separators after the exponent marker. Match
+    // the native literal validator before DecimalBits skips underscores.
+    for i in start..end {
+        if src[i] == 101u8 || src[i] == 69u8 {
+            var j = i + 1
+            if j < end && (src[j] == 43u8 || src[j] == 45u8) {
+                j += 1
+            }
+            if j >= end || src[j] < 48u8 || src[j] > 57u8 {
+                return false
+            }
+        }
+    }
     let bits = DecimalBits(src[start..end], false) as u32
     if bits >= 0x7f800000u32 {
         return false
@@ -171,6 +184,25 @@ func kp_float(src: []u8, n: u32, reg: u32) -> bool {
     }
     kp_put(";\n")
     return true
+}
+
+// tanh.approx loses too much precision in the tails of GELU gradients.
+// For z = exp(-2*abs(x)), compute 1 - 2*z/(1+z) then restore the sign.
+// The exponent is nonpositive. The final FMA rounds once near saturation.
+func kp_tanh(reg: u32) {
+    kp_uses_tanh = true
+    kp_put("    {\n    .reg .f32 %z, %r;\n    .reg .pred %tiny;\n")
+    kp_id("    abs.f32 %z, %v", reg)
+    // For |x| <= 2^-12, tanh(x) rounds to x. Preserve signed zero
+    // and subnormals even when the exponential rounded to one.
+    kp_put(";\n    setp.le.f32 %tiny, %z, 0f39800000;\n")
+    kp_put("    mul.rn.f32 %z, %z, 0fc038aa3b;\n    ex2.approx.f32 %z, %z;\n")
+    kp_put("    add.rn.f32 %r, %z, 0f3f800000;\n    rcp.approx.f32 %r, %r;\n")
+    kp_put("    add.rn.f32 %z, %z, %z;\n    neg.f32 %z, %z;\n")
+    kp_put("    fma.rn.f32 %r, %z, %r, 0f3f800000;\n")
+    kp_id("    @!%tiny copysign.f32 %v", reg)
+    kp_id(", %v", reg)
+    kp_put(", %r;\n    }\n")
 }
 
 func kp_expr(src: []u8, n: u32, reg: u32, depth: u32) -> bool {
@@ -204,10 +236,7 @@ func kp_expr(src: []u8, n: u32, reg: u32, depth: u32) -> bool {
             if !kp_expr(src, operand, reg, depth + 1) {
                 return false
             }
-            kp_uses_tanh = true
-            kp_id("    tanh.approx.f32 %v", reg)
-            kp_id(", %v", reg)
-            kp_put(";\n")
+            kp_tanh(reg)
             return true
         }
         let arg = kp_conversion(src, n, "bf16_from_bits")
@@ -428,16 +457,8 @@ func ptx_emit_module(blob: []u8, src: []u8) -> u32 {
             return 0
         }
     }
-    if kp_uses_tanh {
-        if shadows_tanh {
-            return 0
-        }
-        // tanh.approx requires PTX 7.0. Only replace the equal-length
-        // version directive for modules that emitted this instruction.
-        let size = kp_len
-        kp_len = 0
-        kp_put(".version 7.0")
-        kp_len = size
+    if kp_uses_tanh && shadows_tanh {
+        return 0
     }
     return kp_len
 }

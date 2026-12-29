@@ -58,8 +58,8 @@ compilers.
 
 ## Compile arithmetic for NVIDIA GPUs
 
-Run `kuda build --target=ptx maps.kd maps.ptx`. The compiler targets
-`sm_75` and later. It emits PTX 6.5, or PTX 7.0 when a map uses `tanh`. You can build the file on a machine without CUDA.
+Run `kuda build --target=ptx maps.kd maps.ptx`. The compiler emits PTX 6.5
+for `sm_75` and later. You can build the file on a machine without CUDA.
 A host program loads the image through the CUDA driver.
 
 ```kuda
@@ -112,8 +112,9 @@ assignment. Each stores one FP32 value in a register for the current lane.
 A binding can read earlier bindings. Give each a distinct name that does
 not shadow a parameter, the loop index, `math` or `tanh`. Use finite decimal
 coefficients with the `f32` suffix. The compiler rounds them once to FP32.
-The `tanh` builtin uses the GPU's approximate `tanh.approx.f32` instruction.
-The example computes it once per element.
+The `tanh` builtin uses an approximate base-2 exponential and reciprocal
+with a nonpositive exponent to avoid overflow. The example computes `tanh`
+once per element.
 
 ### Use BF16 storage with FP32 arithmetic
 
