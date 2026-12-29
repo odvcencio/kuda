@@ -667,6 +667,88 @@ var winHeight: usize
 var winHeld: [256]i32
 var winPointer: [3]i32
 
+extern "windows" func GetPointerPenInfo(id: usize, info: usize) -> usize
+extern "windows" func ScreenToClient(hwnd: usize, point: usize) -> usize
+extern "windows" func BCryptGenRandom(provider: usize, output: usize, length: usize, flags: usize) -> usize
+
+func os_random(mut bytes: []mut u8) -> bool {
+    if bytes.len == 0 || bytes.len > 0xffffffff { return false }
+    return (BCryptGenRandom(0,(&bytes[0]) as usize,bytes.len,2) as u32) == 0
+}
+
+extern "windows" func GetIpAddrTable(table: usize, size: usize, sorted: usize) -> usize
+
+// Each entry is a network-order address followed by its subnet mask.
+// Bound the table before extracting any MIB_IPADDRROW records.
+func os_local_ipv4(mut pairs: []mut u8) -> usize {
+    var rows: [4096]u32
+    var size: u32 = 16384
+    if (GetIpAddrTable((&rows[0]) as usize,(&size) as usize,1) as u32) != 0 { return 0 }
+    let count = rows[0] as usize
+    if count > (rows.len-1)/6 || count*24+4 > (size as usize) { return 0 }
+    var n = 0usize
+    for i in 0..count {
+        if (n+1)*8 > pairs.len { break }
+        let at = 1+6*i
+        // Skip disconnected and transient entries with no address.
+        if rows[at] == 0 || (rows[at+5] & 0x400000) != 0 { continue }
+        for j in 0..4 {
+            pairs[8*n+j] = (rows[at] >> (j*8)) as u8
+            pairs[8*n+4+j] = (rows[at+2] >> (j*8)) as u8
+        }
+        n += 1
+    }
+    return n
+}
+
+var winPenID: usize
+var winForce: i32
+
+func penEnd() {
+    if winPenID != 0 { winPointer[2] = 0 }
+    winPenID = 0
+    winForce = 0
+}
+
+// WM_POINTER coordinates are screen pixels. Read the message's own
+// POINTER_PEN_INFO before dispatch, while its sample is still available.
+// Consume only pen messages. DefWindowProc can promote other devices.
+func penMessage(event: u32, id: usize, mut input: []mut i32) -> bool {
+    if event == 0x24a || event == 0x24c {
+        if id == winPenID { penEnd() }
+        return false
+    }
+    if event < 0x245 || event > 0x247 { return false }
+    // POINTER_INFO occupies 96 bytes on Win64, followed by six DWORDs.
+    var sample: [15]u64
+    let info = (&sample[0]) as usize
+    if (GetPointerPenInfo(id,info) as u32) == 0 || (ScreenToClient(winSurface,info+32) as u32) == 0 {
+        if id == winPenID { penEnd() }
+        return false
+    }
+    if winPenID != 0 && winPenID != id { return true }
+    let flags = (sample[1] >> 32) as u32
+    winPointer[0] = sample[4] as i32
+    winPointer[1] = (sample[4] >> 32) as i32
+    if event == 0x247 || (flags & 0x8004) != 4 {
+        penEnd()
+        return true
+    }
+    winPenID = id
+    winPointer[2] = 1
+    if (sample[12] & 1) != 0 { winPointer[2] |= 2 }
+    if (sample[12] & 6) != 0 { winPointer[2] |= 32 }
+    winForce = 1024
+    if ((sample[12] >> 32) & 1) != 0 && (sample[13] as u32) <= 1024 {
+        winForce = (sample[13] as u32) as i32
+    }
+    // A whole tap can arrive in one poll.
+    input[260] = winPointer[2]
+    input[269] = winForce
+    input[270] = 2
+    return true
+}
+
 func window_open(title: str, width: usize, height: usize, visible: bool) -> bool {
     if winSurface != 0 || width == 0 || height == 0 || width > 16384 || height > 16384 || title.len > 4095 { return false }
     var text: [4096]u16
@@ -683,6 +765,7 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     winSurface = CreateWindowExW(0,(&cls[0]) as usize,0,style,0x80000000,0,(rect[2]-rect[0]) as usize,(rect[3]-rect[1]) as usize,0,0,GetModuleHandleW(0),0)
     if winSurface == 0 { return false }
     SetWindowTextW(winSurface,(&text[0]) as usize)
+    penEnd()
     winWidth = width
     winHeight = height
     for i in 0..256 { winHeld[i] = 0 }
@@ -726,9 +809,13 @@ func window_wait(ms: usize) {
 // 0..255 virtual keys, then focus, character, pointer X/Y/buttons,
 // connected, XInput buttons, triggers, left XY, right XY. A tap between
 // frames survives for one poll. Never collect input outside the window.
+// Extended buffers get pressure (0..1024) at 269 and device type
+// (2 for a pen in contact) at 270. A legacy poll keeps mouse promotion.
 func window_poll(mut input: []mut i32) -> bool {
     if winSurface == 0 || input.len < 269 { return false }
     for i in 0..269 { input[i] = 0 }
+    if input.len >= 271 { input[269] = 0; input[270] = 0 }
+    else { penEnd() }
     var msg: [6]usize
     let ptr = (&msg[0]) as usize
     while (PeekMessageW(ptr,winSurface,0,0,1) as u32) != 0 {
@@ -738,6 +825,7 @@ func window_poll(mut input: []mut i32) -> bool {
             window_close()
             return false
         }
+        if input.len >= 271 && penMessage(event,key & 65535,input) { continue }
         if event == 256 && key < 256 {
             winHeld[key] = 1
             input[key] = 1
@@ -745,7 +833,7 @@ func window_poll(mut input: []mut i32) -> bool {
             winHeld[key] = 0
         } else if event == 258 {
             input[257] = key as i32
-        } else if event >= 512 && event <= 518 {
+        } else if event >= 512 && event <= 518 && winPenID == 0 && (input.len < 271 || input[270] == 0) {
             winPointer[0] = (msg[3] as i16) as i32
             winPointer[1] = ((msg[3] >> 16) as i16) as i32
             winPointer[2] = (key & 3) as i32
@@ -762,9 +850,12 @@ func window_poll(mut input: []mut i32) -> bool {
     if GetForegroundWindow() != winSurface {
         for i in 0..269 { input[i] = 0 }
         for i in 0..256 { winHeld[i] = 0 }
+        penEnd()
+        if input.len >= 271 { input[269] = 0; input[270] = 0 }
         winPointer[2] = 0
         return true
     }
+    if winPenID != 0 && input.len >= 271 { input[269] = winForce; input[270] = 2 }
     input[256] = 1
     for i in 0..256 { input[i] |= winHeld[i] }
     input[258] = winPointer[0]
