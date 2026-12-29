@@ -1,0 +1,222 @@
+// Geometry comes from Kuda's procedural studio, ordered by BVH leaf.
+// The RGB sum and sample count persist across dispatches. Start at zero.
+compute {
+    @group(0) @binding(0) storage read nodes: []vec4;
+    @group(0) @binding(1) storage read triangles: []vec4;
+    @group(0) @binding(2) storage read corners: []vec4;
+    @group(0) @binding(3) storage read frame: []vec4;
+    @group(0) @binding(4) storage read_write film: []vec4;
+    bvh scene(nodes, triangles);
+
+    // RGB contains the base tint. Negative slope marks a conductor.
+    fn pigment(kind: u32, p: vec3, footprint: float) -> vec4 {
+        if kind == 2u || kind == 6u { return vec4(0.92,0.50,0.19,-0.145) }
+        if kind == 0u {
+            let rim = p.y-0.58*cos(8.0*atan2(p.z,p.x))
+            if rim > 99.1 || abs(p.y-73.0) < 0.32 || abs(p.y-75.0) < 0.20 || (p.y > 2.2 && p.y < 3.5) {
+                return vec4(0.96,0.62,0.23,-0.085)
+            }
+            let wash = fieldFractal(p*0.042,411u,4u,2.05,0.52,footprint*0.042).w
+            let dapple = fieldNoise(p*0.68,922u).w
+            let vein = abs(fieldNoise(p*0.114,88u).w+0.18*wash)
+            let glaze = clamp(0.16+0.55*smoothstep(9.0,96.0,p.y)+wash*0.42+0.088*dapple,0.0,1.0)
+            let tint = mix(vec3(0.006,0.045,0.047),vec3(0.23,0.68,0.55),glaze)
+            let fleck = 1.0-0.25*(1.0-smoothstep(0.0,0.034,vein))*(1.0-smoothstep(0.18,0.9,footprint))
+            return vec4(tint*fleck,0.064+0.065*clamp(0.42+dapple,0.0,1.0))
+        }
+        if kind == 1u || kind == 5u {
+            let grain = fieldFractal(vec3(0.038,0.34,0.048)*p,75u,4u,2.0,0.48,footprint*0.06).w
+            let stripe = abs(grain+0.17)
+            let stone = mix(vec3(0.024,0.023,0.028),vec3(0.115,0.085,0.059),clamp(0.42+0.68*grain,0.0,1.0))
+            if kind == 5u { return vec4(stone*1.72,0.54) }
+            return vec4(mix(stone,vec3(0.37,0.29,0.195),0.36*(1.0-smoothstep(0.0,0.055,stripe))),0.225)
+        }
+        let grain = fieldFractal(p*0.071,52u,4u,2.07,0.55,footprint*0.071).w
+        if kind == 4u { return vec4(vec3(0.48,0.17,0.071)*(1.0+grain*0.23),0.64) }
+        return vec4(vec3(0.54,0.388,0.258)*(1.0+grain*0.28),0.67)
+    }
+
+    fn slopes(m: vec4) -> vec2 {
+        if m.w < 0.0 { return vec2(-m.w,-1.6*m.w) }
+        return vec2(m.w)
+    }
+
+    fn probability(m: vec4) -> float {
+        if m.w < 0.0 { return 1.0 }
+        return 0.22
+    }
+
+    fn fifth(x: float) -> float { return x*x*x*x*x }
+
+    // Both estimators evaluate the entire mixture, including projected area.
+    fn reflectance(m: vec4, v: vec3, l: vec3) -> vec3 {
+        if v.z <= 0.0 || l.z <= 0.0 { return vec3(0.0) }
+        let alpha = slopes(m)
+        if m.w < 0.0 { return ggxBRDF(v,l,alpha,m.xyz)*l.z }
+        let glossy = ggxBRDF(v,l,alpha,vec3(0.043))
+        let scatter = (1.0-fifth(1.0-l.z))*(1.0-fifth(1.0-v.z))
+        return (glossy+m.xyz*(0.291524*scatter))*l.z
+    }
+
+    fn directionPDF(m: vec4, v: vec3, l: vec3) -> float {
+        if v.z <= 0.0 || l.z <= 0.0 { return 0.0 }
+        let spec = probability(m)
+        return spec*ggxPDF(v,l,slopes(m))+(1.0-spec)*l.z*0.318309886
+    }
+
+    fn lampSample(xi: vec2) -> vec3 {
+        if xi.x < 0.68 { return vec3(-102.0,34.0+119.0*xi.y,-22.0+94.0*(xi.x/0.68)) }
+        return vec3(93.0,48.0+95.0*xi.y,-64.0+45.0*((xi.x-0.68)/0.32))
+    }
+
+    fn lampRadiance(key: bool) -> vec3 {
+        if key { return vec3(14.8,11.1,7.9) }
+        return vec3(8.4,11.6,15.8)
+    }
+
+    fn lampPDF(key: bool, reach: float, d: vec3) -> float {
+        let ratio = reach*reach/max(0.0000001,abs(d.x))
+        if key { return 0.68*ratio/(119.0*94.0) }
+        return 0.32*ratio/(95.0*45.0)
+    }
+
+    fn sky(d: vec3) -> vec3 {
+        return mix(vec3(0.025,0.023,0.02),vec3(0.23,0.31,0.42),clamp(0.45+0.55*d.y,0.0,1.0))
+    }
+
+    fn blocked(origin: vec3, d: vec3, reach: float) -> bool {
+        return sceneAny(origin,d,vec2(0.0,0.99999*reach))
+    }
+
+    fn inscatter(origin: vec3, d: vec3, reach: float, rate: float, xi: float, light: vec3) -> vec3 {
+        let t = reach*xi
+        let p = origin+d*t
+        let delta = light-p
+        let r = length(delta)
+        if r <= 0.0 { return vec3(0.0) }
+        let l = delta/r
+        if blocked(p,l,r) { return vec3(0.0) }
+        let key = light.x < 0.0
+        let phase = phaseHG(dot(l,d),0.28)
+        let weight = rate*0.83*reach*phase/lampPDF(key,r,l)
+        return lampRadiance(key)*(weight*exp(-rate*(t+r)))
+    }
+
+    fn directLight(p: vec3, ng: vec3, n: vec3, error: vec3, v: vec3, m: vec4,
+                   panel: vec3, fog: float, finalBounce: bool) -> vec3 {
+        let delta = panel-p
+        let reach = length(delta)
+        if reach <= 0.0 { return vec3(0.0) }
+        let wi = delta/reach
+        let l = worldToLocal(n,wi)
+        if l.z <= 0.0 || dot(ng,wi) <= 0.0 { return vec3(0.0) }
+        if blocked(rayOrigin(p,ng,wi,error),wi,reach) { return vec3(0.0) }
+        let pdf = lampPDF(panel.x < 0.0,reach,wi)
+        var weight = 1.0
+        if !finalBounce { weight = powerHeuristic(pdf,directionPDF(m,v,l)) }
+        return lampRadiance(panel.x < 0.0)*(weight*exp(-fog*reach)/pdf)*reflectance(m,v,l)
+    }
+
+    fn integrate(pixel: u32, index: u32) -> vec3 {
+        let size = frame[0u]
+        let eye = frame[1u]
+        let focus = frame[2u]
+        let fog = frame[3u].x
+        let dimX = u32(size.x)
+        let jitter = sample2D(pixel,index,0u)
+        let lens = cosineHemisphere(sample2D(pixel,index,2u)).xy
+        let span = focus.xyz-eye.xyz
+        let fwd = normalize(span)
+        let right = normalize(cross(fwd,vec3(0.0,1.0,0.0)))
+        let up = cross(right,fwd)
+        let spread = 2.0*eye.w/size.y
+        let sx = float(pixel%dimX)+jitter.x-0.5*size.x
+        let sy = 0.5*size.y-float(pixel/dimX)-jitter.y
+        let point = focus.xyz+(right*sx+up*sy)*(spread*length(span))
+        var origin = eye.xyz+(right*lens.x+up*lens.y)*focus.w
+        var dir = normalize(point-origin)
+        var light = vec3(0.0)
+        var throughput = vec3(1.0)
+        var lastPDF = 0.0
+        var footprint = 0.0
+
+        // Per bounce, allocate separate dimensions to the panel, reflection,
+        // lobe choice, Russian roulette, medium lighting and segment position.
+        for (var bounce = 0u; bounce < u32(size.w); bounce += 1u) {
+            let hit = sceneClosest(origin,dir,vec2(0.0,1400.0))
+            let dim = 4u+10u*bounce
+            var reach = hit.w
+            if hit.z < 0.0 { reach = 450.0 }
+            if fog > 0.0 {
+                let fogLight = lampSample(sample2D(pixel,index,dim+6u))
+                let t = sample1D(pixel,index,dim+8u)
+                light += throughput*inscatter(origin,dir,reach,fog,t,fogLight)
+                throughput *= volumeTransmittance(vec3(fog),reach)
+            }
+            if hit.z < 0.0 { return light+throughput*sky(dir) }
+
+            let slot = 3u*u32(hit.z)
+            let first = corners[slot]
+            let kind = u32(first.w)
+            if kind >= 7u {
+                let key = kind == 7u
+                if (key && dir.x < 0.0) || (!key && dir.x > 0.0) {
+                    var weight = 1.0
+                    if bounce > 0u { weight = powerHeuristic(lastPDF,lampPDF(key,reach,dir)) }
+                    light += throughput*lampRadiance(key)*weight
+                }
+                break
+            }
+            let a = triangles[slot].xyz
+            let b = triangles[slot+1u].xyz
+            let c = triangles[slot+2u].xyz
+            let p = trianglePoint(a,b,c,hit.xy)
+            let error = triangleError(a,b,c,hit.xy)
+            let viewDir = -dir
+            var ng = triangleNormal(a,b,c)
+            if dot(ng,viewDir) < 0.0 { ng = -ng }
+            var n = normalize(trianglePoint(first.xyz,corners[slot+1u].xyz,corners[slot+2u].xyz,hit.xy))
+            if dot(ng,n) < 0.0 { n = -n }
+            if dot(n,viewDir) < 0.001 { n = ng }
+
+            footprint += spread*reach
+            let m = pigment(kind,p,footprint)
+            let v = worldToLocal(n,viewDir)
+            let panel = lampSample(sample2D(pixel,index,dim))
+            let finalBounce = bounce+1u == u32(size.w)
+            light += throughput*directLight(p,ng,n,error,v,m,panel,fog,finalBounce)
+            if finalBounce { break }
+
+            let xi = sample2D(pixel,index,dim+2u)
+            var l = cosineHemisphere(xi).xyz
+            if sample1D(pixel,index,dim+4u) < probability(m) {
+                l = ggxReflection(v,slopes(m),xi).xyz
+            }
+            if l.z <= 0.0 { break }
+            dir = localToWorld(n,l)
+            if dot(ng,dir) <= 0.0 { break }
+            lastPDF = directionPDF(m,v,l)
+            if lastPDF <= 0.0 { break }
+            throughput *= reflectance(m,v,l)/lastPDF
+            if bounce >= 2u {
+                let keep = clamp(max(throughput.x,max(throughput.y,throughput.z)),0.06,0.95)
+                if sample1D(pixel,index,dim+5u) >= keep { break }
+                throughput = throughput/keep
+            }
+            origin = rayOrigin(p,ng,dir,error)
+        }
+        return light
+    }
+
+    @workgroup(64) kernel trace(gid: global_invocation_id) {
+        let pixelIndex = gid.x;
+        if pixelIndex < arrayLength(&film) {
+            var total = film[pixelIndex];
+            for (var i = 0u; i < u32(frame[0u].z); i += 1u) {
+                let radiance = integrate(pixelIndex,u32(total.w));
+                total = total+vec4(radiance,1.0);
+            }
+            film[pixelIndex] = total;
+        }
+    }
+}
