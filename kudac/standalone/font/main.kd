@@ -9,11 +9,19 @@ import (
 // Large state lives in .bss slabs so fiber stacks stay well under 32 KiB.
 var fn_doc: font.FontDoc
 
+var fn_inst: font.FontDoc
+
 var fn_in: [262144]u8
 
 var fn_out: [262144]u8
 
 var fn_tmp: [262144]u8
+
+var fn_raw: [262144]u8
+
+var fn_xform: [131072]u8
+
+var fn_sub: [131072]u8
 
 var fn_diags: [64]font.LintDiag
 
@@ -103,7 +111,13 @@ func fn_parse_any(data: []u8, path: str) -> i32 {
         return font.ParseKdfont(data, &mut fn_doc)
     }
     var src = data
-    if fn_ends_with(path, ".woff") {
+    if fn_ends_with(path, ".woff2") {
+        let dec2 = font.DecodeWOFF2WithScratch(data, fn_tmp, fn_raw)
+        if dec2.err != font.KF_OK {
+            return dec2.err
+        }
+        src = fn_tmp[0..dec2.len]
+    } else if fn_ends_with(path, ".woff") {
         let dec = font.DecodeWOFF1(data, fn_tmp)
         if dec.err != font.KF_OK {
             return dec.err
@@ -162,6 +176,51 @@ func fn_parse_u32_arg(s: str, ok: &mut bool) -> u32 {
         i += 1
     }
     * ok = true
+    return acc
+}
+
+func fn_parse_f64_arg(s: []u8, ok: &mut bool) -> f64 {
+    if s.len == 0 {
+        *ok = false
+        return 0.0
+    }
+    var i: usize = 0
+    var neg = false
+    if s[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if s[0] == 43u8 {
+        i = 1
+    }
+    if i >= s.len {
+        *ok = false
+        return 0.0
+    }
+    var acc: f64 = 0.0
+    var digits: usize = 0
+    while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+        acc = acc * 10.0 + ((s[i] - 48u8) as f64)
+        digits += 1
+        i += 1
+    }
+    if i < s.len && s[i] == 46u8 {
+        i += 1
+        var div: f64 = 10.0
+        while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+            acc += ((s[i] - 48u8) as f64) / div
+            div *= 10.0
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 || i != s.len {
+        *ok = false
+        return 0.0
+    }
+    * ok = true
+    if neg {
+        return -acc
+    }
     return acc
 }
 
@@ -277,7 +336,15 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         }
         var ttf = fn_in[0..n]
         var fmt_name = "ttf"
-        if fn_ends_with(path, ".woff") {
+        if fn_ends_with(path, ".woff2") {
+            let dec2 = font.DecodeWOFF2WithScratch(fn_in[0..n], fn_tmp, fn_raw)
+            if dec2.err != font.KF_OK {
+                eprintln("kuda font inspect: invalid .woff2")
+                return 2
+            }
+            ttf = fn_tmp[0..dec2.len]
+            fmt_name = "woff2"
+        } else if fn_ends_with(path, ".woff") {
             let dec = font.DecodeWOFF1(fn_in[0..n], fn_tmp)
             if dec.err != font.KF_OK {
                 eprintln("kuda font inspect: invalid .woff")
@@ -291,7 +358,7 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             eprintln("kuda font inspect: invalid font (err={})", pr.err)
             return 2
         }
-        println("format={} upm={} glyphs={} ascender={} descender={} cmap_format={}", fmt_name, pr.face.units_per_em, pr.face.num_glyphs, pr.face.ascender, pr.face.descender, pr.face.cmap_format)
+        println("format={} upm={} glyphs={} ascender={} descender={} cmap_format={} axes={}", fmt_name, pr.face.units_per_em, pr.face.num_glyphs, pr.face.ascender, pr.face.descender, pr.face.cmap_format, textlayout.GetVarAxisCount(&pr.face))
         return 0
     }
     if sub == "lint" {
@@ -349,13 +416,91 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             eprintln("kuda font build: invalid .kdfont")
             return 2
         }
-        let enc = font.EncodeTTF(&fn_doc, fn_tmp)
+        let dst = os.argv(base + 2)
+        var fmt_sel = ""
+        if fn_ends_with(dst, ".woff2") {
+            fmt_sel = "woff2"
+        } else if fn_ends_with(dst, ".woff") {
+            fmt_sel = "woff"
+        } else {
+            fmt_sel = "ttf"
+        }
+        var inst_spec = ""
+        var ai: usize = base + 3
+        while ai < os.argc() {
+            let flag = os.argv(ai)
+            if flag.starts_with("--format=") {
+                fmt_sel = flag[9..flag.len]
+            } else if flag == "--format" && ai + 1 < os.argc() {
+                ai += 1
+                fmt_sel = os.argv(ai)
+            } else if flag.starts_with("--instance=") {
+                inst_spec = flag[11..flag.len]
+            } else if flag == "--instance" && ai + 1 < os.argc() {
+                ai += 1
+                inst_spec = os.argv(ai)
+            } else {
+                eprintln("kuda font build: unknown flag {}", flag)
+                return 2
+            }
+            ai += 1
+        }
+        if fmt_sel != "ttf" && fmt_sel != "woff" && fmt_sel != "woff1" && fmt_sel != "woff2" {
+            eprintln("kuda font build: unsupported format {}", fmt_sel)
+            return 2
+        }
+        var use_doc = &fn_doc
+        if inst_spec.len > 0 {
+            var itags: [8]u32
+            var ivals: [8]f64
+            var icnt: usize = 0
+            let sb = inst_spec.bytes()
+            var sp: usize = 0
+            while sp < sb.len {
+                var se = sp
+                while se < sb.len && sb[se] != 44u8 {
+                    se += 1
+                }
+                let part = sb[sp..se]
+                var eq: usize = 0
+                while eq < part.len && part[eq] != 61u8 {
+                    eq += 1
+                }
+                if eq != 4 || eq + 1 >= part.len || icnt >= 8 {
+                    eprintln("kuda font build: invalid --instance entry")
+                    return 2
+                }
+                var v_ok = false
+                let fval = fn_parse_f64_arg(part[(eq + 1)..part.len], &mut v_ok)
+                if !v_ok {
+                    eprintln("kuda font build: invalid --instance value")
+                    return 2
+                }
+                itags[icnt] = ((part[0] as u32) << 24) | ((part[1] as u32) << 16) | ((part[2] as u32) << 8) | (part[3] as u32)
+                ivals[icnt] = fval
+                icnt += 1
+                sp = se + 1
+            }
+            if font.InstanceVariableFace(&fn_doc, itags[0..icnt], ivals[0..icnt], &mut fn_inst) != font.KF_OK {
+                eprintln("kuda font build: instancing failed")
+                return 2
+            }
+            use_doc = &fn_inst
+        }
+        let enc = font.EncodeTTF(use_doc, fn_tmp)
         if enc.err != font.KF_OK {
             eprintln("kuda font build: EncodeTTF failed (err={})", enc.err)
             return 2
         }
-        let dst = os.argv(base + 2)
-        if fn_ends_with(dst, ".woff") {
+        if fmt_sel == "woff2" {
+            let w2 = font.EncodeWOFF2WithScratch(fn_tmp[0..enc.len], fn_out, fn_raw, fn_xform, fn_sub)
+            if w2.err != font.KF_OK || !fn_write_file_safe(path, dst, fn_out[0..w2.len], to_stdout) {
+                eprintln("kuda font build: EncodeWOFF2 failed (err={})", w2.err)
+                return 2
+            }
+            return 0
+        }
+        if fmt_sel == "woff" || fmt_sel == "woff1" {
             let wenc = font.EncodeWOFF1(fn_tmp[0..enc.len], fn_out)
             if wenc.err != font.KF_OK || !fn_write_file_safe(path, dst, fn_out[0..wenc.len], to_stdout) {
                 return 2

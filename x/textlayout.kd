@@ -252,6 +252,17 @@ struct FontFace {
     loca_len: u32,
     glyf_off: u32,
     glyf_len: u32,
+    fvar_off: u32,
+    fvar_len: u32,
+    avar_off: u32,
+    avar_len: u32,
+    gvar_off: u32,
+    gvar_len: u32,
+    hvar_off: u32,
+    hvar_len: u32,
+    stat_off: u32,
+    stat_len: u32,
+    axis_count: u16,
     units_per_em: u16,
     ascender: i16,
     descender: i16,
@@ -388,6 +399,11 @@ func ParseFont(data: []u8) -> FontParseResult {
     var gsub: TableSpan = TableSpan.{  }
     var loca: TableSpan = TableSpan.{  }
     var glyf: TableSpan = TableSpan.{  }
+    var fvar: TableSpan = TableSpan.{  }
+    var avar: TableSpan = TableSpan.{  }
+    var gvar: TableSpan = TableSpan.{  }
+    var hvar: TableSpan = TableSpan.{  }
+    var stat: TableSpan = TableSpan.{  }
     var i: usize = 0
     while i < num_tables {
         let p: usize = 12 + i * 16
@@ -416,6 +432,16 @@ func ParseFont(data: []u8) -> FontParseResult {
             loca = TableSpan.{ off: off, len: sz }
         } else if tag_eq(data, p, 103u8, 108u8, 121u8, 102u8) {
             glyf = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 102u8, 118u8, 97u8, 114u8) {
+            fvar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 97u8, 118u8, 97u8, 114u8) {
+            avar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 103u8, 118u8, 97u8, 114u8) {
+            gvar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 72u8, 86u8, 65u8, 82u8) {
+            hvar = TableSpan.{ off: off, len: sz }
+        } else if tag_eq(data, p, 83u8, 84u8, 65u8, 84u8) {
+            stat = TableSpan.{ off: off, len: sz }
         }
         i += 1
     }
@@ -490,8 +516,267 @@ func ParseFont(data: []u8) -> FontParseResult {
     if best_score < 0 {
         return FontParseResult.{ face: face, err: TL_ERR_NO_CMAP }
     }
-    face = FontFace.{ units_per_em: upm, ascender: read_i16_be(data, hhea_off + 4), descender: read_i16_be(data, hhea_off + 6), line_gap: read_i16_be(data, hhea_off + 8), num_h_metrics: nm, num_glyphs: ng, index_to_loc_format: loca_fmt, cmap_off: best_off, cmap_len: best_len, cmap_format: best_fmt, hmtx_off: hmtx.off, hmtx_len: hmtx.len, kern_off: kern.off, kern_len: kern.len, gpos_off: gpos.off, gpos_len: gpos.len, gsub_off: gsub.off, gsub_len: gsub.len, loca_off: loca.off, loca_len: loca.len, glyf_off: glyf.off, glyf_len: glyf.len, valid: true }
+    var n_axes: u16 = 0u16
+    if fvar.len >= 16u32 {
+        let fo: usize = fvar.off as usize
+        let axes_off: usize = read_u16_be(data, fo + 4) as usize
+        let ac: usize = read_u16_be(data, fo + 8) as usize
+        let asz: usize = read_u16_be(data, fo + 10) as usize
+        if asz >= 20 && (axes_off as u64) + (ac as u64) * (asz as u64) <= (fvar.len as u64) {
+            n_axes = ac as u16
+        }
+    }
+    face = FontFace.{ units_per_em: upm, ascender: read_i16_be(data, hhea_off + 4), descender: read_i16_be(data, hhea_off + 6), line_gap: read_i16_be(data, hhea_off + 8), num_h_metrics: nm, num_glyphs: ng, index_to_loc_format: loca_fmt, cmap_off: best_off, cmap_len: best_len, cmap_format: best_fmt, hmtx_off: hmtx.off, hmtx_len: hmtx.len, kern_off: kern.off, kern_len: kern.len, gpos_off: gpos.off, gpos_len: gpos.len, gsub_off: gsub.off, gsub_len: gsub.len, loca_off: loca.off, loca_len: loca.len, glyf_off: glyf.off, glyf_len: glyf.len, fvar_off: fvar.off, fvar_len: fvar.len, avar_off: avar.off, avar_len: avar.len, gvar_off: gvar.off, gvar_len: gvar.len, hvar_off: hvar.off, hvar_len: hvar.len, stat_off: stat.off, stat_len: stat.len, axis_count: n_axes, valid: true }
     return FontParseResult.{ face: face, err: TL_OK }
+}
+
+// ── Variable Font Table Parsing (`fvar`, `avar`, `gvar`, `HVAR`, `STAT`) ─────
+struct VarAxisInfo {
+    tag: u32,
+    min_val: f64,
+    def_val: f64,
+    max_val: f64,
+    flags: u16,
+    name_id: u16,
+    valid: bool,
+}
+
+func read_fixed_16_16(data: []u8, off: usize) -> f64 {
+    let raw: i32 = read_u32_be(data, off) as i32
+    return (raw as f64) / 65536.0
+}
+
+func HasVariableTables(face: &FontFace) -> bool {
+    return face.valid && face.axis_count > 0u16 && face.fvar_len >= 16u32
+}
+
+func GetVarAxisCount(face: &FontFace) -> u16 {
+    if !face.valid {
+        return 0u16
+    }
+    return face.axis_count
+}
+
+func GetVarAxis(face: &FontFace, data: []u8, idx: u16) -> VarAxisInfo {
+    if !face.valid || idx >= face.axis_count || face.fvar_len < 16u32 {
+        return VarAxisInfo.{  }
+    }
+    let fo: usize = face.fvar_off as usize
+    let axes_off: usize = read_u16_be(data, fo + 4) as usize
+    let asz: usize = read_u16_be(data, fo + 10) as usize
+    let p: usize = fo + axes_off + (idx as usize) * asz
+    if p + 20 > fo + (face.fvar_len as usize) {
+        return VarAxisInfo.{  }
+    }
+    return VarAxisInfo.{ tag: read_u32_be(data, p), min_val: read_fixed_16_16(data, p + 4), def_val: read_fixed_16_16(data, p + 8), max_val: read_fixed_16_16(data, p + 12), flags: read_u16_be(data, p + 16), name_id: read_u16_be(data, p + 18), valid: true }
+}
+
+func apply_avar_segment_map(face: &FontFace, data: []u8, axis_idx: u16, coord: f64) -> f64 {
+    if face.avar_len < 8u32 {
+        return coord
+    }
+    let ao: usize = face.avar_off as usize
+    let aend: usize = ao + (face.avar_len as usize)
+    let ac: u16 = read_u16_be(data, ao + 6)
+    if axis_idx >= ac {
+        return coord
+    }
+    var p: usize = ao + 8
+    var i: u16 = 0u16
+    while i < ac {
+        if p + 2 > aend {
+            return coord
+        }
+        let cnt: usize = read_u16_be(data, p) as usize
+        p += 2
+        if p + cnt * 4 > aend {
+            return coord
+        }
+        if i == axis_idx && cnt >= 2 {
+            var prev_f: f64 = read_f2dot14(data, p)
+            var prev_t: f64 = read_f2dot14(data, p + 2)
+            if coord <= prev_f {
+                return prev_t
+            }
+            var j: usize = 1
+            while j < cnt {
+                let cf: f64 = read_f2dot14(data, p + j * 4)
+                let ct: f64 = read_f2dot14(data, p + j * 4 + 2)
+                if coord <= cf {
+                    let span: f64 = cf - prev_f
+                    if span <= 0.0 {
+                        return ct
+                    }
+                    let t: f64 = (coord - prev_f) / span
+                    return prev_t + (ct - prev_t) * t
+                }
+                prev_f = cf
+                prev_t = ct
+                j += 1
+            }
+            return prev_t
+        }
+        p += cnt * 4
+        i += 1u16
+    }
+    return coord
+}
+
+func NormalizeVarCoord(face: &FontFace, data: []u8, axis_idx: u16, user_val: f64) -> f64 {
+    let ax: VarAxisInfo = GetVarAxis(face, data, axis_idx)
+    if !ax.valid || !is_finite_f64(user_val) {
+        return 0.0
+    }
+    var v: f64 = user_val
+    if v < ax.min_val {
+        v = ax.min_val
+    }
+    if v > ax.max_val {
+        v = ax.max_val
+    }
+    var norm: f64 = 0.0
+    if v < ax.def_val && ax.def_val > ax.min_val {
+        norm = (v - ax.def_val) / (ax.def_val - ax.min_val)
+    } else if v > ax.def_val && ax.max_val > ax.def_val {
+        norm = (v - ax.def_val) / (ax.max_val - ax.def_val)
+    }
+    return apply_avar_segment_map(face, data, axis_idx, norm)
+}
+
+func GetVarAdvanceDelta(face: &FontFace, data: []u8, gid: u16, norm_coords: []f64) -> i16 {
+    if !face.valid || face.hvar_len < 20u32 || gid >= face.num_glyphs {
+        return 0i16
+    }
+    let ho: usize = face.hvar_off as usize
+    let hend: usize = ho + (face.hvar_len as usize)
+    let ivs_rel: usize = read_u32_be(data, ho + 4) as usize
+    let adv_map_rel: usize = read_u32_be(data, ho + 8) as usize
+    if ivs_rel == 0 || ho + ivs_rel + 12 > hend {
+        return 0i16
+    }
+    var outer: usize = 0
+    var inner: usize = gid as usize
+    if adv_map_rel != 0 && ho + adv_map_rel + 4 <= hend {
+        let mp: usize = ho + adv_map_rel
+        let mfmt: u8 = data[mp]
+        let entry_sz: usize = (((mfmt >> 4) & 3u8) as usize) + 1
+        let inner_bits: u32 = ((mfmt & 15u8) as u32) + 1u32
+        let map_cnt: usize = read_u16_be(data, mp + 1) as usize
+        if map_cnt == 0 {
+            return 0i16
+        }
+        var m_idx: usize = gid as usize
+        if m_idx >= map_cnt {
+            m_idx = map_cnt - 1
+        }
+        let ep: usize = mp + 4 + m_idx * entry_sz
+        if ep + entry_sz > hend {
+            return 0i16
+        }
+        var raw_e: u32 = 0u32
+        var bi: usize = 0
+        while bi < entry_sz {
+            raw_e = (raw_e << 8) | (data[ep + bi] as u32)
+            bi += 1
+        }
+        outer = (raw_e >> inner_bits) as usize
+        inner = (raw_e & ((1u32 << inner_bits) - 1u32)) as usize
+    }
+    let ivs: usize = ho + ivs_rel
+    if read_u16_be(data, ivs) != 1u16 {
+        return 0i16
+    }
+    let reg_off: usize = ivs + (read_u32_be(data, ivs + 2) as usize)
+    let data_cnt: usize = read_u16_be(data, ivs + 6) as usize
+    if outer >= data_cnt || ivs + 8 + (outer + 1) * 4 > hend || reg_off + 4 > hend {
+        return 0i16
+    }
+    let axis_cnt: usize = read_u16_be(data, reg_off) as usize
+    let reg_cnt: usize = read_u16_be(data, reg_off + 2) as usize
+    let ivd_rel: usize = read_u32_be(data, ivs + 8 + outer * 4) as usize
+    let ivd: usize = ivs + ivd_rel
+    if ivd + 6 > hend {
+        return 0i16
+    }
+    let item_cnt: usize = read_u16_be(data, ivd) as usize
+    let word_cnt_raw: u16 = read_u16_be(data, ivd + 2)
+    let long_words: bool = (word_cnt_raw & 0x8000u16) != 0u16
+    let word_cnt: usize = (word_cnt_raw & 0x7fffu16) as usize
+    let ri_cnt: usize = read_u16_be(data, ivd + 4) as usize
+    if inner >= item_cnt || ivd + 6 + ri_cnt * 2 > hend {
+        return 0i16
+    }
+    let row_bytes: usize = if long_words {
+        word_cnt * 4 + (ri_cnt - word_cnt) * 2
+    } else {
+        word_cnt * 2 + (ri_cnt - word_cnt)
+    }
+    let row_p: usize = ivd + 6 + ri_cnt * 2 + inner * row_bytes
+    if row_p + row_bytes > hend || word_cnt > ri_cnt {
+        return 0i16
+    }
+    var total: f64 = 0.0
+    var cur_p: usize = row_p
+    var k: usize = 0
+    while k < ri_cnt {
+        let ridx: usize = read_u16_be(data, ivd + 6 + k * 2) as usize
+        if ridx >= reg_cnt {
+            return 0i16
+        }
+        var delta: f64 = 0.0
+        if long_words {
+            if k < word_cnt {
+                delta = (read_u32_be(data, cur_p) as i32) as f64
+                cur_p += 4
+            } else {
+                delta = read_i16_be(data, cur_p) as f64
+                cur_p += 2
+            }
+        } else {
+            if k < word_cnt {
+                delta = read_i16_be(data, cur_p) as f64
+                cur_p += 2
+            } else {
+                delta = (data[cur_p] as i8) as f64
+                cur_p += 1
+            }
+        }
+        var scalar: f64 = 1.0
+        var ai: usize = 0
+        while ai < axis_cnt && scalar > 0.0 {
+            let rp: usize = reg_off + 4 + (ridx * axis_cnt + ai) * 6
+            if rp + 6 > hend {
+                return 0i16
+            }
+            let sc: f64 = read_f2dot14(data, rp)
+            let pc: f64 = read_f2dot14(data, rp + 2)
+            let ec: f64 = read_f2dot14(data, rp + 4)
+            var coord: f64 = 0.0
+            if ai < norm_coords.len {
+                coord = norm_coords[ai]
+            }
+            if pc == 0.0 {
+                ai += 1
+                continue
+            }
+            if sc > pc || pc > ec || (sc < 0.0 && ec > 0.0) {
+                scalar = 0.0
+            } else if coord < sc || coord > ec {
+                scalar = 0.0
+            } else if coord < pc {
+                scalar *= (coord - sc) / (pc - sc)
+            } else if coord > pc {
+                scalar *= (ec - coord) / (ec - pc)
+            }
+            ai += 1
+        }
+        total += delta * scalar
+        k += 1
+    }
+    if total >= 0.0 {
+        return (total + 0.5) as i16
+    }
+    return (total - 0.5) as i16
 }
 
 func LookupGlyph(face: &FontFace, data: []u8, cp: u32) -> u16 {

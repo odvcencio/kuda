@@ -59,12 +59,37 @@ without regenerating procedural ASCII outlines.
   glyph component dependencies (cycle-safe, depth-bounded), remaps composite
   component GIDs and `kern` pairs, and rewrites a minimal valid `.ttf`.
 
-### Phase 2+ Roadmap
+### Phase 2 (Implemented)
+- **Variable Fonts (`fvar`, `avar`, `gvar`, `HVAR`, `STAT`)**: `.kdfont` accepts
+  both inline `axis <tag> <min> <def> <max>` and `[[axis]]` blocks (`tag`,
+  `min`, `default`, `max`), optional `avar <tag> <from>:<to> ...` segment maps,
+  and explicit master point deltas (`[master <tag>=<peak>]`, `delta <cp> <dadv>`,
+  `D <dx> <dy>`). When `axis_count > 0`, `EncodeTTF` emits tag-sorted `HVAR`
+  (v1.0 `ItemVariationStore`), `STAT` (v1.2), optional `avar` (v1.0), `fvar`
+  (v1.0 with `nameID >= 256` axis display names), and `gvar` (v1.0 shared peak
+  tuples, phantom advance deltas, run-length packed deltas). Procedural axes
+  (`wght`, `wdth`, `slnt`, `opsz`, `TRAP`) synthesize clean deltas when no
+  explicit override exists. `InstanceVariableFace(doc, tags, vals, out_doc)`
+  evaluates normalized coordinates through `avar` to produce a static instance.
+  `x.textlayout` parses `fvar`, `avar`, `gvar`, `HVAR`, and `STAT` spans and
+  exposes `HasVariableTables`, `GetVarAxisCount`, `GetVarAxis`,
+  `NormalizeVarCoord`, and `GetVarAdvanceDelta`.
+- **Pure-Kuda WOFF 2.0 & RFC 7932 Brotli (`EncodeWOFF2WithScratch` /
+  `DecodeWOFF2WithScratch`, `BrotliCompress` / `BrotliDecompress`)**: spec-compliant
+  `wOF2` (`0x774F4632`) 48-byte header, `UIntBase128` / `255UInt16` codecs,
+  known-table directory flags, transformed 7-stream `glyf`/`loca` (triplet
+  encoding/decoding for simple and composite glyphs), and zero-alloc pure-Kuda
+  RFC 7932 Brotli (LZ77 + canonical Huffman simple/complex prefix codes with
+  uncompressed meta-block fallback). Round-trips through both `x.textlayout` and
+  `fontTools`/`brotli`.
+- **CLI flags**: `kuda font build` accepts `.woff2`, `--format=ttf|woff|woff2`,
+  and `--instance wght=700,TRAP=40`. `inspect`/`lint`/`specimen`/`decompile`
+  auto-decode `.woff2` inputs.
+
+### Phase 3+ Roadmap
 - Zlib-compressed WOFF1 via `std.flate`.
-- WOFF2 (Brotli + transformed `glyf`/`loca`).
 - CFF2 OpenType outlines.
-- Variable font tables (`fvar`, `gvar`, `avar`, `HVAR`) driven directly by
-  `ParametricDNA` axis descriptors.
+- Multi-block-type Brotli decoding and static dictionary support.
 
 ## 4. Optical & Geometry Linter (`KF001`–`KF009`)
 
