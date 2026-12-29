@@ -44,8 +44,10 @@ struct JsonBuf {
     pos: usize,
     cap: usize,
     depth: u32,
+    containers: u64, // bit (depth - 1): 1 = object, 0 = array
     need_comma: bool,
     overflow: bool,
+    bad: bool, // first error was structural/invalid value (Unbalanced), not Short
 }
 
 // JsonSpan holds a byte range [start..end).
@@ -67,7 +69,14 @@ struct JsonBool {
 }
 
 func JsonInit(cap: usize) -> JsonBuf {
-    return JsonBuf.{ pos: 0, cap: cap, depth: 0, need_comma: false, overflow: false }
+    return JsonBuf.{ pos: 0, cap: cap, depth: 0, containers: 0, need_comma: false, overflow: false, bad: false }
+}
+
+func fail_bad(w: &mut JsonBuf) {
+    if !w.overflow && !w.bad {
+        w.bad = true
+    }
+    w.overflow = true
 }
 
 func put_byte(w: &mut JsonBuf, mut out: []mut u8, b: u8) {
@@ -96,13 +105,13 @@ enum JsonWriteErr {
 // JsonText returns the text that a writer produced. The writer keeps its first
 // failure, so one call at the end covers every call before it.
 func JsonText(w: &JsonBuf, out: []u8) -> []u8 ! JsonWriteErr {
+    if w.bad {
+        fail JsonWriteErr.Unbalanced
+    }
     guard w.pos <= out.len && w.pos <= w.cap else {
         fail JsonWriteErr.Short
     }
     if w.overflow {
-        if w.pos < w.cap && w.pos < out.len {
-            fail JsonWriteErr.Unbalanced
-        }
         fail JsonWriteErr.Short
     }
     guard w.depth == 0 else {
@@ -119,8 +128,11 @@ func hex_lower(n: u8) -> u8 {
 }
 
 func put_escaped_string(w: &mut JsonBuf, mut out: []mut u8, val: []u8) {
-    if w.overflow || !text.ValidUTF8(val) {
-        w.overflow = true
+    if w.overflow {
+        return
+    }
+    if !text.ValidUTF8(val) {
+        fail_bad(w)
         return
     }
     put_byte(w, out, BYTE_QUOTE)
@@ -172,19 +184,29 @@ func maybe_comma(w: &mut JsonBuf, mut out: []mut u8) {
 }
 
 func ObjBegin(w: &mut JsonBuf, mut out: []mut u8) {
+    if w.overflow {
+        return
+    }
     guard w.depth < (MaxDepth as u32) else {
-        w.overflow = true
+        fail_bad(w)
         return
     }
     maybe_comma(w, out)
     put_byte(w, out, BYTE_LBRACE)
+    if w.overflow {
+        return
+    }
+    w.containers |= 1u64 << (w.depth as u64)
     w.depth += 1
     w.need_comma = false
 }
 
 func ObjEnd(w: &mut JsonBuf, mut out: []mut u8) {
-    if w.depth == 0 {
-        w.overflow = true
+    if w.overflow {
+        return
+    }
+    if w.depth == 0 || ((w.containers >> ((w.depth - 1) as u64)) & 1u64) == 0u64 {
+        fail_bad(w)
         return
     }
     put_byte(w, out, BYTE_RBRACE)
@@ -193,19 +215,29 @@ func ObjEnd(w: &mut JsonBuf, mut out: []mut u8) {
 }
 
 func ArrBegin(w: &mut JsonBuf, mut out: []mut u8) {
+    if w.overflow {
+        return
+    }
     guard w.depth < (MaxDepth as u32) else {
-        w.overflow = true
+        fail_bad(w)
         return
     }
     maybe_comma(w, out)
     put_byte(w, out, BYTE_LBRACKET)
+    if w.overflow {
+        return
+    }
+    w.containers &= ~(1u64 << (w.depth as u64))
     w.depth += 1
     w.need_comma = false
 }
 
 func ArrEnd(w: &mut JsonBuf, mut out: []mut u8) {
-    if w.depth == 0 {
-        w.overflow = true
+    if w.overflow {
+        return
+    }
+    if w.depth == 0 || ((w.containers >> ((w.depth - 1) as u64)) & 1u64) != 0u64 {
+        fail_bad(w)
         return
     }
     put_byte(w, out, BYTE_RBRACKET)
@@ -278,10 +310,13 @@ func I64Val(w: &mut JsonBuf, mut out: []mut u8, val: i64) {
 // Seventeen significant decimal digits suffice to recover the original
 // binary64, including subnormals and negative zero. JSON has no NaN or infinity.
 func F64Val(w: &mut JsonBuf, mut out: []mut u8, val: f64) {
+    if w.overflow {
+        return
+    }
     var tmp: [24]u8
     let digits = text.FormatF64(val, 16, true, 0, BYTE_SPACE, tmp[..]) ?? b""
     guard digits.len != 0 else {
-        w.overflow = true
+        fail_bad(w)
         return
     }
     maybe_comma(w, out)
@@ -830,7 +865,7 @@ func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr) {
         let name = ReadString(data, i)?
         i = SkipWs(data, name.end)
         need_byte(data, i, BYTE_COLON)?
-        let value = ReadValue(data, i + 1)?
+        let value = value_span(data, i + 1, MaxDepth - 1)?
         if key_span_equals(data, name, key) {
             return value
         }
@@ -1259,6 +1294,50 @@ test "iterators reject missing separators, trailing bytes and depth overflow" {
     )
     assert(match ReadValue(nested[1..129], 0) {
         Result.Ok(v) => v.end == 128,
+        _ => false,
+    }
+    )
+}
+
+test "writer preserves nonfinite error, matches container kinds and Field enforces depth" {
+    var empty: [0]u8
+    var nw = JsonInit(0)
+    F64Val(&mut nw, empty[..], 0.0 / 0.0)
+    assert(match JsonText(&nw, empty[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    var buf: [16]u8
+    var mw = JsonInit(buf.len)
+    ArrBegin(&mut mw, buf[..])
+    ObjEnd(&mut mw, buf[..])
+    assert(match JsonText(&mw, buf[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    var ow = JsonInit(buf.len)
+    ObjBegin(&mut ow, buf[..])
+    ArrEnd(&mut ow, buf[..])
+    assert(match JsonText(&ow, buf[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    var doc: [134]u8
+    doc[0] = BYTE_LBRACE
+    doc[1] = BYTE_QUOTE
+    doc[2] = BYTE_LOWER_A
+    doc[3] = BYTE_QUOTE
+    doc[4] = BYTE_COLON
+    for i in 0..64 {
+        doc[5 + i] = BYTE_LBRACKET
+        doc[132 - i] = BYTE_RBRACKET
+    }
+    doc[133] = BYTE_RBRACE
+    assert(match Field(doc[..], b"a") {
+        JsonErr.Depth(at) => at == 68,
         _ => false,
     }
     )

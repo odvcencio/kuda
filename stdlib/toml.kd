@@ -476,6 +476,9 @@ func datetime(s: []u8) -> bool {
     guard s.len - i >= 8 && clock_part(s[i..]) && s[i + 5] == ByteColon && pair(s, i + 6, 60) else {
         return false
     }
+    let hh = ((s[i] - ByteZero) * 10 + (s[i + 1] - ByteZero)) as i32
+    let mm = ((s[i + 3] - ByteZero) * 10 + (s[i + 4] - ByteZero)) as i32
+    let ss = (s[i + 6] - ByteZero) * 10 + (s[i + 7] - ByteZero)
     i += 8
     if i < s.len && s[i] == ByteDot {
         i += 1
@@ -487,15 +490,28 @@ func datetime(s: []u8) -> bool {
         }
     }
     if i == s.len {
-        return true
+        return ss < 60 || (hh == 23 && mm == 59)
     }
     guard s.len >= 11 && s[4] == ByteMinus else {
         return false
     }
     if s[i] == ByteZ || s[i] == ByteLowerZ {
-        return i + 1 == s.len
+        return i + 1 == s.len && (ss < 60 || (hh == 23 && mm == 59))
     }
-    return sign(s[i]) && s.len - i == 6 && clock_part(s[i + 1..])
+    guard sign(s[i]) && s.len - i == 6 && clock_part(s[i + 1..]) else {
+        return false
+    }
+    if ss < 60 {
+        return true
+    }
+    let oh = ((s[i + 1] - ByteZero) * 10 + (s[i + 2] - ByteZero)) as i32
+    let om = ((s[i + 4] - ByteZero) * 10 + (s[i + 5] - ByteZero)) as i32
+    var off_min = oh * 60 + om
+    if s[i] == ByteMinus {
+        off_min = -off_min
+    }
+    let utc_min = (((hh * 60 + mm - off_min) % 1440) + 1440) % 1440
+    return utc_min == 23 * 60 + 59
 }
 
 // An implicit parent of [a.b] may later become [a]. A parent created by
@@ -589,6 +605,7 @@ func same_name(a: KeyPart, b: KeyPart) -> bool ! TomlErr {
 // One-based indices keep the root separate from the first key. Search the
 // latest instance first so child headers bind to the current [[array]].
 func register(r: &mut TomlReader, part: KeyPart) -> usize ! TomlErr {
+    var next_part = part
     var i = r.count
     while i > 0 {
         i -= 1
@@ -601,6 +618,34 @@ func register(r: &mut TomlReader, part: KeyPart) -> usize ! TomlErr {
             continue
         }
         if part.kind == KeyKind.ArrayTable && old.kind == KeyKind.ArrayTable {
+            var dropped: [128]bool
+            var remap: [128]usize
+            var kept: usize
+            for j in 0..r.count {
+                let pid = r.keys[j].parent
+                if j == i || (pid > 0 && dropped[pid - 1]) {
+                    dropped[j] = true
+                    continue
+                }
+                remap[j] = kept
+                var entry = r.keys[j]
+                if pid > 0 {
+                    entry.parent = remap[pid - 1] + 1
+                }
+                r.keys[kept] = entry
+                kept += 1
+            }
+            r.count = kept
+            if r.table > 0 {
+                if dropped[r.table - 1] {
+                    r.table = 0
+                } else {
+                    r.table = remap[r.table - 1] + 1
+                }
+            }
+            if next_part.parent > 0 {
+                next_part.parent = remap[next_part.parent - 1] + 1
+            }
             break
         }
         if part.kind == KeyKind.Implicit && old.kind != KeyKind.Value {
@@ -618,7 +663,7 @@ func register(r: &mut TomlReader, part: KeyPart) -> usize ! TomlErr {
     guard r.count < r.keys.len else {
         fail TomlErr.Capacity
     }
-    r.keys[r.count] = part
+    r.keys[r.count] = next_part
     r.count += 1
     return r.count
 }
@@ -697,7 +742,7 @@ func atom(r: &mut TomlReader) -> TomlKind ! TomlErr {
     var i = start
     while i < s.len {
         let c = s[i]
-        if c == ByteSpace && i - start == 10 && s[start + 4] == ByteMinus && s.len - i > 3 && s[i + 3] == ByteColon {
+        if c == ByteSpace && i - start == 10 && s[start + 4] == ByteMinus && s.len - i > 3 && decimal(s[i + 1]) && decimal(s[i + 2]) && s[i + 3] == ByteColon {
             i += 1
             continue
         }
@@ -1387,6 +1432,50 @@ test "writer refuses partial values, duplicates, injection and overflow" {
     RawVal(&mut w, b"0\nb=1")
     assert(match TomlText(&w) {
         TomlErr.Syntax => true,
+        _ => false,
+    }
+    )
+}
+
+test "datetime comment boundary, leap seconds and repeated array-tables" {
+    var r = NewReader(b"d=2024-01-01 #x: note\n")
+    let tok = Next(&mut r) ?? TomlToken.{  }
+    assert(tok.kind == TomlKind.DateTime && tok.raw.as_str() == "2024-01-01")
+    assert((Next(&mut r) ?? TomlToken.{ kind: TomlKind.String }).kind == TomlKind.Eof)
+    assert(match Validate(b"t=2024-06-30T23:59:60Z") {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"t=2024-06-30T19:59:60-04:00") {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"t=2024-01-02T12:34:60Z") {
+        TomlErr.Syntax => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"t=2024-01-02T23:59:60+01:00") {
+        TomlErr.Syntax => true,
+        _ => false,
+    }
+    )
+    var many: [700]u8
+    let chunk: []u8 = b"[[a]]\nx=1\n"
+    for rpt in 0..70 {
+        for ci in 0..chunk.len {
+            many[rpt * chunk.len + ci] = chunk[ci]
+        }
+    }
+    assert(match Validate(many[..]) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"[[a]]\nx=1\n[[a]]\nx=2\n[a]\ny=3\n") {
+        TomlErr.Duplicate => true,
         _ => false,
     }
     )

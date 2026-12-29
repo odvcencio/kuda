@@ -3038,7 +3038,7 @@ The following libraries load when imported. Both `import std.wire` and
 - `std.space`, `std.task`, `std.time`, `std.toml`, `std.wire`, `std.xml`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
 
-Run a sample of each new library from the unpacked archive.
+Run a sample of the bundled libraries from the unpacked archive.
 
 ```sh
 ./bin/kuda build -o ./libraries kudac/standalone/testdata/libraries.kd
@@ -3046,7 +3046,8 @@ Run a sample of each new library from the unpacked archive.
 ```
 
 This smoke test exercises selected functions. Some APIs require language
-features outside the standalone compiler's current subset.
+features outside the standalone compiler's current subset. For `std.cbor`,
+`std.csv`, `std.toml` and `std.xml`, run `scripts/test_kudac_stdlib.kd` below.
 
 `std.collections` has maps, sets, vectors, rings, heaps and lists over memory
 that the caller provides. This program counts words:
