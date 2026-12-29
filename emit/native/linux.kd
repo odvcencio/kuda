@@ -44,26 +44,38 @@ var waiting: [128]u64
 
 var expired: [128]bool
 
-// Waiter states and errno values used by the I/O wakeup path.
+// Waiter states, events and errno values used by the I/O wakeup path.
 const (
     ErrBadFD: i32 = 9
+    ErrAgain: i64 = -11
+    ErrIntr: i64 = -4
     ErrTimedOut: i32 = 110
     StateReady: u8 = 1
     StateIO: u8 = 3
     StatePoll: u8 = 5
     StateRunning: u8 = 6
+    StateClosing: u8 = 7
     PollBatch: usize = 256
     PollEntryMask: u64 = 0xffffffffffffu64
+    PollIn: u64 = 1
+    PollOut: u64 = 4
     PollNval: u64 = 32
+    CoopQuantum: u32 = 32
 )
 
 var closed: [128]bool
 
-// Active waitIO descriptor encoded as fd + 1 (0 means not in waitIO).
-// Cleared under the scheduler lock when waitIO returns so Close(fd)
-// catches waiters in StateIO, StateReady and StateRunning without
-// matching stale requests[] values from earlier completed waits.
+// Descriptor lease tracking encoded as fd + 1 (0 means inactive).
+// activeFDPlus1 spans an entire nonblocking syscall + waitIO cycle so
+// Close(fd) catches StateIO, StateReady, and StateRunning waiters without
+// matching stale requests[] entries. inSyscall marks tasks actively inside
+// a nonblocking socket call, and closingFDPlus1 claims a descriptor so
+// Close(fd) waits for in-flight calls and blocks new retries before closeFD.
 var activeFDPlus1: [128]u32
+
+var inSyscall: [128]bool
+
+var closingFDPlus1: [128]u32
 
 extern "linux" func acquire();
 
@@ -229,7 +241,7 @@ func Pick(sp: u64, limit: u64) -> u64 {
         }
         for i in 0..highest + 1 {
             let s = state[i]
-            if s == 1 || s == 3 || s == 5 || s == 6 || (s == 4 && deadline[i] != 0) {
+            if s == 1 || s == 3 || s == 5 || s == 6 || s == StateClosing || (s == 4 && deadline[i] != 0) {
                 progress = true
             }
             if s == 1 && (owner[i] == w || unstarted[i]) {
@@ -342,35 +354,139 @@ func Pick(sp: u64, limit: u64) -> u64 {
     return 0
 }
 
-func waitIO(fd: i32, events: u64, until: u64) -> !void {
-    if until != 0 && ticks() >= until {
-        fail ErrTimedOut
+func hasClosingLocked(key: u32) -> bool {
+    for i in 0..highest + 1 {
+        if closingFDPlus1[i] == key {
+            return true
+        }
     }
+    return false
+}
+
+func wakeClosersLocked(key: u32) {
+    for i in 0..highest + 1 {
+        if state[i] != StateClosing || closingFDPlus1[i] != key {
+            continue
+        }
+        var busy = false
+        for j in 0..highest + 1 {
+            if inSyscall[j] && activeFDPlus1[j] == key {
+                busy = true
+                break
+            }
+        }
+        if !busy {
+            runnable(i)
+        }
+    }
+}
+
+func fdTry(fd: i32) -> !void {
     guard fd >= 0 else {
         fail ErrBadFD
     }
+    let key = (fd as u32) + 1
     acquire()
+    if hasClosingLocked(key) {
+        release()
+        fail ErrBadFD
+    }
+    activeFDPlus1[current] = key
+    inSyscall[current] = true
+    closed[current] = false
+    release()
+}
+
+func fdDone(fd: i32) {
+    guard fd >= 0 else {
+        return
+    }
+    let key = (fd as u32) + 1
+    acquire()
+    if activeFDPlus1[current] == key {
+        inSyscall[current] = false
+        activeFDPlus1[current] = 0
+        closed[current] = false
+        wakeClosersLocked(key)
+    }
+    release()
+}
+
+func clearLeaseLocked(key: u32) {
+    inSyscall[current] = false
+    activeFDPlus1[current] = 0
+    closed[current] = false
+    expired[current] = false
+    wakeClosersLocked(key)
+}
+
+// Atomically release the in-flight syscall marker, register waitIO, and on
+// wakeup re-enter the next nonblocking retry under the same lock so Close(fd)
+// can never close and recycle fd between waitIO exit and the retry syscall.
+func fdWait(fd: i32, events: u64, until: u64) -> !void {
+    let key = (fd as u32) + 1
+    acquire()
+    inSyscall[current] = false
+    if closed[current] {
+        clearLeaseLocked(key)
+        release()
+        fail ErrBadFD
+    }
+    if until != 0 && ticks() >= until {
+        clearLeaseLocked(key)
+        release()
+        fail ErrTimedOut
+    }
+    wakeClosersLocked(key)
     requests[current] = (fd as u32 as u64) | (events << 32)
-    activeFDPlus1[current] = (fd as u32) + 1
     deadline[current] = until
     expired[current] = false
-    closed[current] = false
     state[current] = StateIO
     park()
     acquire()
     let wasClosed = closed[current]
     let wasExpired = expired[current]
-    activeFDPlus1[current] = 0
-    closed[current] = false
-    expired[current] = false
-    release()
-    quantum = 0
-    if wasClosed {
+    if wasClosed || hasClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
         fail ErrBadFD
     }
     if wasExpired {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
         fail ErrTimedOut
     }
+    expired[current] = false
+    inSyscall[current] = true
+    release()
+    quantum = 0
+}
+
+func fdCooperate(fd: i32) -> !void {
+    if current == 0 {
+        return
+    }
+    quantum += 1
+    if quantum < CoopQuantum {
+        return
+    }
+    quantum = 0
+    let key = (fd as u32) + 1
+    acquire()
+    inSyscall[current] = false
+    wakeClosersLocked(key)
+    state[current] = StateReady
+    park()
+    acquire()
+    if closed[current] || hasClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail ErrBadFD
+    }
+    inSyscall[current] = true
+    release()
 }
 
 // Linux SOCK_NONBLOCK | SOCK_CLOEXEC. Sends use MSG_NOSIGNAL
@@ -541,29 +657,49 @@ func Close(fd: i32) {
     let key = (fd as u32) + 1
     let fdKey = fd as u32
     acquire()
-    for i in 0..highest + 1 {
-        let s = state[i]
-        if (s == StateIO || s == StateReady || s == StateRunning) && activeFDPlus1[i] == key {
-            closed[i] = true
-            if s == StateIO {
-                runnable(i)
+    if hasClosingLocked(key) {
+        release()
+        return
+    }
+    closingFDPlus1[current] = key
+    while true {
+        var busy = false
+        for i in 0..highest + 1 {
+            if i == current {
+                continue
             }
-        }
-        let len = lengths[i]
-        if (s == StatePoll || s == StateReady || s == StateRunning) && len != 0 {
-            let base = i * PollBatch
-            var woke = false
-            for j in 0..len {
-                if (batches[base + j] as u32) == fdKey {
-                    batches[base + j] = (batches[base + j] & PollEntryMask) | (PollNval << 48)
-                    woke = true
+            let s = state[i]
+            if activeFDPlus1[i] == key {
+                closed[i] = true
+                if s == StateIO {
+                    runnable(i)
+                } else if inSyscall[i] {
+                    busy = true
                 }
             }
-            if woke && s == StatePoll {
-                runnable(i)
+            let len = lengths[i]
+            if (s == StatePoll || s == StateReady || s == StateRunning) && len != 0 {
+                let base = i * PollBatch
+                var woke = false
+                for j in 0..len {
+                    if (batches[base + j] as u32) == fdKey {
+                        batches[base + j] = (batches[base + j] & PollEntryMask) | (PollNval << 48)
+                        woke = true
+                    }
+                }
+                if woke && s == StatePoll {
+                    runnable(i)
+                }
             }
         }
+        if !busy {
+            break
+        }
+        state[current] = StateClosing
+        park()
+        acquire()
     }
+    closingFDPlus1[current] = 0
     let _ignored = closeFD(fd)
     release()
 }
@@ -607,6 +743,18 @@ func LocalPort(fd: i32) -> !u16 {
     return ((addr[2] as u16) << 8) | (addr[3] as u16)
 }
 
+func finishConnect(fd: i32, until: u64) -> !void {
+    fdTry(fd)?
+    defer fdDone(fd)
+    fdWait(fd, PollOut, until)?
+    var code: i32
+    var len: u32 = 4
+    let _status = checked(getOpt(fd, 1, 4, &mut code, &mut len))?
+    if code != 0 {
+        fail code
+    }
+}
+
 func DialTimeout(endpoint: str, ms: u32) -> !i32 {
     var addr: [28]u8
     let size = address(endpoint, addr)?
@@ -614,13 +762,7 @@ func DialTimeout(endpoint: str, ms: u32) -> !i32 {
     errdefer Close(fd)
     let rc = connectFD(fd, &addr, size)
     if rc == -115 || rc == -4 {
-        waitIO(fd, 4, ticks() + (ms as u64) * 1000000)?
-        var code: i32
-        var len: u32 = 4
-        let _status = checked(getOpt(fd, 1, 4, &mut code, &mut len))?
-        if code != 0 {
-            fail code
-        }
+        finishConnect(fd, ticks() + (ms as u64) * 1000000)?
     } else if rc < 0 {
         fail(0 - rc) as i32
     }
@@ -633,15 +775,17 @@ func Dial(endpoint: str) -> !i32 {
 }
 
 func acceptUntil(fd: i32, until: u64) -> !i32 {
+    fdTry(fd)?
+    defer fdDone(fd)
     while true {
         let n = acceptFD(fd, 0, 0, FLAGS)
         if n >= 0 {
             noDelay(n as i32)
             return n as i32
         }
-        if n == -11 {
-            waitIO(fd, 1, until)?
-        } else if n != -4 && n != -103 {
+        if n == ErrAgain {
+            fdWait(fd, PollIn, until)?
+        } else if n != ErrIntr && n != -103 {
             fail(0 - n) as i32
         }
     }
@@ -677,15 +821,17 @@ func readUntil(fd: i32, mut data: []mut u8, until: u64) -> !usize {
     if data.len == 0 {
         return 0
     }
+    cooperate()
+    fdTry(fd)?
+    defer fdDone(fd)
     while true {
-        cooperate()
         let n = recvFD(fd, data, 64, 0, 0)
         if n >= 0 {
             return n as usize
         }
-        if n == -11 {
-            waitIO(fd, 1, until)?
-        } else if n != -4 {
+        if n == ErrAgain {
+            fdWait(fd, PollIn, until)?
+        } else if n != ErrIntr {
             fail(0 - n) as i32
         }
     }
@@ -701,20 +847,28 @@ func ReadTimeout(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
 }
 
 func writeUntil(fd: i32, data: []u8, until: u64) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    cooperate()
+    fdTry(fd)?
+    defer fdDone(fd)
     var pos: usize = 0
     var attempted = false
     while pos < data.len {
-        cooperate()
-        if attempted && until != 0 && ticks() >= until {
-            fail 110
+        if attempted {
+            fdCooperate(fd)?
+            if until != 0 && ticks() >= until {
+                fail ErrTimedOut
+            }
         }
         attempted = true
         let n = sendFD(fd, data[pos..data.len], SEND_FLAGS, 0, 0)
         if n > 0 {
             pos += (n as usize)
-        } else if n == -11 {
-            waitIO(fd, 4, until)?
-        } else if n != -4 {
+        } else if n == ErrAgain {
+            fdWait(fd, PollOut, until)?
+        } else if n != ErrIntr {
             if n == 0 {
                 fail 32
             }
@@ -816,15 +970,17 @@ func UDPBind(endpoint: str) -> !i32 {
 func UDPSendTo(fd: i32, endpoint: str, data: []u8) -> !usize {
     var addr: [28]u8
     let size = address(endpoint, addr)?
+    cooperate()
+    fdTry(fd)?
+    defer fdDone(fd)
     while true {
-        cooperate()
         let n = datagramOut(fd, data, SEND_FLAGS, &addr, size)
         if n >= 0 {
             return n as usize
         }
-        if n == -11 {
-            waitIO(fd, 4, 0)?
-        } else if n != -4 {
+        if n == ErrAgain {
+            fdWait(fd, PollOut, 0)?
+        } else if n != ErrIntr {
             fail(0 - n) as i32
         }
     }
@@ -834,17 +990,19 @@ func UDPSendTo(fd: i32, endpoint: str, data: []u8) -> !usize {
 func UDPRecvFrom(fd: i32, mut data: []mut u8, mut peer: []mut u8, ms: u32) -> !usize {
     var addr: [28]u8
     let until = ticks() + (ms as u64) * 1000000
+    cooperate()
+    fdTry(fd)?
+    defer fdDone(fd)
     while true {
-        cooperate()
         var size: u32 = 28
         let n = datagramIn(fd, data, 64, &mut addr, &mut size)
         if n >= 0 {
             let _used = endpointBytes(addr, peer, true)?
             return n as usize
         }
-        if n == -11 {
-            waitIO(fd, 1, until)?
-        } else if n != -4 {
+        if n == ErrAgain {
+            fdWait(fd, PollIn, until)?
+        } else if n != ErrIntr {
             fail(0 - n) as i32
         }
     }
@@ -856,10 +1014,28 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
         fail 22
     }
     let start = current * PollBatch
-    for i in 0..fds.len {
-        batches[start + i] = (fds[i] as u32 as u64) | ((events[i] as u64) << 32)
-    }
     acquire()
+    var anyClosed = false
+    for i in 0..fds.len {
+        let fd = fds[i]
+        var entry = (fd as u32 as u64) | ((events[i] as u64) << 32)
+        if fd >= 0 && hasClosingLocked((fd as u32) + 1) {
+            entry = (entry & PollEntryMask) | (PollNval << 48)
+            anyClosed = true
+        }
+        batches[start + i] = entry
+    }
+    if anyClosed {
+        var ready: usize = 0
+        for i in 0..fds.len {
+            out[i] = (batches[start + i] >> 48) as u16
+            if out[i] != 0 {
+                ready += 1
+            }
+        }
+        release()
+        return ready
+    }
     lengths[current] = fds.len
     deadline[current] = ticks() + (ms as u64) * 1000000
     state[current] = StatePoll
