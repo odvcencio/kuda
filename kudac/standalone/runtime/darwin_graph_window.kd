@@ -1,0 +1,419 @@
+pkg system
+
+// AppKit is loaded on the first explicit window request. Ordinary Metal
+// compute and offscreen renders do not load a GUI framework or run a loop.
+extern "linux" func mac_dlopen(path: usize, flags: usize) -> usize;
+
+extern "linux" func mac_dlsym(handle: usize, name: usize) -> usize;
+
+// A geometry message can pass CGRect in d0..d3 and three word arguments
+// after the receiver and selector. The same four doubles hold any reply.
+extern "linux" func metalGeometry(receiver: usize, selector: usize, a: usize, b: usize, c: usize, values: usize) -> usize;
+
+// One main-thread window per process, following the desktop window API.
+// Opening another window invalidates older handles even if AppKit reuses
+// an address. An attached session keeps the window alive through teardown.
+struct MetalDisplay {
+    handle: usize,
+    window: usize,
+    layer: usize,
+    device: usize,
+    mode: usize,
+    width: usize,
+    height: usize,
+    pointsWide: f64,
+    pointsHigh: f64,
+    scale: f64,
+    attached: bool,
+    closed: bool,
+    minimized: bool,
+}
+
+var metalDisplay: MetalDisplay
+
+var metalWindowSerial: usize
+
+var metalAppKit: usize
+
+var metalQuartz: usize
+
+var metalApplication: usize
+
+var metalLoopMode: usize
+
+func metalWindowMain() -> bool {
+    // NSThread belongs to Foundation. This check is reachable from
+    // shared session code and must not require loading AppKit.
+    return (metalGet(metalType("NSThread"), "isMainThread", 0, 0, 0) & 255) != 0
+}
+
+func metalWindowAccess(handle: usize) -> i32 {
+    if !metalWindowMain() {
+        return 16
+    }
+    if handle == 0 || handle != metalDisplay.handle {
+        return 14
+    }
+    return 0
+}
+
+func metalWindowValid(handle: usize, width: usize, height: usize) -> bool {
+    return metalWindowAccess(handle) == 0 && !metalDisplay.closed && metalDisplay.width == width && metalDisplay.height == height
+}
+
+func metalWindowAttach(handle: usize) -> bool {
+    if metalWindowAccess(handle) != 0 || metalDisplay.closed || metalDisplay.attached {
+        return false
+    }
+    metalDisplay.attached = true
+    return true
+}
+
+func metalWindowDetach(handle: usize) {
+    if metalWindowAccess(handle) == 0 {
+        metalDisplay.attached = false
+    }
+}
+
+func metalWindowDevice(handle: usize, width: usize, height: usize) -> usize {
+    if !metalWindowValid(handle, width, height) || !metalDisplay.attached {
+        return 0
+    }
+    return metalGet(metalDisplay.device, "retain", 0, 0, 0)
+}
+
+// Borrow inside the submission's autorelease pool. The command buffer
+// retains the drawable until presentation. Never cache it on the window.
+func metalWindowDrawable(handle: usize, width: usize, height: usize) -> usize {
+    if !metalWindowValid(handle, width, height) || !metalDisplay.attached || metalDisplay.minimized {
+        return 0
+    }
+    return metalGet(metalDisplay.layer, "nextDrawable", 0, 0, 0)
+}
+
+func metalWindowKit(path: str) -> usize {
+    var bytes: [128]u8
+    let p = copyPath(path, bytes[..])
+    if p.err != 0 {
+        return 0
+    }
+    return mac_dlopen(p.val, 5) // RTLD_LAZY | RTLD_LOCAL
+}
+
+func metalWindowApp(foreground: bool) -> bool {
+    // Frameworks and the NSApplication singleton live for the process.
+    if metalAppKit == 0 {
+        metalAppKit = metalWindowKit("/System/Library/Frameworks/AppKit.framework/AppKit")
+    }
+    if metalQuartz == 0 {
+        metalQuartz = metalWindowKit("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+    }
+    if metalAppKit == 0 || metalQuartz == 0 {
+        return false
+    }
+    if metalLoopMode == 0 {
+        var name: [64]u8
+        let p = copyPath("NSDefaultRunLoopMode", name[..])
+        if p.err != 0 {
+            return false
+        }
+        let symbol = mac_dlsym(metalAppKit, p.val)
+        if symbol == 0 {
+            return false
+        }
+        metalLoopMode = readWord(symbol)
+    }
+    let app = metalGet(metalType("NSApplication"), "sharedApplication", 0, 0, 0)
+    if app == 0 || metalLoopMode == 0 {
+        return false
+    }
+    // Regular apps activate on request. Accessory apps need no Dock icon.
+    var policy: usize = 1
+    if foreground {
+        policy = 0
+    }
+    if metalGet(app, "activationPolicy", 0, 0, 0) != policy && (metalGet(app, "setActivationPolicy:", policy, 0, 0) & 255) == 0 {
+        return false
+    }
+    if metalApplication == 0 {
+        if !metalSet(app, "finishLaunching", 0) {
+            return false
+        }
+        metalApplication = app
+    }
+    return true
+}
+
+func metalWindowGeometry(object: usize, method: str, mut values: []mut f64) -> bool {
+    let selector = metalMethod(method)
+    if object == 0 || selector == 0 || values.len != 4 {
+        return false
+    }
+    metalGeometry(object, selector, 0, 0, 0, (&values[0]) as usize)
+    return true
+}
+
+func metalWindowSize(object: usize, method: str, width: f64, height: f64) -> bool {
+    var values: [4]f64 = [width, height, 0.0, 0.0]
+    return metalWindowGeometry(object, method, values[..])
+}
+
+func metalWindowScale(object: usize) -> f64 {
+    var values: [4]f64
+    if metalWindowGeometry(object, "backingScaleFactor", values[..]) && values[0] >= 1.0 && values[0] <= 8.0 {
+        return values[0]
+    }
+    return 1.0
+}
+
+// Programmatic dimensions are exact drawable pixels, including odd sizes
+// on Retina displays. Recalculate only when the user changes the view or
+// a display change supplies a different backing scale.
+func metalWindowLayout(w: &mut MetalDisplay, width: usize, height: usize) -> bool {
+    let scale = metalWindowScale(w.window)
+    let view = metalGet(w.window, "contentView", 0, 0, 0)
+    if scale != w.scale && !metalWindowSize(w.window, "setContentMaxSize:", 2048.0 / scale, 2048.0 / scale) {
+        return false
+    }
+    if width != 0 {
+        let x = (width as f64) / scale
+        let y = (height as f64) / scale
+        if (w.mode & 4) != 0 && !metalWindowSize(w.window, "setContentAspectRatio:", x, y) {
+            return false
+        }
+        if !metalWindowSize(w.window, "setContentSize:", x, y) {
+            return false
+        }
+    }
+    var bounds: [4]f64
+    if !metalWindowGeometry(view, "bounds", bounds[..]) || !(bounds[2] > 0.0 && bounds[3] > 0.0 && bounds[2] <= 10000.0 && bounds[3] <= 10000.0) {
+        return false
+    }
+    var pixelsWide = width
+    var pixelsHigh = height
+    if width == 0 {
+        if bounds[2] == w.pointsWide && bounds[3] == w.pointsHigh && scale == w.scale {
+            return true
+        }
+        pixelsWide = math.min(2048usize, math.max(1usize, (bounds[2] * scale + 0.5) as usize))
+        pixelsHigh = math.min(2048usize, math.max(1usize, (bounds[3] * scale + 0.5) as usize))
+    }
+    if !metalWindowSize(w.layer, "setContentsScale:", scale, 0.0) || !metalWindowSize(w.layer, "setDrawableSize:", pixelsWide as f64, pixelsHigh as f64) {
+        return false
+    }
+    w.scale = scale
+    w.pointsWide = bounds[2]
+    w.pointsHigh = bounds[3]
+    w.width = pixelsWide
+    w.height = pixelsHigh
+    return metalSet(metalType("CATransaction"), "flush", 0)
+}
+
+func metalWindowRelease(w: &MetalDisplay) {
+    if w.window != 0 {
+        if !w.closed {
+            metalSet(w.window, "close", 0)
+        }
+        metalSet(w.window, "release", 0)
+    }
+    if w.layer != 0 {
+        metalSet(w.layer, "release", 0)
+    }
+    if w.device != 0 {
+        metalSet(w.device, "release", 0)
+    }
+}
+
+func metalWindowCreate(w: &mut MetalDisplay, title: str, width: usize, height: usize) -> bool {
+    let mode = w.mode & 3
+    if !metalWindowApp(mode == 0) {
+        return false
+    }
+    let screen = metalGet(metalType("NSScreen"), "mainScreen", 0, 0, 0)
+    let scale = metalWindowScale(screen)
+    let init = metalMethod("initWithContentRect:styleMask:backing:defer:")
+    if screen == 0 || init == 0 {
+        return false
+    }
+    var rect: [4]f64 = [0.0, 0.0, (width as f64) / scale, (height as f64) / scale]
+    // Titled, closable, miniaturizable, resizable. Buffered backing.
+    let owner = metalGet(metalType("NSWindow"), "alloc", 0, 0, 0)
+    if owner == 0 {
+        return false
+    }
+    w.window = metalGeometry(owner, init, 15, 2, 0, (&rect[0]) as usize)
+    if !metalSet(w.window, "setReleasedWhenClosed:", 0) {
+        return false
+    }
+    let text = metalText(title)
+    if text == 0 {
+        return false
+    }
+    defer metalSet(text, "release", 0)
+    w.device = metalDevice()
+    w.layer = metalGet(metalType("CAMetalLayer"), "new", 0, 0, 0)
+    let view = metalGet(w.window, "contentView", 0, 0, 0)
+    if view == 0 || w.layer == 0 || w.device == 0 || !metalSet(w.window, "setTitle:", text) {
+        return false
+    }
+    if !metalSet(w.layer, "setDevice:", w.device) || !metalSet(w.layer, "setPixelFormat:", MetalBGRA8Unorm) || !metalSet(w.layer, "setFramebufferOnly:", 1) || !metalSet(w.layer, "setAllowsNextDrawableTimeout:", 1) {
+        return false
+    }
+    if !metalSet(view, "setLayer:", w.layer) || !metalSet(view, "setWantsLayer:", 1) || metalGet(view, "layer", 0, 0, 0) != w.layer || !metalWindowLayout(w, width, height) {
+        return false
+    }
+    if mode == 2 {
+        return true
+    }
+    metalSet(w.window, "center", 0)
+    if mode == 1 {
+        return metalSet(w.window, "orderFront:", 0)
+    }
+    if !metalSet(w.window, "makeKeyAndOrderFront:", 0) {
+        return false
+    }
+    // macOS 14 added cooperative activation. Leave focus decisions to
+    // AppKit and retain the older selector on macOS 12 and 13.
+    let activate = metalMethod("activate")
+    if activate != 0 && (metalGet(metalApplication, "respondsToSelector:", activate, 0, 0) & 255) != 0 {
+        metalSend(metalApplication, activate, 0, 0, 0)
+        return true
+    }
+    return metalSet(metalApplication, "activateIgnoringOtherApps:", 1)
+}
+
+func window_graph_open(title: str, width: usize, height: usize, mode: usize) -> !usize {
+    if !metalWindowMain() {
+        fail 16
+    }
+    if metalDisplay.handle != 0 {
+        fail 13
+    }
+    if metalWindowSerial == 0usize - 1 {
+        fail 6
+    }
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        fail 11
+    }
+    if mode > 6 || (mode & 3) == 3 || title.len == 0 || title.len > 1024 {
+        fail 1
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        fail 16
+    }
+    defer metalSet(pool, "drain", 0)
+    var w = MetalDisplay.{ mode: mode }
+    if !metalWindowCreate(&mut w, title, width, height) {
+        metalWindowRelease(&w)
+        fail 16
+    }
+    metalWindowSerial += 1
+    w.handle = metalWindowSerial
+    metalDisplay = w
+    return w.handle
+}
+
+// Keep each poll bounded even while the pointer is moving. Red-button
+// closes arrive through sendEvent. Escape, Cmd-W and Cmd-Q request a
+// graceful close instead of terminating the process with GPU work live.
+func metalWindowEvents(w: &mut MetalDisplay) -> bool {
+    let next = metalMethod("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    let past = metalGet(metalType("NSDate"), "distantPast", 0, 0, 0)
+    let app = metalApplication
+    if next == 0 || past == 0 || app == 0 || metalLoopMode == 0 {
+        return false
+    }
+    for i in 0..64 {
+        let event = metalSend6(app, next, 0usize - 1, past, metalLoopMode, 1, 0, 0)
+        if event == 0 {
+            break
+        }
+        if metalGet(event, "type", 0, 0, 0) == 10 && metalGet(event, "window", 0, 0, 0) == w.window {
+            let key = metalGet(event, "keyCode", 0, 0, 0) & 65535
+            let command = (metalGet(event, "modifierFlags", 0, 0, 0) & (1 << 20)) != 0
+            if key == 53 || (command && (key == 13 || key == 12)) {
+                metalSet(w.window, "close", 0)
+                w.closed = true
+                return true
+            }
+        }
+        metalSet(app, "sendEvent:", event)
+    }
+    metalSet(app, "updateWindows", 0)
+    w.minimized = (metalGet(w.window, "isMiniaturized", 0, 0, 0) & 255) != 0 || (metalGet(app, "isHidden", 0, 0, 0) & 255) != 0
+    if !w.minimized && (w.mode & 3) != 2 && (metalGet(w.window, "isVisible", 0, 0, 0) & 255) == 0 {
+        w.closed = true
+    }
+    return w.closed || w.minimized || metalWindowLayout(w, 0, 0)
+}
+
+func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
+    if state.len != 3 {
+        return 1
+    }
+    let rc = metalWindowAccess(handle)
+    if rc != 0 {
+        return rc
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 16
+    }
+    defer metalSet(pool, "drain", 0)
+    if !metalDisplay.closed && !metalWindowEvents(&mut metalDisplay) {
+        return 16
+    }
+    var flags: u32
+    if metalDisplay.closed {
+        flags |= 1
+    } else if metalDisplay.minimized {
+        flags |= 2
+    } else if (metalGet(metalDisplay.window, "isKeyWindow", 0, 0, 0) & 255) != 0 {
+        flags |= 4
+    }
+    state[0] = metalDisplay.width as u32
+    state[1] = metalDisplay.height as u32
+    state[2] = flags
+    return 0
+}
+
+func window_graph_resize(handle: usize, width: usize, height: usize) -> i32 {
+    let rc = metalWindowAccess(handle)
+    if rc != 0 {
+        return rc
+    }
+    if metalDisplay.closed {
+        return 14
+    }
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        return 11
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 16
+    }
+    defer metalSet(pool, "drain", 0)
+    if !metalWindowLayout(&mut metalDisplay, width, height) {
+        return 16
+    }
+    return 0
+}
+
+func window_graph_close(handle: usize) -> i32 {
+    let rc = metalWindowAccess(handle)
+    if rc != 0 {
+        return rc
+    }
+    if metalDisplay.attached {
+        return 13
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 16
+    }
+    defer metalSet(pool, "drain", 0)
+    metalWindowRelease(&metalDisplay)
+    metalDisplay = MetalDisplay.{  }
+    return 0
+}

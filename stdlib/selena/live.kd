@@ -1,0 +1,166 @@
+pkg std.selena
+
+// A session owns its GPU resources and a copy of the dynamic binding
+// names. The caller may release graph sources and uploads after opening.
+// Copies of a session refer to the same owner. Close it exactly once.
+struct GraphSession {
+    handle: usize,
+    count: usize,
+    bindings: [128]GraphUpdate,
+}
+
+struct GraphUpdate {
+    name: [64]u8,
+    length: usize,
+    size: usize,
+}
+
+// Validate a single frame and remember only the slots marked perFrame.
+// Keep the graph gate and all resource sizes fixed until CloseGraph.
+func graphSessionPacket(q: &mut GraphPacket, program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, slots: usize, state: &mut GraphSession) -> i32 {
+    if slots == 0 || slots > 3 || frame.repeats > 1 || frame.captureAll {
+        return GraphExtent
+    }
+    let rc = graphPacket(q, program, data, frame, inputs, 4 * frame.width * frame.height, 0)
+    if rc != 0 {
+        return rc
+    }
+    let base = 2 + program.graph.uniformCount
+    state.count = q.dynamicCount
+    for i in 0..q.dynamicCount {
+        let slot = q.dynamicSlots[i] as usize
+        let name = if slot < base {
+            program.graph.uniforms[slot - 2].id
+        } else {
+            program.graph.buffers[slot - base].id
+        }
+        let update = &mut state.bindings[i]
+        if name.len == 0 || name.len > update.name.len {
+            return GraphBindings
+        }
+        update.length = name.len
+        update.size = q.inputs[slot].len
+        for j in 0..name.len {
+            update.name[j] = name[j]
+        }
+    }
+    return 0
+}
+
+// Open an offscreen graph with one to three in-flight frame slots.
+// Each perFrame input supplies one record here and one per submission.
+func OpenGraph(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, slots: usize, session: &mut GraphSession) -> i32 uses /gpu:rw {
+    if session.handle != 0 {
+        return GraphBusy
+    }
+    var q: GraphPacket
+    var state: GraphSession
+    let rc = graphSessionPacket(&mut q, program, data, frame, inputs, slots, &mut state)
+    if rc != 0 {
+        return rc
+    }
+    let opened = gpu.graph_open(q.words[..q.n], data[..program.bytes], q.inputs[..q.buffers + q.targets], q.dynamicSlots[..q.dynamicCount], slots)
+    if opened.err != 0 {
+        return opened.err
+    }
+    session.count = state.count
+    session.bindings = state.bindings
+    session.handle = opened.val
+    return 0
+}
+
+// Draw directly into a window's Metal surface. Use the main thread and
+// reopen at the new pixel dimensions after a resize. Presenting a frame
+// requires no pixel readback.
+func OpenWindowGraph(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, slots: usize, window: usize, session: &mut GraphSession) -> i32 uses /gpu:rw, /window:rw {
+    if session.handle != 0 {
+        return GraphBusy
+    }
+    if window == 0 {
+        return GraphWindow
+    }
+    var q: GraphPacket
+    var state: GraphSession
+    let rc = graphSessionPacket(&mut q, program, data, frame, inputs, slots, &mut state)
+    if rc != 0 {
+        return rc
+    }
+    let opened = gpu.graph_window(q.words[..q.n], data[..program.bytes], q.inputs[..q.buffers + q.targets], q.dynamicSlots[..q.dynamicCount], slots, window)
+    if opened.err != 0 {
+        return opened.err
+    }
+    session.count = state.count
+    session.bindings = state.bindings
+    session.handle = opened.val
+    return 0
+}
+
+// Supply each perFrame uniform or upload exactly once, in any order.
+// The record bytes are copied before returning. On GraphBusy collect a
+// prior ticket before retrying. A window may also throttle drawable access.
+func SubmitGraph(session: &GraphSession, updates: []GraphBinding) -> !usize uses /gpu:rw {
+    if session.handle == 0 {
+        fail GraphStale
+    }
+    if updates.len != session.count || updates.len > session.bindings.len {
+        fail GraphBindings
+    }
+    var ordered: [128][]u8
+    for i in 0..updates.len {
+        let value = &updates[i]
+        if value.name.len == 0 || value.width != 0 || value.height != 0 || value.bytes.len == 0 {
+            fail GraphBindings
+        }
+        // Try the declaration order first to keep the common path linear.
+        for k in 0..session.count {
+            let j = (i + k) % session.count
+            let target = &session.bindings[j]
+            if target.length > target.name.len || value.name != target.name[..target.length].as_str() {
+                continue
+            }
+            if ordered[j].len != 0 || value.bytes.len != target.size {
+                fail GraphBindings
+            }
+            ordered[j] = value.bytes
+            break
+        }
+    }
+    for i in 0..session.count {
+        if ordered[i].len == 0 {
+            fail GraphBindings
+        }
+    }
+    return gpu.graph_submit(session.handle, ordered[..session.count])?
+}
+
+// Polling never consumes a ticket. A ready frame still owns its slot until
+// collected. GraphPending indicates that the GPU has not finished.
+func PollGraph(session: &GraphSession, ticket: usize) -> i32 uses /gpu:rw {
+    if session.handle == 0 || ticket == 0 {
+        return GraphStale
+    }
+    return gpu.graph_poll(session.handle, ticket)
+}
+
+// A zero-length slice discards that output. Offscreen pixels use RGBA8
+// and feedback, if declared, contains 16 little-endian u32 values. Pending
+// frames and invalid output slices retain the ticket. A completed frame
+// releases it even if the GPU reported an error. Errors preserve outputs.
+func CollectGraph(session: &GraphSession, ticket: usize, mut pixels: []mut u8, mut feedback: []mut u8) -> i32 uses /gpu:rw {
+    if session.handle == 0 || ticket == 0 {
+        return GraphStale
+    }
+    return gpu.graph_collect(session.handle, ticket, pixels, feedback)
+}
+
+// Teardown drains any uncollected frames before releasing the session.
+func CloseGraph(session: &mut GraphSession) -> i32 uses /gpu:rw {
+    if session.handle == 0 {
+        return GraphStale
+    }
+    let rc = gpu.graph_close(session.handle)
+    if rc == 0 || rc == GraphStale {
+        *session = GraphSession.{  }
+    }
+    return rc
+}

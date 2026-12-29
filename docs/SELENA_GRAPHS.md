@@ -246,6 +246,63 @@ to check actual pixel values, indirect draw ranges and GPU feedback.
 kuda run examples/selena/graph_tests
 ```
 
+### Keep GPU resources between frames
+
+For continuous rendering, compile the graph once. A `GraphSession` keeps
+the device, command queue, compiled pipelines, buffers and targets alive.
+The [offscreen example](../examples/selena/graph_tests/live.kd) exercises
+out-of-order collection. The [window example](../examples/selena/window_tests/main.kd)
+renders directly to a Metal layer and reads back a small feedback buffer.
+
+1. For offscreen work, call `OpenGraph` with a compiled graph, its stage
+   bytes, one `GraphFrame`, the initial bindings, one to three slots and an
+   empty session. Use `/gpu:rw`. The runtime copies the inputs. You may
+   release the caller's buffers after the call.
+2. For a window, call `OpenGraphWindow` and then `OpenWindowGraph`. Pass
+   the window handle immediately before the session. Both calls require
+   `/window:rw` and `/gpu:rw`. Use the main thread. One window can have
+   one attached session. `OpenGraphWindowMode` also supports
+   `WindowPassive` for a visible window without focus and `WindowHidden`
+   for testing. Combine either mode with `WindowLockAspect` to preserve
+   the aspect ratio.
+3. Mark each changing uniform or upload with `perFrame: true` at open.
+   Each `SubmitGraph` supplies exactly those blocks, in any order.
+   A successful result carries a ticket. Frame slots have separate input
+   storage and feedback. Submissions advance shared history in queue order.
+   A `once` pass runs on the first submission.
+4. Call `PollGraph` to check a ticket or `CollectGraph` to check and
+   release it in one call. Both return `GraphPending` until completion.
+   Pass empty pixel and feedback slices to discard outputs. An offscreen
+   capture needs exactly `width * height * 4` bytes for RGBA8. Window
+   sessions present BGRA8 directly and require an empty pixel slice.
+   Either path accepts 64 bytes for a declared feedback buffer.
+5. Call `CloseGraph` to drain outstanding submissions. Then call
+   `CloseGraphWindow` if you opened a window. Closing the window while
+   a session owns it returns `GraphBusy`.
+
+Poll the window with `PollGraphWindow` even when the queue is full.
+Skip minimized frames. On resize, drain and reopen the session with
+the new pixel dimensions. The gate count, mesh and texture extents stay
+fixed for the lifetime of the session. The current limits are eight
+sessions per process and 2,048 pixels per axis, subject to `maxSide`.
+
+Polling and collection never wait for GPU completion. If every frame
+slot is in use, submission returns `GraphBusy`. Collect a ticket and
+retry with the latest inputs. Window submission can still wait up to
+one second for a [Metal drawable](https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout).
+A collected ticket or a closed handle returns `GraphStale`. Use
+`GraphMessage` for a description of a status code.
+
+To test presentation on Apple Silicon macOS, run either command.
+
+```sh
+kuda run examples/selena/window_tests
+kuda run examples/selena/window_tests -- --visible
+```
+
+The first uses a hidden layer. The second briefly shows a window without
+taking focus. Both check depth feedback before and after a resize.
+
 ### Render a three-second loop
 
 ```sh
