@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kuda verify --protocol` accepts `liveness strong` after a schedule. It checks that each active task returns to idle under strong task fairness.
+- Storage verification checks survivor bytes after a simulated power cut. Use byte parameters, indexed reads and `verify.bytes_equal` to distinguish records of the same length.
+- A predicate and its caller can now prove equal results for the same checked arithmetic on the same inputs.
+
 ### Fixed
 
 - In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.
