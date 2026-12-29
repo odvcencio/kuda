@@ -202,7 +202,11 @@ func mirLoops() {
             mirSteps(h, mirLoopEntry[h], mirLoopEnd[h])
             mirResolveAll()
             if vectors && proofs {
-                mirFillLoop(h, mirLoopEntry[h])
+                if !mirFillLoop(h, mirLoopEntry[h]) {
+                    if !mirCopyLoop(h, mirLoopEntry[h]) {
+                        mirSumLoop(h, mirLoopEntry[h])
+                    }
+                }
             }
         }
         if mirHalted {
@@ -590,44 +594,44 @@ func mirStep(product: usize, phi: usize, next: usize, h: usize, before: usize) {
     mirRemove(x)
 }
 
-// --- Fills ---
+// --- Fills, copies, and sums ---
 // The loop is one block that stores the same value to neighboring elements
 // and nothing else.
-func mirFillLoop(h: usize, before: usize) {
+func mirFillLoop(h: usize, before: usize) -> bool {
     let phi = blocks[h].first
     let end = blocks[h].last
     if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
-        return
+        return false
     }
     let store = insts[phi].next
     let next = insts[store].next
     let test = insts[next].next
     if insts[phi].op != MPhi || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
-        return
+        return false
     }
     let bytes = mirBytes(insts[store].ty)
     let limit = insts[test].b
     if insts[store].b != phi || (1 << insts[store].s) != bytes || !mirSteady(insts[store].a, h) || !mirSteady(insts[store].c, h) {
-        return
+        return false
     }
     if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
-        return
+        return false
     }
     if mirUseCount[phi] != 2 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
-        return
+        return false
     }
     let start = mirIncoming(phi, before * 2)
     if insts[start].op == MConst && insts[limit].op == MConst {
         if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
-            return
+            return false
         }
     } else if !mirEntered(start, limit, before) {
-        return
+        return false
     }
     let count = mirAtEnd(before, MSub, U64, limit, start)
     let to = mirAtEnd(before, MAddr, MirPtr, insts[store].a, start)
     if mirHalted {
-        return
+        return false
     }
     insts[to].s = insts[store].s
     insts[to].n = insts[store].n
@@ -648,6 +652,166 @@ func mirFillLoop(h: usize, before: usize) {
     mirRemove(next)
     mirRemove(test)
     mirEdges()
+    return true
+}
+
+// Single-block loop: dst[i] = src[i] -> overlap-safe vectorized MMove.
+func mirCopyLoop(h: usize, before: usize) -> bool {
+    let phi = blocks[h].first
+    let end = blocks[h].last
+    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+        return false
+    }
+    let load = insts[phi].next
+    let store = insts[load].next
+    let next = insts[store].next
+    let test = insts[next].next
+    if insts[phi].op != MPhi || insts[load].op != MLoad || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+        return false
+    }
+    let bytes = mirBytes(insts[store].ty)
+    if bytes != mirBytes(insts[load].ty) || (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) {
+        return false
+    }
+    let limit = insts[test].b
+    if insts[load].b != phi || (1 << insts[load].s) != bytes || !mirSteady(insts[load].a, h) {
+        return false
+    }
+    if insts[store].b != phi || (1 << insts[store].s) != bytes || !mirSteady(insts[store].a, h) || insts[store].c != load {
+        return false
+    }
+    if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+        return false
+    }
+    if mirUseCount[phi] != 3 || mirUseCount[load] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
+        return false
+    }
+    let start = mirIncoming(phi, before * 2)
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
+            return false
+        }
+    } else if !mirEntered(start, limit, before) {
+        return false
+    }
+    let count = mirAtEnd(before, MSub, U64, limit, start)
+    let to = mirAtEnd(before, MAddr, MirPtr, insts[store].a, start)
+    let from = mirAtEnd(before, MAddr, MirPtr, insts[load].a, start)
+    if mirHalted {
+        return false
+    }
+    insts[to].s = insts[store].s
+    insts[to].n = insts[store].n
+    insts[from].s = insts[load].s
+    insts[from].n = insts[load].n
+    insts[store].op = MMove
+    insts[store].ty = Void
+    insts[store].a = to
+    insts[store].b = from
+    insts[store].c = count
+    insts[store].s = 0
+    insts[store].n = bytes
+    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
+    insts[end].op = MJump
+    insts[end].n = insts[end].s
+    insts[end].s = 0
+    insts[end].a = 0
+    mirRemove(phi)
+    mirRemove(load)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
+}
+
+// Single-block loop: acc += src[i] (unsigned elements or 64-bit) -> MSum.
+func mirSumLoop(h: usize, before: usize) -> bool {
+    let phi0 = blocks[h].first
+    let phi1 = insts[phi0].next
+    let end = blocks[h].last
+    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+        return false
+    }
+    if insts[phi0].op != MPhi || insts[phi1].op != MPhi || insts[phi0].b != 2 || insts[phi1].b != 2 {
+        return false
+    }
+    var idxPhi = phi0
+    var accPhi = phi1
+    let load = insts[phi1].next
+    let add = insts[load].next
+    let next = insts[add].next
+    let test = insts[next].next
+    if insts[load].op != MLoad || insts[add].op != MAdd || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+        return false
+    }
+    // Accept either phi ordering: (idx, acc) or (acc, idx).
+    if insts[next].a == phi1 {
+        idxPhi = phi1
+        accPhi = phi0
+    }
+    let lty = insts[load].ty
+    let bytes = mirBytes(lty)
+    let accTy = insts[accPhi].ty
+    if floating(accTy) || floating(lty) || (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) {
+        return false
+    }
+    if bytes < 8 && signed(mirPlainType(lty)) {
+        return false
+    }
+    let sumA = insts[add].a
+    let sumB = insts[add].b
+    let validSum = sumA == accPhi && sumB == load || sumA == load && sumB == accPhi
+    if !validSum || insts[load].b != idxPhi || (1 << insts[load].s) != bytes || !mirSteady(insts[load].a, h) {
+        return false
+    }
+    let limit = insts[test].b
+    if insts[next].a != idxPhi || !mirIs(insts[next].b, 1) || mirBytes(insts[idxPhi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+        return false
+    }
+    // Only the accumulator (add) may be used outside the loop.
+    if mirUseCount[idxPhi] != 2 || mirUseCount[load] != 1 || mirUseCount[accPhi] != 1 || mirUseCount[next] != 2 || mirUseCount[test] != 1 {
+        return false
+    }
+    if mirIncoming(accPhi, h * 2) != add || mirIncoming(idxPhi, h * 2) != next {
+        return false
+    }
+    let start = mirIncoming(idxPhi, before * 2)
+    let init = mirIncoming(accPhi, before * 2)
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        if insts[start].n >= insts[limit].n {
+            return false
+        }
+    } else if !mirEntered(start, limit, before) {
+        return false
+    }
+    let count = mirAtEnd(before, MSub, U64, limit, start)
+    let from = mirAtEnd(before, MAddr, MirPtr, insts[load].a, start)
+    if mirHalted {
+        return false
+    }
+    insts[from].s = insts[load].s
+    insts[from].n = insts[load].n
+    insts[load].op = MSum
+    insts[load].ty = accTy
+    insts[load].a = from
+    insts[load].b = count
+    insts[load].s = 0
+    insts[load].n = bytes
+    insts[add].op = MAdd
+    insts[add].ty = accTy
+    insts[add].a = init
+    insts[add].b = load
+    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
+    insts[end].op = MJump
+    insts[end].n = insts[end].s
+    insts[end].s = 0
+    insts[end].a = 0
+    mirRemove(phi0)
+    mirRemove(phi1)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
 }
 
 // The way into a loop goes through a branch that asked for start < limit.
