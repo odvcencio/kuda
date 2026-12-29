@@ -1,0 +1,239 @@
+// Serve exactly the two files of a Selena streaming demo on loopback.
+// kuda run scripts/selena_serve -- index.html geometry.bin 8080 [--delay-ms N]
+pkg selena_serve
+
+import (
+    std.http
+    std.path as files
+    std.text
+)
+
+struct Asset {
+    fd: i32,
+    size: usize,
+    path: str,
+    mime: str,
+}
+
+struct Site {
+    page: Asset,
+    mesh: Asset,
+    delay: u32,
+}
+
+func loopback(raw: str, mut address: []mut u8) -> str {
+    let port = text.ParseUint(raw.bytes()) ?? 65536
+    guard port <= 65535 else {
+        return ""
+    }
+    return format(address, "127.0.0.1:{port}") ?? ""
+}
+
+// Match --stream-pages. Only the basename of the supplied file appears
+// in the URL. Keep the spelling and case that the compiler embedded.
+func bankRoute(file: str, mut buf: []mut u8) -> str {
+    let name = files.Basename(file.bytes()).as_str()
+    if file.ends_with("/") || name.len <= 4 || !name.ends_with(".bin") {
+        return ""
+    }
+    for c in name[..name.len - 4] {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) {
+            return ""
+        }
+    }
+    return format(buf, "/{name}") ?? ""
+}
+
+// The two descriptors stay open. PumpFile reads at explicit offsets, so
+// concurrent transfers never share a seek position.
+func openAsset(name: str, path: str, mime: str) -> Asset uses /fs:ro {
+    let missing = Asset.{ fd: -1 }
+    let mode = fs.mode(name) ?? 0
+    if (mode & 0o170000) != 0o100000 {
+        return missing
+    }
+    let fd = fs.open_ro(name) ?? -1
+    if fd < 0 {
+        return missing
+    }
+    let size = fs.fsize(fd) ?? 0
+    if size == 0 || size > 0xffffffffu64 {
+        fs.close(fd)
+        return missing
+    }
+    return Asset.{ fd: fd, size: size as usize, path: path, mime: mime }
+}
+
+// No target, query string or header ever becomes a filesystem path.
+func route(site: &Site, req: &http.Request) -> Asset {
+    if req.Is(.Get, b"/") || req.Is(.Get, b"/index.html") {
+        return site.page
+    }
+    if req.Is(.Get, site.mesh.path.bytes()) {
+        return site.mesh
+    }
+    return Asset.{ fd: -1 }
+}
+
+func begin(req: &http.Request, asset: &Asset, t: &mut http.FileTransfer) -> bool {
+    return http.BeginFile(t, req, asset.size, asset.mime.bytes(), b"Cache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\n")
+}
+
+func transfer(fd: i32, file: i32, t: &mut http.FileTransfer) -> bool uses /net:rw, /fs:ro {
+    var scratch: [32768]u8
+    let sockets = [fd]
+    let writable = [4u16]
+    var events: [1]u16
+    while !http.FileDone(t) {
+        let n = http.PumpFile(t, fd, file, scratch[..])
+        if n < 0 {
+            return false
+        }
+        if n == 0 {
+            let ready = net.poll(sockets[..], writable[..], events[..], 5000) ?? 0
+            if ready == 0 || (events[0] & 4) == 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Assemble each record before printing. Workers may finish at the same time.
+func record(path: str, t: &http.FileTransfer, first: usize, done: bool, mut buf: []mut u8) -> str {
+    if !done {
+        return format(buf, "Interrupted {path} after {} bytes\n", t.first - first) ?? ""
+    }
+    if t.status == 206 {
+        return format(buf, "206 {path} {first}-{} {}\n", t.end - 1, t.end - first) ?? ""
+    }
+    return format(buf, "{} {path} {}\n", t.status, t.end - first) ?? ""
+}
+
+func respond(fd: i32, site: &Site, req: &http.Request) uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
+    let res = http.NewResponse(fd, req)
+    if !req.IsGet() {
+        res.MethodNotAllowed(b"GET, HEAD")
+        return
+    }
+    let asset = route(site, req)
+    if asset.fd < 0 {
+        res.NotFound(b"Not found\n")
+        return
+    }
+    var t: http.FileTransfer
+    if !begin(req, &asset, &mut t) {
+        res.InternalError(b"Cannot start file transfer\n")
+        return
+    }
+    if asset.fd == site.mesh.fd && t.status == 206 && site.delay > 0 {
+        alt {
+            timeout(site.delay as u64 * 1000000) => {}
+        }
+    }
+    let first = t.first
+    let done = transfer(fd, asset.fd, &mut t)
+    var line: [512]u8
+    print("{}", record(asset.path, &t, first, done, line[..]))
+}
+
+func worker(listener: i32, site: &Site) uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
+    var input: [16384]u8
+    while true {
+        let fd = net.accept(listener) ?? -1
+        if fd < 0 {
+            return
+        }
+        match http.ReceiveUntil(fd, input[..], http.After(5000)) {
+            Result.Ok(req) => respond(fd, site, &req),
+            http.RequestErr.Malformed => {
+                http.WriteText(fd, 400, b"Bad request\n")
+            },
+            http.ReceiveErr.TooLarge => {
+                http.WriteText(fd, 413, b"Request too large\n")
+            },
+            _ => {},
+        }
+        net.close(fd)
+    }
+}
+
+@budget(threads = 8)
+func main() -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 4 && (os.argc() != 6 || os.argv(4) != "--delay-ms") {
+        eprintln("kuda run scripts/selena_serve -- index.html BANK.bin PORT [--delay-ms N]")
+        return 2
+    }
+    var address: [32]u8
+    let endpoint = loopback(os.argv(3), address[..])
+    var delay: u64
+    if os.argc() == 6 {
+        delay = text.ParseUint(os.argv(5).bytes()) ?? 4294967296u64
+    }
+    if endpoint.len == 0 || delay > 0xffffffffu64 {
+        eprintln("Expected port 0 to 65535 and a nonnegative 32-bit delay in milliseconds.")
+        return 2
+    }
+    var normalized: [4096]u8
+    let bank = files.ToSlash(os.argv(2), normalized[..])
+    var routeBuf: [256]u8
+    let url = bankRoute(bank, routeBuf[..])
+    if url.len == 0 {
+        eprintln("Expected a .bin filename using letters, digits, - or _.")
+        return 2
+    }
+    let page = openAsset(os.argv(1), "/index.html", "text/html; charset=utf-8")
+    if page.fd < 0 {
+        eprintln("Cannot open the HTML page.")
+        return 1
+    }
+    defer fs.close(page.fd)
+    let mesh = openAsset(bank, url, "application/octet-stream")
+    if mesh.fd < 0 {
+        eprintln("Cannot open the geometry file.")
+        return 1
+    }
+    defer fs.close(mesh.fd)
+    let listener = http.Bind(endpoint)
+    if listener.err != 0 {
+        eprintln("Cannot bind {}.", endpoint)
+        return 1
+    }
+    let socket = listener.val
+    defer socket.Close()
+    let actual = socket.LocalPort() ?? 0
+    if actual == 0 {
+        eprintln("Cannot read the listener port.")
+        return 1
+    }
+    println("Listening on http://127.0.0.1:{}/index.html", actual)
+    let site = Site.{ page: page, mesh: mesh, delay: delay as u32 }
+    // Page requests can overlap one another and the initial HTML load.
+    par {
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+        {
+            worker(socket.fd, &site)
+        }
+    }
+    return 1
+}
