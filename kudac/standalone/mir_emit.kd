@@ -22,17 +22,21 @@ var mirSaved: usize
 // arm64_operand.kd use, too. The worker of a program with parallel code stays
 // in r15 or x19.
 func mirDescribe() {
+    mirKeepMask = 0
+    mirLoseMask = 0
     if arm64 {
         let loses: [12]usize = [8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7]
         mirStackReg = ArmZero
         mirLoseCount = 12
         for i, r in loses {
             mirLoses[i] = r
+            mirLoseMask |= 1 << r
         }
         let first = firstKept()
         mirKeepCount = 29 - first
         for i in 0..mirKeepCount {
             mirKeeps[i] = first + i
+            mirKeepMask |= 1 << (first + i)
         }
         mirCopies = 0
         let fpArm: [13]usize = [3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
@@ -52,7 +56,11 @@ func mirDescribe() {
     mirLoseCount = 6
     for i in 0..6 {
         mirKeeps[i] = keeps[i]
+        if i < mirKeepCount {
+            mirKeepMask |= 1 << keeps[i]
+        }
         mirLoses[i] = loses[i]
+        mirLoseMask |= 1 << loses[i]
     }
     mirCopies = (1 << 6) | (1 << 7)
     mirFpCount = 13
@@ -592,6 +600,35 @@ func mirInvoked(i: usize) {
     }
 }
 
+func mirInvokedInd(i: usize) {
+    let f = signatureRoutine(types[insts[i].s].length)
+    var at = insts[i].a
+    mirMoves = 0
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg != 0 {
+            mirAddMove(mirWhere(mirArgs[at]), p.reg)
+            at += 1
+        }
+    }
+    mirShuffle()
+    if insts[i].n != 0 {
+        loadAddress(7, mirSlotAt(insts[i].n - 1))
+    }
+    let fnOff = insts[insts[i].c].n
+    if arm64 {
+        loadWord(16, mirSlotAt(fnOff))
+        arm(0xd63f0200)
+    } else {
+        loadWord(0, mirSlotAt(fnOff))
+        raw(b"\xff\xd0")
+    }
+    noteCall()
+    if insts[i].ty != Void {
+        mirDone1(i, 0)
+    }
+}
+
 // --- Control flow ---
 // --- Control flow ---
 // A block with nothing but a jump, and no moves for it, is left out.
@@ -793,6 +830,36 @@ func mirOne(i: usize, next: usize) {
         mirTrapWhen(i)
     } else if op == MCall {
         mirInvoked(i)
+    } else if op == MCallInd {
+        mirInvokedInd(i)
+    } else if op == MFuncAddr {
+        if insts[i].s != 0 {
+            problem("MIR lambda address is not supported")
+        }
+        takeAddress(insts[i].n)
+        mirDone1(i, 0)
+    } else if op == MResources {
+        let to = mirGoal(i)
+        if arm64 {
+            if libraryText == 0 {
+                textCount += 1
+                if textCount == texts.len {
+                    full(pos, textCount, "string literals")
+                }
+                texts[textCount].data = library[0..libSize].as_str()
+                libraryText = textCount
+            }
+            loadAddress(to, Operand.{ kind: Memory, text: libraryText + 1 })
+        } else {
+            byte(184)
+            if assetsLink != 0 {
+                problem("only one embedded resource reference is supported")
+            }
+            assetsLink = pc
+            int32(0)
+            move(to, 0, U64)
+        }
+        mirDone1(i, to)
     } else if op == MJump {
         if mirEdgeMoves(insts[i].block) {
             mirShuffle()
@@ -835,7 +902,7 @@ func mirEmit(f: usize) {
     for k in 0..placed {
         var i = blocks[mirOrder[k]].first
         while i != 0 {
-            if insts[i].op == MCall {
+            if insts[i].op == MCall || insts[i].op == MCallInd {
                 invokes = true
             }
             i = insts[i].next
@@ -845,6 +912,7 @@ func mirEmit(f: usize) {
         // The return address is one more register to keep.
         mirKeeps[mirKeepCount] = ArmLink
         mirKeepCount += 1
+        mirKeepMask |= 1 << ArmLink
         mirUsedRegs |= 1 << ArmLink
     }
     mirSaved = mirPeak

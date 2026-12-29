@@ -21,10 +21,12 @@ func mirImprove() {
     mirVerifyAfter("repeats")
     mirPicks()
     mirSimplify()
+    mirDeadStores()
     mirDead()
     mirVerifyAfter("picks")
     mirLoops()
     mirSimplify()
+    mirDeadStores()
     mirDead()
     mirVerifyAfter("loops")
     if mirShow && !mirHalted {
@@ -226,8 +228,10 @@ func mirSimplify() {
                 i = next
             }
         }
-        mirReachable()
-        mirMerge()
+        if mirChanged || round == 0 {
+            mirReachable()
+            mirMerge()
+        }
         if !mirChanged || mirHalted {
             break
         }
@@ -463,6 +467,9 @@ func mirSameNumber(i: usize) -> usize {
     }
     // Only the low bytes of the first value count.
     if insts[x].op == MConv && !floating(insts[x].s) && mirBytes(insts[x].ty) >= mirBytes(ty) {
+        if mirGives(insts[x].a, ty) {
+            return insts[x].a
+        }
         insts[i].a = insts[x].a
         insts[i].s = insts[x].s
         mirChanged = true
@@ -687,11 +694,61 @@ func mirMerge() {
 // A block that only decides on a phi: an edge that brings a number to the
 // phi goes straight to the block that the number chooses.
 func mirThreads() {
+    var cands: usize = 0
+    var only: usize = 0
     for k in 0..placed {
         let b = mirOrder[k]
         let phi = blocks[b].first
         let end = blocks[b].last
-        if b == 1 || phi == 0 || insts[phi].op != MPhi || insts[phi].next != end || insts[end].op != MBranch || insts[end].a != phi || mirUsed(phi, end) {
+        if b != 1 && phi != 0 && insts[phi].op == MPhi && insts[phi].next == end && insts[end].op == MBranch && insts[end].a == phi {
+            cands += 1
+            only = b
+        }
+    }
+    if cands == 0 {
+        return
+    }
+    if cands > 1 {
+        for i in 0..instCount + 1 {
+            mirLive[i] = false
+        }
+        for k in 0..placed {
+            let b = mirOrder[k]
+            let end = blocks[b].last
+            let phi = blocks[b].first
+            let skip = b != 1 && phi != 0 && insts[phi].op == MPhi && insts[phi].next == end && insts[end].op == MBranch && insts[end].a == phi
+            var i = phi
+            while i != 0 {
+                let use = mirUses(insts[i].op)
+                if (use & UseA) != 0 && !(skip && i == end) {
+                    mirLive[mirReal(insts[i].a)] = true
+                }
+                if (use & UseB) != 0 {
+                    mirLive[mirReal(insts[i].b)] = true
+                }
+                if (use & UseC) != 0 {
+                    mirLive[mirReal(insts[i].c)] = true
+                }
+                if (use & UseList) != 0 {
+                    for m in insts[i].a..insts[i].a + insts[i].b {
+                        mirLive[mirReal(mirArgs[m])] = true
+                    }
+                }
+                i = insts[i].next
+            }
+        }
+    }
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if cands == 1 && b != only {
+            continue
+        }
+        let phi = blocks[b].first
+        let end = blocks[b].last
+        if b == 1 || phi == 0 || insts[phi].op != MPhi || insts[phi].next != end || insts[end].op != MBranch || insts[end].a != phi {
+            continue
+        }
+        if cands == 1 && mirUsed(phi, end) || cands > 1 && mirLive[phi] {
             continue
         }
         var j: usize = 0
@@ -850,6 +907,10 @@ func mirFoldIndex(i: usize) -> bool {
 // --- Repeated computations ---
 var mirTable: [4096]usize
 
+var mirDirty: [4096]u16
+
+var mirDirtyCount: usize
+
 var mirChain: [MirInsts]usize
 
 var mirState: [MirInsts]usize // the state of memory that a load read
@@ -860,9 +921,10 @@ var mirStateOut: [MirBlocks]usize
 // a check is not made again where an equal one was certainly made before.
 func mirRepeats() {
     mirDominators()
-    for i in 0..mirTable.len {
-        mirTable[i] = 0
+    for i in 0..mirDirtyCount {
+        mirTable[mirDirty[i] as usize] = 0
     }
+    mirDirtyCount = 0
     var states: usize = 1
     for k in 0..placed {
         let b = mirOrder[k]
@@ -906,6 +968,10 @@ func mirKey(op: usize, ty: usize, i: usize) -> usize {
 
 func mirRemember(i: usize, now: usize) {
     let h = mirKey(MLoad, insts[i].ty, i)
+    if mirTable[h] == 0 {
+        mirDirty[mirDirtyCount] = h as u16
+        mirDirtyCount += 1
+    }
     mirChain[i] = mirTable[h]
     mirTable[h] = i
     mirState[i] = now
@@ -930,6 +996,10 @@ func mirEarlier(i: usize, now: usize) -> usize {
             }
         }
         j = mirChain[j]
+    }
+    if mirTable[h] == 0 {
+        mirDirty[mirDirtyCount] = h as u16
+        mirDirtyCount += 1
     }
     mirChain[i] = mirTable[h]
     mirTable[h] = i
@@ -1053,6 +1123,293 @@ func mirCommon(x: usize, y: usize) -> usize {
 // Every path to block b goes through block a.
 func mirOver(a: usize, b: usize) -> bool {
     return a == b || mirDomFrom[a] < mirDomFrom[b] && mirDomTo[b] <= mirDomTo[a]
+}
+
+// --- Intra-block dead-store and redundant-zero elimination ---
+const MirMemCap: usize = 32
+
+var mirSpanLen: usize
+
+struct MirMemSpan {
+    kind: usize, // 0 empty, 1 MFrame, 2 MGlobal/MOut/MText, 3 other pointer inst
+    key: usize,
+    lo: usize,
+    hi: usize,
+}
+
+func mirSpanOf(base: usize, index: usize, off: usize, sz: usize) -> MirMemSpan {
+    if base == 0 || index != 0 || sz == 0 {
+        return MirMemSpan.{  }
+    }
+    let op = insts[base].op
+    if op == MFrame {
+        let lo = insts[base].n + off
+        let hi = lo + sz
+        if hi < lo {
+            return MirMemSpan.{  }
+        }
+        return MirMemSpan.{ kind: 1, key: 0, lo: lo, hi: hi }
+    }
+    if op == MGlobal || op == MOut || op == MText {
+        let lo = insts[base].n + off
+        let hi = lo + sz
+        if hi < lo {
+            return MirMemSpan.{  }
+        }
+        return MirMemSpan.{ kind: 2, key: op, lo: lo, hi: hi }
+    }
+    let hi = off + sz
+    if hi < off {
+        return MirMemSpan.{  }
+    }
+    return MirMemSpan.{ kind: 3, key: base, lo: off, hi: hi }
+}
+
+func mirSpanClear(mut list: []mut MirMemSpan) {
+    for k in 0..mirSpanLen {
+        list[k].kind = 0
+    }
+    mirSpanLen = 0
+}
+
+func mirSpanCovered(list: []MirMemSpan, sp: MirMemSpan) -> bool {
+    if sp.kind == 0 || mirSpanLen == 0 {
+        return false
+    }
+    for k in 0..mirSpanLen {
+        let e = list[k]
+        if e.kind == sp.kind && e.key == sp.key && e.lo <= sp.lo && e.hi >= sp.hi {
+            return true
+        }
+    }
+    return false
+}
+
+func mirSpanAdd(mut list: []mut MirMemSpan, sp: MirMemSpan) {
+    if sp.kind == 0 {
+        return
+    }
+    var lo = sp.lo
+    var hi = sp.hi
+    var merged = true
+    while merged {
+        merged = false
+        for k in 0..mirSpanLen {
+            let e = list[k]
+            if e.kind == sp.kind && e.key == sp.key && e.lo <= hi && lo <= e.hi {
+                if e.lo < lo {
+                    lo = e.lo
+                }
+                if e.hi > hi {
+                    hi = e.hi
+                }
+                list[k].kind = 0
+                merged = true
+            }
+        }
+    }
+    var slot: usize = 0
+    var found = false
+    for k in 0..mirSpanLen {
+        if list[k].kind == 0 {
+            slot = k
+            found = true
+            break
+        }
+        if list[k].hi - list[k].lo < list[slot].hi - list[slot].lo {
+            slot = k
+        }
+    }
+    if !found && mirSpanLen < list.len {
+        slot = mirSpanLen
+        mirSpanLen += 1
+    }
+    list[slot] = MirMemSpan.{ kind: sp.kind, key: sp.key, lo: lo, hi: hi }
+}
+
+func mirSpanKill(mut list: []mut MirMemSpan, sp: MirMemSpan) {
+    if mirSpanLen == 0 {
+        return
+    }
+    if sp.kind == 0 {
+        mirSpanClear(list)
+        return
+    }
+    let lim = mirSpanLen
+    for k in 0..lim {
+        let e = list[k]
+        if e.kind == 0 {
+            continue
+        }
+        if sp.kind == 3 && (e.kind != 3 || e.key != sp.key) {
+            list[k].kind = 0
+            continue
+        }
+        if e.kind == 3 && sp.kind != 3 {
+            list[k].kind = 0
+            continue
+        }
+        if e.kind != sp.kind || e.key != sp.key {
+            continue
+        }
+        if e.hi <= sp.lo || sp.hi <= e.lo {
+            continue
+        }
+        if sp.lo <= e.lo && sp.hi >= e.hi {
+            list[k].kind = 0
+        } else if sp.lo <= e.lo {
+            list[k].lo = sp.hi
+        } else if sp.hi >= e.hi {
+            list[k].hi = sp.lo
+        } else {
+            let tailLo = sp.hi
+            let tailHi = e.hi
+            list[k].hi = sp.lo
+            var placedTail = false
+            for j in 0..mirSpanLen {
+                if list[j].kind == 0 {
+                    list[j] = MirMemSpan.{ kind: e.kind, key: e.key, lo: tailLo, hi: tailHi }
+                    placedTail = true
+                    break
+                }
+            }
+            if !placedTail && mirSpanLen < list.len {
+                list[mirSpanLen] = MirMemSpan.{ kind: e.kind, key: e.key, lo: tailLo, hi: tailHi }
+                mirSpanLen += 1
+            }
+        }
+    }
+}
+
+func mirRangeBytes(countInst: usize, elem: usize) -> usize {
+    if insts[countInst].op != MConst || elem == 0 {
+        return 0
+    }
+    let count = insts[countInst].n
+    if count == 0 || count > (0 - 1) / elem {
+        return 0
+    }
+    return count * elem
+}
+
+func mirDeadStores() {
+    var spans: [MirMemCap]MirMemSpan
+    for k in 0..placed {
+        let b = mirOrder[k]
+        // Pass 1 (forward): drop redundant MZero and zero MStore inside known-zero ranges.
+        mirSpanClear(spans)
+        var i = blocks[b].first
+        while i != 0 {
+            let next = insts[i].next
+            let op = insts[i].op
+            if op == MZero {
+                let sp = mirSpanOf(insts[i].a, 0, 0, insts[i].n)
+                if mirSpanCovered(spans, sp) {
+                    mirRemove(i)
+                    mirChanged = true
+                } else if sp.kind != 0 {
+                    mirSpanKill(spans, sp)
+                    mirSpanAdd(spans, sp)
+                } else {
+                    mirSpanClear(spans)
+                }
+            } else if op == MStore {
+                let sp = mirSpanOf(insts[i].a, insts[i].b, insts[i].n, mirBytes(insts[i].ty))
+                let c = insts[i].c
+                if insts[c].op == MConst && insts[c].n == 0 && mirSpanCovered(spans, sp) {
+                    mirRemove(i)
+                    mirChanged = true
+                } else {
+                    mirSpanKill(spans, sp)
+                }
+            } else if op == MCopy {
+                mirSpanKill(spans, mirSpanOf(insts[i].a, 0, 0, insts[i].n))
+            } else if op == MMove {
+                let sz = mirRangeBytes(insts[i].c, insts[i].n)
+                if sz != 0 {
+                    mirSpanKill(spans, mirSpanOf(insts[i].a, 0, 0, sz))
+                } else {
+                    mirSpanClear(spans)
+                }
+            } else if op == MFill || op == MCall || op == MCallInd || op == MAtomic || op == MResources {
+                mirSpanClear(spans)
+            }
+            i = next
+        }
+        // Pass 2 (backward): drop MZero, MStore, MCopy, and MMove overwritten before any read or exit.
+        mirSpanClear(spans)
+        i = blocks[b].last
+        while i != 0 {
+            let prev = insts[i].prev
+            let op = insts[i].op
+            if op == MZero {
+                let sp = mirSpanOf(insts[i].a, 0, 0, insts[i].n)
+                if mirSpanCovered(spans, sp) {
+                    mirRemove(i)
+                    mirChanged = true
+                } else if sp.kind != 0 {
+                    mirSpanAdd(spans, sp)
+                }
+            } else if op == MStore {
+                let sp = mirSpanOf(insts[i].a, insts[i].b, insts[i].n, mirBytes(insts[i].ty))
+                if mirSpanCovered(spans, sp) {
+                    mirRemove(i)
+                    mirChanged = true
+                } else if sp.kind != 0 {
+                    mirSpanAdd(spans, sp)
+                } else {
+                    mirSpanClear(spans)
+                }
+            } else if op == MCopy {
+                let dst = mirSpanOf(insts[i].a, 0, 0, insts[i].n)
+                if mirSpanCovered(spans, dst) {
+                    mirRemove(i)
+                    mirChanged = true
+                } else {
+                    if dst.kind != 0 {
+                        mirSpanAdd(spans, dst)
+                    }
+                    mirSpanKill(spans, mirSpanOf(insts[i].b, 0, 0, insts[i].n))
+                }
+            } else if op == MMove {
+                let sz = mirRangeBytes(insts[i].c, insts[i].n)
+                if sz != 0 {
+                    let dst = mirSpanOf(insts[i].a, 0, 0, sz)
+                    if mirSpanCovered(spans, dst) {
+                        mirRemove(i)
+                        mirChanged = true
+                    } else {
+                        if dst.kind != 0 {
+                            mirSpanAdd(spans, dst)
+                        }
+                        mirSpanKill(spans, mirSpanOf(insts[i].b, 0, 0, sz))
+                    }
+                } else {
+                    mirSpanClear(spans)
+                }
+            } else if op == MLoad {
+                mirSpanKill(spans, mirSpanOf(insts[i].a, insts[i].b, insts[i].n, mirBytes(insts[i].ty)))
+            } else if op == MSum {
+                let sz = mirRangeBytes(insts[i].b, insts[i].n)
+                if sz != 0 {
+                    mirSpanKill(spans, mirSpanOf(insts[i].a, 0, 0, sz))
+                } else {
+                    mirSpanClear(spans)
+                }
+            } else if op == MSame {
+                let lenInst = insts[i].c
+                if insts[lenInst].op == MConst {
+                    mirSpanKill(spans, mirSpanOf(insts[i].a, 0, 0, insts[lenInst].n))
+                    mirSpanKill(spans, mirSpanOf(insts[i].b, 0, 0, insts[lenInst].n))
+                } else {
+                    mirSpanClear(spans)
+                }
+            } else if op == MCall || op == MCallInd || op == MFill || op == MCheck || op == MTrap || op == MAtomic || op == MResources {
+                mirSpanClear(spans)
+            }
+            i = prev
+        }
+    }
 }
 
 // --- Dead instructions ---
