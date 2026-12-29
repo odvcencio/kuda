@@ -1,0 +1,804 @@
+// std.cbor implements RFC 8949 core deterministic encoding for a single
+// untagged item. Map keys must already be in strictly increasing bytewise
+// order. Floating-point values use the shortest exact width, with one
+// half-precision quiet NaN (f9 7e00) for all NaNs.
+pkg std.cbor
+
+import std.text
+
+const (
+    MajorUint: u8 = 0x00
+    MajorNint: u8 = 0x20
+    MajorBytes: u8 = 0x40
+    MajorText: u8 = 0x60
+    MajorArray: u8 = 0x80
+    MajorMap: u8 = 0xa0
+    MajorSimple: u8 = 0xe0
+    InfoMask: u8 = 31
+    SimpleFalse: u8 = 20
+    SimpleTrue: u8 = 21
+    SimpleNull: u8 = 22
+    SimpleUndefined: u8 = 23
+    InfoByte: u8 = 24
+    InfoHalf: u8 = 25
+    InfoSingle: u8 = 26
+    InfoDouble: u8 = 27
+    HalfInfinity: u32 = 0x7c00
+    HalfNaN: u64 = 0x7e00
+)
+
+enum CborErr {
+    End, // empty or incomplete item
+    Short, // output buffer full
+    Syntax, // tag, indefinite length, reserved value or break
+    NonCanonical, // longer encoding, duplicate key or unsorted map
+    Utf8,
+    Depth,
+    Trailing,
+}
+
+// Information in the low five bits of the initial byte.
+func info(n: u64) -> u8 {
+    if n < InfoByte as u64 {
+        return n as u8
+    }
+    if n <= 0xff {
+        return InfoByte
+    }
+    if n <= 0xffff {
+        return InfoHalf
+    }
+    if n <= 0xffffffff {
+        return InfoSingle
+    }
+    return InfoDouble
+}
+
+func width(ai: u8) -> usize {
+    if ai < InfoByte {
+        return 0
+    }
+    return 1usize << ((ai - InfoByte) as usize)
+}
+
+struct FloatWord {
+    ai: u8,
+    bits: u64,
+}
+
+// The normal binary16 exponent range is -14..15, or 113..142 with
+// the binary32 bias. Subnormals are integer multiples of 2^-24.
+func floatWord(value: f64) -> FloatWord {
+    let bits = math.f64_bits(value)
+    if (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 {
+        return FloatWord.{ ai: InfoHalf, bits: HalfNaN }
+    }
+    let single = value as f32
+    if math.f64_bits(single as f64) != bits {
+        return FloatWord.{ ai: InfoDouble, bits: bits }
+    }
+    let raw = math.f32_bits(single)
+    let sign = (raw >> 16) & 0x8000
+    let exp = (raw >> 23) & 255
+    let frac = raw & 0x7fffff
+    var half = sign
+    if exp == 255 {
+        half |= HalfInfinity
+    } else if exp >= 113 && exp <= 142 && (frac & 0x1fff) == 0 {
+        half |= ((exp - 112) << 10) | (frac >> 13)
+    } else if exp >= 103 && exp <= 112 && (frac & ((1u32 << (126 - exp)) - 1)) == 0 {
+        half |= (0x800000 | frac) >> (126 - exp)
+    } else if (raw & 0x7fffffff) != 0 {
+        return FloatWord.{ ai: InfoSingle, bits: raw as u64 }
+    }
+    return FloatWord.{ ai: InfoHalf, bits: half as u64 }
+}
+
+func halfValue(raw: u32) -> f64 {
+    let sign = (raw & 0x8000) << 16
+    var exp = (raw >> 10) & 31
+    var frac = raw & 1023
+    if exp == 31 {
+        exp = 255
+    } else if exp != 0 {
+        exp += 112
+    } else if frac != 0 {
+        exp = 113
+        while frac < 1024 {
+            frac <<= 1
+            exp -= 1
+        }
+        frac -= 1024
+    }
+    return math.f32_from_bits(sign | (exp << 23) | (frac << 13)) as f64
+}
+
+enum EncodeStatus : u8 {
+    Ok = 0,
+    Short = 1,
+    Reserved = 2,
+}
+
+// Write a container's children immediately after its count. Written checks
+// the entire item, including child counts, map ordering, UTF-8 and depth.
+struct Encoder {
+    data: []mut u8,
+    pos: usize,
+    status: EncodeStatus,
+}
+
+func NewEncoder(mut out: []mut u8) -> Encoder {
+    return Encoder.{ data: out }
+}
+
+func emit(w: &mut Encoder, major: u8, ai: u8, n: u64, payload: []u8) {
+    if w.status != EncodeStatus.Ok {
+        return
+    }
+    let count = width(ai)
+    if w.pos >= w.data.len || count >= w.data.len - w.pos || payload.len > w.data.len - w.pos - 1 - count {
+        w.status = EncodeStatus.Short
+        return
+    }
+    w.data[w.pos] = major | ai
+    w.pos += 1
+    for i in 0..count {
+        w.data[w.pos + i] = (n >> (((count - 1 - i) as u64) * 8)) as u8
+    }
+    w.pos += count
+    for i in 0..payload.len {
+        w.data[w.pos + i] = payload[i]
+    }
+    w.pos += payload.len
+}
+
+func WriteUint(w: &mut Encoder, n: u64) {
+    emit(w, MajorUint, info(n), n, b"")
+}
+
+// WriteNint encodes -1 - n, including the negative values beyond i64.
+func WriteNint(w: &mut Encoder, n: u64) {
+    emit(w, MajorNint, info(n), n, b"")
+}
+
+func WriteInt(w: &mut Encoder, n: i64) {
+    if n < 0 {
+        WriteNint(w, (-1 - n) as u64)
+    } else {
+        WriteUint(w, n as u64)
+    }
+}
+
+func WriteBytes(w: &mut Encoder, data: []u8) {
+    emit(w, MajorBytes, info(data.len as u64), data.len as u64, data)
+}
+
+func WriteText(w: &mut Encoder, data: []u8) {
+    emit(w, MajorText, info(data.len as u64), data.len as u64, data)
+}
+
+func WriteArray(w: &mut Encoder, count: u64) {
+    emit(w, MajorArray, info(count), count, b"")
+}
+
+func WriteMap(w: &mut Encoder, pairs: u64) {
+    emit(w, MajorMap, info(pairs), pairs, b"")
+}
+
+func WriteSimple(w: &mut Encoder, n: u8) {
+    if n >= InfoByte && n <= InfoMask && w.status == EncodeStatus.Ok {
+        w.status = EncodeStatus.Reserved
+        return
+    }
+    emit(w, MajorSimple, info(n as u64), n as u64, b"")
+}
+
+func WriteBool(w: &mut Encoder, value: bool) {
+    if value {
+        WriteSimple(w, SimpleTrue)
+    } else {
+        WriteSimple(w, SimpleFalse)
+    }
+}
+
+func WriteNull(w: &mut Encoder) {
+    WriteSimple(w, SimpleNull)
+}
+
+func WriteUndefined(w: &mut Encoder) {
+    WriteSimple(w, SimpleUndefined)
+}
+
+func WriteF64(w: &mut Encoder, value: f64) {
+    let word = floatWord(value)
+    emit(w, MajorSimple, word.ai, word.bits, b"")
+}
+
+func WriteF32(w: &mut Encoder, value: f32) {
+    WriteF64(w, value as f64)
+}
+
+func Written(w: &Encoder) -> []u8 ! CborErr {
+    if w.status == EncodeStatus.Short || w.pos > w.data.len {
+        fail CborErr.Short
+    }
+    if w.status == EncodeStatus.Reserved {
+        fail CborErr.Syntax
+    }
+    return checked(w.data, w.pos)
+}
+
+func checked(data: []u8, n: usize) -> []u8 ! CborErr {
+    let result = data[..n]
+    Validate(result)?
+    return result
+}
+
+enum Kind : u8 {
+    Uint = 0,
+    Nint = 1,
+    Bytes = 2,
+    Text = 3,
+    Array = 4,
+    Map = 5,
+    Bool = 6,
+    Null = 7,
+    Undefined = 8,
+    Simple = 9,
+    Float = 10,
+}
+
+// arg is the unsigned argument (Nint means -1 - arg), byte count,
+// element or pair count, simple value or raw floating-point bits.
+// data borrows the string bytes. Float and Bool set number and truth.
+struct Item {
+    kind: Kind,
+    arg: u64,
+    data: []u8,
+    number: f64,
+    truth: bool,
+}
+
+struct Frame {
+    start: usize,
+    left: usize,
+    isMap: bool,
+    previous: []u8,
+}
+
+// The 64 stack entries count nested arrays and maps, including empty ones.
+struct Decoder {
+    data: []u8,
+    pos: usize,
+    depth: usize,
+    stack: [64]Frame,
+}
+
+func NewDecoder(data: []u8) -> Decoder {
+    return Decoder.{ data: data }
+}
+
+func ordered(a: []u8, b: []u8) -> bool {
+    for i in 0..a.len {
+        if i >= b.len {
+            return false
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+// A completed container may itself be a key. Compare the complete encoded
+// key before committing any cursor changes, including pops of child frames.
+func complete(r: &mut Decoder, end: usize) -> void ! CborErr {
+    var start = r.pos
+    var depth = r.depth
+    guard depth <= r.stack.len else {
+        fail CborErr.Depth
+    }
+    while depth != 0 {
+        var frame = r.stack[depth - 1]
+        guard frame.left != 0 && frame.start < start else {
+            fail CborErr.Syntax
+        }
+        if frame.isMap && frame.left % 2 == 0 {
+            let key = r.data[start..end]
+            if frame.previous.len != 0 && !ordered(frame.previous, key) {
+                fail CborErr.NonCanonical
+            }
+            frame.previous = key
+        }
+        frame.left -= 1
+        if frame.left != 0 {
+            r.stack[depth - 1] = frame
+            break
+        }
+        start = frame.start
+        depth -= 1
+    }
+    r.depth = depth
+    r.pos = end
+}
+
+func simple(ai: u8, n: u64) -> Item ! CborErr {
+    var item = Item.{ kind: Kind.Simple, arg: n }
+    if ai >= InfoHalf {
+        item.kind = Kind.Float
+        if ai == InfoHalf {
+            item.number = halfValue(n as u32)
+        } else if ai == InfoSingle {
+            item.number = math.f32_from_bits(n as u32) as f64
+        } else {
+            item.number = math.f64_from_bits(n)
+        }
+        let word = floatWord(item.number)
+        guard word.ai == ai && word.bits == n else {
+            fail CborErr.NonCanonical
+        }
+    } else if ai == InfoByte && n <= InfoMask as u64 {
+        fail CborErr.Syntax
+    } else if ai == SimpleFalse || ai == SimpleTrue {
+        item.kind = Kind.Bool
+        item.truth = ai == SimpleTrue
+    } else if ai == SimpleNull {
+        item.kind = Kind.Null
+    } else if ai == SimpleUndefined {
+        item.kind = Kind.Undefined
+    }
+    return item
+}
+
+// Next reads one scalar or container header in wire order. Read arg more
+// items for an array or arg key/value pairs for a map, descending into
+// nested containers the same way. Errors leave the cursor unchanged.
+func Next(r: &mut Decoder) -> Item ! CborErr {
+    guard r.pos < r.data.len else {
+        fail CborErr.End
+    }
+    if r.depth == 0 && r.pos != 0 {
+        fail CborErr.Trailing
+    }
+    let first = r.data[r.pos]
+    let major = first & MajorSimple
+    let ai = first & InfoMask
+    guard ai <= InfoDouble else {
+        fail CborErr.Syntax
+    }
+    let count = width(ai)
+    var end = r.pos + 1
+    guard count <= r.data.len - end else {
+        fail CborErr.End
+    }
+    var n: u64
+    if count == 0 {
+        n = ai as u64
+    } else {
+        for i in 0..count {
+            n = (n << 8) | (r.data[end + i] as u64)
+        }
+        end += count
+    }
+    var item = Item.{ kind: Kind.Uint, arg: n }
+    if major == MajorSimple {
+        item = simple(ai, n)?
+    } else if ai != info(n) {
+        fail CborErr.NonCanonical
+    } else if major == MajorNint {
+        item.kind = Kind.Nint
+    } else if major == MajorBytes || major == MajorText {
+        guard n <= (r.data.len - end) as u64 else {
+            fail CborErr.End
+        }
+        item.data = r.data[end..end + (n as usize)]
+        end += n as usize
+        item.kind = Kind.Bytes
+        if major == MajorText {
+            guard text.ValidUTF8(item.data) else {
+                fail CborErr.Utf8
+            }
+            item.kind = Kind.Text
+        }
+    } else if major == MajorArray || major == MajorMap {
+        guard r.depth < r.stack.len else {
+            fail CborErr.Depth
+        }
+        item.kind = Kind.Array
+        var arity: usize = 1
+        if major == MajorMap {
+            item.kind = Kind.Map
+            arity = 2
+        }
+        guard n <= ((r.data.len - end) / arity) as u64 else {
+            fail CborErr.End
+        }
+        if n != 0 {
+            r.stack[r.depth] = Frame.{ start: r.pos, left: (n as usize) * arity, isMap: major == MajorMap }
+            r.depth += 1
+            r.pos = end
+            return item
+        }
+    } else if major != MajorUint {
+        fail CborErr.Syntax
+    }
+    complete(r, end)?
+    return item
+}
+
+// Finish requires exactly one fully consumed item.
+func Finish(r: &Decoder) -> void ! CborErr {
+    if r.pos == 0 || r.depth != 0 {
+        fail CborErr.End
+    }
+    guard r.pos == r.data.len else {
+        fail CborErr.Trailing
+    }
+}
+
+func Validate(data: []u8) -> void ! CborErr {
+    var r = NewDecoder(data)
+    while r.pos < data.len {
+        Next(&mut r)?
+    }
+    Finish(&r)?
+}
+
+test "integer width boundaries and full negative argument range" {
+    var out: [64]u8
+    var w = NewEncoder(out[..])
+    WriteArray(&mut w, 9)
+    WriteUint(&mut w, 23)
+    WriteUint(&mut w, 24)
+    WriteUint(&mut w, 255)
+    WriteUint(&mut w, 256)
+    WriteUint(&mut w, 65536)
+    WriteUint(&mut w, 4294967296)
+    WriteUint(&mut w, 0xffffffffffffffffu64)
+    WriteInt(&mut w, -9223372036854775807 - 1)
+    WriteNint(&mut w, 0xffffffffffffffffu64)
+    let data = Written(&w) ?? b""
+    assert(data.as_str() == "\x89\x17\x18\x18\x18\xff\x19\x01\x00\x1a\x00\x01\x00\x00\x1b\x00\x00\x00\x01\x00\x00\x00\x00\x1b\xff\xff\xff\xff\xff\xff\xff\xff\x3b\x7f\xff\xff\xff\xff\xff\xff\xff\x3b\xff\xff\xff\xff\xff\xff\xff\xff")
+    var r = NewDecoder(data)
+    for _i in 0..9 {
+        assert(match Next(&mut r) {
+            Result.Ok(_) => true,
+            _ => false,
+        }
+        )
+    }
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Nint && v.arg == 0xffffffffffffffffu64,
+        _ => false,
+    }
+    )
+    assert(match Finish(&r) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+}
+
+test "strings, containers and simple values round trip" {
+    var out: [32]u8
+    var w = NewEncoder(out[..])
+    WriteMap(&mut w, 1)
+    WriteText(&mut w, b"\xe2\x82\xac")
+    WriteArray(&mut w, 8)
+    WriteBytes(&mut w, b"\xff\x00")
+    WriteBool(&mut w, true)
+    WriteBool(&mut w, false)
+    WriteNull(&mut w)
+    WriteUndefined(&mut w)
+    WriteSimple(&mut w, 16)
+    WriteSimple(&mut w, 255)
+    WriteMap(&mut w, 0)
+    let data = Written(&w) ?? b""
+    assert(data.as_str() == "\xa1\x63\xe2\x82\xac\x88\x42\xff\x00\xf5\xf4\xf6\xf7\xf0\xf8\xff\xa0")
+    var r = NewDecoder(data)
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Map && v.arg == 1,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Text && v.data.as_str() == "\xe2\x82\xac",
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Array && v.arg == 8,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Bytes && v.data.as_str() == "\xff\x00",
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Bool && v.truth,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Bool && !v.truth,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Null,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Undefined,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Simple && v.arg == 16,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Simple && v.arg == 255,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Map && v.arg == 0,
+        _ => false,
+    }
+    )
+    assert(match Finish(&r) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+}
+
+test "float widths preserve signed zero, NaN, infinity and finite values" {
+    var out: [48]u8
+    var w = NewEncoder(out[..])
+    WriteArray(&mut w, 7)
+    WriteF64(&mut w, 1.5)
+    WriteF64(&mut w, math.f64_from_bits(0x8000000000000000u64))
+    WriteF32(&mut w, math.f32_from_bits(0xff800000))
+    WriteF64(&mut w, math.f64_from_bits(0xfff8000000000001u64))
+    WriteF64(&mut w, 100000.0)
+    WriteF32(&mut w, math.f32_from_bits(1))
+    WriteF64(&mut w, math.f64_from_bits(0x3ff199999999999a))
+    let data = Written(&w) ?? b""
+    assert(data.as_str() == "\x87\xf9\x3e\x00\xf9\x80\x00\xf9\xfc\x00\xf9\x7e\x00\xfa\x47\xc3\x50\x00\xfa\x00\x00\x00\x01\xfb\x3f\xf1\x99\x99\x99\x99\x99\x9a")
+    var r = NewDecoder(data)
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.arg == 7,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == Kind.Float && v.number == 1.5,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => math.f64_bits(v.number) == 0x8000000000000000u64,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => math.f64_bits(v.number) == 0xfff0000000000000u64,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.arg == HalfNaN,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.number == 100000.0,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.number == math.f32_from_bits(1) as f64,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut r) {
+        Result.Ok(v) => math.f64_bits(v.number) == 0x3ff199999999999a,
+        _ => false,
+    }
+    )
+    assert(match Finish(&r) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+}
+
+test "all binary16 values round trip except canonicalized NaNs" {
+    for i in 0..65536 {
+        let word = floatWord(halfValue(i as u32))
+        var want = i as u64
+        if (i & 0x7fff) > 0x7c00 {
+            want = HalfNaN
+        }
+        assert(word.ai == InfoHalf && word.bits == want)
+    }
+    assert(halfValue(1) == math.f32_from_bits(0x33800000) as f64)
+    assert(halfValue(0x7bff) == 65504.0)
+}
+
+test "reject overlong arguments, wide floats and noncanonical NaNs" {
+    let bad: [12][]u8 = [b"\x18\x00", b"\x39\x00\xff", b"\x1a\x00\x00\xff\xff", b"\x1b\x00\x00\x00\x00\xff\xff\xff\xff", b"\x58\x00", b"\x78\x01a", b"\x98\x00", b"\xb8\x00", b"\xf9\xfe\x00", b"\xfa\x3f\x80\x00\x00", b"\xfb\x3f\xf0\x00\x00\x00\x00\x00\x00", b"\xfa\x7f\xc0\x00\x00"]
+    for data in bad {
+        assert(match Validate(data) {
+            CborErr.NonCanonical => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "canonical maps compare encoded bytes including compound keys" {
+    assert(match Validate(b"\xa2\x18\x64\x00\x20\x00") {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"\xa2\x81\x01\x80\x81\x02\xa0") {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"\xa2\x81\x01\x80\x81\x01\xa0") {
+        CborErr.NonCanonical => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"\xa2\x20\x00\x18\x64\x00") {
+        CborErr.NonCanonical => true,
+        _ => false,
+    }
+    )
+    var out: [8]u8
+    var w = NewEncoder(out[..])
+    WriteMap(&mut w, 2)
+    for _i in 0..2 {
+        WriteUint(&mut w, 0)
+        WriteNull(&mut w)
+    }
+    assert(match Written(&w) {
+        CborErr.NonCanonical => true,
+        _ => false,
+    }
+    )
+}
+
+test "reject indefinite, reserved, tagged and malformed items" {
+    let bad: [9][]u8 = [b"\x5f", b"\x7f", b"\x9f\xff", b"\xbf\xff", b"\xff", b"\x1c", b"\xc0\x01", b"\xf8\x14", b"\xf8\x1f"]
+    for data in bad {
+        assert(match Validate(data) {
+            CborErr.Syntax => true,
+            _ => false,
+        }
+        )
+    }
+    var out: [4]u8
+    var w = NewEncoder(out[..])
+    WriteSimple(&mut w, 24)
+    WriteNull(&mut w)
+    assert(match Written(&w) {
+        CborErr.Syntax => true,
+        _ => false,
+    }
+    )
+}
+
+test "reject invalid text in both directions" {
+    let bad: [3][]u8 = [b"\x62\xc0\x80", b"\x63\xed\xa0\x80", b"\x64\xf4\x90\x80\x80"]
+    for data in bad {
+        assert(match Validate(data) {
+            CborErr.Utf8 => true,
+            _ => false,
+        }
+        )
+        var out: [8]u8
+        var w = NewEncoder(out[..])
+        WriteText(&mut w, data[1..])
+        assert(match Written(&w) {
+            CborErr.Utf8 => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "reject short reads, short writes, incomplete containers and trailing bytes" {
+    let bad: [8][]u8 = [b"", b"\x18", b"\x43ab", b"\xa1\x00", b"\x81\x81", b"\xfb\x00", b"\x7b\xff\xff\xff\xff\xff\xff\xff\xff", b"\xbb\xff\xff\xff\xff\xff\xff\xff\xff"]
+    for data in bad {
+        assert(match Validate(data) {
+            CborErr.End => true,
+            _ => false,
+        }
+        )
+    }
+    assert(match Validate(b"\x81\x00\x00") {
+        CborErr.Trailing => true,
+        _ => false,
+    }
+    )
+    var out: [3]u8
+    var w = NewEncoder(out[..])
+    WriteArray(&mut w, 1)
+    assert(match Written(&w) {
+        CborErr.End => true,
+        _ => false,
+    }
+    )
+    WriteText(&mut w, b"a")
+    assert((Written(&w) ?? b"").len == out.len)
+    WriteNull(&mut w)
+    assert(match Written(&w) {
+        CborErr.Short => true,
+        _ => false,
+    }
+    )
+    var small = NewEncoder(out[..])
+    WriteText(&mut small, b"abc")
+    assert(small.pos == 0)
+    assert(match Written(&small) {
+        CborErr.Short => true,
+        _ => false,
+    }
+    )
+}
+
+test "nesting limit counts empty containers" {
+    var out: [65]u8
+    var w = NewEncoder(out[..])
+    for _i in 0..64 {
+        WriteArray(&mut w, 1)
+    }
+    WriteMap(&mut w, 0)
+    assert(match Written(&w) {
+        CborErr.Depth => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(out[1..]) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+    out[64] = 0
+    assert(match Validate(out[..]) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+}
+
+test "positive uint width boundaries 65535 and 4294967295" {
+    var out: [16]u8
+    var w = NewEncoder(out[..])
+    WriteArray(&mut w, 2)
+    WriteUint(&mut w, 65535)
+    WriteUint(&mut w, 4294967295)
+    let encoded = Written(&w) ?? b""
+    assert(encoded.len == 9)
+    assert(encoded[1] == 0x19 && encoded[2] == 0xff && encoded[3] == 0xff)
+    assert(encoded[4] == 0x1a && encoded[5] == 0xff && encoded[6] == 0xff && encoded[7] == 0xff && encoded[8] == 0xff)
+    var dec = NewDecoder(encoded)
+    assert((Next(&mut dec) ?? Item.{  }).arg == 2)
+    assert((Next(&mut dec) ?? Item.{  }).arg == 65535)
+    assert((Next(&mut dec) ?? Item.{  }).arg == 4294967295)
+    assert(match Finish(&dec) {
+        Result.Ok => true,
+        _ => false,
+    }
+    )
+}
