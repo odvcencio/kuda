@@ -1,0 +1,110 @@
+pkg selena_compiler
+
+import std.json
+
+const (
+    testGraph: str = """
+        // The consumer appears first. Only the lighting pass can be cached.
+        @budget(maxSide=256, vram=1MiB, commands=2048)
+        graph Studio(size: uvec2) {
+            uniform view: sky
+            resource hdr: texture2d(rgba16float, size)
+            pass show = post tone(view, selScene: hdr) -> color(swapchain)
+            pass light = once render sky(view) -> color(hdr) clear(2, 1/4, 0, 1)
+        }
+        """
+    testSky: str = """
+        material Day kind screen {
+            render { blend opaque depth off }
+            output value: vec4
+            surface(screen) -> Fragment { return Fragment(vec4(1.0)) }
+        }
+        """
+    testTone: str = """
+        material Tone kind post {
+            surface(screen) -> color { return sceneColor(screen.uv).rgb }
+        }
+        """
+)
+
+test "graph source discovery links typed shaders and emits ordered JSON including physical slot zero" {
+    var shaders: [2]GraphShader
+    var out: GraphOutput
+    assert(IsGraph(testGraph) && !IsGraph(testSky) && !IsGraph(testTone))
+    assert(GraphSources(testGraph, shaders[..1], &mut out) == 0 && out.messageBytes > 0)
+    assert(GraphSources(testGraph, shaders[..], &mut out) == 2)
+    assert(shaders[0].alias == "tone" && shaders[1].alias == "sky")
+    shaders[0].source = testTone
+    shaders[1].source = testSky
+    shaders[1].material = "Day"
+    shaders[1].target = "rgba16float"
+    assert(CompileGraph(testGraph, shaders[..], &mut out))
+    assert(out.messageBytes == 0 && out.failedShader == 0 && out.line == 0)
+    assert(out.passCount == 2 && out.onceCount == 1 && out.programCount == 2)
+    assert(out.order[0] == 1 && out.order[1] == 0 && out.needs[0] == 2 && out.needs[1] == 0)
+    assert(out.targetCount == 1 && out.targetBytes == 524288 && out.bufferBytes == 0)
+    assert(out.firstCommands > out.nextCommands && out.firstCommands < out.frameBytes && out.slots > 0)
+    let plan = out.plan[..out.planBytes].as_str()
+    assert(out.planBytes > 0 && json.SkipValue(plan.bytes(), 0) == out.planBytes)
+    assert(plan.contains("\"physical\":0") && plan.contains("\"plan\":\"sky/plan.json\""))
+    assert(plan.contains("\"clear\":[2.0,0.25,0.0,1.0]") && plan.contains("\"needs\":[1]"))
+    assert(plan.contains("\"binding\":1,\"writable\":false,\"texture\":\"hdr\",\"samplerBinding\":2,\"metalIndex\":0"))
+}
+
+test "graph failures clear prior results and distinguish child shader errors from pass errors" {
+    var shaders = [GraphShader.{ alias: "sky", source: testSky }, GraphShader.{ alias: "tone", source: testTone }]
+    var out: GraphOutput
+    assert(CompileGraph(testGraph, shaders[..], &mut out))
+    assert(!CompileGraph(testGraph, shaders[..1], &mut out))
+    assert(out.line == 6 && out.message[0..out.messageBytes].as_str().contains("missing shader"))
+    assert(out.failedShader == 0 && out.planBytes == 0 && out.passCount == 0 && out.needs[0] == 0 && out.order[0] == 0)
+    assert(out.targetBytes == 0 && out.frameBytes == 0 && out.slots == 0)
+    shaders[1].source = "material Broken {\n surface(g) -> color { return unknown } }"
+    assert(!CompileGraph(testGraph, shaders[..], &mut out))
+    assert(out.line == 2 && out.failedShader == 2 && out.message[0..out.messageBytes].as_str().starts_with("tone:"))
+    shaders[1].source = testTone
+    shaders[1].alias = "sky"
+    assert(!CompileGraph(testGraph, shaders[..], &mut out) && out.failedShader == 0)
+    shaders[1].alias = "tone"
+    shaders[1].target = "rgba16float"
+    assert(!CompileGraph(testGraph, shaders[..], &mut out) && out.line == 6)
+    shaders[1].target = ""
+    assert(CompileGraph(testGraph, shaders[..], &mut out) && out.line == 0)
+}
+
+test "graph syntax bounds declarations before shader lookup" {
+    var invalid: [9]str
+    invalid[0] = "graph A(size:uvec2) {}"
+    invalid[1] = "graph a(size:uvec2) { uniform view: paint }"
+    invalid[2] = "@budget(vram=0MiB) graph A(size:uvec2) {}"
+    invalid[3] = "graph A(size:uvec2) { uniform view: paint pass view=render paint(view) -> color(swapchain) }"
+    invalid[4] = "graph A(size:uvec2) { uniform view: paint pass draw=render paint(view) -> color(swapchain) clear(1.1,0,0,1) }"
+    invalid[5] = "graph A(size:uvec2) { uniform view: paint pass draw=render paint(view) -> color(swapchain) clear(0,0,0,1/0) }"
+    invalid[6] = "graph A(size:uvec2) { uniform view: paint pass draw=compute paint.run(frame:view) dispatch(1,1,tiles(2)) }"
+    invalid[7] = "graph A(size:uvec2) { uniform view: paint pass draw=render paint(view) -> color(swapchain) } extra"
+    invalid[8] = "graph A(size:uvec2) { uniform view: paint pass draw=render ../file(view) -> color(swapchain) }"
+    var out: GraphOutput
+    var list: [1]GraphShader
+    for s in invalid {
+        assert(GraphSources(s, list[..], &mut out) == 0 && out.line == 1 && out.messageBytes > 0)
+    }
+    var long: [131073]u8
+    assert(!CompileGraph(long[..].as_str(), list[..], &mut out) && out.message[0..out.messageBytes].as_str().contains("128 KiB"))
+}
+
+test "graph buffers enforce the feedback mailbox and 16 MiB allocation limit" {
+    var g: Graph
+    var p = Parser.{ src: "outbox:feedback(u32,16) bins:mapped(vec4,32768) poses:storage(vec4,1048576) phases:history(u32,64) second:feedback(u32,16)" }
+    advance(&mut p)
+    for i in 0..4 {
+        assert(graphBuffer(&mut p, &mut g))
+    }
+    assert(g.buffers[0].feedback && g.buffers[0].history && g.buffers[0].bytes == 64)
+    assert(g.buffers[1].mapped && g.buffers[1].upload && g.buffers[1].bytes == 524288)
+    assert(g.buffers[2].bytes == 16777216 && !g.buffers[2].upload)
+    assert(g.buffers[3].history && !g.buffers[3].upload && g.buffers[3].bytes == 256)
+    assert(!graphBuffer(&mut p, &mut g) && p.problem.contains("only one feedback"))
+    var huge = Parser.{ src: "past:storage(vec4,1048577)" }
+    advance(&mut huge)
+    assert(!graphBuffer(&mut huge, &mut g) && huge.problem.contains("16 MiB"))
+}

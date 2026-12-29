@@ -1,0 +1,270 @@
+pkg selena_compiler
+
+// Exercise translation without going through the descriptor JSON or the
+// file system. The signature must outlive this parser and both emitters.
+func testGraphShaderSource(src: str, mut dst: []mut u8) -> usize {
+    var p: Parser
+    p.src = src
+    var out: ShaderOutput
+    var wgsl = Code.{ data: out.computeWGSL[..] }
+    var render = Code.{ data: out.renderWGSL[..] }
+    var metal = Code.{ data: out.computeMetal[..] }
+    var vertex = Code.{ data: out.renderMetal[..] }
+    if !translate(&mut p, &mut wgsl, &mut render, &mut metal, &mut vertex) {
+        return 0
+    }
+    return graphSignature(dst, &p.shader)
+}
+
+test "graph compute binds named arrays and depth views in shader order with typed fallback uploads" {
+    let src = """
+        compute {
+            struct Frame { reserved: [7]vec4; sun: vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read rows: [8]vec4f;
+            @group(0) @binding(2) textureDepth2d atlas;
+            @group(0) @binding(3) storage read_write instances: []vec4;
+            @workgroup(8) kernel classify(gid: global_invocation_id) {}
+        }
+        """
+    var data: [1024]u8
+    let size = testGraphShaderSource(src, data[..])
+    assert(size > 0)
+    let sig = data[..size].as_bytes()
+    var g = Graph.{ passCount: 1, bufferCount: 3, resourceCount: 2 }
+    g.resources[1] = GraphResource.{ format: "depth32float", external: true }
+    g.buffers[0] = GraphBuffer.{ ty: "vec4", count: 8, bytes: 128 }
+    g.buffers[1] = GraphBuffer.{ ty: "vec4", count: 16, bytes: 256 }
+    g.buffers[2] = GraphBuffer.{ ty: "vec4", count: 8, bytes: 128, upload: true }
+    g.passes[0] = GraphPass.{ kind: "compute", kernel: "classify", uniformField: "frame", inputCount: 3 }
+    g.passes[0].inputs[0] = GraphInput.{ field: "instances", resource: 1 }
+    g.passes[0].inputs[1] = GraphInput.{ field: "rows", resource: 0, fallback: 3 }
+    g.passes[0].inputs[2] = GraphInput.{ field: "atlas", resource: 1, texture: true }
+    assert(checkGraphShader(&mut g, 0, sig))
+    let p = g.passes[0]
+    assert(p.inputs[0].slot == 3 && p.inputs[0].writable)
+    assert(p.inputs[1].slot == 1 && !p.inputs[1].writable)
+    assert(p.inputs[2].slot == 2 && p.inputs[2].sampler == 0 && !p.inputs[2].writable)
+    g.buffers[2].count = 7
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.buffers[2].count = 8
+    g.buffers[0].ty = "vec4u"
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.buffers[0].ty = "vec4"
+    g.buffers[0].count = 4
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.buffers[0].count = 8
+    g.buffers[1].count = 0
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.buffers[1].count = 16
+    g.passes[0].inputs[0].fallback = 3
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.passes[0].inputs[0].fallback = 0
+    g.passes[0].inputs[2].texture = false
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.passes[0].inputs[2].texture = true
+    g.passes[0].kernel = "wrong"
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.passes[0].kernel = "classify"
+    g.passes[0].uniformField = "wrong"
+    assert(!checkGraphShader(&mut g, 0, sig))
+    g.passes[0].uniformField = "frame"
+    assert(checkGraphShader(&mut g, 0, sig))
+}
+
+test "graph signatures accept exact uniform prefixes and reject corrupt slices and mismatched packing" {
+    let renderSource = """
+        material Sky kind screen {
+            param sun: vec4
+            param eye: vec3
+            param gain: float
+            render { blend opaque depth off }
+            output colorOut: vec4
+            surface(screen) -> Fragment { return Fragment(sun) }
+        }
+        """
+    let computeSource = """
+        compute {
+            struct Frame { mvp: mat4; normalMatrix: mat3; sun: vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @workgroup(1) kernel run(gid: global_invocation_id) {}
+        }
+        """
+    var owner: [1024]u8
+    var reader: [1024]u8
+    let n = testGraphShaderSource(renderSource, owner[..])
+    let m = testGraphShaderSource(computeSource, reader[..])
+    assert(n > 0 && m > 0)
+    let a = owner[..n].as_bytes()
+    let b = reader[..m].as_bytes()
+    assert(computeUniformPrefix(a, b) && !computeUniformPrefix(a, a))
+    assert(shaderUniformPrefix(a, a) && !shaderUniformPrefix(b, a))
+    for i in 0..m {
+        assert(!computeUniformPrefix(a, b[..i]))
+    }
+    for i in 0..n {
+        assert(!shaderUniformPrefix(a, a[..i]))
+    }
+    assert(!computeUniformPrefix(a, reader[..m + 1].as_bytes()))
+    let packed = """
+        compute {
+            struct Frame { reserved: [7]vec4; sun: vec4; eye: vec3; gain: float; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @workgroup(1) kernel run(gid: global_invocation_id) {}
+        }
+        """
+    let k = testGraphShaderSource(packed, reader[..])
+    assert(k > 0 && !computeUniformPrefix(a, reader[..k].as_bytes()))
+}
+
+func testGraphMatch(g: &mut Graph, s: &Shader) -> bool {
+    var data: [1024]u8
+    let n = graphSignature(data[..], s)
+    var short: [1024]u8
+    assert(n != 0 && graphSignature(short[..n - 1], s) == 0)
+    g.problem = ""
+    let ok = checkGraphShader(g, 0, data[..n].as_bytes())
+    assert(ok == (g.problem == ""))
+    return ok
+}
+
+test "graph render links external textures by field and keeps depth sampler gaps" {
+    var g = Graph.{ passCount: 1, resourceCount: 5 }
+    g.resources[0].format = "surface"
+    g.resources[1].format = "rgba16float"
+    g.resources[2] = GraphResource.{ format: "depth32float", external: true }
+    g.resources[3] = GraphResource.{ format: "rgba8unorm-srgb", external: true }
+    g.resources[4].format = "depth32float"
+    g.passes[0] = GraphPass.{ kind: "render", depth: 4, colorCount: 1, inputCount: 2 }
+    g.passes[0].colors[0] = 1
+    g.passes[0].inputs[0] = GraphInput.{ field: "paint", resource: 3, texture: true }
+    g.passes[0].inputs[1] = GraphInput.{ field: "atlas", resource: 2, texture: true }
+    var s = Shader.{ kind: "mesh", mesh: true, uniformBytes: 112, textureCount: 2 }
+    s.textures[0] = Field.{ id: "atlas", ty: "textureDepth2d" }
+    s.textures[1] = Field.{ id: "paint", ty: "texture2d" }
+    assert(testGraphMatch(&mut g, &s))
+    let p = g.passes[0]
+    assert(p.indexed && p.inputs[0].slot == 3 && p.inputs[0].sampler == 4)
+    assert(p.inputs[1].slot == 1 && p.inputs[1].sampler == 0)
+    g.passes[0].inputs[1].slot = 11
+    s.textures[1].format = "rgba8unorm"
+    assert(!testGraphMatch(&mut g, &s))
+    assert(g.passes[0].inputs[1].slot == 11)
+    g.resources[3].format = "rgba8unorm"
+    assert(testGraphMatch(&mut g, &s))
+    g.resources[3].external = false
+    assert(!testGraphMatch(&mut g, &s))
+    g.resources[3].external = true
+    g.passes[0].depth = 2
+    assert(!testGraphMatch(&mut g, &s))
+    g.passes[0].depth = 4
+    g.passes[0].inputs[1].resource = 3
+    assert(!testGraphMatch(&mut g, &s))
+    g.passes[0].inputs[1].resource = 2
+    s.textures[0].ty = "textureDepth2dArray"
+    assert(!testGraphMatch(&mut g, &s))
+    g.passes[0] = GraphPass.{ kind: "render", colorCount: 1, inputCount: 8 }
+    s = Shader.{ kind: "screen", textureCount: 8, uniformBytes: 112 }
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    for i in 0..names.len {
+        s.textures[i] = Field.{ id: names[i], ty: "textureDepth2d" }
+        g.passes[0].inputs[i] = GraphInput.{ field: names[i], resource: 2, texture: true }
+    }
+    assert(testGraphMatch(&mut g, &s))
+    assert(g.passes[0].inputs[7].slot == 15 && g.passes[0].inputs[7].sampler == 0)
+    s.textures[7].ty = "texture2d"
+    g.passes[0].inputs[7].resource = 3
+    assert(!testGraphMatch(&mut g, &s))
+}
+
+test "graph indirect draws need one vec4 stream and indexed depth while output locations are contiguous" {
+    var g = Graph.{ passCount: 1, resourceCount: 4 }
+    g.resources[0].format = "surface"
+    g.resources[1].format = "rgba16float"
+    g.resources[2].format = "depth32float"
+    g.resources[3].format = "rgba16float"
+    g.passes[0] = GraphPass.{ kind: "render", colorCount: 2, depth: 2, indirectCount: 2 }
+    g.passes[0].colors[0] = 1
+    g.passes[0].colors[1] = 3
+    var s = Shader.{ kind: "mesh", custom: true, mesh: true, instanceCount: 1, stride: 16, uniformBytes: 112 }
+    s.instances[0].ty = "vec4"
+    s.targets = Targets.{ count: 2, colors: 2 }
+    s.targets.fields[0] = Target.{ ty: "vec4" }
+    s.targets.fields[1] = Target.{ ty: "vec4", location: 1 }
+    assert(testGraphMatch(&mut g, &s) && g.passes[0].indexed)
+    s.targets.fields[1].location = 2
+    assert(!testGraphMatch(&mut g, &s))
+    s.targets.fields[1].location = 1
+    s.stride = 32
+    assert(!testGraphMatch(&mut g, &s))
+    s.stride = 16
+    s.targets.depth = "off"
+    g.passes[0].depth = 0
+    assert(!testGraphMatch(&mut g, &s))
+    s.mesh = false
+    assert(testGraphMatch(&mut g, &s) && !g.passes[0].indexed)
+    s.mesh = true
+    g.passes[0].depth = 2
+    g.passes[0].colorCount = 0
+    s.targets = Targets.{ count: 1, writesDepth: true }
+    s.targets.fields[0] = Target.{ ty: "float", depth: true }
+    assert(testGraphMatch(&mut g, &s))
+    g.passes[0].indirectCount = 0
+    assert(!testGraphMatch(&mut g, &s))
+    g.passes[0].indexCount = 6
+    g.passes[0].instanceLimit = 4
+    assert(testGraphMatch(&mut g, &s))
+    g.passes[0] = GraphPass.{ kind: "post", inputCount: 1, colorCount: 1 }
+    g.passes[0].inputs[0] = GraphInput.{ field: "selScene", resource: 1, texture: true }
+    assert(!testGraphMatch(&mut g, &s))
+    s = Shader.{ kind: "post", uniformBytes: 112, textureCount: 1 }
+    s.textures[0] = Field.{ id: "selScene", ty: "texture2d" }
+    assert(testGraphMatch(&mut g, &s))
+    s.targets.blend = "alpha"
+    assert(!testGraphMatch(&mut g, &s))
+}
+
+test "graph combined stages use distinct uniform layouts and match array fields by name type and count" {
+    let source = """
+        compute {
+            struct Frame { reserved: [7]vec4; lights: [2]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read_write result: []vec4;
+            @workgroup(1) kernel run(gid: global_invocation_id) { result[gid.x] = frame.lights[0]; }
+        }
+        material Sky kind screen {
+            param exposure: float
+            render { blend opaque depth off }
+            output colorOut: vec4
+            surface(screen) -> Fragment { return Fragment(vec4(exposure)) }
+        }
+        """
+    var combined: [1024]u8
+    let n = testGraphShaderSource(source, combined[..])
+    assert(n > 0)
+    let sig = combined[..n].as_bytes()
+    assert(shaderUniformPrefix(sig, sig) && !computeUniformPrefix(sig, sig))
+    var owner = Shader.{ kind: "mesh", mesh: true, uniformBytes: 160, paramCount: 2 }
+    owner.params[0] = Field.{ id: "lights", ty: "vec4", offset: 112, count: 2 }
+    owner.params[1] = Field.{ id: "eye", ty: "vec3", offset: 144 }
+    var data: [1024]u8
+    let size = graphSignature(data[..], &owner)
+    assert(size > 0 && computeUniformPrefix(data[..size].as_bytes(), sig))
+    assert(!shaderUniformPrefix(data[..size].as_bytes(), sig))
+    let changes = [Field.{ id: "other", ty: "vec4", offset: 112, count: 2 }, Field.{ id: "lights", ty: "vec3", offset: 112, count: 2 }, Field.{ id: "lights", ty: "vec4", offset: 112, count: 1 }]
+    for f in changes {
+        owner.params[0] = f
+        owner.params[1].offset = 112 + f.count * 16
+        owner.uniformBytes = owner.params[1].offset + 16
+        let length = graphSignature(data[..], &owner)
+        assert(length > 0 && !computeUniformPrefix(data[..length].as_bytes(), sig))
+    }
+    var graph = Graph.{ passCount: 2, resourceCount: 1, bufferCount: 1 }
+    graph.resources[0].format = "surface"
+    graph.buffers[0] = GraphBuffer.{ ty: "vec4", count: 64, bytes: 1024 }
+    graph.passes[0] = GraphPass.{ kind: "compute", kernel: "run", uniformField: "frame", inputCount: 1 }
+    graph.passes[0].inputs[0] = GraphInput.{ field: "result" }
+    graph.passes[1] = GraphPass.{ kind: "render", colorCount: 1 }
+    assert(checkGraphShader(&mut graph, 0, sig) && checkGraphShader(&mut graph, 1, sig))
+    assert(graph.passes[0].inputs[0].slot == 1 && graph.passes[0].inputs[0].writable)
+}
