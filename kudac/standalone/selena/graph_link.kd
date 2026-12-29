@@ -110,9 +110,10 @@ struct GraphLayouts {
     offsets: [65]usize,
     compute: [64]usize,
     render: [64]usize,
+    native: bool,
 }
 
-func graphStage(item: &GraphShader, index: usize, table: &mut GraphLayouts, out: &mut GraphOutput) -> bool {
+func graphStage(item: &GraphShader, index: usize, table: &mut GraphLayouts, out: &mut GraphOutput, native: &mut NativeGraph, mut data: []mut u8) -> bool {
     var parser: Parser
     parser.src = item.source
     parser.requested = item.material
@@ -131,6 +132,10 @@ func graphStage(item: &GraphShader, index: usize, table: &mut GraphLayouts, out:
     table.offsets[index + 1] = start + n
     table.compute[index] = stage.computeBytes
     table.render[index] = stage.renderBytes
+    if table.native && !storeNativeStage(native, data, item.alias, &parser.shader, &stage) {
+        out.failedShader = index + 1
+        return graphMessage(out, 0, item.alias, "native shader pool exceeds capacity")
+    }
     return true
 }
 
@@ -210,30 +215,39 @@ func graphFailure(g: &Graph, out: &mut GraphOutput) -> bool {
 }
 
 func CompileGraph(src: str, shaders: []GraphShader, out: &mut GraphOutput) -> bool {
-    var g: Graph
-    if !parseGraph(src, &mut g, out) {
+    var native: NativeGraph
+    var scratch: [1]u8
+    return buildGraph(src, shaders, scratch[..0], &mut native, out, false)
+}
+
+func buildGraph(src: str, shaders: []GraphShader, mut data: []mut u8, native: &mut NativeGraph, out: &mut GraphOutput, capture: bool) -> bool {
+    if !parseGraph(src, &mut native.graph, out) {
         return false
     }
     if shaders.len == 0 || shaders.len > 64 {
-        return graphMessage(out, 0, g.id, "expected 1 to 64 shader sources")
+        return graphMessage(out, 0, native.graph.id, "expected 1 to 64 shader sources")
     }
-    var table: GraphLayouts
+    var table = GraphLayouts.{ native: capture }
     for i in 0..shaders.len {
         let alias = shaders[i].alias
         if alias.len == 0 || alias.len > 64 || graphImport(shaders, alias) != i {
             return graphMessage(out, 0, alias, "expected distinct shader aliases")
         }
-        if !graphStage(&shaders[i], i, &mut table, out) {
+        if !graphStage(&shaders[i], i, &mut table, out, native, data) {
             return false
         }
     }
+    return finishGraph(&mut native.graph, shaders, &table, out)
+}
+
+func finishGraph(g: &mut Graph, shaders: []GraphShader, table: &GraphLayouts, out: &mut GraphOutput) -> bool {
     var deps: GraphDependencies
     var formats: [64]u8
-    if !linkGraph(&mut g, shaders, &table) || !validateGraph(&mut g, shaders, formats[..], &mut deps) {
-        return graphFailure(&g, out)
+    if !linkGraph(g, shaders, table) || !validateGraph(g, shaders, formats[..], &mut deps) {
+        return graphFailure(g, out)
     }
     var json = Code.{ data: out.plan[..] }
-    graphPlan(&mut json, &g, &deps, shaders, formats[0..shaders.len])
+    graphPlan(&mut json, g, &deps, shaders, formats[0..shaders.len])
     if json.n >= out.plan.len {
         return graphMessage(out, 0, g.id, "graph plan exceeds capacity")
     }
@@ -246,8 +260,8 @@ func CompileGraph(src: str, shaders: []GraphShader, out: &mut GraphOutput) -> bo
     out.bufferBytes = g.bufferBytes
     out.firstCommands = g.firstCommands
     out.nextCommands = g.nextCommands
-    out.frameBytes = graphFrameBytes(&g)
-    out.slots = graphSlots(&g)
+    out.frameBytes = graphFrameBytes(g)
+    out.slots = graphSlots(g)
     for i in 0..g.passCount {
         out.order[i] = g.order[i]
         out.needs[i] = deps.needs[i]

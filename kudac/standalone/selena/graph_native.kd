@@ -1,0 +1,247 @@
+pkg selena_compiler
+
+import (
+    std.text
+    std.wire
+)
+
+// Each import has one entry even when a graph uses both of its stages.
+// Offsets address caller-owned bytes. A zero length means no such stage.
+// lengthSlots[b] names the Metal constant for an unsized storage array
+// at binding b. Fixed arrays, uniforms and textures leave that slot zero.
+struct NativeStage {
+    alias: str,
+    computeOffset: usize,
+    computeBytes: usize,
+    renderOffset: usize,
+    renderBytes: usize,
+    entryOffset: usize,
+    entryBytes: usize,
+    defaultOffset: usize,
+    uniformBytes: usize,
+    width: usize,
+    height: usize,
+    depth: usize,
+    lengthSlots: [8]usize,
+    vertices: str,
+    blend: str,
+    depthMode: str,
+}
+
+// The schedule and binding tables use declaration indices. Stage indices
+// refer to the caller's import order, independent of execution order.
+struct NativeGraph {
+    graph: Graph,
+    stages: [64]NativeStage,
+    stageCount: usize,
+    bytes: usize,
+    passStages: [64]usize,
+    uniformStages: [64]usize,
+}
+
+// A mat4 occupies four columns and a mat3 occupies three padded columns.
+// Start native renders with identity transforms. Compute-only uniform
+// blocks may instead reserve these seven vectors for the application.
+func nativeTransforms(mut block: []mut u8) -> bool {
+    for i in 0..7 {
+        let row = if i < 4 {
+            i
+        } else {
+            i - 4
+        }
+        var w = wire.NewByteWriter(block[i * 16 + row * 4..])
+        if !wire.WriteF32LE(&mut w, 1.0) {
+            return false
+        }
+    }
+    return true
+}
+
+func storeNativeStage(native: &mut NativeGraph, mut data: []mut u8, alias: str, s: &Shader, code: &ShaderOutput) -> bool {
+    var stage = NativeStage.{ alias: alias, vertices: graphVertices(s), blend: targetBlend(s), depthMode: targetDepth(s) }
+    stage.computeOffset = native.bytes
+    stage.computeBytes = code.kernelBytes
+    stage.renderOffset = stage.computeOffset + stage.computeBytes
+    stage.renderBytes = code.metalBytes
+    stage.entryOffset = stage.renderOffset + stage.renderBytes
+    if s.dispatches == 1 {
+        stage.entryBytes = s.kernels[0].len
+        stage.width = s.widths[0]
+        stage.height = 1
+        stage.depth = 1
+        metalLengthSlots(s, stage.lengthSlots[..])
+    }
+    let end = stage.entryOffset + stage.entryBytes
+    stage.defaultOffset = bindingRound(end, 16)
+    stage.uniformBytes = code.defaultBytes
+    let total = stage.defaultOffset + stage.uniformBytes
+    if total > data.len || native.stageCount >= native.stages.len {
+        return false
+    }
+    text.Put(data, stage.computeOffset, code.computeMetal[..stage.computeBytes])
+    text.Put(data, stage.renderOffset, code.renderMetal[..stage.renderBytes])
+    if stage.entryBytes != 0 {
+        text.Put(data, stage.entryOffset, s.kernels[0].bytes())
+    }
+    for i in end..stage.defaultOffset {
+        data[i] = 0
+    }
+    text.Put(data, stage.defaultOffset, code.defaults[..stage.uniformBytes])
+    if stage.renderBytes != 0 && (stage.uniformBytes < 112 || !nativeTransforms(data[stage.defaultOffset..total])) {
+        return false
+    }
+    native.stages[native.stageCount] = stage
+    native.stageCount += 1
+    native.bytes = total
+    return true
+}
+
+// As with CompileGraph, errors clear the published output. A successful
+// graph borrows names from src and shaders. Keep both and the byte pool
+// alive while using it. The JSON in out is independently owned.
+func CompileNativeGraph(src: str, shaders: []GraphShader, mut data: []mut u8, native: &mut NativeGraph, out: &mut GraphOutput) -> bool {
+    *native = NativeGraph.{  }
+    if !buildGraph(src, shaders, data, native, out, true) {
+        *native = NativeGraph.{  }
+        return false
+    }
+    for i in 0..native.graph.passCount {
+        native.passStages[i] = graphImport(shaders, native.graph.passes[i].shader)
+    }
+    for i in 0..native.graph.uniformCount {
+        native.uniformStages[i] = graphImport(shaders, native.graph.uniforms[i].shader)
+    }
+    return true
+}
+
+// Check the pool before taking any slices. Bound each length before the
+// additions so a corrupted offset or size cannot wrap around.
+func nativeStageRange(stage: &NativeStage, start: usize, end: usize) -> bool {
+    if stage.computeBytes >= 65536 || stage.renderBytes >= 65536 || stage.entryBytes > 63 || stage.uniformBytes < 112 || stage.uniformBytes > 16384 || stage.uniformBytes % 16 != 0 {
+        return false
+    }
+    if stage.computeOffset != start || stage.renderOffset != start + stage.computeBytes || stage.entryOffset != stage.renderOffset + stage.renderBytes {
+        return false
+    }
+    if stage.defaultOffset != bindingRound(stage.entryOffset + stage.entryBytes, 16) || stage.defaultOffset + stage.uniformBytes > end {
+        return false
+    }
+    if stage.computeBytes == 0 {
+        return stage.renderBytes != 0 && stage.entryBytes == 0 && stage.width == 0 && stage.height == 0 && stage.depth == 0
+    }
+    return stage.entryBytes != 0 && stage.width > 0 && stage.width <= 256 && stage.height == 1 && stage.depth == 1
+}
+
+// All references consumed while encoding a frame must be safe to index.
+// The compiler has already checked the shader types and dependencies.
+func nativePassBounds(g: &Graph, p: &GraphPass, owner: usize) -> bool {
+    if graphPassBytes(p) == 0 || p.pipeline > owner || p.materials[0] != p.uniformIndex || p.depth >= g.resourceCount || p.vertexSource > g.bufferCount {
+        return false
+    }
+    for i in 0..p.materialCount {
+        if p.materials[i] >= g.uniformCount {
+            return false
+        }
+    }
+    for i in 0..p.colorCount {
+        if p.colors[i] >= g.resourceCount {
+            return false
+        }
+    }
+    if (p.instanceLimit != 0 || p.indirectCount != 0) && p.instances >= g.bufferCount {
+        return false
+    }
+    if p.indirectCount != 0 {
+        if p.indirectCount > 128 || p.arguments >= g.bufferCount || (p.materialCount != 1 && p.materialCount != p.indirectCount) {
+            return false
+        }
+    } else if p.materialCount != 1 {
+        return false
+    }
+    for i in 0..p.inputCount {
+        let input = p.inputs[i]
+        if input.texture {
+            if input.resource == 0 || input.resource >= g.resourceCount || input.fallback != 0 {
+                return false
+            }
+        } else if input.resource >= g.bufferCount || input.fallback > g.bufferCount {
+            return false
+        }
+        if p.kind == "compute" {
+            if input.slot == 0 || input.slot > p.inputCount || input.sampler != 0 {
+                return false
+            }
+        } else if !input.texture || input.slot >= 16 || input.slot % 2 != 1 || (input.sampler != 0 && (input.sampler >= 16 || input.sampler != input.slot + 1)) {
+            return false
+        }
+    }
+    return true
+}
+
+// Validate storage ranges and stage lookups at the native boundary.
+// This does not recompile the sources or check application uploads.
+func NativeGraphValid(native: &NativeGraph, data: []u8) -> bool {
+    let g = &native.graph
+    let count = native.stageCount
+    if !graphCounts(g) || count == 0 || count > native.stages.len || native.bytes > data.len {
+        return false
+    }
+    var at: usize
+    for i in 0..count {
+        let stage = &native.stages[i]
+        if !nativeStageRange(stage, at, native.bytes) {
+            return false
+        }
+        at = stage.defaultOffset + stage.uniformBytes
+    }
+    if at != native.bytes {
+        return false
+    }
+    for i in 0..g.targetCount {
+        if g.physical[i] == 0 || g.physical[i] >= g.resourceCount || g.resources[g.physical[i]].physical != i {
+            return false
+        }
+    }
+    for i in 1..g.resourceCount {
+        if !g.resources[i].external && g.resources[i].physical >= g.targetCount {
+            return false
+        }
+    }
+    for i in 0..g.uniformCount {
+        let index = native.uniformStages[i]
+        if index >= count || native.stages[index].alias != g.uniforms[i].shader {
+            return false
+        }
+    }
+    var seen: [64]bool
+    for i in 0..g.passCount {
+        let index = native.passStages[i]
+        let p = &g.passes[i]
+        if index >= count || p.shader != native.stages[index].alias || g.order[i] >= g.passCount || seen[g.order[i]] {
+            return false
+        }
+        seen[g.order[i]] = true
+        if !nativePassBounds(g, p, i) {
+            return false
+        }
+        let stage = &native.stages[index]
+        if p.kind == "compute" {
+            if stage.computeBytes == 0 || p.inputCount >= stage.lengthSlots.len || data[stage.entryOffset..stage.entryOffset + stage.entryBytes].as_str() != p.kernel {
+                return false
+            }
+            var next = p.inputCount + 1
+            for binding in 0..stage.lengthSlots.len {
+                let slot = stage.lengthSlots[binding]
+                if slot != 0 {
+                    if binding == 0 || binding > p.inputCount || slot != next {
+                        return false
+                    }
+                    next += 1
+                }
+            }
+        } else if stage.renderBytes == 0 || (p.kind != "render" && p.kind != "post") {
+            return false
+        }
+    }
+    return true
+}
