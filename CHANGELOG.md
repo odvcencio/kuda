@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A caller could take a channel item or a free cell ahead of an older waiter. The default scheduler now admits waiting receivers and senders in order, with separate queues for each direction.
 - Verifying a package after its imports could read child links from a previous syntax tree and stop with a slice bounds error. Hidden nodes and comments now clear their links on reuse.
 - In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.
   - A UDP receive of a task on another thread ends with error 9. It used to run to its time limit.

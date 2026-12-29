@@ -4310,9 +4310,13 @@ tasks, so they have no rings.
 
 The native scheduler has
 128 fiber slots including the entry fiber, and 4,096 with `--io=uring`.
-Buffered scalar channels
-accept capacities of 1 through 256. The supported `alt` form is a single
-timeout arm.
+Buffered scalar channels accept capacities of 1 through 256.
+On the default scheduler, blocked senders take turns in arrival order.
+Blocked receivers have a separate queue. A later caller cannot take the
+next item or free cell from a queued task. Progress requires the worker
+to run the woken task and a matching operation to supply an item or
+free a cell. This gives no time limit. The optional `--io=uring` scheduler
+uses its own handoff policy. The supported `alt` form is a single timeout arm.
 
 ## Core process, descriptor, Unix socket, and cell primitives
 

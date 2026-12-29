@@ -1,6 +1,6 @@
 #!/usr/bin/env -S kuda run
 
-// Regression test for default ppoll runtime wake-up when another task closes
+// Exercise channel handoff and default ppoll wake-up when another task closes
 // a socket descriptor that a task is blocked waiting on (net.read, net.accept,
 // net.poll). Supply the path to the compiler binary.
 var pool: [4194304]u8
@@ -461,8 +461,118 @@ func pollReadyCloseSrc(threads: str, rounds: str, allowPreClose: bool) -> str {
         """)
 }
 
+// On one worker the earlier task parks before the signal recipient can
+// proceed. Reacquiring in that same turn used to jump ahead of the waiter.
+// Repeat past an eight-bit ticket wrap in both directions.
+func handoffSource() -> str {
+    return """
+        pkg main
+
+        func olderReader(ready: chan<u8>, gate: chan<u8>) {
+            ready <- 1
+            let token = <-gate
+            assert(token == 1)
+            gate <- 2
+        }
+
+        func newReader(ready: chan<u8>, gate: chan<u8>) {
+            let started = <-ready
+            gate <- 1
+            let second = <-gate
+            assert(second == 2)
+        }
+
+        func olderWriter(ready: chan<u8>, gate: chan<u8>) {
+            ready <- 1
+            gate <- 2
+            let second = <-gate
+            assert(second == 2)
+        }
+
+        func newWriter(ready: chan<u8>, gate: chan<u8>) {
+            let started = <-ready
+            let first = <-gate
+            assert(first == 1)
+            gate <- 3
+        }
+
+        @budget(threads = 2)
+        func exercise() {
+            let ready = chan<u8>(1)
+            let gate = chan<u8>(1)
+            for i in 0..270 {
+                par {
+                    olderReader(ready, gate)
+                    newReader(ready, gate)
+                }
+                gate <- 1
+                par {
+                    olderWriter(ready, gate)
+                    newWriter(ready, gate)
+                }
+                let last = <-gate
+                assert(last == 3)
+            }
+        }
+
+        @budget(threads = 1)
+        func main() uses /io/stdout:wo {
+            exercise()
+            println("ok")
+        }
+        """
+}
+
+func capacitySource() -> str {
+    return """
+        pkg main
+
+        func produce(queue: chan<u64>, start: u64) {
+            for i in 0..2048 {
+                queue <- start + (i as u64)
+            }
+        }
+
+        func drain(queue: chan<u64>) {
+            var seen: [3]u64
+            for i in 0..6144 {
+                let item = <-queue
+                let stream = (item / 2048) as usize
+                assert(stream < 3 && item % 2048 == seen[stream])
+                seen[stream] += 1
+            }
+            assert(seen[0] == 2048 && seen[1] == 2048 && seen[2] == 2048)
+        }
+
+        @budget(threads = 4)
+        func main() uses /io/stdout:wo {
+            let queue = chan<u64>(256)
+            for i in 0..256 {
+                queue <- i as u64
+            }
+            for i in 0..256 {
+                let x = <-queue
+                assert(x == i as u64)
+            }
+            par {
+                produce(queue, 0)
+                produce(queue, 2048)
+                produce(queue, 4096)
+                drain(queue)
+            }
+            println("ok")
+        }
+        """
+}
+
 func suite(compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var ok = true
+    if !runExpect(compiler, "channel-handoff", handoffSource(), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "channel-capacity", capacitySource(), "ok\n") {
+        ok = false
+    }
     if !runExpect(compiler, "read-close-4", readCloseSrc("4", false), "ok\n") {
         ok = false
     }
