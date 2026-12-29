@@ -48,6 +48,111 @@ func mirHolds(rel: usize, x: usize, y: usize) -> bool {
     }
 }
 
+// IEEE-754 finite constant checks. Non-finite results, -0.0 identities, and
+// divisions by zero stay on hardware so semantics match bit-for-bit.
+func mirFloatBitsFinite(ty: usize, bits: usize) -> bool {
+    if ty == F64 {
+        return ((bits >> 52) & 0x7ff) != 0x7ff
+    }
+    return (((bits & 0xffffffff) >> 23) & 0xff) != 0xff
+}
+
+func mirFloatBitsZero(ty: usize, bits: usize) -> bool {
+    if ty == F64 {
+        return (bits & 0x7fffffffffffffff) == 0
+    }
+    return (bits & 0x7fffffff) == 0
+}
+
+func mirFoldsFloat(op: usize, ty: usize, x: usize, y: usize) -> bool {
+    if !mirFloatBitsFinite(ty, x) || !mirFloatBitsFinite(ty, y) {
+        return false
+    }
+    if op == MDiv && mirFloatBitsZero(ty, y) {
+        return false
+    }
+    if ty == F64 {
+        let a = math.f64_from_bits(x as u64)
+        let b = math.f64_from_bits(y as u64)
+        var r: f64 = 0.0
+        if op == MAdd {
+            r = a + b
+        } else if op == MSub {
+            r = a - b
+        } else if op == MMul {
+            r = a * b
+        } else if op == MDiv {
+            r = a / b
+        } else {
+            return false
+        }
+        let bits = math.f64_bits(r) as usize
+        if !mirFloatBitsFinite(F64, bits) {
+            return false
+        }
+        mirFolded = bits
+        return true
+    }
+    let a = math.f32_from_bits((x & 0xffffffff) as u32)
+    let b = math.f32_from_bits((y & 0xffffffff) as u32)
+    var r: f32 = 0.0f32
+    if op == MAdd {
+        r = a + b
+    } else if op == MSub {
+        r = a - b
+    } else if op == MMul {
+        r = a * b
+    } else if op == MDiv {
+        r = a / b
+    } else {
+        return false
+    }
+    let bits = math.f32_bits(r) as usize
+    if !mirFloatBitsFinite(F32, bits) {
+        return false
+    }
+    mirFolded = bits
+    return true
+}
+
+func mirFoldsFloatCmp(rel: usize, ty: usize, x: usize, y: usize) -> bool {
+    if !mirFloatBitsFinite(ty, x) || !mirFloatBitsFinite(ty, y) {
+        return false
+    }
+    if ty == F64 {
+        let a = math.f64_from_bits(x as u64)
+        let b = math.f64_from_bits(y as u64)
+        let ok = match rel {
+            4 => a == b,
+            5 => a != b,
+            2 => a < b,
+            7 => a > b,
+            6 => a <= b,
+            _ => a >= b,
+        }
+        mirFolded = 0
+        if ok {
+            mirFolded = 1
+        }
+        return true
+    }
+    let a = math.f32_from_bits((x & 0xffffffff) as u32)
+    let b = math.f32_from_bits((y & 0xffffffff) as u32)
+    let ok = match rel {
+        4 => a == b,
+        5 => a != b,
+        2 => a < b,
+        7 => a > b,
+        6 => a <= b,
+        _ => a >= b,
+    }
+    mirFolded = 0
+    if ok {
+        mirFolded = 1
+    }
+    return true
+}
+
 // The result of op on two numbers, in mirFolded. A division by zero has none.
 func mirFolds(op: usize, ty: usize, x: usize, y: usize) -> bool {
     let t = mirPlainType(ty)
@@ -187,11 +292,43 @@ func mirBetter(i: usize) -> usize {
     if op == MCmp {
         return mirCompared(i)
     }
+    if op == MFcmp {
+        let a = insts[i].a
+        let b = insts[i].b
+        if insts[a].op == MConst && insts[b].op == MConst && insts[a].ty == insts[b].ty && floating(insts[a].ty) {
+            if mirFoldsFloatCmp(insts[i].s, insts[a].ty, insts[a].n, insts[b].n) {
+                return mirNumberOf(mirFolded)
+            }
+        }
+        return 0
+    }
+    if op == MNeg && floating(insts[i].ty) {
+        let a = insts[i].a
+        if insts[a].op == MConst {
+            var sign: usize = 0x8000000000000000
+            if insts[i].ty == F32 {
+                sign = 0x80000000
+            }
+            return mirLeaf(MConst, insts[i].ty, insts[a].n ^ sign)
+        }
+        if insts[a].op == MNeg && insts[a].ty == insts[i].ty {
+            return insts[a].a
+        }
+        return 0
+    }
     if op == MCheck {
         return mirSettled(i)
     }
     if op == MPick {
         return mirChosen(i)
+    }
+    if op >= MAdd && op <= MDiv && floating(insts[i].ty) {
+        let a = insts[i].a
+        let b = insts[i].b
+        if insts[a].op == MConst && insts[b].op == MConst && mirFoldsFloat(op, insts[i].ty, insts[a].n, insts[b].n) {
+            return mirLeaf(MConst, insts[i].ty, mirFolded)
+        }
+        return 0
     }
     if op < MAdd || op > MShr || floating(insts[i].ty) {
         return 0
