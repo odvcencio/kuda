@@ -266,6 +266,7 @@ func fdWait(fd: i32, events: u64, until: u64) -> !void {
     requests[current] = (fd as u32 as u64) | (events << 32)
     deadline[current] = until
     expired[current] = false
+    ioErr[current] = 0
     state[current] = StateIO
     if events == 4 {
         watch(fd, WriteFilter)
@@ -276,11 +277,19 @@ func fdWait(fd: i32, events: u64, until: u64) -> !void {
     acquire()
     let wasClosed = closed[current]
     let wasExpired = expired[current]
+    let wasErr = ioErr[current]
+    ioErr[current] = 0
     if wasClosed || hasClosingLocked(key) {
         clearLeaseLocked(key)
         release()
         quantum = 0
         fail ErrBadFD
+    }
+    if wasErr != 0 {
+        clearLeaseLocked(key)
+        release()
+        quantum = 0
+        fail wasErr
     }
     if wasExpired {
         clearLeaseLocked(key)
@@ -310,6 +319,7 @@ func waitIO(fd: i32, events: u64, until: u64) -> !void {
     requests[current] = (fd as u32 as u64) | (events << 32)
     deadline[current] = until
     expired[current] = false
+    ioErr[current] = 0
     state[current] = StateIO
     if events == 4 {
         watch(fd, WriteFilter)
@@ -320,12 +330,17 @@ func waitIO(fd: i32, events: u64, until: u64) -> !void {
     acquire()
     let wasClosed = closed[current] || hasClosingLocked(key)
     let wasExpired = expired[current]
+    let wasErr = ioErr[current]
     activeFDPlus1[current] = 0
     closed[current] = false
     expired[current] = false
+    ioErr[current] = 0
     release()
     if wasClosed {
         fail ErrBadFD
+    }
+    if wasErr != 0 {
+        fail wasErr
     }
     if wasExpired {
         fail ErrTimedOut
@@ -415,7 +430,14 @@ func noted(i: usize, e: &Event, bits: u64) {
     let start = i * 256
     for j in start..start + lengths[i] {
         if (batches[j] as u32 as u64) == e.ident {
-            batches[j] |= news << 48
+            if ((batches[j] >> 48) & PollNval) != 0 {
+                continue
+            }
+            if news == PollNval {
+                batches[j] = (batches[j] & PollEntryMask) | (PollNval << 48)
+            } else {
+                batches[j] |= news << 48
+            }
             state[i] = 1
         }
     }
@@ -426,6 +448,9 @@ func noted(i: usize, e: &Event, bits: u64) {
 // Nobody asks for POLLERR, POLLHUP and POLLNVAL.
 func answer(entry: u64) -> u16 {
     let known = entry >> 48
+    if (known & PollNval) != 0 {
+        return PollNval as u16
+    }
     let asked = (entry >> 32) & 65535
     var bits: u64 = 0
     if (known & (1 | ReadEnd)) != 0 {
@@ -548,10 +573,20 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
         for i in 0..fds.len {
             snap[i] = batches[start + i]
         }
-        lengths[current] = 0
+        // Keep lengths[current] set across ask() so a concurrent Close(fd)
+        // still marks batches[start + i] with PollNval before we release.
         release()
         let over = ticks() >= until
         ask(snap[0..fds.len], over && wasExpired)
+        acquire()
+        for i in 0..fds.len {
+            let fd = fds[i]
+            if ((batches[start + i] >> 48) & PollNval) != 0 || (fd >= 0 && hasClosingLocked((fd as u32) + 1)) {
+                snap[i] = (snap[i] & PollEntryMask) | (PollNval << 48)
+            }
+        }
+        lengths[current] = 0
+        release()
         var ready: usize = 0
         for i in 0..fds.len {
             out[i] = answer(snap[i])
