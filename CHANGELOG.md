@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- A tape that a program built with `--tape` records no longer holds the whole environment. It keeps only the variables that the program names in a call `os.env("NAME")`, in its own functions, its packages or the runtime. Tapes are made to be sent to someone else, and every tape so far held all variables of the shell, with their keys and passwords, even if the program read none. Tapes that you already have still hold them: `kuda tape list` now prints their names.
+  - A program that computes a name, as in `os.env(os.argv(1))`, no longer builds with `--tape` alone. The message names the file and the line. Add `--tape-env=NAME,...` to keep the variables with these names, or `--tape-env=all` to keep the whole environment as before.
+  - In a tape build `os.env` finds the kept variables and no others, so a recording and its replay agree. A child of `proc.run` or `proc.spawn` still gets the whole environment.
+  - `kuda tape list` prints the number of arguments, the number of variables and their names for event 0, and never a value. A trace (`KUDA_REPLAY_TRACE`) starts with the same line.
+  - A variable that the program names is on the tape with its value, also if it is a password. So is what the program reads from a file or from the output of a child. Look at a tape before you send it.
+  - The format of a tape is the same. Old tapes replay as before, and a program built without `--tape` has the same bytes. A program built with it is about 2.3 KB larger on Linux.
+
 ### Added
 
 - `kuda verify --protocol` accepts `liveness strong` after a schedule. It checks that each active task returns to idle under strong task fairness.

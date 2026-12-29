@@ -45,16 +45,23 @@ struct TapeFill {
 // 0 passes calls to the kernel, 1 records and 2 replays. It is 0 while the
 // tape itself is at work and in a child after fork.
 var tapeMode: usize
+
 var tapeFile: usize
+
 var tapeCount: usize
+
 var tapeSum: usize
+
 var tapeNow: TapeEvent
+
 var tapeTable: usize
+
 var tapeFill: TapeFill
 
 // The version of the tape and the platform of the recording. A tape of
 // version 1 comes from linux/amd64 and does not say so.
 var tapeVersion: usize
+
 var tapePlatform: usize
 
 // Joins the places of one event. A datagram has at most 65,535 bytes.
@@ -63,8 +70,15 @@ var tapeJoined: [65664]u8
 // The arguments and the environment that the program sees. The layout of
 // tapeWords is that of the stack at process entry.
 var tapeText: [2097152]u8
+
 var tapeFilled: usize
+
 var tapeWords: [262144]usize
+
+// The address of the variables in tapeWords, and of those that a child gets.
+var tapeView: usize
+
+var tapeOutside: usize
 
 // Both steps are one-to-one, so one changed word changes every later sum.
 func tapeMix(sum: usize, x: usize) -> usize {
@@ -345,6 +359,10 @@ func tapeShow(fd: usize, p: usize, n: usize) {
 func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
     let mode = tapeMode
     if mode == 0 {
+        // The program sees the kept variables only, and its child sees all.
+        if n == 59 && c == tapeView {
+            return kernel(n, a, b, tapeOutside, d, e, f)
+        }
         return kernel(n, a, b, c, d, e, f)
     }
     tapeMode = 0
@@ -497,6 +515,7 @@ func tapeStart(stack: usize) -> usize {
     tapePlatform = own
     if record != "" {
         tapeKeep(stack)
+        tapeHide(stack)
         // Write only, create, fail if it exists, close on exec, mode 0600.
         tapeFile = tapeOpen("cannot create the tape ", record, 524481)
         tapeWrote(kernel(1, tapeFile, (&header) as usize, 24, 0, 0, 0), 24)
@@ -568,6 +587,7 @@ func tapeStart(stack: usize) -> usize {
         }
     }
     tapeArrange(argc)
+    tapeView = (&tapeWords) as usize + 16 + argc * 8
     tapeMode = 2
     if record != "" {
         tapeMode = 1
@@ -603,19 +623,40 @@ func tapeOpen(what: str, file: str, flags: usize) -> usize {
     return high as usize
 }
 
-// Copy the strings of the entry stack, without the settings of the tape: a
-// child must not write to this tape.
+// The settings of the tape. A child must not write to this tape.
 func tapeOwn(s: str) -> bool {
     return str_starts_with(s, "KUDA_RECORD=") || str_starts_with(s, "KUDA_REPLAY=") || str_starts_with(s, "KUDA_REPLAY_UNTIL=") || str_starts_with(s, "KUDA_REPLAY_TRACE=") || str_starts_with(s, "KUDA_REPLAY_BREAK=")
 }
 
+// Whether the program can read this variable. The names follow the end of the
+// rules: their number, then the address and the length of each. The number
+// 65535 stands for every name. See kudac/standalone/tape_env.kd. The
+// comparison is that of os_env.
+func tapeNamed(s: str) -> bool {
+    var p = tapeFind(65535) + 32
+    let count = readWord(p)
+    if count == 65535 {
+        return true
+    }
+    for i in 0..count {
+        let name = borrow(readWord(p + 8) + tapeSlide(), readWord(p + 16))
+        if s.len > name.len && s[name.len] == 61 && str_starts_with(s, name) {
+            return true
+        }
+        p += 16
+    }
+    return false
+}
+
+// Copy the arguments from the entry stack, and the variables that the program
+// can read. Nothing else of the environment goes on the tape.
 func tapeKeep(stack: usize) {
     var p = stack + 8
     for part in 0..2 {
         while readWord(p) != 0 {
             let s = cstring(readWord(p))
             p += 8
-            if part == 1 && tapeOwn(s) {
+            if part == 1 && (tapeOwn(s) || !tapeNamed(s)) {
                 continue
             }
             if s.len >= tapeText.len - tapeFilled {
@@ -630,8 +671,25 @@ func tapeKeep(stack: usize) {
     }
 }
 
+// Take the settings of the tape out of the list on the entry stack, which is
+// the environment of a child. The list ends in a zero word.
+func tapeHide(stack: usize) {
+    tapeOutside = stack + 16 + readWord(stack) * 8
+    var from = tapeOutside
+    var to = from
+    while readWord(from) != 0 {
+        let word = readWord(from)
+        from += 8
+        if !tapeOwn(cstring(word)) {
+            tapeStoreBytes(to, word, 8)
+            to += 8
+        }
+    }
+    tapeStoreBytes(to, 0, 8)
+}
+
 func tapeTooLarge() {
-    tapeSay("the arguments and the environment are too large for a tape")
+    tapeSay("the arguments and the environment variables that this program reads are too large for a tape")
     tapeStop()
 }
 
