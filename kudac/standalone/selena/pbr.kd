@@ -1,0 +1,155 @@
+pkg selena_compiler
+
+// On-demand PBR BRDF, clearcoat, roughness-attenuated Fresnel rim, and AgX
+// Punch tonemapper intrinsics. Emits 0 bytes when unreferenced in a shader.
+// Keep helpers before callers so librarySelection resolves transitive deps.
+func pbrFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> bool {
+    let f0_fn = """
+        selPbrFresnel(cosTheta: float, f0: vec3) -> vec3 {
+            let t = 1.0-saturate(cosTheta)
+            let t2 = t*t
+            return f0+(vec3(1.0)-f0)*(t2*t2*t)
+        }
+        """
+    let ggx_fn = """
+        selPbrGgxD(nh: float, a2: float) -> float {
+            let d = nh*nh*(a2-1.0)+1.0
+            return a2/max(3.14159265*d*d,0.000001)
+        }
+        """
+    let smith_fn = """
+        selPbrSmithG1(ndotx: float, k: float) -> float {
+            return ndotx/max(ndotx*(1.0-k)+k,0.000001)
+        }
+        """
+    let direct_fn = """
+        pbrDirect(n: vec3, v: vec3, l: vec3, albedo: vec3, metallic: float, roughness: float) -> vec3 {
+            let nn = normalize(n)
+            let vn = normalize(v)
+            let ln = normalize(l)
+            let nl = max(dot(nn,ln),0.0)
+            if nl <= 0.0 { return vec3(0.0) }
+            let nv = max(dot(nn,vn),0.0001)
+            let hv = vn+ln
+            let hlen = length(hv)
+            var hn = nn
+            if hlen > 0.000001 { hn = hv/hlen }
+            let nh = saturate(dot(nn,hn))
+            let vh = saturate(dot(vn,hn))
+            let m = saturate(metallic)
+            let r = clamp(roughness,0.04,1.0)
+            let a = r*r
+            let a2 = a*a
+            let d = selPbrGgxD(nh,a2)
+            let r1 = r+1.0
+            let k = (r1*r1)*0.125
+            let g = selPbrSmithG1(nl,k)*selPbrSmithG1(nv,k)
+            let base = max(albedo,vec3(0.0))
+            let f0 = mix(vec3(0.04),base,m)
+            let f = selPbrFresnel(vh,f0)
+            let spec = (f*(d*g))/max(4.0*nl*nv,0.0001)
+            let kd = (vec3(1.0)-f)*(1.0-m)
+            let diff = kd*base*0.31830989
+            return (diff+spec)*nl
+        }
+        """
+    let coat_fn = """
+        pbrClearcoat(n: vec3, v: vec3, l: vec3, coatWeight: float, coatRoughness: float) -> float {
+            let w = saturate(coatWeight)
+            if w <= 0.0 { return 0.0 }
+            let nn = normalize(n)
+            let vn = normalize(v)
+            let ln = normalize(l)
+            let nl = max(dot(nn,ln),0.0)
+            if nl <= 0.0 { return 0.0 }
+            let nv = max(dot(nn,vn),0.0001)
+            let hv = vn+ln
+            let hlen = length(hv)
+            var hn = nn
+            if hlen > 0.000001 { hn = hv/hlen }
+            let nh = saturate(dot(nn,hn))
+            let vh = saturate(dot(vn,hn))
+            let r = clamp(coatRoughness,0.04,1.0)
+            let a = r*r
+            let a2 = a*a
+            let d = selPbrGgxD(nh,a2)
+            let k = a*0.5
+            let g = selPbrSmithG1(nl,k)*selPbrSmithG1(nv,k)
+            let t = 1.0-vh
+            let t2 = t*t
+            let f = 0.04+0.96*(t2*t2*t)
+            return (w*d*g*f*nl)/max(4.0*nl*nv,0.0001)
+        }
+        """
+    let rim_fn = """
+        pbrFresnelRim(n: vec3, v: vec3, color: vec3, power: float, roughness: float) -> vec3 {
+            let nn = normalize(n)
+            let vn = normalize(v)
+            let nv = saturate(dot(nn,vn))
+            let pw = max(power,0.1)
+            let r = saturate(roughness)
+            let fres = pow(max(1.0-nv,0.0),pw)*(1.0-r*0.65)
+            return max(color,vec3(0.0))*fres
+        }
+        """
+    let agx_poly_fn = """
+        selAgxSigmoid(x: vec3) -> vec3 {
+            let x2 = x*x
+            let x4 = x2*x2
+            return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+0.4298*x2+0.1191*x-0.00232
+        }
+        """
+    // Troy Sobotka AgX Punch tonemapper (explicit row dots keep WGSL & Metal identical).
+    let agx_fn = """
+        toneAgX(linearRgb: vec3) -> vec3 {
+            let c0 = max(linearRgb,vec3(0.0))
+            let inset = vec3(
+                dot(c0,vec3(0.84247906,0.07843360,0.07922375)),
+                dot(c0,vec3(0.04232824,0.87846864,0.07916613)),
+                dot(c0,vec3(0.04237565,0.07843360,0.87914297))
+            )
+            let lo = vec3(max(inset.x,0.0000000001),max(inset.y,0.0000000001),max(inset.z,0.0000000001))
+            let lg = clamp((log2(lo)+vec3(12.47393))/16.5,vec3(0.0),vec3(1.0))
+            let mid = max(selAgxSigmoid(lg),vec3(0.0))
+            let pwr = pow(mid,vec3(1.35))
+            let luma = dot(pwr,vec3(0.2126,0.7152,0.0722))
+            let punch = max(vec3(luma)+(pwr-vec3(luma))*1.4,vec3(0.0))
+            let outset = vec3(
+                dot(punch,vec3(1.19687900,-0.09802088,-0.09902974)),
+                dot(punch,vec3(-0.05289685,1.15190313,-0.09896118)),
+                dot(punch,vec3(-0.05297163,-0.09804345,1.15107367))
+            )
+            let pos = max(outset,vec3(0.0))
+            return clamp(pow(pos,vec3(2.2)),vec3(0.0),vec3(1.0))
+        }
+        """
+    let defs = [f0_fn, ggx_fn, smith_fn, direct_fn, coat_fn, rim_fn, agx_poly_fn, agx_fn]
+    let selected = librarySelection(scope, defs[..])
+    for i in 0..defs.len {
+        if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func pbrChecks() -> bool {
+    let full = """
+        material Steel {
+            surface(geo) -> color {
+                let n = normalize(geo.worldNormal)
+                let v = vec3(0.0,0.0,1.0)
+                let l = normalize(vec3(0.4,0.8,0.6))
+                let d = pbrDirect(n,v,l,vec3(0.8,0.7,0.6),0.9,0.28)
+                let c = pbrClearcoat(n,v,l,0.6,0.18)
+                let r = pbrFresnelRim(n,v,vec3(1.0,0.6,0.2),3.0,0.28)
+                return toneAgX(d+vec3(c)+r)
+            }
+        }
+        """
+    let rim_only = "material Rim { surface(g) -> color { return pbrFresnelRim(g.worldNormal,vec3(0.0,0.0,1.0),vec3(1.0),3.0,0.2) } }"
+    let unused = "material Plain { surface(g) -> color { return vec3(0.5) } }"
+    let own = "fn toneAgX(x: vec3) -> vec3 { return x } material Own { surface(g) -> color { return toneAgX(vec3(0.5)) } }"
+    let bad = "material Bad { surface(g) -> color { return toneAgX(g.uv) } }"
+    return sample(full, false, 12288, "fn pbrDirect(", "volumeSource") && sample(full, true, 12288, "float3 toneAgX(", "volumeSource") && sample(rim_only, false, 4096, "fn pbrFresnelRim(", "pbrDirect") && sample(unused, false, 4096, "@fragment", "pbrDirect") && sample(unused, false, 4096, "@fragment", "toneAgX") && sample(own, false, 4096, "fn toneAgX(v_x", "selAgxSigmoid") && sample(bad, true, 4096, "", "")
+}
