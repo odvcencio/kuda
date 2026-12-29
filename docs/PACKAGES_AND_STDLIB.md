@@ -682,6 +682,20 @@ A program can do the same in memory, without a capability:
 2. Fill in the `source` of each one.
 3. Call `selena.CompileGraph(source, shaders[..count], &mut out)`, and read the plan from `out.plan[..out.planBytes]`. [`examples/selena/graph/main.kd`](../examples/selena/graph/main.kd) is a complete program.
 
+### Run a graph on Apple Silicon
+
+```sh
+kuda run examples/selena/metal -- brooch.png --verify
+```
+
+Use `CompileNativeGraph` to keep the scheduled passes and Metal stages in
+memory. Set the viewport on a `GraphFrame`, supply uploads with named
+`GraphBinding` values and call `RenderGraph` with `/gpu:rw`. The compute
+kernel writes the poses and draw arguments. Both shadow and material passes
+read them on the GPU. A final post pass produces RGBA8 pixels. See
+[running a graph on Metal](SELENA_GRAPHS.md#run-a-graph-on-metal) for a
+complete Kuda program and the frame layout.
+
 ### Build and measure a solid with `std.selena`
 
 This program turns a section around the Z axis and computes the mass of a steel ring:
