@@ -219,19 +219,19 @@ extern "windows" func MapViewOfFile(mapping: usize, access: usize, hi: usize, lo
 extern "windows" func UnmapViewOfFile(addr: usize) -> usize;
 
 func winErr(code: u32) -> i32 {
-    if code == 2 || code == 3 {
+    if code == 2 || code == 3 || code == 15 || code == 53 || code == 67 {
         return 2
     }
     if code == 4 {
         return 24
     }
-    if code == 5 || code == 32 || code == 33 {
+    if code == 5 || code == 32 || code == 33 || code == 225 {
         return 13
     }
     if code == 6 {
         return 9
     }
-    if code == 8 || code == 14 {
+    if code == 8 || code == 14 || code == 1455 {
         return 12
     }
     if code == 17 {
@@ -246,11 +246,24 @@ func winErr(code: u32) -> i32 {
     if code == 80 || code == 183 {
         return 17
     }
-    if code == 87 || code == 123 {
+    if code == 1 || code == 87 || code == 123 || code == 161 {
         return 22
     }
-    if code == 109 {
+    if code == 109 || code == 232 {
         return 32
+    }
+    // Not a program for this machine, and one that needs more rights.
+    if code == 193 || code == 216 {
+        return 8
+    }
+    if code == 740 || code == 1314 {
+        return 1
+    }
+    if code == 50 {
+        return 95
+    }
+    if code == 223 {
+        return 27
     }
     if code == 145 {
         return 39
@@ -302,6 +315,11 @@ func winPath(path: str, mut buf: []mut u16) -> !usize {
         }
     }
     buf[n] = 0
+    // Windows takes 259 units, and more only after \\?\. For a longer path it
+    // says that the file does not exist.
+    if n > 259 && !(buf[0] == 92 && buf[1] == 92 && buf[3] == 92) {
+        fail 36
+    }
     return n
 }
 
@@ -335,8 +353,18 @@ func open(path: str, flags: usize, mode: usize) -> !i32 {
             disposition = 2
         } // CREATE_ALWAYS
     }
+    var more: usize = 0
+    if (flags & 0x200000) != 0 {
+        // O_PATH opens a folder too and asks for no access. With O_NOFOLLOW it
+        // opens a link itself.
+        access = 0
+        more = 0x02000000
+        if (flags & 0x20000) != 0 {
+            more = 0x02200000
+        }
+    }
     // Share reads, writes and replacements, including when a view is live.
-    let file = CreateFileW((&buf[0]) as usize, access, 7, 0, disposition, 0, 0)
+    let file = CreateFileW((&buf[0]) as usize, access, 7, 0, disposition, more, 0)
     if file == 0xffffffffffffffff {
         fail winError()
     }
@@ -474,6 +502,14 @@ func fs_unlink(path: str) {
     let got = winPath(path, buf)
     if got.err == 0 {
         DeleteFileW((&buf[0]) as usize)
+    }
+}
+
+func fs_unlink_checked(path: str) -> !void {
+    var buf: [4096]u16
+    winPath(path, buf)?
+    if (DeleteFileW((&buf[0]) as usize) as u32) == 0 {
+        fail winError()
     }
 }
 
@@ -640,6 +676,387 @@ func fs_list(path: str, mut buf: []mut u8) -> !usize {
                 fail 5
             }
             at += step
+        }
+    }
+}
+
+extern "windows" func GetFileType(file: usize) -> usize;
+
+extern "windows" func GetFileInformationByHandle(file: usize, info: usize) -> usize;
+
+// fstat for fs.mode and for the compiler: the numbers of the volume and of the
+// file, the kind, and the one permission that Windows keeps, to write.
+func sys_5(n: usize, fd: usize, stat: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
+    let file = winHandle(fd)
+    let out = stat as *mut [4]u64
+    out[0] = 0
+    out[1] = 0
+    let kind = GetFileType(file) as u32
+    if kind == 0 {
+        return 0 - (winError() as i64)
+    }
+    if kind != 1 {
+        // A pipe or a device such as NUL.
+        out[3] = 0x21b6
+        if kind == 3 {
+            out[3] = 0x11b6
+        }
+        return 0
+    }
+    // BY_HANDLE_FILE_INFORMATION: 13 words of 32 bits.
+    var info: [13]u32
+    if (GetFileInformationByHandle(file, (&info[0]) as usize) as u32) == 0 {
+        return 0 - (winError() as i64)
+    }
+    out[0] = info[7] as u64
+    out[1] = ((info[11] as u64) << 32) | (info[12] as u64)
+    out[3] = 0x81b6
+    if (info[0] & 1) != 0 {
+        out[3] = 0x8124
+    }
+    if (info[0] & 16) != 0 {
+        out[3] = 0x41ff
+    }
+    if (info[0] & 0x400) != 0 {
+        // Attributes and tag. Only a symbolic link and a junction are links.
+        var tag: [2]u32
+        if (GetFileInformationByHandleEx(file, 9, (&tag[0]) as usize, 8) as u32) != 0 && (tag[1] == 0xa000000cu32 || tag[1] == 0xa0000003u32) {
+            out[3] = 0xa1ff
+        }
+    }
+    return 0
+}
+
+// Child processes. Windows has no fork, so proc.run, proc.spawn and proc.exec
+// replace the ones in process.kd.
+extern "windows" func CreatePipe(input: usize, output: usize, sa: usize, size: usize) -> usize;
+
+extern "windows" func CreateProcessW(path: usize, line: usize, sa: usize, thread: usize, inherit: usize, flags: usize, env: usize, dir: usize, start: usize, info: usize) -> usize;
+
+extern "windows" func ExitProcess(status: usize) -> usize;
+
+extern "windows" func GetExitCodeProcess(process: usize, status: usize) -> usize;
+
+extern "windows" func GetFullPathNameW(path: usize, cap: usize, dest: usize, part: usize) -> usize;
+
+extern "windows" func GetTempFileNameW(dir: usize, prefix: usize, id: usize, dest: usize) -> usize;
+
+extern "windows" func GetTempPathW(cap: usize, dest: usize) -> usize;
+
+extern "windows" func PeekNamedPipe(pipe: usize, buf: usize, size: usize, done: usize, ready: usize, left: usize) -> usize;
+
+extern "windows" func SetHandleInformation(handle: usize, mask: usize, flags: usize) -> usize;
+
+extern "windows" func TerminateProcess(process: usize, status: usize) -> usize;
+
+extern "windows" func WaitForSingleObject(handle: usize, ms: usize) -> usize;
+
+// The command line of a child in UTF-8, as long as the arguments can be on
+// Linux. CommandLineToArgvW splits it into the same arguments again.
+struct WinLine {
+    data: [65536]u8,
+    used: usize,
+}
+
+func lineByte(c: &mut WinLine, b: u8) -> !void {
+    if c.used == c.data.len {
+        fail 7
+    }
+    c.data[c.used] = b
+    c.used += 1
+}
+
+func lineArgument(c: &mut WinLine, s: str) -> !void {
+    if c.used != 0 {
+        lineByte(c, 32)?
+    }
+    var quotes = s.len == 0
+    for b in s {
+        if b == 0 {
+            fail 22
+        }
+        if b == 34 || b == 32 || (b >= 9 && b <= 13) {
+            quotes = true
+        }
+    }
+    if quotes {
+        lineByte(c, 34)?
+    }
+    // A backslash is an ordinary character, except before a quote.
+    var slashes: usize = 0
+    for b in s {
+        if b == 34 {
+            for i in 0..slashes + 1 {
+                lineByte(c, 92)?
+            }
+        }
+        if b == 92 {
+            slashes += 1
+        } else {
+            slashes = 0
+        }
+        lineByte(c, b)?
+    }
+    if quotes {
+        for i in 0..slashes {
+            lineByte(c, 92)?
+        }
+        lineByte(c, 34)?
+    }
+}
+
+// Start a program with three handles as its standard streams and return the
+// handle of its process. The program needs its path, as on Linux.
+func winStart(bin: str, args: []str, input: usize, output: usize, errors: usize) -> !usize {
+    var c: WinLine
+    lineArgument(&mut c, bin)?
+    for i in 0..args.len {
+        lineArgument(&mut c, args[i])?
+    }
+    // With its last zero, a command line has at most 32,767 units.
+    var line: [32767]u16
+    let units = MultiByteToWideChar(65001, 8, (&c.data[0]) as usize, c.used, (&line[0]) as usize, line.len - 1) & 0xffffffff
+    if units == 0 {
+        // ERROR_INSUFFICIENT_BUFFER. Any other error means bad UTF-8.
+        if (GetLastError() as u32) == 122 {
+            fail 7
+        }
+        fail 22
+    }
+    var short: [4096]u16
+    var path: [4096]u16
+    winPath(bin, short)?
+    let size = GetFullPathNameW((&short[0]) as usize, path.len, (&path[0]) as usize, 0) & 0xffffffff
+    if size == 0 {
+        fail winError()
+    }
+    if size >= path.len {
+        fail 36
+    }
+    // Windows starts cmd.exe for a batch file, and cmd.exe splits the command
+    // line by other rules: a part of an argument could run as a command.
+    if size > 3 && path[size - 4] == 46 {
+        let a = path[size - 3] | 32
+        let b = path[size - 2] | 32
+        let last = path[size - 1] | 32
+        if (a == 98 && b == 97 && last == 116) || (a == 99 && b == 109 && last == 100) {
+            fail 8
+        }
+    }
+    // The child inherits each handle with the mark for that. Take it from the
+    // streams of this process, which a parent can have marked.
+    for i in 0..3 {
+        SetHandleInformation(winHandle(i), 1, 0)
+    }
+    SetHandleInformation(input, 1, 1)
+    SetHandleInformation(output, 1, 1)
+    SetHandleInformation(errors, 1, 1)
+    // STARTUPINFOW: the size, STARTF_USESTDHANDLES at byte 60, the handles.
+    var start: [13]usize
+    start[0] = 104
+    start[7] = 0x10000000000
+    start[10] = input
+    start[11] = output
+    start[12] = errors
+    // The handles of the process and its thread, then their numbers.
+    var info: [3]usize
+    if (CreateProcessW((&path[0]) as usize, (&line[0]) as usize, 0, 0, 1, 0, 0, 0, (&start[0]) as usize, (&info[0]) as usize) as u32) == 0 {
+        fail winError()
+    }
+    CloseHandle(info[1])
+    return info[0]
+}
+
+// The status of a child that has ended. For a program that the processor
+// stopped, give the number of Linux: 128 and the number of the signal.
+func winStatus(process: usize) -> !i32 {
+    var status: u32 = 0
+    if (GetExitCodeProcess(process, (&status) as usize) as u32) == 0 {
+        fail winError()
+    }
+    // An access violation or a stack overflow, SIGSEGV on Linux.
+    if status == 0xc0000005 || status == 0xc00000fd {
+        return 139
+    }
+    if status == 0xc000001d {
+        return 132
+    }
+    if status == 0xc0000094 {
+        return 136
+    }
+    // Control-C.
+    if status == 0xc000013a {
+        return 130
+    }
+    return status as i32
+}
+
+func proc_spawn(bin: str, args: []str) -> !i32 {
+    if bin.len == 0 {
+        fail 22
+    }
+    let child = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))?
+    defer CloseHandle(child)
+    WaitForSingleObject(child, 0xffffffff)
+    return winStatus(child)?
+}
+
+// A process cannot replace its program. Wait for the other one and end with
+// its status, all 32 bits of it.
+func proc_exec(bin: str, args: []str) -> !void {
+    if bin.len == 0 {
+        fail 22
+    }
+    let child = winStart(bin, args, winHandle(0), winHandle(1), winHandle(2))?
+    WaitForSingleObject(child, 0xffffffff)
+    var status: u32 = 1
+    GetExitCodeProcess(child, (&status) as usize)
+    ExitProcess(status as usize)
+    fail 127
+}
+
+// The standard input of a child: a file that Windows deletes with its last
+// handle. A pipe could block this process while the child writes.
+func winInput(input: []u8) -> !usize {
+    var name: [260]u16
+    let p = (&name[0]) as usize
+    if input.len == 0 {
+        winPath("NUL", name)?
+        let empty = CreateFileW(p, 0x80000000, 7, 0, 3, 0, 0)
+        if empty == 0xffffffffffffffff {
+            fail winError()
+        }
+        return empty
+    }
+    var dir: [261]u16
+    let size = GetTempPathW(dir.len, (&dir[0]) as usize) & 0xffffffff
+    if size == 0 || size >= dir.len {
+        fail 36
+    }
+    let prefix: [4]u16 = [107, 117, 100, 0]
+    if (GetTempFileNameW((&dir[0]) as usize, (&prefix[0]) as usize, 0, p) as u32) == 0 {
+        fail winError()
+    }
+    // FILE_ATTRIBUTE_TEMPORARY and FILE_FLAG_DELETE_ON_CLOSE.
+    let file = CreateFileW(p, 0xc0000000, 7, 0, 3, 0x04000100, 0)
+    if file == 0xffffffffffffffff {
+        let code = winError()
+        DeleteFileW(p)
+        fail code
+    }
+    var i: usize = 0
+    while i < input.len {
+        let rc = winTransfer(file, (&input[i]) as usize, input.len - i, true)
+        if rc <= 0 {
+            CloseHandle(file)
+            fail 5
+        }
+        i += (rc as usize)
+    }
+    SetFilePointerEx(file, 0, 0, 0)
+    return file
+}
+
+// Read what the child writes until the last writer closes the pipe. A read
+// waits without a limit, so with a deadline first ask what is there.
+func winCapture(child: usize, pipe: usize, buf: []mut u8, count: &mut usize, until: u64) -> !void {
+    var extra: u8
+    var ended = false
+    while true {
+        if until != 0 {
+            if clock_mono_ns() >= until {
+                fail 110
+            }
+            var ready: u32 = 0
+            if (PeekNamedPipe(pipe, 0, 0, 0, (&ready) as usize, 0) as u32) == 0 {
+                let code = GetLastError() as u32
+                if code == 109 {
+                    return
+                }
+                fail winErr(code)
+            }
+            if ready == 0 {
+                // The wait is over at once when the child ends. A child of the
+                // child can still hold the pipe.
+                if ended {
+                    Sleep(1)
+                }
+                ended = (WaitForSingleObject(child, 1) as u32) == 0
+                continue
+            }
+        }
+        var address = (&extra) as usize
+        var space: usize = 1
+        if *count < buf.len {
+            address = (&buf[*count]) as usize
+            space = buf.len - *count
+        }
+        let n = winTransfer(pipe, address, space, false)
+        if n < 0 {
+            fail(0 - n) as i32
+        }
+        if n == 0 {
+            return
+        }
+        if *count == buf.len {
+            fail 75
+        }
+        * count += (n as usize)
+    }
+}
+
+func proc_run(bin: str, args: []str, input: []u8, out: []mut u8, count: &mut usize, timeout: i32) -> !i32 {
+    *count = 0
+    if bin.len == 0 || timeout < 0 {
+        fail 22
+    }
+    let source = winInput(input)?
+    // The end that this process reads and the end that the child writes.
+    var ends: [2]usize
+    if (CreatePipe((&ends[0]) as usize, (&ends[1]) as usize, 0, 65536) as u32) == 0 {
+        let code = winError()
+        CloseHandle(source)
+        fail code
+    }
+    defer CloseHandle(ends[0])
+    var until: u64 = 0
+    if timeout > 0 {
+        until = clock_mono_ns() + (timeout as u64) * 1000000
+    }
+    let started = winStart(bin, args, source, ends[1], ends[1])
+    CloseHandle(source)
+    CloseHandle(ends[1])
+    let child = started?
+    defer CloseHandle(child)
+    let result = winCapture(child, ends[0], out, count, until)
+    var left: usize = 0xffffffff
+    if until != 0 {
+        let now = clock_mono_ns()
+        left = 0
+        if now < until {
+            left = ((until - now + 999999) / 1000000) as usize
+        }
+    }
+    if result.err != 0 || (WaitForSingleObject(child, left) as u32) != 0 {
+        TerminateProcess(child, 137)
+        WaitForSingleObject(child, 0xffffffff)
+        if result.err != 0 {
+            fail result.err
+        }
+        fail 110
+    }
+    return winStatus(child)?
+}
+
+// For the compiler, whose own code separates folders with a slash: write the
+// arguments from first to last - 1 that way.
+func os_slashes(first: usize, last: usize) {
+    if first >= last || last > os_argc() {
+        return
+    }
+    for i in winEnds[first]..winEnds[last] {
+        if winArgs[i as usize] == 92 {
+            winArgs[i as usize] = 47
         }
     }
 }

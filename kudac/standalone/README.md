@@ -843,6 +843,44 @@ looking up shaders beside a graph.
 File replacement uses write-through moves.
 Directory sync checks the directory but cannot flush it as on Linux.
 
+`proc.run`, `proc.spawn` and `proc.exec` start another program on Windows:
+
+- Give the path of the program with its extension, as in
+  `proc.run("./tool.exe", ...)`. If Windows cannot start it, the call fails
+  with the error, such as 2 for a missing file. On Linux and macOS the call
+  succeeds then and the status is 127.
+- A `.bat` or `.cmd` file fails with error 8. Windows would start `cmd.exe`,
+  which splits the arguments by other rules, so a part of an argument could
+  run as a command.
+- The path and the arguments together have at most about 32,000 characters.
+  More fail with error 7.
+- `proc.exec` waits for the other program and ends with its status, because a
+  Windows process cannot replace its program.
+- `proc.run` keeps the input of the child in the folder for temporary files.
+  Windows deletes that file when the last program closes it.
+- The child gets three standard streams and no file or connection that this
+  program opened. If the processor stops it, the status is the one of Linux,
+  such as 139 after a stack overflow.
+
+`proc.fork`, `proc.start`, `proc.start_pipes` and the calls that go with them
+fail with error 38.
+
+A program that ends on Windows keeps the low 8 bits of its status, as on
+Linux: `os.exit(300)` gives 44, and 256 gives 0. A path of 260 characters or
+more fails with error 36, unless it starts with `\\?\`. `fs.mode` gives a file
+the permissions 0666, or 0444 if it is read-only, and a folder 0777.
+
+The compiler itself is one of these programs:
+
+```sh
+./bin/kuda build --platform=windows/amd64 -o ./kuda.exe kudac/standalone
+```
+
+On Windows it builds for Windows by default and takes paths with `\` or `/`.
+`run` and `test` build their program in the folder that `TMPDIR`, `TMP` or
+`TEMP` names. `kuda get` stops there with
+`kuda get is not supported on windows/amd64`.
+
 Windows builds are single-threaded. The compiler rejects `par`, `chan`,
 `alt`, Linux syscall policies, tape, facts and instruction counts on this
 target. Only the bundled runtime can declare Windows imports. The image
