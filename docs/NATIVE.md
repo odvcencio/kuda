@@ -350,7 +350,27 @@ pointer in `kd_q4_decode_plan`.
   16–19 for page count and bits 20–31 for the window index. Clear control
   before each group and issue each layer once in increasing order.
   A failed exchange invalidates the entire group and directory.
-- `kd_q4_page_copy` follows each plan or window on the same stream, before
+- `kuda run scripts/ptx_paging.kd` emits `kd_q4_pipeline` for grouped
+  top-eight plans. Launch one thread with the unmodified device fill
+  list, a separate nine-word device result, the decode control pointer,
+  layer, route count (8 to 512 in multiples of eight) and step. Issue
+  steps zero through route count / 8 inclusive in one stream. Step zero
+  posts the first read. Each later step waits for the preceding read,
+  returns its count and packed requests in the result and posts the
+  next read if any. An empty result has count zero.
+  Use the decode handshake and error rules. Control word 0 packs the
+  zero-based window into bits 20 to 31, the page count into bits 16
+  to 19 and layer plus one into the low half. Word 10 gives the number
+  of remaining misses including this window. Use two eight-page staging
+  banks. The host fills bank `window % 2` and acknowledges the entire
+  word. After each nonzero step enqueue `kd_q4_page_copy` on the result
+  and bank `(step - 1) % 2` before the next step. Because step `s`
+  (for `s >= 2`) runs after the `kd_q4_page_copy` on bank `(s - 2) % 2`
+  completes before publishing window `s`, the host may safely refill bank
+  `window % 2` once control word 0 publishes `window`. Keep the plan
+  and slots live, and do not reuse either bank in a later layer or
+  clear control, until the final copy completes.
+- `kd_q4_page_copy` follows each plan, window or pipeline step on the same stream, before
   the expert projections. Pass the device fill list, mapped stage, gate/up
   and down banks, capacity, gate/up byte count and down byte count.
   Use 256 threads, a grid of `(32, 8)`, 16-byte-aligned buffers and
@@ -511,14 +531,14 @@ their bytes to `kuda run` and checks every entry name. Pass `ptxas` as the
 assembler argument to check the SM 7.5 and SM 8.0 modules.
 
 ```sh
-for name in q8 rows turboquant nedo readout selena tq3; do
+for name in q8 rows turboquant nedo readout selena tq3 paging; do
   ./bin/kudac build --target=native --platform=linux/amd64 "scripts/ptx_$name.kd" "./emit-$name"
 done
 ./emit-q8 q4 > q4.ptx
 ./emit-rows > rows.ptx
 ./emit-turboquant > turboquant.ptx
 ./emit-nedo > nedo.ptx
-kuda run scripts/test_ptx_packed.kd -- "$(command -v kuda)" ./emit-q8 ./emit-rows ./emit-turboquant ./emit-nedo ./emit-readout ./emit-selena "$(command -v ptxas)" ./emit-tq3
+kuda run scripts/test_ptx_packed.kd -- "$(command -v kuda)" ./emit-q8 ./emit-rows ./emit-turboquant ./emit-nedo ./emit-readout ./emit-selena "$(command -v ptxas)" ./emit-tq3 ./emit-paging
 ```
 
 **Q4 DP4A** uses the Q8 launch rules above. Pass `q4` to the Q8 emitter.
