@@ -2961,18 +2961,10 @@ secret, and `kuda verify` checks that in their source. `check` and `build` do no
 as with `std.pqc`. The packages `std.bigmod`, `std.ec` and `std.rsa` are for
 public keys and signatures only. Their time depends on their input.
 
-### Try it with `kuda fetch`
+### Verify with the TLS suite
 
-`kuda fetch` is a command for trials. `kuda help` does not list it, and `kuda
-get` does not use it. It writes the body to a file and prints its SHA-256:
-
-```sh
-./bin/kuda fetch https://example.com/ -o page.html
-```
-
-The file gets its name only after the whole body has arrived. One suite has the
-test vectors, 41 certificate chains, a server that breaks the rules of TLS 1.3,
-and `openssl s_server` on 127.0.0.1. It uses no other network.
+One suite has the test vectors, 41 certificate chains, a server that breaks the
+rules of TLS 1.3, and `openssl s_server` on 127.0.0.1. It uses no other network.
 
 ```sh
 ./bin/kuda run scripts/test_kudac_tls.kd -- ./bin/kuda
