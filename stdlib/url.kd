@@ -14,10 +14,12 @@ const (
     B_COLON: u8 = 58
     B_EQ: u8 = 61
     B_QMARK: u8 = 63
+    B_AT: u8 = 64
     B_UPPER_A: u8 = 65
     B_UPPER_F: u8 = 70
     B_UPPER_Z: u8 = 90
     B_LBRACK: u8 = 91
+    B_BACKSLASH: u8 = 92
     B_RBRACK: u8 = 93
     B_UNDERSCORE: u8 = 95
     B_LOWER_A: u8 = 97
@@ -122,7 +124,70 @@ func parsePort(src: []u8) -> u16 ! UrlErr {
     return val as u16
 }
 
+// Count 16-bit groups without allocating a decoded address. A final
+// dotted IPv4 address occupies two groups. Only one :: may omit groups.
+func ipv6Literal(s: []u8) -> bool {
+    var pos: usize = 0
+    var groups: usize = 0
+    var compressed = s.len >= 2 && s[0] == B_COLON && s[1] == B_COLON
+    if compressed {
+        pos = 2
+    }
+    while pos < s.len {
+        let end = findByte(s, pos, B_COLON)
+        if end == pos || groups == 8 {
+            return false
+        }
+        if end == s.len && findByte(s, pos, B_DOT) < end {
+            for i in 0..4 {
+                let stop = findByte(s, pos, B_DOT)
+                if (stop == s.len) != (i == 3) || stop == pos || stop - pos > 3 || (stop - pos > 1 && s[pos] == B_0) {
+                    return false
+                }
+                var octet: usize = 0
+                for j in pos..stop {
+                    if s[j] < B_0 || s[j] > B_9 {
+                        return false
+                    }
+                    octet = octet * 10 + (s[j] - B_0) as usize
+                }
+                if octet > 255 {
+                    return false
+                }
+                pos = stop + 1
+            }
+            groups += 2
+            break
+        }
+        if end - pos > 4 {
+            return false
+        }
+        for j in pos..end {
+            if hexVal(s[j]) == 255 {
+                return false
+            }
+        }
+        groups += 1
+        if end == s.len {
+            break
+        }
+        pos = end + 1
+        if pos == s.len {
+            return false
+        }
+        if s[pos] == B_COLON {
+            if compressed {
+                return false
+            }
+            compressed = true
+            pos += 1
+        }
+    }
+    return compressed && groups < 8 || !compressed && groups == 8
+}
+
 // Parse parses an http://, https://, or unix:// URL into zero-copy slices of raw.
+// User information is not supported. Brackets enclose an IPv6 literal.
 func Parse(raw: str) -> URL ! UrlErr {
     guard raw.len > 0 else {
         fail UrlErr.Empty
@@ -182,14 +247,8 @@ func Parse(raw: str) -> URL ! UrlErr {
             fail UrlErr.InvalidHost
         }
         hostBytes = auth[1..rb]
-        guard findByte(hostBytes, 0, B_COLON) < hostBytes.len else {
+        guard ipv6Literal(hostBytes) else {
             fail UrlErr.InvalidHost
-        }
-        for i in 0..hostBytes.len {
-            let b = hostBytes[i]
-            guard !isCtrlOrSpace(b) && b != B_LBRACK && b != B_RBRACK else {
-                fail UrlErr.InvalidHost
-            }
         }
         if rb + 1 < auth.len {
             guard auth[rb + 1] == B_COLON else {
@@ -212,7 +271,7 @@ func Parse(raw: str) -> URL ! UrlErr {
         }
         for i in 0..hostBytes.len {
             let b = hostBytes[i]
-            guard !isCtrlOrSpace(b) && b != B_LBRACK && b != B_RBRACK && b != B_COLON else {
+            guard !isCtrlOrSpace(b) && b != B_LBRACK && b != B_RBRACK && b != B_COLON && b != B_AT && b != B_BACKSLASH else {
                 fail UrlErr.InvalidHost
             }
         }
@@ -417,4 +476,24 @@ test "PercentEncode and PercentDecode round-trip and reject bad input" {
         _ => false,
     }
     )
+}
+
+test "Parse checks bracketed IPv6 literals and only returns a host" {
+    let bad = ["http://user@example.com/", "http://a\\b/", "http://[not:an:address]/", "http://[:::]/", "http://[a::b::c]/", "http://[abcd:1234]/", "http://[::ffff:999.1.2.3]/", "http://[a:b:c:d:e:f:0:1::]/"]
+    for raw in bad {
+        assert(match Parse(raw) {
+            UrlErr.InvalidHost => true,
+            _ => false,
+        }
+        )
+    }
+    let good = ["::", "::1", "2001:db8::ff00:42:8329", "0:1:2:3:4:5:6:7", "::ffff:192.0.2.1", "1:2:3:4:5:6:192.0.2.2"]
+    let urls = ["http://[::]/", "http://[::1]/", "http://[2001:db8::ff00:42:8329]/", "http://[0:1:2:3:4:5:6:7]/", "http://[::ffff:192.0.2.1]/", "http://[1:2:3:4:5:6:192.0.2.2]/"]
+    for i in 0..urls.len {
+        assert(match Parse(urls[i]) {
+            Result.Ok(u) => u.host == good[i],
+            _ => false,
+        }
+        )
+    }
 }

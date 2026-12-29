@@ -1,0 +1,1683 @@
+pkg main
+
+import kudac
+
+// Pure-Kuda `kuda lock` and `kuda audit`.
+//
+// `kuda lock [--verify] [--json] [kuda.toml|dir]` writes (or verifies) a
+// deterministic version-1 `kuda.lock` compatible with `kudac`'s cli_locked
+// verifier, extended with resolved commit SHAs, recursive tree SHA-256
+// checksums, and scanned capability summaries.
+//
+// `kuda audit [--json] [kuda.toml|dir]` verifies `kuda.lock` integrity,
+// audits dependency capability footprints against per-dependency ceilings and
+// root `[capabilities].allow`, and flags unpinned mutable refs.
+const (
+    LkMaxPkgs: usize = 64
+    LkMaxEdges: usize = 256
+    LkMaxFiles: usize = 1024
+    LkMaxSources: usize = 256
+    LkMaxFindings: usize = 128
+    LkMaxDepth: usize = 16
+    LkMaxDirQueue: usize = 256
+    LkMaxSrcBytes: usize = 1572864
+    LkMaxManBytes: usize = 262144
+    LkMaxLockBytes: usize = 262144
+    LkMaxArenaBytes: usize = 524288
+    LkMaxGitRefBytes: usize = 65536
+    LkByteTab: u8 = 9
+    LkByteLF: u8 = 10
+    LkByteCR: u8 = 13
+    LkByteSpace: u8 = 32
+    LkByteQuote: u8 = 34
+    LkByteHash: u8 = 35
+    LkBytePlus: u8 = 43
+    LkByteDash: u8 = 45
+    LkByteDot: u8 = 46
+    LkByteSlash: u8 = 47
+    LkByteZero: u8 = 48
+    LkByteNine: u8 = 57
+    LkByteAt: u8 = 64
+    LkByteUpperA: u8 = 65
+    LkByteUpperZ: u8 = 90
+    LkByteBslash: u8 = 92
+    LkByteLowerA: u8 = 97
+    LkByteLowerF: u8 = 102
+    LkByteLowerV: u8 = 118
+    LkByteLowerZ: u8 = 122
+    LkByteUnderscore: u8 = 95
+    LkDirEntryKindDir: u8 = 4
+    LkDirEntryKindFile: u8 = 8
+    LkDirEntryKindLink: u8 = 10
+    LkSrcRoot: u32 = 0
+    LkSrcLocal: u32 = 1
+    LkSrcCache: u32 = 2
+    LkSrcReplace: u32 = 3
+    LkPinNone: u32 = 0
+    LkPinLocal: u32 = 1
+    LkPinTag: u32 = 2
+    LkPinCommit: u32 = 3
+    LkPinMutable: u32 = 4
+    LkCodeTamper: u32 = 5010
+    LkCodeMissing: u32 = 5014
+    LkCodeParse: u32 = 5000
+    LkCodeCycle: u32 = 5001
+    LkCodeOverflow: u32 = 5012
+    LkCodeCapEsc: u32 = 4305
+    LkCodeRootCap: u32 = 4202
+    LkCodeUnsafe: u32 = 4306
+    LkCodeUnpinned: u32 = 5015
+    LkHexLen: usize = 64
+    LkFullShaLen: usize = 40
+)
+
+struct LkPkg {
+    name: str,
+    module: str,
+    version: str,
+    dir: str,
+    man_path: str,
+    commit: str,
+    man_sha: str,
+    tree_sha: str,
+    src_kind: u32,
+    pin_kind: u32,
+    direct_caps: u64,
+    total_caps: u64,
+    has_manifest: bool,
+    has_root_allow: bool,
+    root_allow: u64,
+    src_start: usize,
+    src_count: usize,
+    file_count: usize,
+}
+
+struct LkEdge {
+    parent: usize,
+    dep: usize,
+    alias: str,
+    dep_ver: str,
+    dep_caps: u64,
+    dep_flags: u32,
+    is_module: bool,
+    is_replaced: bool,
+}
+
+struct LkFile {
+    rel: str,
+    sha: str,
+    size: u64,
+}
+
+struct LkFinding {
+    code: u32,
+    pkg_name: str,
+    detail: str,
+}
+
+var lk_arena: [524288]u8
+
+var lk_arena_used: usize
+
+var lk_overflow: bool
+
+var lk_pkgs: [64]LkPkg
+
+var lk_pkg_count: usize
+
+var lk_order: [64]usize
+
+var lk_edges: [256]LkEdge
+
+var lk_edge_count: usize
+
+var lk_files: [1024]LkFile
+
+var lk_file_count: usize
+
+var lk_sources: [2048]LkFile
+
+var lk_source_used: usize
+
+var lk_findings: [128]LkFinding
+
+var lk_finding_count: usize
+
+var lk_lock_out: [262144]u8
+
+var lk_lock_out_len: usize
+
+var lk_lock_disk: [262144]u8
+
+var lk_man_buf: [262144]u8
+
+var lk_src_buf: [1572864]u8
+
+var lk_io_buf: [65536]u8
+
+var lk_dir_buf: [65536]u8
+
+var lk_git_buf: [65536]u8
+
+var lk_tmp_a: [4096]u8
+
+var lk_tmp_b: [4096]u8
+
+var lk_tmp_c: [4096]u8
+
+var lk_hex_buf: [64]u8
+
+func lk_reset() {
+    lk_arena_used = 0
+    lk_overflow = false
+    lk_pkg_count = 0
+    lk_edge_count = 0
+    lk_file_count = 0
+    lk_source_used = 0
+    lk_finding_count = 0
+    lk_lock_out_len = 0
+}
+
+func lk_store(s: str) -> str {
+    if s.len == 0 {
+        return ""
+    }
+    if lk_arena_used + s.len > lk_arena.len {
+        lk_overflow = true
+        return ""
+    }
+    let st = lk_arena_used
+    for i in 0..s.len {
+        lk_arena[st + i] = s[i]
+    }
+    lk_arena_used = st + s.len
+    return lk_arena[st..st + s.len].as_str()
+}
+
+func lk_store_bytes(s: []u8) -> str {
+    return lk_store(s.as_str())
+}
+
+func lk_join2(a: str, b: str) -> str {
+    if lk_arena_used + a.len + b.len > lk_arena.len {
+        lk_overflow = true
+        return ""
+    }
+    let st = lk_arena_used
+    var p = st
+    for i in 0..a.len {
+        lk_arena[p] = a[i]
+        p += 1
+    }
+    for i in 0..b.len {
+        lk_arena[p] = b[i]
+        p += 1
+    }
+    lk_arena_used = p
+    return lk_arena[st..p].as_str()
+}
+
+func lk_join3(a: str, b: str, c: str) -> str {
+    if lk_arena_used + a.len + b.len + c.len > lk_arena.len {
+        lk_overflow = true
+        return ""
+    }
+    let st = lk_arena_used
+    var p = st
+    for i in 0..a.len {
+        lk_arena[p] = a[i]
+        p += 1
+    }
+    for i in 0..b.len {
+        lk_arena[p] = b[i]
+        p += 1
+    }
+    for i in 0..c.len {
+        lk_arena[p] = c[i]
+        p += 1
+    }
+    lk_arena_used = p
+    return lk_arena[st..p].as_str()
+}
+
+func lk_add_finding(code: u32, pkgName: str, detail: str) {
+    if lk_finding_count >= lk_findings.len {
+        lk_overflow = true
+        return
+    }
+    lk_findings[lk_finding_count] = LkFinding.{ code: code, pkg_name: lk_store(pkgName), detail: lk_store(detail) }
+    lk_finding_count += 1
+}
+
+func lk_strip_slash(path: str) -> str {
+    var p = path
+    while p.len > 1 && p[p.len - 1] == LkByteSlash {
+        p = str.slice(p, 0, p.len - 1)
+    }
+    if p == "" {
+        return "."
+    }
+    return p
+}
+
+func lk_hex_digit(v: u32) -> u8 {
+    let n = v & 15u32
+    if n < 10u32 {
+        return LkByteZero + (n as u8)
+    }
+    return LkByteLowerA + ((n - 10u32) as u8)
+}
+
+func lk_sha_hex_into(dst: []mut u8) {
+    for i in 0..8 {
+        let w = kudac.pkg_sha_word(i as u32)
+        dst[i * 8] = lk_hex_digit(w >> 28u32)
+        dst[i * 8 + 1] = lk_hex_digit(w >> 24u32)
+        dst[i * 8 + 2] = lk_hex_digit(w >> 20u32)
+        dst[i * 8 + 3] = lk_hex_digit(w >> 16u32)
+        dst[i * 8 + 4] = lk_hex_digit(w >> 12u32)
+        dst[i * 8 + 5] = lk_hex_digit(w >> 8u32)
+        dst[i * 8 + 6] = lk_hex_digit(w >> 4u32)
+        dst[i * 8 + 7] = lk_hex_digit(w)
+    }
+}
+
+func lk_sha_bytes_hex(data: []u8) -> str {
+    kudac.pkg_sha256_init()
+    kudac.pkg_sha256_update(data)
+    if !kudac.pkg_sha256_final() {
+        lk_overflow = true
+        return ""
+    }
+    lk_sha_hex_into(lk_hex_buf)
+    return lk_store_bytes(lk_hex_buf[0..LkHexLen])
+}
+
+func lk_sha_file_hex(path: str, sizeOut: &mut u64) -> bool uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        return false
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    if sz.err != 0 {
+        return false
+    }
+    kudac.pkg_sha256_init()
+    var off: u64 = 0
+    while off < sz.val {
+        let rd = fs.pread(fd, off, lk_io_buf)
+        if rd.err != 0 {
+            return false
+        }
+        if rd.val == 0 {
+            break
+        }
+        kudac.pkg_sha256_update(lk_io_buf[0..rd.val])
+        off += rd.val as u64
+    }
+    if off != sz.val || !kudac.pkg_sha256_final() {
+        return false
+    }
+    * sizeOut = sz.val
+    lk_sha_hex_into(lk_hex_buf)
+    return true
+}
+
+func lk_out_put(s: str) {
+    if lk_lock_out_len + s.len > lk_lock_out.len {
+        lk_overflow = true
+        return
+    }
+    for i in 0..s.len {
+        lk_lock_out[lk_lock_out_len + i] = s[i]
+    }
+    lk_lock_out_len += s.len
+}
+
+func lk_out_byte(b: u8) {
+    if lk_lock_out_len >= lk_lock_out.len {
+        lk_overflow = true
+        return
+    }
+    lk_lock_out[lk_lock_out_len] = b
+    lk_lock_out_len += 1
+}
+
+func lk_out_quoted(s: str) {
+    lk_out_byte(LkByteQuote)
+    for i in 0..s.len {
+        let c = s[i]
+        if c == LkByteQuote || c == LkByteBslash {
+            lk_out_byte(LkByteBslash)
+            lk_out_byte(c)
+        } else if c == LkByteLF {
+            lk_out_put("\\n")
+        } else if c == LkByteCR {
+            lk_out_put("\\r")
+        } else if c == LkByteTab {
+            lk_out_put("\\t")
+        } else if c >= LkByteSpace {
+            lk_out_byte(c)
+        }
+    }
+    lk_out_byte(LkByteQuote)
+}
+
+func lk_out_u64(v: u64) {
+    if v == 0u64 {
+        lk_out_byte(LkByteZero)
+        return
+    }
+    var tmp: [24]u8
+    var n: usize = 0
+    var x = v
+    while x > 0u64 {
+        tmp[n] = LkByteZero + ((x % 10u64) as u8)
+        n += 1
+        x /= 10u64
+    }
+    while n > 0 {
+        n -= 1
+        lk_out_byte(tmp[n])
+    }
+}
+
+func lk_format_u64(dst: []mut u8, at: usize, v: u64) -> usize {
+    if v == 0u64 {
+        if at >= dst.len {
+            return at
+        }
+        dst[at] = LkByteZero
+        return at + 1
+    }
+    var tmp: [24]u8
+    var n: usize = 0
+    var x = v
+    while x > 0u64 {
+        tmp[n] = LkByteZero + ((x % 10u64) as u8)
+        n += 1
+        x /= 10u64
+    }
+    var p = at
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = tmp[n]
+        p += 1
+    }
+    return p
+}
+
+func lk_str_lt(a: str, b: str) -> bool {
+    var lim = a.len
+    if b.len < lim {
+        lim = b.len
+    }
+    for i in 0..lim {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func lk_read_small_file(path: str, dst: []mut u8) -> !usize uses /fs:ro {
+    let f = fs.open_ro(path)
+    if f.err != 0 {
+        fail f.err
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    var total: usize = 0
+    while total < dst.len {
+        let r = fs.pread(fd, total as u64, dst[total..dst.len])
+        if r.err != 0 {
+            fail r.err
+        }
+        if r.val == 0 {
+            break
+        }
+        total += r.val
+    }
+    if total == dst.len {
+        var extra: [1]u8
+        let probe = fs.pread(fd, total as u64, extra)
+        if probe.err != 0 {
+            fail probe.err
+        }
+        if probe.val > 0 {
+            fail 27
+        }
+    }
+    return total
+}
+
+func lk_is_digits(s: str) -> bool {
+    guard s.len > 0 else {
+        return false
+    }
+    for c in s.bytes() {
+        if c < LkByteZero || c > LkByteNine {
+            return false
+        }
+    }
+    return true
+}
+
+func lk_is_semver_tag(ver: str) -> bool {
+    var s = ver
+    if s.len > 1 && s[0] == LkByteLowerV {
+        s = str.slice(s, 1, s.len)
+    }
+    var i: usize = 0
+    var dots: usize = 0
+    var segStart: usize = 0
+    while i < s.len {
+        let c = s[i]
+        if c == LkByteDot {
+            guard i > segStart && dots < 2 else {
+                return false
+            }
+            if i - segStart > 1 && s[segStart] == LkByteZero {
+                return false
+            }
+            dots += 1
+            segStart = i + 1
+        } else if c == LkByteDash || c == LkBytePlus {
+            break
+        } else if c < LkByteZero || c > LkByteNine {
+            return false
+        }
+        i += 1
+    }
+    guard dots == 2 && i > segStart else {
+        return false
+    }
+    if i - segStart > 1 && s[segStart] == LkByteZero {
+        return false
+    }
+    if i == s.len {
+        return true
+    }
+    // Validate optional prerelease / build suffix characters.
+    for j in i + 1..s.len {
+        let c = s[j]
+        let ok = (c >= LkByteZero && c <= LkByteNine) || (c >= LkByteUpperA && c <= LkByteUpperZ) || (c >= LkByteLowerA && c <= LkByteLowerZ) || c == LkByteDash || c == LkByteDot || c == LkBytePlus
+        if !ok {
+            return false
+        }
+    }
+    return s.len > i + 1
+}
+
+func lk_classify_pin(ver: str, commit: str, srcKind: u32) -> u32 {
+    if srcKind == LkSrcRoot || srcKind == LkSrcLocal {
+        return LkPinLocal
+    }
+    if tl_extract_commit_sha(ver) != "" {
+        return LkPinCommit
+    }
+    if lk_is_semver_tag(ver) {
+        return LkPinTag
+    }
+    if commit.len == LkFullShaLen && tl_is_lower_hex(commit, LkFullShaLen, LkFullShaLen) {
+        return LkPinCommit
+    }
+    return LkPinMutable
+}
+
+func lk_pin_label(kind: u32) -> str {
+    return match kind {
+        LkPinLocal => "local",
+        LkPinTag => "tag",
+        LkPinCommit => "commit",
+        LkPinMutable => "mutable",
+        _ => "none",
+    }
+}
+
+func lk_source_label(kind: u32) -> str {
+    return match kind {
+        LkSrcRoot => "root",
+        LkSrcLocal => "local",
+        LkSrcCache => "cache",
+        LkSrcReplace => "replace",
+        _ => "unknown",
+    }
+}
+
+func lk_trim_ws(s: []u8) -> []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b && (s[a] == LkByteSpace || s[a] == LkByteTab || s[a] == LkByteCR || s[a] == LkByteLF) {
+        a += 1
+    }
+    while b > a && (s[b - 1] == LkByteSpace || s[b - 1] == LkByteTab || s[b - 1] == LkByteCR || s[b - 1] == LkByteLF) {
+        b -= 1
+    }
+    return s[a..b]
+}
+
+func lk_lookup_packed_ref(gitDir: str, refName: str) -> str uses /fs:ro {
+    var pn = tl_put(lk_tmp_c, 0, gitDir)
+    pn = tl_put(lk_tmp_c, pn, "/packed-refs")
+    if pn >= lk_tmp_c.len {
+        return ""
+    }
+    let path = lk_tmp_c[0..pn].as_str()
+    if !fs.exists(path) {
+        return ""
+    }
+    let rd = lk_read_small_file(path, lk_git_buf)
+    if rd.err != 0 {
+        return ""
+    }
+    let data = lk_git_buf[0..rd.val]
+    var pos: usize = 0
+    while pos < data.len {
+        let ls = pos
+        while pos < data.len && data[pos] != LkByteLF {
+            pos += 1
+        }
+        let line = lk_trim_ws(data[ls..pos])
+        if pos < data.len {
+            pos += 1
+        }
+        if line.len == 0 || line[0] == LkByteHash || line[0] == 94u8 {
+            continue
+        }
+        let sp = tl_find_byte(line, LkByteSpace)
+        if sp == LkFullShaLen && sp + 1 < line.len {
+            let sha = line[0..sp].as_str()
+            let r = lk_trim_ws(line[sp + 1..line.len]).as_str()
+            if r == refName && tl_is_lower_hex(sha, LkFullShaLen, LkFullShaLen) {
+                return lk_store(sha)
+            }
+        }
+    }
+    return ""
+}
+
+// Pure-Kuda Git HEAD resolver (handles detached HEAD, symbolic refs, packed-refs,
+// and worktree `gitdir:` indirection without spawning git).
+func lk_resolve_git_commit(pkgDir: str) -> str uses /fs:ro {
+    var gn = tl_put(lk_tmp_a, 0, pkgDir)
+    gn = tl_put(lk_tmp_a, gn, "/.git")
+    if gn >= lk_tmp_a.len {
+        return ""
+    }
+    let dotGit = lk_tmp_a[0..gn].as_str()
+    if !fs.exists(dotGit) {
+        return ""
+    }
+    var gitDir = dotGit
+    // Worktrees store a `.git` file containing `gitdir: <path>`.
+    var hn = tl_put(lk_tmp_b, 0, dotGit)
+    hn = tl_put(lk_tmp_b, hn, "/HEAD")
+    let headProbe = lk_tmp_b[0..hn].as_str()
+    if !fs.exists(headProbe) {
+        let rd = lk_read_small_file(dotGit, lk_git_buf)
+        if rd.err != 0 {
+            return ""
+        }
+        let txt = lk_trim_ws(lk_git_buf[0..rd.val]).as_str()
+        guard txt.starts_with("gitdir:") else {
+            return ""
+        }
+        let target = lk_trim_ws(str.slice(txt, 7, txt.len).bytes()).as_str()
+        guard target != "" else {
+            return ""
+        }
+        if target[0] == LkByteSlash {
+            gitDir = lk_store(target)
+        } else {
+            gitDir = lk_join3(pkgDir, "/", target)
+        }
+        hn = tl_put(lk_tmp_b, 0, gitDir)
+        hn = tl_put(lk_tmp_b, hn, "/HEAD")
+    }
+    if hn >= lk_tmp_b.len {
+        return ""
+    }
+    let headPath = lk_tmp_b[0..hn].as_str()
+    if !fs.exists(headPath) {
+        return ""
+    }
+    let hr = lk_read_small_file(headPath, lk_git_buf)
+    if hr.err != 0 {
+        return ""
+    }
+    let head = lk_trim_ws(lk_git_buf[0..hr.val]).as_str()
+    if head.len == LkFullShaLen && tl_is_lower_hex(head, LkFullShaLen, LkFullShaLen) {
+        return lk_store(head)
+    }
+    guard head.starts_with("ref:") else {
+        return ""
+    }
+    let refName = lk_trim_ws(str.slice(head, 4, head.len).bytes()).as_str()
+    guard refName != "" && !tl_has_dotdot(refName) else {
+        return ""
+    }
+    var rn = tl_put(lk_tmp_c, 0, gitDir)
+    rn = tl_put(lk_tmp_c, rn, "/")
+    rn = tl_put(lk_tmp_c, rn, refName)
+    if rn >= lk_tmp_c.len {
+        return ""
+    }
+    let refPath = lk_tmp_c[0..rn].as_str()
+    if fs.exists(refPath) {
+        let rr = lk_read_small_file(refPath, lk_git_buf)
+        if rr.err == 0 {
+            let sha = lk_trim_ws(lk_git_buf[0..rr.val]).as_str()
+            if sha.len == LkFullShaLen && tl_is_lower_hex(sha, LkFullShaLen, LkFullShaLen) {
+                return lk_store(sha)
+            }
+        }
+    }
+    return lk_lookup_packed_ref(gitDir, refName)
+}
+
+func lk_skip_ws_comments(src: []u8, start: usize) -> usize {
+    var i = start
+    while i < src.len {
+        let b = src[i]
+        if b == LkByteSpace || b == LkByteTab || b == LkByteLF || b == LkByteCR {
+            i += 1
+        } else if b == LkByteSlash && i + 1 < src.len && src[i + 1] == LkByteSlash {
+            i += 2
+            while i < src.len && src[i] != LkByteLF {
+                i += 1
+            }
+        } else if b == LkByteSlash && i + 1 < src.len && src[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < src.len && !(src[i] == 42u8 && src[i + 1] == LkByteSlash) {
+                i += 1
+            }
+            if i + 1 < src.len {
+                i += 2
+            }
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+func lk_is_id_start(b: u8) -> bool {
+    return (b >= LkByteUpperA && b <= LkByteUpperZ) || (b >= LkByteLowerA && b <= LkByteLowerZ) || b == LkByteUnderscore
+}
+
+func lk_is_id_cont(b: u8) -> bool {
+    return lk_is_id_start(b) || (b >= LkByteZero && b <= LkByteNine)
+}
+
+// Scans actual `uses` clauses from a `.kd` file, skipping comments and literals,
+// reusing `kudac.pkg_parse_cap_bit` so bitmasks match the compiler exactly.
+func lk_scan_caps(src: []u8) -> u64 {
+    var mask: u64 = 0
+    var i: usize = 0
+    while i < src.len {
+        i = lk_skip_ws_comments(src, i)
+        if i >= src.len {
+            break
+        }
+        let b = src[i]
+        if b == LkByteQuote || b == 39u8 || b == 96u8 {
+            i += 1
+            while i < src.len && src[i] != b {
+                if src[i] == LkByteBslash && b != 96u8 {
+                    i += 1
+                }
+                i += 1
+            }
+            if i < src.len {
+                i += 1
+            }
+        } else if lk_is_id_start(b) {
+            let word = i
+            while i < src.len && lk_is_id_cont(src[i]) {
+                i += 1
+            }
+            if src[word..i].as_str() == "uses" {
+                i = lk_skip_ws_comments(src, i)
+                while i < src.len && src[i] == LkByteSlash {
+                    let st = i
+                    while i < src.len && (lk_is_id_cont(src[i]) || src[i] == LkByteSlash || src[i] == 58u8) {
+                        i += 1
+                    }
+                    var bit = kudac.pkg_parse_cap_bit(src, st as u32, i as u32)
+                    if bit == 0u64 {
+                        bit = kudac.PKG_CAP_UNKNOWN
+                        let capStr = src[st..i].as_str()
+                        if capStr == "/unsafe" || capStr.starts_with("/unsafe/") {
+                            bit = kudac.PKG_CAP_UNSAFE_ALL
+                        }
+                    }
+                    mask |= bit
+                    i = lk_skip_ws_comments(src, i)
+                    if i >= src.len || src[i] != 44u8 {
+                        break
+                    }
+                    i = lk_skip_ws_comments(src, i + 1)
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    return mask
+}
+
+func lk_out_cap_item(first: &mut bool, name: str) {
+    if !*first {
+        lk_out_put(", ")
+    }
+    * first = false
+    lk_out_quoted(name)
+}
+
+func lk_write_cap_array(mask: u64, unsafeOnly: bool) {
+    lk_out_put("[")
+    var first = true
+    let m = kudac.pkg_normalize_cap_mask(mask)
+    if !unsafeOnly {
+        if (m & kudac.PKG_CAP_FS_RW) != 0u64 {
+            lk_out_cap_item(&mut first, "/fs:rw")
+        } else if (m & kudac.PKG_CAP_FS_RO) != 0u64 {
+            lk_out_cap_item(&mut first, "/fs:ro")
+        }
+        if (m & kudac.PKG_CAP_NET_RW) != 0u64 {
+            lk_out_cap_item(&mut first, "/net:rw")
+        } else {
+            if (m & kudac.PKG_CAP_NET_RO) != 0u64 {
+                lk_out_cap_item(&mut first, "/net:ro")
+            }
+            if (m & kudac.PKG_CAP_NET_WO) != 0u64 {
+                lk_out_cap_item(&mut first, "/net:wo")
+            }
+            if (m & kudac.PKG_CAP_TCP_RW) != 0u64 {
+                lk_out_cap_item(&mut first, "/net/tcp:rw")
+            } else {
+                if (m & kudac.PKG_CAP_TCP_RO) != 0u64 {
+                    lk_out_cap_item(&mut first, "/net/tcp:ro")
+                }
+                if (m & kudac.PKG_CAP_TCP_WO) != 0u64 {
+                    lk_out_cap_item(&mut first, "/net/tcp:wo")
+                }
+            }
+            if (m & kudac.PKG_CAP_UDP_RW) != 0u64 {
+                lk_out_cap_item(&mut first, "/net/udp:rw")
+            } else {
+                if (m & kudac.PKG_CAP_UDP_RO) != 0u64 {
+                    lk_out_cap_item(&mut first, "/net/udp:ro")
+                }
+                if (m & kudac.PKG_CAP_UDP_WO) != 0u64 {
+                    lk_out_cap_item(&mut first, "/net/udp:wo")
+                }
+            }
+        }
+        if (m & kudac.PKG_CAP_CLOCK_RO) != 0u64 {
+            lk_out_cap_item(&mut first, "/clock:ro")
+        }
+        if (m & kudac.PKG_CAP_RAND_RO) != 0u64 {
+            lk_out_cap_item(&mut first, "/rand:ro")
+        }
+        if (m & kudac.PKG_CAP_ENV_RO) != 0u64 {
+            lk_out_cap_item(&mut first, "/env:ro")
+        }
+        if (m & kudac.PKG_CAP_IO_STDIN_RO) != 0u64 {
+            lk_out_cap_item(&mut first, "/io/stdin:ro")
+        }
+        if (m & kudac.PKG_CAP_IO_STDOUT_WO) != 0u64 {
+            lk_out_cap_item(&mut first, "/io/stdout:wo")
+        }
+        if (m & kudac.PKG_CAP_IO_STDERR_WO) != 0u64 {
+            lk_out_cap_item(&mut first, "/io/stderr:wo")
+        }
+        if (m & kudac.PKG_CAP_PROC_EXEC) != 0u64 {
+            lk_out_cap_item(&mut first, "/proc:exec")
+        }
+        if (m & kudac.PKG_CAP_GPU_CTL) != 0u64 {
+            lk_out_cap_item(&mut first, "/gpu:ctl")
+        }
+    }
+    if (m & kudac.PKG_CAP_UNSAFE_RAW) != 0u64 {
+        lk_out_cap_item(&mut first, "/unsafe/raw")
+    }
+    if (m & kudac.PKG_CAP_UNSAFE_FFI) != 0u64 {
+        lk_out_cap_item(&mut first, "/unsafe/ffi")
+    }
+    if (m & kudac.PKG_CAP_UNSAFE_MMIO) != 0u64 {
+        lk_out_cap_item(&mut first, "/unsafe/mmio")
+    }
+    if (m & kudac.PKG_CAP_UNSAFE_ASM) != 0u64 {
+        lk_out_cap_item(&mut first, "/unsafe/asm")
+    }
+    if !unsafeOnly && (m & kudac.PKG_CAP_UNKNOWN) != 0u64 {
+        lk_out_cap_item(&mut first, "/unknown")
+    }
+    lk_out_put("]")
+}
+
+func lk_format_caps_str(mask: u64) -> str {
+    let saved = lk_lock_out_len
+    lk_write_cap_array(mask, false)
+    let res = lk_store_bytes(lk_lock_out[saved..lk_lock_out_len])
+    lk_lock_out_len = saved
+    return res
+}
+
+func lk_is_ignored_dir(name: str) -> bool {
+    return name == "." || name == ".." || name == ".git" || name == ".kuda"
+}
+
+func lk_is_source_dir_match(rel: str, hasSrcDir: bool) -> bool {
+    if !rel.ends_with(".kd") || rel.ends_with("_test.kd") {
+        return false
+    }
+    if hasSrcDir {
+        if !rel.starts_with("src/") {
+            return false
+        }
+        let rest = str.slice(rel, 4, rel.len)
+        return tl_find_byte(rest.bytes(), LkByteSlash) >= rest.len
+    }
+    return tl_find_byte(rel.bytes(), LkByteSlash) >= rel.len
+}
+
+func lk_source_basename(rel: str, hasSrcDir: bool) -> str {
+    if hasSrcDir && rel.starts_with("src/") {
+        return str.slice(rel, 4, rel.len)
+    }
+    return rel
+}
+
+func lk_scan_pkg_tree(pkgIdx: usize) -> bool uses /fs:ro {
+    let dir = lk_pkgs[pkgIdx].dir
+    var queue: [256]str
+    var depth: [256]usize
+    var qHead: usize = 0
+    var qTail: usize = 1
+    queue[0] = ""
+    depth[0] = 0
+    lk_file_count = 0
+    let srcSub = lk_join2(dir, "/src")
+    let hasSrcDir = srcSub != "" && fs.exists(srcSub)
+    var capMask: u64 = 0
+    while qHead < qTail {
+        let relDir = queue[qHead]
+        let curDepth = depth[qHead]
+        qHead += 1
+        var fullDir = dir
+        if relDir != "" {
+            fullDir = lk_join3(dir, "/", relDir)
+        }
+        let listed = fs.list(fullDir, lk_dir_buf)
+        if listed.err != 0 {
+            lk_add_finding(LkCodeParse, lk_pkgs[pkgIdx].name, lk_join2("cannot list directory: ", fullDir))
+            return false
+        }
+        let nbytes = listed.val
+        var off: usize = 0
+        while off < nbytes {
+            if nbytes - off < 20 {
+                lk_add_finding(LkCodeParse, lk_pkgs[pkgIdx].name, "corrupt directory entry")
+                return false
+            }
+            let width = (lk_dir_buf[off + 16] as usize) + (lk_dir_buf[off + 17] as usize) * 256
+            if width < 20 || width > nbytes - off {
+                lk_add_finding(LkCodeParse, lk_pkgs[pkgIdx].name, "invalid directory record")
+                return false
+            }
+            let kind = lk_dir_buf[off + 18]
+            let nStart = off + 19
+            off += width
+            var nEnd = nStart
+            while nEnd < off && lk_dir_buf[nEnd] != 0u8 {
+                nEnd += 1
+            }
+            let name = lk_dir_buf[nStart..nEnd].as_str()
+            if name == "." || name == ".." {
+                continue
+            }
+            if relDir == "" && name == "kuda.lock" {
+                continue
+            }
+            if lk_is_ignored_dir(name) {
+                continue
+            }
+            var rel = name
+            if relDir != "" {
+                rel = lk_join3(relDir, "/", name)
+            }
+            let fullPath = lk_join3(dir, "/", rel)
+            if lk_overflow {
+                lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "arena capacity exceeded")
+                return false
+            }
+            if kind == LkDirEntryKindDir {
+                // Skip nested sub-packages (their own kuda.toml governs them)
+                // when computing capabilities, matching runtime/modules.kd.
+                let nestedMan = lk_join2(fullPath, "/kuda.toml")
+                if relDir != "" && fs.exists(nestedMan) {
+                    continue
+                }
+                if curDepth >= LkMaxDepth || qTail >= LkMaxDirQueue {
+                    lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "directory depth or queue limit exceeded")
+                    return false
+                }
+                queue[qTail] = lk_store(rel)
+                depth[qTail] = curDepth + 1
+                qTail += 1
+            } else if kind == LkDirEntryKindFile {
+                if lk_file_count >= lk_files.len {
+                    lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "too many files in package")
+                    return false
+                }
+                var sz: u64 = 0
+                if !lk_sha_file_hex(fullPath, &mut sz) {
+                    lk_add_finding(LkCodeTamper, lk_pkgs[pkgIdx].name, lk_join2("cannot hash file: ", rel))
+                    return false
+                }
+                let sha = lk_store_bytes(lk_hex_buf[0..LkHexLen])
+                lk_files[lk_file_count] = LkFile.{ rel: lk_store(rel), sha: sha, size: sz }
+                lk_file_count += 1
+                if rel.ends_with(".kd") && !rel.ends_with("_test.kd") {
+                    let rd = lk_read_small_file(fullPath, lk_src_buf)
+                    if rd.err != 0 {
+                        lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, lk_join2("cannot read source: ", rel))
+                        return false
+                    }
+                    capMask |= lk_scan_caps(lk_src_buf[0..rd.val])
+                }
+            } else if kind == LkDirEntryKindLink {
+                if name.ends_with(".kd") {
+                    lk_add_finding(LkCodeTamper, lk_pkgs[pkgIdx].name, lk_join2("symlinked source disallowed: ", rel))
+                    return false
+                }
+                // Hash symlink target text without following outside package root.
+                var linkBuf: [4096]u8
+                let lr = fs.readlink(fullPath, linkBuf)
+                if lr.err != 0 {
+                    lk_add_finding(LkCodeTamper, lk_pkgs[pkgIdx].name, lk_join2("cannot read symlink: ", rel))
+                    return false
+                }
+                if lk_file_count >= lk_files.len {
+                    lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "too many files in package")
+                    return false
+                }
+                let targetSha = lk_sha_bytes_hex(linkBuf[0..lr.val])
+                lk_files[lk_file_count] = LkFile.{ rel: lk_store(rel), sha: targetSha, size: lr.val as u64 }
+                lk_file_count += 1
+            }
+        }
+    }
+    // Sort entries lexicographically by relative path for deterministic hashes.
+    var i: usize = 1
+    while i < lk_file_count {
+        let cur = lk_files[i]
+        var j = i
+        while j > 0 && lk_str_lt(cur.rel, lk_files[j - 1].rel) {
+            lk_files[j] = lk_files[j - 1]
+            j -= 1
+        }
+        lk_files[j] = cur
+        i += 1
+    }
+    // Compute recursive tree SHA-256 over "<rel>\0<size>\0<file_sha256>\n".
+    kudac.pkg_sha256_init()
+    var szBuf: [24]u8
+    var nul: [1]u8
+    nul[0] = 0u8
+    var nl: [1]u8
+    nl[0] = LkByteLF
+    for k in 0..lk_file_count {
+        let f = lk_files[k]
+        kudac.pkg_sha256_update(f.rel.bytes())
+        kudac.pkg_sha256_update(nul)
+        let sn = lk_format_u64(szBuf, 0, f.size)
+        kudac.pkg_sha256_update(szBuf[0..sn])
+        kudac.pkg_sha256_update(nul)
+        kudac.pkg_sha256_update(f.sha.bytes())
+        kudac.pkg_sha256_update(nl)
+    }
+    if !kudac.pkg_sha256_final() {
+        lk_add_finding(LkCodeTamper, lk_pkgs[pkgIdx].name, "tree hash finalization failed")
+        return false
+    }
+    lk_sha_hex_into(lk_hex_buf)
+    lk_pkgs[pkgIdx].tree_sha = lk_store_bytes(lk_hex_buf[0..LkHexLen])
+    lk_pkgs[pkgIdx].file_count = lk_file_count
+    lk_pkgs[pkgIdx].direct_caps = capMask
+    // Record package-root / src-root non-test .kd files for [package.sources].
+    let srcStart = lk_source_used
+    for k in 0..lk_file_count {
+        let f = lk_files[k]
+        if !lk_is_source_dir_match(f.rel, hasSrcDir) {
+            continue
+        }
+        if lk_source_used >= lk_sources.len {
+            lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "too many source entries")
+            return false
+        }
+        let base = lk_source_basename(f.rel, hasSrcDir)
+        lk_sources[lk_source_used] = LkFile.{ rel: lk_store(base), sha: f.sha, size: f.size }
+        lk_source_used += 1
+    }
+    lk_pkgs[pkgIdx].src_start = srcStart
+    lk_pkgs[pkgIdx].src_count = lk_source_used - srcStart
+    // Keep [package.sources] sorted by basename.
+    var sIdx = srcStart + 1
+    while sIdx < lk_source_used {
+        let cur = lk_sources[sIdx]
+        var j = sIdx
+        while j > srcStart && lk_str_lt(cur.rel, lk_sources[j - 1].rel) {
+            lk_sources[j] = lk_sources[j - 1]
+            j -= 1
+        }
+        lk_sources[j] = cur
+        sIdx += 1
+    }
+    return !lk_overflow
+}
+
+func lk_find_pkg_by_dir(dir: str) -> usize {
+    for i in 0..lk_pkg_count {
+        if lk_pkgs[i].dir == dir {
+            return i
+        }
+    }
+    return lk_pkg_count
+}
+
+func lk_resolve_dep_dir(rootDir: str, rootMan: []u8, envReplace: str, ownerDir: str, alias: str, rawPath: str, mod: str, ver: str, isModule: bool, replacedOut: &mut bool, srcKindOut: &mut u32) -> str uses /fs:ro, /env:ro {
+    *replacedOut = false
+    let rep = tl_find_replace(rootMan, alias, mod, envReplace)
+    if rep != "" {
+        *replacedOut = true
+        * srcKindOut = LkSrcReplace
+        if rep[0] == LkByteSlash {
+            return lk_strip_slash(lk_store(rep))
+        }
+        return lk_strip_slash(lk_join3(rootDir, "/", rep))
+    }
+    if isModule {
+        *srcKindOut = LkSrcCache
+        let cache = tl_cache_root()
+        let suffix = lk_join3(mod, "@", ver)
+        for pass in 0..2 {
+            var mid = "/private/"
+            if pass == 1 {
+                mid = "/"
+            }
+            let cand = lk_join3(cache, mid, suffix)
+            if cand != "" && fs.exists(cand) {
+                return lk_strip_slash(cand)
+            }
+        }
+        return ""
+    }
+    * srcKindOut = LkSrcLocal
+    if rawPath == "" {
+        return ""
+    }
+    if rawPath[0] == LkByteSlash {
+        return lk_strip_slash(lk_store(rawPath))
+    }
+    return lk_strip_slash(lk_join3(ownerDir, "/", rawPath))
+}
+
+func lk_collect_graph(rootDir: str, rootManPath: str) -> bool uses /fs:ro, /env:ro {
+    let rd = lk_read_small_file(rootManPath, lk_man_buf)
+    if rd.err != 0 {
+        lk_add_finding(LkCodeMissing, "root", lk_join2("cannot read manifest: ", rootManPath))
+        return false
+    }
+    let rootManLen = rd.val
+    let rootManCopy = lk_store_bytes(lk_man_buf[0..rootManLen])
+    if lk_overflow {
+        lk_add_finding(LkCodeOverflow, "root", "manifest exceeds arena capacity")
+        return false
+    }
+    let envReplace = os.env("KUDA_REPLACE") ?? ""
+    var rootSummary = kudac.pkg_parse_manifest(rootManCopy.bytes())
+    if !rootSummary.ok {
+        lk_add_finding(LkCodeParse, "root", "failed to parse root kuda.toml")
+        return false
+    }
+    let rootName = lk_store(rootManCopy.bytes()[rootSummary.name_start..rootSummary.name_end].as_str())
+    let rootVer = lk_store(rootManCopy.bytes()[rootSummary.version_start..rootSummary.version_end].as_str())
+    let rootMod = lk_store(rootManCopy.bytes()[kudac.g_pkg_module_start..kudac.g_pkg_module_end].as_str())
+    let rootSha = lk_sha_bytes_hex(rootManCopy.bytes())
+    var displayRoot = rootName
+    if displayRoot == "" {
+        displayRoot = tl_basename(rootDir)
+    }
+    lk_pkgs[0] = LkPkg.{ name: displayRoot, module: rootMod, version: rootVer, dir: lk_store(rootDir), man_path: lk_store(rootManPath), commit: lk_resolve_git_commit(rootDir), man_sha: rootSha, tree_sha: "", src_kind: LkSrcRoot, pin_kind: LkPinLocal, direct_caps: 0u64, total_caps: 0u64, has_manifest: true, has_root_allow: rootSummary.has_ceiling, root_allow: rootSummary.caps_mask, src_start: 0, src_count: 0, file_count: 0 }
+    lk_pkg_count = 1
+    var cursor: usize = 0
+    while cursor < lk_pkg_count {
+        let pkgIdx = cursor
+        cursor += 1
+        if !lk_pkgs[pkgIdx].has_manifest {
+            continue
+        }
+        let mp = lk_pkgs[pkgIdx].man_path
+        let mr = lk_read_small_file(mp, lk_man_buf)
+        if mr.err != 0 {
+            lk_add_finding(LkCodeMissing, lk_pkgs[pkgIdx].name, lk_join2("cannot read manifest: ", mp))
+            return false
+        }
+        let manBytes = lk_man_buf[0..mr.val]
+        let sum = kudac.pkg_parse_manifest(manBytes)
+        if !sum.ok {
+            lk_add_finding(LkCodeParse, lk_pkgs[pkgIdx].name, lk_join2("invalid manifest: ", mp))
+            return false
+        }
+        let depCount = kudac.g_pkg_dep_count as usize
+        // Snapshot parsed dependency rows because resolving child manifests
+        // overwrites kudac.g_pkg_dep_* globals.
+        var aliases: [128]str
+        var paths: [128]str
+        var vers: [128]str
+        var caps: [128]u64
+        var flags: [128]u32
+        var isMod: [128]bool
+        for di in 0..depCount {
+            aliases[di] = lk_store_bytes(manBytes[kudac.pkg_dep_name_start(di as u32)..kudac.pkg_dep_name_end(di as u32)])
+            paths[di] = lk_store_bytes(manBytes[kudac.pkg_dep_path_start(di as u32)..kudac.pkg_dep_path_end(di as u32)])
+            vers[di] = lk_store_bytes(manBytes[kudac.pkg_dep_ver_start(di as u32)..kudac.pkg_dep_ver_end(di as u32)])
+            caps[di] = kudac.pkg_dep_caps(di as u32)
+            flags[di] = kudac.pkg_dep_flags(di as u32)
+            isMod[di] = kudac.g_pkg_dep_module[di]
+        }
+        if lk_overflow {
+            lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "arena capacity exceeded")
+            return false
+        }
+        for di in 0..depCount {
+            var mod = ""
+            if isMod[di] {
+                mod = paths[di]
+            }
+            var replaced = false
+            var srcKind = LkSrcLocal
+            let depDir = lk_resolve_dep_dir(rootDir, rootManCopy.bytes(), envReplace, lk_pkgs[pkgIdx].dir, aliases[di], paths[di], mod, vers[di], isMod[di], &mut replaced, &mut srcKind)
+            if depDir == "" || !fs.exists(depDir) {
+                var desc = paths[di]
+                if isMod[di] {
+                    desc = lk_join3(mod, "@", vers[di])
+                }
+                lk_add_finding(LkCodeMissing, aliases[di], lk_join2("dependency not found offline: ", desc))
+                return false
+            }
+            var depIdx = lk_find_pkg_by_dir(depDir)
+            if depIdx == lk_pkg_count {
+                if lk_pkg_count >= lk_pkgs.len {
+                    lk_add_finding(LkCodeOverflow, aliases[di], "too many packages in graph")
+                    return false
+                }
+                let depMan = lk_join2(depDir, "/kuda.toml")
+                let hasMan = depMan != "" && fs.exists(depMan)
+                var dName = aliases[di]
+                var dMod = mod
+                var dVer = vers[di]
+                var dManSha = ""
+                if hasMan {
+                    let dr = lk_read_small_file(depMan, lk_man_buf)
+                    if dr.err != 0 {
+                        lk_add_finding(LkCodeMissing, aliases[di], lk_join2("cannot read dep manifest: ", depMan))
+                        return false
+                    }
+                    let dBytes = lk_man_buf[0..dr.val]
+                    let dSum = kudac.pkg_parse_manifest(dBytes)
+                    if !dSum.ok {
+                        lk_add_finding(LkCodeParse, aliases[di], lk_join2("invalid dep manifest: ", depMan))
+                        return false
+                    }
+                    let parsedName = dBytes[dSum.name_start..dSum.name_end].as_str()
+                    if parsedName != "" {
+                        dName = lk_store(parsedName)
+                    }
+                    let parsedMod = dBytes[kudac.g_pkg_module_start..kudac.g_pkg_module_end].as_str()
+                    if parsedMod != "" {
+                        dMod = lk_store(parsedMod)
+                    }
+                    if dVer == "" {
+                        dVer = lk_store_bytes(dBytes[dSum.version_start..dSum.version_end])
+                    }
+                    dManSha = lk_sha_bytes_hex(dBytes)
+                }
+                var commit = lk_resolve_git_commit(depDir)
+                if commit == "" {
+                    let pinSha = tl_extract_commit_sha(dVer)
+                    if pinSha != "" {
+                        commit = lk_store(pinSha)
+                    }
+                }
+                let pinKind = lk_classify_pin(vers[di], commit, srcKind)
+                lk_pkgs[depIdx] = LkPkg.{ name: dName, module: dMod, version: dVer, dir: depDir, man_path: depMan, commit: commit, man_sha: dManSha, tree_sha: "", src_kind: srcKind, pin_kind: pinKind, direct_caps: 0u64, total_caps: 0u64, has_manifest: hasMan, has_root_allow: false, root_allow: 0u64, src_start: 0, src_count: 0, file_count: 0 }
+                lk_pkg_count += 1
+            } else if isMod[di] && !replaced {
+                let p = lk_classify_pin(vers[di], lk_pkgs[depIdx].commit, srcKind)
+                if p == LkPinMutable {
+                    lk_pkgs[depIdx].pin_kind = LkPinMutable
+                }
+            }
+            if lk_edge_count >= lk_edges.len {
+                lk_add_finding(LkCodeOverflow, aliases[di], "too many dependency edges")
+                return false
+            }
+            lk_edges[lk_edge_count] = LkEdge.{ parent: pkgIdx, dep: depIdx, alias: aliases[di], dep_ver: vers[di], dep_caps: caps[di], dep_flags: flags[di], is_module: isMod[di], is_replaced: replaced }
+            lk_edge_count += 1
+        }
+    }
+    // Hash trees & scan direct capabilities for every resolved package.
+    for i in 0..lk_pkg_count {
+        if !lk_scan_pkg_tree(i) {
+            return false
+        }
+    }
+    // Propagate capabilities bottom-up through kudac's DAG sorter (catches cycles).
+    if kudac.pkg_dag_reset(lk_pkg_count as u32) != kudac.PKG_OK {
+        lk_add_finding(LkCodeOverflow, lk_pkgs[0].name, "DAG capacity exceeded")
+        return false
+    }
+    for e in 0..lk_edge_count {
+        if kudac.pkg_dag_add_dep(lk_edges[e].parent as u32, lk_edges[e].dep as u32) != kudac.PKG_OK {
+            lk_add_finding(LkCodeOverflow, lk_pkgs[0].name, "DAG edge capacity exceeded")
+            return false
+        }
+    }
+    let topo = kudac.pkg_dag_topo_sort()
+    if !topo.ok {
+        lk_add_finding(LkCodeCycle, lk_pkgs[0].name, "cyclic dependency graph")
+        return false
+    }
+    for i in 0..lk_pkg_count {
+        lk_pkgs[i].total_caps = lk_pkgs[i].direct_caps
+    }
+    for ti in 0..topo.sorted_count {
+        let id = kudac.pkg_dag_sorted_at(ti) as usize
+        for e in 0..lk_edge_count {
+            if lk_edges[e].dep == id {
+                lk_pkgs[lk_edges[e].parent].total_caps |= lk_pkgs[id].total_caps
+            }
+        }
+    }
+    // Deterministic alphabetical order by package name.
+    for i in 0..lk_pkg_count {
+        lk_order[i] = i
+    }
+    var i: usize = 1
+    while i < lk_pkg_count {
+        let cur = lk_order[i]
+        var j = i
+        while j > 0 && lk_str_lt(lk_pkgs[cur].name, lk_pkgs[lk_order[j - 1]].name) {
+            lk_order[j] = lk_order[j - 1]
+            j -= 1
+        }
+        lk_order[j] = cur
+        i += 1
+    }
+    return !lk_overflow
+}
+
+func lk_render_lockfile() {
+    lk_lock_out_len = 0
+    lk_out_put("# Generated by kuda lock. Do not edit by hand.\nversion = 1\n")
+    for oi in 0..lk_pkg_count {
+        let p = lk_pkgs[lk_order[oi]]
+        lk_out_put("\n[[package]]\nname = ")
+        lk_out_quoted(p.name)
+        if p.module != "" {
+            lk_out_put("\nmodule = ")
+            lk_out_quoted(p.module)
+        }
+        if p.version != "" {
+            lk_out_put("\nversion = ")
+            lk_out_quoted(p.version)
+        }
+        lk_out_put("\nsource = ")
+        lk_out_quoted(lk_source_label(p.src_kind))
+        lk_out_put("\ncommit = ")
+        lk_out_quoted(p.commit)
+        lk_out_put("\nmanifest_sha256 = ")
+        lk_out_quoted(p.man_sha)
+        lk_out_put("\ntree_sha256 = ")
+        lk_out_quoted(p.tree_sha)
+        lk_out_put("\nuses = ")
+        lk_write_cap_array(p.total_caps, false)
+        lk_out_put("\nunsafe_rows = ")
+        lk_write_cap_array(p.total_caps, true)
+        lk_out_put("\n[package.sources]\n")
+        for si in 0..p.src_count {
+            let f = lk_sources[p.src_start + si]
+            lk_out_quoted(f.rel)
+            lk_out_put(" = ")
+            lk_out_quoted(f.sha)
+            lk_out_byte(LkByteLF)
+        }
+    }
+}
+
+func lk_verify_lockfile(lockPath: str) -> bool uses /fs:ro {
+    if !fs.exists(lockPath) {
+        lk_add_finding(LkCodeTamper, lk_pkgs[0].name, lk_join2("missing lockfile: ", lockPath))
+        return false
+    }
+    let rd = lk_read_small_file(lockPath, lk_lock_disk)
+    if rd.err != 0 {
+        lk_add_finding(LkCodeTamper, lk_pkgs[0].name, lk_join2("cannot read lockfile: ", lockPath))
+        return false
+    }
+    let disk = lk_lock_disk[0..rd.val]
+    let want = lk_lock_out[0..lk_lock_out_len]
+    if disk.len == want.len {
+        var same = true
+        for i in 0..disk.len {
+            if disk[i] != want[i] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+    }
+    // Report the first differing line to make drift actionable.
+    var lineNo: u64 = 1
+    var pos: usize = 0
+    while pos < disk.len && pos < want.len {
+        if disk[pos] != want[pos] {
+            break
+        }
+        if disk[pos] == LkByteLF {
+            lineNo += 1
+        }
+        pos += 1
+    }
+    var nBuf: [24]u8
+    let nn = lk_format_u64(nBuf, 0, lineNo)
+    lk_add_finding(LkCodeTamper, lk_pkgs[0].name, lk_join2("kuda.lock drift at line ", nBuf[0..nn].as_str()))
+    return false
+}
+
+func lk_resolve_target(arg: str, dirOut: &mut str, manOut: &mut str) -> bool {
+    var target = arg
+    if target == "" {
+        target = "."
+    }
+    if target.ends_with(".toml") {
+        *manOut = target
+        * dirOut = lk_strip_slash(parent(target))
+        return true
+    }
+    let clean = lk_strip_slash(target)
+    * dirOut = clean
+    * manOut = lk_join2(clean, "/kuda.toml")
+    return !lk_overflow
+}
+
+func lk_write_atomic(lockPath: str, data: []u8) -> bool uses /fs:rw {
+    var tn = tl_put(lk_tmp_a, 0, lockPath)
+    tn = tl_put(lk_tmp_a, tn, ".tmp-")
+    tn = tl_put(lk_tmp_a, tn, numberText(os.pid()))
+    if tn >= lk_tmp_a.len {
+        return false
+    }
+    let tmpPath = lk_tmp_a[0..tn].as_str()
+    let wr = fs.write_file(tmpPath, data)
+    if wr.err != 0 || wr.val != data.len {
+        fs.unlink(tmpPath)
+        return false
+    }
+    let rn = fs.rename(tmpPath, lockPath)
+    if rn.err != 0 {
+        fs.unlink(tmpPath)
+        return false
+    }
+    return true
+}
+
+func lk_emit_findings_json() uses /io/stdout:wo {
+    print("[")
+    for i in 0..lk_finding_count {
+        if i > 0 {
+            print(",")
+        }
+        let f = lk_findings[i]
+        print("{\"code\":\"KD")
+        print("{}", f.code)
+        print("\",\"package\":")
+        tl_print_json_str(f.pkg_name)
+        print(",\"message\":")
+        tl_print_json_str(f.detail)
+        print("}")
+    }
+    print("]")
+}
+
+func lk_emit_findings_text(prefix: str) uses /io/stderr:wo {
+    for i in 0..lk_finding_count {
+        let f = lk_findings[i]
+        eprintln("{}: KD{} [{}] {}", prefix, f.code, f.pkg_name, f.detail)
+    }
+}
+
+func lk_audit_caps_and_pins() {
+    let rootHasAllow = lk_pkgs[0].has_root_allow
+    let rootAllow = lk_pkgs[0].root_allow
+    for e in 0..lk_edge_count {
+        let edge = lk_edges[e]
+        let dep = lk_pkgs[edge.dep]
+        if edge.is_module && !edge.is_replaced {
+            let pin = lk_classify_pin(edge.dep_ver, dep.commit, dep.src_kind)
+            if pin == LkPinMutable {
+                lk_add_finding(LkCodeUnpinned, dep.name, lk_join3("unpinned mutable ref \"", edge.dep_ver, "\""))
+            }
+        }
+        let hasCaps = (edge.dep_flags & kudac.PKG_DEP_HAS_CAPS) != 0u32
+        let allowUnsafe = (edge.dep_flags & kudac.PKG_DEP_UNSAFE) != 0u32
+        let requirePure = (edge.dep_flags & kudac.PKG_DEP_PURE) != 0u32
+        var allowed = dep.total_caps
+        if hasCaps {
+            allowed = edge.dep_caps
+        }
+        let depRc = kudac.pkg_check_ceiling_masks(dep.total_caps, allowed, allowUnsafe, requirePure)
+        if depRc == kudac.PKG_ERR_UNSAFE {
+            lk_add_finding(LkCodeUnsafe, dep.name, lk_join2("unapproved /unsafe capability: ", lk_format_caps_str(dep.total_caps)))
+        } else if depRc == kudac.PKG_ERR_CAP_ESC {
+            lk_add_finding(LkCodeCapEsc, dep.name, lk_join2("exceeds dependency capability ceiling: ", lk_format_caps_str(dep.total_caps)))
+        }
+        if rootHasAllow {
+            let rootRc = kudac.pkg_check_ceiling_masks(dep.total_caps, rootAllow, true, false)
+            if rootRc != kudac.PKG_OK {
+                lk_add_finding(LkCodeRootCap, dep.name, lk_join2("exceeds root [capabilities].allow: ", lk_format_caps_str(dep.total_caps)))
+            }
+        }
+    }
+    if rootHasAllow && lk_pkg_count > 0 {
+        let rootRc = kudac.pkg_check_ceiling_masks(lk_pkgs[0].total_caps, rootAllow, true, false)
+        if rootRc != kudac.PKG_OK {
+            lk_add_finding(LkCodeRootCap, lk_pkgs[0].name, lk_join2("root exceeds [capabilities].allow: ", lk_format_caps_str(lk_pkgs[0].total_caps)))
+        }
+    }
+}
+
+func lockCommand(cmd: usize) -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var verify = false
+    var json = false
+    var target = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--verify" {
+            verify = true
+        } else if a == "--json" {
+            json = true
+        } else if a.starts_with("-") {
+            return usageOf(cmd)
+        } else if target == "" {
+            target = a
+        } else {
+            return usageOf(cmd)
+        }
+        i += 1
+    }
+    lk_reset()
+    var dir = ""
+    var manPath = ""
+    if !lk_resolve_target(target, &mut dir, &mut manPath) {
+        eprintln("kuda lock: path exceeds capacity")
+        return 1
+    }
+    let lockPath = lk_join2(dir, "/kuda.lock")
+    if !lk_collect_graph(dir, manPath) {
+        if json {
+            print("{\"ok\":false,\"command\":\"lock\",\"verify\":")
+            print("{}", verify)
+            print(",\"findings\":")
+            lk_emit_findings_json()
+            println("}")
+        } else {
+            lk_emit_findings_text("kuda lock")
+        }
+        return 1
+    }
+    lk_render_lockfile()
+    if lk_overflow {
+        eprintln("kuda lock: KD5012 lockfile exceeds buffer capacity")
+        return 1
+    }
+    if verify {
+        let ok = lk_verify_lockfile(lockPath)
+        if json {
+            print("{\"ok\":")
+            print("{}", ok)
+            print(",\"command\":\"lock\",\"verify\":true,\"packages\":")
+            print("{}", lk_pkg_count)
+            print(",\"findings\":")
+            lk_emit_findings_json()
+            println("}")
+        } else if ok {
+            println("kuda lock: ok ({} package(s) verified)", lk_pkg_count)
+        } else {
+            lk_emit_findings_text("kuda lock")
+        }
+        if ok {
+            return 0
+        }
+        return 1
+    }
+    if !lk_write_atomic(lockPath, lk_lock_out[0..lk_lock_out_len]) {
+        eprintln("kuda lock: cannot write {}", lockPath)
+        return 1
+    }
+    if json {
+        print("{\"ok\":true,\"command\":\"lock\",\"verify\":false,\"path\":")
+        tl_print_json_str(lockPath)
+        print(",\"packages\":")
+        print("{}", lk_pkg_count)
+        println(",\"findings\":[]}")
+    } else {
+        println("kuda lock: wrote {} ({} package(s))", lockPath, lk_pkg_count)
+    }
+    return 0
+}
+
+func auditCommand(cmd: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var json = false
+    var target = ""
+    var i: usize = 2
+    while i < os.argc() {
+        let a = os.argv(i)
+        if a == "--json" {
+            json = true
+        } else if a.starts_with("-") {
+            return usageOf(cmd)
+        } else if target == "" {
+            target = a
+        } else {
+            return usageOf(cmd)
+        }
+        i += 1
+    }
+    lk_reset()
+    var dir = ""
+    var manPath = ""
+    if !lk_resolve_target(target, &mut dir, &mut manPath) {
+        eprintln("kuda audit: path exceeds capacity")
+        return 1
+    }
+    let lockPath = lk_join2(dir, "/kuda.lock")
+    let loaded = lk_collect_graph(dir, manPath)
+    if loaded {
+        lk_render_lockfile()
+        if lk_overflow {
+            lk_add_finding(LkCodeOverflow, lk_pkgs[0].name, "lockfile exceeds buffer capacity")
+        } else {
+            let _ = lk_verify_lockfile(lockPath)
+        }
+        lk_audit_caps_and_pins()
+    }
+    let ok = loaded && lk_finding_count == 0
+    if json {
+        print("{\"ok\":")
+        print("{}", ok)
+        print(",\"command\":\"audit\",\"packages\":[")
+        for oi in 0..lk_pkg_count {
+            if oi > 0 {
+                print(",")
+            }
+            let p = lk_pkgs[lk_order[oi]]
+            print("{\"name\":")
+            tl_print_json_str(p.name)
+            print(",\"source\":")
+            tl_print_json_str(lk_source_label(p.src_kind))
+            print(",\"pin\":")
+            tl_print_json_str(lk_pin_label(p.pin_kind))
+            print(",\"commit\":")
+            tl_print_json_str(p.commit)
+            print(",\"tree_sha256\":")
+            tl_print_json_str(p.tree_sha)
+            print(",\"uses\":")
+            lk_write_cap_array_stdout(p.total_caps)
+            print("}")
+        }
+        print("],\"findings\":")
+        lk_emit_findings_json()
+        println("}")
+    } else {
+        for oi in 0..lk_pkg_count {
+            let p = lk_pkgs[lk_order[oi]]
+            var shortTree = p.tree_sha
+            if shortTree.len > 12 {
+                shortTree = str.slice(shortTree, 0, 12)
+            }
+            var pinDesc = lk_pin_label(p.pin_kind)
+            if p.commit.len >= 12 {
+                pinDesc = str.slice(p.commit, 0, 12)
+            }
+            println("  {} ({}, pin={}, tree={}) uses {}", p.name, lk_source_label(p.src_kind), pinDesc, shortTree, lk_format_caps_str(p.total_caps))
+        }
+        if ok {
+            println("kuda audit: ok ({} package(s))", lk_pkg_count)
+        } else {
+            lk_emit_findings_text("kuda audit")
+            eprintln("kuda audit: failed ({} finding(s))", lk_finding_count)
+        }
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}
+
+func lk_write_cap_array_stdout(mask: u64) uses /io/stdout:wo {
+    let saved = lk_lock_out_len
+    lk_write_cap_array(mask, false)
+    print("{}", lk_lock_out[saved..lk_lock_out_len].as_str())
+    lk_lock_out_len = saved
+}

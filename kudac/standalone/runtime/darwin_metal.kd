@@ -1,0 +1,282 @@
+pkg system
+
+// Private Darwin/arm64 entry points. Each method used below takes only
+// words or indirect aggregates in the argument registers.
+extern "linux" func metalDevice() -> usize;
+
+extern "linux" func metalClass(p: usize) -> usize;
+
+extern "linux" func metalSelector(p: usize) -> usize;
+
+extern "linux" func metalSend(receiver: usize, selector: usize, a: usize, b: usize, c: usize) -> usize;
+
+// Only literal class names and selectors pass through these two helpers.
+// copyPath writes a trailing zero, even for a string inside a larger literal.
+func metalType(name: str) -> usize {
+    var buf: [64]u8
+    let p = copyPath(name, buf[..])
+    if p.err != 0 {
+        return 0
+    }
+    return metalClass(p.val)
+}
+
+func metalMethod(name: str) -> usize {
+    var buf: [64]u8
+    let p = copyPath(name, buf[..])
+    if p.err != 0 {
+        return 0
+    }
+    return metalSelector(p.val)
+}
+
+// For methods where zero means failure. Void methods and properties
+// which allow zero use checked selectors directly.
+func metalGet(receiver: usize, method: str, a: usize, b: usize, c: usize) -> usize {
+    let selector = metalMethod(method)
+    if receiver == 0 || selector == 0 {
+        return 0
+    }
+    return metalSend(receiver, selector, a, b, c)
+}
+
+// The shader and its entry name are UTF-8 data with explicit lengths.
+// NSString copies the bytes, so it never borrows a Kuda slice.
+func metalText(value: str) -> usize {
+    let init = metalMethod("initWithBytes:length:encoding:")
+    if init == 0 || value.len == 0 {
+        return 0
+    }
+    let string = metalGet(metalType("NSString"), "alloc", 0, 0, 0)
+    if string == 0 {
+        return 0
+    }
+    let bytes = value.bytes()
+    return metalSend(string, init, (&bytes[0]) as usize, bytes.len, 4)
+}
+
+func metalLibrary(device: usize, source: str, release: usize) -> usize {
+    let fast = metalMethod("setFastMathEnabled:")
+    if fast == 0 {
+        return 0
+    }
+    let options = metalGet(metalType("MTLCompileOptions"), "new", 0, 0, 0)
+    if options == 0 {
+        return 0
+    }
+    defer metalSend(options, release, 0, 0, 0)
+    metalSend(options, fast, 0, 0, 0)
+    let code = metalText(source)
+    if code == 0 {
+        return 0
+    }
+    defer metalSend(code, release, 0, 0, 0)
+    return metalGet(device, "newLibraryWithSource:options:error:", code, options, 0)
+}
+
+func metalPipeline(device: usize, library: usize, entry: str, release: usize) -> usize {
+    let name = metalText(entry)
+    if name == 0 {
+        return 0
+    }
+    defer metalSend(name, release, 0, 0, 0)
+    let kernel = metalGet(library, "newFunctionWithName:", name, 0, 0)
+    if kernel == 0 {
+        return 0
+    }
+    defer metalSend(kernel, release, 0, 0, 0)
+    // MTLFunctionTypeKernel
+    if metalGet(kernel, "functionType", 0, 0, 0) != 3 {
+        return 0
+    }
+    return metalGet(device, "newComputePipelineStateWithFunction:error:", kernel, 0, 0)
+}
+
+func metalShape(bytes: usize, stride: usize) -> bool {
+    if stride != 4 && stride != 8 && stride != 16 && stride != 48 && stride != 64 {
+        return false
+    }
+    return bytes > 0 && bytes % stride == 0 && bytes / stride <= 0xffffffff
+}
+
+func metalBuffersFree(buffers: []usize, release: usize) {
+    for buffer in buffers {
+        if buffer != 0 {
+            metalSend(buffer, release, 0, 0, 0)
+        }
+    }
+}
+
+// Zero resource options request shared storage with default hazard
+// tracking. Copy even the writable input so all failed calls leave the
+// caller's bytes untouched. The last buffer persists across dispatches.
+func metalUpload(device: usize, inputs: [][]u8, out: []u8, strides: []usize, mut buffers: []mut usize, mut counts: []mut u32) -> usize {
+    let limit = metalGet(device, "maxBufferLength", 0, 0, 0)
+    let create = metalMethod("newBufferWithBytes:length:options:")
+    let mode = metalMethod("storageMode")
+    if limit == 0 || create == 0 || mode == 0 {
+        return 0
+    }
+    var contents: usize
+    for i in 0..buffers.len {
+        var bytes = out
+        if i < inputs.len {
+            bytes = inputs[i]
+        }
+        if bytes.len > limit {
+            return 0
+        }
+        counts[i] = (bytes.len / strides[i]) as u32
+        let buffer = metalSend(device, create, (&bytes[0]) as usize, bytes.len, 0)
+        buffers[i] = buffer
+        if buffer == 0 || metalSend(buffer, mode, 0, 0, 0) != 0 || metalGet(buffer, "length", 0, 0, 0) < bytes.len {
+            return 0
+        }
+        contents = metalGet(buffer, "contents", 0, 0, 0)
+        if contents == 0 {
+            return 0
+        }
+    }
+    return contents
+}
+
+func metalExecute(queue: usize, pipeline: usize, buffers: []usize, counts: []u32, groups: usize, width: usize, repeats: usize) -> i32 {
+    let setPipeline = metalMethod("setComputePipelineState:")
+    let setBuffer = metalMethod("setBuffer:offset:atIndex:")
+    let setBytes = metalMethod("setBytes:length:atIndex:")
+    let dispatch = metalMethod("dispatchThreadgroups:threadsPerThreadgroup:")
+    let end = metalMethod("endEncoding")
+    let commit = metalMethod("commit")
+    let wait = metalMethod("waitUntilCompleted")
+    let status = metalMethod("status")
+    if setPipeline == 0 || setBuffer == 0 || setBytes == 0 || dispatch == 0 || end == 0 || commit == 0 || wait == 0 || status == 0 {
+        return 7
+    }
+    let poolType = metalType("NSAutoreleasePool")
+    let create = metalMethod("new")
+    let drain = metalMethod("drain")
+    let getCommand = metalMethod("commandBuffer")
+    let getEncoder = metalMethod("computeCommandEncoderWithDispatchType:")
+    if poolType == 0 || create == 0 || drain == 0 || getCommand == 0 || getEncoder == 0 {
+        return 7
+    }
+    // Keep at most 16 dispatches and 65536 invocations per submission.
+    // A larger grid stays intact and takes a submission of its own.
+    let limit = math.max(1usize, math.min(16usize, 65536 / (groups * width)))
+    var done: usize
+    while done < repeats {
+        // The pool drains at the end of each batch, including early exits.
+        // The retained pipeline and buffers outlive all these commands.
+        let pool = metalSend(poolType, create, 0, 0, 0)
+        if pool == 0 {
+            return 7
+        }
+        defer metalSend(pool, drain, 0, 0, 0)
+        let command = metalSend(queue, getCommand, 0, 0, 0)
+        if command == 0 {
+            return 7
+        }
+        // MTLDispatchTypeSerial makes each pass see the previous writes.
+        let encoder = metalSend(command, getEncoder, 0, 0, 0)
+        if encoder == 0 {
+            return 7
+        }
+        metalSend(encoder, setPipeline, pipeline, 0, 0)
+        for i in 0..buffers.len {
+            metalSend(encoder, setBuffer, buffers[i], 0, i)
+            metalSend(encoder, setBytes, (&counts[i]) as usize, 4, buffers.len + i)
+        }
+        let batch = math.min(limit, repeats - done)
+        for i in 0..batch {
+            // Apple arm64 passes each 24-byte MTLSize by address of a copy.
+            let grid = [groups, 1, 1]
+            let block = [width, 1, 1]
+            metalSend(encoder, dispatch, (&grid[0]) as usize, (&block[0]) as usize, 0)
+        }
+        metalSend(encoder, end, 0, 0, 0)
+        metalSend(command, commit, 0, 0, 0)
+        metalSend(command, wait, 0, 0, 0)
+        // Only MTLCommandBufferStatusCompleted permits CPU readback.
+        if metalSend(command, status, 0, 0, 0) != 4 {
+            return 8
+        }
+        done += batch
+    }
+    return 0
+}
+
+func gpu_dispatch(source: str, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
+    if source.len == 0 || entry.len == 0 || inputs.len > 7 || strides.len != inputs.len + 1 {
+        return 1
+    }
+    if groups == 0 || groups > 0xffffffff || width == 0 || width > 1024 || repeats == 0 || repeats > 65535 {
+        return 1
+    }
+    if !metalShape(out.len, strides[inputs.len]) {
+        return 1
+    }
+    for i in 0..inputs.len {
+        if !metalShape(inputs[i].len, strides[i]) {
+            return 1
+        }
+    }
+    for c in source {
+        if c == 0 {
+            return 1
+        }
+    }
+    for c in entry {
+        if c == 0 {
+            return 1
+        }
+    }
+    let release = metalMethod("release")
+    let drain = metalMethod("drain")
+    if release == 0 || drain == 0 {
+        return 3
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, drain, 0, 0, 0)
+    let device = metalDevice()
+    if device == 0 {
+        return 3
+    }
+    defer metalSend(device, release, 0, 0, 0)
+    let queue = metalGet(device, "newCommandQueue", 0, 0, 0)
+    if queue == 0 {
+        return 3
+    }
+    defer metalSend(queue, release, 0, 0, 0)
+    let library = metalLibrary(device, source, release)
+    if library == 0 {
+        return 4
+    }
+    defer metalSend(library, release, 0, 0, 0)
+    let pipeline = metalPipeline(device, library, entry, release)
+    if pipeline == 0 {
+        return 5
+    }
+    defer metalSend(pipeline, release, 0, 0, 0)
+    if width > metalGet(pipeline, "maxTotalThreadsPerThreadgroup", 0, 0, 0) {
+        return 5
+    }
+    var buffers: [8]usize
+    var counts: [8]u32
+    defer metalBuffersFree(buffers[..strides.len], release)
+    let data = metalUpload(device, inputs, out, strides, buffers[..strides.len], counts[..strides.len])
+    if data == 0 {
+        return 6
+    }
+    let rc = metalExecute(queue, pipeline, buffers[..strides.len], counts[..strides.len], groups, width, repeats)
+    if rc != 0 {
+        return rc
+    }
+    let result = borrow(data, out.len).bytes()
+    for i in 0..out.len {
+        out[i] = result[i]
+    }
+    return 0
+}
