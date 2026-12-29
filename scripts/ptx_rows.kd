@@ -201,6 +201,75 @@ func variants(name: str, bits: usize, width: usize) uses /io/stdout:wo {
     emit(name, bits, width, 4)
 }
 
+// Expand complete .mll Q8 groups into the FP32 input of a pedantic GEMM.
+// Each thread reads four aligned signed bytes and writes one aligned float4.
+// N counts four-byte words. Use at most 2^30 words, with 16 per scale and no row padding.
+func expand_q8() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_rows_expand_q8_64(
+            .param .u64 W, .param .u64 S, .param .u64 OUT, .param .u32 N)
+        {
+            .reg .u32 %thread, %i, %j, %col, %word, %g;
+            .reg .u64 %w, %s, %p, %dst;
+            .reg .f32 %v<4>, %scale;
+            .reg .pred %done;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %ntid.x;
+            mov.u32 %thread, %tid.x;
+            mad.lo.u32 %i, %i, %j, %thread;
+            ld.param.u32 %j, [N];
+            setp.ge.u32 %done, %i, %j;
+            @%done ret;
+            ld.param.u64 %w, [W];
+            ld.param.u64 %s, [S];
+            ld.param.u64 %dst, [OUT];
+            shl.b32 %col, %i, 2;
+            mov.u32 %g, 64;
+    """)
+    weights(8, 4)
+    for i in 0..4 {
+        println("    mul.rn.f32 %v{}, %v{}, %scale;", i, i)
+    }
+    line("""
+            mad.wide.u32 %p, %i, 16, %dst;
+            st.global.v4.f32 [%p], {%v0,%v1,%v2,%v3};
+            ret;
+        }
+    """)
+}
+
+// Apply the optional bias after the GEMM has rounded its output to FP32.
+func add_bias() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_rows_add_bias(
+            .param .u64 OUT, .param .u64 BIAS, .param .u32 N, .param .u32 WIDTH)
+        {
+            .reg .u32 %thread, %i, %j;
+            .reg .u64 %p, %b;
+            .reg .f32 %v, %a;
+            .reg .pred %done;
+            mov.u32 %i, %ctaid.x;
+            mov.u32 %j, %ntid.x;
+            mov.u32 %thread, %tid.x;
+            mad.lo.u32 %i, %i, %j, %thread;
+            ld.param.u32 %j, [N];
+            setp.ge.u32 %done, %i, %j;
+            @%done ret;
+            ld.param.u64 %p, [OUT];
+            ld.param.u64 %b, [BIAS];
+            ld.param.u32 %j, [WIDTH];
+            rem.u32 %j, %i, %j;
+            mad.wide.u32 %p, %i, 4, %p;
+            mad.wide.u32 %b, %j, 4, %b;
+            ld.global.f32 %v, [%p];
+            ld.global.f32 %a, [%b];
+            add.rn.f32 %v, %v, %a;
+            st.global.f32 [%p], %v;
+            ret;
+        }
+    """)
+}
+
 func main() -> i32 uses /io/stdout:wo {
     line(".version 6.4")
     line(".target sm_75")
@@ -208,5 +277,7 @@ func main() -> i32 uses /io/stdout:wo {
     variants("q4", 4, 8)
     variants("q8", 8, 4)
     variants("f32", 32, 4)
+    expand_q8()
+    add_bias()
     return 0
 }
