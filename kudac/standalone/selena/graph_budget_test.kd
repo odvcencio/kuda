@@ -1,0 +1,203 @@
+pkg selena_compiler
+
+test "graph budgets count shared programs, indirect materials and once passes" {
+    var parser: Parser
+    parser.src = """
+        @budget(commands=1792)
+        graph Fleet(size: uvec2) {
+            uniform light: shadow
+            uniform camera: hull
+            uniform paint: hull
+            buffer rows: upload(vec4, 8)
+            buffer poses: storage(vec4, 16)
+            buffer draws: storage(u32, 10)
+            buffer casters: storage(vec4, 16)
+            buffer spans: storage(u32, 10)
+            resource atlas: textureDepth2d(64, 64)
+            resource hdr: texture2d(rgba16float, size)
+            resource z: textureDepth2d(size)
+            pass view = compute hull.cull(frame: camera, rows: rows, instances: poses, args: draws) dispatch(1, 1, 1)
+            pass ship = render hull(camera, paint, atlas: atlas) indirect(poses, draws, 2) -> load(hdr), depth(z)
+            pass dusk = render sky(camera) -> color(hdr)
+            pass sun = once render shadow(light) indirect(casters, spans, 2) -> depth(atlas)
+            pass project = once compute hull.cull(frame: light, rows: rows, instances: casters, args: spans) dispatch(1, 1, 1)
+            pass present = render display(camera, image: hdr) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    assert(graphBlock(&mut parser, &mut g))
+    let imports = [GraphShader.{ alias: "hull", target: "rgba16float" }, GraphShader.{ alias: "shadow" }, GraphShader.{ alias: "sky" }, GraphShader.{ alias: "display" }]
+    var programs: [128]usize
+    var formats: [4]u8
+    var deps: GraphDependencies
+    // Supply the linker's slots and access modes. No shader payloads
+    // are added, so bulk here is only groups and attachments.
+    g.passes[1].indexed = true
+    g.passes[1].inputs[0].slot = 1
+    g.passes[3].indexed = true
+    g.passes[5].inputs[0].slot = 1
+    g.passes[5].inputs[0].sampler = 2
+    for i in 0..g.passCount {
+        let shader = graphImport(imports[..], g.passes[i].shader)
+        assert(graphProgram(&mut g, programs[..], i, shader) == (i != 4))
+        if g.passes[i].kind == "compute" {
+            for j in 0..3 {
+                g.passes[i].inputs[j].slot = j + 1
+                g.passes[i].inputs[j].writable = j != 0
+            }
+        }
+        g.bulkBytes += graphPassBytes(&g.passes[i])
+    }
+    assert(validateGraph(&mut g, imports[..], formats[..], &mut deps))
+    assert(formats[0] == 7 && formats[1] == 1 && formats[2] == 3 && formats[3] == 1)
+    assert(g.usesMesh && g.programCount == 5 && g.passes[4].pipeline == 0 && g.order[0] == 4)
+    assert(g.onceCount == 2 && graphGroups(&g) == 7 && graphSlots(&g) == 34)
+    assert(g.firstCommands == 1792 && g.nextCommands == 552)
+    assert(g.bulkBytes == 592 && graphFrameBytes(&g) == 2640)
+    g.commandLimit = 1791
+    assert(!validateGraph(&mut g, imports[..], formats[..], &mut deps))
+    assert(g.problem.contains("command budget") && g.firstCommands == 1792)
+}
+
+test "conditional graph keeps fallback groups and skips only gated commands" {
+    var parser: Parser
+    parser.src = """
+        graph Optional(size:uvec2) {
+            uniform camera:mesh
+            buffer rows:upload(vec4,4)
+            buffer empty:upload(float,1)
+            buffer values:storage(float,64)
+            buffer state:history(u32,1)
+            resource z:textureDepth2d(size)
+            pass view=compute mesh.use(frame:camera, data:values or empty, dst:state) dispatch(1,1,1)
+            pass reduce=when(count) compute depth.reduce(frame:camera, depth:z, data:values) dispatch(tiles(8),tiles(8),1)
+            pass mask=when(count) render depth(camera) indexed(12,rows,3) -> depth(z)
+            pass display=render sky(camera) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    assert(graphBlock(&mut parser, &mut g))
+    let imports = [GraphShader.{ alias: "mesh" }, GraphShader.{ alias: "depth" }, GraphShader.{ alias: "sky" }]
+    var programs: [128]usize
+    var formats: [3]u8
+    var deps: GraphDependencies
+    for i in 0..4 {
+        let shader = graphImport(imports[..], g.passes[i].shader)
+        assert(graphProgram(&mut g, programs[..], i, shader))
+    }
+    for i in 0..2 {
+        g.passes[i].inputs[0].slot = 1
+        g.passes[i].inputs[1].slot = 2
+        g.passes[i].inputs[1].writable = true
+    }
+    g.passes[2].indexed = true
+    assert(validateGraph(&mut g, imports[..], formats[..], &mut deps))
+    assert(g.gateLimit == 3 && g.buffers[0].instance && graphGroups(&g) == 5)
+    assert(g.firstCommands == 1040 && graphCommandBytes(&g, true, false) == 768)
+    assert(g.nextCommands == 488 && graphCommandBytes(&g, false, false) == 216)
+    assert(graphPassBytes(&g.passes[0]) == 160)
+    g.passes[0].inputs[0].fallback = 0
+    assert(!validateGraph(&mut g, imports[..], formats[..], &mut deps))
+    assert(g.culprit == "view")
+}
+
+test "graph usage validates aliases, material indices, binding slots and sampled resources" {
+    var parser: Parser
+    parser.src = """
+        graph Composite(size:uvec2) {
+            uniform camera:show
+            external tiles:texture2d(rgba8unorm) repeat
+            external mask:texture2d(rgba8unorm_srgb)
+            pass present=render show(camera, pattern:tiles, cutout:mask) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    assert(graphBlock(&mut parser, &mut g))
+    var imports = [GraphShader.{ alias: "show" }, GraphShader.{ alias: "unused" }]
+    var formats: [2]u8
+    var deps: GraphDependencies
+    var programs: [128]usize
+    assert(graphProgram(&mut g, programs[..], 0, 0))
+    for i in 0..2 {
+        g.passes[0].inputs[i].slot = 1 + 2 * i
+        g.passes[0].inputs[i].sampler = 2 + 2 * i
+    }
+    assert(validateGraph(&mut g, imports[..1], formats[..], &mut deps))
+    assert(graphSamplers(&g) == 2 && graphSlots(&g) == 6 && g.firstCommands == 328)
+    assert(!validateGraph(&mut g, imports[..], formats[..], &mut deps) && g.culprit == "unused")
+    g.problem = ""
+    imports[1].alias = "show"
+    assert(!validateGraph(&mut g, imports[..], formats[..], &mut deps) && g.problem.contains("distinct shader aliases"))
+    g.problem = ""
+    g.uniforms[1] = GraphUniform.{ id: "extra", shader: "show" }
+    g.uniformCount = 2
+    assert(!validateGraph(&mut g, imports[..1], formats[..], &mut deps) && g.culprit == "extra")
+    g.problem = ""
+    g.uniformCount = 1
+    assert(!validateGraph(&mut g, imports[..1], formats[..0], &mut deps))
+    g.problem = ""
+    imports[0].target = "rgba16float"
+    assert(!validateGraph(&mut g, imports[..1], formats[..], &mut deps) && g.problem.contains("target formats"))
+    g.problem = ""
+    imports[0].target = ""
+    g.passes[0].inputs[1].slot = 2
+    assert(!validateGraph(&mut g, imports[..1], formats[..], &mut deps) && g.culprit == "present")
+    g.problem = ""
+    g.passes[0].inputCount = 1
+    assert(!validateGraph(&mut g, imports[..1], formats[..], &mut deps) && g.culprit == "mask")
+    g.problem = ""
+    g.passes[0].materials[0] = 64
+    g.passes[0].uniformIndex = 64
+    assert(!validateGraph(&mut g, imports[..1], formats[..], &mut deps) && g.culprit == "present")
+}
+
+test "graph rejects a shared render program targeting both HDR and the surface" {
+    var parser: Parser
+    parser.src = """
+        graph Incompatible(size:uvec2) {
+            uniform camera:paint
+            resource hdr:texture2d(rgba16float,size)
+            pass first=render paint(camera) -> color(hdr)
+            pass second=render paint(camera) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    assert(graphBlock(&mut parser, &mut g))
+    let imports = [GraphShader.{ alias: "paint" }]
+    var programs: [128]usize
+    var formats: [1]u8
+    var deps: GraphDependencies
+    assert(graphProgram(&mut g, programs[..], 0, 0))
+    assert(!graphProgram(&mut g, programs[..], 1, 0) && g.passes[1].pipeline == 0)
+    assert(!validateGraph(&mut g, imports[..], formats[..], &mut deps))
+    assert(g.problem.contains("target formats") && g.culprit == "second")
+}
+
+test "graph byte and slot arithmetic stays bounded at the supported limits" {
+    var g = Graph.{ passCount: 16, uniformCount: 1, resourceCount: 1, programCount: 1 }
+    for i in 0..16 {
+        g.passes[i] = GraphPass.{ kind: "render", indirectCount: 16, materialCount: 16 }
+    }
+    g.passes[15].materialCount = 12
+    g.passes[15].indirectCount = 12
+    assert(graphSlots(&g) == 255)
+    g.passes[15].materialCount = 13
+    g.passes[15].indirectCount = 13
+    assert(graphSlots(&g) == 256)
+    g.passCount = 64
+    for i in 0..64 {
+        g.passes[i] = GraphPass.{ kind: "render", indirectCount: 128, materialCount: 1 }
+    }
+    assert(graphCommands(&g, false) == 24 + 64 * (80 + 128 * 40))
+    g.passes[0].indirectCount = 129
+    assert(graphCommands(&g, false) == 0)
+    g.passes[0].inputCount = 9
+    assert(graphPassBytes(&g.passes[0]) == 0)
+    g.firstCommands = 0xffffffff
+    assert(graphFrameBytes(&g) == 0)
+    g.firstCommands = 24
+    g.bulkBytes = 0xfffffff0
+    assert(graphFrameBytes(&g) == 0)
+    var short: [1]usize
+    assert(!graphProgram(&mut g, short[..], 0, 1) && g.problem != "")
+}

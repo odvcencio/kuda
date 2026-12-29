@@ -1,0 +1,410 @@
+pkg selena_compiler
+
+func scheduleRejected(g: &mut Graph) -> bool {
+    let rejected = !scheduleGraph(g) && g.problem != "" && g.culprit != ""
+    g.problem = ""
+    g.culprit = ""
+    return rejected
+}
+
+// Cached -> A -> B -> C -> surface. A and C may alias, but B cannot
+// share either input. Depth C needs sampling even when its owner did not.
+test "graph allocation protects cached targets and aliases nonoverlapping matching extents" {
+    var g = Graph.{ id: "chain", passCount: 5, resourceCount: 8, maxSide: 64, budget: 114688 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "c", format: "rgba16float" }
+    g.resources[2] = GraphResource.{ id: "b", format: "rgba16float" }
+    g.resources[3] = GraphResource.{ id: "a", format: "rgba16float" }
+    g.resources[4] = GraphResource.{ id: "cached", format: "rgba16float" }
+    g.resources[5] = GraphResource.{ id: "zc", format: "depth32float" }
+    g.resources[6] = GraphResource.{ id: "za", format: "depth32float" }
+    g.resources[7] = GraphResource.{ id: "file", format: "rgba8unorm-srgb", external: true }
+    for i in 0..5 {
+        g.passes[i] = GraphPass.{ id: "stage", inputCount: 1, colorCount: 1 }
+        g.passes[i].colors[0] = i
+        g.passes[i].inputs[0].resource = i + 1
+    }
+    g.passes[0].inputCount = 2
+    g.passes[0].inputs[1].resource = 5
+    g.passes[1].depth = 5
+    g.passes[3].depth = 6
+    g.passes[4].once = true
+    g.passes[4].inputs[0].resource = 7
+    assert(scheduleGraph(&mut g) && g.onceCount == 1 && g.targetCount == 4 && g.targetBytes == 114688)
+    for i in 0..5 {
+        assert(g.order[i] == 4 - i)
+    }
+    assert(g.resources[1].physical == g.resources[3].physical && g.resources[1].physical != g.resources[2].physical && g.resources[4].physical != g.resources[2].physical)
+    let z = g.resources[6].physical
+    assert(z == g.resources[5].physical && g.physical[z] == 6 && g.resources[5].sampled && g.resources[6].sampled)
+    g.budget -= 1
+    assert(scheduleRejected(&mut g))
+    g.budget = 0
+    g.passes[4].inputs[0].resource = 3
+    assert(scheduleRejected(&mut g))
+    g.passes[4].inputs[0].resource = 7
+    g.passes[3].inputs[0].resource = 1
+    assert(scheduleRejected(&mut g))
+    g.passes[3].inputs[0].resource = 4
+    g.resources[3].width = 64
+    g.resources[3].height = 64
+    assert(scheduleRejected(&mut g))
+    g.resources[6].width = 64
+    g.resources[6].height = 64
+    assert(scheduleGraph(&mut g) && g.targetCount == 6 && g.targetBytes == 163840)
+}
+
+test "graph orders clear before loads and all loads before texture readers" {
+    var g = Graph.{ id: "layers", passCount: 4, resourceCount: 4, maxSide: 256 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "color", format: "rgba16float" }
+    g.resources[2] = GraphResource.{ id: "depth", format: "depth32float" }
+    g.resources[3] = GraphResource.{ id: "other", format: "depth32float", width: 16, height: 32 }
+    g.passes[0] = GraphPass.{ id: "present", colorCount: 1, inputCount: 1 }
+    g.passes[0].inputs[0].resource = 1
+    g.passes[1] = GraphPass.{ id: "draw", colorCount: 1, load: true, depth: 2 }
+    g.passes[1].colors[0] = 1
+    g.passes[2] = GraphPass.{ id: "sky", colorCount: 1 }
+    g.passes[2].colors[0] = 1
+    g.passes[3] = GraphPass.{ id: "independent", depth: 3 }
+    assert(scheduleGraph(&mut g) && g.order[0] == 2 && g.order[1] == 1 && g.order[2] == 3 && g.order[3] == 0)
+    g.passes[3].once = true
+    assert(scheduleGraph(&mut g) && g.order[0] == 3 && g.order[1] == 2 && g.order[2] == 1 && g.order[3] == 0)
+    g.passCount = 5
+    g.passes[4] = GraphPass.{ id: "foreground", colorCount: 1, load: true }
+    g.passes[4].colors[0] = 1
+    var deps: GraphDependencies
+    assert(scheduleGraphWithDeps(&mut g, &mut deps))
+    assert(g.order[2] == 1 && g.order[3] == 4 && g.order[4] == 0)
+    assert(deps.clear[1] == 3 && deps.layer[1] == 5)
+    assert(deps.needs[1] == passBit(2) && deps.needs[0] == passBit(4))
+    assert(deps.needs[4] == (passBit(1) | passBit(2)))
+    g.passes[4].once = true
+    assert(scheduleRejected(&mut g))
+    g.passCount = 4
+    g.passes[1].load = false
+    assert(scheduleRejected(&mut g))
+    g.passes[1].load = true
+    g.passes[2].load = true
+    assert(scheduleRejected(&mut g))
+    g.passes[2].load = false
+    g.passes[2].once = true
+    assert(scheduleRejected(&mut g))
+    g.passes[2].once = false
+    g.passes[1].inputCount = 1
+    g.passes[1].inputs[0].resource = 1
+    assert(scheduleRejected(&mut g))
+    g.passes[1].inputCount = 0
+    g.passes[0].inputs[0].resource = 4
+    assert(scheduleRejected(&mut g))
+    g.passes[0].inputs[0].resource = 0
+    assert(scheduleRejected(&mut g))
+    g.passes[0].inputs[0].resource = 1
+    g.passes[0].load = true
+    assert(scheduleRejected(&mut g))
+    g.passes[0].load = false
+    g.passes[2].colors[0] = 0
+    assert(scheduleRejected(&mut g))
+    g.passes[2].colors[0] = 1
+    g.resources[1].external = true
+    assert(scheduleRejected(&mut g))
+    g.resources[1].external = false
+    g.passes[2] = GraphPass.{ id: "reader", inputCount: 1, depth: 2 }
+    g.passes[2].inputs[0].resource = 1
+    g.passes[1].depth = 0
+    assert(scheduleRejected(&mut g))
+}
+
+// Try both writer orders. The draw is declared first and must wait for
+// the later writer whether it produces instances or arguments.
+test "graph checks compute, history, instance and indirect arguments against VRAM" {
+    var g = Graph.{ id: "batches", passCount: 4, resourceCount: 2, bufferCount: 3, maxSide: 8, budget: 800 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "color", format: "rgba16float" }
+    g.buffers[0] = GraphBuffer.{ id: "objects", ty: "vec4", count: 8, bytes: 128, upload: true }
+    g.buffers[1] = GraphBuffer.{ id: "instances", ty: "vec4", count: 8, bytes: 128 }
+    g.buffers[2] = GraphBuffer.{ id: "arguments", ty: "u32", count: 8, bytes: 32 }
+    g.passes[0] = GraphPass.{ id: "present", colorCount: 1, inputCount: 1 }
+    g.passes[0].inputs[0].resource = 1
+    g.passes[1] = GraphPass.{ id: "draw", colorCount: 1, instances: 1, arguments: 2, indirectCount: 2, materialCount: 2 }
+    g.passes[1].colors[0] = 1
+    for i in 2..4 {
+        g.passes[i] = GraphPass.{ id: "compute", kind: "compute", inputCount: 2 }
+        g.passes[i].dispatch = [65535usize, 1usize, 1usize]
+        g.passes[i].inputs[1] = GraphInput.{ resource: 4 - i, writable: true }
+    }
+    assert(scheduleGraph(&mut g) && g.order[0] == 2 && g.order[1] == 3 && g.order[2] == 1 && g.order[3] == 0)
+    assert(g.bufferBytes == 288 && g.targetBytes == 512 && g.buffers[1].instance && g.buffers[2].indirect && !g.buffers[0].instance && !g.buffers[1].indirect)
+    // A persistent read_write input may be its own only consumer. It
+    // still needs a single writer and still counts against the VRAM cap.
+    g.bufferCount = 4
+    g.buffers[3] = GraphBuffer.{ id: "state", ty: "u32", count: 8, bytes: 32, history: true }
+    g.passes[2].inputCount = 3
+    g.passes[2].inputs[2] = GraphInput.{ resource: 3, writable: true }
+    assert(scheduleRejected(&mut g))
+    g.budget = 832
+    assert(scheduleGraph(&mut g) && g.bufferBytes == 320)
+    g.passes[3].inputCount = 3
+    g.passes[3].inputs[2] = g.passes[2].inputs[2]
+    assert(scheduleRejected(&mut g))
+    g.passes[3].inputCount = 2
+    g.passes[3].inputs[2] = GraphInput.{  }
+    g.buffers[3].history = false
+    assert(scheduleRejected(&mut g))
+    g.bufferCount = 3
+    g.passes[2].inputCount = 2
+    g.budget = 799
+    assert(scheduleRejected(&mut g))
+    g.budget = 800
+    g.passes[1].materialCount = 1
+    g.passes[2].inputs[0].resource = 1
+    assert(scheduleGraph(&mut g) && g.order[0] == 3 && g.order[1] == 2)
+    // Add a back-edge without losing the consumer of the original upload.
+    g.passes[3].inputCount = 3
+    g.passes[3].inputs[2].resource = 2
+    assert(scheduleRejected(&mut g))
+    g.passes[3].inputCount = 2
+    g.passes[2].once = true
+    assert(scheduleRejected(&mut g))
+    g.passes[3].once = true
+    assert(scheduleGraph(&mut g) && g.onceCount == 2)
+    g.passes[1].once = true
+    g.passes[2].once = false
+    assert(scheduleRejected(&mut g))
+    g.passes[1].once = false
+    g.passes[2].dispatch[1] = 0
+    assert(scheduleRejected(&mut g))
+    g.passes[2].dispatch[1] = 65536
+    assert(scheduleRejected(&mut g))
+    g.passes[2].dispatch[1] = 1
+    g.buffers[0].upload = false
+    assert(scheduleRejected(&mut g))
+    g.buffers[0].upload = true
+    g.passes[2].inputs[0].resource = 2
+    assert(scheduleRejected(&mut g))
+    g.passes[2].inputs[0].resource = 0
+    g.passes[2].inputs[0].writable = true
+    assert(scheduleRejected(&mut g))
+    g.passes[2].inputs[0].resource = 1
+    assert(scheduleRejected(&mut g))
+    g.passes[2].inputs[0].writable = false
+    g.passes[2].inputs[1].writable = false
+    assert(scheduleRejected(&mut g))
+    g.passes[2].inputs[1].writable = true
+    g.passes[1].materialCount = 3
+    assert(scheduleRejected(&mut g))
+    g.passes[1].materialCount = 1
+    g.buffers[2].count = 7
+    assert(scheduleRejected(&mut g))
+    g.buffers[2].count = 8
+    g.buffers[1].count = 7
+    assert(scheduleRejected(&mut g))
+    g.buffers[1].count = 8
+    g.passes[1].indirectCount = 0
+    assert(scheduleRejected(&mut g))
+    g.passes[1].indirectCount = 2
+    assert(scheduleGraph(&mut g))
+    // The same two draws need two additional words when indexed.
+    g.budget = 0
+    g.passes[1].indexed = true
+    assert(scheduleRejected(&mut g))
+    g.buffers[2].count = 10
+    g.buffers[2].bytes = 40
+    assert(scheduleGraph(&mut g) && g.bufferBytes == 296)
+    g.passes[1].vertexSource = 2
+    assert(scheduleRejected(&mut g))
+    g.passes[1].vertexSource = 1
+    assert(scheduleGraph(&mut g) && g.buffers[0].instance)
+    g.buffers[0].count = 7
+    assert(scheduleRejected(&mut g))
+    g.buffers[0].count = 8
+    g.passes[1].vertexSource = 0
+    // A single material can cover 128 clusters. Do not grow the material
+    // table or allow mismatched ranges to spill into the next batch.
+    g.buffers[1].count = 65536
+    g.buffers[1].bytes = 1048576
+    g.buffers[2].count = 640
+    g.buffers[2].bytes = 2560
+    g.passes[1].indirectCount = 128
+    assert(scheduleGraph(&mut g) && g.bufferBytes == 1051264)
+    g.passes[1].indirectCount = 129
+    g.buffers[1].count = 129
+    g.buffers[1].bytes = 2064
+    g.buffers[2].count = 645
+    g.buffers[2].bytes = 2580
+    assert(scheduleRejected(&mut g))
+    // Sharing records is valid, reinterpreting the same bytes is not.
+    g.buffers[1].count = 20
+    g.buffers[1].bytes = 320
+    g.buffers[2].count = 20
+    g.buffers[2].bytes = 80
+    g.passes[1].indirectCount = 4
+    g.passes[0].instances = 1
+    g.passes[0].arguments = 2
+    g.passes[0].materialCount = 1
+    g.passes[0].indirectCount = 4
+    g.passes[0].indexed = true
+    assert(scheduleGraph(&mut g))
+    g.passes[0].indexed = false
+    g.passes[0].indirectCount = 5
+    assert(scheduleRejected(&mut g))
+}
+
+test "graph tracks all 64 dependency bits" {
+    // The last pass bit is the sign bit of a signed 64-bit integer.
+    var g = Graph.{ id: "full", passCount: 64, resourceCount: 64, maxSide: 1 }
+    for i in 0..64 {
+        g.resources[i] = GraphResource.{ id: "image", format: "rgba16float" }
+        g.passes[i] = GraphPass.{ id: "pass", colorCount: 1 }
+        g.passes[i].colors[0] = i
+        if i < 63 {
+            g.passes[i].inputCount = 1
+            g.passes[i].inputs[0].resource = i + 1
+        }
+    }
+    g.resources[0].format = "surface"
+    var deps: GraphDependencies
+    assert(scheduleGraphWithDeps(&mut g, &mut deps))
+    assert(g.order[0] == 63 && g.order[63] == 0 && g.targetCount == 2 && g.targetBytes == 16)
+    assert(deps.needs[62] == 0x8000000000000000 && deps.needs[63] == 0)
+    for i in 0..63 {
+        assert(deps.needs[i] == passBit(i + 1))
+    }
+}
+
+test "graph conditional producers require a typed fallback at each unconditional buffer read" {
+    var g = Graph.{ id: "gated", gate: "visible", gateLimit: 3, passCount: 4, resourceCount: 2, bufferCount: 4, maxSide: 8, budget: 584 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "z", format: "depth32float" }
+    g.buffers[0] = GraphBuffer.{ id: "mesh", ty: "vec4", count: 4, bytes: 64, upload: true }
+    g.buffers[1] = GraphBuffer.{ id: "empty", ty: "float", count: 1, bytes: 4, upload: true }
+    g.buffers[2] = GraphBuffer.{ id: "reduced", ty: "float", count: 64, bytes: 256 }
+    g.buffers[3] = GraphBuffer.{ id: "state", ty: "u32", count: 1, bytes: 4, history: true }
+    g.passes[0] = GraphPass.{ id: "consume", kind: "compute", inputCount: 2, alternate: true, dispatch: [1usize, 1usize, 1usize] }
+    g.passes[0].inputs[0] = GraphInput.{ resource: 2, fallback: 2 }
+    g.passes[0].inputs[1] = GraphInput.{ resource: 3, writable: true }
+    g.passes[1] = GraphPass.{ id: "reduce", kind: "compute", inputCount: 2, conditional: true, dispatch: [8usize, 8usize, 1usize] }
+    g.passes[1].inputs[0] = GraphInput.{ resource: 1, texture: true }
+    g.passes[1].inputs[1] = GraphInput.{ resource: 2, writable: true }
+    g.passes[2] = GraphPass.{ id: "mask", kind: "render", conditional: true, indexed: true, depth: 1, indexCount: 12, instanceLimit: 3 }
+    g.passes[3] = GraphPass.{ id: "present", kind: "render", colorCount: 1 }
+    var deps: GraphDependencies
+    assert(scheduleGraphWithDeps(&mut g, &mut deps))
+    assert(g.order[0] == 2 && g.order[1] == 1 && g.order[2] == 0 && g.order[3] == 3)
+    assert(deps.needs[0] == 2 && deps.needs[1] == 4 && deps.needs[2] == 0 && deps.needs[3] == 0)
+    assert(deps.bufferReads == 15 && deps.clear[1] == 3)
+    assert(deps.bufferWriter[2] == 2 && deps.bufferWriter[3] == 1)
+    assert(g.targetBytes == 256 && g.bufferBytes == 328 && g.resources[1].sampled && g.buffers[0].instance)
+    g.passes[2].once = true
+    assert(scheduleRejected(&mut g))
+    g.passes[2].once = false
+    g.passes[0].inputs[0].fallback = 65
+    assert(scheduleRejected(&mut g))
+    g.passes[0].inputs[0].fallback = 0
+    g.passes[0].alternate = false
+    assert(scheduleRejected(&mut g))
+    g.passes[0].inputs[0].fallback = 2
+    g.passes[0].alternate = true
+    g.buffers[1].ty = "u32"
+    assert(scheduleRejected(&mut g))
+    g.buffers[1].ty = "float"
+    g.passes[0].inputs[1].fallback = 2
+    assert(scheduleRejected(&mut g))
+    g.passes[0].inputs[1].fallback = 0
+    g.passes[1].tiled[2] = true
+    assert(scheduleRejected(&mut g))
+    g.passes[1].tiled[2] = false
+    // An unconditional reader of a conditionally produced texture would
+    // sample uninitialized memory on the first frame without a draw.
+    g.passes[1].conditional = false
+    g.passes[0].inputs[0].fallback = 0
+    g.passes[0].alternate = false
+    g.passes[0].inputCount = 3
+    g.passes[0].inputs[2].resource = 1
+    assert(!scheduleGraph(&mut g) && g.culprit == "reduce")
+}
+
+test "graph reuses expired conditional depth targets and drops prior allocations on failure" {
+    var g = Graph.{ id: "shadows", gate: "casters", passCount: 4, resourceCount: 4, maxSide: 8, budget: 256 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    for i in 0..3 {
+        g.resources[i + 1] = GraphResource.{ id: "z", format: "depth32float" }
+        g.passes[i] = GraphPass.{ id: "draw", depth: i + 1, conditional: i != 1 }
+    }
+    g.passes[3] = GraphPass.{ id: "present", colorCount: 1 }
+    var deps: GraphDependencies
+    assert(scheduleGraphWithDeps(&mut g, &mut deps))
+    assert(g.targetCount == 1 && g.targetBytes == 256)
+    assert(g.resources[1].physical == g.resources[3].physical && g.resources[1].physical == g.resources[2].physical)
+    // A read after the unconditional pass keeps the first depth image live.
+    g.passes[2].inputCount = 1
+    g.passes[2].inputs[0] = GraphInput.{ texture: true, resource: 1 }
+    g.budget = 512
+    assert(scheduleGraphWithDeps(&mut g, &mut deps))
+    assert(g.targetCount == 2 && g.targetBytes == 512)
+    assert(g.resources[1].physical != g.resources[2].physical && g.resources[1].physical != g.resources[3].physical)
+    g.budget -= 1
+    assert(!scheduleGraphWithDeps(&mut g, &mut deps) && g.culprit == "shadows" && g.problem != "")
+    assert(g.targetCount == 0 && g.targetBytes == 0 && g.bufferBytes == 0 && g.onceCount == 0)
+    assert(g.physical[1] == 0 && g.resources[2].physical == 0 && g.order[3] == 0 && deps.clear[3] == 0)
+    g.problem = "upstream"
+    g.culprit = "diagnostic"
+    deps.bufferReads = 1
+    deps.indexedArgs = 2
+    deps.bufferWriter[63] = 12
+    deps.layer[63] = 10
+    deps.needs[63] = 4
+    g.buffers[63].instance = true
+    g.buffers[63].indirect = true
+    g.resources[63].sampled = true
+    assert(!scheduleGraphWithDeps(&mut g, &mut deps))
+    assert(g.problem == "upstream" && g.culprit == "diagnostic")
+    assert(deps.bufferReads == 0 && deps.indexedArgs == 0 && deps.bufferWriter[63] == 0)
+    assert(deps.layer[63] == 0 && deps.needs[63] == 0)
+    assert(!g.buffers[63].instance && !g.buffers[63].indirect && !g.resources[63].sampled)
+    g.problem = ""
+    g.budget = 512
+    assert(scheduleGraphWithDeps(&mut g, &mut deps) && g.culprit == "" && deps.clear[0] == 4)
+}
+
+test "graph validates table bounds and buffer strides before indexing" {
+    var g = Graph.{ id: "bounds", maxSide: 2048, passCount: 1, resourceCount: 1, bufferCount: 1 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.passes[0] = GraphPass.{ id: "show", colorCount: 1, indexed: true, instanceLimit: 1 }
+    g.buffers[0] = GraphBuffer.{ id: "objects", ty: "vec4", count: 1048576, bytes: 16777216, upload: true, mapped: true }
+    assert(scheduleGraph(&mut g) && g.bufferBytes == 16777216)
+    g.maxSide += 1
+    assert(scheduleRejected(&mut g))
+    g.maxSide = 2048
+    g.passCount = 65
+    assert(scheduleRejected(&mut g))
+    g.passCount = 1
+    g.resourceCount = 65
+    assert(scheduleRejected(&mut g))
+    g.resourceCount = 1
+    g.bufferCount = 65
+    assert(scheduleRejected(&mut g))
+    g.bufferCount = 1
+    g.passes[0].inputCount = 9
+    assert(scheduleRejected(&mut g))
+    g.passes[0].inputCount = 0
+    g.passes[0].materialCount = 17
+    assert(scheduleRejected(&mut g))
+    g.passes[0].materialCount = 0
+    g.passes[0].colorCount = 5
+    assert(scheduleRejected(&mut g))
+    g.passes[0].colorCount = 1
+    g.passes[0].depth = 64
+    assert(scheduleRejected(&mut g))
+    g.passes[0].depth = 0
+    g.passes[0].instances = 64
+    assert(scheduleRejected(&mut g))
+    g.passes[0].instances = 0
+    g.buffers[0].bytes += 16
+    g.buffers[0].count += 1
+    assert(scheduleRejected(&mut g))
+    g.buffers[0].bytes -= 16
+    assert(scheduleRejected(&mut g))
+    g.buffers[0].count -= 1
+    assert(scheduleGraph(&mut g))
+}

@@ -1,0 +1,364 @@
+pkg selena_compiler
+
+// The low two bits encode the render target format of an import.
+// A single import may also supply the compute stage.
+const graphComputeFlag: u8 = 4
+
+func graphSamplers(g: &Graph) -> usize {
+    var n: usize
+    if g.usesRepeat {
+        n += 1
+    }
+    if g.usesClamp {
+        n += 1
+    }
+    return n
+}
+
+// A conditional producer needs two permanent groups at its reader,
+// one for its normal inputs and one with fallback uploads substituted.
+func passGroups(p: &GraphPass) -> usize {
+    if p.materialCount == 0 || p.materialCount > p.materials.len {
+        return 0
+    }
+    if p.alternate {
+        if p.materialCount != 1 {
+            return 0
+        }
+        return 2
+    }
+    return p.materialCount
+}
+
+func graphGroups(g: &Graph) -> usize {
+    if g.passCount > g.passes.len {
+        return 0
+    }
+    var total: usize
+    for i in 0..g.passCount {
+        let count = passGroups(&g.passes[i])
+        if count == 0 {
+            return 0
+        }
+        total += count
+    }
+    return total
+}
+
+// Check array counts before doing arithmetic. Even at their maxima
+// there are only 64 programs, 1024 groups and 63 physical targets.
+func graphCounts(g: &Graph) -> bool {
+    return g.passCount > 0 && g.passCount <= g.passes.len && g.programCount > 0 && g.programCount <= g.passCount && g.uniformCount <= g.uniforms.len && g.bufferCount <= g.buffers.len && g.resourceCount > 0 && g.resourceCount <= g.resources.len && g.targetCount < g.physical.len
+}
+
+func graphSlots(g: &Graph) -> usize {
+    let groups = graphGroups(g)
+    if !graphCounts(g) || groups < g.programCount {
+        return 256
+    }
+    var total = g.programCount * 2 + groups + g.uniformCount + g.bufferCount + g.targetCount * 2 + graphSamplers(g)
+    if g.usesMesh {
+        total += 2
+    }
+    return total
+}
+
+// Choose owners in declaration order, independently of execution order.
+// The two stages of an import have separate pipeline and module slots.
+func graphProgram(g: &mut Graph, mut programs: []mut usize, i: usize, shader: usize) -> bool {
+    if i >= g.passCount || i >= g.passes.len {
+        return graphSizeError(g, "invalid graph pass index")
+    }
+    if shader >= 64 {
+        return graphPassError(g, "expected one of up to 64 shader imports", i)
+    }
+    var key = shader
+    if g.passes[i].kind == "compute" {
+        key += 64
+    }
+    if key >= programs.len || programs[key] > i {
+        return graphPassError(g, "invalid graph program table", i)
+    }
+    let first = programs[key] == 0
+    if first {
+        if g.programCount >= g.passes.len {
+            return graphSizeError(g, "too many graph programs")
+        }
+        programs[key] = i + 1
+        g.programCount += 1
+    }
+    g.passes[i].pipeline = programs[key] - 1
+    return first
+}
+
+// Each group has a uniform binding, the input bindings and any samplers.
+// Binding records occupy 24 bytes, attachment records 32 bytes.
+func graphPassBytes(p: &GraphPass) -> usize {
+    let groups = passGroups(p)
+    if groups == 0 || p.inputCount > p.inputs.len || p.colorCount > p.colors.len {
+        return 0
+    }
+    var bindings = 1 + p.inputCount
+    for i in 0..p.inputCount {
+        if p.inputs[i].sampler != 0 {
+            bindings += 1
+        }
+    }
+    if bindings > 16 {
+        return 0
+    }
+    var attachments = p.colorCount
+    if p.depth != 0 {
+        attachments += 1
+    }
+    return groups * bindingRound(24 * bindings, 16) + 32 * attachments
+}
+
+// KGPU command bytes, excluding the frame header and application uploads.
+// At most 64 passes each issue up to 128 batches and 15 material switches.
+// Keep the counts in usize so none are narrowed before the bounds checks.
+func graphCommandBytes(g: &Graph, first: bool, enabled: bool) -> usize {
+    let groups = graphGroups(g)
+    if !graphCounts(g) || groups < g.programCount {
+        return 0
+    }
+    var bytes = 16usize + 8
+    if first {
+        // A program includes its first bind group. All remaining groups
+        // are created even when their passes start disabled.
+        bytes += 80 * g.programCount + 32 * (groups - g.programCount)
+        bytes += 24 * (g.uniformCount + g.bufferCount) + 80 * g.targetCount + 48 * graphSamplers(g)
+    }
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if p.indirectCount > 128 {
+            return 0
+        }
+        if (!first && p.once) || (!enabled && p.conditional) {
+            continue
+        }
+        if p.kind == "compute" {
+            bytes += 88
+        } else if p.indirectCount != 0 {
+            bytes += 80 + 40 * p.indirectCount + 24 * (p.materialCount - 1)
+            if p.indexed {
+                bytes += 48
+            }
+        } else if p.indexed {
+            bytes += 160
+            if p.instanceLimit != 0 {
+                bytes += 24
+            }
+        } else {
+            bytes += 104
+        }
+    }
+    return bytes
+}
+
+func graphCommands(g: &Graph, first: bool) -> usize {
+    return graphCommandBytes(g, first, true)
+}
+
+// Reserve a full write per upload. Align the entire command region once,
+// then append the individually aligned payloads. KGPU uses u32 offsets.
+func graphFrameBytes(g: &Graph) -> usize {
+    if g.bufferCount > g.buffers.len || g.firstCommands > 0xffffffff || g.bulkBytes > 0xffffffff {
+        return 0
+    }
+    var commands = 96u64 + (g.firstCommands as u64)
+    var bulk = g.bulkBytes as u64
+    for i in 0..g.bufferCount {
+        let b = g.buffers[i]
+        if b.upload {
+            if b.bytes == 0 || b.bytes > 16777216 {
+                return 0
+            }
+            commands += 24
+            bulk += bindingRound(b.bytes, 16) as u64
+        }
+    }
+    if commands > 0xfffffff0 {
+        return 0
+    }
+    let total = (bindingRound(commands as usize, 16) as u64) + bulk
+    if total > 0xffffffff {
+        return 0
+    }
+    return total as usize
+}
+
+// Validate linked binding indices before indexing the independent
+// texture and buffer namespaces. Slot zero belongs to the uniform.
+func graphBindingUsage(g: &mut Graph, i: usize, mut used: []mut bool) -> bool {
+    let p = g.passes[i]
+    let compute = p.kind == "compute"
+    if compute && p.inputCount >= 8 {
+        return graphPassError(g, "up to seven compute inputs after the uniform", i)
+    }
+    var slots: [16]bool
+    slots[0] = true
+    var alternate = false
+    for j in 0..p.inputCount {
+        let input = p.inputs[j]
+        if input.slot >= slots.len || slots[input.slot] || (compute && input.slot > p.inputCount) {
+            return graphPassError(g, "distinct input binding slots after the uniform", i)
+        }
+        slots[input.slot] = true
+        let id = input.resource
+        if compute && !input.texture {
+            if id >= g.bufferCount || input.sampler != 0 {
+                return graphPassError(g, "expected a declared storage array", i)
+            }
+            if input.fallback != 0 {
+                if input.writable || p.once || p.conditional || input.fallback > g.bufferCount {
+                    return graphPassError(g, "expected a read-only input with a fallback upload", i)
+                }
+                let fallback = g.buffers[input.fallback - 1]
+                if !fallback.upload || fallback.ty != g.buffers[id].ty {
+                    return graphPassError(g, "fallback upload matching the compute array", i)
+                }
+                alternate = true
+            }
+            continue
+        }
+        if id == 0 || id >= g.resourceCount || input.writable || input.fallback != 0 {
+            return graphPassError(g, "expected a read-only texture other than the surface", i)
+        }
+        used[id] = true
+        if input.sampler != 0 {
+            if compute || g.resources[id].format == "depth32float" || input.sampler >= slots.len || slots[input.sampler] {
+                return graphPassError(g, "distinct sampler binding for a color texture", i)
+            }
+            slots[input.sampler] = true
+            if g.resources[id].repeat {
+                g.usesRepeat = true
+            } else {
+                g.usesClamp = true
+            }
+        }
+    }
+    return p.alternate == alternate || graphPassError(g, "fallback inputs require an alternate group", i)
+}
+
+func graphStageUsage(g: &mut Graph, i: usize, imports: []GraphShader, mut formats: []mut u8) -> bool {
+    let p = g.passes[i]
+    let shader = graphImport(imports, p.shader)
+    if shader >= imports.len {
+        return graphPassError(g, "expected imported shader alias for pass and uniform block", i)
+    }
+    if p.pipeline > i {
+        return graphPassError(g, "invalid graph pipeline owner", i)
+    }
+    let owner = g.passes[p.pipeline]
+    if owner.pipeline != p.pipeline || owner.shader != p.shader || (owner.kind == "compute") != (p.kind == "compute") {
+        return graphPassError(g, "invalid graph pipeline owner", i)
+    }
+    if p.kind == "compute" {
+        formats[shader] |= graphComputeFlag
+        return true
+    }
+    if p.kind != "render" && p.kind != "post" {
+        return graphPassError(g, "expected compute, render or post", i)
+    }
+    var format: u8 = 1
+    if p.colorCount > 0 && p.colors[0] != 0 {
+        format = 3
+    }
+    let prior = formats[shader] & 3
+    let target = imports[shader].target
+    if (prior != 0 && prior != format) || (target != "" && (format != 3 || target != "rgba16float")) {
+        return graphPassError(g, "conflicting target formats for one shader import", i)
+    }
+    formats[shader] |= format
+    if p.indexed {
+        g.usesMesh = true
+    }
+    return true
+}
+
+func validateGraph(g: &mut Graph, imports: []GraphShader, mut formats: []mut u8, deps: &mut GraphDependencies) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    if !graphCounts(g) || imports.len == 0 || imports.len > 64 || formats.len < imports.len {
+        return graphSizeError(g, "invalid graph size or shader import table")
+    }
+    for i in 0..imports.len {
+        let alias = imports[i].alias
+        if alias == "" || graphImport(imports, alias) != i {
+            return graphError(g, "expected distinct shader aliases", alias)
+        }
+        formats[i] = 0
+    }
+    g.usesRepeat = false
+    g.usesClamp = false
+    g.usesMesh = false
+    g.firstCommands = 0
+    g.nextCommands = 0
+    var uniforms: [64]bool
+    var inputs: [64]bool
+    var owners: usize
+    var conditional = false
+    var limit: usize
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if graphPassBytes(&p) == 0 || p.materials[0] != p.uniformIndex || (p.materialCount != 1 && p.indirectCount == 0) {
+            return graphPassError(g, "invalid material, input or attachment count", i)
+        }
+        for j in 0..p.materialCount {
+            let id = p.materials[j]
+            if id >= g.uniformCount || graphImport(imports, g.uniforms[id].shader) == imports.len {
+                return graphPassError(g, "expected imported shader alias for pass and uniform block", i)
+            }
+            uniforms[id] = true
+        }
+        if p.conditional {
+            if p.once || g.gate == "" {
+                return graphPassError(g, "expected a shared count on per-frame conditional passes", i)
+            }
+            conditional = true
+            if p.instanceLimit != 0 && (limit == 0 || p.instanceLimit < limit) {
+                limit = p.instanceLimit
+            }
+        }
+        if p.pipeline == i {
+            owners += 1
+        }
+        if !graphStageUsage(g, i, imports, formats) || !graphBindingUsage(g, i, inputs[..]) {
+            return false
+        }
+    }
+    if owners != g.programCount || conditional != (g.gate != "") || limit != g.gateLimit {
+        return graphSizeError(g, "inconsistent program count or conditional pass limit")
+    }
+    for i in 0..imports.len {
+        if formats[i] == 0 {
+            return graphError(g, "unused shader import", imports[i].alias)
+        }
+    }
+    for i in 0..g.uniformCount {
+        if !uniforms[i] {
+            graphSizeError(g, "unused uniform block")
+            g.culprit = g.uniforms[i].id
+            return false
+        }
+    }
+    for i in 1..g.resourceCount {
+        if g.resources[i].external && !inputs[i] {
+            return graphResourceError(g, "unused external texture", i)
+        }
+    }
+    if !scheduleGraphWithDeps(g, deps) {
+        return false
+    }
+    g.firstCommands = graphCommands(g, true)
+    g.nextCommands = graphCommands(g, false)
+    if g.firstCommands == 0 || g.nextCommands == 0 || graphFrameBytes(g) == 0 {
+        return graphSizeError(g, "graph frame exceeds the KGPU byte range")
+    }
+    if g.commandLimit != 0 && g.firstCommands > g.commandLimit {
+        return graphSizeError(g, "graph exceeds the command budget before application uploads")
+    }
+    return graphSlots(g) <= 255 || graphSizeError(g, "graph needs more than 255 persistent KGPU slots")
+}

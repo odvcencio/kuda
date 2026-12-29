@@ -1,0 +1,565 @@
+pkg selena_compiler
+
+// Writer indices are one-based so a missing writer is distinct from pass 0.
+// Texture consumers observe the last layer. Attachment loads form a chain
+// in declaration order starting at the unique clear, wherever it appears.
+struct GraphDependencies {
+    clear: [64]usize,
+    layer: [64]usize,
+    bufferWriter: [64]usize,
+    bufferReads: u64,
+    indexedArgs: u64,
+    // needs[i] names direct predecessor passes by declaration index.
+    // The order array is the execution order, independent of these bits.
+    needs: [64]u64,
+}
+
+func passBit(i: usize) -> u64 {
+    return 1u64 << (i as u64)
+}
+
+// Record the reason before borrowing a name from the same graph.
+func graphPassError(g: &mut Graph, reason: str, index: usize) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.passes[index].id
+    return false
+}
+
+func graphResourceError(g: &mut Graph, reason: str, index: usize) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.resources[index].id
+    return false
+}
+
+func graphBufferError(g: &mut Graph, reason: str, index: usize) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.buffers[index].id
+    return false
+}
+
+func graphSizeError(g: &mut Graph, reason: str) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.id
+    return false
+}
+
+func sameExtent(a: GraphResource, b: GraphResource) -> bool {
+    // A dynamic target and a fixed target can agree at maxSide but differ
+    // at every smaller surface size.
+    return a.width == b.width && a.height == b.height
+}
+
+func computeWriters(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bool {
+    let p = g.passes[i]
+    if p.colorCount != 0 || p.depth != 0 || p.load || p.hasClear || p.indirectCount != 0 || p.indexed || p.indexCount != 0 || p.instanceLimit != 0 || p.vertexSource != 0 {
+        return graphPassError(g, "compute pass cannot have attachments or draws", i)
+    }
+    for axis in 0..3 {
+        if p.tiled[axis] && (axis == 2 || p.dispatch[axis] > 2048) {
+            return graphPassError(g, "tiles require an X or Y extent in 1..2048", i)
+        }
+        if p.dispatch[axis] == 0 || p.dispatch[axis] > 65535 {
+            return graphPassError(g, "dispatch dimensions must be in 1..65535", i)
+        }
+    }
+    var bound: u64
+    var writes = false
+    for j in 0..p.inputCount {
+        let id = p.inputs[j].resource
+        if p.inputs[j].fallback != 0 && (p.inputs[j].texture || p.inputs[j].writable || p.once || p.conditional) {
+            return graphPassError(g, "a fallback requires a per-frame read-only buffer", i)
+        }
+        if p.inputs[j].texture {
+            if id == 0 || id >= g.resourceCount || g.resources[id].format != "depth32float" || p.inputs[j].writable {
+                return graphPassError(g, "read-only compute depth input", i)
+            }
+            continue
+        }
+        if id >= g.bufferCount {
+            return graphPassError(g, "unknown compute buffer", i)
+        }
+        let bit = 1u64 << (id as u64)
+        if (bound & bit) != 0 {
+            return graphBufferError(g, "compute pass binds a buffer more than once", id)
+        }
+        bound |= bit
+        if p.inputs[j].writable {
+            if g.buffers[id].upload {
+                return graphBufferError(g, "uploaded buffer is read-only", id)
+            }
+            if deps.bufferWriter[id] != 0 {
+                return graphBufferError(g, "multiple storage buffer writers", id)
+            }
+            deps.bufferWriter[id] = i + 1
+            // The read in a history kernel observes the previous dispatch.
+            // It cannot create a dependency on itself in this frame.
+            if g.buffers[id].history {
+                deps.bufferReads |= passBit(id)
+            }
+            writes = true
+        }
+    }
+    return writes || graphPassError(g, "compute pass requires a writable output", i)
+}
+
+func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if p.colorCount > p.colors.len || p.inputCount > p.inputs.len || p.materialCount > p.materials.len || p.depth >= g.resourceCount {
+            return graphPassError(g, "invalid pass attachment or input count", i)
+        }
+        if p.once && p.conditional {
+            return graphPassError(g, "a conditional pass must run per frame", i)
+        }
+        if p.once {
+            g.onceCount += 1
+        }
+        if p.kind == "compute" {
+            if !computeWriters(g, deps, i) {
+                return false
+            }
+            continue
+        }
+        if p.kind != "" && p.kind != "render" && p.kind != "post" {
+            return graphPassError(g, "expected a compute, render or post pass", i)
+        }
+        if p.hasClear && (p.load || p.colorCount == 0) {
+            return graphPassError(g, "a color clear requires a non-loading color attachment", i)
+        }
+        if p.conditional && (p.colorCount != 0 || p.indirectCount != 0) {
+            return graphPassError(g, "conditional render passes require a direct depth-only draw", i)
+        }
+        if p.colorCount == 0 && (p.depth == 0 || p.load) {
+            return graphPassError(g, "expected a color attachment or a depth clear", i)
+        }
+        for j in 0..p.colorCount {
+            let id = p.colors[j]
+            if id >= g.resourceCount {
+                return graphPassError(g, "unknown color attachment", i)
+            }
+            let r = g.resources[id]
+            if id == 0 && (p.once || p.load || p.colorCount != 1) {
+                return graphPassError(g, "surface requires one per-frame clear", i)
+            }
+            if r.external || r.format == "depth32float" {
+                return graphResourceError(g, "expected a writable color target", id)
+            }
+            if !sameExtent(r, g.resources[p.colors[0]]) {
+                return graphPassError(g, "color attachment sizes differ", i)
+            }
+            if p.load {
+                if deps.layer[id] != 0 {
+                    let prev = deps.layer[id] - 1
+                    if prev == i || g.passes[prev].once != p.once {
+                        return graphResourceError(g, "distinct layers of the same frequency", id)
+                    }
+                    deps.needs[i] |= passBit(prev)
+                }
+                deps.layer[id] = i + 1
+            } else {
+                if deps.clear[id] != 0 {
+                    return graphResourceError(g, "multiple clear writers", id)
+                }
+                deps.clear[id] = i + 1
+            }
+        }
+        if p.depth != 0 {
+            let depth = g.resources[p.depth]
+            if depth.external || depth.format != "depth32float" || deps.clear[p.depth] != 0 {
+                return graphResourceError(g, "expected a single writer for a depth target", p.depth)
+            }
+            if p.colorCount > 0 && !sameExtent(depth, g.resources[p.colors[0]]) {
+                return graphPassError(g, "depth and color attachment sizes differ", i)
+            }
+            deps.clear[p.depth] = i + 1
+        }
+    }
+    return true
+}
+
+// A read in a kernel and a read by the draw engine observe the same writer.
+// An upload is ready before any pass and never has a graph writer.
+func bufferEdge(g: &mut Graph, deps: &mut GraphDependencies, i: usize, id: usize, fallback: usize) -> bool {
+    if id >= g.bufferCount {
+        return graphPassError(g, "unknown input buffer", i)
+    }
+    deps.bufferReads |= passBit(id)
+    if g.buffers[id].upload {
+        return fallback == 0 || graphBufferError(g, "an upload cannot need a fallback", id)
+    }
+    let writer = deps.bufferWriter[id]
+    if writer == 0 {
+        return graphBufferError(g, "storage buffer has no writer", id)
+    }
+    if g.passes[i].once && !g.passes[writer - 1].once {
+        return graphPassError(g, "once pass reads a per-frame buffer", i)
+    }
+    let needsFallback = g.passes[writer - 1].conditional && !g.passes[i].conditional
+    if needsFallback != (fallback != 0) {
+        return graphBufferError(g, "only an unconditional read of a conditional writer requires a fallback", id)
+    }
+    if fallback != 0 {
+        if fallback > g.bufferCount || !g.buffers[fallback - 1].upload {
+            return graphBufferError(g, "expected a fallback upload", id)
+        }
+        // A runtime-sized fallback can be shorter, but its element type
+        // must still match. Fixed-count bindings are checked at link time.
+        if g.buffers[fallback - 1].ty != g.buffers[id].ty {
+            return graphBufferError(g, "fallback buffer element type differs", id)
+        }
+        deps.bufferReads |= passBit(fallback - 1)
+    }
+    deps.needs[i] |= passBit(writer - 1)
+    return true
+}
+
+// Indexed draws have a signed baseVertex before firstInstance.
+func indirectWords(indexed: bool) -> usize {
+    if indexed {
+        return 5
+    }
+    return 4
+}
+
+func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bool {
+    let p = g.passes[i]
+    let batches = p.indirectCount
+    if batches == 0 || batches > 128 || p.materialCount > p.materials.len || (p.materialCount != 1 && p.materialCount != batches) {
+        return graphPassError(g, "expected 1..128 indirect batches with one material or up to 16 with one per batch", i)
+    }
+    if p.instances >= g.bufferCount || p.arguments >= g.bufferCount {
+        return graphPassError(g, "unknown indirect draw buffer", i)
+    }
+    let instances = g.buffers[p.instances]
+    let arguments = g.buffers[p.arguments]
+    if instances.upload || instances.ty != "vec4" || instances.count % batches != 0 || instances.bytes % 16 != 0 || instances.count != instances.bytes / 16 {
+        return graphBufferError(g, "indirect instances require equal batches of computed vec4 values", p.instances)
+    }
+    if arguments.feedback {
+        return graphBufferError(g, "a feedback buffer cannot also be indirect arguments", p.arguments)
+    }
+    let words = batches * indirectWords(p.indexed)
+    if arguments.upload || arguments.ty != "u32" || arguments.count != words || arguments.bytes != words * 4 {
+        if p.indexed {
+            return graphBufferError(g, "indexed indirect arguments require five computed u32 values per batch", p.arguments)
+        }
+        return graphBufferError(g, "indirect arguments require four computed u32 values per batch", p.arguments)
+    }
+    // Twenty words fit either four indexed or five plain records. A single
+    // computed buffer must keep the same layout for every consumer.
+    let bit = 1u64 << (p.arguments as u64)
+    if arguments.indirect && ((deps.indexedArgs & bit) != 0) != p.indexed {
+        return graphBufferError(g, "conflicting indirect argument layouts", p.arguments)
+    }
+    if p.indexed {
+        deps.indexedArgs |= bit
+    }
+    g.buffers[p.instances].instance = true
+    g.buffers[p.arguments].indirect = true
+    return bufferEdge(g, deps, i, p.instances, 0) && bufferEdge(g, deps, i, p.arguments, 0)
+}
+
+func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
+    for id in 0..g.resourceCount {
+        let r = g.resources[id]
+        if r.external {
+            continue
+        }
+        let clear = deps.clear[id]
+        let layer = deps.layer[id]
+        if clear == 0 {
+            return graphResourceError(g, "target has no clear writer", id)
+        }
+        if layer != 0 {
+            if g.passes[clear - 1].once != g.passes[layer - 1].once {
+                return graphResourceError(g, "clear and load must have the same frequency", id)
+            }
+        }
+    }
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if p.load {
+            for j in 0..p.colorCount {
+                deps.needs[i] |= passBit(deps.clear[p.colors[j]] - 1)
+            }
+        }
+        if p.vertexSource != 0 {
+            let id = p.vertexSource - 1
+            if !p.indexed || id >= g.bufferCount {
+                return graphPassError(g, "vertices require an indexed mesh pass", i)
+            }
+            let b = g.buffers[id]
+            if b.ty != "vec4" || b.count < 6 || b.count % 2 != 0 || (p.indirectCount != 0 || p.instanceLimit != 0) && id == p.instances {
+                return graphBufferError(g, "two vec4 values per mesh vertex, separate from instances", id)
+            }
+            if !bufferEdge(g, deps, i, id, 0) {
+                return false
+            }
+            g.buffers[id].instance = true
+        }
+        if p.indirectCount != 0 && !indirectEdges(g, deps, i) {
+            return false
+        }
+        if p.instanceLimit != 0 {
+            if p.instances >= g.bufferCount || !p.indexed || p.indirectCount != 0 {
+                return graphPassError(g, "expected a direct indexed instance range", i)
+            }
+            let b = g.buffers[p.instances]
+            if b.ty != "vec4" || p.instanceLimit > b.count {
+                return graphPassError(g, "indexed instances require a large enough vec4 buffer", i)
+            }
+            // A depth prepass can consume the same compute-generated poses
+            // as the classifier. Schedule it after the pose writer.
+            if !bufferEdge(g, deps, i, p.instances, 0) {
+                return false
+            }
+            g.buffers[p.instances].instance = true
+        }
+        for j in 0..p.inputCount {
+            let id = p.inputs[j].resource
+            if p.kind == "compute" && !p.inputs[j].texture {
+                if !p.inputs[j].writable && !bufferEdge(g, deps, i, id, p.inputs[j].fallback) {
+                    return false
+                }
+                continue
+            }
+            if p.inputs[j].writable || p.inputs[j].fallback != 0 {
+                return graphPassError(g, "texture input must be read-only without a fallback", i)
+            }
+            if id == 0 || id >= g.resourceCount {
+                return graphPassError(g, "expected a texture input other than the surface", i)
+            }
+            if g.resources[id].external {
+                g.resources[id].sampled = true
+                continue
+            }
+            // Even an intermediate load cannot read its own render target.
+            for k in 0..p.colorCount {
+                if p.colors[k] == id {
+                    return graphPassError(g, "pass cannot sample its own attachment", i)
+                }
+            }
+            if p.depth == id {
+                return graphPassError(g, "pass cannot sample its own attachment", i)
+            }
+            var writer = deps.clear[id]
+            if deps.layer[id] != 0 {
+                writer = deps.layer[id]
+            }
+            if p.once && !g.passes[writer - 1].once {
+                return graphPassError(g, "once pass reads a per-frame target", i)
+            }
+            if !p.conditional && g.passes[writer - 1].conditional {
+                return graphPassError(g, "conditional texture requires a conditional reader", i)
+            }
+            deps.needs[i] |= passBit(writer - 1)
+            g.resources[id].sampled = true
+        }
+    }
+    for id in 0..g.bufferCount {
+        if (deps.bufferReads & (1u64 << (id as u64))) == 0 {
+            return graphBufferError(g, "buffer has no consumer", id)
+        }
+    }
+    return true
+}
+
+// Stable topological order. The cold prefix disappears as a unit on warm
+// frames. Defer presentation even when it has no remaining dependencies.
+func orderGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
+    var done: u64
+    for at in 0..g.passCount {
+        var next = g.passCount
+        var blocked = deps.clear[0] - 1
+        for i in 0..g.passCount {
+            if (done & passBit(i)) != 0 || g.passes[i].once != (at < g.onceCount) {
+                continue
+            }
+            if (i + 1 == deps.clear[0]) != (at + 1 == g.passCount) {
+                continue
+            }
+            if (deps.needs[i] & done) == deps.needs[i] {
+                next = i
+                break
+            }
+            blocked = i
+        }
+        if next == g.passCount {
+            return graphPassError(g, "dependency cycle or dependency on the presentation pass", blocked)
+        }
+        g.order[at] = next
+        done |= passBit(next)
+    }
+    return true
+}
+
+func allocateGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
+    var last: [64]usize
+    for at in 0..g.passCount {
+        let p = g.passes[g.order[at]]
+        for j in 0..p.inputCount {
+            if p.kind != "compute" || p.inputs[j].texture {
+                last[p.inputs[j].resource] = at
+            }
+        }
+        for j in 0..p.colorCount {
+            last[p.colors[j]] = at
+        }
+        if p.depth != 0 {
+            last[p.depth] = at
+        }
+    }
+    // Allocate in first-use order. Intervals include both endpoints because
+    // a pass can still be sampling the old image when the new one is cleared.
+    var until: [64]usize
+    for at in 0..g.passCount {
+        for id in 1..g.resourceCount {
+            if deps.clear[id] != g.order[at] + 1 {
+                continue
+            }
+            let r = g.resources[id]
+            var slot = g.targetCount
+            for j in 0..g.targetCount {
+                let owner = g.resources[g.physical[j]]
+                // Each new lifetime starts with a clear. Conditional targets
+                // have only conditional readers, so skipping that whole
+                // interval cannot expose an older image to a later reader.
+                if until[j] < at && owner.format == r.format && sameExtent(owner, r) {
+                    slot = j
+                    break
+                }
+            }
+            if slot == g.targetCount {
+                g.physical[slot] = id
+                g.targetCount += 1
+                var pixels = r.width * r.height
+                if r.width == 0 {
+                    pixels = g.maxSide * g.maxSide
+                }
+                var bytes: usize = 8
+                if r.format == "depth32float" {
+                    bytes = 4
+                }
+                let total = (g.targetBytes as u64) + ((pixels * bytes) as u64)
+                if ((total as usize) as u64) != total {
+                    return graphResourceError(g, "target memory size overflow", id)
+                }
+                g.targetBytes = total as usize
+            }
+            g.resources[id].physical = slot
+            if r.sampled {
+                g.resources[g.physical[slot]].sampled = true
+            }
+            until[slot] = last[id]
+            // A cached target must survive into the next frame, including
+            // when its final read is early in this frame.
+            if at < g.onceCount {
+                until[slot] = g.passCount
+            }
+        }
+    }
+    if g.budget != 0 && g.targetBytes > g.budget {
+        return graphSizeError(g, "physical targets exceed the memory budget")
+    }
+    if g.budget != 0 && g.bufferBytes > g.budget - g.targetBytes {
+        return graphSizeError(g, "physical targets and buffers exceed the memory budget")
+    }
+    return true
+}
+
+// Only fields derived by this scheduler are transient. A parser or
+// shader linker diagnostic remains the first error of the graph.
+func clearGraphSchedule(g: &mut Graph, deps: &mut GraphDependencies) {
+    g.targetCount = 0
+    g.onceCount = 0
+    g.targetBytes = 0
+    g.bufferBytes = 0
+    deps.bufferReads = 0
+    deps.indexedArgs = 0
+    for i in 0..deps.needs.len {
+        g.order[i] = 0
+        g.physical[i] = 0
+        g.resources[i].physical = 0
+        g.resources[i].sampled = false
+        g.buffers[i].instance = false
+        g.buffers[i].indirect = false
+        deps.clear[i] = 0
+        deps.layer[i] = 0
+        deps.bufferWriter[i] = 0
+        deps.needs[i] = 0
+    }
+}
+
+func graphStorage(g: &mut Graph) -> bool {
+    if g.resourceCount == 0 || g.resourceCount > g.resources.len || g.bufferCount > g.buffers.len || g.uniformCount > g.uniforms.len || g.passCount == 0 || g.passCount > g.passes.len || g.maxSide == 0 || g.maxSide > 2048 {
+        return graphSizeError(g, "invalid graph size or surface limit")
+    }
+    var feedback = false
+    var layouts: [1]BindingLayout
+    for i in 0..g.bufferCount {
+        let b = g.buffers[i]
+        if b.count == 0 || b.bytes == 0 || b.bytes > 16777216 {
+            return graphBufferError(g, "expected a nonempty buffer of at most 16 MiB", i)
+        }
+        let stride = bufferLayout(layouts[..0], Buffer.{ ty: b.ty, array: true, count: 1 }).bytes
+        if stride == 0 || b.bytes % stride != 0 || b.count != b.bytes / stride {
+            return graphBufferError(g, "buffer byte size does not match its element layout", i)
+        }
+        if (b.mapped && !b.upload) || (b.upload && b.history) {
+            return graphBufferError(g, "mapped buffers are uploads and history buffers are writable", i)
+        }
+        if b.feedback {
+            if feedback || !b.history || b.ty != "u32" || b.count != 16 {
+                return graphBufferError(g, "expected a single feedback buffer of sixteen u32 values", i)
+            }
+            feedback = true
+        }
+        g.bufferBytes += b.bytes
+    }
+    for i in 0..g.resourceCount {
+        let r = g.resources[i]
+        if i == 0 {
+            if r.external || r.format != "surface" || r.width != 0 || r.height != 0 {
+                return graphResourceError(g, "expected a dynamic surface at slot zero", i)
+            }
+        } else {
+            if (r.width == 0) != (r.height == 0) || r.width > 2048 || r.height > 2048 {
+                return graphResourceError(g, "invalid texture extent", i)
+            }
+            if r.format != "depth32float" && r.format != "rgba16float" && !(r.external && (r.format == "rgba8unorm" || r.format == "rgba8unorm-srgb")) {
+                return graphResourceError(g, "invalid graph texture format", i)
+            }
+        }
+    }
+    return true
+}
+
+func scheduleGraphWithDeps(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
+    clearGraphSchedule(g, deps)
+    if g.problem != "" {
+        return false
+    }
+    g.culprit = ""
+    if graphStorage(g) && graphWriters(g, deps) && graphEdges(g, deps) && orderGraph(g, deps) && allocateGraph(g, deps) {
+        return true
+    }
+    clearGraphSchedule(g, deps)
+    return false
+}
+
+func scheduleGraph(g: &mut Graph) -> bool {
+    var deps: GraphDependencies
+    return scheduleGraphWithDeps(g, &mut deps)
+}

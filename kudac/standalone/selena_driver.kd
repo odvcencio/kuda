@@ -74,6 +74,132 @@ func showShader(s: &shader.ShaderOutput, target: str, compute: bool) -> i32 uses
     return 0
 }
 
+// A graph normally uses sibling <alias>.sel files. An explicit override
+// names a source relative to the caller and can select one material.
+func shaderOverride(arg: str, mut list: []mut shader.GraphShader, mut files: []mut str) -> bool {
+    var split: usize
+    while split < arg.len && arg[split] != ByteEqual {
+        split += 1
+    }
+    if split == 0 || split >= arg.len {
+        return false
+    }
+    let alias = arg[0..split].as_str()
+    let index = shader.graphImport(list, alias)
+    if index == list.len || files[index] != "" {
+        return false
+    }
+    var end = split + 1
+    while end < arg.len && arg[end] != ByteHash {
+        end += 1
+    }
+    let file = arg[split + 1..end].as_str()
+    if !suffix(file, ".sel") {
+        return false
+    }
+    if end < arg.len {
+        if end + 1 == arg.len {
+            return false
+        }
+        list[index].material = arg[end + 1..arg.len].as_str()
+    }
+    files[index] = file
+    return true
+}
+
+func shaderSibling(parent: str, alias: str, mut buf: []mut u8) -> str {
+    var file: [68]u8
+    if alias.len == 0 || alias.len > file.len - 4 {
+        return ""
+    }
+    let n = tl_put(file[..], 0, alias)
+    let end = tl_put(file[..], n, ".sel")
+    let full = path.JoinInto(path.Dirname(parent.bytes()), file[0..end], buf) ?? b""
+    return full.as_str()
+}
+
+// Link every stage before creating any output. Reuse a single stage
+// workspace and the exact bytes already checked even if a file changes.
+func saveShaderGraph(dir: str, list: []shader.GraphShader, graph: &shader.GraphOutput) -> bool uses /fs:rw, /io/stderr:wo {
+    if fs.exists(dir) || fs.mkdir_all(dir).err != 0 {
+        eprintln("choose a new output directory for the graph, got '{}'", dir)
+        return false
+    }
+    var stage: shader.ShaderOutput
+    var buf: [4096]u8
+    for i in 0..list.len {
+        let item = list[i]
+        let child = path.JoinInto(dir.bytes(), item.alias.bytes(), buf[..]) ?? b""
+        if child.len == 0 || !shader.Compile(item.source, item.material, &mut stage) {
+            eprintln("could not emit shader '{}'", item.alias)
+            return false
+        }
+        if !saveShader(child.as_str(), &stage) {
+            return false
+        }
+    }
+    return shaderFile(dir, "plan.json", graph.plan[0..graph.planBytes])
+}
+
+func compileShaderGraph(source: str, size: usize, overrides: []str, dir: str, showPlan: bool) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var graph: shader.GraphOutput
+    var list: [64]shader.GraphShader
+    var files: [64]str
+    let src = storage[0..size].as_str()
+    let n = shader.GraphSources(src, list[..], &mut graph)
+    if n == 0 {
+        eprintln("{}:{}: {}", source, graph.line, graph.message[0..graph.messageBytes].as_str())
+        return 1
+    }
+    for i in 0..overrides.len {
+        if !shaderOverride(overrides[i], list[0..n], files[0..n]) {
+            eprintln("expected --shader alias=path.sel[#Material] once per known alias, got '{}'", overrides[i])
+            return 2
+        }
+    }
+    var offset = size
+    var buf: [4096]u8
+    for i in 0..n {
+        var file = files[i]
+        if file == "" {
+            file = shaderSibling(source, list[i].alias, buf[..])
+        }
+        if file == "" {
+            eprintln("shader path too long for '{}'", list[i].alias)
+            return 1
+        }
+        let data = tl_read_file_into(file, storage[offset..storage.len])
+        if data.err != 0 {
+            eprintln("cannot read shader '{}' for '{}' (error {})", file, list[i].alias, data.err)
+            return 1
+        }
+        list[i].source = storage[offset..offset + data.val].as_str()
+        offset += data.val
+    }
+    if !shader.CompileGraph(src, list[0..n], &mut graph) {
+        var file = source
+        if graph.failedShader > 0 {
+            let i = graph.failedShader - 1
+            file = files[i]
+            if file == "" {
+                file = shaderSibling(source, list[i].alias, buf[..])
+            }
+        }
+        eprintln("{}:{}: {}", file, graph.line, graph.message[0..graph.messageBytes].as_str())
+        return 1
+    }
+    if showPlan {
+        println("{}", graph.plan[0..graph.planBytes].as_str())
+    } else if dir != "" {
+        if !saveShaderGraph(dir, list[0..n], &graph) {
+            return 1
+        }
+    } else {
+        println("check passed (Selena graph, {} passes, {} programs, {} target bytes, {} buffer bytes)", graph.passCount, graph.programCount, graph.targetBytes, graph.bufferBytes)
+    }
+    return 0
+}
+
 func compileShader(id: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     let command = commands[id].name
@@ -94,11 +220,13 @@ func compileShader(id: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var compute = false
     var dir = ""
     var material = ""
+    var overrides: [64]str
+    var overrideCount: usize
     var i: usize = 2
     while i < argc {
         let arg = os.argv(i)
         i += 1
-        if (arg == "-o" || arg == "--material") && i < argc {
+        if (arg == "-o" || arg == "--material" || arg == "--shader") && i < argc {
             let value = os.argv(i)
             i += 1
             if value == "" || value.starts_with("-") {
@@ -108,10 +236,13 @@ func compileShader(id: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
                 dir = value
             } else if arg == "--material" && material == "" {
                 material = value
+            } else if arg == "--shader" && overrideCount < overrides.len {
+                overrides[overrideCount] = value
+                overrideCount += 1
             } else {
                 return usageOf(id)
             }
-        } else if (arg == "--wgsl" || arg == "--metal" || arg == "--check") && target == "" {
+        } else if (arg == "--wgsl" || arg == "--metal" || arg == "--check" || arg == "--plan") && target == "" {
             target = arg
         } else if arg == "--compute" && !compute {
             compute = true
@@ -133,6 +264,15 @@ func compileShader(id: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("cannot read shader '{}' (error {})", source, data.err)
         return 1
     }
+    if shader.IsGraph(storage[0..data.val].as_str()) {
+        if material != "" || compute || target == "--wgsl" || target == "--metal" {
+            return usageOf(id)
+        }
+        return compileShaderGraph(source, data.val, overrides[0..overrideCount], dir, target == "--plan")
+    }
+    if overrideCount != 0 {
+        return usageOf(id)
+    }
     var result: shader.ShaderOutput
     guard shader.Compile(storage[0..data.val].as_str(), material, &mut result) else {
         eprintln("{}:{}: {}", source, result.line, result.message[0..result.messageBytes].as_str())
@@ -140,6 +280,10 @@ func compileShader(id: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     if target == "--check" {
         println("check passed (Selena shader)")
+        return 0
+    }
+    if target == "--plan" {
+        println("{}", result.plan[0..result.planBytes].as_str())
         return 0
     }
     if dir != "" {

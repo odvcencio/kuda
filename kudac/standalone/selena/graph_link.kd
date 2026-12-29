@@ -1,0 +1,256 @@
+pkg selena_compiler
+
+// Indices refer to source order, including the direct predecessor masks.
+// The returned plan owns its bytes. No string from a source survives here.
+struct GraphOutput {
+    plan: [393216]u8,
+    message: [512]u8,
+    planBytes: usize,
+    messageBytes: usize,
+    line: usize,
+    failedShader: usize,
+    passCount: usize,
+    onceCount: usize,
+    programCount: usize,
+    targetCount: usize,
+    targetBytes: usize,
+    bufferBytes: usize,
+    firstCommands: usize,
+    nextCommands: usize,
+    frameBytes: usize,
+    slots: usize,
+    order: [64]usize,
+    needs: [64]u64,
+}
+
+func clearGraphOutput(out: &mut GraphOutput) {
+    out.planBytes = 0
+    out.messageBytes = 0
+    out.line = 0
+    out.failedShader = 0
+    out.passCount = 0
+    out.onceCount = 0
+    out.programCount = 0
+    out.targetCount = 0
+    out.targetBytes = 0
+    out.bufferBytes = 0
+    out.firstCommands = 0
+    out.nextCommands = 0
+    out.frameBytes = 0
+    out.slots = 0
+    for i in 0..out.order.len {
+        out.order[i] = 0
+        out.needs[i] = 0
+    }
+}
+
+func graphMessage(out: &mut GraphOutput, line: usize, id: str, reason: str) -> bool {
+    var buf = Code.{ data: out.message[..] }
+    if id != "" {
+        if id.len > 96 {
+            put(&mut buf, id[0..96].as_str())
+            put(&mut buf, "...")
+        } else {
+            put(&mut buf, id)
+        }
+        put(&mut buf, ": ")
+    }
+    if reason == "" {
+        put(&mut buf, "invalid pass graph")
+    } else {
+        put(&mut buf, reason)
+    }
+    out.line = max(line, 1)
+    out.messageBytes = min(buf.n, out.message.len)
+    return false
+}
+
+func parseGraph(src: str, g: &mut Graph, out: &mut GraphOutput) -> bool {
+    clearGraphOutput(out)
+    if src.len > 131072 {
+        return graphMessage(out, 1, "", "graph exceeds 128 KiB")
+    }
+    var p: Parser
+    p.src = src
+    if !graphBlock(&mut p, g) || p.problem != "" {
+        return graphMessage(out, p.badLine, p.bad, p.problem)
+    }
+    if g.passCount == 0 {
+        return graphMessage(out, p.line, g.id, "expected at least one pass")
+    }
+    return true
+}
+
+// Used by the file driver. Only the alias fields borrow the source text.
+// The linker itself takes all sources from the caller and never reads files.
+func GraphSources(src: str, mut list: []mut GraphShader, out: &mut GraphOutput) -> usize {
+    var g: Graph
+    if !parseGraph(src, &mut g, out) {
+        return 0
+    }
+    var n: usize
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if graphImport(list[0..n], p.shader) == n {
+            if n >= list.len || n >= 64 {
+                graphMessage(out, p.line, p.shader, "too many shader aliases")
+                return 0
+            }
+            list[n] = GraphShader.{ alias: p.shader }
+            n += 1
+        }
+    }
+    return n
+}
+
+// Pack only the layout of each program. A graph can use the same shader in
+// many passes, so source generation and layout checking happen once per alias.
+struct GraphLayouts {
+    bytes: [524288]u8,
+    offsets: [65]usize,
+    compute: [64]usize,
+    render: [64]usize,
+}
+
+func graphStage(item: &GraphShader, index: usize, table: &mut GraphLayouts, out: &mut GraphOutput) -> bool {
+    var parser: Parser
+    parser.src = item.source
+    parser.requested = item.material
+    var stage: ShaderOutput
+    if !compileStages(&mut parser, &mut stage) {
+        out.failedShader = index + 1
+        return graphMessage(out, stage.line, item.alias, stage.message[0..stage.messageBytes].as_str())
+    }
+    let start = table.offsets[index]
+    let end = min(start + 32768, table.bytes.len)
+    let n = graphSignature(table.bytes[start..end], &parser.shader)
+    if n == 0 || n > end - start {
+        out.failedShader = index + 1
+        return graphMessage(out, 0, item.alias, "unsupported graph shader or layout capacity exceeded")
+    }
+    table.offsets[index + 1] = start + n
+    table.compute[index] = stage.computeBytes
+    table.render[index] = stage.renderBytes
+    return true
+}
+
+func graphLayout(table: &GraphLayouts, index: usize) -> []u8 {
+    return table.bytes[table.offsets[index]..table.offsets[index + 1]]
+}
+
+func linkGraph(g: &mut Graph, shaders: []GraphShader, table: &GraphLayouts) -> bool {
+    var programs: [128]usize
+    for i in 0..g.passCount {
+        let alias = g.passes[i].shader
+        let shader = graphImport(shaders, alias)
+        if shader == shaders.len {
+            return graphPassError(g, "missing shader for pass", i)
+        }
+        let sig = graphLayout(table, shader)
+        if !checkGraphShader(g, i, sig) {
+            return false
+        }
+        let stage = g.passes[i]
+        let compute = stage.kind == "compute"
+        for j in 0..stage.materialCount {
+            let block = g.uniforms[stage.materials[j]]
+            let owner = graphImport(shaders, block.shader)
+            if owner == shaders.len {
+                return graphPassError(g, "missing uniform block owner", i)
+            }
+            let parent = graphLayout(table, owner)
+            if compute {
+                if !computeUniformPrefix(parent, sig) {
+                    return graphPassError(g, "incompatible compute uniform fields, types or offsets", i)
+                }
+            } else if owner != shader && !shaderUniformPrefix(parent, sig) {
+                return graphPassError(g, "incompatible render uniform fields, types or offsets", i)
+            }
+        }
+        if graphProgram(g, programs[..], i, shader) {
+            let code = if compute {
+                table.compute[shader]
+            } else {
+                table.render[shader]
+            }
+            if code == 0 {
+                return graphPassError(g, "shader has no code for this pass", i)
+            }
+            g.bulkBytes += bindingRound(code, 16)
+        }
+        g.bulkBytes += graphPassBytes(&stage)
+    }
+    return true
+}
+
+func graphFailure(g: &Graph, out: &mut GraphOutput) -> bool {
+    var line = g.line
+    for i in 0..g.uniformCount {
+        if g.uniforms[i].id == g.culprit {
+            line = g.uniforms[i].line
+        }
+    }
+    for i in 1..g.resourceCount {
+        if g.resources[i].id == g.culprit {
+            line = g.resources[i].line
+        }
+    }
+    for i in 0..g.bufferCount {
+        if g.buffers[i].id == g.culprit {
+            line = g.buffers[i].line
+        }
+    }
+    for i in 0..g.passCount {
+        if g.passes[i].id == g.culprit {
+            line = g.passes[i].line
+            break
+        }
+    }
+    return graphMessage(out, line, g.culprit, g.problem)
+}
+
+func CompileGraph(src: str, shaders: []GraphShader, out: &mut GraphOutput) -> bool {
+    var g: Graph
+    if !parseGraph(src, &mut g, out) {
+        return false
+    }
+    if shaders.len == 0 || shaders.len > 64 {
+        return graphMessage(out, 0, g.id, "expected 1 to 64 shader sources")
+    }
+    var table: GraphLayouts
+    for i in 0..shaders.len {
+        let alias = shaders[i].alias
+        if alias.len == 0 || alias.len > 64 || graphImport(shaders, alias) != i {
+            return graphMessage(out, 0, alias, "expected distinct shader aliases")
+        }
+        if !graphStage(&shaders[i], i, &mut table, out) {
+            return false
+        }
+    }
+    var deps: GraphDependencies
+    var formats: [64]u8
+    if !linkGraph(&mut g, shaders, &table) || !validateGraph(&mut g, shaders, formats[..], &mut deps) {
+        return graphFailure(&g, out)
+    }
+    var json = Code.{ data: out.plan[..] }
+    graphPlan(&mut json, &g, &deps, shaders, formats[0..shaders.len])
+    if json.n >= out.plan.len {
+        return graphMessage(out, 0, g.id, "graph plan exceeds capacity")
+    }
+    out.planBytes = json.n
+    out.passCount = g.passCount
+    out.onceCount = g.onceCount
+    out.programCount = g.programCount
+    out.targetCount = g.targetCount
+    out.targetBytes = g.targetBytes
+    out.bufferBytes = g.bufferBytes
+    out.firstCommands = g.firstCommands
+    out.nextCommands = g.nextCommands
+    out.frameBytes = graphFrameBytes(&g)
+    out.slots = graphSlots(&g)
+    for i in 0..g.passCount {
+        out.order[i] = g.order[i]
+        out.needs[i] = deps.needs[i]
+    }
+    return true
+}
