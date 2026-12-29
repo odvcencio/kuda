@@ -69,6 +69,29 @@ KUDA_BIN="$PWD/rebuilt-kuda" ./rebuilt-kuda run build.kd -- build
 
 The standalone driver runs all `v0.17.0` commands locally with zero Go required. Commands that existed only in the retired Go-based compiler (archived at git tag `bootstrap-go-archive`, last release `v0.15.1`) exit with status 2 and explain how to invoke the archived binary explicitly.
 
+### Compile a shader and render a scene
+
+Selena ships with Kuda. From the root of this checkout, choose fresh output
+names and run these commands.
+
+```sh
+kuda check examples/selena/transport/path.sel
+kuda build -o studio-shader examples/selena/transport/path.sel
+kuda run examples/selena/limits -- porcelain.glb --preview --texture 512
+kuda run examples/selena/transport -- render studio --draft --size 160 200 --samples 8
+```
+
+The first two commands check the [path tracer](examples/selena/transport/path.sel)
+and write WGSL, Metal and a binding plan to `studio-shader/`. The third
+exports the vessel as a [textured GLB](docs/SELENA_GLB.md). The last runs
+the Kuda CPU renderer and saves `studio/image.png` and `studio/linear.exr`.
+On Apple Silicon, replace `render` with `gpu` to run the [Selena compute
+shader on Metal](docs/SELENA_TRANSPORT.md).
+
+Use `import std.selena` to [compile a shader in memory](docs/PACKAGES_AND_STDLIB.md#compile-a-shader-with-stdselena)
+or [shape a subdivision surface](docs/SELENA_LIMITS.md). Run `kuda api std.selena`
+for the offline reference.
+
 ## CLI Subcommands
 
 Run `kuda help` for all flags. Flags are accepted before or after positional paths; guest arguments follow `--`.
@@ -77,14 +100,17 @@ Run `kuda help` for all flags. Flags are accepted before or after positional pat
 kuda new my_app --template=cli                 # cli | cell | web | sci | scene3d (or --script)
 kuda init --template=cli                       # initialize kuda.toml in current directory
 kuda doctor [--json]                           # probe toolchains, cells, Vulkan, naga, node, stdlib, x
-kuda api [topic|std.mod|x.mod|search <q>]      # offline embedded API & language reference
+kuda api [topic|query] [--json]               # offline reference, e.g. kuda api std.selena
 kuda doc [--format=md|mdpp|html|json] <path>   # GoDoc-style cross-file API docs
 kuda build [--target=bin|native|gopkg|wasm32|js|ptx] [--platform=all] [--attest] -o out <path>
+kuda build -o <new-directory> <file.sel>      # WGSL, Metal and shader bindings
+kuda selena [--material <name>] [--compute] --wgsl|--metal <file.sel>
 kuda run [--target=bin|native] [--durable] [--no-cache] <file.kd|-|dir> [-- args...]
 kuda eval -e [--uses /io/stdout:wo] '<expr>'   # cached capability-safe one-liner
 kuda resume [--journal dir] [--inspect] <id>   # replay or inspect a durable run journal
 kuda cell-run [--ro dir] [--rw dir] <program>  # run a sealed program inside a sandbox
-kuda check [--locked] [--opt] <file|dir>       # incremental check for .kd, .kdm, or [workspace]
+kuda check [--json] [--no-cache] <file|dir>  # check a program or package
+kuda check <file.sel>                         # check a shader without writing output
 kuda lint [--strict] [--arch] [path...]        # KD7010-KD7014 + Watch-Out guards KD7001-KD7004
 kuda lock [dir|kuda.toml]                      # generate deterministic kuda.lock
 kuda audit [--strict] [dir]                    # capability-diff supply-chain firewall (KD4305/KD4306)
