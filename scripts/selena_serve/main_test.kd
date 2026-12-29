@@ -1,0 +1,76 @@
+pkg selena_serve
+
+import std.http
+
+test "ports always bind IPv4 loopback, including system-selected ports" {
+    var addr: [32]u8
+    assert(loopback("0", addr[..]) == "127.0.0.1:0")
+    assert(loopback("65535", addr[..]) == "127.0.0.1:65535")
+    let rejected = ["", "-1", "65536", "8080 ", "0.0.0.0:8080", "[::1]:0"]
+    for raw in rejected {
+        assert(loopback(raw, addr[..]).len == 0)
+    }
+    assert(loopback("1234", addr[..5]).len == 0)
+}
+
+test "stream URLs use the compiler's simple bin basename rules" {
+    var buf: [256]u8
+    assert(bankRoute("geometry.bin", buf[..]) == "/geometry.bin")
+    assert(bankRoute("../some dir/City_LOD-7.bin", buf[..]) == "/City_LOD-7.bin")
+    assert(bankRoute("0.bin", buf[..]) == "/0.bin")
+    assert(bankRoute("0.bin", buf[..5]).len == 0)
+    let rejected = ["", ".bin", "dir/.bin", "mesh.BIN", "mesh.bin/", "a b.bin", "mesh.v1.bin", "a?b.bin", "a#b.bin", "%2e.bin", "mesh.bin?rev=2"]
+    for raw in rejected {
+        assert(bankRoute(raw, buf[..]).len == 0)
+    }
+}
+
+test "only exact GET and HEAD routes can select either descriptor" {
+    var name: [256]u8
+    let site = Site.{ page: Asset.{ fd: 3 }, mesh: Asset.{ fd: 4, path: bankRoute("dir/City_LOD-7.bin", name[..]) } }
+    let index = http.Decode(0, b"GET /?paused&feedback HTTP/1.1\r\n\r\n").val
+    let page = http.Decode(0, b"HEAD /index.html?frame=0 HTTP/1.1\r\n\r\n").val
+    let mesh = http.Decode(0, b"GET /City_LOD-7.bin?rev=123 HTTP/1.1\r\n\r\n").val
+    assert(route(&site, &index).fd == 3)
+    assert(route(&site, &page).fd == 3)
+    assert(route(&site, &mesh).fd == 4)
+    let denied = ["POST /City_LOD-7.bin", "GET /index.html/x", "GET /../index.html", "GET /geometry.bin", "GET /city_lod-7.bin", "GET /dir/City_LOD-7.bin", "GET /City_LOD-7.bin.bak", "GET /other?x=/index.html"]
+    for target in denied {
+        var buf: [128]u8
+        let raw = format(buf[..], "{target} HTTP/1.1\r\n\r\n") ?? ""
+        let req = http.Decode(0, raw.bytes()).val
+        assert(route(&site, &req).fd < 0)
+    }
+}
+
+test "geometry ranges use the selected mesh size and raw byte offsets" {
+    let site = Site.{ page: Asset.{ fd: 3, size: 400 }, mesh: Asset.{ fd: 4, size: 33001, path: "/geometry.bin", mime: "application/octet-stream" } }
+    var t: http.FileTransfer
+    let req = http.Decode(0, b"GET /geometry.bin HTTP/1.1\r\nRange: bytes=32760-33000\r\n\r\n").val
+    let mesh = route(&site, &req)
+    assert(begin(&req, &mesh, &mut t))
+    assert(t.status == 206 && t.first == 32760 && t.end == 33001)
+    let header = t.header[..t.used].as_str()
+    assert(header.contains("Content-Range: bytes 32760-33000/33001\r\n"))
+    assert(header.contains("Content-Type: application/octet-stream\r\n"))
+    assert(header.contains("Content-Length: 241\r\n"))
+    assert(header.contains("Cache-Control: no-store\r\n"))
+    assert(header.contains("Cross-Origin-Resource-Policy: same-origin\r\n"))
+    let full = http.Decode(0, b"GET /geometry.bin HTTP/1.1\r\n\r\n").val
+    assert(begin(&full, &mesh, &mut t))
+    assert(t.status == 200 && t.first == 0 && t.end == mesh.size)
+    let outside = http.Decode(0, b"GET /geometry.bin HTTP/1.1\r\nRange: bytes=33001-\r\n\r\n").val
+    assert(begin(&outside, &mesh, &mut t))
+    assert(t.status == 416 && t.first == 0 && t.end == 0)
+    assert(t.header[..t.used].as_str().contains("Content-Range: bytes */33001\r\n"))
+}
+
+test "completed logs include inclusive byte offsets and interruptions count only sent bytes" {
+    var line: [128]u8
+    var t = http.FileTransfer.{ first: 44, end: 96, status: 206 }
+    assert(record("/geometry.bin", &t, 32, false, line[..]) == "Interrupted /geometry.bin after 12 bytes\n")
+    t.first = t.end
+    assert(record("/geometry.bin", &t, 32, true, line[..]) == "206 /geometry.bin 32-95 64\n")
+    t.status = 200
+    assert(record("/index.html", &t, 0, true, line[..]) == "200 /index.html 96\n")
+}

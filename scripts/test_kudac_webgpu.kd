@@ -3,7 +3,10 @@
 // Build standalone pages with only the packaged compiler. No browser or
 // checkout assets are required. The mesh case exercises the draw guard.
 import (
+    std.base64
     std.path
+    std.selena
+    std.text
     std.wire
 )
 
@@ -41,6 +44,17 @@ const (
             instance pose: vec4
             vertex(geo) -> vec4 { return mvp * vec4(geo.position + pose.xyz, 1.0) }
             surface(geo) -> color { return vec3(1.0) }
+        }
+        """
+    demand = """
+        compute {
+            struct Frame { mvp: mat4; normalMatrix: mat3; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read table: []u32;
+            @group(0) @binding(2) storage read_write report: [16]u32;
+            @workgroup(1) kernel demand(gid: global_invocation_id) {
+                report[0u] = table[gid.x];
+            }
         }
         """
     motion = """
@@ -87,6 +101,130 @@ func page(file: str, animated: bool) uses /fs:ro {
     assert(body.contains("id=\"input-span\">AwAAAA==") == animated)
     assert(body.contains("id=\"mesh-vertices\"") == animated)
     assert(body.contains("id=\"mesh-indices\">AAAAAAEAAAACAAAA") == animated)
+}
+
+// Add one per-frame compute pass to the same animated indirect triangle.
+// A 499² depth target leaves room for the heap in 1 MiB. A 500² one
+// fits the graph buffers alone, but has too little room for the heap.
+func bankGraph(graph: str, words: usize, kind: str, side: usize) uses /fs:rw {
+    let end = text.FindLastByte(scene.bytes(), 125) ?? 0
+    assert(end > 0)
+    let prefix = scene[..end]
+    let close = scene[end..]
+    var buf: [2048]u8
+    let source = format(buf[..], "@budget(maxSide={side}, vram=1MiB)\n{prefix}buffer pages: upload(u32, {words})\nbuffer stats: {kind}(u32, 16)\npass request = compute stream.demand(frame: view, table: pages, report: stats) dispatch(1, 1, 1)\n{close}") ?? ""
+    assert(source.len > 0)
+    save(graph, source.bytes())
+}
+
+func block(body: []u8, id: str, mut dst: []mut u8) -> []u8 {
+    var tag: [64]u8
+    let key = format(tag[..], "id=\"{id}\">") ?? ""
+    let start = text.Find(body, key.bytes()) ?? body.len
+    assert(key.len > 0 && start < body.len)
+    let tail = body[start + key.len..]
+    let end = text.Find(tail, b"</script>") ?? 0
+    let n = base64.Decode(tail[..end], dst) ?? 0
+    assert(n > 0)
+    return dst[..n]
+}
+
+func bankPage(html: str, bank: []u8, external: bool) uses /fs:ro {
+    page(html, true)
+    let mapped = fs.mmap_ro(html)
+    assert(mapped.err == 0)
+    defer fs.munmap(mapped.val)
+    let body = mapped.val
+    var dst: [65536]u8
+    let animation = block(body, "motion", dst[..]).as_str()
+    assert(animation.contains("Animate") && !animation.contains("RebaseMeshPage"))
+    let kernel = block(body, "page-kernel", dst[..]).as_str()
+    assert(kernel.starts_with("\x00asm") && kernel.contains("RebaseMeshPage"))
+    assert(!kernel.contains("Animate") && !kernel.contains("math_sin_f64"))
+    assert(!body.as_str().contains("id=\"input-pages\""))
+    let n = selena.MeshPageDirectoryBytes(bank)
+    assert(block(body, "mesh-directory", dst[..]) == bank[..n])
+    assert(body.as_str().contains("id=\"page-source\"") == external)
+    assert(body.as_str().contains("id=\"mesh-page-") != external)
+    if external {
+        assert(block(body, "page-source", dst[..]).as_str() == "City_LOD-7.bin")
+    } else {
+        assert(block(body, "mesh-page-1", dst[..]) == bank[n..n + 108])
+        assert(block(body, "mesh-page-2", dst[..]) == bank[n + 108..])
+    }
+}
+
+func rejectBank(bin: str, args: []str, html: str, code: i32, message: str) uses /proc:exec, /io/stderr:wo, /fs:ro {
+    expect(bin, args, code, message)
+    assert(!fs.exists(html))
+}
+
+func banks(bin: str, root: []u8, graph: str, kernel: str, html: str, vertices: []u8, triangle: []u8) uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var paths: [4][4096]u8
+    let stream = fixture(root, "stream.sel", paths[0][..])
+    let file = fixture(root, "City_LOD-7.bin", paths[1][..])
+    let table = fixture(root, "pages.bin", paths[2][..])
+    let unsafeName = fixture(root, "city.v1.bin", paths[3][..])
+    save(stream, demand.bytes())
+    // End the 48 KiB read exactly at the vertex/index boundary of page 2.
+    var many: [49152]u8
+    for i in 0..many.len {
+        many[i] = vertices[i % vertices.len]
+    }
+    let meshes = [selena.MeshPage.{ vertices: vertices, indices: triangle }, selena.MeshPage.{ vertices: many[..], indices: triangle }]
+    var packed: [50000]u8
+    let n = selena.PackMeshPages(meshes[..], 1, 3, 3, packed[..])
+    assert(n == 56 + 108 + many.len + triangle.len)
+    let bank = packed[..n]
+    save(file, bank)
+    let embed = ["build", "--target=webgpu", "--assets", root.as_str(), "--motion", kernel, "--pages", file, "-o", html, graph]
+    let fetch = ["build", "--target=webgpu", "--assets", root.as_str(), "--motion", kernel, "--stream-pages", file, "-o", html, graph]
+    bankGraph(graph, 4, "feedback", 499)
+    expect(bin, embed, 0, "")
+    bankPage(html, bank, false)
+    fs.unlink(html)
+    // No static table is needed. Even a stray one must never be consumed.
+    assert(!fs.exists(table))
+    save(table, b"wrong size")
+    expect(bin, fetch, 0, "")
+    bankPage(html, bank, true)
+    fs.unlink(html)
+    fs.unlink(table)
+    let flags = ["--pages", "--stream-pages"]
+    for first in flags {
+        for second in flags {
+            let twice = ["build", "--target=webgpu", first, file, second, file, "-o", html, graph]
+            rejectBank(bin, twice, html, 2, "usage: kuda build")
+        }
+    }
+    let invalid = ["build", "--target=webgpu", "--assets", root.as_str(), "--stream-pages", unsafeName, "-o", html, graph]
+    rejectBank(bin, invalid, html, 1, "simple .bin filename")
+    // A different but still in-bounds final index must fail the checksum
+    // even when the payload will be served separately.
+    bank[n - 4] = 1
+    save(file, bank)
+    rejectBank(bin, fetch, html, 1, "invalid geometry page 2")
+    rejectBank(bin, embed, html, 1, "invalid geometry page 2")
+    bank[n - 4] = 2
+    bank[20] = 4
+    save(file, bank)
+    rejectBank(bin, fetch, html, 1, "prefix needs 4 pinned vertices")
+    bank[20] = 3
+    bank[24] = 6
+    save(file, bank)
+    rejectBank(bin, embed, html, 1, "prefix needs 3 pinned vertices and 6 indices")
+    bank[24] = 3
+    save(file, bank)
+    bankGraph(graph, 2, "feedback", 499)
+    rejectBank(bin, fetch, html, 1, "pages: upload(u32, 4)")
+    // A history buffer has the same shader layout, but no host feedback.
+    bankGraph(graph, 4, "history", 499)
+    rejectBank(bin, embed, html, 1, "writing feedback")
+    bankGraph(graph, 4, "feedback", 500)
+    rejectBank(bin, fetch, html, 1, "geometry heap")
+    fs.unlink(file)
+    fs.unlink(stream)
+    save(graph, scene.bytes())
 }
 
 func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
@@ -150,6 +288,7 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     expect(bin, animated, 0, "")
     page(html, true)
     fs.unlink(html)
+    banks(bin, root, graph, kernel, html, vertices[..], triangle[..])
     // This has the same machine signature, but its slice is read-only.
     save(kernel, b"pkg motion\nfunc Animate(t: f64, x: f64, y: f64, z: f64, view: []u8) -> bool { return view[0] == 0 }\n")
     expect(bin, animated, 1, "must export func Animate")
@@ -163,5 +302,5 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     }
     let remove = [root.as_str()]
     expect("/bin/rmdir", remove, 0, "")
-    println("PASS WebGPU export, animated indirect mesh, asset checks and output protection")
+    println("PASS WebGPU export, animated indirect mesh, embedded and streamed pages, asset checks and output protection")
 }

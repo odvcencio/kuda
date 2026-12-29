@@ -458,6 +458,15 @@ Run a graph in a browser with WebGPU
    Space to pause. Open a window on an Apple Silicon Mac with
    kuda run examples/selena/metal -- --live
 
+Stream virtual geometry from GPU feedback
+   kuda run examples/selena/stream -- reef
+   kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o parallax.html examples/selena/stream/scene.sel
+   Open parallax.html for a standalone scene. Replace --pages with
+   --stream-pages and use -o reef/live.html for byte-range delivery.
+   Run kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080
+   and open the printed address. Drag to change which pages are resident.
+   See docs/SELENA_GRAPHS.md for PackMeshPages, slot selection and retry.
+
 Shaders on the command line:
    kuda check paint.sel                 check a shader
    kuda build -o paint paint.sel        write WGSL, Metal, a JSON plan and defaults

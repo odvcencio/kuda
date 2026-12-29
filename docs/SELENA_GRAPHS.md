@@ -35,6 +35,71 @@ Close the Mac window or press Escape to exit. For an unattended preview,
 use `--live --frames 120`. It opens without requesting focus, ignores
 camera controls and closes after 120 frames.
 
+## Swim through a streamed scene
+
+[Parallax](../examples/selena/stream/scene.sel) animates 16,384 manta rays
+in 32 schools. The GPU moves each ray, culls by viewing frustum and projected
+size, compacts the visible poses and picks four detail pages. The material
+deforms the fins and tail. A final pass adds water, light and depth haze.
+
+Run these commands from the Kuda checkout or an unpacked native kit. Use
+a new asset directory and new HTML files.
+
+```sh
+kuda run examples/selena/stream -- reef
+kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o parallax.html examples/selena/stream/scene.sel
+```
+
+Open `parallax.html` in a WebGPU browser. Drag to turn, scroll to zoom,
+press Space to pause and Home to reset. Add `?paused` to inspect the first
+pose. To fetch only the detail pages the camera needs, build a smaller
+page and serve it with the same bank.
+
+```sh
+kuda build --target=webgpu --assets reef --stream-pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o reef/live.html examples/selena/stream/scene.sel
+kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080
+```
+
+Visit [the local preview](http://127.0.0.1:8080/index.html). To watch
+silhouettes give way to detailed geometry, append `--delay-ms 1500` to
+the server command before starting it. Turn quickly to change demand
+during the transfers. The [streaming interface](#stream-geometry-from-gpu-requests)
+also works with your own meshes and ranker.
+
+On an Apple Silicon Mac, `kuda run examples/selena/stream -- --verify ray.png`
+renders the same graph offscreen on Metal. It checks the cold, promoted,
+moved and animated frames and saves a snapshot. The native example feeds
+pages from memory between renders. The browser example exercises live
+network delivery.
+
+### Cull a million animated instances
+
+Use the same geometry, camera and shading passes with the
+[larger graph](../examples/selena/stream/wide.sel).
+
+```sh
+kuda build --target=webgpu --assets reef --stream-pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o reef/wide.html examples/selena/stream/wide.sel
+kuda run scripts/selena_serve -- reef/wide.html reef/geometry.bin 8080
+```
+
+Stop the earlier preview first, or choose another port. For an offline
+copy, switch to `--pages`. Use `--verify-wide` in place of `--verify` for
+the corresponding offscreen Metal check.
+
+The virtual population is 1,048,576. A compute pass tests 16,384 pairs of
+opposite clusters, each cluster containing 32 swimmers. It can reject
+whole clusters before evaluating individual poses. Each swimmer's ID and
+the animation clock determine its motion, so a swimmer reentering the
+camera resumes at the correct phase. The next tests reject swimmers outside
+the frustum and those with projected radius below about 1.13 pixels at
+1024 × 1024. Only survivors reach the indirect draws. The number visible
+depends on the camera and time.
+
+The larger graph keeps the same four geometry slots. It reserves more
+storage for cluster lengths, compacted poses and draw inputs. Inspect
+both allocations with `kuda selena --plan examples/selena/stream/wide.sel`
+and the canvas counters described below.
+
 ## Inspect a smaller graph
 
 Start with a fresh output directory.
@@ -195,7 +260,7 @@ kuda build --target=webgpu -o sky.html sky.sel
 Open the new file in a browser with WebGPU and hardware acceleration.
 If the browser blocks WebGPU on local files, serve the file over HTTPS
 or localhost. The page embeds the linked graph, WGSL, data and player.
-It needs no network requests. Kuda compiles the
+This example needs no network requests. Kuda compiles the
 [player](../stdlib/selena/browser/player.kd) with its browser backend.
 
 For a mesh or simulation, add `--assets directory`. The compiler reads
@@ -252,6 +317,68 @@ The same Selena bounds kernel checks indirect arguments on both platforms.
 Use zero for the first instance on adapters without
 [`indirect-first-instance`](https://www.w3.org/TR/webgpu/#indirect-first-instance).
 
+### Stream geometry from GPU requests
+
+Keep a fallback mesh in `vertices.bin` and `indices.bin`. Use
+[`std.selena.PackMeshPages`](../stdlib/selena/paging.kd) to build a
+geometry bank. Pass a slice of `MeshPage` records, the physical slot count,
+the fallback vertex and index counts, and a separate destination buffer.
+The return value is the byte count to write. Zero means the input or
+capacity was invalid. Each page uses the same vertex and triangle formats
+as the fallback, with indices local to that page.
+
+Choose one delivery mode when you build the page.
+
+- `--pages assets/geometry.bin` embeds the directory and payloads. The
+  browser decodes just the requested pages. You can move the HTML alone.
+- `--stream-pages assets/geometry.bin` embeds the directory and filename
+  only. Serve the bank next to the HTML under its original basename.
+  Use letters, digits, underscores or hyphens followed by `.bin`.
+  The server must support same-origin byte ranges and return HTTP 206
+  with the exact `Content-Range`. For a local preview run
+  `kuda run scripts/selena_serve -- page.html assets/geometry.bin 8080`
+  and open the printed address. The server only listens on loopback.
+
+Both modes use the same shader interface.
+
+1. Declare `buffer pages: upload(u32, 2N)`, replacing `2N` with twice the
+   number of virtual pages. A compute pass reads this table each frame.
+   Kuda supplies it automatically and ignores any `pages.bin` file.
+   For page ID `j` from 1 through N, words `2*(j-1)` and `2*(j-1)+1` hold
+   the first index and index count. A zero count means use the fallback.
+2. Write indexed indirect draws against the shared mesh. The fallback
+   starts at index zero. Resident indices already include the vertex
+   offset for their slot, so set the base vertex to zero.
+3. Write a `feedback(u32, 16)` buffer from compute each frame. Use words
+   0–7 for your own counters. Word `8+i` requests a one-based page ID
+   for physical slot `i`. Zero makes no new request. Use distinct nonzero
+   IDs and preserve each winner's slot while it stays in demand. A graph
+   can address up to 4,096 pages and one to eight physical slots.
+
+Each slot reserves the largest vertex stream and largest index stream in
+the bank. Kuda checks the fallback and slots against the graph's memory
+budget alongside the planned buffers and textures. The browser reuses
+these GPU allocations and queues at most one transfer per slot. A newer
+request cancels an obsolete transfer. A late result cannot replace the new
+selection. The Kuda WebAssembly validator checks the payload, including
+its checksum, finite vertex data and index bounds, before rebasing indices.
+Writes to both geometry buffers precede publication of the page table.
+
+If a transfer fails, the old occupant stays available and the missing
+page can still draw its fallback. **Retry detail** repeats only failed
+requests for the current view. Paused scenes redraw after successful
+uploads without advancing the animation clock.
+
+Streaming arms the 64-byte feedback readback automatically. Inspect the
+canvas's `data-stream-source` (`embedded` or `http`), `data-stream-slots`
+(current page IDs), and `data-stream-error` for the latest unresolved
+delivery error. The comma-separated fields of `data-stream` are page count,
+slot count, slot capacity in bytes across the heap, resident count, resident
+bytes, uploads, evictions, pending requests, total requests, discarded
+requests, failures, settled frame and peak pending requests. The two byte
+counts exclude the pinned fallback. A settled frame of zero means the GPU
+has yet to confirm the current requests against the published table.
+
 ### Read a small result without stalling the frame loop
 
 Try a graph that animates ten bars entirely on the GPU. The
@@ -267,8 +394,8 @@ Open `pulse.html?feedback` to opt into asynchronous readback. The
 graph declares one `feedback(u32, 16)` buffer. Each submission copies
 its 64 bytes into one of three reusable buffers. The player waits
 asynchronously for both mapping and GPU completion before it recycles
-that slot. Without `?feedback`, the buffer stays on the GPU and the
-player creates no readback buffers.
+that slot. Only streaming graphs enable readback by default. For other
+graphs the buffer stays on the GPU until you opt in with `?feedback`.
 
 The canvas fires `selena-feedback` for each new latest result.
 `event.detail.frame` is the one-based submission number, and
