@@ -60,18 +60,23 @@ kuda: unknown flag "--arch" for "kuda lint"
 usage: kuda lint [--strict] [--json] <file.kd>
 ~~~
 
-The last group of the list holds the commands that only the older compiler,
-written in Go, has: for example `api`, `doctor` and `new`. That compiler is
-retired. Its source is at the tag `bootstrap-go-archive`, and v0.15.1 is its
-last release. This program does not have these commands. It says so, exits with
-status 2, and never starts another program for them:
+The last group of the list holds four commands that only the older compiler,
+written in Go, has: `fix`, `miri`, `mod` and `verify-receipt`.
+That compiler is retired. Its source is at the tag `bootstrap-go-archive`, and
+v0.15.1 is its last release. This program does not have these commands. It says
+so, exits with status 2, and never starts another program for them:
 
 ~~~text
-$ ./bin/kuda api
-kuda: the command "api" needs the Go-based compiler, which is a separate program
+$ ./bin/kuda mod
+kuda: the command "mod" needs the Go-based compiler, which is a separate program
 that compiler is retired; its last release has it: go install github.com/odvcencio/kuda/cmd/kuda@v0.15.1
 then start it by its own path: this program does not start it for you
 ~~~
+
+Ten more commands of the older compiler have no successor: `acid`, `bootstrap`,
+`emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and
+`task`. This program treats them as any other unknown command. To read a profile
+that `--cpuprofile` wrote, use `go tool pprof`.
 
 `check`, `verify`, `build` and `run` accept `--no-cache` and do nothing with
 it, because this compiler has no cache. The flag lets one script serve both

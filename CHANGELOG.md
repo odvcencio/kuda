@@ -80,6 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A result that an arm of a `match` drops at its end stops the check with `KD3203`, as in any other block.
 - A `@wire` struct with a field of an enum that carries data stops with `KD2201`. The compiler used to leave the data out of the layout.
 
+### Removed
+
+- `kuda help` no longer lists ten commands that only the retired Go-based compiler had: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. Each is now an unknown command: `kuda` names the closest command if there is one, points to `kuda help`, and exits with status 2 as before. v0.15.1 is the last release that has them.
+  - To read a profile that `--cpuprofile` wrote, use `go tool pprof`.
+  - `fix`, `miri`, `mod` and `verify-receipt` stay in the list and still say how to install v0.15.1.
+
 ## [0.19.0] - 2026-12-29
 
 ### Added

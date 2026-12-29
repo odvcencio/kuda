@@ -184,7 +184,7 @@ kuda test --bench render --bench-time 20000x --deadline 2666666ns audio_test.kd
 A 128-frame audio buffer at 48 kHz gives roughly `2.667 ms` per block. Always leave headroom for the rest of the audio graph, and note that sampled percentiles cannot substitute for a hard deadline proof.
 :::
 
-## Profiling (`kuda run --profile` and `kuda pprof`)
+## Profiling (`kuda run --profile`)
 
 Record a single profile per invocation using standard compressed `pprof` output with full Kuda source locations:
 
@@ -192,10 +192,10 @@ Record a single profile per invocation using standard compressed `pprof` output 
 kuda run --cpuprofile app.pprof main.kd
 kuda run --profile realtime=callbacks.pprof main.kd
 kuda test --bench render --memprofile memory.pprof audio_test.kd
-kuda pprof --top cpu.pprof
-kuda pprof --list fold cpu.pprof
-kuda pprof --top --diff before.pprof after.pprof
-kuda pprof --web cpu.pprof
+go tool pprof -top cpu.pprof
+go tool pprof -list=fold cpu.pprof
+go tool pprof -top -diff_base before.pprof after.pprof
+go tool pprof -http=localhost:8080 cpu.pprof
 ```
 
 | `--profile KIND=FILE` | What the Native Worker Records |

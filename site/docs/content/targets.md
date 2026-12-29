@@ -170,10 +170,10 @@ Kuda ships a self-hosted compiler written entirely in Kuda (`selfhost/compiler.k
 - **Stage-2 native batch parser (`emit/c23parser`)**: Passes `100/100` byte-exact CST S-expression parity against `gotreesitter` with zero engine allocations or syscalls.
 - **Native `kudac` CLI**: Achieves `33/33` oracle parity with the Go CLI on `check`, `lint`, `fmt`, `verify`, `pkg`, `build`, and `version`, producing a static ELF over `100x` smaller than the Go binary with standalone native LSP and MCP servers.
 
+The commands that ran these checks, `kuda bootstrap` and `kuda emit-c23-parser`, ended with `v0.15.1`. The current compiler builds itself from a source checkout:
+
 ```sh
-kuda bootstrap
-kuda bootstrap --emit-kudac
-kuda emit-c23-parser -o dist/c23parser
+kuda build --bundle kudac/standalone/native.libs -o ./rebuilt-kuda kudac/standalone
 ```
 
 :::warning

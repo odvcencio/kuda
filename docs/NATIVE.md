@@ -1107,6 +1107,11 @@ error on standard error and exits with status 1.
 
 ### Rebuild the Kuda-written compiler
 
+The legacy distribution can write the source of `bin/kudac` and build it again.
+Its `bin/kuda` is v0.15.1 or older: no later release has `kuda bootstrap`. To
+rebuild the current compiler, see
+[Rebuild Kuda with the standalone Linux compiler](../kudac/standalone/README.md).
+
 ```sh
 ./bin/kudac check --json examples/hello_cell.kd
 ./bin/kudac fmt examples/hello_cell.kd
