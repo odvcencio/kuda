@@ -53,10 +53,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `<`, `<=`, `>` and `>=` on two texts, byte by byte.
 - `%` on floats, with the result of the C function `fmod` and the same bits on amd64 and arm64.
 - Unit literals `5m`, `2h`, `7B`, `5KB`, `3MB`, `1GB` and `$2.50` in the native compiler.
+- Function types, function values and closures. `func(T) -> R` is a type: a field, an array, a tuple, the data of an enum, an optional or a package variable can hold a function, and you can call it. `&func(T) -> R` in a parameter also takes a closure that uses local variables. "Function values and closures" in `kudac/standalone/README.md` has the rules.
+  - A `uses` row in the type names the rights of the function. A function with more rights does not become a value of the type, and each caller needs the rights of the type (`KD4201`).
+  - A call of a value that is not set stops the program with status 70 and its line.
+  - A closure copies the locals that it names. It cannot be returned or stored if it names one (`KD3302`, `KD2015`).
+  - `kuda facts` says `unknown` where a cost depends on the function in a value. `@realtime`, `@constant_time`, stack and step budgets, `@assert_fact` and `par` refuse such a call.
+- `sort.SortWith(items, less)` sorts with a function or a closure, and `collections.TableEach(&map, visit)` calls one for each entry.
 
 ### Fixed
 
-- A line that starts with `(` after a line that ends with the name of a local is a new statement, or the value of a block. The self-hosted compiler read the two lines as one call and stopped with `KD2415`.
+- A line that starts with `(` after a line that ends with the name of a local or of a field is a new statement, or the value of a block. The self-hosted compiler read the two lines as one call and stopped with `KD2415` or `KD2002`.
 - A Windows program ends with the low 8 bits of its status, as on Linux and macOS: `os.exit(300)` gives 44 and no longer 300.
 - On Windows, a path of 260 characters or more fails with error 36 and no longer with error 2. A file that is not a program gives error 8, a pipe that nobody reads error 32, and 11 more errors of Windows have a number of their own instead of 5. `fs.mode` and `fs.unlink_checked` work.
 - With `--mir`, widening `math.f32_bits(x)` to `u64` could include bits from a previous value in the same stack slot. The compiler now clears the high 32 bits on both amd64 and ARM64.
@@ -70,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pattern in a `match` on a reference stops with `KD2015`: write `match *p { 3 => ... }`. `match p { 3 => ... }` compared the address in `p`, so the arm was never taken.
 - `kuda fmt` keeps the space before a short form after `return`, `fail` and `:`. It wrote `return.Ready` and `kind:.Ready`.
 - `kuda fmt` keeps a `;` between two statements on one line inside parentheses. Without it the result did not parse. The block of a closure has line ends of its own, so it gets no `;`.
+- A cast of a call that returns nothing, such as `f() as i32`, stops the build with `KD2015`. It used to give a number left in a register.
 
 ### Changed
 

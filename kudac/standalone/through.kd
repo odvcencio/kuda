@@ -1,0 +1,597 @@
+pkg main
+
+import kudac
+
+// Calls through function values, and what the other checks need to know about
+// them. The target of such a call is not known at build time, so each check
+// takes the strict side: see checkValues at the end.
+//
+// A call keeps the convention of convention.kd. On amd64 rax holds the address
+// of the code, and for a borrowed function rdx holds the address of its
+// record. On arm64 these are x16 and x5. No parameter travels in them, and a
+// function reads rdx or x5 only if it is a closure.
+const (
+    RecordReg: usize = 2
+    ArmRecordReg: usize = 5
+    // The kind of the check that a function value is set. See trapIf.
+    CallFault: usize = 0
+)
+
+// Calls describe their arguments with an entry of funcs[] and formal[] that
+// stands for no function. These entries grow down from the end of the tables.
+var firstRoutine: usize = 32768
+
+var formalTop: usize = 131072
+
+func signatureRoutine(s: usize) -> usize {
+    if signatures[s].routine != 0 {
+        return signatures[s].routine
+    }
+    let n = signatures[s].count
+    if firstRoutine <= nfunc + 2 || formalTop - nformal < n + 1 {
+        full(pos, nfunc, "functions")
+    }
+    firstRoutine -= 1
+    formalTop -= n
+    funcs[firstRoutine] = Routine.{ result: signatures[s].result, args: n, firstArg: formalTop }
+    for i in 0..n {
+        formal[formalTop + i] = Member.{ ty: partType(s, i) }
+    }
+    convention(firstRoutine)
+    signatures[s].routine = firstRoutine
+    return firstRoutine
+}
+
+// Functions that take part in calls through values: 1 for a function that
+// names one, holds a closure or makes such a call. MIR does not build these.
+var valued: [32768]bool
+
+// Functions that call through a value.
+var indirectCall: [32768]bool
+
+func noteValued() {
+    valued[currentFn] = true
+    valued[stubFn] = true
+}
+
+// --- The address of a function ---
+var valueAt: [65536]usize
+
+var valueTo: [65536]usize
+
+var valueCount: usize
+
+// Put the address of function f into rax or x0. It is known after the last
+// function.
+func takeAddress(f: usize) {
+    if valueCount == valueAt.len {
+        full(pos, valueCount, "function values")
+    }
+    drop()
+    called[f] = true
+    if arm64 {
+        valueAt[valueCount] = pc
+        arm(0x90000000)
+        arm(0x91000000)
+    } else {
+        if windows {
+            raw(b"\x48\x8d\x05") // lea rax, [rip + n], because the image moves
+        } else {
+            byte(0xb8)
+        }
+        valueAt[valueCount] = pc
+        int32(0)
+    }
+    valueTo[valueCount] = f
+    valueCount += 1
+    place = false
+}
+
+func linkValues() {
+    for i in 0..valueCount {
+        let at = valueAt[i]
+        let to = Base + funcs[valueTo[i]].offset
+        if windows {
+            patch(at, to - (Base + at + 4), 4)
+            continue
+        }
+        if !arm64 {
+            patch(at, to, 4)
+            continue
+        }
+        let pages = (to >> 12) - ((Base + at) >> 12)
+        patch(at, 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5), 4)
+        patch(at + 4, 0x91000000 | ((to & 4095) << 10), 4)
+    }
+}
+
+// The name of function d, at token at, without a call.
+func functionValue(d: usize, want: usize, at: usize) -> usize {
+    if decls[d].ns == systemNS || decls[d].ns == netNS || decls[d].body == 0 {
+        errorAt(at, "a built-in function as a value")
+    }
+    if decls[d].ns == root && tokens[decls[d].name].word == "main" {
+        errorAt(at, "the function main as a value")
+    }
+    if isGeneric(d) {
+        errorAt(at, "a generic function as a value")
+    }
+    let f = instance(d, noTypes)
+    return convertFunction(f, typeOfFunction(f), want, at)
+}
+
+// The current value becomes the address of function f, whose type is t. The
+// result has the type want if that is a function type.
+func convertFunction(f: usize, t: usize, want: usize, at: usize) -> usize {
+    noteValued()
+    var to = t
+    if callable(want) || borrowedCallable(want) {
+        requireType(t, want, at)
+        to = want
+    }
+    noteConversion(f, signatures[signatureOf(to)].row, at)
+    takeAddress(f)
+    if to != t && types[to].kind == Ref {
+        lendFunction()
+    }
+    return to
+}
+
+// The current value is a function value. Give it a record, so that it can be
+// called as a borrowed function.
+func lendFunction() {
+    noteValued()
+    let p = slot(8)
+    storeAt(p, U64)
+    addr(p)
+    place = false
+}
+
+// --- The call ---
+struct Through {
+    op: Operand,
+    borrowed: bool,
+    token: usize,
+}
+
+var through: Through
+
+// The value of type t is the current one, and pos is at the parenthesis.
+func callThrough(t: usize) -> usize {
+    let at = pos
+    if insideBranch {
+        errorAt(at, "a call through a function value in a par branch (the race check cannot see what the function writes)")
+    }
+    if tracingProtocol != 0 {
+        invalidProtocol("a call through a function value")
+    }
+    noteValued()
+    indirectCall[currentFn] = true
+    indirectCall[stubFn] = true
+    let s = signatureOf(t)
+    noteThrough(signatures[s].row, at)
+    loadValue(t)
+    var target: Operand
+    if direct(pend) && !moves(pend) {
+        target = pend
+        pend.kind = Settled
+    } else {
+        target = loaded(inFrame(spill()), U64)
+    }
+    let f = signatureRoutine(s)
+    let first = funcs[f].firstArg
+    var args: [ParameterLimit]Argument
+    var n: usize = 0
+    var ready: usize = 0
+    if funcs[f].size != 0 {
+        ready = slot(funcs[f].size)
+    }
+    let close = tokens[pos].mate
+    need("(")
+    while !take(")") {
+        if n == funcs[f].args {
+            wrongParts(s, at)
+        }
+        let from = pos
+        let want = formal[first + n].ty
+        let actual = value(want)
+        requireType(actual, want, from)
+        givenAway(from, pos, want)
+        args[n] = keepArgument(f, n, actual, ready, close)
+        n += 1
+        if !take(",") && !is(")") {
+            syntax()
+        }
+    }
+    if n != funcs[f].args {
+        wrongParts(s, at)
+    }
+    callToken = at
+    through = Through.{ op: target, borrowed: types[t].kind == Ref, token: at }
+    let result = emitCall(f, args[0..n], ready)
+    callToken = 0
+    if types[result].kind == Result {
+        // A statement that is only this call would drop the error.
+        codecCallEnd = pos
+    }
+    return result
+}
+
+func wrongParts(s: usize, at: usize) {
+    errorAt(at, join("KD2006 wrong number of arguments: ", typeName(compound(Callable, 0, s)), join(" takes ", numberText(signatures[s].count), "")))
+}
+
+// The call instruction, in place of the one that callFunction emits. The
+// arguments are already in their registers.
+func callAddress() {
+    let c = through
+    settle()
+    breakHere()
+    if arm64 {
+        if c.borrowed {
+            fetch(ArmRecordReg, c.op)
+            loadWord(ArmPlace, inMemory(ArmRecordReg, 0))
+        } else {
+            fetch(ArmPlace, c.op)
+        }
+        armTest(ArmPlace)
+    } else {
+        if c.borrowed {
+            fetch(RecordReg, c.op)
+            loadWord(0, inMemory(RecordReg, 0))
+        } else {
+            fetch(0, c.op)
+        }
+        raw(b"\x48\x85\xc0")
+    }
+    trapIf(4, CallFault, c.token)
+    calls += 1
+    if callCount < callAt.len {
+        tick += 1
+        callAt[callCount] = tick
+    }
+    callCount += 1
+    if arm64 {
+        arm(0xd63f0200) // blr x16
+    } else if taping {
+        // A replay stop changes the distance in a call instruction, and
+        // `call rax` has none.
+        byte(232)
+        int32(throughPC - pc - 4)
+    } else {
+        raw(b"\xff\xd0")
+    }
+    noteCall()
+}
+
+// A tape build on amd64 calls this jump to rax.
+var throughPC: usize
+
+func installThrough() {
+    if arm64 {
+        return
+    }
+    throughPC = pc
+    raw(b"\xff\xe0")
+}
+
+// --- Rights ---
+// The rights that each function needs: those of its built-in operations and
+// the declared rows of the functions that it calls. checkValues adds those of
+// the functions behind its calls.
+const RightWords: usize = 4
+
+var needed: [131072]usize
+
+func addRight(f: usize, right: usize) {
+    needed[f * RightWords + right / 64] |= (1 << (right % 64))
+}
+
+// A built-in operation that main must allow.
+func noteOperationUse(resource: str, access: str) {
+    noteRight(rightNumber(resource, access, true))
+}
+
+func noteRight(right: usize) {
+    if probeDepth != 0 {
+        probeRight(right)
+        return
+    }
+    addRight(currentFn, right)
+    addRight(stubFn, right)
+}
+
+// A call of function f, also one that is expanded in place.
+func noteCalleeRow(f: usize) {
+    let d = funcs[f].decl
+    if decls[d].ns == systemNS || decls[d].ns == netNS {
+        return
+    }
+    let row = rowOfDecl(d)
+    if row == 0 {
+        return
+    }
+    let audited = attributed(d, "audited_unsafe")
+    for i in 0..rows[row].count {
+        let right = rowRight[rows[row].first + i]
+        if !audited || !rights[right].path.starts_with("/unsafe") {
+            noteRight(right)
+        }
+    }
+}
+
+func attributed(d: usize, name: str) -> bool {
+    for at in decls[d].attr..decls[d].name {
+        if tokens[at].kind == 0 && tokens[at].word == "@" && tokens[at + 1].word == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Function f became a value of a type with this row at token at.
+struct Conversion {
+    routine: usize,
+    row: usize,
+    at: usize,
+    by: usize,
+}
+
+var conversions: [65536]Conversion
+
+var conversionCount: usize
+
+func noteConversion(f: usize, row: usize, at: usize) {
+    if probeDepth != 0 {
+        return
+    }
+    if conversionCount == conversions.len {
+        full(at, conversionCount, "function values")
+    }
+    conversions[conversionCount] = Conversion.{ routine: f, row: row, at: at, by: currentFn }
+    conversionCount += 1
+}
+
+// A call through a value whose type has this row.
+var throughCalls: [65536]Conversion
+
+var throughCount: usize
+
+func noteThrough(row: usize, at: usize) {
+    for i in 0..rows[row].count {
+        if probeDepth != 0 {
+            probeRight(rowRight[rows[row].first + i])
+        }
+    }
+    if probeDepth != 0 {
+        return
+    }
+    if throughCount == throughCalls.len {
+        full(at, throughCount, "calls through function values")
+    }
+    throughCalls[throughCount] = Conversion.{ routine: stubFn, row: row, at: at, by: currentFn }
+    throughCount += 1
+}
+
+// The calls in par branches, with the token of each.
+var branchCalls: [16384]Conversion
+
+var branchCount: usize
+
+func noteBranchCall(f: usize) {
+    if !insideBranch || hiddenRoutine(f) {
+        return
+    }
+    if branchCount == branchCalls.len {
+        full(pos, branchCount, "calls in par branches")
+    }
+    branchCalls[branchCount] = Conversion.{ routine: f, at: pos - 1, by: currentFn }
+    branchCount += 1
+}
+
+// All functions are compiled again. Those that this pass has added are gone.
+func forgetValues() {
+    for s in 1..signatureCount {
+        if signatures[s].routine != 0 {
+            convention(signatures[s].routine)
+        }
+    }
+    for f in 0..nfunc + 1 {
+        valued[f] = false
+        indirectCall[f] = false
+        closureOf[f] = 0
+        for i in 0..RightWords {
+            needed[f * RightWords + i] = 0
+        }
+    }
+    forgetClosures()
+}
+
+// A function that must name the rights of what it calls. The others inherit
+// them, and the functions that call those are asked in their place.
+func boundary(f: usize) -> bool {
+    let d = funcs[f].decl
+    if closureOf[f] != 0 || rowOfDecl(d) != 0 {
+        return true
+    }
+    if isTest[d] {
+        return false
+    }
+    let name = tokens[decls[d].name].word
+    return (name[0] >= ByteUpperA && name[0] <= ByteUpperZ) || (decls[d].ns == root && name == "main")
+}
+
+func rowOfRoutine(f: usize) -> usize {
+    if closureOf[f] != 0 {
+        return signatures[types[closures[closureOf[f]].ty].length].row
+    }
+    return rowOfDecl(funcs[f].decl)
+}
+
+// The name of function f in a message.
+func shortName(f: usize) -> str {
+    if closureOf[f] != 0 {
+        return join("the closure on line ", numberText(tokens[closures[closureOf[f]].at].line), "")
+    }
+    let start = written
+    appendName(f)
+    var from = start
+    if declaredIn(f, root) {
+        from = start + tokens[packages[root]].word.len + 1
+    }
+    return spellings[from..written].as_str()
+}
+
+// The rights of the types that a function calls through, and those of the
+// functions that it calls if they name no rights themselves.
+var asked: [131072]usize
+
+// Functions that can reach a call through a value.
+var reachesValue: [32768]bool
+
+// The rules for calls through values that need the whole program. Call it
+// after the last function is emitted.
+func checkValues() {
+    if conversionCount == 0 && throughCount == 0 {
+        return
+    }
+    if rightsLost {
+        full(0, rights.len, "different rights in the uses rows of a program with function values")
+    }
+    for i in 0..(nfunc + 1) * RightWords {
+        asked[i] = 0
+    }
+    for f in 0..nfunc + 1 {
+        reachesValue[f] = indirectCall[f]
+    }
+    for i in 0..throughCount {
+        let row = rows[throughCalls[i].row]
+        for j in 0..row.count {
+            let right = rowRight[row.first + j]
+            asked[throughCalls[i].routine * RightWords + right / 64] |= (1 << (right % 64))
+        }
+    }
+    // A function needs what the functions that it calls need.
+    var more = true
+    while more {
+        more = false
+        var f = nfunc
+        while f > 0 {
+            for j in stackStart[f]..stackEnd[f] {
+                if inherits(f, linkTo[j]) {
+                    more = true
+                }
+            }
+            f -= 1
+        }
+    }
+    for i in 0..conversionCount {
+        let c = conversions[i]
+        let right = beyond(needed, c.routine, c.row)
+        if right != 0 {
+            var where = "a type without uses"
+            if c.row != 0 {
+                where = join("a type with", rowText(c.row), "")
+            }
+            currentFn = c.by
+            errorAt(c.at, join(rightCode(right - 1), join(shortName(c.routine), " needs ", rightText(right - 1)), join(" and cannot stand for ", where, "")))
+        }
+    }
+    for f in 1..nfunc + 1 {
+        if !boundary(f) {
+            continue
+        }
+        let right = beyond(asked, f, rowOfRoutine(f))
+        if right != 0 {
+            let c = throughCalls[callWith(f, right - 1)]
+            currentFn = c.by
+            errorAt(c.at, join(rightCode(right - 1), join(shortName(f), " calls a function value that can use ", rightText(right - 1)), ": name it in uses"))
+        }
+    }
+    for i in 0..branchCount {
+        if reachesValue[branchCalls[i].routine] {
+            currentFn = branchCalls[i].by
+            errorAt(branchCalls[i].at, join("a par branch that calls ", shortName(branchCalls[i].routine), ", which calls through a function value (the race check cannot see what that writes)"))
+        }
+    }
+}
+
+// Function f calls function g. Did that add something to what is known of f?
+func inherits(f: usize, g: usize) -> bool {
+    var more = false
+    let named = boundary(g)
+    for i in 0..RightWords {
+        let a = needed[g * RightWords + i] & ~needed[f * RightWords + i]
+        if a != 0 {
+            needed[f * RightWords + i] |= a
+            more = true
+        }
+        let b = asked[g * RightWords + i] & ~asked[f * RightWords + i]
+        if b != 0 && !named {
+            asked[f * RightWords + i] |= b
+            more = true
+        }
+    }
+    if reachesValue[g] && !reachesValue[f] {
+        reachesValue[f] = true
+        more = true
+    }
+    return more
+}
+
+// A right in the set of function f that the row does not cover, plus one.
+func beyond(sets: []usize, f: usize, row: usize) -> usize {
+    for i in 0..rightCount {
+        if inSet(sets, f, i) && !rowCovers(row, i) && !namedWithin(sets, f, row, i) {
+            return i + 1
+        }
+    }
+    return 0
+}
+
+func inSet(sets: []usize, f: usize, right: usize) -> bool {
+    return (sets[f * RightWords + right / 64] & (1 << (right % 64))) != 0
+}
+
+// An entry in the set or in the row of the function names the operation, and
+// the row covers that entry.
+func namedWithin(sets: []usize, f: usize, row: usize, operation: usize) -> bool {
+    if !rights[operation].operation {
+        return false
+    }
+    let own = rowOfRoutine(f)
+    for i in 0..rightCount {
+        if !rights[i].operation && (inSet(sets, f, i) || inRow(own, i)) && rightCovers(i, operation) && rowCovers(row, i) {
+            return true
+        }
+    }
+    return false
+}
+
+func inRow(row: usize, right: usize) -> bool {
+    for i in 0..rows[row].count {
+        if rowRight[rows[row].first + i] == right {
+            return true
+        }
+    }
+    return false
+}
+
+// The call through a value that function f must answer for.
+func callWith(f: usize, right: usize) -> usize {
+    var found: usize = 0
+    var own = false
+    for i in 0..throughCount {
+        if beyondRow(throughCalls[i].row, 0) == 0 || own {
+            continue
+        }
+        let row = rows[throughCalls[i].row]
+        for j in 0..row.count {
+            if rowRight[row.first + j] == right {
+                found = i
+                own = throughCalls[i].routine == f
+            }
+        }
+    }
+    return found
+}

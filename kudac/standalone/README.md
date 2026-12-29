@@ -426,14 +426,13 @@ The checker accepts more of the language than the native compiler can build.
 For such a form, `check`, `build` and `run` report `KD2415` and name the form:
 
 ~~~text
-app/main.kd:3:13: KD2415 at byte 42: not supported by the native compiler yet: the syntax at '|'
+app/main.kd:3:9: KD2415 at byte 38: not supported by the native compiler yet: the syntax at 'for'
 ~~~
 
 The code says that the compiler lacks the form. It does not say that the
-program is wrong. Examples are closures, function values,
-`if` as a value, iterator methods, `par for`, an integer constant such as
-`4 * 2`, and the forms listed under "Enums with data and `match`", under "Typed
-errors" and under "What generic code cannot use yet". For a form that the
+program is wrong. Examples are iterator methods, `par for`, and the forms listed
+under "Enums with data and `match`", under "Typed errors", under "What generic
+code cannot use yet" and under "Function values and closures". For a form that the
 compiler cannot name, the message gives the token at which it stopped.
 
 These forms for text and output are not supported either:
@@ -966,8 +965,8 @@ declared limits. KD3007 detects conflicting direct access to a captured
 name across branches, including mixed atomic and ordinary access. It
 also follows direct calls within the package to package variables, as
 described in "Rules that reject a silent zero". These checks do not
-establish race freedom through aliases, methods, function values or other
-packages.
+establish race freedom through aliases, methods or other packages. The code
+generator refuses a branch that can call a function value.
 An arena with an unevaluated capacity fails a declared arena budget.
 
 The native tools report KD8003 when the source estimate for
@@ -1108,8 +1107,9 @@ cut(at.val)
 
 For KD3007, the checker follows direct calls to functions in the same
 package to any depth. It reports each variable once, at an access that a
-call reaches. It does not follow methods, function values or calls into
-other packages. It does not see a store through a pointer or a slice
+call reaches. It does not follow methods or calls into
+other packages. A branch that can call a function value stops the build
+(`KD2415`). The checker does not see a store through a pointer or a slice
 that a branch passes to a function. `@guarded` on a `var` declaration states that
 the program serializes access itself, for example with a channel that
 holds one token. The checker then accepts access to that variable
@@ -1475,7 +1475,7 @@ the kernel resumes an interrupted `poll` under that number.
   may call `open` may open any path that its user can read. A program that may
   call `connect` may connect to any address.
 - The list covers all reachable code, so it can hold calls that a given run
-  never makes.
+  never makes. A function whose name is used as a value is reachable.
 - `file_writes` covers creating, opening for writing, truncating, renaming and
   removing files. It does not cover descriptors that were open at the start,
   such as standard output, and it does not limit reads.
@@ -1699,6 +1699,13 @@ and nothing says how long a function takes.
 | `checks` | Run-time checks in the code: `bounds` for an index or a slice, `division` for a zero divisor, `assert` for `assert`, `error_number` for the range of the number in `fail`. |
 | `loops` | Loops in the code of the function. |
 
+A function that calls a function value, or can reach one that does, has the word
+`unknown` for `stack_bytes_max`, `allocates`, `uses_arena`, `system_calls` and
+`failure_calls`, because the compiler does not know the function in the value.
+The JSON object then has `known_system_calls` too, the calls that need no
+function value. `calls_a_function_value` marks a function that makes such a call
+itself, and `checks` counts these calls as `function_value`.
+
 Details that explain a number you did not expect:
 
 - **Checks.** The compiler emits no check for overflow and none for `.val`,
@@ -1753,8 +1760,8 @@ where the function starts in memory, or `null` for an expanded function.
 `startup_calls` are the calls
 of the code before and after `main`. The `system_calls` of the program contain
 everything it can ask the kernel for, and are the same calls that `--seal`
-allows. `stack_bytes_max` is a number or `"unbounded"`. `program` is `null` for a
-package without `main`.
+allows. `stack_bytes_max` is a number, `"unbounded"` or `"unknown"`. `program` is
+`null` for a package without `main`.
 
 ### Assert a fact
 
@@ -1778,7 +1785,8 @@ commas between them, and all must be true. The names are those of the table
 above. `fused` is checked by the compiler's front end, see `@prove_fused`.
 
 - `KD3403` means that an assertion is false. The message has the position of
-  the attribute, the assertion and the measured value.
+  the attribute, the assertion and the measured value. A fact that is `unknown`
+  is not true either: the message then names the call of a function value.
 - `KD3404` means that the assertion cannot be checked: a fact that this
   compiler does not measure, such as `vectorized`, a value of the wrong kind,
   or an attribute that is not on a function. Earlier versions ignored all
@@ -1882,6 +1890,7 @@ Its helpers need none. A helper that has one is verified on its own as well.
 | `alt`, whatever its arms | KD3405 `can block in alt: ...` |
 | `net.*` | KD3405 `can block in a network operation: ...` |
 | `os.exit` | KD3405 `can end the program with os.exit: ...` |
+| A call of a function value | KD3405 `calls through a function value, and that function can block: ...` |
 | A function that declares `/fs`, `/net`, `/proc` or `/rand` after `uses`, even if it does not use it | KD3405 `declares /fs, and that access can block: ...` |
 
 A call counts wherever it stands in the source: in a `defer`, in an error path
@@ -4183,6 +4192,202 @@ Each of these stops the build with `KD2415` and its own text:
 
 `dyn` gets `KD1001`.
 
+## Function values and closures
+
+A function type is written like a declaration: `func(i64, i64) -> i64`. A value
+of this type is the name of a function, or a closure that uses no local
+variable. You can keep it in a field, an array, a tuple, the data of an enum, an
+optional or a package variable, pass it, return it and call it.
+
+A parameter that only calls its function has the type `&func(...)`. It also
+takes a closure that uses local variables. This program picks a handler from a
+table, counts with a closure and sorts with one:
+
+~~~kuda
+pkg main
+
+import std.sort
+
+type Handler = func(request: []u8) -> i32 uses /io/stdout:wo
+
+struct Route { path: str, run: Handler }
+
+func Hello(request: []u8) -> i32 uses /io/stdout:wo {
+    println("hello")
+    return 200
+}
+
+func Missing(request: []u8) -> i32 uses /io/stdout:wo {
+    println("not here")
+    return 404
+}
+
+func Count(items: []i64, keep: &func(i64) -> bool) -> usize {
+    var n: usize = 0
+    for v in items {
+        if keep(v) { n += 1 }
+    }
+    return n
+}
+
+struct Person { name: str, age: i64 }
+
+func main() -> i32 uses /io/stdout:wo {
+    let routes: [2]Route = [Route.{ path: "/", run: Hello }, Route.{ path: "*", run: Missing }]
+    let status = routes[0].run(b"GET /")
+    println("{status}")
+
+    let limit: i64 = 10
+    let xs: [4]i64 = [3, 12, 40, 7]
+    println("{Count(xs[..], |v: i64| v > limit)} above {limit}")
+
+    var people: [3]Person = [Person.{ name: "ann", age: 41 }, Person.{ name: "bob", age: 7 }, Person.{ name: "cy", age: 30 }]
+    sort.SortWith(people[..], |a: &Person, b: &Person| a.age < b.age)
+    for p in people { println("{p.name} {p.age}") }
+    return 0
+}
+~~~
+
+~~~text
+hello
+200
+2 above 10
+bob 7
+cy 30
+ann 41
+~~~
+
+### Which type to write
+
+| Type | Holds | Where it can stand |
+|---|---|---|
+| `func(T) -> R` | The address of a function, 8 bytes. | Everywhere |
+| `&func(T) -> R` | A function, or a closure with its captured values. | A parameter, a `let`, a capture |
+| `?func(T) -> R` | Maybe a function. | Everywhere |
+
+"Everywhere" includes a tuple and the data of an enum. Take the function out with
+`let` or with an arm of `match`, and call it:
+
+~~~kuda
+enum Step { Skip, Map(func(i64) -> i64) }
+
+func Apply(step: Step, x: i64) -> i64 {
+    return match step {
+        .Skip => x,
+        .Map(f) => f(x),
+    }
+}
+
+func Twice(x: i64) -> i64 { return x * 2 }
+
+func main() -> i32 {
+    let (f, n) = (Twice, 20)
+    let more = |x: i64| Step.Map(|y: i64| y + 1)
+    return Apply(more(0), Apply(.Map(f), n)) as i32
+}
+~~~
+
+The program ends with status 41. A closure can return a tuple or an enum, take
+one as a parameter, and have a `match` as its body.
+
+A `func` converts to a `&func`, not the other way round. The parameters, their
+`mut` and the result with its errors must be the same as in the type (`KD2015`).
+Names of parameters in a type are for the reader. `func(T) -> R ! E` is a
+function that can fail.
+
+A variable without a value is not set. A call of it stops the program with
+status 70:
+
+~~~text
+app.kd:12: call of a function value that is not set
+~~~
+
+### What a function may do
+
+The type names the rights of the function, as a declaration does:
+
+~~~kuda
+type Handler = func([]u8) -> i32 uses /io/stdout:wo
+~~~
+
+- A function becomes a value only if all its rights are in the type. The
+  compiler looks at what the function does, too: a private function that prints
+  needs `/io/stdout:wo` in the type, even if its declaration does not say so.
+- A call through a value needs the rights of the type, whichever function the
+  value holds.
+- Both errors are `KD4201`.
+
+For a parameter and a field, the type takes one right after `uses`, because the
+next comma ends the type. Give the type a name with `type` if it needs more, if
+it is a result, or if it stands in a tuple or in the parentheses of an enum
+variant.
+
+### What a closure captures
+
+A closure copies each local variable that it names, at the place where you write
+it. A later change of the variable does not show in the closure, and the closure
+cannot change its copy (`KD3005`). To change something outside, capture a
+reference:
+
+~~~kuda
+var total: i64 = 0
+let sum = &mut total
+collections.TableEach(&stock, |name: str, count: i64| { *sum += count })
+~~~
+
+The copies are in the frame of the function that holds the closure. So a closure
+that names a local cannot outlive this function: it cannot be returned, and no
+field, array element, tuple, enum, channel or package variable can hold it
+(`KD3302`, `KD2015`). A closure cannot capture a linear value, a tuple or an enum
+that holds one, or a channel (`KD3303`), and cannot return a reference to its own
+copies (`KD3002`).
+
+If a call through a value returns a reference or a slice, the checker takes it
+for a part of each argument that is one, and of what the closure borrows. It
+cannot leave the function that owns that storage (`KD3002`). A linear or an
+optional result has the rules of a call by name (`KD3101`, `KD2017`).
+
+A closure costs no memory from an arena, and passing it down costs one register.
+
+### What the checks say about a call through a value
+
+The compiler does not know which function such a call reaches. A check that
+depends on it refuses, or says `unknown`:
+
+| Check | What it does |
+|---|---|
+| `par` | A branch cannot call a function value, reach a function that calls one, or hold a closure. |
+| `@realtime`, `@budget(stack = ...)`, `@budget(steps = ...)` | The build stops, and the message names the call (`KD3405`, `KD8003`, `KD8005`). |
+| `kuda facts` | `unknown` for the stack, the allocations and the system calls of each function that can reach the call. |
+| `@assert_fact` | A fact that is `unknown` does not hold (`KD3403`). |
+| `@constant_time` | The function cannot call a function value, or reach a function that calls one (`KD4401`). |
+| `--seal` | The list also holds the calls of each function whose name is used as a value, and of no function that the program does not use. |
+| `--mir` | A function that uses function values or closures is compiled without it. |
+
+### What does not work yet
+
+- A method, a generic function, a built-in function and `main` cannot be a value.
+  Write a closure: `|x: i64| Max(x, 0)`.
+- A closure needs at least one parameter, and a type for each parameter.
+- In a closure with braces, only `return` gives a result. The last expression of
+  the block does not.
+- A closure cannot stand directly in an arm of `if` or `match`. Bind it with
+  `let` first.
+- A `const` and the default of a field cannot be a function value. A package
+  variable can start with the name of a function, not with a closure.
+- A cast to a function type, `==` and `println` of a function value are errors.
+- Iterator chains such as `xs.iter().map(...)` stop the build with `KD2415`.
+- Function values exist on each platform of a package build: Linux, macOS, iOS
+  and Windows. The targets `wasm32`, `gopkg`, `ptx` and `browser` have no
+  function types. Neither has the single-file driver `--target=native`. This
+  driver and `browser` have closures of their own.
+
+Run the suite with the compiler to test:
+
+```sh
+./bin/kuda run scripts/test_kudac_funcval.kd -- ./bin/kuda
+```
+
 ## Print values in a text
 
 `print`, `println`, `eprint` and `eprintln` fill in the fields of a text. The
@@ -4627,9 +4832,9 @@ bytes of source and 16,777,216 bytes of machine code and data. A program with
 function counts at each place where it is expanded. The message starts with
 `compiler capacity:` and also names the limit.
 
-The tables have a fixed size, so the compiler reserves 478 MB of address space
-at each start. It uses only the part that a package fills: 9 MB of memory for a
-check of a small file, 58 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 595 MB of address space
+at each start. It uses only the part that a package fills: 16 MB of memory for a
+check of a small file, 120 MB for a check of `kudac/standalone`.
 
 These limits apply to the compiler too. A tree whose `kudac/standalone`
 package is larger than 262,144 bytes needs a compiler with a larger limit than

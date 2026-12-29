@@ -60,5 +60,8 @@ parameters. For a change in this module:
 - Add a call of each new public function to `scripts/test_kudac_collections.kd`.
   Its expected text is the output of the Go compiler.
 
+`TableEach` and `sort.SortWith` take a function as an argument. Only the
+shipped compiler builds a call of them.
+
 Put a `test` block for each variant in the module, and one program per module in
 `scripts/test_kudac_stdlib.kd`.

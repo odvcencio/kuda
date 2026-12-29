@@ -182,7 +182,8 @@ func ifArm(want: usize) -> usize {
         typeError(pos - 1, typeName(target), actual)
     }
     let arrayToView = view(plainTarget) && types[plainActual].kind == Array && types[plainTarget].elem == types[plainActual].elem
-    if plainActual != plainTarget && !arrayToView && !(integer(plainActual) && integer(plainTarget)) && !(floating(plainActual) && floating(plainTarget)) {
+    let function = callable(plainActual) && accepts(plainActual, plainTarget)
+    if plainActual != plainTarget && !arrayToView && !function && !(integer(plainActual) && integer(plainTarget)) && !(floating(plainActual) && floating(plainTarget)) {
         typeError(pos - 1, typeName(target), actual)
     }
     if losesValues(plainActual, plainTarget) {
@@ -401,7 +402,7 @@ func groupedHint(want: usize, open: usize) -> usize {
 }
 
 // A '(' that starts a line begins a statement or the value of a block. It
-// does not call the local or the count that ends the line before.
+// does not call the name or the value that ends the line before.
 func callFollows() -> bool {
     return is("(") && tokens[pos].line == tokens[pos - 1].line
 }
@@ -424,6 +425,9 @@ func overlay() -> usize {
     let to = readType()
     if types[to].kind != Record {
         errorAt(at, join("KD2015 @at needs a struct, found ", typeName(to), ""))
+    }
+    if holdsCallable(to) {
+        errorAt(at, join("KD2015 @at cannot read ", typeName(to), " from bytes: it holds a function value"))
     }
     need(",")
     let from = expr(0, 1)
@@ -677,6 +681,9 @@ func primary(want: usize) -> usize {
         if types[t].kind != Ref {
             typeError(pos - 1, "a reference", t)
         }
+        if borrowedCallable(t) {
+            errorAt(pos - 1, join("KD2015 a borrowed function (", typeName(t), ") can only be called or passed on"))
+        }
         loadValue(t)
         follow()
         held = through(t)
@@ -707,7 +714,7 @@ func primary(want: usize) -> usize {
         if op != "!" {
             negateTruth(at, t)
         }
-        if block(t) {
+        if block(t) || callable(t) || lentCallable(t) {
             errorAt(pos - 1, join("KD2015 incompatible operation: ", op, typeName(t)))
         }
         loadValue(t)
@@ -752,6 +759,9 @@ func primary(want: usize) -> usize {
         narrow(t)
         return t
     }
+    if is("|") {
+        return closureValue(want)
+    }
     let at = pos
     let name = ident()
     if name == "simd" && take(".") {
@@ -790,7 +800,7 @@ func primary(want: usize) -> usize {
         return console(2, true)
     }
     let local = localID(name)
-    if local != 0 && !callFollows() {
+    if local != 0 && (!callFollows() || callable(temporary[local].ty) || lentCallable(temporary[local].ty)) {
         return localExpr(local)
     }
     let number = countNamed(name)
@@ -835,13 +845,16 @@ func primary(want: usize) -> usize {
         // The checker finds a call of an undefined function, so the language
         // has this one. It does not look for undefined variables.
         if is("(") {
+            if local != 0 {
+                errorAt(at, join("KD2015 a call of ", name, join(", which is not a function but a value of type ", typeName(temporary[local].ty), "")))
+            }
             errorAt(at, join("the built-in function ", name, ""))
         }
         errorAt(at, join("KD2002 undefined name: ", name, ""))
     }
     if decls[d].kind == Function {
-        if !is("(") {
-            errorAt(at, "a function as a value")
+        if !callFollows() {
+            return functionValue(d, want, at)
         }
         expected = want
         return invoke(d, 0)
@@ -912,7 +925,7 @@ func memberAccess(initial: usize) -> usize {
         errorAt(pos - 2, join("KD2040 a variant of ", typeName(initial), " takes no data"))
     }
     let name = ident()
-    if is("(") {
+    if callFollows() {
         if types[initial].kind == Result && name == "context" {
             errorAt(pos - 1, "ErrorTrace and .context()")
         }
@@ -967,6 +980,10 @@ func memberAccess(initial: usize) -> usize {
             }
             return compound(View, Byte, 0)
         }
+        let open = plainTarget(initial)
+        if name == "val" && (types[open].kind == Optional || types[open].kind == Result) && callable(types[open].elem) {
+            return property(initial, name)
+        }
         // A method that takes the record by value also accepts a reference.
         var recv = initial
         var d = method(recv, name)
@@ -974,12 +991,36 @@ func memberAccess(initial: usize) -> usize {
             recv = indirect(recv)
             d = method(recv, name)
         }
+        if d == 0 && holdsFunction(recv, name) {
+            return property(recv, name)
+        }
         if d == 0 {
             methodError(recv, name)
         }
         return invoke(d, recv)
     }
     return property(initial, name)
+}
+
+// The type that a value or a reference to one leads to.
+func plainTarget(t: usize) -> usize {
+    if types[t].kind == Ref {
+        return types[t].elem
+    }
+    return t
+}
+
+// Whether type t has a field of this name with a function value.
+func holdsFunction(t: usize, name: str) -> bool {
+    if types[t].kind != Record {
+        return false
+    }
+    for m in types[t].first..types[t].first + types[t].fields {
+        if spelling(members[m].name) == name {
+            return callable(members[m].ty)
+        }
+    }
+    return false
 }
 
 func property(initial: usize, name: str) -> usize {
@@ -1050,7 +1091,7 @@ func expr(want: usize, minPrec: usize) -> usize {
     var bare: usize = 0
     while tokens[pos].kind < 3 {
         if take(".") {
-            let call = tokens[pos + 1].word == "("
+            let call = tokens[pos + 1].word == "(" && tokens[pos + 1].line == tokens[pos].line
             t = memberAccess(t)
             if call {
                 held = 0
@@ -1058,6 +1099,9 @@ func expr(want: usize, minPrec: usize) -> usize {
             continue
         }
         if take("[") {
+            if lentCallable(t) {
+                errorAt(pos - 1, join("KD2015 cannot index a value of type ", typeName(t), ""))
+            }
             let base = indirect(t)
             if lanes(base) {
                 t = subscript(compound(Array, types[base].elem, types[base].length))
@@ -1072,6 +1116,11 @@ func expr(want: usize, minPrec: usize) -> usize {
             t = propagate(t)
             continue
         }
+        if callFollows() && (callable(t) || lentCallable(t)) {
+            t = callThrough(t)
+            held = 0
+            continue
+        }
         if minPrec <= 12 && take("as") {
             let pointer = is("*")
             let dest = readType()
@@ -1079,6 +1128,7 @@ func expr(want: usize, minPrec: usize) -> usize {
             if t == dest {
                 continue
             }
+            refuseCast(t, dest, pos - 1)
             if types[t].kind == Ref && types[dest].kind == Ref && types[dest].length == 1 && types[t].length == 0 {
                 errorAt(pos - 1, "KD3005 cannot cast a read-only reference to mutable")
             }
