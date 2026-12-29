@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `os.random` needs `/rand:ro` in the `uses` row of `main`. Before, a program could draw random bytes without it, also through a library, so `/rand` in a `uses` row told the reader nothing. The build stops with `KD4201 missing capability: main needs /rand (ro) in uses` and names the line that draws the bytes.
+  - `tls.Random`, `tls.Connect`, `fs.WriteFileAtomic`, `fs.TempDir` and `https.Get`, `https.GetFrom`, `https.Do` and `https.DoFrom` declare `/rand:ro`. A program that calls one of them adds `/rand:ro` to the row of `main`.
+  - `kuda get` works as before: its own program declares the right.
+  - A program that draws no random bytes has the same bytes as before.
 - `https.Do` and `https.DoFrom` no longer send every field of `extra_headers` to the server that a redirect names. After a redirect to another host or to another port, only `Accept`, `Accept-Language`, `Content-Type`, `Content-Language`, `Content-Encoding` and `User-Agent` go along. Before, an `Authorization` or `Cookie` field for the first host also went to the second one.
   - A redirect on the same host and port carries every field, as before. `https.Get` and `https.GetFrom` send no fields of the caller, so they are the same.
   - A field outside that list, also one without a secret, no longer reaches the second host. Send the request to that host's URL to give it the field.

@@ -78,7 +78,8 @@ for the eraser. Existing 269-element callers still receive mouse events.
 complete eight-byte entries written. Each entry contains four address
 bytes and four mask bytes in network order. This requires UDP bind
 permission. `os.random` fills a byte slice from the system's random
-source on every platform. Handle its error before you use the bytes.
+source on every platform. It requires `/rand:ro` in the `uses` row of
+`main`. Handle its error before you use the bytes.
 
 On Windows call `window.paste_text` with a mutable byte slice only when
 the user chooses Paste. This requires `/window:rw` and a focused window.
