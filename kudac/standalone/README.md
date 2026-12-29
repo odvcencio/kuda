@@ -595,9 +595,18 @@ A check starts in state 0. Each row has a source state, an event and the next st
 | `unchecked.pkg.f` | A result without `?`. List a row for this case if the check also uses `ok.pkg.f`. |
 | `okvar.r` | The success path of `r?` |
 | `guard.pkg.f` | What follows `if !f(args) { ... }`, if the body always leaves and there is no `else` |
+| `yes.hit`, `not.hit` | The two outcomes of a boolean name or field tested directly by `if` |
 | `yes.x>y`, `not.x>y` | The two outcomes of a comparison of a field or name with a field, name or integer |
 | `let.x=expr`, `set.x=expr` | The first value of a `let`, or a store to a name or field. Without `=expr` only the target counts. |
+| `set.rows[i]=x` | A write of this expression to this indexed element. A field can follow the subscript. |
 | `take.name`, `give.name` | A receive from or a send to a named permit channel |
+
+When you list an indexed write, list every direct write to that array,
+including whole-array replacement. An unexpected index fails even if a
+later write uses the right one. Subscripts can use names, fields, integer
+constants, addition and subtraction. The check compares source tokens.
+It cannot prove that two indices are different at runtime or see a
+write through another name.
 
 Name functions with their package. Only functions that are not generic and have no receiver can be checked. Write arguments and expressions as the source tokens without spaces and without string literals. **The check compares spellings.** It does not know whether two different names hold the same value, or whether two equal names mean the same storage.
 
@@ -732,6 +741,17 @@ bad.kd:7:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs
 ```
 
 These trials can find a counterexample. They cannot prove an invariant.
+
+When the order search finds a candidate model, the verifier can also check
+every combination of the inputs that affect it. This works for up to
+65,536 combinations, such as two bytes or one 16-bit value. It runs
+only on checked unsigned arithmetic and boolean expressions outside a
+conditional guard. Each verification unit has a separate budget of
+33,554,432 term evaluations. A partial enumeration cannot prove a
+formula. Exhausting the order tables also leaves a formula unproven.
+Arithmetic must already have passed overflow and underflow
+checks. An input that fails goes through the usual replay before the
+verifier reports a counterexample.
 
 What the model covers:
 
