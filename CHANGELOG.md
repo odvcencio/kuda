@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `liveness strong ranked` checks for cycles inside a request, even when a loop emits no protocol events. It reports the longest active control-flow path.
 - `kuda verify --protocol` accepts `liveness strong` after a schedule. It checks that each active task returns to idle under strong task fairness.
 - Protocols can require different arguments at successive calls to the same function. For example, `call.main.write(n)` and `call.main.write(n+1)` distinguish two writes.
 - Storage verification checks survivor bytes after a simulated power cut. Use byte parameters, indexed reads and `verify.bytes_equal` to distinguish records of the same length.

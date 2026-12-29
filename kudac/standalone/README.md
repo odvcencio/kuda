@@ -605,6 +605,27 @@ The search follows every order in which the tasks can take turns. A busy permit 
 
 This shows that the tasks can recover. It does not show that a task gets its turn. For that, put `liveness strong` on the line after `schedule`. The search then requires that each task returns to state 0 on every run that is strongly fair, which means that a task that can move again and again also moves again and again. Several tasks may compete for one permit as often as they like. The rule does not say that a task takes each of its branches. Each task must leave state 0 at least once in the search.
 
+Use `liveness strong ranked` to also require a decreasing rank for each
+scheduled function. The checker removes exits from the active control-flow
+graph, then removes points whose remaining successors are all gone. Each
+round gives one level of the rank. A cycle in a nonzero state fails even
+when the loop can exit or has no observed events. A terminating loop may
+need a separate proof in a helper. The check still runs the schedule search.
+JSON reports distinct `ranked_roles` and `max_active_points`, the largest
+number of active control points in one visit. This counts neither instructions
+inside callees nor time spent waiting.
+
+This local argument applies to any finite population of the checked roles
+if calls finish, each wait needs one permit, permits are distinct and
+initially available, and scheduling is strongly fair. Each active task can
+make only finitely many steps before returning to zero. If it stops making
+progress, its next permit must eventually stay occupied, or the task would
+be enabled infinitely often. A permanent holder cannot wait forever for
+another permanent holder because acquisition order strictly increases.
+This assumes cooperating roles, no process failure, and successful progress
+of the underlying I/O and scheduler. It says nothing about admission from
+state zero.
+
 How the search decides: for each task it leaves out the states where that task is in state 0, and looks for groups of states that can all reach each other in a circle (strongly connected components). If every task that can move in such a group has a move that stays inside it, a fair run can stay there forever, and the check fails. Otherwise the search removes the states in which a task without such a move can move, and looks again. `--json` reports the number of tasks as `strong_fair_tasks` when the check passes.
 
 The result is about the states and events of the protocol file. It assumes that the work between two events ends, that input and output ends, that the channels hold the right tokens at the start, and that the runtime is fair. It gives no time limit, and it does not promise that a task in state 0 gets its first permit. No check looks inside a function that has no check of its own.
