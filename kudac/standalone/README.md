@@ -425,7 +425,7 @@ app/main.kd:3:13: KD2415 at byte 42: not supported by the native compiler yet: t
 ~~~
 
 The code says that the compiler lacks the form. It does not say that the
-program is wrong. Examples are closures, function values, tuples,
+program is wrong. Examples are closures, function values,
 `if` as a value, iterator methods, `par for`, an integer constant such as
 `4 * 2`, and the forms listed under "Typed errors" and under "What generic
 code cannot use yet". For a form that the
@@ -947,6 +947,7 @@ function in a package.
 | KD2402 | An implicit integer conversion that can lose values, `f64` to `f32`, and a float to an integer. | Cast with `as`. |
 | KD2015 | A struct, an array, an optional or a result as an argument of `print`, `println`, `eprint` or `eprintln`. It printed an address. | Print the fields, or test the optional first. |
 | KD2015 | An operator with a `bool` on one side and a number on the other, such as `flags & 4 == 0`, `f + 1` or `f == 1`. Also a `bool` on both sides of `+ - * / % << >> < <= > >=`, and `-f` and `~f`. The program computed with the 0 or 1 that stands for the `bool`. | Put parentheses around the bit operation: `(flags & 4) == 0`. Cast to mix them on purpose: `(f as u8) ^ 0x5a`. |
+| KD2015, KD2020 | A struct, a tuple, an array, a slice, a text or an optional where the program needs a number or a `bool`: an index, a bound of a slice or a range, the condition of `assert` and `while`, the argument of `os.exit`, the operand of `-`, `~` and `!`. The program took the address of the value as the number, or crashed. | Read the field or the element that you mean, or test `has_val`. |
 | KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
 | KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` text that names nothing in scope. | Correct the name. |
 | KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
@@ -958,10 +959,11 @@ closing brace. A call to `os.exit`, `panic`, `abort` or `unreachable`
 ends a path.
 
 For KD2018, a type has no zero value when it is a reference, a record
-with a field of such a type and no default, an array of such a type, or
+with a field of such a type and no default, a tuple with an element of
+such a type, an array of such a type, or
 an enum whose explicit discriminants all differ from zero. The rule
-covers declarations inside functions. It does not cover package
-variables.
+covers declarations inside functions. Of the package variables it covers
+only those of a tuple type.
 
 For KD2402, an integer converts implicitly to a type of the same
 signedness that is at least as wide, and an unsigned integer converts to
@@ -4356,6 +4358,88 @@ one package. The folder `kudac` itself now holds a single entry point
 `kudac/standalone/runtime/grammar.kd`'s `LoadEmbeddedGrammar`), so
 `kuda check kudac` exits 0. (The earlier Stage-1 entry point moved to
 `selfhost/kudac_stage1_main.kd`.)
+
+## Tuples
+
+A tuple holds two or more values of any types. Use one where a function has
+several results and a struct would exist only to carry them:
+
+~~~kuda
+pkg app
+
+func divMod(a: i64, b: i64) -> (i64, i64) {
+    return (a / b, a % b)
+}
+
+func find(xs: []i64, want: i64) -> ?(usize, i64) {
+    for i, x in xs {
+        if x == want {
+            return some((i, x))
+        }
+    }
+    return none
+}
+
+func swap<T, U>(a: T, b: U) -> (U, T) {
+    return (b, a)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let (q, r) = divMod(17, 5)
+    println("{q} {r}")
+    let xs = [4i64, 5, 6]
+    let (at, x) = find(xs[..], 6) ?? (0, -1)
+    println("{at} {x}")
+    let (word, _) = swap(7, "seven")
+    println("{word}")
+    return 0
+}
+~~~
+
+It prints `3 2`, `2 6` and `seven`.
+
+`let (a, b) = value` takes a tuple apart. It is the only way to read an
+element: there is no `t.0`. `_` skips an element. The names cannot change.
+A pattern has one name or `_` for each element, or the build stops with
+`KD3304`. A pattern inside a pattern is a syntax error. Take the inner tuple
+apart in a second `let`.
+
+A tuple type can stand where a struct type can: a parameter, a local with `let`
+or `var`, a field, an array element, a type argument, an optional such as
+`?(usize, i64)` and a result that can fail such as `!(i64, bool)` or
+`(i64, bool) ! ReadErr`. Two tuple types are the same type if they have the
+same element types in the same order. `type Span = (usize, usize)` gives the
+type a second name.
+
+A tuple is a value. It has the size and the alignment of a struct with the
+same fields, goes through a call in the same way, and is copied when you
+assign it. It takes no memory from an arena. The elements of `(f(), g())` are
+computed from left to right.
+
+The rules for a struct with the same fields hold for a tuple:
+
+- A tuple with a slice of a local, or with a reference to it, cannot leave the
+  function (`KD3002`).
+- A `linear` value in a tuple is moved once. If you skip it with `_`, or do not
+  use the name, the build stops with `KD3101`.
+- `var t: (&i32, i32)` needs a value, because a reference has no zero value
+  (`KD2018`).
+- An integer literal takes the type of its place in the tuple. Another value
+  that the place cannot hold needs a cast (`KD2402`).
+
+These uses stop the build:
+
+| Use | Code |
+|---|---|
+| `t == u`, `-t`, `t as i64`, printing a tuple | `KD2015` |
+| `t.f0` | `KD2030` |
+| `(a, b) = (b, a)` | `KD2415` |
+| `for (a, b) in pairs { ... }`: write `for p in pairs { let (a, b) = p ... }` | `KD2415` |
+| a tuple in a `@wire` struct, a channel of tuples, more than 64 elements | `KD2415` |
+| a tuple in a struct with `@derive(Json)`, `@derive(Xml)` or `@derive(Wire)` | `KD2605` |
+
+Prefer a struct when a reader must know what each value means at the place
+where it is read: `span.start` says more than the first of two `usize`.
 
 ## Typed errors
 

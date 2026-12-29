@@ -1381,6 +1381,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     sema_initial = ChildSpan.{ sym: 0, st: 0, en: 0 }
     sema_expected = ChildSpan.{ sym: 0, st: 0, en: 0 }
     sema_pending = 0
+    sema_want = SEMA_WANT_ANY
     sema_fn_ret_slice = sema_decl_returns_slice(src, nd, off)
     sema_fn_ret_borrow = sema_decl_returns_borrow(src, nd, off)
     walk_begin(nd, off)
@@ -1413,6 +1414,13 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             }
             if current == safety_arena_sym {
                 sema_call_local_count = sema_arena_scope[walk_depth]
+            }
+            if current == fl_let_sym {
+                let n = walk_node() as u32
+                let pattern = lw_next[lw_first[n]]
+                if fl_sym(pattern) == fl_bind_tuple {
+                    sema_bind_tuple(src, di, pattern, fl_after(src, n, "="))
+                }
             }
             // A callback parameter is visible to its body and nested closures.
             // Leave the enclosing initializer intact while binding parameters.
@@ -1465,6 +1473,10 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                         sema_local_is_borrow[slot] = sema_type_holds_borrow(src, sema_expected)
                     }
                     if sema_var_init_nd != 0 {
+                        sema_want = sema_tuple_type(src, fl_after(src, walk_node() as u32, ":"))
+                        if sema_expected.en == sema_expected.st {
+                            sema_want = 0
+                        }
                         let wants_borrow = sema_expected.en == sema_expected.st || sema_type_holds_borrow(src, sema_expected)
                         let decay_ok = sema_expected.en > sema_expected.st && sema_type_is_slice(src, sema_expected)
                         let orig = sema_cst_expr_origin(src, sema_var_init_nd, sema_var_init_off, decay_ok, wants_borrow, 0, 0)
@@ -1489,6 +1501,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                                 }
                             }
                         }
+                        sema_want = SEMA_WANT_ANY
                         sema_check_local_borrow(src, di, slot, sema_var_init_nd, sema_var_init_off, id.st, false)
                     }
                 }
@@ -1606,7 +1619,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     sema_consume(di, slot, result.st, true)
                 }
                 let ret_n = sema_cst_child(walk_node() as u32, g_ast_stk_off[walk_depth], 1)
+                sema_want = sema_tuple_type(src, fl_after(src, nd, "->"))
                 let orig = sema_cst_expr_origin(src, ret_n.nd, ret_n.off, sema_fn_ret_slice, sema_fn_ret_borrow, 0, 0)
+                sema_want = SEMA_WANT_ANY
                 if orig != SEMA_ORIGIN_NONE {
                     sema_push_diag(3002, SEMA_SEV_ERROR, result.st, di)
                 }
@@ -2081,7 +2096,7 @@ func safety_mode(src: []u8, st: u32, stop: usize) -> u32 {
     while d > stop {
         d -= 1
         let sym = cst_sym[g_ast_stk_nd[d]] as u32
-        if sym == safety_var_sym && walk_child_at(d, 0).st == st {
+        if sym == fl_bind_tuple || (sym == safety_var_sym && walk_child_at(d, 0).st == st) {
             return 0
         }
         if sym == g_ssym_field_expr && walk_child_at(d, 2).st == st {
@@ -2130,6 +2145,22 @@ func safety_mode(src: []u8, st: u32, stop: usize) -> u32 {
     return mode
 }
 
+// The names of a tuple pattern belong to the branch that declares them.
+func safety_names(src: []u8, pattern: u32) {
+    var name = lw_first[pattern]
+    while name != 0 {
+        if fl_sym(name) == g_sym_identifier {
+            if safety_bound == safety_bindings.len {
+                sema_full(FULL_LOCALS, safety_bindings.len, lw_start[name])
+                return
+            }
+            safety_bindings[safety_bound] = ChildSpan.{ sym: g_sym_identifier, st: lw_start[name], en: lw_start[name] + cst_size[name] }
+            safety_bound += 1
+        }
+        name = lw_next[name]
+    }
+}
+
 func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
     safety_budget(src, di)
     var used = 0u64
@@ -2159,6 +2190,9 @@ func safety_function(src: []u8, di: u32, nd: u32, off: u32) {
                 }
                 safety_bindings[safety_bound] = walk_child(0)
                 safety_bound += 1
+            }
+            if sym == fl_let_sym && groups != 0 && fl_sym(lw_next[lw_first[walk_node()]]) == fl_bind_tuple {
+                safety_names(src, lw_next[lw_first[walk_node()]])
             }
             if sym == safety_par_sym {
                 groups -= 1
@@ -2285,7 +2319,9 @@ const (
     SEMA_BYTE_NL: u8 = 10u8
     SEMA_BYTE_ZERO: u8 = 48u8
     SEMA_BYTE_NINE: u8 = 57u8
+    SEMA_BYTE_LT: u8 = 60
     SEMA_BYTE_EQ: u8 = 61u8
+    SEMA_BYTE_GT: u8 = 62
     SEMA_BYTE_QMARK: u8 = 63u8
     SEMA_BYTE_LBRACKET: u8 = 91u8
     SEMA_BYTE_RBRACKET: u8 = 93u8
@@ -2823,6 +2859,9 @@ func sema_type_holds_borrow(src: []u8, ty: ChildSpan) -> bool {
         if c == SEMA_BYTE_AMP || c == SEMA_BYTE_STAR {
             return true
         }
+        if c == ASCII_LPAREN {
+            return sema_tuple_holds_borrow(src, p, ty.en)
+        }
         if p + 1 < ty.en && c == SEMA_BYTE_LBRACKET && src[p + 1] == SEMA_BYTE_RBRACKET {
             return true
         }
@@ -3188,6 +3227,203 @@ func sema_struct_field_kind(src: []u8, lit_nd: u32, lit_off: u32, field_name: Ch
     return 0u8
 }
 
+// The tuple type that the value of the current statement has to fit: a node,
+// 0 if the statement names no type, so that an array in a tuple is copied, or
+// SEMA_WANT_ANY if the type is not known here.
+const SEMA_WANT_ANY: u32 = 4294967295
+
+var sema_want: u32
+
+// The tuple type inside `!T`, `T ! E` and `?T`.
+func sema_tuple_type(src: []u8, ty: u32) -> u32 {
+    var t = ty
+    for _ in 0..8 {
+        t = fl_unaliased(src, t)
+        if fl_sym(t) == fl_opt {
+            t = lw_last[t]
+        } else if fl_sym(t) == g_sym_err_union {
+            t = lw_first[t]
+            if fl_text(src, t) == "!" {
+                t = lw_next[t]
+            }
+        }
+    }
+    if t != 0 && fl_sym(t) == fl_tuple_type {
+        return t
+    }
+    return SEMA_WANT_ANY
+}
+
+// A tuple lives as long as the element that lives shortest. An array that
+// becomes a slice of the expected type borrows its storage. Without an
+// expected type it is copied, and only `a[..]` borrows.
+func sema_tuple_origin(src: []u8, n: u32, borrows: bool, depth: usize, sp_base: usize) -> u8 {
+    let want = sema_want
+    var ty: u32 = 0
+    if want != 0 && want != SEMA_WANT_ANY {
+        ty = lw_next[lw_first[want]]
+    }
+    var best: u8 = SEMA_ORIGIN_NONE
+    var level: u32 = 0
+    var part = lw_next[lw_first[n]]
+    while part != 0 && part != lw_last[n] {
+        if fl_sym(part) == g_ssym_comma || fl_sym(part) == g_sym_comment {
+            part = lw_next[part]
+            continue
+        }
+        let off = lw_start[part] - cst_pad[part]
+        var decays = want == SEMA_WANT_ANY && borrows
+        var holds = borrows
+        sema_want = want
+        if ty != 0 {
+            let span = ChildSpan.{ sym: fl_sym(ty), st: lw_start[ty], en: lw_start[ty] + cst_size[ty] }
+            decays = sema_type_is_slice(src, span)
+            holds = sema_type_holds_borrow(src, span) || fl_width(src, ty) == 0
+            sema_want = sema_tuple_type(src, ty)
+            ty = lw_next[ty]
+            while ty != 0 && (fl_sym(ty) == g_ssym_comma || fl_sym(ty) == g_sym_comment) {
+                ty = lw_next[ty]
+            }
+        }
+        if fl_sym(sema_cst_unwrap(part, off).nd) == sema_slice_sym {
+            decays = true
+        }
+        if !fl_plain(src, fl_part(part)) {
+            let origin = sema_cst_expr_origin(src, part, off, decays, holds, depth + 1, sp_base)
+            if origin != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_orig_depth > level) {
+                best = origin
+                level = sema_orig_depth
+            }
+        }
+        part = lw_next[part]
+    }
+    sema_want = want
+    sema_orig_depth = level
+    return best
+}
+
+// Declare the names of `let (a, b) = rhs`. An element of a tuple literal
+// gives its name the origin that `let a = element` would give. The value of a
+// call or of a variable has one origin, which every name takes that is not a
+// plain number. The names exist only after the value.
+func sema_bind_tuple(src: []u8, di: u32, pattern: u32, rhs: u32) {
+    let first = sema_call_local_count
+    let whole = sema_cst_unwrap(rhs, lw_start[rhs] - cst_pad[rhs])
+    let literal = whole.nd != 0 && fl_sym(whole.nd) == fl_tuple_expr
+    var count: usize = 0
+    var name = lw_first[pattern]
+    var elem: u32 = 0
+    if literal {
+        elem = lw_next[lw_first[whole.nd]]
+    }
+    while name != 0 {
+        if fl_sym(name) != g_sym_identifier {
+            name = lw_next[name]
+            continue
+        }
+        let slot = first + count
+        if slot >= sema_call_locals.len {
+            sema_full(FULL_LOCALS, sema_call_locals.len, lw_start[name])
+            return
+        }
+        sema_owned[slot] = 0
+        sema_life[slot] = 0
+        sema_deferred[slot] = false
+        sema_local_depth[slot] = sema_block_depth
+        sema_local_is_arena[slot] = false
+        sema_local_is_array[slot] = false
+        sema_local_is_scalar_elems[slot] = false
+        sema_local_is_slice[slot] = false
+        sema_slice_source[slot] = 0
+        sema_local_is_borrow[slot] = false
+        sema_local_origin[slot] = SEMA_ORIGIN_NONE
+        sema_local_origin_depth[slot] = 0
+        sema_borrow_count[slot] = 0
+        sema_borrow_mut[slot] = false
+        sema_call_locals[slot] = ChildSpan.{ sym: g_sym_identifier, st: lw_start[name], en: lw_start[name] + cst_size[name] }
+        let held = fl_part(name)
+        let plain = fl_plain(src, held)
+        let ty = held.shape
+        if ty != 0 && !plain {
+            let span = ChildSpan.{ sym: fl_sym(ty), st: lw_start[ty], en: lw_start[ty] + cst_size[ty] }
+            sema_local_is_array[slot] = fl_sym(ty) == fl_array_type || fl_sym(ty) == fl_array
+            sema_local_is_slice[slot] = sema_type_is_slice(src, span) || fl_sym(ty) == sema_slice_sym
+            sema_local_is_borrow[slot] = sema_type_holds_borrow(src, span) || fl_sym(ty) == sema_slice_sym
+        }
+        var at = rhs
+        if literal {
+            at = elem
+        }
+        if at != 0 && !plain {
+            sema_want = 0
+            let off = lw_start[at] - cst_pad[at]
+            let explicit = fl_sym(sema_cst_unwrap(at, off).nd) == sema_slice_sym
+            let origin = sema_cst_expr_origin(src, at, off, explicit, true, 0, 0)
+            sema_want = SEMA_WANT_ANY
+            if origin != SEMA_ORIGIN_NONE {
+                sema_local_origin[slot] = origin
+                sema_local_origin_depth[slot] = sema_orig_depth
+            }
+            if explicit {
+                sema_local_is_slice[slot] = true
+                sema_local_is_borrow[slot] = true
+            }
+        }
+        if elem != 0 {
+            elem = lw_next[elem]
+            while elem != 0 && (fl_sym(elem) == g_ssym_comma || fl_sym(elem) == g_sym_comment) {
+                elem = lw_next[elem]
+            }
+            if elem == lw_last[whole.nd] {
+                elem = 0
+            }
+        }
+        count += 1
+        name = lw_next[name]
+    }
+    if literal {
+        elem = lw_next[lw_first[whole.nd]]
+    }
+    for i in 0..count {
+        sema_call_local_count = first + i
+        while elem != 0 && (fl_sym(elem) == g_ssym_comma || fl_sym(elem) == g_sym_comment) {
+            elem = lw_next[elem]
+        }
+        if elem != 0 && elem != lw_last[whole.nd] {
+            sema_check_local_borrow(src, di, first + i, elem, lw_start[elem] - cst_pad[elem], sema_call_locals[first + i].st, false)
+            elem = lw_next[elem]
+        }
+    }
+    sema_call_local_count = first + count
+}
+
+func sema_tuple_holds_borrow(src: []u8, st: u32, en: u32) -> bool {
+    var p = asi_skip_ws_comments(src, st + 1)
+    var from = p
+    var inner: usize = 0
+    while p < en {
+        let c = src[p]
+        if inner == 0 && (c == ASCII_COMMA || c == ASCII_RPAREN) {
+            if sema_type_holds_borrow(src, ChildSpan.{ sym: 0, st: from, en: p }) {
+                return true
+            }
+            if c == ASCII_RPAREN {
+                return false
+            }
+            p = asi_skip_ws_comments(src, p + 1)
+            from = p
+            continue
+        }
+        if c == ASCII_LPAREN || c == SEMA_BYTE_LBRACKET || c == SEMA_BYTE_LT {
+            inner += 1
+        } else if c == ASCII_RPAREN || c == SEMA_BYTE_RBRACKET || c == SEMA_BYTE_GT {
+            inner -= 1
+        }
+        p = asi_skip_ws_comments(src, p + 1)
+    }
+    return false
+}
+
 func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool, allow_call_arena: bool, depth: usize, sp_base: usize) -> u8 {
     if nd == 0 {
         return SEMA_ORIGIN_NONE
@@ -3441,7 +3677,10 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                         decay_ok = fkind == 2u8
                         borrow_ok = fkind != 0u8
                     }
+                    let want = sema_want
+                    sema_want = SEMA_WANT_ANY
                     let orig = sema_cst_expr_origin(src, val.nd, val.off, decay_ok, borrow_ok, depth + 1, sp)
+                    sema_want = want
                     if orig != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_orig_depth > best_depth) {
                         best = orig
                         best_depth = sema_orig_depth
@@ -3466,7 +3705,10 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
         sema_orig_depth = best_depth
         return best
     }
-    if sema_has_codecs && sym == fl_binary && fl_text(src, lw_next[lw_first[cur.nd]]) == "??" {
+    if sym == fl_tuple_expr {
+        return sema_tuple_origin(src, cur.nd, allow_call_arena, depth, sp_base)
+    }
+    if sym == fl_binary && fl_text(src, lw_next[lw_first[cur.nd]]) == "??" && (sema_has_codecs || fl_sym(sema_cst_unwrap(lw_last[cur.nd], lw_start[lw_last[cur.nd]] - cst_pad[lw_last[cur.nd]]).nd) == fl_tuple_expr) {
         let a = lw_first[cur.nd]
         let b = lw_last[cur.nd]
         let left = sema_cst_expr_origin(src, a, lw_start[a] - cst_pad[a], allow_array_decay, allow_call_arena, depth + 1, sp_base)
@@ -3480,6 +3722,10 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
     }
     if sym == g_ssym_call_expr {
         let callee = lw_first[cur.nd]
+        if fl_text(src, callee) == "some" {
+            let held = lw_next[lw_next[callee]]
+            return sema_cst_expr_origin(src, held, lw_start[held] - cst_pad[held], allow_array_decay, allow_call_arena, depth + 1, sp_base)
+        }
         let codec = fl_codec_call(src, cur.nd)
         if codec.arity != 0 {
             // Only data and scratch can back decoded text. A writer's
@@ -5742,6 +5988,23 @@ func fl_linear(src: []u8, n: u32) -> u32 {
     return 0
 }
 
+// The type that an alias names. The compiler refuses an alias of itself with
+// a code of its own, so this stops without a message.
+func fl_unaliased(src: []u8, ty: u32) -> u32 {
+    var t = ty
+    for _ in 0..128 {
+        if fl_sym(t) != g_ssym_type_identifier {
+            break
+        }
+        let di = fl_lookup_type(src, t)
+        if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ALIAS {
+            break
+        }
+        t = fl_after(src, ast_cst_node[di], "=")
+    }
+    return t
+}
+
 func fl_value(src: []u8, n: u32) -> FlowValue {
     var v: FlowValue
     v.shape = n
@@ -5759,6 +6022,18 @@ func fl_value(src: []u8, n: u32) -> FlowValue {
         v.owner = fl_linear(src, n)
         if v.owner != 0 {
             v.state = fl_initial[v.owner - 1]
+        }
+        let tuple = fl_unaliased(src, n)
+        if v.owner == 0 && tuple != 0 && fl_sym(tuple) == fl_tuple_type {
+            // A tuple with a linear element is moved as a whole.
+            v.shape = tuple
+            var part = lw_next[lw_first[tuple]]
+            while part != 0 && part != lw_last[tuple] {
+                if fl_value(src, part).owner != 0 {
+                    v.owner = FL_CONTAINER
+                }
+                part = lw_next[part]
+            }
         }
     }
     return v
@@ -5792,6 +6067,11 @@ const FL_CONTAINER: u32 = 4294967295
 
 var fl_part_slot: [GTSV3_MAX_NODES]u32
 
+// An element of a tuple, and the name that a pattern gives it, note what is
+// known of the value: this mark and the node of its type, or a place in
+// fl_parts. The borrow walk reads the notes too.
+const FL_PART_SHAPE: u32 = 2147483648
+
 var fl_parts: [SEMA_MAX_TUPLES]FlowValue
 
 var fl_parts_used: usize
@@ -5811,20 +6091,48 @@ func fl_literal(src: []u8, n: u32) -> FlowValue {
             ty_check(elem, ty_value(src, v), part)
             if v.owner != 0 {
                 result.owner = FL_CONTAINER
-                if fl_sym(n) == fl_tuple_expr {
-                    if fl_parts_used == fl_parts.len {
-                        sema_full(FULL_TUPLES, fl_parts.len, lw_start[part])
-                        return result
-                    }
-                    fl_parts[fl_parts_used] = v
-                    fl_parts_used += 1
-                    fl_part_slot[part] = fl_parts_used as u32
-                }
+            }
+            if fl_sym(n) == fl_tuple_expr && !fl_keep_part(part, v) {
+                return result
             }
         }
         part = lw_next[part]
     }
     return result
+}
+
+// Most elements are numbers, of which only the type is known. They take no
+// place in the table.
+func fl_keep_part(part: u32, v: FlowValue) -> bool {
+    if v.owner == 0 && v.dim == 0 && v.params == 0 && v.state.size == 0 && v.result == 0 && v.named == 0 && !v.iter && !v.truth && !v.bare {
+        if v.shape != 0 {
+            fl_part_slot[part] = FL_PART_SHAPE | v.shape
+        }
+        return true
+    }
+    if fl_parts_used == fl_parts.len {
+        sema_full(FULL_TUPLES, fl_parts.len, lw_start[part])
+        return false
+    }
+    fl_parts[fl_parts_used] = v
+    fl_parts_used += 1
+    fl_part_slot[part] = fl_parts_used as u32
+    return true
+}
+
+func fl_part(n: u32) -> FlowValue {
+    let slot = fl_part_slot[n]
+    if slot != 0 && (slot & FL_PART_SHAPE) == 0 {
+        return fl_parts[slot - 1]
+    }
+    var v: FlowValue
+    v.shape = slot & ~FL_PART_SHAPE
+    return v
+}
+
+// A number, a truth value or a number literal. It holds no borrow.
+func fl_plain(src: []u8, v: FlowValue) -> bool {
+    return fl_sym(v.shape) == fl_int || fl_width(src, v.shape) != 0 || v.truth
 }
 
 func fl_obligation(v: FlowValue, param: bool, site: u32) {
@@ -6214,16 +6522,27 @@ func fl_zero_text(text: str) -> bool {
     return true
 }
 
-func fl_no_zero(src: []u8, ty: u32, depth: u32) -> bool {
-    if ty == 0 || depth >= 8 {
+func fl_no_zero(src: []u8, named: u32, depth: u32) -> bool {
+    if named == 0 || depth >= 8 {
         return false
     }
+    let ty = fl_unaliased(src, named)
     let sym = fl_sym(ty)
     if sym == fl_ref {
         return true
     }
     if sym == fl_array_type {
         return fl_no_zero(src, lw_last[ty], depth + 1)
+    }
+    if sym == fl_tuple_type {
+        var part = lw_next[lw_first[ty]]
+        while part != 0 && part != lw_last[ty] {
+            if fl_no_zero(src, part, depth + 1) {
+                return true
+            }
+            part = lw_next[part]
+        }
+        return false
     }
     if sym != g_ssym_type_identifier && sym != g_ssym_generic_type {
         return false
@@ -6407,6 +6726,15 @@ func fl_package_names(src: []u8, di: u32, spec: u32) {
             fl_global_fixed[fl_globals] = fixed
             fl_global_told[fl_globals] = false
             fl_globals += 1
+            let ty = fl_after(src, ch, ":")
+            var held = ty
+            while held != 0 && fl_sym(held) == fl_array_type {
+                held = lw_last[held]
+            }
+            if held != 0 && fl_sym(held) == fl_tuple_type && fl_after(src, ch, "=") == 0 && fl_no_zero(src, ty, 0) {
+                fl_fn = di
+                fl_diag(2018, lw_first[ch])
+            }
         }
         ch = lw_next[ch]
     }
@@ -6892,6 +7220,11 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
         fl_effects(src, fl_after(src, n, "="), branch, site, frame, depth + 1)
         return
     }
+    if sym == fl_let_sym && fl_sym(lw_next[first]) == fl_bind_tuple {
+        fl_effects(src, fl_after(src, n, "="), branch, site, frame, depth + 1)
+        fl_eff_names(lw_next[first], 0)
+        return
+    }
     if sym == g_ssym_field_expr {
         fl_effects(src, first, branch, site, frame, depth + 1)
         return
@@ -7076,7 +7409,7 @@ func fl_param(src: []u8, n: u32) {
     let name = fl_child(n, g_sym_identifier)
     let ty = lw_last[n]
     var value = fl_value(src, ty)
-    if value.owner != 0 && fl_from[fl_fn].size != 0 {
+    if value.owner != 0 && value.owner != FL_CONTAINER && fl_from[fl_fn].size != 0 {
         value.state = fl_from[fl_fn]
     }
     fl_bind(name, value, true)
@@ -7241,6 +7574,7 @@ func sema_flow(blob: []u8, src: []u8) {
     fl_bind_tuple = ast_find_sym(blob, "tuple_bind")
     fl_tuple_expr = ast_find_sym(blob, "tuple_expr")
     fl_tuple_type = ast_find_sym(blob, "tuple_type")
+    fl_let_sym = ast_find_sym(blob, "let_stmt")
     fl_chan = ast_find_sym(blob, "chan_type")
     fl_error = ast_find_sym(blob, "error_type")
     fl_try = ast_find_sym(blob, "try_expr")
@@ -8890,6 +9224,8 @@ var fl_tuple_expr: u32
 
 var fl_tuple_type: u32
 
+var fl_let_sym: u32
+
 var fl_lambda: u32
 
 var fl_lambda_param: u32
@@ -8942,8 +9278,15 @@ func fl_tuple(src: []u8, pattern: u32, rhs: u32) {
             if elem != 0 && elem != lw_last[v.shape] {
                 if kind == fl_tuple_type {
                     part = fl_value(src, elem)
-                } else if fl_part_slot[elem] != 0 {
-                    part = fl_parts[fl_part_slot[elem] - 1]
+                    if part.owner != 0 && v.state.size != 0 {
+                        part.state = v.state
+                    }
+                    fl_part_slot[name] = FL_PART_SHAPE | elem
+                } else {
+                    part = fl_part(elem)
+                    if part.owner == 0 {
+                        fl_part_slot[name] = fl_part_slot[elem]
+                    }
                 }
                 elem = lw_next[elem]
                 if fl_sym(elem) == g_ssym_comma {
@@ -9003,7 +9346,7 @@ func fl_stage(name: str) -> bool {
 // A call must match both the source state on the operation and an
 // edge of the declared machine. Use the same state-list syntax as @fsm.
 func fl_edge(src: []u8, v: FlowValue, target: str) -> bool {
-    if v.owner == 0 || v.state.size == 0 || target == "" {
+    if v.owner == 0 || v.owner == FL_CONTAINER || v.state.size == 0 || target == "" {
         return false
     }
     let id = fl_machine[v.owner - 1]
@@ -11463,6 +11806,16 @@ func cost_tree(src: []u8, di: u32, n: u32, depth: usize, prev: u32) -> u64 {
     }
     if sym == safety_var_sym || sym == g_sym_param {
         cost_local(src, di, n)
+    }
+    if sym == fl_bind_tuple {
+        // Each name takes the frame of a `let` without a type.
+        var name = first
+        while name != 0 {
+            if fl_sym(name) == g_sym_identifier {
+                cost_local(src, di, name)
+            }
+            name = lw_next[name]
+        }
     }
     var steps = 0u64
     if sym == g_ssym_call_expr {

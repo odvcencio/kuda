@@ -283,6 +283,32 @@ a one-byte tag followed by either a byte or an `i64` puts both values at
 offset 8. The union occupies 16 bytes. Layout follows by-value dependencies
 regardless of declaration order. Break recursive storage with a reference.
 
+#### Tuples
+
+`(A, B)` is the type of a tuple and `(a, b)` is its value. A tuple has two or
+more elements. Its elements have the offsets, and the tuple has the size and
+the alignment, of a record with fields of the same types in the same order. Two
+tuple types with the same element types in the same order are one type. The
+elements of a tuple expression are computed from left to right.
+
+```kuda
+pkg spans
+
+func split(xs: []u8, at: usize) -> ([]u8, []u8) {
+    return (xs[..at], xs[at..])
+}
+
+func rest(xs: []u8) -> []u8 {
+    let (_, after) = split(xs, 1)
+    return after
+}
+```
+
+`let (a, b) = value` gives a read-only name to each element, and `_` skips one.
+A wrong count or a name that occurs twice produces `KD3304`. The rules for
+borrowed values, linear values and zero values see through a tuple to its
+elements.
+
 ### 3.5 No silent zero
 
 A program must not obtain zero where it did not write zero, and must not
@@ -298,8 +324,8 @@ drop a failure. The self-hosted compiler enforces the rules below in
    asks for `return`.
 3. **A declaration without an initializer needs a zero value.** A
    reference has none. Neither has a record that holds one without a
-   default, nor an enum whose explicit discriminants all differ from
-   zero (`KD2018`).
+   default, a tuple with such an element, nor an enum whose explicit
+   discriminants all differ from zero (`KD2018`).
 4. **A `match` on literals has a default arm** (`KD2301`).
 5. **An implicit conversion keeps each value.** An integer widens within
    its signedness, and an unsigned integer widens to a larger signed

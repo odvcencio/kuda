@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An array length can name a constant of another module, such as `[keyframes.MaxValue]u8`.
 - `proc.fork()` starts a child process that holds a private copy of the program's memory. It returns 0 in the child and the child's process ID in the parent. `proc.try_wait(pid)` returns the exit status of that child without waiting; error 11 means that the child still runs, and a `pid` of 0 or less fails with error 22. Both need the new capability `/proc/fork:ctl`, which `/proc:ctl` also grants. In a program with tasks, `main` must carry `@budget(threads = 1)`, and a call from inside a task fails with error 16. `--tape` refuses both calls. They work on Linux and macOS; a Windows program gets an error at run time.
 - `storage.copy(dst, src)` copies whole elements between two slices of one type and returns the count, which is the shorter of the two lengths. The slices may overlap.
+- `kuda build -o`, `kuda run` and `kuda test` build tuples: types such as `(i64, bool)`, values such as `(n, true)`, and `let (a, b) = value`. They used to stop with `KD2415`. A function with several results no longer needs a struct or an out-parameter for them.
+  - A tuple can be a parameter, a local, a field, an array element, a type argument, and the value of `?T`, `!T` and `T ! E`. It has the layout of a struct with the same fields, takes no memory from an arena, and holds up to 64 elements.
+  - The rules for borrowed, linear and zero values see through a tuple: `KD3002`, `KD3101`, `KD3102`, `KD2018`.
+  - Not built yet: `(a, b) = (b, a)`, `for (a, b) in pairs`, tuples in `@wire` structs and in channels, and printing a tuple. See "Tuples" in `kudac/standalone/README.md`.
+- `text.Cut(data, delim)` in `std.text` returns the bytes before and after the first delimiter as a tuple, or `none`. `examples/settings_script.kd` reads a file of `name = value` lines with it.
 
 ### Fixed
 
@@ -50,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `wire.Crc32Ieee` computes an input of 256 bytes or more with a 256-entry table. The results are the same.
+- The self-hosted compiler refuses more programs that used to build and give a wrong value or crash.
+  - A struct, a slice or an optional cannot stand where the program needs a number or a `bool`: an index, a bound of a slice or of a range, the condition of `assert` and `while`, the arguments of `os.exit` and `str.eq`, and the operand of a unary `-`. The build stops with `KD2015` or `KD2020`. The compiler used to take the address of the value as the number.
+  - `return some(buf[..])` with a local array `buf` gives `KD3002`, as `return buf[..]` does.
+  - `var r: R` with `type R = &i32` gives `KD2018`, as `var r: &i32` does.
+- `kuda fmt` writes spaces around a `??` that comes before `(`, `-` or another operator: `x ?? (0, 0)` and `x ?? -1`. It used to write `x ??(0, 0)` and `x ?? - 1`.
 
 ## [0.19.0] - 2026-12-29
 

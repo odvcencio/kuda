@@ -534,6 +534,28 @@ func main() -> i32 {
 }
 ```
 
+### Split a line into a name and a value
+
+`text.Cut(bytes, delim)` returns the bytes before the first delimiter and the
+bytes after it as a tuple, or `none` if there is no delimiter. Both parts are
+slices of the input, so nothing is copied.
+
+```kuda
+pkg example
+
+import std.text
+
+func main() -> i32 uses /io/stdout:wo {
+    let (name, value) = text.Cut(b"path=/a=b", 61u8) ?? (b"", b"")
+    println("{} is {}", name.as_str(), value.as_str())
+    return 0
+}
+```
+
+This prints `path is /a=b`. `examples/settings_script.kd` reads a whole file of
+such lines. `text.SplitNext` is for a list of words: it skips delimiters that
+follow each other and returns offsets.
+
 ### Check a frame as it arrives
 
 Use `std.crypto.Crc32cBytes` for CRC-32C (Castagnoli). For a stream, start at
