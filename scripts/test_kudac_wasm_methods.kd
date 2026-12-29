@@ -111,6 +111,41 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return Inner.{ val: v }
         }
 
+        func makeOuter(v: i32, e: i32) -> Outer {
+            return Outer.{ inner: Inner.{ val: v }, extra: e }
+        }
+
+        func emptyBytes() -> []u8 {
+            return b""
+        }
+
+        func labelBytes() -> []u8 {
+            return b"hello"
+        }
+
+        func tailBytes(s: []u8) -> []u8 {
+            return s[1..]
+        }
+
+        func sumSlice(s: []u8) -> i32 {
+            var acc: i32 = 0
+            for b in s {
+                acc += b as i32
+            }
+            return acc
+        }
+
+        enum NumberErr {
+            Empty,
+            BadDigit(usize),
+            Range,
+        }
+
+        enum Color {
+            Red,
+            Blue,
+        }
+
         func bumpRef(r: &mut Inner, d: i32) {
             r.val += d
         }
@@ -135,12 +170,50 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             arr[1].Add(10)
             bumpRef(&mut arr[2], 1)
             let fromArr = arr[1].Read() + arr[2].Read()
-            let fromTemp = makeInner(7).Read() + makeInner(11).Val()
+            let fromTemp = makeInner(7).Read() + makeInner(11).Val() + makeOuter(4, 2).inner.Read()
             var sumIdx: i32 = 0
             for i, item in arr {
                 sumIdx += (i as i32) * 10 + item.val
             }
             return fromField + fromArr + fromTemp + sumIdx + o.extra
+        }
+
+        @export("test_slice_returns")
+        func TestSliceReturns() -> i32 {
+            let e = emptyBytes()
+            let l = labelBytes()
+            let t = tailBytes(l)
+            tailBytes(t)
+            let directLen = emptyBytes().len as i32
+            let firstTail = tailBytes(labelBytes())[0] as i32
+            let sum = sumSlice(tailBytes(t))
+            let c = Color.Blue as i32
+            return (e.len as i32) + directLen + (l.len as i32) + (t.len as i32) + firstTail + sum + c
+        }
+
+        @export("test_empty_bytes")
+        func TestEmptyBytes() -> []u8 {
+            return emptyBytes()
+        }
+
+        @export("test_label_tail")
+        func TestLabelTail() -> []u8 {
+            return tailBytes(labelBytes())
+        }
+
+        struct BufBox {
+            buf: [4]u8,
+        }
+
+        func borrowBuf(b: &BufBox) -> []u8 {
+            return b.buf[..]
+        }
+
+        @export("test_borrow_buf_len")
+        func TestBorrowBufLen() -> i32 {
+            var box = BufBox.{ buf: [1u8, 2u8, 3u8, 4u8] }
+            let s = borrowBuf(&box)
+            return (s.len as i32) + (s[2] as i32)
         }
 
         @export("test_copy_bytes")
@@ -164,7 +237,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         """
     let buildOk: [4]str = ["build", "--target=wasm32", okSrc, okWasm]
     check("wasm32 builds field/index/temp methods, indexed for-in, and math", save(okSrc, okCode) && runCmd(compiler, buildOk) == 0)
-    let nodeJS = "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));if(WebAssembly.Module.imports(m).length!==0){console.error('unexpected imports');process.exit(2);}const e=new WebAssembly.Instance(m,{}).exports;const tm=e.TestMethods(10);const tc=e.TestCopyBytes();const tma=e.TestMath(0.7);if(tm!==48+25+18+56+3||tc!==128||Math.abs(tma-1.0)>1e-9){console.error({tm,tc,tma,keys:Object.keys(e)});process.exit(1);}"
+    let nodeJS = "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));if(WebAssembly.Module.imports(m).length!==0){console.error('unexpected imports');process.exit(2);}const e=new WebAssembly.Instance(m,{}).exports;const tm=e.TestMethods(10);const tc=e.TestCopyBytes();const tma=e.TestMath(0.7);const tsr=e.TestSliceReturns();const [ep,el]=e.TestEmptyBytes();const [lp,ll]=e.TestLabelTail();const txt=Buffer.from(e.memory.buffer,lp,ll).toString('utf8');const tbb=e.TestBorrowBufLen();if(tm!==48+25+22+56+3||tc!==128||Math.abs(tma-1.0)>1e-9||tsr!==0+0+5+4+101+(108+108+111)+1||el!==0||txt!=='ello'||tbb!==7){console.error({tm,tc,tma,tsr,ep,el,txt,tbb,keys:Object.keys(e)});process.exit(1);}"
     let nodeArgs: [4]str = ["node", "-e", nodeJS, okWasm]
     check("wasm32 executes with zero imports and exact values", runCmd("/usr/bin/env", nodeArgs) == 0)
     // 2. Negative: mutable method on temporary receiver must fail closed.
@@ -209,6 +282,90 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         """
     let buildBadAlias: [4]str = ["build", "--target=wasm32", badAliasSrc, badAliasWasm]
     check("wasm32 refuses overlapping field receiver and parent &mut alias", save(badAliasSrc, badAliasCode) && runCmd(compiler, buildBadAlias) != 0)
+    // 5. Negative: mutable method on nested temporary receiver must fail closed.
+    let badNestedTempSrc = makePath(root, pathA, "bad_nested_temp.kd")
+    let badNestedTempWasm = makePath(root, pathB, "bad_nested_temp.wasm")
+    let badNestedTempCode = """
+        pkg badnested
+        struct Inner { val: i32 }
+        struct Outer { inner: Inner }
+        func (r: &mut Inner) Add(d: i32) { r.val += d }
+        func makeOuter(v: i32) -> Outer { return Outer.{ inner: Inner.{ val: v } } }
+        @export("bad")
+        func Bad() { makeOuter(1).inner.Add(2) }
+        """
+    let buildBadNested: [4]str = ["build", "--target=wasm32", badNestedTempSrc, badNestedTempWasm]
+    check("wasm32 refuses mutable method on nested temporary receiver", save(badNestedTempSrc, badNestedTempCode) && runCmd(compiler, buildBadNested) != 0)
+    // 6. Negative: returning a slice backed by a local stack array must fail closed.
+    let badStackSliceSrc = makePath(root, pathA, "bad_stack_slice.kd")
+    let badStackSliceWasm = makePath(root, pathB, "bad_stack_slice.wasm")
+    let badStackSliceCode = """
+        pkg badstackslice
+        @export("bad")
+        func Bad() -> []u8 {
+            var a: [4]u8
+            return a[..]
+        }
+        """
+    let buildBadStackSlice: [4]str = ["build", "--target=wasm32", badStackSliceSrc, badStackSliceWasm]
+    check("wasm32 refuses returning slice of local stack array", save(badStackSliceSrc, badStackSliceCode) && runCmd(compiler, buildBadStackSlice) != 0)
+    // 7. Negative: returning a conditionally tainted local stack slice must fail closed.
+    let badCondSliceSrc = makePath(root, pathA, "bad_cond_slice.kd")
+    let badCondSliceWasm = makePath(root, pathB, "bad_cond_slice.wasm")
+    let badCondSliceCode = """
+        pkg badcondslice
+        @export("bad")
+        func Bad(flag: bool) -> []u8 {
+            var a: [4]u8
+            var s: []u8 = b"ok"
+            if flag {
+                s = a[..]
+            }
+            return s
+        }
+        """
+    let buildBadCondSlice: [4]str = ["build", "--target=wasm32", badCondSliceSrc, badCondSliceWasm]
+    check("wasm32 refuses returning conditionally local stack slice", save(badCondSliceSrc, badCondSliceCode) && runCmd(compiler, buildBadCondSlice) != 0)
+    // 8. Negative: using a payload enum variant as a scalar discriminant must fail closed.
+    let badPayloadEnumSrc = makePath(root, pathA, "bad_payload_enum.kd")
+    let badPayloadEnumWasm = makePath(root, pathB, "bad_payload_enum.wasm")
+    let badPayloadEnumCode = """
+        pkg badpayloadenum
+        enum NumberErr { Empty, BadDigit(usize), Range }
+        @export("bad")
+        func Bad() -> i32 {
+            return NumberErr.BadDigit as i32
+        }
+        """
+    let buildBadPayloadEnum: [4]str = ["build", "--target=wasm32", badPayloadEnumSrc, badPayloadEnumWasm]
+    check("wasm32 refuses scalar use of payload enum variant", save(badPayloadEnumSrc, badPayloadEnumCode) && runCmd(compiler, buildBadPayloadEnum) != 0)
+    // 9. Negative: returning a slice of a local struct array field must fail closed.
+    let badFieldSliceSrc = makePath(root, pathA, "bad_field_slice.kd")
+    let badFieldSliceWasm = makePath(root, pathB, "bad_field_slice.wasm")
+    let badFieldSliceCode = """
+        pkg badfieldslice
+        struct Outer { buf: [4]u8 }
+        @export("bad")
+        func Bad() -> []u8 {
+            var o: Outer
+            return o.buf[..]
+        }
+        """
+    let buildBadFieldSlice: [4]str = ["build", "--target=wasm32", badFieldSliceSrc, badFieldSliceWasm]
+    check("wasm32 refuses returning slice of local struct field", save(badFieldSliceSrc, badFieldSliceCode) && runCmd(compiler, buildBadFieldSlice) != 0)
+    // 10. Negative: returning a slice of a local 2D array element must fail closed.
+    let bad2DSliceSrc = makePath(root, pathA, "bad_2d_slice.kd")
+    let bad2DSliceWasm = makePath(root, pathB, "bad_2d_slice.wasm")
+    let bad2DSliceCode = """
+        pkg bad2dslice
+        @export("bad")
+        func Bad() -> []u8 {
+            var a: [2][4]u8
+            return a[0][..]
+        }
+        """
+    let buildBad2DSlice: [4]str = ["build", "--target=wasm32", bad2DSliceSrc, bad2DSliceWasm]
+    check("wasm32 refuses returning slice of local 2D array element", save(bad2DSliceSrc, bad2DSliceCode) && runCmd(compiler, buildBad2DSlice) != 0)
     let cleanup: [3]str = ["-rf", "--", root]
     runCmd("/bin/rm", cleanup)
     println("wasm_methods: {} passed, {} failed", passed, failed)
