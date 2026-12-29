@@ -1,0 +1,209 @@
+pkg main
+
+func appendBytes(mut dst: []mut u8, at: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[at + i] = src[i]
+    }
+    return at + src.len
+}
+
+func appendNum(mut dst: []mut u8, at: usize, n: usize) -> usize {
+    var tmp: [24]u8
+    var p: usize = 24
+    var x = n
+    while true {
+        p -= 1
+        tmp[p] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return appendBytes(dst, at, tmp[p..24])
+}
+
+func buildPath(mut buf: []mut u8, prefix: str, pid: usize, suffix: str) -> str {
+    var n = appendBytes(buf, 0, prefix.bytes())
+    n = appendNum(buf, n, pid)
+    n = appendBytes(buf, n, suffix.bytes())
+    return buf[0..n].as_str()
+}
+
+func waitDone(pid: i32) -> !i32 uses /proc:exec, /clock:ro {
+    var code: i32 = -1
+    for i in 0..500 {
+        let done = proc.wait_nb(pid, &mut code)?
+        if done {
+            return code
+        }
+        clock.sleep_ms(10)
+    }
+    let _k = proc.kill(pid, 9)
+    let _w = proc.wait_nb(pid, &mut code)
+    fail 110
+}
+
+func childMode(mode: str) -> !i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /env:ro, /clock:ro {
+    if mode == "--child-env" {
+        let val = os.env("KUDA_TEST_ONLY") ?? "<missing>"
+        let leaked = os.env("PATH") ?? "<scrubbed>"
+        println("val={} path={}", val, leaked)
+        eprintln("child-stderr-marker")
+        return 7
+    }
+    if mode == "--child-sleep" {
+        for i in 0..200 {
+            clock.sleep_ms(50)
+        }
+        return 0
+    }
+    if mode == "--child-echo" {
+        var buf: [256]u8
+        while true {
+            let n = io.read_stdin_some(buf)?
+            if n == 0 {
+                break
+            }
+            print("{}", buf[0..n].as_str())
+        }
+        return 0
+    }
+    return 2
+}
+
+func testStartRedirectAndEnv(exe: str, pid: usize) -> !void uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
+    var dirBuf: [128]u8
+    var outBuf: [128]u8
+    var errBuf: [128]u8
+    var shareBuf: [128]u8
+    let dir = buildPath(dirBuf, "/tmp/kuda-proc-test-", pid, "")
+    let outPath = buildPath(outBuf, "/tmp/kuda-proc-test-", pid, "/out.txt")
+    let errPath = buildPath(errBuf, "/tmp/kuda-proc-test-", pid, "/err.txt")
+    let sharePath = buildPath(shareBuf, "/tmp/kuda-proc-test-", pid, "/both.txt")
+    fs.mkdir_all(dir)?
+    defer {
+        fs.unlink(outPath)
+        fs.unlink(errPath)
+        fs.unlink(sharePath)
+        let _r = fs.rmdir(dir)
+    }
+    var args: [1]str = ["--child-env"]
+    var env: [1]str = ["KUDA_TEST_ONLY=hello42"]
+    let child = proc.start(exe, args, env, dir, "", outPath, errPath)?
+    let code = waitDone(child)?
+    assert(code == 7)
+    arena mem(4096) {
+        let outText = fs.read_file(mem, outPath)?
+        let errText = fs.read_file(mem, errPath)?
+        assert(str.contains(outText.as_str(), "val=hello42"))
+        assert(str.contains(outText.as_str(), "path=<scrubbed>"))
+        assert(str.contains(errText.as_str(), "child-stderr-marker"))
+    }
+    // Identical non-empty stdout_path and stderr_path share one fd.
+    let child2 = proc.start(exe, args, env, dir, "", sharePath, sharePath)?
+    let code2 = waitDone(child2)?
+    assert(code2 == 7)
+    arena mem2(4096) {
+        let both = fs.read_file(mem2, sharePath)?
+        assert(str.contains(both.as_str(), "val=hello42"))
+        assert(str.contains(both.as_str(), "child-stderr-marker"))
+    }
+    println("PASS proc.start redirect/cwd/env")
+}
+
+func testStartAndKill(exe: str) -> !void uses /proc:exec, /clock:ro, /io/stdout:wo {
+    var args: [1]str = ["--child-sleep"]
+    var emptyEnv: [0]str
+    let child = proc.start(exe, args, emptyEnv, "", "", "", "")?
+    var code: i32 = 0
+    let early = proc.wait_nb(child, &mut code)?
+    assert(!early)
+    proc.kill(child, 9)?
+    let doneCode = waitDone(child)?
+    assert(doneCode == 128 + 9)
+    println("PASS proc.kill + proc.wait_nb")
+}
+
+func testPipes(exe: str) -> !void uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
+    var args: [1]str = ["--child-echo"]
+    var emptyEnv: [0]str
+    var stdinW: i32 = -1
+    var stdoutR: i32 = -1
+    let child = proc.start_pipes(exe, args, emptyEnv, "", &mut stdinW, &mut stdoutR)?
+    assert(stdinW >= 0 && stdoutR >= 0)
+    let msg = b"ping-pong-kuda\n"
+    let wrote = fs.write_fd(stdinW, msg)?
+    assert(wrote == msg.len)
+    var reply: [64]u8
+    var got: usize = 0
+    while got < msg.len {
+        let n = fs.read_fd(stdoutR, reply[got..reply.len])?
+        assert(n > 0)
+        got += n
+    }
+    assert(got == msg.len)
+    assert(reply[0..got].as_str() == "ping-pong-kuda\n")
+    fs.close(stdinW)
+    fs.close(stdoutR)
+    let code = waitDone(child)?
+    assert(code == 0)
+    println("PASS proc.start_pipes + fs.write_fd/fs.read_fd + io.read_stdin_some")
+}
+
+func testUnixSocket(pid: usize) -> !void uses /net/tcp:rw, /net:stat, /fs:rw, /io/stdout:wo {
+    var sockBuf: [128]u8
+    var epBuf: [140]u8
+    let sockPath = buildPath(sockBuf, "/tmp/kuda-unix-test-", pid, ".sock")
+    let endpoint = buildPath(epBuf, "unix:/tmp/kuda-unix-test-", pid, ".sock")
+    fs.unlink(sockPath)
+    defer fs.unlink(sockPath)
+    let listener = net.listen(endpoint)?
+    defer net.close(listener)
+    let client = net.dial(endpoint)?
+    defer net.close(client)
+    let accepted = net.accept(listener)?
+    defer net.close(accepted)
+    let req = b"hello-unix"
+    let wn = net.write(client, req)?
+    assert(wn == req.len)
+    var buf: [64]u8
+    let rn = net.read(accepted, buf)?
+    assert(rn == req.len)
+    assert(buf[0..rn].as_str() == "hello-unix")
+    let resp = b"world-unix"
+    let wn2 = net.write(accepted, resp)?
+    assert(wn2 == resp.len)
+    let rn2 = net.read(client, buf)?
+    assert(rn2 == resp.len)
+    assert(buf[0..rn2].as_str() == "world-unix")
+    println("PASS unix socket round-trip")
+}
+
+func testCellHelpers() -> !void uses /proc:exec, /io/stdout:wo {
+    let ll = proc.cell_landlock()
+    assert(ll >= 0)
+    let probe = proc.cell_probe(false)?
+    // 0 on hosts with unprivileged userns; non-zero errno (e.g. EPERM/EINVAL/ENOSYS) otherwise.
+    assert(probe >= 0)
+    println("PASS proc.cell_landlock={} proc.cell_probe={}", ll, probe)
+}
+
+func main() -> !i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /net/tcp:rw, /net:stat, /clock:ro, /env:ro {
+    if os.argc() >= 2 {
+        let mode = os.argv(1)
+        if str.starts_with(mode, "--child-") {
+            return childMode(mode)?
+        }
+    }
+    var exeBuf: [4096]u8
+    let exe = os.self_exe(exeBuf)
+    assert(exe.len > 0)
+    let pid = os.pid()
+    testStartRedirectAndEnv(exe, pid)?
+    testStartAndKill(exe)?
+    testPipes(exe)?
+    testUnixSocket(pid)?
+    testCellHelpers()?
+    println("ALL PASS")
+    return 0
+}

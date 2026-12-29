@@ -250,14 +250,34 @@ names[..], out[..]) resolves all requested channels and ordinary fields together
 Combine WeightChanges(&a, &b) per channel with Changes for the ordinary fields.
 A deformation can reuse the same rest mesh.
 
-<!-- topic: std.selena | Generate solids, measure mass properties and encode GPU commands. -->
+<!-- topic: std.selena | Compile shaders, generate solids and encode GPU commands. -->
 import std.selena
+Check a shader with kuda check paint.sel. Run kuda build -o paint paint.sel
+to create a directory with WGSL, Metal, a JSON binding plan and any uniform
+defaults. Use kuda selena --wgsl paint.sel to inspect a stage on stdout.
+Add --compute for a compute stage alongside a material, or --material Name
+to select a material. Run kuda help selena for the full command.
+
+CompileShader(source, material, &mut result) -> bool needs no I/O.
+Declare result as selena.ShaderOutput. Pass "" for the default material.
+Read result.renderWGSL[0..result.renderBytes] or the matching computeWGSL,
+renderMetal, computeMetal, plan and defaults prefixes. On error, read line
+and message[0..messageBytes]. The same workspace can be used again.
+
 Use TurnBezier and TurnPlan for a lathed profile, or LoftPlan for matching rings.
 TurnMesh and LoftMesh take integer micrometres and fill caller-provided buffers
 of f64 positions in millimetres and u32 triangle indices. Check status before use.
 SolidProperties(xyz, indices) gives volume in mm³, surface area in mm², centroid
 in mm and inertia for unit density. Multiply volume by 1e-9 and density in kg/m³
 for kilograms. See std.scene for composing dimensions and material overrides.
+
+Use BeginSculpt to edit indexed triangles. PatchWeights and EvaluatePatch
+sample a regular bicubic limit surface. OffsetPatch differentiates its
+displaced normal. BuildBVH and RefitBVH prepare accelerated ray queries.
+FieldFractal returns a value and gradient with a sampling footprint.
+VolumeStep composites a medium from front to back. EncodeExr writes named
+float image channels. The Kuda repository includes runnable examples under
+examples/selena with checks against matching shader results.
 
 AdvanceSimulation carries the remainder of a fixed time step between frames.
 Dispatch, Draw, DispatchIndirect and DrawIndirect encode 20-byte commands.

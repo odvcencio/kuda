@@ -1,0 +1,293 @@
+pkg std.selena
+
+import std.math as numeric
+
+// Preorder layout. The next node starts the left child. Its skip starts
+// the right child. Leaves own count entries of order, starting at first.
+// A skip always points just past this subtree, including at the root.
+struct BVHNode {
+    lo: Vec3,
+    hi: Vec3,
+    skip: u32,
+    first: u32,
+    count: u32,
+}
+
+struct BVHBox {
+    lo: Vec3,
+    hi: Vec3,
+}
+
+func bvhMin(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: math.min(a.x, b.x), y: math.min(a.y, b.y), z: math.min(a.z, b.z) }
+}
+
+func bvhMax(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: math.max(a.x, b.x), y: math.max(a.y, b.y), z: math.max(a.z, b.z) }
+}
+
+func bvhFace(points: []Vec3, indices: []u32, face: usize) -> BVHBox {
+    let a = points[indices[3 * face] as usize]
+    let b = points[indices[3 * face + 1] as usize]
+    let c = points[indices[3 * face + 2] as usize]
+    return BVHBox.{ lo: bvhMin(a, bvhMin(b, c)), hi: bvhMax(a, bvhMax(b, c)) }
+}
+
+func bvhMesh(points: []Vec3, indices: []u32) -> bool {
+    if indices.len == 0 || indices.len % 3 != 0 || indices.len / 3 > 2147483647 {
+        return false
+    }
+    for i in 0..points.len {
+        if !vecFinite(points[i]) {
+            return false
+        }
+    }
+    for i in 0..indices.len {
+        if (indices[i] as usize) >= points.len {
+            return false
+        }
+    }
+    return true
+}
+
+struct BVHBin {
+    box: BVHBox,
+    size: usize,
+}
+
+func bvhInclude(b: &mut BVHBin, box: BVHBox, size: usize) {
+    if size == 0 {
+        return
+    }
+    if b.size == 0 {
+        b.box = box
+    } else {
+        b.box.lo = bvhMin(b.box.lo, box.lo)
+        b.box.hi = bvhMax(b.box.hi, box.hi)
+    }
+    b.size += size
+}
+
+// Normalize before multiplying extents. This keeps the surface area
+// comparison meaningful on both very small and very large meshes.
+func bvhCost(bin: &BVHBin, span: f64) -> f64 {
+    let dx = (bin.box.hi.x - bin.box.lo.x) / span
+    let dy = (bin.box.hi.y - bin.box.lo.y) / span
+    let dz = (bin.box.hi.z - bin.box.lo.z) / span
+    return (dx * dy + dy * dz + dz * dx) * (bin.size as f64)
+}
+
+func bvhBucket(x: f64, lo: f64, width: f64) -> usize {
+    if width == 0.0 {
+        return 0
+    }
+    return math.min(11.0, ((x - lo) / width) * 12.0) as usize
+}
+
+func bvhAxis(v: Vec3, axis: usize) -> f64 {
+    if axis == 0 {
+        return v.x
+    }
+    if axis == 1 {
+        return v.y
+    }
+    return v.z
+}
+
+// Twelve bins per axis. Minimize left area * count + right area * count.
+// Break equal costs by axis, then by bucket. The partition uses the same
+// bin numbers as the cost calculation, even for coincident centers.
+func bvhSplit(mut order: []mut u32, faces: []BVHNode, centers: BVHBox, span: f64) -> usize {
+    let size = vecAdd(centers.hi, centers.lo, -1.0)
+    var bins: [36]BVHBin
+    for i in 0..order.len {
+        let box = BVHBox.{ lo: faces[i].lo, hi: faces[i].hi }
+        let c = cageMidpoint(box.lo, box.hi)
+        bvhInclude(&mut bins[bvhBucket(c.x, centers.lo.x, size.x)], box, 1)
+        bvhInclude(&mut bins[12 + bvhBucket(c.y, centers.lo.y, size.y)], box, 1)
+        bvhInclude(&mut bins[24 + bvhBucket(c.z, centers.lo.z, size.z)], box, 1)
+    }
+    var best = 4.0 * (order.len as f64)
+    var axis: usize = 3
+    var cut: usize
+    for d in 0..3 {
+        if bvhAxis(size, d) == 0.0 {
+            continue
+        }
+        var right: BVHBin
+        var suffix: [11]f64
+        for j in 0..11 {
+            let b = bins[12 * d + 11 - j]
+            bvhInclude(&mut right, b.box, b.size)
+            suffix[10 - j] = bvhCost(&right, span)
+        }
+        var left: BVHBin
+        for j in 0..11 {
+            let b = bins[12 * d + j]
+            bvhInclude(&mut left, b.box, b.size)
+            if left.size == 0 || left.size == order.len {
+                continue
+            }
+            let cost = bvhCost(&left, span) + suffix[j]
+            if cost < best {
+                best = cost
+                axis = d
+                cut = j
+            }
+        }
+    }
+    if axis == 3 {
+        return order.len / 2
+    }
+    var at: usize
+    let low = bvhAxis(centers.lo, axis)
+    let width = bvhAxis(size, axis)
+    for i in 0..order.len {
+        let c = cageMidpoint(faces[i].lo, faces[i].hi)
+        if bvhBucket(bvhAxis(c, axis), low, width) <= cut {
+            let face = order[at]
+            order[at] = order[i]
+            order[i] = face
+            at += 1
+        }
+    }
+    if at == 0 || at == order.len {
+        return order.len / 2
+    }
+    return at
+}
+
+struct BVHWork {
+    first: usize,
+    end: usize,
+    depth: usize,
+}
+
+// Build a threaded binary hierarchy over indexed triangles. Reserve
+// 2*N-1 nodes and N face IDs. All capacity and mesh checks precede writes.
+// Only the returned prefix of nodes is live. Zero means invalid input.
+func BuildBVH(points: []Vec3, indices: []u32, mut nodes: []mut BVHNode, mut order: []mut u32) -> usize {
+    let n = indices.len / 3
+    if !bvhMesh(points, indices) || order.len < n || nodes.len < 2 * n - 1 {
+        return 0
+    }
+    for i in 0..n {
+        order[i] = i as u32
+    }
+    var stack: [64]BVHWork
+    stack[0] = BVHWork.{ end: n }
+    var top: usize = 1
+    var used: usize
+    while top > 0 {
+        top -= 1
+        let task = stack[top]
+        let count = task.end - task.first
+        var bounds: BVHBin
+        var centers: BVHBox
+        // Borrow unbuilt nodes as per-face scratch. The current subtree
+        // has space for 2*count-1 nodes even when every leaf holds one face.
+        for j in 0..count {
+            let box = bvhFace(points, indices, order[task.first + j] as usize)
+            bvhInclude(&mut bounds, box, 1)
+            if count > 4 {
+                nodes[used + j].lo = box.lo
+                nodes[used + j].hi = box.hi
+                let c = cageMidpoint(box.lo, box.hi)
+                if j == 0 {
+                    centers = BVHBox.{ lo: c, hi: c }
+                }
+                centers.lo = bvhMin(centers.lo, c)
+                centers.hi = bvhMax(centers.hi, c)
+            }
+        }
+        var node = BVHNode.{ lo: bounds.box.lo, hi: bounds.box.hi }
+        if count <= 4 {
+            node.first = task.first as u32
+            node.count = count as u32
+            node.skip = (used + 1) as u32
+        } else {
+            let size = vecAdd(node.hi, node.lo, -1.0)
+            let span = math.max(size.x, math.max(size.y, size.z))
+            // Bound adversarial builds. After 32 spatial splits there
+            // are at most 29 balanced levels for a 31-bit face count.
+            var left = count / 2
+            if task.depth < 32 && span > 0.0 && numeric.IsFiniteF64(span) {
+                left = bvhSplit(order[task.first..task.end], nodes[used..used + count], centers, span)
+            }
+            let mid = task.first + left
+            stack[top] = BVHWork.{ first: mid, end: task.end, depth: task.depth + 1 }
+            stack[top + 1] = BVHWork.{ first: task.first, end: mid, depth: task.depth + 1 }
+            top += 2
+        }
+        nodes[used] = node
+        used += 1
+    }
+    // Both children have valid escape links when the parent is reached.
+    for j in 0..used {
+        let i = used - 1 - j
+        if nodes[i].count == 0 {
+            let right = nodes[i + 1].skip as usize
+            nodes[i].skip = nodes[right].skip
+        }
+    }
+    return used
+}
+
+// Validate both children of each branch and contiguous leaf coverage.
+// The root spans the whole slice. Return the number of covered slots.
+func bvhSlots(nodes: []BVHNode) -> usize {
+    if nodes.len == 0 || (nodes[0].skip as usize) != nodes.len {
+        return 0
+    }
+    var size: usize
+    for i in 0..nodes.len {
+        let next = nodes[i].skip as usize
+        let count = nodes[i].count as usize
+        if count == 0 {
+            if next > nodes.len || next <= i + 2 {
+                return 0
+            }
+            let right = nodes[i + 1].skip as usize
+            if right <= i + 1 || right >= next || (nodes[right].skip as usize) != next {
+                return 0
+            }
+        } else {
+            if next != i + 1 || count > 4 || (nodes[i].first as usize) != size {
+                return 0
+            }
+            size += count
+        }
+    }
+    return size
+}
+
+// Recompute exact boxes after motion. Leave the order and links intact.
+// As for BuildBVH, invalid input fails before any box changes.
+func RefitBVH(points: []Vec3, indices: []u32, mut nodes: []mut BVHNode, order: []u32) -> bool {
+    if !bvhMesh(points, indices) || order.len != indices.len / 3 || bvhSlots(nodes) != order.len {
+        return false
+    }
+    for face in order {
+        if (face as usize) >= order.len {
+            return false
+        }
+    }
+    for j in 0..nodes.len {
+        let i = nodes.len - 1 - j
+        let count = nodes[i].count as usize
+        if count == 0 {
+            let right = nodes[i + 1].skip as usize
+            nodes[i].lo = bvhMin(nodes[i + 1].lo, nodes[right].lo)
+            nodes[i].hi = bvhMax(nodes[i + 1].hi, nodes[right].hi)
+        } else {
+            let first = nodes[i].first as usize
+            var bounds: BVHBin
+            for k in first..(first + count) {
+                bvhInclude(&mut bounds, bvhFace(points, indices, order[k] as usize), 1)
+            }
+            nodes[i].lo = bounds.box.lo
+            nodes[i].hi = bounds.box.hi
+        }
+    }
+    return true
+}

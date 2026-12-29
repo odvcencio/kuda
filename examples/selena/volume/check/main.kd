@@ -1,0 +1,123 @@
+pkg volumecheck
+
+import std.selena
+
+const frameBytes: usize = 262144
+
+func vec(x: f64, y: f64, z: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: x, y: y, z: z }
+}
+
+func rgb(p: selena.Vec3) -> [4]f64 {
+    return [p.x, p.y, p.z, 1.0]
+}
+
+func flight(p: selena.FreeFlight) -> [4]f64 {
+    let event = if p.event {
+        1.0
+    } else {
+        0.0
+    }
+    return [p.distance, p.pdf, event, 1.0]
+}
+
+func phase(p: selena.PhaseSample) -> [4]f64 {
+    return [p.direction.x, p.direction.y, p.direction.z, p.pdf]
+}
+
+func probes() -> [16][4]f64 {
+    let s = selena.VolumeExtinction(vec(0.0, 0.2, 0.4), vec(0.0, 0.1, 0.4), 1.0)
+    let e = vec(0.17, 0.1, 0.22)
+    let wall = vec(0.8, 0.4, 0.1)
+    let ratio = selena.VolumeRatio(s, 1.0)
+    // The shader walks backward. Integrate the same two cells forward.
+    var v = selena.VolumeStart()
+    selena.VolumeStep(&mut v, vec(0.0, 0.075, 0.2), vec(0.055, 0.025, 0.0425), 1.0)
+    selena.VolumeStep(&mut v, vec(0.0, 0.225, 0.6), vec(0.1275, 0.075, 0.165), 0.5)
+    let tr = v.transmittance
+    let layered = vec(v.radiance.x + tr.x * wall.x, v.radiance.y + tr.y * wall.y, v.radiance.z + tr.z * wall.z)
+    return [rgb(s), rgb(selena.VolumeTransmittance(s, 2.0)), rgb(selena.VolumeSource(s, e, 2.0)), rgb(selena.VolumeSource(vec(0.0, 0.00000001, 0.0004), vec(0.25, 0.25, 0.25), 3.0)), rgb(selena.VolumeComposite(wall, s, e, 5.0, 1.25)), rgb(selena.VolumeComposite(wall, s, e, 5.0, 0.0)), [ratio.x, ratio.y, ratio.z, selena.VolumeRatio(s, 0.1).x], flight(selena.SampleFreeFlight(s, 0.9, [0.125, 0.8])), flight(selena.SampleFreeFlight(s, 0.9, [0.9, 0.37])), flight(selena.SampleFreeFlight(vec(0.000001, 0.000001, 0.000001), 0.9, [0.5, 0.0000004])), [selena.PhaseHG(0.0, 0.0), selena.PhaseHG(0.5, 0.5), selena.PhaseHG(-0.5, 0.5), selena.PhaseHG(-1.0, -0.65)], phase(selena.SampleHG(vec(0.0, 0.0, 1.0), 0.0, [0.35, 0.24])), phase(selena.SampleHG(vec(0.6, 0.8, 0.0), 0.71, [0.48, 0.53])), phase(selena.SampleHG(vec(0.0, 0.6, 0.8), -0.69, [0.47, 0.88])), rgb(layered), rgb(selena.VolumeComposite(wall, s, e, 0.65, 4.0))]
+}
+
+func codes() -> [64]u8 {
+    let values = probes()
+    var bytes: [64]u8
+    for i in 0..16 {
+        for c in 0..4 {
+            bytes[4 * i + c] = (128.5 + 110.0 * values[i][c]) as u8
+        }
+    }
+    return bytes
+}
+
+func channel(offset: usize) -> usize {
+    return 4 * ((offset / 64) % 16) + offset % 4
+}
+
+func mismatch(image: []u8, expected: []u8) -> usize {
+    if image.len != frameBytes {
+        return 0
+    }
+    for i in 0..image.len {
+        let a = image[i] as i32
+        let b = expected[channel(i)] as i32
+        if a > b + 1 || b > a + 1 {
+            return i
+        }
+    }
+    return frameBytes
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("expected a 256 by 256 raw RGBA image")
+        return 2
+    }
+    let bytes = codes()
+    for i in 1..os.argc() {
+        let file = os.argv(i)
+        let image = fs.mmap_ro(file)
+        if image.err != 0 || image.val.len != frameBytes {
+            eprintln("cannot read a 256 by 256 RGBA frame from {}", file)
+            return 1
+        }
+        defer fs.munmap(image.val)
+        let at = mismatch(image.val, bytes[..])
+        if at < frameBytes {
+            let c = channel(at)
+            eprintln("{} probe {} channel {} expected {} +/- 1 got {}", file, c / 4, c % 4, bytes[c], image.val[at])
+            return 1
+        }
+    }
+    println("All 16 volume probes agree with Kuda within one encoded step")
+    return 0
+}
+
+test "optical probes stay within signed byte range and distinguish walls" {
+    let p = probes()
+    for i in 0..16 {
+        for c in 0..4 {
+            let code = 128.5 + 110.0 * p[i][c]
+            assert(code > 2.0 && code < 253.0)
+        }
+    }
+    assert(p[4][0] > p[15][0] && p[15][0] > p[5][0])
+    assert(p[7][2] == 0.0 && p[8][2] == 1.0)
+    assert(math.abs(p[9][0] - 0.4) < 0.000001)
+}
+
+test "reject errors above a single byte step in every column" {
+    let bytes = codes()
+    var image: [262144]u8
+    for i in 0..image.len {
+        image[i] = bytes[channel(i)] - 1
+    }
+    assert(mismatch(image[..], bytes[..]) == frameBytes)
+    assert(mismatch(image[..(frameBytes - 1)], bytes[..]) != frameBytes)
+    for i in 0..64 {
+        let at = frameBytes - 1024 + 64 * (i / 4) + 60 + i % 4
+        image[at] -= 1
+        assert(mismatch(image[..], bytes[..]) == at)
+        image[at] += 1
+    }
+}
