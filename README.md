@@ -110,7 +110,7 @@ kuda acid <file.kd:line>                       # inferred signature, uses, diges
 
 ## Repository Layout
 
-- `kudac/standalone/` — Self-hosted zero-Go native compiler for `linux/amd64`, `linux/arm64`, and `darwin/arm64` (see [`kudac/standalone/README.md`](kudac/standalone/README.md)).
+- `kudac/standalone/` — Self-hosted zero-Go native compiler for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` (see [`kudac/standalone/README.md`](kudac/standalone/README.md)).
 - `kudac/` — Pure-Kuda compiler library, direct native backend (`emit_native.kd`, `native_*.kd`), entity-native CRDT merge (`entity.kd`), and CLI (`cli_main.kd`, `doc`, `fmt`, `lint`, `verify`, `test_runner`, `lsp`, `mcp`, `pkg`).
 - `build.kd`, `scripts/` — Pure-KudaScript task runner, policy check (`check_policy.kd`), release packagers, PTX generators, and native verification suites.
 - `grammar/` — Canonical `GLR=0` grammar (`kuda.rules`, `kuda.gtsv3raw`, `kuda.bin`) and tree-sitter queries.

@@ -639,6 +639,9 @@ It also builds programs, and itself, for macOS on Apple Silicon with
 `--platform=darwin/arm64`. Programs with `par`, channels or network calls stop
 at build time there. See
 [Build for macOS on Apple Silicon](../kudac/standalone/README.md#build-for-macos-on-apple-silicon).
+`--platform=windows/amd64` builds console programs, and the compiler itself,
+for Windows with the same limits. See
+[Build for Windows on x86-64](../kudac/standalone/README.md#build-for-windows-on-x86-64).
 
 This compiler can also seal a Linux/amd64 program. `build --seal` limits the
 program to the system calls that the compiler put into it, and writes the list
@@ -856,6 +859,8 @@ preview, run the suites against the compiler you want to test.
 ./realtime ./bin/kuda
 ./bin/kuda build -o ./darwin scripts/test_kudac_darwin.kd
 ./darwin ./bin/kuda
+./bin/kuda build -o ./windows scripts/test_kudac_windows.kd
+./windows ./bin/kuda
 ./bin/kuda build -o ./verdict scripts/test_kudac_verdict.kd
 ./verdict ./bin/kuda
 ./bin/kuda build -o ./stdlib-errors scripts/test_kudac_stdlib.kd
@@ -872,7 +877,8 @@ The darwin suite builds programs for macOS and checks the files, but runs
 none of them on Linux. The vector suite runs its programs on Linux/amd64 and
 counts the loops with vector code in the macOS build of each. "Check a build
 on a Mac" in `kudac/standalone/README.md` runs the programs of both suites on
-a Mac.
+a Mac. The windows suite builds programs for Windows and checks the files, and
+"Check a build on Windows" in the same file runs them there.
 The verdict suite runs `check` and `build` on about 250 small packages and programs
 and compares the code, the position and the reason. It takes about 5 seconds.
 The seal, tape, where, error, facts, realtime, codegen, vector and standard library suites need a Linux/amd64

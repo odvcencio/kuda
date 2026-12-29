@@ -1,0 +1,162 @@
+pkg main
+
+// The file format of Windows: a PE32+ console program for x86-64 with three
+// sections. The code and the literals can be read and executed. The table of
+// imported functions can be read. Variables are zero-filled memory without
+// bytes in the file.
+//
+// The image has a fixed address, as on Linux, because the code holds 32-bit
+// addresses. It has no relocations, so Windows cannot move it.
+const (
+    WindowsPage: usize = 4096
+    WindowsBlock: usize = 512
+    // The headers in the file. The code follows them there. In memory it
+    // starts one page after them.
+    WindowsHead: usize = 1024
+    SignaturePlace: usize = 128
+    SectionPlace: usize = 392
+)
+
+func placeText(at: usize, s: str) {
+    for i, c in s {
+        image[at + i] = c
+    }
+}
+
+// at is the place of the header in the file, address and offset are those of
+// the section in the image and in the file.
+func windowsSection(at: usize, name: str, address: usize, memorySize: usize, offset: usize, size: usize, kind: usize) {
+    placeText(at, name)
+    patch(at + 8, memorySize, 4)
+    patch(at + 12, address, 4)
+    patch(at + 16, size, 4)
+    patch(at + 20, offset, 4)
+    patch(at + 36, kind, 4)
+}
+
+// Write the directory, the two tables of names and the names at position from
+// of the file. In memory they start at address. Windows replaces the second
+// table by the addresses of the functions, and each call reads its own there.
+// Return the end.
+func windowsImports(from: usize, address: usize) -> usize {
+    var used: [128]usize
+    var n: usize = 0
+    for i in 0..importSiteCount {
+        let id = importSites[i].id
+        if used[id] == 0 {
+            n += 1
+            used[id] = n
+        }
+    }
+    let shift = address - from
+    let names = from + 40
+    let places = names + (n + 1) * 8
+    var at = places + (n + 1) * 8
+    if at + n * 64 > image.len {
+        full(pos, image.len, "bytes of machine code and data")
+    }
+    for i in from..at + n * 64 {
+        image[i] = 0
+    }
+    for id in 0..importCount {
+        if used[id] == 0 {
+            continue
+        }
+        let row = (used[id] - 1) * 8
+        patch(names + row, at + shift, 8)
+        patch(places + row, at + shift, 8)
+        placeText(at + 2, importNames[id])
+        at = align(at + 3 + importNames[id].len, 2)
+    }
+    patch(from, names + shift, 4)
+    patch(from + 12, at + shift, 4)
+    patch(from + 16, places + shift, 4)
+    placeText(at, "KERNEL32.dll")
+    at += 13
+    for i in 0..importSiteCount {
+        let site = importSites[i].at
+        patch(site, places + shift + (used[importSites[i].id] - 1) * 8 - site - 4, 4)
+    }
+    // The two entries that name these tables.
+    patch(SignaturePlace + 144, from + shift, 4)
+    patch(SignaturePlace + 148, 40, 4)
+    patch(SignaturePlace + 232, places + shift, 4)
+    patch(SignaturePlace + 236, (n + 1) * 8, 4)
+    return at
+}
+
+func finishPE() {
+    let code = pc - WindowsStart
+    // The next page after the code, and the next block of the file.
+    let table = align(pc, WindowsPage)
+    var end = align(pc, WindowsBlock)
+    if end + WindowsBlock > image.len {
+        full(pos, image.len, "bytes of machine code and data")
+    }
+    for i in 0..WindowsStart {
+        image[i] = 0
+    }
+    for i in pc..end {
+        image[i] = 0
+    }
+    let last = windowsImports(end, table)
+    let tableSize = last - end
+    let tableAt = end
+    end = align(last, WindowsBlock)
+    // The start of every MS-DOS program that only says it is not one.
+    patch(0, 0x0000000300905a4d, 8)
+    patch(8, 0x0000ffff00000004, 8)
+    patch(16, 0xb8, 8)
+    patch(24, 0x40, 8)
+    patch(60, SignaturePlace, 4)
+    let stub = b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21This program cannot be run in DOS mode.\r\r\n$"
+    for i in 0..stub.len {
+        image[64 + i] = stub[i]
+    }
+    let h = SignaturePlace
+    patch(h, 0x4550, 4)
+    // x86-64, three sections, no time. The size of the optional header, and:
+    // no relocations, a program, addresses above 2 GiB.
+    patch(h + 4, 0x8664, 2)
+    patch(h + 6, 3, 2)
+    patch(h + 20, 240, 2)
+    patch(h + 22, 0x23, 2)
+    patch(h + 24, 0x20b, 2)
+    let codeFile = align(code, WindowsBlock)
+    patch(h + 28, codeFile, 4)
+    patch(h + 32, end - tableAt, 4)
+    patch(h + 36, align(bss, WindowsPage), 4)
+    patch(h + 40, WindowsStart, 4)
+    patch(h + 44, WindowsStart, 4)
+    patch(h + 48, Base, 8)
+    patch(h + 56, WindowsPage, 4)
+    patch(h + 60, WindowsBlock, 4)
+    // Windows 8 is the oldest version, for the image and for the console. An
+    // image that asks for 6.3 or later needs a security cookie, and this one
+    // has none.
+    patch(h + 64, 0x20006, 4)
+    patch(h + 72, 0x20006, 4)
+    let data = Data - Base
+    patch(h + 80, data + align(bss, WindowsPage), 4)
+    patch(h + 84, WindowsHead, 4)
+    // A console program. No code runs from data, and no terminal server
+    // needs to adapt it.
+    patch(h + 92, 3, 2)
+    patch(h + 94, 0x8100, 2)
+    patch(h + 96, 0x1000000, 8)
+    patch(h + 104, 0x1000, 8)
+    patch(h + 112, 0x100000, 8)
+    patch(h + 120, 0x1000, 8)
+    patch(h + 132, 16, 4)
+    windowsSection(SectionPlace, ".text", WindowsStart, code, WindowsHead, codeFile, 0x60000020)
+    // Sections follow each other without a gap in memory. The rest of this
+    // one, up to the variables, is not in the file and takes no memory.
+    windowsSection(SectionPlace + 40, ".rdata", table, data - table, WindowsHead + codeFile, end - tableAt, 0x40000040)
+    windowsSection(SectionPlace + 80, ".bss", data, bss, 0, 0, 0xc0000080)
+    // In the file the code follows the headers.
+    let down = WindowsStart - WindowsHead
+    for i in WindowsStart..end {
+        image[i - down] = image[i]
+    }
+    pc = end - down
+}

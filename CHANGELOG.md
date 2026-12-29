@@ -96,6 +96,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--platform=windows/amd64` in the self-hosted compiler builds console programs for Windows, on Linux or on Windows and without an SDK, a C library or a linker. `examples/hello_cell.kd` gives a file of 4,608 bytes that imports only functions of `kernel32.dll`. The compiler itself builds for Windows, and there it writes the same bytes as on Linux.
+  - Files, standard input, arguments, the environment, clocks, `proc.run`, `proc.spawn`, `proc.exec` and `atomic` operations work. Error numbers and exit statuses are those of Linux.
+  - `par`, `chan`, `alt`, `net`, `--seal`, `--tape`, `--facts` and `--instrument=counts` stop the build with a message that names the platform. `kuda targets` lists them.
+  - `scripts/test_kudac_windows.kd` checks the files on Linux and runs the programs on Windows. See "Build for Windows on x86-64" in `kudac/standalone/README.md`.
+  - Programs for Linux and macOS have the same bytes as before.
 - `import std.collections` works in programs built by the self-hosted compiler. The maps, sets, vectors, rings, heaps, slabs and lists of the module print the same as with the Go-based compiler in the 16 programs for it in `scripts/test_kudac_collections.kd`. The self-hosted compiler used to stop with `KD2415` at the first trait. For this it now builds these forms, which `kuda check` used to accept and `kuda build` refused with `KD2415`. See "Generic types and functions" in `kudac/standalone/README.md`.
   - `trait` and `impl Trait for Type` for structs, enums, numbers, `bool` and `str`, and bounds such as `T: Area + Named`. A call goes directly to the method of the type. A type argument without an `impl` stops the build with `KD2802`, and the message names the type and the trait: `type bool does not satisfy trait bound TableKey`.
   - `const` parameters, as in `struct Ring<T, const N: usize>`, with a number, a constant or another const parameter as the argument. `@requires(N >= 1)` on a struct is checked for each type (`KD2906`).

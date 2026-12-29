@@ -1,0 +1,228 @@
+pkg main
+
+// Windows on x86-64. The code generator is the one for Linux/amd64, with the
+// same link addresses. This file holds what differs: the start and the end of
+// a program, the calls of functions in kernel32.dll, the touching of the
+// pages of a large frame and the messages of failed checks. pe.kd writes the
+// file format, and runtime/windows.kd makes the calls.
+//
+// The numbers of system calls change with each version of Windows, so a
+// program calls the functions that kernel32.dll exports. They follow the
+// convention of that system: arguments in rcx, rdx, r8, r9 and above 32 free
+// bytes of the stack, which is a multiple of 16 at the call. They keep rbx,
+// rbp, rdi, rsi and r12 to r15. All other code keeps the convention of
+// convention.kd.
+const (
+    // The first byte of the code: file offset during the build, and distance
+    // from the start of the image in memory.
+    WindowsStart: usize = 4096
+    // Windows adds pages to a stack one by one, and only when a program touches
+    // the next one.
+    StackPage: usize = 4096
+)
+
+struct ImportSite {
+    at: usize, // the 32-bit distance to the address of the function
+    id: usize,
+}
+
+var windows: bool
+
+var exitPC: usize
+
+var touchPC: usize
+
+var importNames: [128]str
+
+var importCount: usize
+
+var importSites: [256]ImportSite
+
+var importSiteCount: usize
+
+func chooseWindows() {
+    choosePlatform(false, false)
+    windows = true
+}
+
+// macOS and Windows: programs whose system calls have no Linux number.
+func foreign() -> bool {
+    return darwin || windows
+}
+
+// Call a function of kernel32.dll through the table that Windows fills.
+func importCall(name: str) {
+    var id: usize = 0
+    while id < importCount && importNames[id] != name {
+        id += 1
+    }
+    if id == importNames.len || importSiteCount == importSites.len {
+        problem("too many calls of Windows functions")
+    }
+    if id == importCount {
+        importNames[id] = name
+        importCount += 1
+    }
+    raw(b"\xff\x15")
+    importSites[importSiteCount] = ImportSite.{ at: pc, id: id }
+    importSiteCount += 1
+    int32(0)
+}
+
+// The code from position at on is written again.
+func forgetImports(at: usize) {
+    while importSiteCount != 0 && importSites[importSiteCount - 1].at >= at {
+        importSiteCount -= 1
+    }
+}
+
+// The entry point gets no arguments. runtime/windows.kd asks for them.
+func windowsEntry() {
+    pc = WindowsStart
+    let over = jump(0)
+    // End with the status in edi. Its low 8 bits count, as on Linux.
+    exitPC = pc
+    raw(b"\x40\x0f\xb6\xcf\x48\x83\xe4\xf0\x48\x83\xec\x20") // movzx ecx, dil; and rsp, -16; sub rsp, 32
+    importCall("ExitProcess")
+    // Touch each page of the next eax bytes of the stack, from the top.
+    touchPC = pc
+    raw(b"\x89\xc1\x48\x89\xe2") // mov ecx, eax; mov rdx, rsp
+    let again = pc
+    raw(b"\x81\xe9") // sub ecx, 4096
+    int32(StackPage)
+    let done = jump(2)
+    raw(b"\x48\x81\xea") // sub rdx, 4096
+    int32(StackPage)
+    raw(b"\x85\x02") // test [rdx], eax
+    branch(0, again)
+    here(done)
+    byte(0xc3)
+    here(over)
+}
+
+// Before rsp moves down by n bytes. The return address of the call that
+// comes next lies less than a page below the last byte that this touches.
+func touchStack(n: usize) {
+    if n < StackPage {
+        return
+    }
+    immediate(0, n)
+    call(touchPC)
+}
+
+// The frame of a function whose size is known after its body.
+func windowsFrame() {
+    raw(b"\x55\x48\x89\xe5\xb8") // push rbp; mov rbp, rsp; mov eax, size
+    framePatch = pc
+    int32(0)
+    call(touchPC)
+    raw(b"\x48\x29\xc4") // sub rsp, rax
+    memory(0x89, 7, true, inFrame(8))
+}
+
+// The two operations that compiled code asks from the kernel itself: end the
+// program with the status in edi, and write the four texts at rsi to standard
+// error. A text is an address and a length.
+func windowsKernel(n: usize) {
+    if n == 231 {
+        branch(0, exitPC)
+        return
+    }
+    if n != 20 {
+        problem("a system call in a program for Windows")
+    }
+    raw(b"\x48\x89\xf3\x48\x83\xe4\xf0\x48\x83\xec\x30") // mov rbx, rsi; and rsp, -16; sub rsp, 48
+    raw(b"\xb9\xf4\xff\xff\xff") // mov ecx, STD_ERROR_HANDLE
+    importCall("GetStdHandle")
+    raw(b"\x48\x89\xc6\xbf\x04\x00\x00\x00") // mov rsi, rax; mov edi, 4
+    let again = pc
+    raw(b"\x48\x89\xf1\x48\x8b\x13\x44\x8b\x43\x08") // mov rcx, rsi; mov rdx, [rbx]; mov r8d, [rbx+8]
+    raw(b"\x4c\x8d\x4c\x24\x28\x48\x83\x64\x24\x20\x00") // lea r9, [rsp+40]; and qword [rsp+32], 0
+    importCall("WriteFile")
+    raw(b"\x48\x83\xc3\x10\xff\xcf") // add rbx, 16; dec edi
+    branch(5, again)
+}
+
+// The body of a function that runtime/windows.kd declares and does not write.
+// A name with a capital letter belongs to kernel32.dll. Each parameter takes
+// 8 bytes of the block at [rbp-8], after the result.
+func windowsFunction(f: usize, name: str) -> bool {
+    if name[0] < 65 || name[0] > 90 {
+        return false
+    }
+    let n = funcs[f].args
+    var below: usize = 32
+    if n > 4 {
+        below += (n - 4) * 8
+    }
+    // The room lies in the frame, where stack budgets count it. Rounding rsp
+    // down can add 8 bytes.
+    slot(below)
+    raw(b"\x4c\x8b\x5d\xf8\x48\x83\xe4\xf0") // mov r11, [rbp-8]; and rsp, -16
+    let first = formal[funcs[f].firstArg].offset
+    for i in 4..n {
+        memory(0x8b, 0, true, inMemory(11, first + i * 8))
+        memory(0x89, 0, true, inMemory(4, i * 8))
+    }
+    let order: [4]usize = [1, 2, 8, 9]
+    for i in 0..4 {
+        if i < n {
+            memory(0x8b, order[i], true, inMemory(11, first + i * 8))
+        }
+    }
+    importCall(name)
+    if funcs[f].result != Void {
+        raw(b"\x4c\x8b\x5d\xf8\x49\x89\x03") // mov r11, [rbp-8]; mov [r11], rax
+    }
+    return true
+}
+
+// For @realtime: every function of Windows counts as one that can wait, and
+// so do the runtime functions that call one for a Linux system call.
+func entersWindows(f: usize) -> bool {
+    if !declaredIn(f, systemNS) {
+        return false
+    }
+    let s = nameOf(f)
+    return s == "sys" || s.starts_with("sys_") || (decls[funcs[f].decl].body == 0 && s[0] >= 65 && s[0] <= 90)
+}
+
+// The compiler on Windows. Its own code and its messages use only forward
+// slashes, and Windows takes both. What follows the program of `kuda run`
+// belongs to that program.
+func forwardSlashes() {
+    var last = os.argc()
+    if os.argv(1) == "run" {
+        var i: usize = 2
+        while i < last && os.argv(i).starts_with("-") {
+            if os.argv(i) == "--embed" {
+                i += 1
+            }
+            i += 1
+        }
+        if i < last {
+            last = i + 1
+        }
+    }
+    os.slashes(2, last)
+}
+
+func windowsTemporary() -> str uses /env:ro {
+    let first = os.env("TMP") ?? ""
+    if first != "" {
+        return first
+    }
+    let second = os.env("TEMP") ?? ""
+    if second != "" {
+        return second
+    }
+    return "."
+}
+
+func homeFolder() -> str uses /env:ro {
+    let home = os.env("HOME") ?? ""
+    if home == "" && os.windows() {
+        return os.env("USERPROFILE") ?? ""
+    }
+    return home
+}

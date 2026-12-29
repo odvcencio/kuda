@@ -492,11 +492,13 @@ It defaults to the host platform. Each compiler can emit all targets.
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
 ./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
+./bin/kuda build --platform=windows/amd64 -o ./hello.exe examples/hello_cell.kd
 ```
 
-The third program is for macOS on Apple Silicon. That platform has no
-threads, channels or network yet. See
-[Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
+The third program is for macOS on Apple Silicon and the fourth for Windows.
+These platforms have no threads, channels or network yet. See
+[Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon) and
+[Build for Windows on x86-64](#build-for-windows-on-x86-64).
 `./bin/kuda targets` prints the platforms and what each one leaves out.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
@@ -840,7 +842,7 @@ calc.kd:12: slice bounds out of range
 calc.kd:15: division by zero
 ~~~
 
-- On Linux/amd64 and macOS, `run` and `build -o` print the file and the line. The file is relative to
+- On Linux/amd64, macOS and Windows, `run` and `build -o` print the file and the line. The file is relative to
   the folder that holds `kuda.toml`. Without a manifest it is the last
   folder and the file name, so the image does not depend on where the
   checkout lives.
@@ -881,8 +883,8 @@ process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
 counters. Native package builds accept `--simd=auto`, the default, and
 `--simd=scalar`, which disables packed arithmetic on explicit vectors and
-the [loop optimizations](#loops-that-handle-16-bytes-per-step) on Linux/amd64
-and macOS.
+the [loop optimizations](#loops-that-handle-16-bytes-per-step) on Linux/amd64,
+macOS and Windows.
 
 ### Use vector values
 
@@ -1040,8 +1042,9 @@ if you need `run`.
 ### Limits of this version
 
 `--seal` supports package builds for Linux/amd64. For Linux/arm64 it stops
-with `--seal supports linux/amd64 only`, and for macOS with
-`--seal is not supported on darwin/arm64`. `kuda run` and the single-file driver
+with `--seal supports linux/amd64 only`, for macOS with
+`--seal is not supported on darwin/arm64`, and for Windows with the same text
+and `windows/amd64`. `kuda run` and the single-file driver
 do not accept it. If a custom library manifest supplies a runtime whose
 system-call number is not a literal, the build stops and names the function.
 
@@ -1338,6 +1341,11 @@ On macOS the compiler does not record which system call the runtime makes. It
 refuses each function of the runtime that enters the kernel, with the text
 `can block in a system call of macOS`. `clock.mono_ns`, `clock.wall_ns` and
 `os.pid` are allowed as on Linux.
+
+On Windows it refuses each function of the runtime that calls Windows, with
+the text `can block in a call of Windows`. The same three functions are
+allowed. `os.argc`, `os.argv` and `os.env` are refused, because the first use
+of one of them asks Windows for the command line and the environment.
 
 ### What the check does not prove
 
@@ -1749,8 +1757,9 @@ the recorder in a tape build.
   the tape and its output is not. `proc.run` returns the output to the
   program, so it replays in full.
 - `--tape` supports package builds for Linux/amd64. For Linux/arm64 it stops
-  with `--tape supports linux/amd64 only`, and for macOS with
-  `--tape is not supported on darwin/arm64`. `kuda run`, `kuda test` and the
+  with `--tape supports linux/amd64 only`, for macOS with
+  `--tape is not supported on darwin/arm64`, and for Windows with the same text
+  and `windows/amd64`. `kuda run`, `kuda test` and the
   single-file driver do not accept it.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The
   tape uses file descriptor 200, so `ulimit -n` must be higher than that.
@@ -2082,6 +2091,129 @@ func main() -> i32 { return down(0) as i32 }
 | `./kuda-mac build --platform=linux/amd64 -o ./kuda-linux kudac/standalone` | none | 0 |
 | `cmp bin/kuda kuda-linux` | none, if `bin/kuda` was built from this source for Linux/amd64 | 0 |
 
+## Build for Windows on x86-64
+
+`--platform=windows/amd64` writes a console program for Windows. You can build
+it on Linux or on Windows, and the bytes are the same. The build needs no
+Windows, SDK, C library or linker.
+
+```sh
+./bin/kuda build --platform=windows/amd64 -o ./hello.exe examples/hello_cell.kd
+./bin/kuda build --platform=windows/amd64 -o ./lines.exe examples/wc_script.kd
+./bin/kuda build --platform=windows/amd64 -o ./kuda.exe kudac/standalone
+```
+
+Copy the files to Windows and start them in a terminal. The third one is the
+compiler. On Windows it builds programs for Windows by default, runs tests and
+builds itself. Give the output a name that ends with `.exe`: the compiler uses
+the name after `-o` as it is.
+
+The output is a PE32+ file. `hello.exe` has 4,608 bytes. A program imports
+functions from `kernel32.dll` only, and only those that it can call. It has no
+signature, so Windows can warn about a program that came from the internet.
+To distribute a program to others, sign it.
+
+### What is missing on Windows
+
+The build stops with a message that names the feature and the platform:
+
+| Feature | Message |
+| --- | --- |
+| `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on windows/amd64` |
+| `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on windows/amd64` |
+| `--facts` and `kuda facts` | `--facts is not supported on windows/amd64`. The calls of a Windows program are not recorded, so its facts would be incomplete |
+| Names of system calls in a message about `@realtime` | `can block in a call of Windows`. See "Verify a realtime function" |
+| `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on windows/amd64`. Assertions on the other facts are checked |
+| `kuda get` on Windows | `kuda get is not supported on windows/amd64` |
+
+`atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
+input, the arguments, the environment and the clocks work. Windows on arm64
+and 32-bit Windows are not targets.
+
+### What is different on Windows
+
+- Error numbers in a program are those of Linux, for example 2 for a file that
+  does not exist. A `match` on an error code needs no change. An error of
+  Windows that has no Linux number gives 5.
+- A path can use `/` and `\`. The program passes it to Windows as UTF-16.
+  A path of 260 characters or more fails with error 36.
+- Text for the terminal is UTF-8. If other characters than ASCII look wrong,
+  enter `chcp 65001` before you start the program.
+- `os.argv` splits the command line by the rules of the C library of
+  Microsoft. `os.env` finds a name in capital or small letters.
+- The exit status keeps its low 8 bits, as on Linux. `main` that returns 256
+  gives 0.
+- The main thread has a stack of 16 MiB. A stack that overflows ends the
+  program with the status 3221225725 (`0xC00000FD`). `proc.run` and `kuda run`
+  give 139 for it, as on Linux.
+- `proc.exec` starts the other program, waits for it and exits with its
+  status, because a Windows process cannot replace its program.
+- `proc.run`, `proc.spawn` and `proc.exec` refuse a `.bat` or `.cmd` file with
+  error 8. `cmd.exe` reads the arguments of such a file by other rules, so an
+  argument could run a command.
+- `proc.run` keeps the input of the child in a file that Windows deletes when
+  it is closed. The file is in the folder that Windows gives for temporary
+  files, usually the value of `TMP`. `kuda run` and `kuda test` build their
+  program there too.
+- Windows does not replace a program that runs. While `app.exe` runs,
+  `kuda build -o app.exe` stops with `cannot create app.exe (error 13)` and
+  keeps the old file.
+- `fs.list` returns the record layout of Linux, with 0 as the inode number.
+- The program loads at a fixed address, as on Linux, and has no data for
+  another one. Windows has a setting that demands a random address for every
+  program. We did not test it, and it can stop the program from starting.
+
+We ran programs on one version of Windows only: `ver` prints 10.0.26300. The
+file declares Windows 8 as the oldest version.
+
+### Check a Windows build on Linux
+
+The suite builds programs for Windows and reads their headers, sections and
+imports. It checks that every imported name is one of the names in
+`kudac/standalone/runtime/windows.kd` and that the compiler refuses each
+feature of the table above. It runs none of the programs for Windows. It
+builds the same programs for the machine that it runs on, checks their output,
+and writes the results to `results.txt` in the folder of the second argument:
+
+```sh
+mkdir ./programs
+./bin/kuda run scripts/test_kudac_windows.kd -- ./bin/kuda ./programs
+```
+
+### Check a build on Windows
+
+1. On Linux, run the suite as above and build it for Windows:
+
+   ```sh
+   ./bin/kuda build --platform=windows/amd64 -o ./suite.exe scripts/test_kudac_windows.kd
+   ```
+
+2. Copy `suite.exe`, `kuda.exe` and the folder `programs` to Windows.
+3. On Windows, run the suite with the compiler and the folder:
+
+   ```sh
+   .\suite.exe .\kuda.exe .\programs
+   ```
+
+It prints 19 `PASS` lines in about 6 seconds and exits with status 0. The last
+line says that every result is that of Linux. It starts only the compiler and
+the programs that it built. `programs` then holds their sources and binaries,
+and you can delete it.
+
+Then run these cases by hand in the folder of the checkout, with `calc.kd` and
+`deep.kd` from [Check a build on a Mac](#check-a-build-on-a-mac):
+
+| Command | Expected output | Status |
+| --- | --- | --- |
+| `.\hello.exe` | `HELLO_KUDA_TIER1_CELL` and `15069632` | 0 |
+| `.\lines.exe LICENSE` | `LICENSE: 21 lines, 1077 bytes` | 0 |
+| `.\lines.exe missing` | `missing file: missing` | 1 |
+| `.\kuda.exe version` | `kuda` and the version, then `windows/amd64` in brackets | 0 |
+| `.\kuda.exe test calc.kd` | `PASS adds`, `calc.kd:6: assertion failed: Add(2, 2) == 5` and `FAIL adds wrongly` | 1 |
+| `.\kuda.exe run deep.kd` | none from the program | 139 |
+| `.\kuda.exe build -o rebuilt.exe kudac/standalone` | none. `rebuilt.exe` has the same bytes as `kuda.exe` | 0 |
+| `.\kuda.exe build --platform=linux/amd64 -o kuda-linux kudac/standalone` | none. The file has the same bytes as `bin/kuda` if that was built from this source for Linux/amd64 | 0 |
+
 ## Speed of Linux/amd64 programs
 
 The package compiler does five things to make Linux/amd64 programs faster.
@@ -2227,12 +2359,12 @@ twice counts twice. A division by a literal other than 0 never had a check
 and is not counted. In the compiler's own source 541 of 8,641 index checks go
 away. Of the programs in the table, matrix multiplication gains about 12% of
 its time from the proofs, the sieve about 2% and the hash nothing. The option
-works for macOS too and has no effect on Linux/arm64 output.
+works for macOS and Windows too and has no effect on Linux/arm64 output.
 
 ### Loops that handle 16 bytes per step
 
-In programs for Linux/amd64 and macOS these four loops handle 16 bytes per
-step instead of one element:
+In programs for Linux/amd64, macOS and Windows these four loops handle 16
+bytes per step instead of one element:
 
 ```kuda
 for i in 0..n { xs[i] = c }                                // fill
@@ -2359,8 +2491,9 @@ report file are skipped. You can append reports from several runs.
 
 The build stops with KD3402 and writes no output when the file is missing,
 has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on
-output for Linux/arm64. For a macOS program, make the counts with a Linux/amd64
-build, because `--instrument=counts` does not build for macOS. The form without
+output for Linux/arm64. For a macOS or Windows program, make the counts with a
+Linux/amd64 build, because `--instrument=counts` does not build for the two
+others. The form without
 `-o` (`kuda build SOURCE OUTPUT`) and `kuda run` do not accept `--pgo`.
 
 ### Speed of macOS programs
@@ -2555,7 +2688,8 @@ two through four must match byte for byte.
 ## Scope and trust
 
 This preview runs on Linux/amd64 and Linux/arm64. You can build it for macOS
-on Apple Silicon. There is no archive for macOS. The initial
+on Apple Silicon and for Windows on x86-64. There is no archive for these two.
+The initial
 seed was bootstrapped with the earlier Go-based Kuda native compiler.
 The compiler in this archive generates its parser tables in Kuda.
 Rebuilding from the packaged sources requires only the supplied ELF. A fixed

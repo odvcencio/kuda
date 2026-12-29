@@ -3,7 +3,7 @@
 `kudac/` holds the pure-Kuda compiler codebase (zero Go, zero C, zero heap allocation in the static compiler slabs). It is organized as **two cooperating layers**:
 
 1. **`kudac/` (`pkg kudac`)** — The reusable frontend, semantic checker, formatter, linter, verifier, entity-CRDT merge engine, LSP/MCP servers, and multi-target IR/backends (`native`, `wasm32`, `gopkg`, `c23`).
-2. **`kudac/standalone/` (`pkg main` + `runtime/` + `generator/`)** — The zero-dependency, self-hosting native package compiler and CLI that imports `pkg kudac` for checking, diagnostics, and tools while emitting `linux/amd64`, `linux/arm64`, and `darwin/arm64` binaries directly.
+2. **`kudac/standalone/` (`pkg main` + `runtime/` + `generator/`)** — The zero-dependency, self-hosting native package compiler and CLI that imports `pkg kudac` for checking, diagnostics, and tools while emitting `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` binaries directly.
 
 For standalone build flags, platform support, and package-size limits, see [`standalone/README.md`](standalone/README.md).
 
@@ -42,13 +42,13 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `numeric.kd`, `operand.kd`, `registers.kd`, `stack.kd`, `convention.kd`, `sequence.kd`, `machine.kd` | x86-64 code generation, precedence/condition tables, register/stack layout, ABI, scheduling |
 | `arm64.kd`, `arm64_operand.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, concurrency, and NEON vector lowering |
 | `vector.kd`, `lanes.kd`, `parallel.kd`, `authority.kd`, `realtime.kd` | Auto-vectorization, SIMD lane ops, `par`/`chan`/`alt`, capability enforcement, `@budget`/realtime checks |
-| `linux.kd`, `darwin.kd`, `macho.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
+| `linux.kd`, `darwin.kd`, `macho.kd`, `windows.kd`, `pe.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF, Mach-O & PE32+ emitters, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
 | `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `tape.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
 | `generator/` (`generate.kd`, `generate_lex.kd`, `generate_blob.kd`) | Pure-Kuda GTSV3 lexer/LR(1) parser table generator (`kuda grammar`) |
 | `runtime/modules.kd`, `runtime/grammar.kd`, `runtime/serve.kd` | Embedded `pkg kudac` glue for module resolution, grammar table loading, and LSP/MCP serving |
 | `runtime/math_str.kd` | Deterministic pure-Kuda math (`sin`/`cos`/`exp`/`log`/etc.), string, and cancellation helpers |
-| `runtime/system.kd`, `runtime/darwin.kd`, `runtime/channel.kd`, `runtime/process.kd`, `runtime/output.kd` | OS syscall shims, channels, process execution, formatting output |
+| `runtime/system.kd`, `runtime/darwin.kd`, `runtime/windows.kd`, `runtime/channel.kd`, `runtime/process.kd`, `runtime/output.kd` | OS syscall shims, channels, process execution, formatting output |
 | `runtime/tape.kd`, `runtime/tape_turns.kd`, `runtime/tape_where.kd` | Runtime execution recording, thread turns, and replay `where` index |
 
 ## Self-Hosting Fixed Point
@@ -83,6 +83,7 @@ kuda run scripts/test_kudac_collections.kd -- "$S3"
 kuda run scripts/test_kudac_vector.kd -- "$S3"
 kuda run scripts/test_kudac_codegen.kd -- "$S3"
 kuda run scripts/test_kudac_darwin.kd -- "$S3"
+kuda run scripts/test_kudac_windows.kd -- "$S3"
 kuda run scripts/test_kudac_fmt.kd -- "$S3"
 kuda run scripts/test_kudac_seal.kd -- "$S3"
 kuda run scripts/test_kudac_tape.kd -- "$S3"
