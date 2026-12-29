@@ -643,3 +643,128 @@ func fs_list(path: str, mut buf: []mut u8) -> !usize {
         }
     }
 }
+
+// A single fixed-size client area. The system STATIC class owns its window
+// procedure so no application callback crosses the Windows ABI.
+extern "windows" func CreateWindowExW(ex: usize, cls: usize, title: usize, style: usize, left: usize, top: usize, width: usize, height: usize, parent: usize, menu: usize, module: usize, param: usize) -> usize
+extern "windows" func AdjustWindowRect(rect: usize, style: usize, menu: usize) -> usize
+extern "windows" func DestroyWindow(hwnd: usize) -> usize
+extern "windows" func SetWindowTextW(hwnd: usize, title: usize) -> usize
+extern "windows" func IsWindow(hwnd: usize) -> usize
+extern "windows" func GetForegroundWindow() -> usize
+extern "windows" func GetDC(hwnd: usize) -> usize
+extern "windows" func ReleaseDC(hwnd: usize, dc: usize) -> usize
+extern "windows" func PeekMessageW(msg: usize, hwnd: usize, first: usize, last: usize, remove: usize) -> usize
+extern "windows" func TranslateMessage(msg: usize) -> usize
+extern "windows" func DispatchMessageW(msg: usize) -> usize
+extern "windows" func SetDIBitsToDevice(dc: usize, x: usize, y: usize, w: usize, h: usize, sx: usize, sy: usize, start: usize, lines: usize, pixels: usize, info: usize, usage: usize) -> usize
+extern "windows" func XInputGetState(index: usize, state: usize) -> usize
+
+var winSurface: usize
+var winWidth: usize
+var winHeight: usize
+var winHeld: [256]i32
+var winPointer: [3]i32
+
+func window_open(title: str, width: usize, height: usize, visible: bool) -> bool {
+    if winSurface != 0 || width == 0 || height == 0 || width > 16384 || height > 16384 || title.len > 4095 { return false }
+    var text: [4096]u16
+    if title.len > 0 {
+        let count = MultiByteToWideChar(65001, 8, (&title.bytes()[0]) as usize, title.len, (&text[0]) as usize, text.len-1) as u32
+        if count == 0 { return false }
+        text[count] = 0
+    }
+    let cls: [7]u16 = [83,84,65,84,73,67,0]
+    var style = 0x00ca0000usize
+    if visible { style |= 0x10000000 }
+    var rect: [4]i32 = [0,0,width as i32,height as i32]
+    if (AdjustWindowRect((&rect[0]) as usize,style,0) as u32) == 0 { return false }
+    winSurface = CreateWindowExW(0,(&cls[0]) as usize,0,style,0x80000000,0,(rect[2]-rect[0]) as usize,(rect[3]-rect[1]) as usize,0,0,GetModuleHandleW(0),0)
+    if winSurface == 0 { return false }
+    SetWindowTextW(winSurface,(&text[0]) as usize)
+    winWidth = width
+    winHeight = height
+    for i in 0..256 { winHeld[i] = 0 }
+    for i in 0..3 { winPointer[i] = 0 }
+    return true
+}
+
+func window_close() {
+    if winSurface != 0 {
+        DestroyWindow(winSurface)
+        winSurface = 0
+    }
+}
+
+// A single top-down XRGB8888 transfer. Validate the entire view before
+// passing its address to GDI. The runtime retains no pointers to it.
+func window_present(pixels: []u32) -> bool {
+    if winSurface == 0 || pixels.len != winWidth*winHeight { return false }
+    let dc = GetDC(winSurface)
+    if dc == 0 { return false }
+    var info: [10]u32
+    info[0] = 40
+    info[1] = winWidth as u32
+    info[2] = (-(winHeight as i32)) as u32
+    info[3] = 0x00200001u32
+    let lines = SetDIBitsToDevice(dc,0,0,winWidth,winHeight,0,0,0,winHeight,(&pixels[0]) as usize,(&info[0]) as usize,0)
+    ReleaseDC(winSurface,dc)
+    return (lines as u32) == (winHeight as u32)
+}
+
+// 0..255 virtual keys, then focus, character, pointer X/Y/buttons,
+// connected, XInput buttons, triggers, left XY, right XY. A tap between
+// frames survives for one poll. Never collect input outside the window.
+func window_poll(mut input: []mut i32) -> bool {
+    if winSurface == 0 || input.len < 269 { return false }
+    for i in 0..269 { input[i] = 0 }
+    var msg: [6]usize
+    let ptr = (&msg[0]) as usize
+    while (PeekMessageW(ptr,winSurface,0,0,1) as u32) != 0 {
+        let event = msg[1] as u32
+        let key = msg[2]
+        if event == 16 || event == 18 {
+            window_close()
+            return false
+        }
+        if event == 256 && key < 256 {
+            winHeld[key] = 1
+            input[key] = 1
+        } else if event == 257 && key < 256 {
+            winHeld[key] = 0
+        } else if event == 258 {
+            input[257] = key as i32
+        } else if event >= 512 && event <= 518 {
+            winPointer[0] = (msg[3] as i16) as i32
+            winPointer[1] = ((msg[3] >> 16) as i16) as i32
+            winPointer[2] = (key & 3) as i32
+            input[260] |= winPointer[2]
+        }
+        TranslateMessage(ptr)
+        DispatchMessageW(ptr)
+    }
+    if (IsWindow(winSurface) as u32) == 0 {
+        winSurface = 0
+        return false
+    }
+    if GetForegroundWindow() != winSurface {
+        for i in 0..269 { input[i] = 0 }
+        for i in 0..256 { winHeld[i] = 0 }
+        winPointer[2] = 0
+        return true
+    }
+    input[256] = 1
+    for i in 0..256 { input[i] |= winHeld[i] }
+    input[258] = winPointer[0]
+    input[259] = winPointer[1]
+    input[260] |= winPointer[2]
+    var pad: [8]u16
+    if (XInputGetState(0,(&pad[0]) as usize) as u32) == 0 {
+        input[261] = 1
+        input[262] = pad[2] as i32
+        input[263] = (pad[3] & 255u16) as i32
+        input[264] = (pad[3] >> 8) as i32
+        for j in 0..4 { input[265+j] = (pad[4+j] as i16) as i32 }
+    }
+    return true
+}
