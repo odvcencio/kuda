@@ -4222,6 +4222,20 @@ A declaration without a type takes its type from the value:
 
 A constant below zero needs a type: `const Low: i64 = -3`. Without a type, `const Low = -3` is refused with `KD2004`, because it would be the `u64` with the same bits, 18446744073709551613.
 
+A constant without a type that is a whole number stands for that number. Where a function names it, it has the whole-number type that the place asks for, as a literal has, or `i64`, or `u64` for a value above the range of `i64`. With `const B = 3` and `const C = 300`:
+
+| In a function | Result |
+|---|---|
+| `let y: i64 = -B / 2` | -1 |
+| `let z = -B` | The `i64` -3 |
+| `let f: f32 = -B` | -3.0 |
+| `-B < 0` | `true` |
+| `let w: u8 = C` | `KD2004`: `the constant C is 300, which overflows type u8` |
+| `let w: u8 = -B` | `KD2004`: `the constant B is 3, and -3 underflows unsigned type u8` |
+| `let w: u8 = C as u8` | 44, because the cast says what becomes of the number |
+
+Where a float is wanted, the constant stays a whole number and the result converts, as in a constant: with `const N = 7`, `let r: f64 = N / 2` is 3.0. The literal takes the float type there: `let r: f64 = 7 / 2` is 3.5. A constant with a written type keeps that type in a function.
+
 | Declaration | Values that it accepts |
 |---|---|
 | Integer or `bool` constant | Literals, other constants and the operators between them, such as `4 * 2 + N`, `1 << 5` or `(A \| 3) % 7`. A signed value compares and shifts as a signed number |
@@ -4258,10 +4272,9 @@ For a value that fits, a constant has the value that the same expression has in 
 
 Limits:
 
-- A constant without a type that is a whole number or a sum is a `u64`, and a suffix such as `10i32` does not change that. Write the type.
+- A constant without a type that is a whole number or a sum is a `u64` where another constant uses it, and a suffix such as `10i32` does not change that. Write the type.
 - A constant with a whole-number type fits itself to the type that a use asks for, without a range check: with `const E: i64 = -1`, `let d: u64 = E` is 18446744073709551615.
 - `%` on floats works in a function body and not in a constant.
-- In a function body a constant without a type is a `u64`, so `-B / 2` there is 9223372036854775806 for `const B = 3`. Give the constant a type, or write the expression as a constant.
 - A function body does not refuse a shift by the width of the type or more: `let x: u32 = 1 << 32` builds, and its value depends on the processor.
 
 One suite computes 121 expressions as a constant and in a function body and compares the two:

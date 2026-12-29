@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A tag with an operator in an enum without a signed type took only its first number: `enum E { A = 3 * 2, B }` had `A` = 3 and `B` = 6. The tag is computed now (6 and 7), and a tag outside the type of the enum gets `KD2003`.
   - A `bool` element of a table that negates a constant without a type, as in `[-B < 0]`, was refused with `KD2015`. It builds.
 - `kuda lsp` stopped with status 70 when the files of a package had more than 262,144 lines together.
+- A whole-number constant without a type is the number that it stands for where a function names it. It has the whole-number type that is wanted there, as a literal has, or `i64`, and a value that this type cannot hold gets `KD2004`. Before, such a constant was a `u64` in a function body, and a place with a narrower type took its low bits without a message. **Breaking** for a program that relied on one of these:
+  - With `const B = 3`: `let y: i64 = -B / 2` was 9223372036854775806 and is -1. `-B < 0` was false and is true. `let f: f32 = -B` was 18446744073709551616.0 and is -3.0. `B / -2` was refused with `KD2004` and is -1.
+  - `let z = -B` was the `u64` 18446744073709551613 and is the `i64` -3. `let n = B` is an `i64` and was a `u64`.
+  - With `const C = 300`, `let w: u8 = C` was 44. It gets `KD2004`: `the constant C is 300, which overflows type u8`. `C as u8` is still 44.
+  - `let w: u8 = -B` was 253. It gets `KD2004`, as `let w: u8 = -3` does.
 
 ### Security
 
