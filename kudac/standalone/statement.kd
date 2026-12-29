@@ -129,7 +129,12 @@ func returnValue(failed: bool) {
         return
     }
     let ret = funcs[currentFn].result
+    if ret == 0 {
+        probeReturn(failed)
+        return
+    }
     let fallible = types[ret].kind == Result
+    let expression = pos == closureStart
     var returnedResult = false
     if failed {
         if !fallible {
@@ -140,12 +145,22 @@ func returnValue(failed: bool) {
         } else {
             untypedFail()
         }
-    } else if !is("}") && !is(";") && tokens[pos].line == tokens[pos - 1].line {
+    } else if !is("}") && !is(";") && (tokens[pos].line == tokens[pos - 1].line || expression) {
+        valueReturned = true
         var desired = ret
         if fallible {
             desired = types[ret].elem
         }
+        let from = pos
         var actual = value(desired)
+        if closureOf[currentFn] != 0 && view(desired) && types[actual].kind == Array {
+            // The array can be a copy in this frame. The checker follows a
+            // written slice, but not this conversion.
+            errorAt(from, "KD3002 a closure cannot return an array as a slice: write the slice, as in table[..]")
+        }
+        if expression && desired == Void && actual != Void && actual != ret {
+            typeError(pos - 1, "no value", actual)
+        }
         if fallible && actual != ret && types[actual].kind == Result {
             widenResult(actual, ret)
             actual = ret
@@ -208,12 +223,18 @@ func localDecl() {
         if t == Void {
             errorAt(pos - 1, "KD2015 type mismatch: expected a value, found void")
         }
+        if borrowedCallable(t) && tokens[name - 1].word != "let" {
+            refuseBorrowed(name, "a var")
+        }
         coerce(actual, t)
         off = home(name, t)
         store(placeOf(off, t, 0), t)
     } else {
         if t == 0 {
             errorAt(name, "KD2018 declaration requires a type or value")
+        }
+        if borrowedCallable(t) {
+            refuseBorrowed(name, "a variable without a value")
         }
         off = home(name, t)
         if off < RegTag {
@@ -602,6 +623,12 @@ func statement() {
         if pos == tokens[decls[funcs[currentFn].decl].body].mate && ret != Void && (types[ret].kind != Result || types[ret].elem != Void) && reached() {
             errorAt(pos - 1, "a value as the last expression of a function: write return before it")
         }
+        if pos == closureLast && types[t].kind == Result {
+            errorAt(start, "KD3203 fallible result discarded: handle it, propagate it with ?, or bind it with let _ =")
+        }
+        if pos == closureLast && closureLoose && t != Void {
+            errorAt(start, "a value as the last expression of a closure: write return before it, or let _ = if nothing uses it")
+        }
         return
     }
     if take("=") {
@@ -683,9 +710,14 @@ func emitFunction(f: usize) {
     pinsLoaded = false
     factCount = 0
     takenCount = 0
-    if pos != 0 {
+    if closureOf[f] != 0 {
+        let end = closures[closureOf[f]].end
+        collectTakenIn(pos, end)
+        findStores(d, pos, end)
+        resumeAt = 0
+    } else if pos != 0 {
         collectTaken(pos)
-        findStores(d)
+        findStores(d, pos, tokens[pos].mate)
         leadingExits(f)
     }
     if shape.exact && !shape.pointer {
@@ -704,6 +736,7 @@ func emitFunction(f: usize) {
     }
     peak = frame
     eachSaved(false)
+    enterRecord(f)
     savedLimit = 0
     if decls[d].diskLimit != 0 {
         pushLimit(decls[d].diskLimit)
@@ -723,12 +756,15 @@ func emitFunction(f: usize) {
         bindArgument(f, i)
     }
     enterArguments(f)
+    enterCaptures(f)
     if arm64 && promoted {
         loadPins()
     }
     countEvent(0, 0, decls[d].name)
     if pos == 0 {
         runtimeFunction(f)
+    } else if closureOf[f] != 0 {
+        closureBody(f)
     } else {
         body()
     }
@@ -812,6 +848,7 @@ func compile() {
     }
     if wholeLibrary {
         libraryFunctions()
+        checkValues()
         checkStacks()
         if realtimed {
             measureFacts(1)
@@ -876,6 +913,7 @@ func compile() {
         }
     }
     emitFunctions()
+    checkValues()
     if !budgetsHeld {
         checkStacks()
     }
@@ -895,6 +933,7 @@ func compile() {
     for j in 0..links {
         fix(linkAt[j], funcs[linkTo[j]].offset)
     }
+    linkValues()
     if counting {
         countTable()
     }

@@ -380,7 +380,7 @@ func scanDecl() {
         }
         return
     }
-    take("linear")
+    let owned = take("linear")
     let ext = take("extern")
     if ext {
         let unit = tokens[pos].unit
@@ -474,6 +474,7 @@ func scanDecl() {
         let d = declare(k, name, 0)
         let t = newType(k)
         decls[d].ty = t
+        decls[d].owned = owned
         decls[d].attr = attrStart
         types[t].decl = d
         types[t].alignment = 0
@@ -535,17 +536,24 @@ func scanDecl() {
                 skipGroup()
                 take("mut")
             }
-            if is("(") {
-                skipGroup()
-            } else {
-                ident()
-            }
-            if take(".") {
-                ident()
-            }
-            if is("<") {
-                skipTypes()
+            if (is("?") || is("&")) && mark(pos + 1) == "func" {
                 pos += 1
+            }
+            if take("func") {
+                passCallable()
+            } else {
+                if is("(") {
+                    skipGroup()
+                } else {
+                    ident()
+                }
+                if take(".") {
+                    ident()
+                }
+                if is("<") {
+                    skipTypes()
+                    pos += 1
+                }
             }
         }
         if take("=") {
@@ -650,6 +658,14 @@ func initializer(d: usize) -> usize {
     pos = decls[d].start
     if take(":") {
         t = readType()
+    }
+    if callable(t) && decls[d].kind == Global {
+        // The entry code stores the address. See declarations.
+        decls[d].ty = t
+        initializerState[d] = 2
+        pos = saved
+        namespace = ns
+        return 0
     }
     pos = decls[d].initial
     var v: usize = 0
@@ -844,6 +860,9 @@ func declarations() {
                 t = readType()
             }
             decls[d].ty = t
+            if borrowedCallable(t) {
+                refuseBorrowed(decls[d].name, "a package variable")
+            }
             if k == Global && banked[d] {
                 if decls[d].initial != 0 {
                     errorAt(decls[d].initial, "@banked variables must be zero-initialized")
@@ -855,7 +874,7 @@ func declarations() {
                 let val = decls[d].address
                 let loc = reserve(globalBytes(d, t))
                 decls[d].address = loc
-                if init != 0 && compiled(t) {
+                if init != 0 && (compiled(t) || callable(t)) {
                     // The entry code has no frame yet, so the value must need no stack slot.
                     let before = requests
                     constantValue(d)
@@ -898,7 +917,7 @@ func formals(f: usize) {
         if funcs[f].args >= ParameterLimit {
             problem("a function with more than 32 parameters")
         }
-        if nformal >= formal.len {
+        if nformal >= formalTop {
             full(pos, nformal, "parameters")
         }
         let id = nformal
@@ -907,6 +926,9 @@ func formals(f: usize) {
         ident()
         need(":")
         formal[id].ty = resultType()
+        if mark(formal[id].name - 1) == "mut" && borrowedCallable(formal[id].ty) {
+            refuseBorrowed(formal[id].name, "a mut parameter")
+        }
         funcs[f].args += 1
         if !take(",") && !is(")") {
             syntax()
@@ -915,7 +937,7 @@ func formals(f: usize) {
 }
 
 func generics(f: usize) {
-    typeNames(funcs[f].decl)
+    typeNames(funcs[outermost(f)].decl)
     for i in 0..nparam {
         binding[i] = funcs[f].generic[i]
     }
@@ -944,7 +966,7 @@ func instance(d: usize, args: [4]usize) -> usize {
             return i
         }
     }
-    if nfunc + 1 >= funcs.len {
+    if nfunc + 1 >= firstRoutine {
         full(pos, nfunc, "functions")
     }
     let at = pos
@@ -972,7 +994,14 @@ func instance(d: usize, args: [4]usize) -> usize {
     formals(f)
     var ret = Void
     if take("->") {
+        // A row behind the result belongs to the function.
+        let row = rowless
+        rowless = true
         ret = resultType()
+        rowless = row
+        if borrowedCallable(ret) {
+            refuseBorrowed(pos - 1, "a result")
+        }
     } else if take("!") {
         ret = compound(Result, Void, 0)
     }
@@ -998,11 +1027,17 @@ func routine(ns: usize, name: str) -> usize {
 }
 
 func callFunction(f: usize) {
+    if f >= firstRoutine {
+        callAddress()
+        return
+    }
     if links == linkAt.len {
         full(pos, links, "calls")
     }
     called[f] = true
     noteEdge(f)
+    noteCalleeRow(f)
+    noteBranchCall(f)
     if !arm64 {
         byte(232)
     } else {

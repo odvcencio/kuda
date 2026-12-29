@@ -1,0 +1,1546 @@
+#!/usr/bin/env -S kuda run
+
+// Function values, closures and the function type `func(T) -> R` in the
+// package compiler. Supply the standalone compiler. Each accepted program must
+// pass `check` and must run alike in each kind of build. Each rejected program
+// must stop `check` and `build` with the given text.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs on this machine, such as an emulator. The suite then
+// also runs each program built for linux/arm64.
+var pool: [2097152]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func digits(n: u64) -> str {
+    var d: [20]u8
+    var at = d.len
+    var rest = n
+    while true {
+        at -= 1
+        d[at] = 48u8 + (rest % 10) as u8
+        rest /= 10
+        if rest == 0 {
+            break
+        }
+    }
+    return cat(d[at..].as_str(), "")
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(src: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", src]
+    return run("/usr/bin/env", args)
+}
+
+// Build src for a platform with one more option.
+func build(platform: str, option: str, src: str, out: str) -> bool uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [9]str = ["-i", "PATH=", compiler, "build", cat("--platform=", platform), option, "-o", out, src]
+    return run("/usr/bin/env", args) == 0
+}
+
+// Run a program with one more variable in its environment.
+func start(platform: str, variable: str, out: str) -> i32 uses /proc:exec {
+    if platform == "linux/arm64" {
+        emulated += 1
+        let args: [3]str = [variable, runner, out]
+        return run("/usr/bin/env", args)
+    }
+    let args: [2]str = [variable, out]
+    return run("/usr/bin/env", args)
+}
+
+// Build and run src, and compare the output and the exit status.
+func runs(name: str, src: str, platform: str, option: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let out = path("program")
+    if !build(platform, option, src, out) {
+        eprintln("FAIL {}: build {} {}\n{}", name, platform, option, text())
+        return false
+    }
+    if platform == "darwin/arm64" || platform == "linux/arm64" && runner == "" {
+        return true
+    }
+    let tape = path("tape")
+    fs.unlink(tape)
+    var rc = start(platform, if option == "--tape" {
+        cat("KUDA_RECORD=", tape)
+    } else {
+        "RUN=once"
+    }, out)
+    if rc == status && text() == want && option == "--tape" {
+        rc = start(platform, cat("KUDA_REPLAY=", tape), out)
+    }
+    if rc == status && text() == want {
+        return true
+    }
+    eprintln("FAIL {}: {} {}: status {}, expected {}; output [{}], expected [{}]", name, platform, option, rc, status, text(), want)
+    return false
+}
+
+// One file, in each kind of build.
+func works(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("app.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}\n{}", name, text())
+        return false
+    }
+    let options: [7]str = ["--simd=auto", "--simd=scalar", "--mir", "--mir=verify", "--proof-opt=off", "--tape", "--pprof"]
+    for option in options {
+        if !runs(name, src, "linux/amd64", option, status, want) {
+            return false
+        }
+    }
+    let arm: [3]str = ["--simd=auto", "--mir", "--tape"]
+    for option in arm {
+        if !runs(name, src, "linux/arm64", option, status, want) {
+            return false
+        }
+    }
+    return runs(name, src, "darwin/arm64", "--simd=auto", status, want)
+}
+
+// One file, only on Linux/amd64 and Linux/arm64.
+func gives(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("app.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}\n{}", name, text())
+        return false
+    }
+    return runs(name, src, "linux/amd64", "--simd=auto", status, want) && runs(name, src, "linux/arm64", "--simd=auto", status, want)
+}
+
+// Both check and build must stop, and print the code and the reason.
+func refused(name: str, source: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("app.kd")
+    let out = path("program")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 1 || !contains(text(), code) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    if build("linux/amd64", "--simd=auto", src, out) || !contains(text(), code) || !contains(text(), reason) || fs.exists(out) {
+        eprintln("FAIL {}: build did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    return true
+}
+
+const goalProgram = """
+    pkg app
+
+    type Handler = func(req: []u8) -> i32 uses /io/stdout:wo
+
+    struct Route {
+        path: str,
+        run: Handler,
+    }
+
+    func Hello(req: []u8) -> i32 uses /io/stdout:wo {
+        println("hello")
+        return 200
+    }
+
+    func Missing(req: []u8) -> i32 uses /io/stdout:wo {
+        println("missing")
+        return 404
+    }
+
+    func Count(items: []i64, keep: &func(i64) -> bool) -> usize {
+        var n: usize = 0
+        for v in items {
+            if keep(v) {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let routes: [2]Route = [Route.{ path: "/", run: Hello }, Route.{ path: "*", run: Missing }]
+        let status = routes[0].run(b"GET /")
+        let limit: i64 = 10
+        let xs: [4]i64 = [3, 12, 40, 7]
+        let big = Count(xs[..], |v: i64| v > limit)
+        println("{status} {big}")
+        return 0
+    }
+    """
+
+const valueProgram = """
+    pkg app
+
+    enum Color { Red, Green, Blue }
+
+    struct P { a: i64, b: i64, c: i64 }
+
+    enum Fault { Bad = 3, Worse = 4 }
+
+    func (p: &P) Sum() -> i64 { return p.a + p.b + p.c }
+
+    func onColor(c: Color) -> i64 {
+        return match c {
+            Color.Red => 1,
+            Color.Green => 2,
+            Color.Blue => 3,
+        }
+    }
+
+    func maybe(x: ?i64) -> i64 { return x.unwrap_or(-1) }
+
+    func make(a: i64) -> P { return P.{ a: a, b: a + 1, c: a + 2 } }
+
+    func takeP(p: P, q: P) -> P { return P.{ a: p.a + q.a, b: p.b + q.b, c: p.c + q.c } }
+
+    func words(s: str, b: []u8, n: usize) -> str {
+        if n == 0 { return s }
+        return b.as_str()
+    }
+
+    func small(a: u8, b: i16, c: bool, d: f32, e: f64, f: u64) -> f64 {
+        var x = (a as f64) + (b as f64) + (d as f64) + e + (f as f64)
+        if c { x = x + 1000.0 }
+        return x
+    }
+
+    func many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64) -> i64 {
+        return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10
+    }
+
+    func half(a: i64) -> !i64 {
+        if a % 2 != 0 { fail 7 }
+        return a / 2
+    }
+
+
+    func none_(a: i64) { }
+
+    func arr(a: [3]i64) -> [3]i64 { return [a[2], a[1], a[0]] }
+
+    func set(p: &mut P) { p.a = 77 }
+
+    func twice(f: func(i64) -> i64, x: i64) -> i64 { return f(f(x)) }
+
+    func inc(x: i64) -> i64 { return x + 1 }
+
+    func getInc() -> func(i64) -> i64 { return inc }
+
+    struct Ops {
+        name: str,
+        color: func(Color) -> i64,
+        maybe: func(?i64) -> i64,
+        make: func(i64) -> P,
+        takeP: func(P, P) -> P,
+    }
+
+    struct Box { ops: Ops, list: [3]func(i64) -> i64 }
+
+    type Twice = func(func(i64) -> i64, i64) -> i64
+
+    func run() -> !i64 {
+        let h: func(i64) -> !i64 = half
+        let a = h(10)?
+        println("{a}")
+        if a == 6 { fail 8 }
+        return h(9)?
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let ops = Ops.{ name: "x", color: onColor, maybe: maybe, make: make, takeP: takeP }
+        println("{ops.color(.Green)} {ops.color(Color.Blue)}")
+        println("{ops.maybe(none)} {ops.maybe(some(4))}")
+        let m = ops.make(10)
+        println("{m.Sum()} {ops.make(1).b}")
+        let t = ops.takeP(m, P.{ a: 1, b: 2, c: 3 })
+        println("{t.a} {t.b} {t.c}")
+        let w = words
+        println(w("abc", b"xyz", 0))
+        println(w("abc", b"xyz", 1))
+        let s = small
+        println("{s(200, -300, true, 1.5, 2.25, 7)}")
+        let k = many
+        println("{k(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)}")
+        let ar = arr
+        let r = ar([1, 2, 3])
+        println("{r[0]} {r[1]} {r[2]}")
+        var p = m
+        let st = set
+        st(&mut p)
+        println("{p.a}")
+        println("{twice(inc, 5)}")
+        let tw: Twice = twice
+        println("{tw(inc, 6)} {tw(getInc(), 7)}")
+        println("{getInc()(8)}")
+        var box = Box.{ ops: ops, list: [inc, inc, inc] }
+        println("{box.ops.color(.Red)} {box.list[1](3)}")
+        let bp = &mut box
+        println("{bp.ops.color(.Red)} {bp.list[2](3)}")
+        bp.list[0] = getInc()
+        for f in box.list { println("{f(1)}") }
+        let sl = box.list[..]
+        println("{sl[0](sl[1](sl[2](0)))}")
+        let n = none_
+        n(3)
+        let code = match run() {
+            Result.Ok(v) => v,
+            _ => -5,
+        }
+        println("{code}")
+        let same = if p.a == 77 { inc } else { getInc() }
+        println("{same(1)}")
+        return 0
+    }
+    """
+
+const closureProgram = """
+    pkg app
+
+
+    struct P { a: i64, b: i64, c: i64 }
+
+    struct Table { ops: [3]func(i64) -> i64, name: str }
+
+    func (t: &Table) Run(i: usize, x: i64) -> i64 { return t.ops[i](x) }
+
+    func Apply(f: &func(i64) -> i64, x: i64) -> i64 { return f(x) }
+
+    func Deep(f: &func(i64) -> i64, n: usize) -> i64 {
+        if n == 0 { return f(1) }
+        return Deep(f, n - 1) + 1
+    }
+
+    func Each(xs: []i64, f: &func(usize, i64) uses /io/stdout:wo) uses /io/stdout:wo {
+        for i in 0..xs.len { f(i, xs[i]) }
+    }
+
+    func Sum(xs: []i64) -> i64 {
+        var s: i64 = 0
+        for x in xs { s += x }
+        return s
+    }
+
+    func twiceOf(k: i64, x: i64) -> i64 {
+        return Apply(|v: i64| Apply(|w: i64| w * k + v, x) + k, x + 1)
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        // Closures without captures are values.
+        let double: func(i64) -> i64 = |x: i64| x * 2
+        let sq = |x: i64| x * x
+        println("{double(4)} {sq(5)}")
+        let t = Table.{ ops: [|x: i64| x + 1, |x: i64| x + 2, |x: i64| { return x + 3 }], name: "t" }
+        println("{t.Run(0, 10)} {t.Run(1, 10)} {t.Run(2, 10)} {t.ops[2](1)}")
+        // Captures.
+        var k: i64 = 7
+        let add = |x: i64| x + k
+        k = 100
+        println("{add(1)} {Apply(add, 2)} {Deep(add, 5)}")
+        let p = P.{ a: 1, b: 2, c: 3 }
+        println("{Apply(|x: i64| x * p.b + p.c, 10)}")
+        let xs: [4]i64 = [1, 2, 3, 4]
+        let view = xs[1..3]
+        println("{Apply(|x: i64| x + Sum(view) + Sum(xs[..]), 0)}")
+        let name = "abc"
+        Each(xs[..], |i: usize, v: i64| {
+            if v % 2 == 0 {
+                println("{name} {i} {v}")
+                return
+            }
+            println("odd {v}")
+        })
+        println("{twiceOf(3, 5)}")
+        let u8v: u8 = 200
+        let i16v: i16 = -300
+        let f: f64 = 1.5
+        let g: f32 = 0.25
+        let bb = true
+        return 0
+    }
+    """
+
+const mixedProgram = """
+    pkg app
+
+    enum Fault { Low = 1, High = 2 }
+
+    struct Big { a: [12]i64, n: str }
+
+    struct Counter { hits: i64, step: i64 }
+
+    func (c: &mut Counter) Run(xs: []i64) -> i64 {
+        each(xs, |x: i64| {
+            if x > 0 { c.hits += c.step }
+        })
+        return c.hits
+    }
+
+    func each(xs: []i64, f: &func(i64)) {
+        for x in xs { f(x) }
+    }
+
+    func apply(f: &func(i64) -> i64, x: i64) -> i64 { return f(x) }
+
+    func compose(f: &func(i64) -> i64, g: &func(i64) -> i64, x: i64) -> i64 {
+        return apply(|y: i64| f(g(y)), x)
+    }
+
+    func Map<T, U>(xs: []T, out: []mut U, f: &func(T) -> U) {
+        for i in 0..xs.len { out[i] = f(xs[i]) }
+    }
+
+    func Fold<T, A>(xs: []T, start: A, f: &func(A, T) -> A) -> A {
+        var acc = start
+        for x in xs { acc = f(acc, x) }
+        return acc
+    }
+
+    func Keep<T>(xs: []T, limit: T, test: &func(&T, &T) -> bool) -> usize {
+        var n: usize = 0
+        let count = &mut n
+        for x in xs {
+            let hit = |y: T| test(&y, &limit)
+            if hit(x) { *count += 1 }
+        }
+        return n
+    }
+
+    func risky(x: i64) -> i64 ! Fault {
+        if x < 0 { fail Fault.Low }
+        if x > 100 { fail Fault.High }
+        return x
+    }
+
+    func pass(f: &func(i64) -> i64) -> i64 { return f(10) }
+
+    func choose(x: i64, k: i64) -> i64 {
+        let r = risky(x)
+        let f = match r {
+            Result.Ok(v) => pass(|y: i64| y + k + v),
+            Fault.Low => 200,
+            Fault.High => pass(|y: i64| y - k),
+        }
+        let g = |y: i64| y * k
+        let h = |y: i64| y - f
+        let use = match k { 7 => g, _ => h, }
+        let a: [6]i64 = [901, 902, 903, 904, 905, 906]
+        var s: i64 = 0
+        for v in a { s += v }
+        return use(f) + s - s
+    }
+
+    func many(k: i64) -> i64 {
+        let a = k + 1
+        let b = k + 2
+        let c = k + 3
+        let d = k + 4
+        let e = k + 5
+        let f = k + 6
+        let g = k + 7
+        let h = k + 8
+        let i = k + 9
+        let j = k + 10
+        return apply(|x: i64| {
+            var s = x
+            for _n in 0..3 { s += a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10 }
+            return s
+        }, 1000)
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let xs: [5]i64 = [3, -1, 4, -5, 9]
+        var c = Counter.{ hits: 0, step: 10 }
+        println("counter {c.Run(xs[..])}")
+        let k: i64 = 3
+        println("compose {compose(|x: i64| x * k, |x: i64| x + k, 5)}")
+        var out: [5]str
+        Map(xs[..], out[..], |x: i64| if x < 0 { "neg" } else { "pos" })
+        for s in out { print("{s} ") }
+        println("")
+        let biggest = Fold(xs[..], -100, |a: i64, x: i64| if x > a { x } else { a })
+        println("fold {biggest}")
+        let total = Fold(xs[..], 0.5, |a: f64, x: i64| a + (x * k) as f64)
+        println("fold {total}")
+        println("keep {Keep(xs[..], 3, |a: &i64, b: &i64| *a >= *b)}")
+        println("choose {choose(5, 7)} {choose(-5, 7)} {choose(500, 7)}")
+        println("many {many(1)}")
+        let big = Big.{ a: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], n: "big" }
+        let twist = |i: usize| {
+            var b = big
+            b.a[i] = 100
+            return b
+        }
+        let t = twist(3)
+        println("{t.a[3]} {t.a[4]} {t.n} {big.a[3]}")
+        let maybe: ?i64 = some(6)
+        println("opt {apply(|x: i64| x + (maybe ?? 0), 1)}")
+        let table: [2]func(i64) -> i64 = [|x: i64| x + 1, |x: i64| x * 100]
+        println("table {apply(|x: i64| table[1](table[0](x)), 1)}")
+        var sum: i64 = 0
+        let s = &mut sum
+        for i in 0..5 {
+            let f = |x: i64| x * (i as i64)
+            *s += apply(f, 10)
+        }
+        println("loop {sum}")
+        let deep = |a: i64| apply(|b: i64| apply(|d: i64| a * 100 + b * 10 + d + k, 3), 2)
+        println("deep {deep(1)}")
+        let clean = |x: i64| {
+            defer { println("deferred {x}") }
+            println("body {x + k}")
+            return x
+        }
+        println("clean {clean(8)}")
+        let text = "kuda"
+        let cut = |n: usize| str.slice(text, 0, n)
+        println(cut(2))
+        return 0
+    }
+    """
+
+const layoutProgram = """
+    pkg app
+
+    type Handler = func(req: []u8) -> i32 uses
+        /io/stdout:wo
+
+    type Step = func(
+        a: i64,
+        b: i64,
+    ) -> i64
+
+    type Wide = func(str) uses /io/stdout:wo, /fs:rw
+
+    struct Page {
+        path: str,
+        run: func(req: []u8) -> i32 uses /io/stdout:wo,
+        next: ?func(i64) -> i64,
+        size: i64 = 3,
+    }
+
+    struct Holder<T> {
+        make: func(T) -> T,
+        item: T,
+    }
+
+    func (h: &Holder<T>) Get<T>() -> T {
+        return h.make(h.item)
+    }
+
+    func pick(first: bool, a: func(i64) -> i64, b: func(i64) -> i64) -> func(i64) -> i64 {
+        if first { return a }
+        return b
+    }
+
+    func each(
+        xs: []i64,
+        f: &func(i64) uses /io/stdout:wo,
+    ) uses /io/stdout:wo {
+        for x in xs {
+            f(x)
+        }
+    }
+
+    func hello(req: []u8) -> i32 uses /io/stdout:wo {
+        println("hello {}", req.len)
+        return 3
+    }
+
+    func double(x: i64) -> i64 { return x * 2 }
+
+    func triple(x: i64) -> i64 { return x * 3 }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let h: Handler = hello
+        let page = Page.{
+            path: "/",
+            run: h,
+            next: some(double),
+        }
+        let status = page.run(b"abc")
+        println("{status} {page.size}")
+        let step: Step = |a: i64, b: i64|
+            a * 10 + b
+        println("{step(4, 2)}")
+        let xs: [3]i64 = [1, 2, 3]
+        each(
+            xs[..],
+            |x: i64| {
+                let y = x * 2
+                println("each {y}")
+            },
+        )
+        each(xs[..], |x: i64| println("one {x}"))
+        each(xs[..], |x: i64| {
+            if x == 2 {
+                return
+            }
+            println("two {x}")
+        })
+        println("{pick(true, double, triple)(5)} {pick(false, double, triple)(5)}")
+        let r = pick(
+            false,
+            |x: i64| x + 1,
+            |x: i64| x + 2,
+        )(5)
+        println("{r}")
+        let box: Holder<i64> = Holder.{ make: triple, item: 14 }
+        println("{box.Get()}")
+        let next = page.next ?? triple
+        println("{next(8)}")
+        return 0
+    }
+    """
+
+const choiceProgram = """
+    pkg app
+
+    enum Fault { Low = 1, High = 2 }
+
+    func risky(x: i64) -> i64 ! Fault {
+        if x < 0 { fail Fault.Low }
+        if x > 100 { fail Fault.High }
+        return x
+    }
+
+    func inc(x: i64) -> i64 { return x + 1 }
+
+    func dec(x: i64) -> i64 { return x - 1 }
+
+    func fill(k: i64) -> i64 {
+        let a: [8]i64 = [k, k, k, k, k, k, k, k]
+        var s: i64 = 0
+        for v in a { s += v }
+        return s
+    }
+
+    func choose(x: i64, k: i64) -> i64 {
+        let r = risky(x)
+        let g = |y: i64| y * k
+        let f: &func(i64) -> i64 = match r {
+            Result.Ok(v) => g,
+            Fault.Low => inc,
+            Fault.High => dec,
+        }
+        let a: [6]i64 = [x, 902, 903, 904, 905, 906]
+        var s: i64 = 0
+        for v in a { s += v }
+        let h: &func(i64) -> i64 = if x == 5 { g } else { inc }
+        let b: [6]i64 = [x, 902, 903, 904, 905, 906]
+        for v in b { s += v }
+        let i: &func(i64) -> i64 = match x { 5 => dec, 6 => g, _ => inc, }
+        let c: [6]i64 = [x, 902, 903, 904, 905, 906]
+        for v in c { s += v }
+        let t = fill(3)
+        return f(10) * 10000 + h(20) * 100 + i(30) + (s - s) + t - t
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        println("{choose(5, 7)} {choose(-5, 7)} {choose(500, 7)} {choose(6, 7)}")
+        return 0
+    }
+    """
+
+// A function value in a tuple, and closures that take and return tuples.
+const tupleProgram = """
+    pkg main
+
+    func inc(x: i64) -> i64 { return x + 1 }
+
+    func dbl(x: i64) -> i64 { return x * 2 }
+
+    func pair(k: i64) -> (func(i64) -> i64, i64) {
+        if k == 0 {
+            return (inc, 10)
+        }
+        return (dbl, 20)
+    }
+
+    func apply(p: (func(i64) -> i64, i64)) -> i64 {
+        let (f, n) = p
+        return f(n)
+    }
+
+    struct Holder { p: (str, func(i64) -> i64) }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let (f, n) = pair(0)
+        println("a {} {}", f(1), n)
+        println("b {}", apply(pair(1)))
+        println("c {}", apply((|x: i64| x - 3, 9)))
+        let t = (|a: i64, b: i64| a * b, 2, |x: i64| x + 100)
+        let (g, m, h) = t
+        println("d {} {} {}", g(3, 4), m, h(1))
+        let k: i64 = 7
+        let lent = (|a: i64, b: i64| a * b + k)
+        println("e {}", lent(2, 3))
+        let hs: [2]Holder = [Holder.{ p: ("one", inc) }, Holder.{ p: ("two", dbl) }]
+        for x in hs {
+            let (name, op) = x.p
+            println("f {} {}", name, op(21))
+        }
+        let u: (func(i64) -> i64, func(i64, i64) -> i64) = (|x: i64| { return x - 1 }, |x: i64, y: i64| x - y)
+        let (u1, u2) = u
+        println("g {} {}", u1(1), u2(5, 9))
+        let ts: [2](i64, func(i64) -> i64) = [(1, inc), (2, dbl)]
+        for q in ts {
+            let (w, z) = q
+            println("h {} {}", w, z(5))
+        }
+        let two = |x: i64| (x, x + k)
+        let (r, s) = two(4)
+        println("i {} {}", r, s)
+        let swap = |p: (i64, bool)| { let (a, b) = p
+            return (b, a) }
+        let (b2, a2) = swap((5, true))
+        println("j {} {}", b2, a2)
+        return 0
+    }
+    """
+
+// A function value in the data of an enum, and a closure whose body is a match.
+const variantProgram = """
+    pkg main
+
+    enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }
+
+    enum Act { Stop, Run(func(i64) -> i64), Both(func(i64) -> i64, i64), Named { f: func(i64, i64) -> i64, tag: str } }
+
+    enum Opt<T> { None, Some(T) }
+
+    func inc(x: i64) -> i64 { return x + 1 }
+
+    func area(s: Shape) -> i64 {
+        return match s {
+            .Dot => 0,
+            .Circle(r) => 3 * r * r,
+            .Rect { w, h } => w * h,
+        }
+    }
+
+    func run(a: Act, x: i64) -> i64 {
+        return match a {
+            .Stop => -1,
+            .Run(f) => f(x),
+            .Both(f, n) => f(n) + f(x),
+            .Named { f, tag } => f(x, 2) + tag.len as i64,
+        }
+    }
+
+    func each(xs: []Shape, f: &func(&Shape) -> i64) -> i64 {
+        var t: i64 = 0
+        for i in 0..xs.len {
+            t += f(&xs[i])
+        }
+        return t
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let k: i64 = 5
+        println("a {} {}", run(Act.Stop, 1), run(Act.Run(inc), 1))
+        println("b {}", run(Act.Both(|x: i64| x * 10, 3), 4))
+        println("c {}", run(Act.Named.{ f: |a: i64, b: i64| a - b, tag: "abc" }, 10))
+        println("d {}", run(.Run(inc), 41))
+        let size = |s: Shape| match s {
+            .Dot => k,
+            .Circle(r) => r + k,
+            .Rect { w, h } => {
+                let half = w * h
+                half / 2 + k
+            },
+        }
+        println("e {} {} {}", size(Shape.Dot), size(Shape.Circle(2)), size(Shape.Rect.{ w: 3, h: 4 }))
+        let make = |n: i64| { if n > k { return Shape.Circle(n) }
+            return Shape.Rect.{ w: n, h: k } }
+        println("f {} {}", area(make(6)), area(make(2)))
+        let xs: [3]Shape = [Shape.Dot, Shape.Circle(1), Shape.Rect.{ w: 2, h: 2 }]
+        println("g {}", each(xs[..], |s: &Shape| area(*s) + k))
+        let o: Opt<func(i64) -> i64> = Opt.Some(inc)
+        println("h {}", match o {
+            .None => 0,
+            .Some(f) => f(8),
+        })
+        let s = Shape.Circle(4)
+        let inner = |x: i64| area(s) + x
+        println("i {}", inner(1))
+        let w = match s {
+            .Circle(r) => {
+                let add = |x: i64| x + r + k
+                let (p, q) = (add(1), add(2))
+                p * q
+            },
+            _ => 0,
+        }
+        println("j {}", w)
+        return 0
+    }
+    """
+
+// A block in the operand of an operator or of a call stores to a local that the
+// other operand reads.
+const orderProgram = """
+    pkg main
+
+    func inc(x: i64) -> i64 { return x + 1 }
+
+    func dbl(x: i64) -> i64 { return x * 2 }
+
+    func plain(x: i64) -> i64 {
+        var n = x
+        let v = n + (match x { _ => { n = 100; 1 } })
+        return v
+    }
+
+    func through(x: i64) -> i64 {
+        var f: func(i64) -> i64 = inc
+        let r = f(match x { _ => { f = dbl; x } })
+        return r * 1000 + f(x)
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        let k: i64 = 1
+        println("a {}", plain(5))
+        let f = |x: i64| {
+            var n = x
+            let v = n + (match x { _ => { n = 100; k } })
+            return v
+        }
+        println("b {}", f(5))
+        let g = |x: i64| match x { _ => { var n = x; let v = n + (match x { _ => { n = 100; k } }); v } }
+        println("c {}", g(5))
+        println("d {}", through(5))
+        return 0
+    }
+    """
+
+// A line that starts with `(` after a line that ends with a function value.
+const lineProgram = """
+    pkg main
+
+    struct S { n: i64, f: func(i64) -> i64 }
+
+    func inc(x: i64) -> i64 { return x + 1 }
+
+    func pick(k: i64) -> (func(i64) -> i64, i64) {
+        let s = S.{ n: 4, f: inc }
+        let k2 = k
+        return match k {
+            0 => {
+                let a = s.f
+                (a, 1)
+            },
+            1 => {
+                let g = inc
+                let a = g
+                (a, 2)
+            },
+            2 => {
+                let a = inc
+                (a, 3)
+            },
+            3 => {
+                let fs: [1]func(i64) -> i64 = [inc]
+                let a = fs[0]
+                (a, s.n)
+            },
+            _ => {
+                let c = |x: i64| x + k2
+                let d = c
+                (inc, d(1))
+            },
+        }
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        for i in 0..5 {
+            let (f, n) = pick(i as i64)
+            println("{} {}", f(10), n)
+        }
+        return 0
+    }
+    """
+
+const token = """
+    linear struct Token { id: i64 }
+    enum Box { Empty, Full(Token) }
+    struct Mint { make: func(i64) -> Token }
+    func mint(x: i64) -> Token { return Token.{ id: x } }
+    func spend(t: Token) -> i64 { return 1 }
+    func maybe(x: i64) -> ?i64 { if x > 2 { return some(x) } return none }
+
+    """
+
+// A function that prints, and one that computes. Each snippet can use them.
+func sample(tail: str) -> str {
+    return cat("""
+        pkg app
+        struct Task { run: func(i64) -> i64 }
+        type Op = func(i64) -> i64
+        type Loud = func(i64) uses /io/stdout:wo
+        func Say(a: i64) uses /io/stdout:wo { println("{a}") }
+        func id(x: i64) -> i64 { return x }
+        func apply(f: &func(i64) -> i64, x: i64) -> i64 { return f(x) }
+        func give(x: i64) -> i32 uses /io/stdout:wo { println("{x}"); return 0 }
+
+        """, tail)
+}
+
+// The body of main, with a local variable k that a closure can capture.
+func body(lines: str) -> str {
+    return sample(cat("func main() -> i32 uses /io/stdout:wo {\n    var k: i64 = 3\n    ", cat(lines, "\n    return give(k)\n}\n")))
+}
+
+func values() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !works("the first program", goalProgram, 0, "hello\n200 2\n") {
+        return false
+    }
+    println("PASS a handler table and a closure that captures a local")
+    if !works("kinds of values", valueProgram, 0, "2 3\n-1 4\n33 2\n11 13 15\nabc\nxyz\n910.750000\n385\n3 2 1\n77\n7\n8 9\n9\n1 4\n1 4\n2\n2\n2\n3\n5\n-5\n2\n") {
+        return false
+    }
+    println("PASS a function value takes and returns each kind of value")
+    if !works("places", sample("""
+        var hook: Op = id
+        var hooks: [3]Op
+        struct Holder<T> { make: func(T) -> T, item: T }
+        func ten(x: i64) -> i64 { return x * 10 }
+        func pick(n: i64) -> ?Op { if n == 1 { return some(ten) } return none }
+        func choose(n: i64) -> Op { if n == 1 { return ten } return id }
+        func main() -> i32 uses /io/stdout:wo {
+            let c = chan<Op>(2)
+            c <- ten
+            hooks[1] = ten
+            let list: [2]Op = [ten, id]
+            let h: Holder<i64> = Holder.{ make: ten, item: 4 }
+            println("{hook(1)} {hooks[1](2)} {list[0](3)} {h.make(h.item)} {choose(1)(5)}")
+            hook = ten
+            println("{hook(6)} {(<-c)(7)} {(pick(1) ?? id)(8)} {(pick(2) ?? id)(9)}")
+            let f = pick(1)
+            if f.has_val { println("{f.val(10)}") }
+            return 0
+        }
+        """), 0, "1 20 30 40 50\n60 70 80 9\n100\n") {
+        return false
+    }
+    println("PASS a function value in a global, an array, a generic struct, an optional, a channel and a result")
+    if !works("results", sample("""
+        enum Fault { Low = 3, High = 4 }
+        struct Pair { a: i64, b: i64, c: i64 }
+        func risky(x: i64) -> i64 ! Fault { if x < 0 { fail Fault.Low } if x > 9 { fail Fault.High } return x }
+        func swap(mut p: Pair) -> Pair { let old = p; p.a = p.c; p.c = old.a; return old }
+        func say(f: func(i64) -> i64 ! Fault, x: i64) -> i64 {
+            return match f(x) { Result.Ok(v) => v, Fault.Low => 100, Fault.High => 200, }
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{say(risky, 5)} {say(risky, -5)} {say(risky, 50)}")
+            var p = Pair.{ a: 1, b: 2, c: 3 }
+            let f: func(mut Pair) -> Pair = swap
+            let q = f(p)
+            println("{p.a} {p.b} {p.c} {q.a} {q.b} {q.c}")
+            let g: func(i64) -> i64 ! Fault = |x: i64| risky(x + 5)?
+            println("{say(g, 5)} {say(g, 1)}")
+            return 0
+        }
+        """), 0, "5 100 200\n1 2 3 1 2 3\n200 6\n") {
+        return false
+    }
+    println("PASS typed errors, a struct result and a mut parameter work as in a direct call")
+    return true
+}
+
+func forms() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !works("written forms", layoutProgram, 0, "hello 3\n3 3\n42\neach 2\neach 4\neach 6\none 1\none 2\none 3\ntwo 1\ntwo 3\n10 15\n7\n42\n16\n") {
+        return false
+    }
+    println("PASS function types and closures over more than one line")
+    let src = path("app.kd")
+    let format: [6]str = ["-i", "PATH=", compiler, "fmt", "--check", src]
+    if !save(src, cat(goalProgram, "\n")) || run("/usr/bin/env", format) != 0 {
+        eprintln("FAIL formatting the first program: [{}]", text())
+        return false
+    }
+    println("PASS the formatter leaves function types and closures as they are written")
+    if !refused("other parameters", body("let f: func(i32) -> i64 = id"), "KD2015", "expected func(i32) -> i64, found func(i64) -> i64") || !refused("other result", body("let f: func(i64) -> i32 = id"), "KD2015", "expected func(i64) -> i32, found func(i64) -> i64") || !refused("arguments", body("let f = id\n    k = f(4, 5)"), "KD2006", "") || !refused("argument", body("let f = id\n    k = f(\"a\")"), "KD2015", "") || !refused("a number", body("let f: Op = 0"), "KD2015", "") || !refused("not a function", body("k = k(4)"), "KD2015", "which is not a function") {
+        return false
+    }
+    println("PASS a function value has the parameters and the result of its type")
+    if !refused("cast to a number", body("let f = id\n    k = f as i64"), "KD2015", "") || !refused("cast from a number", body("let f = 4096u64 as Op"), "KD2015", "") || !refused("cast of a pointer", body("let t = 4096u64 as *Task\n    k = t.run(3)"), "KD2015", "") || !refused("cast of a reference", body("let t = (&k) as *Task\n    k = t.run(3)"), "KD2015", "") || !refused("arithmetic", body("let f = id + 1"), "KD2015", "") || !refused("comparison", body("let f = id\n    let g = id\n    if f == g { k = 1 }"), "KD2015", "func(i64) -> i64 == func(i64) -> i64") {
+        return false
+    }
+    println("PASS no cast and no arithmetic makes a function value")
+    return true
+}
+
+func unset() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let calls: [5]str = ["var t: Task\n    k = t.run(3)", "var list: [4]Op\n    list[1] = id\n    k = list[2](list[1](3))", "k = hook(3)", "var f: Op\n    k = f(3)", "var f: Op\n    k = apply(f, 3)"]
+    let lines: [5]u64 = [12, 13, 11, 12, 7]
+    for i, call in calls {
+        let source = cat(body(call), "var hook: Op\n")
+        let want = cat("app.kd:", cat(digits(lines[i]), ": call of a function value that is not set\n"))
+        let src = path("app.kd")
+        if !save(src, source) || !build("linux/amd64", "--simd=auto", src, path("program")) {
+            eprintln("FAIL building an unset call: [{}]", text())
+            return false
+        }
+        let rc = start("linux/amd64", "RUN=once", path("program"))
+        if rc != 70 || !contains(text(), want) {
+            eprintln("FAIL unset call {}: status {}, output [{}], expected [{}]", i, rc, text(), want)
+            return false
+        }
+        if !build("linux/arm64", "--simd=auto", src, path("program")) || !build("darwin/arm64", "--simd=auto", src, path("other")) {
+            eprintln("FAIL building an unset call for arm64: [{}]", text())
+            return false
+        }
+        if runner == "" {
+            continue
+        }
+        let arm = start("linux/arm64", "RUN=once", path("program"))
+        if arm != 70 || !contains(text(), want) {
+            eprintln("FAIL unset call {} on arm64: status {}, output [{}]", i, arm, text())
+            return false
+        }
+    }
+    println("PASS a call of a function value that is not set stops the program with its line")
+    return true
+}
+
+// Each way to call a function that prints from a main without the right.
+func rights() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let ways: [12]str = ["struct Quiet { run: func(i64) }\nfunc main() -> i32 { let q = Quiet.{ run: Say }; q.run(3); return 0 }\n", "type Quiet = func(i64)\nfunc main() -> i32 { let g: Loud = Say; let f: Quiet = g; f(3); return 0 }\n", "func call<T>(f: T) { f(3) }\nfunc main() -> i32 { call(Say); return 0 }\n", "func quiet(f: &func(i64)) { f(3) }\nfunc main() -> i32 { quiet(Say); return 0 }\n", "func quiet(f: &func(i64)) { f(3) }\nfunc main() -> i32 { let k: i64 = 4; quiet(|a: i64| println(\"{a} {k}\")); return 0 }\n", "func main() -> i32 { let f: ?func(i64) = some(Say); return 0 }\n", "func main() -> i32 { let f: [1]func(i64) = [Say]; f[0](3); return 0 }\n", "func get() -> func(i64) { return Say }\nfunc main() -> i32 { get()(3); return 0 }\n", "var hook: func(i64) = Say\nfunc main() -> i32 { hook(3); return 0 }\n", "func quiet(a: i64) { println(\"{a}\") }\nstruct Quiet { run: func(i64) }\nfunc main() -> i32 { let q = Quiet.{ run: quiet }; q.run(3); return 0 }\n", "func main() -> i32 { let g: Loud = Say; g(3); return 0 }\n", "func main() -> i32 { let g = Say; g(3); return 0 }\n"]
+    for way in ways {
+        if !refused("a hidden right", sample(way), "KD4201", "missing capability: ") {
+            return false
+        }
+    }
+    println("PASS no function value gives a right that its type or its caller does not name")
+    if !gives("named rights", sample("""
+        func helper(f: Loud) { f(3) }
+        func Outer(f: Loud) uses /io/stdout:wo { helper(f) }
+        func wide(f: func(i64) uses /io:rw) uses /io:rw { f(4) }
+        func each(f: &func(i64) uses /io/stdout:wo) uses /io/stdout:wo { f(5) }
+        func main() -> i32 uses /io/stdout:wo, /io:rw {
+            Outer(Say)
+            wide(Say)
+            each(|a: i64| println("closure {a}"))
+            return 0
+        }
+        """), 0, "3\n4\nclosure 5\n") {
+        return false
+    }
+    println("PASS a type with a row takes each function whose rights are in it")
+    return true
+}
+
+func closures() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !works("closures", closureProgram, 0, "8 25\n11 12 13 4\n8 9 13\n23\n15\nodd 1\nabc 1 2\nodd 3\nabc 3 4\n24\n") {
+        return false
+    }
+    println("PASS closures without captures are values, and closures with captures go down")
+    if !works("captures", mixedProgram, 0, "counter 30\ncompose 24\npos neg pos neg pos \nfold 9\nfold 30.500000\nkeep 3\nchoose 154 1400 21\nmany 2320\n100 5 big 4\nopt 7\ntable 200\nloop 100\ndeep 126\nclean body 11\ndeferred 8\n8\nku\n") {
+        return false
+    }
+    println("PASS closures in generic functions, in methods, in loops and in other closures")
+    if !works("choices", choiceProgram, 0, "714029 112131 92131 702310\n") {
+        return false
+    }
+    println("PASS a match and an if can choose a closure")
+    if !gives("copies", body("let f = |x: i64| x + k\n    k = 100\n    println(\"{f(1)} {apply(f, 2)} {k}\")\n    let p = &mut k\n    apply(|x: i64| { *p += x; return x }, 7)"), 0, "4 5 100\n107\n") {
+        return false
+    }
+    let writes: [5]str = ["let f = |x: i64| { k = x; return k }", "let f = |x: i64| { k += x; return k }", "var t = Task.{ run: id }\n    let f = |x: i64| { t.run = id; return x }", "let f = |x: i64| { let p = &mut k; return *p + x }", "var a: [2]i64\n    let f = |x: i64| { a[0] = x; return x }"]
+    for w in writes {
+        if !refused("a write to a capture", body(w), "KD3005", "the closure holds a copy of it") {
+            return false
+        }
+    }
+    println("PASS a closure holds copies: later changes do not show, and it cannot change them")
+    if !refused("a missing result", body("let f = |x: i64| { if x > 3 { return x } }"), "KD2016", "") || !refused("a dropped error", sample("func half(x: i64) -> !i64 { if x == 1 { fail 3 } return x }\nfunc main() -> i32 { let f = |x: i64| { half(x) }; f(1); return 0 }\n"), "KD3203", "") || !refused("a channel", body("let c = chan<i64>(1)\n    let f = |x: i64| { c <- x; }"), "KD3303", "") {
+        return false
+    }
+    println("PASS a closure returns on each path, drops no error and captures no channel")
+    let faults = "enum Low { A = 3 }\nenum High { B = 4 }\nfunc risky(x: i64) -> i64 ! Low { if x < 0 { fail Low.A } return x }\n"
+    if !refused("another error set", sample(cat(faults, "func main() -> i32 { let g: func(i64) -> i64 ! High = |x: i64| risky(x)?; return 0 }\n")), "KD3202", "") || !refused("an error of another set", sample(cat(faults, "func main() -> i32 { let g: func(i64) -> i64 ! High = |x: i64| { if x > 3 { fail Low.A } return x }; return 0 }\n")), "KD3210", "") {
+        return false
+    }
+    println("PASS a closure can fail only with the errors of its own type")
+    return true
+}
+
+// Each way to keep a closure after the function that made it has returned.
+func escapes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !refused("a result", sample("func get(k: i64) -> Op { return |x: i64| x + k }\nfunc main() -> i32 { return get(3)(4) as i32 }\n"), "KD3302", "cannot be returned") {
+        return false
+    }
+    let stored: [6]str = ["var t = Task.{ run: id }\n    t.run = |x: i64| x + k", "let t = Task.{ run: |x: i64| x + k }", "var a: [2]Op\n    a[0] = |x: i64| x + k", "hook = |x: i64| x + k", "let c = chan<Op>(1)\n    c <- |x: i64| x + k", "let c: ?Op = some(|x: i64| x + k)"]
+    for s in stored {
+        if !refused("a stored closure", cat(body(s), "var hook: Op\n"), "KD2015", "the closure names k") {
+            return false
+        }
+    }
+    println("PASS a closure with captures cannot be returned, stored or sent")
+    let types: [6]str = ["struct Bad { f: &func(i64) -> i64 }\nfunc main() -> i32 { let b = Bad.{ f: id }; return 0 }\n", "var bad: &func(i64) -> i64\nfunc main() -> i32 { return 0 }\n", "func bad() -> &func(i64) -> i64 { return id }\nfunc main() -> i32 { let f = bad(); return 0 }\n", "func main() -> i32 { let a: [1]&func(i64) -> i64 = [id]; return 0 }\n", "func main() -> i32 { let c = chan<&func(i64) -> i64>(1); return 0 }\n", "func main() -> i32 { var f: &func(i64) -> i64 = id; return 0 }\n"]
+    for t in types {
+        if !refused("a place for a borrowed function", sample(t), "KD3302", "a borrowed function (&func) cannot be") {
+            return false
+        }
+    }
+    println("PASS no field, global, result, element, channel or var has the type &func")
+    if !refused("a kept parameter", sample("var hook: Op\nfunc keep(f: &func(i64) -> i64) { hook = f }\nfunc main() -> i32 { keep(id); return 0 }\n"), "KD2015", "") || !refused("a generic struct", sample("struct Box<T> { v: T }\nfunc main() -> i32 { let k: i64 = 3; let f = |x: i64| x + k; let b: Box<&func(i64) -> i64> = Box.{ v: f }; return 0 }\n"), "KD3302", "") || !refused("a reference to a copy", body("let f = |x: i64| &k"), "KD3002", "") || !refused("a slice of a copy", sample("func main() -> i32 { let a: [3]i64 = [1, 2, 3]; let f = |x: i64| a[..]; return f(1)[1] as i32 }\n"), "KD3002", "") || !refused("a reference to a parameter", body("let f = |x: i64| &x"), "KD3002", "") {
+        return false
+    }
+    println("PASS a callee cannot keep a borrowed function, and a closure returns no reference to its copies")
+    return loans()
+}
+
+// A reference to a local cannot leave its function as the result of a call
+// through a value: the checker does not know what the function returns, so it
+// takes the result for a reference to each argument and each capture.
+func loans() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let start_ = """
+        pkg app
+        type Same = func(&i64) -> &i64
+        struct Keeper { get: Same }
+        func same(p: &i64) -> &i64 { return p }
+        func pick() -> Same { return same }
+        func ask(f: &func(i64) -> &i64) -> &i64 { return f(1) }
+        func part(p: []i64) -> []i64 { return p }
+        var hook: Same = same
+
+        """
+    let leaks: [9]str = ["func bad(f: Same) -> &i64 { let k: i64 = 3; return f(&k) }\nfunc main() -> i32 { return *bad(same) as i32 }\n", "func bad(s: &Keeper) -> &i64 { let k: i64 = 3; return s.get(&k) }\nfunc main() -> i32 { let s = Keeper.{ get: same }; return *bad(&s) as i32 }\n", "func bad() -> &i64 { let k: i64 = 3; return hook(&k) }\nfunc main() -> i32 { return *bad() as i32 }\n", "func bad() -> &i64 { let k: i64 = 3; let list: [1]Same = [same]; return list[0](&k) }\nfunc main() -> i32 { return *bad() as i32 }\n", "func bad() -> &i64 { let k: i64 = 3; return pick()(&k) }\nfunc main() -> i32 { return *bad() as i32 }\n", "func bad() -> []i64 { let k: [3]i64 = [1, 2, 3]; let f = part; let r = f(k[..]); return r }\nfunc main() -> i32 { return bad()[1] as i32 }\n", "func bad() -> &i64 { let k: i64 = 3; let p = &k; let f = |x: i64| p; return f(1) }\nfunc main() -> i32 { return *bad() as i32 }\n", "func bad() -> &i64 { let k: i64 = 3; let p = &k; return ask(|x: i64| { return p }) }\nfunc main() -> i32 { return *bad() as i32 }\n", "func bad() -> i64 { var p: []u8; arena a(64) { let m = a.alloc_zeroed(8); let f = |x: i64| m; p = f(1) } return p[0] as i64 }\nfunc main() -> i32 { return bad() as i32 }\n"]
+    for leak in leaks {
+        if !refused("a leaked reference", cat(start_, leak), "KD3002", "borrow") {
+            return false
+        }
+    }
+    println("PASS no call through a value returns a reference to a local of its caller")
+    if !gives("references that stay", """
+        pkg app
+        struct Reply { status: i64 }
+        struct Route { run: func([]u8) -> i64 }
+        func size(b: []u8) -> i64 { return b.len as i64 }
+        func serve(routes: []Route, out: &mut Reply) {
+            var buffer: [4]u8
+            buffer[0] = 3
+            let request = buffer[..]
+            out.status = routes[0].run(request)
+        }
+        func total(xs: []i64) -> i64 {
+            let k: i64 = 3
+            let r = &k
+            let add = |x: i64| x + *r
+            var s: i64 = 0
+            for x in xs { s += add(x) }
+            let last = add(s)
+            return last
+        }
+        func start(text: str, n: usize) -> str { let cut = |i: usize| text[..i]; return cut(n) }
+        func longest(names: []str, best: &func(str, str) -> str) -> str {
+            var r = names[0]
+            for n in names { r = best(r, n) }
+            return r
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var reply = Reply.{ status: 0 }
+            let routes: [1]Route = [Route.{ run: size }]
+            serve(routes[..], &mut reply)
+            let xs: [3]i64 = [1, 2, 3]
+            let names: [3]str = ["elm", "maple", "oak"]
+            println("{reply.status} {total(xs[..])}")
+            println(start(longest(names[..], |x: str, y: str| if y.len > x.len { y } else { x }), 3))
+            return 0
+        }
+        """, 0, "4 18\nmap\n") {
+        return false
+    }
+    println("PASS references that stay in their function, and numbers read through them, are accepted")
+    return true
+}
+
+// What a build with a check does when it cannot know the callee.
+func checks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let deep = "func call(f: Op) -> i64 { return f(3) }\n"
+    if !refused("a branch", sample("func main() -> i32 { let f = |x: i64| { let y = x }; par { f(1); f(2) } return 0 }\n"), "", "function value") || !refused("a branch, one call away", sample("var n: i64\nfunc bump(x: i64) -> i64 { n = x; return x }\nfunc go(f: Op) { let y = f(3) }\nfunc main() -> i32 { par { go(bump); go(bump) } return 0 }\n"), "", "function value") {
+        return false
+    }
+    println("PASS a par branch refuses a call that could reach shared state unseen")
+    if !refused("realtime", sample(cat(deep, "@realtime\nfunc Tick(f: Op) -> i64 { return call(f) }\nfunc main() -> i32 { return Tick(id) as i32 }\n")), "KD3405", "function value") || !refused("a stack budget", sample(cat(deep, "@budget(stack = 4KiB)\nfunc Tick(f: Op) -> i64 { return call(f) }\nfunc main() -> i32 { return Tick(id) as i32 }\n")), "KD8003", "function value") {
+        return false
+    }
+    let claims: [3]str = ["allocates == false", "system_calls == none", "stack_bytes_max <= 100000"]
+    for c in claims {
+        if !refused("a claim", sample(cat(deep, cat("@assert_fact(", cat(c, ")\nfunc Tick(f: Op) -> i64 { return call(f) }\nfunc main() -> i32 { return Tick(id) as i32 }\n")))), "KD3403", "calls a function value") {
+            return false
+        }
+    }
+    println("PASS @realtime, a stack budget and @assert_fact refuse what they cannot know")
+    let src = path("app.kd")
+    let facts: [6]str = ["-i", "PATH=", compiler, "facts", "--json", src]
+    if !save(src, sample(cat(deep, "func main() -> i32 { return call(id) as i32 }\n"))) || run("/usr/bin/env", facts) != 0 || !contains(text(), "\"calls_a_function_value\"") || !contains(text(), "\"stack_bytes_max\": \"unknown\"") {
+        eprintln("FAIL facts: [{}]", text())
+        return false
+    }
+    println("PASS kuda facts says unknown for a function that calls a function value")
+    return true
+}
+
+func sealed(name: str, source: str, want: bool) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("app.kd")
+    let out = path("program")
+    if !save(src, source) || !build("linux/amd64", "--seal", src, out) {
+        eprintln("FAIL sealing {}: [{}]", name, text())
+        return false
+    }
+    let cat_: [1]str = [cat(out, ".seal.json")]
+    if run("/bin/cat", cat_) != 0 || contains(text(), "\"unlink") != want {
+        eprintln("FAIL {}: expected unlink {}, got [{}]", name, want, text())
+        return false
+    }
+    let rc = start("linux/amd64", "RUN=once", out)
+    if rc != 0 || text() != "true\n" {
+        eprintln("FAIL running {}: status {}, output [{}]", name, rc, text())
+        return false
+    }
+    return true
+}
+
+func seals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let start_ = """
+        pkg app
+        struct Tool { run: func(str) -> bool uses /fs:rw }
+        func Remove(p: str) -> bool uses /fs:rw { let r = fs.unlink_checked(p); return r.err != 0 }
+        func Long(p: str) -> bool { return p.len > 3 }
+        func call(f: &func(str) -> bool uses /fs:rw, p: str) -> bool uses /fs:rw { return f(p) }
+
+        """
+    let a = "func main() -> i32 uses /fs:rw, /io/stdout:wo { let t = Tool.{ run: Remove }; let gone = t.run(\"no-such-file\"); println(\"{gone}\"); return 0 }\n"
+    let b = "func main() -> i32 uses /fs:rw, /io/stdout:wo { let t = Tool.{ run: Long }; let gone = t.run(\"no-such-file\"); println(\"{gone}\"); return 0 }\n"
+    let c = "func main() -> i32 uses /fs:rw, /io/stdout:wo { let k: i32 = 0; let ok = call(|p: str| { let r = fs.unlink_checked(p); return r.err != k }, \"no-such-file\"); println(\"{ok}\"); return 0 }\n"
+    if !sealed("a named function", cat(start_, a), true) || !sealed("a function that nothing names", cat(start_, b), false) || !sealed("a closure", cat(start_, c), true) {
+        return false
+    }
+    println("PASS the seal lists the system calls of functions that values can reach, and of no other")
+    return true
+}
+
+func library() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let root = path("project")
+    let lib = path("project/lib")
+    if fs.mkdir_all(root).err != 0 || fs.mkdir_all(lib).err != 0 || !save(path("project/kuda.toml"), "[package]\nname = \"example.com/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n") || !save(path("project/lib/lib.kd"), """
+        pkg lib
+        type Handler = func([]u8) -> i32 uses /io/stdout:wo
+        struct Route { path: str, run: Handler }
+        var hook: func([]u8) -> i32
+        func Loud(req: []u8) -> i32 uses /io/stdout:wo { println("loud {}", req.len); return 1 }
+        func Size(req: []u8) -> i32 { return req.len as i32 }
+        func Serve(routes: []Route, path: str, req: []u8) -> i32 uses /io/stdout:wo {
+            for r in routes { if r.path == path { return r.run(req) } }
+            return 404
+        }
+        func Twice(f: &func(i32) -> i32, x: i32) -> i32 { return f(f(x)) }
+        func SetHook(f: func([]u8) -> i32) { hook = f }
+        func CallHook() -> i32 { return hook(b"abc") }
+        """) || !save(path("project/main.kd"), """
+        pkg main
+        import "example.com/app/lib"
+        func mine(req: []u8) -> i32 uses /io/stdout:wo { println("mine"); return 7 }
+        func main() -> i32 uses /io/stdout:wo {
+            let routes: [2]lib.Route = [lib.Route.{ path: "/a", run: lib.Loud }, lib.Route.{ path: "/b", run: mine }]
+            let a = lib.Serve(routes[..], "/a", b"xyz")
+            let b = lib.Serve(routes[..], "/b", b"xyz")
+            println("{a} {b}")
+            let k: i32 = 5
+            println("{lib.Twice(|x: i32| x * k, 6)}")
+            lib.SetHook(lib.Size)
+            println("{lib.CallHook()}")
+            return 0
+        }
+        """) {
+        eprintln("FAIL writing the project")
+        return false
+    }
+    if check(root) != 0 {
+        eprintln("FAIL checking the project: [{}]", text())
+        return false
+    }
+    if !runs("a project", root, "linux/amd64", "--simd=auto", 0, "loud 3\nmine\n1 7\n150\n3\n") || !runs("a project", root, "linux/arm64", "--simd=auto", 0, "loud 3\nmine\n1 7\n150\n3\n") {
+        return false
+    }
+    println("PASS functions of an imported package as values, and closures passed to it")
+    return true
+}
+
+// A main with the given body, after the linear type Token and its functions.
+func minted(lines: str) -> str {
+    return sample(cat(token, cat("func main() -> i32 {\n    ", cat(lines, "\n    return 0\n}\n"))))
+}
+
+// Function values where they meet tuples, enums with data and linear values.
+func parts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !works("tuples", tupleProgram, 0, "a 2 10\nb 40\nc 6\nd 12 2 101\ne 13\nf one 22\nf two 42\ng 0 -4\nh 1 6\nh 2 10\ni 4 11\nj true 5\n") || !works("enums", variantProgram, 0, "a -1 2\nb 70\nc 11\nd 42\ne 5 7 11\nf 108 10\ng 22\nh 9\ni 49\nj 110\n") {
+        return false
+    }
+    println("PASS a function value in a tuple and in the data of an enum, and closures that give both")
+    if !works("order", orderProgram, 0, "a 6\nb 6\nc 6\nd 6010\n") || !works("lines", lineProgram, 0, "11 1\n11 2\n11 3\n11 4\n11 5\n") {
+        return false
+    }
+    println("PASS operands keep their order in a closure, and a line that starts with ( is not a call")
+    if !refused("a borrowed function in a tuple type", body("let t: (&func(i64) -> i64, i64) = (|x: i64| x + k, 1)"), "KD3302", "part of another type") || !refused("a borrowed function in a tuple", sample("func f(g: &func(i64) -> i64) { let t = (g, 1) }\nfunc main() -> i32 { f(id); return 0 }\n"), "KD3302", "part of another type") || !refused("a borrowed function in an enum", sample("enum A { X, R(&func(i64) -> i64) }\nfunc main() -> i32 { return 0 }\n"), "KD3001", "") || !refused("a borrowed function in a generic enum", sample("enum Opt<T> { None, Some(T) }\nfunc main() -> i32 { let a: Opt<&func(i64) -> i64> = Opt.None; return 0 }\n"), "KD3302", "") {
+        return false
+    }
+    if !refused("captures in a tuple", sample("func f(k: i64) -> (func(i64) -> i64, i64) { return (|x: i64| x + k, 1) }\nfunc main() -> i32 { let (g, n) = f(1); return g(n) as i32 }\n"), "KD2015", "") || !refused("captures in an enum", sample("enum A { X, R(func(i64) -> i64) }\nfunc main() -> i32 { let k: i64 = 1; let a = A.R(|x: i64| x + k); return 0 }\n"), "KD2015", "") || !refused("the wrong parameters in an enum", sample("enum A { X, R(func(i64, i64) -> i64) }\nfunc main() -> i32 { let a = A.R(id); return 0 }\n"), "KD2015", "") {
+        return false
+    }
+    if !refused("a right in a tuple", body("let t: (func(i64) -> i32, i64) = (give, 1)"), "KD4201", "") || !refused("a right in an enum", sample("enum A { X, R(func(i64) -> i32) }\nfunc main() -> i32 uses /io/stdout:wo { let a = A.R(give); return 0 }\n"), "KD4201", "") {
+        return false
+    }
+    if !refused("a match on a function value", body("let g = id\n    k = match g { _ => 1, }"), "KD2415", "a match on a value of type") || !refused("a function value as a condition", body("let g = id\n    while g { k = 1 }"), "KD2020", "") {
+        return false
+    }
+    println("PASS a tuple and an enum refuse a borrowed function, captures and rights that the type lacks")
+    if !refused("a slice of a local in a tuple", body("let f = |x: i64| { let a: [2]i64 = [x, x]; return (a[..], 1) }"), "KD3002", "") || !refused("a slice of a local in an enum", sample("enum V { N, S([]i64) }\nfunc main() -> i32 { let f = |x: i64| { let a: [2]i64 = [x, x]; return V.S(a[..]) }; return 0 }\n"), "KD3002", "") || !gives("a copied array in a tuple", body("let f = |x: i64| { let a: [2]i64 = [x, x]; return (a, 1) }\n    let (a, n) = f(4)\n    k = a[1] + n"), 0, "5\n") {
+        return false
+    }
+    println("PASS a closure returns no slice of its own locals in a tuple or an enum")
+    let calls: [6]str = ["let make = mint\n    let t = make(1)", "let make = |x: i64| mint(x)\n    let t = make(1)", "let make: func(i64) -> Token = mint\n    make(1)", "let m = Mint.{ make: mint }\n    let t = m.make(1)", "let make = |x: i64| (mint(x), x)\n    let (t, n) = make(1)", "let list: [1]func(i64) -> Token = [mint]\n    let t = list[0](1)"]
+    for lines in calls {
+        if !refused("a linear result that stays", minted(lines), "KD3101", "") {
+            return false
+        }
+    }
+    if !refused("a linear value in a captured enum", minted("let b = Box.Full(mint(1))\n    let f = |x: i64| { match b { .Full(t) => { spend(t) }, .Empty => {}, }\n        return x }"), "KD3303", "") || !refused("an optional result without a test", minted("let f = |x: i64| maybe(x)\n    let r = f(1)\n    return r.val as i32"), "KD2017", "") || !gives("a linear result that is spent", minted("let make = |x: i64| mint(x)\n    let t = make(1)\n    return spend(t) as i32"), 1, "") {
+        return false
+    }
+    println("PASS a linear or an optional result of a function value has the rules of a named call")
+    let proof = "@constant_time\nfunc f(g: func(u64) -> u64, x: u64) -> u64 { return g(x) }\nfunc flip(x: u64) -> u64 { return x ^ 5 }\nfunc main() -> i32 { return f(flip, 3) as i32 }\n"
+    if !refused("a function value in @constant_time", sample(proof), "KD4401", "calls through a function value") {
+        return false
+    }
+    println("PASS @constant_time refuses a call that it cannot read")
+    let src = path("app.kd")
+    if !save(src, variantProgram) || !build("windows/amd64", "--simd=auto", src, path("program")) {
+        eprintln("FAIL function values for windows/amd64: {}", text())
+        return false
+    }
+    println("PASS a Windows program with function values builds")
+    return true
+}
+
+// A closure passed down 10000 levels costs each level only the space for the
+// parameter: the record stays with the function that made it.
+func depth() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !gives("depth", """
+        pkg app
+        var low: u64
+        func deep(f: &func(i64) -> i64, n: usize) -> i64 uses /unsafe/raw_mem_read:ro {
+            var x: i64 = n as i64
+            if n == 0 { low = (&x as *i64) as u64; return f(x + 1) }
+            return deep(f, n - 1) + (x - n as i64) + 1
+        }
+        func top(f: &func(i64) -> i64) -> u64 uses /unsafe/raw_mem_read:ro {
+            let a = deep(f, 0)
+            let first = low
+            let b = deep(f, 10000)
+            assert(b == a + 10000)
+            return first - low
+        }
+        func main() -> i32 uses /io/stdout:wo, /unsafe/raw_mem_read:ro {
+            let k: i64 = 41
+            println("{top(|x: i64| x + k) / 10000 <= 64}")
+            return 0
+        }
+        """, 0, "true\n") {
+        return false
+    }
+    println("PASS a closure passed down 10000 levels takes at most 64 bytes per level")
+    return true
+}
+
+var state: u64
+
+func roll(n: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state % n
+}
+
+// One function with parameters of types that the seed chooses, a closure with
+// captures of these types, and calls of both in three ways: by name, through a
+// function value and through a borrowed function.
+func generated(seed: u64) -> str {
+    state = seed * 2654435761 + 88172645463325252
+    let kinds: [7]str = ["i64", "u8", "f64", "str", "Pair", "bool", "[3]i32"]
+    let exprs: [7]str = ["p$", "(p$ as i64) * 3", "(p$ * 4.0) as i64", "p$.len as i64", "p$.a * p$.c - p$.b", "if p$ { 17 } else { 4 }", "(p$[0] - p$[2]) as i64"]
+    let samples: [7]str = ["-41", "250", "2.75", "\"maple\"", "Pair.{ a: 7, b: 100, c: 9 }", "true", "[5, 6, 71]"]
+    let count = 1 + roll(8)
+    var params = ""
+    var kindList = ""
+    var sum = ""
+    var args = ""
+    for i in 0..count {
+        let k = roll(7) as usize
+        let name = digits(i)
+        let comma = if i == 0 {
+            ""
+        } else {
+            ", "
+        }
+        params = cat(params, cat(comma, cat("p", cat(name, cat(": ", kinds[k])))))
+        kindList = cat(kindList, cat(comma, kinds[k]))
+        args = cat(args, cat(comma, samples[k]))
+        sum = cat(sum, cat("    s = s * 31 + (", cat(named(exprs[k], name), ")\n")))
+    }
+    var held = ""
+    var captured = ""
+    for i in 0..1 + roll(7) {
+        let k = roll(7) as usize
+        let name = digits(20 + i)
+        held = cat(held, cat("    let p", cat(name, cat(": ", cat(kinds[k], cat(" = ", cat(samples[k], "\n")))))))
+        captured = cat(captured, cat("        s = s * 31 + (", cat(named(exprs[k], name), ")\n")))
+    }
+    var out = "pkg app\nstruct Pair { a: i64, b: i64, c: i64 }\n"
+    out = cat(out, cat("func work(", cat(params, cat(") -> i64 {\n    var s: i64 = 1\n", cat(sum, "    return s\n}\n")))))
+    out = cat(out, cat("func lend(f: &func(", cat(kindList, cat(") -> i64) -> i64 { return f(", cat(args, ") }\n")))))
+    out = cat(out, cat("func main() -> i32 uses /io/stdout:wo {\n    var bad = 0\n", held))
+    out = cat(out, cat("    let direct = work(", cat(args, ")\n    let value = work\n")))
+    out = cat(out, cat("    if value(", cat(args, ") != direct { bad += 1 }\n    if lend(work) != direct { bad += 2 }\n")))
+    out = cat(out, cat("    var s = direct\n", captured))
+    out = cat(out, cat("    let body = |", cat(params, cat("| {\n        var s = work(", cat(names(count), cat(")\n", cat(captured, "        return s\n    }\n")))))))
+    out = cat(out, cat("    if body(", cat(args, ") != s { bad += 4 }\n    if lend(body) != s { bad += 8 }\n    println(\"{bad}\")\n    return 0\n}\n")))
+    return out
+}
+
+func named(expr: str, name: str) -> str {
+    var out = ""
+    for c in expr {
+        let one: [1]u8 = [c]
+        out = cat(out, if c == 36u8 {
+            name
+        } else {
+            one[..].as_str()
+        })
+    }
+    return out
+}
+
+func names(count: u64) -> str {
+    var out = ""
+    for i in 0..count {
+        out = cat(out, cat(if i == 0 {
+            "p"
+        } else {
+            ", p"
+        }, digits(i)))
+    }
+    return out
+}
+
+func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    for seed in 1..41 {
+        let keep = used
+        if !gives("a generated program", generated(seed as u64), 0, "0\n") {
+            return false
+        }
+        used = keep
+    }
+    println("PASS 40 generated programs: a call by name and calls through values agree")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return values() && forms() && unset() && rights() && closures() && escapes() && checks() && seals() && library() && parts() && depth() && programs()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_funcval path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-funcval.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok {
+        eprintln("FAIL function value suite, last output [{}]", last)
+    }
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

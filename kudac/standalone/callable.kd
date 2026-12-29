@@ -1,0 +1,700 @@
+pkg main
+
+import kudac
+
+// Function types: `func(T, mut U) -> R uses /path:mode`. A function value is
+// the address of its code. A borrowed function, `&func(T) -> R`, is the
+// address of a record: the address of the code, then the values that a
+// closure has captured. See closure.kd for closures and through.kd for calls.
+//
+// Two types with the same parameters, the same result and the same rights are
+// one type: signatures[] holds each once, and the length of the type is its
+// number there.
+const (
+    Callable: usize = 33
+    SignatureLimit: usize = 4096
+    // Different rights that one program can name in its rows.
+    RightLimit: usize = 256
+)
+
+struct Signature {
+    first: usize, // its parameters in signaturePart: 2 * type, plus 1 for mut
+    count: usize,
+    result: usize,
+    row: usize,
+    routine: usize, // how a call passes the arguments, see signatureRoutine
+}
+
+var signatures: [4096]Signature
+
+var signatureCount: usize = 1
+
+var signaturePart: [32768]usize
+
+var partCount: usize
+
+// One entry of a row, or a built-in operation such as net.dial. An operation
+// has no path: its resource and its access stand here as requireUse gets them.
+struct Right {
+    path: str,
+    mode: str,
+    operation: bool,
+}
+
+var rights: [256]Right
+
+var rightCount: usize
+
+var rightsLost: bool
+
+// A row is a set of rights in the order of their numbers. Row 0 is empty.
+struct Row {
+    first: usize,
+    count: usize,
+}
+
+var rows: [8192]Row
+
+var rowCount: usize = 1
+
+var rowRight: [65536]usize
+
+var rowSlots: usize
+
+// Set while a type is read whose `uses` belongs to what surrounds it: the
+// result of a function declaration, or a part of another function type.
+var rowless: bool
+
+func callable(t: usize) -> bool {
+    return types[t].kind == Callable
+}
+
+// `&func(...)` and `&mut func(...)`.
+func lentCallable(t: usize) -> bool {
+    return types[t].kind == Ref && types[types[t].elem].kind == Callable
+}
+
+// `&func(...)`: the function can be a closure in the frame of a caller.
+func borrowedCallable(t: usize) -> bool {
+    return lentCallable(t) && types[t].length == 0
+}
+
+func signatureOf(t: usize) -> usize {
+    if types[t].kind == Ref {
+        return types[types[t].elem].length
+    }
+    return types[t].length
+}
+
+// --- Rows ---
+func rightNumber(path: str, mode: str, operation: bool) -> usize {
+    for i in 0..rightCount {
+        if rights[i].path == path && rights[i].mode == mode && rights[i].operation == operation {
+            return i
+        }
+    }
+    if rightCount == rights.len {
+        // Only a program with function values asks for them. See checkValues.
+        rightsLost = true
+        return rightCount - 1
+    }
+    rights[rightCount] = Right.{ path: path, mode: mode, operation: operation }
+    rightCount += 1
+    return rightCount - 1
+}
+
+// Sort the rights in list and return the number of their row.
+func rowOf(list: []mut usize) -> usize {
+    var n: usize = 0
+    for i in 0..list.len {
+        let x = list[i]
+        var j = n
+        while j > 0 && list[j - 1] > x {
+            j -= 1
+        }
+        if j > 0 && list[j - 1] == x {
+            continue
+        }
+        var k = n
+        while k > j {
+            list[k] = list[k - 1]
+            k -= 1
+        }
+        list[j] = x
+        n += 1
+    }
+    if n == 0 {
+        return 0
+    }
+    for i in 1..rowCount {
+        if rows[i].count != n {
+            continue
+        }
+        var same = true
+        for j in 0..n {
+            if rowRight[rows[i].first + j] != list[j] {
+                same = false
+            }
+        }
+        if same {
+            return i
+        }
+    }
+    if rowCount == rows.len || n > rowRight.len - rowSlots {
+        full(pos, rowCount, "different uses rows")
+    }
+    rows[rowCount] = Row.{ first: rowSlots, count: n }
+    for j in 0..n {
+        rowRight[rowSlots + j] = list[j]
+    }
+    rowSlots += n
+    rowCount += 1
+    return rowCount - 1
+}
+
+// The entries after the word uses. The path is the text of the source, as the
+// checker reads it. In a list of parameters or fields a comma also ends the
+// type, and only an entry starts with a slash.
+func readRow() -> usize {
+    var list: [64]usize
+    var n: usize = 0
+    while true {
+        if !is("/") {
+            syntax()
+        }
+        let from = tokens[pos].from
+        pos += 1
+        while tokens[pos].from == tokens[pos - 1].to && word() != "" && !is(":") && !is(",") && !is(";") && !is("{") && !is(")") && !is("}") && !is("|") && !is("=") {
+            pos += 1
+        }
+        let path = storage[from..tokens[pos - 1].to].as_str()
+        var mode = "ro"
+        if take(":") {
+            mode = ident()
+        }
+        if n == list.len {
+            problem("a uses row with more than 64 entries")
+        }
+        if mode != "none" {
+            list[n] = rightNumber(path, mode, false)
+            n += 1
+        }
+        if !is(",") || mark(pos + 1) != "/" {
+            break
+        }
+        pos += 1
+    }
+    return rowOf(list[0..n])
+}
+
+func modeBits(mode: str) -> u32 {
+    return kudac.sema_mode_bits(mode.bytes(), 0, mode.len as u32)
+}
+
+// A path covers itself and what lies below it.
+func pathCovers(have: str, need: str) -> bool {
+    if have == need {
+        return true
+    }
+    if have.len >= need.len || !need.starts_with(have) {
+        return false
+    }
+    return need[have.len] == ByteSlash || (have.len != 0 && have[have.len - 1] == ByteSlash)
+}
+
+// Whether the row entry `have` allows `need`. The rule for an operation is the
+// one of declares, and that for an entry the one of the checker.
+func rightCovers(have: usize, need: usize) -> bool {
+    if have == need {
+        return true
+    }
+    let h = rights[have]
+    let n = rights[need]
+    if h.operation {
+        return false
+    }
+    if !n.operation {
+        return pathCovers(h.path, n.path) && kudac.sema_mode_covers(modeBits(h.mode), modeBits(n.mode))
+    }
+    if n.path == "net" {
+        if h.path == "/net" {
+            return kudac.NetworkAllows("", h.mode, n.mode)
+        }
+        if h.path == "/net/tcp" {
+            return kudac.NetworkAllows("tcp", h.mode, n.mode)
+        }
+        return h.path == "/net/udp" && kudac.NetworkAllows("udp", h.mode, n.mode)
+    }
+    if n.path == "io" {
+        if h.path != join("/io/", n.mode, "") {
+            return false
+        }
+        return h.mode == "ctl" || h.mode == "rw" || (n.mode == "stdin" && h.mode == "ro") || (n.mode != "stdin" && h.mode == "wo")
+    }
+    if n.path == "proc" && n.mode == "fork" {
+        return h.mode == "ctl" && (h.path == "/proc" || h.path == "/proc/fork")
+    }
+    if h.path != join("/", n.path, "") {
+        return false
+    }
+    return h.mode == "ctl" || h.mode == n.mode || (n.path != "proc" && h.mode == "rw")
+}
+
+func rowCovers(row: usize, need: usize) -> bool {
+    for i in 0..rows[row].count {
+        if rightCovers(rowRight[rows[row].first + i], need) {
+            return true
+        }
+    }
+    return false
+}
+
+// A right in row a that row b does not cover, plus one, or 0.
+func beyondRow(a: usize, b: usize) -> usize {
+    if a == b {
+        return 0
+    }
+    for i in 0..rows[a].count {
+        let need = rowRight[rows[a].first + i]
+        if !rowCovers(b, need) {
+            return need + 1
+        }
+    }
+    return 0
+}
+
+// The row that a declaration writes, plus one. 0 stands for one not read yet.
+var declaredRow: [32768]usize
+
+func rowOfDecl(d: usize) -> usize {
+    if declaredRow[d] != 0 {
+        return declaredRow[d] - 1
+    }
+    declaredRow[d] = 1
+    let saved = pos
+    let end = decls[d].body
+    pos = decls[d].start
+    if end == 0 || decls[d].kind != Function {
+        pos = saved
+        return 0
+    }
+    if is("<") {
+        skipTypes()
+        pos += 1
+    }
+    skipGroup()
+    while pos < end && !is("uses") {
+        if is("(") || is("[") {
+            skipGroup()
+        } else {
+            pos += 1
+        }
+    }
+    if pos < end {
+        pos += 1
+        declaredRow[d] = readRow() + 1
+    }
+    pos = saved
+    return declaredRow[d] - 1
+}
+
+// How a message and the name of a type show a right.
+func rightText(right: usize) -> str {
+    let r = rights[right]
+    if !r.operation {
+        return join(r.path, ":", r.mode)
+    }
+    if r.path == "io" {
+        if r.mode == "stdin" {
+            return "/io/stdin:ro"
+        }
+        return join("/io/", r.mode, ":wo")
+    }
+    if r.path == "net" {
+        return join("/net:", networkMode(r.mode), "")
+    }
+    if r.path == "proc" && r.mode == "fork" {
+        return "/proc/fork:ctl"
+    }
+    return join("/", r.path, join(":", r.mode, ""))
+}
+
+// The least mode of /net that allows an operation.
+func networkMode(name: str) -> str {
+    let modes: [4]str = ["stat", "ro", "wo", "rw"]
+    for m in modes {
+        if kudac.NetworkAllows("", m, name) {
+            return m
+        }
+    }
+    return "rw"
+}
+
+// The row entry that allows an operation. An entry stands for itself.
+func entryFor(right: usize) -> usize {
+    let r = rights[right]
+    if !r.operation {
+        return right
+    }
+    if r.path == "io" {
+        if r.mode == "stdin" {
+            return rightNumber("/io/stdin", "ro", false)
+        }
+        return rightNumber(join("/io/", r.mode, ""), "wo", false)
+    }
+    if r.path == "net" {
+        return rightNumber("/net", networkMode(r.mode), false)
+    }
+    if r.path == "proc" && r.mode == "fork" {
+        return rightNumber("/proc/fork", "ctl", false)
+    }
+    return rightNumber(join("/", r.path, ""), r.mode, false)
+}
+
+// The code of a message about a missing right. Those below /unsafe have
+// codes of their own.
+func rightCode(right: usize) -> str {
+    let code = kudac.fl_cap_code(rights[right].path)
+    if code == 0 {
+        return "KD4201 missing capability: "
+    }
+    return join("KD", numberText(code as usize), " missing capability: ")
+}
+
+// --- Types ---
+func callableType(parts: []usize, result: usize, row: usize) -> usize {
+    for s in 1..signatureCount {
+        if signatures[s].count != parts.len || signatures[s].result != result || signatures[s].row != row {
+            continue
+        }
+        var same = true
+        for i in 0..parts.len {
+            if signaturePart[signatures[s].first + i] != parts[i] {
+                same = false
+            }
+        }
+        if same {
+            return compound(Callable, 0, s)
+        }
+    }
+    if signatureCount == signatures.len || parts.len > signaturePart.len - partCount {
+        full(pos, signatureCount, "function types")
+    }
+    let s = signatureCount
+    signatureCount += 1
+    signatures[s] = Signature.{ first: partCount, count: parts.len, result: result, row: row }
+    for i in 0..parts.len {
+        signaturePart[partCount + i] = parts[i]
+    }
+    partCount += parts.len
+    return compound(Callable, 0, s)
+}
+
+func partType(s: usize, i: usize) -> usize {
+    return signaturePart[signatures[s].first + i] / 2
+}
+
+// Read a function type after the word func. The name of a parameter is there
+// for the reader of the source.
+func readCallable() -> usize {
+    let inner = rowless
+    rowless = true
+    var parts: [32]usize
+    var n: usize = 0
+    need("(")
+    while !take(")") {
+        if n == parts.len {
+            problem("a function type with more than 32 parameters")
+        }
+        var part: usize = 0
+        if take("mut") {
+            part = 1
+        }
+        if tokens[pos].kind == 1 && mark(pos + 1) == ":" {
+            pos += 2
+        }
+        let at = pos
+        let t = resultType()
+        if part == 1 && borrowedCallable(t) {
+            refuseBorrowed(at, "a mut parameter")
+        }
+        parts[n] = t * 2 + part
+        n += 1
+        if !take(",") && !is(")") {
+            syntax()
+        }
+    }
+    var result = Void
+    if take("->") {
+        let at = pos
+        result = resultType()
+        if borrowedCallable(result) {
+            refuseBorrowed(at, "a result")
+        }
+    }
+    rowless = inner
+    var row: usize = 0
+    if !inner && take("uses") {
+        row = readRow()
+    }
+    return callableType(parts[0..n], result, row)
+}
+
+// A borrowed function can lie in the frame of a function that has returned
+// when something keeps it. So only a parameter and a `let` hold one.
+func refuseBorrowed(at: usize, where: str) {
+    errorAt(at, join("KD3302 a borrowed function (&func) cannot be ", where, ": it can live in the frame of its caller. Use a func type, which holds a function that captures nothing"))
+}
+
+// The type of function d, which is not generic.
+func typeOfFunction(f: usize) -> usize {
+    let d = funcs[f].decl
+    var parts: [32]usize
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        parts[j] = p.ty * 2
+        if mark(p.name - 1) == "mut" {
+            parts[j] += 1
+        }
+    }
+    return callableType(parts[0..funcs[f].args], funcs[f].result, rowOfDecl(d))
+}
+
+// The parameters and the results of two function types are the same.
+func sameShape(a: usize, b: usize) -> bool {
+    let x = signatures[a]
+    let y = signatures[b]
+    if x.count != y.count || x.result != y.result {
+        return false
+    }
+    for i in 0..x.count {
+        if signaturePart[x.first + i] != signaturePart[y.first + i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether a value of type actual can stand where the program wants the type
+// wanted. One of them is a function type or a reference to one.
+func acceptsCallable(actual: usize, wanted: usize) -> bool {
+    if actual == 0 {
+        return true
+    }
+    if !callable(actual) && !lentCallable(actual) || !callable(wanted) && !lentCallable(wanted) {
+        return false
+    }
+    if callable(wanted) && !callable(actual) {
+        return false
+    }
+    // A change through `&mut` must leave the type of the variable as it is.
+    if types[wanted].kind == Ref && types[wanted].length == 1 {
+        return false
+    }
+    let a = signatureOf(actual)
+    let b = signatureOf(wanted)
+    return sameShape(a, b) && beyondRow(signatures[a].row, signatures[b].row) == 0
+}
+
+// Two function types that differ only in their rows.
+func refuseRow(actual: usize, wanted: usize, at: usize) {
+    if types[wanted].kind == Optional {
+        refuseRow(actual, types[wanted].elem, at)
+        return
+    }
+    if !callable(actual) && !lentCallable(actual) || !callable(wanted) && !lentCallable(wanted) {
+        return
+    }
+    let a = signatureOf(actual)
+    let b = signatureOf(wanted)
+    if !sameShape(a, b) {
+        return
+    }
+    let right = beyondRow(signatures[a].row, signatures[b].row)
+    if right != 0 {
+        errorAt(at, join(rightCode(right - 1), join("this function can use ", rightText(right - 1), ", and "), join("the type ", typeName(wanted), " does not allow it")))
+    }
+}
+
+// Whether a value of type t, or what it leads to, holds a function value. A
+// program that could write one from a number would call any address.
+var holdsStamp: [16384]usize
+
+var holdsQuery: usize
+
+func holdsCallable(t: usize) -> bool {
+    holdsQuery += 1
+    return reachesCallable(t)
+}
+
+func reachesCallable(t: usize) -> bool {
+    let k = types[t].kind
+    if k == Callable {
+        return true
+    }
+    if t <= String || holdsStamp[t] == holdsQuery {
+        return false
+    }
+    holdsStamp[t] = holdsQuery
+    if k == Union {
+        completeType(t)
+        for c in firstCase[t]..firstCase[t] + caseCount[t] {
+            for m in cases[c].first..cases[c].first + cases[c].count {
+                if reachesCallable(members[m].ty) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if k == Record || k == Tuple {
+        completeType(t)
+        for m in types[t].first..types[t].first + types[t].fields {
+            if reachesCallable(members[m].ty) {
+                return true
+            }
+        }
+        return false
+    }
+    return (k == Ref || k == View || k == Array || k == Optional || k == Result || k == Channel) && reachesCallable(types[t].elem)
+}
+
+// A cast that reads or makes a function value in another way than by its name.
+func refuseCast(from: usize, to: usize, at: usize) {
+    if from == Void {
+        errorAt(at, join("KD2015 invalid cast: void as ", typeName(to), ": this call returns nothing"))
+    }
+    let direct = callable(from) || callable(to) || lentCallable(from) || lentCallable(to)
+    if direct || ((types[from].kind == Ref || types[to].kind == Ref) && (holdsCallable(from) || holdsCallable(to))) {
+        errorAt(at, join("KD2015 invalid cast: ", typeName(from), join(" as ", typeName(to), ": a function value comes only from the name of a function or from a closure")))
+    }
+}
+
+func writeCallable(t: usize) {
+    let s = signatures[types[t].length]
+    appendText("func(")
+    for i in 0..s.count {
+        if i > 0 {
+            appendText(", ")
+        }
+        let part = signaturePart[s.first + i]
+        if part % 2 == 1 {
+            appendText("mut ")
+        }
+        writeType(part / 2)
+    }
+    appendText(")")
+    if s.result != Void {
+        appendText(" -> ")
+        writeType(s.result)
+    }
+    writeRow(s.row)
+}
+
+func writeRow(row: usize) {
+    for i in 0..rows[row].count {
+        if i == 0 {
+            appendText(" uses ")
+        } else {
+            appendText(", ")
+        }
+        let r = rights[rowRight[rows[row].first + i]]
+        appendText(r.path)
+        appendText(":")
+        appendText(r.mode)
+    }
+}
+
+func rowText(row: usize) -> str {
+    let start = written
+    writeRow(row)
+    return spellings[start..written].as_str()
+}
+
+// Step over a function type without reading it. The word func is behind pos.
+func passCallable() {
+    skipGroup()
+    if take("->") {
+        take("!")
+        passType()
+        if take("!") {
+            if is("(") {
+                skipGroup()
+            } else {
+                passType()
+            }
+        }
+    }
+    if is("uses") {
+        pos += 1
+        let _row = readRow()
+    }
+}
+
+// Match the parts of a declared function type against type t, as infer does.
+// The word func is behind pos.
+func inferCallable(t: usize) -> bool {
+    let known = callable(t)
+    let s = types[t].length
+    var same = t == 0 || known
+    var i: usize = 0
+    need("(")
+    while !take(")") {
+        take("mut")
+        if tokens[pos].kind == 1 && mark(pos + 1) == ":" {
+            pos += 2
+        }
+        var part: usize = 0
+        if known && i < signatures[s].count {
+            part = partType(s, i)
+        }
+        if !inferWhole(part) {
+            same = false
+        }
+        i += 1
+        if !take(",") && !is(")") {
+            syntax()
+        }
+    }
+    if known && i != signatures[s].count {
+        same = false
+    }
+    if take("->") {
+        var result: usize = 0
+        if known {
+            result = signatures[s].result
+        }
+        if !inferWhole(result) {
+            same = false
+        }
+    } else if known && signatures[s].result != Void {
+        same = false
+    }
+    if is("uses") {
+        pos += 1
+        let _row = readRow()
+    }
+    return same
+}
+
+// infer for a type that can be a result: `!T` or `T ! E`.
+func inferWhole(t: usize) -> bool {
+    if take("!") {
+        return infer(elementOf(Result, t)) && (t == 0 || types[t].kind == Result)
+    }
+    let from = pos
+    infer(0)
+    if !is("!") {
+        pos = from
+        return infer(t)
+    }
+    pos = from
+    let same = infer(elementOf(Result, t)) && (t == 0 || types[t].kind == Result)
+    pos += 1
+    if is("(") {
+        skipGroup()
+    } else {
+        passType()
+    }
+    return same
+}

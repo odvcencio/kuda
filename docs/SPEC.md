@@ -83,6 +83,9 @@ const_spec      = ident [ ":" type ] "=" expr [ ";" ] ;
 global_decl     = "var" ( "(" { var_spec } ")" | var_spec ) [ ";" ] ;
 var_spec        = ident ( ":" type [ "=" expr ] | "=" expr ) [ ";" ] ;
 
+func_type       = "func" "(" [ func_param { "," func_param } [ "," ] ] ")" [ "->" type ] ;
+func_param      = [ ident ":" ] [ "mut" ] type ;
+
 enum_decl       = "enum" ident [ type_params ] [ ":" primitive_type ] "{" { enum_variant [ "," ] } "}" ;
 enum_variant    = { attribute } ident [ "(" int_lit ")" | "(" type_list ")" | "{" { field_decl [ "," ] } "}" | "=" non_block_expr ] ;
 
@@ -151,6 +154,35 @@ slice. The usual lifetime, capability and parallel access checks apply
 as for `for item in collection.Items()`. Arrays, slices, strings and
 ranges keep their built-in iteration rules.
 
+#### Function types and closures
+
+`func(T, U) -> R` is the type of a function. Its value is the address of a
+function: the name of a function, or a closure that names no local variable. It
+can stand in each place where a type can, also in a tuple and in the data of an
+enum. `&func(T, U) -> R` is a borrowed
+function. It also holds a closure with the values that it captured, and can
+stand only in a parameter, a `let` and a capture (`KD3302`).
+
+A `uses` row belongs to a function type only in a parameter, in a field, in a
+variable with a type, and in a `type` alias. In a parameter and in a field the
+row has one entry. A tuple and the parentheses of an enum variant take an alias. In `func F() -> func(i64) uses /io/stdout:wo` the row belongs
+to `F`. `func(T) -> R ! E` is a function that can fail with `E`.
+
+A function converts to a function type if the parameters, their `mut` and the
+result are the same (`KD2015`), and if the rights of the function are in the row
+of the type (`KD4201`). A call through a value needs the row of the type. A
+function type starts unset. A call of an unset value stops the program with
+status 70.
+
+A closure `|x: T| expression` or `|x: T| { ... }` copies the variables that it
+names, at the place where it is written. It cannot change a copy (`KD3005`),
+return a reference to one (`KD3002`), or capture a linear value (`KD3303`). A
+closure with captures cannot be returned (`KD3302`) or stored (`KD2015`).
+
+A linear or an optional result of a call through a value has the rules of a call
+by name (`KD3101`, `KD2017`). A `@constant_time` function cannot make or reach
+such a call (`KD4401`).
+
 ### 2.3 Operator Precedence (Lowest `1` to Highest `13`)
 
 | Prec | Category | Operators | Associativity |
@@ -195,6 +227,7 @@ function `fmod` gives it. `x % 0.0` is not a number.
 | Physical Units | `Duration`, `Bytes`, `Money` | `8 B` | `8 B` | Nominal types preventing raw-scalar unit mixups |
 | `simd128` Values | `vec4f`, `vec4i`, `vec16u8`, `mat4f` | `16 B` (`mat4f=64 B`) | `16 B` (`mat4f=64 B`) | 16-byte aligned; lowers to WASM `v128` & C23 GNU vectors / AVX2 |
 | Slices & Strings | `str`, `[]T`, `[]mut T` | `16 B` (`{ptr, len}`) | `8 B` (`{ptr, len}`) | Never reallocate implicitly; `[]mut T` lowers to `T * restrict` |
+| Functions | `func(T) -> R`, `&func(T) -> R` | `8 B`, `8 B` | not supported | `func` starts unset; `&func` holds a closure and its captures by reference |
 | Linear & Index Handles | `Fid`, `Idx<T>`, `Arena`, `chan<T>` | `4 B`, `4 B`, `24 B`, `8 B` | `4 B`, `4 B`, `12 B`, `4 B` | `Fid` & `Idx<T>` use `0xffff_ffff` niche so `?Fid` / `?Idx<T>` = `4 B` |
 | Sum & Result Types | `enum E : u8 { ... }`, `?T`, `!T` (`T ! E`) | Unboxed inline | Unboxed inline | Exhaustive `match`; `return v;` wraps success, `fail e;` exits error |
 

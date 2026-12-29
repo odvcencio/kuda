@@ -182,4 +182,6 @@ Automation lives in `build.kd` and `scripts/*.kd`.
 | Text from parts | One call or loop for each part: a digit writer, a `put` helper, `text.FormatU64` and a copy | `format(line[..], "{host}:{port}")`, then `.has_val` or `??` for a buffer that is too small | `stdlib/https.kd`, `stdlib/http.kd` |
 | Failed checks | `assert(ok)` that says nothing about the values | `assert(n == 4, "{n} of 4 rows")`, `panic("{n} is odd")` | `kudac/standalone/README.md` |
 | Overflow / I/O | Silently dropping bytes or ignoring short `write()` | Set `pprofOverflow = true`, refuse corrupt output, unlink partial file, print to stderr | `kudac/standalone/runtime/pprof.kd` |
+| Functions as arguments | A one-method struct such as `OrderI64` for each order | `less: &func(a: &T, b: &T) -> bool` and a closure at the call. Not inside `kudac/`, which the last release must build | `stdlib/sort.kd` (`SortWith`), `stdlib/collections.kd` (`TableEach`) |
+| Handlers in a table | `match` on a name in each dispatcher | A field `run: func([]u8) -> i32 uses /io/stdout:wo` | `kudac/standalone/README.md`, "Function values and closures" |
 | Repo scripts | Adding `run.sh`, `Makefile`, or Go helper tools | `kuda run scripts/*.kd`, `build.kd`, verified by `scripts/check_policy.kd` | `scripts/check_policy.kd` |

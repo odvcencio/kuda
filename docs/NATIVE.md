@@ -965,7 +965,9 @@ func main() {
 ```
 
 The compiler inlines local closures and keeps captured variables on the
-stack. Closures cannot escape their scope. The iterator chain uses no heap
+stack. Closures cannot escape their scope. This single-file driver has no
+function types: `kuda build` without `--target=native` has them, see "Function
+values and closures" in `kudac/standalone/README.md`. The iterator chain uses no heap
 storage. Use `enumerate()` after a filter to number only the items that
 pass. Functions can return tuples of up to 16 fields. Destructure a tuple
 with `let (x,y) = pair` or read individual fields with `pair.f0` and `pair.f1`.

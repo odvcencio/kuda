@@ -1,0 +1,621 @@
+pkg main
+
+// Closures: `|v: i64| v > limit` and `|v: i64| { ... }`.
+//
+// The body of a closure is compiled as a function of its own. When it is
+// created, it copies the values that it names from the function around it. A
+// closure that names none is a plain function value. Any other one is a
+// borrowed function: a record in the frame of the function around it, with
+// the address of the code and then the copies. The body reads them through
+// the address of the record, which arrives in RecordReg or ArmRecordReg.
+//
+// One pass over the tokens cannot know which locals a body names or what type
+// it returns. The first time a function reaches a closure, the body is
+// compiled in place, only to see that. The function is then compiled again
+// from the start, see function in registers.kd. The code of the first
+// attempt is dropped.
+const (
+    Lambda: usize = 34
+    // Closures inside each other.
+    ProbeDepth: usize = 8
+    CaptureLimit: usize = 256
+    // A captured value that stays in the record has this offset and more.
+    RecordTag: usize = 0x200000000
+)
+
+struct Closure {
+    owner: usize, // the function that creates it
+    at: usize, // the token of its first bar
+    body: usize,
+    end: usize, // the token after it
+    ty: usize, // its function type
+    routine: usize, // 0 until its address is taken
+    first: usize, // its captures
+    count: usize,
+    size: usize, // bytes of the record
+}
+
+struct Capture {
+    name: usize, // the token that declares the local
+    ty: usize,
+    offset: usize,
+}
+
+var closures: [16384]Closure
+
+var closureCount: usize
+
+var captures: [65536]Capture
+
+var captureCount: usize
+
+// The closure whose body a function is, or 0.
+var closureOf: [32768]usize
+
+// Locals that are copies of captured values. They keep their value.
+var captured: [8192]bool
+
+// Closures that are being compiled in place, the innermost last.
+var probeDepth: usize
+
+var probeFloor: [9]usize
+
+var probeCount: [9]usize
+
+var probeName: [2304]usize
+
+var probeRights: [9]usize
+
+var probeRow: [2304]usize
+
+// The function has met a closure that it did not know yet.
+var probed: bool
+
+// The body of the closure that is compiled now has returned a value.
+var closureStart: usize
+
+var valueReturned: bool
+
+// The last brace of the body, and whether its result type is still open.
+var closureLast: usize
+
+var closureLoose: bool
+
+var recordSlot: usize
+
+func forgetClosures() {
+    closureCount = 0
+    captureCount = 0
+}
+
+// Functions with a number above known are gone.
+func forgetClosuresOf(known: usize) {
+    for c in 1..closureCount + 1 {
+        if closures[c].owner > known {
+            closures[c].owner = 0
+        }
+        if closures[c].routine > known {
+            closures[c].routine = 0
+        }
+    }
+}
+
+func closureAt(owner: usize, at: usize) -> usize {
+    var c = closureCount
+    while c > 0 {
+        if closures[c].at == at && closures[c].owner == owner {
+            return c
+        }
+        c -= 1
+    }
+    return 0
+}
+
+// The bar at token i starts a closure: no operand stands before it.
+func opensClosure(i: usize) -> bool {
+    if mark(i) != "|" {
+        return false
+    }
+    let before = tokens[i - 1]
+    if before.kind == 0 {
+        return before.word != ")" && before.word != "]" && before.word != "}"
+    }
+    return before.kind == 1 && before.word == "return"
+}
+
+// --- The first attempt ---
+// Local id is read. A closure around this place needs a copy of it.
+func noteCapture(id: usize) {
+    for k in 1..probeDepth + 1 {
+        if id > probeFloor[k] {
+            continue
+        }
+        let name = temporary[id].name
+        var found = false
+        for i in 0..probeCount[k] {
+            if probeName[k * CaptureLimit + i] == name {
+                found = true
+            }
+        }
+        if found {
+            continue
+        }
+        if probeCount[k] == CaptureLimit {
+            full(pos, CaptureLimit, "captured values in one closure")
+        }
+        probeName[k * CaptureLimit + probeCount[k]] = name
+        probeCount[k] += 1
+    }
+}
+
+// The body of the innermost closure needs a right.
+func probeRight(right: usize) {
+    let k = probeDepth
+    let entry = entryFor(right)
+    for i in 0..probeRights[k] {
+        if probeRow[k * CaptureLimit + i] == entry {
+            return
+        }
+    }
+    if probeRights[k] == CaptureLimit {
+        full(pos, CaptureLimit, "rights of one closure")
+    }
+    probeRow[k * CaptureLimit + probeRights[k]] = entry
+    probeRights[k] += 1
+}
+
+// pos is at the first bar. want is the type that the program expects, or 0.
+func closureValue(want: usize) -> usize {
+    let at = pos
+    if insideBranch {
+        errorAt(at, "a closure in a par branch")
+    }
+    if tracingProtocol != 0 {
+        invalidProtocol("a closure")
+    }
+    noteValued()
+    let c = closureAt(currentFn, at)
+    if c != 0 && probeDepth == 0 {
+        return makeClosure(c, want)
+    }
+    probed = true
+    return probeClosure(at, want)
+}
+
+func probeClosure(at: usize, want: usize) -> usize {
+    var goal: usize = 0
+    if callable(want) || borrowedCallable(want) {
+        goal = signatureOf(want)
+    }
+    if probeDepth == ProbeDepth {
+        errorAt(at, "closures inside each other more than 8 deep")
+    }
+    let floor = locals
+    probeDepth += 1
+    probeFloor[probeDepth] = floor
+    probeCount[probeDepth] = 0
+    probeRights[probeDepth] = 0
+    let known = holdFacts()
+    var parts: [32]usize
+    var n: usize = 0
+    pos = at + 1
+    while !take("|") {
+        if n == parts.len {
+            problem("a closure with more than 32 parameters")
+        }
+        let name = pos
+        ident()
+        if !take(":") {
+            errorAt(name, "KD3301 closure parameter needs a type")
+        }
+        let t = resultType()
+        parts[n] = t * 2
+        n += 1
+        bindHome(name, t, slot(types[t].size), 0)
+        if !take(",") && !is("|") {
+            syntax()
+        }
+    }
+    if goal != 0 {
+        fitClosure(goal, parts[0..n], want, at)
+    }
+    let start = pos
+    let result = probeBody(goal)
+    let end = pos
+    forget(floor)
+    returnFacts(known)
+    releaseFacts(known)
+    var row: usize = 0
+    if goal != 0 {
+        row = signatures[goal].row
+    } else {
+        row = rowOf(probeRow[probeDepth * CaptureLimit..probeDepth * CaptureLimit + probeRights[probeDepth]])
+    }
+    let t = callableType(parts[0..n], result, row)
+    let count = probeCount[probeDepth]
+    probeDepth -= 1
+    if probeDepth == 0 {
+        rememberClosure(at, start, end, t, count)
+    }
+    drop()
+    imm(0)
+    if count != 0 && !callable(want) || borrowedCallable(want) {
+        return refType(t, false)
+    }
+    return t
+}
+
+// The parameters of the closure and those of the type that the program wants.
+func fitClosure(goal: usize, parts: []usize, want: usize, at: usize) {
+    var same = signatures[goal].count == parts.len
+    for i in 0..parts.len {
+        if same && partType(goal, i) * 2 != parts[i] {
+            same = false
+        }
+    }
+    if same {
+        return
+    }
+    let start = written
+    for i in 0..parts.len {
+        if i > 0 {
+            appendText(", ")
+        }
+        writeType(parts[i] / 2)
+    }
+    errorAt(at, join("KD2015 type mismatch: expected ", typeName(want), join(", found a closure with the parameters (", spellings[start..written].as_str(), ")")))
+}
+
+// Compile the body in place. For that time the function around it has the
+// result of the closure, 0 while that is not known. The result is its type.
+func probeBody(goal: usize) -> usize {
+    let outer = funcs[currentFn]
+    let open = ndef
+    let deferred = defers
+    let loops = loopDepth
+    let left = exitCount
+    let limit = savedLimit
+    let returned = valueReturned
+    let last = closureLast
+    let loose = closureLoose
+    funcs[currentFn].result = 0
+    if goal != 0 {
+        funcs[currentFn].result = signatures[goal].result
+    }
+    funcs[currentFn].direct = !block(funcs[currentFn].result)
+    ndef = 0
+    loopDepth = 0
+    savedLimit = 0
+    if is("{") {
+        closureLast = tokens[pos].mate
+        closureLoose = goal == 0
+        body()
+        if funcs[currentFn].result == 0 {
+            funcs[currentFn].result = Void
+        }
+    } else {
+        let desired = funcs[currentFn].result
+        var element = desired
+        if types[desired].kind == Result {
+            element = types[desired].elem
+        }
+        let actual = unspanned(value(element))
+        if desired == 0 {
+            funcs[currentFn].result = actual
+            if borrowedCallable(actual) {
+                refuseBorrowed(pos - 1, "the result of a closure")
+            }
+        }
+    }
+    let result = funcs[currentFn].result
+    funcs[currentFn] = outer
+    ndef = open
+    defers = deferred
+    loopDepth = loops
+    exitCount = left
+    savedLimit = limit
+    valueReturned = returned
+    closureLast = last
+    closureLoose = loose
+    leavePC = 0
+    labelPC = 0
+    drop()
+    return result
+}
+
+// A return statement in a body whose result is not known yet.
+func probeReturn(failed: bool) {
+    if failed {
+        errorAt(pos - 1, "KD2503 cannot infer the result of this closure from fail: write the type of the variable, such as let f: &func(i64) -> !i64")
+    }
+    if is("}") || is(";") || tokens[pos].line != tokens[pos - 1].line {
+        funcs[currentFn].result = Void
+        return
+    }
+    let t = unspanned(value(0))
+    if borrowedCallable(t) {
+        refuseBorrowed(pos - 1, "the result of a closure")
+    }
+    drop()
+    funcs[currentFn].result = t
+    funcs[currentFn].direct = !block(t)
+}
+
+func rememberClosure(at: usize, start: usize, end: usize, t: usize, count: usize) {
+    var c = closureAt(currentFn, at)
+    if c == 0 {
+        closureCount += 1
+        c = closureCount
+        if c == closures.len {
+            full(at, c, "closures")
+        }
+    }
+    if count > captures.len - captureCount {
+        full(at, captureCount, "captured values")
+    }
+    var size: usize = 8
+    let first = captureCount
+    for i in 0..count {
+        let name = probeName[CaptureLimit + i]
+        let id = localID(tokens[name].word)
+        let ty = temporary[id].ty
+        if holdsLinear(ty) {
+            errorAt(at, join("KD3303 closure cannot capture a linear value: ", tokens[name].word, join(" has the type ", typeName(ty), "")))
+        }
+        captures[captureCount] = Capture.{ name: name, ty: ty, offset: size }
+        captureCount += 1
+        size += align(types[ty].size, 8)
+    }
+    closures[c] = Closure.{ owner: currentFn, at: at, body: start, end: end, ty: t, first: first, count: count, size: size }
+}
+
+// A copy of such a value would be a second owner. A channel is one too.
+func holdsLinear(t: usize) -> bool {
+    let k = types[t].kind
+    if k == Channel {
+        return true
+    }
+    if nominal(t) && decls[types[t].decl].owned {
+        return true
+    }
+    if k == Union {
+        for c in firstCase[t]..firstCase[t] + caseCount[t] {
+            for m in cases[c].first..cases[c].first + cases[c].count {
+                if holdsLinear(members[m].ty) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if k == Record || k == Tuple {
+        for m in types[t].first..types[t].first + types[t].fields {
+            if holdsLinear(members[m].ty) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == Enum {
+        return decls[types[t].decl].owned
+    }
+    return (k == Array || k == Optional || k == Result) && holdsLinear(types[t].elem)
+}
+
+// --- The value ---
+func makeClosure(c: usize, want: usize) -> usize {
+    let x = closures[c]
+    let at = x.at
+    let f = closureRoutine(c)
+    pos = x.end
+    if x.count == 0 {
+        return convertFunction(f, x.ty, want, at)
+    }
+    let own = refType(x.ty, false)
+    if callable(want) {
+        errorAt(at, join("KD2015 type mismatch: expected ", typeName(want), join(", found &func: the closure names ", tokens[captures[x.first].name].word, " of the function around it, so it is a borrowed function")))
+    }
+    if borrowedCallable(want) {
+        requireType(own, want, at)
+    }
+    noteConversion(f, signatures[types[x.ty].length].row, at)
+    let p = slot(x.size)
+    takeAddress(f)
+    storeAt(p, U64)
+    for i in x.first..x.first + x.count {
+        let ty = captures[i].ty
+        let name = tokens[captures[i].name].word
+        let id = localID(name)
+        if id == 0 || temporary[id].ty != ty {
+            errorAt(at, join("a closure in a defer statement where ", name, " names another variable"))
+        }
+        if types[ty].size == 0 {
+            continue
+        }
+        localExpr(id)
+        loadValue(ty)
+        storeAt(p - captures[i].offset, ty)
+    }
+    addr(p)
+    place = false
+    held = 0
+    if borrowedCallable(want) {
+        return want
+    }
+    return own
+}
+
+// The function that holds the body of closure c.
+func closureRoutine(c: usize) -> usize {
+    if closures[c].routine != 0 {
+        return closures[c].routine
+    }
+    let x = closures[c]
+    if nfunc + 1 >= firstRoutine {
+        full(pos, nfunc, "functions")
+    }
+    nfunc += 1
+    let f = nfunc
+    let s = types[x.ty].length
+    funcs[f] = Routine.{ decl: closureDecl(x), firstArg: nformal, generic: funcs[currentFn].generic, from: x.at, by: currentFn, result: signatures[s].result }
+    pos = x.at + 1
+    while !take("|") {
+        if nformal >= formalTop {
+            full(pos, nformal, "parameters")
+        }
+        formal[nformal] = Member.{ name: pos, ty: partType(s, funcs[f].args) }
+        nformal += 1
+        funcs[f].args += 1
+        pos += 2
+        resultType()
+        take(",")
+    }
+    closureOf[f] = c
+    closures[c].routine = f
+    convention(f)
+    return f
+}
+
+// Every instance of a generic function shares the declaration. The name shows
+// the line, and a number for the second closure on that line and the next ones.
+func closureDecl(x: Closure) -> usize {
+    let bar = tokens[x.at]
+    var same: usize = 1
+    var d = ndecl
+    while decls[d].kind == Lambda {
+        if decls[d].start == x.at {
+            return d
+        }
+        let other = tokens[decls[d].start]
+        if other.line == bar.line && other.unit == bar.unit {
+            same += 1
+        }
+        d -= 1
+    }
+    var order = ""
+    if same > 1 {
+        order = join("_", numberText(same), "")
+    }
+    if ndecl + 1 == decls.len {
+        full(x.at, ndecl, "declarations")
+    }
+    if count + 4 >= tokens.len {
+        full(x.at, tokens.len, "tokens")
+    }
+    let owner = tokens[decls[funcs[currentFn].decl].name].word
+    tokens[count] = Token.{ word: join(owner, ".closure_", join(numberText(bar.line), order, "")), kind: 1, line: bar.line, unit: bar.unit, from: bar.from, to: bar.to }
+    ndecl += 1
+    decls[ndecl] = Decl.{ ns: namespace, name: count, kind: Lambda, start: x.at, body: x.body, attr: count }
+    count += 1
+    return ndecl
+}
+
+// The function that gives a closure its type parameters.
+func outermost(f: usize) -> usize {
+    var g = f
+    while closureOf[g] != 0 {
+        g = closures[closureOf[g]].owner
+    }
+    return g
+}
+
+// --- The body as a function ---
+// Keep the address of the record. Nothing before this uses its register.
+func enterRecord(f: usize) {
+    recordSlot = 0
+    if closureOf[f] == 0 {
+        return
+    }
+    let x = closures[closureOf[f]]
+    for i in x.first..x.first + x.count {
+        if staysInRecord(captures[i].ty) {
+            recordSlot = slot(8)
+            storeWord(recordRegister(), inFrame(recordSlot))
+            return
+        }
+    }
+}
+
+func recordRegister() -> usize {
+    if arm64 {
+        return ArmRecordReg
+    }
+    return RecordReg
+}
+
+// A number, a reference and a slice become locals of the body.
+func staysInRecord(t: usize) -> bool {
+    return block(t) && !view(t)
+}
+
+// Bind the captured values. Every name of the body is then a local of this
+// function, and no name of the function around it can mean something else.
+func enterCaptures(f: usize) {
+    if closureOf[f] == 0 {
+        return
+    }
+    let x = closures[closureOf[f]]
+    for i in x.first..x.first + x.count {
+        let ty = captures[i].ty
+        let name = captures[i].name
+        let from = inMemory(recordRegister(), captures[i].offset)
+        if staysInRecord(ty) || types[ty].size == 0 {
+            // A replay stop prints no such value, so it needs no place.
+            bindLocal(name, ty, 8)
+            temporary[locals].offset = RecordTag + captures[i].offset
+        } else if view(ty) {
+            let off = slot(16)
+            blockCopyWords(inFrame(off), from)
+            bindLocal(name, ty, off)
+        } else {
+            let off = home(name, ty)
+            let c = lastHome
+            if !promoted || c == 0 || candidates[c].weight != 0 || candidates[c].blocked {
+                if off >= RegTag {
+                    load(off - RegTag, from, ty)
+                } else {
+                    load(0, from, ty)
+                    storeAt(off, ty)
+                }
+            }
+            bindHome(name, ty, off, c)
+        }
+        captured[locals] = true
+    }
+}
+
+// Copy a slice from the record. Only rax or x0 changes.
+func blockCopyWords(to: Operand, from: Operand) {
+    loadWord(0, from)
+    storeWord(0, to)
+    loadWord(0, shifted(from, 8))
+    storeWord(0, shifted(to, 8))
+}
+
+// The body of a closure that is one expression.
+func closureBody(f: usize) {
+    let x = closures[closureOf[f]]
+    valueReturned = false
+    if mark(x.body) == "{" {
+        closureLast = tokens[x.body].mate
+        closureLoose = false
+        body()
+        let ret = funcs[f].result
+        if !valueReturned && reached() && ret != Void && (types[ret].kind != Result || types[ret].elem != Void) {
+            errorAt(x.at, "KD2016 missing return value: this closure returns nothing")
+        }
+        return
+    }
+    closureStart = pos
+    returnValue(false)
+    if pos != x.end {
+        syntax()
+    }
+}
+
+// A captured local lies in the record.
+func recordPlace(off: usize) {
+    loadWord(0, inFrame(recordSlot))
+    pend = inMemory(0, off - RecordTag)
+    place = true
+}

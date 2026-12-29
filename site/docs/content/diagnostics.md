@@ -124,8 +124,8 @@ Run `kuda fix --json file.kd` to retrieve structured AutoFix edits for diagnosti
 | `KD3210` | `error` | `errors` | Undeclared error member or malformed payload | Widen the function's return error set to include the error type and supply matching payload fields. |
 | `KD3211` | `error` | `errors` | The `.err` of a typed result compared with a number | Compare `.err` with 0, or match the result: `.Errno(n) => n == 22`. The code of an enum error is not an error number. |
 | `KD3301` | `error` | `closures` | Closure parameter or return type cannot be inferred | Annotate lambda parameters explicitly (` |
-| `KD3302` | `error` | `closures` | Closure or captured view escapes its region | Keep closures within their defining scope and invoke them directly or via a fused iterator pipeline. |
-| `KD3303` | `error` | `closures` | Invalid linear capture or unsupported callback storage | Do not implicitly capture linear handles inside closures or discard linear values with `_`. |
+| `KD3302` | `error` | `closures` | Closure or captured view escapes its region | A closure that names a local lives as long as the function around it. Pass it down as `&func(T) -> R`, or name no local and store it as `func(T) -> R`. |
+| `KD3303` | `error` | `closures` | Invalid linear capture or unsupported callback storage | Pass a linear handle or a channel to the closure as a parameter, and do not discard linear values with `_`. |
 | `KD3304` | `error` | `closures` | Tuple shape, binding count, or duplicate binding mismatch | Match the number of bindings to the tuple arity and ensure each non-wildcard binding name is unique. |
 | `KD3305` | `error` | `iterators` | Consumed iterator reused or invalid stage signature | Pass the expected stage closure/argument and build a fresh `.iter()` pipeline for each traversal. |
 | `KD3306` | `error` | `iterators` | Structural mutation during collection iteration | Finish iterating over the collection before mutating or rehashing it. |

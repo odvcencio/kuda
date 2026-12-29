@@ -17,6 +17,8 @@ struct Fact {
     stack: usize, // Active, Unbounded or bytes
     reach: usize, // set of system calls and the three bits below
     given: usize, // system calls whose number the callers pass
+    values: usize, // checks that a function value is set
+    open: bool, // can call through a function value: some facts are unknown
 }
 
 const (
@@ -122,6 +124,8 @@ func noteFunction(f: usize) {
     facts[f].divisions = tally[DivideFault]
     facts[f].asserts = tally[AssertFault] + tally[TextFault]
     facts[f].numbers = tally[ErrorFault]
+    facts[f].values = tally[CallFault]
+    facts[f].open = indirectCall[f]
     facts[f].loops = loopOrdinal
     if parallel || checked != 0 {
         noteReach(MessageBit | StopBit)
@@ -148,11 +152,14 @@ func measureFacts(from: usize) {
         var f = nfunc
         while f >= from {
             var set = facts[f].reach
+            var open = facts[f].open
             for j in stackStart[f]..stackEnd[f] {
                 set |= facts[linkTo[j]].reach
+                open = open || facts[linkTo[j]].open
             }
-            if set != facts[f].reach {
+            if set != facts[f].reach || open != facts[f].open {
                 facts[f].reach = set
+                facts[f].open = open
                 more = true
             }
             f -= 1
@@ -182,13 +189,17 @@ func measureFacts(from: usize) {
 
 // The bytes of the deepest chain of calls. Each call adds 16 bytes for the
 // return address and the saved frame pointer to the frame. A function that
-// can reach a recursive call has no bound.
+// can reach a recursive call or a call through a function value has no bound.
 func deepest(f: usize) -> usize {
     if facts[f].stack == Active {
         return Unbounded
     }
     if facts[f].stack != 0 {
         return facts[f].stack
+    }
+    if facts[f].open {
+        facts[f].stack = Unbounded
+        return Unbounded
     }
     facts[f].stack = Active
     var most: usize = 0
@@ -206,12 +217,61 @@ func deepest(f: usize) -> usize {
 }
 
 func checkCount(f: usize) -> usize {
-    return facts[f].bounds + facts[f].divisions + facts[f].asserts + facts[f].numbers
+    return facts[f].bounds + facts[f].divisions + facts[f].asserts + facts[f].numbers + facts[f].values
 }
 
 // Memory from the kernel (mmap/brk, including read-only file mappings) or from an arena block/region.
 func allocates(f: usize) -> bool {
     return (!darwin && (normalCalls(f) & (callBits[9] | callBits[12])) != 0) || ((facts[f].reach & ArenaBit) != 0)
+}
+
+// A function that calls through a value can do what no list here shows.
+func unknownAllocation(f: usize) -> bool {
+    return facts[f].open && !allocates(f)
+}
+
+func unknownArena(f: usize) -> bool {
+    return facts[f].open && (facts[f].reach & ArenaBit) == 0
+}
+
+func putUnknown(quoted: bool) {
+    if quoted {
+        put("\"unknown\"")
+    } else {
+        put("unknown")
+    }
+}
+
+// The token of a call through a function value that f makes, or that a
+// function makes that it calls.
+var openSeen: [32768]bool
+
+func openCall(f: usize) -> usize {
+    for i in 1..nfunc + 1 {
+        openSeen[i] = false
+    }
+    openSeen[f] = true
+    var more = true
+    while more {
+        more = false
+        for i in 0..throughCount {
+            if openSeen[throughCalls[i].routine] {
+                return throughCalls[i].at
+            }
+        }
+        for g in 1..nfunc + 1 {
+            if !openSeen[g] {
+                continue
+            }
+            for j in stackStart[g]..stackEnd[g] {
+                if !openSeen[linkTo[j]] && facts[linkTo[j]].open {
+                    openSeen[linkTo[j]] = true
+                    more = true
+                }
+            }
+        }
+    }
+    return 0
 }
 
 func normalCalls(f: usize) -> usize {
@@ -488,7 +548,11 @@ func programJson() {
     put(",\n    \"data_bytes\": ")
     putCount(bss)
     put(",\n    \"stack_bytes_max\": ")
-    putStack(facts[routine(root, "main")].stack, true)
+    if facts[routine(root, "main")].open {
+        putUnknown(true)
+    } else {
+        putStack(facts[routine(root, "main")].stack, true)
+    }
     put(",\n    \"checks\": ")
     putCount(checksTotal)
     put(",\n    \"startup_calls\": [")
@@ -525,7 +589,11 @@ func functionJson(f: usize) {
     put(", \"frame_bytes\": ")
     putCount(ownBytes(f))
     put(", \"stack_bytes_max\": ")
-    putStack(facts[f].stack, true)
+    if facts[f].open {
+        putUnknown(true)
+    } else {
+        putStack(facts[f].stack, true)
+    }
     put(", \"calls\": [")
     var more = false
     for j in stackStart[f]..stackEnd[f] {
@@ -542,14 +610,33 @@ func functionJson(f: usize) {
         put("\"")
     }
     put("], \"allocates\": ")
-    putBool(allocates(f))
+    if unknownAllocation(f) {
+        putUnknown(true)
+    } else {
+        putBool(allocates(f))
+    }
     put(", \"uses_arena\": ")
-    putBool((facts[f].reach & ArenaBit) != 0)
-    put(", \"system_calls\": [")
-    putCalls(normalCalls(f), 64, true)
-    put("], \"failure_calls\": [")
-    putCalls(failureCalls(f), 64, true)
-    put("], \"checks\": {\"bounds\": ")
+    if unknownArena(f) {
+        putUnknown(true)
+    } else {
+        putBool((facts[f].reach & ArenaBit) != 0)
+    }
+    if facts[f].open {
+        // The named calls are those that need no function value.
+        put(", \"system_calls\": \"unknown\", \"known_system_calls\": [")
+        putCalls(normalCalls(f), 64, true)
+        put("], \"failure_calls\": \"unknown\"")
+        if indirectCall[f] {
+            put(", \"calls_a_function_value\": true")
+        }
+    } else {
+        put(", \"system_calls\": [")
+        putCalls(normalCalls(f), 64, true)
+        put("], \"failure_calls\": [")
+        putCalls(failureCalls(f), 64, true)
+        put("]")
+    }
+    put(", \"checks\": {\"bounds\": ")
     putCount(facts[f].bounds)
     put(", \"division\": ")
     putCount(facts[f].divisions)
@@ -557,6 +644,10 @@ func functionJson(f: usize) {
     putCount(facts[f].asserts)
     put(", \"error_number\": ")
     putCount(facts[f].numbers)
+    if facts[f].values != 0 {
+        put(", \"function_value\": ")
+        putCount(facts[f].values)
+    }
     put("}, \"loops\": ")
     putCount(facts[f].loops)
     put(", \"expanded\": ")
@@ -673,18 +764,30 @@ func factsTable(n: usize) {
         let f = ranked[i]
         numberColumn(facts[f].code, 7)
         numberColumn(ownBytes(f), 8)
-        numberColumn(facts[f].stack, 11)
+        if facts[f].open {
+            put("    unknown")
+        } else {
+            numberColumn(facts[f].stack, 11)
+        }
         numberColumn(facts[f].callees, 7)
         numberColumn(checkCount(f), 8)
         numberColumn(facts[f].loops, 7)
         if (facts[f].reach & ArenaBit) != 0 {
             put("    yes  ")
+        } else if facts[f].open {
+            put(" unknown  ")
         } else {
             put("     no  ")
         }
         putName(f)
         put("  [")
         putCalls(normalCalls(f), 64, false)
+        if facts[f].open {
+            if normalCalls(f) != 0 {
+                put(", ")
+            }
+            put("unknown")
+        }
         put("]")
         if programLast != 0 && f > programLast {
             put("  not in the program")
@@ -712,7 +815,11 @@ func factsSummary() {
     put(" data=")
     putCount(bss)
     put(" stack=")
-    putStack(facts[routine(root, "main")].stack, false)
+    if facts[routine(root, "main")].open {
+        putUnknown(false)
+    } else {
+        putStack(facts[routine(root, "main")].stack, false)
+    }
     put("\n")
 }
 
@@ -723,7 +830,8 @@ func printLenses(from: usize, file: usize) uses /io/stdout:wo {
     factSize = 0
     for f in from..nfunc + 1 {
         let d = funcs[f].decl
-        if tokens[decls[d].name].unit != file {
+        // A closure has no line of its own.
+        if tokens[decls[d].name].unit != file || closureOf[f] != 0 {
             continue
         }
         putKey(d)
@@ -803,7 +911,9 @@ func lensTitle(last: usize) {
     put(" B · frame ")
     putCount(ownBytes(f))
     put(" B · ")
-    if facts[f].callees == 0 {
+    if facts[f].callees == 0 && indirectCall[f] {
+        put("calls only function values")
+    } else if facts[f].callees == 0 {
         put("no calls")
     } else {
         putCount(facts[f].callees)
@@ -813,15 +923,26 @@ func lensTitle(last: usize) {
             put(" calls")
         }
     }
+    if indirectCall[f] && facts[f].callees != 0 {
+        put(" and function values")
+    }
     if (facts[f].reach & ArenaBit) != 0 {
         put(" · allocates (arena) · ")
     } else if allocates(f) {
         put(" · allocates · ")
+    } else if facts[f].open {
+        put(" · allocation unknown · ")
     } else {
         put(" · no allocation · ")
     }
     let set = normalCalls(f)
-    if set == 0 {
+    if facts[f].open {
+        if set != 0 {
+            putCalls(set, 5, false)
+            put(" and ")
+        }
+        put("unknown system calls")
+    } else if set == 0 {
         if darwin {
             put("no libSystem calls")
         } else {
@@ -963,6 +1084,24 @@ func callSet(text: str) -> usize {
     return set
 }
 
+// Whether a function value can add to this fact of function f.
+func openFact(f: usize, name: str) -> bool {
+    return facts[f].open && (name == "stack_bytes_max" || name == "allocates" || name == "uses_arena" || name == "system_calls" || name == "failure_calls")
+}
+
+// An assertion that this compiler cannot confirm does not hold.
+func unknownFact(f: usize, at: usize, i: usize) -> usize uses /io/stderr:wo {
+    if mirAsking {
+        return 1
+    }
+    noteWrong(at, 1)
+    factSize = 0
+    putName(f)
+    let call = openCall(f)
+    eprintln("{}:{}:{}: KD3403 @assert_fact({}) cannot be confirmed: {} is unknown for {}, because {}:{} calls a function value", unitName[tokens[at].unit], tokens[at].line, columnOf(at), storage[tokens[i].from..tokens[i + 2].to].as_str(), tokens[i].word, factText[0..factSize].as_str(), unitName[tokens[call].unit], tokens[call].line)
+    return 1
+}
+
 // One `name op value` at token i. Returns 1 after reporting a problem.
 func assertion(f: usize, at: usize, i: usize) -> usize uses /io/stderr:wo {
     let name = tokens[i].word
@@ -1015,6 +1154,9 @@ func assertion(f: usize, at: usize, i: usize) -> usize uses /io/stderr:wo {
         got = failureCalls(f)
     } else {
         return badAssertion(at, join("this compiler does not measure ", name, ". It measures code_bytes, frame_bytes, stack_bytes_max, calls, checks, loops, allocates, uses_arena, constant_time, system_calls and failure_calls"))
+    }
+    if openFact(f, name) && got == 0 || indirectCall[f] && name == "calls" || openFact(f, name) && !flag {
+        return unknownFact(f, at, i)
     }
     let nothing = v.kind == 1 && (v.word == "none" || v.word == "null")
     var holds = false

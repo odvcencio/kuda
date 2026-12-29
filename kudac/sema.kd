@@ -1383,7 +1383,13 @@ func sema_check_stored(src: []u8, di: u32, sym: u32) {
     if ret_n.nd == 0 {
         return
     }
+    if sema_inner_depth != 0 {
+        sema_closure_result(src, di, ret_n)
+        return
+    }
+    sema_leaves = true
     let orig = sema_cst_expr_origin(src, ret_n.nd, ret_n.off, sema_fn_ret_slice, sema_fn_ret_borrow, 0, 0)
+    sema_leaves = false
     if orig != SEMA_ORIGIN_NONE {
         sema_push_diag(3002, SEMA_SEV_ERROR, ret_n.st, di)
     }
@@ -1397,6 +1403,11 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     }
     sema_call_local_count = 0
     sema_block_depth = 0
+    sema_inner_depth = 0
+    sema_inner_first = 0
+    sema_inner_node = 0
+    sema_inner_free = false
+    sema_leaves = false
     sema_cond_depth = 0
     sema_branch_sp = 0
     sema_arm_log_len = 0
@@ -1414,6 +1425,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             let current = cst_sym[walk_node()] as u32
             if current == g_ssym_generic_type {
                 sema_check_application(src, di)
+            }
+            if current == fl_lambda {
+                sema_closure_leave(src, di)
             }
             if current == g_sym_block || current == fl_lambda {
                 let bparent = walk_parent()
@@ -1476,13 +1490,14 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_local_is_array[slot] = false
                 sema_local_is_scalar_elems[slot] = false
                 sema_local_is_slice[slot] = false
+                sema_local_closure[slot] = false
                 sema_slice_source[slot] = 0
                 sema_local_is_borrow[slot] = false
                 sema_local_origin[slot] = SEMA_ORIGIN_NONE
                 sema_local_origin_depth[slot] = 0
                 sema_borrow_count[slot] = 0
                 sema_borrow_mut[slot] = false
-                if current == g_sym_param {
+                if current == g_sym_param || current == fl_lambda_param {
                     let sep = walk_child(1)
                     var ty = walk_child(2)
                     if sep.sym != g_sym_identifier && id.sym == walk_child(1).sym && !ast_src_eq(src, sep.st, sep.en, ":") {
@@ -1495,7 +1510,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     sema_local_is_scalar_elems[slot] = sema_type_scalar_elems(src, ty)
                     sema_local_is_slice[slot] = sema_type_is_slice(src, ty)
                     sema_local_is_borrow[slot] = sema_type_holds_borrow(src, ty)
-                } else if !lambda_param {
+                } else {
                     if sema_expected.en > sema_expected.st {
                         sema_local_is_array[slot] = sema_type_is_array(src, sema_expected)
                         sema_local_is_scalar_elems[slot] = sema_type_scalar_elems(src, sema_expected)
@@ -1532,6 +1547,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                             }
                         }
                         sema_want = SEMA_WANT_ANY
+                        sema_local_closure[slot] = sema_holds_closure(src, sema_var_init_nd)
                         sema_check_local_borrow(src, di, slot, sema_var_init_nd, sema_var_init_off, id.st, false)
                     }
                 }
@@ -1568,6 +1584,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_arm_begin()
             }
         }
+        if sym == fl_lambda {
+            sema_closure_enter()
+        }
         if sym == sema_if_sym || sym == sema_match_sym || sym == sema_for_sym || sym == sema_while_sym {
             sema_branch_push(walk_start(), sym == sema_for_sym || sym == sema_while_sym)
             sema_cond_depth += 1
@@ -1599,6 +1618,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_local_is_array[slot] = false
                 sema_local_is_scalar_elems[slot] = false
                 sema_local_is_slice[slot] = false
+                sema_local_closure[slot] = false
                 sema_local_is_borrow[slot] = false
                 sema_local_origin[slot] = SEMA_ORIGIN_ARENA
                 sema_local_origin_depth[slot] = sema_block_depth + 1
@@ -1645,7 +1665,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     sema_consume(di, slot, result.st, true)
                 }
                 if !mt_blocks(walk_node() as u32, 0) {
-                    sema_want = sema_tuple_type(src, fl_after(src, nd, "->"))
+                    if sema_inner_depth == 0 {
+                        sema_want = sema_tuple_type(src, fl_after(src, nd, "->"))
+                    }
                     sema_check_stored(src, di, sym)
                     sema_want = SEMA_WANT_ANY
                 }
@@ -3366,6 +3388,7 @@ func sema_bind_tuple(src: []u8, di: u32, pattern: u32, rhs: u32) {
         sema_local_is_array[slot] = false
         sema_local_is_scalar_elems[slot] = false
         sema_local_is_slice[slot] = false
+        sema_local_closure[slot] = elem != 0 && sema_holds_closure(src, elem)
         sema_slice_source[slot] = 0
         sema_local_is_borrow[slot] = false
         sema_local_origin[slot] = SEMA_ORIGIN_NONE
@@ -3446,7 +3469,10 @@ func sema_tuple_holds_borrow(src: []u8, st: u32, en: u32) -> bool {
             from = p
             continue
         }
-        if c == ASCII_LPAREN || c == SEMA_BYTE_LBRACKET || c == SEMA_BYTE_LT {
+        if c == SEMA_BYTE_MINUS && p + 1 < en && src[p + 1] == SEMA_BYTE_GT {
+            // The arrow of a function type.
+            p += 1
+        } else if c == ASCII_LPAREN || c == SEMA_BYTE_LBRACKET || c == SEMA_BYTE_LT {
             inner += 1
         } else if c == ASCII_RPAREN || c == SEMA_BYTE_RBRACKET || c == SEMA_BYTE_GT {
             inner -= 1
@@ -3658,7 +3684,7 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                 if slot < sema_call_local_count {
                     // Taking &a of a local array (even [N]&i32) escapes a's stack storage.
                     if sema_local_is_array[slot] && (cst_sym[unw.nd as usize] as u32) != sema_index_sym {
-                        sema_orig_depth = sema_local_depth[slot]
+                        sema_orig_depth = sema_slot_depth(slot)
                         return SEMA_ORIGIN_STACK
                     }
                     if sema_local_origin[slot] != SEMA_ORIGIN_NONE {
@@ -3670,7 +3696,7 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                             sema_orig_depth = sema_local_depth[slot]
                             return SEMA_ORIGIN_ARENA
                         }
-                        sema_orig_depth = sema_local_depth[slot]
+                        sema_orig_depth = sema_slot_depth(slot)
                         return SEMA_ORIGIN_STACK
                     }
                 }
@@ -3755,6 +3781,15 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
             return left
         }
         return right
+    }
+    if sym == fl_lambda {
+        return sema_closure_origin(src, cur.nd)
+    }
+    if sym == g_ssym_call_expr && (allow_call_arena || allow_array_decay || (sema_leaves && sema_calls_closure(cur.nd))) {
+        let origin = sema_value_origin(src, cur.nd, depth, sp_base)
+        if origin != SEMA_ORIGIN_NONE {
+            return origin
+        }
     }
     if sym == g_ssym_call_expr {
         let callee = lw_first[cur.nd]
@@ -3907,7 +3942,7 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                     let root = sema_cst_root_ident(src, cur.nd, cur.off)
                     let slot = sema_local_index(src, root)
                     if slot < sema_call_local_count && !sema_local_is_borrow[slot] {
-                        sema_orig_depth = sema_local_depth[slot]
+                        sema_orig_depth = sema_slot_depth(slot)
                         return SEMA_ORIGIN_STACK
                     }
                 }
@@ -3940,7 +3975,7 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
                 return SEMA_ORIGIN_ARENA
             }
             if allow_array_decay && sema_local_is_array[slot] {
-                sema_orig_depth = sema_local_depth[slot]
+                sema_orig_depth = sema_slot_depth(slot)
                 return SEMA_ORIGIN_STACK
             }
         }
@@ -4063,6 +4098,255 @@ func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32,
             return
         }
     }
+}
+
+// A closure is a function of its own. Its parameters, its locals and its
+// copies of the locals around it end with each call.
+var sema_inner_depth: u32
+
+var sema_inner_first: usize
+
+var sema_outer_depth: [WALK_MAX]u32
+
+var sema_outer_first: [WALK_MAX]usize
+
+// The local holds a closure.
+var sema_local_closure: [2048]bool
+
+// The closure that is read, and what its results borrow from the function
+// around it: a word of closure_borrow.
+var sema_inner_node: u32
+
+var sema_outer_node: [WALK_MAX]u32
+
+// The variable whose value holds the closure.
+struct SemaBinding {
+    pending: u32,
+    expected: ChildSpan,
+    initial: ChildSpan,
+    init_nd: u32,
+    init_off: u32,
+    free: bool,
+}
+
+// The closure that is read is the value of a variable without a type.
+var sema_inner_free: bool
+
+var sema_outer_binding: [WALK_MAX]SemaBinding
+
+// The walk has opened the scope of the closure, as it does for a block.
+func sema_closure_enter() {
+    sema_outer_binding[walk_depth] = SemaBinding.{ pending: sema_pending, expected: sema_expected, initial: sema_initial, init_nd: sema_var_init_nd, init_off: sema_var_init_off, free: sema_inner_free }
+    sema_outer_node[walk_depth] = sema_inner_node
+    sema_inner_node = walk_node() as u32
+    sema_inner_free = sema_cst_unwrap(sema_var_init_nd, sema_var_init_off).nd == sema_inner_node && sema_expected.en == sema_expected.st
+    if fl_value_call[sema_inner_node] != CLOSURE_PLAIN {
+        fl_value_call[sema_inner_node] = CLOSURE_READ
+    }
+    sema_outer_depth[walk_depth] = sema_inner_depth
+    sema_outer_first[walk_depth] = sema_inner_first
+    sema_inner_depth = sema_block_depth
+    sema_inner_first = sema_call_local_count
+}
+
+// The scope of the closure is still open, so its result can name its locals.
+func sema_closure_leave(src: []u8, di: u32) {
+    let n = walk_node() as u32
+    let body = lw_last[n]
+    if fl_sym(body) != g_sym_block {
+        sema_closure_result(src, di, SemaNode.{ nd: body, off: lw_start[body] - cst_pad[body], st: lw_start[body] })
+    }
+    sema_inner_depth = sema_outer_depth[walk_depth]
+    sema_inner_first = sema_outer_first[walk_depth]
+    sema_inner_node = sema_outer_node[walk_depth]
+    let binding = sema_outer_binding[walk_depth]
+    sema_pending = binding.pending
+    sema_expected = binding.expected
+    sema_initial = binding.initial
+    sema_var_init_nd = binding.init_nd
+    sema_var_init_off = binding.init_off
+    sema_inner_free = binding.free
+}
+
+// The depth at which the storage of a local ends.
+func sema_slot_depth(slot: usize) -> u32 {
+    if slot < sema_inner_first && sema_local_depth[slot] < sema_inner_depth {
+        return sema_inner_depth
+    }
+    return sema_local_depth[slot]
+}
+
+// The value x leaves the closure that is read. What lives in the function
+// around the closure lives longer.
+func sema_closure_result(src: []u8, di: u32, x: SemaNode) {
+    if fl_value_call[sema_inner_node] == CLOSURE_PLAIN {
+        return
+    }
+    var from = x
+    var decays = false
+    let whole = sema_cst_unwrap(x.nd, x.off)
+    if whole.nd != 0 && (cst_sym[whole.nd as usize] as u32) == sema_slice_sym {
+        from = sema_cst_child(whole.nd, whole.off, 0)
+        decays = true
+    }
+    let want = sema_want
+    if sema_inner_free {
+        // Nothing asks for a slice, so an array in a tuple is copied.
+        sema_want = 0
+    }
+    let origin = sema_cst_expr_origin(src, from.nd, from.off, decays, true, 0, 0)
+    sema_want = want
+    if origin == SEMA_ORIGIN_NONE {
+        return
+    }
+    if sema_orig_depth >= sema_inner_depth {
+        sema_push_diag(3002, SEMA_SEV_ERROR, x.st, di)
+        return
+    }
+    let word = CLOSURE_READ | (sema_orig_depth << 8) | (origin as u32)
+    if word > fl_value_call[sema_inner_node] {
+        fl_value_call[sema_inner_node] = word
+    }
+}
+
+// What a call of closure n can return a reference to, in the function around
+// it. If the walk has not read the closure yet, each reference that it names
+// counts.
+func sema_closure_origin(src: []u8, n: u32) -> u8 {
+    let word = fl_value_call[n]
+    if word == CLOSURE_PLAIN {
+        return SEMA_ORIGIN_NONE
+    }
+    if (word & CLOSURE_READ) != 0 {
+        sema_orig_depth = (word >> 8) & 0xffff
+        return (word & 255) as u8
+    }
+    var best = SEMA_ORIGIN_NONE
+    var level: u32 = 0
+    var x = lw_first[n]
+    var from: [WALK_MAX]u32
+    var depth: usize = 0
+    while x != 0 {
+        if fl_sym(x) == g_sym_identifier {
+            let slot = sema_local_index(src, ChildSpan.{ sym: g_sym_identifier, st: lw_start[x], en: lw_start[x] + cst_size[x] })
+            if slot < sema_call_local_count && sema_local_origin[slot] != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_local_origin_depth[slot] > level) {
+                best = sema_local_origin[slot]
+                level = sema_local_origin_depth[slot]
+            }
+        }
+        if lw_first[x] != 0 && depth < from.len {
+            from[depth] = x
+            depth += 1
+            x = lw_first[x]
+            continue
+        }
+        x = lw_next[x]
+        while x == 0 && depth > 0 {
+            depth -= 1
+            x = lw_next[from[depth]]
+        }
+    }
+    sema_orig_depth = level
+    return best
+}
+
+// The storage that the result of call n can borrow, as far as functions as
+// values take part: what a closure returns of the function around it, and each
+// reference that the program gives to a function that it does not name.
+func sema_value_origin(src: []u8, n: u32, depth: usize, sp_base: usize) -> u8 {
+    let callee = lw_first[n]
+    let named = fl_sym(callee) == g_sym_identifier
+    let through = fl_value_call[n]
+    var p: u32 = 0
+    if through == 0 {
+        // A direct call. Its result can come from a closure in its arguments.
+        guard named else {
+            return SEMA_ORIGIN_NONE
+        }
+        let target = sema_lookup(src, SEMA_NS_VALUE, lw_start[callee], lw_start[callee] + cst_size[callee])
+        guard target != AST_SYM_NONE else {
+            return SEMA_ORIGIN_NONE
+        }
+        guard sema_node_borrows(src, fl_ret[sema_sym_decl[target]]) else {
+            return SEMA_ORIGIN_NONE
+        }
+    } else if through != VALUE_CALL && fl_sym(through) == fl_lambda {
+        guard fl_value_call[through] != CLOSURE_PLAIN else {
+            return SEMA_ORIGIN_NONE
+        }
+        p = lw_first[through]
+    } else if through != VALUE_CALL {
+        guard sema_node_borrows(src, fl_after(src, through, "->")) else {
+            return SEMA_ORIGIN_NONE
+        }
+        p = fl_value_params(through)
+    }
+    var best = SEMA_ORIGIN_NONE
+    var level: u32 = 0
+    if named {
+        let slot = sema_local_index(src, ChildSpan.{ sym: g_sym_identifier, st: lw_start[callee], en: lw_start[callee] + cst_size[callee] })
+        if slot < sema_call_local_count {
+            best = sema_local_origin[slot]
+            level = sema_local_origin_depth[slot]
+        }
+    }
+    var arg = lw_next[lw_next[callee]]
+    while arg != 0 && arg != lw_last[n] {
+        if fl_sym(arg) == g_ssym_comma || fl_sym(arg) == g_sym_comment {
+            arg = lw_next[arg]
+            continue
+        }
+        while p != 0 && !fl_is_param(p) {
+            p = lw_next[p]
+        }
+        var borrows = through != 0
+        var decays = through == VALUE_CALL
+        if p != 0 {
+            borrows = sema_node_borrows(src, lw_last[p])
+            decays = fl_sym(fl_codec_alias(src, lw_last[p])) == fl_slice_type
+            p = lw_next[p]
+        }
+        if borrows || sema_holds_closure(src, arg) {
+            let origin = sema_cst_expr_origin(src, arg, lw_start[arg] - cst_pad[arg], decays, true, depth + 1, sp_base)
+            if origin != SEMA_ORIGIN_NONE && (best == SEMA_ORIGIN_NONE || sema_orig_depth > level) {
+                best = origin
+                level = sema_orig_depth
+            }
+        }
+        arg = lw_next[arg]
+    }
+    sema_orig_depth = level
+    return best
+}
+
+func sema_node_borrows(src: []u8, ty: u32) -> bool {
+    if ty == 0 {
+        return false
+    }
+    let t = fl_codec_alias(src, ty)
+    return sema_type_holds_borrow(src, ChildSpan.{ sym: fl_sym(t), st: lw_start[t], en: lw_start[t] + cst_size[t] })
+}
+
+// The value in hand leaves the function. A struct or an enum that a closure
+// has built can hold a slice, which the type of the function does not show.
+var sema_leaves: bool
+
+func sema_calls_closure(n: u32) -> bool {
+    let through = fl_value_call[n]
+    return through != 0 && through != VALUE_CALL && fl_sym(through) == fl_lambda
+}
+
+// A closure, or a local that holds one with a borrowed result.
+func sema_holds_closure(src: []u8, value: u32) -> bool {
+    let x = sema_cst_unwrap(value, lw_start[value] - cst_pad[value]).nd
+    if fl_sym(x) == fl_lambda {
+        return true
+    }
+    if fl_sym(x) != g_sym_identifier {
+        return false
+    }
+    let slot = sema_local_index(src, ChildSpan.{ sym: g_sym_identifier, st: lw_start[x], en: lw_start[x] + cst_size[x] })
+    return slot < sema_call_local_count && sema_local_closure[slot]
 }
 
 func sema_check_assign_escape(src: []u8, di: u32, lhs_nd: u32, lhs_off: u32, rhs_nd: u32, rhs_off: u32) {
@@ -4454,12 +4738,12 @@ func sema_check_call(src: []u8, di: u32) {
     let name = ast_call_spans[0]
     if name.sym != g_sym_identifier {
         let codec = fl_codec_call(src, walk_node() as u32)
-        sema_check_call_borrows(src, di, n, false, codec.mutable)
+        sema_check_call_borrows(src, di, n, false, codec.mutable | fl_value_mutable(src, walk_node() as u32))
         return
     }
     let callee = sema_lookup(src, SEMA_NS_VALUE, name.st, name.en)
-    if sema_local_call(src, name) {
-        sema_check_call_borrows(src, di, n, true, 0)
+    if sema_local_call(src, name) || fl_value_call[walk_node()] != 0 {
+        sema_check_call_borrows(src, di, n, true, fl_value_mutable(src, walk_node() as u32))
         return
     }
     if callee == AST_SYM_NONE {
@@ -5845,6 +6129,9 @@ struct FlowValue {
     moved: bool,
     truth: bool, // the result of a comparison, of && or ||, or of !
     bare: bool, // the result of a comparison of what can be two numbers
+    lent: bool, // a closure that names locals of the function around it
+    function: u32, // the node of the function whose name this is, or 0
+    gives: u32, // the place in fl_parts of what a call of this closure gives, or 0
     named: u32,
 }
 
@@ -6167,7 +6454,7 @@ func fl_literal(src: []u8, n: u32) -> FlowValue {
 // Most elements are numbers, of which only the type is known. They take no
 // place in the table.
 func fl_keep_part(part: u32, v: FlowValue) -> bool {
-    if v.owner == 0 && v.dim == 0 && v.params == 0 && v.state.size == 0 && v.result == 0 && v.named == 0 && !v.iter && !v.truth && !v.bare {
+    if v.owner == 0 && v.dim == 0 && v.params == 0 && v.state.size == 0 && v.result == 0 && v.named == 0 && !v.iter && !v.truth && !v.bare && v.function == 0 {
         if v.shape != 0 {
             fl_part_slot[part] = FL_PART_SHAPE | v.shape
         }
@@ -6330,12 +6617,17 @@ func fl_read(src: []u8, n: u32, take: bool) -> FlowValue {
             }
         }
         emptyValue.named = ty_global(src, n)
+        let di = fl_decl(src, n, SEMA_NS_VALUE)
+        if di != AST_SYM_NONE && ast_kind[di] == AST_DECL_FN {
+            emptyValue.function = ast_cst_node[di]
+        }
         return emptyValue
     }
     let v = fl_vars[slot].value
     if fl_vars[slot].subject != 0 {
         fl_receiver[n] = fl_vars[slot].subject
     }
+    fl_name_capture(slot)
     if slot < fl_capture && (v.owner != 0 || fl_sym(v.shape) == fl_chan) {
         fl_diag(3303, n)
         return emptyValue
@@ -6364,8 +6656,16 @@ func fl_prepare(src: []u8, di: u32) {
     let kind = ast_kind[di]
     if kind == AST_DECL_ENUM {
         walk_begin(root, sema_compute_cst_decl_start(di))
+        var inner: u32 = 0
         while walk_next() {
-            if !walk_leaving && fl_sym(walk_node() as u32) == fl_ref {
+            if walk_leaving {
+                if fl_sym(walk_node() as u32) == fl_func_type {
+                    inner -= 1
+                }
+            } else if fl_sym(walk_node() as u32) == fl_func_type {
+                // An enum can hold a function that takes a reference.
+                inner += 1
+            } else if fl_sym(walk_node() as u32) == fl_ref && inner == 0 {
                 sema_push_diag(3001, SEMA_SEV_ERROR, walk_start(), di)
             }
         }
@@ -7465,6 +7765,8 @@ func fl_function(src: []u8, di: u32, n: u32, method: bool) {
     fl_racing = 0
     fl_returns = 0
     fl_capture = 0
+    fl_inside = false
+    fl_lowest = 0
     fl_iterator_arg = 0
     fl_known_count = 0
     fl_lost_count = 0
@@ -7602,6 +7904,7 @@ func sema_flow(blob: []u8, src: []u8) {
     fl_pointer = ast_find_sym(blob, "pointer_type")
     for i in 0..g_node_count {
         fl_ref_field[i] = false
+        fl_value_call[i] = 0
     }
     fl_prim = ast_find_sym(blob, "primitive_type")
     fl_bool = ast_find_sym(blob, "bool_literal")
@@ -7614,6 +7917,10 @@ func sema_flow(blob: []u8, src: []u8) {
     fl_tuple_expr = ast_find_sym(blob, "tuple_expr")
     fl_tuple_type = ast_find_sym(blob, "tuple_type")
     fl_let_sym = ast_find_sym(blob, "let_stmt")
+    fl_func_type = ast_find_sym(blob, "func_type")
+    fl_func_params = ast_find_sym(blob, "func_params")
+    fl_func_param = ast_find_sym(blob, "func_param")
+    fl_func_row = ast_find_sym(blob, "func_row_type")
     fl_chan = ast_find_sym(blob, "chan_type")
     fl_error = ast_find_sym(blob, "error_type")
     fl_try = ast_find_sym(blob, "try_expr")
@@ -7839,6 +8146,10 @@ func fl_codec_error(src: []u8, name: str) -> bool {
 func fl_propagate(src: []u8, at: u32, ty: u32) {
     // A test ends with any error, because it only passes or fails.
     if ast_kind[fl_fn] == AST_DECL_TEST {
+        return
+    }
+    // The native compiler knows the errors of a closure and checks them.
+    if fl_inside && fl_result == 0 {
         return
     }
     if fl_sym(ty) == g_ssym_call_expr {
@@ -8231,6 +8542,80 @@ func fl_borrow(src: []u8, p: u32) -> bool {
     return ty.starts_with("&") || ty.starts_with("*")
 }
 
+// The function type that a type node stands for, or 0.
+func fl_function_type(src: []u8, ty: u32) -> u32 {
+    if ty == 0 {
+        return 0
+    }
+    var t = fl_codec_alias(src, ty)
+    if fl_sym(t) == fl_ref {
+        t = fl_codec_alias(src, lw_last[t])
+    }
+    while t != 0 && fl_sym(t) == fl_func_row {
+        t = fl_child(t, fl_func_type)
+    }
+    if fl_sym(t) != fl_func_type {
+        return 0
+    }
+    return t
+}
+
+// The first node of the parameters. A closure holds them itself. A function
+// type and a function have a list of them.
+func fl_value_params(t: u32) -> u32 {
+    if fl_sym(t) == fl_func_type {
+        return lw_first[fl_child(t, fl_func_params)]
+    }
+    if fl_sym(t) != fl_lambda {
+        return lw_first[fl_child(t, g_sym_param_list)]
+    }
+    return lw_first[t]
+}
+
+// What a call of a function value gives: the result of a function type or of a
+// function. A linear or an optional result has the rules of a named call.
+func fl_value_result(src: []u8, t: u32) -> FlowValue {
+    var ty = fl_after(src, t, "->")
+    if ty == 0 {
+        ty = fl_child(t, fl_error)
+    }
+    if ty == 0 {
+        var nothing: FlowValue
+        return nothing
+    }
+    return fl_value(src, ty)
+}
+
+func fl_is_param(p: u32) -> bool {
+    return fl_sym(p) == fl_func_param || fl_sym(p) == fl_lambda_param || fl_sym(p) == g_sym_param
+}
+
+// The parameters of a function value that can write. All of them, if the
+// checker does not know its type.
+func fl_value_mutable(src: []u8, n: u32) -> u64 {
+    let t = fl_value_call[n]
+    if t == 0 {
+        return 0
+    }
+    if t == VALUE_CALL {
+        return 0xffffffffffffffffu64
+    }
+    var p = fl_value_params(t)
+    var mask = 0u64
+    var bit = 0u64
+    while p != 0 {
+        if fl_is_param(p) {
+            let ty = fl_codec_alias(src, lw_last[p])
+            if bit < 64 && ((fl_sym(ty) == fl_slice_type && fl_text(src, lw_next[lw_next[lw_first[ty]]]) == "mut") || (fl_sym(ty) == fl_ref && fl_text(src, lw_next[lw_first[ty]]) == "mut")) {
+                mask |= (1u64 << bit)
+            }
+            bit += 1
+        }
+        p = lw_next[p]
+    }
+    return mask
+}
+
 func fl_call(src: []u8, n: u32) -> FlowValue {
     let name = lw_first[n]
     let text = fl_text(src, name)
@@ -8250,8 +8635,35 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
     var second: u32 = 0
     var last: u32 = 0
     var initialType = ""
+    var gives: u32 = 0
     if fl_sym(name) == g_sym_identifier && fl_find(src, name) == fl_count {
         callee = fl_decl(src, name, SEMA_NS_VALUE)
+        if callee == AST_SYM_NONE && !sema_builtin_call(text) {
+            let global = fl_package_name(src, lw_start[name], lw_start[name] + cst_size[name])
+            if global != fl_globals {
+                // A package variable that holds a function. The compiler
+                // refuses a call of any other one.
+                let colon = lw_next[fl_global[global]]
+                fl_value_call[n] = VALUE_CALL
+                if fl_text(src, colon) == ":" && fl_function_type(src, lw_next[colon]) != 0 {
+                    fl_value_call[n] = fl_function_type(src, lw_next[colon])
+                }
+            }
+        }
+    } else if fl_sym(name) == g_sym_identifier {
+        let slot = fl_find(src, name)
+        fl_value_call[n] = VALUE_CALL
+        let value = fl_vars[slot].value
+        let held = fl_function_type(src, value.shape)
+        if held != 0 {
+            fl_value_call[n] = held
+        } else if fl_sym(value.shape) == fl_lambda {
+            fl_value_call[n] = value.shape
+            gives = value.gives
+        } else if value.function != 0 {
+            fl_value_call[n] = value.function
+        }
+        fl_name_capture(slot)
     } else if fl_sym(name) == g_ssym_field_expr {
         let base = lw_first[name]
         let key = fl_text(src, lw_last[name])
@@ -8275,12 +8687,36 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
         recv = fl_visit(src, base, consume)
         fl_receiver[n] = recv.shape
         ty_settled(base)
+        if callee == AST_SYM_NONE {
+            let holder = fl_lookup_type(src, recv.shape)
+            if holder != AST_SYM_NONE && ast_kind[holder] == AST_DECL_STRUCT {
+                fl_value_call[n] = fl_function_type(src, fl_field_type(src, holder, lw_last[name]))
+            }
+        }
+        if key == "val" {
+            // A call of the function in an optional reads the payload too.
+            var holder = recv.shape
+            if fl_sym(holder) == fl_ref {
+                holder = lw_last[holder]
+            }
+            if fl_sym(holder) == fl_opt && !fl_proved(src, base) {
+                fl_diag(2017, name)
+            }
+        }
         context = key == "context" && recv.result != 0
         if index != fl_count && recv.iter {
             if recv.moved {
                 fl_diag(3305, n)
             }
             fl_vars[index].value.moved = true
+        }
+    } else if fl_sym(name) == sema_index_sym || fl_sym(name) == g_ssym_call_expr {
+        // table[i](x) and pick(i)(x)
+        let value = fl_visit(src, name, false)
+        fl_value_call[n] = VALUE_CALL
+        let held = fl_function_type(src, value.shape)
+        if held != 0 {
+            fl_value_call[n] = held
         }
     }
     var p = 0u32
@@ -8448,6 +8884,10 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
                 out.state = fl_to[callee]
             }
         }
+    } else if gives != 0 {
+        out = fl_parts[gives - 1]
+    } else if fl_value_call[n] != 0 && fl_value_call[n] != VALUE_CALL {
+        out = fl_value_result(src, fl_value_call[n])
     }
     if typed != AST_SYM_NONE {
         out.named = ty_result(src, typed, n, bound, goal)
@@ -9070,21 +9510,27 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
             fl_validate_fail(src, x)
             mt_failing = x
         }
-        if sym == sema_return_sym && fl_capture == 0 {
+        if sym == sema_return_sym && !fl_inside {
             ty_expect(x, ty_success(ty_of(src, fl_result)))
         }
         out = fl_visit(src, x, true)
+        if sym == sema_return_sym && fl_text(src, x) != "" && fl_text(src, x) != ";" {
+            fl_answered = true
+            if fl_inside {
+                fl_closure_result(src, out)
+            }
+        }
         if sym == fl_fail && fl_sym(x) != fl_int {
             fl_fail_value(src, x, out.shape)
         }
-        if sym == sema_return_sym && fl_capture == 0 {
+        if sym == sema_return_sym && !fl_inside {
             fl_type_check(src, fl_result, out.shape, x)
             ty_check(ty_success(ty_of(src, fl_result)), ty_success(ty_value(src, out)), x)
             if out.result != 0 {
                 fl_propagate(src, x, out.result)
             }
         }
-        if fl_sym(out.shape) == fl_lambda {
+        if fl_sym(out.shape) == fl_lambda && out.lent {
             fl_diag(3302, x)
         }
         if sym == fl_fail {
@@ -9305,6 +9751,14 @@ var fl_lambda: u32
 
 var fl_lambda_param: u32
 
+var fl_func_type: u32
+
+var fl_func_params: u32
+
+var fl_func_param: u32
+
+var fl_func_row: u32
+
 var fl_capture: usize
 
 var fl_iterator_arg: u32
@@ -9382,9 +9836,66 @@ func fl_tuple(src: []u8, pattern: u32, rhs: u32) {
     }
 }
 
+// The body that is read has a return statement with a value.
+var fl_answered: bool
+
+// A closure is read.
+var fl_inside: bool
+
+// The lowest local that a closure names, as far as its body is read.
+var fl_lowest: usize
+
+func fl_name_capture(slot: usize) {
+    if slot < fl_lowest {
+        fl_lowest = slot
+    }
+}
+
+// A result of the closure that is read is a number, which borrows nothing.
+var fl_plain: bool
+
+// The place in fl_parts of a result of the closure that is read, if the caller
+// has to consume or to test it.
+var fl_given: u32
+
+func fl_closure_result(src: []u8, v: FlowValue) {
+    if fl_given == 0 && (v.owner != 0 || fl_sym(v.shape) == fl_opt) {
+        if fl_parts_used == fl_parts.len {
+            sema_full(FULL_TUPLES, fl_parts.len, lw_start[v.shape])
+            return
+        }
+        fl_parts[fl_parts_used] = v
+        fl_parts[fl_parts_used].moved = false
+        fl_parts_used += 1
+        fl_given = fl_parts_used as u32
+    }
+    var text = ty_text(v.named)
+    if text == "" {
+        text = fl_scalar(src, v.shape)
+    }
+    var at: usize = 0
+    while at < text.len && (text[at] == SEMA_BYTE_QMARK || text[at] == SEMA_BYTE_BANG) {
+        at += 1
+    }
+    let name = str.slice(text, at, text.len)
+    if name == "bool" || name == "f32" || name == "f64" || name == "float" || name == "integer" || name == "void" || sema_integer(name) {
+        fl_plain = true
+    }
+}
+
 func fl_closure(src: []u8, n: u32) -> FlowValue {
     let before = fl_count
     let previous = fl_capture
+    let lowest = fl_lowest
+    let answered = fl_answered
+    let inside = fl_inside
+    let declared = fl_result
+    let fallible = fl_fallible
+    fl_inside = true
+    fl_result = 0
+    fl_fallible = true
+    fl_lowest = before
+    fl_answered = false
     let exits = fl_exited
     let returns = fl_returns
     fl_capture = before
@@ -9403,7 +9914,28 @@ func fl_closure(src: []u8, n: u32) -> FlowValue {
         }
         p = lw_next[p]
     }
-    let _body = fl_visit(src, lw_last[n], false)
+    let plain = fl_plain
+    let given = fl_given
+    fl_plain = false
+    fl_given = 0
+    let result = fl_visit(src, lw_last[n], false)
+    if fl_sym(lw_last[n]) != g_sym_block {
+        fl_closure_result(src, result)
+    }
+    if fl_plain {
+        fl_value_call[n] = CLOSURE_PLAIN
+    }
+    fl_plain = plain
+    if !fl_exited {
+        fl_finish(before)
+    }
+    if fl_answered && fl_sym(lw_last[n]) == g_sym_block && fl_falls(src, lw_last[n], 0) {
+        fl_diag(2016, n)
+    }
+    fl_answered = answered
+    fl_inside = inside
+    fl_result = declared
+    fl_fallible = fallible
     fl_count = before
     fl_capture = previous
     fl_returns = returns
@@ -9411,6 +9943,12 @@ func fl_closure(src: []u8, n: u32) -> FlowValue {
     var value: FlowValue
     value.shape = n
     value.params = arity
+    value.gives = fl_given
+    value.lent = fl_lowest < before
+    fl_given = given
+    if lowest < fl_lowest {
+        fl_lowest = lowest
+    }
     return value
 }
 
@@ -9605,6 +10143,31 @@ func fl_field(src: []u8, di: u32, name: u32) -> u32 {
     if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_STRUCT {
         return 0
     }
+    let ty = fl_field_type(src, di, name)
+    if ty == 0 {
+        fl_diag(2030, name)
+    }
+    return ty
+}
+
+// A field can hold a function, so a call of it is not a call of a method. The
+// compiler refuses a call of a field with another type.
+func fl_has_field(src: []u8, di: u32, key: str) -> bool {
+    if ast_kind[di] != AST_DECL_STRUCT {
+        return false
+    }
+    var ch = lw_first[ast_cst_node[di]]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_field_decl && fl_text(src, fl_child(ch, g_sym_identifier)) == key {
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+// The type of the named field of struct di, or 0.
+func fl_field_type(src: []u8, di: u32, name: u32) -> u32 {
     let key = fl_text(src, name)
     var ch = lw_first[ast_cst_node[di]]
     while ch != 0 {
@@ -9613,7 +10176,6 @@ func fl_field(src: []u8, di: u32, name: u32) -> u32 {
         }
         ch = lw_next[ch]
     }
-    fl_diag(2030, name)
     return 0
 }
 
@@ -12607,7 +13169,7 @@ func ty_method(src: []u8, recv: u32, key: str, at: u32) -> u32 {
     ty_params = 0
     if near != 0 {
         ty_check(near, ty_intern(text), at)
-    } else if !ty_extended && ty_owner(src, recv) != AST_SYM_NONE {
+    } else if !ty_extended && ty_owner(src, recv) != AST_SYM_NONE && !fl_has_field(src, ty_owner(src, recv), key) {
         ty_report(at, "no method ", key, " for ", text)
     }
     return AST_SYM_NONE
@@ -12998,7 +13560,7 @@ func sema_diag_text(code: u32) -> str {
         return "closure parameter needs a type"
     }
     if code == 3302 {
-        return "closure cannot be returned"
+        return "a closure that names a local of the function around it cannot be returned"
     }
     if code == 3303 {
         return "closure cannot capture a linear value"
