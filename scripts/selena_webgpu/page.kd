@@ -1,0 +1,268 @@
+pkg webgpu_check
+
+import (
+    std.json
+    std.text
+)
+
+struct Point {
+    x: usize,
+    y: usize,
+}
+
+struct Page {
+    canvas: usize,
+    play: usize,
+    reset: usize,
+    status: usize,
+}
+
+func number(raw: []u8) -> usize {
+    let n = text.ParseUint(raw)
+    if n.err != 0 {
+        return 0
+    }
+    return n.val as usize
+}
+
+func node(method: str, id: usize, selector: str) -> []u8 uses /net:rw, /rand:ro, /io/stderr:wo {
+    var params: [256]u8
+    var b = text.NewStringBuilder(params[..])
+    if id == 0 || !b.Append("{\"nodeId\":") || !b.AppendU64(id as u64) {
+        return b""
+    }
+    if selector != "" && (!b.Append(",\"selector\":\"") || !b.Append(selector) || !b.Append("\"")) {
+        return b""
+    }
+    if !b.Append("}") {
+        return b""
+    }
+    return command(method, b.String())
+}
+
+func find(root: usize, selector: str) -> usize uses /net:rw, /rand:ro, /io/stderr:wo {
+    return number(field(node("DOM.querySelector", root, selector), "nodeId"))
+}
+
+func document(controls: bool) -> Page uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+    for i in 0..80 {
+        // Navigation invalidates the blank document's node IDs. Retry the
+        // entire lookup if HTML parsing or navigation is still in progress.
+        clock.sleep_ms(100)
+        let reply = command("DOM.getDocument", "{\"depth\":0}")
+        let root = number(field(field(reply, "root"), "nodeId"))
+        let canvas = find(root, "canvas#frame")
+        if canvas != 0 {
+            let status = find(root, "#status")
+            if !controls && status != 0 {
+                return Page.{ canvas: canvas, status: status }
+            }
+            let play = find(root, "button#play")
+            let reset = find(root, "button#reset")
+            if play != 0 && reset != 0 && status != 0 {
+                return Page.{ canvas: canvas, play: play, reset: reset, status: status }
+            }
+        }
+    }
+    return Page.{  }
+}
+
+func attribute(data: []u8, name: str) -> str {
+    let list = json.NewArrIter(data)
+    if list.err == 0 {
+        var cursor = list.val
+        while true {
+            let key = cursor.Next()
+            if key.err != 0 || key.val.len == 0 {
+                break
+            }
+            let value = cursor.Next()
+            if value.err != 0 {
+                break
+            }
+            if plain(key.val) == name {
+                return plain(value.val)
+            }
+        }
+    }
+    return ""
+}
+
+func counter(data: []u8, name: str) -> usize {
+    return number(attribute(data, name).bytes())
+}
+
+func queueMatches(sent: usize, completed: usize, pending: u64) -> bool {
+    return pending <= 3 && completed <= sent && sent - completed == (pending as usize)
+}
+
+test "WebGPU samples match completed submissions and at most three pending frames" {
+    assert(queueMatches(0, 0, 0) && queueMatches(10, 7, 3))
+    assert(!queueMatches(10, 6, 4) && !queueMatches(10, 11, 0) && !queueMatches(10, 9, 0))
+}
+
+// A paused frame is ready only after the GPU's completion callback. The
+// in-flight count must agree with the number of completed submissions.
+func waitFor(page: &Page, state: str, minimum: usize) -> usize uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+    let start = clock.mono_ns()
+    var last: usize
+    var since: u64
+    while clock.mono_ns() - start < 20000000000u64 {
+        let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+        let mode = attribute(attrs, "data-state")
+        if mode == "error" || mode == "closed" || attrs.len == 0 {
+            break
+        }
+        let count = counter(attrs, "data-completed")
+        let sent = counter(attrs, "data-submitted")
+        let pending = text.ParseUint(attribute(attrs, "data-pending").bytes()) ?? 4
+        if (sent > 0 || count > 0) && !queueMatches(sent, count, pending) {
+            eprintln("Unexpected GPU queue, {} submitted, {} completed and {} pending.", sent, count, pending)
+            return 0
+        }
+        if mode == state && count >= minimum && (state == "playing" || pending == 0) {
+            let passes = counter(attrs, "data-passes")
+            let programs = counter(attrs, "data-programs")
+            let wrongScene = page.play != 0 && (passes != 4 || programs != 4 || attribute(attrs, "data-interactive") != "true")
+            if passes == 0 || programs == 0 || wrongScene {
+                eprintln("Unexpected canvas state {}", attrs.as_str())
+                return 0
+            }
+            // A final animation callback can already be queued when pause
+            // becomes visible, even after the previous submission completes.
+            if state == "playing" {
+                if clock.mono_ns() - start >= 500000000u64 {
+                    return count
+                }
+            } else if count == last && clock.mono_ns() - since >= 150000000u64 {
+                return count
+            }
+            if count != last {
+                last = count
+                since = clock.mono_ns()
+            }
+        }
+        clock.sleep_ms(35)
+    }
+    let status = field(node("DOM.getOuterHTML", page.status, ""), "outerHTML")
+    eprintln("Expected {} with at least {} completed frames. {}", state, minimum, status[..math.min(512usize, status.len)].as_str())
+    return 0
+}
+
+// Box coordinates are CSS pixels, independent of the canvas backing size.
+func center(id: usize) -> Point uses /net:rw, /rand:ro, /io/stderr:wo {
+    let data = field(node("DOM.getBoxModel", id, ""), "model")
+    let points = json.NewArrIter(field(data, "border"))
+    if points.err != 0 {
+        return Point.{  }
+    }
+    var list = points.val
+    var sum: [2]f64
+    for i in 0..8 {
+        let raw = list.Next()
+        if raw.err != 0 {
+            return Point.{  }
+        }
+        let v = json.ReadF64(raw.val)
+        if v.err != 0 {
+            return Point.{  }
+        }
+        sum[i % 2] += v.val
+    }
+    if sum[0] <= 0.0 || sum[1] <= 0.0 || sum[0] > 8192.0 || sum[1] > 8192.0 {
+        return Point.{  }
+    }
+    return Point.{ x: (sum[0] / 4.0) as usize, y: (sum[1] / 4.0) as usize }
+}
+
+func pointer(kind: str, x: usize, y: usize, buttons: u64) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    var params: [256]u8
+    var b = text.NewStringBuilder(params[..])
+    if !b.Append("{\"type\":\"") || !b.Append(kind) || !b.Append("\",\"x\":") || !b.AppendU64(x as u64) || !b.Append(",\"y\":") || !b.AppendU64(y as u64) || !b.Append(",\"button\":\"left\",\"buttons\":") || !b.AppendU64(buttons) || !b.Append(",\"clickCount\":1}") {
+        return false
+    }
+    return command("Input.dispatchMouseEvent", b.String()).len != 0
+}
+
+func gesture(id: usize, drag: usize) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    let p = center(id)
+    if p.x == 0 || p.y == 0 || !pointer("mousePressed", p.x, p.y, 1) {
+        return false
+    }
+    if drag > 0 && !pointer("mouseMoved", p.x + drag, p.y + drag / 3, 1) {
+        return false
+    }
+    return pointer("mouseReleased", p.x + drag, p.y + drag / 3, 0)
+}
+
+func keyboard(key: str, code: str) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    let events = ["rawKeyDown", "keyUp"]
+    for kind in events {
+        var params: [128]u8
+        var b = text.NewStringBuilder(params[..])
+        if !b.Append("{\"type\":\"") || !b.Append(kind) || !b.Append("\",\"key\":\"") || !b.Append(key) || !b.Append("\",\"code\":\"") || !b.Append(code) || !b.Append("\"}") {
+            return false
+        }
+        if command("Input.dispatchKeyEvent", b.String()).len == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// At rest each discrete control should produce just one submission. Wait
+// through the GPU completion and another quiet interval to catch duplicates.
+func cameraStep(page: &Page, previous: usize, control: str) -> usize uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+    var dispatched = false
+    if control == "wheel" {
+        let params = "{\"type\":\"mouseWheel\",\"x\":720,\"y\":584,\"deltaX\":0,\"deltaY\":-150}"
+        dispatched = command("Input.dispatchMouseEvent", params).len != 0
+    } else if control == "Minus" {
+        dispatched = keyboard("-", "Minus")
+    } else {
+        dispatched = keyboard(control, control)
+    }
+    if !dispatched {
+        eprintln("Could not dispatch {}.", control)
+        return 0
+    }
+    let next = waitFor(page, "paused", previous + 1)
+    if next != previous + 1 {
+        eprintln("{} expected one frame, completed count went from {} to {}.", control, previous, next)
+        return 0
+    }
+    return next
+}
+
+func backing(page: &Page, side: usize) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    let attrs = field(node("DOM.getAttributes", page.canvas, ""), "attributes")
+    if counter(attrs, "width") != side || counter(attrs, "height") != side {
+        eprintln("Expected {} pixels per side, found {}.", side, attrs.as_str())
+        return false
+    }
+    return canvasBox(page, side)
+}
+
+func canvasBox(page: &Page, side: usize) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    let box = field(node("DOM.getBoxModel", page.canvas, ""), "model")
+    if number(field(box, "width")) != side || number(field(box, "height")) != side {
+        eprintln("Expected a square canvas covering {} CSS pixels per side.", side)
+        return false
+    }
+    if side == 1024 {
+        let p = center(page.canvas)
+        if p.x != 720 || p.y != 584 {
+            eprintln("Expected the canvas at (720, 584), found ({}, {}).", p.x, p.y)
+            return false
+        }
+    }
+    return true
+}
+
+func viewport(mobile: bool) -> bool uses /net:rw, /rand:ro, /io/stderr:wo {
+    var params = "{\"width\":1440,\"height\":1168,\"deviceScaleFactor\":1,\"mobile\":false}"
+    if mobile {
+        params = "{\"width\":390,\"height\":844,\"deviceScaleFactor\":1,\"mobile\":true}"
+    }
+    return command("Emulation.setDeviceMetricsOverride", params).len != 0
+}

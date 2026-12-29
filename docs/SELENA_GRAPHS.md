@@ -250,6 +250,33 @@ The same Selena bounds kernel checks indirect arguments on both platforms.
 Use zero for the first instance on adapters without
 [`indirect-first-instance`](https://www.w3.org/TR/webgpu/#indirect-first-instance).
 
+### Check browser output
+
+The [Kuda browser check](../scripts/selena_webgpu/main.kd) expects
+`GPU_CHROME_ENDPOINT` from a headless Chromium test runner. Use a
+loopback browser WebSocket URL. The check opens its own tab and closes
+it when done. Pass an absolute path to the live page and a new directory.
+
+```sh
+kuda run scripts/selena_webgpu -- "$PWD/brooch.html" frames
+kuda run scripts/selena_webgpu -- --pixel "$PWD/sky.html" 31 115 184
+```
+
+The first command checks input, motion, pause, reset, the number of
+pending frames and a narrow viewport. It saves desktop, mobile and
+canvas images. The second checks the sky at its center. Supply four
+RGB triples instead to sample each quadrant in reading order. Add a
+final integer to set the graph's conditional count. On WSL, put
+`--windows` before the page path or `--pixel` to open a drive-mounted
+file in Windows Chromium.
+
+Compare a native reference PNG with the initial 1024 × 1024 canvas
+capture without a browser connection.
+
+```sh
+kuda run scripts/selena_webgpu -- --compare brooch.png frames/canvas.png
+```
+
 ## Run a graph on Metal
 
 To render a [cloisonné brooch](../examples/selena/metal/main.kd) on
