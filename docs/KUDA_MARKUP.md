@@ -9,6 +9,7 @@ Run `kuda check pages` on the package directory. `kuda check --json pages` point
 - Optional `pkg name` or `package name` declaration (defaults to `main`).
 - Single, aliased, and grouped top-level imports: `import std.math`, `import std.math as numeric`, `import ui "site/ui"`, `import ( ... )`, and relative `.kd`/`.kdm` imports (`import "./model.kd"`).
 - Up to `128` components per file, `24` props per component, and a `1 MiB` emitted Kuda buffer.
+- Up to `64` levels of nested markup, `32` levels of nested blocks (`@if`, `@for`, `@match`; each `@else if` counts as one level), `64` names from `@let` and `@for` at one place, `8` named slots per component, `16` `class:name` attributes per element, `32` `signal` and `derived` values, `32` handlers per island and `32` `@action` functions per file. One more gives `KD6000`.
 - Arbitrary Kuda prop types: `str`, `[]u8`, `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `isize`, `f32`, `f64`, `&T`, `[]T`, `[N]T`, `?T`, structs, and enums.
 
 ## Dual rendering (buffer and streaming)
@@ -16,18 +17,26 @@ Run `kuda check pages` on the package directory. `kuda check --json pages` point
 - **`component Name(props...)`** emits a zero-dependency buffer renderer:
   `func RenderName(mut kdmOut: []mut u8, kdmSlot: []u8, kdmAttrs: []u8, ...) -> usize`
   Files without stream components emit **no** `std.http` import.
+  The result is the number of bytes in the page. A result larger than `kdmOut.len` means that a buffer was too small: send nothing from it. Example: `let n = RenderCard(out[..], b"", b"", "Hi")`, then `if n > out.len { return }`.
 - **`stream component Name(props...)`** (and **`@stream component Name(props...)`**) emits a streaming renderer using `std.http.ChunkWriter`:
   `func WriteName(kdmW: &mut kdmHttp.ChunkWriter, kdmSlot: []u8, ...) uses /net:rw`
   Streaming components call nested stream children directly with `WriteChild(kdmW, ...)` and render nested buffer children into a small bounded stack buffer before writing to `kdmW`.
+  A stream component can stand only directly in another stream component, not in a buffer component and not between the tags of another component (`KD6000`).
+- The content between the tags of a component has room for `4096` bytes, the content of a named slot for `2048` bytes, and a buffer child in a stream component for `4096` bytes. Larger content is never cut: a buffer renderer returns a result larger than `kdmOut.len`, and a stream renderer sets `kdmW.failed` and ends without the last chunk.
 
 ## Expressions, attributes, and escaping
 
 - `{expr}` auto-escapes `str` and `[]u8` values with `kdmWeb.Escaped` (`x.web`) in buffer components and `kdmW.WriteEsc` in stream components.
-- URL attributes (`href`, `src`, `action`, `poster`, `formaction`, `xlink:href`) are statically checked at compile time (`KD6003`) and fail-closed validated at runtime with `kdmWeb.SafeHref` for dynamic expressions.
-- `@html(expr)` and `{@html(expr)}` emit caller-trusted raw bytes without escaping.
+- URL attributes (`href`, `src`, `action`, `poster`, `formaction`, `xlink:href`, `xml:base`, `data`, `cite`, `background`, `manifest`, `ping`, `longdesc`, `codebase`, `dynsrc`, `lowsrc`) are statically checked at compile time (`KD6003`) and fail-closed validated at runtime with `kdmWeb.SafeHref` for dynamic expressions. A character reference in the scheme, as in `javascript&#58;`, is refused too.
+- `srcset` and `imagesrcset` take only text, and each address in it is checked: `srcset="/a.png 1x, /b.png 2x"`. A value, as in `srcset={u}`, gives `KD6003`.
+- `style` takes only text, and the CSS rules below hold for it: `style="color: red"`. A value, as in `style={s}`, gives `KD6005`. Use `class:name={cond}` for a style that depends on a value.
+- `@html(expr)` and `{@html(expr)}` emit caller-trusted raw bytes without escaping. They work between tags only: `title={@html(s)}` gives `KD6002`.
+- `{` and `}` in text need quotes: `{"{x}"}`. A quote, `//` or `/*` in text can hide a brace, so write such text as `{"it's // here"}`.
+- The compiler knows the type of a prop, of its length and elements, and of a `@let` with a type. It takes a field and the result of a function as text. For a number or a boolean from there, name the type first: `@let price: i64 = item.price`, then `{price}`.
 - `a ?? b` lowers to `.has_val` / `.val` null-coalescing.
 - Boolean attributes (`disabled`, `checked`, `selected`, `hidden`, `open`, `required`, etc.) are omitted when false.
-- `class:name={cond}` merges conditional class toggles onto the element's `class="..."` attribute.
+- `class:name={cond}` merges conditional class toggles onto the element's `class="..."` attribute. The braces are needed.
+- A prop of a child component that is not text needs braces: `<Row count={5} />`. `count="5"` gives `KD6010`.
 
 ## Control flow, slots, and composition
 
@@ -35,34 +44,36 @@ Both unparenthesized and parenthesized forms are supported:
 
 - `@if cond { ... } @else if cond { ... } @else { ... }`
 - `@for item in items key={expr} { ... }` and `@for i, item in items key={expr} { ... }` (missing `key={...}` emits warning `KD6004`)
-- `@match expr { Pat(x) => { ... }, _ => { ... } }`
+- `@match expr { Pat(x) => { ... }, _ => { ... } }`. When `expr` is a prop, the compiler adds the name of its enum. For any other expression, write it: `Status.Ready(x) => { ... }`.
 - `@let name = expr` and `@let name: Type = expr`
 - Self-closing `<Card ... />` and block-children `<Layout title="Writing">...</Layout>` (inner children flow into `kdmSlot`).
-- `<Slot />` (default) and `<Slot name="actions" />` (named slot, targeted by `slot="actions"` on direct child elements).
+- `<Slot />` (default) and `<Slot name="actions" />` (named slot, targeted by `slot="actions"` on direct child elements). A slot name is text with letters, digits and `_` only.
 - `<Fragment>...</Fragment>` emits children directly with no wrapper tag.
 - Cross-package components `<ui.Card ... />` emit `ui.RenderCard(...)`.
 
 ## `@island`, safe `<svg>`, and scoped `<style>`
 
 - `@island component Counter(initial: i64) uses /dom/count:rw { ... }` supports `signal`, `derived`, formal contract annotations (`@invariant`, `@eventually`, `@fair`, `@requires`, `@ensures`), handlers (`func`), and typed `@click={handler}`, `@input={handler}`, `@submit={handler}` bindings. It emits `data-kdm-island`, `data-kdm-props`, and `data-kdm-on-*` attributes on the rendered HTML.
-- Inline `<svg>` elements are restricted to a safe SVG tag allowlist; `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, and disallowed SVG tags fail with `KD6002`.
-- Scoped `<style>` blocks allow CSS custom properties (`--*`, `var(--*)`) and `@media`, `@layer`, `@keyframes`, `@supports`, and `@container`, while rejecting `@import`, `expression(`, `behavior:`, unsafe `url(javascript:...)` / `url(vbscript:...)` / `url(data:text/html...)`, and unbalanced braces (`KD6005`).
+- Inline `<svg>` elements are restricted to a safe SVG tag allowlist; `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, and disallowed SVG tags fail with `KD6002`. The animation tags `<set>`, `<animate>`, `<animateTransform>`, `<animateMotion>` and `<animateColor>` fail everywhere, because they can put a script URL into `href` after the page has loaded.
+- `<meta http-equiv="refresh">` and a value in `http-equiv` fail with `KD6002`. Send a redirect from the server instead.
+- Scoped `<style>` blocks allow CSS custom properties (`--*`, `var(--*)`) and `@media`, `@layer`, `@keyframes`, `@supports`, and `@container`, while rejecting `@import`, `expression(`, `behavior:`, unsafe `url(javascript:...)` / `url(vbscript:...)` / `url(data:text/html...)`, and unbalanced braces (`KD6005`). `src(...)` follows the rules of `url(...)`. An address with a quote, a bracket, a brace or `/*` needs quotes: `url("/a(1).png")`.
+- `<style>` takes no attributes and needs its `</style>`. Its CSS must be complete, so that it cannot change the CSS of the next component. These also give `KD6005`: a comment, a string, a bracket, a `url(` or a rule without its end; `</style` in a string or a comment; `<!--` and `-->`; a zero byte; a backslash at the end of a line; a letter outside ASCII directly before `url(`; and more than `32` nested brackets.
 
 ## Diagnostics (`KD6000`–`KD6010`)
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
-| `KD6000` | error | Syntax error, unclosed tag, duplicate component, or exceeded file limit |
+| `KD6000` | error | Syntax error, unclosed tag or comment, duplicate component, or exceeded limit |
 | `KD6001` | error | Raw inline `on*` event attribute forbidden |
-| `KD6002` | error | Dangerous raw HTML or disallowed inline `<svg>` tag |
-| `KD6003` | error | Unsafe URL scheme in URL attribute |
+| `KD6002` | error | Dangerous raw HTML, `@html` in an attribute, or disallowed inline `<svg>` tag |
+| `KD6003` | error | Unsafe URL scheme in URL attribute, or a value in `srcset` |
 | `KD6004` | warning | Missing `<img alt>`, empty `<button>` without `aria-label`, or `@for` missing `key={...}` |
-| `KD6005` | error | Unsafe or malformed CSS in `<style>` |
+| `KD6005` | error | Unsafe or malformed CSS in `<style>` or `style="..."`, or a value in `style` |
 | `KD6006` | error | `@island` missing `uses /dom/...` capability or `@click`/`@input`/`@submit` outside `@island` |
 | `KD6007` | error | Cyclic reactive `derived` dependency graph |
 | `KD6008` | error | Component formal verification failure |
 | `KD6009` | error | Invalid or malformed import |
-| `KD6010` | error | Missing required or unknown child component prop |
+| `KD6010` | error | Missing required or unknown child component prop, or text for a number or a boolean |
 
 ## Manual Kuda equivalent
 
