@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
+
+## [0.20.0] - 2026-12-29
+
+### Highlights
+
+- **Language features (tuples, payload enums, closures, `impl`, formats, `@unit`, `@mdpp`):** tuples & destructuring (`#350`), enums with data & full `match` arm forms (`#351`), function types & closures (`#356`), `impl` blocks without traits (`#357`), format specs/`format()`/`panic`/`assert`/`eprint`/unit checks (`#355`), native `@mdpp` & `@mdpp_file` (`#363`, `#364`), `std.text` (`Cut`, `Splice`, `SpliceMany`, `ParseUintList`), `std.keyframes`, and `@banked` vars.
+- **Post-quantum cryptography & machine-code `@constant_time`:** pure-Kuda FIPS 203 ML-KEM-768 + `X25519MLKEM768` hybrid KEM with precomputed NTT tables & NIST ACVP `tcId=26` KATs (`#334`, `#342`), plus machine-code `@constant_time` instruction auditing (`div`/`idiv`/`udiv`/`sdiv`, secret branches & table accesses, `.facts.json` + fail-closed `KD4401`/`KD3403`, `#339`).
+- **MIR `darwin/arm64` & 99.7% self-host coverage:** enabled `--mir` on `darwin/arm64` and lowered `if`/`else if` value exprs, `min`/`max`, `abs`, rounding, and `MAtomic` (`#336`, `#349`).
+- **Supply-chain & dependency hygiene (`kuda lock`, `kuda audit`):** deterministic `kuda.lock` with recursive `tree_sha256`, capability ceiling & unpinned ref auditing (`KD4305`/`KD4306`/`KD4202`/`KD5015`/`KD5010`), native `fs.chmod` replacing `chmod --` (`#333`), and git-preferred `kuda get` (`#352`).
+- **Windows self-build & multi-platform targets:** `windows/amd64` PE32+ self-build (`proc.run`/`spawn`/`exec`, windows/OpenGL/Ink/audio/MP3, `#273`, `#354`), `ios/arm64` & `ios-simulator/arm64`, and `--target=browser` JS emitter.
+- **Selena render graphs, PNG film output, and intrinsics:** render graph checking & Metal stage metadata (`3c5594e`, `3fd5ce8`, `c566bd6`), direct RGBA8 PNG film encoder (`8d56cfd`), `fieldVoronoi`/`fieldDissolveMask` (`#367`), and `lumaRec709`/`bloomSoftKnee`/`colorGrade`/`vignetteMask`/`chromaticOffset` (`#368`).
+- **Metal prefill & `std.hex` / `fs` / `http` ergonomics:** Metal packed prefill & fused `kd_store_row` stores (`#369`), `std.hex`, `fs.IsDir`/`IsRegular`/`IsExecutable`/`CopyFilePreserveMode`, and `http.RequestHeader`/`WriteJSON`/`WriteText` (`#370`), plus `land/cicada-selfhost` (`#346`) and ranked strong liveness checks (`#371`).
+- **Security & fixes:** `/rand:ro` enforcement (`#359`), redirect secret stripping (`#358`), `--tape` named-env filtering (`#348`), float/cast const folding (`#362`), wrong-kind package consts/vars (`#366`), `kuda test --changed` tracking (`#365`), native resource lifetimes (`#345`), source schema (`#344`), retired Go-era help commands (`#353`), and docs tightening (`#360`).
+
 ### Security
 
 - `os.random` needs `/rand:ro` in the `uses` row of `main`. Before, a program could draw random bytes without it, also through a library, so `/rand` in a `uses` row told the reader nothing. The build stops with `KD4201 missing capability: main needs /rand (ro) in uses` and names the line that draws the bytes.
@@ -26,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The verifier checks small finite domains exhaustively when order alone cannot settle an arithmetic invariant.
+- Handler protocols can follow a boolean branch and check the index and value of an array write.
+- `liveness strong ranked` checks for cycles inside a request, even when a loop emits no protocol events. It reports the longest active control-flow path.
+- An array literal is the first value of a package constant or variable: `const Weights: [4]u32 = [1, 2, 1 << 4, 99]`, `var counts: [3]i64 = [7, 8, 9]`. The line stopped with `KD2415`, so programs filled such a table one element at a time.
+  - Elements are numbers, `bool`, text, bytes, values of an enum without data, and rows of these: `const Grid: [2][2]u8 = [[1, 2], [3, 4]]`. Each one is computed and checked as a constant of its type.
+  - A `const` table is read-only (`KD3005`), and another package can read an exported one.
+  - `--target=wasm32` and `--target=gopkg` accept these tables too, but not with text or bytes, and not with `@sizeof` or a quantity such as `5ms` in an element. A table that a target cannot hold is refused with the name of the target.
+  - Not built yet: structs, tuples, optionals and enums with data as elements, and an element of a table in the value of another constant. See "Tables" in `kudac/standalone/README.md`.
 - `kuda verify --protocol` accepts `liveness strong` after a schedule. It checks that each active task returns to idle under strong task fairness.
 - Protocols can require different arguments at successive calls to the same function. For example, `call.main.write(n)` and `call.main.write(n+1)` distinguish two writes.
 - Storage verification checks survivor bytes after a simulated power cut. Use byte parameters, indexed reads and `verify.bytes_equal` to distinguish records of the same length.
@@ -49,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A tuple can be a parameter, a local, a field, an array element, a type argument, and the value of `?T`, `!T` and `T ! E`. It has the layout of a struct with the same fields, takes no memory from an arena, and holds up to 64 elements.
   - The rules for borrowed, linear and zero values see through a tuple: `KD3002`, `KD3101`, `KD3102`, `KD2018`.
   - Not built yet: `(a, b) = (b, a)`, `for (a, b) in pairs`, tuples in `@wire` structs and in channels, and printing a tuple. See "Tuples" in `kudac/standalone/README.md`.
+- `@mdpp("text")` and `@mdpp_file("page.md")` build again: the compiler turns Markdown into HTML while it builds, and the program holds only the HTML, as `[]u8`. In the compiler that is written in Kuda both stopped with `KD2415` until now. For the 31 chapters of the Kuda and Shimu manuals the HTML is that of the Go compiler 0.14.0, except for the colours in 11 of 227 code blocks and for 33 table rows with `\|`: the Go compiler cut such a row at `\|`, and now `\|` is a `|` in its cell.
+  - A path that is absolute, leaves the folder of the source file or names no file stops the build with `KD5003`. A form that the renderer does not know stops it with the page and the line. See "Markdown pages" in `kudac/standalone/README.md`.
+  - `kuda test --changed` runs the tests again when a page changes.
+  - `--target=wasm32` and `--target=gopkg` do not take the two expressions.
 - `text.Cut(data, delim)` in `std.text` returns the bytes before and after the first delimiter as a tuple, or `none`. `examples/settings_script.kd` reads a file of `name = value` lines with it.
 - A package build compiles enums that carry data: `enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }`. A value is built with `Shape.Circle(2)`, `Shape.Rect.{ w: 2, h: 5 }` or the short form `.Circle(2)`, is copied like a struct and takes no memory from a heap. Until now such a value could only follow `fail`. The new section "Enums with data and `match`" in `kudac/standalone/README.md` has programs to start from.
 - Every form of an arm in `match`: a block with a value, a name for the value (`n => ...`), a condition (`n if n > 9 => ...`), and names for the data of a variant (`.Circle(r)`, `.Rect { w, h }`). They work for numbers, `bool`, text, bytes, enums and results. The value is computed once. These forms stopped with `KD2415`.
@@ -77,6 +106,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--target=wasm32` accepts `lib.Name.len` for an array of an imported package. The build stopped with `lowering failed`.
+- `--target=gopkg` refuses a store through a `[]T` parameter without `mut`, as `--target=wasm32` does. The Go function changed the array of the caller.
+- `--target=wasm32` and `--target=gopkg` refuse an array as a pattern of a `match`. The build gave no message, and the arm did not compare the elements.
+- A package constant or variable refuses a value of another kind than its type with `KD2015`, as a `let` does. Before, text in a number type was 0 without a message (`const X: i32 = "abc"`), `true` in a number type was 1, and a number in a `bool` was a `bool` that is neither `true` nor `false`: with `const X: bool = 2 * 3`, `if X` ran and `X == true` was false. A number in a struct or array type (`var s: S = 1`) built a program that stops with a segmentation fault. A `str` constant with a number as its value was refused only where the program used it. Text as a later term of a sum was 0 as well (`const X: i32 = 5 + "abc"` was 5); it is now an incompatible operation with `KD2015`.
+- `kuda test --changed` runs a test again when a constant or a package variable that it reaches changes. It skipped the test: after a change of `B` in `const C: usize = 1 + A * B`, `--changed` printed `selected=0 skipped=1` while plain `kuda test` failed. The reference walk read nothing of a constant or variable with a value.
+- `kuda test --changed` and `kuda test --fn` follow a function that is used as a value: `var op: func(usize) -> usize = twice`, `apply(half, 8)`, `let f = half`. Only a call counted before.
+- `kuda test` no longer stops with `KD2415 ... the syntax at 'Name'` when a test reaches a package variable without a value that stands before `func Name(...)`, such as `var n: usize` and then a function. `kuda check` and `kuda run` accepted the same file.
+- A constant computes floats as a function body does. `const A: f64 = 1.5 * 3.0` is 4.5; the self-hosted compiler refused it with `KD2415`. Without a type the compiler dropped the fractions without a message: `const A = 1.5 * 3.0` was 3 and `const T = 2 * 1.5` was 2. A comparison of floats in a constant compared the whole parts, so `1.5 < 1.7` was false and `2.5 == 2.9` was true.
+- A constant accepts a cast: `const G = (N + 1) as u8`, `const H: f64 = N as f64`. The compiler stopped with `KD2002 undefined name: as`.
+- `const N: usize = @sizeof(u64)` is 8. It was 0 without a message.
+- A signed constant compares and shifts as a signed number inside another constant. With `const NEG: i64 = -5`, `NEG < 0` was false and `NEG >> 1` was 9223372036854775805.
+- `~` on a float in a function body is refused with `KD2415`. It flipped the bits of the float, so `~1.5` was -3.0.
 - A line that starts with `(` after a line that ends with the name of a local or of a field is a new statement, or the value of a block. The self-hosted compiler read the two lines as one call and stopped with `KD2415` or `KD2002`.
 - A Windows program ends with the low 8 bits of its status, as on Linux and macOS: `os.exit(300)` gives 44 and no longer 300.
 - On Windows, a path of 260 characters or more fails with error 36 and no longer with error 2. A file that is not a program gives error 8, a pipe that nobody reads error 32, and 11 more errors of Windows have a number of their own instead of 5. `fs.mode` and `fs.unlink_checked` work.
@@ -97,9 +138,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pattern can name an enum with data through an alias: `S.Circle(r) => ...` with `type S = Shape`. It used to stop with `KD2302`.
 - A call `t.run(x)` stops the build with `KD2803` if the type has a method `run` and a field `run` that holds a function. The method used to win without a message.
 - The message for a closure whose parameters do not fit names those parameters: `found a closure with the parameters (str)`. It used to add the wanted type to the list.
+- The server of this repository's site (`site/`) builds again with the current compiler: its pages call the `Write...` functions that a `@stream component` gives, and it uses Shimu v0.7.0. `KUDA_SITE_ADDR` sets the address to listen on, so a run on your own machine can stay on `127.0.0.1`. `site/README.md` lists the three parts that do not build or work yet.
 
 ### Changed
 
+- **Breaking:** a constant below zero needs a type. `const Low = -3` is refused with `KD2004`. It was the `u64` 18446744073709551613, so `Low < 0` was false. Write `const Low: i64 = -3`.
+- **Breaking:** a constant without a type is a float if its value has a float in it: `const A = 1.5 * 3.0` is the `f64` 4.5 and was the whole number 3. A float value in a constant with a whole-number type is refused with `KD2402`: `const N: i64 = 1.5 * 2` was 2. Write the cast, `(1.5 * 2) as i64`.
+- A constant without a type that ends with a cast has the type of the cast.
+- New suite `scripts/test_kudac_const.kd`. It computes 121 expressions as a constant and in a function body and compares the two on Linux/amd64, with `--mir=verify` and, with `KUDA_ARM64_RUNNER`, on Linux/arm64.
 - On Linux, `kuda get` fetches a public GitHub module with `git` if a program `git` is on the `PATH`. It used to take the HTTPS client built into `kuda` for each of them. Nobody outside the project has reviewed that client, and `kuda get` compares a module with no known digest, so the connection is the only protection of a first download. See "Fetch a module" in `kudac/standalone/README.md`.
   - Without `git` on the `PATH`, `kuda get` uses the built-in client as before. The new option `--https` uses it even if `git` is there. It ends with status 2 for a private module, another host, a commit or a pseudo-version, and on macOS.
   - The line `fetched:` ends with `(with git)` or `(over HTTPS with the built-in client)`. A script that takes the folder from the end of that line needs an update.

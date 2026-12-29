@@ -1,0 +1,122 @@
+pkg graph_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+const (
+    counterGraph = """
+        graph Counter(size: uvec2) {
+            uniform state: start
+            uniform camera: base
+            buffer rows: upload(u32, 3)
+            buffer fallback: upload(u32, 1)
+            buffer seed: history(u32, 1)
+            buffer doubled: storage(u32, 3)
+            buffer totals: feedback(u32, 16)
+            pass count = compute sum.add(frame: state, sums: totals, items: doubled or fallback, bias: seed) dispatch(1, 1, 1)
+            pass expand = when(active) compute twice.scale(frame: state, dst: doubled, src: rows) dispatch(1, 1, 1)
+            pass init = once compute start.seedValue(frame: state, baseValue: seed) dispatch(1, 1, 1)
+            pass present = render base(camera) -> color(swapchain) clear(1, 0, 0, 1)
+        }
+        """
+    seedShader = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read_write baseValue: [1]u32;
+            @workgroup(1) kernel seedValue(gid: global_invocation_id) {
+                baseValue[0u] = baseValue[0u] + 1u;
+            }
+        }
+        """
+    scaleShader = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read src: []u32;
+            @group(0) @binding(2) storage read_write dst: []u32;
+            @workgroup(4) kernel scale(gid: global_invocation_id) {
+                if gid.x < arrayLength(&src) && gid.x < arrayLength(&dst) {
+                    dst[gid.x] = 2u * src[gid.x];
+                }
+            }
+        }
+        """
+    sumShader = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read items: []u32;
+            @group(0) @binding(2) storage read bias: [1]u32;
+            @group(0) @binding(3) storage read_write sums: []u32;
+            @workgroup(1) kernel add(gid: global_invocation_id) {
+                let n = arrayLength(&items);
+                sums[0u] = sums[0u] + n;
+                sums[1u] = sums[1u] + items[n - 1u] + bias[0u];
+                sums[2u] = arrayLength(&sums);
+                sums[3u] = bias[0u];
+            }
+        }
+        """
+)
+
+func counters(f: &mut Fixture) -> bool uses /io/stderr:wo {
+    let shaders = [selena.GraphShader.{ alias: "sum", source: sumShader }, selena.GraphShader.{ alias: "base", source: baseShader }, selena.GraphShader.{ alias: "twice", source: scaleShader }, selena.GraphShader.{ alias: "start", source: seedShader }]
+    return link(f, counterGraph, shaders[..])
+}
+
+// Little-endian u32 values. The graph adds one to the seed on the
+// first frame only. The last source element is doubled to 14.
+func counterInputs(mut values: []mut u8, mut inputs: []mut selena.GraphBinding) {
+    values[0] = 1
+    values[4] = 3
+    values[8] = 7
+    values[12] = 2
+    values[16] = 4
+    inputs[0] = selena.GraphBinding.{ name: "rows", bytes: values[..12] }
+    inputs[1] = selena.GraphBinding.{ name: "fallback", bytes: values[12..16] }
+    inputs[2] = selena.GraphBinding.{ name: "seed", bytes: values[16..20] }
+}
+
+func feedback() -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    guard counters(&mut f) else {
+        return false
+    }
+    var values: [20]u8
+    var inputs: [3]selena.GraphBinding
+    counterInputs(values[..], inputs[..])
+    for active in 0..2 {
+        var image: [bytes]u8
+        var words: [64]u8
+        let frame = selena.GraphFrame.{ width: width, height: height, count: active, repeats: 4 }
+        let result = selena.RenderGraphWithFeedback(&f.program, f.code[..], &frame, inputs[..], image[..], words[..])
+        if result.err != 0 {
+            eprintln("Counter: {}", selena.GraphMessage(result.err))
+            return false
+        }
+        var expected: [16]u32
+        expected[0] = 4
+        expected[1] = 28
+        if active != 0 {
+            expected[0] = 12
+            expected[1] = 76
+        }
+        expected[2] = 16
+        expected[3] = 5
+        var reader = wire.NewByteReader(words[..])
+        for i in 0..expected.len {
+            let value = wire.ReadU32LE(&mut reader)
+            if value != expected[i] {
+                eprintln("active {} feedback[{}] expected {}, got {}", active, i, expected[i], value)
+                return false
+            }
+        }
+        if !pixel(image[..], 0, 0, 255, 0, 0) || !pixel(image[..], width - 1, height - 1, 0, 255, 0) {
+            return false
+        }
+    }
+    return true
+}

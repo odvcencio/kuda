@@ -118,7 +118,9 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/deprecated.kd` | Deprecated functions of imported packages |
 | `standalone/serve.kd` | Input and output of `lsp` and `mcp` |
 | `standalone/testing.kd` | `kuda test` |
-| `standalone/embed.kd` | `--embed` |
+| `standalone/embed.kd` | `--embed`, and reading the pages of `@mdpp_file` |
+| `standalone/mdpp.kd` | `@mdpp` and `@mdpp_file`: the path rules, and the HTML as a value of the program |
+| `standalone/markdown.kd`, `standalone/markdown_text.kd`, `standalone/markdown_code.kd` | Markdown to HTML: the blocks of a page, the text in a block, and the colours of code |
 | `standalone/host.kd` | Embedded library, and reading source files |
 | `standalone/output.kd` | Replaces output files after a complete build |
 | `standalone/get.kd` | Starts the program that downloads modules |
@@ -143,6 +145,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/tuple.kd` | Tuples |
 | `standalone/callable.kd` | Function types |
 | `standalone/constants.kd` | Const parameters and array lengths |
+| `standalone/tables.kd` | Array literals as the first value of package constants and variables |
 | `standalone/infer.kd` | Type arguments of generic functions |
 | `standalone/traits.kd` | Traits, `impl` blocks and type aliases |
 | `standalone/methods.kd` | What a block gives beyond its trait: `impl` without a trait, default methods, functions without `self`, and the bounds `Eq` and `Ord` |
@@ -333,9 +336,10 @@ Each suite is a program in `scripts/`. Its first comment says what it tests and 
 | You changed | Run |
 |---|---|
 | Checker, or what `check` and `build` accept | `test_kudac_verdict.kd`, `test_kudac_wave5_lang.kd`, `test_kudac_errors.kd`, `test_kudac_derive.kd` |
-| Enums and `match`, tuples, function values, generic code and methods, formats | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd` |
+| Enums and `match`, tuples, function values, generic code and methods, formats, constants | `test_kudac_enum.kd`, `test_kudac_tuple.kd`, `test_kudac_funcval.kd`, `test_kudac_generic.kd`, `test_kudac_format.kd`, `test_kudac_const.kd` |
 | Command line | `test_kudac_cli.kd`, `test_kudac_tools.kd`, `test_kudac_capacity.kd`, `test_kudac_lock.kd` |
 | Formatter | `test_kudac_fmt.kd` |
+| Markdown pages (`@mdpp`, `@mdpp_file`) | `test_kudac_mdpp.kd` |
 | Editor and agent servers | `test_kudac_native_serve.kd` |
 | Code for amd64 | `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_proof_fuzz.kd`, `test_kudac_native_io.kd`, `test_kudac_native_v011.kd` |
 | Code for arm64 | `test_kudac_arm64.kd` |

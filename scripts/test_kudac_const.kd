@@ -1,0 +1,766 @@
+#!/usr/bin/env -S kuda run
+
+// Constants that the compiler computes during the build: products and
+// quotients of floats, the type of a constant that names no type, @sizeof as
+// an operand, and a struct that needs a constant declared after it. Also
+// tables: an array literal as the first value of a package constant or
+// variable. Supply the standalone compiler.
+//
+// Each program is built twice for this platform, the second time through the
+// intermediate form with --mir=verify, and both must behave the same. The
+// variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs, such as an emulator. The suite then runs each program
+// for linux/arm64 too.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func build(option: str, source: str, out: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [8]str = ["-i", "PATH=", compiler, "build", option, "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+// Run out through a shell that joins both outputs, on the runner if it is not
+// empty. want has no line end after the last line.
+func behaves(name: str, out: str, on: str, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let args: [4]str = ["-c", "cd \"$0\" && \"$@\" 2>&1", folder, out]
+    var other: [5]str
+    for i in 0..3 {
+        other[i] = args[i]
+    }
+    other[3] = on
+    other[4] = out
+    var rc: i32 = 0
+    if on == "" {
+        rc = run("/bin/sh", args)
+    } else {
+        rc = run("/bin/sh", other)
+        emulated += 1
+    }
+    if rc == 0 && text().trim() == want.trim() {
+        return true
+    }
+    eprintln("FAIL {}: {} ended with status {}; output [{}], expected [{}]", name, out, rc, text(), want)
+    return false
+}
+
+// A program that check accepts and that prints want on each path.
+func prints(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}\n{}", name, text())
+        return false
+    }
+    let options: [3]str = ["--platform=linux/amd64", "--mir=verify", "--platform=linux/arm64"]
+    let on: [3]str = ["", "", runner]
+    for i in 0..3 {
+        if i == 2 && runner == "" {
+            continue
+        }
+        let out = path("program")
+        if build(options[i], src, out) != 0 {
+            eprintln("FAIL building {} with {}\n{}", name, options[i], text())
+            return false
+        }
+        if !behaves(name, out, on[i], want) {
+            return false
+        }
+    }
+    println("PASS {}", name)
+    used = mark
+    return true
+}
+
+// Declarations that check and build refuse with the same code and reason. A
+// head without a main gets one that returns 0.
+func refused(name: str, code: str, reason: str, head: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    var rest = "\nfunc main() -> i32 {\nreturn 0\n}\n"
+    if contains(head, "func main(") {
+        rest = "\n"
+    }
+    if !save(src, cat("pkg main\n", cat(head, rest))) {
+        return false
+    }
+    if check(src) != 1 || !contains(text(), code) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    let rc = build("--simd=auto", src, path("program"))
+    if rc <= 0 || !contains(text(), code) || !contains(text(), reason) || fs.exists(path("program")) {
+        eprintln("FAIL {}: build gave status {}, expected {} {}: [{}]", name, rc, code, reason, text())
+        return false
+    }
+    println("PASS {} is {}", name, code)
+    used = mark
+    return true
+}
+
+// Append s to the pool. A source text grows in place this way.
+func push(s: str) {
+    assert(s.len <= pool.len - used)
+    for i, c in s {
+        pool[used + i] = c
+    }
+    used += s.len
+}
+
+func pushNumber(n: usize) {
+    if n >= 10 {
+        pushNumber(n / 10)
+    }
+    pool[used] = 48u8 + ((n % 10) as u8)
+    used += 1
+}
+
+// The declaration `const C<k>[: ty] = e`.
+func constant(k: usize, ty: str, e: str) {
+    push("const C")
+    pushNumber(k)
+    if ty != "" {
+        push(": ")
+        push(ty)
+    }
+    push(" = ")
+    push(e)
+    push("\n")
+}
+
+// The same expression in main, and a comparison of the two printed values.
+// A float is compared by its bits as an f64.
+func compare(k: usize, ty: str, e: str, real: bool) {
+    push("let r")
+    pushNumber(k)
+    if ty != "" {
+        push(": ")
+        push(ty)
+    }
+    push(" = ")
+    push(e)
+    push("\nif (format(a[..], \"{}\", ")
+    if real {
+        push("math.f64_bits(C")
+        pushNumber(k)
+        push(" as f64)")
+    } else {
+        push("C")
+        pushNumber(k)
+    }
+    push(") ?? \"a\") != (format(b[..], \"{}\", ")
+    if real {
+        push("math.f64_bits(r")
+        pushNumber(k)
+        push(" as f64)")
+    } else {
+        push("r")
+        pushNumber(k)
+    }
+    push(") ?? \"b\") {\nprintln(\"C")
+    pushNumber(k)
+    push(" differs\")\nbad += 1\n}\n")
+}
+
+// Each expression is the value of a constant and of a variable in main. The
+// program compares the two as printed, so a difference of the type shows too:
+// -1 and 18446744073709551615 have the same bits.
+func agrees() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // Floats without a type on the constant.
+    let floats: [39]str = ["1.5 * 3.0", "7.0 / 2.0", "1 / 2 * 2.0", "7 / 2 * 1.0", "7 / 2 + 1.0", "1.0 + 7 / 2", "1.5 * (7 / 2)", "N * 1.5", "N / 2 * 1.0", "(7 / 2) * 1.0", "2 * 1.5", "-(1.5 + 2.5) * 2.0 / 4.0", "A32 * 2", "A32 * B64", "B64 * A32", "A32 * 2.5", "(3 as f64) * 0.5", "(7 / 2) as f64", "3 as f32", "U * 1.0", "G8 * 1.5", "I8 * 1.5", "0.1 + 0.2", "1.0e300 * 1.0e7", "N as f64 / 2.0", "2.5 as f32", "A32 / 3", "1.0 / 3.0", "B64 / 3 - 1", "0.1 * 3", "1.0e-320 * 0.5", "NEG * 0.5", "NEG / 2 * 1.0", "2.0 * NEG", "1.5 - N", "N - 1.5", "(0.1 as f32) * 3.0", "1 / 3 + 1.0 / 3", "3.0 * 1.1 * 7 / 9"]
+    // Whole numbers and truth values without a type on the constant.
+    let wholes: [51]str = ["3.7 as i64", "-3.7 as i64", "1.0e30 as i32", "1.0e30 as u8", "-5.5 as u8", "-1.0e30 as i64", "255.9 as u8", "1.0e30 as u64", "-0.9 as i32", "7 / 2", "N / 2", "(1.5 * 4.0) as i64 + 1", "300.7 as u8", "-129.5 as i8", "127.9 as i8", "4294967296.5 as u32", "9.2233720368547758e18 as i64", "1.8446744073709552e19 as u64", "0.99 as u64", "2.5 as u16", "(A32 * 3) as i32", "(B64 * 1.0e18) as i64", "-32768.9 as i16", "-32769.0 as i16", "65535.99 as u16", "9007199254740993.0 as i64", "-0.0 as i64", "1.0e-300 as i32", "(NEG * 1.5) as i64", "(NEG * 1.5) as u32", "4.0e9 as i32", "-4.0e9 as i32", "4.0e9 as u32", "NEG / 2", "NEG % 3", "NEG >> 1", "T2 * 2 / 4", "1.5 < 2.5", "2 < 2.5", "2.5 == 2.5", "A32 < B64", "N > 6.5", "1.5 >= 1.5", "1.5 != 1.5", "3 <= 2.5", "NEG < 0", "NEG * 1.0 < 0.0", "A32 == 1.5", "0.1 + 0.2 == 0.3", "N / 2 == 3.5", "N / 2.0 == 3.5"]
+    // A type on the constant and on the variable.
+    let types: [31]str = ["f64", "f64", "f32", "f64", "f32", "f64", "i64", "u8", "f64", "f32", "f64", "f64", "f32", "f64", "f64", "f32", "i32", "f64", "f64", "f32", "f32", "f32", "f32", "f32", "f32", "f32", "f64", "f32", "f64", "u8", "i64"]
+    let typed: [31]str = ["N / 2", "7 / 2", "7 / 2", "7 / 2 * 2", "1.0 / 3.0", "10 / 4", "(1.5 * 2) as i64", "3.9 as u8", "A32 * 2.5", "(B64 * 2.0) as f32", "N as f64", "5 - 3", "0.1 + 0.2", "NEG * 3", "NEG / 2", "N / 2 * 0.5 as f32", "-7.9 as i32", "(N as f32) / 3", "U / 2", "A32 * A32 - 1", "N * 0.5", "B64 * 2.0", "N * 0.1", "NEG * 0.1", "B64 * B64", "0.1 * 3", "A32 * 0.1", "1 / 3", "NEG >> 1", "N * 30", "NEG * NEG - 30"]
+    let start = used
+    push("pkg main\nconst N = 7\nconst NEG: i64 = -5\nconst T2: i64 = -5\nconst A32: f32 = 1.5\nconst B64: f64 = 0.1\nconst U: u64 = 18446744073709551615\nconst G8: u8 = 200\nconst I8: i8 = -3\n")
+    var k: usize = 0
+    for e in floats {
+        constant(k, "", e)
+        k += 1
+    }
+    for e in wholes {
+        constant(k, "", e)
+        k += 1
+    }
+    for i, e in typed {
+        constant(k, types[i], e)
+        k += 1
+    }
+    push("func main() -> i32 uses /io/stdout:wo {\nvar bad: usize = 0\nvar a: [64]u8\nvar b: [64]u8\n")
+    k = 0
+    for e in floats {
+        compare(k, "", e, true)
+        k += 1
+    }
+    for e in wholes {
+        compare(k, "", e, false)
+        k += 1
+    }
+    for i, e in typed {
+        compare(k, types[i], e, types[i] == "f64" || types[i] == "f32")
+        k += 1
+    }
+    push("println(\"{} of 121 differ\", bad)\nreturn 0\n}\n")
+    return prints("121 constants have the value of the same expression in main", pool[start..used].as_str(), "0 of 121 differ")
+}
+
+// A product or a quotient of floats is computed as the program would compute
+// it at run time, with or without a type on the constant.
+func floats() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("products and quotients of floats", """
+        pkg main
+        const A = 1.5 * 3.0
+        const B = 7.0 / 2.0
+        const C = 1.5 / 2.0
+        const D = 2.5
+        const E: f64 = 1.5 * 3.0
+        const F: f64 = D * 2.0
+        const G = -(1.5 + 2.5) * 2.0 / 4.0
+        const H: f64 = G * G - 1.0
+        const I = 2 * 1.5
+        const J = H / 3.0
+        const K = 7 / 2 * 1.0
+        const L = 1.0 + 7 / 2
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {}", A, B, C, D, E)
+            println("{} {} {} {} {} {} {}", F, G, H, I, J, K, L)
+            return 0
+        }
+        """, "4.500000 3.500000 0.750000 2.500000 4.500000\n5.000000 -2.000000 3.000000 3.000000 1.000000 3.000000 4.500000") && prints("a constant of f32, negative zero and a large product", """
+        pkg main
+        const P: f32 = 1.0 / 3.0
+        const NZ: f64 = -0.0 * 1.0
+        const BIG: f64 = 1.0e300 * 1.0e7
+        const N = 3
+        const X: f32 = N * 0.5
+        func main() -> i32 uses /io/stdout:wo {
+            let q: f32 = 1.0 / 3.0
+            println("{} {} {} {}", math.f32_bits(P) == math.f32_bits(q), math.f64_bits(NZ) == 0x8000000000000000, BIG > 1.0e306, X)
+            return 0
+        }
+        """, "true true true 1.500000")
+}
+
+// Constants of whole numbers keep their values and their types. A signed
+// operand compares and shifts as a signed number.
+func wholeNumbers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("constants of whole numbers", """
+        pkg main
+        const A = 7 / 2
+        const B = (3 + 4) * 2
+        const C: u8 = 200 + 55
+        const D = 1 << 10
+        const E = A == 3
+        const F = 3
+        const G = F * 2 + 1
+        const Big = 18446744073709551615 - 1
+        const Two = 3 - 1
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {} {} {} {}", A, B, C, D, E, F, G, Big, Two)
+            return 0
+        }
+        """, "3 14 255 1024 true 3 7 18446744073709551614 2") && prints("comparisons and shifts of signed constants", """
+        pkg main
+        const NEG: i64 = -5
+        const A = NEG >> 1
+        const B = NEG < 0
+        const C = NEG > 3
+        const D = 3 >= NEG
+        const H: i8 = -3
+        const I = H < 0
+        const J = H >> 1
+        const K = NEG <= -5
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {} {}", A, B, C, D, I, J, K)
+            return 0
+        }
+        """, "-3 true false true true -2 true")
+}
+
+// A cast between a float and a whole number, and a comparison of floats.
+func casts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("casts and comparisons of floats", """
+        pkg main
+        const N = 7
+        const A = 3.7 as i64
+        const B = -3.7 as i64
+        const C = 1.0e30 as i32
+        const D = -5.5 as u8
+        const E = 255.9 as u8
+        const F = 1.0e30 as u64
+        const G: f64 = N as f64 / 2
+        const H = (7 / 2) as f64
+        const I = 2.5 as f32
+        const K = 1.5 < 2.5 && 2 > 1.5
+        const L = N as f64
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {} {} {} {}", A, B, C, D, E, F)
+            println("{} {} {} {} {}", G, H, I, K, L)
+            return 0
+        }
+        """, "3 -3 2147483647 0 255 18446744073709551615\n3.500000 3.000000 2.500000 true 7.000000")
+}
+
+// @sizeof is an operand of a constant, also for a struct whose layout needs
+// another constant, in either order of declaration.
+func sizes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("@sizeof in a constant", """
+        pkg main
+        struct Header {
+            magic: u32,
+            len: u16,
+            kind: u8,
+            pad: u8,
+            body: [LEN]u8,
+        }
+        const LEN: usize = 4 * 6
+        const HS: usize = @sizeof(Header)
+        const TWO = @sizeof(Header) * 2 + 1
+        const ARR: usize = @sizeof([3]Header)
+        const W = @sizeof(u64)
+        const N: usize = @sizeof(u64)
+        const R = @sizeof(u64) * 1.5
+        func main() -> i32 uses /io/stdout:wo {
+            let k: usize = @sizeof(u64)
+            var table: [W]u8
+            println("{} {} {} {} {} {} {} {}", HS, TWO, ARR, W, N, k, table.len, R)
+            return 0
+        }
+        """, "32 65 96 8 8 8 8 12.000000") && prints("a struct that needs a later constant", """
+        pkg main
+        struct S {
+            a: [N]u8,
+            b: u32,
+        }
+        const HS = @sizeof(S)
+        const N: usize = 3 * 4
+        func main() -> i32 uses /io/stdout:wo {
+            var s: S
+            println("{} {} {}", HS, N, s.a.len)
+            return 0
+        }
+        """, "16 12 12")
+}
+
+func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names: [17]str = ["a float in a constant of i64", "a float constant in a constant of usize", "a division by zero", "a product above the range of f64", "a remainder of floats", "a bool in a product of floats", "@offsetof in a constant", "a size that needs itself", "a constant without a value", "a negative constant without a type", "a difference below zero without a type", "a sum with a negative constant, without a type", "a bit operator on a float", "the operator ~ on a float", "a bool cast to a float", "a float cast to a bool", "the operator ~ on a float in a function"]
+    let codes: [17]str = ["KD2402", "KD2402", "KD2902", "KD2003", "KD2415", "KD2015", "KD2415", "KD2902", "KD1001", "KD2004", "KD2004", "KD2004", "KD2415", "KD2415", "KD2015", "KD2015", "KD2415"]
+    let whole = "a floating-point value in a constant of a whole-number type"
+    let below = "this constant is below zero and has no type"
+    let reasons: [17]str = [whole, whole, "division by zero in a constant expression", "constant expression overflow", "the operator % in a floating-point constant", "incompatible operation: bool * f64", "the intrinsic @offsetof in a constant", "cyclic constant initializer", "KD1001", below, below, below, "the operator & in a floating-point constant", "the operator ~ in a floating-point constant", "bool in a floating-point constant", "a cast from f64 to bool in a constant", "the operator ~ on floating-point values"]
+    let heads: [17]str = ["const N: i64 = 1.5 * 2", "const F = 2.5\nconst K: usize = F * 2", "const Z = 1.0 / 0.0", "const V = 1.0e308 * 10.0", "const M = 5.0 % 2.0", "const B = true\nconst C = B * 1.5", "struct S { a: u8, b: u32 }\nconst O = @offsetof(S, b)", "struct S { a: [N]u8 }\nconst N: usize = @sizeof(S) + 1", "const X =\n@wire struct S { a: u8 }", "const M = -5", "const K = 5 - 10", "const T: i64 = -5\nconst B = T + 1", "const Q = 1.5 & 1", "const R = ~1.5 * 1.0", "const S = true as f64", "const V = 1.5 as bool", "func main() -> i32 {\nlet x = 1.5\nlet y = ~x\nreturn y as i32\n}"]
+    for i, name in names {
+        if !refused(name, codes[i], reasons[i], heads[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// The value of a package constant or variable must have the kind of its
+// type: text, true or false, or a number. A local with `let` has the same
+// rule. Before, text in a number type was 0, a number in a bool was a bool
+// that is neither true nor false, and a number in a struct type gave a
+// program that stops with a fault.
+func kinds() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names: [16]str = ["text in a constant of i32", "bytes in a constant of i32", "text in a constant of f64", "a number in a constant of bool", "a product in a constant of bool", "true in a constant of i32", "a comparison in a constant of i32", "a bool constant in a constant of i32", "a text constant in a constant of i32", "a number in a constant of str", "a size in a constant of bool", "a number in a constant of an array", "text in a package variable of i32", "a number in a package variable of bool", "true in a package variable of f32", "a number in a package variable of a struct"]
+    let reasons: [16]str = ["expected i32, found str", "expected i32, found []u8", "expected f64, found str", "expected bool, found i64", "expected bool, found i64", "expected i32, found bool", "expected i32, found bool", "expected i32, found bool", "expected i32, found str", "expected str, found i64", "expected bool, found u64", "expected [2]u8, found i64", "expected i32, found str", "expected bool, found i64", "expected f32, found bool", "expected S, found i64"]
+    let heads: [16]str = ["const X: i32 = \"abc\"", "const X: i32 = b\"abc\"", "const X: f64 = \"abc\"", "const X: bool = 7", "const X: bool = 2 * 3", "const X: i32 = true", "const X: i32 = 1 == 1", "const A: bool = true\nconst B: i32 = A", "const S: str = \"xy\"\nconst B: i32 = S", "const X: str = 5", "const X: bool = @sizeof(u64)", "const X: [2]u8 = 5", "var g: i32 = \"abc\"", "var g: bool = 3", "var g: f32 = true", "struct S { a: i32 }\nvar s: S = 1"]
+    for i, name in names {
+        if !refused(name, "KD2015", reasons[i], heads[i]) {
+            return false
+        }
+    }
+    // Text as a later term of a sum was 0 without a message.
+    if !refused("text added to a number in a constant", "KD2015", "incompatible operation: i32 + str", "const X: i32 = 5 + \"abc\"") {
+        return false
+    }
+    if !refused("text taken from a float in a constant", "KD2015", "incompatible operation: f64 - str", "const X: f64 = 1.5 - \"a\"") {
+        return false
+    }
+    if !refused("text as the third term of a constant without a type", "KD2015", "incompatible operation: i64 + str", "const X = 1 + 2 + \"x\"") {
+        return false
+    }
+    return prints("package constants and variables take a value of their kind", """
+        pkg main
+        enum Color { Red, Green }
+        type Id = i32
+        const A: bool = true
+        const B: bool = !A
+        const C: bool = 1 < 2
+        const D: i32 = true as i32
+        const E: Color = 1
+        const F: Id = 5
+        const G: f64 = 1
+        const H: str = "ab"
+        const I: []u8 = H
+        const J: Duration = 5s
+        var k: bool = true
+        var l: f64 = 2
+        var m: str = "hi"
+        func main() -> i32 uses /io/stdout:wo {
+            var n: usize = 0
+            if A {
+                n += 1
+            }
+            if !B {
+                n += 2
+            }
+            if C {
+                n += 4
+            }
+            if E == Color.Green {
+                n += 8
+            }
+            if k {
+                n += 16
+            }
+            println("{n} {D} {F} {G} {H} {I.len} {J} {l} {m}")
+            return 0
+        }
+        """, "31 1 5 1.000000 ab 2 5000000000 2.000000 hi")
+}
+
+// An array literal as the first value of a package constant or variable. It
+// was refused with KD2415, so a program filled such a table while it ran.
+func tables() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !prints("tables of each number type", """
+        pkg main
+        import std.math
+        const N: usize = 3
+        const A: [N]u8 = [0, 200, 255]
+        const B: [3]i8 = [-128, -1, 127]
+        const C: [2]u16 = [65535, 7]
+        const D: [2]i16 = [-32768, 32767]
+        const E: [4]u32 = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5]
+        const F: [2]i32 = [-2147483648, 2147483647]
+        const G: [2]u64 = [18446744073709551615, 1]
+        const H: [2]i64 = [-9223372036854775808, 9223372036854775807]
+        const I: [2]usize = [3, 4]
+        const J: [4]f64 = [0.1, -2.5, 3, 1.0e300]
+        const K: [2]f32 = [0.1, -0.0]
+        const L: [3]bool = [true, false, 1 < 2]
+        const Empty: [0]i32 = []
+        func main() -> i32 uses /io/stdout:wo {
+            println("{A[0]} {A[1]} {A[2]} {B[0]} {B[1]} {B[2]} {C[0]} {C[1]} {D[0]} {D[1]}")
+            println("{E[0]} {E[1]} {E[2]} {E[3]} {F[0]} {F[1]}")
+            println("{G[0]} {G[1]} {H[0]} {H[1]} {I[0]} {I[1]}")
+            println("{math.f64_bits(J[0])} {J[1]} {J[2]} {math.f64_bits(J[3])} {math.f32_bits(K[0])} {math.f32_bits(K[1])}")
+            println("{L[0]} {L[1]} {L[2]} {A.len} {Empty.len}")
+            return 0
+        }
+        """, "0 200 255 -128 -1 127 65535 7 -32768 32767\n1116352408 1899447441 3049323471 3921009573 -2147483648 2147483647\n18446744073709551615 1 -9223372036854775808 9223372036854775807 3 4\n4591870180066957722 -2.500000 3.000000 9094988921128908188 1036831949 2147483648\ntrue false true 3 0") {
+        return false
+    }
+    if !prints("elements that are computed", """
+        pkg main
+        const Base: i32 = 50
+        const T: [6]i32 = [Base, Later * 2 + 1, -Base, (7 - 9) * 3, 7 / 2, -7 % 4]
+        const Later: i32 = 21
+        const U: [6]u32 = [~0, 1 << 31, (1 << 40) >> 38, 0xff & ~3, 300 as u8, 5u32]
+        const V: [3]i32 = [1 << 31, -7 >> 1, 3 ^ -1]
+        const W: [2]u64 = [1 << 63, @sizeof(u64)]
+        const X: [3]f64 = [1 / 4, Half * 3, Base]
+        const Half: f64 = 0.5
+        func main() -> i32 uses /io/stdout:wo {
+            for x in T {
+                print("{x} ")
+            }
+            for x in U {
+                print("{x} ")
+            }
+            println("{V[0]} {V[1]} {V[2]} {W[0]} {W[1]} {X[0]} {X[1]} {X[2]}")
+            return 0
+        }
+        """, "50 43 -50 -6 3 -3 4294967295 2147483648 4 252 44 5 -2147483648 -4 -4 9223372036854775808 8 0.250000 1.500000 50.000000") {
+        return false
+    }
+    if !prints("a table is read, passed, copied and stored to", """
+        pkg main
+        const (
+            K: [4]u32 = [10, 20, 30, 40]
+            Row: [2]u32 = [
+                1,
+                2, // the last one
+            ]
+        )
+        var v: [4]u32 = [1, 2, 3, 4]
+        func sum(xs: []u32) -> u32 {
+            var s: u32 = 0
+            for x in xs {
+                s += x
+            }
+            return s
+        }
+        func fill(xs: []mut u32) {
+            for i in 0..xs.len {
+                xs[i] = 6
+            }
+        }
+        func give() -> [4]u32 {
+            return K
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            let i = os.argc() + 1
+            println("{K[2]} {K[i]} {K.len} {sum(K)} {sum(K[1..3])} {give()[3]} {Row[1]}")
+            var copy = K
+            copy[0] = 99
+            println("{copy[0]} {K[0]}")
+            v[i] = 50
+            v[0] += K[i]
+            println("{v[0]} {v[1]} {v[2]} {v[3]}")
+            fill(v)
+            println("{sum(v)}")
+            v = K
+            v[1] = 0
+            println("{sum(v)} {sum(K)}")
+            return 0
+        }
+        """, "30 30 4 100 50 40 2\n99 10\n31 2 50 4\n24\n80 100") {
+        return false
+    }
+    if !prints("tables of rows, texts and enum values", """
+        pkg main
+        enum Color { Red, Green, Blue }
+        const M: [2][3]i16 = [[1, 2, 3], [4, 5, -6]]
+        var m: [2][2][2]u8 = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+        const Words: [3]str = ["a", "bb", ""]
+        const Raw: [2][]u8 = [b"xy", b"\\x00\\xff\\x01"]
+        var names: [2]str = [Name, "n"]
+        const Name: str = "from a constant"
+        const Order: [3]Color = [.Blue, Color.Red, .Green]
+        func main() -> i32 uses /io/stdout:wo {
+            m[1][0][1] = 60
+            names[1] = "new"
+            println("{M[1][2]} {M[0][1]} {M[1].len} {m[1][0][0]} {m[1][0][1]} {m[1][1][1]}")
+            println("{Words[0]} {Words[1]} {Words[2].len} {Raw[1].len} {Raw[1][1]} {names[0]} {names[1]}")
+            for c in Order {
+                print("{c as i32} ")
+            }
+            println("")
+            return 0
+        }
+        """, "-6 2 3 5 60 8\na bb 0 3 255 from a constant new\n2 0 1") {
+        return false
+    }
+    return true
+}
+
+// Each test starts with the first values of a table that another one changed.
+func fresh() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("src/program.kd")
+    let source = "pkg main\nvar v: [2]i32 = [7, 8]\ntest \"one\" { assert(v[0] == 7)\nv[0] = 1\nassert(v[0] == 1) }\ntest \"two\" { assert(v[0] == 7 && v[1] == 8)\nv[0] = 2 }\ntest \"three\" { assert(v[0] == 7) }\n"
+    if !save(src, source) {
+        return false
+    }
+    let args: [5]str = ["-i", "PATH=", compiler, "test", src]
+    let rc = run("/usr/bin/env", args)
+    if rc != 0 || !contains(text(), "passed=3") {
+        eprintln("FAIL fresh tables in each test: {} [{}]", rc, text())
+        return false
+    }
+    println("PASS each test starts with the first values of a table")
+    return true
+}
+
+// A table of another package.
+func imported() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let make: [2]str = [path("app"), path("kit")]
+    if run("/bin/mkdir", make) != 0 {
+        return false
+    }
+    var ok = save(path("app/kuda.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n")
+    ok = ok && save(path("kit/kuda.toml"), "[package]\nname = \"kit\"\nversion = \"0.1.0\"\n")
+    ok = ok && save(path("kit/kit.kd"), "pkg kit\nconst Table: [3]i32 = [Base, Base * 2, -4]\nconst Base: i32 = 100\ntype Pair = [2]u8\n")
+    ok = ok && save(path("app/main.kd"), "pkg main\nimport kit as kit\nconst Own: [2]i32 = [kit.Base + 1, 5]\nconst P: kit.Pair = [8, 9]\nfunc main() -> i32 uses /io/stdout:wo {\nprintln(\"{kit.Table[2]} {kit.Table[os.argc()]} {kit.Table.len} {Own[0]} {P[1]}\")\nreturn 0\n}\n")
+    let out = path("program")
+    if !ok || build("--mir=verify", path("app"), out) != 0 {
+        eprintln("FAIL building a table of another package: {}", text())
+        return false
+    }
+    if !behaves("a table of another package", out, "", "-4 200 3 101 9") {
+        return false
+    }
+    ok = save(path("app/main.kd"), "pkg main\nimport kit as kit\nfunc main() -> i32 {\nkit.Table[0] = 5\nreturn 0\n}\n")
+    if !ok || build("--simd=auto", path("app"), out) == 0 || !contains(text(), "KD3005") {
+        eprintln("FAIL a store to a constant table of another package: {}", text())
+        return false
+    }
+    println("PASS a table of another package")
+    return true
+}
+
+// An index beyond a table stops the program.
+func beyond() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("src/program.kd")
+    let out = path("program")
+    if !save(src, "pkg main\nconst K: [3]u8 = [1, 2, 3]\nfunc main() -> i32 {\nreturn K[os.argc() + 2] as i32\n}\n") {
+        return false
+    }
+    let options: [2]str = ["--simd=auto", "--mir=verify"]
+    for option in options {
+        let bare: [0]str
+        if build(option, src, out) != 0 || run(out, bare) != 70 || !contains(text(), "index out of range") {
+            eprintln("FAIL an index beyond a table with {}: {}", option, text())
+            return false
+        }
+    }
+    println("PASS an index beyond a table stops the program")
+    return true
+}
+
+// The first line of s, for a name.
+func line(s: str) -> str {
+    for i in 0..s.len {
+        if s[i] == 10 {
+            return s[0..i]
+        }
+    }
+    return s
+}
+
+func tableRefusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let counts: [4]str = ["const K: [4]u8 = [1, 2, 3]", "var K: [4]u8 = [1, 2, 3, 4, 5]", "const K: [4]u8 = []", "const K: [2][2]u8 = [[1, 2], [3]]"]
+    let found: [4]str = ["expected 4 elements in array literal, found 3", "expected 4 elements in array literal, found 5", "expected 4 elements in array literal, found 0", "expected 2 elements in array literal, found 1"]
+    for i, head in counts {
+        if !refused(cat("the count in ", head), "KD2015", found[i], head) {
+            return false
+        }
+    }
+    let ranges: [7]str = ["const K: [3]u8 = [1, 300, 3]", "var K: [1]u8 = [-3]", "const K: [2]i8 = [127, 128]", "const K: [1]u8 = [150 * 2]", "const K: [1]u8 = [Big]\nconst Big: i32 = 300", "const K: [1]u32 = [1 << 32]", "const K: [1]u64 = [1 << 64]"]
+    let reasons: [7]str = ["integer literal 300 overflows type u8", "integer literal -3 underflows unsigned type u8", "integer literal 128 overflows type i8", "this element overflows type u8", "this element overflows type u8", "this element overflows type u32", "does not fit in 64 bits"]
+    for i, head in ranges {
+        if !refused(cat("the range in ", line(head)), "KD2004", reasons[i], head) {
+            return false
+        }
+    }
+    let kindHeads: [6]str = ["const K: [2]i32 = [1, \"a\"]", "const K: [2]bool = [true, 1]", "var K: [1]i32 = [true]", "const K: [1]str = [5]", "const K: [2][2]u8 = [1, 2]", "const K: [1]C = [5]\nenum C { Red }"]
+    let kindReasons: [6]str = ["expected i32, found str", "expected bool, found i64", "expected i32, found bool", "expected str, found i64", "expected [2]u8, found i64", "expected C, found i64"]
+    for i, head in kindHeads {
+        if !refused(cat("the kind in ", line(head)), "KD2015", kindReasons[i], head) {
+            return false
+        }
+    }
+    let changes: [6]str = ["K[0] = 5", "K[0] += 5", "K = [4, 5]", "let r = &mut K[0]\n*r = 1", "let r = &mut K\nr[0] = 1", "fill(K)"]
+    let ways: [6]str = ["cannot assign to immutable binding \"K\"", "cannot assign to immutable binding \"K\"", "cannot assign to immutable binding \"K\"", "cannot take &mut of immutable binding \"K\"", "cannot take &mut of immutable binding \"K\"", "cannot take []mut u8 of immutable binding \"K\""]
+    for i, change in changes {
+        let mark = used
+        let head = cat("const K: [2]u8 = [1, 2]\nfunc fill(xs: []mut u8) { xs[0] = 1 }\nfunc main() -> i32 {\n", cat(change, "\nreturn 0\n}\n"))
+        if !refused(cat("a constant table with ", line(change)), "KD3005", ways[i], head) {
+            return false
+        }
+        used = mark
+    }
+    if !refused("a float in a table of whole numbers", "KD2402", "can lose values", "const K: [2]i32 = [1, 2.5]") || !refused("a float element without a finite value", "KD2401", "this element overflows type f32", "const K: [1]f32 = [1.0e39]") || !refused("an element that divides by zero", "KD2902", "", "const K: [1]i32 = [4 / 0]") || !refused("an unknown variant in a table", "KD2302", "", "enum C { Red }\nconst K: [1]C = [.Blue]") {
+        return false
+    }
+    // What the compiler does not store yet says so.
+    let open: [7]str = ["struct P { x: i32 }\nconst K: [1]P = [P.{ x: 1 }]", "enum S { Dot, Circle(i32) }\nconst K: [1]S = [.Dot]", "func f() -> i32 { return 1 }\nconst K: [1]i32 = [f()]", "const K: [1]i32 = [1]\nconst L: i32 = K[0]", "const K = [1, 2]", "const K: []u8 = [1, 2]", "const K: u8 = [1, 2]"]
+    let missing: [7]str = ["an element of type P", "an element of type S", "a computed initializer", "the table K in the value of a constant", "write the type, as in [2]i32", "give the number of elements", "where the type is not a fixed array"]
+    for i, head in open {
+        if !refused(cat("a table form that is not built, ", missing[i]), "KD2415", missing[i], head) {
+            return false
+        }
+    }
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return agrees() && floats() && wholeNumbers() && casts() && sizes() && refusals() && kinds() && tables() && fresh() && imported() && beyond() && tableRefusals()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_const path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-const.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    // A message names a file with its last folder.
+    let make: [1]str = [path("src")]
+    let ok = run("/bin/mkdir", make) == 0 && suite()
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

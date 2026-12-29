@@ -1,0 +1,452 @@
+pkg system
+
+// KFG2 is a private, in-process frame packet. Only bulk slices cross
+// /gpu. Decode the entire packet before acquiring any Metal objects.
+struct MetalPacket {
+    words: []u32,
+    at: usize,
+    invalid: bool,
+}
+
+struct MetalTexture {
+    format: usize,
+    width: usize,
+    height: usize,
+    external: bool,
+}
+
+struct MetalInput {
+    kind: usize, // buffer, texture, sampled clamp, sampled repeat
+    slot: usize,
+    index: usize,
+    lengthSlot: usize,
+    count: u32,
+}
+
+struct MetalPass {
+    compute: bool,
+    once: bool,
+    window: bool,
+    code: str,
+    entry: str,
+    uniforms: [16]usize,
+    uniformCount: usize,
+    bindings: [8]MetalInput,
+    bindingCount: usize,
+    grid: [3]usize,
+    block: [3]usize,
+    colors: [4]usize,
+    colorCount: usize,
+    load: bool,
+    clear: [4]f32,
+    depth: usize,
+    depthMode: usize,
+    indexed: bool,
+    vertex: usize,
+    indexCount: usize,
+    instances: usize,
+    instanceCount: usize,
+    arguments: usize,
+    indirectCount: usize,
+}
+
+struct MetalGraph {
+    width: usize,
+    height: usize,
+    repeats: usize,
+    captures: usize,
+    sizes: [130]usize,
+    strides: [130]usize,
+    buffers: usize,
+    uniforms: usize,
+    feedback: usize,
+    guardCode: str,
+    textures: [64]MetalTexture,
+    targets: usize,
+    passes: [64]MetalPass,
+    count: usize,
+}
+
+func metalWord(r: &mut MetalPacket) -> usize {
+    if r.at >= r.words.len {
+        r.invalid = true
+        return 0
+    }
+    let word = r.words[r.at]
+    r.at += 1
+    return word as usize
+}
+
+func metalBit(r: &mut MetalPacket) -> bool {
+    let value = metalWord(r)
+    if value > 1 {
+        r.invalid = true
+    }
+    return value == 1
+}
+
+func metalSource(r: &mut MetalPacket, data: []u8, limit: usize) -> str {
+    let first = metalWord(r)
+    let bytes = metalWord(r)
+    if bytes == 0 || bytes > limit || first > data.len || bytes > data.len - first {
+        r.invalid = true
+        return ""
+    }
+    let text = data[first..first + bytes]
+    for b in text {
+        if b == 0 {
+            r.invalid = true
+            return ""
+        }
+    }
+    return text.as_str()
+}
+
+func metalGraphHeader(r: &mut MetalPacket, g: &mut MetalGraph, data: []u8, inputs: [][]u8, pixels: usize, feedback: usize) -> bool {
+    if metalWord(r) != 0x3247464b {
+        return false
+    }
+    g.width = metalWord(r)
+    g.height = metalWord(r)
+    g.repeats = metalWord(r)
+    g.buffers = metalWord(r)
+    g.targets = metalWord(r)
+    g.count = metalWord(r)
+    g.feedback = metalWord(r)
+    g.uniforms = metalWord(r)
+    let guardBytes = metalWord(r)
+    g.captures = metalWord(r)
+    if guardBytes > data.len || guardBytes > 65535 {
+        return false
+    }
+    g.guardCode = data[data.len - guardBytes..].as_str()
+    if g.width == 0 || g.width > 2048 || g.height == 0 || g.height > 2048 || g.repeats == 0 || g.repeats > 256 {
+        return false
+    }
+    if (g.captures != 1 && g.captures != g.repeats) || pixels != g.width * g.height * 4 * g.captures {
+        return false
+    }
+    let base = 2 + g.uniforms
+    if g.uniforms == 0 || g.uniforms > 64 || g.buffers < base || g.buffers > base + 64 || g.targets == 0 || g.targets > g.textures.len || g.count == 0 || g.count > g.passes.len || inputs.len != g.buffers + g.targets {
+        return false
+    }
+    for i in 0..g.buffers {
+        let size = metalWord(r)
+        if i >= 2 && g.repeats > 1 && inputs[i].len == size * g.repeats {
+            g.strides[i] = size
+        } else if (i < base || inputs[i].len != 0) && inputs[i].len != size {
+            return false
+        }
+        if i == 0 {
+            if size % 32 != 0 || size > 0x40000000 {
+                return false
+            }
+        } else if i == 1 {
+            if size % 12 != 0 || size > 0x40000000 {
+                return false
+            }
+        } else if i < base {
+            if size < 112 || size > 16384 || size % 16 != 0 {
+                return false
+            }
+        } else if size == 0 || size > 16777216 || size % 4 != 0 {
+            return false
+        }
+        g.sizes[i] = size
+    }
+    if g.feedback != 0 && (g.feedback < base || g.feedback >= g.buffers || g.sizes[g.feedback] != 64 || g.strides[g.feedback] != 0) {
+        return false
+    }
+    return !r.invalid && (feedback == 0 || (feedback == 64 && g.feedback != 0))
+}
+
+func metalGraphTargets(r: &mut MetalPacket, g: &mut MetalGraph, inputs: [][]u8) -> bool {
+    for i in 0..g.targets {
+        let kind = metalWord(r)
+        let width = metalWord(r)
+        let height = metalWord(r)
+        let external = metalBit(r)
+        if width == 0 || width > 2048 || height == 0 || height > 2048 {
+            return false
+        }
+        let bytes = inputs[g.buffers + i].len
+        if !external && bytes != 0 {
+            return false
+        }
+        var format = MetalRGBA8Unorm
+        var texel: usize = 4
+        if i == 0 {
+            if external || kind != 1 || width != g.width || height != g.height {
+                return false
+            }
+        } else if kind == 2 {
+            format = MetalRGBA16Float
+            texel = 8
+        } else if kind == 3 {
+            format = MetalDepth32Float
+        } else if kind == 5 && external {
+            format = 71
+        } else if kind != 4 || !external {
+            return false
+        }
+        if external && bytes != width * height * texel {
+            return false
+        }
+        g.textures[i] = MetalTexture.{ format: format, width: width, height: height, external: external }
+    }
+    return !r.invalid
+}
+
+func metalGraphBindings(r: &mut MetalPacket, g: &MetalGraph, p: &mut MetalPass) -> bool {
+    p.uniformCount = metalWord(r)
+    if p.uniformCount == 0 || p.uniformCount > p.uniforms.len {
+        return false
+    }
+    let base = g.uniforms + 2
+    for i in 0..p.uniformCount {
+        let index = metalWord(r)
+        if index < 2 || index >= base {
+            return false
+        }
+        p.uniforms[i] = index
+    }
+    p.bindingCount = metalWord(r)
+    if p.bindingCount > p.bindings.len || (p.compute && (p.uniformCount != 1 || p.bindingCount >= p.bindings.len)) {
+        return false
+    }
+    var used: [16]bool
+    for i in 0..p.bindingCount {
+        var b: MetalInput
+        b.kind = metalWord(r)
+        b.slot = metalWord(r)
+        b.index = metalWord(r)
+        if p.compute {
+            if b.slot == 0 || b.slot > p.bindingCount || b.kind > 1 {
+                return false
+            }
+        } else if b.slot >= p.bindingCount || b.kind == 0 || b.kind > 3 {
+            return false
+        }
+        if used[b.slot] {
+            return false
+        }
+        used[b.slot] = true
+        if b.kind == 0 {
+            if b.index < base || b.index >= g.buffers {
+                return false
+            }
+            b.lengthSlot = metalWord(r)
+            let count = metalWord(r)
+            if count == 0 || g.sizes[b.index] % count != 0 || !metalShape(g.sizes[b.index], g.sizes[b.index] / count) {
+                return false
+            }
+            b.count = count as u32
+            if b.lengthSlot != 0 {
+                if b.lengthSlot <= p.bindingCount || b.lengthSlot >= used.len || used[b.lengthSlot] {
+                    return false
+                }
+                used[b.lengthSlot] = true
+            }
+        } else if b.index == 0 || b.index >= g.targets || (p.compute && g.textures[b.index].format != MetalDepth32Float) {
+            return false
+        }
+        p.bindings[i] = b
+    }
+    return !r.invalid
+}
+
+func metalGraphAttachments(r: &mut MetalPacket, g: &MetalGraph, p: &mut MetalPass) -> bool {
+    p.colorCount = metalWord(r)
+    if p.colorCount > p.colors.len {
+        return false
+    }
+    var attached: [64]bool
+    for i in 0..p.colorCount {
+        let id = metalWord(r)
+        if id >= g.targets || attached[id] || (id == 0 && (p.once || p.colorCount != 1)) {
+            return false
+        }
+        let t = g.textures[id]
+        if t.external || t.format == MetalDepth32Float {
+            return false
+        }
+        p.colors[i] = id
+        let first = g.textures[p.colors[0]]
+        if t.width != first.width || t.height != first.height {
+            return false
+        }
+        attached[id] = true
+    }
+    p.load = metalBit(r)
+    if p.load && (p.colorCount == 0 || attached[0]) {
+        return false
+    }
+    for i in 0..4 {
+        let bits = metalWord(r) as u32
+        let v = math.f32_from_bits(bits)
+        if (bits & 0x7f800000) == 0x7f800000 || v < 0 || v > 65504 || (v > 1 && (attached[0] || i == 3)) {
+            return false
+        }
+        p.clear[i] = v
+    }
+    p.depth = metalWord(r)
+    p.depthMode = metalWord(r)
+    if p.depth == 0 {
+        if p.depthMode != 0 || p.colorCount == 0 {
+            return false
+        }
+    } else {
+        if p.depth >= g.targets || p.depthMode == 0 || p.depthMode > 2 {
+            return false
+        }
+        let t = g.textures[p.depth]
+        if t.external || t.format != MetalDepth32Float {
+            return false
+        }
+        let first = g.textures[p.colors[0]]
+        if p.colorCount > 0 && (t.width != first.width || t.height != first.height) {
+            return false
+        }
+        attached[p.depth] = true
+    }
+    for i in 0..p.bindingCount {
+        if attached[p.bindings[i].index] {
+            return false
+        }
+    }
+    return !r.invalid
+}
+
+func metalGraphDraw(r: &mut MetalPacket, g: &MetalGraph, p: &mut MetalPass) -> bool {
+    if !metalGraphAttachments(r, g, p) {
+        return false
+    }
+    p.indexed = metalBit(r)
+    p.vertex = metalWord(r)
+    p.indexCount = metalWord(r)
+    p.instances = metalWord(r)
+    p.instanceCount = metalWord(r)
+    p.arguments = metalWord(r)
+    p.indirectCount = metalWord(r)
+    let base = g.uniforms + 2
+    if p.indexed {
+        if p.vertex >= g.buffers || (p.vertex != 0 && p.vertex < base) || g.sizes[1] == 0 || g.sizes[p.vertex] < 96 || g.sizes[p.vertex] % 32 != 0 {
+            return false
+        }
+        if p.indexCount > g.sizes[1] / 4 || p.indexCount % 3 != 0 || (p.indexCount == 0) != (p.indirectCount != 0) {
+            return false
+        }
+    } else if p.vertex != 0 || p.indexCount != 0 || p.instanceCount != 0 {
+        return false
+    }
+    if p.instances != 0 {
+        if p.instances < base || p.instances >= g.buffers || p.instances == p.vertex || g.sizes[p.instances] % 16 != 0 {
+            return false
+        }
+    }
+    if p.indirectCount == 0 {
+        return !r.invalid && p.uniformCount == 1 && p.arguments == 0 && (p.instanceCount == 0) == (p.instances == 0) && p.instanceCount <= g.sizes[p.instances] / 16
+    }
+    if p.indirectCount > 128 || p.instanceCount != 0 || p.instances == 0 || p.arguments < base || p.arguments >= g.buffers || p.arguments == p.instances || p.arguments == p.vertex || g.strides[p.arguments] != 0 {
+        return false
+    }
+    if p.uniformCount != 1 && p.uniformCount != p.indirectCount {
+        return false
+    }
+    let stride: usize = if p.indexed {
+        20
+    } else {
+        16
+    }
+    return !r.invalid && g.sizes[p.arguments] == stride * p.indirectCount && g.sizes[p.instances] % (16 * p.indirectCount) == 0
+}
+
+func metalGraphDecode(g: &mut MetalGraph, words: []u32, data: []u8, inputs: [][]u8, pixels: usize, feedback: usize) -> bool {
+    var r = MetalPacket.{ words: words }
+    if words.len > 8192 || !metalGraphHeader(&mut r, g, data, inputs, pixels, feedback) {
+        return false
+    }
+    if !metalGraphTargets(&mut r, g, inputs) {
+        return false
+    }
+    let code = data[..data.len - g.guardCode.len]
+    var indirect = false
+    var vertexLimit: usize
+    var surface = false
+    var ready: [64]bool
+    for i in 0..g.targets {
+        ready[i] = g.textures[i].external
+    }
+    for i in 0..g.count {
+        var p: MetalPass
+        p.compute = metalBit(&mut r)
+        p.once = metalBit(&mut r)
+        p.code = metalSource(&mut r, code, 65535)
+        if r.invalid || !metalGraphBindings(&mut r, g, &mut p) {
+            return false
+        }
+        for j in 0..p.bindingCount {
+            let b = p.bindings[j]
+            if b.kind != 0 && !ready[b.index] {
+                return false
+            }
+        }
+        if p.compute {
+            p.entry = metalSource(&mut r, code, 63)
+            for j in 0..3 {
+                p.grid[j] = metalWord(&mut r)
+                if p.grid[j] == 0 || p.grid[j] > 65535 {
+                    return false
+                }
+            }
+            for j in 0..3 {
+                p.block[j] = metalWord(&mut r)
+                if p.block[j] == 0 || p.block[j] > 1024 {
+                    return false
+                }
+            }
+            if p.block[0] * p.block[1] * p.block[2] > 1024 {
+                return false
+            }
+        } else {
+            if !metalGraphDraw(&mut r, g, &mut p) {
+                return false
+            }
+            indirect = indirect || p.indirectCount != 0
+            if p.indexed && (vertexLimit == 0 || g.sizes[p.vertex] / 32 < vertexLimit) {
+                vertexLimit = g.sizes[p.vertex] / 32
+            }
+            for j in 0..p.colorCount {
+                let id = p.colors[j]
+                if p.load && !ready[id] {
+                    return false
+                }
+                if id == 0 {
+                    if surface {
+                        return false
+                    }
+                    surface = true
+                }
+                ready[id] = true
+            }
+            if p.depth != 0 {
+                ready[p.depth] = true
+            }
+        }
+        g.passes[i] = p
+    }
+    if !surface || r.invalid || r.at != r.words.len || indirect != (g.guardCode.len != 0) {
+        return false
+    }
+    // Even direct gpu.graph calls must supply valid u32 indices. This is
+    // also the precondition for the zero-base GPU fast path.
+    let mesh = inputs[1]
+    for i in 0..mesh.len / 4 {
+        let k = i * 4
+        let index = (mesh[k] as usize) | ((mesh[k + 1] as usize) << 8) | ((mesh[k + 2] as usize) << 16) | ((mesh[k + 3] as usize) << 24)
+        if index >= vertexLimit {
+            return false
+        }
+    }
+    return true
+}

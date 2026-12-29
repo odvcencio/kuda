@@ -1,0 +1,249 @@
+#!/usr/bin/env -S kuda run
+
+// E2E tests for .kdm (Kuda Markup) tooling:
+//   kuda lint, kuda fmt [--check], kuda web-build, kuda lsp, kuda mcp.
+var outBuf: [262144]u8
+
+var outLen: usize = 0
+
+var passed: usize = 0
+
+var failed: usize = 0
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+    } else {
+        failed += 1
+        eprintln("FAIL {}: {}", name, detail)
+    }
+}
+
+func run(bin: str, args: []str, input: []u8) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, input, outBuf, &mut outLen, 20000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func writeFile(path: str, data: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, data.bytes())
+    return w.err == 0 && w.val == data.len
+}
+
+func readFile(dst: []mut u8, path: str) -> str uses /fs:rw {
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        return ""
+    }
+    defer fs.close(fd.val)
+    var n: usize = 0
+    while n < dst.len {
+        let r = fs.pread(fd.val, n, dst[n..dst.len])
+        if r.err != 0 || r.val == 0 {
+            break
+        }
+        n += r.val
+    }
+    return dst[0..n].as_str()
+}
+
+func contains(hay: str, needle: str) -> bool {
+    return str.contains(hay, needle)
+}
+
+func lspFrame(dst: []mut u8, n: &mut usize, body: str) {
+    var num: [32]u8
+    var lenVal = body.len
+    var digits: usize = 0
+    if lenVal == 0 {
+        num[0] = 48u8
+        digits = 1
+    } else {
+        while lenVal > 0 {
+            num[digits] = (48 + lenVal % 10) as u8
+            digits += 1
+            lenVal /= 10
+        }
+    }
+    let hdr = "Content-Length: "
+    for i in 0..hdr.len {
+        dst[*n] = hdr[i]
+        * n += 1
+    }
+    var j = digits
+    while j > 0 {
+        j -= 1
+        dst[*n] = num[j]
+        * n += 1
+    }
+    let sep = "\r\n\r\n"
+    for i in 0..sep.len {
+        dst[*n] = sep[i]
+        * n += 1
+    }
+    for i in 0..body.len {
+        dst[*n] = body[i]
+        * n += 1
+    }
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var bin = "/tmp/kuda-kdm-s2"
+    if os.argc() >= 2 {
+        bin = os.argv(1)
+    }
+    let tmpDir = "/tmp/kdm-tools-test-dir"
+    fs.mkdir_all(tmpDir)
+    var buf: [65536]u8
+    // 1. Real repository .kdm files: lint + fmt --check
+    let cleanFiles: [13]str = ["examples/app.kdm", "examples/verified_checkout.kdm", "examples/fullstack_kdm/404.kdm", "examples/fullstack_kdm/checkout.kdm", "examples/fullstack_kdm/index.kdm", "examples/fullstack_kdm/layout.kdm", "examples/fullstack_kdm/products/[id].kdm", "examples/kuda_board/components/task_card.kdm", "examples/kuda_board/index.kdm", "examples/kuda_board/layout.kdm", "examples/kuda_board/stats.kdm", "examples/kuda_board/tasks/[id].kdm", "kdm/testdata/ui/tokens.kdm"]
+    for f in cleanFiles {
+        let lintArgs: [2]str = ["lint", f]
+        let rc = run(bin, lintArgs, b"")
+        report(str.slice(f, 0, f.len), rc == 0 && contains(text(), "lint passed"), text())
+        let fmtArgs: [3]str = ["fmt", "--check", f]
+        let frc = run(bin, fmtArgs, b"")
+        report("fmt --check", frc == 0, f)
+    }
+    let siteLint: [2]str = ["lint", "site/pages/views.kdm"]
+    report("lint site/pages/views.kdm", run(bin, siteLint, b"") == 0, text())
+    // Directory lint includes .kdm without rejecting it
+    let dirLint: [2]str = ["lint", "examples/fullstack_kdm"]
+    let drc = run(bin, dirLint, b"")
+    report("lint directory .kdm", drc == 0 && !contains(text(), "does not support .kdm"), text())
+    // 2. Lint diagnostics: KD6000..KD6006
+    let badSyntax = "/tmp/kdm-tools-test-dir/bad_syntax.kdm"
+    writeFile(badSyntax, "component A() {\n  <div>\n    <p>oops\n  </div>\n}\ncomponent A() {\n  <p>dup</p>\n}\n")
+    let bsArgs: [2]str = ["lint", badSyntax]
+    report("lint KD6000", run(bin, bsArgs, b"") == 1 && contains(text(), "KD6000"), text())
+    let badOn = "/tmp/kdm-tools-test-dir/bad_on.kdm"
+    writeFile(badOn, "component A() {\n  <button type=\"button\" onclick=\"alert(1)\">Go</button>\n}\n")
+    let onArgs: [2]str = ["lint", badOn]
+    report("lint KD6001", run(bin, onArgs, b"") == 1 && contains(text(), "KD6001"), text())
+    let badTag = "/tmp/kdm-tools-test-dir/bad_tag.kdm"
+    writeFile(badTag, "component A() {\n  <script>alert(1)</script>\n  <iframe srcdoc=\"hi\"></iframe>\n  <meta http-equiv=\"refresh\" content=\"0\" />\n}\n")
+    let tagArgs: [2]str = ["lint", badTag]
+    report("lint KD6002", run(bin, tagArgs, b"") == 1 && contains(text(), "KD6002"), text())
+    let badUrl = "/tmp/kdm-tools-test-dir/bad_url.kdm"
+    writeFile(badUrl, "component A() {\n  <a href=\"&#106;avascript:alert(1)\">Bad</a>\n}\n")
+    let urlArgs: [2]str = ["lint", badUrl]
+    report("lint KD6003", run(bin, urlArgs, b"") == 1 && contains(text(), "KD6003"), text())
+    let a11yWarn = "/tmp/kdm-tools-test-dir/a11y_warn.kdm"
+    writeFile(a11yWarn, "component A(items: []Item) {\n  <img src=\"/a.png\" />\n  <button type=\"button\"></button>\n  @for (item in items) {\n    <p>{item.name}</p>\n  }\n}\n")
+    let wArgs: [2]str = ["lint", a11yWarn]
+    report("lint KD6004 plain passes", run(bin, wArgs, b"") == 0 && contains(text(), "KD6004"), text())
+    let wsArgs: [3]str = ["lint", "--strict", a11yWarn]
+    report("lint KD6004 --strict fails", run(bin, wsArgs, b"") == 1 && contains(text(), "KD6004"), text())
+    let wjArgs: [3]str = ["lint", "--json", a11yWarn]
+    report("lint KD6004 --json", run(bin, wjArgs, b"") == 0 && contains(text(), "\"code\":\"KD6004\"") && contains(text(), "\"severity\":\"warning\""), text())
+    let a11yOk = "/tmp/kdm-tools-test-dir/a11y_ok.kdm"
+    writeFile(a11yOk, "component A(items: []Item) {\n  <img src=\"/a.png\" alt=\"\" />\n  <button type=\"button\" aria-label=\"Close\"></button>\n  @for (item in items) key={item.id} {\n    <p>{item.name}</p>\n  }\n}\n")
+    let okArgs: [3]str = ["lint", "--strict", a11yOk]
+    report("lint a11y valid passes --strict", run(bin, okArgs, b"") == 0 && contains(text(), "lint passed"), text())
+    let badCss = "/tmp/kdm-tools-test-dir/bad_css.kdm"
+    writeFile(badCss, "component A() {\n  <style>\n    @import url(\"https://x.test/a.css\");\n    .x { color: red;\n  </style>\n  <p class=\"x\">hi</p>\n}\n")
+    let cssArgs: [2]str = ["lint", badCss]
+    report("lint KD6005", run(bin, cssArgs, b"") == 1 && contains(text(), "KD6005"), text())
+    let badCssUrl = "/tmp/kdm-tools-test-dir/bad_css_url.kdm"
+    writeFile(badCssUrl, "component A() {\n  <style>\n    .x { background: url(\"javascript:alert(1)\"); }\n  </style>\n  <p class=\"x\">hi</p>\n}\n")
+    let cssUrlArgs: [2]str = ["lint", badCssUrl]
+    report("lint KD6005 quoted js url", run(bin, cssUrlArgs, b"") == 1 && contains(text(), "KD6005"), text())
+    let badCssVb = "/tmp/kdm-tools-test-dir/bad_css_vb.kdm"
+    writeFile(badCssVb, "component A() {\n  <style>\n    .x { background: url('vbscript:msgbox(1)'); }\n  </style>\n  <p class=\"x\">hi</p>\n}\n")
+    let cssVbArgs: [2]str = ["lint", badCssVb]
+    report("lint KD6005 quoted vbscript url", run(bin, cssVbArgs, b"") == 1 && contains(text(), "KD6005"), text())
+    let badCssEsc = "/tmp/kdm-tools-test-dir/bad_css_esc.kdm"
+    writeFile(badCssEsc, "component A() {\n  <style>\n    .x { background: url(\"\\6a avascript:alert(1)\"); }\n  </style>\n  <p class=\"x\">hi</p>\n}\n")
+    let cssEscArgs: [2]str = ["lint", badCssEsc]
+    report("lint KD6005 escaped quoted js url", run(bin, cssEscArgs, b"") == 1 && contains(text(), "KD6005"), text())
+    let proseFunc = "/tmp/kdm-tools-test-dir/prose_func.kdm"
+    writeFile(proseFunc, "component A() {\n  <p>a func description</p>\n}\n")
+    let pfArgs: [3]str = ["lint", "--strict", proseFunc]
+    report("lint func in markup prose", run(bin, pfArgs, b"") == 0, text())
+    let goodCss = "/tmp/kdm-tools-test-dir/good_css.kdm"
+    writeFile(goodCss, "stream component Hero() {\n  <style>\n    :root { --accent: #4f46e5; }\n    @media (min-width: 640px) { .hero { color: var(--accent); } }\n  </style>\n  <svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" /></svg>\n}\n")
+    let gcssArgs: [3]str = ["lint", "--strict", goodCss]
+    report("lint safe css + svg + stream", run(bin, gcssArgs, b"") == 0, text())
+    let badCap = "/tmp/kdm-tools-test-dir/bad_cap.kdm"
+    writeFile(badCap, "component A() {\n  <button type=\"button\" @click={go}>Go</button>\n}\n@island component B() {\n  signal n: i64 = 0\n  <p>{n}</p>\n}\n")
+    let capArgs: [2]str = ["lint", badCap]
+    report("lint KD6006", run(bin, capArgs, b"") == 1 && contains(text(), "KD6006"), text())
+    // 3. Formatter: messy input + unquoted attrs + idempotency + --check
+    let messy = "/tmp/kdm-tools-test-dir/messy.kdm"
+    writeFile(messy, "package   demo  \r\n\r\n\r\ncomponent Page(ok: bool, items: []Item) {\r\n<div   class = \"a\\\"b\"   id = \"b\" tabindex = 0 />\r\n<a href=https://example.com>go</a>\r\n@if(ok){\r\n<p>hi</p>\r\n}@else{\r\n@for(item in items)key={item.id}{\r\n<li>{item.name}</li>\r\n}\r\n}\r\n}\r\n")
+    let mcArgs: [3]str = ["fmt", "--check", messy]
+    report("fmt --check messy fails", run(bin, mcArgs, b"") == 1, text())
+    let mfArgs: [2]str = ["fmt", messy]
+    let mrc = run(bin, mfArgs, b"")
+    let formatted = "/tmp/kdm-tools-test-dir/formatted.kdm"
+    let firstFmt = writeFile(formatted, text())
+    report("fmt messy succeeds", mrc == 0 && firstFmt && contains(text(), "@if (ok) {") && contains(text(), "} @else {") && contains(text(), "class=\"a\\\"b\" id=\"b\" tabindex=0 />") && contains(text(), "href=https://example.com>"), text())
+    let fcArgs: [3]str = ["fmt", "--check", formatted]
+    report("fmt idempotent --check", run(bin, fcArgs, b"") == 0, text())
+    // 4. kuda web-build <file.kdm> -o <out-dir>
+    let outApp = "/tmp/kdm-tools-test-dir/out_app"
+    let wbApp: [4]str = ["web-build", "examples/app.kdm", "-o", outApp]
+    let wrc = run(bin, wbApp, b"")
+    let appHtml = readFile(buf, "/tmp/kdm-tools-test-dir/out_app/index.html")
+    let appJs = readFile(buf, "/tmp/kdm-tools-test-dir/out_app/boot.js")
+    report("web-build examples/app.kdm", wrc == 0 && fs.exists("/tmp/kdm-tools-test-dir/out_app/styles.css") && fs.exists("/tmp/kdm-tools-test-dir/out_app/manifest.json") && contains(appHtml, "data-kdm-island=\"true\"") && contains(appJs, "\"Counter\""), text())
+    let outStatic = "/tmp/kdm-tools-test-dir/out_static"
+    let wbStatic: [4]str = ["web-build", "examples/fullstack_kdm/index.kdm", "-o", outStatic]
+    let wsrc = run(bin, wbStatic, b"")
+    let staticHtml = readFile(buf, "/tmp/kdm-tools-test-dir/out_static/index.html")
+    let staticJs = readFile(buf, "/tmp/kdm-tools-test-dir/out_static/boot.js")
+    report("web-build static zero-JS", wsrc == 0 && !contains(staticHtml, "<script") && contains(staticJs, "Zero client JS"), text())
+    let outBad = "/tmp/kdm-tools-test-dir/out_bad"
+    let wbBad: [4]str = ["web-build", badOn, "-o", outBad]
+    report("web-build rejects KD6001", run(bin, wbBad, b"") == 1 && contains(text(), "KD6001"), text())
+    // 5. kuda lsp for .kdm URI (no KD1001; real KD6001/KD6004, clean, symbols, hover, formatting)
+    var req: [16384]u8
+    var rn: usize = 0
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///view.kdm\",\"text\":\"component Bad() {\\n  <button type=\\\"button\\\" onclick=\\\"go()\\\"></button>\\n}\\n\"}}}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///view.kdm\"},\"contentChanges\":[{\"text\":\"component Hero(title: str) {\\n<h1>{title}</h1>\\n}\\n\"}]}}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///view.kdm\"}}}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///view.kdm\"},\"position\":{\"line\":0,\"character\":11}}}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///view.kdm\"}}}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}")
+    lspFrame(req, &mut rn, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    let lspArgs: [1]str = ["lsp"]
+    let lrc = run(bin, lspArgs, req[0..rn])
+    let lspOut = text()
+    report("lsp .kdm no KD1001", lrc == 0 && !contains(lspOut, "KD1001"), lspOut)
+    report("lsp .kdm KD6001+KD6004", contains(lspOut, "KD6001") && contains(lspOut, "KD6004"), lspOut)
+    report("lsp .kdm clean change", contains(lspOut, "\"diagnostics\":[]"), lspOut)
+    report("lsp .kdm symbols", contains(lspOut, "\"name\":\"Hero\""), lspOut)
+    report("lsp .kdm hover", contains(lspOut, "component Hero(title: str)"), lspOut)
+    report("lsp .kdm formatting", contains(lspOut, "component Hero(title: str) {\\n  <h1>{title}</h1>\\n}\\n"), lspOut)
+    // 6. kuda mcp kuda_api topic="kdm"
+    let mcpIn = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"kuda_api\",\"arguments\":{\"topic\":\"kdm\"}}}\n"
+    let mcpArgs: [1]str = ["mcp"]
+    let mpc = run(bin, mcpArgs, mcpIn.bytes())
+    let mcpOut = text()
+    report("mcp kuda_api kdm", mpc == 0 && contains(mcpOut, "Kuda Markup (.kdm)") && contains(mcpOut, "@island") && contains(mcpOut, "KD6004") && contains(mcpOut, "web-build") && !contains(mcpOut, "v2"), mcpOut)
+    // 7. Native package build with main.kd + view.kdm via markup.kd kdmCompile
+    let pkgDir = "/tmp/kdm-tools-test-dir/pkg_app"
+    fs.mkdir_all(pkgDir)
+    writeFile("/tmp/kdm-tools-test-dir/pkg_app/view.kdm", "pkg main\n\ncomponent Greeting(name: str) {\n  <p>Hello, {name}!</p>\n}\n")
+    writeFile("/tmp/kdm-tools-test-dir/pkg_app/main.kd", "pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n  var buf: [256]u8\n  let n = RenderGreeting(buf[..], b\"\", b\"\", \"Kuda <Markup>\")\n  println(\"{}\", buf[0..n].as_str())\n  return 0\n}\n")
+    let pkgCheck: [2]str = ["check", pkgDir]
+    report("package check with .kdm", run(bin, pkgCheck, b"") == 0, text())
+    let pkgExe = "/tmp/kdm-tools-test-dir/pkg_app_bin"
+    let pkgBuild: [4]str = ["build", "-o", pkgExe, pkgDir]
+    report("package build with .kdm", run(bin, pkgBuild, b"") == 0, text())
+    let emptyArgs: [0]str = []
+    report("package run with .kdm", run(pkgExe, emptyArgs, b"") == 0 && contains(text(), "<p>Hello, Kuda &lt;Markup&gt;!</p>"), text())
+    println("kdm-tools: passed={} failed={}", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

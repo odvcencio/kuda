@@ -1,4 +1,4 @@
-# Compile a Selena pass graph
+# Compile and run a Selena pass graph
 
 A graph connects compute, render and post-processing passes. Kuda checks the
 shaders and their bindings together, schedules the work and assigns transient
@@ -70,9 +70,9 @@ kuda selena --check --shader enamel=examples/selena/graph/enamel.sel#Enamel exam
 The build writes one directory per alias. Each contains its own
 `plan.json`, WGSL and Metal stage files and any uniform defaults.
 The compiler writes the root `plan.json` last. Treat it as the completion
-marker. The graph compiler produces the inputs to a renderer. A host still
-has to allocate resources, supply mesh and frame data, and submit the
-commands. `std.selena.DispatchCompute` runs standalone storage kernels only.
+marker. To execute the graph from Kuda, use the source and shader strings
+with [CompileNativeGraph and RenderGraph](#run-a-graph-on-metal).
+`std.selena.DispatchCompute` runs standalone storage kernels.
 
 The version 1 root plan contains the following data.
 
@@ -134,3 +134,322 @@ On failure, read `line` and `message[..messageBytes]`. A nonzero
 shader slice. A graph can contain up to 64 passes. The graph source is
 limited to 128 KiB, and the CLI reads the graph and its shaders into a
 shared 6 MiB source buffer.
+
+## Open a graph in a browser
+
+Save this graph as `sky.sel`.
+
+```selena
+graph Sky(size: uvec2) {
+    uniform view: paint
+    pass show = render paint(view) -> color(swapchain)
+}
+```
+
+Put `paint.sel` beside it.
+
+```selena
+material Sky kind screen {
+    surface(screen) -> color { return vec3(0.12, 0.45, 0.72) }
+}
+```
+
+```sh
+kuda build --target=webgpu -o sky.html sky.sel
+```
+
+Open the new file in a browser with WebGPU and hardware acceleration.
+If the browser blocks WebGPU on local files, serve the file over HTTPS
+or localhost. The page embeds the linked graph, WGSL, data and player.
+It needs no network requests. Kuda compiles the
+[player](../stdlib/selena/browser/player.kd) with its browser backend.
+
+For a mesh or simulation, add `--assets directory`. The compiler reads
+only files named by the graph. Use little-endian binary blocks.
+
+| File | Contents |
+| --- | --- |
+| `vertices.bin` | Eight `f32` values per vertex for position, normal and UV. Omit it if a compute pass supplies every vertex buffer. |
+| `indices.bin` | Three `u32` indices per triangle for indexed draws |
+| `<name>.bin` | A required block for each `upload`. An optional override for a uniform, history or feedback buffer. Each block has the declared byte size. |
+
+A render uniform starts with identity transforms and the shader defaults
+unless you supply an override. The page keeps storage and feedback on
+the GPU. This target currently rejects external textures.
+
+### Animate a view
+
+Add `--motion motion.kd` to compile a numeric Kuda file to WebAssembly.
+The graph needs a uniform named `view`. Kuda checks the following signature
+and the exported memory when it builds the page.
+
+```kd
+func Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool
+```
+
+The function gets elapsed seconds, rotation in radians, a zoom factor
+and the same mutable block on each frame. Start with the layout of
+`view`, as listed by `kuda selena --plan paint.sel`. Return false to stop
+on an invalid block. Drag to turn, scroll to zoom and use Reset to return
+to time zero. With focus on the picture, use Space, the arrow keys,
+plus, minus and Home. The page starts paused for reduced motion.
+
+Append `?paused&size=1024` to inspect the first frame at a fixed resolution.
+Otherwise, the square canvas follows the display scale up to the graph's
+`maxSide`. Use `?count=8` for a graph with conditional passes. The default
+of zero skips those passes and uses their fallback buffers.
+
+The player compiles pipelines asynchronously and records reusable WebGPU
+render bundles. It keeps the mesh, pipelines, buffers and fixed targets
+across frames and rebuilds size-dependent views on resize. At most three
+frames can await completion. A full queue delays the next animation frame
+and preserves the latest input. Only a current canvas texture is presented.
+The same Selena bounds kernel checks indirect arguments on both platforms.
+Use zero for the first instance on adapters without
+[`indirect-first-instance`](https://www.w3.org/TR/webgpu/#indirect-first-instance).
+
+## Run a graph on Metal
+
+To render a [cloisonné brooch](../examples/selena/metal/main.kd) on
+Apple Silicon macOS, run these commands from the Kuda repository root.
+Choose a new filename for the PNG.
+
+```sh
+kuda check examples/selena/metal/scene.sel
+kuda run examples/selena/metal -- brooch.png --verify
+```
+
+The [graph](../examples/selena/metal/scene.sel) places eight copies of
+a mesh generated in Kuda. It uses one compute dispatch to write their
+poses and an indexed draw. The shadow and color passes share those
+buffers. The first renders a 1024 × 1024 shadow map. The second shades
+the enamel and gold into a 2048 × 2048 HDR image with a depth attachment.
+The [post shader](../examples/selena/metal/resolve.sel) averages four
+samples per pixel in linear light, adds the cast shadow and bloom, then
+tone maps and encodes the final 1024 × 1024 image. The intermediate
+textures occupy 52 MiB.
+
+Use `--verify` alone to check the draw, shadow, post samples, camera and
+instance updates without saving an image. The program submits four frames
+together. They share the mesh, shadow map, transient textures and pipelines.
+On a machine without Metal,
+`kuda test examples/selena/metal` checks the mesh, schedule, uniforms
+and application bindings. To build a Mac executable from another host,
+run `kuda build --platform=darwin/arm64 -o brooch examples/selena/metal`.
+The executable reads the four `.sel` files under `examples/selena/metal`
+relative to its working directory.
+
+On Apple Silicon macOS, run the [small render tests](../examples/selena/graph_tests/main.kd)
+to check actual pixel values, indirect draw ranges and GPU feedback.
+
+```sh
+kuda run examples/selena/graph_tests
+```
+
+### Keep GPU resources between frames
+
+For continuous rendering, compile the graph once. A `GraphSession` keeps
+the device, command queue, compiled pipelines, buffers and targets alive.
+The [offscreen example](../examples/selena/graph_tests/live.kd) exercises
+out-of-order collection. The [window example](../examples/selena/window_tests/main.kd)
+renders directly to a Metal layer and reads back a small feedback buffer.
+
+1. For offscreen work, call `OpenGraph` with a compiled graph, its stage
+   bytes, one `GraphFrame`, the initial bindings, one to three slots and an
+   empty session. Use `/gpu:rw`. The runtime copies the inputs. You may
+   release the caller's buffers after the call.
+2. For a window, call `OpenGraphWindow` and then `OpenWindowGraph`. Pass
+   the window handle immediately before the session. Both calls require
+   `/window:rw` and `/gpu:rw`. Use the main thread. One window can have
+   one attached session. `OpenGraphWindowMode` also supports
+   `WindowPassive` for a visible window without focus and `WindowHidden`
+   for testing. Combine either mode with `WindowLockAspect` to preserve
+   the aspect ratio.
+3. Mark each changing uniform or upload with `perFrame: true` at open.
+   Each `SubmitGraph` supplies exactly those blocks, in any order.
+   A successful result carries a ticket. Frame slots have separate input
+   storage and feedback. Submissions advance shared history in queue order.
+   A `once` pass runs on the first submission.
+4. Call `PollGraph` to check a ticket or `CollectGraph` to check and
+   release it in one call. Both return `GraphPending` until completion.
+   Pass empty pixel and feedback slices to discard outputs. An offscreen
+   capture needs exactly `width * height * 4` bytes for RGBA8. Window
+   sessions present BGRA8 directly and require an empty pixel slice.
+   Either path accepts 64 bytes for a declared feedback buffer.
+5. Call `CloseGraph` to drain outstanding submissions. Then call
+   `CloseGraphWindow` if you opened a window. Closing the window while
+   a session owns it returns `GraphBusy`.
+
+Poll the window with `PollGraphWindow` even when the queue is full.
+Skip minimized frames. On resize, drain and reopen the session with
+the new pixel dimensions. The gate count, mesh and texture extents stay
+fixed for the lifetime of the session. The current limits are eight
+sessions per process and 2,048 pixels per axis, subject to `maxSide`.
+
+Polling and collection never wait for GPU completion. If every frame
+slot is in use, submission returns `GraphBusy`. Collect a ticket and
+retry with the latest inputs. Window submission can still wait up to
+one second for a [Metal drawable](https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout).
+A collected ticket or a closed handle returns `GraphStale`. Use
+`GraphMessage` for a description of a status code.
+
+To test presentation on Apple Silicon macOS, run either command.
+
+```sh
+kuda run examples/selena/window_tests
+kuda run examples/selena/window_tests -- --visible
+```
+
+The first uses a hidden layer. The second briefly shows a window without
+taking focus. Both check depth feedback before and after a resize.
+
+### Render a three-second loop
+
+```sh
+kuda run examples/selena/metal -- orbit.png --loop
+```
+
+Use a new output path. The [animation](../examples/selena/metal/loop.kd)
+turns the eight petals by one eighth of a revolution as the camera tilts
+and returns. Each petal finishes where the next one started. The program
+omits the duplicate endpoint. It renders 72 views at 384 × 384 pixels
+in batches of 24 and writes them to one [animated PNG](SELENA_FILM.md#stream-a-sequence-of-gpu-frames).
+The 16 MiB buffer holds a second of captured images and one encoded part.
+The file takes about 41 MiB. Use a viewer that plays animated PNGs.
+
+In a full-screen post pass, `screenSize()` gives the output dimensions
+in pixels. `sceneSize()` gives the dimensions of the input texture. The
+[resolve shader](../examples/selena/metal/resolve.sel) uses the ratio to
+spread its samples across the output pixel. It uses four HDR samples at
+1024 × 1024 and nine bilinear samples for the smaller animation.
+
+### Render a solid color
+
+The following program fills a 16 × 8 image. Save it as `tile.kd` and run
+`kuda run tile.kd`. It prints `RGBA 64 128 255 255` on Metal.
+
+```kd
+pkg tile
+
+import std.selena
+
+func main() -> i32 uses /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        graph Tile(size: uvec2) {
+            uniform view: fill
+            pass show = render fill(view) -> color(swapchain)
+        }
+        """
+    let fill = """
+        material Fill kind screen {
+            surface(screen) -> color { return vec3(0.25, 0.5, 1.0) }
+        }
+        """
+    let shaders = [selena.GraphShader.{ alias: "fill", source: fill }]
+    var program: selena.NativeGraph
+    var stages: [8192]u8
+    var report: selena.GraphOutput
+    guard selena.CompileNativeGraph(source, shaders[..], stages[..], &mut program, &mut report) else {
+        eprintln("{}", report.message[..report.messageBytes].as_str())
+        return 1
+    }
+    let frame = selena.GraphFrame.{ width: 16, height: 8 }
+    var rgba: [512]u8
+    var inputs: [1]selena.GraphBinding
+    let draw = selena.RenderGraph(&program, stages[..], &frame, inputs[..0], rgba[..])
+    if draw.err != 0 {
+        eprintln("{}", selena.GraphMessage(draw.err))
+        return 1
+    }
+    println("RGBA {} {} {} {}", rgba[0], rgba[1], rgba[2], rgba[3])
+    return 0
+}
+```
+
+`CompileNativeGraph` checks the same graph as `CompileGraph` and writes
+its Metal stages and default uniforms to the byte pool you provide. Keep
+the source strings and that pool alive and unchanged while using the
+program. The report owns its JSON and diagnostics. Reuse the program when
+only frame data changes.
+
+Each `RenderGraph` call opens a fresh offscreen session. It builds each
+distinct pipeline once for that call, uploads inputs, and allocates one
+texture per physical slot. One command buffer per frame runs compute,
+draw and post passes in schedule order. GPU-generated instance and draw
+buffers stay on the device between passes. The call waits for completion
+and by default copies the last display image into the caller's tightly packed,
+top-down RGBA8 buffer. It opens no window. To save display-ready sRGB
+codes, use [EncodePngRGBA8](SELENA_FILM.md#save-a-display-ready-gpu-frame).
+
+### Supply a frame
+
+| Input | Layout |
+| --- | --- |
+| `GraphFrame.width`, `height` | Display extent in pixels, each from 1 through the graph's `maxSide` |
+| `vertices`, `indices` | One shared mesh. A vertex has eight little-endian floats for position, normal and UV. Each triangle has three little-endian u32 indices. A pass with `vertices(buffer)` takes its vertex stream from that graph buffer. |
+| `count` | Zero skips `when` passes. A positive count enables them and sets their direct instance range. Leave it zero when the graph has no gate. |
+| `repeats` | Zero or one for a single frame, up to 256 to advance the same simulation before readback |
+| `captureAll` | Return one image per frame in chronological order. The default returns only the final image. |
+| `GraphBinding` | One entry per required upload or external texture, plus optional uniform overrides and history seeds. Each entry uses the declaration's name. |
+
+Supply the exact declared byte size for each block. With no override,
+a render block starts with identity transforms followed by its parameter
+defaults. Use `GraphDefaults(&program, stages[..], "view", block[..])`
+to initialize an override before editing it. External textures also need
+`width` and `height` and tightly packed rows in the declared format.
+
+A storage buffer starts at zero. History and feedback buffers keep their
+writes between repeats. A `once` pass runs only on the first frame of the
+call. To read the final 16 feedback words, pass a separate 64-byte output
+slice as the last argument of `RenderGraphWithFeedback` after the pixels.
+
+### Change the camera or uploads between frames
+
+Set `perFrame: true` on a uniform or upload binding and supply one complete
+block per frame in a single byte slice. This includes `mapped` uploads.
+With zero repeats, supply one block. The encoder advances the binding by
+the declared block size each frame. History seeds and external textures
+are static. Budget separately for the extra upload blocks and display
+surfaces when batching frames.
+
+For example, the [brooch program](../examples/selena/metal/main.kd) packs
+four views and four index ranges. The second index range draws nothing,
+the third view changes the placement angle, and the fourth tilts the camera.
+It sets `repeats: 4, captureAll: true` and supplies room for four RGBA8
+images. For 1024 × 1024 frames this needs a 16 MiB output slice and
+16 MiB of display surfaces on the GPU. The application receives the
+images only after all four frames succeed. A later error leaves the
+entire output slice unchanged. The optional feedback still describes the
+last frame.
+
+For a simulation where only the last frame matters, leave `captureAll`
+off. All the frames reuse a single display surface and the output size
+is `4 * width * height` bytes.
+
+### Generate draws in a compute shader
+
+An indexed argument record has five 32-bit words in order. They are the
+index count, instance count, first index, signed base vertex and first
+instance. A procedural draw uses four unsigned words for vertex count,
+instance count, first vertex and first instance. Split the pose buffer
+into equal parts for multiple batches. The first instance is relative to
+the start of its batch. Pass one material for all batches or one per batch.
+
+Before drawing, another Selena kernel checks the ranges and writes a safe
+argument buffer on the GPU. It replaces an invalid record with a zero draw.
+The frame then returns `GraphIndirect` and leaves both readbacks unchanged.
+The checked records and flags cost 24 bytes per indexed batch or 20 bytes
+per procedural batch, per indirect pass, beyond the graph's resource budget.
+
+### Check inputs without a GPU
+
+`CheckGraphFrame(&program, stages[..], &frame, inputs[..], rgba.len, 0)`
+returns zero for valid application inputs. Use 64 for the last argument
+when requesting feedback. On other native platforms a valid render call
+returns `GraphUnsupported`. Use `GraphMessage(result.err)` to describe
+errors. The Metal backend requires `/gpu:rw`. The compiler, frame checks
+and portable tests do not.
+
+```sh
+kuda test examples/selena/graph_tests
+```

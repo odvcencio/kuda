@@ -37,6 +37,65 @@ call `ExrSize(width, height, channels[..])` and
 Use a destination distinct from the input. You can reuse it for the
 second format after saving the first file.
 
+## Save a display-ready GPU frame
+
+Use `EncodePngRGBA8` when the final shader already wrote sRGB codes to
+an RGBA8 target. Supply tightly packed rows from the top left, with
+straight alpha. The encoder copies all four bytes of each pixel,
+including RGB at zero coverage, and marks the file as sRGB.
+
+```kd
+pkg readback
+
+import std.selena as film
+
+func main() -> i32 uses /io/stdout:wo {
+    let rgba = [12u8, 34, 56, 0, 167, 211, 245, 255]
+    let options = film.FilmOptions.{ depth: 8, alpha: true }
+    var png: [150]u8
+    let n = film.EncodePngRGBA8(2, 1, rgba[..], png[..])
+    guard n > 0 && n == film.PngSize(2, 1, options) else { return 1; }
+    println("RGBA frame {} bytes", n)
+    return 0
+}
+```
+
+Reserve a separate destination with `PngSize` and the options above.
+This path skips the intermediate float buffer and the color transform.
+For a linear frame, use `EncodePng` to apply the sRGB transfer curve.
+
+## Stream a sequence of GPU frames
+
+`EncodeApngFrameRGBA8` accepts the same display-ready bytes as
+`EncodePngRGBA8`. It writes one part of an
+[animated PNG](https://www.w3.org/TR/png-3/#11acTL). You can reuse a
+single output buffer for a long animation.
+
+```kd
+let clip = selena.ApngOptions.{ frames: 72, delayNumerator: 1, delayDenominator: 24 }
+let needed = selena.ApngFrameSize(width, height, clip, frame)
+let n = selena.EncodeApngFrameRGBA8(width, height, clip, frame, rgba, part)
+```
+
+1. Set the total number of frames and the time per frame in seconds.
+   Both terms of the fraction must be positive. For 29.97 fps, use
+   `1001` and `30000`. Set `plays` to the number of plays or leave it
+   zero for an infinite loop.
+2. Pass each full frame in order, starting at zero. Keep the dimensions
+   and options fixed. A zero size or result signals invalid inputs.
+   Use separate source and destination buffers.
+3. Append exactly `part[..n]` for each frame to one new file. The first
+   part includes the header. The last part closes the file. A reader
+   that displays only still PNGs sees the first frame.
+
+The first part needs the most space. Size the buffer with
+`ApngFrameSize(width, height, clip, 0)`. Each frame replaces all pixels,
+including transparent ones. The encoder uses stored DEFLATE blocks, so
+allow a little over four bytes per pixel per frame on disk.
+
+See [the Metal program](../examples/selena/metal/loop.kd) for a complete
+example that writes one frame at a time from a batch of GPU captures.
+
 ## Select the input order
 
 Supply interleaved `f32` samples in rows from top to bottom, starting at
@@ -105,7 +164,7 @@ adjustments, compositing and recovering unclipped scene values.
 
 ## Budget memory
 
-Both PNG functions return a byte count, or zero on failure. The encoder
+PNG functions return a byte count, or zero on failure. The encoder
 rejects unsupported depths, zero dimensions, nonfinite values, mismatched
 sample counts and short destinations before writing. The encoded zlib
 stream must fit in one PNG chunk of at most 2,147,483,647 bytes.

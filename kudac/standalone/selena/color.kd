@@ -1,0 +1,103 @@
+pkg selena_compiler
+
+// On-demand color-space conversion and tonemapping intrinsics:
+// IEC 61966-2-1 sRGB transfer functions, Narkowicz ACES filmic fit,
+// luminance-preserving Reinhard, and Bjorn Ottosson OKLab round-trip.
+// Emits 0 bytes when unreferenced in a shader.
+// Keep helpers before callers so librarySelection resolves transitive deps.
+func colorFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> bool {
+    let srgb_one = """
+        selLinearToSRGB1(c: float) -> float {
+            let v = clamp(c,0.0,1.0)
+            if v <= 0.0031308 { return v*12.92 }
+            return 1.055*pow(v,0.416666667)-0.055
+        }
+        """
+    let lin_one = """
+        selSRGBToLinear1(c: float) -> float {
+            let v = clamp(c,0.0,1.0)
+            if v <= 0.04045 { return v*0.0773993808 }
+            return pow((v+0.055)*0.9478672986,2.4)
+        }
+        """
+    let to_srgb = """
+        linearToSRGB(rgb: vec3) -> vec3 {
+            return vec3(selLinearToSRGB1(rgb.x),selLinearToSRGB1(rgb.y),selLinearToSRGB1(rgb.z))
+        }
+        """
+    let to_lin = """
+        srgbToLinear(rgb: vec3) -> vec3 {
+            return vec3(selSRGBToLinear1(rgb.x),selSRGBToLinear1(rgb.y),selSRGBToLinear1(rgb.z))
+        }
+        """
+    let aces = """
+        toneACES(linearRgb: vec3) -> vec3 {
+            let x = max(linearRgb,vec3(0.0))
+            let num = x*(x*2.51+vec3(0.03))
+            let den = x*(x*2.43+vec3(0.59))+vec3(0.14)
+            return clamp(num/max(den,vec3(0.00001)),vec3(0.0),vec3(1.0))
+        }
+        """
+    let reinhard = """
+        toneReinhard(linearRgb: vec3) -> vec3 {
+            let c = max(linearRgb,vec3(0.0))
+            let luma = dot(c,vec3(0.2126,0.7152,0.0722))
+            return clamp(c/(1.0+luma),vec3(0.0),vec3(1.0))
+        }
+        """
+    let to_oklab = """
+        rgbToOklab(linearRgb: vec3) -> vec3 {
+            let c = max(linearRgb,vec3(0.0))
+            let l = 0.4122214708*c.x+0.5363325363*c.y+0.0514459929*c.z
+            let m = 0.2119034982*c.x+0.6806995451*c.y+0.1073969566*c.z
+            let s = 0.0883024619*c.x+0.2817188376*c.y+0.6299787005*c.z
+            let lc = pow(max(l,0.0),0.333333333)
+            let mc = pow(max(m,0.0),0.333333333)
+            let sc = pow(max(s,0.0),0.333333333)
+            return vec3(0.2104542553*lc+0.7936177850*mc-0.0040720468*sc,1.9779984951*lc-2.4285922050*mc+0.4505937099*sc,0.0259040371*lc+0.7827717662*mc-0.8086757660*sc)
+        }
+        """
+    let from_oklab = """
+        oklabToRgb(lab: vec3) -> vec3 {
+            let lc = lab.x+0.3963377774*lab.y+0.2158037573*lab.z
+            let mc = lab.x-0.1055613458*lab.y-0.0638541728*lab.z
+            let sc = lab.x-0.0894841775*lab.y-1.2914855480*lab.z
+            let l = lc*lc*lc
+            let m = mc*mc*mc
+            let s = sc*sc*sc
+            return vec3(4.0767416621*l-3.3077115913*m+0.2309699292*s,-1.2684380046*l+2.6097574011*m-0.3413193965*s,-0.0041960863*l-0.7034186147*m+1.7076147010*s)
+        }
+        """
+    let defs = [srgb_one, lin_one, to_srgb, to_lin, aces, reinhard, to_oklab, from_oklab]
+    let selected = librarySelection(scope, defs[..])
+    for i in 0..defs.len {
+        if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func colorChecks() -> bool {
+    let full = """
+        material ColorAll {
+            surface(geo) -> color {
+                let src = vec3(0.45,0.62,0.28)
+                let lab = rgbToOklab(src)
+                let rt = oklabToRgb(lab)
+                let ac = toneACES(rt*2.0)
+                let rh = toneReinhard(rt*2.0)
+                let srgb = linearToSRGB(mix(ac,rh,0.5))
+                return srgbToLinear(srgb)
+            }
+        }
+        """
+    let aces_only = "material AcesOnly { surface(g) -> color { return toneACES(vec3(1.5,0.8,0.2)) } }"
+    let srgb_only = "material SrgbOnly { surface(g) -> color { return linearToSRGB(vec3(0.25,0.5,0.75)) } }"
+    let unused = "material Plain { surface(g) -> color { return vec3(0.5) } }"
+    let own = "fn toneACES(x: vec3) -> vec3 { return x } material Own { surface(g) -> color { return toneACES(vec3(0.5)) } }"
+    let bad_srgb = "material BadS { surface(g) -> color { return linearToSRGB(g.uv) } }"
+    let bad_lab = "material BadL { surface(g) -> color { return rgbToOklab(0.5) } }"
+    let bad_inv = "material BadI { surface(g) -> color { return oklabToRgb(g.uv) } }"
+    return sample(full, false, 12288, "fn linearToSRGB(", "volumeSource") && sample(full, false, 12288, "fn srgbToLinear(", "volumeSource") && sample(full, false, 12288, "fn toneACES(", "volumeSource") && sample(full, false, 12288, "fn toneReinhard(", "volumeSource") && sample(full, false, 12288, "fn rgbToOklab(", "volumeSource") && sample(full, false, 12288, "fn oklabToRgb(", "volumeSource") && sample(full, true, 12288, "float3 linearToSRGB(", "volumeSource") && sample(full, true, 12288, "float3 srgbToLinear(", "volumeSource") && sample(full, true, 12288, "float3 toneACES(", "volumeSource") && sample(full, true, 12288, "float3 toneReinhard(", "volumeSource") && sample(full, true, 12288, "float3 rgbToOklab(", "volumeSource") && sample(full, true, 12288, "float3 oklabToRgb(", "volumeSource") && sample(aces_only, false, 4096, "fn toneACES(", "rgbToOklab") && sample(srgb_only, false, 4096, "fn selLinearToSRGB1(", "srgbToLinear") && sample(unused, false, 4096, "@fragment", "linearToSRGB") && sample(unused, false, 4096, "@fragment", "srgbToLinear") && sample(unused, false, 4096, "@fragment", "toneACES") && sample(unused, false, 4096, "@fragment", "toneReinhard") && sample(unused, false, 4096, "@fragment", "rgbToOklab") && sample(unused, false, 4096, "@fragment", "oklabToRgb") && sample(own, false, 4096, "fn toneACES(v_x", "volumeSource") && sample(bad_srgb, true, 4096, "", "") && sample(bad_lab, true, 4096, "", "") && sample(bad_inv, true, 4096, "", "")
+}

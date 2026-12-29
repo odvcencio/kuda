@@ -348,10 +348,13 @@ Network     net.listen net.accept net.dial net.read net.write net.close net.shut
 Numbers     math.sqrt math.exp math.sin math.cos math.tan math.asin math.acos
             math.atan2(y, x) math.floor math.ceil math.trunc math.round math.round_even
             math.copysign math.hypot math.f32_bits math.f64_bits
-Compile time  @sizeof @offsetof @embed_bytes @embed_str
+Compile time  @sizeof @offsetof @embed_bytes @embed_str @mdpp @mdpp_file
+            @mdpp("# Title") and @mdpp_file("page.md") are the HTML of a Markdown text,
+            as []u8, made during the build. The page lies in the folder of the .kd file
+            or below it (KD5003).
 
 std.math has ExpF64, LogF64, TanF64 and more, with stated error bounds.
-In the language but not built yet (KD2415): @mdpp, @bytes, iterator methods, mul_hi,
+In the language but not built yet (KD2415): @bytes, iterator methods, mul_hi,
 mul_wide, len(x). Write x.len instead of len(x).
 
 <!-- topic: diagnostics | The ranges of KD codes and how to look one up. -->
@@ -437,7 +440,7 @@ and origin. Zero is an explicit value. ResolveWeights(layers[..], path, names[..
 out[..]) resolves the named channels and the ordinary fields together. WeightChanges
 compares one channel, so a deformation can keep the same mesh.
 
-<!-- topic: std.selena | Compile shaders, make solids and write GPU commands. -->
+<!-- topic: std.selena | Compile shaders, run Metal graphs and make solids. -->
 Shaders on the command line:
    kuda check paint.sel                 check a shader
    kuda build -o paint paint.sel        write WGSL, Metal, a JSON plan and defaults
@@ -450,7 +453,11 @@ Pass graphs on the command line:
    kuda build -o frame scene.sel        write the files of all stages
    For a shader alias, Kuda reads alias.sel beside the graph.
    kuda selena --check --shader alias=file.sel#Material scene.sel takes another one.
-   A renderer of your own sends the passes to the GPU.
+   kuda run examples/selena/metal -- brooch.png --verify
+   On Apple Silicon macOS this runs the graph and saves a new PNG file.
+   kuda run examples/selena/metal -- orbit.png --loop
+   This writes a three-second animated PNG from 72 GPU frames.
+   kuda test examples/selena/graph_tests checks inputs without a GPU.
 
 Shaders in a program:
    import std.selena
@@ -470,6 +477,30 @@ the passes in the order in which they run, by their place in the source. out.nee
 one bit for each pass that pass i needs directly. After an error,
 shaders[out.failedShader - 1] is the shader with the problem, unless failedShader is 0.
 See examples/selena/graph.
+
+Run a pass graph on Metal
+   var program: selena.NativeGraph
+   var stages: [131072]u8
+   var out: selena.GraphOutput
+   selena.CompileNativeGraph(source, shaders[..], stages[..], &mut program, &mut out)
+   returns true when the graph links and the byte pool fits. Keep the source
+   strings and stages alive while using program. Set width and height on a
+   selena.GraphFrame and name uploads and uniforms with selena.GraphBinding.
+   GraphDefaults(&program, stages[..], name, block[..]) copies a uniform block.
+   CheckGraphFrame(&program, stages[..], &frame, inputs[..], rgba.len, 0)
+   returns 0 for valid inputs on any platform.
+
+   selena.RenderGraph(&program, stages[..], &frame, inputs[..], rgba[..])
+   returns !void and needs /gpu:rw. Compute, indexed or procedural draws
+   and post effects share one command buffer per frame. Each output has
+   width * height * 4 bytes in RGBA order from the top left. Set frame.repeats
+   and use perFrame bindings for changing uniforms or uploads. Set captureAll
+   to receive an image for each frame. Use RenderGraphWithFeedback with
+   an extra output slice to get the final 64-byte feedback buffer.
+   In a post shader, screenSize() measures the output viewport in pixels
+   and sceneSize() measures the scene texture.
+   GraphMessage(code) describes errors. Other platforms return GraphUnsupported.
+   See docs/SELENA_GRAPHS.md and examples/selena/metal.
 
 Compute on this machine:
    DispatchCompute(&result, inputs, output, items, repeats) -> !void uses /gpu:rw
@@ -492,7 +523,12 @@ and a gradient, VolumeStep composites a medium. Sample2D gives scrambled Sobol s
 GGXReflection a reflection with its probability density, and RayOrigin the start of a new
 ray outside the error bounds of its triangle.
 
-Files: EncodeExr writes named float channels. PngSize and EncodePng write a picture for a
+Files: EncodePngRGBA8 writes display-ready sRGB bytes with straight alpha.
+For animation, set the frame count and delay fraction on ApngOptions.
+Reserve ApngFrameSize(width, height, options, 0) bytes. Append the result
+of EncodeApngFrameRGBA8(width, height, options, frame, rgba, dst) to one
+file for each frame, starting with frame zero. See docs/SELENA_FILM.md.
+EncodeExr writes named float channels. PngSize and EncodePng write a picture for a
 screen. FilmOptions sets the exposure in stops, the order of the channels, the bit depth
 and the tone mapping; with FilmOptions.data the PNG holds linear material data.
 GlbSize(&mesh) and EncodeGlb(&mesh, bytes) write a model, and return 0 for wrong input.

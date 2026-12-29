@@ -181,6 +181,12 @@ func kw_val_type(ty: u32) -> u8 {
 // requests source names and rejects duplicates, including exported memory.
 var kw_named: bool = false
 
+// Methods are called through a record. Only free functions form the
+// WebAssembly exports, even for a single unlinked source file.
+func kw_exported(fi: u32) -> bool {
+    return (!lw_linking || ir_fn_owner[fi] == 0u8) && (ir_fn_flags[fi] & AST_FLAG_RECEIVER) == 0
+}
+
 func kw_emit_fn_name_s(fi: u32) {
     if kw_named {
         let off = mir_fn_name_off(fi)
@@ -190,7 +196,7 @@ func kw_emit_fn_name_s(fi: u32) {
             return
         }
         for j in 0..fi {
-            if lw_linking && ir_fn_owner[j] != 0u8 {
+            if !kw_exported(j) {
                 continue
             }
             if ir_fn_name_hash[j] == ir_fn_name_hash[fi] && mir_fn_name_len(j) == size {
@@ -580,12 +586,131 @@ func kw_length(obj: u32) {
         kw_i32(ir_ty_len[t])
     } else if mir_ty_kind(t) == IR_TY_SLICE && mir_ex_kind(obj) == IR_EXPR_LOCAL {
         kw_ins(32u8, kw_loc_map[ir_ex_lhs[obj]] + 1)
+    } else if mir_ty_kind(t) == IR_TY_SLICE && mir_ex_kind(obj) == IR_EXPR_FIELD {
+        kw_address(obj, 0u32)
+        kw_c(40u8)
+        kw_c(2u8)
+        kw_c(4u8)
     } else if mir_ex_kind(obj) == IR_EXPR_STR {
         kw_i32(ir_ex_op[obj])
     } else if mir_ty_kind(t) == IR_TY_SLICE && mir_ex_kind(obj) == IR_EXPR_ZERO {
         kw_i32(0u32)
     } else {
         kw_failed = true
+    }
+}
+
+var kw_stack_slice: [IR_MAX_LOCALS]bool
+
+func kw_ensure_view_i64() {
+    if kw_view_i64 == IR_NONE {
+        kw_view_i64 = kw_next_slot
+        kw_next_slot += 5u32
+    }
+}
+
+func kw_field_base(ex: u32) -> u32 {
+    var cur = ex
+    var steps: u32 = 0
+    while cur < g_ir_ex_count && steps < 32u32 {
+        steps += 1u32
+        let k = ir_ex_kind[cur]
+        if k == IR_EXPR_SLICE || k == IR_EXPR_FIELD || k == IR_EXPR_INDEX || k == IR_EXPR_BORROW {
+            cur = ir_ex_lhs[cur]
+            continue
+        }
+        return cur
+    }
+    return IR_NONE
+}
+
+func kw_aggregate_tainted(ex: u32) -> bool {
+    let base = kw_field_base(ex)
+    return base < g_ir_ex_count && ir_ex_kind[base] == IR_EXPR_LOCAL && kw_stack_slice[ir_ex_lhs[base]]
+}
+
+func kw_taint_target(dst: u32) -> bool {
+    let base = kw_field_base(dst)
+    if base == IR_NONE || ir_ex_kind[base] != IR_EXPR_LOCAL {
+        return false
+    }
+    let loc = ir_ex_lhs[base]
+    if !mir_ty_aggregate(ir_loc_ty[loc]) {
+        return false
+    }
+    kw_stack_slice[loc] = true
+    return true
+}
+
+func kw_load_slice_pair(ex: u32, depth: u32) {
+    kw_ensure_view_i64()
+    kw_address(ex, depth)
+    kw_c(173u8)
+    kw_ins(33u8, kw_view_i64)
+    kw_ins(32u8, kw_view_i64)
+    kw_c(167u8)
+    kw_c(40u8)
+    kw_c(2u8)
+    kw_c(0u8)
+    kw_ins(32u8, kw_view_i64)
+    kw_c(167u8)
+    kw_c(40u8)
+    kw_c(2u8)
+    kw_c(4u8)
+}
+
+func kw_store_slice_field(dst: u32, ex: u32) {
+    kw_ensure_view_i64()
+    kw_address(dst, 0u32)
+    kw_c(173u8)
+    kw_ins(33u8, kw_view_i64 + 4u32)
+    kw_view(ex, 0u32)
+    kw_c(173u8)
+    kw_ins(33u8, kw_view_i64 + 1u32)
+    kw_c(173u8)
+    kw_ins(33u8, kw_view_i64)
+    kw_ins(32u8, kw_view_i64 + 4u32)
+    kw_c(167u8)
+    kw_ins(32u8, kw_view_i64)
+    kw_c(167u8)
+    kw_c(54u8)
+    kw_c(2u8)
+    kw_c(0u8)
+    kw_ins(32u8, kw_view_i64 + 4u32)
+    kw_c(167u8)
+    kw_ins(32u8, kw_view_i64 + 1u32)
+    kw_c(167u8)
+    kw_c(54u8)
+    kw_c(2u8)
+    kw_c(4u8)
+    kw_ins(32u8, kw_view_i64 + 4u32)
+    kw_c(167u8)
+    kw_c(66u8)
+    kw_c(0u8)
+    kw_c(55u8)
+    kw_c(3u8)
+    kw_c(8u8)
+}
+
+func kw_slice_from_local_array(ex: u32) -> bool {
+    let cur = kw_field_base(ex)
+    if cur == IR_NONE {
+        return true
+    }
+    if ir_ex_kind[cur] == IR_EXPR_LOCAL {
+        let loc = ir_ex_lhs[cur]
+        return mir_ty_aggregate(ir_loc_ty[loc]) || kw_stack_slice[loc]
+    }
+    return false
+}
+
+func kw_drop_expr(ex: u32) {
+    let ty = mir_ex_ty(ex)
+    if mir_ty_kind(ty) == IR_TY_SLICE && ir_ex_kind[ex] == IR_EXPR_CALL {
+        kw_c(26u8)
+        kw_c(26u8)
+    } else if ty != IR_TY_VOID {
+        kw_c(26u8)
     }
 }
 
@@ -599,6 +724,14 @@ func kw_view(ex: u32, depth: u32) {
     let k: u32 = ir_ex_kind[ex]
     if mir_ty_kind(t) != IR_TY_SLICE && mir_ty_kind(t) != IR_TY_ARRAY {
         kw_failed = true
+        return
+    }
+    if k == IR_EXPR_CALL {
+        kw_call(ex, IR_NONE, depth)
+        return
+    }
+    if k == IR_EXPR_FIELD && mir_ty_kind(t) == IR_TY_SLICE {
+        kw_load_slice_pair(ex, depth)
         return
     }
     if k != IR_EXPR_SLICE {
@@ -635,10 +768,7 @@ func kw_view(ex: u32, depth: u32) {
     if !open {
         kw_as(hi, IR_TY_U64, depth + 1u32)
     }
-    if kw_view_i64 == IR_NONE {
-        kw_view_i64 = kw_next_slot
-        kw_next_slot += 4u32
-    }
+    kw_ensure_view_i64()
     let p: u32 = kw_view_i64
     let n: u32 = p + 1u32
     let a: u32 = p + 2u32
@@ -713,8 +843,9 @@ func kw_address(ex: u32, depth: u32) {
         kw_ins(32u8, kw_loc_map[obj])
         return
     }
-    if ir_ex_kind[ex] == IR_EXPR_INDEX && ir_ex_kind[obj] == IR_EXPR_SLICE {
+    if ir_ex_kind[ex] == IR_EXPR_INDEX && (ir_ex_kind[obj] == IR_EXPR_SLICE || ir_ex_kind[obj] == IR_EXPR_CALL || (ir_ex_kind[obj] == IR_EXPR_FIELD && mir_ty_kind(mir_ex_ty(obj)) == IR_TY_SLICE)) {
         // Leave ptr and len on the stack until the index has been evaluated.
+        kw_ensure_view_i64()
         kw_view(obj, depth + 1u32)
         kw_as(ir_ex_rhs[ex], IR_TY_U64, depth + 1u32)
         kw_ins(33u8, kw_view_i64)
@@ -772,6 +903,10 @@ func kw_call(ex: u32, out_slot: u32, depth: u32) {
         kw_failed = true
         return
     }
+    if mir_ty_kind(mir_fn_ret_ty(fi)) == IR_TY_SLICE && out_slot != IR_NONE {
+        kw_failed = true
+        return
+    }
     var i: u32 = 0
     while i < mir_ex_arg_count(ex) {
         let arg: u32 = mir_ex_arg(ex, i)
@@ -809,7 +944,8 @@ func kw_emit_expr(ex: u32, depth: u32) {
     } else if k == IR_EXPR_STR {
         kw_i32(kw_literals + l)
     } else if k == IR_EXPR_LEN {
-        if ir_ex_kind[l] == IR_EXPR_SLICE {
+        if ir_ex_kind[l] == IR_EXPR_SLICE || ir_ex_kind[l] == IR_EXPR_CALL {
+            kw_ensure_view_i64()
             kw_view(l, d)
             kw_c(173u8)
             kw_ins(33u8, kw_view_i64 + 3u32)
@@ -835,7 +971,11 @@ func kw_emit_expr(ex: u32, depth: u32) {
         kw_emit_expr(l, d)
     } else if k == IR_EXPR_FIELD || k == IR_EXPR_INDEX {
         kw_address(ex, depth)
-        if !mir_ty_aggregate(t) {
+        if mir_ty_kind(t) == IR_TY_SLICE {
+            kw_c(40u8)
+            kw_c(2u8)
+            kw_c(0u8)
+        } else if !mir_ty_aggregate(t) {
             kw_access(t, false)
         }
     } else if k == IR_EXPR_UNOP {
@@ -990,6 +1130,11 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
             let t: u32 = ir_loc_ty[dst]
             let slot: u32 = kw_loc_map[dst]
             if mir_ty_aggregate(t) {
+                if k == IR_STMT_LET {
+                    kw_stack_slice[dst] = kw_aggregate_tainted(ex)
+                } else {
+                    kw_stack_slice[dst] = kw_stack_slice[dst] || kw_aggregate_tainted(ex)
+                }
                 if mir_expr_kind(ex) == IR_EXPR_CALL {
                     kw_call(ex, slot, 0u32)
                 } else {
@@ -998,6 +1143,11 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
                 }
             } else {
                 if mir_ty_kind(t) == IR_TY_SLICE {
+                    if k == IR_STMT_LET {
+                        kw_stack_slice[dst] = kw_slice_from_local_array(ex)
+                    } else {
+                        kw_stack_slice[dst] = kw_stack_slice[dst] || kw_slice_from_local_array(ex)
+                    }
                     kw_view(ex, 0u32)
                     kw_ins(33u8, slot + 1u32)
                     kw_ins(33u8, slot)
@@ -1008,6 +1158,10 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
             }
         } else if k == IR_STMT_GLOBAL_SET {
             if mir_ty_aggregate(ir_glob_ty[dst]) {
+                if kw_aggregate_tainted(ex) {
+                    kw_failed = true
+                    return
+                }
                 kw_ins(35u8, dst)
                 kw_store_value(ir_glob_ty[dst], ex)
             } else {
@@ -1015,8 +1169,20 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
                 kw_ins(36u8, dst)
             }
         } else if k == IR_STMT_FIELD_SET || k == IR_STMT_INDEX_SET || k == IR_STMT_MEMCPY {
-            kw_address(dst, 0u32)
-            kw_store_value(ir_ex_ty[dst], ex)
+            if k == IR_STMT_FIELD_SET && mir_ty_kind(ir_ex_ty[dst]) == IR_TY_SLICE {
+                if kw_slice_from_local_array(ex) && !kw_taint_target(dst) {
+                    kw_failed = true
+                    return
+                }
+                kw_store_slice_field(dst, ex)
+            } else {
+                if mir_ty_aggregate(ir_ex_ty[dst]) && kw_aggregate_tainted(ex) && !kw_taint_target(dst) {
+                    kw_failed = true
+                    return
+                }
+                kw_address(dst, 0u32)
+                kw_store_value(ir_ex_ty[dst], ex)
+            }
         } else if k == IR_STMT_IF {
             kw_as(ex, IR_TY_BOOL, 0u32)
             kw_c(4u8)
@@ -1045,23 +1211,29 @@ func kw_emit_block(head: u32, depth: u32, loop_depth: u32) {
             kw_ins(12u8, loop_depth)
         } else if k == IR_STMT_RETURN {
             if mir_ty_aggregate(kw_ret) {
+                if kw_aggregate_tainted(ex) {
+                    kw_failed = true
+                    return
+                }
                 kw_ins(32u8, kw_sret)
                 kw_store_value(kw_ret, ex)
+            } else if mir_ty_kind(kw_ret) == IR_TY_SLICE {
+                if kw_slice_from_local_array(ex) {
+                    kw_failed = true
+                    return
+                }
+                kw_view(ex, 0u32)
             } else if kw_ret != IR_TY_VOID {
                 kw_as(ex, kw_ret, 0u32)
             } else if ex < g_ir_ex_count {
                 kw_emit_expr(ex, 0u32)
-                if mir_ex_ty(ex) != IR_TY_VOID {
-                    kw_c(26u8)
-                }
+                kw_drop_expr(ex)
             }
             kw_restore()
             kw_c(15u8)
         } else if k == IR_STMT_CALL || k == IR_STMT_EXPR {
             kw_emit_expr(ex, 0u32)
-            if mir_ex_ty(ex) != IR_TY_VOID {
-                kw_c(26u8)
-            }
+            kw_drop_expr(ex)
         } else if k != IR_STMT_NOP {
             kw_failed = true
             return
@@ -1105,6 +1277,10 @@ func kw_signature(fi: u32) {
     if mir_ty_aggregate(ret) {
         kw_s(KW_I32)
         kw_s(0u8)
+    } else if mir_ty_kind(ret) == IR_TY_SLICE {
+        kw_s(2u8)
+        kw_s(KW_I32)
+        kw_s(KW_I32)
     } else if ret == IR_TY_VOID {
         kw_s(0u8)
     } else {
@@ -1159,7 +1335,7 @@ func kw_flush_body(groups: u32, locals_end: u32) {
             kw_s(KW_F64)
             f64slot = IR_NONE
         } else {
-            kw_s(4u8)
+            kw_s(5u8)
             kw_s(KW_I64)
             view = IR_NONE
         }
@@ -1181,6 +1357,7 @@ func kw_body(fi: u32) {
     var checked: bool = kw_data_bytes != 0
     while i != 65535u32 {
         let t: u32 = ir_loc_ty[i]
+        kw_stack_slice[i] = false
         if ir_loc_is_param[i] != 0u8 {
             kw_loc_map[i] = slot
             slot += kw_slots(t)
@@ -1382,6 +1559,36 @@ func wasm_emit_named_module() -> u32 {
     return size
 }
 
+// Write the data segment that gives array g its first value.
+func kw_table(g: u32) {
+    let failed = kw_failed
+    let leaf = mir_leaf(ir_glob_ty[g])
+    let width = mir_ty_size(leaf)
+    let size = mir_ty_size(ir_glob_ty[g])
+    kw_s(0u8)
+    kw_i32(KW_STACK_BYTES + ir_global_offset[g])
+    kw_flush_code()
+    kw_s(11u8)
+    kw_uleb_s(size as u64)
+    if width == 0 {
+        return
+    }
+    for i in 0..size / width {
+        let at = ir_glob_data[g] - 1 + i
+        var x = ir_elem_value[at] as u64
+        if mir_ty_float(leaf) {
+            x = ir_fp_bits(leaf, ir_elem_value[at], ir_elem_exp[at])
+        }
+        for _ in 0..width {
+            kw_s((x & 255) as u8)
+            x >>= 8
+        }
+    }
+    if kw_failed && !failed {
+        ir_tables_full = true
+    }
+}
+
 func wasm_emit_module() -> u32 {
     g_kw_out_len = 0u32
     kw_failed = false
@@ -1394,6 +1601,7 @@ func wasm_emit_module() -> u32 {
             kw_data_bytes = mir_global_layout()
             if kw_data_bytes == IR_NONE {
                 kw_failed = true
+                ir_tables_full = g_ir_elem_count != 0
                 return 0
             }
             kw_memory = true
@@ -1406,16 +1614,17 @@ func wasm_emit_module() -> u32 {
         kw_memory = true
         kw_data_bytes += g_ir_str_len
     }
-    // Slice parameters and locals occupy two slots. A single return slot
-    // or scalar memory access would silently discard their length.
+    // Slice returns use WebAssembly multi-value (i32, i32) results and slice
+    // fields occupy 16 bytes (ptr i32 at +0, len i32 at +4, zero pad at +8).
+    // Reference returns and reference fields remain rejected.
     for f in 0..g_ir_fn_count {
-        if mir_ty_kind(ir_fn_ret_ty[f]) == IR_TY_SLICE || mir_ty_kind(ir_fn_ret_ty[f]) == IR_TY_REF {
+        if mir_ty_kind(ir_fn_ret_ty[f]) == IR_TY_REF {
             kw_failed = true
             return 0
         }
     }
     for f in 0..g_ir_field_count {
-        if mir_ty_kind(ir_field_ty[f]) == IR_TY_SLICE || mir_ty_kind(ir_field_ty[f]) == IR_TY_REF {
+        if mir_ty_kind(ir_field_ty[f]) == IR_TY_REF {
             kw_failed = true
             return 0
         }
@@ -1449,7 +1658,7 @@ func wasm_emit_module() -> u32 {
     kw_uleb_s(g_ir_fn_count as u64)
     i = 0u32
     while i < g_ir_fn_count {
-        if mir_ty_aggregate(ir_fn_ret_ty[i]) {
+        if mir_ty_aggregate(ir_fn_ret_ty[i]) || mir_ty_kind(ir_fn_ret_ty[i]) == IR_TY_SLICE {
             kw_memory = true
         }
         kw_signature(i)
@@ -1464,16 +1673,13 @@ func wasm_emit_module() -> u32 {
     }
     kw_flush_sec(3u8)
     kw_storage()
-    var exports: u32 = g_ir_fn_count
-    if lw_linking {
-        exports = 0
-        i = 0u32
-        while i < g_ir_fn_count {
-            if ir_fn_owner[i] == 0u8 {
-                exports += 1
-            }
-            i += 1
+    var exports: u32 = 0
+    i = 0u32
+    while i < g_ir_fn_count {
+        if kw_exported(i) {
+            exports += 1
         }
+        i += 1
     }
     if kw_memory {
         exports += 1
@@ -1481,7 +1687,7 @@ func wasm_emit_module() -> u32 {
     kw_uleb_s(exports as u64)
     i = 0u32
     while i < g_ir_fn_count {
-        if !lw_linking || ir_fn_owner[i] == 0u8 {
+        if kw_exported(i) {
             kw_emit_fn_name_s(i)
             kw_s(0u8)
             kw_uleb_s(i as u64)
@@ -1507,15 +1713,31 @@ func wasm_emit_module() -> u32 {
         i += 1
     }
     kw_flush_sec(10u8)
+    var segments: u32 = 0
     if g_ir_str_len != 0u32 {
-        kw_s(1u8)
-        kw_s(0u8)
-        kw_i32(kw_literals)
-        kw_flush_code()
-        kw_s(11u8)
-        kw_uleb_s(g_ir_str_len as u64)
-        for b in 0..g_ir_str_len {
-            kw_s(ir_str_pool[b])
+        segments = 1
+    }
+    for g in 0..g_ir_glob_count {
+        if ir_glob_data[g] != 0 {
+            segments += 1
+        }
+    }
+    if segments != 0 {
+        kw_uleb_s(segments as u64)
+        for g in 0..g_ir_glob_count {
+            if ir_glob_data[g] != 0 {
+                kw_table(g as u32)
+            }
+        }
+        if g_ir_str_len != 0u32 {
+            kw_s(0u8)
+            kw_i32(kw_literals)
+            kw_flush_code()
+            kw_s(11u8)
+            kw_uleb_s(g_ir_str_len as u64)
+            for b in 0..g_ir_str_len {
+                kw_s(ir_str_pool[b])
+            }
         }
         kw_flush_sec(11u8)
     }

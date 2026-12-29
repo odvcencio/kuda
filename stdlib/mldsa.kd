@@ -1,0 +1,935 @@
+// std.mldsa — zero-alloc pure-Kuda FIPS 204 ML-DSA-65 digital signatures
+// (KeyGen, Sign, SignDeterministic, Verify + Internal APIs).
+// Reuses std.pqc.KeccakF1600 for FIPS 202 SHAKE128/SHAKE256.
+// Zero heap allocations, zero module globals (fiber-stack safe).
+// Secret-handling arithmetic, NTT/InvNTT, rounding, packing, and constant-time
+// comparison primitives are marked @constant_time and verified on amd64/arm64.
+pkg std.mldsa
+
+import std.pqc
+
+const (
+    MLDSA_Q: i32 = 8380417
+    MLDSA_QINV: u64 = 58728449
+    MLDSA_NINV_MONT: i32 = 41978
+    MLDSA_NINV_PLAIN: i32 = 16382
+    MLDSA65_K: usize = 6
+    MLDSA65_L: usize = 5
+    MLDSA65_ETA: i32 = 4
+    MLDSA65_TAU: usize = 49
+    MLDSA65_BETA: i32 = 196
+    MLDSA65_GAMMA1: i32 = 524288
+    MLDSA65_GAMMA2: i32 = 261888
+    MLDSA65_OMEGA: usize = 55
+    MLDSA65_CTILDE_BYTES: usize = 48
+    MLDSA65_PK_BYTES: usize = 1952
+    MLDSA65_SK_BYTES: usize = 4032
+    MLDSA65_SIG_BYTES: usize = 3309
+    MLDSA65_SEED_BYTES: usize = 32
+    MLDSA65_RND_BYTES: usize = 32
+    MLDSA65_POLY_Z_BYTES: usize = 640
+    MLDSA65_POLY_W1_BYTES: usize = 128
+    MLDSA65_POLY_T1_BYTES: usize = 320
+    MLDSA65_POLY_T0_BYTES: usize = 416
+    MLDSA65_POLY_ETA_BYTES: usize = 128
+    MLDSA65_SIGN_MAX_ATTEMPTS: usize = 65536
+)
+
+// ── Constant-Time Arithmetic (q = 8380417, zero branches, zero div/mod) ──────
+@constant_time
+func mldsa_montgomery_reduce(a: i64) -> i32 {
+    let t_u: u64 = ((a as u64) * MLDSA_QINV) & 0xffffffff
+    let t: i64 = ((t_u << 32) as i64) >> 32
+    return ((a - t * (MLDSA_Q as i64)) >> 32) as i32
+}
+
+@constant_time
+func mldsa_mul_mont(a: i32, b: i32) -> i32 {
+    return mldsa_montgomery_reduce((a as i64) * (b as i64))
+}
+
+@constant_time
+func mldsa_reduce32(a: i32) -> i32 {
+    let t: i32 = (a + 4194304) >> 23
+    return a - t * MLDSA_Q
+}
+
+@constant_time
+func mldsa_caddq(a: i32) -> i32 {
+    return a + ((a >> 31) & MLDSA_Q)
+}
+
+@constant_time
+func mldsa_freeze(a: i32) -> i32 {
+    return mldsa_caddq(mldsa_reduce32(a))
+}
+
+// Branchless |a| < bound for |a| < 2^30 and bound > 0. Returns 1 if |a| >= bound, else 0.
+@constant_time
+func mldsa_ct_abs_ge(a: i32, bound: i32) -> i32 {
+    let mask: i32 = a >> 31
+    let abs_a: i32 = (a ^ mask) - mask
+    // If abs_a >= bound, (abs_a - bound) >= 0 so sign bit is 0.
+    return (((abs_a - bound) >> 31) & 1) ^ 1
+}
+
+@constant_time
+func mldsa_ct_eq_bytes48(a: []u8, b: []u8) -> u64 {
+    guard a.len >= 48 && b.len >= 48 else {
+        return 0
+    }
+    var diff: u64 = 0
+    for i in 0..48 {
+        diff |= ((a[i] ^ b[i]) as u64)
+    }
+    let nz: u64 = (diff | (0 - diff)) >> 63
+    return 1 - nz
+}
+
+func mldsa_zero_bytes(mut b: []mut u8) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+}
+
+func mldsa_zero_i32(mut b: []mut i32) {
+    for i in 0..b.len {
+        b[i] = 0
+    }
+}
+
+// ── Precomputed FIPS 204 NTT (zeta = 1753, Montgomery R = 2^32 mod q) ────────
+@constant_time
+func Ntt256(mut r: []mut i32) {
+    guard r.len >= 256 else {
+        return
+    }
+    let zetas: [256]i32 = [0, 25847, -2608894, -518909, 237124, -777960, -876248, 466468, 1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103, 2725464, 1024112, -1079900, 3585928, -549488, -1119584, 2619752, -2108549, -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005, 2706023, 95776, 3077325, 3530437, -1661693, -3592148, -2537516, 3915439, -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299, -1699267, -1643818, 3505694, -3821735, 3507263, -2140649, -1600420, 3699596, 811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779, -3930395, -1528703, -3677745, -3041255, -1452451, 3475950, 2176455, -1585221, -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922, 3412210, -983419, 2147896, 2715295, -2967645, -3693493, -411027, -2477047, -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430, -3343383, 264944, 508951, 3097992, 44288, -1100098, 904516, 3958618, -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856, 189548, -3553272, 3159746, -1851402, -2409325, -177440, 1315589, 1341330, 1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961, 2091667, 3407706, 2316500, 3817976, -3342478, 2244091, -2446433, -3562462, 266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378, 900702, 1859098, 909542, 819034, 495491, -1613174, -43260, -522500, -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838, 342297, 286988, -2437823, 4108315, 3437287, -3342277, 1735879, 203044, 2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974, -3767016, 1250494, 2635921, -3548272, -2994039, 1869119, 1903435, -1050970, -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642, -1279661, 1917081, -2546312, -1374803, 1500165, 777191, 2235880, 3406031, -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993, -2013608, 2432395, 2454455, -164721, 1957272, 3369112, 185531, -1207385, -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107, -3038916, 3523897, 3866901, 269760, 2213111, -975884, 1717735, 472078, -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893, -2939036, -2235985, -420899, -2286327, 183443, -976891, 1612842, -3545687, -554416, 3919660, -48306, -1362209, 3937738, 1400424, -846154, 1976782]
+    var k: usize = 0
+    var len: usize = 128
+    while len > 0 {
+        var start: usize = 0
+        while start < 256 {
+            k += 1
+            let zeta: i32 = zetas[k]
+            for j in start..(start + len) {
+                let t: i32 = mldsa_mul_mont(zeta, r[j + len])
+                let a: i32 = r[j]
+                r[j + len] = a - t
+                r[j] = a + t
+            }
+            start += len << 1
+        }
+        len >>= 1
+    }
+}
+
+@constant_time
+func inv_ntt_scaled(mut r: []mut i32, factor: i32) {
+    guard r.len >= 256 else {
+        return
+    }
+    // Reduce coefficients before 8 butterfly levels so accumulated
+    // NTT sums (up to 6*q in KeyGen/Sign/Verify) cannot overflow i32.
+    for j in 0..256 {
+        r[j] = mldsa_reduce32(r[j])
+    }
+    let zetas: [256]i32 = [0, 25847, -2608894, -518909, 237124, -777960, -876248, 466468, 1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103, 2725464, 1024112, -1079900, 3585928, -549488, -1119584, 2619752, -2108549, -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005, 2706023, 95776, 3077325, 3530437, -1661693, -3592148, -2537516, 3915439, -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299, -1699267, -1643818, 3505694, -3821735, 3507263, -2140649, -1600420, 3699596, 811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779, -3930395, -1528703, -3677745, -3041255, -1452451, 3475950, 2176455, -1585221, -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922, 3412210, -983419, 2147896, 2715295, -2967645, -3693493, -411027, -2477047, -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430, -3343383, 264944, 508951, 3097992, 44288, -1100098, 904516, 3958618, -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856, 189548, -3553272, 3159746, -1851402, -2409325, -177440, 1315589, 1341330, 1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961, 2091667, 3407706, 2316500, 3817976, -3342478, 2244091, -2446433, -3562462, 266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378, 900702, 1859098, 909542, 819034, 495491, -1613174, -43260, -522500, -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838, 342297, 286988, -2437823, 4108315, 3437287, -3342277, 1735879, 203044, 2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974, -3767016, 1250494, 2635921, -3548272, -2994039, 1869119, 1903435, -1050970, -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642, -1279661, 1917081, -2546312, -1374803, 1500165, 777191, 2235880, 3406031, -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993, -2013608, 2432395, 2454455, -164721, 1957272, 3369112, 185531, -1207385, -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107, -3038916, 3523897, 3866901, 269760, 2213111, -975884, 1717735, 472078, -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893, -2939036, -2235985, -420899, -2286327, 183443, -976891, 1612842, -3545687, -554416, 3919660, -48306, -1362209, 3937738, 1400424, -846154, 1976782]
+    var k: usize = 256
+    var len: usize = 1
+    while len < 256 {
+        var start: usize = 0
+        while start < 256 {
+            k -= 1
+            let zeta: i32 = 0 - zetas[k]
+            for j in start..(start + len) {
+                let t: i32 = r[j]
+                let b: i32 = r[j + len]
+                r[j] = t + b
+                r[j + len] = mldsa_mul_mont(zeta, t - b)
+            }
+            start += len << 1
+        }
+        len <<= 1
+    }
+    for j in 0..256 {
+        r[j] = mldsa_mul_mont(factor, r[j])
+    }
+}
+
+// Plain inverse NTT: InvNtt256(Ntt256(p)) == p (mod q).
+@constant_time
+func InvNtt256(mut r: []mut i32) {
+    inv_ntt_scaled(r, MLDSA_NINV_PLAIN)
+}
+
+// Montgomery-compensated inverse NTT:
+// inv_ntt_tomont(mul_mont(Ntt256(a), Ntt256(b))) == a * b (mod q).
+@constant_time
+func inv_ntt_tomont(mut r: []mut i32) {
+    inv_ntt_scaled(r, MLDSA_NINV_MONT)
+}
+
+@constant_time
+func poly_pointwise_mont_acc(a: []i32, b: []i32, mut acc: []mut i32) {
+    for i in 0..256 {
+        acc[i] += mldsa_mul_mont(a[i], b[i])
+    }
+}
+
+@constant_time
+func poly_pointwise_mont(a: []i32, b: []i32, mut out: []mut i32) {
+    for i in 0..256 {
+        out[i] = mldsa_mul_mont(a[i], b[i])
+    }
+}
+
+// ── Branchless FIPS 204 Rounding & Hints (ML-DSA-65, gamma2 = 261888) ────────
+@constant_time
+func power2round_r1(a: i32) -> i32 {
+    return (a + 4095) >> 13
+}
+
+@constant_time
+func power2round_r0(a: i32) -> i32 {
+    let r1: i32 = (a + 4095) >> 13
+    return a - (r1 << 13)
+}
+
+// FIPS 204 Alg 36 for gamma2 = (q-1)/32 = 261888, canonical a in [0, q-1].
+@constant_time
+func decompose_high(a: i32) -> i32 {
+    var a1: i32 = (a + 127) >> 7
+    a1 = (a1 * 1025 + 2097152) >> 22
+    return a1 & 15
+}
+
+@constant_time
+func decompose_low(a: i32) -> i32 {
+    let a1: i32 = decompose_high(a)
+    var a0: i32 = a - a1 * 523776
+    a0 -= ((4190208 - a0) >> 31) & MLDSA_Q
+    return a0
+}
+
+@constant_time
+func make_hint_ct(z: i32, r: i32) -> u8 {
+    let r1: i32 = decompose_high(r)
+    let v1: i32 = decompose_high(mldsa_freeze(r + z))
+    let d: i32 = r1 ^ v1
+    return (((d | (0 - d)) >> 31) & 1) as u8
+}
+
+@constant_time
+func use_hint_ct(h: u8, r: i32) -> i32 {
+    let a1: i32 = decompose_high(r)
+    let a0: i32 = decompose_low(r)
+    // hmask = -1 if h != 0, else 0.
+    let hm: i32 = 0 - ((h as i32) & 1)
+    // pos = -1 if a0 > 0, else 0 (since (a0 - 1) >> 31 is 0 for a0 > 0, -1 for a0 <= 0).
+    let pos: i32 = ((a0 - 1) >> 31) ^ -1
+    let delta: i32 = (pos & 1) | ((pos ^ -1) & -1)
+    return (a1 + (hm & delta)) & 15
+}
+
+// ── Streaming FIPS 202 Helpers (reuses std.pqc.KeccakF1600) ──────────────────
+func absorb_byte(mut st: []mut u64, mut pos: usize, rate: usize, b: u8) -> usize {
+    let lane: usize = pos >> 3
+    let sh: u64 = ((pos & 7) * 8) as u64
+    st[lane] ^= ((b as u64) << sh)
+    let next: usize = pos + 1
+    if next == rate {
+        pqc.KeccakF1600(st)
+        return 0
+    }
+    return next
+}
+
+func absorb_slice(mut st: []mut u64, pos: usize, rate: usize, data: []u8) -> usize {
+    var p: usize = pos
+    for i in 0..data.len {
+        p = absorb_byte(st, p, rate, data[i])
+    }
+    return p
+}
+
+func squeeze_byte_at(st: []u64, pos: usize) -> u8 {
+    let lane: usize = pos >> 3
+    let sh: u64 = ((pos & 7) * 8) as u64
+    return ((st[lane] >> sh) & 0xff) as u8
+}
+
+func finalize_and_squeeze(mut st: []mut u64, pos: usize, rate: usize, domain: u8, mut out: []mut u8, out_len: usize) {
+    let lane_p: usize = pos >> 3
+    let sh_p: u64 = ((pos & 7) * 8) as u64
+    st[lane_p] ^= ((domain as u64) << sh_p)
+    let last: usize = rate - 1
+    let lane_l: usize = last >> 3
+    let sh_l: u64 = ((last & 7) * 8) as u64
+    st[lane_l] ^= ((0x80 as u64) << sh_l)
+    pqc.KeccakF1600(st)
+    var out_pos: usize = 0
+    var idx: usize = 0
+    while out_pos < out_len && out_pos < out.len {
+        out[out_pos] = squeeze_byte_at(st, idx)
+        out_pos += 1
+        idx += 1
+        if idx == rate && out_pos < out_len {
+            pqc.KeccakF1600(st)
+            idx = 0
+        }
+    }
+}
+
+func shake256_bytes(msg: []u8, mut out: []mut u8, out_len: usize) {
+    var st: [25]u64
+    let pos = absorb_slice(st[..], 0, 136, msg)
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, out, out_len)
+}
+
+func shake256_mu_internal(tr: []u8, msg: []u8, mut out64: []mut u8) {
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 136, tr[0..64])
+    pos = absorb_slice(st[..], pos, 136, msg)
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, out64, 64)
+}
+
+func shake256_mu_external(tr: []u8, ctx: []u8, msg: []u8, mut out64: []mut u8) {
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 136, tr[0..64])
+    pos = absorb_byte(st[..], pos, 136, 0x00)
+    pos = absorb_byte(st[..], pos, 136, ctx.len as u8)
+    pos = absorb_slice(st[..], pos, 136, ctx)
+    pos = absorb_slice(st[..], pos, 136, msg)
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, out64, 64)
+}
+
+// ── Sampling (FIPS 204 Algs 29, 32, 33, 34) ──────────────────────────────────
+// ExpandA entry A_hat[i][j] = RejNTTPoly(rho || j || i). Public matrix.
+func sample_a_poly(rho: []u8, row: u8, col: u8, mut out: []mut i32) {
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 168, rho[0..32])
+    pos = absorb_byte(st[..], pos, 168, col)
+    pos = absorb_byte(st[..], pos, 168, row)
+    let lane_p: usize = pos >> 3
+    let sh_p: u64 = ((pos & 7) * 8) as u64
+    st[lane_p] ^= ((0x1f as u64) << sh_p)
+    st[20] ^= 0x8000000000000000
+    pqc.KeccakF1600(st[..])
+    var idx: usize = 0
+    var count: usize = 0
+    while count < 256 {
+        if idx + 3 > 168 {
+            pqc.KeccakF1600(st[..])
+            idx = 0
+        }
+        let b0: i32 = squeeze_byte_at(st[..], idx) as i32
+        let b1: i32 = squeeze_byte_at(st[..], idx + 1) as i32
+        let b2: i32 = squeeze_byte_at(st[..], idx + 2) as i32
+        idx += 3
+        let t: i32 = b0 | (b1 << 8) | ((b2 & 0x7f) << 16)
+        if t < MLDSA_Q {
+            out[count] = t
+            count += 1
+        }
+    }
+}
+
+// RejBoundedPoly(rho_prime || nonce_lo || nonce_hi) for eta = 4.
+func sample_eta4_poly(rho_prime: []u8, nonce: u16, mut out: []mut i32) {
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 136, rho_prime[0..64])
+    pos = absorb_byte(st[..], pos, 136, (nonce & 0xff) as u8)
+    pos = absorb_byte(st[..], pos, 136, ((nonce >> 8) & 0xff) as u8)
+    let lane_p: usize = pos >> 3
+    let sh_p: u64 = ((pos & 7) * 8) as u64
+    st[lane_p] ^= ((0x1f as u64) << sh_p)
+    st[16] ^= 0x8000000000000000
+    pqc.KeccakF1600(st[..])
+    var idx: usize = 0
+    var count: usize = 0
+    while count < 256 {
+        if idx >= 136 {
+            pqc.KeccakF1600(st[..])
+            idx = 0
+        }
+        let b: i32 = squeeze_byte_at(st[..], idx) as i32
+        idx += 1
+        let t0: i32 = b & 0x0f
+        let t1: i32 = b >> 4
+        if t0 < 9 {
+            out[count] = 4 - t0
+            count += 1
+        }
+        if t1 < 9 && count < 256 {
+            out[count] = 4 - t1
+            count += 1
+        }
+    }
+}
+
+// ExpandMask poly for gamma1 = 2^19 (640 bytes, 20 bits per coeff).
+func expand_mask_poly(rho_pp: []u8, nonce: u16, mut out: []mut i32) {
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 136, rho_pp[0..64])
+    pos = absorb_byte(st[..], pos, 136, (nonce & 0xff) as u8)
+    pos = absorb_byte(st[..], pos, 136, ((nonce >> 8) & 0xff) as u8)
+    var buf: [640]u8
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, buf[..], 640)
+    poly_unpack_z(buf[..], out)
+}
+
+// SampleInBall(c_tilde) for tau = 49, lambda/4 = 48 bytes.
+func sample_in_ball(c_tilde: []u8, mut c: []mut i32) {
+    mldsa_zero_i32(c[0..256])
+    var st: [25]u64
+    let pos = absorb_slice(st[..], 0, 136, c_tilde[0..48])
+    let lane_p: usize = pos >> 3
+    let sh_p: u64 = ((pos & 7) * 8) as u64
+    st[lane_p] ^= ((0x1f as u64) << sh_p)
+    st[16] ^= 0x8000000000000000
+    pqc.KeccakF1600(st[..])
+    var signs: u64 = st[0]
+    var idx: usize = 8
+    var i: usize = 256 - MLDSA65_TAU
+    while i < 256 {
+        var j: usize = 256
+        while j > i {
+            if idx >= 136 {
+                pqc.KeccakF1600(st[..])
+                idx = 0
+            }
+            j = squeeze_byte_at(st[..], idx) as usize
+            idx += 1
+        }
+        c[i] = c[j]
+        c[j] = 1 - 2 * ((signs & 1) as i32)
+        signs >>= 1
+        i += 1
+    }
+}
+
+// ── Bit Packing / Unpacking (ML-DSA-65, constant-time) ───────────────────────
+@constant_time
+func poly_pack_t1(a: []i32, mut out: []mut u8) {
+    for i in 0..64 {
+        let j: usize = i * 4
+        let o: usize = i * 5
+        let a0: u32 = a[j] as u32
+        let a1: u32 = a[j + 1] as u32
+        let a2: u32 = a[j + 2] as u32
+        let a3: u32 = a[j + 3] as u32
+        out[o] = (a0 & 0xff) as u8
+        out[o + 1] = (((a0 >> 8) | (a1 << 2)) & 0xff) as u8
+        out[o + 2] = (((a1 >> 6) | (a2 << 4)) & 0xff) as u8
+        out[o + 3] = (((a2 >> 4) | (a3 << 6)) & 0xff) as u8
+        out[o + 4] = ((a3 >> 2) & 0xff) as u8
+    }
+}
+
+@constant_time
+func poly_unpack_t1(src: []u8, mut out: []mut i32) {
+    for i in 0..64 {
+        let j: usize = i * 4
+        let s: usize = i * 5
+        let b0: u32 = src[s] as u32
+        let b1: u32 = src[s + 1] as u32
+        let b2: u32 = src[s + 2] as u32
+        let b3: u32 = src[s + 3] as u32
+        let b4: u32 = src[s + 4] as u32
+        out[j] = (b0 | (b1 << 8)) as i32 & 0x3ff
+        out[j + 1] = ((b1 >> 2) | (b2 << 6)) as i32 & 0x3ff
+        out[j + 2] = ((b2 >> 4) | (b3 << 4)) as i32 & 0x3ff
+        out[j + 3] = ((b3 >> 6) | (b4 << 2)) as i32 & 0x3ff
+    }
+}
+
+@constant_time
+func poly_pack_eta4(a: []i32, mut out: []mut u8) {
+    for i in 0..128 {
+        let t0: u8 = (4 - a[i * 2]) as u8
+        let t1: u8 = (4 - a[i * 2 + 1]) as u8
+        out[i] = t0 | (t1 << 4)
+    }
+}
+
+@constant_time
+func poly_unpack_eta4(src: []u8, mut out: []mut i32) {
+    for i in 0..128 {
+        let b: i32 = src[i] as i32
+        out[i * 2] = 4 - (b & 0x0f)
+        out[i * 2 + 1] = 4 - (b >> 4)
+    }
+}
+
+@constant_time
+func poly_pack_t0(a: []i32, mut out: []mut u8) {
+    for i in 0..32 {
+        let j: usize = i * 8
+        let o: usize = i * 13
+        let t0: u32 = (4096 - a[j]) as u32
+        let t1: u32 = (4096 - a[j + 1]) as u32
+        let t2: u32 = (4096 - a[j + 2]) as u32
+        let t3: u32 = (4096 - a[j + 3]) as u32
+        let t4: u32 = (4096 - a[j + 4]) as u32
+        let t5: u32 = (4096 - a[j + 5]) as u32
+        let t6: u32 = (4096 - a[j + 6]) as u32
+        let t7: u32 = (4096 - a[j + 7]) as u32
+        out[o] = (t0 & 0xff) as u8
+        out[o + 1] = (((t0 >> 8) | (t1 << 5)) & 0xff) as u8
+        out[o + 2] = ((t1 >> 3) & 0xff) as u8
+        out[o + 3] = (((t1 >> 11) | (t2 << 2)) & 0xff) as u8
+        out[o + 4] = (((t2 >> 6) | (t3 << 7)) & 0xff) as u8
+        out[o + 5] = ((t3 >> 1) & 0xff) as u8
+        out[o + 6] = (((t3 >> 9) | (t4 << 4)) & 0xff) as u8
+        out[o + 7] = ((t4 >> 4) & 0xff) as u8
+        out[o + 8] = (((t4 >> 12) | (t5 << 1)) & 0xff) as u8
+        out[o + 9] = (((t5 >> 7) | (t6 << 6)) & 0xff) as u8
+        out[o + 10] = ((t6 >> 2) & 0xff) as u8
+        out[o + 11] = (((t6 >> 10) | (t7 << 3)) & 0xff) as u8
+        out[o + 12] = ((t7 >> 5) & 0xff) as u8
+    }
+}
+
+@constant_time
+func poly_unpack_t0(src: []u8, mut out: []mut i32) {
+    for i in 0..32 {
+        let j: usize = i * 8
+        let s: usize = i * 13
+        let b0: u32 = src[s] as u32
+        let b1: u32 = src[s + 1] as u32
+        let b2: u32 = src[s + 2] as u32
+        let b3: u32 = src[s + 3] as u32
+        let b4: u32 = src[s + 4] as u32
+        let b5: u32 = src[s + 5] as u32
+        let b6: u32 = src[s + 6] as u32
+        let b7: u32 = src[s + 7] as u32
+        let b8: u32 = src[s + 8] as u32
+        let b9: u32 = src[s + 9] as u32
+        let b10: u32 = src[s + 10] as u32
+        let b11: u32 = src[s + 11] as u32
+        let b12: u32 = src[s + 12] as u32
+        out[j] = 4096 - ((b0 | (b1 << 8)) & 0x1fff) as i32
+        out[j + 1] = 4096 - (((b1 >> 5) | (b2 << 3) | (b3 << 11)) & 0x1fff) as i32
+        out[j + 2] = 4096 - (((b3 >> 2) | (b4 << 6)) & 0x1fff) as i32
+        out[j + 3] = 4096 - (((b4 >> 7) | (b5 << 1) | (b6 << 9)) & 0x1fff) as i32
+        out[j + 4] = 4096 - (((b6 >> 4) | (b7 << 4) | (b8 << 12)) & 0x1fff) as i32
+        out[j + 5] = 4096 - (((b8 >> 1) | (b9 << 7)) & 0x1fff) as i32
+        out[j + 6] = 4096 - (((b9 >> 6) | (b10 << 2) | (b11 << 10)) & 0x1fff) as i32
+        out[j + 7] = 4096 - (((b11 >> 3) | (b12 << 5)) & 0x1fff) as i32
+    }
+}
+
+@constant_time
+func poly_pack_w1(a: []i32, mut out: []mut u8) {
+    for i in 0..128 {
+        out[i] = ((a[i * 2] & 0x0f) | ((a[i * 2 + 1] & 0x0f) << 4)) as u8
+    }
+}
+
+@constant_time
+func poly_pack_z(a: []i32, mut out: []mut u8) {
+    for i in 0..128 {
+        let j: usize = i * 2
+        let o: usize = i * 5
+        let t0: u32 = (MLDSA65_GAMMA1 - a[j]) as u32
+        let t1: u32 = (MLDSA65_GAMMA1 - a[j + 1]) as u32
+        out[o] = (t0 & 0xff) as u8
+        out[o + 1] = ((t0 >> 8) & 0xff) as u8
+        out[o + 2] = (((t0 >> 16) & 0x0f) | ((t1 << 4) & 0xf0)) as u8
+        out[o + 3] = ((t1 >> 4) & 0xff) as u8
+        out[o + 4] = ((t1 >> 12) & 0xff) as u8
+    }
+}
+
+@constant_time
+func poly_unpack_z(src: []u8, mut out: []mut i32) {
+    for i in 0..128 {
+        let j: usize = i * 2
+        let s: usize = i * 5
+        let b0: u32 = src[s] as u32
+        let b1: u32 = src[s + 1] as u32
+        let b2: u32 = src[s + 2] as u32
+        let b3: u32 = src[s + 3] as u32
+        let b4: u32 = src[s + 4] as u32
+        let t0: i32 = (b0 | (b1 << 8) | ((b2 & 0x0f) << 16)) as i32
+        let t1: i32 = ((b2 >> 4) | (b3 << 4) | (b4 << 12)) as i32
+        out[j] = MLDSA65_GAMMA1 - t0
+        out[j + 1] = MLDSA65_GAMMA1 - t1
+    }
+}
+
+// FIPS 204 Alg 21 HintBitUnpack — strictly fails closed on malformed encodings.
+func hint_bit_unpack(src: []u8, mut h: []mut u8) -> bool {
+    guard src.len >= 61 && h.len >= 1536 else {
+        return false
+    }
+    mldsa_zero_bytes(h[0..1536])
+    var index: usize = 0
+    for i in 0..MLDSA65_K {
+        let end: usize = src[MLDSA65_OMEGA + i] as usize
+        if end < index || end > MLDSA65_OMEGA {
+            return false
+        }
+        var first: usize = index
+        var j: usize = index
+        while j < end {
+            let pos: usize = src[j] as usize
+            if j > first && pos <= (src[j - 1] as usize) {
+                return false
+            }
+            h[i * 256 + pos] = 1
+            j += 1
+        }
+        index = end
+    }
+    while index < MLDSA65_OMEGA {
+        if src[index] != 0 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+// ── FIPS 204 ML-DSA-65 Public API ────────────────────────────────────────────
+// Algorithm 6: ML-DSA.KeyGen_internal(xi)
+func MlDsa65KeyGenInternal(xi: []u8, mut pk_out: []mut u8, mut sk_out: []mut u8) -> bool {
+    guard xi.len == MLDSA65_SEED_BYTES && pk_out.len == MLDSA65_PK_BYTES && sk_out.len == MLDSA65_SK_BYTES else {
+        return false
+    }
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 136, xi)
+    pos = absorb_byte(st[..], pos, 136, MLDSA65_K as u8)
+    pos = absorb_byte(st[..], pos, 136, MLDSA65_L as u8)
+    var expanded: [128]u8
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, expanded[..], 128)
+    let rho = expanded[0..32]
+    let rho_prime = expanded[32..96]
+    let key = expanded[96..128]
+    for i in 0..32 {
+        pk_out[i] = rho[i]
+        sk_out[i] = rho[i]
+        sk_out[32 + i] = key[i]
+    }
+    // Sample s1[0..5], pack directly into sk_out, keep NTT(s1) in s1_hat.
+    var s1_hat: [1280]i32
+    var tmp: [256]i32
+    for j in 0..MLDSA65_L {
+        sample_eta4_poly(rho_prime, j as u16, tmp[..])
+        poly_pack_eta4(tmp[..], sk_out[128 + j * 128..128 + (j + 1) * 128])
+        for m in 0..256 {
+            s1_hat[j * 256 + m] = tmp[m]
+        }
+        Ntt256(s1_hat[j * 256..(j + 1) * 256])
+    }
+    // Compute t[i] = InvNTT(sum_j A_hat[i][j] * s1_hat[j]) + s2[i], split via Power2Round.
+    var a_poly: [256]i32
+    var acc: [256]i32
+    var t1_poly: [256]i32
+    var t0_poly: [256]i32
+    for i in 0..MLDSA65_K {
+        mldsa_zero_i32(acc[..])
+        for j in 0..MLDSA65_L {
+            sample_a_poly(rho, i as u8, j as u8, a_poly[..])
+            poly_pointwise_mont_acc(a_poly[..], s1_hat[j * 256..(j + 1) * 256], acc[..])
+        }
+        inv_ntt_tomont(acc[..])
+        sample_eta4_poly(rho_prime, (MLDSA65_L + i) as u16, tmp[..])
+        poly_pack_eta4(tmp[..], sk_out[768 + i * 128..768 + (i + 1) * 128])
+        for m in 0..256 {
+            let tv: i32 = mldsa_freeze(acc[m] + tmp[m])
+            t1_poly[m] = power2round_r1(tv)
+            t0_poly[m] = power2round_r0(tv)
+        }
+        poly_pack_t1(t1_poly[..], pk_out[32 + i * 320..32 + (i + 1) * 320])
+        poly_pack_t0(t0_poly[..], sk_out[1536 + i * 416..1536 + (i + 1) * 416])
+    }
+    // tr = SHAKE256(pk, 64) stored at sk_out[64..128].
+    shake256_bytes(pk_out[..], sk_out[64..128], 64)
+    mldsa_zero_bytes(expanded[..])
+    return true
+}
+
+func MlDsa65KeyGen(mut pk_out: []mut u8, mut sk_out: []mut u8) -> bool uses /rand:ro {
+    guard pk_out.len == MLDSA65_PK_BYTES && sk_out.len == MLDSA65_SK_BYTES else {
+        return false
+    }
+    var xi: [32]u8
+    let got = os.random(xi[..])
+    guard got.err == 0 && got.val == 32 else {
+        mldsa_zero_bytes(xi[..])
+        return false
+    }
+    let ok = MlDsa65KeyGenInternal(xi[..], pk_out, sk_out)
+    mldsa_zero_bytes(xi[..])
+    return ok
+}
+
+// Core signing loop given precomputed mu (64B) and sk (4032B).
+func mldsa65_sign_mu(sk: []u8, mu: []u8, rnd: []u8, mut sig_out: []mut u8) -> bool {
+    let rho = sk[0..32]
+    let key = sk[32..64]
+    var st: [25]u64
+    var pos = absorb_slice(st[..], 0, 136, key)
+    pos = absorb_slice(st[..], pos, 136, rnd[0..32])
+    pos = absorb_slice(st[..], pos, 136, mu[0..64])
+    var rho_pp: [64]u8
+    finalize_and_squeeze(st[..], pos, 136, 0x1f, rho_pp[..], 64)
+    var s1_hat: [1280]i32
+    var s2_hat: [1536]i32
+    var t0_hat: [1536]i32
+    for j in 0..MLDSA65_L {
+        let base = j * 256
+        poly_unpack_eta4(sk[128 + j * 128..128 + (j + 1) * 128], s1_hat[base..base + 256])
+        Ntt256(s1_hat[base..base + 256])
+    }
+    for i in 0..MLDSA65_K {
+        let base = i * 256
+        poly_unpack_eta4(sk[768 + i * 128..768 + (i + 1) * 128], s2_hat[base..base + 256])
+        Ntt256(s2_hat[base..base + 256])
+        poly_unpack_t0(sk[1536 + i * 416..1536 + (i + 1) * 416], t0_hat[base..base + 256])
+        Ntt256(t0_hat[base..base + 256])
+    }
+    var y: [1280]i32
+    var w: [1536]i32
+    var a_poly: [256]i32
+    var c_hat: [256]i32
+    var tmp: [256]i32
+    var w1_poly: [256]i32
+    var w1_packed: [768]u8
+    var c_tilde: [48]u8
+    var kappa: u16 = 0
+    var attempt: usize = 0
+    while attempt < MLDSA65_SIGN_MAX_ATTEMPTS {
+        attempt += 1
+        // 1. Sample y[0..5] and compute w = A * y (keeping y in time domain, NTT(y[j]) in tmp).
+        for i in 0..MLDSA65_K {
+            mldsa_zero_i32(w[i * 256..(i + 1) * 256])
+        }
+        for j in 0..MLDSA65_L {
+            let jb = j * 256
+            expand_mask_poly(rho_pp[..], kappa + (j as u16), y[jb..jb + 256])
+            for m in 0..256 {
+                tmp[m] = y[jb + m]
+            }
+            Ntt256(tmp[..])
+            for i in 0..MLDSA65_K {
+                sample_a_poly(rho, i as u8, j as u8, a_poly[..])
+                poly_pointwise_mont_acc(a_poly[..], tmp[..], w[i * 256..(i + 1) * 256])
+            }
+        }
+        kappa += MLDSA65_L as u16
+        // 2. InvNTT(w[i]), freeze, pack w1 = HighBits(w).
+        for i in 0..MLDSA65_K {
+            let ib = i * 256
+            inv_ntt_tomont(w[ib..ib + 256])
+            for m in 0..256 {
+                let wf = mldsa_freeze(w[ib + m])
+                w[ib + m] = wf
+                w1_poly[m] = decompose_high(wf)
+            }
+            poly_pack_w1(w1_poly[..], w1_packed[i * 128..(i + 1) * 128])
+        }
+        // 3. c_tilde = SHAKE256(mu || w1_packed, 48), c = SampleInBall(c_tilde).
+        var hst: [25]u64
+        var hpos = absorb_slice(hst[..], 0, 136, mu[0..64])
+        hpos = absorb_slice(hst[..], hpos, 136, w1_packed[..])
+        finalize_and_squeeze(hst[..], hpos, 136, 0x1f, c_tilde[..], 48)
+        sample_in_ball(c_tilde[..], c_hat[..])
+        Ntt256(c_hat[..])
+        // 4. z[j] = y[j] + c * s1[j]; check ||z||_inf < gamma1 - beta (524092).
+        var bad: i32 = 0
+        for j in 0..MLDSA65_L {
+            let jb = j * 256
+            poly_pointwise_mont(c_hat[..], s1_hat[jb..jb + 256], tmp[..])
+            inv_ntt_tomont(tmp[..])
+            for m in 0..256 {
+                let zv = mldsa_reduce32(y[jb + m] + tmp[m])
+                tmp[m] = zv
+                bad |= mldsa_ct_abs_ge(zv, MLDSA65_GAMMA1 - MLDSA65_BETA)
+            }
+            poly_pack_z(tmp[..], sig_out[48 + j * 640..48 + (j + 1) * 640])
+        }
+        if bad != 0 {
+            continue
+        }
+        // 5. w[i] = w[i] - c * s2[i]; check ||LowBits(w[i])||_inf < gamma2 - beta (261692).
+        for i in 0..MLDSA65_K {
+            let ib = i * 256
+            poly_pointwise_mont(c_hat[..], s2_hat[ib..ib + 256], tmp[..])
+            inv_ntt_tomont(tmp[..])
+            for m in 0..256 {
+                let rv = mldsa_freeze(w[ib + m] - tmp[m])
+                w[ib + m] = rv
+                let r0 = decompose_low(rv)
+                bad |= mldsa_ct_abs_ge(r0, MLDSA65_GAMMA2 - MLDSA65_BETA)
+            }
+        }
+        if bad != 0 {
+            continue
+        }
+        // 6. Check ||c * t0||_inf < gamma2 (261888) and pack MakeHint(-c*t0, w - c*s2 + c*t0).
+        mldsa_zero_bytes(sig_out[3248..3309])
+        var hint_count: usize = 0
+        for i in 0..MLDSA65_K {
+            let ib = i * 256
+            poly_pointwise_mont(c_hat[..], t0_hat[ib..ib + 256], tmp[..])
+            inv_ntt_tomont(tmp[..])
+            for m in 0..256 {
+                let ct0 = mldsa_reduce32(tmp[m])
+                bad |= mldsa_ct_abs_ge(ct0, MLDSA65_GAMMA2)
+                let h = make_hint_ct(mldsa_caddq(0 - ct0), mldsa_freeze(w[ib + m] + ct0))
+                if h != 0 {
+                    if hint_count < MLDSA65_OMEGA {
+                        sig_out[3248 + hint_count] = m as u8
+                    }
+                    hint_count += 1
+                }
+            }
+            sig_out[3248 + MLDSA65_OMEGA + i] = hint_count as u8
+        }
+        if bad != 0 || hint_count > MLDSA65_OMEGA {
+            continue
+        }
+        for i in 0..48 {
+            sig_out[i] = c_tilde[i]
+        }
+        mldsa_zero_bytes(rho_pp[..])
+        return true
+    }
+    mldsa_zero_bytes(rho_pp[..])
+    mldsa_zero_bytes(sig_out)
+    return false
+}
+
+// Algorithm 7: ML-DSA.Sign_internal(sk, M', rnd)
+func MlDsa65SignInternal(sk: []u8, msg: []u8, rnd: []u8, mut sig_out: []mut u8) -> bool {
+    guard sk.len == MLDSA65_SK_BYTES && rnd.len == MLDSA65_RND_BYTES && sig_out.len == MLDSA65_SIG_BYTES else {
+        mldsa_zero_bytes(sig_out)
+        return false
+    }
+    var mu: [64]u8
+    shake256_mu_internal(sk[64..128], msg, mu[..])
+    let ok = mldsa65_sign_mu(sk, mu[..], rnd, sig_out)
+    mldsa_zero_bytes(mu[..])
+    return ok
+}
+
+// Algorithm 2 (deterministic variant): ML-DSA.Sign with rnd = 0^32 and pure domain prefix.
+func MlDsa65SignDeterministic(sk: []u8, msg: []u8, ctx: []u8, mut sig_out: []mut u8) -> bool {
+    guard sk.len == MLDSA65_SK_BYTES && ctx.len <= 255 && sig_out.len == MLDSA65_SIG_BYTES else {
+        mldsa_zero_bytes(sig_out)
+        return false
+    }
+    var rnd: [32]u8
+    var mu: [64]u8
+    shake256_mu_external(sk[64..128], ctx, msg, mu[..])
+    let ok = mldsa65_sign_mu(sk, mu[..], rnd[..], sig_out)
+    mldsa_zero_bytes(mu[..])
+    return ok
+}
+
+// Algorithm 2 (hedged variant): ML-DSA.Sign using OS randomness.
+func MlDsa65Sign(sk: []u8, msg: []u8, ctx: []u8, mut sig_out: []mut u8) -> bool uses /rand:ro {
+    guard sk.len == MLDSA65_SK_BYTES && ctx.len <= 255 && sig_out.len == MLDSA65_SIG_BYTES else {
+        mldsa_zero_bytes(sig_out)
+        return false
+    }
+    var rnd: [32]u8
+    let got = os.random(rnd[..])
+    guard got.err == 0 && got.val == 32 else {
+        mldsa_zero_bytes(rnd[..])
+        mldsa_zero_bytes(sig_out)
+        return false
+    }
+    var mu: [64]u8
+    shake256_mu_external(sk[64..128], ctx, msg, mu[..])
+    let ok = mldsa65_sign_mu(sk, mu[..], rnd[..], sig_out)
+    mldsa_zero_bytes(rnd[..])
+    mldsa_zero_bytes(mu[..])
+    return ok
+}
+
+// Core verification given precomputed mu (64B), pk (1952B), sig (3309B).
+func mldsa65_verify_mu(pk: []u8, mu: []u8, sig: []u8) -> bool {
+    var h: [1536]u8
+    if !hint_bit_unpack(sig[3248..3309], h[..]) {
+        return false
+    }
+    var z_hat: [1280]i32
+    var bad: i32 = 0
+    for j in 0..MLDSA65_L {
+        let jb = j * 256
+        poly_unpack_z(sig[48 + j * 640..48 + (j + 1) * 640], z_hat[jb..jb + 256])
+        for m in 0..256 {
+            bad |= mldsa_ct_abs_ge(z_hat[jb + m], MLDSA65_GAMMA1 - MLDSA65_BETA)
+        }
+        Ntt256(z_hat[jb..jb + 256])
+    }
+    if bad != 0 {
+        return false
+    }
+    let rho = pk[0..32]
+    let c_tilde = sig[0..48]
+    var c_hat: [256]i32
+    sample_in_ball(c_tilde, c_hat[..])
+    Ntt256(c_hat[..])
+    var a_poly: [256]i32
+    var acc: [256]i32
+    var t1_poly: [256]i32
+    var w1_poly: [256]i32
+    var w1_packed: [768]u8
+    for i in 0..MLDSA65_K {
+        mldsa_zero_i32(acc[..])
+        for j in 0..MLDSA65_L {
+            sample_a_poly(rho, i as u8, j as u8, a_poly[..])
+            poly_pointwise_mont_acc(a_poly[..], z_hat[j * 256..(j + 1) * 256], acc[..])
+        }
+        poly_unpack_t1(pk[32 + i * 320..32 + (i + 1) * 320], t1_poly[..])
+        for m in 0..256 {
+            t1_poly[m] <<= 13
+        }
+        Ntt256(t1_poly[..])
+        poly_pointwise_mont(c_hat[..], t1_poly[..], a_poly[..])
+        for m in 0..256 {
+            acc[m] -= a_poly[m]
+        }
+        inv_ntt_tomont(acc[..])
+        for m in 0..256 {
+            let wf = mldsa_freeze(acc[m])
+            w1_poly[m] = use_hint_ct(h[i * 256 + m], wf)
+        }
+        poly_pack_w1(w1_poly[..], w1_packed[i * 128..(i + 1) * 128])
+    }
+    var hst: [25]u64
+    var hpos = absorb_slice(hst[..], 0, 136, mu[0..64])
+    hpos = absorb_slice(hst[..], hpos, 136, w1_packed[..])
+    var c_tilde_prime: [48]u8
+    finalize_and_squeeze(hst[..], hpos, 136, 0x1f, c_tilde_prime[..], 48)
+    return mldsa_ct_eq_bytes48(c_tilde, c_tilde_prime[..]) == 1
+}
+
+// Algorithm 8: ML-DSA.Verify_internal(pk, M', sig)
+func MlDsa65VerifyInternal(pk: []u8, msg: []u8, sig: []u8) -> bool {
+    guard pk.len == MLDSA65_PK_BYTES && sig.len == MLDSA65_SIG_BYTES else {
+        return false
+    }
+    var tr: [64]u8
+    shake256_bytes(pk, tr[..], 64)
+    var mu: [64]u8
+    shake256_mu_internal(tr[..], msg, mu[..])
+    return mldsa65_verify_mu(pk, mu[..], sig)
+}
+
+// Algorithm 3: ML-DSA.Verify(pk, M, ctx, sig)
+func MlDsa65Verify(pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool {
+    guard pk.len == MLDSA65_PK_BYTES && ctx.len <= 255 && sig.len == MLDSA65_SIG_BYTES else {
+        return false
+    }
+    var tr: [64]u8
+    shake256_bytes(pk, tr[..], 64)
+    var mu: [64]u8
+    shake256_mu_external(tr[..], ctx, msg, mu[..])
+    return mldsa65_verify_mu(pk, mu[..], sig)
+}

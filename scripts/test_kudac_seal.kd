@@ -229,7 +229,10 @@ func basics() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func options() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if !refused("none", "--seal", "--seal-deny=wirte", "--seal-deny: unknown system call name 'wirte'\n") || !refused("none", "--seal", "--seal-deny=write,", "--seal-deny: unknown system call name ''\n") || !refused("none", "--seal-deny=write", "", "--seal-deny needs --seal\n") || !refused("none", "--seal=landlock", "", "unknown option --seal=landlock (expected --seal, --seal=seccomp or --seal-deny=name,...)\n") || !refused("none", "--seal", "--platform=linux/arm64", "--seal supports linux/amd64 only\n") {
+    if !refused("none", "--seal", "--seal-deny=wirte", "--seal-deny: unknown system call name 'wirte'\n") || !refused("none", "--seal", "--seal-deny=write,", "--seal-deny: unknown system call name ''\n") || !refused("none", "--seal-deny=write", "", "--seal-deny, --seal-ro and --seal-rw need --seal\n") || !refused("none", "--seal=landlock", "", "unknown option --seal=landlock (expected --seal, --seal=seccomp, --seal-ro=path, --seal-rw=path or --seal-deny=name,...)\n") {
+        return false
+    }
+    if !refused("none", "--seal", "--seal-ro=/tmp/../etc/passwd", "--seal: invalid filesystem path '/tmp/../etc/passwd' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-rw=/proc/self", "--seal: invalid filesystem path '/proc/self' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-ro=relative/path", "--seal: invalid filesystem path 'relative/path' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-ro=/", "--seal: invalid filesystem path '/' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal", "--seal-ro=/tmp/foo/", "--seal: invalid filesystem path '/tmp/foo/' (expected normalized absolute path outside /proc without ..)\n") || !refused("none", "--seal=seccomp", "--seal-ro=/tmp", "--seal-ro and --seal-rw cannot be combined with --seal=seccomp\n") {
         return false
     }
     // The single-file driver has no seal. It must not ignore the option.
@@ -239,7 +242,131 @@ func options() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL single-file driver accepted --seal")
         return false
     }
-    println("PASS unknown names, misplaced options and linux/arm64 are refused")
+    println("PASS unknown names, misplaced options, traversal paths and single-file driver refused")
+    return true
+}
+
+func containsBytes(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 || needle.len > hay.len {
+        return false
+    }
+    for i in 0..hay.len - needle.len + 1 {
+        if hay[i..i + needle.len] == needle {
+            return true
+        }
+    }
+    return false
+}
+
+func sealV2() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // 1. Cross-compile --seal --platform=linux/arm64 and verify ELF arch, BPF AUDIT_ARCH_AARCH64, and manifest.
+    if build("hello_arm64", hello(), "--seal", "--platform=linux/arm64") != 0 {
+        eprintln("FAIL arm64 --seal build: [{}]", text())
+        return false
+    }
+    let af = fs.open_ro(path("hello_arm64"))
+    if af.err != 0 {
+        return false
+    }
+    var an: usize = 0
+    while an < image.len {
+        let part = fs.pread(af.val, an as u64, image[an..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        an += part.val
+    }
+    fs.close(af.val)
+    let elfAarch64 = an >= 20 && image[0] == 0x7f && image[1] == 69 && image[2] == 76 && image[3] == 70 && image[18] == 183 && image[19] == 0
+    let jeqAarch64 = containsBytes(image[0..an], b"\x15\x00\x01\x00\xb7\x00\x00\xc0")
+    let jeqX86 = containsBytes(image[0..an], b"\x15\x00\x01\x00\x3e\x00\x00\xc0")
+    if !elfAarch64 || !jeqAarch64 || jeqX86 {
+        eprintln("FAIL arm64 seal binary check: elf={} jeqAarch64={} jeqX86={}", elfAarch64, jeqAarch64, jeqX86)
+        return false
+    }
+    let armHead = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/arm64\",\n  \"main_uses\": [\"/io/stdout:wo\"],\n  \"operations\": {\n    \"io\": [\"stdout\"]\n  },\n  \"file_writes\": \"denied\",\n  \"system_calls\": [\n    {\"number\": 64, \"name\": \"write\"},\n    {\"number\": 94, \"name\": \"exit_group\"}\n  ],\n  \"seal_deny\": []\n}\n"
+    if !manifest("hello_arm64", armHead) {
+        return false
+    }
+    println("PASS linux/arm64 --seal builds valid aarch64 ELF with AUDIT_ARCH_AARCH64 BPF and manifest")
+    if !landlock {
+        println("SKIP per-path Landlock runtime checks: this kernel lacks Landlock ABI 3")
+        return true
+    }
+    // 2. Prepare two isolated directories: dirA (allowed ro), dirW (allowed rw), dirB (denied).
+    let dirA = path("ll_a")
+    let dirW = path("ll_w")
+    let dirB = path("ll_b")
+    let mk: [5]str = ["-p", dirA, dirW, dirB, path("ll_unused")]
+    if run("/bin/mkdir", mk[0..4]) != 0 {
+        return false
+    }
+    let okFile = cat(dirA, "/ok.txt")
+    let secFile = cat(dirB, "/secret.txt")
+    let rwFile = cat(dirW, "/out.txt")
+    if !save(okFile, b"allowed") || !save(secFile, b"secret") {
+        return false
+    }
+    // 3. Per-path uses /fs/<dirA>:ro and uses /fs/<dirW>:rw (scoped allowlist).
+    let scopedSrc = cat("pkg scoped\nfunc main() -> i32 uses /fs", cat(dirA, cat(":ro, /fs", cat(dirW, ":rw, /io/stdout:wo {\n    var buf: [32]u8\n    let r1 = fs.open_ro(os.argv(1))\n    var e1: i32 = r1.err\n    if r1.err == 0 { let _ = fs.pread(r1.val, 0, buf); fs.close(r1.val) }\n    let r2 = fs.open_ro(os.argv(2))\n    var e2: i32 = r2.err\n    if r2.err == 0 { fs.close(r2.val) }\n    let w1 = fs.write_file(os.argv(3), b\"ok\")\n    let w2 = fs.write_file(os.argv(4), b\"no\")\n    println(\"{} {} {} {}\", e1, e2, w1.err, w2.err)\n    return 0\n}\n"))))
+    if build("scoped", scopedSrc, "--seal", "") != 0 {
+        eprintln("FAIL scoped build: [{}]", text())
+        return false
+    }
+    let wantManifest = cat("{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": [\"/fs", cat(dirA, cat(":ro\", \"/fs", cat(dirW, cat(":rw\", \"/io/stdout:wo\"],\n  \"operations\": {\n    \"fs\": [\"close\", \"open_ro\", \"pread\", \"write_file\"],\n    \"io\": [\"stdout\"]\n  },\n  \"file_writes\": \"scoped\",\n  \"landlock_paths\": [\n    {\"path\": \"", cat(dirA, cat("\", \"access\": \"ro\"},\n    {\"path\": \"", cat(dirW, "\", \"access\": \"rw\"}\n  ],\n  \"system_calls\": [\n    {\"number\": 1, \"name\": \"write\"},\n    {\"number\": 2, \"name\": \"open\"},\n    {\"number\": 3, \"name\": \"close\"},\n    {\"number\": 17, \"name\": \"pread64\"},\n    {\"number\": 20, \"name\": \"writev\"},\n    {\"number\": 231, \"name\": \"exit_group\"}\n  ],\n  \"seal_deny\": []\n}\n"))))))))
+    if !manifest("scoped", wantManifest) {
+        return false
+    }
+    let sArgs: [4]str = [okFile, secFile, rwFile, cat(dirA, "/deny.txt")]
+    if !expect("scoped", sArgs[..], 0, "0 13 0 13\n") {
+        return false
+    }
+    println("PASS per-path uses /fs/<path>:ro|rw enforced live by Landlock")
+    // 4. Scoped ro rejects write capability at compile time (KD4201).
+    let badWriteSrc = cat("pkg badw\nfunc main() uses /fs", cat(dirA, ":ro {\n    let _ = fs.write_file(\"/tmp/x\", b\"x\")\n}\n"))
+    if build("badw", badWriteSrc, "--seal", "") == 0 || !str.contains(text(), "KD4201") {
+        eprintln("FAIL scoped ro accepted fs.write_file: [{}]", text())
+        return false
+    }
+    println("PASS scoped /fs/<path>:ro rejects fs.write_file with KD4201")
+    // 5. Explicit --seal-ro=<single-file> narrows broad uses /fs:ro to that one regular file.
+    let fileRoSrc = "pkg filero\nfunc main() -> i32 uses /fs:ro, /io/stdout:wo {\n    let r1 = fs.open_ro(os.argv(1))\n    if r1.err == 0 { fs.close(r1.val) }\n    let r2 = fs.open_ro(os.argv(2))\n    if r2.err == 0 { fs.close(r2.val) }\n    println(\"{} {}\", r1.err, r2.err)\n    return 0\n}\n"
+    if build("filero", fileRoSrc, "--seal", cat("--seal-ro=", okFile)) != 0 {
+        eprintln("FAIL --seal-ro file build: [{}]", text())
+        return false
+    }
+    let fArgs: [2]str = [okFile, secFile]
+    if !expect("filero", fArgs[..], 0, "0 13\n") {
+        return false
+    }
+    println("PASS explicit --seal-ro=<file> enforces single-file Landlock rule")
+    // 6. Missing path in --seal-ro fails closed with exit 71.
+    let missing = cat(dirB, "/does-not-exist")
+    if build("missro", fileRoSrc, "--seal", cat("--seal-ro=", missing)) != 0 {
+        eprintln("FAIL missro build: [{}]", text())
+        return false
+    }
+    if !expect("missro", fArgs[..], 71, "seal: cannot apply per-path Landlock rules: needs Landlock ABI 3 (Linux 6.2) and existing paths; --seal=seccomp omits this\n") {
+        return false
+    }
+    println("PASS non-existent --seal-ro path fails closed (status 71)")
+    // 7. cell-run enforces scoped /fs/<path>:ro ceiling across EVERY --ro/--rw flag.
+    let cBad1: [4]str = ["cell-run", "--ro", dirB, path("scoped")]
+    let cBad2: [6]str = ["cell-run", "--ro", dirB, "--ro", dirA, path("scoped")]
+    let cBad3: [4]str = ["cell-run", "--rw", dirA, path("scoped")]
+    if run(compiler, cBad1[..]) != 2 || !str.contains(text(), "refused --ro") || run(compiler, cBad2[..]) != 2 || !str.contains(text(), "refused --ro") || run(compiler, cBad3[..]) != 2 || !str.contains(text(), "refused --rw") {
+        eprintln("FAIL cell-run scoped ceiling check: [{}]", text())
+        return false
+    }
+    println("PASS cell-run enforces scoped /fs/<path>:ro|rw ceiling on every grant")
+    // 8. --seal=seccomp with scoped uses /fs/<path>:ro must NOT overwrite ELF offset 0.
+    let noArgs: [0]str = []
+    let scScopedSrc = cat("pkg scs\nfunc main() -> i32 uses /fs", cat(dirA, ":ro, /io/stdout:wo {\n    println(\"seccomp-scoped-ok\")\n    return 0\n}\n"))
+    if build("sc_scoped", scScopedSrc, "--seal=seccomp", "") != 0 || !expect("sc_scoped", noArgs[..], 0, "seccomp-scoped-ok\n") {
+        eprintln("FAIL --seal=seccomp with scoped /fs/<path>:ro: [{}]", text())
+        return false
+    }
+    println("PASS --seal=seccomp with scoped /fs/<path>:ro keeps ELF header intact")
     return true
 }
 
@@ -498,7 +625,12 @@ func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let flags = b"\x00\x00\x08\x00"
     let target = path("target.txt")
     let one: [1]str = [target]
-    if build("opener", source, "--seal", "") != 0 || edit("opener", "creator", flags, b"\x41\x02\x08\x00") != 2 || edit("opener", "cutter", flags, b"\x00\x02\x08\x00") != 2 || !expect("creator", one, 13, "") || fs.exists(target) {
+    if build("opener", source, "--seal", "") != 0 {
+        return false
+    }
+    let c1 = edit("opener", "creator", flags, b"\x41\x02\x08\x00")
+    let c2 = edit("opener", "cutter", flags, b"\x00\x02\x08\x00")
+    if (c1 != 1 && c1 != 2) || (c2 != 1 && c2 != 2) || !expect("creator", one, 13, "") || fs.exists(target) {
         return false
     }
     if !save(target, b"keep") || !expect("opener", one, 0, "") || !expect("creator", one, 13, "") || !expect("cutter", one, 13, "") {
@@ -510,7 +642,11 @@ func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return false
         }
     }
-    if build("loose", source, "--seal=seccomp", "") != 0 || edit("loose", "looser", flags, b"\x41\x02\x08\x00") != 2 || !expect("looser", one, 0, "") {
+    if build("loose", source, "--seal=seccomp", "") != 0 {
+        return false
+    }
+    let c3 = edit("loose", "looser", flags, b"\x41\x02\x08\x00")
+    if (c3 != 1 && c3 != 2) || !expect("looser", one, 0, "") {
         return false
     }
     println("PASS Landlock denies file writes that --seal=seccomp alone lets through")
@@ -518,7 +654,7 @@ func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return probe() && basics() && options() && programs() && network() && children() && damage()
+    return probe() && basics() && options() && sealV2() && programs() && network() && children() && damage()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

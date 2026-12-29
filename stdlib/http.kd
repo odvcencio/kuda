@@ -450,6 +450,17 @@ func StripQuery(target: []u8) -> []u8 {
     return target[0..end]
 }
 
+// QueryString returns the query part of target after '?' and before any '#',
+// or b"" when target has no query component.
+func QueryString(target: []u8) -> []u8 {
+    let q = findByte(target, 0, B_QMARK)
+    let hash = findByte(target, 0, B_HASH)
+    if q >= hash || q + 1 >= hash {
+        return b""
+    }
+    return target[q + 1..hash]
+}
+
 // Param1 extracts a single non-empty path segment after prefix (no nested '/').
 func Param1(prefix: []u8, path: []u8) -> ?[]u8 {
     let clean = StripQuery(path)
@@ -631,6 +642,87 @@ func Header(src: []u8, headersOff: usize, key: []u8) -> []u8 {
         p = h.next
     }
     return src[0..0]
+}
+
+// RequestHeader returns the trimmed value of the first header matching name
+// (ASCII case-insensitive) inside raw HTTP/1.1 request headers up to hdrEnd,
+// or none if absent. Mirrors std.https.ResponseHeader ergonomics for servers.
+func RequestHeader(wire: []u8, hdrEnd: usize, name: []u8) -> ?[]u8 {
+    if hdrEnd == 0 || hdrEnd > wire.len || name.len == 0 {
+        return none
+    }
+    let b = wire[0..hdrEnd]
+    var pos: usize = 0
+    var first = true
+    while pos < b.len {
+        var end = pos
+        while end < b.len && b[end] != B_CR && b[end] != B_LF {
+            end += 1
+        }
+        if end + 2 > b.len || b[end] != B_CR || b[end + 1] != B_LF {
+            break
+        }
+        let row = b[pos..end]
+        pos = end + 2
+        if first {
+            first = false
+            continue
+        }
+        if row.len == 0 {
+            break
+        }
+        let colon = findByte(row, 0, B_COLON)
+        if colon == 0 || colon == row.len || !eqFold(row[0..colon], name) {
+            continue
+        }
+        var from = colon + 1
+        var to = row.len
+        while from < to && isSpace(row[from]) {
+            from += 1
+        }
+        while to > from && isSpace(row[to - 1]) {
+            to -= 1
+        }
+        let val = row[from..to]
+        if !SafeValue(val) {
+            return none
+        }
+        return some(val)
+    }
+    return none
+}
+
+// BearerToken extracts the token from the Authorization header inside raw
+// HTTP/1.1 request headers up to hdrEnd. It matches the "Bearer " prefix
+// ASCII case-insensitively, trims surrounding ASCII spaces and tabs, and
+// returns none if missing, empty, or malformed.
+func BearerToken(wire: []u8, hdrEnd: usize) -> ?[]u8 {
+    let hdr = RequestHeader(wire, hdrEnd, b"Authorization")
+    guard hdr.is_some() else {
+        return none
+    }
+    let val = hdr ?? b""
+    guard val.len >= 7 && eqFold(val[0..7], b"Bearer ") else {
+        return none
+    }
+    var st: usize = 7
+    var en = val.len
+    while st < en && isSpace(val[st]) {
+        st += 1
+    }
+    while en > st && isSpace(val[en - 1]) {
+        en -= 1
+    }
+    if st == en {
+        return none
+    }
+    let tok = val[st..en]
+    for i in 0..tok.len {
+        if isSpace(tok[i]) {
+            return none
+        }
+    }
+    return some(tok)
 }
 
 // AcceptsEncoding reports whether Accept-Encoding contains token enc (case-insensitive).
@@ -1341,6 +1433,18 @@ func SendJSON(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool us
     return SendBytes(fd, status, b"application/json; charset=utf-8", extraHeaders, body)
 }
 
+func WriteJSON(fd: i32, status: usize, body: []u8) -> bool uses /net:rw {
+    return SendJSON(fd, status, b"", body)
+}
+
+func WriteText(fd: i32, status: usize, body: []u8) -> bool uses /net:rw {
+    return SendPlain(fd, status, b"", body)
+}
+
+func WriteNoContent(fd: i32) -> bool uses /net:rw {
+    return sendAll(fd, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
 func SendXML(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw {
     return SendBytes(fd, status, b"application/xml; charset=utf-8", extraHeaders, body)
 }
@@ -1840,6 +1944,363 @@ func (res: &Response) StreamFile(path: str, mime: []u8, extraHeaders: []u8) -> b
     return StreamFile(res.fd, path, mime, extraHeaders, res.headOnly)
 }
 
+// ResponseHeader returns the trimmed value of the first header matching name
+// (ASCII case-insensitive) inside raw HTTP/1.1 response headers up to hdrEnd,
+// skipping the status line, or none if absent or containing unsafe bytes.
+func ResponseHeader(wire: []u8, hdrEnd: usize, name: []u8) -> ?[]u8 {
+    return RequestHeader(wire, hdrEnd, name)
+}
+
+// ClientResp holds a parsed HTTP/1.1 client response backed by caller-owned memory.
+// For DoToFile, body is empty and raw holds the response header slice.
+struct ClientResp {
+    status: u16,
+    headerEnd: usize,
+    body: []u8,
+    raw: []u8,
+}
+
+struct clientBodySpec {
+    hasLen: bool,
+    length: u64,
+    valid: bool,
+}
+
+func validClientMethod(method: []u8) -> bool {
+    guard method.len > 0 else {
+        return false
+    }
+    for i in 0..method.len {
+        if !isTokenChar(method[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func validClientPath(path: []u8) -> bool {
+    guard path.len > 0 else {
+        return false
+    }
+    for i in 0..path.len {
+        let b = path[i]
+        if b < 33 || b == B_DEL {
+            return false
+        }
+    }
+    return true
+}
+
+func hasClientHeader(extra: []u8, name: []u8) -> bool {
+    var pos: usize = 0
+    while pos < extra.len {
+        let lf = findByte(extra, pos, B_LF)
+        var end = lf
+        if end > pos && extra[end - 1] == B_CR {
+            end -= 1
+        }
+        let line = extra[pos..end]
+        if line.len > 0 {
+            let colon = findByte(line, 0, B_COLON)
+            if colon > 0 && colon < line.len && eqFold(line[0..colon], name) {
+                return true
+            }
+        }
+        if lf >= extra.len {
+            break
+        }
+        pos = lf + 1
+    }
+    return false
+}
+
+func formatClientReq(mut out: []mut u8, addr: str, method: []u8, path: []u8, extraHeaders: []u8, bodyLen: usize) -> usize ! (ReceiveErr | Errno) {
+    if !validClientMethod(method) || !validClientPath(path) || addr.len == 0 || !SafeValue(addr.bytes()) {
+        fail 22
+    }
+    var n = putBytes(out, 0, method)
+    n = putByte(out, n, B_SPACE)
+    n = putBytes(out, n, path)
+    n = putBytes(out, n, b" HTTP/1.1\r\nHost: ")
+    n = putBytes(out, n, addr.bytes())
+    n = putBytes(out, n, b"\r\nConnection: close\r\n")
+    if extraHeaders.len > 0 {
+        n = putBytes(out, n, extraHeaders)
+        if extraHeaders[extraHeaders.len - 1] != B_LF {
+            n = putBytes(out, n, b"\r\n")
+        }
+    }
+    let needsCL = bodyLen > 0 || eqBytes(method, b"POST") || eqBytes(method, b"PUT") || eqBytes(method, b"PATCH")
+    if needsCL && !hasClientHeader(extraHeaders, b"content-length") {
+        n = putBytes(out, n, b"Content-Length: ")
+        n = fmtU64(out, n, bodyLen as u64)
+        n = putBytes(out, n, b"\r\n")
+    }
+    n = putBytes(out, n, b"\r\n")
+    if n >= BAD || n > out.len {
+        fail ReceiveErr.TooLarge
+    }
+    return n
+}
+
+func clientWriteAll(fd: i32, data: []u8, timeoutMs: i32) -> usize ! (ReceiveErr | Errno) uses /net:rw {
+    var off: usize = 0
+    while off < data.len {
+        let sent = net.write_timeout(fd, data[off..data.len], timeoutMs)
+        let code = sent.err
+        if code == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if code != 0 {
+            fail code
+        }
+        if sent.val == 0 {
+            fail ReceiveErr.Closed
+        }
+        off += sent.val
+    }
+    return off
+}
+
+func clientSendReq(fd: i32, head: []u8, reqBody: []u8, timeoutMs: i32) -> usize ! (ReceiveErr | Errno) uses /net:rw {
+    let n = clientWriteAll(fd, head, timeoutMs)?
+    if reqBody.len > 0 {
+        let _b = clientWriteAll(fd, reqBody, timeoutMs)?
+    }
+    return n
+}
+
+func findHeaderEnd(buf: []u8) -> usize {
+    if buf.len < 4 {
+        return BAD
+    }
+    var i: usize = 0
+    while i + 3 < buf.len {
+        if buf[i] == B_CR && buf[i + 1] == B_LF && buf[i + 2] == B_CR && buf[i + 3] == B_LF {
+            return i + 4
+        }
+        i += 1
+    }
+    return BAD
+}
+
+func parseStatusCode(wire: []u8) -> u16 {
+    if wire.len < 12 || !eqBytes(wire[0..7], b"HTTP/1.") {
+        return 0
+    }
+    if wire[7] < B_0 || wire[7] > B_9 || wire[8] != B_SPACE {
+        return 0
+    }
+    let d0 = wire[9]
+    let d1 = wire[10]
+    let d2 = wire[11]
+    if d0 < B_0 || d0 > B_9 || d1 < B_0 || d1 > B_9 || d2 < B_0 || d2 > B_9 {
+        return 0
+    }
+    if wire.len > 12 && wire[12] != B_SPACE && wire[12] != B_CR && wire[12] != B_LF {
+        return 0
+    }
+    let code = ((d0 - B_0) as u16) * 100 + ((d1 - B_0) as u16) * 10 + ((d2 - B_0) as u16)
+    if code < 100 || code > 599 {
+        return 0
+    }
+    return code
+}
+
+func parseClientBodySpec(headers: []u8, hdrEnd: usize, method: []u8, status: u16) -> clientBodySpec {
+    if eqBytes(method, b"HEAD") || status == 204 || status == 304 || (status >= 100 && status < 200) {
+        return clientBodySpec.{ hasLen: true, length: 0u64, valid: true }
+    }
+    let clHdr = ResponseHeader(headers, hdrEnd, b"Content-Length")
+    if clHdr.is_none() {
+        return clientBodySpec.{ hasLen: false, length: 0u64, valid: true }
+    }
+    let parsed = parseU64(clHdr ?? b"")
+    if parsed.is_none() {
+        return clientBodySpec.{ hasLen: false, length: 0u64, valid: false }
+    }
+    return clientBodySpec.{ hasLen: true, length: parsed ?? 0u64, valid: true }
+}
+
+func writeFileAll(fd: i32, off: u64, data: []u8) -> u64 ! Errno uses /fs:rw {
+    var pos: usize = 0
+    var cur = off
+    while pos < data.len {
+        let w = fs.pwrite(fd, cur, data[pos..data.len])?
+        if w == 0 {
+            fail 5
+        }
+        pos += w
+        cur += w as u64
+    }
+    return cur
+}
+
+// Do sends a plain HTTP/1.1 request over TCP and reads the full response into
+// respBuf, respecting Content-Length when present or EOF on Connection: close.
+func Do(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, mut respBuf: []mut u8, timeoutMs: i32) -> ClientResp ! (ReceiveErr | Errno) uses /net:rw {
+    var headBuf: [4096]u8
+    let headLen = formatClientReq(headBuf[..], addr, method, path, extraHeaders, reqBody.len)?
+    let dialed = net.dial_timeout(addr, timeoutMs)
+    if dialed.err == ERR_TIMEDOUT {
+        fail ReceiveErr.Timeout
+    }
+    if dialed.err != 0 {
+        fail dialed.err
+    }
+    let fd = dialed.val
+    defer net.close(fd)
+    let _sent = clientSendReq(fd, headBuf[0..headLen], reqBody, timeoutMs)?
+    var have: usize = 0
+    var hdrEnd: usize = BAD
+    while hdrEnd == BAD {
+        if have >= respBuf.len {
+            fail ReceiveErr.TooLarge
+        }
+        let got = net.read_timeout(fd, respBuf[have..respBuf.len], timeoutMs)
+        if got.err == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if got.err != 0 {
+            fail got.err
+        }
+        if got.val == 0 {
+            fail ReceiveErr.Closed
+        }
+        have += got.val
+        hdrEnd = findHeaderEnd(respBuf[0..have])
+    }
+    let status = parseStatusCode(respBuf[0..hdrEnd])
+    if status == 0 {
+        fail 71
+    }
+    let spec = parseClientBodySpec(respBuf[0..hdrEnd], hdrEnd, method, status)
+    if !spec.valid {
+        fail 71
+    }
+    if spec.hasLen {
+        if spec.length > (respBuf.len - hdrEnd) as u64 {
+            fail ReceiveErr.TooLarge
+        }
+        let total = hdrEnd + (spec.length as usize)
+        while have < total {
+            let got = net.read_timeout(fd, respBuf[have..total], timeoutMs)
+            if got.err == ERR_TIMEDOUT {
+                fail ReceiveErr.Timeout
+            }
+            if got.err != 0 {
+                fail got.err
+            }
+            if got.val == 0 {
+                fail ReceiveErr.Closed
+            }
+            have += got.val
+        }
+        return ClientResp.{ status: status, headerEnd: hdrEnd, body: respBuf[hdrEnd..total], raw: respBuf[0..total] }
+    }
+    while have < respBuf.len {
+        let got = net.read_timeout(fd, respBuf[have..respBuf.len], timeoutMs)
+        if got.err == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if got.err != 0 {
+            fail got.err
+        }
+        if got.val == 0 {
+            break
+        }
+        have += got.val
+    }
+    return ClientResp.{ status: status, headerEnd: hdrEnd, body: respBuf[hdrEnd..have], raw: respBuf[0..have] }
+}
+
+// DoToFile sends a plain HTTP/1.1 request over TCP, reads the response headers
+// into hdrBuf (capped at MAX_REQ_BYTES), and streams the response body directly
+// into outPath in 32 KiB chunks without buffering the body in RAM.
+func DoToFile(addr: str, method: []u8, path: []u8, extraHeaders: []u8, reqBody: []u8, outPath: str, mut hdrBuf: []mut u8, timeoutMs: i32) -> ClientResp ! (ReceiveErr | Errno) uses /net:rw, /fs:rw {
+    var headBuf: [4096]u8
+    let headLen = formatClientReq(headBuf[..], addr, method, path, extraHeaders, reqBody.len)?
+    let dialed = net.dial_timeout(addr, timeoutMs)
+    if dialed.err == ERR_TIMEDOUT {
+        fail ReceiveErr.Timeout
+    }
+    if dialed.err != 0 {
+        fail dialed.err
+    }
+    let fd = dialed.val
+    defer net.close(fd)
+    let _sent = clientSendReq(fd, headBuf[0..headLen], reqBody, timeoutMs)?
+    var hdrLimit = hdrBuf.len
+    if hdrLimit > MAX_REQ_BYTES {
+        hdrLimit = MAX_REQ_BYTES
+    }
+    var have: usize = 0
+    var hdrEnd: usize = BAD
+    while hdrEnd == BAD {
+        if have >= hdrLimit {
+            fail ReceiveErr.TooLarge
+        }
+        let got = net.read_timeout(fd, hdrBuf[have..hdrLimit], timeoutMs)
+        if got.err == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if got.err != 0 {
+            fail got.err
+        }
+        if got.val == 0 {
+            fail ReceiveErr.Closed
+        }
+        have += got.val
+        hdrEnd = findHeaderEnd(hdrBuf[0..have])
+    }
+    let status = parseStatusCode(hdrBuf[0..hdrEnd])
+    if status == 0 {
+        fail 71
+    }
+    let spec = parseClientBodySpec(hdrBuf[0..hdrEnd], hdrEnd, method, status)
+    if !spec.valid {
+        fail 71
+    }
+    let outFd = fs.open_rw(outPath)?
+    defer fs.close(outFd)
+    fs.truncate(outFd, 0)?
+    var written: u64 = 0u64
+    if have > hdrEnd {
+        var initEnd = have
+        if spec.hasLen && ((initEnd - hdrEnd) as u64) > spec.length {
+            initEnd = hdrEnd + (spec.length as usize)
+        }
+        if initEnd > hdrEnd {
+            written = writeFileAll(outFd, written, hdrBuf[hdrEnd..initEnd])?
+        }
+    }
+    var chunk: [32768]u8
+    while !spec.hasLen || written < spec.length {
+        var want = chunk.len
+        if spec.hasLen {
+            let rem = spec.length - written
+            if rem < want as u64 {
+                want = rem as usize
+            }
+        }
+        let got = net.read_timeout(fd, chunk[0..want], timeoutMs)
+        if got.err == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if got.err != 0 {
+            fail got.err
+        }
+        if got.val == 0 {
+            if spec.hasLen && written < spec.length {
+                fail ReceiveErr.Closed
+            }
+            break
+        }
+        written = writeFileAll(outFd, written, chunk[0..got.val])?
+    }
+    return ClientResp.{ status: status, headerEnd: hdrEnd, body: b"", raw: hdrBuf[0..hdrEnd] }
+}
+
 // ── Listener & clock helpers ────────────────────────────────────────────────
 func Bind(addr: str) -> !Listener uses /net:rw {
     let ln = net.listen(addr)
@@ -2133,4 +2594,289 @@ test "incremental responses ignore duplicate ranges and any If-Range" {
     let empty = Decode(0, b"GET /clip HTTP/1.1\r\nRange: bytes=2-4\r\nIf-Range:\r\n\r\n").val
     assert(BeginFile(&mut t, &empty, 10, b"audio/mpeg", b""))
     assert(t.status == 200 && t.first == 0 && t.end == 10)
+}
+
+test "RequestHeader looks up trimmed case-insensitive values" {
+    let raw: []u8 = b"GET /x HTTP/1.1\r\nHost: example.com\r\nX-Custom: \t hello world  \t\r\nX-Empty:   \r\n\r\nX-Body: no\r\n"
+    let hdrEnd: usize = 79
+    assert((RequestHeader(raw, raw.len, b"host") ?? b"").as_str() == "example.com")
+    assert((RequestHeader(raw, hdrEnd, b"x-custom") ?? b"").as_str() == "hello world")
+    assert((RequestHeader(raw, hdrEnd - 2, b"X-CUSTOM") ?? b"").as_str() == "hello world")
+    let emptyHdr = RequestHeader(raw, hdrEnd, b"x-empty")
+    assert(emptyHdr.is_some() && (emptyHdr ?? b"x").len == 0)
+    assert(RequestHeader(raw, hdrEnd, b"x-body").is_none())
+    assert(RequestHeader(raw, raw.len, b"x-body").is_none())
+    assert(RequestHeader(raw, hdrEnd, b"missing").is_none())
+    assert(RequestHeader(raw, hdrEnd, b"").is_none())
+    assert(RequestHeader(raw, raw.len + 1, b"host").is_none())
+}
+
+test "WriteJSON and WriteText send HTTP/1.1 responses" {
+    let l = Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var rx: [1024]u8
+    let peer1 = net.dial(addr)?
+    defer net.close(peer1)
+    let srv1 = match l.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(srv1 >= 0)
+    assert(WriteJSON(srv1, 200, b"{\"ok\":true}"))
+    net.close(srv1)
+    let n1 = net.read_timeout(peer1, rx[..], 1000)?
+    let resp1 = rx[0..n1].as_str()
+    assert(resp1.contains("HTTP/1.1 200 OK\r\n"))
+    assert(resp1.contains("Content-Type: application/json; charset=utf-8\r\n"))
+    assert(resp1.contains("Content-Length: 11\r\n"))
+    assert(resp1.contains("Connection: close\r\n"))
+    assert(resp1.ends_with("\r\n\r\n{\"ok\":true}"))
+    let peer2 = net.dial(addr)?
+    defer net.close(peer2)
+    let srv2 = match l.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(srv2 >= 0)
+    assert(WriteText(srv2, 201, b"created"))
+    net.close(srv2)
+    let n2 = net.read_timeout(peer2, rx[..], 1000)?
+    let resp2 = rx[0..n2].as_str()
+    assert(resp2.contains("HTTP/1.1 201 Created\r\n"))
+    assert(resp2.contains("Content-Type: text/plain; charset=utf-8\r\n"))
+    assert(resp2.contains("Content-Length: 7\r\n"))
+    assert(resp2.contains("Connection: close\r\n"))
+    assert(resp2.ends_with("\r\n\r\ncreated"))
+}
+
+test "StatusText and WriteNoContent" {
+    assert(StatusText(101).as_str() == "Switching Protocols")
+    assert(StatusText(200).as_str() == "OK")
+    assert(StatusText(201).as_str() == "Created")
+    assert(StatusText(204).as_str() == "No Content")
+    assert(StatusText(404).as_str() == "Not Found")
+    assert(StatusText(500).as_str() == "Internal Server Error")
+    assert(StatusText(599).as_str() == "Status")
+    let l = Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var rx: [256]u8
+    let peer = net.dial(addr)?
+    defer net.close(peer)
+    let srv = match l.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(srv >= 0)
+    assert(WriteNoContent(srv))
+    net.close(srv)
+    let n = net.read_timeout(peer, rx[..], 1000)?
+    assert(rx[0..n].as_str() == "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+test "BearerToken parses Authorization Bearer headers" {
+    let first: []u8 = b"GET /api HTTP/1.1\r\nAuthorization: Bearer tok_123\r\nHost: x\r\n\r\n"
+    assert((BearerToken(first, first.len) ?? b"").as_str() == "tok_123")
+    let lower: []u8 = b"GET /api HTTP/1.1\r\nHost: x\r\nauthorization: bearer   abc.def \t\r\n\r\n"
+    assert((BearerToken(lower, lower.len) ?? b"").as_str() == "abc.def")
+    let upper: []u8 = b"GET /api HTTP/1.1\r\nAUTHORIZATION: BEARER secret\r\nAuthorization: Bearer second\r\n\r\n"
+    assert((BearerToken(upper, upper.len) ?? b"").as_str() == "secret")
+    let missing: []u8 = b"GET /api HTTP/1.1\r\nHost: x\r\n\r\n"
+    assert(BearerToken(missing, missing.len).is_none())
+    let basic: []u8 = b"GET /api HTTP/1.1\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+    assert(BearerToken(basic, basic.len).is_none())
+    let empty1: []u8 = b"GET /api HTTP/1.1\r\nAuthorization: Bearer\r\n\r\n"
+    assert(BearerToken(empty1, empty1.len).is_none())
+    let empty2: []u8 = b"GET /api HTTP/1.1\r\nAuthorization: Bearer   \t\r\n\r\n"
+    assert(BearerToken(empty2, empty2.len).is_none())
+    let glued: []u8 = b"GET /api HTTP/1.1\r\nAuthorization: Bearertok\r\n\r\n"
+    assert(BearerToken(glued, glued.len).is_none())
+    let spaced: []u8 = b"GET /api HTTP/1.1\r\nAuthorization: Bearer foo bar\r\n\r\n"
+    assert(BearerToken(spaced, spaced.len).is_none())
+    let bodyOnly: []u8 = b"GET /api HTTP/1.1\r\nHost: x\r\n\r\nAuthorization: Bearer nope\r\n"
+    assert(BearerToken(bodyOnly, bodyOnly.len).is_none())
+}
+
+test "QueryString slices query before fragment" {
+    assert(QueryString(b"/items").len == 0)
+    assert(QueryString(b"/items?").len == 0)
+    assert(QueryString(b"/items?#frag").len == 0)
+    assert(QueryString(b"/items?a=1&b=2").as_str() == "a=1&b=2")
+    assert(QueryString(b"/items?a=1#frag").as_str() == "a=1")
+    assert(QueryString(b"/items#frag?a=1").len == 0)
+}
+
+test "ResponseHeader parses HTTP/1.1 response headers case-insensitively" {
+    let raw: []u8 = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Trace-Id: \t abc-123  \r\nX-Empty:   \r\n\r\nX-Body: ignored\r\n"
+    let hdrEnd: usize = 87
+    assert((ResponseHeader(raw, hdrEnd, b"content-type") ?? b"").as_str() == "application/json")
+    assert((ResponseHeader(raw, hdrEnd, b"X-TRACE-ID") ?? b"").as_str() == "abc-123")
+    let emptyHdr = ResponseHeader(raw, hdrEnd, b"x-empty")
+    assert(emptyHdr.is_some() && (emptyHdr ?? b"x").len == 0)
+    assert(ResponseHeader(raw, hdrEnd, b"x-body").is_none())
+    assert(ResponseHeader(raw, raw.len, b"x-body").is_none())
+    assert(ResponseHeader(raw, hdrEnd, b"missing").is_none())
+    assert(ResponseHeader(raw, 0, b"content-type").is_none())
+    assert(ResponseHeader(raw, raw.len + 1, b"content-type").is_none())
+    let bad: []u8 = b"HTTP/1.1 200 OK\r\nX-Bad: a\x01b\r\n\r\n"
+    assert(ResponseHeader(bad, bad.len, b"x-bad").is_none())
+    assert(parseStatusCode(b"HTTP/1.1 201 Created\r\n\r\n") == 201)
+    assert(parseStatusCode(b"HTTP/1.0 404\r\n\r\n") == 404)
+    assert(parseStatusCode(b"HTTP/2.0 200 OK\r\n\r\n") == 0)
+    assert(parseStatusCode(b"HTTP/1.1 20X OK\r\n\r\n") == 0)
+    assert(parseStatusCode(b"HTTP/1.1 999 OK\r\n\r\n") == 0)
+}
+
+test "Do rejects CR/LF in method, path, and addr" {
+    var resp: [256]u8
+    assert(match Do("127.0.0.1:80", b"GET\r\nX: 1", b"/", b"", b"", resp[..], 100) {
+        .Errno(code) => code == 22,
+        _ => false,
+    })
+    assert(match Do("127.0.0.1:80", b"GET", b"/\r\nX: 1", b"", b"", resp[..], 100) {
+        .Errno(code) => code == 22,
+        _ => false,
+    })
+    assert(match Do("127.0.0.1:80\r\nEvil: 1", b"GET", b"/", b"", b"", resp[..], 100) {
+        .Errno(code) => code == 22,
+        _ => false,
+    })
+}
+
+test "Do GET and POST round-trip over loopback TCP" {
+    let l = Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var srvGetOk = false
+    var cliGetOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(2000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [2048]u8
+                match Receive(fd, reqBuf[..], 2000) {
+                    Result.Ok(req) => {
+                        let tok = RequestHeader(req.raw, req.raw.len, b"x-client") ?? b""
+                        srvGetOk = req.Is(.Get, b"/hello") && tok.as_str() == "kuda"
+                        SendBytes(fd, 200, b"text/plain", b"X-Echo: pong\r\n", b"hello-get")
+                    },
+                    _ => {},
+                }
+            }
+        }
+        {
+            var respBuf: [2048]u8
+            match Do(addr, b"GET", b"/hello", b"X-Client: kuda\r\n", b"", respBuf[..], 2000) {
+                Result.Ok(r) => {
+                    let echo = ResponseHeader(r.raw, r.headerEnd, b"x-echo") ?? b""
+                    cliGetOk = r.status == 200 && echo.as_str() == "pong" && r.body.as_str() == "hello-get"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(srvGetOk && cliGetOk)
+    var srvPostOk = false
+    var cliPostOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(2000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [2048]u8
+                match Receive(fd, reqBuf[..], 2000) {
+                    Result.Ok(req) => {
+                        let ct = RequestHeader(req.raw, req.raw.len, b"content-type") ?? b""
+                        srvPostOk = req.Is(.Post, b"/submit") && ct.as_str() == "application/json" && req.body.as_str() == "{\"a\":1}"
+                        SendJSON(fd, 201, b"X-Reply: ok\r\n", b"{\"saved\":true}")
+                    },
+                    _ => {},
+                }
+            }
+        }
+        {
+            var respBuf: [2048]u8
+            match Do(addr, b"POST", b"/submit", b"Content-Type: application/json\r\n", b"{\"a\":1}", respBuf[..], 2000) {
+                Result.Ok(r) => {
+                    let rep = ResponseHeader(r.raw, r.headerEnd, b"X-REPLY") ?? b""
+                    cliPostOk = r.status == 201 && rep.as_str() == "ok" && r.body.as_str() == "{\"saved\":true}"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(srvPostOk && cliPostOk)
+}
+
+test "DoToFile streams large response body over loopback TCP" {
+    let l = Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var pathBuf: [64]u8
+    let pid = os.pid()
+    let outPath = format(pathBuf[..], "/tmp/kuda-http-dotof-{pid}.bin") ?? "/tmp/kuda-http-dotof.bin"
+    defer fs.unlink(outPath)
+    let totalBytes: usize = 90000
+    var payload: [90000]u8
+    for i in 0..totalBytes {
+        payload[i] = ((i * 37 + 13) & 255) as u8
+    }
+    var srvOk = false
+    var cliOk = false
+    par {
+        {
+            let fd = match l.AcceptClient(3000) {
+                Result.Ok(c) => c,
+                _ => -1,
+            }
+            if fd >= 0 {
+                defer net.close(fd)
+                var reqBuf: [2048]u8
+                match Receive(fd, reqBuf[..], 3000) {
+                    Result.Ok(req) => {
+                        srvOk = req.Is(.Get, b"/blob") && SendBytes(fd, 200, b"application/octet-stream", b"X-Stream: yes\r\n", payload[..])
+                    },
+                    _ => {},
+                }
+            }
+        }
+        {
+            var hdrBuf: [4096]u8
+            match DoToFile(addr, b"GET", b"/blob", b"", b"", outPath, hdrBuf[..], 3000) {
+                Result.Ok(r) => {
+                    let s = ResponseHeader(r.raw, r.headerEnd, b"x-stream") ?? b""
+                    cliOk = r.status == 200 && r.body.len == 0 && s.as_str() == "yes"
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(srvOk && cliOk)
+    let f = fs.open_ro(outPath)?
+    defer fs.close(f)
+    assert(fs.fsize(f)? == totalBytes as u64)
+    var verifyBuf: [90000]u8
+    var gotTotal: usize = 0
+    while gotTotal < totalBytes {
+        let n = fs.pread(f, gotTotal as u64, verifyBuf[gotTotal..totalBytes])?
+        assert(n > 0)
+        gotTotal += n
+    }
+    assert(eqBytes(verifyBuf[0..totalBytes], payload[..]))
 }

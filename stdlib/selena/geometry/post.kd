@@ -1,0 +1,131 @@
+pkg std.selena
+
+import std.math as trig
+
+// Double-precision CPU reference matching Selena's on-demand lumaRec709,
+// bloomSoftKnee, colorGrade, vignetteMask, and chromaticOffset intrinsics.
+struct PostUV {
+    x: f64,
+    y: f64,
+}
+
+func postSmoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let span = edge1 - edge0
+    if span <= 0.0 {
+        if x < edge0 {
+            return 0.0
+        }
+        return 1.0
+    }
+    let t = trig.SaturateF64((x - edge0) / span)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+func LumaRec709(rgb: Vec3) -> f64 {
+    return rgb.x * 0.2126 + rgb.y * 0.7152 + rgb.z * 0.0722
+}
+
+func BloomSoftKnee(rgb: Vec3, threshold: f64, knee: f64) -> Vec3 {
+    let cx = math.max(rgb.x, 0.0)
+    let cy = math.max(rgb.y, 0.0)
+    let cz = math.max(rgb.z, 0.0)
+    let br = math.max(math.max(cx, cy), cz)
+    if br <= 0.0 {
+        return Vec3.{  }
+    }
+    let th = math.max(threshold, 0.0)
+    let k = math.max(knee, 0.0)
+    let soft = trig.ClampF64(br - th + k, 0.0, 2.0 * k)
+    let q = (soft * soft) / math.max(4.0 * k, 0.00001)
+    let contrib = math.max(q, br - th) / math.max(br, 0.00001)
+    return Vec3.{ x: cx * contrib, y: cy * contrib, z: cz * contrib }
+}
+
+func ColorGrade(rgb: Vec3, exposure: f64, contrast: f64, saturation: f64) -> Vec3 {
+    let ev = trig.Exp2F64(trig.ClampF64(exposure, -16.0, 16.0))
+    let ex = math.max(rgb.x, 0.0) * ev
+    let ey = math.max(rgb.y, 0.0) * ev
+    let ez = math.max(rgb.z, 0.0) * ev
+    let ct = math.max(contrast, 0.0)
+    let sat = math.max(saturation, 0.0)
+    let gx = math.max((ex - 0.18) * ct + 0.18, 0.0)
+    let gy = math.max((ey - 0.18) * ct + 0.18, 0.0)
+    let gz = math.max((ez - 0.18) * ct + 0.18, 0.0)
+    let graded = Vec3.{ x: gx, y: gy, z: gz }
+    let luma = LumaRec709(graded)
+    let rx = math.max(luma + (gx - luma) * sat, 0.0)
+    let ry = math.max(luma + (gy - luma) * sat, 0.0)
+    let rz = math.max(luma + (gz - luma) * sat, 0.0)
+    return Vec3.{ x: rx, y: ry, z: rz }
+}
+
+func VignetteMask(uv: PostUV, strength: f64, softness: f64) -> f64 {
+    let s = trig.SaturateF64(strength)
+    if s <= 0.0 {
+        return 1.0
+    }
+    let dx = uv.x - 0.5
+    let dy = uv.y - 0.5
+    let d = math.sqrt(dx * dx + dy * dy) * 1.41421356
+    let soft = math.max(softness, 0.0001)
+    let lo = math.max(1.0 - soft, 0.0)
+    let edge = postSmoothstep(lo, 1.0001, d)
+    return 1.0 - s * edge
+}
+
+func ChromaticOffset(uv: PostUV, center: PostUV, strength: f64) -> PostUV {
+    let dx = uv.x - center.x
+    let dy = uv.y - center.y
+    let dist2 = dx * dx + dy * dy
+    let scale = strength * dist2
+    return PostUV.{ x: dx * scale, y: dy * scale }
+}
+
+func postFract(x: f64) -> f64 {
+    return x - trig.FloorF64(x)
+}
+
+// Interleaved gradient noise (Jimenez) in [0, 1).
+func DitherIGN(pixelCoord: PostUV) -> f64 {
+    guard trig.IsFiniteF64(pixelCoord.x) && trig.IsFiniteF64(pixelCoord.y) else {
+        return 0.0
+    }
+    let v = pixelCoord.x * 0.06711056 + pixelCoord.y * 0.00583715
+    return postFract(52.9829189 * postFract(v))
+}
+
+// Zero-mean triangular PDF dither bounded to [-|amount|, +|amount|].
+func DitherTriangular(pixelCoord: PostUV, amount: f64) -> f64 {
+    guard trig.IsFiniteF64(pixelCoord.x) && trig.IsFiniteF64(pixelCoord.y) && trig.IsFiniteF64(amount) else {
+        return 0.0
+    }
+    let u = DitherIGN(pixelCoord)
+    let v = DitherIGN(PostUV.{ x: pixelCoord.x + 47.0, y: pixelCoord.y + 17.0 })
+    return (u - v) * math.abs(amount)
+}
+
+// FXAA cross-tap edge detector and subpixel blend weight.
+// Returns PostUV.{ x: blendWeight, y: isHorizontal }.
+func FXAALumaWeight(lCenter: f64, lN: f64, lS: f64, lE: f64, lW: f64, edgeThresh: f64, edgeMin: f64, subpix: f64) -> PostUV {
+    guard trig.IsFiniteF64(lCenter) && trig.IsFiniteF64(lN) && trig.IsFiniteF64(lS) && trig.IsFiniteF64(lE) && trig.IsFiniteF64(lW) && trig.IsFiniteF64(edgeThresh) && trig.IsFiniteF64(edgeMin) && trig.IsFiniteF64(subpix) else {
+        return PostUV.{  }
+    }
+    let lMin = math.min(lCenter, math.min(math.min(lN, lS), math.min(lE, lW)))
+    let lMax = math.max(lCenter, math.max(math.max(lN, lS), math.max(lE, lW)))
+    let lRange = lMax - lMin
+    let thresh = math.max(math.max(edgeMin, 0.0), lMax * math.max(edgeThresh, 0.0))
+    if lRange < thresh {
+        return PostUV.{  }
+    }
+    let edgeH = math.abs(lN + lS - 2.0 * lCenter)
+    let edgeV = math.abs(lE + lW - 2.0 * lCenter)
+    var isHoriz = 0.0
+    if edgeH >= edgeV {
+        isHoriz = 1.0
+    }
+    let avg = (lN + lS + lE + lW) * 0.25
+    let rawSub = trig.SaturateF64(math.abs(avg - lCenter) / math.max(lRange, 0.00001))
+    let smooth = (3.0 - 2.0 * rawSub) * rawSub * rawSub
+    let weight = smooth * smooth * trig.SaturateF64(subpix)
+    return PostUV.{ x: trig.SaturateF64(weight), y: isHoriz }
+}

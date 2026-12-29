@@ -1,10 +1,14 @@
 // std.tls — a TLS 1.3 client (RFC 8446).
 //
-// It has one key exchange, X25519, and one cipher suite,
-// TLS_CHACHA20_POLY1305_SHA256. It offers no earlier version, no session
-// resumption, no early data and no client certificate. A message, an extension
-// or an algorithm that it does not know ends the connection with an error.
-// Nothing turns off the check of the certificate.
+// It supports hybrid post-quantum X25519MLKEM768 (named group 0x11EC,
+// draft-ietf-tls-ecdhe-mlkem) with classical X25519 (0x001D) fallback, and
+// one cipher suite, TLS_CHACHA20_POLY1305_SHA256. Connect prefers
+// X25519MLKEM768 and falls back to X25519 on classical-only servers;
+// ConnectHybrid requires X25519MLKEM768 and refuses classical downgrade.
+// It offers no earlier version, no session resumption, no early data and no
+// client certificate. A message, an extension or an algorithm that it does not
+// know ends the connection with an error. Nothing turns off the check of the
+// certificate.
 //
 // Nobody outside this project has reviewed this code.
 //
@@ -16,6 +20,7 @@ pkg std.tls
 import (
     std.aead
     std.crypto
+    std.pqc
     std.x25519
     std.x509
 )
@@ -90,6 +95,10 @@ struct Conn {
     reading: Keys,
     writing: Keys,
     private: [32]u8,
+    hybridSk: [pqc.X25519MLKEM768_SK_BYTES]u8,
+    hybridOffered: bool,
+    requireHybrid: bool,
+    group: usize,
     client: [32]u8,
     server: [32]u8,
     handshake: [32]u8,
@@ -134,6 +143,8 @@ const (
     ALERT: u8 = 21
     HANDSHAKE: u8 = 22
     DATA: u8 = 23
+    GROUP_X25519: usize = 0x001d
+    GROUP_X25519_MLKEM768: usize = 0x11ec
     HELLO_RETRY: []u8 = b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
     // The value of the extension signature_algorithms: ECDSA with P-256 and
     // P-384, RSA-PSS, and RSA PKCS #1 v1.5, which counts for certificates only.
@@ -342,7 +353,7 @@ func Sent(c: &mut Conn) {
 
 // ── The first message ────────────────────────────────────────────────────────
 struct Writer {
-    b: [512]u8,
+    b: [2048]u8,
     n: usize,
 }
 
@@ -359,31 +370,13 @@ func put16(w: &mut Writer, x: usize) {
     w.n += 2
 }
 
-// Start prepares a connection and queues the ClientHello. `random` and
-// `private` are 32 fresh random bytes each. Connect calls it: use it alone only
-// to run the protocol without a socket. `now` is in seconds since 1970.
-func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr {
-    Clear(c)
-    c.phase = Phase.Failed
-    if !x509.ValidHost(host) {
-        fail TlsErr.Host
-    }
-    if random.len != 32 || private.len != 32 {
-        fail TlsErr.Random
-    }
+func emitClientHello(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Pk: []u8, hybridPk: []u8, allowFallback: bool) -> void ! TlsErr {
     for i in 0..host.len {
         c.host[i] = host[i]
     }
     c.hostSize = host.len
     c.roots = roots
     c.now = now
-    for i in 0..32 {
-        c.private[i] = private[i]
-    }
-    var public: [32]u8
-    if !x25519.Public(public[..], private) {
-        fail TlsErr.Random
-    }
     var w: Writer
     // The type and the length, which comes last.
     put(&mut w, b"\x01\x00\x00\x00\x03\x03")
@@ -399,17 +392,44 @@ func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, privat
     put(&mut w, b"\x00")
     put16(&mut w, host.len)
     put(&mut w, host)
-    // supported_groups: x25519
-    put(&mut w, b"\x00\x0a\x00\x04\x00\x02\x00\x1d")
+    // supported_groups
+    if hybridPk.len != 0 && allowFallback {
+        put(&mut w, b"\x00\x0a\x00\x06\x00\x04\x11\xec\x00\x1d")
+    } else if hybridPk.len != 0 {
+        put(&mut w, b"\x00\x0a\x00\x04\x00\x02\x11\xec")
+    } else {
+        put(&mut w, b"\x00\x0a\x00\x04\x00\x02\x00\x1d")
+    }
     // signature_algorithms
     put16(&mut w, 13)
     put16(&mut w, SCHEMES.len)
     put(&mut w, SCHEMES)
     // supported_versions: TLS 1.3
     put(&mut w, b"\x00\x2b\x00\x03\x02\x03\x04")
-    // key_share: x25519
-    put(&mut w, b"\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")
-    put(&mut w, public[..])
+    // key_share
+    if hybridPk.len != 0 && allowFallback {
+        let sharesLen = (4 + pqc.X25519MLKEM768_PK_BYTES) + (4 + 32)
+        put16(&mut w, 51)
+        put16(&mut w, sharesLen + 2)
+        put16(&mut w, sharesLen)
+        put16(&mut w, GROUP_X25519_MLKEM768)
+        put16(&mut w, pqc.X25519MLKEM768_PK_BYTES)
+        put(&mut w, hybridPk)
+        put16(&mut w, GROUP_X25519)
+        put16(&mut w, 32)
+        put(&mut w, x25519Pk)
+    } else if hybridPk.len != 0 {
+        let sharesLen = 4 + pqc.X25519MLKEM768_PK_BYTES
+        put16(&mut w, 51)
+        put16(&mut w, sharesLen + 2)
+        put16(&mut w, sharesLen)
+        put16(&mut w, GROUP_X25519_MLKEM768)
+        put16(&mut w, pqc.X25519MLKEM768_PK_BYTES)
+        put(&mut w, hybridPk)
+    } else {
+        put(&mut w, b"\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")
+        put(&mut w, x25519Pk)
+    }
     let n = w.n - extensions - 2
     w.b[extensions] = (n >> 8) as u8
     w.b[extensions + 1] = n as u8
@@ -423,16 +443,82 @@ func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, privat
     c.phase = Phase.Hello
 }
 
+// Start prepares a connection and queues a classical X25519 ClientHello.
+// `random` and `private` are 32 fresh random bytes each. `now` is in seconds
+// since 1970. Use StartHybrid or Connect for post-quantum X25519MLKEM768.
+func Start(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, private: []u8) -> void ! TlsErr {
+    Clear(c)
+    c.phase = Phase.Failed
+    if !x509.ValidHost(host) {
+        fail TlsErr.Host
+    }
+    if random.len != 32 || private.len != 32 {
+        fail TlsErr.Random
+    }
+    for i in 0..32 {
+        c.private[i] = private[i]
+    }
+    var public: [32]u8
+    if !x25519.Public(public[..], private) {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Random
+    }
+    let r = emitClientHello(c, host, roots, now, random, public[..], b"", false)
+    if r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+        r?
+    }
+}
+
+// StartHybrid prepares a connection and queues a ClientHello offering
+// X25519MLKEM768 (0x11EC). When `allowFallback` is true, classical X25519
+// (0x001D) is also offered as a second choice; when false, classical downgrade
+// fails closed with TlsErr.KeyShare. All four seed slices must be 32 fresh
+// random bytes each.
+func StartHybrid(c: &mut Conn, host: []u8, roots: []u8, now: i64, random: []u8, x25519Sk: []u8, mlkemD: []u8, mlkemZ: []u8, allowFallback: bool) -> void ! TlsErr {
+    Clear(c)
+    c.phase = Phase.Failed
+    if !x509.ValidHost(host) {
+        fail TlsErr.Host
+    }
+    if random.len != 32 || x25519Sk.len != 32 || mlkemD.len != 32 || mlkemZ.len != 32 {
+        fail TlsErr.Random
+    }
+    var pk: [pqc.X25519MLKEM768_PK_BYTES]u8
+    if !pqc.X25519MlKem768KeyGenInternal(mlkemD, mlkemZ, x25519Sk, pk[..], c.hybridSk[..]) {
+        Clear(c)
+        c.phase = Phase.Failed
+        fail TlsErr.Random
+    }
+    for i in 0..32 {
+        c.private[i] = x25519Sk[i]
+    }
+    c.hybridOffered = true
+    c.requireHybrid = !allowFallback
+    let r = emitClientHello(c, host, roots, now, random, pk[1184..1216], pk[..], allowFallback)
+    if r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+        r?
+    }
+}
+
 // Clear forgets the keys and the data of a connection.
 func Clear(c: &mut Conn) {
     clearKeys(&mut c.reading)
     clearKeys(&mut c.writing)
     wipe(c.private[..])
+    wipe(c.hybridSk[..])
     wipe(c.client[..])
     wipe(c.server[..])
     wipe(c.handshake[..])
     wipe(c.record[..])
     c.phase = Phase.Idle
+    c.hybridOffered = false
+    c.requireHybrid = false
+    c.group = 0
     c.at = 0
     c.end = 0
     c.size = 0
@@ -511,6 +597,7 @@ func serverHello(c: &mut Conn, body: []u8) -> void ! TlsErr {
     var list = reader(field(&mut r, 2)?)
     done(&r)?
     var share: []u8 = b""
+    var group: usize = 0
     var chosen: usize = 0
     var other = false
     while list.at < list.data.len {
@@ -520,12 +607,18 @@ func serverHello(c: &mut Conn, body: []u8) -> void ! TlsErr {
             chosen = number(&mut e, 2)?
             done(&e)?
         } else if kind == 51 && share.len == 0 {
-            if number(&mut e, 2)? != 0x1d {
-                fail TlsErr.KeyShare
-            }
+            group = number(&mut e, 2)?
             share = field(&mut e, 2)?
             done(&e)?
-            if share.len != 32 {
+            if group == GROUP_X25519_MLKEM768 {
+                if !c.hybridOffered || share.len != pqc.X25519MLKEM768_CT_BYTES {
+                    fail TlsErr.KeyShare
+                }
+            } else if group == GROUP_X25519 {
+                if c.requireHybrid || share.len != 32 {
+                    fail TlsErr.KeyShare
+                }
+            } else {
                 fail TlsErr.KeyShare
             }
         } else {
@@ -544,18 +637,28 @@ func serverHello(c: &mut Conn, body: []u8) -> void ! TlsErr {
     if suite != 0x1303 {
         fail TlsErr.CipherSuite
     }
-    if share.len == 0 {
+    if group == 0 || share.len == 0 {
         fail TlsErr.KeyShare
     }
-    var shared: [32]u8
-    let agreed = x25519.Shared(shared[..], c.private[..], share)
+    var shared: [pqc.X25519MLKEM768_SS_BYTES]u8
+    var sharedLen: usize = 32
+    var agreed = false
+    if group == GROUP_X25519_MLKEM768 {
+        agreed = pqc.X25519MlKem768Decaps(c.hybridSk[..], share, shared[..])
+        sharedLen = pqc.X25519MLKEM768_SS_BYTES
+    } else {
+        agreed = x25519.Shared(shared[0..32], c.private[..], share)
+    }
+    wipe(c.hybridSk[..])
     wipe(c.private[..])
     if !agreed {
+        wipe(shared[..])
         fail TlsErr.KeyShare
     }
+    c.group = group
     var hash: [32]u8
     digest(c, &mut hash)
-    let good = HandshakeSecret(shared[..], c.handshake[..]) && ExpandLabel(c.handshake[..], b"c hs traffic", hash[..], c.client[..]) && ExpandLabel(c.handshake[..], b"s hs traffic", hash[..], c.server[..])
+    let good = HandshakeSecret(shared[0..sharedLen], c.handshake[..]) && ExpandLabel(c.handshake[..], b"c hs traffic", hash[..], c.client[..]) && ExpandLabel(c.handshake[..], b"s hs traffic", hash[..], c.server[..])
     wipe(shared[..])
     if !good {
         fail TlsErr.Unexpected
@@ -986,6 +1089,17 @@ func IsOpen(c: &Conn) -> bool {
     return c.phase == Phase.Open
 }
 
+// NegotiatedGroup returns the TLS NamedGroup selected by the server
+// (0x11EC for X25519MLKEM768, 0x001D for X25519, or 0 before negotiation).
+func NegotiatedGroup(c: &Conn) -> usize {
+    return c.group
+}
+
+// IsPostQuantum returns true when the handshake negotiated X25519MLKEM768.
+func IsPostQuantum(c: &Conn) -> bool {
+    return c.group == GROUP_X25519_MLKEM768
+}
+
 // ── Sockets ──────────────────────────────────────────────────────────────────
 // Fill `out` from the OS CSPRNG (getrandom on Linux, getentropy on macOS).
 func Random(out: []mut u8) -> void ! TlsErr uses /rand:ro {
@@ -1031,11 +1145,11 @@ func receive(c: &mut Conn, fd: i32, until: u64) -> void ! (TlsErr | x509.CertErr
     accept(c, n)?
 }
 
-func shake(c: &mut Conn, fd: i32, host: []u8, roots: []u8, until: u64) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
-    var seed: [64]u8
+func shake(c: &mut Conn, fd: i32, host: []u8, roots: []u8, until: u64, allowFallback: bool) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    var seed: [128]u8
     Random(seed[..])?
     let now = (clock.wall_ns() / 1000000000) as i64
-    let started = Start(c, host, roots, now, seed[0..32], seed[32..64])
+    let started = StartHybrid(c, host, roots, now, seed[0..32], seed[32..64], seed[64..96], seed[96..128], allowFallback)
     wipe(seed[..])
     started?
     flush(c, fd, until)?
@@ -1088,13 +1202,27 @@ func stop(c: &mut Conn, fd: i32, code: u8) uses /net:rw, /clock:ro {
     c.phase = Phase.Failed
 }
 
-// Connect does the handshake over a connected socket. `roots` holds the trusted
-// certificates in PEM: pass the result of x509.SystemRoots(). `ms` is the time
-// for the whole handshake. After an error the connection sends and receives
-// nothing. The socket stays open in every case, so close it yourself.
+// Connect does the handshake over a connected socket, preferring hybrid
+// post-quantum X25519MLKEM768 (0x11EC) with classical X25519 (0x001D) fallback.
+// `roots` holds the trusted certificates in PEM: pass the result of
+// x509.SystemRoots(). `ms` is the time for the whole handshake. After an error
+// the connection sends and receives nothing. The socket stays open in every
+// case, so close it yourself.
 func Connect(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
     c.timeout = ms
-    let r = shake(c, fd, host, roots, clock.mono_ns() + (ms as u64) * 1000000)
+    let r = shake(c, fd, host, roots, clock.mono_ns() + (ms as u64) * 1000000, true)
+    c.roots = b""
+    if r.err != 0 {
+        stop(c, fd, alertFor(r))
+    }
+    return r
+}
+
+// ConnectHybrid does a strict post-quantum handshake over a connected socket,
+// offering only X25519MLKEM768 (0x11EC) and refusing classical downgrade.
+func ConnectHybrid(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr | x509.CertErr | Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    c.timeout = ms
+    let r = shake(c, fd, host, roots, clock.mono_ns() + (ms as u64) * 1000000, false)
     c.roots = b""
     if r.err != 0 {
         stop(c, fd, alertFor(r))

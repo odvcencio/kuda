@@ -1,0 +1,179 @@
+pkg selena_compiler
+
+import std.wire
+
+const (
+    nativeTestGraph: str = """
+        graph Orbits(size: uvec2) {
+            uniform camera: jewel
+            buffer spans: upload(u32, 2)
+            buffer poses: storage(vec4, 8)
+            buffer args: storage(u32, 5)
+            resource hdr: texture2d(rgba16float, size)
+            resource z: textureDepth2d(size)
+            pass show = post finish(camera, selScene: hdr) -> color(swapchain)
+            pass shade = render jewel(camera) indirect(poses, args, 1) -> color(hdr), depth(z)
+            pass place = compute jewel.arrange(frame: camera, draws: args, rows: poses, batch: spans) dispatch(1, 1, 1)
+        }
+        """
+    nativeTestShader: str = """
+        compute {
+            struct Frame { mvp: mat4; normalMatrix: mat3; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read batch: []u32;
+            @group(0) @binding(2) storage read_write rows: [8]vec4;
+            @group(0) @binding(3) storage read_write draws: []u32;
+            @workgroup(8) kernel arrange(gid: global_invocation_id) {
+                rows[gid.x] = vec4(0.0);
+                if gid.x == 0u { draws[0u] = batch[1u]; }
+            }
+        }
+        material Jewel {
+            param intensity: float = 0.75
+            instance pose: vec4
+            vertex(geo) -> vec4 { return mvp * vec4(geo.position + pose.xyz, 1.0) }
+            surface(geo) -> color { return vec3(intensity) }
+        }
+        """
+)
+
+test "native graph keeps Metal code, dynamic length bindings and indexed indirect dependencies in one pool" {
+    let imports = [GraphShader.{ alias: "jewel", source: nativeTestShader }, GraphShader.{ alias: "finish", source: testTone }]
+    var out: GraphOutput
+    var native: NativeGraph
+    var data: [32768]u8
+    assert(CompileNativeGraph(nativeTestGraph, imports[..], data[..], &mut native, &mut out))
+    assert(NativeGraphValid(&native, data[..native.bytes]))
+    assert(native.guardBytes > 0 && data[native.bytes - native.guardBytes..native.bytes].as_str().contains("kernel void guardDraws("))
+    assert(out.passCount == 3 && out.programCount == 3 && native.stageCount == 2)
+    assert(native.graph.order[0] == 2 && native.graph.order[1] == 1 && native.graph.order[2] == 0)
+    assert(native.passStages[0] == 1 && native.passStages[1] == 0 && native.passStages[2] == 0 && native.uniformStages[0] == 0)
+    let draw = &native.graph.passes[1]
+    assert(draw.indexed && draw.indirectCount == 1 && draw.instances == 1 && draw.arguments == 2)
+    let compute = &native.graph.passes[2]
+    assert(compute.inputs[0].slot == 3 && compute.inputs[1].slot == 2 && compute.inputs[2].slot == 1)
+    let stage = &native.stages[0]
+    assert(stage.alias == "jewel" && stage.vertices == "indexed-instances" && stage.depthMode == "write" && stage.blend == "opaque")
+    assert(stage.width == 8 && stage.height == 1 && stage.depth == 1)
+    assert(stage.lengthSlots[1] == 4 && stage.lengthSlots[2] == 0 && stage.lengthSlots[3] == 5)
+    assert(data[stage.entryOffset..stage.entryOffset + stage.entryBytes].as_str() == "arrange")
+    let kernel = data[stage.computeOffset..stage.computeOffset + stage.computeBytes].as_str()
+    assert(kernel.contains("kernel void arrange(") && kernel.contains("batchLength [[buffer(4)]]") && kernel.contains("drawsLength [[buffer(5)]]"))
+    let render = data[stage.renderOffset..stage.renderOffset + stage.renderBytes].as_str()
+    assert(render.contains("vertexMain(") && render.contains("fragmentMain(") && render.contains("pose [[attribute(3)]]"))
+    let finish = &native.stages[1]
+    assert(finish.alias == "finish" && finish.vertices == "fullscreen" && finish.depthMode == "off" && finish.computeBytes == 0)
+    assert(data[finish.renderOffset..finish.renderOffset + finish.renderBytes].as_str().contains("selScene [[texture(0)]]"))
+    assert(stage.defaultOffset % 16 == 0 && stage.uniformBytes == 128)
+    var r = wire.NewByteReader(data[stage.defaultOffset..stage.defaultOffset + stage.uniformBytes])
+    for i in 0..28 {
+        let diagonal = i == 0 || i == 5 || i == 10 || i == 15 || i == 16 || i == 21 || i == 26
+        let expected: f32 = if diagonal {
+            1.0
+        } else {
+            0.0
+        }
+        assert(wire.ReadF32LE(&mut r) == expected)
+    }
+    assert(wire.ReadF32LE(&mut r) == 0.75)
+    var plan: GraphOutput
+    assert(CompileGraph(nativeTestGraph, imports[..], &mut plan))
+    assert(out.plan[..out.planBytes].as_str() == plan.plan[..plan.planBytes].as_str())
+    let size = native.bytes
+    assert(!CompileNativeGraph(nativeTestGraph, imports[..], data[..size - 1], &mut native, &mut out))
+    assert(out.planBytes == 0 && native.guardBytes == 0 && native.bytes == 0)
+    assert(out.message[..out.messageBytes].as_str().contains("indirect validation"))
+}
+
+test "native graph accepts an exact pool and clears stale schedules after failed compiles" {
+    var imports = [GraphShader.{ alias: "sky", source: testSky }, GraphShader.{ alias: "tone", source: testTone }]
+    var out: GraphOutput
+    var native: NativeGraph
+    var data: [32768]u8
+    assert(CompileNativeGraph(testGraph, imports[..], data[..], &mut native, &mut out))
+    let size = native.bytes
+    assert(size > 0 && size <= data.len)
+    assert(CompileNativeGraph(testGraph, imports[..], data[..size], &mut native, &mut out))
+    assert(native.bytes == size && native.graph.onceCount == 1)
+    assert(!CompileNativeGraph(testGraph, imports[..], data[..size - 1], &mut native, &mut out))
+    assert(out.failedShader == 2 && out.message[..out.messageBytes].as_str().contains("pool") && out.planBytes == 0)
+    assert(native.bytes == 0 && native.stageCount == 0 && native.graph.passCount == 0 && native.stages[0].alias == "")
+    assert(!CompileNativeGraph(testGraph, imports[..], data[..0], &mut native, &mut out) && out.failedShader == 1)
+    assert(!CompileNativeGraph(testGraph, imports[..1], data[..], &mut native, &mut out) && out.failedShader == 0)
+    assert(native.stageCount == 0 && !NativeGraphValid(&native, data[..]))
+    imports[1].source = "material Broken {}"
+    assert(!CompileNativeGraph(testGraph, imports[..], data[..], &mut native, &mut out) && out.failedShader == 2)
+    assert(native.graph.passCount == 0 && native.bytes == 0 && out.passCount == 0)
+}
+
+test "native graph rejects invalid stage ranges, entry names, binding slots and order" {
+    let imports = [GraphShader.{ alias: "jewel", source: nativeTestShader }, GraphShader.{ alias: "finish", source: testTone }]
+    var out: GraphOutput
+    var native: NativeGraph
+    var data: [32768]u8
+    assert(CompileNativeGraph(nativeTestGraph, imports[..], data[..], &mut native, &mut out))
+    assert(!NativeGraphValid(&native, data[..native.bytes - 1]))
+    let saved = native.stages[0]
+    native.stages[0].entryOffset = 0 - 1
+    assert(!NativeGraphValid(&native, data[..]))
+    native.stages[0] = saved
+    native.stages[0].uniformBytes = 0 - 1
+    assert(!NativeGraphValid(&native, data[..]))
+    native.stages[0] = saved
+    native.stages[0].lengthSlots[3] = 4
+    assert(!NativeGraphValid(&native, data[..]))
+    native.stages[0] = saved
+    native.passStages[1] = 64
+    assert(!NativeGraphValid(&native, data[..]))
+    native.passStages[1] = 0
+    native.graph.order[0] = 1
+    assert(!NativeGraphValid(&native, data[..]))
+    native.graph.order[0] = 2
+    native.graph.passes[0].inputCount = 9
+    assert(!NativeGraphValid(&native, data[..]))
+    native.graph.passes[0].inputCount = 1
+    native.graph.passes[1].arguments = native.graph.bufferCount
+    assert(!NativeGraphValid(&native, data[..]))
+    native.graph.passes[1].arguments = 2
+    native.graph.passes[2].inputs[0].slot = 8
+    assert(!NativeGraphValid(&native, data[..]))
+    native.graph.passes[2].inputs[0].slot = 3
+    native.graph.resources[1].physical = native.graph.targetCount
+    assert(!NativeGraphValid(&native, data[..]))
+    native.graph.resources[1].physical = 0
+    assert(NativeGraphValid(&native, data[..]))
+    data[saved.entryOffset] = 0
+    assert(!NativeGraphValid(&native, data[..]))
+}
+
+test "compute-only native defaults reserve the frame header unchanged" {
+    let graph = """
+        graph Counters(size: uvec2) {
+            uniform state: kernel
+            uniform view: sky
+            buffer n: history(u32, 1)
+            pass step = compute kernel.tick(frame: state, counts: n) dispatch(1, 1, 1)
+            pass display = render sky(view) -> color(swapchain)
+        }
+        """
+    let kernel = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read_write counts: [1]u32;
+            @workgroup(1) kernel tick(gid: global_invocation_id) { counts[0u] = 1u; }
+        }
+        """
+    let imports = [GraphShader.{ alias: "sky", source: testSky }, GraphShader.{ alias: "kernel", source: kernel }]
+    var out: GraphOutput
+    var native: NativeGraph
+    var data: [32768]u8
+    assert(CompileNativeGraph(graph, imports[..], data[..], &mut native, &mut out))
+    assert(NativeGraphValid(&native, data[..]))
+    assert(native.uniformStages[0] == 1 && native.uniformStages[1] == 0)
+    let stage = &native.stages[1]
+    assert(stage.uniformBytes == 112 && stage.renderBytes == 0 && stage.computeBytes > 0)
+    for i in stage.defaultOffset..stage.defaultOffset + stage.uniformBytes {
+        assert(data[i] == 0)
+    }
+}

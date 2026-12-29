@@ -111,6 +111,24 @@ The build writes the shaders as WGSL and Metal, and `plan.json` with the order o
 
 `./bin/kuda run examples/selena/compile` compiles one material. `examples/selena/dispatch` runs a compute shader on Metal, in a build for Apple Silicon.
 
+## Render a Selena graph
+
+The Linux archive can check the graph and build a native Apple Silicon
+executable without an Apple SDK.
+
+```sh
+./bin/kuda test examples/selena/graph_tests
+./bin/kuda test examples/selena/metal
+./bin/kuda build --platform=darwin/arm64 -o brooch examples/selena/metal
+```
+
+On an Apple Silicon Mac, run `./brooch brooch.png --verify` from a directory
+containing `examples/selena/metal` and choose a new PNG filename. With a
+native Mac compiler, `kuda run examples/selena/metal -- brooch.png --verify`
+builds and runs the same scene. The GPU places eight meshes, draws them into
+a shadow map and an HDR texture, then resolves and tone maps the image.
+The archive includes the full example and `docs/SELENA_GRAPHS.md`.
+
 ## Compile arithmetic for NVIDIA GPUs
 
 `--target=ptx` compiles functions that compute one array element at a time to PTX, the assembly language of NVIDIA GPUs. The output is PTX 6.5 for `sm_75` and later. The build does not need CUDA. Your host program loads the file through the CUDA driver.
@@ -309,8 +327,9 @@ Both options print a count first, such as `selected=1 skipped=1`.
 `--changed` runs the tests whose code differs from the last time they passed. It keeps one line for each test in `.kuda/test-digests`, beside the tested file or inside the tested folder. A line is a digest of the test and of every function, type, constant and package variable that it reaches, also in imported packages of your project. Do not commit `.kuda/`.
 
 - A change of layout alone selects nothing.
+- A function name without `(` counts as a use of that function, also where a local variable has the same name. Such a test can run more often than it must, and never less often.
 - Every test runs if that file is missing or comes from another build of the compiler.
-- The digest covers source code only. If a test reads a file, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
+- The digest covers source code and the pages of [`@mdpp_file`](#markdown-pages). If a test reads a file, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
 
 ## Generate a parser table
 
@@ -409,7 +428,7 @@ app/main.kd:3:9: KD2415 at byte 38: not supported by the native compiler yet: th
 | Built-in functions | `mul_hi`, `money_mul_bps`, checked arithmetic such as `n.checked_add(1)` |
 | Tasks | `return`, `fail`, `?` or another `par` directly inside a `par` branch, an `alt` arm other than `timeout`, a channel of text or structs, a channel size that is computed or outside 1 to 256, and channel methods such as `c.try_send(1)` |
 | Memory | An `arena` with a computed size |
-| Initial values | A computed first value for a package variable or a field, an array or a struct as the first value of a package variable or constant, and a product of floats in a constant |
+| Initial values | A computed first value for a package variable or a field, a struct as the first value of a package variable or constant, a [table](#tables) with structs, tuples, optionals or enums with data in it, an element of a table in the value of a constant, and `%` on floats or `@offsetof` in a constant |
 | `main` | Parameters, and a result other than nothing, `i32` or a result that can fail |
 | Text | The escape `\u{41}`, and a text with fields inside a field of another text |
 | Other | The clause `module name` in place of `pkg name`, and a value as the last expression of a function in place of `return` |
@@ -576,9 +595,18 @@ A check starts in state 0. Each row has a source state, an event and the next st
 | `unchecked.pkg.f` | A result without `?`. List a row for this case if the check also uses `ok.pkg.f`. |
 | `okvar.r` | The success path of `r?` |
 | `guard.pkg.f` | What follows `if !f(args) { ... }`, if the body always leaves and there is no `else` |
+| `yes.hit`, `not.hit` | The two outcomes of a boolean name or field tested directly by `if` |
 | `yes.x>y`, `not.x>y` | The two outcomes of a comparison of a field or name with a field, name or integer |
 | `let.x=expr`, `set.x=expr` | The first value of a `let`, or a store to a name or field. Without `=expr` only the target counts. |
+| `set.rows[i]=x` | A write of this expression to this indexed element. A field can follow the subscript. |
 | `take.name`, `give.name` | A receive from or a send to a named permit channel |
+
+When you list an indexed write, list every direct write to that array,
+including whole-array replacement. An unexpected index fails even if a
+later write uses the right one. Subscripts can use names, fields, integer
+constants, addition and subtraction. The check compares source tokens.
+It cannot prove that two indices are different at runtime or see a
+write through another name.
 
 Name functions with their package. Only functions that are not generic and have no receiver can be checked. Write arguments and expressions as the source tokens without spaces and without string literals. **The check compares spellings.** It does not know whether two different names hold the same value, or whether two equal names mean the same storage.
 
@@ -603,6 +631,27 @@ A permit channel holds one token and works as a lock. Put `locks gate db` and `s
 The search follows every order in which the tasks can take turns. A busy permit makes a task wait. A task that returns or fails starts again in state 0. Every combination that can occur must have a way back to state 0 for all tasks.
 
 This shows that the tasks can recover. It does not show that a task gets its turn. For that, put `liveness strong` on the line after `schedule`. The search then requires that each task returns to state 0 on every run that is strongly fair, which means that a task that can move again and again also moves again and again. Several tasks may compete for one permit as often as they like. The rule does not say that a task takes each of its branches. Each task must leave state 0 at least once in the search.
+
+Use `liveness strong ranked` to also require a decreasing rank for each
+scheduled function. The checker removes exits from the active control-flow
+graph, then removes points whose remaining successors are all gone. Each
+round gives one level of the rank. A cycle in a nonzero state fails even
+when the loop can exit or has no observed events. A terminating loop may
+need a separate proof in a helper. The check still runs the schedule search.
+JSON reports distinct `ranked_roles` and `max_active_points`, the largest
+number of active control points in one visit. This counts neither instructions
+inside callees nor time spent waiting.
+
+This local argument applies to any finite population of the checked roles
+if calls finish, each wait needs one permit, permits are distinct and
+initially available, and scheduling is strongly fair. Each active task can
+make only finitely many steps before returning to zero. If it stops making
+progress, its next permit must eventually stay occupied, or the task would
+be enabled infinitely often. A permanent holder cannot wait forever for
+another permanent holder because acquisition order strictly increases.
+This assumes cooperating roles, no process failure, and successful progress
+of the underlying I/O and scheduler. It says nothing about admission from
+state zero.
 
 How the search decides: for each task it leaves out the states where that task is in state 0, and looks for groups of states that can all reach each other in a circle (strongly connected components). If every task that can move in such a group has a move that stays inside it, a fair run can stay there forever, and the check fails. Otherwise the search removes the states in which a task without such a move can move, and looks again. `--json` reports the number of tasks as `strong_fair_tasks` when the check passes.
 
@@ -692,6 +741,17 @@ bad.kd:7:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs
 ```
 
 These trials can find a counterexample. They cannot prove an invariant.
+
+When the order search finds a candidate model, the verifier can also check
+every combination of the inputs that affect it. This works for up to
+65,536 combinations, such as two bytes or one 16-bit value. It runs
+only on checked unsigned arithmetic and boolean expressions outside a
+conditional guard. Each verification unit has a separate budget of
+33,554,432 term evaluations. A partial enumeration cannot prove a
+formula. Exhausting the order tables also leaves a formula unproven.
+Arithmetic must already have passed overflow and underflow
+checks. An input that fails goes through the usual replay before the
+verifier reports a counterexample.
 
 What the model covers:
 
@@ -2131,7 +2191,7 @@ These suites in `scripts` read the same variable:
 
 | Suite | With an emulator |
 |---|---|
-| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
+| `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`, `test_kudac_format.kd`, `test_kudac_collections.kd`, `test_kudac_const.kd` | Runs its programs on Linux/arm64 too, except one that starts itself, and prints how many ran |
 | `test_kudac_mir.kd` | Runs the programs that it builds with and without [`--mir`](#compile-through-the-intermediate-form) |
 | `test_kudac_tape.kd`, `test_kudac_where.kd` | Runs each case a second time for Linux/arm64 |
 | `test_kudac_tape_cross.kd` | Replays each tape on the platform that did not record it |
@@ -2879,7 +2939,7 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path:
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` records every non-test `.kd` file belonging to the package by normalized relative path (relative to `src/` when that directory exists, otherwise relative to the package root), excluding nested sub-packages with their own `kuda.toml` and ignored build/cache directories (`.git`, `.kuda`, `.k8d`, `.cache`, `dist`):
 
 ```text
 $ ./bin/kuda lock app
@@ -3008,8 +3068,8 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Purpose | Modules |
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
-| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.json`, `std.time`, `std.toml`, `std.wire`, `std.xml` |
-| Files and archives | `std.flate`, `std.fs`, `std.path`, `std.tar` |
+| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.uuid`, `std.wire`, `std.xml` |
+| Files and archives | `std.env`, `std.flate`, `std.fs`, `std.path`, `std.tar` |
 | Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
 | Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
@@ -3041,6 +3101,10 @@ To try them:
 
 `Decode` needs a length that is a multiple of 4. Both decoders refuse a `=` in the wrong place and bits at the end that are not zero. The errors are `Base64Err.BadLength`, `Base64Err.BadByte(i)` with the position of the byte, and `Base64Err.Short` for a buffer that is too small.
 
+**`std.hex`** encodes, decodes and validates hexadecimal text with no allocation. `EncodedLen(n)` returns `n * 2` and `DecodedLen(n)` returns `n / 2`. `Encode` writes lowercase digits, `EncodeUpper` writes uppercase digits, `Decode` accepts either case, and `IsValid` reports whether the slice has even length and contains only ASCII hex digits. The errors are `HexErr.OddLength`, `HexErr.InvalidByte` and `HexErr.BufferTooSmall`.
+
+**`std.uuid`** generates, formats, parses and validates RFC 4122 UUID v4 values with no allocation. `V4()` fills 16 bytes via `os.random` (needs `/rand:ro`) and sets the version 4 and variant 1 bits. `Format` writes 36 canonical lowercase bytes, `Parse` strictly parses 36-byte lower or upper hex UUID strings, `IsValid` checks canonical syntax, and `Equal` compares two values byte-for-byte. The errors are `UuidErr.InvalidLength`, `UuidErr.InvalidHex`, `UuidErr.InvalidDash` and `UuidErr.BufferTooSmall`.
+
 **`std.collections`** has maps, sets, vectors, rings, heaps and lists over memory that the caller provides. A key is an integer, a `str` or an enum with an `impl` of `collections.TableKey`. A struct cannot be a key, because the map compares keys with `==`. Another type stops the build at the first call of a map function:
 
 ```text
@@ -3048,6 +3112,8 @@ app.kd:11 near '(': KD2802 type bool does not satisfy trait bound TableKey (in s
 ```
 
 **`std.crypto`** compares two secrets with `ConstantTimeEq(a, b)`, which looks at every byte and carries [`@constant_time`](#check-code-that-handles-secrets). `ConstTimeEq` is the same function. `HmacSha256Hex(key, msg, out)` writes an HMAC-SHA256 (RFC 2104) as 64 lower-case hexadecimal digits, and fails with `ENOSPC` (28) if `out` is shorter. `HmacSha256` and `HmacSha256Into` give the 32 bytes.
+
+**`std.env`** reads and parses environment variables with no allocation. `Get`, `GetOr`, `Has`, `Bool`, `Int` and `Uint` wrap `os.env` and declare `/env:ro`. Pure helpers `ParseBool`, `ParseInt` and `ParseUint` trim ASCII whitespace, accept case-insensitive `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` for booleans, and perform overflow-safe base-10 signed/unsigned 64-bit integer parsing.
 
 **`std.flate` and `std.tar`** unpack and do not pack. `std.flate` reads gzip files and DEFLATE data, and checks the CRC-32 and the length of a gzip file. `std.tar` reads ustar, pax and GNU long names. Both work on pieces and take no memory of their own, so a program can unpack a file of any size while it arrives. This function unpacks a small file that is in memory:
 
@@ -3070,11 +3136,17 @@ The comments at the top of `stdlib/flate.kd` and `stdlib/tar.kd` have the loops 
 | Function | Effect |
 |---|---|
 | `DirStart`, `DirNext` | Go through the entries that `fs.list` returned, without `.` and `..` |
-| `CopyFile`, `CopyExecutable` | Copy one file. The second one gives the copy mode 755 |
+| `CopyFile`, `CopyExecutable`, `CopyFilePreserveMode` | Copy one file. The second gives the copy mode 755; the third copies `fs.mode(src) & 0o7777` |
+| `IsDir`, `IsRegular`, `IsExecutable` | Check the file type and execute bits via `fs.mode`, returning `false` on error |
+| `FileSize(path)` | Opens `path` read-only and returns its byte size via `fs.fsize` |
+| `EnsureDir(path)` | Returns ok if `path` is already a directory, fails with `EEXIST` (17) if a non-directory exists at `path`, otherwise creates it with `fs.mkdir_all` |
+| `RemoveIfExists(path)` | Unlinks `path`, succeeding when `path` does not exist (`ENOENT`, 2) and propagating other errors |
 | `CopyTree` | Copies a folder of up to 16 levels and keeps symbolic links. It fails with `ENOSPC` if one folder has more than 16 KiB of entries |
 | `RemoveAll` | Deletes a folder and what is in it |
 | `Sha256File` | Digest of a file |
 | `ReadFileAll(path, dst)` | Reads a whole file. It fails with `ENOSPC` (28) if `dst` is smaller than the file |
+| `ReadTrimmed(path, dst)` | Reads a file via `ReadFileAll` and returns the slice trimmed of leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) |
+| `AppendFile(path, data)` | Appends `data` to `path`, creating the file if it does not exist |
 | `WriteFileAtomic(path, data)` | Writes a file `<path>.tmp.` with 16 random hexadecimal digits, flushes it with `fs.fsync` and renames it to `path`. A reader sees the old content or the new one. After an error it deletes the new file. The result has mode 600 |
 | `TempDir(prefix, dst)` | Makes the folder `/tmp/<prefix>` with 16 random hexadecimal digits at the end, and returns its path in `dst`. It refuses a prefix with `/` or `..` |
 
@@ -3089,6 +3161,15 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `SendFileStream(fd, status, mime, extraHeaders, filePath)` | Sends a file of any size in parts of 8 KiB. It never holds the whole file in memory. It gives up when the other side takes nothing for 500 ms, and then returns `false` |
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
+| `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
+| `ResponseHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 response headers up to `hdrEnd` (skipping the status line), returning `?[]u8` |
+| `Do(addr, method, path, extraHeaders, reqBody, respBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP and reads the full response into `respBuf`, returning `ClientResp ! (ReceiveErr \| Errno)` |
+| `DoToFile(addr, method, path, extraHeaders, reqBody, outPath, hdrBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP, reads headers into `hdrBuf`, and streams the response body directly to `outPath` in 32 KiB chunks |
+| `BearerToken(wire, hdrEnd)` | Extracts the trimmed token from a case-insensitive `Authorization: Bearer ` header inside raw HTTP/1.1 headers up to `hdrEnd`, returning `?[]u8` |
+| `QueryString(target)` | Returns the query slice after `?` and before any `#`, or `b""` when absent |
+| `StatusText(code)` | Returns the canonical HTTP/1.1 reason phrase for `code`, or `"Status"` if unknown |
+| `WriteJSON(fd, status, body)`, `WriteText(fd, status, body)` | Write HTTP/1.1 responses with `Content-Type`, `Content-Length`, and `Connection: close` |
+| `WriteNoContent(fd)` | Writes an `HTTP/1.1 204 No Content` response with `Content-Length: 0` and `Connection: close` |
 
 **`std.pqc`** has key exchange that is meant to resist quantum computers, and the hash functions that it needs:
 
@@ -3940,21 +4021,98 @@ A declaration without a type takes its type from the value:
 | String literal | `str` |
 | Byte literal | `[]u8` |
 | Number with a decimal point, such as `0.5` or `1.0e25` | `f64` |
+| A value computed with a float in it, such as `1.5 * 2` | `f64`, or `f32` as the same expression has in a function body |
 | `true`, `false` or a comparison | `bool` |
-| Any other number, also with a suffix such as `10i32` | `u64` |
+| A value that ends with a cast, such as `(N + 1) as u8` | The type of the cast |
+| A whole number, or a sum or difference of whole numbers, also with a suffix such as `10i32` | `u64` |
+| A whole number computed with another operator, such as `4 * 16` or `1 << 5` | `i64` |
 
-Write the type of a negative constant: `const Low: i64 = -3`. Without it, `const Low = -3` is the `u64` 18446744073709551613.
+A constant below zero needs a type: `const Low: i64 = -3`. Without a type, `const Low = -3` is refused with `KD2004`, because it would be the `u64` with the same bits, 18446744073709551613.
 
 | Declaration | Values that it accepts |
 |---|---|
-| Integer or `bool` constant | Literals, other constants and the operators between them, such as `4 * 2 + N`, `1 << 5` or `(A \| 3) % 7` |
-| Float constant | A literal, another constant, or a sum or difference of them. A product or a quotient gets `KD2415` if the constant has a type. Without a type, `const A = 1.5 * 3.0` drops the fractions and gives 3 without a message, so write the result as a literal |
+| Integer or `bool` constant | Literals, other constants and the operators between them, such as `4 * 2 + N`, `1 << 5` or `(A \| 3) % 7`. A signed value compares and shifts as a signed number |
+| Float constant | Literals, other constants, parentheses, `+`, `-`, `*`, `/` and comparisons, such as `(N + 1) * 0.5` or `Rate < 1.5`. The operators `%`, `~` and `!` on a float get `KD2415` |
+| Cast | `as` between number types, such as `(N + 1) as u8` or `N as f64`. A float cast to a whole-number type drops the fraction and stops at the ends of the type, as in a function body |
+| Size of a type | `@sizeof(T)` is the size in bytes: `const N: usize = @sizeof(u64)` is 8. Each other intrinsic, such as `@offsetof`, gets `KD2415` |
 | Text or bytes constant | A literal or another constant |
 | Package variable | A literal or a constant, each with an optional minus sign |
+| Constant or package variable with a type such as `[4]u32` | An array literal. See [Tables](#tables) |
 
-A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, an array or a product as its value gets `KD2415`. Set such a variable at the start of `main`.
+The value must have the kind of the declared type: text for `str` and `[]u8`, `true` or `false` for `bool`, and a number for a number type or an enum. Another kind gets `KD2015`, as it does in a `let`: `const X: i32 = "abc"`, `const Big: bool = 2 * 3`, `const N: i32 = true`, and `var s: S = 1` for a struct `S`. A cast converts where the language has one: `const N: i32 = true as i32`. Text as a term of a sum of numbers is an incompatible operation, also with `KD2015`: `const X: i32 = 5 + "abc"`.
 
-**Warning:** `const N: usize = @sizeof(u64)` compiles, but `N` is 0. Write `@sizeof(u64)` where you need the size.
+A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
+
+A constant has the value that the same expression has in a function body:
+
+- A whole-number literal next to a float is a float: `const T = 2 * 1.5` is 3.0.
+- An operand takes the type of the operand on its left. `7 / 2 * 1.0` is 3.0, because `7 / 2` is a division of whole numbers. `1.0 + 7 / 2` is 4.5.
+- A constant with a float type converts a whole-number result: `const Half: f64 = Room * 0.5`.
+- A float value in a constant with a whole-number type gets `KD2402`. Write the cast: `const N: i64 = (1.5 * 2) as i64`.
+- A division by zero gets `KD2902`, and a float result outside the range of its type gets `KD2003`.
+
+Limits:
+
+- A constant without a type that is a whole number or a sum is a `u64`, and a suffix such as `10i32` does not change that. Write the type.
+- A constant with a whole-number type fits itself to the type that a use asks for, without a range check: with `const E: i64 = -1`, `let d: u64 = E` is 18446744073709551615.
+- `%` on floats works in a function body and not in a constant.
+
+One suite computes 121 expressions as a constant and in a function body and compares the two:
+
+```sh
+./bin/kuda run scripts/test_kudac_const.kd -- ./bin/kuda
+```
+
+#### Tables
+
+A table is an array literal as the first value of a constant or a variable outside a function:
+
+```kuda
+pkg app
+
+enum Color { Red, Green, Blue }
+
+const Size = 4
+const Weights: [Size]u32 = [1, 2, 1 << 4, Last - 1]
+const Last: u32 = 100
+const Grid: [2][3]i16 = [[1, 2, 3], [-4, 5, 6]]
+const Words: [3]str = ["a", "bb", "ccc"]
+const Order: [2]Color = [.Blue, .Red]
+var counts: [3]i64 = [7, 8, 9]
+
+func sum(xs: []u32) -> u32 {
+    var s: u32 = 0
+    for x in xs {
+        s += x
+    }
+    return s
+}
+
+func main() uses /io/stdout:wo {
+    counts[1] += 10
+    println("{sum(Weights)} {Weights.len} {Grid[1][0]} {Words[2]} {counts[1]}")
+    if Order[0] == .Blue {
+        println("blue first")
+    }
+}
+```
+
+It prints `118 4 -4 ccc 18` and `blue first`.
+
+- Write the type with the number of elements. `const K = [1, 2]` and `const K: []u8 = [1, 2]` get `KD2415`.
+- The literal has as many elements as the type says. `const K: [4]u32 = [1, 2, 3]` gets `KD2015 expected 4 elements in array literal, found 3`.
+- An element is a number, a `bool`, a text, bytes, a value of an enum without data, or a row of such elements.
+- An element is written as a constant of the element type: literals, other constants, operators, casts and `@sizeof`. The elements of a `var` follow the same rule, so `[2 * 3, N + 1]` works there too.
+- A number outside the range of the element type gets `KD2004`, also when it is computed: `const K: [1]u8 = [200 + 100]`. A value of another kind gets `KD2015`.
+- A `const` table is read-only. A store to an element, `&mut` of it and the table as a `[]mut T` get `KD3005`, as they do for a `let` array.
+- A `var` table has its first values at each start of the program and in each test.
+- Another package reads an exported table as `lib.Weights[i]`.
+- An element of a table, or its `.len`, cannot be a part of the value of another constant or package variable (`KD2415`).
+- `kuda fmt` writes a table on one line, unless a comment stands between its elements.
+
+`kuda build` keeps the numbers of a table in the program file and copies them to the memory of the variable before `main` starts. On Linux/amd64 a program with a `const` table of 256 `u32` is 1,072 bytes larger than the same program without it.
+
+`--target=wasm32` and `--target=gopkg` accept these tables too, but not with text or bytes, and not with `@sizeof` or a quantity such as `5ms` in an element. They refuse such a table with a message that names the target. All tables of a module together have at most 262,144 elements. For `wasm32` they also have less than 393,216 bytes, and a Go file has at most 524,288.
 
 #### Float output
 
@@ -3988,6 +4146,91 @@ A `u64` converts to `f64` and `f32` as an unsigned number. A float converts to a
 | In the range of the type | The part before the decimal point: `300.7 as u64` is 300 |
 | Outside the range | The nearest value of the type: `-5.5 as u64` is 0, and `300.7 as u8` is 255 |
 | Not a number | 0 |
+
+## Markdown pages
+
+`@mdpp("text")` and `@mdpp_file("page.md")` are the HTML of a Markdown text, as
+`[]u8`. The compiler renders the text while it builds. The program holds only
+the HTML, so it needs no Markdown code and does not read the file.
+
+```kuda
+pkg main
+
+const Hello: []u8 = @mdpp("# Hello\n\nThis is **Markdown**.")
+
+func main() -> i32 uses /io/stdout:wo {
+    print("{}", Hello.as_str())
+    return 0
+}
+```
+
+This prints:
+
+~~~text
+<h1 id="hello">Hello</h1>
+<p>This is <strong>Markdown</strong>.</p>
+~~~
+
+Both take one string literal. A text with several lines can stand in `"""`. The
+expressions work where a byte literal works: as the value of a constant or a
+package variable, as an argument, in an arm of `match`. `check`, `build`, `run`,
+`test`, `facts` and `explain` read the pages, for each platform. The targets
+`wasm32` and `gopkg` refuse them.
+
+`@mdpp_file` takes a path from the folder of its `.kd` file. The path must stay
+in that folder or below it. These stop the build with `KD5003`:
+
+- an absolute path, and a path that leaves the folder with `..`
+- a path with `\` or `:`. Write `/` on every platform.
+- a missing file, and a folder
+
+~~~text
+site/docs.kd:4 near '../page.md': KD5003 the path of @mdpp_file must not leave the folder of its source file: ../page.md
+~~~
+
+The HTML follows Markdown++ 0.6.3 (`m31labs.dev/mdpp`):
+
+| Markdown | HTML |
+|---|---|
+| Headings | `<h2 id="...">`. Two headings with the same text have the same `id` |
+| Tables | `<table>` in `<div class="mdpp-table">` |
+| `:::note`, `:::tip`, `:::warning` and others | `<div class="admonition admonition-note">` with a title |
+| `[[toc]]` | `<nav class="mdpp-toc">` with links to the headings |
+| Fences `kuda` and `kd` | `<pre class="code-block">` with colours: `<span class="tk-kw">` and others |
+| Fences `sh`, `bash`, `shell`, `toml` | colours with `hl-` classes |
+| Other fences | the code without colours |
+| Raw HTML | the text of the tags, such as `&lt;br&gt;` |
+
+A form that the renderer does not know stops the build with `KD2415`, the page
+and the line:
+
+~~~text
+site/docs.kd:4 near 'page.md': KD2415 not supported by the native compiler yet: @mdpp_file with a footnote at site/page.md:12
+~~~
+
+These forms stop it: mathematics (`$x$`), emoji names (`:rocket:`), footnotes,
+definition lists, `[[embed:...]]`, components (`<Card/>`), diagrams as code
+fences, `{name}` in a heading, a `:::` block that does not start in the first
+column, a named character other than the common ones (write the character
+itself), and a link with the scheme `javascript`, `vbscript`, `file` or `data`.
+A `\` before `$`, `:`, `{` or `[` makes it a plain character.
+
+`\|` in a table is a `|` in its cell, in each page. Markdown++ 0.6.3 cut the row
+there in a page of 2,048 bytes or more with at least three headings, and 33 rows
+of the manuals lost their layout. The constant `MdSplitEscapedPipes` in
+`kudac/standalone/markdown.kd` brings that HTML back, to compare a page with
+Markdown++ 0.6.3. A row with fewer cells than the heading gets no empty cells.
+
+Limits: 1,048,576 bytes and 65,534 blocks in one page, 65,536 bytes of text in
+one paragraph, 64 nested blocks, 256 columns in a table, and 1,024 pages with
+16,777,216 bytes of HTML in one build. A code block of more than 65,536 bytes has
+no colours.
+
+One suite covers the forms, the paths and the limits:
+
+```sh
+./bin/kuda run scripts/test_kudac_mdpp.kd -- ./bin/kuda
+```
 
 ## Keep two copies of a package variable
 
@@ -4095,7 +4338,7 @@ With `--json` the report has an empty `codes` array and the members `full`, `lim
 | package | 32,768 declarations, 65,536 attributes, 131,072 calls of functions declared in the package |
 | struct | 256 fields |
 | enum | 1,024 variants |
-| array literal | 1,024 elements |
+| array literal | 1,024 elements in a function. A [table](#tables) can have more: about 130,000 |
 | function | 32 parameters, 2,048 locals |
 | `match` | 1,024 patterns, without `_` |
 | block | About 131,000 statements |
@@ -4118,7 +4361,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 589 MB of address space at each start. It uses only the part that a package fills: 18 MB for a check of a small file and 123 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 635 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a small file and 130 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 
@@ -4653,8 +4896,14 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### Kernel sandbox
 
-`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
+`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. `proc.cell_limit(resource, ceiling)` clamps the soft and hard limits for a Linux rlimit resource (such as `RLIMIT_CORE = 4`, `RLIMIT_NOFILE = 7`, or `RLIMIT_AS = 9`) to at most `ceiling` without raising an existing hard limit. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
 
 #### On Windows
 
 [`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` returns at once.
+
+## Select native source files by target
+
+When building a directory, put the Linux implementation in `render.linux.kd` and the Windows one in `render.windows.kd`. Keep common code in `render.kd`. The compiler uses the target set by `--platform`. The other suffixes are `.darwin.kd` for macOS and `.ios.kd` for both iOS targets. The same selection applies to dependencies and to tests such as `render.linux_test.kd`. Use a dot before the platform. Names like `render_linux.kd` remain common to all builds.
+
+Directory checks and tests use the host target. Explicit file arguments still select the named files.

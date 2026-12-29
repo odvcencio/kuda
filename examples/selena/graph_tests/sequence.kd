@@ -1,0 +1,107 @@
+pkg graph_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+// The left batch keeps its red default. The right batch consumes three
+// different uniform records in one upload, advancing independently.
+func sequence() -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    guard pair(&mut f) else {
+        return false
+    }
+    var frames: [3 * bytes]u8
+    var material: [3 * 128]u8
+    for i in 0..3 {
+        let start = 128 * i
+        if !selena.GraphDefaults(&f.program, f.code[..], "second", material[start..start + 128]) {
+            return false
+        }
+        let on = if i == 0 {
+            0.0f32
+        } else {
+            1.0f32
+        }
+        let blue = if i == 1 {
+            0.0f32
+        } else {
+            1.0f32
+        }
+        var ink = wire.NewByteWriter(material[start + 112..start + 128])
+        if !wire.WriteF32LE(&mut ink, 0.0) || !wire.WriteF32LE(&mut ink, on) || !wire.WriteF32LE(&mut ink, blue) {
+            return false
+        }
+    }
+    let inks = [selena.GraphBinding.{ name: "second", bytes: material[..], perFrame: true }]
+    let capture = selena.GraphFrame.{ width: width, height: height, repeats: 3, captureAll: true }
+    let rc = selena.RenderGraph(&f.program, f.code[..], &capture, inks[..], frames[..])
+    if rc.err != 0 {
+        eprintln("Material sequence failed with {}", selena.GraphMessage(rc.err))
+        return false
+    }
+    let greens = [0u8, 255, 255]
+    let blues = [255u8, 0, 255]
+    for i in 0..3 {
+        let image = frames[i * bytes..(i + 1) * bytes]
+        for row in 0..height {
+            if !pixel(image, 0, row, 255, 0, 0) || !pixel(image, width - 1, row, 0, greens[i], blues[i]) {
+                return false
+            }
+        }
+    }
+    // Without captureAll, only the final display image is returned.
+    // The dynamic input has a 12-byte stride. The once pass adds 1 to
+    // the seed, then each sum adds the seed plus twice the last input.
+    guard counters(&mut f) else {
+        return false
+    }
+    var values: [20]u8
+    var inputs: [3]selena.GraphBinding
+    counterInputs(values[..], inputs[..])
+    var rows: [36]u8
+    rows[8] = 1
+    rows[20] = 2
+    rows[32] = 4
+    inputs[0].bytes = rows[..]
+    inputs[0].perFrame = true
+    let advance = selena.GraphFrame.{ width: width, height: height, count: 1, repeats: 3 }
+    var words: [64]u8
+    let run = selena.RenderGraphWithFeedback(&f.program, f.code[..], &advance, inputs[..], frames[..bytes], words[..])
+    if run.err != 0 {
+        eprintln("Upload sequence failed with {}", selena.GraphMessage(run.err))
+        return false
+    }
+    var reader = wire.NewByteReader(words[..])
+    return wire.ReadU32LE(&mut reader) == 9 && wire.ReadU32LE(&mut reader) == 29 && wire.ReadU32LE(&mut reader) == 16 && wire.ReadU32LE(&mut reader) == 5
+}
+
+test "per-frame inputs and captures need one full block per iteration" {
+    var f: Fixture
+    assert(pair(&mut f))
+    var data: [256]u8
+    let frame = selena.GraphFrame.{ width: width, height: height, repeats: 2, captureAll: true }
+    var inputs = [selena.GraphBinding.{ name: "second", bytes: data[..], perFrame: true }]
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], 2 * bytes, 0) == 0)
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], bytes, 0) == selena.GraphExtent)
+    inputs[0].bytes = data[..255]
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], 2 * bytes, 0) == selena.GraphBindings)
+    inputs[0].bytes = data[..128]
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], 2 * bytes, 0) == selena.GraphBindings)
+    inputs[0].perFrame = false
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], 2 * bytes, 0) == 0)
+    inputs[0].perFrame = true
+    let single = selena.GraphFrame.{ width: width, height: height, captureAll: true }
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &single, inputs[..], bytes, 0) == 0)
+    let many = selena.GraphFrame.{ width: width, height: height, repeats: 256, captureAll: true }
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &many, inputs[..0], 256 * bytes, 0) == 0)
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &many, inputs[..0], 255 * bytes, 0) == selena.GraphExtent)
+    assert(counters(&mut f))
+    var values: [20]u8
+    var state: [3]selena.GraphBinding
+    counterInputs(values[..], state[..])
+    state[2].bytes = data[..8]
+    state[2].perFrame = true
+    assert(selena.CheckGraphFrame(&f.program, f.code[..], &frame, state[..], 2 * bytes, 0) == selena.GraphBindings)
+}

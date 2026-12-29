@@ -1,0 +1,156 @@
+pkg brooch
+
+import (
+    std.math as trig
+    std.selena
+    std.wire
+)
+
+const (
+    side: usize = 1024
+    pixels: usize = side * side
+    frameBytes: usize = pixels * 4
+    viewBytes: usize = 144
+    // Reserve 2 KiB for PNG framing and one filter byte per row.
+    workspace: usize = frameBytes + 2048
+    tilt: f64 = 0.19
+)
+
+var program: selena.NativeGraph
+
+var data: [131072]u8
+
+// The reference and the three comparison frames share one submission.
+// Reuse the comparison region for PNG output after verification.
+var picture: [4 * frameBytes]u8
+
+func compileScene(graph: str, enamel: str, shadow: str, resolve: str, out: &mut selena.GraphOutput) -> bool {
+    var shaders: [3]selena.GraphShader
+    shaders[0] = selena.GraphShader.{ alias: "enamel", source: enamel, target: "rgba16float" }
+    shaders[1] = selena.GraphShader.{ alias: "shadow", source: shadow }
+    shaders[2] = selena.GraphShader.{ alias: "resolve", source: resolve }
+    return selena.CompileNativeGraph(graph, shaders[..], data[..], &mut program, out)
+}
+
+func parameters(camera: f64, spin: f64, count: usize, mut view: []mut u8, mut span: []mut u8) -> bool {
+    if count > indices.len / 4 || count % 3 != 0 || !selena.GraphDefaults(&program, data[..], "view", view) {
+        return false
+    }
+    // Column-major orthographic projection into Metal's 0..1 depth
+    // range, then a mat3 with each column padded to four floats.
+    let a = trig.SinCosF64(camera)
+    let c = a.cos
+    let s = a.sin
+    let matrices = [1.0, 0.0, 0.0, 0.0, 0.0, c, -s, 0.0, 0.0, -s, -c, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0]
+    var u = wire.NewByteWriter(view)
+    for value in matrices {
+        if !wire.WriteF32LE(&mut u, value as f32) {
+            return false
+        }
+    }
+    var defaults = wire.NewByteReader(view[u.pos..])
+    if !wire.WriteF32LE(&mut u, wire.ReadF32LE(&mut defaults) + (spin as f32)) {
+        return false
+    }
+    var w = wire.NewByteWriter(span)
+    return wire.WriteU32LE(&mut w, 0) && wire.WriteU32LE(&mut w, count as u32)
+}
+
+func draw(verify: bool) -> bool uses /gpu:rw, /io/stderr:wo {
+    let count = indices.len / 4
+    let cameras = [tilt, tilt, tilt, -tilt]
+    let rotations = [0.0, 0.0, 0.29, 0.0]
+    let sizes = [count, 0, count, count]
+    var view: [4 * viewBytes]u8
+    var span: [32]u8
+    var frames: usize = 1
+    if verify {
+        frames = 4
+    }
+    for i in 0..frames {
+        let v = i * viewBytes
+        let s = i * 8
+        if !parameters(cameras[i], rotations[i], sizes[i], view[v..v + viewBytes], span[s..s + 8]) {
+            eprintln("Invalid view layout or index range.")
+            return false
+        }
+    }
+    let frame = selena.GraphFrame.{ width: side, height: side, vertices: vertices[..], indices: indices[..], repeats: frames, captureAll: verify }
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: view[..frames * viewBytes], perFrame: true }, selena.GraphBinding.{ name: "span", bytes: span[..frames * 8], perFrame: true }]
+    let result = selena.RenderGraph(&program, data[..], &frame, inputs[..], picture[..frames * frameBytes])
+    if result.err != 0 {
+        eprintln("{}", selena.GraphMessage(result.err))
+        return false
+    }
+    return true
+}
+
+func save(path: str) -> bool uses /fs:rw {
+    // Preserve the post pass's sRGB bytes and reuse the verification frame.
+    let size = selena.EncodePngRGBA8(side, side, picture[..frameBytes], picture[frameBytes..frameBytes + workspace])
+    if size == 0 {
+        return false
+    }
+    let file = fs.open_excl(path, 384)
+    if file.err != 0 {
+        return false
+    }
+    let result = fs.pwrite(file.val, 0, picture[frameBytes..frameBytes + size])
+    fs.close(file.val)
+    if result.err != 0 || result.val != size {
+        fs.unlink(path)
+        return false
+    }
+    return true
+}
+
+func main() -> i32 uses /gpu:rw, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let loop = os.argc() == 3 && os.argv(2) == "--loop"
+    if os.argc() < 2 || os.argc() > 3 || os.argv(1) == "--loop" || (os.argc() == 3 && (os.argv(1) == "--verify" || (!loop && os.argv(2) != "--verify"))) {
+        eprintln("kuda run examples/selena/metal -- NEW.png [--verify]")
+        eprintln("kuda run examples/selena/metal -- NEW.png --loop")
+        eprintln("kuda run examples/selena/metal -- --verify")
+        return 2
+    }
+    arena sources(64KiB) {
+        let graph = fs.read_file(sources, "examples/selena/metal/scene.sel")
+        let enamel = fs.read_file(sources, "examples/selena/metal/enamel.sel")
+        let shadow = fs.read_file(sources, "examples/selena/metal/shadow.sel")
+        let resolve = fs.read_file(sources, "examples/selena/metal/resolve.sel")
+        if graph.err != 0 || enamel.err != 0 || shadow.err != 0 || resolve.err != 0 {
+            eprintln("Run from the Kuda repository root so the graph and shaders are available.")
+            return 1
+        }
+        var out: selena.GraphOutput
+        guard compileScene(graph.val.as_str(), enamel.val.as_str(), shadow.val.as_str(), resolve.val.as_str(), &mut out) else {
+            eprintln("line {}: {}", out.line, out.message[..out.messageBytes].as_str())
+            return 1
+        }
+        guard mesh() else {
+            return 1
+        }
+        if loop {
+            guard saveLoop(os.argv(1)) else {
+                return 1
+            }
+            println("Wrote {} frames at {} fps to {}.", totalFrames, batch, os.argv(1))
+            return 0
+        }
+        let verify = os.argc() == 3 || os.argv(1) == "--verify"
+        guard draw(verify) else {
+            return 1
+        }
+        if verify && !verifyFrames() {
+            eprintln("GPU frame verification failed.")
+            return 1
+        }
+    }
+    if os.argv(1) != "--verify" {
+        if !save(os.argv(1)) {
+            eprintln("Cannot save {}. Choose a new, writable file.", os.argv(1))
+            return 1
+        }
+        println("Wrote {} pixels to {}.", pixels, os.argv(1))
+    }
+    return 0
+}

@@ -1,0 +1,206 @@
+pkg window_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+// Check actual rasterization without reading back a display drawable.
+// The left half retains clear depth 1, the right half writes depth 0.
+// The compute pass reports both samples, the pixel extent and frame count.
+const (
+    scene = """
+        graph WindowProbe(size: uvec2) {
+            uniform view: paint
+            buffer report: feedback(u32, 16)
+            resource hdr: texture2d(rgba16float, size)
+            resource z: textureDepth2d(size)
+            pass present = post show(view, selScene: hdr) -> color(swapchain)
+            pass check = compute paint.inspect(frame: view, mask: z, result: report) dispatch(1, 1, 1)
+            pass base = render paint(view) -> color(hdr), depth(z) clear(0.02, 0.05, 0.10, 1)
+        }
+        """
+    paint = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) textureDepth2d mask;
+            @group(0) @binding(2) storage read_write result: [16]u32;
+            @workgroup(1) kernel inspect(gid: global_invocation_id) {
+                let extent = size(mask);
+                result[0u] = result[0u] + 1u;
+                result[1u] = extent.x;
+                result[2u] = extent.y;
+                result[3u] = floatBits(load(mask, 0u, 0u));
+                result[4u] = floatBits(load(mask, extent.x - 1u, extent.y - 1u));
+            }
+        }
+        material Paint kind screen {
+            render { blend opaque depth write }
+            surface(screen) -> color {
+                if screen.uv.x < 0.5 { discard }
+                return vec3(0.04, 0.36 + 0.5 * screen.uv.y, 0.74)
+            }
+        }
+        """
+    show = """
+        material Show kind post {
+            surface(screen) -> color { return sceneColor(screen.uv).rgb }
+        }
+        """
+)
+
+struct Probe {
+    graph: selena.NativeGraph,
+    data: [16384]u8,
+    window: selena.DisplayWindow,
+    session: selena.GraphSession,
+}
+
+func compileProbe(p: &mut Probe) -> bool uses /io/stderr:wo {
+    let shaders = [selena.GraphShader.{ alias: "paint", source: paint }, selena.GraphShader.{ alias: "show", source: show }]
+    var result: selena.GraphOutput
+    if !selena.CompileNativeGraph(scene, shaders[..], p.data[..], &mut p.graph, &mut result) {
+        eprintln("line {}: {}", result.line, result.message[..result.messageBytes].as_str())
+        return false
+    }
+    return true
+}
+
+func cleanup(p: &mut Probe) uses /window:rw, /gpu:rw {
+    if p.session.handle != 0 {
+        selena.CloseGraph(&mut p.session)
+    }
+    if p.window.handle != 0 {
+        selena.CloseGraphWindow(&mut p.window)
+    }
+}
+
+func collect(p: &mut Probe, ticket: usize, expected: u32, frame: &selena.GraphFrame) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
+    let start = clock.mono_ns()
+    var words: [64]u8
+    while selena.PollGraph(&p.session, ticket) == selena.GraphPending {
+        if clock.mono_ns() - start >= 10000000000 || selena.PollGraphWindow(&mut p.window).err != 0 || p.window.closed {
+            eprintln("Window closed or frame timed out.")
+            return false
+        }
+        clock.sleep_ms(1)
+    }
+    let rc = selena.CollectGraph(&p.session, ticket, words[..0], words[..])
+    if rc != 0 {
+        eprintln("Collect: {}", selena.GraphMessage(rc))
+        return false
+    }
+    let values: [5]u32 = [expected, frame.width as u32, frame.height as u32, 0x3f800000, 0]
+    var r = wire.NewByteReader(words[..])
+    for i, want in values {
+        let got = wire.ReadU32LE(&mut r)
+        if got != want {
+            eprintln("Frame {} feedback[{}] expected {}, got {}", expected, i, want, got)
+            return false
+        }
+    }
+    return selena.PollGraph(&p.session, ticket) == selena.GraphStale
+}
+
+func drawPair(p: &mut Probe, resize: bool) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
+    let frame = selena.GraphFrame.{ width: p.window.width, height: p.window.height }
+    var empty: [1]selena.GraphBinding
+    let rc = selena.OpenWindowGraph(&p.graph, p.data[..], &frame, empty[..0], 2, p.window.handle, &mut p.session)
+    if rc != 0 {
+        eprintln("Attach: {}", selena.GraphMessage(rc))
+        return false
+    }
+    let handle = p.window.handle
+    if selena.CloseGraphWindow(&mut p.window).err != selena.GraphBusy || p.window.handle != handle {
+        eprintln("The attached window should remain open.")
+        return false
+    }
+    let first = selena.SubmitGraph(&p.session, empty[..0])
+    if first.err != 0 || !collect(p, first.val, 1, &frame) {
+        eprintln("First frame: {}", selena.GraphMessage(first.err))
+        return false
+    }
+    let second = selena.SubmitGraph(&p.session, empty[..0])
+    if second.err != 0 {
+        eprintln("Second frame: {}", selena.GraphMessage(second.err))
+        return false
+    }
+    if resize {
+        // The old ticket must still complete, but submitting another
+        // frame at the old size would target the wrong drawable.
+        let changed = selena.ResizeGraphWindow(&mut p.window, 401, 301)
+        if changed.err != 0 || !p.window.resized || selena.SubmitGraph(&p.session, empty[..0]).err != selena.GraphWindow {
+            eprintln("The old session did not detect resize.")
+            return false
+        }
+    }
+    return collect(p, second.val, 2, &frame) && selena.CloseGraph(&mut p.session) == 0
+}
+
+func exercise(mode: usize) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
+    var p: Probe
+    guard compileProbe(&mut p) else {
+        return false
+    }
+    let opened = selena.OpenGraphWindowMode("Kuda Metal", 320, 200, mode)
+    if opened.err != 0 {
+        eprintln("Open: {}", selena.GraphMessage(opened.err))
+        return false
+    }
+    p.window = opened.val
+    defer cleanup(&mut p)
+    for i in 0..2 {
+        if selena.PollGraphWindow(&mut p.window).err != 0 || p.window.closed || p.window.minimized {
+            eprintln("Cannot poll window.")
+            return false
+        }
+        if i == 1 && (p.window.width != 401 || p.window.height != 301) {
+            eprintln("Unexpected size {} by {}.", p.window.width, p.window.height)
+            return false
+        }
+        if !drawPair(&mut p, i == 0) {
+            return false
+        }
+    }
+    var old = p.window
+    if selena.CloseGraphWindow(&mut p.window).err != 0 || p.window.handle != 0 || !p.window.closed {
+        return false
+    }
+    let next = selena.OpenGraphWindowMode("Kuda Metal", 320, 200, selena.WindowHidden)
+    if next.err != 0 {
+        return false
+    }
+    p.window = next.val
+    return p.window.handle != old.handle && selena.PollGraphWindow(&mut old).err == selena.GraphStale && selena.CloseGraphWindow(&mut old).err == selena.GraphStale && selena.CloseGraphWindow(&mut p.window).err == 0
+}
+
+func main() -> i32 uses /gpu:rw, /window:rw, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var mode = selena.WindowHidden
+    if os.argc() == 2 && os.argv(1) == "--visible" {
+        mode = selena.WindowPassive
+    } else if os.argc() != 1 {
+        eprintln("kuda run examples/selena/window_tests -- [--visible]")
+        return 2
+    }
+    if !exercise(mode) {
+        eprintln("Window lifecycle check failed.")
+        return 1
+    }
+    println("Verified four presented frames and depth feedback at 320x200 and 401x301, busy close, stale handles and clean teardown.")
+    return 0
+}
+
+test "window graph compiles with valid attachments and rejects invalid display options without opening a window" {
+    var p: Probe
+    assert(compileProbe(&mut p))
+    var inputs: [1]selena.GraphBinding
+    let frame = selena.GraphFrame.{ width: 320, height: 200 }
+    assert(selena.CheckGraphFrame(&p.graph, p.data[..], &frame, inputs[..0], 320 * 200 * 4, 64) == 0)
+    assert(selena.OpenGraphWindow("", 320, 200).err == selena.GraphInvalid)
+    assert(selena.OpenGraphWindow("Invalid", 2049, 200).err == selena.GraphExtent)
+    assert(selena.OpenGraphWindowMode("Invalid", 320, 200, 3).err == selena.GraphInvalid)
+    if !os.darwin() {
+        assert(selena.OpenGraphWindowMode("Test", 320, 200, selena.WindowHidden).err == selena.GraphUnsupported)
+    }
+}

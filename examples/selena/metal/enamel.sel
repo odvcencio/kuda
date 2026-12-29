@@ -1,0 +1,93 @@
+compute {
+    struct Frame { mvp: mat4; normalMatrix: mat3; orbit: vec4; }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read ranges: [2]u32;
+    @group(0) @binding(2) storage read_write instances: [8]vec4;
+    @group(0) @binding(3) storage read_write args: [5]u32;
+
+    @workgroup(8) kernel place(gid: global_invocation_id) {
+        let i = gid.x;
+        if i >= 8u { return; }
+        let a = frame.orbit.x + 0.7853981634 * f32(i);
+        let spin = frame.orbit.y * vec2(cos(a), sin(a));
+        let lift = frame.orbit.z * cos(4.0 * a);
+        instances[i] = vec4(spin, lift, 0.5 + 0.5 * cos(3.0 * a));
+        if i == 0u {
+            args[0] = ranges[1];
+            args[1] = 8u;
+            args[2] = ranges[0];
+            args[3] = 0u;
+            args[4] = 0u;
+        }
+    }
+}
+
+material Cloisonne {
+    // Starting angle, scale, lift, and clearcoat roughness.
+    param orbit: vec4 = vec4(0.065, 1.0, 0.012, 0.22)
+    // Directional ray slopes, atlas framing, angular source diameter.
+    param light: vec4 = vec4(-0.34, 0.46, 0.84, 0.13)
+    param lamp: textureDepth2d
+    instance pose: vec4
+    varying normal: vec3
+    varying detail: vec4
+    varying toLamp: vec3
+
+    vertex(geo) -> vec4 {
+        let p = geo.position
+        let n = geo.normal
+        let turn = vec2(-pose.y, pose.x)
+        normal = normalMatrix * vec3(n.x * pose.xy + n.y * turn, n.z * orbit.y)
+        let world = vec3(p.x * pose.xy + p.y * turn, p.z * orbit.y + pose.z)
+        let q = normalMatrix * world
+        let xy = light.z * (q.xy - q.z * light.xy)
+        toLamp = vec3(0.5) + vec3(0.5, -0.5, -0.5) * vec3(xy, q.z)
+        detail = vec4(geo.uv, pose.w, p.z)
+        return mvp * vec4(world, 1.0)
+    }
+
+    surface(geo) -> color {
+        let n = normalize(geo.normal)
+        let v = vec3(0.0, 0.0, 1.0)
+        let ray = vec3(light.xy, 1.0)
+        let key = normalize(ray)
+        let back = normalize(vec3(0.72, -0.42, 0.26))
+        // Correct the receiver plane at each blocker and filter tap.
+        let slope = vec2(n.x, -n.y) / (light.z * max(0.1, dot(ray, n)))
+        let cosine = clamp(dot(key, n), 0.0, 1.0)
+        let bias = 0.00075 + 0.0024 * (1.0 - cosine) * (1.0 - cosine)
+        let shadow = sampleSoftShadow(lamp, geo.toLamp.xy, geo.toLamp.z - bias, light.w, slope)
+        let lit = shadow * smoothstep(0.0, 0.2, cosine)
+
+        // Gilt edges and narrow inlay across the curved surface.
+        let uv = geo.detail.xy * 6.2831853
+        let edge = smoothstep(0.94, 0.952, abs(cos(uv.y)))
+        let inlay = cos(4.0 * uv.x + 0.4 * sin(uv.y))
+        let band = smoothstep(0.985, 0.991, inlay)
+        let fillet = 1.0 - smoothstep(0.002, 0.012, abs(inlay - 0.962))
+        let metal = max(edge, max(band, fillet))
+        let wave = sin(8.0 * uv.x + 3.0 * sin(uv.y + 2.0 * uv.x))
+        let grain = 0.5 + 0.5 * sin(29.0 * uv.x + 4.0 * wave + 5.0 * uv.y)
+        let sea = mix(vec3(0.003, 0.042, 0.15), vec3(0.006, 0.50, 0.36), 0.13 + 0.63 * geo.detail.z + 0.085 * grain)
+        let albedo = mix(sea, vec3(0.97, 0.54, 0.16), metal)
+        let rough = 0.26 + 0.065 * grain - 0.05 * metal
+        let spec = 0.14 + 0.79 * metal
+
+        let direct = pbrDirect(n, v, key, albedo, spec, rough)
+        let fill = pbrDirect(n, v, back, albedo, spec, rough)
+        let coat = pbrClearcoat(n, v, key, 0.8, orbit.w)
+        // Two softboxes and a warm strip reflected along the fluting.
+        let r = reflect(-v, n)
+        let box = smoothstep(0.59, 0.84, r.y) * (1.0 - smoothstep(0.28, 0.48, abs(r.x + 0.21)))
+        let strip = smoothstep(0.84, 0.94, -r.x) * smoothstep(-0.5, 0.5, r.y)
+        let edgeLight = smoothstep(0.82, 0.96, r.x) * (1.0 - smoothstep(0.04, 0.23, abs(r.z)))
+        let sky = mix(vec3(0.068, 0.05, 0.034), vec3(0.13, 0.20, 0.28), smoothstep(-0.35, 0.62, r.y))
+        let studio = sky + (2.7 * box + 2.3 * strip) * vec3(0.8, 0.92, 1.0) + 2.6 * edgeLight * vec3(1.0, 0.8, 0.52)
+        let fresnel = mix(mix(vec3(0.045), albedo, spec), vec3(1.0), pow(1.0 - clamp(n.z, 0.0, 1.0), 5.0))
+        // Only the key light casts into this atlas. Keep the studio and
+        // hemisphere independent, especially along the grazing contours.
+        let bounce = mix(vec3(0.15, 0.125, 0.11), vec3(0.20, 0.25, 0.31), 0.5 + 0.5 * n.y)
+        let ambient = bounce * albedo * (0.87 + 1.6 * geo.detail.w)
+        return lit * (3.2 * direct + vec3(1.4 * coat)) + 1.65 * fill + fresnel * studio + ambient
+    }
+}

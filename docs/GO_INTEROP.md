@@ -77,7 +77,7 @@ The `go:generate` line lets `go generate` write the file again after you change 
 | `struct Box` with number fields | `type Box struct` with the same field names |
 | `enum Kind` | `type Kind int32` and constants such as `Kind_Small` |
 
-Values that `const` declares go into the code as numbers. Go cannot see their names. The file imports at most Go's `math` package.
+Values that `const` declares go into the code as numbers. Go cannot see their names. A constant array becomes an unexported array variable such as `g0`. The file imports at most Go's `math` package.
 
 An index outside a slice panics in Go, as in any Go code.
 

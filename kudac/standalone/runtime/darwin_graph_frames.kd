@@ -1,0 +1,214 @@
+pkg system
+
+// The caller owns every update until submission returns. Only a free
+// slot's shared MTLBuffer is writable. Its allocation was sized at open.
+extern "linux" func lend(p: usize, n: usize) -> []mut u8;
+
+func metalLiveUpdates(s: &MetalSession, slot: usize, updates: [][]u8, m: &mut MetalObjects) -> i32 {
+    if updates.len != s.count {
+        return 9
+    }
+    let f = &s.frames[slot]
+    if slot > 0 {
+        m.safe = f.safe
+    }
+    for i in 0..updates.len {
+        let index = s.dynamic[i]
+        if updates[i].len != s.graph.sizes[index] {
+            return 9
+        }
+        if slot > 0 {
+            m.buffers[index] = f.updates[i]
+        }
+        let address = metalGet(m.buffers[index], "contents", 0, 0, 0)
+        if address == 0 || storage_copy(lend(address, updates[i].len), updates[i]) != updates[i].len {
+            return 6
+        }
+    }
+    return 0
+}
+
+// Keep feedback as live GPU history, and copy just the 64-byte mailbox
+// on the queue so a later submission cannot overwrite an earlier result.
+func metalLiveSnapshot(command: usize, from: usize, to: usize) -> bool {
+    let copy = metalMethod("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+    let end = metalMethod("endEncoding")
+    if copy == 0 || end == 0 || from == 0 || to == 0 {
+        return false
+    }
+    let encoder = metalGet(command, "blitCommandEncoder", 0, 0, 0)
+    if encoder == 0 {
+        return false
+    }
+    metalSend6(encoder, copy, from, 0, to, 0, 64, 0)
+    metalSend(encoder, end, 0, 0, 0)
+    return true
+}
+
+func gpu_graph_submit(handle: usize, updates: [][]u8) -> !usize {
+    let index = metalLock(handle)?
+    defer metalUnlock(index)
+    let s = &mut metalSessions[index]
+    if s.failed {
+        fail 8
+    }
+    var slot: usize
+    while slot < s.slots && s.frames[slot].command != 0 {
+        slot += 1
+    }
+    if slot == s.slots {
+        fail 13
+    }
+    var m = s.objects
+    let copied = metalLiveUpdates(s, slot, updates, &mut m)
+    if copied != 0 {
+        fail copied
+    }
+    let commit = metalMethod("commit")
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        fail 3
+    }
+    defer metalSend(pool, s.drain, 0, 0, 0)
+    let g = &s.graph
+    var drawable: usize
+    if s.window != 0 {
+        if !metalWindowValid(s.window, g.width, g.height) {
+            fail 16
+        }
+        drawable = metalWindowDrawable(s.window, g.width, g.height)
+        if drawable == 0 {
+            fail 13
+        }
+        let texture = metalGet(drawable, "texture", 0, 0, 0)
+        if texture == 0 || metalGet(texture, "width", 0, 0, 0) != g.width || metalGet(texture, "height", 0, 0, 0) != g.height || metalGet(texture, "pixelFormat", 0, 0, 0) != MetalBGRA8Unorm {
+            fail 16
+        }
+        m.textures[0] = texture
+    } else {
+        m.textures[0] = m.surfaces[slot]
+    }
+    let command = metalGet(s.queue, "commandBuffer", 0, 0, 0)
+    if command == 0 || commit == 0 {
+        fail 7
+    }
+    let rc = metalGraphEncode(command, g, &m, !s.started)
+    if rc != 0 {
+        fail rc
+    }
+    let f = &mut s.frames[slot]
+    if g.feedback != 0 && !metalLiveSnapshot(command, m.buffers[g.feedback], f.feedback) {
+        fail 7
+    }
+    let ticket = metalToken(index)
+    if ticket == 0 {
+        fail 6
+    }
+    if drawable != 0 && !metalSet(command, "presentDrawable:", drawable) {
+        fail 7
+    }
+    // The pool drops encoders and its drawable reference at return.
+    // Keep only the command until collection or close.
+    f.command = metalGet(command, "retain", 0, 0, 0)
+    if f.command == 0 {
+        fail 7
+    }
+    f.ticket = ticket
+    f.first = !s.started
+    s.started = true
+    metalSend(command, commit, 0, 0, 0)
+    return ticket
+}
+
+func metalLiveSlot(s: &MetalSession, ticket: usize) -> usize {
+    if ticket != 0 {
+        for i in 0..s.slots {
+            if s.frames[i].ticket == ticket {
+                return i
+            }
+        }
+    }
+    return s.slots
+}
+
+func metalLiveStatus(s: &mut MetalSession, slot: usize) -> i32 {
+    let f = &s.frames[slot]
+    let status = metalSend(f.command, s.status, 0, 0, 0)
+    if status < 4 {
+        return 15
+    }
+    if status != 4 {
+        // GPU execution failed. History can no longer be advanced safely.
+        s.failed = true
+        return 8
+    }
+    if s.objects.guardPipeline != 0 {
+        var m = s.objects
+        if slot > 0 {
+            m.safe = f.safe
+        }
+        if !metalDrawsValid(&s.graph, &m, f.first) {
+            return 12
+        }
+    }
+    return 0
+}
+
+func gpu_graph_poll(handle: usize, ticket: usize) -> i32 {
+    let locked = metalLock(handle)
+    if locked.err != 0 {
+        return locked.err
+    }
+    defer metalUnlock(locked.val)
+    let s = &mut metalSessions[locked.val]
+    let slot = metalLiveSlot(s, ticket)
+    if slot == s.slots {
+        return 14
+    }
+    return metalLiveStatus(s, slot)
+}
+
+func gpu_graph_collect(handle: usize, ticket: usize, mut pixels: []mut u8, mut feedback: []mut u8) -> i32 {
+    let locked = metalLock(handle)
+    if locked.err != 0 {
+        return locked.err
+    }
+    defer metalUnlock(locked.val)
+    let s = &mut metalSessions[locked.val]
+    let slot = metalLiveSlot(s, ticket)
+    if slot == s.slots {
+        return 14
+    }
+    let g = &s.graph
+    var captures: usize
+    if pixels.len != 0 {
+        if s.window != 0 || pixels.len != g.width * g.height * 4 {
+            return 11
+        }
+        captures = 1
+    }
+    if feedback.len != 0 {
+        if feedback.len != 64 || g.feedback == 0 {
+            return 11
+        }
+        if pixels.len != 0 {
+            let a = (&pixels[0]) as usize
+            let b = (&feedback[0]) as usize
+            if a < b + feedback.len && b < a + pixels.len {
+                return 1
+            }
+        }
+    }
+    var rc = metalLiveStatus(s, slot)
+    if rc == 15 {
+        return rc
+    }
+    let f = &mut s.frames[slot]
+    if rc == 0 && (captures != 0 || feedback.len != 0) {
+        rc = metalGraphRead(g, s.objects.surfaces[slot..slot + captures], f.feedback, pixels, feedback)
+    }
+    metalSend(f.command, s.release, 0, 0, 0)
+    f.command = 0
+    f.ticket = 0
+    return rc
+}

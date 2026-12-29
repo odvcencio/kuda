@@ -1,0 +1,709 @@
+// A Selena graph is already linked, checked and sorted by Kuda. Keep only
+// web platform calls here. The optional motion kernel runs as WebAssembly.
+pkg player
+
+import x.browser
+
+func element(id: str) -> browser.Value {
+    return browser.Global().document.getElementById(id)
+}
+
+func unpack(id: str) -> browser.Value {
+    let env = browser.Global()
+    let node = element(id)
+    if !node {
+        return null
+    }
+    if env.Uint8Array.fromBase64 {
+        return env.Uint8Array.fromBase64(node.textContent)
+    }
+    let ascii = env.atob(node.textContent)
+    return env.Uint8Array.from(ascii, |c: str| c.charCodeAt(0))
+}
+
+func descriptor(id: str) -> browser.Value {
+    let env = browser.Global()
+    let decoded = browser.New(env.TextDecoder).decode(unpack(id))
+    return env.JSON.parse(decoded)
+}
+
+func allocate(s: browser.Value, name: str, usage: f64, size: f64, data: browser.Value) -> browser.Value {
+    let buffer = s.device.createBuffer(browser.Object.{ label: name, size: size, usage: usage })
+    if data {
+        s.device.queue.writeBuffer(buffer, 0, data)
+    }
+    return buffer
+}
+
+func linear(s: browser.Value, mode: str) -> browser.Value {
+    return s.device.createSampler(browser.Object.{ minFilter: "linear", magFilter: "linear", addressModeU: mode, addressModeV: mode })
+}
+
+// The queue orders uniform writes between submissions. Static geometry,
+// storage, history and instance data never leave the device on the frame path.
+func resources(s: browser.Value) {
+    let env = browser.Global()
+    let usage = env.GPUBufferUsage
+    s.clamp = linear(s, "clamp-to-edge")
+    s.repeat = linear(s, "repeat")
+    s.plan.shaders.forEach(|item: browser.Value| {
+        s.shaders.set(item.alias, descriptor("shader-" + item.alias))
+    })
+    s.plan.uniforms.forEach(|item: browser.Value| {
+        let data = unpack("input-" + item.name) || unpack("default-" + item.shader)
+        let buffer = allocate(s, item.name, usage.UNIFORM + usage.COPY_DST, data.length, data)
+        s.buffers.set(item.name, buffer)
+        if item.name == "view" && s.motion {
+            let ptr = s.motion.memory.grow(env.Math.ceil(data.length / 65536)) * 65536
+            s.view = browser.New(env.Uint8Array, s.motion.memory.buffer, ptr, data.length)
+            s.view.set(data)
+        }
+    })
+    s.plan.buffers.forEach(|item: browser.Value| {
+        var flags = usage.COPY_DST + usage.STORAGE
+        if item.instance {
+            flags += usage.VERTEX
+        }
+        let data = unpack("input-" + item.name)
+        s.buffers.set(item.name, allocate(s, item.name, flags, item.bytes, data))
+    })
+    let vertices = s.vertexData
+    let indices = s.indexData
+    if vertices {
+        s.vertices = allocate(s, "vertices", usage.VERTEX + usage.COPY_DST, vertices.length, vertices)
+        s.vertexData = null
+    }
+    if indices {
+        s.indices = allocate(s, "indices", usage.INDEX + usage.STORAGE + usage.COPY_DST, indices.length, indices)
+        s.indexData = null
+    }
+}
+
+func attachment(s: browser.Value, item: browser.Value) -> browser.Value {
+    let usage = browser.Global().GPUTextureUsage
+    let w = item.width || s.canvas.width
+    let h = item.height || s.canvas.height
+    let spec = browser.Object.{ label: item.name, size: browser.Array(w, h), format: item.format, usage: usage.RENDER_ATTACHMENT + usage.TEXTURE_BINDING }
+    let tex = s.device.createTexture(spec)
+    return browser.Object.{ texture: tex, view: tex.createView(), fixed: !!item.width }
+}
+
+// Two logical targets with non-overlapping lifetimes can own the same slot.
+// On resize, retain fixed shadow and HDR targets, even when the surface changes.
+func targets(s: browser.Value) -> bool {
+    let env = browser.Global()
+    let css = env.Math.max(1, env.Math.round(s.canvas.clientWidth * env.devicePixelRatio))
+    let side = env.Math.min(s.plan.maxSide, s.size || css, s.device.limits.maxTextureDimension2D)
+    if side == s.canvas.width && side == s.canvas.height && s.ready {
+        return false
+    }
+    s.canvas.width = side
+    s.canvas.height = side
+    var changed = false
+    s.slots.forEach(|slot: browser.Value, id: f64| {
+        if !slot.fixed {
+            slot.texture.destroy()
+            s.slots[id] = null
+        }
+    })
+    s.plan.textures.forEach(|item: browser.Value| {
+        if (item.name != "swapchain") {
+            if !s.slots[item.physical] {
+                s.slots[item.physical] = attachment(s, item)
+                changed = true
+            }
+            s.views.set(item.name, s.slots[item.physical].view)
+            if item.repeat {
+                s.samplers.set(item.name, s.repeat)
+            }
+        }
+    })
+    return changed
+}
+
+func layoutEntry(field: browser.Value, visibility: f64) -> browser.Value {
+    let entry = browser.Object.{ binding: field.binding, visibility: visibility }
+    if field.kind == "texture-depth" {
+        entry.texture = browser.Object.{ sampleType: "depth" }
+    } else if field.kind == "texture" || field.kind == "texture-unfilterable" {
+        var sample = "float"
+        if field.kind == "texture-unfilterable" {
+            sample = "unfilterable-float"
+        }
+        entry.texture = browser.Object.{ sampleType: sample }
+    } else if field.kind == "sampler" {
+        entry.sampler = browser.Object.{ type: "filtering" }
+    } else {
+        entry.buffer = browser.Object.{ type: field.kind }
+    }
+    return entry
+}
+
+func group(s: browser.Value, step: browser.Value, material: str) -> browser.Value {
+    let p = step.spec
+    let uniform = browser.Object.{ buffer: s.buffers.get(material) }
+    let entries = browser.Array(browser.Object.{ binding: 0, resource: uniform })
+    p.inputs.forEach(|input: browser.Value| {
+        if input.texture {
+            entries.push(browser.Object.{ binding: input.binding, resource: s.views.get(input.texture) })
+            if input.samplerBinding {
+                let sampler = s.samplers.get(input.texture) || s.clamp
+                entries.push(browser.Object.{ binding: input.samplerBinding, resource: sampler })
+            }
+        } else {
+            var name = input.buffer
+            if input.fallback && s.count == 0 {
+                name = input.fallback
+            }
+            let buffer = s.buffers.get(name)
+            entries.push(browser.Object.{ binding: input.binding, resource: browser.Object.{ buffer: buffer } })
+        }
+    })
+    return s.device.createBindGroup(browser.Object.{ label: p.name, layout: step.layout, entries: entries })
+}
+
+// Build explicit layouts even for a shader that optimizes out a uniform.
+// Pipeline compilation is asynchronous and shared by equivalent graph passes.
+func colorTarget(format: str, mode: str) -> browser.Value {
+    let target = browser.Object.{ format: format }
+    if mode != "opaque" {
+        var src = "one"
+        var dst = "one-minus-src-alpha"
+        if mode == "alpha" {
+            src = "src-alpha"
+        } else if mode == "additive" {
+            dst = "one"
+        }
+        target.blend = browser.Object.{ color: browser.Object.{ srcFactor: src, dstFactor: dst }, alpha: browser.Object.{ srcFactor: "one", dstFactor: dst } }
+    }
+    return target
+}
+
+func compile(s: browser.Value, step: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let p = step.spec
+    let shader = s.shaders.get(p.shader)
+    var stage = shader.render
+    var visibility = env.GPUShaderStage.VERTEX + env.GPUShaderStage.FRAGMENT
+    if p.kind == "compute" {
+        stage = shader.compute
+        visibility = env.GPUShaderStage.COMPUTE
+    }
+    let entries = stage.groups[0].map(|field: browser.Value| layoutEntry(field, visibility))
+    let device = s.device
+    step.layout = device.createBindGroupLayout(browser.Object.{ label: p.name, entries: entries })
+    let layout = device.createPipelineLayout(browser.Object.{ bindGroupLayouts: browser.Array(step.layout) })
+    let source = device.createShaderModule(browser.Object.{ label: p.name, code: stage.source })
+    let desc = browser.Object.{ label: p.name, layout: layout }
+    if p.kind == "compute" {
+        desc.compute = browser.Object.{ module: source, entryPoint: p.kernel }
+        return device.createComputePipelineAsync(desc)
+    }
+    let colors = browser.Array()
+    let formats = browser.Array()
+    p.colors.forEach(|name: str| {
+        var format = "rgba16float"
+        if name == "swapchain" {
+            format = s.format
+        }
+        colors.push(colorTarget(format, stage.blend))
+        formats.push(format)
+    })
+    step.draw = browser.Object.{ label: p.name, colorFormats: formats }
+    desc.vertex = browser.Object.{ module: source, entryPoint: stage.vertex, buffers: stage.buffers }
+    desc.fragment = browser.Object.{ module: source, entryPoint: stage.fragment, targets: colors }
+    if p.depth {
+        step.draw.depthStencilFormat = "depth32float"
+        var compare = "always"
+        if stage.depthTest {
+            compare = "less-equal"
+        }
+        desc.depthStencil = browser.Object.{ format: "depth32float", depthWriteEnabled: stage.depthWrite, depthCompare: compare }
+    }
+    return device.createRenderPipelineAsync(desc)
+}
+
+func meshBuffer(s: browser.Value, p: browser.Value) -> browser.Value {
+    if p.vertices {
+        return s.buffers.get(p.vertices)
+    }
+    return s.vertices
+}
+
+// Use the same Selena guard as Metal. A bad draw becomes a zero-count draw
+// on the GPU without a synchronous readback of the indirect argument buffer.
+func guardGroup(s: browser.Value, step: browser.Value) {
+    let env = browser.Global()
+    let usage = env.GPUBufferUsage
+    let p = step.spec
+    let batches = p.indirectCount
+    let args = s.buffers.get(p.arguments)
+    let perBatch = s.buffers.get(p.instances).size / (16 * batches)
+    let limits = browser.Array(batches, 4, 0, perBatch, 4294967295, 0, 0, 0)
+    var indices = args
+    if p.indexed {
+        indices = s.indices
+        limits[1] = 5
+        limits[2] = indices.size / 4
+        limits[4] = meshBuffer(s, p).size / 32
+    }
+    let params = allocate(s, p.name, usage.UNIFORM + usage.COPY_DST, 32, browser.New(env.Uint32Array, limits))
+    step.safe = allocate(s, p.name, usage.STORAGE + usage.INDIRECT, args.size + batches * 4, null)
+    let fields = browser.Array(params, args, indices, step.safe)
+    let entries = fields.map(|buffer: browser.Value, i: f64| browser.Object.{ binding: i, resource: browser.Object.{ buffer: buffer } })
+    step.guardGroup = s.device.createBindGroup(browser.Object.{ layout: s.checks.getBindGroupLayout(0), entries: entries })
+}
+
+func record(s: browser.Value, step: browser.Value, groups: browser.Value) -> browser.Value {
+    let p = step.spec
+    let draw = s.device.createRenderBundleEncoder(step.draw)
+    draw.setPipeline(step.pipeline)
+    if p.indexed {
+        draw.setVertexBuffer(0, meshBuffer(s, p))
+        draw.setIndexBuffer(s.indices, "uint32")
+    }
+    let instances = s.buffers.get(p.instances)
+    if p.indirectCount {
+        let size = instances.size / p.indirectCount
+        var i = 0
+        while i < p.indirectCount {
+            draw.setBindGroup(0, groups[i % groups.length])
+            if p.indexed {
+                draw.setVertexBuffer(1, instances, i * size, size)
+                draw.drawIndexedIndirect(step.safe, 20 * i)
+            } else {
+                draw.setVertexBuffer(0, instances, i * size, size)
+                draw.drawIndirect(step.safe, 16 * i)
+            }
+            i += 1
+        }
+    } else {
+        draw.setBindGroup(0, groups[0])
+        if p.indexed {
+            if instances {
+                draw.setVertexBuffer(1, instances)
+            }
+            var count = p.instanceLimit || 1
+            if p.conditional {
+                count = s.count
+            }
+            draw.drawIndexed(p.indexCount || s.indices.size / 4, count)
+        } else {
+            draw.draw(3)
+        }
+    }
+    return draw.finish()
+}
+
+func bindPass(s: browser.Value, step: browser.Value) {
+    let p = step.spec
+    let groups = p.materials.map(|name: str| group(s, step, name))
+    if p.kind == "compute" {
+        step.group = groups[0]
+        return
+    }
+    if p.indirectCount && !step.safe {
+        guardGroup(s, step)
+    }
+    step.bundles = browser.Array(record(s, step, groups))
+    var load = "clear"
+    if p.load {
+        load = "load"
+    }
+    let colors = p.colors.map(|name: str| {
+        let color = browser.Object.{ loadOp: load, storeOp: "store", clearValue: p.clear || browser.Array(0, 0, 0, 0) }
+        if name == "swapchain" {
+            step.surface = color
+        } else {
+            color.view = s.views.get(name)
+        }
+        return color
+    })
+    step.target = browser.Object.{ label: p.name, colorAttachments: colors }
+    if p.depth {
+        step.target.depthStencilAttachment = browser.Object.{ view: s.views.get(p.depth), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 }
+    }
+}
+
+func pipelines(s: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let byId = browser.New(env.Map)
+    let jobs = browser.Array()
+    if element("draw-guard") {
+        let source = s.device.createShaderModule(browser.Object.{ label: "Selena draw bounds", code: browser.New(env.TextDecoder).decode(unpack("draw-guard")) })
+        let stage = browser.Object.{ module: source, entryPoint: "guardDraws" }
+        let job = s.device.createComputePipelineAsync(browser.Object.{ layout: "auto", compute: stage })
+        jobs.push(job.then(|pipeline: browser.Value| {
+            s.checks = pipeline
+        }))
+    }
+    s.plan.passes.forEach(|p: browser.Value| {
+        if p.conditional && s.count == 0 {
+            return
+        }
+        let step = browser.Object.{ spec: p }
+        let shared = byId.get(p.pipeline)
+        if shared {
+            step.layout = shared.layout
+            step.draw = shared.draw
+            step.job = shared.job
+        } else {
+            step.job = compile(s, step)
+            byId.set(p.pipeline, step)
+        }
+        jobs.push(step.job.then(|pipeline: browser.Value| {
+            step.pipeline = pipeline
+        }))
+        s.steps.push(step)
+    })
+    return env.Promise.all(jobs)
+}
+
+func encode(s: browser.Value) {
+    let env = browser.Global()
+    let surface = s.context.getCurrentTexture().createView()
+    let encoder = s.device.createCommandEncoder()
+    s.steps.forEach(|step: browser.Value| {
+        let p = step.spec
+        if !p.once || s.submitted == 0 || (s.repopulate && p.kind != "compute") {
+            if p.kind == "compute" {
+                let compute = encoder.beginComputePass()
+                compute.setPipeline(step.pipeline)
+                compute.setBindGroup(0, step.group)
+                let grid = p.dispatch
+                var x = grid[0]
+                var y = grid[1]
+                if p.tiled[0] {
+                    x = env.Math.ceil(s.canvas.width / x)
+                }
+                if p.tiled[1] {
+                    y = env.Math.ceil(s.canvas.height / y)
+                }
+                compute.dispatchWorkgroups(x, y, grid[2])
+                compute.end()
+            } else {
+                if step.safe {
+                    let check = encoder.beginComputePass()
+                    check.setPipeline(s.checks)
+                    check.setBindGroup(0, step.guardGroup)
+                    check.dispatchWorkgroups(1)
+                    check.end()
+                }
+                if step.surface {
+                    step.surface.view = surface
+                }
+                let render = encoder.beginRenderPass(step.target)
+                render.executeBundles(step.bundles)
+                render.end()
+            }
+        }
+    })
+    s.device.queue.submit(browser.Array(encoder.finish()))
+    s.repopulate = false
+}
+
+// One animation callback at most. If the GPU falls behind, keep the most
+// recent input and let completion wake the loop. Never wait on the UI thread.
+func request(s: browser.Value) {
+    let env = browser.Global()
+    s.dirty = true
+    if s.ready && !s.queued && !env.document.hidden && s.pending < 3 {
+        s.queued = true
+        env.requestAnimationFrame(s.frame)
+    }
+}
+
+func tick(s: browser.Value, now: f64) {
+    s.queued = false
+    if !s.ready || browser.Global().document.hidden {
+        return
+    }
+    s.dirty = false
+    if s.resize {
+        if targets(s) {
+            s.repopulate = true
+            s.steps.forEach(|step: browser.Value| {
+                bindPass(s, step)
+            })
+        }
+        s.resize = false
+    }
+    if s.play && s.last > 0 {
+        s.seconds += (now - s.last) / 1000
+    }
+    s.last = now
+    let queue = s.device.queue
+    if s.motion {
+        if !s.motion.Animate(s.seconds, s.yaw, s.pitch, s.zoom, s.view.byteOffset, s.view.length) {
+            stop(s, "The motion kernel rejected the view block.")
+            return
+        }
+        queue.writeBuffer(s.buffers.get("view"), 0, s.view)
+    }
+    encode(s)
+    s.submitted += 1
+    s.pending += 1
+    s.canvas.dataset.submitted = s.submitted
+    s.canvas.dataset.pending = s.pending
+    queue.onSubmittedWorkDone().then(s.completed, s.failed)
+    if s.play {
+        request(s)
+    }
+}
+
+func stop(s: browser.Value, message: str) {
+    if s.closed {
+        return
+    }
+    s.ready = false
+    s.closed = true
+    s.canvas.dataset.state = "closed"
+    if message != "" {
+        let status = element("status")
+        status.textContent = message
+        status.hidden = false
+        element("retry").hidden = false
+        element("controls").hidden = true
+        s.canvas.dataset.state = "error"
+    }
+    if s.context {
+        s.context.unconfigure()
+    }
+    if s.device {
+        s.device.destroy()
+    }
+}
+
+func playback(s: browser.Value) {
+    let button = element("play")
+    s.last = 0
+    if s.play {
+        button.title = "Pause"
+        s.canvas.dataset.state = "playing"
+    } else {
+        button.title = "Play"
+        s.canvas.dataset.state = "paused"
+    }
+    button.setAttribute("aria-label", button.title)
+    button.dataset.playing = s.play
+    request(s)
+}
+
+func resetView(s: browser.Value) {
+    s.yaw = 0
+    s.pitch = 0
+    s.zoom = 1
+    s.seconds = 0
+    s.last = 0
+    request(s)
+}
+
+func orbit(s: browser.Value, x: f64, y: f64, scale: f64) {
+    let math = browser.Global().Math
+    s.yaw += x
+    s.pitch = math.max(-0.6, math.min(0.6, s.pitch + y))
+    s.zoom = math.max(0.45, math.min(1.2, s.zoom * scale))
+    request(s)
+}
+
+func controls(s: browser.Value) {
+    let env = browser.Global()
+    let canvas = s.canvas
+    element("play").onclick = |e: browser.Value| {
+        s.play = !s.play
+        playback(s)
+    }
+    element("reset").onclick = |e: browser.Value| {
+        resetView(s)
+    }
+    canvas.onkeydown = |e: browser.Value| {
+        if e.key == " " {
+            s.play = !s.play
+            playback(s)
+        } else if e.key == "Home" {
+            resetView(s)
+        } else if s.motion && e.key == "ArrowLeft" {
+            orbit(s, -0.12, 0, 1)
+        } else if s.motion && e.key == "ArrowRight" {
+            orbit(s, 0.12, 0, 1)
+        } else if s.motion && e.key == "ArrowUp" {
+            orbit(s, 0, 0.06, 1)
+        } else if s.motion && e.key == "ArrowDown" {
+            orbit(s, 0, -0.06, 1)
+        } else if s.motion && (e.key == "+" || e.key == "=") {
+            orbit(s, 0, 0, 1.1)
+        } else if s.motion && e.key == "-" {
+            orbit(s, 0, 0, 0.9)
+        } else {
+            return
+        }
+        e.preventDefault()
+    }
+    element("reset").hidden = !s.motion
+    element("hint").hidden = !s.motion
+    if !s.motion {
+        return
+    }
+    canvas.dataset.interactive = true
+    var startX = 0
+    var startY = 0
+    canvas.onpointerdown = |e: browser.Value| {
+        if e.button == 0 && e.isPrimary {
+            startX = e.clientX
+            startY = e.clientY
+            canvas.setPointerCapture(e.pointerId)
+        }
+    }
+    canvas.onpointermove = |e: browser.Value| {
+        if canvas.hasPointerCapture(e.pointerId) && e.isPrimary {
+            orbit(s, (e.clientX - startX) * 5 / canvas.clientWidth, (startY - e.clientY) / canvas.clientHeight, 1)
+            startX = e.clientX
+            startY = e.clientY
+        }
+    }
+    canvas.onwheel = |e: browser.Value| {
+        if !e.ctrlKey {
+            e.preventDefault()
+            orbit(s, 0, 0, env.Math.exp(-e.deltaY * 0.001))
+        }
+    }
+    canvas.ondblclick = |e: browser.Value| {
+        resetView(s)
+    }
+}
+
+func ready(s: browser.Value) {
+    let env = browser.Global()
+    if s.closed {
+        return
+    }
+    targets(s)
+    s.steps.forEach(|step: browser.Value| {
+        bindPass(s, step)
+    })
+    s.frame = |t: f64| {
+        tick(s, t)
+    }
+    s.completed = |unused: browser.Value| {
+        s.pending -= 1
+        s.finished += 1
+        s.canvas.dataset.completed = s.finished
+        s.canvas.dataset.pending = s.pending
+        if s.play || s.dirty {
+            request(s)
+        }
+    }
+    env.addEventListener("resize", |e: browser.Value| {
+        s.resize = true
+        request(s)
+    })
+    env.document.addEventListener("visibilitychange", |e: browser.Value| {
+        s.last = 0
+        request(s)
+    })
+    env.addEventListener("pageshow", |e: browser.Value| {
+        s.last = 0
+        request(s)
+    })
+    controls(s)
+    resetView(s)
+    s.ready = true
+    s.canvas.dataset.passes = s.steps.length
+    s.canvas.dataset.programs = s.plan.programCount
+    element("status").hidden = true
+    element("controls").hidden = false
+    playback(s)
+}
+
+func start(s: browser.Value, device: browser.Value) {
+    if s.closed {
+        device.destroy()
+        return
+    }
+    s.device = device
+    device.lost.then(|info: browser.Value| {
+        stop(s, info.message || "The GPU device was lost.")
+    })
+    device.addEventListener("uncapturederror", |e: browser.Value| {
+        stop(s, e.error.message)
+    })
+    s.context = s.canvas.getContext("webgpu")
+    s.format = browser.Global().navigator.gpu.getPreferredCanvasFormat()
+    s.context.configure(browser.Object.{ device: device, format: s.format, alphaMode: "opaque" })
+    resources(s)
+    pipelines(s).then(|results: browser.Value| {
+        ready(s)
+    }, s.failed)
+}
+
+func main() {
+    let env = browser.Global()
+    let query = browser.New(env.URLSearchParams, env.location.search)
+    let s = browser.Object.{ canvas: element("frame"), plan: descriptor("graph"), steps: browser.Array(), slots: browser.Array(), shaders: browser.New(env.Map), buffers: browser.New(env.Map), samplers: browser.New(env.Map), views: browser.New(env.Map), submitted: 0, pending: 0, finished: 0, play: !query.has("paused") && !env.matchMedia("(prefers-reduced-motion: reduce)").matches }
+    let size = env.Number(query.get("size"))
+    if env.Number.isInteger(size) && size > 0 {
+        s.size = size
+    }
+    element("name").textContent = s.plan.name
+    env.document.title = s.plan.name + " · Selena"
+    element("retry").onclick = |e: browser.Value| {
+        env.location.reload()
+    }
+    s.failed = |err: browser.Value| {
+        stop(s, err.message || env.String(err))
+    }
+    env.addEventListener("pagehide", |e: browser.Value| {
+        if !e.persisted {
+            stop(s, "")
+        }
+    })
+    env.addEventListener("error", |e: browser.Value| {
+        stop(s, e.message)
+    })
+    env.addEventListener("unhandledrejection", |e: browser.Value| {
+        s.failed(e.reason)
+    })
+    if !env.navigator.gpu {
+        stop(s, "Open this file in a WebGPU browser, or serve it over HTTPS or localhost.")
+        return
+    }
+    s.count = env.Number(query.get("count"))
+    if !env.Number.isSafeInteger(s.count) || s.count < 0 || (s.count != 0 && !s.plan.gate) || (s.plan.gateLimit && s.count > s.plan.gateLimit) {
+        stop(s, "The instance count is outside this graph's range.")
+        return
+    }
+    let tasks = browser.Array(env.navigator.gpu.requestAdapter(browser.Object.{ powerPreference: "high-performance" }))
+    if element("motion") {
+        tasks.push(env.WebAssembly.instantiate(unpack("motion")))
+    }
+    env.Promise.all(tasks).then(|values: browser.Value| {
+        let adapter = values[0]
+        if !adapter {
+            stop(s, "No WebGPU adapter is available. Check hardware acceleration.")
+            return
+        }
+        if values.length > 1 {
+            s.motion = values[1].instance.exports
+        }
+        let options = browser.Object.{ label: s.plan.name }
+        s.vertexData = unpack("mesh-vertices")
+        s.indexData = unpack("mesh-indices")
+        if s.indexData {
+            let vertexBytes = (s.vertexData && s.vertexData.length) || 0
+            let bytes = env.Math.max(vertexBytes, s.indexData.length)
+            if bytes > adapter.limits.maxBufferSize || s.indexData.length > adapter.limits.maxStorageBufferBindingSize {
+                stop(s, "This mesh exceeds the adapter's buffer limits.")
+                return
+            }
+            options.requiredLimits = browser.Object.{ maxBufferSize: bytes, maxStorageBufferBindingSize: s.indexData.length }
+        }
+        let firstInstance = adapter.features.has("indirect-first-instance")
+        s.canvas.dataset.firstInstance = firstInstance
+        if element("draw-guard") && firstInstance {
+            options.requiredFeatures = browser.Array("indirect-first-instance")
+        }
+        adapter.requestDevice(options).then(|device: browser.Value| {
+            start(s, device)
+        }, s.failed)
+    }, s.failed)
+}

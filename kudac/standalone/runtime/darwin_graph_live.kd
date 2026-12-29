@@ -1,0 +1,261 @@
+pkg system
+
+// The command queue serializes history and intermediate targets. Each
+// in-flight command has private inputs, indirect validation flags, display
+// texture and feedback snapshot. Slot zero uses the original allocations.
+struct MetalFlight {
+    command: usize,
+    ticket: usize,
+    first: bool,
+    updates: [128]usize,
+    safe: [64]usize,
+    feedback: usize,
+}
+
+struct MetalSession {
+    handle: usize,
+    device: usize,
+    queue: usize,
+    window: usize,
+    graph: MetalGraph,
+    objects: MetalObjects,
+    dynamic: [128]usize,
+    count: usize,
+    frames: [3]MetalFlight,
+    slots: usize,
+    started: bool,
+    failed: bool,
+    release: usize,
+    drain: usize,
+    status: usize,
+    wait: usize,
+}
+
+// Try-lock only the addressed session. Busy callers can poll again without
+// a spin loop. Both handles and tickets use a never-recycled generation.
+var metalSessions: [8]MetalSession
+
+var metalSessionLocks: [8]i64
+
+var metalGenerations: [8]usize
+
+func metalUnlock(i: usize) {
+    atomic.store_i64(&mut metalSessionLocks[i], 0)
+}
+
+func metalReserve() -> usize {
+    for i in 0..metalSessions.len {
+        if atomic.cas_i64(&mut metalSessionLocks[i], 0, 1) {
+            if metalSessions[i].handle == 0 && metalGenerations[i] < 0x1fffffffffffffff {
+                return i
+            }
+            metalUnlock(i)
+        }
+    }
+    return metalSessions.len
+}
+
+func metalLock(handle: usize) -> !usize {
+    if handle == 0 {
+        fail 14
+    }
+    let i = handle % metalSessions.len
+    if !atomic.cas_i64(&mut metalSessionLocks[i], 0, 1) {
+        fail 13
+    }
+    if metalSessions[i].handle != handle {
+        metalUnlock(i)
+        fail 14
+    }
+    return i
+}
+
+func metalToken(i: usize) -> usize {
+    if metalGenerations[i] == 0x1fffffffffffffff {
+        return 0
+    }
+    metalGenerations[i] += 1
+    return metalGenerations[i] * metalSessions.len + i
+}
+
+func metalLiveDispose(s: &mut MetalSession) {
+    for i in 0..s.slots {
+        let f = &s.frames[i]
+        if f.command != 0 {
+            // Teardown is the only blocking session operation.
+            metalSend(f.command, s.wait, 0, 0, 0)
+            metalSend(f.command, s.release, 0, 0, 0)
+        }
+        if f.feedback != 0 {
+            metalSend(f.feedback, s.release, 0, 0, 0)
+        }
+        metalBuffersFree(f.updates[..], s.release)
+        metalBuffersFree(f.safe[..], s.release)
+    }
+    metalGraphRelease(&s.objects, s.release)
+    if s.queue != 0 {
+        metalSend(s.queue, s.release, 0, 0, 0)
+    }
+    if s.device != 0 {
+        metalSend(s.device, s.release, 0, 0, 0)
+    }
+    if s.window != 0 {
+        metalWindowDetach(s.window)
+    }
+    * s = MetalSession.{  }
+}
+
+func metalLiveBuffer(s: &MetalSession, size: usize) -> usize {
+    let buf = metalGet(s.device, "newBufferWithLength:options:", size, 0, 0)
+    if buf == 0 {
+        return 0
+    }
+    if metalGet(buf, "length", 0, 0, 0) < size || metalGet(buf, "contents", 0, 0, 0) == 0 {
+        metalSend(buf, s.release, 0, 0, 0)
+        return 0
+    }
+    return buf
+}
+
+func metalLiveStorage(s: &mut MetalSession) -> bool {
+    let g = &s.graph
+    for i in 0..s.slots {
+        let f = &mut s.frames[i]
+        if g.feedback != 0 {
+            f.feedback = metalLiveBuffer(s, 64)
+            if f.feedback == 0 {
+                return false
+            }
+        }
+        if i == 0 {
+            continue
+        }
+        for j in 0..s.count {
+            f.updates[j] = metalLiveBuffer(s, g.sizes[s.dynamic[j]])
+            if f.updates[j] == 0 {
+                return false
+            }
+        }
+        for j in 0..g.count {
+            let p = &g.passes[j]
+            if p.indirectCount != 0 {
+                f.safe[j] = metalLiveBuffer(s, g.sizes[p.arguments] + 4 * p.indirectCount)
+                if f.safe[j] == 0 {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+func metalLiveCreate(words: []u32, data: []u8, inputs: [][]u8, dynamicSlots: []u32, slots: usize, window: usize) -> !usize {
+    if slots < 1 || slots > 3 || dynamicSlots.len > 128 || words.len < 11 || words[1] > 2048 || words[2] > 2048 || words[3] != 1 || words[10] != 1 {
+        fail 1
+    }
+    let index = metalReserve()
+    if index == metalSessions.len {
+        fail 13
+    }
+    defer metalUnlock(index)
+    let s = &mut metalSessions[index]
+    errdefer metalLiveDispose(s)
+    let g = &mut s.graph
+    let size = 4 * (words[1] as usize) * (words[2] as usize)
+    if !metalGraphDecode(g, words, data, inputs, size, 0) {
+        fail 1
+    }
+    var last: usize = 1
+    for i in 0..dynamicSlots.len {
+        let slot = dynamicSlots[i] as usize
+        if slot <= last || slot >= g.buffers || slot == g.feedback || inputs[slot].len != g.sizes[slot] {
+            fail 9
+        }
+        s.dynamic[i] = slot
+        last = slot
+    }
+    s.count = dynamicSlots.len
+    s.slots = slots
+    s.release = metalMethod("release")
+    s.drain = metalMethod("drain")
+    s.status = metalMethod("status")
+    s.wait = metalMethod("waitUntilCompleted")
+    if s.release == 0 || s.drain == 0 || s.status == 0 || s.wait == 0 {
+        fail 3
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        fail 3
+    }
+    defer metalSend(pool, s.drain, 0, 0, 0)
+    if window != 0 {
+        if !metalWindowValid(window, g.width, g.height) {
+            fail 16
+        }
+        if !metalWindowAttach(window) {
+            fail 13
+        }
+        s.window = window
+        s.device = metalWindowDevice(window, g.width, g.height)
+        g.captures = 0
+        for i in 0..g.count {
+            g.passes[i].window = true
+        }
+    } else {
+        s.device = metalDevice()
+        g.captures = slots
+    }
+    s.queue = metalGet(s.device, "newCommandQueue", 0, 0, 0)
+    if s.device == 0 || s.queue == 0 {
+        fail 3
+    }
+    if !metalGraphBuffers(s.device, g, inputs, &mut s.objects) || !metalGraphTextures(s.device, g, inputs, &mut s.objects) {
+        fail 6
+    }
+    let rc = metalGraphPrograms(s.device, g, &mut s.objects, s.release)
+    if rc != 0 {
+        fail rc
+    }
+    if !metalLiveStorage(s) {
+        fail 6
+    }
+    // No source, packet or upload borrows may escape session creation.
+    g.guardCode = ""
+    for i in 0..g.count {
+        g.passes[i].code = ""
+        g.passes[i].entry = ""
+    }
+    s.handle = metalToken(index)
+    return s.handle
+}
+
+func gpu_graph_open(words: []u32, data: []u8, inputs: [][]u8, dynamicSlots: []u32, slots: usize) -> !usize {
+    return metalLiveCreate(words, data, inputs, dynamicSlots, slots, 0)?
+}
+
+func gpu_graph_window(words: []u32, data: []u8, inputs: [][]u8, dynamicSlots: []u32, slots: usize, window: usize) -> !usize {
+    if window == 0 {
+        fail 16
+    }
+    return metalLiveCreate(words, data, inputs, dynamicSlots, slots, window)?
+}
+
+func gpu_graph_close(handle: usize) -> i32 {
+    let locked = metalLock(handle)
+    if locked.err != 0 {
+        return locked.err
+    }
+    defer metalUnlock(locked.val)
+    let s = &mut metalSessions[locked.val]
+    if s.window != 0 && !metalWindowMain() {
+        return 16
+    }
+    let drain = s.drain
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, drain, 0, 0, 0)
+    metalLiveDispose(s)
+    return 0
+}

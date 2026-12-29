@@ -22,6 +22,8 @@ To look something up:
 | `std.csv` | Reads and writes CSV, with a separator of your choice |
 | `std.cbor` | Reads and writes CBOR in its deterministic form |
 | `std.base64` | Encodes and decodes Base64, with the usual alphabet or the one for addresses |
+| `std.hex` | Encodes, decodes and validates hexadecimal strings |
+| `std.uuid` | Generates, formats, parses and validates RFC 4122 UUID v4 values |
 | `std.wire` | Reads and writes binary integers and variable-length numbers, and checks CRC-32 |
 
 ### Collections, numbers and time
@@ -41,7 +43,8 @@ To look something up:
 
 | Module | What it does |
 | --- | --- |
-| `std.fs` | Lists, copies and removes folder trees, hashes files, and replaces a file in one step |
+| `std.fs` | Lists, copies and removes folder trees, hashes files, reads trimmed files, appends and replaces a file in one step |
+| `std.env` | Reads and parses environment variables with zero allocation |
 | `std.path` | Joins, cleans and splits paths |
 | `std.tar` | Reads tar archives |
 | `std.flate` | Unpacks gzip and DEFLATE data |
@@ -72,7 +75,7 @@ To look something up:
 | Module | What it does |
 | --- | --- |
 | `std.scene` | Describes a 3D scene in layers and resolves them |
-| `std.selena` | Prepares commands and buffers for GPU passes. The folder `selena/` adds shaders, solids and geometry. |
+| `std.selena` | Compiles shaders, builds solids and meshes, and runs [compute, draw and post passes on Metal](../docs/SELENA_GRAPHS.md#run-a-graph-on-metal). |
 | `std.space` | Positions and directions whose type names their space, so two spaces cannot be mixed |
 | `std.keyframes` | Values that change in straight lines between points in time |
 | `std.task` | Checks the frames of task journals, and adds up slices as a tree |
