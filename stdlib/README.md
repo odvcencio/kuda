@@ -74,7 +74,7 @@ To look something up:
 | Module | What it does |
 | --- | --- |
 | `std.scene` | Describes a 3D scene in layers and resolves them |
-| `std.selena` | Prepares commands and buffers for GPU passes. The folder `selena/` adds shaders, solids and geometry. |
+| `std.selena` | Compiles shaders, builds solids and meshes, and runs [compute, draw and post passes on Metal](../docs/SELENA_GRAPHS.md#run-a-graph-on-metal). |
 | `std.space` | Positions and directions whose type names their space, so two spaces cannot be mixed |
 | `std.keyframes` | Values that change in straight lines between points in time |
 | `std.task` | Checks the frames of task journals, and adds up slices as a tree |

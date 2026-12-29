@@ -1,0 +1,102 @@
+pkg graph_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+const (
+    depthGraph = """
+        graph DepthInput(size: uvec2) {
+            uniform view: probe
+            external map: textureDepth2d
+            external strip: texture2d(rgba8unorm) repeat
+            external edge: texture2d(rgba8unorm)
+            buffer words: feedback(u32, 16)
+            pass copy = compute probe.inspect(frame: view, bits: words, source: map) dispatch(tiles(5), tiles(2), 1)
+            pass draw = render probe(view, clipped: edge, wrapped: strip, atlas: map) -> color(swapchain)
+        }
+        """
+    depthShader = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) textureDepth2d source;
+            @group(0) @binding(2) storage read_write bits: [16]u32;
+            @workgroup(1) kernel inspect(gid: global_invocation_id) {
+                if gid.x < 4u && gid.y < 4u {
+                    bits[gid.y * 4u + gid.x] = floatBits(load(source, gid.x, gid.y));
+                }
+            }
+        }
+        material Probe kind screen {
+            param atlas: textureDepth2d
+            param wrapped: texture2d
+            param clipped: texture2d
+            surface(screen) -> color {
+                let uv = vec2(1.25, 0.5)
+                var blue = 0.0
+                if sampleDepth(atlas, screen.uv) > 0.5 { blue = 1.0 }
+                return vec3(sample(wrapped, uv).r, sample(clipped, uv).g, blue)
+            }
+        }
+        """
+)
+
+// A 16 by 8 viewport dispatches four by four groups. Each group copies
+// one depth texel into feedback without converting its floating-point bits.
+func importedDepth(submit: bool) -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    let shaders = [selena.GraphShader.{ alias: "probe", source: depthShader }]
+    guard link(&mut f, depthGraph, shaders[..]) else {
+        return false
+    }
+    var depth: [64]u8
+    var writer = wire.NewByteWriter(depth[..])
+    for i in 0..16 {
+        guard wire.WriteF32LE(&mut writer, ((i + 1) as f32) / 16.0f32) else {
+            return false
+        }
+    }
+    // At u = 1.25 repeat sees the red texel and clamp sees the green one.
+    let strip: [8]u8 = [255, 0, 0, 255, 0, 255, 0, 255]
+    var inputs = [selena.GraphBinding.{ name: "map", bytes: depth[..], width: 4, height: 4 }, selena.GraphBinding.{ name: "strip", bytes: strip[..], width: 2, height: 1 }, selena.GraphBinding.{ name: "edge", bytes: strip[..], width: 2, height: 1 }]
+    let frame = selena.GraphFrame.{ width: width, height: height }
+    if !submit {
+        if selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], bytes, 64) != 0 {
+            return false
+        }
+        inputs[0].bytes = depth[..63]
+        return selena.CheckGraphFrame(&f.program, f.code[..], &frame, inputs[..], bytes, 64) == selena.GraphBindings
+    }
+    var image: [bytes]u8
+    var words: [64]u8
+    let result = selena.RenderGraphWithFeedback(&f.program, f.code[..], &frame, inputs[..], image[..], words[..])
+    if result.err != 0 {
+        eprintln("DepthInput: {}", selena.GraphMessage(result.err))
+        return false
+    }
+    for i in 0..depth.len {
+        if words[i] != depth[i] {
+            eprintln("Depth byte {} expected {}, got {}", i, depth[i], words[i])
+            return false
+        }
+    }
+    for y in 0..height {
+        let blue: u8 = if y < height / 2 {
+            0
+        } else {
+            255
+        }
+        for x in 0..width {
+            if !pixel(image[..], x, y, 255, 255, blue) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+test "imported depth requires four bytes per texel" {
+    assert(importedDepth(false))
+}

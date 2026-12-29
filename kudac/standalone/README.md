@@ -111,6 +111,24 @@ The build writes the shaders as WGSL and Metal, and `plan.json` with the order o
 
 `./bin/kuda run examples/selena/compile` compiles one material. `examples/selena/dispatch` runs a compute shader on Metal, in a build for Apple Silicon.
 
+## Render a Selena graph
+
+The Linux archive can check the graph and build a native Apple Silicon
+executable without an Apple SDK.
+
+```sh
+./bin/kuda test examples/selena/graph_tests
+./bin/kuda test examples/selena/metal
+./bin/kuda build --platform=darwin/arm64 -o brooch examples/selena/metal
+```
+
+On an Apple Silicon Mac, run `./brooch brooch.png --verify` from a directory
+containing `examples/selena/metal` and choose a new PNG filename. With a
+native Mac compiler, `kuda run examples/selena/metal -- brooch.png --verify`
+builds and runs the same scene. The GPU places eight meshes, draws them into
+a shadow map and an HDR texture, then resolves and tone maps the image.
+The archive includes the full example and `docs/SELENA_GRAPHS.md`.
+
 ## Compile arithmetic for NVIDIA GPUs
 
 `--target=ptx` compiles functions that compute one array element at a time to PTX, the assembly language of NVIDIA GPUs. The output is PTX 6.5 for `sm_75` and later. The build does not need CUDA. Your host program loads the file through the CUDA driver.
