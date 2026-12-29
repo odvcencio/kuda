@@ -3503,7 +3503,7 @@ entries and waits for the first result.
 | Operation | With `--io=uring` |
 |---|---|
 | `net.read`, `net.write`, `net.accept` and their forms with a time limit | An operation of the ring. In a task that has called `net.poll`, a plain call first, because the descriptor is ready |
-| `net.dial`, `net.udp_recv_from` | The wait is an operation of the ring |
+| `net.dial`, `net.udp_recv_from` | The wait is an operation of the ring (`ppoll` under a descriptor lease via `fdWait`) |
 | `net.poll` | `ppoll`, which also watches the ring |
 | `fs.pread` | A plain call for bytes in memory, the ring for the disk |
 | `fs.fsync`, `fs.sync_dir` | An operation of the ring |
@@ -3520,8 +3520,9 @@ rings, and the build prints a note.
   `ulimit -v` the program goes on with fewer tasks.
 - `net.listen` asks for a queue of 4,096 connections, not 128. The kernel
   lowers that to `net.core.somaxconn`.
-- `net.close` ends the operations of other tasks on that descriptor with error
-  9, waiting until any active descriptor lease ends before recycling the number.
+- `net.close` ends matching ring operations with error 9 and `net.poll` waits
+  with `POLLNVAL`, waiting until active descriptor leases and cross-worker
+  waiters finish before recycling the number.
 - After a program ends, the kernel needs some milliseconds to free its ports.
   `net.listen` therefore tries for 100 ms before it reports error 98 (address
   in use).
@@ -3568,8 +3569,6 @@ ls -l /proc/<pid>/fd | grep io_uring
 
 - `net.poll` still takes at most 256 descriptors, and a program that uses it
   for its connections gains little. Write one task for each connection.
-- `net.poll` in one task does not see that a task on another thread closes a
-  descriptor. It returns at its time limit.
 - A task that computes without waiting keeps its thread, as before.
 
 To test programs built with the flag, run this suite. It compares each program
