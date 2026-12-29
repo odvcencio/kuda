@@ -1,9 +1,13 @@
 pkg main
 
+import std.mldsa
+
 // build --seal. Every system call in a program comes from this compiler,
 // so it can list them. A sealed program gives that list to the kernel as a
 // seccomp filter before main runs. Any other call kills the process.
 var sealing: bool
+
+var sealSignKey: str
 
 var seccompOnly: bool
 
@@ -710,9 +714,22 @@ func resolveSealDenies() -> bool {
     return true
 }
 
-func sealReady() -> bool {
+func sealSignKeyOption(path: str) -> bool uses /io/stderr:wo {
+    if path == "" {
+        eprintln("--sign-key: missing key file path")
+        return false
+    }
+    sealSignKey = path
+    return true
+}
+
+func sealReady() -> bool uses /fs:ro, /io/stderr:wo {
     if (tightened || explicitSealPaths) && !sealing {
         eprintln("--seal-deny, --seal-ro and --seal-rw need --seal")
+        return false
+    }
+    if sealSignKey != "" && !sealing {
+        eprintln("--sign-key needs --seal or --seal=strict")
         return false
     }
     if seccompOnly && explicitSealPaths {
@@ -725,7 +742,68 @@ func sealReady() -> bool {
     if tightened && !resolveSealDenies() {
         return false
     }
+    if sealSignKey != "" && !mod_load_keyfile(sealSignKey) {
+        return false
+    }
     return true
+}
+
+func sealBuildSigMsg(shaHex: []u8, mut out: []mut u8) -> bool {
+    if shaHex.len != 64 || out.len != SealSigMsgPrefix.len + 64 {
+        return false
+    }
+    let prefix = SealSigMsgPrefix.bytes()
+    for i in 0..prefix.len {
+        out[i] = prefix[i]
+    }
+    for i in 0..64 {
+        out[prefix.len + i] = shaHex[i]
+    }
+    return true
+}
+
+func sealSignHash(digestHex: []u8) {
+    var sigMsg: [77]u8
+    if !sealBuildSigMsg(digestHex, sigMsg[..]) {
+        problem("--seal: malformed digest for signing")
+    }
+    if !mldsa.MlDsa65SignDeterministic(mod_sk[..], sigMsg[..], SealSigContext.bytes(), mod_sig[..]) {
+        problem("--seal: ML-DSA-65 signing failed")
+    }
+    mod_hex_encode(mod_pk[..], mod_hex_pk[..])
+    mod_hex_encode(mod_sig[..], mod_hex_sig[..])
+}
+
+func sealVerifySignature(shaHex: str, signerPkHex: str, sigHex: str, pubkeyArg: str) -> str {
+    if !mod_hex_decode(signerPkHex, mod_pk[..]) {
+        return "invalid signer_pubkey hex in .kuda.seal receipt"
+    }
+    if !mod_hex_decode(sigHex, mod_sig[..]) {
+        return "invalid seal_signature hex in .kuda.seal receipt"
+    }
+    var useOverride = false
+    if pubkeyArg != "" {
+        useOverride = true
+        if !mod_hex_decode(pubkeyArg, mod_override_pk[..]) {
+            return "invalid --pubkey hex"
+        }
+        if !mod_str_eq_bytes(mod_pk[..].as_str(), mod_override_pk[..].as_str()) {
+            return "signer_pubkey mismatch against --pubkey"
+        }
+    }
+    var sigMsg: [77]u8
+    if !sealBuildSigMsg(shaHex.bytes(), sigMsg[..]) {
+        return "malformed seal_sha256 digest"
+    }
+    let verifyPk = if useOverride {
+        mod_override_pk[..]
+    } else {
+        mod_pk[..]
+    }
+    if !mldsa.MlDsa65Verify(verifyPk, sigMsg[..], SealSigContext.bytes(), mod_sig[..]) {
+        return "ML-DSA-65 signature verification failed"
+    }
+    return ""
 }
 
 func declaresNet() -> bool {
@@ -1333,6 +1411,50 @@ func appendCalls(list: []bool) {
     }
 }
 
+func appendVerification() {
+    let ctVerified = !((counting || taping) && ctHasAttr)
+    let rtVerified = !(taping && realtimed)
+    var ctFuncs: usize = 0
+    var rtFuncs: usize = 0
+    var maxStack: usize = 0
+    var mirTotal: usize = 0
+    var mirThrough: usize = 0
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        if ctVerified && constantTimeAt(d) != 0 && ctFailKind[f] == CtPass {
+            ctFuncs += 1
+        }
+        if rtVerified && realtimeAt(d) != 0 {
+            rtFuncs += 1
+        }
+        let s = facts[f].stack
+        if s != Active && s != Unbounded && s > maxStack {
+            maxStack = s
+        }
+        if decls[d].body != 0 && !codeless(f) {
+            mirTotal += 1
+            if mirDone[f] {
+                mirThrough += 1
+            }
+        }
+    }
+    appendText(",\n  \"verification\": {\"constant_time_funcs\": ")
+    appendNumber(ctFuncs)
+    appendText(", \"constant_time_verified\": ")
+    appendBool(ctVerified)
+    appendText(", \"realtime_funcs\": ")
+    appendNumber(rtFuncs)
+    appendText(", \"realtime_verified\": ")
+    appendBool(rtVerified)
+    appendText(", \"max_stack_bytes\": ")
+    appendNumber(maxStack)
+    appendText(", \"mir_coverage\": \"")
+    appendNumber(mirThrough)
+    appendText("/")
+    appendNumber(mirTotal)
+    appendText("\"}")
+}
+
 // The manifest, a file beside the program.
 func sealText() -> []u8 {
     let start = written
@@ -1391,6 +1513,7 @@ func sealText() -> []u8 {
     if strictSeal {
         appendCapabilities()
     }
+    appendVerification()
     ringManifest()
     if taping {
         // Say that this file describes a tape build, not the program that ships.
