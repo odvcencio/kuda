@@ -179,6 +179,43 @@ Compare ordinary fields with `Changes`. Combine that result with
 deformation, rendering and any collision surface that follows the pose.
 `SameGeometry` still allows instances to share their rest mesh.
 
+### Compile a shader with std.selena
+
+Save this source as `glaze.sel` and run `kuda check glaze.sel`.
+
+```selena
+material Glaze {
+    param absorption: vec3 = vec3(0.125, 0.5, 1.0)
+    surface(geo) -> color {
+        return volumeTransmittance(absorption, 0.5)
+    }
+}
+```
+
+`kuda build -o glaze glaze.sel` creates a new directory. It writes
+`render.wgsl`, `render.metal`, the uniform block in `defaults.bin` and
+`plan.json` with the bindings, entry points and layout. A compute stage
+adds `compute.wgsl` and `compute.metal`. Use `kuda selena --wgsl glaze.sel`
+or `kuda selena --metal glaze.sel` to inspect a stage. Pass `--compute` to
+select the compute stage of a mixed file, or `--material Glaze` to choose a
+material by name. The compiler emits source. Compile and validate it with
+the target graphics API before using it on a device.
+
+To compile a string in memory, see the [Kuda example](../examples/selena/compile/main.kd).
+`selena.CompileShader(source, material, &mut out)` accepts a caller-owned
+`selena.ShaderOutput` and needs no file or process capabilities. Use the
+prefix lengths below. Reusing the output clears every length on failure.
+The diagnostic is in `out.line` and `out.message[0..out.messageBytes]`.
+
+| Buffer | Number of valid bytes |
+| --- | --- |
+| `renderWGSL` | `renderBytes` |
+| `renderMetal` | `metalBytes` |
+| `computeWGSL` | `computeBytes` |
+| `computeMetal` | `kernelBytes` |
+| `plan` | `planBytes` |
+| `defaults` | `defaultBytes` |
+
 ### Generate and measure a solid with std.selena
 
 Describe dimensions and positions in integer micrometres. Use `TurnPlan` for

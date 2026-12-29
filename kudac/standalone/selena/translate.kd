@@ -1,0 +1,143 @@
+pkg selena_compiler
+
+import std.wire
+
+func translate(p: &mut Parser, compute: &mut Code, render: &mut Code, kernel: &mut Code, vertex: &mut Code) -> bool {
+    p.line = 1
+    advance(p)
+    if take(p, "compute") {
+        var metal: Parser
+        metal.src = p.src
+        metal.shader.metal = true
+        metal.at = p.at
+        metal.tok = p.tok
+        metal.line = p.line
+        if !computeBlock(p, compute) {
+            return false
+        }
+        if !computeBlock(&mut metal, kernel) {
+            p.bad = metal.bad
+            p.badLine = metal.badLine
+            p.problem = metal.problem
+            return false
+        }
+    }
+    if p.shader.dispatches > 0 && p.tok == "" {
+        if p.problem != "" {
+            return false
+        }
+        if p.requested != "" {
+            p.tok = p.requested
+            return diagnose(p, "declared material for --material")
+        }
+        p.shader.kind = "compute"
+        // A standalone kernel owns only its declared bindings. Slot zero
+        // may be storage, or a uniform unrelated to a render transform.
+        if p.shader.bindings > 0 && p.shader.buffers[0].kind == "uniform" {
+            p.shader.uniformBytes = p.shader.buffers[0].minimum
+        }
+    } else if !materialBlock(p, render, vertex, compute, kernel) {
+        return diagnose(p, "end of source")
+    }
+    if compute.n >= compute.data.len || render.n >= render.data.len || kernel.n >= kernel.data.len || vertex.n >= vertex.data.len {
+        return diagnose(p, "smaller shader")
+    }
+    return true
+}
+
+// One caller-owned workspace, shared by the CLI and std.selena. On failure
+// every output length is zero. No compiled text borrows from the input.
+struct ShaderOutput {
+    renderWGSL: [65536]u8,
+    renderMetal: [65536]u8,
+    computeWGSL: [65536]u8,
+    computeMetal: [65536]u8,
+    plan: [196608]u8,
+    defaults: [16384]u8,
+    message: [512]u8,
+    renderBytes: usize,
+    metalBytes: usize,
+    computeBytes: usize,
+    kernelBytes: usize,
+    planBytes: usize,
+    defaultBytes: usize,
+    messageBytes: usize,
+    line: usize,
+}
+
+func shaderError(out: &mut ShaderOutput, line: usize, problem: str, token: str) -> bool {
+    var errorText = Code.{ data: out.message[..] }
+    put(&mut errorText, problem)
+    if token != "" {
+        put(&mut errorText, " near '")
+        if token.len > 128 {
+            put(&mut errorText, str.slice(token, 0, 128))
+            put(&mut errorText, "...")
+        } else {
+            put(&mut errorText, token)
+        }
+        put(&mut errorText, "'")
+    }
+    out.line = line
+    out.messageBytes = errorText.n
+    return false
+}
+
+func packDefaults(s: &Shader, mut data: []mut u8) -> bool {
+    if s.uniformBytes > data.len {
+        return false
+    }
+    for i in 0..s.uniformBytes {
+        data[i] = 0
+    }
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        if !f.initialized {
+            continue
+        }
+        for j in 0..widthOf(f.ty) {
+            let at = componentOffset(&f, j)
+            if at > s.uniformBytes {
+                return false
+            }
+            var writer = wire.NewByteWriter(data[at..s.uniformBytes])
+            if !wire.WriteF32LE(&mut writer, f.value[j]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func Compile(src: str, material: str, out: &mut ShaderOutput) -> bool {
+    out.renderBytes = 0
+    out.metalBytes = 0
+    out.computeBytes = 0
+    out.kernelBytes = 0
+    out.planBytes = 0
+    out.defaultBytes = 0
+    out.messageBytes = 0
+    out.line = 0
+    var parser: Parser
+    parser.src = src
+    parser.requested = material
+    var render = Code.{ data: out.renderWGSL[..] }
+    var vertex = Code.{ data: out.renderMetal[..] }
+    var compute = Code.{ data: out.computeWGSL[..] }
+    var kernel = Code.{ data: out.computeMetal[..] }
+    guard translate(&mut parser, &mut compute, &mut render, &mut kernel, &mut vertex) else {
+        return shaderError(out, parser.badLine, parser.problem, parser.bad)
+    }
+    var json = Code.{ data: out.plan[..] }
+    plan(&mut json, &parser.shader, out.computeWGSL[0..compute.n], out.renderWGSL[0..render.n])
+    guard json.n < out.plan.len && packDefaults(&parser.shader, out.defaults[..]) else {
+        return shaderError(out, 0, "shader plan or uniform block exceeds capacity", "")
+    }
+    out.renderBytes = render.n
+    out.metalBytes = vertex.n
+    out.computeBytes = compute.n
+    out.kernelBytes = kernel.n
+    out.planBytes = json.n
+    out.defaultBytes = parser.shader.uniformBytes
+    return true
+}

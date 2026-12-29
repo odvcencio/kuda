@@ -1,0 +1,119 @@
+pkg selena_compiler
+
+// Keep the functions in dependency order. Selena type checks these bodies
+// and emits only the called subset for each render or compute stage.
+func volumeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> bool {
+    let extinction = """
+        volumeExtinction(absorption: vec3, scattering: vec3, density: float) -> vec3 {
+            return (max(absorption,vec3(0.0))+max(scattering,vec3(0.0)))*max(density,0.0)
+        }
+        """
+    let transmission = """
+        volumeTransmittance(sigmaT: vec3, d: float) -> vec3 {
+            return exp(-max(sigmaT,vec3(0.0))*max(d,0.0))
+        }
+        """
+    // Avoid subtracting two nearly equal floats in optically thin cells.
+    let path = """
+        selVolumePath(rate: float, d: float) -> float {
+            let x = rate*d
+            if x < 0.05 {
+                return d*(1.0-x*(0.5-x*(0.166666667-x*(0.041666667-x*0.008333333))))
+            }
+            return (1.0-exp(-x))/rate
+        }
+        """
+    let source = """
+        volumeSource(sigmaT: vec3, source: vec3, d: float) -> vec3 {
+            let s = max(sigmaT,vec3(0.0))
+            let t = max(d,0.0)
+            return source*vec3(selVolumePath(s.x,t),selVolumePath(s.y,t),selVolumePath(s.z,t))
+        }
+        """
+    let composite = """
+        volumeComposite(color: vec3, sigmaT: vec3, source: vec3, mediumDepth: float, surfaceDepth: float) -> vec3 {
+            let d = min(mediumDepth,surfaceDepth)
+            return volumeSource(sigmaT,source,d)+volumeTransmittance(sigmaT,d)*color
+        }
+        """
+    // A uniform channel choice gives a continuous density inside the
+    // segment and a discrete escape probability at its endpoint.
+    let flight = """
+        sampleFreeFlight(sigmaT: vec3, limit: float, xi: vec2) -> vec3 {
+            let s = max(sigmaT,vec3(0.0))
+            let d = max(0.0,limit)
+            var rate = s.x
+            if xi.x >= 0.333333333 { rate = s.y }
+            if xi.x >= 0.666666667 { rate = s.z }
+            let u = clamp(xi.y,0.0,0.99999994)
+            var depth = -log(1.0-u)
+            if u < 0.01 { depth = u*(1.0+u*(0.5+u*(0.333333333+0.25*u))) }
+            if rate > 0.0 && depth < rate*d {
+                let t = depth/rate
+                let pdf = dot(s*volumeTransmittance(s,t),vec3(0.333333333))
+                return vec3(t,pdf,1.0)
+            }
+            return vec3(d,dot(volumeTransmittance(s,d),vec3(0.333333333)),0.0)
+        }
+        """
+    let ratio = """
+        volumeRatio(sigmaT: vec3, majorant: float) -> vec3 {
+            let s = max(sigmaT,vec3(0.0))
+            if majorant < max(s.x,max(s.y,s.z)) { return vec3(-1.0) }
+            if majorant == 0.0 { return vec3(1.0) }
+            return vec3(1.0)-s/majorant
+        }
+        """
+    let phase = """
+        phaseHG(cosTheta: float, g: float) -> float {
+            let a = min(abs(g),0.999)
+            let c = sign(g)*clamp(cosTheta,-1.0,1.0)
+            let d = (1.0-a)*(1.0-a)+2.0*a*(1.0-c)
+            return (1.0-a)*(1.0+a)/(12.56637061*d*sqrt(d))
+        }
+        """
+    // Factor 1 +/- cos(theta) to avoid dividing by g at isotropy.
+    let scatter = """
+        sampleHG(forward: vec3, g: float, xi: vec2) -> vec4 {
+            if dot(forward,forward) == 0.0 { return vec4(0.0) }
+            let n = normalize(forward)
+            var axis = vec3(0.0,0.0,1.0)
+            if abs(n.z) > 0.8 { axis = vec3(1.0,0.0,0.0) }
+            let t = normalize(cross(n,axis))
+            let u = saturate(xi.x)
+            let a = clamp(g,-0.999,0.999)
+            let lo = (1.0-a)*(1.0-a)*(1.0-u)*(1.0+a*u)
+            let hi = (1.0+a)*(1.0+a)*u*(1.0-a*(1.0-u))
+            let phi = 6.28318531*xi.y
+            let radial = t*cos(phi)+cross(n,t)*sin(phi)
+            let l = normalize(n*(hi-lo)+radial*(2.0*sqrt(hi*lo)))
+            return vec4(l,phaseHG(dot(n,l),a))
+        }
+        """
+    let defs = [extinction, transmission, path, source, composite, flight, ratio, phase, scatter]
+    let selected = librarySelection(scope, defs[..])
+    for i in 0..defs.len {
+        if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func volumeChecks() -> bool {
+    let scene = """
+        material Mist {
+            surface(geo) -> color {
+                let s = volumeExtinction(vec3(0.1),vec3(0.4),0.8)
+                let e = sampleFreeFlight(s,3.0,geo.uv)
+                let l = sampleHG(vec3(0.0,0.0,1.0),0.45,geo.uv)
+                let tr = volumeRatio(s,0.6)
+                return volumeComposite(tr,s,l.xyz*e.y,3.0,e.x)
+            }
+        }
+        """
+    let one = "material Fog { surface(g) -> color { return vec3(phaseHG(1.0,0.0)) } }"
+    let bad = "material Fog { surface(g) -> color { return volumeSource(g.uv,vec3(1),0.5) } }"
+    let own = "fn phaseHG(a: float) -> float { return a } material F { surface(g) -> color { return vec3(phaseHG(0.5)) } }"
+    return sample(scene, false, 12288, "fn selVolumePath(", "fiberScatter") && sample(scene, true, 12288, "float4 sampleHG(", "selFiber") && sample(one, false, 4096, "fn phaseHG(", "volumeSource") && sample(own, false, 4096, "fn phaseHG(v_a", "v_cosTheta") && sample(bad, true, 4096, "", "")
+}

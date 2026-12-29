@@ -1,0 +1,151 @@
+pkg main
+
+import (
+    selena_compiler as shader
+    std.path
+)
+
+// Only a source operand selects the shader driver. Output paths and embedded
+// assets ending in .sel are also valid inputs to a normal Kuda build.
+func shaderCommand(id: usize) -> bool {
+    let name = commands[id].name
+    if name == "selena" {
+        return true
+    }
+    if name != "check" && name != "build" {
+        return false
+    }
+    var i: usize = 2
+    while i < os.argc() {
+        let s = os.argv(i)
+        i += 1
+        if s.starts_with("-") {
+            if knownFlag(id, s) == 2 {
+                i += 1
+            }
+            continue
+        }
+        return suffix(s, ".sel")
+    }
+    return false
+}
+
+func shaderFile(dir: str, file: str, data: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    if data.len == 0 {
+        return true
+    }
+    var buf: [4096]u8
+    let full = path.JoinInto(dir.bytes(), file.bytes(), buf[..]) ?? b""
+    if full.len > 0 {
+        let saved = fs.write_file(full.as_str(), data)
+        if saved.err == 0 && saved.val == data.len {
+            return true
+        }
+    }
+    eprintln("could not write {}/{}", dir, file)
+    return false
+}
+
+func saveShader(dir: str, s: &shader.ShaderOutput) -> bool uses /fs:rw, /io/stderr:wo {
+    if fs.exists(dir) || fs.mkdir_all(dir).err != 0 {
+        eprintln("choose a new output directory for the shader, got '{}'", dir)
+        return false
+    }
+    // Consumers can use plan.json as the completion marker.
+    return shaderFile(dir, "compute.wgsl", s.computeWGSL[0..s.computeBytes]) && shaderFile(dir, "compute.metal", s.computeMetal[0..s.kernelBytes]) && shaderFile(dir, "render.wgsl", s.renderWGSL[0..s.renderBytes]) && shaderFile(dir, "render.metal", s.renderMetal[0..s.metalBytes]) && shaderFile(dir, "defaults.bin", s.defaults[0..s.defaultBytes]) && shaderFile(dir, "plan.json", s.plan[0..s.planBytes])
+}
+
+func showShader(s: &shader.ShaderOutput, target: str, compute: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if compute || s.renderBytes == 0 {
+        if s.computeBytes == 0 {
+            eprintln("shader has no compute stage")
+            return 1
+        }
+        if target == "--metal" {
+            print("{}", s.computeMetal[0..s.kernelBytes].as_str())
+        } else {
+            print("{}", s.computeWGSL[0..s.computeBytes].as_str())
+        }
+    } else if target == "--metal" {
+        print("{}", s.renderMetal[0..s.metalBytes].as_str())
+    } else {
+        print("{}", s.renderWGSL[0..s.renderBytes].as_str())
+    }
+    return 0
+}
+
+func compileShader(id: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let argc = os.argc()
+    let command = commands[id].name
+    if command == "selena" && argc == 3 && os.argv(2) == "--self-test" {
+        if !shader.selfTest() {
+            eprintln("Selena self-test failed")
+            return 1
+        }
+        println("Selena self-test passed")
+        return 0
+    }
+    var source = ""
+    var target = if command == "check" {
+        "--check"
+    } else {
+        ""
+    }
+    var compute = false
+    var dir = ""
+    var material = ""
+    var i: usize = 2
+    while i < argc {
+        let arg = os.argv(i)
+        i += 1
+        if (arg == "-o" || arg == "--material") && i < argc {
+            let value = os.argv(i)
+            i += 1
+            if value == "" || value.starts_with("-") {
+                return usageOf(id)
+            }
+            if arg == "-o" && dir == "" {
+                dir = value
+            } else if arg == "--material" && material == "" {
+                material = value
+            } else {
+                return usageOf(id)
+            }
+        } else if (arg == "--wgsl" || arg == "--metal" || arg == "--check") && target == "" {
+            target = arg
+        } else if arg == "--compute" && !compute {
+            compute = true
+        } else if arg == "--no-cache" {
+            continue
+        } else if !arg.starts_with("-") && source == "" && suffix(arg, ".sel") {
+            source = arg
+        } else {
+            return usageOf(id)
+        }
+    }
+    if source == "" || (target == "") == (dir == "") || (compute && target != "--wgsl" && target != "--metal") {
+        return usageOf(id)
+    }
+    let data = fs.mmap_ro(source)
+    if data.err != 0 {
+        eprintln("cannot read shader '{}'", source)
+        return 1
+    }
+    defer fs.munmap(data.val)
+    var result: shader.ShaderOutput
+    guard shader.Compile(data.val.as_str(), material, &mut result) else {
+        eprintln("{}:{}: {}", source, result.line, result.message[0..result.messageBytes].as_str())
+        return 1
+    }
+    if target == "--check" {
+        println("check passed (Selena shader)")
+        return 0
+    }
+    if dir != "" {
+        if !saveShader(dir, &result) {
+            return 1
+        }
+        return 0
+    }
+    return showShader(&result, target, compute)
+}

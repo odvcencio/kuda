@@ -1,0 +1,95 @@
+pkg selena_compiler
+
+// Compact radial blends on two staggered grids. Keep the same hash, basis,
+// derivative convention and frequency window as std.selena.FieldNoise.
+func fractalFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> bool {
+    let defs = ["""
+        selNoisePlane(cell: vec3, seed: u32) -> vec4 {
+            let a = (u32(cell.x) & 65535u)*1924867219u
+            let b = (u32(cell.y) & 65535u)*1274126177u
+            let c = (u32(cell.z) & 65535u)*277803737u
+            let key = (seed ^ a ^ b ^ c)+1640531527u
+            let u = (key ^ (key >> 15u))*2246822519u
+            let v = (u ^ (u >> 13u))*3266489917u
+            let word = v ^ (v >> 16u)
+            let slope = vec3(float((word >> 8u) & 255u),float((word >> 16u) & 255u),float(word >> 24u))
+            return vec4((slope-vec3(127.5))*0.0029296875,(float(word & 255u)-127.5)*0.00390625)
+        }
+        """, """
+        selNoiseBasis(p: vec3, seed: u32) -> vec4 {
+            let whole = floor(p)
+            let local = p-whole
+            let key = whole-floor(whole*0.0000152587890625)*65536.0+vec3(65536.0)
+            var numerator = vec4(0.0)
+            var denominator = vec4(0.0)
+            for (var layer = 0u; layer < 2u; layer += 1u) {
+                let shift = 0.5*float(layer)
+                let center = floor(local+vec3(0.5-shift))
+                let delta = local-(center+vec3(shift))
+                let ray = 2.0*step(vec3(0.0),delta)-vec3(1.0)
+                for (var tap = 0u; tap < 4u; tap += 1u) {
+                    var offset = vec3(0.0)
+                    if tap == 1u { offset = vec3(ray.x,0.0,0.0) }
+                    if tap == 2u { offset = vec3(0.0,ray.y,0.0) }
+                    if tap == 3u { offset = vec3(0.0,0.0,ray.z) }
+                    let r = delta-offset
+                    let t = 0.5-dot(r,r)
+                    if t > 0.0 {
+                        let h = selNoisePlane(key+center+offset,seed+layer*1597334677u)
+                        let weight = vec4(-6.0*t*t*r,t*t*t)
+                        denominator += weight
+                        numerator += weight*(h.w+dot(r,h.xyz))+vec4(h.xyz*weight.w,0.0)
+                    }
+                }
+            }
+            let value = numerator.w/denominator.w
+            return vec4((numerator.xyz-value*denominator.xyz)/denominator.w,value)
+        }
+        """, "fieldNoise(p: vec3, seed: u32) -> vec4 { return selNoiseBasis(p,seed) }", """
+        selFractalLayers(p: vec3, seed: u32, octaves: u32, lacunarity: float, gain: float, footprint: float, ridged: bool) -> vec4 {
+            if octaves == 0u || abs(footprint) >= 0.5 { return vec4(0.0) }
+            let layers = min(octaves,16u)
+            let stepSize = clamp(lacunarity,1.0,8.0)
+            let falloff = saturate(gain)
+            var frequency = 1.0
+            var amplitude = 1.0
+            var norm = 0.0
+            var result = vec4(0.0)
+            for (var i = 0u; i < layers; i += 1u) {
+                if amplitude == 0.0 { break }
+                norm += amplitude
+                let span = abs(footprint)*frequency
+                if span < 0.5 {
+                    let offset = float(i)*vec3(0.1875,0.6875,0.3125)
+                    let noise = selNoiseBasis(p*frequency+offset,seed+i*1013904223u)
+                    var field = noise
+                    if ridged {
+                        let radial = sqrt(noise.w*noise.w+0.0009765625)
+                        let peak = 1.03125-radial
+                        field = vec4(noise.xyz*(-2.0*peak*noise.w/radial),peak*peak)
+                    }
+                    let weight = amplitude*(1.0-smoothstep(0.25,0.5,span))
+                    result += vec4(field.xyz*frequency,field.w)*weight
+                }
+                frequency *= stepSize
+                amplitude *= falloff
+            }
+            return result/norm
+        }
+        """, "fieldFractal(p: vec3, seed: u32, octaves: u32, lacunarity: float, gain: float, footprint: float) -> vec4 { return selFractalLayers(p,seed,octaves,lacunarity,gain,footprint,false) }", "fieldRidged(p: vec3, seed: u32, octaves: u32, lacunarity: float, gain: float, footprint: float) -> vec4 { return selFractalLayers(p,seed,octaves,lacunarity,gain,footprint,true) }"]
+    let selected = librarySelection(scope, defs[..])
+    for i in 0..defs.len {
+        if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func fractalChecks() -> bool {
+    let single = "material Noise { surface(g) -> color { return fieldNoise(g.worldNormal,18u).xyz } }"
+    let layers = "material Rings { surface(g) -> color { let p = vec3(g.uv,0.5) return fieldFractal(p,4u,7u,2.0,0.6,0.1).xyz + fieldRidged(p,3u,4u,1.8,0.55,0.03).xyz } }"
+    let bad = "material Invalid { surface(g) -> color { return fieldNoise(g.worldNormal,1.0).xyz } }"
+    let badCount = "material Invalid { surface(g) -> color { return fieldFractal(g.worldNormal,1u,4.0,2.0,0.5,0.0).xyz } }"
+    return sample(single, false, 12288, "fn selNoiseBasis(", "selFractalLayers(") && sample(single, true, 12288, "float4 selNoisePlane(", "selFractalLayers(") && sample(layers, false, 12288, "fn fieldRidged(", "fn fieldNoise(") && sample(layers, true, 12288, "float4 fieldFractal(", "float4 fieldNoise(") && sample(bad, false, 4096, "", "") && sample(badCount, true, 4096, "", "")
+}

@@ -250,8 +250,20 @@ names[..], out[..]) resolves all requested channels and ordinary fields together
 Combine WeightChanges(&a, &b) per channel with Changes for the ordinary fields.
 A deformation can reuse the same rest mesh.
 
-<!-- topic: std.selena | Generate solids, measure mass properties and encode GPU commands. -->
+<!-- topic: std.selena | Compile shaders, generate solids and encode GPU commands. -->
 import std.selena
+Check a shader with kuda check paint.sel. Run kuda build -o paint paint.sel
+to create a directory with WGSL, Metal, a JSON binding plan and any uniform
+defaults. Use kuda selena --wgsl paint.sel to inspect a stage on stdout.
+Add --compute for a compute stage alongside a material, or --material Name
+to select a material. Run kuda help selena for the full command.
+
+CompileShader(source, material, &mut result) -> bool needs no I/O.
+Declare result as selena.ShaderOutput. Pass "" for the default material.
+Read result.renderWGSL[0..result.renderBytes] or the matching computeWGSL,
+renderMetal, computeMetal, plan and defaults prefixes. On error, read line
+and message[0..messageBytes]. The same workspace can be used again.
+
 Use TurnBezier and TurnPlan for a lathed profile, or LoftPlan for matching rings.
 TurnMesh and LoftMesh take integer micrometres and fill caller-provided buffers
 of f64 positions in millimetres and u32 triangle indices. Check status before use.
