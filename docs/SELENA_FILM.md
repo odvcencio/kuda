@@ -64,6 +64,38 @@ Reserve a separate destination with `PngSize` and the options above.
 This path skips the intermediate float buffer and the color transform.
 For a linear frame, use `EncodePng` to apply the sRGB transfer curve.
 
+## Stream a sequence of GPU frames
+
+`EncodeApngFrameRGBA8` accepts the same display-ready bytes as
+`EncodePngRGBA8`. It writes one part of an
+[animated PNG](https://www.w3.org/TR/png-3/#11acTL). You can reuse a
+single output buffer for a long animation.
+
+```kd
+let clip = selena.ApngOptions.{ frames: 72, delayNumerator: 1, delayDenominator: 24 }
+let needed = selena.ApngFrameSize(width, height, clip, frame)
+let n = selena.EncodeApngFrameRGBA8(width, height, clip, frame, rgba, part)
+```
+
+1. Set the total number of frames and the time per frame in seconds.
+   Both terms of the fraction must be positive. For 29.97 fps, use
+   `1001` and `30000`. Set `plays` to the number of plays or leave it
+   zero for an infinite loop.
+2. Pass each full frame in order, starting at zero. Keep the dimensions
+   and options fixed. A zero size or result signals invalid inputs.
+   Use separate source and destination buffers.
+3. Append exactly `part[..n]` for each frame to one new file. The first
+   part includes the header. The last part closes the file. A reader
+   that displays only still PNGs sees the first frame.
+
+The first part needs the most space. Size the buffer with
+`ApngFrameSize(width, height, clip, 0)`. Each frame replaces all pixels,
+including transparent ones. The encoder uses stored DEFLATE blocks, so
+allow a little over four bytes per pixel per frame on disk.
+
+See [the Metal program](../examples/selena/metal/loop.kd) for a complete
+example that writes one frame at a time from a batch of GPU captures.
+
 ## Select the input order
 
 Supply interleaved `f32` samples in rows from top to bottom, starting at
