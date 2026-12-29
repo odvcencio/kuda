@@ -2,24 +2,89 @@ pkg limits
 
 import (
     porcelain
+    std.math as scalar
     std.selena as geometry
+    std.text
 )
 
-var samples: [65536]geometry.MicroSample
+// Sample and edge budgets are ceilings. Only active slices are touched.
+// A request that outgrows them fails at its original target tolerance.
+const (
+    MaxVertices: usize = 524288
+    MaxFaces: usize = 1048576
+    MaxEdges: usize = 2097152
+    MaxIndices: usize = 3145728
+    MaxSplit: usize = 589824
+    MaxPixels: usize = 16777216
+)
 
-var points: [65536]geometry.Vec3
+var samples: [MaxVertices]geometry.MicroSample
 
-var normals: [65536]geometry.Vec3
+var points: [MaxVertices]geometry.Vec3
 
-var indices: [393216]u32
+var normals: [MaxVertices]geometry.Vec3
 
-var roots: [131072]u32
+var indices: [MaxIndices]u32
 
-var edges: [262144]geometry.MicroEdge
+var roots: [MaxFaces]u32
 
-var owners: [262144]u32
+var edges: [MaxEdges]geometry.MicroEdge
 
-var ply: [4850176]u8
+var owners: [MaxEdges]u32
+
+// Room for all vertex and face records, three 4096² maps and GLB headers.
+var encoded: [200000000]u8
+
+struct ExportOptions {
+    preview: bool,
+    glb: bool,
+    side: usize,
+    error: f64,
+    edge: f64,
+}
+
+func options(out: &mut ExportOptions) -> bool uses /env:ro {
+    if os.argc() < 2 {
+        return false
+    }
+    out.glb = os.argv(1).ends_with(".glb") || os.argv(1).ends_with(".GLB")
+    out.side = 1024
+    var i: usize = 2
+    while i < os.argc() {
+        let key = os.argv(i)
+        i += 1
+        if key == "--preview" {
+            out.preview = true
+            continue
+        }
+        if i >= os.argc() {
+            return false
+        }
+        let s = os.argv(i)
+        i += 1
+        if key == "--texture" && out.glb {
+            let size = text.ParseUint(s.bytes())
+            guard size.err == 0 && size.val >= 64 && size.val <= 4096 && (size.val & (size.val - 1)) == 0 else {
+                return false
+            }
+            out.side = size.val as usize
+        } else if key == "--error-um" || key == "--edge-um" {
+            let n = text.ParseFloat(s.bytes())
+            let mm = n.val / 1000.0
+            if n.err != 0 || !scalar.IsFiniteF64(mm) || mm <= 0.0 {
+                return false
+            }
+            if key == "--error-um" {
+                out.error = mm
+            } else {
+                out.edge = mm
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
 
 func save(path: str, bytes: []u8) -> bool uses /fs:rw {
     let opened = fs.open_excl(path, 384)
@@ -36,8 +101,9 @@ func save(path: str, bytes: []u8) -> bool uses /fs:rw {
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if os.argc() < 2 || os.argc() > 3 || (os.argc() == 3 && os.argv(2) != "--preview") {
-        eprintln("kuda run examples/selena/limits -- OUTPUT.ply|--dry-run [--preview]")
+    var opts: ExportOptions
+    if !options(&mut opts) {
+        eprintln("kuda run examples/selena/limits -- OUTPUT.glb|OUTPUT.ply|--dry-run [--preview] [--error-um N] [--edge-um N] [--texture SIDE]")
         return 2
     }
     let path = os.argv(1)
@@ -45,24 +111,40 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("Choose a new output file.")
         return 2
     }
-    let options = settings(os.argc() == 3)
+    var quality = settings(opts.preview)
+    if opts.error > 0.0 {
+        quality.error = opts.error
+    }
+    if opts.edge > 0.0 {
+        quality.maxRestEdge = opts.edge
+    }
     var m = geometry.MicroMesh.{ samples: samples[..], points: points[..], indices: indices[..], roots: roots[..], edges: edges[..] }
-    guard porcelain.Build(&mut m, normals[..], owners[..], options) else {
+    guard porcelain.Build(&mut m, normals[..], owners[..], quality) else {
         eprintln("Failed at level {} ({} vertices, {} triangles): {}", m.level, m.vertices, m.triangles, m.problem)
         return 1
     }
     let n = m.vertices
-    let size = geometry.EncodePly(points[..n], normals[..n], indices[..3 * m.triangles], ply[..])
-    let mesh = geometry.PlyLayout(ply[..size])
-    if size == 0 || mesh.vertices != n || mesh.triangles != m.triangles {
-        eprintln("Could not verify the PLY layout.")
-        return 1
+    var size: usize
+    var fileVertices = n
+    if opts.glb {
+        size = exportGlb(&m, opts.side, &mut fileVertices)
+        if size == 0 {
+            eprintln("Could not bake and encode the textured mesh.")
+            return 1
+        }
+    } else {
+        size = geometry.EncodePly(points[..n], normals[..n], indices[..3 * m.triangles], encoded[..])
+        let mesh = geometry.PlyLayout(encoded[..size])
+        if size == 0 || mesh.vertices != n || mesh.triangles != m.triangles {
+            eprintln("Could not verify the PLY layout.")
+            return 1
+        }
     }
-    if path != "--dry-run" && !save(path, ply[..size]) {
+    if path != "--dry-run" && !save(path, encoded[..size]) {
         eprintln("Cannot create {}.", path)
         return 1
     }
-    println("{\"vertices\":{},\"triangles\":{},\"level\":{},\"queries\":{},\"maxErrorUm\":{},\"maxRestEdgeMm\":{},\"bytes\":{}}", n, m.triangles, m.level, m.queries, m.maxError * 1000.0, m.maxRestEdge, size)
+    println("{\"vertices\":{},\"fileVertices\":{},\"triangles\":{},\"level\":{},\"queries\":{},\"maxErrorUm\":{},\"maxRestEdgeMm\":{},\"bytes\":{}}", n, fileVertices, m.triangles, m.level, m.queries, m.maxError * 1000.0, m.maxRestEdge, size)
     return 0
 }
 

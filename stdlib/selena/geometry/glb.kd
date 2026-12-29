@@ -1,0 +1,520 @@
+pkg std.selena
+
+import (
+    std.json
+    std.math as numeric
+    std.wire
+)
+
+// Split vertices at mirrored UV seams. Keep w equal across each triangle.
+// Readers reconstruct the bitangent as w * cross(normal, tangent.xyz).
+struct GlbTangent {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+// One right-handed, Y-up triangle mesh. Preserve winding and split
+// vertices at normal or UV seams. Only texcoords.x and .y are used.
+// Color factors are linear. Images are complete PNG files.
+struct GlbMesh {
+    positions: []Vec3,
+    normals: []Vec3,
+    texcoords: []Vec3,
+    tangents: []GlbTangent,
+    indices: []u32,
+    metersPerUnit: f64,
+    baseColor: Vec3,
+    metallic: f64,
+    roughness: f64,
+    baseColorPng: []u8,
+    metallicRoughnessPng: []u8,
+    normalPng: []u8,
+}
+
+const (
+    // Largest four-byte-aligned u32 minus the header and two chunk headers.
+    glbPayloadLimit: usize = 0xffffffe0
+    glbMagic: u32 = 0x46546c67
+    glbJsonChunk: u32 = 0x4e4f534a
+    glbBinChunk: u32 = 0x004e4942
+    glbVertexTarget: usize = 34962
+    glbIndexTarget: usize = 34963
+    glbFloat: usize = 5126
+    glbUnsignedInt: usize = 5125
+)
+
+struct glbView {
+    offset: usize,
+    length: usize,
+}
+
+struct glbPlan {
+    lo: Vec3,
+    hi: Vec3,
+    views: [8]glbView,
+    count: usize,
+    indexView: usize,
+    // One-based texture references. Zero denotes an absent image.
+    texture: [3]usize,
+    length: usize,
+    jsonBytes: usize,
+    binBytes: usize,
+}
+
+func glbAlign(n: usize) -> usize {
+    return ((n + 3) / 4) * 4
+}
+
+// Test capacity in elements before multiplying, even on 32-bit targets.
+func glbAdd(p: &mut glbPlan, count: usize, stride: usize) -> bool {
+    let at = glbAlign(p.length)
+    if p.count >= p.views.len || count == 0 || count > (glbPayloadLimit - at) / stride {
+        return false
+    }
+    let length = count * stride
+    p.views[p.count] = glbView.{ offset: at, length: length }
+    p.length = at + length
+    p.count += 1
+    return true
+}
+
+func glbPngDepth(color: u8, depth: u8) -> bool {
+    if color == 3 {
+        return depth == 1 || depth == 2 || depth == 4 || depth == 8
+    }
+    if color == 0 && (depth == 1 || depth == 2 || depth == 4) {
+        return true
+    }
+    return (color == 0 || color == 2 || color == 4 || color == 6) && (depth == 8 || depth == 16)
+}
+
+// Check PNG framing, chunk order, critical fields, CRCs and the zlib
+// header. The compressed pixels are opaque and pass through unchanged.
+func glbPng(data: []u8) -> bool {
+    var r = wire.NewByteReader(data)
+    if data.len < 57 || wire.ReadU64BE(&mut r) != 0x89504e470d0a1a0au64 {
+        return false
+    }
+    var color: u8
+    var depth: u8
+    var palette = false
+    var started = false
+    var ended = false
+    var compressed: usize
+    var header: usize
+    while data.len - r.pos >= 12 {
+        let n = wire.ReadU32BE(&mut r) as usize
+        if n > 0x7fffffff || n > data.len - r.pos - 8 {
+            return false
+        }
+        let at = r.pos
+        let kind = data[at..at + 4].as_str()
+        for c in kind {
+            if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) {
+                return false
+            }
+        }
+        r.pos += 4 + n
+        if kind[2] >= 97 || wire.ReadU32BE(&mut r) != wire.Crc32Ieee(data[at..at + 4 + n]) {
+            return false
+        }
+        if at == 12 {
+            if kind != "IHDR" || n != 13 {
+                return false
+            }
+            var head = wire.NewByteReader(data[at + 4..at + 17])
+            let width = wire.ReadU32BE(&mut head)
+            let height = wire.ReadU32BE(&mut head)
+            depth = wire.ReadU8(&mut head)
+            color = wire.ReadU8(&mut head)
+            if width == 0 || height == 0 || width > 0x7fffffff || height > 0x7fffffff || !glbPngDepth(color, depth) || wire.ReadU8(&mut head) != 0 || wire.ReadU8(&mut head) != 0 || wire.ReadU8(&mut head) > 1 {
+                return false
+            }
+        } else if kind == "PLTE" {
+            if started || palette || color == 0 || color == 4 || n == 0 || n > 768 || n % 3 != 0 || (color == 3 && n / 3 > (1usize << (depth as usize))) {
+                return false
+            }
+            palette = true
+        } else if kind == "IDAT" {
+            if ended || (color == 3 && !palette) {
+                return false
+            }
+            started = true
+            // The two zlib header bytes may span separate IDAT chunks.
+            var i: usize
+            while i < n && compressed + i < 2 {
+                header = 256 * header + (data[at + 4 + i] as usize)
+                i += 1
+            }
+            compressed += n
+        } else if kind == "IEND" {
+            return n == 0 && r.pos == data.len && compressed >= 8 && (header & 0x8f20) == 0x0800 && header % 31 == 0
+        } else if kind[0] < 97 {
+            return false
+        } else if started {
+            ended = true
+        }
+    }
+    return false
+}
+
+func glbFactor(v: f64) -> bool {
+    return v >= 0.0 && v <= 1.0
+}
+
+func glbFits(original: f64, packed: f32) -> bool {
+    return numeric.IsFiniteF32(packed) && (original == 0.0 || packed != 0.0f32)
+}
+
+// Project onto the tangent plane using two cross products. Bound both
+// inputs before multiplying so even very large or tiny frames stay finite.
+// A zero result means no stable direction survived the projection.
+func glbTangentAxis(normal: Vec3, tangent: GlbTangent) -> Vec3 {
+    let t = Vec3.{ x: tangent.x, y: tangent.y, z: tangent.z }
+    if !vecFinite(t) || (tangent.w != -1.0 && tangent.w != 1.0) {
+        return Vec3.{  }
+    }
+    let n = rayScaled(normal)
+    let b = vecCross(n, rayScaled(t))
+    return vecUnit(vecCross(rayScaled(b), n))
+}
+
+func glbCheckMesh(m: &GlbMesh, p: &mut glbPlan) -> bool {
+    let n = m.positions.len
+    if n < 3 || m.normals.len != n || (m.texcoords.len != 0 && m.texcoords.len != n) || m.indices.len == 0 || m.indices.len % 3 != 0 {
+        return false
+    }
+    if !(m.metersPerUnit > 0.0) || !numeric.IsFiniteF64(m.metersPerUnit) || !glbFactor(m.baseColor.x) || !glbFactor(m.baseColor.y) || !glbFactor(m.baseColor.z) || !glbFactor(m.metallic) || !glbFactor(m.roughness) {
+        return false
+    }
+    if !glbAdd(p, n, 12) || !glbAdd(p, n, 12) || (m.texcoords.len != 0 && !glbAdd(p, n, 8)) {
+        return false
+    }
+    if m.tangents.len != 0 && (m.tangents.len != n || m.texcoords.len == 0 || !glbAdd(p, n, 16)) {
+        return false
+    }
+    p.indexView = p.count
+    if !glbAdd(p, m.indices.len, 4) {
+        return false
+    }
+    let images = [m.baseColorPng, m.metallicRoughnessPng, m.normalPng]
+    for i in 0..images.len {
+        if images[i].len != 0 {
+            if m.texcoords.len == 0 || !glbAdd(p, images[i].len, 1) {
+                return false
+            }
+            p.texture[i] = p.count - p.indexView - 1
+        }
+    }
+    for i in 0..n {
+        let v = m.positions[i]
+        let x = (v.x * m.metersPerUnit) as f32
+        let y = (v.y * m.metersPerUnit) as f32
+        let z = (v.z * m.metersPerUnit) as f32
+        if !glbFits(v.x, x) || !glbFits(v.y, y) || !glbFits(v.z, z) || !vecFinite(m.normals[i]) || rayMaxAbs(m.normals[i]) == 0.0 {
+            return false
+        }
+        if m.tangents.len != 0 && rayMaxAbs(glbTangentAxis(m.normals[i], m.tangents[i])) == 0.0 {
+            return false
+        }
+        // glTF min and max are the values in the accessor after rounding.
+        let packed = Vec3.{ x: x as f64, y: y as f64, z: z as f64 }
+        if i == 0 {
+            p.lo = packed
+            p.hi = packed
+        } else {
+            p.lo = bvhMin(p.lo, packed)
+            p.hi = bvhMax(p.hi, packed)
+        }
+        if m.texcoords.len != 0 {
+            let uv = m.texcoords[i]
+            if !glbFits(uv.x, uv.x as f32) || !glbFits(uv.y, uv.y as f32) {
+                return false
+            }
+        }
+    }
+    for i in 0..(m.indices.len / 3) {
+        let k = 3 * i
+        if !plyTriangle(n, m.indices[k] as usize, m.indices[k + 1] as usize, m.indices[k + 2] as usize) {
+            return false
+        }
+    }
+    for image in images {
+        if image.len != 0 && !glbPng(image) {
+            return false
+        }
+    }
+    return true
+}
+
+func glbInt(j: &mut json.JsonBuf, mut d: []mut u8, name: []u8, value: usize) {
+    json.Key(j, d, name)
+    json.U64Val(j, d, value as u64)
+}
+
+func glbText(j: &mut json.JsonBuf, mut d: []mut u8, name: []u8, value: []u8) {
+    json.Key(j, d, name)
+    json.StrVal(j, d, value)
+}
+
+func glbVector(j: &mut json.JsonBuf, mut d: []mut u8, name: []u8, v: Vec3, alpha: bool) {
+    json.Key(j, d, name)
+    json.ArrBegin(j, d)
+    json.F64Val(j, d, v.x)
+    json.F64Val(j, d, v.y)
+    json.F64Val(j, d, v.z)
+    if alpha {
+        json.U64Val(j, d, 1)
+    }
+    json.ArrEnd(j, d)
+}
+
+func glbTexture(j: &mut json.JsonBuf, mut d: []mut u8, name: []u8, texture: usize) {
+    if texture == 0 {
+        return
+    }
+    json.Key(j, d, name)
+    json.ObjBegin(j, d)
+    glbInt(j, d, b"index", texture - 1)
+    glbInt(j, d, b"texCoord", 0)
+    json.ObjEnd(j, d)
+}
+
+func glbMaterial(j: &mut json.JsonBuf, mut d: []mut u8, m: &GlbMesh, p: &glbPlan) {
+    json.Key(j, d, b"materials")
+    json.ArrBegin(j, d)
+    json.ObjBegin(j, d)
+    json.Key(j, d, b"pbrMetallicRoughness")
+    json.ObjBegin(j, d)
+    glbVector(j, d, b"baseColorFactor", m.baseColor, true)
+    json.Key(j, d, b"metallicFactor")
+    json.F64Val(j, d, m.metallic)
+    json.Key(j, d, b"roughnessFactor")
+    json.F64Val(j, d, m.roughness)
+    glbTexture(j, d, b"baseColorTexture", p.texture[0])
+    glbTexture(j, d, b"metallicRoughnessTexture", p.texture[1])
+    json.ObjEnd(j, d)
+    glbTexture(j, d, b"normalTexture", p.texture[2])
+    json.ObjEnd(j, d)
+    json.ArrEnd(j, d)
+    let first = p.indexView + 1
+    if p.count == first {
+        return
+    }
+    json.Key(j, d, b"textures")
+    json.ArrBegin(j, d)
+    for i in first..p.count {
+        json.ObjBegin(j, d)
+        glbInt(j, d, b"source", i - first)
+        json.ObjEnd(j, d)
+    }
+    json.ArrEnd(j, d)
+    json.Key(j, d, b"images")
+    json.ArrBegin(j, d)
+    for i in first..p.count {
+        json.ObjBegin(j, d)
+        glbInt(j, d, b"bufferView", i)
+        glbText(j, d, b"mimeType", b"image/png")
+        json.ObjEnd(j, d)
+    }
+    json.ArrEnd(j, d)
+}
+
+func glbScene(j: &mut json.JsonBuf, mut d: []mut u8, p: &glbPlan) {
+    json.Key(j, d, b"asset")
+    json.ObjBegin(j, d)
+    glbText(j, d, b"version", b"2.0")
+    json.ObjEnd(j, d)
+    glbInt(j, d, b"scene", 0)
+    json.Key(j, d, b"scenes")
+    json.ArrBegin(j, d)
+    json.ObjBegin(j, d)
+    json.Key(j, d, b"nodes")
+    json.ArrBegin(j, d)
+    json.U64Val(j, d, 0)
+    json.ArrEnd(j, d)
+    json.ObjEnd(j, d)
+    json.ArrEnd(j, d)
+    json.Key(j, d, b"nodes")
+    json.ArrBegin(j, d)
+    json.ObjBegin(j, d)
+    glbInt(j, d, b"mesh", 0)
+    json.ObjEnd(j, d)
+    json.ArrEnd(j, d)
+    json.Key(j, d, b"meshes")
+    json.ArrBegin(j, d)
+    json.ObjBegin(j, d)
+    json.Key(j, d, b"primitives")
+    json.ArrBegin(j, d)
+    json.ObjBegin(j, d)
+    json.Key(j, d, b"attributes")
+    json.ObjBegin(j, d)
+    glbInt(j, d, b"POSITION", 0)
+    glbInt(j, d, b"NORMAL", 1)
+    if p.indexView >= 3 {
+        glbInt(j, d, b"TEXCOORD_0", 2)
+    }
+    if p.indexView == 4 {
+        glbInt(j, d, b"TANGENT", 3)
+    }
+    json.ObjEnd(j, d)
+    glbInt(j, d, b"indices", p.indexView)
+    glbInt(j, d, b"material", 0)
+    glbInt(j, d, b"mode", 4)
+    json.ObjEnd(j, d)
+    json.ArrEnd(j, d)
+    json.ObjEnd(j, d)
+    json.ArrEnd(j, d)
+}
+
+func glbBuffers(j: &mut json.JsonBuf, mut d: []mut u8, m: &GlbMesh, p: &glbPlan) {
+    json.Key(j, d, b"buffers")
+    json.ArrBegin(j, d)
+    json.ObjBegin(j, d)
+    glbInt(j, d, b"byteLength", p.length)
+    json.ObjEnd(j, d)
+    json.ArrEnd(j, d)
+    json.Key(j, d, b"bufferViews")
+    json.ArrBegin(j, d)
+    for i in 0..p.count {
+        json.ObjBegin(j, d)
+        glbInt(j, d, b"buffer", 0)
+        glbInt(j, d, b"byteOffset", p.views[i].offset)
+        glbInt(j, d, b"byteLength", p.views[i].length)
+        if i < p.indexView {
+            glbInt(j, d, b"target", glbVertexTarget)
+        } else if i == p.indexView {
+            glbInt(j, d, b"target", glbIndexTarget)
+        }
+        json.ObjEnd(j, d)
+    }
+    json.ArrEnd(j, d)
+    json.Key(j, d, b"accessors")
+    json.ArrBegin(j, d)
+    for i in 0..(p.indexView + 1) {
+        json.ObjBegin(j, d)
+        glbInt(j, d, b"bufferView", i)
+        glbInt(j, d, b"byteOffset", 0)
+        if i == p.indexView {
+            glbInt(j, d, b"componentType", glbUnsignedInt)
+            glbInt(j, d, b"count", m.indices.len)
+            glbText(j, d, b"type", b"SCALAR")
+        } else {
+            glbInt(j, d, b"componentType", glbFloat)
+            glbInt(j, d, b"count", m.positions.len)
+            if i == 2 {
+                glbText(j, d, b"type", b"VEC2")
+            } else if i == 3 {
+                glbText(j, d, b"type", b"VEC4")
+            } else {
+                glbText(j, d, b"type", b"VEC3")
+            }
+            if i == 0 {
+                glbVector(j, d, b"min", p.lo, false)
+                glbVector(j, d, b"max", p.hi, false)
+            }
+        }
+        json.ObjEnd(j, d)
+    }
+    json.ArrEnd(j, d)
+}
+
+// Build the bounded JSON chunk once, before exposing any destination
+// bytes. All variable-size binary ranges are already checked.
+func glbPrepare(m: &GlbMesh, p: &mut glbPlan, mut header: []mut u8) -> usize {
+    if !glbCheckMesh(m, p) {
+        return 0
+    }
+    var j = json.JsonInit(header.len)
+    json.ObjBegin(&mut j, header)
+    glbScene(&mut j, header, p)
+    glbMaterial(&mut j, header, m, p)
+    glbBuffers(&mut j, header, m, p)
+    json.ObjEnd(&mut j, header)
+    if j.overflow || j.bad || j.depth != 0 {
+        return 0
+    }
+    p.jsonBytes = glbAlign(j.pos)
+    p.binBytes = glbAlign(p.length)
+    if p.jsonBytes > header.len || p.jsonBytes > glbPayloadLimit - p.binBytes {
+        return 0
+    }
+    for i in j.pos..p.jsonBytes {
+        header[i] = 32
+    }
+    return 28 + p.jsonBytes + p.binBytes
+}
+
+// Exact size of a self-contained GLB 2.0 file. Zero means invalid input
+// or a result too large for the format's 32-bit length fields.
+func GlbSize(mesh: &GlbMesh) -> usize {
+    var plan: glbPlan
+    var header: [4096]u8
+    return glbPrepare(mesh, &mut plan, header[..])
+}
+
+func glbCopy(w: &mut wire.ByteWriter, bytes: []u8) {
+    for i in 0..bytes.len {
+        w.data[w.pos + i] = bytes[i]
+    }
+    w.pos += bytes.len
+}
+
+func glbVertex(w: &mut wire.ByteWriter, v: Vec3, scale: f64) {
+    wire.WriteF32LE(w, (v.x * scale) as f32)
+    wire.WriteF32LE(w, (v.y * scale) as f32)
+    wire.WriteF32LE(w, (v.z * scale) as f32)
+}
+
+// Use distinct input and destination storage. Empty or malformed input
+// and insufficient capacity return zero without writing to dst.
+func EncodeGlb(mesh: &GlbMesh, mut dst: []mut u8) -> usize {
+    var plan: glbPlan
+    var header: [4096]u8
+    let size = glbPrepare(mesh, &mut plan, header[..])
+    if size == 0 || dst.len < size {
+        return 0
+    }
+    var w = wire.NewByteWriter(dst[..size])
+    wire.WriteU32LE(&mut w, glbMagic)
+    wire.WriteU32LE(&mut w, 2)
+    wire.WriteU32LE(&mut w, size as u32)
+    wire.WriteU32LE(&mut w, plan.jsonBytes as u32)
+    wire.WriteU32LE(&mut w, glbJsonChunk)
+    glbCopy(&mut w, header[..plan.jsonBytes])
+    wire.WriteU32LE(&mut w, plan.binBytes as u32)
+    wire.WriteU32LE(&mut w, glbBinChunk)
+    for point in mesh.positions {
+        glbVertex(&mut w, point, mesh.metersPerUnit)
+    }
+    for normal in mesh.normals {
+        glbVertex(&mut w, vecUnit(normal), 1.0)
+    }
+    for uv in mesh.texcoords {
+        wire.WriteF32LE(&mut w, uv.x as f32)
+        wire.WriteF32LE(&mut w, uv.y as f32)
+    }
+    for i in 0..mesh.tangents.len {
+        let tangent = mesh.tangents[i]
+        glbVertex(&mut w, glbTangentAxis(mesh.normals[i], tangent), 1.0)
+        wire.WriteF32LE(&mut w, tangent.w as f32)
+    }
+    for index in mesh.indices {
+        wire.WriteU32LE(&mut w, index)
+    }
+    let images = [mesh.baseColorPng, mesh.metallicRoughnessPng, mesh.normalPng]
+    for image in images {
+        if image.len != 0 {
+            glbCopy(&mut w, image)
+            while w.pos % 4 != 0 {
+                wire.WriteU8(&mut w, 0)
+            }
+        }
+    }
+    if w.err != wire.CursorError.Ok || w.pos != size {
+        return 0
+    }
+    return size
+}

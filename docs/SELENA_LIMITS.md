@@ -147,5 +147,8 @@ can use `d.chart` to select face-specific data and `d.sample` for
 limit position, derivatives and normal. The same mesh index remains
 shared even when the neighboring UV directions differ.
 
+To save the surface, [export a textured GLB](SELENA_GLB.md) or write
+a binary PLY with the original shared indices.
+
 Run `kuda test stdlib/selena/geometry` to check seams, crease endpoints
 and the [comparison with uniform refinement](../stdlib/selena/geometry/limit_refine_test.kd).

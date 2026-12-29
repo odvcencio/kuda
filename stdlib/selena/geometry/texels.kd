@@ -1,0 +1,180 @@
+pkg std.selena
+
+import std.math as numeric
+
+// Iterates covered pixel centers in row-major order. The first row is
+// at v = 0. After each successful Next, weights.x, .y and .z correspond
+// to the original a, b and c, regardless of winding.
+struct TexelRaster {
+    pixel: usize,
+    weights: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    width: usize,
+    x: usize,
+    y: usize,
+    left: usize,
+    right: usize,
+    bottom: usize,
+    flipped: bool,
+    edgeA: bool,
+    edgeB: bool,
+    edgeC: bool,
+}
+
+func texelUV(p: Vec3) -> bool {
+    return vecFinite(p) && p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0
+}
+
+// Recover the low part lost to rounding d = a - b.
+func texelTail(a: f64, b: f64, d: f64) -> f64 {
+    let t = a - d
+    return (a - (d + t)) + (t - b)
+}
+
+// Split each bounded binary64 operand into upper and lower parts.
+// Group both cross terms together to preserve symmetry under reversal.
+func texelProductTail(a: f64, b: f64, p: f64) -> f64 {
+    let x = 134217729.0 * a
+    let y = 134217729.0 * b
+    let hiA = x - (x - a)
+    let hiB = y - (y - b)
+    let loA = a - hiA
+    let loB = b - hiB
+    return (hiA * hiB - p) + (hiA * loB + loA * hiB) + loA * loB
+}
+
+// The two products exchange places when an edge reverses. Recompute
+// from the pixel center each time so neighboring triangles agree even
+// when their bounding boxes start in different rows or columns.
+func texelEdge(a: &Vec3, b: &Vec3, x: f64, y: f64) -> f64 {
+    let ax = a.x - x
+    let ay = a.y - y
+    let bx = b.x - x
+    let by = b.y - y
+    let p = ax * by
+    let q = ay * bx
+    let d = p - q
+    if math.abs(d) > 1.0e-8 * (math.abs(p) + math.abs(q)) || (p == 0.0 && q == 0.0) {
+        return d
+    }
+    // On cancellation include both multiplication and subtraction
+    // residuals. No epsilon expands an edge or discards a narrow face.
+    let loP = texelProductTail(ax, by, p) + (texelTail(a.x, x, ax) * by + texelTail(b.y, y, by) * ax)
+    let loQ = texelProductTail(ay, bx, q) + (texelTail(a.y, y, ay) * bx + texelTail(b.x, x, bx) * ay)
+    return d + (loP - loQ)
+}
+
+// With positive signed area and Y down, a top edge runs rightward
+// and a left edge runs upward. Exactly one orientation owns a tie.
+func texelInclusive(a: Vec3, b: Vec3) -> bool {
+    return b.y < a.y || (b.y == a.y && b.x > a.x)
+}
+
+func texelScale(p: Vec3, x: i32, y: i32) -> Vec3 {
+    return Vec3.{ x: numeric.LdexpF64(p.x, x), y: numeric.LdexpF64(p.y, y) }
+}
+
+func texelArea(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let x = math.max(a.x, math.max(b.x, c.x))
+    let y = math.max(a.y, math.max(b.y, c.y))
+    if x == 0.0 || y == 0.0 {
+        return 0.0
+    }
+    // A valid triangle near the origin can be too small even to
+    // represent its area. Power-of-two scaling preserves its winding.
+    if x < 1.0e-120 || y < 1.0e-120 {
+        let sx = -numeric.FrexpF64(x).exp
+        let sy = -numeric.FrexpF64(y).exp
+        let u = texelScale(a, sx, sy)
+        let v = texelScale(b, sx, sy)
+        let w = texelScale(c, sx, sy)
+        return texelEdge(&u, &v, w.x, w.y)
+    }
+    return texelEdge(&a, &b, c.x, c.y)
+}
+
+func texelPoint(p: Vec3, width: usize, height: usize) -> Vec3 {
+    return Vec3.{ x: p.x * (width as f64), y: p.y * (height as f64) }
+}
+
+// Use normalized UVs in .xy. All components must be finite. A successful
+// Begin can yield no samples. Invalid inputs cancel any earlier iteration.
+func (r: &mut TexelRaster) Begin(a: Vec3, b: Vec3, c: Vec3, width: usize, height: usize) -> bool {
+    r.bottom = 0
+    r.pixel = 0
+    r.weights = Vec3.{  }
+    guard width > 0 && height > 0 && width <= 0x7fffffff && height <= 0x7fffffff && texelUV(a) && texelUV(b) && texelUV(c) else {
+        return false
+    }
+    let count = (width as u64) * (height as u64)
+    if ((count as usize) as u64) != count {
+        return false
+    }
+    let area = texelArea(a, b, c)
+    if area == 0.0 {
+        return false
+    }
+    r.flipped = area < 0.0
+    r.width = width
+    r.a = texelPoint(a, width, height)
+    r.b = texelPoint(b, width, height)
+    r.c = texelPoint(c, width, height)
+    if r.flipped {
+        let tmp = r.b
+        r.b = r.c
+        r.c = tmp
+    }
+    r.edgeA = texelInclusive(r.b, r.c)
+    r.edgeB = texelInclusive(r.c, r.a)
+    r.edgeC = texelInclusive(r.a, r.b)
+    // Center coordinates run from 0.5 to extent - 0.5. The upper
+    // bounds are exclusive, including when the last center is at a vertex.
+    r.left = numeric.CeilF64(math.min(r.a.x, math.min(r.b.x, r.c.x)) - 0.5) as usize
+    r.right = (numeric.FloorF64(math.max(r.a.x, math.max(r.b.x, r.c.x)) - 0.5) + 1.0) as usize
+    r.x = r.left
+    r.y = numeric.CeilF64(math.min(r.a.y, math.min(r.b.y, r.c.y)) - 0.5) as usize
+    if r.left < r.right {
+        r.bottom = (numeric.FloorF64(math.max(r.a.y, math.max(r.b.y, r.c.y)) - 0.5) + 1.0) as usize
+    }
+    return true
+}
+
+func (r: &mut TexelRaster) Next() -> bool {
+    while r.y < r.bottom {
+        let col = r.x
+        let row = r.y
+        r.x += 1
+        if r.x == r.right {
+            r.x = r.left
+            r.y += 1
+        }
+        let x = (col as f64) + 0.5
+        let y = (row as f64) + 0.5
+        let u = texelEdge(&r.b, &r.c, x, y)
+        if u < 0.0 || (u == 0.0 && !r.edgeA) {
+            continue
+        }
+        let v = texelEdge(&r.c, &r.a, x, y)
+        if v < 0.0 || (v == 0.0 && !r.edgeB) {
+            continue
+        }
+        let w = texelEdge(&r.a, &r.b, x, y)
+        if w < 0.0 || (w == 0.0 && !r.edgeC) {
+            continue
+        }
+        let sum = u + v + w
+        if sum <= 0.0 {
+            continue
+        }
+        r.pixel = row * r.width + col
+        if r.flipped {
+            r.weights = Vec3.{ x: u / sum, y: w / sum, z: v / sum }
+        } else {
+            r.weights = Vec3.{ x: u / sum, y: v / sum, z: w / sum }
+        }
+        return true
+    }
+    return false
+}
