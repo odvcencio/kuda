@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `kuda verify` proves polynomial identities over checked unsigned sums and products, including join counts over partitioned inputs. The verifier still requires every intermediate value to fit.
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
 
