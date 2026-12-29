@@ -30,6 +30,9 @@ later sample positions unchanged.
 | `sample1D(pixel,index,d)` | One scalar strictly between zero and one. All three arguments are `u32`. |
 | `sample2D(pixel,index,d)` | A `vec2` containing the scalar coordinates for `d` and `d+1u`. Start at an even dimension for 2D stratification. |
 | `cosineHemisphere(xi)` | A local +Z unit direction in `xyz` and its solid-angle density in `w`. |
+| `uniformDisk(xi)` | Concentric area-preserving unit disk point `(x, y)` in `vec2`. |
+| `uniformSphere(xi)` | Uniform unit sphere direction in `xyz` and constant PDF `1/(4*pi)` in `w`. |
+| `uniformCone(cosThetaMax,xi)` | Uniform local +Z cone direction in `xyz` and solid-angle PDF in `w` (`0.0` at `cosThetaMax == 1.0`). |
 | `powerHeuristic(a,b)` | The multiple importance sampling weight for the first strategy. |
 
 You can organize a six-bounce tracer with the following allocation.
@@ -90,9 +93,12 @@ so both endpoints are excluded and every value fits exactly in binary32.
 ## Verify the CPU and GPU
 
 With `import std.selena`, call `selena.Sample1D`, `selena.Sample2D`,
-`selena.CosineHemisphere` and `selena.PowerHeuristic`. The Kuda reference
-uses `f64` and `[2]f64` for scalar and paired results. The hemisphere
-sample has `direction` and `pdf` fields.
+`selena.CosineHemisphere`, `selena.UniformDisk`, `selena.UniformSphere`,
+`selena.UniformCone` and `selena.PowerHeuristic`. The Kuda reference
+uses `f64` and `[2]f64` for scalar and paired results. The hemisphere,
+sphere and cone samples share `HemisphereSample` (`direction` and `pdf`).
+
+See also [`examples/selena/sampling/area_lights.sel`](../examples/selena/sampling/area_lights.sel).
 
 ```sh
 kuda test stdlib/selena/geometry
