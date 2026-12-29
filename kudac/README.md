@@ -5,7 +5,7 @@
 1. **`kudac/` (`pkg kudac`)** — The reusable frontend, semantic checker, formatter, linter, verifier, entity-CRDT merge engine, LSP/MCP servers, and multi-target IR/backends (`native`, `wasm32`, `gopkg`, `c23`).
 2. **`kudac/standalone/` (`pkg main` + `runtime/` + `generator/`)** — The zero-dependency, self-hosting native package compiler and CLI that imports `pkg kudac` for checking, diagnostics, and tools while emitting `linux/amd64`, `linux/arm64`, and `darwin/arm64` binaries directly.
 
-For standalone build flags, platform support, and package-size limits, see [`standalone/README.md`](standalone/README.md).
+For standalone build flags, platform support, and package-size limits, see [`standalone/README.md`](standalone/README.md). For pure-Kuda coding conventions, see [`docs/IDIOMATIC_KUDA.md`](../docs/IDIOMATIC_KUDA.md).
 
 ## Layer 1: Compiler Library (`kudac/`)
 
