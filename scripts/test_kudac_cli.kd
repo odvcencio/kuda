@@ -189,17 +189,67 @@ func beside() uses /proc:exec, /fs:rw, /io/stdout:wo {
     expect("mode of --target=native", shell("umask 022; \"$0\" build --target=native --platform=linux/amd64 kernel.kd kernel.out && stat -c %a kernel.out"), 0, "755\n")
 }
 
+func findSub(hay: str, needle: str, from: usize) -> isize {
+    if needle.len == 0 {
+        return from as isize
+    }
+    guard from + needle.len <= hay.len else {
+        return -1
+    }
+    let limit = hay.len - needle.len + 1
+    for i in from..limit {
+        var matched = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i as isize
+        }
+    }
+    return -1
+}
+
+func ptxEntryBlock(image: str, name: str) -> str {
+    let header = cat(".visible .entry ", cat(name, "("))
+    let start = findSub(image, header, 0)
+    guard start >= 0 else {
+        return ""
+    }
+    let close = findSub(image, "\n}\n", start as usize)
+    guard close >= 0 else {
+        return ""
+    }
+    return str.slice(image, start as usize, (close as usize) + 3)
+}
+
+func ptxEntryOrderOk(block: str, storeNeedle: str) -> bool {
+    let madAt = findSub(block, "mad.wide.u32 %i, %block, %width, %i;", 0)
+    let guardAt = findSub(block, "setp.ge.u64 %done, %i, %size;\n    @%done ret;", 0)
+    let strideAt = findSub(block, "shl.b64 %offset, %i, 2;", 0)
+    let ldAt = findSub(block, "ld.global.f32 ", 0)
+    let stAt = findSub(block, storeNeedle, 0)
+    return madAt >= 0 && guardAt > madAt && strideAt > guardAt && ldAt > strideAt && stAt > ldAt
+}
+
 func ptxMaps() uses /proc:exec, /fs:rw, /io/stdout:wo {
     let build = "build --target=ptx map.kd map.ptx"
     let valid = "pkg maps\nfunc residual(y: []mut f32, x: []f32) {\n par for i in 0..y.len { y[i] = y[i] + x[i] }\n}\n"
     let more = "func mix(a: []f32, b: []f32, c: []mut f32) {\n par for j in 0..c.len { c[j] = (a[j] - b[j]) * a[j] / b[j] }\n}\n"
-    save("map.kd", cat(valid, more))
-    expect("compile two PTX kernels without a toolkit", kuda(build), 0, "")
+    let mutParam = "func copyMut(mut dst: []mut f32, src: []f32) {\n par for k in 0..dst.len { dst[k] = src[k] }\n}\n"
+    save("map.kd", cat(valid, cat(more, mutParam)))
+    expect("compile three PTX kernels without a toolkit", kuda(build), 0, "")
     let read = shell("cat map.ptx")
     let image = text()
-    report("guard before global memory", read == 0 && image.starts_with(".version 6.5\n.target sm_75\n.address_size 64\n") && str.contains(image, "setp.ge.u64 %done, %i, %size;\n    @%done ret;"), image)
-    report("shared length and in-place store", str.contains(image, ".entry residual(\n    .param .u64 ptr0,\n    .param .u64 ptr1,\n    .param .u32 elements") && str.contains(image, "add.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr0], %v0;"), image)
-    report("nested arithmetic in source order", str.contains(image, ".entry mix(") && str.contains(image, "sub.rn.f32") && str.contains(image, "mul.rn.f32") && str.contains(image, "div.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr2], %v0;"), image)
+    report("PTX header", read == 0 && image.starts_with(".version 6.5\n.target sm_75\n.address_size 64\n"), image)
+    let resBlock = ptxEntryBlock(image, "residual")
+    let mixBlock = ptxEntryBlock(image, "mix")
+    let mutBlock = ptxEntryBlock(image, "copyMut")
+    report("residual entry guard/stride/load/store order", ptxEntryOrderOk(resBlock, "st.global.f32 [%addr0], %v0;") && str.contains(resBlock, ".param .u64 ptr0,\n    .param .u64 ptr1,\n    .param .u32 elements") && str.contains(resBlock, "add.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr0], %v0;"), resBlock)
+    report("mix entry guard/stride/arithmetic/store order", ptxEntryOrderOk(mixBlock, "st.global.f32 [%addr2], %v0;") && str.contains(mixBlock, "sub.rn.f32") && str.contains(mixBlock, "mul.rn.f32") && str.contains(mixBlock, "div.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr2], %v0;"), mixBlock)
+    report("mut param entry guard/stride/load/store order", ptxEntryOrderOk(mutBlock, "st.global.f32 [%addr0], %v0;") && str.contains(mutBlock, ".param .u64 ptr0,\n    .param .u64 ptr1,\n    .param .u32 elements"), mutBlock)
     let bad: [10]str = ["for i in 0..y.len { y[i] = x[i] }", "par for i in 1..y.len { y[i] = x[i] }", "par for i in 0..=y.len { y[i] = x[i] }", "par for i in 0..x.len { y[i] = x[i] }", "par for i in 0..y.len { y[i] = x[i+1] }", "par for i in 0..y.len { y[0] = x[i] }", "par for i in 0..y.len { y[i] += x[i] }", "par for i in 0..y.len { y[i] = x[i]; y[i] = x[i] }", "par for i in 0..y.len { y[i] = -x[i] }", "par for i in 0..y.len { y[i] = x[i] }; return"]
     for body in bad {
         save("map.kd", cat(valid, cat("func other(x: []f32, y: []mut f32) {\n", cat(body, "\n}\n"))))
