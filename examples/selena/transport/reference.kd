@@ -1,0 +1,204 @@
+pkg transport
+
+import (
+    std.math as numeric
+    std.selena
+)
+
+// The double-precision reference follows the same dimensions and distributions
+// as path.sel. The CPU looks up the original face. The GPU receives packed slots.
+func blocked(origin: V, direction: V, length: f64) -> bool {
+    let ray = selena.BVHRay.{ origin: origin, direction: direction, tMax: length * 0.99999 }
+    return selena.AnyBVH(points[0..vertices], indices[0..3 * faces], nodes[0..treeSize], order[0..faces], ray)
+}
+
+// Estimate single scattering along a segment. One sample chooses a position
+// on the segment and another chooses a point on either emitter.
+func inscatter(origin: V, d: V, reach: f64, rate: f64, xi: f64, light: V) -> V {
+    let t = reach * xi
+    let p = add(origin, scale(d, t))
+    let delta = sub(light, p)
+    let length = math.sqrt(dot(delta, delta))
+    if length <= 0.0 {
+        return V.{  }
+    }
+    let l = scale(delta, 1.0 / length)
+    if blocked(p, l, length) {
+        return V.{  }
+    }
+    let key = light.x < 0.0
+    let phase = selena.PhaseHG(dot(l, d), 0.28)
+    let weight = rate * 0.83 * reach * phase / lampPDF(key, length, l)
+    return scale(lampRadiance(key), weight * numeric.ExpF64(-rate * (t + length)))
+}
+
+func integrate(view: &View, pixel: u32, sample: u32) -> V {
+    let x = (pixel as usize) % view.width
+    let y = (pixel as usize) / view.width
+    let jitter = selena.Sample2D(pixel, sample, 0)
+    let lens = selena.CosineHemisphere(selena.Sample2D(pixel, sample, 2)).direction
+    let span = sub(view.focus, view.eye)
+    let fwd = unit(span)
+    let right = unit(cross(fwd, xyz(0.0, 1.0, 0.0)))
+    let up = cross(right, fwd)
+    let step = 2.0 * view.tangent / (view.height as f64)
+    let sx = (x as f64) + jitter[0] - 0.5 * (view.width as f64)
+    let sy = 0.5 * (view.height as f64) - (y as f64) - jitter[1]
+    let point = add(view.focus, scale(add(scale(right, sx), scale(up, sy)), step * math.sqrt(dot(span, span))))
+    var origin = add(view.eye, scale(add(scale(right, lens.x), scale(up, lens.y)), view.aperture))
+    var dir = unit(sub(point, origin))
+    var light: V
+    var throughput = gray(1.0)
+    var lastPDF: f64
+    var footprint: f64
+    for bounce in 0..view.bounces {
+        let ray = selena.BVHRay.{ origin: origin, direction: dir, tMax: 1400.0 }
+        let hit = selena.ClosestBVH(points[0..vertices], indices[0..3 * faces], nodes[0..treeSize], order[0..faces], ray)
+        let dim = 4u32 + 10u32 * (bounce as u32)
+        let length = if hit.valid {
+            hit.t
+        } else {
+            450.0
+        }
+        if view.fog > 0.0 {
+            let fogLight = lampSample(selena.Sample2D(pixel, sample, dim + 6))
+            let fog = inscatter(origin, dir, length, view.fog, selena.Sample1D(pixel, sample, dim + 8), fogLight)
+            light = add(light, mul(throughput, fog))
+            throughput = mul(throughput, selena.VolumeTransmittance(gray(view.fog), length))
+        }
+        if !hit.valid {
+            return add(light, mul(throughput, sky(dir)))
+        }
+        let id = hit.face
+        let kind = kinds[id]
+        let key = kind == 7
+        if kind >= 7 {
+            if (key && dir.x < 0.0) || (!key && dir.x > 0.0) {
+                let w = if bounce == 0 {
+                    1.0
+                } else {
+                    selena.PowerHeuristic(lastPDF, lampPDF(key, length, dir))
+                }
+                light = add(light, mul(throughput, scale(lampRadiance(key), w)))
+            }
+            break
+        }
+        let i = indices[3 * id] as usize
+        let j = indices[3 * id + 1] as usize
+        let k = indices[3 * id + 2] as usize
+        let a = points[i]
+        let b = points[j]
+        let c = points[k]
+        let uv = [hit.weights.y, hit.weights.z]
+        let p = selena.TrianglePoint(a, b, c, uv)
+        let error = selena.TriangleError(a, b, c, uv)
+        let viewDir = scale(dir, -1.0)
+        var ng = selena.TriangleNormal(a, b, c)
+        if dot(ng, viewDir) < 0.0 {
+            ng = scale(ng, -1.0)
+        }
+        var n = unit(selena.TrianglePoint(normals[i], normals[j], normals[k], uv))
+        if dot(ng, n) < 0.0 {
+            n = scale(n, -1.0)
+        }
+        if dot(n, viewDir) < 0.001 {
+            n = ng
+        }
+        footprint += step * length
+        let m = pigment(kind, p, footprint)
+        let v = selena.WorldToLocal(n, viewDir)
+        let panel = lampSample(selena.Sample2D(pixel, sample, dim))
+        let delta = sub(panel, p)
+        let distance = math.sqrt(dot(delta, delta))
+        let wi = scale(delta, 1.0 / distance)
+        let local = selena.WorldToLocal(n, wi)
+        let final = bounce + 1 == view.bounces
+        if local.z > 0.0 && dot(ng, wi) > 0.0 {
+            let start = selena.RayOrigin(p, ng, wi, error)
+            if !blocked(start, wi, distance) {
+                let pdf = lampPDF(panel.x < 0.0, distance, wi)
+                let weight = if final {
+                    1.0
+                } else {
+                    selena.PowerHeuristic(pdf, directionPDF(m, v, local))
+                }
+                let radiance = scale(lampRadiance(panel.x < 0.0), weight * numeric.ExpF64(-view.fog * distance) / pdf)
+                light = add(light, mul(throughput, mul(radiance, reflectance(m, v, local))))
+            }
+        }
+        if final {
+            break
+        }
+        let xi = selena.Sample2D(pixel, sample, dim + 2)
+        var l = selena.CosineHemisphere(xi).direction
+        if selena.Sample1D(pixel, sample, dim + 4) < probability(m) {
+            l = selena.GGXReflection(v, slopes(m), xi).direction
+        }
+        if l.z <= 0.0 {
+            break
+        }
+        dir = selena.LocalToWorld(n, l)
+        if dot(ng, dir) <= 0.0 {
+            break
+        }
+        lastPDF = directionPDF(m, v, l)
+        if lastPDF <= 0.0 {
+            break
+        }
+        throughput = mul(throughput, scale(reflectance(m, v, l), 1.0 / lastPDF))
+        if bounce >= 2 {
+            let keep = math.min(0.95, math.max(0.06, peak(throughput)))
+            if selena.Sample1D(pixel, sample, dim + 5) >= keep {
+                break
+            }
+            throughput = scale(throughput, 1.0 / keep)
+        }
+        origin = selena.RayOrigin(p, ng, dir, error)
+    }
+    return light
+}
+
+func referencePixel(view: &View, pixel: usize) -> V {
+    var sum: V
+    for sample in 0..view.samples {
+        sum = add(sum, integrate(view, pixel as u32, sample as u32))
+    }
+    return scale(sum, 1.0 / (view.samples as f64))
+}
+
+func render(view: &View) -> bool {
+    for pixel in 0..(view.width * view.height) {
+        let avg = referencePixel(view, pixel)
+        guard avg.x >= 0.0 && avg.y >= 0.0 && avg.z >= 0.0 && numeric.IsFiniteF64(peak(avg)) && peak(avg) < 3.4e38 else {
+            return false
+        }
+        film[pixel * 3] = avg.z as f32
+        film[pixel * 3 + 1] = avg.y as f32
+        film[pixel * 3 + 2] = avg.x as f32
+    }
+    return true
+}
+
+// On a small frame, replay exactly the paths that contributed to the film.
+// Report errors in scene-linear radiance before exposure or display mapping.
+func compare(view: &View) -> bool uses /io/stdout:wo {
+    var total: f64
+    var absolute: f64
+    var square: f64
+    var worst: f64
+    let count = view.width * view.height
+    for pixel in 0..count {
+        let avg = referencePixel(view, pixel)
+        let measured = xyz(film[3 * pixel + 2] as f64, film[3 * pixel + 1] as f64, film[3 * pixel] as f64)
+        let delta = sub(avg, measured)
+        square += dot(delta, delta)
+        total += avg.x + avg.y + avg.z
+        absolute += math.abs(delta.x) + math.abs(delta.y) + math.abs(delta.z)
+        worst = math.max(worst, math.max(math.abs(delta.x), math.max(math.abs(delta.y), math.abs(delta.z))))
+    }
+    if total <= 0.0 || !numeric.IsFiniteF64(total + absolute + square) {
+        return false
+    }
+    println("{} paths, linear RGB relative L1 {}, RMS {}, max {}", count * view.samples, absolute / total, math.sqrt(square / ((3 * count) as f64)), worst)
+    return true
+}

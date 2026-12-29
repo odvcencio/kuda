@@ -1,0 +1,561 @@
+#!/usr/bin/env -S kuda run
+
+// Verification suite for std.base64, std.crypto (ConstantTimeEq, HmacSha256Hex),
+// std.fs (ReadFileAll, WriteFileAtomic, TempDir), and std.http.SendFileStream.
+import (
+    std.base64
+    std.crypto
+    std.fs as stdfs
+    std.http
+)
+
+const (
+    ASCII_ZERO: u8 = 48
+    ASCII_LOWER_A: u8 = 97
+    ASCII_CR: u8 = 13
+    ASCII_LF: u8 = 10
+    STREAM_SIZE: usize = 102400
+)
+
+var streamPathBuf: [256]u8
+
+var streamPathLen: usize
+
+var streamAddrBuf: [32]u8
+
+var streamAddrLen: usize
+
+var streamServerFd: i32
+
+var streamClientFd: i32
+
+var streamSendOk: bool
+
+var streamRecvErr: i32
+
+var streamBodyLen: usize
+
+var streamGotHex: [64]u8
+
+func failMsg(msg: str) -> i32 uses /io/stderr:wo {
+    eprintln("FAIL: {}", msg)
+    return 1
+}
+
+func appendBytes(mut buf: []mut u8, pos: usize, src: []u8) -> usize {
+    var idx = pos
+    for i in 0..src.len {
+        buf[idx] = src[i]
+        idx += 1
+    }
+    return idx
+}
+
+func appendU64(mut buf: []mut u8, pos: usize, v: u64) -> usize {
+    var digits: [24]u8
+    var k = digits.len
+    var n = v
+    while true {
+        k -= 1
+        digits[k] = ASCII_ZERO + ((n % 10) as u8)
+        n /= 10
+        if n == 0 {
+            break
+        }
+    }
+    var idx = pos
+    for i in k..digits.len {
+        buf[idx] = digits[i]
+        idx += 1
+    }
+    return idx
+}
+
+func digestHex(d: &crypto.Sha256Digest, mut out: []mut u8) {
+    for i in 0..32 {
+        let b = d.bytes[i]
+        let hi = (b >> 4) & 0x0f
+        let lo = b & 0x0f
+        if hi < 10 {
+            out[i * 2] = ASCII_ZERO + hi
+        } else {
+            out[i * 2] = ASCII_LOWER_A + (hi - 10)
+        }
+        if lo < 10 {
+            out[i * 2 + 1] = ASCII_ZERO + lo
+        } else {
+            out[i * 2 + 1] = ASCII_LOWER_A + (lo - 10)
+        }
+    }
+}
+
+func unwrapB64(res: usize ! base64.Base64Err) -> usize {
+    return match res {
+        Result.Ok(n) => n,
+        _ => 18446744073709551615usize,
+    }
+}
+
+func isBadLength(res: usize ! base64.Base64Err) -> bool {
+    return match res {
+        base64.Base64Err.BadLength => true,
+        _ => false,
+    }
+}
+
+func isBadByteAt(res: usize ! base64.Base64Err, wantOff: usize) -> bool {
+    return match res {
+        base64.Base64Err.BadByte(off) => off == wantOff,
+        _ => false,
+    }
+}
+
+func isShort(res: usize ! base64.Base64Err) -> bool {
+    return match res {
+        base64.Base64Err.Short => true,
+        _ => false,
+    }
+}
+
+func checkB64Vec(plain: []u8, wantStd: []u8) -> !void {
+    var enc: [64]u8
+    var dec: [64]u8
+    let encLen = unwrapB64(base64.Encode(plain, enc[..]))
+    guard encLen != 18446744073709551615usize else {
+        fail 101
+    }
+    guard encLen == base64.EncodedLen(plain.len) else {
+        fail 102
+    }
+    guard enc[0..encLen] == wantStd else {
+        fail 103
+    }
+    guard base64.DecodedMaxLen(encLen) >= plain.len else {
+        fail 104
+    }
+    let decLen = unwrapB64(base64.Decode(enc[0..encLen], dec[..]))
+    guard decLen != 18446744073709551615usize else {
+        fail 105
+    }
+    guard decLen == plain.len && dec[0..decLen] == plain else {
+        fail 106
+    }
+}
+
+func testBase64() -> !void {
+    guard base64.EncodedLen(0) == 0 && base64.DecodedMaxLen(0) == 0 else {
+        fail 100
+    }
+    // RFC 4648 Section 10 test vectors.
+    checkB64Vec(b"", b"")?
+    checkB64Vec(b"f", b"Zg==")?
+    checkB64Vec(b"fo", b"Zm8=")?
+    checkB64Vec(b"foo", b"Zm9v")?
+    checkB64Vec(b"foob", b"Zm9vYg==")?
+    checkB64Vec(b"fooba", b"Zm9vYmE=")?
+    checkB64Vec(b"foobar", b"Zm9vYmFy")?
+    // URL-safe padded and unpadded (exercises '-' and '_').
+    let rawUrl: [3]u8 = [0xfb, 0xff, 0xfe]
+    var uenc: [16]u8
+    var udec: [16]u8
+    let uLen1 = unwrapB64(base64.EncodeURL(rawUrl[..], uenc[..]))
+    guard uLen1 != 18446744073709551615usize && uenc[0..uLen1] == b"-__-" else {
+        fail 111
+    }
+    let rawUrl2: [2]u8 = [0xfb, 0xff]
+    let uLenPad = unwrapB64(base64.EncodeURL(rawUrl2[..], uenc[..]))
+    guard uLenPad != 18446744073709551615usize && uenc[0..uLenPad] == b"-_8=" else {
+        fail 113
+    }
+    let uDecPad = unwrapB64(base64.DecodeURL(uenc[0..uLenPad], udec[..]))
+    guard uDecPad == 2 && udec[0..2] == rawUrl2[..] else {
+        fail 115
+    }
+    let uLenRaw = unwrapB64(base64.EncodeURLRaw(rawUrl2[..], uenc[..]))
+    guard uLenRaw != 18446744073709551615usize && uenc[0..uLenRaw] == b"-_8" else {
+        fail 117
+    }
+    let uDecRaw = unwrapB64(base64.DecodeURL(uenc[0..uLenRaw], udec[..]))
+    guard uDecRaw == 2 && udec[0..2] == rawUrl2[..] else {
+        fail 119
+    }
+    // Single-byte URL-safe raw & padded.
+    let rawUrl1: [1]u8 = [0xfb]
+    let r1Pad = unwrapB64(base64.EncodeURL(rawUrl1[..], uenc[..]))
+    guard r1Pad != 18446744073709551615usize && uenc[0..r1Pad] == b"-w==" else {
+        fail 121
+    }
+    let r1Raw = unwrapB64(base64.EncodeURLRaw(rawUrl1[..], uenc[..]))
+    guard r1Raw != 18446744073709551615usize && uenc[0..r1Raw] == b"-w" else {
+        fail 123
+    }
+    let r1Dec = unwrapB64(base64.DecodeURL(uenc[0..r1Raw], udec[..]))
+    guard r1Dec == 1 && udec[0..1] == rawUrl1[..] else {
+        fail 125
+    }
+    // Strict error rejections: BadLength.
+    guard isBadLength(base64.Decode(b"Zg", udec[..])) else {
+        fail 130
+    }
+    guard isBadLength(base64.Decode(b"abcde", udec[..])) else {
+        fail 131
+    }
+    guard isBadLength(base64.DecodeURL(b"a", udec[..])) else {
+        fail 132
+    }
+    guard isBadLength(base64.DecodeURL(b"ab=", udec[..])) else {
+        fail 133
+    }
+    guard isBadLength(base64.DecodeURL(b"abcd=", udec[..])) else {
+        fail 134
+    }
+    // Strict error rejections: BadByte (invalid char, misplaced '=', trailing bits, wrong alphabet).
+    guard isBadByteAt(base64.Decode(b"Z*==", udec[..]), 1) else {
+        fail 140
+    }
+    guard isBadByteAt(base64.Decode(b"ab=c", udec[..]), 2) else {
+        fail 141
+    }
+    guard isBadByteAt(base64.Decode(b"====", udec[..]), 0) else {
+        fail 142
+    }
+    // Non-zero trailing bits: "Zh==" ('h' = 33, low 4 bits = 1) and "Zm9=" ('9' = 61, low 2 bits = 1).
+    guard isBadByteAt(base64.Decode(b"Zh==", udec[..]), 1) else {
+        fail 143
+    }
+    guard isBadByteAt(base64.Decode(b"Zm9=", udec[..]), 2) else {
+        fail 144
+    }
+    guard isBadByteAt(base64.DecodeURL(b"Zm9", udec[..]), 2) else {
+        fail 145
+    }
+    guard isBadByteAt(base64.Decode(b"-__-", udec[..]), 0) else {
+        fail 146
+    }
+    guard isBadByteAt(base64.DecodeURL(b"+//+", udec[..]), 0) else {
+        fail 147
+    }
+    // Strict error rejections: Short.
+    guard isShort(base64.Encode(b"foo", uenc[0..3])) else {
+        fail 150
+    }
+    guard isShort(base64.EncodeURLRaw(rawUrl2[..], uenc[0..2])) else {
+        fail 151
+    }
+    guard isShort(base64.Decode(b"Zm9v", udec[0..2])) else {
+        fail 152
+    }
+    guard isShort(base64.DecodeURL(b"-_8", udec[0..1])) else {
+        fail 153
+    }
+}
+
+func testCrypto() -> !void {
+    // ConstantTimeEq checks.
+    guard crypto.ConstantTimeEq(b"", b"") else {
+        fail 200
+    }
+    guard crypto.ConstantTimeEq(b"secret-tag-1234", b"secret-tag-1234") else {
+        fail 201
+    }
+    guard !crypto.ConstantTimeEq(b"secret-tag-1234", b"Secret-tag-1234") else {
+        fail 202
+    }
+    guard !crypto.ConstantTimeEq(b"secret-tag-1234", b"secret-tag-1235") else {
+        fail 203
+    }
+    guard !crypto.ConstantTimeEq(b"abc", b"abcd") else {
+        fail 204
+    }
+    var hex: [64]u8
+    // Short output buffer must fail ENOSPC (28).
+    let shortRes = crypto.HmacSha256Hex(b"Jefe", b"what do ya want for nothing?", hex[0..63])
+    guard shortRes.err == 28 else {
+        fail 205
+    }
+    // RFC 4231 Test Case #1.
+    var k1: [20]u8
+    for i in 0..20 {
+        k1[i] = 0x0b
+    }
+    let h1 = crypto.HmacSha256Hex(k1[..], b"Hi There", hex[..])?
+    guard h1 == 64 && hex[0..64] == b"b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" else {
+        fail 206
+    }
+    // RFC 4231 Test Case #2 ("Jefe").
+    let h2 = crypto.HmacSha256Hex(b"Jefe", b"what do ya want for nothing?", hex[..])?
+    guard h2 == 64 && hex[0..64] == b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" else {
+        fail 207
+    }
+    // RFC 4231 Test Case #3.
+    var k3: [20]u8
+    for i in 0..20 {
+        k3[i] = 0xaa
+    }
+    var d3: [50]u8
+    for i in 0..50 {
+        d3[i] = 0xdd
+    }
+    let h3 = crypto.HmacSha256Hex(k3[..], d3[..], hex[..])?
+    guard h3 == 64 && hex[0..64] == b"773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe" else {
+        fail 208
+    }
+    // RFC 4231 Test Case #6 (>64-byte key).
+    var k6: [131]u8
+    for i in 0..131 {
+        k6[i] = 0xaa
+    }
+    let h6 = crypto.HmacSha256Hex(k6[..], b"Test Using Larger Than Block-Size Key - Hash Key First", hex[..])?
+    guard h6 == 64 && hex[0..64] == b"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54" else {
+        fail 209
+    }
+}
+
+func testFsErgonomics() -> !void uses /fs:rw {
+    var tiny: [16]u8
+    let badDir = stdfs.TempDir("kuda-ergo-", tiny[..])
+    guard badDir.err == 28 else {
+        fail 300
+    }
+    var badBuf: [128]u8
+    guard stdfs.TempDir("a/b", badBuf[..]).err == 22 else {
+        fail 300
+    }
+    guard stdfs.TempDir("a..b", badBuf[..]).err == 22 else {
+        fail 300
+    }
+    var dirBuf: [128]u8
+    let dir = stdfs.TempDir("kuda-ergo-", dirBuf[..])?
+    defer stdfs.RemoveAll(dir)
+    guard fs.exists(dir) else {
+        fail 301
+    }
+    guard dir.len == 5 + 10 + 16 else {
+        fail 302
+    }
+    var fileBuf: [256]u8
+    var fnLen = appendBytes(fileBuf[..], 0, dir.bytes())
+    fnLen = appendBytes(fileBuf[..], fnLen, b"/atomic.bin")
+    let fPath = fileBuf[0..fnLen].as_str()
+    var tmpCheckBuf: [280]u8
+    var tcLen = appendBytes(tmpCheckBuf[..], 0, fPath.bytes())
+    tcLen = appendBytes(tmpCheckBuf[..], tcLen, b".tmp.")
+    tcLen = appendU64(tmpCheckBuf[..], tcLen, os.pid() as u64)
+    let tmpCheck = tmpCheckBuf[0..tcLen].as_str()
+    let longPayload = b"this is an initial longer atomic payload value 0123456789"
+    let w1 = stdfs.WriteFileAtomic(fPath, longPayload)?
+    guard w1 == longPayload.len else {
+        fail 303
+    }
+    // Verify no stale .tmp.* file remains alongside atomic.bin (and predictable .tmp.<pid> was never created).
+    guard !fs.exists(tmpCheck) else {
+        fail 304
+    }
+    var listBuf: [4096]u8
+    let listed = fs.list(dir, listBuf)
+    guard listed.err == 0 else {
+        fail 304
+    }
+    var dIt: stdfs.DirIter
+    stdfs.DirStart(&mut dIt, listBuf[0..listed.val])
+    var entCount: usize = 0
+    while true {
+        let ent = stdfs.DirNext(&mut dIt)
+        if ent == none {
+            break
+        }
+        entCount += 1
+    }
+    guard entCount == 1 else {
+        fail 304
+    }
+    var readBuf: [128]u8
+    let r1 = stdfs.ReadFileAll(fPath, readBuf[..])?
+    guard r1 == longPayload.len && readBuf[0..r1] == longPayload else {
+        fail 305
+    }
+    // Overwrite atomically with shorter payload.
+    let shortPayload = b"short-v2"
+    let w2 = stdfs.WriteFileAtomic(fPath, shortPayload)?
+    guard w2 == shortPayload.len else {
+        fail 306
+    }
+    let r2 = stdfs.ReadFileAll(fPath, readBuf[..])?
+    guard r2 == shortPayload.len && readBuf[0..r2] == shortPayload else {
+        fail 307
+    }
+    // Too-small dst must fail ENOSPC (28).
+    let tooSmall = stdfs.ReadFileAll(fPath, readBuf[0..4])
+    guard tooSmall.err == 28 else {
+        fail 308
+    }
+    // Empty file write & read.
+    let w0 = stdfs.WriteFileAtomic(fPath, b"")?
+    guard w0 == 0 else {
+        fail 309
+    }
+    let r0 = stdfs.ReadFileAll(fPath, readBuf[..])?
+    guard r0 == 0 else {
+        fail 310
+    }
+}
+
+func sendSide() uses /fs:ro, /net:rw {
+    let path = streamPathBuf[0..streamPathLen].as_str()
+    streamSendOk = http.SendFileStream(streamServerFd, 200, b"application/octet-stream", b"X-Stream-Test: 1\r\n", path)
+    net.close(streamServerFd)
+}
+
+func recvSide() uses /net:rw {
+    var chunk: [4096]u8
+    var headBuf: [4096]u8
+    var headLen: usize = 0
+    var bodyStart: usize = 0
+    var foundEnd = false
+    var st: crypto.Sha256State = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var bodyTotal: usize = 0
+    while true {
+        let rr = net.read_timeout(streamClientFd, chunk[..], 5000)
+        if rr.err != 0 {
+            streamRecvErr = rr.err
+            break
+        }
+        let n = rr.val
+        if n == 0 {
+            break
+        }
+        if !foundEnd {
+            var i: usize = 0
+            while i < n {
+                if headLen >= headBuf.len {
+                    streamRecvErr = 28
+                    net.close(streamClientFd)
+                    return
+                }
+                headBuf[headLen] = chunk[i]
+                headLen += 1
+                i += 1
+                if headLen >= 4 && headBuf[headLen - 4] == ASCII_CR && headBuf[headLen - 3] == ASCII_LF && headBuf[headLen - 2] == ASCII_CR && headBuf[headLen - 1] == ASCII_LF {
+                    foundEnd = true
+                    bodyStart = i
+                    break
+                }
+            }
+            if foundEnd && bodyStart < n {
+                let rem = chunk[bodyStart..n]
+                crypto.Sha256Update(&mut st, rem)
+                bodyTotal += rem.len
+            }
+        } else {
+            crypto.Sha256Update(&mut st, chunk[0..n])
+            bodyTotal += n
+        }
+    }
+    net.close(streamClientFd)
+    if !foundEnd {
+        streamRecvErr = 71
+        return
+    }
+    let hdr = headBuf[0..headLen]
+    if hdr.len < 15 || hdr[0..15] != b"HTTP/1.1 200 OK" {
+        streamRecvErr = 72
+        return
+    }
+    var dig: crypto.Sha256Digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    digestHex(&dig, streamGotHex[..])
+    streamBodyLen = bodyTotal
+}
+
+func testHttpSendFileStream() -> !void uses /fs:rw, /net:rw {
+    var dirBuf: [128]u8
+    let dir = stdfs.TempDir("kuda-stream-", dirBuf[..])?
+    defer stdfs.RemoveAll(dir)
+    streamPathLen = appendBytes(streamPathBuf[..], 0, dir.bytes())
+    streamPathLen = appendBytes(streamPathBuf[..], streamPathLen, b"/payload.bin")
+    let path = streamPathBuf[0..streamPathLen].as_str()
+    // Build deterministic 100 KiB payload (larger than 32 KiB stream buffer).
+    let fd = fs.open_excl(path, 384)?
+    var block: [4096]u8
+    var st: crypto.Sha256State = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var off: usize = 0
+    while off < STREAM_SIZE {
+        for i in 0..4096 {
+            block[i] = ((off + i) * 37 + 13) as u8
+        }
+        let _w = fs.pwrite(fd, off as u64, block[..])?
+        crypto.Sha256Update(&mut st, block[..])
+        off += 4096
+    }
+    fs.close(fd)
+    var wantDig: crypto.Sha256Digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut wantDig)
+    var wantHex: [64]u8
+    digestHex(&wantDig, wantHex[..])
+    let ln = match http.Bind("127.0.0.1:0") {
+        Result.Ok(l) => l,
+        _ => http.Listener.{ fd: -1 },
+    }
+    guard ln.fd >= 0 else {
+        fail 400
+    }
+    defer ln.Close()
+    let port = ln.LocalPort()?
+    streamAddrLen = appendBytes(streamAddrBuf[..], 0, b"127.0.0.1:")
+    streamAddrLen = appendU64(streamAddrBuf[..], streamAddrLen, port as u64)
+    let addr = streamAddrBuf[0..streamAddrLen].as_str()
+    streamClientFd = net.dial(addr)?
+    streamServerFd = match ln.AcceptClient(2000) {
+        Result.Ok(sfd) => sfd,
+        _ => -1,
+    }
+    guard streamServerFd >= 0 else {
+        fail 401
+    }
+    streamSendOk = false
+    streamRecvErr = 0
+    streamBodyLen = 0
+    par {
+        sendSide()
+        recvSide()
+    }
+    guard streamSendOk else {
+        fail 402
+    }
+    guard streamRecvErr == 0 else {
+        fail streamRecvErr
+    }
+    guard streamBodyLen == STREAM_SIZE else {
+        fail 403
+    }
+    guard streamGotHex[0..64] == wantHex[0..64] else {
+        fail 404
+    }
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    let b = testBase64()
+    if b.err != 0 {
+        eprintln("base64 err={}", b.err)
+        return failMsg("std.base64 check failed")
+    }
+    let c = testCrypto()
+    if c.err != 0 {
+        eprintln("crypto err={}", c.err)
+        return failMsg("std.crypto check failed")
+    }
+    let f = testFsErgonomics()
+    if f.err != 0 {
+        eprintln("fs err={}", f.err)
+        return failMsg("std.fs ergonomics check failed")
+    }
+    let h = testHttpSendFileStream()
+    if h.err != 0 {
+        eprintln("http err={}", h.err)
+        return failMsg("std.http SendFileStream check failed")
+    }
+    println("OK: stdlib_ergonomics passed")
+    return 0
+}
