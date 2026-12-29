@@ -37,6 +37,33 @@ call `ExrSize(width, height, channels[..])` and
 Use a destination distinct from the input. You can reuse it for the
 second format after saving the first file.
 
+## Save a display-ready GPU frame
+
+Use `EncodePngRGBA8` when the final shader already wrote sRGB codes to
+an RGBA8 target. Supply tightly packed rows from the top left, with
+straight alpha. The encoder copies all four bytes of each pixel,
+including RGB at zero coverage, and marks the file as sRGB.
+
+```kd
+pkg readback
+
+import std.selena as film
+
+func main() -> i32 uses /io/stdout:wo {
+    let rgba = [12u8, 34, 56, 0, 167, 211, 245, 255]
+    let options = film.FilmOptions.{ depth: 8, alpha: true }
+    var png: [150]u8
+    let n = film.EncodePngRGBA8(2, 1, rgba[..], png[..])
+    guard n > 0 && n == film.PngSize(2, 1, options) else { return 1; }
+    println("RGBA frame {} bytes", n)
+    return 0
+}
+```
+
+Reserve a separate destination with `PngSize` and the options above.
+This path skips the intermediate float buffer and the color transform.
+For a linear frame, use `EncodePng` to apply the sRGB transfer curve.
+
 ## Select the input order
 
 Supply interleaved `f32` samples in rows from top to bottom, starting at
@@ -105,7 +132,7 @@ adjustments, compositing and recovering unclipped scene values.
 
 ## Budget memory
 
-Both PNG functions return a byte count, or zero on failure. The encoder
+PNG functions return a byte count, or zero on failure. The encoder
 rejects unsupported depths, zero dimensions, nonfinite values, mismatched
 sample counts and short destinations before writing. The encoded zlib
 stream must fit in one PNG chunk of at most 2,147,483,647 bytes.
