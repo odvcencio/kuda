@@ -291,7 +291,7 @@ and results except where indicated. Bias pointers may be null.
 ### Expert sums, speech, embeddings and Selena textures
 
 Use `kuda run scripts/ptx_readout.kd` for expert caching, routing,
-projection and readout on SM 7.5 or later. The module exports 18
+projection and readout on SM 7.5 or later. The module exports 19
 kernels. Keep element counts within signed 32-bit range. Pass device
 pointers before the 32-bit dimensions except for the final control
 pointer in `kd_q4_decode_plan`.
@@ -339,7 +339,18 @@ pointer in `kd_q4_decode_plan`.
   `0xffffffff` to reject. Handle each publication once. After completion
   check word 1 for invalid input (1), a 500 ms timeout (2) or rejection
   (3). Discard the token and reset the directory after any failure.
-- `kd_q4_page_copy` follows each decode plan on the same stream, before
+- `kd_q4_group_request` splits a `kd_q4_page_plan` result into windows
+  of up to eight misses for grouped prefill and batch decode. Pass the
+  original fill list, a separate nine-word device buffer, the mapped
+  control pointer, the layer, the route count (8 to 512 in steps of
+  eight), and a zero-based window index. Launch one thread in one block
+  for each window from zero through `count / 8 - 1`, in order. Follow
+  each launch with `kd_q4_page_copy` on the nine-word buffer. Empty
+  windows need no host reply. Use the decode protocol with word 0 bits
+  16–19 for page count and bits 20–31 for the window index. Clear control
+  before each group and issue each layer once in increasing order.
+  A failed exchange invalidates the entire group and directory.
+- `kd_q4_page_copy` follows each plan or window on the same stream, before
   the expert projections. Pass the device fill list, mapped stage, gate/up
   and down banks, capacity, gate/up byte count and down byte count.
   Use 256 threads, a grid of `(32, 8)`, 16-byte-aligned buffers and
@@ -360,6 +371,13 @@ pointer in `kd_q4_decode_plan`.
   lower it to the first invalid flattened layer/expert index.
   Ties favor lower IDs. Kuda normalizes the eight winners in rank
   order with FP64 arithmetic and writes the pairs in ascending ID order.
+- Run `kuda run scripts/ptx_readout.kd -- router` for a separate SM 8.0
+  module with `kd_router_bf16_2048_tensor`. Pass BF16 expert rows, FP32
+  token rows, FP32 output, expert count and token count. Both inputs
+  have 2,048 columns. Align them to 16 bytes. Launch 32 threads with
+  a grid of `(ceil(experts / 16), ceil(tokens / 8))`. The output is
+  token-major. Each warp accumulates three BF16 terms per tile, matching
+  the CUDA router reduction used for 32 or more tokens.
 - `kd_router_bf16_2048` takes 16-byte-aligned BF16 rows, aligned FP32
   token vectors, FP32 scores, expert count and token count. Use 128
   threads per block with one block per expert in X and token in Y.

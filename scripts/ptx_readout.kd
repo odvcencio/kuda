@@ -1191,7 +1191,7 @@ func paged_cache(decode: bool, segmented: bool) uses /io/stdout:wo {
         line("        st.global.u32 [%meta], %t;")
     }
     if decode {
-        exchange_pages()
+        exchange_pages(false)
     }
     line("""
         SAVE:
@@ -1504,7 +1504,7 @@ func top8() uses /io/stdout:wo {
 // A single producer publishes only misses to one mapped host worker.
 // The layer increases within a token. The CPU releases its reply after
 // filling the staging area. A timeout invalidates the whole token.
-func exchange_pages() uses /io/stdout:wo {
+func exchange_pages(group: bool) uses /io/stdout:wo {
     line("""
             setp.eq.u32 %a, %nf, 0;
             @%a bra SAVE;
@@ -1525,6 +1525,11 @@ func exchange_pages() uses /io/stdout:wo {
             @%a bra PUBLISH;
             add.u32 %p, %layer, 1;
             mad.lo.u32 %p, %nf, 65536, %p;
+    """)
+    if group {
+        line("        mad.lo.u32 %p, %window, 1048576, %p;")
+    }
+    line("""
             st.release.sys.global.u32 [%ctrl], %p;
             mov.u64 %begin, %globaltimer;
         POLL:
@@ -1548,6 +1553,67 @@ func exchange_pages() uses /io/stdout:wo {
             mov.u32 %t, 0;
             st.global.u32 [%fills], %t;
             bra SAVE;
+    """)
+}
+
+// Split a grouped page plan into ordered windows on the same stream.
+// Publish only nonempty windows. The window bits distinguish consecutive
+// groups of eight in one layer. The stage never needs more than eight pages.
+func group_request() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_q4_group_request(
+            .param .u64 PLAN, .param .u64 FILLS, .param .u64 CONTROL,
+            .param .u32 LAYER, .param .u32 COUNT, .param .u32 WINDOW)
+        .reqntid 1, 1, 1
+        {
+            .reg .u64 %plan, %fills, %ctrl, %begin, %elapsed, %ptr;
+            .reg .u32 %layer, %count, %window, %nf, %i, %p, %q, %t;
+            .reg .pred %a;
+            ld.param.u64 %plan, [PLAN];
+            ld.param.u64 %fills, [FILLS];
+            ld.param.u64 %ctrl, [CONTROL];
+            ld.param.u32 %layer, [LAYER];
+            ld.param.u32 %count, [COUNT];
+            ld.param.u32 %window, [WINDOW];
+            mov.u32 %t, 1;
+            setp.gt.u32 %a, %layer, 65534;
+            @%a bra FAIL;
+            sub.u32 %i, %count, 1;
+            setp.ge.u32 %a, %i, 512;
+            @%a bra FAIL;
+            and.b32 %i, %count, 7;
+            setp.ne.u32 %a, %i, 0;
+            @%a bra FAIL;
+            setp.ge.u32 %a, %window, 64;
+            @%a bra FAIL;
+            shl.b32 %p, %window, 3;
+            setp.ge.u32 %a, %p, %count;
+            @%a bra FAIL;
+            ld.global.u32 %nf, [%plan];
+            setp.gt.u32 %a, %nf, %count;
+            @%a bra FAIL;
+            min.u32 %t, %nf, %p;
+            sub.u32 %nf, %nf, %t;
+            min.u32 %nf, %nf, 8;
+            st.global.u32 [%fills], %nf;
+            setp.eq.u32 %a, %nf, 0;
+            @%a ret;
+            mad.wide.u32 %plan, %p, 4, %plan;
+            mov.u32 %i, 0;
+        SLICE:
+            mad.wide.u32 %ptr, %i, 4, %plan;
+            ld.global.u32 %t, [%ptr+4];
+            mad.wide.u32 %ptr, %i, 4, %fills;
+            st.global.u32 [%ptr+4], %t;
+            add.u32 %i, %i, 1;
+            setp.lt.u32 %a, %i, %nf;
+            @%a bra SLICE;
+    """)
+    exchange_pages(true)
+    line("""
+        SAVE:
+            ret;
+        }
     """)
 }
 
@@ -1607,7 +1673,120 @@ func copy_pages() uses /io/stdout:wo {
     """)
 }
 
+// SM80 router GEMM for long blocks. One warp owns a 16 expert by
+// 8 token tile. Reading fragments directly exposes many independent
+// tiles even when the entire prompt fits in one 64-token block.
+func router2048_tensor() uses /io/stdout:wo {
+    line("""
+        .visible .entry kd_router_bf16_2048_tensor(
+            .param .u64 W, .param .u64 X, .param .u64 Y,
+            .param .u32 EXPERTS, .param .u32 TOKENS)
+        .reqntid 32, 1, 1
+        {
+            .reg .u64 %w, %x, %y;
+            .reg .u32 %m, %n, %lane, %col, %group, %row, %tok, %tile, %k, %i;
+            .reg .b32 %a<4>, %b<2>, %v;
+            .reg .f32 %f<4>, %c<4>, %piece;
+            .reg .pred %lo, %hi, %input, %write, %loop;
+            ld.param.u64 %w, [W];
+            ld.param.u64 %x, [X];
+            ld.param.u64 %y, [Y];
+            ld.param.u32 %m, [EXPERTS];
+            ld.param.u32 %n, [TOKENS];
+            mov.u32 %lane, %tid.x;
+            shr.u32 %group, %lane, 2;
+            and.b32 %col, %lane, 3;
+            mov.u32 %row, %ctaid.x;
+            mad.lo.u32 %row, %row, 16, %group;
+            mov.u32 %tile, %ctaid.y;
+            shl.b32 %tile, %tile, 3;
+            add.u32 %tok, %tile, %group;
+            setp.lt.u32 %lo, %row, %m;
+            add.u32 %i, %row, 8;
+            setp.lt.u32 %hi, %i, %m;
+            setp.lt.u32 %input, %tok, %n;
+            mad.wide.u32 %w, %row, 4096, %w;
+            mad.wide.u32 %w, %col, 4, %w;
+            mad.wide.u32 %x, %tok, 8192, %x;
+            mad.wide.u32 %x, %col, 8, %x;
+            mov.u32 %a0, 0;
+            mov.u32 %a1, 0;
+            mov.u32 %a2, 0;
+            mov.u32 %a3, 0;
+            mov.f32 %f0, 0f00000000;
+            mov.f32 %f1, 0f00000000;
+            mov.f32 %f2, 0f00000000;
+            mov.f32 %f3, 0f00000000;
+            mov.f32 %c0, 0f00000000;
+            mov.f32 %c1, 0f00000000;
+            mov.f32 %c2, 0f00000000;
+            mov.f32 %c3, 0f00000000;
+            mov.u32 %k, 0;
+        TILE:
+    """)
+    // Each lane loads two adjacent pairs separated by eight columns.
+    // An incomplete tile must keep all 32 lanes active for every MMA.
+    for step in 0..4 {
+        println("    @%lo ld.global.nc.u32 %a0, [%w+{}];", step*32)
+        println("    @%hi ld.global.nc.u32 %a1, [%w+{}];", step*32+32768)
+        println("    @%lo ld.global.nc.u32 %a2, [%w+{}];", step*32+16)
+        println("    @%hi ld.global.nc.u32 %a3, [%w+{}];", step*32+32784)
+        println("    @%input ld.global.nc.v2.f32 {}%f0,%f1{}, [%x+{}];", "{", "}", step*64)
+        println("    @%input ld.global.nc.v2.f32 {}%f2,%f3{}, [%x+{}];", "{", "}", step*64+32)
+        // Match the CUDA GEMM: three successive BF16 residuals per
+        // 16-wide K step, in that order, with one FP32 accumulator.
+        for part in 0..3 {
+            line("""
+                cvt.rn.bf16x2.f32 %b0, %f1, %f0;
+                cvt.rn.bf16x2.f32 %b1, %f3, %f2;
+                mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+                    {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+            """)
+            if part < 2 {
+                for pair in 0..2 {
+                    println("    shl.b32 %v, %b{}, 16;", pair)
+                    line("    mov.b32 %piece, %v;")
+                    println("    sub.rn.f32 %f{}, %f{}, %piece;", pair*2, pair*2)
+                    println("    and.b32 %v, %b{}, 0xffff0000;", pair)
+                    line("    mov.b32 %piece, %v;")
+                    println("    sub.rn.f32 %f{}, %f{}, %piece;", pair*2+1, pair*2+1)
+                }
+            }
+        }
+    }
+    line("""
+            add.u64 %w, %w, 128;
+            add.u64 %x, %x, 256;
+            add.u32 %k, %k, 64;
+            setp.lt.u32 %loop, %k, 2048;
+            @%loop bra TILE;
+
+            mad.lo.u32 %tok, %col, 2, %tile;
+            mad.lo.u32 %i, %tok, %m, %row;
+            mad.wide.u32 %y, %i, 4, %y;
+            setp.lt.and.u32 %write, %tok, %n, %lo;
+            @%write st.global.f32 [%y], %c0;
+            setp.lt.and.u32 %write, %tok, %n, %hi;
+            @%write st.global.f32 [%y+32], %c2;
+            add.u32 %tok, %tok, 1;
+            mad.wide.u32 %y, %m, 4, %y;
+            setp.lt.and.u32 %write, %tok, %n, %lo;
+            @%write st.global.f32 [%y], %c1;
+            setp.lt.and.u32 %write, %tok, %n, %hi;
+            @%write st.global.f32 [%y+32], %c3;
+            ret;
+        }
+    """)
+}
+
 func main() -> i32 uses /io/stdout:wo {
+    if os.argc() == 2 && os.argv(1) == "router" {
+        line(".version 7.0")
+        line(".target sm_80")
+        line(".address_size 64")
+        router2048_tensor()
+        return 0
+    }
     line(".version 6.4")
     line(".target sm_75")
     line(".address_size 64")
@@ -1633,5 +1812,6 @@ func main() -> i32 uses /io/stdout:wo {
     top8()
     paged_cache(true, false)
     copy_pages()
+    group_request()
     return 0
 }
