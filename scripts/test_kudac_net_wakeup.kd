@@ -298,6 +298,162 @@ func pollCloseSrc(threads: str) -> str {
     return cat(head, cat(loopbackHelper(), tail))
 }
 
+func readReadyCloseSrc(threads: str, rounds: str, allowPreClose: bool) -> str {
+    var preClose = "false"
+    if allowPreClose {
+        preClose = "true"
+    }
+    let head = cat("pkg repro\n\n@budget(threads = ", cat(threads, ")\n\n"))
+    let mid = cat(loopbackHelper(), cat("\nconst (\n    ErrBadFD: i32 = 9\n    AllowPreClose: bool = ", cat(preClose, cat("\n    Rounds: usize = ", cat(rounds, "\n)\n")))))
+    return cat(head, cat(mid, """
+
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")
+            if l.err != 0 {
+                return 1
+            }
+            if setEndpoint(l.val).err != 0 {
+                net.close(l.val)
+                return 2
+            }
+            var bad: usize = 0
+            for round in 0..Rounds {
+                let pr = pair(l.val)
+                if pr.err != 0 {
+                    net.close(l.val)
+                    return 3
+                }
+                let p = pr.val
+                let started = chan<i32>(1)
+                let go = chan<i32>(1)
+                let done = chan<i32>(1)
+                let res = chan<i32>(1)
+                par {
+                    {
+                        let _s = <-started
+                        pauseMs(5)
+                        go <- 1
+                        let _w = net.write(p.near, b"X")
+                    }
+                    {
+                        let _g = <-go
+                        net.close(p.far)
+                        let q = pair(l.val)
+                        if q.err == 0 {
+                            let _w1 = net.write(q.val.near, b"NEW!")
+                            let _w2 = net.write(q.val.far, b"NEW!")
+                            let _d = <-done
+                            net.close(q.val.near)
+                            net.close(q.val.far)
+                        } else {
+                            let _d = <-done
+                        }
+                    }
+                    {
+                        var buf: [16]u8
+                        started <- 1
+                        let r = net.read(p.far, buf)
+                        if r.err != 0 {
+                            res <- r.err
+                        } else if AllowPreClose && r.val == 1 && buf[0] == 88 {
+                            // Legitimate pre-close byte "X" written before closeFD ran.
+                            res <- ErrBadFD
+                        } else {
+                            res <- -(r.val as i32) - 1
+                        }
+                        done <- 1
+                    }
+                }
+                let got = <-res
+                net.close(p.near)
+                if got != ErrBadFD {
+                    println("round {} got {}", round, got)
+                    bad += 1
+                }
+            }
+            net.close(l.val)
+            if bad != 0 {
+                return 4
+            }
+            println("ok")
+            return 0
+        }
+        """))
+}
+
+func pollReadyCloseSrc(threads: str, rounds: str, allowPreClose: bool) -> str {
+    var preClose = "false"
+    if allowPreClose {
+        preClose = "true"
+    }
+    let head = cat("pkg repro\n\n@budget(threads = ", cat(threads, ")\n\n"))
+    let mid = cat(loopbackHelper(), cat("\nconst (\n    PollIn: u16 = 1\n    PollNval: u16 = 32\n    AllowPreClose: bool = ", cat(preClose, cat("\n    Rounds: usize = ", cat(rounds, "\n)\n")))))
+    return cat(head, cat(mid, """
+
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")
+            if l.err != 0 {
+                return 1
+            }
+            if setEndpoint(l.val).err != 0 {
+                net.close(l.val)
+                return 2
+            }
+            var bad: usize = 0
+            for round in 0..Rounds {
+                let pr = pair(l.val)
+                if pr.err != 0 {
+                    net.close(l.val)
+                    return 3
+                }
+                let p = pr.val
+                let started = chan<i32>(1)
+                let go = chan<i32>(1)
+                let done = chan<i32>(1)
+                let res = chan<i32>(1)
+                par {
+                    {
+                        let _s = <-started
+                        pauseMs(5)
+                        go <- 1
+                        let _w = net.write(p.near, b"X")
+                    }
+                    {
+                        let _g = <-go
+                        net.close(p.far)
+                        let _d = <-done
+                    }
+                    {
+                        var fds: [1]i32 = [p.far]
+                        var events: [1]u16 = [PollIn]
+                        var out: [1]u16 = [0u16]
+                        started <- 1
+                        let r = net.poll(fds, events, out, 60000)
+                        if r.err == 0 && r.val == 1 && ((out[0] & PollNval) != 0 || (AllowPreClose && out[0] == PollIn)) {
+                            res <- 0
+                        } else {
+                            res <- -(out[0] as i32) - 1
+                        }
+                        done <- 1
+                    }
+                }
+                let got = <-res
+                net.close(p.near)
+                if got != 0 {
+                    println("round {} got {}", round, got)
+                    bad += 1
+                }
+            }
+            net.close(l.val)
+            if bad != 0 {
+                return 4
+            }
+            println("ok")
+            return 0
+        }
+        """))
+}
+
 func suite(compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var ok = true
     if !runExpect(compiler, "read-close-4", readCloseSrc("4", false), "ok\n") {
@@ -312,10 +468,22 @@ func suite(compiler: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/st
     if !runExpect(compiler, "read-close-reuse-1", readCloseSrc("1", true), "ok\n") {
         ok = false
     }
+    if !runExpect(compiler, "read-ready-close-1", readReadyCloseSrc("1", "10", false), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "read-ready-close-4", readReadyCloseSrc("4", "50", true), "ok\n") {
+        ok = false
+    }
     if !runExpect(compiler, "accept-close-4", acceptCloseSrc("4"), "ok\n") {
         ok = false
     }
     if !runExpect(compiler, "poll-close-4", pollCloseSrc("4"), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "poll-ready-close-1", pollReadyCloseSrc("1", "10", false), "ok\n") {
+        ok = false
+    }
+    if !runExpect(compiler, "poll-ready-close-4", pollReadyCloseSrc("4", "50", true), "ok\n") {
         ok = false
     }
     return ok
