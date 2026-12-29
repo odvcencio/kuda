@@ -1,0 +1,1393 @@
+// std.toml — streaming TOML 1.0. Tokens borrow the input. Drain Next to Eof
+// to check the entire document. The reader tracks 128 live key components,
+// including table names, and allows 32 nested containers or key components.
+pkg std.toml
+
+import (
+    std.text
+    std.time
+)
+
+const (
+    MaxDepth: usize = 32
+    ByteBS: u8 = 8
+    ByteTab: u8 = 9
+    ByteLF: u8 = 10
+    ByteFF: u8 = 12
+    ByteCR: u8 = 13
+    ByteSpace: u8 = 32
+    ByteQuote: u8 = 34
+    ByteHash: u8 = 35
+    ByteApostrophe: u8 = 39
+    BytePlus: u8 = 43
+    ByteComma: u8 = 44
+    ByteMinus: u8 = 45
+    ByteDot: u8 = 46
+    ByteZero: u8 = 48
+    ByteNine: u8 = 57
+    ByteColon: u8 = 58
+    ByteEqual: u8 = 61
+    ByteA: u8 = 65
+    ByteE: u8 = 69
+    ByteF: u8 = 70
+    ByteT: u8 = 84
+    ByteU: u8 = 85
+    ByteZ: u8 = 90
+    ByteOpen: u8 = 91
+    ByteEscape: u8 = 92
+    ByteClose: u8 = 93
+    ByteUnder: u8 = 95
+    ByteLowerA: u8 = 97
+    ByteLowerB: u8 = 98
+    ByteLowerE: u8 = 101
+    ByteLowerF: u8 = 102
+    ByteLowerN: u8 = 110
+    ByteLowerO: u8 = 111
+    ByteLowerR: u8 = 114
+    ByteLowerT: u8 = 116
+    ByteLowerU: u8 = 117
+    ByteLowerX: u8 = 120
+    ByteLowerZ: u8 = 122
+    ByteBrace: u8 = 123
+    ByteEndBrace: u8 = 125
+    ByteDel: u8 = 127
+)
+
+enum TomlErr {
+    Syntax,
+    Range,
+    Duplicate,
+    Depth,
+    Capacity,
+    Short,
+}
+
+enum TomlKind {
+    Eof,
+    Table,
+    ArrayTable,
+    String,
+    Integer,
+    Float,
+    Boolean,
+    Array,
+    Inline,
+    DateTime,
+}
+
+// key holds the original dotted path relative to the current table. raw holds
+// the complete value including any delimiters. Table headers have no value.
+struct TomlToken {
+    kind: TomlKind,
+    key: []u8,
+    raw: []u8,
+}
+
+func horizontal(c: u8) -> bool {
+    return c == ByteTab || c == ByteSpace
+}
+
+func eol(c: u8) -> bool {
+    return c == ByteLF || c == ByteCR
+}
+
+func newline(s: []u8, at: usize) -> usize ! TomlErr {
+    if at < s.len && s[at] == ByteLF {
+        return at + 1
+    }
+    guard at < s.len && s.len - at >= 2 && s[at] == ByteCR && s[at + 1] == ByteLF else {
+        fail TomlErr.Syntax
+    }
+    return at + 2
+}
+
+// Comments and newlines are allowed between statements and array elements,
+// never between the entries of an inline table.
+func skip(s: []u8, start: usize, lines: bool) -> usize ! TomlErr {
+    var i = start
+    while i < s.len {
+        if horizontal(s[i]) {
+            i += 1
+        } else if lines && eol(s[i]) {
+            i = newline(s, i)?
+        } else if lines && s[i] == ByteHash {
+            let begin = i
+            while i < s.len && !eol(s[i]) {
+                guard (s[i] >= ByteSpace || s[i] == ByteTab) && s[i] != ByteDel else {
+                    fail TomlErr.Syntax
+                }
+                i += 1
+            }
+            guard text.ValidUTF8(s[begin..i]) else {
+                fail TomlErr.Syntax
+            }
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+func decimal(c: u8) -> bool {
+    return c >= ByteZero && c <= ByteNine
+}
+
+func digit(c: u8) -> u8 {
+    if decimal(c) {
+        return c - ByteZero
+    }
+    if c >= ByteA && c <= ByteF {
+        return c - ByteA + 10
+    }
+    if c >= ByteLowerA && c <= ByteLowerF {
+        return c - ByteLowerA + 10
+    }
+    return 16
+}
+
+// Decode one escape after the backslash. TOML escapes name Unicode scalar
+// values directly, so even paired UTF-16 surrogate escapes are invalid.
+func escape(s: []u8, at: usize) -> text.Codepoint ! TomlErr {
+    guard at < s.len else {
+        fail TomlErr.Syntax
+    }
+    let c = s[at]
+    var cp: u32
+    var i = at + 1
+    if c == ByteLowerU || c == ByteU {
+        var count: usize = 4
+        if c == ByteU {
+            count = 8
+        }
+        guard count <= s.len - i else {
+            fail TomlErr.Syntax
+        }
+        for _j in 0..count {
+            let d = digit(s[i])
+            guard d < 16 else {
+                fail TomlErr.Syntax
+            }
+            cp = cp * 16 + (d as u32)
+            i += 1
+        }
+        guard cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) else {
+            fail TomlErr.Syntax
+        }
+    } else {
+        cp = match c {
+            ByteQuote | ByteEscape => c as u32,
+            ByteLowerB => ByteBS as u32,
+            ByteLowerF => ByteFF as u32,
+            ByteLowerT => ByteTab as u32,
+            ByteLowerN => ByteLF as u32,
+            ByteLowerR => ByteCR as u32,
+            _ => 0,
+        }
+        guard cp != 0 else {
+            fail TomlErr.Syntax
+        }
+    }
+    return text.Codepoint.{ value: cp, next: i }
+}
+
+func quoted(c: u8) -> bool {
+    return c == ByteQuote || c == ByteApostrophe
+}
+
+// A validation pass and a decoding pass share the same scanner. Keys allow
+// only single-line forms. A multiline opening newline contributes no text.
+func string_end(s: []u8, start: usize, key: bool, emit: bool, dst: &mut text.StringBuilder) -> usize ! TomlErr {
+    guard start < s.len && quoted(s[start]) else {
+        fail TomlErr.Syntax
+    }
+    let q = s[start]
+    let multi = !key && s.len - start >= 3 && s[start + 1] == q && s[start + 2] == q
+    var i = start + 1
+    if multi {
+        i += 2
+        if i < s.len && eol(s[i]) {
+            i = newline(s, i)?
+        }
+    }
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c == q {
+            var n: usize = 1
+            if multi {
+                while n < 5 && i < s.len && s[i] == q {
+                    n += 1
+                    i += 1
+                }
+            }
+            let closed = !multi || n >= 3
+            if closed {
+                guard text.ValidUTF8(s[start..i]) else {
+                    fail TomlErr.Syntax
+                }
+                if !multi {
+                    return i
+                }
+                n -= 3
+            }
+            if emit {
+                for _j in 0..n {
+                    guard dst.AppendByte(q) else {
+                        fail TomlErr.Short
+                    }
+                }
+            }
+            if closed {
+                return i
+            }
+        } else if c == ByteEscape && q == ByteQuote {
+            if multi && i < s.len && (horizontal(s[i]) || eol(s[i])) {
+                i = newline(s, skip(s, i, false)?)?
+                while i < s.len && (horizontal(s[i]) || eol(s[i])) {
+                    if eol(s[i]) {
+                        i = newline(s, i)?
+                    } else {
+                        i += 1
+                    }
+                }
+            } else {
+                let code = escape(s, i)?
+                if emit && !dst.AppendCodepoint(code.value) {
+                    fail TomlErr.Short
+                }
+                i = code.next
+            }
+        } else if multi && eol(c) {
+            i = newline(s, i - 1)?
+            if emit && !dst.AppendByte(ByteLF) {
+                fail TomlErr.Short
+            }
+        } else {
+            guard (c >= ByteSpace || c == ByteTab) && c != ByteDel else {
+                fail TomlErr.Syntax
+            }
+            if emit && !dst.AppendByte(c) {
+                fail TomlErr.Short
+            }
+        }
+    }
+    fail TomlErr.Syntax
+}
+
+func ReadString(raw: []u8, mut out: []mut u8) -> []u8 ! TomlErr {
+    var dst = text.NewStringBuilder(out)
+    let end = string_end(raw, 0, false, true, &mut dst)?
+    guard end == raw.len else {
+        fail TomlErr.Syntax
+    }
+    return dst.Bytes()
+}
+
+func sign(c: u8) -> bool {
+    return c == BytePlus || c == ByteMinus
+}
+
+func digits(s: []u8, at: usize, base: u8) -> usize ! TomlErr {
+    guard at < s.len && digit(s[at]) < base else {
+        fail TomlErr.Syntax
+    }
+    var i = at + 1
+    while i < s.len {
+        if s[i] == ByteUnder {
+            i += 1
+            guard i < s.len && digit(s[i]) < base else {
+                fail TomlErr.Syntax
+            }
+        } else if digit(s[i]) >= base {
+            break
+        }
+        i += 1
+    }
+    return i
+}
+
+struct Number {
+    kind: TomlKind,
+    integer: i64,
+    real: f64,
+}
+
+func integer(s: []u8, base: u8, negative: bool) -> Number ! TomlErr {
+    var acc: u64
+    var limit: u64 = 9223372036854775807
+    if negative {
+        limit += 1
+    }
+    for c in s {
+        if c != ByteUnder {
+            let d = digit(c) as u64
+            guard acc <= (limit - d) / (base as u64) else {
+                fail TomlErr.Range
+            }
+            acc = acc * (base as u64) + d
+        }
+    }
+    if negative {
+        acc = 0u64 - acc
+    }
+    return Number.{ kind: TomlKind.Integer, integer: acc as i64 }
+}
+
+// Only floats containing separators need a scratch copy. Their normalized
+// spelling is limited to 1024 bytes. ParseFloat rounds once to binary64.
+func real(s: []u8) -> Number ! TomlErr {
+    var data = s
+    var buf: [1024]u8
+    for c in s {
+        if c == ByteUnder {
+            var n: usize
+            for b in s {
+                if b != ByteUnder {
+                    guard n < buf.len else {
+                        fail TomlErr.Capacity
+                    }
+                    buf[n] = b
+                    n += 1
+                }
+            }
+            data = buf[0..n]
+            break
+        }
+    }
+    match text.ParseFloat(data) {
+        Result.Ok(v) => {
+            return Number.{ kind: TomlKind.Float, real: v }
+        },
+        _ => {},
+    }
+    fail TomlErr.Range
+}
+
+func number(s: []u8) -> Number ! TomlErr {
+    guard s.len > 0 else {
+        fail TomlErr.Syntax
+    }
+    let negative = s[0] == ByteMinus
+    var at: usize
+    if sign(s[0]) {
+        at = 1
+    } else if s.len > 1 && s[0] == ByteZero {
+        let base: u8 = match s[1] {
+            ByteLowerX => 16,
+            ByteLowerO => 8,
+            ByteLowerB => 2,
+            _ => 10,
+        }
+        if base != 10 {
+            let end = digits(s, 2, base)?
+            guard end == s.len else {
+                fail TomlErr.Syntax
+            }
+            return integer(s[2..], base, false)
+        }
+    }
+    let word = s[at..].as_str()
+    if word == "inf" || word == "nan" {
+        var bits: u64 = 0x7ff0000000000000
+        if word == "nan" {
+            bits = 0x7ff8000000000000
+        }
+        if negative {
+            bits |= 1u64 << 63
+        }
+        return Number.{ kind: TomlKind.Float, real: math.f64_from_bits(bits) }
+    }
+    var i = digits(s, at, 10)?
+    guard i - at == 1 || s[at] != ByteZero else {
+        fail TomlErr.Syntax
+    }
+    if i == s.len {
+        return integer(s[at..], 10, negative)
+    }
+    if s[i] == ByteDot {
+        i = digits(s, i + 1, 10)?
+    }
+    if i < s.len && (s[i] == ByteLowerE || s[i] == ByteE) {
+        i += 1
+        if i < s.len && sign(s[i]) {
+            i += 1
+        }
+        i = digits(s, i, 10)?
+    }
+    guard i == s.len else {
+        fail TomlErr.Syntax
+    }
+    return real(s)
+}
+
+func ReadInt(raw: []u8) -> i64 ! TomlErr {
+    let n = number(raw)?
+    guard n.kind == TomlKind.Integer else {
+        fail TomlErr.Syntax
+    }
+    return n.integer
+}
+
+func ReadFloat(raw: []u8) -> f64 ! TomlErr {
+    let n = number(raw)?
+    guard n.kind == TomlKind.Float else {
+        fail TomlErr.Syntax
+    }
+    return n.real
+}
+
+func ReadBool(raw: []u8) -> bool ! TomlErr {
+    if raw.as_str() == "true" {
+        return true
+    }
+    guard raw.as_str() == "false" else {
+        fail TomlErr.Syntax
+    }
+    return false
+}
+
+func pair(s: []u8, at: usize, limit: u8) -> bool {
+    return at < s.len && s.len - at >= 2 && decimal(s[at]) && decimal(s[at + 1]) && (s[at] - ByteZero) * 10 + (s[at + 1] - ByteZero) <= limit
+}
+
+func clock_part(s: []u8) -> bool {
+    return s.len >= 5 && pair(s, 0, 23) && s[2] == ByteColon && pair(s, 3, 59)
+}
+
+// Preserve the full date/time spelling, including local times and arbitrary
+// fractional precision. Offsets apply only to date-time values.
+func datetime(s: []u8) -> bool {
+    var i: usize
+    if s.len >= 10 && s[4] == ByteMinus {
+        match time.ParseDate(s[0..10]) {
+            Result.Ok(_) => {},
+            _ => {
+                return false
+            },
+        }
+        if s.len == 10 {
+            return true
+        }
+        if s[10] != ByteSpace && s[10] != ByteT && s[10] != ByteLowerT {
+            return false
+        }
+        i = 11
+    }
+    guard s.len - i >= 8 && clock_part(s[i..]) && s[i + 5] == ByteColon && pair(s, i + 6, 60) else {
+        return false
+    }
+    i += 8
+    if i < s.len && s[i] == ByteDot {
+        i += 1
+        guard i < s.len && decimal(s[i]) else {
+            return false
+        }
+        while i < s.len && decimal(s[i]) {
+            i += 1
+        }
+    }
+    if i == s.len {
+        return true
+    }
+    guard s.len >= 11 && s[4] == ByteMinus else {
+        return false
+    }
+    if s[i] == ByteZ || s[i] == ByteLowerZ {
+        return i + 1 == s.len
+    }
+    return sign(s[i]) && s.len - i == 6 && clock_part(s[i + 1..])
+}
+
+// An implicit parent of [a.b] may later become [a]. A parent created by
+// a dotted assignment is already defined. Inline tables are closed values.
+enum KeyKind {
+    Implicit,
+    Dotted,
+    Table,
+    ArrayTable,
+    Value,
+}
+
+struct KeyPart {
+    parent: usize,
+    name: []u8,
+    basic: bool,
+    kind: KeyKind,
+}
+
+struct TomlReader {
+    data: []u8,
+    pos: usize,
+    close: u8,
+    table: usize,
+    keys: [128]KeyPart,
+    count: usize,
+    failed: bool,
+    done: bool,
+}
+
+func NewReader(data: []u8) -> TomlReader {
+    return TomlReader.{ data: data }
+}
+
+// Items streams the entries of one array or inline table returned by Next.
+func Items(raw: []u8) -> TomlReader ! TomlErr {
+    guard raw.len > 0 else {
+        fail TomlErr.Syntax
+    }
+    if raw[0] == ByteOpen {
+        return TomlReader.{ data: raw, pos: 1, close: ByteClose }
+    }
+    guard raw[0] == ByteBrace else {
+        fail TomlErr.Syntax
+    }
+    return TomlReader.{ data: raw, pos: 1, close: ByteEndBrace }
+}
+
+func bare(c: u8) -> bool {
+    return decimal(c) || (c >= ByteA && c <= ByteZ) || (c >= ByteLowerA && c <= ByteLowerZ) || c == ByteMinus || c == ByteUnder
+}
+
+func key_rune(part: KeyPart, at: usize) -> text.Codepoint ! TomlErr {
+    if part.basic && at < part.name.len && part.name[at] == ByteEscape {
+        return escape(part.name, at + 1)
+    }
+    match text.NextCodepoint(part.name, at) {
+        Result.Ok(v) => {
+            return v
+        },
+        _ => {},
+    }
+    fail TomlErr.Syntax
+}
+
+// Compare decoded names without hashing or copying the keys. E.g. a, 'a'
+// and "\u0061" are the same name, but "a.b" and a.b are different paths.
+func same_name(a: KeyPart, b: KeyPart) -> bool ! TomlErr {
+    if a.basic == b.basic {
+        if a.name.as_str() == b.name.as_str() {
+            return true
+        }
+        if !a.basic {
+            return false
+        }
+    }
+    var i: usize
+    var j: usize
+    while i < a.name.len && j < b.name.len {
+        let x = key_rune(a, i)?
+        let y = key_rune(b, j)?
+        if x.value != y.value {
+            return false
+        }
+        i = x.next
+        j = y.next
+    }
+    return i == a.name.len && j == b.name.len
+}
+
+// One-based indices keep the root separate from the first key. Search the
+// latest instance first so child headers bind to the current [[array]].
+func register(r: &mut TomlReader, part: KeyPart) -> usize ! TomlErr {
+    var i = r.count
+    while i > 0 {
+        i -= 1
+        let old = r.keys[i]
+        if old.parent != part.parent {
+            continue
+        }
+        let equal = same_name(old, part)?
+        if !equal {
+            continue
+        }
+        if part.kind == KeyKind.ArrayTable && old.kind == KeyKind.ArrayTable {
+            break
+        }
+        if part.kind == KeyKind.Implicit && old.kind != KeyKind.Value {
+            return i + 1
+        }
+        if part.kind == KeyKind.Dotted && old.kind == KeyKind.Dotted {
+            return i + 1
+        }
+        if old.kind == KeyKind.Implicit && (part.kind == KeyKind.Table || part.kind == KeyKind.Dotted) {
+            r.keys[i].kind = part.kind
+            return i + 1
+        }
+        fail TomlErr.Duplicate
+    }
+    guard r.count < r.keys.len else {
+        fail TomlErr.Capacity
+    }
+    r.keys[r.count] = part
+    r.count += 1
+    return r.count
+}
+
+func key_path(r: &mut TomlReader, root: usize, kind: KeyKind) -> []u8 ! TomlErr {
+    let s = r.data
+    let start = skip(s, r.pos, false)?
+    var i = start
+    var parent = root
+    var unused: text.StringBuilder
+    for _j in 0..MaxDepth {
+        guard i < s.len else {
+            fail TomlErr.Syntax
+        }
+        var part = KeyPart.{ parent: parent, kind: kind }
+        let at = i
+        if quoted(s[i]) {
+            part.basic = s[i] == ByteQuote
+            i = string_end(s, i, true, false, &mut unused)?
+            part.name = s[at + 1..i - 1]
+        } else {
+            while i < s.len && bare(s[i]) {
+                i += 1
+            }
+            guard i > at else {
+                fail TomlErr.Syntax
+            }
+            part.name = s[at..i]
+        }
+        let end = i
+        i = skip(s, i, false)?
+        if i == s.len || s[i] != ByteDot {
+            let id = register(r, part)?
+            if kind != KeyKind.Value {
+                r.table = id
+            }
+            r.pos = i
+            return s[start..end]
+        }
+        part.kind = KeyKind.Implicit
+        if kind == KeyKind.Value {
+            part.kind = KeyKind.Dotted
+        }
+        parent = register(r, part)?
+        i = skip(s, i + 1, false)?
+    }
+    fail TomlErr.Depth
+}
+
+func take(r: &mut TomlReader, c: u8) -> bool {
+    if r.pos < r.data.len && r.data[r.pos] == c {
+        r.pos += 1
+        return true
+    }
+    return false
+}
+
+func header(r: &mut TomlReader) -> TomlToken ! TomlErr {
+    let array = take(r, ByteOpen)
+    var kind = KeyKind.Table
+    var t = TomlToken.{ kind: TomlKind.Table }
+    if array {
+        kind = KeyKind.ArrayTable
+        t.kind = TomlKind.ArrayTable
+    }
+    t.key = key_path(r, 0, kind)?
+    guard take(r, ByteClose) && (!array || take(r, ByteClose)) else {
+        fail TomlErr.Syntax
+    }
+    return t
+}
+
+func atom(r: &mut TomlReader) -> TomlKind ! TomlErr {
+    let s = r.data
+    let start = r.pos
+    var i = start
+    while i < s.len {
+        let c = s[i]
+        if c == ByteSpace && i - start == 10 && s[start + 4] == ByteMinus && s.len - i > 3 && s[i + 3] == ByteColon {
+            i += 1
+            continue
+        }
+        if horizontal(c) || eol(c) || c == ByteHash || c == ByteComma || c == ByteClose || c == ByteEndBrace {
+            break
+        }
+        i += 1
+    }
+    r.pos = i
+    let raw = s[start..i]
+    if raw.as_str() == "true" || raw.as_str() == "false" {
+        return TomlKind.Boolean
+    }
+    if datetime(raw) {
+        return TomlKind.DateTime
+    }
+    let n = number(raw)?
+    return n.kind
+}
+
+func assignment(r: &mut TomlReader, parent: usize) -> []u8 ! TomlErr {
+    let key = key_path(r, parent, KeyKind.Value)?
+    guard take(r, ByteEqual) else {
+        fail TomlErr.Syntax
+    }
+    r.pos = skip(r.data, r.pos, false)?
+    return key
+}
+
+// After an item, consume its comma or leave the closing byte for the next
+// step. Only arrays allow trailing commas and newlines between items.
+func separator(r: &mut TomlReader, close: u8) -> void ! TomlErr {
+    let s = r.data
+    r.pos = skip(s, r.pos, close == ByteClose)?
+    if close == 0 {
+        guard r.pos == s.len || eol(s[r.pos]) || s[r.pos] == ByteHash else {
+            fail TomlErr.Syntax
+        }
+    } else if take(r, ByteComma) {
+        r.pos = skip(s, r.pos, close == ByteClose)?
+        if close == ByteEndBrace && r.pos < s.len && s[r.pos] == close {
+            fail TomlErr.Syntax
+        }
+    } else {
+        guard r.pos < s.len && s[r.pos] == close else {
+            fail TomlErr.Syntax
+        }
+    }
+}
+
+struct Container {
+    close: u8,
+    saved: usize,
+}
+
+// Scan one complete value without recursion. Each open container remembers
+// the key count to restore when its inline tables go out of scope.
+func value(r: &mut TomlReader, depth: usize) -> TomlKind ! TomlErr {
+    var stack: [32]Container
+    var top: usize
+    var kind = TomlKind.Eof
+    while true {
+        guard r.pos < r.data.len else {
+            fail TomlErr.Syntax
+        }
+        let c = r.data[r.pos]
+        if c == ByteOpen || c == ByteBrace {
+            guard top < stack.len && depth + top < MaxDepth else {
+                fail TomlErr.Depth
+            }
+            var close = ByteClose
+            if c == ByteBrace {
+                close = ByteEndBrace
+            }
+            if top == 0 {
+                kind = TomlKind.Array
+                if c == ByteBrace {
+                    kind = TomlKind.Inline
+                }
+            }
+            stack[top] = Container.{ close: close, saved: r.count }
+            top += 1
+            r.pos = skip(r.data, r.pos + 1, c == ByteOpen)?
+        } else {
+            var scalar = TomlKind.String
+            if quoted(c) {
+                var unused: text.StringBuilder
+                r.pos = string_end(r.data, r.pos, false, false, &mut unused)?
+            } else {
+                scalar = atom(r)?
+            }
+            if top == 0 {
+                return scalar
+            }
+            separator(r, stack[top - 1].close)?
+        }
+        while top > 0 {
+            let frame = stack[top - 1]
+            if !take(r, frame.close) {
+                if frame.close == ByteEndBrace {
+                    assignment(r, r.keys.len + depth + top)?
+                }
+                break
+            }
+            r.count = frame.saved
+            top -= 1
+            if top > 0 {
+                separator(r, stack[top - 1].close)?
+            }
+        }
+        if top == 0 {
+            return kind
+        }
+    }
+    fail TomlErr.Syntax
+}
+
+func step(r: &mut TomlReader, close: u8, depth: usize) -> TomlToken ! TomlErr {
+    let s = r.data
+    r.pos = skip(s, r.pos, close != ByteEndBrace)?
+    if (close == 0 && r.pos == s.len) || (close != 0 && take(r, close)) {
+        return TomlToken.{ kind: TomlKind.Eof }
+    }
+    var t: TomlToken
+    if close == 0 && take(r, ByteOpen) {
+        t = header(r)?
+    } else {
+        if close == ByteEndBrace {
+            t.key = assignment(r, r.keys.len + depth)?
+        } else if close == 0 {
+            t.key = assignment(r, r.table)?
+        }
+        let start = r.pos
+        t.kind = value(r, depth)?
+        t.raw = s[start..r.pos]
+    }
+    separator(r, close)?
+    return t
+}
+
+// After any error the reader refuses to deliver further values.
+func Next(r: &mut TomlReader) -> TomlToken ! TomlErr {
+    guard !r.failed && r.pos <= r.data.len && r.count <= r.keys.len else {
+        fail TomlErr.Syntax
+    }
+    if r.done {
+        return TomlToken.{ kind: TomlKind.Eof }
+    }
+    r.failed = true
+    var depth: usize
+    if r.close != 0 {
+        depth = 1
+    }
+    let t = step(r, r.close, depth)?
+    if t.kind == TomlKind.Eof {
+        guard r.pos == r.data.len else {
+            fail TomlErr.Syntax
+        }
+        r.done = true
+    }
+    r.failed = false
+    return t
+}
+
+func Validate(data: []u8) -> void ! TomlErr {
+    var r = NewReader(data)
+    while true {
+        let t = Next(&mut r)?
+        if t.kind == TomlKind.Eof {
+            return
+        }
+    }
+}
+
+// ReadValue checks a single complete value, with no surrounding whitespace.
+func ReadValue(raw: []u8) -> TomlToken ! TomlErr {
+    var r = NewReader(raw)
+    let kind = value(&mut r, 0)?
+    guard r.pos == raw.len else {
+        fail TomlErr.Syntax
+    }
+    return TomlToken.{ kind: kind, raw: raw }
+}
+
+// The writer borrows caller memory. Use Key or KeyPath before each value
+// (except inside arrays), then call TomlText to validate and obtain the bytes.
+struct TomlBuf {
+    dst: text.StringBuilder,
+    depth: usize,
+    pending: bool,
+    comma: bool,
+    failed: bool,
+    err: TomlErr,
+}
+
+func TomlInit(mut out: []mut u8) -> TomlBuf {
+    return TomlBuf.{ dst: text.NewStringBuilder(out) }
+}
+
+func reject(w: &mut TomlBuf, err: TomlErr) {
+    if !w.failed {
+        w.failed = true
+        w.err = err
+    }
+}
+
+func put(w: &mut TomlBuf, s: str) {
+    if !w.failed && !w.dst.Append(s) {
+        reject(w, TomlErr.Short)
+    }
+}
+
+func put_byte(w: &mut TomlBuf, c: u8) {
+    if !w.failed && !w.dst.AppendByte(c) {
+        reject(w, TomlErr.Short)
+    }
+}
+
+func write_string(w: &mut TomlBuf, data: []u8) {
+    guard text.ValidUTF8(data) else {
+        reject(w, TomlErr.Syntax)
+        return
+    }
+    put_byte(w, ByteQuote)
+    let hex: []u8 = b"0123456789ABCDEF"
+    for c in data {
+        if w.failed {
+            return
+        }
+        if c == ByteQuote || c == ByteEscape {
+            put_byte(w, ByteEscape)
+            put_byte(w, c)
+        } else if c == ByteTab {
+            put(w, "\\t")
+        } else if c == ByteLF {
+            put(w, "\\n")
+        } else if c == ByteCR {
+            put(w, "\\r")
+        } else if c < ByteSpace || c == ByteDel {
+            put(w, "\\u00")
+            put_byte(w, hex[(c >> 4) as usize])
+            put_byte(w, hex[(c & 15) as usize])
+        } else {
+            put_byte(w, c)
+        }
+    }
+    put_byte(w, ByteQuote)
+}
+
+// Each component is a logical key, so a literal dot stays inside quotes.
+func write_path(w: &mut TomlBuf, path: [][]u8, table: bool) {
+    guard !w.pending && path.len != 0 else {
+        reject(w, TomlErr.Syntax)
+        return
+    }
+    guard path.len <= MaxDepth else {
+        reject(w, TomlErr.Depth)
+        return
+    }
+    if table {
+        put_byte(w, ByteOpen)
+    }
+    for i, name in path {
+        if i > 0 {
+            put_byte(w, ByteDot)
+        }
+        var simple = name.len > 0
+        for c in name {
+            if !bare(c) {
+                simple = false
+                break
+            }
+        }
+        if simple {
+            put(w, name.as_str())
+        } else {
+            write_string(w, name)
+        }
+    }
+    if table {
+        put(w, "]\n")
+    } else {
+        put(w, " = ")
+        w.pending = true
+    }
+}
+
+func Table(w: &mut TomlBuf, name: []u8) {
+    let path: [1][]u8 = [name]
+    write_path(w, path[..], true)
+}
+
+func TablePath(w: &mut TomlBuf, path: [][]u8) {
+    write_path(w, path, true)
+}
+
+func Key(w: &mut TomlBuf, name: []u8) {
+    let path: [1][]u8 = [name]
+    write_path(w, path[..], false)
+}
+
+func KeyPath(w: &mut TomlBuf, path: [][]u8) {
+    write_path(w, path, false)
+}
+
+func begin_value(w: &mut TomlBuf) {
+    if !w.pending {
+        reject(w, TomlErr.Syntax)
+    } else if w.comma {
+        put(w, ", ")
+    }
+}
+
+func end_value(w: &mut TomlBuf) {
+    w.comma = w.depth > 0
+    if !w.comma {
+        put_byte(w, ByteLF)
+        w.pending = false
+    }
+}
+
+func StringVal(w: &mut TomlBuf, data: []u8) {
+    begin_value(w)
+    write_string(w, data)
+    end_value(w)
+}
+
+func IntVal(w: &mut TomlBuf, n: i64) {
+    begin_value(w)
+    if !w.failed && !w.dst.AppendI64(n) {
+        reject(w, TomlErr.Short)
+    }
+    end_value(w)
+}
+
+// Print 17 significant digits to round-trip finite binary64 values. Preserve
+// the sign of infinity and NaN. TOML has no representation for NaN payloads.
+func FloatVal(w: &mut TomlBuf, n: f64) {
+    begin_value(w)
+    let bits = math.f64_bits(n)
+    let magnitude = bits & 0x7fffffffffffffff
+    if magnitude >= 0x7ff0000000000000 {
+        if bits >> 63 != 0 {
+            put_byte(w, ByteMinus)
+        }
+        if magnitude == 0x7ff0000000000000 {
+            put(w, "inf")
+        } else {
+            put(w, "nan")
+        }
+    } else {
+        var buf: [24]u8
+        let s = text.FormatF64(n, 16, true, 0, ByteSpace, buf[..]) ?? b""
+        if s.len == 0 {
+            reject(w, TomlErr.Range)
+        }
+        put(w, s.as_str())
+    }
+    end_value(w)
+}
+
+func BoolVal(w: &mut TomlBuf, v: bool) {
+    begin_value(w)
+    if v {
+        put(w, "true")
+    } else {
+        put(w, "false")
+    }
+    end_value(w)
+}
+
+func ArrBegin(w: &mut TomlBuf) {
+    guard w.depth < MaxDepth else {
+        reject(w, TomlErr.Depth)
+        return
+    }
+    begin_value(w)
+    put_byte(w, ByteOpen)
+    w.depth += 1
+    w.comma = false
+}
+
+func ArrEnd(w: &mut TomlBuf) {
+    guard w.depth > 0 else {
+        reject(w, TomlErr.Syntax)
+        return
+    }
+    w.depth -= 1
+    put_byte(w, ByteClose)
+    end_value(w)
+}
+
+// RawVal accepts exactly one TOML value, including dates and inline tables.
+func RawVal(w: &mut TomlBuf, raw: []u8) {
+    begin_value(w)
+    match ReadValue(raw) {
+        Result.Ok(_) => put(w, raw.as_str()),
+        TomlErr.Syntax => reject(w, TomlErr.Syntax),
+        TomlErr.Range => reject(w, TomlErr.Range),
+        TomlErr.Duplicate => reject(w, TomlErr.Duplicate),
+        TomlErr.Depth => reject(w, TomlErr.Depth),
+        TomlErr.Capacity => reject(w, TomlErr.Capacity),
+        TomlErr.Short => reject(w, TomlErr.Short),
+    }
+    end_value(w)
+}
+
+// Validate the completed document with the same duplicate and capacity
+// checks used by readers, so a failed write never returns a partial document.
+func TomlText(w: &TomlBuf) -> []u8 ! TomlErr {
+    if w.failed {
+        let why = w.err
+        fail why
+    }
+    guard !w.pending && w.depth == 0 else {
+        fail TomlErr.Syntax
+    }
+    let data = w.dst.Bytes()
+    Validate(data)?
+    return data
+}
+
+test "table and dotted keys round trip quoted components and escaped UTF-8" {
+    var out: [256]u8
+    var w = TomlInit(out[..])
+    let table: [2][]u8 = [b"db", b"west.coast"]
+    let path: [2][]u8 = [b"host", b"full name"]
+    TablePath(&mut w, table[..])
+    KeyPath(&mut w, path[..])
+    let name: []u8 = b"A\t\"B\"\\\n\r\x01\x7f\xc3\xa9"
+    StringVal(&mut w, name)
+    Key(&mut w, b"port")
+    IntVal(&mut w, 5432)
+    let data = TomlText(&w) ?? b""
+    var r = NewReader(data)
+    let t = Next(&mut r) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(t.kind == TomlKind.Table && t.key.as_str() == "db.\"west.coast\"")
+    let field = Next(&mut r) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(field.kind == TomlKind.String && field.key.as_str() == "host.\"full name\"")
+    var decoded: [64]u8
+    assert((ReadString(field.raw, decoded[..]) ?? b"").as_str() == name.as_str())
+    let port = Next(&mut r) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(port.key.as_str() == "port" && (ReadInt(port.raw) ?? 0) == 5432)
+    assert(match Next(&mut r) {
+        Result.Ok(v) => v.kind == TomlKind.Eof,
+        _ => false,
+    }
+    )
+}
+
+test "array and inline entries stream as borrowed values" {
+    var out: [256]u8
+    var w = TomlInit(out[..])
+    Table(&mut w, b"server")
+    Key(&mut w, b"opts")
+    ArrBegin(&mut w)
+    BoolVal(&mut w, true)
+    FloatVal(&mut w, 1.25)
+    ArrBegin(&mut w)
+    IntVal(&mut w, -9)
+    ArrEnd(&mut w)
+    RawVal(&mut w, b"{ k = 'x,#', n = [1, 2] }")
+    ArrEnd(&mut w)
+    var r = NewReader(TomlText(&w) ?? b"")
+    let section = Next(&mut r) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(section.kind == TomlKind.Table && section.key.as_str() == "server")
+    let arr = Next(&mut r) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(arr.kind == TomlKind.Array)
+    var items = Items(arr.raw) ?? NewReader(b"")
+    let first = Next(&mut items) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(first.kind == TomlKind.Boolean && (ReadBool(first.raw) ?? false))
+    let second = Next(&mut items) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(second.kind == TomlKind.Float && (ReadFloat(second.raw) ?? 0.0) == 1.25)
+    let nested = Next(&mut items) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(nested.raw.as_str() == "[-9]")
+    let last = Next(&mut items) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(last.kind == TomlKind.Inline)
+    var fields = Items(last.raw) ?? NewReader(b"")
+    let pair = Next(&mut fields) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(pair.key.as_str() == "k" && pair.raw.as_str() == "'x,#'")
+    let list = Next(&mut fields) ?? TomlToken.{ kind: TomlKind.Eof }
+    assert(list.key.as_str() == "n" && list.raw.as_str() == "[1, 2]")
+    assert(match Next(&mut fields) {
+        Result.Ok(v) => v.kind == TomlKind.Eof,
+        _ => false,
+    }
+    )
+    assert(match Next(&mut items) {
+        Result.Ok(v) => v.kind == TomlKind.Eof,
+        _ => false,
+    }
+    )
+}
+
+test "literal, basic and multiline strings decode Unicode and continuations" {
+    var out: [64]u8
+    assert((ReadString(b"'a\\n#b'", out[..]) ?? b"").as_str() == "a\\n#b")
+    assert((ReadString(b"\"\\u03B1\\U0001F680\\b\\f\"", out[..]) ?? b"").as_str() == "\xce\xb1\xf0\x9f\x9a\x80\x08\x0c")
+    assert((ReadString(b"\"\"\"\r\na\\ \r\n  \n b\nc\"\"\"\"", out[..]) ?? b"").as_str() == "ab\nc\"")
+    assert((ReadString(b"'''\n\\a\r\nb'''''", out[..]) ?? b"").as_str() == "\\a\nb''")
+    assert(match ReadString(b"\"\\U0001F680\"", out[0..3]) {
+        TomlErr.Short => true,
+        _ => false,
+    }
+    )
+    let bad: [10][]u8 = [b"\"\\uD800\"", b"\"\\uD800\\uDC00\"", b"\"\\U00110000\"", b"\"\\uZZZZ\"", b"\"\\x01\"", b"\"x\n\"", b"'\xff'", b"'''x", b"\"\\u1", b"\"\"\"\\  x\"\"\""]
+    for s in bad {
+        assert(match ReadString(s, out[..]) {
+            TomlErr.Syntax => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "numeric forms require separators between digits and checked ranges" {
+    assert((ReadInt(b"-9_223_372_036_854_775_808") ?? 0) == -9223372036854775807 - 1)
+    assert((ReadInt(b"0x7fff_ffff_ffff_ffff") ?? 0) == 9223372036854775807)
+    assert((ReadInt(b"0o7_77") ?? 0) == 511)
+    assert((ReadInt(b"0b10_01") ?? 0) == 9)
+    assert((ReadFloat(b"+1_2.5_0e-0_1") ?? 0.0) == 1.25)
+    assert(math.f64_bits(ReadFloat(b"-inf") ?? 0.0) == 0xfff0000000000000u64)
+    assert(math.f64_bits(ReadFloat(b"+nan") ?? 0.0) == 0x7ff8000000000000)
+    let bad: [17][]u8 = [b"01", b"0_1", b"+0x1", b"0x", b"0b2", b"0o8", b"1_", b"1__1", b".1", b"1.", b"1._0", b"1e+", b"1e_1", b"nanx", b"false0", b"+", b"-00e4"]
+    for s in bad {
+        assert(match ReadValue(s) {
+            TomlErr.Syntax => true,
+            _ => false,
+        }
+        )
+    }
+    let large: [4][]u8 = [b"-9223372036854775809", b"9223372036854775808", b"0x8000000000000000", b"1e309"]
+    for s in large {
+        assert(match ReadValue(s) {
+            TomlErr.Range => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "special and extreme floats round trip as TOML floats" {
+    let cases: [6]u64 = [0x8000000000000000u64, 1, 0xffefffffffffffffu64, 0x7ff0000000000000, 0xfff0000000000000u64, 0x7ff8000000000000]
+    var out: [48]u8
+    for bits in cases {
+        var w = TomlInit(out[..])
+        Key(&mut w, b"x")
+        FloatVal(&mut w, math.f64_from_bits(bits))
+        var r = NewReader(TomlText(&w) ?? b"")
+        let field = Next(&mut r) ?? TomlToken.{ kind: TomlKind.Eof }
+        assert(field.kind == TomlKind.Float)
+        assert(math.f64_bits(ReadFloat(field.raw) ?? 0.0) == bits)
+    }
+}
+
+test "tables, comments, dates and inline scopes" {
+    let valid: [5][]u8 = [b"# top\r\n[a . b] # here\r\nnums = [1, # x\r\n 2,\n]\n[a]\n", b"[[a]]\nname = 'a'\n[a.b]\n[[a]]\nname='b'\n[a.b]", b"a = [{x=1}, {x=2}]\nb.c=1\nb.d=2", b"date=2024-02-29\ntime=07:32:01.000\nt=1979-05-27 07:32:00-07:00", b"\"a.b\"=1\na.b=2\n'' = false\n"]
+    for data in valid {
+        assert(match Validate(data) {
+            Result.Ok => true,
+            _ => false,
+        }
+        )
+    }
+    let invalid: [17][]u8 = [b"a=1 b=2", b"a=1\r", b"a=[1 2]", b"a=[1,,2]", b"a=[,]", b"a={x=1,}", b"a={x=1,\ny=2}", b"foo..bar=1", b"[]=2", b"a = ", b"[x", b"[[x]", b"a=[", b"a={", b"d=2023-02-29", b"t=24:01:00", b"#\x7f"]
+    for data in invalid {
+        assert(match Validate(data) {
+            TomlErr.Syntax => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "reject duplicate decoded paths and table redefinitions" {
+    let cases: [11][]u8 = [b"a=1\n'a'=2", b"a=1\n\"\\u0061\"=2", b"[a]\n[a]", b"a.b=1\n[a]", b"a=1\na.b=2", b"a.b=1\na=2", b"y={a.b=1, a.b=2}", b"a={x=1}\na.y=2", b"[a.b]\n[a]\nb.z=1", b"[a]\n[[a]]", b"[[a]]\n[a]"]
+    for data in cases {
+        assert(match Validate(data) {
+            TomlErr.Duplicate => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "nested inline tables keep the outer keys until the matching close" {
+    let good = b"{x = [{x = {}}, {x = [[], 2,]}], y = {x = 3}}"
+    assert(match ReadValue(good) {
+        Result.Ok(t) => t.kind == TomlKind.Inline && t.raw == good,
+        _ => false,
+    }
+    )
+    let bad = b"{x = [{x = 1}], 'x' = 2}"
+    var out: [64]u8
+    var w = TomlInit(out[..])
+    Key(&mut w, b"item")
+    RawVal(&mut w, bad)
+    assert(match TomlText(&w) {
+        TomlErr.Duplicate => true,
+        _ => false,
+    }
+    )
+    for end in 0..good.len {
+        assert(match ReadValue(good[..end]) {
+            TomlErr.Syntax => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "container, path and live key limits fail closed" {
+    var nested: [66]u8
+    for i in 0..33 {
+        nested[i] = ByteOpen
+        nested[65 - i] = ByteClose
+    }
+    assert(match ReadValue(nested[1..65]) {
+        Result.Ok(v) => v.kind == TomlKind.Array,
+        _ => false,
+    }
+    )
+    assert(match ReadValue(nested[..]) {
+        TomlErr.Depth => true,
+        _ => false,
+    }
+    )
+    assert(match Validate(b"a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.a.b.c.d.e.f.g=0") {
+        TomlErr.Depth => true,
+        _ => false,
+    }
+    )
+    var data: [1024]u8
+    var w = TomlInit(data[..])
+    for i in 0..129 {
+        var digits_buf: [4]u8
+        var key = text.NewStringBuilder(digits_buf[..])
+        assert(key.AppendU64(i as u64))
+        Key(&mut w, key.Bytes())
+        IntVal(&mut w, 0)
+    }
+    assert(match TomlText(&w) {
+        TomlErr.Capacity => true,
+        _ => false,
+    }
+    )
+}
+
+test "writer refuses partial values, duplicates, injection and overflow" {
+    var buf: [128]u8
+    var w = TomlInit(buf[0..4])
+    Key(&mut w, b"a")
+    StringVal(&mut w, b"too long")
+    assert(match TomlText(&w) {
+        TomlErr.Short => true,
+        _ => false,
+    }
+    )
+    w = TomlInit(buf[..])
+    Key(&mut w, b"x")
+    ArrBegin(&mut w)
+    assert(match TomlText(&w) {
+        TomlErr.Syntax => true,
+        _ => false,
+    }
+    )
+    for _i in 0..MaxDepth {
+        ArrBegin(&mut w)
+    }
+    assert(match TomlText(&w) {
+        TomlErr.Depth => true,
+        _ => false,
+    }
+    )
+    w = TomlInit(buf[..])
+    for _i in 0..2 {
+        Key(&mut w, b"x")
+        BoolVal(&mut w, false)
+    }
+    assert(match TomlText(&w) {
+        TomlErr.Duplicate => true,
+        _ => false,
+    }
+    )
+    w = TomlInit(buf[..])
+    Key(&mut w, b"a")
+    RawVal(&mut w, b"0\nb=1")
+    assert(match TomlText(&w) {
+        TomlErr.Syntax => true,
+        _ => false,
+    }
+    )
+}

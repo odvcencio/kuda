@@ -1,0 +1,318 @@
+// std.csv reads and writes RFC 4180 records with a caller-selected ASCII
+// delimiter. Readers accept CRLF, LF and an unterminated last record.
+pkg std.csv
+
+const (
+    ByteTab: u8 = 9
+    ByteLF: u8 = 10
+    ByteCR: u8 = 13
+    ByteSpace: u8 = 32
+    ByteQuote: u8 = 34
+    Comma: u8 = 44
+    ByteDel: u8 = 127
+)
+
+enum CsvErr {
+    Delimiter,
+    Syntax(usize), // misplaced quote, junk after a closing quote or bare CR
+    End, // input ends inside a quoted field
+    Short, // destination or unescape buffer is too small
+}
+
+func validDelimiter(c: u8) -> bool {
+    return c == ByteTab || (c >= ByteSpace && c < ByteDel && c != ByteQuote)
+}
+
+struct CsvReader {
+    data: []u8,
+    pos: usize,
+    delimiter: u8,
+    pending: bool, // a delimiter requires a field, even at end of input
+}
+
+struct CsvField {
+    value: []u8,
+    row_end: bool,
+    eof: bool,
+}
+
+func NewReader(data: []u8, delimiter: u8) -> CsvReader ! CsvErr {
+    guard validDelimiter(delimiter) else {
+        fail CsvErr.Delimiter
+    }
+    return CsvReader.{ data: data, delimiter: delimiter }
+}
+
+func boundary(c: u8, delimiter: u8) -> bool {
+    return c == delimiter || c == ByteCR || c == ByteLF
+}
+
+// A field without doubled quotes borrows the input. Otherwise its value
+// borrows out. On error the reader stays at the start of the field so the
+// caller can retry Short with a larger buffer.
+func Next(r: &mut CsvReader, mut out: []mut u8) -> CsvField ! CsvErr {
+    guard validDelimiter(r.delimiter) else {
+        fail CsvErr.Delimiter
+    }
+    let data = r.data
+    var i = r.pos
+    guard i <= data.len else {
+        fail CsvErr.End
+    }
+    if i == data.len && !r.pending {
+        return CsvField.{ eof: true }
+    }
+    var start = i
+    var end = i
+    var doubled: usize
+    if i < data.len && data[i] == ByteQuote {
+        i += 1
+        start = i
+        while true {
+            guard i < data.len else {
+                fail CsvErr.End
+            }
+            if data[i] != ByteQuote {
+                i += 1
+                continue
+            }
+            end = i
+            i += 1
+            if i == data.len || data[i] != ByteQuote {
+                break
+            }
+            doubled += 1
+            i += 1
+        }
+        guard i == data.len || boundary(data[i], r.delimiter) else {
+            fail CsvErr.Syntax(i)
+        }
+    } else {
+        while i < data.len && !boundary(data[i], r.delimiter) {
+            guard data[i] != ByteQuote else {
+                fail CsvErr.Syntax(i)
+            }
+            i += 1
+        }
+        end = i
+    }
+    let more = i < data.len && data[i] == r.delimiter
+    if i < data.len {
+        if data[i] == ByteCR {
+            guard i + 1 < data.len && data[i + 1] == ByteLF else {
+                fail CsvErr.Syntax(i)
+            }
+            i += 1
+        }
+        i += 1
+    }
+    var value = data[start..end]
+    if doubled != 0 {
+        let size = value.len - doubled
+        guard size <= out.len else {
+            fail CsvErr.Short
+        }
+        var j = start
+        for k in 0..size {
+            guard j < end else {
+                fail CsvErr.Syntax(j)
+            }
+            let c = data[j]
+            if c == ByteQuote {
+                guard j + 1 < end && data[j + 1] == ByteQuote else {
+                    fail CsvErr.Syntax(j)
+                }
+                j += 1
+            }
+            out[k] = c
+            j += 1
+        }
+        value = out[..size]
+    }
+    r.pos = i
+    r.pending = more
+    return CsvField.{ value: value, row_end: !more }
+}
+
+struct CsvWriter {
+    data: []mut u8,
+    pos: usize,
+    delimiter: u8,
+    crlf: bool,
+    in_row: bool,
+    overflow: bool,
+}
+
+func NewWriter(mut out: []mut u8, delimiter: u8, crlf: bool) -> CsvWriter ! CsvErr {
+    guard validDelimiter(delimiter) else {
+        fail CsvErr.Delimiter
+    }
+    return CsvWriter.{ data: out, delimiter: delimiter, crlf: crlf }
+}
+
+func put(w: &mut CsvWriter, c: u8) {
+    if w.overflow || w.pos >= w.data.len {
+        w.overflow = true
+        return
+    }
+    w.data[w.pos] = c
+    w.pos += 1
+}
+
+// Quote the first empty field so even a single empty value with no final
+// newline remains distinguishable from a file with no records.
+func WriteField(w: &mut CsvWriter, value: []u8) {
+    if w.overflow {
+        return
+    }
+    var quote = !w.in_row && value.len == 0
+    if w.in_row {
+        put(w, w.delimiter)
+    }
+    for c in value {
+        if c == ByteQuote || boundary(c, w.delimiter) {
+            quote = true
+            break
+        }
+    }
+    if quote {
+        put(w, ByteQuote)
+    }
+    for c in value {
+        if c == ByteQuote {
+            put(w, ByteQuote)
+        }
+        put(w, c)
+        if w.overflow {
+            return
+        }
+    }
+    if quote {
+        put(w, ByteQuote)
+    }
+    w.in_row = true
+}
+
+func EndRow(w: &mut CsvWriter) {
+    if w.crlf {
+        put(w, ByteCR)
+    }
+    put(w, ByteLF)
+    w.in_row = false
+}
+
+// Check once after the last write. Never expose a truncated record.
+func Written(w: &CsvWriter) -> []u8 ! CsvErr {
+    guard validDelimiter(w.delimiter) else {
+        fail CsvErr.Delimiter
+    }
+    guard !w.overflow && w.pos <= w.data.len else {
+        fail CsvErr.Short
+    }
+    return w.data[..w.pos]
+}
+
+test "CSV streams CRLF, LF, empty and unterminated records" {
+    var r = NewReader(b"a,b,\r\n\n,c,", Comma) ?? CsvReader.{  }
+    var scratch: [0]u8
+    let want: [7]str = ["a", "b", "", "", "", "c", ""]
+    for i in 0..want.len {
+        let f = Next(&mut r, scratch[..]) ?? CsvField.{ eof: true }
+        assert(!f.eof && f.value.as_str() == want[i])
+        assert(f.row_end == (i == 2 || i == 3 || i == 6))
+    }
+    for _i in 0..2 {
+        assert((Next(&mut r, scratch[..]) ?? CsvField.{  }).eof)
+    }
+    var empty = NewReader(b"", Comma) ?? CsvReader.{  }
+    assert((Next(&mut empty, scratch[..]) ?? CsvField.{  }).eof)
+}
+
+test "CSV round trips delimiters, quotes, newlines and whitespace" {
+    var buf: [96]u8
+    var scratch: [32]u8
+    let fields: [7][]u8 = [b"a,b", b"a\tb", b"\"yes\"", b"a\r\nb", b"a\nb", b"a\rb", b" "]
+    var w = NewWriter(buf[..], ByteTab, true) ?? CsvWriter.{  }
+    for field in fields {
+        WriteField(&mut w, field)
+    }
+    EndRow(&mut w)
+    WriteField(&mut w, b"")
+    let doc = Written(&w) ?? b""
+    assert(doc.as_str() == "a,b\t\"a\tb\"\t\"\"\"yes\"\"\"\t\"a\r\nb\"\t\"a\nb\"\t\"a\rb\"\t \r\n\"\"")
+    var r = NewReader(doc, ByteTab) ?? CsvReader.{  }
+    for i in 0..fields.len {
+        let f = Next(&mut r, scratch[..]) ?? CsvField.{ eof: true }
+        assert(!f.eof && f.value.as_str() == fields[i].as_str())
+        assert(f.row_end == (i == fields.len - 1))
+    }
+    let last = Next(&mut r, scratch[..]) ?? CsvField.{  }
+    assert(last.row_end && !last.eof && last.value.len == 0)
+    assert((Next(&mut r, scratch[..]) ?? CsvField.{  }).eof)
+}
+
+test "CSV borrows unescaped data and retries short scratch without consuming" {
+    var buf: [3]u8
+    var r = NewReader(b"\"abc\",\"x\"\"y\"\n", Comma) ?? CsvReader.{  }
+    assert((Next(&mut r, buf[..0]) ?? CsvField.{  }).value.as_str() == "abc")
+    let pos = r.pos
+    assert(match Next(&mut r, buf[..2]) {
+        CsvErr.Short => true,
+        _ => false,
+    }
+    )
+    assert(r.pos == pos)
+    let f = Next(&mut r, buf[..]) ?? CsvField.{  }
+    assert(f.value.as_str() == "x\"y" && f.row_end)
+}
+
+test "CSV rejects unclosed quotes, junk after closing quotes and bare CR" {
+    var buf: [8]u8
+    let bad: [7][]u8 = [b"\"abc", b"\"x\"\"", b"\"x\" ", b"\"x\"z,", b"a\"b", b"x\r", b"\"x\"\ry"]
+    for i in 0..bad.len {
+        var r = NewReader(bad[i], Comma) ?? CsvReader.{  }
+        assert(match Next(&mut r, buf[..]) {
+            CsvErr.End => i < 2,
+            CsvErr.Syntax(at) => i >= 2 && at < bad[i].len,
+            _ => false,
+        }
+        )
+        assert(r.pos == 0)
+    }
+}
+
+test "CSV rejects ambiguous delimiters on both paths" {
+    var buf: [4]u8
+    let bad: [6]u8 = [0, ByteQuote, ByteCR, ByteLF, ByteDel, 255]
+    for c in bad {
+        assert(match NewReader(b"", c) {
+            CsvErr.Delimiter => true,
+            _ => false,
+        }
+        )
+        assert(match NewWriter(buf[..], c, false) {
+            CsvErr.Delimiter => true,
+            _ => false,
+        }
+        )
+    }
+}
+
+test "CSV reports overflow even inside a quote or a row terminator" {
+    var buf: [8]u8
+    for n in 0..8 {
+        var w = NewWriter(buf[..n], Comma, true) ?? CsvWriter.{  }
+        WriteField(&mut w, b"\"")
+        WriteField(&mut w, b"x")
+        EndRow(&mut w)
+        assert(match Written(&w) {
+            CsvErr.Short => true,
+            _ => false,
+        }
+        )
+    }
+    var w = NewWriter(buf[..], Comma, false) ?? CsvWriter.{  }
+    WriteField(&mut w, b"a,b")
+    EndRow(&mut w)
+    assert((Written(&w) ?? b"").as_str() == "\"a,b\"\n")
+}

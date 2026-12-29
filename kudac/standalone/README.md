@@ -3031,11 +3031,11 @@ The following libraries load when imported. Both `import std.wire` and
 `import "std/wire"` select the bundled library. A project can use its own
 `wire` package when it does not also import `std.wire`.
 
-- `std.collections`, `std.core`, `std.decimal`, `std.http`, `std.json`
+- `std.cbor`, `std.collections`, `std.core`, `std.csv`, `std.decimal`, `std.http`, `std.json`
 - `std.https`, `std.tls`, `std.x509`, and the packages below them: `std.aead`,
   `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
-- `std.space`, `std.task`, `std.time`, `std.wire`
+- `std.space`, `std.task`, `std.time`, `std.toml`, `std.wire`, `std.xml`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
 
 Run a sample of each new library from the unpacked archive.
@@ -3095,12 +3095,12 @@ runs from the unpacked archive.
 ./bin/kuda run scripts/test_kudac_space.kd -- ./bin/kuda
 ```
 
-The functions of `std.text`, `std.json`, `std.path`, `std.time`, `std.decimal`,
-`std.wire` and `std.http` that read input name the cause of a failure in a typed
-error. See "Typed errors" below, and `stdlib/README.md` for the rule. Older names
+The input functions in `std.cbor`, `std.csv`, `std.decimal`, `std.http`, `std.json`,
+`std.path`, `std.text`, `std.time`, `std.toml`, `std.wire` and `std.xml` report
+typed errors. See "Typed errors" below and `stdlib/README.md` for the rule. Older names
 with an optional, `0` or `-1` still work and are marked `@deprecated`, so
 `check <dir>` names the replacement for each call. One suite covers the typed
-functions of the seven modules.
+functions of all eleven modules.
 
 ```sh
 ./bin/kuda run scripts/test_kudac_stdlib.kd -- ./bin/kuda
