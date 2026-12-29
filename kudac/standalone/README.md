@@ -724,6 +724,16 @@ bad.kd:7:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs
 
 These trials can find a counterexample. They cannot prove an invariant.
 
+When the order check leaves a formula open, the verifier can also check
+every combination of the inputs that affect it. This works for up to
+65,536 combinations, such as two bytes or one 16-bit value. It runs
+only on checked unsigned arithmetic and boolean expressions outside a
+conditional guard. Each verification unit has a separate budget of
+33,554,432 term evaluations. A partial enumeration cannot prove a
+formula. Arithmetic must already have passed overflow and underflow
+checks. An input that fails goes through the usual replay before the
+verifier reports a counterexample.
+
 What the model covers:
 
 - **Numbers.** The full range of unsigned parameters, sums and products that cannot overflow, bounds from a conditional assignment, and deadlines. A difference needs a proof that it is not negative. For a cursor `start` at or below `end`, limit `end - start` by a budget: that is safe even where `start + budget` could overflow.

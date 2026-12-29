@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The verifier checks small finite domains exhaustively when order alone cannot settle an arithmetic invariant.
 - Handler protocols can follow a boolean branch and check the index and value of an array write.
 - `liveness strong ranked` checks for cycles inside a request, even when a loop emits no protocol events. It reports the longest active control-flow path.
 - `kuda verify --protocol` accepts `liveness strong` after a schedule. It checks that each active task returns to idle under strong task fairness.
