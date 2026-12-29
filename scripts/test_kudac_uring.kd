@@ -1645,15 +1645,19 @@ func halving() -> str {
     return """
         var big: [8388608]u8
         var cut: i64
+        var writeDone: i64
 
-        // Read the first byte to prove the write started on the old socket.
-        // After close and reuse, the first byte must be our new marker.
+        // Read the first byte and verify the writer has not returned yet,
+        // proving close cuts an incomplete write before reuse.
         func both(l: i32, go: chan<i32>, done: chan<i32>) uses /net/tcp:rw {
             par {
                 {
                     for i in 0..300 {
                         let fd = <-go
-                        done <- net.write_timeout(fd, big, 5000).err
+                        atomic.store_i64(&mut writeDone, 0)
+                        let err = net.write_timeout(fd, big, 5000).err
+                        atomic.store_i64(&mut writeDone, 1)
+                        done <- err
                     }
                 }
                 {
@@ -1665,6 +1669,7 @@ func halving() -> str {
                         var buf: [1]u8
                         let first = net.read_timeout(near, buf, 3000)
                         assert(first.err == 0 && first.val == 1 && buf[0] == 1)
+                        assert(atomic.load_i64(&writeDone) == 0)
                         net.close(far)
                         let a = net.dial(endpoint()) ?? -1
                         let b = net.accept_timeout(l, 3000) ?? -1
@@ -2063,8 +2068,8 @@ func asking() -> str {
         """
 }
 
-// A single worker cannot resume the poll between close and the open that
-// reuses its number. A regular file with events zero stays quiet until close.
+// Exercise single-worker poll reuse plus multi-worker concurrent poll/close/reopen
+// and file-open publication (a reused FD passed to net.close must not leak).
 func pollReuse() -> str {
     return """
         pkg reuse
@@ -2106,23 +2111,90 @@ func pollReuse() -> str {
         """
 }
 
+// Multi-worker concurrent close+file-open publication and poll-reuse check.
+func pollReuseConcurrent() -> str {
+    return """
+        pkg reusepar
+
+        var stop: i64
+
+        func churnFile(file: str) uses /fs:ro, /net/tcp:rw {
+            for i in 0..200 {
+                let fd = fs.open_ro(file)
+                assert(fd.err == 0)
+                net.close(fd.val)
+            }
+            atomic.store_i64(&mut stop, 1)
+        }
+
+        @budget(threads = THREADS)
+        func main() -> !void uses /fs:ro, /env:ro, /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let file = os.argv(0)
+            let base = fs.open_ro(file)?
+            net.close(base)
+            par {
+                {
+                    churnFile(file)
+                }
+                {
+                    let fds: [1]i32 = [base]
+                    let events: [1]u16 = [1]
+                    var out: [1]u16
+                    while atomic.load_i64(&stop) == 0 {
+                        let p = net.poll(fds, events, out, 0)
+                        assert(p.err == 0)
+                    }
+                }
+                {
+                    for i in 0..200 {
+                        let fd = fs.open_ro(file)
+                        assert(fd.err == 0)
+                        net.close(fd.val)
+                    }
+                }
+                {
+                    for i in 0..200 {
+                        let fd = fs.open_ro(file)
+                        assert(fd.err == 0)
+                        net.close(fd.val)
+                    }
+                }
+            }
+            let after = fs.open_ro(file)?
+            net.close(after)
+            assert(after == base)
+            println("reused-par")
+        }
+        """
+}
+
 // The worker needs a bell and, with rings, one more entry for the ring.
+// Zero-timeout oversized polls must still fail with EINVAL (22).
 func pollLimit() -> str {
     return """
         pkg limited
 
         @budget(threads = 2)
-        func main() uses /net:stat {
+        func main() uses /net:stat, /env:ro {
+            var wantEdge: i32 = 0
+            if os.argc() > 1 && os.argv(1) == "22" {
+                wantEdge = 22
+            }
             var fds: [64]i32
             var events: [64]u16
             var out: [64]u16
             for i in 0..fds.len {
                 fds[i] = -1
             }
-            let edge = net.poll(fds[0..63], events[0..63], out, 1)
-            assert(edge.err == 22 || (edge.err == 0 && edge.val == 0))
+            let edge0 = net.poll(fds[0..63], events[0..63], out, 0)
+            let edge1 = net.poll(fds[0..63], events[0..63], out, 1)
+            assert(edge0.err == wantEdge && edge1.err == wantEdge)
+            if wantEdge == 0 {
+                assert(edge0.val == 0 && edge1.val == 0)
+            }
+            assert(net.poll(fds, events, out, 0).err == 22)
             assert(net.poll(fds, events, out, 1).err == 22)
-            let small = net.poll(fds[0..1], events[0..1], out, 1)
+            let small = net.poll(fds[0..1], events[0..1], out, 0)
             assert(small.err == 0 && small.val == 0)
         }
         """
@@ -2154,6 +2226,16 @@ func guards() -> str {
             Close(high)
             assert(s.shutting == high && entering(high).err == 9)
             s.shutting = 0
+            // High-FD pre-lock check observes active highShut and completed highClosed.
+            atomic.add_i64(&mut highActive, 1)
+            atomic.store_i64(&mut highShut[current], (high as i64) + 1)
+            assert(highShutting(high) && entering(high).err == 9)
+            let hseq = atomic.load_i64(&highSeq)
+            highClosed[(hseq as usize) & (HighLog - 1)] = (high as i64) + 1
+            atomic.store_i64(&mut highSeq, hseq + 1)
+            atomic.store_i64(&mut highShut[current], 0)
+            atomic.sub_i64(&mut highActive, 1)
+            assert(!highShutting(high) && highClosedSince(high, hseq))
             let era = entering(high)?
             Close(high)
             assert(lease(high, era).err == 9)
@@ -2161,8 +2243,8 @@ func guards() -> str {
             assert(pollResult(-12).err == 12 && pollResult(-125).err == 125)
             assert(pollResult(32).err == 9 && pollResult(4).err == 0)
 
-            // A private submission queue lets the deadline run after the
-            // close cancellation but before its completion.
+            // A private submission queue lets both orderings run before completion:
+            // close-then-expire preserves EBADF; expire-then-close preserves ETIMEDOUT.
             var entries: [16]u64
             mine.on = true
             mine.entries = (&entries) as u64
@@ -2176,6 +2258,13 @@ func guards() -> str {
             cancel(current, EBADF)
             expire(workerIndex(), 2)
             assert(s.reason == EBADF && mine.queued == 1)
+            s.reason = 0
+            s.expired = false
+            s.deadline = 1
+            mine.queued = 0
+            expire(workerIndex(), 2)
+            cancel(current, EBADF)
+            assert(s.reason == ETIMEDOUT && mine.queued == 1)
             complete(entries[4], ENOMEM)
             assert(mine.failure == ENOMEM && s.state == Moving && s.mark != 0)
             mine = worker
@@ -2186,19 +2275,26 @@ func guards() -> str {
 }
 
 func boundaries() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    if !three("reuse", pollReuse(), "1", true, 0, "reused\n") || !built("limited", pollLimit(), "--io=uring") {
+    if !three("reuse", pollReuse(), "1", true, 0, "reused\n") || !three("reusepar", pollReuseConcurrent(), "4", true, 0, "reused-par\n") || !built("limited", pollLimit(), "--io=uring") {
         return false
     }
     // With only one spare descriptor the two bells cannot both open.
-    let limits: [2]str = ["--nofile=64", "--nofile=4"]
-    for limit in limits {
-        let args: [3]str = [limit, "--", path("limited")]
-        if run("/usr/bin/prlimit", args) != 0 {
-            eprintln("FAIL poll at {}: [{}]", limit, text())
-            return false
-        }
+    // Under --nofile=64 with rings enabled, 63 entries + ring + bell = 65 > 64 -> EINVAL (22).
+    var edge64 = "0"
+    if rings {
+        edge64 = "22"
     }
-    println("PASS poll invalidates both copies of a reused descriptor and recovers from RLIMIT_NOFILE")
+    let args64: [4]str = ["--nofile=64", "--", path("limited"), edge64]
+    if run("/usr/bin/prlimit", args64) != 0 {
+        eprintln("FAIL poll at --nofile=64: [{}]", text())
+        return false
+    }
+    let args4: [4]str = ["--nofile=4", "--", path("limited"), "22"]
+    if run("/usr/bin/prlimit", args4) != 0 {
+        eprintln("FAIL poll at --nofile=4: [{}]", text())
+        return false
+    }
+    println("PASS poll invalidates both copies of a reused descriptor, handles concurrent reuse, and enforces RLIMIT_NOFILE at 0 ms")
     let test = "pkg guards\n@budget(threads = 1)\nfunc main() uses /net:stat { assert(net.local_port(99).val == 1) }\n"
     let file = fs.open_ro("kudac/standalone/native.libs")
     if file.err != 0 {

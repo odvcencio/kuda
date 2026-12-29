@@ -29,6 +29,8 @@ const (
     // Directly indexed eras cover the default fs.nr_open. Higher descriptors
     // use the slots of the calls that watch them.
     Guarded: usize = 1048576
+    // Ring of recently completed high-FD closes for lock-free pre-lock checks.
+    HighLog: usize = 256
     // Lists of tasks that wait for channels, by the address of the channel.
     Lists: usize = 64
     // In cycles of the processor: 0.4 ms at 5 GHz, 2 ms at 1 GHz.
@@ -120,6 +122,8 @@ extern "linux" func ringEnable(fd: i64, op: usize, list: usize, n: usize) -> i64
 extern "linux" func ringEnter(fd: i64, submit: usize, wait: usize, flags: usize, arg: usize, size: usize) -> i64;
 
 extern "linux" func waitSet(entries: u64, count: usize, ns: i64) -> i64;
+
+extern "linux" func getLimit(resource: usize, out: usize) -> i64;
 
 // Memory that the kernel or this file mapped, as a slice.
 extern "linux" func words(at: u64, n: usize) -> []mut u64;
@@ -229,6 +233,19 @@ var flights: [65536]u32
 // a descriptor that is still open.
 var eras: [1048576]i64
 
+// Active and recently completed closes for descriptors >= Guarded, so callers
+// can observe closing/reuse before blocking on the lock behind closeFD.
+var highShut: [4096]i64
+
+var highActive: i64
+
+var highSeq: i64
+
+var highClosed: [256]i64
+
+// Cached RLIMIT_NOFILE soft limit (0 if unavailable).
+var nofileLimit: usize
+
 struct RingPlace {
     fd: i64,
     base: u64,
@@ -312,6 +329,10 @@ func Rings() {
     // MADV_NOHUGEPAGE: one touched page must not become two megabytes.
     advisePages(stacks as usize, capacity * stackBytes() + room, 15)
     tables = stacks + ((capacity * stackBytes()) as u64)
+    var lim: [2]u64
+    if getLimit(7, (&lim) as usize) == 0 && lim[0] > 0 {
+        nofileLimit = lim[0] as usize
+    }
     for w in 0..workerCount() {
         places[w].fd = -1
         bells[w] = -1
@@ -711,17 +732,25 @@ func retire(error: i64) {
     }
     mine.queued = 0
     var cancelAll: [8]u64
-    // IORING_ASYNC_CANCEL_ANY | ALL, with a 10 ms limit per attempt.
-    cancelAll[1] = 0x600000000
+    // IORING_ASYNC_CANCEL_ALL (1<<0) | IORING_ASYNC_CANCEL_ANY (1<<2), 10 ms limit.
+    cancelAll[1] = 0x500000000
     cancelAll[3] = 10000000
     for attempt in 0..Attempts {
         if mine.pending == 0 {
             break
         }
-        let _canceled = ringEnable(mine.fd, SyncCancel, (&cancelAll) as usize, 1)
-        let _ran = ringEnter(mine.fd, 0, 0, 1, 0, 0)
+        let canceled = ringEnable(mine.fd, SyncCancel, (&cancelAll) as usize, 1)
+        let ran = ringEnter(mine.fd, 0, 0, 1, 0, 0)
         reap()
         if mine.pending != 0 {
+            let cRetry = canceled >= 0 || canceled == EINTR || canceled == EAGAIN || canceled == ENOMEM || canceled == EBUSY || canceled == ETIME || canceled == -2 || canceled == -114
+            let rRetry = ran >= 0 || ran == EINTR || ran == EAGAIN || ran == ENOMEM || ran == EBUSY
+            if !cRetry && !rRetry {
+                break
+            }
+            if canceled == -22 || canceled == -38 || canceled == -9 {
+                break
+            }
             let _pause = waitSet(mine.table, 0, 100000 << attempt)
         }
     }
@@ -1082,12 +1111,8 @@ func dropClosed(w: usize) {
 // finished with it. If data came first, the task gets the data.
 func cancel(i: usize, reason: i64) {
     let s = &mut slots[i]
-    // Close takes precedence even if a deadline queued the cancel first.
-    // Only one cancel may target this mark.
+    // Only one cancel may target this mark; preserve the first recorded reason.
     if s.reason != 0 {
-        if reason == EBADF {
-            s.reason = reason
-        }
         return
     }
     s.reason = reason
@@ -1413,10 +1438,44 @@ func closingNow(era: i64) -> bool {
     return era != -1 && (era & 1) != 0
 }
 
-// Only socket and accept know that a number is new. If the previous close
+// Lock-free pre-lock check for an in-flight close of a high descriptor.
+func highShutting(fd: i32) -> bool {
+    if atomic.load_i64(&highActive) == 0 {
+        return false
+    }
+    let want = (fd as i64) + 1
+    for i in 0..Slots {
+        if atomic.load_i64(&highShut[i]) == want {
+            return true
+        }
+    }
+    return false
+}
+
+// Called under the lock. True if fd completed a close since seen.
+func highClosedSince(fd: i32, seen: i64) -> bool {
+    let cur = atomic.load_i64(&highSeq)
+    if cur == seen {
+        return false
+    }
+    if cur < seen || (cur - seen) > (HighLog as i64) {
+        return true
+    }
+    let want = (fd as i64) + 1
+    var at = seen
+    while at < cur {
+        if highClosed[(at as usize) & (HighLog - 1)] == want {
+            return true
+        }
+        at += 1
+    }
+    return false
+}
+
+// Only socket, accept and open know that a number is new. If the previous close
 // has freed it but still holds the lock, wait for its final era update here.
 func published(fd: i32) -> i32 {
-    if (fd as usize) >= Guarded || closingNow(eraOf(fd)) {
+    if fd >= 0 && ((fd as usize) >= Guarded || closingNow(eraOf(fd))) {
         acquire()
         release()
     }
@@ -1430,14 +1489,26 @@ func entering(fd: i32) -> !i64 {
     }
     var era: i64
     if (fd as usize) >= Guarded {
+        let seen = atomic.load_i64(&highSeq)
+        if highShutting(fd) {
+            pass()
+            fail 9
+        }
         acquire()
         era = eraOf(fd)
-        slots[current].watching = fd
-        slots[current].invalidated = false
+        let gone = closingNow(era) || highClosedSince(fd, seen)
+        if !gone {
+            slots[current].watching = fd
+            slots[current].invalidated = false
+        }
         release()
-    } else {
-        era = eraOf(fd)
+        if gone {
+            pass()
+            fail 9
+        }
+        return era
     }
+    era = eraOf(fd)
     if closingNow(era) {
         pass()
         fail 9
@@ -1870,16 +1941,45 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
     if fds.len > Batch || events.len != fds.len || out.len < fds.len {
         fail 22
     }
-    let start = current * Batch
     let count = fds.len
-    // Snapshot and register in the same critical section as Close. Until
-    // this worker answers a close the kernel cannot recycle an entry.
+    var reserved: usize = 0
+    if mine.on {
+        reserved += 1
+        if mine.multi {
+            reserved += 1
+        }
+    } else if mine.multi && bells[workerIndex()] >= 0 {
+        reserved += 1
+    }
+    if nofileLimit != 0 && (count > nofileLimit || count + reserved > nofileLimit) {
+        fail 22
+    }
+    let start = current * Batch
+    // Snapshot descriptor eras before acquiring the lock so a caller blocked
+    // behind Close's final closeFD observes the closing/prior era, not a reuse.
+    let seenHigh = atomic.load_i64(&highSeq)
+    for i in 0..count {
+        let fd = fds[i]
+        batches[start + i] = (fd as u32 as u64) | ((events[i] as u64) << 32)
+        if fd >= 0 && (fd as usize) >= Guarded {
+            if highShutting(fd) {
+                pollEras[start + i] = 1
+            } else {
+                pollEras[start + i] = 0
+            }
+        } else {
+            pollEras[start + i] = eraOf(fd)
+        }
+    }
+    // Register in the same critical section as Close. Until this worker
+    // answers a close the kernel cannot recycle an entry.
     acquire()
     let base = workerIndex() * Buckets
     for i in 0..count {
         let fd = fds[i]
-        batches[start + i] = (fd as u32 as u64) | ((events[i] as u64) << 32)
-        pollEras[start + i] = eraOf(fd)
+        if fd >= 0 && (fd as usize) >= Guarded && highClosedSince(fd, seenHigh) {
+            pollEras[start + i] = 1
+        }
         flights[base + ((fd as u32 as usize) & (Buckets - 1))] += 1
     }
     let s = &mut slots[current]
@@ -1941,11 +2041,17 @@ func Close(fd: i32) {
         }
         atomic.add_i64(&mut eras[fd as usize], 1)
     } else {
+        let seen = atomic.load_i64(&highSeq)
+        if highShutting(fd) {
+            return
+        }
         acquire()
-        if closingNow(eraOf(fd)) {
+        if closingNow(eraOf(fd)) || highClosedSince(fd, seen) {
             release()
             return
         }
+        atomic.add_i64(&mut highActive, 1)
+        atomic.store_i64(&mut highShut[current], (fd as i64) + 1)
         slots[current].shutting = fd
         for i in 0..highest + 1 {
             if slots[i].watching == fd {
@@ -1962,6 +2068,11 @@ func Close(fd: i32) {
     if directEra {
         atomic.add_i64(&mut eras[fd as usize], 1)
     } else {
+        let seq = atomic.load_i64(&highSeq)
+        highClosed[(seq as usize) & (HighLog - 1)] = (fd as i64) + 1
+        atomic.store_i64(&mut highSeq, seq + 1)
+        atomic.store_i64(&mut highShut[current], 0)
+        atomic.sub_i64(&mut highActive, 1)
         slots[current].shutting = 0
     }
     release()
@@ -2048,6 +2159,11 @@ func endWaits(fd: i32) {
 // caller makes the system call itself. The disk work of a ring runs in a
 // thread of the kernel, which must wake first. That pays off only if this
 // worker has another task to run in the meantime.
+func FilePublished(fd: i32) -> i64 {
+    let _fd = published(fd)
+    return 0
+}
+
 func FileRing() -> i64 {
     if mine.on && (mine.tasks > 1 || mine.head != End || freshHead[workerIndex()] != End) {
         return 1
