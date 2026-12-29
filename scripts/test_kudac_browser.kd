@@ -1,0 +1,249 @@
+#!/usr/bin/env -S kuda run
+
+// A browser binding is checked and compiled from the same syntax. Keep
+// these tests runnable inside the native distribution, without a JS VM.
+import std.path
+
+const program = """
+    pkg view
+
+    import x.browser
+
+    func connect(panel: browser.Value) {
+        let env = browser.Global()
+        let opts = browser.Object.{ scale: 2, values: browser.Array(1, 2) }
+        let item = browser.New(env.Widget, panel, opts)
+        item.oninput = | e: browser.Value | {
+            if browser.Type(e.data) == "number" {
+                panel.value = e.data * opts.scale
+            }
+        }
+    }
+
+    func main() {
+        let env = browser.Global()
+        connect(env.document)
+    }
+    """
+
+var output: [16384]u8
+
+var used: usize
+
+func invoke(bin: str, args: []str) -> i32 uses /proc:exec, /io/stderr:wo {
+    let status = proc.run(bin, args, b"", output, &mut used, 20000)
+    if status.err != 0 {
+        return -1
+    }
+    return status.val
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    assert(os.argc() == 2)
+    let compiler = os.argv(1)
+    let tmp: [3]str = ["-d", "-t", "kudac-browser.XXXXXXXX"]
+    var dir: [4096]u8
+    var n: usize
+    let made = proc.run("/usr/bin/mktemp", tmp, b"", dir, &mut n, 5000)
+    assert(made.err == 0 && made.val == 0 && n > 1 && dir[n - 1] == 10)
+    let root = dir[0..n - 1]
+    var a: [4096]u8
+    var b: [4096]u8
+    let file = (path.JoinInto(root, b"main.kd", a) ?? b"").as_str()
+    let modulePath = (path.JoinInto(root, b"out.js", b) ?? b"").as_str()
+    assert(file.len != 0 && modulePath.len != 0)
+    let written = fs.write_file(file, program.bytes())
+    assert(written.err == 0 && written.val == program.len)
+    let check: [3]str = ["check", "--target=browser", file]
+    let build: [4]str = ["build", "--target=browser", file, modulePath]
+    assert(invoke(compiler, check) == 0)
+    assert(invoke(compiler, build) == 0)
+    let emitted = fs.mmap_ro(modulePath)
+    assert(emitted.err == 0)
+    let body = emitted.val.as_str()
+    assert(str.contains(body, "globalThis"))
+    assert(str.contains(body, "kd_item.oninput"))
+    assert(str.contains(body, "typeof kd_e.data"))
+    assert(str.contains(body, "kd_panel.value="))
+    fs.munmap(emitted.val)
+    fs.unlink(modulePath)
+    // Driver checks use the same valid source.
+    assert(driver_cases(compiler, file, root.as_str()))
+    let bad: [6]str = ["import x.browser\nfunc main() { unknown() }", "import x.browser\nfunc main() { let x = 1; x = 2 }", "import x.browser\nfunc main() { browser.New() }", "import x.browser\nfunc main() { browser.Raw(\"anything\") }", "import x.browser\nfunc main() { let x = 10u64 }", "import x.browser\nfunc main() { let x = browser.Extend(1,2,3,4) }"]
+    for source in bad {
+        let changed = fs.write_file(file, source.bytes())
+        assert(changed.err == 0 && changed.val == source.len)
+        assert(invoke(compiler, check) == 1)
+        assert(invoke(compiler, build) == 1 && !fs.exists(modulePath))
+    }
+    fs.unlink(file)
+    let remove: [1]str = [root.as_str()]
+    assert(invoke("/bin/rmdir", remove) == 0)
+    println("PASS browser emission and rejected constructs")
+}
+
+// The parser suspends the enclosing argument list while inside a callback,
+// then resumes it for subsequent arguments and restores the enclosing groups.
+const nested = """
+    pkg listeners
+    import x.browser
+
+    func setup(self: browser.Value, options: browser.Value) {
+        self.enabled = options.enabled
+    }
+
+    func process(self: browser.Value, input: browser.Value, output: browser.Value) -> bool {
+        output.value = input.value
+        self.enabled
+    }
+
+    func main() {
+        let env = browser.Global()
+        let processor = browser.Extend(
+            env.Processor,
+            setup,
+            "process",
+            process,
+        )
+        env.register(processor)
+        let handle = env.listen(
+            env.Widget,
+            | item: browser.Value, resolve: browser.Value | /* callback */ {
+                let options = browser.Object.{
+                    id: 1,
+                    values: browser.Array(
+                        item,
+                        1
+                    )
+                }
+                item.hidden = false
+                env.deferTask(| event: browser.Value | {
+                    let data = event.data
+                    item.value = data
+                    resolve(data)
+                }, options)
+            },
+            7
+        )
+        env.last = handle
+    }
+    """
+
+// The last call is outside both lambdas. Only the nested call can see resolve.
+const escaped_callback = """
+    pkg binding
+    import x.browser
+    func main() {
+        let env = browser.Global()
+        env.listen(|resolve: browser.Value| {
+            env.run(|event: browser.Value| {
+                resolve(event.data)
+            })
+        })
+        resolve(env.value)
+    }
+    """
+
+const grouped = """
+    pkg main
+    func transform(xs: []i32) -> i32 {
+        let (
+            a = xs.iter().map(|x: i32| {
+                let (
+                    twice = x * 2
+                    more = twice + 1
+                )
+                more
+            }).sum()
+            b = a + 2
+        )
+        return b
+    }
+    func main() -> i32 {
+        let values: [2]i32 = [1, 2]
+        return transform(values[..])
+    }
+    """
+
+func driver_cases(compiler: str, file: str, dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    let fixture = (path.JoinInto(dir.bytes(), b"driver.kd", a) ?? b"").as_str()
+    let out = (path.JoinInto(dir.bytes(), b"driver.js", b) ?? b"").as_str()
+    if fixture.len == 0 || out.len == 0 {
+        return false
+    }
+    let targets: [1]str = ["targets"]
+    let check: [4]str = ["check", "--json", "--target=browser", file]
+    let build: [5]str = ["build", "--target=browser", "-o", out, file]
+    let platform: [6]str = ["build", "--target=browser", "--platform=linux/amd64", "-o", out, file]
+    let collide: [4]str = ["build", "--target=browser", file, fixture]
+    assert(invoke(compiler, targets) == 0 && output[..used].as_str().contains("\nbrowser\n"))
+    assert(invoke(compiler, check) == 0 && output[..used].as_str().contains("\"stage\":\"browser\""))
+    assert(invoke(compiler, platform) == 2 && !fs.exists(out))
+    assert(invoke(compiler, collide) == 2 && !fs.exists(fixture))
+    assert(invoke(compiler, build) == 0 && fs.exists(out))
+    fs.unlink(out)
+    // A shebang, CRLF, a multibyte comment and inserted semicolons must not
+    // move the unsupported declaration in the caller's original source.
+    let invalid = "#!/usr/bin/env kuda\npkg p\r\nimport x.browser\r\n\r\n// café\r\nstruct Unexpected { field:i32 }\r\nfunc main() { let env = browser.Global() }\r\n"
+    let saved = fs.write_file(fixture, invalid.bytes())
+    let keep = fs.write_file(out, b"keep")
+    if saved.err != 0 || saved.val != invalid.len || keep.err != 0 || keep.val != 4 {
+        return false
+    }
+    let report: [4]str = ["check", "--target=browser", "--json", fixture]
+    let emit: [5]str = ["build", "--target=browser", "-o", out, fixture]
+    assert(invoke(compiler, report) == 1)
+    assert(output[..used].as_str().contains("\"offset\":57,\"line\":6,\"column\":1"))
+    assert(invoke(compiler, emit) == 1 && output[..used].as_str().contains(":6:1: browser:"))
+    let original = fs.mmap_ro(out)
+    assert(original.err == 0 && original.val.as_str() == "keep")
+    fs.munmap(original.val)
+    fs.unlink(out)
+    let callbacks = fs.write_file(fixture, nested.bytes())
+    if callbacks.err != 0 || callbacks.val != nested.len {
+        return false
+    }
+    assert(invoke(compiler, report) == 0 && invoke(compiler, emit) == 0)
+    let binding = fs.mmap_ro(out)
+    assert(binding.err == 0)
+    let code = binding.val.as_str()
+    assert(code.contains("return kd_resolve(kd_data);"))
+    assert(code.contains("return kd_env.deferTask("))
+    assert(code.contains("return kd_self.enabled;"))
+    assert(code.contains("class extends (kd_env.Processor)"))
+    assert(code.contains("constructor(a){super();kd_setup(this,a);}"))
+    assert(code.contains("[\"process\"](a,b){return kd_process(this,a,b);}"))
+    fs.munmap(binding.val)
+    fs.unlink(out)
+    let escaped = fs.write_file(fixture, escaped_callback.bytes())
+    if escaped.err != 0 || escaped.val != escaped_callback.len {
+        return false
+    }
+    assert(invoke(compiler, report) == 1)
+    let scope = output[..used].as_str()
+    assert(scope.contains("\"codes\":[\"KD2002\"]") && scope.contains("\"line\":10,\"column\":5"))
+    assert(invoke(compiler, emit) == 1 && !fs.exists(out))
+    let unknown = "pkg binding\nimport x.browser\nfunc main() { browser.DoesNotExist(1) }"
+    let invalid_op = fs.write_file(fixture, unknown.bytes())
+    if invalid_op.err != 0 || invalid_op.val != unknown.len {
+        return false
+    }
+    assert(invoke(compiler, report) == 1)
+    assert(output[..used].as_str().contains("unknown browser operation"))
+    assert(invoke(compiler, emit) == 1 && !fs.exists(out))
+    let numeric = fs.write_file(fixture, grouped.bytes())
+    if numeric.err != 0 || numeric.val != grouped.len {
+        return false
+    }
+    let binary: [5]str = ["build", "--target=native", "--platform=linux/amd64", fixture, out]
+    assert(invoke(compiler, binary) == 0)
+    if !os.arm64() && !os.darwin() {
+        let args: [0]str = []
+        assert(invoke(out, args) == 10)
+    }
+    fs.unlink(out)
+    fs.unlink(fixture)
+    return true
+}

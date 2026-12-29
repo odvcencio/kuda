@@ -1,0 +1,608 @@
+// Single-file browser bindings. Use the same visible syntax tree, lexical
+// scopes and diagnostics as the other backends. Browser values are dynamic.
+// Only the host boundary runs here. Numeric kernels belong in wasm32.
+pkg kudac
+
+var br_used: u32
+
+var br_error: str
+
+var br_at: u32
+
+var br_count: usize
+
+var br_symbols: [2048]u32
+
+var br_mutable: [2048]bool
+
+var br_function: [2048]bool
+
+var br_arity: [2048]usize
+
+func browser_output() -> []u8 {
+    if br_error != "" {
+        return b""
+    }
+    return ir_out_buf[..br_used]
+}
+
+func browser_message() -> str {
+    return br_error
+}
+
+func browser_offset() -> u32 {
+    return br_at
+}
+
+func br_fail(n: u32, why: str) {
+    if br_error == "" {
+        br_error = why
+        br_at = lw_start[n]
+    }
+}
+
+func br_put(s: str) {
+    if br_error != "" {
+        return
+    }
+    if s.len > ir_out_buf.len - (br_used as usize) {
+        br_fail(0, "browser module exceeds output capacity")
+        return
+    }
+    for i in 0..s.len {
+        ir_out_buf[br_used] = s[i]
+        br_used += 1
+    }
+}
+
+func br_enter(n: u32, depth: u32) -> bool {
+    if n == 0 {
+        br_fail(n, "missing syntax node")
+    }
+    if depth > 128 {
+        br_fail(n, "browser expression nesting exceeds 128")
+    }
+    return br_error == ""
+}
+
+// Never copy an unclassified source span to the output. Prefix lexical
+// bindings to keep them separate from host globals and reserved words.
+func br_identifier(src: []u8, n: u32) -> str {
+    let name = fl_text(src, n)
+    if name.len == 0 {
+        br_fail(n, "expected a name")
+    }
+    for i in 0..name.len {
+        let c = name[i]
+        if c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && !(i != 0 && c >= 48 && c <= 57) {
+            br_fail(n, "expected an ASCII browser identifier")
+            return ""
+        }
+    }
+    return name
+}
+
+func br_find(src: []u8, name: str) -> usize {
+    var i = br_count
+    while i > 0 {
+        i -= 1
+        if name == fl_text(src, br_symbols[i]) {
+            return i
+        }
+    }
+    return br_count
+}
+
+func br_bind(src: []u8, n: u32, mutable: bool, fn: bool, arity: usize) {
+    let name = br_identifier(src, n)
+    if name == "browser" || br_find(src, name) != br_count {
+        br_fail(n, "duplicate or shadowed browser binding")
+        return
+    }
+    if br_count == br_symbols.len {
+        br_fail(n, "too many browser bindings")
+        return
+    }
+    br_symbols[br_count] = n
+    br_mutable[br_count] = mutable
+    br_function[br_count] = fn
+    br_arity[br_count] = arity
+    br_count += 1
+}
+
+func br_type(src: []u8, n: u32) {
+    let ty = fl_text(src, n)
+    if ty != "browser.Value" && ty != "f64" && ty != "bool" && ty != "str" {
+        br_fail(n, "browser bindings support browser.Value, f64, bool and str")
+    }
+}
+
+func br_string(src: []u8, n: u32) {
+    let s = fl_text(src, n)
+    if s.len < 2 || s[0] != 34 || s[s.len - 1] != 34 {
+        br_fail(n, "expected a quoted string")
+        return
+    }
+    var i = 1usize
+    var start = 0usize
+    while i < s.len - 1 {
+        let c = s[i]
+        if c == 92 {
+            i += 1
+            let e = s[i]
+            if e != 110 && e != 114 && e != 116 && e != 34 && e != 92 {
+                br_fail(n, "unsupported browser string escape")
+                return
+            }
+        } else if c < 32 || c == 34 || c == 123 {
+            br_fail(n, "expected a plain browser string without interpolation")
+            return
+        } else if c == 60 {
+            br_put(str.slice(s, start, i))
+            br_put("\\x3c")
+            start = i + 1
+        }
+        i += 1
+    }
+    br_put(str.slice(s, start, s.len))
+}
+
+func br_number(src: []u8, n: u32) {
+    let s = fl_text(src, n)
+    var whole = true
+    if s.len == 0 || (s.len > 1 && s[0] == 48 && s[1] != 46) {
+        br_fail(n, "expected a decimal browser number")
+        return
+    }
+    for i in 0..s.len {
+        if s[i] == 46 && whole {
+            whole = false
+        } else if s[i] < 48 || s[i] > 57 {
+            br_fail(n, "expected an unsuffixed decimal browser number")
+            return
+        }
+    }
+    if whole && s.len > 15 {
+        br_fail(n, "browser integer literal exceeds 15 digits")
+        return
+    }
+    br_put(s)
+}
+
+func br_args(src: []u8, n: u32, end: u32, depth: u32) -> usize {
+    var arg = n
+    var count = 0usize
+    while arg != 0 && arg != end && br_error == "" {
+        if count > 0 {
+            br_put(",")
+        }
+        br_expr(src, arg, depth + 1)
+        count += 1
+        arg = lw_next[arg]
+        if arg != 0 && lw_eq(src, arg, ",") {
+            arg = lw_next[arg]
+        }
+    }
+    return count
+}
+
+func br_next_arg(src: []u8, n: u32) -> u32 {
+    if n == 0 || lw_next[n] == 0 {
+        return 0
+    }
+    let comma = lw_next[n]
+    if !lw_eq(src, comma, ",") || lw_eq(src, lw_next[comma], ")") {
+        return 0
+    }
+    return lw_next[comma]
+}
+
+func br_record(src: []u8, n: u32, depth: u32) {
+    if !lw_eq(src, lw_first[n], "browser.Object") {
+        br_fail(n, "expected a browser.Object literal")
+        return
+    }
+    br_put("({")
+    var field = lw_next[lw_first[n]]
+    while field != 0 && field != lw_last[n] && br_error == "" {
+        if fl_sym(field) == lw_s_field_init {
+            let name = br_identifier(src, lw_first[field])
+            if name == "__proto__" {
+                br_fail(field, "invalid browser record key")
+            }
+            br_put(name)
+            br_put(":")
+            br_expr(src, lw_last[field], depth + 1)
+            br_put(",")
+        } else if !lw_eq(src, field, ".{") && !lw_eq(src, field, ",") {
+            br_fail(field, "expected a named record field")
+        }
+        field = lw_next[field]
+    }
+    br_put("})")
+}
+
+// A Web API can require a subclass rather than a callback. Derive both
+// signatures from named functions, with their first parameter bound to
+// the instance. Fixed arity avoids allocating an arguments array per call.
+func br_method(src: []u8, n: u32, constructor: bool) {
+    let id = br_find(src, br_identifier(src, n))
+    if id == br_count || !br_function[id] || br_arity[id] < 1 || br_arity[id] > 9 {
+        br_fail(n, "expected a named method taking an instance and up to eight arguments")
+        return
+    }
+    let names = "abcdefgh"
+    br_put("(")
+    for i in 1..br_arity[id] {
+        if i > 1 {
+            br_put(",")
+        }
+        br_put(str.slice(names, i - 1, i))
+    }
+    br_put("){")
+    if constructor {
+        br_put("super();")
+    } else {
+        br_put("return ")
+    }
+    br_put("kd_")
+    br_put(fl_text(src, n))
+    br_put("(this")
+    for i in 1..br_arity[id] {
+        br_put(",")
+        br_put(str.slice(names, i - 1, i))
+    }
+    br_put(");}")
+}
+
+func br_extend(src: []u8, base: u32, depth: u32) {
+    let init = br_next_arg(src, base)
+    let key = br_next_arg(src, init)
+    let method = br_next_arg(src, key)
+    if method == 0 || br_next_arg(src, method) != 0 || fl_sym(key) != lw_s_string_literal || lw_eq(src, key, "\"constructor\"") {
+        br_fail(base, "Extend needs a base, initializer, method name and callback")
+        return
+    }
+    br_put("(class extends (")
+    br_expr(src, base, depth + 1)
+    br_put("){constructor")
+    br_method(src, init, true)
+    br_put("[")
+    br_string(src, key)
+    br_put("]")
+    br_method(src, method, false)
+    br_put("})")
+}
+
+func br_call(src: []u8, n: u32, depth: u32) {
+    let callee = lw_first[n]
+    let arg = lw_arg_node(n)
+    let end = lw_last[n]
+    if fl_sym(callee) == lw_s_field_expr && lw_eq(src, lw_first[callee], "browser") {
+        let name = fl_text(src, lw_last[callee])
+        if name == "Global" && arg == end {
+            br_put("globalThis")
+            return
+        }
+        if name == "New" && arg != end {
+            br_put("new (")
+            br_expr(src, arg, depth + 1)
+            br_put(")(")
+            let _count = br_args(src, br_next_arg(src, arg), end, depth)
+            br_put(")")
+            return
+        }
+        if name == "Array" {
+            br_put("[")
+            let _count = br_args(src, arg, end, depth)
+            br_put("]")
+            return
+        }
+        if name == "Type" && arg != end && br_next_arg(src, arg) == 0 {
+            br_put("(typeof ")
+            br_expr(src, arg, depth + 1)
+            br_put(")")
+            return
+        }
+        if name == "Extend" && arg != end {
+            br_extend(src, arg, depth)
+            return
+        }
+        br_fail(n, "unknown browser operation or wrong argument count")
+        return
+    }
+    let slot = br_find(src, fl_text(src, callee))
+    br_expr(src, callee, depth + 1)
+    br_put("(")
+    let count = br_args(src, arg, end, depth)
+    br_put(")")
+    if slot < br_count && br_function[slot] && count != br_arity[slot] {
+        br_fail(callee, "wrong number of function arguments")
+    }
+}
+
+func br_parameters(src: []u8, params: u32, stop: u32) {
+    br_put("(")
+    var first = true
+    var p = lw_first[params]
+    while p != stop && p != 0 && br_error == "" {
+        if fl_sym(p) == g_sym_param || fl_sym(p) == lw_s_lambda_param {
+            let name = lw_first[p]
+            if lw_eq(src, name, "mut") || name == lw_last[p] {
+                br_fail(p, "expected a typed browser parameter")
+                return
+            }
+            br_type(src, lw_last[p])
+            br_bind(src, name, false, false, 0)
+            if !first {
+                br_put(",")
+            }
+            first = false
+            br_put("kd_")
+            br_put(fl_text(src, name))
+        }
+        p = lw_next[p]
+    }
+    br_put(")")
+}
+
+func br_expr(src: []u8, n: u32, depth: u32) {
+    if !br_enter(n, depth) {
+        return
+    }
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    let last = lw_last[n]
+    if lw_is_ident_sym(sym) {
+        let name = br_identifier(src, n)
+        if br_find(src, name) == br_count {
+            br_fail(n, "unknown browser binding")
+            return
+        }
+        br_put("kd_")
+        br_put(name)
+    } else if sym == lw_s_string_literal {
+        br_string(src, n)
+    } else if sym == lw_s_int_literal || sym == lw_s_float_literal {
+        br_number(src, n)
+    } else if sym == lw_s_bool_literal || sym == lw_s_null_literal {
+        br_put(fl_text(src, n))
+    } else if sym == lw_s_binary_expr {
+        let op = fl_text(src, lw_next[first])
+        br_put("(")
+        br_expr(src, first, depth + 1)
+        if op == "==" {
+            br_put("===")
+        } else if op == "!=" {
+            br_put("!==")
+        } else if op == "&&" || op == "||" || op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+            br_put(op)
+        } else {
+            br_fail(n, "unsupported browser operator")
+        }
+        br_expr(src, last, depth + 1)
+        br_put(")")
+    } else if sym == lw_s_unary_expr || sym == lw_s_paren_expr {
+        br_put("(")
+        if sym == lw_s_unary_expr {
+            let op = fl_text(src, first)
+            if op != "-" && op != "!" {
+                br_fail(n, "unsupported browser prefix operator")
+            }
+            br_put(op)
+        }
+        br_expr(src, lw_next[first], depth + 1)
+        br_put(")")
+    } else if sym == lw_s_field_expr {
+        br_expr(src, first, depth + 1)
+        br_put(".")
+        br_put(br_identifier(src, last))
+    } else if sym == lw_s_index_expr {
+        br_expr(src, first, depth + 1)
+        br_put("[")
+        br_expr(src, lw_next[lw_next[first]], depth + 1)
+        br_put("]")
+    } else if sym == lw_s_call_expr {
+        br_call(src, n, depth)
+    } else if sym == lw_s_struct_literal {
+        br_record(src, n, depth)
+    } else if sym == lw_s_array_literal {
+        br_put("[")
+        let _count = br_args(src, lw_next[first], last, depth)
+        br_put("]")
+    } else if sym == lw_s_lambda {
+        let saved = br_count
+        br_put("(")
+        br_parameters(src, n, last)
+        br_put("=>")
+        if fl_sym(last) == g_sym_block {
+            br_stmt(src, last, depth + 1)
+        } else {
+            br_expr(src, last, depth + 1)
+        }
+        br_put(")")
+        br_count = saved
+    } else {
+        br_fail(n, "unsupported browser expression")
+    }
+}
+
+func br_stmt(src: []u8, n: u32, depth: u32) {
+    if !br_enter(n, depth) {
+        return
+    }
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    let last = lw_last[n]
+    if sym == g_sym_block {
+        let saved = br_count
+        br_put("{\n")
+        var item = lw_next[first]
+        while item != 0 && item != last && br_error == "" {
+            br_stmt(src, item, depth + 1)
+            item = lw_next[item]
+        }
+        br_put("}\n")
+        br_count = saved
+    } else if sym == lw_s_let_stmt || sym == lw_s_var_stmt {
+        let spec = lw_next[first]
+        if spec != last || fl_sym(spec) != lw_s_var_spec {
+            br_fail(n, "expected a single browser binding")
+            return
+        }
+        let name = lw_first[spec]
+        let rhs = fl_after(src, spec, "=")
+        if rhs == 0 {
+            br_fail(n, "browser bindings require an initializer")
+            return
+        }
+        if lw_eq(src, lw_next[name], ":") {
+            br_type(src, lw_next[lw_next[name]])
+        }
+        if sym == lw_s_var_stmt {
+            br_put("let ")
+        } else {
+            br_put("const ")
+        }
+        br_put("kd_")
+        br_put(br_identifier(src, name))
+        br_put("=")
+        br_expr(src, rhs, depth + 1)
+        br_put(";\n")
+        br_bind(src, name, sym == lw_s_var_stmt, false, 0)
+    } else if sym == lw_s_if_expr || sym == lw_s_while_stmt {
+        let test = lw_next[first]
+        let body = lw_next[test]
+        if sym == lw_s_if_expr {
+            br_put("if(")
+        } else {
+            br_put("while(")
+        }
+        br_expr(src, test, depth + 1)
+        br_put(")")
+        br_stmt(src, body, depth + 1)
+        if body != last {
+            br_put("else ")
+            br_stmt(src, last, depth + 1)
+        }
+    } else if sym == lw_s_return_stmt {
+        br_put("return ")
+        if lw_next[first] != last {
+            br_expr(src, lw_next[first], depth + 1)
+        }
+        br_put(";\n")
+    } else if sym == lw_s_assign_stmt {
+        if lw_is_ident_sym(fl_sym(first)) {
+            let slot = br_find(src, fl_text(src, first))
+            if slot == br_count || !br_mutable[slot] {
+                br_fail(first, "assignment requires a mutable browser binding")
+                return
+            }
+        } else if fl_sym(first) != lw_s_field_expr && fl_sym(first) != lw_s_index_expr {
+            br_fail(n, "invalid browser assignment target")
+            return
+        }
+        let op = lw_next[first]
+        let text = fl_text(src, op)
+        if text != "=" && text != "+=" && text != "-=" && text != "*=" && text != "/=" && text != "%=" {
+            br_fail(op, "unsupported browser assignment")
+            return
+        }
+        br_expr(src, first, depth + 1)
+        br_put(text)
+        br_expr(src, lw_next[op], depth + 1)
+        br_put(";\n")
+    } else if sym == lw_s_expr_stmt && fl_sym(first) == lw_s_call_expr {
+        br_expr(src, first, depth + 1)
+        br_put(";\n")
+    } else {
+        // A block can end with a value expression without an expr_stmt
+        // wrapper. Only the grammar permits this position, after all statements.
+        br_put("return ")
+        br_expr(src, n, depth + 1)
+        br_put(";\n")
+    }
+}
+
+func br_declare(src: []u8, n: u32) {
+    let name = lw_next[lw_first[n]]
+    let params = lw_next[name]
+    if fl_sym(params) != g_sym_param_list || fl_sym(lw_last[n]) != g_sym_block {
+        br_fail(n, "expected a plain function with a body")
+        return
+    }
+    let next = lw_next[params]
+    if next != lw_last[n] {
+        if !lw_eq(src, next, "->") || lw_next[lw_next[next]] != lw_last[n] {
+            br_fail(next, "unsupported browser function signature")
+            return
+        }
+        br_type(src, lw_next[next])
+    }
+    var count = 0usize
+    var param = lw_first[params]
+    while param != 0 {
+        if fl_sym(param) == g_sym_param {
+            count += 1
+        }
+        param = lw_next[param]
+    }
+    if lw_eq(src, name, "main") && (count != 0 || next != lw_last[n]) {
+        br_fail(n, "browser entry point must be func main()")
+    }
+    br_bind(src, name, false, true, count)
+}
+
+func browser_emit(blob: []u8, src: []u8) -> bool {
+    br_count = 0
+    br_used = 0
+    br_error = ""
+    br_at = 0
+    lw_init_syms(blob)
+    let spec = ast_find_sym(blob, "import_spec")
+    var imported = false
+    for i in 0..g_ast_decl_count {
+        let node = ast_cst_node[i]
+        if !ast_index_visible(i, sema_compute_cst_decl_start(i)) {
+            br_fail(node, "cannot index browser declaration")
+            return false
+        }
+        if ast_kind[i] == AST_DECL_IMPORT {
+            let part = fl_child(node, spec)
+            if imported || part == 0 || lw_last[node] != part || !lw_eq(src, lw_first[part], "x.browser") || (lw_first[part] != lw_last[part] && !lw_eq(src, lw_next[lw_first[part]], ";")) {
+                br_fail(node, "only import x.browser is supported")
+            }
+            imported = true
+        } else if ast_kind[i] == AST_DECL_FN && ast_attr_count[i] == 0 && (ast_flags[i] & (AST_FLAG_RECEIVER | AST_FLAG_USES | AST_FLAG_ERR_UNION)) == 0 {
+            br_declare(src, node)
+        } else if ast_kind[i] != AST_DECL_PKG {
+            br_fail(node, "unsupported browser declaration")
+        }
+        if br_error != "" {
+            return false
+        }
+    }
+    if !imported || br_find(src, "main") == br_count {
+        br_error = "expected import x.browser and func main()"
+        return false
+    }
+    br_put("\"use strict\";\n(()=>{\n")
+    for i in 0..g_ast_decl_count {
+        if ast_kind[i] != AST_DECL_FN {
+            continue
+        }
+        let node = ast_cst_node[i]
+        let name = lw_next[lw_first[node]]
+        let saved = br_count
+        br_put("function kd_")
+        br_put(br_identifier(src, name))
+        br_parameters(src, lw_next[name], 0)
+        br_stmt(src, lw_last[node], 0)
+        br_count = saved
+        if br_error != "" {
+            return false
+        }
+    }
+    br_put("kd_main();\n})();\n")
+    return br_error == ""
+}

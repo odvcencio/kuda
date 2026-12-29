@@ -770,11 +770,51 @@ It defaults to the host platform. Each compiler can emit all targets.
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
 ./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
+./bin/kuda build --platform=windows/amd64 -o ./hello.exe examples/hello_cell.kd
 ```
 
 The third program is for macOS on Apple Silicon. See
 [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
 `./bin/kuda targets` prints the platforms and what each one leaves out.
+
+The Windows package target emits a PE32+ executable directly. It uses
+Windows system libraries for Unicode paths and arguments, redirected
+streams, memory maps, clocks and Winsock TCP and UDP. No C toolchain or
+Windows SDK is needed to build it. Use numeric addresses such as
+`127.0.0.1:8080` or `[::1]:8080`. A process can open up to 1,024 sockets
+and poll up to 256 at once.
+
+On Linux and Windows, `net.try_peek(fd, dst)` copies up to `dst.len`
+bytes from a TCP stream without consuming them or waiting for more. Like
+`net.read`, it needs `/net/tcp:ro` or broader read access. With a nonempty
+buffer, error 11 means no bytes are ready and a successful count of zero
+means the peer has finished sending. An empty buffer always returns zero.
+
+For a fixed-length HTTP request, call `web.ReadFixedHead(fd, buf, timeoutMs)`
+from `x.web`. Validate the route, permissions and declared length first.
+A state of 0 means a body is pending. Pass the same bytes at the start
+of a large enough buffer to `web.ReadFixedBody(fd, buf, head, timeoutMs)`.
+Read `buf[msg.body..msg.used]` only on state 1. Each read has its own
+timeout. Close after one request. These helpers reject chunked input.
+
+Use `fs.open_new(path)` to create a file without replacing existing data.
+On Linux and Windows it returns error 17 if the name is already in use.
+Linux requests mode `0600`. Close the returned descriptor after writing.
+
+Use `os.windows()` to test the target. For a path from the command line,
+`std.path.ToSlash(name, buf)` converts Windows separators to slashes. It
+returns the original string on Unix or when no conversion is needed.
+A nonempty input returns an empty string if conversion needs a larger
+buffer. Validate project members separately from this conversion.
+
+File replacement uses write-through moves.
+Directory sync checks the directory but cannot flush it as on Linux.
+
+Windows builds are single-threaded. The compiler rejects `par`, `chan`,
+`alt`, Linux syscall policies, tape, facts and instruction counts on this
+target. Only the bundled runtime can declare Windows imports. The image
+opts into high-entropy address space layout randomization (ASLR). Windows
+commits a 64 MiB stack at startup.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.
@@ -2792,6 +2832,46 @@ func main() -> i32 { return down(0) as i32 }
 | `./kuda-mac build --platform=linux/amd64 -o ./kuda-linux kudac/standalone` | none | 0 |
 | `cmp bin/kuda kuda-linux` | none, if `bin/kuda` was built from this source for Linux/amd64 | 0 |
 
+## Build a browser module
+
+`kuda build --target=browser <file.kd> <output.js>` writes one JavaScript
+module from a file that imports `x.browser`. `kuda check --target=browser
+<file.kd>` reports the same errors and writes nothing.
+
+```kuda
+pkg view
+
+import x.browser
+
+func connect(panel: browser.Value) {
+    let env = browser.Global()
+    let opts = browser.Object.{ scale: 2, values: browser.Array(1, 2) }
+    let item = browser.New(env.Widget, panel, opts)
+    item.oninput = | e: browser.Value | {
+        if browser.Type(e.data) == "number" {
+            panel.value = e.data * opts.scale
+        }
+    }
+}
+
+func main() {
+    let env = browser.Global()
+    connect(env.document)
+}
+```
+
+- `browser.Global()` is `globalThis`. A field of a `browser.Value` is a
+  property of the JavaScript object.
+- `browser.Object.{ ... }` is an object literal, `browser.Array(...)` is an
+  array, `browser.New(class, arguments...)` is a `new` expression, and
+  `browser.Type(value)` is `typeof`.
+- `| e: browser.Value | { ... }` is a function value.
+- The module runs in strict mode and calls `main` when it loads. Each Kuda
+  name gets the prefix `kd_` in the module.
+- The target refuses what it cannot translate and gives the position. For
+  example, a variable without an initial value gives `browser bindings
+  require an initializer`. A failed build writes no file.
+
 ## Speed of Linux/amd64 programs
 
 The package compiler does five things to make Linux/amd64 programs faster.
@@ -4015,6 +4095,109 @@ to 2^64 converts to the `u64` below it. A float outside the range of a
 whole-number type converts to the nearest value of that type, so `-5.5 as u64`
 is 0, and a value that is not a number converts to 0. This is the same on every
 platform.
+
+## Keep two copies of a package variable
+
+`@banked` before a package variable gives it two copies. Both are zero at
+the start. `storage.select_bank(false)` selects the first copy and
+`storage.select_bank(true)` selects the second, for every `@banked` variable
+of the program at once. A variable without `@banked` has one copy.
+
+```kuda
+pkg main
+
+@banked var count: i64
+
+func main() -> i32 uses /io/stdout:wo {
+    count = 7
+    storage.select_bank(true)
+    println("{count}")
+    storage.select_bank(false)
+    println("{count}")
+    return 0
+}
+```
+
+This prints `0` and then `7`.
+
+## Copy elements between two slices
+
+`storage.copy(dst, src)` copies whole elements from `src` to `dst` and returns
+the count. Both slices have one element type, and the count is the shorter of
+the two lengths. The slices may overlap: the result is the same as a copy
+through a third slice.
+
+```kuda
+pkg main
+
+func main() -> i32 uses /io/stdout:wo {
+    var a: [5]u32 = [1, 2, 3, 4, 5]
+    let n = storage.copy(a[1..], a[..4])
+    println("{} {} {} {} {} {}", n, a[0], a[1], a[2], a[3], a[4])
+    return 0
+}
+```
+
+This prints `4 1 1 2 3 4`.
+
+## Fork a child process
+
+`proc.fork()` starts a child process that holds a private copy of the
+program's memory. It returns 0 in the child and the child's process ID in the
+parent. Open files are shared, so close in each process the ones that it does
+not use.
+
+`proc.try_wait(pid)` returns the exit status of that child without waiting.
+Error 11 means that the child still runs. A `pid` of 0 or less fails with
+error 22, so the call never waits for a process group. A child that a signal
+ended gives 128 plus the signal number.
+
+```kuda
+pkg main
+
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    let child = proc.fork()
+    if child.err != 0 {
+        return 1
+    }
+    if child.val == 0 {
+        os.exit(7)
+    }
+    while true {
+        let status = proc.try_wait(child.val)
+        if status.err == 11 {
+            continue
+        }
+        if status.err != 0 {
+            return 2
+        }
+        println("the child ended with {}", status.val)
+        return 0
+    }
+    return 3
+}
+```
+
+This prints `the child ended with 7`.
+
+- **Capability:** both calls need `/proc/fork:ctl`. `/proc:ctl` grants it;
+  `/proc:exec` does not.
+- **Tasks:** in a program that uses the scheduler (`par`, `chan`, `alt` or
+  `net`), `main` must carry `@budget(threads = 1)`, and a call from inside a
+  task fails with error 16.
+  With `--mir`, a function that calls `proc.fork` in such a program is built
+  by the direct path.
+- **Tapes:** `--tape` refuses both calls, because a tape cannot replay a
+  second process.
+- **Platforms:** the calls work on Linux and macOS. A Windows program gets an
+  error from `proc.fork` at run time.
+
+- A `@banked` variable takes no initial value: `@banked var x: usize = 1`
+  is refused with `KD2415`.
+- The selection is one setting for the whole process. If more than one
+  task uses `@banked` variables, one owner must make every switch.
+- A reference that was taken before a switch still points at the copy it
+  was taken from. A switch copies nothing and moves nothing.
 
 ## Size limits
 

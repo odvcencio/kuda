@@ -66,6 +66,45 @@ and quiets NaNs while retaining their sign and upper payload. See the
 [PTX map example](../kudac/standalone/README.md#use-bf16-storage-with-fp32-arithmetic)
 for the same operations on GPU buffers.
 
+## Use a pen or tablet with the standalone package compiler
+
+On Windows amd64, pass at least 271 integers to `window.poll` for Windows
+Ink. During pen contact, element 270 is 2 and element 269 is the pressure
+from 0 to 1024. A device without a pressure reading reports full pressure.
+Element 260 uses bit 0 for contact, bit 1 for the barrel switch and bit 5
+for the eraser. Existing 269-element callers still receive mouse events.
+
+`os.local_ipv4` takes a mutable byte slice and returns the number of
+complete eight-byte entries written. Each entry contains four address
+bytes and four mask bytes in network order. This requires UDP bind
+permission. `os.random` fills a byte slice from the system's random
+source on every platform. Handle its error before you use the bytes.
+
+On Windows call `window.paste_text` with a mutable byte slice only when
+the user chooses Paste. This requires `/window:rw` and a focused window.
+The result is the number of UTF-8 bytes copied, excluding the terminator.
+It returns zero for empty or unavailable text, invalid UTF-16, an inactive
+window or a buffer too small for the entire text. Other targets return zero.
+
+Use `--platform=ios-simulator/arm64` or `--platform=ios/arm64` for a
+UIKit executable. Include it in an app bundle with the matching
+Info.plist and sign the bundle for the chosen destination. See
+`scripts/testdata/ios_tablet.kd` for a minimal program.
+
+Call `window.launch(width,height)` from main. UIKit calls the package's
+zero-argument `frame()` on the display link. Declare `/window:rw` in main.
+`window.touches` fills 24 integers, six per contact. These hold logical
+x and y, the initial press, continued contact, pressure on a 1024-point
+scale and device kind (1 for touch, 2 for Pencil). The result is false
+while inactive. `window.tile` places or updates a native label by index
+(0 through 95). `window.picture` shows a single encoded image beneath
+the labels. An empty byte slice hides it.
+
+With `/net:rw`, the iOS runtime supports one numeric IPv4 UDP socket.
+Use `net.udp_bind`, `net.udp_send_to`, `net.udp_recv_from` with timeout
+zero and `net.close`. Include the local network usage description in
+your app bundle when connecting to another device.
+
 ## Read arguments and files
 
 Use `os.argc()` and `os.argv(i)` for command-line arguments. The first
@@ -1181,3 +1220,11 @@ a trusted release source before extraction. Run `sha256sum -c SHA256SUMS`
 inside the extracted directory. Checksums alone cannot authenticate a
 publisher. The separate `scripts/release_stage0.kd` script packages the
 legacy Go CLI and its `kudac` companion.
+
+## Incremental TCP and HTTP responses
+
+Use `net.try_read(fd, buffer)` to consume the available prefix of a TCP stream on Linux or Windows without waiting. With a nonempty buffer, a successful zero means end of stream. Error 11 means no bytes are available yet. `net.try_peek` leaves the prefix queued. Both need read access and are excluded from `@realtime` functions.
+
+For a seekable recording, open the file and call `http.BeginFile(&mut transfer, &request, length, mime, headers)` with a fresh `http.FileTransfer`. On success, call `http.PumpFile(&mut transfer, socket, file, scratch)` when the socket is writable. Give it nonempty scratch space. It sends one part of the headers or up to 64 KiB of file data per call. A negative result ends the transfer. On zero, check `http.FileDone(&transfer)` before waiting for the next writable event. The caller closes both descriptors.
+
+Single byte ranges return 206 or 416. HEAD, malformed ranges, multiple ranges and unverified If-Range validators use the full representation headers. The ordinary HTTP response denies framing. Use `Response.EmbeddedHTML` only for pages intended to appear inside a same-origin parent.

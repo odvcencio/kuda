@@ -267,6 +267,32 @@ func constExpr(minPrec: usize, want: usize) -> usize {
     return left
 }
 
+// The scheduler starts before reachable routines are emitted. A program can
+// call a bundled HTTP helper without spelling net.read anywhere outside the
+// library. Its network grant still needs workers. Windows and iOS have no
+// scheduler.
+func scanWorkers(start: usize, body: usize) {
+    if parallel || ios || windows {
+        return
+    }
+    for i in start..body {
+        if tokens[i].word == "/" && tokens[i + 1].word == "net" && (tokens[i - 1].word == "uses" || tokens[i - 1].word == ",") {
+            parallel = true
+            return
+        }
+    }
+    for i in body + 1..tokens[body].mate {
+        if tokens[i].kind != 1 {
+            continue
+        }
+        let name = tokens[i].word
+        if name == "par" || name == "chan" || name == "alt" || (name == "net" && tokens[i + 1].word == ".") {
+            parallel = true
+            return
+        }
+    }
+}
+
 func scanDecl() {
     if take(";") {
         return
@@ -274,8 +300,15 @@ func scanDecl() {
     attrStart = pos
     var claim: usize = 0
     var promised: usize = 0
+    var bank: usize = 0
     var ctAttr: usize = 0
     while take("@") {
+        if is("banked") {
+            if bank != 0 || tokens[pos + 1].word == "(" {
+                problem("expected one @banked without arguments")
+            }
+            bank = pos
+        }
         if (counting || pprofing) && is("realtime") && !trusted[tokens[pos].unit] {
             problem("KD3402 cannot instrument @realtime code")
         }
@@ -301,6 +334,9 @@ func scanDecl() {
         if is("(") {
             skipGroup()
         }
+    }
+    if bank != 0 && !is("var") {
+        errorAt(bank, "@banked applies only to package variables")
     }
     if claim != 0 && !is("func") && !is("extern") {
         errorAt(claim, "KD3404 @assert_fact applies only to functions")
@@ -347,7 +383,12 @@ func scanDecl() {
     take("linear")
     let ext = take("extern")
     if ext {
-        if !trusted[tokens[pos].unit] || word() != "linux" {
+        let unit = tokens[pos].unit
+        if word() == "windows" || word() == "winsock" {
+            if !trusted[unit] || !windowsRuntimeUnit(unit) {
+                problem("a foreign call outside Windows runtime")
+            }
+        } else if !trusted[unit] || word() != "linux" {
             problem("a foreign call outside Linux runtime")
         }
         pos += 1
@@ -374,6 +415,14 @@ func scanDecl() {
             }
         }
         skipGroup()
+        if ext && windowsRuntimeUnit(tokens[name].unit) {
+            // The trusted Win32 interface returns exactly one machine word.
+            // A final semicolon is optional after formatting.
+            need("->")
+            need("usize")
+            take(";")
+            return
+        }
         if ext {
             while !take(";") {
                 if word() == "" {
@@ -391,11 +440,7 @@ func scanDecl() {
         }
         decls[d].body = pos
         if !trusted[tokens[pos].unit] {
-            for i in pos + 1..tokens[pos].mate {
-                if tokens[i].kind == 1 && (tokens[i].word == "par" || tokens[i].word == "chan" || tokens[i].word == "alt" || (tokens[i].word == "net" && tokens[i + 1].word == ".")) {
-                    parallel = true
-                }
-            }
+            scanWorkers(decls[d].start, pos)
         }
         if trusted[tokens[pos].unit] && namespace != systemNS && namespace != netNS {
             libraryNetwork = libraryNetwork || namesNetwork(d)
@@ -477,6 +522,7 @@ func scanDecl() {
         let name = pos
         ident()
         let d = declare(k, name, 0)
+        banked[d] = bank != 0
         decls[d].start = pos
         if take(":") {
             while is("[") {
@@ -759,6 +805,9 @@ func declarations() {
             scanDecl()
         }
     }
+    if testing && !parallel && !windows && !darwin {
+        testWorkers()
+    }
     for d in 1..ndecl + 1 {
         if (decls[d].kind == Global || decls[d].kind == Constant) && decls[d].initial != 0 {
             initializer(d)
@@ -784,6 +833,12 @@ func declarations() {
                 t = readType()
             }
             decls[d].ty = t
+            if k == Global && banked[d] {
+                if decls[d].initial != 0 {
+                    errorAt(decls[d].initial, "@banked variables must be zero-initialized")
+                }
+                continue
+            }
             if k == Global {
                 let init = decls[d].initial
                 let val = decls[d].address
@@ -799,8 +854,7 @@ func declarations() {
                     if arm64 {
                         armSymbol(7, loc)
                     } else {
-                        byte(0xbf)
-                        int32(loc)
+                        loadAddress(7, imagePlace(loc))
                     }
                     storeValue(t)
                 } else if init != 0 && val != 0 {
@@ -809,14 +863,14 @@ func declarations() {
                     if arm64 {
                         armSymbol(7, loc)
                     } else {
-                        byte(0xbf)
-                        int32(loc)
+                        loadAddress(7, imagePlace(loc))
                     }
                     storeValue(t)
                 }
             }
         }
     }
+    layoutBanks()
     // A compound type used only behind a slice may still need its stride.
     for t in 14..ntype + 1 {
         if types[t].kind == Array || types[t].kind == Optional {

@@ -1,0 +1,265 @@
+// Piecewise-linear unsigned controls. The caller owns the points and
+// one cursor per reader. Validate once before evaluating a control.
+pkg std.keyframes
+
+// Even the widest u32 span times MaxRate times MaxValue fits in u64.
+// The two interpolation weights add up to that span, so their weighted
+// sum fits too. The same bound applies to the scaled denominator.
+const MaxValue: u32 = 10000
+
+const MaxRate: u32 = 384000
+
+struct Point {
+    Frame: u32,
+    Value: u32,
+}
+
+@assert_fact(allocates == none)
+func Valid(points: []Point) -> bool {
+    if points.len == 0 {
+        return false
+    }
+    for i in 0..points.len {
+        if points[i].Value > MaxValue || (i > 0 && points[i].Frame <= points[i - 1].Frame) {
+            return false
+        }
+    }
+    return true
+}
+
+// Find the first point strictly after this instant. Consecutive samples
+// usually stay in the same interval or cross just one boundary. A seek
+// or a stale hint takes a bounded binary search in either direction.
+@assert_fact(allocates == none)
+func upper_bound(points: []Point, clock: u64, rate: u64, hint: usize) -> usize {
+    if hint <= points.len && (hint == 0 || (points[hint - 1].Frame as u64) * rate <= clock) {
+        if hint == points.len || (points[hint].Frame as u64) * rate > clock {
+            return hint
+        }
+        let next = hint + 1
+        if next == points.len || (points[next].Frame as u64) * rate > clock {
+            return next
+        }
+    }
+    var lo = 0usize
+    var hi = points.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if (points[mid].Frame as u64) * rate <= clock {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// Evaluate a validated lane at clock / rate in its own frame units.
+// Hold the endpoint values outside the lane. Supply a divisor of 1 for
+// raw values or 100 for percentages. Only the final ratio uses floats.
+// Start the cursor at zero. It caches the first index after the current
+// instant (points.len at or beyond the end). Seeking needs no reset.
+// Rate and divisor must be positive and at most MaxRate and MaxValue
+// respectively. Invalid settings and empty lanes return zero without
+// changing the cursor.
+@assert_fact(allocates == none)
+func Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64 {
+    if points.len == 0 || rate == 0 || rate > MaxRate || divisor == 0 || divisor > MaxValue {
+        return 0.0
+    }
+    let scale = rate as u64
+    let hi = upper_bound(points, clock, scale, *cursor)
+    * cursor = hi
+    var lo = 0usize
+    if hi > 0 {
+        lo = hi - 1
+    }
+    let a = points[lo]
+    if a.Value > MaxValue {
+        return 0.0
+    }
+    if hi == 0 || hi == points.len || a.Value == points[hi].Value {
+        return (a.Value as f64) / (divisor as f64)
+    }
+    let b = points[hi]
+    let first = (a.Frame as u64) * scale
+    let end = (b.Frame as u64) * scale
+    if b.Value > MaxValue || first > clock || end <= clock {
+        return 0.0
+    }
+    let value = (end - clock) * (a.Value as u64) + (clock - first) * (b.Value as u64)
+    return (value as f64) / (((end - first) * (divisor as u64)) as f64)
+}
+
+// Sample a 48 kHz control timeline at an absolute output sample. A frame
+// beyond the last possible point holds the final value even at MaxRate.
+@assert_fact(allocates == none)
+func SampleRatio(points: []Point, frame: usize, rate: u32, divisor: u32, cursor: &mut usize) -> f64 {
+    let max_frame = 4294967295u64 * (MaxRate as u64) / 48000
+    var at = frame as u64
+    if at > max_frame {
+        at = max_frame
+    }
+    return Evaluate(points, at * 48000, rate, divisor, cursor)
+}
+
+// Simplify an ordered lane without changing either endpoint. Each
+// original point stays within tolerance in value units of the new
+// piecewise-linear curve. Use separate storage for dst. If validation or
+// capacity fails, discard the scratch contents of dst.
+@assert_fact(allocates == none)
+func Simplify(points: []Point, tolerance: u32, mut dst: []mut Point) -> ?usize {
+    if !Valid(points) || dst.len == 0 || tolerance > MaxValue {
+        return none
+    }
+    dst[0] = points[0]
+    if points.len == 1 {
+        return some(1)
+    }
+    if dst.len < 2 {
+        return none
+    }
+    // Emit from the front and keep pending right endpoints at the back.
+    // Split at the greatest vertical error, using exact signed products.
+    var top = dst.len - 1
+    dst[top] = points[points.len - 1]
+    var count = 1usize
+    var start = 0usize
+    while top < dst.len {
+        let a = points[start]
+        let b = dst[top]
+        let span = (b.Frame - a.Frame) as i64
+        let delta = (b.Value as i64) - (a.Value as i64)
+        var worst = (tolerance as i64) * span
+        var split = start
+        var i = start + 1
+        while i < points.len && points[i].Frame < b.Frame {
+            let p = points[i]
+            let dt = (p.Frame - a.Frame) as i64
+            var error = ((p.Value as i64) - (a.Value as i64)) * span - delta * dt
+            if error < 0 {
+                error = -error
+            }
+            if error > worst {
+                worst = error
+                split = i
+            }
+            i += 1
+        }
+        if split == start {
+            dst[count] = b
+            count += 1
+            top += 1
+            start = i
+        } else {
+            if top == count {
+                return none
+            }
+            top -= 1
+            dst[top] = points[split]
+        }
+    }
+    return some(count)
+}
+
+func boundary(points: []Point, frame: u32, fallback: u32) -> Point {
+    var value = fallback
+    if points.len > 0 {
+        var cursor = 0usize
+        value = (Evaluate(points, frame as u64, 1, 1, &mut cursor) + 0.5) as u32
+    }
+    return Point.{ Frame: frame, Value: value }
+}
+
+// Replace the inclusive span of pass. Preserve the original points and
+// adjacent values outside it. See OverlayMany for the storage contract.
+@assert_fact(allocates == none)
+func Overlay(base: []Point, pass: []Point, fallback: u32, final: u32, mut dst: []mut Point) -> ?usize {
+    let starts: [1]usize = [0]
+    return OverlayMany(base, pass, starts, fallback, final, dst)
+}
+
+// Overlay ordered, nonoverlapping runs in one edit. Each start is an
+// index into pass. The first is zero. In a gap, sample the original lane
+// on both edges, rounding to the nearest unit. One uncovered frame needs
+// only one guard. An empty base uses fallback. The last frame is inclusive.
+// Supply disjoint buffers. Rejection leaves dst untouched.
+@assert_fact(allocates == none)
+func OverlayMany(base: []Point, pass: []Point, starts: []usize, fallback: u32, final: u32, mut dst: []mut Point) -> ?usize {
+    if !Valid(pass) || (base.len > 0 && !Valid(base)) || fallback > MaxValue {
+        return none
+    }
+    if pass[pass.len - 1].Frame > final || starts.len == 0 || starts[0] != 0 {
+        return none
+    }
+    for i in 1..starts.len {
+        if starts[i] <= starts[i - 1] || starts[i] >= pass.len {
+            return none
+        }
+    }
+    let need = overlay_runs(base, pass, starts, fallback, final, dst, false)
+    if need > dst.len {
+        return none
+    }
+    return some(overlay_runs(base, pass, starts, fallback, final, dst, true))
+}
+
+// Visit each input once to count, then once to emit in the same order.
+// Keep the next frame in a wider integer so the last u32 frame is usable.
+func overlay_runs(base: []Point, pass: []Point, starts: []usize, fallback: u32, final: u32, mut dst: []mut Point, write: bool) -> usize {
+    var at = 0usize
+    var old = 0usize
+    var next = 0u64
+    for i in 0..starts.len {
+        let first = starts[i]
+        let frame = pass[first].Frame as u64
+        if i > 0 && next < frame && (old == base.len || (base[old].Frame as u64) != next) {
+            if write {
+                dst[at] = boundary(base, next as u32, fallback)
+            }
+            at += 1
+            next += 1
+        }
+        while old < base.len && (base[old].Frame as u64) < frame {
+            if write {
+                dst[at] = base[old]
+            }
+            next = (base[old].Frame as u64) + 1
+            old += 1
+            at += 1
+        }
+        if next < frame {
+            if write {
+                dst[at] = boundary(base, (frame - 1) as u32, fallback)
+            }
+            at += 1
+        }
+        var end = pass.len
+        if i + 1 < starts.len {
+            end = starts[i + 1]
+        }
+        if write {
+            for j in first..end {
+                dst[at + (j - first)] = pass[j]
+            }
+        }
+        at += end - first
+        next = (pass[end - 1].Frame as u64) + 1
+        while old < base.len && (base[old].Frame as u64) < next {
+            old += 1
+        }
+    }
+    if next <= (final as u64) && (old == base.len || (base[old].Frame as u64) != next) {
+        if write {
+            dst[at] = boundary(base, next as u32, fallback)
+        }
+        at += 1
+    }
+    for i in old..base.len {
+        if write {
+            dst[at] = base[i]
+        }
+        at += 1
+    }
+    return at
+}

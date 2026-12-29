@@ -33,6 +33,7 @@ const (
     SEMA_MODE_EXEC: u32 = 8
     // The low sixteen bits hold filesystem, network, TCP and UDP modes.
     SEMA_USE_PROC: u32 = 65536
+    SEMA_USE_FORK: u32 = 131072
     SEMA_MODE_CTL: u32 = 15
 )
 
@@ -200,6 +201,8 @@ func sema_init_syms(blob: []u8) -> void {
     g_ssym_cap_path = ast_find_sym(blob, "cap_path")
     g_ssym_cap_mode = ast_find_sym(blob, "cap_mode")
     g_ssym_call_expr = ast_find_sym(blob, "call_expr")
+    fl_lambda = ast_find_sym(blob, "lambda_expr")
+    fl_lambda_param = ast_find_sym(blob, "lambda_param")
     g_ssym_scoped_ident = ast_find_sym(blob, "scoped_identifier")
     g_ssym_field_expr = ast_find_sym(blob, "field_expr")
     g_ssym_param_list = ast_find_sym(blob, "param_list")
@@ -633,10 +636,10 @@ func sema_network_use(name: str) -> u32 {
     if name == "peer_addr" || name == "local_port" || name == "close" {
         return SEMA_MODE_STAT << 8
     }
-    if name == "read" || name == "read_timeout" {
+    if name == "read" || name == "read_timeout" || name == "try_peek" || name == "try_read" {
         return SEMA_MODE_RO << 8
     }
-    if name == "write" || name == "write_timeout" {
+    if name == "write" || name == "write_timeout" || name == "try_write" {
         return SEMA_MODE_WO << 8
     }
     if name == "listen" || name == "accept" || name == "accept_timeout" || name == "dial" || name == "dial_timeout" || name == "shutdown" {
@@ -706,6 +709,9 @@ func sema_builtin_mode(src: []u8, st: u32, en: u32) -> u32 {
             return 0
         }
         let method = asi_skip_ws_comments(src, sep + 1)
+        if ast_src_eq(src, method, en, "fork") || ast_src_eq(src, method, en, "try_wait") {
+            return SEMA_USE_FORK
+        }
         if ast_src_eq(src, method, en, "spawn") || ast_src_eq(src, method, en, "run") || ast_src_eq(src, method, en, "exec") {
             return SEMA_USE_PROC
         }
@@ -761,6 +767,11 @@ func sema_builtin_grants(src: []u8, caller: u32) -> u32 {
             if sema_mode_covers(mode, SEMA_MODE_EXEC) {
                 mask |= SEMA_USE_PROC
             }
+            if mode == SEMA_MODE_CTL {
+                mask |= SEMA_USE_FORK
+            }
+        } else if ast_src_eq(src, a, b, "/proc/fork") && mode == SEMA_MODE_CTL {
+            mask |= SEMA_USE_FORK
         }
         if root || ast_src_eq(src, a, b, "/fs") || ast_src_eq(src, a, b, "/fs/") {
             if sema_mode_covers(mode, SEMA_MODE_STAT) {
@@ -804,7 +815,7 @@ func sema_check_row(src: []u8, caller: u32) -> u32 {
             if (uses_mask & 0xfff0u32) != 0 {
                 sema_sym_uses_mask[caller] |= 4u64
             }
-            if (uses_mask & SEMA_USE_PROC) != 0 {
+            if (uses_mask & (SEMA_USE_PROC | SEMA_USE_FORK)) != 0 {
                 sema_sym_uses_mask[caller] |= 256u64
             }
         }
@@ -1379,7 +1390,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             if current == g_ssym_generic_type {
                 sema_check_application(src, di)
             }
-            if current == g_sym_block {
+            if current == g_sym_block || current == fl_lambda {
                 let bparent = walk_parent()
                 if bparent == sema_if_sym || bparent == sema_match_arm_sym || bparent == sema_for_sym || bparent == sema_while_sym {
                     sema_arm_finish()
@@ -1403,7 +1414,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             if current == safety_arena_sym {
                 sema_call_local_count = sema_arena_scope[walk_depth]
             }
-            if current == g_sym_param || current == safety_var_sym {
+            // A callback parameter is visible to its body and nested closures.
+            // Leave the enclosing initializer intact while binding parameters.
+            if current == g_sym_param || current == safety_var_sym || current == fl_lambda_param {
                 var id = walk_child(0)
                 if id.sym != g_sym_identifier && current == g_sym_param {
                     id = walk_child(1)
@@ -1413,7 +1426,11 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     return
                 }
                 let slot = sema_call_local_count
-                sema_owned[slot] = sema_pending
+                let lambda_param = current == fl_lambda_param
+                sema_owned[slot] = 0
+                if !lambda_param {
+                    sema_owned[slot] = sema_pending
+                }
                 sema_life[slot] = 0
                 sema_deferred[slot] = false
                 sema_local_depth[slot] = sema_block_depth
@@ -1440,7 +1457,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     sema_local_is_scalar_elems[slot] = sema_type_scalar_elems(src, ty)
                     sema_local_is_slice[slot] = sema_type_is_slice(src, ty)
                     sema_local_is_borrow[slot] = sema_type_holds_borrow(src, ty)
-                } else {
+                } else if !lambda_param {
                     if sema_expected.en > sema_expected.st {
                         sema_local_is_array[slot] = sema_type_is_array(src, sema_expected)
                         sema_local_is_scalar_elems[slot] = sema_type_scalar_elems(src, sema_expected)
@@ -1475,10 +1492,12 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                         sema_check_local_borrow(src, di, slot, sema_var_init_nd, sema_var_init_off, id.st, false)
                     }
                 }
-                sema_pending = 0
-                sema_initial.st = 0
-                sema_expected = ChildSpan.{ sym: 0, st: 0, en: 0 }
-                sema_var_init_nd = 0
+                if !lambda_param {
+                    sema_pending = 0
+                    sema_initial.st = 0
+                    sema_expected = ChildSpan.{ sym: 0, st: 0, en: 0 }
+                    sema_var_init_nd = 0
+                }
                 sema_call_locals[slot] = id
                 sema_call_local_count += 1
             }
@@ -1498,7 +1517,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_push_diag(2604, SEMA_SEV_ERROR, attr.st, di)
             }
         }
-        if sym == g_sym_block {
+        if sym == g_sym_block || sym == fl_lambda {
             sema_call_scope[walk_depth] = sema_call_local_count
             sema_block_depth += 1
             let bparent = walk_parent()
@@ -7222,8 +7241,6 @@ func sema_flow(blob: []u8, src: []u8) {
     fl_bind_tuple = ast_find_sym(blob, "tuple_bind")
     fl_tuple_expr = ast_find_sym(blob, "tuple_expr")
     fl_tuple_type = ast_find_sym(blob, "tuple_type")
-    fl_lambda = ast_find_sym(blob, "lambda_expr")
-    fl_lambda_param = ast_find_sym(blob, "lambda_param")
     fl_chan = ast_find_sym(blob, "chan_type")
     fl_error = ast_find_sym(blob, "error_type")
     fl_try = ast_find_sym(blob, "try_expr")

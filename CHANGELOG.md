@@ -13,12 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Protocols can require different arguments at successive calls to the same function. For example, `call.main.write(n)` and `call.main.write(n+1)` distinguish two writes.
 - Storage verification checks survivor bytes after a simulated power cut. Use byte parameters, indexed reads and `verify.bytes_equal` to distinguish records of the same length.
 - A predicate and its caller can now prove equal results for the same checked arithmetic on the same inputs.
+- `kuda build --platform=windows/amd64` writes a Windows PE32+ program directly, with no C toolchain and no Windows SDK. The runtime covers Unicode paths and arguments, redirected streams, memory maps, clocks, and Winsock TCP and UDP, and the image opts into high-entropy ASLR. A Windows program has one thread: the compiler refuses `par`, `chan`, `alt`, `--seal`, `--tape`, `--facts` and `--instrument` for this platform.
+- Windows programs can open a window (`window.open`, `window.poll`, `window.present`, `window.wait`) with an optional OpenGL backend, play audio and decode MPEG Layer III (`audio.open`, `audio.write`, `audio.decode`), read Windows Ink pen input through `window.poll`, and paste text with `window.paste_text`. The programs in `scripts/testdata/windows_window.kd`, `windows_audio.kd` and `windows_mesh.kd` show the calls.
+- `--platform=ios/arm64` and `--platform=ios-simulator/arm64` write a UIKit executable for an app bundle. `window.launch` starts it and UIKit calls the package's `frame()`; `window.touches`, `window.tile` and `window.picture` read contacts and place labels and one image. The iOS runtime has one numeric IPv4 UDP socket.
+- `kuda build --target=browser <file.kd> <output.js>` writes one JavaScript module from a file that imports `x.browser`, and `kuda check --target=browser` checks it. A construct the target cannot translate is refused with its position, and a failed build writes no file.
+- `net.try_peek`, `net.try_read` and `net.try_write` copy, consume or send the part of a TCP stream that is ready, without waiting. Error 11 means that nothing is ready. `net.try_peek` and `net.try_read` are refused in `@realtime` functions.
+- `std.http` sends a file in parts: `http.BeginFile`, `http.PumpFile` and `http.FileDone` work on an `http.FileTransfer` and answer a single byte range with 206 or 416. `Response.EmbeddedHTML` allows a page inside a same-origin parent.
+- `x.web` adds `web.ReadFixedHead` and `web.ReadFixedBody` for a request of fixed length, and `web.SecurityWithBlobMedia`, which allows `blob:` for media only.
+- `fs.open_new(path)` creates a file and fails with error 17 when the name is in use. `os.windows()` tells whether the target is Windows, and `std.path.ToSlash` converts Windows separators. `os.local_ipv4` lists the machine's IPv4 addresses and masks.
+- `std.text` adds `Splice`, `SpliceMany` and `ParseUintList`. The new module `std.keyframes` reads a piecewise linear control: `Valid`, `Evaluate`, `SampleRatio`, `Simplify`, `Overlay` and `OverlayMany`.
+- `@banked` before a package variable gives it two zero-initialized copies, and `storage.select_bank(bool)` selects the copy that later code reads and writes. With `--mir`, a function that uses such a variable is built by the direct path.
+- An array length can name a constant of another module, such as `[keyframes.MaxValue]u8`.
+- `proc.fork()` starts a child process that holds a private copy of the program's memory. It returns 0 in the child and the child's process ID in the parent. `proc.try_wait(pid)` returns the exit status of that child without waiting; error 11 means that the child still runs, and a `pid` of 0 or less fails with error 22. Both need the new capability `/proc/fork:ctl`, which `/proc:ctl` also grants. In a program with tasks, `main` must carry `@budget(threads = 1)`, and a call from inside a task fails with error 16. `--tape` refuses both calls. They work on Linux and macOS; a Windows program gets an error at run time.
+- `storage.copy(dst, src)` copies whole elements between two slices of one type and returns the count, which is the shorter of the two lengths. The slices may overlap.
 
 ### Fixed
 
 - ARM64 stores to indexed fields at offsets of 16 MiB or more could write part of the field offset in place of a constant. This affected all four integer widths.
 - A caller could take a channel item or a free cell ahead of an older waiter. The default scheduler now admits waiting receivers and senders in order, with separate queues for each direction.
 - Verifying a package after its imports could read child links from a previous syntax tree and stop with a slice bounds error. Hidden nodes and comments now clear their links on reuse.
+- A cast from `u64` to a float is correct for values of 2^63 and above. It used the signed conversion.
+- `kuda verify` reads a float literal as an operand and treats a negated zero as zero, so a division by `0.0` or `-0.0` is reported as a zero divisor.
+- A program that reaches the network only through a bundled library, such as `std.http`, starts its worker threads on Linux.
+
+### Changed
+
+- `wire.Crc32Ieee` computes an input of 256 bytes or more with a 256-entry table. The results are the same.
 
 ## [0.19.0] - 2026-12-29
 

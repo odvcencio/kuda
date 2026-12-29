@@ -1,0 +1,176 @@
+pkg winio
+
+import std.text
+
+func endpoint(port: u16, mut buf: []mut u8) -> str {
+    let n = text.Put(buf, 0, b"127.0.0.1:")
+    let digits = text.FormatU64(port as u64, buf[n..]) ?? b""
+    assert(digits.len > 0)
+    return buf[..n + digits.len].as_str()
+}
+
+// A stream may deliver one write in pieces. Wait only in the test, and
+// verify each visible prefix without consuming it.
+func prefix(fd: i32, expected: str) uses /net/tcp:ro, /clock:ro {
+    var data: [10]u8
+    data[0] = 17
+    data[9] = 23
+    let start = clock.mono_ns()
+    while true {
+        let r = net.try_peek(fd, data[1..9])
+        if r.err != 11 {
+            assert(r.err == 0 && r.val > 0 && r.val <= expected.len)
+            assert(data[1..1 + r.val].as_str() == expected.bytes()[..r.val].as_str())
+            if r.val == expected.len {
+                break
+            }
+        }
+        assert(clock.mono_ns() - start < 2000000000)
+    }
+    assert(data[0] == 17 && data[9] == 23)
+    let again = net.try_peek(fd, data[..1])
+    assert(again.err == 0 && again.val == 1 && data[0] == expected[0])
+}
+
+func offer(fd: i32, data: []u8) -> !usize uses /net/tcp:wo {
+    return net.try_write(fd, data)?
+}
+
+// Withhold reads until the sender would block. Short sends must report
+// exactly the prefix accepted so the receiver sees neither gaps nor repeats.
+func pressure(client: i32, peer: i32) ! uses /net:rw {
+    var data: [65537]u8
+    for i in 0..data.len {
+        data[i] = (i % 251) as u8
+    }
+    assert(offer(client, b"")? == 0)
+    var sent = 0usize
+    var blocked = false
+    for _ in 0..1024 {
+        let start = sent % data.len
+        let r = offer(client, data[start..])
+        if r.err == 11 {
+            blocked = true
+            break
+        }
+        assert(r.err == 0 && r.val > 0 && r.val <= data.len - start)
+        sent += r.val
+    }
+    assert(blocked && sent > 0)
+    var buf: [16384]u8
+    var got = 0usize
+    while got < sent {
+        let n = net.read_timeout(peer, buf, 2000)?
+        assert(n > 0 && n <= sent - got)
+        for i in 0..n {
+            assert(buf[i] == data[(got + i) % data.len])
+        }
+        got += n
+    }
+    var fds: [1]i32 = [client]
+    var masks: [1]u16 = [4]
+    var ready: [1]u16
+    assert(net.poll(fds, masks, ready, 2000)? == 1 && ready[0] == 4)
+    assert(offer(client, b"!")? == 1)
+    assert(net.read_timeout(peer, buf, 2000)? == 1 && buf[0] == 33)
+}
+
+func stream() ! uses /net:rw, /clock:ro {
+    let server = net.listen("127.0.0.1:0")?
+    defer net.close(server)
+    var dest: [32]u8
+    let addr = endpoint(net.local_port(server)?, dest)
+    let nobody = net.accept_timeout(server, 10)
+    assert(nobody.err == 110)
+    let client = net.dial_timeout(addr, 2000)?
+    defer net.close(client)
+    let peer = net.accept_timeout(server, 2000)?
+    defer net.close(peer)
+    var remote: [64]u8
+    let length = net.peer_addr(peer, remote)?
+    assert(remote[..length].as_str() == endpoint(net.local_port(client)?, dest))
+    var body: [8]u8
+    let empty = net.read_timeout(peer, body, 10)
+    assert(empty.err == 110)
+    let idle = net.try_peek(peer, body)
+    assert(idle.err == 11)
+    assert(net.try_read(peer, body).err == 11)
+    assert(net.try_read(peer, body[..0])? == 0)
+    assert(net.try_peek(peer, body[..0])? == 0)
+    let n = net.write_timeout(client, b"pi", 2000)?
+    assert(n == 2)
+    var fds: [2]i32 = [peer, client]
+    var mask: [2]u16 = [1, 1]
+    var ready: [2]u16
+    let count = net.poll(fds, mask, ready, 2000)?
+    assert(count == 1 && ready[0] == 1 && ready[1] == 0)
+    prefix(peer, "pi")
+    assert(net.write_timeout(client, b"ng", 2000)? == 2)
+    prefix(peer, "ping")
+    var got = net.try_read(peer, body[..1])?
+    assert(got == 1 && body[0] == 112)
+    prefix(peer, "ing")
+    while got < 4 {
+        let bytes = net.read_timeout(peer, body[got..], 1000)?
+        assert(bytes > 0)
+        got += bytes
+    }
+    assert(body[..got].as_str() == "ping")
+    assert(net.try_peek(peer, body).err == 11)
+    pressure(client, peer)?
+    let _rc = net.shutdown(client, 1)?
+    assert(net.poll(fds, mask, ready, 2000)? > 0)
+    assert(net.try_peek(peer, body)? == 0)
+    assert(net.try_read(peer, body)? == 0)
+    let end = net.read(peer, body)?
+    assert(end == 0)
+}
+
+func packets() ! uses /net:rw {
+    let fd = net.udp_bind("127.0.0.1:0")?
+    defer net.close(fd)
+    var dest: [32]u8
+    let addr = endpoint(net.local_port(fd)?, dest)
+    var remote: [64]u8
+    var data: [8]u8
+    let n = net.udp_send_to(fd, addr, b"packet")?
+    assert(n == 6)
+    let m = net.udp_recv_from(fd, data, remote, 2000)?
+    assert(m == 6 && data[..6].as_str() == "packet")
+    assert(remote[..addr.len].as_str() == addr && remote[addr.len] == 0)
+    let sent = net.udp_send_to(fd, addr, b"abcdefgh")?
+    let short = net.udp_recv_from(fd, data[..3], remote, 2000)?
+    assert(sent == 8 && short == 3 && data[..3].as_str() == "abc")
+    let zero = net.udp_send_to(fd, addr, b"")?
+    let size = net.udp_recv_from(fd, data, remote, 2000)?
+    assert(zero == 0 && size == 0)
+    let empty = net.udp_recv_from(fd, data, remote, 10)
+    assert(empty.err == 110)
+}
+
+func descriptors() ! uses /net:rw {
+    let fd = net.udp_bind("127.0.0.1:0")?
+    var fds: [2]i32 = [-1, fd]
+    var mask: [2]u16 = [1, 4]
+    var ready: [2]u16
+    let n = net.poll(fds, mask, ready, 0)?
+    assert(n == 1 && ready[0] == 0 && ready[1] == 4)
+    net.close(fd)
+    let m = net.poll(fds, mask, ready, 0)?
+    assert(m == 1 && ready[0] == 0 && ready[1] == 32)
+    var dst: [1]u8
+    assert(net.try_peek(fd, dst).err == 9)
+    assert(offer(fd, b"x").err == 9)
+    let gone = net.local_port(fd)
+    assert(gone.err == 9)
+    let bad = net.poll(fds, mask[..1], ready, 0)
+    assert(bad.err == 22)
+}
+
+func main() ! uses /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    stream()?
+    println("PASS TCP")
+    packets()?
+    descriptors()?
+    println("PASS UDP")
+}

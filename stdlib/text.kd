@@ -215,6 +215,80 @@ func TrimSuffix(data: []u8, suffix: []u8) -> []u8 {
     return data[0..start]
 }
 
+// Splice replaces the byte range [start, end) in src and returns the number
+// of bytes written to a separate dst. Equal offsets insert and an empty
+// replacement deletes. Invalid offsets or insufficient space leave dst intact.
+func Splice(src: []u8, start: usize, end: usize, replacement: []u8, mut dst: []mut u8) -> ?usize {
+    if start > end || end > src.len {
+        return none
+    }
+    // Check by subtraction so even an overflowing result cannot pass.
+    let kept = src.len - (end - start)
+    if kept > dst.len || replacement.len > dst.len - kept {
+        return none
+    }
+    for i in 0..start {
+        dst[i] = src[i]
+    }
+    for i in 0..replacement.len {
+        dst[start + i] = replacement[i]
+    }
+    let tail = start + replacement.len
+    for i in 0..src.len - end {
+        dst[tail + i] = src[end + i]
+    }
+    return some(kept + replacement.len)
+}
+
+// Edit describes a half-open byte range in the original source.
+// A replacement may borrow bytes from that source.
+struct Edit {
+    start: usize,
+    end: usize,
+    replacement: []u8,
+}
+
+// SpliceMany applies edits in order to a separate dst and returns the
+// number of bytes written. Each edit must start at or after the previous
+// end. Insertions at the same offset appear in the supplied order. An
+// empty edit list copies src. Bytes outside the edits are copied verbatim.
+// Invalid ranges, overlap or insufficient space return none without writing.
+func SpliceMany(src: []u8, edits: []Edit, mut dst: []mut u8) -> ?usize {
+    // Charge only the surviving spans and replacements, by subtraction.
+    // An intermediate length may exceed dst even when the final text fits.
+    var pos = 0usize
+    var room = dst.len
+    for edit in edits {
+        if edit.start < pos || edit.start > edit.end || edit.end > src.len {
+            return none
+        }
+        let gap = edit.start - pos
+        if gap > room || edit.replacement.len > room - gap {
+            return none
+        }
+        room -= gap + edit.replacement.len
+        pos = edit.end
+    }
+    if src.len - pos > room {
+        return none
+    }
+    pos = 0
+    var at = 0usize
+    for edit in edits {
+        at = splice_copy(dst, at, src[pos..edit.start])
+        at = splice_copy(dst, at, edit.replacement)
+        pos = edit.end
+    }
+    return some(splice_copy(dst, at, src[pos..]))
+}
+
+func splice_copy(mut dst: []mut u8, at: usize, data: []u8) -> usize {
+    for i in 0..data.len {
+        dst[at + i] = data[i]
+    }
+    return at + data.len
+}
+
 func SplitNextStart(data: []u8, pos: usize, delim: u8) -> usize {
     var i: usize = pos
     if i > data.len {
@@ -289,6 +363,49 @@ enum NumberErr {
 
 func ParseUint(data: []u8) -> u64 ! NumberErr {
     return parse_digits(data, 0, 18446744073709551615u64)
+}
+
+// ParseUintList reads one or more unsigned decimal integers in order and
+// returns the number written. Fields contain only ASCII digits, including
+// leading zeros. The separator may be any non-digit byte. Empty input,
+// empty or invalid fields, overflow, a digit separator or insufficient
+// output space return none without changing out.
+func ParseUintList(data: []u8, separator: u8, mut out: []mut u64) -> ?usize {
+    if separator >= 48u8 && separator <= 57u8 {
+        return none
+    }
+    // Validate first so a late error leaves out untouched without a scratch buffer.
+    let limit = 18446744073709551615u64
+    var at = 0usize
+    var count = 0usize
+    while true {
+        if count == out.len {
+            return none
+        }
+        let field = ScanU64(data[at..], limit)
+        if !field.ok {
+            return none
+        }
+        count += 1
+        at += field.consumed
+        if at == data.len {
+            break
+        }
+        if data[at] != separator {
+            return none
+        }
+        at += 1
+    }
+    at = 0
+    for i in 0..count {
+        if i > 0 {
+            at += 1
+        }
+        let field = ScanU64(data[at..], limit)
+        out[i] = field.val
+        at += field.consumed
+    }
+    return some(count)
 }
 
 // An optional sign, then decimal digits.
@@ -1665,185 +1782,151 @@ test "ParseUint names what is wrong" {
     assert(match ParseUint(b"18446744073709551615") {
         Result.Ok(v) => v == 18446744073709551615u64,
         _ => false,
-    }
-    )
+    })
     assert(match ParseUint(b"") {
         NumberErr.Empty => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseUint(b"4x") {
         NumberErr.BadDigit(at) => at == 1,
         _ => false,
-    }
-    )
+    })
     assert(match ParseUint(b"-4") {
         NumberErr.BadDigit(at) => at == 0,
         _ => false,
-    }
-    )
+    })
     assert(match ParseUint(b"18446744073709551616") {
         NumberErr.Range => true,
         _ => false,
-    }
-    )
+    })
 }
 
 test "ParseInt takes a sign and both ends of the range" {
     assert(match ParseInt(b"-9223372036854775808") {
         Result.Ok(v) => v == -9223372036854775807i64 - 1,
         _ => false,
-    }
-    )
+    })
     assert(match ParseInt(b"+9223372036854775807") {
         Result.Ok(v) => v == 9223372036854775807i64,
         _ => false,
-    }
-    )
+    })
     assert(match ParseInt(b"9223372036854775808") {
         NumberErr.Range => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseInt(b"-9223372036854775809") {
         NumberErr.Range => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseInt(b"") {
         NumberErr.Empty => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseInt(b"-") {
         NumberErr.BadDigit(at) => at == 1,
         _ => false,
-    }
-    )
+    })
     assert(match ParseInt(b"-23,") {
         NumberErr.BadDigit(at) => at == 3,
         _ => false,
-    }
-    )
+    })
 }
 
 test "ParseHex names what is wrong" {
     assert(match ParseHex(b"0xFFffFFffFFffFFff") {
         Result.Ok(v) => v == 0xffffffffffffffffu64,
         _ => false,
-    }
-    )
+    })
     assert(match ParseHex(b"") {
         NumberErr.Empty => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseHex(b"0x") {
         NumberErr.BadDigit(at) => at == 2,
         _ => false,
-    }
-    )
+    })
     assert(match ParseHex(b"0x1g") {
         NumberErr.BadDigit(at) => at == 3,
         _ => false,
-    }
-    )
+    })
     assert(match ParseHex(b"10000000000000000") {
         NumberErr.Range => true,
         _ => false,
-    }
-    )
+    })
 }
 
 test "ParseFloat names what is wrong" {
     assert(match ParseFloat(b"-12.5e-1") {
         Result.Ok(v) => v == -1.25,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b"1e-9999") {
         Result.Ok(v) => v == 0.0,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b"") {
         NumberErr.Empty => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b".") {
         NumberErr.BadDigit(at) => at == 1,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b"1e-") {
         NumberErr.BadDigit(at) => at == 3,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b"1.0x") {
         NumberErr.BadDigit(at) => at == 3,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b"1.7976931348623159e308") {
         NumberErr.Range => true,
         _ => false,
-    }
-    )
+    })
     assert(match ParseFloat(b"1e9090") {
         NumberErr.Range => true,
         _ => false,
-    }
-    )
+    })
 }
 
 test "NextCodepoint tells a cut sequence from a wrong one" {
     assert(match NextCodepoint(b"a\xe2\x82\xac", 1) {
         Result.Ok(c) => c.value == 0x20ac && c.next == 4,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"a", 1) {
         Utf8Err.End => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\xe2\x82", 0) {
         Utf8Err.Truncated => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\xf0\x9f", 0) {
         Utf8Err.Truncated => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\xe2a", 0) {
         Utf8Err.Invalid => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\xed\xa0", 0) {
         Utf8Err.Invalid => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\xe0\x9f\x80", 0) {
         Utf8Err.Invalid => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\xf4\x90", 0) {
         Utf8Err.Invalid => true,
         _ => false,
-    }
-    )
+    })
     assert(match NextCodepoint(b"\x80", 0) {
         Utf8Err.Invalid => true,
         _ => false,
-    }
-    )
+    })
 }
 
 test "Base64 decoders name what is wrong" {
@@ -1851,53 +1934,43 @@ test "Base64 decoders name what is wrong" {
     assert(match FromBase64(b"aGVsbG8=", out[..]) {
         Result.Ok(v) => Equal(v, b"hello"),
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64(b"", out[0..0]) {
         Result.Ok(v) => v.len == 0,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64(b"aGVsbG8", out[..]) {
         CodecErr.Truncated => true,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64(b"a*==", out[..]) {
         CodecErr.BadByte(at) => at == 1,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64(b"aGk=", out[0..1]) {
         CodecErr.Short => true,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64Url(b"-_8", out[..]) {
         Result.Ok(v) => v.len == 2 && v[0] == 251 && v[1] == 255,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64Url(b"aGkaa", out[..]) {
         CodecErr.Truncated => true,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64Url(b"a+k", out[..]) {
         CodecErr.BadByte(at) => at == 1,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64Url(b"aGl", out[..]) {
         CodecErr.BadByte(at) => at == 2,
         _ => false,
-    }
-    )
+    })
     assert(match FromBase64Url(b"aGk", out[0..1]) {
         CodecErr.Short => true,
         _ => false,
-    }
-    )
+    })
 }
 
 test "percent decoders name what is wrong" {
@@ -1905,38 +1978,31 @@ test "percent decoders name what is wrong" {
     assert(match FromUrl(b"a%20b+c", out[..]) {
         Result.Ok(v) => Equal(v, b"a b+c"),
         _ => false,
-    }
-    )
+    })
     assert(match FromForm(b"a+b%21", out[..]) {
         Result.Ok(v) => Equal(v, b"a b!"),
         _ => false,
-    }
-    )
+    })
     assert(match FromUrl(b"a%", out[..]) {
         CodecErr.Truncated => true,
         _ => false,
-    }
-    )
+    })
     assert(match FromUrl(b"a%2", out[..]) {
         CodecErr.Truncated => true,
         _ => false,
-    }
-    )
+    })
     assert(match FromUrl(b"a%z", out[..]) {
         CodecErr.BadByte(at) => at == 2,
         _ => false,
-    }
-    )
+    })
     assert(match FromForm(b"%4z", out[..]) {
         CodecErr.BadByte(at) => at == 2,
         _ => false,
-    }
-    )
+    })
     assert(match FromUrl(b"abc", out[0..2]) {
         CodecErr.Short => true,
         _ => false,
-    }
-    )
+    })
 }
 
 test "the older parsers agree with the new ones" {
