@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-29
+
+### Highlights
+
+- **Language features (tuples, payload enums, closures, `impl`, formats, `@unit`, `@mdpp`):** tuples & destructuring (`#350`), enums with data & full `match` arm forms (`#351`), function types & closures (`#356`), `impl` blocks without traits (`#357`), format specs/`format()`/`panic`/`assert`/`eprint`/unit checks (`#355`), native `@mdpp` & `@mdpp_file` (`#363`, `#364`), `std.text` (`Cut`, `Splice`, `SpliceMany`, `ParseUintList`), `std.keyframes`, and `@banked` vars.
+- **Post-quantum cryptography & machine-code `@constant_time`:** pure-Kuda FIPS 203 ML-KEM-768 + `X25519MLKEM768` hybrid KEM with precomputed NTT tables & NIST ACVP `tcId=26` KATs (`#334`, `#342`), plus machine-code `@constant_time` instruction auditing (`div`/`idiv`/`udiv`/`sdiv`, secret branches & table accesses, `.facts.json` + fail-closed `KD4401`/`KD3403`, `#339`).
+- **MIR `darwin/arm64` & 99.7% self-host coverage:** enabled `--mir` on `darwin/arm64` and lowered `if`/`else if` value exprs, `min`/`max`, `abs`, rounding, and `MAtomic` (`#336`, `#349`).
+- **Supply-chain & dependency hygiene (`kuda lock`, `kuda audit`):** deterministic `kuda.lock` with recursive `tree_sha256`, capability ceiling & unpinned ref auditing (`KD4305`/`KD4306`/`KD4202`/`KD5015`/`KD5010`), native `fs.chmod` replacing `chmod --` (`#333`), and git-preferred `kuda get` (`#352`).
+- **Windows self-build & multi-platform targets:** `windows/amd64` PE32+ self-build (`proc.run`/`spawn`/`exec`, windows/OpenGL/Ink/audio/MP3, `#273`, `#354`), `ios/arm64` & `ios-simulator/arm64`, and `--target=browser` JS emitter.
+- **Selena render graphs, PNG film output, and intrinsics:** render graph checking & Metal stage metadata (`3c5594e`, `3fd5ce8`, `c566bd6`), direct RGBA8 PNG film encoder (`8d56cfd`), `fieldVoronoi`/`fieldDissolveMask` (`#367`), and `lumaRec709`/`bloomSoftKnee`/`colorGrade`/`vignetteMask`/`chromaticOffset` (`#368`).
+- **Metal prefill & `std.hex` / `fs` / `http` ergonomics:** Metal packed prefill & fused `kd_store_row` stores (`#369`), `std.hex`, `fs.IsDir`/`IsRegular`/`IsExecutable`/`CopyFilePreserveMode`, and `http.RequestHeader`/`WriteJSON`/`WriteText` (`#370`), plus `land/cicada-selfhost` (`#346`) and ranked strong liveness checks (`#371`).
+- **Security & fixes:** `/rand:ro` enforcement (`#359`), redirect secret stripping (`#358`), `--tape` named-env filtering (`#348`), float/cast const folding (`#362`), wrong-kind package consts/vars (`#366`), `kuda test --changed` tracking (`#365`), native resource lifetimes (`#345`), source schema (`#344`), retired Go-era help commands (`#353`), and docs tightening (`#360`).
+
 ### Security
 
 - `os.random` needs `/rand:ro` in the `uses` row of `main`. Before, a program could draw random bytes without it, also through a library, so `/rand` in a `uses` row told the reader nothing. The build stops with `KD4201 missing capability: main needs /rand (ro) in uses` and names the line that draws the bytes.
