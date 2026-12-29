@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-29
+
+### Added
+
+- Opt-in native CPU profiler (`--pprof` / `--instrument=pprof` and `--cpuprofile=<path>`) emitting RFC 1952 gzipped Google `perftools.profiles.Profile` `.pb.gz` files directly compatible with `go tool pprof` with zero overhead on default builds (`#263`).
+- Conditional value expressions (`if cond { a } else { b }`) in the standalone native compiler with read-only provenance preservation (`KD3005`), silent-narrowing rejection (`KD2402`), and `Bool` hint isolation across `if`/`else if`/`match`/`matchResult` (`#250`, `#255`).
+- Linux/arm64 native executable target support, `darwin/arm64` libSystem runtime (`_NSGetExecutablePath`, `_realpath`, `lstat`, `facts` import reporting, macOS 12.0 chained fixups), `cell-run` sandboxing with stale `.seal.json`/`.facts.json` cleanup, and pure-Kuda `std.tls` / `std.https` (`#247`, `#248`, `#252`, `#254`).
+- Go-style commit-hash and pseudo-version module pinning (`kuda.toml` and `kuda get`), transitive `[replace]` / `KUDA_REPLACE` local overrides with strict `KD5014`/`KD5011` identity verification, and ephemeral `0600` gitconfig credential handling (`#272`).
+- Offline embedded idiomatic Kuda guide via `kuda idioms`, `kuda api idioms` / `kuda api style`, `kuda doctor`, and MCP `kuda_api` (`#268`, `#270`).
+- Verification blocks (`verify`), bounded log-cursor proofs, 32-parameter native functions, Q4 PTX grouped router & page pipeline kernels (`#244`, `#245`, `#246`, `#253`, `#257`, `#258`, `#259`, `#262`).
+
+### Fixed
+
+- Non-executable `PT_GNU_STACK` (`RW`, `p_flags = 6`, `p_align = 16`) emitted on standalone Linux/amd64 and Linux/arm64 ELFs (`#275`).
+- Manifest capability checking (`KD4202`) checks only transitively imported packages during `build`, `run`, `test`, `check`, and `verify`, unblocking Shimu examples that do not import `deltadb/storage` (`#264`).
+- Default Linux `ppoll` runtime wakes parked and ready waiters on `net.close` with cross-worker fd-lease protection (`#265`, `#269`).
+- Docs, site deploy, and MCP hygiene: removed hardcoded host paths, retired dead Go bootstrap wrapper, refreshed `BENCHMARKS.md` with `v0.16` native timings (`#274`).
+
 ### Changed
 
 - The self-hosted compiler rejects a number literal that its type cannot hold. Such a program used to build and run with another number.
