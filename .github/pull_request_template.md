@@ -12,7 +12,7 @@
 
 ## Evidence
 
-<!-- Numbers a reviewer can check: the fixed-point SHA-256 and size of the compiler, benchmark results and counters, sizes of built programs. Give the commit and the host they came from. -->
+<!-- Numbers a reviewer can check that Testing does not already give: the fixed-point SHA-256 and size of the compiler, benchmark results and counters, sizes of built programs. Give the commit and the host they came from. Write "None" when there are none. -->
 
 ## Not verified
 
@@ -20,7 +20,7 @@
 
 ## Known gaps
 
-<!-- What this change leaves undone or refuses on purpose, and what a later change has to do. -->
+<!-- What this change leaves undone or refuses on purpose, and what a later change has to do. Do not repeat Not verified. Write "None" when there are none. -->
 
 ## Risk and compatibility
 
