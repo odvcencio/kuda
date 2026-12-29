@@ -1181,6 +1181,9 @@ func lint_text(src: []u8, span: ChildSpan) -> []u8 {
 func lint_own_deprecated(src: []u8) -> void {
     for i in 0..g_ast_decl_count {
         let di: u32 = i as u32
+        if ast_kind[i] == AST_DECL_IMPL {
+            lint_block_deprecated(src, di)
+        }
         let ai: u32 = lint_deprecation(src, di)
         if ai == AST_SYM_NONE || (ast_kind[di as usize] != AST_DECL_FN && ast_kind[di as usize] != AST_DECL_EXTERN) {
             continue
@@ -1199,17 +1202,65 @@ func lint_own_deprecated(src: []u8) -> void {
                 owner = lint_type_name(src, ty.st, ty.en)
             }
         }
-        var note: ChildSpan
-        walk_begin(attr_node[ai as usize], attr_origin[ai as usize])
-        while walk_next() {
-            if !walk_leaving && (cst_sym[walk_node()] as u32) == g_sym_string_lit && cst_size[walk_node()] >= 2u32 {
-                note = ChildSpan.{ sym: 0u32, st: walk_start() + 1, en: walk_start() + cst_size[walk_node()] - 1 }
-                break
-            }
-        }
+        let note: ChildSpan = lint_note(ai)
         let name: []u8 = src[ast_name_start[di as usize] as usize..ast_name_end[di as usize] as usize]
         lint_add_deprecated(b"", lint_text(src, owner.name), name, lint_text(src, note), false, 0)
     }
+}
+
+// The text in attribute ai, without its quotes.
+func lint_note(ai: u32) -> ChildSpan {
+    var note: ChildSpan
+    walk_begin(attr_node[ai as usize], attr_origin[ai as usize])
+    while walk_next() {
+        if !walk_leaving && (cst_sym[walk_node()] as u32) == g_sym_string_lit && cst_size[walk_node()] >= 2u32 {
+            note = ChildSpan.{ sym: 0u32, st: walk_start() + 1, en: walk_start() + cst_size[walk_node()] - 1 }
+            break
+        }
+    }
+    return note
+}
+
+// Add the deprecated functions of impl block di, which has no trait. The
+// block belongs to its type, as the receiver of a method does.
+func lint_block_deprecated(src: []u8, di: u32) -> void {
+    if !ast_index_visible(di, lint_decl_start(di)) {
+        g_lint_overflow = true
+        return
+    }
+    let root: u32 = ast_cst_node[di as usize]
+    if fl_after(src, root, "for") != 0 {
+        return
+    }
+    let target: u32 = fl_block_type(src, di)
+    let owner: LintOld = lint_type_name(src, lw_start[target as usize], lw_start[target as usize] + cst_size[target as usize])
+    var item: u32 = lw_first[root as usize]
+    while item != 0 {
+        let fn: u32 = fl_child(item, g_sym_fn_decl)
+        if fn != 0 {
+            let own: BlockAttributes = sema_lend(di, item)
+            let ai: u32 = lint_deprecation(src, di)
+            if ai != AST_SYM_NONE {
+                let note: ChildSpan = lint_note(ai)
+                let name: ChildSpan = lint_node_span(fl_child(fn, g_sym_identifier))
+                lint_add_deprecated(b"", lint_text(src, owner.name), lint_text(src, name), lint_text(src, note), false, 0)
+            }
+            sema_restore(di, own)
+        }
+        item = lw_next[item as usize]
+    }
+}
+
+// Whether a function of impl block di has the attribute.
+func lint_block_has(src: []u8, di: u32) -> bool {
+    walk_begin(ast_cst_node[di as usize], lint_decl_start(di))
+    while walk_next() {
+        let st: u32 = walk_start()
+        if !walk_leaving && (cst_sym[walk_node()] as u32) == g_sym_attribute && ast_src_eq(src, st + 1, st + 11, "deprecated") {
+            return true
+        }
+    }
+    return false
 }
 
 // The type of a receiver that comes from an imported function is not known
@@ -1283,7 +1334,7 @@ func lint_deprecated_units(src: []u8, raw: []u8) -> u32 {
 
 func lint_needs_types(src: []u8) -> bool {
     for i in 0..g_ast_decl_count {
-        if (ast_flags[i] & AST_FLAG_RECEIVER) != 0 && lint_deprecation(src, i as u32) != AST_SYM_NONE {
+        if ((ast_flags[i] & AST_FLAG_RECEIVER) != 0 && lint_deprecation(src, i as u32) != AST_SYM_NONE) || (ast_kind[i] == AST_DECL_IMPL && lint_block_has(src, i as u32)) {
             return true
         }
     }
@@ -1318,6 +1369,19 @@ func lint_old_calls(src: []u8, di: u32, unit: usize) -> void {
             let member: ChildSpan = lint_node_span(lw_last[callee as usize])
             if base.sym == g_sym_identifier && !lint_in_scope(src, base.st, base.en, count) {
                 row = lint_old_find(lint_text(src, base), b"", lint_text(src, member), unit)
+                // Type.Name(...) calls a function of an impl block.
+                if row == LINT_MAX_OLD {
+                    row = lint_old_find(b"", lint_text(src, base), lint_text(src, member), unit)
+                    at = member.st
+                }
+            }
+            if base.sym == g_ls_field_expr {
+                let home: ChildSpan = lint_node_span(lw_first[lw_first[callee as usize] as usize])
+                let owner: ChildSpan = lint_node_span(lw_last[lw_first[callee as usize] as usize])
+                if home.sym == g_sym_identifier && !lint_in_scope(src, home.st, home.en, count) {
+                    row = lint_old_find(lint_text(src, home), lint_text(src, owner), lint_text(src, member), unit)
+                    at = member.st
+                }
             }
             if row == LINT_MAX_OLD {
                 row = lint_old_method(src, walk_node(), lint_text(src, member), unit)

@@ -619,6 +619,20 @@ An unknown type gives `KD2005`. Repeating an explicit receiver parameter
 or supplying the wrong number of type arguments gives `KD2501`.
 Declaring the same generic method twice on one owner gives `KD2001`.
 
+An `impl` block without a trait declares methods of a struct or an enum too.
+`impl<T> Box<T> { ... }` gives them to every instance and
+`impl Box<i64> { ... }` to that one. A function
+with a first parameter `self` is a method. A function without it belongs to the
+type, as in `Box.New(9)`. A name that a block declares and the type has already
+gives `KD2803`.
+
+A method with a body in a trait is the default for each `impl` that does not give
+the method. A trait function without `self` is called on a type, as in
+`T.Unit()`. The bounds `T: Eq` and `T: Ord` need no `impl`: a type satisfies `Eq`
+if `==` accepts it and `Ord` if `<` accepts it. The
+[guide of the native compiler](../kudac/standalone/README.md#methods-in-an-impl-block)
+has a program for each form.
+
 #### Phantom type parameters
 
 A type parameter does not have to appear in a field. Such a parameter is

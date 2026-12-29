@@ -197,7 +197,8 @@ func TableFind<K, V>(m: &Map<K, V>, key: K) -> usize
 func TableGet<K, V>(m: &Map<K, V>, key: K) -> MapSlot<K, V>
 func TablePut<K, V>(m: &mut Map<K, V>, key: K, value: V) -> bool
 func TableDelete<K, V>(m: &mut Map<K, V>, key: K) -> bool
-func SetInit<T>(s: &mut Set<T>, mut slots: []mut MapSlot<T, u8>)
+type SetSlot<T> = MapSlot<T, u8>
+func SetInit<T>(s: &mut Set<T>, mut slots: []mut SetSlot<T>)
 func SetInsert<T>(s: &mut Set<T>, key: T) -> bool
 func SetHas<T>(s: &Set<T>, key: T) -> bool
 func SetDelete<T>(s: &mut Set<T>, key: T) -> bool
@@ -311,13 +312,15 @@ func SmallVecGet<T>(v: &SmallVec<T>, a: &SlabArena, i: usize) -> VecResult<T>
 func HeapInit<T>(h: &mut Heap<T>, mut data: []mut T)
 func HeapPush<T>(h: &mut Heap<T>, x: T) -> ArenaErr
 func HeapPop<T>(h: &mut Heap<T>) -> VecResult<T>
+func Contains<T: Eq>(items: []T, want: T) -> bool
+func Max<T: Ord>(items: []T) -> ?T
 func (m: &mut Map<K, V>) Init(mut slots: []mut MapSlot<K, V>) { TableInit(m, slots) }
 func (m: &Map<K, V>) Len() -> usize { return m.count }
 func (m: &Map<K, V>) Has(key: K) -> bool { return TableFind(m, key) < m.slots.len }
 func (m: &Map<K, V>) Get(key: K) -> ?V
 func (m: &mut Map<K, V>) Put(key: K, value: V) -> bool { return TablePut(m, key, value) }
 func (m: &mut Map<K, V>) Delete(key: K) -> bool { return TableDelete(m, key) }
-func (s: &mut Set<T>) Init(mut slots: []mut MapSlot<T, u8>) { SetInit(s, slots) }
+func (s: &mut Set<T>) Init(mut slots: []mut SetSlot<T>) { SetInit(s, slots) }
 func (s: &Set<T>) Len() -> usize { return s.table.count }
 func (s: &Set<T>) Has(key: T) -> bool { return SetHas(s, key) }
 func (s: &mut Set<T>) Insert(key: T) -> bool { return SetInsert(s, key) }

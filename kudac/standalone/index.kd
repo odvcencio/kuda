@@ -10,7 +10,8 @@ struct Routine {
     firstArg: usize,
     size: usize, // bytes of the argument block
     direct: bool, // the result is in rax
-    generic: [4]usize,
+    generic: usize, // its type arguments are argumentList[generic..generic + kinds]
+    kinds: usize,
     from: usize, // the token and the function that asked for this instance
     by: usize,
 }
@@ -31,7 +32,7 @@ var currentFn: usize
 
 var attrStart: usize
 
-var noTypes: [4]usize
+var noTypes: [TypeLimit]usize
 
 // The routine of a declaration without type arguments.
 var instanceOf: [32768]usize
@@ -401,18 +402,18 @@ func scanDecl() {
         }
         let name = pos
         ident()
-        if inImpl != 0 {
+        var d: usize = 0
+        if inImpl != 0 || inTrait != 0 {
             recv = selfList()
+            d = memberDecl(name, recv)
+        } else {
+            d = declare(Function, name, recv)
         }
-        let d = declare(Function, name, recv)
-        implOf[d] = inImpl
         decls[d].attr = attrStart
         budget(d, attrStart, name)
         decls[d].start = pos
         if take("<") {
-            while !take(">") {
-                passParameter()
-            }
+            passParameters("a function")
         }
         skipGroup()
         if ext && windowsRuntimeUnit(tokens[name].unit) {
@@ -436,7 +437,7 @@ func scanDecl() {
             if word() == "" {
                 syntax()
             }
-            pos += 1
+            passSignature()
         }
         decls[d].body = pos
         if !trusted[tokens[pos].unit] {
@@ -479,18 +480,11 @@ func scanDecl() {
         types[t].decl = d
         types[t].alignment = 0
         if take("<") {
-            decls[d].start = pos
-            passParameter()
-            if !is(">") {
-                passParameter()
+            var what = "a struct"
+            if k == Enum {
+                what = "an enum"
             }
-            if !is(">") {
-                if k == Enum {
-                    problem("an enum with more than two type parameters")
-                }
-                problem("a struct with more than two type parameters")
-            }
-            need(">")
+            decls[d].start = passParameters(what)
         }
         if k == Enum {
             var rep = U32
@@ -844,7 +838,7 @@ func declarations() {
     for d in 1..ndecl + 1 {
         namespace = decls[d].ns
         let k = decls[d].kind
-        if k == Alias {
+        if k == Alias && decls[d].initial == 0 {
             aliased(d)
         }
         if (k == Record || (k == Enum && types[decls[d].ty].kind == Union)) && decls[d].start == 0 {
@@ -939,15 +933,21 @@ func formals(f: usize) {
 func generics(f: usize) {
     typeNames(funcs[outermost(f)].decl)
     for i in 0..nparam {
-        binding[i] = funcs[f].generic[i]
+        if i < funcs[f].kinds {
+            binding[i] = argumentList[funcs[f].generic + i]
+        }
     }
 }
 
-func instance(d: usize, args: [4]usize) -> usize {
+func instance(d: usize, args: []usize) -> usize {
     if d == 0 || decls[d].kind != Function {
         problem("KD2002 unknown function")
     }
-    let plain = args[0] == 0 && args[1] == 0 && args[2] == 0 && args[3] == 0
+    var kinds: usize = 0
+    while kinds < args.len && args[kinds] != 0 {
+        kinds += 1
+    }
+    let plain = kinds == 0
     let last = instanceOf[d]
     if plain && last != 0 && last <= nfunc && funcs[last].decl == d {
         return last
@@ -956,9 +956,9 @@ func instance(d: usize, args: [4]usize) -> usize {
         if funcs[i].decl != d {
             continue
         }
-        var same = true
-        for j in 0..args.len {
-            if funcs[i].generic[j] != args[j] {
+        var same = funcs[i].kinds == kinds
+        for j in 0..kinds {
+            if same && argumentList[funcs[i].generic + j] != args[j] {
                 same = false
             }
         }
@@ -979,11 +979,12 @@ func instance(d: usize, args: [4]usize) -> usize {
     }
     funcs[f].decl = d
     funcs[f].firstArg = nformal
-    funcs[f].generic = args
+    funcs[f].generic = listArguments(args[..kinds])
+    funcs[f].kinds = kinds
     funcs[f].from = at
     funcs[f].by = currentFn
     generics(f)
-    if decls[d].receiver != 0 && decls[d].receiver != decls[d].start {
+    if decls[d].receiver != 0 && !inBlock(d) {
         pos = decls[d].receiver
         formals(f)
     }
@@ -1010,7 +1011,7 @@ func instance(d: usize, args: [4]usize) -> usize {
     if currentFn != 0 {
         generics(currentFn)
     } else {
-        nparam = 0
+        noNames()
     }
     namespace = ns
     pos = at
@@ -1066,19 +1067,31 @@ func callFunction(f: usize) {
 
 func method(t: usize, name: str) -> usize {
     var found: usize = 0
+    var own: usize = 0
     for i in 1..ndecl + 1 {
         if decls[i].receiver == 0 || tokens[decls[i].name].word != name || !receives(i, t) {
             continue
         }
-        // A method outside of any impl block comes before those of traits.
-        if implOf[i] == 0 {
-            return i
+        // A method of the type comes before those of traits.
+        if ownMethod(i) {
+            if !ownBlocks {
+                return i
+            }
+            if own == 0 {
+                own = i
+            } else if implOf[own] != 0 || implOf[i] != 0 {
+                twoMethods(own, i, pos - 1)
+            }
+            continue
         }
         if found == 0 {
             found = i
         } else {
             found = nearer(found, i)
         }
+    }
+    if own != 0 {
+        return own
     }
     return found
 }

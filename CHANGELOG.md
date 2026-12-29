@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `text.Cut(data, delim)` in `std.text` returns the bytes before and after the first delimiter as a tuple, or `none`. `examples/settings_script.kd` reads a file of `name = value` lines with it.
 - A package build compiles enums that carry data: `enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }`. A value is built with `Shape.Circle(2)`, `Shape.Rect.{ w: 2, h: 5 }` or the short form `.Circle(2)`, is copied like a struct and takes no memory from a heap. Until now such a value could only follow `fail`. The new section "Enums with data and `match`" in `kudac/standalone/README.md` has programs to start from.
 - Every form of an arm in `match`: a block with a value, a name for the value (`n => ...`), a condition (`n if n > 9 => ...`), and names for the data of a variant (`.Circle(r)`, `.Rect { w, h }`). They work for numbers, `bool`, text, bytes, enums and results. The value is computed once. These forms stopped with `KD2415`.
-- Generic enums with one or two type parameters: `enum Opt<T> { None, Some(T) }`.
+- Generic enums: `enum Opt<T> { None, Some(T) }`.
 - A block of an arm can take a tuple apart: `.Both(p) => { let (low, high) = p ... }`.
 - `fail e` with a variable `e` of an enum that has data.
 - Formats in printed fields: `{n:x}`, `{n:#06x}`, `{name:<10}`, `{load:.2}`. A format is `[[fill]align][#][0][width][.precision][type]`. The compiler reads it while it builds and reports one that cannot be read (`KD1001`) or does not fit the type of the value (`KD2015`). Programs without formats do not grow.
@@ -59,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A closure copies the locals that it names. It cannot be returned or stored if it names one (`KD3302`, `KD2015`).
   - `kuda facts` says `unknown` where a cost depends on the function in a value. `@realtime`, `@constant_time`, stack and step budgets, `@assert_fact` and `par` refuse such a call.
 - `sort.SortWith(items, less)` sorts with a function or a closure, and `collections.TableEach(&map, visit)` calls one for each entry.
+- `impl` blocks without a trait: `impl Rect { ... }` declares methods and, without `self`, functions of the type such as `Rect.Square(3)`. `impl<T> Box<T> { ... }` and `impl<T> Shape for Box<T> { ... }` give their functions to every instance. A block works for an enum with data and for a generic enum too, and `Self.Circle(r)` names a variant there.
+- Default methods in traits, and trait functions without `self`, called as `Rect.Unit()` or `T.Unit()`.
+- The bounds `T: Eq` for `==` and `!=`, and `T: Ord` for `<`, `<=`, `>` and `>=`. A type argument without the operator is refused with `KD2802`. A `str` and a `[]u8` satisfy both, because two texts have an order.
+- Up to 16 parameters for a struct (it was 2), an enum, a function (it was 4), an `impl` block and a type alias.
+- Type aliases with parameters, such as `type Table<V> = collections.Map<str, V>`, `type Pair<T> = (T, T)` and `type Maybe<T> = Opt<T>`.
+- `std.collections`: `Contains(items, want)`, `Max(items)`, and `SetSlot<T>` for the memory of a set.
+- `kuda test --changed` and `kuda test --fn` follow calls of the functions of `impl` blocks and traits. `kuda doc` lists the exported functions of an `impl` block without a trait, `KD7018` reports calls of those marked `@deprecated`, and `kuda merge` accepts several such blocks for one type.
 
 ### Fixed
 
@@ -77,6 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kuda fmt` keeps the space before a short form after `return`, `fail` and `:`. It wrote `return.Ready` and `kind:.Ready`.
 - `kuda fmt` keeps a `;` between two statements on one line inside parentheses. Without it the result did not parse. The block of a closure has line ends of its own, so it gets no `;`.
 - A cast of a call that returns nothing, such as `f() as i32`, stops the build with `KD2015`. It used to give a number left in a register.
+- A type argument whose own fields nest type arguments builds, such as `Box<Outer<i64>>` for `struct Outer<A> { x: Box<Box<A>> }`. It used to stop with `KD2415`.
+- A field or a package variable can have a type with a bound, such as `s: Set<Rect>` for `struct Set<T: Key>`. It used to stop with `KD2802` although `Rect` had the `impl`.
+- A pattern can name an enum with data through an alias: `S.Circle(r) => ...` with `type S = Shape`. It used to stop with `KD2302`.
+- A call `t.run(x)` stops the build with `KD2803` if the type has a method `run` and a field `run` that holds a function. The method used to win without a message.
+- The message for a closure whose parameters do not fit names those parameters: `found a closure with the parameters (str)`. It used to add the wanted type to the list.
 
 ### Changed
 
@@ -97,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A result that an arm of a `match` drops at its end stops the check with `KD3203`, as in any other block.
 - A `@wire` struct with a field of an enum that carries data stops with `KD2201`. The compiler used to leave the data out of the layout.
 - `check` and `build` refuse to add or compare two quantities of different units, such as `5ms + 5KiB` (`KD2101`). The native compiler used to accept them.
+- The checker looks into the functions of `impl` blocks and traits. A borrow that leaves its owner (`KD3002`), a data race in a block or through its functions (`KD3007`) and an unknown name in a contract are now errors there too. Such a program used to build.
+- `@no_panic`, `@deterministic`, `@grad`, `@target` and `@budget(steps = N)` on a function of an `impl` block or a trait stop the build with `KD2415`. The compiler used to accept them without a proof.
 
 ### Removed
 

@@ -1,0 +1,2562 @@
+#!/usr/bin/env -S kuda run
+
+// Generic code and methods in the package compiler: impl blocks without a
+// trait, impl blocks with type parameters, default methods, trait functions
+// without self, the bounds Eq and Ord, up to 16 type parameters, and aliases
+// with type parameters. Supply the standalone compiler.
+//
+// Each program is checked, formatted, built and run, and then built again
+// through MIR, which must agree with the direct path. The variable
+// KUDA_ARM64_RUNNER may hold the path of a program that runs Linux/arm64
+// programs on this machine, such as an emulator. The suite then also runs each
+// program for linux/arm64, from both paths.
+var pool: [2097152]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func replaced(s: str, from: str, to: str) -> str {
+    var i: usize = 0
+    while s[i..i + from.len] != from {
+        i += 1
+    }
+    return cat(s[0..i], cat(to, s[i + from.len..s.len]))
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+// Run a command of the compiler with one flag, which can be empty.
+func kuda(command: str, flag: str, source: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-i", "PATH=", compiler, command, flag, source]
+    if flag == "" {
+        let bare: [5]str = ["-i", "PATH=", compiler, command, source]
+        return run("/usr/bin/env", bare)
+    }
+    return run("/usr/bin/env", args)
+}
+
+func build(source: str, flag: str, platform: str, name: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let out = path(name)
+    fs.unlink(out)
+    var args: [9]str = ["-i", "PATH=", compiler, "build", cat("--platform=", platform), "-o", out, source, ""]
+    var n: usize = 8
+    if flag != "" {
+        args[n - 1] = flag
+        args[n] = source
+        n += 1
+    }
+    if run("/usr/bin/env", args[..n]) == 0 && fs.exists(out) {
+        return true
+    }
+    eprintln("FAIL building {} for {} with [{}]\n{}", source, platform, flag, text())
+    return false
+}
+
+// The verdicts and the builds of one program for each platform.
+func compiled(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    if !save(src, source) {
+        return false
+    }
+    if kuda("check", "", src) != 0 {
+        eprintln("FAIL checking {}\n{}", name, text())
+        return false
+    }
+    if kuda("facts", "--json", src) != 0 || !contains(text(), "\"allocates\": false") || contains(text(), "\"allocates\": true") {
+        eprintln("FAIL {}: a function takes memory from the kernel, or no facts\n{}", name, text())
+        return false
+    }
+    if !build(src, "", "linux/amd64", "program") || !build(src, "--mir=verify", "linux/amd64", "program-mir") || !build(src, "", "darwin/arm64", "program-mac") {
+        eprintln("FAIL building {}", name)
+        return false
+    }
+    if runner != "" && (!build(src, "", "linux/arm64", "program-arm") || !build(src, "--mir", "linux/arm64", "program-arm-mir")) {
+        eprintln("FAIL building {}", name)
+        return false
+    }
+    return true
+}
+
+func same(name: str, rc: i32, status: i32, want: str) -> bool uses /io/stderr:wo {
+    if rc == status && text() == want {
+        return true
+    }
+    eprintln("FAIL {}: status {}, expected {}; output [{}], expected [{}]", name, rc, status, text(), want)
+    return false
+}
+
+func expect(name: str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let alone: [0]str = []
+    if !same(name, run(path("program"), alone[..]), status, want) || !same(cat(name, " through MIR"), run(path("program-mir"), alone[..]), status, want) {
+        return false
+    }
+    if runner == "" {
+        return true
+    }
+    let arm: [1]str = [path("program-arm")]
+    let both: [1]str = [path("program-arm-mir")]
+    emulated += 2
+    return same(cat(name, " for linux/arm64"), run(runner, arm[..]), status, want) && same(cat(name, " for linux/arm64 through MIR"), run(runner, both[..]), status, want)
+}
+
+// Build and run a program in the standard format that prints the given lines.
+func prints(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !compiled(name, cat(source, "\n")) || !expect(name, 0, cat(want, "\n")) {
+        return false
+    }
+    if kuda("fmt", "--check", path("program.kd")) != 0 {
+        eprintln("FAIL {}: fmt would change it\n{}", name, text())
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+// check and build must both report the code and the reason, and build must
+// write no program.
+func stops(name: str, src: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if kuda("check", "", src) != 1 || !contains(text(), code) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    let out = path("program")
+    fs.unlink(out)
+    let args: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]
+    let rc = run("/usr/bin/env", args)
+    if rc <= 0 || !contains(text(), code) || !contains(text(), reason) || fs.exists(out) {
+        eprintln("FAIL {}: build did not report {} {}: status {} [{}]", name, code, reason, rc, text())
+        return false
+    }
+    return true
+}
+
+func refused(name: str, source: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("program.kd")
+    return save(src, cat("pkg main\n", source)) && stops(name, src, code, reason)
+}
+
+// A form that the package compiler does not support yet.
+func unbuilt(name: str, source: str, form: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return refused(name, source, "KD2415", cat("not supported by the native compiler yet: ", form))
+}
+
+func ownBlocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        struct Rect {
+            w: i64,
+            h: i64,
+        }
+
+        impl Rect {
+            func Area(self: &Rect) -> i64 {
+                return self.w * self.h
+            }
+            func Scale(self: &Self, k: i64) -> Self {
+                return Self.{ w: self.w * k, h: self.h * k }
+            }
+            func Grow(self: &mut Rect, by: i64) {
+                self.w += by
+                self.h += by
+            }
+            func ByValue(self: Rect) -> i64 {
+                return self.w - self.h
+            }
+            func Square(side: i64) -> Rect {
+                return Rect.{ w: side, h: side }
+            }
+            func Origin() -> Self {
+                return Self.Square(0)
+            }
+            func Parse(text: str) -> !Rect {
+                if text.len == 0 {
+                    fail 3
+                }
+                return Self.Square(text.len as i64)
+            }
+            func Pick<T>(self: &Rect, a: T, b: T) -> T {
+                if self.w > self.h {
+                    return a
+                }
+                return b
+            }
+            func Of<T>(x: T, n: i64) -> Rect {
+                let _keep = x
+                return Self.Square(n)
+            }
+        }
+
+        func (r: &Rect) Perimeter() -> i64 {
+            return 2 * (r.w + r.h)
+        }
+
+        struct Box<T> {
+            value: T,
+            count: usize,
+        }
+
+        impl<T> Box<T> {
+            func New(value: T) -> Box<T> {
+                return Box.{ value: value, count: 1 }
+            }
+            func Get(self: &Box<T>) -> T {
+                return self.value
+            }
+            func Set(self: &mut Self, value: T) {
+                self.value = value
+                self.count += 1
+            }
+            func Pair<U>(self: &Box<T>, other: U) -> Two<T, U> {
+                return Two.{ a: self.value, b: other }
+            }
+        }
+
+        struct Two<A, B> {
+            a: A,
+            b: B,
+        }
+
+        impl<A, B> Two<A, B> {
+            func Swap(self: &Two<A, B>) -> Two<B, A> {
+                return Two.{ a: self.b, b: self.a }
+            }
+        }
+
+        impl Two<i64, i64> {
+            func Sum(self: &Two<i64, i64>) -> i64 {
+                return self.a + self.b
+            }
+        }
+
+        struct Ring<T, const N: usize> {
+            items: [N]T,
+            used: usize,
+        }
+
+        impl<T, const N: usize> Ring<T, N> {
+            func Empty() -> Ring<T, N> {
+                var r: Ring<T, N>
+                return r
+            }
+            func Push(self: &mut Ring<T, N>, item: T) -> bool {
+                if self.used == N {
+                    return false
+                }
+                self.items[self.used] = item
+                self.used += 1
+                return true
+            }
+            func Room(self: &Ring<T, N>) -> usize {
+                return N - self.used
+            }
+        }
+
+        enum Color : u8 {
+            Red = 1,
+            Green = 2,
+        }
+
+        impl Color {
+            func Next(self: Color) -> Color {
+                if self == Self.Red {
+                    return Color.Green
+                }
+                return Color.Red
+            }
+            func Default() -> Color {
+                return Self.Green
+            }
+        }
+
+        impl i64 {
+            func Double(self: &i64) -> i64 {
+                return *self * 2
+            }
+            func Answer() -> i64 {
+                return 42
+            }
+        }
+
+        func main() uses /io/stdout:wo {
+            var r = Rect.{ w: 3, h: 4 }
+            println("{} {} {}", r.Area(), r.Scale(2).Area(), r.Perimeter())
+            r.Grow(1)
+            println("{} {} {}", r.w, r.ByValue(), Rect.Origin().Area())
+            let p = Rect.Parse("abc") ?? Rect.Origin()
+            println("{} {}", p.Area(), Rect.Parse("").err != 0)
+            println("{} {}", r.Pick(1, 2), r.Pick("a", "b"))
+            println("{}", Rect.Of("x", 9).w)
+            var b = Box.New(7)
+            b.Set(8)
+            println("{} {}", b.Get(), b.count)
+            let c = Box.New("text")
+            println("{} {}", c.Get(), c.Pair(1u8).b)
+            let d: Box<u8> = Box.New(200)
+            println("{}", d.Get())
+            let s = b.Pair("q").Swap()
+            println("{} {}", s.a, s.b)
+            let t: Two<i64, i64> = Two.{ a: 5, b: 6 }
+            println("{} {}", t.Sum(), t.Swap().a)
+            var ring: Ring<u16, 2> = Ring.Empty()
+            println("{} {} {}", ring.Push(1), ring.Push(2), ring.Push(3))
+            println("{} {}", ring.Room(), ring.items[1])
+            var e: Ring<str, 5> = Ring.Empty()
+            println("{} {}", e.Push("z"), e.Room())
+            let g = Color.Default()
+            println("{} {}", g as u8, g.Next() as u8)
+            let n: i64 = 21
+            println("{} {}", n.Double(), i64.Answer())
+        }
+        """
+    return prints("impl blocks without a trait, for a struct, an enum, a number and generic structs", source, """
+        12 48 14
+        4 -1 0
+        9 true
+        2 b
+        9
+        8 2
+        text 1
+        200
+        q 8
+        11 6
+        true true false
+        0 2
+        true 4
+        2 1
+        42 42
+        """)
+}
+
+func defaults() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        trait Named {
+            func Name(self: &Self) -> str {
+                return "thing"
+            }
+        }
+
+        trait Shape: Named {
+            func Area(self: &Self) -> i64
+            func Unit() -> Self
+            func Twice(self: &Self) -> i64 {
+                return self.Area() * 2
+            }
+            func Describe(self: &Self) uses /io/stdout:wo {
+                println("{} {} {}", self.Name(), self.Area(), self.Twice())
+            }
+            func Bigger(self: &Self, other: &Self) -> bool {
+                return self.Area() > other.Area()
+            }
+            func Many(n: usize) -> i64 {
+                var sum: i64 = 0
+                for _ in 0..n {
+                    let u = Self.Unit()
+                    sum += u.Area()
+                }
+                return sum
+            }
+            func Reset(self: &mut Self) {
+                *self = Self.Unit()
+            }
+        }
+
+        struct Rect {
+            w: i64,
+            h: i64,
+        }
+
+        impl Named for Rect {
+            func Name(self: &Rect) -> str {
+                return "rect"
+            }
+        }
+
+        impl Shape for Rect {
+            func Area(self: &Rect) -> i64 {
+                return self.w * self.h
+            }
+            func Unit() -> Rect {
+                return Rect.{ w: 1, h: 1 }
+            }
+        }
+
+        struct Dot {
+            x: u8,
+        }
+
+        impl Named for Dot {
+        }
+
+        impl Shape for Dot {
+            func Area(self: &Self) -> i64 {
+                return self.x as i64
+            }
+            func Unit() -> Self {
+                return Self.{ x: 9 }
+            }
+            func Twice(self: &Self) -> i64 {
+                return 1000
+            }
+            func Many(n: usize) -> i64 {
+                return 7 + n as i64
+            }
+        }
+
+        impl Named for i64 {
+        }
+
+        impl Shape for i64 {
+            func Area(self: &i64) -> i64 {
+                return *self
+            }
+            func Unit() -> i64 {
+                return 5
+            }
+        }
+
+        struct Box<T> {
+            v: T,
+        }
+
+        impl<T> Named for Box<T> {
+            func Name(self: &Box<T>) -> str {
+                return "box"
+            }
+        }
+
+        impl<T: Shape> Shape for Box<T> {
+            func Area(self: &Box<T>) -> i64 {
+                return self.v.Area() + 100
+            }
+            func Unit() -> Box<T> {
+                return Box.{ v: T.Unit() }
+            }
+        }
+
+        enum Hue : u8 {
+            Red = 1,
+            Blue = 2,
+        }
+
+        impl Named for Hue {
+        }
+
+        impl Shape for Hue {
+            func Area(self: &Hue) -> i64 {
+                return *self as i64
+            }
+            func Unit() -> Hue {
+                return Hue.Blue
+            }
+        }
+
+        func UnitArea<T: Shape>(like: &T) -> i64 {
+            let _l = like
+            let u = T.Unit()
+            return u.Area() + T.Many(2)
+        }
+
+        func Fresh<T: Shape>() -> T {
+            return T.Unit()
+        }
+
+        func Show<T: Shape>(t: &T) uses /io/stdout:wo {
+            t.Describe()
+        }
+
+        func main() uses /io/stdout:wo {
+            var r = Rect.{ w: 3, h: 4 }
+            println("{} {} {}", r.Area(), r.Name(), r.Twice())
+            r.Describe()
+            let u = Rect.Unit()
+            println("{} {}", r.Bigger(&u), u.Bigger(&r))
+            println("{} {}", Rect.Many(3), Dot.Many(3))
+            r.Reset()
+            println("{}", r.Area())
+            let d = Dot.Unit()
+            Show(&d)
+            Show(&r)
+            let n: i64 = 77
+            Show(&n)
+            println("{} {}", i64.Many(2), i64.Unit())
+            let b: Box<Rect> = Box.{ v: Rect.{ w: 2, h: 3 } }
+            Show(&b)
+            println("{} {} {}", UnitArea(&r), UnitArea(&n), UnitArea(&b))
+            let f: Box<Dot> = Fresh()
+            println("{} {}", f.Area(), f.v.x)
+            let bb: Box<Box<i64>> = Fresh()
+            println("{} {}", bb.Area(), bb.v.v)
+            Show(&bb)
+            let h: Hue = Fresh()
+            Show(&h)
+            println("{} {}", Hue.Unit() as u8, h.Twice())
+            let bu: Box<Rect> = Box.Unit()
+            println("{}", bu.Area())
+        }
+        """
+    return prints("default methods and trait functions without self", source, """
+        12 rect 24
+        rect 12 24
+        true false
+        3 10
+        1
+        thing 9 1000
+        rect 1 2
+        thing 77 154
+        10 5
+        box 106 212
+        3 15 303
+        109 9
+        205 5
+        box 205 410
+        thing 2 4
+        2 4
+        101
+        """)
+}
+
+func bounds() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        func Largest<T: Ord>(items: []T) -> ?T {
+            if items.len == 0 {
+                return none
+            }
+            var best = items[0]
+            for v in items {
+                if v > best {
+                    best = v
+                }
+            }
+            return some(best)
+        }
+
+        func Has<T: Eq>(items: []T, want: T) -> bool {
+            for v in items {
+                if v == want {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func Same<T: Eq>(a: T, b: T) -> bool {
+            return a == b && !(a != b)
+        }
+
+        func Between<T: Ord>(a: T, lo: T, hi: T) -> bool {
+            return a >= lo && a <= hi && !(a < lo)
+        }
+
+        func SameToo<T: Ord>(a: T, b: T) -> bool {
+            return Same(a, b)
+        }
+
+        enum Hue : u8 {
+            Red = 1,
+            Blue = 2,
+        }
+
+        enum Low : i8 {
+            Neg = -5,
+            Pos = 3,
+        }
+
+        struct Bag<T: Eq> {
+            items: [4]T,
+            used: usize,
+        }
+
+        impl<T: Eq> Bag<T> {
+            func Add(self: &mut Bag<T>, item: T) -> bool {
+                if self.Holds(item) || self.used == 4 {
+                    return false
+                }
+                self.items[self.used] = item
+                self.used += 1
+                return true
+            }
+            func Holds(self: &Bag<T>, item: T) -> bool {
+                for i in 0..self.used {
+                    if self.items[i] == item {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        trait Ranked {
+            func Rank(self: &Self) -> i64
+        }
+
+        impl Ranked for Hue {
+            func Rank(self: &Hue) -> i64 {
+                return *self as i64
+            }
+        }
+
+        func Top<T: Ord + Ranked>(a: T, b: T) -> i64 {
+            if a > b {
+                return a.Rank()
+            }
+            return b.Rank()
+        }
+
+        func main() uses /io/stdout:wo {
+            let xs: [4]i64 = [3, 9, -4, 7]
+            println("{} {} {}", Largest(xs[..]) ?? 0, Has(xs[..], 7), Has(xs[..], 8))
+            let fs: [3]f64 = [1.5, 2.25, -3.0]
+            println("{} {}", Largest(fs[..]) ?? 0.0, Has(fs[..], 2.25))
+            let ts: [2]str = ["ab", "cd"]
+            println("{} {}", Has(ts[..], "cd"), Has(ts[..], "ce"))
+            println("{} {}", Same(true, false), Same(b"xy", b"xy"))
+            println("{} {}", Same(Hue.Red, Hue.Blue), Same(Hue.Blue, Hue.Blue))
+            let hs: [2]Hue = [Hue.Red, Hue.Blue]
+            println("{}", (Largest(hs[..]) ?? Hue.Red) as u8)
+            let ls: [2]Low = [Low.Pos, Low.Neg]
+            println("{}", (Largest(ls[..]) ?? Low.Neg) as i8)
+            println("{} {}", Between(5u8, 1u8, 9u8), Between(-5, 1, 9))
+            println("{}", SameToo(200u8, 200u8))
+            var b: Bag<str>
+            println("{} {} {}", b.Add("a"), b.Add("a"), b.Add("b"))
+            println("{}", Top(Hue.Red, Hue.Blue))
+            let e: [0]i32 = []
+            println("{}", Largest(e[..]).has_val)
+            let bs: [2][]u8 = [b"q", b"r"]
+            println("{}", Has(bs[..], b"r"))
+            let ws: [3]str = ["pear", "apple", "fig"]
+            println("{} {}", Largest(ws[..]) ?? "", Between("b", "a", "c"))
+            println("{} {}", Largest(bs[..]).has_val, Between(b"z", b"a", b"c"))
+        }
+        """
+    return prints("the bounds Eq and Ord", source, """
+        9 true false
+        2.250000 true
+        true false
+        false true
+        false true
+        2
+        3
+        true false
+        true
+        true false true
+        2
+        false
+        true
+        pear true
+        true false
+        """)
+}
+
+func parameters() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        import "std/collections"
+
+        type Items<T> = []T
+
+        type Table<V> = collections.Map<str, V>
+
+        type Slot<V> = collections.MapSlot<str, V>
+
+        type Pair<T> = Two<T, T>
+
+        type Flip<A, B> = Two<B, A>
+
+        type Buf<const N: usize> = [N]u8
+
+        type Maybe<T> = ?T
+
+        type Deep<T> = Items<Pair<T>>
+
+        type Num = i64
+
+        type NumPair = Pair<Num>
+
+        struct Two<A, B> {
+            a: A,
+            b: B,
+        }
+
+        struct Triple<A, B, C> {
+            a: A,
+            b: B,
+            c: C,
+        }
+
+        impl<A, B, C> Triple<A, B, C> {
+            func Of(a: A, b: B, c: C) -> Triple<A, B, C> {
+                return Triple.{ a: a, b: b, c: c }
+            }
+            func Turn(self: &Triple<A, B, C>) -> Triple<B, C, A> {
+                return Triple.{ a: self.b, b: self.c, c: self.a }
+            }
+            func With<D>(self: &Triple<A, B, C>, d: D) -> Four<A, B, C, D> {
+                return Four.{ a: self.a, b: self.b, c: self.c, d: d }
+            }
+        }
+
+        struct Four<A, B, C, D> {
+            a: A,
+            b: B,
+            c: C,
+            d: D,
+        }
+
+        struct Eight<A, B, C, D, E, F, G, H> {
+            a: A,
+            b: B,
+            c: C,
+            d: D,
+            e: E,
+            f: F,
+            g: G,
+            h: H,
+        }
+
+        struct Wide<A, const N: usize, B, const M: usize, C> {
+            a: [N]A,
+            b: [M]B,
+            c: C,
+        }
+
+        func (w: &Wide<A, N, B, M, C>) Sizes() -> usize {
+            return N * 100 + M
+        }
+
+        func Sixteen<A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P>(a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H, i: I, j: J, k: K, l: L, m: M, n: N, o: O, p: P) -> P {
+            let _x = a
+            return p
+        }
+
+        func Mix<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E) -> Triple<E, D, C> {
+            let _k = a
+            let _j = b
+            return Triple.{ a: e, b: d, c: c }
+        }
+
+        func Sum(xs: Items<i64>) -> i64 {
+            var s: i64 = 0
+            for x in xs {
+                s += x
+            }
+            return s
+        }
+
+        func First<T>(xs: Items<T>) -> Maybe<T> {
+            if xs.len == 0 {
+                return none
+            }
+            return some(xs[0])
+        }
+
+        func Left<T>(p: &Pair<T>) -> T {
+            return p.a
+        }
+
+        func Tail(p: Flip<u8, str>) -> u8 {
+            return p.b
+        }
+
+        func Length<V>(t: &Table<V>) -> usize {
+            return t.Len()
+        }
+
+        func main() uses /io/stdout:wo {
+            let t = Triple.Of(1, "two", true)
+            let u = t.Turn()
+            println("{} {} {}", u.a, u.b, u.c)
+            println("{}", t.With(9u8).d)
+            let e: Eight<u8, i64, str, bool, u16, f64, i8, u32> = Eight.{ a: 1, b: 2, c: "c", d: true, e: 5, f: 6.5, g: -7, h: 8 }
+            println("{} {} {} {} {} {} {} {}", e.a, e.b, e.c, e.d, e.e, e.f, e.g, e.h)
+            var w: Wide<u8, 3, i64, 2, str>
+            w.c = "w"
+            println("{} {} {} {}", w.a.len, w.b.len, w.c, w.Sizes())
+            println("{}", Sixteen(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, "sixteen"))
+            let m = Mix(1u8, "b", 3, true, 5.5)
+            println("{} {} {}", m.a, m.b, m.c)
+            let xs: [3]i64 = [4, 5, 6]
+            println("{} {}", Sum(xs), First(xs[..]) ?? 0)
+            let p: Pair<str> = Pair.{ a: "l", b: "r" }
+            println("{} {}", Left(&p), p.b)
+            let q: NumPair = NumPair.{ a: 1, b: 2 }
+            println("{}", Left(&q))
+            println("{}", Tail(Flip.{ a: "x", b: 3 }))
+            var slots: [4]Slot<i32>
+            var tab: Table<i32>
+            tab.Init(slots[..])
+            println("{} {} {}", tab.Put("k", 7), tab.Get("k") ?? 0, Length(&tab))
+            var buf: Buf<12>
+            buf[3] = 4
+            println("{}", buf.len)
+            let ps: [1]Pair<u8> = [Two.{ a: 1, b: 2 }]
+            let deep: Deep<u8> = ps[..]
+            println("{} {}", deep.len, deep[0].b)
+        }
+        """
+    return prints("three and more type parameters, and aliases with parameters", source, """
+        two true 1
+        9
+        1 2 c true 5 6.500000 -7 8
+        3 2 w 302
+        sixteen
+        5.500000 true 3
+        15 4
+        l r
+        1
+        3
+        true 7 1
+        12
+        1 2
+        """)
+}
+
+func nested() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        struct Box<T> {
+            v: T,
+        }
+
+        struct Outer<A> {
+            x: Box<Box<A>>,
+            y: Box<Box<Box<A>>>,
+        }
+
+        type Pair<A> = Box<Box<Two<A, A>>>
+
+        struct Two<A, B> {
+            a: Box<Box<A>>,
+            b: B,
+        }
+
+        impl<T> Box<Box<T>> {
+            func Inner(self: &Self) -> T {
+                return self.v.v
+            }
+        }
+
+        func Get<T>(b: &Box<Outer<T>>) -> T {
+            return b.v.y.v.v.v
+        }
+
+        func Up<T>(b: &Box<Box<Two<T, T>>>) -> T {
+            return b.v.v.b
+        }
+
+        var v: Box<Outer<i64>>
+
+        var w: Box<Box<Outer<Pair<Box<u8>>>>>
+
+        func main() -> i32 uses /io/stdout:wo {
+            v.v.x.v.v = 4
+            v.v.y.v.v.v = 5
+            println("{} {}", v.v.x.Inner(), Get(&v))
+            w.v.v.x.v.v.v.v.b.v = 7u8
+            println("{} {}", w.v.v.x.v.v.v.v.b.v, Up(&w.v.v.x.v.v).v)
+            var p: Pair<i32>
+            p.v.v.b = 9
+            println("{} {}", Up(&p), p.v.v.a.Inner())
+            return 0
+        }
+        """
+    return prints("type arguments inside type arguments", source, """
+        4 5
+        7 7
+        9 0
+        """)
+}
+
+func results() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        enum ParseErr {
+            Empty,
+            Bad(usize),
+        }
+
+        struct Num {
+            n: i64,
+        }
+
+        impl Num {
+            func Parse(s: str) -> Self ! ParseErr {
+                if s.len == 0 {
+                    fail ParseErr.Empty
+                }
+                var n: i64 = 0
+                for i, c in s {
+                    if c < 48 || c > 57 {
+                        fail ParseErr.Bad(i)
+                    }
+                    n = n * 10 + (c - 48) as i64
+                }
+                return Self.{ n: n }
+            }
+            func Sum(a: str, b: str) -> i64 ! ParseErr {
+                let x = Num.Parse(a)?
+                let y = Self.Parse(b)?
+                return x.n + y.n
+            }
+            func Find(xs: []Num, want: i64) -> ?Self {
+                for x in xs {
+                    if x.n == want {
+                        return some(x)
+                    }
+                }
+                return none
+            }
+        }
+
+        impl [4]u8 {
+            func Total(self: &[4]u8) -> u64 {
+                var s: u64 = 0
+                for i in 0..4 {
+                    s += self[i] as u64
+                }
+                return s
+            }
+        }
+
+        impl []u8 {
+            func Twice(self: []u8) -> usize {
+                return self.len * 2
+            }
+        }
+
+        struct Cell<T> {
+            v: T,
+        }
+
+        impl<T> Cell<T> {
+            func Try(v: T, ok: bool) -> !Cell<T> {
+                if !ok {
+                    fail 7
+                }
+                return Cell.{ v: v }
+            }
+            func Put(self: &mut Cell<T>, v: T) {
+                self.v = v
+            }
+        }
+
+        func code(a: str, b: str) -> i64 {
+            return match Num.Sum(a, b) {
+                Result.Ok(v) => v,
+                ParseErr.Empty => -1,
+                ParseErr.Bad(at) => -2 - at as i64,
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {} {}", code("12", "30"), code("", "3"), code("1", "4x"))
+            let xs: [2]Num = [Num.{ n: 3 }, Num.{ n: 4 }]
+            let hit = Num.Find(xs[..], 4) ?? Num.{ n: 0 }
+            println("{} {}", hit.n, Num.Find(xs[..], 5).has_val)
+            let a: [4]u8 = [1, 2, 3, 4]
+            println("{} {}", a.Total(), b"abc".Twice())
+            let c = Cell.Try(5u8, true) ?? Cell.{ v: 0 }
+            let d = Cell.Try("x", false)
+            println("{} {}", c.v, d.err)
+            var p: Cell<i64>
+            var q: Cell<i64>
+            par {
+                p.Put(1)
+                q.Put(2)
+            }
+            println("{} {}", p.v, q.v)
+            return 0
+        }
+        """
+    return prints("functions of a block with errors, optionals, arrays, slices and parallel calls", source, """
+        42 -1 -3
+        4 false
+        10 6
+        5 7
+        1 2
+        """)
+}
+
+func early() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        struct Two<A: Eq, B: Shape> {
+            a: A,
+            b: B,
+        }
+
+        type Pt = Two<str, Sq>
+
+        var shared: Pt
+
+        var other: Two<u8, Sq>
+
+        const Side: i64 = 3
+
+        struct Bag<T> {
+            items: [4]T,
+            used: usize,
+        }
+
+        impl<T> Bag<T> {
+            func Items(self: &Self) -> []T {
+                return self.items[..self.used]
+            }
+            func Add(self: &mut Self, x: T) {
+                self.items[self.used] = x
+                self.used += 1
+            }
+        }
+
+        trait Shape {
+            func Area(self: &Self) -> i64
+        }
+
+        struct Sq {
+            s: i64,
+        }
+
+        impl Shape for Sq {
+            func Area(self: &Sq) -> i64 {
+                return self.s * Side
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            shared.b.s = 4
+            other.b = shared.b
+            println("{} {}", shared.b.Area(), other.b.Area())
+            var b: Bag<i64>
+            b.Add(5)
+            b.Add(6)
+            for x in b.Items() {
+                println("{}", x)
+            }
+            for i, x in b.Items() {
+                println("{} {}", i, x)
+            }
+            var ok: i64 = 0
+            for x in b.Items() {
+                ok += match x {
+                    5 => Sq.{ s: x }.Area(),
+                    _ => 1,
+                }
+            }
+            println("{ok} {b.Items().len} {Sq.{ s: 2 }.Area()}")
+            let p = &b
+            println("{}", p.Items()[1])
+            let q: ?Sq = some(Sq.{ s: 1 })
+            if q.has_val {
+                println("{}", q.val.Area())
+            }
+            return 0
+        }
+        """
+    return prints("bounds of fields and variables before the impl blocks", source, """
+        12 12
+        5
+        6
+        0 5
+        1 6
+        16 2 6
+        6
+        3
+        """)
+}
+
+func oneName() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = true
+    ok = refused("two blocks", "struct R { w: i64 }\nimpl R { func F(self: &R) -> i64 { return 1 } }\nimpl R { func F(self: &R) -> i64 { return 2 } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.F() as i32 }\n", "KD2803", "two declarations of R.F") && ok
+    ok = refused("one block", "struct R { w: i64 }\nimpl R { func F(self: &R) -> i64 { return 1 }\nfunc F() -> i64 { return 2 } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.F() as i32 }\n", "KD2803", "two declarations of R.F") && ok
+    ok = refused("a receiver and a block", "struct R { w: i64 }\nfunc (r: &R) F() -> i64 { return 1 }\nimpl R { func F(self: &R) -> i64 { return 2 } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.F() as i32 }\n", "KD2803", "two declarations of R.F") && ok
+    ok = refused("a block and a receiver", "struct R { w: i64 }\nimpl R { func F(self: &R) -> i64 { return 2 } }\nfunc (r: &R) F() -> i64 { return 1 }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.F() as i32 }\n", "KD2803", "two declarations of R.F") && ok
+    ok = refused("each instance and one instance", "struct B<T> { v: T }\nimpl<T> B<T> { func F(self: &B<T>) -> i64 { return 1 } }\nimpl B<i64> { func F(self: &B<i64>) -> i64 { return 2 } }\nfunc main() -> i32 { let b: B<u8> = B.{ v: 1 }\nreturn b.F() as i32 }\n", "KD2803", "two declarations of B.F") && ok
+    ok = refused("defaults of two traits", "struct R { w: i64 }\ntrait T { func F(self: &Self) -> i64 { return 1 } }\ntrait U { func F(self: &Self) -> i64 { return 2 } }\nimpl T for R { }\nimpl U for R { }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.F() as i32 }\n", "KD2803", "the method F can be that of trait T or of trait U") && ok
+    ok = refused("functions of two traits", "struct R { w: i64 }\ntrait T { func F() -> i64 }\ntrait U { func F() -> i64 }\nimpl T for R { func F() -> i64 { return 1 } }\nimpl U for R { func F() -> i64 { return 2 } }\nfunc main() -> i32 { return R.F() as i32 }\n", "KD2803", "the method F can be that of trait T or of trait U") && ok
+    ok = refused("blocks of one trait", "struct B<T, U> { v: T, u: U }\ntrait S { func F(self: &Self) -> i64 }\nimpl<T> S for B<T, i64> { func F(self: &B<T, i64>) -> i64 { return 1 } }\nimpl<T> S for B<i64, T> { func F(self: &B<i64, T>) -> i64 { return 2 } }\nfunc main() -> i32 { let b: B<i64, i64> = B.{ v: 1, u: 2 }\nreturn b.F() as i32 }\n", "KD2803", "two impl blocks of trait S for B") && ok
+    ok = refused("a variant and a function", "enum C: u8 { Red = 1 }\nimpl C { func Red() -> C { return C.Red } }\nfunc main() -> i32 { return 0 }\n", "KD2803", "C has a variant Red") && ok
+    if ok {
+        println("PASS a name that a type has twice stops the build")
+    }
+    return ok
+}
+
+func unmetBounds() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = true
+    ok = refused("Eq of a struct", "struct R { w: i64 }\nfunc Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn Same(r, r) as i32 }\n", "KD2802", "type R does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of a derived struct", "@derive(Eq)\nstruct R { w: i64 }\nfunc Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn Same(r, r) as i32 }\n", "KD2802", "type R does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of a struct with a slice", "struct H { s: []u8 }\nfunc Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let h = H.{ s: b\"x\" }\nreturn Same(h, h) as i32 }\n", "KD2802", "type H does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of floats in a slice", "func Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let a: [2]f64 = [1.0, 2.0]\nreturn Same(a[..], a[..]) as i32 }\n", "KD2802", "type []f64 does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of an optional", "func Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let a: ?i64 = some(1)\nreturn Same(a, a) as i32 }\n", "KD2802", "type ?i64 does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of an array", "func Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let a: [2]i64 = [1, 2]\nreturn Same(a, a) as i32 }\n", "KD2802", "type [2]i64 does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of a reference", "struct R { w: i64 }\nfunc Same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let r = R.{ w: 1 }\nlet q = &r\nreturn Same(q, q) as i32 }\n", "KD2802", "type &R does not satisfy trait bound Eq") && ok
+    ok = refused("Ord of a bool", "func Less<T: Ord>(a: T, b: T) -> bool { return a < b }\nfunc main() -> i32 { return Less(true, false) as i32 }\n", "KD2802", "type bool does not satisfy trait bound Ord") && ok
+    ok = refused("Ord of a struct", "struct R { w: i64 }\nfunc Less<T: Ord>(a: T, b: T) -> bool { return a < b }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn Less(r, r) as i32 }\n", "KD2802", "type R does not satisfy trait bound Ord") && ok
+    ok = refused("Ord of a slice of numbers", "func Less<T: Ord>(a: T, b: T) -> bool { return a < b }\nfunc main() -> i32 { let xs: [1]i64 = [1]\nreturn Less(xs[..], xs[..]) as i32 }\n", "KD2802", "type []i64 does not satisfy trait bound Ord") && ok
+    ok = refused("Eq of a struct in a field", "struct R { w: i64 }\nstruct S<T: Eq> { v: T }\nfunc main() -> i32 { var s: S<R>\nreturn s.v.w as i32 }\n", "KD2802", "type R does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of a block", "struct R { w: i64 }\nstruct S<T> { v: T }\nimpl<T: Eq> S<T> { func Is(self: &S<T>, x: T) -> bool { return self.v == x } }\nfunc main() -> i32 { let s: S<R> = S.{ v: R.{ w: 1 } }\nreturn s.Is(R.{ w: 1 }) as i32 }\n", "KD2802", "type R does not satisfy trait bound Eq") && ok
+    ok = refused("a trait for some instances", "struct R { w: i64 }\nstruct S<T> { v: T }\ntrait N { func Name(self: &Self) -> i64 { return 4 } }\nimpl<T: Eq> N for S<T> { }\nfunc G<X: N>(x: &X) -> i64 { return x.Name() }\nfunc main() -> i32 { let s: S<R> = S.{ v: R.{ w: 1 } }\nreturn G(&s) as i32 }\n", "KD2802", "type S<R> does not satisfy trait bound N") && ok
+    ok = refused("a function of a type without a bound", "struct R { w: i64 }\ntrait T { func Unit() -> Self }\nimpl T for R { func Unit() -> R { return R.{ w: 1 } } }\nfunc F<X>(x: &X) -> X { return X.Unit() }\nfunc main() -> i32 { let n: i64 = 1\nreturn F(&n) as i32 }\n", "KD2802", "type i64 does not satisfy trait bound T") && ok
+    ok = refused("no operator without a bound", "struct R { w: i64 }\nfunc Eql<T>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn Eql(r, r) as i32 }\n", "KD2015", "") && ok
+    if ok {
+        println("PASS a type without the operator does not satisfy Eq or Ord")
+    }
+    return ok
+}
+
+func wrongBlocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = true
+    ok = refused("a default needs a method", "struct R { w: i64 }\ntrait T { func A(self: &Self) -> i64\nfunc B(self: &Self) -> i64 { return self.A() } }\nimpl T for R { }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.B() as i32 }\n", "KD2801", "") && ok
+    ok = refused("a missing function without self", "struct R { w: i64 }\ntrait T { func A() -> i64 }\nimpl T for R { }\nfunc main() -> i32 { return 0 }\n", "KD2801", "") && ok
+    ok = refused("a default calls no such method", "struct R { w: i64 }\ntrait T { func B(self: &Self) -> i64 { return self.Zed() } }\nimpl T for R { }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.B() as i32 }\n", "KD2002", "no method Zed for R") && ok
+    ok = refused("another result than the default", "struct R { w: i64 }\ntrait T { func A(self: &Self) -> i64 { return 1 } }\nimpl T for R { func A(self: &R) -> i32 { return 1 } }\nfunc main() -> i32 { return 0 }\n", "KD2805", "") && ok
+    ok = refused("self against no self", "struct R { w: i64 }\ntrait T { func A(self: &Self) -> i64 }\nimpl T for R { func A(x: &R) -> i64 { return x.w } }\nfunc main() -> i32 { return 0 }\n", "KD2805", "the method A does not match trait T") && ok
+    ok = refused("a function called on a value", "struct R { w: i64 }\nimpl R { func Make() -> R { return R.{ w: 1 } } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nreturn r.Make().w as i32 }\n", "KD2002", "Make has no self: call it as R.Make()") && ok
+    ok = refused("a method called on the type", "struct R { w: i64 }\nimpl R { func Get(self: &R) -> i64 { return self.w } }\nfunc main() -> i32 { return R.Get() as i32 }\n", "KD2002", "Get of R takes self: call it on a value") && ok
+    ok = refused("no such function", "struct R { w: i64 }\nfunc main() -> i32 { return R.Zed() as i32 }\n", "KD2002", "no function Zed for R") && ok
+    ok = refused("self of another type", "struct R { w: i64 }\nstruct Q { z: i64 }\nimpl R { func A(self: &Q) -> i64 { return 1 } }\nfunc main() -> i32 { return 0 }\n", "KD2015", "self of an impl block for R has the type Q") && ok
+    ok = refused("a method that writes", "struct R { w: i64 }\nimpl R { func Up(self: &mut R) { self.w += 1 } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nr.Up()\nreturn 0 }\n", "KD2015", "cannot call &mut method R.Up on immutable binding") && ok
+    ok = refused("a default that writes", "struct R { w: i64 }\ntrait T { func Zero() -> Self\nfunc Clear(self: &mut Self) { *self = Self.Zero() } }\nimpl T for R { func Zero() -> R { return R.{ w: 0 } } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nr.Clear()\nreturn 0 }\n", "KD2015", "cannot call &mut method T.Clear on immutable binding") && ok
+    ok = refused("an access in a block", "struct R { w: i64 }\nimpl R { func Say(self: &R) { let _x = fs.write_file(\"q\", \"x\") } }\nfunc main() -> i32 { return 0 }\n", "KD4201", "") && ok
+    ok = refused("an access in a default", "trait T { func Say(self: &Self) { let _x = fs.write_file(\"q\", \"x\") } }\nfunc main() -> i32 { return 0 }\n", "KD4201", "") && ok
+    ok = refused("a slice of a local", "struct R { w: i64 }\nimpl R { func Bad(self: &R) -> []u8 { var a: [4]u8\nreturn a[..] } }\nfunc main() -> i32 { return 0 }\n", "KD3002", "") && ok
+    ok = refused("a race through a method", "struct Cell { v: i64 }\nstruct Box<T> { v: T }\nvar total: i64\nimpl Cell { func Put(self: &mut Self, v: i64) { self.v = v } }\nfunc main() -> i32 { var p: Cell\nvar b: Box<i64>\npar { p.Put(1)\np.Put(2) }\nreturn (p.v + b.v) as i32 }\n", "KD3007", "") && ok
+    ok = refused("a race through a generic method", "struct Cell { v: i64 }\nstruct Box<T> { v: T }\nvar total: i64\nimpl<T> Box<T> { func Put(self: &mut Self, v: T) { self.v = v } }\nfunc main() -> i32 { var p: Cell\nvar b: Box<i64>\npar { b.Put(1)\nb.Put(2) }\nreturn (p.v + b.v) as i32 }\n", "KD3007", "") && ok
+    ok = refused("a race through a function of the type", "struct Cell { v: i64 }\nstruct Box<T> { v: T }\nvar total: i64\nimpl Cell { func Note() { total += 1 } }\nfunc main() -> i32 { var p: Cell\nvar b: Box<i64>\npar { Cell.Note()\nCell.Note() }\nreturn (p.v + b.v) as i32 }\n", "KD3007", "") && ok
+    ok = refused("a race through a default", "struct Cell { v: i64 }\nstruct Box<T> { v: T }\nvar total: i64\ntrait W { func Zero(self: &mut Self) { self.Set(0) }\nfunc Set(self: &mut Self, v: i64) }\nimpl W for Cell { func Set(self: &mut Cell, v: i64) { self.v = v } }\nfunc main() -> i32 { var p: Cell\nvar b: Box<i64>\npar { p.Zero()\np.Zero() }\nreturn (p.v + b.v) as i32 }\n", "KD3007", "") && ok
+    ok = refused("a dropped error", "struct R { w: i64 }\nimpl R { func Try(self: &R) -> !i64 { return self.w } }\nfunc main() -> i32 { let r = R.{ w: 1 }\nr.Try()\nreturn 0 }\n", "KD3203", "") && ok
+    ok = refused("a dropped error of a function", "struct R { w: i64 }\nimpl R { func Try() -> !i64 { return 1 } }\nfunc main() -> i32 { R.Try()\nreturn 0 }\n", "KD3203", "") && ok
+    ok = refused("an alias of itself", "type A<T> = []B<T>\ntype B<T> = []A<T>\nfunc F(x: A<u8>) -> i32 { return 1 }\nfunc main() -> i32 { let a: [0]B<u8> = []\nreturn F(a[..]) }\n", "KD2504", "a type alias cannot name itself") && ok
+    ok = refused("too few arguments", "type P<A, B> = Two<A, B>\nstruct Two<A, B> { a: A, b: B }\nfunc main() -> i32 { var p: P<u8>\nreturn 0 }\n", "KD2501", "") && ok
+    ok = refused("a parameter that no argument gives", "struct R { w: i64 }\nimpl<T> R { func A(self: &R) -> i64 { return 1 } }\nfunc main() -> i32 { return 0 }\n", "KD2503", "") && ok
+    if ok {
+        println("PASS the rules of a function hold in an impl block and in a trait")
+    }
+    return ok
+}
+
+func unsupported() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = true
+    ok = unbuilt("a trait with parameters", "trait Into<T> { func Into(self: &Self) -> T }\nfunc main() -> i32 { return 0 }\n", "a trait with type parameters") && ok
+    ok = unbuilt("a trait method with parameters", "trait V { func Put<T>(self: &Self, t: T) -> T }\nfunc main() -> i32 { return 0 }\n", "a trait method with type parameters") && ok
+    ok = unbuilt("a block for every type", "trait V { func A(self: &Self) -> i64 }\nimpl<T> V for T { func A(self: &T) -> i64 { return 1 } }\nfunc main() -> i32 { return 0 }\n", "an impl block with type parameters for a type that is not a generic struct") && ok
+    ok = unbuilt("a block for a bound of the language", "struct R { w: i64 }\nimpl Eq for R { }\nfunc main() -> i32 { return 0 }\n", "an impl block for Eq, a bound that the language answers") && ok
+    ok = unbuilt("a promise in a block", "struct R { w: i64 }\nimpl R { @no_panic\nfunc A(self: &R) -> i64 { return 1 } }\nfunc main() -> i32 { return 0 }\n", "@no_panic on a function of an impl block or a trait") && ok
+    ok = unbuilt("17 parameters of a struct", "struct S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> { a: T0 }\nfunc main() -> i32 { return 0 }\n", "a struct with more than 16 type parameters") && ok
+    ok = unbuilt("17 parameters of a function", "func f<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16>(a: T0) -> T0 { return a }\nfunc main() -> i32 { return 0 }\n", "a function with more than 16 type parameters") && ok
+    ok = unbuilt("17 parameters of an alias", "type S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> = [2]T0\nfunc main() -> i32 { return 0 }\n", "a type alias with more than 16 type parameters") && ok
+    ok = unbuilt("17 parameters of a block", "struct S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> { a: T0 }\nimpl<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> { func A(self: &Self) -> i32 { return 1 } }\nfunc main() -> i32 { return 0 }\n", "an impl block with more than 16 type parameters") && ok
+    let sixteen = "pkg main\nstruct S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> { a: T0 }\ntype A<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> = S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>\nimpl<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> S<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> { func Get(self: &Self) -> T0 { return self.a } }\nfunc last<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>(p0: T0, p1: T1, p2: T2, p3: T3, p4: T4, p5: T5, p6: T6, p7: T7, p8: T8, p9: T9, p10: T10, p11: T11, p12: T12, p13: T13, p14: T14, p15: T15) -> T15 { return p15 }\nfunc main() -> i32 {\n    let s: A<i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32> = S.{ a: 7 }\n    return s.Get() + last(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 8)\n}\n"
+    ok = compiled("16 parameters", sixteen) && expect("16 parameters", 15, "") && ok
+    if ok {
+        println("PASS each form that the compiler does not build has its own message")
+    }
+    return ok
+}
+
+// A name of the type itself wins over that of a trait, also behind a bound.
+func precedence() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        struct R {
+            w: i64,
+        }
+
+        trait T {
+            func F(self: &Self) -> i64 {
+                return 1
+            }
+            func G() -> i64
+        }
+
+        trait U {
+            func Name(self: &Self) -> i64 {
+                return 3
+            }
+        }
+
+        impl T for R {
+            func G() -> i64 {
+                return 10
+            }
+        }
+
+        impl U for R {
+        }
+
+        impl R {
+            func F(self: &R) -> i64 {
+                return 2
+            }
+            func G() -> i64 {
+                return 20
+            }
+            func w(self: &R) -> i64 {
+                return 5
+            }
+        }
+
+        struct B<T> {
+            v: T,
+        }
+
+        impl B<i64> {
+            func F(self: &B<i64>) -> i64 {
+                return 6
+            }
+        }
+
+        impl B<u8> {
+            func F(self: &B<u8>) -> i64 {
+                return 7
+            }
+        }
+
+        func (b: &B<T>) H() -> i64 {
+            return 8
+        }
+
+        type A = R
+
+        func Through<X: T>(x: &X) -> i64 {
+            return x.F() * 10 + X.G()
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let r = R.{ w: 1 }
+            let a: B<i64> = B.{ v: 1 }
+            let b: B<u8> = B.{ v: 1 }
+            println("{} {} {} {} {}", r.F(), R.G(), r.Name(), r.w, r.w())
+            println("{} {} {} {}", a.F(), b.F(), a.H(), b.H())
+            println("{} {}", A.G(), Through(&r))
+            return 0
+        }
+        """
+    return prints("a method of the type wins over one of a trait and over a default", source, """
+        2 20 3 1 5
+        6 7 8 8
+        20 40
+        """)
+}
+
+// A check that fails in a function of a block names the line of the source.
+func traps() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        struct Rows<T> {
+            items: [4]T,
+        }
+
+        impl<T> Rows<T> {
+            func At(self: &Self, i: usize) -> T {
+                return self.items[i]
+            }
+        }
+
+        func main() -> i32 {
+            var r: Rows<i32>
+            let i: usize = 4
+            return r.At(i)
+        }
+
+        """
+    // The message has the folder and the file, without the path before them.
+    var at = folder.len
+    while folder[at - 1] != 47 {
+        at -= 1
+    }
+    if !compiled("an index out of range", source) || !expect("an index out of range", 70, cat(folder[at..], "/program.kd:9: index out of range\n")) {
+        return false
+    }
+    println("PASS an index out of range in a generic method stops the program")
+    return true
+}
+
+func inLibrary(name: str, main: str, code: str, reason: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    return save(path("app/cmd/main.kd"), cat("pkg main\nimport \"example.com/app/lib\"\n", main)) && stops(name, path("app/cmd"), code, reason)
+}
+
+// Blocks, defaults, bounds and aliases of an imported package.
+func packages() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let made: [4]str = ["-p", path("app/lib"), path("app/cmd"), path("app/two")]
+    if run("/bin/mkdir", made) != 0 || !save(path("app/kuda.toml"), "[package]\nname = \"app\"\nmodule = \"example.com/app\"\n") {
+        return false
+    }
+    let lib = """
+        pkg lib
+
+        trait Shape {
+            func Area(self: &Self) -> i64
+            func Name(self: &Self) -> str {
+                return word()
+            }
+            func Unit() -> Self
+        }
+
+        func word() -> str {
+            return "shape"
+        }
+
+        struct Rect {
+            w: i64,
+            h: i64,
+        }
+
+        impl Rect {
+            func Of(w: i64, h: i64) -> Self {
+                return Self.{ w: w, h: h }
+            }
+            func Grow(self: &mut Rect) {
+                self.w += step()
+            }
+            @deprecated("use Of")
+            func Make(w: i64) -> Rect {
+                return Rect.Of(w, w)
+            }
+            @deprecated("use Area")
+            func Size(self: &Rect) -> i64 {
+                return self.w
+            }
+        }
+
+        func step() -> i64 {
+            return 10
+        }
+
+        impl Shape for Rect {
+            func Area(self: &Rect) -> i64 {
+                return self.w * self.h
+            }
+            func Unit() -> Rect {
+                return Rect.Of(1, 1)
+            }
+        }
+
+        struct Box<T> {
+            v: T,
+        }
+
+        impl<T> Box<T> {
+            func New(v: T) -> Box<T> {
+                return Box.{ v: v }
+            }
+        }
+
+        impl<T: Shape> Shape for Box<T> {
+            func Area(self: &Box<T>) -> i64 {
+                return self.v.Area() + step()
+            }
+            func Unit() -> Box<T> {
+                return Box.New(T.Unit())
+            }
+        }
+
+        type Row<T> = []Box<T>
+
+        func Total<T: Shape>(xs: Row<T>) -> i64 {
+            var s: i64 = 0
+            for i in 0..xs.len {
+                s += xs[i].Area()
+            }
+            return s
+        }
+
+        func Same<T: Eq>(a: T, b: T) -> bool {
+            return a == b
+        }
+
+        """
+    let two = "pkg two\ntrait Other { func Name(self: &Self) -> str { return \"other\" } }\nimpl Other for i64 { }\nfunc Touch() { }\n"
+    let main = """
+        pkg main
+
+        import "example.com/app/lib"
+
+        struct Tile {
+            s: i64,
+        }
+
+        impl lib.Shape for Tile {
+            func Area(self: &Tile) -> i64 {
+                return self.s * self.s
+            }
+            func Unit() -> Tile {
+                return Tile.{ s: 1 }
+            }
+        }
+
+        type Pair<T> = [2]lib.Box<T>
+
+        func main() uses /io/stdout:wo {
+            var r = lib.Rect.Of(2, 3)
+            r.Grow()
+            println("{} {} {}", r.w, r.Area(), r.Name())
+            let t = Tile.{ s: 4 }
+            println("{} {}", t.Name(), lib.Box.New(t).Area())
+            let u: lib.Box<lib.Rect> = lib.Box.Unit()
+            let row: Pair<lib.Rect> = [u, lib.Box.New(r)]
+            println("{} {}", u.Area(), lib.Total(row[..]))
+            println("{}", lib.Same("a", "b"))
+        }
+
+        """
+    let dir = path("app/cmd")
+    if !save(path("app/lib/lib.kd"), lib) || !save(path("app/two/two.kd"), two) || !save(path("app/cmd/main.kd"), main) {
+        return false
+    }
+    if kuda("check", "", dir) != 0 || contains(text(), "KD") || !build(dir, "", "linux/amd64", "program") || !build(dir, "--mir=verify", "linux/amd64", "program-mir") || !build(dir, "", "darwin/arm64", "program-mac") {
+        eprintln("FAIL packages: [{}]", text())
+        return false
+    }
+    if runner != "" && (!build(dir, "", "linux/arm64", "program-arm") || !build(dir, "--mir", "linux/arm64", "program-arm-mir")) {
+        return false
+    }
+    if !expect("packages", 0, "12 36 shape\nshape 26\n11 57\nfalse\n") {
+        return false
+    }
+    // The nearest package wins between two traits, and an own block wins over
+    // both.
+    let near = "import \"example.com/app/two\"\ntrait Mine { func Name(self: &Self) -> str { return \"mine\" } }\nimpl Mine for i64 { }\nfunc main() uses /io/stdout:wo {\n    two.Touch()\n    let n: i64 = lib.Rect.Of(1, 1).w\n    println(\"{}\", n.Name())\n}\n"
+    if !save(path("app/cmd/main.kd"), cat("pkg main\nimport \"example.com/app/lib\"\n", near)) || !build(dir, "", "linux/amd64", "program") || !build(dir, "--mir=verify", "linux/amd64", "program-mir") || !same("the trait of the package", run(path("program"), made[0..0]), 0, "mine\n") {
+        return false
+    }
+    let square = "struct Sq { s: i64 }\n"
+    let empty = "func main() { lib.Rect.Of(1, 1).Grow() }\n"
+    if !inLibrary("two traits of two packages", "import \"example.com/app/two\"\nimpl lib.Shape for i64 { func Area(self: &i64) -> i64 { return *self }\nfunc Unit() -> i64 { return 1 } }\nfunc main() uses /io/stdout:wo { two.Touch()\nlet n: i64 = 4\nprintln(\"{}\", n.Name()) }\n", "KD2803", "the method Name can be that of trait lib.Shape or of trait two.Other") || !inLibrary("a function of an imported type", cat("impl lib.Rect { func Of(w: i64) -> i64 { return w } }\n", empty), "KD2803", "two declarations of Rect.Of") || !inLibrary("a method that the block lacks", cat(square, cat("impl lib.Shape for Sq { func Unit() -> Sq { return Sq.{ s: 1 } } }\n", empty)), "KD2801", "the impl block lacks the method Area of trait lib.Shape") || !inLibrary("a function that the block lacks", cat(square, cat("impl lib.Shape for Sq { func Area(self: &Sq) -> i64 { return self.s } }\n", empty)), "KD2801", "the impl block lacks the method Unit of trait lib.Shape") || !inLibrary("another signature", cat(square, cat("impl lib.Shape for Sq { func Area(self: &Sq) -> i64 { return self.s }\nfunc Unit() -> i64 { return 1 } }\n", empty)), "KD2805", "the method Unit does not match trait lib.Shape") || !inLibrary("a bound of a library", "struct P { x: i64 }\nfunc main() -> i32 {\n    let p = P.{ x: 1 }\n    if lib.Same(p, p) { return 1 }\n    return 0\n}\n", "main.kd:6", "type P does not satisfy trait bound Eq") {
+        return false
+    }
+    // A call of a deprecated function of a block is a warning.
+    if !save(path("app/cmd/main.kd"), "pkg main\nimport \"example.com/app/lib\"\nfunc main() -> i32 {\n    let r = lib.Rect.Make(2)\n    return r.Size() as i32\n}\n") || kuda("check", "", dir) != 0 || !contains(text(), "main.kd:4:22: KD7018 at byte 80: Rect.Make is deprecated: use Of") || !contains(text(), "main.kd:5:14: KD7018 at byte 101: Rect.Size is deprecated: use Area") {
+        eprintln("FAIL a deprecated function of a block: [{}]", text())
+        return false
+    }
+    println("PASS blocks, defaults, bounds and aliases of an imported package")
+    return true
+}
+
+// kuda test, kuda doc and kuda merge know the functions of a block.
+func tools() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        trait Shape {
+            func Area(self: &Self) -> i32
+            func Twice(self: &Self) -> i32 {
+                return self.Area() * 2
+            }
+            func Unit() -> Self
+        }
+
+        struct Rect {
+            w: i32,
+            h: i32,
+        }
+
+        impl Shape for Rect {
+            func Area(self: &Rect) -> i32 {
+                return self.w * self.h
+            }
+            func Unit() -> Rect {
+                return Rect.{ w: 1, h: 1 }
+            }
+        }
+
+        impl Rect {
+            func Square(n: i32) -> Self {
+                return Self.{ w: n, h: n }
+            }
+        }
+
+        impl Rect {
+            func Tall(self: &Rect) -> i32 {
+                return self.h + 9
+            }
+        }
+
+        type Row<T> = [2]T
+
+        func same<T: Eq>(a: T, b: T) -> bool {
+            return a == b
+        }
+
+        func main() -> i32 {
+            return 0
+        }
+
+        test "default" {
+            let r = Rect.{ w: 2, h: 3 }
+            assert(r.Twice() == 12)
+        }
+
+        test "square" {
+            let r = Rect.Square(3)
+            assert(r.h == 3)
+        }
+
+        test "tall" {
+            let r = Rect.{ w: 2, h: 3 }
+            assert(r.Tall() == 12)
+        }
+
+        test "unit" {
+            let r = Rect.Unit()
+            assert(r.h == 1)
+        }
+
+        test "alias" {
+            let b: Row<i32> = [1, 2]
+            assert(same(b[1], 2))
+        }
+
+        """
+    let src = path("program.kd")
+    if !save(src, source) || kuda("test", "--changed", src) != 0 || !contains(text(), "selected=5 skipped=0\n") || kuda("test", "--changed", src) != 0 || !contains(text(), "selected=0 skipped=5\n") {
+        eprintln("FAIL digests: [{}]", text())
+        return false
+    }
+    let from: [6]str = ["self.Area() * 2", "w: 1, h: 1", "w: n, h: n", "self.h + 9", "[2]T", "a == b"]
+    let to: [6]str = ["2 * self.Area()", "h: 1, w: 1", "h: n, w: n", "9 + self.h", "[1 + 1]T", "b == a"]
+    let runs: [6]str = ["selected=1 skipped=4\nPASS default\n", "selected=2 skipped=3\nPASS default\nPASS unit\n", "selected=1 skipped=4\nPASS square\n", "selected=1 skipped=4\nPASS tall\n", "selected=1 skipped=4\nPASS alias\n", "selected=1 skipped=4\nPASS alias\n"]
+    for i in 0..from.len {
+        let changed = save(src, replaced(source, from[i], to[i])) && kuda("test", "--changed", src) == 0 && contains(text(), runs[i])
+        if !changed {
+            eprintln("FAIL digests after a change of {}: [{}]", from[i], text())
+            return false
+        }
+        if !save(src, source) || kuda("test", "--changed", src) != 0 {
+            return false
+        }
+    }
+    let named: [7]str = ["-i", "PATH=", compiler, "test", "--fn", "Rect.Square", src]
+    if run("/usr/bin/env", named) != 0 || !contains(text(), "selected=1 skipped=4\nPASS square\n") {
+        eprintln("FAIL kuda test --fn: [{}]", text())
+        return false
+    }
+    if kuda("doc", "", src) != 0 || !contains(text(), "## `func` `Rect.Square`\n- Signature: `func Square(n: i32) -> Self`\n") || kuda("doc", "--json", src) != 0 || !contains(text(), "\"name\":\"Rect.Tall\"") {
+        eprintln("FAIL kuda doc: [{}]", text())
+        return false
+    }
+    // Two versions that change two blocks of one type.
+    let ours = path("ours.kd")
+    let theirs = path("theirs.kd")
+    let merged = path("merged.kd")
+    let merge: [10]str = ["-i", "PATH=", compiler, "merge", "--base", src, "-o", merged, ours, theirs]
+    if !save(ours, replaced(source, "self.h + 9", "self.h + 8")) || !save(theirs, replaced(source, "w: n, h: n", "w: n, h: n + 1")) || run("/usr/bin/env", merge) != 0 || kuda("fmt", "", merged) != 0 || !contains(text(), "self.h + 8") || !contains(text(), "h: n + 1") {
+        eprintln("FAIL kuda merge: [{}]", text())
+        return false
+    }
+    println("PASS kuda test --changed, kuda test --fn, kuda doc and kuda merge know the functions of a block")
+    return true
+}
+
+func enumBlocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // 1: impl blocks on a struct, an enum with data and a generic enum.
+        struct Rect {
+            w: i64,
+            h: i64,
+        }
+
+        impl Rect {
+            func Area(self: &Rect) -> i64 {
+                return self.w * self.h
+            }
+            func Square(side: i64) -> Self {
+                return Self.{ w: side, h: side }
+            }
+        }
+
+        enum Shape {
+            Dot,
+            Circle(i64),
+            Box {
+                w: i64,
+                h: i64,
+            },
+            Path([]i64, bool),
+        }
+
+        impl Shape {
+            func Area(self: &Shape) -> i64 {
+                return match *self {
+                    .Dot => 0,
+                    Shape.Circle(r) => 3 * r * r,
+                    Self.Box { w, h } => w * h,
+                    .Path(points, closed) => {
+                        var sum: i64 = 0
+                        for p in points {
+                            sum += p
+                        }
+                        if closed {
+                            sum * 2
+                        } else {
+                            sum
+                        }
+                    },
+                }
+            }
+            func Round(r: i64) -> Shape {
+                return Self.Circle(r)
+            }
+            func Flat(w: i64) -> Self {
+                return Self.Box.{ w: w, h: 1 }
+            }
+            func Nothing() -> Self {
+                return Self.Dot
+            }
+            func Grow(self: &mut Shape, by: i64) {
+                *self = match *self {
+                    .Dot => Self.Circle(by),
+                    .Circle(r) => Shape.Circle(r + by),
+                    .Box { w, h } => Self.Box.{ w: w + by, h: h + by },
+                    .Path(p, c) => Self.Path(p, !c),
+                }
+            }
+            func Kind(self: Shape) -> str {
+                return match self {
+                    .Dot => "dot",
+                    .Circle(r) if r > 9 => "big circle",
+                    .Circle(_) => "circle",
+                    .Box { w } if w == 1 => "column",
+                    _ => "other",
+                }
+            }
+            func Parse(text: str) -> !Shape {
+                if text == "" {
+                    fail 7
+                }
+                return Shape.Round(text.len as i64)
+            }
+        }
+
+        enum Opt<T> {
+            None,
+            Some(T),
+        }
+
+        impl<T> Opt<T> {
+            func Of(x: T) -> Opt<T> {
+                return Opt.Some(x)
+            }
+            func Empty() -> Self {
+                return Self.None
+            }
+            func Or(self: &Opt<T>, other: T) -> T {
+                return match *self {
+                    .Some(x) => x,
+                    .None => other,
+                }
+            }
+            func Has(self: Self) -> bool {
+                return match self {
+                    Self.Some(_) => true,
+                    Opt.None => false,
+                }
+            }
+            func Put(self: &mut Self, x: T) {
+                *self = Self.Some(x)
+            }
+            func With<U>(self: &Opt<T>, other: U) -> Pair<T, U> {
+                return match *self {
+                    .Some(x) => Pair.Both(x, other),
+                    .None => Pair.Right(other),
+                }
+            }
+        }
+
+        enum Pair<A, B> {
+            Left(A),
+            Right(B),
+            Both(A, B),
+        }
+
+        impl<A, B> Pair<A, B> {
+            func Swap(self: &Pair<A, B>) -> Pair<B, A> {
+                return match *self {
+                    .Left(a) => .Right(a),
+                    .Right(b) => .Left(b),
+                    .Both(a, b) => .Both(b, a),
+                }
+            }
+        }
+
+        impl Pair<i64, i64> {
+            func Sum(self: &Pair<i64, i64>) -> i64 {
+                return match *self {
+                    .Left(a) => a,
+                    .Right(b) => b,
+                    .Both(a, b) => a + b,
+                }
+            }
+        }
+
+        func show(name: str, s: Shape) uses /io/stdout:wo {
+            println("{name} {} {}", s.Area(), s.Kind())
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{} {}", Rect.Square(4).Area(), Rect.{ w: 2, h: 3 }.Area())
+            show("round", Shape.Round(3))
+            show("flat", Shape.Flat(6))
+            show("nothing", Shape.Nothing())
+            show("circle", Shape.Circle(10))
+            let points: [3]i64 = [4, 5, 6]
+            var s: Shape = .Path(points[..], true)
+            show("path", s)
+            s.Grow(1)
+            show("open", s)
+            s = Shape.Box.{ w: 0, h: 4 }
+            s.Grow(1)
+            show("box", s)
+            show("parsed", Shape.Parse("abcd") ?? Shape.Dot)
+            println("{}", Shape.Parse("").err)
+            var a: Opt<i64> = Opt.Of(40)
+            println("{} {}", a.Or(1), a.Has())
+            a = Opt.Empty()
+            println("{} {}", a.Or(1), a.Has())
+            a.Put(9)
+            println("{}", a.Or(1))
+            let t = Opt.Of("text")
+            println("{}", t.Or("none"))
+            let p = t.With(5u8).Swap()
+            match p {
+                .Both(n, word) => println("{n} {word}"),
+                _ => println("wrong"),
+            }
+            let q: Pair<i64, i64> = .Both(20, 22)
+            println("{} {}", q.Sum(), q.Swap().Sum())
+            let r: Pair<i64, i64> = a.With(1)
+            println("{}", r.Sum())
+            return 0
+        }
+        """
+    return prints("blocks on an enum with data and on a generic enum", source, """
+        16 6
+        round 27 circle
+        flat 6 other
+        nothing 0 dot
+        circle 300 big circle
+        path 30 other
+        open 15 other
+        box 5 column
+        parsed 48 circle
+        7
+        40 true
+        1 false
+        9
+        text
+        5 text
+        42 42
+        10
+        """)
+}
+
+func tupleBlocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // 2: methods of a block that return and take tuples.
+        struct Span {
+            from: i64,
+            to: i64,
+        }
+
+        impl Span {
+            func Ends(self: &Span) -> (i64, i64) {
+                return (self.from, self.to)
+            }
+            func Of(ends: (i64, i64)) -> Self {
+                let (a, b) = ends
+                return Self.{ from: a, to: b }
+            }
+            func Named(self: &Self, name: str) -> (str, (i64, i64)) {
+                return (name, self.Ends())
+            }
+            func Shift(self: &mut Self, by: (i64, i64)) -> bool {
+                let (a, b) = by
+                self.from += a
+                self.to += b
+                return self.from < self.to
+            }
+            func Read(text: str) -> !(Span, usize) {
+                if text.len < 2 {
+                    fail 5
+                }
+                return (Span.Of((1, text.len as i64)), text.len)
+            }
+        }
+
+        enum Tree {
+            Leaf((i64, str)),
+            Node(i64, i64),
+        }
+
+        impl Tree {
+            func Split(self: &Tree) -> (i64, str) {
+                return match *self {
+                    .Leaf(p) => p,
+                    .Node(a, b) => (a + b, "node"),
+                }
+            }
+            func Leaf2(p: (i64, str)) -> Tree {
+                return Self.Leaf(p)
+            }
+        }
+
+        struct Box<T> {
+            v: T,
+        }
+
+        impl<T> Box<T> {
+            func New(v: T) -> Box<T> {
+                return Box.{ v: v }
+            }
+            func Twice(self: &Box<T>) -> (T, T) {
+                return (self.v, self.v)
+            }
+            func With<U>(self: &Box<T>, o: (U, U)) -> (T, U) {
+                let (_, u) = o
+                return (self.v, u)
+            }
+        }
+
+        // A block for a tuple type, and one with a trait.
+        trait Total {
+            func Total(self: &Self) -> i64
+            func Double(self: &Self) -> i64 {
+                return self.Total() * 2
+            }
+        }
+
+        impl Total for (i64, i64) {
+            func Total(self: &(i64, i64)) -> i64 {
+                let (a, b) = *self
+                return a + b
+            }
+        }
+
+        func total<T: Total>(x: T) -> i64 {
+            return x.Double()
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var s = Span.Of((3, 9))
+            let (a, b) = s.Ends()
+            println("{a} {b}")
+            let (name, ends) = s.Named("span")
+            let (_, to) = ends
+            println("{name} {to}")
+            println("{} {} {}", s.Shift((10, 1)), s.from, s.to)
+            match Span.Read("hello") {
+                .Ok(got) => {
+                    let (span, n) = got
+                    println("{} {n}", span.to)
+                },
+                _ => println("wrong"),
+            }
+            println("{}", Span.Read("x").err)
+            let t = Tree.Leaf2((8, "leaf"))
+            let (n, word) = t.Split()
+            let (m, other) = Tree.Node(1, 2).Split()
+            println("{n} {word} {m} {other}")
+            // A tuple as a type argument.
+            let c = Box.New((7, "seven"))
+            let (x, y) = c.Twice()
+            let (x1, _) = x
+            let (_, y2) = y
+            println("{x1} {y2}")
+            let (v, u) = Box.New(4u8).With(("p", "q"))
+            println("{v} {u}")
+            let d: Box<(u8, (bool, str))> = Box.New((200, (true, "in")))
+            let (e, f) = d.v
+            let (g, h) = f
+            println("{e} {g} {h}")
+            println("{}", total((20i64, 1i64)))
+            return 0
+        }
+        """
+    return prints("blocks with tuples and a block for a tuple type", source, """
+        3 9
+        span 9
+        false 13 10
+        5 5
+        5
+        8 leaf 3 node
+        7 seven
+        4 q
+        200 true in
+        42
+        """)
+}
+
+func manyParameters() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // 5: three and sixteen type parameters.
+        struct Three<A, B, C> {
+            a: A,
+            b: B,
+            c: C,
+        }
+
+        impl<A, B, C> Three<A, B, C> {
+            func Turn(self: &Three<A, B, C>) -> Three<C, A, B> {
+                return Three.{ a: self.c, b: self.a, c: self.b }
+            }
+            func Parts(self: &Self) -> (A, B, C) {
+                return (self.a, self.b, self.c)
+            }
+        }
+
+        enum Any3<A, B, C> {
+            First(A),
+            Second(B),
+            Third {
+                c: C,
+                n: u8,
+            },
+        }
+
+        impl<A, B, C> Any3<A, B, C> {
+            func Kind(self: &Any3<A, B, C>) -> str {
+                return match *self {
+                    .First(_) => "first",
+                    .Second(_) => "second",
+                    .Third { n } if n > 1 => "third, many",
+                    .Third { c, n } => "third",
+                }
+            }
+            func Turn(self: &Self) -> Any3<B, C, A> {
+                return match *self {
+                    .First(a) => .Third.{ c: a, n: 1 },
+                    .Second(b) => .First(b),
+                    .Third { c } => .Second(c),
+                }
+            }
+        }
+
+        func pick<A, B, C>(a: A, b: B, c: C, n: i64) -> Any3<A, B, C> {
+            return match n {
+                0 => .First(a),
+                1 => .Second(b),
+                _ => .Third.{ c: c, n: n as u8 },
+            }
+        }
+
+        enum Wide<A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P> {
+            None,
+            Ends(A, P),
+            Middle {
+                h: H,
+                i: I,
+            },
+            All(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P),
+        }
+
+        struct Wide16<A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, const P: usize> {
+            a: A,
+            o: O,
+            p: [P]u8,
+        }
+
+        func size<A, B, C>(x: &Any3<A, B, C>) -> usize {
+            return @sizeof(Any3<A, B, C>)
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let t: Three<u8, str, f64> = Three.{ a: 1, b: "b", c: 2.5 }
+            let u = t.Turn()
+            println("{} {} {}", u.a, u.b, u.c)
+            let (x, y, z) = u.Turn().Parts()
+            println("{x} {y} {z}")
+            for n in 0i64..4 {
+                let v = pick(7u16, "seven", 7.5, n)
+                println("{} {}", v.Kind(), v.Turn().Kind())
+            }
+            let v = pick(7u16, "seven", true, 1)
+            match v.Turn() {
+                .First(s) => println("{s}"),
+                _ => println("wrong"),
+            }
+            let w: Wide<u8, u16, u32, u64, i8, i16, i32, i64, str, bool, f32, f64, usize, (u8, str), [2]u8, i64> = .Ends(3, -4)
+            match w {
+                .Ends(a, p) => println("{a} {p}"),
+                _ => println("wrong"),
+            }
+            let all: Wide<u8, u16, u32, u64, i8, i16, i32, i64, str, bool, f32, f64, usize, (u8, str), [2]u8, i64> = .All(1, 2, 3, 4, 5, 6, 7, 8, "nine", true, 11.5, 12.5, 13, (14, "xiv"), [15, 16], -16)
+            match all {
+                .All(a, _, _, d, _, _, _, h, i, _, k, _, _, n, o, p) => {
+                    let (n1, n2) = n
+                    println("{a} {d} {h} {i} {k} {n1} {n2} {} {p}", o[1])
+                },
+                _ => println("wrong"),
+            }
+            let s: Wide16<u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, str, 3> = Wide16.{ a: 9, o: "oh", p: [1, 2, 3] }
+            println("{} {} {}", s.a, s.o, s.p.len)
+            return 0
+        }
+        """
+    return prints("enums with three and with sixteen type parameters", source, """
+        2.500000 1 b
+        b 2.500000 1
+        first third
+        second first
+        third, many second
+        third, many second
+        seven
+        3 -4
+        1 4 8 nine 11.500000 14 xiv 16 -16
+        9 oh 3
+        """)
+}
+
+func aliasedEnums() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // Literals of a generic alias inside a tuple, and calls through aliases.
+        struct Two<A, B> {
+            a: A,
+            b: B,
+        }
+
+        impl<A, B> Two<A, B> {
+            func Of(a: A, b: B) -> Two<A, B> {
+                return Two.{ a: a, b: b }
+            }
+        }
+
+        enum Opt<T> {
+            None,
+            Some(T),
+        }
+
+        impl<T> Opt<T> {
+            func Of(x: T) -> Self {
+                return Self.Some(x)
+            }
+            func Or(self: Self, y: T) -> T {
+                return match self {
+                    .Some(x) => x,
+                    _ => y,
+                }
+            }
+        }
+
+        type Row<K, V> = Two<K, (V, V)>
+
+        type Ints = Two<i64, i64>
+
+        type Maybe<T> = Opt<T>
+
+        type MaybeInt = Maybe<i64>
+
+        func rowOf<K, V>(k: K, a: V, b: V) -> Row<K, V> {
+            return Row.{ a: k, b: (a, b) }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let (r, n) = (rowOf(1u8, "x", "y"), 2)
+            let (_, y) = r.b
+            println("{} {y} {n}", r.a)
+            let (i, m) = (Ints.Of(3, 4), Maybe.Of(5u8))
+            println("{} {} {}", i.a, i.b, m.Or(0))
+            let k: MaybeInt = MaybeInt.Of(9)
+            println("{} {}", k.Or(0), MaybeInt.Some(8).Or(1))
+            let q: Row<i64, bool> = Row.{ a: 7, b: (true, false) }
+            let (t, f) = q.b
+            println("{} {t} {f}", q.a)
+            let w: ?Maybe<i64> = some(Maybe.Some(11))
+            let v: Maybe<i64> = w ?? Maybe.None
+            println("{}", v.Or(0))
+            return 0
+        }
+        """
+    return prints("aliases of generic enums and of tuples", source, """
+        1 y 2
+        3 4 5
+        9 8
+        7 true false
+        11
+        """)
+}
+
+func blockErrors() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // Blocks on an enum that is also an error.
+        enum Fault {
+            Empty,
+            Bad(i64),
+            At {
+                line: i64,
+                what: str,
+            },
+        }
+
+        impl Fault {
+            func New(n: i64) -> Fault {
+                return Self.Bad(n)
+            }
+            func Text(self: &Fault) -> str {
+                return match *self {
+                    .Empty => "empty",
+                    .Bad(_) => "bad",
+                    .At { what } => what,
+                }
+            }
+            func Check(n: i64) -> i64 ! Fault {
+                if n == 0 {
+                    fail Self.Empty
+                }
+                if n < 0 {
+                    fail Self.Bad(n)
+                }
+                if n > 100 {
+                    let f = Self.At.{ line: n, what: "large" }
+                    fail f
+                }
+                if n > 90 {
+                    fail Self.New(n)
+                }
+                if n > 50 {
+                    fail Fault.New(n)
+                }
+                return n * 2
+            }
+        }
+
+        enum Plain {
+            Zero,
+            One,
+            Two,
+        }
+
+        impl Plain {
+            func Of(n: i64) -> Plain {
+                if n > 1 {
+                    return Self.Two
+                }
+                return Self.One
+            }
+            func Make(n: i64) -> !Plain {
+                return Plain.Of(n)
+            }
+            func Test(n: i64) -> i64 ! (Plain | Fault) {
+                if n == 0 {
+                    fail Self.Zero
+                }
+                if n == 1 {
+                    fail Plain.Of(2)
+                }
+                if n == 2 {
+                    fail Fault.New(6)
+                }
+                return Fault.Check(n)?
+            }
+            func Name(n: i64) -> str {
+                return match Self.Test(n) {
+                    .Ok(_) => "ok",
+                    Self.Zero => "zero",
+                    Plain.One => "one",
+                    Self.Two => "two",
+                    Fault.Bad(_) => "bad",
+                    Fault.At { what } => what,
+                    Fault.Empty => "empty",
+                }
+            }
+        }
+
+        struct Reader {
+            n: i64,
+        }
+
+        impl Reader {
+            func Next(self: &mut Reader) -> i64 ! Fault {
+                self.n += 60
+                return Fault.Check(self.n)?
+            }
+        }
+
+        func show(n: i64) uses /io/stdout:wo {
+            match Fault.Check(n) {
+                .Ok(v) => println("ok {v}"),
+                Fault.Empty => println("empty"),
+                Fault.Bad(b) => println("bad {b}"),
+                Fault.At { line, what } => println("{what} {line}"),
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            show(4)
+            show(0)
+            show(-3)
+            show(200)
+            show(70)
+            show(95)
+            println("{} {} {} {} {} {}", Plain.Name(0), Plain.Name(1), Plain.Name(2), Plain.Name(3), Plain.Name(99), Plain.Name(500))
+            var r = Reader.{ n: -30 }
+            println("{}", r.Next() ?? -1)
+            println("{}", r.Next() ?? -1)
+            println("{} {}", Fault.New(1).Text(), Fault.At.{ line: 1, what: "w" }.Text())
+            return 0
+        }
+        """
+    return prints("blocks on an enum that is an error", source, """
+        ok 8
+        empty
+        bad -3
+        large 200
+        bad 70
+        bad 95
+        zero two bad ok bad large
+        60
+        -1
+        bad w
+        """)
+}
+
+func layouts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // The layouts of plain types run while a generic type is read. Its own type
+        // parameters must keep their meaning.
+        struct Top {
+            o: Outer<i64>,
+            e: Case<i64, u16>,
+        }
+
+        struct Outer<T> {
+            a: Plain,
+            b: T,
+            c: Other,
+            d: T,
+        }
+
+        enum Case<T, U> {
+            None,
+            One(Plain, T),
+            Two(Other, U, T),
+        }
+
+        struct Plain {
+            c: Box<u8>,
+        }
+
+        enum Other {
+            Zero,
+            Held(Wide<bool, u8, u16>),
+        }
+
+        struct Box<T> {
+            v: T,
+        }
+
+        struct Wide<T, U, V> {
+            t: T,
+            u: U,
+            v: V,
+        }
+
+        enum Fault {
+            Bad(Late<u8>),
+            Worse,
+        }
+
+        struct Late<T> {
+            v: T,
+        }
+
+        impl<T> Outer<T> {
+            func Sum(self: &Outer<T>, x: T) -> !(T, T) {
+                if false {
+                    fail 1
+                }
+                return (self.b, x)
+            }
+            func Try(self: &Outer<T>, x: T) -> T ! Fault {
+                if self.a.c.v == 0 {
+                    fail Fault.Bad(Late.{ v: 3 })
+                }
+                let y: T = x
+                return y
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var t: Top
+            t.o.b = 70000
+            t.o.d = -5000000000
+            t.e = .Two(Other.Held(Wide.{ t: true, u: 200, v: 60000 }), 65535, 1 << 40)
+            println("{} {} {}", t.o.b, t.o.d, @sizeof(Top))
+            match t.e {
+                .Two(o, u, n) => {
+                    println("{u} {n}")
+                    match o {
+                        .Held(w) => println("{} {} {}", w.t, w.u, w.v),
+                        _ => println("wrong"),
+                    }
+                },
+                _ => println("wrong"),
+            }
+            let (a, b) = t.o.Sum(80000) ?? (0, 0)
+            println("{a} {b}")
+            match t.o.Try(90000) {
+                .Ok(v) => println("{v}"),
+                Fault.Bad(l) => println("bad {}", l.v),
+                Fault.Worse => println("worse"),
+            }
+            t.o.a.c.v = 1
+            match t.o.Try(90000) {
+                .Ok(v) => println("{v}"),
+                _ => println("wrong"),
+            }
+            return 0
+        }
+        """
+    return prints("the type parameters of a generic type during a layout", source, """
+        70000 -5000000000 64
+        65535 1099511627776
+        true 200 60000
+        70000 80000
+        bad 3
+        90000
+        """)
+}
+
+func lineStarts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg main
+
+        // A `(` that starts a line is a value of its own.
+        enum Color {
+            Red,
+            Green,
+        }
+
+        enum Shape {
+            Dot,
+            Circle(i64),
+        }
+
+        impl Color {
+            func Pair(self: Color, n: i64) -> (Color, i64) {
+                return match n {
+                    0 => {
+                        let c = Self.Green
+                        (c, 10)
+                    },
+                    1 => {
+                        let c = Color.Red
+                        (c, 11)
+                    },
+                    _ => {
+                        let c = self
+                        (c, n)
+                    },
+                }
+            }
+            func Of(n: i64) -> Color {
+                if n == 0 {
+                    return Self.Red
+                }
+                return .Green
+            }
+        }
+
+        impl Shape {
+            func Pair(n: i64) -> (Shape, i64) {
+                return match n {
+                    0 => {
+                        let c = Self.Circle(4)
+                        (c, 10)
+                    },
+                    _ => {
+                        let c = Shape.Circle(5)
+                        (c, n)
+                    },
+                }
+            }
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            for n in 0i64..3 {
+                let (c, k) = Color.Of(1).Pair(n)
+                println("{} {k}", c as u32)
+            }
+            let (s, k) = Shape.Pair(0)
+            match s {
+                .Circle(r) => println("{r} {k}"),
+                .Dot => println("dot"),
+            }
+            let r = match k {
+                10 => {
+                    let _ = Color.Of(0)
+                    (1, 2)
+                },
+                _ => (3, 4),
+            }
+            let (a, b) = r
+            println("{a} {b}")
+            return 0
+        }
+        """
+    return prints("a ( that starts a line after a value of a block", source, """
+        1 10
+        0 11
+        1 2
+        4 10
+        1 2
+        """)
+}
+
+func wrongEnums() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var ok = true
+    ok = refused("Eq of a tuple", "func same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 {\n    if same((1, 2), (1, 2)) { return 1 }\n    return 0\n}\n", "KD2802", "does not satisfy trait bound Eq") && ok
+    ok = refused("Eq of an enum with data", "enum S { Dot, C(i64) }\nfunc same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 {\n    if same(S.C(1), S.Dot) { return 1 }\n    return 0\n}\n", "KD2802", "type S does not satisfy trait bound Eq") && ok
+    ok = refused("Ord of an enum with data", "enum S { Dot, C(i64) }\nstruct Range<T: Ord> { lo: T, hi: T }\nfunc main() -> i32 {\n    let r: Range<S> = Range.{ lo: .Dot, hi: .Dot }\n    return 0\n}\n", "KD2802", "type S does not satisfy trait bound Ord") && ok
+    ok = refused("Eq of a generic enum", "enum Opt<T> { None, Some(T) }\nfunc same<T: Eq>(a: T, b: T) -> bool { return a == b }\nfunc main() -> i32 {\n    let a: Opt<i64> = .None\n    if same(a, a) { return 1 }\n    return 0\n}\n", "KD2802", "does not satisfy trait bound Eq") && ok
+    ok = refused("a function with the name of a variant", "enum S { Dot, C(i64) }\nimpl S {\n    func C(n: i64) -> S { return .Dot }\n}\nfunc main() -> i32 { return 0 }\n", "KD2803", "S has a variant C") && ok
+    ok = refused("a default with the name of a variant", "enum S { Dot, C(i64) }\ntrait T { func C(n: i64) -> i64 { return n } }\nimpl T for S {}\nfunc main() -> i32 { return 0 }\n", "KD2803", "S has a variant C") && ok
+    ok = refused("no such variant or function", "enum S { Dot, C(i64) }\nimpl S { func New() -> S { return .Dot } }\nfunc main() -> i32 {\n    let s = S.Neu()\n    return 0\n}\n", "KD2302", "") && ok
+    ok = refused("no such variant of Self", "enum S { Dot, C(i64) }\nimpl S { func New() -> S { return Self.D(1) } }\nfunc main() -> i32 { let s = S.New()\n    return 0 }\n", "KD2302", "") && ok
+    ok = refused("too much data through Self", "enum S { Dot, C(i64) }\nimpl S { func New() -> S { return Self.C(1, 2) } }\nfunc main() -> i32 { let s = S.New()\n    return 0 }\n", "KD2040", "") && ok
+    ok = refused("a missing arm through Self", "enum Opt<T> { None, Some(T) }\nimpl<T> Opt<T> { func Has(self: &Self) -> bool { return match *self { Self.Some(_) => true, } } }\nfunc main() -> i32 { let a: Opt<i64> = .None\n    if a.Has() { return 1 }\n    return 0 }\n", "KD2301", "") && ok
+    ok = refused("an enum method that lacks", "enum S { Dot, C(i64) }\ntrait Sized {\n    func Size(self: &Self) -> i64\n    func Name(self: &Self) -> str { return \"x\" }\n}\nimpl Sized for S {\n    func Name(self: &S) -> str { return \"s\" }\n}\nfunc main() -> i32 { return 0 }\n", "KD2801", "") && ok
+    ok = refused("another tuple than the trait", "enum S { Dot, C(i64) }\ntrait T { func Pair(self: &Self) -> (i64, Self) }\nimpl T for S { func Pair(self: &S) -> (S, i64) { return (.Dot, 1) } }\nfunc main() -> i32 { return 0 }\n", "KD2805", "") && ok
+    ok = refused("an error of another enum", "enum A { X, Y(i64) }\nenum B { Z }\nimpl A { func New(n: i64) -> A { return Self.Y(n) } }\nfunc f() -> i64 ! B { fail A.New(3) }\nfunc main() -> i32 { return (f() ?? 0) as i32 }\n", "KD3210", "") && ok
+    ok = refused("an unknown error through Self", "enum A { X, Y(i64) }\nimpl A { func New(n: i64) -> i64 ! A { fail Self.Q(n) } }\nfunc main() -> i32 { return (A.New(1) ?? 0) as i32 }\n", "KD3210", "") && ok
+    ok = refused("an error without its data", "enum A { X, Y(i64) }\nimpl A { func New(n: i64) -> i64 ! A { fail Self.Y } }\nfunc main() -> i32 { return (A.New(1) ?? 0) as i32 }\n", "KD3210", "") && ok
+    if ok {
+        println("PASS the rules of a block hold for enums with data, generic enums and tuples")
+    }
+    return ok
+}
+
+// kuda verify and @constant_time must find the function that the program calls,
+// not one with the same name in another block.
+func sameNames() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("program.kd")
+    let rules = path("program.protocol")
+    let verify: [8]str = ["-i", "PATH=", compiler, "verify", "--json", "--protocol", rules, src]
+    let model = "check main.publish\nargs main.persist n\n0 ok.main.persist 1\n1 set.shown=n 2\n2 return 2\n"
+    let before = "pkg main\nvar shown: usize\nstruct Fake { n: usize }\nimpl Fake { func persist(n: usize) ! { if n == 3 { fail 1 } } }\nfunc persist(n: usize) ! { if n == 0 { fail 1 } }\nfunc publish(n: usize) ! {\n    "
+    let after = "(n)?\n    shown = n\n}\nfunc main() ! { publish(1)? }\n"
+    if !save(rules, model) || !save(src, cat(before, cat("persist", after))) || run("/usr/bin/env", verify) != 0 || !contains(text(), "\"ok\":true") {
+        eprintln("FAIL kuda verify of the free function: [{}]", text())
+        return false
+    }
+    if !save(src, cat(before, cat("Fake.persist", after))) || run("/usr/bin/env", verify) == 0 || !contains(text(), "forbidden transition") {
+        eprintln("FAIL kuda verify of the function of a block: [{}]", text())
+        return false
+    }
+    let helpers = "var log: [8]u64\nstruct A { a: u64 }\nstruct B { a: u64 }\nimpl A { func Helper(a: u64) -> u64 {\n for i in 0..log.len { log[i] += 1 }\n return a } }\nimpl B { func Helper(a: u64) -> u64 {\n for i in 0..log.len { log[i] += 1 }\n if a > 3 { log[1] = 1\n return 1 }\n return 0 } }\n@constant_time\nfunc sel(a: u64) -> u64 {\n for i in 0..log.len { log[i] += 1 }\n return A.Helper(2) + "
+    if !refused("a secret branch in the second Helper", cat(helpers, "B.Helper(a) }\nfunc main() -> i32 { return sel(4) as i32 }\n"), "KD4401", "") {
+        return false
+    }
+    println("PASS kuda verify and @constant_time tell apart functions with one name")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return ownBlocks() && defaults() && bounds() && parameters() && nested() && results() && early() && precedence() && traps() && oneName() && unmetBounds() && wrongBlocks() && unsupported() && packages() && tools() && enumBlocks() && tupleBlocks() && manyParameters() && aliasedEnums() && blockErrors() && layouts() && lineStarts() && wrongEnums() && sameNames()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_generic path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-generic.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    if !ok {
+        eprintln("FAIL generic suite")
+    }
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

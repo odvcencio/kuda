@@ -163,6 +163,51 @@ func TotalBytes<T: Measurable>(items: []T) -> usize {
 }
 ```
 
+### Impl blocks, defaults and functions of a type
+
+An `impl` block without a trait declares the methods of a type together. A
+function without `self` belongs to the type. A method with a body in a trait is
+the default for each `impl` that does not give it.
+
+```kuda
+pkg blocks_demo
+
+trait Shape {
+    func Area(self: &Self) -> i64
+    func Unit() -> Self
+    func Twice(self: &Self) -> i64 {
+        return self.Area() * 2
+    }
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Rect {
+    func Square(side: i64) -> Self {
+        return Self.{ w: side, h: side }
+    }
+}
+
+impl Shape for Rect {
+    func Area(self: &Rect) -> i64 {
+        return self.w * self.h
+    }
+    func Unit() -> Rect {
+        return Rect.Square(1)
+    }
+}
+
+func UnitArea<T: Shape>(like: &T) -> i64 {
+    return T.Unit().Twice()
+}
+```
+
+The bounds `T: Eq` and `T: Ord` need no `impl`. They allow `==` and `<` on
+values of `T`, and a type without the operator stops the build with `KD2802`.
+
 ### Trait Diagnostics and Coherence
 
 | Code | Meaning |
@@ -175,7 +220,7 @@ func TotalBytes<T: Measurable>(items: []T) -> usize {
 | `KD2907` | 32-bit generic layout overflow |
 | `KD2801` | Missing required trait method |
 | `KD2802` | Unsatisfied trait bound at generic call site |
-| `KD2803` | Ambiguous lexically imported `impl` witness |
+| `KD2803` | Name that a type has twice, or ambiguous `impl` witness |
 | `KD2804` | Overlapping or invalid `@specialize` impl |
 
 Use `@specialize` only when refining a generic `impl` for a narrower concrete type without creating overlapping ambiguity.

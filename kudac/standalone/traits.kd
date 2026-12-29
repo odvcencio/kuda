@@ -6,15 +6,17 @@ pkg main
 //
 // `impl Key for u64 { func bits(self: &u64) -> u64 { ... } }` declares bits
 // as a method whose receiver is its first parameter. The receiver and the
-// start of such a declaration are the same token.
+// parameter list of such a declaration are the same token.
 struct Impl {
     ns: usize,
-    iface: usize, // the token of the trait
+    params: usize, // its first type parameter, or 0
+    iface: usize, // the token of the trait, or 0 for a block without one
     target: usize, // the token of the type
     first: usize, // its methods are the declarations first..last
     last: usize,
     of: usize, // the declaration of the trait
-    ty: usize,
+    ty: usize, // 0 for a block with type parameters
+    head: usize, // the struct or enum of the type
 }
 
 var impls: [4096]Impl
@@ -97,44 +99,66 @@ func traitDecl() {
     decls[d].body = pos
     let end = tokens[pos].mate
     need("{")
+    inTrait = d
     while pos < end {
         if take(";") {
             continue
         }
+        let from = pos
         while take("@") {
             ident()
             if is("(") {
                 skipGroup()
             }
         }
+        unprovenPromise(from, pos)
         need("func")
         ident()
         selfList()
         skipGroup()
-        while pos < end && !is("func") && !is("@") {
-            if is("{") {
-                problem("a default method in a trait")
-            }
-            pos += 1
+        while pos < end && !is("{") && !is(";") && !is("@") && !(is("func") && tokens[pos + 1].kind == 1) {
+            passSignature()
+        }
+        if is("{") {
+            pos = from
+            scanDecl()
         }
     }
+    inTrait = 0
     pos = end + 1
 }
 
-// The parameter list of a function in a trait or an impl block, which starts
-// with self.
-func selfList() -> usize {
-    if is("<") {
-        problem("a trait method with type parameters")
+// One step over what follows the parameters of a function. The brace in
+// `G<u8, {N + 1}>` does not start a body.
+func passSignature() {
+    let list = is("<") || is(",")
+    pos += 1
+    if list && is("{") {
+        skipGroup()
     }
-    var at = pos + 1
+}
+
+// The parameter list of a function in a trait or an impl block if the list
+// starts with self, or 0.
+func selfList() -> usize {
+    let start = pos
+    if is("<") {
+        if inTrait != 0 || impls[inImpl].iface != 0 {
+            problem("a trait method with type parameters")
+        }
+        skipTypes()
+        pos += 1
+    }
+    let list = pos
+    pos = start
+    var at = list + 1
     if tokens[at].word == "mut" {
         at += 1
     }
-    if !is("(") || tokens[at].word != "self" {
-        problem("a trait function without self")
+    if tokens[at].word != "self" || tokens[at + 1].word != ":" {
+        return 0
     }
-    return pos
+    return list
 }
 
 func implDecl() {
@@ -143,23 +167,25 @@ func implDecl() {
             errorAt(i, "@specialize on an impl block")
         }
     }
-    let at = pos
     pos += 1
-    if is("<") {
-        problem("an impl block with type parameters")
+    var params: usize = 0
+    if take("<") {
+        params = passParameters("an impl block")
     }
     if implCount + 1 == impls.len {
         full(pos, implCount, "impl blocks")
     }
     implCount += 1
     let i = implCount
-    impls[i] = Impl.{ ns: namespace, iface: pos }
+    impls[i] = Impl.{ ns: namespace, params: params, target: pos }
     passType()
-    if !take("for") {
-        errorAt(at, "an impl block without a trait")
+    if take("for") {
+        impls[i].iface = impls[i].target
+        impls[i].target = pos
+        passType()
+    } else {
+        ownBlocks = true
     }
-    impls[i].target = pos
-    passType()
     let end = tokens[pos].mate
     need("{")
     impls[i].first = ndecl + 1
@@ -178,22 +204,60 @@ func implDecl() {
 func readImpls() {
     for i in 1..implCount + 1 {
         namespace = impls[i].ns
-        pos = impls[i].iface
-        let d = traitHere()
-        pos = impls[i].target
-        let t = readType()
-        impls[i].of = d
-        impls[i].ty = t
-        for j in 1..i {
-            if impls[j].of == d && impls[j].ty == t && !sameMethods(i, j) {
-                twoImpls(i, j)
+        if impls[i].iface != 0 {
+            pos = impls[i].iface
+            impls[i].of = traitHere()
+            if decls[impls[i].of].ns == 0 {
+                errorAt(impls[i].iface, join("an impl block for ", tokens[impls[i].iface].word, ", a bound that the language answers"))
             }
         }
-        let open = decls[d].body
-        for m in open + 1..tokens[open].mate {
-            if mark(m) == "func" {
-                implements(i, d, m + 1)
+        if impls[i].params == 0 {
+            pos = impls[i].target
+            impls[i].ty = readType()
+            impls[i].head = types[impls[i].ty].decl
+        }
+    }
+    for i in 1..implCount + 1 {
+        shapeBlock(i)
+        selfForm(i)
+        namespace = impls[i].ns
+        let d = impls[i].of
+        if d != 0 {
+            oneImpl(i)
+            let open = decls[d].body
+            var m = open + 1
+            while m < tokens[open].mate {
+                if mark(m) == "{" {
+                    m = tokens[m].mate
+                } else if mark(m) == "func" && tokens[m + 1].kind == 1 {
+                    implements(i, d, m + 1)
+                }
+                m += 1
             }
+        }
+        ownNames(i)
+        dropShapes(i)
+    }
+    answerBounds()
+}
+
+// A type can have one impl block of a trait. Of two blocks with type
+// parameters, each is matched against the shape of the other.
+func oneImpl(i: usize) {
+    var found: [TypeLimit]usize
+    for j in 1..implCount + 1 {
+        if j == i || impls[j].of != impls[i].of {
+            continue
+        }
+        if impls[j].params != 0 {
+            if blockArguments(j, impls[i].ty, found) {
+                if i < j {
+                    twoImpls(j, i)
+                }
+                twoImpls(i, j)
+            }
+        } else if j < i && impls[j].ty == impls[i].ty && !sameMethods(i, j) {
+            twoImpls(i, j)
         }
     }
 }
@@ -201,8 +265,12 @@ func readImpls() {
 func traitHere() -> usize {
     let at = pos
     let d = qualified(namespace, ident())
-    // The checker accepts a bound such as Eq that no package declares.
+    // The checker accepts a bound that no package declares.
     if d == 0 && pos == at + 1 && !is(".") {
+        let bound = languageBound(tokens[at].word)
+        if bound != 0 {
+            return bound
+        }
         errorAt(at, join("the trait ", tokens[at].word, ", which this package does not declare"))
     }
     if decls[d].kind != Trait {
@@ -220,20 +288,33 @@ func implements(i: usize, d: usize, m: usize) {
         }
     }
     let at = impls[i].target
+    if found == 0 && defaultOf(d, m) {
+        if !takesSelf(m + 1) {
+            variantNamed(i, m)
+        }
+        return
+    }
     if found == 0 {
         errorAt(at, join("KD2801 the impl block lacks the method ", tokens[m].word, join(" of trait ", traitName(d), "")))
     }
     // Read both signatures. In the trait, Self is the type of the impl.
-    let ns = namespace
+    let ns = impls[i].ns
+    namespace = ns
     var a = m + 1
     var b = decls[found].start
     let endA = tokens[a].mate
     let endB = tokens[b].mate
-    var same = true
+    var same = takesSelf(a) == takesSelf(b)
+    if endA == a + 1 {
+        a = endA
+    }
+    if endB == b + 1 {
+        b = endB
+    }
     while same && a < endA && b < endB {
         let left = traitType(a + 1, impls[i].ty, decls[d].ns)
         a = pos
-        let right = parameterAt(b + 1)
+        let right = memberType(i, b + 1)
         b = pos
         same = left == right && tokens[a].word == tokens[b].word
     }
@@ -242,14 +323,30 @@ func implements(i: usize, d: usize, m: usize) {
         namespace = decls[d].ns
         pos = endA + 1
         let left = returned()
-        nparam = 0
+        noNames()
         namespace = ns
-        pos = endB + 1
-        if left == returned() {
+        if left == memberResult(i, endB + 1) {
             return
         }
     }
     errorAt(decls[found].name, join("KD2805 the method ", tokens[m].word, join(" does not match trait ", traitName(d), "")))
+}
+
+// Whether the parameter list at token list starts with self.
+func takesSelf(list: usize) -> bool {
+    return tokens[list + 1].word == "self" || (tokens[list + 1].word == "mut" && tokens[list + 2].word == "self")
+}
+
+// Whether the function of trait d whose name is token m has a body.
+func defaultOf(d: usize, m: usize) -> bool {
+    var i = d + 1
+    while traitOf[i] == d {
+        if decls[i].name == m {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 func traitType(from: usize, t: usize, ns: usize) -> usize {
@@ -258,13 +355,13 @@ func traitType(from: usize, t: usize, ns: usize) -> usize {
     namespace = ns
     let found = parameterAt(from)
     namespace = own
-    nparam = 0
+    noNames()
     return found
 }
 
 // Bind the name Self to t for the types that start at token from.
 func nameSelf(from: usize, t: usize) {
-    nparam = 0
+    noNames()
     for i in from..count {
         if tokens[i].word == "Self" && tokens[i].kind == 1 {
             typeParam[0] = i
@@ -343,7 +440,7 @@ func twoImpls(i: usize, j: usize) {
 
 func traitName(d: usize) -> str {
     let name = tokens[decls[d].name].word
-    if decls[d].ns == namespace {
+    if decls[d].ns == namespace || decls[d].ns == 0 {
         return name
     }
     return join(tokens[packages[decls[d].ns]].word, ".", name)
@@ -351,13 +448,13 @@ func traitName(d: usize) -> str {
 
 // Trait d or a trait that it asks for, if type t has no impl of it, or 0.
 func missing(t: usize, d: usize) -> usize {
-    var found = false
-    for i in 1..implCount + 1 {
-        if impls[i].of == d && impls[i].ty == t {
-            found = true
+    if decls[d].ns == 0 {
+        if lacksOperator(t, d) {
+            return d
         }
+        return 0
     }
-    if !found {
+    if implementor(t, d) == 0 {
         return d
     }
     if decls[d].start == 0 {
@@ -441,20 +538,30 @@ func traitWith(name: str) -> usize {
 // Of two trait methods that receive the same type, the current package means
 // the one whose trait it declares, then the one whose trait it imports.
 func nearer(a: usize, b: usize) -> usize {
-    let i = impls[implOf[a]]
-    let j = impls[implOf[b]]
-    if i.of == j.of {
+    let i = traitBehind(a)
+    let j = traitBehind(b)
+    if i == j {
+        if impls[implOf[a]].params != 0 || impls[implOf[b]].params != 0 {
+            twoImpls(implOf[b], implOf[a])
+        }
         return a
     }
-    let x = nearness(decls[i.of].ns)
-    let y = nearness(decls[j.of].ns)
+    let x = nearness(decls[i].ns)
+    let y = nearness(decls[j].ns)
     if x == y {
-        errorAt(pos - 1, join("KD2803 the method ", tokens[decls[a].name].word, join(" can be that of trait ", traitName(i.of), join(" or of trait ", traitName(j.of), ""))))
+        errorAt(pos - 1, join("KD2803 the method ", tokens[decls[a].name].word, join(" can be that of trait ", traitName(i), join(" or of trait ", traitName(j), ""))))
     }
     if x > y {
         return a
     }
     return b
+}
+
+func traitBehind(d: usize) -> usize {
+    if traitOf[d] != 0 {
+        return traitOf[d]
+    }
+    return impls[implOf[d]].of
 }
 
 func nearness(ns: usize) -> usize {
@@ -478,8 +585,8 @@ func aliasDecl() {
     let d = declare(Alias, pos, 0)
     ident()
     decls[d].attr = attrStart
-    if is("<") {
-        problem("a type alias with type parameters")
+    if take("<") {
+        decls[d].initial = passParameters("a type alias")
     }
     need("=")
     decls[d].start = pos
@@ -489,24 +596,15 @@ func aliasDecl() {
     }
 }
 
+// The type of alias d, or 0 if the alias has type parameters.
 func aliased(d: usize) -> usize {
-    if decls[d].ty != 0 {
+    if decls[d].ty != 0 || decls[d].initial != 0 {
         return decls[d].ty
     }
-    if decls[d].address != 0 {
-        errorAt(decls[d].name, "KD2504 a type alias cannot name itself")
-    }
-    decls[d].address = 1
-    let saved = pos
-    let ns = namespace
-    let n = nparam
-    pos = decls[d].start
-    namespace = decls[d].ns
-    nparam = 0
-    let t = readTypeName()
-    pos = saved
-    namespace = ns
-    nparam = n
+    let outer = openNames()
+    noNames()
+    let t = aliasBody(d)
+    closeNames(&outer)
     decls[d].ty = t
     return t
 }
@@ -515,6 +613,9 @@ func aliased(d: usize) -> usize {
 func behind(d: usize) -> usize {
     if decls[d].kind != Alias {
         return d
+    }
+    if decls[d].initial != 0 {
+        return aliasHead(d)
     }
     return types[aliased(d)].decl
 }

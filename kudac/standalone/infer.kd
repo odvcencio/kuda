@@ -17,7 +17,7 @@ func addParameter(at: usize, from: usize) {
         }
     }
     if nparam == typeParam.len {
-        errorAt(at, "a function with more than four type parameters")
+        errorAt(at, join("a function with more than ", numberText(TypeLimit), " type parameters, with those of its type"))
     }
     typeParam[nparam] = at
     binding[nparam] = 0
@@ -47,8 +47,10 @@ func receiverParameter(d: usize, owner: usize, index: usize, at: usize) -> bool 
 // the receiver come first, in the order in which the receiver names them.
 func typeNames(d: usize) {
     let saved = pos
-    nparam = 0
-    if decls[d].receiver != 0 {
+    noNames()
+    if inBlock(d) {
+        blockNames(d)
+    } else if decls[d].receiver != 0 {
         pos = decls[d].receiver + 1
         take("mut")
         ident()
@@ -83,6 +85,9 @@ func isGeneric(d: usize) -> bool {
     if tokens[decls[d].start].word == "<" {
         return true
     }
+    if inBlock(d) {
+        return traitOf[d] != 0 || impls[implOf[d]].params != 0
+    }
     if decls[d].receiver == 0 {
         return false
     }
@@ -106,7 +111,7 @@ func leaveTypes(ns: usize) {
     if currentFn != 0 {
         generics(currentFn)
     } else {
-        nparam = 0
+        noNames()
     }
 }
 
@@ -204,27 +209,31 @@ func infer(t: usize) -> bool {
     if primitive(name) != 0 {
         return true
     }
+    if name == "Self" && selfAt != 0 {
+        return inferSelf(t)
+    }
     let named = qualified(namespace, name)
     if !is("<") {
         return true
     }
+    if decls[named].kind == Alias {
+        return inferAlias(named, t)
+    }
     let d = arity(named, argumentCount(pos))
     pos += 1
     var same = t == 0 || (nominal(t) && types[t].decl == d)
-    var part: usize = 0
-    if same {
-        part = genericFirst[t]
-    }
-    if !inferArgument(d, 0, part) {
-        same = false
-    }
-    if take(",") {
-        part = 0
+    var index: usize = 0
+    while true {
+        var part: usize = 0
         if same {
-            part = genericSecond[t]
+            part = argumentOf(t, index)
         }
-        if !inferArgument(d, 1, part) {
+        if !inferArgument(recordParameter(d, index), part) {
             same = false
+        }
+        index += 1
+        if !take(",") {
+            break
         }
     }
     closeTypes()
@@ -244,10 +253,10 @@ func bindName(name: str, t: usize) -> bool {
     return false
 }
 
-// Match argument index of a type of struct d against t. The caller compares
+// Match the argument of the parameter at token p against t. The caller compares
 // the numbers when it reads the type.
-func inferArgument(d: usize, index: usize, t: usize) -> bool {
-    if countType(recordParameter(d, index)) == 0 {
+func inferArgument(p: usize, t: usize) -> bool {
+    if countType(p) == 0 {
         return infer(t)
     }
     if tokens[pos].kind == 1 {
@@ -260,7 +269,7 @@ func inferArgument(d: usize, index: usize, t: usize) -> bool {
 func unresolved(from: usize, to: usize) -> usize {
     for i in from..to {
         for j in 0..nparam {
-            if binding[j] == 0 && tokens[i].kind == 1 && tokens[i].word == tokens[typeParam[j]].word {
+            if binding[j] == 0 && tokens[i].kind == 1 && (tokens[i].word == tokens[typeParam[j]].word || (tokens[i].word == "Self" && typeParam[j] < selfAt)) {
                 return j + 1
             }
         }
@@ -335,7 +344,7 @@ func bindResult(d: usize, list: usize, goal: usize, found: []mut usize, at: usiz
 }
 
 // The instance of d if no type argument is open, or zero.
-func known(d: usize, found: [4]usize) -> usize {
+func known(d: usize, found: []usize) -> usize {
     let ns = namespace
     enterTypes(d, found)
     var open = false
@@ -351,11 +360,12 @@ func known(d: usize, found: [4]usize) -> usize {
     return instance(d, found)
 }
 
-func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
+func inferCall(d: usize, receiver: usize, goal: usize, owner: usize) -> usize {
     let name = pos - 1
     let close = tokens[pos].mate
     var args: [ParameterLimit]Argument
-    var found: [4]usize
+    var found: [TypeLimit]usize
+    bindOwner(d, owner, found)
     var n: usize = 0
     // Once an argument has settled the instance, the call reserves its
     // argument block and continues like a call of a plain function.
@@ -431,6 +441,7 @@ func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
         wrongCount(d, name)
     }
     bindResult(d, list, goal, found, name)
+    checkBlock(d, found, name)
     if tokens[decls[d].start].word == "<" {
         checkArguments(d, found, name)
     }
@@ -447,7 +458,7 @@ func inferCall(d: usize, receiver: usize, goal: usize) -> usize {
 // declares. Those of the receiver belong to its struct.
 func checkArguments(d: usize, found: []usize, at: usize) {
     let ns = namespace
-    var args: [4]usize
+    var args: [TypeLimit]usize
     var n: usize = 0
     enterTypes(d, found)
     var p = decls[d].start + 1
@@ -504,6 +515,9 @@ func receives(d: usize, t: usize) -> bool {
         let recv = readType()
         same = recv == t || (types[recv].kind == Ref && types[recv].elem == t) || readsSlice(t, recv)
     }
+    if same && traitOf[d] != 0 {
+        same = defaultFor(d, binding[0])
+    }
     leaveTypes(ns)
     pos = saved
     return same
@@ -534,6 +548,7 @@ func specialized(d: usize, t: usize) -> usize {
 }
 
 func methodError(t: usize, name: str) {
+    calledOnValue(t, name)
     let needed = traitWith(name)
     if needed != 0 && missing(t, needed) != 0 {
         unmet(t, missing(t, needed), pos - 1)
@@ -632,14 +647,15 @@ func writeType(t: usize) {
             appendText(".")
         }
         appendText(tokens[decls[d].name].word)
-        if genericFirst[t] == 0 {
+        if genericCount[t] == 0 {
             return
         }
         appendText("<")
-        writeType(genericFirst[t])
-        if genericSecond[t] != 0 {
-            appendText(", ")
-            writeType(genericSecond[t])
+        for i in 0..genericCount[t] {
+            if i != 0 {
+                appendText(", ")
+            }
+            writeType(argumentOf(t, i))
         }
         appendText(">")
         return
@@ -667,7 +683,7 @@ func mixes(a: usize, b: usize) -> bool {
         return false
     }
     if nominal(a) {
-        return genericFirst[a] != 0 || genericFirst[b] != 0
+        return genericCount[a] != 0 || genericCount[b] != 0
     }
     return types[a].elem != 0 && mixes(types[a].elem, types[b].elem)
 }

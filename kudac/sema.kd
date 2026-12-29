@@ -1247,6 +1247,8 @@ func sema_receiver_params(src: []u8, di: u32, nd: u32, off: u32) -> usize {
     let si = sema_insert(src, ns, AST_DECL_FN, di, name, ast_name_end[di], ast_flags[di])
     if si == AST_SYM_NONE {
         sema_push_diag(SEMA_DIAG_DUP_DECL, SEMA_SEV_ERROR, name, di)
+    } else {
+        let _mask = sema_extract_uses(src, si, nd, off)
     }
     sema_decl_sym[di] = si
     return args
@@ -1341,7 +1343,14 @@ func sema_record_constructor(src: []u8, symbol: u32) -> bool {
         }
         let di = sema_sym_decl[si]
         let limit = ast_end[di]
-        let eq = asi_skip_ws_comments(src, ast_name_end[di])
+        var eq = asi_skip_ws_comments(src, ast_name_end[di])
+        if eq < limit && src[eq] == 60 {
+            // The parameters of `type Pair<T> = Two<T, T>`.
+            while eq < limit && src[eq] != 62 {
+                eq += 1
+            }
+            eq = asi_skip_ws_comments(src, eq + 1)
+        }
         if eq >= limit || src[eq] != 61 {
             return false
         }
@@ -1563,6 +1572,13 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             continue
         }
         let sym: u32 = cst_sym[walk_node()] as u32
+        if sym == g_sym_fn_decl && (ast_kind[di] == AST_DECL_IMPL || ast_kind[di] == AST_DECL_TRAIT) {
+            // Each method of a block has its own parameters and its own result.
+            let at = g_ast_stk_off[walk_depth]
+            sema_call_local_count = 0
+            sema_fn_ret_slice = sema_decl_returns_slice(src, walk_node() as u32, at)
+            sema_fn_ret_borrow = sema_decl_returns_borrow(src, walk_node() as u32, at)
+        }
         if sym == safety_par_sym {
             // Every callee's receiver is known once flow has visited all bodies.
             fl_par(src, walk_node() as u32, di)
@@ -1697,7 +1713,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
         }
         let si: u32 = sema_lookup(src, SEMA_NS_TYPE, name.st, name.en)
         if sym == g_ssym_struct_literal {
-            if sema_record_constructor(src, si) {
+            if sema_record_constructor(src, si) || (ast_kind[di] == AST_DECL_IMPL && ast_src_eq(src, name.st, name.en, "Self")) {
                 continue
             }
         } else {
@@ -1733,6 +1749,10 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             if si == AST_SYM_NONE && sema_count_argument(src, name) {
                 continue
             }
+            // The package compiler says that no block can give these bounds.
+            if si == AST_SYM_NONE && ast_kind[di] == AST_DECL_IMPL && walk_depth == 1 && (ast_src_eq(src, name.st, name.en, "Eq") || ast_src_eq(src, name.st, name.en, "Ord")) {
+                continue
+            }
         }
         sema_push_diag(SEMA_DIAG_UNKNOWN_TYPE, SEMA_SEV_ERROR, name.st, di)
         if ast_kind[di] == AST_DECL_ENUM {
@@ -1742,6 +1762,88 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     if walk_overflow {
         g_sema_overflow = true
     }
+}
+
+// The functions with a body in impl block or trait di: check either their
+// arenas and parallel blocks, or their capability rows. Returns the number of
+// rows that lack an entry.
+func sema_block_bodies(src: []u8, di: u32, rows: bool) -> u32 {
+    var errors: u32 = 0
+    var item = lw_first[ast_cst_node[di]]
+    while item != 0 {
+        let fn = fl_child(item, g_sym_fn_decl)
+        if (fl_sym(item) == fl_impl || fl_sym(item) == fl_trait_method) && fl_child(fn, g_sym_block) != 0 {
+            let at = lw_start[fn] - cst_pad[fn]
+            if rows {
+                errors += sema_method_row(src, di, fn, at)
+            } else {
+                let own = sema_lend(di, item)
+                safety_function(src, di, fn, at)
+                sema_restore(di, own)
+                cost_has_stack[di] = false
+                cost_has_steps[di] = false
+            }
+        }
+        item = lw_next[item]
+    }
+    return errors
+}
+
+// The attributes of a declaration, while those of one of its functions stand
+// in their place.
+struct BlockAttributes {
+    start: u32,
+    count: u32,
+    used: u32,
+}
+
+// The checks of a function read the attributes of its declaration. A function
+// of a block has its own, before it in the node item.
+func sema_lend(di: u32, item: u32) -> BlockAttributes {
+    let own = BlockAttributes.{ start: ast_attr_start[di], count: ast_attr_count[di], used: g_ast_attr_count }
+    ast_attr_start[di] = own.used
+    var ch = lw_first[item]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_attribute {
+            let _added = ast_record_attr(ch, lw_start[ch] - cst_pad[ch])
+        }
+        ch = lw_next[ch]
+    }
+    ast_attr_count[di] = g_ast_attr_count - own.used
+    return own
+}
+
+func sema_restore(di: u32, own: BlockAttributes) {
+    ast_attr_start[di] = own.start
+    ast_attr_count[di] = own.count
+    g_ast_attr_count = own.used
+}
+
+// A function of a block has no name that a call could resolve here, so its
+// symbol is not in the hash table.
+func sema_method_row(src: []u8, di: u32, fn: u32, at: u32) -> u32 {
+    let name = fl_child(fn, g_sym_identifier)
+    let si = g_sema_sym_count
+    if si >= SEMA_MAX_SYMS {
+        sema_full(FULL_NAMES, SEMA_MAX_SYMS as usize, lw_start[name])
+        return 0
+    }
+    g_sema_sym_count += 1
+    let first = src[lw_start[name]]
+    sema_sym_kind[si] = AST_DECL_FN
+    sema_sym_ns[si] = SEMA_NS_RECEIVER + di
+    sema_sym_decl[si] = di
+    sema_sym_name_st[si] = lw_start[name]
+    sema_sym_name_en[si] = lw_start[name] + cst_size[name]
+    sema_sym_flags[si] = 0
+    if first >= 65 && first <= 90 {
+        sema_sym_flags[si] = AST_FLAG_PUB
+    }
+    sema_builtin_uses[si] = 0
+    sema_seen[si] = 0
+    let _mask = sema_extract_uses(src, si, fn, at)
+    sema_extract_calls(src, si, fn, at)
+    return sema_check_row(src, si)
 }
 
 // ── Public Sema Entrypoint ──────────────────────────────────────────────────
@@ -1863,6 +1965,9 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
             if ast_kind[i] == AST_DECL_FN {
                 safety_function(src, i as u32, node, start)
             }
+            if ast_kind[i] == AST_DECL_IMPL || ast_kind[i] == AST_DECL_TRAIT {
+                sema_block_bodies(src, i as u32, false)
+            }
         }
     }
     // A missing type can account for its generated calls. Report the
@@ -1903,6 +2008,12 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
             cap_errs += sema_check_row(src, si)
         }
         si += 1
+    }
+    for i in 0..g_ast_decl_count {
+        // A trait writes the rows of the methods that its impl blocks give.
+        if !g_sema_overflow && (ast_kind[i] == AST_DECL_TRAIT || (ast_kind[i] == AST_DECL_IMPL && fl_after(src, ast_cst_node[i], "for") == 0)) {
+            cap_errs += sema_block_bodies(src, i as u32, true)
+        }
     }
     if asi_field_reason != 0 {
         let slot = g_sema_diag_count
@@ -7461,7 +7572,142 @@ func fl_eff_signature(src: []u8, call: u32, di: u32) -> CodecCall {
     if di != AST_SYM_NONE && ast_kind[di] == AST_DECL_FN {
         return CodecCall.{ mutable: sema_mutable[di], receiver: sema_mut_receiver[di] }
     }
-    return fl_codec_call(src, call)
+    var out = fl_codec_call(src, call)
+    var at = fl_block_call(src, call, 0)
+    while at.fn != 0 {
+        let own = fl_block_signature(src, at)
+        out.mutable |= own.mutable
+        out.receiver = out.receiver || own.receiver
+        at = fl_block_call(src, call, at.di + 1)
+    }
+    return out
+}
+
+// A function of an impl block or a trait that a call can reach.
+struct BlockCall {
+    di: u32,
+    fn: u32,
+}
+
+// The next function that call can reach in the blocks from declaration from
+// on. The name of the type settles the block, so a call can reach a function
+// in the blocks of two instances.
+func fl_block_call(src: []u8, call: u32, from: u32) -> BlockCall {
+    let callee = lw_first[call]
+    if fl_sym(callee) != g_ssym_field_expr {
+        return BlockCall.{ di: 0, fn: 0 }
+    }
+    var ty = fl_receiver[call]
+    if ty == 0 {
+        ty = lw_first[callee]
+        if fl_sym(ty) != g_sym_identifier {
+            return BlockCall.{ di: 0, fn: 0 }
+        }
+    }
+    let owner = fl_type_head(src, ty)
+    let name = fl_text(src, lw_last[callee])
+    for di in from..g_ast_decl_count {
+        if ast_kind[di] != AST_DECL_IMPL || fl_type_head(src, fl_block_type(src, di)) != owner {
+            continue
+        }
+        var fn = fl_block_member(src, di, fl_impl, name)
+        let word = fl_after(src, ast_cst_node[di], "for")
+        if fn == 0 && word != 0 {
+            // The default of the trait.
+            let trait_decl = fl_decl(src, fl_block_trait(src, di), SEMA_NS_TYPE)
+            if trait_decl != AST_SYM_NONE && ast_kind[trait_decl] == AST_DECL_TRAIT {
+                fn = fl_block_member(src, trait_decl, fl_trait_method, name)
+            }
+        }
+        if fn != 0 {
+            return BlockCall.{ di: di, fn: fn }
+        }
+    }
+    return BlockCall.{ di: 0, fn: 0 }
+}
+
+// The name of the trait of impl block di, which stands before the word for, or
+// 0 for a block without a trait.
+func fl_block_trait(src: []u8, di: u32) -> u32 {
+    let word = fl_after(src, ast_cst_node[di], "for")
+    if word == 0 {
+        return 0
+    }
+    var iface = lw_first[ast_cst_node[di]]
+    while lw_next[lw_next[iface]] != word {
+        iface = lw_next[iface]
+    }
+    return fl_name_in(iface)
+}
+
+func fl_name_in(n: u32) -> u32 {
+    if fl_sym(n) == g_sym_identifier || lw_first[n] == 0 {
+        return n
+    }
+    return fl_name_in(lw_first[n])
+}
+
+// The name of a type without its reference and its type arguments. Self is the
+// type of the block around it.
+func fl_type_head(src: []u8, ty: u32) -> str {
+    var n = ty
+    while fl_text(src, n).starts_with("&") {
+        n = lw_last[n]
+    }
+    if fl_sym(n) == g_ssym_generic_type {
+        n = lw_first[n]
+    }
+    let text = fl_text(src, n)
+    if text == "Self" {
+        for di in 0..g_ast_decl_count {
+            if ast_kind[di] == AST_DECL_IMPL && lw_start[n] >= ast_start[di] && lw_start[n] < ast_end[di] {
+                let target = fl_block_type(src, di as u32)
+                if fl_text(src, target) != "Self" {
+                    return fl_type_head(src, target)
+                }
+            }
+        }
+    }
+    return text
+}
+
+func fl_block_member(src: []u8, di: u32, kind: u32, name: str) -> u32 {
+    var item = lw_first[ast_cst_node[di]]
+    while item != 0 {
+        if fl_sym(item) == kind {
+            let fn = fl_child(item, g_sym_fn_decl)
+            if fl_text(src, fl_child(fn, g_sym_identifier)) == name {
+                return fn
+            }
+        }
+        item = lw_next[item]
+    }
+    return 0
+}
+
+func fl_block_signature(src: []u8, at: BlockCall) -> CodecCall {
+    var out: CodecCall
+    var bit = 1u64
+    var param = fl_child(fl_child(at.fn, g_sym_param_list), g_sym_param)
+    while param != 0 {
+        let ty = lw_last[param]
+        let writes = (fl_sym(ty) == fl_slice_type && fl_text(src, lw_next[lw_next[lw_first[ty]]]) == "mut") || (fl_sym(ty) == fl_ref && fl_text(src, lw_next[lw_first[ty]]) == "mut")
+        if bit == 1 && fl_text(src, fl_child(param, g_sym_identifier)) == "self" && !out.receiver {
+            // The receiver is no argument.
+            out.receiver = writes
+            param = fl_next_param(param)
+            if param == 0 {
+                break
+            }
+            continue
+        }
+        if writes {
+            out.mutable |= bit
+        }
+        bit <<= 1
+        param = fl_next_param(param)
+    }
+    return out
 }
 
 func fl_eff_same(src: []u8, i: usize, name: u32, scratch: u32) -> bool {
@@ -7646,6 +7892,15 @@ func fl_effects(src: []u8, n: u32, branch: u32, site: u32, frame: usize, depth: 
             return
         }
         if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_FN {
+            var at = fl_block_call(src, n, 0)
+            while at.fn != 0 {
+                var from = site
+                if direct {
+                    from = n
+                }
+                fl_eff_block(src, at.fn, branch, from)
+                at = fl_block_call(src, n, at.di + 1)
+            }
             if codec_effect_count != 0 && fl_receiver[n] == 0 && fl_sym(first) == g_ssym_field_expr {
                 let ns = codec_namespace(src, lw_first[first])
                 let key = lw_last[first]
@@ -7677,7 +7932,10 @@ func fl_eff_body(src: []u8, di: u32, branch: u32, entry: u32) {
         return
     }
     fl_eff_seen[di] = fl_eff_stamp
-    let node = ast_cst_node[di]
+    fl_eff_code(src, ast_cst_node[di], branch, entry)
+}
+
+func fl_eff_code(src: []u8, node: u32, branch: u32, entry: u32) {
     let mark = fl_eff_locals
     fl_eff_declare(fl_child(fl_child(node, g_sym_param), g_sym_identifier))
     var p = fl_child(fl_child(node, g_sym_param_list), g_sym_param)
@@ -7691,8 +7949,32 @@ func fl_eff_body(src: []u8, di: u32, branch: u32, entry: u32) {
     fl_eff_locals = mark
 }
 
+// The functions of blocks that the calls of one branch have reached.
+var fl_eff_fns: [256]u32
+
+var fl_eff_fn_count: usize
+
+func fl_eff_block(src: []u8, fn: u32, branch: u32, entry: u32) {
+    for i in 0..fl_eff_fn_count {
+        if fl_eff_fns[i] == fn {
+            return
+        }
+    }
+    if fl_eff_calls >= 64 {
+        return
+    }
+    if fl_eff_fn_count == fl_eff_fns.len {
+        sema_full(FULL_EFFECTS, fl_eff_fns.len, lw_start[fn])
+        return
+    }
+    fl_eff_fns[fl_eff_fn_count] = fn
+    fl_eff_fn_count += 1
+    fl_eff_code(src, fn, branch, entry)
+}
+
 func fl_eff_reset() {
     fl_eff_count = 0
+    fl_eff_fn_count = 0
     fl_eff_calls = 0
     fl_eff_locals = 0
     fl_eff_atomic = false
@@ -7706,6 +7988,7 @@ func fl_par(src: []u8, n: u32, di: u32) {
     while item != 0 && item != lw_last[body] {
         branch += 1
         fl_eff_stamp += 1
+        fl_eff_fn_count = 0
         fl_eff_locals = 0
         fl_effects(src, item, branch, 0, 0, 0)
         item = lw_next[item]
@@ -7801,9 +8084,7 @@ func fl_function(src: []u8, di: u32, n: u32, method: bool) {
     }
     fl_result = fl_after(src, n, "->")
     fl_fallible = fl_sym(fl_result) == g_sym_err_union || fl_sym(fl_result) == fl_error || fl_text(src, lw_next[params]) == "!" || ast_kind[di] == AST_DECL_TEST
-    if !method {
-        fl_contracts(src, di, n)
-    }
+    fl_contracts(src, di, n)
     let _body = fl_visit(src, body, false)
     if !fl_exited {
         fl_finish(0)
@@ -7855,17 +8136,29 @@ func fl_codec_method(src: []u8, ty: u32, method: str) -> bool {
 
 func fl_methods(src: []u8, di: u32, run: bool) {
     let root = ast_cst_node[di]
-    var target = fl_after(src, root, "for")
-    if target == 0 {
-        target = lw_next[lw_first[root]]
+    if ast_kind[di] == AST_DECL_TRAIT {
+        // The bodies that a trait gives.
+        var item = lw_first[root]
+        while item != 0 {
+            if fl_sym(item) == fl_trait_method {
+                let own = sema_lend(di, item)
+                fl_function(src, di, fl_child(item, g_sym_fn_decl), true)
+                sema_restore(di, own)
+            }
+            item = lw_next[item]
+        }
+        return
     }
+    let target = fl_block_type(src, di)
     let owner = fl_linear(src, target)
     var m = lw_first[root]
     while m != 0 {
         if fl_sym(m) == fl_impl {
             let fn = fl_child(m, g_sym_fn_decl)
             if run {
+                let own = sema_lend(di, m)
                 fl_function(src, di, fn, true)
+                sema_restore(di, own)
             } else if fl_codec_method(src, target, fl_text(src, fl_child(fn, g_sym_identifier))) {
                 sema_push_diag(2001, SEMA_SEV_ERROR, lw_start[fn], di)
             } else if owner != 0 && fl_text(src, fl_child(fn, g_sym_identifier)) == "drop" {
@@ -8063,7 +8356,7 @@ func sema_flow(blob: []u8, src: []u8) {
         if ast_kind[di] == AST_DECL_FN || (fl_test_blocks && ast_kind[di] == AST_DECL_TEST) {
             fl_function(src, di as u32, ast_cst_node[di], false)
         }
-        if ast_kind[di] == AST_DECL_IMPL {
+        if ast_kind[di] == AST_DECL_IMPL || ast_kind[di] == AST_DECL_TRAIT {
             fl_methods(src, di as u32, true)
         }
     }
@@ -8259,9 +8552,14 @@ func fl_validate_fail(src: []u8, x: u32) {
         }
         return
     }
-    let member = fl_member(src, fl_result, fl_text(src, lw_first[head]))
+    let member = fl_member(src, fl_result, fl_owner_name(src, lw_first[head]))
     let variant = fl_variant(src, member, fl_text(src, lw_last[head]))
     if variant == 0 {
+        // `fail Fault.New(3)` calls a function of an impl block.
+        let made = mt_enum(src, head)
+        if sx == g_ssym_call_expr && made != AST_SYM_NONE && mt_function(src, made, fl_text(src, lw_last[head])) {
+            return
+        }
         if !fl_foreign(src, member) {
             fl_diag(3210, x)
         }
@@ -8380,7 +8678,7 @@ func fl_cover(src: []u8, ty: u32, pat: u32, depth: u32) {
     var tag = fl_text(src, head)
     var owner = ""
     if lw_first[head] != 0 {
-        owner = fl_text(src, lw_first[head])
+        owner = fl_owner_name(src, lw_first[head])
         tag = fl_text(src, lw_last[head])
         if owner == "." {
             owner = ""
@@ -8624,7 +8922,7 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
         fl_diag(3106, n)
     }
     let made = mt_enum(src, name)
-    if made != AST_SYM_NONE && fl_find(src, lw_first[name]) == fl_count {
+    if made != AST_SYM_NONE && fl_find(src, lw_first[name]) == fl_count && !mt_function(src, made, fl_text(src, lw_last[name])) {
         return mt_construct(src, n, name, made, goal)
     }
     var callee = AST_SYM_NONE
@@ -8725,7 +9023,7 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
     }
     var typed = AST_SYM_NONE
     var formal = 0u32
-    var bound: [8]u32
+    var bound: [16]u32
     if ty_on {
         typed = callee
         if typed == AST_SYM_NONE {
@@ -9365,9 +9663,9 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
     // Preserve the type of a qualified enum value through let bindings.
     // A local with the same spelling still takes precedence over a type.
     if (sym == g_ssym_field_expr || sym == g_ssym_scoped_ident) && fl_sym(first) == g_sym_identifier && fl_find(src, first) == fl_count {
-        let di = fl_decl(src, first, SEMA_NS_TYPE)
-        if di != AST_SYM_NONE && ast_kind[di] == AST_DECL_ENUM {
-            let variant = fl_variant(src, first, fl_text(src, lw_last[n]))
+        let di = mt_enum(src, n)
+        if di != AST_SYM_NONE {
+            let variant = mt_variant(src, di, fl_text(src, lw_last[n]))
             if variant == 0 {
                 fl_diag(2302, lw_last[n])
             } else if n != mt_failing && mt_data(src, variant) != 0 {
@@ -10136,7 +10434,56 @@ func fl_lookup_type(src: []u8, shape: u32) -> u32 {
     if fl_sym(ty) != g_sym_identifier {
         return AST_SYM_NONE
     }
+    if fl_text(src, ty) == "Self" {
+        return fl_self(src, lw_start[ty])
+    }
     return fl_decl(src, ty, SEMA_NS_TYPE)
+}
+
+// The declaration of the type that Self names at byte at of an impl block.
+func fl_self(src: []u8, at: u32) -> u32 {
+    let target = fl_self_type(src, at)
+    if target == 0 {
+        return AST_SYM_NONE
+    }
+    return fl_lookup_type(src, target)
+}
+
+// The name of an enum before a dot. Self is that of its block.
+func fl_owner_name(src: []u8, name: u32) -> str {
+    let target = fl_self_type(src, lw_start[name])
+    if fl_text(src, name) == "Self" && target != 0 {
+        return fl_text(src, target)
+    }
+    return fl_text(src, name)
+}
+
+// The type that Self stands for at byte at of an impl block, or 0.
+func fl_self_type(src: []u8, at: u32) -> u32 {
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] != AST_DECL_IMPL || at < ast_start[di] || at >= ast_end[di] {
+            continue
+        }
+        let target = fl_block_type(src, di as u32)
+        if fl_text(src, target) != "Self" {
+            return target
+        }
+    }
+    return 0
+}
+
+// The type of impl block di.
+func fl_block_type(src: []u8, di: u32) -> u32 {
+    let root = ast_cst_node[di]
+    let target = fl_after(src, root, "for")
+    if target != 0 {
+        return target
+    }
+    let first = lw_next[lw_first[root]]
+    if fl_sym(first) == g_ssym_type_params {
+        return lw_next[first]
+    }
+    return first
 }
 
 func fl_field(src: []u8, di: u32, name: u32) -> u32 {
@@ -10206,7 +10553,7 @@ func fl_enum_arm(src: []u8, di: u32, pat: u32, guarded: bool, depth: u32) -> boo
     if head != 0 {
         variant = lw_last[head]
         let parent = lw_first[head]
-        if parent != 0 && fl_text(src, parent) != "." && !ast_src_eq(src, ast_name_start[di], ast_name_end[di], fl_text(src, parent)) {
+        if parent != 0 && fl_text(src, parent) != "." && !ast_src_eq(src, ast_name_start[di], ast_name_end[di], fl_text(src, parent)) && mt_enum(src, head) != di {
             fl_diag(2302, pat)
             return false
         }
@@ -10737,7 +11084,11 @@ func fl_same_type(src: []u8, a: u32, b: u32, selfType: u32, depth: u32) -> bool 
         return a == b
     }
     if selfType != 0 && fl_text(src, a) == "Self" {
-        return fl_text(src, b) == fl_text(src, selfType)
+        return fl_text(src, b) == "Self" || fl_same_type(src, b, selfType, 0, depth + 1)
+    }
+    // The block can write Self for its type, too.
+    if selfType != 0 && fl_text(src, b) == "Self" {
+        return fl_same_type(src, a, selfType, 0, depth + 1)
     }
     if fl_sym(a) != fl_sym(b) {
         return false
@@ -12623,9 +12974,9 @@ var ty_buf: [1024]u8
 
 var ty_size: usize
 
-var ty_param: [8]u32
+var ty_param: [16]u32
 
-var ty_bound: [8]u32
+var ty_bound: [16]u32
 
 var ty_params: usize
 
@@ -12833,6 +13184,9 @@ func ty_write(src: []u8, n: u32, depth: u32) -> bool {
         if fl_text(src, ty_param[i]) == text {
             return ty_bound[i] != 0 && ty_put(ty_text(ty_bound[i]))
         }
+    }
+    if text == "Self" {
+        return false
     }
     // A name without a declaration is a type parameter of this function.
     let di = fl_decl(src, name, SEMA_NS_TYPE)
@@ -13167,7 +13521,7 @@ func ty_method(src: []u8, recv: u32, key: str, at: u32) -> u32 {
         }
     }
     ty_params = 0
-    if near != 0 {
+    if near != 0 && !ty_extended {
         ty_check(near, ty_intern(text), at)
     } else if !ty_extended && ty_owner(src, recv) != AST_SYM_NONE && !fl_has_field(src, ty_owner(src, recv), key) {
         ty_report(at, "no method ", key, " for ", text)
