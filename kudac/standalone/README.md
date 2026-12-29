@@ -4820,3 +4820,9 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 #### On Windows
 
 [`proc.run`, `proc.spawn` and `proc.exec`](#build-for-windows) work on Windows. The runtime there has none of the process functions of this section, and no `fs.chmod`, `fs.rmdir`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` returns at once.
+
+## Select native source files by target
+
+When building a directory, put the Linux implementation in `render.linux.kd` and the Windows one in `render.windows.kd`. Keep common code in `render.kd`. The compiler uses the target set by `--platform`. The other suffixes are `.darwin.kd` for macOS and `.ios.kd` for both iOS targets. The same selection applies to dependencies and to tests such as `render.linux_test.kd`. Use a dot before the platform. Names like `render_linux.kd` remain common to all builds.
+
+Directory checks and tests use the host target. Explicit file arguments still select the named files.
