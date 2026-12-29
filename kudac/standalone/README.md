@@ -579,6 +579,7 @@ be explored, even for correlated tests.
 | Event | Meaning |
 |---|---|
 | `call.pkg.f` | Direct call |
+| `call.pkg.f(x,n+1)` | Direct call with these argument tokens in this state |
 | `ok.pkg.f` | Success path of an immediately propagated call with `?` |
 | `unchecked.pkg.f` | Result without immediate propagation. List an explicit edge for this case if the check also uses `ok.pkg.f`. |
 | `okvar.r` | Success path of `r?` |
@@ -586,6 +587,13 @@ be explored, even for correlated tests.
 | `yes.x>y`, `not.x>y` | Outcomes of a simple field or name comparison against a field, name or integer |
 | `let.x=expr`, `set.x=expr` | Immutable initializer or direct assignment to a name or field path. Omit `=expr` to check only the destination. |
 | `take.name`, `give.name` | Receive from or send to a named permit channel |
+
+When different steps call the same function, write the arguments in
+each event. For example, `0 call.main.persist(n) 1` followed by
+`1 call.main.persist(n+1) 2` requires those two calls in order. In that
+check every direct call to `main.persist` must match a listed form.
+Mixing plain and argument-specific events for the same callee is an
+error. A separate `args` rule still applies to all calls.
 
 Use qualified names for non-generic free functions. Write arguments and
 expressions as concatenated source tokens without spaces or string
