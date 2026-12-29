@@ -639,6 +639,9 @@ func mirPrimary(want: usize) -> !Node {
         mirStoreTo(x.a, 0, U64, mirNumberOf(1))
         return x
     }
+    if take("if") {
+        return mirIfValue(want)?
+    }
     if take("match") {
         return mirMatch(want)?
     }
@@ -930,6 +933,9 @@ func mirNamed(want: usize) -> !Node {
         if take(".") {
             return mirBuiltin(name, ident())?
         }
+        if is("(") && (name == "min" || name == "max" || name == "abs" || name == "sqrt") {
+            return mirMath(name)?
+        }
         fail mirNo(join("the operation ", name, ""))
     }
     if decls[d].kind == Function {
@@ -982,6 +988,47 @@ func mirGlobal(d: usize) -> !Node {
         fail mirNo("a variable of the scheduler")
     }
     return mirMemory(mirLeaf(MGlobal, MirPtr, decls[d].address), 0, t)
+}
+
+func mirIfArm(want: usize) -> !Node {
+    need("{")
+    let x = mirValue(want)?
+    var target = want
+    if target == 0 {
+        target = unspanned(x.ty)
+    }
+    let y = mirCoerce(x, target)?
+    need("}")
+    return y
+}
+
+// The value of `if cond { a } else { b }`, including `else if` chains.
+func mirIfValue(want: usize) -> !Node {
+    let c = mirTest(mirValue(Bool)?)
+    var armWant = want
+    if want == Bool && is("{") && dropsBoolHint(ifExprEnd(pos)) {
+        armWant = 0
+    }
+    let used = mirVarCount
+    mirOpen(c.a)
+    let first = mirIfArm(armWant)?
+    let t = unspanned(first.ty)
+    let home = mirHomeOf(t)
+    mirKeep(home, first, t)?
+    need("else")
+    let done = mirEnd(MJump, 0)
+    mirOpen(c.b)
+    var second: Node
+    if take("if") {
+        second = mirIfValue(t)?
+    } else {
+        second = mirIfArm(t)?
+    }
+    mirKeep(home, mirCoerce(second, t)?, t)?
+    mirMeet(done)
+    let out = mirKept(home, t)
+    mirVarCount = used
+    return out
 }
 
 // The value of a match on a number, an enum or a text.
@@ -1200,14 +1247,109 @@ func mirBuiltin(group: str, name: str) -> !Node {
         mirLost()
         return Node.{ ty: Void }
     }
-    if group == "net" || group == "atomic" || group == "verify" || group == "os" && name == "resources" {
+    if group == "net" || group == "verify" || group == "os" && name == "resources" {
         fail mirNo(join(group, ".", name))
+    }
+    if group == "atomic" {
+        return mirAtomic(name)?
     }
     let d = lookup(systemNS, join(group, "_", name))
     if d == 0 {
         fail mirNo(join(group, ".", name))
     }
     return mirInvoke(d, Node.{  }, 0, 0)?
+}
+
+func mirAtomic(name: str) -> !Node {
+    var kind: usize = 0
+    var res = I64
+    if name == "load_i64" {
+        kind = 0
+        res = I64
+    } else if name == "store_i64" {
+        kind = 1
+        res = Void
+    } else if name == "xchg_i64" {
+        kind = 2
+        res = I64
+    } else if name == "add_i64" {
+        kind = 3
+        res = I64
+    } else if name == "sub_i64" {
+        kind = 4
+        res = I64
+    } else if name == "cas_i64" {
+        kind = 5
+        res = Bool
+    } else {
+        fail mirNo(join("atomic", ".", name))
+    }
+    need("(")
+    let p = mirScalar(mirValue(0)?)
+    var v: usize = 0
+    var w: usize = 0
+    if kind != 0 {
+        need(",")
+        v = mirScalar(mirValue(I64)?)
+    }
+    if kind == 5 {
+        need(",")
+        w = mirScalar(mirValue(I64)?)
+    }
+    need(")")
+    let i = mirMake(MAtomic, res, p, v)
+    insts[i].c = w
+    insts[i].s = kind
+    if res == Void {
+        return Node.{ ty: Void }
+    }
+    return mirPlain(i, res)
+}
+
+func mirBound(a: usize, b: usize, t: usize, isMin: bool) -> Node {
+    if !floating(t) {
+        var rel = condition("<", signed(t))
+        if !isMin {
+            rel = condition(">", signed(t))
+        }
+        let cond = mirCompare(rel, a, b)
+        let pick = mirMake(MPick, t, a, b)
+        insts[pick].c = cond
+        return mirPlain(pick, t)
+    }
+    // Match chooseBound exactly: preserve NaN payloads and signed zeros.
+    var bt = U64
+    if t == F32 {
+        bt = U32
+    }
+    let aNaN = mirMake(MFcmp, Bool, a, a)
+    insts[aNaN].s = 5
+    let bNaN = mirMake(MFcmp, Bool, b, b)
+    insts[bNaN].s = 5
+    let eq = mirMake(MFcmp, Bool, a, b)
+    insts[eq].s = 4
+    var ordRel: usize = 7 // >
+    if isMin {
+        ordRel = 2 // <
+    }
+    let ord = mirMake(MFcmp, Bool, a, b)
+    insts[ord].s = ordRel
+    var combOp = MAnd
+    if isMin {
+        combOp = MOr
+    }
+    let ab = mirMake(MBits, bt, a, 0)
+    let bb = mirMake(MBits, bt, b, 0)
+    let eqVal = mirMake(MBits, t, mirMake(combOp, bt, ab, bb), 0)
+    let ordPick = mirMake(MPick, t, a, b)
+    insts[ordPick].c = ord
+    let eqPick = mirMake(MPick, t, eqVal, ordPick)
+    insts[eqPick].c = eq
+    let bPick = mirMake(MPick, t, b, eqPick)
+    insts[bPick].c = bNaN
+    let aPick = mirMake(MPick, t, a, bPick)
+    insts[aPick].c = aNaN
+    return mirPlain(aPick, t)
 }
 
 func mirMath(name: str) -> !Node {
@@ -1230,6 +1372,87 @@ func mirMath(name: str) -> !Node {
         let x = mirScalar(mirValue(from)?)
         need(")")
         return mirPlain(mirMake(MBits, to, x, 0), to)
+    }
+    if name == "min" || name == "max" {
+        need("(")
+        let x = mirValue(0)?
+        need(",")
+        let y = mirValue(x.ty)?
+        take(",")
+        need(")")
+        var t = x.ty
+        var a = mirScalar(x)
+        var b = mirScalar(y)
+        if t != y.ty {
+            if !floating(t) || !floating(y.ty) {
+                fail mirNo(join("math", ".", name))
+            }
+            t = F64
+            a = mirConvert(a, x.ty, F64)
+            b = mirConvert(b, y.ty, F64)
+        }
+        return mirBound(a, b, t, name == "min")
+    }
+    if name == "abs" {
+        need("(")
+        let x = mirValue(0)?
+        take(",")
+        need(")")
+        let t = x.ty
+        let a = mirScalar(x)
+        if t == F32 {
+            let bits = mirMake(MBits, U32, a, 0)
+            let cleared = mirArithmetic(MAnd, U32, bits, mirNumberOf(0x7fffffff))
+            return mirPlain(mirMake(MBits, F32, cleared, 0), F32)
+        }
+        if t == F64 {
+            let bits = mirMake(MBits, U64, a, 0)
+            let cleared = mirArithmetic(MAnd, U64, bits, mirNumberOf(0x7fffffffffffffff))
+            return mirPlain(mirMake(MBits, F64, cleared, 0), F64)
+        }
+        if integer(t) && t != Bool {
+            if !signed(t) {
+                return mirPlain(a, t)
+            }
+            let wide = mirConvert(a, t, I64)
+            let args: [1]Node = [mirPlain(wide, I64)]
+            let res = mirCalled(routine(systemNS, "math_abs_i64"), args)?
+            return mirPlain(mirConvert(mirScalar(res), I64, t), t)
+        }
+        fail mirNo("math.abs")
+    }
+    if name == "ceil" || name == "floor" || name == "trunc" || name == "round" || name == "round_even" {
+        need("(")
+        let x = mirValue(0)?
+        take(",")
+        need(")")
+        let t = x.ty
+        if t != F32 && t != F64 {
+            fail mirNo(join("math", ".", name))
+        }
+        let mode: usize = match name {
+            "floor" => 1,
+            "ceil" => 2,
+            "round" => 3,
+            "round_even" => 4,
+            _ => 0,
+        }
+        var frac: usize = 52
+        var bias: usize = 1023
+        var bits = mirMake(MBits, U64, mirScalar(x), 0)
+        if t == F32 {
+            frac = 23
+            bias = 127
+            let b32 = mirMake(MBits, U32, mirScalar(x), 0)
+            bits = mirConvert(b32, U32, U64)
+        }
+        let args: [4]Node = [mirPlain(bits, U64), mirPlain(mirNumberOf(frac), U64), mirPlain(mirNumberOf(bias), U64), mirPlain(mirNumberOf(mode), U64)]
+        let res = mirCalled(routine(systemNS, "roundBits"), args)?
+        var outBits = mirScalar(res)
+        if t == F32 {
+            outBits = mirConvert(outBits, U64, U32)
+        }
+        return mirPlain(mirMake(MBits, t, outBits, 0), t)
     }
     fail mirNo(join("math", ".", name))
 }
