@@ -1,6 +1,6 @@
 pkg system
 
-// KFG2 is a private, in-process frame packet. Only bulk slices cross
+// KFG3 is a private, in-process frame packet. Only bulk slices cross
 // /gpu. Decode the entire packet before acquiring any Metal objects.
 struct MetalPacket {
     words: []u32,
@@ -13,6 +13,7 @@ struct MetalTexture {
     width: usize,
     height: usize,
     external: bool,
+    sized: bool,
 }
 
 struct MetalInput {
@@ -34,6 +35,7 @@ struct MetalPass {
     bindings: [8]MetalInput,
     bindingCount: usize,
     grid: [3]usize,
+    tile: [2]usize,
     block: [3]usize,
     colors: [4]usize,
     colorCount: usize,
@@ -53,6 +55,7 @@ struct MetalPass {
 struct MetalGraph {
     width: usize,
     height: usize,
+    maxSide: usize,
     repeats: usize,
     captures: usize,
     sizes: [130]usize,
@@ -103,7 +106,7 @@ func metalSource(r: &mut MetalPacket, data: []u8, limit: usize) -> str {
 }
 
 func metalGraphHeader(r: &mut MetalPacket, g: &mut MetalGraph, data: []u8, inputs: [][]u8, pixels: usize, feedback: usize) -> bool {
-    if metalWord(r) != 0x3247464b {
+    if metalWord(r) != 0x3347464b {
         return false
     }
     g.width = metalWord(r)
@@ -116,11 +119,12 @@ func metalGraphHeader(r: &mut MetalPacket, g: &mut MetalGraph, data: []u8, input
     g.uniforms = metalWord(r)
     let guardBytes = metalWord(r)
     g.captures = metalWord(r)
+    g.maxSide = metalWord(r)
     if guardBytes > data.len || guardBytes > 65535 {
         return false
     }
     g.guardCode = data[data.len - guardBytes..].as_str()
-    if g.width == 0 || g.width > 2048 || g.height == 0 || g.height > 2048 || g.repeats == 0 || g.repeats > 256 {
+    if g.maxSide == 0 || g.maxSide > 2048 || g.width == 0 || g.width > g.maxSide || g.height == 0 || g.height > g.maxSide || g.repeats == 0 || g.repeats > 256 {
         return false
     }
     if (g.captures != 1 && g.captures != g.repeats) || pixels != g.width * g.height * 4 * g.captures {
@@ -165,8 +169,13 @@ func metalGraphTargets(r: &mut MetalPacket, g: &mut MetalGraph, inputs: [][]u8) 
         let kind = metalWord(r)
         let width = metalWord(r)
         let height = metalWord(r)
-        let external = metalBit(r)
-        if width == 0 || width > 2048 || height == 0 || height > 2048 {
+        let mode = metalWord(r)
+        let external = mode == 1
+        let sized = mode == 2
+        if mode > 2 || width == 0 || width > 2048 || height == 0 || height > 2048 {
+            return false
+        }
+        if sized && (width != g.width || height != g.height) {
             return false
         }
         let bytes = inputs[g.buffers + i].len
@@ -176,7 +185,7 @@ func metalGraphTargets(r: &mut MetalPacket, g: &mut MetalGraph, inputs: [][]u8) 
         var format = MetalRGBA8Unorm
         var texel: usize = 4
         if i == 0 {
-            if external || kind != 1 || width != g.width || height != g.height {
+            if !sized || kind != 1 {
                 return false
             }
         } else if kind == 2 {
@@ -192,7 +201,7 @@ func metalGraphTargets(r: &mut MetalPacket, g: &mut MetalGraph, inputs: [][]u8) 
         if external && bytes != width * height * texel {
             return false
         }
-        g.textures[i] = MetalTexture.{ format: format, width: width, height: height, external: external }
+        g.textures[i] = MetalTexture.{ format: format, width: width, height: height, external: external, sized: sized }
     }
     return !r.invalid
 }
@@ -272,7 +281,7 @@ func metalGraphAttachments(r: &mut MetalPacket, g: &MetalGraph, p: &mut MetalPas
         }
         p.colors[i] = id
         let first = g.textures[p.colors[0]]
-        if t.width != first.width || t.height != first.height {
+        if t.sized != first.sized || t.width != first.width || t.height != first.height {
             return false
         }
         attached[id] = true
@@ -304,7 +313,7 @@ func metalGraphAttachments(r: &mut MetalPacket, g: &MetalGraph, p: &mut MetalPas
             return false
         }
         let first = g.textures[p.colors[0]]
-        if p.colorCount > 0 && (t.width != first.width || t.height != first.height) {
+        if p.colorCount > 0 && (t.sized != first.sized || t.width != first.width || t.height != first.height) {
             return false
         }
         attached[p.depth] = true
@@ -361,6 +370,17 @@ func metalGraphDraw(r: &mut MetalPacket, g: &MetalGraph, p: &mut MetalPass) -> b
     return !r.invalid && g.sizes[p.arguments] == stride * p.indirectCount && g.sizes[p.instances] % (16 * p.indirectCount) == 0
 }
 
+// Resolve just the viewport-dependent axes at open and after each resize.
+// Literal dispatch counts, including Z, keep their encoded values.
+func metalGraphTiles(p: &mut MetalPass, width: usize, height: usize) {
+    if p.tile[0] != 0 {
+        p.grid[0] = 1 + (width - 1) / p.tile[0]
+    }
+    if p.tile[1] != 0 {
+        p.grid[1] = 1 + (height - 1) / p.tile[1]
+    }
+}
+
 func metalGraphDecode(g: &mut MetalGraph, words: []u32, data: []u8, inputs: [][]u8, pixels: usize, feedback: usize) -> bool {
     var r = MetalPacket.{ words: words }
     if words.len > 8192 || !metalGraphHeader(&mut r, g, data, inputs, pixels, feedback) {
@@ -394,11 +414,21 @@ func metalGraphDecode(g: &mut MetalGraph, words: []u32, data: []u8, inputs: [][]
         if p.compute {
             p.entry = metalSource(&mut r, code, 63)
             for j in 0..3 {
-                p.grid[j] = metalWord(&mut r)
-                if p.grid[j] == 0 || p.grid[j] > 65535 {
+                let value = metalWord(&mut r)
+                let count = value & 0xffff
+                if count == 0 || value > 0x1ffff {
                     return false
                 }
+                if (value & 0x10000) != 0 {
+                    if j == 2 {
+                        return false
+                    }
+                    p.tile[j] = count
+                } else {
+                    p.grid[j] = count
+                }
             }
+            metalGraphTiles(&mut p, g.width, g.height)
             for j in 0..3 {
                 p.block[j] = metalWord(&mut r)
                 if p.block[j] == 0 || p.block[j] > 1024 {

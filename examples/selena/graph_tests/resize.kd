@@ -1,0 +1,143 @@
+pkg graph_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+// Both textures initially match the viewport. Only field should change
+// size and rerun its paint pass. seed must stay at one for the full run.
+const (
+    resizeScene = """
+        @budget(maxSide=12)
+        graph Resize(size: uvec2) {
+            uniform view: paint
+            resource stamp: texture2d(rgba16float, 5, 3)
+            resource field: texture2d(rgba16float, size)
+            buffer seed: history(u32, 1)
+            buffer tilesHit: feedback(u32, 16)
+            pass init = once compute start.seedValue(frame: view, baseValue: seed) dispatch(1, 1, 1)
+            pass fixedPass = once render paint(view) -> color(stamp)
+            pass scaledPass = once render paint(view) -> color(field)
+            pass tally = compute counter.add(frame: view, bias: seed, sums: tilesHit) dispatch(tiles(4), tiles(3), 1)
+            pass show = post compare(view, selScene: field, cached: stamp) -> color(swapchain)
+        }
+        """
+    resizePaint = """
+        material Paint kind screen {
+            param target: vec4
+            surface(pixel) -> color { return vec3(target.z, 1.0, 0.0) }
+        }
+        """
+    resizeCompare = """
+        material Compare kind post {
+            param target: vec4
+            param cached: texture2d
+            surface(pixel) -> color {
+                let fixedSize = size(cached)
+                let extent = sceneSize()
+                if fixedSize.x != 5.0 || fixedSize.y != 3.0 || extent.x != target.x || extent.y != target.y { return vec3(0.0) }
+                let color = sceneColor(pixel.uv)
+                return vec3(sample(cached, pixel.uv).r, color.r, color.g)
+            }
+        }
+        """
+    resizeCounter = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read bias: [1]u32;
+            @group(0) @binding(2) storage read_write sums: [16]u32;
+            @workgroup(1) kernel add(gid: global_invocation_id) {
+                let i = gid.y * 4u + gid.x;
+                sums[i] = sums[i] + bias[0u];
+            }
+        }
+        """
+)
+
+func resizeFixture(f: &mut Fixture) -> bool uses /io/stderr:wo {
+    let shaders = [selena.GraphShader.{ alias: "start", source: seedShader }, selena.GraphShader.{ alias: "paint", source: resizePaint }, selena.GraphShader.{ alias: "counter", source: resizeCounter }, selena.GraphShader.{ alias: "compare", source: resizeCompare }]
+    return link(f, resizeScene, shaders[..])
+}
+
+func resizeGraphs() -> bool uses /gpu:rw, /clock:ro, /io/stderr:wo {
+    var f: Fixture
+    guard resizeFixture(&mut f) else {
+        return false
+    }
+    let widths: [3]usize = [5, 11, 3]
+    let heights: [3]usize = [3, 7, 5]
+    let frame = selena.GraphFrame.{ width: widths[0], height: heights[0] }
+    var block: [128]u8
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: block[..], perFrame: true }]
+    var s: selena.GraphSession
+    if selena.OpenGraph(&f.program, f.code[..], &frame, inputs[..], 2, &mut s) != 0 {
+        return false
+    }
+    defer selena.CloseGraph(&mut s)
+    if selena.ResizeGraph(&s, 0, 1) != selena.GraphExtent || selena.ResizeGraph(&s, 1, 0) != selena.GraphExtent || selena.ResizeGraph(&s, 13, 1) != selena.GraphExtent || selena.ResizeGraph(&s, 1, 13) != selena.GraphExtent {
+        return false
+    }
+    var image: [12 * 12 * 4]u8
+    var words: [64]u8
+    var totals: [16]u32
+    var previous: usize = 4
+    var retired: usize
+    for step in 0..widths.len {
+        let w = widths[step]
+        let h = heights[step]
+        if step != 0 && (selena.ResizeGraph(&s, w, h) != 0 || selena.PollGraph(&s, retired) != selena.GraphStale) {
+            return false
+        }
+        // The second submission changes the color again. Its cached
+        // targets should still carry the first submission's values.
+        var tickets: [2]usize
+        for i in 0..2 {
+            var view = wire.NewByteWriter(block[112..])
+            let value = ((step + i + 1) % 2) as f32
+            if !wire.WriteF32LE(&mut view, w as f32) || !wire.WriteF32LE(&mut view, h as f32) || !wire.WriteF32LE(&mut view, value) {
+                return false
+            }
+            let t = selena.SubmitGraph(&s, inputs[..])
+            if t.err != 0 || t.val == retired {
+                return false
+            }
+            tickets[i] = t.val
+        }
+        if selena.ResizeGraph(&s, 2, 2) != selena.GraphBusy || liveReady(&s, tickets[1]) != 0 {
+            return false
+        }
+        for ticket in tickets {
+            // Even one completed but uncollected slot prevents resizing.
+            image[0] = 71
+            if selena.ResizeGraph(&s, 2, 2) != selena.GraphBusy || selena.CollectGraph(&s, ticket, image[..previous], words[..]) != selena.GraphExtent || image[0] != 71 {
+                return false
+            }
+            if selena.CollectGraph(&s, ticket, image[..4 * w * h], words[..]) != 0 || selena.PollGraph(&s, ticket) != selena.GraphStale {
+                return false
+            }
+            retired = ticket
+            let green = (255 * ((step + 1) % 2)) as u8
+            for i in 0..w * h {
+                let p = 4 * i
+                if image[p] != 255 || image[p + 1] != green || image[p + 2] != 255 || image[p + 3] != 255 {
+                    eprintln("Resize {} by {} changed cached color at pixel {}", w, h, i)
+                    return false
+                }
+            }
+            var reader = wire.NewByteReader(words[..])
+            for i in 0..totals.len {
+                if (i % 4) * 4 < w && (i / 4) * 3 < h {
+                    totals[i] += 1
+                }
+                if wire.ReadU32LE(&mut reader) != totals[i] {
+                    eprintln("Resize {} by {} lost history at tile {}", w, h, i)
+                    return false
+                }
+            }
+        }
+        previous = 4 * w * h
+    }
+    return true
+}

@@ -20,10 +20,14 @@ struct Playback {
     view: [viewBytes]u8,
 }
 
+func suspended(w: &selena.DisplayWindow) -> bool {
+    return w.minimized || w.width == 0 || w.height == 0
+}
+
 // Consume each input snapshot exactly once, including when all three
 // tickets are busy. Pause and minimization stop the animation clock.
 func updateView(play: &mut Playback, w: &selena.DisplayWindow, now: u64) {
-    if w.minimized || w.width == 0 || w.height == 0 {
+    if suspended(w) {
         play.last = 0
         play.dirty = true
         return
@@ -32,6 +36,7 @@ func updateView(play: &mut Playback, w: &selena.DisplayWindow, now: u64) {
         play.elapsed += now - play.last
     }
     play.last = now
+    play.dirty = play.dirty || w.resized
     if play.limit != 0 {
         return
     }
@@ -67,11 +72,14 @@ func updateView(play: &mut Playback, w: &selena.DisplayWindow, now: u64) {
     }
 }
 
-// Submit only the time-varying uniform. The mesh, index range and
-// pipelines stay on the device until the drawable size changes.
+// Only the view changes per submission. Resize the existing session so
+// geometry and pipelines stay resident throughout a window drag.
 func present(session: &selena.GraphSession, display: &mut selena.DisplayWindow, play: &mut Playback) -> i32 uses /gpu:rw, /window:rw, /clock:ro {
     var tickets: [queueDepth]usize
     var sent = play.frames
+    var width = display.width
+    var height = display.height
+    var stale = false
     var draining = false
     play.dirty = true
     play.last = 0
@@ -81,7 +89,10 @@ func present(session: &selena.GraphSession, display: &mut selena.DisplayWindow, 
             return event.err
         }
         updateView(play, display, clock.mono_ns())
-        draining = draining || display.closed || display.resized || (play.limit != 0 && sent == play.limit)
+        draining = draining || display.closed || (play.limit != 0 && sent == play.limit)
+        if display.resized {
+            stale = false
+        }
         // Collect in submission order without a CPU readback. Keep
         // servicing window events while the oldest frame is pending.
         while play.frames < sent {
@@ -98,13 +109,29 @@ func present(session: &selena.GraphSession, display: &mut selena.DisplayWindow, 
         if draining && play.frames == sent {
             return 0
         }
-        if draining || sent - play.frames == queueDepth || display.minimized {
-            clock.sleep_ms(if display.minimized {
+        // Poll again while draining old tickets. A newer extent supersedes
+        // any intermediate sizes, even when the resize flag has cleared.
+        let resize = display.width != width || display.height != height
+        if draining || sent - play.frames == queueDepth || suspended(display) || (resize && play.frames < sent) {
+            clock.sleep_ms(if suspended(display) {
                 16u32
             } else {
                 1u32
             })
             continue
+        }
+        if resize {
+            let rc = selena.ResizeGraph(session, display.width, display.height)
+            if rc == selena.GraphWindow && !stale {
+                stale = true
+                continue
+            }
+            if rc != 0 {
+                return rc
+            }
+            width = display.width
+            height = display.height
+            play.dirty = true
         }
         if play.paused && !play.dirty {
             clock.sleep_ms(8)
@@ -116,6 +143,12 @@ func present(session: &selena.GraphSession, display: &mut selena.DisplayWindow, 
         }
         let updates = [selena.GraphBinding.{ name: "view", bytes: play.view[..] }]
         let result = selena.SubmitGraph(session, updates[..])
+        // A size change can race drawable acquisition. Give the event
+        // loop one poll to observe it before reporting a persistent error.
+        if result.err == selena.GraphWindow && !stale {
+            stale = true
+            continue
+        }
         if result.err == selena.GraphBusy {
             clock.sleep_ms(1)
             continue
@@ -124,6 +157,7 @@ func present(session: &selena.GraphSession, display: &mut selena.DisplayWindow, 
             return result.err
         }
         tickets[sent % queueDepth] = result.val
+        stale = false
         play.dirty = false
         sent += 1
     }
@@ -135,36 +169,54 @@ func playback(display: &mut selena.DisplayWindow, play: &mut Playback) -> i32 us
     if !parameters(tilt, 0.0, indices.len / 4, play.view[..], span[..]) {
         return selena.GraphBindings
     }
-    while !display.closed && (play.limit == 0 || play.frames < play.limit) {
+    while true {
         let event = selena.PollGraphWindow(display)
         if event.err != 0 {
             return event.err
         }
         if display.closed {
-            break
+            return 0
         }
         updateView(play, display, clock.mono_ns())
-        if display.minimized {
-            clock.sleep_ms(16)
-            continue
+        if !suspended(display) {
+            break
         }
-        var session: selena.GraphSession
-        let frame = selena.GraphFrame.{ width: display.width, height: display.height, vertices: vertices[..], indices: indices[..] }
-        let inputs = [selena.GraphBinding.{ name: "view", bytes: play.view[..], perFrame: true }, selena.GraphBinding.{ name: "span", bytes: span[..] }]
-        let opened = selena.OpenWindowGraph(&program, data[..], &frame, inputs[..], queueDepth, display.handle, &mut session)
-        if opened != 0 {
-            return opened
-        }
-        let shown = present(&session, display, play)
-        let closed = selena.CloseGraph(&mut session)
-        if shown != 0 {
-            return shown
-        }
-        if closed != 0 {
-            return closed
-        }
+        clock.sleep_ms(16)
     }
-    return 0
+    var session: selena.GraphSession
+    let frame = selena.GraphFrame.{ width: display.width, height: display.height, vertices: vertices[..], indices: indices[..] }
+    let inputs = [selena.GraphBinding.{ name: "view", bytes: play.view[..], perFrame: true }, selena.GraphBinding.{ name: "span", bytes: span[..] }]
+    let opened = selena.OpenWindowGraph(&program, data[..], &frame, inputs[..], queueDepth, display.handle, &mut session)
+    if opened != 0 {
+        return opened
+    }
+    let shown = present(&session, display, play)
+    let closed = selena.CloseGraph(&mut session)
+    if shown != 0 {
+        return shown
+    }
+    return closed
+}
+
+test "paused resize keeps one redraw pending while old tickets finish" {
+    var play = Playback.{ paused: true, elapsed: 9, zoom: 1.0 }
+    var w = selena.DisplayWindow.{ width: 800, height: 800, resized: true }
+    updateView(&mut play, &w, 10)
+    assert(play.dirty && play.elapsed == 9)
+    w.resized = false
+    updateView(&mut play, &w, 20)
+    assert(play.dirty && play.elapsed == 9)
+    play.dirty = false
+    updateView(&mut play, &w, 30)
+    assert(!play.dirty)
+    w.width = 0
+    updateView(&mut play, &w, 40)
+    assert(play.last == 0 && play.dirty)
+    w.width = 640
+    w.height = 640
+    play.paused = false
+    updateView(&mut play, &w, 500)
+    assert(play.elapsed == 9 && play.dirty)
 }
 
 func live(limit: usize) -> i32 uses /gpu:rw, /window:rw, /clock:ro, /io/stdout:wo {
