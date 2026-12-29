@@ -15,6 +15,7 @@ struct Page {
     play: usize,
     reset: usize,
     status: usize,
+    feedback: ?u64,
 }
 
 func number(raw: []u8) -> usize {
@@ -44,7 +45,7 @@ func find(root: usize, selector: str) -> usize uses /net:rw, /rand:ro, /io/stder
     return number(field(node("DOM.querySelector", root, selector), "nodeId"))
 }
 
-func document(controls: bool) -> Page uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
+func document(controls: bool, feedback: ?u64) -> Page uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
     for i in 0..80 {
         // Navigation invalidates the blank document's node IDs. Retry the
         // entire lookup if HTML parsing or navigation is still in progress.
@@ -58,6 +59,9 @@ func document(controls: bool) -> Page uses /net:rw, /rand:ro, /clock:ro, /io/std
                 return Page.{ canvas: canvas, status: status }
             }
             let play = find(root, "button#play")
+            if feedback.has_val && status != 0 && play != 0 {
+                return Page.{ canvas: canvas, play: play, status: status, feedback: feedback }
+            }
             let reset = find(root, "button#reset")
             if play != 0 && reset != 0 && status != 0 {
                 return Page.{ canvas: canvas, play: play, reset: reset, status: status }
@@ -101,6 +105,29 @@ test "WebGPU samples match completed submissions and at most three pending frame
     assert(!queueMatches(10, 6, 4) && !queueMatches(10, 11, 0) && !queueMatches(10, 9, 0))
 }
 
+func feedbackWords(raw: str, frame: usize, expected: u64) -> bool {
+    var words: [16]u64
+    let n = text.ParseUintList(raw.bytes(), 44, words[..]) ?? 0
+    if n != words.len || words[0] != (frame as u64) || words[1] != expected {
+        return false
+    }
+    for word in words {
+        if word > 4294967295u64 {
+            return false
+        }
+    }
+    return true
+}
+
+test "feedback contains exactly 16 u32 words and belongs to the current frame" {
+    let sample = "5,3,0,0,0,0,0,0,0,0,0,0,0,0,0,4294967295"
+    assert(feedbackWords(sample, 5, 3))
+    assert(!feedbackWords(sample, 6, 3) && !feedbackWords(sample, 5, 1))
+    assert(!feedbackWords("5,3", 5, 3))
+    assert(!feedbackWords("5,3,0,0,0,0,0,0,0,0,0,0,0,0,0,4294967296", 5, 3))
+    assert(!feedbackWords("5,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0", 5, 3))
+}
+
 // A paused frame is ready only after the GPU's completion callback. The
 // in-flight count must agree with the number of completed submissions.
 func waitFor(page: &Page, state: str, minimum: usize) -> usize uses /net:rw, /rand:ro, /clock:ro, /io/stderr:wo {
@@ -123,10 +150,25 @@ func waitFor(page: &Page, state: str, minimum: usize) -> usize uses /net:rw, /ra
         if mode == state && count >= minimum && (state == "playing" || pending == 0) {
             let passes = counter(attrs, "data-passes")
             let programs = counter(attrs, "data-programs")
-            let wrongScene = page.play != 0 && (passes != 4 || programs != 4 || attribute(attrs, "data-interactive") != "true")
+            let wrongScene = page.reset != 0 && (passes != 4 || programs != 4 || attribute(attrs, "data-interactive") != "true")
             if passes == 0 || programs == 0 || wrongScene {
                 eprintln("Unexpected canvas state {}", attrs.as_str())
                 return 0
+            }
+            let feedback = page.feedback
+            if feedback.has_val && state == "paused" {
+                let mapped = counter(attrs, "data-feedback-frame")
+                // Mapping can finish after queue completion. Require the latest
+                // frame to stay current throughout the pause settling period.
+                if mapped < sent && last != count && clock.mono_ns() - start < 19000000000u64 {
+                    clock.sleep_ms(35)
+                    continue
+                }
+                let raw = attribute(attrs, "data-feedback")
+                if mapped != sent || !feedbackWords(raw, sent, feedback.val) {
+                    eprintln("Expected feedback for frame {} and word 1 equal to {}. Received frame {} and words {}.", sent, feedback.val, mapped, raw)
+                    return 0
+                }
             }
             // A final animation callback can already be queued when pause
             // becomes visible, even after the previous submission completes.

@@ -250,6 +250,36 @@ The same Selena bounds kernel checks indirect arguments on both platforms.
 Use zero for the first instance on adapters without
 [`indirect-first-instance`](https://www.w3.org/TR/webgpu/#indirect-first-instance).
 
+### Read a small result without stalling the frame loop
+
+Try a graph that animates ten bars entirely on the GPU. The
+[compute shader](../examples/selena/feedback/meter.sel) changes the
+instance positions, fills the indirect draw arguments and increments
+a frame counter. It needs neither a mesh file nor a motion module.
+
+```sh
+kuda build --target=webgpu -o pulse.html examples/selena/feedback/scene.sel
+```
+
+Open `pulse.html?feedback` to opt into asynchronous readback. The
+graph declares one `feedback(u32, 16)` buffer. Each submission copies
+its 64 bytes into one of three reusable buffers. The player waits
+asynchronously for both mapping and GPU completion before it recycles
+that slot. Without `?feedback`, the buffer stays on the GPU and the
+player creates no readback buffers.
+
+The canvas fires `selena-feedback` for each new latest result.
+`event.detail.frame` is the one-based submission number, and
+`event.detail.words` is a copied `Uint32Array`. You can also inspect
+`data-feedback-frame` and `data-feedback` on the canvas. A delayed
+result from an older frame cannot replace a newer one. On the first
+paused frame (`?paused&feedback`), the first two words are 1 and 10.
+
+On Apple Silicon, run `kuda run examples/selena/feedback` from the
+checkout. The [native example](../examples/selena/feedback/main.kd)
+checks 12 submissions with three frames in flight. It reads four
+pixels on the first frame and all 16 feedback words on every frame.
+
 ### Check browser output
 
 The [Kuda browser check](../scripts/selena_webgpu/main.kd) expects
@@ -260,14 +290,17 @@ it when done. Pass an absolute path to the live page and a new directory.
 ```sh
 kuda run scripts/selena_webgpu -- "$PWD/brooch.html" frames
 kuda run scripts/selena_webgpu -- --pixel "$PWD/sky.html" 31 115 184
+kuda run scripts/selena_webgpu -- --feedback "$PWD/pulse.html" 10
 ```
 
 The first command checks input, motion, pause, reset, the number of
 pending frames and a narrow viewport. It saves desktop, mobile and
 canvas images. The second checks the sky at its center. Supply four
 RGB triples instead to sample each quadrant in reading order. Add a
-final integer to set the graph's conditional count. On WSL, put
-`--windows` before the page path or `--pixel` to open a drive-mounted
+final integer to set the graph's conditional count. The third command
+checks a counter in word zero and the given value in word one on both
+sides of a play and pause cycle. On WSL, put
+`--windows` before the page path or mode to open a drive-mounted
 file in Windows Chromium.
 
 Compare a native reference PNG with the initial 1024 × 1024 canvas

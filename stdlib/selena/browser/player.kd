@@ -64,8 +64,20 @@ func resources(s: browser.Value) {
         if item.instance {
             flags += usage.VERTEX
         }
+        let capture = s.capture && item.mode == "feedback"
+        if capture {
+            flags += usage.COPY_SRC
+        }
         let data = unpack("input-" + item.name)
-        s.buffers.set(item.name, allocate(s, item.name, flags, item.bytes, data))
+        let storage = allocate(s, item.name, flags, item.bytes, data)
+        s.buffers.set(item.name, storage)
+        if capture {
+            s.feedback = storage
+            s.available = browser.Array()
+            while s.available.length < 3 {
+                s.available.push(allocate(s, "Selena feedback", usage.MAP_READ + usage.COPY_DST, item.bytes, null))
+            }
+        }
     })
     let vertices = s.vertexData
     let indices = s.indexData
@@ -425,7 +437,7 @@ func pipelines(s: browser.Value) -> browser.Value {
     return env.Promise.all(jobs)
 }
 
-func encode(s: browser.Value) {
+func encode(s: browser.Value) -> browser.Value {
     let env = browser.Global()
     let surface = s.context.getCurrentTexture().createView()
     let encoder = s.device.createCommandEncoder()
@@ -464,8 +476,42 @@ func encode(s: browser.Value) {
             }
         }
     })
+    var snapshot = null
+    if s.feedback {
+        snapshot = s.available.pop()
+        encoder.copyBufferToBuffer(s.feedback, 0, snapshot, 0, s.feedback.size)
+    }
     s.device.queue.submit(browser.Array(encoder.finish()))
     s.repopulate = false
+    return snapshot
+}
+
+// Mapping and GPU completion are distinct promises. Reserve a readback
+// buffer until both settle, then copy just the 16 words before unmapping.
+// A delayed mapping must never replace a newer frame's feedback.
+func finishFrame(s: browser.Value, buffer: browser.Value, ticket: f64) {
+    let env = browser.Global()
+    if !buffer {
+        s.device.queue.onSubmittedWorkDone().then(s.completed, s.failed)
+        return
+    }
+    let waits = browser.Array(buffer.mapAsync(env.GPUMapMode.READ), s.device.queue.onSubmittedWorkDone())
+    env.Promise.all(waits).then(|values: browser.Value| {
+        if s.closed {
+            return
+        }
+        let words = browser.New(env.Uint32Array, buffer.getMappedRange()).slice()
+        buffer.unmap()
+        s.available.push(buffer)
+        s.completed(values)
+        if ticket > s.latest {
+            s.latest = ticket
+            s.canvas.dataset.feedback = words.join(",")
+            s.canvas.dataset.feedbackFrame = ticket
+            let sample = browser.Object.{ frame: ticket, words: words }
+            s.canvas.dispatchEvent(browser.New(env.CustomEvent, "selena-feedback", browser.Object.{ detail: sample }))
+        }
+    }, s.failed)
 }
 
 // One animation callback at most. If the GPU falls behind, keep the most
@@ -506,12 +552,12 @@ func tick(s: browser.Value, now: f64) {
         }
         queue.writeBuffer(s.buffers.get("view"), 0, s.view)
     }
-    encode(s)
+    let reading = encode(s)
     s.submitted += 1
     s.pending += 1
     s.canvas.dataset.submitted = s.submitted
     s.canvas.dataset.pending = s.pending
-    queue.onSubmittedWorkDone().then(s.completed, s.failed)
+    finishFrame(s, reading, s.submitted)
     if s.play {
         request(s)
     }
@@ -583,11 +629,20 @@ func controls(s: browser.Value) {
         resetView(s)
     }
     canvas.onkeydown = |e: browser.Value| {
+        // Leave browser shortcuts to the browser. Only arrows and zoom
+        // repeat while a key is held, as in the native window.
+        if e.metaKey || e.ctrlKey || e.altKey {
+            return
+        }
         if e.key == " " {
-            s.play = !s.play
-            playback(s)
-        } else if e.key == "Home" || (e.key == "r" && !e.ctrlKey && !e.metaKey) {
-            resetView(s)
+            if !e.repeat {
+                s.play = !s.play
+                playback(s)
+            }
+        } else if e.key == "Home" || e.key == "r" || e.key == "R" {
+            if !e.repeat {
+                resetView(s)
+            }
         } else if s.motion && e.key == "ArrowLeft" {
             orbit(s, -0.12, 0, 1)
         } else if s.motion && e.key == "ArrowRight" {
@@ -630,7 +685,13 @@ func controls(s: browser.Value) {
     canvas.onwheel = |e: browser.Value| {
         if !e.ctrlKey {
             e.preventDefault()
-            orbit(s, 0, 0, env.Math.exp(-e.deltaY * 0.001))
+            var unit = 1
+            if e.deltaMode == 1 {
+                unit = 16
+            } else if e.deltaMode == 2 {
+                unit = canvas.clientHeight
+            }
+            orbit(s, 0, 0, env.Math.exp(-e.deltaY * unit * 0.001))
         }
     }
     canvas.ondblclick = |e: browser.Value| {
@@ -698,6 +759,10 @@ func start(s: browser.Value, device: browser.Value) {
     s.format = browser.Global().navigator.gpu.getPreferredCanvasFormat()
     s.context.configure(browser.Object.{ device: device, format: s.format, alphaMode: "opaque" })
     resources(s)
+    if s.capture && !s.feedback {
+        stop(s, "This graph has no feedback buffer.")
+        return
+    }
     pipelines(s).then(|results: browser.Value| {
         ready(s)
     }, s.failed)
@@ -707,6 +772,8 @@ func main() {
     let env = browser.Global()
     let query = browser.New(env.URLSearchParams, env.location.search)
     let s = browser.Object.{ canvas: element("frame"), plan: descriptor("graph"), steps: browser.Array(), slots: browser.Array(), shaders: browser.New(env.Map), buffers: browser.New(env.Map), samplers: browser.New(env.Map), views: browser.New(env.Map), submitted: 0, pending: 0, finished: 0, play: !query.has("paused") && !env.matchMedia("(prefers-reduced-motion: reduce)").matches }
+    s.capture = query.has("feedback")
+    s.latest = 0
     let size = env.Number(query.get("size"))
     if env.Number.isInteger(size) && size > 0 {
         s.size = size

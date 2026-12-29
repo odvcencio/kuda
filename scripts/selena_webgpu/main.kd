@@ -2,7 +2,7 @@ pkg webgpu_check
 
 import std.text
 
-func pageURL(path: str, windows: bool, gate: str, mut dst: []mut u8) -> str {
+func pageURL(path: str, windows: bool, gate: str, feedback: bool, mut dst: []mut u8) -> str {
     if !str.starts_with(path, "/") || str.starts_with(path, "//") || !str.ends_with(path, ".html") {
         return ""
     }
@@ -32,7 +32,7 @@ func pageURL(path: str, windows: bool, gate: str, mut dst: []mut u8) -> str {
             return ""
         }
     }
-    if !b.Append("?paused") {
+    if !b.Append("?paused") || (feedback && !b.Append("&feedback")) {
         return ""
     }
     if gate != "" {
@@ -181,8 +181,26 @@ func exercise(page: &Page, dir: str) -> bool uses /net:rw, /rand:ro, /clock:ro, 
     return true
 }
 
+// Exercise more than three submissions so every staging slot can be reused.
+func checkFeedback(page: &Page) -> bool uses /net:rw, /rand:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let first = waitFor(page, "paused", 1)
+    if first == 0 || !gesture(page.play, 0) {
+        return false
+    }
+    let running = waitFor(page, "playing", first + 4)
+    if running == 0 || !gesture(page.play, 0) {
+        return false
+    }
+    let final = waitFor(page, "paused", running)
+    if final == 0 {
+        return false
+    }
+    println("WebGPU feedback matched frames {} and {}. Both snapshots had 16 u32 words and word 1 was {}.", first, final, page.feedback ?? 0)
+    return true
+}
+
 // Attach only to the new blank target and leave the runner's browser open.
-func inspect(navigation: str, dir: str, expected: []u8) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func inspect(navigation: str, dir: str, expected: []u8, feedback: ?u64) -> bool uses /net:rw, /rand:ro, /clock:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let created = command("Target.createTarget", "{\"url\":\"about:blank\"}")
     let target = plain(field(created, "targetId"))
     if !identifier(target) {
@@ -213,13 +231,16 @@ func inspect(navigation: str, dir: str, expected: []u8) -> bool uses /net:rw, /r
         eprintln("Cannot navigate to the supplied HTML file.")
         return false
     }
-    let page = document(expected.len == 0)
+    let page = document(expected.len == 0, feedback)
     if page.canvas == 0 {
         eprintln("Could not find the Selena canvas and status in the generated page.")
         return false
     }
     if expected.len != 0 {
         return checkPixel(&page, expected)
+    }
+    if feedback.has_val {
+        return checkFeedback(&page)
     }
     return exercise(&page, dir)
 }
@@ -235,14 +256,16 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
         from += 1
     }
     let pixel = os.argc() > from && os.argv(from) == "--pixel"
-    if pixel {
+    let feedback = os.argc() > from && os.argv(from) == "--feedback"
+    if pixel || feedback {
         from += 1
     }
     let n = os.argc() - from
-    if (pixel && n != 4 && n != 5 && n != 13 && n != 14) || (!pixel && n != 2) {
+    if (pixel && n != 4 && n != 5 && n != 13 && n != 14) || (feedback && n != 2 && n != 3) || (!pixel && !feedback && n != 2) {
         eprintln("kuda run scripts/selena_webgpu -- [--windows] /absolute/index.html NEW_DIRECTORY")
         eprintln("kuda run scripts/selena_webgpu -- [--windows] --pixel /absolute/scene.html R G B [COUNT]")
         eprintln("Give four RGB triples to check upper left, upper right, lower left and lower right.")
+        eprintln("kuda run scripts/selena_webgpu -- [--windows] --feedback /absolute/scene.html WORD1 [COUNT]")
         eprintln("kuda run scripts/selena_webgpu -- --compare native.png canvas.png")
         return 2
     }
@@ -251,6 +274,7 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
     var size: usize
     var gate = ""
     var dir = ""
+    var word1: ?u64
     if pixel {
         size = 3
         if n >= 13 {
@@ -264,13 +288,13 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
             }
             rgb[i] = c as u8
         }
-        if n == size + 2 {
-            gate = os.argv(from + 1 + size)
-            if gate == "" {
-                eprintln("Expected a nonnegative integer count.")
-                return 2
-            }
+    } else if feedback {
+        let value = text.ParseUint(os.argv(from + 1).bytes()) ?? 4294967296u64
+        if value > 4294967295u64 {
+            eprintln("Expected an unsigned decimal 32-bit value for feedback word 1.")
+            return 2
         }
+        word1 = some(value)
     } else {
         dir = os.argv(from + 1)
         if dir.len == 0 || fs.exists(dir) {
@@ -278,7 +302,14 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
             return 2
         }
     }
-    let navigation = pageURL(file, windows, gate, params[..])
+    if (pixel && n == size + 2) || (feedback && n == 3) {
+        gate = os.argv(os.argc() - 1)
+        if gate == "" {
+            eprintln("Expected a nonnegative integer count.")
+            return 2
+        }
+    }
+    let navigation = pageURL(file, windows, gate, feedback, params[..])
     if navigation == "" || !fs.exists(file) {
         eprintln("Expected an absolute path to an existing HTML file and an optional nonnegative integer count.")
         return 2
@@ -301,7 +332,7 @@ func main() -> i32 uses /net:rw, /rand:ro, /clock:ro, /env:ro, /fs:rw, /io/stdou
         eprintln("Browser WebSocket upgrade failed.")
         return 1
     }
-    if (!pixel && fs.mkdir_all(dir).err != 0) || !inspect(navigation, dir, rgb[..size]) {
+    if (dir != "" && fs.mkdir_all(dir).err != 0) || !inspect(navigation, dir, rgb[..size], word1) {
         eprintln("WebGPU browser verification failed.")
         return 1
     }
@@ -315,19 +346,21 @@ test "only runner loopback endpoints and absolute local HTML pages are accepted"
     assert(portEnd("ws://127.0.0.1:9200/devtools/page/1234") == 0)
     assert(portEnd("ws://192.0.2.1:9200/devtools/browser/1234") == 0)
     var url: [256]u8
-    assert(pageURL("/tmp/my page.html", false, "", url[..]) == "{\"url\":\"file:///tmp/my%20page.html?paused\"}")
-    assert(pageURL("relative.html", false, "", url[..]) == "" && pageURL("//host/page.html", false, "", url[..]) == "")
-    assert(pageURL("/example.html", false, "", url[..4]) == "")
-    assert(pageURL("/mnt/d/my page.html", true, "", url[..]) == "{\"url\":\"file:///D:/my%20page.html?paused\"}")
-    assert(pageURL("/mnt/share/demo.html", true, "", url[..]) == "" && pageURL("/mnt/1/demo.html", true, "", url[..]) == "")
+    assert(pageURL("/tmp/my page.html", false, "", false, url[..]) == "{\"url\":\"file:///tmp/my%20page.html?paused\"}")
+    assert(pageURL("relative.html", false, "", false, url[..]) == "" && pageURL("//host/page.html", false, "", false, url[..]) == "")
+    assert(pageURL("/example.html", false, "", false, url[..4]) == "")
+    assert(pageURL("/mnt/d/my page.html", true, "", false, url[..]) == "{\"url\":\"file:///D:/my%20page.html?paused\"}")
+    assert(pageURL("/mnt/share/demo.html", true, "", false, url[..]) == "" && pageURL("/mnt/1/demo.html", true, "", false, url[..]) == "")
 }
 
 test "gate counts are exact browser integers and cannot add query fields" {
     var url: [256]u8
-    assert(pageURL("/sky.html", false, "0", url[..]) == "{\"url\":\"file:///sky.html?paused&count=0\"}")
-    assert(pageURL("/mnt/c/sky.html", true, "17", url[..]) == "{\"url\":\"file:///C:/sky.html?paused&count=17\"}")
+    assert(pageURL("/sky.html", false, "0", false, url[..]) == "{\"url\":\"file:///sky.html?paused&count=0\"}")
+    assert(pageURL("/mnt/c/sky.html", true, "17", false, url[..]) == "{\"url\":\"file:///C:/sky.html?paused&count=17\"}")
+    assert(pageURL("/gate.html", false, "", true, url[..]) == "{\"url\":\"file:///gate.html?paused&feedback\"}")
+    assert(pageURL("/gate.html", false, "2", true, url[..]) == "{\"url\":\"file:///gate.html?paused&feedback&count=2\"}")
     let invalid = ["-1", "1.5", "1&size=3", "9007199254740992"]
     for bad in invalid {
-        assert(pageURL("/sky.html", false, bad, url[..]) == "")
+        assert(pageURL("/sky.html", false, bad, false, url[..]) == "")
     }
 }

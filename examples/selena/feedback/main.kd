@@ -1,0 +1,132 @@
+pkg feedback
+
+import (
+    std.selena
+    std.wire
+)
+
+const (
+    width: usize = 80
+    height: usize = 48
+    depth: usize = 3
+    frames: usize = 12
+)
+
+// The session copies its resources before the shader source arena closes.
+func prepare(session: &mut selena.GraphSession, run: bool) -> i32 uses /fs:ro, /gpu:rw, /io/stderr:wo {
+    arena text(8KiB) {
+        let scene = fs.read_file(text, "examples/selena/feedback/scene.sel")
+        let meter = fs.read_file(text, "examples/selena/feedback/meter.sel")
+        if scene.err != 0 || meter.err != 0 {
+            eprintln("Run from the Kuda repository root so scene.sel and meter.sel are available.")
+            return selena.GraphInvalid
+        }
+        let shaders = [selena.GraphShader.{ alias: "meter", source: meter.val.as_str() }]
+        var graph: selena.NativeGraph
+        var code: [32768]u8
+        var out: selena.GraphOutput
+        if !selena.CompileNativeGraph(scene.val.as_str(), shaders[..], code[..], &mut graph, &mut out) {
+            eprintln("line {}: {}", out.line, out.message[..out.messageBytes].as_str())
+            return selena.GraphInvalid
+        }
+        let frame = selena.GraphFrame.{ width: width, height: height }
+        var inputs: [1]selena.GraphBinding
+        if !run {
+            return selena.CheckGraphFrame(&graph, code[..], &frame, inputs[..0], width * height * 4, 64)
+        }
+        return selena.OpenGraph(&graph, code[..], &frame, inputs[..0], depth, session)
+    }
+}
+
+// At phase zero the left bar covers both samples. The right bar is short.
+func checkImage(image: []u8) -> bool uses /io/stderr:wo {
+    let rgba: [16]u8 = [64, 204, 191, 255, 4, 12, 28, 255, 64, 204, 191, 255, 191, 102, 64, 255]
+    for i in 0..4 {
+        let x = width / 4 + (i % 2) * (width / 2)
+        let y = height / 4 + (i / 2) * (height / 2)
+        let p = 4 * (y * width + x)
+        if image[p..p + 4] != rgba[i * 4..i * 4 + 4] {
+            eprintln("Pixel ({}, {}) was ({}, {}, {}, {}).", x, y, image[p], image[p + 1], image[p + 2], image[p + 3])
+            return false
+        }
+    }
+    return true
+}
+
+func verify(session: &selena.GraphSession) -> bool uses /gpu:rw, /clock:ro, /io/stderr:wo {
+    var tickets: [depth]usize
+    var updates: [1]selena.GraphBinding
+    var image: [width * height * 4]u8
+    var stats: [64]u8
+    var sent: usize
+    for i in 0..frames {
+        // Keep three frames in flight and collect the oldest ticket first.
+        while sent < frames && sent - i < depth {
+            let next = selena.SubmitGraph(session, updates[..0])
+            if next.err != 0 {
+                eprintln("Submit {}: {}", sent + 1, selena.GraphMessage(next.err))
+                return false
+            }
+            tickets[sent % depth] = next.val
+            sent += 1
+        }
+        // Read color only once. Each frame has a distinct feedback snapshot.
+        let count = if i == 0 {
+            image.len
+        } else {
+            0usize
+        }
+        let start = clock.mono_ns()
+        while true {
+            let rc = selena.CollectGraph(session, tickets[i % depth], image[..count], stats[..])
+            if rc == 0 {
+                break
+            }
+            if rc != selena.GraphPending || clock.mono_ns() - start >= 10000000000 {
+                eprintln("Collect {}: {}", i + 1, selena.GraphMessage(rc))
+                return false
+            }
+            clock.sleep_ms(1)
+        }
+        if i == 0 && !checkImage(image[..]) {
+            return false
+        }
+        var expected: [16]u32
+        expected[0] = (i + 1) as u32
+        expected[1] = 10
+        var reader = wire.NewByteReader(stats[..])
+        for j, want in expected {
+            let got = wire.ReadU32LE(&mut reader)
+            if got != want {
+                eprintln("Frame {} feedback[{}] expected {}, got {}", i + 1, j, want, got)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func main() -> i32 uses /fs:ro, /gpu:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var session: selena.GraphSession
+    let rc = prepare(&mut session, true)
+    if rc != 0 {
+        eprintln("Open: {}", selena.GraphMessage(rc))
+        return 1
+    }
+    let ok = verify(&session)
+    let closed = selena.CloseGraph(&mut session)
+    if closed != 0 {
+        eprintln("Close: {}", selena.GraphMessage(closed))
+        return 1
+    }
+    if !ok {
+        return 1
+    }
+    println("Verified {} Metal frames, 10 bars per frame and four first-frame pixels.", frames)
+    return 0
+}
+
+test "Pulse links and accepts one RGBA frame and 16 feedback words without a GPU" {
+    var session: selena.GraphSession
+    assert(prepare(&mut session, false) == 0 && session.handle == 0)
+}
