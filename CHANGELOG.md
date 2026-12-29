@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).
+
 - Browser programs can use literal constants, `guard` and inclusive or exclusive integer range loops. Callbacks keep their own iteration index.
 
 - `--target=browser` supports local ES module imports, named function exports, libraries without `main`, and synchronous exception handling with `browser.Try` and `browser.Throw`.
