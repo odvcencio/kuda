@@ -1092,6 +1092,10 @@ clip to `len`, and a reversed range (`lo > hi`) yields an empty view. Either
 bound may be omitted, defaulting to the start or end of the array. Incoming
 slice spans are validated in 64 bits so `ptr + len * stride` cannot wrap `i32`.
 
+The wasm32 runtime provides sine and cosine for both `f32` and `f64`, using
+Kuda range reduction. These routines link on demand as private symbols without
+host imports.
+
 ## Reproduce a Linux release
 
 Start from a clean Linux/amd64 checkout. Set `KUDA_BIN` to the absolute
