@@ -1,0 +1,1007 @@
+// std.xml streams one UTF-8 XML 1.0 document. Names include any prefix.
+// DTDs and user-defined entities are unsupported. Both cursors allow 64
+// levels of elements and 32 attributes per start tag.
+pkg std.xml
+
+import std.text
+
+const (
+    ByteTab: u8 = 9
+    ByteLF: u8 = 10
+    ByteCR: u8 = 13
+    ByteSpace: u8 = 32
+    ByteQuote: u8 = 34
+    ByteHash: u8 = 35
+    ByteAmp: u8 = 38
+    ByteApos: u8 = 39
+    ByteDash: u8 = 45
+    ByteDot: u8 = 46
+    ByteZero: u8 = 48
+    ByteNine: u8 = 57
+    ByteColon: u8 = 58
+    ByteSemi: u8 = 59
+    ByteLt: u8 = 60
+    ByteEqual: u8 = 61
+    ByteGt: u8 = 62
+    ByteA: u8 = 65
+    ByteF: u8 = 70
+    ByteZ: u8 = 90
+    ByteUnderscore: u8 = 95
+    ByteLowerA: u8 = 97
+    ByteLowerF: u8 = 102
+    ByteLowerX: u8 = 120
+    ByteLowerZ: u8 = 122
+)
+
+enum XmlErr {
+    Syntax, // invalid XML, invalid UTF-8, or a misplaced writer operation
+    End, // incomplete document or reference
+    Mismatch, // an end tag does not match the open element
+    Duplicate, // repeated attribute name
+    Limit, // too many nested elements or attributes
+    Short, // caller output is too small
+}
+
+func space(b: u8) -> bool {
+    return b == ByteSpace || b == ByteLF || b == ByteCR || b == ByteTab
+}
+
+func skipSpace(s: []u8, pos: usize) -> usize {
+    var i = pos
+    while i < s.len && space(s[i]) {
+        i += 1
+    }
+    return i
+}
+
+func starts(s: []u8, at: usize, part: []u8) -> bool {
+    return at <= s.len && part.len <= s.len - at && s[at..at + part.len] == part
+}
+
+// The XML 1.0 Char production excludes controls, surrogates, FFFE and FFFF.
+func validScalar(cp: u32) -> bool {
+    return cp == ByteTab as u32 || cp == ByteLF as u32 || cp == ByteCR as u32 || (cp >= ByteSpace as u32 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) || (cp >= 0x10000 && cp <= 0x10ffff)
+}
+
+func validChars(s: []u8) -> bool {
+    var i: usize
+    while i < s.len {
+        match text.NextCodepoint(s, i) {
+            Result.Ok(c) => {
+                if !validScalar(c.value) {
+                    return false
+                }
+                i = c.next
+            },
+            _ => {
+                return false
+            },
+        }
+    }
+    return true
+}
+
+// NameStartChar and NameChar from XML 1.0, fifth edition.
+func nameChar(cp: u32, first: bool) -> bool {
+    if cp < 128 {
+        let b = cp as u8
+        if b == ByteColon || b == ByteUnderscore || (b >= ByteA && b <= ByteZ) || (b >= ByteLowerA && b <= ByteLowerZ) {
+            return true
+        }
+        return !first && (b == ByteDash || b == ByteDot || (b >= ByteZero && b <= ByteNine))
+    }
+    if !first && (cp == 0xb7 || (cp >= 0x300 && cp <= 0x36f) || (cp >= 0x203f && cp <= 0x2040)) {
+        return true
+    }
+    if (cp >= 0xc0 && cp <= 0xd6) || (cp >= 0xd8 && cp <= 0xf6) || (cp >= 0xf8 && cp <= 0x2ff) {
+        return true
+    }
+    if (cp >= 0x370 && cp <= 0x37d) || (cp >= 0x37f && cp <= 0x1fff) || (cp >= 0x200c && cp <= 0x200d) {
+        return true
+    }
+    if (cp >= 0x2070 && cp <= 0x218f) || (cp >= 0x2c00 && cp <= 0x2fef) || (cp >= 0x3001 && cp <= 0xd7ff) {
+        return true
+    }
+    return (cp >= 0xf900 && cp <= 0xfdcf) || (cp >= 0xfdf0 && cp <= 0xfffd) || (cp >= 0x10000 && cp <= 0xeffff)
+}
+
+func nameEnd(s: []u8, at: usize) -> usize {
+    var i = at
+    while i < s.len {
+        match text.NextCodepoint(s, i) {
+            Result.Ok(c) => {
+                if !nameChar(c.value, i == at) {
+                    return i
+                }
+                i = c.next
+            },
+            _ => {
+                return i
+            },
+        }
+    }
+    return i
+}
+
+struct Reference {
+    scalar: u32,
+    end: usize,
+}
+
+// at points to an ampersand. Named references have no recursive expansion.
+func reference(s: []u8, at: usize) -> Reference ! XmlErr {
+    var i = at + 1
+    guard i < s.len else {
+        fail XmlErr.End
+    }
+    var cp: u32
+    if s[i] == ByteHash {
+        i += 1
+        var base: u32 = 10
+        if i < s.len && s[i] == ByteLowerX {
+            base = 16
+            i += 1
+        }
+        let start = i
+        while i < s.len && s[i] != ByteSemi {
+            let b = s[i]
+            var digit: u32
+            if b >= ByteZero && b <= ByteNine {
+                digit = (b - ByteZero) as u32
+            } else if base == 16 && b >= ByteLowerA && b <= ByteLowerF {
+                digit = (b - ByteLowerA) as u32 + 10
+            } else if base == 16 && b >= ByteA && b <= ByteF {
+                digit = (b - ByteA) as u32 + 10
+            } else {
+                fail XmlErr.Syntax
+            }
+            guard cp <= (0x10ffff - digit) / base else {
+                fail XmlErr.Syntax
+            }
+            cp = cp * base + digit
+            i += 1
+        }
+        guard i > start && validScalar(cp) else {
+            fail XmlErr.Syntax
+        }
+    } else {
+        let start = i
+        while i < s.len && s[i] != ByteSemi {
+            guard i - start < 4 else {
+                fail XmlErr.Syntax
+            }
+            i += 1
+        }
+        guard i < s.len else {
+            fail XmlErr.End
+        }
+        let name = s[start..i]
+        if name == b"amp" {
+            cp = ByteAmp as u32
+        } else if name == b"lt" {
+            cp = ByteLt as u32
+        } else if name == b"gt" {
+            cp = ByteGt as u32
+        } else if name == b"quot" {
+            cp = ByteQuote as u32
+        } else if name == b"apos" {
+            cp = ByteApos as u32
+        } else {
+            fail XmlErr.Syntax
+        }
+    }
+    guard i < s.len else {
+        fail XmlErr.End
+    }
+    return Reference.{ scalar: cp, end: i + 1 }
+}
+
+// UnescapeEntity decodes all references in a text or attribute span.
+func UnescapeEntity(raw: []u8, mut out: []mut u8) -> []u8 ! XmlErr {
+    var dst = text.NewStringBuilder(out)
+    var i: usize
+    while i < raw.len {
+        if raw[i] == ByteAmp {
+            let ent = reference(raw, i)?
+            guard dst.AppendCodepoint(ent.scalar) else {
+                fail XmlErr.Short
+            }
+            i = ent.end
+        } else {
+            let start = i
+            while i < raw.len && raw[i] != ByteAmp {
+                i += 1
+            }
+            let part = raw[start..i]
+            guard validChars(part) else {
+                fail XmlErr.Syntax
+            }
+            guard dst.Append(part.as_str()) else {
+                fail XmlErr.Short
+            }
+        }
+    }
+    return dst.Bytes()
+}
+
+// Writer names point back into the output so callers may reuse input buffers.
+struct XmlBuf {
+    dst: text.StringBuilder,
+    stack: [64][]u8,
+    names: [32][]u8,
+    depth: usize,
+    count: usize,
+    root: bool,
+    pending: bool,
+    failed: bool,
+    err: XmlErr,
+}
+
+func XmlInit(mut out: []mut u8) -> XmlBuf {
+    return XmlBuf.{ dst: text.NewStringBuilder(out) }
+}
+
+func reject(w: &mut XmlBuf, err: XmlErr) {
+    if !w.failed {
+        w.failed = true
+        w.err = err
+    }
+}
+
+func put(w: &mut XmlBuf, data: []u8) {
+    if !w.failed && !w.dst.Append(data.as_str()) {
+        reject(w, XmlErr.Short)
+    }
+}
+
+func escaped(w: &mut XmlBuf, value: []u8, attr: bool) {
+    guard validChars(value) else {
+        reject(w, XmlErr.Syntax)
+        return
+    }
+    for b in value {
+        if b == ByteAmp {
+            put(w, b"&amp;")
+        } else if b == ByteLt {
+            put(w, b"&lt;")
+        } else if b == ByteGt {
+            put(w, b"&gt;")
+        } else if attr && b == ByteQuote {
+            put(w, b"&quot;")
+        } else if attr && b == ByteApos {
+            put(w, b"&apos;")
+        } else if b == ByteCR {
+            put(w, b"&#13;")
+        } else if attr && b == ByteTab {
+            put(w, b"&#9;")
+        } else if attr && b == ByteLF {
+            put(w, b"&#10;")
+        } else if !w.dst.AppendByte(b) {
+            reject(w, XmlErr.Short)
+        }
+        if w.failed {
+            return
+        }
+    }
+}
+
+func Decl(w: &mut XmlBuf) {
+    guard w.dst.Len() == 0 else {
+        reject(w, XmlErr.Syntax)
+        return
+    }
+    put(w, b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+}
+
+func closeStart(w: &mut XmlBuf) {
+    if w.pending {
+        put(w, b">")
+        w.pending = false
+    }
+}
+
+// A start tag stays open for Attr until content or an end tag follows.
+func ElemBegin(w: &mut XmlBuf, name: []u8) {
+    if w.failed {
+        return
+    }
+    guard w.depth < w.stack.len else {
+        reject(w, XmlErr.Limit)
+        return
+    }
+    guard (w.depth != 0 || !w.root) && name.len > 0 && nameEnd(name, 0) == name.len else {
+        reject(w, XmlErr.Syntax)
+        return
+    }
+    closeStart(w)
+    put(w, b"<")
+    let start = w.dst.Len()
+    put(w, name)
+    if w.failed {
+        return
+    }
+    let buf = w.dst.Bytes()
+    w.stack[w.depth] = buf[start..]
+    w.depth += 1
+    w.count = 0
+    w.pending = true
+    w.root = true
+}
+
+func Attr(w: &mut XmlBuf, name: []u8, value: []u8) {
+    if w.failed {
+        return
+    }
+    guard w.pending && name.len > 0 && nameEnd(name, 0) == name.len else {
+        reject(w, XmlErr.Syntax)
+        return
+    }
+    guard w.count < w.names.len else {
+        reject(w, XmlErr.Limit)
+        return
+    }
+    for i in 0..w.count {
+        if w.names[i] == name {
+            reject(w, XmlErr.Duplicate)
+            return
+        }
+    }
+    put(w, b" ")
+    let start = w.dst.Len()
+    put(w, name)
+    if w.failed {
+        return
+    }
+    let buf = w.dst.Bytes()
+    w.names[w.count] = buf[start..]
+    w.count += 1
+    put(w, b"=\"")
+    if !w.failed {
+        escaped(w, value, true)
+    }
+    put(w, b"\"")
+}
+
+func Text(w: &mut XmlBuf, value: []u8) {
+    guard w.depth > 0 else {
+        reject(w, XmlErr.Syntax)
+        return
+    }
+    closeStart(w)
+    if !w.failed {
+        escaped(w, value, false)
+    }
+}
+
+// ElemEnd emits an empty-element tag if the element has no content.
+func ElemEnd(w: &mut XmlBuf, name: []u8) {
+    if w.failed {
+        return
+    }
+    guard w.depth > 0 && w.depth <= w.stack.len && w.stack[w.depth - 1] == name else {
+        reject(w, XmlErr.Mismatch)
+        return
+    }
+    if w.pending {
+        put(w, b"/>")
+        w.pending = false
+    } else {
+        put(w, b"</")
+        put(w, name)
+        put(w, b">")
+    }
+    w.depth -= 1
+}
+
+func EmptyElem(w: &mut XmlBuf, name: []u8) {
+    ElemBegin(w, name)
+    ElemEnd(w, name)
+}
+
+// XmlText returns a complete document or the first writer failure.
+func XmlText(w: &XmlBuf) -> []u8 ! XmlErr {
+    if w.failed {
+        let why = w.err
+        fail why
+    }
+    guard w.root && w.depth == 0 else {
+        fail XmlErr.End
+    }
+    return w.dst.Bytes()
+}
+
+enum XmlKind : u8 {
+    Start,
+    Empty,
+    End,
+    Text,
+    CData,
+    Comment,
+    PI,
+    Decl,
+    EOF,
+}
+
+// Slices borrow the input. Text and attribute values keep their references
+// and original line endings. Use UnescapeEntity to decode references.
+struct XmlTok {
+    kind: XmlKind,
+    name: []u8,
+    value: []u8,
+}
+
+struct XmlAttr {
+    name: []u8,
+    value: []u8,
+}
+
+struct XmlReader {
+    data: []u8,
+    pos: usize,
+    stack: [64][]u8,
+    depth: usize,
+    attrs: [32]XmlAttr,
+    count: usize,
+    index: usize,
+    root: bool,
+    failed: bool,
+}
+
+func NewXmlReader(data: []u8) -> XmlReader {
+    return XmlReader.{ data: data }
+}
+
+// NextAttr yields attributes of the last Start or Empty token. A zero-length
+// name marks the end. Next has already validated even unconsumed attributes.
+func NextAttr(r: &mut XmlReader) -> XmlAttr ! XmlErr {
+    guard !r.failed && r.count <= r.attrs.len else {
+        fail XmlErr.Syntax
+    }
+    if r.index >= r.count {
+        return XmlAttr.{ name: b"", value: b"" }
+    }
+    let a = r.attrs[r.index]
+    r.index += 1
+    return a
+}
+
+// A raw '<' ends text and is forbidden inside an attribute.
+func valueEnd(data: []u8, start: usize, stop: u8) -> usize ! XmlErr {
+    var i = start
+    while i < data.len && data[i] != stop {
+        if data[i] == ByteAmp {
+            let ent = reference(data, i)?
+            i = ent.end
+        } else {
+            guard data[i] != ByteLt && !(stop == ByteLt && starts(data, i, b"]]>")) else {
+                fail XmlErr.Syntax
+            }
+            i += 1
+        }
+    }
+    guard validChars(data[start..i]) else {
+        fail XmlErr.Syntax
+    }
+    return i
+}
+
+func attribute(r: &mut XmlReader, at: usize) -> void ! XmlErr {
+    guard r.count < r.attrs.len else {
+        fail XmlErr.Limit
+    }
+    let data = r.data
+    let end = nameEnd(data, at)
+    guard end > at else {
+        fail XmlErr.Syntax
+    }
+    let name = data[at..end]
+    for j in 0..r.count {
+        if r.attrs[j].name == name {
+            fail XmlErr.Duplicate
+        }
+    }
+    let eq = skipSpace(data, end)
+    guard eq < data.len else {
+        fail XmlErr.End
+    }
+    guard data[eq] == ByteEqual else {
+        fail XmlErr.Syntax
+    }
+    let quote = skipSpace(data, eq + 1)
+    guard quote < data.len else {
+        fail XmlErr.End
+    }
+    guard data[quote] == ByteQuote || data[quote] == ByteApos else {
+        fail XmlErr.Syntax
+    }
+    let close = valueEnd(data, quote + 1, data[quote])?
+    guard close < data.len else {
+        fail XmlErr.End
+    }
+    r.attrs[r.count] = XmlAttr.{ name: name, value: data[quote + 1..close] }
+    r.count += 1
+    r.pos = close + 1
+}
+
+// Read a start tag or XML declaration through its terminator. True means />.
+func attributes(r: &mut XmlReader, decl: bool) -> bool ! XmlErr {
+    while r.pos < r.data.len {
+        let at = skipSpace(r.data, r.pos)
+        guard at < r.data.len else {
+            fail XmlErr.End
+        }
+        if decl && starts(r.data, at, b"?>") {
+            r.pos = at + 2
+            return false
+        }
+        if !decl {
+            if r.data[at] == ByteGt {
+                r.pos = at + 1
+                return false
+            }
+            if starts(r.data, at, b"/>") {
+                r.pos = at + 2
+                return true
+            }
+        }
+        guard at > r.pos else {
+            fail XmlErr.Syntax
+        }
+        attribute(r, at)?
+    }
+    fail XmlErr.End
+}
+
+func element(r: &mut XmlReader) -> XmlTok ! XmlErr {
+    let data = r.data
+    let closing = starts(data, r.pos, b"</")
+    r.pos += 1
+    if closing {
+        r.pos += 1
+    }
+    guard r.pos < data.len else {
+        fail XmlErr.End
+    }
+    let end = nameEnd(data, r.pos)
+    guard end > r.pos else {
+        fail XmlErr.Syntax
+    }
+    let name = data[r.pos..end]
+    if closing {
+        let gt = skipSpace(data, end)
+        guard gt < data.len else {
+            fail XmlErr.End
+        }
+        guard data[gt] == ByteGt else {
+            fail XmlErr.Syntax
+        }
+        guard r.depth > 0 && r.stack[r.depth - 1] == name else {
+            fail XmlErr.Mismatch
+        }
+        r.pos = gt + 1
+        r.depth -= 1
+        return XmlTok.{ kind: XmlKind.End, name: name }
+    }
+    guard r.depth > 0 || !r.root else {
+        fail XmlErr.Syntax
+    }
+    guard r.depth < r.stack.len else {
+        fail XmlErr.Limit
+    }
+    r.root = true
+    r.pos = end
+    if attributes(r, false)? {
+        return XmlTok.{ kind: XmlKind.Empty, name: name }
+    }
+    r.stack[r.depth] = name
+    r.depth += 1
+    return XmlTok.{ kind: XmlKind.Start, name: name }
+}
+
+// The first double dash in a comment must be immediately followed by '>'.
+func delimited(r: &mut XmlReader, stop: []u8, kind: XmlKind, name: []u8) -> XmlTok ! XmlErr {
+    let start = r.pos
+    let data = r.data
+    while r.pos < data.len {
+        if starts(data, r.pos, stop) {
+            let value = data[start..r.pos]
+            guard validChars(value) else {
+                fail XmlErr.Syntax
+            }
+            r.pos += stop.len
+            return XmlTok.{ kind: kind, name: name, value: value }
+        }
+        if kind == XmlKind.Comment && starts(data, r.pos, b"--") {
+            fail XmlErr.Syntax
+        }
+        r.pos += 1
+    }
+    fail XmlErr.End
+}
+
+func sameLower(s: []u8, lower: []u8) -> bool {
+    if s.len != lower.len {
+        return false
+    }
+    for i in 0..s.len {
+        if text.LowerASCII(s[i]) != lower[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func declaration(r: &mut XmlReader, start: usize) -> XmlTok ! XmlErr {
+    attributes(r, true)?
+    guard r.count > 0 && r.attrs[0].name == b"version" && r.attrs[0].value == b"1.0" else {
+        fail XmlErr.Syntax
+    }
+    var i: usize = 1
+    if i < r.count && r.attrs[i].name == b"encoding" {
+        guard sameLower(r.attrs[i].value, b"utf-8") else {
+            fail XmlErr.Syntax
+        }
+        i += 1
+    }
+    if i < r.count && r.attrs[i].name == b"standalone" {
+        guard r.attrs[i].value == b"yes" || r.attrs[i].value == b"no" else {
+            fail XmlErr.Syntax
+        }
+        i += 1
+    }
+    guard i == r.count else {
+        fail XmlErr.Syntax
+    }
+    r.count = 0
+    return XmlTok.{ kind: XmlKind.Decl, name: b"xml", value: r.data[start..r.pos - 2] }
+}
+
+func instruction(r: &mut XmlReader, first: bool) -> XmlTok ! XmlErr {
+    let data = r.data
+    let start = r.pos + 2
+    let end = nameEnd(data, start)
+    guard end > start else {
+        fail XmlErr.Syntax
+    }
+    let target = data[start..end]
+    r.pos = end
+    if sameLower(target, b"xml") {
+        guard first && target == b"xml" else {
+            fail XmlErr.Syntax
+        }
+        return declaration(r, skipSpace(data, end))
+    }
+    r.pos = skipSpace(data, end)
+    guard r.pos > end || starts(data, end, b"?>") else {
+        fail XmlErr.Syntax
+    }
+    return delimited(r, b"?>", XmlKind.PI, target)
+}
+
+func token(r: &mut XmlReader) -> XmlTok ! XmlErr {
+    let data = r.data
+    var first = r.pos == 0
+    if first && starts(data, 0, b"\xef\xbb\xbf") {
+        r.pos = 3
+    }
+    if r.depth == 0 {
+        let at = skipSpace(data, r.pos)
+        first = first && at == r.pos
+        r.pos = at
+    }
+    if r.pos == data.len {
+        guard r.depth == 0 && r.root else {
+            fail XmlErr.End
+        }
+        return XmlTok.{ kind: XmlKind.EOF }
+    }
+    if data[r.pos] != ByteLt {
+        guard r.depth > 0 else {
+            fail XmlErr.Syntax
+        }
+        let start = r.pos
+        r.pos = valueEnd(data, start, ByteLt)?
+        return XmlTok.{ kind: XmlKind.Text, value: data[start..r.pos] }
+    }
+    if starts(data, r.pos, b"<!--") {
+        r.pos += 4
+        return delimited(r, b"-->", XmlKind.Comment, b"")
+    }
+    if starts(data, r.pos, b"<![CDATA[") {
+        guard r.depth > 0 else {
+            fail XmlErr.Syntax
+        }
+        r.pos += 9
+        return delimited(r, b"]]>", XmlKind.CData, b"")
+    }
+    if starts(data, r.pos, b"<?") {
+        return instruction(r, first)
+    }
+    return element(r)
+}
+
+// Iterate to EOF to verify that the document has exactly one complete root.
+// A failed reader cannot resume at a later byte and hide malformed input.
+func Next(r: &mut XmlReader) -> XmlTok ! XmlErr {
+    guard !r.failed && r.pos <= r.data.len && r.depth <= r.stack.len else {
+        fail XmlErr.Syntax
+    }
+    r.failed = true
+    r.count = 0
+    r.index = 0
+    let tok = token(r)?
+    r.failed = false
+    return tok
+}
+
+test "XmlText rejects short output and mismatched tags" {
+    var buf: [128]u8
+    var w = XmlInit(buf[..])
+    ElemBegin(&mut w, b"root")
+    ElemEnd(&mut w, b"bad")
+    assert(match XmlText(&w) {
+        XmlErr.Mismatch => true,
+        _ => false,
+    }
+    )
+    var tiny = XmlInit(buf[..3])
+    EmptyElem(&mut tiny, b"x")
+    assert(match XmlText(&tiny) {
+        XmlErr.Short => true,
+        _ => false,
+    }
+    )
+}
+
+test "XmlText emits escaped values and empty elements" {
+    var buf: [128]u8
+    var w = XmlInit(buf[..])
+    ElemBegin(&mut w, b"root")
+    Attr(&mut w, b"key", b"\"&'<>\n\r\t")
+    Text(&mut w, b"hi&<>")
+    EmptyElem(&mut w, b"child")
+    ElemEnd(&mut w, b"root")
+    assert((XmlText(&w) ?? b"") == b"<root key=\"&quot;&amp;&apos;&lt;&gt;&#10;&#13;&#9;\">hi&amp;&lt;&gt;<child/></root>")
+}
+
+func roundTrip() -> bool ! XmlErr {
+    var buf: [256]u8
+    var w = XmlInit(buf[..])
+    Decl(&mut w)
+    ElemBegin(&mut w, b"doc")
+    let value: []u8 = b"&\"'<>\t\r\n"
+    Attr(&mut w, b"a", value)
+    Attr(&mut w, b"empty", b"")
+    Text(&mut w, value)
+    EmptyElem(&mut w, b"child")
+    ElemEnd(&mut w, b"doc")
+    var r = NewXmlReader(XmlText(&w)?)
+    var out: [16]u8
+    assert(Next(&mut r)?.kind == XmlKind.Decl)
+    let tag = Next(&mut r)?
+    assert(tag.kind == XmlKind.Start && tag.name == b"doc")
+    let field = NextAttr(&mut r)?
+    assert(field.name == b"a" && UnescapeEntity(field.value, out[..])? == value)
+    let empty = NextAttr(&mut r)?
+    assert(empty.name == b"empty" && empty.value.len == 0)
+    assert(NextAttr(&mut r)?.name.len == 0)
+    let t = Next(&mut r)?
+    assert(t.kind == XmlKind.Text && UnescapeEntity(t.value, out[..])? == value)
+    let child = Next(&mut r)?
+    assert(child.name == b"child" && child.kind == XmlKind.Empty)
+    assert(Next(&mut r)?.kind == XmlKind.End)
+    return Next(&mut r)?.kind == XmlKind.EOF
+}
+
+test "reader and writer round-trip attributes, text and child elements" {
+    assert(roundTrip() ?? false)
+}
+
+func complete(s: []u8) -> void ! XmlErr {
+    var r = NewXmlReader(s)
+    while Next(&mut r)?.kind != XmlKind.EOF {}
+}
+
+test "reader rejects mismatched closing names and undeclared entities" {
+    assert(match complete(b"<x><y></x></y>") {
+        XmlErr.Mismatch => true,
+        _ => false,
+    }
+    )
+    assert(match complete(b"<x a='&who;'/>") {
+        XmlErr.Syntax => true,
+        _ => false,
+    }
+    )
+    assert(match complete(b"<x a='a' a=\"b\"/>") {
+        XmlErr.Duplicate => true,
+        _ => false,
+    }
+    )
+}
+
+test "UnescapeEntity handles named, decimal and hexadecimal references" {
+    var out: [32]u8
+    let raw: []u8 = b"&amp;&lt;&gt;&quot;&apos;&#9;&#8364;&#x1F642;&#x10ffff;"
+    assert((UnescapeEntity(raw, out[..]) ?? b"") == b"&<>\"'\t\xe2\x82\xac\xf0\x9f\x99\x82\xf4\x8f\xbf\xbf")
+    assert((UnescapeEntity(b"&amp;lt;", out[..]) ?? b"") == b"&lt;")
+    assert(match UnescapeEntity(b"&#x10000;", out[..3]) {
+        XmlErr.Short => true,
+        _ => false,
+    }
+    )
+    assert(match UnescapeEntity(b"abc", out[..2]) {
+        XmlErr.Short => true,
+        _ => false,
+    }
+    )
+}
+
+test "UnescapeEntity refuses invalid code points, missing semicolons and invalid UTF-8" {
+    var out: [16]u8
+    let bad: [18][]u8 = [b"&#;", b"&#x;", b"&#0;", b"&#xD800;", b"&#57343;", b"&#xFFFE;", b"&#xFFFF;", b"&#x110000;", b"&#1114112;", b"&#99999999999999;", b"&#xg;", b"&#1A;", b"&amp", b"&#10", b"&", b"\x00", b"\xc0\x80", b"\xed\xa0\x80"]
+    for s in bad {
+        assert(UnescapeEntity(s, out[..]).err != 0)
+    }
+}
+
+func markup() -> bool ! XmlErr {
+    var r = NewXmlReader(b"\xef\xbb\xbf<?xml version='1.0' standalone = 'yes'?>\n<?p msg?> <a><!--x--><![CDATA[<&amp;]]><n:a c = '>'/></a><?done?>")
+    assert(Next(&mut r)?.kind == XmlKind.Decl)
+    let pi = Next(&mut r)?
+    assert(pi.kind == XmlKind.PI && pi.name == b"p" && pi.value == b"msg")
+    assert(Next(&mut r)?.kind == XmlKind.Start)
+    let comment = Next(&mut r)?
+    assert(comment.kind == XmlKind.Comment && comment.value == b"x")
+    let cd = Next(&mut r)?
+    assert(cd.kind == XmlKind.CData && cd.value == b"<&amp;")
+    let child = Next(&mut r)?
+    assert(child.kind == XmlKind.Empty && child.name == b"n:a")
+    assert(NextAttr(&mut r)?.value == b">")
+    assert(Next(&mut r)?.kind == XmlKind.End)
+    assert(Next(&mut r)?.name == b"done")
+    return Next(&mut r)?.kind == XmlKind.EOF
+}
+
+test "reader separates declarations, PIs, comments, CDATA and empty tags" {
+    assert(markup() ?? false)
+    assert(complete(b" <\xc3\xa9/><!---->\n").err == 0)
+    assert(complete(b"<_x-0.a><a/></_x-0.a >").err == 0)
+}
+
+test "reader refuses malformed markup, invalid names and multiple roots" {
+    let bad: [24][]u8 = [b"", b"<", b"<x", b"<a>", b"</a>", b"<a/><a/>", b"<a/>t", b"<a>]]></a>", b"<![CDATA[x]]>", b"<a><![CDATA[x</a>", b"<!--a--b--><x/>", b"<!--x---><x/>", b"<?p><x/>", b"<!DOCTYPE x><x/>", b"<1bad/>", b"<\xff/>", b"<x>\x01</x>", b"<x>&#0;</x>", b"<a b='<'/>", b"<a b=c/>", b"<a b='", b"<a b='a'c='x'/>", b"<a / >", b"<a></a b='x'>"]
+    for doc in bad {
+        assert(complete(doc).err != 0)
+    }
+    var r = NewXmlReader(b"<x a='a' a='b'/>")
+    assert(Next(&mut r).err != 0)
+    assert(NextAttr(&mut r).err != 0)
+    assert(Next(&mut r).err != 0)
+}
+
+test "only an initial XML 1.0 UTF-8 declaration is accepted" {
+    let bad: [7][]u8 = [b"<?xml?><x/>", b" <?xml version='1.0'?><x/>", b"<?XML version='1.0'?><x/>", b"<?xml version='1.1'?><x/>", b"<?xml version='1.0' encoding='UTF-16'?><x/>", b"<x><?xml version='1.0'?></x>", b"<?xml version='1.0' standalone='true'?><x/>"]
+    for doc in bad {
+        assert(complete(doc).err != 0)
+    }
+}
+
+test "writer rejects duplicate attributes, invalid characters and misplaced operations" {
+    var buf: [256]u8
+    var w = XmlInit(buf[..])
+    ElemBegin(&mut w, b"a")
+    assert(XmlText(&w).err != 0)
+    Attr(&mut w, b"b", b"1")
+    Attr(&mut w, b"b", b"2")
+    ElemEnd(&mut w, b"a")
+    assert(match XmlText(&w) {
+        XmlErr.Duplicate => true,
+        _ => false,
+    }
+    )
+    var x = XmlInit(buf[..])
+    EmptyElem(&mut x, b"a")
+    EmptyElem(&mut x, b"b")
+    assert(XmlText(&x).err != 0)
+    var y = XmlInit(buf[..])
+    ElemBegin(&mut y, b"x")
+    Text(&mut y, b"\x01")
+    ElemEnd(&mut y, b"x")
+    assert(XmlText(&y).err != 0)
+    var z = XmlInit(buf[..])
+    ElemBegin(&mut z, b"x")
+    Text(&mut z, b"")
+    Attr(&mut z, b"key", b"v")
+    ElemEnd(&mut z, b"x")
+    assert(XmlText(&z).err != 0)
+    var bad = XmlInit(buf[..])
+    EmptyElem(&mut bad, b"bad name")
+    assert(XmlText(&bad).err != 0)
+}
+
+test "element depth bound applies to both reader and writer" {
+    var buf: [512]u8
+    var w = XmlInit(buf[..])
+    for i in 0..64 {
+        ElemBegin(&mut w, b"x")
+    }
+    Text(&mut w, b"")
+    let last = w.dst.Len()
+    for i in 0..64 {
+        ElemEnd(&mut w, b"x")
+    }
+    assert(complete(XmlText(&w) ?? b"").err == 0)
+    buf[last + 1] = ByteLowerX
+    buf[last + 2] = ByteGt
+    assert(match complete(buf[..last + 3]) {
+        XmlErr.Limit => true,
+        _ => false,
+    }
+    )
+    var over = XmlInit(buf[..])
+    for i in 0..65 {
+        ElemBegin(&mut over, b"x")
+    }
+    assert(match XmlText(&over) {
+        XmlErr.Limit => true,
+        _ => false,
+    }
+    )
+}
+
+test "attribute bound applies even when the caller never requests attributes" {
+    var buf: [512]u8
+    var w = XmlInit(buf[..])
+    ElemBegin(&mut w, b"x")
+    let names: []u8 = b"abcdefghijklmnopqrstuvwxyzABCDEFG"
+    for i in 0..32 {
+        Attr(&mut w, names[i..i + 1], b"")
+    }
+    let last = w.dst.Len()
+    ElemEnd(&mut w, b"x")
+    assert(complete(XmlText(&w) ?? b"").err == 0)
+    let more: []u8 = b" G=''/>"
+    for i in 0..more.len {
+        buf[last + i] = more[i]
+    }
+    assert(match complete(buf[..last + more.len]) {
+        XmlErr.Limit => true,
+        _ => false,
+    }
+    )
+    var over = XmlInit(buf[..])
+    ElemBegin(&mut over, b"x")
+    for i in 0..names.len {
+        Attr(&mut over, names[i..i + 1], b"")
+    }
+    assert(match XmlText(&over) {
+        XmlErr.Limit => true,
+        _ => false,
+    }
+    )
+}
+
+test "every partial input and every short output fails closed" {
+    let doc: []u8 = b"<?xml version='1.0'?><x k=\"a&amp;b\"><?p rest?><!--ok--><![CDATA[<>]]><e/>&#8364;</x>"
+    assert(complete(doc).err == 0)
+    for i in 0..doc.len {
+        assert(complete(doc[..i]).err != 0)
+    }
+    let encoded: []u8 = b"<x k=\"&amp;\">&lt;</x>"
+    var buf: [32]u8
+    for n in 0..encoded.len {
+        buf[n] = ByteHash
+        var w = XmlInit(buf[..n])
+        ElemBegin(&mut w, b"x")
+        Attr(&mut w, b"k", b"&")
+        Text(&mut w, b"<")
+        ElemEnd(&mut w, b"x")
+        assert(match XmlText(&w) {
+            XmlErr.Short => true,
+            _ => false,
+        }
+        )
+        assert(buf[n] == ByteHash)
+    }
+}

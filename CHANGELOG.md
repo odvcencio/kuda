@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+### Added
+
+- Opt-in Linux/amd64 `io_uring` runtime backend (`--io=uring`) with safe fallback to `ppoll` (`#256`).
+- MIR v0 lowering, verification, optimization, and native emission pipeline (`--mir`) (`#260`).
+- Darwin/arm64 kqueue-backed task runtime, `par` concurrency, and networking (`#261`).
+- Self-hosted PTX kernel compilation for pointwise `f32` `par for` maps, BF16 maps, and Q8 attention (`#282`, `#293`, `#297`).
+- Pure-Kuda gitless `kuda get` with `std.flate` and `std.tar` archive extraction (`#271`).
+- Cross-platform `--tape` execution recording and replay (`#276`).
+- Standard library data codecs: upgraded `std.json` plus `std.xml`, `std.toml`, `std.csv`, and `std.cbor` (`#291`).
+- Compile-time `@derive(Json, Xml, Wire)` code generation (`#294`).
+- `wasm32` improvements: record references, package input and package linking, slice views, angle math (`sin`/`cos`/`tan` etc. with disjoint intrinsic IDs), and 256 KiB shadow stack (`#292`, `#295`, `#296`, `#299`, `#301`, `#303`).
+- `std.scene` layer composition (including blend-shape weight channels) and `std.selena` solid generation (`8b6c1f5`, `159c246`).
+- Directory digest support for `.mll` bundles (`#300`).
+
+### Fixed
+
+- TLS, X.509, DNS, and `fetch` security hardening: leaf key validation, BIT STRING padding checks, OS CSPRNG (`getrandom` / `libSystem`), exact IPv4/IPv6 DNS peer checks, sequence wraparound / `KeyUpdate` / temp-key wiping, and exclusive temp files (`#287`).
+- `cell-run` cryptographic `.kuda.seal` binding to ELF load-segment SHA-256, baseline `setrlimit` caps, and `--timeout=<ms>` (`#285`).
+- CLI, LSP, and MCP hardening: `os.self_exe` in `serve.kd`, buffered stdin reads, portable `chmod -- 0700`, `scripts/kuda_get.kd` sync, and updated MCP docs/module info (`#284`).
+- Compiler soundness: stack/arena escape and aliasing checks (`KD3002`), `@requires` verification across branches and loops, predicate composition, `bool`-with-number rejection, target-defined quiet-NaN sign behavior, and single-buffer vector tests (`#267`, `#277`, `#286`, `#289`, `#290`).
+- Compiler capacity and runtime fixes: `TMPDIR` harness and IR cap fixes, `[IR_MAX_TYPES]` / `sema` struct field kind cap, manifest mounts in self-host builds, and docs/site hygiene (`#283`, `#288`, `#298`, `#302`).
+
 ## [0.17.0] - 2026-12-29
 
 ### Added
@@ -27,6 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The self-hosted compiler rejects an operator with a `bool` on one side and a number on the other (`KD2015`). Such a program used to build, compute with the 0 or 1 that stands for the `bool`, and give a wrong answer with no message.
+  - `==` and `!=` bind tighter than `&`, `^` and `|`, as in C. So `if flags & 4 == 0` means `flags & (4 == 0)` and was never true, and `if back[k] != out[k] ^ 0x5a` means `(back[k] != out[k]) ^ 0x5a` and was always true. The message has a second line with the fix: `this means flags & (4 == 0); write (flags & 4) == 0`.
+  - The rule covers `+ - * / % << >> & | ^`, their assignment forms, the comparisons, unary `-` and `~`, and the values of constants and package variables. `&`, `|`, `^`, `==` and `!=` still take a `bool` on both sides. The others do not.
+  - A program that mixes them on purpose needs a cast: `(f as u8) ^ 0x5a`.
+  - A constant or a package variable without a type has the type `bool` when its value is one. `const Debug = true` was a number and printed `1`. It now prints `true`.
+  - The language server and `kuda check` of a single file have the rule too, for the operands whose types the checker knows. See "Rules that reject a silent zero" in `kudac/standalone/README.md`.
 - The self-hosted compiler rejects a number literal that its type cannot hold. Such a program used to build and run with another number.
   - `KD2004` reports a whole-number literal outside the range of its type, such as `let v: u8 = 300` (it was 44) or `let v: i32 = 4000000000`, and a negative literal for an unsigned type. A literal without a suffix and without an expected type is an `i64`. The first value of a package variable is checked in the same way.
   - `KD2401` reports a whole-number literal above the range of `u64` (it wrapped), and a float literal that is above the range of its type or so small that it rounds to zero.
@@ -37,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The program has mode 755 and the other files 644, less the umask. The modes were 700 and 600.
   - An output that is a folder, a device, a pipe, or a file that the build reads is refused with status 1 and a message that says which.
   - `kuda build --target=native <file.kd> <output>` replaces its output too. The separate program `kudac` still creates a new file only.
+- `kuda get github.com/<owner>/<repo>@<version>` in the self-hosted compiler fetches a public module without `git`. It downloads the archive of the tag, or of the branch if there is no such tag, with the TLS client of `std.https` and unpacks it itself. It used to stop with `git is not available on PATH` on a machine without `git`. On macOS it still starts `git`, because `std.https` cannot read the trust store there yet. See "Fetch a module" in `kudac/standalone/README.md`.
+  - The files, their bytes and their modes are those of `git clone`. A repository with `export-ignore` or `export-subst` in its `.gitattributes` is different, because GitHub applies them.
+  - It prints the SHA-256 of the archive and the commit that the archive names.
+  - `--git` fetches with `git` as before. A private module, `--repo` and every other host than `github.com` still use `git`.
+  - On macOS, `kuda get` automatically falls back to `git` because `std.https` cannot read the trust store there yet. On Linux without `/etc/ssl/certs/ca-certificates.crt`, or in a network with a proxy or only IPv6, a public GitHub module needs `--git`.
+  - DeltaDB v0.5.0 takes 0.2 s instead of 0.4 s on one host.
 - `kuda help`, `kuda --help` and `kuda -h` in the self-hosted compiler print a list of the commands with one line for each. They used to print the usage of an internal tool with status 2, and `kuda` alone printed one line of 259 characters. See "Get help" in `kudac/standalone/README.md`.
   - An unknown command is named, and so is the closest known one, for example `did you mean "build"?` after `kuda biuld`.
   - A command that only the retired Go-based compiler has, such as `kuda api`, says so and names the last release of that compiler, v0.15.1.
@@ -138,6 +174,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It supports X25519, `TLS_CHACHA20_POLY1305_SHA256`, ECDSA with P-256 and P-384, and RSA with 2048 to 4096 bits. It refuses every other algorithm, extension and message. It has no TLS 1.2, no AES, no check for revoked certificates and no IPv6.
   - The parts are packages too: `std.x509`, `std.x25519`, `std.aead`, `std.ec`, `std.rsa`, `std.sha512` and `std.bigmod`.
   - It runs on Linux. macOS has no trust store that it can read, so `x509.SystemRoots` fails there.
+- `kuda get <module>@<version> --archive <file.tar.gz>` in the self-hosted compiler installs a module from an archive on the disk, for a machine without a network.
+  - An archive from the network or from the disk may be hostile. `kuda get` refuses a path or a link that leaves the module, a hard link, a device, a `.git` folder, a backslash in a path and a damaged file, removes what it has unpacked and stops with status 1.
+  - An archive may have 256 MiB, 1 GiB unpacked, 100 times its size unpacked after the first 16 MiB, 100,000 entries, 128 folders in each other and 4,096 symbolic links.
+- `std.flate` unpacks gzip files and DEFLATE data, and `std.tar` reads tar archives in the ustar, pax and GNU formats. Both work on pieces and have a fixed size in memory. The new suite `scripts/test_kudac_archive.kd` has 162 cases for them and for `kuda get`. See "Bundled libraries" in `kudac/standalone/README.md`.
 - `import std.collections` works in programs built by the self-hosted compiler. The maps, sets, vectors, rings, heaps, slabs and lists of the module print the same as with the Go-based compiler in the 16 programs for it in `scripts/test_kudac_collections.kd`. The self-hosted compiler used to stop with `KD2415` at the first trait. For this it now builds these forms, which `kuda check` used to accept and `kuda build` refused with `KD2415`. See "Generic types and functions" in `kudac/standalone/README.md`.
   - `trait` and `impl Trait for Type` for structs, enums, numbers, `bool` and `str`, and bounds such as `T: Area + Named`. A call goes directly to the method of the type. A type argument without an `impl` stops the build with `KD2802`, and the message names the type and the trait: `type bool does not satisfy trait bound TableKey`.
   - `const` parameters, as in `struct Ring<T, const N: usize>`, with a number, a constant or another const parameter as the argument. `@requires(N >= 1)` on a struct is checked for each type (`KD2906`).
@@ -168,25 +208,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
 - `kuda build --platform=darwin/arm64` in the self-hosted compiler makes programs for macOS on Apple Silicon. The compiler writes the Mach-O file and its ad-hoc signature itself, on Linux or on a Mac.
   - Files, child processes, standard input, clocks, `kuda run` and `kuda test` work, and the compiler builds itself on a Mac.
-  - `--seal`, `--tape` and `--instrument=counts` stop the build. The message names the feature and the platform.
+  - `--seal` and `--instrument=counts` stop the build. The message names the feature and the platform.
   - `kuda targets` lists the platforms and what each one leaves out.
   - Output for Linux/amd64 and Linux/arm64 is unchanged. See "Build for macOS on Apple Silicon" in `kudac/standalone/README.md`.
 - `par`, channels, `alt` and `net` work in macOS programs built by the self-hosted package compiler with `kuda build --platform=darwin/arm64 -o`. Such a program used to stop the build with `KD2415`. Tasks run in the order of Linux, and error numbers, addresses and the bits of `net.poll` are those of Linux. See "Tasks and the network on macOS" in `kudac/standalone/README.md`.
   - Threads come from `libSystem`. A thread without work waits in `kevent`. A program with tasks and one thread imports two functions more than before, and one with `net` also the functions for sockets. A program without tasks keeps its bytes.
   - A write to a closed connection returns an error. It does not end the program with SIGPIPE.
   - `net.close` ends the waits of all tasks for that connection with error 9, also on other threads.
-  - `kuda fetch` still stops on macOS, because there is no trust store that it can read.
   - The new suite `scripts/test_kudac_darwin_tasks.kd` runs 22 checks on Linux/amd64. On a Mac it runs the same programs, each one 20 times, and compares the results.
   - Output for Linux/amd64 and Linux/arm64 is unchanged.
-- `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
+- `kuda build --tape` in the self-hosted compiler makes a program that can record a run and replay it.
   - With `KUDA_RECORD=<file>` the program runs normally and writes the result of each system call to a new file. With `KUDA_REPLAY=<file>` it repeats the run from that file: same output, same exit status. The clock, environment, arguments, files, standard input and child results come from the file. A replay changes no file and starts no process.
   - A replay that asks for something else, and a tape that was cut or changed, stop the program with a message and status 72.
   - Programs that use `par`, `chan`, `alt` and `net` replay too, so a server can record a session with its clients and repeat it without them and without a network. A tape build runs all branches on one thread, whatever `@budget(threads = N)` says.
   - `kuda tape list <file>` prints the system calls on a tape. `kuda tape diff <a> <b>` prints the first call in which two tapes differ, and exits with status 1 if there is one. Both report a damaged tape with status 2.
   - `--tape` works with `--seal`. The manifest then also lists the calls that the recorder makes itself, and says so.
-  - Programs that use `proc.exec` are refused at build time, and so is Linux/arm64.
+  - Programs that use `proc.exec` are refused at build time.
   - A replay can show where the program is. `KUDA_REPLAY_UNTIL=<n>` stops before event `n`, and `KUDA_REPLAY_BREAK=<file>:<line>[:<count>]` stops at a line that makes a call. A stop prints the file, line and function, the callers, the `par` branch and the simple locals, and exits with status 73. `KUDA_REPLAY_TRACE=<file>` writes the place of every event. A divergence and a failed check print the place and the callers too. This makes a tape build about 20 KB larger, plus 9 to 12 bytes for each call in the source. See "Look inside a replay" in `kudac/standalone/README.md`.
   - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
+- A tape from `kuda build --tape` replays on another platform. A tape recorded on Linux/amd64 replays with the same program built for Linux/arm64 and for macOS on Apple Silicon, with the same output and exit status, and so does a tape from Linux/arm64. `--tape` used to stop the build for both platforms. See "Replay on another platform" in `kudac/standalone/README.md`.
+  - Programs for Linux/arm64 record too. Programs for macOS only replay: `KUDA_RECORD` stops them with status 72 and a message.
+  - `KUDA_REPLAY_BREAK`, `KUDA_REPLAY_UNTIL` and `KUDA_REPLAY_TRACE` work on all three platforms and print the same places and values. Only addresses differ.
+  - `os.arm64()` and `os.darwin()` give the platform of the recording in a tape build.
+  - The format has version 2, with the platform in the header. A tape is 8 bytes larger. Tapes of version 1 still replay, on all three platforms, and `kuda tape` still reads them. A program that an earlier compiler built cannot replay version 2 and says so. A tape from an unknown platform stops the replay with status 72.
+  - `kuda tape list` prints the platform in its last line, before `exit=`. A script that reads this line needs a look. `kuda tape diff` compares tapes of different platforms and versions.
+  - A Linux/amd64 program with `--tape` is about 2 KB larger. A program without `--tape` keeps its bytes on all platforms.
+  - New suite `scripts/test_kudac_tape_cross.kd`. With `KUDA_ARM64_RUNNER` set, it and the tape and where suites also run their programs for Linux/arm64.
 - `kuda facts <package>` in the self-hosted compiler prints what each function costs: bytes of code, frame and deepest stack, direct calls, run-time checks, loops, use of an arena and the system calls that it can reach. It writes no file. See "See what each function costs" in `kudac/standalone/README.md`.
   - `kuda build --facts` writes the same numbers to `<output>.facts.json`. The program is the same as without the option.
   - `@assert_fact(frame_bytes <= 64)` before a function stops `kuda build` and `kuda run` with `KD3403` when the measured value is another. `KD3404` reports an assertion that the compiler cannot check. Until now a package build ignored all of these except `fused`, so a source with an assertion such as `vectorized == true` that used to build now stops.
@@ -223,6 +270,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `match` of numbers used inside a condition could give a wrong answer without a message. The condition made the `match` a `bool`, so `if -(match i { 0 => 300i16, 1 => 7i16, _ => 500i16, }) < -100i16` was true for `i = 1`, where `-7 < -100` is false. Both value and result `match` expressions now drop a `bool` hint when consumed by a comparison, arithmetic, unary numeric, or postfix operator, while keeping `bool` inference when the `match` itself must be a `bool`. A `match` of numbers that is itself the whole condition is still refused with `KD2020`.
 - Programs for macOS (`darwin/arm64`) could compute a wrong number without a message. `min`, `max`, `math.sqrt`, a cast of a float to an integer of 4 bytes or less, and `simd.sat_mul` on 64-bit lanes used the registers x9 and x10 for their own work, and those registers can hold another value of the same expression. Example: `max(a, b * c) - min(a + b, c)` with 1.5, 2.0 and 4.0 as the parameters of a function gave 8.0, and the right result is 4.5. These operations now use x16 and x17. Rebuild macOS programs that use them.
+- A `match` on a result inside a condition has the type of its arms in the self-hosted compiler, as a `match` of numbers has. It had the type `bool`, so `if (match half(600) { Result.Ok(v) => v, .Errno(e) => 1u16, }) < 256u16` compared one byte and was true for 300. A build with `--mir` was right.
 - A program that uses the network only through a bundled library, such as `std.http`, runs when built by the self-hosted compiler. It used to build and then stop at its first call with `kuda: invalid scheduler operation`, unless it named `net`, `par`, `chan` or `alt` itself.
 - Float literals in the self-hosted compiler are the nearest value of their type. The compiler now finds the bits while it builds, with whole-number arithmetic, and the program loads them. Before, the program divided the digits by a power of ten at run time.
   - A literal with 17 or more significant digits could be one unit in the last place off: `1.7976931348623157` and `9007199254740993.0` were.

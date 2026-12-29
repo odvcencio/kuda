@@ -29,13 +29,6 @@ func tapeReady() -> bool {
     if !taping {
         return true
     }
-    if !optionReady("--tape") {
-        return false
-    }
-    if arm64 {
-        eprintln("--tape supports linux/amd64 only")
-        return false
-    }
     for n in 0..CallLimit {
         if !recorderCall(n) || !denied[n] {
             continue
@@ -46,7 +39,41 @@ func tapeReady() -> bool {
     programStack = reserve(TapeProgram) + TapeProgram
     tapeStack = reserve(TapeOwn) + TapeOwn
     tapeWorker = reserve(32)
+    if arm64 && !darwin {
+        tapeTexts = reserve(texts.len * 16)
+    }
     return true
+}
+
+// The number of this platform in the header of a tape. tapefile.kd and
+// runtime/tape.kd have the names.
+func platformNumber() -> usize {
+    if darwin {
+        return 3
+    }
+    if arm64 {
+        return 2
+    }
+    return 1
+}
+
+// The program sees the platform of the recording, so that it takes the same
+// way in a replay on another one.
+func tapeTarget(d: usize) -> usize {
+    if decls[d].ns != systemNS || decls[d].receiver != 0 {
+        return d
+    }
+    let name = tokens[decls[d].name].word
+    if name == "os_arm64" {
+        return lookup(systemNS, "tapeArm64")
+    }
+    if name == "os_darwin" {
+        return lookup(systemNS, "tapeDarwin")
+    }
+    if darwin && name == "os_image_sum" {
+        return lookup(systemNS, "tapeImageSum")
+    }
+    return d
 }
 
 // The calls that the recorder itself makes after tapeStart: it reads the
@@ -66,6 +93,10 @@ func oneWorker() {
     turns = threads > 1
     threads = 1
     if !turns {
+        return
+    }
+    if arm64 {
+        armTurnStubs()
         return
     }
     // The calls stand outside every function, so @budget(stack) is checked
@@ -126,6 +157,9 @@ const (
     // A time limit of 16 bytes: compared. The kernel writes the time left
     // into it, which the only caller, waitEvents, never reads.
     ArgLimit: usize = 9
+    // The kernel writes as many bytes as the result says, at most the next
+    // argument (as in getrandom).
+    ArgFillsNext: usize = 10
     // Plus n: the kernel writes n bytes, unless the address is zero.
     ArgFixed: usize = 256
     RuleKnown: usize = 0x1000000000000000
@@ -260,6 +294,9 @@ func tapeRule(n: usize) -> usize {
     if n == 293 {
         return rule(ArgFixed + 8, ArgNumber, ArgNone, ArgNone)
     }
+    if n == 318 {
+        return rule(ArgFillsNext, ArgNumber, ArgNumber, ArgNone)
+    }
     if n == 319 {
         return rule(ArgText, ArgNumber, ArgNone, ArgNone)
     }
@@ -273,6 +310,10 @@ func tapeRule(n: usize) -> usize {
 // The body of sys. Its argument block, at r11, has the layout that the
 // gate expects: result, number, then the arguments a to f.
 func tapeSys() {
+    if arm64 {
+        armTapeSys()
+        return
+    }
     // Leave this frame and jump. The gate returns to the caller of sys, so
     // a tape build needs no more stack and @budget(stack) still holds.
     // Sys has the parameters of sys and ends in the gate too.
@@ -287,6 +328,11 @@ func tapeSys() {
 // A call with its arguments in registers. Only rax and rsp survive it. The
 // first one is in the trap stub, which comes before the gate.
 func tapeDirect(n: usize) {
+    if arm64 {
+        armTapeDirect(n)
+        place = false
+        return
+    }
     byte(0xb8)
     int32(n)
     if directPC != 0 {
@@ -307,13 +353,19 @@ func tapeDirect(n: usize) {
 // the limit there. The recorder has another stack, so it needs a worker
 // area of its own. Its limit is zero.
 func recorderWorker() {
-    if parallel {
+    if parallel && arm64 {
+        armSymbol(19, tapeWorker)
+    } else if parallel {
         raw(b"\x41\xbf")
         int32(tapeWorker)
     }
 }
 
 func installTape() {
+    if arm64 {
+        armInstallTape()
+        return
+    }
     let start = jump(0)
     if parallel {
         oneWorker()
@@ -367,9 +419,7 @@ func installTape() {
 
 // The body of the runtime operation tapeRules.
 func rulesAddress() {
-    byte(0xb8)
-    rulesAt = pc
-    int32(0)
+    rulesAt = addressLater()
 }
 
 // True for each call to list in this pass. The calls of the program come
@@ -388,7 +438,7 @@ func tapeTable() {
     while pc % 8 != 0 {
         byte(0)
     }
-    patch(rulesAt, Base + pc, 4)
+    addressHere(rulesAt)
     var n: usize = 1
     for i in 0..CallLimit {
         if callName(i) != "" {

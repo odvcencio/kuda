@@ -64,15 +64,135 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 
 | Directory | Use | Modules or packages |
 |---|---|---|
-| `stdlib/*.kd` | 25 core modules imported as `std.*` | `aead`, `bigmod`, `collections`, `core`, `crypto`, `decimal`, `ec`, `https`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `sci`, `sha512`, `sort`, `task`, `text`, `time`, `tls`, `wire`, `x25519`, `x509` |
-| `stdlib/space.kd` | Typed coordinate spaces, bundled with the self-hosted compiler only | `space` |
+| `stdlib/*.kd` | 35 modules imported as `std.*` | `aead`, `bigmod`, `cbor`, `collections`, `core`, `crypto`, `csv`, `decimal`, `ec`, `flate`, `http`, `https`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `rsa`, `scene`, `sci`, `selena`, `sha512`, `sort`, `space`, `tar`, `task`, `text`, `time`, `tls`, `toml`, `wire`, `x25519`, `x509`, `xml` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
 
 Kuda imports use the final segment as the local name. For example, [`examples/fsm_tx.kd`](../examples/fsm_tx.kd) imports `x.turboquant` and calls `turboquant.FwhtInplaceF32`.
 
 > **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
-Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
+### Compose a shared scene for rendering and physics
+
+Use `std.scene` to describe an asset once and place it by reference. Each
+path names one scene object. This program changes the finish of one placement
+without changing its dimensions or its density.
+
+```kuda
+pkg pair
+
+import std.scene
+
+func main() {
+    let hub = scene.Values.{ asset: "hub", diameterUm: 80000, densityKgM3: 7850.0 }
+    let parts = [scene.Edit.{ path: "/Parts/Hub", values: hub,
+        fields: scene.Asset | scene.Diameter | scene.Density }]
+    let layout = [
+        scene.Edit.{ path: "/Left", fields: scene.Reference, reference: "/Parts/Hub" },
+        scene.Edit.{ path: "/Right", fields: scene.Reference | scene.Position,
+            reference: "/Parts/Hub", values: scene.Values.{ positionUm: [100000i32, 0, 0] } }
+    ]
+    let paint = [scene.Edit.{ path: "/Right", fields: scene.Roughness,
+        values: scene.Values.{ roughness: 0.32f32 } }]
+    let layers = [
+        scene.Layer.{ name: "library", edits: parts[..] },
+        scene.Layer.{ name: "placement", edits: layout[..] },
+        scene.Layer.{ name: "finish", edits: paint[..] }
+    ]
+    assert(scene.Validate(layers[..]).status == scene.Ok)
+    let left = scene.Resolve(layers[..], "/Left")
+    let before = scene.Resolve(layers[..2], "/Right")
+    let right = scene.Resolve(layers[..], "/Right")
+    assert(scene.SameGeometry(&left, &right))
+    assert(scene.Changes(&before, &right) == scene.RenderChange)
+    assert(scene.Source(&right, scene.Density).path == "/Parts/Hub")
+    assert(scene.Source(&right, scene.Roughness).layer == "finish")
+}
+```
+
+1. Give each layer a unique, nonempty name and order layers from weakest to
+   strongest. A path starts with `/` and contains ASCII identifier segments.
+   Each layer can edit a given path once. Objects borrow strings and slices
+   from the caller. Keep their storage alive while reading the results.
+2. Set a bit for each field you want to write. A set bit with zero or false
+   wins over a weaker value. Omit a bit to inherit. Set `scene.Reference`
+   with an empty target to clear the reference. At each path, the strongest
+   local opinion for each field wins before any reference is followed.
+3. Call `Validate` when the stack changes. Check `status` before using
+   `values`. On error inspect `problem.layer` and `problem.path`. For a
+   missing target or cycle, `reference` gives the offending target.
+   `Resolve` scans the layers at each hop. Cache the result for each
+   placement and reuse it across frames and simulation steps.
+4. Read `fields` to distinguish absent values from explicit defaults.
+   `Source` takes one bit and returns the winning layer and path. It returns
+   an empty origin for absent fields or a mask with several bits.
+
+| Authored fields | What a change invalidates |
+|---|---|
+| `Asset`, `Diameter`, `Bore`, `Height`, `Grooves`, `Tolerance` | Geometry, rendering and physics |
+| `Position` | Transform, rendering and physics |
+| `Color`, `Metallic`, `Roughness`, `Visible` | Rendering |
+| `Density`, `Collision`, `Dynamic` | Physics |
+
+`Changes` combines `GeometryChange`, `TransformChange`, `RenderChange` and
+`PhysicsChange` bits. A different source with identical resolved inputs
+requires no rebuild. Both scene paths and references are local to this stack.
+This API implements a subset of OpenUSD composition ideas. It does not parse
+USD files, compose child namespaces or simulate rigid bodies.
+
+### Layer a pose over a shared mesh
+
+Each edit may supply a slice of `scene.Weight` records. A channel name is
+one or more ASCII identifiers separated by colons. A channel can take any
+finite `f32`, including negative weights and values above one. The consumer
+defines the range and how the mesh moves.
+
+```kuda
+pkg expression
+
+import std.scene
+
+func main() {
+    let pose = [scene.Weight.{ name: "face:smile", value: 0.8f32 },
+                scene.Weight.{ name: "face:blink", value: 0.7f32 }]
+    let open = [scene.Weight.{ name: "face:blink", value: 0.0f32 }]
+    let cast = [scene.Edit.{ path: "/Actor", weights: pose[..] },
+                scene.Edit.{ path: "/Shot/Actor", fields: scene.Reference, reference: "/Actor" }]
+    let take = [scene.Edit.{ path: "/Shot/Actor", weights: open[..] }]
+    let layers = [scene.Layer.{ name: "cast", edits: cast[..] },
+                  scene.Layer.{ name: "take", edits: take[..] }]
+    let names = ["face:smile", "face:blink"]
+    var channels: [2]scene.WeightResult
+    let actor = scene.ResolveWeights(layers[..], "/Shot/Actor", names[..], channels[..])
+    assert(actor.status == scene.Ok && channels[0].origin.layer == "cast")
+    assert(channels[1].authored && channels[1].value == 0.0f32)
+}
+```
+
+Use `ResolveWeight` for a single channel. `ResolveWeights` also resolves
+the ordinary fields, in one walk through references. Read the output only
+on success. An omitted channel has `authored == false`. A malformed name,
+nonfinite value or duplicate channel in one edit fails validation. Inspect
+`problemWeight` alongside the layer and path.
+
+Compare ordinary fields with `Changes`. Combine that result with
+`WeightChanges` for each active channel. A weight change invalidates
+deformation, rendering and any collision surface that follows the pose.
+`SameGeometry` still allows instances to share their rest mesh.
+
+### Generate and measure a solid with std.selena
+
+Describe dimensions and positions in integer micrometres. Use `TurnPlan` for
+a revolved profile or `LoftPlan` for a stack of rings. Check `status` and
+allocate three `f64` values per vertex and three `u32` indices per triangle.
+`TurnMesh` and `LoftMesh` write positions in millimetres. For a closed
+triangle mesh, `SolidProperties` returns volume in mm³, centroid in mm and
+six inertia terms in mm⁵. With density in kg/m³, multiply volume by density
+and 10⁻⁹ for mass in kg. Multiply the inertia terms by density and 10⁻¹⁵
+for kg·m². These properties describe the tessellation at the chosen tolerance.
+
+Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
+[standalone library manifest](../kudac/standalone/native.libs) lists the
+sources embedded in the compiler.
 
 ### Build a list, look up names and format a line
 
@@ -130,6 +250,104 @@ func main() -> i32 {
 The same method syntax works on `Ring`, `Deque`, `Slab`, `Heap`, `Vec` and
 `SmallVec`. Arena-backed vectors take the arena explicitly, for example
 `v.Push(&mut arena, value)`. The existing function APIs remain available.
+
+### Stream a document with caller-owned buffers
+
+Use `json.NewArrIter` to read one value at a time. Each call to `Next`
+returns a slice of the input. The empty slice marks the end of the array.
+
+```kuda
+pkg example
+
+import std.json
+
+func main() -> i32 ! json.JsonErr {
+    var it = json.NewArrIter(b"[42, 1.25]")?
+    let id = json.ReadU64(it.Next()?)?
+    let amount = json.ReadF64(it.Next()?)?
+    if id != 42 || amount != 1.25 || it.Next()?.len != 0 { return 1 }
+    return 0
+}
+```
+
+Read through the end of the document to detect malformed or trailing data.
+Keep the input alive while using borrowed slices. Writers keep the first
+failure. Use the bytes only after the final call succeeds.
+
+| Module | Reader | Writer and limits |
+|---|---|---|
+| [`std.json`](../stdlib/json.kd) | `NewObjIter` returns raw key and value slices. An empty value marks the end. Pass a quoted string or its contents to `UnescapeString`. | `F64Val` writes finite numbers with 17 significant digits. Check `JsonText` before using the buffer. Arrays and objects nest up to 64 levels. |
+| [`std.xml`](../stdlib/xml.kd) | Call `Next` on a `NewXmlReader` through `XmlKind.EOF`. Use `NextAttr` until the name is empty. `UnescapeEntity` decodes predefined and numeric references. Literal CR and attribute whitespace are preserved rather than normalized (unlike XML 1.0 §§2.11/3.3.3). | Use `XmlInit`, `ElemBegin`, `Attr`, `Text`, `EmptyElem`, `ElemEnd` and `XmlText`. UTF-8 XML 1.0 supports 64 levels and 32 attributes per element. DTDs are rejected. |
+| [`std.toml`](../stdlib/toml.kd) | Use `NewReader` and `Next` through `TomlKind.Eof`. `Items` opens an array or inline table. `ReadFloat` accepts signed `inf` and `nan`. Floats with separators allow 1,024 bytes after removing underscores. | Start with `TomlInit` and finish with `TomlText`. Use `TablePath` or `KeyPath` for dotted paths. Limits are 32 nested containers, 32 components per path and 128 live key components. |
+| [`std.csv`](../stdlib/csv.kd) | `Next` on a `NewReader` returns `row_end` and `eof` separately. Fields with doubled quotes borrow the scratch buffer. Other fields borrow the input. | `NewWriter(out, csv.Comma, true)` selects CRLF. Use `false` for LF. Call `WriteField`, `EndRow` and `Written`. Delimiters may be a tab or a printable ASCII byte except a double quote. |
+| [`std.cbor`](../stdlib/cbor.kd) | Use `NewDecoder`, `Next` and `Finish` for one untagged item, or call `Validate`. Indefinite lengths and noncanonical encodings fail. | Supply map keys to `NewEncoder` in strictly increasing order of their encoded bytes. `Written` checks order and counts. Floats use the shortest exact width and a single NaN encoding. Containers nest up to 64 levels. |
+
+### Derive native codecs for a struct
+
+```kuda
+@derive(Json, Xml, Wire)
+struct Sample {
+    @json("sensor")
+    @xml(attr)
+    id: u32be,
+    reading: ?i16,
+}
+```
+
+Use one codec, a list, or repeated `@derive` attributes. The native compiler
+loads the codecs. Import a module explicitly when naming its error types.
+For `Sample` the generated methods and package functions are
+
+```kuda
+func (self: &Sample) ToJson(mut out: []mut u8) -> []u8 ! json.JsonWriteErr
+func SampleFromJson(data: []u8) -> Sample ! json.JsonErr
+func (self: &Sample) ToXml(tag: []u8, mut out: []mut u8) -> []u8 ! xml.XmlErr
+func SampleFromXml(data: []u8, tag: []u8) -> Sample ! xml.XmlErr
+func (self: &Sample) ToWire(mut out: []mut u8) -> []u8 ! wire.WireErr
+func SampleFromWire(data: []u8) -> Sample ! wire.WireErr
+```
+
+Writers return a slice of `out` or fail with `Short` if it is too small.
+Handle each codec result, propagate it with `?`, or explicitly bind it
+with `let _ =`. Discarding a call reports `KD3203`, even inside parentheses
+or in an uncalled function. This includes writers on imported records.
+Readers consume exactly one value. Keep the input alive for borrowed
+`str` and `[]u8` fields, which require UTF-8 in all three formats.
+Escaped strings and joined XML text use 64 KiB of static scratch per
+record type and text codec. The next call to that decoder can overwrite
+them. The checker reports `KD3007` when parallel branches reach the same
+static buffer through direct calls or named helpers, including imported
+package functions. For concurrent calls, larger strings or retained values,
+use `SampleFromJsonInto(data, scratch)`
+or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
+`mut scratch: []mut u8`. Give each branch its own scratch. The checker
+reports `KD3002` when it can trace overlapping input and scratch to the
+same storage, or a returned view to a local buffer. Slicing, indexing a
+record array and converting text with `.as_str()` or `.bytes()` preserve
+the borrow. Copied numbers and booleans do not borrow the buffer. These
+checks also apply to package-qualified decoders.
+
+- JSON rejects unknown, duplicate and missing required keys. `@json("name")`
+  renames a key. `@json(omitempty)` omits false, zero, empty text and absent
+  optionals. Optional fields also accept `null` or a missing key.
+- XML reads named children in field order and `@xml(attr)` scalars in any
+  order. `@xml("name")` renames either. Arrays contain `item` children.
+  An optional element contains one `item` when present and is self-closing
+  when absent. Absent optional attributes are omitted. Unknown names fail.
+  Scalar elements join ordinary text and CDATA, ignore comments and reject
+  nested elements. Only ordinary text expands character references.
+- `@json(skip)` and `@xml(skip)` exclude a field from that codec. Skipped
+  and omitted fields need a valid zero value (`KD2018`). A skipped optional
+  starts as `none`, even if its payload is a reference or an enum with data.
+  Nested records need the same derive. Plain enums require distinct tags
+  that fit the declared representation.
+- Wire packs fields in order without padding. Numbers default to little
+  endian and honor `le` and `be` suffixes. Enums use their declared width
+  (default `u32`). Booleans and optional presence flags use one byte, 0 or 1.
+  A present optional includes its value. Fixed arrays have no length prefix.
+  Text has a canonical unsigned LEB128 byte count. A struct with
+  `@wire(size = N, align = A)` requires a fixed packed size of exactly
+  `N` bytes and a power-of-two alignment that divides `N`.
 
 ### Read a decimal length and select the highest scores
 

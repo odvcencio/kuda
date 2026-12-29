@@ -14,6 +14,8 @@ struct TapeReader {
     base: u64,
     have: usize,
     at: usize,
+    version: usize,
+    platform: usize,
     // The digest of all events so far, and their number.
     sum: usize,
     events: usize,
@@ -23,6 +25,7 @@ struct TapeReader {
     request: usize,
     result: i64,
     size: usize,
+    readErr: i32,
 }
 
 var listParts: [2097152]u8
@@ -93,7 +96,11 @@ func tapeMore(t: &mut TapeReader, n: usize) -> usize uses /fs:ro {
     t.at = 0
     while t.have < n {
         let more = fs.pread(t.file, t.base + (t.have as u64), t.part[t.have..t.part.len])
-        if more.err != 0 || more.val == 0 {
+        if more.err != 0 {
+            t.readErr = more.err
+            break
+        }
+        if more.val == 0 {
             break
         }
         t.have += more.val
@@ -118,22 +125,60 @@ func tapeBegin(t: &mut TapeReader, name: str) -> i32 uses /fs:ro, /io/stdout:wo,
         return 2
     }
     t.file = file.val
-    if tapeMore(t, 16) < 16 || t.part[0..8].as_str() != "KUDATAPE" {
-        return badTape(t, "not a Kuda tape")
-    }
-    let version = tapeWord(t, 8)
-    if version != 1 {
-        eprintln("{}: tape version {}, and this command reads version 1", name, version)
+    let head = tapeMore(t, 16)
+    if t.readErr != 0 {
+        eprintln("{}: cannot read the tape (error {})", t.name, t.readErr)
         return 2
     }
+    if head < 16 || t.part[0..8].as_str() != "KUDATAPE" {
+        return badTape(t, "not a Kuda tape")
+    }
+    t.version = tapeWord(t, 8)
+    if t.version != 1 && t.version != 2 {
+        eprintln("{}: tape version {}, and this command reads versions 1 and 2", name, t.version)
+        return 2
+    }
+    // A tape of version 1 comes from linux/amd64 and does not say so.
+    t.platform = 1
     t.at = 16
+    if t.version == 2 {
+        let plat = tapeMore(t, 8)
+        if t.readErr != 0 {
+            eprintln("{}: cannot read the tape (error {})", t.name, t.readErr)
+            return 2
+        }
+        if plat < 8 {
+            return badEvent(t, "the tape ends inside")
+        }
+        t.platform = tapeWord(t, 0)
+        t.at += 8
+        if tapeSystem(t.platform) == "" {
+            eprintln("{}: recorded on platform {}, and this command knows linux/amd64 (1) and linux/arm64 (2)", name, t.platform)
+            return 2
+        }
+    }
     return 0
+}
+
+// A program for macOS records nothing.
+func tapeSystem(platform: usize) -> str {
+    if platform == 1 {
+        return "linux/amd64"
+    }
+    if platform == 2 {
+        return "linux/arm64"
+    }
+    return ""
 }
 
 // Reads and checks the next event. Returns 0, or 1 at the end of the tape,
 // or the exit status 2 after a message.
 func tapeEvent(t: &mut TapeReader) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     let left = tapeMore(t, 40)
+    if t.readErr != 0 {
+        eprintln("{}: cannot read the tape (error {})", t.name, t.readErr)
+        return 2
+    }
     if left == 0 && t.events > 0 {
         return 1
     }
@@ -158,6 +203,10 @@ func tapeEvent(t: &mut TapeReader) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr
             n = TapePart / 2
         }
         if tapeMore(t, n) < n {
+            if t.readErr != 0 {
+                eprintln("{}: cannot read the tape (error {})", t.name, t.readErr)
+                return 2
+            }
             // A damaged size also looks like a tape that ends too early.
             return badEvent(t, "the tape is damaged or ends inside")
         }
@@ -173,7 +222,12 @@ func tapeEvent(t: &mut TapeReader) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr
         t.at += n
         rest -= n
     }
-    if sum != check || (t.events == 0 && (t.number != 0 || t.request != 0)) {
+    // The digest of two tapes can be compared without the platform.
+    var sealed = sum
+    if t.version != 1 {
+        sealed = mixWord(sum, t.platform)
+    }
+    if sealed != check || (t.events == 0 && (t.number != 0 || t.request != 0)) {
         return badEvent(t, "the tape is damaged at")
     }
     t.sum = sum
@@ -225,6 +279,8 @@ func tapeList(name: str) -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
     putNumber(t.bytes)
     putText(" tape=")
     putNumber(t.base as usize + t.at)
+    putText(" platform=")
+    putText(tapeSystem(t.platform))
     if t.number == 231 {
         putText(" exit=")
         putResult(t.result)

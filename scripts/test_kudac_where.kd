@@ -6,6 +6,10 @@ import std.text as numbers
 // divergence, at KUDA_REPLAY_UNTIL and KUDA_REPLAY_BREAK, in
 // KUDA_REPLAY_TRACE and after a failed check. Supply the standalone
 // compiler. In an expected text, @ stands for the folder of the sources.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs, for example qemu-aarch64. Then every case runs a
+// second time with programs for linux/arm64. The seal is for linux/amd64 only.
 var pool: [4194304]u8
 
 var used: usize
@@ -21,6 +25,11 @@ var fileSize: usize
 var compiler: str
 
 var folder: str
+
+// The emulator, and whether this pass builds for linux/arm64.
+var runner: str
+
+var arm: bool
 
 func cat(a: str, b: str) -> str {
     let start = used
@@ -111,15 +120,40 @@ func replaced(source: str, from: str, to: str) -> str {
     return source
 }
 
+func platform() -> str {
+    if arm {
+        return "--platform=linux/arm64"
+    }
+    return "--platform=linux/amd64"
+}
+
+// Starts a program from folder. The first argument in that folder is the
+// program: the emulator goes before it.
+func start(args: []str) -> i32 uses /proc:exec {
+    var list: [8]str
+    var n: usize = 0
+    var pending = arm
+    for arg in args {
+        if pending && str.starts_with(arg, folder) {
+            list[n] = runner
+            n += 1
+            pending = false
+        }
+        list[n] = arg
+        n += 1
+    }
+    return run("/usr/bin/env", list[0..n])
+}
+
 func build(name: str, source: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
     let src = cat(path(name), ".kd")
     if !save(src, source.bytes()) {
         return false
     }
-    let args: [8]str = ["-i", "PATH=", compiler, "build", "-o", path(name), src, option]
-    var n: usize = 8
+    let args: [9]str = ["-i", "PATH=", compiler, "build", platform(), "-o", path(name), src, option]
+    var n: usize = 9
     if option.len == 0 {
-        n = 7
+        n = 8
     }
     if run("/usr/bin/env", args[0..n]) == 0 {
         return true
@@ -147,7 +181,7 @@ func holds(what: str, rc: i32, status: i32, part: str) -> bool uses /io/stderr:w
 func recorded(name: str) -> i32 uses /proc:exec, /fs:rw {
     fs.unlink(tape(name))
     let args: [3]str = ["-i", cat("KUDA_RECORD=", tape(name)), path(name)]
-    return run("/usr/bin/env", args)
+    return start(args)
 }
 
 // Replays a tape with up to two settings of the form KUDA_REPLAY_...=...
@@ -163,7 +197,7 @@ func replayed(name: str, from: str, first: str, second: str) -> i32 uses /proc:e
         n += 1
     }
     args[n] = path(name)
-    return run("/usr/bin/env", args[0..n + 1])
+    return start(args[0..n + 1])
 }
 
 // The replay stops with this status and exactly this output.
@@ -426,7 +460,7 @@ func named() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !save(path("both/a/part.kd"), b"pkg a\nfunc One() uses /io/stdout:wo { println(\"a\") }\n") || !save(path("both/b/part.kd"), b"pkg b\nfunc Two() uses /io/stdout:wo { println(\"b\") }\n") || !save(path("both/c/main.kd"), b"pkg main\nimport both.a\nimport both.b\nfunc main() uses /io/stdout:wo {\n    a.One()\n    b.Two()\n}\n") {
         return false
     }
-    let args: [8]str = ["-i", "PATH=", compiler, "build", "--tape", "-o", path("both/main"), path("both/c")]
+    let args: [9]str = ["-i", "PATH=", compiler, "build", platform(), "--tape", "-o", path("both/main"), path("both/c")]
     if run("/usr/bin/env", args) != 0 {
         eprintln("FAIL building two packages: {}", text())
         return false
@@ -685,14 +719,14 @@ func settings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     let own = cat("KUDA_RECORD=", tape("hidden"))
     let empty: [6]str = ["-i", own, "KUDA_REPLAY_UNTIL=", "KUDA_REPLAY_TRACE=", "KUDA_REPLAY_BREAK=", path("hidden")]
-    if !same("empty settings", run("/usr/bin/env", empty), 0, text(), "none none none\n") {
+    if !same("empty settings", start(empty), 0, text(), "none none none\n") {
         return false
     }
     let each: [3]str = ["KUDA_REPLAY_UNTIL=2", "KUDA_REPLAY_TRACE=x", "KUDA_REPLAY_BREAK=hidden.kd:3"]
     fs.unlink(tape("hidden"))
     for e in each {
         let args: [4]str = ["-i", own, e, path("hidden")]
-        if !same("setting in a recording", run("/usr/bin/env", args), 72, text(), "KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>\n") || fs.exists(tape("hidden")) {
+        if !same("setting in a recording", start(args), 72, text(), "KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>\n") || fs.exists(tape("hidden")) {
             return false
         }
     }
@@ -702,13 +736,17 @@ func settings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     let plain: [3]str = ["-i", "KUDA_REPLAY_UNTIL=1", path("plain")]
-    if !same("plain build", run("/usr/bin/env", plain), 0, text(), "1 none none\n") {
+    if !same("plain build", start(plain), 0, text(), "1 none none\n") {
         return false
     }
     let whole = load(path("plain"))
     if str.contains(whole, "replay") || str.contains(whole, "plain.kd") {
         eprintln("FAIL a table in a plain build")
         return false
+    }
+    if arm {
+        println("PASS a plain build has no table")
+        return true
     }
     let sealed: [9]str = ["-i", "PATH=", compiler, "build", "--tape", "--seal=seccomp", "-o", path("closed"), path("calls.kd")]
     if run("/usr/bin/env", sealed) != 0 || recorded("closed") != 3 {
@@ -726,23 +764,32 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return until() && divergence() && trace() && lines() && values() && checks() && branches() && settings()
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_where path-to-compiler")
         return 2
     }
     compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
     let mk: [3]str = ["-d", "-t", "kudac-where.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
         return 1
     }
     folder = cat(output[0..outputSize - 1].as_str(), "")
-    let ok = suite()
+    let root = folder
+    var ok = suite()
+    if ok && runner != "" {
+        println("The same cases with programs for linux/arm64, run by {}", runner)
+        arm = true
+        folder = cat(root, "/arm64")
+        let make: [1]str = [folder]
+        ok = run("/bin/mkdir", make) == 0 && suite()
+    }
     if !ok {
         eprintln("FAIL where suite")
     }
-    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleanup: [3]str = ["-rf", "--", root]
     if run("/bin/rm", cleanup) != 0 || !ok {
         return 1
     }

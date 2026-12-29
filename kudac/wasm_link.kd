@@ -1,0 +1,195 @@
+pkg kudac
+
+// Only the root package owns namespace zero. Ends are normalized file end offsets for matching aliases.
+var lw_linking: bool
+
+var lw_owner: u32
+
+var lw_angle_owner: u32
+
+var lw_angle_source: [16384]u8
+
+var lw_angle_len: usize
+
+var lw_link_ends: [512]usize
+
+var lw_link_head: [512]usize
+
+var lw_link_count: usize
+
+var lw_link_names: [8192]str
+
+var lw_link_targets: [8192]u32
+
+var lw_link_next: [8192]usize
+
+var lw_struct_owner: [64]u32
+
+var lw_enum_owner: [64]u32
+
+var lw_const_owner: [IR_MAX_CONSTS]u32
+
+func WasmLinkBegin(root: u32) {
+    lower_units_reset()
+    // Reserve namespace zero for the root package. Bundled helpers link later in a private namespace.
+    lw_angle_owner = root
+    lw_linking = true
+    lw_host = true
+    lw_units = false
+}
+
+func WasmAngles(data: []u8) {
+    lw_angle_owner = 1u32
+    lw_angle_len = 0
+    if data.len <= lw_angle_source.len {
+        for i in 0..data.len {
+            lw_angle_source[i] = data[i]
+        }
+        lw_angle_len = data.len
+    }
+}
+
+func lw_angle_call(ty: u32, arg: u32, cosine: bool) -> u32 {
+    if ty != IR_TY_F32 && ty != IR_TY_F64 {
+        return lw_bad()
+    }
+    var index: u32 = 0u32
+    if ty == IR_TY_F32 {
+        index = 2u32
+    }
+    if cosine {
+        index += 1u32
+    }
+    let result = mir_expr_call(ty, IR_CALL_ANGLE_BASE + index, arg, IR_NONE)
+    if result == IR_NONE {
+        return lw_bad()
+    }
+    g_lw_total_calls += 1
+    return result
+}
+
+func WasmLinkUnit(owner: u32) {
+    lw_owner = owner
+    lw_link_count = 0
+    for i in 0..lw_link_head.len {
+        lw_link_head[i] = 0
+    }
+}
+
+func WasmLinkBind(file: usize, name: str, target: u32) -> bool {
+    if file >= lw_link_head.len {
+        return false
+    }
+    if target == 0u32 || target > 255u32 || name.len == 0 || lw_link_count >= lw_link_names.len {
+        return false
+    }
+    let at = lw_link_count
+    lw_link_names[at] = name
+    lw_link_targets[at] = target
+    lw_link_next[at] = lw_link_head[file]
+    lw_link_head[file] = at + 1
+    lw_link_count += 1
+    return true
+}
+
+func lw_import(src: []u8, st: u32, en: u32) -> u32 {
+    if !lw_linking || st >= en || (en as usize) > src.len {
+        return IR_NONE
+    }
+    var file: usize = cli_unit_count
+    for i in 0..cli_unit_count {
+        if lw_link_ends[i] > (st as usize) {
+            file = i
+            break
+        }
+    }
+    if file >= cli_unit_count {
+        return IR_NONE
+    }
+    var at = lw_link_head[file]
+    while at != 0 {
+        let index = at - 1
+        if ast_src_eq(src, st, en, lw_link_names[index]) {
+            return lw_link_targets[index]
+        }
+        at = lw_link_next[index]
+    }
+    return IR_NONE
+}
+
+func lw_link_lower(blob: []u8, src: []u8) -> LowerSummary {
+    if lower_register_unit_decls(blob, src, lw_owner) {
+        lw_lower_bodies(src, lw_owner)
+    }
+    return LowerSummary.{ first_sig_digest: 0u64, first_body_digest: 0u64, fn_count: g_ir_fn_count, local_count: g_ir_loc_count, stmt_count: g_ir_st_count, expr_count: g_ir_ex_count, call_count: g_lw_total_calls, err_count: g_lw_errs, ok: g_lw_errs == 0 }
+}
+
+func lw_link_angles(blob: []u8) -> bool {
+    var found = false
+    for i in 0..g_ir_ex_count {
+        if ir_ex_kind[i] == IR_EXPR_CALL && ir_ex_op[i] >= IR_CALL_ANGLE_BASE && ir_ex_op[i] < IR_CALL_ANGLE_BASE + 4u32 {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return true
+    }
+    if lw_angle_len == 0 || lw_angle_owner == 0u32 || lw_angle_owner > 255u32 {
+        return false
+    }
+    let src = asi_normalize(lw_angle_source[0..lw_angle_len])
+    if asi_overflow() {
+        return false
+    }
+    let pr = gtsv3_parse(blob, src)
+    if !pr.ok || pr.error_count > 0 {
+        return false
+    }
+    let ar = ast_build(blob, pr.root, src)
+    if g_full != 0 || !ar.ok {
+        return false
+    }
+    let saved_functions = g_ir_fn_count
+    let saved_exprs = g_ir_ex_count
+    lw_linking = true
+    WasmLinkUnit(lw_angle_owner)
+    let summary = lw_link_lower(blob, src)
+    lw_owner = 0u32
+    if !summary.ok {
+        return false
+    }
+    let names: [4]str = ["math_sin_f64", "math_cos_f64", "math_sin_f32", "math_cos_f32"]
+    var ids: [4]u32
+    for n in 0..names.len {
+        let name = names[n]
+        let hash = lw_hash_span(str.as_bytes(name), 0u32, name.len as u32)
+        var matches: u32 = 0u32
+        for f in saved_functions..g_ir_fn_count {
+            if ir_fn_name_hash[f] == hash && (ir_fn_owner[f] as u32) == lw_angle_owner {
+                let start = mir_fn_name_off(f)
+                let end = start + mir_fn_name_len(f)
+                if ir_name_pool[start..end].as_str() == name {
+                    matches += 1u32
+                    ids[n] = f
+                }
+            }
+        }
+        if matches != 1u32 {
+            return false
+        }
+        var expected = IR_TY_F64
+        if n >= 2 {
+            expected = IR_TY_F32
+        }
+        if ir_fn_param_count[ids[n]] != 1u32 || ir_fn_ret_ty[ids[n]] != expected || mir_loc_ty(mir_fn_param(ids[n], 0u32)) != expected {
+            return false
+        }
+    }
+    for i in 0..saved_exprs {
+        if ir_ex_kind[i] == IR_EXPR_CALL && ir_ex_op[i] >= IR_CALL_ANGLE_BASE && ir_ex_op[i] < IR_CALL_ANGLE_BASE + 4u32 {
+            ir_ex_op[i] = ids[ir_ex_op[i] - IR_CALL_ANGLE_BASE]
+        }
+    }
+    return true
+}

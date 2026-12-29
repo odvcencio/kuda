@@ -74,7 +74,7 @@ func cli_usage() -> i32 uses /io/stderr:wo {
     }
     eprintln("usage: kudac (check|lint|verify|doc) [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac lint --strict [--json] <file.kd> [blob.gtsv3raw]")
-    eprintln("       kudac mll-dir < model.mll")
+    eprintln("       kudac mll-dir [--digests] < model.mll")
     eprintln("       kudac fmt [--check] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac test [--list|--emit-harness] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac build [--target=bin|wasm32|gopkg|ptx|native] [--platform=os/arch] <in.kd> <output> [blob.gtsv3raw]")
@@ -337,10 +337,13 @@ func cli_position_json(p: CliPosition) uses /io/stdout:wo {
 
 func cli_error_site(code: u32, p: CliPosition, note: str) uses /io/stderr:wo {
     var sep = ""
-    if note != "" {
+    var text = cli_diag_text(code)
+    if sema_note_alone(note) {
+        text = ""
+    } else if note != "" {
         sep = ": "
     }
-    eprintln("{}:{}:{}: KD{} at byte {}{}{}{}{}", p.file, p.line, p.column, code, p.offset, cli_diag_sep(code), cli_diag_text(code), sep, note)
+    eprintln("{}:{}:{}: KD{} at byte {}{}{}{}{}", p.file, p.line, p.column, code, p.offset, cli_diag_sep(code), text, sep, note)
 }
 
 func cli_source_map() uses /io/stdout:wo {
@@ -663,7 +666,7 @@ func cli_fmt(blob: []u8, root: u32, src: []u8, raw: []u8, check: bool) -> i32 us
 // Backends with no host runtime cannot implement file, arena, or process
 // operations. Reject them before emission so an existing output is safe.
 func cli_kernel_supported(backend: str) -> bool {
-    if backend == "wasm32" && g_ir_loc_count > 4096 {
+    if backend == "wasm32" && g_ir_loc_count > IR_MAX_LOCALS {
         return false
     }
     for i in 0..g_ir_glob_count {
@@ -690,7 +693,7 @@ func cli_kernel_supported(backend: str) -> bool {
         }
     }
     for i in 0..g_ir_ex_count {
-        if ir_ex_kind[i] == IR_EXPR_STR || ir_ex_kind[i] == IR_EXPR_SLICE {
+        if ir_ex_kind[i] == IR_EXPR_STR || (ir_ex_kind[i] == IR_EXPR_SLICE && backend != "wasm32") {
             return false
         }
         if ir_ex_kind[i] == IR_EXPR_CALL && ir_ex_op[i] >= g_ir_fn_count {
@@ -710,13 +713,27 @@ func cli_build(backend: str, blob: []u8, src: []u8, path: str) -> !i32 uses /fs:
         return cli_write_kernel(backend, path, size)
     }
     lw_native = backend == "native" && kn_os == KN_LINUX
-    let lr: LowerSummary = lower_single(blob, src, backend != "bin")
+    lw_wasm_records = backend == "wasm32"
+    var lr: LowerSummary
+    if lw_wasm_records && lw_linking {
+        lr = lw_link_lower(blob, src)
+    } else {
+        lr = lower_single(blob, src, backend != "bin")
+    }
+    lw_wasm_records = false
     if !lr.ok {
         if lw_string_overflow {
             eprintln("{}: string literals exceed {} decoded bytes", cli_program(), ir_str_pool.len)
             return 1
         }
         eprintln("{}: lowering failed ({} errors)", cli_program(), lr.err_count)
+        return 1
+    }
+    if backend == "wasm32" && lw_linking && lw_owner != 0 {
+        return 0
+    }
+    if backend == "wasm32" && !lw_link_angles(blob) {
+        eprintln("{}: WebAssembly angle runtime could not be linked", cli_program())
         return 1
     }
     let _opt: IrOptStats = mir_optimize()
@@ -2730,7 +2747,11 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         return cli_usage()
     }
     let cmd: str = cli_arg(1)
-    if cmd == "mll-dir" && argc == 2 {
+    if cmd == "mll-dir" {
+        let digests = argc == 3 && cli_arg(2) == "--digests"
+        if argc != 2 && !digests {
+            return cli_usage()
+        }
         arena prefix(65560) {
             let data: []u8 = io.read_stdin(prefix)
             let problem = mll_directory_error(data)
@@ -2746,7 +2767,20 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
                 }
                 let p: u32 = 24 + 64 * i
                 let tag = str.from_bytes(data[(p as usize)..((p + 4) as usize)])
-                print("{\"tag\":\"{}\",\"offset\":{},\"size\":{},\"flags\":{},\"schema\":{}}", tag, mll_u64(data, p + 4), mll_u64(data, p + 12), rd_u16_le(data, p + 52), rd_u16_le(data, p + 54))
+                print("{\"tag\":\"{}\",\"offset\":{},\"size\":{},\"flags\":{},\"schema\":{}", tag, mll_u64(data, p + 4), mll_u64(data, p + 12), rd_u16_le(data, p + 52), rd_u16_le(data, p + 54))
+                if digests {
+                    // This is the declared section digest, in file byte order.
+                    // Payload verification stays with the model loader.
+                    let digits = "0123456789abcdef"
+                    var hex: [64]u8
+                    for j in 0..32 {
+                        let b = data[(p as usize) + 20 + j]
+                        hex[2 * j] = digits[(b >> 4) as usize]
+                        hex[2 * j + 1] = digits[(b & 15u8) as usize]
+                    }
+                    print(",\"declared_digest\":\"{}\"", str.from_bytes(hex[..]))
+                }
+                print("}")
             }
             println("]}")
             return 0

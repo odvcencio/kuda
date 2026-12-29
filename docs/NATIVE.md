@@ -158,6 +158,14 @@ kuda build --target=native -o ./emit-decode scripts/ptx_decode.kd
 kuda run scripts/test_ptx_decode.kd -- ./emit-decode "$(command -v ptxas)"
 ```
 
+For Q8 projection after width-128 attention, use `kd_attention_q8_128`
+in place of `kd_attention_128`. Prepend two device pointers to the same
+argument list. `QX` receives `128 × nq` signed bytes in head order and
+`XS` receives `2 × nq` float32 scales. Each group of 64 values shares its
+maximum absolute value divided by 127. Zero groups have zero scale and
+codes. The entry also writes the ordinary float output. Consume the packed
+values on the same stream without a separate quantization launch.
+
 Omit the final argument to test the generator without the CUDA toolkit.
 The PTX targets SM 7.5 and later. Launch the following two entries in
 order on the same stream. Use one-dimensional grids and blocks, with
@@ -750,11 +758,13 @@ and deepest stack, calls, checks, loops and the system calls that it can reach.
 function. See
 [See what each function costs](../kudac/standalone/README.md#see-what-each-function-costs).
 
-It can also make a Linux/amd64 program that records a run and repeats it.
+It can also make a Linux program that records a run and repeats it.
 With `build --tape`, the program writes the result of each system call to the
 file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
 same output and exit status. A server replays a session without its clients and
-without a network. Branches of `par` take turns on one thread in such a build.
+without a network. The replay can run on Linux/amd64, on Linux/arm64 or on a
+Mac, whichever of the two Linux platforms made the tape. Branches of `par` take
+turns on one thread in such a build.
 `kuda tape list` prints the system calls on a tape, and `kuda tape diff` prints
 the first one in which two tapes differ. See
 [Record and replay a program](../kudac/standalone/README.md#record-and-replay-a-program).
@@ -944,6 +954,8 @@ preview, run the suites against the compiler you want to test.
 ./tape ./bin/kuda
 ./bin/kuda build -o ./where scripts/test_kudac_where.kd
 ./where ./bin/kuda
+./bin/kuda build -o ./tape-cross scripts/test_kudac_tape_cross.kd
+./tape-cross ./bin/kuda
 ./bin/kuda build -o ./capacity scripts/test_kudac_capacity.kd
 ./capacity ./bin/kuda
 ./bin/kuda build -o ./errors scripts/test_kudac_errors.kd
@@ -990,12 +1002,19 @@ Use the native compiler to list sections before loading a model.
 
 ```sh
 ./bin/kudac mll-dir < model.mll
+kuda mll-dir --digests < model.mll
 ```
 
 The JSON lists the profile, declared file size and each section's tag,
 byte offset, size, flags and schema version. For example, an Eos language
 model can store its decoder in `XPLM`. A BERT package can have `XPBT`
 and `XPBW` sections. Use the Eos loader to validate and run the model.
+
+Use `--digests` when comparing Eos benchmark runs. The extra
+`declared_digest` field gives each section's 32-byte BLAKE3 digest from
+the directory in lowercase hex. It can identify a change to the declared
+weights or kernels even when section sizes stay the same. A matching
+declaration does not verify the payload.
 
 The native command reads up to 65,560 bytes from standard input, enough
 for a 24-byte header and 1,024 entries. It accepts a directory prefix
@@ -1039,12 +1058,44 @@ The WebAssembly module exports `Twice` under its source name. It has no
 host imports. The other two commands emit Go and C23 source respectively.
 C23 is the default. None of these steps invokes an external toolchain.
 
+To build a directory of numeric kernels, run the following command.
+
+```sh
+kuda build --target=wasm32 ./geometry geometry.wasm
+```
+
+The compiler starts from the package directory and links manifest-resolved numeric
+imports in dependency-first order. Each source file keeps its own aliases.
+The module exports only functions from the root package, plus linear memory
+when needed. It includes no bundled library imports or host calls, and
+`_test.kd` files are excluded. The build does not invoke an external
+toolchain.
+
+WebAssembly kernels accept record parameters of type `&T` and `&mut T`.
+Each takes one `i32` byte offset into linear memory. Only `&mut T` permits
+writes. The caller owns the storage, so even a record larger than the stack
+can be passed without copying it into the callee's frame. Hosts must
+reserve the full shadow stack, avoid module globals and grow memory
+as needed. A record outside the current memory traps on entry.
+Scalar references and reference returns remain unsupported.
+
 `kudac` has its own version and supports `check`, `lint`, `verify`, `fmt`
-and `pkg`. Its backends accept a subset of the single files that pass
+and `pkg`. Its backends accept a subset of the package files that pass
 `kudac check`. Use WebAssembly and Go output for numeric kernels, including
 loops, local arrays and records. The WebAssembly backend exports linear
 memory as `memory` when needed. A slice parameter takes two i32 values
 for the byte offset and element count. This backend rejects slice returns.
+
+Numeric array and slice views such as `xs[lo..hi]` use the original linear
+memory. The low bound is inclusive and the high bound is exclusive. Both bounds
+clip to `len`, and a reversed range (`lo > hi`) yields an empty view. Either
+bound may be omitted, defaulting to the start or end of the array. Incoming
+slice spans are validated in 64 bits so `ptr + len * stride` cannot wrap `i32`.
+
+The wasm32 runtime provides sine and cosine for both `f32` and `f64`, using
+Kuda range reduction. These routines link on demand as private symbols without
+host imports.
+Ordinary calls on the WebAssembly target can pass up to 32 Kuda source arguments, distinct from their binary encoding.
 
 ## Reproduce a Linux release
 

@@ -38,7 +38,7 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `packages.kd`, `commands.kd`, `tools.kd` | CLI dispatch, command registry/help/flags, package loader, and Wave 5 CLI tools (`get`, `api`, `init`, `new`, `explain`, `explain-error`, `doctor`, `web-build`) |
 | `scan.kd`, `literals.kd`, `decimal.kd`, `expand.kd` | Lexer, shared ASCII byte constants, string/multiline unescaping, decimal conversion, macro/inline expansion |
 | `types.kd`, `constants.kd`, `enum.kd`, `traits.kd`, `infer.kd`, `access.kd`, `deprecated.kd` | Type table, const-generic parameters, enums, traits, inference, visibility/borrow checks, deprecations |
-| `expression.kd`, `statement.kd`, `calls.kd`, `index.kd`, `errors.kd`, `bounds.kd` | Single-pass expression/statement compilation, calls, slicing/indexing, typed `Result`/`match` errors, bounds/proof elision |
+| `expression.kd`, `statement.kd`, `calls.kd`, `index.kd`, `errors.kd`, `bounds.kd`, `truth.kd` | Single-pass expression/statement compilation, calls, slicing/indexing, typed `Result`/`match` errors, bounds/proof elision, `bool` and number operands |
 | `numeric.kd`, `operand.kd`, `registers.kd`, `stack.kd`, `convention.kd`, `sequence.kd`, `machine.kd` | x86-64 code generation, precedence/condition tables, register/stack layout, ABI, scheduling |
 | `arm64.kd`, `arm64_operand.kd`, `arm64_image.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, string literals and check messages in the image, concurrency, and NEON vector lowering |
 | `vector.kd`, `lanes.kd`, `parallel.kd`, `authority.kd`, `realtime.kd` | Auto-vectorization, SIMD lane ops, `par`/`chan`/`alt`, capability enforcement, `@budget`/realtime checks |
@@ -46,16 +46,17 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `mir.kd`, `mir_ssa.kd`, `mir_build.kd`, `mir_expr.kd`, `mir_call.kd` | Intermediate form for `build --mir`: data model and driver, SSA construction, builder for statements, expressions and calls |
 | `mir_opt.kd`, `mir_loops.kd`, `mir_verify.kd`, `mir_print.kd`, `mir_read.kd` | Passes, loop passes, verifier, printer and reader of the intermediate form |
 | `mir_alloc.kd`, `mir_emit.kd`, `mir_amd64.kd`, `mir_arm64.kd` | Linear-scan register allocation, shared emitter, and the instructions of each processor |
-| `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
+| `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tape_arm64.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
-| `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden until `kuda get` adopts it) |
+| `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden; [`kuda get`](standalone/README.md#fetch-a-module) uses the same client) |
+| `get.kd`, `get/main.kd`, `runtime/get.kd` | `kuda get` without `git`: the program that downloads and unpacks a module, and its operations on files |
 | `scheduler.kd` | Finds programs that use `net` only through a bundled library, so that they get the scheduler |
 | `generator/` (`generate.kd`, `generate_lex.kd`, `generate_blob.kd`) | Pure-Kuda GTSV3 lexer/LR(1) parser table generator (`kuda grammar`) |
 | `runtime/modules.kd`, `runtime/grammar.kd`, `runtime/serve.kd` | Embedded `pkg kudac` glue for module resolution, grammar table loading, and LSP/MCP serving |
 | `runtime/math_str.kd` | Deterministic pure-Kuda math (`sin`/`cos`/`exp`/`log`/etc.), string, and cancellation helpers |
 | `runtime/system.kd`, `runtime/darwin.kd`, `runtime/channel.kd`, `runtime/process.kd`, `runtime/output.kd`, `runtime/cell.kd` | OS syscall shims, channels, process execution, formatting output, namespaces and Landlock |
 | `runtime/darwin_tasks.kd`, `runtime/darwin_net.kd` | The scheduler and the network on macOS, with `kqueue` |
-| `runtime/tape.kd`, `runtime/tape_turns.kd`, `runtime/tape_where.kd` | Runtime execution recording, thread turns, and replay `where` index |
+| `runtime/tape.kd`, `runtime/tape_turns.kd`, `runtime/tape_where.kd`, `runtime/tape_system.kd` | Runtime execution recording, thread turns, replay `where` index, and the system calls of a tape build on Linux/arm64 and macOS |
 
 ## Self-Hosting Fixed Point
 
@@ -97,6 +98,7 @@ kuda run scripts/test_kudac_seal.kd -- "$S3"
 kuda run scripts/test_kudac_cell.kd -- "$S3"
 kuda run scripts/test_kudac_tape.kd -- "$S3"
 kuda run scripts/test_kudac_where.kd -- "$S3"
+kuda run scripts/test_kudac_tape_cross.kd -- "$S3"
 kuda run scripts/test_kudac_capacity.kd -- "$S3"
 kuda run scripts/test_kudac_native_io.kd -- "$S3"
 kuda run scripts/check_policy.kd

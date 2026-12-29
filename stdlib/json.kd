@@ -2,7 +2,10 @@
 // for freestanding native C23, GoPkg, and WASM32.
 pkg std.json
 
+import std.text
+
 const (
+    MaxDepth: usize = 64
     BYTE_BS: u8 = 8
     BYTE_TAB: u8 = 9
     BYTE_LF: u8 = 10
@@ -41,8 +44,10 @@ struct JsonBuf {
     pos: usize,
     cap: usize,
     depth: u32,
+    containers: u64, // bit (depth - 1): 1 = object, 0 = array
     need_comma: bool,
     overflow: bool,
+    bad: bool, // first error was structural/invalid value (Unbalanced), not Short
 }
 
 // JsonSpan holds a byte range [start..end).
@@ -64,7 +69,14 @@ struct JsonBool {
 }
 
 func JsonInit(cap: usize) -> JsonBuf {
-    return JsonBuf.{ pos: 0, cap: cap, depth: 0, need_comma: false, overflow: false }
+    return JsonBuf.{ pos: 0, cap: cap, depth: 0, containers: 0, need_comma: false, overflow: false, bad: false }
+}
+
+func fail_bad(w: &mut JsonBuf) {
+    if !w.overflow && !w.bad {
+        w.bad = true
+    }
+    w.overflow = true
 }
 
 func put_byte(w: &mut JsonBuf, mut out: []mut u8, b: u8) {
@@ -87,16 +99,19 @@ func put_bytes(w: &mut JsonBuf, mut out: []mut u8, src: []u8) {
 
 enum JsonWriteErr {
     Short, // out or cap is too small
-    Unbalanced, // an object or an array was not opened, or not closed
+    Unbalanced, // invalid structure, excessive depth, nonfinite number or invalid UTF-8
 }
 
 // JsonText returns the text that a writer produced. The writer keeps its first
 // failure, so one call at the end covers every call before it.
 func JsonText(w: &JsonBuf, out: []u8) -> []u8 ! JsonWriteErr {
+    if w.bad {
+        fail JsonWriteErr.Unbalanced
+    }
+    guard w.pos <= out.len && w.pos <= w.cap else {
+        fail JsonWriteErr.Short
+    }
     if w.overflow {
-        if w.pos < w.cap && w.pos < out.len {
-            fail JsonWriteErr.Unbalanced
-        }
         fail JsonWriteErr.Short
     }
     guard w.depth == 0 else {
@@ -113,6 +128,13 @@ func hex_lower(n: u8) -> u8 {
 }
 
 func put_escaped_string(w: &mut JsonBuf, mut out: []mut u8, val: []u8) {
+    if w.overflow {
+        return
+    }
+    if !text.ValidUTF8(val) {
+        fail_bad(w)
+        return
+    }
     put_byte(w, out, BYTE_QUOTE)
     for i in 0..val.len {
         let b: u8 = val[i]
@@ -162,15 +184,29 @@ func maybe_comma(w: &mut JsonBuf, mut out: []mut u8) {
 }
 
 func ObjBegin(w: &mut JsonBuf, mut out: []mut u8) {
+    if w.overflow {
+        return
+    }
+    guard w.depth < (MaxDepth as u32) else {
+        fail_bad(w)
+        return
+    }
     maybe_comma(w, out)
     put_byte(w, out, BYTE_LBRACE)
+    if w.overflow {
+        return
+    }
+    w.containers |= 1u64 << (w.depth as u64)
     w.depth += 1
     w.need_comma = false
 }
 
 func ObjEnd(w: &mut JsonBuf, mut out: []mut u8) {
-    if w.depth == 0 {
-        w.overflow = true
+    if w.overflow {
+        return
+    }
+    if w.depth == 0 || ((w.containers >> ((w.depth - 1) as u64)) & 1u64) == 0u64 {
+        fail_bad(w)
         return
     }
     put_byte(w, out, BYTE_RBRACE)
@@ -179,15 +215,29 @@ func ObjEnd(w: &mut JsonBuf, mut out: []mut u8) {
 }
 
 func ArrBegin(w: &mut JsonBuf, mut out: []mut u8) {
+    if w.overflow {
+        return
+    }
+    guard w.depth < (MaxDepth as u32) else {
+        fail_bad(w)
+        return
+    }
     maybe_comma(w, out)
     put_byte(w, out, BYTE_LBRACKET)
+    if w.overflow {
+        return
+    }
+    w.containers &= ~(1u64 << (w.depth as u64))
     w.depth += 1
     w.need_comma = false
 }
 
 func ArrEnd(w: &mut JsonBuf, mut out: []mut u8) {
-    if w.depth == 0 {
-        w.overflow = true
+    if w.overflow {
+        return
+    }
+    if w.depth == 0 || ((w.containers >> ((w.depth - 1) as u64)) & 1u64) != 0u64 {
+        fail_bad(w)
         return
     }
     put_byte(w, out, BYTE_RBRACKET)
@@ -257,6 +307,23 @@ func I64Val(w: &mut JsonBuf, mut out: []mut u8, val: i64) {
     w.need_comma = true
 }
 
+// Seventeen significant decimal digits suffice to recover the original
+// binary64, including subnormals and negative zero. JSON has no NaN or infinity.
+func F64Val(w: &mut JsonBuf, mut out: []mut u8, val: f64) {
+    if w.overflow {
+        return
+    }
+    var tmp: [24]u8
+    let digits = text.FormatF64(val, 16, true, 0, BYTE_SPACE, tmp[..]) ?? b""
+    guard digits.len != 0 else {
+        fail_bad(w)
+        return
+    }
+    maybe_comma(w, out)
+    put_bytes(w, out, digits)
+    w.need_comma = true
+}
+
 func BoolVal(w: &mut JsonBuf, mut out: []mut u8, val: bool) {
     maybe_comma(w, out)
     if val {
@@ -305,7 +372,7 @@ func SkipWs(data: []u8, pos: usize) -> usize {
 enum JsonErr {
     End, // the text ends before the value does
     Syntax(usize),
-    Range(usize), // the integer at this offset does not fit i64
+    Range(usize), // the number or decoded character at this offset does not fit
     Depth(usize), // more than 64 values are open here
 }
 
@@ -313,51 +380,123 @@ enum KeyErr {
     Missing,
 }
 
-// ReadString reads an RFC 8259 string starting at pos (after skipping whitespace)
-// and returns the raw span [opening_quote .. closing_quote+1).
-func ReadString(data: []u8, pos: usize) -> JsonSpan ! JsonErr {
-    var i: usize = SkipWs(data, pos)
+func hex_quad(data: []u8, pos: usize) -> u32 ! JsonErr {
+    var cp: u32
+    for j in 0..4 {
+        guard j < data.len - pos else {
+            fail JsonErr.End
+        }
+        let c = data[pos + j]
+        guard is_hex(c) else {
+            fail JsonErr.Syntax(pos + j)
+        }
+        cp = (cp << 4) | (hex_val(c) as u32)
+    }
+    return cp
+}
+
+// Decode one character, advancing across both halves of a surrogate pair.
+// ReadString, UnescapeString and Field use the same escape rules.
+func string_char(data: []u8, pos: usize) -> text.Codepoint ! JsonErr {
+    guard pos < data.len else {
+        fail JsonErr.End
+    }
+    let b = data[pos]
+    guard b >= BYTE_SPACE && b != BYTE_QUOTE else {
+        fail JsonErr.Syntax(pos)
+    }
+    if b != BYTE_BACKSLASH {
+        match text.NextCodepoint(data, pos) {
+            Result.Ok(c) => {
+                return c
+            },
+            text.Utf8Err.Invalid => {
+                fail JsonErr.Syntax(pos)
+            },
+            text.Utf8Err.End | text.Utf8Err.Truncated => {
+                fail JsonErr.End
+            },
+        }
+    }
+    let i = pos + 1
     guard i < data.len else {
         fail JsonErr.End
     }
-    guard data[i] == BYTE_QUOTE else {
+    let esc = data[i]
+    var next = i + 1
+    var cp = esc as u32
+    if esc == BYTE_LOWER_U {
+        cp = hex_quad(data, next)?
+        next += 4
+        if cp >= 0xd800 && cp <= 0xdbff {
+            need_byte(data, next, BYTE_BACKSLASH)?
+            need_byte(data, next + 1, BYTE_LOWER_U)?
+            let low = hex_quad(data, next + 2)?
+            guard low >= 0xdc00 && low <= 0xdfff else {
+                fail JsonErr.Syntax(next)
+            }
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
+            next += 6
+        } else if cp >= 0xdc00 && cp <= 0xdfff {
+            fail JsonErr.Syntax(pos)
+        }
+    } else if esc == BYTE_LOWER_B {
+        cp = BYTE_BS as u32
+    } else if esc == BYTE_LOWER_F {
+        cp = BYTE_FF as u32
+    } else if esc == BYTE_LOWER_N {
+        cp = BYTE_LF as u32
+    } else if esc == BYTE_LOWER_R {
+        cp = BYTE_CR as u32
+    } else if esc == BYTE_LOWER_T {
+        cp = BYTE_TAB as u32
+    } else if esc != BYTE_BACKSLASH && esc != BYTE_QUOTE && esc != BYTE_SLASH {
         fail JsonErr.Syntax(i)
     }
-    let start: usize = i
-    i += 1
+    return text.Codepoint.{ value: cp, next: next }
+}
+
+// ReadString returns the raw span [opening_quote .. closing_quote+1).
+func ReadString(data: []u8, pos: usize) -> JsonSpan ! JsonErr {
+    let start = SkipWs(data, pos)
+    need_byte(data, start, BYTE_QUOTE)?
+    var i = start + 1
     while i < data.len {
-        let b: u8 = data[i]
+        let b = data[i]
         if b == BYTE_QUOTE {
             return JsonSpan.{ start: start, end: i + 1 }
         }
-        guard b >= BYTE_SPACE else {
-            fail JsonErr.Syntax(i)
-        }
-        if b == BYTE_BACKSLASH {
+        if b >= BYTE_SPACE && b < 128 && b != BYTE_BACKSLASH {
             i += 1
-            guard i < data.len else {
-                fail JsonErr.End
-            }
-            let esc: u8 = data[i]
-            if esc == BYTE_LOWER_U {
-                for h in 1..5 {
-                    guard i + h < data.len else {
-                        fail JsonErr.End
-                    }
-                    guard is_hex(data[i + h]) else {
-                        fail JsonErr.Syntax(i + h)
-                    }
-                }
-                i += 5
-                continue
-            }
-            guard esc == BYTE_QUOTE || esc == BYTE_BACKSLASH || esc == BYTE_SLASH || esc == BYTE_LOWER_B || esc == BYTE_LOWER_F || esc == BYTE_LOWER_N || esc == BYTE_LOWER_R || esc == BYTE_LOWER_T else {
-                fail JsonErr.Syntax(i)
-            }
+        } else {
+            let c = string_char(data, i)?
+            i = c.next
         }
-        i += 1
     }
     fail JsonErr.End
+}
+
+// Accept either the entire quoted token or its raw contents. Range reports
+// the input offset of the first character that does not fit in out.
+func UnescapeString(raw: []u8, mut out: []mut u8) -> []u8 ! JsonErr {
+    var i: usize
+    var end = raw.len
+    if end > 0 && raw[0] == BYTE_QUOTE {
+        guard end >= 2 && raw[end - 1] == BYTE_QUOTE else {
+            fail JsonErr.End
+        }
+        i = 1
+        end -= 1
+    }
+    var dst = text.NewStringBuilder(out)
+    while i < end {
+        let c = string_char(raw[..end], i)?
+        guard dst.AppendCodepoint(c.value) else {
+            fail JsonErr.Range(i)
+        }
+        i = c.next
+    }
+    return dst.Bytes()
 }
 
 @deprecated("use ReadString")
@@ -447,6 +586,50 @@ func ScanI64(data: []u8, pos: usize) -> ?JsonI64 {
     }
 }
 
+// ReadU64 and ReadF64 consume one complete number with optional JSON whitespace.
+func ReadU64(s: []u8) -> u64 ! JsonErr {
+    let start = SkipWs(s, 0)
+    need_digit(s, start)?
+    guard s[start] != BYTE_DIGIT_0 || !is_digit(s, start + 1) else {
+        fail JsonErr.Syntax(start + 1)
+    }
+    let n = text.ScanU64(s[start..], 18446744073709551615u64)
+    guard n.ok else {
+        fail JsonErr.Range(start)
+    }
+    let tail = SkipWs(s, start + n.consumed)
+    guard tail == s.len else {
+        fail JsonErr.Syntax(tail)
+    }
+    return n.val
+}
+
+func ReadF64(s: []u8) -> f64 ! JsonErr {
+    let start = SkipWs(s, 0)
+    let end = number_end(s, start)?
+    let tail = SkipWs(s, end)
+    guard tail == s.len else {
+        fail JsonErr.Syntax(tail)
+    }
+    // ParseFloat rounds once, to nearest with ties to even.
+    var result: f64
+    match text.ParseFloat(s[start..end]) {
+        Result.Ok(v) => {
+            result = v
+        },
+        text.NumberErr.Empty => {
+            fail JsonErr.End
+        },
+        text.NumberErr.BadDigit(at) => {
+            fail JsonErr.Syntax(start + at)
+        },
+        text.NumberErr.Range => {
+            fail JsonErr.Range(start)
+        },
+    }
+    return result
+}
+
 func number_end(data: []u8, start: usize) -> usize ! JsonErr {
     var i: usize = start
     if i < data.len && data[i] == BYTE_MINUS {
@@ -502,48 +685,147 @@ func scalar_end(data: []u8, pos: usize) -> usize ! JsonErr {
     return number_end(data, pos)
 }
 
-// ReadValue returns the span of the RFC 8259 value that starts at pos after
-// whitespace. It matches brackets up to 64 deep and reads each scalar inside
-// them, but it does not check where the commas and colons are.
+// Inside an object a member begins with a name and colon. An array
+// element begins directly with the value.
+func member_start(data: []u8, pos: usize, close: u8) -> usize ! JsonErr {
+    if close == BYTE_RBRACE {
+        let name = ReadString(data, pos)?
+        let colon = SkipWs(data, name.end)
+        need_byte(data, colon, BYTE_COLON)?
+        return SkipWs(data, colon + 1)
+    }
+    return SkipWs(data, pos)
+}
+
+// ReadValue reads one complete value, leaving its delimiter to the caller.
 func ReadValue(data: []u8, pos: usize) -> JsonSpan ! JsonErr {
-    var i: usize = SkipWs(data, pos)
-    guard i < data.len else {
-        fail JsonErr.End
-    }
-    let start: usize = i
-    if data[i] != BYTE_LBRACE && data[i] != BYTE_LBRACKET {
-        return JsonSpan.{ start: start, end: scalar_end(data, i)? }
-    }
-    // The closing byte of each open container.
+    return value_span(data, pos, MaxDepth)
+}
+
+// Each stack slot holds a closing delimiter. After a scalar or an empty
+// container, consume all immediately enclosing ends before the next comma.
+func value_span(data: []u8, pos: usize, limit: usize) -> JsonSpan ! JsonErr {
+    let start = SkipWs(data, pos)
+    var i = start
     var stack: [64]u8
-    var top: usize = 0
+    var top: usize
     while true {
-        i = SkipWs(data, i)
         guard i < data.len else {
             fail JsonErr.End
         }
-        let b: u8 = data[i]
+        let b = data[i]
         if b == BYTE_LBRACE || b == BYTE_LBRACKET {
-            guard top < 64 else {
+            guard top < limit && top < stack.len else {
                 fail JsonErr.Depth(i)
             }
-            stack[top] = b + 2
+            var close = BYTE_RBRACKET
+            if b == BYTE_LBRACE {
+                close = BYTE_RBRACE
+            }
+            stack[top] = close
             top += 1
-        } else if b == BYTE_RBRACE || b == BYTE_RBRACKET {
-            guard stack[top - 1] == b else {
-                fail JsonErr.Syntax(i)
+            i = SkipWs(data, i + 1)
+            if i < data.len && data[i] != close {
+                i = member_start(data, i, close)?
+                continue
+            }
+        } else {
+            i = scalar_end(data, i)?
+        }
+        while top > 0 {
+            i = SkipWs(data, i)
+            guard i < data.len else {
+                fail JsonErr.End
+            }
+            let close = stack[top - 1]
+            if data[i] != close {
+                need_byte(data, i, BYTE_COMMA)?
+                i = member_start(data, i + 1, close)?
+                break
             }
             top -= 1
-            if top == 0 {
-                return JsonSpan.{ start: start, end: i + 1 }
-            }
-        } else if b != BYTE_COLON && b != BYTE_COMMA {
-            i = scalar_end(data, i)?
-            continue
+            i += 1
         }
-        i += 1
+        if top == 0 {
+            return JsonSpan.{ start: start, end: i }
+        }
     }
     fail JsonErr.End
+}
+
+// The cursors borrow one complete JSON document. Next returns raw input
+// slices, including the quotes of strings. An empty value signals exhaustion.
+struct ArrIter {
+    data: []u8,
+    pos: usize,
+}
+
+struct ObjIter {
+    data: []u8,
+    pos: usize,
+}
+
+struct JsonEntry {
+    key: []u8,
+    value: []u8,
+}
+
+func iter_pos(data: []u8, pos: usize, close: u8, first: bool) -> usize ! JsonErr {
+    var i = SkipWs(data, pos)
+    guard i < data.len else {
+        fail JsonErr.End
+    }
+    if data[i] == close {
+        let tail = SkipWs(data, i + 1)
+        guard tail == data.len else {
+            fail JsonErr.Syntax(tail)
+        }
+        return tail
+    }
+    if !first {
+        need_byte(data, i, BYTE_COMMA)?
+        i = SkipWs(data, i + 1)
+        guard i < data.len else {
+            fail JsonErr.End
+        }
+        guard data[i] != close else {
+            fail JsonErr.Syntax(i)
+        }
+    }
+    return i
+}
+
+func NewArrIter(data: []u8) -> ArrIter ! JsonErr {
+    let i = SkipWs(data, 0)
+    need_byte(data, i, BYTE_LBRACKET)?
+    return ArrIter.{ data: data, pos: iter_pos(data, i + 1, BYTE_RBRACKET, true)? }
+}
+
+func (it: &mut ArrIter) Next() -> []u8 ! JsonErr {
+    if it.pos == it.data.len {
+        return b""
+    }
+    let v = value_span(it.data, it.pos, MaxDepth - 1)?
+    it.pos = iter_pos(it.data, v.end, BYTE_RBRACKET, false)?
+    return it.data[v.start..v.end]
+}
+
+func NewObjIter(data: []u8) -> ObjIter ! JsonErr {
+    let i = SkipWs(data, 0)
+    need_byte(data, i, BYTE_LBRACE)?
+    return ObjIter.{ data: data, pos: iter_pos(data, i + 1, BYTE_RBRACE, true)? }
+}
+
+func (it: &mut ObjIter) Next() -> JsonEntry ! JsonErr {
+    if it.pos == it.data.len {
+        return JsonEntry.{  }
+    }
+    let name = ReadString(it.data, it.pos)?
+    let colon = SkipWs(it.data, name.end)
+    need_byte(it.data, colon, BYTE_COLON)?
+    let v = value_span(it.data, colon + 1, MaxDepth - 1)?
+    it.pos = iter_pos(it.data, v.end, BYTE_RBRACE, false)?
+    return JsonEntry.{ key: it.data[name.start..name.end], value: it.data[v.start..v.end] }
 }
 
 // The end of the value at pos, or 0 on failure.
@@ -555,57 +837,19 @@ func SkipValue(data: []u8, pos: usize) -> usize {
     }
 }
 
-// key_span_equals compares a scanned JSON string key span (raw, including quotes)
-// against an unescaped ASCII/UTF-8 target key with zero heap allocation.
 func key_span_equals(data: []u8, sp: JsonSpan, target: []u8) -> bool {
-    guard sp.end >= sp.start + 2 else {
-        return false
-    }
-    var i: usize = sp.start + 1
-    let end: usize = sp.end - 1
-    var ti: usize = 0
-    while i < end {
-        var decoded: u8 = data[i]
-        if decoded == BYTE_BACKSLASH {
-            i += 1
-            guard i < end else {
-                return false
-            }
-            let esc: u8 = data[i]
-            if esc == BYTE_QUOTE {
-                decoded = BYTE_QUOTE
-            } else if esc == BYTE_BACKSLASH {
-                decoded = BYTE_BACKSLASH
-            } else if esc == BYTE_SLASH {
-                decoded = BYTE_SLASH
-            } else if esc == BYTE_LOWER_B {
-                decoded = BYTE_BS
-            } else if esc == BYTE_LOWER_F {
-                decoded = BYTE_FF
-            } else if esc == BYTE_LOWER_N {
-                decoded = BYTE_LF
-            } else if esc == BYTE_LOWER_R {
-                decoded = BYTE_CR
-            } else if esc == BYTE_LOWER_T {
-                decoded = BYTE_TAB
-            } else if esc == BYTE_LOWER_U && i + 4 < end {
-                let code: u32 = ((hex_val(data[i + 1]) as u32) << 12) | ((hex_val(data[i + 2]) as u32) << 8) | ((hex_val(data[i + 3]) as u32) << 4) | (hex_val(data[i + 4]) as u32)
-                guard code <= 127 else {
-                    return false
-                }
-                decoded = code as u8
-                i += 4
-            } else {
-                return false
-            }
-        }
-        guard ti < target.len && target[ti] == decoded else {
+    var i = sp.start + 1
+    var j: usize
+    while i < sp.end - 1 {
+        let key = string_char(data, i) ?? text.Codepoint.{  }
+        let want = text.NextCodepoint(target, j) ?? text.Codepoint.{  }
+        guard key.next > i && want.next > j && key.value == want.value else {
             return false
         }
-        ti += 1
-        i += 1
+        i = key.next
+        j = want.next
     }
-    return ti == target.len
+    return j == target.len
 }
 
 // Field returns the raw span of the value of a top-level field of a JSON object.
@@ -621,7 +865,7 @@ func Field(data: []u8, key: []u8) -> JsonSpan ! (JsonErr | KeyErr) {
         let name = ReadString(data, i)?
         i = SkipWs(data, name.end)
         need_byte(data, i, BYTE_COLON)?
-        let value = ReadValue(data, i + 1)?
+        let value = value_span(data, i + 1, MaxDepth - 1)?
         if key_span_equals(data, name, key) {
             return value
         }
@@ -880,4 +1124,221 @@ test "the older scanners agree with the new ones" {
     assert(ScanI64(b"5", 0).is_some() && ScanI64(b"x", 0).is_none())
     assert(SkipValue(b"[1, 2]", 0) == 6 && SkipValue(b"[1, 2", 0) == 0)
     assert(FindFieldValue(b"{\"a\": 1}", b"a").is_some() && FindFieldValue(b"{\"a\": 1}", b"b").is_none())
+}
+
+test "ReadU64 consumes the entire unsigned integer" {
+    assert((ReadU64(b" 18446744073709551615\n") ?? 0) == 18446744073709551615u64)
+    assert((ReadU64(b"0") ?? 1) == 0)
+    assert(match ReadU64(b" 18446744073709551616") {
+        JsonErr.Range(at) => at == 1,
+        _ => false,
+    }
+    )
+    let bad: [8][]u8 = [b"", b"00", b"-0", b"+1", b"1.0", b"1e3", b"7x", b"3 4"]
+    for s in bad {
+        assert(match ReadU64(s) {
+            Result.Ok(_) => false,
+            _ => true,
+        }
+        )
+    }
+}
+
+test "ReadF64 enforces JSON grammar and rounds to nearest even" {
+    let bad: [14][]u8 = [b"", b"-", b"+1", b".5", b"01", b"-00", b"1.", b"1e-", b"NaN", b"inf", b"-Infinity", b"1x", b"0 1", b"1e309"]
+    for s in bad {
+        assert(match ReadF64(s) {
+            Result.Ok(_) => false,
+            _ => true,
+        }
+        )
+    }
+    assert((ReadF64(b"\t-12.5E+2 ") ?? 0.0) == -1250.0)
+    assert(math.f64_bits(ReadF64(b"9007199254740993") ?? 0.0) == 0x4340000000000000)
+    assert(math.f64_bits(ReadF64(b"9007199254740995") ?? 0.0) == 0x4340000000000002)
+    assert(math.f64_bits(ReadF64(b"4.94e-324") ?? 0.0) == 1)
+    assert(math.f64_bits(ReadF64(b"1.7976931348623157e308") ?? 0.0) == 0x7fefffffffffffff)
+    assert(match ReadF64(b"1.7976931348623159e308") {
+        JsonErr.Range(at) => at == 0,
+        _ => false,
+    }
+    )
+}
+
+test "F64Val round trips signed zero, subnormals and finite extremes" {
+    var out: [24]u8
+    let cases: [8]u64 = [0, 0x8000000000000000u64, 1, 0x0010000000000000, 0x3fb999999999999a, 0x400921fb54442d18, 0x7fefffffffffffff, 0xffefffffffffffffu64]
+    for bits in cases {
+        var w = JsonInit(out.len)
+        F64Val(&mut w, out[..], math.f64_from_bits(bits))
+        let raw = JsonText(&w, out[..]) ?? b""
+        assert(raw.len > 0 && math.f64_bits(ReadF64(raw) ?? 1.0) == bits)
+    }
+    let invalid: [3]u64 = [0x7ff0000000000000, 0xfff0000000000000u64, 0x7ff8000000000000]
+    for bits in invalid {
+        var w = JsonInit(out.len)
+        F64Val(&mut w, out[..], math.f64_from_bits(bits))
+        assert(match JsonText(&w, out[..]) {
+            JsonWriteErr.Unbalanced => true,
+            _ => false,
+        }
+        )
+    }
+    var small = JsonInit(2)
+    F64Val(&mut small, out[..], 1.5)
+    assert(match JsonText(&small, out[..]) {
+        JsonWriteErr.Short => true,
+        _ => false,
+    }
+    )
+}
+
+test "UnescapeString decodes escapes, surrogate pairs and UTF-8 keys" {
+    var out: [64]u8
+    let raw = b"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u00e9\\u20ac\\uD83D\\uDE00"
+    let want = b"\"\\/\x08\x0c\n\r\t\x00\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80"
+    assert((UnescapeString(raw, out[..]) ?? b"").as_str() == want.as_str())
+    var encoded: [80]u8
+    var w = JsonInit(encoded.len)
+    StrVal(&mut w, encoded[..], want)
+    let doc = JsonText(&w, encoded[..]) ?? b""
+    assert((UnescapeString(doc, out[..]) ?? b"").as_str() == want.as_str())
+    assert(match Field(b"{\"\\ud83d\\ude00\":true}", b"\xf0\x9f\x98\x80") {
+        Result.Ok(v) => v.end - v.start == 4,
+        _ => false,
+    }
+    )
+    assert(match UnescapeString(b"\\ud800\\udc00", out[..3]) {
+        JsonErr.Range(at) => at == 0,
+        _ => false,
+    }
+    )
+}
+
+test "UnescapeString rejects malformed characters and incomplete escapes" {
+    var out: [32]u8
+    let bad: [13][]u8 = [b"\\", b"\\u00", b"\\u0z01", b"\\q", b"\\ud800", b"\\udfff", b"\\ud800\\u1234", b"\\udfff\\ud800", b"a\n", b"a\"b", b"\"x", b"\xed\xa0\x80", b"\xff"]
+    for s in bad {
+        assert(match UnescapeString(s, out[..]) {
+            Result.Ok(_) => false,
+            _ => true,
+        }
+        )
+    }
+}
+
+test "JSON writers refuse invalid UTF-8 and a shortened final output slice" {
+    var buf: [16]u8
+    var w = JsonInit(buf.len)
+    StrVal(&mut w, buf[..], b"\xc0\x80")
+    assert(match JsonText(&w, buf[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    w = JsonInit(buf.len)
+    StrVal(&mut w, buf[..], b"x")
+    assert(match JsonText(&w, buf[..2]) {
+        JsonWriteErr.Short => true,
+        _ => false,
+    }
+    )
+}
+
+test "iterators borrow complete values and stop after the closing delimiter" {
+    let doc = b" { \"a\\\"b\" : [ 0, {\"n\":\"x,y]\"}, [] ], \"\" : null } \n"
+    var obj = NewObjIter(doc) ?? ObjIter.{  }
+    let pair = obj.Next() ?? JsonEntry.{  }
+    assert(pair.key.as_str() == "\"a\\\"b\"")
+    var arr = NewArrIter(pair.value) ?? ArrIter.{  }
+    assert((arr.Next() ?? b"err").as_str() == "0")
+    assert((arr.Next() ?? b"err").as_str() == "{\"n\":\"x,y]\"}")
+    assert((arr.Next() ?? b"err").as_str() == "[]")
+    assert((arr.Next() ?? b"err").len == 0)
+    let last = obj.Next() ?? JsonEntry.{  }
+    assert(last.key.as_str() == "\"\"" && last.value.as_str() == "null")
+    assert((obj.Next() ?? last).value.len == 0)
+    var empty = NewArrIter(b" [ ] ") ?? arr
+    assert(empty.pos == 5 && (empty.Next() ?? b"err").len == 0)
+}
+
+test "iterators reject missing separators, trailing bytes and depth overflow" {
+    let bad: [9][]u8 = [b"[1,]", b"[1 2]", b"[1]x", b"[1", b"[[1,]]", b"[{\"k\" 1}]", b"[{,}]", b"[[,]]", b"[\"\\udfff\"]"]
+    for s in bad {
+        var arr = NewArrIter(s) ?? ArrIter.{  }
+        assert(match arr.Next() {
+            Result.Ok(_) => false,
+            _ => true,
+        }
+        )
+    }
+    var obj = NewObjIter(b"{\"a\":1,}") ?? ObjIter.{  }
+    assert(match obj.Next() {
+        JsonErr.Syntax(_) => true,
+        _ => false,
+    }
+    )
+    var nested: [130]u8
+    var w = JsonInit(nested.len)
+    for i in 0..65 {
+        nested[i] = BYTE_LBRACKET
+        nested[129 - i] = BYTE_RBRACKET
+        ArrBegin(&mut w, nested[..])
+    }
+    assert(w.overflow)
+    var deep = NewArrIter(nested[..]) ?? ArrIter.{  }
+    assert(match deep.Next() {
+        JsonErr.Depth(at) => at == 64,
+        _ => false,
+    }
+    )
+    assert(match ReadValue(nested[1..129], 0) {
+        Result.Ok(v) => v.end == 128,
+        _ => false,
+    }
+    )
+}
+
+test "writer preserves nonfinite error, matches container kinds and Field enforces depth" {
+    var empty: [0]u8
+    var nw = JsonInit(0)
+    F64Val(&mut nw, empty[..], 0.0 / 0.0)
+    assert(match JsonText(&nw, empty[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    var buf: [16]u8
+    var mw = JsonInit(buf.len)
+    ArrBegin(&mut mw, buf[..])
+    ObjEnd(&mut mw, buf[..])
+    assert(match JsonText(&mw, buf[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    var ow = JsonInit(buf.len)
+    ObjBegin(&mut ow, buf[..])
+    ArrEnd(&mut ow, buf[..])
+    assert(match JsonText(&ow, buf[..]) {
+        JsonWriteErr.Unbalanced => true,
+        _ => false,
+    }
+    )
+    var doc: [134]u8
+    doc[0] = BYTE_LBRACE
+    doc[1] = BYTE_QUOTE
+    doc[2] = BYTE_LOWER_A
+    doc[3] = BYTE_QUOTE
+    doc[4] = BYTE_COLON
+    for i in 0..64 {
+        doc[5 + i] = BYTE_LBRACKET
+        doc[132 - i] = BYTE_RBRACKET
+    }
+    doc[133] = BYTE_RBRACE
+    assert(match Field(doc[..], b"a") {
+        JsonErr.Depth(at) => at == 68,
+        _ => false,
+    }
+    )
 }

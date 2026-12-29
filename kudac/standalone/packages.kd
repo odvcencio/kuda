@@ -159,6 +159,30 @@ func loadSource(path: str) uses /fs:rw {
     registerUnit(path, start, filled, false)
 }
 
+var packageOrder: [256]usize
+
+var codecBindings: [8192]kudac.CodecBinding
+
+// Import aliases are file-local. Use the same file order as checkInputs.
+func codecImports(ns: usize, raw: []u8) {
+    var n: usize = 0
+    var file: usize = 0
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != ns {
+            continue
+        }
+        var edge = importHead[u]
+        while edge != 0 {
+            let binding = imported[edge]
+            codecBindings[n] = kudac.CodecBinding.{ file: file, alias: binding.name, target: binding.target }
+            n += 1
+            edge = binding.next
+        }
+        file += 1
+    }
+    kudac.BindCodecs(raw, codecBindings[..n])
+}
+
 // The semantic pass must see sibling declarations, including forward
 // references in imports. Check the exact loaded bytes once per package.
 func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -168,8 +192,9 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let split = image.len / 2
     let snapshot = image[pc..split]
     let scratch = image[split..image.len]
-    for ns in 1..npkg + 1 {
-        if rootChecked && ns == root {
+    for step in 0..npkg {
+        let ns = packageOrder[step]
+        if checking && ns == root {
             continue
         }
         var n: usize = 0
@@ -183,6 +208,13 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return false
         }
         end = 0
+        if wasmLinkPass {
+            var owner = ns as u32
+            if ns == root {
+                owner = 0u32
+            }
+            kudac.WasmLinkUnit(owner)
+        }
         for u in 1..unitCount + 1 {
             if trusted[u] || module[u] != ns {
                 continue
@@ -201,18 +233,48 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             checkFiles[n] = unitName[u]
             checkEnds[n] = end
             n += 1
+            if wasmLinkPass {
+                var edge = importHead[u]
+                while edge != 0 {
+                    let target = imported[edge].target
+                    if trusted[tokens[packages[target]].unit] {
+                        eprintln("kuda: wasm32 cannot link trusted package import {}", imported[edge].name)
+                        return false
+                    }
+                    if !kudac.WasmLinkBind(n - 1, imported[edge].name, target as u32) {
+                        eprintln("kuda: wasm32 failed to link package import {}", imported[edge].name)
+                        return false
+                    }
+                    edge = imported[edge].next
+                }
+            }
         }
-        if checking {
-            // Report the first package with a problem, in the form of the checker.
-            if n > 0 && kudac.CheckPackageIn("check", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], checkJson, scratch) != 0 {
+        if wasmLinkPass {
+            if n > 0 && kudac.CheckPackageIn("wasm32", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], false, scratch) != 0 {
+                eprintln("kuda: wasm32 package check failed for {}", tokens[packages[ns]].word)
                 return false
             }
             continue
         }
-        kudac.CheckTests(testing && ns == root)
-        if n > 0 && kudac.CheckPackageIn("preflight", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], false, scratch) != 0 {
-            eprintln("package check failed for {}", tokens[packages[ns]].word)
-            valid = false
+        if n == 0 {
+            continue
+        }
+        codecImports(ns, snapshot[..end])
+        if checking {
+            // Report the first package with a problem, in the form of the checker.
+            if kudac.CheckPackageIn("check", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], checkJson, scratch) != 0 {
+                return false
+            }
+        } else {
+            kudac.CheckTests(testing && ns == root)
+            if kudac.CheckPackageIn("preflight", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], false, scratch) != 0 {
+                eprintln("package check failed for {}", tokens[packages[ns]].word)
+                valid = false
+                continue
+            }
+        }
+        if ns != root && !kudac.ExportCodecs(ns, scratch[..kudac.ASILength()]) {
+            full(packages[ns], decls.len, "imported codec signatures")
         }
     }
     accepted = valid
@@ -394,7 +456,8 @@ func unpack(request: str) {
 
 // The runtime files that belong in every program for the platform.
 func unpackRuntime() {
-    if darwin {
+    // A tape has the calls of Linux, so its programs have that runtime.
+    if darwin && !taping {
         unpack("--darwin")
         darwinUnit = unitCount
     }
@@ -422,7 +485,8 @@ func parent(path: str) -> str {
 
 func project(path: str) -> str uses /fs:rw {
     var dir = path
-    if suffix(dir, ".kd") {
+    var id: [2]usize
+    if suffix(dir, ".kd") && fs.identity(dir, id) != Folder {
         dir = parent(dir)
     }
     while true {
@@ -480,10 +544,9 @@ func temporaryImage() -> str uses /fs:rw, /env:ro, /io/stderr:wo {
             break
         }
     }
-    var tmp = join("/tmp/kuda-run-", pidBuf[k..24].as_str(), ".elf")
-    // macOS gives each user a folder for temporary files.
-    if darwin {
-        tmp = join(temporaryFolder(), "/kuda-run-", pidBuf[k..24].as_str())
+    var tmp = join(temporaryFolder(), "/kuda-run-", pidBuf[k..24].as_str())
+    if !darwin {
+        tmp = join(tmp, ".elf", "")
     }
     let out = fs.create_executable(tmp, image[0..pc])
     if out.err != 0 || out.val != pc {
@@ -729,6 +792,8 @@ func resolveImport(u: usize) uses /fs:rw {
 
 // Check cycles independently of the manifest DAG. Count each binding,
 // including duplicate targets bound in different files of one package.
+var wasmLinkPass: bool
+
 func sourceOrder() {
     var degree: [256]usize
     var done: [256]bool
@@ -751,6 +816,7 @@ func sourceOrder() {
             errorAt(packages[root], "KD5001 circular package imports")
         }
         done[next] = true
+        packageOrder[step] = next
         for u in 1..unitCount + 1 {
             var edge = importHead[u]
             while edge != 0 {
@@ -781,6 +847,7 @@ func resolve() uses /fs:rw {
             take(";")
         }
         first[u] = pos
+        loadDeriveCodecs(u)
         u += 1
     }
     sourceOrder()
@@ -1030,15 +1097,15 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/std
         println("ptx")
         println("platforms of native package builds:")
         println("linux/amd64")
-        println("linux/arm64 (without --seal, --tape and --io=uring)")
-        println("darwin/arm64 (without --seal, --tape and --instrument)")
+        println("linux/arm64 (without --seal and --io=uring)")
+        println("darwin/arm64 (without --seal and --instrument, and --tape only replays)")
         return 0
     }
     if name == "version" {
         if argc != 2 {
             return usageOf(cmd)
         }
-        println("kuda 0.17.0 (pure-Kuda native compiler, {})", platformName())
+        println("kuda 0.18.0 (pure-Kuda native compiler, {})", platformName())
         return 0
     }
     if name == "check" || name == "verify" {
