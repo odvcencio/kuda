@@ -15,6 +15,10 @@ var br_host: bool
 
 var br_loops: usize
 
+var br_async: bool
+
+var br_deferred: bool
+
 var br_exports: usize
 
 var br_export_names: [BrBindings]str
@@ -363,6 +367,25 @@ func br_extend(src: []u8, base: u32, depth: u32) {
     br_put("})")
 }
 
+// An await belongs to the nearest function. An asynchronous event handler
+// must not turn the factory which installs it into a promise.
+func br_awaits(src: []u8, n: u32, depth: u32) -> bool {
+    if !br_enter(n, depth) || fl_sym(n) == lw_s_lambda {
+        return false
+    }
+    var child = lw_first[n]
+    if fl_sym(n) == lw_s_call_expr && fl_sym(child) == lw_s_field_expr && lw_eq(src, lw_first[child], "browser") && lw_eq(src, lw_last[child], "Await") {
+        return true
+    }
+    while child != 0 && br_error == "" {
+        if br_awaits(src, child, depth + 1) {
+            return true
+        }
+        child = lw_next[child]
+    }
+    return false
+}
+
 func br_call(src: []u8, n: u32, depth: u32) {
     let callee = lw_first[n]
     let arg = lw_arg_node(n)
@@ -389,6 +412,31 @@ func br_call(src: []u8, n: u32, depth: u32) {
             br_put("[")
             let _count = br_args(src, arg, end, depth)
             br_put("]")
+            return
+        }
+        if name == "Await" && arg != end && br_next_arg(src, arg) == 0 {
+            if !br_async {
+                br_fail(n, "browser.Await requires a function or callback")
+                return
+            }
+            br_put("(await ")
+            br_expr(src, arg, depth + 1)
+            br_put(")")
+            return
+        }
+        if name == "Invoke" && arg != end {
+            let key = br_next_arg(src, arg)
+            if key == 0 {
+                br_fail(n, "browser.Invoke requires a receiver and a method name")
+                return
+            }
+            br_put("(")
+            br_expr(src, arg, depth + 1)
+            br_put("?.[")
+            br_expr(src, key, depth + 1)
+            br_put("]?.(")
+            let _count = br_args(src, br_next_arg(src, key), end, depth)
+            br_put("))")
             return
         }
         if name == "Undefined" && arg == end {
@@ -430,14 +478,16 @@ func br_call(src: []u8, n: u32, depth: u32) {
         }
         // Evaluate each argument exactly once, before entering the handler.
         // Only exceptions from the protected callback are caught.
-        if name == "Try" || name == "Throw" {
-            if name == "Try" {
+        if name == "Try" || name == "TryAsync" || name == "Throw" {
+            if name == "TryAsync" {
+                br_put("(async(run,fail)=>{try{return await run()}catch(e){return fail(e)}})(")
+            } else if name == "Try" {
                 br_put("((run,fail)=>{try{return run()}catch(e){return fail(e)}})(")
             } else {
                 br_put("((e)=>{throw e})(")
             }
             let count = br_args(src, arg, end, depth)
-            if (name == "Try" && count != 2) || (name == "Throw" && count != 1) {
+            if (name != "Throw" && count != 2) || (name == "Throw" && count != 1) {
                 br_fail(n, "wrong number of browser exception arguments")
             }
             br_put(")")
@@ -581,6 +631,13 @@ func br_expr(src: []u8, n: u32, depth: u32) {
     } else if sym == lw_s_lambda {
         let saved = br_count
         br_put("(")
+        let previous = br_async
+        let deferred = br_deferred
+        br_deferred = false
+        br_async = br_awaits(src, last, 0)
+        if br_async {
+            br_put("async")
+        }
         let loops = br_loops
         br_loops = 0
         br_parameters(src, n, last)
@@ -593,6 +650,8 @@ func br_expr(src: []u8, n: u32, depth: u32) {
         br_put(")")
         br_count = saved
         br_loops = loops
+        br_async = previous
+        br_deferred = deferred
     } else {
         br_fail(n, "unsupported browser expression")
     }
@@ -654,6 +713,40 @@ func br_for(src: []u8, n: u32, depth: u32) {
     br_count = saved
 }
 
+// Each defer protects only the remaining statements in its own block.
+// Nesting the protected regions runs cleanups in reverse registration order.
+func br_tail(src: []u8, first: u32, end: u32, depth: u32) {
+    var item = first
+    while item != 0 && item != end && br_error == "" {
+        if fl_sym(item) == lw_s_defer_stmt {
+            if br_deferred || !br_enter(item, depth) {
+                br_fail(item, "cannot nest a browser defer inside a cleanup")
+                return
+            }
+            let saved = br_count
+            br_put("try{\n")
+            br_tail(src, lw_next[item], end, depth + 1)
+            br_count = saved
+            br_put("}finally")
+            let action = lw_next[lw_first[item]]
+            br_deferred = true
+            if fl_sym(action) == g_sym_block {
+                br_stmt(src, action, depth + 1)
+            } else if fl_sym(action) == lw_s_call_expr {
+                br_put("{")
+                br_expr(src, action, depth + 1)
+                br_put(";}\n")
+            } else {
+                br_fail(item, "browser defer requires a call or block")
+            }
+            br_deferred = false
+            return
+        }
+        br_stmt(src, item, depth + 1)
+        item = lw_next[item]
+    }
+}
+
 func br_stmt(src: []u8, n: u32, depth: u32) {
     if !br_enter(n, depth) {
         return
@@ -664,11 +757,7 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
     if sym == g_sym_block {
         let saved = br_count
         br_put("{\n")
-        var item = lw_next[first]
-        while item != 0 && item != last && br_error == "" {
-            br_stmt(src, item, depth + 1)
-            item = lw_next[item]
-        }
+        br_tail(src, lw_next[first], last, depth + 1)
         br_put("}\n")
         br_count = saved
     } else if sym == lw_s_let_stmt || sym == lw_s_var_stmt {
@@ -702,7 +791,7 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
         br_for(src, n, depth)
         br_loops -= 1
     } else if sym == lw_s_break_stmt || sym == lw_s_continue_stmt {
-        if br_loops == 0 {
+        if br_deferred || br_loops == 0 {
             br_fail(n, "expected a loop in this browser function")
             return
         }
@@ -736,6 +825,10 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
             br_stmt(src, last, depth + 1)
         }
     } else if sym == lw_s_return_stmt {
+        if br_deferred {
+            br_fail(n, "cannot return from a deferred browser block")
+            return
+        }
         br_put("return ")
         if lw_next[first] != last {
             br_expr(src, lw_next[first], depth + 1)
@@ -775,7 +868,9 @@ func br_stmt(src: []u8, n: u32, depth: u32) {
     } else {
         // A block can end with a value expression without an expr_stmt
         // wrapper. Only the grammar permits this position, after all statements.
-        br_put("return ")
+        if !br_deferred {
+            br_put("return ")
+        }
         br_expr(src, n, depth + 1)
         br_put(";\n")
     }
@@ -923,6 +1018,8 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
     br_used = 0
     br_error = ""
     br_at = 0
+    br_deferred = false
+    br_async = false
     br_exports = 0
     br_loops = 0
     br_host = false
@@ -990,6 +1087,10 @@ func browser_emit(blob: []u8, src: []u8) -> bool {
         let node = ast_cst_node[i]
         let name = lw_next[lw_first[node]]
         let saved = br_count
+        br_async = br_awaits(src, lw_last[node], 0)
+        if br_async {
+            br_put("async ")
+        }
         br_put("function kd_")
         br_put(br_identifier(src, name))
         br_parameters(src, lw_next[name], 0)
