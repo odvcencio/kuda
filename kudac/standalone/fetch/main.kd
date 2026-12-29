@@ -66,6 +66,80 @@ func save(url: str, fd: i32) -> i64 uses /net:rw, /fs:rw, /clock:ro, /io/stderr:
     return -1
 }
 
+func tempPartPath(base: str, buf: []mut u8, attempt: usize) -> str ! tls.TlsErr {
+    let byteDot: u8 = 46
+    let hexDigits = "0123456789abcdef"
+    var rnd: [8]u8
+    tls.Random(rnd[..])?
+    var n: usize = 0
+    for b in base.bytes() {
+        if n >= buf.len {
+            fail tls.TlsErr.TooLarge
+        }
+        buf[n] = b
+        n += 1
+    }
+    var pidBuf: [24]u8
+    var pLen: usize = 24
+    var pid = os.pid()
+    while true {
+        pLen -= 1
+        pidBuf[pLen] = (48 + pid % 10) as u8
+        pid /= 10
+        if pid == 0 {
+            break
+        }
+    }
+    if n + 1 + (24 - pLen) + 1 + 1 + 16 > buf.len {
+        fail tls.TlsErr.TooLarge
+    }
+    buf[n] = byteDot
+    n += 1
+    for i in pLen..24 {
+        buf[n] = pidBuf[i]
+        n += 1
+    }
+    buf[n] = byteDot
+    n += 1
+    buf[n] = (48 + attempt % 10) as u8
+    n += 1
+    for b in rnd {
+        buf[n] = hexDigits[(b >> 4) as usize]
+        buf[n + 1] = hexDigits[(b & 15) as usize]
+        n += 2
+    }
+    return buf[0..n].as_str()
+}
+
+func openUniqueTemp(part: str, buf: []mut u8, outPath: &mut str) -> !i32 uses /fs:rw, /io/stderr:wo {
+    let errExist: i32 = 17
+    let modeOwnerRW: usize = 384
+    let maxAttempts: usize = 8
+    for attempt in 0..maxAttempts {
+        let candidate = tempPartPath(part, buf, attempt)
+        if candidate.err != 0 {
+            fail 22
+        }
+        let fd = fs.open_excl(candidate.val, modeOwnerRW)
+        if fd.err == errExist {
+            continue
+        }
+        if fd.err != 0 {
+            fail fd.err
+        }
+        * outPath = candidate.val
+        return fd.val
+    }
+    fail errExist
+}
+
+func cleanupTemp(path: str) uses /fs:rw, /io/stderr:wo {
+    let rm = fs.unlink_checked(path)
+    if rm.err != 0 {
+        eprintln("kuda fetch: cannot remove {} (error {})", path, rm.err)
+    }
+}
+
 func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let url = os.argv(1)
     let file = os.argv(2)
@@ -78,8 +152,9 @@ func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo
         return 1
     }
     defer https.Close(&mut client)
-    fs.unlink(part)
-    let fd = fs.open_rw(part)
+    var tmpBuf: [4096]u8
+    var tmpPath = ""
+    let fd = openUniqueTemp(part, tmpBuf[..], &mut tmpPath)
     if fd.err != 0 {
         eprintln("kuda fetch: cannot create {} (error {})", part, fd.err)
         return 1
@@ -88,13 +163,13 @@ func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo
     let size = save(url, fd.val)
     fs.close(fd.val)
     if size < 0 {
-        fs.unlink(part)
+        cleanupTemp(tmpPath)
         return 1
     }
-    let moved = fs.rename(part, file)
+    let moved = fs.rename(tmpPath, file)
     if moved.err != 0 {
         eprintln("kuda fetch: cannot create {} (error {})", file, moved.err)
-        fs.unlink(part)
+        cleanupTemp(tmpPath)
         return 1
     }
     var sum: crypto.Sha256Digest
