@@ -82,17 +82,35 @@ func readArguments(first: usize, args: []mut usize, at: usize) -> usize {
     return n
 }
 
+// Consume the closing `>` of a type parameter list, splitting `>>` if a trait
+// bound inside the list half-closed it.
+func takeCloseParam() -> bool {
+    if takeSym(SymGT) {
+        return true
+    }
+    if halfClosed && isSym(SymShr) {
+        halfClosed = false
+        pos += 1
+        return true
+    }
+    return false
+}
+
 // Step over a list of type parameters after the `<`. Returns its first token.
 func passParameters(what: str) -> usize {
+    let savedHalf = halfClosed
+    halfClosed = false
     let first = pos
     var n: usize = 0
-    while !takeSym(SymGT) {
+    while !takeCloseParam() {
         if n == TypeLimit {
+            halfClosed = savedHalf
             problem(join(what, " with more than ", join(numberText(TypeLimit), " type parameters", "")))
         }
         passParameter()
         n += 1
     }
+    halfClosed = savedHalf
     return first
 }
 
@@ -138,7 +156,7 @@ func closeNames(outer: &OpenNames) {
 // List the parameters whose first token is first.
 func listNames(first: usize) {
     var p = first
-    while p != 0 && tokens[p].word != ">" {
+    while p != 0 && !atParamEnd(p) {
         addParameter(parameterName(p), p)
         p = nextParameter(p)
     }
@@ -193,7 +211,7 @@ func askBounds(first: usize, ns: usize, args: []usize, at: usize) {
     }
     var bounded = false
     var p = first
-    while tokens[p].word != ">" {
+    while !atParamEnd(p) {
         bounded = bounded || (tokens[p].word != "const" && tokens[p + 1].word == ":")
         p = nextParameter(p)
     }
@@ -334,6 +352,10 @@ func unprovenPromise(from: usize, to: usize) {
 func blockNames(d: usize) {
     if traitOf[d] != 0 {
         addParameter(selfName, selfName)
+        let td = traitOf[d]
+        if decls[td].initial != 0 {
+            listNames(decls[td].initial)
+        }
         return
     }
     openBlock(implOf[d])
@@ -386,16 +408,53 @@ func blockFits(i: usize, t: usize) -> bool {
     if !blockArguments(i, t, found) {
         return false
     }
+    let outer = openNames()
+    noNames()
+    listNames(impls[i].params)
+    for k in 0..nparam {
+        binding[k] = found[k]
+    }
     var p = impls[i].params
     var n: usize = 0
-    while tokens[p].word != ">" {
+    while !atParamEnd(p) {
         if tokens[p].word != "const" && tokens[p + 1].word == ":" && missingAt(found[n], p + 2, impls[i].ns) != 0 {
+            closeNames(&outer)
             return false
         }
         p = nextParameter(p)
         n += 1
     }
+    closeNames(&outer)
     return true
+}
+
+// Whether block i is for type t, satisfies its bounds, and matches trait args.
+func blockFitsWith(i: usize, t: usize, want: []usize) -> bool {
+    if !blockFits(i, t) {
+        return false
+    }
+    var found: [TypeLimit]usize
+    if impls[i].params != 0 && !blockArguments(i, t, found) {
+        return false
+    }
+    return implMatchesTraitArgs(i, found, want)
+}
+
+// The impl block of trait d<want> for type t, or 0.
+func implementorWith(t: usize, d: usize, want: []usize) -> usize {
+    var found: usize = 0
+    for i in 1..implCount + 1 {
+        if impls[i].of != d || !blockFitsWith(i, t, want) {
+            continue
+        }
+        if found != 0 && (impls[i].params != 0 || impls[found].params != 0) {
+            twoImpls(i, found)
+        }
+        if found == 0 {
+            found = i
+        }
+    }
+    return found
 }
 
 // The impl block of trait d for type t, or 0.
@@ -459,6 +518,17 @@ func bindOwner(d: usize, t: usize, found: []mut usize) {
     enterTypes(d, noTypes)
     if traitOf[d] != 0 {
         binding[0] = t
+        let td = traitOf[d]
+        if decls[td].initial != 0 {
+            let i = implementor(t, td)
+            if i != 0 {
+                var targs: [TypeLimit]usize
+                let tn = implTraitArgsFor(i, t, targs)
+                for k in 0..tn {
+                    binding[1 + k] = targs[k]
+                }
+            }
+        }
     } else {
         inferSelf(t)
     }
@@ -497,6 +567,17 @@ func settled(d: usize, receiver: usize, owner: usize, at: usize) -> usize {
         }
         if traitOf[d] != 0 {
             found[0] = t
+            let td = traitOf[d]
+            if decls[td].initial != 0 {
+                let i = implementor(t, td)
+                if i != 0 {
+                    var targs: [TypeLimit]usize
+                    let tn = implTraitArgsFor(i, t, targs)
+                    for k in 0..tn {
+                        found[1 + k] = targs[k]
+                    }
+                }
+            }
         } else if t == 0 || !blockArguments(implOf[d], t, found) {
             return 0
         }
@@ -978,7 +1059,7 @@ func inferAlias(d: usize, t: usize) -> bool {
     needSym(SymLT)
     var p = first
     var i: usize = 0
-    while tokens[p].word != ">" {
+    while !atParamEnd(p) {
         if i != 0 {
             needSym(SymComma)
         }
@@ -1120,6 +1201,13 @@ func libraryDefaults() {
             namespace = root
             var args: [TypeLimit]usize
             args[0] = impls[i].ty
+            if decls[impls[i].of].initial != 0 {
+                var targs: [TypeLimit]usize
+                let tn = implTraitArgsFor(i, impls[i].ty, targs)
+                for k in 0..tn {
+                    args[1 + k] = targs[k]
+                }
+            }
             let _f = instance(d, args)
         }
     }

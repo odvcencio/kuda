@@ -1880,6 +1880,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             if (si != AST_SYM_NONE && sema_type_arity[sema_sym_decl[si]] == 0) || ast_src_eq(src, name.st, name.en, "ErrorTrace") || ast_src_eq(src, name.st, name.en, "Errno") || ast_src_eq(src, name.st, name.en, "Self") || codec_float(src[name.st..name.en].as_str()) {
                 continue
             }
+            if si != AST_SYM_NONE && ast_kind[sema_sym_decl[si]] == AST_DECL_TRAIT && ast_kind[di] == AST_DECL_IMPL && walk_depth == 1 {
+                continue
+            }
             var i: usize = 0
             while i < params && !sema_span_eq(src, name.st, name.en, sema_param_start[i], sema_param_end[i]) {
                 i += 1
@@ -2015,7 +2018,7 @@ func sema_check(blob: []u8, src: []u8) -> SemaSummary {
             continue
         }
         sema_type_arity[idx] = 0
-        if k == AST_DECL_STRUCT || k == AST_DECL_ENUM || k == AST_DECL_ALIAS {
+        if k == AST_DECL_STRUCT || k == AST_DECL_ENUM || k == AST_DECL_ALIAS || k == AST_DECL_TRAIT {
             sema_type_arity[idx] = sema_decl_arity(di)
         }
         if nen > nst {
@@ -8460,6 +8463,7 @@ func sema_flow(blob: []u8, src: []u8) {
         fl_codec_text[di] = 0
         fl_trait_seen[di] = 0
         fl_trait[di] = 0
+        fl_trait_node[di] = 0
         fl_target[di] = 0
         for ai in ast_attr_start[di]..ast_attr_start[di] + ast_attr_count[di] {
             if !ast_index_root(di as u32, attr_node[ai], attr_origin[ai]) {
@@ -11279,7 +11283,17 @@ var fl_trait_seen: [AST_MAX_DECLS]u8
 
 var fl_trait: [AST_MAX_DECLS]u32
 
+var fl_trait_node: [AST_MAX_DECLS]u32
+
 var fl_target: [AST_MAX_DECLS]u32
+
+var fl_tparam_names: [16]u32
+
+var fl_tparam_args: [16]u32
+
+var fl_tparam_count: usize
+
+var fl_subst_on: bool
 
 func fl_same_type(src: []u8, a: u32, b: u32, selfType: u32, depth: u32) -> bool {
     if depth >= 64 {
@@ -11295,6 +11309,17 @@ func fl_same_type(src: []u8, a: u32, b: u32, selfType: u32, depth: u32) -> bool 
     // The block can write Self for its type, too.
     if selfType != 0 && fl_text(src, b) == "Self" {
         return fl_same_type(src, a, selfType, 0, depth + 1)
+    }
+    if fl_subst_on && fl_tparam_count > 0 {
+        let ta = fl_text(src, a)
+        for k in 0..fl_tparam_count {
+            if ta == fl_text(src, fl_tparam_names[k]) {
+                fl_subst_on = false
+                let ok = fl_same_type(src, b, fl_tparam_args[k], 0, depth + 1)
+                fl_subst_on = true
+                return ok
+            }
+        }
     }
     if fl_sym(a) != fl_sym(b) {
         return false
@@ -11356,8 +11381,14 @@ func fl_trait_cycle(src: []u8, di: u32, depth: u32) {
     fl_trait_seen[di] = 1
     var t = fl_after(src, ast_cst_node[di], ":")
     while t != 0 && fl_text(src, t) != "{" {
+        var nameNode: u32 = 0
         if fl_sym(t) == g_sym_identifier {
-            let parent = fl_decl(src, t, SEMA_NS_TYPE)
+            nameNode = t
+        } else if fl_sym(t) == g_ssym_generic_type {
+            nameNode = lw_first[t]
+        }
+        if nameNode != 0 {
+            let parent = fl_decl(src, nameNode, SEMA_NS_TYPE)
             if parent != AST_SYM_NONE && ast_kind[parent] == AST_DECL_TRAIT {
                 fl_trait_cycle(src, parent, depth + 1)
             }
@@ -11365,6 +11396,42 @@ func fl_trait_cycle(src: []u8, di: u32, depth: u32) {
         t = lw_next[t]
     }
     fl_trait_seen[di] = 2
+}
+
+func fl_load_trait_params(src: []u8, tr: u32, traitNode: u32) {
+    fl_tparam_count = 0
+    if fl_sym(traitNode) != g_ssym_generic_type {
+        return
+    }
+    let tp = fl_child(ast_cst_node[tr], g_ssym_type_params)
+    if tp == 0 {
+        return
+    }
+    var p = lw_first[tp]
+    var pn: usize = 0
+    while p != 0 && pn < 16 {
+        if fl_sym(p) == g_ssym_type_param {
+            fl_tparam_names[pn] = lw_first[p]
+            pn += 1
+        }
+        p = lw_next[p]
+    }
+    var arg = lw_first[traitNode]
+    if arg != 0 {
+        arg = lw_next[arg]
+    }
+    var an: usize = 0
+    while arg != 0 && an < pn {
+        let tx = fl_text(src, arg)
+        if tx != "<" && tx != "," && tx != ">" && tx != ">>" {
+            fl_tparam_args[an] = arg
+            an += 1
+        }
+        arg = lw_next[arg]
+    }
+    if an == pn {
+        fl_tparam_count = pn
+    }
 }
 
 func fl_implementation(src: []u8, di: u32) {
@@ -11381,10 +11448,17 @@ func fl_implementation(src: []u8, di: u32) {
     if tr == AST_SYM_NONE || ast_kind[tr] != AST_DECL_TRAIT || fl_sym(ast_cst_node[tr]) == g_sym_capability_decl {
         return
     }
+    if sema_type_arity[tr] > 0 && fl_sym(name) != g_ssym_generic_type {
+        sema_push_diag(2503, SEMA_SEV_ERROR, lw_start[name], di)
+        return
+    }
     fl_target[di] = target
     fl_trait[di] = tr + 1
+    fl_trait_node[di] = name
+    fl_tparam_count = 0
+    fl_subst_on = false
     for other in 0..di {
-        if fl_trait[other] != tr + 1 || !fl_same_type(src, target, fl_target[other], 0, 0) {
+        if fl_trait[other] != tr + 1 || !fl_same_type(src, target, fl_target[other], 0, 0) || !fl_same_type(src, name, fl_trait_node[other], 0, 0) {
             continue
         }
         let old = (ast_flags[other] & AST_FLAG_SPECIALIZE) != 0
@@ -11397,6 +11471,8 @@ func fl_implementation(src: []u8, di: u32) {
             sema_push_diag(code, SEMA_SEV_ERROR, lw_start[target], di)
         }
     }
+    fl_load_trait_params(src, tr, name)
+    fl_subst_on = fl_tparam_count > 0
     var required = fl_child(ast_cst_node[tr], fl_trait_method)
     while required != 0 {
         let fn = fl_child(required, g_sym_fn_decl)
@@ -11420,6 +11496,8 @@ func fl_implementation(src: []u8, di: u32) {
         }
         required = lw_next[required]
     }
+    fl_subst_on = false
+    fl_tparam_count = 0
 }
 
 func fl_bound_check(src: []u8, fn: u32, formal: u32, shape: u32, at: u32) {

@@ -15,11 +15,22 @@ struct Impl {
     first: usize, // its methods are the declarations first..last
     last: usize,
     of: usize, // the declaration of the trait
+    ifaceArgs: usize, // the token of `<` after a generic trait name, or 0
     ty: usize, // 0 for a block with type parameters
     head: usize, // the struct or enum of the type
 }
 
 var impls: [4096]Impl
+
+var implArgAt: [4096]usize
+
+var implArgCount: [4096]usize
+
+var unmetArgs: [TypeLimit]usize
+
+var unmetArgCount: usize
+
+var boundMsgNS: usize
 
 var implCount: usize
 
@@ -55,14 +66,47 @@ func passType() {
     }
 }
 
-// A list of traits with + between them, as in `K: Key + Named`.
+// Step over `<...>` on a trait bound, splitting `>>` with halfClosed so an
+// enclosing type-parameter list sees its closing `>`.
+func skipBoundArgs() {
+    var depth: usize = 0
+    while pos < count {
+        if isSym(SymLT) {
+            depth += 1
+            pos += 1
+        } else if isSym(SymGT) {
+            depth -= 1
+            pos += 1
+            if depth == 0 {
+                return
+            }
+        } else if isSym(SymShr) {
+            if depth >= 2 {
+                depth -= 2
+                pos += 1
+                if depth == 0 {
+                    return
+                }
+            } else {
+                halfClosed = true
+                return
+            }
+        } else if word() == "" {
+            syntax()
+        } else {
+            pos += 1
+        }
+    }
+}
+
+// A list of traits with + between them, as in `K: Key + Named<i32>`.
 func passBounds() {
     ident()
     while takeSym(SymDot) {
         ident()
     }
     if isSym(SymLT) {
-        problem("a trait with type parameters")
+        skipBoundArgs()
     }
     if takeSym(SymPlus) {
         passBounds()
@@ -79,7 +123,7 @@ func passParameter() {
     } else if takeSym(SymColon) {
         passBounds()
     }
-    if !takeSym(SymComma) && !isSym(SymGT) {
+    if !takeSym(SymComma) && !isSym(SymGT) && !(halfClosed && isSym(SymShr)) {
         syntax()
     }
 }
@@ -89,8 +133,8 @@ func traitDecl() {
     let d = declare(Trait, pos, 0)
     ident()
     decls[d].attr = attrStart
-    if isSym(SymLT) {
-        problem("a trait with type parameters")
+    if takeSym(SymLT) {
+        decls[d].initial = passParameters("a trait")
     }
     if takeSym(SymColon) {
         decls[d].start = pos
@@ -210,11 +254,32 @@ func readImpls() {
             if decls[impls[i].of].ns == 0 {
                 errorAt(impls[i].iface, join("an impl block for ", tokens[impls[i].iface].word, ", a bound that the language answers"))
             }
+            if isSym(SymLT) {
+                impls[i].ifaceArgs = pos
+            }
+            let d = impls[i].of
+            if decls[d].initial != 0 {
+                if impls[i].ifaceArgs == 0 {
+                    errorAt(impls[i].iface, join("KD2503 ", tokens[decls[d].name].word, " needs its type arguments here"))
+                }
+                let want = parameterCount(decls[d].initial)
+                if argumentCount(impls[i].ifaceArgs) != want {
+                    errorAt(impls[i].iface, join("KD2501 wrong number of type parameters: ", tokens[decls[d].name].word, join(" takes ", numberText(want), "")))
+                }
+            } else if impls[i].ifaceArgs != 0 {
+                errorAt(impls[i].ifaceArgs, join("KD2501 wrong number of type parameters: ", tokens[decls[d].name].word, " takes 0"))
+            }
         }
         if impls[i].params == 0 {
             pos = impls[i].target
             impls[i].ty = readType()
             impls[i].head = types[impls[i].ty].decl
+            if impls[i].of != 0 && impls[i].ifaceArgs != 0 {
+                var targs: [TypeLimit]usize
+                let tn = readTraitArgs(impls[i].of, impls[i].ifaceArgs, impls[i].ns, targs)
+                implArgAt[i] = listArguments(targs[..tn])
+                implArgCount[i] = tn
+            }
         }
     }
     for i in 1..implCount + 1 {
@@ -241,22 +306,169 @@ func readImpls() {
     answerBounds()
 }
 
-// A type can have one impl block of a trait. Of two blocks with type
-// parameters, each is matched against the shape of the other.
+func readTraitArgs(d: usize, at: usize, ns: usize, out: []mut usize) -> usize {
+    if decls[d].initial == 0 {
+        if at != 0 {
+            errorAt(at, join("KD2501 wrong number of type parameters: ", tokens[decls[d].name].word, " takes 0"))
+        }
+        return 0
+    }
+    if at == 0 {
+        errorAt(pos, join("KD2503 ", tokens[decls[d].name].word, " needs its type arguments here"))
+    }
+    let saved = pos
+    let own = namespace
+    let savedHalf = halfClosed
+    pos = at
+    namespace = ns
+    halfClosed = false
+    let n = readArguments(decls[d].initial, out, at)
+    pos = saved
+    namespace = own
+    halfClosed = savedHalf
+    return n
+}
+
+func implTraitArgs(i: usize, out: []mut usize) -> usize {
+    let d = impls[i].of
+    if d == 0 || decls[d].initial == 0 {
+        return 0
+    }
+    if impls[i].params == 0 {
+        for k in 0..implArgCount[i] {
+            out[k] = argumentList[implArgAt[i] + k]
+        }
+        return implArgCount[i]
+    }
+    let outer = openNames()
+    blockOpen(i)
+    let n = readTraitArgs(d, impls[i].ifaceArgs, impls[i].ns, out)
+    closeNames(&outer)
+    return n
+}
+
+func implTraitArgsFor(i: usize, t: usize, out: []mut usize) -> usize {
+    let d = impls[i].of
+    if d == 0 || decls[d].initial == 0 {
+        return 0
+    }
+    if impls[i].params == 0 {
+        for k in 0..implArgCount[i] {
+            out[k] = argumentList[implArgAt[i] + k]
+        }
+        return implArgCount[i]
+    }
+    var found: [TypeLimit]usize
+    if !blockArguments(i, t, found) {
+        return 0
+    }
+    let outer = openNames()
+    noNames()
+    listNames(impls[i].params)
+    for k in 0..nparam {
+        binding[k] = found[k]
+    }
+    let n = readTraitArgs(d, impls[i].ifaceArgs, impls[i].ns, out)
+    closeNames(&outer)
+    return n
+}
+
+func implMatchesTraitArgs(i: usize, found: []usize, want: []usize) -> bool {
+    if want.len == 0 {
+        return impls[i].ifaceArgs == 0
+    }
+    if impls[i].ifaceArgs == 0 {
+        return false
+    }
+    if impls[i].params == 0 {
+        if implArgCount[i] != want.len {
+            return false
+        }
+        for k in 0..want.len {
+            if argumentList[implArgAt[i] + k] != want[k] {
+                return false
+            }
+        }
+        return true
+    }
+    let outer = openNames()
+    noNames()
+    listNames(impls[i].params)
+    for k in 0..nparam {
+        binding[k] = found[k]
+    }
+    var got: [TypeLimit]usize
+    let gn = readTraitArgs(impls[i].of, impls[i].ifaceArgs, impls[i].ns, got)
+    closeNames(&outer)
+    if gn != want.len {
+        return false
+    }
+    for k in 0..want.len {
+        if got[k] != want[k] {
+            return false
+        }
+    }
+    return true
+}
+
+func sameTraitArgsShape(i: usize, j: usize) -> bool {
+    let d = impls[i].of
+    if decls[d].initial == 0 {
+        return true
+    }
+    var argsI: [TypeLimit]usize
+    let nI = implTraitArgs(i, argsI)
+    if impls[j].params == 0 {
+        if implArgCount[j] != nI {
+            return false
+        }
+        for k in 0..nI {
+            if argumentList[implArgAt[j] + k] != argsI[k] {
+                return false
+            }
+        }
+        return true
+    }
+    var found: [TypeLimit]usize
+    if !blockArguments(j, impls[i].ty, found) {
+        return false
+    }
+    return implMatchesTraitArgs(j, found, argsI[..nI])
+}
+
+func openTraitNames(d: usize, t: usize, targs: []usize) {
+    noNames()
+    if selfName == 0 {
+        selfName = addToken(1, "Self", 0, 0, 0)
+    }
+    addParameter(selfName, selfName)
+    binding[0] = t
+    if decls[d].initial != 0 {
+        listNames(decls[d].initial)
+        for k in 0..targs.len {
+            binding[1 + k] = targs[k]
+        }
+    }
+}
+
+// A type can have one impl block of a trait instantiation. Of two blocks with
+// type parameters, each is matched against the shape of the other.
 func oneImpl(i: usize) {
     var found: [TypeLimit]usize
+    var argsI: [TypeLimit]usize
+    let nI = implTraitArgs(i, argsI)
     for j in 1..implCount + 1 {
         if j == i || impls[j].of != impls[i].of {
             continue
         }
         if impls[j].params != 0 {
-            if blockArguments(j, impls[i].ty, found) {
+            if blockArguments(j, impls[i].ty, found) && (nI == 0 || implMatchesTraitArgs(j, found, argsI[..nI])) {
                 if i < j {
                     twoImpls(j, i)
                 }
                 twoImpls(i, j)
             }
-        } else if j < i && impls[j].ty == impls[i].ty && !sameMethods(i, j) {
+        } else if j < i && impls[j].ty == impls[i].ty && sameTraitArgsShape(i, j) && !sameMethods(i, j) {
             twoImpls(i, j)
         }
     }
@@ -297,8 +509,11 @@ func implements(i: usize, d: usize, m: usize) {
     if found == 0 {
         errorAt(at, join("KD2801 the impl block lacks the method ", tokens[m].word, join(" of trait ", traitName(d), "")))
     }
-    // Read both signatures. In the trait, Self is the type of the impl.
+    // Read both signatures. In the trait, Self is the type of the impl, and
+    // trait type parameters come from the impl's trait arguments.
     let ns = impls[i].ns
+    var targs: [TypeLimit]usize
+    let tn = implTraitArgs(i, targs)
     namespace = ns
     var a = m + 1
     var b = decls[found].start
@@ -312,14 +527,14 @@ func implements(i: usize, d: usize, m: usize) {
         b = endB
     }
     while same && a < endA && b < endB {
-        let left = traitType(a + 1, impls[i].ty, decls[d].ns)
+        let left = traitTypeWith(a + 1, d, impls[i].ty, targs[..tn], decls[d].ns)
         a = pos
         let right = memberType(i, b + 1)
         b = pos
         same = left == right && tokens[a].word == tokens[b].word
     }
     if same && a == endA && b == endB {
-        nameSelf(endA + 1, impls[i].ty)
+        openTraitNames(d, impls[i].ty, targs[..tn])
         namespace = decls[d].ns
         pos = endA + 1
         let left = returned()
@@ -347,6 +562,16 @@ func defaultOf(d: usize, m: usize) -> bool {
         i += 1
     }
     return false
+}
+
+func traitTypeWith(from: usize, d: usize, t: usize, targs: []usize, ns: usize) -> usize {
+    let own = namespace
+    openTraitNames(d, t, targs)
+    namespace = ns
+    let found = parameterAt(from)
+    namespace = own
+    noNames()
+    return found
 }
 
 func traitType(from: usize, t: usize, ns: usize) -> usize {
@@ -463,44 +688,130 @@ func missing(t: usize, d: usize) -> usize {
     return missingAt(t, decls[d].start, decls[d].ns)
 }
 
+// Trait d<targs> or a supertrait that it asks for, if type t has no matching
+// impl, or 0.
+func missingWith(t: usize, d: usize, targs: []usize) -> usize {
+    if decls[d].ns == 0 {
+        if lacksOperator(t, d) {
+            return d
+        }
+        return 0
+    }
+    if decls[d].initial == 0 {
+        return missing(t, d)
+    }
+    if implementorWith(t, d, targs) == 0 {
+        return d
+    }
+    if decls[d].start == 0 {
+        return 0
+    }
+    let outer = openNames()
+    noNames()
+    listNames(decls[d].initial)
+    for k in 0..targs.len {
+        binding[k] = targs[k]
+    }
+    let lacks = missingAt(t, decls[d].start, decls[d].ns)
+    closeNames(&outer)
+    return lacks
+}
+
 // The same for a list of bounds that starts at token at of package ns.
 func missingAt(t: usize, at: usize, ns: usize) -> usize {
     let saved = pos
     let own = namespace
+    let savedHalf = halfClosed
     pos = at
     namespace = ns
+    halfClosed = false
     var lacks: usize = 0
+    var targs: [TypeLimit]usize
     while lacks == 0 {
-        lacks = missing(t, traitHere())
+        let errAt = pos
+        let d = traitHere()
+        var n: usize = 0
+        if isSym(SymLT) {
+            let argAt = pos
+            n = readTraitArgs(d, argAt, ns, targs)
+            skipBoundArgs()
+        } else if decls[d].initial != 0 {
+            errorAt(errAt, join("KD2503 ", tokens[decls[d].name].word, " needs its type arguments here"))
+        }
+        lacks = missingWith(t, d, targs[..n])
+        if lacks == d && n > 0 {
+            for k in 0..n {
+                unmetArgs[k] = targs[k]
+            }
+            unmetArgCount = n
+        }
         if !takeSym(SymPlus) {
             break
         }
     }
     pos = saved
     namespace = own
+    halfClosed = savedHalf
     return lacks
 }
 
 func unmet(t: usize, d: usize, at: usize) {
-    errorAt(at, join("KD2802 type ", typeName(t), join(" does not satisfy trait bound ", traitName(d), "")))
+    if boundMsgNS != 0 {
+        namespace = boundMsgNS
+    }
+    var name = traitName(d)
+    if decls[d].initial != 0 && unmetArgCount > 0 {
+        name = join(name, "<", "")
+        for k in 0..unmetArgCount {
+            if k != 0 {
+                name = join(name, ", ", "")
+            }
+            name = join(name, typeName(unmetArgs[k]), "")
+        }
+        name = join(name, ">", "")
+        unmetArgCount = 0
+    }
+    errorAt(at, join("KD2802 type ", typeName(t), join(" does not satisfy trait bound ", name, "")))
 }
 
 // Check the bounds of a declaration of package ns for its type arguments.
 // Token p is the start of its first parameter.
 func checkBounds(p: usize, ns: usize, args: []usize, at: usize) {
+    let outer = openNames()
     var i = p
     var n: usize = 0
-    while tokens[i].word != ">" && n < args.len {
+    while !atParamEnd(i) && n < args.len {
+        let pname = parameterName(i)
+        var exists = false
+        for k in 0..nparam {
+            if tokens[typeParam[k]].word == tokens[pname].word {
+                binding[k] = args[n]
+                exists = true
+            }
+        }
+        if !exists && nparam < typeParam.len {
+            addParameter(pname, i)
+            binding[nparam - 1] = args[n]
+        }
+        i = nextParameter(i)
+        n += 1
+    }
+    i = p
+    n = 0
+    while !atParamEnd(i) && n < args.len {
         let bound = tokens[i].word != "const" && tokens[i + 1].word == ":"
         if bound {
+            unmetArgCount = 0
             let d = missingAt(args[n], i + 2, ns)
             if d != 0 {
+                closeNames(&outer)
                 unmet(args[n], d, at)
             }
         }
         i = nextParameter(i)
         n += 1
     }
+    closeNames(&outer)
 }
 
 func nsImports(ns: usize, target: usize) -> bool {
