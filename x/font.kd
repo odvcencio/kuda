@@ -33,7 +33,7 @@ const (
     KF_LINT_COLLISION: i32 = 8
     KF_LINT_METRIC: i32 = 9
     KF_MAX_GLYPHS: usize = 128
-    KF_MAX_CONTOURS: usize = 512
+    KF_MAX_CONTOURS: usize = 1024
     KF_MAX_POINTS: usize = 4096
     KF_MAX_KERNS: usize = 64
     KF_MAX_LIGATURES: usize = 32
@@ -149,7 +149,7 @@ struct FontDoc {
     style_len: u8,
     glyphs: [128]GlyphEntry,
     glyph_count: u16,
-    contours: [512]FontContour,
+    contours: [1024]FontContour,
     contour_count: u16,
     points: [4096]FontPoint,
     point_count: u16,
@@ -1535,8 +1535,20 @@ func SetGlyphOutline(doc: &mut FontDoc, cp: u32, advance: u16, pts: []FontPoint,
     var i: usize = 0
     while i < contours.len {
         let c = contours[i]
-        if (c.start as usize) + (c.count as usize) > pts.len {
+        let cs = c.start as usize
+        let ce = cs + (c.count as usize)
+        if ce > pts.len {
             return KF_ERR_INVALID_ARG
+        }
+        var j: usize = i + 1
+        while j < contours.len {
+            let o = contours[j]
+            let os = o.start as usize
+            let oe = os + (o.count as usize)
+            if cs < oe && os < ce {
+                return KF_ERR_INVALID_ARG
+            }
+            j += 1
         }
         i += 1
     }
@@ -1690,7 +1702,10 @@ func kf_decode_simple_glyph(data: []u8, sp: textlayout.TableSpan, mut gp: []mut 
             }
             var rep = data[p] as usize
             p += 1
-            while rep > 0 && fi < np {
+            if rep > np - fi {
+                return false
+            }
+            while rep > 0 {
                 flags[fi] = fl
                 fi += 1
                 rep -= 1
@@ -1720,7 +1735,10 @@ func kf_decode_simple_glyph(data: []u8, sp: textlayout.TableSpan, mut gp: []mut 
             cur_x += kf_rd_i16(data, p) as i32
             p += 2
         }
-        xs[pi] = kf_clamp_i16(cur_x)
+        if cur_x < -32768 || cur_x > 32767 {
+            return false
+        }
+        xs[pi] = cur_x as i16
         pi += 1
     }
     var cur_y: i32 = 0
@@ -1745,7 +1763,10 @@ func kf_decode_simple_glyph(data: []u8, sp: textlayout.TableSpan, mut gp: []mut 
             cur_y += kf_rd_i16(data, p) as i32
             p += 2
         }
-        gp[pi] = FontPoint.{ x: xs[pi], y: kf_clamp_i16(cur_y), on_curve: (fl & TT_ON_CURVE) != 0u8 }
+        if cur_y < -32768 || cur_y > 32767 {
+            return false
+        }
+        gp[pi] = FontPoint.{ x: xs[pi], y: cur_y as i16, on_curve: (fl & TT_ON_CURVE) != 0u8 }
         pi += 1
     }
     * pt_n = np
@@ -1765,8 +1786,8 @@ func kf_extract_doc_glyph(face: &textlayout.FontFace, data: []u8, gid: u16, mut 
         * con_n = 0
         return true
     }
-    if kf_decode_simple_glyph(data, sp, gp, gc, pt_n, con_n) {
-        return true
+    if sp.len >= 10u32 && kf_rd_i16(data, sp.off as usize) > 0i16 {
+        return kf_decode_simple_glyph(data, sp, gp, gc, pt_n, con_n)
     }
     let er = textlayout.ExtractGlyphOutline(face, data, gid, 1.0, 1, pts_scratch, cons_scratch)
     if er.err != textlayout.TL_OK || (er.point_count as usize) > gp.len || (er.contour_count as usize) > gc.len {
@@ -1807,7 +1828,12 @@ func DecompileFont(data: []u8, doc: &mut FontDoc, codepoints: []u32, mut pts_scr
     var pn0: usize = 0
     var cn0: usize = 0
     if kf_extract_doc_glyph(&pr.face, data, 0u16, pts_scratch, cons_scratch, gp0, gc0, &mut pn0, &mut cn0) {
-        kf_append_glyph(doc, 0u32, gid0.advance_width, gp0[0..pn0], gc0[0..cn0], true)
+        let aerr0 = kf_append_glyph(doc, 0u32, gid0.advance_width, gp0[0..pn0], gc0[0..cn0], true)
+        if aerr0 != KF_OK {
+            return aerr0
+        }
+    } else {
+        return KF_ERR_PARSE
     }
     var gids: [128]u16
     var i: usize = 0
@@ -1823,12 +1849,15 @@ func DecompileFont(data: []u8, doc: &mut FontDoc, codepoints: []u32, mut pts_scr
         var gc: [16]FontContour
         var pn: usize = 0
         var cn: usize = 0
-        if kf_extract_doc_glyph(&pr.face, data, gid, pts_scratch, cons_scratch, gp, gc, &mut pn, &mut cn) {
-            let slot = doc.glyph_count as usize
-            if kf_append_glyph(doc, cp, gm.advance_width, gp[0..pn], gc[0..cn], true) == KF_OK {
-                gids[slot] = gid
-            }
+        if !kf_extract_doc_glyph(&pr.face, data, gid, pts_scratch, cons_scratch, gp, gc, &mut pn, &mut cn) {
+            return KF_ERR_PARSE
         }
+        let slot = doc.glyph_count as usize
+        let aerr = kf_append_glyph(doc, cp, gm.advance_width, gp[0..pn], gc[0..cn], true)
+        if aerr != KF_OK {
+            return aerr
+        }
+        gids[slot] = gid
         i += 1
     }
     // Import non-zero kern pairs among decompiled glyphs.
@@ -1880,15 +1909,24 @@ func FormatKdfont(doc: &FontDoc, mut out: []mut u8) -> usize {
     p = kf_put_str(out, p, "x_height ")
     p = kf_put_i64(out, p, d.x_height as i64)
     p = kf_put_byte(out, p, KF_BYTE_NL)
+    p = kf_put_str(out, p, "italic_angle ")
+    p = kf_put_f64_2(out, p, d.italic_angle)
+    p = kf_put_byte(out, p, KF_BYTE_NL)
+    p = kf_put_str(out, p, "stem_weight ")
+    p = kf_put_i64(out, p, d.stem_weight as i64)
+    p = kf_put_byte(out, p, KF_BYTE_NL)
+    p = kf_put_str(out, p, "corner_radius ")
+    p = kf_put_i64(out, p, d.corner_radius as i64)
+    p = kf_put_byte(out, p, KF_BYTE_NL)
+    p = kf_put_str(out, p, "ink_trap ")
+    p = kf_put_i64(out, p, d.ink_trap as i64)
+    p = kf_put_byte(out, p, KF_BYTE_NL)
+    p = kf_put_str(out, p, "tracking ")
+    p = kf_put_i64(out, p, d.tracking as i64)
+    p = kf_put_byte(out, p, KF_BYTE_NL)
     if doc.has_dna {
         p = kf_put_str(out, p, "overshoot ")
         p = kf_put_i64(out, p, d.overshoot as i64)
-        p = kf_put_byte(out, p, KF_BYTE_NL)
-        p = kf_put_str(out, p, "italic_angle ")
-        p = kf_put_f64_2(out, p, d.italic_angle)
-        p = kf_put_byte(out, p, KF_BYTE_NL)
-        p = kf_put_str(out, p, "stem_weight ")
-        p = kf_put_i64(out, p, d.stem_weight as i64)
         p = kf_put_byte(out, p, KF_BYTE_NL)
         p = kf_put_str(out, p, "contrast ")
         p = kf_put_f64_2(out, p, d.contrast)
@@ -1899,20 +1937,11 @@ func FormatKdfont(doc: &FontDoc, mut out: []mut u8) -> usize {
         p = kf_put_str(out, p, "superellipse_n ")
         p = kf_put_f64_2(out, p, d.superellipse_n)
         p = kf_put_byte(out, p, KF_BYTE_NL)
-        p = kf_put_str(out, p, "corner_radius ")
-        p = kf_put_i64(out, p, d.corner_radius as i64)
-        p = kf_put_byte(out, p, KF_BYTE_NL)
-        p = kf_put_str(out, p, "ink_trap ")
-        p = kf_put_i64(out, p, d.ink_trap as i64)
-        p = kf_put_byte(out, p, KF_BYTE_NL)
         p = kf_put_str(out, p, "serif_style ")
         p = kf_put_i64(out, p, d.serif_style as i64)
         p = kf_put_byte(out, p, KF_BYTE_NL)
         p = kf_put_str(out, p, "serif_length ")
         p = kf_put_i64(out, p, d.serif_length as i64)
-        p = kf_put_byte(out, p, KF_BYTE_NL)
-        p = kf_put_str(out, p, "tracking ")
-        p = kf_put_i64(out, p, d.tracking as i64)
         p = kf_put_byte(out, p, KF_BYTE_NL)
         p = kf_put_str(out, p, "mono_advance ")
         p = kf_put_i64(out, p, d.mono_advance as i64)
@@ -1975,7 +2004,11 @@ func FormatKdfont(doc: &FontDoc, mut out: []mut u8) -> usize {
             while pi < (con.count as usize) {
                 let pt = doc.points[(con.start as usize) + pi]
                 if pi == 0 {
-                    p = kf_put_str(out, p, "M ")
+                    if pt.on_curve {
+                        p = kf_put_str(out, p, "M ")
+                    } else {
+                        p = kf_put_str(out, p, "MQ ")
+                    }
                 } else if pt.on_curve {
                     p = kf_put_str(out, p, "L ")
                 } else {
@@ -2163,18 +2196,18 @@ func ParseKdfont(src: []u8, doc: &mut FontDoc) -> i32 {
             continue
         }
         if in_glyph {
-            if hs == "M" || hs == "L" || hs == "Q" {
+            if hs == "M" || hs == "MQ" || hs == "L" || hs == "Q" {
                 var ok1 = false
                 var ok2 = false
                 let x = kf_parse_i64(kf_split_tok(line, &mut p), &mut ok1)
                 let y = kf_parse_i64(kf_split_tok(line, &mut p), &mut ok2)
-                if !ok1 || !ok2 || cur_pn >= KF_MAX_GLYPH_PTS {
+                if !ok1 || !ok2 || cur_pn >= KF_MAX_GLYPH_PTS || x < -32768i64 || x > 32767i64 || y < -32768i64 || y > 32767i64 {
                     return KF_ERR_BAD_KDFONT
                 }
-                if hs == "M" {
+                if hs == "M" || hs == "MQ" {
                     con_st = cur_pn
                 }
-                cur_pts[cur_pn] = FontPoint.{ x: kf_clamp_i16(x as i32), y: kf_clamp_i16(y as i32), on_curve: hs != "Q" }
+                cur_pts[cur_pn] = FontPoint.{ x: x as i16, y: y as i16, on_curve: hs != "Q" && hs != "MQ" }
                 cur_pn += 1
                 continue
             }
@@ -2421,41 +2454,67 @@ func kf_write_simple_glyf(doc: &FontDoc, gi: usize, mut out: []mut u8, pos: usiz
     var end_idx: u16 = 0u16
     var ci: usize = 0
     while ci < (g.contour_count as usize) {
-        end_idx += doc.contours[(g.contour_start as usize) + ci].count
+        let con = doc.contours[(g.contour_start as usize) + ci]
+        let cs = con.start as usize
+        let cn = con.count as usize
+        if cn == 0 || cs + cn > doc.points.len {
+            return out.len + 1
+        }
+        end_idx += cn as u16
         kf_wr_u16(out, p, end_idx - 1u16)
         p += 2
         ci += 1
     }
     kf_wr_u16(out, p, 0u16) // instructionLength
     p += 2
-    let pbase = g.point_start as usize
-    var pi: usize = 0
-    while pi < pn {
-        var flag: u8 = 0u8
-        if doc.points[pbase + pi].on_curve {
-            flag = TT_ON_CURVE
+    ci = 0
+    while ci < (g.contour_count as usize) {
+        let con = doc.contours[(g.contour_start as usize) + ci]
+        let cs = con.start as usize
+        let cn = con.count as usize
+        var pi: usize = 0
+        while pi < cn {
+            var flag: u8 = 0u8
+            if doc.points[cs + pi].on_curve {
+                flag = TT_ON_CURVE
+            }
+            out[p] = flag
+            p += 1
+            pi += 1
         }
-        out[p] = flag
-        p += 1
-        pi += 1
+        ci += 1
     }
     var prev_x: i32 = 0
-    pi = 0
-    while pi < pn {
-        let dx: i32 = (doc.points[pbase + pi].x as i32) - prev_x
-        prev_x = doc.points[pbase + pi].x as i32
-        kf_wr_i16(out, p, dx as i16)
-        p += 2
-        pi += 1
+    ci = 0
+    while ci < (g.contour_count as usize) {
+        let con = doc.contours[(g.contour_start as usize) + ci]
+        let cs = con.start as usize
+        let cn = con.count as usize
+        var pi: usize = 0
+        while pi < cn {
+            let dx: i32 = (doc.points[cs + pi].x as i32) - prev_x
+            prev_x = doc.points[cs + pi].x as i32
+            kf_wr_i16(out, p, dx as i16)
+            p += 2
+            pi += 1
+        }
+        ci += 1
     }
     var prev_y: i32 = 0
-    pi = 0
-    while pi < pn {
-        let dy: i32 = (doc.points[pbase + pi].y as i32) - prev_y
-        prev_y = doc.points[pbase + pi].y as i32
-        kf_wr_i16(out, p, dy as i16)
-        p += 2
-        pi += 1
+    ci = 0
+    while ci < (g.contour_count as usize) {
+        let con = doc.contours[(g.contour_start as usize) + ci]
+        let cs = con.start as usize
+        let cn = con.count as usize
+        var pi: usize = 0
+        while pi < cn {
+            let dy: i32 = (doc.points[cs + pi].y as i32) - prev_y
+            prev_y = doc.points[cs + pi].y as i32
+            kf_wr_i16(out, p, dy as i16)
+            p += 2
+            pi += 1
+        }
+        ci += 1
     }
     return p
 }
@@ -2588,8 +2647,23 @@ func kf_put_utf16be_from_utf8(mut out: []mut u8, at: usize, s: str) -> usize {
     return p
 }
 
+func kf_put_mac_ascii(mut out: []mut u8, at: usize, s: str) -> usize {
+    var p = at
+    var i: usize = 0
+    while i < s.len {
+        let b = s[i]
+        if b < 128u8 {
+            p = kf_put_byte(out, p, b)
+        } else {
+            p = kf_put_byte(out, p, 63u8) // '?' for non-ASCII in Platform 1 Mac Roman
+        }
+        i += 1
+    }
+    return p
+}
+
 func kf_write_name(family: str, style: str, mut out: []mut u8, base: usize) -> usize {
-    // Platform 1 (Mac Roman) + Platform 3 (Windows Unicode UTF-16BE) for IDs 1, 2, 4.
+    // Platform 1 (Mac Roman ASCII-sanitized) + Platform 3 (Windows Unicode UTF-16BE) for IDs 1, 2, 4.
     let nrecs: usize = 6
     let str_base = base + 6 + nrecs * 12
     let need = str_base - base + (family.len + style.len) * 8 + 16
@@ -2602,16 +2676,16 @@ func kf_write_name(family: str, style: str, mut out: []mut u8, base: usize) -> u
     var sp = str_base
     // Platform 1 strings (family, style, full = "<family> <style>")
     let p1_fam_off = sp - str_base
-    sp = kf_put_str(out, sp, family)
+    sp = kf_put_mac_ascii(out, sp, family)
     let p1_fam_len = family.len
     let p1_sty_off = sp - str_base
-    sp = kf_put_str(out, sp, style)
+    sp = kf_put_mac_ascii(out, sp, style)
     let p1_sty_len = style.len
     let p1_full_off = sp - str_base
-    sp = kf_put_str(out, sp, family)
+    sp = kf_put_mac_ascii(out, sp, family)
     if style.len > 0 {
         sp = kf_put_byte(out, sp, KF_BYTE_SP)
-        sp = kf_put_str(out, sp, style)
+        sp = kf_put_mac_ascii(out, sp, style)
     }
     let p1_full_len = (sp - str_base) - p1_full_off
     // Platform 3 UTF-16BE strings (proper UTF-8 decoding with surrogate pairs)
@@ -2745,8 +2819,11 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         out_ng = 1
     }
     gi = 0
-    while gi < ng && out_ng < 128 {
+    while gi < ng {
         if doc.glyphs[gi].valid && (gi as i32) != notdef_idx && doc.glyphs[gi].codepoint != 0u32 {
+            if out_ng >= 128 {
+                return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+            }
             order[out_ng] = gi
             doc_to_gid[gi] = out_ng as u16
             out_ng += 1
@@ -2762,6 +2839,8 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
     var gy1: i16 = -32768i16
     var max_pts: u16 = 0u16
     var max_cons: u16 = 0u16
+    var max_comp_pts: u16 = 0u16
+    var max_comp_cons: u16 = 0u16
     var max_adv: u16 = 0u16
     var min_lsb: i16 = 32767i16
     var min_rsb: i16 = 32767i16
@@ -2841,8 +2920,28 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         avg_adv = (adv_sum / adv_cnt) as u16
     }
     if first_cp > last_cp {
-        first_cp = 0u32
-        last_cp = 0u32
+        if adv_cnt > 0u64 {
+            // Check whether supplementary codepoints exist.
+            var has_supp = false
+            var soi: usize = 1
+            while soi < out_ng {
+                if order[soi] < KF_MAX_GLYPHS && doc.glyphs[order[soi]].valid && doc.glyphs[order[soi]].codepoint > 0xffffu32 {
+                    has_supp = true
+                    break
+                }
+                soi += 1
+            }
+            if has_supp {
+                first_cp = 0xffffu32
+                last_cp = 0xffffu32
+            } else {
+                first_cp = 0u32
+                last_cp = 0u32
+            }
+        } else {
+            first_cp = 0u32
+            last_cp = 0u32
+        }
     }
     // Sorted table tags: OS/2, cmap, glyf, head, hhea, hmtx, kern, loca, maxp, name, post
     // 0: OS/2 (96 bytes v4)
@@ -3082,8 +3181,14 @@ func EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult {
         zi += 1
     }
     kf_wr_u32(out, pos, 0x00030000u32)
-    let italic_fixed = kf_round_i16((-doc.dna.italic_angle) * 1.0) as i32
-    kf_wr_u32(out, pos + 4, (italic_fixed * 65536) as u32)
+    let italic_scaled: f64 = (-doc.dna.italic_angle) * 65536.0
+    var italic_fixed: i64 = 0i64
+    if italic_scaled >= 0.0 {
+        italic_fixed = (italic_scaled + 0.5) as i64
+    } else {
+        italic_fixed = (italic_scaled - 0.5) as i64
+    }
+    kf_wr_u32(out, pos + 4, (italic_fixed as i32) as u32)
     kf_wr_u16(out, pos + 8, 50u16)
     kf_wr_u32(out, pos + 12, (doc.dna.mono_advance > 0i16) as u32)
     pos += 32
@@ -3237,7 +3342,7 @@ func DecodeWOFF1(woff: []u8, mut out: []mut u8) -> EncodeResult {
 }
 
 // ── Composite-Safe TTF Subsetter ──────────────────────────────────────────────
-func kf_collect_composite_deps(face: &textlayout.FontFace, ttf: []u8, gid: u16, mut keep: []mut bool, mut visiting: []mut bool, depth: i32, max_depth: &mut u16, max_elems: &mut u16) -> i32 {
+func kf_collect_composite_deps(face: &textlayout.FontFace, ttf: []u8, gid: u16, mut keep: []mut bool, mut visiting: []mut bool, mut sub_height: []mut u8, depth: i32, max_depth: &mut u16, max_elems: &mut u16) -> i32 {
     if (gid as usize) >= keep.len {
         return KF_ERR_PARSE
     }
@@ -3247,36 +3352,127 @@ func kf_collect_composite_deps(face: &textlayout.FontFace, ttf: []u8, gid: u16, 
     if depth > 8 {
         return KF_ERR_PARSE
     }
+    if keep[gid as usize] {
+        let total_d = depth + (sub_height[gid as usize] as i32)
+        if total_d > 8 {
+            return KF_ERR_PARSE
+        }
+        if (total_d as u16) > *max_depth {
+            *max_depth = total_d as u16
+        }
+        return KF_OK
+    }
     if (depth as u16) > *max_depth {
         *max_depth = depth as u16
-    }
-    if keep[gid as usize] {
-        return KF_OK
     }
     keep[gid as usize] = true
     visiting[gid as usize] = true
     let sp = textlayout.GetGlyphDataRange(face, ttf, gid)
     if sp.len < 10u32 {
+        sub_height[gid as usize] = 0u8
         visiting[gid as usize] = false
         return KF_OK
     }
     let off = sp.off as usize
     let lim = off + (sp.len as usize)
     if kf_rd_i16(ttf, off) >= 0i16 {
+        sub_height[gid as usize] = 0u8
         visiting[gid as usize] = false
         return KF_OK
     }
     var p = off + 10
     var elems: u16 = 0u16
-    while p + 4 <= lim {
+    var best_h: u8 = 0u8
+    while true {
+        if p + 4 > lim {
+            visiting[gid as usize] = false
+            return KF_ERR_PARSE
+        }
         let flags = kf_rd_u16(ttf, p)
         let comp_gid = kf_rd_u16(ttf, p + 2)
+        p += 4
+        if (flags & TT_ARG_WORDS) != 0u16 {
+            if p + 4 > lim {
+                visiting[gid as usize] = false
+                return KF_ERR_PARSE
+            }
+            p += 4
+        } else {
+            if p + 2 > lim {
+                visiting[gid as usize] = false
+                return KF_ERR_PARSE
+            }
+            p += 2
+        }
+        if (flags & TT_SCALE) != 0u16 {
+            if p + 2 > lim {
+                visiting[gid as usize] = false
+                return KF_ERR_PARSE
+            }
+            p += 2
+        } else if (flags & TT_XY_SCALE) != 0u16 {
+            if p + 4 > lim {
+                visiting[gid as usize] = false
+                return KF_ERR_PARSE
+            }
+            p += 4
+        } else if (flags & TT_TWO_BY_TWO) != 0u16 {
+            if p + 8 > lim {
+                visiting[gid as usize] = false
+                return KF_ERR_PARSE
+            }
+            p += 8
+        }
         elems += 1u16
-        let cerr = kf_collect_composite_deps(face, ttf, comp_gid, keep, visiting, depth + 1, max_depth, max_elems)
+        let cerr = kf_collect_composite_deps(face, ttf, comp_gid, keep, visiting, sub_height, depth + 1, max_depth, max_elems)
         if cerr != KF_OK {
             visiting[gid as usize] = false
             return cerr
         }
+        let ch = sub_height[comp_gid as usize] + 1u8
+        if ch > best_h {
+            best_h = ch
+        }
+        if (flags & TT_MORE) == 0u16 {
+            break
+        }
+    }
+    sub_height[gid as usize] = best_h
+    if elems > *max_elems {
+        *max_elems = elems
+    }
+    visiting[gid as usize] = false
+    return KF_OK
+}
+
+func kf_composite_totals(face: &textlayout.FontFace, ttf: []u8, gid: u16, depth: i32, pts_out: &mut u32, cons_out: &mut u32) {
+    if depth > 8 || gid >= face.num_glyphs {
+        return
+    }
+    let sp = textlayout.GetGlyphDataRange(face, ttf, gid)
+    if sp.len < 10u32 {
+        return
+    }
+    let off = sp.off as usize
+    let lim = off + (sp.len as usize)
+    let nc_raw = kf_rd_i16(ttf, off)
+    if nc_raw > 0i16 {
+        let nc = nc_raw as usize
+        * cons_out += nc as u32
+        if sp.len >= (10u32 + (nc as u32) * 2u32) {
+            let last_ep = kf_rd_u16(ttf, off + 10 + (nc - 1) * 2) as u32
+            * pts_out += last_ep + 1u32
+        }
+        return
+    }
+    if nc_raw == 0i16 {
+        return
+    }
+    var p = off + 10
+    while p + 4 <= lim {
+        let flags = kf_rd_u16(ttf, p)
+        let comp_gid = kf_rd_u16(ttf, p + 2)
+        kf_composite_totals(face, ttf, comp_gid, depth + 1, pts_out, cons_out)
         p += 4
         if (flags & TT_ARG_WORDS) != 0u16 {
             p += 4
@@ -3294,11 +3490,6 @@ func kf_collect_composite_deps(face: &textlayout.FontFace, ttf: []u8, gid: u16, 
             break
         }
     }
-    if elems > *max_elems {
-        *max_elems = elems
-    }
-    visiting[gid as usize] = false
-    return KF_OK
 }
 
 func kf_rewrite_composite_gids(mut gbytes: []mut u8, remap: []u16) {
@@ -3342,10 +3533,11 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
     }
     var keep: [256]bool
     var visiting: [256]bool
+    var sub_height: [256]u8
     var max_comp_depth: u16 = 0u16
     var max_comp_elems: u16 = 0u16
     // Always preserve .notdef (gid 0), failing closed on cycles or excessive depth.
-    let err0 = kf_collect_composite_deps(&pr.face, ttf, 0u16, keep[0..old_ng], visiting[0..old_ng], 0, &mut max_comp_depth, &mut max_comp_elems)
+    let err0 = kf_collect_composite_deps(&pr.face, ttf, 0u16, keep[0..old_ng], visiting[0..old_ng], sub_height[0..old_ng], 0, &mut max_comp_depth, &mut max_comp_elems)
     if err0 != KF_OK {
         return EncodeResult.{ len: 0, err: err0 }
     }
@@ -3353,7 +3545,7 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
     while i < codepoints.len {
         let gid = textlayout.LookupGlyph(&pr.face, ttf, codepoints[i])
         if gid > 0u16 && (gid as usize) < old_ng {
-            let cerr = kf_collect_composite_deps(&pr.face, ttf, gid, keep[0..old_ng], visiting[0..old_ng], 0, &mut max_comp_depth, &mut max_comp_elems)
+            let cerr = kf_collect_composite_deps(&pr.face, ttf, gid, keep[0..old_ng], visiting[0..old_ng], sub_height[0..old_ng], 0, &mut max_comp_depth, &mut max_comp_elems)
             if cerr != KF_OK {
                 return EncodeResult.{ len: 0, err: cerr }
             }
@@ -3376,7 +3568,7 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
     var mapped: [256]u16
     var cn: usize = 0
     i = 0
-    while i < codepoints.len && cn < 256 {
+    while i < codepoints.len {
         let cp = codepoints[i]
         let gid = textlayout.LookupGlyph(&pr.face, ttf, cp)
         if cp > 0u32 && gid > 0u16 && (gid as usize) < old_ng && keep[gid as usize] {
@@ -3390,6 +3582,9 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
                 j += 1
             }
             if !dup {
+                if cn >= 256 {
+                    return EncodeResult.{ len: 0, err: KF_ERR_BUFFER_FULL }
+                }
                 cps[cn] = cp
                 mapped[cn] = remap[gid as usize]
                 cn += 1
@@ -3405,6 +3600,8 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
     var gy1: i16 = -32768i16
     var max_pts: u16 = 0u16
     var max_cons: u16 = 0u16
+    var max_comp_pts: u16 = 0u16
+    var max_comp_cons: u16 = 0u16
     var max_adv: u16 = 0u16
     var min_lsb: i16 = 32767i16
     var min_rsb: i16 = 32767i16
@@ -3466,6 +3663,22 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
                         max_pts = pc
                     }
                 }
+            } else if nc_raw < 0i16 {
+                var cpts: u32 = 0u32
+                var ccons: u32 = 0u32
+                kf_composite_totals(&pr.face, ttf, old_gids[i], 0, &mut cpts, &mut ccons)
+                if cpts > 65535u32 {
+                    cpts = 65535u32
+                }
+                if ccons > 65535u32 {
+                    ccons = 65535u32
+                }
+                if (cpts as u16) > max_comp_pts {
+                    max_comp_pts = cpts as u16
+                }
+                if (ccons as u16) > max_comp_cons {
+                    max_comp_cons = ccons as u16
+                }
             }
         }
         i += 1
@@ -3488,11 +3701,11 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
     if cn > 0 {
         first_cp = cps[0]
         last_cp = cps[cn - 1]
+        if first_cp > 0xffffu32 {
+            first_cp = 0xffffu32
+        }
         if last_cp > 0xffffu32 {
             last_cp = 0xffffu32
-        }
-        if first_cp > 0xffffu32 {
-            first_cp = 0u32
         }
     }
     // Emit subsetted SFNT with all 11 sorted core tables.
@@ -3699,7 +3912,27 @@ func SubsetTTF(ttf: []u8, codepoints: []u32, mut out: []mut u8) -> EncodeResult 
     kf_wr_u16(out, pos + 4, new_ng as u16)
     kf_wr_u16(out, pos + 6, max_pts)
     kf_wr_u16(out, pos + 8, max_cons)
+    kf_wr_u16(out, pos + 10, max_comp_pts)
+    kf_wr_u16(out, pos + 12, max_comp_cons)
     kf_wr_u16(out, pos + 14, 1u16)
+    // Preserve instruction-size limits from source maxp when present.
+    let src_nt = kf_rd_u16(ttf, 4) as usize
+    var src_mi: usize = 0
+    while src_mi < src_nt && 12 + src_mi * 16 + 16 <= ttf.len {
+        let sdp = 12 + src_mi * 16
+        if ttf[sdp] == 109u8 && ttf[sdp + 1] == 97u8 && ttf[sdp + 2] == 120u8 && ttf[sdp + 3] == 112u8 {
+            let soff = kf_rd_u32(ttf, sdp + 8) as usize
+            let slen = kf_rd_u32(ttf, sdp + 12) as usize
+            if slen >= 28 && soff <= ttf.len && 28 <= ttf.len - soff {
+                kf_wr_u16(out, pos + 20, kf_rd_u16(ttf, soff + 20))
+                kf_wr_u16(out, pos + 22, kf_rd_u16(ttf, soff + 22))
+                kf_wr_u16(out, pos + 24, kf_rd_u16(ttf, soff + 24))
+                kf_wr_u16(out, pos + 26, kf_rd_u16(ttf, soff + 26))
+            }
+            break
+        }
+        src_mi += 1
+    }
     kf_wr_u16(out, pos + 28, max_comp_elems)
     kf_wr_u16(out, pos + 30, max_comp_depth)
     pos += 32
@@ -3927,10 +4160,10 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult {
                     kf_push_diag(diags, &mut cnt, KF_LINT_WINDING, g.codepoint, 0u32, ci as i32)
                 }
                 // Flatten quadratic off-curve segments before checking self-intersection.
-                var seg_x0: [256]i16
-                var seg_y0: [256]i16
-                var seg_x1: [256]i16
-                var seg_y1: [256]i16
+                var seg_x0: [512]i16
+                var seg_y0: [512]i16
+                var seg_x1: [512]i16
+                var seg_y1: [512]i16
                 var seg_n: usize = 0
                 var flat_x: f64 = doc.points[cs].x as f64
                 var flat_y: f64 = doc.points[cs].y as f64
@@ -3966,7 +4199,7 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult {
                     if on_c {
                         if has_q {
                             var step: i32 = 1
-                            while step <= 4 && seg_n < 256 {
+                            while step <= 4 && seg_n < 512 {
                                 let t = (step as f64) * 0.25
                                 let u = 1.0 - t
                                 let nx = u * u * flat_x + 2.0 * u * t * qcx + t * t * px
@@ -3983,7 +4216,7 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult {
                                 step += 1
                             }
                             has_q = false
-                        } else if seg_n < 256 {
+                        } else if seg_n < 512 {
                             seg_x0[seg_n] = kf_round_i16(flat_x)
                             seg_y0[seg_n] = kf_round_i16(flat_y)
                             seg_x1[seg_n] = kf_round_i16(px)
@@ -3997,7 +4230,7 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult {
                             let mx = 0.5 * (qcx + px)
                             let my = 0.5 * (qcy + py)
                             var step: i32 = 1
-                            while step <= 4 && seg_n < 256 {
+                            while step <= 4 && seg_n < 512 {
                                 let t = (step as f64) * 0.25
                                 let u = 1.0 - t
                                 let nx = u * u * flat_x + 2.0 * u * t * qcx + t * t * mx
@@ -4057,7 +4290,7 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult {
             var ri: usize = 0
             while ri < (doc.glyph_count as usize) {
                 let rg = doc.glyphs[ri]
-                if rg.valid && rg.point_count > 0u16 && rg.codepoint != 0u32 && (lg.x_max as i32) > (lg.advance_width as i32) + (rg.x_min as i32) {
+                if rg.valid && rg.point_count > 0u16 && rg.codepoint != 0u32 && (lg.x_max as i32) > (lg.advance_width as i32) + (rg.x_min as i32) && (lg.y_max as i32) > (rg.y_min as i32) && (rg.y_max as i32) > (lg.y_min as i32) {
                     var kerned = false
                     var ki: usize = 0
                     while ki < (doc.kern_count as usize) {
@@ -4113,6 +4346,7 @@ func kf_emit_glyph_svg(doc: &FontDoc, cp: u32, ox: f64, oy: f64, scale: f64, fil
     var p = kf_put_str(out, at, "<path fill=\"")
     p = kf_put_str(out, p, fill)
     p = kf_put_str(out, p, "\" fill-rule=\"nonzero\" d=\"")
+    var end_idx: u16 = 0u16
     var ci: usize = 0
     while ci < (g.contour_count as usize) {
         let con = doc.contours[(g.contour_start as usize) + ci]

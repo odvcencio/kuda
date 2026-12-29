@@ -10,15 +10,9 @@ const FontSource: str = "font=kudac/standalone/font/main.kd"
 
 var mcpFontOut: [131072]u8
 
-var mcpFontReplyBuf: [131072]u8
+var mcpFontReplyBuf: [196608]u8
 
-var mcpFontProcOut: [4096]u8
-
-var mcpFontSeq: usize
-
-var mcpFontInBuf: [128]u8
-
-var mcpFontOutBuf: [128]u8
+var fontOutBuf: [262144]u8
 
 var mcpFontSelfBuf: [1024]u8
 
@@ -37,6 +31,13 @@ func mcpFontPutStr(at: usize, s: str) -> usize {
     return p
 }
 
+func mcpFontHexDigit(v: u8) -> u8 {
+    if v < 10u8 {
+        return 48u8 + v
+    }
+    return 87u8 + v
+}
+
 func mcpFontPutEsc(at: usize, s: []u8) -> usize {
     var p = at
     for i in 0..s.len {
@@ -50,6 +51,10 @@ func mcpFontPutEsc(at: usize, s: []u8) -> usize {
             p = mcpFontPutStr(p, "\\r")
         } else if b == 9u8 {
             p = mcpFontPutStr(p, "\\t")
+        } else if b < 32u8 {
+            p = mcpFontPutStr(p, "\\u00")
+            p = mcpFontPut(p, mcpFontHexDigit(b >> 4))
+            p = mcpFontPut(p, mcpFontHexDigit(b & 15u8))
         } else {
             p = mcpFontPut(p, b)
         }
@@ -57,75 +62,33 @@ func mcpFontPutEsc(at: usize, s: []u8) -> usize {
     return p
 }
 
-func mcpFontPath(mut buf: []mut u8, prefix: str, pid: usize, seq: usize, ext: str) -> str {
-    var p: usize = 0
-    for i in 0..prefix.len {
-        if p < buf.len {
-            buf[p] = prefix[i]
-            p += 1
-        }
-    }
-    let ps = numberText(pid)
-    for i in 0..ps.len {
-        if p < buf.len {
-            buf[p] = ps[i]
-            p += 1
-        }
-    }
-    if p < buf.len {
-        buf[p] = 45u8
-        p += 1
-    }
-    let ss = numberText(seq)
-    for i in 0..ss.len {
-        if p < buf.len {
-            buf[p] = ss[i]
-            p += 1
-        }
-    }
-    for i in 0..ext.len {
-        if p < buf.len {
-            buf[p] = ext[i]
-            p += 1
-        }
-    }
-    return buf[0..p].as_str()
-}
-
-func fontStageExt(path: str) -> str {
-    if path.ends_with(".woff") {
-        return ".woff"
-    }
-    if path.ends_with(".ttf") {
-        return ".ttf"
-    }
-    if path.ends_with(".svg") {
-        return ".svg"
-    }
-    if path.ends_with(".json") {
-        return ".json"
-    }
-    if path.ends_with(".kdfont") {
-        return ".kdfont"
-    }
-    return ".tmp"
-}
-
 func fontCommand(cmd: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 4 {
         return usageOf(cmd)
+    }
+    if os.argv(2) == "__stdout" {
+        if !carried(FontSource, "", "kuda-font.kd") {
+            return 2
+        }
+        var cargs: [6]str
+        var cn: usize = 0
+        var ci: usize = 2
+        while ci < argc && cn < cargs.len {
+            cargs[cn] = os.argv(ci)
+            cn += 1
+            ci += 1
+        }
+        return runLoaded(cargs[0..cn])
     }
     if !optionReady("kuda font") {
         return 2
     }
     let sub = os.argv(2)
     let writesOut = argc >= 5 && (sub == "build" || sub == "specimen" || sub == "subset" || sub == "decompile" || sub == "lint")
-    var outPath = ""
-    var stagePath = ""
     if writesOut {
         let inPath = os.argv(3)
-        outPath = os.argv(4)
+        let outPath = os.argv(4)
         if !outputReady(outPath) {
             return 1
         }
@@ -133,79 +96,55 @@ func fontCommand(cmd: usize) -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout
             eprintln("kuda font: cannot write {}: matches input file", outPath)
             return 1
         }
-        // Reserve a sibling temp file via O_CREAT|O_EXCL so failed runs never
-        // overwrite or truncate outPath (preserving extension for .woff builds).
-        let dir = parent(outPath)
-        let ext = fontStageExt(outPath)
-        let head = join(dir, "/.kuda-font-", numberText(os.pid()))
-        var attempt: usize = 0
-        var reserved = false
-        while attempt < 100 {
-            var cand = join(head, "", ext)
-            if attempt > 0 {
-                cand = join(join(head, "-", numberText(attempt)), "", ext)
-            }
-            let cr = fs.create_new(cand, b"", PaperMode)
-            if cr.err == 17 {
-                attempt += 1
-                continue
-            }
-            if cr.err != 0 {
-                eprintln("kuda font: cannot create staging file for {} (error {})", outPath, cr.err)
-                return 1
-            }
-            stagePath = cand
-            reserved = true
-            break
-        }
-        if !reserved {
-            eprintln("kuda font: cannot create staging file for {}", outPath)
+        let selfExe = os.self_exe(mcpFontSelfBuf)
+        if selfExe == "" {
+            eprintln("kuda font: cannot locate compiler executable")
             return 1
         }
+        var pargs: [8]str
+        pargs[0] = "font"
+        pargs[1] = "__stdout"
+        var pn: usize = 2
+        var pi: usize = 2
+        while pi < argc && pn < pargs.len {
+            pargs[pn] = os.argv(pi)
+            pn += 1
+            pi += 1
+        }
+        var got: usize = 0
+        let ran = proc.run(selfExe, pargs[0..pn], b"", fontOutBuf, &mut got, 60000)
+        if ran.err != 0 {
+            eprintln("kuda font: helper failed (error {})", ran.err)
+            return 1
+        }
+        let okStatus = ran.val == 0 || (sub == "lint" && ran.val == 1)
+        if !okStatus {
+            if got > 0 {
+                print("{}", fontOutBuf[0..got].as_str())
+            }
+            return ran.val
+        }
+        if got == 0 {
+            eprintln("kuda font: helper produced no output")
+            return 1
+        }
+        if !stageFile(outPath, fontOutBuf[0..got], PaperMode) || !publish() {
+            return 1
+        }
+        return ran.val
     }
     if !carried(FontSource, "", "kuda-font.kd") {
-        if writesOut {
-            fs.unlink(stagePath)
-        }
         return 2
     }
     var args: [6]str
     var n: usize = 0
     var i: usize = 2
     while i < argc && n < args.len {
-        if writesOut && i == 4 {
-            args[n] = stagePath
-        } else {
-            args[n] = os.argv(i)
-        }
+        args[n] = os.argv(i)
         n += 1
         i += 1
     }
-    let status = runLoaded(args[0..n])
-    if writesOut {
-        if status == 0 {
-            let mv = fs.rename(stagePath, outPath)
-            if mv.err != 0 {
-                fs.unlink(stagePath)
-                eprintln("kuda font: cannot publish {} (error {})", outPath, mv.err)
-                return 1
-            }
-        } else {
-            // lint returns 1 when diagnostics are reported after writing valid JSON.
-            var probe: [1]u8
-            if sub == "lint" && readInto(stagePath, probe) != 0 {
-                let mv = fs.rename(stagePath, outPath)
-                if mv.err != 0 {
-                    fs.unlink(stagePath)
-                    eprintln("kuda font: cannot publish {} (error {})", outPath, mv.err)
-                    return 1
-                }
-            } else {
-                fs.unlink(stagePath)
-            }
-        }
-    }
-    return status
+    return runLoaded(args[0..n])
 }
 
 func formatMcpFontReply(idJson: []u8, payload: []u8, ok: bool) -> str {
@@ -239,8 +178,8 @@ func formatMcpFontReply(idJson: []u8, payload: []u8, ok: bool) -> str {
 }
 
 // Dispatched from serveMcp() when kudac.McpLine returns sentinel 0x01.
-// Runs each request in a fresh child process so repeated MCP calls never
-// accumulate compiler state inside the server process.
+// Runs each request in a fresh child process with anonymous memfd stdin and
+// pipe stdout: zero temp files, zero spelling-buffer growth, zero shared state.
 func handleMcpFont(reply: []u8) -> str uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if reply.len < 4 || reply[2] != 10u8 {
         return formatMcpFontReply("null".bytes(), "malformed font request".bytes(), false)
@@ -255,36 +194,23 @@ func handleMcpFont(reply: []u8) -> str uses /fs:rw, /env:ro, /proc:exec, /io/std
     }
     let idJson = reply[3..idEnd]
     let src = reply[(idEnd + 1)..reply.len]
-    mcpFontSeq += 1
-    let pid = os.pid()
-    let inPath = mcpFontPath(mcpFontInBuf, "/tmp/kuda-mcp-font-", pid, mcpFontSeq, ".kdfont")
-    var outExt = ".svg"
     var sub = "specimen"
     if kind == 49u8 {
-        outExt = ".json"
         sub = "lint"
     }
-    let outPath = mcpFontPath(mcpFontOutBuf, "/tmp/kuda-mcp-font-", pid, mcpFontSeq, outExt)
-    let wr = fs.write_file(inPath, src)
-    if wr.err != 0 || wr.val != src.len {
-        fs.unlink(inPath)
-        return formatMcpFontReply(idJson, "failed to stage .kdfont input".bytes(), false)
-    }
-    defer fs.unlink(inPath)
-    defer fs.unlink(outPath)
     let selfExe = os.self_exe(mcpFontSelfBuf)
     if selfExe == "" {
         return formatMcpFontReply(idJson, "failed to locate compiler executable".bytes(), false)
     }
-    let args: [4]str = ["font", sub, inPath, outPath]
-    var procOutLen: usize = 0
-    let ran = proc.run(selfExe, args, b"", mcpFontProcOut, &mut procOutLen, 30000)
+    let args: [5]str = ["font", "__stdout", sub, "-", "-"]
+    var got: usize = 0
+    let ran = proc.run(selfExe, args, src, mcpFontOut, &mut got, 30000)
     if ran.err != 0 {
         return formatMcpFontReply(idJson, "failed to run font helper process".bytes(), false)
     }
-    let got = readInto(outPath, mcpFontOut)
-    if got == 0 || got == restText.len || got >= mcpFontOut.len {
-        return formatMcpFontReply(idJson, "font tool produced no readable output".bytes(), false)
+    let okStatus = ran.val == 0 || (sub == "lint" && ran.val == 1)
+    if !okStatus || got == 0 {
+        return formatMcpFontReply(idJson, "font tool failed or produced no output".bytes(), false)
     }
     return formatMcpFontReply(idJson, mcpFontOut[0..got], ran.val == 0)
 }

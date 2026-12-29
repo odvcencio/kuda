@@ -33,7 +33,9 @@ two composable layers:
 
 Parsing a `.kdfont` file regenerates baseline printable ASCII (`0x20`–`0x7E`)
 from its `ParametricDNA` when present, then applies every explicit override,
-kerning pair, and ligature rule in deterministic order.
+kerning pair, and ligature rule in deterministic order. Decompiled faces emit
+`procedural 0` inside `[dna]` so metrics and transformed parameters round-trip
+without regenerating procedural ASCII outlines.
 
 ## 3. Binary Codecs & Future Roadmap
 
