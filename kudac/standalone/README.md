@@ -3906,6 +3906,15 @@ macOS (`libSystem`). `std.https` adds `Client.status`, `Client.headEnd`, `Respon
 response header lookup (read before chunked `Read` reuses `c.buf`), and non-200
 status inspection while keeping `Get` and `GetFrom` unchanged.
 
+`Do` and `DoFrom` follow one redirect. If it goes to another host or to another
+port, only these fields of `extra_headers` go along: `Accept`,
+`Accept-Language`, `Content-Type`, `Content-Language`, `Content-Encoding` and
+`User-Agent`. Every other field, such as `Authorization`, `Cookie` or
+`X-Api-Key`, goes to the host and port of the first request only. A redirect
+on the same host and port carries every field. The request body goes along in
+both cases, except after a `303`, which becomes a `GET` without a body. To send
+another field to a second host, send the request to that host's URL.
+
 `std.pqc` has SHA3-256, SHAKE256 and the reductions and transforms of ML-KEM.
 One thing is different from the Go-based toolchain: `@constant_time` has no
 effect in `check` and `build`. This compiler does not verify that the machine
