@@ -1,0 +1,414 @@
+pkg main
+
+import (
+    x.font
+    x.textlayout
+)
+
+// Carried helper program for `kuda font` and MCP `kuda_font_lint`/`kuda_font_specimen`.
+// Large state lives in .bss slabs so fiber stacks stay well under 32 KiB.
+var fn_doc: font.FontDoc
+
+var fn_in: [262144]u8
+
+var fn_out: [262144]u8
+
+var fn_tmp: [262144]u8
+
+var fn_diags: [64]font.LintDiag
+
+var fn_pts: [256]textlayout.OutlinePoint
+
+var fn_cons: [64]textlayout.OutlineContour
+
+var fn_cps: [1024]u32
+
+func fn_ends_with(s: str, suf: str) -> bool {
+    if suf.len > s.len {
+        return false
+    }
+    let off = s.len - suf.len
+    var i: usize = 0
+    while i < suf.len {
+        if s[off + i] != suf[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func fn_read_file(path: str) -> usize uses /fs:ro, /io/stderr:wo {
+    var open_path = path
+    if path == "-" {
+        open_path = "/proc/self/fd/0"
+    }
+    let f = fs.open_ro(open_path)
+    if f.err != 0 {
+        eprintln("kuda font: cannot read {}", path)
+        return 0
+    }
+    defer fs.close(f.val)
+    var n: usize = 0
+    while n < fn_in.len {
+        let r = fs.pread(f.val, n, fn_in[n..fn_in.len])
+        if r.err != 0 {
+            eprintln("kuda font: cannot read {}", path)
+            return 0
+        }
+        if r.val == 0 {
+            return n
+        }
+        n += r.val
+    }
+    var probe: [1]u8
+    let extra = fs.pread(f.val, n, probe)
+    if extra.err != 0 {
+        eprintln("kuda font: cannot read {}", path)
+        return 0
+    }
+    if extra.val == 0 {
+        return n
+    }
+    eprintln("kuda font: input exceeds {} bytes: {}", fn_in.len, path)
+    return 0
+}
+
+// Writes output to stdout when dst is "-" (used by kudac/standalone/font.kd so
+// output.kd's stageFile+publish owns O_CREAT|O_EXCL atomically with zero reopen
+// race). For direct file writes, refuses overwriting the input path.
+func fn_write_file_safe(in_path: str, path: str, data: []u8, to_stdout: bool) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if to_stdout {
+        print("{}", data.as_str())
+        return true
+    }
+    if path == "" || path.starts_with("-") {
+        eprintln("kuda font: invalid output path {}", path)
+        return false
+    }
+    if in_path == path {
+        eprintln("kuda font: cannot write {}: matches input file", path)
+        return false
+    }
+    let out = fs.write_file(path, data)
+    if out.err != 0 || out.val != data.len {
+        eprintln("kuda font: cannot write {} (err={})", path, out.err)
+        return false
+    }
+    return true
+}
+
+func fn_parse_any(data: []u8, path: str) -> i32 {
+    if path == "-" || fn_ends_with(path, ".kdfont") {
+        return font.ParseKdfont(data, &mut fn_doc)
+    }
+    var src = data
+    if fn_ends_with(path, ".woff") {
+        let dec = font.DecodeWOFF1(data, fn_tmp)
+        if dec.err != font.KF_OK {
+            return dec.err
+        }
+        src = fn_tmp[0..dec.len]
+    }
+    var n: usize = 0
+    fn_cps[n] = 0u32
+    n += 1
+    var cp: u32 = 32u32
+    while cp <= 126u32 && n < fn_cps.len {
+        fn_cps[n] = cp
+        n += 1
+        cp += 1u32
+    }
+    return font.DecompileFont(src, &mut fn_doc, fn_cps[0..n], fn_pts, fn_cons)
+}
+
+func fn_lint_code_name(code: i32) -> str {
+    return match code {
+        font.KF_LINT_MISSING_NOTDEF => "KF001",
+        font.KF_LINT_WINDING => "KF002",
+        font.KF_LINT_SELF_INTERSECT => "KF003",
+        font.KF_LINT_EXTREMA => "KF004",
+        font.KF_LINT_BASELINE => "KF005",
+        font.KF_LINT_ADVANCE => "KF006",
+        font.KF_LINT_BBOX => "KF007",
+        font.KF_LINT_COLLISION => "KF008",
+        _ => "KF009",
+    }
+}
+
+func fn_parse_u32_arg(s: str, ok: &mut bool) -> u32 {
+    if s.len == 0 {
+        *ok = false
+        return 0u32
+    }
+    var acc: u32 = 0u32
+    var i: usize = 0
+    while i < s.len {
+        let c = s[i]
+        if c < 48u8 || c > 57u8 {
+            *ok = false
+            return 0u32
+        }
+        let d = (c - 48u8) as u32
+        if acc > 429496729u32 || (acc == 429496729u32 && d > 5u32) {
+            *ok = false
+            return 0u32
+        }
+        acc = acc * 10u32 + d
+        if acc > 0x10ffffu32 {
+            *ok = false
+            return 0u32
+        }
+        i += 1
+    }
+    * ok = true
+    return acc
+}
+
+func fn_put_byte(mut out: []mut u8, at: usize, b: u8) -> usize {
+    if at < out.len {
+        out[at] = b
+    }
+    return at + 1
+}
+
+func fn_put_str(mut out: []mut u8, at: usize, s: str) -> usize {
+    var p = at
+    var i: usize = 0
+    while i < s.len {
+        p = fn_put_byte(out, p, s[i])
+        i += 1
+    }
+    return p
+}
+
+func fn_put_u64(mut out: []mut u8, at: usize, v: u64) -> usize {
+    var buf: [24]u8
+    var n: usize = 0
+    if v == 0u64 {
+        return fn_put_byte(out, at, 48u8)
+    }
+    var x = v
+    while x > 0u64 && n < 24 {
+        buf[n] = (48u64 + (x % 10u64)) as u8
+        x /= 10u64
+        n += 1
+    }
+    var p = at
+    while n > 0 {
+        n -= 1
+        p = fn_put_byte(out, p, buf[n])
+    }
+    return p
+}
+
+func fn_put_i64(mut out: []mut u8, at: usize, v: i64) -> usize {
+    if v < 0i64 {
+        let p = fn_put_byte(out, at, 45u8)
+        return fn_put_u64(out, p, (-v) as u64)
+    }
+    return fn_put_u64(out, at, v as u64)
+}
+
+func fn_format_lint_json(lr: font.LintResult, mut out: []mut u8) -> usize {
+    var p: usize = 0
+    p = fn_put_str(out, p, "{\"ok\":")
+    if lr.count == 0 {
+        p = fn_put_str(out, p, "true")
+    } else {
+        p = fn_put_str(out, p, "false")
+    }
+    p = fn_put_str(out, p, ",\"count\":")
+    p = fn_put_u64(out, p, lr.count as u64)
+    p = fn_put_str(out, p, ",\"diagnostics\":[")
+    var shown = lr.count
+    if shown > fn_diags.len {
+        shown = fn_diags.len
+    }
+    var i: usize = 0
+    while i < shown {
+        if i > 0 {
+            p = fn_put_byte(out, p, 44u8)
+        }
+        let d = fn_diags[i]
+        p = fn_put_str(out, p, "{\"code\":\"")
+        p = fn_put_str(out, p, fn_lint_code_name(d.code))
+        p = fn_put_str(out, p, "\",\"codepoint\":")
+        p = fn_put_u64(out, p, d.codepoint as u64)
+        p = fn_put_str(out, p, ",\"other_cp\":")
+        p = fn_put_u64(out, p, d.other_cp as u64)
+        p = fn_put_str(out, p, ",\"detail\":")
+        p = fn_put_i64(out, p, d.detail as i64)
+        p = fn_put_byte(out, p, 125u8)
+        i += 1
+    }
+    return fn_put_str(out, p, "]}")
+}
+
+func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 3 {
+        eprintln("usage: kuda font <inspect|lint|specimen|build|subset|decompile> ...")
+        return 2
+    }
+    var base: usize = 1
+    var to_stdout = false
+    if os.argv(1) == "__stdout" {
+        to_stdout = true
+        base = 2
+        if os.argc() < 4 {
+            eprintln("usage: kuda font __stdout <inspect|lint|specimen|build|subset|decompile> ...")
+            return 2
+        }
+    }
+    let sub = os.argv(base)
+    let path = os.argv(base + 1)
+    let n = fn_read_file(path)
+    if n == 0 {
+        return 2
+    }
+    if sub == "inspect" {
+        if fn_ends_with(path, ".kdfont") {
+            if font.ParseKdfont(fn_in[0..n], &mut fn_doc) != font.KF_OK {
+                eprintln("kuda font inspect: invalid .kdfont")
+                return 2
+            }
+            println("format=kdfont family={} style={} glyphs={} kerns={} upm={}", font.FamilyName(&fn_doc), font.StyleName(&fn_doc), fn_doc.glyph_count, fn_doc.kern_count, fn_doc.dna.units_per_em)
+            return 0
+        }
+        var ttf = fn_in[0..n]
+        var fmt_name = "ttf"
+        if fn_ends_with(path, ".woff") {
+            let dec = font.DecodeWOFF1(fn_in[0..n], fn_tmp)
+            if dec.err != font.KF_OK {
+                eprintln("kuda font inspect: invalid .woff")
+                return 2
+            }
+            ttf = fn_tmp[0..dec.len]
+            fmt_name = "woff1"
+        }
+        let pr = textlayout.ParseFont(ttf)
+        if pr.err != textlayout.TL_OK {
+            eprintln("kuda font inspect: invalid font (err={})", pr.err)
+            return 2
+        }
+        println("format={} upm={} glyphs={} ascender={} descender={} cmap_format={}", fmt_name, pr.face.units_per_em, pr.face.num_glyphs, pr.face.ascender, pr.face.descender, pr.face.cmap_format)
+        return 0
+    }
+    if sub == "lint" {
+        if fn_parse_any(fn_in[0..n], path) != font.KF_OK {
+            eprintln("kuda font lint: failed to parse {}", path)
+            return 2
+        }
+        let lr = font.LintFace(&fn_doc, fn_diags)
+        let jn = fn_format_lint_json(lr, fn_out)
+        if os.argc() >= base + 3 {
+            if !fn_write_file_safe(path, os.argv(base + 2), fn_out[0..jn], to_stdout) {
+                return 2
+            }
+        } else if !fn_write_file_safe(path, "-", fn_out[0..jn], true) {
+            return 2
+        }
+        if lr.count > 0 {
+            if to_stdout {
+                return 3
+            }
+            return 1
+        }
+        return 0
+    }
+    if sub == "specimen" {
+        if os.argc() < base + 3 {
+            return 2
+        }
+        if fn_parse_any(fn_in[0..n], path) != font.KF_OK {
+            eprintln("kuda font specimen: failed to parse {}", path)
+            return 2
+        }
+        var hero: u32 = 65u32
+        if os.argc() >= base + 4 {
+            let harg = os.argv(base + 3)
+            var hok = false
+            let parsed = fn_parse_u32_arg(harg, &mut hok)
+            if !hok {
+                eprintln("kuda font specimen: invalid hero codepoint {}", harg)
+                return 2
+            }
+            hero = parsed
+        }
+        let sn = font.RenderSpecimenSVG(&fn_doc, hero, fn_out)
+        if sn > fn_out.len || !fn_write_file_safe(path, os.argv(base + 2), fn_out[0..sn], to_stdout) {
+            return 2
+        }
+        return 0
+    }
+    if sub == "build" {
+        if os.argc() < base + 3 {
+            return 2
+        }
+        if font.ParseKdfont(fn_in[0..n], &mut fn_doc) != font.KF_OK {
+            eprintln("kuda font build: invalid .kdfont")
+            return 2
+        }
+        let enc = font.EncodeTTF(&fn_doc, fn_tmp)
+        if enc.err != font.KF_OK {
+            eprintln("kuda font build: EncodeTTF failed (err={})", enc.err)
+            return 2
+        }
+        let dst = os.argv(base + 2)
+        if fn_ends_with(dst, ".woff") {
+            let wenc = font.EncodeWOFF1(fn_tmp[0..enc.len], fn_out)
+            if wenc.err != font.KF_OK || !fn_write_file_safe(path, dst, fn_out[0..wenc.len], to_stdout) {
+                return 2
+            }
+            return 0
+        }
+        if !fn_write_file_safe(path, dst, fn_tmp[0..enc.len], to_stdout) {
+            return 2
+        }
+        return 0
+    }
+    if sub == "subset" {
+        if os.argc() < base + 4 {
+            return 2
+        }
+        let txt = os.argv(base + 3).bytes()
+        var pos: usize = 0
+        var cpn: usize = 0
+        while pos < txt.len {
+            if cpn >= fn_cps.len {
+                eprintln("kuda font subset: text exceeds {} codepoints", fn_cps.len)
+                return 2
+            }
+            let r = textlayout.DecodeUtf8(txt, pos)
+            if !r.ok {
+                eprintln("kuda font subset: invalid UTF-8 in subset text")
+                return 2
+            }
+            fn_cps[cpn] = r.cp
+            cpn += 1
+            pos += r.size
+        }
+        let subr = font.SubsetTTF(fn_in[0..n], fn_cps[0..cpn], fn_out)
+        if subr.err != font.KF_OK || !fn_write_file_safe(path, os.argv(base + 2), fn_out[0..subr.len], to_stdout) {
+            eprintln("kuda font subset: failed (err={})", subr.err)
+            return 2
+        }
+        return 0
+    }
+    if sub == "decompile" {
+        if os.argc() < base + 3 {
+            return 2
+        }
+        if fn_parse_any(fn_in[0..n], path) != font.KF_OK {
+            eprintln("kuda font decompile: failed to parse {}", path)
+            return 2
+        }
+        let kn = font.FormatKdfont(&fn_doc, fn_out)
+        if kn > fn_out.len || !fn_write_file_safe(path, os.argv(base + 2), fn_out[0..kn], to_stdout) {
+            return 2
+        }
+        return 0
+    }
+    eprintln("kuda font: unknown subcommand {}", sub)
+    return 2
+}

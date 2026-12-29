@@ -104,9 +104,10 @@ exhaustive ray tests before and after motion and check the packed layout.
 
 ## Run Selena ray queries
 
-The [query shader](../examples/selena/trace/queries.sel) implements
-`sceneClosest(origin, direction, interval)` and
-`sceneAny(origin, direction, interval)` over the same packed tree. Both
+The [query shader](../examples/selena/trace/queries.sel) declares
+[`bvh scene(nodes, triangles);`](SELENA_RAYS.md) after its storage buffers.
+Selena supplies `sceneClosest(origin, direction, interval)` and
+`sceneAny(origin, direction, interval)` over that packed tree. Both
 take two `vec3` values and a `vec2(tMin,tMax)`. `sceneAny` returns a
 boolean. `sceneClosest` returns `vec4(u,v,slot,t)`. A negative slot
 indicates a miss. For a hit the three weights are `(1-u-v,u,v)`.

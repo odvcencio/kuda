@@ -1,0 +1,127 @@
+pkg selena_compiler
+
+import std.text
+
+test "BVH calls capture their own read arrays, lengths and transitive dependencies" {
+    let source = """
+        compute {
+            @group(0) @binding(0) storage read faces: []vec4;
+            @group(0) @binding(1) storage read tree: []vec4;
+            @group(0) @binding(2) storage read rqIndex: []vec4;
+            @group(0) @binding(3) storage read v_rrA: []vec4;
+            @group(0) @binding(4) storage read_write hits: []vec4;
+            bvh world(tree, faces);
+            bvh mesh(rqIndex, v_rrA);
+            fn shade(p: vec3, d: vec3) -> vec4 {
+                let hit = worldClosest(p,d,vec2(0.0,10.0))
+                if meshAny(p,d,vec2(0.0,hit.w)) {
+                    return meshClosest(p,d,vec2(0.0,hit.w))
+                }
+                return hit
+            }
+            @workgroup(1) kernel query(g: global_invocation_id) {
+                if g.x < arrayLength(&hits) {
+                    let dir = vec3(0.0,0.0,1.0);
+                    if worldAny(vec3(0.0),dir,vec2(0.0,10.0)) {
+                        hits[g.x] = shade(vec3(0.0),dir);
+                    }
+                }
+            }
+        }
+        """
+    var sh: ShaderOutput
+    assert(Compile(source, "", &mut sh))
+    let wgsl = str.from_bytes(sh.computeWGSL[..sh.computeBytes].as_bytes())
+    let metal = str.from_bytes(sh.computeMetal[..sh.kernelBytes].as_bytes())
+    assert(str.contains(wgsl, "fn worldClosest(") && str.contains(wgsl, "fn meshAny("))
+    assert(str.contains(wgsl, "arrayLength(&tree) / 2u") && str.contains(wgsl, "arrayLength(&faces) / 3u"))
+    assert(str.contains(wgsl, "arrayLength(&rqIndex) / 2u") && str.contains(wgsl, "arrayLength(&v_rrA) / 3u"))
+    assert(str.contains(metal, "worldClosest(const device float4* faces, uint facesLength, const device float4* tree, uint treeLength, float3"))
+    assert(str.contains(metal, "meshAny(const device float4* rqIndex, uint rqIndexLength, const device float4* v_rrA, uint v_rrALength, float3"))
+    assert(str.contains(metal, "worldAny(faces, facesLength, tree, treeLength,"))
+    assert(str.contains(metal, "shade(faces, facesLength, tree, treeLength, rqIndex, rqIndexLength, v_rrA, v_rrALength,"))
+    assert(str.contains(metal, "constant uint& facesLength [[buffer(5)]]"))
+    assert(str.contains(metal, "constant uint& treeLength [[buffer(6)]]"))
+    assert(str.contains(metal, "constant uint& v_rrALength [[buffer(8)]]"))
+}
+
+func badQuery(source: str, problem: str) -> bool {
+    var sh: ShaderOutput
+    if Compile(source, "", &mut sh) || sh.computeBytes != 0 || sh.kernelBytes != 0 || sh.planBytes != 0 {
+        return false
+    }
+    let diagnostic = str.from_bytes(sh.message[..sh.messageBytes].as_bytes())
+    return str.contains(diagnostic, problem)
+}
+
+test "BVH rejects missing writable nonvector scalar fixed and reused bindings" {
+    let bad = ["storage read t: []vec3", "storage read n2: []vec4", "storage read t: vec4", "storage read t: [30]vec4", "storage read_write t: []vec4", "uniform t: []vec4"]
+    for declaration in bad {
+        var buf: [512]u8
+        var src = text.NewStringBuilder(buf[..])
+        assert(src.Append("compute { @group(0) @binding(0) storage read n: []vec4; @group(0) @binding(1) "))
+        assert(src.Append(declaration))
+        assert(src.Append("; bvh scene(n,t); @workgroup(1) kernel k(g: global_invocation_id) {} }"))
+        assert(badQuery(src.String(), "previously bound BVH storage read"))
+    }
+    assert(badQuery("compute { @group(0) @binding(0) storage read n: []vec4; bvh world(n,n); }", "distinct BVH node and triangle"))
+    assert(badQuery("compute { bvh scene(n,t); }", "previously bound BVH storage read"))
+}
+
+test "BVH protects function names and requires declarations before functions and kernels" {
+    let tails = ["bvh scene(n,t); bvh scene(n,t);", "bvh scene(n,t); fn sceneClosest() -> bool { return true }", "bvh scene(n,t); @group(0) @binding(2) storage read sceneAny: []vec4;", "bvh scene(n,t); @workgroup(1) kernel sceneTrace(g: global_invocation_id) {}", "fn a() -> bool { return false } bvh scene(n,t);", "@workgroup(1) kernel k(g: global_invocation_id) {} bvh scene(n,t);", "bvh scene(n,t); struct sceneAny { id: u32; }"]
+    let expected = ["distinct BVH function", "distinct function name", "distinct BVH function", "distinct BVH function", "BVH declarations before", "BVH declarations before", "distinct BVH function"]
+    for i in 0..tails.len {
+        var buf: [512]u8
+        var src = text.NewStringBuilder(buf[..])
+        assert(src.Append("compute { @group(0) @binding(0) storage read n: []vec4; @group(0) @binding(1) storage read t: []vec4; "))
+        assert(src.Append(tails[i]))
+        assert(src.Append(" @workgroup(1) kernel unused(g: global_invocation_id) {} }"))
+        assert(badQuery(src.String(), expected[i]))
+    }
+    let overlap = """
+        compute {
+            @group(0) @binding(0) storage read sceneAny: []vec4;
+            @group(0) @binding(1) storage read triangles: []vec4;
+            bvh scene(sceneAny,triangles);
+        }
+        """
+    assert(badQuery(overlap, "distinct BVH function and resource"))
+}
+
+test "BVH validates typed calls and Metal array length names" {
+    let badInterval = """
+        compute {
+            @group(0) @binding(0) storage read n: []vec4;
+            @group(0) @binding(1) storage read t: []vec4;
+            bvh scene(n,t);
+            fn shade(d: vec3) -> bool { return sceneAny(vec3(0.0),d,1.0) }
+            @workgroup(1) kernel pick(g: global_invocation_id) {}
+        }
+        """
+    assert(badQuery(badInterval, "matching argument types"))
+    let overlap = """
+        compute {
+            @group(0) @binding(0) storage read n: []vec4;
+            @group(0) @binding(1) storage read t: []vec4;
+            bvh scene(n,t);
+            @group(0) @binding(2) uniform nLength: u32;
+            @workgroup(1) kernel pick(g: global_invocation_id) {}
+        }
+        """
+    assert(badQuery(overlap, "distinct BVH binding and array length names"))
+}
+
+test "BVH declarations are bounded and malformed syntax reports the caller's line" {
+    var buf: [20480]u8
+    var src = text.NewStringBuilder(buf[..])
+    assert(src.Append("compute {\n@group(0) @binding(0) storage read nodes: []vec4;\n@group(0) @binding(1) storage read mesh: []vec4;\nbvh "))
+    for i in 0..17000 {
+        assert(src.Append("a"))
+    }
+    assert(src.Append("(nodes,mesh);\n}"))
+    assert(badQuery(src.String(), "specialization limit"))
+    var sh: ShaderOutput
+    assert(!Compile("compute {\n   bvh broken(nodes,triangles);\n}", "", &mut sh))
+    assert(sh.line == 2)
+}
