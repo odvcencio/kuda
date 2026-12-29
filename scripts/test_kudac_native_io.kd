@@ -837,7 +837,7 @@ func runner(compiler: str, tmp: str) -> bool uses /proc:exec, /fs:rw, /io/stdout
         return false
     }
     println("PASS kuda test reports each early stop and leaves normal builds unchanged")
-    return packageTests(compiler, tmp)
+    return packageTests(compiler, tmp) && changedValues(compiler, tmp)
 }
 
 // A directory package with a _test.kd file, a project import and a method
@@ -910,6 +910,107 @@ func packageTests(compiler: str, tmp: str) -> bool uses /proc:exec, /fs:rw, /io/
         return false
     }
     println("PASS kuda test on a package with imports, and --changed after edits")
+    return true
+}
+
+// Put src into sourceBuf with the first `from` replaced by `to`. The result is
+// the new length, or 0 if src does not have `from`.
+func swapped(src: str, from: str, to: str) -> usize {
+    let text = str.as_bytes(src)
+    var at: usize = 0
+    while at + from.len <= text.len && text[at..at + from.len].as_str() != from {
+        at += 1
+    }
+    if at + from.len > text.len {
+        return 0
+    }
+    for i in 0..at {
+        sourceBuf[i] = text[i]
+    }
+    for i, c in to {
+        sourceBuf[at + i] = c
+    }
+    let rest = at + from.len
+    for i in rest..text.len {
+        sourceBuf[at + to.len + i - rest] = text[i]
+    }
+    return text.len - from.len + to.len
+}
+
+// --changed follows a test through constants, package variables and functions
+// that are used as values. A variable without a value before a func is the
+// shape that stopped kuda test with KD2415.
+func changedValues(compiler: str, tmp: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var db: [1024]u8
+    var fb: [1024]u8
+    var pb: [1024]u8
+    var cb: [2048]u8
+    var eb: [2048]u8
+    let dir = j2(db, tmp, "/vproj/values")
+    let file = j2(fb, tmp, "/vproj/values/values.kd")
+    if !folder(dir) || !write(j2(pb, tmp, "/vproj/kuda.toml"), b"[package]\nname = \"vproj\"\nversion = \"0.1.0\"\n") {
+        return false
+    }
+    let source = """
+        pkg values
+
+        const A: usize = 3
+        const B: usize = 1 + A * 2
+        const (
+            G1: usize = 5
+            G2: usize = G1 + 0
+        )
+        const N: usize = 4
+        var buf: [N]u8
+
+        func Size() -> usize {
+            return buf.len
+        }
+
+        func twice(n: usize) -> usize {
+            return n * 2
+        }
+
+        var op: func(usize) -> usize = twice;
+        var start: usize = A
+
+        func apply(f: func(usize) -> usize, n: usize) -> usize {
+            return f(n)
+        }
+
+        func half(n: usize) -> usize {
+            return n / 2
+        }
+
+        test "expression" { assert(B > 0) }
+        test "group" { assert(G2 > 0) }
+        test "length" { assert(Size() > 0) }
+        test "stored function" { assert(op(3) > 0) }
+        test "variable" { assert(start > 0) }
+        test "passed function" { assert(apply(half, 8) > 0) }
+        """
+    let changed: [2]str = ["--changed", dir]
+    let created = j2(cb, "selected=6 skipped=0\nPASS expression\nPASS group\nPASS length\nPASS stored function\nPASS variable\nPASS passed function\ncreated ", dir)
+    let first = j2(eb, created, "/.kuda/test-digests\ntests=6 passed=6 failed=0\n")
+    let idle = "selected=0 skipped=6\ntests=0 passed=0 failed=0\n"
+    if !write(file, str.as_bytes(source)) || !tested(compiler, changed, 0, first) || !tested(compiler, changed, 0, idle) {
+        return false
+    }
+    let from: [5]str = ["A: usize = 3", "G1: usize = 5", "N: usize = 4", "return n * 2", "return n / 2"]
+    let to: [5]str = ["A: usize = 4", "G1: usize = 6", "N: usize = 8", "return 2 * n", "return n >> 1"]
+    let runs: [5]str = ["selected=2 skipped=4\nPASS expression\nPASS variable\ntests=2 passed=2 failed=0\n", "selected=1 skipped=5\nPASS group\ntests=1 passed=1 failed=0\n", "selected=1 skipped=5\nPASS length\ntests=1 passed=1 failed=0\n", "selected=1 skipped=5\nPASS stored function\ntests=1 passed=1 failed=0\n", "selected=1 skipped=5\nPASS passed function\ntests=1 passed=1 failed=0\n"]
+    for i in 0..from.len {
+        let n = swapped(source, from[i], to[i])
+        if n == 0 || !write(file, sourceBuf[0..n]) || !tested(compiler, changed, 0, runs[i]) {
+            eprintln("FAIL --changed after a change of {}", from[i])
+            return false
+        }
+        if !write(file, str.as_bytes(source)) || !tested(compiler, changed, 0, runs[i]) || !tested(compiler, changed, 0, idle) {
+            eprintln("FAIL --changed after the old text of {} came back", from[i])
+            return false
+        }
+    }
+    println("PASS kuda test --changed follows constants, package variables and function values")
     return true
 }
 

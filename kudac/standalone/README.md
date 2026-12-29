@@ -309,6 +309,7 @@ Both options print a count first, such as `selected=1 skipped=1`.
 `--changed` runs the tests whose code differs from the last time they passed. It keeps one line for each test in `.kuda/test-digests`, beside the tested file or inside the tested folder. A line is a digest of the test and of every function, type, constant and package variable that it reaches, also in imported packages of your project. Do not commit `.kuda/`.
 
 - A change of layout alone selects nothing.
+- A function name without `(` counts as a use of that function, also where a local variable has the same name. Such a test can run more often than it must, and never less often.
 - Every test runs if that file is missing or comes from another build of the compiler.
 - The digest covers source code and the pages of [`@mdpp_file`](#markdown-pages). If a test reads a file, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
 
