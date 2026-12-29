@@ -633,6 +633,54 @@ func Header(src: []u8, headersOff: usize, key: []u8) -> []u8 {
     return src[0..0]
 }
 
+// RequestHeader returns the trimmed value of the first header matching name
+// (ASCII case-insensitive) inside raw HTTP/1.1 request headers up to hdrEnd,
+// or none if absent. Mirrors std.https.ResponseHeader ergonomics for servers.
+func RequestHeader(wire: []u8, hdrEnd: usize, name: []u8) -> ?[]u8 {
+    if hdrEnd == 0 || hdrEnd > wire.len || name.len == 0 {
+        return none
+    }
+    let b = wire[0..hdrEnd]
+    var pos: usize = 0
+    var first = true
+    while pos < b.len {
+        var end = pos
+        while end < b.len && b[end] != B_CR && b[end] != B_LF {
+            end += 1
+        }
+        if end + 2 > b.len || b[end] != B_CR || b[end + 1] != B_LF {
+            break
+        }
+        let row = b[pos..end]
+        pos = end + 2
+        if first {
+            first = false
+            continue
+        }
+        if row.len == 0 {
+            break
+        }
+        let colon = findByte(row, 0, B_COLON)
+        if colon == 0 || colon == row.len || !eqFold(row[0..colon], name) {
+            continue
+        }
+        var from = colon + 1
+        var to = row.len
+        while from < to && isSpace(row[from]) {
+            from += 1
+        }
+        while to > from && isSpace(row[to - 1]) {
+            to -= 1
+        }
+        let val = row[from..to]
+        if !SafeValue(val) {
+            return none
+        }
+        return some(val)
+    }
+    return none
+}
+
 // AcceptsEncoding reports whether Accept-Encoding contains token enc (case-insensitive).
 func AcceptsEncoding(src: []u8, headersOff: usize, enc: []u8) -> bool {
     if enc.len == 0 {
@@ -1339,6 +1387,14 @@ func SendPlain(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool u
 
 func SendJSON(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw {
     return SendBytes(fd, status, b"application/json; charset=utf-8", extraHeaders, body)
+}
+
+func WriteJSON(fd: i32, status: usize, body: []u8) -> bool uses /net:rw {
+    return SendJSON(fd, status, b"", body)
+}
+
+func WriteText(fd: i32, status: usize, body: []u8) -> bool uses /net:rw {
+    return SendPlain(fd, status, b"", body)
 }
 
 func SendXML(fd: i32, status: usize, extraHeaders: []u8, body: []u8) -> bool uses /net:rw {
@@ -2133,4 +2189,60 @@ test "incremental responses ignore duplicate ranges and any If-Range" {
     let empty = Decode(0, b"GET /clip HTTP/1.1\r\nRange: bytes=2-4\r\nIf-Range:\r\n\r\n").val
     assert(BeginFile(&mut t, &empty, 10, b"audio/mpeg", b""))
     assert(t.status == 200 && t.first == 0 && t.end == 10)
+}
+
+test "RequestHeader looks up trimmed case-insensitive values" {
+    let raw: []u8 = b"GET /x HTTP/1.1\r\nHost: example.com\r\nX-Custom: \t hello world  \t\r\nX-Empty:   \r\n\r\nX-Body: no\r\n"
+    let hdrEnd: usize = 79
+    assert((RequestHeader(raw, raw.len, b"host") ?? b"").as_str() == "example.com")
+    assert((RequestHeader(raw, hdrEnd, b"x-custom") ?? b"").as_str() == "hello world")
+    assert((RequestHeader(raw, hdrEnd - 2, b"X-CUSTOM") ?? b"").as_str() == "hello world")
+    let emptyHdr = RequestHeader(raw, hdrEnd, b"x-empty")
+    assert(emptyHdr.is_some() && (emptyHdr ?? b"x").len == 0)
+    assert(RequestHeader(raw, hdrEnd, b"x-body").is_none())
+    assert(RequestHeader(raw, raw.len, b"x-body").is_none())
+    assert(RequestHeader(raw, hdrEnd, b"missing").is_none())
+    assert(RequestHeader(raw, hdrEnd, b"").is_none())
+    assert(RequestHeader(raw, raw.len + 1, b"host").is_none())
+}
+
+test "WriteJSON and WriteText send HTTP/1.1 responses" {
+    let l = Bind("127.0.0.1:0")?
+    defer l.Close()
+    var addrBuf: [32]u8
+    let port = l.LocalPort()?
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var rx: [1024]u8
+    let peer1 = net.dial(addr)?
+    defer net.close(peer1)
+    let srv1 = match l.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(srv1 >= 0)
+    assert(WriteJSON(srv1, 200, b"{\"ok\":true}"))
+    net.close(srv1)
+    let n1 = net.read_timeout(peer1, rx[..], 1000)?
+    let resp1 = rx[0..n1].as_str()
+    assert(resp1.contains("HTTP/1.1 200 OK\r\n"))
+    assert(resp1.contains("Content-Type: application/json; charset=utf-8\r\n"))
+    assert(resp1.contains("Content-Length: 11\r\n"))
+    assert(resp1.contains("Connection: close\r\n"))
+    assert(resp1.ends_with("\r\n\r\n{\"ok\":true}"))
+    let peer2 = net.dial(addr)?
+    defer net.close(peer2)
+    let srv2 = match l.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(srv2 >= 0)
+    assert(WriteText(srv2, 201, b"created"))
+    net.close(srv2)
+    let n2 = net.read_timeout(peer2, rx[..], 1000)?
+    let resp2 = rx[0..n2].as_str()
+    assert(resp2.contains("HTTP/1.1 201 Created\r\n"))
+    assert(resp2.contains("Content-Type: text/plain; charset=utf-8\r\n"))
+    assert(resp2.contains("Content-Length: 7\r\n"))
+    assert(resp2.contains("Connection: close\r\n"))
+    assert(resp2.ends_with("\r\n\r\ncreated"))
 }

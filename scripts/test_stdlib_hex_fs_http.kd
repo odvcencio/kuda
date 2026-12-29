@@ -1,0 +1,229 @@
+pkg main
+
+import (
+    std.hex
+    std.fs as stdfs
+    std.http
+)
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func joinPath(mut dst: []mut u8, dir: str, suffix: str) -> str {
+    var n = appendBytes(dst, 0, dir.bytes())
+    n = appendBytes(dst, n, suffix.bytes())
+    return dst[0..n].as_str()
+}
+
+func testHex() -> !void {
+    assert(hex.EncodedLen(0) == 0 && hex.EncodedLen(32) == 64)
+    assert(hex.DecodedLen(0) == 0 && hex.DecodedLen(64) == 32 && hex.DecodedLen(5) == 2)
+    var emptySrc: [0]u8
+    var emptyDst: [0]u8
+    var small: [3]u8
+    assert(hex.IsValid(emptySrc[..]))
+    assert(match hex.Encode(emptySrc[..], emptyDst[..]) {
+        Result.Ok(n) => n == 0,
+        _ => false,
+    })
+    assert(match hex.EncodeUpper(emptySrc[..], emptyDst[..]) {
+        Result.Ok(n) => n == 0,
+        _ => false,
+    })
+    assert(match hex.Decode(emptySrc[..], emptyDst[..]) {
+        Result.Ok(n) => n == 0,
+        _ => false,
+    })
+    let sample = b"\x00\x0f\x10\xab\xcd\xef\xff"
+    var lo: [14]u8
+    var up: [14]u8
+    var dec: [7]u8
+    let loLen = match hex.Encode(sample, lo[..]) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+    let upLen = match hex.EncodeUpper(sample, up[..]) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+    assert(loLen == 14 && lo[0..14].as_str() == "000f10abcdefff")
+    assert(upLen == 14 && up[0..14].as_str() == "000F10ABCDEFFF")
+    assert(hex.IsValid(lo[..]) && hex.IsValid(up[..]) && hex.IsValid(b"0aBcDeF9"))
+    assert(!hex.IsValid(b"0") && !hex.IsValid(b"0g") && !hex.IsValid(b"ZZ"))
+    let decLen = match hex.Decode(up[..], dec[..]) {
+        Result.Ok(n) => n,
+        _ => 0,
+    }
+    assert(decLen == sample.len)
+    for i in 0..sample.len {
+        assert(dec[i] == sample[i])
+    }
+    assert(match hex.Encode(b"ab", small[..]) {
+        hex.HexErr.BufferTooSmall => true,
+        _ => false,
+    })
+    assert(match hex.EncodeUpper(b"ab", small[..]) {
+        hex.HexErr.BufferTooSmall => true,
+        _ => false,
+    })
+    assert(match hex.Decode(b"00112233", small[..]) {
+        hex.HexErr.BufferTooSmall => true,
+        _ => false,
+    })
+    assert(match hex.Decode(b"abc", dec[..]) {
+        hex.HexErr.OddLength => true,
+        _ => false,
+    })
+    assert(match hex.Decode(b"0z", dec[..]) {
+        hex.HexErr.InvalidByte => true,
+        _ => false,
+    })
+}
+
+func testFsModes() -> !void uses /fs:rw, /rand:ro {
+    var dirBuf: [128]u8
+    let dir = stdfs.TempDir("kuda-hex-fs-http-", dirBuf[..])?
+    defer {
+        let _rm = stdfs.RemoveAll(dir)
+    }
+    var plainBuf: [192]u8
+    var execBuf: [192]u8
+    var copyPlainBuf: [192]u8
+    var copyExecBuf: [192]u8
+    var missBuf: [192]u8
+    let plain = joinPath(plainBuf[..], dir, "/plain.txt")
+    let execFile = joinPath(execBuf[..], dir, "/tool.bin")
+    let copyPlain = joinPath(copyPlainBuf[..], dir, "/plain-copy.txt")
+    let copyExec = joinPath(copyExecBuf[..], dir, "/tool-copy.bin")
+    let missing = joinPath(missBuf[..], dir, "/does-not-exist")
+    let _w1 = fs.write_file(plain, b"plain-data")?
+    fs.chmod(plain, 0o640)?
+    let _w2 = fs.write_file(execFile, b"exec-data")?
+    fs.chmod(execFile, 0o755)?
+    assert(stdfs.IsDir(dir))
+    assert(!stdfs.IsRegular(dir))
+    assert(!stdfs.IsExecutable(dir))
+    assert(!stdfs.IsDir(plain))
+    assert(stdfs.IsRegular(plain))
+    assert(!stdfs.IsExecutable(plain))
+    assert(!stdfs.IsDir(execFile))
+    assert(stdfs.IsRegular(execFile))
+    assert(stdfs.IsExecutable(execFile))
+    assert(!stdfs.IsDir(missing))
+    assert(!stdfs.IsRegular(missing))
+    assert(!stdfs.IsExecutable(missing))
+    let n1 = stdfs.CopyFilePreserveMode(plain, copyPlain)?
+    assert(n1 == 10u64)
+    assert((fs.mode(copyPlain)? & 0o7777) == 0o640)
+    assert(stdfs.IsRegular(copyPlain) && !stdfs.IsExecutable(copyPlain))
+    let n2 = stdfs.CopyFilePreserveMode(execFile, copyExec)?
+    assert(n2 == 9u64)
+    assert((fs.mode(copyExec)? & 0o7777) == 0o755)
+    assert(stdfs.IsRegular(copyExec) && stdfs.IsExecutable(copyExec))
+    let bad = stdfs.CopyFilePreserveMode(missing, copyPlain)
+    assert(bad.err != 0)
+    var readBuf: [32]u8
+    let gotLen = stdfs.ReadFileAll(copyExec, readBuf[..])?
+    assert(readBuf[0..gotLen].as_str() == "exec-data")
+}
+
+func readAll(fd: i32, mut dst: []mut u8) -> !usize uses /net:rw {
+    var total: usize = 0
+    while total < dst.len {
+        let n = net.read_timeout(fd, dst[total..dst.len], 1000)?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    return total
+}
+
+func testHttpHelpers() -> !void uses /net:rw {
+    let wire = b"POST /api/items HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: \t application/json  \t\r\nX-Empty:   \r\n\r\n{\"a\":1}"
+    let hdrEnd: usize = 96
+    assert((http.RequestHeader(wire, wire.len, b"host") ?? b"").as_str() == "127.0.0.1")
+    assert((http.RequestHeader(wire, hdrEnd, b"content-type") ?? b"").as_str() == "application/json")
+    assert((http.RequestHeader(wire, hdrEnd - 2, b"CONTENT-TYPE") ?? b"").as_str() == "application/json")
+    let emptyHdr = http.RequestHeader(wire, hdrEnd, b"x-empty")
+    assert(emptyHdr.is_some() && (emptyHdr ?? b"x").len == 0)
+    assert(http.RequestHeader(wire, hdrEnd, b"x-missing").is_none())
+    assert(http.RequestHeader(wire, 0, b"host").is_none())
+    assert(http.RequestHeader(wire, wire.len + 1, b"host").is_none())
+    let ln = http.Bind("127.0.0.1:0")?
+    defer ln.Close()
+    let port = ln.LocalPort()?
+    var addrBuf: [32]u8
+    let addr = format(addrBuf[..], "127.0.0.1:{port}") ?? ""
+    var rx: [1024]u8
+    let c1 = net.dial(addr)?
+    defer net.close(c1)
+    let s1 = match ln.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(s1 >= 0)
+    assert(http.WriteJSON(s1, 200, b"{\"status\":\"ok\"}"))
+    net.close(s1)
+    let n1 = readAll(c1, rx[..])?
+    let r1 = rx[0..n1].as_str()
+    assert(r1.contains("HTTP/1.1 200 OK\r\n"))
+    assert(r1.contains("Content-Type: application/json; charset=utf-8\r\n"))
+    assert(r1.contains("Content-Length: 15\r\n"))
+    assert(r1.contains("Connection: close\r\n"))
+    assert(r1.ends_with("\r\n\r\n{\"status\":\"ok\"}"))
+    let c2 = net.dial(addr)?
+    defer net.close(c2)
+    let s2 = match ln.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(s2 >= 0)
+    assert(http.WriteText(s2, 201, b"hello text"))
+    net.close(s2)
+    let n2 = readAll(c2, rx[..])?
+    let r2 = rx[0..n2].as_str()
+    assert(r2.contains("HTTP/1.1 201 Created\r\n"))
+    assert(r2.contains("Content-Type: text/plain; charset=utf-8\r\n"))
+    assert(r2.contains("Content-Length: 10\r\n"))
+    assert(r2.contains("Connection: close\r\n"))
+    assert(r2.ends_with("\r\n\r\nhello text"))
+    let c3 = net.dial(addr)?
+    defer net.close(c3)
+    let s3 = match ln.AcceptClient(1000) {
+        Result.Ok(fd) => fd,
+        _ => -1,
+    }
+    assert(s3 >= 0)
+    assert(http.WriteText(s3, 204, b""))
+    net.close(s3)
+    let n3 = readAll(c3, rx[..])?
+    let r3 = rx[0..n3].as_str()
+    assert(r3.contains("HTTP/1.1 204 No Content\r\n"))
+    assert(r3.contains("Content-Length: 0\r\n"))
+    assert(r3.ends_with("\r\n\r\n"))
+}
+
+func main() -> i32 uses /fs:rw, /rand:ro, /net:rw, /io/stdout:wo {
+    let h = testHex()
+    if h.err != 0 {
+        println("hex test err={}", h.err)
+        return h.err
+    }
+    let f = testFsModes()
+    if f.err != 0 {
+        println("fs mode test err={}", f.err)
+        return f.err
+    }
+    let p = testHttpHelpers()
+    if p.err != 0 {
+        println("http test err={}", p.err)
+        return p.err
+    }
+    println("OK: stdlib_hex_fs_http passed")
+    return 0
+}
