@@ -221,6 +221,9 @@ func sema_init_syms(blob: []u8) -> void {
     sema_if_sym = ast_find_sym(blob, "if_expr")
     sema_match_sym = ast_find_sym(blob, "match_expr")
     sema_match_arm_sym = ast_find_sym(blob, "match_arm")
+    sema_for_sym = ast_find_sym(blob, "for_stmt")
+    sema_while_sym = ast_find_sym(blob, "while_stmt")
+    sema_fail_sym = ast_find_sym(blob, "fail_stmt")
     sema_array_lit_sym = ast_find_sym(blob, "array_literal")
     g_sema_syms_ready = 1u32
 }
@@ -1267,8 +1270,8 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             }
             if current == g_sym_block {
                 let bparent = walk_parent()
-                if bparent == sema_if_sym || bparent == sema_match_arm_sym {
-                    sema_arm_finish(di)
+                if bparent == sema_if_sym || bparent == sema_match_arm_sym || bparent == sema_for_sym || bparent == sema_while_sym {
+                    sema_arm_finish()
                 }
                 for j in sema_call_scope[walk_depth]..sema_call_local_count {
                     if sema_owned[j] != 0 && sema_life[j] != 2 && !sema_deferred[j] {
@@ -1280,8 +1283,8 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                     sema_block_depth -= 1
                 }
             }
-            if current == sema_if_sym || current == sema_match_sym {
-                sema_branch_pop(di)
+            if current == sema_if_sym || current == sema_match_sym || current == sema_for_sym || current == sema_while_sym {
+                sema_branch_pop()
                 if sema_cond_depth > 0 {
                     sema_cond_depth -= 1
                 }
@@ -1374,13 +1377,19 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             sema_call_scope[walk_depth] = sema_call_local_count
             sema_block_depth += 1
             let bparent = walk_parent()
-            if bparent == sema_if_sym || bparent == sema_match_arm_sym {
-                sema_arm_begin(walk_start())
+            if bparent == sema_if_sym || bparent == sema_match_arm_sym || bparent == sema_for_sym || bparent == sema_while_sym {
+                sema_arm_begin()
             }
         }
-        if sym == sema_if_sym || sym == sema_match_sym {
+        if sym == sema_if_sym || sym == sema_match_sym || sym == sema_for_sym || sym == sema_while_sym {
             sema_branch_push(walk_start())
             sema_cond_depth += 1
+        }
+        if (sym == sema_return_sym || sym == sema_fail_sym) && sema_branch_sp > 0 {
+            let top = sema_branch_sp - 1
+            if sema_block_depth == sema_arm_block_depth[top] {
+                sema_arm_returned[top] = true
+            }
         }
         if sym == safety_arena_sym {
             sema_arena_scope[walk_depth] = sema_call_local_count
@@ -2095,6 +2104,8 @@ const (
     SEMA_BYTE_STAR: u8 = 42u8
     SEMA_BYTE_MINUS: u8 = 45u8
     SEMA_BYTE_DOT: u8 = 46u8
+    SEMA_BYTE_SLASH: u8 = 47u8
+    SEMA_BYTE_NL: u8 = 10u8
     SEMA_BYTE_ZERO: u8 = 48u8
     SEMA_BYTE_NINE: u8 = 57u8
     SEMA_BYTE_EQ: u8 = 61u8
@@ -2128,6 +2139,12 @@ var sema_if_sym: u32
 var sema_match_sym: u32
 
 var sema_match_arm_sym: u32
+
+var sema_for_sym: u32
+
+var sema_while_sym: u32
+
+var sema_fail_sym: u32
 
 var sema_array_lit_sym: u32
 
@@ -2173,6 +2190,10 @@ var sema_branch_arm_mark: [SEMA_MAX_BRANCH]usize
 var sema_branch_merge_mark: [SEMA_MAX_BRANCH]usize
 
 var sema_arm_cur_mark: [SEMA_MAX_BRANCH]usize
+
+var sema_arm_block_depth: [SEMA_MAX_BRANCH]u32
+
+var sema_arm_returned: [SEMA_MAX_BRANCH]bool
 
 var sema_arm_log: [SEMA_MAX_LOG]SemaStateSnap
 
@@ -2351,9 +2372,7 @@ func sema_type_scalar_elems(src: []u8, ty: ChildSpan) -> bool {
     guard src[p] == SEMA_BYTE_LBRACKET else {
         return false
     }
-    while p < ty.en && src[p] != SEMA_BYTE_RBRACKET {
-        p += 1
-    }
+    p = sema_skip_bracket(src, p + 1, ty.en)
     guard p < ty.en else {
         return false
     }
@@ -2399,14 +2418,19 @@ func sema_branch_push(at: u32) {
     sema_branch_arm_mark[sema_branch_sp] = sema_arm_log_len
     sema_branch_merge_mark[sema_branch_sp] = sema_merge_log_len
     sema_arm_cur_mark[sema_branch_sp] = sema_arm_log_len
+    sema_arm_block_depth[sema_branch_sp] = 0
+    sema_arm_returned[sema_branch_sp] = false
     sema_branch_sp += 1
 }
 
-func sema_arm_begin(at: u32) {
+func sema_arm_begin() {
     guard sema_branch_sp > 0 else {
         return
     }
-    sema_arm_cur_mark[sema_branch_sp - 1] = sema_arm_log_len
+    let top = sema_branch_sp - 1
+    sema_arm_cur_mark[top] = sema_arm_log_len
+    sema_arm_block_depth[top] = sema_block_depth
+    sema_arm_returned[top] = false
 }
 
 func sema_arm_touch(slot: usize, at: u32) {
@@ -2427,34 +2451,43 @@ func sema_arm_touch(slot: usize, at: u32) {
     sema_arm_log_len += 1
 }
 
-func sema_arm_finish(di: u32) {
+func sema_arm_finish() {
     guard sema_branch_sp > 0 else {
         return
     }
-    let mark = sema_arm_cur_mark[sema_branch_sp - 1]
+    let top = sema_branch_sp - 1
+    let mark = sema_arm_cur_mark[top]
+    let skip_merge = sema_arm_returned[top]
     for i in mark..sema_arm_log_len {
         let slot = sema_arm_log[i].slot
         if slot >= sema_call_local_count {
             continue
         }
-        if sema_merge_log_len >= SEMA_MAX_LOG {
-            sema_full(FULL_NEST, SEMA_MAX_LOG, sema_call_locals[slot].st)
-            return
+        if !skip_merge {
+            if sema_merge_log_len >= SEMA_MAX_LOG {
+                sema_full(FULL_NEST, SEMA_MAX_LOG, sema_call_locals[slot].st)
+                return
+            }
+            sema_merge_log[sema_merge_log_len] = sema_snap_local(slot)
+            sema_merge_log_len += 1
         }
-        sema_merge_log[sema_merge_log_len] = sema_snap_local(slot)
-        sema_merge_log_len += 1
         sema_restore_snap(sema_arm_log[i])
     }
     sema_arm_log_len = mark
+    sema_arm_returned[top] = false
 }
 
-func sema_branch_pop(di: u32) {
+func sema_branch_pop() {
     guard sema_branch_sp > 0 else {
         return
     }
     sema_branch_sp -= 1
     let merge_mark = sema_branch_merge_mark[sema_branch_sp]
-    for i in merge_mark..sema_merge_log_len {
+    let merge_end = sema_merge_log_len
+    // Restore the parent arm's undo log length BEFORE recording merged touches
+    // so parent snapshots are preserved instead of truncated.
+    sema_arm_log_len = sema_branch_arm_mark[sema_branch_sp]
+    for i in merge_mark..merge_end {
         let snap = sema_merge_log[i]
         let slot = snap.slot
         if slot >= sema_call_local_count {
@@ -2477,7 +2510,36 @@ func sema_branch_pop(di: u32) {
         }
     }
     sema_merge_log_len = merge_mark
-    sema_arm_log_len = sema_branch_arm_mark[sema_branch_sp]
+}
+
+func sema_skip_bracket(src: []u8, start: u32, end: u32) -> u32 {
+    var p = start
+    while p < end {
+        if src[p] == SEMA_BYTE_RBRACKET {
+            return p
+        }
+        if src[p] == SEMA_BYTE_SLASH && p + 1 < end && src[p + 1] == SEMA_BYTE_SLASH {
+            p += 2
+            while p < end && src[p] != SEMA_BYTE_NL {
+                p += 1
+            }
+            continue
+        }
+        if src[p] == SEMA_BYTE_SLASH && p + 1 < end && src[p + 1] == SEMA_BYTE_STAR {
+            p += 2
+            while p + 1 < end && !(src[p] == SEMA_BYTE_STAR && src[p + 1] == SEMA_BYTE_SLASH) {
+                p += 1
+            }
+            if p + 1 < end {
+                p += 2
+            } else {
+                p = end
+            }
+            continue
+        }
+        p += 1
+    }
+    return end
 }
 
 func sema_type_holds_borrow(src: []u8, ty: ChildSpan) -> bool {
@@ -2501,9 +2563,7 @@ func sema_type_holds_borrow(src: []u8, ty: ChildSpan) -> bool {
         }
         if c == SEMA_BYTE_LBRACKET {
             // Fixed array [N]T holds a borrow iff its element type T does (e.g. [1]&i32).
-            while p < ty.en && src[p] != SEMA_BYTE_RBRACKET {
-                p += 1
-            }
+            p = sema_skip_bracket(src, p + 1, ty.en)
             guard p < ty.en else {
                 return false
             }
