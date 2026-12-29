@@ -6,9 +6,10 @@ import kudac
 // signature. The header, the code, the literals and the entry are one
 // read-only segment. Variables and literal descriptors are zero-filled
 // memory without bytes in the file. libsystem.kd fills the segment with the
-// addresses of the functions of libSystem.
+// addresses of the imported functions.
 const (
     MachStart: usize = 1024
+    MachMetalStart: usize = 1280
     MachPage: usize = 16384
     // Address in memory minus link address: Base is linked at 4 GiB.
     MachShift: usize = 0xffc00000
@@ -19,7 +20,34 @@ const (
 )
 
 var commandAt: usize
+
 var commandCount: usize
+
+var machCode: usize
+
+// Reserve space before emitting any instructions. Main must grant GPU
+// access even when the call is inside an imported package. Test and
+// whole-package builds can reach it without a main capability list.
+// Only imports that survive code generation add load commands.
+func machCodeStart() -> usize {
+    if testing || wholePackage || wholeLibrary {
+        return MachMetalStart
+    }
+    for u in 1..unitCount + 1 {
+        if module[u] != root {
+            continue
+        }
+        for i in first[u]..last[u] {
+            if tokens[i].kind == 1 && tokens[i].word == "gpu" && tokens[i - 1].word == "/" && tokens[i + 1].word == ":" {
+                let mode = tokens[i + 2].word
+                if mode == "rw" || mode == "ctl" {
+                    return MachMetalStart
+                }
+            }
+        }
+    }
+    return MachStart
+}
 
 func putText16(at: usize, s: str) {
     for i, c in s {
@@ -39,12 +67,20 @@ func command(tag: usize, bytes: usize) -> usize {
     let size = align(bytes, 8)
     commandAt = at + size
     commandCount += 1
-    if commandAt > MachStart {
+    if commandAt > machCode {
         problem("load commands exceed the header")
     }
     patch(at, tag, 4)
     patch(at + 4, size, 4)
     return at
+}
+
+func loadDarwinLibrary(path: str) {
+    let lib = command(0xc, 24 + path.len + 1)
+    patch(lib + 8, 24, 4)
+    patch(lib + 16, 0x10000, 4)
+    patch(lib + 20, 0x10000, 4)
+    putText16(lib + 24, path)
 }
 
 struct Segment {
@@ -102,7 +138,7 @@ func finishMachO(entry: usize) {
     if end > image.len {
         full(pos, image.len, "bytes of machine code and data")
     }
-    for i in 0..MachStart {
+    for i in 0..machCode {
         image[i] = 0
     }
     for i in code..end {
@@ -121,7 +157,7 @@ func finishMachO(entry: usize) {
     segment(Segment.{ name: "__PAGEZERO", memory: base })
     // os_image_sum in runtime/darwin.kd reads the size of this segment.
     let textSection = segment(Segment.{ name: "__TEXT", address: base, memory: text, size: text, protection: 5, sections: 1 })
-    section(textSection, "__text", "__TEXT", base + MachStart, code - MachStart, MachStart, 2, 0x80000400)
+    section(textSection, "__text", "__TEXT", base + machCode, code - machCode, machCode, 2, 0x80000400)
     let words = segment(Segment.{ name: "__DATA_CONST", address: Imports + MachShift, memory: MachPage, offset: text, size: MachPage, protection: 3, sections: 1 })
     section(words, "__got", "__DATA_CONST", Imports + MachShift, importCount * 8, text, 3, 0)
     // SG_READ_ONLY: dyld takes away the right to write when it is done.
@@ -151,13 +187,14 @@ func finishMachO(entry: usize) {
     let start = command(0x80000028, 24)
     patch(start + 8, entry, 8)
     patch(start + 16, 0x1000000, 8)
-    let lib = command(0xc, 51)
-    patch(lib + 8, 24, 4)
-    patch(lib + 16, 0x10000, 4)
-    patch(lib + 20, 0x10000, 4)
-    putText16(lib + 24, "/usr/lib/libSystem.B.dylib")
+    loadDarwinLibrary("/usr/lib/libSystem.B.dylib")
+    if importsMetal() {
+        loadDarwinLibrary("/System/Library/Frameworks/Metal.framework/Versions/A/Metal")
+        loadDarwinLibrary("/usr/lib/libobjc.A.dylib")
+        loadDarwinLibrary("/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics")
+    }
     let uuid = command(0x1b, 24)
-    digest(MachStart, strings, uuid + 8, 4)
+    digest(machCode, strings, uuid + 8, 4)
     let sign = command(0x1d, 16)
     patch(sign + 8, signature, 4)
     patch(sign + 12, signSize, 4)

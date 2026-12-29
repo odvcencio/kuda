@@ -1,0 +1,306 @@
+pkg std.selena
+
+import (
+    std.json
+    std.wire
+)
+
+// Follow the document's own references. Comparing JSON text would miss
+// a valid-looking accessor pointing at another attribute or texture.
+func gltfField(obj: []u8, name: str) -> []u8 {
+    let span = json.Field(obj, name.bytes()) ?? json.JsonSpan.{  }
+    return obj[span.start..span.end]
+}
+
+func gltfItem(array: []u8, index: usize) -> []u8 {
+    var it = json.NewArrIter(array) ?? json.ArrIter.{  }
+    for i in 0..index {
+        let skipped = it.Next() ?? b""
+        if skipped.len == 0 {
+            return b""
+        }
+    }
+    return it.Next() ?? b""
+}
+
+func gltfInt(obj: []u8, field: str) -> usize {
+    return (json.ReadU64(gltfField(obj, field)) ?? 999999) as usize
+}
+
+// Verify both chunk envelopes and return the offset of the BIN payload.
+func gltfBinary(data: []u8) -> usize {
+    var r = wire.NewByteReader(data)
+    if wire.ReadU32LE(&mut r) != 0x46546c67 || wire.ReadU32LE(&mut r) != 2 || wire.ReadU32LE(&mut r) as usize != data.len {
+        return 0
+    }
+    let size = wire.ReadU32LE(&mut r) as usize
+    if size % 4 != 0 || size + 28 > data.len || wire.ReadU32LE(&mut r) != 0x4e4f534a {
+        return 0
+    }
+    let doc = data[20..20 + size]
+    let root = json.ReadValue(doc, 0) ?? json.JsonSpan.{  }
+    if root.end == 0 || size - root.end > 3 || gltfField(gltfField(doc, "asset"), "version") != b"\"2.0\"" {
+        return 0
+    }
+    for i in root.end..size {
+        if doc[i] != 32 {
+            return 0
+        }
+    }
+    r.pos = 20 + size
+    let bytes = wire.ReadU32LE(&mut r) as usize
+    if bytes % 4 != 0 || bytes + size + 28 != data.len || wire.ReadU32LE(&mut r) != 0x004e4942 {
+        return 0
+    }
+    let buffer = gltfItem(gltfField(doc, "buffers"), 0)
+    let used = gltfInt(buffer, "byteLength")
+    if used > bytes || bytes - used > 3 || gltfField(buffer, "uri").len != 0 {
+        return 0
+    }
+    for i in used..bytes {
+        if data[r.pos + i] != 0 {
+            return 0
+        }
+    }
+    return r.pos
+}
+
+func gltfView(doc: []u8, bin: []u8, owner: []u8) -> []u8 {
+    let view = gltfItem(gltfField(doc, "bufferViews"), gltfInt(owner, "bufferView"))
+    let start = (json.ReadU64(gltfField(view, "byteOffset")) ?? 0) as usize
+    let size = gltfInt(view, "byteLength")
+    let used = gltfInt(gltfItem(gltfField(doc, "buffers"), 0), "byteLength")
+    if gltfInt(view, "buffer") != 0 || start % 4 != 0 || start > used || size > used - start || used > bin.len {
+        return b""
+    }
+    let end = start + size
+    for i in end..((end + 3) / 4 * 4) {
+        if bin[i] != 0 {
+            return b""
+        }
+    }
+    return bin[start..end]
+}
+
+func gltfImage(doc: []u8, bin: []u8, slot: []u8) -> []u8 {
+    let texture = gltfItem(gltfField(doc, "textures"), gltfInt(slot, "index"))
+    let image = gltfItem(gltfField(doc, "images"), gltfInt(texture, "source"))
+    if gltfField(image, "mimeType") != b"\"image/png\"" || gltfField(image, "uri").len != 0 {
+        return b""
+    }
+    return gltfView(doc, bin, image)
+}
+
+test "GLB scene references recover metre positions, bounds, normals, UVs and both triangles" {
+    let positions = [Vec3.{ x: -123.456, y: -500.0, z: -125.0 }, Vec3.{ x: 1250.0, y: -500.0, z: -125.0 }, Vec3.{ x: 1250.0, y: 500.0, z: 625.0 }, Vec3.{ x: -123.456, y: 500.0, z: 625.0 }]
+    let n = Vec3.{ y: -3.0, z: 4.0 }
+    let normals = [n, n, Vec3.{ y: -3.0e250, z: 4.0e250 }, n]
+    let uv = [Vec3.{ x: -0.25 }, Vec3.{ x: 1.0 }, Vec3.{ x: 1.0, y: 1.0 }, Vec3.{ x: -0.25, y: 1.0, z: 42.0 }]
+    let indices = [0u32, 1, 2, 2, 3, 0]
+    let mesh = GlbMesh.{ positions: positions[..], normals: normals[..], texcoords: uv[..], indices: indices[..], metersPerUnit: 0.001, baseColor: Vec3.{ x: 0.5, y: 0.25, z: 1.0 }, metallic: 0.125, roughness: 0.75 }
+    var dst: [4096]u8
+    let size = GlbSize(&mesh)
+    assert(size > 0 && size < dst.len)
+    dst[size] = 91
+    assert(EncodeGlb(&mesh, dst[..]) == size && dst[size] == 91)
+    let data = dst[..size].as_bytes()
+    let offset = gltfBinary(data)
+    assert(offset > 0 && size - offset == 152)
+    let doc = data[20..offset - 8]
+    let bin = data[offset..]
+    let scene = gltfItem(gltfField(doc, "scenes"), gltfInt(doc, "scene"))
+    let node = gltfItem(gltfField(doc, "nodes"), (json.ReadU64(gltfItem(gltfField(scene, "nodes"), 0)) ?? 999) as usize)
+    let model = gltfItem(gltfField(doc, "meshes"), gltfInt(node, "mesh"))
+    let prim = gltfItem(gltfField(model, "primitives"), 0)
+    assert((json.ReadU64(gltfField(prim, "mode")) ?? 4) == 4)
+    let attrs = gltfField(prim, "attributes")
+    let accessors = gltfField(doc, "accessors")
+    let pos = gltfItem(accessors, gltfInt(attrs, "POSITION"))
+    let norm = gltfItem(accessors, gltfInt(attrs, "NORMAL"))
+    let tex = gltfItem(accessors, gltfInt(attrs, "TEXCOORD_0"))
+    let idx = gltfItem(accessors, gltfInt(prim, "indices"))
+    let attributes = [pos, norm, tex]
+    for attr in attributes {
+        assert(gltfInt(attr, "componentType") == 5126 && gltfInt(attr, "count") == 4)
+        assert((json.ReadU64(gltfField(attr, "byteOffset")) ?? 0) == 0)
+    }
+    assert(gltfField(pos, "type") == b"\"VEC3\"" && gltfField(norm, "type") == b"\"VEC3\"" && gltfField(tex, "type") == b"\"VEC2\"")
+    assert(gltfField(idx, "type") == b"\"SCALAR\"" && gltfInt(idx, "componentType") == 5125 && gltfInt(idx, "count") == 6)
+    assert((json.ReadU64(gltfField(idx, "byteOffset")) ?? 0) == 0)
+    let lo = [-0.123456f32, -0.5, -0.125]
+    let hi = [1.25f32, 0.5, 0.625]
+    for j in 0..3 {
+        assert((json.ReadF64(gltfItem(gltfField(pos, "min"), j)) ?? 99.0) as f32 == lo[j])
+        assert((json.ReadF64(gltfItem(gltfField(pos, "max"), j)) ?? 99.0) as f32 == hi[j])
+    }
+    var p = wire.NewByteReader(gltfView(doc, bin, pos))
+    var q = wire.NewByteReader(gltfView(doc, bin, norm))
+    var t = wire.NewByteReader(gltfView(doc, bin, tex))
+    var k = wire.NewByteReader(gltfView(doc, bin, idx))
+    assert(p.data.len == 48 && q.data.len == 48 && t.data.len == 32 && k.data.len == 24)
+    for i in 0..positions.len {
+        let v = positions[i]
+        assert(wire.ReadF32LE(&mut p) == (v.x * 0.001) as f32)
+        assert(wire.ReadF32LE(&mut p) == (v.y * 0.001) as f32)
+        assert(wire.ReadF32LE(&mut p) == (v.z * 0.001) as f32)
+        assert(wire.ReadF32LE(&mut q) == 0.0 && wire.ReadF32LE(&mut q) == -0.6f32 && wire.ReadF32LE(&mut q) == 0.8f32)
+        assert(wire.ReadF32LE(&mut t) == uv[i].x as f32 && wire.ReadF32LE(&mut t) == uv[i].y as f32)
+    }
+    for value in indices {
+        assert(wire.ReadU32LE(&mut k) == value)
+    }
+    let material = gltfItem(gltfField(doc, "materials"), gltfInt(prim, "material"))
+    let pbr = gltfField(material, "pbrMetallicRoughness")
+    let color = [0.5f64, 0.25, 1.0, 1.0]
+    for i in 0..4 {
+        assert((json.ReadF64(gltfItem(gltfField(pbr, "baseColorFactor"), i)) ?? - 1.0) == color[i])
+    }
+    assert((json.ReadF64(gltfField(pbr, "metallicFactor")) ?? - 1.0) == 0.125)
+    assert((json.ReadF64(gltfField(pbr, "roughnessFactor")) ?? - 1.0) == 0.75)
+    assert(gltfField(doc, "images").len == 0 && gltfField(doc, "textures").len == 0)
+}
+
+test "GLB PBR image references preserve PNG bytes and zero padding with sparse slots" {
+    let tri = [Vec3.{  }, Vec3.{ x: 1.0 }, Vec3.{ y: 1.0 }]
+    let n = Vec3.{ z: 1.0 }
+    let normals = [n, n, n]
+    let indices = [0u32, 1, 2]
+    let opts = FilmOptions.{ depth: 8 }
+    let red = [1.0f32, 0.0, 0.0]
+    let green = [0.0f32, 1.0, 0.0]
+    let blue = [0.25f32, 0.25, 1.0]
+    var base: [145]u8
+    var metal: [145]u8
+    var bump: [145]u8
+    assert(EncodePng(1, 1, opts, red[..], base[..]) == base.len)
+    assert(EncodePng(1, 1, opts, green[..], metal[..]) == metal.len)
+    assert(EncodePng(1, 1, opts, blue[..], bump[..]) == bump.len)
+    var mesh = GlbMesh.{ positions: tri[..], normals: normals[..], texcoords: tri[..], indices: indices[..], metersPerUnit: 1.0, normalPng: bump[..].as_bytes() }
+    let counts = [1usize, 3]
+    for count in counts {
+        if count == 3 {
+            mesh.baseColorPng = base[..].as_bytes()
+            mesh.metallicRoughnessPng = metal[..].as_bytes()
+        }
+        var dst: [4096]u8
+        for i in 0..dst.len {
+            dst[i] = 0xa5
+        }
+        let size = GlbSize(&mesh)
+        assert(size > 0 && size < dst.len && EncodeGlb(&mesh, dst[..size]) == size)
+        let data = dst[..size].as_bytes()
+        let offset = gltfBinary(data)
+        assert(offset > 0 && size - offset == 108 + count * 148)
+        let doc = data[20..offset - 8]
+        let bin = data[offset..]
+        let mat = gltfItem(gltfField(doc, "materials"), 0)
+        let pbr = gltfField(mat, "pbrMetallicRoughness")
+        assert(gltfInt(gltfItem(gltfField(doc, "buffers"), 0), "byteLength") == bin.len - 3)
+        assert(gltfImage(doc, bin, gltfField(mat, "normalTexture")) == mesh.normalPng)
+        assert(gltfItem(gltfField(doc, "images"), count).len == 0)
+        assert(gltfItem(gltfField(doc, "textures"), count).len == 0)
+        if count == 3 {
+            assert(gltfImage(doc, bin, gltfField(pbr, "baseColorTexture")) == mesh.baseColorPng)
+            assert(gltfImage(doc, bin, gltfField(pbr, "metallicRoughnessTexture")) == mesh.metallicRoughnessPng)
+        } else {
+            assert(gltfField(pbr, "baseColorTexture").len == 0 && gltfField(pbr, "metallicRoughnessTexture").len == 0)
+        }
+    }
+}
+
+func gltfRejected(mesh: &GlbMesh, capacity: usize) -> bool {
+    var dst: [4096]u8
+    for i in 0..dst.len {
+        dst[i] = 0xa5
+    }
+    if EncodeGlb(mesh, dst[..capacity]) != 0 {
+        return false
+    }
+    for byte in dst {
+        if byte != 0xa5 {
+            return false
+        }
+    }
+    return true
+}
+
+test "GLB rejects malformed geometry, material and images before publishing any bytes" {
+    let tri = [Vec3.{  }, Vec3.{ x: 1.0 }, Vec3.{ y: 1.0 }]
+    let n = Vec3.{ z: 1.0 }
+    let normals = [n, n, n]
+    let indices = [0u32, 1, 2]
+    let mesh = GlbMesh.{ positions: tri[..], normals: normals[..], indices: indices[..], metersPerUnit: 1.0 }
+    let size = GlbSize(&mesh)
+    assert(size > 0 && size < 4096 && gltfRejected(&mesh, size - 1))
+    var dst: [4096]u8
+    assert(EncodeGlb(&mesh, dst[..size]) == size)
+    let start = gltfBinary(dst[..size].as_bytes())
+    assert(start > 0 && size - start == 84)
+    assert(!dst[20..start - 8].as_str().contains("TEXCOORD_0"))
+    let nan = math.f64_from_bits(0x7ff8000000000000)
+    let bad = [Vec3.{ x: nan }, tri[1], tri[2]]
+    let duplicate = [0u32, 1, 1]
+    let outside = [0u32, 1, 3]
+    let white = [1.0f32, 1.0, 1.0]
+    var png: [146]u8
+    assert(EncodePng(1, 1, FilmOptions.{ depth: 8 }, white[..], png[..]) == 145)
+    var damaged = png
+    damaged[120] ^= 1
+    var m = mesh
+    m.positions = bad[..]
+    assert(gltfInvalid(&m))
+    m.positions = tri[..2]
+    assert(gltfInvalid(&m))
+    m = mesh
+    m.normals = normals[..2]
+    assert(gltfInvalid(&m))
+    m.normals = tri[..]
+    assert(gltfInvalid(&m))
+    m.normals = bad[..]
+    assert(gltfInvalid(&m))
+    m = mesh
+    m.texcoords = tri[..2]
+    assert(gltfInvalid(&m))
+    m.texcoords = bad[..]
+    assert(gltfInvalid(&m))
+    m = mesh
+    m.indices = indices[..2]
+    assert(gltfInvalid(&m))
+    m.indices = indices[..0]
+    assert(gltfInvalid(&m))
+    m.indices = duplicate[..]
+    assert(gltfInvalid(&m))
+    m.indices = outside[..]
+    assert(gltfInvalid(&m))
+    m = mesh
+    let scales = [0.0f64, -1.0, 1.0e100, 1.0e-100, nan]
+    for scale in scales {
+        m.metersPerUnit = scale
+        assert(gltfInvalid(&m))
+    }
+    m = mesh
+    m.baseColor.x = nan
+    assert(gltfInvalid(&m))
+    m = mesh
+    m.metallic = 1.1
+    assert(gltfInvalid(&m))
+    m = mesh
+    m.roughness = -0.1
+    assert(gltfInvalid(&m))
+    m = mesh
+    m.baseColorPng = png[..145].as_bytes()
+    assert(gltfInvalid(&m))
+    m.texcoords = tri[..]
+    m.baseColorPng = png[..140].as_bytes()
+    assert(gltfInvalid(&m))
+    m.baseColorPng = png[..145].as_bytes()
+    m.metallicRoughnessPng = damaged[..145].as_bytes()
+    assert(gltfInvalid(&m))
+    m.metallicRoughnessPng = png[..145].as_bytes()
+    m.normalPng = png[..].as_bytes()
+    assert(gltfInvalid(&m))
+}
+
+func gltfInvalid(mesh: &GlbMesh) -> bool {
+    return GlbSize(mesh) == 0 && gltfRejected(mesh, 4096)
+}

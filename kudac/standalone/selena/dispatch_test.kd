@@ -1,0 +1,104 @@
+pkg selena_compiler
+
+import std.text
+
+func noDispatch(d: &ComputeDispatch) -> bool {
+    if d.bindings != 0 || d.width != 0 || d.entryBytes != 0 {
+        return false
+    }
+    for i in 0..d.strides.len {
+        if d.strides[i] != 0 {
+            return false
+        }
+    }
+    for i in 0..d.entry.len {
+        if d.entry[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+test "dispatch owns its entry name and reflects aligned array strides" {
+    let src = """
+        compute {
+            @group(0) @binding(0) storage read a: []float;
+            @group(0) @binding(1) storage read b: []u32;
+            @group(0) @binding(2) storage read c: []i32;
+            @group(0) @binding(3) storage read d: []vec2;
+            @group(0) @binding(4) storage read e: []vec3;
+            @group(0) @binding(5) storage read f: []vec4;
+            @group(0) @binding(6) storage read g: []mat3;
+            @group(0) @binding(7) storage read_write h: []mat4;
+            @workgroup(64) kernel transform(gid: global_invocation_id) {}
+        }
+        """
+    var input: [1024]u8
+    for i in 0..src.len {
+        input[i] = src[i]
+    }
+    var out: ShaderOutput
+    assert(Compile(input[..src.len].as_str(), "", &mut out))
+    for i in 0..src.len {
+        input[i] = 0
+    }
+    assert(out.dispatch.entry[..out.dispatch.entryBytes].as_str() == "transform")
+    assert(out.dispatch.width == 64 && out.dispatch.bindings == 8)
+    let expected = [4usize, 4, 4, 8, 16, 16, 48, 64]
+    for i in 0..expected.len {
+        assert(out.dispatch.strides[i] == expected[i])
+    }
+    let metal = out.computeMetal[..out.kernelBytes].as_str()
+    assert(metal.contains("const device float3* e [[buffer(4)]]"))
+    assert(metal.contains("device float4x4* h [[buffer(7)]]"))
+    assert(metal.contains("constant uint& hLength [[buffer(15)]]"))
+    assert(Compile("compute { @group(0) @binding(0) storage read_write o: []vec3u; @workgroup(1) kernel k(g: global_invocation_id) {} }", "", &mut out))
+    assert(out.dispatch.entryBytes == 1 && out.dispatch.entry[1] == 0)
+    assert(out.dispatch.bindings == 1 && out.dispatch.strides[0] == 16 && out.dispatch.strides[7] == 0)
+    assert(!Compile("compute { @group(0) @binding(1) storage read_write o: []vec4; @workgroup(1) kernel k(g: global_invocation_id) {} }", "", &mut out))
+    assert(noDispatch(&out.dispatch))
+}
+
+test "non-runnable shaders still compile and clear dispatch metadata" {
+    var out: ShaderOutput
+    assert(Compile("compute { @group(0) @binding(0) storage read_write o: []f32; @workgroup(256) kernel fill(g: global_invocation_id) {} }", "", &mut out))
+    assert(out.dispatch.width == 256 && out.dispatch.strides[0] == 4)
+    assert(Compile("compute { @group(0) @binding(0) storage read a: []vec4; @group(0) @binding(1) storage read b: []vec4; @workgroup(8) kernel k(g: global_invocation_id) {} }", "", &mut out))
+    assert(noDispatch(&out.dispatch))
+    let inputs = ["storage read_write a: []vec4", "uniform a: vec4", "textureDepth2d depth", "storage read a: [3]vec4", "storage read a: vec4", "storage read a: []Record", "storage read a: []Unknown", "storage read a: []mat3x3f"]
+    for binding in inputs {
+        var buf: [512]u8
+        var src = text.NewStringBuilder(buf[..])
+        assert(src.Append("compute { struct Record { value: vec4; } @group(0) @binding(0) "))
+        assert(src.Append(binding))
+        assert(src.Append("; @group(0) @binding(1) storage read_write o: []vec4; @workgroup(8) kernel k(g: global_invocation_id) {} }"))
+        assert(Compile(src.String(), "", &mut out))
+        assert(out.computeBytes > 0 && out.kernelBytes > 0 && out.planBytes > 0)
+        assert(noDispatch(&out.dispatch))
+    }
+    assert(Compile("compute { @workgroup(1) kernel k(g: global_invocation_id) {} }", "", &mut out))
+    assert(noDispatch(&out.dispatch))
+    assert(Compile("compute { @group(0) @binding(0) storage read_write o: []f32; @workgroup(1) kernel k(g: global_invocation_id) {} @workgroup(8) kernel j(g: global_invocation_id) {} }", "", &mut out))
+    assert(noDispatch(&out.dispatch))
+    assert(Compile("compute { @group(0) @binding(0) storage read_write o: []f32; @workgroup(1) kernel k(g: global_invocation_id) {} } material A { surface(g) -> color { return vec3(0.5) } }", "", &mut out))
+    assert(out.renderBytes > 0 && noDispatch(&out.dispatch))
+}
+
+test "dispatch names must fit without truncation" {
+    var out: ShaderOutput
+    for n in 128..130 {
+        var buf: [512]u8
+        var src = text.NewStringBuilder(buf[..])
+        assert(src.Append("compute { @group(0) @binding(0) storage read_write o: []vec4; @workgroup(1) kernel "))
+        for i in 0..n {
+            assert(src.Append("z"))
+        }
+        assert(src.Append("(g: global_invocation_id) {} }"))
+        assert(Compile(src.String(), "", &mut out))
+        if n == 128 {
+            assert(out.dispatch.entryBytes == 128 && out.dispatch.entry[127] == 122)
+        } else {
+            assert(noDispatch(&out.dispatch))
+        }
+    }
+}

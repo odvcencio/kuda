@@ -19,7 +19,13 @@ var mirCopies: usize // a set
 
 var mirUsedRegs: usize
 
-var mirReg: [MirInsts]u8 // register plus 1, or 0
+var mirFpRegs: [16]usize // caller-saved FP registers in order of choice
+
+var mirFpCount: usize
+
+var mirReg: [MirInsts]u8 // GPR register plus 1, or 0
+
+var mirFpReg: [MirInsts]u8 // FP register plus 1, or 0
 
 var mirSpot: [MirInsts]usize // slot plus 1 of a value without a register
 
@@ -227,6 +233,7 @@ func mirNumberUses() {
         mirWish[i] = 0
         mirAsked[i] = 0
         mirReg[i] = 0
+        mirFpReg[i] = 0
         mirSpot[i] = 0
     }
     for k in 0..placed {
@@ -315,10 +322,10 @@ func mirIntervals() {
             }
             mirCallsTo[p / 2] = calls as u32
             mirCopiesTo[p / 2] = copies as u32
-            if insts[i].op == MCall {
+            if insts[i].op == MCall || insts[i].op == MAtomic {
                 calls += 1
             }
-            if insts[i].op == MSame || insts[i].op == MFill || (insts[i].op == MCopy || insts[i].op == MZero) && insts[i].n > 128 {
+            if insts[i].op == MSame || insts[i].op == MFill || insts[i].op == MMove || insts[i].op == MSum || (insts[i].op == MCopy || insts[i].op == MZero) && insts[i].n > 128 {
                 copies += 1
             }
             p += 2
@@ -411,6 +418,87 @@ var mirBucket: [81920]usize
 var mirSame: [MirInsts]usize
 
 var mirOwner: [32]usize
+
+var mirFpOwner: [32]usize
+
+func mirWantsFp(x: usize) -> bool {
+    let op = insts[x].op
+    return floating(insts[x].ty) && op != MParam && op != MCall && op != MBits && mirFpCount != 0
+}
+
+func mirFpFree(r: usize, x: usize) -> bool {
+    let y = mirFpOwner[r]
+    return y == 0 || mirDeath[y] <= mirBirth[x]
+}
+
+func mirFpGive(x: usize, r: usize) {
+    mirFpReg[x] = (r + 1) as u8
+    mirFpOwner[r] = x
+}
+
+func mirFpHinted(x: usize) -> usize {
+    var y = x
+    if insts[x].op != MPhi {
+        y = mirWish[x]
+        if y != 0 && mirFpReg[y] != 0 && mirFpFree(mirFpReg[y] as usize - 1, x) {
+            return mirFpReg[y] as usize
+        }
+    }
+    if y != 0 {
+        for k in insts[y].a..insts[y].a + insts[y].b {
+            let r = mirFpReg[mirArgs[k]] as usize
+            if r != 0 && mirFpFree(r - 1, x) {
+                return r
+            }
+        }
+    }
+    let op = insts[x].op
+    if op >= MAdd && op <= MDiv || op == MNeg {
+        let r = mirFpReg[insts[x].a] as usize
+        if r != 0 && mirFpFree(r - 1, x) {
+            return r
+        }
+    }
+    return 0
+}
+
+// Allocate caller-saved FP registers (xmm3..xmm15 / v3..v7,v16..v23).
+// Values live across a call spill to a slot; vector ops only use scratch 0..2.
+func mirFpPick(x: usize) -> bool {
+    let from = mirBirth[x]
+    let to = mirDeath[x]
+    if mirCallsTo[to / 2] > mirCallsTo[(from + 1) / 2] {
+        return false
+    }
+    let hint = mirFpHinted(x)
+    if hint != 0 {
+        mirFpGive(x, hint - 1)
+        return true
+    }
+    for i in 0..mirFpCount {
+        if mirFpFree(mirFpRegs[i], x) {
+            mirFpGive(x, mirFpRegs[i])
+            return true
+        }
+    }
+    var worst: usize = 0
+    for i in 0..mirFpCount {
+        let r = mirFpRegs[i]
+        let y = mirFpOwner[r]
+        if y == 0 || mirDeath[y] <= mirBirth[x] || mirFpReg[y] as usize != r + 1 {
+            continue
+        }
+        if worst == 0 || mirLess(y, mirFpOwner[worst - 1]) {
+            worst = r + 1
+        }
+    }
+    if worst == 0 || !mirLess(mirFpOwner[worst - 1], x) {
+        return false
+    }
+    mirFpReg[mirFpOwner[worst - 1]] = 0
+    mirFpGive(x, worst - 1)
+    return true
+}
 
 // The registers that value x cannot have, because something in its interval
 // changes them.
@@ -549,6 +637,7 @@ func mirScan() {
     mirUsedRegs = 0
     for r in 0..32 {
         mirOwner[r] = 0
+        mirFpOwner[r] = 0
     }
     // Sort by the first position.
     var last: usize = 0
@@ -582,13 +671,17 @@ func mirScan() {
         if mirUseCount[x] == 0 {
             continue
         }
-        mirPick(x)
+        if mirWantsFp(x) {
+            mirFpPick(x)
+        } else {
+            mirPick(x)
+        }
     }
     // A slot serves one value after the other.
     var spots: usize = 0
     for k in 0..total {
         let x = mirSortedValues[k]
-        if mirUseCount[x] == 0 || mirReg[x] != 0 {
+        if mirUseCount[x] == 0 || mirReg[x] != 0 || mirFpReg[x] != 0 {
             continue
         }
         var s: usize = 0

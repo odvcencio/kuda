@@ -1758,6 +1758,290 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:w
         }
         """
     verdict("regressions match direct path (shift wrap, str.eq order, 32 params)", save(regSrc, regCode) && compare(regSrc, false) == Matches && text() == "true 10 32 0 4\n")
+    // Float loops, IEEE-754 edge cases (-0.0, NaN, Inf, div-by-zero), FP regalloc
+    // across calls, vectorized byte/word copy, sum (incl. u32 wrap), and str.eq.
+    let fpVecSrc = cat(folder, "/fp_vec.kd")
+    let fpVecCode = """
+        pkg fpvec
+
+        func f64_loop(n: u64, x: f64, y: f64) -> f64 {
+            var acc: f64 = 0.0
+            for i in 0..n {
+                acc = (acc + x) * y - 0.5
+            }
+            return acc
+        }
+
+        func f32_loop(n: u64, x: f32, y: f32) -> f32 {
+            var acc: f32 = 1.0f32
+            for i in 0..n {
+                acc = acc + x * y
+            }
+            return acc
+        }
+
+        func f64_neg_fold() -> u64 {
+            let nz: f64 = -0.0
+            let pz: f64 = 0.0
+            let a = nz + pz
+            let b = nz + nz
+            let c = -pz
+            return math.f64_bits(a) ^ (math.f64_bits(b) >> 1) ^ (math.f64_bits(c) >> 2)
+        }
+
+        func f64_div_zero(x: f64, z: f64) -> u64 {
+            let inf = 1.0 / 0.0
+            let nan = 0.0 / 0.0
+            let d1 = x / z
+            var bits: u64 = 0
+            if nan == nan {
+                bits |= 1
+            }
+            if nan != nan {
+                bits |= 2
+            }
+            if nan < 1.0 {
+                bits |= 4
+            }
+            if math.f64_bits(inf) == 0x7ff0000000000000 {
+                bits |= 8
+            }
+            if math.f64_bits(d1) == 0x7ff0000000000000 {
+                bits |= 16
+            }
+            return bits
+        }
+
+        func fp_live_across_call(x: f64, y: f64) -> f64 {
+            let a = x * 2.0 + y
+            let b = f64_loop(3, x, 1.0)
+            return a + b
+        }
+
+        func fp_conv_mix(s: i64, u: u64, x: f64, y: f32) -> i64 {
+            let a = s as f64 + u as f64 + y as f64 + x
+            let b = a as f32
+            return (b as f64) as i64
+        }
+
+        func f64_lt(a: f64, b: f64) -> bool {
+            return a < b
+        }
+
+        func f64_le(a: f64, b: f64) -> bool {
+            return a <= b
+        }
+
+        func f64_gt(a: f64, b: f64) -> bool {
+            return a > b
+        }
+
+        func f64_ge(a: f64, b: f64) -> bool {
+            return a >= b
+        }
+
+        func f64_eq(a: f64, b: f64) -> bool {
+            return a == b
+        }
+
+        func f64_ne(a: f64, b: f64) -> bool {
+            return a != b
+        }
+
+        func f32_cmp_mask(a: f32, b: f32) -> u32 {
+            var m: u32 = 0
+            if a < b { m |= 1 }
+            if a <= b { m |= 2 }
+            if a > b { m |= 4 }
+            if a >= b { m |= 8 }
+            if a == b { m |= 16 }
+            if a != b { m |= 32 }
+            return m
+        }
+
+        func f64_cmp_mask(a: f64, b: f64) -> u64 {
+            var m: u64 = 0
+            if f64_lt(a, b) { m |= 1 }
+            if f64_le(a, b) { m |= 2 }
+            if f64_gt(a, b) { m |= 4 }
+            if f64_ge(a, b) { m |= 8 }
+            if f64_eq(a, b) { m |= 16 }
+            if f64_ne(a, b) { m |= 32 }
+            return m
+        }
+
+        func fp_live_across_sum_u32(src: []u32, x: f64, y: f64, z: f32) -> u64 {
+            let a = x * 1.5 + y
+            let b = y * 2.5 - x
+            let c = x + y * 0.25
+            let d = z * 3.0f32 + 1.5f32
+            let s = sum_u32(src)
+            return s + math.f64_bits(a + b + c) ^ math.f32_bits(d) as u64
+        }
+
+        func copy_u8(dst: []mut u8, src: []u8) {
+            for i in 0..src.len {
+                dst[i] = src[i]
+            }
+        }
+
+        func copy_u64(dst: []mut u64, src: []u64) {
+            for i in 0..src.len {
+                dst[i] = src[i]
+            }
+        }
+
+        func sum_u8(src: []u8) -> u64 {
+            var acc: u64 = 7
+            for i in 0..src.len {
+                acc += src[i] as u64
+            }
+            return acc
+        }
+
+        func sum_u32(src: []u32) -> u64 {
+            var acc: u64 = 0
+            for i in 0..src.len {
+                acc += src[i] as u64
+            }
+            return acc
+        }
+
+        func sum_u32_wrap(src: []u32) -> u32 {
+            var acc: u32 = 0
+            for i in 0..src.len {
+                acc += src[i]
+            }
+            return acc
+        }
+
+        func sum_u64(src: []u64) -> u64 {
+            var acc: u64 = 0
+            for i in 0..src.len {
+                acc += src[i]
+            }
+            return acc
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let fl = f64_loop(10, 1.5, 1.1)
+            let fl32 = f32_loop(20, 0.25f32, 2.0f32)
+            let live = fp_live_across_call(2.5, 4.0)
+            let cm = fp_conv_mix(-12, 30, 1.5, 2.5f32)
+            println("{} {} {} {} {} {}", math.f64_bits(fl), math.f32_bits(fl32), f64_neg_fold(), f64_div_zero(3.0, 0.0), math.f64_bits(live), cm)
+            var a: [48]u8
+            var b: [48]u8
+            for i in 0..48 {
+                a[i] = (i * 3 + 5) as u8
+            }
+            copy_u8(b[0..0], a[0..0])
+            copy_u8(b[0..1], a[0..1])
+            copy_u8(b[0..7], a[0..7])
+            copy_u8(b[0..8], a[0..8])
+            copy_u8(b[0..9], a[0..9])
+            copy_u8(b[0..15], a[0..15])
+            copy_u8(b[0..16], a[0..16])
+            copy_u8(b[0..17], a[0..17])
+            copy_u8(b[0..40], a[0..40])
+            var ok_copy = true
+            for i in 0..40 {
+                if b[i] != a[i] {
+                    ok_copy = false
+                }
+            }
+            var u64a: [10]u64
+            var u64b: [10]u64
+            for i in 0..10 {
+                u64a[i] = (i + 1) * 1000000000000
+            }
+            copy_u64(u64b, u64a)
+            var u32a: [11]u32
+            for i in 0..11 {
+                u32a[i] = (i + 1) as u32 * 1000000000u32
+            }
+            println("{} {} {} {} {} {} {} {} {} {}", ok_copy, u64b[0], u64b[9], sum_u8(b[0..0]), sum_u8(b[0..1]), sum_u8(b[0..15]), sum_u8(b[0..16]), sum_u8(b[0..17]), sum_u32(u32a), sum_u64(u64a))
+            println("{}", sum_u32_wrap(u32a))
+            let s9a = "123456789"
+            let s9b = "X23456789"
+            let s9c = "12345678X"
+            let s16a = "0123456789abcdef"
+            let s16b = "0123456789abcdeX"
+            let s33a = "0123456789abcdef0123456789abcdefQ"
+            let s33b = "0123456789abcdefX123456789abcdefQ"
+            let nan64 = 0.0 / 0.0
+            let nan32 = 0.0f32 / 0.0f32
+            println("{} {} {} {} {} {} {}", f64_cmp_mask(1.0, 2.0), f64_cmp_mask(2.0, 1.0), f64_cmp_mask(1.0, 1.0), f64_cmp_mask(nan64, 1.0), f64_cmp_mask(1.0, nan64), f64_cmp_mask(nan64, nan64), fp_live_across_sum_u32(u32a, 2.25, 3.5, 1.25f32))
+            println("{} {} {} {} {} {}", f32_cmp_mask(1.0f32, 2.0f32), f32_cmp_mask(2.0f32, 1.0f32), f32_cmp_mask(1.0f32, 1.0f32), f32_cmp_mask(nan32, 1.0f32), f32_cmp_mask(1.0f32, nan32), f32_cmp_mask(nan32, nan32))
+            println("{} {} {} {} {} {} {} {}", str.eq("", ""), str.eq(s9a, s9a), str.eq(s9a, s9b), str.eq(s9a, s9c), str.eq(s16a, s16a), str.eq(s16a, s16b), str.eq(s33a, s33a), str.eq(s33a, s33b))
+            return 0
+        }
+        """
+    verdict("float regalloc, IEEE-754 edges, and vectorized copy/sum/compare match direct path", save(fpVecSrc, fpVecCode) && compare(fpVecSrc, false) == Matches && compare(fpVecSrc, true) == Matches)
+    // Coverage for if-expressions, min/max (int + IEEE-754 NaN/-0.0), abs,
+    // round_even/floor/ceil/trunc/round, and all 6 atomic.* i64 ops on both
+    // amd64 (runtime) and arm64 (build+verify).
+    let covSrc = cat(folder, "/cov_ops.kd")
+    let covCode = """
+        pkg covops
+
+        var cell: i64 = 10
+
+        func choose_val(a: i64, b: i64, flag: bool) -> i64 {
+            let x = if flag { a + 1 } else if a > b { a } else { b - 1 }
+            return x
+        }
+
+        func choose_str(flag: bool) -> str {
+            return if flag { "yes" } else { "no" }
+        }
+
+        func test_bounds(a: i64, b: i64, u: u64, v: u64, fa: f64, fb: f64, f32a: f32, f32b: f32) -> u64 {
+            let mi = min(a, b)
+            let ma = max(a, b)
+            let mu = math.min(u, v)
+            let mv = math.max(u, v)
+            let fmi = math.min(fa, fb)
+            let fma = math.max(fa, fb)
+            let f32mi = min(f32a, f32b)
+            let f32ma = max(f32a, f32b)
+            return (mi as u64) ^ (ma as u64) ^ mu ^ mv ^ math.f64_bits(fmi) ^ math.f64_bits(fma) ^ (math.f32_bits(f32mi) as u64) ^ (math.f32_bits(f32ma) as u64)
+        }
+
+        func test_abs(si: i64, s8: i8, u: u32, fx: f64, fy: f32) -> u64 {
+            return (math.abs(si) as u64) + (math.abs(s8) as u64) + (math.abs(u) as u64) + math.f64_bits(math.abs(fx)) + (math.f32_bits(math.abs(fy)) as u64)
+        }
+
+        func test_round(fx: f64, fy: f32) -> u64 {
+            return math.f64_bits(math.round_even(fx)) ^ math.f64_bits(math.floor(fx)) ^ math.f64_bits(math.ceil(fx)) ^ math.f64_bits(math.trunc(fx)) ^ math.f64_bits(math.round(fx)) ^ (math.f32_bits(math.round_even(fy)) as u64)
+        }
+
+        func test_atomic(p: &mut i64, v: i64, keep: i64) -> i64 {
+            let l0 = atomic.load_i64(p)
+            atomic.store_i64(p, v)
+            let prev = atomic.xchg_i64(p, v + 5)
+            let oldAdd = atomic.add_i64(p, 7)
+            let oldSub = atomic.sub_i64(p, 3)
+            let ok1 = atomic.cas_i64(p, v + 9, 99)
+            let ok2 = atomic.cas_i64(p, v + 9, 77)
+            var bits: i64 = 0
+            if ok1 { bits |= 1 }
+            if ok2 { bits |= 2 }
+            return l0 + prev + oldAdd + oldSub + atomic.load_i64(p) + bits + keep
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let nan = 0.0 / 0.0
+            let nz = -0.0
+            let pz = 0.0
+            println("{} {} {} {}", choose_val(3, 8, true), choose_val(9, 4, false), choose_val(2, 7, false), choose_str(true))
+            println("{} {} {} {}", math.f64_bits(math.min(nz, pz)), math.f64_bits(math.max(nz, pz)), math.f64_bits(math.min(nan, 2.0)) == math.f64_bits(nan), math.f64_bits(math.max(2.0, nan)) == math.f64_bits(nan))
+            println("{} {} {}", test_bounds(-5, 9, 4, 20, -1.5, 2.5, 1.25f32, -0.5f32), test_abs(-42, -7i8, 9u32, -0.0, -3.5f32), test_round(2.5, 3.5f32))
+            println("{} {}", test_round(-2.5, -0.5f32), test_round(nan, 1.0f32 / 0.0f32))
+            println("{}", test_atomic(&mut cell, 20, 111))
+            return 0
+        }
+        """
+    verdict("if-expr, min/max, abs, round_even, and atomic.* match direct path", save(covSrc, covCode) && compare(covSrc, false) == Matches && compare(covSrc, true) == Matches)
     let scalarBin = cat(folder, "/reg-scalar")
     let scalarArgs: [7]str = ["build", "--mir", "--simd=scalar", "--proof-opt=off", "-o", scalarBin, regSrc]
     let scalarPrintArgs: [7]str = ["build", "--mir=print", "--simd=scalar", "--proof-opt=off", "-o", scalarBin, regSrc]

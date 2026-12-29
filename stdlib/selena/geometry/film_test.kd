@@ -14,13 +14,25 @@ func filmWord(data: []u8, offset: usize) -> u32 {
 // Independently decode the compressed stream with std.flate. Check
 // Adler-32 one byte at a time, including the leading filter per row.
 func filmUnpack(data: []u8, mut raw: []mut u8) -> bool {
-    guard data.len >= 142 && data[..8] == b"\x89PNG\r\n\x1a\n" else {
+    return filmCheckPng(data, raw, true)
+}
+
+func filmCheckPng(data: []u8, mut raw: []mut u8, color: bool) -> bool {
+    let framing = if color {
+        130usize
+    } else {
+        57usize
+    }
+    guard data.len >= framing + 12 && data[..8] == b"\x89PNG\r\n\x1a\n" else {
         return false
     }
     let names = ["IHDR", "gAMA", "cHRM", "sRGB", "IDAT", "IEND"]
-    let sizes = [13usize, 4, 32, 1, data.len - 130, 0]
+    let sizes = [13usize, 4, 32, 1, data.len - framing, 0]
     var pos: usize = 8
     for i in 0..names.len {
+        if !color && i >= 1 && i <= 3 {
+            continue
+        }
         let size = sizes[i]
         let crc = pos + 8 + size
         if filmWord(data, pos) as usize != size || data[pos + 4..pos + 8] != names[i].bytes() || filmWord(data, crc) != wire.Crc32Ieee(data[pos + 4..crc]) {
@@ -28,10 +40,13 @@ func filmUnpack(data: []u8, mut raw: []mut u8) -> bool {
         }
         pos = crc + 4
     }
-    if pos != data.len || filmWord(data, 41) != 45455 || data[101] != 0 || filmWord(data, pos - 4) != 0xae426082 {
+    if pos != data.len || filmWord(data, pos - 4) != 0xae426082 {
         return false
     }
-    let stream = data[114..pos - 16]
+    if color && (filmWord(data, 41) != 45455 || data[101] != 0) {
+        return false
+    }
+    let stream = data[framing - 16..pos - 16]
     if stream[..2] != b"\x78\x01" {
         return false
     }
@@ -58,6 +73,7 @@ test "PNG writes sRGB metadata and clamps linear RGB using the standard transfer
     assert(PngSize(2, 1, o) == 148)
     assert(EncodePng(2, 1, o, pixels[..], out[..]) == 148 && out[148] == 37)
     let data = out[..148].as_bytes()
+    assert(wire.Crc32Ieee(data) == 3719101055)
     assert(filmWord(data, 16) == 2 && filmWord(data, 20) == 1 && data[24] == 8 && data[25] == 2)
     let chroma = [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
     for i in 0..chroma.len {
@@ -69,6 +85,55 @@ test "PNG writes sRGB metadata and clamps linear RGB using the standard transfer
     assert(raw[..] == expected[..])
     out[121] ^= 1
     assert(!filmUnpack(out[..148].as_bytes(), raw[..]))
+}
+
+test "PNG material maps store normalized bytes and omit all color chunks" {
+    let o = FilmOptions.{ depth: 8, data: true }
+    let pixels = [0.5f32, 0.25, 1.0, -0.5, 0.75, 1.5]
+    var out: [76]u8
+    out[75] = 41
+    assert(PngSize(2, 1, o) == 75)
+    assert(EncodePng(2, 1, o, pixels[..], out[..]) == 75 && out[75] == 41)
+    let data = out[..75].as_bytes()
+    var raw: [7]u8
+    assert(data[24] == 8 && data[25] == 2 && data[37..41] == b"IDAT")
+    assert(filmCheckPng(data, raw[..], false))
+    let expected = [0u8, 128, 64, 255, 0, 191, 255]
+    assert(raw[..] == expected[..])
+}
+
+test "PNG data mode reverses ABGR to big-endian RGBA16 without modifying transparent pixels" {
+    let o = FilmOptions.{ depth: 16, data: true, alpha: true, reverse: true }
+    let pixels = [0.0f32, 1.0, 0.25, 0.5, 0.75, 0.0, 0.5, 0.125]
+    var out: [85]u8
+    assert(PngSize(2, 1, o) == out.len)
+    assert(EncodePng(2, 1, o, pixels[..], out[..]) == out.len)
+    var raw: [17]u8
+    assert(out[24] == 16 && out[25] == 6 && filmCheckPng(out[..].as_bytes(), raw[..], false))
+    let expected = [32768u16, 16384, 65535, 0, 8192, 32768, 0, 49151]
+    var r = wire.NewByteReader(raw[1..].as_bytes())
+    assert(raw[0] == 0)
+    for value in expected {
+        assert(wire.ReadU16BE(&mut r) == value)
+    }
+}
+
+test "PNG data mode rejects exposure, filmic transforms and short outputs before writing" {
+    var o = FilmOptions.{ depth: 8, data: true, filmic: true }
+    let pixels = [0.0f32, 0.5, 1.0]
+    var out: [72]u8
+    for i in 0..out.len {
+        out[i] = 29
+    }
+    assert(PngSize(1, 1, o) == 0 && EncodePng(1, 1, o, pixels[..], out[..]) == 0)
+    o.filmic = false
+    o.exposure = -0.25
+    assert(PngSize(1, 1, o) == 0 && EncodePng(1, 1, o, pixels[..], out[..]) == 0)
+    o.exposure = 0.0
+    assert(PngSize(1, 1, o) == 72 && EncodePng(1, 1, o, pixels[..], out[..71]) == 0)
+    for byte in out {
+        assert(byte == 29)
+    }
 }
 
 test "PNG preserves straight alpha and resolves the EXR master in ABGR order" {
