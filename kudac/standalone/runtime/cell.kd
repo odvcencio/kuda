@@ -185,6 +185,47 @@ func proc_cell_confine(rules: i32) -> !void {
     fs_close(rules)
 }
 
+const (
+    CellRlimitNproc: usize = 6
+    CellRlimitNofile: usize = 7
+    CellRlimitAs: usize = 9
+    // RLIMIT_NPROC is enforced per real UID across the entire host rather than
+    // per PID namespace, so keep headroom for busy hosts while still capping
+    // runaway forks.
+    CellLimitNproc: u64 = 4096
+    CellLimitNofile: u64 = 1024
+    CellLimitAs: u64 = 2147483648
+    CellTimedOut: i32 = 512
+)
+
+// Clamp one resource limit to at most ceiling without raising an existing hard limit.
+func cellClampLimit(resource: usize, ceiling: u64) -> i64 {
+    var lim: [2]u64
+    let got = sys(97, resource, (&lim[0]) as usize, 0, 0, 0, 0)
+    if got < 0 {
+        return got
+    }
+    if lim[0] > ceiling {
+        lim[0] = ceiling
+    }
+    if lim[1] > ceiling {
+        lim[1] = ceiling
+    }
+    return sys(160, resource, (&lim[0]) as usize, 0, 0, 0, 0)
+}
+
+func cellApplyLimits() -> i64 {
+    var rc = cellClampLimit(CellRlimitNofile, CellLimitNofile)
+    if rc < 0 {
+        return rc
+    }
+    rc = cellClampLimit(CellRlimitAs, CellLimitAs)
+    if rc < 0 {
+        return rc
+    }
+    return cellClampLimit(CellRlimitNproc, CellLimitNproc)
+}
+
 // Runs in the child. It returns only if the program did not start.
 func cellProgram(path: usize, c: &Command, keep: usize) -> i64 {
     // End with the parent. The holder below does this for a PID namespace.
@@ -217,6 +258,10 @@ func cellProgram(path: usize, c: &Command, keep: usize) -> i64 {
     if closed < 0 {
         return closed
     }
+    let limited = cellApplyLimits()
+    if limited < 0 {
+        return limited
+    }
     var empty: [1]usize
     var env = (&empty[0]) as usize
     if (keep & 2) != 0 {
@@ -225,10 +270,11 @@ func cellProgram(path: usize, c: &Command, keep: usize) -> i64 {
     return sys(59, path, (&c.argv[0]) as usize, env, 0, 0, 0)
 }
 
-// Start the program and wait for its end. The result is its status, or 256
-// and the number of the signal that ended it. keep is a sum: 1 if there is a
-// PID namespace, 2 to pass the environment and 4 to pass the standard input.
-func proc_cell_start(path: str, name: str, args: []str, keep: usize) -> !i32 {
+// Start the program and wait for its end. The result is its status, 256 plus
+// the signal number that ended it, or CellTimedOut (512) if timeout_ms > 0
+// elapsed before exit. keep is a sum: 1 if there is a PID namespace, 2 to pass
+// the environment and 4 to pass the standard input.
+func proc_cell_start(path: str, name: str, args: []str, keep: usize, timeout_ms: u64) -> !i32 {
     var b: [4096]u8
     let file = copyPath(path, b)?
     var c: Command
@@ -281,12 +327,48 @@ func proc_cell_start(path: str, name: str, args: []str, keep: usize) -> !i32 {
         fail 5
     }
     var status: i32
-    var rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
-    while rc == -4 {
-        rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
-    }
-    if rc < 0 {
-        fail(0 - rc) as i32
+    if timeout_ms == 0 {
+        var rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+        while rc == -4 {
+            rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+        }
+        if rc < 0 {
+            fail(0 - rc) as i32
+        }
+    } else {
+        let deadline = clock_mono_ns() + timeout_ms * 1000000
+        var done = false
+        while !done {
+            let rc = sys(61, pid as usize, (&status) as usize, 1, 0, 0, 0)
+            if rc == -4 {
+                continue
+            }
+            if rc < 0 {
+                fs_close(life[1])
+                if holder > 0 {
+                    while sys(61, holder as usize, 0, 0, 0, 0, 0) == -4 {}
+                }
+                fail(0 - rc) as i32
+            }
+            if rc > 0 {
+                done = true
+            } else {
+                let now = clock_mono_ns()
+                if now >= deadline {
+                    cancelChild(pid as usize)
+                    fs_close(life[1])
+                    if holder > 0 {
+                        while sys(61, holder as usize, 0, 0, 0, 0, 0) == -4 {}
+                    }
+                    return CellTimedOut
+                }
+                var wait_ms: usize = ((deadline - now + 999999) / 1000000) as usize
+                if wait_ms > 10 {
+                    wait_ms = 10
+                }
+                sys(7, 0, 0, wait_ms, 0, 0, 0)
+            }
+        }
     }
     // Wait until the namespace is gone, with everything that is still in it.
     fs_close(life[1])
