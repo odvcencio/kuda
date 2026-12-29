@@ -1,0 +1,503 @@
+#!/usr/bin/env -S kuda run
+
+// Machine-code @constant_time verification tests:
+//   - positive checks on branchless code, power-of-two shifts/masks, stdlib/aead.kd,
+//     stdlib/x25519.kd across linux/amd64, linux/arm64, and darwin/arm64
+//   - negative fail-closed checks catching hardware div/idiv/udiv/sdiv,
+//     secret-dependent conditional branches/loops/match/short-circuit,
+//     secret-indexed table lookups/slices, loop-carried taint, and transitive callees
+//   - @assert_fact(constant_time == true/false) enforcement
+//   - multi-caller taint precision
+//   - zero-byte machine-code invariance when @constant_time is added
+var pool: [4194304]u8
+
+var used: usize
+
+var image: [1048576]u8
+
+var imageSize: usize
+
+var output: [1048576]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func load(name: str) -> bool uses /fs:ro {
+    imageSize = 0
+    let file = fs.open_ro(path(name))
+    if file.err != 0 {
+        return false
+    }
+    while imageSize < image.len {
+        let part = fs.pread(file.val, imageSize as u64, image[imageSize..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        imageSize += part.val
+    }
+    fs.close(file.val)
+    return imageSize > 0 && imageSize < image.len
+}
+
+func has(hay: str, needle: str) -> bool {
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        if hay[i..i + needle.len].as_str() == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func kuda(args: []str) -> i32 uses /proc:exec {
+    var all: [16]str
+    all[0] = "-i"
+    all[1] = "PATH="
+    all[2] = compiler
+    for i, a in args {
+        all[3 + i] = a
+    }
+    return run("/usr/bin/env", all[0..3 + args.len])
+}
+
+func check(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        eprintln("FAIL {}: {}", name, detail)
+    }
+}
+
+func buildCase(name: str, source: str, extra: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path(name)
+    let src = cat(out, ".kd")
+    fs.unlink(out)
+    fs.unlink(cat(out, ".facts.json"))
+    if !save(src, source) {
+        return -1
+    }
+    if extra.len == 0 {
+        let args: [5]str = ["build", "--facts", "-o", out, src]
+        return kuda(args[0..5])
+    }
+    let args: [6]str = ["build", "--facts", extra, "-o", out, src]
+    return kuda(args[0..6])
+}
+
+func factsCase(name: str, source: str, extra: str) -> i32 uses /proc:exec, /fs:rw {
+    let src = path(cat(name, ".kd"))
+    if !save(src, source) {
+        return -1
+    }
+    if extra.len == 0 {
+        let args: [4]str = ["facts", "--all", "--json", src]
+        return kuda(args[0..4])
+    }
+    let args: [5]str = ["facts", extra, "--all", "--json", src]
+    return kuda(args[0..5])
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_constant_time.kd <kuda-bin>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = "/tmp/kuda-ct-test"
+    let mkArgs: [3]str = ["/bin/mkdir", "-p", folder]
+    let _mk = run(mkArgs[0], mkArgs[0..3])
+    // 1. Positive: branchless select, public-length eq, unsigned pow2 shift/mask.
+    let goodSrc = """
+        pkg main
+
+        @constant_time
+        func ctSelect(mask: u64, a: u64, b: u64) -> u64 {
+            return (a & mask) | (b & ~mask)
+        }
+
+        @constant_time
+        func ctEq(a: []u8, b: []u8) -> bool {
+            guard a.len == b.len else {
+                return false
+            }
+            var diff: u8 = 0
+            for i in 0..a.len {
+                diff |= a[i] ^ b[i]
+            }
+            return diff == 0
+        }
+
+        @constant_time
+        func ctPow2(x: u64) -> u64 {
+            return (x / 64) + (x % 4)
+        }
+
+        @assert_fact(constant_time == true)
+        func assertedGood(x: u64, y: u64) -> u64 {
+            return (x ^ y) + (x & y)
+        }
+
+        @assert_fact(constant_time == false)
+        func assertedBranch(c: u64, a: u64, b: u64) -> u64 {
+            if c != 0 {
+                return a
+            }
+            return b
+        }
+
+        func main() -> i32 {
+            let a: [4]u8 = [1, 2, 3, 4]
+            let b: [4]u8 = [1, 2, 3, 4]
+            if ctSelect(0, 1, 2) == 2 && ctEq(a[..], b[..]) && ctPow2(67) == 4 && assertedGood(1, 2) == 3 && assertedBranch(1, 5, 6) == 5 {
+                return 0
+            }
+            return 1
+        }
+        """
+    let rcGood = buildCase("good", goodSrc, "")
+    let okGoodJson = load("good.facts.json")
+    let goodFacts = if okGoodJson {
+        image[0..imageSize].as_str()
+    } else {
+        ""
+    }
+    check("good amd64 build passes", rcGood == 0 && okGoodJson && has(goodFacts, "\"name\": \"main.ctSelect\"") && has(goodFacts, "\"constant_time\": true") && has(goodFacts, "\"constant_time\": false"), text())
+    // Cross-build good case for linux/arm64.
+    let rcGoodArm = buildCase("good_arm", goodSrc, "--platform=linux/arm64")
+    check("good arm64 build passes", rcGoodArm == 0 && load("good_arm.facts.json"), text())
+    // 2. Zero-byte invariance: adding @constant_time emits identical machine bytes.
+    let invPlain = """
+        pkg main
+        func sel(mask: u64, a: u64, b: u64) -> u64 {
+            return (a & mask) | (b & ~mask)
+        }
+        func main() -> i32 {
+            if sel(0xffffffffffffffff, 7, 9) == 7 {
+                return 0
+            }
+            return 1
+        }
+        """
+    let invCt = """
+        pkg main
+        @constant_time
+        func sel(mask: u64, a: u64, b: u64) -> u64 {
+            return (a & mask) | (b & ~mask)
+        }
+        func main() -> i32 {
+            if sel(0xffffffffffffffff, 7, 9) == 7 {
+                return 0
+            }
+            return 1
+        }
+        """
+    let rcP = buildCase("inv_plain", invPlain, "")
+    let okP = load("inv_plain")
+    var plainBytes: [131072]u8
+    var plainLen = imageSize
+    if okP && plainLen <= plainBytes.len {
+        for i in 0..plainLen {
+            plainBytes[i] = image[i]
+        }
+    }
+    let rcC = buildCase("inv_ct", invCt, "")
+    let okC = load("inv_ct")
+    var sameBin = rcP == 0 && rcC == 0 && okP && okC && plainLen == imageSize && plainLen <= plainBytes.len
+    if sameBin {
+        for i in 0..plainLen {
+            if plainBytes[i] != image[i] {
+                sameBin = false
+                break
+            }
+        }
+    }
+    check("zero-byte invariance with @constant_time", sameBin, "binary bytes differ")
+    // 3. Real crypto stdlib modules on linux/amd64, linux/arm64, darwin/arm64.
+    let aeadAmd: [4]str = ["facts", "--all", "--json", "stdlib/aead.kd"]
+    let rcAeadAmd = kuda(aeadAmd[0..4])
+    check("stdlib/aead.kd amd64 passes and flags Open", rcAeadAmd == 0 && has(text(), "\"aead.ChaCha20Block\"") && has(text(), "\"aead.Open\"") && has(text(), "secret-dependent conditional branch at stdlib/aead.kd:360:5"), text())
+    let aeadArm: [5]str = ["facts", "--platform=linux/arm64", "--all", "--json", "stdlib/aead.kd"]
+    check("stdlib/aead.kd linux/arm64 passes", kuda(aeadArm[0..5]) == 0, text())
+    let aeadDarwin: [5]str = ["facts", "--platform=darwin/arm64", "--all", "--json", "stdlib/aead.kd"]
+    check("stdlib/aead.kd darwin/arm64 passes", kuda(aeadDarwin[0..5]) == 0, text())
+    let xAmd: [4]str = ["facts", "--all", "--json", "stdlib/x25519.kd"]
+    let rcXAmd = kuda(xAmd[0..4])
+    check("stdlib/x25519.kd amd64 all constant_time true", rcXAmd == 0 && !has(text(), "\"constant_time\": false"), text())
+    let xArm: [5]str = ["facts", "--platform=linux/arm64", "--all", "--json", "stdlib/x25519.kd"]
+    let rcXArm = kuda(xArm[0..5])
+    check("stdlib/x25519.kd linux/arm64 all constant_time true", rcXArm == 0 && !has(text(), "\"constant_time\": false"), text())
+    let xDarwin: [5]str = ["facts", "--platform=darwin/arm64", "--all", "--json", "stdlib/x25519.kd"]
+    let rcXDarwin = kuda(xDarwin[0..5])
+    check("stdlib/x25519.kd darwin/arm64 all constant_time true", rcXDarwin == 0 && !has(text(), "\"constant_time\": false"), text())
+    // 4. Negative: unsigned hardware div / mod on amd64 and arm64.
+    let divSrc = """
+        pkg bad
+        @constant_time
+        func badDiv(a: u64, b: u64) -> u64 {
+            return a / b
+        }
+        func main() -> i32 {
+            return badDiv(10, 3) as i32
+        }
+        """
+    let rcDivBuild = buildCase("bad_div", divSrc, "")
+    check("amd64 div fails closed in build", rcDivBuild != 0 && has(text(), "KD4401") && has(text(), "variable-latency div") && !fs.exists(path("bad_div")), text())
+    let rcDivFacts = factsCase("bad_div_f", divSrc, "")
+    check("amd64 div emits constant_time false in facts", rcDivFacts != 0 && has(text(), "\"constant_time\": false") && has(text(), "variable-latency div"), text())
+    let rcUdivArm = factsCase("bad_udiv_arm", divSrc, "--platform=linux/arm64")
+    check("arm64 udiv caught in cross-build", rcUdivArm != 0 && has(text(), "variable-latency udiv") && has(text(), "(arm64)"), text())
+    let modSrc = """
+        pkg bad
+        @constant_time
+        func badMod(a: u64, b: u64) -> u64 {
+            return a % b
+        }
+        """
+    let rcMod = factsCase("bad_mod", modSrc, "")
+    check("amd64 rem caught as div", rcMod != 0 && has(text(), "variable-latency div"), text())
+    let constDivSrc = """
+        pkg bad
+        @constant_time
+        func badConstDiv(a: u64) -> u64 {
+            return a / 3
+        }
+        """
+    let rcConstDiv = factsCase("bad_cdiv", constDivSrc, "")
+    check("non-pow2 constant div caught", rcConstDiv != 0 && has(text(), "variable-latency div"), text())
+    // 5. Negative: signed hardware idiv / sdiv.
+    let idivSrc = """
+        pkg bad
+        @constant_time
+        func badIdiv(a: i64, b: i64) -> i64 {
+            return a / b
+        }
+        """
+    let rcIdiv = factsCase("bad_idiv", idivSrc, "")
+    check("amd64 idiv caught", rcIdiv != 0 && has(text(), "variable-latency idiv"), text())
+    let rcSdiv = factsCase("bad_sdiv", idivSrc, "--platform=linux/arm64")
+    check("arm64 sdiv caught", rcSdiv != 0 && has(text(), "variable-latency sdiv"), text())
+    let signedPow2Src = """
+        pkg bad
+        @constant_time
+        func badSignedPow2(a: i64) -> i64 {
+            return a / 4
+        }
+        """
+    let rcSignedPow2 = factsCase("bad_spow2", signedPow2Src, "")
+    check("signed pow2 div caught as idiv", rcSignedPow2 != 0 && has(text(), "variable-latency idiv"), text())
+    // 6. Negative: secret conditional branches (if, short-circuit, match, loop bound).
+    let brSrc = """
+        pkg bad
+        @constant_time
+        func badBranch(secret: u64, a: u64, b: u64) -> u64 {
+            if secret != 0 {
+                return a
+            }
+            return b
+        }
+        func main() -> i32 {
+            return badBranch(1, 2, 3) as i32
+        }
+        """
+    let rcBrBuild = buildCase("bad_br", brSrc, "")
+    check("secret if branch fails closed", rcBrBuild != 0 && has(text(), "KD4401") && has(text(), "secret-dependent conditional branch") && !fs.exists(path("bad_br")), text())
+    let scSrc = """
+        pkg bad
+        @constant_time
+        func badShortCircuit(secret: u64, pub: u64) -> bool {
+            return secret != 0 && pub != 0
+        }
+        """
+    let rcSc = factsCase("bad_sc", scSrc, "")
+    check("secret short-circuit && caught", rcSc != 0 && has(text(), "secret-dependent conditional branch"), text())
+    let matchSrc = """
+        pkg bad
+        @constant_time
+        func badMatch(secret: u64) -> u64 {
+            return match secret {
+                0 => 1,
+                _ => 2,
+            }
+        }
+        """
+    let rcMatch = factsCase("bad_match", matchSrc, "")
+    check("secret inline match caught", rcMatch != 0 && has(text(), "secret-dependent conditional branch"), text())
+    let loopSrc = """
+        pkg bad
+        @constant_time
+        func badLoop(secret: usize) -> usize {
+            var acc: usize = 0
+            for i in 0..secret {
+                acc += i
+            }
+            return acc
+        }
+        """
+    let rcLoop = factsCase("bad_loop", loopSrc, "")
+    check("secret loop bound caught", rcLoop != 0 && has(text(), "secret-dependent conditional branch"), text())
+    // 7. Negative: secret-indexed table lookup, slice bound, and loop-carried taint.
+    let tblSrc = """
+        pkg bad
+        @constant_time
+        func badLookup(tbl: []u8, secret: usize) -> u8 {
+            return tbl[secret]
+        }
+        func main() -> i32 {
+            let t: [4]u8 = [1, 2, 3, 4]
+            return badLookup(t[..], 2) as i32
+        }
+        """
+    let rcTbl = buildCase("bad_tbl", tblSrc, "")
+    check("secret table index fails closed", rcTbl != 0 && has(text(), "KD4401") && has(text(), "secret-dependent memory access") && !fs.exists(path("bad_tbl")), text())
+    let slSrc = """
+        pkg bad
+        @constant_time
+        func badSlice(tbl: []u8, secret: usize) -> u8 {
+            let s = tbl[0..secret]
+            return s[0]
+        }
+        """
+    let rcSl = factsCase("bad_sl", slSrc, "")
+    check("secret slice bound caught", rcSl != 0 && has(text(), "secret-dependent memory access"), text())
+    let lcSrc = """
+        pkg bad
+        @constant_time
+        func badLoopCarry(tbl: []u8, secret: usize) -> u8 {
+            var idx: usize = 0
+            var prev: usize = 0
+            for _i in 0..3 {
+                idx = prev
+                prev = secret
+            }
+            return tbl[idx]
+        }
+        """
+    let rcLc = factsCase("bad_lc", lcSrc, "")
+    check("loop-carried secret table index caught", rcLc != 0 && has(text(), "secret-dependent memory access"), text())
+    // 8. Negative: transitive callee div and callee secret branch.
+    let calDivSrc = """
+        pkg bad
+        func helperDiv(x: u64) -> u64 {
+            var acc = x
+            for _i in 0..2 {
+                acc = acc / 3 + 1
+            }
+            return acc
+        }
+        @constant_time
+        func caller(x: u64) -> u64 {
+            return helperDiv(x)
+        }
+        """
+    let rcCalDiv = factsCase("bad_cal_div", calDivSrc, "")
+    check("transitive callee div caught", rcCalDiv != 0 && has(text(), "calls non-constant-time function bad.helperDiv") && has(text(), "variable-latency div"), text())
+    let calBrSrc = """
+        pkg bad
+        func helperBr(flag: u64, x: u64) -> u64 {
+            if flag != 0 {
+                return x
+            }
+            return 0
+        }
+        @constant_time
+        func caller(secret: u64) -> u64 {
+            return helperBr(secret, 1)
+        }
+        """
+    let rcCalBr = factsCase("bad_cal_br", calBrSrc, "")
+    check("transitive callee secret branch caught", rcCalBr != 0 && has(text(), "calls non-constant-time function bad.helperBr") && has(text(), "secret-dependent conditional branch"), text())
+    // 9. Multi-caller precision: passing public 0 to flag parameter passes!
+    let precSrc = """
+        pkg good
+        func helperBr(flag: u64, x: u64) -> u64 {
+            if flag != 0 {
+                return x
+            }
+            return 0
+        }
+        @constant_time
+        func callerOk(secret: u64) -> u64 {
+            return helperBr(0, secret)
+        }
+        """
+    let rcPrec = factsCase("good_prec", precSrc, "")
+    check("partial-mask callee precision passes", rcPrec == 0 && has(text(), "\"name\": \"good.callerOk\"") && has(text(), "\"constant_time\": true") && has(text(), "\"name\": \"good.helperBr\""), text())
+    // 10. @assert_fact(constant_time == true) fails closed with KD3403.
+    let afSrc = """
+        pkg bad
+        @assert_fact(constant_time == true)
+        func badAssert(secret: u64) -> u64 {
+            if secret != 0 {
+                return 1
+            }
+            return 0
+        }
+        func main() -> i32 {
+            return badAssert(1) as i32
+        }
+        """
+    let rcAf = buildCase("bad_af", afSrc, "")
+    check("@assert_fact(constant_time == true) fails closed", rcAf != 0 && has(text(), "KD3403") && !fs.exists(path("bad_af")), text())
+    // 11. @constant_time on non-function rejected with KD4401.
+    let nfSrc = """
+        pkg bad
+        @constant_time
+        struct Foo {
+            x: u64,
+        }
+        """
+    let rcNf = factsCase("bad_nf", nfSrc, "")
+    check("@constant_time on struct rejected", rcNf != 0 && has(text(), "KD4401 @constant_time applies only to functions"), text())
+    let rmArgs: [3]str = ["/bin/rm", "-rf", folder]
+    let _rm = run(rmArgs[0], rmArgs[0..3])
+    println("TOTAL: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

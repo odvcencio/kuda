@@ -1,0 +1,1565 @@
+pkg main
+
+// Machine-code-verified @constant_time auditing for linux/amd64, linux/arm64,
+// and darwin/arm64.
+//
+// Two layers combine to verify each function:
+//   1. Exact machine-code scanning of image[funcs[f].offset..pc] (before fault
+//      stubs are appended) catches every emitted variable-latency hardware
+//      division/remainder instruction (div/idiv on x86-64, udiv/sdiv on ARM64)
+//      and records conditional-branch and register-indexed memory counts.
+//   2. Fixed-point taint analysis over the function body and its resolved
+//      callees rejects secret-dependent conditional branches (if/while/guard/
+//      match/assert/loop bounds/short-circuit &&, ||) and secret-dependent
+//      array/slice indexing or slicing, while treating .len fields and
+//      compile-time/loop-bound indices as public.
+//
+// Recording these facts changes zero bytes of emitted machine code.
+const (
+    CtPass: u8 = 0
+    CtFailDiv: u8 = 1
+    CtFailBranch: u8 = 2
+    CtFailIndex: u8 = 3
+    CtFailCallee: u8 = 4
+    CtFailUnknown: u8 = 5
+    CtAllParams: usize = 0xffffffff
+    CtMaxTaint: usize = 256
+    CtMaxScopes: usize = 8
+)
+
+var ctCodeStart: [32768]usize
+
+var ctCodeEnd: [32768]usize
+
+var ctDivCount: [32768]usize
+
+var ctDivKind: [32768]u8 // 0=none, 1=div, 2=idiv, 3=udiv, 4=sdiv
+
+var ctDivOff: [32768]usize
+
+var ctJccCount: [32768]usize
+
+var ctIdxMemCount: [32768]usize
+
+var ctFailKind: [32768]u8
+
+var ctFailOff: [32768]usize
+
+var ctFailCallee: [32768]usize
+
+var ctFailCalleeKind: [32768]u8
+
+var ctFailCalleeOff: [32768]usize
+
+var ctFailCalleeTok: [32768]usize
+
+var ctFailToken: [32768]usize
+
+var ctCheckedAll: [32768]bool
+
+var ctHasAttr: bool
+
+var ctHasUserAttr: bool
+
+var ctExpandedDone: bool
+
+var ctSavedCalled: [32768]bool
+
+var ctSavedDivC: [32768]usize
+
+var ctSavedDivK: [32768]u8
+
+var ctSavedDivO: [32768]usize
+
+var ctSavedJcc: [32768]usize
+
+var ctSavedMem: [32768]usize
+
+var ctSavedUnk: [32768]bool
+
+var ctSavedUnkO: [32768]usize
+
+var ctSavedUnkB: [32768]u8
+
+var ctMeasured: [32768]bool
+
+var ctDirty: bool
+
+// Per-function taint workspace during analysis.
+var ctTaintWord: [CtMaxTaint]str
+
+var ctTaintCount: usize
+
+var ctTaintHit: u8
+
+var ctTaintTok: usize
+
+var ctTaintCallee: usize
+
+var ctTaintCalleeKind: u8
+
+var ctTaintCalleeOff: usize
+
+var ctTaintCalleeTok: usize
+
+var ctDepth: usize
+
+var ctVisiting: [32768]bool
+
+var ctCurFn: usize
+
+var ctCallMask: [32768]usize
+
+var ctCallMaskReady: bool
+
+var ctUnknownOff: [32768]usize
+
+var ctUnknownByte: [32768]u8
+
+var ctUnknownSeen: [32768]bool
+
+var ctReasonBuf: [1024]u8
+
+// Called from index.kd scanDecl when @constant_time is parsed.
+func noteConstantTime() {
+    ctHasAttr = true
+    if !trusted[tokens[pos].unit] {
+        ctHasUserAttr = true
+    }
+}
+
+func constantTimeAt(d: usize) -> usize {
+    for at in decls[d].attr..decls[d].name {
+        if tokens[at].kind == 0 && tokens[at].word == "@" && tokens[at + 1].word == "constant_time" {
+            return at + 1
+        }
+    }
+    return 0
+}
+
+func ctDivMnemonic(kind: u8) -> str {
+    if kind == 1 {
+        return "div"
+    }
+    if kind == 2 {
+        return "idiv"
+    }
+    if kind == 3 {
+        return "udiv"
+    }
+    if kind == 4 {
+        return "sdiv"
+    }
+    return "div"
+}
+
+func ctArchName() -> str {
+    if arm64 {
+        return "arm64"
+    }
+    return "amd64"
+}
+
+// --- Layer 1: machine-code instruction audit ---
+// Called from noteFunction(f) right after emission and before fault stubs.
+// Reads only image[funcs[f].offset..pc]; changes zero compiler state.
+func ctAuditMachine(f: usize) {
+    ctDirty = true
+    ctDivCount[f] = 0
+    ctDivKind[f] = 0
+    ctDivOff[f] = 0
+    ctJccCount[f] = 0
+    ctIdxMemCount[f] = 0
+    ctUnknownOff[f] = 0
+    ctUnknownByte[f] = 0
+    ctUnknownSeen[f] = false
+    ctFailKind[f] = CtPass
+    ctFailOff[f] = 0
+    ctFailCallee[f] = 0
+    ctFailCalleeKind[f] = CtPass
+    ctFailCalleeOff[f] = 0
+    ctFailCalleeTok[f] = 0
+    ctFailToken[f] = 0
+    ctCheckedAll[f] = false
+    if f == 0 || funcs[f].offset == 0 || pc <= funcs[f].offset {
+        ctCodeStart[f] = 0
+        ctCodeEnd[f] = 0
+        return
+    }
+    let start = funcs[f].offset
+    let end = pc
+    ctCodeStart[f] = start
+    ctCodeEnd[f] = end
+    if arm64 {
+        ctScanArm64(f, start, end)
+    } else {
+        ctScanX86(f, start, end)
+    }
+}
+
+func ctScanArm64(f: usize, start: usize, end: usize) {
+    var p = start
+    while p + 4 <= end {
+        let ins = (image[p] as usize) | ((image[p + 1] as usize) << 8) | ((image[p + 2] as usize) << 16) | ((image[p + 3] as usize) << 24)
+        // ARMv8 Data-processing (2 source): UDIV/SDIV (32-bit W and 64-bit X).
+        // UDIV: sf 0 0 11010110 Rm 000010 Rn Rd (0x1AC00800 / 0x9AC00800)
+        // SDIV: sf 0 0 11010110 Rm 000011 Rn Rd (0x1AC00C00 / 0x9AC00C00)
+        if (ins & 0x7fe0f800) == 0x1ac00800 {
+            if ctDivCount[f] == 0 {
+                ctDivOff[f] = p - start
+                if (ins & 0x0400) == 0 {
+                    ctDivKind[f] = 3
+                } else {
+                    ctDivKind[f] = 4
+                }
+            }
+            ctDivCount[f] += 1
+        }
+        // Conditional branches: B.cond, CBZ/CBNZ, TBZ/TBNZ.
+        if (ins & 0xff000010) == 0x54000000 || (ins & 0x7e000000) == 0x34000000 || (ins & 0x7e000000) == 0x36000000 {
+            ctJccCount[f] += 1
+        }
+        // Register-indexed LDR/STR (register offset).
+        if (ins & 0x3b200c00) == 0x38200800 {
+            ctIdxMemCount[f] += 1
+        }
+        p += 4
+    }
+}
+
+func ctX86Modrm(f: usize, p: usize, end: usize, addr67: bool) -> usize {
+    if p >= end {
+        return end + 1
+    }
+    let modrm = image[p] as usize
+    var q = p + 1
+    let md = (modrm >> 6) & 3
+    let rm = modrm & 7
+    if md == 3 {
+        return q
+    }
+    if addr67 {
+        if rm == 4 {
+            if q >= end {
+                return end + 1
+            }
+            let sib = image[q] as usize
+            q += 1
+            if ((sib >> 3) & 7) != 4 {
+                ctIdxMemCount[f] += 1
+            }
+            if md == 0 && (sib & 7) == 5 {
+                q += 4
+            }
+        } else if md == 0 && rm == 5 {
+            q += 4
+        }
+    } else {
+        if rm == 4 {
+            if q >= end {
+                return end + 1
+            }
+            let sib = image[q] as usize
+            q += 1
+            if ((sib >> 3) & 7) != 4 {
+                ctIdxMemCount[f] += 1
+            }
+            if md == 0 && (sib & 7) == 5 {
+                q += 4
+            }
+        } else if md == 0 && rm == 5 {
+            q += 4
+        }
+    }
+    if md == 1 {
+        q += 1
+    } else if md == 2 {
+        q += 4
+    }
+    return q
+}
+
+func ctIsPrefix(b: usize) -> bool {
+    return b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 || b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65
+}
+
+func ctOp1HasModrm(op: usize) -> bool {
+    if op <= 0x3b {
+        let low = op & 7
+        return low <= 3
+    }
+    if op == 0x63 || op == 0x69 || op == 0x6b {
+        return true
+    }
+    if op >= 0x80 && op <= 0x8f {
+        return true
+    }
+    if op == 0xc0 || op == 0xc1 || op == 0xc6 || op == 0xc7 {
+        return true
+    }
+    if op >= 0xd0 && op <= 0xd3 {
+        return true
+    }
+    if op >= 0xd8 && op <= 0xdf {
+        return true
+    }
+    if op == 0xf6 || op == 0xf7 || op == 0xfe || op == 0xff {
+        return true
+    }
+    return false
+}
+
+func ctOp1ImmSize(op: usize, op66: bool, rexW: bool, addr67: bool) -> usize {
+    if op <= 0x3c {
+        let low = op & 7
+        if low == 4 {
+            return 1
+        }
+        if low == 5 {
+            if op66 && !rexW {
+                return 2
+            }
+            return 4
+        }
+        return 0
+    }
+    if op == 0x68 {
+        if op66 && !rexW {
+            return 2
+        }
+        return 4
+    }
+    if op == 0x69 {
+        if op66 && !rexW {
+            return 2
+        }
+        return 4
+    }
+    if op == 0x6a || op == 0x6b {
+        return 1
+    }
+    if op >= 0x70 && op <= 0x7f {
+        return 1
+    }
+    if op == 0x80 || op == 0x82 || op == 0x83 || op == 0xc0 || op == 0xc1 || op == 0xc6 || op == 0xcd {
+        return 1
+    }
+    if op == 0x81 || op == 0xc7 {
+        if op66 && !rexW {
+            return 2
+        }
+        return 4
+    }
+    if op >= 0xa0 && op <= 0xa3 {
+        if addr67 {
+            return 4
+        }
+        return 8
+    }
+    if op == 0xa8 {
+        return 1
+    }
+    if op == 0xa9 {
+        if op66 && !rexW {
+            return 2
+        }
+        return 4
+    }
+    if op >= 0xb0 && op <= 0xb7 {
+        return 1
+    }
+    if op >= 0xb8 && op <= 0xbf {
+        if rexW {
+            return 8
+        }
+        if op66 {
+            return 2
+        }
+        return 4
+    }
+    if op == 0xc2 || op == 0xca {
+        return 2
+    }
+    if (op >= 0xe0 && op <= 0xe7) || op == 0xeb {
+        return 1
+    }
+    if op == 0xe8 || op == 0xe9 {
+        return 4
+    }
+    return 0
+}
+
+func ctScanX86(f: usize, start: usize, end: usize) {
+    var p = start
+    while p < end {
+        let insStart = p
+        var op66 = false
+        var addr67 = false
+        var rexW = false
+        while p < end && ctIsPrefix(image[p] as usize) {
+            let b = image[p] as usize
+            if b == 0x66 {
+                op66 = true
+            } else if b == 0x67 {
+                addr67 = true
+            }
+            p += 1
+        }
+        if p >= end {
+            break
+        }
+        if (image[p] as usize) >= 0x40 && (image[p] as usize) <= 0x4f {
+            rexW = ((image[p] as usize) & 0x08) != 0
+            p += 1
+        }
+        if p >= end {
+            break
+        }
+        let op = image[p] as usize
+        p += 1
+        if op == 0x0f {
+            if p >= end {
+                break
+            }
+            let op2 = image[p] as usize
+            p += 1
+            if op2 == 0x38 {
+                if p >= end {
+                    break
+                }
+                p += 1
+                p = ctX86Modrm(f, p, end, addr67)
+            } else if op2 == 0x3a {
+                if p >= end {
+                    break
+                }
+                p += 1
+                p = ctX86Modrm(f, p, end, addr67) + 1
+            } else if op2 >= 0x80 && op2 <= 0x8f {
+                ctJccCount[f] += 1
+                p += 4
+            } else if op2 == 0x05 || op2 == 0x0b || op2 == 0x0e || op2 == 0x31 || op2 == 0x77 || op2 == 0xa2 || (op2 >= 0xc8 && op2 <= 0xcf) {
+                // no ModRM, no imm
+            } else {
+                p = ctX86Modrm(f, p, end, addr67)
+                if (op2 >= 0x70 && op2 <= 0x73) || op2 == 0xa4 || op2 == 0xac || op2 == 0xba || op2 == 0xc2 || (op2 >= 0xc4 && op2 <= 0xc6) {
+                    p += 1
+                }
+            }
+        } else if op == 0xf6 || op == 0xf7 {
+            if p >= end {
+                break
+            }
+            let modrm = image[p] as usize
+            let reg = (modrm >> 3) & 7
+            p = ctX86Modrm(f, p, end, addr67)
+            if reg == 6 || reg == 7 {
+                if ctDivCount[f] == 0 {
+                    ctDivOff[f] = insStart - start
+                    if reg == 6 {
+                        ctDivKind[f] = 1
+                    } else {
+                        ctDivKind[f] = 2
+                    }
+                }
+                ctDivCount[f] += 1
+            } else if reg <= 1 {
+                if op == 0xf6 {
+                    p += 1
+                } else if op66 && !rexW {
+                    p += 2
+                } else {
+                    p += 4
+                }
+            }
+        } else {
+            if (op >= 0x70 && op <= 0x7f) || (op >= 0xe0 && op <= 0xe3) {
+                ctJccCount[f] += 1
+            }
+            if ctOp1HasModrm(op) {
+                p = ctX86Modrm(f, p, end, addr67)
+            }
+            let imm = ctOp1ImmSize(op, op66, rexW, addr67)
+            p += imm
+            if p <= insStart || p > end {
+                if !ctUnknownSeen[f] && p > end {
+                    ctUnknownSeen[f] = true
+                    ctUnknownOff[f] = insStart - start
+                    ctUnknownByte[f] = op as u8
+                }
+                break
+            }
+        }
+        if p <= insStart || p > end {
+            if !ctUnknownSeen[f] && p > end {
+                ctUnknownSeen[f] = true
+                ctUnknownOff[f] = insStart - start
+                ctUnknownByte[f] = op as u8
+            }
+            break
+        }
+    }
+}
+
+// --- Layer 2: source/taint analysis correlated with emitted functions ---
+func ctTaintHas(name: str) -> bool {
+    for i in 0..ctTaintCount {
+        if ctTaintWord[i] == name {
+            return true
+        }
+    }
+    return false
+}
+
+func ctTaintAdd(name: str) -> bool {
+    if name == "" || name == "_" || ctTaintHas(name) {
+        return false
+    }
+    if ctTaintCount < CtMaxTaint {
+        ctTaintWord[ctTaintCount] = name
+        ctTaintCount += 1
+        return true
+    }
+    return false
+}
+
+func ctTaintDel(name: str) {
+    var i: usize = 0
+    while i < ctTaintCount {
+        if ctTaintWord[i] == name {
+            ctTaintCount -= 1
+            ctTaintWord[i] = ctTaintWord[ctTaintCount]
+            return
+        }
+        i += 1
+    }
+}
+
+func ctHit(kind: u8, tok: usize) {
+    if ctTaintHit == CtPass {
+        ctTaintHit = kind
+        ctTaintTok = tok
+    }
+}
+
+func ctSkipExprToken(i: usize, end: usize) -> usize {
+    let w = tokens[i].word
+    if tokens[i].kind == 0 && (w == "(" || w == "[" || w == "{") {
+        let mate = tokens[i].mate
+        if mate > i && mate < end {
+            return mate + 1
+        }
+    }
+    return i + 1
+}
+
+// Match a call name written before '(' at token open against f's direct callees.
+func ctFindCallee(f: usize, callStart: usize, open: usize) -> usize {
+    let lastTok = open - 1
+    if lastTok < callStart || tokens[lastTok].kind != 1 {
+        return 0
+    }
+    let calleeName = tokens[lastTok].word
+    var pkgOrRecv = ""
+    if lastTok >= callStart + 2 && tokens[lastTok - 1].word == "." && tokens[lastTok - 2].kind == 1 {
+        pkgOrRecv = tokens[lastTok - 2].word
+    }
+    var found: usize = 0
+    for j in stackStart[f]..stackEnd[f] {
+        let g = linkTo[j]
+        if g == 0 || g == f {
+            continue
+        }
+        let gd = funcs[g].decl
+        if tokens[decls[gd].name].word != calleeName {
+            continue
+        }
+        if pkgOrRecv != "" {
+            let pName = tokens[packages[decls[gd].ns]].word
+            if pName == pkgOrRecv {
+                return g
+            }
+            if decls[gd].receiver != 0 && ownerName(gd) == pkgOrRecv {
+                return g
+            }
+            if found == 0 {
+                found = g
+            }
+        } else {
+            if decls[gd].ns == decls[funcs[f].decl].ns {
+                return g
+            }
+            if found == 0 {
+                found = g
+            }
+        }
+    }
+    return found
+}
+
+func ctIsBuiltinAssert(i: usize) -> bool {
+    return tokens[i].kind == 1 && (tokens[i].word == "assert" || tokens[i].word == "assert_eq" || tokens[i].word == "assert_ne")
+}
+
+func ctIsStructLit(open: usize) -> bool {
+    return open >= 2 && tokens[open].word == "{" && tokens[open - 1].word == "."
+}
+
+func ctIsControlWord(w: str) -> bool {
+    return w == "if" || w == "else" || w == "while" || w == "for" || w == "match" || w == "guard" || w == "return" || w == "break" || w == "continue" || w == "let" || w == "var"
+}
+
+// Evaluate whether tokens[start..end] yields a tainted value, checking any
+// nested array/slice indices, short-circuit && / ||, inline if expressions,
+// and direct function calls.
+func ctExprTainted(start: usize, end: usize, checkCalls: bool) -> bool {
+    if start >= end {
+        return false
+    }
+    var tainted = false
+    var i = start
+    while i < end {
+        let tok = tokens[i]
+        let w = tok.word
+        if tok.kind == 0 && w == ";" {
+            break
+        }
+        // Inline `if cond { a } else { b }` expression.
+        if tok.kind == 1 && w == "if" {
+            var j = i + 1
+            while j < end && tokens[j].word != "{" {
+                j = ctSkipExprToken(j, end)
+            }
+            if ctExprTainted(i + 1, j, checkCalls) {
+                ctHit(CtFailBranch, i)
+            }
+            if j < end && tokens[j].word == "{" && tokens[j].mate < end {
+                let thenEnd = tokens[j].mate
+                if ctExprTainted(j + 1, thenEnd, checkCalls) {
+                    tainted = true
+                }
+                i = thenEnd + 1
+                if i < end && tokens[i].kind == 1 && tokens[i].word == "else" {
+                    i += 1
+                    if i < end && tokens[i].word == "{" && tokens[i].mate < end {
+                        let elseEnd = tokens[i].mate
+                        if ctExprTainted(i + 1, elseEnd, checkCalls) {
+                            tainted = true
+                        }
+                        i = elseEnd + 1
+                    }
+                }
+                continue
+            }
+            i = j + 1
+            continue
+        }
+        // Inline `match expr { pat => val, ... }` expression.
+        if tok.kind == 1 && w == "match" {
+            var j = i + 1
+            while j < end && !(tokens[j].kind == 0 && tokens[j].word == "{" && !ctIsStructLit(j)) {
+                j = ctSkipExprToken(j, end)
+            }
+            if ctExprTainted(i + 1, j, checkCalls) {
+                ctHit(CtFailBranch, i)
+            }
+            if j < end && tokens[j].word == "{" && tokens[j].mate < end {
+                let close = tokens[j].mate
+                var k = j + 1
+                while k < close {
+                    if tokens[k].kind == 0 && tokens[k].word == "=>" {
+                        k += 1
+                        let vStart = k
+                        while k < close && tokens[k].word != "," {
+                            k = ctSkipExprToken(k, close)
+                        }
+                        if ctExprTainted(vStart, k, checkCalls) {
+                            tainted = true
+                        }
+                    }
+                    k += 1
+                }
+                i = close + 1
+                continue
+            }
+            i = j + 1
+            continue
+        }
+        // Short-circuit && or || emits a conditional branch on the left side.
+        if tok.kind == 0 && (w == "&&" || w == "||") {
+            if tainted {
+                ctHit(CtFailBranch, i)
+            }
+            let rhs = ctExprTainted(i + 1, end, checkCalls)
+            return tainted || rhs
+        }
+        // Comma separates elements/args; caller handles args individually.
+        if tok.kind == 0 && w == "," {
+            return tainted
+        }
+        // Cast `expr as Type`: skip the type tokens.
+        if tok.kind == 1 && w == "as" {
+            i += 1
+            while i < end {
+                let tw = tokens[i].word
+                if tokens[i].kind == 0 && (tw == ")" || tw == "]" || tw == "," || tw == ";" || tw == "{" || tw == "}" || tw == "&&" || tw == "||" || tw == "+" || tw == "-" || tw == "*" || tw == "/" || tw == "%" || tw == "&" || tw == "|" || tw == "^" || tw == "<<" || tw == ">>" || tw == "==" || tw == "!=" || tw == "<" || tw == "<=" || tw == ">" || tw == ">=" || tw == "..") {
+                    break
+                }
+                i = ctSkipExprToken(i, end)
+            }
+            continue
+        }
+        // Grouping `(expr)`.
+        if tok.kind == 0 && w == "(" && tok.mate < end {
+            if ctExprTainted(i + 1, tok.mate, checkCalls) {
+                tainted = true
+            }
+            i = tok.mate + 1
+            continue
+        }
+        // Struct literal `.{ field: val, ... }`.
+        if tok.kind == 0 && w == "{" && tok.mate < end {
+            var j = i + 1
+            while j < tok.mate {
+                if tokens[j].kind == 1 && j + 1 < tok.mate && tokens[j + 1].word == ":" {
+                    j += 2
+                    let valStart = j
+                    while j < tok.mate && tokens[j].word != "," {
+                        j = ctSkipExprToken(j, tok.mate)
+                    }
+                    if ctExprTainted(valStart, j, checkCalls) {
+                        tainted = true
+                    }
+                } else {
+                    j += 1
+                }
+            }
+            i = tok.mate + 1
+            continue
+        }
+        // Array/slice literal `[a, b, ...]`.
+        if tok.kind == 0 && w == "[" && tok.mate < end {
+            var j = i + 1
+            while j < tok.mate {
+                let eStart = j
+                while j < tok.mate && tokens[j].word != "," {
+                    j = ctSkipExprToken(j, tok.mate)
+                }
+                if ctExprTainted(eStart, j, checkCalls) {
+                    tainted = true
+                }
+                j += 1
+            }
+            i = tok.mate + 1
+            continue
+        }
+        // Identifier chain: `x`, `x.len`, `x.field`, `x[idx]`, `x[lo..hi]`, `fn(args)`.
+        if tok.kind == 1 {
+            if w == "true" || w == "false" || w == "null" || w == "none" {
+                i += 1
+                continue
+            }
+            let baseStart = i
+            var itemTainted = ctTaintHas(w)
+            var j = i + 1
+            while j < end {
+                let nw = tokens[j].word
+                if tokens[j].kind == 0 && nw == "." && j + 1 < end && tokens[j + 1].kind == 1 {
+                    let field = tokens[j + 1].word
+                    if field == "len" {
+                        itemTainted = false
+                    }
+                    j += 2
+                    continue
+                }
+                if tokens[j].kind == 0 && nw == "." && j + 1 < end && tokens[j + 1].word == "{" && tokens[j + 1].mate < end {
+                    let close = tokens[j + 1].mate
+                    if ctExprTainted(j + 1, close + 1, checkCalls) {
+                        itemTainted = true
+                    }
+                    j = close + 1
+                    continue
+                }
+                if tokens[j].kind == 0 && nw == "[" && tokens[j].mate < end {
+                    let close = tokens[j].mate
+                    // Check index or slice bounds for secret taint.
+                    if close > j + 1 {
+                        var split: usize = 0
+                        var k = j + 1
+                        while k < close {
+                            if tokens[k].kind == 0 && (tokens[k].word == ".." || tokens[k].word == "..=") {
+                                split = k
+                                break
+                            }
+                            k = ctSkipExprToken(k, close)
+                        }
+                        if split != 0 {
+                            if ctExprTainted(j + 1, split, checkCalls) {
+                                ctHit(CtFailIndex, j + 1)
+                            }
+                            if ctExprTainted(split + 1, close, checkCalls) {
+                                ctHit(CtFailIndex, split + 1)
+                            }
+                        } else if ctExprTainted(j + 1, close, checkCalls) {
+                            ctHit(CtFailIndex, j + 1)
+                        }
+                    }
+                    j = close + 1
+                    continue
+                }
+                if tokens[j].kind == 0 && nw == "(" && tokens[j].mate < end {
+                    let close = tokens[j].mate
+                    let isAssert = ctIsBuiltinAssert(baseStart)
+                    var argMask: usize = 0
+                    var argIdx: usize = 0
+                    var anyArgTainted = false
+                    var k = j + 1
+                    while k < close {
+                        let aStart = k
+                        while k < close && tokens[k].word != "," {
+                            k = ctSkipExprToken(k, close)
+                        }
+                        let aTaint = ctExprTainted(aStart, k, checkCalls)
+                        if aTaint {
+                            anyArgTainted = true
+                            if argIdx < 32 {
+                                argMask |= (1 << argIdx)
+                            }
+                        }
+                        argIdx += 1
+                        k += 1
+                    }
+                    if isAssert {
+                        if anyArgTainted {
+                            ctHit(CtFailBranch, baseStart)
+                        }
+                        itemTainted = false
+                    } else if anyArgTainted {
+                        itemTainted = true
+                    }
+                    if checkCalls && !isAssert && ctCurFn != 0 {
+                        let callee = ctFindCallee(ctCurFn, baseStart, j)
+                        if callee != 0 {
+                            let recvOff: usize = if decls[funcs[callee].decl].receiver != 0 {
+                                1
+                            } else {
+                                0
+                            }
+                            var calleeMask: usize = argMask << recvOff
+                            if recvOff != 0 && ctTaintHas(tokens[baseStart].word) {
+                                calleeMask |= 1
+                            }
+                            ctCallMask[callee] |= calleeMask
+                        }
+                    }
+                    j = close + 1
+                    continue
+                }
+                break
+            }
+            if itemTainted {
+                tainted = true
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return tainted
+}
+
+func ctFindAssignOp(start: usize, end: usize) -> usize {
+    var i = start
+    while i < end {
+        let w = tokens[i].word
+        if tokens[i].kind == 0 {
+            if w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" || w == "|=" || w == "&=" || w == "^=" || w == "<<=" || w == ">>=" {
+                return i
+            }
+            if w == ";" || w == "{" || w == "}" {
+                return 0
+            }
+            if w == "(" || w == "[" {
+                i = ctSkipExprToken(i, end)
+                continue
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Extract the root variable name on the LHS of an assignment or check any
+// array/slice index on the LHS (e.g., `table[secret] = val`).
+func ctLhsRootAndCheck(start: usize, eqAt: usize, checkCalls: bool) -> str {
+    var i = start
+    while i < eqAt && (tokens[i].word == "*" || tokens[i].word == "&" || tokens[i].word == "mut") {
+        i += 1
+    }
+    var rootName = ""
+    if i < eqAt && tokens[i].kind == 1 {
+        rootName = tokens[i].word
+        i += 1
+    }
+    while i < eqAt {
+        let nw = tokens[i].word
+        if tokens[i].kind == 0 && nw == "[" && tokens[i].mate < eqAt {
+            let close = tokens[i].mate
+            if ctExprTainted(i + 1, close, checkCalls) {
+                ctHit(CtFailIndex, i + 1)
+            }
+            i = close + 1
+            continue
+        }
+        i += 1
+    }
+    return rootName
+}
+
+func ctStmtEnd(start: usize, end: usize) -> usize {
+    var i = start
+    let startLine = tokens[start].line
+    while i < end {
+        let tok = tokens[i]
+        if tok.line != startLine {
+            return i
+        }
+        if tok.kind == 0 && (tok.word == ";" || tok.word == "}" || tok.word == "{") {
+            return i
+        }
+        if tok.kind == 0 && (tok.word == "(" || tok.word == "[") && tok.mate < end {
+            i = tok.mate + 1
+            continue
+        }
+        i += 1
+    }
+    return i
+}
+
+// Scan block tokens[open+1..close] for taint propagation and violations.
+// Returns true if ctTaintWord gained a new entry during this pass.
+func ctScanBlock(start: usize, end: usize, checkCalls: bool) -> bool {
+    var changed = false
+    var i = start
+    while i < end {
+        let tok = tokens[i]
+        let w = tok.word
+        if tok.kind == 0 && (w == ";" || w == "}" || w == ",") {
+            i += 1
+            continue
+        }
+        if tok.kind == 0 && w == "{" && tok.mate < end {
+            if ctScanBlock(i + 1, tok.mate, checkCalls) {
+                changed = true
+            }
+            i = tok.mate + 1
+            continue
+        }
+        if tok.kind == 1 && (w == "let" || w == "var") {
+            let nameTok = i + 1
+            var eqAt: usize = 0
+            var j = nameTok
+            while j < end && tokens[j].line == tok.line {
+                if tokens[j].kind == 0 && tokens[j].word == "=" {
+                    eqAt = j
+                    break
+                }
+                if tokens[j].kind == 0 && tokens[j].word == ";" {
+                    break
+                }
+                if tokens[j].kind == 0 && (tokens[j].word == "(" || tokens[j].word == "[") && tokens[j].mate < end {
+                    j = tokens[j].mate + 1
+                    continue
+                }
+                j += 1
+            }
+            if eqAt != 0 {
+                let sEnd = ctStmtEnd(eqAt + 1, end)
+                let rhsTaint = ctExprTainted(eqAt + 1, sEnd, checkCalls)
+                var vn = nameTok
+                if vn < eqAt && tokens[vn].word == "mut" {
+                    vn += 1
+                }
+                if vn < eqAt && tokens[vn].kind == 1 {
+                    if rhsTaint {
+                        if ctTaintAdd(tokens[vn].word) {
+                            changed = true
+                        }
+                    }
+                }
+                i = sEnd
+                continue
+            }
+            i = j + 1
+            continue
+        }
+        if tok.kind == 1 && (w == "if" || w == "while" || w == "guard" || w == "match") {
+            var j = i + 1
+            while j < end {
+                if tokens[j].kind == 0 && tokens[j].word == "{" && !ctIsStructLit(j) {
+                    break
+                }
+                if tokens[j].kind == 1 && tokens[j].word == "else" {
+                    break
+                }
+                j = ctSkipExprToken(j, end)
+            }
+            if ctExprTainted(i + 1, j, checkCalls) {
+                ctHit(CtFailBranch, i)
+            }
+            i = j
+            continue
+        }
+        if tok.kind == 1 && w == "for" {
+            // Forms:
+            //   for i in lo..hi { ... }
+            //   for i, v in seq { ... }
+            //   for v in seq { ... }
+            var inAt: usize = 0
+            var j = i + 1
+            while j < end && tokens[j].word != "{" {
+                if tokens[j].kind == 1 && tokens[j].word == "in" {
+                    inAt = j
+                    break
+                }
+                j += 1
+            }
+            var bodyAt = j
+            while bodyAt < end && !(tokens[bodyAt].kind == 0 && tokens[bodyAt].word == "{" && !ctIsStructLit(bodyAt)) {
+                bodyAt = ctSkipExprToken(bodyAt, end)
+            }
+            if inAt != 0 {
+                // Check if range loop `lo..hi` or collection iteration.
+                var split: usize = 0
+                var k = inAt + 1
+                while k < bodyAt {
+                    if tokens[k].kind == 0 && (tokens[k].word == ".." || tokens[k].word == "..=") {
+                        split = k
+                        break
+                    }
+                    k = ctSkipExprToken(k, bodyAt)
+                }
+                var var1 = ""
+                var var2 = ""
+                if i + 1 < inAt && tokens[i + 1].kind == 1 {
+                    var1 = tokens[i + 1].word
+                }
+                if i + 3 < inAt && tokens[i + 2].word == "," && tokens[i + 3].kind == 1 {
+                    var2 = tokens[i + 3].word
+                }
+                if split != 0 {
+                    let loT = ctExprTainted(inAt + 1, split, checkCalls)
+                    let hiT = ctExprTainted(split + 1, bodyAt, checkCalls)
+                    if loT || hiT {
+                        ctHit(CtFailBranch, i)
+                        if var1 != "" && ctTaintAdd(var1) {
+                            changed = true
+                        }
+                    } else if var1 != "" {
+                        ctTaintDel(var1)
+                    }
+                } else {
+                    let seqT = ctExprTainted(inAt + 1, bodyAt, checkCalls)
+                    if var2 != "" {
+                        // `for idx, elem in seq`: idx is public (0..seq.len), elem inherits seq taint.
+                        ctTaintDel(var1)
+                        if seqT && ctTaintAdd(var2) {
+                            changed = true
+                        }
+                    } else if var1 != "" {
+                        if seqT && ctTaintAdd(var1) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+            i = bodyAt
+            continue
+        }
+        if tok.kind == 1 && w == "else" {
+            i += 1
+            continue
+        }
+        if tok.kind == 1 && w == "return" {
+            let sEnd = ctStmtEnd(i + 1, end)
+            ctExprTainted(i + 1, sEnd, checkCalls)
+            i = sEnd
+            continue
+        }
+        if tok.kind == 1 && (w == "break" || w == "continue") {
+            i += 1
+            continue
+        }
+        // Expression statement or assignment statement.
+        let sEnd = ctStmtEnd(i, end)
+        if sEnd <= i {
+            i += 1
+            continue
+        }
+        let eqAt = ctFindAssignOp(i, sEnd)
+        if eqAt != 0 {
+            let rootName = ctLhsRootAndCheck(i, eqAt, checkCalls)
+            let rhsTaint = ctExprTainted(eqAt + 1, sEnd, checkCalls)
+            if rhsTaint && rootName != "" {
+                if ctTaintAdd(rootName) {
+                    changed = true
+                }
+            }
+        } else {
+            ctExprTainted(i, sEnd, checkCalls)
+        }
+        i = sEnd
+    }
+    return changed
+}
+
+func ctRunTaint(f: usize, paramMask: usize) {
+    ctTaintCount = 0
+    ctTaintHit = CtPass
+    ctTaintTok = 0
+    ctCurFn = f
+    let d = funcs[f].decl
+    let open = decls[d].body
+    if open == 0 {
+        return
+    }
+    let close = tokens[open].mate
+    if close <= open {
+        return
+    }
+    for i in 0..funcs[f].args {
+        if i < 32 && (paramMask & (1 << i)) != 0 {
+            let nm = tokens[formal[funcs[f].firstArg + i].name].word
+            ctTaintAdd(nm)
+        }
+    }
+    // Clear callee masks for direct callees before collecting fresh argument taint.
+    for j in stackStart[f]..stackEnd[f] {
+        ctCallMask[linkTo[j]] = 0
+    }
+    var pass: usize = 0
+    while pass < 8 {
+        let changed = ctScanBlock(open + 1, close, false)
+        if !changed || ctTaintHit != CtPass {
+            break
+        }
+        pass += 1
+    }
+    if ctTaintHit == CtPass {
+        ctScanBlock(open + 1, close, true)
+    }
+    ctCurFn = 0
+}
+
+// Verify function f under secret parameter mask `paramMask`.
+// Returns CtPass or the failure kind. Updates f's cached ctFail* fields only
+// when paramMask == CtAllParams (or reports callee detail via ctTaintCallee*).
+func ctVerifyFunc(f: usize, paramMask: usize) -> u8 {
+    if f == 0 || f > nfunc {
+        return CtPass
+    }
+    if paramMask == CtAllParams && ctCheckedAll[f] {
+        return ctFailKind[f]
+    }
+    if ctVisiting[f] {
+        return CtPass
+    }
+    ctVisiting[f] = true
+    var kind: u8 = CtPass
+    var off: usize = 0
+    var tok: usize = 0
+    var callee: usize = 0
+    var cKind: u8 = CtPass
+    var cOff: usize = 0
+    var cTok: usize = 0
+    // 1. Hardware variable-latency div/idiv/udiv/sdiv in emitted machine code.
+    if ctDivCount[f] != 0 {
+        kind = CtFailDiv
+        off = ctDivOff[f]
+    } else if ctUnknownSeen[f] {
+        kind = CtFailUnknown
+        off = ctUnknownOff[f]
+    }
+    // 2. Source/taint audit for secret branches and secret-indexed memory.
+    var savedMasks: [64]usize
+    var savedCallees: [64]usize
+    var savedN: usize = 0
+    if kind == CtPass && decls[funcs[f].decl].body != 0 {
+        ctRunTaint(f, paramMask)
+        if ctTaintHit != CtPass {
+            kind = ctTaintHit
+            tok = ctTaintTok
+        } else {
+            for j in stackStart[f]..stackEnd[f] {
+                let g = linkTo[j]
+                if g != 0 && g != f && ctCallMask[g] != 0 && savedN < 64 {
+                    var dup = false
+                    for s in 0..savedN {
+                        if savedCallees[s] == g {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        savedCallees[savedN] = g
+                        savedMasks[savedN] = ctCallMask[g]
+                        savedN += 1
+                    }
+                }
+            }
+        }
+    }
+    // 3. Transitive callee audit: machine-code div check for all callees, plus
+    //    taint check for any callee receiving tainted arguments.
+    if kind == CtPass {
+        for j in stackStart[f]..stackEnd[f] {
+            let g = linkTo[j]
+            if g == 0 || g == f {
+                continue
+            }
+            if ctDivCount[g] != 0 {
+                kind = CtFailCallee
+                callee = g
+                cKind = CtFailDiv
+                cOff = ctDivOff[g]
+                break
+            }
+            if ctUnknownSeen[g] {
+                kind = CtFailCallee
+                callee = g
+                cKind = CtFailUnknown
+                cOff = ctUnknownOff[g]
+                break
+            }
+            var gMask: usize = 0
+            for s in 0..savedN {
+                if savedCallees[s] == g {
+                    gMask = savedMasks[s]
+                }
+            }
+            if gMask != 0 {
+                let gk = ctVerifyFunc(g, gMask)
+                if gk != CtPass {
+                    kind = CtFailCallee
+                    callee = g
+                    cKind = gk
+                    cOff = ctTaintCalleeOff
+                    cTok = ctTaintCalleeTok
+                    break
+                }
+            }
+        }
+    }
+    ctVisiting[f] = false
+    ctTaintCallee = callee
+    ctTaintCalleeKind = kind
+    ctTaintCalleeOff = off
+    ctTaintCalleeTok = tok
+    if paramMask == CtAllParams {
+        ctFailKind[f] = kind
+        ctFailOff[f] = off
+        ctFailToken[f] = tok
+        ctFailCallee[f] = callee
+        ctFailCalleeKind[f] = cKind
+        ctFailCalleeOff[f] = cOff
+        ctFailCalleeTok[f] = cTok
+        ctCheckedAll[f] = true
+    }
+    return kind
+}
+
+func ctEnsureVerified() {
+    if !ctDirty {
+        return
+    }
+    for f in 1..nfunc + 1 {
+        ctFailKind[f] = CtPass
+        ctFailOff[f] = 0
+        ctFailCallee[f] = 0
+        ctFailCalleeKind[f] = CtPass
+        ctFailCalleeOff[f] = 0
+        ctFailCalleeTok[f] = 0
+        ctFailToken[f] = 0
+        ctCheckedAll[f] = false
+    }
+    // Check @constant_time functions first, then all remaining functions for
+    // accurate .facts.json reporting.
+    for f in 1..nfunc + 1 {
+        if constantTimeAt(funcs[f].decl) != 0 {
+            ctVerifyFunc(f, CtAllParams)
+        }
+    }
+    for f in 1..nfunc + 1 {
+        if !ctCheckedAll[f] {
+            ctVerifyFunc(f, CtAllParams)
+        }
+    }
+    ctDirty = false
+}
+
+func ctIsConstantTime(f: usize) -> bool {
+    ctEnsureVerified()
+    return ctFailKind[f] == CtPass
+}
+
+func ctPutHexOffset(n: usize) {
+    put("+0x")
+    var shift: usize = 32
+    var started = false
+    while shift > 0 {
+        shift -= 4
+        let digits = "0123456789abcdef"
+        let x = (n >> shift) & 15
+        if x != 0 {
+            started = true
+        }
+        if started {
+            put(str.slice(digits, x, x + 1))
+        }
+    }
+    if !started {
+        put("0")
+    }
+}
+
+func ctPutLocation(tok: usize) {
+    if tok == 0 || tok >= count {
+        return
+    }
+    put(unitName[tokens[tok].unit])
+    put(":")
+    putCount(tokens[tok].line)
+    put(":")
+    putCount(columnOf(tok))
+}
+
+func ctPutReason(f: usize) {
+    let kind = ctFailKind[f]
+    if kind == CtFailDiv {
+        put("variable-latency ")
+        put(ctDivMnemonic(ctDivKind[f]))
+        put(" at ")
+        ctPutHexOffset(ctDivOff[f])
+        put(" (")
+        put(ctArchName())
+        put(")")
+        return
+    }
+    if kind == CtFailBranch {
+        put("secret-dependent conditional branch")
+        if ctFailToken[f] != 0 {
+            put(" at ")
+            ctPutLocation(ctFailToken[f])
+        }
+        return
+    }
+    if kind == CtFailIndex {
+        put("secret-dependent memory access")
+        if ctFailToken[f] != 0 {
+            put(" at ")
+            ctPutLocation(ctFailToken[f])
+        }
+        return
+    }
+    if kind == CtFailUnknown {
+        put("unrecognized opcode at ")
+        ctPutHexOffset(ctUnknownOff[f])
+        put(" (")
+        put(ctArchName())
+        put(")")
+        return
+    }
+    if kind == CtFailCallee {
+        let g = ctFailCallee[f]
+        put("calls non-constant-time function ")
+        putName(g)
+        let cKind = ctFailCalleeKind[f]
+        if cKind == CtFailDiv && g != 0 {
+            put(" (variable-latency ")
+            put(ctDivMnemonic(ctDivKind[g]))
+            put(" at ")
+            ctPutHexOffset(ctFailCalleeOff[f])
+            put(" (")
+            put(ctArchName())
+            put("))")
+        } else if cKind == CtFailBranch {
+            put(" (secret-dependent conditional branch")
+            if ctFailCalleeTok[f] != 0 {
+                put(" at ")
+                ctPutLocation(ctFailCalleeTok[f])
+            }
+            put(")")
+        } else if cKind == CtFailIndex {
+            put(" (secret-dependent memory access")
+            if ctFailCalleeTok[f] != 0 {
+                put(" at ")
+                ctPutLocation(ctFailCalleeTok[f])
+            }
+            put(")")
+        } else if cKind == CtFailUnknown && g != 0 {
+            put(" (unrecognized opcode at ")
+            ctPutHexOffset(ctFailCalleeOff[f])
+            put(" (")
+            put(ctArchName())
+            put("))")
+        } else if cKind == CtFailCallee {
+            put(" (transitive non-constant-time callee)")
+        }
+        return
+    }
+    put("not constant-time")
+}
+
+func ctReasonText(f: usize) -> str {
+    let saved = factSize
+    ctPutReason(f)
+    var n = factSize - saved
+    if n > ctReasonBuf.len {
+        n = ctReasonBuf.len
+    }
+    for i in 0..n {
+        ctReasonBuf[i] = factText[saved + i]
+    }
+    factSize = saved
+    return ctReasonBuf[0..n].as_str()
+}
+
+func ctAssertsFact(d: usize) -> bool {
+    for at in decls[d].attr..decls[d].name {
+        if tokens[at].kind != 0 || tokens[at].word != "@" || tokens[at + 1].word != "assert_fact" {
+            continue
+        }
+        let open = at + 2
+        if tokens[open].word != "(" {
+            continue
+        }
+        for i in open + 1..tokens[open].mate {
+            if tokens[i].kind == 1 && tokens[i].word == "constant_time" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A function that was expanded at each of its calls has no standalone machine
+// code bytes to audit. Mirror realtime.kd's measureExpanded(): emit it once
+// into scratch space, run ctAuditMachine(f), and rewind so the shipped binary
+// stays byte-for-byte identical.
+func ctMeasureExpanded() {
+    if ctExpandedDone || mirAsking || counting || taping || testing {
+        return
+    }
+    var need = false
+    let known = nfunc
+    for f in 1..known + 1 {
+        let d = funcs[f].decl
+        if codeless(f) && (constantTimeAt(d) != 0 || ctAssertsFact(d)) {
+            need = true
+            break
+        }
+    }
+    if !need {
+        ctExpandedDone = true
+        return
+    }
+    let from = markState()
+    for f in 1..known + 1 {
+        ctSavedCalled[f] = called[f]
+        ctMeasured[f] = false
+        let d = funcs[f].decl
+        if codeless(f) && (constantTimeAt(d) != 0 || ctAssertsFact(d)) {
+            called[f] = true
+        }
+    }
+    emitCalled(1)
+    for f in 1..known + 1 {
+        let d = funcs[f].decl
+        if funcs[f].offset >= from.pc && (constantTimeAt(d) != 0 || ctAssertsFact(d)) {
+            ctMeasured[f] = true
+            ctSavedDivC[f] = ctDivCount[f]
+            ctSavedDivK[f] = ctDivKind[f]
+            ctSavedDivO[f] = ctDivOff[f]
+            ctSavedJcc[f] = ctJccCount[f]
+            ctSavedMem[f] = ctIdxMemCount[f]
+            ctSavedUnk[f] = ctUnknownSeen[f]
+            ctSavedUnkO[f] = ctUnknownOff[f]
+            ctSavedUnkB[f] = ctUnknownByte[f]
+        }
+    }
+    rewindState(from)
+    forgetStubs(from.pc)
+    for f in 1..nfunc + 1 {
+        if f <= known {
+            called[f] = ctSavedCalled[f]
+        } else {
+            called[f] = false
+        }
+        if funcs[f].offset < from.pc {
+            continue
+        }
+        funcs[f].offset = 0
+        stackStart[f] = 0
+        stackEnd[f] = 0
+        stackFrame[f] = 0
+        facts[f] = Fact.{ reach: facts[f].reach, given: facts[f].given }
+        if f > known {
+            funcs[f] = Routine.{  }
+            ctDivCount[f] = 0
+            ctDivKind[f] = 0
+            ctDivOff[f] = 0
+            ctUnknownSeen[f] = false
+        }
+    }
+    for f in 1..known + 1 {
+        if ctMeasured[f] {
+            ctDivCount[f] = ctSavedDivC[f]
+            ctDivKind[f] = ctSavedDivK[f]
+            ctDivOff[f] = ctSavedDivO[f]
+            ctJccCount[f] = ctSavedJcc[f]
+            ctIdxMemCount[f] = ctSavedMem[f]
+            ctUnknownSeen[f] = ctSavedUnk[f]
+            ctUnknownOff[f] = ctSavedUnkO[f]
+            ctUnknownByte[f] = ctSavedUnkB[f]
+            ctDirty = true
+        }
+    }
+    nfunc = known
+    nformal = funcs[known].firstArg + funcs[known].args
+    ctExpandedDone = true
+}
+
+// Fail closed in kuda build / kuda facts when any @constant_time function
+// violates machine-code constant-time checks.
+func checkConstantTime() uses /io/stderr:wo {
+    if !ctHasAttr {
+        return
+    }
+    if counting || taping {
+        if ctHasUserAttr {
+            eprintln("note: @constant_time is not verified with --instrument=counts or --tape")
+        }
+        return
+    }
+    ctMeasureExpanded()
+    ctEnsureVerified()
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        let at = constantTimeAt(d)
+        if at == 0 {
+            continue
+        }
+        if ctFailKind[f] != CtPass {
+            factSize = 0
+            put("KD4401 @constant_time violated in ")
+            putName(f)
+            put(": ")
+            ctPutReason(f)
+            let tok = if ctFailToken[f] != 0 {
+                ctFailToken[f]
+            } else {
+                decls[d].name
+            }
+            errorAt(tok, factText[0..factSize].as_str())
+        }
+    }
+}
