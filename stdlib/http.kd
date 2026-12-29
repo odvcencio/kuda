@@ -964,11 +964,11 @@ func ParseWire(src: []u8) -> Message {
         return m
     }
     if sawCL {
+        m.length = cl
         if src.len - m.body < cl {
             return m
         }
         m.used = m.body + cl
-        m.length = cl
         m.state = 1
         return m
     }
@@ -1088,6 +1088,99 @@ func ParseRequest(fd: i32, raw: []u8, m: Message) -> Request {
 func Receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
     let m = receive(fd, buf, timeoutMs)?
     return ParseRequest(fd, buf[0..m.used], m)
+}
+
+// ReceiveLimit caps headers at MAX_REQ_BYTES (16 KiB) while allowing request bodies
+// up to min(maxBytes, buf.len). Each read waits up to timeoutMs. Errors match Receive.
+func ReceiveLimit(fd: i32, mut buf: []mut u8, timeoutMs: i32, maxBytes: usize) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
+    var capLimit = buf.len
+    if maxBytes < capLimit {
+        capLimit = maxBytes
+    }
+    var headLimit = MAX_REQ_BYTES
+    if capLimit < headLimit {
+        headLimit = capLimit
+    }
+    var have: usize = 0
+    var msg = Message.{ method: 0, path: 0, end: 0, headers: 0, body: 0, used: 0, length: 0, state: 0, chunked: false, keep: false }
+    while have < headLimit {
+        let read = net.read_timeout(fd, buf[have..headLimit], timeoutMs)
+        let code = read.err
+        if code == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if code != 0 {
+            fail code
+        }
+        if read.val == 0 {
+            if have == 0 {
+                fail ReceiveErr.Closed
+            }
+            fail RequestErr.Incomplete
+        }
+        have += read.val
+        msg = ParseWire(buf[0..have])
+        if msg.state < 0 {
+            fail RequestErr.Malformed
+        }
+        if msg.state == 1 {
+            return ParseRequest(fd, buf[0..msg.used], msg)
+        }
+        if msg.body > 0 {
+            break
+        }
+    }
+    if msg.body == 0 {
+        fail ReceiveErr.TooLarge
+    }
+    if msg.chunked {
+        while true {
+            if have >= capLimit {
+                fail ReceiveErr.TooLarge
+            }
+            let read = net.read_timeout(fd, buf[have..capLimit], timeoutMs)
+            let code = read.err
+            if code == ERR_TIMEDOUT {
+                fail ReceiveErr.Timeout
+            }
+            if code != 0 {
+                fail code
+            }
+            if read.val == 0 {
+                fail RequestErr.Incomplete
+            }
+            have += read.val
+            msg = ParseWire(buf[0..have])
+            if msg.state < 0 {
+                fail RequestErr.Malformed
+            }
+            if msg.state == 1 {
+                return ParseRequest(fd, buf[0..msg.used], msg)
+            }
+        }
+        fail ReceiveErr.TooLarge
+    }
+    if msg.body > capLimit || msg.length > capLimit - msg.body {
+        fail ReceiveErr.TooLarge
+    }
+    let total = msg.body + msg.length
+    while have < total {
+        let read = net.read_timeout(fd, buf[have..total], timeoutMs)
+        let code = read.err
+        if code == ERR_TIMEDOUT {
+            fail ReceiveErr.Timeout
+        }
+        if code != 0 {
+            fail code
+        }
+        if read.val == 0 {
+            fail RequestErr.Incomplete
+        }
+        have += read.val
+    }
+    msg.used = total
+    msg.state = 1
+    return ParseRequest(fd, buf[0..total], msg)
 }
 
 // ReceiveUntil uses a single monotonic budget for the headers and body.

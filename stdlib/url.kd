@@ -1,0 +1,420 @@
+// std.url — zero-allocation URL parser and RFC 3986 percent-encoding helpers.
+pkg std.url
+
+const (
+    B_SPACE: u8 = 32
+    B_HASH: u8 = 35
+    B_PERCENT: u8 = 37
+    B_AMP: u8 = 38
+    B_DASH: u8 = 45
+    B_DOT: u8 = 46
+    B_SLASH: u8 = 47
+    B_0: u8 = 48
+    B_9: u8 = 57
+    B_COLON: u8 = 58
+    B_EQ: u8 = 61
+    B_QMARK: u8 = 63
+    B_UPPER_A: u8 = 65
+    B_UPPER_F: u8 = 70
+    B_UPPER_Z: u8 = 90
+    B_LBRACK: u8 = 91
+    B_RBRACK: u8 = 93
+    B_UNDERSCORE: u8 = 95
+    B_LOWER_A: u8 = 97
+    B_LOWER_F: u8 = 102
+    B_LOWER_Z: u8 = 122
+    B_TILDE: u8 = 126
+    B_DEL: u8 = 127
+)
+
+enum UrlErr {
+    Empty,
+    InvalidScheme,
+    InvalidHost,
+    InvalidPort,
+    InvalidEscape,
+    BufferTooSmall,
+}
+
+// URL borrows all string fields directly from raw (zero heap allocation).
+struct URL {
+    scheme: str,
+    host: str,
+    port: u16,
+    has_port: bool,
+    path: str,
+    query: str,
+    fragment: str,
+    raw: str,
+}
+
+func isCtrlOrSpace(b: u8) -> bool {
+    return b <= B_SPACE || b == B_DEL
+}
+
+func findByte(s: []u8, start: usize, target: u8) -> usize {
+    for i in start..s.len {
+        if s[i] == target {
+            return i
+        }
+    }
+    return s.len
+}
+
+func findSchemeEnd(s: []u8) -> usize {
+    if s.len < 3 {
+        return s.len
+    }
+    var i: usize = 0
+    while i + 2 < s.len {
+        if s[i] == B_COLON && s[i + 1] == B_SLASH && s[i + 2] == B_SLASH {
+            return i
+        }
+        i += 1
+    }
+    return s.len
+}
+
+func isUnreserved(b: u8) -> bool {
+    if b >= B_UPPER_A && b <= B_UPPER_Z {
+        return true
+    }
+    if b >= B_LOWER_A && b <= B_LOWER_Z {
+        return true
+    }
+    if b >= B_0 && b <= B_9 {
+        return true
+    }
+    return b == B_DASH || b == B_DOT || b == B_UNDERSCORE || b == B_TILDE
+}
+
+func hexVal(b: u8) -> u8 {
+    if b >= B_0 && b <= B_9 {
+        return b - B_0
+    }
+    if b >= B_UPPER_A && b <= B_UPPER_F {
+        return b - B_UPPER_A + 10
+    }
+    if b >= B_LOWER_A && b <= B_LOWER_F {
+        return b - B_LOWER_A + 10
+    }
+    return 255
+}
+
+func parsePort(src: []u8) -> u16 ! UrlErr {
+    guard src.len > 0 else {
+        fail UrlErr.InvalidPort
+    }
+    var val: u32 = 0
+    for i in 0..src.len {
+        let b = src[i]
+        guard b >= B_0 && b <= B_9 else {
+            fail UrlErr.InvalidPort
+        }
+        val = val * 10 + (b - B_0) as u32
+        guard val <= 65535 else {
+            fail UrlErr.InvalidPort
+        }
+    }
+    guard val > 0 else {
+        fail UrlErr.InvalidPort
+    }
+    return val as u16
+}
+
+// Parse parses an http://, https://, or unix:// URL into zero-copy slices of raw.
+func Parse(raw: str) -> URL ! UrlErr {
+    guard raw.len > 0 else {
+        fail UrlErr.Empty
+    }
+    let bytes = str.as_bytes(raw)
+    let sep = findSchemeEnd(bytes)
+    guard sep > 0 && sep < bytes.len else {
+        fail UrlErr.InvalidScheme
+    }
+    for i in 0..sep {
+        guard !isCtrlOrSpace(bytes[i]) else {
+            fail UrlErr.InvalidScheme
+        }
+    }
+    let scheme = bytes[0..sep].as_str()
+    var defaultPort: u16 = 0
+    if scheme == "http" {
+        defaultPort = 80
+    } else if scheme == "https" {
+        defaultPort = 443
+    } else if scheme == "unix" {
+        defaultPort = 0
+    } else {
+        fail UrlErr.InvalidScheme
+    }
+    let after = bytes[sep + 3..bytes.len]
+    let hashIdx = findByte(after, 0, B_HASH)
+    let beforeFrag = after[0..hashIdx]
+    var frag = after[after.len..after.len]
+    if hashIdx < after.len {
+        frag = after[hashIdx + 1..after.len]
+    }
+    let qIdx = findByte(beforeFrag, 0, B_QMARK)
+    let beforeQuery = beforeFrag[0..qIdx]
+    var query = beforeFrag[beforeFrag.len..beforeFrag.len]
+    if qIdx < beforeFrag.len {
+        query = beforeFrag[qIdx + 1..beforeFrag.len]
+    }
+    if scheme == "unix" {
+        guard beforeQuery.len > 0 && beforeQuery[0] == B_SLASH else {
+            fail UrlErr.InvalidHost
+        }
+        return URL.{ scheme: scheme, host: "", port: 0, has_port: false, path: beforeQuery.as_str(), query: query.as_str(), fragment: frag.as_str(), raw: raw }
+    }
+    let slashIdx = findByte(beforeQuery, 0, B_SLASH)
+    let auth = beforeQuery[0..slashIdx]
+    let path = beforeQuery[slashIdx..beforeQuery.len]
+    guard auth.len > 0 else {
+        fail UrlErr.InvalidHost
+    }
+    var hostBytes = auth[0..0]
+    var port: u16 = defaultPort
+    var hasPort = false
+    if auth[0] == B_LBRACK {
+        let rb = findByte(auth, 1, B_RBRACK)
+        guard rb > 1 && rb < auth.len else {
+            fail UrlErr.InvalidHost
+        }
+        hostBytes = auth[1..rb]
+        guard findByte(hostBytes, 0, B_COLON) < hostBytes.len else {
+            fail UrlErr.InvalidHost
+        }
+        for i in 0..hostBytes.len {
+            let b = hostBytes[i]
+            guard !isCtrlOrSpace(b) && b != B_LBRACK && b != B_RBRACK else {
+                fail UrlErr.InvalidHost
+            }
+        }
+        if rb + 1 < auth.len {
+            guard auth[rb + 1] == B_COLON else {
+                fail UrlErr.InvalidHost
+            }
+            port = parsePort(auth[rb + 2..auth.len])?
+            hasPort = true
+        }
+    } else {
+        let colon = findByte(auth, 0, B_COLON)
+        if colon < auth.len {
+            hostBytes = auth[0..colon]
+            port = parsePort(auth[colon + 1..auth.len])?
+            hasPort = true
+        } else {
+            hostBytes = auth
+        }
+        guard hostBytes.len > 0 else {
+            fail UrlErr.InvalidHost
+        }
+        for i in 0..hostBytes.len {
+            let b = hostBytes[i]
+            guard !isCtrlOrSpace(b) && b != B_LBRACK && b != B_RBRACK && b != B_COLON else {
+                fail UrlErr.InvalidHost
+            }
+        }
+    }
+    return URL.{ scheme: scheme, host: hostBytes.as_str(), port: port, has_port: hasPort, path: path.as_str(), query: query.as_str(), fragment: frag.as_str(), raw: raw }
+}
+
+// QueryParam returns the raw value of the first matching key in a=1&b=2.
+// Empty values ("k=") and key-only parameters ("k") return some("").
+func QueryParam(query: str, key: str) -> ?str {
+    guard key.len > 0 && query.len > 0 else {
+        return none
+    }
+    let q = str.as_bytes(query)
+    var pos: usize = 0
+    while pos < q.len {
+        let amp = findByte(q, pos, B_AMP)
+        let pair = q[pos..amp]
+        let eq = findByte(pair, 0, B_EQ)
+        if eq < pair.len {
+            if pair[0..eq].as_str() == key {
+                return some(pair[eq + 1..pair.len].as_str())
+            }
+        } else if pair.as_str() == key {
+            return some("")
+        }
+        pos = amp + 1
+    }
+    return none
+}
+
+// PercentEncode encodes src according to RFC 3986 unreserved characters using uppercase %XX.
+func PercentEncode(src: []u8, mut dst: []mut u8) -> usize ! UrlErr {
+    let hex = b"0123456789ABCDEF"
+    var out: usize = 0
+    for i in 0..src.len {
+        let b = src[i]
+        if isUnreserved(b) {
+            guard out < dst.len else {
+                fail UrlErr.BufferTooSmall
+            }
+            dst[out] = b
+            out += 1
+        } else {
+            guard dst.len - out >= 3 else {
+                fail UrlErr.BufferTooSmall
+            }
+            dst[out] = B_PERCENT
+            dst[out + 1] = hex[((b >> 4) & 15) as usize]
+            dst[out + 2] = hex[(b & 15) as usize]
+            out += 3
+        }
+    }
+    return out
+}
+
+// PercentDecode decodes %XX escapes from src into dst.
+func PercentDecode(src: []u8, mut dst: []mut u8) -> usize ! UrlErr {
+    var i: usize = 0
+    var out: usize = 0
+    while i < src.len {
+        var b = src[i]
+        if b == B_PERCENT {
+            guard i + 2 < src.len else {
+                fail UrlErr.InvalidEscape
+            }
+            let hi = hexVal(src[i + 1])
+            let lo = hexVal(src[i + 2])
+            guard hi != 255 && lo != 255 else {
+                fail UrlErr.InvalidEscape
+            }
+            b = (hi << 4) | lo
+            i += 3
+        } else {
+            i += 1
+        }
+        guard out < dst.len else {
+            fail UrlErr.BufferTooSmall
+        }
+        dst[out] = b
+        out += 1
+    }
+    return out
+}
+
+test "Parse handles http, https, unix, ipv6, ports, query, and fragment" {
+    match Parse("http://example.com") {
+        Result.Ok(u) => assert(u.scheme == "http" && u.host == "example.com" && u.port == 80 && !u.has_port && u.path == "" && u.query == "" && u.fragment == "" && u.raw == "http://example.com"),
+        _ => assert(false),
+    }
+    match Parse("https://api.example.com:8443/v1/items?a=1&b=2#top") {
+        Result.Ok(u) => assert(u.scheme == "https" && u.host == "api.example.com" && u.port == 8443 && u.has_port && u.path == "/v1/items" && u.query == "a=1&b=2" && u.fragment == "top"),
+        _ => assert(false),
+    }
+    match Parse("http://[::1]:8080/health?ok=1") {
+        Result.Ok(u) => assert(u.scheme == "http" && u.host == "::1" && u.port == 8080 && u.has_port && u.path == "/health" && u.query == "ok=1"),
+        _ => assert(false),
+    }
+    match Parse("https://[::1]/") {
+        Result.Ok(u) => assert(u.scheme == "https" && u.host == "::1" && u.port == 443 && !u.has_port && u.path == "/"),
+        _ => assert(false),
+    }
+    match Parse("unix:///var/run/app.sock?mode=ro#x") {
+        Result.Ok(u) => assert(u.scheme == "unix" && u.host == "" && u.port == 0 && !u.has_port && u.path == "/var/run/app.sock" && u.query == "mode=ro" && u.fragment == "x"),
+        _ => assert(false),
+    }
+    assert(match Parse("") {
+        UrlErr.Empty => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("ftp://example.com") {
+        UrlErr.InvalidScheme => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("ht tp://example.com") {
+        UrlErr.InvalidScheme => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("http:///path") {
+        UrlErr.InvalidHost => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("http://bad host/") {
+        UrlErr.InvalidHost => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("http://[::1/path") {
+        UrlErr.InvalidHost => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("http://example.com:0/") {
+        UrlErr.InvalidPort => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("http://example.com:65536/") {
+        UrlErr.InvalidPort => true,
+        _ => false,
+    }
+    )
+    assert(match Parse("http://example.com:abc/") {
+        UrlErr.InvalidPort => true,
+        _ => false,
+    }
+    )
+}
+
+test "QueryParam handles normal, empty, and key-only entries" {
+    assert((QueryParam("a=1&b=2&a=3", "a") ?? "") == "1")
+    assert((QueryParam("a=1&empty=&flag&b=2", "b") ?? "") == "2")
+    assert(QueryParam("a=1&empty=&flag", "empty").is_some())
+    assert((QueryParam("a=1&empty=&flag", "empty") ?? "x") == "")
+    assert(QueryParam("a=1&empty=&flag", "flag").is_some())
+    assert((QueryParam("a=1&empty=&flag", "flag") ?? "x") == "")
+    assert(QueryParam("a=1&b=2", "missing").is_none())
+    assert(QueryParam("", "a").is_none())
+}
+
+test "PercentEncode and PercentDecode round-trip and reject bad input" {
+    var enc: [64]u8
+    var dec: [64]u8
+    let sample = b"AZaz09-._~ hello/world?a=1&b=2%"
+    match PercentEncode(sample, enc[..]) {
+        Result.Ok(en) => {
+            assert(enc[0..en].as_str() == "AZaz09-._~%20hello%2Fworld%3Fa%3D1%26b%3D2%25")
+            match PercentDecode(enc[0..en], dec[..]) {
+                Result.Ok(dn) => assert(dec[0..dn] == sample),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+    assert(match PercentDecode(b"%2f", dec[..]) {
+        Result.Ok(dn) => dn == 1 && dec[0] == B_SLASH,
+        _ => false,
+    }
+    )
+    assert(match PercentDecode(b"abc%2", dec[..]) {
+        UrlErr.InvalidEscape => true,
+        _ => false,
+    }
+    )
+    assert(match PercentDecode(b"%ZZ", dec[..]) {
+        UrlErr.InvalidEscape => true,
+        _ => false,
+    }
+    )
+    var tiny: [2]u8
+    assert(match PercentEncode(b" ", tiny[..]) {
+        UrlErr.BufferTooSmall => true,
+        _ => false,
+    }
+    )
+    assert(match PercentDecode(b"abc", tiny[..]) {
+        UrlErr.BufferTooSmall => true,
+        _ => false,
+    }
+    )
+}

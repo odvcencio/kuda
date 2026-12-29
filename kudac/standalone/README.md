@@ -3467,7 +3467,7 @@ The following libraries load when imported. Both `import std.wire` and
   `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
 - `std.flate`, `std.fs`, `std.tar`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
-- `std.space`, `std.task`, `std.time`, `std.toml`, `std.wire`, `std.xml`
+- `std.space`, `std.task`, `std.time`, `std.toml`, `std.url`, `std.wire`, `std.xml`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
 
 Run a sample of the bundled libraries from the unpacked archive.
@@ -3563,10 +3563,14 @@ and `TempDir` (creates `/tmp/<prefix><16-hex>` from `os.random`). Importing
 `std.fs` binds `fs`, so callers that also call builtin `fs.*` should write
 `import std.fs as stdfs`. `std.http` adds `SendFileStream(fd, status, mime,
 extraHeaders, filePath)` to stream files of any size in 32 KiB `fs.pread`
-chunks via `net.write_timeout` without buffering the whole file in RAM. The
-runtime also
-exposes `fs.rmdir`, `fs.chmod`, `fs.symlink`, `fs.readlink`, and
-`clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
+chunks via `net.write_timeout` without buffering the whole file in RAM, and
+`ReceiveLimit(fd, buf, timeoutMs, maxBytes)` to cap request headers at
+`MAX_REQ_BYTES` (16 KiB) while reading request bodies up to
+`min(maxBytes, buf.len)`. `std.url` provides zero-allocation URL parsing
+(`Parse`, `URL`, `UrlErr`, `QueryParam`) and RFC 3986 percent-encoding
+(`PercentEncode`, `PercentDecode`). The runtime also exposes `fs.rmdir`,
+`fs.chmod`, `fs.mode` (`/fs:ro`, POSIX `st_mode`), `fs.symlink`, `fs.readlink`,
+and `clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
 macOS (`libSystem`). `std.https` adds `Client.status`, `Client.headEnd`, `ResponseHeader`, `Do`, and
 `DoFrom` for custom HTTP methods, validated extra headers, request bodies,
 `301`/`302`/`303`/`307`/`308` redirects, zero-allocation case-insensitive
