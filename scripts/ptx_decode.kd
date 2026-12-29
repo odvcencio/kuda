@@ -197,8 +197,15 @@ func emit_cache(dim: u32, prompt: bool) uses /io/stdout:wo {
         println("    mul.rn.f32 %tmp, %x{}, %sine;", j)
         line("    neg.f32 %tmp, %tmp;")
         println("    fma.rn.f32 %left, %x{}, %cosine, %tmp;", i)
-        println("    mul.rn.f32 %tmp, %x{}, %cosine;", j)
-        println("    fma.rn.f32 %right, %x{}, %sine, %tmp;", i)
+        if prompt {
+            println("    mul.rn.f32 %tmp, %x{}, %cosine;", j)
+            println("    fma.rn.f32 %right, %x{}, %sine, %tmp;", i)
+        } else {
+            // The fused single-token kernel rounds the sine product
+            // first. Swapping these operands can change a Q8 code.
+            println("    mul.rn.f32 %tmp, %x{}, %sine;", i)
+            println("    fma.rn.f32 %right, %x{}, %cosine, %tmp;", j)
+        }
         println("    st.global.f32 [%dst+{}], %left;", i * 128)
         println("    st.global.f32 [%dst+{}], %right;", j * 128)
     }
@@ -244,13 +251,144 @@ func attend_row(parts: u32, offset: u32) uses /io/stdout:wo {
     }
 }
 
+// This form of exp uses an integer power of two and a short residual.
+// Replacing it with one ex2(x * log2(e)) changes quantized activation
+// codes near half steps. x is nonpositive, including -infinity.
+func exp_score() uses /io/stdout:wo {
+    line("""
+        fma.rn.f32 %split, %arg, 0f3bbb989d, 0f3f000000;
+        cvt.sat.f32.f32 %split, %split;
+        fma.rm.f32 %split, %split, 0f437c0000, 0f4b400001;
+        add.rn.f32 %power, %split, 0fcb40007f;
+        neg.f32 %power, %power;
+        fma.rn.f32 %power, %arg, 0f3fb8aa3b, %power;
+        fma.rn.f32 %power, %arg, 0f32a57060, %power;
+        mov.b32 %bits, %split;
+        shl.b32 %bits, %bits, 23;
+        mov.b32 %split, %bits;
+        ex2.approx.ftz.f32 %power, %power;
+        mul.rn.f32 %tmp, %power, %split;
+    """)
+}
+
+// The Q8 graph consumes the quantized attention result immediately.
+// Use the same FP32 dot product, exponential and FMA order as the fused
+// reference. Only one exponential is needed since one score is the max.
+func attend_q8(offset: u32) uses /io/stdout:wo {
+    println("    mul.rn.f32 %sum, %query3, %key{};", offset + 3)
+    for i in 0..3 {
+        println("    fma.rn.f32 %sum, %query{}, %key{}, %sum;", 2 - i, offset + 2 - i)
+    }
+    warp_sum()
+    line("""
+        mul.rn.f32 %score, %sum, %scale;
+        max.f32 %next, %score, %max;
+        min.f32 %arg, %score, %max;
+        sub.rn.f32 %arg, %arg, %next;
+        setp.gt.f32 %leader, %score, %max;
+        mov.f32 %max, %next;
+    """)
+    exp_score()
+    line("""
+        selp.f32 %a, %tmp, 0f3f800000, %leader;
+        selp.f32 %b, 0f3f800000, %tmp, %leader;
+        fma.rn.f32 %total, %total, %a, %b;
+    """)
+    for i in 0..4 {
+        println("    mul.rn.f32 %tmp, %acc{}, %a;", i)
+        println("    fma.rn.f32 %acc{}, %b, %val{}, %tmp;", i, offset + i)
+    }
+}
+
+// Two warps own one 64-element group each. Store both FP32 lanes and
+// the two signed bytes at their original offsets, with one scale per group.
+func pack_attention() uses /io/stdout:wo {
+    line("""
+        setp.ge.u32 %done, %thread, 64;
+        @%done ret;
+        .reg .f32 %m<8>, %l<8>, %low, %high, %lo, %hi;
+        .reg .s32 %q0, %q1;
+        .reg .u64 %packed, %scales;
+        mad.lo.u32 %t, %warp, 64, %lane;
+        mov.u64 %p, partial;
+        mad.wide.u32 %p, %t, 4, %p;
+        mov.f32 %max, 0fff800000;
+        mov.f32 %total, 0f00000000;
+        mov.f32 %low, 0f00000000;
+        mov.f32 %high, 0f00000000;
+    """)
+    for i in 0..8 {
+        println("    ld.shared.f32 %m{}, [stats+{}];", i, i * 4)
+        println("    ld.shared.f32 %l{}, [stats+{}];", i, 32 + i * 4)
+        println("    max.f32 %max, %max, %m{};", i)
+    }
+    for i in 0..8 {
+        println("    ld.shared.f32 %lo, [%p+{}];", i * 512)
+        println("    ld.shared.f32 %hi, [%p+{}];", i * 512 + 128)
+        println("    sub.rn.f32 %arg, %m{}, %max;", i)
+        exp_score()
+        println("    fma.rn.f32 %total, %l{}, %tmp, %total;", i)
+        line("    fma.rn.f32 %low, %lo, %tmp, %low;")
+        line("    fma.rn.f32 %high, %hi, %tmp, %high;")
+    }
+    line("""
+        rcp.rn.f32 %tmp, %total;
+        mul.rn.f32 %low, %low, %tmp;
+        mul.rn.f32 %high, %high, %tmp;
+        mad.wide.u32 %o, %head, 512, %o;
+        mad.wide.u32 %o, %t, 4, %o;
+        st.global.f32 [%o], %low;
+        st.global.f32 [%o+128], %high;
+        abs.f32 %lo, %low;
+        abs.f32 %hi, %high;
+        max.f32 %max, %lo, %hi;
+    """)
+    var mask: u32 = 16
+    while mask != 0 {
+        println("    shfl.sync.bfly.b32 %tmp, %max, {}, 31, 0xffffffff;", mask)
+        line("    max.f32 %max, %max, %tmp;")
+        mask >>= 1
+    }
+    line("""
+        ld.param.u64 %packed, [QX];
+        ld.param.u64 %scales, [XS];
+        mad.wide.u32 %packed, %head, 128, %packed;
+        mad.wide.u32 %packed, %t, 1, %packed;
+        mad.wide.u32 %scales, %head, 8, %scales;
+        mad.wide.u32 %scales, %warp, 4, %scales;
+        mul.rn.f32 %scale, %max, 0f3c010204;
+        @%leader st.global.f32 [%scales], %scale;
+        setp.gt.f32 %done, %scale, 0f00000000;
+        mov.f32 %tmp, 0f00000000;
+        @%done rcp.rn.f32 %tmp, %scale;
+        mul.rn.f32 %low, %low, %tmp;
+        mul.rn.f32 %high, %high, %tmp;
+        cvt.rni.s32.f32 %q0, %low;
+        cvt.rni.s32.f32 %q1, %high;
+        max.s32 %q0, %q0, -127;
+        max.s32 %q1, %q1, -127;
+        min.s32 %q0, %q0, 127;
+        min.s32 %q1, %q1, 127;
+        st.global.u8 [%packed], %q0;
+        st.global.u8 [%packed+32], %q1;
+        ret;
+    }
+    """)
+}
+
 // Eight warps visit interleaved cache rows. Each carries an online
 // softmax in registers. Only the partial results go to shared memory.
-func emit_attention(dim: u32) uses /io/stdout:wo {
+func emit_attention(dim: u32, packed: bool) uses /io/stdout:wo {
     let parts = dim / 32
     let bytes = dim * 4
-    let rows: u32 = 8
-    println(".visible .entry kd_attention_{}(", dim)
+    var rows: u32 = 8
+    if packed {
+        rows = 4
+        line(".visible .entry kd_attention_q8_128(")
+        line("    .param .u64 QX, .param .u64 XS,")
+    } else {
+        println(".visible .entry kd_attention_{}(", dim)
+    }
     line("""
         .param .u64 Q, .param .u64 KC, .param .u64 VC, .param .u64 OUT, .param .u64 POS,
         .param .u32 GROUP, .param .u32 NK, .param .u32 CAP, .param .f32 SCALE, .param .u32 WINDOW
@@ -263,6 +401,10 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
         .reg .f32 %max, %total, %sum, %tmp, %scale, %next, %a, %b, %score;
         .shared .align 4 .b8 stats[64];
     """)
+    if packed {
+        line("    .reg .f32 %arg, %split, %power;")
+        line("    .reg .u32 %bits;")
+    }
     println("    .shared .align 4 .b8 partial[{}];", bytes * 8)
     println("    .reg .f32 %query<{}>, %key<{}>, %val<{}>, %acc<{}>;", parts, parts * rows, parts * rows, parts)
     line("""
@@ -314,7 +456,7 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
     BATCH:
         sub.u32 %step, %pos, %t;
     """)
-    // Only enter the unrolled loop if this warp owns all eight rows.
+    // Only enter the unrolled loop if every load in the batch is valid.
     // %t is already in range. Check the last offset before any load.
     println("    setp.lt.u32 %done, %step, {};", (rows - 1) * 8)
     line("    @%done bra TOKEN;")
@@ -322,7 +464,11 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
         fetch_row(parts, r * parts)
     }
     for r in 0..rows {
-        attend_row(parts, r * parts)
+        if packed {
+            attend_q8(r * parts)
+        } else {
+            attend_row(parts, r * parts)
+        }
     }
     println("    add.u32 %t, %t, {};", rows * 8)
     line("""
@@ -332,7 +478,11 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
     TOKEN:
     """)
     fetch_row(parts, 0)
-    attend_row(parts, 0)
+    if packed {
+        attend_q8(0)
+    } else {
+        attend_row(parts, 0)
+    }
     line("""
         add.u32 %t, %t, 8;
         setp.le.u32 %done, %t, %pos;
@@ -351,6 +501,10 @@ func emit_attention(dim: u32) uses /io/stdout:wo {
         println("    st.shared.f32 [%p+{}], %acc{};", i * 128, i)
     }
     line("    bar.sync 0;")
+    if packed {
+        pack_attention()
+        return
+    }
     println("    setp.ge.u32 %done, %thread, {};", dim)
     line("""
         @%done ret;
@@ -401,12 +555,13 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
     line(".address_size 64")
     if width != "128" {
         emit_cache(64, false)
-        emit_attention(64)
+        emit_attention(64, false)
         emit_cache(64, true)
     }
     if width != "64" {
         emit_cache(128, false)
-        emit_attention(128)
+        emit_attention(128, false)
+        emit_attention(128, true)
         emit_cache(128, true)
     }
     return 0

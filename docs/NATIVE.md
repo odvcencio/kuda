@@ -150,6 +150,14 @@ kuda build --target=native -o ./emit-decode scripts/ptx_decode.kd
 kuda run scripts/test_ptx_decode.kd -- ./emit-decode "$(command -v ptxas)"
 ```
 
+For Q8 projection after width-128 attention, use `kd_attention_q8_128`
+in place of `kd_attention_128`. Prepend two device pointers to the same
+argument list. `QX` receives `128 × nq` signed bytes in head order and
+`XS` receives `2 × nq` float32 scales. Each group of 64 values shares its
+maximum absolute value divided by 127. Zero groups have zero scale and
+codes. The entry also writes the ordinary float output. Consume the packed
+values on the same stream without a separate quantization launch.
+
 Omit the final argument to test the generator without the CUDA toolkit.
 The PTX targets SM 7.5 and later. Launch the following two entries in
 order on the same stream. Use one-dimensional grids and blocks, with
