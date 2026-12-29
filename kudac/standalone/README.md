@@ -3521,9 +3521,7 @@ rings, and the build prints a note.
 - `net.listen` asks for a queue of 4,096 connections, not 128. The kernel
   lowers that to `net.core.somaxconn`.
 - `net.close` ends the operations of other tasks on that descriptor with error
-  9. Without the flag, such a task can wait for ever if it runs on another
-  thread. `net.close` returns when that thread has let go of the descriptor,
-  so it can wait until a task there that computes comes to its next wait.
+  9, waiting until any active descriptor lease ends before recycling the number.
 - After a program ends, the kernel needs some milliseconds to free its ports.
   `net.listen` therefore tries for 100 ms before it reports error 98 (address
   in use).

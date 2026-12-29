@@ -149,6 +149,12 @@ struct Slot {
     // above zero also says that the task has called net.poll.
     offset: u32,
     length: u32,
+    // Active descriptor lease and close coordination (matching #269).
+    leaseFDPlus1: u32,
+    inSyscall: bool,
+    leaseClosed: bool,
+    leaseWaiting: bool,
+    closingFDPlus1: u32,
 }
 
 var slots: [4096]Slot
@@ -269,6 +275,10 @@ func Rings() {
     // MADV_NOHUGEPAGE: one touched page must not become two megabytes.
     advisePages(stacks as usize, capacity * stackBytes() + room, 15)
     tables = stacks + ((capacity * stackBytes()) as u64)
+    for w in 0..workerCount() {
+        places[w].fd = -1
+        bells[w] = -1
+    }
     ringed = openRings()
 }
 
@@ -306,26 +316,26 @@ func openRings() -> bool {
 
 func dropRingOnly(w: usize) {
     if places[w].entries != 0 && places[w].entriesSize != 0 {
-        unmapPages(places[w].entries as usize, places[w].entriesSize)
+        let _rc = unmapPages(places[w].entries as usize, places[w].entriesSize)
         places[w].entries = 0
         places[w].entriesSize = 0
     }
     if places[w].base != 0 && places[w].baseSize != 0 {
-        unmapPages(places[w].base as usize, places[w].baseSize)
+        let _rc = unmapPages(places[w].base as usize, places[w].baseSize)
         places[w].base = 0
         places[w].baseSize = 0
     }
-    if places[w].fd > 0 {
-        ringDrop(places[w].fd)
-        places[w].fd = 0
+    if places[w].fd >= 0 {
+        let _rc = ringDrop(places[w].fd)
+        places[w].fd = -1
     }
 }
 
 func dropRing(w: usize) {
     dropRingOnly(w)
-    if bells[w] > 0 {
-        ringDrop(bells[w] as i64)
-        bells[w] = 0
+    if bells[w] >= 0 {
+        let _rc = ringDrop(bells[w] as i64)
+        bells[w] = -1
     }
 }
 
@@ -337,6 +347,12 @@ func openBells(flags: i32) -> bool {
     for w in 0..workerCount() {
         let fd = eventFD(0, flags)
         if fd < 0 {
+            for j in 0..w {
+                if bells[j] >= 0 {
+                    let _rc = ringDrop(bells[j] as i64)
+                    bells[j] = -1
+                }
+            }
             return false
         }
         bells[w] = fd as i32
@@ -357,8 +373,8 @@ func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
     places[w].fd = fd
     // SINGLE_MMAP, NODROP and EXT_ARG.
     if (p[5] & 0x103) != 0x103 {
-        ringDrop(fd)
-        places[w].fd = 0
+        let _rc = ringDrop(fd)
+        places[w].fd = -1
         return false
     }
     // p[10..20] are offsets of the submission queue, p[20..30] those of the
@@ -370,16 +386,16 @@ func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
     }
     let base = mapPages(0, size, 3, 0x8001, fd, 0)
     if base < 0 {
-        ringDrop(fd)
-        places[w].fd = 0
+        let _rc = ringDrop(fd)
+        places[w].fd = -1
         return false
     }
     let entriesSize = (p[0] as usize) * 64
     let entries = mapPages(0, entriesSize, 3, 0x8001, fd, 0x10000000)
     if entries < 0 {
-        unmapPages(base as usize, size)
-        ringDrop(fd)
-        places[w].fd = 0
+        let _rc = unmapPages(base as usize, size)
+        let _rc2 = ringDrop(fd)
+        places[w].fd = -1
         return false
     }
     let order = halves((base as u64) + (p[16] as u64), p[0] as usize)
@@ -389,10 +405,10 @@ func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
     // IORING_REGISTER_RESTRICTIONS. After ringEnable the ring also refuses
     // every further change to itself.
     if ringRestrict(fd, 11, list, n) != 0 {
-        unmapPages(entries as usize, entriesSize)
-        unmapPages(base as usize, size)
-        ringDrop(fd)
-        places[w].fd = 0
+        let _rc = unmapPages(entries as usize, entriesSize)
+        let _rc2 = unmapPages(base as usize, size)
+        let _rc3 = ringDrop(fd)
+        places[w].fd = -1
         return false
     }
     places[w].base = base as u64
@@ -425,7 +441,9 @@ func Start() {
         }
         if !ringed {
             // For ppoll the bell must not block.
-            assert(openBells(526336))
+            if !openBells(526336) {
+                os.exit(71)
+            }
         }
     }
     if ringed {
@@ -450,12 +468,14 @@ func Start() {
                     dropRing(i)
                 }
                 ringed = false
-                assert(openBells(526336))
+                if !openBells(526336) {
+                    os.exit(71)
+                }
             } else {
                 // Keep bells[w] intact because sibling workers may already signal it.
                 dropRingOnly(w)
             }
-            mine.fd = 0
+            mine.fd = -1
             mine.entries = 0
             mine.on = false
         } else {
@@ -891,6 +911,9 @@ func dropClosed(w: usize) {
     }
     release()
     endCanceled()
+    if mine.pollers != End {
+        endPolls()
+    }
     acquire()
     while closer != End {
         let next = slots[closer as usize].link
@@ -1190,21 +1213,176 @@ func listed(kind: u8, until: u64) {
     park()
 }
 
-func fdTry(fd: i32) -> !void {
-    if fd < 0 {
-        fail 9
+func hasLeaseClosingLocked(key: u32) -> bool {
+    for i in 0..highest + 1 {
+        if slots[i].closingFDPlus1 == key {
+            return true
+        }
     }
-    slots[current].reason = 0
+    return false
 }
 
-func fdDone(fd: i32) {}
+func wakeLeaseClosersLocked(key: u32) {
+    for i in 0..highest + 1 {
+        if slots[i].state == Closing && slots[i].leaseWaiting && slots[i].closingFDPlus1 == key {
+            var busy = false
+            for j in 0..highest + 1 {
+                if j != i && slots[j].inSyscall && slots[j].leaseFDPlus1 == key {
+                    busy = true
+                    break
+                }
+            }
+            if !busy {
+                slots[i].leaseWaiting = false
+                runnable(i)
+            }
+        }
+    }
+}
 
+func clearLeaseLocked(key: u32) {
+    let s = &mut slots[current]
+    s.inSyscall = false
+    s.leaseFDPlus1 = 0
+    s.leaseClosed = false
+    s.expired = false
+    wakeLeaseClosersLocked(key)
+}
+
+func fdKey(fd: i32) -> u32 {
+    if fd < 0 || fd == 0x7fffffff {
+        return 0
+    }
+    return (fd as u32) + 1
+}
+
+func fdTry(fd: i32) -> !void {
+    let key = fdKey(fd)
+    guard key != 0 else {
+        fail 9
+    }
+    acquire()
+    if hasLeaseClosingLocked(key) {
+        release()
+        fail 9
+    }
+    let s = &mut slots[current]
+    s.leaseFDPlus1 = key
+    s.inSyscall = true
+    s.leaseClosed = false
+    s.reason = 0
+    release()
+}
+
+func fdDone(fd: i32) {
+    let key = fdKey(fd)
+    guard key != 0 else {
+        return
+    }
+    acquire()
+    let s = &mut slots[current]
+    if s.leaseFDPlus1 == key {
+        s.inSyscall = false
+        s.leaseFDPlus1 = 0
+        s.leaseClosed = false
+        wakeLeaseClosersLocked(key)
+    }
+    release()
+}
+
+// Atomically release the in-flight syscall marker, enter Polling under the
+// scheduler lock so Close(fd) cannot recycle fd in the gap, and re-enter the
+// syscall lease on wakeup only if fd was not closed.
 func fdWait(fd: i32, events: u64, until: u64) -> !void {
-    waitIO(fd, events, until)?
+    let key = fdKey(fd)
+    guard key != 0 else {
+        fail 9
+    }
+    let start = current * Batch
+    acquire()
+    let s = &mut slots[current]
+    s.inSyscall = false
+    if s.leaseClosed || hasLeaseClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    if until != 0 && ticks() >= until {
+        clearLeaseLocked(key)
+        release()
+        fail 110
+    }
+    wakeLeaseClosersLocked(key)
+    let savedLen = s.length
+    let savedEntry = batches[start]
+    batches[start] = (fd as u32 as u64) | (events << 32)
+    s.length = 1
+    s.reason = 0
+    s.expired = false
+    s.fired = false
+    s.deadline = until
+    if until != 0 {
+        endsAt(until)
+    }
+    s.link = mine.pollers
+    mine.pollers = current as u32
+    s.state = Polling
+    park()
+    acquire()
+    let wasFired = s.fired
+    let wasReason = s.reason
+    let wasClosed = s.leaseClosed || hasLeaseClosingLocked(key)
+    batches[start] = savedEntry
+    s.length = savedLen
+    s.reason = 0
+    s.expired = false
+    s.fired = false
+    if wasClosed || wasReason != 0 {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    if !wasFired {
+        clearLeaseLocked(key)
+        release()
+        fail 110
+    }
+    s.inSyscall = true
+    release()
 }
 
 func fdCooperate(fd: i32) -> !void {
-    cooperate()
+    if current == 0 {
+        return
+    }
+    quantum += 1
+    if quantum < 32 {
+        return
+    }
+    quantum = 0
+    let key = fdKey(fd)
+    guard key != 0 else {
+        fail 9
+    }
+    acquire()
+    let s = &mut slots[current]
+    s.inSyscall = false
+    if s.leaseClosed || hasLeaseClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    wakeLeaseClosersLocked(key)
+    ready(current)
+    park()
+    acquire()
+    if slots[current].leaseClosed || hasLeaseClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    slots[current].inSyscall = true
+    release()
 }
 
 func waitIO(fd: i32, events: u64, until: u64) -> !void {
@@ -1214,8 +1392,12 @@ func waitIO(fd: i32, events: u64, until: u64) -> !void {
     let op = opPoll()
     if mine.on && op != 0 {
         // Any other result means that the next call on fd will not wait.
-        if perform(op, fd, 0, 0, events << 32, until, 0) == ETIMEDOUT {
+        let rc = perform(op, fd, 0, 0, events << 32, until, 0)
+        if rc == ETIMEDOUT {
             fail 110
+        }
+        if rc == EBADF {
+            fail 9
         }
         return
     }
@@ -1403,11 +1585,36 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
         fail 22
     }
     let start = current * Batch
+    var immediate: usize = 0
+    acquire()
     for i in 0..fds.len {
-        batches[start + i] = (fds[i] as u32 as u64) | ((events[i] as u64) << 32)
+        let key = fdKey(fds[i])
+        if key == 0 || hasLeaseClosingLocked(key) {
+            out[i] = 32
+            batches[start + i] = (fds[i] as u32 as u64) | (32u64 << 48)
+            immediate += 1
+        } else {
+            out[i] = 0
+            batches[start + i] = (fds[i] as u32 as u64) | ((events[i] as u64) << 32)
+        }
     }
-    slots[current].length = fds.len as u32
-    listed(Polling, ticks() + (ms as u64) * 1000000)
+    if immediate != 0 {
+        release()
+        return immediate
+    }
+    let until = ticks() + (ms as u64) * 1000000
+    let s = &mut slots[current]
+    s.length = fds.len as u32
+    s.expired = false
+    s.fired = false
+    s.deadline = until
+    if until != 0 {
+        endsAt(until)
+    }
+    s.link = mine.pollers
+    mine.pollers = current as u32
+    s.state = Polling
+    park()
     var found: usize = 0
     for i in 0..fds.len {
         out[i] = (batches[start + i] >> 48) as u16
@@ -1420,35 +1627,91 @@ func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
 
 // An operation in flight keeps its file open, and its task would wait for
 // ever. So end the operations on fd first. Their tasks get error 9. The
-// number of the descriptor becomes free only when no worker has an entry with
-// it, so an old entry never reaches a new connection.
+// number of the descriptor becomes free only when no worker has an entry or
+// active fd lease with it, so an old entry never reaches a new connection.
+// Callers must close each descriptor once (single-owner close contract).
 func Close(fd: i32) {
-    if fd >= 0 {
-        endWaits(fd)
+    let key = fdKey(fd)
+    if key == 0 {
+        let _ignored = closeFD(fd)
+        return
+    }
+    acquire()
+    if hasLeaseClosingLocked(key) {
+        release()
+        return
+    }
+    slots[current].closingFDPlus1 = key
+    for i in 0..highest + 1 {
+        if slots[i].leaseFDPlus1 == key {
+            slots[i].leaseClosed = true
+        }
+    }
+    release()
+    endWaits(fd)
+    acquire()
+    while true {
+        var busy = false
+        for i in 0..highest + 1 {
+            if i != current && slots[i].inSyscall && slots[i].leaseFDPlus1 == key {
+                busy = true
+                break
+            }
+        }
+        if !busy {
+            break
+        }
+        slots[current].leaseWaiting = true
+        slots[current].state = Closing
+        park()
+        acquire()
+        slots[current].leaseWaiting = false
     }
     let _ignored = closeFD(fd)
+    slots[current].closingFDPlus1 = 0
+    release()
 }
 
 func endWaits(fd: i32) {
     let w = workerIndex()
     let bucket = (fd as usize) & (Buckets - 1)
     for v in 0..workerCount() {
-        if flights[v * Buckets + bucket] == 0 {
-            continue
-        }
         var found = false
         acquire()
+        if flights[v * Buckets + bucket] != 0 {
+            for i in 0..highest + 1 {
+                let s = &mut slots[i]
+                let mark = s.mark
+                if mark == 0 || s.descriptor != fd || s.mark != mark || (s.owner as usize) != v {
+                    continue
+                }
+                found = true
+                if v == w {
+                    cancel(i, EBADF)
+                } else {
+                    s.closed = mark
+                }
+            }
+        }
+        // Mark matching Polling entries (both net.poll and fdWait) with
+        // POLLNVAL and wake worker v so fd is not recycled while still polled.
         for i in 0..highest + 1 {
             let s = &mut slots[i]
-            let mark = s.mark
-            if mark == 0 || s.descriptor != fd || s.mark != mark || (s.owner as usize) != v {
-                continue
-            }
-            found = true
-            if v == w {
-                cancel(i, EBADF)
-            } else {
-                s.closed = mark
+            if s.state == Polling && s.length != 0 && (s.owner as usize) == v {
+                let from = i * Batch
+                var hit = false
+                for j in 0..s.length as usize {
+                    let entry = batches[from + j]
+                    if (entry as u32 as i32) == fd {
+                        batches[from + j] = (fd as u32 as u64) | (32u64 << 48)
+                        hit = true
+                    }
+                }
+                if hit {
+                    s.fired = true
+                    s.reason = EBADF
+                    found = true
+                }
             }
         }
         if found && v != w {
