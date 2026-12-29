@@ -430,6 +430,57 @@ an entry length check with `?`. An assertion that stops this input increments
 `assertion_exits` in JSON. It still traps at runtime. An empty list of
 counterexamples does not establish safety for every input.
 
+### Verify declarations
+
+A `verify` block states an invariant. For example, this block checks
+that a durable log position never exceeds the appended position.
+
+~~~kuda
+pkg log
+
+verify "ordered"(a: u8, b: u8) {
+    let appended: u64 = (a as u64) + 1
+    var durable: u64 = b as u64
+    if durable > appended { durable = appended }
+    verify.invariant(durable <= appended, "durable <= appended")
+}
+~~~
+
+Run `kuda verify --json log.kd`. Each entry in `verify_blocks` has a
+status, a count of proved invariants, a reason and a source location.
+When a comparison fails or remains open, the verifier tries each
+combination of zero and the maximum of each unsigned parameter. It also
+tries the first 16 distinct constant values and their neighbors, varying
+one parameter while keeping the others zero. It accepts up to six
+parameters for replay and runs at most 256 trials per module. If a trial
+fails, `inputs` lists the values in declaration order.
+The MCP tool `kuda_verify` returns the same `verify_blocks` entries.
+These trials can find a counterexample, but cannot prove an invariant.
+
+A block with no invariant is unproven. Both `UNPROVEN` and
+`COUNTEREXAMPLE` make the command exit with status 1.
+
+- `PROVED` covers the stated invariants in the supported model. The
+  verifier uses the full ranges of unsigned parameters. It tracks
+  nonoverflowing additions and products, upper bounds established by
+  a conditional assignment, and simple comparisons of deadlines.
+- The finite state model follows the declared `@fsm` graph, including
+  explicit enum tags, terminal states and fallible transitions.
+- The storage model covers one new file in an isolated `rfork(1)`.
+  A write appends literal bytes. File control 0 makes the current length
+  durable. Directory control 1 makes the entry durable. One simulated
+  power cut discards unsynced bytes. The model also supports a virtual
+  clock advanced by an unsigned duration. It performs no host I/O.
+- `COUNTEREXAMPLE` identifies a false condition, rejected transition
+  or lost directory entry. Unsupported operations, possible overflow
+  and conditions the verifier cannot establish give `UNPROVEN`.
+  General function calls, arbitrary branches, device behavior and
+  concurrent schedules are outside this model.
+
+Try `kuda verify examples/verify_wal.kd` to check both recovery and
+expiry. A result for these models makes no claim about a real disk or
+the behavior of code outside the blocks.
+
 Use `build -o OUTPUT INPUT` for the package compiler. The single-file
 driver takes positional paths, for example
 `build --target=native --platform=linux/arm64 input.kd output`. It
