@@ -77,12 +77,12 @@ Each function becomes an entry with the same name. PTX reserves the name
 Pass one 64-bit device
 pointer per slice in declaration order, followed by **one** unsigned 32-bit
 element count shared by every slice. For `residual`, pass `dst`, `delta` and
-the count. Provide disjoint buffers of that length, aligned to four bytes.
+the count. Provide disjoint buffers of that length, aligned to the size of each element.
 Use a one-dimensional grid of one-dimensional blocks. Launch at least
 as many threads as there are elements.
 Extra threads exit before loading data. Skip the launch for zero elements.
 
-Use one to sixteen `f32` slices with exactly one mutable slice. Each function
+Use one to sixteen `f32` or `u16` slices with exactly one mutable slice. Each function
 must contain one `par for` from zero up to the mutable slice's exclusive
 length and one assignment to its current element. The expression may read
 the same index of any slice, including the destination. Combine those reads
@@ -91,6 +91,28 @@ nearest, ties to even. Expressions can have up to 32 levels, including
 parentheses and the leaf read. Other statements, attributes, types and
 index expressions fail the build. A failed build preserves the previous
 output even when earlier functions compiled successfully.
+
+### Use BF16 storage with FP32 arithmetic
+
+Use `math.bf16_from_bits(u16)` to expand a BF16 word to `f32` and
+`math.bf16_bits(f32)` to narrow the result to `u16`. These functions work
+in native programs and PTX maps. Narrowing rounds to the nearest BF16 value,
+with ties going to the even result. It keeps signed zero and infinity.
+A NaN keeps its sign and high payload bits and becomes quiet.
+
+```kuda
+func add(dst: []mut u16, delta: []u16) {
+    par for i in 0..dst.len {
+        dst[i] = math.bf16_bits(math.bf16_from_bits(dst[i]) + math.bf16_from_bits(delta[i]))
+    }
+}
+```
+
+In PTX maps, wrap each `u16` load directly in `math.bf16_from_bits` and
+each `u16` store expression in `math.bf16_bits`. FP32 slices can appear
+alongside packed slices. The count is in elements for both. A `u16` slice
+contains two bytes per element. The target uses bit operations on SM 75
+and later, so the same image works on devices without BF16 instructions.
 
 ## Build a program again
 
