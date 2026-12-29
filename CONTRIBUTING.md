@@ -54,10 +54,4 @@ kuda run build.kd -- fuzz-smoke
 
 ## Pull Request Checklist
 
-- [ ] `kuda run scripts/check_policy.kd -- origin/main` passes (0 new `.go`, net Go `<= 0`, 0 Makefiles, 0 shell scripts).
-- [ ] `kuda run build.kd -- vet` passes cleanly (`CGO_ENABLED=0` and `CGO_ENABLED=1`).
-- [ ] `kuda run build.kd -- test-race` passes across all packages with tests.
-- [ ] `kuda run build.kd -- bootstrap` confirms `fixed_point_c: true` and `fixed_point_bin: true` (required for changes touching `frontend/`, `ir/`, `emit/c23/`, `emit/c23parser/`, or `selfhost/`).
-- [ ] New or modified `KDxxxx` diagnostic codes are documented in `frontend/diag_catalog.go` with valid `GoodExample` snippets.
-- [ ] New tests cover both success and failure/boundary paths, and regression fixes cite failing-before/passing-after results.
-- [ ] `git status` is clean with zero host-specific paths, secrets, or stray build outputs.
+Pull requests follow [`.github/pull_request_template.md`](.github/pull_request_template.md): what changed and why, the invariants and platforms it affects, the commands you ran with their results, what you did not verify, and a short checklist of the gates. [`AGENTS.md`](AGENTS.md) section 5 says how `buckley pr` fills it.
