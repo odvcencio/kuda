@@ -1,0 +1,656 @@
+pkg main
+
+// The builder: a second reader of the tokens of a function, next to
+// expression.kd, statement.kd and calls.kd. Those have already compiled the
+// function once, so every error of the program is reported, and what comes
+// here is correct source. A form that this file does not know makes the
+// function fall back: the reader fails with a reason and no message.
+//
+// The order of evaluation is that of the direct path. A scalar operand is
+// read when it is met. A block, also a slice in memory, is read when the
+// operation that uses it runs.
+struct MirLoop {
+    breaks: usize, // open jumps to the end
+    nexts: usize, // open jumps to the next iteration
+    defers: usize,
+}
+
+var mirLoops: [256]MirLoop
+
+var mirLooping: usize
+
+// A call that is built in place of the call instruction.
+struct MirInline {
+    depth: usize,
+    exits: usize, // open jumps of its return statements
+    home: usize, // where they leave the result
+}
+
+var mirInside: MirInline
+
+func mirNo(reason: str) -> i32 {
+    mirStop(reason)
+    return 1
+}
+
+func mirBuild(f: usize) {
+    mirReadBody(f)
+    localFloor = 0
+    expansion.depth = 0
+}
+
+func mirReadBody(f: usize) {
+    currentFn = f
+    let d = funcs[f].decl
+    namespace = decls[d].ns
+    generics(f)
+    pos = decls[d].body
+    locals = 0
+    ndef = 0
+    mirLooping = 0
+    mirInside = MirInline.{  }
+    expandedTokens = 0
+    takenCount = 0
+    collectTaken(pos)
+    mirVarCount = 0
+    mirDepth = 0
+    mirHead = 0
+    for i in 0..mirLeafHash.len {
+        mirLeafHash[i] = 0
+    }
+    mirHere = mirBlockHere()
+    blocks[mirHere].sealed = true
+    mirPlace(mirHere)
+    mirParameters(f)
+    if types[funcs[f].result].kind == Result {
+        mirClear(mirLeaf(MOut, MirPtr, 0), 0, types[funcs[f].result].size)
+    }
+    let ok = mirBody()
+    if ok.err != 0 && !mirHalted {
+        mirStop("a form that the builder does not know")
+    }
+    if mirHalted {
+        return
+    }
+    if mirGoesOn() {
+        mirLeave(funcs[f].result)
+    }
+}
+
+// A scalar or a slice becomes a variable. A block stays in the argument
+// block of the caller, and so does a parameter whose address is taken.
+func mirParameters(f: usize) {
+    for i in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + i]
+        if p.reg != 0 {
+            let x = mirPlain(mirLeaf(MParam, mirType(p.ty), i), p.ty)
+            mirDeclare(p.name, p.ty, x)
+            continue
+        }
+        let out = mirLeaf(MOut, MirPtr, 0)
+        let x = mirMemory(out, p.offset, p.ty)
+        if types[p.ty].size == 0 || block(p.ty) && !view(p.ty) || isTaken(p.name) {
+            bindLocal(p.name, p.ty, PtrHome + mirAddress(x))
+        } else {
+            mirDeclare(p.name, p.ty, x)
+        }
+    }
+}
+
+// Return from the function. A scalar result is already in place unless this
+// is the end of a body without a return statement.
+func mirLeave(ret: usize) {
+    var x: usize = 0
+    if funcs[currentFn].direct && ret != Void {
+        x = mirNothing(mirType(ret))
+    }
+    mirMake(MRet, Void, x, 0)
+    mirLost()
+}
+
+// --- Statements ---
+func mirBody() -> !void {
+    need("{")
+    let depth = ndef
+    let slots = mirSlots
+    let scope = locals
+    let variables = mirVarCount
+    while !take("}") {
+        let mark = mirSlots
+        let used = mirVarCount
+        if take("var") || take("let") {
+            mirLocal()?
+        } else {
+            mirStatement()?
+            mirSlots = mark
+            mirVarCount = used
+        }
+        if mirHalted {
+            fail 1
+        }
+    }
+    mirCleanup(depth)?
+    ndef = depth
+    locals = scope
+    mirSlots = slots
+    mirVarCount = variables
+}
+
+func mirCleanup(depth: usize) -> !void {
+    let saved = pos
+    let old = ndef
+    while ndef > depth {
+        ndef -= 1
+        pos = defers[ndef]
+        var skip: usize = 0
+        if tokens[pos - 1].word == "errdefer" {
+            let code = mirLoadFrom(mirLeaf(MOut, MirPtr, 0), 0, U32)
+            let failed = mirTest(mirPlain(mirCompare(5, code, mirNumberOf(0)), Bool))
+            skip = failed.b
+            mirOpen(failed.a)
+        }
+        if is("{") {
+            mirBody()?
+        } else {
+            mirStatement()?
+        }
+        if skip != 0 {
+            let b = mirBlockHere()
+            mirGoto(b)
+            mirBind(skip, b)
+            mirSeal(b)
+            mirStart(b)
+        }
+    }
+    ndef = old
+    pos = saved
+}
+
+func mirLocal() -> !void {
+    let name = pos
+    ident()
+    var t: usize = 0
+    if take(":") {
+        t = resultType()
+    }
+    if take("=") {
+        let x = mirValue(t)?
+        if t == 0 {
+            t = x.ty
+        }
+        if tokens[name - 1].word != "let" {
+            t = unspanned(t)
+        }
+        mirDeclare(name, t, mirCoerce(x, t)?)
+        return
+    }
+    if !block(t) && types[t].size != 0 {
+        mirDeclare(name, t, mirPlain(mirNothing(mirType(t)), t))
+        return
+    }
+    if view(t) && !isTaken(name) {
+        mirDeclare(name, t, Node.{ kind: NPair, ty: t, a: mirNumberOf(0), b: mirNumberOf(0) })
+        return
+    }
+    let at = mirSlot(types[t].size)
+    mirClear(mirLeaf(MFrame, MirPtr, at), 0, types[t].size)
+    bindLocal(name, t, at)
+}
+
+// The block that follows an `if` or an arm: it continues from here and from
+// the open jumps of the list.
+func mirMeet(list: usize) {
+    let b = mirBlockHere()
+    mirGoto(b)
+    mirBind(list, b)
+    mirSeal(b)
+    mirStart(b)
+}
+
+func mirIf() -> !void {
+    let c = mirTest(mirValue(Bool)?)
+    mirOpen(c.a)
+    mirBody()?
+    if !take("else") {
+        mirMeet(c.b)
+        return
+    }
+    let done = mirEnd(MJump, 0)
+    mirOpen(c.b)
+    if take("if") {
+        mirIf()?
+    } else {
+        mirBody()?
+    }
+    mirMeet(done)
+}
+
+// The condition of a loop stands before the loop and again at its end if it
+// is short and calls nothing. Otherwise the loop starts with it.
+func mirWhile() -> !void {
+    let from = pos
+    var end = pos
+    while mark(end) != "{" && end < count {
+        end += 1
+    }
+    let twice = end - from <= 24 && pure(from, end)
+    var before: Node
+    if twice {
+        before = mirTest(mirValue(Bool)?)
+    } else {
+        before.a = mirEnd(MJump, 0)
+    }
+    mirDepth += 1
+    let top = mirBlockHere()
+    mirBind(before.a, top)
+    mirStart(top)
+    var out = before.b
+    if !twice {
+        let c = mirTest(mirValue(Bool)?)
+        out = c.b
+        mirOpen(c.a)
+    }
+    mirEnterLoop()?
+    mirBody()?
+    let loop = mirLeaveLoop()
+    if loop.nexts != 0 {
+        mirMeet(loop.nexts)
+    }
+    if twice {
+        let after = pos
+        pos = from
+        let c = mirTest(mirValue(Bool)?)
+        pos = after
+        mirBind(c.a, top)
+        out = mirJoined(out, c.b)
+    } else {
+        mirGoto(top)
+    }
+    mirSeal(top)
+    mirDepth -= 1
+    mirOpen(mirJoined(out, loop.breaks))
+}
+
+func mirEnterLoop() -> !void {
+    if mirLooping == mirLoops.len {
+        fail mirNo("too many loops inside each other")
+    }
+    mirLoops[mirLooping] = MirLoop.{ defers: ndef }
+    mirLooping += 1
+}
+
+func mirLeaveLoop() -> MirLoop {
+    mirLooping -= 1
+    return mirLoops[mirLooping]
+}
+
+// `for i in low..high`, `for x in xs` and `for i, x in xs`. The counter has
+// 64 bits when the limit does not fit the type of the index.
+func mirFor() -> !void {
+    let name = pos
+    ident()
+    var second: usize = 0
+    if take(",") {
+        second = pos
+        ident()
+    }
+    need("in")
+    let source = mirValue(U64)?
+    var t = source.ty
+    var range = is("..") || is("..=")
+    var first: usize = 0
+    var limit: usize = 0
+    var start: usize = 0
+    var inclusive = false
+    var counter = U64
+    if range {
+        first = mirScalar(source)
+        inclusive = take("..=")
+        if !inclusive {
+            need("..")
+        }
+        let high = mirValue(t)?
+        limit = mirScalar(high)
+        if !integer(mirType(t)) || !integer(mirType(high.ty)) {
+            fail mirNo("a loop over a range that is not of integers")
+        }
+        counter = mirType(t)
+        if !fits(mirType(high.ty), counter) {
+            counter = U64
+            if signed(t) {
+                counter = I64
+            }
+        }
+    } else {
+        first = mirNumberOf(0)
+        if view(t) {
+            let x = mirPairOf(source)
+            start = x.a
+            limit = x.b
+        } else {
+            if types[t].kind != Array || source.kind != NPlace {
+                fail mirNo("a loop over this value")
+            }
+            start = mirAddress(source)
+            limit = mirNumberOf(types[t].length)
+        }
+    }
+    var less = condition("<", signed(counter))
+    if inclusive {
+        less = condition("<=", signed(counter))
+    }
+    let scope = locals
+    let variables = mirVarCount
+    let index = mirVariable(counter)
+    mirWrite(index, first)
+    let before = mirTest(mirPlain(mirCompare(less, first, limit), Bool))
+    mirDepth += 1
+    let top = mirBlockHere()
+    mirBind(before.a, top)
+    mirStart(top)
+    let slots = mirSlots
+    if range {
+        if counter != mirType(t) || isTaken(name) {
+            let x = mirConvert(mirRead(index), counter, t)
+            mirDeclare(name, t, mirPlain(x, t))
+        } else {
+            bindLocal(name, t, VarHome + index)
+        }
+    } else {
+        let elem = types[t].elem
+        if second != 0 {
+            if isTaken(name) {
+                mirDeclare(name, U64, mirPlain(mirRead(index), U64))
+            } else {
+                bindLocal(name, U64, VarHome + index)
+            }
+        } else {
+            second = name
+        }
+        let x = mirMemory(mirElement(start, mirRead(index), types[elem].size), 0, elem)
+        mirDeclare(second, elem, x)
+    }
+    mirEnterLoop()?
+    mirBody()?
+    let loop = mirLeaveLoop()
+    if loop.nexts != 0 {
+        mirMeet(loop.nexts)
+    }
+    var out = mirJoined(before.b, loop.breaks)
+    if inclusive {
+        let last = mirTest(mirPlain(mirCompare(4, mirRead(index), limit), Bool))
+        out = mirJoined(out, last.a)
+        mirOpen(last.b)
+    }
+    let next = mirMake(MAdd, counter, mirRead(index), mirNumberOf(1))
+    mirWrite(index, next)
+    if inclusive {
+        mirGoto(top)
+    } else {
+        let more = mirTest(mirPlain(mirCompare(less, next, limit), Bool))
+        mirBind(more.a, top)
+        out = mirJoined(out, more.b)
+    }
+    mirSeal(top)
+    mirDepth -= 1
+    mirSlots = slots
+    locals = scope
+    mirVarCount = variables
+    mirOpen(out)
+}
+
+func mirStatement() -> !void {
+    if take(";") {
+        return
+    }
+    if take("if") {
+        mirIf()?
+        return
+    }
+    if is("guard") && !isAssignment(tokens[pos + 1].word) {
+        pos += 1
+        let c = mirTest(mirValue(Bool)?)
+        need("else")
+        mirOpen(c.b)
+        mirBody()?
+        mirMeet(c.a)
+        return
+    }
+    if take("while") {
+        mirWhile()?
+        return
+    }
+    if take("for") {
+        mirFor()?
+        return
+    }
+    if take("return") {
+        mirReturn()?
+        return
+    }
+    if take("fail") {
+        mirFail()?
+        return
+    }
+    if is("break") || is("continue") {
+        let loop = mirLooping - 1
+        mirCleanup(mirLoops[loop].defers)?
+        let out = mirEnd(MJump, 0)
+        if is("break") {
+            mirLoops[loop].breaks = mirJoined(out, mirLoops[loop].breaks)
+        } else {
+            mirLoops[loop].nexts = mirJoined(out, mirLoops[loop].nexts)
+        }
+        mirLost()
+        pos += 1
+        return
+    }
+    if take("defer") || take("errdefer") {
+        defers[ndef] = pos
+        ndef += 1
+        if !is("{") {
+            ident()
+            if take(".") {
+                ident()
+            }
+        }
+        skipGroup()
+        return
+    }
+    if is("arena") || is("par") || is("alt") {
+        fail mirNo(join("the statement ", word(), ""))
+    }
+    if is("{") {
+        mirBody()?
+        return
+    }
+    if is("match") {
+        unusedMatch = pos
+    }
+    let x = mirExpr(0, 1)?
+    if is("<-") {
+        fail mirNo("a channel")
+    }
+    let op = word()
+    if tokens[pos].kind != 0 || !isAssignment(op) {
+        mirDropped(x)
+        return
+    }
+    if x.kind != NVar && x.kind != NPlace {
+        fail mirNo("an assignment to a computed value")
+    }
+    let t = x.ty
+    if op == "=" {
+        pos += 1
+        let y = mirCoerce(mirValue(t)?, t)?
+        mirPut(x, y, t)
+        return
+    }
+    let at = pos
+    pos += 1
+    let old = mirPlain(mirScalar(x), t)
+    let y = mirCoerce(mirValue(t)?, t)?
+    let text = op.bytes()
+    let z = mirOperated(t, text[0..text.len - 1].as_str(), at, old, mirPlain(mirScalar(y), t))?
+    mirPut(x, z, t)
+}
+
+// The value of a statement. Its open jumps still have to meet.
+func mirDropped(x: Node) {
+    if x.kind == NCond {
+        mirDecided(x)
+    }
+}
+
+func mirReturn() -> !void {
+    let ret = funcs[currentFn].result
+    if mirInside.depth != 0 {
+        if ret != Void {
+            let x = mirCoerce(mirValue(ret)?, ret)?
+            mirPut(mirAt(mirInside.home, ret), x, ret)
+        } else if !is("}") && !is(";") && tokens[pos].line == tokens[pos - 1].line {
+            mirDropped(mirValue(ret)?)
+        }
+        mirInside.exits = mirJoined(mirEnd(MJump, 0), mirInside.exits)
+        mirLost()
+        return
+    }
+    let fallible = types[ret].kind == Result
+    var x: usize = 0
+    if !is("}") && !is(";") && tokens[pos].line == tokens[pos - 1].line {
+        var desired = ret
+        if fallible {
+            desired = types[ret].elem
+        }
+        var y = mirValue(desired)?
+        if fallible && y.ty != ret && types[y.ty].kind == Result {
+            y = mirWiden(y, ret)?
+        }
+        let out = mirLeaf(MOut, MirPtr, 0)
+        if y.ty == ret && fallible {
+            mirPut(mirMemory(out, 0, ret), y, ret)
+        } else if desired == Void {
+            mirDropped(y)
+        } else {
+            y = mirCoerce(y, desired)?
+            if fallible {
+                mirPut(mirMemory(out, 8, desired), y, desired)
+            } else if funcs[currentFn].direct {
+                x = mirScalar(y)
+            } else {
+                mirPut(mirMemory(out, 0, desired), y, desired)
+            }
+        }
+    }
+    mirCleanup(0)?
+    mirMake(MRet, Void, x, 0)
+    mirLost()
+}
+
+func mirFail() -> !void {
+    let ret = funcs[currentFn].result
+    let out = mirLeaf(MOut, MirPtr, 0)
+    if typed(ret) {
+        mirTypedFail(ret)?
+    } else {
+        let x = mirValue(I32)?
+        mirStoreTo(out, 0, I32, mirConvert(mirScalar(x), x.ty, I32))
+    }
+    mirCleanup(0)?
+    mirMake(MRet, Void, 0, 0)
+    mirLost()
+}
+
+func mirTypedFail(ret: usize) -> !void {
+    let set = types[ret].length
+    let out = mirLeaf(MOut, MirPtr, 0)
+    let at = pos
+    if localID(word()) == 0 {
+        let d = enumName()
+        if d != 0 {
+            mirFailVariant(d)?
+            return
+        }
+    }
+    let y = mirValue(I32)?
+    var x = mirScalar(y)
+    if types[y.ty].kind == Enum {
+        let d = types[y.ty].decl
+        var last: usize = 0
+        var v = firstVariant(d)
+        while v.label != 0 {
+            if v.number > last {
+                last = v.number
+            }
+            v = nextVariant(d, v)
+        }
+        let wrong = mirTest(mirPlain(mirCompare(7, x, mirNumberOf(last)), Bool))
+        mirSilent(wrong.a)
+        mirOpen(wrong.b)
+        x = mirMake(MAdd, U32, x, mirNumberOf(errorCode(d, 0)))
+        mirStoreTo(out, 0, U32, x)
+        return
+    }
+    x = mirConvert(x, y.ty, I32)
+    if errorSets[set].count != 0 && (tokens[at].kind != 2 || pos != at + 1 || number(tokens[at].word) >= ErrorBase) {
+        mirKeepNumber(x, at)
+    }
+    mirStoreTo(out, 0, I32, x)
+}
+
+// The jumps of the list end the program with status 70 and no message.
+func mirSilent(list: usize) {
+    mirOpen(list)
+    mirMake(MTrap, Void, 0, 0)
+}
+
+// Stop when number x would read as a typed error.
+func mirKeepNumber(x: usize, at: usize) {
+    let low = mirMake(MSub, U32, mirConvert(x, I32, U32), mirNumberOf(ErrorBase))
+    let wrong = mirTest(mirPlain(mirCompare(6, low, mirNumberOf(ErrorLast - ErrorBase)), Bool))
+    mirOpen(wrong.a)
+    let i = mirMake(MTrap, Void, 0, 0)
+    insts[i].s = ErrorFault
+    insts[i].at = at
+    mirOpen(wrong.b)
+}
+
+func mirFailVariant(d: usize) -> !void {
+    need(".")
+    let label = pos
+    ident()
+    let v = errorVariant(d, label)
+    let f = variantFields(d, v.data)
+    let out = mirLeaf(MOut, MirPtr, 0)
+    let code = mirNumberOf(errorCode(d, v.number))
+    if v.data == 0 {
+        mirStoreTo(out, 0, U32, code)
+        return
+    }
+    let size = 8 + align(f.size, 8)
+    let base = mirLeaf(MFrame, MirPtr, mirSlot(size))
+    mirClear(base, 0, size)
+    let record = tokens[v.data].word == "{"
+    if record {
+        pos += 1
+    }
+    need(tokens[v.data].word)
+    var n: usize = 0
+    while !take("}") && !take(")") {
+        var i = n
+        if record {
+            let name = ident()
+            i = 0
+            while i < f.count && tokens[f.name[i]].word != name {
+                i += 1
+            }
+            need(":")
+        }
+        n += 1
+        let x = mirCoerce(mirValue(f.ty[i])?, f.ty[i])?
+        mirPut(mirMemory(base, 8 + f.offset[i], f.ty[i]), x, f.ty[i])
+        take(",")
+    }
+    mirStoreTo(base, 0, U64, code)
+    mirMove(mirMemory(out, 0, Void), mirMemory(base, 0, Void), size)
+}

@@ -1,0 +1,397 @@
+pkg main
+
+// Calls, small functions built in place of a call, and matches on results.
+// See mir_build.kd.
+// The values that a parameter of type t takes: a slice travels as two.
+func mirWidth(t: usize) -> usize {
+    if view(t) {
+        return 2
+    }
+    return 1
+}
+
+func mirArity(f: usize) -> usize {
+    var n: usize = 0
+    for j in 0..funcs[f].args {
+        n += mirWidth(formal[funcs[f].firstArg + j].ty)
+    }
+    return n
+}
+
+func mirRun(f: usize, list: []usize) -> usize {
+    var ty = Void
+    if funcs[f].direct {
+        ty = mirType(funcs[f].result)
+    }
+    if argCount + list.len >= mirArgs.len {
+        mirStop("too many operands")
+    }
+    let i = mirNew(MCall, ty)
+    if mirHalted {
+        return i
+    }
+    insts[i].n = f
+    insts[i].at = pos - 1
+    insts[i].a = argCount
+    insts[i].b = list.len
+    for x in list {
+        mirArgs[argCount] = x
+        mirFrom[argCount] = 0
+        argCount += 1
+    }
+    if funcs[f].size != 0 {
+        insts[i].s = mirSlot(funcs[f].size) + 1
+    }
+    mirAppend(i)
+    return i
+}
+
+// Call f with arguments that have the types of its parameters. A block is
+// read now, after the last argument.
+func mirCalled(f: usize, args: []Node) -> !Node {
+    var list: [ParameterLimit * 2]usize
+    var n: usize = 0
+    for j in 0..args.len {
+        let t = formal[funcs[f].firstArg + j].ty
+        if types[t].size == 0 {
+            list[n] = mirNumberOf(0)
+        } else if view(t) {
+            let x = mirPairOf(args[j])
+            list[n] = x.a
+            list[n + 1] = x.b
+        } else if block(t) {
+            if args[j].kind != NPlace {
+                fail mirNo("a block that is not in memory")
+            }
+            list[n] = mirAddress(args[j])
+        } else {
+            list[n] = mirScalar(args[j])
+        }
+        n += mirWidth(t)
+    }
+    let i = mirRun(f, list[0..n])
+    let t = funcs[f].result
+    if types[t].size == 0 {
+        return Node.{ ty: t }
+    }
+    if funcs[f].direct {
+        return mirPlain(i, t)
+    }
+    if mirHalted {
+        fail 1
+    }
+    return mirInSlot(insts[i].s - 1, t)
+}
+
+// Evaluate an argument for a parameter of type want.
+func mirArgument(x: Node, want: usize) -> !Node {
+    if !block(x.ty) && types[x.ty].size != 0 {
+        return mirCoerce(mirPlain(mirScalar(x), x.ty), want)?
+    }
+    return mirCoerce(x, want)?
+}
+
+func mirReceiver(from: Node, receiver: usize, wanted: usize) -> !Node {
+    var x = from
+    if receiver == wanted || readsSlice(receiver, wanted) {
+        x = mirLoad(x)
+        x.ty = wanted
+        return mirArgument(x, wanted)?
+    }
+    x.ty = receiver
+    return mirPlain(mirReference(x)?, wanted)
+}
+
+// The type of the receiver is 0 for a function that is no method. goal is
+// the type that the caller expects.
+func mirInvoke(d: usize, from: Node, receiver: usize, goal: usize) -> !Node {
+    if isGeneric(d) {
+        return mirInferred(d, from, receiver, goal)?
+    }
+    let f = instance(d, noTypes)
+    let whole = expandable(f)
+    let close = tokens[pos].mate
+    var args: [ParameterLimit]Node
+    var lent: [ParameterLimit]bool
+    var n: usize = 0
+    if receiver != 0 {
+        args[0] = mirReceiver(from, receiver, formal[funcs[f].firstArg].ty)?
+        n = 1
+    }
+    need("(")
+    while !take(")") {
+        let want = formal[funcs[f].firstArg + n].ty
+        if whole && block(want) && !view(want) {
+            lent[n] = shares(pos, close, want) && !ownsParameter(f, n)
+            var x = mirCoerce(mirValue(want)?, want)?
+            if !lent[n] && !x.fresh {
+                let y = mirInSlot(mirSlot(types[want].size), want)
+                mirPut(y, x, want)
+                x = y
+            }
+            args[n] = x
+        } else {
+            args[n] = mirArgument(mirValue(want)?, want)?
+            if whole && view(want) {
+                args[n] = mirPairOf(args[n])
+            }
+        }
+        n += 1
+        take(",")
+    }
+    if whole {
+        return mirExpand(f, args[0..n], lent[0..n])?
+    }
+    return mirCalled(f, args[0..n])?
+}
+
+// Build the body of f here. Its parameters become locals of the caller.
+func mirExpand(f: usize, args: []Node, lent: []bool) -> !Node {
+    let d = funcs[f].decl
+    let open = decls[d].body
+    let ret = funcs[f].result
+    let next = pos
+    let outer = locals
+    let slots = mirSlots
+    let first = takenFirst
+    let taken = takenCount
+    expandedTokens = expandedTokens + tokens[open].mate - open - 1
+    let home = VarHome + mirHomeOf(ret)
+    collectTaken(open)
+    for j in 0..args.len {
+        let p = formal[funcs[f].firstArg + j]
+        if lent[j] {
+            bindLocal(p.name, p.ty, PtrHome + mirAddress(args[j]))
+        } else {
+            mirDeclare(p.name, p.ty, args[j])
+        }
+    }
+    let caller = currentFn
+    let ns = namespace
+    let floor = localFloor
+    let around = mirInside
+    localFloor = outer
+    currentFn = f
+    namespace = decls[d].ns
+    generics(f)
+    mirInside = MirInline.{ depth: around.depth + 1, home: home }
+    expansion.depth = mirInside.depth
+    pos = open
+    let ok = mirBody()
+    let exits = mirInside.exits
+    mirInside = around
+    expansion.depth = around.depth
+    localFloor = floor
+    takenFirst = first
+    takenCount = taken
+    leaveTypesOf(caller, ns)
+    pos = next
+    locals = outer
+    if ok.err != 0 || mirHalted {
+        fail 1
+    }
+    if ret != Void && mirGoesOn() {
+        mirWrite(home - VarHome, mirNothing(mirType(ret)))
+    }
+    mirOpen(mirJoined(mirEnd(MJump, 0), exits))
+    mirSlots = slots
+    return mirKept(home - VarHome, ret)
+}
+
+// A call that settles type parameters. The counterpart of inferCall.
+func mirInferred(d: usize, from: Node, receiver: usize, goal: usize) -> !Node {
+    let name = pos - 1
+    var args: [ParameterLimit]Node
+    var found: [4]usize
+    var n: usize = 0
+    var f: usize = 0
+    if receiver != 0 {
+        let p = decls[d].receiver + 1
+        var actual = receiver
+        if parameterRef(p) && types[receiver].kind != Ref {
+            actual = refType(receiver, parameterWrites(p))
+        }
+        let recv = parameterType(d, p, actual, found, name)
+        if actual == receiver {
+            args[0] = mirReceiver(from, recv, recv)?
+        } else {
+            args[0] = mirPlain(mirReference(from)?, recv)
+        }
+        f = known(d, found)
+        n = 1
+    }
+    var list = decls[d].start
+    while tokens[list].word != "(" {
+        list += 1
+    }
+    var p = list + 1
+    if list == decls[d].receiver {
+        p = nextParam
+    }
+    need("(")
+    while !take(")") {
+        let at = pos
+        if f == 0 && n != 0 && types[args[0].ty].elem != found[0] {
+            f = known(d, found)
+        }
+        var want = parameterType(d, p, 0, found, at)
+        if f == 0 && receiver == 0 && !block(want) {
+            want = 0
+        }
+        let x = mirValue(want)?
+        want = parameterType(d, p, x.ty, found, at)
+        if view(want) && types[x.ty].kind == Array {
+            args[n] = mirArgument(x, want)?
+        } else {
+            args[n] = mirArgument(x, x.ty)?
+        }
+        p = nextParam
+        n += 1
+        take(",")
+    }
+    bindResult(d, list, goal, found, name)
+    if f == 0 {
+        f = instance(d, found)
+    }
+    for j in 0..n {
+        args[j] = mirArgument(args[j], formal[funcs[f].firstArg + j].ty)?
+    }
+    return mirCalled(f, args[0..n])?
+}
+
+// --- Matches on results ---
+func mirMatchResult(x: Node, want: usize, at: usize) -> !Node {
+    let unused = unusedMatch == at
+    let t = x.ty
+    let set = types[t].length
+    if x.kind != NPlace {
+        fail mirNo("a result that is not in memory")
+    }
+    let code = mirLoadFrom(x.a, x.n, U32)
+    let used = mirVarCount
+    var out = want
+    var home: usize = 0
+    var known = unused
+    if want != 0 && want != Bool && !unused {
+        home = mirHomeOf(want)
+        known = true
+    }
+    var done: usize = 0
+    var wild = false
+    need("{")
+    while !take("}") {
+        let scope = locals
+        let mark = mirSlots
+        var hits: usize = 0
+        var miss: usize = 0
+        var named = false
+        if take("_") {
+            wild = true
+            hits = mirEnd(MJump, 0)
+        } else {
+            while true {
+                let p = resultPattern(set)
+                let c = mirCase(p.code, code, set)
+                hits = mirJoined(c.a, hits)
+                miss = c.b
+                if is("(") || is("{") {
+                    named = true
+                    mirOpen(hits)
+                    mirNames(p, x, code)?
+                }
+                if !take("|") {
+                    break
+                }
+                mirOpen(miss)
+            }
+        }
+        if !named {
+            mirOpen(hits)
+        }
+        need("=>")
+        if is("{") {
+            mirBody()?
+            if !unused && mirGoesOn() {
+                mirMake(MTrap, Void, 0, 0)
+                mirLost()
+            }
+        } else if unused {
+            mirDropped(mirExpr(0, 1)?)
+        } else {
+            var y = mirValue(out)?
+            if !known {
+                out = y.ty
+                home = mirHomeOf(out)
+                known = true
+            }
+            y = mirCoerce(y, out)?
+            mirKeep(home, y, out)?
+        }
+        done = mirJoined(mirEnd(MJump, 0), done)
+        mirOpen(miss)
+        locals = scope
+        if unused || !block(out) {
+            mirSlots = mark
+        }
+        take(",")
+    }
+    if !wild {
+        mirMake(MTrap, Void, 0, 0)
+    }
+    mirOpen(done)
+    if unused || out == 0 {
+        return Node.{ ty: Void }
+    }
+    let y = mirKept(home, out)
+    mirVarCount = used
+    return y
+}
+
+// Compare the code of a result with the case that an arm names.
+func mirCase(want: usize, code: usize, set: usize) -> Node {
+    if want == ErrnoCase {
+        let c = mirTest(mirPlain(mirCompare(5, code, mirNumberOf(0)), Bool))
+        if errorSets[set].count == 0 {
+            return c
+        }
+        mirOpen(c.a)
+        let low = mirMake(MSub, U32, code, mirNumberOf(ErrorBase))
+        let other = mirTest(mirPlain(mirCompare(6, low, mirNumberOf(ErrorLast - ErrorBase)), Bool))
+        return Node.{ kind: NCond, ty: Bool, a: other.b, b: mirJoined(other.a, c.b) }
+    }
+    return mirTest(mirPlain(mirCompare(4, code, mirNumberOf(want)), Bool))
+}
+
+// Copy the parts that a pattern names into locals.
+func mirNames(p: ErrorCase, x: Node, code: usize) -> !void {
+    let f = variantFields(p.owner, p.data)
+    let byName = take("{")
+    if !byName {
+        need("(")
+    }
+    var n: usize = 0
+    while !take("}") && !take(")") {
+        let name = pos
+        pos += 1
+        var i = n
+        if byName {
+            i = 0
+            while i < f.count && (f.name[i] == 0 || tokens[f.name[i]].word != tokens[name].word) {
+                i += 1
+            }
+        }
+        n += 1
+        take(",")
+        if tokens[name].word == "_" {
+            continue
+        }
+        var y = mirPlain(mirConvert(code, U32, I32), I32)
+        if p.owner != 0 {
+            y = mirPart(x, 8 + f.offset[i], f.ty[i])
+        } else if p.code != ErrnoCase {
+            y = mirPart(x, 8, types[x.ty].elem)
+        }
+        y.fresh = false
+        mirDeclare(name, y.ty, y)
+    }
+}

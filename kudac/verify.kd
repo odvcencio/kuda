@@ -318,6 +318,72 @@ func vf_unwrap(src: []u8, nd: u32, off: u32) -> u32 {
     return cur
 }
 
+func vf_span_is_zero(src: []u8, sp: ChildSpan) -> bool {
+    if sp.sym != g_vs_int_lit || sp.en <= sp.st {
+        return false
+    }
+    var i: u32 = sp.st
+    if (i + 1) < sp.en && src[i as usize] == 48u8 {
+        let nxt: u8 = src[(i + 1) as usize]
+        if nxt == 120u8 || nxt == 88u8 || nxt == 98u8 || nxt == 66u8 || nxt == 111u8 || nxt == 79u8 {
+            i += 2u32
+        }
+    }
+    while i < sp.en && (i as usize) < src.len {
+        let c: u8 = src[i as usize]
+        if c == 95u8 || c == 48u8 {
+            i += 1
+            continue
+        }
+        if (c >= 49u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8) {
+            return false
+        }
+        break
+    }
+    return true
+}
+
+func vf_span_is_one(src: []u8, sp: ChildSpan) -> bool {
+    if sp.sym != g_vs_int_lit || sp.en <= sp.st {
+        return false
+    }
+    var i: u32 = sp.st
+    if (i + 1) < sp.en && src[i as usize] == 48u8 {
+        let nxt: u8 = src[(i + 1) as usize]
+        if nxt == 120u8 || nxt == 88u8 || nxt == 98u8 || nxt == 66u8 || nxt == 111u8 || nxt == 79u8 {
+            i += 2u32
+        }
+    }
+    var saw_one: bool = false
+    while i < sp.en && (i as usize) < src.len {
+        let c: u8 = src[i as usize]
+        if c == 95u8 {
+            i += 1
+            continue
+        }
+        if c == 48u8 {
+            if saw_one {
+                return false
+            }
+            i += 1
+            continue
+        }
+        if c == 49u8 {
+            if saw_one {
+                return false
+            }
+            saw_one = true
+            i += 1
+            continue
+        }
+        if (c >= 50u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8) {
+            return false
+        }
+        break
+    }
+    return saw_one
+}
+
 func vf_is_nonzero_int_lit(src: []u8, nd: u32, off: u32) -> bool {
     if nd >= g_node_count {
         return false
@@ -1620,14 +1686,22 @@ func vf_vector_access(src: []u8, n: u32, at: u32) {
     }
 }
 
-func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
+func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool, constrained: bool) -> void {
     vf_bindings = 0
     var raw_read: bool = false
     var raw_write: bool = false
     var active: bool = probe
     var skip: usize = 0
+    var skip_dead: usize = 0
+    var skip_unknown_depth: usize = 0
+    var skip_unknown_at: [VF_MAX_STK]bool
     var short_depth: usize = 0
     var for_depth: usize = 0
+    var for_multi_depth: usize = 0
+    var for_multi_at: [VF_MAX_STK]bool
+    var for_dirty_mark: [VF_MAX_STK]u32
+    var for_dirty_slot: [VF_MAX_EX]u32
+    var for_dirty_len: usize = 0
     walk_begin(nd, off)
     while walk_next() {
         let d: usize = walk_depth
@@ -1672,18 +1746,60 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                     for_depth += 1
                     let name: ChildSpan = walk_child_at(d - 1, 1)
                     let start: ChildSpan = walk_child_at(d - 1, 3)
+                    let range_op: ChildSpan = walk_child_at(d - 1, 4)
                     let stop: ChildSpan = walk_child_at(d - 1, 5)
-                    if ast_src_eq(src, start.st, start.en, "0") && stop.sym == g_vs_int_lit && !ast_src_eq(src, stop.st, stop.en, "0") {
+                    let start_zero = vf_span_is_zero(src, start)
+                    let stop_zero = vf_span_is_zero(src, stop)
+                    let stop_one = vf_span_is_one(src, stop)
+                    let incl = ast_src_eq(src, range_op.st, range_op.en, "..=")
+                    let excl = ast_src_eq(src, range_op.st, range_op.en, "..")
+                    let same_lit = start.sym == g_vs_int_lit && stop.sym == g_vs_int_lit && (ast_span_eq(src, start.st, start.en, stop.st, stop.en) || (start_zero && stop_zero))
+                    if start_zero && stop.sym == g_vs_int_lit && (incl || (excl && !stop_zero)) {
                         vf_bind(name, VF_ZERO)
+                        if (incl && !stop_zero) || (excl && !stop_one) {
+                            if d < VF_MAX_STK {
+                                for_multi_at[d] = true
+                                for_dirty_mark[d] = for_dirty_len as u32
+                                for_multi_depth += 1
+                            } else {
+                                g_vf_overflow = true
+                            }
+                        }
+                    } else if incl && same_lit {
+                        var bind_val = VF_POS
+                        if start_zero {
+                            bind_val = VF_ZERO
+                        }
+                        vf_bind(name, bind_val)
+                    } else if excl && same_lit {
+                        if skip_dead == 0 {
+                            skip_dead = d
+                        }
+                        if skip == 0 {
+                            skip = d
+                        }
                     } else if skip == 0 {
                         skip = d
                     }
                 } else if parent == g_vs_if_expr || parent == g_vs_while_stmt || parent == g_vs_guard {
                     let cond: u8 = vf_right[d - 1]
                     let alternative: bool = parent == g_vs_guard || (parent == g_vs_if_expr && walk_child_at(d - 1, 2).st != st)
-                    if skip == 0 && (cond == VF_UNKNOWN || (cond == VF_POS) == alternative) {
-                        skip = d
-                        if cond == VF_UNKNOWN {
+                    if skip_dead == 0 && for_multi_depth == 0 && cond != VF_UNKNOWN && (cond == VF_POS) == alternative {
+                        skip_dead = d
+                        if skip == 0 {
+                            skip = d
+                        }
+                    } else if skip_dead == 0 && (cond == VF_UNKNOWN || for_multi_depth > 0) {
+                        if d < VF_MAX_STK {
+                            skip_unknown_at[d] = true
+                            skip_unknown_depth += 1
+                        } else {
+                            g_vf_overflow = true
+                        }
+                        if skip == 0 {
+                            skip = d
+                        }
+                        if !constrained {
                             active = false
                         }
                     }
@@ -1702,7 +1818,34 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
             if parent == g_vs_for_stmt && for_depth > 0 {
                 for_depth -= 1
             }
+            if d < VF_MAX_STK && for_multi_at[d] {
+                for_multi_at[d] = false
+                if for_multi_depth > 0 {
+                    for_multi_depth -= 1
+                }
+                let mark = for_dirty_mark[d] as usize
+                var wi: usize = for_dirty_len
+                while wi > mark {
+                    wi -= 1
+                    let slot = for_dirty_slot[wi] as usize
+                    if slot < (vf_scope[d] as usize) {
+                        vf_value[slot] = VF_UNKNOWN
+                    }
+                }
+                if for_multi_depth == 0 {
+                    for_dirty_len = mark
+                }
+            }
             vf_bindings = vf_scope[d] as usize
+            if skip_dead == d {
+                skip_dead = 0
+            }
+            if d < VF_MAX_STK && skip_unknown_at[d] {
+                skip_unknown_at[d] = false
+                if skip_unknown_depth > 0 {
+                    skip_unknown_depth -= 1
+                }
+            }
             if skip == d {
                 skip = 0
             }
@@ -1714,9 +1857,12 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 i = 1
             }
             let ty: ChildSpan = walk_child(i + 2)
-            value = VF_PARAM
-            if vf_starts_with(src, ty.st, ty.en, "[]") {
-                value = VF_SLICE
+            value = VF_UNKNOWN
+            if !constrained {
+                value = VF_PARAM
+                if vf_starts_with(src, ty.st, ty.en, "[]") {
+                    value = VF_SLICE
+                }
             }
             if vf_starts_with(src, ty.st, ty.en, "&") {
                 value = VF_REF
@@ -1743,7 +1889,7 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
             }
             continue
         }
-        if sym == g_vs_assign_stmt && active && skip == 0 {
+        if sym == g_vs_assign_stmt && skip_dead == 0 && (active || skip_unknown_depth > 0) {
             let target: ChildSpan = walk_child(0)
             let op: ChildSpan = walk_child(1)
             var i: usize = vf_bindings
@@ -1751,8 +1897,16 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 i -= 1
                 if ast_span_eq(src, target.st, target.en, vf_name_st[i], vf_name_en[i]) {
                     vf_value[i] = VF_UNKNOWN
-                    if ast_src_eq(src, op.st, op.en, "=") {
+                    if skip == 0 && active && ast_src_eq(src, op.st, op.en, "=") {
                         vf_value[i] = rhs
+                    }
+                    if for_multi_depth > 0 {
+                        if for_dirty_len < VF_MAX_EX {
+                            for_dirty_slot[for_dirty_len] = i as u32
+                            for_dirty_len += 1
+                        } else {
+                            g_vf_overflow = true
+                        }
                     }
                     break
                 }
@@ -1764,9 +1918,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 vf_push(VF_KD4301, st)
             }
         }
-        if sym == g_vs_call_expr && active && skip == 0 && !skipped {
+        if sym == g_vs_call_expr && skip_dead == 0 && ((active && skip == 0) || (constrained && skip_unknown_depth > 0)) && !skipped {
             vf_vector_access(src, walk_node() as u32, st)
-            if vf_stops_call(src, rhs) {
+            if skip == 0 && vf_stops_call(src, rhs) {
                 active = false
             }
         }
@@ -1781,7 +1935,8 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
                 value = VF_POS
             }
         } else if sym == g_vs_binary_expr {
-            value = vf_binary(src, lhs, rhs, active && skip == 0, probe && !skipped)
+            let check_div = skip_dead == 0 && ((active && skip == 0) || (constrained && skip_unknown_depth > 0 && rhs == VF_ZERO))
+            value = vf_binary(src, lhs, rhs, check_div, probe && !skipped && skip_dead == 0)
         } else if sym == g_vs_field_expr {
             if vf_contracts && fl_ref_field[walk_node()] {
                 value = VF_REF
@@ -1810,8 +1965,9 @@ func vf_probe_fn(src: []u8, nd: u32, off: u32, probe: bool) -> void {
 }
 
 func vf_verify_fn(src: []u8, fn_nd: u32, fn_st: u32, attr_flags: u32) -> void {
-    // An arbitrary precondition may exclude the all-zero candidate.
-    vf_probe_fn(src, fn_nd, fn_st, vf_contracts && (attr_flags & 4u32) == 0)
+    // Keep probing functions with @requires; leave their parameters unknown
+    // because the precondition may exclude the all-zero candidate.
+    vf_probe_fn(src, fn_nd, fn_st, vf_contracts, (attr_flags & 4u32) != 0)
     let is_ct: bool = (attr_flags & 1u32) != 0
     let is_np: bool = (attr_flags & 2u32) != 0
     let check_cap: bool = !vf_fn_has_uses(src, fn_nd, fn_st)

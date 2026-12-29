@@ -1,5 +1,7 @@
 pkg main
 
+import kudac
+
 // `kuda cell-run` starts a program built with --seal in a sandbox. The limits
 // come from the program: `build --seal` writes the rows of its main into the
 // program file, and this command turns them into namespaces and Landlock
@@ -10,7 +12,13 @@ pkg main
 const (
     SealNames: str = "\0.kuda.seal\0.shstrtab\0"
     SealHead: str = "{\n  \"format\": \"kuda-seal-1\",\n  \"platform\": \"linux/amd64\",\n  \"main_uses\": ["
+    SealHashKey: str = "\"seal_sha256\""
+    SealHashPrefix: str = ",\n  \"seal_sha256\": \""
+    SealHashSuffix: str = "\"\n}\n"
     SealLimit: usize = 65536
+    SealHexDigits: str = "0123456789abcdef"
+    // Minimum ELF header + 3 program headers (PT_LOAD RX, PT_LOAD RW BSS, PT_GNU_STACK).
+    SealMinLoadEnd: usize = 232
     // Landlock names each right to a file by a bit. Version 1 has the first 13,
     // version 2 adds the move to another folder and version 3 truncation.
     ExecuteRight: usize = 1
@@ -23,6 +31,10 @@ const (
     NeededLandlock: i32 = 3
     // The status if the sandbox cannot be set up, as for a seal.
     CellFailed: i32 = 71
+    CellTimedOut: i32 = 512
+    CellTimeoutExit: i32 = 124
+    // Bounded to 24h so timeout_ms * 1_000_000 cannot overflow u64.
+    CellMaxTimeoutMs: u64 = 86400000
 )
 
 struct Allowed {
@@ -48,6 +60,8 @@ var grantCount: usize
 
 var sealData: [SealLimit]u8
 
+var sealLoadEnd: usize
+
 // --- The record in the program file ---
 func sectionEntry(name: usize, kind: usize, from: usize, size: usize) {
     int64(name | (kind << 32))
@@ -60,14 +74,148 @@ func sectionEntry(name: usize, kind: usize, from: usize, size: usize) {
     int64(0)
 }
 
-// Add the manifest to the image as an ELF section. It comes after the part
-// that the kernel loads, so the program in memory is the same without it.
+func formatSha256Hex(mut out: []mut u8) {
+    let digits = SealHexDigits.bytes()
+    for i in 0..8 {
+        let word = kudac.pkg_sha_word(i as u32)
+        for j in 0..8 {
+            let shift = (28 - j * 4) as u32
+            out[i * 8 + j] = digits[((word >> shift) & 15u32) as usize]
+        }
+    }
+}
+
+func hexNibble(b: u8) -> i32 {
+    if b >= ByteZero && b <= ByteNine {
+        return (b - ByteZero) as i32
+    }
+    if b >= ByteLowerA && b <= ByteLowerF {
+        return (b - ByteLowerA + 10u8) as i32
+    }
+    return -1
+}
+
+func putLeU64(mut out: []mut u8, val: usize) {
+    var x = val as u64
+    for i in 0..8 {
+        out[i] = (x & 255u64) as u8
+        x = x >> 8u64
+    }
+}
+
+// Parse the trailing "seal_sha256" digest from .kuda.seal strictly: it must
+// appear once, at the end of the JSON object, with 64 lowercase hex digits.
+func readSealHash(text: str, mut expected: []mut u32) -> bool {
+    let suffixLen = SealHashPrefix.len + 64 + SealHashSuffix.len
+    if text.len < suffixLen || !text.ends_with(SealHashSuffix) {
+        return false
+    }
+    let prefixAt = text.len - suffixLen
+    if str.slice(text, prefixAt, prefixAt + SealHashPrefix.len) != SealHashPrefix {
+        return false
+    }
+    // Reject backslash escapes and duplicate "seal_sha256" keys earlier in the
+    // record so escaped forms like "\u0073eal_sha256" cannot duplicate the key.
+    let earlier = str.slice(text, 0, prefixAt)
+    for i in 0..earlier.len {
+        if earlier[i] == ByteBackslash {
+            return false
+        }
+    }
+    if str.contains(earlier, SealHashKey) {
+        return false
+    }
+    let hexAt = prefixAt + SealHashPrefix.len
+    for i in 0..8 {
+        var word: u32 = 0u32
+        for j in 0..8 {
+            let d = hexNibble(text[hexAt + i * 8 + j])
+            if d < 0 {
+                return false
+            }
+            word = (word << 4u32) | (d as u32)
+        }
+        expected[i] = word
+    }
+    return true
+}
+
+// Recompute SHA-256 over uint64_le(manifestBody.len) || manifestBody ||
+// loadable ELF segment [0..loadEnd] from the exact open file descriptor, with
+// e_shoff and section-header table fields zeroed to match the pre-sealRecord
+// header state. Binding both parts prevents editing manifest rows or code.
+func verifySealDigest(fd: i32, loadEnd: usize, manifestBody: []u8, expected: []u32) -> bool uses /fs:ro {
+    guard loadEnd >= SealMinLoadEnd else {
+        return false
+    }
+    kudac.pkg_sha256_init()
+    var lenBytes: [8]u8
+    putLeU64(lenBytes, manifestBody.len)
+    kudac.pkg_sha256_update(lenBytes)
+    kudac.pkg_sha256_update(manifestBody)
+    var buf: [4096]u8
+    var off: usize = 0
+    while off < loadEnd {
+        var take = loadEnd - off
+        if take > buf.len {
+            take = buf.len
+        }
+        if !readAt(fd, off, buf[0..take]) {
+            return false
+        }
+        if off == 0 {
+            for i in 40..48 {
+                buf[i] = 0u8
+            }
+            for i in 58..64 {
+                buf[i] = 0u8
+            }
+        }
+        kudac.pkg_sha256_update(buf[0..take])
+        off += take
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    var diff: u32 = 0u32
+    for i in 0..8 {
+        diff |= kudac.pkg_sha_word(i as u32) ^ expected[i]
+    }
+    return diff == 0u32
+}
+
+// Add the manifest to the image as an ELF section, binding both the manifest
+// body and the loadable ELF segment with a domain-separated SHA-256 digest.
+// It comes after the part that the kernel loads, so the program in memory is
+// the same without it.
 func sealRecord(text: []u8) {
-    if text.len > SealLimit {
+    if text.len < 3 || text[text.len - 3..text.len].as_str() != "\n}\n" {
+        problem("--seal: malformed manifest")
+    }
+    let body = text[0..text.len - 3]
+    let embeddedLen = body.len + SealHashPrefix.len + 64 + SealHashSuffix.len
+    if embeddedLen > SealLimit {
         problem("--seal: the manifest is too long")
     }
+    if pc < SealMinLoadEnd || littleEndian(image[0..64], 40, 8) != 0 || littleEndian(image[0..64], 58, 6) != 0 || littleEndian(image[64..120], 32, 8) != pc {
+        problem("--seal: unexpected ELF header layout")
+    }
+    kudac.pkg_sha256_init()
+    var lenBytes: [8]u8
+    putLeU64(lenBytes, body.len)
+    kudac.pkg_sha256_update(lenBytes)
+    kudac.pkg_sha256_update(body)
+    kudac.pkg_sha256_update(image[0..pc])
+    if !kudac.pkg_sha256_final() {
+        problem("--seal: digest input too large")
+    }
+    var digestHex: [64]u8
+    formatSha256Hex(digestHex)
     let at = pc
-    raw(text)
+    raw(body)
+    raw(SealHashPrefix.bytes())
+    raw(digestHex)
+    raw(SealHashSuffix.bytes())
     let names = pc
     raw(SealNames.bytes())
     while pc % 8 != 0 {
@@ -77,7 +225,7 @@ func sealRecord(text: []u8) {
     for i in 0..8 {
         int64(0)
     }
-    sectionEntry(1, 1, at, text.len)
+    sectionEntry(1, 1, at, embeddedLen)
     sectionEntry(12, 3, names, SealNames.len)
     patch(40, table, 8)
     patch(58, 0x200030040, 6)
@@ -104,41 +252,82 @@ func littleEndian(data: []u8, at: usize, width: usize) -> usize {
     return x
 }
 
+func validSectionEntry(table: []u8, base: usize, nameKind: usize, from: usize, size: usize) -> bool {
+    return littleEndian(table, base, 8) == nameKind && littleEndian(table, base + 8, 8) == 0 && littleEndian(table, base + 16, 8) == 0 && littleEndian(table, base + 24, 8) == from && littleEndian(table, base + 32, 8) == size && littleEndian(table, base + 40, 8) == 0 && littleEndian(table, base + 48, 8) == 1 && littleEndian(table, base + 56, 8) == 0
+}
+
 // The manifest in a program, or "" if the file does not have exactly the
-// sections that sealRecord writes. A search for a text would not do: other
-// programs, such as this compiler, contain the same words.
+// sections and program-header layout that sealRecord writes. A search for a
+// text would not do: other programs, such as this compiler, contain the same
+// words.
 func sealOf(fd: i32) -> str uses /fs:ro {
     var head: [64]u8
+    var phdrs: [168]u8
     var table: [192]u8
     var names: [22]u8 // SealNames
+    var pad: [8]u8
+    sealLoadEnd = 0
     let whole = fs.fsize(fd)
     if whole.err != 0 || !readAt(fd, 0, head) {
         return ""
     }
     let size = whole.val as usize
     let at = littleEndian(head, 40, 8)
-    // ELF, 64 bits, little endian, x86-64.
-    if littleEndian(head, 0, 6) != 0x0102464c457f || littleEndian(head, 18, 2) != 62 || littleEndian(head, 58, 6) != 0x200030040 {
+    // ELF, 64 bits, little endian, x86-64, exact header & section table sizes.
+    if littleEndian(head, 0, 6) != 0x0102464c457f || littleEndian(head, 18, 2) != 62 || littleEndian(head, 32, 8) != 64 || littleEndian(head, 52, 6) != 0x000300380040 || littleEndian(head, 58, 6) != 0x200030040 {
         return ""
     }
-    if at > size || size - at != table.len || !readAt(fd, at, table) {
+    if size < SealMinLoadEnd || !readAt(fd, 64, phdrs) {
         return ""
+    }
+    // ph0 must be PT_LOAD starting at file offset 0; ph1 (PT_LOAD BSS) and ph2
+    // (PT_GNU_STACK) must carry no file bytes so nothing outside [0..loadEnd]
+    // is mapped by the kernel.
+    let loadEnd = littleEndian(phdrs, 32, 8)
+    if littleEndian(phdrs, 0, 4) != 1 || littleEndian(phdrs, 8, 8) != 0 || loadEnd < SealMinLoadEnd {
+        return ""
+    }
+    if littleEndian(phdrs, 56, 4) != 1 || littleEndian(phdrs, 56 + 32, 8) != 0 || littleEndian(phdrs, 112, 4) != 0x6474e551 || littleEndian(phdrs, 112 + 32, 8) != 0 {
+        return ""
+    }
+    if at % 8 != 0 || at > size || size - at != table.len || !readAt(fd, at, table) {
+        return ""
+    }
+    for i in 0..64 {
+        if table[i] != 0u8 {
+            return ""
+        }
     }
     let from = littleEndian(table, 88, 8)
     let length = littleEndian(table, 96, 8)
     let strings = littleEndian(table, 152, 8)
-    if littleEndian(table, 64, 8) != 0x100000001 || littleEndian(table, 128, 8) != 0x30000000c {
+    if from != loadEnd || length == 0 || length > SealLimit || from > at || length > at - from {
         return ""
     }
-    if length == 0 || length > SealLimit || from > at || length > at - from {
+    if !validSectionEntry(table, 64, 0x100000001, from, length) || !validSectionEntry(table, 128, 0x30000000c, strings, names.len) {
         return ""
     }
-    if littleEndian(table, 160, 8) != names.len || strings > at || names.len > at - strings {
+    if strings != from + length || strings > at || names.len > at - strings {
         return ""
+    }
+    let padLen = at - (strings + names.len)
+    if padLen >= 8 {
+        return ""
+    }
+    if padLen > 0 {
+        if !readAt(fd, strings + names.len, pad[0..padLen]) {
+            return ""
+        }
+        for i in 0..padLen {
+            if pad[i] != 0u8 {
+                return ""
+            }
+        }
     }
     if !readAt(fd, strings, names) || names[0..names.len].as_str() != SealNames || !readAt(fd, from, sealData[0..length]) {
         return ""
     }
+    sealLoadEnd = loadEnd
     return sealData[0..length].as_str()
 }
 
@@ -368,6 +557,25 @@ func applyRules(program: str, version: i32) -> i32 uses /proc:exec, /io/stderr:w
     return 0
 }
 
+func parseTimeoutMs(raw: str) -> u64 {
+    if raw.len == 0 {
+        return 0u64
+    }
+    var value: u64 = 0u64
+    for i in 0..raw.len {
+        let ch = raw[i]
+        if ch < ByteZero || ch > ByteNine {
+            return 0u64
+        }
+        let digit = (ch - ByteZero) as u64
+        if value > (CellMaxTimeoutMs - digit) / 10u64 {
+            return 0u64
+        }
+        value = value * 10u64 + digit
+    }
+    return value
+}
+
 func weakerNote(what: str) uses /io/stderr:wo {
     eprintln("cell-run: weaker sandbox: {}", what)
 }
@@ -383,6 +591,7 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
         here = "/"
     }
     var weaker = false
+    var timeoutMs: u64 = 0u64
     var reads = ""
     var writes = ""
     var at: usize = 2
@@ -390,6 +599,14 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
         let s = os.argv(at)
         if s == "--allow-weaker" {
             weaker = true
+        } else if s.starts_with("--timeout=") {
+            let rawTimeout = str.slice(s, 10, s.len)
+            let parsed = parseTimeoutMs(rawTimeout)
+            if parsed == 0u64 {
+                eprintln("cell-run: invalid --timeout value \"{}\" (expected positive milliseconds up to {})", rawTimeout, CellMaxTimeoutMs)
+                return 2
+            }
+            timeoutMs = parsed
         } else if s == "--ro" || s == "--rw" {
             at += 1
             if at >= os.argc() || os.argv(at) == "" {
@@ -446,6 +663,16 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
     }
     if !readRows(record) {
         eprintln("cell-run: the seal in {} has a form that this compiler does not know", name)
+        return 2
+    }
+    var expectedHash: [8]u32
+    if !readSealHash(record, expectedHash) {
+        eprintln("cell-run: the seal in {} has a form that this compiler does not know", name)
+        return 2
+    }
+    let bodyLen = record.len - (SealHashPrefix.len + 64 + SealHashSuffix.len)
+    if !verifySealDigest(program.val, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
+        eprintln("cell-run: the seal in {} does not match its program digest", name)
         return 2
     }
     if writes != "" && !allowed.write {
@@ -509,9 +736,14 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
     if allowed.input {
         keep += 4
     }
-    let ended = proc.cell_start(path, name, args[0..os.argc() - at], keep)
+    let ended = proc.cell_start(path, name, args[0..os.argc() - at], keep, timeoutMs)
     if ended.err != 0 {
-        return cellFailure(join("start ", name, ""), ended.err)
+        eprintln("cell-run: cannot run {} (error {})", name, ended.err)
+        return CellFailed
+    }
+    if ended.val == CellTimedOut {
+        eprintln("cell-run: timed out after {} ms; killed {}", timeoutMs, name)
+        return CellTimeoutExit
     }
     if ended.val < 256 {
         return ended.val
@@ -531,12 +763,14 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
 func cellCallName(n: usize) -> str {
     return match n {
         80 => "chdir",
+        97 => "getrlimit",
         107 => "geteuid",
         108 => "getegid",
         112 => "setsid",
         126 => "capset",
         155 => "pivot_root",
         157 => "prctl",
+        160 => "setrlimit",
         165 => "mount",
         166 => "umount2",
         272 => "unshare",

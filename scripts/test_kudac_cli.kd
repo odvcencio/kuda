@@ -200,18 +200,7 @@ func ptxMaps() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("guard before global memory", read == 0 && image.starts_with(".version 6.5\n.target sm_75\n.address_size 64\n") && str.contains(image, "setp.ge.u64 %done, %i, %size;\n    @%done ret;"), image)
     report("shared length and in-place store", str.contains(image, ".entry residual(\n    .param .u64 ptr0,\n    .param .u64 ptr1,\n    .param .u32 elements") && str.contains(image, "add.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr0], %v0;"), image)
     report("nested arithmetic in source order", str.contains(image, ".entry mix(") && str.contains(image, "sub.rn.f32") && str.contains(image, "mul.rn.f32") && str.contains(image, "div.rn.f32 %v0, %v0, %v1;\n    st.global.f32 [%addr2], %v0;"), image)
-    let bad: [10]str = [
-        "for i in 0..y.len { y[i] = x[i] }",
-        "par for i in 1..y.len { y[i] = x[i] }",
-        "par for i in 0..=y.len { y[i] = x[i] }",
-        "par for i in 0..x.len { y[i] = x[i] }",
-        "par for i in 0..y.len { y[i] = x[i+1] }",
-        "par for i in 0..y.len { y[0] = x[i] }",
-        "par for i in 0..y.len { y[i] += x[i] }",
-        "par for i in 0..y.len { y[i] = x[i]; y[i] = x[i] }",
-        "par for i in 0..y.len { y[i] = -x[i] }",
-        "par for i in 0..y.len { y[i] = x[i] }; return"
-    ]
+    let bad: [10]str = ["for i in 0..y.len { y[i] = x[i] }", "par for i in 1..y.len { y[i] = x[i] }", "par for i in 0..=y.len { y[i] = x[i] }", "par for i in 0..x.len { y[i] = x[i] }", "par for i in 0..y.len { y[i] = x[i+1] }", "par for i in 0..y.len { y[0] = x[i] }", "par for i in 0..y.len { y[i] += x[i] }", "par for i in 0..y.len { y[i] = x[i]; y[i] = x[i] }", "par for i in 0..y.len { y[i] = -x[i] }", "par for i in 0..y.len { y[i] = x[i] }; return"]
     for body in bad {
         save("map.kd", cat(valid, cat("func other(x: []f32, y: []mut f32) {\n", cat(body, "\n}\n"))))
         report(cat("reject ", body), kuda(build) == 1, text())
@@ -587,6 +576,47 @@ func gnuStack() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("ELF PT_GNU_STACK RW on linux/arm64", b2 == 0 && hasNonExecStack(cat(folder, "/nx-arm64")), text())
 }
 
+// @requires leaves constrained parameters unknown while still checking
+// literal divisors, zero locals, and fixed-array bounds in the body.
+func requiresVerify() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    save("req-ok.kd", "pkg main\n@requires(d != 0)\nfunc safe_div(n: i64, d: i64) -> i64 { return n / d }\nfunc main() -> i32 { return 0 }\n")
+    report("@requires safe_div passes verify", kuda("verify req-ok.kd") == 0, text())
+    save("req-div0.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 { return x / 0 }\nfunc main() -> i32 { return 0 }\n")
+    report("@requires literal div0 rejected by verify", kuda("verify req-div0.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-zero-local.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 { let z: i64 = 0\nreturn x / z }\nfunc main() -> i32 { return 0 }\n")
+    report("@requires zero local div rejected by verify", kuda("verify req-zero-local.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-vec-oob.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i32 { var a: [2]i32\nlet v: Vec<i32, 4> = simd.load(a, 0)\nreturn 0 }\nfunc main() -> i32 { return 0 }\n")
+    report("@requires fixed-array vec OOB rejected by verify", kuda("verify req-vec-oob.kd") == 1 && str.contains(text(), "slice_bounds"), text())
+    save("req-after-if.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nif x == 1 {\nreturn 0\n}\nreturn x / 0\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires div0 after unknown if rejected by verify", kuda("verify req-after-if.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-in-if.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nif x == 1 {\nreturn x / 0\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires div0 inside unknown if arm rejected by verify", kuda("verify req-in-if.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-branch-join.kd", "pkg main\n@requires(x > 0)\nfunc ok(x: i64) -> i64 {\nvar z: i64 = 0\nif x > 1 {\nz = 1\n} else {\nz = 2\n}\nreturn x / z\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires branch overwrite clears stale zero", kuda("verify req-branch-join.kd") == 0, text())
+    save("req-dead-arm-zero.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nvar z: i64 = 0\nif 0 == 1 {\nz = 1\n}\nreturn x / z\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires dead arm keeps guaranteed zero", kuda("verify req-dead-arm-zero.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-nested-dead.kd", "pkg main\n@requires(x > 0)\nfunc ok(x: i64) -> i64 {\nif x == 1 {\nif 0 == 1 {\nreturn x / 0\n}\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires nested dead arm does not false-positive", kuda("verify req-nested-dead.kd") == 0, text())
+    save("req-empty-loop.kd", "pkg main\n@requires(x > 0)\nfunc ok(x: i64) -> i64 {\nfor i in 0..0 {\nif x == 1 {\nreturn x / 0\n}\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires proven-empty loop does not reactivate verify", kuda("verify req-empty-loop.kd") == 0, text())
+    save("req-incl-loop.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nfor i in 0..=0 {\nreturn x / 0\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires inclusive 0..=0 loop still checked by verify", kuda("verify req-incl-loop.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-incl-typed.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nfor i in 0i64..=0i64 {\nreturn x / i\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires typed 0i64..=0i64 binds zero", kuda("verify req-incl-typed.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-incl-hex.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nfor i in 0x0..=0x0 {\nreturn x / i\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires hex 0x0..=0x0 binds zero", kuda("verify req-incl-hex.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-incl-multi.kd", "pkg main\n@requires(x > 0)\nfunc ok(x: i64) -> i64 {\nvar z: i64 = 1\nfor i in 0..=1 {\nz = i\n}\nreturn x / z\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires multi-iteration loop does not leak iter-0 zero", kuda("verify req-incl-multi.kd") == 0, text())
+    save("req-incl-multi-body.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nvar z: i64 = 1\nfor i in 0..=1 {\nz = i\nreturn x / z\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires multi-iteration loop still checks div0 inside body", kuda("verify req-incl-multi-body.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-excl-leading-zero.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nvar z: i64 = 1\nfor i in 0..01 {\nz = i\n}\nreturn x / z\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires 0..01 treated as single-iteration loop", kuda("verify req-excl-leading-zero.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-excl-hex-one.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nvar z: i64 = 1\nfor i in 0..0x1 {\nz = i\n}\nreturn x / z\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires 0..0x1 treated as single-iteration loop", kuda("verify req-excl-hex-one.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+    save("req-incl-multi-cond.kd", "pkg main\n@requires(x > 0)\nfunc bad(x: i64) -> i64 {\nvar z: i64 = 1\nfor i in 0..=1 {\nz = i\nif z != 0 {\nreturn x / 0\n}\n}\nreturn 1\n}\nfunc main() -> i32 { return 0 }\n")
+    report("@requires multi-iteration loop does not prune iter-1 branch", kuda("verify req-incl-multi-cond.kd") == 1 && str.contains(text(), "div_non_zero"), text())
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_cli path-to-compiler")
@@ -622,6 +652,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     capabilityImports()
     commitHashAndReplace()
     gnuStack()
+    requiresVerify()
     let cleanup: [3]str = ["-rf", "--", folder]
     let cleaned = run("/bin/rm", cleanup)
     if failed != 0 {

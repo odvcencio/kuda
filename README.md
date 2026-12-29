@@ -14,18 +14,19 @@ Kuda is a Plan 9-flavoured, zero-GC systems language with explicit capabilities,
 >
 > Companion stack: for full-stack web apps, HTTP/WebSocket/SSE servers, KDB, DeltaDB integration, and WebGPU Scene3D, see **[Shimu](https://github.com/odvcencio/shimu)** ([shimu.m31labs.dev](https://shimu.m31labs.dev)). For ACID SQL, RESP3, and vector storage, see **[DeltaDB](https://github.com/odvcencio/deltadb)**.
 
-## One Typed MIR, Six Backends
+## Compilation Targets
 
-| Target | Package | Output |
+As of `v0.16.0` (current line **`v0.17.0`**), the active compiler on `main` is the self-hosted pure-Kuda native compiler in [`kudac/standalone/`](kudac/standalone/README.md) and [`kudac/`](kudac/README.md) — zero Go, zero C, zero assembler, and zero linker required:
+
+| Target | Backend | Output |
 | --- | --- | --- |
-| `bin` | `emit/c23` | Portable GNU23 C across **`ftlc`, `zig cc`, `clang`, `gcc`** (Linux, macOS, Windows × `amd64`/`arm64`). Tiny static ELFs (`1,280 B` `hello_cell.kd`), `--profile freestanding` zero-libc ELFs (`704 B` `ftlc`), default zero-alloc M:N work-stealing fibers (`--runtime=fibers`, Linux `epoll` + `eventfd` netpoller), and Tier-1 `cells` sandboxing (`cellrun/`). |
-| `native` | `emit/native` | Direct in-memory machine code emitter — **zero Go, C, assembler, linker, or SDK required**. Emits ELF64 (Linux, FreeBSD), Mach-O 64 (macOS, ad-hoc signed), and PE32+ console (Windows) for `amd64` and `arm64`, audited before saving or running. |
-| `gopkg` | `emit/gopkg` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` wrapping AVX2 native leaves plus a pure-Go MIR twin (including goroutine/`sync.WaitGroup`/`select` concurrency) for `-race` and universal cross-builds. |
-| `wasm32` | `emit/wasm32` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc required. |
-| `js` | `emit/js` | Zero hand-written `.js` files — minified `@target(js)` MIR ES2022 runtime (`boot.js` + lazy-loaded KGPU v2 `gpu.js`) with Plan 9 `Fid` capability bridges (`/nav`, `/dom`, `/gpu`), sink guards, and attenuation. |
-| `ptx` | `emit/ptx` | CUDA PTX compute kernel emitter (`--march=sm_80` / `sm_90` / `sm_120`) for parallel loops, reductions, `bfloat16`, `argmax`, fast `exp2`/`exp`, and warp `top-k`. |
+| `native` (default) | `kudac/standalone/` + `kudac/emit_native.kd` | Direct in-memory machine code: ELF64 (`linux/amd64`, `linux/arm64`, static self-hosting) and Mach-O 64 (`darwin/arm64`, ad-hoc signed, `libSystem` chained fixups). |
+| `wasm32` | `kudac/emit_wasm32.kd` | Freestanding `wasm32` + `simd128` module with no WASI, TinyGo, or libc required. |
+| `gopkg` | `kudac/emit_gopkg.kd` | `CGO_ENABLED=0` dual-mode Go package: `NOSPLIT` Plan 9 `.s` plus a pure-Go twin for `-race` and cross-builds. |
+| `bin` (C23) | `kudac/emit_c23.kd` | Portable GNU23 C emission for `ftlc`/`zig cc`/`clang`/`gcc` (also supported via `bootstrap-go-archive` `v0.15.1`). |
+| `ptx` | `scripts/ptx_*.kd` | Pure-Kuda CUDA PTX compute kernel generators (`sm_75`/`sm_80`/`sm_86`/`sm_90`/`sm_120`). |
 
-For zero-C Go-only cross-builds, `kuda build --cc=portable` (`emit/portable`) also targets 9 OS/arch pairs including `freebsd/amd64`, `plan9/amd64`, and `wasip1/wasm`.
+The retired Go-based Stage-0 compiler (including the earlier `emit/js` and `emit/portable` packages) is preserved in git history at immutable tag `bootstrap-go-archive` (`v0.15.1`).
 
 ## Architecture & Highlights
 
@@ -35,7 +36,7 @@ For zero-C Go-only cross-builds, `kuda build --cc=portable` (`emit/portable`) al
 - **Packages, Embedded Libraries & Go-Style / Smart Private Dependencies (`stdlib/`, `x/`)**: Flat Go-style packages with symlink-proof `internal/` enforcement (`KD5004`/`KD5005`), capability allowlists (`KD4202`), and `[workspace]` builds. Includes **`18` embedded `std.*` modules** (`collections`, `core`, `crypto`, `decimal`, `http`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `space`, `task`, `text`, `time`, `wire`) and **`7` embedded `x.*` modules** (`media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web`). For external packages, Kuda adopts Go-style versioned dependencies in `kuda.toml` (e.g. `shimu = "github.com/odvcencio/shimu@v0.6.0"`), `[replace]` / `$KUDA_REPLACE` local overrides, and smart private module handling (`private = true`, `[modules].private`, `$KUDA_PRIVATE` / `$GOPRIVATE`, SSH or ephemeral HTTPS bearer tokens, `0700` isolated `private/` storage under `$KUDA_MOD_CACHE`, fail-closed `KD5014`), fetched with [`scripts/kuda_get.kd`](scripts/kuda_get.kd) (see [`docs/PACKAGES_AND_STDLIB.md`](docs/PACKAGES_AND_STDLIB.md)).
 - **Kuda Markup (`.kdm`, `kdm/`)**: Zero-VDOM, compile-time-safe UI markup with composable `.kdm`/`.kd` imports, typed prop checks (`KD6010`), scoped CSS, opt-in `@stream component` zero-alloc 2 KiB coalescing chunked SSR, `@embed_bytes` / `@embed_str`, OWASP/A11y checks (`KD6000`–`KD6010`), `0 B` client JS on static pages, freestanding WASM32 `@island` components, and formal verification (`@invariant`, `@eventually`, `@fair`, Tarjan-SCC liveness, TLA+/Lean 4 export, `.kdmproof.json`).
 - **Concurrency, Safety, Verification & Supply Chain (`verify/`, `lint/`, `attest/`, `cellrun/`, `k8s/`)**: Default M:N work-stealing fibers (`--runtime=fibers`) with opt-in Linux `epoll` + `eventfd` netpoller, `par for` data-race freedom (`KD3007`), `@budget` resource caps (`KD3006`), deterministic simulation (`kuda test --sim`), Typed MIR UB interpreter (`kuda miri`), static constant-time verification (`KD4401`), loop-fusion verification (`verify/fusion.go`), `kuda.lock` capability-diff firewall (`kuda audit`), Ed25519/hybrid `.kdmod` archives (`kuda mod pack|verify`), `kuda k8s emit`, Tier-1 `cells v0.5.0` sandboxing (`kuda cell-run`), SLSA v1.0 / CycloneDX 1.5 attestation (`kuda verify-receipt`), and `155` documented `KDxxxx` diagnostics.
-- **API Docs, Markdown++, Profiling, LSP & MCP (`internal/apidoc`, `internal/mdppdoc`, `lsp/`, `mcp/`, `editors/`)**: Offline embedded `kuda api` reference, GoDoc-style cross-file `kuda doc` (`--short`, `[Symbol]` links), `kuda highlight` tree-sitter HTML/JSON spans, first-class Markdown++ (`@mdpp`, `@mdpp_file`, `kuda md`), `kuda test --bench` + `kuda pprof`, `kuda lint` (`KD7001`–`KD7014`), `kuda fix`, LSP 3.17 (`editors/{vscode,neovim,zed}`), and zero-dependency MCP `2025-03-26` stdio server (`21` tools, `26` resources, `3` prompts).
+- **Self-Documenting CLI, LSP & MCP (`kudac/standalone/tools.kd`, `kudac/lsp.kd`, `kudac/mcp.kd`, `editors/`)**: Offline embedded `kuda idioms` ([`docs/IDIOMATIC_KUDA.md`](docs/IDIOMATIC_KUDA.md)), `kuda api` reference (including `api idioms`/`api style`), `kuda doc`, `kuda explain-error`, LSP 3.17 (`editors/{vscode,neovim,zed}`), and pure-Kuda MCP `2025-03-26` stdio server (`kuda_api` with `idioms`/`sugar`/`fmt`/`syntax`/`capabilities`/`errors`/`modules`, `kuda_fmt`, and diagnostics).
 
 ## Ecosystem
 
@@ -126,7 +127,7 @@ kuda acid <file.kd:line>                       # inferred signature, uses, diges
 
 Set `KUDA_BIN` to an absolute path to a trusted standalone compiler. From a clean Linux/amd64 checkout, run `"$KUDA_BIN" run build.kd -- release`. The two archives in `dist/standalone` contain the standalone `bin/kuda`, library sources, grammar, and runnable examples. [Release prerequisites and checks](docs/NATIVE.md#reproduce-a-linux-release) include running the ARM64 compiler under QEMU.
 
-The retired Go-based compiler and its `go.mod` are archived at git tag `bootstrap-go-archive` (`v0.15.1`). In `v0.16.0`, all builds and checks run in pure Kuda:
+The retired Go-based compiler and its `go.mod` are archived at git tag `bootstrap-go-archive` (`v0.15.1`). In `v0.17.0`, all builds and checks run in pure Kuda:
 
 ```sh
 KUDA_BIN=/path/to/kuda /path/to/kuda run scripts/check_policy.kd -- origin/main

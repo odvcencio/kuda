@@ -32,9 +32,12 @@ struct BlockValue {
 struct BlockBinding { name: str, value: usize, writable: bool }
 struct BlockResult { site: u32, status: str, reason: str, proved: usize, arity: usize }
 
-var vb_inputs: [3072]u64
+var vb_inputs: [4096]u64
+
+var vb_arg_terms: [8]usize
 var vb_replay: bool
-var vb_sample: [6]u64
+
+var vb_sample: [8]u64
 var vb_trials: usize
 var vb_parameters: usize
 
@@ -417,12 +420,11 @@ func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
 }
 
 func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
-    if vb_in_call { return 0 }
     let head = lw_first[n]
     let end = lw_last[n]
-    if !tried && fl_sym(head) == g_sym_identifier {
+    if !tried && lw_is_ident_sym(fl_sym(head)) {
         let label = fl_text(src,head)
-        if vb_lookup(label) != vb_bound { return 0 }
+        if vb_local(label) != 0 { return 0 }
         var found = g_ast_decl_count
         for di in 0..g_ast_decl_count {
             if ast_kind[di] == AST_DECL_FN && ast_src_eq(src,ast_name_start[di],ast_name_end[di],label) {
@@ -440,7 +442,7 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
         b = lw_next[lw_next[a]]
         if b == 0 || b == end || lw_next[b] != end { return 0 }
     }
-    if fl_sym(head) == g_sym_identifier {
+    if lw_is_ident_sym(fl_sym(head)) {
         let name = fl_text(src,head)
         // A local declaration with a helper's spelling takes precedence.
         if vb_lookup(name) != vb_bound { return 0 }
@@ -453,7 +455,7 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
         if b != 0 { y = vb_expr(src,b,depth+1); if y == 0 { return 0 } }
         return vb_machine_call(src,n,name,x,y,tried)
     }
-    if fl_sym(head) != g_ssym_field_expr || fl_sym(lw_first[head]) != g_sym_identifier { return 0 }
+    if fl_sym(head) != g_ssym_field_expr || !lw_is_ident_sym(fl_sym(lw_first[head])) { return 0 }
     let base = fl_text(src,lw_first[head])
     let op = fl_text(src,lw_last[head])
     let binding = vb_lookup(base)
@@ -531,15 +533,8 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     if kind == vb_unit { return vb_duration(fl_text(src,n)) }
     if fl_text(src,n) == "true" { return vb_bool(true) }
     if fl_text(src,n) == "false" { return vb_bool(false) }
-    if kind == g_sym_identifier {
-        if vb_arity > 0 {
-            let label = fl_text(src,n)
-            for j in 0..vb_arity { if vb_formals[j].name == label { return vb_formals[j].value } }
-            return 0
-        }
-        let index = vb_lookup(fl_text(src,n))
-        if index != vb_bound { return vb_names[index].value }
-        return 0
+    if lw_is_ident_sym(kind) {
+        return vb_local(fl_text(src, n))
     }
     if kind == g_vs_cast_expr {
         let x = vb_expr(src,first,depth+1)
@@ -570,12 +565,15 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
             return vb_logic(VBOr,left,second)
         }
         let right = vb_expr(src,last,depth+1)
+        if (op == "==" || op == "!=") && vb_formula(left) {
+            return vb_equivalent(left, right, op == "!=")
+        }
         return vb_arithmetic(op,left,right)
     }
     if kind == g_vs_try && fl_sym(first) == g_vs_call_expr { return vb_call(src,first,true,depth+1) }
     if kind == g_vs_call_expr { return vb_call(src,n,false,depth+1) }
-    if vb_in_call { return 0 }
-    if kind == g_ssym_field_expr && fl_sym(first) == g_sym_identifier {
+    if vb_pure { return 0 }
+    if kind == g_ssym_field_expr && lw_is_ident_sym(fl_sym(first)) {
         let name = fl_text(src,first)
         let i = vb_lookup(name)
         if i == vb_bound {
@@ -616,7 +614,7 @@ func vb_if(src: []u8, n: u32) -> bool {
     let a = lw_first[cond]
     let b = lw_last[cond]
     let op = fl_text(src,lw_next[a])
-    if fl_sym(a) != g_sym_identifier || fl_sym(b) != g_sym_identifier { return false }
+    if !lw_is_ident_sym(fl_sym(a)) || !lw_is_ident_sym(fl_sym(b)) { return false }
     let left = vb_lookup(fl_text(src,a))
     let right = vb_lookup(fl_text(src,b))
     if left == vb_bound || right == vb_bound { return false }
@@ -655,14 +653,18 @@ func vb_statement(src: []u8, n: u32) -> bool {
         let spec = fl_child(n,g_vs_var_spec)
         if spec == 0 || lw_next[spec] != 0 { return false }
         let name = lw_first[spec]
-        if fl_sym(name) != g_sym_identifier { return false }
+        if !lw_is_ident_sym(fl_sym(name)) { return false }
         let value = fl_after(src,spec,"=")
         var id = vb_expr(src,value,0)
         if id == 0 || vb_terms[id].kind == VBEffect { return false }
         let ty = fl_after(src,spec,":")
         if ty != 0 {
             let typeName = fl_text(src,ty)
-            if vb_terms[id].kind == VBState {
+            if typeName == "bool" {
+                if !vb_formula(id) {
+                    return false
+                }
+            } else if vb_terms[id].kind == VBState {
                 let di = vb_terms[id].left-1
                 if !ast_src_eq(src,ast_name_start[di],ast_name_end[di],typeName) { return false }
             } else {
@@ -702,8 +704,7 @@ func vb_body(src: []u8, body: u32) -> bool {
 
 func vb_evaluate(src: []u8, n: u32, concrete: bool) {
     vb_replay = concrete
-    vb_in_call = false
-    vb_arity = 0
+    vb_level = 0
     vb_pure = false
     vb_parameters = 0
     vb_bound = 0
@@ -722,16 +723,26 @@ func vb_evaluate(src: []u8, n: u32, concrete: bool) {
     if params != 0 { p = lw_first[params] }
     while p != 0 {
         if fl_sym(p) == g_vs_param {
-            let limit = vb_limit(fl_text(src,lw_last[p]))
+            let ty = fl_text(src, lw_last[p])
+            var limit = vb_limit(ty)
+            if ty == "bool" {
+                limit = 1
+            }
             var low: u64 = 0
             var high = limit
             if concrete {
                 low = vb_sample[vb_parameters]
                 high = low
             }
+            // Encode a Boolean input as a private 0..1 order variable.
+            // Only the predicate is visible in the source-level scope.
+            var arg = vb_new(BlockValue.{ kind: VBNumber, low: low, high: high, limit: limit })
+            if vb_parameters < vb_arg_terms.len {
+                vb_arg_terms[vb_parameters] = arg
+            }
             vb_parameters += 1
-            let arg = vb_new(BlockValue.{kind:VBNumber,low:low,high:high,limit:limit})
-            if limit == 0 || fl_sym(lw_first[p]) != g_sym_identifier || !vb_bind(fl_text(src,lw_first[p]),arg,false) {
+            if ty == "bool" { arg = vb_arithmetic(">=",arg,vb_fixed(VBNumber,1)) }
+            if limit == 0 || !lw_is_ident_sym(fl_sym(lw_first[p])) || !vb_bind(fl_text(src,lw_first[p]),arg,false) {
                 vb_stop(p,"unsupported_parameter",false)
                 break
             }
@@ -750,7 +761,7 @@ func vb_trial(src: []u8, n: u32, site: u32, arity: usize) -> bool {
     vb_trials -= 1
     vb_evaluate(src,n,true)
     if !vb_false || vb_reason != "false_invariant" || vb_site != site { return false }
-    for j in 0..arity { vb_inputs[vb_count*6+j] = vb_sample[j] }
+    for j in 0..arity { vb_inputs[vb_count*vb_sample.len+j] = vb_sample[j] }
     return true
 }
 
@@ -758,8 +769,10 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
     if arity == 0 || arity > vb_sample.len || vb_trials == 0 { return 0 }
     // Replays reuse the term table. Copy widths and concrete terms
     // from the original symbolic evaluation before starting any trial.
-    var limits: [6]u64
-    for j in 0..arity { limits[j] = vb_terms[vb_names[j].value].limit }
+    var limits: [8]u64
+    for j in 0..arity {
+        limits[j] = vb_terms[vb_arg_terms[j]].limit
+    }
     var constants: [16]u64
     var count: usize = 0
     for i in 1..vb_used+1 {
@@ -771,6 +784,15 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
         constants[count] = term.low
         count += 1
         if count == constants.len { break }
+    }
+    // A full eight-input corner sweep can consume all replay fuel.
+    if arity > 6 && vb_has_model {
+        for j in 0..arity {
+            vb_sample[j] = vb_model[j]
+        }
+        if vb_trial(src, n, site, arity) {
+            return arity
+        }
     }
     let cases: usize = 1 << arity
     for bits in 0..cases {
@@ -804,7 +826,7 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
             vb_sample[j] = 0
         }
     }
-    if vb_has_model {
+    if arity <= 6 && vb_has_model {
         for j in 0..arity { vb_sample[j] = vb_model[j] }
         if vb_trial(src,n,site,arity) { return arity }
     }
@@ -839,6 +861,7 @@ func vb_block(src: []u8, n: u32) {
 }
 
 func vb_reset(blob: []u8) {
+    lw_init_ident_syms(blob)
     vb_count = 0
     vb_failed = 0
     vb_incomplete = 0

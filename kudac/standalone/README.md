@@ -489,11 +489,14 @@ verify "intersection"(a: usize, outsideA: usize, b: usize, outsideB: usize) {
 ```
 
 The verifier reads the function's return expression. Give it one to
-eight unsigned parameters with matching widths and a single Boolean
-return. It has a separate parameter scope. Calls inside that expression,
-captured variables, attributes and additional statements are unsupported.
+eight Boolean or unsigned parameters with matching types and a single
+Boolean return. A predicate can call other predicates in the same file.
+Arguments are evaluated in the caller. Each function sees only its own
+parameters. Recursion, more than eight active calls, captured variables,
+attributes and additional statements leave the proof open.
 
-For a formula built from unsigned comparisons, `!`, `&&` and `||`, the
+For a formula built from unsigned comparisons, Boolean equality or
+inequality, `!`, `&&` and `||`, the
 verifier checks whether any branch can make the formula false. It
 propagates lower bounds along comparisons. A strict comparison raises
 the bound by one. A positive cycle or a bound above a term's maximum
@@ -524,12 +527,13 @@ verify "ordered"(a: u8, b: u8) {
 
 Run `kuda verify --json log.kd`. Each entry in `verify_blocks` has a
 status, a count of proved invariants, a reason and a source location.
-When a comparison fails or remains open, the verifier tries each
-combination of zero and the maximum of each unsigned parameter. It also
-tries the first 16 distinct constant values and their neighbors, varying
-one parameter while keeping the others zero. It accepts up to six
-parameters for replay and runs at most 256 trials per module. If a trial
-fails, `inputs` lists the values in declaration order.
+When a comparison fails or remains open, the verifier can replay up to
+eight parameters in at most 256 trials per module. It tries combinations
+of zero and the maximum of each parameter, then up to 16 constants and
+their neighbors with the other parameters set to zero. For seven or eight
+parameters it tries a candidate from the order solver first if available.
+If a trial fails, `inputs` lists the values in declaration order. Boolean
+inputs use 0 for false and 1 for true.
 The MCP tool `kuda_verify` returns the same `verify_blocks` entries.
 These trials can find a counterexample, but cannot prove an invariant.
 
@@ -1210,8 +1214,14 @@ nothing. Without Landlock, a program that does not declare `/fs:rw` also needs
 
 - A program with any `/net` permission uses the network of the host, also its
   local services. `/net/udp:rw` gives as much as `/net:rw`.
-- There is no limit on memory, processor time, processes or disk space.
-- The program installs its seal itself. `cell-run` does not check that it did.
+- There is no limit on disk space. `cell-run` applies baseline `setrlimit`
+  caps before `execve` (`RLIMIT_NOFILE=1024`, `RLIMIT_AS=2 GiB`,
+  `RLIMIT_NPROC=4096`, clamped without raising inherited hard limits) and
+  supports `--timeout=<ms>` (exit status `124` on expiry).
+- `.kuda.seal` carries a domain-separated `seal_sha256` binding the manifest
+  body and the loadable ELF segment; `cell-run` verifies it from the open file
+  descriptor before launch, though the program still installs its own seccomp
+  filter at startup.
 - Standard output and standard error always pass, also a terminal. The program
   has a session of its own, so that terminal is not its controlling terminal
   and it cannot put input into it. A Ctrl-C therefore reaches `cell-run`, and
@@ -2157,6 +2167,8 @@ builds the generated programs, but runs none of them for arm64.
 `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd` and
 `test_kudac_collections.kd` read the same variable. They then run their programs
 on Linux/arm64 too, except one that starts itself, and print how many ran.
+`test_kudac_mir.kd` reads it for the programs that it builds with and without
+[`--mir`](#compile-through-the-intermediate-form).
 
 An emulator on an x86-64 machine keeps the memory order of that machine, which
 is stricter than that of an Arm processor. It says nothing about speed.
@@ -2634,6 +2646,120 @@ has no `kuda-count` line, or has a damaged one. For a macOS program, make the
 counts with a Linux/amd64
 build, because `--instrument=counts` does not build for macOS. The form without
 `-o` (`kuda build SOURCE OUTPUT`) and `kuda run` do not accept `--pgo`.
+
+### Compile through the intermediate form
+
+The compiler reads a function and writes its machine code in one pass.
+`--mir` puts an intermediate form between the two, called MIR. It is a first
+version, for people who work on the compiler and for programs with hot loops
+over numbers. It is off by default, and a build without the flag produces the
+same bytes as before.
+
+```sh
+./bin/kuda build --mir=count -o ./app app.kd
+./app
+```
+
+`--mir=count` prints how much of the program used it:
+
+```text
+mir: 406 of 467 functions (86.9 percent) went through MIR, 61 fell back
+mir: 27 fell back: a function of the scheduler
+mir: 8 fell back: @assert_fact
+```
+
+A function that MIR cannot express is compiled as without the flag, so a
+program that builds without `--mir` also builds with it. The program prints
+the same text, stops at the same checks with the same messages and ends with
+the same status.
+
+| Flag | Effect |
+| --- | --- |
+| `--mir` | Use MIR for each function that it can express. |
+| `--mir=count` | The same, and print the counts and the first reason of each function that fell back. |
+| `--mir=print` | The same, and write the MIR of each function to standard output. |
+| `--mir=verify` | The same, and check the MIR after it is built and after each pass. A broken rule stops the build. |
+| `--mir=check:FILE` | Read MIR in the form of `--mir=print` from `FILE` and check it against the functions of the program. This writes no program. The status is 1 if a function breaks a rule. |
+
+You can give the flag more than once, for example `--mir=count --mir=verify`.
+
+This is a loop that multiplies each element of a slice, as `--mir=print`
+writes it. Each value has one definition, and `phi` picks a value by the edge
+that led to the block. The index check is gone because `i` stays below
+`xs.len`:
+
+```text
+func main.scale(ptr, u64, i64) {
+b1:
+  %1: ptr = out
+  %4: i64 = param 1
+  %2: ptr = load [%1]
+  %3: u64 = load [%1 + 8]
+  %6: bool = cmp.ugt %3, 0
+  branch %6, b5, b3
+b5:
+  jump b2
+b2:
+  %10: u64 = phi b2.0 %18, b5.0 0
+  %13: i64 = load [%2 + %10 << 3]
+  %15: i64 = mul %13, %4
+  store i64 [%2 + %10 << 3], %15
+  %18: u64 = add %10, 1
+  %19: bool = cmp.ult %18, %3
+  branch %19, b2, b3
+b3:
+  ret
+}
+```
+
+MIR covers numbers, text, slices, arrays, structs, references, optionals,
+results with `?` and `??`, `match`, `if`, `while`, `for`, `break`, `continue`,
+`defer`, `return`, `fail`, calls and `print`. A function falls back when it
+uses `par`, `alt`, channels, `arena`, network calls, atomics, vector values,
+matrices, `math` functions, `@assert_fact` or a budget for disk writes. It
+also falls back when it needs more than 32,768 instructions, 2,048 blocks or
+512 variables.
+
+The passes compute constants, remove copies, repeated and unused work, and
+move work that does not change out of a loop. In a loop that calls nothing and
+has one exit, an index check that would run in each step runs once before the
+loop, for the last index.
+
+Measure your program before you decide. This is the best of seven runs on the
+host of the table above, with other work running:
+
+| Program | Without `--mir` | With `--mir` | `gcc -O2` |
+| --- | --- | --- | --- |
+| Prime sieve | 133 ms | 134 ms | 109 ms |
+| Recursive Fibonacci | 34 ms | 38 ms | 23 ms |
+| FNV hash over 1 MiB, 200 rounds | 162 ms | 161 ms | 162 ms |
+| Matrix multiplication | 17 ms | 12 ms | 13 ms |
+
+The compiler itself builds its source in 983 ms instead of 1,107 ms when it is
+built with `--mir`. That is the best of 15 runs on one core. Three sets of 15
+runs gave 11 to 16 percent less time.
+
+What to know before you use it:
+
+- It works for Linux/amd64 and Linux/arm64. The arm64 programs ran in an
+  emulator only, so the times above are those of amd64. For a macOS program
+  every function falls back, and the program has the same bytes as without
+  the flag.
+- `--tape`, `--instrument=counts` and a build of a library without `main` do
+  not use MIR. `--pgo` has no effect on a function that goes through MIR.
+- MIR has no vector code for a copy, a sum or a comparison yet. Over 1 MiB of
+  bytes such a loop takes 7 times as long as without the flag for a copy or a
+  sum and 24 times as long for a comparison. A loop that fills an array takes
+  the same time.
+- Frames have other sizes with `--mir`. When a stack limit or an
+  `@assert_fact` does not hold because of that, the whole program is compiled
+  without MIR. A limit that holds only with the smaller frames of MIR passes a
+  build with `--mir` and stops one without it.
+- `--facts` describes the code of that build. `kuda facts` has no `--mir`.
+- One known form gives another result: a `match` that is an operand inside a
+  condition, as in `if -(match k { 0 => 7i16, _ => 9i16, }) < -100i16`.
+  Without `--mir` the compiler computes the operand as a `bool`, and the
+  condition is wrong. Bind the `match` with `let` first, then both agree.
 
 ### Speed of macOS programs
 

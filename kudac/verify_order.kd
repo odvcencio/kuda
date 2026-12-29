@@ -30,14 +30,15 @@ var vb_nodes: [32]usize
 var vb_size: usize
 var vb_minimum: [32]u64
 var vb_has_model: bool
-var vb_model: [6]u64
+
+var vb_model: [8]u64
 
 // A feasible order need not be realizable by compound expressions.
 // Use it only to propose inputs, then replay the entire block.
 func vb_candidate() {
     if vb_parameters > vb_model.len { return }
     for j in 0..vb_parameters {
-        let arg = vb_names[j].value
+        let arg = vb_arg_terms[j]
         vb_model[j] = 0
         for k in 0..vb_size {
             if vb_same(arg,vb_nodes[k]) {
@@ -117,23 +118,68 @@ func vb_refute(id: usize, want: bool, rest: usize, prefix: usize, depth: usize) 
     return vb_refute(goal.id,goal.want,goal.rest,count,depth+1)
 }
 
-// Inline only a closed, single-return predicate over unsigned scalars.
-// Its formal parameters form a separate scope. Calls, effects, globals,
-// receivers, attributes and statement bodies are deliberately excluded.
-var vb_formals: [8]BlockBinding
-var vb_arity: usize
+// Parameters are evaluated in the caller, then published as one frame.
+// A callee sees only its own parameters. Recursion and effects stay open.
+struct PredicateFrame {
+    decl: u32,
+    count: usize,
+    args: [8]BlockBinding,
+}
+
+var vb_frames: [8]PredicateFrame
+
+var vb_level: usize
 var vb_pure: bool
-var vb_in_call: bool
+
+func vb_local(label: str) -> usize {
+    if vb_level == 0 {
+        let i = vb_lookup(label)
+        if i < vb_bound {
+            return vb_names[i].value
+        }
+    } else {
+        let top = vb_level - 1
+        for i in 0..vb_frames[top].count {
+            if vb_frames[top].args[i].name == label {
+                return vb_frames[top].args[i].value
+            }
+        }
+    }
+    return 0
+}
+
+func vb_equivalent(a: usize, b: usize, negate: bool) -> usize {
+    if !vb_formula(a) || !vb_formula(b) {
+        return 0
+    }
+    if vb_terms[a].kind == VBBool && vb_terms[b].kind == VBBool {
+        return vb_bool((vb_terms[a].low == vb_terms[b].low) != negate)
+    }
+    let forward = vb_logic(VBOr, vb_logic(VBNot, a, 0), b)
+    let reverse = vb_logic(VBOr, vb_logic(VBNot, b, 0), a)
+    let same = vb_logic(VBAnd, forward, reverse)
+    if negate {
+        return vb_logic(VBNot, same, 0)
+    }
+    return same
+}
 
 func vb_predicate(src: []u8, call: u32, di: u32, depth: usize) -> usize {
-    if vb_arity != 0 || depth >= 48 || ast_flags[di] > AST_FLAG_PUB || ast_attr_count[di] != 0 { return 0 }
+    if vb_level == vb_frames.len || depth >= 48 || ast_flags[di] > AST_FLAG_PUB || ast_attr_count[di] != 0 {
+        return 0
+    }
+    for i in 0..vb_level {
+        if vb_frames[i].decl == di {
+            return 0
+        }
+    }
     let fnNode = ast_cst_node[di]
     let name = lw_next[lw_first[fnNode]]
     let params = lw_next[name]
     let arrow = lw_next[params]
     let result = lw_next[arrow]
     let body = lw_next[result]
-    if fl_sym(fnNode) != g_sym_fn_decl || fl_sym(name) != g_sym_identifier || fl_sym(params) != g_sym_param_list ||
+    if fl_sym(fnNode) != g_sym_fn_decl || !lw_is_ident_sym(fl_sym(name)) || fl_sym(params) != g_sym_param_list ||
        fl_text(src,arrow) != "->" || fl_text(src,result) != "bool" || fl_sym(body) != g_sym_block || body != lw_last[fnNode] { return 0 }
     let stmt = lw_next[lw_first[body]]
     if fl_sym(stmt) != g_vs_return_stmt || lw_next[stmt] != lw_last[body] { return 0 }
@@ -144,18 +190,34 @@ func vb_predicate(src: []u8, call: u32, di: u32, depth: usize) -> usize {
     var n: usize
     let saved = vb_pure
     vb_pure = true
-    vb_in_call = true
-    defer { vb_in_call = false; vb_pure = saved; vb_arity = 0 }
+    let caller = vb_level
+    defer {
+        vb_level = caller
+        vb_pure = saved
+    }
+    var frame: PredicateFrame
+    frame.decl = di
     while p != 0 && p != lw_last[params] {
-        if fl_sym(p) != g_vs_param || n == vb_formals.len || arg == 0 || arg == lw_last[call] { return 0 }
+        if fl_sym(p) != g_vs_param || n == frame.args.len || arg == 0 || arg == lw_last[call] {
+            return 0
+        }
         let ident = lw_first[p]
-        if fl_sym(ident) != g_sym_identifier || lw_next[lw_next[ident]] != lw_last[p] { return 0 }
+        if !lw_is_ident_sym(fl_sym(ident)) || lw_next[lw_next[ident]] != lw_last[p] { return 0 }
         let label = fl_text(src,ident)
-        for i in 0..n { if vb_formals[i].name == label { return 0 } }
-        let limit = vb_limit(fl_text(src,lw_last[p]))
+        for i in 0..n { if frame.args[i].name == label { return 0 } }
+        let ty = fl_text(src,lw_last[p])
         let actual = vb_expr(src,arg,depth+1)
-        if !vb_numeric(actual) || limit == 0 || vb_terms[actual].limit != limit { return 0 }
-        vb_formals[n] = BlockBinding.{name:label,value:actual}
+        if ty == "bool" {
+            if !vb_formula(actual) {
+                return 0
+            }
+        } else {
+            let limit = vb_limit(ty)
+            if !vb_numeric(actual) || limit == 0 || vb_terms[actual].limit != limit {
+                return 0
+            }
+        }
+        frame.args[n] = BlockBinding.{ name: label, value: actual }
         n += 1
         p = lw_next[p]
         arg = lw_next[arg]
@@ -163,7 +225,9 @@ func vb_predicate(src: []u8, call: u32, di: u32, depth: usize) -> usize {
         if arg != lw_last[call] { arg = lw_next[arg] }
     }
     if n == 0 || p == 0 || arg != lw_last[call] { return 0 }
-    vb_arity = n
+    frame.count = n
+    vb_frames[caller] = frame
+    vb_level = caller+1
     let id = vb_expr(src,value,depth+1)
     if !vb_formula(id) { return 0 }
     return id

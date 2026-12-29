@@ -1,0 +1,529 @@
+pkg main
+
+// Reads the text that `--mir=print` writes and applies the rules of
+// mir_verify.kd to it: `build --mir=check:FILE -o <output> <program>`. The
+// program gives the functions that the text may name. Nothing of the text
+// becomes code: the build ends after the check. A value stands for its
+// number, so the text may use one before the line that defines it.
+var mirPath: str
+
+var mirText: []u8
+
+var mirAt: usize
+
+var mirLine: usize
+
+// For value n of the text: twice its instruction, plus 1 once a line defined
+// it.
+var mirNamed: [MirInsts]usize
+
+var mirBad: bool
+
+func mirMalformed(why: str) {
+    if !mirBad {
+        eprintln("mir: {}:{}: {}", mirPath, mirLine, why)
+    }
+    mirBad = true
+}
+
+func mirBlanks() {
+    while mirAt < mirText.len && mirText[mirAt] == ByteSpace {
+        mirAt += 1
+    }
+}
+
+func mirTakes(s: str) -> bool {
+    mirBlanks()
+    if !startsAt(mirText, mirAt, s) {
+        return false
+    }
+    mirAt += s.len
+    return true
+}
+
+func mirExpect(s: str) {
+    if !mirTakes(s) {
+        mirMalformed(join("expected ", s, ""))
+    }
+}
+
+func mirNextLine() {
+    while mirAt < mirText.len && mirText[mirAt] != ByteNewline {
+        mirAt += 1
+    }
+    mirAt += 1
+    mirLine += 1
+}
+
+func mirDigits() -> usize {
+    mirBlanks()
+    var n: usize = 0
+    let next = readDigits(mirText, mirAt, &mut n)
+    if next == mirAt {
+        mirMalformed("expected a number")
+    }
+    mirAt = next
+    return n
+}
+
+// The next word of small letters and digits.
+func mirReadWord() -> str {
+    mirBlanks()
+    let from = mirAt
+    while mirAt < mirText.len {
+        let c = mirText[mirAt]
+        if (c < 97 || c > 122) && (c < 48 || c > 57) {
+            break
+        }
+        mirAt += 1
+    }
+    return mirText[from..mirAt].as_str()
+}
+
+func mirReadType() -> usize {
+    let s = mirReadWord()
+    for t in Void..MirPtr + 1 {
+        if mirTypeName(t) == s {
+            return t
+        }
+    }
+    mirMalformed("expected a type")
+    return Void
+}
+
+func mirReadRelation() -> usize {
+    mirExpect(".")
+    let s = mirReadWord()
+    for rel in 2..16 {
+        if mirRelation(rel) == s {
+            return rel
+        }
+    }
+    mirMalformed("expected a relation")
+    return 4
+}
+
+func mirReadFault() -> usize {
+    mirExpect(".")
+    let s = mirReadWord()
+    for kind in 1..9 {
+        if mirFault(kind) == s {
+            return kind
+        }
+    }
+    mirMalformed("expected the kind of a check")
+    return 1
+}
+
+// The number of the function whose name and parenthesis come next.
+func mirReadFunctionName() -> usize {
+    mirBlanks()
+    for f in 1..nfunc + 1 {
+        let from = written
+        appendName(f)
+        appendText("(")
+        let s = spellings[from..written].as_str()
+        written = from
+        if startsAt(mirText, mirAt, s) {
+            mirAt += s.len
+            return f
+        }
+    }
+    mirMalformed("the program has no function of this name")
+    return 0
+}
+
+// The instruction for value n of the text.
+func mirSpot(n: usize) -> usize {
+    if n >= mirNamed.len {
+        mirMalformed("the number of a value is too large")
+        return 1
+    }
+    if mirNamed[n] == 0 {
+        mirNamed[n] = mirNew(0, Void) * 2
+    }
+    return mirNamed[n] / 2
+}
+
+// Constants open the first block, like those of the builder.
+func mirReadConst(ty: usize, n: usize) -> usize {
+    let h = (n ^ (n >> 10) ^ ty) & 1023
+    var i = mirLeafHash[h]
+    while i != 0 {
+        if insts[i].ty == ty && insts[i].n == n {
+            return i
+        }
+        i = insts[i].c
+    }
+    i = mirNew(MConst, ty)
+    insts[i].n = n
+    insts[i].c = mirLeafHash[h]
+    insts[i].at = mirLine
+    mirLeafHash[h] = i
+    mirInsert(mirOrder[0], 0, i)
+    return i
+}
+
+func mirReadValue() -> usize {
+    if mirTakes("%") {
+        return mirSpot(mirDigits())
+    }
+    if mirTakes("f32(") {
+        let n = mirDigits()
+        mirExpect(")")
+        return mirReadConst(F32, n)
+    }
+    if mirTakes("f64(") {
+        let n = mirDigits()
+        mirExpect(")")
+        return mirReadConst(F64, n)
+    }
+    return mirReadConst(U64, mirDigits())
+}
+
+func mirReadPlace(i: usize) {
+    mirExpect("[")
+    insts[i].a = mirReadValue()
+    if mirTakes("+") {
+        // An index has a scale behind it, and a number alone is the offset.
+        let start = mirAt
+        let x = mirReadValue()
+        if mirTakes("<<") {
+            insts[i].b = x
+            insts[i].s = mirDigits()
+            if mirTakes("+") {
+                insts[i].n = mirDigits()
+            }
+        } else {
+            mirAt = start
+            insts[i].n = mirDigits()
+        }
+    }
+    mirExpect("]")
+}
+
+func mirReadPlaceName() {
+    if mirTakes("at ") {
+        while mirAt < mirText.len && mirText[mirAt] != ByteNewline {
+            mirAt += 1
+        }
+    }
+}
+
+// The values up to the end of a list, as the operands of instruction i.
+func mirReadList(i: usize) {
+    var list: [64]usize
+    var n: usize = 0
+    while !mirTakes(")") && !mirBad {
+        if n == list.len {
+            mirMalformed("too many arguments")
+            return
+        }
+        list[n] = mirReadValue()
+        n += 1
+        mirTakes(",")
+    }
+    if argCount + n >= mirArgs.len {
+        mirStop("too many operands")
+        return
+    }
+    insts[i].a = argCount
+    insts[i].b = n
+    for x in list[0..n] {
+        mirArgs[argCount] = x
+        mirFrom[argCount] = 0
+        argCount += 1
+    }
+}
+
+func mirReadPhi(i: usize) {
+    insts[i].a = argCount
+    while !mirBad && !mirHalted {
+        mirExpect("b")
+        let b = mirDigits()
+        mirExpect(".")
+        let slot = mirDigits()
+        let x = mirReadValue()
+        if argCount == mirArgs.len {
+            mirStop("too many operands")
+            return
+        }
+        mirArgs[argCount] = x
+        mirFrom[argCount] = b * 2 + slot
+        argCount += 1
+        insts[i].b += 1
+        if !mirTakes(",") {
+            return
+        }
+    }
+}
+
+func mirReadBlockName() -> usize {
+    mirExpect("b")
+    let b = mirDigits()
+    while blockCount < b && !mirHalted {
+        mirNewBlock(0)
+    }
+    return b
+}
+
+func mirReadThree(i: usize) {
+    insts[i].a = mirReadValue()
+    mirExpect(",")
+    insts[i].b = mirReadValue()
+    mirExpect(",")
+    insts[i].c = mirReadValue()
+}
+
+func mirReadOperands(i: usize, op: usize) {
+    if op == MParam || op == MFrame || op == MGlobal || op == MText {
+        insts[i].n = mirDigits()
+    } else if op == MPhi {
+        mirReadPhi(i)
+    } else if op == MCmp || op == MFcmp {
+        insts[i].s = mirReadRelation()
+        insts[i].a = mirReadValue()
+        mirExpect(",")
+        insts[i].b = mirReadValue()
+    } else if op == MConv {
+        mirExpect(".")
+        insts[i].s = mirReadType()
+        insts[i].a = mirReadValue()
+    } else if op == MAddr || op == MLoad {
+        mirReadPlace(i)
+    } else if op == MStore {
+        insts[i].ty = mirReadType()
+        mirReadPlace(i)
+        mirExpect(",")
+        insts[i].c = mirReadValue()
+    } else if op == MCopy || op == MZero {
+        insts[i].n = mirDigits()
+        mirExpect(",")
+        insts[i].a = mirReadValue()
+        if op == MCopy {
+            mirExpect(",")
+            insts[i].b = mirReadValue()
+        }
+    } else if op == MFill {
+        insts[i].n = mirDigits()
+        mirExpect(",")
+        mirReadThree(i)
+    } else if op == MSame || op == MPick {
+        mirReadThree(i)
+    } else if op == MCheck {
+        insts[i].s = mirReadFault()
+        insts[i].a = mirReadValue()
+        if mirTakes(",") {
+            insts[i].b = mirReadValue()
+        }
+        mirReadPlaceName()
+    } else if op == MCall {
+        insts[i].n = mirReadFunctionName()
+        mirReadList(i)
+        if mirTakes("block ") {
+            insts[i].s = mirDigits() + 1
+        }
+    } else if op == MJump {
+        insts[i].n = mirReadBlockName()
+    } else if op == MBranch {
+        insts[i].a = mirReadValue()
+        mirExpect(",")
+        insts[i].n = mirReadBlockName()
+        mirExpect(",")
+        insts[i].s = mirReadBlockName()
+    } else if op == MTrap && startsAt(mirText, mirAt, ".") {
+        insts[i].s = mirReadFault()
+        mirReadPlaceName()
+    } else if op == MRet || op == MTrap {
+        mirBlanks()
+        if mirAt < mirText.len && mirText[mirAt] != ByteNewline {
+            insts[i].a = mirReadValue()
+        }
+    } else if op > MPhi {
+        let use = mirUses(op)
+        insts[i].a = mirReadValue()
+        if (use & UseB) != 0 {
+            mirExpect(",")
+            insts[i].b = mirReadValue()
+        }
+    }
+}
+
+// One line of block b: `%7: u64 = add %5, 1` or an operation without value.
+func mirReadOne(b: usize) {
+    var i: usize = 0
+    if mirTakes("%") {
+        let n = mirDigits()
+        i = mirSpot(n)
+        // mirSpot has reported a number that the table does not hold.
+        if n < mirNamed.len {
+            if mirNamed[n] % 2 == 1 {
+                insts[i].at = mirLine
+                mirBreaks(1, i, "a value with two definitions")
+            }
+            mirNamed[n] = i * 2 + 1
+        }
+        mirExpect(":")
+        insts[i].ty = mirReadType()
+        mirExpect("=")
+    } else {
+        i = mirNew(0, Void)
+    }
+    let word = mirReadWord()
+    var op: usize = 0
+    for k in MParam..MOps {
+        if mirWord(k) == word {
+            op = k
+        }
+    }
+    if op == 0 {
+        mirMalformed("expected an operation")
+        return
+    }
+    insts[i].op = op
+    insts[i].at = mirLine
+    mirReadOperands(i, op)
+    mirBlanks()
+    if mirAt < mirText.len && mirText[mirAt] != ByteNewline {
+        mirMalformed("unexpected text at the end of the line")
+    }
+    if insts[i].block == 0 {
+        mirInsert(b, blocks[b].last, i)
+    }
+}
+
+func mirReadHead(f: usize) {
+    if mirBad || f == 0 {
+        return
+    }
+    for j in 0..funcs[f].args {
+        if j != 0 {
+            mirExpect(",")
+        }
+        let t = formal[funcs[f].firstArg + j].ty
+        if view(t) {
+            mirExpect("ptr")
+            mirExpect(",")
+            mirExpect("u64")
+        } else if block(t) {
+            mirExpect("ptr")
+        } else {
+            mirExpect(mirTypeName(mirType(t)))
+        }
+    }
+    mirExpect(")")
+    if funcs[f].direct && funcs[f].result != Void {
+        mirExpect("->")
+        mirExpect(mirTypeName(mirType(funcs[f].result)))
+    }
+    mirExpect("{")
+    mirBlanks()
+    if mirAt < mirText.len && mirText[mirAt] != ByteNewline {
+        mirMalformed("unexpected text at the end of the function header")
+    }
+}
+
+// The function whose first line is read up to its name. The result is false
+// if a rule of MIR refuses it.
+func mirReadFunction() -> bool {
+    let f = mirReadFunctionName()
+    let head = mirLine
+    mirReset(f)
+    mirReadHead(f)
+    mirRule = 0
+    for i in 0..mirNamed.len {
+        mirNamed[i] = 0
+    }
+    for i in 0..mirLeafHash.len {
+        mirLeafHash[i] = 0
+    }
+    mirNextLine()
+    var b: usize = 0
+    while !mirTakes("}") && !mirBad && !mirHalted {
+        if mirAt >= mirText.len {
+            mirMalformed("a function without an end")
+        } else if mirText[mirAt] == 98 && mirAt + 1 < mirText.len && mirText[mirAt + 1] >= 48 && mirText[mirAt + 1] <= 57 {
+            b = mirReadBlockName()
+            mirExpect(":")
+            if b == 0 || !mirHalted && blocks[b].order != 0 {
+                mirMalformed("a block that comes twice, or block 0")
+            }
+            mirPlace(b)
+        } else if b == 0 {
+            mirMalformed("expected a block")
+        } else {
+            mirReadOne(b)
+        }
+        mirNextLine()
+    }
+    if mirHalted {
+        mirMalformed(mirReason)
+    }
+    if mirBad {
+        return false
+    }
+    if placed == 0 {
+        mirBreaks(3, 0, "a function without a block")
+    }
+    let rule = mirRule
+    if rule == 0 && mirValid() {
+        return true
+    }
+    let from = written
+    appendName(f)
+    var line = head
+    if mirWrongAt != 0 && insts[mirWrongAt].at != 0 {
+        line = insts[mirWrongAt].at
+    }
+    eprintln("mir: {}:{}: {}: rule {}: {}", mirPath, line, spellings[from..written].as_str(), mirRule, mirWrong)
+    written = from
+    return false
+}
+
+// Check the text of --mir=check and end the program.
+func mirReadText() uses /fs:rw, /io/stderr:wo {
+    let f = fs.open_ro(mirPath)
+    if f.err != 0 {
+        eprintln("mir: cannot read {}", mirPath)
+        os.exit(1)
+    }
+    // The program is complete and nobody reads the rest of its image.
+    var end = pc
+    while end < image.len {
+        let part = fs.pread(f.val, end - pc, image[end..])
+        if part.err != 0 {
+            eprintln("mir: cannot read {}", mirPath)
+            os.exit(1)
+        }
+        if part.val == 0 {
+            break
+        }
+        end += part.val
+    }
+    fs.close(f.val)
+    if end == image.len {
+        eprintln("mir: {} is too large", mirPath)
+        os.exit(1)
+    }
+    mirText = image[pc..end]
+    mirLine = 1
+    mirAt = 0
+    var good: usize = 0
+    var refused: usize = 0
+    while mirAt < mirText.len && !mirBad {
+        if startsAt(mirText, mirAt, "func ") {
+            mirAt += 5
+            if mirReadFunction() {
+                good += 1
+            } else {
+                refused += 1
+            }
+        }
+        mirNextLine()
+    }
+    eprintln("mir: {} functions keep the rules, {} do not", good, refused)
+    if mirBad || refused != 0 || good == 0 {
+        os.exit(1)
+    }
+    os.exit(0)
+}

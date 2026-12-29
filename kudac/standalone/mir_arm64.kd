@@ -1,0 +1,203 @@
+pkg main
+
+// Linux/arm64 instructions from MIR. x0 to x3, x16 and x17 are scratch. See
+// mir_emit.kd.
+func mirArmThree(op: usize, to: usize, left: usize, right: usize) {
+    arm(op | (right << 16) | (left << 5) | to)
+}
+
+func mirArmArith(i: usize) {
+    let op = insts[i].op
+    let ty = insts[i].ty
+    let t = mirPlainType(ty)
+    let size = types[t].size
+    let a = insts[i].a
+    let b = insts[i].b
+    let to = mirGoal(i)
+    if op == MDiv || op == MRem {
+        mirArmDivide(i, to)
+        mirDone1(i, to)
+        return
+    }
+    if op == MShl || op == MShr {
+        mirArmShift(i, to)
+        mirDone1(i, to)
+        return
+    }
+    let left = mirRegister(a, 0)
+    if op == MMul {
+        if insts[b].op == MConst && mirReg[b] == 0 {
+            armMultiply(to, left, insts[b].n)
+        } else {
+            mirArmThree(0x9b007c00, to, left, mirRegister(b, 1))
+        }
+        move(to, to, t)
+        mirDone1(i, to)
+        return
+    }
+    let bits = op == MAnd || op == MOr || op == MXor
+    let whole = size == 8 || bits && mirGives(a, ty) && mirGives(b, ty) || op == MAnd && !signed(t) && (mirGives(a, ty) || mirGives(b, ty))
+    let code: usize = match op {
+        MAdd => 0,
+        MSub => 5,
+        MAnd => 4,
+        MOr => 1,
+        _ => 6,
+    }
+    // An operation on 32 bits clears the others.
+    let half = size == 4 && !signed(t) && !bits
+    armArith(code, to, left, mirIn(b), !half)
+    if !whole && !half {
+        move(to, to, t)
+    }
+    mirDone1(i, to)
+}
+
+func mirArmShift(i: usize, to: usize) {
+    let t = mirPlainType(insts[i].ty)
+    let b = insts[i].b
+    let left = insts[i].op == MShl
+    let from = mirRegister(insts[i].a, 0)
+    var mask: usize = 63
+    if types[t].size < 8 {
+        mask = 31
+    }
+    if insts[b].op == MConst {
+        armShift(to, from, insts[b].n & mask, left, signed(t), false)
+    } else {
+        var by = mirRegister(b, 1)
+        if mask == 31 {
+            armArith(4, 1, by, constant(31), true)
+            by = 1
+        }
+        var op: usize = 0x9ac02400 // lsrv
+        if left {
+            op = 0x9ac02000 // lslv
+        } else if signed(t) {
+            op = 0x9ac02800 // asrv
+        }
+        mirArmThree(op, to, from, by)
+    }
+    if left && mask == 31 {
+        move(to, to, t)
+    }
+}
+
+// The smallest number divided by -1 is itself here, with rest 0.
+func mirArmDivide(i: usize, to: usize) {
+    let t = mirPlainType(insts[i].ty)
+    let b = insts[i].b
+    let x = mirRegister(insts[i].a, 0)
+    let y = mirRegister(b, 1)
+    var op: usize = 0x9ac00800 // udiv
+    if signed(t) {
+        op = 0x9ac00c00 // sdiv
+    }
+    if insts[i].op == MDiv {
+        mirArmThree(op, to, x, y)
+    } else {
+        mirArmThree(op, ArmQuotient, x, y)
+        arm(0x9b008000 | (y << 16) | (x << 10) | (ArmQuotient << 5) | to) // msub
+    }
+    if signed(t) || !mirGives(b, insts[i].ty) {
+        move(to, to, t)
+    }
+}
+
+func mirArmNegate(i: usize) {
+    let t = insts[i].ty
+    let to = mirGoal(i)
+    let r = mirRegister(insts[i].a, 0)
+    if t == F64 {
+        armArith(6, to, r, constant(0x8000000000000000), true)
+    } else if t == F32 {
+        armArith(6, to, r, constant(0x80000000), true)
+    } else {
+        var op: usize = 0xcb000000 // neg
+        if insts[i].op == MNot {
+            op = 0xaa200000 // mvn
+        }
+        mirArmThree(op, to, ArmZero, r)
+        move(to, to, mirPlainType(t))
+    }
+    mirDone1(i, to)
+}
+
+// One of two values, without a branch. Loading them leaves the flags alone.
+func mirArmChoose(i: usize) {
+    let c = insts[i].c
+    var cc: usize = 5
+    if mirFused[c] {
+        cc = mirFlags(c)
+    } else {
+        mirTestZero(mirRegister(c, 0))
+    }
+    let to = mirGoal(i)
+    let x = mirRegister(insts[i].a, 1)
+    let y = mirRegister(insts[i].b, 2)
+    mirArmThree(0x9a800000 | (armCond(cc) << 12), to, x, y)
+    mirDone1(i, to)
+}
+
+func mirArmWrite(i: usize) {
+    let c = insts[i].c
+    let m = mirPlaceOf(i, 0, 1)
+    var r = ArmZero
+    if insts[c].op != MConst || insts[c].n != 0 || mirReg[c] != 0 {
+        r = mirRegister(c, 2)
+    }
+    armStoreTo(m, r, mirBytes(insts[i].ty))
+}
+
+// Store a value to each element: 16 bytes at a time, and then what is left.
+func mirArmFill(i: usize) {
+    let n = insts[i].n
+    let log = power(n)
+    mirFetch(0, insts[i].a)
+    mirFetch(1, insts[i].b)
+    mirFetch(2, insts[i].c)
+    armShift(1, 1, log, true, false, false)
+    arm(0x4e000c40 | (n << 16)) // dup v0, x2
+    arm(0xf1004021) // subs x1, x1, #16
+    let few = jump(2)
+    let again = label()
+    arm(0x3c810400) // str q0, [x0], #16
+    arm(0xf1004021) // subs x1, x1, #16
+    branch(3, again)
+    here(few)
+    arm(0xb1004021) // adds x1, x1, #16
+    let done = jump(4)
+    let one = label()
+    arm(0x38000400 | (log << 30) | (n << 12) | 2) // str x2, [x0], #n
+    arm(0xf1000021 | (n << 10)) // subs x1, x1, #n
+    branch(5, one)
+    here(done)
+}
+
+// Compare x2 bytes at x0 and x1: words from the end, then the remaining
+// first bytes. The zero flag is set when they match.
+func mirArmSame() {
+    let words = label()
+    arm(0xf1002042) // subs x2, x2, #8
+    let rest = jump(2)
+    arm(0xf8626810) // ldr x16, [x0, x2]
+    arm(0xf8626831) // ldr x17, [x1, x2]
+    arm(0xeb11021f) // cmp x16, x17
+    branch(4, words)
+    var out = jump(0)
+    here(rest)
+    arm(0xb1002042) // adds x2, x2, #8
+    out = joined(jump(4), out)
+    let bytes = label()
+    arm(0xd1000442) // sub x2, x2, #1
+    arm(0x38626810) // ldrb w16, [x0, x2]
+    arm(0x38626831) // ldrb w17, [x1, x2]
+    arm(0x6b11021f) // cmp w16, w17
+    out = joined(jump(5), out)
+    // The flags of the last comparison stay.
+    let more = pc
+    arm(0xb5000002) // cbnz x2, bytes
+    jumpNext[more / 4] = 0
+    fix(more, bytes)
+    here(out)
+}
