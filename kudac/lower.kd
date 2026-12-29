@@ -2250,6 +2250,9 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
         return mir_expr_unop(mir_ex_ty(ex), IR_UOP_NEG, ex)
     }
     if sym == lw_s_binary_expr {
+        if lw_wasm_records && lw_eq(src, b, "??") {
+            return lw_wasm_coalesce(src, a, z, want, d)
+        }
         let op: u32 = lw_bin_op(src, lw_start[b], lw_start[b] + cst_size[b])
         var hint = IR_NONE
         if op < IR_OP_EQ && (mir_ty_float(want) || mir_wide(want)) {
@@ -3356,6 +3359,35 @@ func lw_parameter(src: []u8, ch: u32) {
     }
 }
 
+// An export name is part of the browser ABI. Calls and diagnostics still
+// refer to the source identifier, including when two aliases are swapped.
+var lw_export_off: [IR_MAX_FUNCS]u32
+
+var lw_export_len: [IR_MAX_FUNCS]u32
+
+func lw_wasm_export(src: []u8, ai: u32) -> bool {
+    let end = attr_end[ai]
+    let open = asi_skip_ws_comments(src, attr_name_end[ai])
+    if open >= end || src[open] != ASCII_LPAREN || src[end - 1] != ASCII_RPAREN {
+        return false
+    }
+    let quote = asi_skip_ws_comments(src, open + 1)
+    let start = quote + 1
+    if start >= end || src[quote] != ASCII_QUOTE || !asi_is_id_start(src[start]) {
+        return false
+    }
+    var p = start + 1
+    while p < end && asi_is_id_cont(src[p]) {
+        p += 1
+    }
+    if p >= end || src[p] != ASCII_QUOTE || asi_skip_ws_comments(src, p + 1) != end - 1 {
+        return false
+    }
+    lw_export_off[lw_fi] = lw_save(src, start, p - start)
+    lw_export_len[lw_fi] = p - start
+    return lw_export_off[lw_fi] != IR_NONE
+}
+
 func lw_signature(src: []u8, di: u32) {
     let n: u32 = ast_cst_node[di]
     let name: u32 = lw_child(n, g_sym_identifier)
@@ -3402,9 +3434,15 @@ func lw_signature(src: []u8, di: u32) {
     lw_fn_sym[lw_fi] = sema_decl_sym[di]
     lw_fn_errors[lw_fi] = errors
     lw_fn_trace[lw_fi] = 0
+    lw_export_len[lw_fi] = 0
     var ai: u32 = ast_attr_start[di]
     let end: u32 = ai + ast_attr_count[di]
     while ai < end {
+        if lw_wasm_records && lw_owner == 0 && ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "export") {
+            if (ast_flags[di] & AST_FLAG_RECEIVER) != 0 || lw_export_len[lw_fi] != 0 || !lw_wasm_export(src, ai) {
+                lw_error_at(attr_start[ai], "expected one @export with a quoted identifier on a free function")
+            }
+        }
         if lw_native && ast_src_eq(src, attr_name_start[ai], attr_name_end[ai], "trace") {
             lw_fn_trace[lw_fi] = lw_hash_span(src, attr_name_end[ai] + 1, attr_end[ai] - 1)
         }
@@ -4510,6 +4548,31 @@ func lw_is_option(t: u32) -> bool {
     }
     let id = mir_ty_elem(t)
     return ir_struct_name_hash[id] == 0 && mir_struct_field_count(id) == 2 && mir_field_name_hash(mir_struct_field_start(id) + 1) == lw_hash_span(b"?present", 0, 8)
+}
+
+// Keep side effects of the fallback inside the missing-value branch.
+func lw_wasm_coalesce(src: []u8, left: u32, right: u32, want: u32, depth: u32) -> u32 {
+    var hint = IR_NONE
+    if want != IR_NONE && want != IR_TY_VOID {
+        hint = lw_option_type(want)
+    }
+    let raw = lw_expr(src, left, hint, depth)
+    if raw == IR_NONE || !lw_is_option(mir_ex_ty(raw)) {
+        return lw_bad_at(lw_start[left], "expected an optional value before ??")
+    }
+    let obj = lw_temp(mir_ex_ty(raw), raw)
+    let field = mir_struct_field_start(mir_ty_elem(mir_ex_ty(raw)))
+    let t = mir_field_ty(field)
+    let dst = lw_temp(t, IR_NONE)
+    lw_push()
+    lw_simple(IR_STMT_SET, mir_expr_lhs(dst), lw_member(obj, field))
+    let present = lw_pop()
+    lw_push()
+    let fallback = lw_expr(src, right, t, depth)
+    lw_simple(IR_STMT_SET, mir_expr_lhs(dst), lw_cast(fallback, t))
+    let absent = lw_pop()
+    let _branch = lw_emit(IR_STMT_IF, IR_NONE, lw_member(obj, field + 1), present, absent)
+    return dst
 }
 
 func lw_receiver_type(t: u32) -> u32 {
