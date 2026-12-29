@@ -2098,6 +2098,9 @@ func hardening() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     let rndBuild: [4]str = ["build", "-o", rndBin, rndSrc]
     let rndRun: [0]str = []
     report("tls.Random works via getrandom without /fs:ro", run(compiler, rndBuild[..]) == 0 && run(rndBin, rndRun[..]) == 0)
+    let rndSealedBin = path("rnd_nofs_sealed")
+    let rndSealedBuild: [5]str = ["build", "--seal", "-o", rndSealedBin, rndSrc]
+    report("tls.Random works in a --seal build", run(compiler, rndSealedBuild[..]) == 0 && run(rndSealedBin, rndRun[..]) == 0)
     // 4. tls sequence wraparound fails closed before nonce reuse.
     var conn: tls.Conn
     conn.phase = tls.Phase.Open
@@ -2130,6 +2133,11 @@ func hardening() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     ) && wiped)
     conn.phase = tls.Phase.Open
     conn.reading.on = true
+    conn.writing.on = true
+    for i in 0..32 {
+        conn.reading.key[i] = 0x44
+        conn.writing.key[i] = 0x77
+    }
     conn.reading.sequence = 0xffffffffffffffff
     var fakeRec: [22]u8
     fakeRec[0] = 23
@@ -2138,11 +2146,17 @@ func hardening() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     fakeRec[3] = 0
     fakeRec[4] = 17
     let rr = tls.Take(&mut conn, fakeRec[..])
-    report("tls open fails closed at u64::MAX sequence", match rr {
+    var bothCleared = !conn.reading.on && !conn.writing.on && conn.phase == tls.Phase.Failed
+    for i in 0..32 {
+        if conn.reading.key[i] != 0 || conn.writing.key[i] != 0 {
+            bothCleared = false
+        }
+    }
+    report("tls open fails closed and wipes both keys at u64::MAX sequence", (match rr {
         tls.TlsErr.Unexpected => true,
         _ => false,
     }
-    )
+    ) && bothCleared)
     // 5. DNS peer IP+port validation (unit + real loopback UDP IPv4/IPv6).
     let httpsFile = fs.open_ro("stdlib/https.kd")
     if httpsFile.err != 0 {
@@ -2207,12 +2221,19 @@ func main() -> i32 uses /net:rw, /io/stdout:wo {
     var sB = false
     var pA: u32 = 0
     var pB: u32 = 0
+    var dummyList: Addresses
     if !parsePeer(b"127.0.0.1:53", &mut ipA, &mut sA, &mut pA) || pA != 53 || sA { return 10 }
     if !parsePeer(b"127.0.0.1:53000", &mut ipB, &mut sB, &mut pB) || pB != 53000 || pA == pB { return 11 }
     if !parsePeer(b"[::1]:53", &mut ipA, &mut sA, &mut pA) || !sA || pA != 53 { return 12 }
     if !parsePeer(b"[0:0:0:0:0:0:0:1]:53", &mut ipB, &mut sB, &mut pB) || !sB || pB != 53 || !sameIP(&ipA, &ipB, true) { return 13 }
     if !parsePeer(b"[0:0:0:0:0:0:0:1]:5300", &mut ipB, &mut sB, &mut pB) || pB == 53 { return 14 }
     if !parsePeer(b"[0:0:0:0:0:0:0:2]:53", &mut ipB, &mut sB, &mut pB) || sameIP(&ipA, &ipB, true) { return 15 }
+    if parsePeer(b"01.2.3.4:53", &mut ipA, &mut sA, &mut pA) { return 16 }
+    if parsePeer(b"[1:2:3:4:5:6:7:8::]:53", &mut ipA, &mut sA, &mut pA) { return 17 }
+    if parsePeer(b"127.0.0.1:65536", &mut ipA, &mut sA, &mut pA) { return 18 }
+    if !parsePeer(b"[::ffff:127.0.0.1]:53", &mut ipA, &mut sA, &mut pA) || !sA || pA != 53 { return 19 }
+    if !parsePeer(b"[0:0:0:0:0:ffff:7f00:1]:53", &mut ipB, &mut sB, &mut pB) || !sameIP(&ipA, &ipB, true) { return 25 }
+    if askPort(b"127.0.0.1", 65536, b"", &mut dummyList) { return 26 }
     // Real loopback UDP IPv4 server: spoofed port + wrong TXID rejected, valid accepted.
     let srv4 = net.udp_bind("127.0.0.1:0")
     if srv4.err != 0 { return 20 }

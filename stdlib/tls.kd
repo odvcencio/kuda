@@ -119,6 +119,8 @@ struct Conn {
     changed: bool,
     // The server sent its one change_cipher_spec record.
     spec: bool,
+    // Suppress sending a fatal alert on the next stop() (e.g. write-side failure).
+    noAlert: bool,
 }
 
 const (
@@ -272,11 +274,11 @@ func setKeys(k: &mut Keys, secret: []u8) -> void ! TlsErr {
 // The key after a KeyUpdate message.
 func update(k: &mut Keys) -> void ! TlsErr {
     var secret: [32]u8
+    defer wipe(secret[..])
     if !ExpandLabel(k.secret[..], b"traffic upd", b"", secret[..]) {
         fail TlsErr.Unexpected
     }
     setKeys(k, secret[..])?
-    wipe(secret[..])
 }
 
 func digest(c: &Conn, out: &mut [32]u8) {
@@ -316,9 +318,7 @@ func queue(c: &mut Conn, kind: u8, data: []u8) -> void ! TlsErr {
 
 func seal(k: &mut Keys, header: []u8, body: []mut u8) -> void ! TlsErr {
     if k.sequence == MAX_SEQUENCE {
-        wipe(k.secret[..])
-        wipe(k.key[..])
-        wipe(k.iv[..])
+        clearKeys(k)
         fail TlsErr.Unexpected
     }
     var nonce: [12]u8
@@ -440,6 +440,7 @@ func Clear(c: &mut Conn) {
     c.idle = 0
     c.changed = false
     c.spec = false
+    c.noAlert = false
     c.keyKind = x509.KeyKind.Other
 }
 
@@ -752,7 +753,11 @@ func keyUpdate(c: &mut Conn, body: []u8) -> void ! TlsErr {
     update(&mut c.reading)?
     c.changed = true
     if body[0] == 1 {
-        queue(c, HANDSHAKE, b"\x18\x00\x00\x01\x00")?
+        let qr = queue(c, HANDSHAKE, b"\x18\x00\x00\x01\x00")
+        if qr.err != 0 {
+            c.noAlert = true
+        }
+        qr?
         update(&mut c.writing)?
     }
 }
@@ -891,9 +896,9 @@ func open(c: &mut Conn, n: usize) -> void ! (TlsErr | x509.CertErr) {
             fail TlsErr.Record
         }
         if c.reading.sequence == MAX_SEQUENCE {
-            wipe(c.reading.secret[..])
-            wipe(c.reading.key[..])
-            wipe(c.reading.iv[..])
+            clearKeys(&mut c.reading)
+            clearKeys(&mut c.writing)
+            c.noAlert = true
             fail TlsErr.Unexpected
         }
         var nonce: [12]u8
@@ -955,7 +960,12 @@ func Take(c: &mut Conn, record: []u8) -> void ! (TlsErr | x509.CertErr) {
     for i in 0..record.len {
         c.record[i] = record[i]
     }
-    accept(c, n)?
+    let r = accept(c, n)
+    if r.err != 0 {
+        Clear(c)
+        c.phase = Phase.Failed
+    }
+    r?
 }
 
 // Data copies application data that has arrived and returns its size. It is 0
@@ -1113,7 +1123,11 @@ func Read(c: &mut Conn, fd: i32, out: []mut u8) -> usize ! (TlsErr | x509.CertEr
         let until = clock.mono_ns() + (c.timeout as u64) * 1000000
         let r = receive(c, fd, until)
         if r.err != 0 {
-            stop(c, fd, alertFor(r))
+            var code = alertFor(r)
+            if c.noAlert {
+                code = 0
+            }
+            stop(c, fd, code)
         }
         r?
         let rFlush = flush(c, fd, until)
