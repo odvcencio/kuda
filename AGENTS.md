@@ -70,6 +70,8 @@ Run targeted native suites as applicable (`scripts/test_kudac_{verdict,cli,tools
 
 ## 5. Pull Request Expectations
 
+Every pull request follows `.github/pull_request_template.md`. `buckley pr` fills its sections from the branch's commits and from the notes you pass with `--context-file`. Sections of the notes headed Testing, Evidence, Not verified and Known gaps are copied word for word. A box of the checklist is ticked only when the notes repeat that line, ticked, under a `Checklist` heading, so tick a box only for a command you ran. A line about files the change does not touch counts as true.
+
 1. State what changed, why, and which invariants/platforms are affected.
 2. Include exact commands and results (`check_policy.kd`, `kuda fmt --check`, `kuda check`, fixed-point SHA-256, and targeted suite results).
 3. Keep commits cleanly scoped with zero stray binaries, `.kuda/` caches, `.wasm`, `.ppm`, `.spv`, `.slsa.json`, or `.cdx.json` artifacts.
