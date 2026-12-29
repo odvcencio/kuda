@@ -1,0 +1,493 @@
+#!/usr/bin/env -S kuda run
+
+// Self-contained pure-Kuda test for --target=gopkg dual-mode pure-Go + Plan 9
+// amd64/arm64 NOSPLIT SIMD assembly emission. All generated .go/.s test files
+// live strictly inside /tmp/kuda_gopkg_test and are removed after the run.
+var out_buf: [262144]u8
+
+var out_len: usize
+
+func contains_bytes(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > hay.len {
+        return false
+    }
+    var i: usize = 0
+    let lim = hay.len - needle.len + 1
+    while i < lim {
+        var ok = true
+        var j: usize = 0
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func run_env(args: []str, label: str) {
+    let rc = proc.run("/usr/bin/env", args, b"", out_buf, &mut out_len, 120000).val
+    if rc != 0 {
+        println("FAIL: {} (rc={})", label, rc)
+        println("{}", out_buf[0..out_len].as_str())
+        assert(false)
+    }
+}
+
+func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    var kuda_bin: str = "/home/draco/.local/bin/kuda"
+    if os.argc() >= 2 {
+        kuda_bin = os.argv(1)
+    }
+    let root = "/tmp/kuda_gopkg_test"
+    let out_dir = "/tmp/kuda_gopkg_test/out"
+    let rm_init: [3]str = ["rm", "-rf", root]
+    let _ = proc.run("/usr/bin/env", rm_init, b"", out_buf, &mut out_len, 30000)
+    assert(fs.mkdir_all(out_dir).err == 0)
+    let kd_src = """
+pkg gopkgtest
+
+@export("scan_newlines")
+func scan_newlines(src: []u8) -> u64 {
+    var count: u64 = 0
+    var i: usize = 0
+    while i < src.len {
+        if src[i] == 10u8 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+@export("scan_until_any4")
+func scan_until_any4(src: []u8, b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
+    var i: usize = 0
+    while i < src.len {
+        let c = src[i]
+        if c == b0 || c == b1 || c == b2 || c == b3 {
+            return i as u64
+        }
+        i = i + 1
+    }
+    return src.len as u64
+}
+
+@export("scan_spaces_ascii")
+func scan_spaces_ascii(src: []u8) -> u64 {
+    var i: usize = 0
+    while i < src.len {
+        let c = src[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+            return i as u64
+        }
+        i = i + 1
+    }
+    return src.len as u64
+}
+
+@export("scan_ident_ascii")
+func scan_ident_ascii(src: []u8) -> u64 {
+    var i: usize = 0
+    while i < src.len {
+        let c = src[i]
+        let is_under = c == 95u8
+        let is_digit = c >= 48u8 && c <= 57u8
+        let is_upper = c >= 65u8 && c <= 90u8
+        let is_lower = c >= 97u8 && c <= 122u8
+        if !is_under && !is_digit && !is_upper && !is_lower {
+            return i as u64
+        }
+        i = i + 1
+    }
+    return src.len as u64
+}
+
+@export("scan_ascii_line")
+func scan_ascii_line(src: []u8, rows: []i16, initial: u32) -> u64 {
+    var state = initial
+    var start: usize = 0
+    var i: usize = 0
+    while i < src.len {
+        let c = src[i]
+        if c >= 128u8 || (state as usize) >= (rows.len >> 7) {
+            return 0
+        }
+        let step = rows[((state as usize) << 7) + (c as usize)]
+        if step == 32767i16 {
+            return ((state as u64) << 32) | ((start as u64) << 16) | (i as u64)
+        }
+        if c == 10u8 {
+            return 0
+        }
+        if step < 0i16 {
+            start = i + 1
+        }
+        state = (step as u32) & 32767u32
+        i = i + 1
+    }
+    return 0
+}
+
+@export("lr_burst")
+func lr_burst(src: []u8, table: []u16, w: []mut u32) -> u32 {
+    if w.len < 1024 || table.len < 10240 || src.len > 1024 {return 7}
+    var top = w[0] as usize
+    let floor: usize = 1
+    if top < floor || top >= 256 {return 7}
+    var outPos: usize = 256
+    var i: usize = 0
+    var curState = w[top] as usize
+    while i < src.len {
+        if curState >= 2046 {w[0] = outPos as u32; return 7}
+        var lex = table[2 + curState] as usize
+        if lex == 0 {w[0] = outPos as u32; return 2}
+        var tokStart = i
+        while true {
+            if i >= src.len {w[0] = outPos as u32; return 1}
+            let c = src[i]
+            let slot = (lex << 7) + (c as usize)
+            if c >= 128 || slot >= table.len {w[0] = outPos as u32; return 1}
+            let step = table[slot] as usize
+            if step >= 32768 {
+                if step == 32768 || i == (tokStart & 1023) {w[0] = outPos as u32; return 2}
+                lex = (step & 255) | (i << 20) | (tokStart << 9)
+                if step >= 49152 {
+                    tokStart = tokStart & 1023
+                    var kw = table[0] as usize
+                    while true {
+                        let key = (kw << 7) + (src[tokStart] as usize)
+                        if key >= table.len {w[0] = outPos as u32; return 1}
+                        let word = table[key] as usize
+                        if word == 32768 {break}
+                        if word >= 32768 {
+                            if tokStart != (lex >> 20) || word == 65535 {w[0] = outPos as u32; return 2}
+                            lex = (lex & 0x7ffffe00) | (word & 255) | 256
+                            break
+                        }
+                        if tokStart >= (lex >> 20) {w[0] = outPos as u32; return 2}
+                        tokStart = tokStart + 1
+                        kw = word
+                    }
+                }
+                break
+            }
+            i = i + 1
+            if step >= 16384 {tokStart = (tokStart & 1024) | i}
+            if c == 10 {tokStart = tokStart | 1024}
+            lex = step & 16383
+        }
+        if outPos >= 1023 {w[0] = outPos as u32; return 3}
+        w[outPos] = lex as u32
+        outPos = outPos + 1
+        var state = w[top] as usize
+        while true {
+            if outPos >= 1024 {w[0] = outPos as u32; return 3}
+            let width = table[1] as usize
+            let sym = lex & 255
+            let idxslot = 10240 + (state * width) + sym
+            if idxslot >= table.len {w[0] = outPos as u32; return 7}
+            let idx = table[idxslot]
+            if idx == 0 || idx >= 8192 {w[0] = outPos as u32; return 4}
+            let act = table[2048 + (idx as usize)]
+            if act == 0 {w[0] = outPos as u32; return 4}
+            if act < 32768 {
+                if top >= 255 {w[0] = outPos as u32; return 5}
+                top = top + 1
+                curState = act as usize
+                w[top] = act as u32
+                w[outPos] = act as u32
+                outPos = outPos + 1
+                break
+            }
+            w[outPos] = (idx as u32) | 0x80000000
+            let count = ((act >> 8) & 127) as usize
+            if top <= count {w[0] = outPos as u32; return 6}
+            top = top - count
+            if top >= 255 {w[0] = outPos as u32; return 6}
+            let nextslot = 10240 + ((w[top] as usize) * width) + ((act & 255) as usize)
+            if nextslot >= table.len {w[0] = outPos as u32; return 7}
+            let next = table[nextslot] as u32
+            let states = table[2048] as u32
+            if next == 0 || next >= states {w[0] = outPos as u32; return 6}
+            top = top + 1
+            state = next as usize
+            w[top] = next
+            w[outPos] = w[outPos] | (next << 16)
+            outPos = outPos + 1
+        }
+        i = lex >> 20
+    }
+    w[0] = outPos as u32
+    return 0
+}
+
+@export("wrap_u8")
+func wrap_u8(x: u8) -> u8 {
+    return x + (200u8 + 100u8)
+}
+"""
+    assert(fs.write_file("/tmp/kuda_gopkg_test/kernels.kd", kd_src.bytes()).err == 0)
+    let gen_args: [9]str = ["build", "--target=gopkg", "-pkg", "gopkgtest", "-march=x86-64", "--no-cache", "-o", out_dir, "/tmp/kuda_gopkg_test/kernels.kd"]
+    let grc = proc.run(kuda_bin, gen_args, b"", out_buf, &mut out_len, 60000).val
+    if grc != 0 {
+        println("FAIL: kuda gopkg build (rc={}): {}", grc, out_buf[0..out_len].as_str())
+        assert(false)
+    }
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_types.go"))
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_mir_purego.go"))
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_generic.go"))
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_amd64.go"))
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_amd64.s"))
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_arm64.go"))
+    assert(fs.exists("/tmp/kuda_gopkg_test/out/gopkgtest_arm64.s"))
+    let cat_mir: [2]str = ["cat", "/tmp/kuda_gopkg_test/out/gopkgtest_mir_purego.go"]
+    run_env(cat_mir, "read generated mir_purego.go")
+    let mir_src = out_buf[0..out_len]
+    assert(!contains_bytes(mir_src, b"[1]uint64{"))
+    assert(contains_bytes(mir_src, b"// Code generated by Kuda --target=gopkg; DO NOT EDIT."))
+    let go_mod = "module gopkgtest\n\ngo 1.24\n"
+    assert(fs.write_file("/tmp/kuda_gopkg_test/out/go.mod", go_mod.bytes()).err == 0)
+    let go_test = """
+package gopkgtest
+
+import (
+	"math/rand"
+	"testing"
+)
+
+func TestWrapU8(t *testing.T) {
+	if got := WrapU8(10); got != 54 {
+		t.Fatalf("WrapU8(10) = %d, want 54", got)
+	}
+	if got := WrapU8(255); got != 43 {
+		t.Fatalf("WrapU8(255) = %d, want 43", got)
+	}
+}
+
+func TestScanNewlinesParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	for trial := 0; trial < 1000; trial++ {
+		n := rng.Intn(300)
+		if trial == 5 {
+			n = 4097
+		}
+		buf := make([]byte, n)
+		for i := range buf {
+			if rng.Intn(8) == 0 {
+				buf[i] = byte(10)
+			} else {
+				buf[i] = byte(rng.Intn(256))
+			}
+		}
+		if got, want := ScanNewlines(buf), PureGoScanNewlines(buf); got != want {
+			t.Fatalf("trial %d (len=%d): got %d, want %d", trial, n, got, want)
+		}
+	}
+}
+
+func TestScanUntilAny4Parity(t *testing.T) {
+	rng := rand.New(rand.NewSource(43))
+	for trial := 0; trial < 1000; trial++ {
+		n := rng.Intn(300)
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(rng.Intn(256))
+		}
+		b0, b1, b2, b3 := byte(rng.Intn(256)), byte(rng.Intn(256)), byte(rng.Intn(256)), byte(rng.Intn(256))
+		if got, want := ScanUntilAny4(buf, b0, b1, b2, b3), PureGoScanUntilAny4(buf, b0, b1, b2, b3); got != want {
+			t.Fatalf("trial %d (len=%d): got %d, want %d", trial, n, got, want)
+		}
+	}
+}
+
+func TestScanSpacesParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(44))
+	ws := []byte{' ', byte(9), byte(10), byte(13)}
+	for trial := 0; trial < 1000; trial++ {
+		n := rng.Intn(300)
+		buf := make([]byte, n)
+		stop := rng.Intn(n + 5)
+		for i := range buf {
+			if i == stop {
+				buf[i] = 'x'
+			} else {
+				buf[i] = ws[rng.Intn(4)]
+			}
+		}
+		if got, want := ScanSpacesAscii(buf), PureGoScanSpacesAscii(buf); got != want {
+			t.Fatalf("trial %d: got %d, want %d", trial, got, want)
+		}
+	}
+}
+
+func TestScanIdentParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(45))
+	ident := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+	for trial := 0; trial < 1000; trial++ {
+		n := rng.Intn(300)
+		buf := make([]byte, n)
+		stop := rng.Intn(n + 5)
+		for i := range buf {
+			if i == stop {
+				buf[i] = byte(rng.Intn(256))
+			} else {
+				buf[i] = ident[rng.Intn(len(ident))]
+			}
+		}
+		if got, want := ScanIdentAscii(buf), PureGoScanIdentAscii(buf); got != want {
+			t.Fatalf("trial %d: got %d, want %d", trial, got, want)
+		}
+	}
+	for c := 0; c < 256; c++ {
+		buf := make([]byte, 40)
+		for i := range buf {
+			buf[i] = 'a'
+		}
+		buf[33] = byte(c)
+		if got, want := ScanIdentAscii(buf), PureGoScanIdentAscii(buf); got != want {
+			t.Fatalf("edge 0x%02x: got %d, want %d", c, got, want)
+		}
+	}
+}
+
+func TestScanAsciiLineParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(46))
+	rows := make([]int16, 16*128)
+	for i := range rows {
+		r := rng.Intn(10)
+		if r == 0 {
+			rows[i] = 32767
+		} else if r < 3 {
+			rows[i] = int16(-32768 | rng.Intn(16))
+		} else {
+			rows[i] = int16(rng.Intn(20))
+		}
+	}
+	for trial := 0; trial < 1000; trial++ {
+		n := rng.Intn(256)
+		buf := make([]byte, n)
+		for i := range buf {
+			if rng.Intn(20) == 0 {
+				buf[i] = byte(rng.Intn(256))
+			} else if rng.Intn(16) == 0 {
+				buf[i] = byte(10)
+			} else {
+				buf[i] = byte(rng.Intn(128))
+			}
+		}
+		initSt := uint32(rng.Intn(20))
+		if got, want := ScanAsciiLine(buf, rows, initSt), PureGoScanAsciiLine(buf, rows, initSt); got != want {
+			t.Fatalf("trial %d: got 0x%x, want 0x%x", trial, got, want)
+		}
+	}
+}
+
+func TestLRBurstParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(47))
+	for trial := 0; trial < 1000; trial++ {
+		width := uint16(8)
+		table := make([]uint16, 200*128)
+		table[0] = 90
+		table[1] = width
+		table[2048] = 32
+		for s := 1; s < 32; s++ {
+			table[2+s] = uint16(83 + (s % 4))
+		}
+		for a := 1; a < 100; a++ {
+			if a%3 == 0 {
+				table[2048+a] = uint16(0x8000 | ((1 + (a % 3)) << 8) | (a % int(width)))
+			} else {
+				table[2048+a] = uint16(1 + (a % 30))
+			}
+		}
+		for s := 1; s < 32; s++ {
+			for sym := 0; sym < int(width); sym++ {
+				if rng.Intn(10) != 0 {
+					table[10240+s*int(width)+sym] = uint16(1 + rng.Intn(99))
+				}
+			}
+		}
+		for r := 83; r <= 86; r++ {
+			for c := 0; c < 128; c++ {
+				if c == ' ' || c == 9 || c == 10 {
+					table[r*128+c] = uint16(16384 | r)
+				} else if c >= 'a' && c <= 'z' {
+					table[r*128+c] = uint16(83 + ((r + 1) % 4))
+				} else if c == '!' {
+					table[r*128+c] = uint16(49152 | (c % int(width)))
+				} else if c == '?' {
+					table[r*128+c] = 32768
+				} else {
+					table[r*128+c] = uint16(32768 | 1 | (c % int(width)))
+				}
+			}
+		}
+		for c := 0; c < 128; c++ {
+			if c >= 'a' && c <= 'z' {
+				table[90*128+c] = 91
+			} else {
+				table[90*128+c] = 32768
+			}
+		}
+		for c := 0; c < 128; c++ {
+			if c == '!' {
+				table[91*128+c] = uint16(32768 | 3)
+			} else if c == '$' {
+				table[91*128+c] = 65535
+			} else {
+				table[91*128+c] = 32768
+			}
+		}
+		src := make([]byte, rng.Intn(200))
+		alphabet := []byte{' ', ' ', 'a', 'b', 'c', 10, 'd', 'e', 'f', ';', '!', '?', '$', 'x'}
+		for i := range src {
+			src[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		w1 := make([]uint32, 1024)
+		w2 := make([]uint32, 1024)
+		top := uint32(1 + rng.Intn(10))
+		if trial == 0 {
+			top = 0
+		}
+		w1[0], w2[0] = top, top
+		for i := uint32(1); i <= top; i++ {
+			st := uint32(1 + rng.Intn(30))
+			w1[i], w2[i] = st, st
+		}
+		if got, want := LrBurst(src, table, w1), PureGoLrBurst(src, table, w2); got != want {
+			t.Fatalf("trial %d: rc got %d, want %d", trial, got, want)
+		}
+		for i := range w1 {
+			if w1[i] != w2[i] {
+				t.Fatalf("trial %d: w[%d] got 0x%x, want 0x%x", trial, i, w1[i], w2[i])
+			}
+		}
+	}
+}
+"""
+    assert(fs.write_file("/tmp/kuda_gopkg_test/out/parity_test.go", go_test.bytes()).err == 0)
+    let vet_amd64: [6]str = ["CGO_ENABLED=0", "go", "vet", "-C", out_dir, "./..."]
+    run_env(vet_amd64, "amd64 go vet")
+    let test_amd64: [6]str = ["CGO_ENABLED=0", "go", "test", "-C", out_dir, "./..."]
+    run_env(test_amd64, "amd64 go test (6000+ parity trials)")
+    let test_purego: [8]str = ["CGO_ENABLED=0", "go", "test", "-C", out_dir, "-tags", "purego", "./..."]
+    run_env(test_purego, "purego go test")
+    let test_race: [6]str = ["go", "test", "-C", out_dir, "-race", "./..."]
+    run_env(test_race, "amd64 go test -race")
+    let build_arm64: [7]str = ["CGO_ENABLED=0", "GOARCH=arm64", "go", "build", "-C", out_dir, "./..."]
+    run_env(build_arm64, "arm64 NEON go build")
+    let vet_arm64: [7]str = ["CGO_ENABLED=0", "GOARCH=arm64", "go", "vet", "-C", out_dir, "./..."]
+    run_env(vet_arm64, "arm64 NEON go vet")
+    let _ = proc.run("/usr/bin/env", rm_init, b"", out_buf, &mut out_len, 30000)
+    println("ALL GOPKG TESTS PASSED")
+}

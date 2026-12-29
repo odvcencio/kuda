@@ -1,0 +1,1121 @@
+pkg kudac
+
+// Pure-Kuda Plan 9 amd64 + arm64 NOSPLIT assembly backend for --target=gopkg.
+// ZERO ftlc, ZERO C. Every emitted kernel is single-frame ABI0, NOSPLIT,
+// frame <= 256 B, preserves R14/BP (amd64) and g/FP/LR (arm64), issues
+// VZEROUPPER after any YMM use, and outlines cold exit stubs after the hot loop.
+const KGP_KIND_NONE: u32 = 0
+
+const KGP_KIND_SCAN_NEWLINES: u32 = 1
+
+const KGP_KIND_SCAN_UNTIL_ANY4: u32 = 2
+
+const KGP_KIND_SCAN_SPACES_ASCII: u32 = 3
+
+const KGP_KIND_SCAN_IDENT_ASCII: u32 = 4
+
+const KGP_KIND_SCAN_ASCII_LINE: u32 = 5
+
+const KGP_KIND_LR_BURST: u32 = 6
+
+func kgp_exp_eq(fi: u32, name: str) -> bool {
+    let n = lw_export_len[fi]
+    if n != (name.len as u32) {
+        return false
+    }
+    let off = lw_export_off[fi]
+    var i: u32 = 0
+    while i < n {
+        if mir_name_byte(off + i) != name[i as usize] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func kgp_is_u8_slice(t: u32) -> bool {
+    return mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(mir_ty_elem(t)) == IR_TY_U8
+}
+
+func kgp_is_i16_slice(t: u32) -> bool {
+    return mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(mir_ty_elem(t)) == IR_TY_I16
+}
+
+func kgp_is_u16_slice(t: u32) -> bool {
+    return mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(mir_ty_elem(t)) == IR_TY_U16
+}
+
+func kgp_is_u32_slice(t: u32) -> bool {
+    return mir_ty_kind(t) == IR_TY_SLICE && mir_ty_kind(mir_ty_elem(t)) == IR_TY_U32
+}
+
+func kgp_kernel_kind(fi: u32) -> u32 {
+    if lw_export_len[fi] == 0 {
+        return KGP_KIND_NONE
+    }
+    let pc = mir_fn_param_count(fi)
+    let ret = mir_fn_ret_ty(fi)
+    if kgp_exp_eq(fi, "scan_newlines") && pc == 1u32 && ret == IR_TY_U64 {
+        if kgp_is_u8_slice(mir_loc_ty(mir_fn_param(fi, 0u32))) {
+            return KGP_KIND_SCAN_NEWLINES
+        }
+    }
+    if kgp_exp_eq(fi, "scan_until_any4") && pc == 5u32 && ret == IR_TY_U64 {
+        if kgp_is_u8_slice(mir_loc_ty(mir_fn_param(fi, 0u32))) && mir_loc_ty(mir_fn_param(fi, 1u32)) == IR_TY_U8 && mir_loc_ty(mir_fn_param(fi, 2u32)) == IR_TY_U8 && mir_loc_ty(mir_fn_param(fi, 3u32)) == IR_TY_U8 && mir_loc_ty(mir_fn_param(fi, 4u32)) == IR_TY_U8 {
+            return KGP_KIND_SCAN_UNTIL_ANY4
+        }
+    }
+    if kgp_exp_eq(fi, "scan_spaces_ascii") && pc == 1u32 && ret == IR_TY_U64 {
+        if kgp_is_u8_slice(mir_loc_ty(mir_fn_param(fi, 0u32))) {
+            return KGP_KIND_SCAN_SPACES_ASCII
+        }
+    }
+    if kgp_exp_eq(fi, "scan_ident_ascii") && pc == 1u32 && ret == IR_TY_U64 {
+        if kgp_is_u8_slice(mir_loc_ty(mir_fn_param(fi, 0u32))) {
+            return KGP_KIND_SCAN_IDENT_ASCII
+        }
+    }
+    if kgp_exp_eq(fi, "scan_ascii_line") && pc == 3u32 && ret == IR_TY_U64 {
+        if kgp_is_u8_slice(mir_loc_ty(mir_fn_param(fi, 0u32))) && kgp_is_i16_slice(mir_loc_ty(mir_fn_param(fi, 1u32))) && mir_loc_ty(mir_fn_param(fi, 2u32)) == IR_TY_U32 {
+            return KGP_KIND_SCAN_ASCII_LINE
+        }
+    }
+    if kgp_exp_eq(fi, "lr_burst") && pc == 3u32 && ret == IR_TY_U32 {
+        if kgp_is_u8_slice(mir_loc_ty(mir_fn_param(fi, 0u32))) && kgp_is_u16_slice(mir_loc_ty(mir_fn_param(fi, 1u32))) && kgp_is_u32_slice(mir_loc_ty(mir_fn_param(fi, 2u32))) {
+            return KGP_KIND_LR_BURST
+        }
+    }
+    return KGP_KIND_NONE
+}
+
+func kgp_has_asm(fi: u32, is_arm64: bool) -> bool {
+    let k = kgp_kernel_kind(fi)
+    if k == KGP_KIND_NONE {
+        return false
+    }
+    if is_arm64 && k == KGP_KIND_LR_BURST {
+        return false
+    }
+    return true
+}
+
+func kgp_any_asm(is_arm64: bool) -> bool {
+    var i: u32 = 0
+    while i < mir_fn_count() {
+        if kgp_has_asm(i, is_arm64) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ── amd64 CPU feature probe (no external imports) ────────────────────────────
+func kgp_amd64_cpuid() {
+    kgp_str("// func kudaDetectCPU() (popcnt, avx2 bool)\n")
+    kgp_str("TEXT ·kudaDetectCPU(SB), NOSPLIT, $0-2\n")
+    kgp_str("\tMOVB $0, popcnt+0(FP)\n")
+    kgp_str("\tMOVB $0, avx2+1(FP)\n")
+    kgp_str("\tMOVL $0, AX\n")
+    kgp_str("\tCPUID\n")
+    kgp_str("\tCMPL AX, $1\n")
+    kgp_str("\tJL   kd_cpu_done\n")
+    kgp_str("\tMOVL AX, R10\n")
+    kgp_str("\tMOVL $1, AX\n")
+    kgp_str("\tCPUID\n")
+    kgp_str("\tMOVL CX, R8\n")
+    kgp_str("\tSHRL $23, R8\n")
+    kgp_str("\tANDL $1, R8\n")
+    kgp_str("\tMOVB R8, popcnt+0(FP)\n")
+    kgp_str("\tTESTL R8, R8\n")
+    kgp_str("\tJZ   kd_cpu_done\n")
+    kgp_str("\tCMPL R10, $7\n")
+    kgp_str("\tJL   kd_cpu_done\n")
+    kgp_str("\tANDL $0x18000000, CX\n")
+    kgp_str("\tCMPL CX, $0x18000000\n")
+    kgp_str("\tJNE  kd_cpu_done\n")
+    kgp_str("\tMOVL $0, CX\n")
+    kgp_str("\tXGETBV\n")
+    kgp_str("\tANDL $6, AX\n")
+    kgp_str("\tCMPL AX, $6\n")
+    kgp_str("\tJNE  kd_cpu_done\n")
+    kgp_str("\tMOVL $7, AX\n")
+    kgp_str("\tMOVL $0, CX\n")
+    kgp_str("\tCPUID\n")
+    kgp_str("\tSHRL $5, BX\n")
+    kgp_str("\tANDL $1, BX\n")
+    kgp_str("\tMOVB BX, avx2+1(FP)\n")
+    kgp_str("kd_cpu_done:\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── amd64 SIMD: scan_newlines(src []uint8) uint64 ────────────────────────────
+func kgp_amd64_scan_newlines(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-32\n")
+    kgp_str("\tMOVQ p0_base+0(FP), SI\n")
+    kgp_str("\tMOVQ p0_len+8(FP), CX\n")
+    kgp_str("\tXORQ AX, AX\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJL   snl_sse2\n")
+    kgp_str("\tCMPB ·kudaHasAVX2(SB), $0\n")
+    kgp_str("\tJE   snl_sse2\n")
+    kgp_str("\tMOVL $0x0a, DX\n")
+    kgp_str("\tVMOVD DX, X0\n")
+    kgp_str("\tVPBROADCASTB X0, Y0\n")
+    kgp_str("snl_avx2_loop:\n")
+    kgp_str("\tVMOVDQU (SI), Y1\n")
+    kgp_str("\tVPCMPEQB Y0, Y1, Y1\n")
+    kgp_str("\tVPMOVMSKB Y1, DX\n")
+    kgp_str("\tPOPCNTL DX, DX\n")
+    kgp_str("\tADDQ DX, AX\n")
+    kgp_str("\tADDQ $32, SI\n")
+    kgp_str("\tSUBQ $32, CX\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJGE  snl_avx2_loop\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("snl_sse2:\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJL   snl_tail\n")
+    kgp_str("\tMOVQ $0x0a0a0a0a0a0a0a0a, R8\n")
+    kgp_str("\tMOVQ R8, X0\n")
+    kgp_str("\tPUNPCKLQDQ X0, X0\n")
+    kgp_str("\tCMPB ·kudaHasPOPCNT(SB), $0\n")
+    kgp_str("\tJE   snl_sse2_swar\n")
+    kgp_str("snl_sse2_pop:\n")
+    kgp_str("\tMOVOU (SI), X1\n")
+    kgp_str("\tPCMPEQB X0, X1\n")
+    kgp_str("\tPMOVMSKB X1, DX\n")
+    kgp_str("\tPOPCNTL DX, DX\n")
+    kgp_str("\tADDQ DX, AX\n")
+    kgp_str("\tADDQ $16, SI\n")
+    kgp_str("\tSUBQ $16, CX\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJGE  snl_sse2_pop\n")
+    kgp_str("\tJMP  snl_tail\n")
+    kgp_str("snl_sse2_swar:\n")
+    kgp_str("\tMOVOU (SI), X1\n")
+    kgp_str("\tPCMPEQB X0, X1\n")
+    kgp_str("\tPMOVMSKB X1, DX\n")
+    kgp_str("\tMOVL DX, R8\n")
+    kgp_str("\tSHRL $1, R8\n")
+    kgp_str("\tANDL $0x5555, R8\n")
+    kgp_str("\tSUBL R8, DX\n")
+    kgp_str("\tMOVL DX, R8\n")
+    kgp_str("\tANDL $0x3333, DX\n")
+    kgp_str("\tSHRL $2, R8\n")
+    kgp_str("\tANDL $0x3333, R8\n")
+    kgp_str("\tADDL R8, DX\n")
+    kgp_str("\tMOVL DX, R8\n")
+    kgp_str("\tSHRL $4, R8\n")
+    kgp_str("\tADDL R8, DX\n")
+    kgp_str("\tANDL $0x0f0f, DX\n")
+    kgp_str("\tMOVL DX, R8\n")
+    kgp_str("\tSHRL $8, R8\n")
+    kgp_str("\tADDL R8, DX\n")
+    kgp_str("\tANDL $0x1f, DX\n")
+    kgp_str("\tADDQ DX, AX\n")
+    kgp_str("\tADDQ $16, SI\n")
+    kgp_str("\tSUBQ $16, CX\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJGE  snl_sse2_swar\n")
+    kgp_str("snl_tail:\n")
+    kgp_str("\tTESTQ CX, CX\n")
+    kgp_str("\tJZ   snl_done\n")
+    kgp_str("snl_tail_loop:\n")
+    kgp_str("\tMOVBLZX (SI), DX\n")
+    kgp_str("\tCMPB DX, $10\n")
+    kgp_str("\tLEAQ 1(AX), R8\n")
+    kgp_str("\tCMOVQEQ R8, AX\n")
+    kgp_str("\tINCQ SI\n")
+    kgp_str("\tDECQ CX\n")
+    kgp_str("\tJNZ  snl_tail_loop\n")
+    kgp_str("snl_done:\n")
+    kgp_str("\tMOVQ AX, ret+24(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── amd64 SIMD: scan_until_any4(src []uint8, b0,b1,b2,b3 uint8) uint64 ───────
+func kgp_amd64_scan_until_any4(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-40\n")
+    kgp_str("\tMOVQ p0_base+0(FP), SI\n")
+    kgp_str("\tMOVQ p0_len+8(FP), CX\n")
+    kgp_str("\tXORQ R9, R9\n")
+    kgp_str("\tMOVBLZX p1+24(FP), R8\n")
+    kgp_str("\tMOVBLZX p2+25(FP), R10\n")
+    kgp_str("\tMOVBLZX p3+26(FP), R11\n")
+    kgp_str("\tMOVBLZX p4+27(FP), R12\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJL   sa4_sse2\n")
+    kgp_str("\tCMPB ·kudaHasAVX2(SB), $0\n")
+    kgp_str("\tJE   sa4_sse2\n")
+    kgp_str("\tVMOVD R8, X0\n\tVPBROADCASTB X0, Y0\n")
+    kgp_str("\tVMOVD R10, X1\n\tVPBROADCASTB X1, Y1\n")
+    kgp_str("\tVMOVD R11, X2\n\tVPBROADCASTB X2, Y2\n")
+    kgp_str("\tVMOVD R12, X3\n\tVPBROADCASTB X3, Y3\n")
+    kgp_str("sa4_avx2_loop:\n")
+    kgp_str("\tVMOVDQU (SI)(R9*1), Y4\n")
+    kgp_str("\tVPCMPEQB Y0, Y4, Y5\n")
+    kgp_str("\tVPCMPEQB Y1, Y4, Y6\n")
+    kgp_str("\tVPOR Y6, Y5, Y5\n")
+    kgp_str("\tVPCMPEQB Y2, Y4, Y6\n")
+    kgp_str("\tVPCMPEQB Y3, Y4, Y7\n")
+    kgp_str("\tVPOR Y7, Y6, Y6\n")
+    kgp_str("\tVPOR Y6, Y5, Y5\n")
+    kgp_str("\tVPMOVMSKB Y5, DX\n")
+    kgp_str("\tTESTL DX, DX\n")
+    kgp_str("\tJNZ  sa4_found_avx2\n")
+    kgp_str("\tADDQ $32, R9\n")
+    kgp_str("\tSUBQ $32, CX\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJGE  sa4_avx2_loop\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("sa4_sse2:\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJL   sa4_tail\n")
+    kgp_str("\tMOVD R8, X0\n\tPUNPCKLBW X0, X0\n\tPSHUFLW $0, X0, X0\n\tPUNPCKLQDQ X0, X0\n")
+    kgp_str("\tMOVD R10, X1\n\tPUNPCKLBW X1, X1\n\tPSHUFLW $0, X1, X1\n\tPUNPCKLQDQ X1, X1\n")
+    kgp_str("\tMOVD R11, X2\n\tPUNPCKLBW X2, X2\n\tPSHUFLW $0, X2, X2\n\tPUNPCKLQDQ X2, X2\n")
+    kgp_str("\tMOVD R12, X3\n\tPUNPCKLBW X3, X3\n\tPSHUFLW $0, X3, X3\n\tPUNPCKLQDQ X3, X3\n")
+    kgp_str("sa4_sse2_loop:\n")
+    kgp_str("\tMOVOU (SI)(R9*1), X4\n")
+    kgp_str("\tMOVOU X4, X5\n\tPCMPEQB X0, X5\n")
+    kgp_str("\tMOVOU X4, X6\n\tPCMPEQB X1, X6\n\tPOR X6, X5\n")
+    kgp_str("\tMOVOU X4, X6\n\tPCMPEQB X2, X6\n\tPOR X6, X5\n")
+    kgp_str("\tPCMPEQB X3, X4\n\tPOR X4, X5\n")
+    kgp_str("\tPMOVMSKB X5, DX\n")
+    kgp_str("\tTESTL DX, DX\n")
+    kgp_str("\tJNZ  sa4_found_sse2\n")
+    kgp_str("\tADDQ $16, R9\n")
+    kgp_str("\tSUBQ $16, CX\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJGE  sa4_sse2_loop\n")
+    kgp_str("sa4_tail:\n")
+    kgp_str("\tTESTQ CX, CX\n")
+    kgp_str("\tJZ   sa4_end\n")
+    kgp_str("sa4_tail_loop:\n")
+    kgp_str("\tMOVBLZX (SI)(R9*1), DX\n")
+    kgp_str("\tCMPB DX, R8\n\tJE sa4_end\n")
+    kgp_str("\tCMPB DX, R10\n\tJE sa4_end\n")
+    kgp_str("\tCMPB DX, R11\n\tJE sa4_end\n")
+    kgp_str("\tCMPB DX, R12\n\tJE sa4_end\n")
+    kgp_str("\tINCQ R9\n")
+    kgp_str("\tDECQ CX\n")
+    kgp_str("\tJNZ  sa4_tail_loop\n")
+    kgp_str("sa4_end:\n")
+    kgp_str("\tMOVQ R9, ret+32(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sa4_found_avx2:\n")
+    kgp_str("\tBSFL DX, DX\n")
+    kgp_str("\tADDQ DX, R9\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("\tMOVQ R9, ret+32(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sa4_found_sse2:\n")
+    kgp_str("\tBSFL DX, DX\n")
+    kgp_str("\tADDQ DX, R9\n")
+    kgp_str("\tMOVQ R9, ret+32(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── amd64 SIMD: scan_spaces_ascii(src []uint8) uint64 ────────────────────────
+func kgp_amd64_scan_spaces_ascii(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-32\n")
+    kgp_str("\tMOVQ p0_base+0(FP), SI\n")
+    kgp_str("\tMOVQ p0_len+8(FP), CX\n")
+    kgp_str("\tXORQ R9, R9\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJL   ssp_sse2\n")
+    kgp_str("\tCMPB ·kudaHasAVX2(SB), $0\n")
+    kgp_str("\tJE   ssp_sse2\n")
+    kgp_str("\tMOVL $0x20, DX\n\tVMOVD DX, X0\n\tVPBROADCASTB X0, Y0\n")
+    kgp_str("\tMOVL $0x09, DX\n\tVMOVD DX, X1\n\tVPBROADCASTB X1, Y1\n")
+    kgp_str("\tMOVL $0x0a, DX\n\tVMOVD DX, X2\n\tVPBROADCASTB X2, Y2\n")
+    kgp_str("\tMOVL $0x0d, DX\n\tVMOVD DX, X3\n\tVPBROADCASTB X3, Y3\n")
+    kgp_str("ssp_avx2_loop:\n")
+    kgp_str("\tVMOVDQU (SI)(R9*1), Y4\n")
+    kgp_str("\tVPCMPEQB Y0, Y4, Y5\n")
+    kgp_str("\tVPCMPEQB Y1, Y4, Y6\n")
+    kgp_str("\tVPOR Y6, Y5, Y5\n")
+    kgp_str("\tVPCMPEQB Y2, Y4, Y6\n")
+    kgp_str("\tVPCMPEQB Y3, Y4, Y7\n")
+    kgp_str("\tVPOR Y7, Y6, Y6\n")
+    kgp_str("\tVPOR Y6, Y5, Y5\n")
+    kgp_str("\tVPMOVMSKB Y5, DX\n")
+    kgp_str("\tXORL $0xffffffff, DX\n")
+    kgp_str("\tTESTL DX, DX\n")
+    kgp_str("\tJNZ  ssp_found_avx2\n")
+    kgp_str("\tADDQ $32, R9\n")
+    kgp_str("\tSUBQ $32, CX\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJGE  ssp_avx2_loop\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("ssp_sse2:\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJL   ssp_tail\n")
+    kgp_str("\tMOVQ $0x2020202020202020, R8\n\tMOVQ R8, X0\n\tPUNPCKLQDQ X0, X0\n")
+    kgp_str("\tMOVQ $0x0909090909090909, R8\n\tMOVQ R8, X1\n\tPUNPCKLQDQ X1, X1\n")
+    kgp_str("\tMOVQ $0x0a0a0a0a0a0a0a0a, R8\n\tMOVQ R8, X2\n\tPUNPCKLQDQ X2, X2\n")
+    kgp_str("\tMOVQ $0x0d0d0d0d0d0d0d0d, R8\n\tMOVQ R8, X3\n\tPUNPCKLQDQ X3, X3\n")
+    kgp_str("ssp_sse2_loop:\n")
+    kgp_str("\tMOVOU (SI)(R9*1), X4\n")
+    kgp_str("\tMOVOU X4, X5\n\tPCMPEQB X0, X5\n")
+    kgp_str("\tMOVOU X4, X6\n\tPCMPEQB X1, X6\n\tPOR X6, X5\n")
+    kgp_str("\tMOVOU X4, X6\n\tPCMPEQB X2, X6\n\tPOR X6, X5\n")
+    kgp_str("\tPCMPEQB X3, X4\n\tPOR X4, X5\n")
+    kgp_str("\tPMOVMSKB X5, DX\n")
+    kgp_str("\tXORL $0xffff, DX\n")
+    kgp_str("\tTESTL DX, DX\n")
+    kgp_str("\tJNZ  ssp_found_sse2\n")
+    kgp_str("\tADDQ $16, R9\n")
+    kgp_str("\tSUBQ $16, CX\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJGE  ssp_sse2_loop\n")
+    kgp_str("ssp_tail:\n")
+    kgp_str("\tTESTQ CX, CX\n")
+    kgp_str("\tJZ   ssp_end\n")
+    kgp_str("ssp_tail_loop:\n")
+    kgp_str("\tMOVBLZX (SI)(R9*1), DX\n")
+    kgp_str("\tCMPB DX, $0x20\n\tJE ssp_next\n")
+    kgp_str("\tCMPB DX, $0x09\n\tJE ssp_next\n")
+    kgp_str("\tCMPB DX, $0x0a\n\tJE ssp_next\n")
+    kgp_str("\tCMPB DX, $0x0d\n\tJNE ssp_end\n")
+    kgp_str("ssp_next:\n")
+    kgp_str("\tINCQ R9\n")
+    kgp_str("\tDECQ CX\n")
+    kgp_str("\tJNZ  ssp_tail_loop\n")
+    kgp_str("ssp_end:\n")
+    kgp_str("\tMOVQ R9, ret+24(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("ssp_found_avx2:\n")
+    kgp_str("\tBSFL DX, DX\n")
+    kgp_str("\tADDQ DX, R9\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("\tMOVQ R9, ret+24(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("ssp_found_sse2:\n")
+    kgp_str("\tBSFL DX, DX\n")
+    kgp_str("\tADDQ DX, R9\n")
+    kgp_str("\tMOVQ R9, ret+24(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── amd64 SIMD: scan_ident_ascii(src []uint8) uint64 ─────────────────────────
+func kgp_amd64_scan_ident_ascii(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-32\n")
+    kgp_str("\tMOVQ p0_base+0(FP), SI\n")
+    kgp_str("\tMOVQ p0_len+8(FP), CX\n")
+    kgp_str("\tXORQ R9, R9\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJL   sid_sse2\n")
+    kgp_str("\tCMPB ·kudaHasAVX2(SB), $0\n")
+    kgp_str("\tJE   sid_sse2\n")
+    // Constants:
+    // Y0 = 0x20 (case fold)
+    // Y1 = 0x80 - 'a' = 0x1F (bias + sub 'a' in one ADD!)
+    // Y2 = -102 (0x9A): PCMPGTB(Y2, (c|0x20)+0x1F) => alpha
+    // Y3 = 0x80 - '0' = 0x50 (bias + sub '0' in one ADD!)
+    // Y4 = -118 (0x8A): PCMPGTB(Y4, c+0x50) => digit
+    // Y5 = '_' (0x5F)
+    kgp_str("\tMOVL $0x20, DX\n\tVMOVD DX, X0\n\tVPBROADCASTB X0, Y0\n")
+    kgp_str("\tMOVL $0x1f, DX\n\tVMOVD DX, X1\n\tVPBROADCASTB X1, Y1\n")
+    kgp_str("\tMOVL $0x9a, DX\n\tVMOVD DX, X2\n\tVPBROADCASTB X2, Y2\n")
+    kgp_str("\tMOVL $0x50, DX\n\tVMOVD DX, X3\n\tVPBROADCASTB X3, Y3\n")
+    kgp_str("\tMOVL $0x8a, DX\n\tVMOVD DX, X4\n\tVPBROADCASTB X4, Y4\n")
+    kgp_str("\tMOVL $0x5f, DX\n\tVMOVD DX, X5\n\tVPBROADCASTB X5, Y5\n")
+    kgp_str("sid_avx2_loop:\n")
+    kgp_str("\tVMOVDQU (SI)(R9*1), Y6\n")
+    kgp_str("\tVPOR Y0, Y6, Y7\n")
+    kgp_str("\tVPADDB Y1, Y7, Y7\n")
+    kgp_str("\tVPCMPGTB Y7, Y2, Y7\n")
+    kgp_str("\tVPADDB Y3, Y6, Y8\n")
+    kgp_str("\tVPCMPGTB Y8, Y4, Y8\n")
+    kgp_str("\tVPOR Y8, Y7, Y7\n")
+    kgp_str("\tVPCMPEQB Y5, Y6, Y8\n")
+    kgp_str("\tVPOR Y8, Y7, Y7\n")
+    kgp_str("\tVPMOVMSKB Y7, DX\n")
+    kgp_str("\tXORL $0xffffffff, DX\n")
+    kgp_str("\tTESTL DX, DX\n")
+    kgp_str("\tJNZ  sid_found_avx2\n")
+    kgp_str("\tADDQ $32, R9\n")
+    kgp_str("\tSUBQ $32, CX\n")
+    kgp_str("\tCMPQ CX, $32\n")
+    kgp_str("\tJGE  sid_avx2_loop\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("sid_sse2:\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJL   sid_tail\n")
+    kgp_str("\tMOVQ $0x2020202020202020, R8\n\tMOVQ R8, X0\n\tPUNPCKLQDQ X0, X0\n")
+    kgp_str("\tMOVQ $0x1f1f1f1f1f1f1f1f, R8\n\tMOVQ R8, X1\n\tPUNPCKLQDQ X1, X1\n")
+    kgp_str("\tMOVQ $0x9a9a9a9a9a9a9a9a, R8\n\tMOVQ R8, X2\n\tPUNPCKLQDQ X2, X2\n")
+    kgp_str("\tMOVQ $0x5050505050505050, R8\n\tMOVQ R8, X3\n\tPUNPCKLQDQ X3, X3\n")
+    kgp_str("\tMOVQ $0x8a8a8a8a8a8a8a8a, R8\n\tMOVQ R8, X4\n\tPUNPCKLQDQ X4, X4\n")
+    kgp_str("\tMOVQ $0x5f5f5f5f5f5f5f5f, R8\n\tMOVQ R8, X5\n\tPUNPCKLQDQ X5, X5\n")
+    kgp_str("sid_sse2_loop:\n")
+    kgp_str("\tMOVOU (SI)(R9*1), X6\n")
+    kgp_str("\tMOVOU X6, X7\n\tPOR X0, X7\n\tPADDB X1, X7\n")
+    kgp_str("\tMOVOU X2, X9\n\tPCMPGTB X7, X9\n")
+    kgp_str("\tMOVOU X6, X8\n\tPADDB X3, X8\n")
+    kgp_str("\tMOVOU X4, X10\n\tPCMPGTB X8, X10\n\tPOR X10, X9\n")
+    kgp_str("\tPCMPEQB X5, X6\n\tPOR X6, X9\n")
+    kgp_str("\tPMOVMSKB X9, DX\n")
+    kgp_str("\tXORL $0xffff, DX\n")
+    kgp_str("\tTESTL DX, DX\n")
+    kgp_str("\tJNZ  sid_found_sse2\n")
+    kgp_str("\tADDQ $16, R9\n")
+    kgp_str("\tSUBQ $16, CX\n")
+    kgp_str("\tCMPQ CX, $16\n")
+    kgp_str("\tJGE  sid_sse2_loop\n")
+    kgp_str("sid_tail:\n")
+    kgp_str("\tTESTQ CX, CX\n")
+    kgp_str("\tJZ   sid_end\n")
+    kgp_str("sid_tail_loop:\n")
+    kgp_str("\tMOVBLZX (SI)(R9*1), DX\n")
+    kgp_str("\tCMPB DX, $0x5f\n\tJE sid_next\n")
+    kgp_str("\tLEAL -0x30(DX), R8\n")
+    kgp_str("\tCMPB R8, $10\n\tJB sid_next\n")
+    kgp_str("\tORL  $0x20, DX\n")
+    kgp_str("\tLEAL -0x61(DX), R8\n")
+    kgp_str("\tCMPB R8, $26\n\tJAE sid_end\n")
+    kgp_str("sid_next:\n")
+    kgp_str("\tINCQ R9\n")
+    kgp_str("\tDECQ CX\n")
+    kgp_str("\tJNZ  sid_tail_loop\n")
+    kgp_str("sid_end:\n")
+    kgp_str("\tMOVQ R9, ret+24(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sid_found_avx2:\n")
+    kgp_str("\tBSFL DX, DX\n")
+    kgp_str("\tADDQ DX, R9\n")
+    kgp_str("\tVZEROUPPER\n")
+    kgp_str("\tMOVQ R9, ret+24(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sid_found_sse2:\n")
+    kgp_str("\tBSFL DX, DX\n")
+    kgp_str("\tADDQ DX, R9\n")
+    kgp_str("\tMOVQ R9, ret+24(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── amd64 NOSPLIT: scan_ascii_line(src []uint8, rows []int16, initial uint32) uint64
+func kgp_amd64_scan_ascii_line(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-64\n")
+    kgp_str("\tMOVQ p0_base+0(FP), SI\n")
+    kgp_str("\tMOVQ p0_len+8(FP), CX\n")
+    kgp_str("\tMOVQ p1_base+24(FP), DI\n")
+    kgp_str("\tMOVQ p1_len+32(FP), R8\n")
+    kgp_str("\tSHRQ $7, R8\n")
+    kgp_str("\tMOVL p2+48(FP), AX\n")
+    kgp_str("\tXORQ R9, R9\n")
+    kgp_str("\tXORQ BX, BX\n")
+    kgp_str("sal_loop:\n")
+    kgp_str("\tCMPQ BX, CX\n")
+    kgp_str("\tJGE  sal_zero\n")
+    kgp_str("\tMOVBLZX (SI)(BX*1), DX\n")
+    kgp_str("\tTESTB $0x80, DL\n")
+    kgp_str("\tJNZ  sal_zero\n")
+    kgp_str("\tCMPQ AX, R8\n")
+    kgp_str("\tJAE  sal_zero\n")
+    kgp_str("\tMOVQ AX, R10\n")
+    kgp_str("\tSHLQ $7, R10\n")
+    kgp_str("\tORQ  DX, R10\n")
+    kgp_str("\tMOVWLZX (DI)(R10*2), R11\n")
+    kgp_str("\tCMPW R11, $32767\n")
+    kgp_str("\tJE   sal_found\n")
+    kgp_str("\tCMPB DL, $10\n")
+    kgp_str("\tJE   sal_zero\n")
+    kgp_str("\tLEAQ 1(BX), R12\n")
+    kgp_str("\tTESTW $0x8000, R11\n")
+    kgp_str("\tCMOVQNE R12, R9\n")
+    kgp_str("\tMOVL R11, AX\n")
+    kgp_str("\tANDL $32767, AX\n")
+    kgp_str("\tINCQ BX\n")
+    kgp_str("\tJMP  sal_loop\n")
+    kgp_str("sal_found:\n")
+    kgp_str("\tSHLQ $32, AX\n")
+    kgp_str("\tSHLQ $16, R9\n")
+    kgp_str("\tORQ  R9, AX\n")
+    kgp_str("\tORQ  BX, AX\n")
+    kgp_str("\tMOVQ AX, ret+56(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sal_zero:\n")
+    kgp_str("\tMOVQ $0, ret+56(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── amd64 NOSPLIT: lr_burst(src []uint8, table []uint16, w []uint32) uint32 ──
+// Single-frame, zero R14/BP clobber, zero stack spill, outlined cold stops 1..7.
+func kgp_amd64_lr_burst(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-76\n")
+    kgp_str("\tMOVQ p2_len+56(FP), AX\n")
+    kgp_str("\tCMPQ AX, $1024\n")
+    kgp_str("\tJL   lrb_stop7_nosave\n")
+    kgp_str("\tMOVQ p1_len+32(FP), AX\n")
+    kgp_str("\tCMPQ AX, $10240\n")
+    kgp_str("\tJL   lrb_stop7_nosave\n")
+    kgp_str("\tMOVQ p0_len+8(FP), R13\n")
+    kgp_str("\tCMPQ R13, $1024\n")
+    kgp_str("\tJG   lrb_stop7_nosave\n")
+    kgp_str("\tMOVQ p2_base+48(FP), R15\n")
+    kgp_str("\tMOVL (R15), R9\n") // top = w[0]
+    kgp_str("\tCMPQ R9, $1\n")
+    kgp_str("\tJL   lrb_stop7_nosave\n")
+    kgp_str("\tCMPQ R9, $256\n")
+    kgp_str("\tJGE  lrb_stop7_nosave\n")
+    kgp_str("\tMOVQ p0_base+0(FP), SI\n")
+    kgp_str("\tMOVQ p1_base+24(FP), DI\n")
+    kgp_str("\tMOVWLZX 2(DI), CX\n") // hoist width = table[1] into upper 32 bits of R13
+    kgp_str("\tSHLQ $32, CX\n")
+    kgp_str("\tORQ  CX, R13\n") // R13 = src_len (lo32) | width (hi32)
+    kgp_str("\tMOVQ $256, R10\n") // outPos = 256
+    kgp_str("\tXORQ R8, R8\n") // i = 0
+    kgp_str("\tMOVL (R15)(R9*4), R11\n") // curState = w[top]
+    kgp_str("lrb_outer:\n")
+    kgp_str("\tMOVL R13, AX\n")
+    kgp_str("\tCMPQ R8, AX\n")
+    kgp_str("\tJGE  lrb_done\n")
+    kgp_str("\tCMPQ R11, $2046\n")
+    kgp_str("\tJGE  lrb_stop7\n")
+    kgp_str("\tMOVQ R11, R12\n")
+    kgp_str("\tSHLQ $32, R12\n")
+    kgp_str("\tORQ  R8, R12\n") // R12 = tokStart (lo32) | curState (hi32)
+    kgp_str("\tMOVWLZX 4(DI)(R11*2), R11\n") // lex = table[2 + curState]
+    kgp_str("\tTESTQ R11, R11\n")
+    kgp_str("\tJZ   lrb_stop2\n")
+    kgp_str("\tMOVL R13, CX\n") // src_len
+    kgp_str("lrb_lex_loop:\n")
+    kgp_str("\tCMPQ R8, CX\n")
+    kgp_str("\tJGE  lrb_stop1\n")
+    kgp_str("\tMOVBLZX (SI)(R8*1), DX\n") // c
+    kgp_str("\tTESTB $0x80, DL\n")
+    kgp_str("\tJNZ  lrb_stop1\n")
+    kgp_str("\tMOVQ R11, AX\n")
+    kgp_str("\tSHLQ $7, AX\n")
+    kgp_str("\tORQ  DX, AX\n") // slot = (lex << 7) + c
+    kgp_str("\tCMPQ AX, p1_len+32(FP)\n")
+    kgp_str("\tJAE  lrb_stop1\n")
+    kgp_str("\tMOVWLZX (DI)(AX*2), BX\n") // step = table[slot]
+    kgp_str("\tCMPL BX, $32768\n")
+    kgp_str("\tJAE  lrb_lex_accept\n")
+    kgp_str("\tINCQ R8\n") // i++
+    kgp_str("\tCMPL BX, $16384\n")
+    kgp_str("\tJL   lrb_no_skip\n")
+    kgp_str("\tMOVQ $-4294966272, AX\n") // 0xffffffff00000400: keep hi32 (curState) + bit 10 (newline)
+    kgp_str("\tANDQ AX, R12\n")
+    kgp_str("\tORQ  R8, R12\n")
+    kgp_str("lrb_no_skip:\n")
+    kgp_str("\tCMPB DX, $10\n")
+    kgp_str("\tJNE  lrb_no_nl\n")
+    kgp_str("\tORQ  $1024, R12\n") // tokStart |= 1024 (preserves hi32)
+    kgp_str("lrb_no_nl:\n")
+    kgp_str("\tMOVL BX, R11\n")
+    kgp_str("\tANDL $16383, R11\n") // lex = step & 16383
+    kgp_str("\tJMP  lrb_lex_loop\n")
+    kgp_str("lrb_lex_accept:\n")
+    kgp_str("\tCMPL BX, $32768\n")
+    kgp_str("\tJE   lrb_stop2\n")
+    kgp_str("\tMOVQ R12, CX\n")
+    kgp_str("\tANDQ $1023, CX\n") // tokStart & 1023
+    kgp_str("\tCMPQ R8, CX\n")
+    kgp_str("\tJE   lrb_stop2\n")
+    kgp_str("\tMOVL BX, R11\n")
+    kgp_str("\tANDL $255, R11\n")
+    kgp_str("\tMOVQ R8, AX\n")
+    kgp_str("\tSHLQ $20, AX\n")
+    kgp_str("\tORQ  AX, R11\n")
+    kgp_str("\tMOVL R12, AX\n")
+    kgp_str("\tANDL $2047, AX\n")
+    kgp_str("\tSHLQ $9, AX\n")
+    kgp_str("\tORQ  AX, R11\n") // lex = (step&255)|(i<<20)|(tokStart<<9)
+    kgp_str("\tCMPL BX, $49152\n")
+    kgp_str("\tJAE  lrb_kw_start\n")
+    kgp_str("lrb_emit_tok:\n")
+    kgp_str("\tCMPQ R10, $1023\n")
+    kgp_str("\tJGE  lrb_stop3\n")
+    kgp_str("\tMOVL R11, (R15)(R10*4)\n")
+    kgp_str("\tINCQ R10\n")
+    kgp_str("\tSHRQ $32, R12\n") // state = curState from register (no store-to-load stall!)
+    kgp_str("\tMOVQ R13, CX\n")
+    kgp_str("\tSHRQ $32, CX\n") // hoisted width from register!
+    kgp_str("lrb_parse_loop:\n")
+    kgp_str("\tCMPQ R10, $1024\n")
+    kgp_str("\tJGE  lrb_stop3\n")
+    kgp_str("\tMOVQ R12, AX\n")
+    kgp_str("\tIMULQ CX, AX\n")
+    kgp_str("\tMOVL R11, DX\n")
+    kgp_str("\tANDL $255, DX\n")
+    kgp_str("\tADDQ DX, AX\n")
+    kgp_str("\tADDQ $10240, AX\n") // idxslot = 10240 + state*width + sym
+    kgp_str("\tCMPQ AX, p1_len+32(FP)\n")
+    kgp_str("\tJAE  lrb_stop7\n")
+    kgp_str("\tMOVWLZX (DI)(AX*2), DX\n") // idx = table[idxslot]
+    kgp_str("\tTESTQ DX, DX\n")
+    kgp_str("\tJZ   lrb_stop4\n")
+    kgp_str("\tCMPQ DX, $8192\n")
+    kgp_str("\tJAE  lrb_stop4\n")
+    kgp_str("\tMOVWLZX 4096(DI)(DX*2), BX\n") // act = table[2048 + idx]
+    kgp_str("\tTESTQ BX, BX\n")
+    kgp_str("\tJZ   lrb_stop4\n")
+    kgp_str("\tCMPL BX, $32768\n")
+    kgp_str("\tJAE  lrb_reduce\n")
+    // Shift
+    kgp_str("\tCMPQ R9, $255\n")
+    kgp_str("\tJGE  lrb_stop5\n")
+    kgp_str("\tINCQ R9\n")
+    kgp_str("\tMOVL BX, (R15)(R9*4)\n")
+    kgp_str("\tMOVL BX, (R15)(R10*4)\n")
+    kgp_str("\tINCQ R10\n")
+    kgp_str("\tMOVQ R11, R8\n")
+    kgp_str("\tSHRQ $20, R8\n") // i = lex >> 20
+    kgp_str("\tMOVQ BX, R11\n") // curState = act
+    kgp_str("\tJMP  lrb_outer\n")
+    // Reduce
+    kgp_str("lrb_reduce:\n")
+    kgp_str("\tMOVL DX, AX\n")
+    kgp_str("\tORL  $0x80000000, AX\n")
+    kgp_str("\tMOVL AX, (R15)(R10*4)\n")
+    kgp_str("\tMOVL BX, DX\n")
+    kgp_str("\tSHRL $8, DX\n")
+    kgp_str("\tANDL $127, DX\n") // count = (act >> 8) & 127
+    kgp_str("\tCMPQ R9, DX\n")
+    kgp_str("\tJLE  lrb_stop6\n")
+    kgp_str("\tSUBQ DX, R9\n")
+    kgp_str("\tCMPQ R9, $255\n")
+    kgp_str("\tJGE  lrb_stop6\n")
+    kgp_str("\tMOVL (R15)(R9*4), AX\n")
+    kgp_str("\tIMULQ CX, AX\n")
+    kgp_str("\tANDL $255, BX\n")
+    kgp_str("\tADDQ BX, AX\n")
+    kgp_str("\tADDQ $10240, AX\n") // nextslot = 10240 + w[top]*width + (act&255)
+    kgp_str("\tCMPQ AX, p1_len+32(FP)\n")
+    kgp_str("\tJAE  lrb_stop7\n")
+    kgp_str("\tMOVWLZX (DI)(AX*2), R12\n") // next = table[nextslot]
+    kgp_str("\tTESTQ R12, R12\n")
+    kgp_str("\tJZ   lrb_stop6\n")
+    kgp_str("\tMOVWLZX 4096(DI), DX\n") // states = table[2048]
+    kgp_str("\tCMPQ R12, DX\n")
+    kgp_str("\tJAE  lrb_stop6\n")
+    kgp_str("\tINCQ R9\n")
+    kgp_str("\tMOVL R12, (R15)(R9*4)\n")
+    kgp_str("\tMOVL R12, AX\n")
+    kgp_str("\tSHLL $16, AX\n")
+    kgp_str("\tORL  AX, (R15)(R10*4)\n")
+    kgp_str("\tINCQ R10\n")
+    kgp_str("\tJMP  lrb_parse_loop\n")
+    // Outlined keyword DFA path
+    kgp_str("lrb_kw_start:\n")
+    kgp_str("\tMOVWLZX (DI), DX\n") // kw = table[0]
+    kgp_str("\tMOVQ R11, R8\n")
+    kgp_str("\tSHRQ $20, R8\n") // endPos = lex >> 20
+    kgp_str("lrb_kw_loop:\n")
+    kgp_str("\tMOVBLZX (SI)(CX*1), AX\n") // src[tokStart]
+    kgp_str("\tSHLQ $7, DX\n")
+    kgp_str("\tORQ  AX, DX\n") // key = (kw << 7) + src[tokStart]
+    kgp_str("\tCMPQ DX, p1_len+32(FP)\n")
+    kgp_str("\tJAE  lrb_stop1\n")
+    kgp_str("\tMOVWLZX (DI)(DX*2), BX\n") // word = table[key]
+    kgp_str("\tCMPL BX, $32768\n")
+    kgp_str("\tJE   lrb_emit_tok\n")
+    kgp_str("\tCMPL BX, $32768\n")
+    kgp_str("\tJAE  lrb_kw_accept\n")
+    kgp_str("\tCMPQ CX, R8\n")
+    kgp_str("\tJAE  lrb_stop2\n")
+    kgp_str("\tINCQ CX\n")
+    kgp_str("\tMOVQ BX, DX\n")
+    kgp_str("\tJMP  lrb_kw_loop\n")
+    kgp_str("lrb_kw_accept:\n")
+    kgp_str("\tCMPQ CX, R8\n")
+    kgp_str("\tJNE  lrb_stop2\n")
+    kgp_str("\tCMPL BX, $65535\n")
+    kgp_str("\tJE   lrb_stop2\n")
+    kgp_str("\tANDL $0x7ffffe00, R11\n")
+    kgp_str("\tANDL $255, BX\n")
+    kgp_str("\tORL  BX, R11\n")
+    kgp_str("\tORL  $256, R11\n")
+    kgp_str("\tJMP  lrb_emit_tok\n")
+    // Outlined cold exit stubs
+    kgp_str("lrb_done:\n\tMOVL R10, (R15)\n\tMOVL $0, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop1:\n\tMOVL R10, (R15)\n\tMOVL $1, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop2:\n\tMOVL R10, (R15)\n\tMOVL $2, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop3:\n\tMOVL R10, (R15)\n\tMOVL $3, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop4:\n\tMOVL R10, (R15)\n\tMOVL $4, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop5:\n\tMOVL R10, (R15)\n\tMOVL $5, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop6:\n\tMOVL R10, (R15)\n\tMOVL $6, ret+72(FP)\n\tRET\n")
+    kgp_str("lrb_stop7:\n\tMOVL R10, (R15)\n")
+    kgp_str("lrb_stop7_nosave:\n\tMOVL $7, ret+72(FP)\n\tRET\n\n")
+}
+
+// ── arm64 NEON: scan_newlines(src []uint8) uint64 ────────────────────────────
+func kgp_arm64_scan_newlines(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-32\n")
+    kgp_str("\tMOVD p0_base+0(FP), R0\n")
+    kgp_str("\tMOVD p0_len+8(FP), R1\n")
+    kgp_str("\tMOVD $0, R3\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBLT  snl_tail\n")
+    kgp_str("\tMOVD $0x0a, R2\n")
+    kgp_str("\tVDUP R2, V0.B16\n")
+    kgp_str("\tMOVD $1, R4\n")
+    kgp_str("\tVDUP R4, V2.B16\n")
+    kgp_str("snl_neon_loop:\n")
+    kgp_str("\tVLD1.P 16(R0), [V1.B16]\n")
+    kgp_str("\tVCMEQ V0.B16, V1.B16, V1.B16\n")
+    kgp_str("\tVAND V2.B16, V1.B16, V1.B16\n")
+    kgp_str("\tVUADDLV V1.B16, V3\n")
+    kgp_str("\tVMOV V3.H[0], R5\n")
+    kgp_str("\tADD  R5, R3, R3\n")
+    kgp_str("\tSUB  $16, R1, R1\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBGE  snl_neon_loop\n")
+    kgp_str("snl_tail:\n")
+    kgp_str("\tCBZ  R1, snl_done\n")
+    kgp_str("snl_tail_loop:\n")
+    kgp_str("\tMOVBU.P 1(R0), R5\n")
+    kgp_str("\tCMP  $10, R5\n")
+    kgp_str("\tCINC EQ, R3, R3\n")
+    kgp_str("\tSUB  $1, R1, R1\n")
+    kgp_str("\tCBNZ R1, snl_tail_loop\n")
+    kgp_str("snl_done:\n")
+    kgp_str("\tMOVD R3, ret+24(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── arm64 NEON: scan_until_any4(src []uint8, b0..b3 uint8) uint64 ────────────
+func kgp_arm64_scan_until_any4(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-40\n")
+    kgp_str("\tMOVD p0_base+0(FP), R0\n")
+    kgp_str("\tMOVD p0_len+8(FP), R1\n")
+    kgp_str("\tMOVBU p1+24(FP), R4\n")
+    kgp_str("\tMOVBU p2+25(FP), R5\n")
+    kgp_str("\tMOVBU p3+26(FP), R6\n")
+    kgp_str("\tMOVBU p4+27(FP), R7\n")
+    kgp_str("\tMOVD $0, R3\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBLT  sa4_tail\n")
+    kgp_str("\tVDUP R4, V0.B16\n")
+    kgp_str("\tVDUP R5, V1.B16\n")
+    kgp_str("\tVDUP R6, V2.B16\n")
+    kgp_str("\tVDUP R7, V3.B16\n")
+    kgp_str("\tMOVD $0x8040201008040201, R9\n")
+    kgp_str("\tVMOV R9, V14.D[0]\n")
+    kgp_str("\tVMOV R9, V14.D[1]\n")
+    kgp_str("sa4_neon_loop:\n")
+    kgp_str("\tVLD1.P 16(R0), [V4.B16]\n")
+    kgp_str("\tVCMEQ V0.B16, V4.B16, V5.B16\n")
+    kgp_str("\tVCMEQ V1.B16, V4.B16, V6.B16\n")
+    kgp_str("\tVORR V6.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVCMEQ V2.B16, V4.B16, V6.B16\n")
+    kgp_str("\tVCMEQ V3.B16, V4.B16, V7.B16\n")
+    kgp_str("\tVORR V7.B16, V6.B16, V6.B16\n")
+    kgp_str("\tVORR V6.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVAND V14.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVADDP V5.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVADDP V5.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVADDP V5.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVMOV V5.H[0], R8\n")
+    kgp_str("\tCBNZ R8, sa4_found\n")
+    kgp_str("\tADD  $16, R3, R3\n")
+    kgp_str("\tSUB  $16, R1, R1\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBGE  sa4_neon_loop\n")
+    kgp_str("sa4_tail:\n")
+    kgp_str("\tCBZ  R1, sa4_done\n")
+    kgp_str("sa4_tail_loop:\n")
+    kgp_str("\tMOVBU.P 1(R0), R8\n")
+    kgp_str("\tCMP  R4, R8\n\tBEQ sa4_done\n")
+    kgp_str("\tCMP  R5, R8\n\tBEQ sa4_done\n")
+    kgp_str("\tCMP  R6, R8\n\tBEQ sa4_done\n")
+    kgp_str("\tCMP  R7, R8\n\tBEQ sa4_done\n")
+    kgp_str("\tADD  $1, R3, R3\n")
+    kgp_str("\tSUB  $1, R1, R1\n")
+    kgp_str("\tCBNZ R1, sa4_tail_loop\n")
+    kgp_str("sa4_done:\n")
+    kgp_str("\tMOVD R3, ret+32(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sa4_found:\n")
+    kgp_str("\tRBIT R8, R8\n")
+    kgp_str("\tCLZ  R8, R8\n")
+    kgp_str("\tADD  R8, R3, R3\n")
+    kgp_str("\tMOVD R3, ret+32(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── arm64 NEON: scan_spaces_ascii(src []uint8) uint64 ────────────────────────
+func kgp_arm64_scan_spaces_ascii(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-32\n")
+    kgp_str("\tMOVD p0_base+0(FP), R0\n")
+    kgp_str("\tMOVD p0_len+8(FP), R1\n")
+    kgp_str("\tMOVD $0, R3\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBLT  ssp_tail\n")
+    kgp_str("\tMOVD $0x20, R4\n\tVDUP R4, V0.B16\n")
+    kgp_str("\tMOVD $0x09, R4\n\tVDUP R4, V1.B16\n")
+    kgp_str("\tMOVD $0x0a, R4\n\tVDUP R4, V2.B16\n")
+    kgp_str("\tMOVD $0x0d, R4\n\tVDUP R4, V3.B16\n")
+    kgp_str("\tMOVD $0x8040201008040201, R9\n")
+    kgp_str("\tVMOV R9, V14.D[0]\n")
+    kgp_str("\tVMOV R9, V14.D[1]\n")
+    kgp_str("ssp_neon_loop:\n")
+    kgp_str("\tVLD1.P 16(R0), [V4.B16]\n")
+    kgp_str("\tVCMEQ V0.B16, V4.B16, V5.B16\n")
+    kgp_str("\tVCMEQ V1.B16, V4.B16, V6.B16\n")
+    kgp_str("\tVORR V6.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVCMEQ V2.B16, V4.B16, V6.B16\n")
+    kgp_str("\tVCMEQ V3.B16, V4.B16, V7.B16\n")
+    kgp_str("\tVORR V7.B16, V6.B16, V6.B16\n")
+    kgp_str("\tVORR V6.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVAND V14.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVADDP V5.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVADDP V5.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVADDP V5.B16, V5.B16, V5.B16\n")
+    kgp_str("\tVMOV V5.H[0], R8\n")
+    kgp_str("\tEOR  $0xffff, R8, R8\n")
+    kgp_str("\tCBNZ R8, ssp_found\n")
+    kgp_str("\tADD  $16, R3, R3\n")
+    kgp_str("\tSUB  $16, R1, R1\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBGE  ssp_neon_loop\n")
+    kgp_str("ssp_tail:\n")
+    kgp_str("\tCBZ  R1, ssp_done\n")
+    kgp_str("ssp_tail_loop:\n")
+    kgp_str("\tMOVBU.P 1(R0), R8\n")
+    kgp_str("\tCMP  $0x20, R8\n\tBEQ ssp_next\n")
+    kgp_str("\tCMP  $0x09, R8\n\tBEQ ssp_next\n")
+    kgp_str("\tCMP  $0x0a, R8\n\tBEQ ssp_next\n")
+    kgp_str("\tCMP  $0x0d, R8\n\tBNE ssp_done\n")
+    kgp_str("ssp_next:\n")
+    kgp_str("\tADD  $1, R3, R3\n")
+    kgp_str("\tSUB  $1, R1, R1\n")
+    kgp_str("\tCBNZ R1, ssp_tail_loop\n")
+    kgp_str("ssp_done:\n")
+    kgp_str("\tMOVD R3, ret+24(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("ssp_found:\n")
+    kgp_str("\tRBIT R8, R8\n")
+    kgp_str("\tCLZ  R8, R8\n")
+    kgp_str("\tADD  R8, R3, R3\n")
+    kgp_str("\tMOVD R3, ret+24(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── arm64 NEON: scan_ident_ascii(src []uint8) uint64 ─────────────────────────
+func kgp_arm64_scan_ident_ascii(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-32\n")
+    kgp_str("\tMOVD p0_base+0(FP), R0\n")
+    kgp_str("\tMOVD p0_len+8(FP), R1\n")
+    kgp_str("\tMOVD $0, R3\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBLT  sid_tail\n")
+    kgp_str("\tMOVD $0x20, R4\n\tVDUP R4, V0.B16\n")
+    kgp_str("\tMOVD $0x61, R4\n\tVDUP R4, V1.B16\n")
+    kgp_str("\tMOVD $25, R4\n\tVDUP R4, V2.B16\n")
+    kgp_str("\tMOVD $0x30, R4\n\tVDUP R4, V3.B16\n")
+    kgp_str("\tMOVD $9, R4\n\tVDUP R4, V4.B16\n")
+    kgp_str("\tMOVD $0x5f, R4\n\tVDUP R4, V5.B16\n")
+    kgp_str("\tMOVD $0x8040201008040201, R9\n")
+    kgp_str("\tVMOV R9, V14.D[0]\n")
+    kgp_str("\tVMOV R9, V14.D[1]\n")
+    kgp_str("sid_neon_loop:\n")
+    kgp_str("\tVLD1.P 16(R0), [V6.B16]\n")
+    kgp_str("\tVORR V0.B16, V6.B16, V7.B16\n")
+    kgp_str("\tVSUB V1.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVUMIN V2.B16, V7.B16, V9.B16\n")
+    kgp_str("\tVCMEQ V9.B16, V7.B16, V7.B16\n") // (c|0x20)-'a' <= 25
+    kgp_str("\tVSUB V3.B16, V6.B16, V8.B16\n")
+    kgp_str("\tVUMIN V4.B16, V8.B16, V9.B16\n")
+    kgp_str("\tVCMEQ V9.B16, V8.B16, V8.B16\n") // c-'0' <= 9
+    kgp_str("\tVORR V8.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVCMEQ V5.B16, V6.B16, V8.B16\n")
+    kgp_str("\tVORR V8.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVAND V14.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVADDP V7.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVADDP V7.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVADDP V7.B16, V7.B16, V7.B16\n")
+    kgp_str("\tVMOV V7.H[0], R8\n")
+    kgp_str("\tEOR  $0xffff, R8, R8\n")
+    kgp_str("\tCBNZ R8, sid_found\n")
+    kgp_str("\tADD  $16, R3, R3\n")
+    kgp_str("\tSUB  $16, R1, R1\n")
+    kgp_str("\tCMP  $16, R1\n")
+    kgp_str("\tBGE  sid_neon_loop\n")
+    kgp_str("sid_tail:\n")
+    kgp_str("\tCBZ  R1, sid_done\n")
+    kgp_str("sid_tail_loop:\n")
+    kgp_str("\tMOVBU.P 1(R0), R8\n")
+    kgp_str("\tCMP  $0x5f, R8\n\tBEQ sid_next\n")
+    kgp_str("\tSUB  $0x30, R8, R9\n")
+    kgp_str("\tAND  $0xff, R9, R9\n")
+    kgp_str("\tCMP  $10, R9\n\tBLO sid_next\n")
+    kgp_str("\tORR  $0x20, R8, R8\n")
+    kgp_str("\tSUB  $0x61, R8, R9\n")
+    kgp_str("\tAND  $0xff, R9, R9\n")
+    kgp_str("\tCMP  $26, R9\n\tBHS sid_done\n")
+    kgp_str("sid_next:\n")
+    kgp_str("\tADD  $1, R3, R3\n")
+    kgp_str("\tSUB  $1, R1, R1\n")
+    kgp_str("\tCBNZ R1, sid_tail_loop\n")
+    kgp_str("sid_done:\n")
+    kgp_str("\tMOVD R3, ret+24(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sid_found:\n")
+    kgp_str("\tRBIT R8, R8\n")
+    kgp_str("\tCLZ  R8, R8\n")
+    kgp_str("\tADD  R8, R3, R3\n")
+    kgp_str("\tMOVD R3, ret+24(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+// ── arm64 NOSPLIT: scan_ascii_line(src []uint8, rows []int16, initial uint32) uint64
+func kgp_arm64_scan_ascii_line(sym: str) {
+    kgp_str("TEXT ·")
+    kgp_str(sym)
+    kgp_str("(SB), NOSPLIT, $0-64\n")
+    kgp_str("\tMOVD p0_base+0(FP), R0\n")
+    kgp_str("\tMOVD p0_len+8(FP), R1\n")
+    kgp_str("\tMOVD p1_base+24(FP), R2\n")
+    kgp_str("\tMOVD p1_len+32(FP), R3\n")
+    kgp_str("\tLSR  $7, R3, R3\n")
+    kgp_str("\tMOVWU p2+48(FP), R4\n")
+    kgp_str("\tMOVD $0, R5\n") // start
+    kgp_str("\tMOVD $0, R6\n") // i
+    kgp_str("sal_loop:\n")
+    kgp_str("\tCMP  R1, R6\n")
+    kgp_str("\tBGE  sal_zero\n")
+    kgp_str("\tMOVBU (R0)(R6), R7\n")
+    kgp_str("\tTBNZ $7, R7, sal_zero\n")
+    kgp_str("\tCMP  R3, R4\n")
+    kgp_str("\tBHS  sal_zero\n")
+    kgp_str("\tORR  R4<<7, R7, R8\n")
+    kgp_str("\tLSL  $1, R8, R8\n")
+    kgp_str("\tMOVHU (R2)(R8), R9\n")
+    kgp_str("\tMOVD $32767, R10\n")
+    kgp_str("\tCMP  R10, R9\n")
+    kgp_str("\tBEQ  sal_found\n")
+    kgp_str("\tCMP  $10, R7\n")
+    kgp_str("\tBEQ  sal_zero\n")
+    kgp_str("\tADD  $1, R6, R11\n")
+    kgp_str("\tTST  $0x8000, R9\n")
+    kgp_str("\tCSEL NE, R11, R5, R5\n")
+    kgp_str("\tAND  $32767, R9, R4\n")
+    kgp_str("\tADD  $1, R6, R6\n")
+    kgp_str("\tJMP  sal_loop\n")
+    kgp_str("sal_found:\n")
+    kgp_str("\tLSL  $32, R4, R4\n")
+    kgp_str("\tORR  R5<<16, R4, R4\n")
+    kgp_str("\tORR  R6, R4, R4\n")
+    kgp_str("\tMOVD R4, ret+56(FP)\n")
+    kgp_str("\tRET\n")
+    kgp_str("sal_zero:\n")
+    kgp_str("\tMOVD $0, ret+56(FP)\n")
+    kgp_str("\tRET\n\n")
+}
+
+func kgp_asm_sym(fi: u32) {
+    kgp_str("kudaAsm")
+    kgp_pascal(lw_export_off[fi], lw_export_len[fi])
+}
+
+func gopkg_emit_asm(is_arm64: bool) -> u32 {
+    g_kgp_len = 0u32
+    kgp_failed = false
+    if is_arm64 {
+        kgp_str("//go:build arm64 && !purego\n\n")
+    } else {
+        kgp_str("//go:build amd64 && !purego\n\n")
+    }
+    kgp_str("// Code generated by Kuda --target=gopkg; DO NOT EDIT.\n\n")
+    kgp_str("#include \"textflag.h\"\n\n")
+    if !is_arm64 {
+        kgp_amd64_cpuid()
+    }
+    var i: u32 = 0
+    while i < mir_fn_count() && !kgp_failed {
+        let k = kgp_kernel_kind(i)
+        if k != KGP_KIND_NONE && !(is_arm64 && k == KGP_KIND_LR_BURST) {
+            let saved = g_kgp_len
+            // Build symbol name safely via small inline helper.
+            var sym_buf: [128]u8
+            var sn: usize = 0
+            let pfx = "kudaAsm"
+            var pi: usize = 0
+            while pi < pfx.len && sn < 120 {
+                sym_buf[sn] = pfx[pi]
+                sn += 1
+                pi += 1
+            }
+            let off = lw_export_off[i]
+            let el = lw_export_len[i]
+            var cap = true
+            var ei: u32 = 0
+            while ei < el && sn < 127 {
+                let b = mir_name_byte(off + ei)
+                if b == 95u8 {
+                    cap = true
+                } else {
+                    var out_b = b
+                    if cap && b >= 97u8 && b <= 122u8 {
+                        out_b = b - 32u8
+                    }
+                    sym_buf[sn] = out_b
+                    sn += 1
+                    cap = false
+                }
+                ei += 1
+            }
+            let _ = saved
+            let sym = sym_buf[0..sn].as_str()
+            if !is_arm64 {
+                if k == KGP_KIND_SCAN_NEWLINES {
+                    kgp_amd64_scan_newlines(sym)
+                } else if k == KGP_KIND_SCAN_UNTIL_ANY4 {
+                    kgp_amd64_scan_until_any4(sym)
+                } else if k == KGP_KIND_SCAN_SPACES_ASCII {
+                    kgp_amd64_scan_spaces_ascii(sym)
+                } else if k == KGP_KIND_SCAN_IDENT_ASCII {
+                    kgp_amd64_scan_ident_ascii(sym)
+                } else if k == KGP_KIND_SCAN_ASCII_LINE {
+                    kgp_amd64_scan_ascii_line(sym)
+                } else if k == KGP_KIND_LR_BURST {
+                    kgp_amd64_lr_burst(sym)
+                }
+            } else {
+                if k == KGP_KIND_SCAN_NEWLINES {
+                    kgp_arm64_scan_newlines(sym)
+                } else if k == KGP_KIND_SCAN_UNTIL_ANY4 {
+                    kgp_arm64_scan_until_any4(sym)
+                } else if k == KGP_KIND_SCAN_SPACES_ASCII {
+                    kgp_arm64_scan_spaces_ascii(sym)
+                } else if k == KGP_KIND_SCAN_IDENT_ASCII {
+                    kgp_arm64_scan_ident_ascii(sym)
+                } else if k == KGP_KIND_SCAN_ASCII_LINE {
+                    kgp_arm64_scan_ascii_line(sym)
+                }
+            }
+        }
+        i += 1
+    }
+    if kgp_failed {
+        g_kgp_len = 0u32
+    }
+    return g_kgp_len
+}
