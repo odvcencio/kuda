@@ -579,6 +579,7 @@ be explored, even for correlated tests.
 | Event | Meaning |
 |---|---|
 | `call.pkg.f` | Direct call |
+| `call.pkg.f(x,n+1)` | Direct call with these argument tokens in this state |
 | `ok.pkg.f` | Success path of an immediately propagated call with `?` |
 | `unchecked.pkg.f` | Result without immediate propagation. List an explicit edge for this case if the check also uses `ok.pkg.f`. |
 | `okvar.r` | Success path of `r?` |
@@ -586,6 +587,13 @@ be explored, even for correlated tests.
 | `yes.x>y`, `not.x>y` | Outcomes of a simple field or name comparison against a field, name or integer |
 | `let.x=expr`, `set.x=expr` | Immutable initializer or direct assignment to a name or field path. Omit `=expr` to check only the destination. |
 | `take.name`, `give.name` | Receive from or send to a named permit channel |
+
+When different steps call the same function, write the arguments in
+each event. For example, `0 call.main.persist(n) 1` followed by
+`1 call.main.persist(n+1) 2` requires those two calls in order. In that
+check every direct call to `main.persist` must match a listed form.
+Mixing plain and argument-specific events for the same callee is an
+error. A separate `args` rule still applies to all calls.
 
 Use qualified names for non-generic free functions. Write arguments and
 expressions as concatenated source tokens without spaces or string
@@ -613,9 +621,26 @@ release just because it has the same protocol state.
 The scheduler interleaves the listed tasks' projected transitions. A
 busy permit blocks acquisition. Returning or failing resets a task to
 state zero. Every reachable combination must have a path back to all
-zeroes. This tests possible recovery. It cannot guarantee fairness,
-termination, correct channel initialization or progress on real I/O.
-Nested calls are summarized at the caller. Work inside unselected
+zeroes.
+
+Add `liveness strong` immediately after the schedule to require each
+instance to return to zero on every strongly fair run. A task enabled
+infinitely often must run infinitely often. This allows repeated
+competition for a permit. It does not require a task to choose each
+enabled branch. Each task must reach a nonzero state at least once
+in the search.
+
+For each instance the verifier removes its idle states, then looks for
+strongly connected components with a cycle. If every task enabled in
+the component has an internal move, a fair run can stay there forever.
+Otherwise it removes the states enabling tasks without an internal move
+and repeats. JSON reports `strong_fair_tasks` on success. The search
+fails if it needs more than 33,554,432 edge visits during decomposition.
+
+This guarantee covers the projected transitions. It assumes eventual
+completion of internal work and I/O, correct permit initialization and
+a fair runtime. It gives no time bound or guarantee of admission from
+idle. Nested calls are summarized at the caller. Work inside unselected
 functions, machine traps and unlisted effects are outside the proof.
 
 Use up to 8 permits, 2–8 scheduled instances, 127 checks, 64 states per
@@ -710,13 +735,20 @@ A block with no invariant is unproven. Both `UNPROVEN` and
   explicit enum tags, terminal states and fallible transitions.
 - The storage model covers one file and one optional atomic replacement
   in an isolated `rfork(1)`. A write appends literal bytes. File control
-  0 makes the current length durable. Directory control 1 makes the
+  0 makes the written prefix durable. Directory control 1 makes the
   name durable. Once the original file and its name are durable, write
   and close a second file and call `plan9.rename(temp, original)?`.
   A simulated cut before directory sync checks both the old binding and
   the replacement. After sync only the replacement survives. In either
-  case unsynced bytes are lost. This model checks lengths only. The model also supports a virtual
-  clock advanced by an unsigned duration. It performs no host I/O.
+  case the model discards unsynced bytes. Writes can use byte strings
+  or arrays such as `[a, 0, b]` with unsigned byte parameters. At most
+  65,536 bytes fit across the original and replacement together.
+  After `let data = plan9.read_file("/fs/log/commit")?`, use
+  `verify.bytes_equal(data, b"\x00A\xff")` for exact content and
+  length or `data[0] == a` for an individual byte. An index must have
+  a known value. An out-of-range read fails verification.
+  The model also supports a virtual clock advanced by an unsigned
+  duration. It performs no host I/O.
 - `COUNTEREXAMPLE` identifies a false condition, rejected transition
   or lost directory entry. Unsupported operations, possible overflow
   and conditions the verifier cannot establish give `UNPROVEN`.
@@ -3467,7 +3499,7 @@ The following libraries load when imported. Both `import std.wire` and
   `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
 - `std.flate`, `std.fs`, `std.tar`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
-- `std.space`, `std.task`, `std.time`, `std.toml`, `std.wire`, `std.xml`
+- `std.space`, `std.task`, `std.time`, `std.toml`, `std.url`, `std.wire`, `std.xml`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
 
 Run a sample of the bundled libraries from the unpacked archive.
@@ -3563,10 +3595,17 @@ and `TempDir` (creates `/tmp/<prefix><16-hex>` from `os.random`). Importing
 `std.fs` binds `fs`, so callers that also call builtin `fs.*` should write
 `import std.fs as stdfs`. `std.http` adds `SendFileStream(fd, status, mime,
 extraHeaders, filePath)` to stream files of any size in 8 KiB `fs.pread`
-chunks via `net.write_timeout` without buffering the whole file in RAM. The
-runtime also
-exposes `fs.rmdir`, `fs.chmod`, `fs.symlink`, `fs.readlink`, and
-`clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
+chunks via `net.write_timeout` without buffering the whole file in RAM, and
+`ReceiveLimit(fd, buf, timeoutMs, maxBytes)` to limit the whole wire request to
+`min(maxBytes, buf.len)` bytes, including headers and any chunk framing.
+The request line and headers still have a 16 KiB limit. Each read uses
+its own timeout. `std.url` provides zero-allocation URL parsing
+(`Parse`, `URL`, `UrlErr`, `QueryParam`) and RFC 3986 percent-encoding
+(`PercentEncode`, `PercentDecode`). `Parse` accepts HTTP, HTTPS and Unix socket
+URLs. Use brackets around IPv6 hosts. A URL with user information is rejected.
+The runtime also exposes `fs.rmdir`,
+`fs.chmod`, `fs.mode` (`/fs:ro`, POSIX `st_mode`), `fs.symlink`, `fs.readlink`,
+and `clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
 macOS (`libSystem`). `std.https` adds `Client.status`, `Client.headEnd`, `ResponseHeader`, `Do`, and
 `DoFrom` for custom HTTP methods, validated extra headers, request bodies,
 `301`/`302`/`303`/`307`/`308` redirects, zero-allocation case-insensitive
@@ -4306,9 +4345,13 @@ tasks, so they have no rings.
 
 The native scheduler has
 128 fiber slots including the entry fiber, and 4,096 with `--io=uring`.
-Buffered scalar channels
-accept capacities of 1 through 256. The supported `alt` form is a single
-timeout arm.
+Buffered scalar channels accept capacities of 1 through 256.
+On the default scheduler, blocked senders take turns in arrival order.
+Blocked receivers have a separate queue. A later caller cannot take the
+next item or free cell from a queued task. Progress requires the worker
+to run the woken task and a matching operation to supply an item or
+free a cell. This gives no time limit. The optional `--io=uring` scheduler
+uses its own handoff policy. The supported `alt` form is a single timeout arm.
 
 ## Core process, descriptor, Unix socket, and cell primitives
 

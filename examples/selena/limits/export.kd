@@ -1,0 +1,236 @@
+pkg limits
+
+import (
+    porcelain
+    std.selena as geometry
+)
+
+type Point = geometry.Vec3
+
+// The split mesh reuses a vertex wherever both source ID and UV agree.
+var charts: [MaxIndices]Point
+
+var mapping: [MaxSplit]u32
+
+var links: [MaxSplit]u32
+
+var heads: [MaxVertices]u32
+
+var exportUV: [MaxSplit]Point
+
+var exportPoints: [MaxSplit]Point
+
+var exportNormals: [MaxSplit]Point
+
+var exportTangents: [MaxSplit]geometry.GlbTangent
+
+var exportIndices: [MaxIndices]u32
+
+// One 4096 square RGB working image, a coverage map, a flood queue,
+// signed slopes and a packed tangent-space normal. Images are encoded
+// into adjacent slices. The PLY path touches none of these arrays.
+var rgb: [50331648]f32
+
+var mask: [MaxPixels]u32
+
+var wave: [MaxPixels]u32
+
+var slope: [MaxPixels]f32
+
+var bump: [50331648]u8
+
+var png: [151100000]u8
+
+func blend(a: Point, b: Point, c: Point, w: Point) -> Point {
+    return Point.{ x: a.x * w.x + b.x * w.y + c.x * w.z, y: a.y * w.x + b.y * w.y + c.y * w.z, z: a.z * w.x + b.z * w.y + c.z * w.z }
+}
+
+func dot(a: Point, b: Point) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func cross(a: Point, b: Point) -> Point {
+    return Point.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+func unit(p: Point) -> Point {
+    let size = math.sqrt(dot(p, p))
+    if size <= 0.0 {
+        return Point.{  }
+    }
+    return Point.{ x: p.x / size, y: p.y / size, z: p.z / size }
+}
+
+func tangent(id: usize) -> Point {
+    let t = exportTangents[id]
+    return Point.{ x: t.x, y: t.y, z: t.z }
+}
+
+func component(x: f64) -> u8 {
+    return (math.min(1.0, math.max(0.0, 0.5 + 0.5 * x)) * 255.0 + 0.5) as u8
+}
+
+func paint(pixel: usize, a: usize, b: usize, c: usize, w: Point, footprint: f64) {
+    let point = blend(exportPoints[a], exportPoints[b], exportPoints[c], w)
+    let coat = porcelain.Celadon(point, footprint)
+    let n = unit(blend(exportNormals[a], exportNormals[b], exportNormals[c], w))
+    let raw = blend(tangent(a), tangent(b), tangent(c), w)
+    let projection = dot(n, raw)
+    let t = unit(Point.{ x: raw.x - n.x * projection, y: raw.y - n.y * projection, z: raw.z - n.z * projection })
+    let bitangent = cross(n, t)
+    let normal = unit(Point.{ x: -dot(t, coat.gradient), y: -dot(bitangent, coat.gradient) * exportTangents[a].w, z: 1.0 })
+    let at = pixel * 3
+    bump[at] = component(normal.x)
+    bump[at + 1] = component(normal.y)
+    bump[at + 2] = component(normal.z)
+    rgb[at] = coat.base.x as f32
+    rgb[at + 1] = coat.base.y as f32
+    rgb[at + 2] = coat.base.z as f32
+    slope[pixel] = coat.slope as f32
+    mask[pixel] = 1
+}
+
+func difference(a: Point, b: Point) -> Point {
+    return Point.{ x: b.x - a.x, y: b.y - a.y, z: b.z - a.z }
+}
+
+// Convert one texture pixel to a linear scale on this triangle. The
+// square root takes the area ratio back to millimetres per pixel.
+func bake(faces: usize, side: usize) -> bool {
+    for i in 0..(side * side) {
+        mask[i] = 0
+    }
+    var r: geometry.TexelRaster
+    var painted: usize
+    for f in 0..faces {
+        let a = exportIndices[3 * f] as usize
+        let b = exportIndices[3 * f + 1] as usize
+        let c = exportIndices[3 * f + 2] as usize
+        let p = exportUV[a]
+        let q = exportUV[b]
+        let h = exportUV[c]
+        guard r.Begin(p, q, h, side, side) else {
+            return false
+        }
+        let area = math.abs((q.x - p.x) * (h.y - p.y) - (q.y - p.y) * (h.x - p.x))
+        let normal = cross(difference(exportPoints[a], exportPoints[b]), difference(exportPoints[a], exportPoints[c]))
+        if area == 0.0 {
+            return false
+        }
+        let footprint = math.sqrt(math.sqrt(dot(normal, normal)) / area) / (side as f64)
+        while r.Next() {
+            if mask[r.pixel] != 0 {
+                return false
+            }
+            paint(r.pixel, a, b, c, r.weights, footprint)
+            painted += 1
+        }
+    }
+    let count = side * side
+    return painted > 0 && geometry.TexelGutter(side, side, side / 64, mask[..count], wave[..count])
+}
+
+func storeMaps(side: usize, mesh: &mut geometry.GlbMesh) -> bool {
+    let count = side * side
+    let color = geometry.FilmOptions.{ depth: 8 }
+    let data = geometry.FilmOptions.{ depth: 8, data: true }
+    let pixels = rgb[0..3 * count]
+    for i in 0..count {
+        if mask[i] == 0 {
+            for j in 0..3 {
+                rgb[3 * i + j] = 0.0
+            }
+        } else if mask[i] as usize != i + 1 {
+            let src = (mask[i] as usize) - 1
+            for j in 0..3 {
+                rgb[3 * i + j] = rgb[3 * src + j]
+            }
+        }
+    }
+    let a = geometry.EncodePng(side, side, color, pixels, png[..])
+    if a == 0 {
+        return false
+    }
+    // glTF's roughness is perceptual. Match the geometric mean of
+    // both GGX slopes for conductors in the isotropic core material.
+    for i in 0..count {
+        let s = if mask[i] == 0 {
+            1.0
+        } else {
+            slope[(mask[i] as usize) - 1] as f64
+        }
+        let effective = if s < 0.0 {
+            -s * math.sqrt(1.6)
+        } else {
+            s
+        }
+        rgb[3 * i] = 1.0
+        rgb[3 * i + 1] = math.sqrt(effective) as f32
+        rgb[3 * i + 2] = if s < 0.0 {
+            1.0f32
+        } else {
+            0.0f32
+        }
+    }
+    let b = geometry.EncodePng(side, side, data, pixels, png[a..])
+    if b == 0 {
+        return false
+    }
+    for i in 0..count {
+        if mask[i] == 0 {
+            rgb[3 * i] = 0.5
+            rgb[3 * i + 1] = 0.5
+            rgb[3 * i + 2] = 1.0
+        } else {
+            let src = 3 * ((mask[i] as usize) - 1)
+            for j in 0..3 {
+                rgb[3 * i + j] = (bump[src + j] as f32) / 255.0f32
+            }
+        }
+    }
+    let c = geometry.EncodePng(side, side, data, pixels, png[a + b..])
+    if c == 0 {
+        return false
+    }
+    mesh.baseColorPng = png[..a]
+    mesh.metallicRoughnessPng = png[a..a + b]
+    mesh.normalPng = png[a + b..a + b + c]
+    return true
+}
+
+func exportGlb(m: &geometry.MicroMesh, side: usize, fileVertices: &mut usize) -> usize uses /io/stderr:wo {
+    let n = 3 * m.triangles
+    if !porcelain.Atlas(m, charts[..n]) {
+        eprintln("Cannot locate a face in the atlas.")
+        return 0
+    }
+    var split = geometry.UVSplit.{ source: mapping[..], uv: exportUV[..], indices: exportIndices[..n], heads: heads[..m.vertices], links: links[..] }
+    if !split.Split(indices[..n], charts[..n]) {
+        eprintln("UV seam budget exceeded.")
+        return 0
+    }
+    let total = split.vertices
+    for i in 0..total {
+        let j = mapping[i] as usize
+        exportPoints[i] = points[j]
+        exportNormals[i] = normals[j]
+    }
+    if !geometry.MeshTangents(exportPoints[..total], exportNormals[..total], exportUV[..total], exportIndices[..n], exportTangents[..total]) {
+        eprintln("Expected an oriented tangent frame at every split vertex.")
+        return 0
+    }
+    var mesh = geometry.GlbMesh.{ positions: exportPoints[..total], normals: exportNormals[..total], tangents: exportTangents[..total], texcoords: exportUV[..total], indices: exportIndices[..n], metersPerUnit: 0.001, baseColor: Point.{ x: 1.0, y: 1.0, z: 1.0 }, metallic: 1.0, roughness: 1.0 }
+    if !bake(m.triangles, side) {
+        eprintln("Expected disjoint, nondegenerate texture charts.")
+        return 0
+    }
+    if !storeMaps(side, &mut mesh) {
+        eprintln("Could not encode the material maps.")
+        return 0
+    }
+    let size = geometry.EncodeGlb(&mesh, encoded[..])
+    if size > 0 {
+        *fileVertices = total
+    }
+    return size
+}

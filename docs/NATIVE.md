@@ -745,8 +745,12 @@ To check request handling alongside those predicates, run
 `kuda verify --protocol tests/server.protocol cmd/deltadbd` from DeltaDB.
 The [handler protocol guide](../kudac/standalone/README.md#check-handler-protocols)
 explains how to constrain successful writes, guard outcomes and permit
-ownership, and how the scheduler checks paths back to idle. Use
-`kuda verify tests/deltadb_verify.kd` for the separate crash model.
+ownership. With `liveness strong`, each active task must return to idle
+on every strongly fair run of the modeled transitions. Internal work and
+I/O must eventually finish. Run `kuda verify storage/values.kd` for SQL
+selection and frame bounds. Use `kuda verify tests/deltadb_verify.kd`
+to check exact bytes, including both possible survivors of a rename
+before directory sync.
 
 It also builds programs, and itself, for macOS on Apple Silicon with
 `--platform=darwin/arm64`. Programs with `par`, channels or network calls stop

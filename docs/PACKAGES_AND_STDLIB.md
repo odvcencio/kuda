@@ -256,6 +256,8 @@ controls from Kuda and a Selena shader. For path tracing, see
 values in an OpenEXR master and export [8-bit or 16-bit PNG](SELENA_FILM.md)
 for display. [Trace a complete studio scene](SELENA_TRANSPORT.md) to compare
 the double-precision Kuda reference with a progressive Selena compute shader.
+Use [GLB export](SELENA_GLB.md) to take the textured geometry into a
+glTF viewer.
 
 Run `kuda api std.scene` and `kuda api std.selena` for offline help. The
 [standalone library manifest](../kudac/standalone/native.libs) lists the

@@ -126,6 +126,8 @@ func scheduleMoves(current: usize) {
                     invalidProtocol("schedule edge limit")
                 }
                 scheduleSteps += 1
+                edgeOwner[scheduleSteps] = (1 << t) as u8
+                enabledTasks[current] |= edgeOwner[scheduleSteps]
                 reverseSource[scheduleSteps] = current
                 reverseNext[scheduleSteps] = incoming[dest]
                 incoming[dest] = scheduleSteps
@@ -183,7 +185,153 @@ func checkSchedules() {
             invalidProtocol("reachable schedule cannot drain")
         }
     }
+    if requireFair {
+        checkFairSchedules()
+        if !checkJson {
+            println("{} tasks return to idle under strong task fairness", fairChecks)
+        }
+    }
     if !checkJson {
         println("{} schedules, {} enabled transitions, all can drain", scheduleCount, scheduleSteps)
+    }
+}
+
+// For each task, search for an infinite fair suffix avoiding its state zero.
+// Enabledness includes exits from the suffix. An internal edge is sufficient
+// to schedule its owner repeatedly because a component is strongly connected.
+var requireFair: bool
+
+var fairChecks: usize
+
+var edgeOwner: [524288]u8
+
+var enabledTasks: [65536]u8
+
+struct FairVertex {
+    active: bool,
+    order: usize,
+    low: usize,
+    parent: usize,
+    pending: usize,
+    stacked: bool,
+    member: bool,
+}
+
+var fairGraph: [65536]FairVertex
+
+var fairWork: usize
+
+func fairComponent(root: usize, top: usize, victim: usize) -> usize {
+    var start = top
+    while start > 0 {
+        start -= 1
+        let v = visitSlots[start]
+        fairGraph[v].member = true
+        fairGraph[v].stacked = false
+        if v == root {
+            break
+        }
+    }
+    var enabled: u8
+    var moved: u8
+    for i in start..top {
+        let v = visitSlots[i]
+        enabled |= enabledTasks[v]
+        var e = incoming[v]
+        while e != 0 {
+            if fairGraph[reverseSource[e]].member {
+                moved |= edgeOwner[e]
+            }
+            e = reverseNext[e]
+        }
+    }
+    let missing = enabled ^ moved
+    if moved != 0 && missing == 0 {
+        eprintln("task {} ({}) stays in service, recurrent tuple {}, enabled mask {}", victim + 1, taskNames[victim], tuples[root], enabled)
+        invalidProtocol("fair schedule can starve a task")
+    }
+    // If a task is enabled here but cannot move internally, no fair
+    // recurrent subset may contain any vertex enabling it. Decompose
+    // again after pruning. A singleton without a loop cannot recur.
+    for i in start..top {
+        let v = visitSlots[i]
+        fairGraph[v].member = false
+        if moved == 0 || (enabledTasks[v] & missing) != 0 {
+            fairGraph[v].active = false
+        }
+    }
+    return start
+}
+
+// Iterative Tarjan traversal on the reverse graph. The forward hash table
+// has already been released. A component's members share its stack suffix.
+func fairPass(victim: usize) -> bool {
+    var serial: usize
+    var top: usize
+    for i in 1..scheduleCount + 1 {
+        fairGraph[i].order = 0
+    }
+    for i in 1..scheduleCount + 1 {
+        if !fairGraph[i].active || fairGraph[i].order != 0 {
+            continue
+        }
+        var v = i
+        fairGraph[v].parent = 0
+        while v != 0 {
+            if fairGraph[v].order == 0 {
+                serial += 1
+                fairGraph[v].order = serial
+                fairGraph[v].low = serial
+                fairGraph[v].pending = incoming[v]
+                fairGraph[v].stacked = true
+                visitSlots[top] = v
+                top += 1
+            }
+            let edge = fairGraph[v].pending
+            if edge != 0 {
+                fairWork += 1
+                if fairWork > 33554432 {
+                    invalidProtocol("liveness search limit")
+                }
+                fairGraph[v].pending = reverseNext[edge]
+                let w = reverseSource[edge]
+                if !fairGraph[w].active {
+                    continue
+                }
+                if fairGraph[w].order == 0 {
+                    fairGraph[w].parent = v
+                    v = w
+                } else if fairGraph[w].stacked && fairGraph[w].order < fairGraph[v].low {
+                    fairGraph[v].low = fairGraph[w].order
+                }
+                continue
+            }
+            if fairGraph[v].low == fairGraph[v].order {
+                top = fairComponent(v, top, victim)
+            }
+            let parent = fairGraph[v].parent
+            if parent != 0 && fairGraph[v].low < fairGraph[parent].low {
+                fairGraph[parent].low = fairGraph[v].low
+            }
+            v = parent
+        }
+    }
+    return serial != 0
+}
+
+func checkFairSchedules() {
+    for t in 0..taskCount {
+        var active = false
+        for v in 1..scheduleCount + 1 {
+            fairGraph[v].active = ((tuples[v] >> (6 * t)) & 63) != 0
+            if fairGraph[v].active {
+                active = true
+            }
+        }
+        if !active {
+            invalidProtocol("liveness needs a reachable nonidle state")
+        }
+        while fairPass(t) {}
+        fairChecks += 1
     }
 }

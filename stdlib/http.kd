@@ -964,11 +964,11 @@ func ParseWire(src: []u8) -> Message {
         return m
     }
     if sawCL {
+        m.length = cl
         if src.len - m.body < cl {
             return m
         }
         m.used = m.body + cl
-        m.length = cl
         m.state = 1
         return m
     }
@@ -1030,10 +1030,20 @@ func (r: &mut Reader) next(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Messag
     if limit > MAX_REQ_BYTES {
         limit = MAX_REQ_BYTES
     }
-    if r.have >= limit {
+    let have = r.readMore(fd, buf[..limit], timeoutMs)?
+    let msg = ParseWire(buf[0..have])
+    if msg.state < 0 {
+        fail RequestErr.Malformed
+    }
+    return msg
+}
+
+// Each caller supplies the remaining bound via its slice of the buffer.
+func (r: &mut Reader) readMore(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> usize ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
+    if r.have >= buf.len {
         fail ReceiveErr.TooLarge
     }
-    let read = net.read_timeout(fd, buf[r.have..limit], timeoutMs)
+    let read = net.read_timeout(fd, buf[r.have..buf.len], timeoutMs)
     let code = read.err
     if code == ERR_TIMEDOUT {
         fail ReceiveErr.Timeout
@@ -1048,11 +1058,7 @@ func (r: &mut Reader) next(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Messag
         fail RequestErr.Incomplete
     }
     r.have += read.val
-    let msg = ParseWire(buf[0..r.have])
-    if msg.state < 0 {
-        fail RequestErr.Malformed
-    }
-    return msg
+    return r.have
 }
 
 func receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Message ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
@@ -1088,6 +1094,41 @@ func ParseRequest(fd: i32, raw: []u8, m: Message) -> Request {
 func Receive(fd: i32, mut buf: []mut u8, timeoutMs: i32) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
     let m = receive(fd, buf, timeoutMs)?
     return ParseRequest(fd, buf[0..m.used], m)
+}
+
+// ReceiveLimit caps the entire request at min(maxBytes, buf.len) bytes,
+// including headers and chunk framing. The request line and headers must fit
+// in MAX_REQ_BYTES. Each read has its own timeout, as in Receive.
+func ReceiveLimit(fd: i32, mut buf: []mut u8, timeoutMs: i32, maxBytes: usize) -> Request ! (RequestErr | ReceiveErr | Errno) uses /net:rw {
+    var limit = buf.len
+    if maxBytes < limit {
+        limit = maxBytes
+    }
+    var reader: Reader
+    var msg = reader.next(fd, buf[..limit], timeoutMs)?
+    while msg.body == 0 {
+        msg = reader.next(fd, buf[..limit], timeoutMs)?
+    }
+    if msg.chunked {
+        while msg.state == 0 {
+            let have = reader.readMore(fd, buf[..limit], timeoutMs)?
+            msg = ParseWire(buf[..have])
+            if msg.state < 0 {
+                fail RequestErr.Malformed
+            }
+        }
+    } else if msg.state == 0 {
+        if msg.length > limit - msg.body {
+            fail ReceiveErr.TooLarge
+        }
+        let total = msg.body + msg.length
+        while reader.have < total {
+            let _n = reader.readMore(fd, buf[..total], timeoutMs)?
+        }
+        msg.used = total
+        msg.state = 1
+    }
+    return ParseRequest(fd, buf[..msg.used], msg)
 }
 
 // ReceiveUntil uses a single monotonic budget for the headers and body.
