@@ -1250,6 +1250,9 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     sema_call_local_count = 0
     sema_block_depth = 0
     sema_cond_depth = 0
+    sema_branch_sp = 0
+    sema_arm_log_len = 0
+    sema_merge_log_len = 0
     sema_initial = ChildSpan.{ sym: 0, st: 0, en: 0 }
     sema_expected = ChildSpan.{ sym: 0, st: 0, en: 0 }
     sema_pending = 0
@@ -1263,6 +1266,10 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_check_application(src, di)
             }
             if current == g_sym_block {
+                let bparent = walk_parent()
+                if bparent == sema_if_sym || bparent == sema_match_arm_sym {
+                    sema_arm_finish(di)
+                }
                 for j in sema_call_scope[walk_depth]..sema_call_local_count {
                     if sema_owned[j] != 0 && sema_life[j] != 2 && !sema_deferred[j] {
                         sema_push_diag(3003, SEMA_SEV_ERROR, sema_call_locals[j].st, di)
@@ -1274,6 +1281,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 }
             }
             if current == sema_if_sym || current == sema_match_sym {
+                sema_branch_pop(di)
                 if sema_cond_depth > 0 {
                     sema_cond_depth -= 1
                 }
@@ -1365,8 +1373,13 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
         if sym == g_sym_block {
             sema_call_scope[walk_depth] = sema_call_local_count
             sema_block_depth += 1
+            let bparent = walk_parent()
+            if bparent == sema_if_sym || bparent == sema_match_arm_sym {
+                sema_arm_begin(walk_start())
+            }
         }
         if sym == sema_if_sym || sym == sema_match_sym {
+            sema_branch_push(walk_start())
             sema_cond_depth += 1
         }
         if sym == safety_arena_sym {
@@ -2074,6 +2087,8 @@ const (
     SEMA_ORIGIN_STACK: u8 = 1u8
     SEMA_ORIGIN_ARENA: u8 = 2u8
     SEMA_MAX_ALIAS_TARGETS: usize = 8
+    SEMA_MAX_BRANCH: usize = 32
+    SEMA_MAX_LOG: usize = 256
     SEMA_U64_MAX: u64 = 0xffffffffffffffffu64
     SEMA_BYTE_BANG: u8 = 33u8
     SEMA_BYTE_AMP: u8 = 38u8
@@ -2139,6 +2154,33 @@ var sema_borrow_targets: [16384]usize
 var sema_borrow_count: [2048]u8
 
 var sema_borrow_mut: [2048]bool
+
+// Per-branch undo & merge log so sibling arms (if/else, match) never
+// contaminate each other's alias sets or origins.
+struct SemaStateSnap {
+    slot: usize,
+    cnt: u8,
+    is_mut: bool,
+    origin: u8,
+    origin_depth: u32,
+    targets: [SEMA_MAX_ALIAS_TARGETS]usize,
+}
+
+var sema_branch_sp: usize
+
+var sema_branch_arm_mark: [SEMA_MAX_BRANCH]usize
+
+var sema_branch_merge_mark: [SEMA_MAX_BRANCH]usize
+
+var sema_arm_cur_mark: [SEMA_MAX_BRANCH]usize
+
+var sema_arm_log: [SEMA_MAX_LOG]SemaStateSnap
+
+var sema_arm_log_len: usize
+
+var sema_merge_log: [SEMA_MAX_LOG]SemaStateSnap
+
+var sema_merge_log_len: usize
 
 var sema_var_init_nd: u32
 
@@ -2326,13 +2368,124 @@ func sema_type_scalar_elems(src: []u8, ty: ChildSpan) -> bool {
     return end > p && end == ty.en && sema_is_scalar_type_name(src[p..end].as_str())
 }
 
+func sema_snap_local(slot: usize) -> SemaStateSnap {
+    var snap = SemaStateSnap.{ slot: slot, cnt: sema_borrow_count[slot], is_mut: sema_borrow_mut[slot], origin: sema_local_origin[slot], origin_depth: sema_local_origin_depth[slot] }
+    let cnt = snap.cnt as usize
+    let base = slot * SEMA_MAX_ALIAS_TARGETS
+    for k in 0..cnt {
+        snap.targets[k] = sema_borrow_targets[base + k]
+    }
+    return snap
+}
+
+func sema_restore_snap(snap: SemaStateSnap) {
+    let slot = snap.slot
+    sema_borrow_count[slot] = snap.cnt
+    sema_borrow_mut[slot] = snap.is_mut
+    sema_local_origin[slot] = snap.origin
+    sema_local_origin_depth[slot] = snap.origin_depth
+    let cnt = snap.cnt as usize
+    let base = slot * SEMA_MAX_ALIAS_TARGETS
+    for k in 0..cnt {
+        sema_borrow_targets[base + k] = snap.targets[k]
+    }
+}
+
+func sema_branch_push(at: u32) {
+    if sema_branch_sp >= SEMA_MAX_BRANCH {
+        sema_full(FULL_NEST, SEMA_MAX_BRANCH, at)
+        return
+    }
+    sema_branch_arm_mark[sema_branch_sp] = sema_arm_log_len
+    sema_branch_merge_mark[sema_branch_sp] = sema_merge_log_len
+    sema_arm_cur_mark[sema_branch_sp] = sema_arm_log_len
+    sema_branch_sp += 1
+}
+
+func sema_arm_begin(at: u32) {
+    guard sema_branch_sp > 0 else {
+        return
+    }
+    sema_arm_cur_mark[sema_branch_sp - 1] = sema_arm_log_len
+}
+
+func sema_arm_touch(slot: usize, at: u32) {
+    guard sema_branch_sp > 0 && slot < sema_call_local_count else {
+        return
+    }
+    let mark = sema_arm_cur_mark[sema_branch_sp - 1]
+    for i in mark..sema_arm_log_len {
+        if sema_arm_log[i].slot == slot {
+            return
+        }
+    }
+    if sema_arm_log_len >= SEMA_MAX_LOG {
+        sema_full(FULL_NEST, SEMA_MAX_LOG, at)
+        return
+    }
+    sema_arm_log[sema_arm_log_len] = sema_snap_local(slot)
+    sema_arm_log_len += 1
+}
+
+func sema_arm_finish(di: u32) {
+    guard sema_branch_sp > 0 else {
+        return
+    }
+    let mark = sema_arm_cur_mark[sema_branch_sp - 1]
+    for i in mark..sema_arm_log_len {
+        let slot = sema_arm_log[i].slot
+        if slot >= sema_call_local_count {
+            continue
+        }
+        if sema_merge_log_len >= SEMA_MAX_LOG {
+            sema_full(FULL_NEST, SEMA_MAX_LOG, sema_call_locals[slot].st)
+            return
+        }
+        sema_merge_log[sema_merge_log_len] = sema_snap_local(slot)
+        sema_merge_log_len += 1
+        sema_restore_snap(sema_arm_log[i])
+    }
+    sema_arm_log_len = mark
+}
+
+func sema_branch_pop(di: u32) {
+    guard sema_branch_sp > 0 else {
+        return
+    }
+    sema_branch_sp -= 1
+    let merge_mark = sema_branch_merge_mark[sema_branch_sp]
+    for i in merge_mark..sema_merge_log_len {
+        let snap = sema_merge_log[i]
+        let slot = snap.slot
+        if slot >= sema_call_local_count {
+            continue
+        }
+        let at = sema_call_locals[slot].st
+        if sema_branch_sp > 0 {
+            sema_arm_touch(slot, at)
+        }
+        if snap.origin != SEMA_ORIGIN_NONE && (sema_local_origin[slot] == SEMA_ORIGIN_NONE || snap.origin_depth > sema_local_origin_depth[slot]) {
+            sema_local_origin[slot] = snap.origin
+            sema_local_origin_depth[slot] = snap.origin_depth
+        }
+        if snap.is_mut {
+            sema_borrow_mut[slot] = true
+        }
+        let cnt = snap.cnt as usize
+        for k in 0..cnt {
+            sema_borrow_add(slot, snap.targets[k], at)
+        }
+    }
+    sema_merge_log_len = merge_mark
+    sema_arm_log_len = sema_branch_arm_mark[sema_branch_sp]
+}
+
 func sema_type_holds_borrow(src: []u8, ty: ChildSpan) -> bool {
     guard ty.en > ty.st else {
         return false
     }
     var p = ty.st
-    var steps: usize = 0
-    while p < ty.en && steps < 8 {
+    while p < ty.en {
         while p < ty.en && (src[p] == SEMA_BYTE_BANG || src[p] == SEMA_BYTE_QMARK) {
             p = asi_skip_ws_comments(src, p + 1)
         }
@@ -2355,7 +2508,6 @@ func sema_type_holds_borrow(src: []u8, ty: ChildSpan) -> bool {
                 return false
             }
             p = asi_skip_ws_comments(src, p + 1)
-            steps += 1
             continue
         }
         if p + 3 <= ty.en && ast_src_eq(src, p, p + 3, "str") && (p + 3 == ty.en || !asi_is_id_cont(src[p + 3])) {
@@ -2875,6 +3027,11 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
             if root.sym == g_sym_identifier {
                 let slot = sema_local_index(src, root)
                 if slot < sema_call_local_count {
+                    // Taking &a of a local array (even [N]&i32) escapes a's stack storage.
+                    if sema_local_is_array[slot] && (cst_sym[unw.nd as usize] as u32) != sema_index_sym {
+                        sema_orig_depth = sema_local_depth[slot]
+                        return SEMA_ORIGIN_STACK
+                    }
                     if sema_local_origin[slot] != SEMA_ORIGIN_NONE {
                         sema_orig_depth = sema_local_origin_depth[slot]
                         return sema_local_origin[slot]
@@ -3134,12 +3291,8 @@ func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32,
         new_targets[0] = direct_target
         new_cnt = 1
     }
-    if sema_cond_depth == 0 {
-        sema_borrow_count[slot] = 0
-        sema_borrow_mut[slot] = is_mut
-    } else {
-        sema_borrow_mut[slot] = sema_borrow_mut[slot] || is_mut
-    }
+    sema_borrow_count[slot] = 0
+    sema_borrow_mut[slot] = is_mut
     for j in 0..new_cnt {
         sema_borrow_add(slot, new_targets[j], at)
     }
@@ -3184,6 +3337,7 @@ func sema_check_assign_escape(src: []u8, di: u32, lhs_nd: u32, lhs_off: u32, rhs
     let orig = sema_cst_expr_origin(src, rhs_nd, rhs_off, decay_ok, wants_borrow, 0, 0)
     let rhs_st = rhs_off + cst_pad[rhs_nd as usize]
     if lhs_slot < sema_call_local_count {
+        sema_arm_touch(lhs_slot, rhs_st)
         if lhs_is_bare {
             if sema_cond_depth == 0 {
                 sema_local_origin[lhs_slot] = orig
