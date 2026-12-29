@@ -315,7 +315,8 @@ Compile one file at a time. Import `x.browser` to use browser operations. A libr
 | Part | What works |
 |---|---|
 | Types | `browser.Value`, `f64`, `bool`, `str` |
-| Statements | `let`, `var`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `if`, `else`, `while`, `return`, calls |
+| Constants | `const Size: f64 = 16` or grouped constants with decimal, boolean or string literals |
+| Statements | `let`, `var`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `if`, `else`, `guard`, `while`, `for i in a..b`, `for i in a..=b`, `return`, calls |
 | Functions | Top-level functions, and lambdas such as the click handler above |
 | `browser.Global()` | The global object of the page |
 | `browser.New(ctor, ...)` | JavaScript `new` |
@@ -325,7 +326,9 @@ Compile one file at a time. Import `x.browser` to use browser operations. A libr
 | `browser.Throw(error)` | Throw an exception to the caller |
 | `browser.Extend(Base, setup, "method", fn)` | A class that extends `Base`, for example a custom element |
 
-These do not build: `for`, `match`, `guard`, `struct`, `const`, globals, `uses`, attributes other than `@export`, type casts, `if` as a value, bit operators, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
+A range evaluates its bounds once, left to right. Both must be safe integers in JavaScript. Each iteration gives callbacks their own copy of the index. Use `guard test else { return }` for an early exit.
+
+These do not build: collection loops, `match`, `struct`, mutable globals, `uses`, attributes other than `@export`, type casts, `if` as a value, bit operators, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
 
 Use this target for events and page changes. Put the numeric work in a `wasm32` module.
 
