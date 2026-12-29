@@ -42,36 +42,28 @@ The text names no version of Kuda. `kuda.toml` is the one place with numbers: `v
 
 ## Build
 
-The current compiler does not build the whole site yet. These parts stop it:
-
-| Part | What the compiler says |
-| --- | --- |
-| `pages/views.kdm` | `KD2415` for the `.kdm` component |
-| `docs/docs.kd` | `KD2415` for `@mdpp_file`, which turns Markdown into HTML during the build |
-| `scene/client.kd` | `KD2415` for `as_bytes` on an array |
-| `boot.js` in `scripts/deploy.kd` | The flags `--target=js` and `--browser-runtime` no longer exist |
-
-The compiler stops at the first problem of each part, so there can be more. What you can do today, from this folder:
+The server and its pages build with the current compiler. From this folder:
 
 ```sh
 kuda get
-kuda check presets
-kuda check scene/highlight.kd
-mkdir -p dist
-kuda build --target=wasm32 scene/highlight.kd dist/highlight.wasm
+kuda check --embed shimu-mark.svg=pages/shimu-mark.svg .
+kuda build --embed shimu-mark.svg=pages/shimu-mark.svg -o dist/kuda-site .
+KUDA_SITE_ADDR=127.0.0.1:8080 ./dist/kuda-site
 ```
 
-`kuda get` loads the modules that the site needs into your module cache. Without it, the other commands stop with `KD5014`.
+`kuda get` loads the modules that the site needs into your module cache. Without it, the other commands stop with `KD5014`. `--embed` names the file that `pages/render.kd` reads with `@embed_bytes("shimu-mark.svg")`.
 
-A compiler that builds the four parts above builds the site with these lines:
+Without `KUDA_SITE_ADDR` the server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
 
-```sh
-kuda check .
-kuda build -o dist/kuda-site .
-./dist/kuda-site
-```
+Three parts do not build or work yet:
 
-The server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
+| Part | What happens |
+| --- | --- |
+| `scene/client.kd` | `kuda build --target=wasm32 scene/client.kd dist/client.wasm` stops with `lowering failed in matTransform`. The page `/scene3d` loads, but its scenes need this file |
+| `boot.js` in `scripts/deploy.kd` | The flags `--target=js` and `--browser-runtime` no longer exist |
+| Colors in code samples | The server asks `kuda highlight` for them. The current compiler has no such command, so the samples show as plain text |
+
+So `scripts/deploy.kd` stops at its third step. `kuda build --target=wasm32 scene/highlight.kd dist/highlight.wasm` builds.
 
 ## Settings
 
@@ -79,6 +71,7 @@ The server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `o
 | --- | --- |
 | `KUDA_SESSION_SECRET` | The key for signed sessions. It needs 32 bytes, and only the first 32 count. With a shorter key or none, the server makes a random one, and a restart ends all sessions |
 | `KUDA_COOKIE_SECURE` | `1` sends cookies only over HTTPS. Set it behind TLS |
+| `KUDA_SITE_ADDR` | The address to listen on, for example `127.0.0.1:8080`. Without it, `0.0.0.0:8080` |
 | `KUDA_BIN` | The compiler for the playground. Without it, the server uses `/app/bin/kuda`, and then `/usr/local/bin/kuda` |
 
 `scripts/deploy.kd` reads `KUDA_BIN`, `FTLC`, `KUDA_SITE_IMAGE`, `KUDA_SITE_NS` and `KUDA_SITE_HEALTHZ`. With `--dry-run` it only prints its steps.

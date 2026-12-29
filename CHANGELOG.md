@@ -130,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pattern can name an enum with data through an alias: `S.Circle(r) => ...` with `type S = Shape`. It used to stop with `KD2302`.
 - A call `t.run(x)` stops the build with `KD2803` if the type has a method `run` and a field `run` that holds a function. The method used to win without a message.
 - The message for a closure whose parameters do not fit names those parameters: `found a closure with the parameters (str)`. It used to add the wanted type to the list.
+- The server of this repository's site (`site/`) builds again with the current compiler: its pages call the `Write...` functions that a `@stream component` gives, and it uses Shimu v0.7.0. `KUDA_SITE_ADDR` sets the address to listen on, so a run on your own machine can stay on `127.0.0.1`. `site/README.md` lists the three parts that do not build or work yet.
 
 ### Changed
 
