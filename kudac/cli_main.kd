@@ -745,6 +745,90 @@ func cli_kernel_supported(backend: str) -> bool {
     return true
 }
 
+var cli_gopkg_dir_mode: bool
+
+var cli_gopkg_path_buf: [1024]u8
+
+func cli_ends_with_go(s: str) -> bool {
+    return s.len >= 3 && s[s.len - 3] == 46u8 && s[s.len - 2] == 103u8 && s[s.len - 1] == 111u8
+}
+
+func cli_write_gopkg_file(dir: str, pkg: str, suffix: str, n: u32) -> !i32 uses /fs:rw, /io/stderr:wo {
+    if n == 0 {
+        eprintln("{}: gopkg emission failed for {}{}", cli_program(), pkg, suffix)
+        return 1
+    }
+    var p: usize = 0
+    if dir.len + 1 + pkg.len + suffix.len > cli_gopkg_path_buf.len {
+        eprintln("{}: gopkg output path too long", cli_program())
+        return 2
+    }
+    var i: usize = 0
+    while i < dir.len {
+        cli_gopkg_path_buf[p] = dir[i]
+        p += 1
+        i += 1
+    }
+    if p > 0 && cli_gopkg_path_buf[p - 1] != 47u8 {
+        cli_gopkg_path_buf[p] = 47u8
+        p += 1
+    }
+    i = 0
+    while i < pkg.len {
+        cli_gopkg_path_buf[p] = pkg[i]
+        p += 1
+        i += 1
+    }
+    i = 0
+    while i < suffix.len {
+        cli_gopkg_path_buf[p] = suffix[i]
+        p += 1
+        i += 1
+    }
+    let out_path = cli_gopkg_path_buf[0..p].as_str()
+    let data = ir_out_buf[0usize..(n as usize)]
+    let wrote = fs.write_file(out_path, data)?
+    if wrote != (n as usize) {
+        return 2
+    }
+    return 0
+}
+
+func cli_write_gopkg_dir(dir: str) -> !i32 uses /fs:rw, /io/stderr:wo {
+    let mk = fs.mkdir_all(dir)
+    if mk.err != 0 && !fs.exists(dir) {
+        eprintln("{}: cannot create directory {} (error {})", cli_program(), dir, mk.err)
+        return 2
+    }
+    let pkg = gopkg_pkg_name()
+    var rc = cli_write_gopkg_file(dir, pkg, "_types.go", gopkg_emit_types())?
+    if rc != 0 {
+        return rc
+    }
+    rc = cli_write_gopkg_file(dir, pkg, "_mir_purego.go", gopkg_emit_purego())?
+    if rc != 0 {
+        return rc
+    }
+    rc = cli_write_gopkg_file(dir, pkg, "_generic.go", gopkg_emit_generic())?
+    if rc != 0 {
+        return rc
+    }
+    rc = cli_write_gopkg_file(dir, pkg, "_amd64.go", gopkg_emit_arch_go(false))?
+    if rc != 0 {
+        return rc
+    }
+    rc = cli_write_gopkg_file(dir, pkg, "_amd64.s", gopkg_emit_asm(false))?
+    if rc != 0 {
+        return rc
+    }
+    rc = cli_write_gopkg_file(dir, pkg, "_arm64.go", gopkg_emit_arch_go(true))?
+    if rc != 0 {
+        return rc
+    }
+    rc = cli_write_gopkg_file(dir, pkg, "_arm64.s", gopkg_emit_asm(true))?
+    return rc
+}
+
 func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i32 uses /fs:rw, /io/stderr:wo {
     if backend == "ptx" {
         let size = ptx_emit_module(blob, src)
@@ -812,6 +896,9 @@ func cli_build(backend: str, blob: []u8, raw: []u8, src: []u8, path: str) -> !i3
     } else if backend == "wasm32" {
         n = wasm_emit_named_module()
     } else if backend == "gopkg" {
+        if cli_gopkg_dir_mode {
+            return cli_write_gopkg_dir(path)
+        }
         n = gopkg_emit_module()
     }
     if n == 0 && ir_tables_full {
@@ -3185,6 +3272,79 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     }
     var input_index = first
     var output_index = first + 1
+    cli_gopkg_dir_mode = false
+    gopkg_set_pkg("")
+    gopkg_set_march("")
+    if backend == "gopkg" && cmd == "build" {
+        var has_o = false
+        var pos_in: usize = 0
+        var pos_out: usize = 0
+        var p_arg = first
+        while p_arg < argc {
+            let s = cli_arg(p_arg)
+            if s == "-pkg" {
+                p_arg += 1
+                if p_arg >= argc {
+                    return cli_usage()
+                }
+                gopkg_set_pkg(cli_arg(p_arg))
+            } else if s.starts_with("--pkg=") {
+                gopkg_set_pkg(str.slice(s, 6, s.len))
+            } else if s.starts_with("-pkg=") {
+                gopkg_set_pkg(str.slice(s, 5, s.len))
+            } else if s == "-march" {
+                p_arg += 1
+                if p_arg >= argc {
+                    return cli_usage()
+                }
+                gopkg_set_march(cli_arg(p_arg))
+            } else if s.starts_with("--march=") {
+                gopkg_set_march(str.slice(s, 8, s.len))
+            } else if s.starts_with("-march=") {
+                gopkg_set_march(str.slice(s, 7, s.len))
+            } else if s == "--no-cache" {
+                // accepted no-op for reproducibility parity
+            } else if s == "-o" {
+                p_arg += 1
+                if p_arg >= argc {
+                    return cli_usage()
+                }
+                pos_out = p_arg
+                has_o = true
+                cli_gopkg_dir_mode = !cli_ends_with_go(cli_arg(p_arg))
+            } else if s.len > 0 && s[0] == 45u8 {
+                return cli_usage()
+            } else if pos_in == 0 {
+                pos_in = p_arg
+            } else if !has_o && pos_out == 0 {
+                pos_out = p_arg
+            } else {
+                return cli_usage()
+            }
+            p_arg += 1
+        }
+        if pos_in == 0 || pos_out == 0 {
+            return cli_usage()
+        }
+        if !has_o && !cli_ends_with_go(cli_arg(pos_out)) && kgp_pkg_len > 0 {
+            cli_gopkg_dir_mode = true
+        }
+        let input_g: str = cli_arg(pos_in)
+        let out_g: str = cli_arg(pos_out)
+        if out_g == input_g {
+            return cli_usage()
+        }
+        cli_input_path = cli_arg(pos_in)
+        cli_target = pos_out
+        if cli_kept_count != 0 {
+            cli_target = cli_kept[pos_out - 1]
+        }
+        let builtin_g = cli_builtin_grammar()
+        if builtin_g.len > 0 {
+            return cli_loaded(cmd, backend, flag, builtin_g, input_g, out_g, "embedded table")
+        }
+        return cli_usage()
+    }
     if backend == "browser" && cmd == "build" && first < argc && cli_arg(first) == "-o" {
         first += 1
         output_index = first
