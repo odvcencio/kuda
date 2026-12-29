@@ -32,9 +32,11 @@
 
 ## Checklist
 
+<!-- Tick a line when it is true. A line about files this change does not touch is true. Leave a line open when the gate applies and you did not run it, and say why under Not verified. -->
+
 - [ ] `kuda run scripts/check_policy.kd -- origin/main` prints `check_policy: PASS`
-- [ ] `kuda fmt --check` passes on each `.kd` file changed
-- [ ] `kuda check kudac` and `kuda check kudac/standalone` pass
-- [ ] The compiler rebuilds itself to a fixed point, and its SHA-256 is under Evidence
+- [ ] `kuda fmt --check` passes on each `.kd` file this changes
+- [ ] `kuda check` passes on each package this changes
+- [ ] If this changes the compiler or its runtime: it rebuilds itself to a fixed point, and the SHA-256 is under Evidence
 - [ ] Docs under `docs/`, the READMEs and `CHANGELOG.md` match the change
 - [ ] The diff has no Go, Makefile or shell script, no built program or cache, and no host path
