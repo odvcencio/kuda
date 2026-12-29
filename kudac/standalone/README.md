@@ -108,6 +108,9 @@ func add(dst: []mut u16, delta: []u16) {
 }
 ```
 
+A typed argument must have the exact input type. Cast wider values explicitly.
+For example, use `math.bf16_bits(x as f32)` when `x` has type `f64`.
+
 In PTX maps, wrap each `u16` load directly in `math.bf16_from_bits` and
 each `u16` store expression in `math.bf16_bits`. FP32 slices can appear
 alongside packed slices. The count is in elements for both. A `u16` slice
