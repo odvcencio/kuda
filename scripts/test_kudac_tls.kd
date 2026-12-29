@@ -15,6 +15,7 @@ import (
     std.crypto
     std.ec
     std.https
+    std.pqc
     std.rsa
     std.sha512
     std.tls
@@ -2415,6 +2416,312 @@ func main() -> i32 uses /net:rw, /io/stdout:wo {
     report("DNS source IP+port+TXID validation (unit + loopback UDP)", dBuildRC == 0 && dRunRC == 0)
 }
 
+func plainRecord(kind: u8, payload: []u8) -> []u8 {
+    let start = used
+    assert(payload.len + 5 <= pool.len - start)
+    pool[start] = kind
+    pool[start + 1] = 3
+    pool[start + 2] = 3
+    pool[start + 3] = (payload.len >> 8) as u8
+    pool[start + 4] = (payload.len & 0xff) as u8
+    for i, b in payload {
+        pool[start + 5 + i] = b
+    }
+    used = start + 5 + payload.len
+    return pool[start..used]
+}
+
+func hybridBuildServerHello(group: usize, share: []u8) -> []u8 {
+    size = 0
+    put(b"\x02\x00\x00\x00\x03\x03")
+    put(hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+    put(b"\x00\x13\x03\x00")
+    let exts = size
+    put(b"\x00\x00")
+    // supported_versions: TLS 1.3
+    put(b"\x00\x2b\x00\x02\x03\x04")
+    // key_share
+    put(b"\x00\x33")
+    let eLen = size
+    put(b"\x00\x00")
+    let g1: u8 = (group >> 8) as u8
+    let g2: u8 = (group & 0xff) as u8
+    var gh: [4]u8 = [g1, g2, (share.len >> 8) as u8, (share.len & 0xff) as u8]
+    put(gh[..])
+    put(share)
+    close(eLen, 2)
+    close(exts, 2)
+    close(1, 3)
+    return msg[0..size]
+}
+
+func hybridParseClientShare(ch: []u8, wantGroup: usize, wantLen: usize) -> []u8 {
+    // ch is the full TLS record: 5B record header + 4B handshake header + body.
+    if ch.len < 9 + 2 + 32 + 1 {
+        return b""
+    }
+    var i: usize = 9 + 2 + 32
+    let sidLen = ch[i] as usize
+    i += 1 + sidLen
+    if i + 2 > ch.len {
+        return b""
+    }
+    let csLen = (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+    i += 2 + csLen
+    if i + 1 > ch.len {
+        return b""
+    }
+    let cmLen = ch[i] as usize
+    i += 1 + cmLen
+    if i + 2 > ch.len {
+        return b""
+    }
+    let extEnd = i + 2 + (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+    i += 2
+    while i + 4 <= extEnd && extEnd <= ch.len {
+        let eType = (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+        let eLen = (ch[i + 2] as usize) * 256 + (ch[i + 3] as usize)
+        i += 4
+        if eType == 51 && i + 2 <= extEnd {
+            let listEnd = i + 2 + (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+            var j = i + 2
+            while j + 4 <= listEnd && listEnd <= extEnd {
+                let g = (ch[j] as usize) * 256 + (ch[j + 1] as usize)
+                let sl = (ch[j + 2] as usize) * 256 + (ch[j + 3] as usize)
+                j += 4
+                if g == wantGroup && sl == wantLen && j + sl <= listEnd {
+                    return ch[j..j + sl]
+                }
+                j += sl
+            }
+        }
+        i += eLen
+    }
+    return b""
+}
+
+func hybridHasGroupInExt(ch: []u8, extType: usize, wantGroup: usize) -> bool {
+    if ch.len < 9 + 2 + 32 + 1 {
+        return false
+    }
+    var i: usize = 9 + 2 + 32
+    let sidLen = ch[i] as usize
+    i += 1 + sidLen
+    if i + 2 > ch.len {
+        return false
+    }
+    let csLen = (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+    i += 2 + csLen
+    if i + 1 > ch.len {
+        return false
+    }
+    let cmLen = ch[i] as usize
+    i += 1 + cmLen
+    if i + 2 > ch.len {
+        return false
+    }
+    let extEnd = i + 2 + (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+    i += 2
+    while i + 4 <= extEnd && extEnd <= ch.len {
+        let eType = (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+        let eLen = (ch[i + 2] as usize) * 256 + (ch[i + 3] as usize)
+        i += 4
+        if eType == extType && i + 2 <= extEnd {
+            let listEnd = i + 2 + (ch[i] as usize) * 256 + (ch[i + 1] as usize)
+            var j = i + 2
+            while j + 2 <= listEnd && listEnd <= extEnd {
+                let g = (ch[j] as usize) * 256 + (ch[j + 1] as usize)
+                if g == wantGroup {
+                    return true
+                }
+                j += 2
+            }
+        }
+        i += eLen
+    }
+    return false
+}
+
+func allZero(b: []u8) -> bool {
+    for x in b {
+        if x != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func hybridPq() uses /io/stdout:wo {
+    let mark = used
+    let rnd = copyOf(hex("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"))
+    let cXsk = copyOf(hex("303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"))
+    let cD = copyOf(hex("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f"))
+    let cZ = copyOf(hex("707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f"))
+    let sM = copyOf(hex("909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf"))
+    let sXsk = copyOf(hex("b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf"))
+    // 1. Dual-share ClientHello offers X25519MLKEM768 (0x11EC) + X25519 (0x001D).
+    let sr = tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, true)
+    let chDual = copyOf(tls.Pending(&conn))
+    tls.Sent(&mut conn)
+    let offeredHybrid = hybridParseClientShare(chDual, 0x11ec, 1216)
+    let offeredClassical = hybridParseClientShare(chDual, 0x001d, 32)
+    var refPk: [pqc.X25519MLKEM768_PK_BYTES]u8
+    var refSk: [pqc.X25519MLKEM768_SK_BYTES]u8
+    let refOk = pqc.X25519MlKem768KeyGenInternal(cD, cZ, cXsk, refPk[..], refSk[..])
+    report("X25519MLKEM768 dual ClientHello groups and shares match keygen KAT", sr.err == 0 && refOk && hybridHasGroupInExt(chDual, 10, 0x11ec) && hybridHasGroupInExt(chDual, 10, 0x001d) && offeredHybrid == refPk[..] && offeredClassical == refPk[1184..1216])
+    // 2. Full X25519MLKEM768 (0x11EC) TLS 1.3 handshake round-trip using raw 64B ss.
+    var sCt: [pqc.X25519MLKEM768_CT_BYTES]u8
+    var sSs: [pqc.X25519MLKEM768_SS_BYTES]u8
+    let encOk = pqc.X25519MlKem768EncapsInternal(offeredHybrid, sM, sXsk, sCt[..], sSs[..])
+    var cSs: [pqc.X25519MLKEM768_SS_BYTES]u8
+    let decOk = pqc.X25519MlKem768Decaps(refSk[..], sCt[..], cSs[..])
+    report("X25519MLKEM768 encaps/decaps raw 64B shared secret matches", encOk && decOk && sSs[..] == cSs[..])
+    fault = ""
+    crypto.Sha256Init(&mut sum)
+    note(chDual[5..chDual.len])
+    let sh = copyOf(hybridBuildServerHello(0x11ec, sCt[..]))
+    note(sh)
+    let shRes = raw(plainRecord(22, sh))
+    let hybridZeroized = allZero(conn.hybridSk[..]) && allZero(conn.private[..])
+    var hsHash = soFar()
+    var hsTraffic: [32]u8
+    assert(tls.HandshakeSecret(sSs[..], secret[..]))
+    assert(tls.ExpandLabel(secret[..], b"s hs traffic", hsHash[..], hsTraffic[..]))
+    arm(&mut server, hsTraffic[..])
+    assert(tls.ExpandLabel(secret[..], b"c hs traffic", hsHash[..], hsTraffic[..]))
+    arm(&mut peer, hsTraffic[..])
+    size = 0
+    message(8, hex("0000"))
+    certificates()
+    proof()
+    var mac: [32]u8
+    hsHash = soFar()
+    assert(tls.FinishedMac(server.secret[..], hsHash[..], mac[..]))
+    message(20, mac[..])
+    let flRes = record(22, msg[0..size], 0)
+    var finWant: [37]u8
+    finWant[0] = 20
+    finWant[3] = 32
+    finWant[36] = 22
+    hsHash = soFar()
+    assert(tls.FinishedMac(peer.secret[..], hsHash[..], finWant[4..36]))
+    var at: usize = 0
+    let finGot = fromClient(&mut at)
+    tls.Sent(&mut conn)
+    var master: [32]u8
+    var apFrom: [32]u8
+    assert(tls.MasterSecret(secret[..], master[..]) && tls.ExpandLabel(master[..], b"s ap traffic", hsHash[..], apFrom[..]))
+    arm(&mut server, apFrom[..])
+    let dataRes = record(23, b"post-quantum ok", 0)
+    report("X25519MLKEM768 TLS 1.3 handshake + Finished + app data", shRes.err == 0 && hybridZeroized && flRes.err == 0 && tls.IsOpen(&conn) && tls.NegotiatedGroup(&conn) == 0x11ec && tls.IsPostQuantum(&conn) && finGot == finWant[..] && dataRes.err == 0 && got("post-quantum ok"))
+    // 3. Dual ClientHello gracefully falls back to classical X25519 (0x001D).
+    let srFb = tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, true)
+    let chFb = copyOf(tls.Pending(&conn))
+    tls.Sent(&mut conn)
+    var sXpk: [32]u8
+    var sXss: [32]u8
+    assert(x25519.Public(sXpk[..], sXsk) && x25519.Shared(sXss[..], sXsk, offeredClassical))
+    crypto.Sha256Init(&mut sum)
+    note(chFb[5..chFb.len])
+    let shFb = copyOf(hybridBuildServerHello(0x001d, sXpk[..]))
+    note(shFb)
+    let shFbRes = raw(plainRecord(22, shFb))
+    let fbZeroized = allZero(conn.hybridSk[..]) && allZero(conn.private[..])
+    hsHash = soFar()
+    assert(tls.HandshakeSecret(sXss[..], secret[..]))
+    assert(tls.ExpandLabel(secret[..], b"s hs traffic", hsHash[..], hsTraffic[..]))
+    arm(&mut server, hsTraffic[..])
+    assert(tls.ExpandLabel(secret[..], b"c hs traffic", hsHash[..], hsTraffic[..]))
+    arm(&mut peer, hsTraffic[..])
+    size = 0
+    message(8, hex("0000"))
+    certificates()
+    proof()
+    hsHash = soFar()
+    assert(tls.FinishedMac(server.secret[..], hsHash[..], mac[..]))
+    message(20, mac[..])
+    let flFbRes = record(22, msg[0..size], 0)
+    tls.Sent(&mut conn)
+    report("X25519MLKEM768 dual ClientHello falls back cleanly to X25519", srFb.err == 0 && shFbRes.err == 0 && fbZeroized && flFbRes.err == 0 && tls.IsOpen(&conn) && tls.NegotiatedGroup(&conn) == 0x001d && !tls.IsPostQuantum(&conn))
+    // 4. Strict hybrid mode omits X25519 and refuses classical downgrade.
+    let srSt = tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, false)
+    let chSt = copyOf(tls.Pending(&conn))
+    tls.Sent(&mut conn)
+    let stNoClassical = !hybridHasGroupInExt(chSt, 10, 0x001d) && hybridParseClientShare(chSt, 0x001d, 32).len == 0 && hybridParseClientShare(chSt, 0x11ec, 1216) == refPk[..]
+    let downRes = raw(plainRecord(22, shFb))
+    report("X25519MLKEM768 strict mode omits X25519 and rejects downgrade", srSt.err == 0 && stNoClassical && tlsName(downRes) == "KeyShare" && allZero(conn.hybridSk[..]) && allZero(conn.private[..]))
+    // 5. Classical Start rejects unsolicited X25519MLKEM768 ServerHello.
+    assert(tls.Start(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk).err == 0)
+    tls.Sent(&mut conn)
+    let unsolRes = raw(plainRecord(22, sh))
+    report("classical Start rejects unsolicited 0x11EC key_share", tlsName(unsolRes) == "KeyShare")
+    // 6. Wrong-length 0x11EC key_share rejected (1119 B and 1121 B).
+    var bigShare: [1121]u8
+    for i in 0..1120 {
+        bigShare[i] = sCt[i]
+    }
+    assert(tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, false).err == 0)
+    tls.Sent(&mut conn)
+    let shortRes = raw(plainRecord(22, hybridBuildServerHello(0x11ec, sCt[0..1119])))
+    assert(tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, false).err == 0)
+    tls.Sent(&mut conn)
+    let longRes = raw(plainRecord(22, hybridBuildServerHello(0x11ec, bigShare[..])))
+    report("X25519MLKEM768 rejects truncated and oversized shares", tlsName(shortRes) == "KeyShare" && tlsName(longRes) == "KeyShare")
+    // 7. Small-order (all-zero) X25519 half inside 0x11EC share fails closed.
+    var smallOrdCt: [1120]u8
+    for i in 0..1088 {
+        smallOrdCt[i] = sCt[i]
+    }
+    assert(tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, false).err == 0)
+    tls.Sent(&mut conn)
+    let smallRes = raw(plainRecord(22, hybridBuildServerHello(0x11ec, smallOrdCt[..])))
+    report("X25519MLKEM768 rejects small-order X25519 half and wipes secrets", tlsName(smallRes) == "KeyShare" && allZero(conn.hybridSk[..]) && allZero(conn.private[..]))
+    // 8. Corrupted ML-KEM-768 ciphertext half fails closed via implicit rejection.
+    var badMlCt: [1120]u8
+    for i in 0..1120 {
+        badMlCt[i] = sCt[i]
+    }
+    badMlCt[42] ^= 1
+    assert(tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD, cZ, false).err == 0)
+    let chBad = copyOf(tls.Pending(&conn))
+    tls.Sent(&mut conn)
+    crypto.Sha256Init(&mut sum)
+    note(chBad[5..chBad.len])
+    let shBad = copyOf(hybridBuildServerHello(0x11ec, badMlCt[..]))
+    note(shBad)
+    assert(raw(plainRecord(22, shBad)).err == 0)
+    hsHash = soFar()
+    // Server believes unmodified sSs; client implicitly rejected badMlCt to a different secret.
+    assert(tls.HandshakeSecret(sSs[..], secret[..]))
+    assert(tls.ExpandLabel(secret[..], b"s hs traffic", hsHash[..], hsTraffic[..]))
+    arm(&mut server, hsTraffic[..])
+    assert(tls.ExpandLabel(secret[..], b"c hs traffic", hsHash[..], hsTraffic[..]))
+    arm(&mut peer, hsTraffic[..])
+    size = 0
+    message(8, hex("0000"))
+    certificates()
+    proof()
+    hsHash = soFar()
+    assert(tls.FinishedMac(server.secret[..], hsHash[..], mac[..]))
+    message(20, mac[..])
+    let badFinRes = record(22, msg[0..size], 0)
+    report("X25519MLKEM768 rejects corrupted ML-KEM ciphertext", tlsName(badFinRes) == "BadRecord" && !tls.IsOpen(&conn))
+    // 9. Bad seed lengths fail closed with Random.
+    let badSeed = tls.StartHybrid(&mut conn, b"kuda.test", store.bytes(), seconds(), rnd, cXsk, cD[0..31], cZ, true)
+    report("X25519MLKEM768 rejects short seed with Random", match badSeed {
+        tls.TlsErr.Random => true,
+        _ => false,
+    })
+    // 10. Raw 64B hybrid secret matches draft-ietf-tls-ecdhe-mlkem (not SHA3-256 pre-hashed).
+    var hashed32: [32]u8
+    var hsRaw: [32]u8
+    var hsHashed: [32]u8
+    assert(pqc.HybridCombineSha3256(sSs[..], hashed32[..]))
+    assert(tls.HandshakeSecret(sSs[..], hsRaw[..]) && tls.HandshakeSecret(hashed32[..], hsHashed[..]))
+    report("X25519MLKEM768 HandshakeSecret uses raw 64B concatenation", hsRaw[..] != hsHashed[..])
+    used = mark
+}
+
 func suite() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     store = cat(pem(rootCert), pem(rsaRootCert))
     curve25519()
@@ -2433,6 +2740,7 @@ func suite() uses /net:rw, /fs:rw, /clock:ro, /proc:exec, /io/stdout:wo {
     loopback()
     building()
     hardening()
+    hybridPq()
 }
 
 func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
