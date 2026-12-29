@@ -2919,7 +2919,7 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path:
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` records every non-test `.kd` file belonging to the package by normalized relative path (relative to `src/` when that directory exists, otherwise relative to the package root), excluding nested sub-packages with their own `kuda.toml` and ignored build/cache directories (`.git`, `.kuda`, `.k8d`, `.cache`, `dist`):
 
 ```text
 $ ./bin/kuda lock app
