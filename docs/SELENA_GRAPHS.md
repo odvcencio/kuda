@@ -135,6 +135,79 @@ shader slice. A graph can contain up to 64 passes. The graph source is
 limited to 128 KiB, and the CLI reads the graph and its shaders into a
 shared 6 MiB source buffer.
 
+## Open a graph in a browser
+
+Save this graph as `sky.sel`.
+
+```selena
+graph Sky(size: uvec2) {
+    uniform view: paint
+    pass show = render paint(view) -> color(swapchain)
+}
+```
+
+Put `paint.sel` beside it.
+
+```selena
+material Sky kind screen {
+    surface(screen) -> color { return vec3(0.12, 0.45, 0.72) }
+}
+```
+
+```sh
+kuda build --target=webgpu -o sky.html sky.sel
+```
+
+Open the new file in a browser with WebGPU and hardware acceleration.
+If the browser blocks WebGPU on local files, serve the file over HTTPS
+or localhost. The page embeds the linked graph, WGSL, data and player.
+It needs no network requests. Kuda compiles the
+[player](../stdlib/selena/browser/player.kd) with its browser backend.
+
+For a mesh or simulation, add `--assets directory`. The compiler reads
+only files named by the graph. Use little-endian binary blocks.
+
+| File | Contents |
+| --- | --- |
+| `vertices.bin` | Eight `f32` values per vertex for position, normal and UV. Omit it if a compute pass supplies every vertex buffer. |
+| `indices.bin` | Three `u32` indices per triangle for indexed draws |
+| `<name>.bin` | A required block for each `upload`. An optional override for a uniform, history or feedback buffer. Each block has the declared byte size. |
+
+A render uniform starts with identity transforms and the shader defaults
+unless you supply an override. The page keeps storage and feedback on
+the GPU. This target currently rejects external textures.
+
+### Animate a view
+
+Add `--motion motion.kd` to compile a numeric Kuda file to WebAssembly.
+The graph needs a uniform named `view`. Kuda checks the following signature
+and the exported memory when it builds the page.
+
+```kd
+func Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool
+```
+
+The function gets elapsed seconds, rotation in radians, a zoom factor
+and the same mutable block on each frame. Start with the layout of
+`view`, as listed by `kuda selena --plan paint.sel`. Return false to stop
+on an invalid block. Drag to turn, scroll to zoom and use Reset to return
+to time zero. With focus on the picture, use Space, the arrow keys,
+plus, minus and Home. The page starts paused for reduced motion.
+
+Append `?paused&size=1024` to inspect the first frame at a fixed resolution.
+Otherwise, the square canvas follows the display scale up to the graph's
+`maxSide`. Use `?count=8` for a graph with conditional passes. The default
+of zero skips those passes and uses their fallback buffers.
+
+The player compiles pipelines asynchronously and records reusable WebGPU
+render bundles. It keeps the mesh, pipelines, buffers and fixed targets
+across frames and rebuilds size-dependent views on resize. At most three
+frames can await completion. A full queue delays the next animation frame
+and preserves the latest input. Only a current canvas texture is presented.
+The same Selena bounds kernel checks indirect arguments on both platforms.
+Use zero for the first instance on adapters without
+[`indirect-first-instance`](https://www.w3.org/TR/webgpu/#indirect-first-instance).
+
 ## Run a graph on Metal
 
 To render a [cloisonné brooch](../examples/selena/metal/main.kd) on
