@@ -1095,15 +1095,19 @@ func hangUp(c: &mut Client) uses /net:rw, /clock:ro {
     }
 }
 
+func resetHead(c: &mut Client) {
+    c.status = 0
+    c.headEnd = 0
+}
+
 func openDo(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8, roots: []u8, address: str) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    resetHead(c)
     if !validMethod(method) || !validateExtraHeaders(extra_headers) {
         fail HttpErr.Head
     }
     if !setUrl(c, url) {
         fail HttpErr.Url
     }
-    c.status = 0
-    c.headEnd = 0
     c.dialNs = 0
     c.handshakeNs = 0
     var curMethod = method
@@ -1131,6 +1135,8 @@ func openDo(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_bo
                 curBody = b""
             }
             hangUp(c)
+            // A failed next hop must not expose the redirect's headers.
+            resetHead(c)
             continue
         }
         if same(curMethod, b"HEAD") || h.status == 204 || h.status == 304 || (h.hasLength && h.length == 0) {
@@ -1179,6 +1185,7 @@ func DoFrom(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_bo
 // Do sends a custom HTTPS request verified against the system trust store and
 // returns the HTTP status code without failing on non-200 responses.
 func Do(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    resetHead(c)
     let roots = x509.SystemRoots()?
     defer fs.munmap(roots)
     return DoFrom(c, method, url, extra_headers, req_body, roots, "")?
@@ -1204,6 +1211,7 @@ func GetFrom(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (H
 // result is the length of the body if the server says it, and 0 if not. Then
 // call Read until it returns 0, and Close.
 func Get(c: &mut Client, url: []u8) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    resetHead(c)
     let roots = x509.SystemRoots()?
     defer fs.munmap(roots)
     return GetFrom(c, url, roots, "")?
@@ -1213,6 +1221,8 @@ func Get(c: &mut Client, url: []u8) -> usize ! (HttpErr | tls.TlsErr | x509.Cert
 func byte(c: &mut Client) -> u8 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /clock:ro {
     if c.at == c.end {
         c.at = 0
+        // A chunk refill replaces the buffer that held the response head.
+        c.headEnd = 0
         c.end = tls.Read(&mut c.conn, c.fd, c.buf[..])?
         if c.end == 0 {
             fail HttpErr.Body
@@ -1341,7 +1351,8 @@ func Host(c: &Client) -> []u8 {
 // ResponseHeader returns the trimmed value of the first header matching `name`
 // (ASCII case-insensitive) from the latest response head stored in `c.buf`,
 // or an empty slice if absent or unavailable. Zero heap allocation. Call before
-// reading a chunked body, which may reuse `c.buf` after initial buffered bytes.
+// reading a chunked body. The slice borrows the buffer until the next
+// request or chunk refill.
 func ResponseHeader(c: &Client, name: []u8) -> []u8 {
     if c.headEnd < 2 || c.headEnd > c.buf.len || name.len == 0 {
         return b""
