@@ -1,0 +1,1222 @@
+pkg main
+
+// The expressions of the builder. See mir_build.kd.
+func mirValue(want: usize) -> !Node {
+    return mirLoad(mirExpr(want, 1)?)
+}
+
+// The counterpart of coerce.
+func mirCoerce(x: Node, wanted: usize) -> !Node {
+    if x.ty == wanted {
+        return x
+    }
+    if types[x.ty].kind == Result && types[wanted].kind == Result {
+        return mirWiden(x, wanted)?
+    }
+    if view(wanted) {
+        if types[x.ty].kind == Array {
+            if x.kind != NPlace {
+                fail mirNo("an array that is not in memory")
+            }
+            return Node.{ kind: NPair, ty: wanted, a: mirAddress(x), b: mirNumberOf(types[x.ty].length) }
+        }
+        var y = x
+        y.ty = wanted
+        return y
+    }
+    if block(wanted) || block(x.ty) || wanted == Void || x.ty == Void {
+        fail mirNo("a conversion of a block")
+    }
+    return mirPlain(mirConvert(mirScalar(x), x.ty, wanted), wanted)
+}
+
+// A copy of a result with a wider set of errors.
+func mirWiden(x: Node, wanted: usize) -> !Node {
+    if x.kind != NPlace {
+        fail mirNo("a result that is not in memory")
+    }
+    let at = mirSlot(types[wanted].size)
+    let y = mirInSlot(at, wanted)
+    mirClear(y.a, 0, types[wanted].size)
+    mirMove(y, x, types[x.ty].size)
+    if numbersEnterSet(types[x.ty].length, types[wanted].length) {
+        mirKeepNumber(mirLoadFrom(y.a, 0, I32), pos - 1)
+    }
+    return y
+}
+
+func mirAtom(want: usize) -> !Node {
+    let first = pos
+    held = 0
+    let x = mirPrimary(want)?
+    if pos != first + 1 && mark(first) != "*" && mark(first) != "(" && mark(first) != "@" {
+        held = 0
+    }
+    return x
+}
+
+func mirExpr(want: usize, minPrec: usize) -> !Node {
+    var x = mirAtom(want)?
+    while tokens[pos].kind < 3 {
+        if mirHalted {
+            fail 1
+        }
+        if take(".") {
+            let call = tokens[pos + 1].word == "("
+            x = mirMember(x)?
+            if call {
+                held = 0
+            }
+            continue
+        }
+        if take("[") {
+            let base = mirIndirect(x)
+            if lanes(base.ty) {
+                fail mirNo("a vector")
+            }
+            if base.ty != x.ty && !view(base.ty) && types[base.ty].kind != Array {
+                var y = base
+                y.ty = compound(Array, base.ty, spanned(x.ty))
+                x = mirSubscript(y)?
+            } else {
+                x = mirSubscript(base)?
+            }
+            continue
+        }
+        if take("?") {
+            x = mirPropagate(x)?
+            continue
+        }
+        if minPrec <= 12 && take("as") {
+            x = mirCast(x)?
+            continue
+        }
+        if minPrec == 1 && take("??") {
+            x = mirOtherwise(x)?
+            held = 0
+            continue
+        }
+        let op = word()
+        let prec = priority(op)
+        if prec < minPrec || (tokens[pos].line != tokens[pos - 1].line && storesThrough()) {
+            break
+        }
+        let at = pos
+        pos += 1
+        x = mirLoad(x)
+        let t = x.ty
+        if types[t].kind == Optional && (op == "==" || op == "!=") && take("none") {
+            x = mirPresent(x, op == "!=")?
+            held = 0
+            continue
+        }
+        if lanes(t) || types[t].kind == Matrix4 {
+            fail mirNo("a vector")
+        }
+        if op == "&&" || op == "||" {
+            let c = mirTest(x)
+            if op == "&&" {
+                mirOpen(c.a)
+                let d = mirTest(mirExpr(Bool, prec + 1)?)
+                x = Node.{ kind: NCond, ty: Bool, a: d.a, b: mirJoined(d.b, c.b) }
+            } else {
+                mirOpen(c.b)
+                let d = mirTest(mirExpr(Bool, prec + 1)?)
+                x = Node.{ kind: NCond, ty: Bool, a: mirJoined(d.a, c.a), b: d.b }
+            }
+            continue
+        }
+        if !block(t) {
+            x = mirPlain(mirScalar(x), t)
+        }
+        let y = mirLoad(mirExpr(t, prec + 1)?)
+        x = mirOperated(t, op, at, x, y)?
+    }
+    return x
+}
+
+func mirCast(from: Node) -> !Node {
+    let pointer = is("*")
+    let dest = readType()
+    var x = mirLoad(from)
+    let t = x.ty
+    if t == dest {
+        return x
+    }
+    if view(t) && view(dest) {
+        x.ty = dest
+        return x
+    }
+    if block(t) || block(dest) || t == Void || dest == Void {
+        fail mirNo("a cast of a block")
+    }
+    let y = mirConvert(mirScalar(x), t, dest)
+    if pointer {
+        return mirPlain(y, spanning(pos - 1, t, dest))
+    }
+    return mirPlain(y, dest)
+}
+
+// Combine x and y, which have been loaded, with the operator at token at.
+// The counterpart of combine.
+func mirOperated(t: usize, op: str, at: usize, x: Node, y: Node) -> !Node {
+    if view(t) {
+        if !view(y.ty) {
+            fail mirNo("text and another value")
+        }
+        let same = mirSameText(mirPairOf(x), mirPairOf(y), strideShift(t))
+        if op == "!=" {
+            return Node.{ kind: NCond, ty: Bool, a: same.b, b: same.a }
+        }
+        return same
+    }
+    if block(t) || block(y.ty) || t == Void || y.ty == Void {
+        fail mirNo("an operator on a block")
+    }
+    var a = mirScalar(x)
+    var b = mirScalar(y)
+    let common = arithmeticType(t, y.ty)
+    if floating(common) {
+        a = mirConvert(a, t, common)
+        b = mirConvert(b, y.ty, common)
+        let rel = condition(op, false)
+        if rel != 0 {
+            let i = mirMake(MFcmp, Bool, a, b)
+            insts[i].s = rel
+            return mirPlain(i, Bool)
+        }
+        let code: usize = match op {
+            "+" => MAdd,
+            "-" => MSub,
+            "*" => MMul,
+            "/" => MDiv,
+            _ => 0,
+        }
+        if code == 0 {
+            fail mirNo("an operator on floating-point values")
+        }
+        return mirPlain(mirMake(code, common, a, b), common)
+    }
+    let rel = condition(op, signed(t))
+    if rel != 0 {
+        return mirPlain(mirCompare(rel, a, b), Bool)
+    }
+    let ty = mirType(t)
+    if op == "/" || op == "%" {
+        if insts[b].op != MConst || insts[b].n == 0 {
+            if !mirProven(at) {
+                mirCheckThat(DivideFault, b, 0, at)
+            }
+        }
+        if op == "/" {
+            return mirPlain(mirArithmetic(MDiv, ty, a, b), t)
+        }
+        return mirPlain(mirArithmetic(MRem, ty, a, b), t)
+    }
+    let code: usize = match op {
+        "+" => MAdd,
+        "-" => MSub,
+        "*" => MMul,
+        "&" => MAnd,
+        "|" => MOr,
+        "^" => MXor,
+        "<<" => MShl,
+        ">>" => MShr,
+        _ => 0,
+    }
+    if code == 0 {
+        fail mirNo("an operator")
+    }
+    return mirPlain(mirArithmetic(code, ty, a, b), t)
+}
+
+// Equal lengths, then equal bytes. A literal of at most 32 bytes is compared
+// in words, the last of which can overlap the one before it.
+func mirSameText(left: Node, right: Node, shift: usize) -> Node {
+    var x = left
+    var y = right
+    if insts[x.a].op == MText && insts[x.b].op == MConst {
+        x = right
+        y = left
+    }
+    let c = mirTest(mirPlain(mirCompare(4, x.b, y.b), Bool))
+    mirOpen(c.a)
+    var out = c.b
+    if insts[y.a].op != MText || insts[y.b].op != MConst || insts[y.b].n > 32 || shift != 0 {
+        var n = y.b
+        if shift != 0 {
+            n = mirArithmetic(MShl, U64, n, mirNumberOf(shift))
+        }
+        let i = mirMake(MSame, Bool, x.a, y.a)
+        insts[i].c = n
+        let d = mirTest(mirPlain(i, Bool))
+        return Node.{ kind: NCond, ty: Bool, a: d.a, b: mirJoined(d.b, out) }
+    }
+    let data = texts[insts[y.a].n].data.bytes()
+    let size = insts[y.b].n
+    if size > data.len {
+        mirStop("a literal with another length")
+    }
+    var p: usize = 0
+    while p < size && !mirHalted {
+        let left = size - p
+        var step: usize = 1
+        var ty = Byte
+        if left >= 8 || size >= 8 {
+            step = 8
+            ty = U64
+        } else if left >= 4 || size >= 4 {
+            step = 4
+            ty = U32
+        } else if left >= 2 {
+            step = 2
+            ty = U16
+        }
+        if step > left {
+            p = size - step
+        }
+        let part = mirLoadFrom(x.a, p, ty)
+        let d = mirTest(mirPlain(mirCompare(4, part, mirNumberOf(little(data, p, step))), Bool))
+        out = mirJoined(d.b, out)
+        mirOpen(d.a)
+        p += step
+    }
+    return Node.{ kind: NCond, ty: Bool, a: mirEnd(MJump, 0), b: out }
+}
+
+func mirIndirect(x: Node) -> Node {
+    if types[x.ty].kind != Ref {
+        return x
+    }
+    let p = mirScalar(x)
+    held = through(x.ty)
+    return mirMemory(p, 0, types[x.ty].elem)
+}
+
+// The address of element i of a sequence.
+func mirElement(base: usize, i: usize, stride: usize) -> usize {
+    if insts[i].op == MConst {
+        return mirAddress(mirMemory(base, insts[i].n * stride, Void))
+    }
+    let k = power(stride)
+    if k < 4 {
+        let x = mirMake(MAddr, MirPtr, base, i)
+        insts[x].s = k
+        return x
+    }
+    return mirMake(MAddr, MirPtr, base, mirArithmetic(MMul, U64, i, mirNumberOf(stride)))
+}
+
+func mirSubscript(x: Node) -> !Node {
+    let t = x.ty
+    if !view(t) && types[t].kind != Array {
+        fail mirNo("an index into another value")
+    }
+    let by = elementsOf(t)
+    let at = pos - 1
+    let item = types[t].elem
+    let stride = types[item].size
+    var base: usize = 0
+    var limit: usize = 0
+    if view(t) {
+        let s = mirPairOf(x)
+        base = s.a
+        limit = s.b
+    } else {
+        if x.kind != NPlace {
+            fail mirNo("an array that is not in memory")
+        }
+        base = mirAddress(x)
+        limit = mirNumberOf(types[t].length)
+    }
+    var i = mirNumberOf(0)
+    if !is("..") {
+        i = mirScalar(mirValue(U64)?)
+    }
+    if take("..") {
+        var top = limit
+        if !is("]") {
+            top = mirScalar(mirValue(U64)?)
+            mirWithin(SliceFault, top, limit, at)
+        }
+        need("]")
+        if !mirIs(i, 0) {
+            mirWithin(SliceFault, i, top, at)
+        }
+        let size = mirMinus(top, i)
+        let start = mirElement(base, i, stride)
+        held = by
+        return Node.{ kind: NPair, ty: sliceType(item, !readOnly()), a: start, b: size }
+    }
+    need("]")
+    if !mirProven(at) && !(insts[i].op == MConst && insts[limit].op == MConst && insts[i].n < insts[limit].n) {
+        mirCheckThat(IndexFault, i, limit, at)
+    }
+    held = by
+    if insts[i].op == MConst && signed32(insts[i].n * stride) {
+        // The offset can still grow by that of a field.
+        return mirMemory(base, insts[i].n * stride, item)
+    }
+    return mirMemory(mirElement(base, i, stride), 0, item)
+}
+
+func mirMinus(a: usize, b: usize) -> usize {
+    if mirIs(b, 0) {
+        return a
+    }
+    return mirArithmetic(MSub, U64, a, b)
+}
+
+// a is at most b.
+func mirWithin(kind: usize, a: usize, b: usize, at: usize) {
+    if insts[a].op == MConst && insts[b].op == MConst && insts[a].n <= insts[b].n || a == b {
+        return
+    }
+    mirCheckThat(kind, a, b, at)
+}
+
+// The result of an operation that can fail: leave with the error, or go on
+// with the value.
+func mirPropagate(x: Node) -> !Node {
+    let t = x.ty
+    let ret = funcs[currentFn].result
+    if x.kind != NPlace || mirInside.depth != 0 {
+        fail mirNo("? here")
+    }
+    let code = mirLoadFrom(x.a, x.n, I32)
+    let ok = mirTest(mirPlain(mirCompare(4, code, mirNumberOf(0)), Bool))
+    mirOpen(ok.b)
+    let out = mirLeaf(MOut, MirPtr, 0)
+    let from = types[t].length
+    let any = types[ret].length == 0 && isTest[funcs[currentFn].decl]
+    if (typed(t) || typed(ret)) && errorSets[from].data != 0 && !any {
+        mirMove(mirMemory(out, 0, Void), x, 8 + align(errorSets[from].data, 8))
+    } else {
+        if (typed(t) || typed(ret)) && numbersEnterSet(from, types[ret].length) {
+            mirKeepNumber(code, pos - 1)
+        }
+        mirStoreTo(out, 0, I32, code)
+    }
+    mirCleanup(0)?
+    mirMake(MRet, Void, 0, 0)
+    mirOpen(ok.a)
+    return mirPart(x, 8, types[t].elem)
+}
+
+// The part of the place x at offset n.
+func mirPart(x: Node, n: usize, t: usize) -> Node {
+    var y = x
+    y.n += n
+    y.ty = t
+    return y
+}
+
+// An optional holds a value or is `none`.
+func mirPresent(x: Node, present: bool) -> !Node {
+    if x.kind != NPlace {
+        fail mirNo("an optional that is not in memory")
+    }
+    let tag = mirLoadFrom(x.a, x.n, U64)
+    if present {
+        return mirPlain(mirCompare(5, tag, mirNumberOf(0)), Bool)
+    }
+    return mirPlain(mirCompare(4, tag, mirNumberOf(0)), Bool)
+}
+
+// `x ?? y` and `x.unwrap_or(y)`.
+func mirOtherwise(x: Node) -> !Node {
+    let element = types[x.ty].elem
+    if x.kind != NPlace {
+        fail mirNo("a result that is not in memory")
+    }
+    let tag = mirLoadFrom(x.a, x.n, U32)
+    var c = mirTest(mirPlain(mirCompare(5, tag, mirNumberOf(0)), Bool))
+    if types[x.ty].kind == Result {
+        c = Node.{ kind: NCond, ty: Bool, a: c.b, b: c.a }
+    }
+    let used = mirVarCount
+    let home = mirHomeOf(element)
+    mirOpen(c.a)
+    mirKeep(home, mirPart(x, 8, element), element)?
+    let done = mirEnd(MJump, 0)
+    mirOpen(c.b)
+    mirKeep(home, mirCoerce(mirValue(element)?, element)?, element)?
+    mirMeet(done)
+    let y = mirKept(home, element)
+    mirVarCount = used
+    return y
+}
+
+// A variable for the value of an expression with branches. A block is kept
+// by its address.
+func mirHomeOf(t: usize) -> usize {
+    if block(t) && !view(t) {
+        return mirVariable(MirPtr)
+    }
+    if types[t].size == 0 {
+        return 0
+    }
+    return mirHome(t, false) - VarHome
+}
+
+func mirKeep(home: usize, x: Node, t: usize) -> !void {
+    if types[t].size == 0 {
+        return
+    }
+    if block(t) && !view(t) {
+        if x.kind != NPlace {
+            fail mirNo("a block that is not in memory")
+        }
+        mirWrite(home, mirAddress(x))
+        return
+    }
+    mirPut(mirAt(VarHome + home, t), x, t)
+}
+
+func mirKept(home: usize, t: usize) -> Node {
+    if types[t].size == 0 {
+        return Node.{ ty: t }
+    }
+    if block(t) && !view(t) {
+        return mirMemory(mirRead(home), 0, t)
+    }
+    return mirLoad(mirAt(VarHome + home, t))
+}
+
+// --- Members ---
+func mirMember(from: Node) -> !Node {
+    if types[from.ty].kind == Enum && is("{") {
+        fail mirNo("an enum value with data")
+    }
+    let name = ident()
+    if !is("(") {
+        return mirProperty(from, name)?
+    }
+    let t = from.ty
+    let k = types[t].kind
+    if t == U64 && name == "as_u64" {
+        need("(")
+        need(")")
+        return mirLoad(from)
+    }
+    if k == Optional && (name == "is_some" || name == "is_none") {
+        need("(")
+        need(")")
+        return mirPresent(from, name == "is_some")?
+    }
+    if (k == Optional || k == Result) && name == "unwrap_or" {
+        need("(")
+        let x = mirOtherwise(from)?
+        need(")")
+        return x
+    }
+    if t == String && name == "trim" {
+        return mirInvoke(lookup(systemNS, "str_trim"), from, String, 0)?
+    }
+    if view(t) && (name == "contains" || name == "starts_with" || name == "ends_with") {
+        return mirInvoke(lookup(systemNS, join("str", "_", name)), from, String, 0)?
+    }
+    if (name == "bytes" || name == "as_str" || name == "as_bytes") && view(t) {
+        need("(")
+        need(")")
+        var x = mirLoad(from)
+        x.ty = compound(View, Byte, 0)
+        if name == "as_str" {
+            x.ty = String
+        }
+        return x
+    }
+    var x = from
+    var d = method(x.ty, name)
+    if d == 0 {
+        x = mirIndirect(x)
+        d = method(x.ty, name)
+    }
+    if d == 0 {
+        fail mirNo("a method")
+    }
+    return mirInvoke(d, x, x.ty, 0)?
+}
+
+func mirProperty(from: Node, name: str) -> !Node {
+    let x = mirIndirect(from)
+    let t = x.ty
+    if lanes(t) || types[t].kind == Matrix4 {
+        fail mirNo("a vector")
+    }
+    if name == "len" {
+        if view(t) {
+            if x.kind == NPlace {
+                return mirPlain(mirLoadFrom(x.a, x.n + 8, U64), U64)
+            }
+            return mirPlain(mirPairOf(x).b, U64)
+        }
+        if types[t].kind == Array {
+            return mirPlain(mirNumberOf(types[t].length), U64)
+        }
+    }
+    if x.kind != NPlace {
+        fail mirNo("a field of a value that is not in memory")
+    }
+    if types[t].kind == Optional {
+        if name == "val" {
+            return mirPart(x, 8, types[t].elem)
+        }
+        return mirPart(x, 0, Bool)
+    }
+    if types[t].kind == Result {
+        if name == "val" {
+            return mirPart(x, 8, types[t].elem)
+        }
+        if typed(t) {
+            typedNumber()
+        }
+        return mirPart(x, 0, I32)
+    }
+    let m = field(t, name)
+    return mirPart(x, members[m].offset, members[m].ty)
+}
+
+// --- Operands ---
+func mirPrimary(want: usize) -> !Node {
+    let k = tokens[pos].kind
+    if take("@") {
+        return mirIntrinsic()?
+    }
+    if k == 2 {
+        if tokens[pos + 1].word == "as" {
+            return mirNumeral(0)
+        }
+        return mirNumeral(want)
+    }
+    if k == 3 || k == 4 {
+        let x = mirLiteral(word().bytes(), String)
+        pos += 1
+        if k == 4 {
+            return mirPart(x, 0, compound(View, Byte, 0))
+        }
+        return x
+    }
+    if take("[") {
+        return mirList(want)?
+    }
+    if take(".") {
+        let at = pos
+        return mirPlain(mirNumberOf(variant(types[want].decl, ident(), at)), want)
+    }
+    if take("true") {
+        return mirPlain(mirNumberOf(1), Bool)
+    }
+    if take("false") {
+        return mirPlain(mirNumberOf(0), Bool)
+    }
+    if take("(") {
+        var inner = want
+        if mark(tokens[pos - 1].mate + 1) == "as" {
+            inner = 0
+        }
+        let x = mirExpr(inner, 1)?
+        need(")")
+        return x
+    }
+    if take("none") {
+        let x = mirInSlot(mirSlot(types[want].size), want)
+        mirClear(x.a, 0, types[want].size)
+        return x
+    }
+    if is("some") && tokens[pos + 1].word == "(" {
+        pos += 2
+        let inner = mirValue(types[want].elem)?
+        need(")")
+        var t = want
+        if types[t].kind != Optional {
+            t = compound(Optional, inner.ty, 0)
+        }
+        let elem = types[t].elem
+        let y = mirCoerce(inner, elem)?
+        let x = mirInSlot(mirSlot(types[t].size), t)
+        mirPut(mirMemory(x.a, 8, elem), y, elem)
+        mirStoreTo(x.a, 0, U64, mirNumberOf(1))
+        return x
+    }
+    if take("match") {
+        return mirMatch(want)?
+    }
+    if take("&") {
+        let writes = take("mut")
+        let x = mirExpr(0, 13)?
+        let p = mirReference(x)?
+        return mirPlain(p, refType(x.ty, writes))
+    }
+    if take("*") {
+        let x = mirExpr(0, 13)?
+        return mirIndirect(x)
+    }
+    if is("<-") || is("chan") {
+        fail mirNo("a channel")
+    }
+    if is("-") || is("!") || is("~") || is("+") {
+        return mirUnary(want)?
+    }
+    return mirNamed(want)?
+}
+
+// The address of x for a reference. A value that is not in memory gets a slot.
+func mirReference(x: Node) -> !usize {
+    if x.kind == NPlace {
+        return mirAddress(x)
+    }
+    if x.kind == NVar {
+        fail mirNo("the address of a variable")
+    }
+    let at = mirSlot(types[x.ty].size)
+    let base = mirLeaf(MFrame, MirPtr, at)
+    mirPut(mirMemory(base, 0, x.ty), x, x.ty)
+    return base
+}
+
+func mirUnary(want: usize) -> !Node {
+    let op = word()
+    pos += 1
+    if op == "-" && tokens[pos].kind == 2 {
+        negatedAt = pos
+    }
+    let from = mirExpr(want, 13)?
+    let t = from.ty
+    if block(t) || t == Void {
+        fail mirNo("a vector")
+    }
+    if op == "!" {
+        if from.kind == NCond {
+            return Node.{ kind: NCond, ty: Bool, a: from.b, b: from.a }
+        }
+        return mirPlain(mirCompare(4, mirScalar(from), mirNumberOf(0)), Bool)
+    }
+    let x = mirScalar(from)
+    let ty = mirType(t)
+    if op == "+" {
+        return mirPlain(x, t)
+    }
+    if ty < Byte || ty > F64 {
+        fail mirNo("a sign before this value")
+    }
+    if insts[x].op == MConst && !floating(ty) {
+        if op == "-" {
+            return mirPlain(mirNumberOf(narrowed(0 - insts[x].n, ty)), t)
+        }
+        return mirPlain(mirNumberOf(narrowed(~insts[x].n, ty)), t)
+    }
+    if op == "-" {
+        return mirPlain(mirMake(MNeg, ty, x, 0), t)
+    }
+    if floating(ty) {
+        fail mirNo("~ on a floating-point value")
+    }
+    return mirPlain(mirMake(MNot, ty, x, 0), t)
+}
+
+func mirLiteral(data: []u8, t: usize) -> Node {
+    return Node.{ kind: NPair, ty: t, a: mirLeaf(MText, MirPtr, intern(data)), b: mirNumberOf(data.len) }
+}
+
+// The counterpart of numeric.
+func mirNumeral(want: usize) -> Node {
+    let at = pos
+    let text = word()
+    let n = number(text)
+    pos += 1
+    let negated = negatedAt == at
+    negatedAt = 0
+    var t = literalType
+    if t == 0 {
+        if decimalScale > 0 {
+            t = F64
+            if want == F32 {
+                t = F32
+            }
+        } else if want >= Byte && want <= F64 {
+            t = want
+        } else {
+            t = I64
+        }
+        if integer(t) && is("as") && !literalFits(n, t, negated) {
+            t = I64
+            if !literalFits(n, t, negated) {
+                t = U64
+            }
+        }
+    }
+    if floating(t) {
+        var bits: usize = 0
+        if decimalScale > 0 {
+            bits = decimalBits(text, t, at)
+        } else {
+            bits = wholeBits(n, t, at, text)
+        }
+        return mirPlain(mirLeaf(MConst, t, bits), t)
+    }
+    return mirPlain(mirNumberOf(narrowed(n, t)), t)
+}
+
+func mirIntrinsic() -> !Node {
+    let op = ident()
+    if op == "sizeof" {
+        need("(")
+        let t = readType()
+        need(")")
+        return mirPlain(mirNumberOf(types[t].size), U64)
+    }
+    if op == "offsetof" {
+        need("(")
+        let t = readType()
+        need(",")
+        let m = field(t, ident())
+        need(")")
+        return mirPlain(mirNumberOf(members[m].offset), U64)
+    }
+    if op == "at" {
+        need("(")
+        let to = readType()
+        need(",")
+        let x = mirExpr(0, 1)?
+        need(")")
+        if x.kind != NPlace {
+            fail mirNo("@at on a value that is not in memory")
+        }
+        return mirPart(x, 0, to)
+    }
+    need("(")
+    let path = word()
+    pos += 1
+    need(")")
+    var t = compound(View, Byte, 0)
+    if op == "embed_str" {
+        t = String
+    }
+    if trusted[tokens[pos - 1].unit] {
+        return mirLiteral(resource(library[0..libSize], path), t)
+    }
+    return mirLiteral(publicAsset(path), t)
+}
+
+// An array literal. A slice is wanted, or an array, or anything.
+func mirList(want: usize) -> !Node {
+    let open = pos - 1
+    let close = tokens[open].mate
+    var n: usize = 0
+    var part = false
+    var i = pos
+    while i < close {
+        let s = mark(i)
+        if s == "," {
+            part = false
+        } else if !part {
+            part = true
+            n += 1
+        }
+        if opens(s) {
+            i = tokens[i].mate
+        }
+        i += 1
+    }
+    var element = types[want].elem
+    var first: Node
+    if types[want].kind != Array && types[want].kind != View {
+        first = mirValue(0)?
+        element = unspanned(first.ty)
+        if !block(first.ty) {
+            first = mirPlain(mirScalar(first), first.ty)
+        }
+    }
+    let size = types[element].size
+    let base = mirLeaf(MFrame, MirPtr, mirSlot(n * size))
+    for j in 0..n {
+        if j != 0 {
+            need(",")
+        }
+        var x = first
+        if j != 0 || x.kind == NVoid {
+            x = mirCoerce(mirValue(element)?, element)?
+        }
+        mirPut(mirMemory(base, j * size, element), x, element)
+    }
+    take(",")
+    need("]")
+    var t = want
+    if types[want].kind != Array {
+        t = compound(Array, element, n)
+    }
+    return Node.{ kind: NPlace, ty: t, a: base, fresh: true }
+}
+
+func mirConstruct(t: usize) -> !Node {
+    let size = types[t].size
+    let x = mirInSlot(mirSlot(size), t)
+    mirClear(x.a, 0, size)
+    let saved = pos
+    for m in types[t].first..types[t].first + types[t].fields {
+        if defaults[m] == 0 {
+            continue
+        }
+        pos = defaults[m]
+        let wanted = members[m].ty
+        let to = mirMemory(x.a, members[m].offset, wanted)
+        if tokens[pos].kind == 4 && types[wanted].kind == Array {
+            let data = mirLiteral(word().bytes(), String)
+            mirMove(to, mirMemory(data.a, 0, wanted), types[wanted].size)
+        } else {
+            let y = mirCoerce(mirLoad(mirAtom(wanted)?), wanted)?
+            mirPut(to, y, wanted)
+        }
+    }
+    pos = saved
+    need("{")
+    while !take("}") {
+        let m = field(t, ident())
+        need(":")
+        let wanted = members[m].ty
+        let y = mirCoerce(mirValue(wanted)?, wanted)?
+        mirPut(mirMemory(x.a, members[m].offset, wanted), y, wanted)
+        take(",")
+    }
+    return x
+}
+
+func mirNamed(want: usize) -> !Node {
+    let at = pos
+    let name = ident()
+    if name == "simd" && is(".") || (is("(") || is(".")) && laneName(name) != 0 {
+        fail mirNo("a vector")
+    }
+    if name == "assert" && is("(") {
+        need("(")
+        let c = mirTest(mirValue(Bool)?)
+        need(")")
+        mirOpen(c.b)
+        let i = mirMake(MTrap, Void, 0, 0)
+        insts[i].s = AssertFault
+        insts[i].at = at
+        mirOpen(c.a)
+        return Node.{ ty: Void }
+    }
+    if name == "print" && is("(") {
+        return mirConsole(1, false)?
+    }
+    if name == "println" && is("(") {
+        return mirConsole(1, true)?
+    }
+    if name == "eprintln" && is("(") {
+        return mirConsole(2, true)?
+    }
+    let local = localID(name)
+    if local != 0 && !is("(") {
+        held = local * 4 + 1
+        return mirAt(temporary[local].offset, temporary[local].ty)
+    }
+    let number = countNamed(name)
+    if number != 0 && !is("(") {
+        return mirPlain(mirNumberOf(types[binding[number - 1]].length), countOf[number - 1])
+    }
+    let named = qualified(namespace, name)
+    if decls[named].kind == Alias && types[aliased(named)].kind == Record {
+        need(".")
+        return mirConstruct(aliased(named))?
+    }
+    let d = behind(named)
+    if d == 0 {
+        if name == "math" && pos == at + 3 && is("(") {
+            return mirBuiltin(name, tokens[pos - 1].word)?
+        }
+        if take(".") {
+            return mirBuiltin(name, ident())?
+        }
+        fail mirNo(join("the operation ", name, ""))
+    }
+    if decls[d].kind == Function {
+        if !is("(") {
+            fail mirNo("a function as a value")
+        }
+        return mirInvoke(d, Node.{  }, 0, want)?
+    }
+    if decls[d].kind == Record {
+        var t = decls[d].ty
+        if decls[d].start != 0 {
+            if is("<") {
+                t = recordType(d)
+            } else {
+                t = want
+            }
+        }
+        need(".")
+        return mirConstruct(t)?
+    }
+    if decls[d].kind == Enum {
+        need(".")
+        return mirPlain(mirNumberOf(variant(d, ident(), at)), decls[d].ty)
+    }
+    return mirGlobal(d)?
+}
+
+func mirGlobal(d: usize) -> !Node {
+    let t = decls[d].ty
+    if decls[d].kind == Constant {
+        if compiled(t) && decls[d].initial != 0 {
+            let resume = pos
+            let space = namespace
+            pos = decls[d].initial
+            namespace = decls[d].ns
+            let x = mirCoerce(mirValue(t)?, t)?
+            pos = resume
+            namespace = space
+            return x
+        }
+        if block(t) {
+            fail mirNo("a constant that is not a number")
+        }
+        if floating(t) {
+            return mirPlain(mirLeaf(MConst, t, decls[d].address), t)
+        }
+        return mirPlain(mirNumberOf(narrowed(decls[d].address, mirPlainType(mirType(t)))), t)
+    }
+    if decls[d].kind != Global || decls[d].ns == netNS {
+        fail mirNo("a variable of the scheduler")
+    }
+    return mirMemory(mirLeaf(MGlobal, MirPtr, decls[d].address), 0, t)
+}
+
+// The value of a match on a number, an enum or a text.
+func mirMatch(want: usize) -> !Node {
+    let at = pos - 1
+    let source = mirValue(0)?
+    let t = source.ty
+    if types[t].kind == Result {
+        return mirMatchResult(source, want, at)?
+    }
+    if block(t) && !view(t) {
+        fail mirNo("a match on a block")
+    }
+    var x = mirPairOf(source)
+    if !view(t) {
+        x = mirPlain(mirScalar(source), t)
+    }
+    need("{")
+    let used = mirVarCount
+    var out = want
+    var home: usize = 0
+    var known = false
+    // A condition expects a bool of the comparison around the match, too.
+    // There the first arm gives the type.
+    if want != 0 && want != Bool {
+        home = mirHomeOf(want)
+        known = true
+    }
+    var done: usize = 0
+    var fallback = false
+    while !take("}") {
+        var hits: usize = 0
+        if take("_") {
+            fallback = true
+            hits = mirEnd(MJump, 0)
+        } else {
+            while true {
+                var y: Node
+                if types[t].kind == Enum {
+                    let start = pos
+                    if !take(".") {
+                        qualified(namespace, ident())
+                        need(".")
+                    }
+                    y = mirPlain(mirNumberOf(variant(types[t].decl, ident(), start)), t)
+                } else {
+                    y = mirLoad(mirExpr(t, 5)?)
+                }
+                var c: Node
+                if view(t) {
+                    c = mirSameText(x, mirPairOf(y), strideShift(t))
+                } else {
+                    c = mirTest(mirPlain(mirCompare(4, x.a, mirScalar(y)), Bool))
+                }
+                hits = mirJoined(c.a, hits)
+                mirOpen(c.b)
+                if !take("|") {
+                    break
+                }
+            }
+        }
+        // The next arm continues in the block that no pattern has left.
+        var miss: usize = 0
+        if !fallback {
+            miss = mirEnd(MJump, 0)
+        }
+        need("=>")
+        mirOpen(hits)
+        var y = mirValue(out)?
+        if !known {
+            out = unspanned(y.ty)
+            home = mirHomeOf(out)
+            known = true
+        }
+        y = mirCoerce(y, out)?
+        mirKeep(home, y, out)?
+        done = mirJoined(mirEnd(MJump, 0), done)
+        mirOpen(miss)
+        take(",")
+    }
+    if !fallback {
+        mirMake(MTrap, Void, 0, 0)
+    }
+    mirOpen(done)
+    let y = mirKept(home, out)
+    mirVarCount = used
+    return y
+}
+
+// --- Built-in functions ---
+func mirPrint(fd: usize, from: Node) -> !void {
+    var x = mirLoad(from)
+    let t = x.ty
+    if t == Bool {
+        let used = mirVarCount
+        let home = mirHomeOf(String)
+        let c = mirTest(x)
+        mirOpen(c.a)
+        mirKeep(home, mirLiteral(b"true", String), String)?
+        let done = mirEnd(MJump, 0)
+        mirOpen(c.b)
+        mirKeep(home, mirLiteral(b"false", String), String)?
+        mirMeet(done)
+        x = mirKept(home, String)
+        mirVarCount = used
+    }
+    var list: [3]usize
+    list[0] = mirNumberOf(fd)
+    if view(x.ty) {
+        let p = mirPairOf(x)
+        list[1] = p.a
+        list[2] = p.b
+        mirRun(routine(systemNS, "printText"), list[..])
+        return
+    }
+    if block(t) {
+        fail mirNo("this value in a print")
+    }
+    if floating(t) {
+        list[1] = mirMake(MBits, U64, mirConvert(mirScalar(x), t, F64), 0)
+        mirRun(routine(systemNS, "printFloat"), list[0..2])
+        return
+    }
+    list[1] = mirScalar(x)
+    list[2] = mirNumberOf(0)
+    if signed(t) {
+        list[2] = mirNumberOf(1)
+    }
+    mirRun(routine(systemNS, "printNumber"), list[..])
+}
+
+func mirConsole(fd: usize, newline: bool) -> !Node {
+    need("(")
+    if tokens[pos].kind != 3 || (!seam(pos + 1) && mark(pos + 1) != "," && mark(pos + 1) != ")") {
+        mirPrint(fd, mirValue(0)?)?
+    } else {
+        var text = pos
+        var rest = pos + 1
+        while seam(rest) {
+            rest += 1
+            while !seam(rest) {
+                rest += 1
+            }
+            rest += 2
+        }
+        let last = rest - 1
+        while true {
+            if tokens[text].word.len != 0 {
+                mirPrint(fd, mirLiteral(tokens[text].word.bytes(), String))?
+            }
+            if text == last {
+                break
+            }
+            if seam(text + 2) {
+                pos = rest
+                need(",")
+                mirPrint(fd, mirValue(0)?)?
+                rest = pos
+                text += 3
+            } else {
+                pos = text + 2
+                mirPrint(fd, mirValue(0)?)?
+                text = pos + 1
+            }
+        }
+        pos = rest
+    }
+    take(",")
+    need(")")
+    if newline {
+        mirPrint(fd, mirLiteral(b"\n", String))?
+    }
+    return Node.{ ty: Void }
+}
+
+func mirBuiltin(group: str, name: str) -> !Node {
+    if group == "math" {
+        return mirMath(name)?
+    }
+    if group == "str" && (name == "as_bytes" || name == "from_bytes") {
+        need("(")
+        var x = mirValue(0)?
+        need(")")
+        x.ty = String
+        if name == "as_bytes" {
+            x.ty = compound(View, Byte, 0)
+        }
+        return x
+    }
+    if group == "str" && name == "eq" {
+        need("(")
+        let x = mirLoad(mirValue(String)?)
+        need(",")
+        let y = mirLoad(mirValue(String)?)
+        need(")")
+        return mirSameText(mirPairOf(x), mirPairOf(y), 0)
+    }
+    if group == "os" && name == "exit" {
+        need("(")
+        let x = mirScalar(mirValue(I32)?)
+        need(")")
+        mirMake(MTrap, Void, x, 0)
+        mirLost()
+        return Node.{ ty: Void }
+    }
+    if group == "net" || group == "atomic" || group == "verify" || group == "os" && name == "resources" {
+        fail mirNo(join(group, ".", name))
+    }
+    let d = lookup(systemNS, join(group, "_", name))
+    if d == 0 {
+        fail mirNo(join(group, ".", name))
+    }
+    return mirInvoke(d, Node.{  }, 0, 0)?
+}
+
+func mirMath(name: str) -> !Node {
+    if name == "f32_bits" || name == "f64_bits" || name == "f32_from_bits" || name == "f64_from_bits" {
+        need("(")
+        var from = F64
+        var to = U64
+        if name == "f32_bits" {
+            from = F32
+            to = U32
+        }
+        if name == "f32_from_bits" {
+            from = U32
+            to = F32
+        }
+        if name == "f64_from_bits" {
+            from = U64
+            to = F64
+        }
+        let x = mirScalar(mirValue(from)?)
+        need(")")
+        return mirPlain(mirMake(MBits, to, x, 0), to)
+    }
+    fail mirNo(join("math", ".", name))
+}

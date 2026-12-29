@@ -1,0 +1,347 @@
+pkg main
+
+// Linux/amd64 instructions from MIR. rax, rcx and rdx are scratch. All other
+// registers except rsp hold values, and r15 only in a program without
+// parallel code. See mir_emit.kd.
+func mirArith(i: usize) {
+    let op = insts[i].op
+    let ty = insts[i].ty
+    let t = mirPlainType(ty)
+    var a = insts[i].a
+    var b = insts[i].b
+    if op == MDiv || op == MRem {
+        mirDivide(i)
+        return
+    }
+    if op == MShl || op == MShr {
+        mirShifts(i)
+        return
+    }
+    let to = mirGoal(i)
+    let size = types[t].size
+    // A bitwise result of values of the type is one as well.
+    let bits = op == MAnd || op == MOr || op == MXor
+    let whole = bits && mirGives(a, ty) && mirGives(b, ty) || op == MAnd && !signed(t) && (mirGives(a, ty) || mirGives(b, ty))
+    let wide = size == 8 || whole && size != 4 || signed(t) && whole
+    if mirReg[b] as usize == to + 1 && mirReg[a] as usize != to + 1 {
+        if op == MSub {
+            mirFetch(0, a)
+            arith(5, 0, mirIn(b), wide)
+            mirWrap(to, 0, t, wide, whole)
+            mirDone1(i, to)
+            return
+        }
+        let swap = a
+        a = b
+        b = swap
+    }
+    let x = mirIn(a)
+    let y = mirIn(b)
+    if op == MMul {
+        if insts[b].op == MConst && mirReg[b] == 0 {
+            multiply(to, mirRegister(a, to), insts[b].n, wide)
+        } else {
+            fetch(to, x)
+            let r = mirRegister(b, 1)
+            registers(0x0faf, to, r, wide)
+        }
+        mirWrap(to, to, t, wide, false)
+        mirDone1(i, to)
+        return
+    }
+    // A sum into another register.
+    if (op == MAdd || op == MSub) && x.kind == Held && x.base != to && size > 2 {
+        var m = inMemory(x.base, 0)
+        var fine = false
+        if y.kind == Held && op == MAdd {
+            m.index = y.base + 1
+            fine = true
+        } else if y.kind == Number {
+            m.disp = y.disp
+            if op == MSub {
+                m.disp = 0 - y.disp
+            }
+            if size == 4 {
+                m.disp = narrowed(m.disp, I32)
+            }
+            fine = signed32(m.disp)
+        }
+        if fine {
+            memory(0x8d, to, wide, m)
+            mirWrap(to, to, t, wide, false)
+            mirDone1(i, to)
+            return
+        }
+    }
+    fetch(to, x)
+    let code: usize = match op {
+        MAdd => 0,
+        MSub => 5,
+        MAnd => 4,
+        MOr => 1,
+        _ => 6,
+    }
+    mirApply(code, to, y, wide)
+    mirWrap(to, to, t, wide, whole)
+    mirDone1(i, to)
+}
+
+// Group 1 arithmetic. A number that no instruction holds takes rcx.
+func mirApply(code: usize, to: usize, y: Operand, wide: bool) {
+    if y.kind == Number && y.disp == 1 && (code == 0 || code == 5) {
+        // inc and dec
+        var k: usize = 0
+        if code == 5 {
+            k = 1
+        }
+        registers(0xff, k, to, wide)
+        return
+    }
+    arith(code, to, y, wide)
+}
+
+// Bring a result into the range of its type. An operation on 32 bits has
+// cleared the others.
+func mirWrap(to: usize, from: usize, t: usize, wide: bool, whole: bool) {
+    let size = types[t].size
+    if size == 8 || whole || size == 4 && !signed(t) && !wide {
+        move(to, from, U64)
+        return
+    }
+    mirExtend(to, from, t)
+}
+
+func mirShifts(i: usize) {
+    let t = mirPlainType(insts[i].ty)
+    let size = types[t].size
+    let b = insts[i].b
+    var k: usize = 4
+    if insts[i].op == MShr {
+        k = 5
+        if signed(t) {
+            k = 7
+        }
+    }
+    let wide = !(size == 4 && k == 4)
+    var to = mirGoal(i)
+    if insts[b].op == MConst {
+        mirFetch(to, insts[i].a)
+        if size < 8 {
+            shift(k, to, insts[b].n & 31, wide)
+        } else {
+            shift(k, to, insts[b].n & 63, wide)
+        }
+    } else {
+        mirFetch(1, b)
+        mirFetch(to, insts[i].a)
+        if size < 8 && wide {
+            raw(b"\x83\xe1\x1f")
+        }
+        registers(0xd3, k, to, wide)
+    }
+    if k == 4 && size < 8 {
+        mirExtend(to, to, t)
+    }
+    mirDone1(i, to)
+}
+
+func mirDivide(i: usize) {
+    let t = mirPlainType(insts[i].ty)
+    let b = insts[i].b
+    let n = insts[b].n
+    let number = insts[b].op == MConst
+    let r = mirRegister(b, 1)
+    mirFetch(0, insts[i].a)
+    let half = types[t].size < 8 && mirGives(b, insts[i].ty)
+    if !signed(t) {
+        raw(b"\x31\xd2")
+        registers(0xf7, 6, r, !half)
+    } else if number && n != 0 - 1 {
+        if half && types[t].size == 4 {
+            byte(153)
+            registers(0xf7, 7, r, false)
+        } else {
+            raw(b"\x48\x99")
+            registers(0xf7, 7, r, true)
+        }
+    } else {
+        registers(0x83, 7, r, true)
+        byte(255)
+        let normal = jump(5)
+        raw(b"\x48\xf7\xd8\x31\xd2")
+        let done = jump(0)
+        here(normal)
+        raw(b"\x48\x99")
+        registers(0xf7, 7, r, true)
+        here(done)
+    }
+    var from: usize = 0
+    if insts[i].op == MRem {
+        from = 2
+    }
+    if signed(t) || !mirGives(b, insts[i].ty) {
+        mirExtend(from, from, t)
+    }
+    mirDone1(i, from)
+}
+
+// One of two values, without a branch.
+func mirChoose(i: usize) {
+    let c = insts[i].c
+    var cc: usize = 5
+    if mirFused[c] {
+        cc = mirFlags(c)
+    } else {
+        let r = mirRegister(c, 0)
+        registers(0x85, r, r, true)
+    }
+    // The moves below leave the flags alone.
+    let to = mirGoal(i)
+    var x = insts[i].a
+    var y = insts[i].b
+    if mirReg[x] as usize == to + 1 {
+        x = y
+        y = insts[i].a
+        cc = mirOpposite(cc)
+    }
+    mirFetch(to, y)
+    registers(0x0f40 + cc, to, mirRegister(x, 1), true)
+    mirDone1(i, to)
+}
+
+// Store a value to each element: 16 bytes at a time, and then what is left.
+func mirFillOut(i: usize) {
+    let n = insts[i].n
+    let c = insts[i].c
+    mirFetch(6, insts[i].a)
+    mirFetch(7, insts[i].b)
+    var ones: usize = 1
+    for k in 1..8 / n {
+        ones |= 1 << ((k * n * 8) as u64)
+    }
+    if insts[c].op == MConst {
+        var x = insts[c].n
+        if n < 8 {
+            x &= (1 << ((n * 8) as u64)) - 1
+        }
+        fetch(0, constant(x * ones))
+    } else {
+        mirFetch(0, c)
+        if n < 8 {
+            mirExtend(0, 0, match n {
+                1 => Byte,
+                2 => U16,
+                _ => U32,
+            }
+            )
+            fetch(1, constant(ones))
+            registers(0x0faf, 0, 1, true)
+        }
+    }
+    if n > 1 {
+        shift(4, 7, power(n), true)
+    }
+    // movq xmm0, rax; punpcklqdq xmm0, xmm0; sub rdi, 16
+    raw(b"\x66\x48\x0f\x6e\xc0\x66\x0f\x6c\xc0\x48\x83\xef\x10")
+    let few = jump(2)
+    let blocks16 = pc
+    // movups [rsi], xmm0; add rsi, 16; sub rdi, 16
+    raw(b"\x0f\x11\x06\x48\x83\xc6\x10\x48\x83\xef\x10")
+    fix(jump(3), blocks16)
+    here(few)
+    raw(b"\x48\x83\xc7\x10")
+    let done = jump(4)
+    let one = pc
+    if n == 1 {
+        raw(b"\x88\x06")
+    } else if n == 2 {
+        raw(b"\x66\x89\x06")
+    } else if n == 4 {
+        raw(b"\x89\x06")
+    } else {
+        raw(b"\x48\x89\x06")
+    }
+    arith(0, 6, constant(n), true)
+    arith(5, 7, constant(n), true)
+    fix(jump(5), one)
+    here(done)
+}
+
+// Compare rdx bytes at rsi and rdi: words from the end, then the remaining
+// first bytes. The zero flag is set when they match.
+func mirSameBytes() {
+    let words = pc
+    raw(b"\x48\x83\xea\x08\x72\x0f\x48\x8b\x04\x16\x48\x3b\x04\x17\x74\xf0")
+    let differ = jump(0)
+    raw(b"\x48\x83\xc2\x08")
+    let out = jump(4)
+    let bytes = pc
+    raw(b"\x0f\xb6\x44\x16\xff\x3a\x44\x17\xff")
+    let other = jump(5)
+    raw(b"\x48\xff\xca")
+    fix(jump(5), bytes)
+    here(out)
+    here(differ)
+    here(other)
+}
+
+func mirNegate(i: usize) {
+    let t = insts[i].ty
+    let to = mirGoal(i)
+    mirFetch(to, insts[i].a)
+    if t == F64 {
+        registers(0x0fba, 7, to, true)
+        byte(63)
+    } else if t == F32 {
+        arith(6, to, constant(0x80000000), false)
+    } else {
+        var k: usize = 3
+        if insts[i].op == MNot {
+            k = 2
+        }
+        let wide = types[mirPlainType(t)].size != 4
+        registers(0xf7, k, to, wide)
+        mirWrap(to, to, mirPlainType(t), wide, false)
+    }
+    mirDone1(i, to)
+}
+
+func mirWriteOut(i: usize) {
+    let n = mirBytes(insts[i].ty)
+    let c = insts[i].c
+    let m = mirPlaceOf(i, 0, 1)
+    if insts[c].op == MConst && (n < 8 || signed32(insts[c].n)) {
+        let x = insts[c].n
+        if n == 1 {
+            memory(0xc6, 0, false, m)
+            byte(x & 255)
+        } else if n == 2 {
+            byte(102)
+            memory(0xc7, 0, false, m)
+            byte(x & 255)
+            byte((x >> 8) & 255)
+        } else {
+            memory(0xc7, 0, n == 8, m)
+            int32(x)
+        }
+        return
+    }
+    let r = mirRegister(c, 2)
+    if n == 1 {
+        memory(0x88, r, r > 3 && r < 8, m)
+    } else if n == 2 {
+        byte(102)
+        memory(0x89, r, false, m)
+    } else {
+        memory(0x89, r, n == 8, m)
+    }
+}
+
+// More than 128 bytes.
+func mirLongCopy(i: usize) {
+    mirFetch(6, insts[i].b)
+    mirFetch(7, insts[i].a)
+    byte(185)
+    int32(insts[i].n)
+    raw(b"\xf3\xa4")
+}

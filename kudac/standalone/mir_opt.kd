@@ -1,0 +1,985 @@
+pkg main
+
+// The passes over MIR. Each one keeps the rules of mir_verify.kd. The order
+// is that of mirImprove.
+var mirChanged: bool
+
+var mirFolded: usize
+
+func mirImprove() {
+    mirResolveAll()
+    mirVerifyAfter("the builder")
+    mirSimplify()
+    mirVerifyAfter("simplify")
+    mirThreads()
+    mirSimplify()
+    mirVerifyAfter("threads")
+    mirAddresses()
+    mirVerifyAfter("addresses")
+    mirRepeats()
+    mirSimplify()
+    mirVerifyAfter("repeats")
+    mirPicks()
+    mirSimplify()
+    mirDead()
+    mirVerifyAfter("picks")
+    mirLoops()
+    mirSimplify()
+    mirDead()
+    mirVerifyAfter("loops")
+    if mirShow && !mirHalted {
+        mirPrintFunction()
+    }
+}
+
+// --- Numbers ---
+func mirHolds(rel: usize, x: usize, y: usize) -> bool {
+    return match rel {
+        4 => x == y,
+        5 => x != y,
+        2 => x < y,
+        7 => x > y,
+        6 => x <= y,
+        3 => x >= y,
+        12 => (x as i64) < (y as i64),
+        15 => (x as i64) > (y as i64),
+        14 => (x as i64) <= (y as i64),
+        _ => (x as i64) >= (y as i64),
+    }
+}
+
+// The result of op on two numbers, in mirFolded. A division by zero has none.
+func mirFolds(op: usize, ty: usize, x: usize, y: usize) -> bool {
+    let t = mirPlainType(ty)
+    var mask: usize = 63
+    if types[t].size < 8 {
+        mask = 31
+    }
+    var n: usize = 0
+    if op == MAdd {
+        n = x + y
+    } else if op == MSub {
+        n = x - y
+    } else if op == MMul {
+        n = x * y
+    } else if op == MAnd {
+        n = x & y
+    } else if op == MOr {
+        n = x | y
+    } else if op == MXor {
+        n = x ^ y
+    } else if op == MShl {
+        n = x << (y & mask)
+    } else if op == MShr {
+        if signed(t) {
+            n = ((x as i64) >> ((y & mask) as i64)) as usize
+        } else {
+            n = x >> (y & mask)
+        }
+    } else if (op == MDiv || op == MRem) && y != 0 {
+        if !signed(t) {
+            n = x / y
+            if op == MRem {
+                n = x % y
+            }
+        } else if y == 0 - 1 {
+            n = 0
+            if op == MDiv {
+                n = 0 - x
+            }
+        } else {
+            n = ((x as i64) / (y as i64)) as usize
+            if op == MRem {
+                n = ((x as i64) % (y as i64)) as usize
+            }
+        }
+    } else {
+        return false
+    }
+    mirFolded = narrowed(n, t)
+    return true
+}
+
+// --- Simplify ---
+// Forward replaced values, fold numbers, drop phis with one value, and
+// decide branches, until nothing changes.
+func mirSimplify() {
+    for round in 0..12 {
+        mirChanged = false
+        for k in 0..placed {
+            let b = mirOrder[k]
+            var i = blocks[b].first
+            while i != 0 {
+                let next = insts[i].next
+                mirResolve(i)
+                let x = mirBetter(i)
+                if x != 0 {
+                    mirForward[i] = x
+                    mirRemove(i)
+                    mirChanged = true
+                }
+                i = next
+            }
+        }
+        mirReachable()
+        mirMerge()
+        if !mirChanged || mirHalted {
+            break
+        }
+    }
+    mirResolveAll()
+}
+
+func mirResolveAll() {
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            mirResolve(i)
+            i = insts[i].next
+        }
+    }
+}
+
+func mirResolve(i: usize) {
+    let use = mirUses(insts[i].op)
+    if (use & UseA) != 0 {
+        insts[i].a = mirReal(insts[i].a)
+    }
+    if (use & UseB) != 0 {
+        insts[i].b = mirReal(insts[i].b)
+    }
+    if (use & UseC) != 0 {
+        insts[i].c = mirReal(insts[i].c)
+    }
+    if (use & UseList) != 0 {
+        for k in insts[i].a..insts[i].a + insts[i].b {
+            mirArgs[k] = mirReal(mirArgs[k])
+        }
+    }
+}
+
+// x if it is a value of type ty as it stands, or else a conversion.
+func mirAs(i: usize, x: usize, ty: usize) -> usize {
+    if mirGives(x, ty) {
+        return x
+    }
+    insts[i].op = MConv
+    insts[i].a = x
+    insts[i].b = 0
+    insts[i].s = insts[x].ty
+    return 0
+}
+
+// A value that can stand for instruction i, or 0. The instruction itself can
+// also become a simpler one.
+func mirBetter(i: usize) -> usize {
+    let op = insts[i].op
+    if op == MPhi {
+        return mirOneValue(i)
+    }
+    if op == MBranch {
+        mirDecide(i)
+        return 0
+    }
+    if op == MConv {
+        return mirSameNumber(i)
+    }
+    if op == MCmp {
+        return mirCompared(i)
+    }
+    if op == MCheck {
+        return mirSettled(i)
+    }
+    if op == MPick {
+        return mirChosen(i)
+    }
+    if op < MAdd || op > MShr || floating(insts[i].ty) {
+        return 0
+    }
+    var a = insts[i].a
+    var b = insts[i].b
+    let ty = insts[i].ty
+    let turns = op == MAdd || op == MMul || op == MAnd || op == MOr || op == MXor
+    if insts[a].op == MConst && insts[b].op != MConst && turns {
+        insts[i].a = b
+        insts[i].b = a
+        a = insts[i].a
+        b = insts[i].b
+    }
+    if insts[b].op != MConst {
+        if a == b && (op == MSub || op == MXor) {
+            return mirNumberOf(0)
+        }
+        if a == b && (op == MAnd || op == MOr) {
+            return mirAs(i, a, ty)
+        }
+        return 0
+    }
+    let n = insts[b].n
+    if insts[a].op == MConst {
+        if mirFolds(op, ty, insts[a].n, n) {
+            return mirNumberOf(mirFolded)
+        }
+        return 0
+    }
+    if n == 0 {
+        if op == MMul || op == MAnd {
+            return mirNumberOf(0)
+        }
+        if op != MDiv && op != MRem {
+            return mirAs(i, a, ty)
+        }
+        return 0
+    }
+    if n == 1 && (op == MMul || op == MDiv) {
+        return mirAs(i, a, ty)
+    }
+    // The low bits of a number that has no others.
+    if op == MAnd && mirSmall(a) != 0 && (n & mirSmall(a)) == mirSmall(a) {
+        return mirAs(i, a, ty)
+    }
+    let k = power(n)
+    let bits = mirBytes(ty) * 8
+    if op == MMul && k < bits && k < 32 {
+        insts[i].op = MShl
+        insts[i].b = mirNumberOf(k)
+        mirChanged = true
+        return 0
+    }
+    if (op == MDiv || op == MRem) && k < 64 && !signed(ty) && mirGives(a, ty) {
+        insts[i].op = MShr
+        insts[i].b = mirNumberOf(k)
+        if k >= bits {
+            // A narrow number divided by one that is larger.
+            insts[i].op = MAnd
+            insts[i].b = mirNumberOf(0)
+        }
+        if op == MRem {
+            insts[i].op = MAnd
+            insts[i].b = mirNumberOf(n - 1)
+        }
+        mirChanged = true
+        return 0
+    }
+    // (x + 1) + 2, in 64 bits.
+    let inner = insts[a].op
+    if bits == 64 && (op == MAdd || op == MSub) && (inner == MAdd || inner == MSub) && mirBytes(insts[a].ty) == 8 && insts[insts[a].b].op == MConst {
+        var sum = insts[insts[a].b].n
+        if inner == MSub {
+            sum = 0 - sum
+        }
+        if op == MAdd {
+            sum += n
+        } else {
+            sum -= n
+        }
+        insts[i].op = MAdd
+        insts[i].a = insts[a].a
+        insts[i].b = mirNumberOf(sum)
+        mirChanged = true
+    }
+    return 0
+}
+
+// The largest value of an unsigned type of fewer than 64 bits, or 0.
+func mirSmall(i: usize) -> usize {
+    let ty = insts[i].ty
+    if ty < Byte || ty > U32 {
+        return 0
+    }
+    return literalLimit(ty, false)
+}
+
+func mirOneValue(i: usize) -> usize {
+    var same: usize = 0
+    for k in insts[i].a..insts[i].a + insts[i].b {
+        let x = mirReal(mirArgs[k])
+        if x == i || x == same {
+            continue
+        }
+        if same != 0 {
+            return 0
+        }
+        same = x
+    }
+    if same == 0 {
+        return mirNothing(insts[i].ty)
+    }
+    return same
+}
+
+func mirSameNumber(i: usize) -> usize {
+    let x = insts[i].a
+    let ty = insts[i].ty
+    let from = insts[i].s
+    if floating(ty) || floating(from) {
+        if ty == from {
+            return x
+        }
+        return 0
+    }
+    if insts[x].op == MConst {
+        return mirNumberOf(narrowed(insts[x].n, mirPlainType(ty)))
+    }
+    if mirGives(x, ty) {
+        return x
+    }
+    // Only the low bytes of the first value count.
+    if insts[x].op == MConv && !floating(insts[x].s) && mirBytes(insts[x].ty) >= mirBytes(ty) {
+        insts[i].a = insts[x].a
+        insts[i].s = insts[x].s
+        mirChanged = true
+    }
+    return 0
+}
+
+// The relation that holds when rel does not.
+func mirOpposite(rel: usize) -> usize {
+    return rel ^ 1
+}
+
+func mirCompared(i: usize) -> usize {
+    let a = insts[i].a
+    let b = insts[i].b
+    let rel = insts[i].s
+    if insts[a].op == MConst && insts[b].op == MConst {
+        if mirHolds(rel, insts[a].n, insts[b].n) {
+            return mirNumberOf(1)
+        }
+        return mirNumberOf(0)
+    }
+    if a == b {
+        if mirHolds(rel, 0, 0) {
+            return mirNumberOf(1)
+        }
+        return mirNumberOf(0)
+    }
+    if insts[a].op == MConst {
+        insts[i].a = b
+        insts[i].b = a
+        insts[i].s = swapped(rel)
+        mirChanged = true
+        return 0
+    }
+    // A comparison that is compared with 0.
+    if (rel == 4 || rel == 5) && mirIs(b, 0) && (insts[a].op == MCmp || insts[a].op == MFcmp || insts[a].op == MSame) {
+        if rel == 5 {
+            return a
+        }
+        if insts[a].op == MCmp {
+            insts[i].a = insts[a].a
+            insts[i].b = insts[a].b
+            insts[i].s = mirOpposite(insts[a].s)
+            mirChanged = true
+        }
+    }
+    return 0
+}
+
+func mirChosen(i: usize) -> usize {
+    let c = insts[i].c
+    if insts[c].op == MConst {
+        if insts[c].n != 0 {
+            return insts[i].a
+        }
+        return insts[i].b
+    }
+    if insts[i].a == insts[i].b {
+        return insts[i].a
+    }
+    return 0
+}
+
+// A check that cannot fail is removed.
+func mirSettled(i: usize) -> usize {
+    let a = insts[i].a
+    let b = insts[i].b
+    if insts[a].op != MConst {
+        return 0
+    }
+    let n = insts[a].n
+    let kind = insts[i].s
+    var sure = false
+    if kind == DivideFault {
+        sure = n != 0
+    } else if insts[b].op == MConst {
+        sure = n < insts[b].n || kind == SliceFault && n == insts[b].n
+    } else {
+        sure = kind == SliceFault && n == 0
+    }
+    if sure {
+        mirRemove(i)
+        mirChanged = true
+    }
+    return 0
+}
+
+// A branch on a number becomes a jump, and one on `x != 0` a branch on x.
+func mirDecide(i: usize) {
+    let b = insts[i].block
+    let x = insts[i].a
+    if insts[x].op == MConst {
+        let yes = insts[i].n
+        let no = insts[i].s
+        if insts[x].n != 0 {
+            mirCut(no, b * 2 + 1)
+        } else {
+            mirCut(yes, b * 2)
+            mirRename(no, b * 2 + 1, b * 2)
+            insts[i].n = no
+        }
+        insts[i].op = MJump
+        insts[i].a = 0
+        insts[i].s = 0
+        mirChanged = true
+        return
+    }
+    if insts[x].op == MCmp && mirIs(insts[x].b, 0) && insts[insts[x].a].ty == Bool && (insts[x].s == 4 || insts[x].s == 5) {
+        if insts[x].s == 4 {
+            mirSwapTargets(i)
+        }
+        insts[i].a = insts[x].a
+        mirChanged = true
+    }
+}
+
+func mirSwapTargets(i: usize) {
+    let b = insts[i].block
+    let yes = insts[i].n
+    let no = insts[i].s
+    // The name MirEdges stands for no edge while the two change places.
+    mirRename(yes, b * 2, MirEdges)
+    mirRename(no, b * 2 + 1, b * 2)
+    mirRename(yes, MirEdges, b * 2 + 1)
+    insts[i].n = no
+    insts[i].s = yes
+}
+
+const MirEdges: usize = 4096
+
+// --- Blocks ---
+var mirStack: [MirInsts]usize
+
+// Leave out the blocks that no path from the first one reaches.
+func mirReachable() {
+    for k in 1..blockCount + 1 {
+        blocks[k].seen = 0
+    }
+    var n: usize = 1
+    mirStack[0] = 1
+    blocks[1].seen = 1
+    while n > 0 {
+        n -= 1
+        let b = mirStack[n]
+        for k in 0..mirExits(b) {
+            let to = mirTarget(b * 2 + k)
+            if blocks[to].seen == 0 {
+                blocks[to].seen = 1
+                mirStack[n] = to
+                n += 1
+            }
+        }
+    }
+    var kept: usize = 0
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if blocks[b].seen == 1 {
+            mirOrder[kept] = b
+            kept += 1
+            blocks[b].order = kept
+            continue
+        }
+        mirChanged = true
+        blocks[b].order = 0
+        for j in 0..mirExits(b) {
+            let to = mirTarget(b * 2 + j)
+            if blocks[to].seen == 1 {
+                mirCut(to, b * 2 + j)
+            }
+        }
+    }
+    placed = kept
+    mirEdges()
+}
+
+// A block with one way in, from a block with one way out, joins that block.
+func mirMerge() {
+    for k in 0..placed {
+        let a = mirOrder[k]
+        while blocks[a].order != 0 && mirExits(a) == 1 {
+            let b = insts[blocks[a].last].n
+            let e = blocks[b].preds
+            if b == a || b == 1 || e == 0 || edgeLink[e - 1] != 0 {
+                break
+            }
+            mirRemove(blocks[a].last)
+            var i = blocks[b].first
+            while i != 0 && insts[i].op == MPhi {
+                let next = insts[i].next
+                mirForward[i] = mirReal(mirArgs[insts[i].a])
+                mirRemove(i)
+                i = next
+            }
+            while i != 0 {
+                let next = insts[i].next
+                mirInsert(a, blocks[a].last, i)
+                i = next
+            }
+            blocks[b].first = 0
+            blocks[b].last = 0
+            blocks[b].order = 0
+            for j in 0..mirExits(a) {
+                mirRename(mirTarget(a * 2 + j), b * 2 + j, a * 2 + j)
+            }
+            mirChanged = true
+        }
+    }
+    var kept: usize = 0
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if blocks[b].order != 0 {
+            mirOrder[kept] = b
+            kept += 1
+            blocks[b].order = kept
+        }
+    }
+    placed = kept
+    mirEdges()
+}
+
+// A block that only decides on a phi: an edge that brings a number to the
+// phi goes straight to the block that the number chooses.
+func mirThreads() {
+    for k in 0..placed {
+        let b = mirOrder[k]
+        let phi = blocks[b].first
+        let end = blocks[b].last
+        if b == 1 || phi == 0 || insts[phi].op != MPhi || insts[phi].next != end || insts[end].op != MBranch || insts[end].a != phi || mirUsed(phi, end) {
+            continue
+        }
+        var j: usize = 0
+        while j < insts[phi].b {
+            let at = insts[phi].a + j
+            let x = mirReal(mirArgs[at])
+            let edge = mirFrom[at]
+            if insts[x].op != MConst || edge / 2 == b {
+                j += 1
+                continue
+            }
+            var out = b * 2
+            if insts[x].n == 0 {
+                out += 1
+            }
+            let to = mirTarget(out)
+            if to == b || !mirCopyIncoming(to, out, edge) {
+                j += 1
+                continue
+            }
+            mirAim(edge, to)
+            mirCut(b, edge)
+            mirChanged = true
+        }
+    }
+    mirEdges()
+}
+
+// Another instruction than `by` uses value x.
+func mirUsed(x: usize, by: usize) -> bool {
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            if i != by && mirReads(i, x) {
+                return true
+            }
+            i = insts[i].next
+        }
+    }
+    return false
+}
+
+func mirReads(i: usize, x: usize) -> bool {
+    let use = mirUses(insts[i].op)
+    if (use & UseA) != 0 && mirReal(insts[i].a) == x || (use & UseB) != 0 && mirReal(insts[i].b) == x || (use & UseC) != 0 && mirReal(insts[i].c) == x {
+        return true
+    }
+    if (use & UseList) != 0 {
+        for k in insts[i].a..insts[i].a + insts[i].b {
+            if mirReal(mirArgs[k]) == x {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Give each phi of block b for edge new the operand that it has for edge old.
+func mirCopyIncoming(b: usize, old: usize, new: usize) -> bool {
+    var i = blocks[b].first
+    var room = argCount
+    while i != 0 && insts[i].op == MPhi {
+        room += insts[i].b + 1
+        i = insts[i].next
+    }
+    if room >= mirArgs.len {
+        return false
+    }
+    i = blocks[b].first
+    while i != 0 && insts[i].op == MPhi {
+        let x = mirIncoming(i, old)
+        let first = argCount
+        for k in 0..insts[i].b {
+            mirArgs[first + k] = mirArgs[insts[i].a + k]
+            mirFrom[first + k] = mirFrom[insts[i].a + k]
+        }
+        mirArgs[first + insts[i].b] = x
+        mirFrom[first + insts[i].b] = new
+        insts[i].a = first
+        insts[i].b += 1
+        argCount += insts[i].b
+        i = insts[i].next
+    }
+    return true
+}
+
+// --- Addresses ---
+// Sums of a base, an index and an offset move into the instruction that
+// uses the address.
+func mirAddresses() {
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let op = insts[i].op
+            if op == MAddr || op == MLoad || op == MStore {
+                while mirFoldBase(i) || mirFoldIndex(i) {
+                    mirChanged = true
+                }
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+func mirFoldBase(i: usize) -> bool {
+    let a = insts[i].a
+    if insts[a].op != MAddr || !signed32(insts[i].n + insts[a].n) {
+        return false
+    }
+    if insts[a].b != 0 {
+        if insts[i].b != 0 {
+            return false
+        }
+        insts[i].b = insts[a].b
+        insts[i].s = insts[a].s
+    }
+    insts[i].a = insts[a].a
+    insts[i].n += insts[a].n
+    return true
+}
+
+func mirFoldIndex(i: usize) -> bool {
+    let b = insts[i].b
+    if b == 0 {
+        return false
+    }
+    let s = insts[i].s
+    var add: usize = 0
+    var rest: usize = 0
+    if insts[b].op == MConst {
+        add = insts[b].n << s
+    } else if insts[b].op == MShl && mirBytes(insts[b].ty) == 8 && insts[insts[b].b].op == MConst && (insts[insts[b].b].n & 63) + s < 4 {
+        insts[i].s = s + (insts[insts[b].b].n & 63)
+        insts[i].b = insts[b].a
+        return true
+    } else if (insts[b].op == MAdd || insts[b].op == MSub) && mirBytes(insts[b].ty) == 8 && insts[insts[b].b].op == MConst {
+        rest = insts[b].a
+        add = insts[insts[b].b].n << s
+        if insts[b].op == MSub {
+            add = 0 - add
+        }
+    } else {
+        return false
+    }
+    if !signed32(insts[i].n + add) {
+        return false
+    }
+    insts[i].n += add
+    insts[i].b = rest
+    if rest == 0 {
+        insts[i].s = 0
+    }
+    return true
+}
+
+// --- Repeated computations ---
+var mirTable: [4096]usize
+
+var mirChain: [MirInsts]usize
+
+var mirState: [MirInsts]usize // the state of memory that a load read
+
+var mirStateOut: [MirBlocks]usize
+
+// A pure computation, a load from memory that nothing has changed since, or
+// a check is not made again where an equal one was certainly made before.
+func mirRepeats() {
+    mirDominators()
+    for i in 0..mirTable.len {
+        mirTable[i] = 0
+    }
+    var states: usize = 1
+    for k in 0..placed {
+        let b = mirOrder[k]
+        states += 1
+        var now = states
+        let e = blocks[b].preds
+        if e != 0 && edgeLink[e - 1] == 0 && blocks[(e - 1) / 2].order < blocks[b].order && blocks[b].order != 0 {
+            now = mirStateOut[(e - 1) / 2]
+        }
+        var i = blocks[b].first
+        while i != 0 {
+            let next = insts[i].next
+            mirResolve(i)
+            let op = insts[i].op
+            if mirWrites(op) {
+                states += 1
+                now = states
+                if op == MStore {
+                    mirRemember(i, now)
+                }
+            } else if op > MPhi && op != MFrame && op != MGlobal && op != MText && (op < MCheck || op == MCheck && proofs) {
+                let old = mirEarlier(i, now)
+                if old != 0 {
+                    if op != MCheck {
+                        mirForward[i] = old
+                    }
+                    mirRemove(i)
+                    mirChanged = true
+                }
+            }
+            i = next
+        }
+        mirStateOut[b] = now
+    }
+}
+
+func mirKey(op: usize, ty: usize, i: usize) -> usize {
+    let h = op * 31 + ty + insts[i].a * 1031 + insts[i].b * 8209 + insts[i].s * 129 + insts[i].n * 65599
+    return (h ^ (h >> 12) ^ (h >> 24)) & 4095
+}
+
+func mirRemember(i: usize, now: usize) {
+    let h = mirKey(MLoad, insts[i].ty, i)
+    mirChain[i] = mirTable[h]
+    mirTable[h] = i
+    mirState[i] = now
+}
+
+// The value of an equal instruction whose block dominates this one, or 0
+// after noting instruction i.
+func mirEarlier(i: usize, now: usize) -> usize {
+    let op = insts[i].op
+    let ty = insts[i].ty
+    let h = mirKey(op, ty, i)
+    let reads = op == MLoad || op == MSame
+    var j = mirTable[h]
+    while j != 0 {
+        let stored = op == MLoad && insts[j].op == MStore
+        if (insts[j].op == op || stored) && insts[j].ty == ty && insts[j].a == insts[i].a && insts[j].b == insts[i].b && insts[j].s == insts[i].s && insts[j].n == insts[i].n {
+            if (stored || insts[j].c == insts[i].c) && (!reads || mirState[j] == now) && mirOver(insts[j].block, insts[i].block) {
+                if stored {
+                    return mirReal(insts[j].c)
+                }
+                return j
+            }
+        }
+        j = mirChain[j]
+    }
+    mirChain[i] = mirTable[h]
+    mirTable[h] = i
+    mirState[i] = now
+    return 0
+}
+
+// --- Dominators ---
+// Cooper, Harvey and Kennedy: walk the blocks in reverse postorder until the
+// nearest common dominator of the edges into each block is stable.
+var mirRank: [MirBlocks]usize
+
+var mirSorted: [MirBlocks]usize
+
+var mirNextExit: [MirBlocks]usize
+
+var mirDomFrom: [MirBlocks]usize
+
+var mirDomTo: [MirBlocks]usize
+
+var mirDomChild: [MirBlocks]usize
+
+var mirDomNext: [MirBlocks]usize
+
+func mirDominators() {
+    for k in 1..blockCount + 1 {
+        mirRank[k] = 0
+        mirNextExit[k] = 0
+        blocks[k].above = 0
+        blocks[k].seen = 0
+        mirDomChild[k] = 0
+    }
+    var n: usize = 1
+    var left = placed
+    mirStack[0] = 1
+    blocks[1].seen = 1
+    while n > 0 {
+        let b = mirStack[n - 1]
+        if mirNextExit[b] < mirExits(b) {
+            let to = mirTarget(b * 2 + mirNextExit[b])
+            mirNextExit[b] += 1
+            if blocks[to].seen == 0 {
+                blocks[to].seen = 1
+                mirStack[n] = to
+                n += 1
+            }
+            continue
+        }
+        n -= 1
+        left -= 1
+        mirSorted[left] = b
+        mirRank[b] = left + 1
+    }
+    blocks[1].above = 1
+    var again = true
+    while again {
+        again = false
+        for k in left + 1..placed {
+            let b = mirSorted[k]
+            var up: usize = 0
+            var e = blocks[b].preds
+            while e != 0 {
+                let p = (e - 1) / 2
+                if blocks[p].above != 0 {
+                    if up == 0 {
+                        up = p
+                    } else {
+                        up = mirCommon(up, p)
+                    }
+                }
+                e = edgeLink[e - 1]
+            }
+            if blocks[b].above != up {
+                blocks[b].above = up
+                again = true
+            }
+        }
+    }
+    // Number the tree, so that one comparison answers mirOver.
+    var k = placed
+    while k > left + 1 {
+        k -= 1
+        let b = mirSorted[k]
+        mirDomNext[b] = mirDomChild[blocks[b].above]
+        mirDomChild[blocks[b].above] = b
+    }
+    var time: usize = 1
+    n = 1
+    mirStack[0] = 1
+    mirDomFrom[1] = 1
+    while n > 0 {
+        let b = mirStack[n - 1]
+        let c = mirDomChild[b]
+        time += 1
+        if c != 0 {
+            mirDomChild[b] = mirDomNext[c]
+            mirDomFrom[c] = time
+            mirStack[n] = c
+            n += 1
+        } else {
+            mirDomTo[b] = time
+            n -= 1
+        }
+    }
+}
+
+func mirCommon(x: usize, y: usize) -> usize {
+    var a = x
+    var b = y
+    while a != b {
+        while mirRank[a] > mirRank[b] {
+            a = blocks[a].above
+        }
+        while mirRank[b] > mirRank[a] {
+            b = blocks[b].above
+        }
+    }
+    return a
+}
+
+// Every path to block b goes through block a.
+func mirOver(a: usize, b: usize) -> bool {
+    return a == b || mirDomFrom[a] < mirDomFrom[b] && mirDomTo[b] <= mirDomTo[a]
+}
+
+// --- Dead instructions ---
+var mirLive: [MirInsts]bool
+
+func mirNeed(x: usize, n: usize) -> usize {
+    if x == 0 || mirLive[x] {
+        return n
+    }
+    mirLive[x] = true
+    mirStack[n] = x
+    return n + 1
+}
+
+func mirNeeds(i: usize, from: usize) -> usize {
+    var n = from
+    let use = mirUses(insts[i].op)
+    if (use & UseA) != 0 {
+        n = mirNeed(insts[i].a, n)
+    }
+    if (use & UseB) != 0 {
+        n = mirNeed(insts[i].b, n)
+    }
+    if (use & UseC) != 0 {
+        n = mirNeed(insts[i].c, n)
+    }
+    if (use & UseList) != 0 {
+        for k in insts[i].a..insts[i].a + insts[i].b {
+            n = mirNeed(mirArgs[k], n)
+        }
+    }
+    return n
+}
+
+func mirActs(op: usize) -> bool {
+    return mirWrites(op) || op == MCheck || mirEnds(op)
+}
+
+func mirDead() {
+    for i in 0..instCount + 1 {
+        mirLive[i] = false
+    }
+    var n: usize = 0
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            if mirActs(insts[i].op) {
+                n = mirNeed(i, n)
+                while n > 0 {
+                    n -= 1
+                    n = mirNeeds(mirStack[n], n)
+                }
+            }
+            i = insts[i].next
+        }
+    }
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let next = insts[i].next
+            if !mirLive[i] {
+                mirRemove(i)
+            }
+            i = next
+        }
+    }
+}

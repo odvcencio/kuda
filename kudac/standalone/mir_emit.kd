@@ -1,0 +1,711 @@
+pkg main
+
+// Machine code from MIR: what both processors share. mir_amd64.kd and
+// mir_arm64.kd write single instructions. Registers 0, 1 and 2 are scratch
+// here: an operand without a register is loaded into one of them, and a
+// result without one is stored from register 0. A float is a bit pattern in
+// a general register, as in the direct path.
+//
+// Slot n of the frame stands at the stack pointer plus mirBase plus n.
+var mirBase: usize
+
+var mirStackReg: usize
+
+var mirWait: [MirBlocks]usize // jumps to a block that has no code yet
+
+var mirPC: [MirBlocks]usize
+
+var mirSaved: usize
+
+// The registers that the allocator can give away. The others are scratch: rax,
+// rcx and rdx, or on arm64 x0 to x3, x16 and x17, which the functions of
+// arm64_operand.kd use, too. The worker of a program with parallel code stays
+// in r15 or x19.
+func mirDescribe() {
+    if arm64 {
+        let loses: [12]usize = [8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7]
+        mirStackReg = ArmZero
+        mirLoseCount = 12
+        for i, r in loses {
+            mirLoses[i] = r
+        }
+        let first = firstKept()
+        mirKeepCount = 29 - first
+        for i in 0..mirKeepCount {
+            mirKeeps[i] = first + i
+        }
+        mirCopies = 0
+        return
+    }
+    let keeps: [6]usize = [3, 5, 12, 13, 14, 15]
+    let loses: [6]usize = [6, 7, 9, 10, 11, 8]
+    mirStackReg = 4
+    mirKeepCount = 6
+    if parallel {
+        mirKeepCount = 5
+    }
+    mirLoseCount = 6
+    for i in 0..6 {
+        mirKeeps[i] = keeps[i]
+        mirLoses[i] = loses[i]
+    }
+    mirCopies = (1 << 6) | (1 << 7)
+}
+
+// --- Operands ---
+// --- Operands ---
+func mirSlotAt(n: usize) -> Operand {
+    return inMemory(mirStackReg, mirBase + n)
+}
+
+// Value x as an operand: a register, a slot, a number or an address.
+func mirIn(x: usize) -> Operand {
+    if mirReg[x] != 0 {
+        return inRegister(mirReg[x] as usize - 1)
+    }
+    let op = insts[x].op
+    if op == MConst || op == MGlobal {
+        return constant(insts[x].n)
+    }
+    if op == MFrame {
+        return mirSlotAt(insts[x].n)
+    }
+    if op == MText && arm64 {
+        // The table of literals holds the address, see arm64_image.kd.
+        return loaded(Operand.{ kind: Memory, text: insts[x].n + 1 }, U64)
+    }
+    if op == MText {
+        return Operand.{ kind: Memory, text: insts[x].n + 1, disp: 16 }
+    }
+    if mirSpot[x] == 0 {
+        problem("a MIR value without a place")
+    }
+    return loaded(mirSlotAt(mirSpot[x] - 1), U64)
+}
+
+func mirFetch(reg: usize, x: usize) {
+    fetch(reg, mirIn(x))
+}
+
+func mirRegister(x: usize, scratch: usize) -> usize {
+    if mirReg[x] != 0 {
+        return mirReg[x] as usize - 1
+    }
+    mirFetch(scratch, x)
+    return scratch
+}
+
+// The place of a load, a store or an address. It can use both scratch
+// registers.
+func mirPlaceOf(i: usize, first: usize, second: usize) -> Operand {
+    var m = mirBaseOf(insts[i].a, insts[i].n, first)
+    let b = insts[i].b
+    if b != 0 {
+        m.index = mirRegister(b, second) + 1
+        m.scale = insts[i].s
+    }
+    return m
+}
+
+// The place at offset n from pointer x.
+func mirBaseOf(x: usize, n: usize, scratch: usize) -> Operand {
+    let op = insts[x].op
+    if mirReg[x] == 0 && (op == MFrame || op == MText && !arm64) {
+        var m = mirIn(x)
+        m.disp += n
+        return m
+    }
+    if mirReg[x] == 0 && (op == MGlobal || op == MConst) && insts[x].n + n < 0x80000000 {
+        return Operand.{ kind: Memory, disp: insts[x].n + n }
+    }
+    let r = mirRegister(x, scratch)
+    if signed32(n) {
+        return inMemory(r, n)
+    }
+    fetch(scratch, inRegister(r))
+    arith(0, scratch, constant(n), true)
+    return inMemory(scratch, 0)
+}
+
+// The register for the result of instruction i.
+func mirGoal(i: usize) -> usize {
+    if mirReg[i] != 0 {
+        return mirReg[i] as usize - 1
+    }
+    return 0
+}
+
+// The result of instruction i is in register r.
+func mirDone1(i: usize, r: usize) {
+    if mirReg[i] != 0 {
+        move(mirReg[i] as usize - 1, r, U64)
+    } else if mirSpot[i] != 0 {
+        storeWord(r, mirSlotAt(mirSpot[i] - 1))
+    }
+}
+
+// Copy a register and extend the low bytes of type t. The low byte of rsi,
+// rdi and rbp needs a prefix, which `move` leaves out.
+func mirExtend(to: usize, from: usize, t: usize) {
+    if !arm64 && types[t].size == 1 && from > 3 && from < 8 {
+        if signed(t) {
+            registers(0x0fbe, to, from, true)
+        } else {
+            registers(0x0fb6, to, from, true)
+        }
+        return
+    }
+    move(to, from, t)
+}
+
+// --- Instructions ---
+// Set the flags for r - 0.
+func mirTestZero(r: usize) {
+    if arm64 {
+        armTest(r)
+    } else {
+        registers(0x85, r, r, true)
+    }
+}
+
+func mirFloat(i: usize) {
+    let name: str = match insts[i].op {
+        MAdd => "+",
+        MSub => "-",
+        MMul => "*",
+        _ => "/",
+    }
+    mirFetch(1, insts[i].b)
+    mirFetch(0, insts[i].a)
+    fpBinary(insts[i].ty, name)
+    mirDone1(i, 0)
+}
+
+// Set the flags for instruction i, a comparison. The result is the
+// condition that holds.
+func mirFlags(i: usize) -> usize {
+    if insts[i].op == MSame {
+        if arm64 {
+            mirFetch(0, insts[i].a)
+            mirFetch(1, insts[i].b)
+            mirFetch(2, insts[i].c)
+            mirArmSame()
+        } else {
+            mirFetch(6, insts[i].a)
+            mirFetch(7, insts[i].b)
+            mirFetch(2, insts[i].c)
+            mirSameBytes()
+        }
+        return 4
+    }
+    let a = insts[i].a
+    let b = insts[i].b
+    if mirReg[a] == 0 && mirSpot[a] != 0 && insts[b].op == MConst && signed32(insts[b].n) {
+        compareNumber(mirSlotAt(mirSpot[a] - 1), insts[b].n, 8)
+        return insts[i].s
+    }
+    let r = mirRegister(a, 0)
+    if insts[b].op == MConst && insts[b].n == 0 && (insts[i].s == 4 || insts[i].s == 5) {
+        mirTestZero(r)
+    } else {
+        arith(7, r, mirIn(b), true)
+    }
+    return insts[i].s
+}
+
+func mirRelationText(rel: usize) -> str {
+    return match rel {
+        4 => "==",
+        5 => "!=",
+        2 => "<",
+        7 => ">",
+        6 => "<=",
+        _ => ">=",
+    }
+}
+
+func mirCondition(i: usize) {
+    if insts[i].op == MFcmp {
+        mirFetch(1, insts[i].b)
+        mirFetch(0, insts[i].a)
+        fpBinary(insts[insts[i].a].ty, mirRelationText(insts[i].s))
+        settle()
+        mirDone1(i, 0)
+        return
+    }
+    let cc = mirFlags(i)
+    let to = mirGoal(i)
+    if arm64 {
+        arm(0x9a9f07e0 | ((armCond(cc) ^ 1) << 12) | to) // cset
+    } else {
+        registers(0x0f90 + cc, 0, to, true)
+        registers(0x0fb6, to, to, true)
+    }
+    mirDone1(i, to)
+}
+
+func mirConversion(i: usize) {
+    let to = insts[i].ty
+    let from = insts[i].s
+    let x = mirIn(insts[i].a)
+    if floating(to) || floating(from) {
+        fetch(0, x)
+        convert(mirPlainType(from), mirPlainType(to))
+        settle()
+        mirDone1(i, 0)
+        return
+    }
+    let goal = mirGoal(i)
+    let t = mirPlainType(to)
+    if x.kind == Held {
+        mirExtend(goal, x.base, t)
+    } else if x.kind == Memory && x.ty != 0 {
+        load(goal, x, t)
+    } else {
+        fetch(0, x)
+        mirExtend(goal, 0, t)
+    }
+    mirDone1(i, goal)
+}
+
+func mirTrapWhen(i: usize) {
+    let a = insts[i].a
+    let b = insts[i].b
+    let kind = insts[i].s
+    let at = insts[i].at
+    if kind == DivideFault {
+        let r = mirRegister(a, 0)
+        mirTestZero(r)
+        trapIf(4, kind, at)
+        return
+    }
+    var cc: usize = 3
+    if kind == SliceFault {
+        cc = 7
+    }
+    if insts[a].op == MConst && insts[b].op != MConst {
+        if mirReg[b] == 0 && signed32(insts[a].n) && mirSpot[b] != 0 {
+            compareNumber(mirSlotAt(mirSpot[b] - 1), insts[a].n, 8)
+        } else {
+            arith(7, mirRegister(b, 0), mirIn(a), true)
+        }
+        trapIf(swapped(cc), kind, at)
+        return
+    }
+    if mirReg[a] == 0 && mirSpot[a] != 0 && insts[b].op == MConst && signed32(insts[b].n) {
+        compareNumber(mirSlotAt(mirSpot[a] - 1), insts[b].n, 8)
+    } else {
+        arith(7, mirRegister(a, 0), mirIn(b), true)
+    }
+    trapIf(cc, kind, at)
+}
+
+// --- Moves that happen at once ---
+// A location is a register, or 32 plus a slot. 0x40000000 plus a value stands
+// for one that needs neither.
+var mirMoveFrom: [256]usize
+
+var mirMoveTo: [256]usize
+
+var mirMoves: usize
+
+func mirWhere(x: usize) -> usize {
+    if mirReg[x] != 0 {
+        return mirReg[x] as usize - 1
+    }
+    if mirSpot[x] != 0 {
+        return 32 + mirSpot[x] - 1
+    }
+    return 0x40000000 + x
+}
+
+func mirAddMove(from: usize, to: usize) {
+    if from == to {
+        return
+    }
+    if mirMoves == mirMoveTo.len {
+        problem("a MIR block with too many moves")
+    }
+    mirMoveFrom[mirMoves] = from
+    mirMoveTo[mirMoves] = to
+    mirMoves += 1
+}
+
+func mirLocation(at: usize) -> Operand {
+    if at < 32 {
+        return inRegister(at)
+    }
+    if at < 0x40000000 {
+        return loaded(mirSlotAt(at - 32), U64)
+    }
+    return mirIn(at - 0x40000000)
+}
+
+func mirMoveOne(from: usize, to: usize) {
+    let x = mirLocation(from)
+    if to < 32 {
+        fetch(to, x)
+        return
+    }
+    let m = mirSlotAt(to - 32)
+    if x.kind == Held {
+        storeWord(x.base, m)
+    } else if !arm64 && x.kind == Number && signed32(x.disp) {
+        memory(0xc7, 0, true, m)
+        int32(x.disp)
+    } else {
+        fetch(1, x)
+        storeWord(1, m)
+    }
+}
+
+func mirShuffle() {
+    while mirMoves > 0 {
+        var done = false
+        var i: usize = 0
+        while i < mirMoves {
+            var used = false
+            for j in 0..mirMoves {
+                if j != i && mirMoveFrom[j] == mirMoveTo[i] {
+                    used = true
+                }
+            }
+            if used {
+                i += 1
+                continue
+            }
+            mirMoveOne(mirMoveFrom[i], mirMoveTo[i])
+            mirMoves -= 1
+            mirMoveFrom[i] = mirMoveFrom[mirMoves]
+            mirMoveTo[i] = mirMoveTo[mirMoves]
+            done = true
+        }
+        if !done {
+            // Only circles are left. Keep one value in rax.
+            let from = mirMoveFrom[0]
+            fetch(0, mirLocation(from))
+            for j in 0..mirMoves {
+                if mirMoveFrom[j] == from {
+                    mirMoveFrom[j] = 0
+                }
+            }
+        }
+    }
+}
+
+// The moves of the phis of the block that b jumps to.
+func mirEdgeMoves(b: usize) -> bool {
+    mirMoves = 0
+    let to = insts[blocks[b].last].n
+    var i = blocks[to].first
+    while i != 0 && insts[i].op == MPhi {
+        if mirUseCount[i] != 0 {
+            mirAddMove(mirWhere(mirIncoming(i, b * 2)), mirWhere(i))
+        }
+        i = insts[i].next
+    }
+    return mirMoves != 0
+}
+
+func mirInvoked(i: usize) {
+    let f = insts[i].n
+    var at = insts[i].a
+    mirMoves = 0
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg != 0 {
+            mirAddMove(mirWhere(mirArgs[at]), p.reg)
+            at += 1
+        }
+    }
+    mirShuffle()
+    if funcs[f].size != 0 {
+        loadAddress(7, mirSlotAt(insts[i].s - 1))
+    }
+    callFunction(f)
+    if insts[i].ty != Void {
+        mirDone1(i, 0)
+    }
+}
+
+// --- Control flow ---
+// --- Control flow ---
+// A block with nothing but a jump, and no moves for it, is left out.
+func mirLanding(b0: usize) -> usize {
+    var b = b0
+    var steps: usize = 0
+    while steps < 60 {
+        let end = blocks[b].last
+        var i = blocks[b].first
+        while i != end && mirCheap(i) {
+            i = insts[i].next
+        }
+        if b == 1 || i != end || insts[end].op != MJump || mirEdgeMoves(b) {
+            return b
+        }
+        b = insts[end].n
+        steps += 1
+    }
+    return b
+}
+
+// The block only ends the program. A branch to it goes to the reporter.
+func mirStops(b: usize) -> bool {
+    let i = blocks[b].last
+    return b != 1 && i == blocks[b].first && insts[i].op == MTrap && insts[i].a == 0
+}
+
+func mirLeap(cc: usize, b: usize) {
+    if mirStops(b) {
+        let i = blocks[b].last
+        if insts[i].s != 0 {
+            trapIf(cc, insts[i].s, insts[i].at)
+        } else {
+            branch(cc, trapPC)
+        }
+        return
+    }
+    if mirPC[b] != 0 {
+        if !arm64 && cc != 0 && pc - mirPC[b] <= 126 {
+            byte(0x70 + cc)
+            byte((mirPC[b] - pc - 1) & 255)
+            return
+        }
+        branch(cc, mirPC[b])
+        return
+    }
+    mirWait[b] = joined(jump(cc), mirWait[b])
+}
+
+func mirBranchOut(i: usize, next: usize) {
+    let yes = mirLanding(insts[i].n)
+    let no = mirLanding(insts[i].s)
+    let x = insts[i].a
+    var cc: usize = 5
+    if mirFused[x] {
+        cc = mirFlags(x)
+    } else if mirReg[x] == 0 && mirSpot[x] != 0 {
+        compareNumber(mirSlotAt(mirSpot[x] - 1), 0, 8)
+    } else {
+        let r = mirRegister(x, 0)
+        mirTestZero(r)
+    }
+    if yes == no {
+        if yes != next {
+            mirLeap(0, yes)
+        }
+    } else if yes == next {
+        mirLeap(cc ^ 1, no)
+    } else {
+        mirLeap(cc, yes)
+        if no != next {
+            mirLeap(0, no)
+        }
+    }
+}
+
+func mirSaveAll(restore: bool) {
+    var at = mirSaved
+    for r in 3..31 {
+        if ((mirUsedRegs >> r) & 1) == 0 || !mirIsKept(r) {
+            continue
+        }
+        if restore {
+            loadWord(r, mirSlotAt(at))
+        } else {
+            storeWord(r, mirSlotAt(at))
+        }
+        at += 8
+    }
+}
+
+func mirOne(i: usize, next: usize) {
+    let op = insts[i].op
+    if op >= MAdd && op <= MShr {
+        if floating(insts[i].ty) {
+            mirFloat(i)
+        } else if arm64 {
+            mirArmArith(i)
+        } else {
+            mirArith(i)
+        }
+    } else if op == MNeg || op == MNot {
+        if arm64 {
+            mirArmNegate(i)
+        } else {
+            mirNegate(i)
+        }
+    } else if op == MCmp || op == MFcmp || op == MSame {
+        mirCondition(i)
+    } else if op == MConv {
+        mirConversion(i)
+    } else if op == MBits {
+        let to = mirGoal(i)
+        mirFetch(to, insts[i].a)
+        mirDone1(i, to)
+    } else if op == MPick {
+        if arm64 {
+            mirArmChoose(i)
+        } else {
+            mirChoose(i)
+        }
+    } else if op == MAddr {
+        let to = mirGoal(i)
+        loadAddress(to, mirPlaceOf(i, 0, 1))
+        mirDone1(i, to)
+    } else if op == MLoad {
+        let to = mirGoal(i)
+        load(to, mirPlaceOf(i, 0, 1), mirPlainType(insts[i].ty))
+        mirDone1(i, to)
+    } else if op == MStore {
+        if arm64 {
+            mirArmWrite(i)
+        } else {
+            mirWriteOut(i)
+        }
+    } else if op == MCopy {
+        if arm64 || insts[i].n <= 128 {
+            let to = mirBaseOf(insts[i].a, 0, 0)
+            blockCopy(to, mirBaseOf(insts[i].b, 0, 1), insts[i].n)
+        } else {
+            mirLongCopy(i)
+        }
+    } else if op == MZero {
+        zero(mirBaseOf(insts[i].a, 0, 0), insts[i].n)
+    } else if op == MFill {
+        if arm64 {
+            mirArmFill(i)
+        } else {
+            mirFillOut(i)
+        }
+    } else if op == MCheck {
+        mirTrapWhen(i)
+    } else if op == MCall {
+        mirInvoked(i)
+    } else if op == MJump {
+        if mirEdgeMoves(insts[i].block) {
+            mirShuffle()
+        }
+        let to = mirLanding(insts[i].n)
+        if to != next {
+            mirLeap(0, to)
+        }
+    } else if op == MBranch {
+        mirBranchOut(i, next)
+    } else if op == MRet {
+        if insts[i].a != 0 {
+            mirFetch(0, insts[i].a)
+        }
+        mirSaveAll(true)
+        leaveFrame()
+    } else if op == MTrap {
+        if insts[i].a != 0 && arm64 {
+            mirFetch(0, insts[i].a)
+            armExit()
+        } else if insts[i].a != 0 {
+            mirFetch(7, insts[i].a)
+            kernelCall(231)
+        } else if insts[i].s != 0 {
+            trapIf(0, insts[i].s, insts[i].at)
+        } else {
+            branch(0, trapPC)
+        }
+    }
+}
+
+func mirEmit(f: usize) {
+    currentFn = f
+    stackStart[f] = links
+    funcs[f].offset = pc
+    for i in 0..tally.len {
+        tally[i] = 0
+    }
+    var invokes = false
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            if insts[i].op == MCall {
+                invokes = true
+            }
+            i = insts[i].next
+        }
+    }
+    if arm64 && invokes {
+        // The return address is one more register to keep.
+        mirKeeps[mirKeepCount] = ArmLink
+        mirKeepCount += 1
+        mirUsedRegs |= 1 << ArmLink
+    }
+    mirSaved = mirPeak
+    var size = mirPeak
+    for r in 3..31 {
+        if ((mirUsedRegs >> r) & 1) != 0 && mirIsKept(r) {
+            size += 8
+        }
+    }
+    shape = Shape.{ exact: true, size: size, lowered: size, leaf: !invokes }
+    if arm64 {
+        shape.lowered = align(size, 16)
+    } else if shape.leaf && size <= RedZone {
+        shape.lowered = 0
+    }
+    mirBase = shape.lowered - size
+    enterFrame()
+    mirSaveAll(false)
+    // The parameters move to where they live.
+    mirMoves = 0
+    var i = blocks[1].first
+    while i != 0 {
+        if mirUseCount[i] != 0 && insts[i].op == MParam {
+            mirAddMove(formal[funcs[f].firstArg + insts[i].n].reg, mirWhere(i))
+        }
+        if mirUseCount[i] != 0 && insts[i].op == MOut {
+            mirAddMove(7, mirWhere(i))
+        }
+        i = insts[i].next
+    }
+    mirShuffle()
+    for k in 1..blockCount + 1 {
+        mirPC[k] = 0
+        mirWait[k] = 0
+        blocks[k].seen = 0
+    }
+    // The next block that gets code, for each position.
+    var k = placed
+    var next: usize = 0
+    while k > 0 {
+        k -= 1
+        let b = mirOrder[k]
+        mirNextExit[b] = next
+        if mirLanding(b) == b && !mirStops(b) {
+            blocks[b].seen = 1
+            next = b
+        }
+    }
+    for j in 0..placed {
+        let b = mirOrder[j]
+        if blocks[b].seen == 0 {
+            continue
+        }
+        here(mirWait[b])
+        label()
+        mirPC[b] = pc
+        i = blocks[b].first
+        while i != 0 {
+            let op = insts[i].op
+            if op > MPhi && !mirCheap(i) && !mirFused[i] {
+                mirOne(i, mirNextExit[b])
+            }
+            i = insts[i].next
+        }
+    }
+    stackEnd[f] = links
+    overflowStub()
+    stackFrame[f] = size + 8
+    ownFrame[f] = size
+    if arm64 {
+        stackFrame[f] = shape.lowered
+        ownFrame[f] = shape.lowered
+    }
+    shape = Shape.{  }
+}

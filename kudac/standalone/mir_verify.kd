@@ -1,0 +1,344 @@
+pkg main
+
+// The rules of MIR. `--mir=verify` checks them after the builder and after
+// each pass:
+//
+// 1. A use is dominated by its definition. The operand of a phi is
+//    dominated at the end of the block that its edge leaves.
+// 2. The types of an instruction and of its operands agree.
+// 3. A block ends in one terminator and has no other one.
+// 4. A call has the argument count and the argument types of its target.
+// 5. A phi has one operand for each edge into its block and stands first.
+var mirWrong: str
+
+var mirWrongAt: usize
+
+var mirRule: usize
+
+// Whether calls still list the parameters that travel in memory.
+var mirLowered: bool
+
+func mirBreaks(rule: usize, i: usize, why: str) {
+    if mirRule == 0 {
+        mirRule = rule
+        mirWrongAt = i
+        mirWrong = why
+    }
+}
+
+func mirVerifyAfter(step: str) {
+    if !mirVerified || mirHalted || mirValid() {
+        return
+    }
+    mirPrintFunction()
+    let saved = written
+    appendName(mirFn)
+    eprintln("mir: {} is wrong after {}: rule {}, value {}: {}", spellings[saved..written].as_str(), step, mirRule, mirWrongAt, mirWrong)
+    os.exit(70)
+}
+
+func mirValid() -> bool {
+    mirRule = 0
+    for k in 0..placed {
+        mirBlockShape(mirOrder[k])
+    }
+    if mirRule != 0 {
+        return false
+    }
+    mirEdges()
+    mirDominators()
+    var number: usize = 0
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            number += 1
+            mirState[i] = number
+            i = insts[i].next
+        }
+    }
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if mirRank[b] == 0 {
+            mirBreaks(1, blocks[b].first, "a block that no path reaches")
+        }
+        var i = blocks[b].first
+        while i != 0 && mirRule == 0 {
+            mirOperands(i, b)
+            mirTypes(i)
+            i = insts[i].next
+        }
+    }
+    return mirRule == 0
+}
+
+func mirBlockShape(b: usize) {
+    let end = blocks[b].last
+    if end == 0 || !mirEnds(insts[end].op) {
+        mirBreaks(3, end, "a block without a terminator at its end")
+        return
+    }
+    var i = blocks[b].first
+    var opening = true
+    while i != 0 {
+        let op = insts[i].op
+        if op == 0 || op >= MOps || insts[i].block != b {
+            mirBreaks(3, i, "an instruction that belongs to no block")
+        }
+        if mirEnds(op) && i != end {
+            mirBreaks(3, i, "a terminator before the end of its block")
+        }
+        if op != MPhi {
+            opening = false
+        } else if !opening {
+            mirBreaks(5, i, "a phi after another instruction")
+        }
+        i = insts[i].next
+    }
+    for k in 0..mirExits(b) {
+        let to = mirTarget(b * 2 + k)
+        if to == 0 || to > blockCount || blocks[to].order == 0 {
+            mirBreaks(3, end, "a jump to a block that does not exist")
+        }
+    }
+}
+
+// The definition of x comes before instruction i of block b.
+func mirSeen(x: usize, i: usize, b: usize) {
+    if x == 0 || x > instCount || insts[x].op == 0 || insts[x].block == 0 {
+        mirBreaks(1, i, "a use of a value that nothing defines")
+        return
+    }
+    if insts[x].ty == Void {
+        mirBreaks(2, i, "a use of an instruction without a value")
+    }
+    let from = insts[x].block
+    if from == b && i != 0 {
+        if mirState[x] >= mirState[i] {
+            mirBreaks(1, i, "a use before the definition")
+        }
+    } else if !mirOver(from, b) {
+        mirBreaks(1, i, "a use that the definition does not dominate")
+    }
+}
+
+func mirOperands(i: usize, b: usize) {
+    let op = insts[i].op
+    let use = mirUses(op)
+    if (use & UseA) != 0 && (insts[i].a != 0 || (op != MRet && op != MTrap)) {
+        mirSeen(insts[i].a, i, b)
+    }
+    if (use & UseB) != 0 && (insts[i].b != 0 || (op != MAddr && op != MLoad && op != MStore && op != MCheck)) {
+        mirSeen(insts[i].b, i, b)
+    }
+    if (use & UseC) != 0 {
+        mirSeen(insts[i].c, i, b)
+    }
+    if op == MCall {
+        for k in insts[i].a..insts[i].a + insts[i].b {
+            mirSeen(mirArgs[k], i, b)
+        }
+    }
+    if op != MPhi {
+        return
+    }
+    if insts[i].b != mirPreds(b) {
+        mirBreaks(5, i, "a phi with another number of operands than its block has edges")
+        return
+    }
+    var e = blocks[b].preds
+    while e != 0 && mirRule == 0 {
+        let x = mirIncoming(i, e - 1)
+        if x == 0 {
+            mirBreaks(5, i, "a phi without an operand for an edge")
+            return
+        }
+        let from = (e - 1) / 2
+        if x > instCount || insts[x].block == 0 {
+            mirBreaks(1, i, "a use of a value that nothing defines")
+        } else if !mirOver(insts[x].block, from) {
+            mirBreaks(1, i, "a use that the definition does not dominate")
+        }
+        if !mirGives(x, insts[i].ty) {
+            mirBreaks(2, i, "a phi operand of another type")
+        }
+        e = edgeLink[e - 1]
+    }
+}
+
+func mirWantNumber(i: usize, x: usize) {
+    if !mirNumber(insts[x].ty) {
+        mirBreaks(2, i, "an operand that is not an integer")
+    }
+}
+
+func mirWant(i: usize, x: usize, ty: usize) {
+    if !mirGives(x, ty) {
+        mirBreaks(2, i, "an operand of another type")
+    }
+}
+
+func mirWantAddress(i: usize, x: usize) {
+    if !mirNumber(insts[x].ty) || mirBytes(insts[x].ty) != 8 {
+        mirBreaks(2, i, "an address that is not a pointer")
+    }
+}
+
+func mirTypes(i: usize) {
+    let op = insts[i].op
+    let ty = insts[i].ty
+    let a = insts[i].a
+    let b = insts[i].b
+    if mirRule != 0 {
+        return
+    }
+    if (ty < Void || ty > MirPtr) || ty == Void && op < MStore {
+        mirBreaks(2, i, "a type that no register holds")
+    } else if op == MParam {
+        if insts[i].n >= funcs[mirFn].args {
+            mirBreaks(2, i, "a parameter index out of range")
+        } else {
+            let p = formal[funcs[mirFn].firstArg + insts[i].n]
+            if p.reg == 0 {
+                mirBreaks(2, i, "a parameter that lives in memory")
+            } else if ty != mirType(p.ty) {
+                mirBreaks(2, i, "a parameter with another type")
+            }
+        }
+    } else if op == MOut {
+        if ty != MirPtr || insts[i].n != 0 {
+            mirBreaks(2, i, "an argument block that is not ptr 0")
+        }
+    } else if op >= MAdd && op <= MShr {
+        if floating(ty) {
+            if op > MDiv {
+                mirBreaks(2, i, "an operation that floats do not have")
+            }
+            mirWant(i, a, ty)
+            mirWant(i, b, ty)
+        } else {
+            mirWantNumber(i, a)
+            mirWantNumber(i, b)
+            if op == MShr || op == MDiv || op == MRem {
+                mirWant(i, a, ty)
+            }
+        }
+    } else if op == MNeg || op == MNot {
+        if floating(ty) {
+            mirWant(i, a, ty)
+        } else {
+            mirWantNumber(i, a)
+        }
+    } else if op == MCmp {
+        mirWantNumber(i, a)
+        mirWantNumber(i, b)
+    } else if op == MFcmp {
+        if !floating(insts[a].ty) || insts[a].ty != insts[b].ty {
+            mirBreaks(2, i, "a comparison of different types")
+        }
+    } else if op == MConv {
+        mirWant(i, a, insts[i].s)
+    } else if op == MBits {
+        // A constant has no width of its own: math.f32_from_bits(0x3fc00000u32)
+        // gives one. It is right when its value fits the four bytes.
+        var wide = mirBytes(insts[a].ty) > mirBytes(ty)
+        if wide && insts[a].op == MConst && mirBytes(ty) == 4 && mirGives(a, U32) {
+            wide = false
+        }
+        if wide {
+            mirBreaks(2, i, "more bits than the type has")
+        }
+    } else if op == MAddr || op == MLoad || op == MStore {
+        mirWantAddress(i, a)
+        if b != 0 {
+            mirWantNumber(i, b)
+        }
+        if op == MStore {
+            mirWant(i, insts[i].c, ty)
+        }
+        if insts[i].s > 3 {
+            mirBreaks(2, i, "a scale above 3")
+        }
+    } else if op == MCopy || op == MSame {
+        mirWantAddress(i, a)
+        mirWantAddress(i, b)
+        if op == MSame {
+            mirWantNumber(i, insts[i].c)
+        }
+    } else if op == MZero {
+        mirWantAddress(i, a)
+    } else if op == MFill {
+        mirWantAddress(i, a)
+        mirWantNumber(i, b)
+        if insts[i].n != 1 && insts[i].n != 2 && insts[i].n != 4 && insts[i].n != 8 {
+            mirBreaks(2, i, "an element that is not 1, 2, 4 or 8 bytes")
+        }
+    } else if op == MPick {
+        mirWant(i, a, ty)
+        mirWant(i, b, ty)
+        mirWantNumber(i, insts[i].c)
+    } else if op == MCheck {
+        mirWantNumber(i, a)
+        if b != 0 {
+            mirWantNumber(i, b)
+        }
+    } else if op == MBranch {
+        mirWantNumber(i, a)
+    } else if op == MRet {
+        mirReturns(i)
+    } else if op == MCall {
+        mirTargetOf(i)
+    }
+}
+
+func mirReturns(i: usize) {
+    let ret = funcs[mirFn].result
+    let gives = funcs[mirFn].direct && types[ret].size != 0
+    if gives != (insts[i].a != 0) {
+        mirBreaks(2, i, "a return with a value where the function has none, or without one")
+    } else if gives {
+        mirWant(i, insts[i].a, mirType(ret))
+    }
+}
+
+func mirTargetOf(i: usize) {
+    let f = insts[i].n
+    if f == 0 || f > nfunc {
+        mirBreaks(4, i, "a call of no function")
+        return
+    }
+    var ty = Void
+    if funcs[f].direct {
+        ty = mirType(funcs[f].result)
+    }
+    if insts[i].ty != ty {
+        mirBreaks(2, i, "a call with another result type")
+    }
+    var at = insts[i].a
+    let end = at + insts[i].b
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if mirLowered && p.reg == 0 {
+            continue
+        }
+        if at + mirWidth(p.ty) > end {
+            mirBreaks(4, i, "a call with too few arguments")
+            return
+        }
+        if types[p.ty].size == 0 {
+            at += 1
+            continue
+        }
+        if block(p.ty) {
+            mirWantAddress(i, mirArgs[at])
+            if view(p.ty) {
+                mirWant(i, mirArgs[at + 1], U64)
+            }
+        } else {
+            mirWant(i, mirArgs[at], mirType(p.ty))
+        }
+        at += mirWidth(p.ty)
+    }
+    if at != end {
+        mirBreaks(4, i, "a call with too many arguments")
+    }
+}
