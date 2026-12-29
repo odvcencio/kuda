@@ -1,0 +1,1158 @@
+// Slide-ready Markdown++ primitives: YAML frontmatter extraction, blank-line
+// `---` slide splitting (outside fences and ::: containers), `:::directive
+// {attrs}` header/attribute parsing, admonition headers, footnotes, and
+// scanner-based PascalCase component tag recognition (zero regex hacks,
+// strict fail-closed safety checks).
+pkg x.mdpp
+
+const (
+    SlideLimit: usize = 512
+    DirectiveAttrLimit: usize = 64
+    ComponentAttrLimit: usize = 64
+)
+
+struct Frontmatter {
+    hasFrontmatter: bool,
+    rawStart: usize,
+    rawEnd: usize,
+    bodyStart: usize,
+    bodyLine: usize,
+}
+
+struct SlideSlice {
+    index: usize,
+    start: usize,
+    end: usize,
+    startLine: usize,
+    endLine: usize,
+}
+
+struct DirectiveAttr {
+    keyStart: usize,
+    keyEnd: usize,
+    valStart: usize,
+    valEnd: usize,
+    isClass: bool,
+    isId: bool,
+}
+
+struct DirectiveHeader {
+    ok: bool,
+    closing: bool,
+    fenceLen: usize,
+    nameStart: usize,
+    nameEnd: usize,
+    titleStart: usize,
+    titleEnd: usize,
+    attrsStart: usize,
+    attrsEnd: usize,
+    hasAttrs: bool,
+    safe: bool,
+    reason: str,
+}
+
+struct DirectiveBlock {
+    nameStart: usize,
+    nameEnd: usize,
+    titleStart: usize,
+    titleEnd: usize,
+    attrsStart: usize,
+    attrsEnd: usize,
+    bodyStart: usize,
+    bodyEnd: usize,
+    line: usize,
+    endLine: usize,
+    hasAttrs: bool,
+    safe: bool,
+}
+
+struct AdmonitionHeader {
+    ok: bool,
+    kindStart: usize,
+    kindEnd: usize,
+    titleStart: usize,
+    titleEnd: usize,
+}
+
+struct ComponentAttr {
+    keyStart: usize,
+    keyEnd: usize,
+    valStart: usize,
+    valEnd: usize,
+    quoted: bool,
+    expr: bool,
+}
+
+struct ComponentTag {
+    tagStart: usize,
+    tagEnd: usize,
+    rawStart: usize,
+    rawEnd: usize,
+    attrsStart: usize,
+    attrsEnd: usize,
+    bodyStart: usize,
+    bodyEnd: usize,
+    line: usize,
+    selfClosing: bool,
+    safe: bool,
+    reason: str,
+}
+
+struct FootnoteEntry {
+    idStart: usize,
+    idEnd: usize,
+    bodyStart: usize,
+    bodyEnd: usize,
+    line: usize,
+}
+
+// Extract optional leading YAML frontmatter delimited by `---` lines.
+// Preserves original byte offsets and 1-indexed body line number.
+func ExtractFrontmatter(src: []u8) -> Frontmatter {
+    var start: usize = 0
+    if src.len >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+        start = 3
+    }
+    var at = start
+    var line: usize = 0
+    var named = false
+    var rawStart: usize = 0
+    while at < src.len {
+        var end = at
+        while end < src.len && src[end] != ByteNewline {
+            end += 1
+        }
+        var text = src[at..end]
+        while text.len > 0 && (mdSpace(text[text.len - 1]) || text[text.len - 1] == ByteCR) {
+            text = text[0..text.len - 1]
+        }
+        line += 1
+        if text.as_str() == "---" {
+            if line == 1 {
+                rawStart = end
+                if rawStart < src.len {
+                    rawStart += 1
+                }
+            } else {
+                if !named {
+                    return Frontmatter.{ hasFrontmatter: false, rawStart: 0, rawEnd: 0, bodyStart: start, bodyLine: 1 }
+                }
+                var bodyStart = end
+                if bodyStart < src.len {
+                    bodyStart += 1
+                }
+                return Frontmatter.{ hasFrontmatter: true, rawStart: rawStart, rawEnd: at, bodyStart: bodyStart, bodyLine: line + 1 }
+            }
+        } else if line == 1 {
+            return Frontmatter.{ hasFrontmatter: false, rawStart: 0, rawEnd: 0, bodyStart: start, bodyLine: 1 }
+        } else if text.len > 0 && text[0] != ByteHash && !named {
+            var i: usize = 0
+            while i < text.len && (mdLetter(text[i]) || mdDigit(text[i]) || text[i] == ByteUnderscore || text[i] == ByteDash) {
+                i += 1
+            }
+            if i == 0 || i == text.len || text[i] != ByteColon {
+                return Frontmatter.{ hasFrontmatter: false, rawStart: 0, rawEnd: 0, bodyStart: start, bodyLine: 1 }
+            }
+            named = true
+        }
+        at = end + 1
+    }
+    return Frontmatter.{ hasFrontmatter: false, rawStart: 0, rawEnd: 0, bodyStart: start, bodyLine: 1 }
+}
+
+func isBlankLine(line: []u8) -> bool {
+    for c in line {
+        if !mdSpace(c) && c != ByteCR {
+            return false
+        }
+    }
+    return true
+}
+
+func isSlideRuleLine(line: []u8) -> bool {
+    var i: usize = 0
+    while i < line.len && i < 4 && line[i] == ByteSpace {
+        i += 1
+    }
+    if i >= 4 || i + 3 > line.len {
+        return false
+    }
+    if line[i] != ByteDash || line[i + 1] != ByteDash || line[i + 2] != ByteDash {
+        return false
+    }
+    var k = i + 3
+    while k < line.len && line[k] == ByteDash {
+        k += 1
+    }
+    while k < line.len && (mdSpace(line[k]) || line[k] == ByteCR) {
+        k += 1
+    }
+    return k == line.len
+}
+
+struct FenceState {
+    ch: u8,
+    len: usize,
+}
+
+// Check if line opens or closes a backtick/tilde code fence.
+func lineFenceInfo(line: []u8, curChar: u8, curLen: usize) -> FenceState {
+    var i: usize = 0
+    while i < line.len && i < 4 && line[i] == ByteSpace {
+        i += 1
+    }
+    if i >= 4 || i >= line.len {
+        return FenceState.{ ch: curChar, len: curLen }
+    }
+    let c = line[i]
+    if c != ByteBacktick && c != ByteTilde {
+        return FenceState.{ ch: curChar, len: curLen }
+    }
+    var n: usize = 0
+    while i + n < line.len && line[i + n] == c {
+        n += 1
+    }
+    if n < 3 {
+        return FenceState.{ ch: curChar, len: curLen }
+    }
+    if curChar == 0 {
+        if c == ByteBacktick {
+            for k in i + n..line.len {
+                if line[k] == ByteBacktick {
+                    return FenceState.{  }
+                }
+            }
+        }
+        return FenceState.{ ch: c, len: n }
+    }
+    if c == curChar && n >= curLen && isBlankLine(line[i + n..]) {
+        return FenceState.{  }
+    }
+    return FenceState.{ ch: curChar, len: curLen }
+}
+
+// Split a Markdown++ deck into slides on blank-line-delimited `---` lines
+// outside fenced code blocks and outside `:::` directive containers, skipping
+// leading YAML frontmatter. Returns the number of slides written to `out`.
+func SplitSlides(src: []u8, mut out: []mut SlideSlice) -> usize {
+    if out.len == 0 {
+        return 0
+    }
+    let fm = ExtractFrontmatter(src)
+    var at = fm.bodyStart
+    var lineNum = fm.bodyLine
+    var slideStart = at
+    var slideStartLine = lineNum
+    var slideCount: usize = 0
+    var fenceChar: u8 = 0
+    var fenceLen: usize = 0
+    var boxDepth: usize = 0
+    var prevBlank = true
+    var prevLineEnd = at
+    var prevLineNum = lineNum
+    while at < src.len {
+        var end = at
+        while end < src.len && src[end] != ByteNewline {
+            end += 1
+        }
+        let line = src[at..end]
+        var nextAt = end
+        if end < src.len {
+            nextAt = end + 1
+        }
+        let blank = isBlankLine(line)
+        let nf = lineFenceInfo(line, fenceChar, fenceLen)
+        let wasFenced = fenceChar != 0
+        fenceChar = nf.ch
+        fenceLen = nf.len
+        if !wasFenced && fenceChar == 0 {
+            let dh = ParseDirectiveHeader(line)
+            if dh.ok {
+                if dh.closing {
+                    if boxDepth > 0 {
+                        boxDepth -= 1
+                    }
+                } else {
+                    boxDepth += 1
+                }
+            }
+            if boxDepth == 0 && prevBlank && isSlideRuleLine(line) {
+                var nextBlank = true
+                if nextAt < src.len {
+                    var nend = nextAt
+                    while nend < src.len && src[nend] != ByteNewline {
+                        nend += 1
+                    }
+                    nextBlank = isBlankLine(src[nextAt..nend])
+                }
+                if nextBlank {
+                    if slideCount < out.len {
+                        var endLine = prevLineNum
+                        if endLine < slideStartLine {
+                            endLine = slideStartLine
+                        }
+                        var sEnd = prevLineEnd
+                        if sEnd < slideStart {
+                            sEnd = slideStart
+                        }
+                        out[slideCount] = SlideSlice.{
+                            index: slideCount,
+                            start: slideStart,
+                            end: sEnd,
+                            startLine: slideStartLine,
+                            endLine: endLine,
+                        }
+                        slideCount += 1
+                    }
+                    at = nextAt
+                    lineNum += 1
+                    slideStart = at
+                    slideStartLine = lineNum
+                    prevLineEnd = at
+                    prevLineNum = lineNum
+                    prevBlank = true
+                    continue
+                }
+            }
+        }
+        prevBlank = blank
+        prevLineEnd = end
+        prevLineNum = lineNum
+        at = nextAt
+        lineNum += 1
+    }
+    if slideCount < out.len {
+        var endLine = prevLineNum
+        if endLine < slideStartLine {
+            endLine = slideStartLine
+        }
+        out[slideCount] = SlideSlice.{
+            index: slideCount,
+            start: slideStart,
+            end: src.len,
+            startLine: slideStartLine,
+            endLine: endLine,
+        }
+        slideCount += 1
+    }
+    return slideCount
+}
+
+// Parse a `:::directive [title] [{attrs}]` or closing `:::` line.
+func ParseDirectiveHeader(rawLine: []u8) -> DirectiveHeader {
+    var line = rawLine
+    if line.len > 0 && line[line.len - 1] == ByteCR {
+        line = line[0..line.len - 1]
+    }
+    if line.len < 3 || line[0] != ByteColon || line[1] != ByteColon || line[2] != ByteColon {
+        return DirectiveHeader.{  }
+    }
+    var n: usize = 3
+    while n < line.len && line[n] == ByteColon {
+        n += 1
+    }
+    var from = n
+    while from < line.len && mdSpace(line[from]) {
+        from += 1
+    }
+    if from == line.len {
+        return DirectiveHeader.{ ok: true, closing: true, fenceLen: n, safe: true }
+    }
+    var to = from
+    while to < line.len && (mdLetter(line[to]) || (to > from && (mdDigit(line[to]) || line[to] == ByteUnderscore || line[to] == ByteDash))) {
+        to += 1
+    }
+    if to == from {
+        return DirectiveHeader.{  }
+    }
+    var restStart = to
+    while restStart < line.len && mdSpace(line[restStart]) {
+        restStart += 1
+    }
+    var attrsStart: usize = 0
+    var attrsEnd: usize = 0
+    var hasAttrs = false
+    var titleStart: usize = 0
+    var titleEnd: usize = 0
+    var safe = true
+    var reason = ""
+    // Form 1: :::name{attrs} [title]  or  :::name {attrs} [title]
+    if restStart < line.len && line[restStart] == ByteLBrace {
+        let close = findClosingBrace(line, restStart)
+        if close == 0 {
+            return DirectiveHeader.{ ok: true, fenceLen: n, nameStart: from, nameEnd: to, safe: false, reason: "unclosed '{' in ::: block attributes" }
+        }
+        hasAttrs = true
+        attrsStart = restStart + 1
+        attrsEnd = close
+        var after = close + 1
+        while after < line.len && mdSpace(line[after]) {
+            after += 1
+        }
+        var tEnd = line.len
+        while tEnd > after && mdSpace(line[tEnd - 1]) {
+            tEnd -= 1
+        }
+        if tEnd - after > 1 && line[after] == ByteQuote && line[tEnd - 1] == ByteQuote {
+            after += 1
+            tEnd -= 1
+        }
+        titleStart = after
+        titleEnd = tEnd
+    } else {
+        // Form 2: :::name [title] [{attrs}]
+        var tEnd = line.len
+        while tEnd > restStart && mdSpace(line[tEnd - 1]) {
+            tEnd -= 1
+        }
+        if tEnd > restStart && line[tEnd - 1] == ByteRBrace {
+            var open = tEnd - 1
+            var inQ: u8 = 0
+            var found = false
+            while open > restStart {
+                open -= 1
+                let ch = line[open]
+                if inQ != 0 {
+                    if ch == inQ && (open == 0 || line[open - 1] != ByteBackslash) {
+                        inQ = 0
+                    }
+                    continue
+                }
+                if ch == ByteQuote || ch == ByteApostrophe {
+                    inQ = ch
+                } else if ch == ByteLBrace {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                hasAttrs = true
+                attrsStart = open + 1
+                attrsEnd = tEnd - 1
+                tEnd = open
+                while tEnd > restStart && mdSpace(line[tEnd - 1]) {
+                    tEnd -= 1
+                }
+            }
+        }
+        var after = restStart
+        if tEnd - after > 1 && line[after] == ByteQuote && line[tEnd - 1] == ByteQuote {
+            after += 1
+            tEnd -= 1
+        }
+        titleStart = after
+        titleEnd = tEnd
+    }
+    if hasAttrs {
+        var check: [DirectiveAttrLimit]DirectiveAttr
+        let _cnt = parseDirectiveAttrsChecked(line[attrsStart..attrsEnd], check[..], &mut safe, &mut reason)
+    }
+    // Disallow raw backslash inside title/attrs for safety.
+    for i in titleStart..titleEnd {
+        if line[i] == ByteBackslash {
+            safe = false
+            reason = "backslash in ::: block title"
+            break
+        }
+    }
+    return DirectiveHeader.{
+        ok: true,
+        closing: false,
+        fenceLen: n,
+        nameStart: from,
+        nameEnd: to,
+        titleStart: titleStart,
+        titleEnd: titleEnd,
+        attrsStart: attrsStart,
+        attrsEnd: attrsEnd,
+        hasAttrs: hasAttrs,
+        safe: safe,
+        reason: reason,
+    }
+}
+
+func findClosingBrace(line: []u8, openAt: usize) -> usize {
+    var i = openAt + 1
+    var inQ: u8 = 0
+    while i < line.len {
+        let c = line[i]
+        if inQ != 0 {
+            if c == ByteBackslash {
+                i += 2
+                continue
+            }
+            if c == inQ {
+                inQ = 0
+            }
+            i += 1
+            continue
+        }
+        if c == ByteQuote || c == ByteApostrophe {
+            inQ = c
+        } else if c == ByteRBrace {
+            return i
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Parse `{.cls1 .cls2 #id key="val" flag}` into structured DirectiveAttr items.
+// Returns the count written into `out`.
+func ParseDirectiveAttrs(attrs: []u8, mut out: []mut DirectiveAttr) -> usize {
+    var safe = true
+    var reason = ""
+    return parseDirectiveAttrsChecked(attrs, out, &mut safe, &mut reason)
+}
+
+func parseDirectiveAttrsChecked(attrs: []u8, mut out: []mut DirectiveAttr, safe: &mut bool, reason: &mut str) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < attrs.len {
+        while i < attrs.len && mdSpace(attrs[i]) {
+            i += 1
+        }
+        if i >= attrs.len {
+            break
+        }
+        let c = attrs[i]
+        if c == ByteBackslash {
+            *safe = false
+            *reason = "backslash in ::: block attributes"
+            return count
+        }
+        if c == ByteDot || c == ByteHash {
+            let isClass = c == ByteDot
+            let isId = c == ByteHash
+            i += 1
+            let start = i
+            while i < attrs.len && (mdLetter(attrs[i]) || mdDigit(attrs[i]) || attrs[i] == ByteDash || attrs[i] == ByteUnderscore) {
+                i += 1
+            }
+            if i == start {
+                *safe = false
+                *reason = "empty class or id in ::: block attributes"
+                return count
+            }
+            if count < out.len {
+                out[count] = DirectiveAttr.{ keyStart: start, keyEnd: i, valStart: start, valEnd: i, isClass: isClass, isId: isId }
+                count += 1
+            }
+            continue
+        }
+        let kStart = i
+        while i < attrs.len && (mdLetter(attrs[i]) || mdDigit(attrs[i]) || attrs[i] == ByteDash || attrs[i] == ByteUnderscore || attrs[i] == ByteColon) {
+            i += 1
+        }
+        let kEnd = i
+        if kEnd == kStart {
+            *safe = false
+            *reason = "invalid attribute name in ::: block"
+            return count
+        }
+        if !mdSafeAttrName(attrs[kStart..kEnd]) {
+            *safe = false
+            *reason = "unsafe attribute name in ::: block"
+            return count
+        }
+        while i < attrs.len && mdSpace(attrs[i]) {
+            i += 1
+        }
+        var vStart = kEnd
+        var vEnd = kEnd
+        if i < attrs.len && attrs[i] == ByteEqual {
+            i += 1
+            while i < attrs.len && mdSpace(attrs[i]) {
+                i += 1
+            }
+            if i >= attrs.len {
+                *safe = false
+                *reason = "missing attribute value in ::: block"
+                return count
+            }
+            let q = attrs[i]
+            if q == ByteQuote || q == ByteApostrophe {
+                i += 1
+                vStart = i
+                while i < attrs.len && attrs[i] != q {
+                    if attrs[i] == ByteBackslash {
+                        *safe = false
+                        *reason = "backslash in ::: block attribute value"
+                        return count
+                    }
+                    i += 1
+                }
+                if i >= attrs.len {
+                    *safe = false
+                    *reason = "unclosed quote in ::: block attributes"
+                    return count
+                }
+                vEnd = i
+                i += 1
+            } else {
+                vStart = i
+                while i < attrs.len && !mdSpace(attrs[i]) && attrs[i] != ByteQuote && attrs[i] != ByteApostrophe && attrs[i] != ByteBackslash {
+                    i += 1
+                }
+                vEnd = i
+            }
+            if mdUnsafeScheme(attrs[vStart..vEnd]) {
+                *safe = false
+                *reason = "unsafe URL scheme in ::: block attribute"
+                return count
+            }
+        }
+        if count < out.len {
+            out[count] = DirectiveAttr.{ keyStart: kStart, keyEnd: kEnd, valStart: vStart, valEnd: vEnd }
+            count += 1
+        }
+    }
+    return count
+}
+
+// Parse an admonition header `[!NOTE] Optional title` (supports NOTE, TIP,
+// IMPORTANT, WARNING, CAUTION).
+func ParseAdmonitionHeader(text: []u8) -> AdmonitionHeader {
+    if text.len < 6 || text[0] != ByteLBracket || text[1] != ByteBang {
+        return AdmonitionHeader.{  }
+    }
+    let names: [5]str = ["note", "tip", "important", "warning", "caution"]
+    for name in names {
+        let closeAt = name.len + 2
+        if text.len <= closeAt || text[closeAt] != ByteRBracket {
+            continue
+        }
+        if !mdIs(text[2..closeAt], name.bytes()) {
+            continue
+        }
+        var tStart = closeAt + 1
+        while tStart < text.len && mdSpace(text[tStart]) {
+            tStart += 1
+        }
+        var tEnd = tStart
+        while tEnd < text.len && text[tEnd] != ByteNewline && text[tEnd] != ByteCR {
+            tEnd += 1
+        }
+        while tEnd > tStart && mdSpace(text[tEnd - 1]) {
+            tEnd -= 1
+        }
+        return AdmonitionHeader.{ ok: true, kindStart: 2, kindEnd: closeAt, titleStart: tStart, titleEnd: tEnd }
+    }
+    return AdmonitionHeader.{  }
+}
+
+// Parse a PascalCase component tag starting at `at` (where `src[at] == '<'`).
+// Handles self-closing `<Chart/>`, paired `<Counter>...</Counter>`, quoted and
+// `{expr}` attribute values, nested same-name tags, and rejects unsafe `on*`
+// event handler attributes or dangerous URL schemes. Zero regex hacks.
+func ParseComponentTag(src: []u8, at: usize, line: usize) -> ComponentTag {
+    if at + 2 >= src.len || src[at] != ByteLT || !mdUpper(src[at + 1]) {
+        return ComponentTag.{  }
+    }
+    var i = at + 1
+    while i < src.len && (mdLetter(src[i]) || mdDigit(src[i]) || src[i] == ByteUnderscore || src[i] == ByteDot) {
+        i += 1
+    }
+    let tagStart = at + 1
+    let tagEnd = i
+    let tagName = src[tagStart..tagEnd].as_str()
+    if i < src.len && !mdSpace(src[i]) && src[i] != ByteNewline && src[i] != ByteCR && src[i] != ByteSlash && src[i] != ByteGT {
+        return ComponentTag.{  }
+    }
+    let attrsStart = i
+    var selfClosing = false
+    var inQ: u8 = 0
+    var braceDepth: usize = 0
+    while i < src.len {
+        let c = src[i]
+        if inQ != 0 {
+            if c == ByteBackslash && i + 1 < src.len {
+                i += 2
+                continue
+            }
+            if c == inQ {
+                inQ = 0
+            }
+            i += 1
+            continue
+        }
+        if braceDepth > 0 {
+            if c == ByteQuote || c == ByteApostrophe {
+                inQ = c
+            } else if c == ByteLBrace {
+                braceDepth += 1
+            } else if c == ByteRBrace {
+                braceDepth -= 1
+            }
+            i += 1
+            continue
+        }
+        if c == ByteQuote || c == ByteApostrophe {
+            inQ = c
+            i += 1
+            continue
+        }
+        if c == ByteLBrace {
+            braceDepth += 1
+            i += 1
+            continue
+        }
+        if c == ByteSlash && i + 1 < src.len && src[i + 1] == ByteGT {
+            let attrsEnd = i
+            var safe = true
+            var reason = ""
+            var parsed: [ComponentAttrLimit]ComponentAttr
+            let _n = parseComponentAttrsChecked(src[attrsStart..attrsEnd], parsed[..], &mut safe, &mut reason)
+            return ComponentTag.{
+                tagStart: tagStart,
+                tagEnd: tagEnd,
+                rawStart: at,
+                rawEnd: i + 2,
+                attrsStart: attrsStart,
+                attrsEnd: attrsEnd,
+                bodyStart: i + 2,
+                bodyEnd: i + 2,
+                line: line,
+                selfClosing: true,
+                safe: safe,
+                reason: reason,
+            }
+        }
+        if c == ByteGT {
+            let attrsEnd = i
+            let bodyStart = i + 1
+            let closeStart = findMatchingComponentClose(src, bodyStart, tagName)
+            if closeStart == 0 {
+                return ComponentTag.{  }
+            }
+            var rawEnd = closeStart + 2 + tagName.len
+            while rawEnd < src.len && mdSpace(src[rawEnd]) {
+                rawEnd += 1
+            }
+            if rawEnd >= src.len || src[rawEnd] != ByteGT {
+                return ComponentTag.{  }
+            }
+            rawEnd += 1
+            var safe = true
+            var reason = ""
+            var parsed: [ComponentAttrLimit]ComponentAttr
+            let _n = parseComponentAttrsChecked(src[attrsStart..attrsEnd], parsed[..], &mut safe, &mut reason)
+            return ComponentTag.{
+                tagStart: tagStart,
+                tagEnd: tagEnd,
+                rawStart: at,
+                rawEnd: rawEnd,
+                attrsStart: attrsStart,
+                attrsEnd: attrsEnd,
+                bodyStart: bodyStart,
+                bodyEnd: closeStart,
+                line: line,
+                selfClosing: selfClosing,
+                safe: safe,
+                reason: reason,
+            }
+        }
+        if c == ByteLT {
+            return ComponentTag.{  }
+        }
+        i += 1
+    }
+    return ComponentTag.{  }
+}
+
+func findMatchingComponentClose(src: []u8, from: usize, tagName: str) -> usize {
+    var i = from
+    var depth: usize = 1
+    while i < src.len {
+        if src[i] == ByteBacktick {
+            let n = countRun(src, i, ByteBacktick)
+            var k = i + n
+            while k < src.len {
+                if src[k] == ByteBacktick {
+                    let m = countRun(src, k, ByteBacktick)
+                    k += m
+                    if m == n {
+                        i = k
+                        break
+                    }
+                    continue
+                }
+                k += 1
+            }
+            if k >= src.len {
+                i += n
+            }
+            continue
+        }
+        if src[i] == ByteLT && i + 1 < src.len {
+            if src[i + 1] == ByteSlash {
+                let start = i + 2
+                if start + tagName.len <= src.len && src[start..start + tagName.len].as_str() == tagName {
+                    var after = start + tagName.len
+                    while after < src.len && mdSpace(src[after]) {
+                        after += 1
+                    }
+                    if after < src.len && src[after] == ByteGT {
+                        depth -= 1
+                        if depth == 0 {
+                            return i
+                        }
+                        i = after + 1
+                        continue
+                    }
+                }
+            } else if i + 1 + tagName.len <= src.len && src[i + 1..i + 1 + tagName.len].as_str() == tagName {
+                let after = i + 1 + tagName.len
+                if after < src.len && (mdSpace(src[after]) || src[after] == ByteNewline || src[after] == ByteGT || src[after] == ByteSlash) {
+                    var k = after
+                    var selfEnd = false
+                    var inQ: u8 = 0
+                    while k < src.len {
+                        let ch = src[k]
+                        if inQ != 0 {
+                            if ch == inQ {
+                                inQ = 0
+                            }
+                            k += 1
+                            continue
+                        }
+                        if ch == ByteQuote || ch == ByteApostrophe {
+                            inQ = ch
+                        } else if ch == ByteSlash && k + 1 < src.len && src[k + 1] == ByteGT {
+                            selfEnd = true
+                            k += 2
+                            break
+                        } else if ch == ByteGT {
+                            k += 1
+                            break
+                        }
+                        k += 1
+                    }
+                    if !selfEnd {
+                        depth += 1
+                    }
+                    i = k
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+func countRun(src: []u8, at: usize, ch: u8) -> usize {
+    var i = at
+    while i < src.len && src[i] == ch {
+        i += 1
+    }
+    return i - at
+}
+
+// Parse attributes of a PascalCase component tag.
+func ParseComponentAttrs(attrs: []u8, mut out: []mut ComponentAttr) -> usize {
+    var safe = true
+    var reason = ""
+    return parseComponentAttrsChecked(attrs, out, &mut safe, &mut reason)
+}
+
+func parseComponentAttrsChecked(attrs: []u8, mut out: []mut ComponentAttr, safe: &mut bool, reason: &mut str) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < attrs.len {
+        while i < attrs.len && (mdSpace(attrs[i]) || attrs[i] == ByteNewline || attrs[i] == ByteCR) {
+            i += 1
+        }
+        if i >= attrs.len {
+            break
+        }
+        let kStart = i
+        while i < attrs.len && (mdLetter(attrs[i]) || mdDigit(attrs[i]) || attrs[i] == ByteDash || attrs[i] == ByteUnderscore || attrs[i] == ByteColon) {
+            i += 1
+        }
+        let kEnd = i
+        if kEnd == kStart {
+            *safe = false
+            *reason = "invalid attribute in component tag"
+            return count
+        }
+        if !mdSafeAttrName(attrs[kStart..kEnd]) {
+            *safe = false
+            *reason = "unsafe attribute in component tag"
+            return count
+        }
+        while i < attrs.len && mdSpace(attrs[i]) {
+            i += 1
+        }
+        var vStart = kEnd
+        var vEnd = kEnd
+        var quoted = false
+        var expr = false
+        if i < attrs.len && attrs[i] == ByteEqual {
+            i += 1
+            while i < attrs.len && mdSpace(attrs[i]) {
+                i += 1
+            }
+            if i >= attrs.len {
+                *safe = false
+                *reason = "missing value in component attribute"
+                return count
+            }
+            let q = attrs[i]
+            if q == ByteQuote || q == ByteApostrophe {
+                quoted = true
+                i += 1
+                vStart = i
+                while i < attrs.len && attrs[i] != q {
+                    if attrs[i] == ByteBackslash && i + 1 < attrs.len {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                }
+                if i >= attrs.len {
+                    *safe = false
+                    *reason = "unclosed quote in component attribute"
+                    return count
+                }
+                vEnd = i
+                i += 1
+            } else if q == ByteLBrace {
+                expr = true
+                let close = findClosingBrace(attrs, i)
+                if close == 0 {
+                    *safe = false
+                    *reason = "unclosed '{' in component attribute"
+                    return count
+                }
+                vStart = i + 1
+                vEnd = close
+                i = close + 1
+            } else {
+                vStart = i
+                while i < attrs.len && !mdSpace(attrs[i]) && attrs[i] != ByteNewline && attrs[i] != ByteCR {
+                    i += 1
+                }
+                vEnd = i
+            }
+            if mdUnsafeScheme(attrs[vStart..vEnd]) {
+                *safe = false
+                *reason = "unsafe URL scheme in component attribute"
+                return count
+            }
+        }
+        if count < out.len {
+            out[count] = ComponentAttr.{ keyStart: kStart, keyEnd: kEnd, valStart: vStart, valEnd: vEnd, quoted: quoted, expr: expr }
+            count += 1
+        }
+    }
+    return count
+}
+
+// Collect all PascalCase component tags outside fenced code blocks and inline
+// code spans. Returns count written into `out`.
+func CollectComponents(src: []u8, mut out: []mut ComponentTag) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    var line: usize = 1
+    var fenceChar: u8 = 0
+    var fenceLen: usize = 0
+    var atLineStart = true
+    while i < src.len {
+        if atLineStart {
+            var end = i
+            while end < src.len && src[end] != ByteNewline {
+                end += 1
+            }
+            let nf = lineFenceInfo(src[i..end], fenceChar, fenceLen)
+            if nf.ch != fenceChar || nf.len != fenceLen {
+                fenceChar = nf.ch
+                fenceLen = nf.len
+                i = end
+                if end < src.len {
+                    i = end + 1
+                }
+                line += 1
+                continue
+            }
+            atLineStart = false
+        }
+        let c = src[i]
+        if c == ByteNewline {
+            line += 1
+            atLineStart = true
+            i += 1
+            continue
+        }
+        if fenceChar != 0 {
+            i += 1
+            continue
+        }
+        if c == ByteBacktick {
+            let n = countRun(src, i, ByteBacktick)
+            var k = i + n
+            var found = false
+            while k < src.len {
+                if src[k] == ByteNewline {
+                    line += 1
+                    k += 1
+                    continue
+                }
+                if src[k] == ByteBacktick {
+                    let m = countRun(src, k, ByteBacktick)
+                    k += m
+                    if m == n {
+                        i = k
+                        found = true
+                        break
+                    }
+                    continue
+                }
+                k += 1
+            }
+            if !found {
+                i += n
+            }
+            continue
+        }
+        if c == ByteLT && i + 1 < src.len && mdUpper(src[i + 1]) {
+            let tag = ParseComponentTag(src, i, line)
+            if tag.tagEnd > tag.tagStart {
+                if count < out.len {
+                    out[count] = tag
+                    count += 1
+                }
+                for k in tag.rawStart..tag.rawEnd {
+                    if src[k] == ByteNewline {
+                        line += 1
+                    }
+                }
+                i = tag.rawEnd
+                continue
+            }
+        }
+        i += 1
+    }
+    return count
+}
+
+// Collect all `:::directive ... :::` containers outside code fences.
+func CollectDirectives(src: []u8, mut out: []mut DirectiveBlock) -> usize {
+    var count: usize = 0
+    var at: usize = 0
+    var lineNum: usize = 1
+    var fenceChar: u8 = 0
+    var fenceLen: usize = 0
+    var stack: [DepthLimit]usize
+    var stackFence: [DepthLimit]usize
+    var depth: usize = 0
+    while at < src.len {
+        var end = at
+        while end < src.len && src[end] != ByteNewline {
+            end += 1
+        }
+        let line = src[at..end]
+        var nextAt = end
+        if end < src.len {
+            nextAt = end + 1
+        }
+        let nf = lineFenceInfo(line, fenceChar, fenceLen)
+        let wasFenced = fenceChar != 0
+        fenceChar = nf.ch
+        fenceLen = nf.len
+        if !wasFenced && fenceChar == 0 {
+            let dh = ParseDirectiveHeader(line)
+            if dh.ok {
+                if dh.closing {
+                    if depth > 0 && stackFence[depth - 1] == dh.fenceLen {
+                        depth -= 1
+                        let idx = stack[depth]
+                        if idx < out.len {
+                            out[idx].bodyEnd = at
+                            out[idx].endLine = lineNum
+                        }
+                    }
+                } else if depth < stack.len {
+                    let idx = count
+                    if count < out.len {
+                        out[count] = DirectiveBlock.{
+                            nameStart: at + dh.nameStart,
+                            nameEnd: at + dh.nameEnd,
+                            titleStart: at + dh.titleStart,
+                            titleEnd: at + dh.titleEnd,
+                            attrsStart: at + dh.attrsStart,
+                            attrsEnd: at + dh.attrsEnd,
+                            bodyStart: nextAt,
+                            bodyEnd: nextAt,
+                            line: lineNum,
+                            endLine: lineNum,
+                            hasAttrs: dh.hasAttrs,
+                            safe: dh.safe,
+                        }
+                        count += 1
+                    }
+                    stack[depth] = idx
+                    stackFence[depth] = dh.fenceLen
+                    depth += 1
+                }
+            }
+        }
+        at = nextAt
+        lineNum += 1
+    }
+    return count
+}
+
+// Collect footnote definitions (`[^id]: text`) outside code fences.
+func CollectFootnotes(src: []u8, mut out: []mut FootnoteEntry) -> usize {
+    var count: usize = 0
+    var at: usize = 0
+    var lineNum: usize = 1
+    var fenceChar: u8 = 0
+    var fenceLen: usize = 0
+    while at < src.len {
+        var end = at
+        while end < src.len && src[end] != ByteNewline {
+            end += 1
+        }
+        let line = src[at..end]
+        var nextAt = end
+        if end < src.len {
+            nextAt = end + 1
+        }
+        let nf = lineFenceInfo(line, fenceChar, fenceLen)
+        let wasFenced = fenceChar != 0
+        fenceChar = nf.ch
+        fenceLen = nf.len
+        if !wasFenced && fenceChar == 0 && line.len > 3 && line[0] == ByteLBracket && line[1] == ByteCaret {
+            var k: usize = 2
+            while k < line.len && line[k] != ByteRBracket {
+                let ch = line[k]
+                if !mdLetter(ch) && !mdDigit(ch) && ch != ByteUnderscore && ch != ByteDash {
+                    k = 0
+                    break
+                }
+                k += 1
+            }
+            if k > 2 && k + 1 < line.len && line[k + 1] == ByteColon {
+                var bStart = k + 2
+                while bStart < line.len && mdSpace(line[bStart]) {
+                    bStart += 1
+                }
+                if count < out.len {
+                    out[count] = FootnoteEntry.{
+                        idStart: at + 2,
+                        idEnd: at + k,
+                        bodyStart: at + bStart,
+                        bodyEnd: end,
+                        line: lineNum,
+                    }
+                    count += 1
+                }
+            }
+        }
+        at = nextAt
+        lineNum += 1
+    }
+    return count
+}
