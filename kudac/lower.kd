@@ -1135,6 +1135,7 @@ func lw_local(src: []u8, n: u32, t: u32, param: u8) -> u32 {
     }
     lw_grant_state[id] = 0u8
     lw_mutable[id] = false
+    lw_fixed_view[id] = 0
     lw_closure[id] = 0
     lw_hide[id] = 0
     ir_loc_name_off[id] = lw_save_name(src, n)
@@ -1176,6 +1177,24 @@ func lw_emit(kind: u32, dst: u32, ex: u32, yes: u32, no: u32) -> u32 {
 }
 
 func lw_simple(kind: u32, dst: u32, ex: u32) {
+    let fixed = lw_fixed(ex)
+    if fixed != 0 {
+        // Follow a slice of a constant to the local that takes it. A slice
+        // that goes further could change the constant unseen.
+        var t: u32 = IR_NONE
+        if kind == IR_STMT_LET || kind == IR_STMT_SET {
+            if mir_ty_kind(mir_loc_ty(dst)) == IR_TY_SLICE {
+                lw_fixed_view[dst] = fixed
+            }
+        } else if kind == IR_STMT_FIELD_SET || kind == IR_STMT_INDEX_SET {
+            t = mir_ex_ty(dst)
+        } else if kind == IR_STMT_RETURN {
+            t = ir_fn_ret_ty[lw_fi]
+        }
+        if fixed == 2 && t != IR_NONE && mir_ty_kind(t) == IR_TY_SLICE {
+            lw_error_at(0u32, "a slice of a package constant in a record, an array or a result")
+        }
+    }
     let _st: u32 = lw_emit(kind, dst, ex, IR_NONE, IR_NONE)
 }
 
@@ -1184,6 +1203,7 @@ func lw_temp(t: u32, ex: u32) -> u32 {
     if id == IR_NONE {
         return lw_bad()
     }
+    lw_fixed_view[id] = 0
     if ex != IR_NONE {
         lw_simple(IR_STMT_LET, id, ex)
     }
@@ -1968,7 +1988,7 @@ func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, na
                 arg = lw_expr(src, ch, pt, depth + 1)
             }
             // Reject mutable slice parameters when their argument aliases readonly storage.
-            if lw_wasm_records && fi < g_ir_fn_count && mir_ty_kind(pt) == IR_TY_SLICE && lw_mutable[mir_fn_param(fi, count)] && lw_wasm_readonly(arg) {
+            if fi < g_ir_fn_count && mir_ty_kind(pt) == IR_TY_SLICE && lw_mutable[mir_fn_param(fi, count)] && lw_readonly(arg) {
                 return lw_bad_at(lw_start[n], "mutable slice argument aliases readonly storage")
             }
             if pt == IR_NONE {
@@ -2376,7 +2396,9 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
                     if ev != IR_NONE {
                         return ev
                     }
-                    return lw_bad()
+                    if lw_external(lw_hash(src, lw_last[a]), target) == IR_NONE {
+                        return lw_bad()
+                    }
                 }
             }
             obj = lw_expr(src, a, IR_NONE, d)
@@ -2485,6 +2507,9 @@ func lw_pattern(src: []u8, n: u32, x: u32, depth: u32) -> u32 {
         pat = lw_first[n]
     }
     let v: u32 = lw_expr(src, pat, mir_ex_ty(x), depth + 1)
+    if mir_ty_kind(mir_ex_ty(v)) == IR_TY_ARRAY {
+        return lw_bad_at(lw_start[pat], "a match arm that names an array")
+    }
     return mir_expr_binop(IR_TY_BOOL, IR_OP_EQ, x, lw_cast(v, mir_ex_ty(x)))
 }
 
@@ -2694,6 +2719,9 @@ func lw_loop(src: []u8, n: u32, depth: u32) {
         let low: u32 = lw_expr(src, start, IR_NONE, depth + 1)
         let t: u32 = mir_ex_ty(low)
         let id: u32 = mir_add_local(lw_fi, t, 0u8, lw_hash(src, item))
+        if id != IR_NONE {
+            lw_fixed_view[id] = 0
+        }
         if id == IR_NONE {
             lw_error()
             return
@@ -2788,9 +2816,32 @@ func lw_writable(ex: u32) -> bool {
         base = mir_expr_lhs(base)
     }
     if mir_expr_kind(base) == IR_EXPR_GLOBAL {
-        return true
+        return !ir_glob_fixed[mir_expr_lhs(base)]
     }
     return mir_expr_kind(base) == IR_EXPR_LOCAL && lw_mutable[mir_expr_lhs(base)]
+}
+
+// 2 if ex is a table that is a constant, a part of one or a slice of one, 1 if
+// it can be a slice of one, and 0 for any other value.
+func lw_fixed(ex: u32) -> u8 {
+    if ex == IR_NONE {
+        return 0
+    }
+    var base = ex
+    while mir_expr_kind(base) == IR_EXPR_FIELD || mir_expr_kind(base) == IR_EXPR_DEREF || mir_expr_kind(base) == IR_EXPR_INDEX || mir_expr_kind(base) == IR_EXPR_SLICE {
+        base = mir_expr_lhs(base)
+    }
+    if mir_expr_kind(base) == IR_EXPR_GLOBAL && ir_glob_fixed[mir_expr_lhs(base)] {
+        return 2
+    }
+    if mir_expr_kind(base) == IR_EXPR_LOCAL {
+        return lw_fixed_view[mir_expr_lhs(base)]
+    }
+    return 0
+}
+
+func lw_readonly(ex: u32) -> bool {
+    return lw_fixed(ex) != 0 || (lw_wasm_records && lw_wasm_readonly(ex))
 }
 
 func lw_wasm_readonly(ex: u32) -> bool {
@@ -2863,6 +2914,10 @@ func lw_local_binding(src: []u8, n: u32, depth: u32, mutable: bool) {
         lw_mutable[id] = mutable
         if mir_ty_kind(t) == IR_TY_SLICE {
             let annotation = lw_after(src, n, ":")
+            if annotation != 0 && lw_fixed(v) != 0 && lw_after(src, annotation, "mut") != 0 {
+                lw_error_at(lw_start[init], "writable slice cannot alias readonly storage")
+                return
+            }
             lw_mutable[id] = lw_writable(v) && (annotation == 0 || lw_after(src, annotation, "mut") != 0)
         } else if lw_wasm_records && mir_ty_kind(t) == IR_TY_REF {
             let annotation = lw_after(src, n, ":")
@@ -2936,7 +2991,7 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         let place: u32 = lw_expr(src, a, IR_NONE, d)
         let t: u32 = mir_ex_ty(place)
         // A writable slice local must not be rebound to a readonly alias.
-        if lw_wasm_records && lw_wasm_readonly(place) {
+        if lw_readonly(place) {
             lw_error_at(lw_start[a], "cannot assign to readonly binding")
             return
         }
@@ -2947,7 +3002,7 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         let op: u32 = lw_compound_op(src, lw_start[b], lw_start[b] + cst_size[b])
         let val: u32 = lw_expr(src, lw_next[b], t, d)
         // Writable slice locals cannot take aliases from readonly storage.
-        if lw_wasm_records && mir_ty_kind(t) == IR_TY_SLICE && lw_writable(place) && lw_wasm_readonly(val) {
+        if mir_ty_kind(t) == IR_TY_SLICE && lw_writable(place) && lw_readonly(val) {
             lw_error_at(lw_start[lw_next[b]], "writable slice cannot alias readonly storage")
             return
         }
@@ -3256,6 +3311,243 @@ func lw_fields(src: []u8, n: u32, id: u32) {
     }
 }
 
+// The target of the build, for a message.
+var lw_target: str
+
+// Refuse a table that this target cannot store.
+func lw_table_error(site: u32, what: str) {
+    // No function is at fault.
+    lw_fi = IR_NONE
+    ty_size = 0
+    if ty_put(what) && ty_put(" (--target=") && ty_put(lw_target) && ty_put(")") {
+        lw_error_at(site, str.from_bytes(ty_buf[0..ty_size]))
+    } else {
+        lw_error_at(site, what)
+    }
+}
+
+// Whether the first value of the constant or variable at n is an array literal.
+func lw_is_table(src: []u8, n: u32) -> bool {
+    return fl_sym(lw_after(src, n, "=")) == fl_array
+}
+
+// Element n as a value of type t, or IR_NONE. The caller reports the failure.
+func lw_table_value(src: []u8, n: u32, t: u32) -> u32 {
+    let errors = g_lw_errs
+    var ex = lw_expr(src, n, t, 0u32)
+    if errors == g_lw_errs && mir_ty_float(t) {
+        ex = lw_cast(ex, t)
+    }
+    if errors == g_lw_errs {
+        ex = ir_opt_expr(ex, 0u32)
+    }
+    if errors != g_lw_errs {
+        g_lw_errs = errors
+        return IR_NONE
+    }
+    return ex
+}
+
+// The value of node n, which tb_read does not know: a name of another package,
+// a size, or a number in a base that it does not read.
+func lw_table_leaf(src: []u8, n: u32) -> TableValue {
+    var v: TableValue
+    let ex = lw_table_value(src, n, IR_NONE)
+    let t = mir_ex_ty(ex)
+    let k = mir_expr_kind(ex)
+    if ex == IR_NONE || (k != IR_EXPR_INT && k != IR_EXPR_BOOL && k != IR_EXPR_FLOAT) || mir_ty_kind(t) == IR_TY_ENUM {
+        return v
+    }
+    if mir_ty_float(t) {
+        v.kind = TB_F64
+        if t == IR_TY_F32 {
+            v.kind = TB_F32
+        }
+        return v
+    }
+    if t == IR_TY_BOOL {
+        v.kind = TB_BOOL
+    } else {
+        v.kind = mir_ty_size(t) * 8
+        if mir_ty_signed(t) {
+            v.kind += 256
+        }
+        // A constant without a type is an i64 here and not for the package
+        // compiler.
+        if v.kind == TB_I64 {
+            v.kind = TB_LOOSE
+        }
+    }
+    v.known = true
+    v.neg = mir_ty_signed(t) && mir_expr_ival(ex) < 0
+    v.mag = mir_expr_ival(ex) as u64
+    if v.neg {
+        v.mag = 0 - v.mag
+    }
+    return v
+}
+
+// Store element n of a table with numbers of type t.
+func lw_table_element(src: []u8, n: u32, t: u32) {
+    if g_ir_elem_count == IR_MAX_ELEMENTS {
+        lw_table_error(lw_start[n], "the package tables have too many elements")
+        return
+    }
+    var ex: u32 = IR_NONE
+    var value: i64 = 0
+    var exp: i32 = 0
+    if mir_ty_kind(t) == IR_TY_ENUM {
+        var h = lw_hash(src, lw_last[n])
+        if lw_first[n] != 0 && lw_eq(src, lw_first[n], ".") {
+            let id = mir_ty_elem(t)
+            for i in ir_en_variant_start[id]..ir_en_variant_start[id] + ir_en_variant_count[id] {
+                if ir_variant_name_hash[i] == h {
+                    ex = mir_expr_int(t, ir_variant_value[i])
+                }
+            }
+        } else {
+            ex = lw_table_value(src, n, t)
+        }
+        if ex == IR_NONE || mir_expr_kind(ex) != IR_EXPR_INT || mir_ex_ty(ex) != t {
+            lw_table_error(lw_start[n], "this is not a value of the enum of a package table")
+            return
+        }
+        value = ir_narrow(t, mir_expr_ival(ex))
+    } else {
+        let want = lw_table_kind(t)
+        let diags = g_sema_diag_count
+        tb_lowering = true
+        var v = tb_read(src, n, want, 0)
+        tb_lowering = false
+        if want == TB_BOOL && v.kind == TB_BOOL && !v.known && diags == g_sema_diag_count {
+            // A comparison of floats.
+            ex = lw_table_value(src, n, t)
+            v.known = ex != IR_NONE && mir_expr_kind(ex) == IR_EXPR_BOOL
+            v.mag = 0
+            if v.known {
+                v.mag = mir_expr_ival(ex) as u64
+            }
+            ex = IR_NONE
+        }
+        if want == TB_F64 || want == TB_F32 {
+            if v.kind == want || v.kind == TB_F64 || v.kind == TB_F32 || tb_whole(v.kind) {
+                ex = lw_table_value(src, n, t)
+            }
+            if ex != IR_NONE && mir_expr_kind(ex) == IR_EXPR_FLOAT {
+                value = mir_expr_ival(ex)
+                exp = mir_expr_op(ex) as i32
+                if !ir_fp_finite(ir_fp_bits(t, value, exp), t == IR_TY_F64) {
+                    lw_table_error(lw_start[n], "this element of a package table overflows its type")
+                    return
+                }
+            } else {
+                ex = IR_NONE
+            }
+        } else if want != 0 && v.known && (want == v.kind || (want != TB_BOOL && tb_whole(v.kind))) {
+            guard want == TB_BOOL || tb_fits(v, want) || tb_covers(v, want) else {
+                lw_table_error(lw_start[n], "this element of a package table overflows its type")
+                return
+            }
+            value = ir_narrow(t, tb_pattern(v) as i64)
+            ex = 0
+        }
+        if ex == IR_NONE {
+            lw_table_error(lw_start[n], "this element of a package table is not a constant that this target can compute")
+            return
+        }
+    }
+    ir_elem_value[g_ir_elem_count] = value
+    ir_elem_exp[g_ir_elem_count] = exp
+    g_ir_elem_count += 1
+}
+
+// The kind of value that type t holds, or 0.
+func lw_table_kind(t: u32) -> u32 {
+    if t == IR_TY_BOOL {
+        return TB_BOOL
+    }
+    if t == IR_TY_F64 {
+        return TB_F64
+    }
+    if t == IR_TY_F32 {
+        return TB_F32
+    }
+    if t != IR_TY_U8 && t != IR_TY_I8 && t != IR_TY_U16 && t != IR_TY_I16 && t != IR_TY_U32 && t != IR_TY_I32 && t != IR_TY_U64 && t != IR_TY_I64 {
+        return 0
+    }
+    var kind = mir_ty_size(t) * 8
+    if mir_ty_signed(t) {
+        kind += 256
+    }
+    return kind
+}
+
+// Store the elements of the array literal at node open, a value of type t.
+func lw_table(src: []u8, open: u32, t: u32, depth: u32) {
+    let elem = mir_ty_elem(t)
+    var found: u32 = 0
+    var part = lw_next[lw_first[open]]
+    while part != 0 && part != lw_last[open] && g_lw_errs == 0 {
+        if fl_sym(part) != g_ssym_comma {
+            found += 1
+            if mir_ty_kind(elem) != IR_TY_ARRAY {
+                lw_table_element(src, part, elem)
+            } else if fl_sym(part) == fl_array && depth < 32 {
+                lw_table(src, part, elem, depth + 1)
+            } else {
+                lw_table_error(lw_start[part], "an element of this package table is not an array literal")
+            }
+        }
+        part = lw_next[part]
+    }
+    if found != mir_ty_len(t) && g_lw_errs == 0 {
+        lw_table_error(lw_start[open], "the length of this package table is not the number of its elements")
+    }
+}
+
+// Declare the constant or variable at n, whose first value is an array literal.
+func lw_table_spec(src: []u8, n: u32, kind: u32) {
+    let name = lw_child(n, g_sym_identifier)
+    let open = lw_after(src, n, "=")
+    let h = lw_hash(src, name)
+    if lw_units && lw_declared(kind, h) {
+        lw_error()
+        return
+    }
+    let t = lw_type(src, lw_after(src, n, ":"), 0u32)
+    if g_lw_errs != 0 {
+        return
+    }
+    if t == IR_NONE || mir_ty_kind(t) != IR_TY_ARRAY {
+        lw_table_error(lw_start[open], "an array literal where the type is not a fixed array")
+        return
+    }
+    let leaf = mir_leaf(t)
+    if lw_table_kind(leaf) == 0 && mir_ty_kind(leaf) != IR_TY_ENUM {
+        lw_table_error(lw_start[open], "a package table whose elements are not numbers, truth values or enum values")
+        return
+    }
+    let first = g_ir_elem_count
+    lw_table(src, open, t, 0u32)
+    let i = g_ir_glob_count
+    if i >= IR_MAX_GLOBALS {
+        lw_error()
+    }
+    if g_lw_errs != 0 {
+        return
+    }
+    ir_glob_ty[i] = t
+    ir_glob_value[i] = 0
+    ir_glob_exp[i] = 0
+    ir_glob_data[i] = first + 1
+    ir_glob_fixed[i] = kind == AST_DECL_CONST
+    ir_glob_name_off[i] = lw_save_name(src, name)
+    ir_glob_name_len[i] = cst_size[name]
+    ir_glob_name_hash[i] = h
+    ir_glob_owner[i] = lw_owner as u8
+    g_ir_glob_count = i + 1
+}
+
 func lw_binding_spec(src: []u8, n: u32, kind: u32) {
     let name: u32 = lw_child(n, g_sym_identifier)
     let h: u64 = lw_hash(src, name)
@@ -3314,6 +3606,8 @@ func lw_binding_spec(src: []u8, n: u32, kind: u32) {
             ir_glob_high[i] = mir_high(e)
         }
         ir_glob_ty[i] = t
+        ir_glob_data[i] = 0
+        ir_glob_fixed[i] = false
         ir_glob_value[i] = v
         ir_glob_exp[i] = exp
         ir_glob_name_off[i] = lw_save_name(src, name)
@@ -3324,7 +3618,10 @@ func lw_binding_spec(src: []u8, n: u32, kind: u32) {
     }
 }
 
-func lw_binding(src: []u8, n: u32, kind: u32) {
+// Declare the constants or variables of declaration node n: the tables, or all
+// others. An element of a table can name a constant that comes after it, so the
+// tables come last.
+func lw_binding(src: []u8, n: u32, kind: u32, tables: bool) {
     var want: u32 = lw_s_var_spec
     if kind == AST_DECL_CONST {
         want = lw_s_const_spec
@@ -3334,11 +3631,19 @@ func lw_binding(src: []u8, n: u32, kind: u32) {
     while sp_nd != 0 {
         if (cst_sym[sp_nd] as u32) == want {
             saw = true
-            lw_binding_spec(src, sp_nd, kind)
+            if lw_is_table(src, sp_nd) != tables {
+                sp_nd = lw_next[sp_nd]
+                continue
+            }
+            if tables {
+                lw_table_spec(src, sp_nd, kind)
+            } else {
+                lw_binding_spec(src, sp_nd, kind)
+            }
         }
         sp_nd = lw_next[sp_nd]
     }
-    if !saw {
+    if !saw && !tables {
         lw_binding_spec(src, n, kind)
     }
 }
@@ -3353,6 +3658,10 @@ func lw_parameter(src: []u8, ch: u32) {
         let tk = mir_ty_kind(t)
         let leading_mut = (tk == IR_TY_STRUCT || tk == IR_TY_ARRAY) && first_tok != 0 && first_tok != name_node && lw_eq(src, first_tok, "mut")
         lw_mutable[local] = leading_mut || lw_after(src, type_node, "mut") != 0
+        // The caller can pass a table that is a constant.
+        if lw_target == "gopkg" && tk == IR_TY_SLICE && !lw_mutable[local] {
+            lw_fixed_view[local] = 1
+        }
     }
 }
 
@@ -3535,9 +3844,14 @@ func lower_register_unit_decls(blob: []u8, src: []u8, unit: u32) -> bool {
             ei += 1
         }
         if kind == AST_DECL_CONST || kind == AST_DECL_GLOBAL {
-            lw_binding(src, ast_cst_node[di], kind)
+            lw_binding(src, ast_cst_node[di], kind, false)
         }
         di += 1
+    }
+    for i in 0..g_ast_decl_count {
+        if (ast_kind[i] == AST_DECL_CONST || ast_kind[i] == AST_DECL_GLOBAL) && g_lw_errs == 0 {
+            lw_binding(src, ast_cst_node[i], ast_kind[i], true)
+        }
     }
     di = 0u32
     while di < g_ast_decl_count {
@@ -5043,6 +5357,10 @@ var lw_grant_opener: [512]u64
 var lw_grant_state: [IR_MAX_LOCALS]u8
 
 var lw_mutable: [IR_MAX_LOCALS]bool
+
+// 2 for a local slice of a table that is a constant, and 1 for a slice that can
+// be one, which is a parameter without `mut`.
+var lw_fixed_view: [IR_MAX_LOCALS]u8
 
 var lw_fn_sym: [IR_MAX_FUNCS]u32
 

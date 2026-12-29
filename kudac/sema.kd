@@ -8329,6 +8329,16 @@ func sema_flow(blob: []u8, src: []u8) {
             fl_constants(src, di as u32, constSpec)
         }
     }
+    for i in 0..fl_constant_count {
+        tb_states[i] = 0
+    }
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] == AST_DECL_CONST {
+            tb_tables(src, di as u32, constSpec)
+        } else if ast_kind[di] == AST_DECL_GLOBAL {
+            tb_tables(src, di as u32, safety_var_sym)
+        }
+    }
     for di in 0..g_ast_decl_count {
         if ast_cst_node[di] != 0 {
             walk_begin(ast_cst_node[di], sema_compute_cst_decl_start(di as u32))
@@ -9465,6 +9475,9 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         let _arg = fl_visit(src, first, false)
         return fl_value(src, lw_last[n])
     }
+    if sym == safety_unary_sym && fl_text(src, first) == "&" && fl_text(src, lw_next[first]) == "mut" {
+        tb_store(src, fl_root(lw_last[n]), n, "cannot take &mut of immutable binding \"")
+    }
     if sym == safety_unary_sym && fl_text(src, first) == "*" {
         let value = fl_visit(src, lw_last[n], false)
         if fl_sym(value.shape) == fl_pointer {
@@ -9583,6 +9596,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
         if i < fl_count && fl_iteration[i] {
             fl_diag(3306, n)
         }
+        tb_store(src, base, first, "cannot assign to immutable binding \"")
         let value = lw_next[op]
         let want = ty_target(src, to, base)
         ty_expect(value, want)
@@ -10732,7 +10746,7 @@ const SEMA_MIXED: str = "incompatible operation: "
 
 // A note that starts so stands in place of the text of its code.
 func sema_note_alone(note: str) -> bool {
-    return note.starts_with(SEMA_MIXED) || note.starts_with(MT_ARM) || note.starts_with(MT_VALUE)
+    return note.starts_with(SEMA_MIXED) || note.starts_with(MT_ARM) || note.starts_with(MT_VALUE) || tb_alone(note)
 }
 
 func fl_bitwise(op: str) -> bool {
@@ -12448,6 +12462,752 @@ func fl_constants(src: []u8, di: u32, sym: u32) {
                 fl_const_units[slot] = wanted
             }
             fl_constant_count = slot + 1
+        }
+        spec = lw_next[spec]
+    }
+}
+
+// A table is a package constant or variable whose first value is an array
+// literal. The package compiler computes the elements in standalone/tables.kd.
+// These are the same rules, for a file that is not compiled, and for the other
+// targets, which take the numbers from here. An element that they cannot judge
+// stays for the compiler of the target.
+//
+// This is the value of an element, or only its kind. A whole number is a sign and a
+// magnitude, and its kind is its fl_int_bits.
+struct TableValue {
+    mag: u64,
+    neg: bool,
+    known: bool,
+    // One of its operators works on bits, so it can be a pattern of bits.
+    bits: bool,
+    kind: u32,
+}
+
+const (
+    TB_BOOL: u32 = 1
+    TB_F64: u32 = 2
+    TB_F32: u32 = 3
+    TB_TEXT: u32 = 4
+    TB_BYTES: u32 = 5
+    TB_TABLE: u32 = 6
+    TB_I64: u32 = 320
+    // A whole number of 64 bits whose type is not certain.
+    TB_LOOSE: u32 = 321
+    TB_U64: u32 = 64
+)
+
+const TB_COUNTED: str = " elements in array literal, found "
+
+const TB_ELEMENT: str = "this element overflows type "
+
+const TB_LOST: str = "the number that this operator gives does not fit in 64 bits"
+
+const TB_COMPUTED: str = "a computed initializer of a constant or a package variable"
+
+const TB_NOT_ARRAY: str = "an array literal where the type is not a fixed array"
+
+const TB_TOP: u64 = 9223372036854775808
+
+// The kind of each constant whose value fl_constant does not have. State 1 is
+// a constant that is read now, 2 one that has been read.
+var tb_kinds: [SEMA_MAX_GLOBALS]u16
+
+var tb_states: [SEMA_MAX_GLOBALS]u8
+
+// True while the value of another constant is read, which has its own rules.
+var tb_quiet: bool
+
+// True while a target takes the elements. The constants of other packages have
+// a value then.
+var tb_lowering: bool
+
+func tb_say(code: u32, n: u32, a: str, b: str, c: str) {
+    let slot = g_sema_diag_count
+    fl_diag(code, n)
+    ty_size = 0
+    if slot != g_sema_diag_count && ty_put(a) && ty_put(b) && ty_put(c) {
+        sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+    }
+}
+
+// Whether the note of a message about a table stands in place of the text of
+// its code.
+func tb_alone(note: str) -> bool {
+    return note.starts_with("integer literal ") || note.starts_with(TB_ELEMENT) || note.starts_with("the number that ") || note.contains(TB_COUNTED) || note.contains(" immutable binding ")
+}
+
+func tb_digits(n: u64) -> FlowWord {
+    var digits: [20]u8
+    var at = digits.len
+    var rest = n
+    while at == digits.len || rest != 0 {
+        at -= 1
+        digits[at] = (48 + rest % 10) as u8
+        rest /= 10
+    }
+    return fl_keep(str.from_bytes(digits[at..]))
+}
+
+func tb_whole(kind: u32) -> bool {
+    return kind >= 8
+}
+
+func tb_kind(src: []u8, node: u32) -> u32 {
+    let ty = fl_unaliased(src, node)
+    if fl_sym(ty) == fl_array_type {
+        return TB_TABLE
+    }
+    if fl_sym(ty) == fl_slice_type && fl_text(src, lw_last[ty]) == "u8" {
+        return TB_BYTES
+    }
+    let name = ty_primitive(fl_text(src, ty))
+    if name == "bool" {
+        return TB_BOOL
+    }
+    if name == "f64" {
+        return TB_F64
+    }
+    if name == "f32" {
+        return TB_F32
+    }
+    if name == "str" {
+        return TB_TEXT
+    }
+    return fl_int_bits(name)
+}
+
+func tb_name(kind: u32) -> str {
+    return match kind {
+        1 => "bool",
+        2 => "f64",
+        3 => "f32",
+        4 => "str",
+        5 => "[]u8",
+        8 => "u8",
+        16 => "u16",
+        32 => "u32",
+        64 => "u64",
+        264 => "i8",
+        272 => "i16",
+        288 => "i32",
+        _ => "i64",
+    }
+}
+
+// The number v as the 64 bits of its two's complement.
+func tb_pattern(v: TableValue) -> u64 {
+    if v.neg {
+        return 0 - v.mag
+    }
+    return v.mag
+}
+
+// The number that the low bits of x are in a whole-number type.
+func tb_narrow(x: u64, kind: u32, bits: bool) -> TableValue {
+    let width = (kind & 255) as u64
+    if width > 64 {
+        return TableValue.{ kind: kind, bits: bits }
+    }
+    var mask = SAFETY_MAX
+    if width < 64 {
+        mask = (1u64 << width) - 1
+    }
+    let low = x & mask
+    if kind >= 256 && ((low >> (width - 1)) & 1) != 0 {
+        return TableValue.{ mag: (0 - low) & mask, neg: true, known: true, bits: bits, kind: kind }
+    }
+    return TableValue.{ mag: low, known: true, bits: bits, kind: kind }
+}
+
+// The result of an operator whose left operand has the type kind.
+func tb_result(n: u32, mag: u64, neg: bool, lost: bool, bits: bool, kind: u32) -> TableValue {
+    if lost || (neg && mag > TB_TOP) {
+        if !tb_quiet {
+            tb_say(2004, n, TB_LOST, "", "")
+        }
+        return TableValue.{ kind: kind }
+    }
+    var to = kind
+    if neg && mag != 0 {
+        if kind < 256 {
+            to = TB_I64
+        }
+    } else if mag >= TB_TOP {
+        to = TB_U64
+    }
+    return TableValue.{ mag: mag, neg: neg && mag != 0, known: true, bits: bits, kind: to }
+}
+
+// The value of expression n, which is an element of type want or a part of it.
+func tb_read(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
+    var v: TableValue
+    if depth > 128 {
+        sema_full(FULL_NEST, 128, lw_start[n])
+        return v
+    }
+    let sym = fl_sym(n)
+    let first = lw_first[n]
+    if sym == fl_paren {
+        return tb_read(src, lw_next[first], want, depth + 1)
+    }
+    if sym == fl_int || sym == fl_float {
+        var name = fl_scalar(src, n)
+        if fl_text(src, n).starts_with("0x") && (name == "f32" || name == "f64") {
+            // These are digits of a hexadecimal number.
+            name = "integer"
+        }
+        v.kind = tb_literal(name, want)
+        if tb_whole(v.kind) {
+            v.mag = safety_amount(src, ChildSpan.{ sym: fl_int, st: lw_start[n], en: lw_start[n] + cst_size[n] })
+            v.known = safety_amount_valid
+            if !v.known && tb_lowering {
+                return lw_table_leaf(src, n)
+            }
+        }
+        return v
+    }
+    if sym == fl_bool {
+        v.kind = TB_BOOL
+        v.known = true
+        v.mag = tb_truth(fl_text(src, n) == "true")
+        return v
+    }
+    if sym == g_sym_string_lit {
+        v.kind = TB_TEXT
+        return v
+    }
+    if sym == g_sym_identifier {
+        return tb_constant(src, n, want, depth)
+    }
+    if sym == fl_cast {
+        let x = tb_read(src, first, want, depth + 1)
+        let kind = tb_kind(src, lw_last[n])
+        if x.known && tb_whole(kind) {
+            return tb_narrow(tb_pattern(x), kind, x.bits)
+        }
+        v.kind = kind
+        v.bits = x.bits
+        return v
+    }
+    if sym == safety_unary_sym {
+        let op = fl_text(src, first)
+        let x = tb_read(src, lw_last[n], want, depth + 1)
+        if op == "!" {
+            v.kind = TB_BOOL
+            v.known = x.known
+            v.mag = tb_truth(x.mag == 0)
+        } else if op == "-" || op == "~" {
+            v.kind = x.kind
+            if x.known && tb_whole(x.kind) && op == "~" {
+                return tb_narrow(~tb_pattern(x), x.kind, true)
+            }
+            if x.known && tb_whole(x.kind) {
+                return tb_result(n, x.mag, !x.neg, false, x.bits, x.kind)
+            }
+        }
+        return v
+    }
+    if sym == fl_binary {
+        return tb_binary(src, n, want, depth)
+    }
+    if sym == fl_index {
+        // An element of a table has no value here, and no other index has one.
+        tb_uses(src, n, 0)
+        return v
+    }
+    if tb_lowering && sym != g_ssym_call_expr {
+        return lw_table_leaf(src, n)
+    }
+    if sym == g_ssym_call_expr && fl_sym(first) == g_sym_identifier && !tb_quiet {
+        tb_say(2415, n, TB_COMPUTED, "", "")
+    }
+    return v
+}
+
+// The kind of a number that is written out. One without a suffix has the type
+// that is wanted.
+func tb_literal(name: str, want: u32) -> u32 {
+    if name == "float" {
+        if want == TB_F32 {
+            return TB_F32
+        }
+        return TB_F64
+    }
+    if name == "integer" {
+        if want == TB_F64 || want == TB_F32 || tb_whole(want) {
+            return want
+        }
+        return TB_I64
+    }
+    if name == "f64" {
+        return TB_F64
+    }
+    if name == "f32" {
+        return TB_F32
+    }
+    return fl_int_bits(name)
+}
+
+func tb_binary(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
+    var v: TableValue
+    let at = lw_next[lw_first[n]]
+    let op = fl_text(src, at)
+    let a = tb_read(src, lw_first[n], want, depth + 1)
+    let b = tb_read(src, lw_last[n], a.kind, depth + 1)
+    let known = a.known && b.known
+    if op == "&&" || op == "||" {
+        v.kind = TB_BOOL
+        v.known = known
+        v.mag = tb_truth((a.mag != 0 && b.mag != 0) || (op == "||" && (a.mag != 0 || b.mag != 0)))
+        return v
+    }
+    if fl_compares(op) {
+        v.kind = TB_BOOL
+        v.known = known
+        let same = a.neg == b.neg && a.mag == b.mag
+        var less = a.neg && !b.neg
+        if a.neg == b.neg {
+            less = (a.mag < b.mag && !a.neg) || (b.mag < a.mag && a.neg)
+        }
+        v.mag = tb_truth((op == "==" && same) || (op == "!=" && !same) || (op == "<" && less) || (op == "<=" && (less || same)) || (op == ">" && !less && !same) || (op == ">=" && !less))
+        return v
+    }
+    let real = a.kind == TB_F64 || a.kind == TB_F32
+    if real || b.kind == TB_F64 || b.kind == TB_F32 {
+        v.kind = a.kind
+        if !real || b.kind == TB_F64 {
+            v.kind = b.kind
+        }
+        return v
+    }
+    let bits = a.bits || b.bits || fl_bitwise(op) || op == "<<" || op == ">>"
+    v.kind = a.kind
+    v.bits = bits
+    if a.kind == TB_BOOL && b.kind == TB_BOOL && fl_bitwise(op) {
+        v.known = known
+        v.mag = tb_mix(op, a.mag, b.mag)
+        return v
+    }
+    if !tb_whole(a.kind) || !tb_whole(b.kind) || a.kind == 128 || a.kind == 384 {
+        v.kind = 0
+        return v
+    }
+    if (op == "/" || op == "%") && b.known && b.mag == 0 {
+        if !tb_quiet {
+            fl_diag(2902, at)
+        }
+        return v
+    }
+    if !known {
+        return v
+    }
+    var mag: u64 = 0
+    var neg = a.neg
+    var lost = false
+    if op == "+" || op == "-" {
+        let other = b.neg != (op == "-")
+        if a.neg == other {
+            mag = a.mag + b.mag
+            lost = a.mag > SAFETY_MAX - b.mag
+        } else if a.mag >= b.mag {
+            mag = a.mag - b.mag
+        } else {
+            mag = b.mag - a.mag
+            neg = other
+        }
+    } else if op == "*" {
+        lost = b.mag != 0 && a.mag > SAFETY_MAX / b.mag
+        neg = a.neg != b.neg
+        if !lost {
+            mag = a.mag * b.mag
+        }
+    } else if op == "/" {
+        mag = a.mag / b.mag
+        neg = a.neg != b.neg
+    } else if op == "%" {
+        mag = a.mag % b.mag
+    } else if op == "<<" {
+        lost = b.neg || (b.mag > 63 && a.mag != 0)
+        if !lost && b.mag < 64 {
+            mag = a.mag << b.mag
+            lost = (mag >> b.mag) != a.mag
+        }
+    } else if op == ">>" {
+        lost = b.neg
+        if b.mag < 64 {
+            mag = a.mag >> b.mag
+        }
+        // Round down, as a shift of the bits does.
+        if a.neg && (b.mag > 63 || (mag << b.mag) != a.mag) {
+            mag += 1
+        }
+    } else if fl_bitwise(op) {
+        mag = tb_mix(op, tb_pattern(a), tb_pattern(b))
+        neg = tb_mix(op, tb_truth(a.neg), tb_truth(b.neg)) != 0
+        if neg {
+            lost = mag < TB_TOP
+            mag = 0 - mag
+        }
+    } else {
+        return v
+    }
+    return tb_result(at, mag, neg, lost, bits, a.kind)
+}
+
+func tb_truth(yes: bool) -> u64 {
+    if yes {
+        return 1
+    }
+    return 0
+}
+
+func tb_mix(op: str, a: u64, b: u64) -> u64 {
+    if op == "&" {
+        return a & b
+    }
+    if op == "|" {
+        return a | b
+    }
+    return a ^ b
+}
+
+// The value of the constant that n names, as an operand where want is wanted.
+func tb_constant(src: []u8, n: u32, want: u32, depth: usize) -> TableValue {
+    var v: TableValue
+    let slot = fl_constant_slot(src, n)
+    if slot == fl_constant_count {
+        if !tb_quiet && fl_package_name(src, lw_start[n], lw_start[n] + cst_size[n]) != fl_globals {
+            tb_say(2415, n, TB_COMPUTED, "", "")
+        }
+        return v
+    }
+    let name = fl_const_names[slot]
+    let typed = fl_text(src, lw_next[name]) == ":"
+    var body = lw_next[name]
+    while body != 0 && fl_text(src, body) != "=" {
+        body = lw_next[body]
+    }
+    body = lw_next[body]
+    let plain = !typed && tb_plain(src, body, 0)
+    if tb_states[slot] == 0 {
+        tb_states[slot] = 1
+        let quiet = tb_quiet
+        tb_quiet = true
+        var kind: u32 = 0
+        if typed {
+            kind = tb_kind(src, lw_next[lw_next[name]])
+        }
+        var x = TableValue.{ kind: kind }
+        if kind != TB_TABLE {
+            x = tb_read(src, body, kind, depth + 1)
+        }
+        tb_quiet = quiet
+        let whole = tb_whole(kind) && tb_whole(x.kind)
+        if whole && x.known {
+            x = tb_narrow(tb_pattern(x), kind, false)
+        } else if typed && x.kind != kind {
+            x.known = false
+        }
+        if typed {
+            x.kind = kind
+        }
+        // The compiler reads a sum without a type as u64, and refuses it below
+        // zero.
+        if plain && tb_whole(x.kind) {
+            x.kind = TB_U64
+            x.known = x.known && !x.neg
+        }
+        tb_kinds[slot] = x.kind as u16
+        fl_const_values[slot] = FlowInt.{ mag: x.mag, neg: x.neg, known: x.known }
+        tb_states[slot] = 2
+    }
+    let number = fl_const_values[slot]
+    if tb_lowering && !number.known && tb_states[slot] == 2 && (tb_kinds[slot] < 2 || tb_kinds[slot] >= 8) {
+        return lw_table_leaf(src, n)
+    }
+    v = TableValue.{ mag: number.mag, neg: number.neg, known: number.known && tb_states[slot] == 2, kind: tb_kinds[slot] as u32 }
+    if v.kind == TB_TABLE {
+        tb_uses(src, n, 0)
+        v.kind = 0
+    }
+    if plain && v.known && tb_whole(want) && tb_fits(v, want) {
+        v.kind = want
+    }
+    return v
+}
+
+// Refuse the names of tables in expression n, which is the value of a constant
+// or a package variable, or a part of one.
+func tb_uses(src: []u8, n: u32, depth: usize) {
+    if tb_quiet || tb_lowering || depth > 128 {
+        return
+    }
+    if fl_sym(n) == g_sym_identifier {
+        let slot = fl_constant_slot(src, n)
+        if slot != fl_constant_count && tb_array_type(src, fl_const_names[slot]) {
+            tb_say(2415, n, "the table ", fl_text(src, n), " in the value of a constant or a package variable")
+        }
+        return
+    }
+    var part = lw_first[n]
+    while part != 0 {
+        tb_uses(src, part, depth + 1)
+        if fl_sym(n) == g_ssym_field_expr {
+            break
+        }
+        part = lw_next[part]
+    }
+}
+
+// Whether the constant or variable whose name is node n has an array type.
+func tb_array_type(src: []u8, n: u32) -> bool {
+    let colon = lw_next[n]
+    return fl_text(src, colon) == ":" && fl_sym(fl_unaliased(src, lw_next[colon])) == fl_array_type
+}
+
+// Whether n is a sum of numbers and names.
+func tb_plain(src: []u8, n: u32, depth: usize) -> bool {
+    let sym = fl_sym(n)
+    if depth > 128 {
+        return false
+    }
+    if sym == fl_binary || sym == safety_unary_sym {
+        var sign = lw_first[n]
+        if sym == fl_binary {
+            guard tb_plain(src, sign, depth + 1) else {
+                return false
+            }
+            sign = lw_next[sign]
+        }
+        let op = fl_text(src, sign)
+        return (op == "+" || op == "-") && tb_plain(src, lw_last[n], depth + 1)
+    }
+    return sym == fl_int || sym == g_sym_identifier
+}
+
+func tb_fits(v: TableValue, kind: u32) -> bool {
+    let width = (kind & 255) as u64
+    if width > 64 {
+        return true
+    }
+    if kind < 256 {
+        return !v.neg && (width == 64 || (v.mag >> width) == 0)
+    }
+    let top = 1u64 << (width - 1)
+    return v.mag < top || (v.neg && v.mag == top)
+}
+
+// Whether a pattern of bits can be a number of this type.
+func tb_covers(v: TableValue, kind: u32) -> bool {
+    let width = (kind & 255) as u64
+    return v.bits && (width >= 64 || (v.neg && v.mag <= 1u64 << (width - 1)) || (!v.neg && (v.mag >> width) == 0))
+}
+
+// Judge element n of a table with elements of type ty.
+func tb_element(src: []u8, ty: u32, n: u32) {
+    let want = tb_kind(src, ty)
+    if tb_foreign(src, ty) {
+        return
+    }
+    if fl_sym(n) == fl_array {
+        tb_say(2415, n, TB_NOT_ARRAY, "", "")
+        return
+    }
+    if fl_apart(src, ty, n) {
+        fl_diag(2101, n)
+        return
+    }
+    if want == 0 || want == TB_TABLE {
+        tb_other(src, ty, n)
+        return
+    }
+    let before = g_sema_diag_count
+    let v = tb_read(src, n, want, 0)
+    if v.kind == 0 || before != g_sema_diag_count {
+        return
+    }
+    let real = v.kind == TB_F64 || v.kind == TB_F32
+    var fits = tb_whole(v.kind) || real
+    if want == TB_BOOL || want == TB_TEXT || want == TB_BYTES {
+        fits = v.kind == want || (want == TB_BYTES && v.kind == TB_TEXT) || (want == TB_TEXT && v.kind == TB_BYTES)
+    }
+    if !fits {
+        ty_report(n, "expected ", tb_name(want), ", found ", tb_name(v.kind))
+        return
+    }
+    if want == TB_F64 || want == TB_F32 {
+        var literal = n
+        while fl_sym(literal) == fl_paren || fl_sym(literal) == safety_unary_sym {
+            literal = lw_next[lw_first[literal]]
+        }
+        if fl_sym(literal) == fl_float && !ir_fp_finite(tb_real(src, literal, want), want == TB_F64) {
+            tb_say(2401, n, TB_ELEMENT, tb_name(want), "")
+        }
+        return
+    }
+    if !tb_whole(want) {
+        return
+    }
+    if real {
+        fl_diag(2402, n)
+        return
+    }
+    if !v.known || tb_fits(v, want) {
+        return
+    }
+    let name = tb_name(want)
+    var digits = n
+    if fl_sym(n) == safety_unary_sym && fl_text(src, lw_first[n]) == "-" {
+        digits = lw_last[n]
+    }
+    if fl_sym(digits) != fl_int {
+        if !tb_covers(v, want) {
+            tb_say(2004, n, TB_ELEMENT, name, "")
+        }
+    } else if v.neg && want < 256 {
+        tb_literal_error(src, n, " underflows unsigned type ", name)
+    } else {
+        tb_literal_error(src, n, " overflows type ", name)
+    }
+}
+
+// The bits of the floating-point literal n as a number of type kind.
+func tb_real(src: []u8, n: u32, kind: u32) -> u64 {
+    let text = fl_text(src, n)
+    var end = text.len
+    if text.ends_with("f32") || text.ends_with("f64") {
+        end -= 3
+    }
+    return DecimalBits(src[lw_start[n]..lw_start[n] + (end as u32)], kind == TB_F64)
+}
+
+func tb_literal_error(src: []u8, n: u32, what: str, name: str) {
+    let slot = g_sema_diag_count
+    fl_diag(2004, n)
+    ty_size = 0
+    if slot != g_sema_diag_count && ty_put("integer literal ") && ty_put(fl_text(src, n)) && ty_put(what) && ty_put(name) {
+        sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+    }
+}
+
+// Whether type ty is not known here, as a type of another package is not.
+func tb_foreign(src: []u8, ty: u32) -> bool {
+    let node = fl_unaliased(src, ty)
+    let named = fl_sym(node) == g_ssym_type_identifier || fl_sym(node) == g_ssym_scoped_ident || fl_unit(fl_text(src, node))
+    return named && tb_kind(src, node) == 0 && fl_lookup_type(src, node) == AST_SYM_NONE
+}
+
+// Judge an element whose type is not a number, a truth value or text.
+func tb_other(src: []u8, ty: u32, n: u32) {
+    let node = fl_unaliased(src, ty)
+    if fl_sym(node) == fl_array_type {
+        let v = tb_read(src, n, 0, 0)
+        if v.kind != 0 {
+            ty_report(n, "expected ", fl_text(src, ty), ", found ", tb_name(v.kind))
+        }
+        return
+    }
+    let di = fl_lookup_type(src, node)
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ENUM || tb_carries(src, di) {
+        tb_say(2415, n, "an element of type ", fl_text(src, ty), " in the first value of a package constant or variable")
+        return
+    }
+    let first = lw_first[n]
+    let v = tb_read(src, n, 0, 0)
+    if v.kind != 0 {
+        ty_report(n, "expected ", fl_text(src, ty), ", found ", tb_name(v.kind))
+    } else if first != 0 && (fl_text(src, first) == "." || mt_enum(src, n) == di) && mt_variant(src, di, fl_text(src, lw_last[n])) == 0 {
+        fl_diag(2302, lw_last[n])
+    }
+}
+
+// Refuse a store through the name at node base if it is a table that is a
+// constant. The package compiler refuses the other ways to change one.
+func tb_store(src: []u8, base: u32, at: u32, what: str) {
+    if fl_sym(base) != g_sym_identifier || fl_find(src, base) != fl_count {
+        return
+    }
+    let slot = fl_constant_slot(src, base)
+    if slot == fl_constant_count {
+        return
+    }
+    if tb_array_type(src, fl_const_names[slot]) {
+        tb_say(3005, at, what, fl_text(src, base), "\"")
+    }
+}
+
+// Whether a variant of enum di holds data.
+func tb_carries(src: []u8, di: u32) -> bool {
+    var ch = lw_first[ast_cst_node[di]]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_enum_variant && mt_data(src, ch) != 0 {
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+// Judge the array literal at node open, which gives a value of the array type
+// ty.
+func tb_array(src: []u8, ty: u32, open: u32, depth: usize) {
+    var found: u64 = 0
+    var part = lw_next[lw_first[open]]
+    while part != 0 && part != lw_last[open] {
+        if fl_sym(part) != g_ssym_comma {
+            found += 1
+        }
+        part = lw_next[part]
+    }
+    tb_quiet = true
+    let want = tb_read(src, lw_next[lw_first[ty]], TB_U64, 0)
+    tb_quiet = false
+    if want.known && want.mag != found {
+        let a = tb_digits(want.mag)
+        let b = tb_digits(found)
+        let slot = g_sema_diag_count
+        fl_diag(2015, open)
+        ty_size = 0
+        if slot != g_sema_diag_count && ty_put("expected ") && ty_put(fl_string(a)) && ty_put(TB_COUNTED) && ty_put(fl_string(b)) {
+            sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+        }
+        return
+    }
+    let element = lw_last[ty]
+    let inner = fl_unaliased(src, element)
+    part = lw_next[lw_first[open]]
+    while part != 0 && part != lw_last[open] {
+        if fl_sym(part) != g_ssym_comma {
+            if fl_sym(inner) == fl_array_type && fl_sym(part) == fl_array && depth < 32 {
+                tb_array(src, inner, part, depth + 1)
+            } else {
+                tb_element(src, element, part)
+            }
+        }
+        part = lw_next[part]
+    }
+}
+
+func tb_tables(src: []u8, di: u32, sym: u32) {
+    fl_fn = di
+    var spec = fl_child(ast_cst_node[di], sym)
+    while spec != 0 {
+        let open = fl_after(src, spec, "=")
+        if fl_sym(spec) == sym && open != 0 && fl_sym(open) != fl_array {
+            tb_uses(src, open, 0)
+        } else if fl_sym(spec) == sym && open != 0 {
+            let ty = fl_after(src, spec, ":")
+            let node = fl_unaliased(src, ty)
+            if ty == 0 {
+                tb_say(2415, open, "an array literal without a type here: write the type, as in [2]i32", "", "")
+            } else if fl_sym(node) == fl_array_type {
+                tb_array(src, node, open, 0)
+            } else if fl_sym(node) == fl_slice_type {
+                tb_say(2415, open, "an array literal as the first value of type ", fl_text(src, ty), ": give the number of elements, as in [2]i32")
+            } else if tb_kind(src, ty) != 0 {
+                tb_say(2415, open, TB_NOT_ARRAY, "", "")
+            }
         }
         spec = lw_next[spec]
     }

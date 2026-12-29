@@ -92,6 +92,12 @@ func constAtom(want: usize) -> usize {
         pos += 1
         let v = constAtom(want)
         negateTruth(at, constType)
+        if inTable && integer(constType) {
+            if mark(at) == "~" {
+                return narrowed(~v, constType)
+            }
+            return wholeOp(at, "-", 0, constType, v, constType)
+        }
         if floating(constType) {
             if mark(at) == "~" {
                 errorAt(at, "the operator ~ in a floating-point constant")
@@ -147,6 +153,9 @@ func constAtom(want: usize) -> usize {
             // numberAs kept this one whole: 0x10, or a quantity such as 5s.
             constType = I64
         }
+        if inTable && signed(constType) && (val >> 63) != 0 {
+            constType = U64
+        }
         return val
     }
     if is("true") || is("false") {
@@ -171,6 +180,14 @@ func constAtom(want: usize) -> usize {
         }
         let val = initializer(other)
         constType = constantType(other)
+        noTable(other, at)
+        if inTable && integer(constType) {
+            // A constant without a type takes the type of the element.
+            if mark(decls[other].start) != ":" && integer(want) && constType == U64 && literalFits(val, want, false) {
+                constType = want
+            }
+            return narrowed(val, constType)
+        }
         return val
     }
     problem(Computed)
@@ -400,6 +417,11 @@ func constExpr(minPrec: usize, want: usize) -> usize {
             } else {
                 errorAt(at, join("the operator ", op, " in a floating-point constant"))
             }
+            continue
+        }
+        if inTable && prec > 3 && integer(t) && integer(constType) && t != Bool && constType != Bool {
+            left = wholeOp(at, op, left, t, right, constType)
+            t = constType
             continue
         }
         // A signed operand compares and shifts as a signed number. Turning
@@ -851,9 +873,11 @@ func scanDecl() {
                     }
                 }
             } else {
-                take("-")
+                let sign = take("-")
                 if tokens[pos].kind == 3 || tokens[pos].kind == 4 {
                     pos += 1
+                } else if !sign && is("[") {
+                    skipGroup()
                 } else {
                     while true {
                         if tokens[pos].kind == 2 {
@@ -924,6 +948,13 @@ func fitKind(at: usize, t: usize, got: usize) {
     }
 }
 
+// A constant expression reads other constants, but not a table.
+func noTable(d: usize, at: usize) {
+    if tabled(d) {
+        errorAt(at, join("the table ", tokens[decls[d].name].word, " in the value of a constant or a package variable"))
+    }
+}
+
 func initializer(d: usize) -> usize {
     if initializerState[d] == 2 {
         return decls[d].address
@@ -963,11 +994,32 @@ func initializer(d: usize) -> usize {
         return 0
     }
     var v: usize = 0
-    if decls[d].kind == Constant && tokens[decls[d].initial].kind != 3 && tokens[decls[d].initial].kind != 4 {
+    if is("[") {
+        // declarations() reads the elements.
+        tableType(d, t)
+        decls[d].ty = t
+    } else {
+        v = firstValue(d, pos, decls[d].body, t)
+    }
+    decls[d].address = v
+    initializerState[d] = 2
+    pos = saved
+    namespace = ns
+    return v
+}
+
+// The value of the tokens from..end, which are the first value of declaration
+// d or an element of it. t is the type or, for a value without one, 0. The
+// type that such a value gets goes to d.
+func firstValue(d: usize, from: usize, end: usize, want: usize) -> usize {
+    var t = want
+    var v: usize = 0
+    pos = from
+    if (decls[d].kind == Constant || inTable) && tokens[from].kind != 3 && tokens[from].kind != 4 {
         // An operator other than + and -, or a cast, goes to constExpr. That
         // one computes floats and whole numbers as a function body does.
-        var complex = false
-        for i in decls[d].initial..decls[d].body {
+        var complex = inTable
+        for i in from..end {
             let w = tokens[i].word
             if (tokens[i].kind == 0 && w != "+" && w != "-") || (tokens[i].kind == 1 && w == "as") {
                 complex = true
@@ -978,11 +1030,11 @@ func initializer(d: usize) -> usize {
             castLast = false
             v = constExpr(1, t)
             constSelf = 0
-            if pos != decls[d].body {
+            if pos != end {
                 problem(Computed)
             }
             let got = constType
-            fitKind(decls[d].initial, t, got)
+            fitKind(from, t, got)
             if t == 0 {
                 t = I64
                 if got == Bool {
@@ -993,15 +1045,13 @@ func initializer(d: usize) -> usize {
             } else if floating(t) {
                 // An f64 result becomes an f32 here without a cast, as it
                 // does in `let x: f32 = N * 0.5`.
-                v = asReal(decls[d].initial, v, got, t)
+                v = asReal(from, v, got, t)
             } else if floating(got) {
-                errorAt(decls[d].initial, RealInWhole)
+                errorAt(from, RealInWhole)
             }
-            decls[d].address = v
-            decls[d].ty = t
-            initializerState[d] = 2
-            pos = saved
-            namespace = ns
+            if !inTable {
+                decls[d].ty = t
+            }
             return v
         }
     }
@@ -1010,20 +1060,20 @@ func initializer(d: usize) -> usize {
     // tell -5 from the u64 with the same bits.
     var below = false
     var size: usize = 0
-    while pos < decls[d].body {
-        let firstTerm = pos == decls[d].initial
+    while pos < end {
+        let firstTerm = pos == from
         let sign = pos
         let subtract = take("-")
         if !subtract {
             take("+")
         }
         var term: usize = 0
-        var from: usize = 0
+        var source: usize = 0
         let termAt = pos
         var found: usize = 0
         if tokens[pos].kind == 2 {
             term = numberAs(word(), t)
-            from = literalType
+            source = literalType
             fitQuantity(pos, word(), term, t, subtract)
             constType = plainNumber(t)
             pos += 1
@@ -1061,14 +1111,15 @@ func initializer(d: usize) -> usize {
                 errorAt(at, "expected numeric or boolean constant")
             }
             term = initializer(other)
-            from = decls[other].ty
+            source = decls[other].ty
             constType = constantType(other)
-            if view(from) {
-                if !firstTerm || subtract || pos != decls[d].body {
+            noTable(other, at)
+            if view(source) {
+                if !firstTerm || subtract || pos != end {
                     errorAt(at, Computed)
                 }
                 if t == 0 {
-                    t = from
+                    t = source
                 }
             }
         }
@@ -1089,14 +1140,14 @@ func initializer(d: usize) -> usize {
             negateTruth(sign, constType)
         }
         sum = constType
-        if t == 0 && floating(from) {
-            t = from
+        if t == 0 && floating(source) {
+            t = source
             if !firstTerm {
                 v = floatInitializer(v, 0, t)
             }
         }
         if floating(t) {
-            term = floatInitializer(term, from, t)
+            term = floatInitializer(term, source, t)
             if subtract {
                 if t == F32 {
                     term ^= 0x80000000
@@ -1113,7 +1164,7 @@ func initializer(d: usize) -> usize {
                 v = math.f64_bits(math.f64_from_bits(v as u64) + math.f64_from_bits(term as u64)) as usize
             }
         } else {
-            if floating(from) {
+            if floating(source) {
                 problem("floating-point initializer requires a floating-point type")
             }
             if subtract {
@@ -1123,7 +1174,7 @@ func initializer(d: usize) -> usize {
             }
             var down = subtract
             var part = term
-            if signed(from) && (term >> 63) != 0 {
+            if signed(source) && (term >> 63) != 0 {
                 down = !subtract
                 part = 0 - term
             }
@@ -1143,11 +1194,9 @@ func initializer(d: usize) -> usize {
     if t == 0 && decls[d].kind == Constant && below && size != 0 {
         errorAt(decls[d].name, BelowZero)
     }
-    decls[d].ty = t
-    decls[d].address = v
-    initializerState[d] = 2
-    pos = saved
-    namespace = ns
+    if !inTable {
+        decls[d].ty = t
+    }
     return v
 }
 
@@ -1214,12 +1263,14 @@ func declarations() {
                 }
                 continue
             }
-            if k == Global {
+            if k == Global || tabled(d) {
                 let init = decls[d].initial
                 let val = decls[d].address
                 let loc = reserve(globalBytes(d, t))
                 decls[d].address = loc
-                if init != 0 && (compiled(t) || callable(t)) {
+                if init != 0 && types[t].kind == Array {
+                    storeTable(d, t, loc)
+                } else if init != 0 && (compiled(t) || callable(t)) {
                     // The entry code has no frame yet, so the value must need no stack slot.
                     let before = requests
                     constantValue(d)
