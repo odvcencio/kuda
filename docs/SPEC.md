@@ -169,6 +169,10 @@ ranges keep their built-in iteration rules.
 | `12` | Prefix Unary / Receive | `-`, `!`, `~`, `*`, `&`, `&mut`, `<-ch` | Prefix |
 | `13` | Postfix Try / Call / Access | `expr?`, `expr ?? fallback`, `f(...)`, `a[i]`, `a[lo..hi]`, `x.field`, `T.{...}` | Left |
 
+Equality and relational operators bind tighter than `&`, `^` and `|`, as in C.
+So `a & b == 0` is `a & (b == 0)`. Rule 9 of [section 3.5](#35-no-silent-zero)
+refuses it when `a` is a number.
+
 ---
 
 ## 3. Static Type System & Exact Wire Layouts (`ir/types.go`)
@@ -311,6 +315,12 @@ drop a failure. The self-hosted compiler enforces the rules below in
    stores it, the program is rejected even when a called function makes
    the access (`KD3007`). Atomic operations are exempt. `@guarded` on the
    declaration states that the program serializes access itself.
+9. **A truth value and a number do not meet in one operator.** An
+   arithmetic, bitwise, shift or comparison operator with a `bool` on one
+   side and a number on the other is an error (`KD2015`), and so are unary
+   `-` and `~` on a `bool`. `&`, `|`, `^`, `==` and `!=` take a `bool` on
+   both sides. No other operator of these groups does. Mix them with a cast,
+   as in `(f as u8) ^ 0x5a`.
 
 [The standalone compiler guide](../kudac/standalone/README.md#rules-that-reject-a-silent-zero)
 gives the exact conditions and the limits of each rule.

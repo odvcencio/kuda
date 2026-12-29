@@ -113,6 +113,7 @@ func findCode(out: str) -> usize {
 // check writes `file:line:column: KDnnnn at byte N: reason`. build writes
 // `file:line near 'token': KDnnnn reason`, or the form of check when the
 // checker finds the error. A syntax error has the code KD1001 and no reason.
+// An indented line after the reason belongs to it.
 func refusal(out: str) -> Refusal {
     var r: Refusal
     let at = findCode(out)
@@ -124,7 +125,10 @@ func refusal(out: str) -> Refusal {
     while start > 0 && out[start - 1] != 10 {
         start -= 1
     }
-    let end = find(out, "\n", at)
+    var end = find(out, "\n", at)
+    while str.slice(out, end, out.len).starts_with("\n    ") {
+        end = find(out, "\n", end + 1)
+    }
     let head = str.slice(out, start, at)
     var reason = at + 6
     let near = find(head, " near '", 0)
@@ -1132,6 +1136,14 @@ func files() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         problem = "check compiles a file without main"
     }
     report("one file without main", problem, first, "")
+    save(file, "pkg part\nfunc F(n: u8) -> bool { return n & 4 == 0 }\n")
+    let refusing = command("check", "", file)
+    let mixture = text()
+    problem = ""
+    if refusing != 1 || refusal(mixture).reason != "incompatible operation: u8 & bool\n    this means n & (4 == 0); write (n & 4) == 0" {
+        problem = "check does not refuse a number & a bool"
+    }
+    report("one file without main that mixes a number and a bool", problem, mixture, "")
     // verify has the rules of build too.
     save(file, "pkg main\nfunc main() -> i32 { return missing }\n")
     let other = command("verify", "", path("one"))
@@ -1177,6 +1189,92 @@ func valid() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         compare(cat("valid program ", programs[i]), target, "", "")
         used = mark
     }
+}
+
+// A function body with a number k = 7, the truth values f = true and
+// g = false, and four bytes. The body returns the status.
+func mixing(body: str) -> str {
+    let head = """
+        struct Part { on: bool, n: u8 }
+        func odd(n: usize) -> bool { return n % 2 == 1 }
+        func part(k: u8, f: bool, g: bool, a: [4]u8) -> i32 {
+
+        """
+    return cat(head, cat(body, "\n}\n"))
+}
+
+const Mixing = "let a: [4]u8 = [1, 2, 3, 2]\nreturn part(7, true, false, a)"
+
+func mixed(name: str, reason: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    refused("KD2015", name, cat("incompatible operation: ", reason), mixing(body), Mixing)
+}
+
+func apart(status: i32, name: str, body: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    stores(status, name, mixing(body), Mixing)
+}
+
+func truths() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let operators: [16]str = ["&", "|", "^", "==", "!=", "+", "-", "*", "/", "%", "<<", ">>", "<", "<=", ">", ">="]
+    for i, op in operators {
+        let spaced = cat(" ", cat(op, " "))
+        mixed(cat("bool op number: ", op), cat("bool", cat(spaced, "u8")), cat("let x = f", cat(spaced, "k\nreturn 0")))
+        mixed(cat("number op bool: ", op), cat("u8", cat(spaced, "bool")), cat("let x = k", cat(spaced, "f\nreturn 0")))
+        if i >= 5 {
+            mixed(cat("bool op bool: ", op), cat("bool", cat(spaced, "bool")), cat("let x = f", cat(spaced, "g\nreturn 0")))
+        }
+        if i < 3 || (i >= 5 && i < 12) {
+            let changed = cat(" ", cat(op, "= "))
+            mixed(cat("number op= bool: ", op), cat("u8", cat(changed, "bool")), cat("var p = Part.{ on: f, n: k }\np.n", cat(changed, "p.on\nreturn 0")))
+            mixed(cat("bool op= number: ", op), cat("bool", cat(changed, "u8")), cat("var p = Part.{ on: f, n: k }\np.on", cat(changed, "p.n\nreturn 0")))
+        }
+        used = mark
+    }
+    mixed("a comparison ^ a literal", "bool ^ i64", "let x = (a[1] != a[2]) ^ 0x5a\nreturn 0")
+    mixed("a comparison ^ a variable", "bool ^ u8", "let x = (a[1] != a[2]) ^ k\nreturn 0")
+    mixed("bool & a literal", "bool & i64", "let x = f & 0x5a\nreturn 0")
+    mixed("bool + a literal", "bool + i64", "let x = f + 1\nreturn 0")
+    mixed("bool ^ a literal, for a number", "bool ^ i64", "let x: u8 = f ^ 0x5a\nreturn 0")
+    mixed("a test of a bit", "u8 & bool\n    this means a[1] & (0x10 == 0); write (a[1] & 0x10) == 0", "let x = a[1] & 0x10 == 0\nreturn 0")
+    mixed("a compared mask", "bool ^ i64\n    this means (a[1] != a[2]) ^ 0x5a; write a[1] != (a[2] ^ 0x5a)", "if a[1] != a[2] ^ 0x5a { return 1 }\nreturn 0")
+    mixed("a test of a bit in a while", "u8 | bool\n    this means k | (8 != 15); write (k | 8) != 15", "while k | 8 != 15 { return 1 }\nreturn 0")
+    mixed("a test of a bit after &&", "u8 & bool\n    this means k & (4 == 0); write (k & 4) == 0", "if f && k & 4 == 0 { return 1 }\nreturn 0")
+    mixed("an ordering with a mask", "bool & u8\n    this means (a[0] < a[1]) & k; write a[0] < (a[1] & k)", "if a[0] < a[1] & k { return 1 }\nreturn 0")
+    mixed("a message on one line", "u8 & bool\n    this means k & (4 == 0); write (k & 4) == 0", "if k & // the bit\n    4 == 0 { return 1 }\nreturn 0")
+    mixed("no advice for a comparison in parentheses", "u8 & bool", "let x = k & (4 == 0)\nreturn 0")
+    mixed("no advice for bools that are compared", "bool ^ u8", "let x = f == g ^ k\nreturn 0")
+    mixed("the result of a call", "bool ^ i64", "let x = odd(1) ^ 3\nreturn 0")
+    mixed("the result of !", "bool ^ u8", "let x = !f ^ k\nreturn 0")
+    mixed("bool + f64", "bool + f64", "let x = f + 1.5\nreturn 0")
+    mixed("f64 < bool", "f64 < bool", "let y: f64 = 1.5\nlet x = y < f\nreturn 0")
+    mixed("a presence test + number", "bool + i64", "let o: ?u8 = some(4)\nlet x = o.has_val + 1\nreturn 0")
+    mixed("a bool behind a reference", "bool ^ u8", "let p = &f\nlet x = *p ^ k\nreturn 0")
+    mixed("a chain of comparisons", "bool < i64", "let x = 1 < k < 3\nreturn 0")
+    mixed("a bool in an index", "u8 + bool", "return a[k - 7 + f] as i32")
+    mixed("-bool", "-bool", "let x = -f\nreturn 0")
+    mixed("~bool", "~bool", "let x = ~f\nreturn 0")
+    used = mark
+    mixedConstant("bool ^ number", "bool ^ i64", "const X: bool = true ^ 5\n")
+    mixedConstant("number + bool", "integer + bool", "const X: u8 = 5 + true\n")
+    mixedConstant("bool + bool", "bool + bool", "const X = (1 == 1) + (2 == 2)\n")
+    mixedConstant("-bool", "-bool", "const X = -true\n")
+    mixedConstant("a test of a bit", "u8 & bool\n    this means F & (4 == 0); write (F & 4) == 0", "const F: u8 = 4\nconst X: bool = F & 4 == 0\n")
+    mixedConstant("a package variable", "u8 + bool", "var X: u8 = 5 + true\n")
+    apart(14, "bool & | ^ bool", "var n: i32 = 0\nif f & g { n += 1 }\nif f | g { n += 2 }\nif f ^ g { n += 4 }\nif (f ^ g) == f { n += 8 }\nreturn n")
+    apart(3, "bool &= |= ^= bool", "var x = f\nvar n: i32 = 0\nx &= f\nif x { n += 1 }\nx ^= f\nif !x { n += 2 }\nx |= g\nif x { n += 4 }\nreturn n")
+    apart(3, "comparisons with & and |", "var n: i32 = 0\nif a[1] == 2 & a[2] == 3 { n += 1 }\nif a[1] == 9 | a[2] == 3 { n += 2 }\nreturn n")
+    apart(6, "bool == bool", "var n: i32 = 0\nif f == g { n += 1 }\nif f != g { n += 2 }\nif f == true { n += 4 }\nreturn n")
+    apart(91, "a bool cast to a number", "return ((f as u8) ^ 0x5a) as i32")
+    apart(9, "a cast without parentheses", "return (f as i32 + 8)")
+    apart(5, "comparisons in parentheses", "var n: i32 = 0\nif (a[1] & 0x10) == 0 { n += 1 }\nif a[1] != a[3] { n += 2 }\nif a[1] != (a[3] ^ 0x5a) { n += 4 }\nreturn n")
+    apart(6, "a match in a condition has the type of its arms", "var n: i32 = 0\nif (match k { 7 => 300u16, _ => 1u16, }) < 256u16 { n += 1 }\nif ~(match k { 7 => 32767u16, _ => 1u16, }) > 255u16 { n += 2 }\nif (match k { 7 => a[1] == 2, _ => g, }) { n += 4 }\nreturn n")
+    stores(6, "a match on a result in a condition has the type of its arms", "func half(n: u16) -> !u16 {\n    if n % 2 == 1 { fail 22 }\n    return n / 2\n}\n", "var n: i32 = 0\nif (match half(600) { Result.Ok(v) => v, .Errno(e) => 1u16, }) < 256u16 { n += 1 }\nif (match half(600) { Result.Ok(v) => v, .Errno(e) => 1u16, }) == 300u16 { n += 2 }\nif (match half(3) { Result.Ok(v) => false, .Errno(e) => e == 22, }) { n += 4 }\nreturn n")
+    stores(3, "a constant that is a truth value", "const On = true\nconst Same: bool = (1 == 1) & (2 == 2)\nconst One: u8 = (true as u8) + 1\n", "var f = true\nvar n: i32 = 0\nif f == On { n += 1 }\nif f & On & Same { n += One as i32 }\nreturn n")
+    used = mark
+}
+
+func mixedConstant(name: str, reason: str, head: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    refused("KD2015", cat("a constant: ", name), cat("incompatible operation: ", reason), head, "let x = X\nreturn 0")
 }
 
 // A number literal is a value of its type. A cast takes an operand of any
@@ -1382,6 +1480,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     loopSources()
     formatFields()
     comparisons()
+    truths()
     numbers()
     realtime()
     imports()

@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The self-hosted compiler rejects an operator with a `bool` on one side and a number on the other (`KD2015`). Such a program used to build, compute with the 0 or 1 that stands for the `bool`, and give a wrong answer with no message.
+  - `==` and `!=` bind tighter than `&`, `^` and `|`, as in C. So `if flags & 4 == 0` means `flags & (4 == 0)` and was never true, and `if back[k] != out[k] ^ 0x5a` means `(back[k] != out[k]) ^ 0x5a` and was always true. The message has a second line with the fix: `this means flags & (4 == 0); write (flags & 4) == 0`.
+  - The rule covers `+ - * / % << >> & | ^`, their assignment forms, the comparisons, unary `-` and `~`, and the values of constants and package variables. `&`, `|`, `^`, `==` and `!=` still take a `bool` on both sides. The others do not.
+  - A program that mixes them on purpose needs a cast: `(f as u8) ^ 0x5a`.
+  - A constant or a package variable without a type has the type `bool` when its value is one. `const Debug = true` was a number and printed `1`. It now prints `true`.
+  - The language server and `kuda check` of a single file have the rule too, for the operands whose types the checker knows. See "Rules that reject a silent zero" in `kudac/standalone/README.md`.
 - The self-hosted compiler rejects a number literal that its type cannot hold. Such a program used to build and run with another number.
   - `KD2004` reports a whole-number literal outside the range of its type, such as `let v: u8 = 300` (it was 44) or `let v: i32 = 4000000000`, and a negative literal for an unsigned type. A literal without a suffix and without an expected type is an `i64`. The first value of a package variable is checked in the same way.
   - `KD2401` reports a whole-number literal above the range of `u64` (it wrapped), and a float literal that is above the range of its type or so small that it rounds to zero.
@@ -223,6 +229,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `match` of numbers used inside a condition could give a wrong answer without a message. The condition made the `match` a `bool`, so `if -(match i { 0 => 300i16, 1 => 7i16, _ => 500i16, }) < -100i16` was true for `i = 1`, where `-7 < -100` is false. Both value and result `match` expressions now drop a `bool` hint when consumed by a comparison, arithmetic, unary numeric, or postfix operator, while keeping `bool` inference when the `match` itself must be a `bool`. A `match` of numbers that is itself the whole condition is still refused with `KD2020`.
 - Programs for macOS (`darwin/arm64`) could compute a wrong number without a message. `min`, `max`, `math.sqrt`, a cast of a float to an integer of 4 bytes or less, and `simd.sat_mul` on 64-bit lanes used the registers x9 and x10 for their own work, and those registers can hold another value of the same expression. Example: `max(a, b * c) - min(a + b, c)` with 1.5, 2.0 and 4.0 as the parameters of a function gave 8.0, and the right result is 4.5. These operations now use x16 and x17. Rebuild macOS programs that use them.
+- A `match` on a result inside a condition has the type of its arms in the self-hosted compiler, as a `match` of numbers has. It had the type `bool`, so `if (match half(600) { Result.Ok(v) => v, .Errno(e) => 1u16, }) < 256u16` compared one byte and was true for 300. A build with `--mir` was right.
 - A program that uses the network only through a bundled library, such as `std.http`, runs when built by the self-hosted compiler. It used to build and then stop at its first call with `kuda: invalid scheduler operation`, unless it named `net`, `par`, `chan` or `alt` itself.
 - Float literals in the self-hosted compiler are the nearest value of their type. The compiler now finds the bits while it builds, with whole-number arithmetic, and the program loads them. Before, the program divided the digits by a power of ten at run time.
   - A literal with 17 or more significant digits could be one unit in the last place off: `1.7976931348623157` and `9007199254740993.0` were.

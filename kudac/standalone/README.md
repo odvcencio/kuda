@@ -363,6 +363,19 @@ kuda: sema failed (1 errors)
 storage/mvcc.kd:58:5: KD3203 at byte 1764: fallible result discarded: handle it, propagate it with ?, or bind it with let _ =
 ~~~
 
+An indented second line belongs to the diagnostic above it. It says what the
+compiler read and how to write the other meaning:
+
+~~~text
+app.kd:4:14: KD2015 at byte 65: incompatible operation: u8 & bool
+    this means flags & (4 == 0); write (flags & 4) == 0
+~~~
+
+You get this line when a comparison of two numbers, written without
+parentheses, is an operand of `&`, `^` or `|` and the other operand is a number
+too. The whole expression can have at most 240 bytes. `--json` output does not
+have it.
+
 A code with no entry in the message table prints without the last part. An
 error that belongs to no place in a source file, such as a directory without
 Kuda files, has no position, and its `--json` report has no `locations` member.
@@ -651,6 +664,7 @@ function in a package.
 | KD2301 | A `match` on integer, float or string literals with no `_` arm and no binding arm. | Add a default arm. |
 | KD2402 | An implicit integer conversion that can lose values, `f64` to `f32`, and a float to an integer. | Cast with `as`. |
 | KD2015 | A struct, an array, an optional or a result as an argument of `print`, `println`, `eprint` or `eprintln`. It printed an address. | Print the fields, or test the optional first. |
+| KD2015 | An operator with a `bool` on one side and a number on the other, such as `flags & 4 == 0`, `f + 1` or `f == 1`. Also a `bool` on both sides of `+ - * / % << >> < <= > >=`, and `-f` and `~f`. The program computed with the 0 or 1 that stands for the `bool`. | Put parentheses around the bit operation: `(flags & 4) == 0`. Cast to mix them on purpose: `(f as u8) ^ 0x5a`. |
 | KD2017 | A read of `.val` on an optional with no presence test in force. | Test `has_val`, `is_some()` or `is_none()` first, or use `??` or `unwrap_or`. |
 | KD2002 | A `{name}` field in a `print`, `println`, `eprint` or `eprintln` text that names nothing in scope. | Correct the name. |
 | KD3007 | A package variable that one `par` branch stores and another branch reads or stores, when a function that the branch calls makes either access. | Use `atomic` operations, send the state through a channel, or mark the variable `@guarded`. |
@@ -696,6 +710,32 @@ For KD2401, a float literal is too small when it is above zero and
 rounds to zero: `1.0e-400` for `f64` and `1.0e-46` for `f32`. A literal
 that rounds to a value below the smallest normal number is accepted,
 for example `4.9e-324`.
+
+For KD2015 on an operator, `==` and `!=` bind tighter than `&`, `^` and `|`,
+as in C. So these lines do not mean what they seem to say:
+
+~~~kuda
+if flags & 4 == 0 { ... }            // means flags & (4 == 0)
+if back[k] != out[k] ^ 0x5a { ... }  // means (back[k] != out[k]) ^ 0x5a
+~~~
+
+The first condition was false for every value of `flags`, and the second was
+true for every pair of bytes. Now both stop, and the message shows where the
+parentheses belong. The rule also covers the assignment forms, such as
+`n += f`, and the value of a constant or a package variable.
+
+`&`, `|` and `^` accept a `bool` on both sides, and so do `==` and `!=`. They
+always compute the right side, as `&&` and `||` do not: `f & ready()` calls
+`ready` even when `f` is false, and `f && ready()` does not.
+
+A constant or a package variable without a type has the type `bool` when its
+value is one: `const Debug = true` prints `true`. It was a number and printed 1.
+
+These forms still build: an enum with a `bool` or a number, `!n` for a number
+`n`, and a number as an operand of `&&` or `||`. So does `!flags & 4 == 0`,
+because `!flags` is a `bool`. The message calls a number without a suffix on
+the left side `integer` or `float` when the checker finds the error, because
+the checker does not know its width there.
 
 Use `item == none` or `item != none` to test an optional without comparing
 its payload. For example, after `if item == none { return 0 }` you can read
@@ -2805,10 +2845,6 @@ What to know before you use it:
   without MIR. A limit that holds only with the smaller frames of MIR passes a
   build with `--mir` and stops one without it.
 - `--facts` describes the code of that build. `kuda facts` has no `--mir`.
-- One known form gives another result: a `match` that is an operand inside a
-  condition, as in `if -(match k { 0 => 7i16, _ => 9i16, }) < -100i16`.
-  Without `--mir` the compiler computes the operand as a `bool`, and the
-  condition is wrong. Bind the `match` with `let` first, then both agree.
 
 ### Speed of macOS programs
 
