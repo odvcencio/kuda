@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `kuda highlight <file|->` is back: it prints code as HTML with a `<span class="tk-kw">` around each coloured part, with the classes of the retired compiler. v0.20.0 had dropped the command, so the code samples of a site that calls it showed as plain text. Each `&`, `<`, `>`, `"` and `'` of the code is escaped, the input is 2,097,152 bytes at most, and code of more than 65,536 bytes gets no colours. `--lang` takes `kuda`, `toml`, `sh` and `kdm`; Kuda Markup is written without colours. `--json` is not back.
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
 

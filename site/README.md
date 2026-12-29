@@ -55,13 +55,12 @@ KUDA_SITE_ADDR=127.0.0.1:8080 ./dist/kuda-site
 
 Without `KUDA_SITE_ADDR` the server listens on `0.0.0.0:8080`. `GET /healthz` and `GET /readyz` answer `ok`.
 
-Three parts do not build or work yet:
+Two parts do not build or work yet:
 
 | Part | What happens |
 | --- | --- |
 | `scene/client.kd` | `kuda build --target=wasm32 scene/client.kd dist/client.wasm` stops with `lowering failed in matTransform`. The page `/scene3d` loads, but its scenes need this file |
 | `boot.js` in `scripts/deploy.kd` | The flags `--target=js` and `--browser-runtime` no longer exist |
-| Colors in code samples | The server asks `kuda highlight` for them. The current compiler has no such command, so the samples show as plain text |
 
 So `scripts/deploy.kd` stops at its third step. `kuda build --target=wasm32 scene/highlight.kd dist/highlight.wasm` builds.
 

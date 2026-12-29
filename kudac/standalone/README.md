@@ -66,7 +66,7 @@ usage: kuda lint [--strict] [--json] <file.kd>
 
 The last group of the list holds four commands that only the Go-based compiler had: `fix`, `miri`, `mod` and `verify-receipt`. That compiler is retired: its source is at the Git tag `bootstrap-go-archive`, and its last release is v0.15.1. `kuda` refuses these commands with status 2, says how to install the old compiler, and never starts it.
 
-Ten more of its commands have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `highlight`, `k8s`, `md`, `pprof`, `resume` and `task`. `kuda` treats them as any other unknown command.
+Nine more of its commands have no successor: `acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `md`, `pprof`, `resume` and `task`. `kuda` treats them as any other unknown command.
 
 `check`, `verify`, `build` and `run` accept `--no-cache` and ignore it, because this compiler has no cache.
 
@@ -85,6 +85,7 @@ Three options of `kuda build` have no section of their own:
 | `kuda new app`, `kuda init` | Make a project with `kuda.toml` and `main.kd`, in a new folder or in this one |
 | `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing and exits with status 1 if the format differs |
 | `kuda doc file.kd` | Prints the declarations of a file with their comments, as Markdown |
+| `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
 | `kuda explain file.kd` | Prints the capabilities, the layout of each struct, and size and stack of each function |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
@@ -96,6 +97,31 @@ Three options of `kuda build` have no section of their own:
 | `kuda web-build app -o dist` | Makes a web page: `app.wasm`, `boot.js` and `index.html`. A program that imports `std` or `x` does not build this way |
 | `kuda mll-dir` | Lists the sections of an MLL model file that it reads from standard input |
 | `kuda doctor` | Prints the version, the module cache, the temporary folder and whether `git` is there |
+
+### Print code as HTML
+
+`kuda highlight` writes the code of a file as HTML, so that a web page can show it with colours. It writes the code only: put the output inside `<pre><code>` yourself.
+
+```console
+$ ./bin/kuda highlight hello.kd
+<span class="tk-kw">pkg</span> main
+
+<span class="tk-kw">func</span> <span class="tk-fn">main</span>() -&gt; <span class="tk-ty">i32</span> {
+    <span class="tk-kw">return</span> <span class="tk-num">0</span>
+}
+$ ./bin/kuda highlight --html - < hello.kd
+```
+
+| Part | Rule |
+|---|---|
+| Input | One file, or `-` for standard input, of 2,097,152 bytes at most. Longer input ends with status 1 and prints no HTML |
+| `--lang` | `kuda` (the default, also `kd`), `toml` and `sh` (also `bash`, `shell`) get colours. `kdm` is accepted and written without colours |
+| Classes | The same as for code blocks in `@mdpp` pages: `tk-kw`, `tk-ty`, `tk-fn`, `tk-str`, `tk-num`, `tk-com`, `tk-const`, `tk-param`, `tk-prop`, `tk-path`, `tk-at`, `tk-mod`, `tk-bool` and `tk-ns` for Kuda, and `hl-keyword`, `hl-string`, `hl-comment`, `hl-number`, `hl-operator` and `hl-punctuation` for TOML and shell lines |
+| Escaping | Each `&`, `<`, `>`, `"` and `'` of the code is written as `&amp;`, `&lt;`, `&gt;`, `&#34;` and `&#39;`. The only tags in the output are `<span class="...">` with one of the classes above and `</span>`, so a page can hold the output as it is, also when a stranger wrote the code |
+| Long code | Code of more than 65,536 bytes is escaped and gets no colours |
+| `--html`, `--grammar <file>`, `--query <file>` | Accepted so that a caller of the retired compiler still works. `--html` is the only format, and the grammar is part of this program, so the two files are not read |
+
+The retired compiler also had `--json`. This one refuses it as an unknown flag.
 
 ## Compile a shader graph
 
