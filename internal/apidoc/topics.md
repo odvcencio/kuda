@@ -276,7 +276,11 @@ sample a regular bicubic limit surface. OffsetPatch differentiates its
 displaced normal. BuildBVH and RefitBVH prepare accelerated ray queries.
 FieldFractal returns a value and gradient with a sampling footprint.
 VolumeStep composites a medium from front to back. EncodeExr writes named
-float image channels. The Kuda repository includes runnable examples under
+float image channels. Use PngSize and EncodePng for display images. FilmOptions
+sets exposure in stops, channel order, bit depth and tone mapping.
+Sample2D and GGXReflection pair a scrambled Sobol sample and a matching
+reflection PDF. RayOrigin offsets a new ray using triangle error bounds.
+The Kuda repository includes runnable examples under
 examples/selena with checks against matching shader results.
 
 AdvanceSimulation carries the remainder of a fixed time step between frames.

@@ -174,9 +174,24 @@ func mirArmFill(i: usize) {
     here(done)
 }
 
-// Compare x2 bytes at x0 and x1: words from the end, then the remaining
-// first bytes. The zero flag is set when they match.
+// Compare x2 bytes at x0 and x1: 16 bytes at a time via NEON, then 8-byte
+// and 1-byte tails. The zero flag is set when they match.
 func mirArmSame() {
+    let words16 = label()
+    arm(0xf1004042) // subs x2, x2, #16
+    let rest16 = jump(2)
+    arm(0x3ce26800) // ldr q0, [x0, x2]
+    arm(0x3ce26821) // ldr q1, [x1, x2]
+    arm(0x6e211c00) // eor v0.16b, v0.16b, v1.16b
+    arm(0x9e660010) // fmov x16, d0
+    arm(0x4e183c11) // mov x17, v0.d[1]
+    arm(0xaa110210) // orr x16, x16, x17
+    arm(0xeb1f021f) // cmp x16, xzr
+    branch(4, words16)
+    var out = jump(0)
+    here(rest16)
+    arm(0xb1004042) // adds x2, x2, #16
+    out = joined(jump(4), out)
     let words = label()
     arm(0xf1002042) // subs x2, x2, #8
     let rest = jump(2)
@@ -184,7 +199,7 @@ func mirArmSame() {
     arm(0xf8626831) // ldr x17, [x1, x2]
     arm(0xeb11021f) // cmp x16, x17
     branch(4, words)
-    var out = jump(0)
+    out = joined(jump(0), out)
     here(rest)
     arm(0xb1002042) // adds x2, x2, #8
     out = joined(jump(4), out)
@@ -200,4 +215,243 @@ func mirArmSame() {
     jumpNext[more / 4] = 0
     fix(more, bytes)
     here(out)
+}
+
+// --- ARM64 scalar FP helpers (v3..v7, v16..v23 allocated; v0..v2 scratch) ---
+func mirArmFpCopy(dst: usize, src: usize, ty: usize) {
+    if dst == src {
+        return
+    }
+    arm(0x1e604000 | (src << 5) | dst) // fmov d_dst, d_src
+}
+
+func mirArmGprToFp(v: usize, gpr: usize, ty: usize) {
+    arm(0x9e670000 | (gpr << 5) | v) // fmov d_v, x_gpr
+}
+
+func mirArmFpToGpr(gpr: usize, v: usize, ty: usize) {
+    arm(0x9e660000 | (v << 5) | gpr) // fmov x_gpr, d_v
+}
+
+func mirArmFpLoadMem(v: usize, m: Operand, ty: usize) {
+    loadAddress(16, m)
+    if ty == F32 {
+        arm(0xbd400200 | v) // ldr s_v, [x16]
+    } else {
+        arm(0xfd400200 | v) // ldr d_v, [x16]
+    }
+}
+
+func mirArmFpStoreMem(v: usize, m: Operand, ty: usize) {
+    loadAddress(16, m)
+    if ty == F32 {
+        arm(0xbd000200 | v) // str s_v, [x16]
+    } else {
+        arm(0xfd000200 | v) // str d_v, [x16]
+    }
+}
+
+func mirArmFloat(i: usize) {
+    let ty = insts[i].ty
+    var sz: usize = 0
+    if ty == F64 {
+        sz = 1 << 22
+    }
+    var op: usize = 0x1e201800
+    if insts[i].op == MAdd {
+        op = 0x1e202800
+    } else if insts[i].op == MSub {
+        op = 0x1e203800
+    } else if insts[i].op == MMul {
+        op = 0x1e200800
+    }
+    let lhs = mirFpRegOf(insts[i].a, 0)
+    let rhs = mirFpRegOf(insts[i].b, 1)
+    let dst = mirFpGoal(i)
+    arm(op | sz | (rhs << 16) | (lhs << 5) | dst)
+    mirFpDone(i, dst)
+}
+
+func mirArmFpNeg(i: usize) {
+    var sz: usize = 0
+    if insts[i].ty == F64 {
+        sz = 1 << 22
+    }
+    let src = mirFpRegOf(insts[i].a, 0)
+    let dst = mirFpGoal(i)
+    arm(0x1e214000 | sz | (src << 5) | dst) // fneg
+    mirFpDone(i, dst)
+}
+
+func mirArmFcmp(i: usize) {
+    let ty = insts[insts[i].a].ty
+    var sz: usize = 0
+    if ty == F64 {
+        sz = 1 << 22
+    }
+    let lhs = mirFpRegOf(insts[i].a, 0)
+    let rhs = mirFpRegOf(insts[i].b, 1)
+    arm(0x1e202000 | sz | (rhs << 16) | (lhs << 5)) // fcmp
+    let rel = insts[i].s
+    var cc = armCond(rel)
+    if rel == 2 {
+        cc = 4 // mi -> lt (ordered, false on NaN)
+    } else if rel == 3 {
+        cc = 10 // ge (ordered, false on NaN)
+    } else if rel == 7 {
+        cc = 12 // gt (ordered, false on NaN)
+    }
+    let to = mirGoal(i)
+    arm(0x9a9f07e0 | ((cc ^ 1) << 12) | to) // cset
+    mirDone1(i, to)
+}
+
+func mirArmFpConvert(i: usize) {
+    let to = insts[i].ty
+    let from = mirPlainType(insts[i].s)
+    if from == to {
+        if mirFpReg[i] != 0 {
+            mirFpFetch(mirFpReg[i] as usize - 1, insts[i].a)
+        } else {
+            let r = mirGoal(i)
+            mirFetch(r, insts[i].a)
+            mirDone1(i, r)
+        }
+        return
+    }
+    if floating(from) && floating(to) {
+        let dst = mirFpGoal(i)
+        let src = mirFpRegOf(insts[i].a, 0)
+        if to == F64 {
+            arm(0x1e22c000 | (src << 5) | dst) // fcvt d, s
+        } else {
+            arm(0x1e624000 | (src << 5) | dst) // fcvt s, d
+        }
+        mirFpDone(i, dst)
+        return
+    }
+    if !floating(from) && floating(to) {
+        let dst = mirFpGoal(i)
+        let gpr = mirRegister(insts[i].a, 0)
+        var sz: usize = 0
+        if to == F64 {
+            sz = 1 << 22
+        }
+        var uns: usize = 0
+        if from == U64 {
+            uns = 1 << 16
+        }
+        arm(0x9e220000 | sz | uns | (gpr << 5) | dst) // scvtf/ucvtf
+        mirFpDone(i, dst)
+        return
+    }
+    mirFetch(0, insts[i].a)
+    convert(from, mirPlainType(to))
+    settle()
+    mirDone1(i, 0)
+}
+
+// Bulk copy on ARM64 matching `for i in 0..n { dst[i] = src[i] }` loop order:
+// 16 bytes at a time via NEON when dst <= src or dst - src >= totalBytes;
+// forward scalar copy otherwise (NOT backward memmove).
+func mirArmMove(i: usize) {
+    let n = insts[i].n
+    let log = power(n)
+    mirFetch(0, insts[i].a) // x0 = dst
+    mirFetch(1, insts[i].b) // x1 = src
+    mirFetch(2, insts[i].c) // x2 = count
+    if n > 1 {
+        armShift(2, 2, log, true, false, false) // x2 = bytes
+    }
+    let jDone0 = pc
+    arm(0xb4000002) // cbz x2, done
+    arm(0xeb01001f) // cmp x0, x1
+    let jDone1 = jump(4)
+    arm(0xcb010010) // sub x16, x0, x1
+    arm(0xeb02021f) // cmp x16, x2
+    let fast = jump(3) // b.hs fast
+    let sc = label()
+    arm(0x38401430) // ldrb w16, [x1], #1
+    arm(0x38001410) // strb w16, [x0], #1
+    arm(0xf1000442) // subs x2, x2, #1
+    branch(5, sc)
+    let jDone2 = jump(0)
+    here(fast)
+    arm(0xf1004042) // subs x2, x2, #16
+    let tail16 = jump(2)
+    let loop16 = label()
+    arm(0x3cc10420) // ldr q0, [x1], #16
+    arm(0x3c810400) // str q0, [x0], #16
+    arm(0xf1004042) // subs x2, x2, #16
+    branch(3, loop16)
+    here(tail16)
+    arm(0xb1004042) // adds x2, x2, #16
+    let jDone3 = jump(4)
+    let tail1 = label()
+    arm(0x38401430) // ldrb w16, [x1], #1
+    arm(0x38001410) // strb w16, [x0], #1
+    arm(0xf1000442) // subs x2, x2, #1
+    branch(5, tail1)
+    let endAt = pc
+    fix(jDone0, endAt)
+    here(jDone1)
+    here(jDone2)
+    here(jDone3)
+}
+
+// Vectorized unsigned-element sum on ARM64 (NEON for bytes/words).
+func mirArmSum(i: usize) {
+    let n = insts[i].n
+    let t = mirPlainType(insts[i].ty)
+    mirFetch(1, insts[i].a) // x1 = ptr
+    mirFetch(2, insts[i].b) // x2 = count
+    arm(0xd2800000) // mov x0, #0
+    let done0 = pc
+    arm(0xb4000002) // cbz x2, done
+    if n == 1 {
+        arm(0x6f00e401) // movi v1.2d, #0
+        arm(0xf1004042) // subs x2, x2, #16
+        let tail16 = jump(2)
+        let loop16 = label()
+        arm(0x3cc10420) // ldr q0, [x1], #16
+        arm(0x6e202802) // uaddlp v2.8h, v0.16b
+        arm(0x6e602842) // uaddlp v2.4s, v2.8h
+        arm(0x6ea02842) // uaddlp v2.2d, v2.4s
+        arm(0x4ee28421) // add v1.2d, v1.2d, v2.2d
+        arm(0xf1004042) // subs x2, x2, #16
+        branch(3, loop16)
+        here(tail16)
+        arm(0xb1004042) // adds x2, x2, #16
+        arm(0x9e660020) // fmov x0, d1
+        arm(0x4e183c30) // mov x16, v1.d[1]
+        arm(0x8b100000) // add x0, x0, x16
+        let done1 = jump(4)
+        let tail1 = label()
+        arm(0x38401430) // ldrb w16, [x1], #1
+        arm(0x8b100000) // add x0, x0, x16
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, tail1)
+        here(done1)
+    } else if n == 8 {
+        let loop8 = label()
+        arm(0xf8408430) // ldr x16, [x1], #8
+        arm(0x8b100000) // add x0, x0, x16
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, loop8)
+    } else if n == 4 {
+        let loop4 = label()
+        arm(0xb8404430) // ldr w16, [x1], #4
+        arm(0x8b100000) // add x0, x0, x16
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, loop4)
+    } else {
+        let loop2 = label()
+        arm(0x78402430) // ldrh w16, [x1], #2
+        arm(0x8b100000) // add x0, x0, x16
+        arm(0xf1000442) // subs x2, x2, #1
+        branch(5, loop2)
+    }
+    fix(done0, pc)
+    move(0, 0, t)
+    mirDone1(i, 0)
 }

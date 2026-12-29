@@ -1,0 +1,89 @@
+# Resolve a linear film to PNG
+
+Keep the floating-point OpenEXR as your linear master. Use
+`std.selena.EncodePng` for an sRGB proof, a transparent layer or a
+16-bit image for editing. Both encoders can read the same pixel buffer.
+
+## Resolve one frame twice
+
+This example keeps highlights above 1 in the EXR. The PNG uses a smooth
+highlight shoulder and 16 bits per channel. The second pixel has 50%
+coverage.
+
+```kd
+pkg proof
+
+import std.selena as film
+
+func main() -> i32 uses /io/stdout:wo {
+    let channels = ["A", "B", "G", "R"]
+    let pixels = [1.0f32, 0.08, 0.55, 3.2, 0.5, 0.2, 0.5, 0.1]
+    let options = film.FilmOptions.{
+        depth: 16, alpha: true, reverse: true, exposure: 0.0, filmic: true,
+    }
+    var master: [379]u8
+    var proof: [158]u8
+    let a = film.EncodeExr(2, 1, channels[..], pixels[..], master[..])
+    let b = film.EncodePng(2, 1, options, pixels[..], proof[..])
+    guard a != 0 && b != 0 else { return 1; }
+    println("EXR {} bytes, PNG {} bytes", a, b)
+    return 0
+}
+```
+
+Save `master[..a]` and `proof[..b]` to separate files. For larger frames,
+call `ExrSize(width, height, channels[..])` and
+`PngSize(width, height, options)` before reserving the output buffers.
+Use a destination distinct from the input. You can reuse it for the
+second format after saving the first file.
+
+## Select the input order
+
+Supply interleaved `f32` samples in rows from top to bottom, starting at
+the upper left. The RGB values should be scene-linear with Rec.709
+primaries and a D65 white point. Convert other primaries before export.
+
+| `alpha` | `reverse` | Input | PNG |
+| --- | --- | --- | --- |
+| false | false | R G B | RGB |
+| true | false | R G B A | RGBA |
+| false | true | B G R | RGB |
+| true | true | A B G R | RGBA |
+
+Use `reverse: true` for the alphabetically ordered channel names in the
+example. Supply straight alpha. Unpremultiply any associated RGB first.
+The resolver clamps alpha to [0, 1] and preserves color at zero coverage.
+
+## Control highlights
+
+Set `exposure` in stops. One stop doubles linear RGB. A value of −1 halves
+it. Negative channel values become zero. Alpha is independent of exposure.
+
+- With `filmic: false`, each RGB channel clips at 1.
+- With `filmic: true`, the peak RGB value `p` is unchanged up to 0.5.
+  Above 0.5 the peak becomes `1 − 0.25 / p`. The resolver multiplies all
+  three channels by the same factor, preserving their ratios. A peak of
+  1 maps to 0.75 and a peak of 4 maps to 0.9375 in display-linear space.
+
+The resolver then applies the [sRGB transfer function](https://www.w3.org/TR/css-color-4/#color-conversion-code)
+to RGB and rounds to the nearest code. Set `depth` to 8 or 16. A 16-bit
+PNG has finer display-referred steps. Keep the EXR for further lighting
+adjustments, compositing and recovering unclipped scene values.
+
+## Budget memory
+
+Both PNG functions return a byte count, or zero on failure. The encoder
+rejects unsupported depths, zero dimensions, nonfinite values, mismatched
+sample counts and short destinations before writing. The encoded zlib
+stream must fit in one PNG chunk of at most 2,147,483,647 bytes.
+
+For a 1200 × 1500 RGBA frame, supply 7,200,000 `f32` samples. The exact
+output sizes are 7,202,186 bytes at 8 bits and 14,402,736 bytes at
+16 bits. The encoder uses the destination for temporary scan lines.
+
+The file contains [PNG sRGB, gAMA and cHRM metadata](https://www.w3.org/TR/png-3/#11sRGB),
+a single IDAT and big-endian 16-bit samples when requested. Stored
+[DEFLATE blocks](https://www.rfc-editor.org/rfc/rfc1951#section-3.2.4)
+make the output size deterministic and keep it close to the raw byte
+count. Each chunk carries a CRC-32 and the [zlib stream](https://www.rfc-editor.org/rfc/rfc1950)
+carries an Adler-32 checksum.

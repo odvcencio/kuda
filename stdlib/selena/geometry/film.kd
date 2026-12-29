@@ -1,0 +1,257 @@
+pkg std.selena
+
+import (
+    std.math as numeric
+    std.wire
+)
+
+// Source pixels are scene-linear RGB or straight RGBA, in Rec.709
+// primaries. Reverse reads BGR or ABGR in the same order as EncodeExr.
+struct FilmOptions {
+    depth: usize,
+    alpha: bool,
+    exposure: f64,
+    filmic: bool,
+    reverse: bool,
+}
+
+struct filmPlan {
+    size: usize,
+    channels: usize,
+    raw: usize,
+    stream: usize,
+}
+
+const (
+    filmBlock: usize = 65535
+    filmAdler: u64 = 65521
+)
+
+func filmLayout(width: usize, height: usize, o: FilmOptions) -> filmPlan {
+    guard width > 0 && width <= 0x7fffffff && height > 0 && height <= 0x7fffffff && (o.depth == 8 || o.depth == 16) && numeric.IsFiniteF64(o.exposure) else {
+        return filmPlan.{  }
+    }
+    let channels = if o.alpha {
+        4usize
+    } else {
+        3usize
+    }
+    // Each row has a filter byte. Reject oversized IDAT chunks before
+    // multiplying the dimensions, including on a 32-bit target.
+    let row = 1u64 + (width as u64) * ((channels * (o.depth / 8)) as u64)
+    guard (height as u64) <= 0x7fffffff / row else {
+        return filmPlan.{  }
+    }
+    let raw = (row as usize) * height
+    let blocks = 1 + (raw - 1) / filmBlock
+    let stream = 6 + raw + 5 * blocks
+    if stream > 0x7fffffff {
+        return filmPlan.{  }
+    }
+    // Signature and framing for IHDR, gAMA, cHRM, sRGB, IDAT and IEND.
+    return filmPlan.{ size: 130 + stream, channels: channels, raw: raw, stream: stream }
+}
+
+// Exact destination capacity in bytes. Zero means unsupported settings.
+func PngSize(width: usize, height: usize, options: FilmOptions) -> usize {
+    return filmLayout(width, height, options).size
+}
+
+// Use the sRGB transfer curve after mapping to display-linear values.
+// x^(5/12) = sqrt(sqrt(x)) * cbrt(sqrt(x)). Approximate the cube root
+// exponent in binary64, then use three iterations of Halley's method.
+func filmSrgb(x: f64) -> f64 {
+    if x <= 0.0031308 {
+        return 12.92 * x
+    }
+    let y = math.sqrt(x)
+    var z = math.f64_from_bits(0x2aa0000000000000u64 + math.f64_bits(y) / 3)
+    for step in 0..3 {
+        let cube = z * z * z
+        z *= (cube + 2.0 * y) / (2.0 * cube + y)
+    }
+    return 1.055 * math.sqrt(y) * z - 0.055
+}
+
+func filmStore(mut data: []mut u8, offset: usize, value: f64, step: usize) {
+    if step == 1 {
+        data[offset] = (255.0 * value + 0.5) as u8
+    } else {
+        let code = (65535.0 * value + 0.5) as u32
+        data[offset] = (code >> 8) as u8
+        data[offset + 1] = code as u8
+    }
+}
+
+func filmRows(width: usize, height: usize, o: FilmOptions, channels: usize, pixels: []f32, mut data: []mut u8) {
+    // All nonzero finite f32 values already quantize to the same
+    // endpoints beyond this range. Keep the gain finite for any EV.
+    let gain = numeric.Exp2F64(math.max(-256.0, math.min(256.0, o.exposure)))
+    let step = o.depth / 8
+    let last = channels - 1
+    let red = if o.reverse {
+        last
+    } else {
+        0usize
+    }
+    let green = if o.reverse {
+        last - 1
+    } else {
+        1usize
+    }
+    let blue = if o.reverse {
+        last - 2
+    } else {
+        2usize
+    }
+    let alpha = if o.reverse {
+        0usize
+    } else {
+        last
+    }
+    var i: usize
+    var j: usize
+    for y in 0..height {
+        data[j] = 0
+        j += 1
+        for x in 0..width {
+            var r = math.max(0.0, pixels[i + red] as f64) * gain
+            var g = math.max(0.0, pixels[i + green] as f64) * gain
+            var b = math.max(0.0, pixels[i + blue] as f64) * gain
+            if o.filmic {
+                // Join 1 - 1/(4x) to the identity at 0.5 with equal
+                // slopes. A shared scale retains the RGB ratios.
+                let peak = math.max(r, math.max(g, b))
+                if peak > 0.5 {
+                    let scale = (1.0 - 0.25 / peak) / peak
+                    r *= scale
+                    g *= scale
+                    b *= scale
+                }
+            } else {
+                r = math.min(1.0, r)
+                g = math.min(1.0, g)
+                b = math.min(1.0, b)
+            }
+            filmStore(data, j, filmSrgb(r), step)
+            filmStore(data, j + step, filmSrgb(g), step)
+            filmStore(data, j + 2 * step, filmSrgb(b), step)
+            if o.alpha {
+                let a = math.max(0.0, math.min(1.0, pixels[i + alpha] as f64))
+                filmStore(data, j + 3 * step, a, step)
+            }
+            i += channels
+            j += channels * step
+        }
+    }
+}
+
+func filmBegin(w: &mut wire.ByteWriter, kind: str, size: usize) -> usize {
+    wire.WriteU32BE(w, size as u32)
+    let start = w.pos
+    for i in 0..4 {
+        wire.WriteU8(w, kind[i])
+    }
+    return start
+}
+
+func filmEnd(w: &mut wire.ByteWriter, start: usize) {
+    let crc = wire.Crc32Ieee(w.data[start..w.pos])
+    wire.WriteU32BE(w, crc)
+}
+
+func filmHeader(w: &mut wire.ByteWriter, width: usize, height: usize, o: FilmOptions) {
+    wire.WriteU64BE(w, 0x89504e470d0a1a0au64)
+    let header = filmBegin(w, "IHDR", 13)
+    wire.WriteU32BE(w, width as u32)
+    wire.WriteU32BE(w, height as u32)
+    wire.WriteU8(w, o.depth as u8)
+    wire.WriteU8(w, if o.alpha {
+        6u8
+    } else {
+        2u8
+    }
+    )
+    wire.WriteU8(w, 0)
+    wire.WriteU8(w, 0)
+    wire.WriteU8(w, 0)
+    filmEnd(w, header)
+    // PNG 3, table 17. Supply matching fallback data for older readers.
+    let gamma = filmBegin(w, "gAMA", 4)
+    wire.WriteU32BE(w, 45455)
+    filmEnd(w, gamma)
+    let color = filmBegin(w, "cHRM", 32)
+    let chroma = [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
+    for xy in chroma {
+        wire.WriteU32BE(w, xy)
+    }
+    filmEnd(w, color)
+    let srgb = filmBegin(w, "sRGB", 1)
+    wire.WriteU8(w, 0)
+    filmEnd(w, srgb)
+}
+
+// Leave room for all stored block headers ahead of the scan lines,
+// then move bytes down as the headers go in. The writer never passes
+// the unread source, even when a block breaks inside a 16-bit sample.
+func filmBlocks(w: &mut wire.ByteWriter, first: usize, size: usize) {
+    var a: u64 = 1
+    var b: u64
+    var from = first
+    var left = size
+    while left > 0 {
+        var n = left
+        if n > filmBlock {
+            n = filmBlock
+        }
+        wire.WriteU8(w, if n == left {
+            1u8
+        } else {
+            0u8
+        }
+        )
+        wire.WriteU16LE(w, n as u16)
+        wire.WriteU16LE(w, (filmBlock - n) as u16)
+        for i in 0..n {
+            let value = w.data[from + i]
+            w.data[w.pos + i] = value
+            a += value as u64
+            b += a
+        }
+        // At most 65535 bytes contribute before reducing each sum.
+        a %= filmAdler
+        b %= filmAdler
+        from += n
+        w.pos += n
+        left -= n
+    }
+    wire.WriteU32BE(w, ((b << 16) | a) as u32)
+}
+
+// Input starts at the top left. Keep the linear master for EXR and
+// supply a separate destination. Invalid inputs leave dst unchanged.
+func EncodePng(width: usize, height: usize, options: FilmOptions, interleaved: []f32, mut dst: []mut u8) -> usize {
+    let plan = filmLayout(width, height, options)
+    guard plan.size != 0 && dst.len >= plan.size && interleaved.len == width * height * plan.channels else {
+        return 0
+    }
+    for value in interleaved {
+        if !numeric.IsFiniteF32(value) {
+            return 0
+        }
+    }
+    var w = wire.NewByteWriter(dst[..plan.size])
+    filmHeader(&mut w, width, height, options)
+    let chunk = filmBegin(&mut w, "IDAT", plan.stream)
+    wire.WriteU16BE(&mut w, 0x7801)
+    let first = w.pos + (plan.stream - 6 - plan.raw)
+    filmRows(width, height, options, plan.channels, interleaved, dst[first..first + plan.raw])
+    filmBlocks(&mut w, first, plan.raw)
+    filmEnd(&mut w, chunk)
+    let end = filmBegin(&mut w, "IEND", 0)
+    filmEnd(&mut w, end)
+    guard w.err == wire.CursorError.Ok && w.pos == plan.size else {
+        return 0
+    }
+    return w.pos
+}

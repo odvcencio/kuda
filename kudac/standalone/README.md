@@ -3572,10 +3572,11 @@ and streaming `Sha256File`. Importing `std.fs` binds `fs`, so callers that also
 call builtin `fs.*` should write `import std.fs as stdfs`. The runtime also
 exposes `fs.rmdir`, `fs.chmod`, `fs.symlink`, `fs.readlink`, and
 `clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
-macOS (`libSystem`). `std.https` adds `Client.status`, `Do`, and `DoFrom` for
-custom HTTP methods, validated extra headers, request bodies,
-`301`/`302`/`303`/`307`/`308` redirects, and non-200 status inspection while
-keeping `Get` and `GetFrom` unchanged.
+macOS (`libSystem`). `std.https` adds `Client.status`, `Client.headEnd`, `ResponseHeader`, `Do`, and
+`DoFrom` for custom HTTP methods, validated extra headers, request bodies,
+`301`/`302`/`303`/`307`/`308` redirects, zero-allocation case-insensitive
+response header lookup (read before chunked `Read` reuses `c.buf`), and non-200
+status inspection while keeping `Get` and `GetFrom` unchanged.
 
 `std.pqc` has SHA3-256, SHAKE256 and the reductions and transforms of ML-KEM.
 One thing is different from the Go-based toolchain: `@constant_time` has no
@@ -4334,4 +4335,4 @@ programs (gated by standard `uses` capabilities):
   - `proc.wait_nb(pid: i32, exit_code: &mut i32) -> !bool`: non-blocking `waitpid(..., WNOHANG)` returning `false` while running or `true` with the decoded exit status (`128 + sig` for signaled exits).
   - `proc.kill(pid: i32, sig: i32) -> !void`: sends `sig` to `pid`.
 - **`AF_UNIX` stream sockets**: `net.listen("unix:/path")` and `net.dial("unix:/path")` accept paths of 1 to 103 bytes (no embedded NUL) across Linux (`amd64`, `arm64`) and macOS (`darwin/arm64`). Remove socket files with `fs.unlink`.
-- **Kernel sandbox helpers** (`/proc:exec`): `proc.cell_*` (including `proc.cell_landlock()`, `proc.cell_rules`, `proc.cell_allow`, `proc.cell_confine`, `proc.cell_probe`, `proc.cell_spaces`, `proc.cell_root`, `proc.cell_bind`, `proc.cell_enter`, `proc.cell_drop`, `proc.cell_start`) are bundled in the core runtime with Linux `arm64` syscall translations in `armLinux`. On macOS, unsupported sandbox syscalls return `-38` (`ENOSYS`), so `proc.cell_landlock()` returns `0`.
+- **Kernel sandbox helpers** (`/proc:exec`): `proc.cell_*` (including `proc.cell_landlock()`, `proc.cell_rules`, `proc.cell_allow`, `proc.cell_confine`, `proc.cell_probe`, `proc.cell_spaces`, `proc.cell_root`, `proc.cell_bind`, `proc.cell_enter`, `proc.cell_drop`, `proc.cell_start`) are bundled in the core runtime with Linux `arm64` syscall translations in `armLinux` (including `setsid` and `close_range` for full `proc.cell_start` support). On macOS, unsupported sandbox syscalls return `-38` (`ENOSYS`), so `proc.cell_landlock()` returns `0`.

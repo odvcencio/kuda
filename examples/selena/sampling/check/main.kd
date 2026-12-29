@@ -1,0 +1,119 @@
+pkg samplingcheck
+
+import std.selena
+
+const frameBytes: usize = 262144
+
+func expected() -> [128]u8 {
+    var bytes: [128]u8
+    for i in 0..8 {
+        var p = (i as u32) * 2654435769u32
+        var k = (i as u32) * 747796405
+        var d = (i as u32) * 2 + ((i as u32) >> 2)
+        if i == 7 {
+            p = 4294967295u32
+            k = 4294967295u32
+            d = 4294967295u32
+        }
+        let xi = selena.Sample2D(p, k, d)
+        let h = selena.CosineHemisphere(xi)
+        let z = [h.direction.x, h.direction.y, h.direction.z, h.pdf]
+        let x = math.f32_bits(xi[0] as f32)
+        let y = math.f32_bits(xi[1] as f32)
+        let a = selena.PowerHeuristic(xi[0], xi[1])
+        let b = selena.PowerHeuristic(xi[1], xi[0])
+        let w = [a, a, a, b]
+        for c in 0..4 {
+            let shift = (8 * c) as u32
+            bytes[16 * i + c] = ((x >> shift) & 255) as u8
+            bytes[16 * i + 4 + c] = ((y >> shift) & 255) as u8
+            bytes[16 * i + 8 + c] = (128.5 + 118.0 * z[c]) as u8
+            bytes[16 * i + 12 + c] = (4.5 + 247.0 * w[c]) as u8
+        }
+    }
+    return bytes
+}
+
+func channel(offset: usize) -> usize {
+    return 4 * ((offset / 32) % 32) + offset % 4
+}
+
+// Require exact bits for both random coordinates. Permit one step for
+// the trigonometric direction, PDF and scale-invariant MIS weights.
+func mismatch(image: []u8, bytes: []u8) -> usize {
+    if image.len != frameBytes {
+        return 0
+    }
+    for i in 0..image.len {
+        let c = channel(i)
+        let a = image[i] as i32
+        let b = bytes[c] as i32
+        if c % 16 < 8 && a != b {
+            return i
+        }
+        if a > b + 1 || b > a + 1 {
+            return i
+        }
+    }
+    return frameBytes
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("expected a 256 by 256 raw RGBA image")
+        return 2
+    }
+    let bytes = expected()
+    for i in 1..os.argc() {
+        let file = os.argv(i)
+        let image = fs.mmap_ro(file)
+        if image.err != 0 || image.val.len != frameBytes {
+            eprintln("cannot read a 256 by 256 RGBA frame from {}", file)
+            return 1
+        }
+        defer fs.munmap(image.val)
+        let at = mismatch(image.val, bytes[..])
+        if at < frameBytes {
+            let c = channel(at)
+            eprintln("{} case {} column {} byte {} expected {} got {}", file, c / 16, c / 4 % 4, c % 4, bytes[c], image.val[at])
+            return 1
+        }
+    }
+    println("All 16 random coordinates match bit for bit and 16 hemisphere and MIS probes agree within one encoded step")
+    return 0
+}
+
+test "paired coordinates pack to nonzero floats and complementary MIS weights" {
+    let bytes = expected()
+    for i in 0..8 {
+        let start = 16 * i
+        assert(bytes[start + 3] > 0 && bytes[start + 7] > 0)
+        let sum = (bytes[start + 12] as i32) + (bytes[start + 15] as i32)
+        assert(sum >= 254 && sum <= 256)
+    }
+}
+
+test "reject single-bit sample corruption, larger shading errors and incomplete frames" {
+    let bytes = expected()
+    var image: [262144]u8
+    for i in 0..image.len {
+        let c = channel(i)
+        image[i] = bytes[c]
+        if c % 16 >= 8 {
+            image[i] += 1
+        }
+    }
+    assert(mismatch(image[..], bytes[..]) == frameBytes)
+    assert(mismatch(image[..(frameBytes - 1)], bytes[..]) != frameBytes)
+    for i in 0..128 {
+        let at = frameBytes - 1024 + 32 * (i / 4) + 28 + i % 4
+        let original = image[at]
+        if i % 16 < 8 {
+            image[at] ^= 1
+        } else {
+            image[at] += 1
+        }
+        assert(mismatch(image[..], bytes[..]) == at)
+        image[at] = original
+    }
+}
