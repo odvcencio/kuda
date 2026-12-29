@@ -724,7 +724,40 @@ func tl_verify_head_sha(dir: str, sha: str, outLen: &mut usize) -> bool uses /pr
     return tl_is_lower_hex(resolved, TlFullShaMax, TlFullShaMax) && resolved.starts_with(sha)
 }
 
-func tl_fetch_commit(url: str, sha: str, tmpDest: str, useAuth: bool, header: str, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec {
+func tl_has_config_unsafe(s: str) -> bool {
+    for c in s {
+        if c < TlByteSpace || c == TlByteDel || c == TlByteQuote || c == TlByteBslash {
+            return true
+        }
+    }
+    return false
+}
+
+// Writes credentials to a 0600 temporary gitconfig so bearer tokens never
+// appear on /proc/<pid>/cmdline. Callers delete cfgPath on every exit path.
+func tl_write_auth_config(cfgPath: str, origin: str, tok: str) -> bool uses /fs:rw {
+    guard !tl_has_config_unsafe(origin) && !tl_has_config_unsafe(tok) else {
+        return false
+    }
+    var cfg: [1024]u8
+    var n = tl_put(cfg, 0, "[http \"")
+    n = tl_put(cfg, n, origin)
+    n = tl_put(cfg, n, "\"]\n\textraheader = AUTHORIZATION: Bearer ")
+    n = tl_put(cfg, n, tok)
+    n = tl_put(cfg, n, "\n[http]\n\tfollowRedirects = false\n")
+    guard n < cfg.len else {
+        return false
+    }
+    fs.unlink(cfgPath)
+    let wr = fs.write_file(cfgPath, cfg[0..n])
+    if wr.err != 0 || wr.val != n {
+        fs.unlink(cfgPath)
+        return false
+    }
+    return true
+}
+
+func tl_fetch_commit(url: str, sha: str, tmpDest: str, useAuth: bool, cfgEnv: str, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec {
     let mk = fs.mkdir_all(tmpDest)
     var rc: i32 = 1
     if mk.err == 0 {
@@ -736,7 +769,7 @@ func tl_fetch_commit(url: str, sha: str, tmpDest: str, useAuth: bool, header: st
         }
         if rc == 0 {
             if useAuth {
-                let fetchCmd: [14]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "-c", header, "-c", "http.followRedirects=false", "fetch", "--depth", "1", "origin", sha]
+                let fetchCmd: [11]str = ["env", "GIT_TERMINAL_PROMPT=0", cfgEnv, "git", "-C", tmpDest, "fetch", "--depth", "1", "origin", sha]
                 rc = tl_run("/usr/bin/env", fetchCmd, 120000, outLen)
             } else {
                 let fetchCmd: [10]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", tmpDest, "fetch", "--depth", "1", "origin", sha]
@@ -759,7 +792,7 @@ func tl_fetch_commit(url: str, sha: str, tmpDest: str, useAuth: bool, header: st
         return 1
     }
     if useAuth {
-        let cloneCmd: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", header, "-c", "http.followRedirects=false", "clone", "--no-checkout", "--", url, tmpDest]
+        let cloneCmd: [9]str = ["env", "GIT_TERMINAL_PROMPT=0", cfgEnv, "git", "clone", "--no-checkout", "--", url, tmpDest]
         rc = tl_run("/usr/bin/env", cloneCmd, 120000, outLen)
     } else {
         let cloneCmd: [8]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--no-checkout", "--", url, tmpDest]
@@ -842,25 +875,34 @@ func tl_fetch_one(mod: str, ver: str, forcePriv: bool, overrideURL: str, privLis
     let tok = tl_git_token()
     let origin = tl_https_origin(url)
     let useAuth = isPriv && tok.len > 0 && origin != ""
-    var header = ""
+    var cfgPath = ""
+    var cfgEnv = ""
     if useAuth {
-        var hn = tl_put(tl_hdr_buf, 0, "http.")
-        hn = tl_put(tl_hdr_buf, hn, origin)
-        hn = tl_put(tl_hdr_buf, hn, ".extraheader=AUTHORIZATION: Bearer ")
-        hn = tl_put(tl_hdr_buf, hn, tok)
-        header = tl_hdr_buf[0..hn].as_str()
+        var pn = tl_put(tl_path_d, 0, tmpDest)
+        pn = tl_put(tl_path_d, pn, ".gitconfig")
+        cfgPath = tl_path_d[0..pn].as_str()
+        var hn = tl_put(tl_hdr_buf, 0, "GIT_CONFIG_GLOBAL=")
+        hn = tl_put(tl_hdr_buf, hn, cfgPath)
+        cfgEnv = tl_hdr_buf[0..hn].as_str()
+        if !tl_write_auth_config(cfgPath, origin, tok) {
+            eprintln("kuda get: failed to write temporary git config")
+            return 1
+        }
     }
     let commitSha = tl_extract_commit_sha(ver)
     var outLen: usize = 0
     var rc: i32 = 0
     if commitSha != "" {
-        rc = tl_fetch_commit(url, commitSha, tmpDest, useAuth, header, &mut outLen)
+        rc = tl_fetch_commit(url, commitSha, tmpDest, useAuth, cfgEnv, &mut outLen)
     } else if useAuth {
-        let args: [15]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", header, "-c", "http.followRedirects=false", "clone", "--depth", "1", "--branch", ver, "--", url, tmpDest]
+        let args: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", cfgEnv, "git", "clone", "--depth", "1", "--branch", ver, "--", url, tmpDest]
         rc = tl_run("/usr/bin/env", args, 120000, &mut outLen)
     } else {
         let args: [11]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--depth", "1", "--branch", ver, "--", url, tmpDest]
         rc = tl_run("/usr/bin/env", args, 120000, &mut outLen)
+    }
+    if useAuth {
+        fs.unlink(cfgPath)
     }
     if rc != 0 {
         let _ = tl_remove_tree(tmpDest)

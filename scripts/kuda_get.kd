@@ -26,13 +26,99 @@ const (
     ByteHash: u8 = 35
     ByteStar: u8 = 42
     ByteComma: u8 = 44
+    ByteDash: u8 = 45
+    ByteDot: u8 = 46
     ByteSlash: u8 = 47
     ByteColon: u8 = 58
     ByteEquals: u8 = 61
     ByteAt: u8 = 64
+    ByteUpperA: u8 = 65
+    ByteUpperZ: u8 = 90
     ByteLBracket: u8 = 91
+    ByteBslash: u8 = 92
     ByteRBracket: u8 = 93
+    ByteLowerA: u8 = 97
+    ByteDel: u8 = 127
 )
+
+func hasDotDot(s: []u8) -> bool {
+    var start: usize = 0
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == ByteSlash {
+            if i - start == 2 && s[start] == ByteDot && s[start + 1] == ByteDot {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    return false
+}
+
+func asciiLower(b: u8) -> u8 {
+    if b >= ByteUpperA && b <= ByteUpperZ {
+        return b + (ByteLowerA - ByteUpperA)
+    }
+    return b
+}
+
+func httpsOrigin(url: []u8) -> []u8 {
+    let scheme = b"https://"
+    guard url.len > scheme.len else {
+        return b""
+    }
+    for k in 0..scheme.len {
+        if asciiLower(url[k]) != scheme[k] {
+            return b""
+        }
+    }
+    var i = scheme.len
+    var colonAt = url.len
+    while i < url.len && url[i] != ByteSlash {
+        let b = url[i]
+        if b <= ByteSpace || b == ByteDel || b == ByteAt {
+            return b""
+        }
+        if b == ByteColon && colonAt == url.len {
+            colonAt = i
+        }
+        i += 1
+    }
+    guard i > scheme.len && colonAt > scheme.len else {
+        return b""
+    }
+    return url[0..i]
+}
+
+func hasConfigUnsafe(s: []u8) -> bool {
+    for b in s {
+        if b < ByteSpace || b == ByteDel || b == ByteQuote || b == ByteBslash {
+            return true
+        }
+    }
+    return false
+}
+
+func writeAuthConfig(cfgPath: str, origin: []u8, tok: []u8) -> bool uses /fs:rw {
+    guard !hasConfigUnsafe(origin) && !hasConfigUnsafe(tok) else {
+        return false
+    }
+    var cfg: [1024]u8
+    var n = bufPut(cfg[..], 0, b"[http \"")
+    n = bufPut(cfg[..], n, origin)
+    n = bufPut(cfg[..], n, b"\"]\n\textraheader = AUTHORIZATION: Bearer ")
+    n = bufPut(cfg[..], n, tok)
+    n = bufPut(cfg[..], n, b"\n[http]\n\tfollowRedirects = false\n")
+    guard n <= cfg.len else {
+        return false
+    }
+    fs.unlink(cfgPath)
+    let wr = fs.write_file(cfgPath, cfg[0..n])
+    if wr.err != 0 || wr.val != n {
+        fs.unlink(cfgPath)
+        return false
+    }
+    return true
+}
 
 func bufPut(mut out: []mut u8, pos: usize, s: []u8) -> usize {
     return text.Put(out, pos, s)
@@ -307,6 +393,18 @@ func buildRepoURL(mod: []u8, isPriv: bool, overrideURL: []u8, mut urlOut: []mut 
 }
 
 func fetchOne(mod: []u8, ver: []u8, forcePriv: bool, overrideURL: []u8, manifestPriv: []u8) -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
+    guard mod.len > 0 && ver.len > 0 else {
+        println("error: expected <module>@<version>")
+        return 2
+    }
+    guard mod[0] != ByteDash && ver[0] != ByteDash && (overrideURL.len == 0 || overrideURL[0] != ByteDash) else {
+        println("error: leading '-' not allowed in module, version, or repo URL")
+        return 2
+    }
+    guard !hasDotDot(mod) && !hasDotDot(ver) && findByte(ver, ByteSlash) >= ver.len else {
+        println("error: invalid module or version path")
+        return 2
+    }
     let envPriv = os.env("KUDA_PRIVATE") ?? ""
     let goPriv = os.env("GOPRIVATE") ?? ""
     let isPriv = forcePriv || csvMatches(manifestPriv, mod) || csvMatches(str.as_bytes(envPriv), mod) || csvMatches(str.as_bytes(goPriv), mod)
@@ -349,40 +447,59 @@ func fetchOne(mod: []u8, ver: []u8, forcePriv: bool, overrideURL: []u8, manifest
     }
     var out: [16384]u8
     var outLen: usize = 0
-    var mk3: [3]str = ["mkdir", "-p", str.from_bytes(destBuf[0..parentLen])]
+    var mk3: [4]str = ["mkdir", "-p", "--", str.from_bytes(destBuf[0..parentLen])]
     if runCmd("/usr/bin/env", mk3[..], out[..], &mut outLen) != 0 {
         println("error: mkdir failed for {}", str.from_bytes(destBuf[0..parentLen]))
         return 2
     }
     if isPriv && prn <= 512 {
-        var chArgs: [3]str = ["chmod", "0700", str.from_bytes(privRootBuf[0..prn])]
+        var chArgs: [4]str = ["chmod", "0700", "--", str.from_bytes(privRootBuf[0..prn])]
         let _ = runCmd("/usr/bin/env", chArgs[..], out[..], &mut outLen)
     }
-    var rmArgs: [3]str = ["rm", "-rf", str.from_bytes(tmpBuf[0..tn])]
+    var rmArgs: [4]str = ["rm", "-rf", "--", str.from_bytes(tmpBuf[0..tn])]
     let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
     var repoBuf: [1024]u8
     let rln = buildRepoURL(mod, isPriv, overrideURL, repoBuf[..])
-    if rln == 0 || rln > 1024 {
+    if rln == 0 || rln > 1024 || repoBuf[0] == ByteDash {
         println("error: cannot resolve repository URL for {}", str.from_bytes(mod))
         return 3
     }
     let repoStr = str.from_bytes(repoBuf[0..rln])
     var tokBuf: [256]u8
     let tokLen = gitToken(tokBuf[..])
-    var rc: i32 = 0
-    if isPriv && tokLen > 0 && startsWith(repoBuf[0..rln], b"https://") {
-        // Ephemeral Authorization header passed on argv only; never persisted to disk.
-        var hdrBuf: [512]u8
-        var hn = bufPut(hdrBuf[..], 0, b"http.extraheader=AUTHORIZATION: Bearer ")
-        hn = bufPut(hdrBuf[..], hn, tokBuf[0..tokLen])
-        if hn > 512 {
+    let origin = httpsOrigin(repoBuf[0..rln])
+    let useAuth = isPriv && tokLen > 0 && origin.len > 0
+    var cfgBuf: [1088]u8
+    var cfgPath = ""
+    var cfgEnvBuf: [1120]u8
+    var cfgEnv = ""
+    if useAuth {
+        var cn = bufPut(cfgBuf[..], 0, tmpBuf[0..tn])
+        cn = bufPut(cfgBuf[..], cn, b".gitconfig")
+        if cn > 1088 {
             return 3
         }
-        var gArgs12: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-c", str.from_bytes(hdrBuf[0..hn]), "clone", "--depth", "1", "--branch", str.from_bytes(ver), repoStr, str.from_bytes(tmpBuf[0..tn])]
+        cfgPath = str.from_bytes(cfgBuf[0..cn])
+        var en = bufPut(cfgEnvBuf[..], 0, b"GIT_CONFIG_GLOBAL=")
+        en = bufPut(cfgEnvBuf[..], en, cfgBuf[0..cn])
+        if en > 1120 {
+            return 3
+        }
+        cfgEnv = str.from_bytes(cfgEnvBuf[0..en])
+        if !writeAuthConfig(cfgPath, origin, tokBuf[0..tokLen]) {
+            println("error: failed to write temporary git config")
+            return 3
+        }
+    }
+    var rc: i32 = 0
+    if useAuth {
+        // Credentials stay in the 0600 temp gitconfig; never passed on argv.
+        var gArgs12: [12]str = ["env", "GIT_TERMINAL_PROMPT=0", cfgEnv, "git", "clone", "--depth", "1", "--branch", str.from_bytes(ver), "--", repoStr, str.from_bytes(tmpBuf[0..tn])]
         rc = runCmd("/usr/bin/env", gArgs12[..], out[..], &mut outLen)
+        fs.unlink(cfgPath)
     } else {
-        var gArgs10: [10]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--depth", "1", "--branch", str.from_bytes(ver), repoStr, str.from_bytes(tmpBuf[0..tn])]
-        rc = runCmd("/usr/bin/env", gArgs10[..], out[..], &mut outLen)
+        var gArgs11: [11]str = ["env", "GIT_TERMINAL_PROMPT=0", "git", "clone", "--depth", "1", "--branch", str.from_bytes(ver), "--", repoStr, str.from_bytes(tmpBuf[0..tn])]
+        rc = runCmd("/usr/bin/env", gArgs11[..], out[..], &mut outLen)
     }
     if rc != 0 {
         let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
@@ -396,15 +513,26 @@ func fetchOne(mod: []u8, ver: []u8, forcePriv: bool, overrideURL: []u8, manifest
     var gdBuf: [1088]u8
     var gdn = bufPut(gdBuf[..], 0, tmpBuf[0..tn])
     gdn = bufPut(gdBuf[..], gdn, b"/.git")
-    if gdn <= 1088 {
-        var rmGit: [3]str = ["rm", "-rf", str.from_bytes(gdBuf[0..gdn])]
-        let _ = runCmd("/usr/bin/env", rmGit[..], out[..], &mut outLen)
+    if gdn > 1088 {
+        let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+        return 4
+    }
+    let gitDirStr = str.from_bytes(gdBuf[0..gdn])
+    var rmGit: [4]str = ["rm", "-rf", "--", gitDirStr]
+    if runCmd("/usr/bin/env", rmGit[..], out[..], &mut outLen) != 0 || fs.exists(gitDirStr) {
+        let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+        println("error: failed to strip .git metadata")
+        return 4
     }
     if isPriv {
-        var chD: [3]str = ["chmod", "0700", str.from_bytes(tmpBuf[0..tn])]
-        let _ = runCmd("/usr/bin/env", chD[..], out[..], &mut outLen)
+        var chD: [4]str = ["chmod", "0700", "--", str.from_bytes(tmpBuf[0..tn])]
+        if runCmd("/usr/bin/env", chD[..], out[..], &mut outLen) != 0 {
+            let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
+            println("error: chmod failed on private module")
+            return 4
+        }
     }
-    var mvArgs: [3]str = ["mv", str.from_bytes(tmpBuf[0..tn]), destStr]
+    var mvArgs: [4]str = ["mv", "--", str.from_bytes(tmpBuf[0..tn]), destStr]
     if runCmd("/usr/bin/env", mvArgs[..], out[..], &mut outLen) != 0 {
         let _ = runCmd("/usr/bin/env", rmArgs[..], out[..], &mut outLen)
         println("error: move into cache failed")
@@ -533,6 +661,10 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo {
         } else if a == "--repo" && i + 1 < os.argc() {
             i += 1
             repoOvr = os.argv(i)
+            if repoOvr.starts_with("-") {
+                println("error: --repo URL must not start with '-'")
+                return 2
+            }
         } else if spec.len == 0 {
             spec = a
         }
