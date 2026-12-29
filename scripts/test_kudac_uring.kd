@@ -62,12 +62,15 @@ func save(file: str, data: []u8) -> bool uses /fs:rw {
     return res.err == 0 && res.val == data.len
 }
 
-// Puts the number of threads into a program.
+// Puts the number of threads into each place of a program that asks for it.
 func withThreads(source: str, threads: str) -> str {
     let mark = "THREADS"
+    if source.len < mark.len {
+        return source
+    }
     for i in 0..source.len - mark.len {
         if source[i..i + mark.len] == mark {
-            return cat(source[0..i], cat(threads, source[i + mark.len..source.len]))
+            return cat(source[0..i], cat(threads, withThreads(source[i + mark.len..source.len], threads)))
         }
     }
     return source
@@ -1438,6 +1441,609 @@ func again() -> str {
         """
 }
 
+// The start of the programs in which a task of one worker acts on a task of
+// another one.
+func meeting() -> str {
+    return """
+        const (
+            Threads: i64 = THREADS
+        )
+
+        var met: i64
+
+        // With several threads the two tasks that call this run on different
+        // ones afterwards, because each has started and neither has waited.
+        func meet() {
+            atomic.add_i64(&mut met, 1)
+            while Threads > 1 && atomic.load_i64(&met) % 2 != 0 {}
+        }
+        """
+}
+
+func ending() -> str {
+    return """
+        var big: [16777216]u8
+
+        // Waits on fd in one of eight ways. A time limit is 10 seconds. The
+        // result is the error, or what net.poll says: 32 for a descriptor that
+        // is not open.
+        func waits(kind: usize, fd: i32) -> i32 uses /net/tcp:rw, /net/udp:rw, /net:stat {
+            var buf: [8]u8
+            var peer: [64]u8
+            if kind == 0 {
+                return net.read(fd, buf).err
+            }
+            if kind == 1 {
+                return net.read_timeout(fd, buf, 10000).err
+            }
+            if kind == 2 {
+                return net.write(fd, big).err
+            }
+            if kind == 3 {
+                return net.write_timeout(fd, big, 10000).err
+            }
+            if kind == 4 {
+                return net.accept(fd).err
+            }
+            if kind == 5 {
+                return net.accept_timeout(fd, 10000).err
+            }
+            if kind == 6 {
+                return net.udp_recv_from(fd, buf, peer, 10000).err
+            }
+            let fds: [1]i32 = [fd]
+            let events: [1]u16 = [1]
+            var out: [1]u16
+            let _n = net.poll(fds, events, out, 10000)
+            return out[0] as i32
+        }
+
+        func opened(kind: usize, far: i32) -> !i32 uses /net/tcp:rw, /net/udp:rw {
+            if kind < 4 || kind == 7 {
+                return far
+            }
+            if kind < 6 {
+                return net.listen("127.0.0.1:0")?
+            }
+            return net.udp_bind("127.0.0.1:0")?
+        }
+
+        // One task waits and another one closes the descriptor after 20 ms.
+        func run() -> !void uses /net/tcp:rw, /net/udp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            print("ended")
+            for kind in 0..8 {
+                let p = pair(l)?
+                let fd = opened(kind, p.far)?
+                let result = chan<i32>(1)
+                let start = clock.mono_ns()
+                par {
+                    {
+                        meet()
+                        result <- waits(kind, fd)
+                    }
+                    {
+                        meet()
+                        wait(20)
+                        net.close(fd)
+                    }
+                }
+                // A wait that ends at its time limit is too late.
+                let status = <-result
+                if clock.mono_ns() - start > 5000000000 {
+                    print(" late")
+                } else {
+                    print(" {}", status)
+                }
+                if kind < 2 {
+                    // The other side sees the end of the connection.
+                    var buf: [8]u8
+                    print(",{}", net.read_timeout(p.near, buf, 2000)?)
+                }
+                net.close(p.near)
+                if kind > 3 && kind < 7 {
+                    net.close(p.far)
+                }
+            }
+            println("")
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net/udp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+func bell() -> str {
+    return """
+        var started: i64
+
+        // Two tasks of one worker: the first waits in net.poll for up to 2 s on
+        // a quiet connection, the second waits for a channel and then sends the
+        // byte that ends the net.poll.
+        func both(p: Pair, item: chan<i32>, took: chan<u64>, start: u64) uses /net/tcp:rw, /net:stat, /clock:ro {
+            par {
+                {
+                    atomic.add_i64(&mut started, 1)
+                    let fds: [1]i32 = [p.far]
+                    let events: [1]u16 = [1]
+                    var out: [1]u16
+                    let _n = net.poll(fds, events, out, 2000)
+                }
+                {
+                    atomic.add_i64(&mut started, 1)
+                    let _v = <-item
+                    took <- clock.mono_ns() - start
+                    let one: [1]u8 = [1]
+                    let _w = net.write(p.near, one)
+                }
+            }
+        }
+
+        // A task of the other worker sends after 20 ms. It stays busy until the
+        // two tasks have started, so its worker takes neither of them. The item
+        // must arrive long before the time limit of the net.poll.
+        func run() -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            print("bell")
+            for round in 0..3 {
+                let p = pair(l)?
+                let item = chan<i32>(1)
+                let took = chan<u64>(1)
+                atomic.store_i64(&mut started, 0)
+                let start = clock.mono_ns()
+                par {
+                    {
+                        meet()
+                        both(p, item, took, start)
+                    }
+                    {
+                        meet()
+                        while atomic.load_i64(&started) < 2 {}
+                        wait(20)
+                        item <- 7
+                    }
+                }
+                print(" {}", <-took < 1000000000)
+                net.close(p.near)
+                net.close(p.far)
+            }
+            println("")
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+func halving() -> str {
+    return """
+        var big: [8388608]u8
+        var rest: i64
+
+        func spin(n: usize) {
+            var x: i64
+            for i in 0..n {
+                atomic.add_i64(&mut x, 1)
+            }
+        }
+
+        // The first task writes 8 MiB to a connection, which never fits. When
+        // the write has begun, the second closes that connection at some point
+        // and makes the next one, which gets the same number. A byte of the
+        // first write that arrives there is counted. A whole write can arrive
+        // if it began after the close. It begins with 1, and the rest is 2.
+        func both(l: i32, go: chan<i32>, begun: chan<i32>, done: chan<i32>) uses /net/tcp:rw {
+            par {
+                {
+                    for i in 1..301 {
+                        let fd = <-go
+                        begun <- 1
+                        spin(i % 7)
+                        let _r = net.write_timeout(fd, big, 300)
+                        done <- 1
+                    }
+                }
+                {
+                    for i in 1..301 {
+                        let near = net.dial(endpoint()) ?? -1
+                        let far = net.accept_timeout(l, 3000) ?? -1
+                        go <- far
+                        let _b = <-begun
+                        spin((i % 151) * 40)
+                        net.close(far)
+                        let a = net.dial(endpoint()) ?? -1
+                        let b = net.accept_timeout(l, 3000) ?? -1
+                        var buf: [1]u8
+                        let r = net.read_timeout(b, buf, 3)
+                        if r.err == 0 && r.val == 1 && buf[0] != 1 {
+                            atomic.add_i64(&mut rest, 1)
+                        }
+                        net.close(b)
+                        net.close(a)
+                        net.close(near)
+                        let _d = <-done
+                    }
+                }
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            for i in 0..big.len {
+                big[i] = 2
+            }
+            big[0] = 1
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            let go = chan<i32>(1)
+            let begun = chan<i32>(1)
+            let done = chan<i32>(1)
+            both(l, go, begun, done)
+            println("halves {}", atomic.load_i64(&rest))
+        }
+        """
+}
+
+func churning() -> str {
+    return """
+        const (
+            Threads: i64 = THREADS
+        )
+
+        var began: i64
+        var wrong: i64
+
+        // Four tasks open and close connections as fast as they can, so the kernel
+        // gives the number that one task closes to the next open of another task at
+        // once. No call on a new connection may fail with error 9: that is the answer
+        // for the connection that had the number before. A connect that takes too
+        // long on a busy computer is not counted.
+        func churn(l: i32) uses /net/tcp:rw {
+            atomic.add_i64(&mut began, 1)
+            while Threads >= 4 && atomic.load_i64(&began) < 4 {}
+            var buf: [1]u8
+            let one: [1]u8 = [1]
+            for i in 0..1000 {
+                let a = net.dial(endpoint())
+                if a.err == 9 {
+                    atomic.add_i64(&mut wrong, 1)
+                }
+                if a.err == 0 {
+                    let w = net.write(a.val, one)
+                    if w.err == 9 {
+                        atomic.add_i64(&mut wrong, 1)
+                    }
+                }
+                let b = net.accept_timeout(l, 3000)
+                if b.err == 9 {
+                    atomic.add_i64(&mut wrong, 1)
+                }
+                if b.err == 0 {
+                    let r = net.read_timeout(b.val, buf, 3000)
+                    if r.err == 9 {
+                        atomic.add_i64(&mut wrong, 1)
+                    }
+                    net.close(b.val)
+                }
+                if a.err == 0 {
+                    net.close(a.val)
+                }
+            }
+        }
+
+        func all(l: i32) uses /net/tcp:rw {
+            par {
+                {
+                    churn(l)
+                }
+                {
+                    churn(l)
+                }
+                {
+                    churn(l)
+                }
+                {
+                    churn(l)
+                }
+            }
+        }
+
+        // A number that stays open shows at the end: the next descriptor gets a
+        // higher number than the first one had.
+        @budget(threads = THREADS)
+        func main() -> !void uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            let first = net.listen("127.0.0.1:0")?
+            net.close(first)
+            all(l)
+            let last = net.listen("127.0.0.1:0")?
+            println("churn {} {}", atomic.load_i64(&wrong), last - first)
+        }
+        """
+}
+
+func pairing() -> str {
+    return """
+        var began: i64
+        var polls: i64
+        var spins: i64
+        var asked: i64
+        var both: i64
+
+        // Two tasks of one worker. The first waits in net.poll for two descriptors.
+        // The second keeps the worker busy from then on, until 50 ms after two tasks
+        // of other workers have begun to close one descriptor each. So the worker
+        // answers both of them in one visit, and the net.poll must say 32 for both.
+        func watch(x: i32, y: i32) uses /net/tcp:rw, /net:stat, /clock:ro {
+            par {
+                {
+                    let fds: [2]i32 = [x, y]
+                    let events: [2]u16 = [1, 1]
+                    var out: [2]u16
+                    atomic.store_i64(&mut polls, 1)
+                    let _n = net.poll(fds, events, out, 5000)
+                    if out[0] == 32 && out[1] == 32 {
+                        atomic.add_i64(&mut both, 1)
+                    }
+                }
+                {
+                    while atomic.load_i64(&polls) == 0 {
+                        wait(1)
+                    }
+                    atomic.store_i64(&mut spins, 1)
+                    while atomic.load_i64(&asked) < 2 {}
+                    let from = clock.mono_ns()
+                    while clock.mono_ns() - from < 50000000 {}
+                }
+            }
+        }
+
+        // Busy until the two tasks above have started, so its worker takes neither.
+        func closer(fd: i32) uses /net/tcp:rw {
+            atomic.add_i64(&mut began, 1)
+            while atomic.load_i64(&began) < 3 {}
+            while atomic.load_i64(&spins) == 0 {}
+            atomic.add_i64(&mut asked, 1)
+            net.close(fd)
+        }
+
+        func run() -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            for round in 0..10 {
+                let p = pair(l)?
+                let q = pair(l)?
+                atomic.store_i64(&mut began, 0)
+                atomic.store_i64(&mut polls, 0)
+                atomic.store_i64(&mut spins, 0)
+                atomic.store_i64(&mut asked, 0)
+                par {
+                    {
+                        atomic.add_i64(&mut began, 1)
+                        while atomic.load_i64(&began) < 3 {}
+                        watch(p.far, q.far)
+                    }
+                    {
+                        closer(p.far)
+                    }
+                    {
+                        closer(q.far)
+                    }
+                }
+                net.close(p.near)
+                net.close(q.near)
+            }
+            println("pair {}", atomic.load_i64(&both))
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+func whole() -> str {
+    return """
+        var sent: i64
+        var failed: i64
+
+        // Two tasks of one worker. The first writes 100 bytes, which fit into the
+        // buffer of the connection. The second closes the connection while that write
+        // waits for its result. All bytes are on their way, so the write reports 100
+        // and the other end reads them.
+        func both(p: Pair, go: chan<i32>) uses /net/tcp:rw {
+            par {
+                {
+                    var data: [100]u8
+                    go <- 1
+                    let w = net.write(p.near, data)
+                    if w.err != 0 {
+                        atomic.store_i64(&mut failed, w.err as i64)
+                    } else {
+                        atomic.store_i64(&mut sent, w.val as i64)
+                    }
+                }
+                {
+                    let _g = <-go
+                    net.close(p.near)
+                }
+            }
+        }
+
+        func run() -> !void uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            let p = pair(l)?
+            let go = chan<i32>(1)
+            both(p, go)
+            var buf: [200]u8
+            let n = net.read_timeout(p.far, buf, 1000)?
+            println("whole {} {} {}", atomic.load_i64(&failed), atomic.load_i64(&sent), n)
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+func answering() -> str {
+    return """
+        var only: i64
+        var data: i64
+        var other: i64
+
+        // Two tasks of one worker. The first waits in net.poll for a connection. The
+        // second sends a byte to that connection and closes it at once. The answer is
+        // 32 if the close came before the first task went on, and 1 if not. It is
+        // never both: a task that sees 1 would read from a number that is closed.
+        func both(p: Pair, go: chan<i32>) uses /net/tcp:rw, /net:stat {
+            par {
+                {
+                    let fds: [1]i32 = [p.far]
+                    let events: [1]u16 = [1]
+                    var out: [1]u16
+                    go <- 1
+                    let _n = net.poll(fds, events, out, 2000)
+                    if out[0] == 32 {
+                        atomic.add_i64(&mut only, 1)
+                    } else if out[0] == 1 {
+                        atomic.add_i64(&mut data, 1)
+                    } else {
+                        atomic.add_i64(&mut other, 1)
+                    }
+                }
+                {
+                    let _g = <-go
+                    let one: [1]u8 = [1]
+                    let _w = net.write(p.near, one)
+                    net.close(p.far)
+                }
+            }
+        }
+
+        func run() -> !void uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            for round in 0..20 {
+                let p = pair(l)?
+                let go = chan<i32>(1)
+                both(p, go)
+                net.close(p.near)
+            }
+            println("exact {} {}", atomic.load_i64(&only) + atomic.load_i64(&data), atomic.load_i64(&other))
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+func asking() -> str {
+    return """
+        var reads: i64
+        var spins: i64
+        var asked: i64
+        var done: i64
+        var ended: i64
+
+        // Two tasks of one worker. The first waits in a read. The second keeps the
+        // worker busy until 50 ms after a task of the other worker has begun to close
+        // the connection, which then waits for this worker. From then on the second
+        // task asks net.poll about the connection again and again. Each answer comes
+        // at once, and the worker must still get to end the read, or the close and
+        // this loop never end.
+        func both(y: i32) uses /net/tcp:rw, /net:stat, /clock:ro {
+            par {
+                {
+                    var buf: [1]u8
+                    atomic.store_i64(&mut reads, 1)
+                    let _r = net.read(y, buf)
+                }
+                {
+                    while atomic.load_i64(&reads) == 0 {
+                        wait(1)
+                    }
+                    atomic.store_i64(&mut spins, 1)
+                    while atomic.load_i64(&asked) == 0 {}
+                    let from = clock.mono_ns()
+                    while clock.mono_ns() - from < 50000000 {}
+                    let fds: [1]i32 = [y]
+                    let events: [1]u16 = [1]
+                    var out: [1]u16
+                    var n = 0
+                    while atomic.load_i64(&done) == 0 && n < 1000000 {
+                        let _p = net.poll(fds, events, out, 100)
+                        n += 1
+                    }
+                    atomic.store_i64(&mut ended, atomic.load_i64(&done))
+                }
+            }
+        }
+
+        func run() -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            let p = pair(l)?
+            par {
+                {
+                    meet()
+                    both(p.far)
+                }
+                {
+                    meet()
+                    while atomic.load_i64(&spins) == 0 {}
+                    atomic.store_i64(&mut asked, 1)
+                    net.close(p.far)
+                    atomic.store_i64(&mut done, 1)
+                }
+            }
+            net.close(p.near)
+            println("again {}", atomic.load_i64(&ended) == 1)
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
 func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let common = cat("pkg server\n\n", cat(loopback(), pairs()))
     let words = """
@@ -1459,6 +2065,42 @@ func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     println("PASS closing a connection ends the reads of other tasks, and the next one with its number is not mixed up")
+    let ends = cat(common, cat(meeting(), ending()))
+    let ended = "ended 9,0 9,0 9 9 9 9 9 32\n"
+    if !three("ending", ends, "1", true, 0, ended) || !three("ending", ends, "4", true, 0, ended) {
+        return false
+    }
+    println("PASS a close ends a read, a write, an accept, a UDP receive and a net.poll of a task on another worker")
+    if !three("bell", cat(common, cat(meeting(), bell())), "2", true, 0, "bell true true true\n") {
+        return false
+    }
+    println("PASS a channel reaches a task whose worker sleeps in net.poll")
+    let halves = cat(common, halving())
+    if !three("halves", halves, "1", true, 0, "halves 0\n") || !three("halves", halves, "4", true, 0, "halves 0\n") {
+        return false
+    }
+    println("PASS the rest of a write that a close cuts short does not reach the next connection with its number")
+    let churns = cat(common, churning())
+    if !three("churn", churns, "1", true, 0, "churn 0 0\n") || !three("churn", churns, "4", true, 0, "churn 0 0\n") {
+        return false
+    }
+    println("PASS a connection that gets the number that another thread closes right now gets no error 9, and its close is not lost")
+    if !three("pair", cat(common, pairing()), "3", true, 0, "pair 10\n") {
+        return false
+    }
+    println("PASS a net.poll says 32 for both of two descriptors that two tasks close at the same time")
+    if !three("whole", cat(common, whole()), "1", true, 0, "whole 0 100 100\n") {
+        return false
+    }
+    println("PASS a write that is complete when a close overtakes it reports its bytes")
+    if !three("answer", cat(common, answering()), "1", true, 0, "exact 20 0\n") {
+        return false
+    }
+    println("PASS a net.poll whose connection gets data and is closed before the task goes on says 1 or 32, not both")
+    if !three("asking", cat(common, cat(meeting(), asking())), "2", true, 0, "again true\n") {
+        return false
+    }
+    println("PASS a task that asks net.poll again and again about a connection that another thread closes does not stop the close")
     return true
 }
 

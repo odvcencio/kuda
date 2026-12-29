@@ -4077,9 +4077,20 @@ rings, and the build prints a note.
   `ulimit -v` the program goes on with fewer tasks.
 - `net.listen` asks for a queue of 4,096 connections, not 128. The kernel
   lowers that to `net.core.somaxconn`.
-- `net.close` ends matching ring operations with error 9 and `net.poll` waits
-  with `POLLNVAL`, waiting until active descriptor leases and cross-worker
-  waiters finish before recycling the number.
+- `net.close` ends the operations of other tasks on that descriptor with error
+  9, also on other threads: a read, a write, an accept and a UDP receive, with
+  or without a time limit. A `net.poll` that lists the descriptor returns
+  with 32 (`POLLNVAL`) in its entry, also when tasks close several of its
+  descriptors at the same time. The number becomes free only when no thread
+  has such a call or wait in flight on it. So `net.close` can wait until a
+  task on another thread that computes comes to its next wait.
+- A call that a close ended does not go on. The kernel gives the number of a
+  closed descriptor to the next connection, and the rest of a write that the
+  close cut short does not reach that connection. A write that is complete
+  when the close overtakes it reports its bytes. A call that begins while
+  another task closes the descriptor fails with error 9, and a call on the
+  next descriptor that gets the number does not. All of this holds with rings
+  and without them, for descriptors below 1,048,576.
 - After a program ends, the kernel needs some milliseconds to free its ports.
   `net.listen` therefore tries for 100 ms before it reports error 98 (address
   in use).
@@ -4127,6 +4138,12 @@ ls -l /proc/<pid>/fd | grep io_uring
 - `net.poll` still takes at most 256 descriptors, and a program that uses it
   for its connections gains little. Write one task for each connection.
 - A task that computes without waiting keeps its thread, as before.
+- A descriptor of 1,048,576 or above has no guard against its number's next
+  use: a call on it that began before a close can go on with the next
+  connection that gets the number. The kernel gives out such numbers only if
+  `fs.nr_open` is above its default.
+- Close each descriptor once. A second `net.close` of a descriptor below
+  1,048,576 while the first one runs returns at once.
 
 To test programs built with the flag, run this suite. It compares each program
 without the flag, with rings, and with rings that the kernel refuses. The
