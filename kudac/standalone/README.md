@@ -3030,7 +3030,7 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Purpose | Modules |
 |---|---|
 | Text and data in memory | `std.text`, `std.collections`, `std.sort`, `std.core` |
-| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.json`, `std.time`, `std.toml`, `std.wire`, `std.xml` |
+| Formats | `std.base64`, `std.cbor`, `std.csv`, `std.decimal`, `std.hex`, `std.json`, `std.time`, `std.toml`, `std.wire`, `std.xml` |
 | Files and archives | `std.flate`, `std.fs`, `std.path`, `std.tar` |
 | Network | `std.http`, `std.https`, `std.url`, `std.tls`, `std.x509`, `std.plan9`, `x.web`, `x.netplay` |
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
@@ -3063,6 +3063,8 @@ To try them:
 
 `Decode` needs a length that is a multiple of 4. Both decoders refuse a `=` in the wrong place and bits at the end that are not zero. The errors are `Base64Err.BadLength`, `Base64Err.BadByte(i)` with the position of the byte, and `Base64Err.Short` for a buffer that is too small.
 
+**`std.hex`** encodes, decodes and validates hexadecimal text with no allocation. `EncodedLen(n)` returns `n * 2` and `DecodedLen(n)` returns `n / 2`. `Encode` writes lowercase digits, `EncodeUpper` writes uppercase digits, `Decode` accepts either case, and `IsValid` reports whether the slice has even length and contains only ASCII hex digits. The errors are `HexErr.OddLength`, `HexErr.InvalidByte` and `HexErr.BufferTooSmall`.
+
 **`std.collections`** has maps, sets, vectors, rings, heaps and lists over memory that the caller provides. A key is an integer, a `str` or an enum with an `impl` of `collections.TableKey`. A struct cannot be a key, because the map compares keys with `==`. Another type stops the build at the first call of a map function:
 
 ```text
@@ -3092,7 +3094,8 @@ The comments at the top of `stdlib/flate.kd` and `stdlib/tar.kd` have the loops 
 | Function | Effect |
 |---|---|
 | `DirStart`, `DirNext` | Go through the entries that `fs.list` returned, without `.` and `..` |
-| `CopyFile`, `CopyExecutable` | Copy one file. The second one gives the copy mode 755 |
+| `CopyFile`, `CopyExecutable`, `CopyFilePreserveMode` | Copy one file. The second gives the copy mode 755; the third copies `fs.mode(src) & 0o7777` |
+| `IsDir`, `IsRegular`, `IsExecutable` | Check the file type and execute bits via `fs.mode`, returning `false` on error |
 | `CopyTree` | Copies a folder of up to 16 levels and keeps symbolic links. It fails with `ENOSPC` if one folder has more than 16 KiB of entries |
 | `RemoveAll` | Deletes a folder and what is in it |
 | `Sha256File` | Digest of a file |
@@ -3111,6 +3114,8 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `SendFileStream(fd, status, mime, extraHeaders, filePath)` | Sends a file of any size in parts of 8 KiB. It never holds the whole file in memory. It gives up when the other side takes nothing for 500 ms, and then returns `false` |
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
+| `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
+| `WriteJSON(fd, status, body)`, `WriteText(fd, status, body)` | Write HTTP/1.1 responses with `Content-Type`, `Content-Length`, and `Connection: close` |
 
 **`std.pqc`** has key exchange that is meant to resist quantum computers, and the hash functions that it needs:
 

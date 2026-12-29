@@ -22,6 +22,7 @@ To look something up:
 | `std.csv` | Reads and writes CSV, with a separator of your choice |
 | `std.cbor` | Reads and writes CBOR in its deterministic form |
 | `std.base64` | Encodes and decodes Base64, with the usual alphabet or the one for addresses |
+| `std.hex` | Encodes, decodes and validates hexadecimal strings |
 | `std.wire` | Reads and writes binary integers and variable-length numbers, and checks CRC-32 |
 
 ### Collections, numbers and time
