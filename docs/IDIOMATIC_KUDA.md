@@ -2,6 +2,8 @@
 
 A concise, practical standard for humans and coding agents writing pure Kuda (`.kd`). Follow these rules across `kudac/`, `stdlib/`, `x/`, `scripts/`, and downstream packages.
 
+Kuda self-documents offline with no external files or network required: run `kuda idioms`, `kuda api idioms`, `kuda api`, or `kuda explain-error`.
+
 See also: [`SPEC.md`](SPEC.md), [`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), [`NATIVE.md`](NATIVE.md), and [`PACKAGES_AND_STDLIB.md`](PACKAGES_AND_STDLIB.md).
 
 ## 1. Grouped `const (...)` Blocks & Named Constants
@@ -149,9 +151,9 @@ kuda run scripts/check_policy.kd -- origin/main
 
 Automation lives in `build.kd` and `scripts/*.kd`.
 
-## Idiomatic vs Goofy
+## Patterns: Prefer vs Avoid
 
-| Topic | Goofy (Avoid) | Idiomatic (Write This) | Repo Reference |
+| Topic | Avoid | Prefer | Repo Reference |
 | --- | --- | --- | --- |
 | ASCII bytes | `if arg[n] != 61` / `if p[i] == 47` | `const ( ByteEqual: u8 = 61; ByteSlash: u8 = 47 )` then `arg[n] != ByteEqual` | `kudac/standalone/scan.kd`, `kudac/standalone/embed.kd`, `scripts/check_policy.kd` |
 | Preconditions | Deep nested `if file.err == 0 { if size.err == 0 { ... } }` | `guard file.err == 0 else { ... }`, `defer fs.close(file.val)` | `kudac/standalone/embed.kd` |
