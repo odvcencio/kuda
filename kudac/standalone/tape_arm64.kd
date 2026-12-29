@@ -1,0 +1,284 @@
+pkg main
+
+// build --tape for arm64, on Linux and on macOS. tape.kd and where.kd say
+// what the stubs are for. This file has their instructions.
+//
+// The numbers of system calls are those of Linux/amd64 here too, so an event
+// has the same form on each platform. runtime/tape_system.kd makes the real
+// calls. A program for macOS replays only.
+//
+// x7 points at the argument block of a runtime function: result, number and
+// the arguments a to f. x16 and x17 hold no value between two operations.
+const (
+    // x19 to x28, which a function keeps, then x8 to x15.
+    ArmKept: usize = 10
+    ArmNoted: usize = 18
+    // What the stub of a line pushes below the return address: x0 to x15.
+    ArmBelow: usize = 128
+)
+
+// Literal descriptors of a tape build for Linux. Elsewhere they lie right
+// below the variables, where the stack of the program ends: a stack that
+// overflows would write over them before it reaches unmapped memory.
+var tapeTexts: usize
+
+// Not zero during a replay with KUDA_REPLAY_BREAK.
+var breakFlag: usize
+
+func cellAt(address: usize) -> Operand {
+    return Operand.{ kind: Memory, disp: address }
+}
+
+func armPush(first: usize, second: usize) {
+    arm(0xa9bf03e0 | (second << 10) | first) // stp first, second, [sp, #-16]!
+}
+
+func armPop(first: usize, second: usize) {
+    arm(0xa8c103e0 | (second << 10) | first) // ldp first, second, [sp], #16
+}
+
+// Every register that a call can change, except x16 to x18 and x30.
+func armPushAll() {
+    var r: usize = 16
+    while r > 0 {
+        r -= 2
+        armPush(r, r + 1)
+    }
+}
+
+func armPopAll() {
+    var r: usize = 0
+    while r < 16 {
+        armPop(r, r + 1)
+        r += 2
+    }
+}
+
+func armStackTo(address: usize) {
+    armSymbol(ArmNumber, address)
+    arm(0x9100023f) // mov sp, x17
+}
+
+// Change to the stack of the tape and call a function of the recorder.
+// tapeSaved keeps the stack and the worker of the program.
+func armRecorder(f: usize) {
+    arm(0x910003f1) // mov x17, sp
+    armStoreTo(cellAt(tapeSaved), ArmNumber, 8)
+    if parallel {
+        armStoreTo(cellAt(tapeSaved + 8), 19, 8)
+    }
+    recorderWorker()
+    armStackTo(tapeStack)
+    callFunction(f)
+    if parallel {
+        armLoadFrom(19, cellAt(tapeSaved + 8), U64)
+    }
+    armLoadFrom(ArmNumber, cellAt(tapeSaved), U64)
+    arm(0x9100023f) // mov sp, x17
+}
+
+func armReturn() {
+    arm(0xd65f03c0)
+}
+
+// The forms of tapeSys and tapeDirect in tape.kd.
+func armTapeSys() {
+    arm(0x910003bf) // mov sp, x29
+    arm(0xa8c17bfd) // ldp x29, x30, [sp], #16
+    if turns && namespace == systemNS {
+        branch(0, waitPC)
+    } else {
+        branch(0, gatePC)
+    }
+}
+
+func armTapeDirect(n: usize) {
+    armImm(8, n)
+    if directPC != 0 {
+        breakHere()
+        armCall(directPC)
+        noteCall()
+        return
+    }
+    if trapCall != 0 {
+        problem("--tape: system call before the tape")
+    }
+    trapCall = pc
+    arm(0x94000000)
+    jumpNext[trapCall / 4] = 0
+}
+
+// A system call of the generated code itself, with its Linux/amd64 number.
+// False means that this build has no tape.
+func tapedSystem(n: usize) -> bool {
+    if !taping {
+        return false
+    }
+    recordCall(n)
+    tapeDirect(n)
+    return true
+}
+
+func armTurnStubs() {
+    turnPC = pc
+    armPush(ArmLink, ArmNumber)
+    armPushAll()
+    scheduler("Turn")
+    stubReturn[0] = Base + pc
+    stubSkip[0] = 136
+    armPopAll()
+    armPop(ArmLink, ArmNumber)
+    armReturn()
+    waitPC = pc
+    armPush(ArmLink, 7)
+    callFunction(routine(netNS, "Sys"))
+    stubReturn[1] = Base + pc
+    stubSkip[1] = 8
+    armPop(ArmLink, 7)
+    armReturn()
+}
+
+func armInstallTape() {
+    let start = jump(0)
+    if parallel {
+        oneWorker()
+    }
+    tapeSaved = reserve(24)
+    // The gate. The return address of the program goes on its stack, where
+    // tapeHere looks for it, as a call on amd64 leaves it there.
+    gatePC = pc
+    armPush(ArmLink, 7)
+    tapeRoutine = routine(systemNS, "tapeCall")
+    armRecorder(tapeRoutine)
+    armPop(ArmLink, 7)
+    armReturn()
+    // Push a block with the number in x8, the arguments in x0 to x5 and room
+    // for the result.
+    directPC = pc
+    armPush(ArmLink, 7)
+    armPush(4, 5)
+    armPush(2, 3)
+    armPush(0, 1)
+    armPush(ArmZero, 8)
+    arm(0x910003e7) // mov x7, sp
+    armCall(gatePC)
+    stubReturn[2] = Base + pc
+    stubSkip[2] = 80
+    arm(0xf84407e0) // ldr x0, [sp], #64
+    armPop(ArmLink, 7)
+    armReturn()
+    fix(trapCall, directPC)
+    armInstallPlaces()
+    here(start)
+    recorderWorker()
+    armStackTo(tapeStack)
+    // Replace the entry stack pointer by the block that tapeStart returns.
+    armLoadFrom(0, cellAt(Data), U64)
+    armPush(ArmZero, 0)
+    arm(0x910003e7) // mov x7, sp
+    callFunction(routine(systemNS, "tapeStart"))
+    arm(0xf94003e0) // ldr x0, [sp]
+    armStoreTo(cellAt(Data), 0, 8)
+    armStackTo(programStack)
+    arm(0x910003fd) // mov x29, sp
+}
+
+// Two instructions that addressHere turns into the address of a table in x0.
+func addressLater() -> usize {
+    if !arm64 {
+        byte(0xb8)
+        int32(0)
+        return pc - 4
+    }
+    arm(0)
+    arm(0)
+    return pc - 8
+}
+
+func addressHere(at: usize) {
+    if arm64 {
+        branchAddress(at)
+    } else {
+        patch(at, Base + pc, 4)
+    }
+}
+
+// The body of tapeRegisters: x19 to x28, then the frame and the return
+// address of the caller.
+func armStoreRegisters() {
+    armLoadFrom(0, inMemory(7, 0), U64)
+    for i in 0..ArmKept {
+        armStoreTo(inMemory(0, i * 8), 19 + i, 8)
+    }
+    arm(0xa94007a2) // ldp x2, x1, [x29]
+    armStoreTo(inMemory(0, ArmKept * 8), 2, 8)
+    armStoreTo(inMemory(0, ArmKept * 8 + 8), 1, 8)
+}
+
+// Save the frame and the registers of a failed check. x30 is the return
+// address of the call in its stub. x10 and x11 are on the stack, because the
+// reporter uses them.
+func armSaveFailure() {
+    armSymbol(ArmPlace, failedAt)
+    armStoreTo(inMemory(ArmPlace, 0), ArmFrame, 8)
+    armStoreTo(inMemory(ArmPlace, 8), ArmLink, 8)
+    arm(0x910003f1) // mov x17, sp
+    armStoreTo(inMemory(ArmPlace, 24), ArmNumber, 8)
+    for i in 0..ArmKept {
+        armStoreTo(inMemory(ArmPlace, 32 + i * 8), 19 + i, 8)
+    }
+    for i in 0..8 {
+        var r = 8 + i
+        if r == 10 || r == 11 {
+            armLoadFrom(ArmNumber, inMemory(ArmZero, (r - 10) * 8), U64)
+            r = ArmNumber
+        }
+        armStoreTo(inMemory(ArmPlace, 32 + (ArmKept + i) * 8), r, 8)
+    }
+    arm(0x910043ff) // add sp, sp, #16
+}
+
+func armEnterFailure(kind: usize) {
+    armNumber(ArmNumber, kind)
+    armStoreTo(cellAt(failedAt + 16), ArmNumber, 8)
+    recorderWorker()
+    armStackTo(tapeStack)
+    callFunction(routine(systemNS, "tapeFailed"))
+    armLoadFrom(ArmNumber, cellAt(failedAt + 24), U64)
+    arm(0x9100023f) // mov sp, x17
+    branch(0, trapPC)
+}
+
+func armInstallPlaces() {
+    failedAt = reserve(32 + ArmNoted * 8)
+    breakFlag = reserve(8)
+    stopPC = pc
+    armPush(10, 11)
+    armSaveFailure()
+    armEnterFailure(1)
+    // Reached from breakHere, one instruction before a call. Save what that
+    // call returns to, so that it looks like the call itself.
+    breakPC = pc
+    arm(0x910013de) // add x30, x30, #4
+    armPush(ArmLink, ArmNumber)
+    armPushAll()
+    armRecorder(routine(systemNS, "tapeReached"))
+    armPopAll()
+    armPop(ArmLink, ArmNumber)
+    arm(0xd10013de) // sub x30, x30, #4
+    armReturn()
+    armReport()
+}
+
+// Before a call that can stop a replay at its line, ask whether the replay
+// has a stop. amd64 changes the call instruction instead. On arm64 that would
+// need an instruction cache that is told, and macOS kills a program whose
+// signed code has changed.
+func breakHere() {
+    if !arm64 || !leads(callPlace()) {
+        return
+    }
+    armLoadFrom(ArmPlace, cellAt(breakFlag), U64)
+    arm(0xb4000050) // cbz x16, .+8
+    armCall(breakPC)
+}

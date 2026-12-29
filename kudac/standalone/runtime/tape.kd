@@ -23,6 +23,7 @@ struct TapeEvent {
 struct TapeHeader {
     name: usize,
     version: usize,
+    platform: usize,
 }
 
 struct TapeParts {
@@ -50,6 +51,11 @@ var tapeSum: usize
 var tapeNow: TapeEvent
 var tapeTable: usize
 var tapeFill: TapeFill
+
+// The version of the tape and the platform of the recording. A tape of
+// version 1 comes from linux/amd64 and does not say so.
+var tapeVersion: usize
+var tapePlatform: usize
 
 // Joins the places of one event. A datagram has at most 65,535 bytes.
 var tapeJoined: [65664]u8
@@ -147,13 +153,35 @@ func tapeFind(n: usize) -> usize {
     return p
 }
 
-func tapeSayName(n: usize) {
+func tapeName(n: usize) -> str {
     let p = tapeFind(n)
-    tapeSay(borrow(readWord(p + 16), readWord(p + 24)))
+    return borrow(readWord(p + 16) + tapeSlide(), readWord(p + 24))
+}
+
+func tapeSayName(n: usize) {
+    tapeSay(tapeName(n))
 }
 
 func tapeCheck(data: usize, size: usize) -> usize {
     return tapeMixBytes(tapeMixBytes(tapeSum, (&tapeNow) as usize, 32), data, size)
+}
+
+// What an event says about itself and all before it. The platform counts too:
+// the program reads it, so a changed one must not go unnoticed.
+func tapeSealed() -> usize {
+    if tapeVersion == 1 {
+        return tapeSum
+    }
+    return tapeMix(tapeSum, tapePlatform)
+}
+
+// os.arm64 and os.darwin of a tape build.
+func tapeArm64() -> bool {
+    return tapePlatform != 1
+}
+
+func tapeDarwin() -> bool {
+    return tapePlatform == 3
 }
 
 // One writev, so that a program that is killed leaves whole events.
@@ -163,7 +191,7 @@ func tapeStore(number: usize, request: usize, result: i64, data: usize, size: us
     tapeNow.result = result
     tapeNow.size = size
     tapeSum = tapeCheck(data, size)
-    tapeNow.check = tapeSum
+    tapeNow.check = tapeSealed()
     let parts = TapeParts.{ event: (&tapeNow) as usize, eventSize: 40, data: data, dataSize: size }
     var rc = kernel(20, tapeFile, (&parts) as usize, 2, 0, 0, 0)
     while rc == -4 {
@@ -208,7 +236,10 @@ func tapeSize(result: i64) -> usize {
     if result < 0 {
         return 0
     }
-    if tapeFill.counted && result as usize <= tapeFill.size[0] {
+    if tapeFill.counted {
+        if result as usize > tapeFill.size[0] {
+            tapeDamaged()
+        }
         tapeFill.size[0] = result as usize
     }
     var sum: usize = 0
@@ -282,7 +313,7 @@ func tapeNext(n: usize, request: usize) -> i64 {
         tapeStop()
     }
     tapeSum = tapeCheck(data, size)
-    if tapeNow.check != tapeSum {
+    if tapeNow.check != tapeSealed() {
         tapeDamaged()
     }
     if size > 0 && tapeFill.places > 1 {
@@ -341,6 +372,9 @@ func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f:
         } else if kind == 6 {
             tapeAlso(x, b * 8)
             request = tapeMixBytes(request, x, b * 8)
+        } else if kind == 10 {
+            tapeAlso(x, readWord((&a) as usize + i * 8 + 8))
+            tapeFill.counted = true
         } else if x == 0 {
             continue
         } else if kind == 7 {
@@ -364,6 +398,17 @@ func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f:
             tapeStore(n, request, (a & 255) as i64, 0, 0)
         } else {
             tapeNext(n, request)
+            var extra: u8 = 0
+            var rc = kernel(0, tapeFile, (&extra) as usize, 1, 0, 0, 0)
+            while rc == -4 {
+                rc = kernel(0, tapeFile, (&extra) as usize, 1, 0, 0, 0)
+            }
+            if rc > 0 {
+                tapeDamaged()
+            }
+            if rc < 0 {
+                tapeError("cannot read the tape", "", rc)
+            }
             if tapeMissed() {
                 a = 72
             }
@@ -385,18 +430,37 @@ func tapeCall(n: usize, mut a: usize, b: usize, c: usize, d: usize, e: usize, f:
         tapeStore(n, request, result, data, size)
     } else {
         result = tapeNext(n, request)
-        if (n == 1 || n == 20) && (a == 1 || a == 2) && result > 0 {
+        if (n == 1 || n == 20) && result > 0 {
             var left = result as usize
             if n == 1 {
-                tapeShow(a, b, left)
+                if left > c {
+                    tapeDamaged()
+                }
+                if a == 1 || a == 2 {
+                    tapeShow(a, b, left)
+                }
             } else {
+                var avail: usize = 0
                 for j in 0..c {
-                    var size = readWord(b + j * 16 + 8)
-                    if size > left {
-                        size = left
+                    let len = readWord(b + j * 16 + 8)
+                    if len >= left - avail {
+                        avail = left
+                        break
                     }
-                    tapeShow(a, readWord(b + j * 16), size)
-                    left -= size
+                    avail += len
+                }
+                if left > avail {
+                    tapeDamaged()
+                }
+                if a == 1 || a == 2 {
+                    for j in 0..c {
+                        var size = readWord(b + j * 16 + 8)
+                        if size > left {
+                            size = left
+                        }
+                        tapeShow(a, readWord(b + j * 16), size)
+                        left -= size
+                    }
                 }
             }
         }
@@ -418,17 +482,24 @@ func tapeStart(stack: usize) -> usize {
         tapeSay("KUDA_REPLAY_UNTIL, KUDA_REPLAY_TRACE and KUDA_REPLAY_BREAK need KUDA_REPLAY=<file>")
         tapeStop()
     }
+    let own = tapeFact(PlacePlatform)
+    if own == 3 && (record != "" || replay == "") {
+        tapeSay("this program was built with --tape for macOS, where it can only replay: set KUDA_REPLAY=<file> to a tape from Linux")
+        tapeStop()
+    }
     if (record == "") == (replay == "") {
         tapeSay("this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both")
         tapeStop()
     }
     var argc = readWord(stack)
-    var header = TapeHeader.{ name: 0x455041544144554b, version: 1 }
+    var header = TapeHeader.{ name: 0x455041544144554b, version: 2, platform: own }
+    tapeVersion = 2
+    tapePlatform = own
     if record != "" {
         tapeKeep(stack)
         // Write only, create, fail if it exists, close on exec, mode 0600.
         tapeFile = tapeOpen("cannot create the tape ", record, 524481)
-        tapeWrote(kernel(1, tapeFile, (&header) as usize, 16, 0, 0, 0), 16)
+        tapeWrote(kernel(1, tapeFile, (&header) as usize, 24, 0, 0, 0), 24)
         tapeStore(0, 0, argc as i64, (&tapeText) as usize, tapeFilled)
     } else {
         tapeFile = tapeOpen("cannot open the tape ", replay, 524288)
@@ -438,12 +509,36 @@ func tapeStart(stack: usize) -> usize {
             tapeSay(" is not a Kuda tape")
             tapeStop()
         }
-        if header.version != 1 {
+        if header.version != 1 && header.version != 2 {
             tapeSay(replay)
             tapeSay(" has tape version ")
             tapeSayNumber(header.version)
-            tapeSay(", and this program reads version 1")
+            tapeSay(", and this program reads versions 1 and 2")
             tapeStop()
+        }
+        tapeVersion = header.version
+        if tapeVersion == 1 {
+            header.platform = 1
+        } else if !tapeLoad((&header.platform) as usize, 8) {
+            tapeBroken("ends inside this event")
+            tapeStop()
+        }
+        tapePlatform = header.platform
+        if tapePlatform != 1 && tapePlatform != 2 {
+            tapeSay(replay)
+            tapeSay(" was recorded on platform ")
+            tapeSayNumber(tapePlatform)
+            tapeSay(", and this program replays tapes from linux/amd64 (1) and linux/arm64 (2)")
+            tapeStop()
+        }
+        if own == 3 {
+            // Text descriptors of the program lie 28 MiB below its stack. End
+            // a program whose stack overflows before it gets there. A frame
+            // has at most 16 MiB.
+            let rc = kernel(10, 0x3000000 + tapeSlide(), 0x1000000, 0, 0, 0, 0)
+            if rc < 0 {
+                tapeError("cannot protect the memory below the stack", "", rc)
+            }
         }
         if !tapeLoad((&tapeNow) as usize, 40) {
             tapeBroken("ends inside this event")
@@ -459,7 +554,7 @@ func tapeStart(stack: usize) -> usize {
             tapeStop()
         }
         tapeSum = tapeCheck((&tapeText) as usize, tapeFilled)
-        if tapeNow.check != tapeSum {
+        if tapeNow.check != tapeSealed() {
             tapeDamaged()
         }
         if until != "" {

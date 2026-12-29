@@ -1,0 +1,1095 @@
+#!/usr/bin/env -S kuda run
+
+// Tapes that move between platforms (build --tape). Supply the standalone
+// compiler. Each program is recorded on one platform and replayed on the
+// others: the text, the status and the trace must be the same.
+//
+// The variable KUDA_ARM64_RUNNER holds the path of a program that runs
+// Linux/arm64 programs, for example qemu-aarch64. Without it the suite only
+// builds the programs for linux/arm64. With a folder as the second argument
+// it leaves the sources, the tapes and what each recording printed there.
+//
+// A Mac needs that folder. The suite then builds the same programs there and
+// replays every tape. It records nothing, because a program for macOS cannot.
+var pool: [4194304]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var file: [262144]u8
+
+var fileSize: usize
+
+var compiler: str
+
+var folder: str
+
+var runner: str
+
+var mac: bool
+
+var replays: usize
+
+// The platforms of a program: 0 is linux/amd64, 1 is linux/arm64 and 2 is
+// darwin/arm64.
+func platform(on: usize) -> str {
+    let names: [3]str = ["linux/amd64", "linux/arm64", "darwin/arm64"]
+    return names[on]
+}
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str, input: str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, input.bytes(), output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(name: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(name, data)
+    return res.err == 0 && res.val == data.len
+}
+
+func load(name: str) -> str uses /fs:ro {
+    fileSize = 0
+    let f = fs.open_ro(name)
+    if f.err != 0 {
+        return ""
+    }
+    while fileSize < file.len {
+        let part = fs.pread(f.val, fileSize as u64, file[fileSize..file.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        fileSize += part.val
+    }
+    fs.close(f.val)
+    return file[0..fileSize].as_str()
+}
+
+func program(name: str, on: usize) -> str {
+    let ends: [3]str = [".amd64", ".arm64", ".mac"]
+    return cat(path(name), ends[on])
+}
+
+func tape(name: str, from: usize) -> str {
+    return cat(program(name, from), ".tape")
+}
+
+func build(name: str, source: str, on: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = cat(path(name), ".kd")
+    if !save(src, source.bytes()) {
+        eprintln("FAIL writing {}", src)
+        return false
+    }
+    let args: [8]str = ["-i", compiler, "build", "--tape", cat("--platform=", platform(on)), "-o", program(name, on), src]
+    if run("/usr/bin/env", args, "") == 0 {
+        return true
+    }
+    eprintln("FAIL building {} for {}\n{}", name, platform(on), text())
+    return false
+}
+
+// Can this machine run programs for the platform?
+func runs(on: usize) -> bool {
+    if mac {
+        return on == 2
+    }
+    return on == 0 || (on == 1 && runner != "")
+}
+
+// Starts a program with settings of the environment, and arguments after it.
+func start(name: str, on: usize, settings: []str, args: []str, input: str) -> i32 uses /proc:exec {
+    var list: [12]str
+    list[0] = "-i"
+    var n: usize = 1
+    for s in settings {
+        list[n] = s
+        n += 1
+    }
+    if on == 1 {
+        list[n] = runner
+        n += 1
+    }
+    list[n] = program(name, on)
+    n += 1
+    for a in args {
+        list[n] = a
+        n += 1
+    }
+    return run("/usr/bin/env", list[0..n], input)
+}
+
+// Replays a tape with up to one more setting, such as KUDA_REPLAY_UNTIL=3.
+func replayed(name: str, on: usize, from: str, setting: str) -> i32 uses /proc:exec {
+    let settings: [2]str = [cat("KUDA_REPLAY=", from), setting]
+    let empty: [0]str = []
+    var n: usize = 2
+    if setting == "" {
+        n = 1
+    }
+    replays += 1
+    return start(name, on, settings[0..n], empty, "")
+}
+
+func expect(what: str, rc: i32, status: i32, want: str) -> bool uses /io/stderr:wo {
+    if rc == status && text() == want {
+        return true
+    }
+    eprintln("FAIL {}: exit {} expected {}, output [{}] expected [{}]", what, rc, status, text(), want)
+    return false
+}
+
+struct Case {
+    name: str,
+    source: str,
+    arg: str,
+    input: str,
+    status: i32,
+    // A part of what the recording must print.
+    part: str,
+}
+
+const Words = """
+    pkg words
+    func main() -> !i32 uses /fs:ro, /clock:ro, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+        println("{} arguments, WILLOW is {}", os.argc(), os.env("WILLOW") ?? "unset")
+        println("tape {}", os.env("KUDA_RECORD") ?? os.env("KUDA_REPLAY") ?? "hidden")
+        println("clock {} {} pid {}", clock.mono_ns(), clock.wall_ns(), os.pid())
+        arena space(4096) {
+            print("file {}", fs.read_file(space, os.argv(1))?.as_str())
+            print("typed {}", io.read_stdin(space).as_str())
+        }
+        eprintln("missing {}", fs.open_ro("/no/such/file").err)
+        return 7
+    }
+    """
+
+const Disk = """
+    pkg disk
+    func main() -> !i32 uses /fs:rw, /io/stdout:wo {
+        let name = os.argv(1)
+        let file = fs.open_rw(name)?
+        println("wrote {}", fs.pwrite(file, 0, b"abcdef")?)
+        fs.truncate(file, 3)?
+        fs.fsync(file)?
+        println("size {}", fs.fsize(file)?)
+        fs.close(file)
+        let more = fs.open_append(name)?
+        println("added {}", fs.append(more, b"!")?)
+        fs.close(more)
+        fs.mkdir_all("/tmp")?
+        println("again {}", fs.create_executable(name, b"x").err)
+        fs.rename(name, name)?
+        var self: [4096]u8
+        var list: [32768]u8
+        println("root {} self {}", fs.list("/", list)?, os.self_exe(self))
+        println("folder {}", fs.open_rw("/tmp").err)
+        fs.unlink(name)
+        println("gone {}", !fs.exists(name))
+        return 0
+    }
+    """
+
+const Family = """
+    pkg family
+    func main() -> i32 uses /proc:exec, /io/stdout:wo {
+        var data: [64]u8
+        var n: usize
+        let words: [2]str = ["from", "a child"]
+        let r = proc.run("/bin/echo", words, b"", data, &mut n, 5000)
+        println("{} {} {}", r.err, r.val, data[0..n].as_str())
+        let empty: [0]str = []
+        let copy = proc.run("/bin/cat", empty, b"through a pipe", data, &mut n, 0)
+        println("{} {} {}", copy.err, copy.val, data[0..n].as_str())
+        let s = proc.spawn("/bin/false", empty)
+        println("{} {}", s.err, s.val)
+        let slow: [1]str = ["9"]
+        println("{}", proc.run("/bin/sleep", slow, b"", data, &mut n, 30).err)
+        println("{}", proc.run("/no/such/program", empty, b"", data, &mut n, 5000).val)
+        return 0
+    }
+    """
+
+const Pipes = """
+    pkg pipes
+    func pace() uses /clock:ro {
+        let wait = clock.mono_ns() % 200000
+        alt { timeout(wait) => {}, }
+    }
+    func main() uses /clock:ro, /io/stdout:wo {
+        let numbers = chan<i64>(4)
+        let squares = chan<i64>(2)
+        par {
+            { for i in 1..11 { pace(); numbers <- (i as i64) } }
+            { for i in 101..111 { pace(); numbers <- (i as i64) } }
+            { for i in 0..20 { let n = <-numbers; squares <- n * n } }
+            {
+                var sum: i64 = 0
+                for i in 0..20 {
+                    let n = <-squares
+                    sum = sum + n
+                    println("{} makes {}", n, sum)
+                }
+            }
+        }
+    }
+    """
+
+// Four workers, so atomic operations give turns.
+const Spin = """
+    pkg spin
+    @guarded
+    var ready: i64
+    @guarded
+    var held: i64
+    func enter(name: str) uses /io/stdout:wo {
+        while atomic.xchg_i64(&mut held, 1) != 0 {}
+        alt { timeout(1ms) => {}, }
+        println("{} held it", name)
+        atomic.store_i64(&mut held, 0)
+    }
+    func main() uses /io/stdout:wo {
+        par {
+            {
+                while atomic.load_i64(&ready) == 0 {}
+                println("ready")
+            }
+            {
+                alt { timeout(3ms) => {}, }
+                println("setting")
+                atomic.store_i64(&mut ready, 1)
+            }
+            enter("first")
+            enter("second")
+        }
+    }
+    """
+
+const Echo = """
+    pkg echo
+    func endpoint(port: u16, mut buf: []mut u8) -> str {
+        let host = "127.0.0.1:"
+        for i, c in host { buf[i] = c }
+        var n = port as usize
+        for i in 0..5 { buf[host.len + 4 - i] = (48 + n % 10) as u8; n = n / 10 }
+        return buf[0..host.len + 5].as_str()
+    }
+    func answer(server: i32) -> !void uses /net/tcp:rw, /proc:exec, /io/stdout:wo {
+        let fd = net.accept(server)?
+        defer net.close(fd)
+        var buf: [64]u8
+        // A child does not get the connection.
+        var count: usize
+        let folder: [1]str = ["/proc/self/fd"]
+        proc.run("/bin/ls", folder, b"", buf, &mut count, 5000)?
+        for i in 0..count { assert(buf[i] != (48 + fd) as u8 || (i > 0 && buf[i - 1] != 10) || buf[i + 1] != 10) }
+        println("a child has {} bytes of numbers", count)
+        var peer: [64]u8
+        let size = net.peer_addr(fd, peer)?
+        net.write(fd, peer[0..size])?
+        while true {
+            let n = net.read(fd, buf)?
+            if n == 0 { break }
+            println("server read {}", buf[0..n].as_str())
+            net.write(fd, buf[0..n])?
+        }
+    }
+    func ask(port: u16) -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+        var name: [32]u8
+        var buf: [64]u8
+        let fd = net.dial(endpoint(port, name))?
+        defer net.close(fd)
+        // The server says first whom it sees.
+        let size = net.read_timeout(fd, buf, 5000)?
+        assert(buf[0..size].as_str() == endpoint(net.local_port(fd)?, name))
+        for i in 0..4 {
+            net.write(fd, b"hello")?
+            let n = net.read_timeout(fd, buf, 5000)?
+            println("client read {} at {}", buf[0..n].as_str(), clock.mono_ns())
+        }
+    }
+    func datagram() -> !void uses /net/udp:rw, /net:stat, /io/stdout:wo {
+        let fd = net.udp_bind("127.0.0.1:0")?
+        defer net.close(fd)
+        var name: [32]u8
+        let own = endpoint(net.local_port(fd)?, name)
+        var buf: [64]u8
+        var peer: [64]u8
+        for i in 1..5 {
+            net.udp_send_to(fd, own, "datagram".bytes()[0..i * 2])?
+            let fds: [1]i32 = [fd]
+            let events: [1]u16 = [1]
+            var out: [1]u16
+            let ready = net.poll(fds, events, out, 1000)?
+            let n = net.udp_recv_from(fd, buf, peer, 1000)?
+            println("{} {} {} from self {}", ready, out[0], buf[0..n].as_str(), peer[0..own.len].as_str() == own)
+        }
+    }
+    func main() -> !i32 uses /net/tcp:rw, /net/udp:rw, /net:stat, /clock:ro, /proc:exec, /io/stdout:wo {
+        let server = net.listen("127.0.0.1:0")?
+        let port = net.local_port(server)?
+        println("refused {}", net.dial("127.0.0.1:1").err)
+        par {
+            { let r = answer(server); println("answer ended with {}", r.err) }
+            { let r = ask(port); println("ask ended with {}", r.err) }
+            { let r = datagram(); println("datagram ended with {}", r.err) }
+        }
+        net.close(server)
+        return 6
+    }
+    """
+
+// The check fails in the first function of a branch, where nothing lies on
+// the stack of the branch yet, and after that in a function that it calls.
+const Check = """
+    pkg check
+    func pick(list: []usize, at: usize) -> usize { return list[at] }
+    func main() uses /io/stdout:wo {
+        let list: [3]usize = [4, 5, 6]
+        let at = os.argc() + 5
+        par {
+            {
+                alt { timeout(1ms) => {}, }
+                if os.argv(1) == "here" { println("{}", list[at]) }
+                println("{}", pick(list, at))
+            }
+            {
+                println("working")
+                alt { timeout(1s) => {}, }
+                println("late")
+            }
+        }
+    }
+    """
+
+// A branch has a stack of 1 MiB.
+const Narrow = """
+    pkg narrow
+    func down(n: usize) -> usize {
+        var pad: [4096]u8
+        pad[n % 4096] = 1
+        return down(n + 1) + (pad[0] as usize)
+    }
+    func main() uses /io/stdout:wo {
+        par {
+            { println("{}", down(1)) }
+            { println("other") }
+        }
+    }
+    """
+
+// The stack of the program itself has 8 MiB, and a signal ends this one.
+const Deep = """
+    pkg deep
+    func down(n: usize) -> usize uses /io/stdout:wo {
+        var pad: [4096]u8
+        pad[n % 4096] = 1
+        if n % 500 == 0 { println("depth {}", n) }
+        return down(n + 1) + (pad[0] as usize)
+    }
+    func main() uses /io/stdout:wo { println("{}", down(1)) }
+    """
+
+const (
+    MarkerName: str = ".kudac-tape-cross"
+    MarkerBody: str = "kudac-tape-cross-v1\n"
+    ManifestBody: str = "[package]\nname = \"cross\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    ByteNewline: u8 = 10
+    ByteSpace: u8 = 32
+    ByteSlash: u8 = 47
+    ByteDot: u8 = 46
+    ByteZero: u8 = 48
+    ByteLowerA: u8 = 97
+    HexDigitBias: u8 = 87
+)
+
+const Leave = """
+    pkg leave
+    func main() uses /io/stdout:wo {
+        println("leaving")
+        os.exit(3)
+    }
+    """
+
+// What a program asks about its platform, and arithmetic that each platform
+// has its own instructions for.
+const Numbers = """
+    pkg numbers
+    func mix(n: usize) -> u64 {
+        var x: u64 = 88172645463325252
+        for i in 0..n { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x += (i as u64) / 3 }
+        return x
+    }
+    func main() uses /clock:ro, /io/stdout:wo {
+        println("arm64 {} darwin {}", os.arm64(), os.darwin())
+        if os.arm64() { println("{}", clock.mono_ns()) }
+        println("{} {}", mix(1000), (mix(50) as i64) % 1000)
+        let x = (mix(7) % 100000) as f64 / 7.0
+        println("{} {} {}", x, math.sqrt(x), x * 1.0e200)
+        println("{} {}", -1.5 as u8, 3.0e10 as i32)
+    }
+    """
+
+// The kind of a file is at another place in the answer of each platform. The
+// library of the compiler has a function that reads it.
+const Kind = """
+    pkg kind
+    import "kudac"
+    func main() uses /fs:rw, /io/stdout:wo {
+        var id: [2]usize
+        println("{} {} {}", fs.identity("/", id), fs.identity(os.argv(1), id), fs.identity("/no/such/file", id))
+        println("{}", kudac.lint_overflow())
+    }
+    """
+
+// A program that differs from Words in one text.
+const Changed = """
+    pkg words
+    func main() -> !i32 uses /fs:ro, /clock:ro, /env:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+        println("{} arguments, WILLOW is {}", os.argc(), os.env("WILLOW") ?? "unset")
+        println("tape {}", os.env("KUDA_RECORD") ?? "seen")
+        return 7
+    }
+    """
+
+// The program and the tape of the last compiler that wrote version 1, for
+// linux/amd64. It ran as `old note.txt` with WILLOW=green in its environment.
+const Old = """
+    pkg old
+    func main() -> !i32 uses /fs:ro, /clock:ro, /env:ro, /io/stdin:ro, /io/stdout:wo {
+        println("{} {} at {}", os.argv(1), os.env("WILLOW") ?? "none", clock.mono_ns())
+        arena space(256) {
+            print("{}", fs.read_file(space, os.argv(1))?.as_str())
+            print("{}", io.read_stdin(space).as_str())
+        }
+        par {
+            {
+                alt { timeout(2ms) => {}, }
+                println("later")
+            }
+            println("first {}", fs.open_ro("absent").err)
+        }
+        return 5
+    }
+    """
+
+const OldTape = """
+    4b5544415441504501000000000000000000000000000000000000000000000002000000000000001a00000000000000
+    a1e76954c5a96cab6f6c64006e6f74652e7478740057494c4c4f573d677265656e002201000000000000b0adf03a0656
+    8d910300000000000000000000000000000029ab1da16f9163bb010000000000000015c1f3571fb86c88080000000000
+    00000000000000000000631a4373b6f555820100000000000000b430b4a16ae7f23e0100000000000000000000000000
+    00003e6fe60c6714c0f801000000000000003b764a76d0c21dc6050000000000000000000000000000005e70c08865c2
+    c00b0100000000000000bb691692fbbd538904000000000000000000000000000000aa67e9dbb19d261be40000000000
+    00003767880000d9ea0200000000000000001000000000000000e7872af665a38e9c0519160000000000d60523030000
+    000001000000000000000b2a1d388ae97b7c100000000000000000000000000000005ff4e39866af4f15010000000000
+    0000f245aba06aa38f3e01000000000000000000000000000000e90ee430388d7e14020000000000000008a392371f23
+    8a2c04000000000000000000000000000000711dfcccab2e2faa05000000000000000112030000fa1500000000000000
+    00009000000000000000e16a027359a8cd9530080000000000006b744a02000000000100000000000000a4810000e803
+    0000e80300000000000000000000000000000c00000000000000001000000000000008000000000000007933336b0000
+    0000bbf06631000000007933336b00000000bbf06631000000007933336b00000000bbf0663100000000000000000000
+    000000000000000000000000000000000000110000000000000065f90c4994f1e0f60c000000000000000c0000000000
+    0000e15489e1c36da00266726f6d20612066696c650a03000000000000004755010000360b0000000000000000000000
+    00000000000068ae127d2a082f91010000000000000065cd166159c35e1a0c00000000000000000000000000000038a0
+    d43ef295ba5e00000000000000009c6a010000f4000006000000000000000600000000000000b281f17c6c81e3047479
+    7065640a00000000000000006a7a010000ee000000000000000000000000000000000000f62605c5e6b8191301000000
+    000000007fe50eb6f948396e06000000000000000000000000000000411c404d8d427347e40000000000000037678800
+    00d9ea02000000000000000010000000000000006b52b9a8a4651a6505191600000000000880230300000000e4000000
+    000000003767880000d9ea02000000000000000010000000000000008f6b02f46ba838b80519160000000000418c2303
+    0000000001000000000000005c88069b70dcc960060000000000000000000000000000008bf58d94e466487902000000
+    00000000d596a10538208305feffffffffffffff00000000000000006a9b0676d3dbb1120100000000000000ca9e9aa1
+    6a53d93e01000000000000000000000000000000b5b77ced5fe89c010100000000000000f245aba06aa38f3e01000000
+    00000000000000000000000032511e05289506f4e4000000000000003767880000d9ea02000000000000000010000000
+    00000000305473597179e8ec051916000000000091c02303000000000f01000000000000000a134260c54dd500000000
+    0000000000000000000000005c48d9788dc9501ee4000000000000003767880000d9ea02000000000000000010000000
+    000000003b330792f480472b051916000000000083734303000000000100000000000000204d8e86c77bd92c05000000
+    0000000000000000000000008eb7eaf347ae3e440100000000000000f245aba06aa38f3e010000000000000000000000
+    00000000ef0b5856afee4c37e700000000000000807388000005f802050000000000000000000000000000002d0ff553
+    880c65ef
+    """
+
+const OldText = "note.txt green at 1448197052626902\nfrom a file\ntyped\nfirst 2\nlater\n"
+
+const NegExit = """
+    pkg negexit
+    func main() uses /io/stdout:wo {
+        println("negative")
+        os.exit(-1)
+    }
+    """
+
+const Random = """
+    pkg random
+    func main() -> !i32 uses /io/stdout:wo {
+        var buf: [16]u8
+        os.random(buf)?
+        let hex = "0123456789abcdef"
+        var out: [32]u8
+        for i in 0..buf.len {
+            let b = buf[i] as usize
+            out[i * 2] = hex[b >> 4]
+            out[i * 2 + 1] = hex[b & 15]
+        }
+        println("rand {}", out[0..out.len].as_str())
+        return 0
+    }
+    """
+
+const ImageSum = """
+    pkg imagesum
+    func main() uses /io/stdout:wo {
+        println("sum nonzero {}", os.image_sum() != 0)
+    }
+    """
+
+func cases() -> [16]Case {
+    let words = Case.{ name: "words", source: Words, arg: path("note.txt"), input: "from standard input\n", status: 7, part: "2 arguments, WILLOW is recorded\ntape hidden\nclock " }
+    let disk = Case.{ name: "disk", source: Disk, arg: path("written.txt"), status: 0, part: "wrote 6\nsize 3\nadded 1\nagain 17\nroot " }
+    let family = Case.{ name: "family", source: Family, status: 0, part: "0 0 from a child\n\n0 0 through a pipe\n0 1\n110\n127\n" }
+    let pipes = Case.{ name: "pipes", source: Pipes, status: 0, part: " makes 111770\n" }
+    let spin = Case.{ name: "spin", source: Spin, status: 0, part: "\nready\n" }
+    let echo = Case.{ name: "echo", source: Echo, status: 6, part: "1 1 datagram from self true\ndatagram ended with 0\n" }
+    let check = Case.{ name: "check", source: Check, arg: "there", status: 70, part: "working\ncheck.kd:2: index out of range\n  at check.kd:2 in pick, branch 1\n  from check.kd:10 in main\n" }
+    let bounds = Case.{ name: "bounds", source: Check, arg: "here", status: 70, part: "working\nbounds.kd:9: index out of range\n  at bounds.kd:9 in main, branch 1\n" }
+    let narrow = Case.{ name: "narrow", source: Narrow, status: 70, part: "stack overflow\n  at narrow.kd:5 in down, branch 1\n" }
+    let leave = Case.{ name: "leave", source: Leave, status: 3, part: "leaving\n" }
+    let negexit = Case.{ name: "negexit", source: NegExit, status: 255, part: "negative\n" }
+    let random = Case.{ name: "random", source: Random, status: 0, part: "rand " }
+    let imagesum = Case.{ name: "imagesum", source: ImageSum, status: 0, part: "sum nonzero true\n" }
+    let numbers = Case.{ name: "numbers", source: Numbers, status: 0, part: "arm64 " }
+    let kind = Case.{ name: "kind", source: Kind, arg: path("note.txt"), status: 0, part: "4 8 0\nfalse\n" }
+    let old = Case.{ name: "old", source: Old, arg: path("note.txt"), input: "typed\n", status: 5, part: "first 2\nlater\n" }
+    return [words, disk, family, pipes, spin, echo, check, bounds, narrow, leave, negexit, random, imagesum, numbers, kind, old]
+}
+
+// What a recording printed: its status on the first line, then the text.
+func kept(name: str, from: usize) -> str {
+    return cat(program(name, from), ".out")
+}
+
+func statusLine(status: i32) -> str {
+    let digits = "0123456789"
+    var line = "\n"
+    var n = status as usize
+    while true {
+        line = cat(digits[n % 10..n % 10 + 1].as_str(), line)
+        n /= 10
+        if n == 0 {
+            break
+        }
+    }
+    return line
+}
+
+// Record on one platform. A child or a file of the recording is gone later.
+func record(c: &Case, from: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    fs.unlink(tape(c.name, from))
+    let settings: [2]str = [cat("KUDA_RECORD=", tape(c.name, from)), "WILLOW=recorded"]
+    let args: [1]str = [c.arg]
+    var n: usize = 1
+    if c.arg == "" {
+        n = 0
+    }
+    let status = start(c.name, from, settings, args[0..n], c.input)
+    if status != c.status || !str.contains(text(), c.part) {
+        eprintln("FAIL recording {} on {}: exit {} expected {}, output [{}] expected part [{}]", c.name, platform(from), status, c.status, text(), c.part)
+        return false
+    }
+    return save(kept(c.name, from), cat(statusLine(status), text()).bytes())
+}
+
+// Every platform that this machine runs repeats what the recording printed,
+// with the same place in the source for each event. The first one leaves its
+// list of places for the others.
+func repeat(name: str, from: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let whole = cat(load(kept(name, from)), "")
+    let trace = cat(tape(name, from), ".trace")
+    for on in 0..3 {
+        if !runs(on) {
+            continue
+        }
+        let status = replayed(name, on, tape(name, from), "")
+        if whole == "" || cat(statusLine(status), text()) != whole {
+            eprintln("FAIL the {} tape of {} on {}: exit {}, output [{}], recorded [{}]", platform(from), name, platform(on), status, text(), whole)
+            return false
+        }
+        // Kind belongs to no project, so its places have the path of the folder.
+        if name == "kind" {
+            continue
+        }
+        let own = cat(program(name, on), ".trace")
+        fs.unlink(own)
+        let traced = replayed(name, on, tape(name, from), cat("KUDA_REPLAY_TRACE=", own))
+        if cat(statusLine(traced), text()) != whole {
+            eprintln("FAIL tracing {} on {}: exit {}, output [{}]", name, platform(on), traced, text())
+            return false
+        }
+        let places = cat(load(own), "")
+        if on == 0 && !save(trace, places.bytes()) {
+            return false
+        }
+        if places == "" || load(trace) != places {
+            eprintln("FAIL the {} tape of {} has other places on {}:\n{}", platform(from), name, platform(on), places)
+            return false
+        }
+    }
+    return true
+}
+
+// What a program gives on linux/amd64 is kept in the folder. The program for
+// each other platform must give the same.
+func agrees(what: str, on: usize, status: i32, want: i32, part: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let whole = cat(statusLine(status), text())
+    let name = cat(path(what), ".out")
+    if on == 0 && !save(name, whole.bytes()) {
+        return false
+    }
+    if status == want && str.contains(whole, part) && load(name) == whole {
+        return true
+    }
+    eprintln("FAIL {} on {}: exit {} expected {}, output [{}] expected [{}] with [{}]", what, platform(on), status, want, text(), load(name), part)
+    return false
+}
+
+// A program that asks for other things than the tape has, and stops at a line
+// and at an event: the messages, the places and the values are the same.
+func messages(from: usize) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let own = cat("-of-", platform(from)[6..11])
+    for on in 0..3 {
+        if !runs(on) {
+            continue
+        }
+        if !agrees(cat("other-text", own), on, replayed("changed", on, tape("words", from), ""), 72, "2 arguments, WILLOW is recorded\ntape replay diverged at event 6: expected write, got write with different arguments\n  at changed.kd:4 in main\n") {
+            return false
+        }
+        if !agrees(cat("other-call", own), on, replayed("leave", on, tape("words", from), ""), 72, "replay diverged at event ") {
+            return false
+        }
+        if !agrees(cat("line", own), on, replayed("pipes", on, tape("pipes", from), "KUDA_REPLAY_BREAK=pipes.kd:18:12"), 73, "replay stopped at pipes.kd:18, time 12, before event ") {
+            return false
+        }
+        if !agrees(cat("event", own), on, replayed("words", on, tape("words", from), "KUDA_REPLAY_UNTIL=6"), 73, "replay stopped before event 6") {
+            return false
+        }
+        if !agrees(cat("waits", own), on, replayed("spin", on, tape("spin", from), "KUDA_REPLAY_UNTIL=5"), 73, "replay stopped before event 5") {
+            return false
+        }
+    }
+    println("PASS the {} tapes give the same messages, places and values at a divergence and at a stop", platform(from))
+    return true
+}
+
+// The replay ends where the recording did, with the signal of its platform:
+// SIGSEGV (11) on Linux and SIGBUS (10) on macOS. The emulator adds a line.
+func overflow(from: usize) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let made = tape("deep", from)
+    if runs(from) {
+        fs.unlink(made)
+        let settings: [1]str = [cat("KUDA_RECORD=", made)]
+        let empty: [0]str = []
+        start("deep", from, settings, empty, "")
+    }
+    for on in 0..3 {
+        if !runs(on) {
+            continue
+        }
+        let status = replayed("deep", on, made, "")
+        if status != 139 - (on / 2) as i32 || !str.starts_with(text(), "depth 500\ndepth 1000\ndepth 1500\n") || str.contains(text(), "replay") {
+            eprintln("FAIL a stack overflow of {} on {}: exit {}, output [{}]", platform(from), platform(on), status, text())
+            return false
+        }
+    }
+    println("PASS a stack overflow on the {} tape ends the replay with a signal", platform(from))
+    return true
+}
+
+func refused(name: str, on: usize) -> bool uses /proc:exec {
+    if replayed(name, on, path("bad.tape"), "") != 72 {
+        return false
+    }
+    let told: [5]str = ["replay diverged at event ", "replay stopped at event ", "bad.tape is not a Kuda tape\n", "bad.tape has tape version ", "bad.tape was recorded on platform "]
+    for part in told {
+        if str.contains(text(), part) {
+            return true
+        }
+    }
+    return false
+}
+
+// A tape with a number in the header that says something else.
+func marked(from: usize, on: usize, at: usize, value: u8, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    load(tape("leave", from))
+    file[at] = value
+    return save(path("bad.tape"), file[0..fileSize]) && expect(cat("a header for ", platform(on)), replayed("leave", on, path("bad.tape"), ""), 72, want)
+}
+
+func damage(from: usize) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    load(tape("leave", from))
+    let size = fileSize
+    for on in 0..3 {
+        if !runs(on) || on == from {
+            continue
+        }
+        for i in 0..size {
+            let old = file[i]
+            file[i] = old ^ 1
+            if !save(path("bad.tape"), file[0..size]) || !refused("leave", on) {
+                eprintln("FAIL byte {} of the {} tape changed on {}: [{}]", i, platform(from), platform(on), text())
+                return false
+            }
+            file[i] = old
+        }
+        println("PASS a change to any of the {} bytes of a {} tape is reported on {}", size, platform(from), platform(on))
+        let bad = path("bad.tape")
+        let known = ", and this program replays tapes from linux/amd64 (1) and linux/arm64 (2)\n"
+        if !marked(from, on, 8, 3, cat(bad, " has tape version 3, and this program reads versions 1 and 2\n")) || !marked(from, on, 16, 3, cat(bad, cat(" was recorded on platform 3", known))) || !marked(from, on, 16, 0, cat(bad, cat(" was recorded on platform 0", known))) || !marked(from, on, 16, (2 - from) as u8, "replay stopped at event 0: the tape is damaged\n") {
+            return false
+        }
+        println("PASS {} refuses the {} tape with another version or platform", platform(on), platform(from))
+    }
+    return true
+}
+
+// The value of a digit from 0 to f.
+func digit(c: u8) -> u8 {
+    if c >= ByteLowerA {
+        return c - HexDigitBias
+    }
+    return c - ByteZero
+}
+
+// A tape of version 1.
+func early() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    fileSize = 0
+    var high: u8 = 0
+    var half = false
+    for c in OldTape {
+        if c <= ByteSpace {
+            continue
+        }
+        if half {
+            file[fileSize] = high * 16 + digit(c)
+            fileSize += 1
+        }
+        high = digit(c)
+        half = !half
+    }
+    let name = path("early.tape")
+    if !save(name, file[0..fileSize]) {
+        return false
+    }
+    for on in 0..3 {
+        if !runs(on) {
+            continue
+        }
+        if !expect(cat("the tape of version 1 on ", platform(on)), replayed("old", on, name, ""), 5, OldText) {
+            return false
+        }
+        println("PASS a linux/amd64 tape of version 1 replays on {}", platform(on))
+    }
+    let list: [3]str = ["tape", "list", name]
+    let rc = run(compiler, list, "")
+    if rc != 0 || !str.contains(text(), " tape=1444 platform=linux/amd64 exit=5\n") {
+        eprintln("FAIL listing version 1: exit {}, output [{}]", rc, text())
+        return false
+    }
+    return true
+}
+
+// The same run on both platforms gives the same tape, apart from the header.
+func twins() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let same = path("same")
+    for on in 0..2 {
+        let args: [8]str = ["-i", compiler, "build", "--tape", cat("--platform=", platform(on)), "-o", same, path("leave.kd")]
+        let made = cat("KUDA_RECORD=", cat(same, "12"[on..on + 1]))
+        let direct: [3]str = ["-i", made, same]
+        let through: [4]str = ["-i", made, runner, same]
+        fs.unlink(cat(same, "12"[on..on + 1]))
+        var rc = run("/usr/bin/env", args, "")
+        if rc == 0 && on == 0 {
+            rc = run("/usr/bin/env", direct, "")
+        } else if rc == 0 {
+            rc = run("/usr/bin/env", through, "")
+        }
+        if !expect("the same program", rc, 3, "leaving\n") {
+            return false
+        }
+    }
+    let diff: [4]str = ["tape", "diff", cat(same, "1"), cat(same, "2")]
+    if !expect("tape diff", run(compiler, diff, ""), 0, "the tapes match: calls=3\n") {
+        return false
+    }
+    println("PASS kuda tape diff finds no difference between the platforms")
+    return true
+}
+
+// The numbers in these messages are those of Linux on every platform.
+func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var long = "0123456789abcdef"
+    for i in 0..5 {
+        long = cat(long, long)
+    }
+    let missing = path("missing.tape")
+    let kept = path("kept.txt")
+    fs.unlink(missing)
+    if !save(kept, "kept".bytes()) {
+        return false
+    }
+    for on in 0..3 {
+        if !runs(on) {
+            continue
+        }
+        if !expect("a missing tape", replayed("leave", on, missing, ""), 72, cat("cannot open the tape ", cat(missing, " (error 2)\n"))) || !expect("a long name", replayed("leave", on, long, ""), 72, cat("cannot open the tape ", cat(long, " (error 36)\n"))) {
+            return false
+        }
+        if !expect("a trace that exists", replayed("leave", on, tape("leave", 0), cat("KUDA_REPLAY_TRACE=", kept)), 72, cat("cannot create the trace ", cat(kept, " (error 17)\n"))) || load(kept) != "kept" {
+            return false
+        }
+    }
+    println("PASS a tape that cannot be opened and a trace that exists give the same message everywhere")
+    return true
+}
+
+// A program for macOS makes no tape.
+func refusal() -> bool uses /proc:exec, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let empty: [0]str = []
+    let made = path("none.tape")
+    let record: [1]str = [cat("KUDA_RECORD=", made)]
+    let want = "this program was built with --tape for macOS, where it can only replay: set KUDA_REPLAY=<file> to a tape from Linux\n"
+    if !expect("recording", start("leave", 2, record, empty, ""), 72, want) || !expect("no setting", start("leave", 2, empty, empty, ""), 72, want) || fs.exists(made) {
+        return false
+    }
+    println("PASS a program for macOS records nothing and says so")
+    return true
+}
+
+func hasMarker() -> bool uses /fs:ro {
+    return load(path(MarkerName)) == MarkerBody
+}
+
+func dirEmpty(dir: str) -> bool uses /fs:ro {
+    var entries: [8192]u8
+    let got = fs.list(dir, entries)
+    if got.err != 0 {
+        return false
+    }
+    var at: usize = 0
+    while at < got.val {
+        if at + 20 > got.val {
+            return false
+        }
+        let width = (entries[at + 16] as usize) | ((entries[at + 17] as usize) << 8)
+        if width < 20 || at + width > got.val {
+            return false
+        }
+        var end = at + 19
+        while end < at + width && entries[end] != 0u8 {
+            end += 1
+        }
+        let name = entries[at + 19..end].as_str()
+        if name != "." && name != ".." {
+            return false
+        }
+        at += width
+    }
+    return true
+}
+
+func hasParentStep(p: str) -> bool {
+    var start: usize = 0
+    while start <= p.len {
+        var end = start
+        while end < p.len && p[end] != ByteSlash {
+            end += 1
+        }
+        if end - start == 2 && p[start] == ByteDot && p[start + 1] == ByteDot {
+            return true
+        }
+        start = end + 1
+    }
+    return false
+}
+
+// POSIX test -L exits 1 when the path is not a symlink (or does not exist).
+func isNotSymlink(p: str) -> bool uses /proc:exec {
+    let args: [2]str = ["-L", p]
+    return run("/bin/test", args, "") == 1
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let markerPath = path(MarkerName)
+    let manifestPath = path("kuda.toml")
+    if !isNotSymlink(folder) || !isNotSymlink(markerPath) || !isNotSymlink(manifestPath) || !hasMarker() {
+        eprintln("FAIL refusing to modify unowned folder {}", folder)
+        return false
+    }
+    // Only a program outside a project can import the library of the compiler.
+    let hadManifest = fs.exists(manifestPath)
+    fs.unlink(manifestPath)
+    for on in 0..3 {
+        if (!mac || on == 2) && !build("kind", Kind, on) {
+            if hadManifest {
+                save(manifestPath, ManifestBody.bytes())
+            }
+            return false
+        }
+    }
+    // The sources of a project have the same names in every folder.
+    if !save(manifestPath, ManifestBody.bytes()) {
+        return false
+    }
+    let list = cases()
+    for on in 0..3 {
+        if mac && on != 2 {
+            continue
+        }
+        for c in list {
+            if c.name != "kind" && !build(c.name, c.source, on) {
+                return false
+            }
+        }
+        if !build("changed", Changed, on) || !build("deep", Deep, on) {
+            return false
+        }
+    }
+    println("PASS {} programs build with --tape for every platform that this machine builds for", list.len + 2)
+    for c in list {
+        for from in 0..2 {
+            if runs(from) {
+                if !save(path("note.txt"), "from a file\n".bytes()) || !record(&c, from) {
+                    return false
+                }
+                fs.unlink(path("note.txt"))
+            }
+        }
+    }
+    // The tapes are those of this machine, or those that a Mac got.
+    var tapes: usize = 2
+    if !fs.exists(tape("leave", 1)) {
+        tapes = 1
+    }
+    for c in list {
+        for from in 0..tapes {
+            if !repeat(c.name, from) {
+                return false
+            }
+        }
+        println("PASS {}: each tape gives its text, status and places on every platform", c.name)
+    }
+    for from in 0..tapes {
+        if !messages(from) || !overflow(from) || !damage(from) {
+            return false
+        }
+    }
+    if !early() || !files() {
+        return false
+    }
+    if mac {
+        return refusal()
+    }
+    return runner == "" || twins()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 || os.argc() == 3 else {
+        eprintln("usage: test_kudac_tape_cross path-to-compiler [folder]")
+        return 2
+    }
+    compiler = os.argv(1)
+    let ask: [1]str = ["version"]
+    if run(compiler, ask, "") != 0 {
+        eprintln("FAIL starting the compiler")
+        return 1
+    }
+    mac = str.contains(text(), "darwin/arm64")
+    if !mac {
+        runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    }
+    if os.argc() == 3 {
+        folder = os.argv(2)
+        if folder == "" || hasParentStep(folder) || !isNotSymlink(folder) || !isNotSymlink(path(MarkerName)) || !isNotSymlink(path("kuda.toml")) {
+            eprintln("refusing to use {}: unsafe folder path or symlink", folder)
+            return 2
+        }
+        if mac {
+            if !hasMarker() {
+                eprintln("refusing to use {}: missing {} marker", folder, MarkerName)
+                return 2
+            }
+        } else {
+            if !fs.exists(folder) {
+                let made = fs.mkdir_all(folder)
+                if made.err != 0 {
+                    eprintln("FAIL creating owned folder {}", folder)
+                    return 1
+                }
+            }
+            if !isNotSymlink(folder) || !isNotSymlink(path(MarkerName)) || !isNotSymlink(path("kuda.toml")) {
+                eprintln("refusing to use {}: unsafe folder path or symlink", folder)
+                return 2
+            }
+            if !hasMarker() && !dirEmpty(folder) {
+                eprintln("refusing to use {}: directory is not empty and lacks {} marker", folder, MarkerName)
+                return 2
+            }
+            if !hasMarker() && !save(path(MarkerName), MarkerBody.bytes()) {
+                eprintln("FAIL writing ownership marker in {}", folder)
+                return 1
+            }
+        }
+    } else if mac {
+        eprintln("a Mac needs the folder that this suite filled on Linux/amd64")
+        return 2
+    } else {
+        let mk: [3]str = ["-d", "-t", "kudac-tape-cross.XXXXXXXX"]
+        if run("/usr/bin/mktemp", mk, "") != 0 || outputSize < 2 || output[outputSize - 1] != ByteNewline {
+            eprintln("FAIL creating temporary directory")
+            return 1
+        }
+        folder = cat(output[0..outputSize - 1].as_str(), "")
+        if !save(path(MarkerName), MarkerBody.bytes()) {
+            eprintln("FAIL writing ownership marker in {}", folder)
+            return 1
+        }
+    }
+    if !mac && runner == "" {
+        println("SKIP linux/arm64: KUDA_ARM64_RUNNER is not set")
+    }
+    var ok = suite()
+    if ok {
+        println("{} replays", replays)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if os.argc() == 2 && isNotSymlink(folder) && isNotSymlink(path(MarkerName)) && hasMarker() && run("/bin/rm", cleanup, "") != 0 {
+        ok = false
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}
