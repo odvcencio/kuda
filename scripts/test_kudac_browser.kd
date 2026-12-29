@@ -69,6 +69,7 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     fs.unlink(modulePath)
     // Driver checks use the same valid source.
     assert(driver_cases(compiler, file, root.as_str()))
+    moduleCases(compiler, file, modulePath)
     let bad: [6]str = ["import x.browser\nfunc main() { unknown() }", "import x.browser\nfunc main() { let x = 1; x = 2 }", "import x.browser\nfunc main() { browser.New() }", "import x.browser\nfunc main() { browser.Raw(\"anything\") }", "import x.browser\nfunc main() { let x = 10u64 }", "import x.browser\nfunc main() { let x = browser.Extend(1,2,3,4) }"]
     for source in bad {
         let changed = fs.write_file(file, source.bytes())
@@ -80,6 +81,63 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let remove: [1]str = [root.as_str()]
     assert(invoke("/bin/rmdir", remove) == 0)
     println("PASS browser emission and rejected constructs")
+}
+
+func refusedModule(compiler: str, file: str, out: str, source: str) uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let check = ["check", "--target=browser", file]
+    let build = ["build", "--target=browser", file, out]
+    assert(fs.write_file(file, source.bytes()).err == 0)
+    assert(invoke(compiler, check[..]) == 1)
+    assert(invoke(compiler, build[..]) == 1 && !fs.exists(out))
+}
+
+// Browser imports are static. Resolving paths and loading modules belongs to
+// the host. No file named math.mjs or view.js needs to exist during a build.
+func moduleCases(compiler: str, file: str, out: str) uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    let check = ["check", "--target=browser", file]
+    let build = ["build", "--target=browser", file, out]
+    let source = """
+        pkg api
+        import (
+            x.browser
+            "../math.mjs" as numbers
+            "./view.js" as view
+        )
+        @export("increment")
+        func Update(n: f64) -> f64 {
+            return browser.Try(|ignored: browser.Value| { return numbers.next(n) }, |err: browser.Value| { browser.Throw(err) })
+        }
+        func main() { view.show(Update(4)) }
+        """
+    assert(fs.write_file(file, source.bytes()).err == 0)
+    assert(invoke(compiler, check[..]) == 0 && invoke(compiler, build[..]) == 0)
+    let module = fs.mmap_ro(out)
+    assert(module.err == 0)
+    let code = module.val.as_str()
+    assert(code.starts_with("import * as kd_numbers from \"../math.mjs\";\nimport * as kd_view from \"./view.js\";\n"))
+    assert(code.contains("export {kd_Update as increment};") && code.contains("kd_numbers.next(kd_n)"))
+    assert(code.contains("kd_view.show(kd_Update(4))") && code.ends_with("kd_main();\n"))
+    fs.munmap(module.val)
+    fs.unlink(out)
+    let lib = "pkg math\n@export(\"next\")\nfunc Add(n: f64) -> f64 { return n + 1 }\n"
+    assert(fs.write_file(file, lib.bytes()).err == 0)
+    assert(invoke(compiler, check[..]) == 0 && invoke(compiler, build[..]) == 0)
+    let library = fs.mmap_ro(out)
+    assert(library.err == 0 && library.val.as_str().contains("export {kd_Add as next};"))
+    assert(!library.val.as_str().contains("kd_main"))
+    fs.munmap(library.val)
+    fs.unlink(out)
+    refusedModule(compiler, file, out, "import \"./panel.js\"\nfunc main() {}")
+    refusedModule(compiler, file, out, "import \"//host/view.js\" as ui\nfunc main() { ui.start() }")
+    refusedModule(compiler, file, out, "import \"https://host/view.js\" as ui\nfunc main() { ui.start() }")
+    refusedModule(compiler, file, out, "import \"./panel.js\" as ui\nfunc main() { ui.value = 2 }")
+    refusedModule(compiler, file, out, "import \"./panel.js\" as ui\nfunc main() { browser.Global().x = ui.value }")
+    refusedModule(compiler, file, out, "@export(\"same\")\nfunc A() {}\n@export(\"same\")\nfunc B() {}")
+    refusedModule(compiler, file, out, "@export(\"bad-name\")\nfunc A() {}")
+    refusedModule(compiler, file, out, "@export(\"\")\nfunc A() {}")
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { browser.Try(1) }")
+    refusedModule(compiler, file, out, "import x.browser\nfunc main() { browser.Throw() }")
+    println("PASS browser ES module imports, exports and invalid bindings")
 }
 
 // The parser suspends the enclosing argument list while inside a callback,

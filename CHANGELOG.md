@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--target=browser` supports local ES module imports, named function exports, libraries without `main`, and synchronous exception handling with `browser.Try` and `browser.Throw`.
+
 - `kuda lock` tracks `.kdm` sources in dependencies. `kuda check --json` reports markup errors against the original file. Use `kuda md render -` and `kuda highlight --html -` for HTML on standard output.
 
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
