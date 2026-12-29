@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A package constant or variable refuses a value of another kind than its type with `KD2015`, as a `let` does. Before, text in a number type was 0 without a message (`const X: i32 = "abc"`), `true` in a number type was 1, and a number in a `bool` was a `bool` that is neither `true` nor `false`: with `const X: bool = 2 * 3`, `if X` ran and `X == true` was false. A number in a struct or array type (`var s: S = 1`) built a program that stops with a segmentation fault. A `str` constant with a number as its value was refused only where the program used it. Text as a later term of a sum was 0 as well (`const X: i32 = 5 + "abc"` was 5); it is now an incompatible operation with `KD2015`.
 - `kuda test --changed` runs a test again when a constant or a package variable that it reaches changes. It skipped the test: after a change of `B` in `const C: usize = 1 + A * B`, `--changed` printed `selected=0 skipped=1` while plain `kuda test` failed. The reference walk read nothing of a constant or variable with a value.
 - `kuda test --changed` and `kuda test --fn` follow a function that is used as a value: `var op: func(usize) -> usize = twice`, `apply(half, 8)`, `let f = half`. Only a call counted before.
 - `kuda test` no longer stops with `KD2415 ... the syntax at 'Name'` when a test reaches a package variable without a value that stands before `func Name(...)`, such as `var n: usize` and then a function. `kuda check` and `kuda run` accepted the same file.

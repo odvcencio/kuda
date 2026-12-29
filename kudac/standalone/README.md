@@ -3958,6 +3958,8 @@ A constant below zero needs a type: `const Low: i64 = -3`. Without a type, `cons
 | Text or bytes constant | A literal or another constant |
 | Package variable | A literal or a constant, each with an optional minus sign |
 
+The value must have the kind of the declared type: text for `str` and `[]u8`, `true` or `false` for `bool`, and a number for a number type or an enum. Another kind gets `KD2015`, as it does in a `let`: `const X: i32 = "abc"`, `const Big: bool = 2 * 3`, `const N: i32 = true`, and `var s: S = 1` for a struct `S`. A cast converts where the language has one: `const N: i32 = true as i32`. Text as a term of a sum of numbers is an incompatible operation, also with `KD2015`: `const X: i32 = 5 + "abc"`.
+
 A constant can use one that is declared later. A constant that needs itself gets `KD2902`. A package variable with a function call, an array, a product or `@sizeof` as its value gets `KD2415`. Set such a variable at the start of `main`.
 
 A constant has the value that the same expression has in a function body:
