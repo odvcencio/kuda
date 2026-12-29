@@ -65,6 +65,7 @@ enabled = ["bin", "gopkg", "wasm32", "js"]
 | Directory | Use | Modules or packages |
 |---|---|---|
 | `stdlib/*.kd` | 16 core modules imported as `std.*` | `collections`, `core`, `crypto`, `decimal`, `json`, `math`, `math3d`, `path`, `plan9`, `pqc`, `sci`, `sort`, `task`, `text`, `time`, `wire` |
+| `stdlib/keyframes.kd` | Piecewise linear controls bundled with the self-hosted compiler | `keyframes` |
 | `stdlib/space.kd` | Typed coordinate spaces, bundled with the self-hosted compiler only | `space` |
 | `x/*.kd` | 7 application and incubator modules imported as `x.*` | `media`, `netplay`, `scene3d`, `slides`, `textlayout`, `turboquant`, `web` |
 
@@ -73,6 +74,43 @@ Kuda imports use the final segment as the local name. For example, [`examples/fs
 > **Retired Go mirrors (`v0.12.0`)**: All pre-`v0.12.0` Go packages under `std/` (including `std/decimal`, `std/gfx3d`, `std/media`, `std/netplay`, `std/sci`, `std/task`, `std/turboquant`, and `std/web`) were retired in the `v0.12.0` Spartan Go cut (`#140`). Pure-Kuda modules live in `stdlib/*.kd` and `x/*.kd`. The full-stack web/HTTP/WS/SSE/Scene3D/KDB framework lives at [`https://github.com/odvcencio/shimu`](https://github.com/odvcencio/shimu), and DeltaDB lives at [`https://github.com/odvcencio/deltadb`](https://github.com/odvcencio/deltadb).
 
 Run `kuda doctor` to list both embedded libraries. The Go packages [`stdlib`](../stdlib/stdlib.go) and [`x`](../x/x.go) each expose `Modules()`, `Source(name)`, and `FS()`. For example, `x.Source` accepts `"slides"`, `"x.slides"`, and `"slides.kd"`.
+
+### Interpolate a control at another sample rate
+
+Use `std.keyframes` to read a control at an absolute time. For example,
+a one-second ramp from 0% to 100% reaches 50% at sample 22,050 of a
+44.1 kHz output. The control points use a 48 kHz clock.
+
+```kuda
+pkg example
+import std.keyframes
+
+func main() -> i32 {
+    let points: [2]keyframes.Point = [
+        keyframes.Point.{ Frame: 0, Value: 0 },
+        keyframes.Point.{ Frame: 48000, Value: 100 },
+    ]
+    var cursor = 0usize
+    if !keyframes.Valid(points) {
+        return 1
+    }
+    let ratio = keyframes.SampleRatio(points, 22050, 44100, 100, &mut cursor)
+    if ratio != 0.5 {
+        return 2
+    }
+    return 0
+}
+```
+
+Validate the points once. Frames are strictly increasing `u32` values.
+Each control value ranges from 0 to 10,000. For another time base,
+`Evaluate(points, clock, rate, divisor, &mut cursor)` samples at
+`clock / rate` in the points' frame units. Both functions divide the
+interpolated result by `divisor` and hold the nearest endpoint outside
+the range. Use a rate from 1 to 384,000 and a divisor from 1 to 10,000.
+
+Give each reader its own cursor. It follows sequential reads and can
+seek in either direction without a reset. The reader never allocates.
 
 ### Build a list, look up names and format a line
 

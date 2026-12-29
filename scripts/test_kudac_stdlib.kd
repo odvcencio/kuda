@@ -662,6 +662,150 @@ func media_policy() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:w
         """, "")
 }
 
+func keyframes() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("std.keyframes: interpolation, seeks and bounds", """
+        pkg app
+        import std.keyframes
+
+        // Independent linear scan and signed slopes on small inputs. The
+        // products are exact integers smaller than 2^53 for this fixture.
+        func reference(points: []keyframes.Point, frame: usize, rate: u32, divisor: u32) -> f64 {
+            if points.len == 0 { return 0.0 }
+            let t = (frame as i64) * 48000
+            let scale = rate as i64
+            if t < (points[0].Frame as i64) * scale {
+                return (points[0].Value as f64) / (divisor as f64)
+            }
+            for i in 1..points.len {
+                let stop = (points[i].Frame as i64) * scale
+                if t < stop {
+                    let start = (points[i - 1].Frame as i64) * scale
+                    let base = points[i - 1].Value as i64
+                    let slope = (points[i].Value as i64) - base
+                    let numerator = base * (stop - start) + slope * (t - start)
+                    return (numerator as f64) / (((stop - start) * (divisor as i64)) as f64)
+                }
+            }
+            return (points[points.len - 1].Value as f64) / (divisor as f64)
+        }
+
+        func matches(points: []keyframes.Point, frame: usize, rate: u32, cursor: &mut usize) -> bool {
+            let got = keyframes.SampleRatio(points, frame, rate, 100, cursor)
+            if got != reference(points, frame, rate, 100) || *cursor > points.len {
+                return false
+            }
+            let t = (frame as u64) * 48000
+            if *cursor > 0 && (points[*cursor - 1].Frame as u64) * (rate as u64) > t {
+                return false
+            }
+            return *cursor == points.len || (points[*cursor].Frame as u64) * (rate as u64) > t
+        }
+
+        func sweep(rate: u32) -> bool {
+            let points: [7]keyframes.Point = [
+                keyframes.Point.{ Frame: 37, Value: 25 },
+                keyframes.Point.{ Frame: 39, Value: 25 },
+                keyframes.Point.{ Frame: 40, Value: 0 },
+                keyframes.Point.{ Frame: 160, Value: 200 },
+                keyframes.Point.{ Frame: 777, Value: 113 },
+                keyframes.Point.{ Frame: 900, Value: 29 },
+                keyframes.Point.{ Frame: 1001, Value: 100 }
+            ]
+            if !keyframes.Valid(points[..]) {
+                return false
+            }
+            var cursor = 0usize
+            for i in 0..2189 {
+                if !matches(points[..], i, rate, &mut cursor) {
+                    return false
+                }
+            }
+            // Oversized hints, repeated frames, backward jumps and block starts
+            // must all return the same samples as a fresh seek.
+            cursor = 9000
+            let jumps: [12]usize = [2190, 0, 900, 147, 147, 37, 1300, 1000, 320, 78, 10, 2002]
+            for i in 0..jumps.len {
+                if !matches(points[..], jumps[i], rate, &mut cursor) {
+                    return false
+                }
+                var fresh = 0usize
+                if !matches(points[..], jumps[i], rate, &mut fresh) || cursor != fresh {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func limits() -> bool {
+            var points: [2]keyframes.Point
+            points[0] = keyframes.Point.{ Frame: 0, Value: 10000 }
+            points[1] = keyframes.Point.{ Frame: 4294967295, Value: 0 }
+            var cursor = 0usize
+            if !keyframes.Valid(points[..]) || !keyframes.Valid(points[..1]) {
+                return false
+            }
+            // Both numerator and denominator exceed i64 at this point.
+            let quarter = 4294967295u64 * 96000
+            if keyframes.Evaluate(points[..], quarter, 384000, 10000, &mut cursor) != 0.75 {
+                return false
+            }
+            let last = 4294967295u64 * 384000
+            if keyframes.Evaluate(points[..], last - 1, 384000, 10000, &mut cursor) <= 0.0 {
+                return false
+            }
+            if keyframes.Evaluate(points[..], last, 384000, 10000, &mut cursor) != 0.0 || cursor != 2 {
+                return false
+            }
+            let huge = (1u64 << 60) as usize
+            if huge > 0 && keyframes.SampleRatio(points[..], huge, 384000, 1, &mut cursor) != 0.0 {
+                return false
+            }
+            if keyframes.SampleRatio(points[..1], 500, 1, 1, &mut cursor) != 10000.0 || cursor != 1 {
+                return false
+            }
+            // A half-frame on a caller-defined clock and an invalid stale hint.
+            points[1].Frame = 1
+            cursor = 99
+            return keyframes.Evaluate(points[..], 1, 2, 4, &mut cursor) == 1250.0 && cursor == 1
+        }
+
+        func invalid() -> bool {
+            var points: [2]keyframes.Point
+            points[0] = keyframes.Point.{ Frame: 1, Value: 20 }
+            points[1] = keyframes.Point.{ Frame: 2, Value: 200 }
+            var cursor = 17usize
+            if keyframes.Valid(points[..0]) || keyframes.SampleRatio(points[..0], 4, 48000, 100, &mut cursor) != 0.0 {
+                return false
+            }
+            if keyframes.SampleRatio(points[..], 4, 0, 100, &mut cursor) != 0.0 || keyframes.SampleRatio(points[..], 4, 384001, 100, &mut cursor) != 0.0 {
+                return false
+            }
+            if keyframes.SampleRatio(points[..], 4, 48000, 0, &mut cursor) != 0.0 || keyframes.SampleRatio(points[..], 4, 48000, 10001, &mut cursor) != 0.0 || cursor != 17 {
+                return false
+            }
+            points[1].Frame = 1
+            if keyframes.Valid(points[..]) {
+                return false
+            }
+            points[1].Frame = 0
+            if keyframes.Valid(points[..]) {
+                return false
+            }
+            points[1] = keyframes.Point.{ Frame: 3, Value: 10001 }
+            return !keyframes.Valid(points[..]) && keyframes.SampleRatio(points[..], 2, 48000, 100, &mut cursor) == 0.0
+        }
+
+        func main() -> i32 {
+            if !sweep(44100) { return 1 }
+            if !sweep(48000) { return 2 }
+            if !sweep(96000) { return 3 }
+            if !limits() { return 4 }
+            if !invalid() { return 5 }
+            return 0
+        }
+        """, "")
+}
+
 func blocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let modules: [7]str = ["decimal", "http", "json", "path", "text", "time", "wire"]
     for m in modules {
@@ -678,7 +822,7 @@ func blocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return texts() && jsons() && paths() && times() && decimals() && wires() && https() && fixed_requests() && media_policy() && blocks()
+    return texts() && jsons() && paths() && times() && decimals() && wires() && https() && fixed_requests() && media_policy() && keyframes() && blocks()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
