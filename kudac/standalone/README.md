@@ -436,6 +436,17 @@ program is wrong. Examples are closures, function values,
 errors" and under "What generic code cannot use yet". For a form that the
 compiler cannot name, the message gives the token at which it stopped.
 
+These forms for text and output are not supported either:
+
+- `log.info` and the other functions of `log`
+- a struct or an enum as a printed value, also with `@derive(Debug)`. Print the
+  fields.
+- `+` on two texts. Use [`format`](#build-a-text-in-a-buffer).
+- a field in a field: a text with `{name}` in it, inside the field of another
+  text
+- a width or a precision from an argument, as in `{:*}`
+- `money_mul_bps`, and arithmetic on floats in a constant
+
 ### Match patterns and lines that start with an operator
 
 A `match` on an integer, on text (`str`) or on bytes (`[]u8`) compares the
@@ -1212,6 +1223,8 @@ The rules have these limits:
 
 ### Comparisons of slices and text
 
+`==` and `!=` work on two slices. `<`, `<=`, `>` and `>=` work on two texts.
+
 `==` and `!=` on two slices compare the lengths and then every element. Both
 sides must be slices of the same element type, and the elements must be
 integers, `bool`, an enum or references. A `str` counts as a slice of `u8`,
@@ -1232,7 +1245,19 @@ func same(a: []u32, b: []u32) -> bool { return a == b }
 | `ps == qs`, where both are a `[]P` and `P` is a struct | `KD2015 incompatible operation: []P == []P: a slice of P has no == or !=, compare the elements in a loop` |
 | `xs == ys`, where both are a `[]f64` | the same message with `f64` |
 
-A `match` on a slice follows the same rules for each pattern. Slices of
+`<`, `<=`, `>` and `>=` take two `str`, two `[]u8`, or one of each. They
+compare byte by byte, as unsigned numbers. If one text is the start of the
+other, the shorter one is the smaller one.
+
+```kuda
+func inOrder(a: str, b: str) -> bool { return a <= b }
+```
+
+`"apple" < "banana"`, `"app" < "apple"` and `"Z" < "a"` are true. The order is
+that of the bytes, so it does not sort the letters of a language. Every other
+pair is `KD2015`, such as `s < 1` or two `[]u32`.
+
+A `match` on a slice follows the same rules as `==` for each pattern. Slices of
 structs, floats, arrays and slices have no `==`, because the comparison reads
 bytes: a struct can have unused bytes between its fields, and two floats can
 be equal with different bytes. Write `a[0..4]` to compare an array with a
@@ -1256,7 +1281,23 @@ calc.kd:4: assertion failed: Add(2, 2) == 5
 calc.kd:9: index out of range
 calc.kd:12: slice bounds out of range
 calc.kd:15: division by zero
+calc.kd:18: assertion failed: 3 of 4 rows
+calc.kd:21: panic: no route to worker-0007
 ~~~
+
+The last two lines come from an `assert` with a text and from `panic`:
+
+~~~kuda
+assert(rows == 4, "{rows} of 4 rows")
+panic("no route to worker-{id:04}")
+~~~
+
+The text is a string literal with the [fields](#print-values-in-a-text) of
+`println`. The fields of an `assert` run only if the condition is false. `panic`
+ends the program with status 70, so a function that ends in `panic` needs no
+`return`. Neither call needs a capability. As with every failed check, `defer`
+does not run. A function with `@realtime` can use a text without fields only
+(`KD3405`).
 
 - `run` and `build -o` print the file and the line. The file is relative to
   the folder that holds `kuda.toml`. Without a manifest it is the last
@@ -2655,8 +2696,8 @@ after the compiler prints one generated program and its output. Without the
 variable the suite reads the header and the instructions of the output and
 builds the generated programs, but runs none of them for arm64.
 
-`test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd` and
-`test_kudac_collections.kd` read the same variable. They then run their programs
+`test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd`,
+`test_kudac_format.kd` and `test_kudac_collections.kd` read the same variable. They then run their programs
 on Linux/arm64 too, except one that starts itself, and print how many ran.
 `test_kudac_mir.kd` reads it for the programs that it builds with and without
 [`--mir`](#compile-through-the-intermediate-form). `test_kudac_tape.kd` and
@@ -4144,10 +4185,10 @@ Each of these stops the build with `KD2415` and its own text:
 
 ## Print values in a text
 
-`print`, `println` and `eprintln` fill in the fields of a text. The text must
-be a string literal and the first argument of the call. `eprint`, `log.info`
-and its siblings take the same texts, but this compiler does not support them
-yet (`KD2415`).
+`print`, `println`, `eprint` and `eprintln` fill in the fields of a text. The
+text must be a string literal and the first argument of the call. `eprint` is
+`eprintln` without the line end. `log.info` and its siblings take the same
+texts, but this compiler does not support them yet (`KD2415`).
 
 ~~~kuda
 pkg main
@@ -4174,6 +4215,7 @@ func main() -> i32 uses /io/stdout:wo {
 |---|---|
 | `{expression}` | The value. Any expression of a type that `println(x)` accepts works, with blanks around it if you like. |
 | `{}` | The next argument after the text. The number of `{}` and of arguments must match (`KD2006`). |
+| `{expression:format}` and `{:format}` | The value in a [format](#formats). |
 | `{{` and `}}` | One brace, in a text that has an `{expression}` and in a call with more arguments. |
 
 The compiler treats a field like an argument. The checker applies the same
@@ -4198,9 +4240,9 @@ A text that is the only argument and has no `{expression}` prints as it is.
 compiler. To print any other text as it is, write `println("{}", text)`.
 
 Everything else between braces stops the build. `KD2415` names a form that
-this compiler does not support: a format as in `{n:x}`, an escape other than
-`\"`, a comment, or a field on more than one line. `KD1001` names a field that
-is not one expression or has no closing brace. It also names `}}` after two
+this compiler does not support: an escape other than `\"`, a comment, or a
+field on more than one line. `KD1001` names a field that is not one expression
+or has no closing brace, and a format that cannot be read. It also names `}}` after two
 open braces that print as text. `println("{\"a\": {\"b\": {}}}", n)` would
 lose a brace, so write `} }`, or `{{` and `}}` for all of them.
 
@@ -4211,6 +4253,180 @@ brace is not closed, it prints the whole text as it is.
 
 `kuda build --target=native`, the small backend for one file, prints
 `{name}` and `{name.len}` only and refuses other fields.
+
+### Formats
+
+A format follows a colon in a field. This program uses the forms of this
+section and the next one:
+
+~~~kuda
+pkg main
+
+func label(out: []mut u8, id: u32, load: f64) -> ?str {
+    return format(out, "worker-{id:04} {load:.1}%")
+}
+
+func half(n: i64) -> i64 {
+    if n % 2 != 0 {
+        panic("{n} is odd")
+    }
+    return n / 2
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    let id: u64 = 255
+    let part: f64 = 2.0 / 3.0
+    let name = "disk"
+    println("{id:x} {id:#06x} {id:b} {-7:03}")
+    println("[{id:6}] [{id:<6}] [{name:>6}] [{name:*^8}]")
+    println("{part} {part:.2} {part:8.3} {:x}", 4096)
+    var line: [24]u8
+    println("{}", label(line[..], 7, 99.25) ?? "too long")
+    println("{}", label(line[0..10], 7, 99.25) ?? "too long")
+    eprint("half of {half(6)}, ")
+    assert(name < "tape" && 7.5 % 2.0 == 1.5, "the order of {name}")
+    eprintln("and of 5:")
+    return half(5) as i32
+}
+~~~
+
+It prints this and ends with status 70. The last three lines are standard error:
+
+~~~text
+ff 0x00ff 11111111 -07
+[   255] [255   ] [  disk] [**disk**]
+0.666667 0.67    0.667 1000
+worker-0007 99.2%
+too long
+half of 3, and of 5:
+app.kd:9: panic: 5 is odd
+~~~
+
+A format is `[[fill]align][#][0][width][.precision][type]`. Each part can be
+left out:
+
+| Part | Meaning |
+|---|---|
+| align | `<` left, `>` right, `^` centre. Without it a number stands right and other values stand left. If the blanks around a centred value are an odd number, the extra one is on the right. |
+| fill | One ASCII character before the align sign, instead of the blank. It cannot be `}`. |
+| `#` | Writes `0x`, `0b` or `0o` before the digits, also before 0. |
+| `0` | Fills the width with zeros, after the sign and after `0x`. |
+| width | The least number of bytes, up to 255. A longer value prints in full. |
+| .precision | For a float: the number of digits after the point, up to 255. |
+| type | For a whole number: `x` or `X` for hexadecimal digits, `b` for binary, `o` for octal. |
+
+- A negative number prints a minus sign and the digits of its absolute value:
+  `{-255:x}` is `-ff`.
+- A precision rounds the exact value of the float, and a tie goes to the even
+  digit. So 99.25 with `.1` is `99.2`, and 0.125 with `.2` is `0.12`. The C
+  function `printf` gives the same digits. A float without a precision prints
+  six digits and rounds a tie up, as before.
+- The width counts bytes. A text with letters outside ASCII gets less fill than
+  the eye expects.
+- There is no blank between the colon and the format.
+
+A format that cannot be read is `KD1001`. A format that does not fit the type of
+the value is `KD2015`, for example a precision for a text or `x` for a float.
+Both messages show the format:
+
+~~~text
+app.kd:5 near '{n:300}': KD1001 a format takes a width and digits after the point of at most 255: 300
+app.kd:6 near '.2': KD2015 the format .2 gives digits after the point, which only a float has, found str
+~~~
+
+The format starts at the first colon that is not inside parentheses, brackets,
+braces or a string. A colon in an expression is therefore safe in a call, in an
+index and in a struct literal: `{area(P.{ w: 2, h: 3 }):4}` calls `area` and
+prints in four bytes. The format ends at the next closing brace. A field that is
+only a string literal takes no format, because `{"n": 4}` is JSON and prints as
+it is.
+
+The compiler reads the format while it builds. The program holds one number for
+each format and no format text, and it takes no memory from a heap. A program
+without formats does not grow. On Linux/amd64 the first format adds 1.5 to
+1.7 KB for a text or a whole number and 3.7 KB for a float with a precision.
+
+### Build a text in a buffer
+
+`format(out, "text {field}", args...)` writes a text into `out`, a `[]mut u8`. It
+takes the fields and the formats of `println`. The result is a `?str`: the part
+of `out` that holds the text, or `none` if the text does not fit. Use `??` for a
+default, or test it first:
+
+~~~kuda
+enum DialErr {
+    Address,
+}
+
+func dial(host: str, port: u16) -> i32 ! (DialErr | Errno) uses /net:rw {
+    var line: [64]u8
+    let address = format(line[..], "{host}:{port}")
+    guard address.has_val else {
+        fail DialErr.Address
+    }
+    return net.dial(address.val)?
+}
+~~~
+
+- `none` never comes with a part of the text. `out` can hold the bytes of the
+  fields that did fit, but nothing is written after its end.
+- All fields run once, from left to right, also after `out` is full.
+- The call needs no capability, and it can stand in a `@realtime` function.
+- The text lives as long as `out`. A function cannot return the text of a local
+  buffer (`KD3002`).
+- Do not use a part of `out` as a field. The call writes over it while it
+  builds the text, and the compiler does not report this.
+- If a package declares a function `format`, `panic` or `eprint`, a call in that
+  package takes the declared one, and its texts are plain texts.
+
+### Unit literals
+
+A number with a unit has a type of its own. The unit follows the digits without
+a blank:
+
+| Type | Units | Holds |
+|---|---|---|
+| `Duration` | `ns`, `us`, `ms`, `s`, `m`, `h` | nanoseconds |
+| `Bytes` | `B`, `KB`, `MB`, `GB` (steps of 1000) and `KiB`, `MiB`, `GiB` (steps of 1024) | bytes |
+| `Money` | `$2.00`, with up to six digits after the point | millionths of a dollar |
+
+~~~kuda
+pkg main
+
+func main() -> i32 uses /io/stdout:wo {
+    let wait: Duration = 1m + 500ms
+    let block = 5KB
+    let price: Money = $2.50
+    println("{wait} {block} {price} {2h / 5m} {5KB / 7B} {wait < 2m}")
+    return 0
+}
+~~~
+
+~~~text
+60500000000 5000 2500000 24 714 true
+~~~
+
+A quantity prints as its number. Two quantities of different types do not add or
+compare (`KD2101`). A value that does not fit its type is `KD2004`, or `KD2401`
+if it is above the range of `u64`. An amount with more than six digits after the
+point is `KD2004`.
+
+Three things differ from the language specification:
+
+- A `Duration` is a `u64` and not an `i64`. `-5ms` is refused (`KD2004`), and
+  `5ms - 6ms` wraps to a large number.
+- A plain number next to a unit literal is accepted, as in `5m + 5` and
+  `let d: Duration = 5`.
+- `d * 2` and `d / 2` are refused (`KD2101`) if `d` was declared with the type
+  `Duration`, `Bytes` or `Money`. `5m * 2` works, and so does `d * 2` after
+  `let d = 5m`.
+
+One suite covers formats, `format`, `panic`, `assert` with a text, the order of
+texts, `%` on floats and unit literals:
+
+```sh
+./bin/kuda run scripts/test_kudac_format.kd -- ./bin/kuda
+```
 
 ## Constants and float output
 
@@ -4239,7 +4455,8 @@ var rate: f64 = 1.5e3
   `KD2415`.
 - A constant that names itself gives `KD2902`.
 
-`print`, `println`, `eprint` and `eprintln` write a float as its whole part
+`print`, `println`, `eprint` and `eprintln` write a float without a
+[format](#formats) as its whole part
 and six decimal places, rounded half up: `0.5` prints `0.500000` and
 `0.9999996` prints `1.000000`. This is the format of the Go-based compiler.
 Infinity prints `inf` or `-inf`, a value that is not a number prints `nan`,
@@ -4254,6 +4471,11 @@ for arm64. A literal in an `f32` place, such as `let x: f32 = 0.1`, is rounded
 once, to `f32`. The exponent can be any that the type holds:
 `1.7976931348623157e308` and `4.9e-324` are `f64` literals. Digits after the
 first 800 only say that the value is above the digits before them.
+
+`%` on two floats is the remainder with the sign of the left side, as the C
+function `fmod` gives it: `7.5 % 2.0` is 1.5 and `-7.5 % 2.0` is -1.5. The result
+is exact. With 0 on the right or infinity on the left it is not a number. Each
+platform gives the same bits.
 
 A `u64` converts to `f64` and to `f32` as an unsigned number, and a float up
 to 2^64 converts to the `u64` below it. A float outside the range of a

@@ -47,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generic enums with one or two type parameters: `enum Opt<T> { None, Some(T) }`.
 - A block of an arm can take a tuple apart: `.Both(p) => { let (low, high) = p ... }`.
 - `fail e` with a variable `e` of an enum that has data.
+- Formats in printed fields: `{n:x}`, `{n:#06x}`, `{name:<10}`, `{load:.2}`. A format is `[[fill]align][#][0][width][.precision][type]`. The compiler reads it while it builds and reports one that cannot be read (`KD1001`) or does not fit the type of the value (`KD2015`). Programs without formats do not grow.
+- `format(out, "{name}-{id:04}")` writes a text into a buffer and gives a `?str`, which is `none` if the text does not fit. It needs no capability and no heap memory. `std.https` and `std.http` use it.
+- `panic("text")` and `assert(cond, "text")` print the text with the file and the line and end the program with status 70. `eprint` prints without a line end.
+- `<`, `<=`, `>` and `>=` on two texts, byte by byte.
+- `%` on floats, with the result of the C function `fmod` and the same bits on amd64 and arm64.
+- Unit literals `5m`, `2h`, `7B`, `5KB`, `3MB`, `1GB` and `$2.50` in the native compiler.
 
 ### Fixed
 
@@ -83,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A name as a pattern stands for the value. A local or a parameter with that name stops the build with `KD2302`. `match n { limit => ... }` used to compare `n` with the local `limit`: write `x if x == limit => ...`. A constant or a package variable is still compared.
 - A result that an arm of a `match` drops at its end stops the check with `KD3203`, as in any other block.
 - A `@wire` struct with a field of an enum that carries data stops with `KD2201`. The compiler used to leave the data out of the layout.
+- `check` and `build` refuse to add or compare two quantities of different units, such as `5ms + 5KiB` (`KD2101`). The native compiler used to accept them.
 
 ### Removed
 
