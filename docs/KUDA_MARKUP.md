@@ -4,6 +4,8 @@ Kuda Markup (`.kdm`) compiles HTML-like components, control flow, slots, scoped 
 
 ## Packages, imports, and limits
 
+Run `kuda check pages` on the package directory. `kuda check --json pages` points markup errors at the original `.kdm` file. `kuda lock` records the source bytes of dependency components, including whitespace. Regenerate the lock after adding a component to a dependency.
+
 - Optional `pkg name` or `package name` declaration (defaults to `main`).
 - Single, aliased, and grouped top-level imports: `import std.math`, `import std.math as numeric`, `import ui "site/ui"`, `import ( ... )`, and relative `.kd`/`.kdm` imports (`import "./model.kd"`).
 - Up to `128` components per file, `24` props per component, and a `1 MiB` emitted Kuda buffer.
