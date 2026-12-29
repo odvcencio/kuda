@@ -328,8 +328,23 @@ Compile one file at a time. Import `x.browser` to use browser operations. A libr
 | `browser.Undefined()` | Distinguish an omitted argument from an explicit null. |
 | `browser.U32(value)`, `browser.I32(value)` | Convert to an unsigned or signed 32-bit number. Bitwise operators use JavaScript's 32-bit semantics. |
 | `browser.Try(run, recover)` | Call `run()`, returning its result. If it throws synchronously, return `recover(error)`. Handle rejected promises with `.catch`. |
+| `browser.Invoke(item, "close", ...)` | Call an optional method on its receiver. If either is missing, skip the arguments and yield undefined. |
+| `browser.Await(value)` | Wait for a promise inside a function or lambda. A rejection throws at the await. |
+| `browser.TryAsync(run, recover)` | Return a promise. Call `recover(error)` on a synchronous throw or a rejection from `run()`. |
 | `browser.Throw(error)` | Throw an exception to the caller |
 | `browser.Extend(Base, setup, "method", fn)` | A class that extends `Base`, for example a custom element |
+
+Use a block-scoped `defer` to release resources even if a promise rejects.
+
+```kuda
+@export("upload")
+func Upload(renderer: browser.Value, bitmap: browser.Value) -> browser.Value {
+    defer browser.Invoke(bitmap, "close")
+    return browser.Await(renderer.upload(bitmap))
+}
+```
+
+The function or lambda containing `browser.Await` returns a promise. An outer function that installs an asynchronous callback can still return a handle synchronously. A deferred call or block runs on the way out of its enclosing block. Multiple cleanups run in reverse order. Keep control transfers and nested defers out of cleanup blocks.
 
 A range evaluates its bounds once, left to right. Both must be safe integers in JavaScript. Each iteration gives callbacks their own copy of the index. Use `guard test else { return }` for an early exit.
 
