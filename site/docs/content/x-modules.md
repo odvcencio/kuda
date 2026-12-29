@@ -38,8 +38,7 @@ The same rules hold as for the standard library: you give each function its memo
 | `x.scene3d` | 3D scenes as bytes, and commands for WebGPU |
 | `x.textlayout` | Read fonts, place letters, break lines, draw glyphs |
 | `x.font` | Make, check and change font files |
-| `x.slides` | Times and movements for presentations |
-| `x.media` | Pieces of audio and video decoders |
+| `x.media` | Pieces of audio and video decoders, and clamped PCM mixing |
 | `x.netplay` | Games that play the same on each machine |
 | `x.turboquant` | Pack vectors into a few bits per number |
 | `x.browser` | The page and its elements, only with `--target=browser` |
@@ -335,61 +334,9 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult
 func RenderSpecimenSVG(doc: &FontDoc, hero_cp: u32, mut out: []mut u8) -> usize
 ```
 
-## x.slides
-
-It answers questions such as: how far is this step after 250 milliseconds, and where is the picture then? This program follows one movement of a second:
-
-```kuda
-pkg main
-
-import x.slides
-
-func main() uses /io/stdout:wo {
-    var ms: i32 = 0
-    while ms <= 1000 {
-        let p = slides.CueProgress(ms, 0, 1000)
-        println("{} ms: {}", ms, slides.EaseInOutCubic(p))
-        ms += 250
-    }
-}
-```
-
-```text
-0 ms: 0.000000
-250 ms: 0.062500
-500 ms: 0.500000
-750 ms: 0.937500
-1000 ms: 1.000000
-```
-
-```text
-func Clamp01(x: f64) -> f64
-func FrameToMs(frame: i64, fps: i64) -> i64
-func MsToFrame(ms: i64, fps: i64) -> i64
-func BeatToMs(beat: f64, bpm: f64) -> i64
-func MsToBeat(ms: i64, bpm: f64) -> f64
-func CueProgress(elapsed_ms: i64, delay_ms: i64, duration_ms: i64) -> f64
-func EaseLinear(t: f64) -> f64
-func EaseInCubic(t: f64) -> f64
-func EaseOutCubic(t: f64) -> f64
-func EaseInOutCubic(t: f64) -> f64
-func EaseCubicBezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
-func EaseSteps(t: f64, steps: i64) -> f64
-func SpringDamped(t: f64, stiffness: f64, damping: f64) -> f64
-func BeatPulse(beat_phase: f64) -> f64
-func TransitionWeight(kind: i64, progress: f64) -> f64
-func KineticOpacity(preset: i64, p: f64) -> f64
-func KineticOffsetY(preset: i64, p: f64) -> f64
-func KineticScale(preset: i64, p: f64) -> f64
-func KineticBlur(preset: i64, p: f64) -> f64
-func MixPcm16Clamped(a: i32, b: i32) -> i32
-func SynthAudioCueSample(cue_kind: i64, sample_idx: i64, sample_rate: i64) -> i32
-func FillAudioCueBuf(cue_kind: i64, sample_rate: i64, mut out: []mut i16)
-```
-
 ## x.media
 
-Reading single bits, a small audio codec (IMA ADPCM), comparing blocks of pixels, turning YUV colors into RGB, and positions in an audio ring buffer. The module also declares two capabilities, `MediaVideo` and `MediaAudio`.
+Reading single bits, a small audio codec (IMA ADPCM), comparing blocks of pixels, turning YUV colors into RGB, positions in an audio ring buffer, and clamped PCM mixing. The module also declares two capabilities, `MediaVideo` and `MediaAudio`.
 
 - Types: `BitReaderState`, `ImaAdpcmState`, `AudioRingIdx`.
 
@@ -405,6 +352,7 @@ func Sad4x4(a: []u8, stride_a: usize, b: []u8, stride_b: usize) -> u32
 func YuvToRgbPixel(y: u8, u: u8, v: u8) -> u32
 func AudioRingAvail(r: AudioRingIdx) -> u64
 func AudioRingNextSlot(pos: u64, mask: u64) -> usize
+func MixPcm16Clamped(a: i32, b: i32) -> i32
 ```
 
 ## x.netplay

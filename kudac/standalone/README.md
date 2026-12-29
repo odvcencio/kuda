@@ -3267,7 +3267,7 @@ func main() uses /io/stdout:wo, /io/stderr:wo {
 | Cryptography | `std.crypto`, `std.aead`, `std.bigmod`, `std.ec`, `std.pqc`, `std.rsa`, `std.sha512`, `std.x25519` |
 | Mathematics | `std.math`, `std.math3d`, `std.sci`, `std.space`, `x.turboquant` |
 | Tasks | `std.task` |
-| Graphics, sound and text | `std.keyframes`, `std.scene`, `std.selena`, `x.font`, `x.media`, `x.scene3d`, `x.slides`, `x.textlayout` |
+| Graphics, sound and text | `std.keyframes`, `std.scene`, `std.selena`, `x.font`, `x.media`, `x.scene3d`, `x.textlayout` |
 
 `kuda doc` prints the declarations of a library with their comments, for example `./bin/kuda doc stdlib/json.kd`. `stdlib/README.md` in a checkout describes the libraries.
 

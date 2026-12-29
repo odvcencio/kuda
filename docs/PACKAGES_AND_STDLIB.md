@@ -171,7 +171,7 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.math3d` | vectors, matrices and fixed-point numbers for 3D | `Vec3Dot(a: Vec3f, b: Vec3f) -> f32` |
 | `std.space` | give positions and transforms a type for their space | `Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>` |
 | `std.sci` | statistics, Fourier transforms and geometry | `MeanF64(xs: []f64) -> f64` |
-| `std.keyframes` | read a control curve at any sample rate | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
+| `std.keyframes` | control curves, timing conversions, easing, and spring functions | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
 
 ### Files and data formats
 
@@ -230,8 +230,7 @@ Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whet
 | `x.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
 | `x.font` | read, change and write fonts | `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
 | `x.textlayout` | shape text, break lines and draw glyphs | `ParseFont(data: []u8) -> FontParseResult` |
-| `x.media` | sound codecs, bit readers and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
-| `x.slides` | easing curves and timing for presentations | `BeatToMs(beat: f64, bpm: f64) -> i64` |
+| `x.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
 | `x.netplay` | repeatable steps and random numbers for games over a network | `StepRngNext(state: u64) -> u64` |
 | `x.turboquant` | pack vectors into 2, 3 or 4 bits per value | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
