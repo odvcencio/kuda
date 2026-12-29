@@ -18,17 +18,18 @@ and delivering typefaces in pure Kuda.
 A `.kdfont` file is a deterministic, line-oriented plain-text font source with
 two composable layers:
 
-1. **Parametric DNA (`[dna]` + `[axis ...]`)**: compact typographic design
+1. **Parametric DNA (`[dna]` + `axis` lines)**: compact typographic design
    space — `units_per_em`, `ascender`, `descender`, `line_gap`, `cap_height`,
    `x_height`, `overshoot`, `italic_angle`, `stem_weight`, `contrast`,
    `pen_angle`, `superellipse_n`, `corner_radius`, `ink_trap`, `serif_style`
-   (`none`, `slab`, `bracketed`, `wedge`), `serif_length`, `tracking`,
-   `mono_advance`, and variable axis ranges (`wght`, `wdth`, `opsz`, `slnt`,
-   or custom 4-char tags).
-2. **Direct Contours & Overrides (`[glyph ...]`, `[kern ...]`, `[ligature ...]`)**:
+   (`0` none, `1` slab, `2` bracketed, `3` wedge), `serif_length`, `tracking`,
+   `mono_advance`, and variable axis ranges (`axis <tag> <min> <def> <max>` for
+   `wght`, `wdth`, `opsz`, `slnt`, or custom 4-char tags).
+2. **Direct Contours & Overrides (`[glyph <cp> <adv>]`, `kern`, `ligature`)**:
    explicit TrueType quadratic contours (`M`/`L`/`Q`/`Z` with on-curve flags),
-   Unicode or PUA brand glyphs, custom kerning pairs, and ligature rules that
-   layer cleanly over generated procedural outlines or decompiled `.ttf` faces.
+   Unicode or PUA brand glyphs, custom kerning pairs (`kern <lcp> <rcp> <val>`),
+   and ligature rules (`ligature <cp1> <cp2> <out_cp>`) that layer cleanly over
+   generated procedural outlines or decompiled `.ttf` faces.
 
 Parsing a `.kdfont` file regenerates baseline printable ASCII (`0x20`–`0x7E`)
 from its `ParametricDNA` when present, then applies every explicit override,
