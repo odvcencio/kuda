@@ -1,0 +1,130 @@
+pkg std.selena
+
+import std.math as numeric
+
+func rayVectorsClose(a: Vec3, b: Vec3, tolerance: f64) -> bool {
+    return rayMaxAbs(vecAdd(a, b, -1.0)) <= tolerance
+}
+
+test "ray origins step one value in either direction and survive denormal flushing" {
+    let p = Vec3.{ x: 3, y: -3, z: -7 }
+    let n = Vec3.{ x: 1, y: -1 }
+    let front = RayOrigin(p, n, Vec3.{ x: 1 }, Vec3.{  })
+    let back = RayOrigin(p, n, Vec3.{ x: -1 }, Vec3.{  })
+    assert(front.x == numeric.NextAfterF64(3.0, 4.0) && front.y == -front.x && front.z == -7)
+    assert(back.x == numeric.NextAfterF64(3.0, 2.0) && back.y == -back.x && back.z == -7)
+    let z = Vec3.{ z: 1 }
+    let tiny = math.f64_from_bits(0x0010000000000000)
+    let high = math.f64_from_bits(0x7fefffffffffffff)
+    assert(RayOrigin(Vec3.{  }, z, n, Vec3.{  }).z == tiny)
+    assert(RayOrigin(Vec3.{ z: tiny }, z, Vec3.{ z: -1 }, Vec3.{  }).z == 0)
+    assert(RayOrigin(Vec3.{ z: high }, z, z, Vec3.{ z: high }).z == high)
+    assert(RayOrigin(Vec3.{ z: -high }, z, Vec3.{ z: -1 }, Vec3.{  }).z == -high)
+    assert(rayVectorsClose(RayOrigin(p, Vec3.{  }, z, p), p, 0.0))
+}
+
+test "ray offset projects component errors and depends only on the normal direction" {
+    let err = Vec3.{ x: 1, y: 2, z: 1000 }
+    let p = Vec3.{ z: 4 }
+    let scales = [1.0e-240, 1.0, 1.0e240]
+    for scale in scales {
+        let n = Vec3.{ x: 2 * scale, y: -scale }
+        let q = RayOrigin(p, n, Vec3.{ x: scale }, err)
+        assert(q.x == numeric.NextAfterF64(1.6, 2.0))
+        assert(q.y == numeric.NextAfterF64(-0.8, -1.0))
+        assert(q.z == 4)
+        let r = RayOrigin(p, n, Vec3.{ x: -scale }, err)
+        assert(r.x == -q.x && r.y == -q.y && r.z == q.z)
+    }
+}
+
+test "triangle point error and winding follow the B and C hit weights" {
+    let a = Vec3.{ x: 1, y: -2, z: 3 }
+    let b = Vec3.{ x: 5, y: -2, z: 3 }
+    let c = Vec3.{ x: 1, y: 6, z: 3 }
+    let uv = [0.5, 0.25]
+    let p = TrianglePoint(a, b, c, uv)
+    let err = TriangleError(a, b, c, uv)
+    let epsilon = numeric.NextAfterF64(1, 2) - 1.0
+    assert(p.x == 3 && p.y == 0 && p.z == 3)
+    assert(err.x == 23 * epsilon && err.y == 24 * epsilon && err.z == 19 * epsilon)
+    assert(TriangleNormal(a, b, c).z == 1 && TriangleNormal(a, c, b).z == -1)
+    assert(vecLength2(TriangleNormal(a, b, a)) == 0)
+}
+
+test "launched rays miss their source triangle across scales and grazing directions" {
+    let scales = [1.0e-240, 1.0e-24, 1.0, 1.0e24, 1.0e240]
+    for scale in scales {
+        let a = Vec3.{ x: 0.125 * scale, y: -0.25 * scale }
+        let b = Vec3.{ x: 1.25 * scale, y: 0.125 * scale, z: 0.5 * scale }
+        let c = Vec3.{ y: 1.25 * scale, z: -0.25 * scale }
+        let n = TriangleNormal(a, b, c)
+        assert(math.abs(1.0 - vecLength2(n)) < 1.0e-15)
+        let dirs = [n, vecAdd(Vec3.{  }, n, -1.0), LocalToWorld(n, Vec3.{ x: 1, z: 1.0e-6 }), LocalToWorld(n, Vec3.{ y: 1, z: -1.0e-6 })]
+        for i in 0..9 {
+            for j in 0..(9 - i) {
+                let uv = [(i as f64) / 8.0, (j as f64) / 8.0]
+                let p = TrianglePoint(a, b, c, uv)
+                let err = TriangleError(a, b, c, uv)
+                for d in dirs {
+                    let o = RayOrigin(p, n, d, err)
+                    assert(fieldDot(vecAdd(o, p, -1.0), n) * fieldDot(n, d) > 0.0)
+                    assert(!RayTriangle(o, d, a, b, c).valid)
+                }
+            }
+        }
+    }
+}
+
+test "secondary BVH rays keep a nearby face eight ulps above a translated plane" {
+    let height = 1099511627776.0
+    let gap = (numeric.NextAfterF64(height, height * 2.0) - height) * 8.0
+    let a = Vec3.{ z: height }
+    let b = Vec3.{ x: 1, z: height }
+    let c = Vec3.{ y: 1, z: height }
+    let n = TriangleNormal(a, b, c)
+    let p = [a, b, c, vecAdd(a, n, gap), vecAdd(b, n, gap), vecAdd(c, n, gap)]
+    let faces = [0u32, 1, 2, 3, 4, 5]
+    var nodes: [3]BVHNode
+    var order: [2]u32
+    let used = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(used > 0)
+    let uv = [0.25, 0.25]
+    let hit = TrianglePoint(a, b, c, uv)
+    let o = RayOrigin(hit, n, n, TriangleError(a, b, c, uv))
+    let ray = BVHRay.{ origin: o, direction: n, tMin: 0, tMax: gap }
+    let next = ClosestBVH(p[..], faces[..], nodes[..used], order[..], ray)
+    assert(next.valid && next.face == 1 && next.t > 0 && next.t < gap)
+}
+
+func rayFrameValid(n: Vec3) -> bool {
+    let x = LocalToWorld(n, Vec3.{ x: 1 })
+    let y = LocalToWorld(n, Vec3.{ y: 1 })
+    let z = LocalToWorld(n, Vec3.{ z: 1 })
+    if !rayVectorsClose(vecCross(x, y), z, 2.0e-15) || !rayVectorsClose(z, vecUnit(n), 1.0e-15) {
+        return false
+    }
+    if math.abs(fieldDot(x, y)) > 1.0e-15 || math.abs(fieldDot(x, z)) > 1.0e-15 || math.abs(fieldDot(y, z)) > 1.0e-15 {
+        return false
+    }
+    let d = Vec3.{ x: -4, y: 2, z: 0.5 }
+    return rayVectorsClose(WorldToLocal(n, LocalToWorld(n, d)), d, 1.0e-14) && rayVectorsClose(LocalToWorld(n, WorldToLocal(n, d)), d, 1.0e-14)
+}
+
+test "right handed frames preserve lengths and round trip at both poles" {
+    let d = Vec3.{ x: -2, y: 3, z: 7 }
+    assert(rayVectorsClose(LocalToWorld(Vec3.{  }, d), d, 0))
+    assert(rayVectorsClose(WorldToLocal(Vec3.{  }, d), d, 0))
+    assert(rayVectorsClose(LocalToWorld(Vec3.{ z: 1 }, d), d, 0))
+    assert(rayVectorsClose(LocalToWorld(Vec3.{ z: -1 }, d), Vec3.{ x: -2, y: -3, z: -7 }, 0))
+    assert(rayFrameValid(Vec3.{ x: 1.0e-300, y: -2.0e-300, z: 1.0e-300 }))
+    assert(rayFrameValid(Vec3.{ x: -1.0e300, y: 2.0e300, z: 1.0e300 }))
+    assert(rayFrameValid(Vec3.{ x: 1.0e-15, y: -2.0e-15, z: -1 }))
+    for i in 0..729 {
+        if i == 364 {
+            continue
+        }
+        let n = Vec3.{ x: ((i % 9) as f64) - 4, y: (((i / 9) % 9) as f64) - 4, z: ((i / 81) as f64) - 4 }
+        assert(rayFrameValid(n))
+    }
+}

@@ -1,0 +1,152 @@
+pkg std.selena
+
+import (
+    std.flate
+    std.math as numeric
+    std.wire
+)
+
+func filmWord(data: []u8, offset: usize) -> u32 {
+    var r = wire.NewByteReader(data[offset..offset + 4])
+    return wire.ReadU32BE(&mut r)
+}
+
+// Independently decode the compressed stream with std.flate. Check
+// Adler-32 one byte at a time, including the leading filter per row.
+func filmUnpack(data: []u8, mut raw: []mut u8) -> bool {
+    guard data.len >= 142 && data[..8] == b"\x89PNG\r\n\x1a\n" else {
+        return false
+    }
+    let names = ["IHDR", "gAMA", "cHRM", "sRGB", "IDAT", "IEND"]
+    let sizes = [13usize, 4, 32, 1, data.len - 130, 0]
+    var pos: usize = 8
+    for i in 0..names.len {
+        let size = sizes[i]
+        let crc = pos + 8 + size
+        if filmWord(data, pos) as usize != size || data[pos + 4..pos + 8] != names[i].bytes() || filmWord(data, crc) != wire.Crc32Ieee(data[pos + 4..crc]) {
+            return false
+        }
+        pos = crc + 4
+    }
+    if pos != data.len || filmWord(data, 41) != 45455 || data[101] != 0 || filmWord(data, pos - 4) != 0xae426082 {
+        return false
+    }
+    let stream = data[114..pos - 16]
+    if stream[..2] != b"\x78\x01" {
+        return false
+    }
+    var z: flate.Reader
+    flate.StartRaw(&mut z)
+    let unpacked = flate.Unpack(&mut z, stream[2..stream.len - 4], raw)
+    if unpacked.err != 0 || unpacked.val != raw.len {
+        return false
+    }
+    var a: u32 = 1
+    var b: u32
+    for octet in raw {
+        a = (a + (octet as u32)) % 65521
+        b = (b + a) % 65521
+    }
+    return filmWord(stream, stream.len - 4) == ((b << 16) | a)
+}
+
+test "PNG writes sRGB metadata and clamps linear RGB using the standard transfer function" {
+    let o = FilmOptions.{ depth: 8 }
+    let pixels = [0.0031308f32, 0.18, 0.5, -0.25, 1.0, 2.0]
+    var out: [149]u8
+    out[148] = 37
+    assert(PngSize(2, 1, o) == 148)
+    assert(EncodePng(2, 1, o, pixels[..], out[..]) == 148 && out[148] == 37)
+    let data = out[..148].as_bytes()
+    assert(filmWord(data, 16) == 2 && filmWord(data, 20) == 1 && data[24] == 8 && data[25] == 2)
+    let chroma = [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
+    for i in 0..chroma.len {
+        assert(filmWord(data, 57 + 4 * i) == chroma[i])
+    }
+    var raw: [7]u8
+    assert(filmUnpack(data, raw[..]))
+    let expected = [0u8, 10, 118, 188, 0, 255, 255]
+    assert(raw[..] == expected[..])
+    out[121] ^= 1
+    assert(!filmUnpack(out[..148].as_bytes(), raw[..]))
+}
+
+test "PNG preserves straight alpha and resolves the EXR master in ABGR order" {
+    let o = FilmOptions.{ depth: 16, alpha: true, reverse: true, exposure: 1.0, filmic: true }
+    let pixels = [0.5f32, 0.0, 0.125, 0.5, 0.0, 0.125, 0.0625, 0.03125]
+    var out: [158]u8
+    var raw: [17]u8
+    assert(EncodePng(2, 1, o, pixels[..], out[..]) == 158)
+    assert(out[24] == 16 && out[25] == 6 && filmUnpack(out[..].as_bytes(), raw[..]))
+    // The first red and green channels are 0.75 and 0.1875 after the
+    // shared shoulder. Transparent color in the second pixel survives.
+    let expected = [57725u16, 30815, 0, 32768, 18173, 25465, 35199, 0]
+    var r = wire.NewByteReader(raw[1..].as_bytes())
+    assert(raw[0] == 0)
+    for value in expected {
+        assert(wire.ReadU16BE(&mut r) == value)
+    }
+}
+
+test "PNG stores rows across a DEFLATE block boundary inside a 16-bit channel" {
+    let o = FilmOptions.{ depth: 16, reverse: true }
+    var pixels: [65532]f32
+    var out: [131212]u8
+    var raw: [131066]u8
+    pixels[32765] = 1.0f32
+    pixels[32768] = 0.5f32
+    pixels[65529] = 1.0f32
+    assert(PngSize(10922, 2, o) == out.len)
+    assert(EncodePng(10922, 2, o, pixels[..], out[..]) == out.len)
+    assert(filmUnpack(out[..].as_bytes(), raw[..]))
+    assert(raw[0] == 0 && raw[65533] == 0 && raw[65527] == 255 && raw[65528] == 255)
+    assert(raw[65534] == 188 && raw[65535] == 64)
+    assert(raw[raw.len - 2] == 255 && raw[raw.len - 1] == 255)
+}
+
+test "film transfer follows the sRGB power curve across the display range" {
+    assert(filmSrgb(0.0031308) == 12.92 * 0.0031308)
+    for i in 0..8193 {
+        let x = 0.00313080001 + (1.0 - 0.00313080001) * (i as f64) / 8192.0
+        let y = 1.055 * numeric.ExpF64(numeric.LogF64(x) / 2.4) - 0.055
+        assert(math.abs(filmSrgb(x) - y) < 2.0e-14)
+    }
+}
+
+test "PNG handles fractional exposure, HDR values and straight alpha endpoints" {
+    let o = FilmOptions.{ depth: 8, alpha: true, exposure: -0.5 }
+    let samples = [0.70710677f32, 0.0, 16.0, 2.0, 0.0, 0.0, 0.0, -1.0]
+    var out: [150]u8
+    var raw: [9]u8
+    assert(EncodePng(2, 1, o, samples[..], out[..]) == 150)
+    assert(filmUnpack(out[..].as_bytes(), raw[..]))
+    let expected = [0u8, 188, 0, 255, 255, 0, 0, 0, 0]
+    assert(raw[..] == expected[..])
+}
+
+test "PNG reports exact frame sizes and validates all inputs before writing" {
+    var o = FilmOptions.{ depth: 16, alpha: true }
+    assert(PngSize(1200, 1500, o) == 14402736)
+    o.depth = 8
+    assert(PngSize(1200, 1500, o) == 7202186)
+    assert(PngSize(0, 1, o) == 0 && PngSize(1, 0, o) == 0)
+    assert(PngSize(0x7fffffff, 0x7fffffff, o) == 0 && PngSize(536870911, 1, o) == 0)
+    var pixels: [4]f32
+    var data: [146]u8
+    for i in 0..data.len {
+        data[i] = 91
+    }
+    assert(EncodePng(1, 1, o, pixels[..], data[..145]) == 0)
+    assert(EncodePng(1, 1, o, pixels[..3], data[..]) == 0)
+    pixels[3] = math.f32_from_bits(0x7fc00000)
+    assert(EncodePng(1, 1, o, pixels[..], data[..]) == 0)
+    pixels[3] = 1.0f32
+    o.depth = 12
+    assert(PngSize(1, 1, o) == 0 && EncodePng(1, 1, o, pixels[..], data[..]) == 0)
+    o.depth = 8
+    o.exposure = math.f64_from_bits(0x7ff0000000000000)
+    assert(PngSize(1, 1, o) == 0 && EncodePng(1, 1, o, pixels[..], data[..]) == 0)
+    for x in data {
+        assert(x == 91)
+    }
+}
