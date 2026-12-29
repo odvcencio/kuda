@@ -432,6 +432,45 @@ counterexamples does not establish safety for every input.
 
 ### Verify declarations
 
+#### Prove a rule used by the program
+
+Keep a small decision function and its proof in the same source file.
+For example, a majority must have more votes than the rest of the
+electorate. Two disjoint groups would each fit outside the other.
+
+```kuda
+pkg votes
+
+func Majority(yes: usize, other: usize) -> bool {
+    return yes > other
+}
+
+verify "intersection"(a: usize, outsideA: usize, b: usize, outsideB: usize) {
+    verify.invariant(!Majority(a,outsideA) || !Majority(b,outsideB) ||
+        a > outsideB || b > outsideA, "majorities intersect")
+}
+```
+
+The verifier reads the function's return expression. Give it one to
+eight unsigned parameters with matching widths and a single Boolean
+return. It has a separate parameter scope. Calls inside that expression,
+captured variables, attributes and additional statements are unsupported.
+
+For a formula built from unsigned comparisons, `!`, `&&` and `||`, the
+verifier checks whether any branch can make the formula false. It
+propagates lower bounds along comparisons. A strict comparison raises
+the bound by one. A positive cycle or a bound above a term's maximum
+rules out that branch. Every branch must be ruled out to prove the
+formula. The search allows 32 distinct terms and 64 pending steps per
+path within the block's existing work budget. A limit leaves the proof
+open. A possible assignment counts as a counterexample only after
+the verifier replays the block and observes the same invariant fail.
+
+The example assumes both groups count distinct voters from one fixed
+electorate. The verifier does not infer how the caller collected votes.
+
+#### Check a verification block
+
 A `verify` block states an invariant. For example, this block checks
 that a durable log position never exceeds the appended position.
 

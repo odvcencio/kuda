@@ -221,7 +221,11 @@ func vb_arithmetic(op: str, a: usize, b: usize) -> usize {
     if op == "==" || op == "!=" {
         if vb_same(a,b) { return vb_bool(op == "==") }
         if x.high < y.low || y.high < x.low { return vb_bool(op == "!=") }
-        return 0
+        let ab = vb_logic(VBLe,a,b)
+        let ba = vb_logic(VBLe,b,a)
+        let same = vb_logic(VBAnd,ab,ba)
+        if op == "!=" { return vb_logic(VBNot,same,0) }
+        return same
     }
     if op != ">" && op != ">=" && op != "<" && op != "<=" { return 0 }
     var lhs = a
@@ -230,7 +234,8 @@ func vb_arithmetic(op: str, a: usize, b: usize) -> usize {
     let strict = op == ">" || op == "<"
     if vb_order(lhs,rhs,strict,0) { return vb_bool(true) }
     if vb_order(rhs,lhs,!strict,0) { return vb_bool(false) }
-    return 0
+    if strict { return vb_logic(VBLt,lhs,rhs) }
+    return vb_logic(VBLe,lhs,rhs)
 }
 
 // Reuse the enum checker’s declaration-order transition matrix. State
@@ -412,8 +417,22 @@ func vb_io(src: []u8, n: u32, op: str, a: u32, b: u32, tried: bool) -> usize {
 }
 
 func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
+    if vb_in_call { return 0 }
     let head = lw_first[n]
     let end = lw_last[n]
+    if !tried && fl_sym(head) == g_sym_identifier {
+        let label = fl_text(src,head)
+        if vb_lookup(label) != vb_bound { return 0 }
+        var found = g_ast_decl_count
+        for di in 0..g_ast_decl_count {
+            if ast_kind[di] == AST_DECL_FN && ast_src_eq(src,ast_name_start[di],ast_name_end[di],label) {
+                if found != g_ast_decl_count { return 0 }
+                found = di
+            }
+        }
+        if found != g_ast_decl_count { return vb_predicate(src,n,found,depth) }
+    }
+    if vb_pure { return 0 }
     var a = lw_next[lw_next[head]]
     if a == end { a = 0 }
     var b: u32 = 0
@@ -441,8 +460,10 @@ func vb_call(src: []u8, n: u32, tried: bool, depth: usize) -> usize {
     if base == "verify" && op == "invariant" && !tried && binding == vb_bound {
         if a == 0 || (b != 0 && fl_sym(b) != g_sym_string_lit) { return 0 }
         let test = vb_expr(src,a,depth+1)
-        if vb_terms[test].kind != VBBool { return vb_stop(a,"unproved_condition",false) }
-        if vb_terms[test].low == 0 { return vb_stop(a,"false_invariant",vb_guard_left == 0 || vb_replay) }
+        if vb_terms[test].kind != VBBool {
+            vb_size = 0
+            if vb_replay || !vb_formula(test) || !vb_refute(test,false,0,0,1) { return vb_stop(a,"unproved_condition",false) }
+        } else if vb_terms[test].low == 0 { return vb_stop(a,"false_invariant",vb_guard_left == 0 || vb_replay) }
         vb_good += 1
         return vb_fixed(VBEffect,0)
     }
@@ -511,6 +532,11 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     if fl_text(src,n) == "true" { return vb_bool(true) }
     if fl_text(src,n) == "false" { return vb_bool(false) }
     if kind == g_sym_identifier {
+        if vb_arity > 0 {
+            let label = fl_text(src,n)
+            for j in 0..vb_arity { if vb_formals[j].name == label { return vb_formals[j].value } }
+            return 0
+        }
         let index = vb_lookup(fl_text(src,n))
         if index != vb_bound { return vb_names[index].value }
         return 0
@@ -521,7 +547,8 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
     }
     if kind == g_vs_unary_expr && fl_text(src,first) == "!" {
         let arg = vb_expr(src,last,depth+1)
-        if vb_terms[arg].kind != VBBool { return 0 }
+        if !vb_formula(arg) { return 0 }
+        if vb_terms[arg].kind != VBBool { return vb_logic(VBNot,arg,0) }
         return vb_bool(vb_terms[arg].low == 0)
     }
     if kind == fl_binary {
@@ -529,17 +556,25 @@ func vb_expr(src: []u8, n: u32, depth: usize) -> usize {
         if left == 0 { return 0 }
         let op = fl_text(src,lw_next[first])
         if op == "&&" || op == "||" {
-            if vb_terms[left].kind != VBBool { return 0 }
-            if (op == "&&" && vb_terms[left].low == 0) || (op == "||" && vb_terms[left].low == 1) { return left }
+            if !vb_formula(left) { return 0 }
+            let known = vb_terms[left].kind == VBBool
+            if known && ((op == "&&" && vb_terms[left].low == 0) || (op == "||" && vb_terms[left].low == 1)) { return left }
+            // A symbolic short-circuit must not execute conditional effects.
+            let saved = vb_pure
+            if !known { vb_pure = true }
             let second = vb_expr(src,last,depth+1)
-            if vb_terms[second].kind != VBBool { return 0 }
-            return second
+            vb_pure = saved
+            if !vb_formula(second) { return 0 }
+            if known { return second }
+            if op == "&&" { return vb_logic(VBAnd,left,second) }
+            return vb_logic(VBOr,left,second)
         }
         let right = vb_expr(src,last,depth+1)
         return vb_arithmetic(op,left,right)
     }
     if kind == g_vs_try && fl_sym(first) == g_vs_call_expr { return vb_call(src,first,true,depth+1) }
     if kind == g_vs_call_expr { return vb_call(src,n,false,depth+1) }
+    if vb_in_call { return 0 }
     if kind == g_ssym_field_expr && fl_sym(first) == g_sym_identifier {
         let name = fl_text(src,first)
         let i = vb_lookup(name)
@@ -667,6 +702,9 @@ func vb_body(src: []u8, body: u32) -> bool {
 
 func vb_evaluate(src: []u8, n: u32, concrete: bool) {
     vb_replay = concrete
+    vb_in_call = false
+    vb_arity = 0
+    vb_pure = false
     vb_parameters = 0
     vb_bound = 0
     vb_graph = 0
@@ -766,11 +804,16 @@ func vb_witness(src: []u8, n: u32, site: u32, arity: usize) -> usize {
             vb_sample[j] = 0
         }
     }
+    if vb_has_model {
+        for j in 0..arity { vb_sample[j] = vb_model[j] }
+        if vb_trial(src,n,site,arity) { return arity }
+    }
     return 0
 }
 
 func vb_block(src: []u8, n: u32) {
     if vb_count == vb_results.len { g_vf_overflow = true; return }
+    vb_has_model = false
     vb_evaluate(src,n,false)
     let proved = vb_good
     let site = vb_site
