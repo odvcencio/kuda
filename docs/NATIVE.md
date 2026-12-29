@@ -64,6 +64,12 @@ bytes and four mask bytes in network order. This requires UDP bind
 permission. `os.random` fills a nonempty byte slice using Windows system
 randomness. Check its boolean result before using the bytes.
 
+On Windows call `window.paste_text` with a mutable byte slice only when
+the user chooses Paste. This requires `/window:rw` and a focused window.
+The result is the number of UTF-8 bytes copied, excluding the terminator.
+It returns zero for empty or unavailable text, invalid UTF-16, an inactive
+window or a buffer too small for the entire text. Other targets return zero.
+
 Use `--platform=ios-simulator/arm64` or `--platform=ios/arm64` for a
 UIKit executable. Include it in an app bundle with the matching
 Info.plist and sign the bundle for the chosen destination. See
