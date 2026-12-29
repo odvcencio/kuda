@@ -1,0 +1,129 @@
+pkg selena_compiler
+
+// Internal and public definitions use typed Selena. Keep operation order
+// in sync with std.selena's f64 implementation in geometry/rayframe.kd.
+func rayFrameFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> bool {
+    let defs = ["""
+        selRayMaxAbs(v: vec3) -> float {
+            let a = abs(v)
+            return max(a.x,max(a.y,a.z))
+        }
+        """, """
+        selRayScaled(v: vec3) -> vec3 {
+            let s = selRayMaxAbs(v)
+            if s == 0.0 { return vec3(0.0) }
+            return v/s
+        }
+        """, """
+        selRayUnit(v: vec3) -> vec3 {
+            let scaled = selRayScaled(v)
+            if dot(scaled,scaled) == 0.0 { return vec3(0.0) }
+            return normalize(scaled)
+        }
+        """, """
+        trianglePoint(a: vec3, b: vec3, c: vec3, uv: vec2) -> vec3 {
+            return a+(uv.x*(b-a)+uv.y*(c-a))
+        }
+        """, """
+        triangleNormal(a: vec3, b: vec3, c: vec3) -> vec3 {
+            let ab = selRayScaled(b-a)
+            let ac = selRayScaled(c-a)
+            return selRayUnit(cross(ab,ac))
+        }
+        """, """
+        triangleError(a: vec3, b: vec3, c: vec3, uv: vec2) -> vec3 {
+            let e = 0.00000011920928955078125
+            let ab = abs(b-a)
+            let ac = abs(c-a)
+            let extent = selRayMaxAbs(max(ab,max(ac,abs(b-c))))
+            let pad = (2.0*e)*extent
+            let weight = (3.0*e)*abs(uv)
+            return (e*abs(a)+vec3(pad))+(weight.x*ab+weight.y*ac)
+        }
+        """, """
+        selRayStep(p: float, side: float, distance: float) -> float {
+            if side == 0.0 { return p }
+            let x = p+side*distance
+            let magnitude = floatBits(abs(x))
+            // The smallest normal survives flush-to-zero. Stay finite
+            // at the largest value and round outward on either sign.
+            if magnitude < 8388608u { return sign(side)*bitsFloat(8388608u) }
+            if sign(x) == sign(side) {
+                return sign(x)*bitsFloat(min(magnitude+1u,2139095039u))
+            }
+            if magnitude == 8388608u { return 0.0 }
+            return sign(x)*bitsFloat(magnitude-1u)
+        }
+        """, """
+        rayOrigin(p: vec3, normal: vec3, outgoing: vec3, error: vec3) -> vec3 {
+            var n = selRayScaled(normal)
+            let squared = dot(n,n)
+            if squared == 0.0 { return p }
+            if dot(n,selRayScaled(outgoing)) < 0.0 { n = -n }
+            let distance = dot(abs(n),abs(error))/squared
+            return vec3(selRayStep(p.x,n.x,distance),selRayStep(p.y,n.y,distance),selRayStep(p.z,n.z,distance))
+        }
+        """, """
+        selRayTangent(n: vec3) -> vec3 {
+            let k = n.x/(1.0+abs(n.z))
+            var z = -n.x
+            if n.z < 0.0 { z = n.x }
+            return vec3(1.0-k*n.x,-k*n.y,z)
+        }
+        """, """
+        localToWorld(n: vec3, d: vec3) -> vec3 {
+            let z = selRayUnit(n)
+            if dot(z,z) == 0.0 { return d }
+            let x = selRayTangent(z)
+            let y = cross(z,x)
+            return d.x*x+d.y*y+d.z*z
+        }
+        """, """
+        worldToLocal(n: vec3, d: vec3) -> vec3 {
+            let z = selRayUnit(n)
+            if dot(z,z) == 0.0 { return d }
+            let x = selRayTangent(z)
+            let y = cross(z,x)
+            return vec3(dot(x,d),dot(y,d),dot(z,d))
+        }
+        """]
+    let selected = librarySelection(scope, defs[..])
+    for i in 0..defs.len {
+        if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func rayFrameChecks() -> bool {
+    let shader = """
+        compute {
+            @group(0) @binding(0) storage read_write result: []vec4;
+            fn bounce(uv: vec2) -> vec3 {
+                let a = vec3(1.0,0.0,0.0)
+                let b = vec3(0.0,1.0,0.0)
+                let c = vec3(0.0,0.0,1.0)
+                let n = triangleNormal(a,b,c)
+                let d = localToWorld(n,worldToLocal(n,a))
+                return rayOrigin(trianglePoint(a,b,c,uv),n,d,triangleError(a,b,c,uv))
+            }
+            @workgroup(1) kernel sampleRay(g: global_invocation_id) {
+                result[g.x] = vec4(bounce(vec2(0.25)),1.0);
+            }
+        }
+        """
+    var output: ShaderOutput
+    if !Compile(shader, "", &mut output) {
+        return false
+    }
+    let w = str.from_bytes(output.computeWGSL[..output.computeBytes].as_bytes())
+    let m = str.from_bytes(output.computeMetal[..output.kernelBytes].as_bytes())
+    if !str.contains(w, "bitcast<u32>(") || !str.contains(w, "bitcast<f32>(") || !str.contains(m, "as_type<uint>(") || !str.contains(m, "as_type<float>(") {
+        return false
+    }
+    let one = "material X { surface(g) -> color { return localToWorld(vec3(0,0,-1),vec3(g.uv,1.0)) } }"
+    let own = "fn rayOrigin(a: vec3) -> vec3 { return a } material X { surface(g) -> color { return rayOrigin(vec3(0)) } }"
+    let wrong = "material X { surface(g) -> color { return triangleError(vec3(0),vec3(1),vec3(2),0.5) } }"
+    return sample(one, false, 4096, "fn selRayTangent(", "selRayStep") && sample(own, true, 4096, "float3 rayOrigin(", "selRayScaled") && sample(wrong, false, 4096, "", "")
+}
