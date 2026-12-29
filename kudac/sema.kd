@@ -1257,6 +1257,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
     sema_branch_sp = 0
     sema_arm_log_len = 0
     sema_merge_log_len = 0
+    sema_break_log_len = 0
     sema_initial = ChildSpan.{ sym: 0, st: 0, en: 0 }
     sema_expected = ChildSpan.{ sym: 0, st: 0, en: 0 }
     sema_pending = 0
@@ -1387,14 +1388,7 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
             sema_cond_depth += 1
         }
         if sym == sema_break_sym && sema_branch_sp > 0 {
-            var k = sema_branch_sp
-            while k > 0 {
-                k -= 1
-                if sema_branch_is_loop[k] {
-                    sema_arm_broke[k] = true
-                    break
-                }
-            }
+            sema_break_record(walk_start())
         }
         if (sym == sema_return_sym || sym == sema_fail_sym) && sema_branch_sp > 0 {
             let top = sema_branch_sp - 1
@@ -2212,6 +2206,8 @@ var sema_arm_broke: [SEMA_MAX_BRANCH]bool
 
 var sema_branch_is_loop: [SEMA_MAX_BRANCH]bool
 
+var sema_branch_break_mark: [SEMA_MAX_BRANCH]usize
+
 var sema_arm_log: [SEMA_MAX_LOG]SemaStateSnap
 
 var sema_arm_log_len: usize
@@ -2219,6 +2215,10 @@ var sema_arm_log_len: usize
 var sema_merge_log: [SEMA_MAX_LOG]SemaStateSnap
 
 var sema_merge_log_len: usize
+
+var sema_break_log: [SEMA_MAX_LOG]SemaStateSnap
+
+var sema_break_log_len: usize
 
 var sema_var_init_nd: u32
 
@@ -2439,6 +2439,7 @@ func sema_branch_push(at: u32, is_loop: bool) {
     sema_arm_returned[sema_branch_sp] = false
     sema_arm_broke[sema_branch_sp] = false
     sema_branch_is_loop[sema_branch_sp] = is_loop
+    sema_branch_break_mark[sema_branch_sp] = sema_break_log_len
     sema_branch_sp += 1
 }
 
@@ -2477,7 +2478,7 @@ func sema_arm_finish() {
     }
     let top = sema_branch_sp - 1
     let mark = sema_arm_cur_mark[top]
-    let skip_merge = sema_arm_returned[top] && !sema_arm_broke[top]
+    let skip_merge = sema_arm_returned[top]
     for i in mark..sema_arm_log_len {
         let slot = sema_arm_log[i].slot
         if slot >= sema_call_local_count {
@@ -2497,6 +2498,64 @@ func sema_arm_finish() {
     sema_arm_returned[top] = false
 }
 
+func sema_break_record(at: u32) {
+    var k = sema_branch_sp
+    while k > 0 {
+        k -= 1
+        if !sema_branch_is_loop[k] {
+            continue
+        }
+        sema_arm_broke[k] = true
+        let mark = sema_arm_cur_mark[k]
+        let bstart = sema_break_log_len
+        for i in mark..sema_arm_log_len {
+            let slot = sema_arm_log[i].slot
+            if slot >= sema_call_local_count {
+                continue
+            }
+            var seen = false
+            for j in bstart..sema_break_log_len {
+                if sema_break_log[j].slot == slot {
+                    seen = true
+                    break
+                }
+            }
+            if seen {
+                continue
+            }
+            if sema_break_log_len >= SEMA_MAX_LOG {
+                sema_full(FULL_NEST, SEMA_MAX_LOG, at)
+                return
+            }
+            sema_break_log[sema_break_log_len] = sema_snap_local(slot)
+            sema_break_log_len += 1
+        }
+        break
+    }
+}
+
+func sema_merge_snap(snap: SemaStateSnap) {
+    let slot = snap.slot
+    if slot >= sema_call_local_count {
+        return
+    }
+    let at = sema_call_locals[slot].st
+    if sema_branch_sp > 0 {
+        sema_arm_touch(slot, at)
+    }
+    if snap.origin != SEMA_ORIGIN_NONE && (sema_local_origin[slot] == SEMA_ORIGIN_NONE || snap.origin_depth > sema_local_origin_depth[slot]) {
+        sema_local_origin[slot] = snap.origin
+        sema_local_origin_depth[slot] = snap.origin_depth
+    }
+    if snap.is_mut {
+        sema_borrow_mut[slot] = true
+    }
+    let cnt = snap.cnt as usize
+    for k in 0..cnt {
+        sema_borrow_add(slot, snap.targets[k], at)
+    }
+}
+
 func sema_branch_pop() {
     guard sema_branch_sp > 0 else {
         return
@@ -2508,28 +2567,17 @@ func sema_branch_pop() {
     // so parent snapshots are preserved instead of truncated.
     sema_arm_log_len = sema_branch_arm_mark[sema_branch_sp]
     for i in merge_mark..merge_end {
-        let snap = sema_merge_log[i]
-        let slot = snap.slot
-        if slot >= sema_call_local_count {
-            continue
-        }
-        let at = sema_call_locals[slot].st
-        if sema_branch_sp > 0 {
-            sema_arm_touch(slot, at)
-        }
-        if snap.origin != SEMA_ORIGIN_NONE && (sema_local_origin[slot] == SEMA_ORIGIN_NONE || snap.origin_depth > sema_local_origin_depth[slot]) {
-            sema_local_origin[slot] = snap.origin
-            sema_local_origin_depth[slot] = snap.origin_depth
-        }
-        if snap.is_mut {
-            sema_borrow_mut[slot] = true
-        }
-        let cnt = snap.cnt as usize
-        for k in 0..cnt {
-            sema_borrow_add(slot, snap.targets[k], at)
-        }
+        sema_merge_snap(sema_merge_log[i])
     }
     sema_merge_log_len = merge_mark
+    if sema_branch_is_loop[sema_branch_sp] {
+        let break_mark = sema_branch_break_mark[sema_branch_sp]
+        let break_end = sema_break_log_len
+        for i in break_mark..break_end {
+            sema_merge_snap(sema_break_log[i])
+        }
+        sema_break_log_len = break_mark
+    }
 }
 
 func sema_skip_bracket(src: []u8, start: u32, end: u32) -> u32 {
