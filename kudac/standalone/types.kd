@@ -110,6 +110,10 @@ var negatedAt: usize
 var savedLimit: usize
 
 func signed(t: usize) -> bool {
+    if types[t].kind == Enum {
+        let rep = types[t].elem
+        return rep >= I8 && rep <= I64
+    }
     return t >= I8 && t <= I64
 }
 
@@ -206,17 +210,42 @@ func compound(kind: usize, held: usize, n: usize) -> usize {
     if kind == View {
         types[id].size = 16
     }
+    if kind == Array || kind == Optional {
+        types[id].alignment = 0
+        if types[base].alignment != 0 {
+            completeType(id)
+        }
+    }
+    if kind == Result {
+        types[id].size = 8 + align(types[base].size, 8)
+    }
+    return id
+}
+
+// A slice or reference needs only its element's identity. Size by-value
+// wrappers once the record they contain has a complete layout.
+func completeType(id: usize) {
+    if id == 0 || types[id].alignment != 0 {
+        return
+    }
+    let kind = types[id].kind
+    if kind == Record {
+        layout(types[id].decl, id)
+        return
+    }
+    let base = types[id].elem
+    completeType(base)
     if kind == Array {
+        let n = types[id].length
         if n > 0x60000000 || (n > 0 && types[base].size > 0x60000000 / n) {
             problem("KD2907 type is larger than the target layout range")
         }
         types[id].size = n * types[base].size
         types[id].alignment = types[base].alignment
-    }
-    if kind == Result || kind == Optional {
+    } else {
         types[id].size = 8 + align(types[base].size, 8)
+        types[id].alignment = 8
     }
-    return id
 }
 
 // A pointer from a cast such as `(&x) as *u8` covers the value that it was
@@ -383,17 +412,21 @@ func numberCore(s: str, want: usize, convert: bool) -> usize {
     var base: usize = 10
     var over = false
     decimalScale = 0
-    if b.len >= 2 && b[0] == 48 && b[1] == 120 {
+    if s.starts_with("0x") {
         base = 16
-        p = 2
-    }
-    if b.len >= 3 && b[0] == 48 && b[1] == 98 && (b[2] == 48 || b[2] == 49) {
+    } else if s.starts_with("0b") {
         base = 2
-        p = 2
-    }
-    if s.starts_with("0o") {
+    } else if s.starts_with("0o") {
         base = 8
+    }
+    if base != 10 {
         p = 2
+        while p < b.len && b[p] == ByteUnderscore {
+            p += 1
+        }
+        if p == b.len || digit(b[p]) >= base {
+            problem("KD1001 expected a digit after the base prefix")
+        }
     }
     while p < b.len {
         let c = b[p]
@@ -506,18 +539,24 @@ func qualified(ns: usize, name: str) -> usize {
 }
 
 func readType() -> usize {
+    let t = readTypeName()
+    completeType(t)
+    return t
+}
+
+func readTypeName() -> usize {
     if take("?") {
-        return compound(Optional, readType(), 0)
+        return compound(Optional, readTypeName(), 0)
     }
     if take("&") || take("*") {
         // The length of a reference type is 1 for `&mut T` and 0 for `&T`.
         let writes = take("mut")
-        return refType(readType(), writes)
+        return refType(readTypeName(), writes)
     }
     if take("[") {
         if take("]") {
             let writes = take("mut")
-            return sliceType(readType(), writes)
+            return sliceType(readTypeName(), writes)
         }
         let at = pos
         usedParameter = false
@@ -526,11 +565,11 @@ func readType() -> usize {
             errorAt(at, "KD2902 the array length is 0 for these const parameters")
         }
         need("]")
-        return compound(Array, readType(), length)
+        return compound(Array, readTypeName(), length)
     }
     if take("chan") {
         need("<")
-        let t = readType()
+        let t = readTypeName()
         closeTypes()
         return compound(Channel, t, 0)
     }
@@ -573,11 +612,7 @@ func readType() -> usize {
     if decls[d].start != 0 {
         return recordType(d)
     }
-    let t = decls[d].ty
-    if types[t].alignment == 0 {
-        layout(d, t)
-    }
-    return t
+    return decls[d].ty
 }
 
 func layout(d: usize, t: usize) {
@@ -588,8 +623,10 @@ func layout(d: usize, t: usize) {
     let old = namespace
     namespace = decls[d].ns
     pos = decls[d].body + 1
-    types[t].alignment = 1
-    types[t].size = 0
+    if types[t].first == members.len {
+        errorAt(decls[d].name, "KD2504 recursive struct layout")
+    }
+    types[t].first = members.len
     let end = partner(pos - 1)
     var fields: usize = 0
     var names: [256]usize

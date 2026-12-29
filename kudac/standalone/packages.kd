@@ -159,6 +159,30 @@ func loadSource(path: str) uses /fs:rw {
     registerUnit(path, start, filled, false)
 }
 
+var packageOrder: [256]usize
+
+var codecBindings: [8192]kudac.CodecBinding
+
+// Import aliases are file-local. Use the same file order as checkInputs.
+func codecImports(ns: usize, raw: []u8) {
+    var n: usize = 0
+    var file: usize = 0
+    for u in 1..unitCount + 1 {
+        if trusted[u] || module[u] != ns {
+            continue
+        }
+        var edge = importHead[u]
+        while edge != 0 {
+            let binding = imported[edge]
+            codecBindings[n] = kudac.CodecBinding.{ file: file, alias: binding.name, target: binding.target }
+            n += 1
+            edge = binding.next
+        }
+        file += 1
+    }
+    kudac.BindCodecs(raw, codecBindings[..n])
+}
+
 // The semantic pass must see sibling declarations, including forward
 // references in imports. Check the exact loaded bytes once per package.
 func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -168,8 +192,9 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let split = image.len / 2
     let snapshot = image[pc..split]
     let scratch = image[split..image.len]
-    for ns in 1..npkg + 1 {
-        if rootChecked && ns == root {
+    for step in 0..npkg {
+        let ns = packageOrder[step]
+        if checking && ns == root {
             continue
         }
         var n: usize = 0
@@ -202,17 +227,25 @@ func checkInputs() -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
             checkEnds[n] = end
             n += 1
         }
-        if checking {
-            // Report the first package with a problem, in the form of the checker.
-            if n > 0 && kudac.CheckPackageIn("check", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], checkJson, scratch) != 0 {
-                return false
-            }
+        if n == 0 {
             continue
         }
-        kudac.CheckTests(testing && ns == root)
-        if n > 0 && kudac.CheckPackageIn("preflight", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], false, scratch) != 0 {
-            eprintln("package check failed for {}", tokens[packages[ns]].word)
-            valid = false
+        codecImports(ns, snapshot[..end])
+        if checking {
+            // Report the first package with a problem, in the form of the checker.
+            if kudac.CheckPackageIn("check", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], checkJson, scratch) != 0 {
+                return false
+            }
+        } else {
+            kudac.CheckTests(testing && ns == root)
+            if kudac.CheckPackageIn("preflight", snapshot[0..end], checkFiles[0..n], checkEnds[0..n], false, scratch) != 0 {
+                eprintln("package check failed for {}", tokens[packages[ns]].word)
+                valid = false
+                continue
+            }
+        }
+        if ns != root && !kudac.ExportCodecs(ns, scratch[..kudac.ASILength()]) {
+            full(packages[ns], decls.len, "imported codec signatures")
         }
     }
     accepted = valid
@@ -752,6 +785,7 @@ func sourceOrder() {
             errorAt(packages[root], "KD5001 circular package imports")
         }
         done[next] = true
+        packageOrder[step] = next
         for u in 1..unitCount + 1 {
             var edge = importHead[u]
             while edge != 0 {

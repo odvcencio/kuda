@@ -309,7 +309,7 @@ func SampleFromWire(data: []u8) -> Sample ! wire.WireErr
 
 Writers return a slice of `out` or fail with `Short` if it is too small.
 Handle each codec result, propagate it with `?`, or explicitly bind it
-with `let _ =`. A bare call reports `KD3203`.
+with `let _ =`. Discarding a call reports `KD3203`, even inside parentheses.
 Readers consume exactly one value. Keep the input alive for borrowed
 `str` and `[]u8` fields, which require UTF-8 in all three formats.
 Escaped strings and joined XML text use 64 KiB of static scratch per
@@ -319,7 +319,8 @@ calls, larger strings or retained values, use `SampleFromJsonInto(data, scratch)
 or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
 `mut scratch: []mut u8`. Give each branch its own scratch. The checker
 reports `KD3002` if the input overlaps scratch or a returned view relies
-on local storage.
+on local storage. Converting a borrowed string to `.bytes()` keeps that
+borrow. These checks also apply to package-qualified decoders.
 
 - JSON rejects unknown, duplicate and missing required keys. `@json("name")`
   renames a key. `@json(omitempty)` omits false, zero, empty text and absent
@@ -331,8 +332,8 @@ on local storage.
   Scalar elements join ordinary text and CDATA, ignore comments and reject
   nested elements. Only ordinary text expands character references.
 - `@json(skip)` and `@xml(skip)` exclude a field from that codec. Skipped
-  and omitted fields need a valid zero value (`KD2018`). For example, an
-  optional enum can be absent even when the enum has no zero variant.
+  and omitted fields need a valid zero value (`KD2018`). A skipped optional
+  starts as `none`, even if its payload is a reference or an enum with data.
   Nested records need the same derive. Plain enums require distinct tags
   that fit the declared representation.
 - Wire packs fields in order without padding. Numbers default to little

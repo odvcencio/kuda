@@ -300,6 +300,17 @@ func checkWireWidth(d: usize) {
     }
 }
 
+func fieldCodecs(mask: u32, f: CodecField) -> u32 {
+    var codecs = mask
+    if f.skipJson {
+        codecs &= ~DeriveJson
+    }
+    if f.skipXml {
+        codecs &= ~DeriveXml
+    }
+    return codecs
+}
+
 func deriveRecord(d: usize) {
     pos = decls[d].name
     if decls[d].start != 0 {
@@ -313,18 +324,13 @@ func deriveRecord(d: usize) {
         let m = types[t].first + i
         let f = codecField(m)
         let at = members[m].name
-        var codecs = mask
-        if f.skipJson {
-            codecs &= ~DeriveJson
-        }
-        if f.skipXml {
-            codecs &= ~DeriveXml
-        }
-        if (codecs != mask || f.omit) && !codecLayouts[members[m].ty].zero {
+        let codecs = fieldCodecs(mask, f)
+        let ty = members[m].ty
+        if (codecs != mask || f.omit) && types[ty].kind != Optional && !codecLayouts[ty].zero {
             errorAt(at, "KD2018 omitted field has no zero value")
         }
         if codecs != 0 {
-            checkCodecField(at, members[m].ty, codecs, f.attr)
+            checkCodecField(at, ty, codecs, f.attr)
         }
         for j in 0..i {
             let prior = codecFields[j]
@@ -405,19 +411,12 @@ func deriveRecords() {
     }
 }
 
-func codecBase(t: usize) -> usize {
-    if types[t].kind == Enum {
-        return types[t].elem
-    }
-    return t
-}
-
 func wireSuffix(t: usize, big: bool) -> str {
     if view(t) {
         return "Bytes"
     }
     var prefix = "U"
-    if signed(codecBase(t)) {
+    if signed(t) {
         prefix = "I"
     } else if floating(t) {
         prefix = "F"
@@ -438,7 +437,7 @@ func deriveEnum(t: usize, expr: str, failure: str) -> bool {
     let d = types[t].decl
     let start = decls[d].body
     var i = start + 1
-    let rep = codecBase(t)
+    let rep = types[t].elem
     if rep < Byte || rep > I64 || i == partner(start) {
         unsupportedField(start)
     }
@@ -507,7 +506,7 @@ func scalarName(t: usize) -> str {
     if floating(t) {
         return "F64"
     }
-    if signed(codecBase(t)) {
+    if signed(t) {
         return "I64"
     }
     return "U64"
@@ -535,10 +534,9 @@ func nonempty(t: usize, expr: str) -> str {
 func writeScalar(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: bool) {
     var value = expr
     if types[t].kind == Enum {
-        let base = codecBase(t)
         value = join(expr, " as u64", "")
-        if signed(base) {
-            value = join(expr, " as ", join(typeName(base), " as i64", ""))
+        if signed(t) {
+            value = join(expr, " as i64", "")
         }
         let failure = match codec {
             DeriveJson => "json.JsonWriteErr.Unbalanced",
@@ -556,7 +554,7 @@ func writeScalar(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: boo
         } else if t == Bool {
             value = join(expr, " as u8", "")
         } else if types[t].kind == Enum {
-            value = join(expr, " as ", typeName(codecBase(t)))
+            value = join(expr, " as ", typeName(types[t].elem))
         }
         deriveParts("guard wire.Write", wireSuffix(t, big), "(w, ")
         deriveParts(value, ") else { fail wire.WireErr.Short }", "\n")
@@ -565,7 +563,7 @@ func writeScalar(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: boo
     var kind = scalarName(t)
     if t == F32 {
         value = join(expr, " as f64", "")
-    } else if signed(t) && t != I64 {
+    } else if t >= I8 && t < I64 {
         value = join(expr, " as i64", "")
     } else if t >= Byte && t < U64 {
         value = join(expr, " as u64", "")
@@ -737,7 +735,7 @@ func readScalar(t: usize, codec: u32, dest: str, raw: str, big: bool) {
         deriveParts("json.Decode(", raw, ", scratch, used)?\n")
     } else if t == Bool {
         deriveParts("json.ReadBool(", raw, ", 0)?.val\n")
-    } else if signed(codecBase(t)) {
+    } else if signed(t) {
         deriveParts("json.ParseI64(", raw, ")?\n")
     } else if floating(t) {
         deriveParts("json.ReadF64(", raw, ")?\n")
@@ -925,19 +923,17 @@ func checkCodecLayout(t: usize, at: usize, depth: usize) {
         shape.zero = true
         for m in types[t].first..types[t].first + types[t].fields {
             let child = members[m].ty
+            var mask = derives[types[t].decl]
+            if fieldAttrs[m] != members[m].name {
+                mask = fieldCodecs(mask, codecField(m))
+            }
+            // An omitted optional is absent. Its payload needs no codec.
+            if mask == 0 && types[child].kind == Optional {
+                continue
+            }
             checkCodecLayout(child, members[m].name, depth + 1)
             shape.zero = shape.zero && codecLayouts[child].zero
-            var text = codecLayouts[child].text
-            if text != 0 && fieldAttrs[m] != members[m].name {
-                let f = codecField(m)
-                if f.skipJson {
-                    text &= ~DeriveJson
-                }
-                if f.skipXml {
-                    text &= ~DeriveXml
-                }
-            }
-            shape.text |= text
+            shape.text |= codecLayouts[child].text & mask
         }
     }
     codecLayouts[t] = shape
