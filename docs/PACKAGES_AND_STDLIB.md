@@ -130,9 +130,17 @@ result keeps every exterior point. When needed, it inserts a guard one
 frame on either side, rounded to the nearest value unit. An empty base
 uses `fallback`. No guard follows the inclusive final frame.
 
-Both operations return `none` on invalid data or insufficient space.
+For several gestures, simplify each one separately. Concatenate the
+results in frame order and pass the index of each first point to
+`keyframes.OverlayMany(base, points, starts, fallback, final, dst)`.
+For example, `starts = [0, 3]` with five points replaces two intervals.
+The first uses points 0 through 2 and the second uses points 3 and 4.
+The lane between the gestures keeps its original points. A gap of one
+frame gets one guard sampled from the original lane.
+
+All three operations return `none` on invalid data or insufficient space.
 Supply separate slices. Discard partial scratch output if simplification
-fails. Overlay checks capacity before writing anything.
+fails. Both overlay operations check capacity before writing anything.
 
 ### Build a list, look up names and format a line
 
