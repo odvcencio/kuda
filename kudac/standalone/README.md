@@ -67,7 +67,7 @@ pkg maps
 
 func residual(dst: []mut f32, delta: []f32) {
     par for i in 0..dst.len {
-        dst[i] = dst[i] + delta[i]
+        dst[i] += delta[i]
     }
 }
 ```
@@ -86,7 +86,9 @@ Use one to sixteen `f32` or `u16` slices with exactly one mutable slice. Each fu
 must contain one `par for` from zero up to the mutable slice's exclusive
 length and one assignment to its current element. The expression may read
 the same index of any slice, including the destination. Combine those reads
-with parentheses and `+`, `-`, `*` or `/`. Operators round individually to
+with parentheses and `+`, `-`, `*` or `/`. For an `f32` destination, `+=`,
+`-=`, `*=` and `/=` produce the same PTX as the expanded assignments.
+Operators round individually to
 nearest, ties to even. Expressions can have up to 32 levels, including
 parentheses and the leaf read. Other statements, attributes, types and
 index expressions fail the build. A failed build preserves the previous
