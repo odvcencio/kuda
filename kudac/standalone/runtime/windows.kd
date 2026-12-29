@@ -1014,3 +1014,142 @@ func window_flip() -> bool {
 func window_finish() {
     if graphicsContext != 0 { glFinish() }
 }
+
+// The driver owns submitted WAVEHDRs until WHDR_INQUEUE clears. Keep both
+// headers and samples at stable addresses. Never retain application slices.
+extern "windows" func waveOutOpen(out: usize, device: usize, format: usize, callback: usize, instance: usize, flags: usize) -> usize
+extern "windows" func waveOutPrepareHeader(device: usize, header: usize, size: usize) -> usize
+extern "windows" func waveOutWrite(device: usize, header: usize, size: usize) -> usize
+extern "windows" func waveOutReset(device: usize) -> usize
+extern "windows" func waveOutUnprepareHeader(device: usize, header: usize, size: usize) -> usize
+extern "windows" func waveOutClose(device: usize) -> usize
+
+var winDevice: usize
+var winBlocks: usize
+var winSamples: usize
+var winNext: usize
+var winHeaders: [8][6]usize
+var winPCM: [8][4096]i16
+
+func stereo16(mut format: []mut u32, rate: usize) {
+    format[0] = 0x00020001
+    format[1] = rate as u32
+    format[2] = (rate*4) as u32
+    format[3] = 0x00100004
+    format[4] = 0
+}
+
+func audio_open(rate: usize, frames: usize, count: usize) -> bool {
+    if winDevice != 0 || rate < 8000 || rate > 192000 || frames == 0 || frames > 2048 || count < 2 || count > winHeaders.len { return false }
+    var format: [5]u32
+    stereo16(format[..],rate)
+    var device = 0usize
+    if (waveOutOpen((&device) as usize,0xffffffff,(&format[0]) as usize,0,0,0) as u32) != 0 { return false }
+    winDevice = device
+    winSamples = frames*2
+    for i in 0..count {
+        for j in 0..6 { winHeaders[i][j] = 0 }
+        winHeaders[i][0] = (&winPCM[i][0]) as usize
+        winHeaders[i][1] = winSamples*2
+        if (waveOutPrepareHeader(device,(&winHeaders[i][0]) as usize,48) as u32) != 0 {
+            audio_close()
+            return false
+        }
+        winBlocks += 1
+    }
+    return true
+}
+
+func audio_queued() -> usize {
+    var count = 0usize
+    for i in 0..winBlocks {
+        if (winHeaders[i][3] & 16) != 0 { count += 1 }
+    }
+    return count
+}
+
+// Nonblocking. The caller chooses how far ahead to render.
+func audio_write(pcm: []i16) -> bool {
+    if winDevice == 0 || pcm.len != winSamples || (winHeaders[winNext][3] & 16) != 0 { return false }
+    for j in 0..winSamples { winPCM[winNext][j] = pcm[j] }
+    if (waveOutWrite(winDevice,(&winHeaders[winNext][0]) as usize,48) as u32) != 0 { return false }
+    winNext = (winNext+1)%winBlocks
+    return true
+}
+
+func audio_reset() {
+    if winDevice != 0 { waveOutReset(winDevice) }
+    winNext = 0
+}
+
+func audio_close() {
+    if winDevice == 0 { return }
+    audio_reset()
+    for i in 0..winBlocks { waveOutUnprepareHeader(winDevice,(&winHeaders[i][0]) as usize,48) }
+    waveOutClose(winDevice)
+    winDevice = 0
+    winBlocks = 0
+    winSamples = 0
+}
+
+// Synchronous ACM streams have no callback or background access to buffers.
+// Two independent bit reservoirs allow an application to overlap tracks.
+extern "windows" func acmStreamOpen(out: usize, driver: usize, src: usize, dst: usize, filter: usize, callback: usize, instance: usize, flags: usize) -> usize
+extern "windows" func acmStreamPrepareHeader(stream: usize, header: usize, flags: usize) -> usize
+extern "windows" func acmStreamConvert(stream: usize, header: usize, flags: usize) -> usize
+extern "windows" func acmStreamUnprepareHeader(stream: usize, header: usize, flags: usize) -> usize
+extern "windows" func acmStreamClose(stream: usize, flags: usize) -> usize
+
+var winStreams: [2]usize
+var winFresh: [2]bool
+
+func audio_release(slot: usize) {
+    if slot >= winStreams.len || winStreams[slot] == 0 { return }
+    acmStreamClose(winStreams[slot],0)
+    winStreams[slot] = 0
+}
+
+func audio_decoder(slot: usize, rate: usize, kbps: usize) -> bool {
+    if slot >= winStreams.len || winStreams[slot] != 0 || (rate != 32000 && rate != 44100 && rate != 48000) || kbps < 32 || kbps > 320 { return false }
+    // Packed MPEGLAYER3WAVEFORMAT, stereo, one MPEG frame per block.
+    var src: [8]u32
+    src[0] = 0x00020055
+    src[1] = rate as u32
+    src[2] = (kbps*125) as u32
+    src[3] = 1
+    src[4] = 0x0001000c
+    src[5] = 0
+    src[6] = (65536+kbps*144000/rate) as u32
+    src[7] = 0
+    var dst: [5]u32
+    stereo16(dst[..],rate)
+    var handle = 0usize
+    if (acmStreamOpen((&handle) as usize,0,(&src[0]) as usize,(&dst[0]) as usize,0,0,0,4) as u32) != 0 { return false }
+    winStreams[slot] = handle
+    winFresh[slot] = true
+    return true
+}
+
+// Accept complete MPEG frames, return stereo frames. A short destination
+// or incomplete conversion is an error. Reopen after seeking or an error.
+func audio_decode(slot: usize, src: []u8, mut dst: []mut i16) -> usize {
+    if slot >= winStreams.len || winStreams[slot] == 0 || src.len == 0 || src.len > 0xffffffff || dst.len < 2304 || dst.len > 0x7fffffff { return 0 }
+    let handle = winStreams[slot]
+    // ACMSTREAMHEADER on amd64 is packed, including 15 reserved DWORDs.
+    var header: [16]usize
+    header[0] = 124
+    header[2] = (&src[0]) as usize
+    header[3] = src.len
+    header[5] = (&dst[0]) as usize
+    header[6] = dst.len*2
+    let ptr = (&header[0]) as usize
+    if (acmStreamPrepareHeader(handle,ptr,0) as u32) != 0 { return 0 }
+    var flags = 4usize
+    if winFresh[slot] { flags += 16 }
+    let status = acmStreamConvert(handle,ptr,flags) as u32
+    acmStreamUnprepareHeader(handle,ptr,0)
+    winFresh[slot] = false
+    let bytes = header[6] >> 32
+    if status != 0 || (header[3] >> 32) != src.len || bytes > dst.len*2 || (bytes & 3) != 0 { return 0 }
+    return bytes/4
+}
