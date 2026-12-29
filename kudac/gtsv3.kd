@@ -425,6 +425,8 @@ var g_dense_act: [GTSV3_DENSE_CAP]u16
 
 var g_dense_ready: bool = false
 
+var g_fast_goto: bool = false
+
 var g_sym_meta: [GTSV3_MAX_SYMS]u8
 
 var g_meta_fast: bool = false
@@ -482,6 +484,8 @@ var g_kw_fl: [GTSV3_KW_FAST_CAP]u8
 var g_kw_ascii: [131072]u16
 
 var g_kw_fast: bool = false
+
+var g_kw_fast_root: bool = false
 
 var g_ae_start: [GTSV3_ACT_FAST_CAP]u32
 
@@ -775,6 +779,7 @@ func decode_fast_tables(blob: []u8) -> void {
             g_kw_ascii[i] = (blob[o] as u16) | ((blob[o + 1] as u16) << 8)
         }
         g_kw_fast = true
+        g_kw_fast_root = g_kw_state_count > 0u32 && g_kw_fl[0] == 0u8 && g_kw_acc_tok[0] == 0u16 && g_kw_def[0] < 0 && g_kw_eof[0] < 0
     }
     // 5. Pre-decoded action entries + actions
     if g_act_entry_count <= GTSV3_ACT_FAST_CAP && g_act_count <= GTSV3_ACT_FAST_CAP {
@@ -889,6 +894,7 @@ func decode_fast_tables(blob: []u8) -> void {
             }
         }
         g_dense_ready = true
+        g_fast_goto = g_large_goto_count == 0u32 && g_extra_nt_count == 0u32
     }
     // 8. Pre-decoded large_gotos table
     if g_large_goto_count <= GTSV3_LARGE_GOTO_FAST_CAP {
@@ -934,12 +940,14 @@ func gtsv3_load(blob: []u8) -> i32 {
     g_cache_len = 0usize
     g_cache_sig = 0u64
     g_dense_ready = false
+    g_fast_goto = false
     g_meta_fast = false
     g_imm_fast = false
     g_extra_fast = false
     g_lm_fast = false
     g_lex_fast = false
     g_kw_fast = false
+    g_kw_fast_root = false
     g_act_fast = false
     g_alias_fast = false
     g_lg_fast = false
@@ -1412,22 +1420,26 @@ func nodes_full() -> bool {
 }
 
 func new_leaf(blob: []u8, sym: u32, pad: u32, size: u32, pstate: u32, is_kw: bool) -> u32 {
-    if nodes_full() || sym > 65535u32 || pstate > 65535u32 {
+    if g_node_count >= GTSV3_MAX_NODES {
+        table_full(FULL_NODES, GTSV3_MAX_NODES, parse_at())
+        return 0u32
+    }
+    if sym > 65535u32 || pstate > 65535u32 {
         return 0u32
     }
     let id: u32 = g_node_count
-    g_node_count += 1
+    g_node_count += 1u32
     var m: u32 = 0u32
     if g_meta_fast && sym < g_meta_count {
         m = g_sym_meta[sym as usize] as u32
     } else {
         m = sym_meta(blob, sym)
     }
-    var fl: u32 = 0
-    if (m & 1u32) != 0 {
+    var fl: u32 = 0u32
+    if (m & 1u32) != 0u32 {
         fl |= GTSV3_NODE_VISIBLE
     }
-    if (m & 2u32) != 0 {
+    if (m & 2u32) != 0u32 {
         fl |= GTSV3_NODE_NAMED
     }
     if is_kw {
@@ -1541,6 +1553,22 @@ func new_node_from_buf(blob: []u8, sym: u32, use_spliced: bool, count: u32, prod
             size = cst_size[ci]
             vis_desc = cst_vis_desc[ci]
             if ((cst_flags[ci] as u32) & vis_bit) != 0u32 {
+                vis_desc += 1u32
+            }
+        } else if cnt_z == 2usize {
+            let c0: u32 = g_subs[0]
+            let c1: u32 = g_subs[1]
+            cst_kids[kstart_z] = c0
+            cst_kids[kstart_z + 1usize] = c1
+            let ci0: usize = c0 as usize
+            let ci1: usize = c1 as usize
+            pad = cst_pad[ci0]
+            size = cst_size[ci0] + cst_pad[ci1] + cst_size[ci1]
+            vis_desc = cst_vis_desc[ci0] + cst_vis_desc[ci1]
+            if ((cst_flags[ci0] as u32) & vis_bit) != 0u32 {
+                vis_desc += 1u32
+            }
+            if ((cst_flags[ci1] as u32) & vis_bit) != 0u32 {
                 vis_desc += 1u32
             }
         } else if cnt_z > 0usize {
@@ -2300,6 +2328,21 @@ func kw_scan_ascii(src: []u8, tok_st: u32, tok_en: u32) -> i32 {
     var sp: usize = tok_st as usize
     let stop: usize = tok_en as usize
     let st0: usize = tok_st as usize
+    if g_kw_fast_root && sp < stop {
+        let b0: u8 = src[sp]
+        if b0 >= 128u8 {
+            return -1
+        }
+        let rv0: u16 = g_kw_ascii[b0 as usize]
+        if rv0 == 32767u16 {
+            return 0
+        }
+        if rv0 >= 32768u16 || (rv0 as u32) >= state_cnt {
+            return -1
+        }
+        cs = rv0 as usize
+        sp += 1usize
+    }
     var has_accept: bool = false
     var accept_pos: usize = 0
     var accept_sym: u32 = 0
@@ -2440,6 +2483,8 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
     let imm_cnt: u32 = g_imm_tok_count
     let acc_mask8: u8 = (GTSV3_LEX_SKIP | GTSV3_LEX_ACCEPT_END) as u8
     let slen_z: usize = slen as usize
+    let lex_fast: bool = g_lex_fast
+    let lex_st_cnt: u32 = g_lex_state_count
     var pos: u32 = start_pos
     var error_mode: bool = parse_state == 0
     while true {
@@ -2448,13 +2493,13 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
         if after_ws != 0 && followed_ws {
             lex_idx = after_ws
         }
-        if g_lex_fast && pos < slen && lex_idx < g_lex_state_count {
+        if lex_fast && pos < slen && lex_idx < lex_st_cnt {
             let lcs: usize = lex_idx as usize
             if g_ls_acc_tok[lcs] == 0u16 && (g_ls_fl[lcs] & acc_mask8) == 0u8 {
                 let srow: usize = lcs << 7
                 var fp: usize = pos as usize
+                let fp0: usize = fp
                 let skip_self: u16 = (lex_idx as u16) | 32768u16
-                var skipped: bool = false
                 if after_ws == 0 || followed_ws {
                     while fp < slen_z {
                         let wb: u8 = src[fp]
@@ -2462,9 +2507,8 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
                             break
                         }
                         fp += 1
-                        skipped = true
                     }
-                    if skipped {
+                    if fp != fp0 {
                         pos = fp as u32
                         if fp >= slen_z || (has_imm && !followed_ws) {
                             continue
@@ -2474,11 +2518,10 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
                 let fb0: u8 = src[fp]
                 if fb0 < 128u8 {
                     let raw_v: u16 = g_lex_ascii[srow + (fb0 as usize)]
-                    if (raw_v as u32) < g_lex_state_count {
+                    if (raw_v as u32) < lex_st_cnt {
                         let ns: usize = raw_v as usize
                         let tok16: u16 = g_ls_acc_tok[ns]
-                        let fl8: u8 = g_ls_fl[ns]
-                        if tok16 != 0u16 && (fl8 & acc_mask8) == 0u8 && g_ls_def[ns] < 0 {
+                        if tok16 != 0u16 && (g_ls_fl[ns] & acc_mask8) == 0u8 && g_ls_def[ns] < 0 {
                             let nrow: usize = ns << 7
                             var ep: usize = fp + 1
                             while ep < slen_z {
@@ -2493,8 +2536,7 @@ func lex_for_state(blob: []u8, parse_state: u32, src: []u8) -> u32 {
                                 }
                                 if nv == 32767u16 {
                                     let ftok: u32 = tok16 as u32
-                                    let is_imm_bad: bool = has_imm && (pos > start_pos || followed_ws) && ((imm_fast && ftok < imm_cnt && g_imm_tok[ftok as usize] != 0u8) || (!imm_fast && is_imm_tok(blob, ftok)))
-                                    if !is_imm_bad {
+                                    if !has_imm || !((pos > start_pos || followed_ws) && ((imm_fast && ftok < imm_cnt && g_imm_tok[ftok as usize] != 0u8) || (!imm_fast && is_imm_tok(blob, ftok)))) {
                                         if ftok == kw_cap && has_kw {
                                             return resolve_kw(blob, parse_state, src, ftok, fp as u32, ep as u32)
                                         }
@@ -2671,36 +2713,60 @@ func prod_no_alias(blob: []u8, prod_id: u32) -> bool {
 
 func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra: bool) -> bool {
     let top: usize = stk_top as usize
+    let fast_goto: bool = g_fast_goto
+    let sym_cnt: u32 = g_sym_count
     // Fast path for single-child reductions with no trailing extra on top.
-    if count == 1u32 && top > 1 {
-        let ti: usize = top - 1
+    if count == 1u32 && top > 1usize {
+        let ti: usize = top - 1usize
         let sub: u32 = stk_sub[ti]
         if sub != 0u32 && ((cst_flags[sub as usize] as u32) & GTSV3_NODE_EXTRA) == 0u32 {
-            let base_state: u32 = stk_state[ti - 1]
+            let base_state: u32 = stk_state[ti - 1usize]
             var nxt: u32 = 0u32
-            if g_large_goto_count == 0u32 && g_extra_nt_count == 0u32 && g_dense_ready && sym >= g_tok_count && sym < g_sym_count && base_state < g_state_count {
-                nxt = g_dense_act[(base_state as usize) * (g_sym_count as usize) + (sym as usize)] as u32
+            if fast_goto && sym >= g_tok_count && sym < sym_cnt && base_state < g_state_count {
+                nxt = g_dense_act[(base_state as usize) * (sym_cnt as usize) + (sym as usize)] as u32
             } else {
                 nxt = next_state_goto(blob, base_state, sym)
             }
             var parent: u32 = 0u32
             var inline_ok: bool = false
-            if !end_of_nt_extra && sym < g_sym_count && g_inline_unit[sym] {
-                if g_alias_slice_count == 0u32 {
+            let no_alias: bool = g_alias_slice_count == 0u32 || prod_id >= g_alias_slice_count || (g_alias_fast && g_al_len[prod_id as usize] == 0u32)
+            if !end_of_nt_extra && sym < sym_cnt && g_inline_unit[sym] {
+                if no_alias {
                     inline_ok = true
                 } else if g_alias_fast {
-                    if prod_id >= g_alias_slice_count || g_al_len[prod_id as usize] == 0u32 {
-                        inline_ok = true
-                    } else {
-                        let astart: u32 = g_al_start[prod_id as usize]
-                        inline_ok = astart >= g_alias_entry_count || g_al_ent[astart as usize] == 0u16
-                    }
+                    let astart: u32 = g_al_start[prod_id as usize]
+                    inline_ok = astart >= g_alias_entry_count || g_al_ent[astart as usize] == 0u16
                 } else {
                     inline_ok = prod_no_alias(blob, prod_id)
                 }
             }
             if inline_ok {
                 parent = sub
+            } else if no_alias && g_meta_fast && g_kid_count < GTSV3_MAX_KIDS && g_node_count < GTSV3_MAX_NODES && sym < g_meta_count && base_state <= 65535u32 {
+                let id: u32 = g_node_count
+                let kstart: u32 = g_kid_count
+                g_node_count = id + 1u32
+                g_kid_count = kstart + 1u32
+                cst_kids[kstart as usize] = sub
+                let ci: usize = sub as usize
+                let pad: u32 = cst_pad[ci]
+                let size: u32 = cst_size[ci]
+                var vis_desc: u32 = cst_vis_desc[ci]
+                if ((cst_flags[ci] as u32) & GTSV3_NODE_VISIBLE) != 0u32 {
+                    vis_desc += 1u32
+                }
+                let m: u32 = g_sym_meta[sym as usize] as u32
+                let idx: usize = id as usize
+                cst_sym[idx] = sym as u16
+                cst_pad[idx] = pad
+                cst_size[idx] = size
+                cst_kids_start[idx] = kstart
+                cst_kids_len[idx] = 1u32
+                cst_prod_id[idx] = prod_id
+                cst_flags[idx] = (m & 3u32) as u8
+                cst_parse_state[idx] = base_state as u16
+                cst_vis_desc[idx] = vis_desc
+                parent = id
             } else {
                 g_subs[0] = sub
                 parent = new_node_from_buf(blob, sym, false, 1u32, prod_id, base_state)
@@ -2713,8 +2779,68 @@ func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra
             }
             stk_state[ti] = nxt
             stk_sub[ti] = parent
-            stk_pos[ti] = stk_pos[ti - 1] + cst_pad[parent as usize] + cst_size[parent as usize]
+            stk_pos[ti] = stk_pos[ti - 1usize] + cst_pad[parent as usize] + cst_size[parent as usize]
             return true
+        }
+    }
+    // Fast path for two-child reductions with no trailing extra and no alias.
+    if count == 2u32 && top > 2usize && g_meta_fast && g_kid_count + 2u32 <= GTSV3_MAX_KIDS && g_node_count < GTSV3_MAX_NODES && sym < g_meta_count {
+        let c0: u32 = stk_sub[top - 2usize]
+        let c1: u32 = stk_sub[top - 1usize]
+        let no_alias2: bool = g_alias_slice_count == 0u32 || prod_id >= g_alias_slice_count || (g_alias_fast && g_al_len[prod_id as usize] == 0u32)
+        if no_alias2 && c0 != 0u32 && c1 != 0u32 {
+            let f0: u32 = cst_flags[c0 as usize] as u32
+            let f1: u32 = cst_flags[c1 as usize] as u32
+            if ((f0 | f1) & GTSV3_NODE_EXTRA) == 0u32 {
+                let ti: usize = top - 2usize
+                let base_state: u32 = stk_state[ti - 1usize]
+                if base_state <= 65535u32 {
+                    var nxt: u32 = 0u32
+                    if fast_goto && sym >= g_tok_count && sym < sym_cnt && base_state < g_state_count {
+                        nxt = g_dense_act[(base_state as usize) * (sym_cnt as usize) + (sym as usize)] as u32
+                    } else {
+                        nxt = next_state_goto(blob, base_state, sym)
+                    }
+                    let id: u32 = g_node_count
+                    let kstart: u32 = g_kid_count
+                    let kz: usize = kstart as usize
+                    g_node_count = id + 1u32
+                    g_kid_count = kstart + 2u32
+                    cst_kids[kz] = c0
+                    cst_kids[kz + 1usize] = c1
+                    let i0: usize = c0 as usize
+                    let i1: usize = c1 as usize
+                    let pad: u32 = cst_pad[i0]
+                    let size: u32 = cst_size[i0] + cst_pad[i1] + cst_size[i1]
+                    var vis_desc: u32 = cst_vis_desc[i0] + cst_vis_desc[i1]
+                    if (f0 & GTSV3_NODE_VISIBLE) != 0u32 {
+                        vis_desc += 1u32
+                    }
+                    if (f1 & GTSV3_NODE_VISIBLE) != 0u32 {
+                        vis_desc += 1u32
+                    }
+                    let m: u32 = g_sym_meta[sym as usize] as u32
+                    var fl: u32 = m & 3u32
+                    if end_of_nt_extra && nxt == base_state {
+                        fl |= GTSV3_NODE_EXTRA
+                    }
+                    let idx: usize = id as usize
+                    cst_sym[idx] = sym as u16
+                    cst_pad[idx] = pad
+                    cst_size[idx] = size
+                    cst_kids_start[idx] = kstart
+                    cst_kids_len[idx] = 2u32
+                    cst_prod_id[idx] = prod_id
+                    cst_flags[idx] = fl as u8
+                    cst_parse_state[idx] = base_state as u16
+                    cst_vis_desc[idx] = vis_desc
+                    stk_state[ti] = nxt
+                    stk_sub[ti] = id
+                    stk_pos[ti] = stk_pos[ti - 1usize] + pad + size
+                    stk_top = (top - 1usize) as u32
+                    return true
+                }
+            }
         }
     }
     var n_subs: usize = 0
@@ -2761,8 +2887,8 @@ func reduce_glr0(blob: []u8, sym: u32, count: u32, prod_id: u32, end_of_nt_extra
     let base_idx: usize = idx - 1
     let base_state: u32 = stk_state[base_idx]
     var nxt: u32 = 0u32
-    if g_large_goto_count == 0u32 && g_extra_nt_count == 0u32 && g_dense_ready && sym >= g_tok_count && sym < g_sym_count && base_state < g_state_count {
-        nxt = g_dense_act[(base_state as usize) * (g_sym_count as usize) + (sym as usize)] as u32
+    if g_fast_goto && sym >= g_tok_count && sym < sym_cnt && base_state < g_state_count {
+        nxt = g_dense_act[(base_state as usize) * (sym_cnt as usize) + (sym as usize)] as u32
     } else {
         nxt = next_state_goto(blob, base_state, sym)
     }
@@ -3075,9 +3201,11 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
     let sym_cnt_sz: usize = sym_cnt as usize
     let act_entry_cnt: u32 = g_act_entry_count
     let lm_fast: bool = g_lm_fast
+    let lm_cnt: u32 = g_lex_mode_count
     let kw_cap: u32 = g_kw_capture_tok
+    let s_len: u32 = src.len as u32
     var steps: u32 = 0
-    let max_steps: u32 = ((src.len as u32) * 64u32) + 65536u32
+    let max_steps: u32 = (s_len * 64u32) + 65536u32
     var finished: u32 = 0
     var errors: u32 = 0
     while finished == 0 && steps < max_steps {
@@ -3086,16 +3214,20 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
             errors += 1
             break
         }
-        var state: u32 = stk_state[(stk_top - 1) as usize]
-        let position: u32 = stk_pos[(stk_top - 1) as usize]
+        let top1: usize = (stk_top - 1u32) as usize
+        var state: u32 = stk_state[top1]
+        var row_base: usize = (state as usize) * sym_cnt_sz
+        let position: u32 = stk_pos[top1]
         var lookahead: u32 = 0
         var la_sym: u32 = 0
         var act_idx: u32 = 0
-        if g_cache_tok != 0 && g_cache_at == position {
-            let lsym: u32 = cst_sym[g_cache_tok as usize] as u32
+        let ctok: u32 = g_cache_tok
+        if ctok != 0u32 && g_cache_at == position {
+            let cti: usize = ctok as usize
+            let lsym: u32 = cst_sym[cti] as u32
             var cand_idx: u32 = 0
             if dense_ready && state < state_cnt && lsym < sym_cnt {
-                cand_idx = g_dense_act[(state as usize) * sym_cnt_sz + (lsym as usize)] as u32
+                cand_idx = g_dense_act[row_base + (lsym as usize)] as u32
             } else {
                 cand_idx = tbl_act_idx(blob, state, lsym)
             }
@@ -3113,26 +3245,26 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                 }
             }
             var reuse_ok: bool = false
-            if lm_fast && state < g_lex_mode_count {
-                let lf_state: u32 = cst_parse_state[g_cache_tok as usize] as u32
-                if lf_state < g_lex_mode_count {
+            if lm_fast && state < lm_cnt {
+                let lf_state: u32 = cst_parse_state[cti] as u32
+                if lf_state < lm_cnt {
                     let cs: usize = state as usize
                     if g_lm_flags[cs] == 0u8 {
                         let ls: usize = lf_state as usize
                         let modes_eq: bool = g_lm_state[cs] == g_lm_state[ls] && g_lm_after_ws[cs] == g_lm_after_ws[ls] && g_lm_rw_set[cs] == g_lm_rw_set[ls]
-                        let is_kw: bool = ((cst_flags[g_cache_tok as usize] as u32) & GTSV3_NODE_KEYWORD) != 0u32
+                        let is_kw: bool = ((cst_flags[cti] as u32) & GTSV3_NODE_KEYWORD) != 0u32
                         if cand_cnt > 0u32 && modes_eq && (lsym != kw_cap || (!is_kw && lf_state == state)) {
                             reuse_ok = true
-                        } else if cst_size[g_cache_tok as usize] != 0u32 || lsym == 0u32 {
+                        } else if cst_size[cti] != 0u32 || lsym == 0u32 {
                             reuse_ok = cand_reus
                         }
                     }
                 }
             } else {
-                reuse_ok = can_reuse_cached(blob, state, g_cache_tok, cand_cnt, cand_reus)
+                reuse_ok = can_reuse_cached(blob, state, ctok, cand_cnt, cand_reus)
             }
             if reuse_ok {
-                lookahead = g_cache_tok
+                lookahead = ctok
                 la_sym = lsym
                 act_idx = cand_idx
             }
@@ -3143,6 +3275,14 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
             if needs_lex {
                 needs_lex = false
                 lookahead = lex_for_state(blob, state, src)
+                // A full table leaves the nil node behind. Do not read it as the
+                // end of the input.
+                if g_full != 0 {
+                    errors += 1
+                    steps = max_steps
+                    advanced = true
+                    continue
+                }
                 if lookahead != 0 {
                     g_cache_tok = lookahead
                     g_cache_at = position
@@ -3151,18 +3291,10 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                     la_sym = 0
                 }
                 if dense_ready && state < state_cnt && la_sym < sym_cnt {
-                    act_idx = g_dense_act[(state as usize) * sym_cnt_sz + (la_sym as usize)] as u32
+                    act_idx = g_dense_act[row_base + (la_sym as usize)] as u32
                 } else {
                     act_idx = tbl_act_idx(blob, state, la_sym)
                 }
-            }
-            // A full table leaves the nil node behind. Do not read it as the
-            // end of the input.
-            if g_full != 0 {
-                errors += 1
-                steps = max_steps
-                advanced = true
-                continue
             }
             var astart: u32 = 0
             var acnt: u32 = 0
@@ -3271,20 +3403,21 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                         continue
                     }
                     state = stk_state[(stk_top - 1) as usize]
+                    row_base = (state as usize) * sym_cnt_sz
                     if lookahead == 0 {
                         needs_lex = true
                     } else {
                         if dense_ready && state < state_cnt && la_sym < sym_cnt {
-                            act_idx = g_dense_act[(state as usize) * sym_cnt_sz + (la_sym as usize)] as u32
+                            act_idx = g_dense_act[row_base + (la_sym as usize)] as u32
                         } else {
                             act_idx = tbl_act_idx(blob, state, la_sym)
                         }
                         // A reduction can move from a shared expression state
                         // to a type-only state. Lex again there so nested
                         // generic closers split while shifts remain intact.
-                        if act_idx == 0 && cst_size[lookahead] > 1 && state < g_lex_mode_count {
+                        if act_idx == 0 && cst_size[lookahead] > 1 && state < lm_cnt {
                             let old = cst_parse_state[lookahead] as u32
-                            if old < g_lex_mode_count {
+                            if old < lm_cnt {
                                 var diff_mode: bool = false
                                 if lm_fast {
                                     diff_mode = g_lm_state[old as usize] != g_lm_state[state as usize]
@@ -3306,17 +3439,17 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
                     if lookahead != 0 {
                         end += cst_pad[lookahead] + cst_size[lookahead]
                     }
-                    if end == 0 && src.len >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+                    if end == 0 && s_len >= 3u32 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
                         end = 3
                     }
-                    while end < (src.len as u32) {
+                    while end < s_len {
                         let c = src[end]
                         if c != ASCII_SP && (c < ASCII_TAB || c > ASCII_CR) {
                             break
                         }
                         end += 1
                     }
-                    if end != (src.len as u32) {
+                    if end != s_len {
                         g_error_offset = end
                         errors += 1
                         steps = max_steps
@@ -3339,7 +3472,7 @@ func gtsv3_parse(blob: []u8, src: []u8) -> ParseResult {
             if lookahead != 0 && ((cst_flags[lookahead as usize] as u32) & GTSV3_NODE_KEYWORD) != 0 && la_sym != kw_cap && !is_reserved_word(blob, state, la_sym) {
                 var kw_idx: u32 = 0
                 if dense_ready && state < state_cnt && kw_cap < sym_cnt {
-                    kw_idx = g_dense_act[(state as usize) * sym_cnt_sz + (kw_cap as usize)] as u32
+                    kw_idx = g_dense_act[row_base + (kw_cap as usize)] as u32
                 } else {
                     kw_idx = tbl_act_idx(blob, state, kw_cap)
                 }
@@ -3625,10 +3758,32 @@ func asi_copy_span(dst: []mut u8, src: []u8, from: u32, to: u32) -> void {
     let out: usize = g_asi_len as usize
     if out <= dst.len && cnt <= dst.len - out {
         let s: usize = from as usize
-        var k: usize = 0
+        var k: usize = 0usize
+        while k + 8usize <= cnt {
+            let d0: usize = out + k
+            let s0: usize = s + k
+            dst[d0] = src[s0]
+            dst[d0 + 1usize] = src[s0 + 1usize]
+            dst[d0 + 2usize] = src[s0 + 2usize]
+            dst[d0 + 3usize] = src[s0 + 3usize]
+            dst[d0 + 4usize] = src[s0 + 4usize]
+            dst[d0 + 5usize] = src[s0 + 5usize]
+            dst[d0 + 6usize] = src[s0 + 6usize]
+            dst[d0 + 7usize] = src[s0 + 7usize]
+            k += 8usize
+        }
+        if k + 4usize <= cnt {
+            let d0: usize = out + k
+            let s0: usize = s + k
+            dst[d0] = src[s0]
+            dst[d0 + 1usize] = src[s0 + 1usize]
+            dst[d0 + 2usize] = src[s0 + 2usize]
+            dst[d0 + 3usize] = src[s0 + 3usize]
+            k += 4usize
+        }
         while k < cnt {
             dst[out + k] = src[s + k]
-            k += 1
+            k += 1usize
         }
         g_asi_len += to - from
         return
@@ -3770,9 +3925,8 @@ func asi_deref_store(src: []u8, after_star: u32) -> bool {
     return src[i as usize] == ASCII_EQ && (op == ASCII_PLUS || op == ASCII_MINUS || op == ASCII_STAR || op == ASCII_SLASH || op == ASCII_PCT || op == ASCII_PIPE || op == ASCII_AMP || op == ASCII_CARET)
 }
 
-func asi_next_continues(src: []u8, start_pos: u32) -> bool {
+func asi_token_continues(src: []u8, p: u32) -> bool {
     let n: u32 = src.len as u32
-    let p: u32 = asi_skip_ws_comments(src, start_pos)
     guard p < n else {
         return false
     }
@@ -3789,16 +3943,20 @@ func asi_next_continues(src: []u8, start_pos: u32) -> bool {
     if c == ASCII_BANG && (p + 1) < n && src[(p + 1) as usize] == ASCII_EQ {
         return true
     }
-    if asi_is_id_start(c) {
-        var j: u32 = p
-        while j < n && asi_is_id_cont(src[j as usize]) {
-            j += 1
+    if (g_asi_class[c as usize] & ASI_CLS_START) != 0u8 {
+        var j: u32 = p + 1u32
+        while j < n && (g_asi_class[src[j as usize] as usize] & ASI_CLS_CONT) != 0u8 {
+            j += 1u32
         }
-        if (j - p) == 4 && c == ASCII_e && asi_word_eq(src, p, j, "else") {
+        if (j - p) == 4u32 && c == ASCII_e && src[p + 1u32] == ASCII_l && src[p + 2u32] == ASCII_s && src[p + 3u32] == ASCII_e {
             return true
         }
     }
     return false
+}
+
+func asi_next_continues(src: []u8, start_pos: u32) -> bool {
+    return asi_token_continues(src, asi_skip_ws_comments(src, start_pos))
 }
 
 // Single-pass zero-alloc Go-style ASI preserving 1-to-1 line numbers.
@@ -3952,24 +4110,26 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                     stmt_is_func = false
                     stmt_saw_arrow = false
                     stmt_arrow_not_void = false
-                } else if prev_can_end && !asi_next_continues(src, i) {
+                } else if prev_can_end {
                     let np: u32 = asi_skip_ws_comments(src, i)
-                    let next_rbrace: bool = np < n && src[np as usize] == 125u8
-                    if !(next_rbrace && allow_tail && !stmt_is_stmt_kw && !stmt_is_value_rhs) {
-                        asi_insert_semi_at(dst, prev_end_out)
-                        stmt_is_pkg_imp = false
-                        stmt_is_import = false
-                        stmt_has_first = false
-                        stmt_is_stmt_kw = false
-                        stmt_is_value_rhs = false
-                        stmt_is_match_or_alt = false
-                        stmt_is_impl = false
-                        stmt_is_struct_enum_cap = false
-                        stmt_is_func = false
-                        stmt_saw_arrow = false
-                        stmt_arrow_not_void = false
+                    if !asi_token_continues(src, np) {
+                        let next_rbrace: bool = np < n && src[np as usize] == 125u8
+                        if !(next_rbrace && allow_tail && !stmt_is_stmt_kw && !stmt_is_value_rhs) {
+                            asi_insert_semi_at(dst, prev_end_out)
+                            stmt_is_pkg_imp = false
+                            stmt_is_import = false
+                            stmt_has_first = false
+                            stmt_is_stmt_kw = false
+                            stmt_is_value_rhs = false
+                            stmt_is_match_or_alt = false
+                            stmt_is_impl = false
+                            stmt_is_struct_enum_cap = false
+                            stmt_is_func = false
+                            stmt_saw_arrow = false
+                            stmt_arrow_not_void = false
+                        }
+                        prev_can_end = false
                     }
-                    prev_can_end = false
                 } else if in_decl_grp && prev_can_end {
                     let np2: u32 = asi_skip_ws_comments(src, i)
                     if np2 < n && src[np2 as usize] == ASCII_RPAREN {
@@ -3984,14 +4144,29 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                 prev_can_end = false
             }
             if c == ASCII_CR {
-                asi_write(dst, 13u8)
+                if (g_asi_len as usize) < dst.len {
+                    dst[g_asi_len as usize] = 13u8
+                    g_asi_len += 1u32
+                } else {
+                    asi_full(dst.len as u32)
+                }
                 i += 1
                 if i < n && src[i as usize] == ASCII_NL {
-                    asi_write(dst, ASCII_NL)
+                    if (g_asi_len as usize) < dst.len {
+                        dst[g_asi_len as usize] = ASCII_NL
+                        g_asi_len += 1u32
+                    } else {
+                        asi_full(dst.len as u32)
+                    }
                     i += 1
                 }
             } else {
-                asi_write(dst, ASCII_NL)
+                if (g_asi_len as usize) < dst.len {
+                    dst[g_asi_len as usize] = ASCII_NL
+                    g_asi_len += 1u32
+                } else {
+                    asi_full(dst.len as u32)
+                }
                 i += 1
             }
             prev_was_id = false
@@ -4059,28 +4234,21 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                     continue
                 }
             }
-            asi_write(dst, ASCII_QUOTE)
-            asi_write(dst, ASCII_QUOTE)
-            asi_write(dst, ASCII_QUOTE)
+            let ml_start: u32 = i
             i += 3u32
             while i < n {
                 let mc: u8 = src[i as usize]
                 if mc == ASCII_BSLASH && (i + 1) < n {
-                    asi_write(dst, mc)
-                    asi_write(dst, src[(i + 1) as usize])
                     i += 2u32
                     continue
                 }
                 if mc == ASCII_QUOTE && (i + 2u32) < n && src[(i + 1) as usize] == ASCII_QUOTE && src[(i + 2u32) as usize] == ASCII_QUOTE {
-                    asi_write(dst, ASCII_QUOTE)
-                    asi_write(dst, ASCII_QUOTE)
-                    asi_write(dst, ASCII_QUOTE)
                     i += 3u32
                     break
                 }
-                asi_write(dst, mc)
                 i += 1
             }
+            asi_copy_span(dst, src, ml_start, i)
             prev_can_end = true
             prev_end_out = g_asi_len
             prev_was_id = false
@@ -4132,19 +4300,18 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             continue
         }
         if c == 39u8 {
-            asi_write(dst, c)
+            let ch_start: u32 = i
             i += 1
             while i < n {
                 let cc: u8 = src[i as usize]
-                asi_write(dst, cc)
                 i += 1
                 if cc == ASCII_BSLASH && i < n {
-                    asi_write(dst, src[i as usize])
                     i += 1
                 } else if cc == 39u8 {
                     break
                 }
             }
+            asi_copy_span(dst, src, ch_start, i)
             prev_can_end = true
             prev_end_out = g_asi_len
             prev_was_id = false
@@ -4166,6 +4333,7 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                     print_call = 3u32
                 }
             }
+            let wlen: u32 = i - st
             if paren_depth == 0 {
                 if in_attr && attr_saw_name {
                     in_attr = false
@@ -4173,37 +4341,60 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                 }
                 if in_attr {
                     attr_saw_name = true
-                } else if !stmt_has_first && !asi_word_eq(src, st, i, "linear") {
+                } else if !stmt_has_first && !(wlen == 6u32 && c == ASCII_l && asi_word_eq(src, st, i, "linear")) {
                     stmt_has_first = true
                     if asi_is_stmt_start_kw(src, st, i) {
                         stmt_is_stmt_kw = true
                     }
-                    if asi_word_eq(src, st, i, "pkg") {
-                        stmt_is_pkg_imp = true
-                    } else if asi_word_eq(src, st, i, "import") {
-                        stmt_is_pkg_imp = true
-                        stmt_is_import = true
-                    } else if asi_word_eq(src, st, i, "func") {
-                        stmt_is_func = true
-                    } else if asi_word_eq(src, st, i, "let") || asi_word_eq(src, st, i, "var") || asi_word_eq(src, st, i, "const") || asi_word_eq(src, st, i, "return") || asi_word_eq(src, st, i, "fail") {
-                        stmt_is_value_rhs = true
-                    } else if asi_word_eq(src, st, i, "struct") || asi_word_eq(src, st, i, "enum") || asi_word_eq(src, st, i, "cap") {
-                        stmt_is_struct_enum_cap = true
-                    } else if asi_word_eq(src, st, i, "match") || asi_word_eq(src, st, i, "alt") {
-                        stmt_is_match_or_alt = true
-                    } else if asi_word_eq(src, st, i, "impl") || asi_word_eq(src, st, i, "trait") {
-                        stmt_is_impl = true
+                    if wlen == 3u32 {
+                        if c == ASCII_p && src[st + 1u32] == ASCII_k && src[st + 2u32] == ASCII_g {
+                            stmt_is_pkg_imp = true
+                        } else if (c == ASCII_l && src[st + 1u32] == ASCII_e && src[st + 2u32] == ASCII_t) || (c == ASCII_v && src[st + 1u32] == ASCII_a && src[st + 2u32] == ASCII_r) {
+                            stmt_is_value_rhs = true
+                        } else if c == ASCII_c && src[st + 1u32] == ASCII_a && src[st + 2u32] == ASCII_p {
+                            stmt_is_struct_enum_cap = true
+                        } else if c == ASCII_a && src[st + 1u32] == ASCII_l && src[st + 2u32] == ASCII_t {
+                            stmt_is_match_or_alt = true
+                        }
+                    } else if wlen == 4u32 {
+                        if c == ASCII_f {
+                            if src[st + 1u32] == ASCII_u && src[st + 2u32] == ASCII_n && src[st + 3u32] == ASCII_c {
+                                stmt_is_func = true
+                            } else if src[st + 1u32] == ASCII_a && src[st + 2u32] == ASCII_i && src[st + 3u32] == ASCII_l {
+                                stmt_is_value_rhs = true
+                            }
+                        } else if c == ASCII_e && src[st + 1u32] == ASCII_n && src[st + 2u32] == ASCII_u && src[st + 3u32] == ASCII_m {
+                            stmt_is_struct_enum_cap = true
+                        } else if c == ASCII_i && src[st + 1u32] == ASCII_m && src[st + 2u32] == ASCII_p && src[st + 3u32] == ASCII_l {
+                            stmt_is_impl = true
+                        }
+                    } else if wlen == 5u32 {
+                        if c == ASCII_c && src[st + 1u32] == ASCII_o && src[st + 2u32] == ASCII_n && src[st + 3u32] == ASCII_s && src[st + 4u32] == ASCII_t {
+                            stmt_is_value_rhs = true
+                        } else if c == ASCII_m && src[st + 1u32] == ASCII_a && src[st + 2u32] == ASCII_t && src[st + 3u32] == ASCII_c && src[st + 4u32] == ASCII_h {
+                            stmt_is_match_or_alt = true
+                        } else if c == ASCII_t && src[st + 1u32] == ASCII_r && src[st + 2u32] == ASCII_a && src[st + 3u32] == ASCII_i && src[st + 4u32] == ASCII_t {
+                            stmt_is_impl = true
+                        }
+                    } else if wlen == 6u32 {
+                        if c == ASCII_i && src[st + 1u32] == ASCII_m && src[st + 2u32] == ASCII_p && src[st + 3u32] == ASCII_o && src[st + 4u32] == ASCII_r && src[st + 5u32] == ASCII_t {
+                            stmt_is_pkg_imp = true
+                            stmt_is_import = true
+                        } else if c == ASCII_r && src[st + 1u32] == ASCII_e && src[st + 2u32] == ASCII_t && src[st + 3u32] == ASCII_u && src[st + 4u32] == ASCII_r && src[st + 5u32] == ASCII_n {
+                            stmt_is_value_rhs = true
+                        } else if c == ASCII_s && src[st + 1u32] == ASCII_t && src[st + 2u32] == ASCII_r && src[st + 3u32] == ASCII_u && src[st + 4u32] == ASCII_c && src[st + 5u32] == ASCII_t {
+                            stmt_is_struct_enum_cap = true
+                        }
                     }
                 } else if !in_attr {
-                    if asi_word_eq(src, st, i, "match") || asi_word_eq(src, st, i, "alt") {
+                    if (wlen == 5u32 && c == ASCII_m && src[st + 1u32] == ASCII_a && src[st + 2u32] == ASCII_t && src[st + 3u32] == ASCII_c && src[st + 4u32] == ASCII_h) || (wlen == 3u32 && c == ASCII_a && src[st + 1u32] == ASCII_l && src[st + 2u32] == ASCII_t) {
                         stmt_is_match_or_alt = true
                     }
-                    if stmt_saw_arrow && !stmt_arrow_not_void && !asi_word_eq(src, st, i, "void") {
+                    if stmt_saw_arrow && !stmt_arrow_not_void && !(wlen == 4u32 && c == ASCII_v && asi_word_eq(src, st, i, "void")) {
                         stmt_arrow_not_void = true
                     }
                 }
             }
-            let wlen: u32 = i - st
             if asi_is_starter_kw(src, st, i) {
                 prev_can_end = false
             } else {
@@ -4242,8 +4433,15 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             continue
         }
         if c == 46u8 && (i + 1) < n && src[(i + 1) as usize] == 123u8 {
-            asi_write(dst, 46u8)
-            asi_write(dst, 123u8)
+            if (g_asi_len as usize) + 2usize <= dst.len {
+                let ao: usize = g_asi_len as usize
+                dst[ao] = 46u8
+                dst[ao + 1usize] = 123u8
+                g_asi_len += 2u32
+            } else {
+                asi_write(dst, 46u8)
+                asi_write(dst, 123u8)
+            }
             i += 2u32
             var fbits: u8 = 1
             if paren_depth == 0 && !stmt_is_import {
@@ -4301,7 +4499,12 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             continue
         }
         if c == ASCII_LPAREN || c == 91u8 {
-            asi_write(dst, c)
+            if (g_asi_len as usize) < dst.len {
+                dst[g_asi_len as usize] = c
+                g_asi_len += 1u32
+            } else {
+                asi_full(dst.len as u32)
+            }
             i += 1
             var pk: u8 = 0
             if c == ASCII_LPAREN && paren_depth == 0 && prev_tok_is_group_kw != 0u8 {
@@ -4342,7 +4545,12 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
             if c == ASCII_RPAREN && popped_pk == 1u8 && prev_can_end {
                 asi_insert_semi_at(dst, prev_end_out)
             }
-            asi_write(dst, c)
+            if (g_asi_len as usize) < dst.len {
+                dst[g_asi_len as usize] = c
+                g_asi_len += 1u32
+            } else {
+                asi_full(dst.len as u32)
+            }
             i += 1
             if paren_depth > 0u32 {
                 paren_depth -= 1
@@ -4379,7 +4587,12 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
         }
         if c == 123u8 {
             let callback = i == callback_open
-            asi_write(dst, c)
+            if (g_asi_len as usize) < dst.len {
+                dst[g_asi_len as usize] = c
+                g_asi_len += 1u32
+            } else {
+                asi_full(dst.len as u32)
+            }
             i += 1u32
             if brace_sp == 256u32 {
                 g_asi_overflow = true
@@ -4440,7 +4653,12 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                     asi_insert_semi_at(dst, prev_end_out)
                 }
             }
-            asi_write(dst, c)
+            if (g_asi_len as usize) < dst.len {
+                dst[g_asi_len as usize] = c
+                g_asi_len += 1u32
+            } else {
+                asi_full(dst.len as u32)
+            }
             i += 1
             if paren_depth == 0 {
                 angle_depth = 0u32
@@ -4527,7 +4745,12 @@ func asi_normalize_into(src: []u8, dst: []mut u8) -> usize {
                 stmt_is_value_rhs = true
             }
         }
-        asi_write(dst, c)
+        if (g_asi_len as usize) < dst.len {
+            dst[g_asi_len as usize] = c
+            g_asi_len += 1u32
+        } else {
+            asi_full(dst.len as u32)
+        }
         i += 1
         if c == ASCII_SEMI && paren_depth == 0 {
             angle_depth = 0u32
@@ -5102,14 +5325,24 @@ func field_argument(name: str, owned: u32) -> u32 {
 func field_owned(src: []u8) -> u32 {
     var found: u32 = 0
     var i: usize = 0
-    while i + 12 < src.len {
-        if src[i] != 102 || src[i + 1] != 117 || src[i + 2] != 110 || src[i + 3] != 99 || (i > 0 && asi_is_id_cont(src[i - 1])) || asi_is_id_cont(src[i + 4]) {
-            i += 1
+    let limit: usize = src.len
+    while i + 12usize < limit {
+        let b3: u8 = src[i + 3usize]
+        if b3 != 99u8 {
+            if b3 != 102u8 && b3 != 117u8 && b3 != 110u8 {
+                i += 4usize
+            } else {
+                i += 1usize
+            }
+            continue
+        }
+        if src[i] != 102u8 || src[i + 1usize] != 117u8 || src[i + 2usize] != 110u8 || (i > 0usize && asi_is_id_cont(src[i - 1usize])) || asi_is_id_cont(src[i + 4usize]) {
+            i += 1usize
             continue
         }
         let st = asi_skip_ws_comments(src, (i + 4) as u32)
         var en = st
-        while (en as usize) < src.len && asi_is_id_cont(src[en as usize]) {
+        while (en as usize) < limit && asi_is_id_cont(src[en as usize]) {
             en += 1
         }
         var bit: u32 = 0
@@ -5123,7 +5356,7 @@ func field_owned(src: []u8) -> u32 {
         if bit != 0 && field_top(src, i) {
             found |= bit
         }
-        i += 4
+        i += 4usize
     }
     return found
 }
