@@ -1,0 +1,636 @@
+pkg system
+
+// Windows amd64. The compiler binds these imports only for the trusted
+// runtime. Programs still use the common descriptor and error conventions.
+extern "windows" func GetStdHandle(which: usize) -> usize
+
+extern "windows" func ReadFile(file: usize, data: usize, size: usize, done: usize, overlap: usize) -> usize
+
+extern "windows" func WriteFile(file: usize, data: usize, size: usize, done: usize, overlap: usize) -> usize
+
+extern "windows" func GetLastError() -> usize
+
+extern "windows" func GetCurrentProcessId() -> usize
+
+extern "windows" func GetCommandLineW() -> usize
+
+extern "windows" func CommandLineToArgvW(line: usize, count: usize) -> usize
+
+extern "windows" func LocalFree(mem: usize) -> usize
+
+extern "windows" func GetEnvironmentStringsW() -> usize
+
+extern "windows" func FreeEnvironmentStringsW(block: usize) -> usize
+
+extern "windows" func VirtualAlloc(start: usize, size: usize, how: usize, protect: usize) -> usize
+
+extern "windows" func VirtualFree(start: usize, size: usize, how: usize) -> usize
+
+extern "windows" func WideCharToMultiByte(page: usize, flags: usize, src: usize, len: usize, dest: usize, cap: usize, def: usize, used: usize) -> usize
+
+extern "windows" func MultiByteToWideChar(page: usize, flags: usize, src: usize, len: usize, dest: usize, cap: usize) -> usize
+
+extern "windows" func GetModuleFileNameW(module: usize, buf: usize, size: usize) -> usize
+
+extern "windows" func QueryPerformanceCounter(out: usize) -> usize
+
+extern "windows" func QueryPerformanceFrequency(out: usize) -> usize
+
+extern "windows" func GetSystemTimeAsFileTime(out: usize) -> usize
+
+func os_arm64() -> bool {
+    return false
+}
+
+func os_pid() -> usize {
+    return GetCurrentProcessId() & 0xffffffff
+}
+
+func winUTF8(wide: usize, units: usize, dest: usize, cap: usize) -> usize {
+    return WideCharToMultiByte(65001, 0, wide, units, dest, cap, 0, 0) & 0xffffffff
+}
+
+// A command line includes its terminator in the 32767 UTF-16 code unit
+// limit. Each argument except argv[0] needs at least one separator.
+var winArgs: [98304]u8
+
+var winEnds: [16386]u32
+
+var winArgCount: usize
+
+func os_argc() -> usize {
+    if winArgCount != 0 {
+        return winArgCount
+    }
+    var count: u32 = 0
+    let args = CommandLineToArgvW(GetCommandLineW(), (&count) as usize)
+    if args == 0 {
+        return 0
+    }
+    defer LocalFree(args)
+    if count >= winEnds.len {
+        return 0
+    }
+    var used: usize = 0
+    for i in 0..(count as usize) {
+        let s = readWord(args + 8 * i)
+        if used >= winArgs.len {
+            return 0
+        }
+        let added = winUTF8(s, 0xffffffff, (&winArgs[used]) as usize, winArgs.len - used)
+        if added == 0 {
+            return 0
+        }
+        used += added
+        winEnds[i + 1] = used as u32
+    }
+    winArgCount = count as usize
+    return winArgCount
+}
+
+func os_argv(i: usize) -> str {
+    if i >= os_argc() {
+        return ""
+    }
+    return winArgs[(winEnds[i] as usize)..((winEnds[i + 1] as usize) - 1)].as_str()
+}
+
+// Keep a process-lifetime snapshot. Borrowed strings remain valid across
+// subsequent lookups, even when one value contains a second equals sign.
+var winEnv: usize
+
+func winEnvironment() -> usize {
+    if winEnv != 0 {
+        return winEnv
+    }
+    let block = GetEnvironmentStringsW()
+    if block == 0 {
+        return 0
+    }
+    defer FreeEnvironmentStringsW(block)
+    var p = block
+    while readByte(p) != 0 || readByte(p + 1) != 0 {
+        while readByte(p) != 0 || readByte(p + 1) != 0 {
+            p += 2
+        }
+        p += 2
+    }
+    let units = (p - block) / 2 + 1
+    let size = winUTF8(block, units, 0, 0)
+    if size == 0 {
+        return 0
+    }
+    let data = VirtualAlloc(0, size, 0x3000, 4)
+    if data == 0 {
+        return 0
+    }
+    if winUTF8(block, units, data, size) != size {
+        VirtualFree(data, 0, 0x8000)
+        return 0
+    }
+    winEnv = data
+    return data
+}
+
+func winFold(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+func os_env(name: str) -> ?str {
+    var p = winEnvironment()
+    if p == 0 || name.len == 0 {
+        return none
+    }
+    while readByte(p) != 0 {
+        let entry = cstring(p)
+        if entry.len > name.len && entry[name.len] == 61 {
+            var i: usize = 0
+            while i < name.len && name[i] != 61 && winFold(name[i]) == winFold(entry[i]) {
+                i += 1
+            }
+            if i == name.len {
+                return some(borrow(p + i + 1, entry.len - i - 1))
+            }
+        }
+        p += entry.len + 1
+    }
+    return none
+}
+
+func os_self_exe(mut buf: []mut u8) -> str {
+    if buf.len == 0 {
+        return ""
+    }
+    var path: [32768]u16
+    let p = (&path[0]) as usize
+    let n = GetModuleFileNameW(0, p, path.len) & 0xffffffff
+    if n == 0 || n >= path.len {
+        return ""
+    }
+    let size = winUTF8(p, n, (&buf[0]) as usize, buf.len)
+    return buf[0..size].as_str()
+}
+
+func time(id: usize) -> u64 {
+    var ticks: u64 = 0
+    if id == 0 {
+        GetSystemTimeAsFileTime((&ticks) as usize)
+        // Convert 100 ns ticks from 1601 to nanoseconds from 1970.
+        return (ticks - 116444736000000000) * 100
+    }
+    var hz: u64 = 0
+    let gotRate = QueryPerformanceFrequency((&hz) as usize)
+    let gotTicks = QueryPerformanceCounter((&ticks) as usize)
+    assert((gotRate as u32) != 0 && hz != 0 && (gotTicks as u32) != 0)
+    return (ticks / hz) * 1000000000 + (ticks % hz) * 1000000000 / hz
+}
+
+extern "windows" func CreateFileW(path: usize, access: usize, share: usize, sa: usize, disposition: usize, flags: usize, template: usize) -> usize
+
+extern "windows" func CloseHandle(handle: usize) -> usize
+
+extern "windows" func GetFileSizeEx(file: usize, out: usize) -> usize
+
+extern "windows" func GetFileAttributesW(path: usize) -> usize
+
+extern "windows" func SetFilePointerEx(file: usize, distance: usize, result: usize, whence: usize) -> usize
+
+extern "windows" func SetEndOfFile(file: usize) -> usize
+
+extern "windows" func FlushFileBuffers(file: usize) -> usize
+
+extern "windows" func MoveFileExW(src: usize, dest: usize, flags: usize) -> usize
+
+extern "windows" func DeleteFileW(path: usize) -> usize
+
+extern "windows" func CreateDirectoryW(path: usize, sa: usize) -> usize
+
+extern "windows" func CreateFileMappingW(file: usize, sa: usize, protect: usize, hi: usize, lo: usize, name: usize) -> usize
+
+extern "windows" func MapViewOfFile(mapping: usize, access: usize, hi: usize, lo: usize, size: usize) -> usize
+
+extern "windows" func UnmapViewOfFile(addr: usize) -> usize
+
+func winErr(code: u32) -> i32 {
+    if code == 2 || code == 3 {
+        return 2
+    }
+    if code == 4 {
+        return 24
+    }
+    if code == 5 || code == 32 || code == 33 {
+        return 13
+    }
+    if code == 6 {
+        return 9
+    }
+    if code == 8 || code == 14 {
+        return 12
+    }
+    if code == 17 {
+        return 18
+    }
+    if code == 19 {
+        return 30
+    }
+    if code == 39 || code == 112 {
+        return 28
+    }
+    if code == 80 || code == 183 {
+        return 17
+    }
+    if code == 87 || code == 123 {
+        return 22
+    }
+    if code == 109 {
+        return 32
+    }
+    if code == 145 {
+        return 39
+    }
+    if code == 206 {
+        return 36
+    }
+    if code == 267 {
+        return 20
+    }
+    return 5
+}
+
+func winError() -> i32 {
+    return winErr(GetLastError() as u32)
+}
+
+// The descriptor table stores full-width handles. Returning a raw handle as
+// i32 would truncate it and confuse standard streams with opened files.
+var winFiles: [1024]usize
+
+func winHandle(fd: usize) -> usize {
+    if fd < 3 {
+        return GetStdHandle(0xfffffff6 - fd)
+    }
+    if fd >= winFiles.len {
+        return 0
+    }
+    return winFiles[fd]
+}
+
+func winPath(path: str, mut buf: []mut u16) -> !usize {
+    if path.len == 0 || path.len >= buf.len {
+        fail 22
+    }
+    for c in path {
+        if c == 0 {
+            fail 22
+        }
+    }
+    let dest = (&buf[0]) as usize
+    let n = MultiByteToWideChar(65001, 8, readWord((&path) as usize), path.len, dest, buf.len - 1) & 0xffffffff
+    if n == 0 {
+        fail 22
+    }
+    for i in 0..n {
+        if buf[i] == 47 {
+            buf[i] = 92
+        }
+    }
+    buf[n] = 0
+    return n
+}
+
+func open(path: str, flags: usize, mode: usize) -> !i32 {
+    var buf: [4096]u16
+    winPath(path, buf)?
+    var fd: usize = 3
+    while fd < winFiles.len && winFiles[fd] != 0 {
+        fd += 1
+    }
+    if fd == winFiles.len {
+        fail 24
+    }
+    var access: usize = 0x80000000
+    var disposition: usize = 3 // OPEN_EXISTING
+    if (flags & 3) == 1 {
+        access = 0x40000000
+    }
+    if (flags & 3) == 2 {
+        access = 0xc0000000
+    }
+    if (flags & 1024) != 0 {
+        access = 4
+    } // FILE_APPEND_DATA
+    if (flags & 64) != 0 {
+        disposition = 4 // OPEN_ALWAYS
+        if (flags & 128) != 0 {
+            disposition = 1
+        } // CREATE_NEW
+        else if (flags & 512) != 0 {
+            disposition = 2
+        } // CREATE_ALWAYS
+    }
+    // Share reads, writes and replacements, including when a view is live.
+    let file = CreateFileW((&buf[0]) as usize, access, 7, 0, disposition, 0, 0)
+    if file == 0xffffffffffffffff {
+        fail winError()
+    }
+    winFiles[fd] = file
+    return fd as i32
+}
+
+func fs_close(fd: i32) {
+    let i = fd as usize
+    if i >= 3 && i < winFiles.len && winFiles[i] != 0 {
+        CloseHandle(winFiles[i])
+        winFiles[i] = 0
+    }
+}
+
+func fs_fsize(fd: i32) -> !u64 {
+    var size: u64 = 0
+    if (GetFileSizeEx(winHandle(fd as usize), (&size) as usize) as u32) == 0 {
+        fail winError()
+    }
+    return size
+}
+
+func fs_fsync(fd: i32) -> !void {
+    if (FlushFileBuffers(winHandle(fd as usize)) as u32) == 0 {
+        fail winError()
+    }
+}
+
+func winTransfer(file: usize, data: usize, size: usize, write: bool) -> i64 {
+    var count: u32 = 0
+    var ok: usize = 0
+    var want = size
+    if want > 0x40000000 {
+        want = 0x40000000
+    }
+    if write {
+        ok = WriteFile(file, data, want, (&count) as usize, 0)
+    } else {
+        ok = ReadFile(file, data, want, (&count) as usize, 0)
+    }
+    if (ok as u32) == 0 {
+        let code = GetLastError() as u32
+        if !write && (code == 109 || code == 38) {
+            return 0
+        }
+        return 0 - (winErr(code) as i64)
+    }
+    return count as i64
+}
+
+func sys_1(n: usize, fd: usize, data: usize, size: usize, d: usize, e: usize, f: usize) -> i64 {
+    return winTransfer(winHandle(fd), data, size, true)
+}
+
+func sys_0(n: usize, fd: usize, data: usize, size: usize, d: usize, e: usize, f: usize) -> i64 {
+    return winTransfer(winHandle(fd), data, size, false)
+}
+
+// The common writeAll loop debits the scoped disk budget before calling
+// sys. Synchronous handles have a cursor, even with an explicit offset.
+// Restore that cursor after positional requests, including on failure.
+func windowsCall(n: usize, fd: usize, data: usize, size: usize, offset: usize, e: usize, f: usize) -> i64 {
+    let file = winHandle(fd)
+    if n < 2 {
+        return winTransfer(file, data, size, n == 1)
+    }
+    if n != 17 && n != 18 && n != 77 {
+        return -38
+    }
+    var saved: usize = 0
+    var pos = offset
+    if n == 77 {
+        pos = data
+    }
+    if (pos as i64) < 0 {
+        return -22
+    }
+    if (SetFilePointerEx(file, 0, (&saved) as usize, 1) as u32) == 0 {
+        return 0 - (winError() as i64)
+    }
+    if (SetFilePointerEx(file, pos, 0, 0) as u32) == 0 {
+        return 0 - (winError() as i64)
+    }
+    var rc: i64 = 0
+    if n == 77 {
+        if (SetEndOfFile(file) as u32) == 0 {
+            rc = 0 - (winError() as i64)
+        }
+    } else {
+        rc = winTransfer(file, data, size, n == 18)
+    }
+    if (SetFilePointerEx(file, saved, 0, 0) as u32) == 0 && rc >= 0 {
+        return 0 - (winError() as i64)
+    }
+    return rc
+}
+
+func fs_mmap_ro(path: str) -> ![]u8 {
+    let fd = fs_open_ro(path)?
+    defer fs_close(fd)
+    let n = fs_fsize(fd)? as usize
+    if n == 0 {
+        return borrow(0, 0).bytes()
+    }
+    let mapping = CreateFileMappingW(winHandle(fd as usize), 0, 2, 0, 0, 0)
+    if mapping == 0 {
+        fail winError()
+    }
+    defer CloseHandle(mapping)
+    let addr = MapViewOfFile(mapping, 4, 0, 0, n)
+    if addr == 0 {
+        fail winError()
+    }
+    return borrow(addr, n).bytes()
+}
+
+func fs_munmap(view: []u8) {
+    if view.len > 0 {
+        UnmapViewOfFile((&view[0]) as usize)
+    }
+}
+
+func fs_exists(path: str) -> bool {
+    var buf: [4096]u16
+    let got = winPath(path, buf)
+    if got.err != 0 {
+        return false
+    }
+    return (GetFileAttributesW((&buf[0]) as usize) as u32) != 0xffffffff
+}
+
+func fs_unlink(path: str) {
+    var buf: [4096]u16
+    let got = winPath(path, buf)
+    if got.err == 0 {
+        DeleteFileW((&buf[0]) as usize)
+    }
+}
+
+func fs_rename(from: str, to: str) -> !void {
+    var a: [4096]u16
+    var b: [4096]u16
+    winPath(from, a)?
+    winPath(to, b)?
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if (MoveFileExW((&a[0]) as usize, (&b[0]) as usize, 9) as u32) == 0 {
+        fail winError()
+    }
+}
+
+func winDirectory(path: usize) -> !void {
+    let attr = GetFileAttributesW(path) as u32
+    if attr == 0xffffffff {
+        fail winError()
+    }
+    if (attr & 16) == 0 {
+        fail 20
+    }
+}
+
+func fs_sync_dir(path: str) -> !void {
+    // Win32 flushes the replacement at MoveFileExW. There is no separate
+    // FlushFileBuffers for a directory. Still reject a bad directory.
+    var buf: [4096]u16
+    winPath(path, buf)?
+    winDirectory((&buf[0]) as usize)?
+}
+
+func fs_mkdir_all(path: str) -> !void {
+    var buf: [4096]u16
+    let n = winPath(path, buf)?
+    let addr = (&buf[0]) as usize
+    var start: usize = 1
+    if n >= 2 && buf[1] == 58 {
+        start = 3
+    } else if n >= 2 && buf[0] == 92 && buf[1] == 92 {
+        // A UNC server and its share must already exist.
+        start = 2
+        while start < n && buf[start] != 92 {
+            start += 1
+        }
+        if start < n {
+            start += 1
+        }
+        while start < n && buf[start] != 92 {
+            start += 1
+        }
+        start += 1
+    }
+    for i in start..n + 1 {
+        if (i == n || buf[i] == 92) && buf[i - 1] != 92 {
+            let old = buf[i]
+            buf[i] = 0
+            if (CreateDirectoryW(addr, 0) as u32) == 0 {
+                let code = GetLastError() as u32
+                if code != 183 {
+                    fail winErr(code)
+                }
+                winDirectory(addr)?
+            }
+            buf[i] = old
+        }
+    }
+    winDirectory(addr)?
+}
+
+extern "windows" func GetModuleHandleW(name: usize) -> usize
+
+extern "windows" func GetFileInformationByHandleEx(file: usize, info: usize, data: usize, size: usize) -> usize
+
+// Hash the PE headers and code. Import pointers and writable globals change
+// between runs and are not part of the code image.
+func os_image_sum() -> u64 {
+    let base = GetModuleHandleW(0)
+    let opt = base + (readWord(base + 60) & 0xffffffff) + 24
+    let end = (readWord(opt + 20) & 0xffffffff) + (readWord(opt + 4) & 0xffffffff)
+    var sum: u64 = 14695981039346656037
+    var at: usize = 0
+    while at + 8 <= end {
+        sum = (sum ^ readWord(base + at)) * 1099511628211
+        sum ^= (sum >> 32)
+        at += 8
+    }
+    return sum
+}
+
+// FileIdBothDirectoryInfo supplies a file ID and a UTF-16 name of known
+// length. Convert each entry into the dirent64 layout returned by fs.list
+// on Linux. Report reparse points as links, never ordinary directories.
+func fs_list(path: str, mut buf: []mut u8) -> !usize {
+    var wide: [4096]u16
+    let p = (&wide[0]) as usize
+    winPath(path, wide)?
+    winDirectory(p)?
+    // FILE_LIST_DIRECTORY, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+    let dir = CreateFileW(p, 1, 7, 0, 3, 0x02000000, 0)
+    if dir == 0xffffffffffffffff {
+        fail winError()
+    }
+    defer CloseHandle(dir)
+    var part: [8192]u8
+    var pos: usize = 0
+    while true {
+        if (GetFileInformationByHandleEx(dir, 10, (&part[0]) as usize, part.len) as u32) == 0 {
+            let code = GetLastError() as u32
+            if code == 18 {
+                return pos
+            }
+            fail winErr(code)
+        }
+        var at: usize = 0
+        while true {
+            if part.len - at < 104 {
+                fail 5
+            }
+            let base = (&part[at]) as usize
+            let step = readWord(base) & 0xffffffff
+            let attr = readWord(base + 56) & 0xffffffff
+            let bytes = readWord(base + 60) & 0xffffffff
+            if bytes == 0 || bytes % 2 != 0 || bytes > part.len - at - 104 {
+                fail 5
+            }
+            let name = winUTF8(base + 104, bytes / 2, 0, 0)
+            if name == 0 {
+                fail 5
+            }
+            let width = (27 + name) & (0 - 8)
+            if width > buf.len - pos {
+                fail 28
+            }
+            for i in 0..8 {
+                buf[pos + i] = part[at + 96 + i]
+                buf[pos + 8 + i] = ((pos + width) >> (8 * i)) as u8
+            }
+            buf[pos + 16] = width as u8
+            buf[pos + 17] = (width >> 8) as u8
+            var kind: u8 = 8
+            if (attr & 0x400) != 0 {
+                kind = 10
+            } else if (attr & 16) != 0 {
+                kind = 4
+            }
+            buf[pos + 18] = kind
+            if winUTF8(base + 104, bytes / 2, (&buf[pos + 19]) as usize, name) != name {
+                fail 5
+            }
+            for i in 19 + name..width {
+                buf[pos + i] = 0
+            }
+            pos += width
+            if step == 0 {
+                break
+            }
+            if step < 104 + bytes || step > part.len - at {
+                fail 5
+            }
+            at += step
+        }
+    }
+}

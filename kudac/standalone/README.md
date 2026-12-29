@@ -374,12 +374,26 @@ It defaults to the host platform. Each compiler can emit all targets.
 ./bin/kuda build --platform=linux/arm64 -o ./hello-arm examples/hello_cell.kd
 ./bin/kuda build --platform=linux/amd64 -o ./hello-x86 examples/hello_cell.kd
 ./bin/kuda build --platform=darwin/arm64 -o ./hello-mac examples/hello_cell.kd
+./bin/kuda build --platform=windows/amd64 -o ./hello.exe examples/hello_cell.kd
 ```
 
 The third program is for macOS on Apple Silicon. That platform has no
 threads, channels or network yet. See
 [Build for macOS on Apple Silicon](#build-for-macos-on-apple-silicon).
 `./bin/kuda targets` prints the platforms and what each one leaves out.
+
+The Windows package target emits a PE32+ executable directly. It uses
+Windows system libraries for Unicode paths and arguments, redirected
+streams, memory maps, clocks and Winsock TCP and UDP. No C toolchain or
+Windows SDK is needed to build it. Use numeric addresses such as
+`127.0.0.1:8080` or `[::1]:8080`. A process can open up to 1,024 sockets
+and poll up to 256 at once. File replacement uses write-through moves.
+Directory sync checks the directory but cannot flush it as on Linux.
+
+Windows builds are single-threaded. The compiler rejects `par`, `chan`,
+`alt`, Linux syscall policies, tape, facts and instruction counts on this
+target. Only the bundled runtime can declare Windows imports. The image
+uses a fixed base without address randomization and commits a 64 MiB stack.
 
 Use `run` for the host platform. To execute a cross-compiled file, move it
 to a matching host or use a compatible emulator.

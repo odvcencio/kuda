@@ -1,0 +1,524 @@
+pkg linuxrt
+
+// Single-threaded Windows package runtime. Keep full-width SOCKET values in
+// a separate table. The public i32 handles never alias the file table.
+// The address parser, peer formatter and error contract are shared with
+// emit/native/linux.kd. Windows uses AF_INET6 = 23 and its own poll bits.
+extern "winsock" func WSAStartup(version: usize, data: usize) -> usize
+
+extern "winsock" func WSAGetLastError() -> usize
+
+extern "winsock" func WSASocketW(af: usize, kind: usize, proto: usize, info: usize, group: usize, flags: usize) -> usize
+
+extern "winsock" func ioctlsocket(s: usize, cmd: usize, arg: usize) -> usize
+
+extern "winsock" func closesocket(s: usize) -> usize
+
+extern "winsock" func setsockopt(s: usize, level: usize, key: usize, value: usize, size: usize) -> usize
+
+extern "winsock" func getsockopt(s: usize, level: usize, key: usize, value: usize, size: usize) -> usize
+
+extern "winsock" func getsockname(s: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func getpeername(s: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func bind(s: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func listen(s: usize, backlog: usize) -> usize
+
+extern "winsock" func accept(s: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func connect(s: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func shutdown(s: usize, how: usize) -> usize
+
+extern "winsock" func send(s: usize, p: usize, n: usize, flags: usize) -> usize
+
+extern "winsock" func recv(s: usize, p: usize, n: usize, flags: usize) -> usize
+
+extern "winsock" func sendto(s: usize, p: usize, n: usize, flags: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func recvfrom(s: usize, p: usize, n: usize, flags: usize, addr: usize, size: usize) -> usize
+
+extern "winsock" func WSAPoll(items: usize, count: usize, ms: usize) -> usize
+
+extern "windows" func GetTickCount64() -> usize
+
+extern "windows" func Sleep(ms: usize) -> usize
+
+const SocketBase: i32 = 0x10000000
+
+var winSockets: [1024]usize
+
+var wsaReady: bool
+
+func winSockError(code: usize) -> i32 {
+    if code == 10004 {
+        return 4
+    }
+    if code == 10013 {
+        return 13
+    }
+    if code == 10014 {
+        return 14
+    }
+    if code == 10022 {
+        return 22
+    }
+    if code == 10024 {
+        return 24
+    }
+    if code == 10035 {
+        return 11
+    }
+    if code == 10036 {
+        return 115
+    }
+    if code == 10037 {
+        return 114
+    }
+    if code == 10038 {
+        return 88
+    }
+    // WSAEDESTADDRREQ through WSAECONNREFUSED follow Linux errno order.
+    if code >= 10039 && code <= 10061 {
+        return (code - 9950) as i32
+    }
+    if code == 10062 {
+        return 40
+    }
+    if code == 10063 {
+        return 36
+    }
+    if code == 10064 {
+        return 112
+    }
+    if code == 10065 {
+        return 113
+    }
+    return 5
+}
+
+func winLast() -> i32 {
+    return winSockError(WSAGetLastError())
+}
+
+func winHandle(fd: i32) -> !usize {
+    if fd < SocketBase || fd >= SocketBase + 1024 {
+        fail 9
+    }
+    let slot = winSockets[(fd - SocketBase) as usize]
+    if slot == 0 {
+        fail 9
+    }
+    return slot - 1
+}
+
+func winNetClose(fd: i32) {
+    let socketID = winHandle(fd)
+    if socketID.err == 0 {
+        winSockets[(fd - SocketBase) as usize] = 0
+        let _done = closesocket(socketID.val)
+    }
+}
+
+func winAdopt(s: usize) -> !i32 {
+    if s == 0xffffffffffffffff {
+        fail winLast()
+    }
+    errdefer {
+        let _done = closesocket(s)
+    }
+    var on: u32 = 1
+    if ioctlsocket(s, 0x8004667e, (&on) as usize) != 0 {
+        fail winLast()
+    }
+    for i in 0..winSockets.len {
+        if winSockets[i] == 0 {
+            winSockets[i] = s + 1
+            return SocketBase + (i as i32)
+        }
+    }
+    fail 24
+}
+
+func winSocket(family: u8, kind: usize) -> !i32 {
+    if !wsaReady {
+        var info: [64]u64
+        let rc = WSAStartup(0x202, (&info[0]) as usize)
+        if rc != 0 {
+            fail winSockError(rc)
+        }
+        wsaReady = true
+    }
+    // WSA_FLAG_NO_HANDLE_INHERIT
+    return winAdopt(WSASocketW(family as usize, kind, 0, 0, 0, 128))?
+}
+
+func winDeadline(ms: u32) -> usize {
+    return GetTickCount64() + (ms as usize)
+}
+
+func winRemaining(until: usize) -> usize {
+    if until == 0 {
+        return 0xffffffff
+    }
+    let now = GetTickCount64()
+    if now >= until {
+        return 0
+    }
+    if until - now > 0x7fffffff {
+        return 0x7fffffff
+    }
+    return until - now
+}
+
+func winWait(s: usize, interest: u64, until: usize) -> !i32 {
+    var entries: [2]u64
+    entries[0] = s as u64
+    while true {
+        entries[1] = interest
+        let ms = winRemaining(until)
+        if ms == 0 {
+            fail 110
+        }
+        let rc = WSAPoll((&entries[0]) as usize, 1, ms) as i32
+        if rc > 0 {
+            return 0
+        }
+        if rc < 0 {
+            fail winLast()
+        }
+    }
+    fail 5
+}
+
+func winAddress(endpoint: str, mut addr: []mut u8) -> !usize {
+    let size = address(endpoint, addr)?
+    if addr[0] == 10 {
+        addr[0] = 23
+    }
+    return size as usize
+}
+
+func winBind(endpoint: str, kind: usize) -> !i32 {
+    var addr: [28]u8
+    let size = winAddress(endpoint, addr)?
+    let fd = winSocket(addr[0], kind)?
+    errdefer winNetClose(fd)
+    let s = winHandle(fd)?
+    if bind(s, (&addr[0]) as usize, size) != 0 {
+        fail winLast()
+    }
+    if kind == 1 && listen(s, 128) != 0 {
+        fail winLast()
+    }
+    return fd
+}
+
+func winNetListen(endpoint: str) -> !i32 {
+    return winBind(endpoint, 1)?
+}
+
+func winNetUDPBind(endpoint: str) -> !i32 {
+    return winBind(endpoint, 2)?
+}
+
+func winNetLocalPort(fd: i32) -> !u16 {
+    var addr: [28]u8
+    var size: u32 = 28
+    let s = winHandle(fd)?
+    if getsockname(s, (&addr[0]) as usize, (&size) as usize) != 0 {
+        fail winLast()
+    }
+    return ((addr[2] as u16) << 8) | (addr[3] as u16)
+}
+
+func winNetPeerAddr(fd: i32, mut out: []mut u8) -> !usize {
+    var addr: [28]u8
+    var size: u32 = 28
+    let s = winHandle(fd)?
+    if getpeername(s, (&addr[0]) as usize, (&size) as usize) != 0 {
+        fail winLast()
+    }
+    if addr[0] == 23 {
+        addr[0] = 10
+    }
+    return endpointBytes(addr, out, false)?
+}
+
+func winNetShutdown(fd: i32, how: i32) -> !i32 {
+    let s = winHandle(fd)?
+    if shutdown(s, how as usize) != 0 {
+        fail winLast()
+    }
+    return 0
+}
+
+func winFast(s: usize) {
+    let on: u32 = 1
+    let _set = setsockopt(s, 6, 1, (&on) as usize, 4)
+}
+
+func winAccept(fd: i32, until: usize) -> !i32 {
+    let s = winHandle(fd)?
+    while true {
+        let peer = accept(s, 0, 0)
+        if peer != 0xffffffffffffffff {
+            let other = winAdopt(peer)?
+            winFast(peer)
+            return other
+        }
+        let err = winLast()
+        if err != 11 && err != 4 && err != 103 {
+            fail err
+        }
+        let _ready = winWait(s, 0x0100, until)?
+    }
+    fail 5
+}
+
+func winNetAccept(fd: i32) -> !i32 {
+    return winAccept(fd, 0)?
+}
+
+func winNetAcceptTimeout(fd: i32, ms: u32) -> !i32 {
+    return winAccept(fd, winDeadline(ms))?
+}
+
+func winNetDialTimeout(endpoint: str, ms: u32) -> !i32 {
+    var addr: [28]u8
+    let size = winAddress(endpoint, addr)?
+    let fd = winSocket(addr[0], 1)?
+    errdefer winNetClose(fd)
+    let s = winHandle(fd)?
+    if connect(s, (&addr[0]) as usize, size) != 0 {
+        let err = winLast()
+        if err != 11 && err != 115 && err != 4 {
+            fail err
+        }
+        let _ready = winWait(s, 0x0010, winDeadline(ms))?
+        var code: u32
+        var len: u32 = 4
+        if getsockopt(s, 0xffff, 0x1007, (&code) as usize, (&len) as usize) != 0 {
+            fail winLast()
+        }
+        if code != 0 {
+            fail winSockError(code as usize)
+        }
+    }
+    winFast(s)
+    return fd
+}
+
+func winNetDial(endpoint: str) -> !i32 {
+    return winNetDialTimeout(endpoint, 5000)?
+}
+
+func winCount(size: usize) -> usize {
+    if size > 0x7fffffff {
+        return 0x7fffffff
+    }
+    return size
+}
+
+func winRead(fd: i32, mut data: []mut u8, until: usize) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let s = winHandle(fd)?
+    while true {
+        let n = recv(s, (&data[0]) as usize, winCount(data.len), 0) as i32
+        if n >= 0 {
+            return n as usize
+        }
+        let err = winLast()
+        if err != 11 && err != 4 {
+            fail err
+        }
+        let _ready = winWait(s, 0x0100, until)?
+    }
+    fail 5
+}
+
+func winNetRead(fd: i32, mut data: []mut u8) -> !usize {
+    return winRead(fd, data, 0)?
+}
+
+func winNetReadTimeout(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
+    return winRead(fd, data, winDeadline(ms))?
+}
+
+func winWrite(fd: i32, data: []u8, until: usize) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let s = winHandle(fd)?
+    var pos: usize = 0
+    while pos < data.len {
+        if pos != 0 && until != 0 && GetTickCount64() >= until {
+            fail 110
+        }
+        let n = send(s, (&data[pos]) as usize, winCount(data.len - pos), 0) as i32
+        if n > 0 {
+            pos += (n as usize)
+            continue
+        }
+        if n == 0 {
+            fail 32
+        }
+        let err = winLast()
+        if err != 11 && err != 4 {
+            fail err
+        }
+        let _ready = winWait(s, 0x0010, until)?
+    }
+    return pos
+}
+
+func winNetWrite(fd: i32, data: []u8) -> !usize {
+    return winWrite(fd, data, 0)?
+}
+
+func winNetWriteTimeout(fd: i32, data: []u8, ms: u32) -> !usize {
+    return winWrite(fd, data, winDeadline(ms))?
+}
+
+func winNetUDPSendTo(fd: i32, endpoint: str, data: []u8) -> !usize {
+    if data.len > 65535 {
+        fail 90
+    }
+    let s = winHandle(fd)?
+    var addr: [28]u8
+    let size = winAddress(endpoint, addr)?
+    var empty: u8
+    var ptr = (&empty) as usize
+    if data.len > 0 {
+        ptr = (&data[0]) as usize
+    }
+    while true {
+        let n = sendto(s, ptr, data.len, 0, (&addr[0]) as usize, size) as i32
+        if n >= 0 {
+            return n as usize
+        }
+        let err = winLast()
+        if err != 11 && err != 4 {
+            fail err
+        }
+        let _ready = winWait(s, 0x0010, 0)?
+    }
+    fail 5
+}
+
+func winNetUDPRecvFrom(fd: i32, mut data: []mut u8, mut peer: []mut u8, ms: u32) -> !usize {
+    let s = winHandle(fd)?
+    var addr: [28]u8
+    var empty: u8
+    var ptr = (&empty) as usize
+    if data.len > 0 {
+        ptr = (&data[0]) as usize
+    }
+    let until = winDeadline(ms)
+    while true {
+        var size: u32 = 28
+        let n = recvfrom(s, ptr, winCount(data.len), 0, (&addr[0]) as usize, (&size) as usize) as i32
+        var err: i32 = 0
+        if n < 0 {
+            err = winLast()
+        }
+        // WSAEMSGSIZE on a short buffer still fills it with the prefix.
+        if err == 0 || err == 90 {
+            if addr[0] == 23 {
+                addr[0] = 10
+            }
+            let _length = endpointBytes(addr, peer, true)?
+            if err == 90 {
+                return data.len
+            }
+            return n as usize
+        }
+        if err != 11 && err != 4 {
+            fail err
+        }
+        let _ready = winWait(s, 0x0100, until)?
+    }
+    fail 5
+}
+
+func winNetPoll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
+    if fds.len > 256 || events.len != fds.len || out.len < fds.len {
+        fail 22
+    }
+    var items: [512]u64
+    var ids: [256]usize
+    var count: usize = 0
+    var ready: usize = 0
+    for i in 0..fds.len {
+        out[i] = 0
+        if fds[i] < 0 {
+            continue
+        }
+        let s = winHandle(fds[i])
+        if s.err != 0 {
+            out[i] = 32
+            ready += 1
+            continue
+        }
+        var query: u64 = 0
+        if (events[i] & 1) != 0 {
+            query |= 0x100
+        }
+        if (events[i] & 2) != 0 {
+            query |= 0x200
+        }
+        if (events[i] & 4) != 0 {
+            query |= 0x10
+        }
+        ids[count] = i
+        items[2 * count] = s.val as u64
+        items[2 * count + 1] = query
+        count += 1
+    }
+    let until = winDeadline(ms)
+    while true {
+        var wait = winRemaining(until)
+        if ready != 0 {
+            wait = 0
+        }
+        if count == 0 {
+            if wait == 0 {
+                return ready
+            }
+            let _slept = Sleep(wait)
+        } else {
+            let rc = WSAPoll((&items[0]) as usize, count, wait) as i32
+            if rc < 0 {
+                fail winLast()
+            }
+            if rc > 0 || wait == 0 {
+                break
+            }
+        }
+        if winRemaining(until) == 0 {
+            return ready
+        }
+    }
+    for i in 0..count {
+        let r = (items[i * 2 + 1] >> 16) as u16
+        var flags = (r & 7) << 3
+        if (r & 0x100) != 0 {
+            flags |= 1
+        }
+        if (r & 0x200) != 0 {
+            flags |= 2
+        }
+        if (r & 0x10) != 0 {
+            flags |= 4
+        }
+        out[ids[i]] = flags
+        if flags != 0 {
+            ready += 1
+        }
+    }
+    return ready
+}
