@@ -6,6 +6,7 @@ pkg kudac
 // The host passes one device address per slice and a shared u32 length.
 const (
     KpMaxParams: u32 = 16
+    KpMaxLocals: u32 = 16
     KpMaxExprDepth: u32 = 32
     KpMaxRegs: u32 = 32
 )
@@ -23,6 +24,21 @@ var kp_count: u32
 var kp_out: u32
 
 var kp_lane: u32
+
+var kp_uses_tanh: bool
+
+var kp_locals: [16]u32
+
+var kp_local_count: u32
+
+func kp_local(src: []u8, n: u32) -> u32 {
+    for i in 0..kp_local_count {
+        if fl_text(src, kp_locals[i]) == fl_text(src, n) {
+            return i
+        }
+    }
+    return IR_NONE
+}
 
 func kp_put(s: str) {
     if kp_len > IR_OUT_CAP || s.len > ((IR_OUT_CAP - kp_len) as usize) {
@@ -132,6 +148,31 @@ func kp_store_bf16() {
     kp_put("], %bits;\n")
 }
 
+// Parse with the native decimal converter. A PTX 0f immediate preserves
+// all 32 bits without a second rounding step in the assembler.
+func kp_float(src: []u8, n: u32, reg: u32) -> bool {
+    if !fl_text(src, n).ends_with("f32") {
+        return false
+    }
+    let start = lw_start[n]
+    let end = start + cst_size[n] - 3
+    let bits = DecimalBits(src[start..end], false) as u32
+    if bits >= 0x7f800000u32 {
+        return false
+    }
+    kp_id("    mov.f32 %v", reg)
+    kp_put(", 0f")
+    let digits = "0123456789abcdef"
+    var shift: u32 = 32
+    while shift != 0 {
+        shift -= 4
+        let index = ((bits >> shift) & 15u32) as usize
+        kp_put(str.slice(digits, index, index + 1))
+    }
+    kp_put(";\n")
+    return true
+}
+
 func kp_expr(src: []u8, n: u32, reg: u32, depth: u32) -> bool {
     if depth >= KpMaxExprDepth || reg + 1 >= KpMaxRegs {
         return false
@@ -140,7 +181,35 @@ func kp_expr(src: []u8, n: u32, reg: u32, depth: u32) -> bool {
     if kind == lw_s_paren_expr {
         return kp_expr(src, lw_next[lw_first[n]], reg, depth + 1)
     }
+    if kind == g_sym_identifier {
+        let slot = kp_local(src, n)
+        if slot == IR_NONE {
+            return false
+        }
+        kp_id("    mov.f32 %v", reg)
+        kp_id(", %local", slot)
+        kp_put(";\n")
+        return true
+    }
+    if kind == lw_s_float_literal {
+        return kp_float(src, n, reg)
+    }
     if kind == lw_s_call_expr {
+        let callee = lw_first[n]
+        if fl_sym(callee) == g_sym_identifier && lw_eq(src, callee, "tanh") {
+            let operand = lw_arg_node(n)
+            if kp_slot(src, callee) != IR_NONE || lw_eq(src, kp_lane, "tanh") || operand == 0 || lw_next[operand] != lw_last[n] {
+                return false
+            }
+            if !kp_expr(src, operand, reg, depth + 1) {
+                return false
+            }
+            kp_uses_tanh = true
+            kp_id("    tanh.approx.f32 %v", reg)
+            kp_id(", %v", reg)
+            kp_put(";\n")
+            return true
+        }
         let arg = kp_conversion(src, n, "bf16_from_bits")
         let slot = kp_index(src, arg)
         if arg == 0 || slot == IR_NONE || !kp_bf16[slot] || depth + 1 >= KpMaxExprDepth {
@@ -207,6 +276,32 @@ func kp_only(block: u32, kind: u32) -> u32 {
     return body
 }
 
+// Each binding holds one f32 value in a lane-private register. Publish a
+// name only after its initializer succeeds, so it cannot refer to itself.
+func kp_bind(src: []u8, stmt: u32) -> bool {
+    let spec = lw_next[lw_first[stmt]]
+    if kp_local_count >= KpMaxLocals || fl_sym(spec) != lw_s_var_spec || spec != lw_last[stmt] {
+        return false
+    }
+    let name = lw_first[spec]
+    if fl_sym(name) != g_sym_identifier || !lw_eq(src, lw_next[name], "=") || lw_eq(src, name, "_") || lw_eq(src, name, "math") || lw_eq(src, name, "tanh") {
+        return false
+    }
+    if kp_slot(src, name) != IR_NONE || kp_local(src, name) != IR_NONE || fl_text(src, name) == fl_text(src, kp_lane) {
+        return false
+    }
+    if !kp_expr(src, lw_next[lw_next[name]], 0, 0) {
+        return false
+    }
+    kp_id("    .reg .f32 %local", kp_local_count)
+    kp_put(";\n")
+    kp_id("    mov.f32 %local", kp_local_count)
+    kp_put(", %v0;\n")
+    kp_locals[kp_local_count] = name
+    kp_local_count += 1
+    return true
+}
+
 func kp_body(src: []u8, block: u32, par_sym: u32) -> u32 {
     let parallel = kp_only(block, par_sym)
     let loop = lw_last[parallel]
@@ -222,8 +317,19 @@ func kp_body(src: []u8, block: u32, par_sym: u32) -> u32 {
     if !lw_eq(src, start, "0") || !lw_eq(src, lw_next[start], "..") || fl_sym(end) != lw_s_field_expr || !lw_eq(src, lw_last[end], "len") || kp_slot(src, lw_first[end]) != kp_out {
         return 0
     }
-    let store = kp_only(lw_next[end], lw_s_assign_stmt)
-    if store == 0 || kp_index(src, lw_first[store]) != kp_out {
+    let body = lw_next[end]
+    if fl_sym(body) != g_sym_block {
+        return 0
+    }
+    kp_local_count = 0
+    var store = lw_next[lw_first[body]]
+    while fl_sym(store) == lw_s_let_stmt {
+        if !kp_bind(src, store) {
+            return 0
+        }
+        store = lw_next[store]
+    }
+    if fl_sym(store) != lw_s_assign_stmt || lw_next[store] != lw_last[body] || kp_index(src, lw_first[store]) != kp_out {
         return 0
     }
     if !kp_bf16[kp_out] && !lw_eq(src, lw_next[lw_first[store]], "=") {
@@ -278,6 +384,8 @@ func ptx_emit_module(blob: []u8, src: []u8) -> u32 {
     lw_init_syms(blob)
     let par_sym = ast_find_sym(blob, "par_for_stmt")
     kp_len = 0
+    kp_uses_tanh = false
+    var shadows_tanh = false
     kp_put(".version 6.5\n.target sm_75\n.address_size 64\n")
     for di in 0..g_ast_decl_count {
         if ast_kind[di] != AST_DECL_FN || !ast_index_visible(di, sema_compute_cst_decl_start(di)) {
@@ -294,11 +402,14 @@ func ptx_emit_module(blob: []u8, src: []u8) -> u32 {
         if lw_eq(src, name, "_") {
             return 0
         }
+        if lw_eq(src, name, "tanh") {
+            shadows_tanh = true
+        }
+        kp_entry(fl_text(src, name))
         let expr = kp_body(src, block, par_sym)
         if expr == 0 {
             return 0
         }
-        kp_entry(fl_text(src, name))
         if kp_bf16[kp_out] {
             let arg = kp_conversion(src, expr, "bf16_bits")
             if arg == 0 || !kp_expr(src, arg, 0, 1) {
@@ -316,6 +427,17 @@ func ptx_emit_module(blob: []u8, src: []u8) -> u32 {
         if kp_len > IR_OUT_CAP {
             return 0
         }
+    }
+    if kp_uses_tanh {
+        if shadows_tanh {
+            return 0
+        }
+        // tanh.approx requires PTX 7.0. Only replace the equal-length
+        // version directive for modules that emitted this instruction.
+        let size = kp_len
+        kp_len = 0
+        kp_put(".version 7.0")
+        kp_len = size
     }
     return kp_len
 }

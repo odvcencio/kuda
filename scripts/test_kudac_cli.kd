@@ -277,6 +277,48 @@ func ptxMaps() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("no partial image on failed PTX builds", shell("cat map.ptx") == 0 && text() == image, text())
 }
 
+func ptxActivations() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let build = "build --target=ptx act.kd act.ptx"
+    let prefix = "pkg maps\nfunc act(x: []f32, y: []mut f32) { par for i in 0..y.len { y[i] = "
+    let suffix = " } }\n"
+    save("act.kd", cat(prefix, cat("x[i] * 0.10000000149f32", suffix)))
+    expect("compile exact f32 coefficient", kuda(build), 0, "")
+    let read = shell("cat act.ptx")
+    let scaled = text()
+    report("f32 constants preserve the PTX target", read == 0 && scaled.starts_with(".version 6.5\n") && scaled.contains("mov.f32 %v1, 0f3dcccccd;"), scaled)
+    let gate = cat(prefix, cat("x[i] * tanh(0.5f32 * x[i])", suffix))
+    save("act.kd", gate)
+    expect("compile tanh on a nested expression", kuda(build), 0, "")
+    let rc = shell("cat act.ptx")
+    let image = text()
+    report("tanh target, register and rounding", rc == 0 && image.starts_with(".version 7.0\n.target sm_75\n") && image.contains("mov.f32 %v1, 0f3f000000;") && image.contains("tanh.approx.f32 %v1, %v1;\n    mul.rn.f32 %v0, %v0, %v1;"), image)
+    let bad: [7]str = ["0.5", "1.0f64", "1.0e99f32", "tanh()", "tanh(x[i], x[i])", "tanh(x[i+1])", "other.tanh(x[i])"]
+    for expr in bad {
+        save("act.kd", cat(prefix, cat(expr, suffix)))
+        report(cat("reject activation ", expr), kuda(build) == 1, text())
+    }
+    save("act.kd", cat(gate, "func tanh(y: []mut f32) { par for i in 0..y.len { y[i] = y[i] } }\n"))
+    report("reject shadowed tanh", kuda(build) == 1, text())
+    report("failed activation preserves output", shell("cat act.ptx") == 0 && text() == image, text())
+}
+
+func ptxLocals() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let build = "build --target=ptx locals.kd locals.ptx"
+    let prefix = "pkg maps\nfunc act(x: []u16, y: []mut u16) { par for i in 0..y.len { "
+    let suffix = "y[i] = math.bf16_bits(t * t) } }\n"
+    save("locals.kd", cat(prefix, cat("let v = math.bf16_from_bits(x[i]); let t = tanh(v); ", suffix)))
+    expect("compile lane-local BF16 expression", kuda(build), 0, "")
+    let rc = shell("cat locals.ptx")
+    let image = text()
+    let first = findSub(image, "tanh.approx.f32", 0)
+    report("reuse a single tanh result", rc == 0 && first >= 0 && findSub(image, "tanh.approx.f32", (first as usize) + 1) < 0 && image.contains("mov.f32 %v0, %local1;\n    mov.f32 %v1, %local1;"), image)
+    let bad: [10]str = ["let t = t;", "let t = x[i];", "var t = 1.0f32;", "let t = 0.0f32; let t = 1.0f32;", "let t = 1.0f32; t = 2.0f32;", "let t = 1.0f32; let i = t;", "let t = 1.0f32; let x = t;", "let t = 1.0f32; let math = t;", "let t = 1.0f32; let tanh = t;", "let t: f64 = 1.0f32;"]
+    for body in bad {
+        save("locals.kd", cat(prefix, cat(body, suffix)))
+        report(cat("reject local ", body), kuda(build) == 1, text())
+    }
+}
+
 func bf16Maps() uses /proc:exec, /fs:rw, /io/stdout:wo {
     save("bits.kd", """
         pkg main
@@ -780,6 +822,8 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     whileRunning()
     beside()
     ptxMaps()
+    ptxActivations()
+    ptxLocals()
     bf16Maps()
     otherOutputs()
     help()

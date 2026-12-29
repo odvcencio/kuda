@@ -58,8 +58,8 @@ compilers.
 
 ## Compile arithmetic for NVIDIA GPUs
 
-Run `kuda build --target=ptx maps.kd maps.ptx`. The compiler emits PTX 6.5
-for `sm_75` and later. You can build the file on a machine without CUDA.
+Run `kuda build --target=ptx maps.kd maps.ptx`. The compiler targets
+`sm_75` and later. It emits PTX 6.5, or PTX 7.0 when a map uses `tanh`. You can build the file on a machine without CUDA.
 A host program loads the image through the CUDA driver.
 
 ```kuda
@@ -93,6 +93,27 @@ nearest, ties to even. Expressions can have up to 32 levels, including
 parentheses and the leaf read. Other statements, attributes, types and
 index expressions fail the build. A failed build preserves the previous
 output even when earlier functions compiled successfully.
+
+### Reuse a value within a lane
+
+```kuda
+pkg maps
+
+func gate(x: []f32, dst: []mut f32) {
+    par for i in 0..dst.len {
+        let t = tanh(0.5f32 * x[i])
+        dst[i] = 1.0f32 - t * t
+    }
+}
+```
+
+Use up to 16 immutable `let name = expression` bindings before the final
+assignment. Each stores one FP32 value in a register for the current lane.
+A binding can read earlier bindings. Give each a distinct name that does
+not shadow a parameter, the loop index, `math` or `tanh`. Use finite decimal
+coefficients with the `f32` suffix. The compiler rounds them once to FP32.
+The `tanh` builtin uses the GPU's approximate `tanh.approx.f32` instruction.
+The example computes it once per element.
 
 ### Use BF16 storage with FP32 arithmetic
 
