@@ -3142,6 +3142,9 @@ The import takes the name `fs`. If you also call the built-in functions, write `
 | `ReceiveLimit(fd, buf, timeoutMs, maxBytes)` | Reads one request of at most `maxBytes` or `buf.len` bytes, whichever is smaller. The limit counts the headers and the marks between chunks. The request line and the headers together also have a limit of 16 KiB |
 | `ReceiveUntil(fd, buf, http.After(ms))` | Reads one request of at most 16 KiB, with one time limit for all of it. In the other functions, each read has its own time limit |
 | `RequestHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 request headers up to `hdrEnd`, returning `?[]u8` |
+| `ResponseHeader(wire, hdrEnd, name)` | Case-insensitive lookup of a trimmed header value inside raw HTTP/1.1 response headers up to `hdrEnd` (skipping the status line), returning `?[]u8` |
+| `Do(addr, method, path, extraHeaders, reqBody, respBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP and reads the full response into `respBuf`, returning `ClientResp ! (ReceiveErr \| Errno)` |
+| `DoToFile(addr, method, path, extraHeaders, reqBody, outPath, hdrBuf, timeoutMs)` | Sends a plain HTTP/1.1 request over TCP, reads headers into `hdrBuf`, and streams the response body directly to `outPath` in 32 KiB chunks |
 | `BearerToken(wire, hdrEnd)` | Extracts the trimmed token from a case-insensitive `Authorization: Bearer ` header inside raw HTTP/1.1 headers up to `hdrEnd`, returning `?[]u8` |
 | `QueryString(target)` | Returns the query slice after `?` and before any `#`, or `b""` when absent |
 | `StatusText(code)` | Returns the canonical HTTP/1.1 reason phrase for `code`, or `"Status"` if unknown |
@@ -4821,7 +4824,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### Kernel sandbox
 
-`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
+`proc.cell_landlock()` returns the version of Landlock in the kernel, or 0 if there is none. `proc.cell_limit(resource, ceiling)` clamps the soft and hard limits for a Linux rlimit resource (such as `RLIMIT_CORE = 4`, `RLIMIT_NOFILE = 7`, or `RLIMIT_AS = 9`) to at most `ceiling` without raising an existing hard limit. The other `proc.cell_*` functions are the steps of [`kuda cell-run`](#run-a-sealed-program-in-a-sandbox). They change the running process for good, and their order matters: read `kudac/standalone/cell.kd` before you call one. They need `/proc:exec`. They work on Linux on amd64 and arm64. On macOS they fail with error 38, and `proc.cell_landlock()` returns 0.
 
 #### On Windows
 
