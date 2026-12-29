@@ -267,22 +267,386 @@ func mirFillOut(i: usize) {
     here(done)
 }
 
-// Compare rdx bytes at rsi and rdi: words from the end, then the remaining
-// first bytes. The zero flag is set when they match.
+// Compare rdx bytes at rsi and rdi: always emits 16 bytes at a time via SSE2
+// (even under --simd=scalar), then 8-byte and 1-byte tails. The zero flag is
+// set when they match.
 func mirSameBytes() {
-    let words = pc
-    raw(b"\x48\x83\xea\x08\x72\x0f\x48\x8b\x04\x16\x48\x3b\x04\x17\x74\xf0")
+    let words16 = pc
+    // sub rdx, 16; jb tail16
+    raw(b"\x48\x83\xea\x10")
+    let tail16 = jump(2)
+    // movdqu xmm0, [rsi + rdx]; movdqu xmm1, [rdi + rdx]
+    raw(b"\xf3\x0f\x6f\x04\x16\xf3\x0f\x6f\x0c\x17")
+    // pcmpeqb xmm0, xmm1; pmovmskb eax, xmm0; cmp eax, 0xffff
+    raw(b"\x66\x0f\x74\xc1\x66\x0f\xd7\xc0\x3d\xff\xff\x00\x00")
+    fix(jump(4), words16)
     let differ = jump(0)
-    raw(b"\x48\x83\xc2\x08")
+    here(tail16)
+    // add rdx, 16; je out
+    raw(b"\x48\x83\xc2\x10")
     let out = jump(4)
+    // sub rdx, 8; jb restore8
+    raw(b"\x48\x83\xea\x08")
+    let restore8 = jump(2)
+    // mov rax, [rsi + rdx]; cmp rax, [rdi + rdx]; jne differ
+    raw(b"\x48\x8b\x04\x16\x48\x3b\x04\x17")
+    let differ8 = jump(5)
+    // test rdx, rdx; je out; jmp bytes
+    raw(b"\x48\x85\xd2")
+    let out8 = jump(4)
+    let toBytes = jump(0)
+    here(restore8)
+    raw(b"\x48\x83\xc2\x08")
+    here(toBytes)
     let bytes = pc
     raw(b"\x0f\xb6\x44\x16\xff\x3a\x44\x17\xff")
     let other = jump(5)
     raw(b"\x48\xff\xca")
     fix(jump(5), bytes)
     here(out)
+    here(out8)
     here(differ)
+    here(differ8)
     here(other)
+}
+
+// --- SSE2 scalar floating-point helpers (xmm3..xmm15 allocated, xmm0..2 scratch) ---
+func mirXmmReg(pfx: usize, op1: usize, op2: usize, dst: usize, src: usize) {
+    if pfx != 0 {
+        byte(pfx)
+    }
+    var rex: usize = 0
+    if dst > 7 {
+        rex |= 0x44
+    }
+    if src > 7 {
+        rex |= 0x41
+    }
+    if rex != 0 {
+        byte(rex)
+    }
+    byte(op1)
+    byte(op2)
+    byte(0xc0 | ((dst & 7) << 3) | (src & 7))
+}
+
+func mirXmmGpr64(op2: usize, xmm: usize, gpr: usize) {
+    byte(0x66)
+    var rex: usize = 0x48
+    if xmm > 7 {
+        rex |= 4
+    }
+    if gpr > 7 {
+        rex |= 1
+    }
+    byte(rex)
+    byte(0x0f)
+    byte(op2)
+    byte(0xc0 | ((xmm & 7) << 3) | (gpr & 7))
+}
+
+func mirAmd64FpCopy(dst: usize, src: usize, ty: usize) {
+    if dst == src {
+        return
+    }
+    mirXmmReg(0, 0x0f, 0x28, dst, src) // movaps dst, src
+}
+
+func mirAmd64GprToFp(xmm: usize, gpr: usize, ty: usize) {
+    mirXmmGpr64(0x6e, xmm, gpr) // movq xmm, gpr
+}
+
+func mirAmd64FpToGpr(gpr: usize, xmm: usize, ty: usize) {
+    mirXmmGpr64(0x7e, xmm, gpr) // movq gpr, xmm
+}
+
+func mirAmd64FpLoadMem(xmm: usize, m: Operand, ty: usize) {
+    if ty == F32 {
+        byte(0xf3)
+    } else {
+        byte(0xf2)
+    }
+    memory(0x0f10, xmm, false, m)
+}
+
+func mirAmd64FpStoreMem(xmm: usize, m: Operand, ty: usize) {
+    if ty == F32 {
+        byte(0xf3)
+    } else {
+        byte(0xf2)
+    }
+    memory(0x0f11, xmm, false, m)
+}
+
+func mirAmd64Float(i: usize) {
+    let ty = insts[i].ty
+    let op = insts[i].op
+    let a = insts[i].a
+    let b = insts[i].b
+    var pfx: usize = 0xf2
+    if ty == F32 {
+        pfx = 0xf3
+    }
+    var op2: usize = 0x5e
+    if op == MAdd {
+        op2 = 0x58
+    } else if op == MSub {
+        op2 = 0x5c
+    } else if op == MMul {
+        op2 = 0x59
+    }
+    var dst = mirFpGoal(i)
+    let rhs = mirFpRegOf(b, 1)
+    if rhs == dst {
+        dst = 0
+    }
+    mirFpFetch(dst, a)
+    mirXmmReg(pfx, 0x0f, op2, dst, rhs)
+    mirFpDone(i, dst)
+}
+
+func mirAmd64FpNeg(i: usize) {
+    let ty = insts[i].ty
+    let dst = mirFpGoal(i)
+    mirFpFetch(dst, insts[i].a)
+    if ty == F32 {
+        fetch(0, constant(0x80000000))
+        mirGprToFp(1, 0, F32)
+        mirXmmReg(0, 0x0f, 0x57, dst, 1) // xorps dst, xmm1
+    } else {
+        fetch(0, constant(0x8000000000000000))
+        mirGprToFp(1, 0, F64)
+        mirXmmReg(0x66, 0x0f, 0x57, dst, 1) // xorpd dst, xmm1
+    }
+    mirFpDone(i, dst)
+}
+
+func mirAmd64Fcmp(i: usize) {
+    settle()
+    let ty = insts[insts[i].a].ty
+    let lhs = mirFpRegOf(insts[i].a, 0)
+    let rhs = mirFpRegOf(insts[i].b, 1)
+    var pfx: usize = 0x66
+    if ty == F32 {
+        pfx = 0
+    }
+    mirXmmReg(pfx, 0x0f, 0x2e, lhs, rhs) // ucomisd/ucomiss
+    let cc = insts[i].s
+    byte(0x0f)
+    byte(0x90 + cc)
+    byte(0xc0) // setcc al
+    if cc == 5 {
+        // != is true when unordered (PF=1) or not equal (ZF=0).
+        raw(b"\x0f\x9a\xc1\x08\xc8")
+    } else {
+        // Ordered comparisons are false when unordered (PF=1).
+        raw(b"\x0f\x9b\xc1\x20\xc8")
+    }
+    raw(b"\x0f\xb6\xc0") // movzx eax, al
+    mirDone1(i, 0)
+}
+
+func mirAmd64FpConvert(i: usize) {
+    let to = insts[i].ty
+    let from = mirPlainType(insts[i].s)
+    if from == to {
+        if mirFpReg[i] != 0 {
+            mirFpFetch(mirFpReg[i] as usize - 1, insts[i].a)
+        } else {
+            let r = mirGoal(i)
+            mirFetch(r, insts[i].a)
+            mirDone1(i, r)
+        }
+        return
+    }
+    if floating(from) && floating(to) {
+        let dst = mirFpGoal(i)
+        let src = mirFpRegOf(insts[i].a, 0)
+        var pfx: usize = 0xf2 // cvtsd2ss
+        if from == F32 {
+            pfx = 0xf3 // cvtss2sd
+        }
+        mirXmmReg(pfx, 0x0f, 0x5a, dst, src)
+        mirFpDone(i, dst)
+        return
+    }
+    if !floating(from) && floating(to) && from != U64 {
+        let dst = mirFpGoal(i)
+        let gpr = mirRegister(insts[i].a, 0)
+        var pfx: usize = 0xf2
+        if to == F32 {
+            pfx = 0xf3
+        }
+        byte(pfx)
+        var rex: usize = 0x48
+        if dst > 7 {
+            rex |= 4
+        }
+        if gpr > 7 {
+            rex |= 1
+        }
+        byte(rex)
+        byte(0x0f)
+        byte(0x2a) // cvtsi2ss/cvtsi2sd
+        byte(0xc0 | ((dst & 7) << 3) | (gpr & 7))
+        mirFpDone(i, dst)
+        return
+    }
+    mirFetch(0, insts[i].a)
+    convert(from, mirPlainType(to))
+    settle()
+    mirDone1(i, 0)
+}
+
+// Bulk copy matching `for i in 0..n { dst[i] = src[i] }` loop order: 16 bytes
+// at a time via SSE2 when dst <= src or dst - src >= totalBytes; forward
+// scalar copy otherwise (NOT backward memmove).
+func mirMoveOut(i: usize) {
+    let n = insts[i].n
+    mirFetch(7, insts[i].a) // rdi = dst
+    mirFetch(6, insts[i].b) // rsi = src
+    mirFetch(2, insts[i].c) // rdx = count
+    if n > 1 {
+        shift(4, 2, power(n), true) // rdx = bytes
+    }
+    // test rdx, rdx; je done
+    raw(b"\x48\x85\xd2")
+    let done0 = jump(4)
+    // cmp rdi, rsi; je done
+    raw(b"\x48\x39\xf7")
+    let done1 = jump(4)
+    // mov rax, rdi; sub rax, rsi; cmp rax, rdx; jae fast
+    raw(b"\x48\x89\xf8\x48\x29\xf0\x48\x39\xd0")
+    let fast = jump(3)
+    // Scalar forward copy preserving overlap order.
+    let sc = pc
+    if n == 1 {
+        raw(b"\x8a\x06\x88\x07\x48\xff\xc6\x48\xff\xc7\x48\xff\xca")
+    } else if n == 2 {
+        raw(b"\x66\x8b\x06\x66\x89\x07\x48\x83\xc6\x02\x48\x83\xc7\x02\x48\x83\xea\x02")
+    } else if n == 4 {
+        raw(b"\x8b\x06\x89\x07\x48\x83\xc6\x04\x48\x83\xc7\x04\x48\x83\xea\x04")
+    } else {
+        raw(b"\x48\x8b\x06\x48\x89\x07\x48\x83\xc6\x08\x48\x83\xc7\x08\x48\x83\xea\x08")
+    }
+    fix(jump(5), sc)
+    let done2 = jump(0)
+    here(fast)
+    raw(b"\x48\x83\xea\x10")
+    let tail16 = jump(2)
+    let loop16 = pc
+    raw(b"\xf3\x0f\x6f\x06\xf3\x0f\x7f\x07\x48\x83\xc6\x10\x48\x83\xc7\x10\x48\x83\xea\x10")
+    fix(jump(3), loop16)
+    here(tail16)
+    raw(b"\x48\x83\xc2\x10")
+    let done3 = jump(4)
+    raw(b"\x48\x83\xea\x08")
+    let tail8 = jump(2)
+    raw(b"\x48\x8b\x06\x48\x89\x07\x48\x83\xc6\x08\x48\x83\xc7\x08\x48\x85\xd2")
+    let done4 = jump(4)
+    let toTail1 = jump(0)
+    here(tail8)
+    raw(b"\x48\x83\xc2\x08")
+    here(toTail1)
+    let tail1 = pc
+    raw(b"\x8a\x06\x88\x07\x48\xff\xc6\x48\xff\xc7\x48\xff\xca")
+    fix(jump(5), tail1)
+    here(done0)
+    here(done1)
+    here(done2)
+    here(done3)
+    here(done4)
+}
+
+// Vectorized unsigned-element sum via SSE2 (psadbw for bytes, paddq/paddd for words).
+func mirSumOut(i: usize) {
+    let n = insts[i].n
+    let t = mirPlainType(insts[i].ty)
+    mirFetch(6, insts[i].a) // rsi = ptr
+    mirFetch(7, insts[i].b) // rdi = count
+    if n == 1 {
+        // pxor xmm0, xmm0; pxor xmm1, xmm1
+        raw(b"\x66\x0f\xef\xc0\x66\x0f\xef\xc9")
+        raw(b"\x48\x83\xef\x10")
+        let tail16 = jump(2)
+        let loop16 = pc
+        // movdqu xmm2, [rsi]; psadbw xmm2, xmm0; paddq xmm1, xmm2
+        raw(b"\xf3\x0f\x6f\x16\x66\x0f\xf6\xd0\x66\x0f\xd4\xca\x48\x83\xc6\x10\x48\x83\xef\x10")
+        fix(jump(3), loop16)
+        here(tail16)
+        raw(b"\x48\x83\xc7\x10")
+        // Horizontal sum of two u64 lanes into rax.
+        raw(b"\x66\x0f\x6f\xd1\x66\x0f\x73\xda\x08\x66\x0f\xd4\xca\x66\x48\x0f\x7e\xc8")
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        raw(b"\x0f\xb6\x0e\x48\x01\xc8\x48\xff\xc6\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+    } else if n == 8 {
+        raw(b"\x66\x0f\xef\xc9")
+        raw(b"\x48\x83\xef\x02")
+        let tail2 = jump(2)
+        let loop2 = pc
+        raw(b"\xf3\x0f\x6f\x16\x66\x0f\xd4\xca\x48\x83\xc6\x10\x48\x83\xef\x02")
+        fix(jump(3), loop2)
+        here(tail2)
+        raw(b"\x48\x83\xc7\x02")
+        raw(b"\x66\x0f\x6f\xd1\x66\x0f\x73\xda\x08\x66\x0f\xd4\xca\x66\x48\x0f\x7e\xc8")
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        raw(b"\x48\x03\x06")
+        here(done)
+    } else if n == 4 {
+        raw(b"\x66\x0f\xef\xc0\x66\x0f\xef\xc9")
+        raw(b"\x48\x83\xef\x04")
+        let tail4 = jump(2)
+        let loop4 = pc
+        // Zero-extend 4 x u32 -> 2 x 2 x u64 via pure SSE2 using only xmm0..xmm2.
+        raw(b"\xf3\x0f\x7e\x16\x66\x0f\x62\xd0\x66\x0f\xd4\xca\xf3\x0f\x7e\x56\x08\x66\x0f\x62\xd0\x66\x0f\xd4\xca\x48\x83\xc6\x10\x48\x83\xef\x04")
+        fix(jump(3), loop4)
+        here(tail4)
+        raw(b"\x48\x83\xc7\x04")
+        raw(b"\x66\x0f\x6f\xd1\x66\x0f\x73\xda\x08\x66\x0f\xd4\xca\x66\x48\x0f\x7e\xc8")
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        raw(b"\x8b\x0e\x48\x01\xc8\x48\x83\xc6\x04\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+    } else {
+        raw(b"\x31\xc0\x48\x85\xff")
+        let done = jump(4)
+        let tail2 = pc
+        raw(b"\x0f\xb7\x0e\x48\x01\xc8\x48\x83\xc6\x02\x48\xff\xcf")
+        fix(jump(5), tail2)
+        here(done)
+    }
+    mirExtend(0, 0, t)
+    mirDone1(i, 0)
+}
+
+// Atomic i64 operations: rdi = ptr, rax = value/expected, rcx = desired.
+func mirAmd64Atomic(i: usize) {
+    let kind = insts[i].s
+    if kind == 0 {
+        raw(b"\x48\x8b\x07") // mov rax, [rdi]
+        mirDone1(i, 0)
+    } else if kind == 1 {
+        raw(b"\x48\x87\x07") // xchg [rdi], rax
+    } else if kind == 2 {
+        raw(b"\x48\x87\x07") // xchg [rdi], rax
+        mirDone1(i, 0)
+    } else if kind == 3 {
+        raw(b"\xf0\x48\x0f\xc1\x07") // lock xadd [rdi], rax
+        mirDone1(i, 0)
+    } else if kind == 4 {
+        raw(b"\x48\xf7\xd8\xf0\x48\x0f\xc1\x07") // neg rax; lock xadd [rdi], rax
+        mirDone1(i, 0)
+    } else {
+        raw(b"\xf0\x48\x0f\xb1\x0f\x0f\x94\xc0\x0f\xb6\xc0") // lock cmpxchg [rdi], rcx; sete al; movzx eax, al
+        mirDone1(i, 0)
+    }
 }
 
 func mirNegate(i: usize) {

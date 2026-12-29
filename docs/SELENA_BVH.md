@@ -113,6 +113,27 @@ boolean. `sceneClosest` returns `vec4(u,v,slot,t)`. A negative slot
 indicates a miss. For a hit the three weights are `(1-u-v,u,v)`.
 Read the input face ID from `triangles[3u*u32(slot)].w`.
 
+Each `bvh` declaration also provides specialized helper functions derived
+from the same packed tree, with the specialization buffer supporting up to
+24 KiB per compute module for multi-BVH shaders:
+
+- `<prefix>Point(hit)` and `<prefix>Normal(hit)` reconstruct the hit
+  position and rescaled geometric normal.
+- `<prefix>Shadow(p, n, toLight, bias)` returns `1.0` when the offset
+  segment `(p + n * bias) + toLight * t` for `t in [0.0, 0.9999]` misses
+  and `0.0` when occluded.
+- `<prefix>AO(p, n, radius, seed)` traces a 4-tap stratified
+  cosine-weighted hemisphere around `n` via `<prefix>Any`, using a
+  self-contained tangent frame (`abs(n.z) > 0.8` guard) and a
+  deterministic `u32` hash azimuth rotation from `seed`. It returns `1.0`
+  when `radius <= 0.0` (or NaN) or `n` is zero-length, and otherwise
+  returns `clamp(1.0 - hits * 0.25, 0.0, 1.0)`.
+- `<prefix>Reflect(p, n, dir, bias, maxDist)` traces a secondary reflected
+  ray via `<prefix>Closest(p + nn * max(bias, 0.0), reflect(dn, nn),
+  vec2(0.0, maxDist))` using normalized `n` and `dir`. On non-positive or
+  non-finite `maxDist` it returns `vec4(0.0, 0.0, -1.0, 0.0)`; on
+  zero-length `n` or `dir` it returns `vec4(0.0, 0.0, -1.0, maxDist)`.
+
 The shader projects triangles onto the plane perpendicular to the
 dominant ray axis, then shears their vertices into ray space. A shared
 edge is closed for both windings. Near cancellation, the edge test uses
