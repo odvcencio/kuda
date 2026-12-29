@@ -43,6 +43,9 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `arm64.kd`, `arm64_operand.kd`, `arm64_image.kd`, `arm64_parallel.kd`, `arm64_vector.kd` | ARM64 instruction emitter, operands, string literals and check messages in the image, concurrency, and NEON vector lowering |
 | `vector.kd`, `lanes.kd`, `parallel.kd`, `authority.kd`, `realtime.kd` | Auto-vectorization, SIMD lane ops, `par`/`chan`/`alt`, capability enforcement, `@budget`/realtime checks |
 | `linux.kd`, `darwin.kd`, `macho.kd`, `libsystem.kd`, `host.kd`, `output.kd`, `report.kd`, `check.kd`, `serve.kd` | ELF & Mach-O emitters, imports from libSystem on macOS, host platform selection, atomic output staging, diagnostics, LSP/MCP bridging |
+| `mir.kd`, `mir_ssa.kd`, `mir_build.kd`, `mir_expr.kd`, `mir_call.kd` | Intermediate form for `build --mir`: data model and driver, SSA construction, builder for statements, expressions and calls |
+| `mir_opt.kd`, `mir_loops.kd`, `mir_verify.kd`, `mir_print.kd`, `mir_read.kd` | Passes, loop passes, verifier, printer and reader of the intermediate form |
+| `mir_alloc.kd`, `mir_emit.kd`, `mir_amd64.kd`, `mir_arm64.kd` | Linear-scan register allocation, shared emitter, and the instructions of each processor |
 | `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
 | `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden until `kuda get` adopts it) |
@@ -85,6 +88,7 @@ kuda run scripts/test_kudac_collections.kd -- "$S3"
 kuda run scripts/test_kudac_vector.kd -- "$S3"
 kuda run scripts/test_kudac_codegen.kd -- "$S3"
 kuda run scripts/test_kudac_arm64.kd -- "$S3"
+kuda run scripts/test_kudac_mir.kd -- "$S3"
 kuda run scripts/test_kudac_darwin.kd -- "$S3"
 kuda run scripts/test_kudac_fmt.kd -- "$S3"
 kuda run scripts/test_kudac_seal.kd -- "$S3"

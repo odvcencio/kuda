@@ -1,0 +1,674 @@
+pkg main
+
+// Passes over branches and loops: a small choice between two values takes
+// no branch, what stays the same in a loop is computed before it, a product
+// with the counter of a loop becomes a sum, and a loop that stores one value
+// to each element becomes one instruction.
+//
+// The builder tests the condition of a loop before the loop and again at its
+// end, so the first block of a loop always runs when the loop is entered.
+// --- Choices ---
+// Move instruction i to block b, before the instruction `next` there.
+func mirPutBefore(i: usize, b: usize, next: usize) {
+    let op = insts[i].op
+    mirRemove(i)
+    insts[i].op = op
+    mirInsert(b, insts[next].prev, i)
+}
+
+// A computation that costs about one cycle and cannot stop the program.
+func mirQuick(i: usize) -> bool {
+    let op = insts[i].op
+    if floating(insts[i].ty) {
+        return false
+    }
+    return op == MAdd || op == MSub || op >= MAnd && op <= MNot || op == MAddr || op == MConv && !floating(insts[i].s)
+}
+
+// The side of a branch only computes one value for a phi behind it: compute
+// it always and pick the result.
+func mirPicks() {
+    mirEdges()
+    for k in 0..placed {
+        let b = mirOrder[k]
+        if blocks[b].order == 0 || mirExits(b) != 2 {
+            continue
+        }
+        if !mirPickSide(b, 0) {
+            mirPickSide(b, 1)
+        }
+    }
+}
+
+func mirPickSide(b: usize, slot: usize) -> bool {
+    let end = blocks[b].last
+    let side = mirTarget(b * 2 + slot)
+    let to = mirTarget(b * 2 + 1 - slot)
+    let e = blocks[side].preds
+    if side == to || side == b || edgeLink[e - 1] != 0 || insts[blocks[side].last].op != MJump || mirTarget(side * 2) != to {
+        return false
+    }
+    var count: usize = 0
+    var i = blocks[side].first
+    while i != blocks[side].last {
+        if !mirQuick(i) {
+            return false
+        }
+        count += 1
+        i = insts[i].next
+    }
+    // The phis of `to` that need a choice.
+    var phi: usize = 0
+    i = blocks[to].first
+    while i != 0 && insts[i].op == MPhi {
+        if mirReal(mirIncoming(i, side * 2)) != mirReal(mirIncoming(i, b * 2 + 1 - slot)) {
+            if phi != 0 {
+                return false
+            }
+            phi = i
+        }
+        i = insts[i].next
+    }
+    if phi == 0 || count > 2 || insts[phi].ty == Void {
+        return false
+    }
+    let x = mirReal(mirIncoming(phi, side * 2))
+    let y = mirReal(mirIncoming(phi, b * 2 + 1 - slot))
+    if !mirGives(x, insts[phi].ty) || !mirGives(y, insts[phi].ty) {
+        return false
+    }
+    let pick = mirNew(MPick, insts[phi].ty)
+    if mirHalted {
+        return false
+    }
+    while blocks[side].first != blocks[side].last {
+        mirPutBefore(blocks[side].first, b, end)
+    }
+    let c = mirReal(insts[end].a)
+    if insts[c].op == MCmp && insts[c].block == b {
+        // The comparison stands next to the choice that reads its flags,
+        // unless something in between uses it.
+        i = insts[c].next
+        while i != end && !mirReads(i, c) {
+            i = insts[i].next
+        }
+        if i == end {
+            mirPutBefore(c, b, end)
+        }
+    }
+    insts[pick].a = x
+    insts[pick].b = y
+    if slot == 1 {
+        insts[pick].a = y
+        insts[pick].b = x
+    }
+    insts[pick].c = c
+    mirInsert(b, insts[end].prev, pick)
+    for j in insts[phi].a..insts[phi].a + insts[phi].b {
+        if mirFrom[j] == b * 2 + 1 - slot {
+            mirArgs[j] = pick
+        }
+    }
+    mirCut(to, side * 2)
+    mirRename(to, b * 2 + 1 - slot, b * 2)
+    insts[end].op = MJump
+    insts[end].a = 0
+    insts[end].n = to
+    insts[end].s = 0
+    // Nothing reaches the side any more.
+    blocks[side].order = 0
+    var kept: usize = 0
+    for k in 0..placed {
+        if mirOrder[k] != side {
+            mirOrder[kept] = mirOrder[k]
+            kept += 1
+            blocks[mirOrder[k]].order = kept
+        }
+    }
+    placed = kept
+    mirEdges()
+    return true
+}
+
+// --- Loops ---
+var mirLoopHeads: [MirBlocks]usize
+
+var mirLoopEntry: [MirBlocks]usize // the block before a loop
+
+var mirLoopEnd: [MirBlocks]usize // the last block of a loop, by its head
+
+var mirHoisted: usize
+
+const MirHoists: usize = 6 // values that a loop may keep in registers for it
+
+func mirLoops() {
+    mirEdges()
+    mirDominators()
+    var heads: usize = 0
+    for k in 0..placed {
+        let h = mirSorted[k]
+        var e = blocks[h].preds
+        var ways: usize = 0
+        var backs: usize = 0
+        while e != 0 {
+            let p = (e - 1) / 2
+            if mirOver(h, p) {
+                backs += 1
+                mirLoopEnd[h] = p
+            } else {
+                ways += 1
+                mirLoopEntry[h] = e - 1
+            }
+            e = edgeLink[e - 1]
+        }
+        if backs == 0 || ways != 1 {
+            continue
+        }
+        if backs != 1 {
+            mirLoopEnd[h] = 0
+        }
+        mirLoopHeads[heads] = h
+        heads += 1
+    }
+    if heads == 0 {
+        return
+    }
+    for k in 0..heads {
+        let h = mirLoopHeads[k]
+        let edge = mirLoopEntry[h]
+        if mirExits(edge / 2) == 1 {
+            mirLoopEntry[h] = edge / 2
+        } else {
+            mirLoopEntry[h] = mirBefore(h, edge)
+        }
+        if mirHalted {
+            return
+        }
+    }
+    mirEdges()
+    mirDominators()
+    mirCountUses()
+    // Inner loops come later in the order of the blocks.
+    var k = heads
+    while k > 0 {
+        k -= 1
+        let h = mirLoopHeads[k]
+        mirLoopBlocks(h)
+        mirHoist(h, mirLoopEntry[h])
+        if mirLoopEnd[h] != 0 {
+            mirLiftChecks(h, mirLoopEntry[h], mirLoopEnd[h])
+            mirSteps(h, mirLoopEntry[h], mirLoopEnd[h])
+            mirResolveAll()
+            mirFillLoop(h, mirLoopEntry[h])
+        }
+        if mirHalted {
+            return
+        }
+    }
+    mirEdges()
+}
+
+// A new block on the edge into loop h.
+func mirBefore(h: usize, edge: usize) -> usize {
+    let n = mirNewBlock(blocks[edge / 2].depth)
+    let jump = mirNew(MJump, Void)
+    if mirHalted {
+        return n
+    }
+    insts[jump].n = h
+    mirInsert(n, 0, jump)
+    mirAim(edge, n)
+    mirRename(h, edge, n * 2)
+    let at = blocks[h].order - 1
+    var k = placed
+    while k > at {
+        mirOrder[k] = mirOrder[k - 1]
+        blocks[mirOrder[k]].order = k + 1
+        k -= 1
+    }
+    mirOrder[at] = n
+    blocks[n].order = at + 1
+    placed += 1
+    return n
+}
+
+func mirCountUses() {
+    for i in 0..instCount + 1 {
+        mirUseCount[i] = 0
+    }
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            mirCountOf(i, 1)
+            i = insts[i].next
+        }
+    }
+}
+
+func mirCountOf(i: usize, n: usize) {
+    let use = mirUses(insts[i].op)
+    if (use & UseA) != 0 {
+        mirUseCount[insts[i].a] += n
+    }
+    if (use & UseB) != 0 {
+        mirUseCount[insts[i].b] += n
+    }
+    if (use & UseC) != 0 {
+        mirUseCount[insts[i].c] += n
+    }
+    if (use & UseList) != 0 {
+        for k in insts[i].a..insts[i].a + insts[i].b {
+            mirUseCount[mirArgs[k]] += n
+        }
+    }
+}
+
+// Mark the blocks of loop h with its number.
+func mirLoopBlocks(h: usize) {
+    for k in 0..placed {
+        blocks[mirOrder[k]].seen = 0
+    }
+    blocks[h].seen = h
+    var n: usize = 0
+    var e = blocks[h].preds
+    while e != 0 {
+        let p = (e - 1) / 2
+        if mirOver(h, p) && blocks[p].seen != h {
+            blocks[p].seen = h
+            mirStack[n] = p
+            n += 1
+        }
+        e = edgeLink[e - 1]
+    }
+    while n > 0 {
+        n -= 1
+        e = blocks[mirStack[n]].preds
+        while e != 0 {
+            let p = (e - 1) / 2
+            if blocks[p].seen != h {
+                blocks[p].seen = h
+                mirStack[n] = p
+                n += 1
+            }
+            e = edgeLink[e - 1]
+        }
+    }
+}
+
+// Value x is made before loop h.
+func mirSteady(x: usize, h: usize) -> bool {
+    return blocks[insts[mirReal(x)].block].seen != h
+}
+
+func mirFixedAll(i: usize, h: usize) -> bool {
+    let use = mirUses(insts[i].op)
+    return ((use & UseA) == 0 || mirSteady(insts[i].a, h)) && ((use & UseB) == 0 || insts[i].b == 0 || mirSteady(insts[i].b, h)) && ((use & UseC) == 0 || mirSteady(insts[i].c, h))
+}
+
+// A new instruction at the end of block b.
+func mirAtEnd(b: usize, op: usize, ty: usize, x: usize, y: usize) -> usize {
+    let i = mirNew(op, ty)
+    if mirHalted {
+        return i
+    }
+    insts[i].a = x
+    insts[i].b = y
+    mirInsert(b, insts[blocks[b].last].prev, i)
+    mirUseCount[i] = 0
+    mirCountOf(i, 1)
+    return i
+}
+
+// Move out of loop h what gives the same value each time. A load or a check
+// leaves only if it stands before all that the first round does, so a
+// program stops at the same check as before.
+func mirHoist(h: usize, before: usize) {
+    var writes = false
+    for k in 0..placed {
+        let b = mirSorted[k]
+        if blocks[b].seen != h {
+            continue
+        }
+        var i = blocks[b].first
+        while i != 0 {
+            if mirWrites(insts[i].op) {
+                writes = true
+            }
+            i = insts[i].next
+        }
+    }
+    mirHoisted = 0
+    for k in 0..placed {
+        let b = mirSorted[k]
+        if blocks[b].seen != h {
+            continue
+        }
+        var first = b == h
+        var i = blocks[b].first
+        while i != 0 {
+            let next = insts[i].next
+            let op = insts[i].op
+            var goes = false
+            if op == MCheck || op == MLoad || op == MSame {
+                goes = first && mirFixedAll(i, h) && (op == MCheck || !writes)
+                if op == MCheck && !goes {
+                    first = false
+                }
+            } else if mirWrites(op) || mirEnds(op) {
+                first = false
+            } else if op > MPhi && op != MCmp && !mirCheap(i) && mirFixedAll(i, h) {
+                goes = mirQuick(i) && mirHoisted < MirHoists || !mirQuick(i) && (op != MDiv && op != MRem || insts[insts[i].b].op == MConst && insts[insts[i].b].n != 0)
+            }
+            if goes {
+                if op != MCheck {
+                    mirHoisted += 1
+                }
+                mirPutBefore(i, before, blocks[before].last)
+            } else if op == MLoad || op == MStore || op == MAddr {
+                mirSplitAddress(i, h, before)
+            }
+            i = next
+        }
+    }
+}
+
+// The place a + ((u + v) << s) + n, where u stays the same: a + (u << s) + n
+// is computed before the loop.
+func mirSplitAddress(i: usize, h: usize, before: usize) {
+    let x = insts[i].b
+    if x == 0 || insts[x].op != MAdd || mirUseCount[x] != 1 || mirBytes(insts[x].ty) != 8 || mirSteady(x, h) || !mirSteady(insts[i].a, h) || mirHoisted >= MirHoists {
+        return
+    }
+    var u = insts[x].a
+    var v = insts[x].b
+    if !mirSteady(u, h) {
+        u = v
+        v = insts[x].a
+    }
+    if !mirSteady(u, h) || mirSteady(v, h) || insts[u].op == MConst {
+        return
+    }
+    let base = mirAtEnd(before, MAddr, MirPtr, insts[i].a, u)
+    if mirHalted {
+        return
+    }
+    insts[base].s = insts[i].s
+    insts[base].n = insts[i].n
+    mirCountOf(i, 0 - 1)
+    insts[i].a = base
+    insts[i].b = v
+    insts[i].n = 0
+    mirCountOf(i, 1)
+    mirHoisted += 1
+}
+
+// The counter of a loop that runs from start to limit, or 0: the loop can only
+// end at the comparison of its last block, and it runs at least once.
+func mirCounter(h: usize, before: usize, last: usize) -> usize {
+    let end = blocks[last].last
+    if insts[end].op != MBranch || mirTarget(last * 2) != h {
+        return 0
+    }
+    let test = insts[end].a
+    if insts[test].op != MCmp || insts[test].s != 2 || !mirSteady(insts[test].b, h) {
+        return 0
+    }
+    let next = insts[test].a
+    let phi = insts[next].a
+    if insts[next].op != MAdd || mirSteady(next, h) || !mirIs(insts[next].b, 1) || insts[phi].op != MPhi || insts[phi].block != h || mirBytes(insts[phi].ty) != 8 || insts[phi].b != 2 || mirIncoming(phi, last * 2) != next {
+        return 0
+    }
+    let start = mirIncoming(phi, before * 2)
+    let limit = insts[test].b
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        if insts[start].n >= insts[limit].n {
+            return 0
+        }
+    } else if !mirEntered(start, limit, before) {
+        return 0
+    }
+    return phi
+}
+
+// Check the last index before the loop instead of each index in it. The loop
+// must have no other way to end or to show what it did before a check fails,
+// and all its checks must print the same message.
+func mirLiftChecks(h: usize, before: usize, last: usize) {
+    let phi = mirCounter(h, before, last)
+    if phi == 0 {
+        return
+    }
+    var line: usize = 0
+    var unit: usize = 0
+    var count: usize = 0
+    for k in 0..placed {
+        let b = mirSorted[k]
+        if blocks[b].seen != h {
+            continue
+        }
+        for j in 0..mirExits(b) {
+            if blocks[mirTarget(b * 2 + j)].seen != h && b != last {
+                return
+            }
+        }
+        var i = blocks[b].first
+        while i != 0 {
+            let op = insts[i].op
+            if op == MCall || op == MRet || op == MTrap {
+                return
+            }
+            if op == MCheck {
+                let at = insts[i].at
+                if insts[i].s != IndexFault || insts[i].a != phi || !mirSteady(insts[i].b, h) || !mirOver(b, last) || count != 0 && (tokens[at].line != line || tokens[at].unit != unit) {
+                    return
+                }
+                line = tokens[at].line
+                unit = tokens[at].unit
+                count += 1
+            }
+            i = insts[i].next
+        }
+    }
+    if count == 0 {
+        return
+    }
+    let limit = insts[insts[blocks[last].last].a].b
+    let top = mirAtEnd(before, MSub, U64, limit, mirNumberOf(1))
+    for k in 0..placed {
+        let b = mirSorted[k]
+        var i = blocks[b].first
+        while i != 0 && blocks[b].seen == h {
+            let next = insts[i].next
+            if insts[i].op == MCheck && !mirHalted {
+                mirCountOf(i, 0 - 1)
+                insts[i].a = top
+                mirCountOf(i, 1)
+                mirPutBefore(i, before, blocks[before].last)
+            }
+            i = next
+        }
+    }
+}
+
+// --- Counters ---
+// A product of the counter of loop h with a number that stays the same
+// becomes a counter of its own, and so does its sum with such a number.
+func mirSteps(h: usize, before: usize, last: usize) {
+    var made: usize = 0
+    var phi = blocks[h].first
+    while phi != 0 && insts[phi].op == MPhi && made < 4 {
+        let after = insts[phi].next
+        let next = mirReal(mirBackValue(phi, before))
+        if mirBytes(insts[phi].ty) == 8 && !floating(insts[phi].ty) && insts[next].op == MAdd && insts[next].a == phi && insts[insts[next].b].op == MConst && !mirSteady(next, h) {
+            for k in 0..placed {
+                let b = mirSorted[k]
+                if blocks[b].seen != h || !mirOver(b, last) {
+                    continue
+                }
+                var i = blocks[b].first
+                while i != 0 && made < 4 {
+                    let behind = insts[i].next
+                    if insts[i].op == MMul && mirReal(insts[i].a) == phi && mirSteady(insts[i].b, h) && mirBytes(insts[i].ty) == 8 {
+                        mirStep(i, phi, next, h, before)
+                        made += 1
+                        if mirHalted {
+                            return
+                        }
+                    }
+                    i = behind
+                }
+            }
+        }
+        phi = after
+    }
+}
+
+// The operand of a phi of a loop that comes from inside.
+func mirBackValue(phi: usize, before: usize) -> usize {
+    for k in insts[phi].a..insts[phi].a + insts[phi].b {
+        if mirFrom[k] / 2 != before {
+            return mirArgs[k]
+        }
+    }
+    return phi
+}
+
+func mirStep(product: usize, phi: usize, next: usize, h: usize, before: usize) {
+    let by = mirReal(insts[product].b)
+    let ty = insts[product].ty
+    var x = product
+    var plus: usize = 0
+    // The only use of the product may be such a sum.
+    if mirUseCount[product] == 1 {
+        let i = insts[product].next
+        if insts[i].op == MAdd && mirBytes(insts[i].ty) == 8 {
+            if mirReal(insts[i].a) == product && mirSteady(mirReal(insts[i].b), h) {
+                x = i
+                plus = mirReal(insts[i].b)
+            } else if mirReal(insts[i].b) == product && mirSteady(mirReal(insts[i].a), h) {
+                x = i
+                plus = mirReal(insts[i].a)
+            }
+        }
+    }
+    var start = mirAtEnd(before, MMul, ty, mirReal(mirIncoming(phi, before * 2)), by)
+    if plus != 0 {
+        start = mirAtEnd(before, MAdd, ty, start, plus)
+    }
+    let step = mirAtEnd(before, MMul, ty, mirReal(insts[next].b), by)
+    let counter = mirNew(MPhi, ty)
+    let more = mirNew(MAdd, ty)
+    if mirHalted || argCount + 2 >= mirArgs.len {
+        mirStop("too many operands")
+        return
+    }
+    insts[more].a = counter
+    insts[more].b = step
+    mirInsert(insts[next].block, next, more)
+    insts[counter].a = argCount
+    insts[counter].b = 2
+    mirArgs[argCount] = start
+    mirFrom[argCount] = before * 2
+    mirArgs[argCount + 1] = more
+    mirFrom[argCount + 1] = 0
+    for k in insts[phi].a..insts[phi].a + insts[phi].b {
+        if mirFrom[k] / 2 != before {
+            mirFrom[argCount + 1] = mirFrom[k]
+        }
+    }
+    argCount += 2
+    mirInsert(h, 0, counter)
+    mirUseCount[counter] = mirUseCount[x] + 1
+    mirUseCount[more] = 1
+    mirForward[x] = counter
+    mirRemove(x)
+}
+
+// --- Fills ---
+// The loop is one block that stores the same value to neighboring elements
+// and nothing else.
+func mirFillLoop(h: usize, before: usize) {
+    let phi = blocks[h].first
+    let end = blocks[h].last
+    if mirTarget(h * 2) != h || insts[end].op != MBranch || mirTarget(h * 2 + 1) == h {
+        return
+    }
+    let store = insts[phi].next
+    let next = insts[store].next
+    let test = insts[next].next
+    if insts[phi].op != MPhi || insts[store].op != MStore || insts[next].op != MAdd || insts[test].op != MCmp || insts[test].next != end {
+        return
+    }
+    let bytes = mirBytes(insts[store].ty)
+    let limit = insts[test].b
+    if insts[store].b != phi || (1 << insts[store].s) != bytes || !mirSteady(insts[store].a, h) || !mirSteady(insts[store].c, h) {
+        return
+    }
+    if insts[next].a != phi || !mirIs(insts[next].b, 1) || mirBytes(insts[phi].ty) != 8 || insts[test].a != next || insts[test].s != 2 || !mirSteady(limit, h) || insts[end].a != test {
+        return
+    }
+    if mirUseCount[phi] != 2 || mirUseCount[next] != 2 || mirUseCount[test] != 1 || insts[phi].b != 2 {
+        return
+    }
+    let start = mirIncoming(phi, before * 2)
+    if insts[start].op == MConst && insts[limit].op == MConst {
+        if insts[start].n >= insts[limit].n || (insts[limit].n - insts[start].n) * bytes < 16 {
+            return
+        }
+    } else if !mirEntered(start, limit, before) {
+        return
+    }
+    let count = mirAtEnd(before, MSub, U64, limit, start)
+    let to = mirAtEnd(before, MAddr, MirPtr, insts[store].a, start)
+    if mirHalted {
+        return
+    }
+    insts[to].s = insts[store].s
+    insts[to].n = insts[store].n
+    let value = insts[store].c
+    insts[store].op = MFill
+    insts[store].ty = Void
+    insts[store].a = to
+    insts[store].b = count
+    insts[store].c = value
+    insts[store].s = 0
+    insts[store].n = bytes
+    mirRename(mirTarget(h * 2 + 1), h * 2 + 1, h * 2)
+    insts[end].op = MJump
+    insts[end].n = insts[end].s
+    insts[end].s = 0
+    insts[end].a = 0
+    mirRemove(phi)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+}
+
+// The way into a loop goes through a branch that asked for start < limit.
+func mirEntered(start: usize, limit: usize, before: usize) -> bool {
+    var b = before
+    for tries in 0..4 {
+        let e = blocks[b].preds
+        if e == 0 || edgeLink[e - 1] != 0 {
+            return false
+        }
+        b = (e - 1) / 2
+        let end = blocks[b].last
+        if insts[end].op == MJump {
+            continue
+        }
+        let x = insts[end].a
+        if insts[x].op != MCmp {
+            return false
+        }
+        var rel = insts[x].s
+        if (e - 1) % 2 == 1 {
+            rel = mirOpposite(rel)
+        }
+        if insts[x].a == start && insts[x].b == limit {
+            return rel == 2
+        }
+        return insts[x].a == limit && insts[x].b == start && (rel == 7 || rel == 5 && mirIs(start, 0))
+    }
+    return false
+}

@@ -1,0 +1,683 @@
+pkg main
+
+// MIR: a typed intermediate form in static single assignment form, between
+// the tokens and the instruction writers. `build --mir` sends each function
+// that mir_build.kd can express through it. Every other function takes the
+// direct path, and without the flag nothing here runs.
+//
+// The tables hold one function at a time. An instruction defines at most one
+// value, and the number of the instruction is the number of the value. An
+// integer value is a 64-bit number: the value of its type, extended by zeros
+// or by the sign. An operation computes in 64 bits and then wraps to its
+// type, so a u8 value is also a correct u32 or u64 value.
+const (
+    MirInsts: usize = 32768
+    MirBlocks: usize = 2048
+    MirVars: usize = 512
+    MirLists: usize = 65536
+    MirPtr: usize = 13 // the types 1 to 12 are those of types.kd
+)
+
+const (
+    // Values
+    MConst: usize = 1 // n
+    MParam: usize = 2 // part n of the parameters
+    MOut: usize = 3 // the argument block of the caller
+    MPhi: usize = 4 // mirArgs[a..a+b], one for each edge in mirFrom
+    // Arithmetic
+    MAdd: usize = 5
+    MSub: usize = 6
+    MMul: usize = 7
+    MDiv: usize = 8
+    MRem: usize = 9
+    MAnd: usize = 10
+    MOr: usize = 11
+    MXor: usize = 12
+    MShl: usize = 13
+    MShr: usize = 14
+    MNeg: usize = 15
+    MNot: usize = 16
+    MCmp: usize = 17 // a s b, integers
+    MFcmp: usize = 18 // a s b, floats
+    MConv: usize = 19 // the number a, read as a value of type s
+    MBits: usize = 20 // the bits of a
+    MPick: usize = 21 // a if c is not 0, or else b
+    // Addresses
+    MFrame: usize = 22 // byte n of the slots
+    MGlobal: usize = 23 // address n
+    MText: usize = 24 // the bytes of literal n
+    MAddr: usize = 25 // a + (b << s) + n
+    // Memory
+    MLoad: usize = 26 // the value at a + (b << s) + n
+    MStore: usize = 27 // c to the place a + (b << s) + n
+    MCopy: usize = 28 // n bytes to a from b
+    MZero: usize = 29 // n bytes at a
+    MFill: usize = 30 // c to each of b elements of n bytes at a, b > 0
+    MSame: usize = 31 // the c bytes at a and at b are equal
+    // Checks and calls
+    MCheck: usize = 32 // fault s
+    MCall: usize = 33 // function n with mirArgs[a..a+b], block at slot s-1
+    // Terminators
+    MJump: usize = 34 // block n
+    MBranch: usize = 35 // block n if a is not 0, or else block s
+    MRet: usize = 36 // a, or nothing if a is 0
+    MTrap: usize = 37 // the end of the program: status a, or fault s
+    MOps: usize = 38
+)
+
+// Which fields of an instruction are values.
+const (
+    UseA: usize = 1
+    UseB: usize = 2
+    UseC: usize = 4
+    UseList: usize = 8
+)
+
+struct Inst {
+    op: usize,
+    ty: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    s: usize,
+    n: usize,
+    at: usize, // the token that a check or a call belongs to
+    block: usize,
+    prev: usize,
+    next: usize,
+}
+
+struct MirBlock {
+    first: usize,
+    last: usize,
+    preds: usize, // the first edge into it plus 1, linked by edgeLink
+    waiting: usize, // phis without operands while the block is open
+    sealed: bool,
+    dead: bool, // no path leads here
+    depth: usize, // the number of loops around it
+    order: usize, // its position in mirOrder plus 1
+    above: usize, // immediate dominator
+    seen: usize,
+}
+
+var insts: [MirInsts]Inst
+
+var instCount: usize
+
+var blocks: [MirBlocks]MirBlock
+
+var blockCount: usize
+
+var edgeLink: [4096]usize
+
+var mirOrder: [MirBlocks]usize
+
+var placed: usize
+
+var mirArgs: [MirLists]usize
+
+var mirFrom: [MirLists]usize
+
+var argCount: usize
+
+// A value that a pass replaced, and the value that stands for it.
+var mirForward: [MirInsts]usize
+
+// The options, and the function in work.
+var mirOn: bool
+
+var mirNote: bool
+
+var mirShow: bool
+
+var mirVerified: bool
+
+var mirFn: usize
+
+// The bytes of the slots, and how many are in use.
+var mirSlots: usize
+
+var mirPeak: usize
+
+// The first reason to leave a function to the direct path.
+var mirHalted: bool
+
+var mirReason: str
+
+var mirWhy: [32768]str
+
+var mirDone: [32768]bool
+
+// What bounds.kd proved about the check of a token, in this emission of the
+// function: twice the number of the emission, plus 1 if the check cannot
+// fail. A token that is compiled more than once needs a proof each time.
+var mirProofs: [1048576]u32
+
+var mirStamp: usize
+
+func mirProof(at: usize, sure: bool) {
+    if !mirOn {
+        return
+    }
+    if (mirProofs[at] >> 1) as usize != mirStamp {
+        mirProofs[at] = (mirStamp * 2 + 1) as u32
+    }
+    if !sure {
+        mirProofs[at] = (mirStamp * 2) as u32
+    }
+}
+
+// An expanded body stands at another call than the one that was compiled.
+func mirProven(at: usize) -> bool {
+    return mirInside.depth == 0 && mirProofs[at] as usize == mirStamp * 2 + 1
+}
+
+func mirStop(reason: str) {
+    if !mirHalted {
+        mirHalted = true
+        mirReason = reason
+    }
+}
+
+// --mir, --mir=count, --mir=print, --mir=verify or --mir=check:FILE.
+func mirOption(s: str) -> bool uses /io/stderr:wo {
+    if s.starts_with("--mir=check:") && s.len > 12 {
+        mirPath = str.slice(s, 12, s.len)
+        mirOn = true
+        return true
+    }
+    if s != "--mir" && s != "--mir=count" && s != "--mir=print" && s != "--mir=verify" {
+        eprintln("unsupported {} (expected --mir, --mir=count, --mir=print, --mir=verify or --mir=check:FILE)", s)
+        return false
+    }
+    mirOn = true
+    if s == "--mir=count" {
+        mirNote = true
+    } else if s == "--mir=print" {
+        mirShow = true
+    } else if s == "--mir=verify" {
+        mirVerified = true
+    }
+    return true
+}
+
+func mirReset(f: usize) {
+    mirFn = f
+    instCount = 0
+    blockCount = 0
+    argCount = 0
+    placed = 0
+    mirSlots = 0
+    mirPeak = 0
+    mirHalted = false
+    mirReason = ""
+    mirLowered = false
+}
+
+// --- Instructions ---
+func mirNew(op: usize, ty: usize) -> usize {
+    if instCount + 2 >= insts.len {
+        mirStop("too many instructions")
+        return instCount
+    }
+    instCount += 1
+    let i = instCount
+    insts[i].op = op
+    insts[i].ty = ty
+    insts[i].a = 0
+    insts[i].b = 0
+    insts[i].c = 0
+    insts[i].s = 0
+    insts[i].n = 0
+    insts[i].at = 0
+    insts[i].block = 0
+    insts[i].prev = 0
+    insts[i].next = 0
+    mirForward[i] = 0
+    return i
+}
+
+// Put instruction i behind instruction before of block b, or first if before
+// is 0.
+func mirInsert(b: usize, before: usize, i: usize) {
+    if mirHalted {
+        return
+    }
+    insts[i].block = b
+    insts[i].prev = before
+    var next = blocks[b].first
+    if before != 0 {
+        next = insts[before].next
+        insts[before].next = i
+    } else {
+        blocks[b].first = i
+    }
+    insts[i].next = next
+    if next != 0 {
+        insts[next].prev = i
+    } else {
+        blocks[b].last = i
+    }
+}
+
+func mirRemove(i: usize) {
+    let b = insts[i].block
+    let before = insts[i].prev
+    let next = insts[i].next
+    if before != 0 {
+        insts[before].next = next
+    } else {
+        blocks[b].first = next
+    }
+    if next != 0 {
+        insts[next].prev = before
+    } else {
+        blocks[b].last = before
+    }
+    if i == mirHead {
+        mirHead = before
+    }
+    insts[i].op = 0
+    insts[i].block = 0
+}
+
+func mirEnds(op: usize) -> bool {
+    return op >= MJump
+}
+
+// The fields of an operation that hold values.
+func mirUses(op: usize) -> usize {
+    if op >= MAdd && op <= MShr || op == MCmp || op == MFcmp || op == MAddr || op == MLoad || op == MCopy || op == MCheck {
+        return UseA | UseB
+    }
+    if op == MNeg || op == MNot || op == MConv || op == MBits || op == MZero || op == MBranch || op == MRet || op == MTrap {
+        return UseA
+    }
+    if op == MStore || op == MSame || op == MPick || op == MFill {
+        return UseA | UseB | UseC
+    }
+    if op == MPhi || op == MCall {
+        return UseList
+    }
+    return 0
+}
+
+// The instruction has no effect besides its value.
+func mirPure(op: usize) -> bool {
+    return op != 0 && op <= MAddr
+}
+
+// The instruction can change memory.
+func mirWrites(op: usize) -> bool {
+    return op >= MStore && op <= MFill || op == MCall
+}
+
+// A value that the emitter writes where it is used, so it needs no register.
+func mirCheap(i: usize) -> bool {
+    let op = insts[i].op
+    return op == MConst || op == MFrame || op == MGlobal || op == MText
+}
+
+func mirReal(i: usize) -> usize {
+    var x = i
+    while mirForward[x] != 0 {
+        x = mirForward[x]
+    }
+    return x
+}
+
+// --- Types ---
+// The machine type of a source type, or 0 for an aggregate.
+func mirType(t: usize) -> usize {
+    if t <= F64 {
+        return t
+    }
+    let k = types[t].kind
+    if k == Ref || k == Channel {
+        return MirPtr
+    }
+    if k == Enum {
+        return match types[t].size {
+            1 => Byte,
+            2 => U16,
+            4 => U32,
+            _ => U64,
+        }
+    }
+    return 0
+}
+
+// The type of types.kd that a register of this machine type holds.
+func mirPlainType(t: usize) -> usize {
+    if t == MirPtr {
+        return U64
+    }
+    return t
+}
+
+func mirBytes(t: usize) -> usize {
+    return types[mirPlainType(t)].size
+}
+
+func mirNumber(t: usize) -> bool {
+    return t >= Bool && t <= I64 || t == MirPtr
+}
+
+// Every value of type have is also a correct value of type want.
+func mirAgrees(have: usize, want: usize) -> bool {
+    if have == want {
+        return true
+    }
+    if !mirNumber(have) || !mirNumber(want) {
+        return false
+    }
+    return mirBytes(want) == 8 || fits(mirPlainType(have), mirPlainType(want))
+}
+
+// --- Blocks and edges ---
+// An edge is a block and one of the two targets of its terminator.
+func mirNewBlock(depth: usize) -> usize {
+    if blockCount + 2 >= blocks.len {
+        mirStop("too many blocks")
+        return blockCount
+    }
+    blockCount += 1
+    blocks[blockCount] = MirBlock.{ depth: depth }
+    return blockCount
+}
+
+func mirPlace(b: usize) {
+    if mirHalted {
+        return
+    }
+    mirOrder[placed] = b
+    placed += 1
+    blocks[b].order = placed
+}
+
+func mirTarget(edge: usize) -> usize {
+    let end = blocks[edge / 2].last
+    if edge % 2 == 1 {
+        return insts[end].s
+    }
+    return insts[end].n
+}
+
+func mirAim(edge: usize, b: usize) {
+    let end = blocks[edge / 2].last
+    if edge % 2 == 1 {
+        insts[end].s = b
+    } else {
+        insts[end].n = b
+    }
+}
+
+// The number of edges that leave a block.
+func mirExits(b: usize) -> usize {
+    let end = blocks[b].last
+    if end == 0 {
+        return 0
+    }
+    if insts[end].op == MJump {
+        return 1
+    }
+    if insts[end].op == MBranch {
+        return 2
+    }
+    return 0
+}
+
+func mirEnter(b: usize, edge: usize) {
+    edgeLink[edge] = blocks[b].preds
+    blocks[b].preds = edge + 1
+}
+
+// Compute the edges into each block again.
+func mirEdges() {
+    for i in 0..placed {
+        blocks[mirOrder[i]].preds = 0
+    }
+    var i = placed
+    while i > 0 {
+        i -= 1
+        let b = mirOrder[i]
+        for k in 0..mirExits(b) {
+            mirEnter(mirTarget(b * 2 + k), b * 2 + k)
+        }
+    }
+}
+
+func mirPreds(b: usize) -> usize {
+    var n: usize = 0
+    var e = blocks[b].preds
+    while e != 0 {
+        n += 1
+        e = edgeLink[e - 1]
+    }
+    return n
+}
+
+// Forget the phi operands of block b that come from an edge.
+func mirCut(b: usize, edge: usize) {
+    var i = blocks[b].first
+    while i != 0 && insts[i].op == MPhi {
+        let first = insts[i].a
+        for k in first..first + insts[i].b {
+            if mirFrom[k] == edge {
+                let last = first + insts[i].b - 1
+                mirFrom[k] = mirFrom[last]
+                mirArgs[k] = mirArgs[last]
+                insts[i].b -= 1
+                break
+            }
+        }
+        i = insts[i].next
+    }
+}
+
+// The phi operands of block b that came from edge old now come from new.
+func mirRename(b: usize, old: usize, new: usize) {
+    var i = blocks[b].first
+    while i != 0 && insts[i].op == MPhi {
+        for k in insts[i].a..insts[i].a + insts[i].b {
+            if mirFrom[k] == old {
+                mirFrom[k] = new
+            }
+        }
+        i = insts[i].next
+    }
+}
+
+// The operand of phi i for an edge.
+func mirIncoming(i: usize, edge: usize) -> usize {
+    for k in insts[i].a..insts[i].a + insts[i].b {
+        if mirFrom[k] == edge {
+            return mirArgs[k]
+        }
+    }
+    return 0
+}
+
+// --- The driver ---
+// A function that another part of the compiler needs in its direct form.
+func mirRefuses(f: usize) -> str {
+    let d = funcs[f].decl
+    if darwin {
+        return "the platform darwin/arm64"
+    }
+    if decls[d].ns == netNS {
+        return "a function of the scheduler"
+    }
+    if asserted(d) {
+        return "@assert_fact"
+    }
+    if decls[d].diskLimit != 0 {
+        return "a budget for disk writes"
+    }
+    return ""
+}
+
+// Replace the code that the direct path wrote for function f since from. The
+// result is false if the function stays with the direct path.
+func mirFunction(f: usize, from: Mark) -> bool {
+    mirDone[f] = false
+    mirWhy[f] = ""
+    if decls[funcs[f].decl].body == 0 {
+        return false
+    }
+    if taping || counting || testing || wholeLibrary {
+        mirWhy[f] = "an option that needs the direct code"
+        return false
+    }
+    mirReset(f)
+    let bar = mirRefuses(f)
+    if bar != "" {
+        mirWhy[f] = bar
+        return false
+    }
+    mirBuild(f)
+    if !mirHalted {
+        mirImprove()
+    }
+    if !mirHalted {
+        mirAllocate()
+    }
+    if mirHalted {
+        mirWhy[f] = mirReason
+        return false
+    }
+    // The notes on the source stay: the checks that the direct path counted
+    // and the calls that @realtime follows. Vector code goes away.
+    let checks = checkTally
+    let calls = edgeCount
+    // The code of MIR is not much larger. See function in registers.kd.
+    farJumps = arm64 && (tooFar || pc - from.pc + checked * 64 > ShortJump)
+    tooFar = false
+    rewindState(from)
+    let loops = checkTally.loops
+    checkTally = checks
+    checkTally.loops = loops
+    edgeCount = calls
+    mirEmit(f)
+    edgeCount = calls
+    mirDone[f] = true
+    noteFunction(f)
+    faults()
+    if tooFar {
+        problem("ARM64 jump out of range")
+    }
+    facts[f].code += stubBytes
+    return true
+}
+
+// While this is set, facts.kd and realtime.kd report nothing: they say only
+// that a limit does not hold.
+var mirAsking: bool
+
+var mirMissed: bool
+
+// The program keeps its stack limits and its assertions with the code of
+// MIR. A frame of MIR can be larger than one of the direct path, and it
+// counts for each function that reaches it.
+func mirKeeps() -> bool uses /io/stderr:wo {
+    if taping || counting || testing || wholeLibrary {
+        return true
+    }
+    if !stacksHold() {
+        return false
+    }
+    if !asserting && !realtimed {
+        return true
+    }
+    measureFacts(1)
+    mirAsking = true
+    mirMissed = !assertionsHold()
+    var hidden = false
+    for f in 1..nfunc + 1 {
+        let d = funcs[f].decl
+        if realtimeAt(d) == 0 || stackPromise(d) == Unbounded {
+            continue
+        }
+        if codeless(f) {
+            hidden = true
+        } else {
+            checkFrame(f)
+        }
+    }
+    if hidden {
+        measureExpanded()
+    }
+    mirAsking = false
+    // measureFacts runs again at the end of the build.
+    for f in 0..seenBy.len {
+        seenBy[f] = 0
+        facts[f].stack = 0
+    }
+    return !mirMissed
+}
+
+// The whole program takes the direct path.
+func mirGiveUp() {
+    mirOn = false
+    for f in 1..mirDone.len {
+        mirDone[f] = false
+        mirWhy[f] = "a stack limit or an assertion of the program"
+    }
+}
+
+// The functions of the program that went through MIR, and for the others the
+// first reason of each, most frequent first.
+func mirReport() uses /fs:rw, /io/stderr:wo {
+    if mirPath != "" {
+        mirReadText()
+    }
+    if !mirNote {
+        return
+    }
+    var total: usize = 0
+    var through: usize = 0
+    var reason: [512]str
+    var hits: [512]usize
+    var n: usize = 0
+    for f in 1..nfunc + 1 {
+        if decls[funcs[f].decl].body == 0 || codeless(f) {
+            continue
+        }
+        total += 1
+        if mirDone[f] {
+            through += 1
+            continue
+        }
+        var i: usize = 0
+        while i < n && reason[i] != mirWhy[f] {
+            i += 1
+        }
+        if i == n {
+            if n == reason.len {
+                i = n - 1
+            } else {
+                reason[n] = mirWhy[f]
+                n += 1
+            }
+        }
+        hits[i] += 1
+    }
+    var share: usize = 0
+    if total != 0 {
+        share = through * 1000 / total
+    }
+    eprintln("mir: {} of {} functions ({}.{} percent) went through MIR, {} fell back", through, total, share / 10, share % 10, total - through)
+    while true {
+        var best: usize = 0
+        for i in 1..n {
+            if hits[i] > hits[best] {
+                best = i
+            }
+        }
+        if n == 0 || hits[best] == 0 {
+            break
+        }
+        eprintln("mir: {} fell back: {}", hits[best], reason[best])
+        hits[best] = 0
+    }
+}

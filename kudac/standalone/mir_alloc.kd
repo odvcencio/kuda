@@ -1,0 +1,612 @@
+pkg main
+
+// Lowering to the calling convention, and register allocation by linear
+// scan. A value has one interval from its definition to its last use in the
+// order of the blocks. An interval that finds no register lives in a slot.
+//
+// A processor is described by three sets of registers: those that a call
+// keeps, those that it does not keep, and those that a long copy uses. The
+// emitters add the registers that they use as scratch.
+var mirKeeps: [32]usize // registers that a call keeps, in order of choice
+
+var mirKeepCount: usize
+
+var mirLoses: [32]usize
+
+var mirLoseCount: usize
+
+var mirCopies: usize // a set
+
+var mirUsedRegs: usize
+
+var mirReg: [MirInsts]u8 // register plus 1, or 0
+
+var mirSpot: [MirInsts]usize // slot plus 1 of a value without a register
+
+var mirBirth: [MirInsts]usize // the interval
+
+var mirDeath: [MirInsts]usize
+
+var mirGain: [MirInsts]usize
+
+var mirUseCount: [MirInsts]usize
+
+var mirWish: [MirInsts]usize // a value whose register would save a move
+
+var mirAsked: [MirInsts]u8 // a register that would, plus 1
+
+var mirTick: [MirInsts]usize // position
+
+var mirFused: [MirInsts]bool
+
+var mirBlockFrom: [MirBlocks]usize
+
+var mirBlockTo: [MirBlocks]usize
+
+struct MirUse {
+    inst: usize,
+    edge: usize, // plus 1, for an operand of a phi
+    next: usize,
+}
+
+var mirUseList: [163840]MirUse
+
+var mirUseTotal: usize
+
+var mirFirstUse: [MirInsts]usize
+
+// How many calls and long copies stand before a position.
+var mirCallsTo: [81920]u32
+
+var mirCopiesTo: [81920]u32
+
+func mirAllocate() {
+    mirConvention()
+    mirSplit()
+    mirVerifyAfter("the calling convention")
+    if mirHalted {
+        return
+    }
+    mirDescribe()
+    mirNumberUses()
+    mirIntervals()
+    mirScan()
+}
+
+// --- The calling convention ---
+// A parameter that travels in memory becomes a store into the argument block
+// of the call. The registers of the others stay operands of the call.
+func mirConvention() {
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var i = blocks[b].first
+        while i != 0 {
+            let next = insts[i].next
+            if insts[i].op == MCall {
+                mirPass(b, i)
+            }
+            i = next
+        }
+    }
+    mirLowered = true
+}
+
+func mirPass(b: usize, i: usize) {
+    let f = insts[i].n
+    var from = insts[i].a
+    var kept = from
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        let x = mirArgs[from]
+        let size = types[p.ty].size
+        if p.reg != 0 {
+            mirArgs[kept] = x
+            kept += 1
+        } else if size != 0 {
+            let to = mirLeaf(MFrame, MirPtr, insts[i].s - 1 + p.offset)
+            if view(p.ty) {
+                mirPassWord(b, i, MirPtr, to, 0, x)
+                mirPassWord(b, i, U64, to, 8, mirArgs[from + 1])
+            } else if block(p.ty) {
+                let c = mirNew(MCopy, Void)
+                insts[c].a = to
+                insts[c].b = x
+                insts[c].n = size
+                mirInsert(b, insts[i].prev, c)
+            } else {
+                mirPassWord(b, i, mirType(p.ty), to, 0, x)
+            }
+        }
+        from += mirWidth(p.ty)
+    }
+    insts[i].b = kept - insts[i].a
+}
+
+func mirPassWord(b: usize, i: usize, ty: usize, to: usize, n: usize, x: usize) {
+    let s = mirNew(MStore, ty)
+    insts[s].a = to
+    insts[s].n = n
+    insts[s].c = x
+    mirInsert(b, insts[i].prev, s)
+}
+
+// An edge from a block with two exits to a block with phis gets a block of
+// its own, where the moves of the phis can stand.
+func mirSplit() {
+    var total = placed
+    for k in 0..placed {
+        let b = mirOrder[k]
+        mirStack[k] = b
+        if mirExits(b) != 2 {
+            continue
+        }
+        for j in 0..2 {
+            let edge = b * 2 + j
+            let to = mirTarget(edge)
+            let first = blocks[to].first
+            if insts[first].op != MPhi {
+                continue
+            }
+            var depth = blocks[to].depth
+            if blocks[b].depth < depth {
+                depth = blocks[b].depth
+            }
+            let n = mirNewBlock(depth)
+            if mirHalted {
+                return
+            }
+            let jump = mirNew(MJump, Void)
+            insts[jump].n = to
+            mirInsert(n, 0, jump)
+            mirAim(edge, n)
+            mirRename(to, edge, n * 2)
+            blocks[n].above = b
+            total += 1
+        }
+    }
+    if total == placed {
+        return
+    }
+    // Put each new block behind the one that it follows.
+    var at = placed
+    var to = total
+    while at > 0 {
+        at -= 1
+        let b = mirStack[at]
+        if mirExits(b) == 2 {
+            for j in 0..2 {
+                let n = mirTarget(b * 2 + 1 - j)
+                if blocks[n].order == 0 {
+                    to -= 1
+                    mirOrder[to] = n
+                    blocks[n].order = to + 1
+                }
+            }
+        }
+        to -= 1
+        mirOrder[to] = b
+        blocks[b].order = to + 1
+    }
+    placed = total
+    mirEdges()
+}
+
+// --- Uses ---
+func mirNoteUse(x: usize, i: usize, edge: usize) {
+    if x == 0 || mirCheap(x) {
+        return
+    }
+    mirUseCount[x] += 1
+    if mirUseTotal + 1 >= mirUseList.len {
+        mirStop("too many operands")
+        return
+    }
+    mirUseTotal += 1
+    mirUseList[mirUseTotal] = MirUse.{ inst: i, edge: edge, next: mirFirstUse[x] }
+    mirFirstUse[x] = mirUseTotal
+}
+
+// Each argument would like to be in the register that it travels in.
+func mirAskArguments(i: usize) {
+    var at = insts[i].a
+    for j in 0..funcs[insts[i].n].args {
+        let p = formal[funcs[insts[i].n].firstArg + j]
+        if p.reg != 0 {
+            mirAsked[mirArgs[at]] = (p.reg + 1) as u8
+            at += 1
+        }
+    }
+}
+
+func mirNumberUses() {
+    mirUseTotal = 0
+    for i in 0..instCount + 1 {
+        mirFirstUse[i] = 0
+        mirUseCount[i] = 0
+        mirFused[i] = false
+        mirWish[i] = 0
+        mirAsked[i] = 0
+        mirReg[i] = 0
+        mirSpot[i] = 0
+    }
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let use = mirUses(insts[i].op)
+            if (use & UseA) != 0 {
+                mirNoteUse(insts[i].a, i, 0)
+            }
+            if (use & UseB) != 0 {
+                mirNoteUse(insts[i].b, i, 0)
+            }
+            if (use & UseC) != 0 {
+                mirNoteUse(insts[i].c, i, 0)
+            }
+            if (use & UseList) != 0 {
+                for j in insts[i].a..insts[i].a + insts[i].b {
+                    var edge: usize = 0
+                    if insts[i].op == MPhi {
+                        edge = mirFrom[j] + 1
+                        mirWish[mirArgs[j]] = i
+                    }
+                    mirNoteUse(mirArgs[j], i, edge)
+                }
+            }
+            if insts[i].op == MCall {
+                mirAskArguments(i)
+            }
+            if insts[i].op == MParam {
+                mirAsked[i] = (formal[funcs[mirFn].firstArg + insts[i].n].reg + 1) as u8
+            }
+            if insts[i].op == MOut {
+                mirAsked[i] = 8
+            }
+            i = insts[i].next
+        }
+    }
+    // A comparison for one branch is made at that branch. A comparison of
+    // bytes changes registers, so it must already stand there.
+    for k in 0..placed {
+        let end = blocks[mirOrder[k]].last
+        let x = insts[end].a
+        if insts[end].op == MBranch && mirUseCount[x] == 1 && insts[x].block == mirOrder[k] {
+            mirFused[x] = insts[x].op == MCmp || insts[x].op == MSame && insts[x].next == end
+        }
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            let c = insts[i].c
+            if insts[i].op == MPick && mirUseCount[c] == 1 && insts[c].op == MCmp && insts[c].next == i {
+                mirFused[c] = true
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+// --- Intervals ---
+func mirWeight(depth: usize) -> usize {
+    return match depth {
+        0 => 1,
+        1 => 8,
+        2 => 64,
+        3 => 512,
+        _ => 4096,
+    }
+}
+
+func mirIntervals() {
+    var p: usize = 2
+    var calls: usize = 0
+    var copies: usize = 0
+    for k in 0..placed {
+        let b = mirOrder[k]
+        mirBlockFrom[b] = p
+        mirCallsTo[p / 2] = calls as u32
+        mirCopiesTo[p / 2] = copies as u32
+        blocks[b].seen = 0
+        p += 2
+        var i = blocks[b].first
+        while i != 0 {
+            mirTick[i] = p
+            if insts[i].op == MPhi || insts[i].op == MParam || insts[i].op == MOut {
+                mirTick[i] = mirBlockFrom[b]
+                i = insts[i].next
+                continue
+            }
+            mirCallsTo[p / 2] = calls as u32
+            mirCopiesTo[p / 2] = copies as u32
+            if insts[i].op == MCall {
+                calls += 1
+            }
+            if insts[i].op == MSame || insts[i].op == MFill || (insts[i].op == MCopy || insts[i].op == MZero) && insts[i].n > 128 {
+                copies += 1
+            }
+            p += 2
+            i = insts[i].next
+        }
+        mirBlockTo[b] = p - 1
+    }
+    mirCallsTo[p / 2] = calls as u32
+    mirCopiesTo[p / 2] = copies as u32
+    for k in 0..placed {
+        var i = blocks[mirOrder[k]].first
+        while i != 0 {
+            if insts[i].ty != Void && insts[i].op != MStore && !mirCheap(i) {
+                mirInterval(i)
+            }
+            i = insts[i].next
+        }
+    }
+}
+
+// The last position that reads value x, along every path to its uses.
+func mirInterval(x: usize) {
+    let home = insts[x].block
+    var from = mirTick[x] + 1
+    if insts[x].op == MPhi || insts[x].op == MParam || insts[x].op == MOut {
+        from = mirTick[x]
+    }
+    var to = from + 1
+    var gain = mirWeight(blocks[home].depth)
+    var u = mirFirstUse[x]
+    while u != 0 {
+        var i = mirUseList[u].inst
+        let edge = mirUseList[u].edge
+        u = mirUseList[u].next
+        var b = insts[i].block
+        var at = mirTick[i]
+        if edge != 0 {
+            b = (edge - 1) / 2
+            at = mirBlockTo[b]
+        } else if mirFused[i] {
+            i = insts[i].next
+            if insts[i].op != MPick {
+                i = blocks[b].last
+            }
+            at = mirTick[i]
+        }
+        gain += mirWeight(blocks[b].depth)
+        if at > to {
+            to = at
+        }
+        // The value is live from the start of b, and at the end of each
+        // block before it.
+        var n: usize = 0
+        if b != home || insts[x].op != MPhi && edge == 0 && at < from {
+            mirStack[0] = b
+            n = 1
+        }
+        while n > 0 {
+            n -= 1
+            let c = mirStack[n]
+            if blocks[c].seen == x {
+                continue
+            }
+            blocks[c].seen = x
+            if mirBlockFrom[c] < from {
+                from = mirBlockFrom[c]
+            }
+            var e = blocks[c].preds
+            while e != 0 {
+                let p = (e - 1) / 2
+                if mirBlockTo[p] > to {
+                    to = mirBlockTo[p]
+                }
+                if p != home && blocks[p].seen != x {
+                    mirStack[n] = p
+                    n += 1
+                }
+                e = edgeLink[e - 1]
+            }
+        }
+    }
+    mirBirth[x] = from
+    mirDeath[x] = to
+    mirGain[x] = gain
+}
+
+// --- Linear scan ---
+var mirSortedValues: [MirInsts]usize
+
+var mirBucket: [81920]usize
+
+var mirSame: [MirInsts]usize
+
+var mirOwner: [32]usize
+
+// The registers that value x cannot have, because something in its interval
+// changes them.
+func mirBarred(x: usize) -> usize {
+    let from = mirBirth[x]
+    let to = mirDeath[x]
+    var set: usize = 0
+    // An event at position p touches the values that live before and after
+    // it. A long copy also needs its own operands elsewhere.
+    if mirCallsTo[to / 2] > mirCallsTo[(from + 1) / 2] {
+        for r in mirLoses[0..mirLoseCount] {
+            set |= 1 << r
+        }
+    }
+    if mirCopiesTo[to / 2 + 1 - to % 2] > mirCopiesTo[(from + 1) / 2] {
+        set |= mirCopies
+    }
+    return set
+}
+
+func mirFree(r: usize, x: usize, barred: usize) -> bool {
+    if ((barred >> r) & 1) != 0 {
+        return false
+    }
+    let y = mirOwner[r]
+    return y == 0 || mirDeath[y] <= mirBirth[x]
+}
+
+// A register that another value has and that would save a move.
+func mirHinted(x: usize, barred: usize) -> usize {
+    var y = x
+    if insts[x].op != MPhi {
+        y = mirWish[x]
+        if y != 0 && mirReg[y] != 0 && mirFree(mirReg[y] as usize - 1, x, barred) {
+            return mirReg[y] as usize
+        }
+    }
+    if y != 0 {
+        for k in insts[y].a..insts[y].a + insts[y].b {
+            let r = mirReg[mirArgs[k]] as usize
+            if r != 0 && mirFree(r - 1, x, barred) {
+                return r
+            }
+        }
+    }
+    if mirAsked[x] != 0 && mirFree(mirAsked[x] as usize - 1, x, barred) {
+        return mirAsked[x] as usize
+    }
+    let op = insts[x].op
+    if op >= MAdd && op <= MNot || op == MConv || op == MBits || op == MAddr {
+        let r = mirReg[insts[x].a] as usize
+        if r != 0 && mirFree(r - 1, x, barred) {
+            return r
+        }
+    }
+    return 0
+}
+
+func mirGive(x: usize, r: usize) {
+    mirReg[x] = (r + 1) as u8
+    mirOwner[r] = x
+    mirUsedRegs |= 1 << r
+}
+
+func mirIsKept(r: usize) -> bool {
+    for i in 0..mirKeepCount {
+        if mirKeeps[i] == r {
+            return true
+        }
+    }
+    return false
+}
+
+func mirPick(x: usize) -> bool {
+    let barred = mirBarred(x)
+    let hint = mirHinted(x, barred)
+    if hint != 0 && (!mirIsKept(hint - 1) || ((mirUsedRegs >> (hint - 1)) & 1) != 0) {
+        mirGive(x, hint - 1)
+        return true
+    }
+    for i in 0..mirLoseCount {
+        if mirFree(mirLoses[i], x, barred) {
+            mirGive(x, mirLoses[i])
+            return true
+        }
+    }
+    for i in 0..mirKeepCount {
+        let r = mirKeeps[i]
+        if ((mirUsedRegs >> r) & 1) != 0 && mirFree(r, x, barred) {
+            mirGive(x, r)
+            return true
+        }
+    }
+    // A new one costs a store at the entry and a load at each exit.
+    if mirGain[x] <= 2 {
+        return false
+    }
+    for i in 0..mirKeepCount {
+        if mirFree(mirKeeps[i], x, barred) {
+            mirGive(x, mirKeeps[i])
+            return true
+        }
+    }
+    // Take the register of a value that is used less for its length.
+    var worst: usize = 0
+    for r in 0..32 {
+        let y = mirOwner[r]
+        if y == 0 || ((barred >> r) & 1) != 0 || mirDeath[y] <= mirBirth[x] || mirReg[y] as usize != r + 1 {
+            continue
+        }
+        if worst == 0 || mirLess(y, mirOwner[worst - 1]) {
+            worst = r + 1
+        }
+    }
+    if worst == 0 || !mirLess(mirOwner[worst - 1], x) {
+        return false
+    }
+    mirReg[mirOwner[worst - 1]] = 0
+    mirGive(x, worst - 1)
+    return true
+}
+
+// Value x gains less from a register than y, for each position it holds it.
+func mirLess(x: usize, y: usize) -> bool {
+    return mirGain[x] * (mirDeath[y] - mirBirth[y] + 1) < mirGain[y] * (mirDeath[x] - mirBirth[x] + 1)
+}
+
+var mirSpotEnd: [4096]usize
+
+var mirSpotAt: [4096]usize
+
+func mirScan() {
+    if mirHalted {
+        return
+    }
+    mirUsedRegs = 0
+    for r in 0..32 {
+        mirOwner[r] = 0
+    }
+    // Sort by the first position.
+    var last: usize = 0
+    var total: usize = 0
+    for k in 0..placed {
+        if mirBlockTo[mirOrder[k]] > last {
+            last = mirBlockTo[mirOrder[k]]
+        }
+    }
+    for p in 0..last + 2 {
+        mirBucket[p] = 0
+    }
+    var i = instCount
+    while i > 0 {
+        if insts[i].op != 0 && insts[i].ty != Void && insts[i].op != MStore && !mirCheap(i) && !mirFused[i] && blocks[insts[i].block].order != 0 {
+            mirSame[i] = mirBucket[mirBirth[i]]
+            mirBucket[mirBirth[i]] = i
+        }
+        i -= 1
+    }
+    for p in 0..last + 2 {
+        var x = mirBucket[p]
+        while x != 0 {
+            mirSortedValues[total] = x
+            total += 1
+            x = mirSame[x]
+        }
+    }
+    for k in 0..total {
+        let x = mirSortedValues[k]
+        if mirUseCount[x] == 0 {
+            continue
+        }
+        mirPick(x)
+    }
+    // A slot serves one value after the other.
+    var spots: usize = 0
+    for k in 0..total {
+        let x = mirSortedValues[k]
+        if mirUseCount[x] == 0 || mirReg[x] != 0 {
+            continue
+        }
+        var s: usize = 0
+        while s < spots && mirSpotEnd[s] > mirBirth[x] {
+            s += 1
+        }
+        if s == spots {
+            if spots == mirSpotEnd.len {
+                mirStop("too many values without a register")
+                return
+            }
+            spots += 1
+            mirSpotAt[s] = mirPeak
+            mirPeak += 8
+        }
+        mirSpotEnd[s] = mirDeath[x]
+        mirSpot[x] = mirSpotAt[s] + 1
+    }
+}

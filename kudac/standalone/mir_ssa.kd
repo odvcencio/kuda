@@ -1,0 +1,580 @@
+pkg main
+
+// The builder's view of a value, and the renaming of variables into static
+// single assignment form (Braun and others, 2013): a read looks for the last
+// write in its block, then in the blocks before it, and puts a phi where two
+// paths meet.
+struct Node {
+    kind: usize,
+    ty: usize, // type of the source language
+    a: usize,
+    b: usize,
+    n: usize,
+    fresh: bool, // a slot that nothing else names
+}
+
+const (
+    NVoid: usize = 0
+    NValue: usize = 1 // value a
+    NPair: usize = 2 // a slice: the pointer a and the length b
+    NPlace: usize = 3 // memory at a + n
+    NVar: usize = 4 // variable a, and a + 1 for the length of a slice
+    NCond: usize = 5 // open jumps: list a if true, list b if false
+)
+
+// Where a local lives, in the offset field of temporary[]: a slot, a
+// variable or the address that a value holds.
+const (
+    VarHome: usize = 0x40000000
+    PtrHome: usize = 0x80000000
+)
+
+var mirVarType: [MirVars]usize
+
+var mirVarCount: usize
+
+var mirDef: [1048576]u16 // MirBlocks times MirVars
+
+var mirHere: usize // the block in work
+
+var mirDepth: usize
+
+var mirHead: usize // the last instruction of those that open the function
+
+var mirLeafHash: [1024]usize
+
+// --- Values that need no register ---
+func mirLeaf(op: usize, ty: usize, n: usize) -> usize {
+    let h = (n ^ (n >> 10) ^ (op * 37 + ty)) & 1023
+    var i = mirLeafHash[h]
+    while i != 0 {
+        if insts[i].op == op && insts[i].ty == ty && insts[i].n == n {
+            return i
+        }
+        i = insts[i].at
+    }
+    i = mirNew(op, ty)
+    insts[i].n = n
+    insts[i].at = mirLeafHash[h]
+    mirLeafHash[h] = i
+    mirInsert(1, mirHead, i)
+    mirHead = i
+    return i
+}
+
+func mirNumberOf(n: usize) -> usize {
+    return mirLeaf(MConst, U64, n)
+}
+
+// Zero of any type.
+func mirNothing(ty: usize) -> usize {
+    if floating(ty) {
+        return mirLeaf(MConst, ty, 0)
+    }
+    return mirNumberOf(0)
+}
+
+func mirIs(i: usize, n: usize) -> bool {
+    return insts[i].op == MConst && insts[i].n == n
+}
+
+// --- Blocks ---
+func mirAppend(i: usize) {
+    if mirHalted {
+        return
+    }
+    mirInsert(mirHere, blocks[mirHere].last, i)
+}
+
+func mirMake(op: usize, ty: usize, a: usize, b: usize) -> usize {
+    let i = mirNew(op, ty)
+    insts[i].a = a
+    insts[i].b = b
+    mirAppend(i)
+    return i
+}
+
+// Continue in block b. A block that no edge has reached when it starts is
+// dead. It is built like any other one and then left out.
+func mirStart(b: usize) {
+    mirHere = b
+    if blocks[b].preds == 0 && b != 1 {
+        blocks[b].dead = true
+        return
+    }
+    mirPlace(b)
+}
+
+func mirGoesOn() -> bool {
+    return !blocks[mirHere].dead
+}
+
+func mirBlockHere() -> usize {
+    let b = mirNewBlock(mirDepth)
+    if !mirHalted {
+        for v in 0..MirVars {
+            mirDef[b * MirVars + v] = 0
+        }
+    }
+    return b
+}
+
+// What follows cannot be reached.
+func mirLost() {
+    let b = mirBlockHere()
+    blocks[b].sealed = true
+    blocks[b].dead = true
+    mirHere = b
+}
+
+// End the block with a terminator whose targets are open. The result is the
+// first edge plus 1, or 0 in a dead block, whose edges do not count.
+func mirEnd(op: usize, a: usize) -> usize {
+    if !mirGoesOn() {
+        mirMake(MTrap, Void, 0, 0)
+        return 0
+    }
+    let i = mirMake(op, Void, a, 0)
+    edgeLink[mirHere * 2] = 0
+    edgeLink[mirHere * 2 + 1] = 0
+    return mirHere * 2 + 1
+}
+
+func mirJoined(a: usize, b: usize) -> usize {
+    if a == 0 {
+        return b
+    }
+    var e = a
+    while edgeLink[e - 1] != 0 {
+        e = edgeLink[e - 1]
+    }
+    edgeLink[e - 1] = b
+    return a
+}
+
+// Every edge of the list leads to block b.
+func mirBind(list: usize, b: usize) {
+    var e = list
+    while e != 0 {
+        let next = edgeLink[e - 1]
+        mirAim(e - 1, b)
+        mirEnter(b, e - 1)
+        e = next
+    }
+}
+
+func mirGoto(b: usize) {
+    mirBind(mirEnd(MJump, 0), b)
+}
+
+// Start a block that only the edges of the list reach.
+func mirOpen(list: usize) -> usize {
+    let b = mirBlockHere()
+    mirBind(list, b)
+    mirSeal(b)
+    mirStart(b)
+    return b
+}
+
+// --- Variables ---
+func mirVariable(ty: usize) -> usize {
+    if mirVarCount + 1 >= MirVars {
+        mirStop("too many variables")
+        return mirVarCount
+    }
+    mirVarCount += 1
+    mirVarType[mirVarCount - 1] = ty
+    return mirVarCount - 1
+}
+
+func mirWrite(v: usize, x: usize) {
+    mirDef[mirHere * MirVars + v] = x as u16
+}
+
+func mirRead(v: usize) -> usize {
+    return mirReadIn(v, mirHere)
+}
+
+func mirReadIn(v: usize, b: usize) -> usize {
+    let at = b * MirVars + v
+    if mirDef[at] != 0 {
+        let x = mirReal(mirDef[at] as usize)
+        mirDef[at] = x as u16
+        return x
+    }
+    var x: usize = 0
+    let first = blocks[b].preds
+    if mirHalted || blocks[b].dead {
+        x = mirNothing(mirVarType[v])
+    } else if !blocks[b].sealed {
+        x = mirNew(MPhi, mirVarType[v])
+        insts[x].s = v
+        insts[x].n = blocks[b].waiting
+        blocks[b].waiting = x
+        mirInsert(b, 0, x)
+    } else if first == 0 {
+        x = mirNothing(mirVarType[v])
+    } else if edgeLink[first - 1] == 0 {
+        x = mirReadIn(v, (first - 1) / 2)
+    } else {
+        x = mirNew(MPhi, mirVarType[v])
+        mirInsert(b, 0, x)
+        mirDef[at] = x as u16
+        x = mirComplete(x, v, b)
+    }
+    mirDef[at] = x as u16
+    return x
+}
+
+// Give phi x of variable v an operand for each edge into block b.
+func mirComplete(x: usize, v: usize, b: usize) -> usize {
+    let n = mirPreds(b)
+    let first = argCount
+    if argCount + n >= mirArgs.len {
+        mirStop("too many operands")
+        return x
+    }
+    argCount += n
+    insts[x].a = first
+    insts[x].b = 0
+    var e = blocks[b].preds
+    var i: usize = 0
+    while e != 0 && !mirHalted {
+        let y = mirReadIn(v, (e - 1) / 2)
+        mirFrom[first + i] = e - 1
+        mirArgs[first + i] = y
+        i += 1
+        e = edgeLink[e - 1]
+    }
+    insts[x].b = n
+    insts[x].s = 0
+    insts[x].n = 0
+    return mirTrivial(x)
+}
+
+// A phi whose operands are all the same value, or the phi itself, is that
+// value.
+func mirTrivial(x: usize) -> usize {
+    var same: usize = 0
+    for k in insts[x].a..insts[x].a + insts[x].b {
+        let y = mirReal(mirArgs[k])
+        if y == x || y == same {
+            continue
+        }
+        if same != 0 {
+            return x
+        }
+        same = y
+    }
+    if same == 0 {
+        same = mirNothing(insts[x].ty)
+    }
+    mirForward[x] = same
+    mirRemove(x)
+    return same
+}
+
+// No more edges into block b will come.
+func mirSeal(b: usize) {
+    blocks[b].sealed = true
+    var x = blocks[b].waiting
+    blocks[b].waiting = 0
+    while x != 0 && !mirHalted {
+        let next = insts[x].n
+        mirComplete(x, insts[x].s, b)
+        x = next
+    }
+}
+
+// --- Slots ---
+func mirSlot(n: usize) -> usize {
+    if n > 0x1000000 - mirSlots {
+        mirStop("too many bytes of locals")
+        return 0
+    }
+    let at = mirSlots
+    mirSlots += align(n, 8)
+    if mirSlots > mirPeak {
+        mirPeak = mirSlots
+    }
+    return at
+}
+
+// --- Nodes ---
+func mirPlain(x: usize, t: usize) -> Node {
+    return Node.{ kind: NValue, ty: t, a: x }
+}
+
+func mirMemory(base: usize, n: usize, t: usize) -> Node {
+    return Node.{ kind: NPlace, ty: t, a: base, n: n }
+}
+
+func mirInSlot(at: usize, t: usize) -> Node {
+    return Node.{ kind: NPlace, ty: t, a: mirLeaf(MFrame, MirPtr, at), fresh: true }
+}
+
+// The address of a place.
+func mirAddress(x: Node) -> usize {
+    if x.n == 0 {
+        return x.a
+    }
+    let op = insts[x.a].op
+    if op == MFrame || op == MGlobal {
+        return mirLeaf(op, MirPtr, insts[x.a].n + x.n)
+    }
+    let i = mirMake(MAddr, MirPtr, x.a, 0)
+    insts[i].n = x.n
+    return i
+}
+
+func mirLoadFrom(base: usize, n: usize, ty: usize) -> usize {
+    let i = mirMake(MLoad, ty, base, 0)
+    insts[i].n = n
+    return i
+}
+
+func mirStoreTo(base: usize, n: usize, ty: usize, x: usize) {
+    let i = mirMake(MStore, ty, base, 0)
+    insts[i].n = n
+    insts[i].c = x
+}
+
+func mirClear(base: usize, n: usize, size: usize) {
+    if size != 0 {
+        let i = mirMake(MZero, Void, mirAddress(mirMemory(base, n, Void)), 0)
+        insts[i].n = size
+    }
+}
+
+func mirMove(to: Node, from: Node, size: usize) {
+    if size != 0 {
+        let a = mirAddress(to)
+        let b = mirAddress(from)
+        let i = mirMake(MCopy, Void, a, b)
+        insts[i].n = size
+    }
+}
+
+// The counterpart of loadValue: a scalar in memory becomes a value. A block
+// stays where it is, also a slice, until something needs its parts.
+func mirLoad(x: Node) -> Node {
+    if x.kind == NVar {
+        if view(x.ty) {
+            return Node.{ kind: NPair, ty: x.ty, a: mirRead(x.a), b: mirRead(x.a + 1) }
+        }
+        return mirPlain(mirRead(x.a), x.ty)
+    }
+    if x.kind != NPlace || block(x.ty) {
+        return x
+    }
+    if types[x.ty].size == 0 {
+        return Node.{ ty: x.ty }
+    }
+    return mirPlain(mirLoadFrom(x.a, x.n, mirType(x.ty)), x.ty)
+}
+
+func mirPairOf(from: Node) -> Node {
+    let x = mirLoad(from)
+    if x.kind != NPlace {
+        return x
+    }
+    let p = mirLoadFrom(x.a, x.n, MirPtr)
+    return Node.{ kind: NPair, ty: x.ty, a: p, b: mirLoadFrom(x.a, x.n + 8, U64) }
+}
+
+// The value of a scalar.
+func mirScalar(from: Node) -> usize {
+    let x = mirLoad(from)
+    if x.kind == NCond {
+        return mirDecided(x)
+    }
+    if x.kind != NValue && !mirHalted {
+        mirStop("a value that is not a number")
+        return mirNumberOf(0)
+    }
+    return x.a
+}
+
+// A condition as open jumps.
+func mirTest(from: Node) -> Node {
+    if from.kind == NCond {
+        return from
+    }
+    let x = mirScalar(from)
+    if insts[x].op == MConst {
+        let out = mirEnd(MJump, 0)
+        if insts[x].n != 0 {
+            return Node.{ kind: NCond, ty: Bool, a: out }
+        }
+        return Node.{ kind: NCond, ty: Bool, b: out }
+    }
+    let out = mirEnd(MBranch, x)
+    if out == 0 {
+        return Node.{ kind: NCond, ty: Bool }
+    }
+    return Node.{ kind: NCond, ty: Bool, a: out, b: out + 1 }
+}
+
+// Open jumps as a bool.
+func mirDecided(x: Node) -> usize {
+    let b = mirBlockHere()
+    mirBind(x.a, b)
+    let yes = mirPreds(b)
+    mirBind(x.b, b)
+    mirSeal(b)
+    mirStart(b)
+    if !mirGoesOn() || mirHalted {
+        return mirNumberOf(0)
+    }
+    let all = mirPreds(b)
+    if argCount + all >= mirArgs.len {
+        mirStop("too many operands")
+        return mirNumberOf(0)
+    }
+    let i = mirNew(MPhi, Bool)
+    insts[i].a = argCount
+    insts[i].b = all
+    argCount += all
+    // The edges that were bound last are the first ones of the block.
+    var e = blocks[b].preds
+    for k in 0..all {
+        mirFrom[insts[i].a + k] = e - 1
+        mirArgs[insts[i].a + k] = mirNumberOf(0)
+        if k >= all - yes {
+            mirArgs[insts[i].a + k] = mirNumberOf(1)
+        }
+        e = edgeLink[e - 1]
+    }
+    mirInsert(b, 0, i)
+    return mirTrivial(i)
+}
+
+func mirCompare(rel: usize, a: usize, b: usize) -> usize {
+    if insts[a].op == MConst && insts[b].op == MConst {
+        if mirHolds(rel, insts[a].n, insts[b].n) {
+            return mirNumberOf(1)
+        }
+        return mirNumberOf(0)
+    }
+    let i = mirMake(MCmp, Bool, a, b)
+    insts[i].s = rel
+    return i
+}
+
+func mirArithmetic(op: usize, ty: usize, a: usize, b: usize) -> usize {
+    if insts[a].op == MConst && insts[b].op == MConst && !floating(ty) && mirFolds(op, ty, insts[a].n, insts[b].n) {
+        return mirNumberOf(mirFolded)
+    }
+    return mirMake(op, ty, a, b)
+}
+
+// Every value of type want is a value of the type that i has.
+func mirGives(i: usize, want: usize) -> bool {
+    if insts[i].op == MConst && mirNumber(insts[i].ty) && mirNumber(want) {
+        return narrowed(insts[i].n, mirPlainType(want)) == insts[i].n
+    }
+    return mirAgrees(insts[i].ty, want)
+}
+
+// The value x of source type from as a value of source type to.
+func mirConvert(x: usize, from: usize, to: usize) -> usize {
+    let a = mirType(from)
+    let b = mirType(to)
+    if a == b && mirGives(x, b) || b == 0 || a == 0 {
+        return x
+    }
+    if !floating(a) && !floating(b) {
+        if insts[x].op == MConst {
+            return mirNumberOf(narrowed(insts[x].n, mirPlainType(b)))
+        }
+        if mirGives(x, b) {
+            return x
+        }
+    }
+    let i = mirMake(MConv, b, x, 0)
+    insts[i].s = a
+    return i
+}
+
+func mirCheckThat(kind: usize, a: usize, b: usize, at: usize) {
+    let i = mirMake(MCheck, Void, a, b)
+    insts[i].s = kind
+    insts[i].at = at
+}
+
+// --- Locals ---
+// Give a value of type t a home that later code can change.
+func mirHome(t: usize, memory: bool) -> usize {
+    if !memory && view(t) {
+        let v = mirVariable(MirPtr)
+        mirVariable(U64)
+        return VarHome + v
+    }
+    if !memory && !block(t) && types[t].size != 0 {
+        return VarHome + mirVariable(mirType(t))
+    }
+    return mirSlot(types[t].size)
+}
+
+func mirAt(home: usize, t: usize) -> Node {
+    if home >= PtrHome {
+        return mirMemory(home - PtrHome, 0, t)
+    }
+    if home >= VarHome {
+        return Node.{ kind: NVar, ty: t, a: home - VarHome }
+    }
+    return mirMemory(mirLeaf(MFrame, MirPtr, home), 0, t)
+}
+
+// Store x, which has type t, to a place or a variable.
+func mirPut(to: Node, from: Node, t: usize) {
+    if types[t].size == 0 {
+        return
+    }
+    if view(t) {
+        let x = mirPairOf(from)
+        if to.kind == NVar {
+            mirWrite(to.a, x.a)
+            mirWrite(to.a + 1, x.b)
+        } else {
+            mirStoreTo(to.a, to.n, MirPtr, x.a)
+            mirStoreTo(to.a, to.n + 8, U64, x.b)
+        }
+        return
+    }
+    if block(t) {
+        if from.kind != NPlace {
+            mirStop("a block that is not in memory")
+            return
+        }
+        mirMove(to, from, types[t].size)
+        return
+    }
+    let x = mirScalar(from)
+    if to.kind == NVar {
+        mirWrite(to.a, x)
+    } else {
+        mirStoreTo(to.a, to.n, mirType(t), x)
+    }
+}
+
+// Declare the local `name` with the first value x.
+func mirDeclare(name: usize, t: usize, x: Node) {
+    if mirHalted {
+        return
+    }
+    if x.fresh && x.kind == NPlace && insts[x.a].op == MFrame && block(t) && (!view(t) || isTaken(name)) {
+        bindLocal(name, t, insts[x.a].n + x.n)
+        return
+    }
+    // The value is read before the variable exists.
+    var from = x
+    if view(t) {
+        from = mirPairOf(x)
+    } else if !block(t) && types[t].size != 0 {
+        from = mirPlain(mirScalar(x), t)
+    }
+    let home = mirHome(t, isTaken(name))
+    mirPut(mirAt(home, t), from, t)
+    bindLocal(name, t, home)
+}
