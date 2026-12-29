@@ -742,11 +742,13 @@ and deepest stack, calls, checks, loops and the system calls that it can reach.
 function. See
 [See what each function costs](../kudac/standalone/README.md#see-what-each-function-costs).
 
-It can also make a Linux/amd64 program that records a run and repeats it.
+It can also make a Linux program that records a run and repeats it.
 With `build --tape`, the program writes the result of each system call to the
 file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
 same output and exit status. A server replays a session without its clients and
-without a network. Branches of `par` take turns on one thread in such a build.
+without a network. The replay can run on Linux/amd64, on Linux/arm64 or on a
+Mac, whichever of the two Linux platforms made the tape. Branches of `par` take
+turns on one thread in such a build.
 `kuda tape list` prints the system calls on a tape, and `kuda tape diff` prints
 the first one in which two tapes differ. See
 [Record and replay a program](../kudac/standalone/README.md#record-and-replay-a-program).
@@ -936,6 +938,8 @@ preview, run the suites against the compiler you want to test.
 ./tape ./bin/kuda
 ./bin/kuda build -o ./where scripts/test_kudac_where.kd
 ./where ./bin/kuda
+./bin/kuda build -o ./tape-cross scripts/test_kudac_tape_cross.kd
+./tape-cross ./bin/kuda
 ./bin/kuda build -o ./capacity scripts/test_kudac_capacity.kd
 ./capacity ./bin/kuda
 ./bin/kuda build -o ./errors scripts/test_kudac_errors.kd

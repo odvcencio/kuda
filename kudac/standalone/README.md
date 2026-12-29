@@ -1633,14 +1633,15 @@ Run the suite with the compiler to test:
 
 ## Record and replay a program
 
-`build --tape` makes a Linux/amd64 program that can write everything the
-kernel tells it to a file, the tape, and later run again from that file. The
-second run gives the same output and the same exit status. The clock, the
+`build --tape` makes a program that can write everything the kernel tells it
+to a file, the tape, and later run again from that file. The second run gives
+the same output and the same exit status. The clock, the
 environment, the arguments, files, standard input, network traffic and the
 results of child programs all come from the tape. Use it to keep a run that
 failed and repeat it as often as you need. This works for a server too: record
 it while real clients use it, then replay the session without a client and
-without a network.
+without a network. The replay can run on another computer: a tape from a
+Linux/amd64 server also replays on Linux/arm64 and on a Mac.
 
 ```sh
 ./bin/kuda build --tape -o ./report report.kd
@@ -1690,6 +1691,7 @@ system calls from 1.
 | The tape is too short | `replay stopped at event 7: the tape ends before write` |
 | The tape was changed | `replay stopped at event 7: the tape is damaged` |
 | Another file or version | `run.tape is not a Kuda tape`, or its version number |
+| Another platform | `run.tape was recorded on platform 3, and this program replays tapes from linux/amd64 (1) and linux/arm64 (2)` |
 | The tape cannot be written | `cannot write the tape (error 28)`; the program stops and does not go on without a tape |
 
 After each of the first three messages, the program prints its place in the
@@ -1720,6 +1722,64 @@ by itself replays with its own exit status.
 
 After you fix a bug, build again and replay the old tape. The first answer that
 differs is reported as a divergence at its event number.
+
+### Replay on another platform
+
+| Program built with `--tape` for | Records | Replays |
+|---|---|---|
+| Linux/amd64 | yes | tapes from Linux/amd64 and Linux/arm64 |
+| Linux/arm64 | yes | tapes from Linux/amd64 and Linux/arm64 |
+| macOS on Apple Silicon | no | tapes from Linux/amd64 and Linux/arm64 |
+
+For example, a server fails on Linux/amd64 and you want to look at the run on
+your Mac:
+
+1. Take the source that the server was built from.
+2. Build it for the Mac, on Linux or on the Mac itself:
+
+   ```sh
+   ./bin/kuda build --tape --platform=darwin/arm64 -o ./server-mac ./cmd/server
+   ```
+
+3. Copy `server-mac` and the tape to the Mac and start the replay there:
+
+   ```sh
+   KUDA_REPLAY=session.tape ./server-mac
+   ```
+
+The program prints what the server printed and ends with the same status.
+Stops, places, values and the messages about a divergence are the same too.
+The Mac needs none of the files, ports or programs of the server.
+
+A program that replays a tape sees the platform of the tape. `os.arm64()` and
+`os.darwin()` return what they returned in the recording, so code that asks
+them takes the same way.
+
+These things can differ between the platforms:
+
+- An address, such as the one that a stop prints for a slice. A program that
+  prints an address itself diverges on another platform.
+- A local for which a stop prints `?` on one platform can have its value on
+  another, because each platform keeps other locals in registers.
+- The sign of a NaN that an invalid operation makes. It is set on amd64 and
+  clear on arm64. Only `math.f64_bits`, `math.f32_bits` and `math.copysign`
+  show it.
+- `os.image_sum()`, the digest of the program itself. It is not on the tape.
+- A stack overflow. Functions have frames of another size on each platform. A
+  replay can therefore reach the end of the tape before its own stack is full,
+  or overflow a few calls earlier. macOS ends the program with SIGBUS and
+  Linux with SIGSEGV. The line `and 218 more callers` can have another number.
+- The names of source files in messages, if you build in another folder. In a
+  folder with a `kuda.toml` they do not depend on where the folder is.
+
+`KUDA_RECORD` stops a program for macOS with status 72 and this message:
+
+```text
+this program was built with --tape for macOS, where it can only replay: set KUDA_REPLAY=<file> to a tape from Linux
+```
+
+A tape has the calls and the data structures of Linux. To record on macOS, the
+recorder would have to make each of these calls from functions of macOS.
 
 ### Look inside a replay
 
@@ -1882,11 +1942,17 @@ apply to it.
 
 | Program | Size without | Size with `--tape` |
 |---|---|---|
-| One that prints a line | 0.7 KB | 33.4 KB |
-| The DeltaDB server | 284 KB | 328 KB |
-| This compiler | 4,010 KB | 4,128 KB |
+| One that prints a line | 0.7 KB | 36.9 KB |
+| The DeltaDB server | 305 KB | 350 KB |
+| This compiler | 5,352 KB | 5,495 KB |
 
-Of these bytes, 32 KB are code that every tape build has. The rest is the
+A KB is 1,000 bytes here. The programs are for Linux/amd64. For Linux/arm64
+the first one has 37.0 KB with `--tape` and the DeltaDB server 388 KB, and for
+macOS 66.4 KB and 413 KB. On arm64, 16 bytes of code before each call in the
+source ask whether the replay stops there. The DeltaDB server has 2,021 such
+places.
+
+Of these bytes, 36 KB are code that every tape build has. The rest is the
 table of places: 9 to 12 bytes for each call in the source, including the names
 and the locals. The program reads the table only for a stop, a trace or a
 message.
@@ -1903,20 +1969,30 @@ tape for each request. On the same machine, a recording DeltaDB server answered
 build answered 129,000 with 5 threads. Both numbers are the median of five
 runs. The replay of those 1.5 seconds took 0.4 seconds.
 
+A session in which one client sets and reads ten keys gives a tape of 39 KB
+with 474 calls. The client waited 35 ms for its 20 answers while the server
+recorded, and 36 ms without a tape. Most of this time is `fsync`. The replay
+takes 1 ms on the same machine and 4 to 10 ms on a Mac with an M4 Pro.
+
 ### The format
 
 All numbers are little-endian words of 8 bytes.
 
 | Part | Contents |
 |---|---|
-| Header | The 8 bytes `KUDATAPE`, then the version, 1 |
+| Header | The 8 bytes `KUDATAPE`, the version, 2, and the platform: 1 for linux/amd64, 2 for linux/arm64 |
 | Event | number, request, result, size, check; then `size` bytes of data |
 
-- `number` is the Linux system-call number.
-- `request` is a digest of the call and its arguments, as described above.
+- `number` is the system-call number of Linux/amd64 on each platform. A
+  program for Linux/arm64 makes another call for some of them, such as `openat`
+  for `open`, and the tape still has `open`.
+- `request` is a digest of the call and its arguments, as described above. The
+  flags are those of Linux/amd64.
 - `result` is what the kernel returned. A negative value is an error number.
-- The data is what the kernel wrote into the memory of the program.
-- `check` is a digest of all events up to and including this one.
+- The data is what the kernel wrote into the memory of the program, as it wrote
+  it. The layout differs between the platforms for `fstat` only.
+- `check` is a digest of all events up to and including this one, and of the
+  platform.
 
 Event 0 is not a call. Its data holds the arguments and then the environment.
 Each string ends in a zero byte. Its result is the number of arguments. The
@@ -1928,6 +2004,12 @@ and the address of its sender, `data` holds the places one after the other.
 The digest finds damage. It does not protect against someone who edits a tape
 on purpose.
 
+Earlier compilers wrote version 1. Its header has no platform and ends after
+the version, and `check` covers the events only. Such a tape is from
+Linux/amd64. New programs replay it on each platform, and `kuda tape` reads it.
+For the same run, a tape of version 2 has 8 bytes more. A program that an
+earlier compiler built cannot replay version 2 and says so.
+
 ### Read a tape
 
 `kuda tape list` prints one line per event and then a summary:
@@ -1938,12 +2020,13 @@ $ ./bin/kuda tape list run.tape
 1 clock_gettime result=0 bytes=16
 2 write result=5 bytes=0
 3 exit_group result=0 bytes=0
-calls=3 bytes=1334 tape=1510 exit=0
+calls=3 bytes=1334 tape=1518 platform=linux/amd64 exit=0
 ```
 
 Each line has the event number, the system call, its result, and the number of
 bytes that the kernel returned. The summary has the number of calls, the bytes
-returned, the size of the tape and the exit status. `exit=none` means that the
+returned, the size of the tape, the platform of the recording and the exit
+status. `exit=none` means that the
 program did not end by itself. The command does not print the data, but the tape
 file itself holds the environment and all input.
 
@@ -1958,7 +2041,8 @@ first difference: data
 
 The first line says what differs: `call`, `arguments`, `result`, `data`, or
 `end of tape` if one tape is shorter. Two recordings of a program that reads
-the clock differ at the first clock call.
+the clock differ at the first clock call. The tapes may have different versions
+and platforms.
 
 | Exit status | Meaning |
 |---|---|
@@ -1996,10 +2080,11 @@ the recorder in a tape build.
 - A child of `proc.spawn` writes to the terminal itself. Its exit status is on
   the tape and its output is not. `proc.run` returns the output to the
   program, so it replays in full.
-- `--tape` supports package builds for Linux/amd64. For Linux/arm64 it stops
-  with `--tape supports linux/amd64 only`, and for macOS with
-  `--tape is not supported on darwin/arm64`. `kuda run`, `kuda test` and the
-  single-file driver do not accept it.
+- `--tape` supports package builds. `kuda run`, `kuda test` and the single-file
+  driver do not accept it.
+- A program for macOS replays and does not record. See "Replay on another
+  platform".
+- We ran the programs for Linux/arm64 in an emulator only.
 - The program always has a stack of 8 MiB, whatever `ulimit -s` says. The
   tape uses file descriptor 200, so `ulimit -n` must be higher than that.
 - A program that a signal ends has no exit event. Its replay stops with status
@@ -2175,7 +2260,7 @@ To test both servers, run the fixture suite against a compiler:
 `--platform=linux/arm64` writes a program for Linux on a 64-bit Arm processor.
 It starts on kernels with pages of 4, 16 or 64 KiB. The compiler uses the same
 [five methods](#speed-of-linuxamd64-programs) as for the other platforms, and a
-failed check prints the same message. `--seal` and `--tape` are missing.
+failed check prints the same message. `--seal` and `--io=uring` are missing.
 "Speed of macOS programs" lists what differs from amd64 in the generated code.
 The programs ran in an emulator only, so there are no times for them.
 
@@ -2207,7 +2292,10 @@ builds the generated programs, but runs none of them for arm64.
 `test_kudac_collections.kd` read the same variable. They then run their programs
 on Linux/arm64 too, except one that starts itself, and print how many ran.
 `test_kudac_mir.kd` reads it for the programs that it builds with and without
-[`--mir`](#compile-through-the-intermediate-form).
+[`--mir`](#compile-through-the-intermediate-form). `test_kudac_tape.kd` and
+`test_kudac_where.kd` run each case a second time for Linux/arm64, and
+`test_kudac_tape_cross.kd` replays each tape on the platform that did not
+record it.
 
 An emulator on an x86-64 machine keeps the memory order of that machine, which
 is stricter than that of an Arm processor. It says nothing about speed.
@@ -2240,7 +2328,7 @@ The build stops with a message that names the feature and the platform:
 
 | Feature | Message |
 | --- | --- |
-| `--seal`, `--tape`, `--io=uring`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
+| `--seal`, `--io=uring`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
 | `--facts` and `kuda facts` | Supported on `darwin/arm64`; reports imported `libSystem` functions in place of Linux system calls |
 | Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
@@ -2248,7 +2336,9 @@ The build stops with a message that names the feature and the platform:
 
 `par`, channels, `alt`, `net`, `atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
 input, the environment and the clocks work. macOS on Intel processors is not
-a target.
+a target. A program built with `--tape` works, but it only replays tapes from
+Linux. It stops when you set `KUDA_RECORD`. See
+[Replay on another platform](#replay-on-another-platform).
 
 ### What is different on macOS
 
@@ -2331,7 +2421,9 @@ The file names only the functions that the program uses, three for one that
 prints a text: `write`, `__error` and `_exit`. A program with tasks adds
 `kqueue` and `kevent`, and with more than one thread `pthread_create`,
 `os_unfair_lock_lock` and `os_unfair_lock_unlock`. One with `net` adds `socket`
-and the functions that belong to it. dyld, the loader of macOS, looks
+and the functions that belong to it. A program built with `--tape` imports
+eight functions, whatever it does: `read`, `write`, `open`, `close`, `fcntl`,
+`mprotect`, `_exit` and `__error`. dyld, the loader of macOS, looks
 them up before the program starts, and refuses to start a program when one is
 missing. Then it makes the table of their addresses read-only. To see the names
 on a Mac:
@@ -2456,6 +2548,32 @@ It prints 22 `PASS` lines and `each program ran 20 times`, and exits with status
 runs. The programs listen on 127.0.0.1 only, on ports from 20000 to 29999. The
 suite starts `/bin/sh` for the program that has 1,000 connections at the same
 time, because that one needs more than 256 descriptors.
+
+Next replay tapes from Linux. The suite on Linux records fourteen programs with
+`--tape`, for Linux/amd64 and for Linux/arm64, and leaves the tapes and what
+each program printed in a folder. The Mac must print the same.
+
+1. On Linux, build the suite for macOS, and run it with a new folder as the
+   second argument. Without `KUDA_ARM64_RUNNER` it records on Linux/amd64 only:
+
+   ```sh
+   ./bin/kuda build --platform=darwin/arm64 -o ./cross-mac scripts/test_kudac_tape_cross.kd
+   mkdir ./tapes
+   ./bin/kuda run scripts/test_kudac_tape_cross.kd -- ./bin/kuda ./tapes
+   ```
+
+2. Copy `cross-mac`, `kuda-mac` and the folder `tapes` to the Mac.
+3. On the Mac, run the suite with the compiler and the folder. Give both with
+   their full paths:
+
+   ```sh
+   ./cross-mac "$PWD/kuda-mac" "$PWD/tapes"
+   ```
+
+It ends with the number of replays and status 0 after about 12 seconds. The
+number is about 750 with the tapes of both platforms. It depends on the length
+of the folder's name, because the suite changes each byte of a tape that has
+this name. The suite starts only the compiler and the programs that it built.
 
 Then run these cases by hand. Start in the
 folder of the bundle or the checkout, with the three programs from the start

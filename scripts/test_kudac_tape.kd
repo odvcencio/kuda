@@ -3,7 +3,11 @@
 // Record and replay (build --tape). Supply the standalone compiler. Each
 // program is compiled with an empty PATH. A recording and its replay run
 // outside a shell, with only the environment that a check names.
-var pool: [1048576]u8
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs, for example qemu-aarch64. Then every case runs a
+// second time with programs for linux/arm64. The seal is for linux/amd64 only.
+var pool: [4194304]u8
 
 var used: usize
 
@@ -18,6 +22,11 @@ var outputSize: usize
 var compiler: str
 
 var folder: str
+
+// The emulator, and whether this pass builds for linux/arm64.
+var runner: str
+
+var arm: bool
 
 func cat(a: str, b: str) -> str {
     let start = used
@@ -72,6 +81,13 @@ func load(name: str) -> bool uses /fs:ro {
     return imageSize > 0 && imageSize < image.len
 }
 
+func platform() -> str {
+    if arm {
+        return "--platform=linux/arm64"
+    }
+    return "--platform=linux/amd64"
+}
+
 // Builds folder/name from source with up to two extra options.
 func build(name: str, source: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw {
     let out = path(name)
@@ -80,15 +96,47 @@ func build(name: str, source: str, first: str, second: str) -> i32 uses /proc:ex
     if !save(src, source.bytes()) {
         return -1
     }
-    var args: [9]str = ["-i", "PATH=", compiler, "build", "-o", out, src, first, second]
-    var n: usize = 9
+    var args: [10]str = ["-i", "PATH=", compiler, "build", platform(), "-o", out, src, first, second]
+    var n: usize = 10
     if second.len == 0 {
-        n = 8
+        n = 9
     }
     if first.len == 0 {
-        n = 7
+        n = 8
     }
     return run("/usr/bin/env", args[0..n], "")
+}
+
+// A program that a recording starts runs without the emulator.
+func childBuild(name: str, source: str) -> i32 uses /proc:exec, /fs:rw {
+    let was = arm
+    arm = false
+    let rc = build(name, source, "", "")
+    arm = was
+    return rc
+}
+
+// The arguments of env that start a program from folder. The first one in
+// that folder is the program: the emulator goes before it.
+func launch(args: []str, list: &mut [12]str) -> usize {
+    var n: usize = 0
+    var pending = arm
+    for arg in args {
+        if pending && str.starts_with(arg, folder) {
+            list[n] = runner
+            n += 1
+            pending = false
+        }
+        list[n] = arg
+        n += 1
+    }
+    return n
+}
+
+func start(args: []str, input: str) -> i32 uses /proc:exec {
+    var list: [12]str
+    let n = launch(args, &mut list)
+    return run("/usr/bin/env", list[0..n], input)
 }
 
 func taped(name: str, source: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
@@ -114,7 +162,7 @@ func with(name: str, setting: str, arg: str, input: str) -> i32 uses /proc:exec 
     if arg.len == 0 {
         n = 3
     }
-    return run("/usr/bin/env", args[0..n], input)
+    return start(args[0..n], input)
 }
 
 func tape(name: str) -> str {
@@ -179,7 +227,7 @@ func inputs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     fs.unlink(tape("inputs"))
     let first: [5]str = ["-i", cat("KUDA_RECORD=", tape("inputs")), "WILLOW=recorded", path("inputs"), file]
-    let status = run("/usr/bin/env", first, "from standard input\n")
+    let status = start(first, "from standard input\n")
     let kept = cat(text(), "")
     if status != 7 || !str.contains(kept, "name recorded ") || !str.contains(kept, "tape hidden\nfile from the file\ntyped from standard input\nmissing 2\n") {
         eprintln("FAIL recording exit {}: {}", status, kept)
@@ -188,13 +236,13 @@ func inputs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     fs.unlink(file)
     let second: [5]str = ["-i", cat("KUDA_REPLAY=", tape("inputs")), "WILLOW=changed", path("inputs"), "/another/argument"]
     for i in 0..3 {
-        if !expect("replay inputs", run("/usr/bin/env", second, ""), 7, kept) {
+        if !expect("replay inputs", start(second, ""), 7, kept) {
             return false
         }
     }
     println("PASS clock, environment, arguments, file and standard input come from the tape")
     let mode: [4]str = ["-c", "%a", "--", tape("inputs")]
-    if !expect("tape permissions", run("/usr/bin/stat", mode, ""), 0, "600\n") || !expect("existing tape", run("/usr/bin/env", first, ""), 72, cat("cannot create the tape ", cat(tape("inputs"), " (error 17)\n"))) || !expect("kept tape", run("/usr/bin/env", second, ""), 7, kept) {
+    if !expect("tape permissions", run("/usr/bin/stat", mode, ""), 0, "600\n") || !expect("existing tape", start(first, ""), 72, cat("cannot create the tape ", cat(tape("inputs"), " (error 17)\n"))) || !expect("kept tape", start(second, ""), 7, kept) {
         return false
     }
     println("PASS a tape is private to its owner and is not overwritten")
@@ -234,7 +282,13 @@ func endings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         func main() uses /io/stdout:wo { println("{}", down(1)) }
         """
     // 139 is 128 plus SIGSEGV (11). The tape has no exit event.
-    if !again("deep", deep, 139, "depth 500\ndepth 1000\ndepth 1500\n") {
+    // The emulator adds a line of its own.
+    let depths = "depth 500\ndepth 1000\ndepth 1500\n"
+    if arm {
+        if !taped("deep", deep) || !begins("record deep", recorded("deep", "", ""), 139, depths) || !begins("replay deep", replayed("deep", "deep"), 139, depths) {
+            return false
+        }
+    } else if !again("deep", deep, 139, depths) {
         return false
     }
     println("PASS a program killed by a stack overflow replays up to the same point")
@@ -286,7 +340,7 @@ func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         }
         """
     let child = "pkg child\nfunc main() -> i32 uses /io/stdout:wo, /env:ro {\n    println(\"child {}\", os.env(\"KUDA_RECORD\") ?? \"sees no tape\")\n    return 5\n}\n"
-    if build("child", child, "", "") != 0 || !taped("parent", parent) {
+    if childBuild("child", child) != 0 || !taped("parent", parent) {
         return false
     }
     let want = "0 5 child sees no tape\n\n0 1\n110\n"
@@ -307,7 +361,7 @@ func ticker(line: str) -> str {
 
 // Replays a changed copy of the tape of a program. It must stop with status 72.
 func stopped(name: str, size: usize) -> bool uses /proc:exec, /fs:rw {
-    return save(tape("bad"), image[0..size]) && replayed(name, "bad") == 72 && (str.contains(text(), "replay diverged at event ") || str.contains(text(), "replay stopped at event ") || str.contains(text(), " is not a Kuda tape\n") || str.contains(text(), " has tape version "))
+    return save(tape("bad"), image[0..size]) && replayed(name, "bad") == 72 && (str.contains(text(), "replay diverged at event ") || str.contains(text(), "replay stopped at event ") || str.contains(text(), " is not a Kuda tape\n") || str.contains(text(), " has tape version ") || str.contains(text(), " was recorded on platform "))
 }
 
 func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
@@ -353,7 +407,7 @@ func damage() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 func settings() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let usage = "this program was built with --tape: set KUDA_RECORD=<file> to record a run or KUDA_REPLAY=<file> to replay one, not both\n"
     let both: [4]str = ["-i", cat("KUDA_RECORD=", tape("both")), cat("KUDA_REPLAY=", tape("ticker")), path("ticker")]
-    if !expect("no setting", with("ticker", "OTHER=1", "", ""), 72, usage) || !expect("empty setting", with("ticker", "KUDA_RECORD=", "", ""), 72, usage) || !expect("both settings", run("/usr/bin/env", both, ""), 72, usage) || fs.exists(tape("both")) {
+    if !expect("no setting", with("ticker", "OTHER=1", "", ""), 72, usage) || !expect("empty setting", with("ticker", "KUDA_RECORD=", "", ""), 72, usage) || !expect("both settings", start(both, ""), 72, usage) || fs.exists(tape("both")) {
         return false
     }
     if with("ticker", cat("KUDA_REPLAY=", tape("absent")), "", "") != 72 || !str.contains(text(), "cannot open the tape ") || !str.contains(text(), " (error 2)\n") {
@@ -382,9 +436,6 @@ func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     println("PASS proc.exec is refused by name")
-    if !refused("no", "", "--platform=linux/arm64", "--tape supports linux/amd64 only\n") {
-        return false
-    }
     // The single-file driver has no recorder. It must not ignore the option.
     let out = path("single")
     let args: [6]str = ["build", "--target=native", "--platform=linux/amd64", "--tape", path("ticker.kd"), out]
@@ -392,7 +443,7 @@ func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("FAIL single-file driver accepted --tape")
         return false
     }
-    println("PASS linux/arm64 and the single-file driver are refused")
+    println("PASS the single-file driver is refused")
     return true
 }
 
@@ -975,12 +1026,14 @@ func clientText() -> str {
 
 func service() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let source = serverText()
-    if build("client", clientText(), "", "") != 0 || !taped("server", source) {
+    if childBuild("client", clientText()) != 0 || !taped("server", source) {
         eprintln("{}", text())
         return false
     }
     let port = path("port")
     let server: [4]str = ["-i", cat("KUDA_RECORD=", tape("server")), path("server"), port]
+    var list: [12]str
+    let listed = launch(server, &mut list)
     let client: [3]str = ["-i", path("client"), port]
     var said: [4096]u8
     var saidSize: usize
@@ -990,7 +1043,7 @@ func service() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var other: i32 = -1
     par {
         {
-            let r = proc.run("/usr/bin/env", server, b"", said, &mut saidSize, 30000)
+            let r = proc.run("/usr/bin/env", list[0..listed], b"", said, &mut saidSize, 30000)
             if r.err == 0 {
                 status = r.val
             }
@@ -1056,7 +1109,7 @@ func childClient() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo
             return limit
         }
         """
-    if build("client", clientText(), "", "") != 0 {
+    if childBuild("client", clientText()) != 0 {
         return false
     }
     // With and without a time limit the runtime waits in different calls.
@@ -1082,6 +1135,10 @@ func filled(source: str, from: str, to: str) -> str {
 
 // --seal with --tape: the filter also allows what the recorder needs.
 func sealed() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if arm {
+        println("SKIP the seal: it is for linux/amd64 only")
+        return true
+    }
     let source = """
         pkg closed
         func main() -> !i32 uses /fs:ro, /io/stdout:wo {
@@ -1217,12 +1274,12 @@ func itself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         println("SKIP the compiler on tape: no {} here", sources)
         return true
     }
-    let args: [7]str = ["-i", "PATH=", compiler, "build", "--tape", "-o", path("kuda")]
-    var all: [8]str
+    let args: [8]str = ["-i", "PATH=", compiler, "build", platform(), "--tape", "-o", path("kuda")]
+    var all: [9]str
     for i, s in args {
         all[i] = s
     }
-    all[7] = sources
+    all[8] = sources
     if run("/usr/bin/env", all, "") != 0 {
         eprintln("FAIL building the compiler: {}", text())
         return false
@@ -1241,7 +1298,7 @@ func itself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let src = path("small.kd")
     let log = cat("KUDA_RECORD=", tape("kuda"))
     let record: [9]str = ["-i", log, path("kuda"), "build", "-o", made, src, "--embed", asset]
-    if !expect("record the compiler", run("/usr/bin/env", record, ""), 0, "") {
+    if !expect("record the compiler", start(record, ""), 0, "") {
         return false
     }
     var sum: u64 = 7
@@ -1267,7 +1324,7 @@ func itself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     fs.unlink(tape("kuda"))
     // The source is gone, so this build fails and names it.
-    let status = run("/usr/bin/env", record, "")
+    let status = start(record, "")
     let said = cat(text(), "")
     if status != 2 || !str.contains(said, src) {
         eprintln("FAIL recording a build error, exit {}: {}", status, said)
@@ -1284,24 +1341,33 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return inputs() && endings() && files() && damage() && settings() && refusals() && plain() && branches() && waits() && branchEndings() && network() && service() && childClient() && sealed() && reader() && itself()
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_tape path-to-compiler")
         return 2
     }
     compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
     let mk: [3]str = ["-d", "-t", "kudac-tape.XXXXXXXX"]
     if run("/usr/bin/mktemp", mk, "") != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
         eprintln("FAIL creating temporary directory")
         return 1
     }
     folder = cat(output[0..outputSize - 1].as_str(), "")
-    let ok = suite()
+    let root = folder
+    var ok = suite()
+    if ok && runner != "" {
+        println("The same cases with programs for linux/arm64, run by {}", runner)
+        arm = true
+        folder = cat(root, "/arm64")
+        let make: [1]str = [folder]
+        ok = run("/bin/mkdir", make, "") == 0 && suite()
+    }
     let last = text()
     if !ok {
         eprintln("FAIL tape suite, last output [{}]", last)
     }
-    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleanup: [3]str = ["-rf", "--", root]
     if run("/bin/rm", cleanup, "") != 0 || !ok {
         return 1
     }

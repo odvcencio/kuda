@@ -6,7 +6,7 @@ pkg main
 // code. Only runtime/tape_where.kd reads the table, and only at a stop, in
 // a trace or after a failed check. "Look inside a replay" in README.md
 // describes what a user sees.
-const PlaceWords: usize = 20
+const PlaceWords: usize = 23
 
 // Marks a call that can stop a replay at its line.
 const PlaceLead: usize = 0x100000000
@@ -69,6 +69,28 @@ func hiddenRoutine(f: usize) -> bool {
     return ns == systemNS || ns == netNS
 }
 
+// The token of the call that the compiler emits now, see callToken.
+func callPlace() -> usize {
+    if callToken == 0 {
+        return pos - 1
+    }
+    return callToken
+}
+
+// Can a replay stop at this call? It is the first one of its statement on its
+// line.
+func leads(token: usize) -> bool {
+    if !taping || currentFn == 0 || hiddenRoutine(currentFn) || token >= PlaceSilent {
+        return false
+    }
+    for i in ledBase..ledCount {
+        if ledLine[i] == tokens[token].line {
+            return false
+        }
+    }
+    return true
+}
+
 // Note the call instruction that ends at pc.
 func notePlace(token: usize, lead: usize, scope: usize) {
     if places == placeAt.len {
@@ -84,24 +106,19 @@ func noteCall() {
     if !taping || currentFn == 0 || hiddenRoutine(currentFn) {
         return
     }
-    var token = callToken
-    if token == 0 {
-        token = pos - 1
-    }
+    let token = callPlace()
     if token >= PlaceSilent {
         notePlace(token - PlaceSilent, 0, noteOf[locals])
         return
     }
-    let line = tokens[token].line
-    var lead = PlaceLead
-    for i in ledBase..ledCount {
-        if ledLine[i] == line {
-            lead = 0
-        }
+    let first = leads(token)
+    var lead: usize = 0
+    if first {
+        lead = PlaceLead
     }
     notePlace(token, lead, noteOf[locals])
-    if lead != 0 && ledCount < ledLine.len {
-        ledLine[ledCount] = line
+    if first && ledCount < ledLine.len {
+        ledLine[ledCount] = tokens[token].line
         ledAt[ledCount] = pc
         ledCount += 1
     }
@@ -115,7 +132,11 @@ func forgetLed(jumps: usize) {
         while ledCount > ledBase && ledAt[ledCount - 1] > p {
             ledCount -= 1
         }
-        p = image32(p)
+        if arm64 {
+            p = jumpNext[p / 4] as usize
+        } else {
+            p = image32(p)
+        }
     }
 }
 
@@ -147,14 +168,16 @@ func noteLocal(name: usize, ty: usize, off: usize) {
 
 // The body of the runtime operation tapePlaces.
 func placesAddress() {
-    byte(0xb8)
-    placesAt = pc
-    int32(0)
+    placesAt = addressLater()
 }
 
 // The body of tapeRegisters. The argument is the address of eight words:
 // rbx, r12 to r15, then the frame and the return address of the caller.
 func storeRegisters() {
+    if arm64 {
+        armStoreRegisters()
+        return
+    }
     raw(b"\x49\x8b\x03\x48\x89\x18\x4c\x89\x60\x08\x4c\x89\x68\x10\x4c\x89\x70\x18\x4c\x89\x78\x20")
     raw(b"\x48\x8b\x4d\x00\x48\x89\x48\x28\x48\x8b\x4d\x08\x48\x89\x48\x30")
 }
@@ -178,6 +201,10 @@ func saveFailure(up: usize) {
 
 // Print the callers and end the program with status 70.
 func enterFailure(kind: usize) {
+    if arm64 {
+        armEnterFailure(kind)
+        return
+    }
     byte(0xbf)
     int32(kind)
     raw(b"\x48\x89\x3c\x25")
@@ -376,7 +403,7 @@ func placeTable() {
         byte(0)
     }
     let head = pc
-    patch(placesAt, Base + pc, 4)
+    addressHere(placesAt)
     for i in 0..PlaceWords {
         int64(0)
     }
@@ -432,9 +459,10 @@ func placeTable() {
     for f in 1..nfunc + 1 {
         let mask = savedMask[f] << 32
         if hiddenRoutine(f) {
-            var kind = (1 << 56) | mask
+            // The mask has bits up to 60 on arm64.
+            var kind = (1 << 61) | mask
             if f == pick {
-                kind = (3 << 56) | mask
+                kind = (3 << 61) | mask
             }
             if kind == last {
                 continue
@@ -442,7 +470,7 @@ func placeTable() {
             last = kind
             recordOf[f] = pc
             int64(Base + funcs[f].offset)
-            int64((kind >> 56) << 56)
+            int64((kind >> 61) << 56)
         } else {
             last = 0
             recordOf[f] = pc
@@ -522,6 +550,13 @@ func placeTable() {
     fillWord(head, 12, tapeStack)
     fillWord(head, 13, failedAt)
     fillWord(head, 14, Base + breakPC)
+    fillWord(head, 20, platformNumber())
+    if arm64 {
+        fillWord(head, 21, ArmBelow)
+        fillWord(head, 22, breakFlag)
+    } else {
+        fillWord(head, 21, 72)
+    }
     if parallel {
         fillWord(head, 15, fiberBase)
         fillWord(head, 16, decls[lookup(netNS, "state")].address)

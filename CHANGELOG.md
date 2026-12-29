@@ -184,7 +184,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A build without `--seal` produces the same bytes as before. See "Seal a program" in `kudac/standalone/README.md`.
 - `kuda build --platform=darwin/arm64` in the self-hosted compiler makes programs for macOS on Apple Silicon. The compiler writes the Mach-O file and its ad-hoc signature itself, on Linux or on a Mac.
   - Files, child processes, standard input, clocks, `kuda run` and `kuda test` work, and the compiler builds itself on a Mac.
-  - `--seal`, `--tape` and `--instrument=counts` stop the build. The message names the feature and the platform.
+  - `--seal` and `--instrument=counts` stop the build. The message names the feature and the platform.
   - `kuda targets` lists the platforms and what each one leaves out.
   - Output for Linux/amd64 and Linux/arm64 is unchanged. See "Build for macOS on Apple Silicon" in `kudac/standalone/README.md`.
 - `par`, channels, `alt` and `net` work in macOS programs built by the self-hosted package compiler with `kuda build --platform=darwin/arm64 -o`. Such a program used to stop the build with `KD2415`. Tasks run in the order of Linux, and error numbers, addresses and the bits of `net.poll` are those of Linux. See "Tasks and the network on macOS" in `kudac/standalone/README.md`.
@@ -193,15 +193,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `net.close` ends the waits of all tasks for that connection with error 9, also on other threads.
   - The new suite `scripts/test_kudac_darwin_tasks.kd` runs 22 checks on Linux/amd64. On a Mac it runs the same programs, each one 20 times, and compares the results.
   - Output for Linux/amd64 and Linux/arm64 is unchanged.
-- `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
+- `kuda build --tape` in the self-hosted compiler makes a program that can record a run and replay it.
   - With `KUDA_RECORD=<file>` the program runs normally and writes the result of each system call to a new file. With `KUDA_REPLAY=<file>` it repeats the run from that file: same output, same exit status. The clock, environment, arguments, files, standard input and child results come from the file. A replay changes no file and starts no process.
   - A replay that asks for something else, and a tape that was cut or changed, stop the program with a message and status 72.
   - Programs that use `par`, `chan`, `alt` and `net` replay too, so a server can record a session with its clients and repeat it without them and without a network. A tape build runs all branches on one thread, whatever `@budget(threads = N)` says.
   - `kuda tape list <file>` prints the system calls on a tape. `kuda tape diff <a> <b>` prints the first call in which two tapes differ, and exits with status 1 if there is one. Both report a damaged tape with status 2.
   - `--tape` works with `--seal`. The manifest then also lists the calls that the recorder makes itself, and says so.
-  - Programs that use `proc.exec` are refused at build time, and so is Linux/arm64.
+  - Programs that use `proc.exec` are refused at build time.
   - A replay can show where the program is. `KUDA_REPLAY_UNTIL=<n>` stops before event `n`, and `KUDA_REPLAY_BREAK=<file>:<line>[:<count>]` stops at a line that makes a call. A stop prints the file, line and function, the callers, the `par` branch and the simple locals, and exits with status 73. `KUDA_REPLAY_TRACE=<file>` writes the place of every event. A divergence and a failed check print the place and the callers too. This makes a tape build about 20 KB larger, plus 9 to 12 bytes for each call in the source. See "Look inside a replay" in `kudac/standalone/README.md`.
   - A build without `--tape` produces the same bytes as before. See "Record and replay a program" in `kudac/standalone/README.md`.
+- A tape from `kuda build --tape` replays on another platform. A tape recorded on Linux/amd64 replays with the same program built for Linux/arm64 and for macOS on Apple Silicon, with the same output and exit status, and so does a tape from Linux/arm64. `--tape` used to stop the build for both platforms. See "Replay on another platform" in `kudac/standalone/README.md`.
+  - Programs for Linux/arm64 record too. Programs for macOS only replay: `KUDA_RECORD` stops them with status 72 and a message.
+  - `KUDA_REPLAY_BREAK`, `KUDA_REPLAY_UNTIL` and `KUDA_REPLAY_TRACE` work on all three platforms and print the same places and values. Only addresses differ.
+  - `os.arm64()` and `os.darwin()` give the platform of the recording in a tape build.
+  - The format has version 2, with the platform in the header. A tape is 8 bytes larger. Tapes of version 1 still replay, on all three platforms, and `kuda tape` still reads them. A program that an earlier compiler built cannot replay version 2 and says so. A tape from an unknown platform stops the replay with status 72.
+  - `kuda tape list` prints the platform in its last line, before `exit=`. A script that reads this line needs a look. `kuda tape diff` compares tapes of different platforms and versions.
+  - A Linux/amd64 program with `--tape` is about 2 KB larger. A program without `--tape` keeps its bytes on all platforms.
+  - New suite `scripts/test_kudac_tape_cross.kd`. With `KUDA_ARM64_RUNNER` set, it and the tape and where suites also run their programs for Linux/arm64.
 - `kuda facts <package>` in the self-hosted compiler prints what each function costs: bytes of code, frame and deepest stack, direct calls, run-time checks, loops, use of an arena and the system calls that it can reach. It writes no file. See "See what each function costs" in `kudac/standalone/README.md`.
   - `kuda build --facts` writes the same numbers to `<output>.facts.json`. The program is the same as without the option.
   - `@assert_fact(frame_bytes <= 64)` before a function stops `kuda build` and `kuda run` with `KD3403` when the measured value is another. `KD3404` reports an assertion that the compiler cannot check. Until now a package build ignored all of these except `fused`, so a source with an assertion such as `vectorized == true` that used to build now stops.
