@@ -1,0 +1,375 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for the content-addressed incremental build cache in kudac/standalone.
+// Run: kuda run scripts/test_kudac_cache.kd -- <path-to-kuda>
+import std.crypto
+
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var bufA: [16777216]u8
+
+var bufB: [16777216]u8
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func runText() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(rel: str, data: str) uses /fs:rw {
+    let res = fs.write_file(path(rel), data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func mkdir(rel: str) uses /fs:rw {
+    let res = fs.mkdir_all(path(rel))
+    assert(res.err == 0)
+}
+
+func readAll(p: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let f = fs.open_ro(p)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)
+    assert(sz.err == 0 && sz.val <= (dst.len as u64))
+    let total = sz.val as usize
+    var off: usize = 0
+    while off < total {
+        let r = fs.pread(fd, off as u64, dst[off..total])
+        assert(r.err == 0 && r.val > 0)
+        off += r.val
+    }
+    return total
+}
+
+func hexDigit(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 {
+        return 48u8 + d
+    }
+    return 87u8 + d
+}
+
+func sha256Hex(data: []u8) -> str {
+    var digest = crypto.Sha256Digest.{  }
+    crypto.Sha256Oneshot(data, &mut digest)
+    var hex: [64]u8
+    for i in 0..32 {
+        hex[i * 2] = hexDigit(digest.bytes[i] >> 4u8)
+        hex[i * 2 + 1] = hexDigit(digest.bytes[i])
+    }
+    return cat(hex[..].as_str(), "")
+}
+
+func fileSha256(rel: str, mut scratch: []mut u8) -> str uses /fs:ro {
+    let n = readAll(path(rel), scratch)
+    return sha256Hex(scratch[0..n])
+}
+
+func kudaWithEnv(envVars: []str, buildArgs: []str) -> i32 uses /proc:exec {
+    var args: [40]str
+    var n: usize = 0
+    args[n] = "-i"
+    n += 1
+    args[n] = "-C"
+    n += 1
+    args[n] = folder
+    n += 1
+    for i in 0..envVars.len {
+        args[n] = envVars[i]
+        n += 1
+    }
+    args[n] = compiler
+    n += 1
+    for i in 0..buildArgs.len {
+        args[n] = buildArgs[i]
+        n += 1
+    }
+    return run("/usr/bin/env", args[0..n])
+}
+
+func countCacheEntries(dirRel: str, ext: str) -> usize uses /fs:rw {
+    var listBuf: [65536]u8
+    let r = fs.list(path(dirRel), listBuf)
+    if r.err != 0 {
+        return 0
+    }
+    var count: usize = 0
+    var p: usize = 0
+    while p < r.val {
+        let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+        let start = p + 19
+        p += width
+        var end = start
+        while end < p && listBuf[end] != 0u8 {
+            end += 1
+        }
+        let name = listBuf[start..end].as_str()
+        if name.len >= ext.len && str.slice(name, name.len - ext.len, name.len) == ext {
+            count += 1
+        }
+    }
+    return count
+}
+
+func findFirstFile(dirRel: str, ext: str) -> str uses /fs:rw {
+    var listBuf: [65536]u8
+    let r = fs.list(path(dirRel), listBuf)
+    assert(r.err == 0)
+    var p: usize = 0
+    while p < r.val {
+        let width = (listBuf[p + 16] as usize) + (listBuf[p + 17] as usize) * 256
+        let start = p + 19
+        p += width
+        var end = start
+        while end < p && listBuf[end] != 0u8 {
+            end += 1
+        }
+        let name = listBuf[start..end].as_str()
+        if name.len >= ext.len && str.slice(name, name.len - ext.len, name.len) == ext {
+            return cat(dirRel, cat("/", name))
+        }
+    }
+    return ""
+}
+
+func runBuilt(rel: str) -> str uses /proc:exec {
+    let empty: [0]str = []
+    let rc = run(path(rel), empty)
+    assert(rc == 0)
+    return runText()
+}
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failed += 1
+    println("FAIL {}: {}", name, detail)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo, /clock:ro {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_cache.kd <compiler>")
+        return 2
+    }
+    let realArg: [1]str = [os.argv(1)]
+    var realpath = "/usr/bin/realpath"
+    if !fs.exists(realpath) {
+        realpath = "/bin/realpath"
+    }
+    guard run(realpath, realArg) == 0 && outputSize >= 2 else {
+        eprintln("FAIL resolving compiler path")
+        return 1
+    }
+    compiler = cat(output[0..outputSize - 1].as_str(), "")
+    let mk: [3]str = ["-d", "-t", "kuda-cache.XXXXXXXX"]
+    guard run("/usr/bin/mktemp", mk) == 0 && outputSize >= 2 && output[outputSize - 1] == 10u8 else {
+        eprintln("FAIL creating temp dir")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    // 1. Cold vs warm rebuild: byte-identical binary + timing
+    mkdir("cache1")
+    mkdir("proj/helper")
+    save("proj/kuda.toml", "[package]\nname = \"proj\"\nversion = \"0.1.0\"\n")
+    save("proj/helper/helper.kd", "pkg helper\nfunc Greet() -> str {\n    return \"v1\"\n}\n")
+    save("proj/main.kd", "pkg main\nimport proj.helper\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", helper.Greet())\n    return 0\n}\n")
+    let env1: [1]str = [cat("KUDA_CACHE_DIR=", path("cache1"))]
+    let build1: [4]str = ["build", "-o", "app1", "proj/main.kd"]
+    let t0 = clock.mono_ns()
+    let rcCold = kudaWithEnv(env1, build1)
+    let coldMs = (clock.mono_ns() - t0) / 1000000u64
+    if rcCold != 0 {
+        eprintln("cold build failed rc={} output={}", rcCold, runText())
+        return 1
+    }
+    let shaCold = fileSha256("app1", bufA[..])
+    let outCold = runBuilt("app1")
+    report("cold build succeeds", rcCold == 0 && outCold == "v1\n", outCold)
+    report("cold build populates cache", countCacheEntries("cache1", ".bin") == 1 && countCacheEntries("cache1", ".sha") == 1, "expected 1 .bin and 1 .sha")
+    let build2: [4]str = ["build", "-o", "app2", "proj/main.kd"]
+    let t1 = clock.mono_ns()
+    let rcWarm = kudaWithEnv(env1, build2)
+    let warmMs = (clock.mono_ns() - t1) / 1000000u64
+    let shaWarm = fileSha256("app2", bufB[..])
+    let outWarm = runBuilt("app2")
+    println("timing: cold={}ms warm={}ms sha={}", coldMs, warmMs, shaCold)
+    report("warm cached rebuild byte-identical", rcWarm == 0 && shaCold == shaWarm && outWarm == "v1\n", cat(shaCold, cat(" vs ", shaWarm)))
+    report("warm cached rebuild under 50ms", warmMs < 50u64, "warm build exceeded 50ms")
+    // 2. Editing 1 byte in main.kd invalidates cache
+    save("proj/main.kd", "pkg main\nimport proj.helper\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"m{}\", helper.Greet())\n    return 0\n}\n")
+    let rcMainEdit = kudaWithEnv(env1, build2)
+    let outMainEdit = runBuilt("app2")
+    report("edit main.kd invalidates cache", rcMainEdit == 0 && outMainEdit == "mv1\n", outMainEdit)
+    report("edit main.kd adds new cache entry", countCacheEntries("cache1", ".bin") == 2, "expected 2 cache entries")
+    // 3. Editing 1 byte in imported package invalidates cache
+    save("proj/helper/helper.kd", "pkg helper\nfunc Greet() -> str {\n    return \"v2\"\n}\n")
+    let rcImpEdit = kudaWithEnv(env1, build2)
+    let outImpEdit = runBuilt("app2")
+    report("edit imported pkg invalidates cache", rcImpEdit == 0 && outImpEdit == "mv2\n", outImpEdit)
+    report("edit imported pkg adds new cache entry", countCacheEntries("cache1", ".bin") == 3, "expected 3 cache entries")
+    // 4. Changing flags produces distinct cache keys (no cross-contamination)
+    mkdir("cache_flags")
+    let envFlags: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_flags"))]
+    let fMir: [4]str = ["build", "-o", "f_mir", "proj/main.kd"]
+    let fDirect: [5]str = ["build", "--direct", "-o", "f_direct", "proj/main.kd"]
+    let fScalar: [5]str = ["build", "--simd=scalar", "-o", "f_scalar", "proj/main.kd"]
+    let fArm64: [5]str = ["build", "--platform=linux/arm64", "-o", "f_arm64", "proj/main.kd"]
+    let rMir = kudaWithEnv(envFlags, fMir)
+    let rDirect = kudaWithEnv(envFlags, fDirect)
+    let rScalar = kudaWithEnv(envFlags, fScalar)
+    let rArm64 = kudaWithEnv(envFlags, fArm64)
+    report("distinct flag builds succeed", rMir == 0 && rDirect == 0 && rScalar == 0 && rArm64 == 0, "flag build failed")
+    report("distinct flags yield 4 cache keys", countCacheEntries("cache_flags", ".bin") == 4 && countCacheEntries("cache_flags", ".sha") == 4, "expected 4 distinct entries")
+    let armBytes = readAll(path("f_arm64"), bufA[..])
+    // ELF e_machine at offset 18: 0xB7 (183) for aarch64
+    report("linux/arm64 cached binary is aarch64", armBytes > 20 && bufA[18] == 183u8, "wrong ELF e_machine")
+    let rMir2 = kudaWithEnv(envFlags, fMir)
+    let mirBytes = readAll(path("f_mir"), bufB[..])
+    // ELF e_machine at offset 18: 0x3E (62) for x86_64
+    report("linux/amd64 MIR cached binary stays x86_64", rMir2 == 0 && mirBytes > 20 && bufB[18] == 62u8, "wrong ELF e_machine")
+    // 5. --embed asset changes invalidate cache
+    mkdir("cache_embed")
+    save("asset.txt", "alpha")
+    save("embed_app.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", @embed_str(\"msg\"))\n    return 0\n}\n")
+    let envEmbed: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_embed"))]
+    let bEmbed: [6]str = ["build", "--embed", "msg=asset.txt", "-o", "eapp", "embed_app.kd"]
+    let re1 = kudaWithEnv(envEmbed, bEmbed)
+    let oe1 = runBuilt("eapp")
+    save("asset.txt", "bravo")
+    let re2 = kudaWithEnv(envEmbed, bEmbed)
+    let oe2 = runBuilt("eapp")
+    report("--embed change invalidates cache", re1 == 0 && re2 == 0 && oe1 == "alpha\n" && oe2 == "bravo\n" && countCacheEntries("cache_embed", ".bin") == 2, cat(oe1, cat(" -> ", oe2)))
+    // 6. --no-cache and KUDA_NO_CACHE=1 bypass cache cleanly
+    mkdir("cache_bypass")
+    let envBypass: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_bypass"))]
+    let bNoCache: [5]str = ["build", "--no-cache", "-o", "nb1", "proj/main.kd"]
+    let rNoCache = kudaWithEnv(envBypass, bNoCache)
+    report("--no-cache bypasses cache write", rNoCache == 0 && countCacheEntries("cache_bypass", ".bin") == 0 && countCacheEntries("cache_bypass", ".sha") == 0, "cache should remain empty")
+    let envNoCache: [2]str = [cat("KUDA_CACHE_DIR=", path("cache_bypass")), "KUDA_NO_CACHE=1"]
+    let bEnvBypass: [4]str = ["build", "-o", "nb2", "proj/main.kd"]
+    let rEnvBypass = kudaWithEnv(envNoCache, bEnvBypass)
+    report("KUDA_NO_CACHE=1 bypasses cache write", rEnvBypass == 0 && countCacheEntries("cache_bypass", ".bin") == 0 && countCacheEntries("cache_bypass", ".sha") == 0, "cache should remain empty")
+    // 7. Corrupting .bin is detected via SHA-256 mismatch and cleanly rebuilt
+    mkdir("cache_corrupt")
+    let envCorrupt: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_corrupt"))]
+    let bCorrupt: [4]str = ["build", "-o", "capp", "proj/main.kd"]
+    let rcC1 = kudaWithEnv(envCorrupt, bCorrupt)
+    let shaGood = fileSha256("capp", bufA[..])
+    let binRel = findFirstFile("cache_corrupt", ".bin")
+    assert(rcC1 == 0 && binRel != "")
+    let cLen = readAll(path(binRel), bufB[..])
+    bufB[cLen / 2] ^= 0xffu8
+    let corruptWrite = fs.write_file(path(binRel), bufB[0..cLen])
+    assert(corruptWrite.err == 0 && corruptWrite.val == cLen)
+    let rcC2 = kudaWithEnv(envCorrupt, bCorrupt)
+    let shaRebuilt = fileSha256("capp", bufA[..])
+    let outRebuilt = runBuilt("capp")
+    report("corrupted .bin detected and rebuilt", rcC2 == 0 && shaRebuilt == shaGood && outRebuilt == "mv2\n", cat(shaGood, cat(" vs ", shaRebuilt)))
+    // Subsequent warm hit uses the healed entry
+    let rcC3 = kudaWithEnv(envCorrupt, bCorrupt)
+    let shaHealed = fileSha256("capp", bufA[..])
+    report("rebuilt cache entry stays valid", rcC3 == 0 && shaHealed == shaGood, cat(shaGood, cat(" vs ", shaHealed)))
+    // 8. Unwritable KUDA_CACHE_DIR degrades gracefully with exit 0
+    save("not_a_dir", "file")
+    let envFile: [1]str = [cat("KUDA_CACHE_DIR=", path("not_a_dir"))]
+    let bUnw: [4]str = ["build", "-o", "uapp1", "proj/main.kd"]
+    let rcFile = kudaWithEnv(envFile, bUnw)
+    let outFile = runBuilt("uapp1")
+    report("file KUDA_CACHE_DIR degrades gracefully", rcFile == 0 && outFile == "mv2\n", outFile)
+    mkdir("ro_cache")
+    let chmodRes = fs.chmod(path("ro_cache"), 365)
+    assert(chmodRes.err == 0)
+    let envRo: [1]str = [cat("KUDA_CACHE_DIR=", path("ro_cache"))]
+    let bRo: [4]str = ["build", "-o", "uapp2", "proj/main.kd"]
+    let rcRo = kudaWithEnv(envRo, bRo)
+    let outRo = runBuilt("uapp2")
+    let _restore = fs.chmod(path("ro_cache"), 493)
+    report("read-only KUDA_CACHE_DIR degrades gracefully", rcRo == 0 && outRo == "mv2\n", outRo)
+    // 9. XDG_CACHE_HOME fallback creates <xdg>/kuda/build
+    mkdir("xdg")
+    let envXdg: [1]str = [cat("XDG_CACHE_HOME=", path("xdg"))]
+    let bXdg: [4]str = ["build", "-o", "xapp", "proj/main.kd"]
+    let rcXdg = kudaWithEnv(envXdg, bXdg)
+    report("XDG_CACHE_HOME fallback populates cache", rcXdg == 0 && countCacheEntries("xdg/kuda/build", ".bin") == 1, "expected 1 entry in xdg/kuda/build")
+    // 10. No cache env vars silently disables caching
+    let envNone: [0]str = []
+    let bNone: [4]str = ["build", "-o", "napp", "proj/main.kd"]
+    let rcNone = kudaWithEnv(envNone, bNone)
+    let outNone = runBuilt("napp")
+    report("no cache env vars still builds", rcNone == 0 && outNone == "mv2\n", outNone)
+    // 11. Bypass flags (--mir=count, --facts, --seal) never populate cache
+    mkdir("cache_modes")
+    let envModes: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_modes"))]
+    let bMirCount: [5]str = ["build", "--mir=count", "-o", "mc", "proj/main.kd"]
+    let bFacts: [5]str = ["build", "--facts", "-o", "mf", "proj/main.kd"]
+    let rMc = kudaWithEnv(envModes, bMirCount)
+    let rMf = kudaWithEnv(envModes, bFacts)
+    report("bypass flags skip cache", rMc == 0 && rMf == 0 && countCacheEntries("cache_modes", ".bin") == 0, "expected 0 entries for bypass flags")
+    // 12. Compiler rebuild (copied binary = new inode) invalidates cache
+    mkdir("cache_compiler")
+    let c2Path = path("kuda_copy")
+    let cpArgs: [2]str = [compiler, c2Path]
+    assert(run("/bin/cp", cpArgs) == 0)
+    assert(fs.chmod(c2Path, 493).err == 0)
+    let envComp: [1]str = [cat("KUDA_CACHE_DIR=", path("cache_compiler"))]
+    let bComp: [4]str = ["build", "-o", "comp_out", "proj/main.kd"]
+    let rComp1 = kudaWithEnv(envComp, bComp)
+    let savedCompiler = compiler
+    compiler = c2Path
+    let rComp2 = kudaWithEnv(envComp, bComp)
+    compiler = savedCompiler
+    report("rebuilt compiler binary invalidates cache", rComp1 == 0 && rComp2 == 0 && countCacheEntries("cache_compiler", ".bin") == 2, "expected 2 entries for distinct compiler inodes")
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let cleaned = run("/bin/rm", cleanup)
+    if failed != 0 {
+        println("{} of {} cases failed", failed, cases)
+    }
+    if failed != 0 || cleaned != 0 {
+        return 1
+    }
+    println("{} cases passed", cases)
+    return 0
+}

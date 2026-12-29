@@ -1,0 +1,471 @@
+pkg main
+
+import kudac
+
+// Content-addressed incremental build cache for native package builds.
+// Uses only fs.open_ro/fs.pread/fs.create_new/fs.rename and kudac.pkg_sha256_*
+// (zero fs.mmap_ro/fs.munmap, zero new globals in runtime/*.kd).
+// Any cache I/O failure degrades silently so caching never breaks a build.
+const (
+    CacheKeyHexLen: usize = 64
+    CacheSelfChunk: usize = 4096
+    CacheReadChunk: usize = 65536
+    CachePathLimit: usize = 4096
+    CacheVersion: str = "kuda 0.20.0"
+    CacheDomain: str = "kuda-build-cache-v1"
+)
+
+var noCache: bool
+
+var cacheReady: bool
+
+var cacheDirLen: usize
+
+var cacheDirBuf: [CachePathLimit]u8
+
+var cacheBinBuf: [CachePathLimit]u8
+
+var cacheShaBuf: [CachePathLimit]u8
+
+var cacheTmpBuf: [CachePathLimit]u8
+
+var cacheSelfBuf: [CachePathLimit]u8
+
+var cacheChunkBuf: [CacheSelfChunk]u8
+
+var cacheKeyHex: [CacheKeyHexLen]u8
+
+var cacheShaHex: [CacheKeyHexLen]u8
+
+var cacheReadSha: [CacheKeyHexLen]u8
+
+var cacheBinLen: usize
+
+var cacheShaLen: usize
+
+var cacheIdBuf: [2]usize
+
+func cacheHexDigit(n: u32) -> u8 {
+    let d = n & 15u32
+    if d < 10u32 {
+        return (48u32 + d) as u8
+    }
+    return (87u32 + d) as u8
+}
+
+func cacheFormatSha(mut dst: []mut u8) {
+    for i in 0..8 {
+        let w = kudac.pkg_sha_word(i as u32)
+        dst[i * 8] = cacheHexDigit(w >> 28u32)
+        dst[i * 8 + 1] = cacheHexDigit(w >> 24u32)
+        dst[i * 8 + 2] = cacheHexDigit(w >> 20u32)
+        dst[i * 8 + 3] = cacheHexDigit(w >> 16u32)
+        dst[i * 8 + 4] = cacheHexDigit(w >> 12u32)
+        dst[i * 8 + 5] = cacheHexDigit(w >> 8u32)
+        dst[i * 8 + 6] = cacheHexDigit(w >> 4u32)
+        dst[i * 8 + 7] = cacheHexDigit(w)
+    }
+}
+
+func cacheIsLowerHex(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+func cachePutU64(v: u64) {
+    var buf: [8]u8
+    buf[0] = (v & 255u64) as u8
+    buf[1] = ((v >> 8u64) & 255u64) as u8
+    buf[2] = ((v >> 16u64) & 255u64) as u8
+    buf[3] = ((v >> 24u64) & 255u64) as u8
+    buf[4] = ((v >> 32u64) & 255u64) as u8
+    buf[5] = ((v >> 40u64) & 255u64) as u8
+    buf[6] = ((v >> 48u64) & 255u64) as u8
+    buf[7] = ((v >> 56u64) & 255u64) as u8
+    kudac.pkg_sha256_update(buf[..])
+}
+
+func cachePutBool(v: bool) {
+    var buf: [1]u8
+    if v {
+        buf[0] = 1u8
+    } else {
+        buf[0] = 0u8
+    }
+    kudac.pkg_sha256_update(buf[..])
+}
+
+func cachePutBytes(data: []u8) {
+    cachePutU64(data.len as u64)
+    if data.len > 0 {
+        kudac.pkg_sha256_update(data)
+    }
+}
+
+func cachePutStr(s: str) {
+    cachePutBytes(s.bytes())
+}
+
+func cacheAppend(mut dst: []mut u8, at: usize, s: str) -> usize {
+    if at > dst.len || s.len > dst.len - at {
+        return dst.len + 1
+    }
+    let b = s.bytes()
+    for i in 0..b.len {
+        dst[at + i] = b[i]
+    }
+    return at + b.len
+}
+
+func cacheTrimSlash(s: str) -> str {
+    var end = s.len
+    while end > 1 && s[end - 1] == ByteSlash {
+        end -= 1
+    }
+    return str.slice(s, 0, end)
+}
+
+func cacheResolveDir() -> bool uses /env:ro {
+    cacheDirLen = 0
+    var n: usize = 0
+    let custom = os.env("KUDA_CACHE_DIR") ?? ""
+    if custom != "" {
+        n = cacheAppend(cacheDirBuf[..], 0, cacheTrimSlash(custom))
+    } else {
+        let xdg = os.env("XDG_CACHE_HOME") ?? ""
+        if xdg != "" {
+            n = cacheAppend(cacheDirBuf[..], 0, cacheTrimSlash(xdg))
+            n = cacheAppend(cacheDirBuf[..], n, "/kuda/build")
+        } else {
+            let home = os.env("HOME") ?? ""
+            if home == "" {
+                return false
+            }
+            n = cacheAppend(cacheDirBuf[..], 0, cacheTrimSlash(home))
+            n = cacheAppend(cacheDirBuf[..], n, "/.cache/kuda/build")
+        }
+    }
+    if n == 0 || n + CacheKeyHexLen + 64 >= CachePathLimit {
+        return false
+    }
+    cacheDirLen = n
+    return true
+}
+
+func cacheBypass() -> bool uses /env:ro {
+    if noCache {
+        return true
+    }
+    if (os.env("KUDA_NO_CACHE") ?? "") == "1" {
+        return true
+    }
+    return taping || pprofing || counting || facting || sealing || bundle || tablePath != "" || profilePath != "" || mirNote || mirShow || mirVerified || mirPath != "" || dryBuild || proofReport
+}
+
+func cacheReadSpan(fd: i32, off: u64, mut dst: []mut u8) -> bool uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let r = fs.pread(fd, off + (got as u64), dst[got..dst.len])
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        got += r.val
+    }
+    return true
+}
+
+func cacheHashCompiler() -> bool uses /fs:rw {
+    var exePath = os.self_exe(cacheSelfBuf[..])
+    if exePath == "" {
+        exePath = os.argv(0)
+    }
+    if exePath == "" {
+        return false
+    }
+    var opened = fs.open_ro(exePath)
+    var openedPath = exePath
+    if opened.err != 0 && !os.darwin() && !os.windows() {
+        opened = fs.open_ro("/proc/self/exe")
+        openedPath = "/proc/self/exe"
+    }
+    if opened.err != 0 {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val == 0u64 {
+        return false
+    }
+    let exeSize = szRes.val
+    cacheIdBuf[0] = 0
+    cacheIdBuf[1] = 0
+    let _kind = fs.identity(openedPath, cacheIdBuf[..])
+    cachePutStr(CacheVersion)
+    cachePutU64(exeSize)
+    cachePutU64(cacheIdBuf[0] as u64)
+    cachePutU64(cacheIdBuf[1] as u64)
+    var firstLen: usize = CacheSelfChunk
+    if exeSize < (firstLen as u64) {
+        firstLen = exeSize as usize
+    }
+    if !cacheReadSpan(fd, 0u64, cacheChunkBuf[0..firstLen]) {
+        return false
+    }
+    cachePutBytes(cacheChunkBuf[0..firstLen])
+    if exeSize > (CacheSelfChunk as u64) * 2u64 {
+        let midOff = (exeSize / 2u64) - ((CacheSelfChunk / 2) as u64)
+        if !cacheReadSpan(fd, midOff, cacheChunkBuf[0..CacheSelfChunk]) {
+            return false
+        }
+        cachePutBytes(cacheChunkBuf[0..CacheSelfChunk])
+    } else {
+        cachePutU64(0u64)
+    }
+    if exeSize > (CacheSelfChunk as u64) {
+        let tailOff = exeSize - (CacheSelfChunk as u64)
+        if !cacheReadSpan(fd, tailOff, cacheChunkBuf[0..CacheSelfChunk]) {
+            return false
+        }
+        cachePutBytes(cacheChunkBuf[0..CacheSelfChunk])
+    } else {
+        cachePutU64(0u64)
+    }
+    return true
+}
+
+func cacheBuildPaths() -> bool {
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let key = cacheKeyHex[0..CacheKeyHexLen].as_str()
+    var n = cacheAppend(cacheBinBuf[..], 0, dir)
+    n = cacheAppend(cacheBinBuf[..], n, "/")
+    n = cacheAppend(cacheBinBuf[..], n, key)
+    n = cacheAppend(cacheBinBuf[..], n, ".bin")
+    if n > CachePathLimit {
+        return false
+    }
+    cacheBinLen = n
+    n = cacheAppend(cacheShaBuf[..], 0, dir)
+    n = cacheAppend(cacheShaBuf[..], n, "/")
+    n = cacheAppend(cacheShaBuf[..], n, key)
+    n = cacheAppend(cacheShaBuf[..], n, ".sha")
+    if n > CachePathLimit {
+        return false
+    }
+    cacheShaLen = n
+    return true
+}
+
+func cacheComputeKey() -> bool uses /fs:rw {
+    kudac.pkg_sha256_init()
+    cachePutStr(CacheDomain)
+    if !cacheHashCompiler() {
+        return false
+    }
+    cachePutStr(platformName())
+    cachePutBool(mirOn)
+    cachePutBool(vectors)
+    cachePutBool(proofs)
+    cachePutBool(strictSeal)
+    cachePutBool(ringing)
+    cachePutBool(testing)
+    cachePutBool(useManifest)
+    cachePutU64(unitCount as u64)
+    for u in 1..unitCount + 1 {
+        cachePutBool(trusted[u])
+        cachePutU64(module[u] as u64)
+        cachePutStr(unitName[u])
+        let begin = inputStart[u]
+        let end = inputEnd[u]
+        if end < begin || end > storage.len {
+            return false
+        }
+        if trusted[u] {
+            // Trusted runtime units come from the embedded compiler bundle,
+            // already covered by the compiler self-fingerprint above.
+            cachePutU64((end - begin) as u64)
+        } else {
+            cachePutBytes(storage[begin..end])
+        }
+    }
+    cachePutU64(publicCount as u64)
+    for i in 0..publicCount {
+        cachePutStr(publicAssets[i].name)
+        cachePutBytes(publicAssets[i].data)
+    }
+    cachePutU64(pageCount as u64)
+    for i in 0..pageCount {
+        cachePutStr(pages[i].path)
+        cachePutBytes(pageBytes[pages[i].start..pages[i].end])
+    }
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(cacheKeyHex[..])
+    return cacheBuildPaths()
+}
+
+func cacheReadExpectedSha() -> bool uses /fs:ro {
+    let opened = fs.open_ro(cacheShaBuf[0..cacheShaLen].as_str())
+    if opened.err != 0 {
+        return false
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val != (CacheKeyHexLen as u64) {
+        return false
+    }
+    if !cacheReadSpan(fd, 0u64, cacheReadSha[0..CacheKeyHexLen]) {
+        return false
+    }
+    for i in 0..CacheKeyHexLen {
+        if !cacheIsLowerHex(cacheReadSha[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func cacheHashData(data: []u8, mut outHex: []mut u8) -> bool {
+    kudac.pkg_sha256_init()
+    kudac.pkg_sha256_update(data)
+    if !kudac.pkg_sha256_final() {
+        return false
+    }
+    cacheFormatSha(outHex)
+    return true
+}
+
+func cacheZeroImage(n: usize) {
+    for i in 0..n {
+        image[i] = 0u8
+    }
+}
+
+// Lookup a verified cached build artifact. Returns cached byte length (> 0)
+// on hit (leaving bytes in image[0..len]), or 0 on miss/bypass/corruption.
+func cacheLookup() -> usize uses /fs:rw, /env:ro {
+    cacheReady = false
+    if cacheBypass() {
+        return 0
+    }
+    if !cacheResolveDir() {
+        return 0
+    }
+    if !cacheComputeKey() {
+        return 0
+    }
+    cacheReady = true
+    if !cacheReadExpectedSha() {
+        return 0
+    }
+    let binPath = cacheBinBuf[0..cacheBinLen].as_str()
+    let opened = fs.open_ro(binPath)
+    if opened.err != 0 {
+        return 0
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let szRes = fs.fsize(fd)
+    if szRes.err != 0 || szRes.val == 0u64 || szRes.val > (image.len as u64) {
+        return 0
+    }
+    let size = szRes.val as usize
+    var off: usize = 0
+    while off < size {
+        var end = off + CacheReadChunk
+        if end > size {
+            end = size
+        }
+        let r = fs.pread(fd, off as u64, image[off..end])
+        if r.err != 0 || r.val == 0 {
+            cacheZeroImage(off)
+            return 0
+        }
+        off += r.val
+    }
+    if !cacheHashData(image[0..size], cacheShaHex[..]) {
+        cacheZeroImage(size)
+        return 0
+    }
+    var diff: u8 = 0u8
+    for i in 0..CacheKeyHexLen {
+        diff |= (cacheShaHex[i] ^ cacheReadSha[i])
+    }
+    if diff != 0u8 {
+        cacheZeroImage(size)
+        fs.unlink(cacheShaBuf[0..cacheShaLen].as_str())
+        fs.unlink(binPath)
+        return 0
+    }
+    return size
+}
+
+func cacheWriteTemp(ext: str, data: []u8, mode: usize) -> usize uses /fs:rw {
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let key = cacheKeyHex[0..CacheKeyHexLen].as_str()
+    let pidText = numberText(os.pid())
+    var attempt: usize = 0
+    while attempt < 100 {
+        var n = cacheAppend(cacheTmpBuf[..], 0, dir)
+        n = cacheAppend(cacheTmpBuf[..], n, "/.tmp-")
+        n = cacheAppend(cacheTmpBuf[..], n, pidText)
+        n = cacheAppend(cacheTmpBuf[..], n, "-")
+        n = cacheAppend(cacheTmpBuf[..], n, numberText(attempt))
+        n = cacheAppend(cacheTmpBuf[..], n, "-")
+        n = cacheAppend(cacheTmpBuf[..], n, key)
+        n = cacheAppend(cacheTmpBuf[..], n, ext)
+        if n > CachePathLimit {
+            return 0
+        }
+        let tmpPath = cacheTmpBuf[0..n].as_str()
+        let out = fs.create_new(tmpPath, data, mode)
+        if out.err == 17 {
+            attempt += 1
+            continue
+        }
+        if out.err != 0 || out.val != data.len {
+            fs.unlink(tmpPath)
+            return 0
+        }
+        return n
+    }
+    return 0
+}
+
+// Atomically persist a freshly compiled artifact and its SHA-256 sidecar.
+// Best-effort: any error is ignored so cache writes never fail a build.
+func cacheStore(data: []u8) uses /fs:rw {
+    if !cacheReady || data.len == 0 {
+        return
+    }
+    let dir = cacheDirBuf[0..cacheDirLen].as_str()
+    let mk = fs.mkdir_all(dir)
+    if mk.err != 0 {
+        return
+    }
+    if !cacheHashData(data, cacheShaHex[..]) {
+        return
+    }
+    let tmpBinLen = cacheWriteTemp(".bin", data, ProgramMode)
+    if tmpBinLen == 0 {
+        return
+    }
+    let tmpBin = cacheTmpBuf[0..tmpBinLen].as_str()
+    let binPath = cacheBinBuf[0..cacheBinLen].as_str()
+    let mvBin = fs.rename(tmpBin, binPath)
+    if mvBin.err != 0 {
+        fs.unlink(tmpBin)
+        return
+    }
+    let tmpShaLen = cacheWriteTemp(".sha", cacheShaHex[0..CacheKeyHexLen], PaperMode)
+    if tmpShaLen == 0 {
+        return
+    }
+    let tmpSha = cacheTmpBuf[0..tmpShaLen].as_str()
+    let shaPath = cacheShaBuf[0..cacheShaLen].as_str()
+    let mvSha = fs.rename(tmpSha, shaPath)
+    if mvSha.err != 0 {
+        fs.unlink(tmpSha)
+    }
+}
