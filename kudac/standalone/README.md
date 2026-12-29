@@ -3433,8 +3433,9 @@ wrapping are the same as before.
 ## Fetch a module
 
 `kuda get` puts a module into the module cache, where `check`, `build` and
-`run` find it. For a public module on GitHub it needs no other program, so a
-machine with only the `kuda` binary can build a project with dependencies.
+`run` find it. On Linux it fetches a public module on GitHub with `git` if `git`
+is installed. Without `git` it uses its own HTTPS client, so a machine with only
+the `kuda` binary can build a project with dependencies.
 
 ```sh
 ./bin/kuda get github.com/odvcencio/deltadb@v0.5.0
@@ -3447,33 +3448,46 @@ again: `kuda get` prints `cached:` and uses no network.
 
 | Module | How it comes |
 | --- | --- |
-| `github.com/<owner>/<repo>`, public, on Linux | as an archive from `codeload.github.com`, with [`std.https`](#fetch-a-file-over-https) |
+| `github.com/<owner>/<repo>`, public, on Linux, with `git` on the `PATH` | with `git clone` |
+| the same module without `git` on the `PATH`, or with `--https` | as an archive from `codeload.github.com`, with [`std.https`](#fetch-a-file-over-https) |
 | any module with `--archive <file.tar.gz>` | from an archive on the disk, without a network |
-| a private module, `--repo <url>`, another host, `--git`, or any module on macOS | with `git clone`, so `git` must be on the `PATH` |
+| a private module, `--repo <url>`, another host, `--git`, a commit or a pseudo-version, or any module on macOS | with `git`, so `git` must be on the `PATH` |
+
+The line that `kuda get` prints ends with the way that a module came from the
+network: `(with git)` or `(over HTTPS with the built-in client)`.
+
+To find `git`, `kuda get` looks for a file that you can start with that name in
+each folder of `PATH`. An empty part of `PATH`, which stands for the current
+folder, does not count. `--https` uses the built-in client even if `git` is
+there. It takes only a public module `github.com/<owner>/<repo>` with a tag or a
+branch, on Linux, and ends with status 2 for any other module.
 
 The version is a tag. If there is no such tag, `kuda get` takes the branch of
-that name. If both exist, it takes the tag, and `git clone` takes the branch.
+that name. If both exist, `git clone` takes the branch, and the built-in client
+takes the tag.
 
 On macOS `kuda get` uses `git` for every module from the network, because
 `std.https` cannot read the trust store of macOS yet. `--archive` works there.
 
-On Linux `kuda get` never falls back to `git` by itself. If the server cannot be
-reached or its certificate is not valid, it prints the reason and stops with
-status 1. Use `--git` in these cases:
+`kuda get` never changes from one way to the other after an error. If `git`
+fails, or the server cannot be reached, or its certificate is not valid, it
+prints the reason and stops with status 1. The built-in client does not work in
+these cases, so install `git` for them:
 
 - The machine has no file `/etc/ssl/certs/ca-certificates.crt`.
 - The network needs a proxy, or has only IPv6. `std.https` supports neither.
 - The version has a character that cannot stand in an address, such as `%`.
 
-**Nobody outside this project has reviewed the TLS client.** `--git` uses the
-one of your system. `kuda get` compares a module with no known digest, so in both
-cases the connection is what protects you from a changed module.
+**Nobody outside this project has reviewed the built-in TLS client.** `git` uses
+the one of your system, and that is why `kuda get` prefers `git`. `kuda get`
+compares a module with no known digest, so in both cases the connection is what
+protects you from a changed module.
 
 After a module that came as an archive, `kuda get` prints the SHA-256 of the
 archive and the commit that the archive names. Nothing checks that commit.
 
 ```text
-fetched: github.com/odvcencio/deltadb@v0.5.0 -> cache/github.com/odvcencio/deltadb@v0.5.0
+fetched: github.com/odvcencio/deltadb@v0.5.0 -> cache/github.com/odvcencio/deltadb@v0.5.0 (over HTTPS with the built-in client)
   sha256 ba5537225552af529d80b86346e3490220afea5eb17738f1c3b4fa1f09b748dd
   commit 3a44dc627da512edb6b7e193cdfc9691fb6ac8b1
 ```
@@ -3521,6 +3535,8 @@ This suite tests the unpacking without a network:
 ```sh
 ./bin/kuda run scripts/test_kudac_archive.kd -- ./bin/kuda
 ```
+
+It also tests which way `kuda get` takes, with a made-up program `git`.
 
 ## Resolve dependencies offline
 
@@ -3924,7 +3940,8 @@ public keys and signatures only. Their time depends on their input.
 
 ### Verify with the TLS suite
 
-[`kuda get`](#fetch-a-module) uses the same client. One suite has the test
+[`kuda get`](#fetch-a-module) uses the same client on a machine without `git`,
+and with `--https`. One suite has the test
 vectors, 41 certificate chains, a server that breaks the rules of TLS 1.3,
 and `openssl s_server` on 127.0.0.1. It uses no other network.
 
