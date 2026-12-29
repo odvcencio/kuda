@@ -282,6 +282,58 @@ failure. Use the bytes only after the final call succeeds.
 | [`std.csv`](../stdlib/csv.kd) | `Next` on a `NewReader` returns `row_end` and `eof` separately. Fields with doubled quotes borrow the scratch buffer. Other fields borrow the input. | `NewWriter(out, csv.Comma, true)` selects CRLF. Use `false` for LF. Call `WriteField`, `EndRow` and `Written`. Delimiters may be a tab or a printable ASCII byte except a double quote. |
 | [`std.cbor`](../stdlib/cbor.kd) | Use `NewDecoder`, `Next` and `Finish` for one untagged item, or call `Validate`. Indefinite lengths and noncanonical encodings fail. | Supply map keys to `NewEncoder` in strictly increasing order of their encoded bytes. `Written` checks order and counts. Floats use the shortest exact width and a single NaN encoding. Containers nest up to 64 levels. |
 
+### Derive native codecs for a struct
+
+```kuda
+@derive(Json, Xml, Wire)
+struct Sample {
+    @json("sensor")
+    @xml(attr)
+    id: u32be,
+    reading: ?i16,
+}
+```
+
+Use one codec, a list, or repeated `@derive` attributes. The native compiler
+loads the codecs. Import a module explicitly when naming its error types.
+For `Sample` the generated methods and package functions are
+
+```kuda
+func (self: &Sample) ToJson(mut out: []mut u8) -> []u8 ! json.JsonWriteErr
+func SampleFromJson(data: []u8) -> Sample ! json.JsonErr
+func (self: &Sample) ToXml(tag: []u8, mut out: []mut u8) -> []u8 ! xml.XmlErr
+func SampleFromXml(data: []u8, tag: []u8) -> Sample ! xml.XmlErr
+func (self: &Sample) ToWire(mut out: []mut u8) -> []u8 ! wire.WireErr
+func SampleFromWire(data: []u8) -> Sample ! wire.WireErr
+```
+
+Writers return a slice of `out` or fail with `Short` if it is too small.
+Readers consume exactly one value. Keep the input alive for borrowed
+`str` and `[]u8` fields, which require UTF-8 in all three formats.
+Escaped strings use 64 KiB of static scratch per type and text codec.
+The next call to that decoder can overwrite them. For concurrent calls,
+larger strings or retained values, use `SampleFromJsonInto(data, scratch)`
+or `SampleFromXmlInto(data, tag, scratch)`. Their last parameter is
+`mut scratch: []mut u8`. Keep it separate from the input and alive with the result.
+
+- JSON rejects unknown, duplicate and missing required keys. `@json("name")`
+  renames a key. `@json(omitempty)` omits false, zero, empty text and absent
+  optionals. Optional fields also accept `null` or a missing key.
+- XML reads named children in field order and `@xml(attr)` scalars in any
+  order. `@xml("name")` renames either. Arrays contain `item` children.
+  An optional element contains one `item` when present and is self-closing
+  when absent. Absent optional attributes are omitted. Unknown names fail.
+- `@json(skip)` and `@xml(skip)` exclude a field from that codec. Skipped
+  and omitted fields decode to zero values. Nested records need the same
+  derive. Plain enums use their declared numeric tags.
+- Wire packs fields in order without padding. Numbers default to little
+  endian and honor `le` and `be` suffixes. Enums use their declared width
+  (default `u32`). Booleans and optional presence flags use one byte, 0 or 1.
+  A present optional includes its value. Fixed arrays have no length prefix.
+  Text has a canonical unsigned LEB128 byte count. A struct with
+  `@wire(size = N, align = A)` requires a fixed packed size of exactly
+  `N` bytes and a power-of-two alignment that divides `N`.
+
 ### Read a decimal length and select the highest scores
 
 `text.ScanU64(bytes, limit)` reads an unsigned ASCII decimal prefix. The

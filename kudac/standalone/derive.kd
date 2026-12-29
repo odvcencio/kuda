@@ -1,0 +1,948 @@
+pkg main
+
+import kudac
+
+const (
+    DeriveJson: u32 = kudac.CODEC_JSON
+    DeriveXml: u32 = kudac.CODEC_XML
+    DeriveWire: u32 = kudac.CODEC_WIRE
+)
+
+var fieldAttrs: [32768]usize
+
+var derives: [32768]u32
+
+var deriveImports: [256]bool
+
+var deriveLoaded: [256]bool
+
+// Load dependencies while resolve is still visiting new units. Only the
+// synthetic unit gets the bindings, so the user's imports are unchanged.
+func loadDeriveCodecs(u: usize) {
+    let saved = pos
+    var i = first[u]
+    while i + 2 < last[u] {
+        if spelling(i) == "@" && tokens[i].kind == 0 && spelling(i + 1) == "derive" && spelling(i + 2) == "(" {
+            for j in i + 3..partner(i + 2) {
+                let path = match spelling(j) {
+                    "Json" => "std.json",
+                    "Xml" => "std.xml",
+                    "Wire" => "std.wire",
+                    _ => "",
+                }
+                if path == "" {
+                    continue
+                }
+                if packageID(path) == 0 {
+                    unpack(path)
+                }
+                let ns = packageID(path)
+                if ns == 0 || (!trusted[tokens[packages[ns]].unit] && (ns != module[u] || path != "std.wire")) {
+                    errorAt(j, "KD5002 unavailable derive codec")
+                }
+                if !deriveLoaded[ns] {
+                    if path == "std.json" {
+                        unpack("--derive-json")
+                    } else if path == "std.xml" {
+                        unpack("--derive-xml")
+                    }
+                    deriveLoaded[ns] = true
+                }
+            }
+        }
+        if partner(i) > i {
+            i = partner(i)
+        }
+        i += 1
+    }
+    pos = saved
+}
+
+func deriveMask(d: usize) -> u32 {
+    var mask: u32
+    var i = decls[d].attr
+    while i < decls[d].name && spelling(i) == "@" {
+        let attr = spelling(i + 1)
+        i += 2
+        if attr == "derive" {
+            for j in i + 1..partner(i) {
+                if tokens[j].kind == 1 {
+                    mask |= kudac.CodecMask(spelling(j))
+                }
+            }
+        }
+        if spelling(i) == "(" {
+            i = partner(i) + 1
+        }
+    }
+    return mask & kudac.CODEC_ALL
+}
+
+// Emit into the same bounded storage that holds parsed units. All names
+// come from identifiers, except external names which are quoted separately.
+func derivePut(s: str) {
+    if s.len > storage.len - filled {
+        full(pos, storage.len, "bytes of source including derived methods")
+    }
+    for b in s {
+        storage[filled] = b
+        filled += 1
+    }
+}
+
+func deriveParts(a: str, b: str, c: str) {
+    derivePut(a)
+    derivePut(b)
+    derivePut(c)
+}
+
+func deriveLiteral(name: str) -> str {
+    let start = written
+    let hex = "0123456789abcdef"
+    appendText("b\"")
+    for b in name {
+        if b == ByteQuote || b == ByteBackslash || b < ByteSpace {
+            appendText("\\x")
+            appendByte(hex[b >> 4])
+            appendByte(hex[b & 15])
+        } else {
+            appendByte(b)
+        }
+    }
+    appendByte(ByteQuote)
+    return spellings[start..written].as_str()
+}
+
+func deriveType(t: usize) -> str {
+    let d = types[t].decl
+    if d != 0 && decls[d].ns != namespace {
+        let ns = decls[d].ns
+        deriveImports[ns] = true
+        return join("__pkg", numberText(ns), join(".", spelling(decls[d].name), ""))
+    }
+    return typeName(t)
+}
+
+struct CodecField {
+    key: str,
+    tag: str,
+    skipJson: bool,
+    skipXml: bool,
+    omit: bool,
+    attr: bool,
+    big: bool,
+}
+
+var codecFields: [256]CodecField
+
+// The native type table deliberately erases byte order. Retain it from
+// the declared type, following array elements, aliases and enum bases.
+func bigEndianField(start: usize) -> bool {
+    var i = start
+    for depth in 0..128 {
+        if spelling(i) == "[" {
+            i = partner(i) + 1
+        } else if spelling(i) == "?" {
+            i += 1
+        } else if primitive(spelling(i)) != 0 {
+            return suffix(spelling(i), "be")
+        } else {
+            let saved = pos
+            pos = i + 1
+            let d = qualified(module[tokens[i].unit], spelling(i))
+            pos = saved
+            if decls[d].kind == Alias {
+                i = decls[d].start
+            } else if decls[d].kind == Enum && spelling(decls[d].name + 1) == ":" {
+                i = decls[d].name + 2
+            } else {
+                return false
+            }
+        }
+    }
+    unsupportedField(start)
+    return false
+}
+
+func codecField(m: usize) -> CodecField {
+    let name = members[m].name
+    var f = CodecField.{ key: spelling(name), tag: spelling(name) }
+    var json: u32
+    var xml: u32
+    var i = fieldAttrs[m]
+    while i < name {
+        let attr = spelling(i + 1)
+        i += 2
+        if spelling(i) != "(" {
+            continue
+        }
+        for j in i + 1..partner(i) {
+            let arg = spelling(j)
+            let literal = tokens[j].kind == 3
+            if !literal && arg == "," {
+                continue
+            }
+            if attr == "json" {
+                json = kudac.CodecOption(json, false, literal, arg)
+                if literal {
+                    f.key = arg
+                }
+            } else if attr == "xml" {
+                xml = kudac.CodecOption(xml, true, literal, arg)
+                if literal {
+                    f.tag = arg
+                }
+            }
+            if (attr == "json" && json == 0) || (attr == "xml" && xml == 0) {
+                errorAt(j, "KD2604 invalid codec field attribute")
+            }
+        }
+        i = partner(i) + 1
+    }
+    f.skipJson = json == kudac.CODEC_SKIP
+    f.skipXml = xml == kudac.CODEC_SKIP
+    f.omit = (json & kudac.CODEC_OPTION) != 0
+    f.attr = (xml & kudac.CODEC_OPTION) != 0
+    f.big = bigEndianField(name + 2)
+    return f
+}
+
+func unsupportedField(at: usize) {
+    errorAt(at, "KD2605 unsupported field type for @derive (nested records need the same codec)")
+}
+
+func checkCodecField(at: usize, fieldType: usize, codecs: u32, attr: bool) {
+    var t = fieldType
+    var depth: usize
+    while types[t].kind == Array || types[t].kind == Optional {
+        let array = types[t].kind == Array
+        if depth >= 64 || (attr && array) {
+            unsupportedField(at)
+        }
+        t = types[t].elem
+        if !array && types[t].kind == Optional {
+            unsupportedField(at)
+        }
+        depth += 1
+    }
+    if t >= Bool && t <= String || types[t].kind == View && types[t].elem == Byte && !writableBorrow(t) {
+        return
+    }
+    if types[t].kind == Record && !attr && (derives[types[t].decl] & codecs) == codecs {
+        return
+    }
+    if types[t].kind != Enum {
+        unsupportedField(at)
+    }
+}
+
+// @wire describes packed bytes. The alignment is a record stride
+// constraint, never a reason to insert implicit host padding.
+var wireSizes: [16384]usize
+
+func wireWidth(t: usize, at: usize) -> usize {
+    if view(t) || types[t].kind == Optional {
+        errorAt(at, "KD2201 variable width field in @wire layout")
+    }
+    if types[t].kind == Array {
+        let n = types[t].length
+        let width = wireWidth(types[t].elem, at)
+        if n != 0 && width > 0x60000000 / n {
+            errorAt(at, "KD2201 invalid @wire array width")
+        }
+        return n * width
+    }
+    if types[t].kind != Record {
+        return types[t].size
+    }
+    if wireSizes[t] == 0x60000001 {
+        errorAt(at, "KD2504 recursive @wire layout")
+    }
+    if wireSizes[t] != 0 {
+        return wireSizes[t]
+    }
+    wireSizes[t] = 0x60000001
+    var size: usize
+    for m in types[t].first..types[t].first + types[t].fields {
+        let width = wireWidth(members[m].ty, members[m].name)
+        if width > 0x60000000 - size {
+            errorAt(at, "KD2201 @wire size overflow")
+        }
+        size += width
+    }
+    wireSizes[t] = size
+    return size
+}
+
+func checkWireWidth(d: usize) {
+    for i in decls[d].attr..decls[d].name {
+        if spelling(i) != "wire" || spelling(i - 1) != "@" {
+            continue
+        }
+        let size = wireWidth(decls[d].ty, i)
+        for j in i + 2..partner(i + 1) {
+            if spelling(j) == "size" && number(spelling(j + 2)) != size {
+                errorAt(j, "KD2201 derived fields do not add up to @wire size")
+            }
+            if spelling(j) == "align" {
+                let a = number(spelling(j + 2))
+                if a == 0 || size % a != 0 {
+                    errorAt(j, "KD2202 @wire alignment must divide size")
+                }
+            }
+        }
+    }
+}
+
+func deriveRecord(d: usize) {
+    pos = decls[d].name
+    if decls[d].start != 0 {
+        errorAt(pos, "KD2605 cannot derive a codec for a generic struct")
+    }
+    let t = decls[d].ty
+    layout(d, t)
+    let mask = derives[d]
+    for i in 0..types[t].fields {
+        let m = types[t].first + i
+        let f = codecField(m)
+        let at = members[m].name
+        var codecs = mask
+        if f.skipJson {
+            codecs &= ~DeriveJson
+        }
+        if f.skipXml {
+            codecs &= ~DeriveXml
+        }
+        if codecs != 0 {
+            checkCodecField(at, members[m].ty, codecs, f.attr)
+        }
+        for j in 0..i {
+            let prior = codecFields[j]
+            if (codecs & DeriveJson) != 0 && !prior.skipJson && prior.key == f.key {
+                errorAt(at, "KD2604 duplicate JSON key")
+            }
+            if (codecs & DeriveXml) != 0 && !prior.skipXml && prior.tag == f.tag && prior.attr == f.attr {
+                errorAt(at, "KD2604 duplicate XML name")
+            }
+        }
+        codecFields[i] = f
+    }
+    if (mask & DeriveWire) != 0 {
+        checkWireWidth(d)
+    }
+    let codecs: [3]u32 = [DeriveJson, DeriveXml, DeriveWire]
+    for codec in codecs {
+        if (mask & codec) != 0 {
+            deriveWriter(t, codec)
+            deriveReader(t, codec)
+        }
+    }
+}
+
+// Layout all referenced types before generating bodies. One unit per
+// package shares the normal declaration, reachability and lowering passes.
+func deriveRecords() {
+    let end = ndecl + 1
+    var requested: [256]u32
+    for d in 1..end {
+        if decls[d].kind == Record {
+            derives[d] = deriveMask(d)
+            requested[decls[d].ns] |= derives[d]
+        }
+    }
+    for ns in 1..npkg + 1 {
+        let mask = requested[ns]
+        if mask == 0 {
+            continue
+        }
+        namespace = ns
+        let start = filled
+        for d in 1..end {
+            if decls[d].ns == ns && derives[d] != 0 {
+                deriveRecord(d)
+            }
+        }
+        let begin = count
+        lex(join(packagePath[ns], ".derive", ".kd"), start, filled)
+        let u = unitCount
+        first[u] = begin
+        last[u] = count - 1
+        module[u] = ns
+        let origin = tokens[packages[ns]].unit
+        trusted[u] = trusted[origin]
+        unitOwner[u] = unitOwner[origin]
+        if (mask & DeriveJson) != 0 {
+            bindImport(u, "json", packageID("std.json"))
+        }
+        if (mask & DeriveXml) != 0 {
+            bindImport(u, "xml", packageID("std.xml"))
+        }
+        if (mask & DeriveWire) != 0 {
+            bindImport(u, "wire", packageID("std.wire"))
+            bindImport(u, "text", packageID("std.text"))
+        }
+        for j in 1..npkg + 1 {
+            if deriveImports[j] {
+                bindImport(u, join("__pkg", numberText(j), ""), j)
+                deriveImports[j] = false
+            }
+        }
+        pos = begin
+        while pos < last[u] {
+            scanDecl()
+        }
+    }
+}
+
+func wireSuffix(t: usize, big: bool) -> str {
+    if view(t) {
+        return "Bytes"
+    }
+    var prefix = "U"
+    if signed(t) {
+        prefix = "I"
+    } else if floating(t) {
+        prefix = "F"
+    }
+    var order = "LE"
+    if big {
+        order = "BE"
+    }
+    if types[t].size == 1 {
+        order = ""
+    }
+    return join(prefix, numberText(types[t].size * 8), order)
+}
+
+// Compare with the original full-width integer before any narrowing.
+// A plain enum need not start at zero or use consecutive discriminants.
+func deriveEnum(t: usize, expr: str, failure: str) {
+    let d = types[t].decl
+    let start = decls[d].body
+    var i = start + 1
+    var ordinal: usize
+    let bits = types[t].size * 8
+    derivePut("guard ")
+    while i < partner(start) {
+        let at = i
+        if tokens[at].kind != 1 || bits == 0 || bits > 64 {
+            unsupportedField(at)
+        }
+        i += 1
+        let paren = spelling(i) == "("
+        if paren || spelling(i) == "=" {
+            if tokens[i + 1].kind != 2 || (paren && spelling(i + 2) != ")") {
+                unsupportedField(at)
+            }
+            ordinal = number(spelling(i + 1))
+            i += 2
+            if paren {
+                i += 1
+            }
+        }
+        if bits < 64 && ordinal >= (1u64 << bits) {
+            errorAt(at, "KD2605 enum discriminant exceeds the representation")
+        }
+        if at > start + 1 {
+            derivePut(" || ")
+        }
+        deriveParts(expr, " == ", numberText(ordinal))
+        if ordinal > 9223372036854775807 {
+            derivePut("u64")
+        }
+        if spelling(i) == "," {
+            i += 1
+        }
+        if ordinal < 18446744073709551615u64 {
+            ordinal += 1
+        } else if i < partner(start) && spelling(i + 1) != "=" && spelling(i + 1) != "(" {
+            errorAt(at, "KD2605 enum discriminant overflow")
+        }
+    }
+    if i == start + 1 {
+        unsupportedField(start)
+    }
+    deriveParts(" else { fail ", failure, " }\n")
+}
+
+func scalarName(t: usize) -> str {
+    if view(t) {
+        return "String"
+    }
+    if t == Bool {
+        return "Bool"
+    }
+    if floating(t) {
+        return "F64"
+    }
+    if signed(t) {
+        return "I64"
+    }
+    return "U64"
+}
+
+func nonempty(t: usize, expr: str) -> str {
+    if types[t].kind == Optional {
+        return join(expr, ".has_val", "")
+    }
+    if view(t) {
+        return join(expr, ".len != 0", "")
+    }
+    if t == Bool {
+        return expr
+    }
+    if types[t].kind == Array && types[t].length == 0 {
+        return "false"
+    }
+    if types[t].kind == Record || types[t].kind == Array {
+        return "true"
+    }
+    return join(expr, " != 0", "")
+}
+
+func writeScalar(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: bool) {
+    var value = expr
+    if types[t].kind == Enum {
+        value = join(expr, " as u64", "")
+        let failure = match codec {
+            DeriveJson => "json.JsonWriteErr.Unbalanced",
+            DeriveXml => "xml.XmlErr.Syntax",
+            _ => "wire.WireErr.Overflow",
+        }
+        deriveEnum(t, value, failure)
+    }
+    if t == String {
+        value = join(expr, ".bytes()", "")
+    }
+    if codec == DeriveWire {
+        if view(t) {
+            deriveParts("guard text.ValidUTF8(", value, ") else { fail wire.WireErr.Overflow }\n")
+        } else if t == Bool {
+            value = join(expr, " as u8", "")
+        } else if types[t].kind == Enum {
+            value = join(expr, " as u", numberText(types[t].size * 8))
+        }
+        deriveParts("guard wire.Write", wireSuffix(t, big), "(w, ")
+        deriveParts(value, ") else { fail wire.WireErr.Short }", "\n")
+        return
+    }
+    var kind = scalarName(t)
+    if t == F32 {
+        value = join(expr, " as f64", "")
+    } else if signed(t) && t != I64 {
+        value = join(expr, " as i64", "")
+    } else if t >= Byte && t < U64 {
+        value = join(expr, " as u64", "")
+    }
+    if codec == DeriveJson {
+        if view(t) {
+            kind = "Str"
+        }
+        deriveParts("json.", kind, "Val(w, out, ")
+    } else {
+        deriveParts("xml.Put", kind, "(w, ")
+        if attr {
+            deriveParts(tag, ", true, ", "")
+        } else {
+            deriveParts(tag, ", false, ", "")
+        }
+    }
+    deriveParts(value, ")", "\n")
+}
+
+func writeCodecValue(t: usize, codec: u32, expr: str, tag: str, attr: bool, big: bool, depth: usize) {
+    let k = types[t].kind
+    if k == Record {
+        let name = deriveType(t)
+        if codec == DeriveJson {
+            deriveParts(name, "__writeJson(&", expr)
+            derivePut(", w, out)?\n")
+        } else if codec == DeriveXml {
+            deriveParts(name, "__writeXml(&", expr)
+            deriveParts(", w, ", tag, ")?\n")
+        } else {
+            deriveParts(name, "__writeWire(&", expr)
+            derivePut(", w)?\n")
+        }
+        return
+    }
+    if k != Array && k != Optional {
+        writeScalar(t, codec, expr, tag, attr, big)
+        return
+    }
+    if codec == DeriveXml && !attr {
+        deriveParts("xml.ElemBegin(w, ", tag, ")\n")
+    }
+    if k == Array {
+        if codec == DeriveJson {
+            derivePut("json.ArrBegin(w, out)\n")
+        }
+        let index = join("i", numberText(depth), "")
+        deriveParts("for ", index, " in 0..")
+        deriveParts(numberText(types[t].length), " {", "\n")
+        writeCodecValue(types[t].elem, codec, join(expr, "[", join(index, "]", "")), "b\"item\"", false, big, depth + 1)
+        derivePut("}\n")
+        if codec == DeriveJson {
+            derivePut("json.ArrEnd(w, out)\n")
+        }
+    } else {
+        if codec == DeriveWire {
+            deriveParts("guard wire.WriteU8(w, ", expr, ".has_val as u8) else { fail wire.WireErr.Short }\n")
+        }
+        deriveParts("if ", expr, ".has_val {\n")
+        var innerTag = "b\"item\""
+        if attr {
+            innerTag = tag
+        }
+        writeCodecValue(types[t].elem, codec, join(expr, ".val", ""), innerTag, attr, big, depth + 1)
+        if codec == DeriveJson {
+            derivePut("} else { json.NullVal(w, out)\n")
+        }
+        derivePut("}\n")
+    }
+    if codec == DeriveXml && !attr {
+        deriveParts("xml.ElemEnd(w, ", tag, ")\n")
+    }
+}
+
+func deriveWriter(t: usize, codec: u32) {
+    let name = typeName(t)
+    deriveParts("func (self: &", name, ") To")
+    if codec == DeriveJson {
+        derivePut("Json(mut out: []mut u8) -> []u8 ! json.JsonWriteErr {\nvar w = json.JsonInit(out.len)\n")
+        deriveParts(name, "__writeJson(self, &mut w, out)?\n", "return json.JsonText(&w, out)\n}\n")
+        deriveParts("func ", name, "__writeJson(self: &")
+        deriveParts(name, ", w: &mut json.JsonBuf, mut out: []mut u8) -> void ! json.JsonWriteErr {\n", "json.ObjBegin(w, out)\n")
+    } else if codec == DeriveXml {
+        derivePut("Xml(tag: []u8, mut out: []mut u8) -> []u8 ! xml.XmlErr {\nvar w = xml.XmlInit(out)\n")
+        deriveParts(name, "__writeXml(self, &mut w, tag)?\n", "return xml.XmlText(&w)\n}\n")
+        deriveParts("func ", name, "__writeXml(self: &")
+        deriveParts(name, ", w: &mut xml.XmlBuf, tag: []u8) -> void ! xml.XmlErr {\n", "xml.ElemBegin(w, tag)\n")
+    } else {
+        derivePut("Wire(mut out: []mut u8) -> []u8 ! wire.WireErr {\nvar w = wire.NewByteWriter(out)\n")
+        deriveParts(name, "__writeWire(self, &mut w)?\n", "return w.Written()\n}\n")
+        deriveParts("func ", name, "__writeWire(self: &")
+        deriveParts(name, ", w: &mut wire.ByteWriter) -> void ! wire.WireErr {", "\n")
+    }
+    // XML attributes must precede all child elements.
+    for pass in 0..2 {
+        for i in 0..types[t].fields {
+            let m = types[t].first + i
+            let f = codecFields[i]
+            if (pass == 0) != (codec == DeriveXml && f.attr) || (codec == DeriveJson && f.skipJson) || (codec == DeriveXml && f.skipXml) {
+                continue
+            }
+            let expr = join("self.", spelling(members[m].name), "")
+            let fieldType = members[m].ty
+            let omit = codec == DeriveJson && f.omit
+            if omit {
+                deriveParts("if ", nonempty(fieldType, expr), " {\n")
+            }
+            var tag = ""
+            if codec == DeriveJson {
+                deriveParts("json.Key(w, out, ", deriveLiteral(f.key), ")\n")
+            } else if codec == DeriveXml {
+                tag = deriveLiteral(f.tag)
+            }
+            writeCodecValue(fieldType, codec, expr, tag, f.attr, f.big, 0)
+            if omit {
+                derivePut("}\n")
+            }
+        }
+    }
+    if codec == DeriveJson {
+        derivePut("json.ObjEnd(w, out)\n")
+    } else if codec == DeriveXml {
+        derivePut("xml.ElemEnd(w, tag)\n")
+    }
+    derivePut("}\n")
+}
+
+// A fresh local holds each token or number. In particular no read is
+// repeated for a range check, a discriminator, or an optional value.
+var deriveLocal: usize
+
+func freshCodecLocal(prefix: str) -> str {
+    deriveLocal += 1
+    return join(prefix, numberText(deriveLocal), "")
+}
+
+func readScalar(t: usize, codec: u32, dest: str, raw: str, big: bool) {
+    let v = freshCodecLocal("n")
+    deriveParts("let ", v, " = ")
+    var failure = "json.JsonErr.Range(0)"
+    if codec == DeriveWire {
+        deriveParts("wire.Read", wireSuffix(t, big), "(r)\nr.Check()?\n")
+        failure = "wire.WireErr.Overflow"
+        if view(t) {
+            deriveParts("guard text.ValidUTF8(", v, ") else { fail wire.WireErr.Overflow }\n")
+        }
+        if t == Bool {
+            deriveParts("guard ", v, " <= 1 else { fail wire.WireErr.Overflow }\n")
+        }
+    } else if codec == DeriveXml {
+        failure = "xml.XmlErr.Syntax"
+        if view(t) {
+            deriveParts("xml.Decode(", raw, ", scratch, used)?\n")
+        } else {
+            deriveParts("xml.Parse", scalarName(t), "(")
+            deriveParts(raw, ")?", "\n")
+        }
+    } else if view(t) {
+        deriveParts("json.Decode(", raw, ", scratch, used)?\n")
+    } else if t == Bool {
+        deriveParts("json.ReadBool(", raw, ", 0)?.val\n")
+    } else if signed(t) {
+        deriveParts("json.ParseI64(", raw, ")?\n")
+    } else if floating(t) {
+        deriveParts("json.ReadF64(", raw, ")?\n")
+    } else {
+        deriveParts("json.ReadU64(", raw, ")?\n")
+    }
+    if types[t].kind == Enum {
+        deriveEnum(t, v, failure)
+    } else if codec != DeriveWire {
+        if t == F32 {
+            deriveParts("guard (math.f32_bits(", v, " as f32) & 0x7f800000) != 0x7f800000")
+            deriveParts(" else { fail ", failure, " }\n")
+        } else if t >= Byte && t <= I32 && t != U64 {
+            var wide = "u64"
+            if signed(t) {
+                wide = "i64"
+            }
+            deriveParts("guard (", v, " as ")
+            deriveParts(typeName(t), ") as ", wide)
+            deriveParts(" == ", v, " else { fail ")
+            deriveParts(failure, " }", "\n")
+        }
+    }
+    deriveParts(dest, " = ", v)
+    if t == String {
+        derivePut(".as_str()")
+    } else if codec == DeriveWire && t == Bool {
+        derivePut(" != 0")
+    } else if types[t].kind == Enum || (codec != DeriveWire && !view(t) && t != Bool) {
+        deriveParts(" as ", deriveType(t), "")
+    }
+    derivePut("\n")
+}
+
+func readCodecValue(t: usize, codec: u32, dest: str, source: str, attr: bool, big: bool) {
+    let k = types[t].kind
+    if k == Record {
+        deriveParts(dest, " = ", deriveType(t))
+        if codec == DeriveJson {
+            deriveParts("__readJson(", source, ", scratch, used)?\n")
+        } else if codec == DeriveXml {
+            deriveParts("__readXml(r, ", source, ", scratch, used)?\n")
+        } else {
+            derivePut("__readWire(r)?\n")
+        }
+        return
+    }
+    if k != Array && k != Optional {
+        var raw = source
+        if codec == DeriveXml && !attr {
+            raw = join("xml.Scalar(r, ", source, ")?")
+        }
+        readScalar(t, codec, dest, raw, big)
+        return
+    }
+    var src = source
+    let iter = freshCodecLocal("it")
+    if codec == DeriveXml && !attr {
+        deriveParts("let ", iter, " = xml.Open(r, ")
+        deriveParts(source, ")?\n", "guard r.count == 0 else { fail xml.XmlErr.Syntax }\n")
+        src = "b\"item\""
+    }
+    if k == Array {
+        if codec == DeriveJson {
+            deriveParts("var ", iter, " = json.NewArrIter(")
+            deriveParts(source, ")?", "\n")
+        } else if codec == DeriveXml && types[t].length == 0 {
+            deriveParts("if !", iter, " { xml.Close(r)? }\n")
+            return
+        } else if codec == DeriveXml {
+            deriveParts("guard !", iter, " else { fail xml.XmlErr.Syntax }\n")
+        }
+        let index = freshCodecLocal("i")
+        deriveParts("for ", index, " in 0..")
+        deriveParts(numberText(types[t].length), " {", "\n")
+        if codec == DeriveJson {
+            src = freshCodecLocal("item")
+            deriveParts("let ", src, " = ")
+            deriveParts(iter, ".Next()?", "\n")
+            deriveParts("guard ", src, ".len != 0 else { fail json.JsonErr.End }\n")
+        }
+        readCodecValue(types[t].elem, codec, join(dest, "[", join(index, "]", "")), src, false, big)
+        derivePut("}\n")
+        if codec == DeriveJson {
+            deriveParts("guard ", iter, ".Next()?.len == 0 else { fail json.JsonErr.Syntax(0) }\n")
+        } else if codec == DeriveXml {
+            derivePut("xml.Close(r)?\n")
+        }
+        return
+    }
+    if codec == DeriveJson {
+        deriveParts("if ", source, " != b\"null\" {\n")
+    } else if codec == DeriveWire {
+        deriveParts("let ", iter, " = wire.ReadU8(r)\nr.Check()?\n")
+        deriveParts("guard ", iter, " <= 1 else { fail wire.WireErr.Overflow }\n")
+        deriveParts("if ", iter, " == 1 {\n")
+    } else if !attr {
+        deriveParts("if !", iter, " {\n")
+    }
+    deriveParts(dest, ".has_val = true", "\n")
+    readCodecValue(types[t].elem, codec, join(dest, ".val", ""), src, attr, big)
+    if codec == DeriveXml && !attr {
+        derivePut("xml.Close(r)?\n")
+    }
+    if !attr {
+        derivePut("}\n")
+    }
+}
+
+// Both JSON keys and XML attributes are unordered. The input iterator
+// validates the syntax and a bit per field enforces exactly one occurrence.
+func readNamedFields(t: usize, codec: u32) {
+    let json = codec == DeriveJson
+    let n = types[t].fields
+    var failure = "xml.XmlErr.Syntax"
+    deriveParts("var seen: [", numberText(n + 1), "]bool\n")
+    if json {
+        failure = "json.JsonErr.Syntax(0)"
+        derivePut("var obj = json.NewObjIter(data)?\nwhile true {\nlet e = obj.Next()?\nif e.value.len == 0 { break }\n")
+    } else {
+        derivePut("while true {\nlet e = xml.NextAttr(r)?\nif e.name.len == 0 { break }\n")
+    }
+    for i in 0..n {
+        let f = codecFields[i]
+        let m = types[t].first + i
+        if json && !f.skipJson {
+            deriveParts("if e.Named(", deriveLiteral(f.key), ") {\n")
+        } else if !json && f.attr && !f.skipXml {
+            deriveParts("if e.name == ", deriveLiteral(f.tag), " {\n")
+        } else {
+            continue
+        }
+        let seen = join("seen[", numberText(i), "]")
+        deriveParts("guard !", seen, " else { fail ")
+        deriveParts(failure, " }\n", seen)
+        derivePut(" = true\n")
+        readCodecValue(members[m].ty, codec, join("v.", spelling(members[m].name), ""), "e.value", !json, false)
+        derivePut("continue\n}\n")
+    }
+    deriveParts("fail ", failure, "\n}\n")
+    for i in 0..n {
+        let f = codecFields[i]
+        if types[members[types[t].first + i].ty].kind == Optional || (json && (f.omit || f.skipJson)) || (!json && (!f.attr || f.skipXml)) {
+            continue
+        }
+        deriveParts("guard seen[", numberText(i), "] else { fail ")
+        deriveParts(failure, " }", "\n")
+    }
+}
+
+// A result containing decoded strings outlives the reader's stack frame.
+// Reserve default storage only for records that can contain text. Into
+// always uses the caller's storage, including for nested records.
+var textChecked: [16384]bool
+
+var containsText: [16384]bool
+
+func codecText(t: usize) -> bool {
+    if types[t].kind == Optional || types[t].kind == Array {
+        return codecText(types[t].elem)
+    }
+    if types[t].kind != Record {
+        return view(t)
+    }
+    if !textChecked[t] {
+        textChecked[t] = true
+        for m in types[t].first..types[t].first + types[t].fields {
+            if codecText(members[m].ty) {
+                containsText[t] = true
+                break
+            }
+        }
+    }
+    return containsText[t]
+}
+
+func deriveReader(t: usize, codec: u32) {
+    let name = typeName(t)
+    deriveLocal = 0
+    if codec == DeriveWire {
+        deriveParts("func ", name, "FromWire(data: []u8) -> ")
+        deriveParts(name, " ! wire.WireErr {\nvar r = wire.NewByteReader(data)\nlet v = ", name)
+        derivePut("__readWire(&mut r)?\nr.Check()?\nguard r.pos == data.len else { fail wire.WireErr.Overflow }\nreturn v\n}\n")
+        deriveParts("func ", name, "__readWire(r: &mut wire.ByteReader) -> ")
+        deriveParts(name, " ! wire.WireErr {\nvar v: ", name)
+        derivePut("\n")
+        for i in 0..types[t].fields {
+            let m = types[t].first + i
+            readCodecValue(members[m].ty, codec, join("v.", spelling(members[m].name), ""), "", false, codecFields[i].big)
+        }
+        derivePut("return v\n}\n")
+        return
+    }
+    var args = "data: []u8"
+    var pass = "data"
+    var suffix = "Json"
+    var failure = " ! json.JsonErr {\n"
+    if codec == DeriveXml {
+        args = "data: []u8, tag: []u8"
+        pass = "data, tag"
+        suffix = "Xml"
+        failure = " ! xml.XmlErr {\n"
+    }
+    let from = join(name, "From", suffix)
+    let read = join(name, "__read", suffix)
+    let result = join(" -> ", name, failure)
+    var scratch = "empty"
+    if codecText(t) {
+        scratch = join(name, "__scratch", suffix)
+        deriveParts("var ", scratch, ": [65536]u8\n")
+    }
+    deriveParts("func ", from, "(")
+    deriveParts(args, ")", result)
+    if scratch == "empty" {
+        derivePut("var empty: [0]u8\n")
+    }
+    derivePut("return ")
+    deriveParts(from, "Into(", pass)
+    deriveParts(", ", scratch, "[..])\n}\nfunc ")
+    deriveParts(from, "Into(", args)
+    deriveParts(", mut scratch: []mut u8)", result, "var used: usize\n")
+    if codec == DeriveJson {
+        deriveParts("return ", read, "(data, scratch, &mut used)\n}\n")
+        deriveParts("func ", read, "(data: []u8")
+    } else {
+        derivePut("var r = xml.NewXmlReader(data)\n")
+        deriveParts("let v = ", read, "(&mut r, tag, scratch, &mut used)?\nxml.Finish(&mut r)?\nreturn v\n}\n")
+        deriveParts("func ", read, "(r: &mut xml.XmlReader, tag: []u8")
+    }
+    deriveParts(", mut scratch: []mut u8, used: &mut usize)", result, "var v: ")
+    deriveParts(name, "\n", "")
+    if codec == DeriveXml {
+        derivePut("let empty = xml.Open(r, tag)?\n")
+    }
+    readNamedFields(t, codec)
+    if codec == DeriveXml {
+        var children = false
+        for i in 0..types[t].fields {
+            let f = codecFields[i]
+            if f.attr || f.skipXml {
+                continue
+            }
+            if !children {
+                derivePut("guard !empty else { fail xml.XmlErr.Syntax }\n")
+                children = true
+            }
+            let m = types[t].first + i
+            readCodecValue(members[m].ty, codec, join("v.", spelling(members[m].name), ""), deriveLiteral(f.tag), false, false)
+        }
+        derivePut("if !empty { xml.Close(r)? }\n")
+    }
+    derivePut("return v\n}\n")
+}
