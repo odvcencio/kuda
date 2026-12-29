@@ -3542,7 +3542,7 @@ The following libraries load when imported. Both `import std.wire` and
 `import "std/wire"` select the bundled library. A project can use its own
 `wire` package when it does not also import `std.wire`.
 
-- `std.cbor`, `std.collections`, `std.core`, `std.csv`, `std.decimal`, `std.http`, `std.json`
+- `std.base64`, `std.cbor`, `std.collections`, `std.core`, `std.csv`, `std.decimal`, `std.http`, `std.json`
 - `std.https`, `std.tls`, `std.x509`, and the packages below them: `std.aead`,
   `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
 - `std.flate`, `std.fs`, `std.tar`
@@ -3619,13 +3619,32 @@ know what is on the disk, so make the links after all files, and create each fil
 as a new one. On one Intel Core Ultra 9 285 host `std.flate` unpacks source code
 at 290 to 390 MiB/s, depending on the load, as fast as `gzip -d`.
 
+`std.base64` provides zero-alloc RFC 4648 Base64 encoding and strict decoding
+(`EncodedLen`, `DecodedMaxLen`, `Encode`, `Decode`, `EncodeURL`,
+`EncodeURLRaw`, `DecodeURL`, returning `Base64Err` with `BadLength`,
+`BadByte(usize)`, and `Short`). `Decode` requires `src.len % 4 == 0` and
+rejects misplaced padding and non-zero trailing bits; `DecodeURL` accepts
+padded or unpadded URL-safe (`-_`) input.
+
+`std.crypto` adds `ConstantTimeEq` (alias to `@constant_time ConstTimeEq`)
+and `HmacSha256Hex` (lowercase hex RFC 2104 HMAC-SHA256 into a `>= 64`-byte
+buffer, failing `28` / `ENOSPC` if short) alongside existing `HmacSha256` and
+`HmacSha256Into`.
+
 `std.fs` adds zero-alloc filesystem helpers on top of the runtime primitives:
 `DirIter` (`DirStart`/`DirNext` over `fs.list` `linux_dirent64` records,
 skipping `.` and `..`), `CopyFile`, `CopyExecutable` (`0755`), `CopyTree`
 (bounded depth `<= 16`, preserving symlinks; fails with `ENOSPC` if a single
 directory exceeds 16 KiB of entries), `RemoveAll` (bounded post-order delete),
-and streaming `Sha256File`. Importing `std.fs` binds `fs`, so callers that also
-call builtin `fs.*` should write `import std.fs as stdfs`. The runtime also
+streaming `Sha256File`, `ReadFileAll` (reads up to `fs.fsize`, failing `28` /
+`ENOSPC` if `dst` is too small), `WriteFileAtomic` (writes `<path>.tmp.<16-hex>`
+from `os.random`, calls `fs.fsync`, and renames into place, unlinking the temp file on failure),
+and `TempDir` (creates `/tmp/<prefix><16-hex>` from `os.random`). Importing
+`std.fs` binds `fs`, so callers that also call builtin `fs.*` should write
+`import std.fs as stdfs`. `std.http` adds `SendFileStream(fd, status, mime,
+extraHeaders, filePath)` to stream files of any size in 8 KiB `fs.pread`
+chunks via `net.write_timeout` without buffering the whole file in RAM. The
+runtime also
 exposes `fs.rmdir`, `fs.chmod`, `fs.symlink`, `fs.readlink`, and
 `clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
 macOS (`libSystem`). `std.https` adds `Client.status`, `Client.headEnd`, `ResponseHeader`, `Do`, and

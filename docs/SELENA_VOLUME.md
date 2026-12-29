@@ -40,6 +40,8 @@ using it as the surface cutoff.
 | `volumeTransmittance(sigmaT, d)` | Fraction of the background reaching the eye, `exp(-sigmaT*d)`. |
 | `volumeSource(sigmaT, source, d)` | Radiance from a constant source integrated over distance `d`, with attenuation. |
 | `volumeComposite(color, sigmaT, source, mediumDepth, surfaceDepth)` | Integrated source plus attenuated background, stopping at the nearer endpoint. |
+| `volumeHeightOpticalDepth(y0, dy, dist, density, falloff)` | Analytic exponential height-fog optical depth with Taylor fallback near `falloff*dy*dist == 0`. |
+| `volumeGodRay(origin, dir, lightPos, lightColor, sigmaS, sigmaT, g, maxDist, steps)` | Bounded (`1..32` step) single-scattering point-light volumetric beam march using `phaseHG` and `volumeTransmittance`. |
 
 `source` is radiance added per unit distance. Sum emission and the light
 scattered into the ray. For a direct light, multiply the incident light by
@@ -93,6 +95,46 @@ uniform variates to `sampleHG(forward,g,xi)`. It returns a unit direction
 in `xyz` and the phase density in `w`. A zero incident direction returns
 a zero vector.
 
+## Sample fog near a light
+
+Use `equiangular(light,direction,reach,xi)` to estimate single scattering
+along a camera ray. It concentrates samples near a point light, where
+inverse-square falloff makes the lighting change quickly. Pass the light
+position **relative to the ray origin**, a unit direction from the eye,
+the distance to the nearer surface or fog boundary and one uniform
+variate. The returned `vec2` contains distance and probability density
+per unit distance. Kuda's `selena.Equiangular` returns `[2]f64` in the
+same order.
+
+For a point light with radiant intensity `intensity`, this estimates
+the scattered radiance when both paths lie in the same homogeneous fog.
+Set `visibility` from a shadow ray between the sampled point and the light.
+
+```selena
+let light = lightPosition-origin
+let p = equiangular(light,direction,reach,xi)
+let toLight = light-direction*p.x
+let r2 = dot(toLight,toLight)
+if p.y > 0.0 && r2 > 0.0 {
+    let r = sqrt(r2)
+    let phase = phaseHG(dot(direction,toLight/r),g)
+    let tr = volumeTransmittance(sigmaT,p.x+r)
+    radiance = radiance+tr*sigmaS*intensity*(visibility*phase/(r2*p.y))
+}
+```
+
+The sample always lies on the segment. Divide by its density once.
+There is no escape probability or extra segment-length factor. For an
+area light, also account for the emitter's sampling density and cosine.
+
+Nonpositive or nonfinite `reach` returns zeros. The sampler switches to
+uniform distance with density `1/reach` if the light's perpendicular
+distance to the ray or the segment length is at most `1e-5` times the
+largest of `reach` and the absolute light coordinates. This avoids
+precision loss near the ray and for distant lights. Use a finite emitter
+when the ray can pass through the light itself. An ideal point source
+has a singular inverse-square integral on that ray.
+
 ## Estimate visibility with ratio tracking
 
 For a heterogeneous medium, choose a positive scalar bound `M` on every
@@ -115,9 +157,19 @@ for the ratio tracking estimator.
 
 The [Kuda reference](../stdlib/selena/geometry/volume.kd) uses the same
 argument order and uppercases each initial letter, including `PhaseHG`,
-`SampleHG` and `SampleFreeFlight`. Use `selena.Vec3`, `f64` and `[2]f64`.
+`SampleHG`, `SampleFreeFlight`, `VolumeHeightOpticalDepth` and
+`VolumeGodRay`. Use `selena.Vec3`, `f64` and `[2]f64`.
 A free flight has `distance`, `pdf` and `event` fields. A phase sample has
 `direction` and `pdf` fields.
+
+For exponential height fog (`density(y) = density * exp(-falloff * y)`),
+`volumeHeightOpticalDepth` integrates analytically along the ray segment
+`[0, dist]` and switches to a 5-term Taylor series when
+`|falloff * dy * dist| < 0.001` so horizontal rays remain exact and free of
+cancellation. `volumeGodRay` marches `clamp(steps, 1u, 32u)` midpoint samples
+against a point light with `phaseHG`, `volumeTransmittance`, and clamped
+inverse-square attenuation `1.0 / max(dist2, 0.25)`, emitting zero bytes when
+unreferenced.
 
 ```sh
 kuda selena --check examples/selena/volume/sample.sel

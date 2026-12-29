@@ -7,23 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- `std.http` adds `After`, `ReceiveUntil` and `Deadline.Write` for one monotonic time budget across reads and writes. Status 408 now reads `Request Timeout`.
-
-### Fixed
-
-- In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.
-  - A UDP receive of a task on another thread ends with error 9. It used to run to its time limit.
-  - A call that begins while another task closes the descriptor fails with error 9, as in a build without the flag. With rings it could start an operation on the number after the close. A call on the next descriptor that gets the number is not affected.
-  - An item sent on a channel reaches a task whose thread sleeps in `net.poll` at once. It used to arrive when the `net.poll` returned.
-  - A program no longer stops when a task whose call a close ended computes without another wait while the closing task waits for it.
-  - A task that asks `net.poll` again and again about a descriptor that another thread closes no longer keeps that close from its end.
-- A cast from `u64` to a float is correct for values of 2^63 and above. It used the signed conversion.
-- `kuda verify` reads a float literal as an operand and treats a negated zero as zero, so a division by `0.0` or `-0.0` is reported as a zero divisor.
-- A program that reaches the network only through a bundled library, such as `std.http`, starts its worker threads on Linux.
-
 ### Added
 
-- WebAssembly libraries can pass byte literals to read-only slice parameters and import numeric code from a package with unused records or functions that need unsupported slice features.
 - `kuda build --platform=windows/amd64` writes a Windows PE32+ program directly, with no C toolchain and no Windows SDK. The runtime covers Unicode paths and arguments, redirected streams, memory maps, clocks, and Winsock TCP and UDP, and the image opts into high-entropy ASLR. A Windows program has one thread: the compiler refuses `par`, `chan`, `alt`, `--seal`, `--tape`, `--facts` and `--instrument` for this platform.
 - Windows programs can open a window (`window.open`, `window.poll`, `window.present`, `window.wait`) with an optional OpenGL backend, play audio and decode MPEG Layer III (`audio.open`, `audio.write`, `audio.decode`), read Windows Ink pen input through `window.poll`, and paste text with `window.paste_text`. The programs in `scripts/testdata/windows_window.kd`, `windows_audio.kd` and `windows_mesh.kd` show the calls.
 - `--platform=ios/arm64` and `--platform=ios-simulator/arm64` write a UIKit executable for an app bundle. `window.launch` starts it and UIKit calls the package's `frame()`; `window.touches`, `window.tile` and `window.picture` read contacts and place labels and one image. The iOS runtime has one numeric IPv4 UDP socket.
@@ -35,6 +20,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `std.text` adds `Splice`, `SpliceMany` and `ParseUintList`. The new module `std.keyframes` reads a piecewise linear control: `Valid`, `Evaluate`, `SampleRatio`, `Simplify`, `Overlay` and `OverlayMany`.
 - `@banked` before a package variable gives it two zero-initialized copies, and `storage.select_bank(bool)` selects the copy that later code reads and writes. With `--mir`, a function that uses such a variable is built by the direct path.
 - An array length can name a constant of another module, such as `[keyframes.MaxValue]u8`.
+
+### Fixed
+
+- A cast from `u64` to a float is correct for values of 2^63 and above. It used the signed conversion.
+- `kuda verify` reads a float literal as an operand and treats a negated zero as zero, so a division by `0.0` or `-0.0` is reported as a zero divisor.
+- A program that reaches the network only through a bundled library, such as `std.http`, starts its worker threads on Linux.
+
+## [0.19.0] - 2026-12-29
+
+### Added
+
+- **Selena shader compiler & ray-tracing toolkit (`kuda selena`):** WGSL and Metal compilation, BVH scene declarations, ray-shading helpers (`Point`/`Normal`/`Shadow`), PBR BRDF/clearcoat/Fresnel/AgX intrinsics, anisotropic GGX VNDF sampling, `fieldCurl`/`fieldWarp` with CPU parity, quad-cage limit surfaces, PNG film resolve with sRGB/filmic tone mapping, remainder operator, and studio path-tracing example (`#325`, `#326`, `#327`, `2fa34ca`, `0a89f40`, `b015eda`, `4913570`).
+- **Native font engine (`x.font`), variable fonts, and WOFF 2.0:** pure-Kuda two-layer `.kdfont` IR, deterministic SFNT/TTF + WOFF1 codecs, composite-safe subsetter, `KF001`–`KF009` linter, SVG specimen proof sheets, `kuda font` CLI, MCP `kuda_font_lint`/`kuda_font_specimen` tools, OpenType variable fonts (`fvar`/`avar`/`gvar`/`HVAR`/`STAT` + `InstanceVariableFace`), and pure-Kuda RFC 7932 Brotli + WOFF 2.0 (`EncodeWOFF2`/`DecodeWOFF2`) (`#314`, `#330`).
+- **MIR floating-point SSA, FP register allocation, and SIMD bulk loops:** scalar `f32`/`f64` ops, IEEE-754-safe constant folding, XMM/V/D/S FP register allocation, and 128-bit SSE2/NEON bulk copy/compare/sum loops (`#328`).
+- **Zero-shell stdlib, async `proc`, `AF_UNIX`, and core cell helpers:** `std.fs` (`DirIter`, `CopyFile`, `CopyTree`, `RemoveAll`, `Sha256File`, `ReadFileAll`, `WriteFileAtomic`, `TempDir`), `std.base64`, `crypto.HmacSha256Hex`, `https.Do`/`DoFrom`/`ResponseHeader`, `http.SendFileStream`, `http.After`/`ReceiveUntil`/`Deadline.Write` (408 `Request Timeout`), native async `proc`/pipes/`AF_UNIX` sockets, arm64 `setsid`/`close_range`, and Darwin read-only file mmap (`#315`, `#317`, `#320`, `#323`, `#329`).
+- **`std.math3d` game-engine suite & `wasm32` math/diagnostics:** `vec2/3/4`, `quat`, `mat4`, frustum, damp, sRGB (`#321`), on-demand `wasm32` `tan`/`atan2`/`asin`/`acos`/`exp` (`#316`), byte literals and selective library linking (`#319`), and exact source-location lowering diagnostics (`#318`).
+- **Mixed Q4 prefill expansion kernels:** Q4/Q8 expansion and Metal row decoder generators (`#308`, `#324`).
+- **Verification & developer ergonomics:** handler protocol checks with idle-release directive (`#309`, `#311`), PTX `f32`/`tanh`/lane-local lets (`#305`), and pure-Kuda PR template (`.github/pull_request_template.md`, `#313`).
+
+### Fixed
+
+- **Hardened `io_uring` close/reuse lifecycle (`--io=uring`):** pre-lock generation checks, bucketed high-FD close tracking, `FilePublished` for opens/`cell_rules`, duplicate `Poll` era dedupe, `ppoll` `ETIMEDOUT` ordering, `nofileKnown` 0 ms `EINVAL`, `IORING_ASYNC_CANCEL_ALL | ANY`, and fail-closed `exit(71)` recovery (`#307`, `#312`).
+- **Stdlib ergonomics safety (`cb989be`):** reduced `http.SendFileStream` stack buffer `32 KiB` → `8 KiB` for 32 KiB fiber stacks, switched `fs.WriteFileAtomic` to `os.random` 16-hex temp suffixes (dropping pre-`open_excl` `fs.unlink`), and rejected `/` and `..` in `fs.TempDir`.
+- **Compiler soundness & capacity:** raised `sema_flat_nd`/`sema_flat_off` nested array literal cap `256` → `2048` (`#310`), reported `file:line:col/fn/reason` on lowering failure and honored leading `mut` on struct/array params (`7a6f74b`), and batched release checksums to avoid argv limits (`e1c9c03`).
 
 ## [0.18.0] - 2026-12-29
 

@@ -264,6 +264,13 @@ Read result.renderWGSL[0..result.renderBytes] or the matching computeWGSL,
 renderMetal, computeMetal, plan and defaults prefixes. On error, read line
 and message[0..messageBytes]. The same workspace can be used again.
 
+DispatchCompute(&result, inputs, output, items, repeats) -> !void uses /gpu:rw.
+Compile a standalone compute kernel with runtime-sized storage arrays.
+Pass its read-only buffers in binding order and its last read_write buffer
+as output. Guard the last partial workgroup. Repeats share device storage.
+On darwin/arm64 this uses Metal. Other targets return ComputeUnsupported.
+ComputeMessage(code) describes a dispatch error. See examples/selena/transport.
+
 Use TurnBezier and TurnPlan for a lathed profile, or LoftPlan for matching rings.
 TurnMesh and LoftMesh take integer micrometres and fill caller-provided buffers
 of f64 positions in millimetres and u32 triangle indices. Check status before use.

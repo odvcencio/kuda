@@ -23,9 +23,12 @@ struct View {
     tangent: f64,
     draft: bool,
     sixteen: bool,
+    saveFilm: bool,
 }
 
 var film: [5400000]f32
+
+var sums: [28800000]u8
 
 var scratch: [22000000]u8
 
@@ -50,6 +53,10 @@ func readOptions(view: &mut View, first: usize) -> bool {
         i += 1
         if field == "--draft" {
             view.draft = true
+            continue
+        }
+        if field == "--save-film" {
+            view.saveFilm = true
             continue
         }
         if field == "--16" {
@@ -142,18 +149,76 @@ func loadProgram() -> bool uses /fs:ro, /io/stderr:wo {
     return program.computeBytes > 0 && program.kernelBytes > 0
 }
 
+// Use the same four spans for offline export and in-process GPU dispatch.
+// The spans borrow scratch until the output codecs reuse it.
+struct SceneBuffers {
+    valid: bool,
+    arrays: [4][]u8,
+}
+
+func sceneBuffers(v: &View) -> SceneBuffers {
+    let a = treeSize * 32
+    let b = a + faces * 48
+    let c = b + faces * 48
+    let end = c + 64
+    var result: SceneBuffers
+    if end > scratch.len {
+        return result
+    }
+    guard selena.PackBVHNodes(nodes[0..treeSize], scratch[0..a]) && selena.PackBVHTriangles(points[0..vertices], indices[0..3 * faces], order[0..faces], scratch[a..b]) && attributes(scratch[b..c]) && packFrame(v, scratch[c..end]) else {
+        return result
+    }
+    result.arrays[0] = scratch[0..a]
+    result.arrays[1] = scratch[a..b]
+    result.arrays[2] = scratch[b..c]
+    result.arrays[3] = scratch[c..end]
+    result.valid = true
+    return result
+}
+
 func pack(dir: str, v: &View) -> bool uses /fs:rw {
-    var frame: [64]u8
-    guard packFrame(v, frame[..]) && beginOutput(dir) else {
+    let inputs = sceneBuffers(v)
+    guard inputs.valid && beginOutput(dir) else {
         return false
     }
-    guard selena.PackBVHNodes(nodes[0..treeSize], scratch[..]) && save(dir, "nodes.bin", scratch[0..treeSize * 32]) else {
+    return save(dir, "nodes.bin", inputs.arrays[0]) && save(dir, "triangles.bin", inputs.arrays[1]) && save(dir, "corners.bin", inputs.arrays[2]) && save(dir, "frame.bin", inputs.arrays[3]) && save(dir, "compute.wgsl", program.computeWGSL[0..program.computeBytes]) && save(dir, "compute.metal", program.computeMetal[0..program.kernelBytes]) && save(dir, "plan.json", program.plan[0..program.planBytes])
+}
+
+// Keep the sample count exact even for prime counts. Large frames use
+// shorter batches to bound the amount of work in a single GPU submission.
+func batchSize(samples: usize, pixels: usize) -> usize {
+    var batch: usize = if pixels > 750000 {
+        2
+    } else {
+        8
+    }
+    while samples % batch != 0 {
+        batch -= 1
+    }
+    return batch
+}
+
+func onDevice(view: &View) -> bool uses /gpu:rw, /io/stderr:wo {
+    let count = view.width * view.height
+    var pass = *view
+    pass.samples = batchSize(view.samples, count)
+    let inputs = sceneBuffers(&pass)
+    if !inputs.valid {
+        eprintln("Could not pack the studio.")
         return false
     }
-    guard selena.PackBVHTriangles(points[0..vertices], indices[0..3 * faces], order[0..faces], scratch[..]) && save(dir, "triangles.bin", scratch[0..faces * 48]) else {
+    let bytes = count * 16
+    // Initial RGB sums and counts are zero. Repeats stay on the device.
+    let sent = selena.DispatchCompute(&program, inputs.arrays[..], sums[0..bytes], count, view.samples / pass.samples)
+    if sent.err != 0 {
+        eprintln("{}", selena.ComputeMessage(sent.err))
         return false
     }
-    return attributes(scratch[..]) && save(dir, "corners.bin", scratch[0..faces * 48]) && save(dir, "frame.bin", frame[..]) && save(dir, "compute.wgsl", program.computeWGSL[0..program.computeBytes]) && save(dir, "compute.metal", program.computeMetal[0..program.kernelBytes]) && save(dir, "plan.json", program.plan[0..program.planBytes])
+    if readFilm(sums[0..bytes], film[0..count * 3]) != view.samples {
+        eprintln("Expected finite radiance and the requested number of samples at every pixel.")
+        return false
+    }
+    return true
 }
 
 func readFilm(data: []u8, mut pixels: []mut f32) -> usize {
@@ -209,20 +274,21 @@ func output(dir: str, v: &View) -> bool uses /fs:rw {
 }
 
 func usage() -> i32 uses /io/stderr:wo {
-    eprintln("kuda run examples/selena/transport -- render|pack DIR [options]")
+    eprintln("kuda run examples/selena/transport -- render|gpu|pack DIR [options]")
     eprintln("kuda run examples/selena/transport -- resolve FILM.bin DIR [options]")
     eprintln("kuda run examples/selena/transport -- compare FILM.bin [options]")
-    eprintln("--size W H --samples N --bounces N --fog RATE --aperture MM --exposure EV --draft --16")
+    eprintln("--size W H --samples N --bounces N --fog RATE --aperture MM --exposure EV --draft --16 --save-film")
     return 2
 }
 
-func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /gpu:rw, /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 3 {
         return usage()
     }
     let mode = os.argv(1)
     let resolve = mode == "resolve"
-    if !resolve && mode != "compare" && mode != "pack" && mode != "render" {
+    let gpuMode = mode == "gpu"
+    if !resolve && !gpuMode && mode != "compare" && mode != "pack" && mode != "render" {
         return usage()
     }
     let at: usize = if resolve {
@@ -232,6 +298,9 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     var view = defaults()
     if os.argc() <= at || !readOptions(&mut view, at + 1) {
+        return usage()
+    }
+    if view.saveFilm && !gpuMode {
         return usage()
     }
     let dest = os.argv(at)
@@ -257,7 +326,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             return 1
         }
     } else {
-        if mode == "pack" && !loadProgram() {
+        if (gpuMode || mode == "pack") && !loadProgram() {
             return 1
         }
         if !studio(view.draft) {
@@ -273,13 +342,21 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             println("Dispatch {} workgroups of 64 per {} samples, film {} bytes", (view.width * view.height + 63) / 64, view.samples, view.width * view.height * 16)
             return 0
         }
-        if !render(&view) {
+        if gpuMode {
+            if !onDevice(&view) {
+                return 1
+            }
+        } else if !render(&view) {
             eprintln("Nonfinite radiance in reference frame.")
             return 1
         }
     }
     if !output(dest, &view) {
         eprintln("Could not write the HDR and display images.")
+        return 1
+    }
+    if view.saveFilm && !save(dest, "film.bin", sums[0..view.width * view.height * 16]) {
+        eprintln("Could not save the GPU accumulation buffer.")
         return 1
     }
     println("{} by {}, {} samples per pixel, {}", view.width, view.height, view.samples, dest)

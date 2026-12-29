@@ -56,6 +56,30 @@ func volumeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> 
             return vec3(d,dot(volumeTransmittance(s,d),vec3(0.333333333)),0.0)
         }
         """
+    // Compute the full angle with atan2 and both subsegment lengths by
+    // the sine rule. Match the scale-relative fallback in std.selena.
+    let angular = """
+        equiangular(light: vec3, direction: vec3, reach: float, xi: float) -> vec2 {
+            if reach <= 0.0 || floatBits(reach) >= 2139095040u || dot(direction,direction) == 0.0 { return vec2(0.0) }
+            let u = saturate(xi)
+            let scale = max(reach,max(abs(light.x),max(abs(light.y),abs(light.z))))
+            let d = reach/scale
+            let l = light/scale
+            let perpendicular = cross(l,direction)
+            let h2 = dot(perpendicular,perpendicular)
+            let h = sqrt(h2)
+            if h <= 0.00001 || d <= 0.00001 { return vec2(u*reach,1.0/reach) }
+            let a = dot(l,direction)
+            let b = d-a
+            let angle = atan2(h*d,h2-a*b)
+            let left = sqrt(h2+a*a)*sin(u*angle)
+            let right = sqrt(h2+b*b)*sin((1.0-u)*angle)
+            let fraction = left/(left+right)
+            let offset = fraction*d-a
+            let pdf = h*d/(angle*(h2+offset*offset))
+            return vec2(fraction*reach,pdf/reach)
+        }
+        """
     let ratio = """
         volumeRatio(sigmaT: vec3, majorant: float) -> vec3 {
             let s = max(sigmaT,vec3(0.0))
@@ -90,7 +114,48 @@ func volumeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code, scope: str) -> 
             return vec4(l,phaseHG(dot(n,l),a))
         }
         """
-    let defs = [extinction, transmission, path, source, composite, flight, ratio, phase, scatter]
+    let heightDepth = """
+        volumeHeightOpticalDepth(y0: float, dy: float, dist: float, density: float, falloff: float) -> float {
+            if dist <= 0.0 || density <= 0.0 { return 0.0 }
+            let k = max(falloff,0.0)
+            let low = min(y0,y0+dy*dist)
+            let base = density*exp(min(-k*low,80.0))
+            let rate = k*abs(dy)
+            let a = rate*dist
+            if a < 0.001 {
+                return base*dist*(1.0-a*(0.5-a*(0.166666667-a*(0.041666667-a*0.008333333))))
+            }
+            return base*((1.0-exp(-a))/rate)
+        }
+        """
+    let godRay = """
+        volumeGodRay(origin: vec3, dir: vec3, lightPos: vec3, lightColor: vec3, sigmaS: vec3, sigmaT: vec3, g: float, maxDist: float, steps: u32) -> vec3 {
+            if maxDist <= 0.0 || dot(dir,dir) == 0.0 { return vec3(0.0) }
+            let dNorm = normalize(dir)
+            let nSteps = clamp(steps,1u,32u)
+            let dt = maxDist/float(nSteps)
+            let sScat = max(sigmaS,vec3(0.0))
+            let sExt = max(sigmaT,vec3(0.0))
+            let lCol = max(lightColor,vec3(0.0))
+            var accum = vec3(0.0)
+            for (var i = 0u; i < nSteps; i += 1u) {
+                let t = (float(i)+0.5)*dt
+                let p = origin+dNorm*t
+                let toLight = lightPos-p
+                let dist2 = dot(toLight,toLight)
+                let lightDist = sqrt(dist2)
+                var toLightDir = dNorm
+                if lightDist > 0.000001 { toLightDir = toLight/lightDist }
+                let phase = phaseHG(dot(toLightDir,dNorm),g)
+                let atten = 1.0/max(dist2,0.25)
+                let trView = volumeTransmittance(sExt,t)
+                let trLight = volumeTransmittance(sExt,lightDist)
+                accum += trView*trLight*lCol*sScat*(phase*atten*dt)
+            }
+            return accum
+        }
+        """
+    let defs = [extinction, transmission, path, source, composite, flight, angular, ratio, phase, scatter, heightDepth, godRay]
     let selected = librarySelection(scope, defs[..])
     for i in 0..defs.len {
         if selected[i] && !emitIntrinsic(p, w, m, defs[i]) {
@@ -112,8 +177,25 @@ func volumeChecks() -> bool {
             }
         }
         """
+    let beams = """
+        material Shafts {
+            surface(geo) -> color {
+                let dir = normalize(vec3(geo.uv*2.0-vec2(1.0),-1.0))
+                let tau = volumeHeightOpticalDepth(1.5,dir.y,8.0,0.08,0.4)
+                let ray = volumeGodRay(vec3(0.0,1.5,4.0),dir,vec3(0.0,3.0,-2.0),vec3(3.0,1.8,0.7),vec3(0.25,0.18,0.10),vec3(0.30,0.22,0.14),0.65,10.0,12u)
+                return ray*exp(-tau)
+            }
+        }
+        """
     let one = "material Fog { surface(g) -> color { return vec3(phaseHG(1.0,0.0)) } }"
     let bad = "material Fog { surface(g) -> color { return volumeSource(g.uv,vec3(1),0.5) } }"
+    let lamp = "material Lamp { surface(g) -> color { return vec3(equiangular(vec3(1.0),vec3(0.0,0.0,1.0),2.0,g.uv.x),0.0) } }"
+    let badLamp = "material Lamp { surface(g) -> color { return vec3(equiangular(vec3(1.0),vec3(1.0),2.0,g.uv),0.0) } }"
+    if !sample(lamp, false, 8192, "fn equiangular(", "sampleFreeFlight") || !sample(lamp, true, 8192, "float2 equiangular(", "sampleFreeFlight") || !sample(badLamp, false, 8192, "", "") {
+        return false
+    }
+    let badBeam = "material Fog { surface(g) -> color { return volumeGodRay(vec3(0.0),vec3(0.0,0.0,-1.0),vec3(0.0),vec3(1.0),vec3(0.2),vec3(0.3),0.5,8.0,12.0) } }"
     let own = "fn phaseHG(a: float) -> float { return a } material F { surface(g) -> color { return vec3(phaseHG(0.5)) } }"
-    return sample(scene, false, 12288, "fn selVolumePath(", "fiberScatter") && sample(scene, true, 12288, "float4 sampleHG(", "selFiber") && sample(one, false, 4096, "fn phaseHG(", "volumeSource") && sample(own, false, 4096, "fn phaseHG(v_a", "v_cosTheta") && sample(bad, true, 4096, "", "")
+    let ownHeight = "fn volumeHeightOpticalDepth(a: float) -> float { return a } material F { surface(g) -> color { return vec3(volumeHeightOpticalDepth(0.25)) } }"
+    return sample(scene, false, 12288, "fn selVolumePath(", "volumeGodRay") && sample(scene, true, 12288, "float4 sampleHG(", "volumeHeightOpticalDepth") && sample(beams, false, 12288, "fn volumeGodRay(", "sampleFreeFlight") && sample(beams, true, 12288, "float volumeHeightOpticalDepth(", "sampleHG") && sample(one, false, 4096, "fn phaseHG(", "volumeGodRay") && sample(own, false, 4096, "fn phaseHG(v_a", "v_cosTheta") && sample(ownHeight, false, 4096, "fn volumeHeightOpticalDepth(v_a", "v_falloff") && sample(bad, true, 4096, "", "") && sample(badBeam, false, 4096, "", "")
 }

@@ -40,7 +40,7 @@ second format after saving the first file.
 ## Select the input order
 
 Supply interleaved `f32` samples in rows from top to bottom, starting at
-the upper left. The RGB values should be scene-linear with Rec.709
+the upper left. For a color image, use scene-linear RGB with Rec.709
 primaries and a D65 white point. Convert other primaries before export.
 
 | `alpha` | `reverse` | Input | PNG |
@@ -54,7 +54,40 @@ Use `reverse: true` for the alphabetically ordered channel names in the
 example. Supply straight alpha. Unpremultiply any associated RGB first.
 The resolver clamps alpha to [0, 1] and preserves color at zero coverage.
 
-## Control highlights
+## Store material maps
+
+Set `data: true` for roughness, metallic, occlusion, normal or
+displacement textures. This example packs occlusion, roughness and
+metalness into one RGB texel.
+
+```kd
+pkg material
+
+import std.selena as film
+
+func main() -> i32 uses /io/stdout:wo {
+    let channels = [1.0f32, 0.5, 0.0]
+    let options = film.FilmOptions.{ depth: 8, data: true }
+    var map: [72]u8
+    let bytes = film.EncodePng(1, 1, options, channels[..], map[..])
+    guard bytes == map.len else { return 1; }
+    println("Material map {} bytes", bytes)
+    return 0
+}
+```
+
+Data mode clamps each channel to [0, 1] and rounds directly. A value
+of 0.5 becomes 128 at 8 bits or 32,768 at 16 bits. Map a signed
+normal component `n` to `0.5 * n + 0.5` first. The fourth channel
+stays independent, even when it is zero. Channel order follows the
+same table as color images.
+
+Keep `exposure` at zero and `filmic` off. Both PNG functions return
+zero for conflicting options. Data maps omit the sRGB transfer curve
+and the three color chunks, saving 73 bytes. Select a linear texture
+format in your renderer to read these values directly.
+
+## Control highlights in color images
 
 Set `exposure` in stops. One stop doubles linear RGB. A value of −1 halves
 it. Negative channel values become zero. Alpha is independent of exposure.
@@ -81,8 +114,8 @@ For a 1200 × 1500 RGBA frame, supply 7,200,000 `f32` samples. The exact
 output sizes are 7,202,186 bytes at 8 bits and 14,402,736 bytes at
 16 bits. The encoder uses the destination for temporary scan lines.
 
-The file contains [PNG sRGB, gAMA and cHRM metadata](https://www.w3.org/TR/png-3/#11sRGB),
-a single IDAT and big-endian 16-bit samples when requested. Stored
+Color files include [PNG sRGB, gAMA and cHRM metadata](https://www.w3.org/TR/png-3/#11sRGB).
+Both modes use one IDAT and big-endian 16-bit samples when requested. Stored
 [DEFLATE blocks](https://www.rfc-editor.org/rfc/rfc1951#section-3.2.4)
 make the output size deterministic and keep it close to the raw byte
 count. Each chunk carries a CRC-32 and the [zlib stream](https://www.rfc-editor.org/rfc/rfc1950)

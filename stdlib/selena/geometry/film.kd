@@ -5,14 +5,16 @@ import (
     std.wire
 )
 
-// Source pixels are scene-linear RGB or straight RGBA, in Rec.709
-// primaries. Reverse reads BGR or ABGR in the same order as EncodeExr.
+// Source pixels are scene-linear Rec.709 RGB or straight RGBA.
+// Reverse reads BGR or ABGR in the same order as EncodeExr.
+// Data maps store normalized channels without a display transform.
 struct FilmOptions {
     depth: usize,
     alpha: bool,
     exposure: f64,
     filmic: bool,
     reverse: bool,
+    data: bool,
 }
 
 struct filmPlan {
@@ -28,6 +30,9 @@ const (
 )
 
 func filmLayout(width: usize, height: usize, o: FilmOptions) -> filmPlan {
+    if o.data && (o.filmic || o.exposure != 0.0) {
+        return filmPlan.{  }
+    }
     guard width > 0 && width <= 0x7fffffff && height > 0 && height <= 0x7fffffff && (o.depth == 8 || o.depth == 16) && numeric.IsFiniteF64(o.exposure) else {
         return filmPlan.{  }
     }
@@ -48,8 +53,13 @@ func filmLayout(width: usize, height: usize, o: FilmOptions) -> filmPlan {
     if stream > 0x7fffffff {
         return filmPlan.{  }
     }
-    // Signature and framing for IHDR, gAMA, cHRM, sRGB, IDAT and IEND.
-    return filmPlan.{ size: 130 + stream, channels: channels, raw: raw, stream: stream }
+    // Signature, IHDR, IDAT framing and IEND take 57 bytes. Only
+    // display images add gAMA, cHRM and sRGB.
+    var size = 57 + stream
+    if !o.data {
+        size += 16 + 44 + 13
+    }
+    return filmPlan.{ size: size, channels: channels, raw: raw, stream: stream }
 }
 
 // Exact destination capacity in bytes. Zero means unsupported settings.
@@ -86,7 +96,10 @@ func filmStore(mut data: []mut u8, offset: usize, value: f64, step: usize) {
 func filmRows(width: usize, height: usize, o: FilmOptions, channels: usize, pixels: []f32, mut data: []mut u8) {
     // All nonzero finite f32 values already quantize to the same
     // endpoints beyond this range. Keep the gain finite for any EV.
-    let gain = numeric.Exp2F64(math.max(-256.0, math.min(256.0, o.exposure)))
+    var gain = 1.0
+    if o.exposure != 0.0 {
+        gain = numeric.Exp2F64(math.max(-256.0, math.min(256.0, o.exposure)))
+    }
     let step = o.depth / 8
     let last = channels - 1
     let red = if o.reverse {
@@ -133,9 +146,14 @@ func filmRows(width: usize, height: usize, o: FilmOptions, channels: usize, pixe
                 g = math.min(1.0, g)
                 b = math.min(1.0, b)
             }
-            filmStore(data, j, filmSrgb(r), step)
-            filmStore(data, j + step, filmSrgb(g), step)
-            filmStore(data, j + 2 * step, filmSrgb(b), step)
+            if !o.data {
+                r = filmSrgb(r)
+                g = filmSrgb(g)
+                b = filmSrgb(b)
+            }
+            filmStore(data, j, r, step)
+            filmStore(data, j + step, g, step)
+            filmStore(data, j + 2 * step, b, step)
             if o.alpha {
                 let a = math.max(0.0, math.min(1.0, pixels[i + alpha] as f64))
                 filmStore(data, j + 3 * step, a, step)
@@ -175,6 +193,9 @@ func filmHeader(w: &mut wire.ByteWriter, width: usize, height: usize, o: FilmOpt
     wire.WriteU8(w, 0)
     wire.WriteU8(w, 0)
     filmEnd(w, header)
+    if o.data {
+        return
+    }
     // PNG 3, table 17. Supply matching fallback data for older readers.
     let gamma = filmBegin(w, "gAMA", 4)
     wire.WriteU32BE(w, 45455)
