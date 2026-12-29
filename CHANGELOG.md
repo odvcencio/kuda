@@ -81,6 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda test --changed` runs a test again when a constant or a package variable that it reaches changes. It skipped the test: after a change of `B` in `const C: usize = 1 + A * B`, `--changed` printed `selected=0 skipped=1` while plain `kuda test` failed. The reference walk read nothing of a constant or variable with a value.
+- `kuda test --changed` and `kuda test --fn` follow a function that is used as a value: `var op: func(usize) -> usize = twice`, `apply(half, 8)`, `let f = half`. Only a call counted before.
+- `kuda test` no longer stops with `KD2415 ... the syntax at 'Name'` when a test reaches a package variable without a value that stands before `func Name(...)`, such as `var n: usize` and then a function. `kuda check` and `kuda run` accepted the same file.
 - A constant computes floats as a function body does. `const A: f64 = 1.5 * 3.0` is 4.5; the self-hosted compiler refused it with `KD2415`. Without a type the compiler dropped the fractions without a message: `const A = 1.5 * 3.0` was 3 and `const T = 2 * 1.5` was 2. A comparison of floats in a constant compared the whole parts, so `1.5 < 1.7` was false and `2.5 == 2.9` was true.
 - A constant accepts a cast: `const G = (N + 1) as u8`, `const H: f64 = N as f64`. The compiler stopped with `KD2002 undefined name: as`.
 - `const N: usize = @sizeof(u64)` is 8. It was 0 without a message.
