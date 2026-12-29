@@ -1,0 +1,219 @@
+#!/usr/bin/env -S kuda run
+
+// Regression tests for freestanding wasm32 record methods (field, index,
+// deref, and temp receivers), borrowed field/index call arguments, aliasing
+// rejection, indexed `for i, b in slice/array` loops, and std.math linking.
+var outBuf: [65536]u8
+
+var outLen: usize
+
+var passed: usize
+
+var failed: usize
+
+func runCmd(bin: str, args: []str) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, b"", outBuf, &mut outLen, 60000)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func save(path: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(path)
+    let fd = fs.open_rw(path)
+    if fd.err != 0 {
+        return false
+    }
+    let w = fs.pwrite(fd.val, 0, data.bytes())
+    fs.close(fd.val)
+    return w.err == 0 && w.val == data.len
+}
+
+func check(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}: [{}]", what, outText())
+}
+
+func makePath(root: str, mut dst: []mut u8, name: str) -> str {
+    var k: usize = 0
+    for i in 0..root.len {
+        dst[k] = root[i]
+        k += 1
+    }
+    dst[k] = 47u8
+    k += 1
+    for i in 0..name.len {
+        dst[k] = name[i]
+        k += 1
+    }
+    return dst[0..k].as_str()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_wasm_methods path-to-compiler")
+        return 2
+    }
+    let compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-wasm-methods.XXXXXXXX"]
+    if runCmd("/usr/bin/mktemp", mk) != 0 || outLen < 2 {
+        eprintln("FAIL mktemp")
+        return 1
+    }
+    let dir = str.slice(outText(), 0, outLen - 1)
+    var dirCopy: [256]u8
+    for i in 0..dir.len {
+        dirCopy[i] = dir[i]
+    }
+    let root = dirCopy[0..dir.len].as_str()
+    var pathA: [320]u8
+    var pathB: [320]u8
+    // 1. Positive: field/index/temp receivers, &s.field/&mut s.field args,
+    // indexed for-in loops on slice & array, and math.sin/math.cos linking.
+    let okSrc = makePath(root, pathA, "ok.kd")
+    let okWasm = makePath(root, pathB, "ok.wasm")
+    let okCode = """
+        pkg okwasm
+
+        struct Inner {
+            val: i32,
+        }
+
+        func (r: &Inner) Read() -> i32 {
+            return r.val
+        }
+
+        func (r: Inner) Val() -> i32 {
+            return r.val
+        }
+
+        func (r: &mut Inner) Add(delta: i32) {
+            r.val += delta
+        }
+
+        struct Outer {
+            inner: Inner,
+            extra: i32,
+        }
+
+        func makeInner(v: i32) -> Inner {
+            return Inner.{ val: v }
+        }
+
+        func bumpRef(r: &mut Inner, d: i32) {
+            r.val += d
+        }
+
+        func readRef(r: &Inner) -> i32 {
+            return r.val
+        }
+
+        func copyBytes(mut dst: []mut u8, off: usize, src: []u8) {
+            for i, b in src {
+                dst[off + i] = b
+            }
+        }
+
+        @export("test_methods")
+        func TestMethods(seed: i32) -> i32 {
+            var o = Outer.{ inner: Inner.{ val: seed }, extra: 3 }
+            o.inner.Add(4)
+            bumpRef(&mut o.inner, 2)
+            let fromField = o.inner.Read() + o.inner.Val() + readRef(&o.inner)
+            var arr: [3]Inner = [Inner.{ val: 1 }, Inner.{ val: 5 }, Inner.{ val: 9 }]
+            arr[1].Add(10)
+            bumpRef(&mut arr[2], 1)
+            let fromArr = arr[1].Read() + arr[2].Read()
+            let fromTemp = makeInner(7).Read() + makeInner(11).Val()
+            var sumIdx: i32 = 0
+            for i, item in arr {
+                sumIdx += (i as i32) * 10 + item.val
+            }
+            return fromField + fromArr + fromTemp + sumIdx + o.extra
+        }
+
+        @export("test_copy_bytes")
+        func TestCopyBytes() -> i32 {
+            var dst: [8]u8
+            let src: [4]u8 = [10u8, 20u8, 30u8, 40u8]
+            copyBytes(dst[..], 2, src[..])
+            var acc: i32 = 0
+            for i, b in dst[..] {
+                acc += (i as i32) + (b as i32)
+            }
+            return acc
+        }
+
+        @export("test_math")
+        func TestMath(x: f64) -> f64 {
+            let s = math.sin(x)
+            let c = math.cos(x)
+            return s * s + c * c
+        }
+        """
+    let buildOk: [4]str = ["build", "--target=wasm32", okSrc, okWasm]
+    check("wasm32 builds field/index/temp methods, indexed for-in, and math", save(okSrc, okCode) && runCmd(compiler, buildOk) == 0)
+    let nodeJS = "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));if(WebAssembly.Module.imports(m).length!==0){console.error('unexpected imports');process.exit(2);}const e=new WebAssembly.Instance(m,{}).exports;const tm=e.TestMethods(10);const tc=e.TestCopyBytes();const tma=e.TestMath(0.7);if(tm!==48+25+18+56+3||tc!==128||Math.abs(tma-1.0)>1e-9){console.error({tm,tc,tma,keys:Object.keys(e)});process.exit(1);}"
+    let nodeArgs: [4]str = ["node", "-e", nodeJS, okWasm]
+    check("wasm32 executes with zero imports and exact values", runCmd("/usr/bin/env", nodeArgs) == 0)
+    // 2. Negative: mutable method on temporary receiver must fail closed.
+    let badTempSrc = makePath(root, pathA, "bad_temp.kd")
+    let badTempWasm = makePath(root, pathB, "bad_temp.wasm")
+    let badTempCode = """
+        pkg badtemp
+        struct Inner { val: i32 }
+        func (r: &mut Inner) Add(d: i32) { r.val += d }
+        func makeInner(v: i32) -> Inner { return Inner.{ val: v } }
+        @export("bad")
+        func Bad() { makeInner(1).Add(2) }
+        """
+    let buildBadTemp: [4]str = ["build", "--target=wasm32", badTempSrc, badTempWasm]
+    check("wasm32 refuses mutable method on temporary receiver", save(badTempSrc, badTempCode) && runCmd(compiler, buildBadTemp) != 0)
+    // 3. Negative: mutable method on immutable field receiver must fail closed.
+    let badImmSrc = makePath(root, pathA, "bad_imm.kd")
+    let badImmWasm = makePath(root, pathB, "bad_imm.wasm")
+    let badImmCode = """
+        pkg badimm
+        struct Inner { val: i32 }
+        func (r: &mut Inner) Add(d: i32) { r.val += d }
+        struct Outer { inner: Inner }
+        @export("bad")
+        func Bad(o: &Outer) { o.inner.Add(2) }
+        """
+    let buildBadImm: [4]str = ["build", "--target=wasm32", badImmSrc, badImmWasm]
+    check("wasm32 refuses mutable method on immutable field receiver", save(badImmSrc, badImmCode) && runCmd(compiler, buildBadImm) != 0)
+    // 4. Negative: overlapping field receiver + parent mutable borrow must fail closed.
+    let badAliasSrc = makePath(root, pathA, "bad_alias.kd")
+    let badAliasWasm = makePath(root, pathB, "bad_alias.wasm")
+    let badAliasCode = """
+        pkg badalias
+        struct Inner { val: i32 }
+        struct Outer { inner: Inner }
+        func (r: &mut Inner) BumpWith(o: &mut Outer) { r.val += o.inner.val }
+        @export("bad")
+        func Bad() {
+            var o = Outer.{ inner: Inner.{ val: 1 } }
+            o.inner.BumpWith(&mut o)
+        }
+        """
+    let buildBadAlias: [4]str = ["build", "--target=wasm32", badAliasSrc, badAliasWasm]
+    check("wasm32 refuses overlapping field receiver and parent &mut alias", save(badAliasSrc, badAliasCode) && runCmd(compiler, buildBadAlias) != 0)
+    let cleanup: [3]str = ["-rf", "--", root]
+    runCmd("/bin/rm", cleanup)
+    println("wasm_methods: {} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

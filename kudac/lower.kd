@@ -1899,24 +1899,35 @@ func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, na
         let param = mir_fn_param(fi, 0)
         let target = mir_loc_ty(param)
         let t = mir_ex_ty(obj)
-        if mir_ty_kind(lw_receiver_type(t)) != IR_TY_STRUCT || (mir_expr_kind(obj) != IR_EXPR_LOCAL && mir_expr_kind(obj) != IR_EXPR_GLOBAL) {
-            return lw_bad_at(lw_start[name], "a method needs a local or global record")
+        let ok = mir_expr_kind(obj)
+        if mir_ty_kind(lw_receiver_type(t)) != IR_TY_STRUCT {
+            return lw_bad_at(lw_start[name], "a method needs a record receiver")
         }
-        var arg = obj
-        if mir_ty_kind(target) == IR_TY_REF {
-            if lw_mutable[param] && !lw_writable(obj) {
+        var recv = obj
+        if ok != IR_EXPR_LOCAL && ok != IR_EXPR_GLOBAL && ok != IR_EXPR_FIELD && ok != IR_EXPR_INDEX && ok != IR_EXPR_DEREF {
+            if mir_ty_kind(target) == IR_TY_REF && lw_mutable[param] {
                 return lw_bad_at(lw_start[name], "mutable receiver needs writable storage")
             }
             if mir_ty_kind(t) != IR_TY_REF {
-                arg = mir_expr_node(IR_EXPR_BORROW, target, obj, 0)
+                recv = lw_temp(t, obj)
             }
-            if mir_expr_kind(obj) == IR_EXPR_LOCAL {
-                ref_roots[0] = mir_expr_lhs(obj)
+        }
+        var arg = recv
+        if mir_ty_kind(target) == IR_TY_REF {
+            if lw_mutable[param] && !lw_writable(recv) {
+                return lw_bad_at(lw_start[name], "mutable receiver needs writable storage")
+            }
+            if mir_ty_kind(t) != IR_TY_REF {
+                arg = mir_expr_node(IR_EXPR_BORROW, target, recv, 0)
+            }
+            let root = lw_receiver_root(recv)
+            if root != IR_NONE {
+                ref_roots[0] = root
                 ref_muts[0] = lw_mutable[param]
                 ref_cnt = 1
             }
         } else if mir_ty_kind(t) == IR_TY_REF {
-            arg = mir_expr_node(IR_EXPR_DEREF, target, obj, 0)
+            arg = mir_expr_node(IR_EXPR_DEREF, target, recv, 0)
         }
         lw_args[base] = arg
         count = 1
@@ -1934,10 +1945,10 @@ func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, na
             if lw_wasm_records && fi < g_ir_fn_count && mir_ty_kind(pt) == IR_TY_REF && mir_ty_kind(mir_ty_elem(pt)) == IR_TY_STRUCT {
                 arg = lw_wasm_call_arg(src, ch, mir_fn_param(fi, count), depth + 1)
                 var root: u32 = IR_NONE
-                if mir_expr_kind(arg) == IR_EXPR_BORROW && mir_expr_kind(mir_expr_lhs(arg)) == IR_EXPR_LOCAL {
-                    root = mir_expr_lhs(mir_expr_lhs(arg))
-                } else if mir_expr_kind(arg) == IR_EXPR_LOCAL {
-                    root = mir_expr_lhs(arg)
+                if mir_expr_kind(arg) == IR_EXPR_BORROW {
+                    root = lw_receiver_root(mir_expr_lhs(arg))
+                } else {
+                    root = lw_receiver_root(arg)
                 }
                 let pmut = lw_mutable[mir_fn_param(fi, count)]
                 if root != IR_NONE {
@@ -2639,7 +2650,15 @@ func lw_loop(src: []u8, n: u32, depth: u32) {
     var prep: u32 = IR_NONE
     let item: u32 = lw_next[lw_first[n]]
     let is_for = (cst_sym[n] as u32) == lw_s_for_stmt
-    let iter = lw_next[lw_next[item]]
+    var val_item = item
+    var idx_item: u32 = 0
+    var in_tok = lw_next[item]
+    if is_for && lw_eq(src, in_tok, ",") {
+        idx_item = item
+        val_item = lw_next[in_tok]
+        in_tok = lw_next[val_item]
+    }
+    let iter = lw_next[in_tok]
     var binding = IR_NONE
     var slots = false
     let unpack = lw_native && (cst_sym[item] as u32) == lw_s_tuple_bind
@@ -2712,7 +2731,11 @@ func lw_loop(src: []u8, n: u32, depth: u32) {
         }
         lw_unpack(src, item, binding)
     } else if binding != IR_NONE {
-        let id = lw_local(src, item, mir_ex_ty(binding), 0u8)
+        if idx_item != 0 {
+            let idx_id = lw_local(src, idx_item, IR_TY_U64, 0u8)
+            lw_simple(IR_STMT_LET, idx_id, lw_step)
+        }
+        let id = lw_local(src, val_item, mir_ex_ty(binding), 0u8)
         lw_simple(IR_STMT_LET, id, binding)
     }
     lw_block(src, lw_last[n], IR_NONE, depth + 1)
@@ -2729,6 +2752,17 @@ func lw_zero_block(t: u32) -> bool {
 }
 
 // Check the owner before replacing a slice expression with a temporary.
+func lw_receiver_root(ex: u32) -> u32 {
+    var base = ex
+    while mir_expr_kind(base) == IR_EXPR_FIELD || mir_expr_kind(base) == IR_EXPR_INDEX || mir_expr_kind(base) == IR_EXPR_DEREF || mir_expr_kind(base) == IR_EXPR_BORROW {
+        base = mir_expr_lhs(base)
+    }
+    if mir_expr_kind(base) == IR_EXPR_LOCAL {
+        return mir_expr_lhs(base)
+    }
+    return IR_NONE
+}
+
 func lw_writable(ex: u32) -> bool {
     var base = ex
     while mir_expr_kind(base) == IR_EXPR_SLICE || mir_expr_kind(base) == IR_EXPR_FIELD || (lw_wasm_records && (mir_expr_kind(base) == IR_EXPR_INDEX || mir_expr_kind(base) == IR_EXPR_DEREF)) {
@@ -4489,15 +4523,16 @@ func lw_wasm_call_arg(src: []u8, n: u32, param: u32, depth: u32) -> u32 {
         let op: u32 = first
         let operand: u32 = lw_next[op]
         let local_expr: u32 = lw_expr(src, lw_last[n], IR_NONE, depth)
-        if mir_expr_kind(local_expr) != IR_EXPR_LOCAL || mir_ex_ty(local_expr) != mir_ty_elem(pt) {
+        let kind = mir_expr_kind(local_expr)
+        if (kind != IR_EXPR_LOCAL && kind != IR_EXPR_FIELD && kind != IR_EXPR_INDEX && kind != IR_EXPR_DEREF) || mir_ex_ty(local_expr) != mir_ty_elem(pt) {
             return lw_bad()
         }
-        let local: u32 = mir_expr_lhs(local_expr)
+        let can_write = lw_writable(local_expr)
         if mutable_param {
-            if !lw_eq(src, op, "&") || !lw_eq(src, operand, "mut") || !lw_mutable[local] {
+            if !lw_eq(src, op, "&") || !lw_eq(src, operand, "mut") || !can_write {
                 return lw_bad()
             }
-        } else if !lw_eq(src, op, "&") || (lw_eq(src, operand, "mut") && !lw_mutable[local]) {
+        } else if !lw_eq(src, op, "&") || (lw_eq(src, operand, "mut") && !can_write) {
             return lw_bad()
         }
         return mir_expr_node(IR_EXPR_BORROW, pt, local_expr, 0)
