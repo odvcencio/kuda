@@ -1,0 +1,294 @@
+pkg main
+
+// build --io=uring. The tasks of a program do their network and file
+// operations through io_uring, one ring for each worker. runtime/uring.kd
+// holds the scheduler and runtime/uring_files.kd the file operations. This
+// file loads them, emits their machine operations and collects which
+// operations of a ring the program can reach.
+//
+// The rings exist before a seal applies. The filter therefore needs no
+// io_uring_setup, and a sealed program cannot make a ring of its own.
+var ringing: bool
+
+// Declarations in the units up to this one replace those with the same name
+// in the rest of the runtime.
+var ringUnit: usize
+
+var ringMask: usize
+
+var ringMaskAt: usize
+
+// The names of system calls depend on this flag, and another flag before it
+// can hold such a name. So look for it first. The last one counts.
+func ringAsked() {
+    for i in 2..os.argc() {
+        if os.argv(i) == "--io=uring" {
+            ringing = true
+        } else if os.argv(i) == "--io=poll" {
+            ringing = false
+        }
+    }
+}
+
+func ringOption(s: str) -> bool uses /io/stderr:wo {
+    if s == "--io=uring" || s == "--io=poll" {
+        return true
+    }
+    eprintln("unknown option {} (expected --io=poll or --io=uring)", s)
+    return false
+}
+
+// Returns false after reporting a usage error.
+func ringReady() -> bool uses /io/stderr:wo {
+    if !ringing {
+        return true
+    }
+    if !optionReady("--io=uring") {
+        return false
+    }
+    if arm64 {
+        eprintln("--io=uring supports linux/amd64 only")
+        return false
+    }
+    if taping {
+        eprintln("--io=uring cannot be combined with --tape: results arrive in shared memory, and a tape holds the results of system calls")
+        return false
+    }
+    return true
+}
+
+func ringUnits() {
+    if ringing {
+        unpack("--uring")
+        ringUnit = unitCount
+    }
+}
+
+func ringReplaces(prior: usize, name: usize) -> bool {
+    return ringing && tokens[decls[prior].name].unit <= ringUnit && tokens[name].unit > ringUnit
+}
+
+func ringCallName(n: usize) -> str {
+    if !ringing {
+        return ""
+    }
+    if n == 327 {
+        return "preadv2"
+    }
+    if n == 426 {
+        return "io_uring_enter"
+    }
+    if n == 427 {
+        return "io_uring_register"
+    }
+    return ""
+}
+
+// Emitted before the seal. The functions of the scheduler compare rsp with
+// the limit of the active worker. This one has no limit.
+func prepareRings() {
+    if !ringing || !parallel {
+        return
+    }
+    if sealing {
+        // Post-seal worker fallback (ringEnable failure on w > 0) may call
+        // close (3) and munmap (11) through dropRingOnly.
+        recordCall(3)
+        recordCall(11)
+    }
+    raw(b"\x41\xbf")
+    int32(reserve(32))
+    scheduler("Rings")
+}
+
+// The operations that the emitted code uses. The kernel gets this list.
+func finishRings() {
+    if ringMaskAt != 0 {
+        patch(ringMaskAt, ringMask, 8)
+    }
+}
+
+func ringNote() uses /io/stderr:wo {
+    if ringing && !parallel {
+        eprintln("note: --io=uring changes nothing in this program: it uses no par, chan, alt or net")
+    }
+}
+
+// The number of a ring operation and the system call that does the same.
+struct RingOp {
+    name: str,
+    number: usize,
+    call: usize,
+    title: str,
+}
+
+func ringOp(name: str) -> RingOp {
+    if name == "opSync" {
+        return RingOp.{ name: name, number: 3, call: 74, title: "fsync" }
+    }
+    if name == "opPoll" {
+        return RingOp.{ name: name, number: 6, call: 271, title: "poll" }
+    }
+    if name == "opAccept" {
+        return RingOp.{ name: name, number: 13, call: 288, title: "accept" }
+    }
+    if name == "opCancel" {
+        return RingOp.{ name: name, number: 14, call: 426, title: "cancel" }
+    }
+    if name == "opRead" {
+        return RingOp.{ name: name, number: 22, call: 17, title: "read" }
+    }
+    // The bell of a worker is an eventfd. The plain call is a read.
+    if name == "opBell" {
+        return RingOp.{ name: name, number: 22, call: 0, title: "read" }
+    }
+    if name == "opSend" {
+        return RingOp.{ name: name, number: 26, call: 44, title: "send" }
+    }
+    if name == "opReceive" {
+        return RingOp.{ name: name, number: 27, call: 45, title: "recv" }
+    }
+    return RingOp.{ name: "", number: 0, call: 0, title: "" }
+}
+
+func ringTitle(n: usize) -> str {
+    let names: [7]str = ["opSync", "opPoll", "opAccept", "opCancel", "opRead", "opSend", "opReceive"]
+    for name in names {
+        let op = ringOp(name)
+        if op.number == n {
+            return op.title
+        }
+    }
+    return ""
+}
+
+// A field of the seal manifest.
+func ringManifest() {
+    if !ringing {
+        return
+    }
+    appendText(",\n  \"ring_operations\": [")
+    var more = false
+    for n in 0..64 {
+        if ((ringMask >> n) & 1) == 0 {
+            continue
+        }
+        if more {
+            appendText(", ")
+        }
+        more = true
+        appendQuoted(ringTitle(n))
+    }
+    appendText("]")
+}
+
+// rax holds the slot of a task. Put the end of its stack less below there.
+// The program finds out at its start where the stacks are.
+func ringStack(below: usize) {
+    raw(b"\x48\xc1\xe0\x14\x48\x03\x04\x25")
+    int32(decls[lookup(netNS, "stacks")].address)
+    raw(b"\x48\x2d")
+    int32(below)
+}
+
+// The operations that runtime/uring.kd declares. r11 points at the result and
+// the parameters.
+func ringFunction(f: usize, name: str) -> bool {
+    if !ringing {
+        return false
+    }
+    let op = ringOp(name)
+    if op.name != "" {
+        if denied[op.call] {
+            imm(0)
+        } else {
+            ringMask |= 1 << op.number
+            imm(op.number)
+        }
+        settle()
+    } else if name == "ringOps" {
+        raw(b"\x48\xb8")
+        ringMaskAt = pc
+        int64(0)
+    } else if name == "cycles" {
+        raw(b"\x0f\x31\x48\xc1\xe2\x20\x48\x09\xd0")
+    } else if name == "stackBytes" {
+        imm(FiberSize)
+        settle()
+    } else if name == "newFrame" {
+        raw(b"\x49\x8b\x43\x08")
+        ringStack(16)
+        raw(b"\x49\x8b\x4b\x10\x48\x89\x08\x49\x8b\x4b\x18\x48\x89\x48\x08")
+    } else if name == "restore" {
+        // Store the disk budget and the end of the stack in the worker.
+        raw(b"\x49\x8b\x43\x08\x49\x89\x47\x10\x49\x8b\x03")
+        test()
+        let first = jump(4)
+        ringStack(FiberSize - 16384)
+        here(first)
+        raw(b"\x49\x89\x47\x08")
+        return true
+    } else if name == "words" || name == "halves" {
+        raw(b"\x49\x8b\x43\x18\x49\x89\x43\x08\x49\x8b\x43\x10")
+    } else {
+        let early = earlyCall(name)
+        if early != 0 {
+            // Before the seal, so not in its list.
+            systemArguments(f)
+            setupCall(early)
+        } else if name == "ringEnable" || name == "ringEnter" {
+            systemArguments(f)
+            if name == "ringEnter" {
+                kernelCall(426)
+            } else {
+                kernelCall(427)
+            }
+        } else {
+            return false
+        }
+        raw(b"\x4c\x8b\x5d\xf8")
+    }
+    raw(b"\x49\x89\x03")
+    return true
+}
+
+func earlyCall(name: str) -> usize {
+    if name == "ringSetup" {
+        return 425
+    }
+    if name == "ringRestrict" {
+        return 427
+    }
+    if name == "ringProbe" {
+        return 426
+    }
+    if name == "ringDrop" {
+        return 3
+    }
+    if name == "mapPages" {
+        return 9
+    }
+    if name == "unmapPages" {
+        return 11
+    }
+    if name == "advisePages" {
+        return 28
+    }
+    return 0
+}
+
+// The operations that runtime/uring_files.kd declares. The block of the
+// caller has the layout of the function in the scheduler. A program without
+// tasks has no ring.
+func ringFile(name: str) -> bool {
+    if !ringing || (name != "FileRing" && name != "FileRead" && name != "FileSync") {
+        return false
+    }
+    if !parallel {
+        raw(b"\x31\xc0\x49\x89\x03")
+        return true
+    }
+    raw(b"\x4c\x89\xdf")
+    callFunction(routine(netNS, name))
+    return true
+}

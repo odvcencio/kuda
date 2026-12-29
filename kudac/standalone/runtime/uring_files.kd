@@ -1,0 +1,73 @@
+pkg system
+
+// Part of --io=uring builds only. These functions replace those with the same
+// names in system.kd. While a task waits for the disk, its worker runs the
+// other tasks. A program without tasks has no ring and makes the plain calls.
+//
+// Writes stay plain calls. They copy to memory, and fsync waits for the disk.
+// The kernel hands a write from a ring to a thread of its own, which made
+// 4 KiB writes to ext4 ten to thirty times slower.
+extern "linux" func FileRing() -> i64;
+
+extern "linux" func FileRead(fd: i32, at: usize, size: usize, offset: usize) -> i64;
+
+extern "linux" func FileSync(fd: i32) -> i64;
+
+func fs_pread(fd: i32, off: u64, mut data: []mut u8) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let p = (&data[0]) as usize
+    if FileRing() != 0 {
+        // Bytes that are in memory need no ring. RWF_NOWAIT reads only those,
+        // and it finds a descriptor that has no offsets, such as a pipe.
+        var part: [2]usize
+        part[0] = p
+        part[1] = data.len
+        let n = sys(327, fd as usize, (&part) as usize, 1, off as usize, 0, 8)
+        if n == 0 || n == (data.len as i64) {
+            return n as usize
+        }
+        if n > 0 || n == -11 {
+            var got: usize = 0
+            if n > 0 {
+                got = n as usize
+            }
+            let more = FileRead(fd, p + got, data.len - got, (off as usize) + got)
+            if more >= 0 {
+                return got + (more as usize)
+            }
+            if got > 0 {
+                return got
+            }
+            if more != -38 {
+                fail(0 - more) as i32
+            }
+        }
+        // The plain call reports any other error, and it reads a file whose
+        // file system has no RWF_NOWAIT.
+    }
+    var n = sys(17, fd as usize, p, data.len, off as usize, 0, 0)
+    while n == -4 {
+        n = sys(17, fd as usize, p, data.len, off as usize, 0, 0)
+    }
+    if n < 0 {
+        fail(0 - n) as i32
+    }
+    return n as usize
+}
+
+func fs_fsync(fd: i32) -> !void {
+    if FileRing() != 0 {
+        let rc = FileSync(fd)
+        if rc != -38 {
+            check(rc)?
+            return
+        }
+    }
+    var rc = sys(74, fd as usize, 0, 0, 0, 0, 0)
+    while rc == -4 {
+        rc = sys(74, fd as usize, 0, 0, 0, 0, 0)
+    }
+    check(rc)?
+}

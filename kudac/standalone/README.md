@@ -1078,6 +1078,8 @@ line:
   `not restricted`.
 - `system_calls` is the complete list in the filter, in numeric order.
 - `seal_deny` has the calls named with `--seal-deny`.
+- `ring_operations` is there only with `--io=uring` and has the operations that
+  the rings of the program accept.
 
 The manifest describes the program. The program does not read it, and editing
 it changes nothing. The program file holds the same text in an ELF section named
@@ -2188,7 +2190,7 @@ The build stops with a message that names the feature and the platform:
 | Feature | Message |
 | --- | --- |
 | `par`, `chan`, `alt`, `net` in code that `main` can reach | `app/main.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on darwin/arm64` |
-| `--seal`, `--tape`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
+| `--seal`, `--tape`, `--io=uring`, `--instrument=counts` | `--seal is not supported on darwin/arm64` |
 | `--facts` and `kuda facts` | Supported on `darwin/arm64`; reports imported `libSystem` functions in place of Linux system calls |
 | Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
@@ -3492,9 +3494,134 @@ holds an enum. Linux error numbers are far below this range.
 `kuda test` prints the code of a typed error as a number:
 `test returned error 1097465857`.
 
+## Serve many connections with io_uring
+
+`build --io=uring` makes a Linux/amd64 program whose tasks read, write and
+accept connections, and wait for the disk, through io_uring. That is the
+interface of Linux on which a program hands over many operations with one
+system call. The source stays the same:
+
+```sh
+./bin/kuda build --io=uring -o ./server server.kd
+```
+
+Without the flag, or with `--io=poll`, a build is what it was before.
+
+It helps a server that has one task for each connection and many of them.
+Measured on one x86-64 machine with Linux 6.18, over 127.0.0.1, with the load
+generator on the same machine. Each number is the median of five runs. The
+echo server sends back 64 bytes, and DeltaDB answers over the Redis protocol
+with 16 sessions:
+
+| Server and connections | Without the flag | With `--io=uring` | System calls for each request |
+|---|---|---|---|
+| Echo, one thread, 64 | 245,000 requests/s | 331,000 | 3.9 and 0.04 |
+| Echo, two threads, 64 | 293,000 | 543,000 | 4.4 and 0.1 |
+| Echo, one thread, 1 | 18,200 | 18,400 | 4.1 and 2.0 |
+| Echo, one thread, 1,024 tasks | cannot run: 128 tasks | 299,000 | 0.06 |
+| The same with `net.poll` in eight tasks | 311,000 | 325,000 | 2.2 and 2.1 |
+| DeltaDB `PING`, 16 | 176,000 | 262,000 | 9.1 and 2.0 |
+| DeltaDB `GET`, 16 | 160,000 | 233,000 | 8.9 and 1.1 |
+| DeltaDB `SET`, 16 | 317 | 304 | 29 and 9.3 |
+
+One connection gains nothing, and neither does work that waits for one disk
+flush after the other, such as `SET`. Tasks that flush files of their own no
+longer wait for each other: 16 tasks with 20 flushes each on four threads took
+123 ms, not 477 ms.
+
+### What goes through a ring
+
+Each thread of the program has its own ring. A task that reads from a
+connection leaves an entry in the ring and waits, and the thread runs its
+other tasks. When none of them can run, one `io_uring_enter` hands over all
+entries and waits for the first result.
+
+| Operation | With `--io=uring` |
+|---|---|
+| `net.read`, `net.write`, `net.accept` and their forms with a time limit | An operation of the ring. In a task that has called `net.poll`, a plain call first, because the descriptor is ready |
+| `net.dial`, `net.udp_recv_from` | The wait is an operation of the ring (`ppoll` under a descriptor lease via `fdWait`) |
+| `net.poll` | `ppoll`, which also watches the ring |
+| `fs.pread` | A plain call for bytes in memory, the ring for the disk |
+| `fs.fsync`, `fs.sync_dir` | An operation of the ring |
+| `fs.pwrite`, `fs.append` and all others | Plain calls. The kernel hands a write from a ring to a thread of its own, and 4 KiB writes to ext4 took 10 to 30 times longer |
+
+A file operation is a plain call if the thread has no other task that could
+run in the meantime. A program without `par`, `chan`, `alt` and `net` has no
+rings, and the build prints a note.
+
+### What else differs from a build without the flag
+
+- 4,096 tasks can exist at the same time, not 128. Their stacks reserve 4 GiB
+  of addresses, and only the pages that a task touches need memory. Under
+  `ulimit -v` the program goes on with fewer tasks.
+- `net.listen` asks for a queue of 4,096 connections, not 128. The kernel
+  lowers that to `net.core.somaxconn`.
+- `net.close` ends matching ring operations with error 9 and `net.poll` waits
+  with `POLLNVAL`, waiting until active descriptor leases and cross-worker
+  waiters finish before recycling the number.
+- After a program ends, the kernel needs some milliseconds to free its ports.
+  `net.listen` therefore tries for 100 ms before it reports error 98 (address
+  in use).
+- A channel gives an item to the task that has waited longest, if that task
+  runs on the same thread or has waited for about a millisecond. Without the
+  flag, a task can wait much longer than others.
+- Each thread needs one more file descriptor.
+
+### When the kernel gives no rings
+
+The program needs Linux 6.1 or later. It tries at its start, before `main`. If
+the kernel is older, if `kernel.io_uring_disabled` is set, if a filter forbids
+the calls (many containers do that), or if no file descriptor is left, the
+program waits with `ppoll` and makes the calls of a build without the flag. The
+results are the same, and the points of the list above hold too, except that
+the port is free at once. The program prints nothing about this. To see
+whether a running program has rings, look at its open files:
+
+```sh
+ls -l /proc/<pid>/fd | grep io_uring
+```
+
+### With a seal, a tape and other platforms
+
+- `--seal`: the program makes its rings before the seal applies, so the filter
+  allows `io_uring_enter` and `io_uring_register` but not `io_uring_setup`. A
+  filter does not see the operations of a ring. So each ring has a list of the
+  operations that the code can reach, and the kernel refuses all others with
+  error 13. The manifest has this list as `ring_operations`. `--seal-deny`
+  with the name of a call, for example `accept4`, also denies the operation of
+  the ring that does the same.
+- `--tape`: the build stops. A tape holds the result of each system call. The
+  results of a ring arrive in shared memory without a call, in an order that
+  the kernel chooses.
+- `kuda cell-run`: a sealed program with rings runs in the sandbox as others do.
+  It makes its rings there, before its seal. If the kernel refuses them, the
+  program waits with `ppoll` in the sandbox too.
+- Linux/arm64: the build stops with `--io=uring supports linux/amd64 only`,
+  because the machine code of this scheduler exists for x86-64 only. For macOS it
+  stops with `--io=uring is not supported on darwin/arm64`.
+- `kuda run`, `kuda test` and the single-file driver do not accept the flag.
+
+### Limits of this version
+
+- `net.poll` still takes at most 256 descriptors, and a program that uses it
+  for its connections gains little. Write one task for each connection.
+- A task that computes without waiting keeps its thread, as before.
+
+To test programs built with the flag, run this suite. It compares each program
+without the flag, with rings, and with rings that the kernel refuses. The
+second command tests the language server and the agent server in a compiler
+that is itself built with the flag. They read standard input and have no
+tasks, so they have no rings.
+
+```sh
+./bin/kuda run scripts/test_kudac_uring.kd -- ./bin/kuda
+./bin/kuda run scripts/test_kudac_native_serve.kd -- ./bin/kuda --io=uring
+```
+
 ## Runtime limits
 
 The native scheduler has
-128 fiber slots including the entry fiber. Buffered scalar channels
+128 fiber slots including the entry fiber, and 4,096 with `--io=uring`.
+Buffered scalar channels
 accept capacities of 1 through 256. The supported `alt` form is a single
 timeout arm.

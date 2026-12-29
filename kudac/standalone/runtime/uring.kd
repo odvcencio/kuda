@@ -1,0 +1,1763 @@
+pkg linuxrt
+
+// Part of --io=uring builds only. The compiler loads this file before
+// emit/native/linux.kd, and a declaration here replaces the one with the same
+// name there. What stays in use from linux.kd are the addresses, the sockets
+// and the calls that never wait.
+//
+// Each worker has its own ring. A task writes one entry into the ring of its
+// worker and parks. When no task is ready, the worker submits the entries of
+// all its tasks with one io_uring_enter, and the same call waits for the
+// first result. If the kernel gives no rings, the same scheduler waits with
+// ppoll, and the tasks make the calls of a build without the flag.
+const (
+    Slots: usize = 4096
+    // The end of a queue or list of slots.
+    End: u32 = 4096
+    // Entries of one net.poll.
+    Batch: usize = 256
+    // The ppoll table of one worker, in whole pages: one entry of the worker
+    // and Batch entries for each slot.
+    TableBytes: usize = 8392704
+    // Task switches between two visits to the kernel while tasks are ready.
+    Round: usize = 64
+    Entries: u32 = 512
+    // Room for the results of all tasks and as many cancels.
+    Results: u32 = 8192
+    // Buckets that count the operations in flight by descriptor.
+    Buckets: usize = 1024
+    // Lists of tasks that wait for channels, by the address of the channel.
+    Lists: usize = 64
+    // In cycles of the processor: 0.4 ms at 5 GHz, 2 ms at 1 GHz.
+    Patience: u64 = 2000000
+    // The marks of entries that belong to no task.
+    BellMark: u64 = 0x8000000000000000
+    CancelMark: u64 = 0xc000000000000000
+    // The event POLLIN in an entry for ppoll.
+    Readable: u64 = 0x100000000
+    // States of a slot. 0 is free.
+    Ready: u8 = 1
+    Joining: u8 = 2
+    // The three states that a time limit can end.
+    Moving: u8 = 3
+    Sleeping: u8 = 4
+    Polling: u8 = 5
+    Running: u8 = 6
+    // Waits for a channel.
+    Blocked: u8 = 7
+    // Waits until another worker has ended its operations on a descriptor.
+    Closing: u8 = 8
+    // Results of the kernel.
+    EINTR: i64 = -4
+    EBADF: i64 = -9
+    EAGAIN: i64 = -11
+    ENOSYS: i64 = -38
+    ETIMEDOUT: i64 = -110
+    ECANCELED: i64 = -125
+)
+
+// Numbers of ring operations. The compiler records which of them a program
+// can reach, and the kernel refuses all others on its rings. With --seal-deny
+// an operation whose system call is denied has the number 0. The program then
+// makes that call, which ends it.
+extern "linux" func opAccept() -> u64;
+
+extern "linux" func opReceive() -> u64;
+
+extern "linux" func opSend() -> u64;
+
+extern "linux" func opPoll() -> u64;
+
+extern "linux" func opCancel() -> u64;
+
+extern "linux" func opBell() -> u64;
+
+extern "linux" func opRead() -> u64;
+
+extern "linux" func opSync() -> u64;
+
+extern "linux" func ringOps() -> u64;
+
+// The cycle counter of the processor.
+extern "linux" func cycles() -> u64;
+
+// The size of the stack of one task.
+extern "linux" func stackBytes() -> usize;
+
+// Calls that only Rings makes, before a seal applies. They are not in the
+// list of the seal.
+extern "linux" func ringSetup(entries: u32, params: &mut [30]u32) -> i64;
+
+extern "linux" func ringRestrict(fd: i64, op: usize, list: &[128]u64, n: usize) -> i64;
+
+extern "linux" func ringProbe(fd: i64, submit: usize, wait: usize, flags: usize, arg: usize, size: usize) -> i64;
+
+extern "linux" func ringDrop(fd: i64) -> i64;
+
+extern "linux" func mapPages(at: usize, size: usize, protection: usize, flags: usize, fd: i64, offset: usize) -> i64;
+
+extern "linux" func unmapPages(at: usize, size: usize) -> i64;
+
+extern "linux" func advisePages(at: usize, size: usize, advice: usize) -> i64;
+
+extern "linux" func ringEnable(fd: i64, op: usize, list: usize, n: usize) -> i64;
+
+extern "linux" func ringEnter(fd: i64, submit: usize, wait: usize, flags: usize, arg: usize, size: usize) -> i64;
+
+extern "linux" func waitSet(entries: u64, count: usize, ns: i64) -> i64;
+
+// Memory that the kernel or this file mapped, as a slice.
+extern "linux" func words(at: u64, n: usize) -> []mut u64;
+
+extern "linux" func halves(at: u64, n: usize) -> []mut u32;
+
+// Everything about one task in one place, because each operation touches most
+// of it.
+struct Slot {
+    state: u8,
+    // Why a wait ended: its time is over, or it has a result.
+    expired: bool,
+    fired: bool,
+    sending: bool,
+    // The worker that runs the task.
+    owner: u32,
+    // The next slot in the one queue or list that this slot is in, or End.
+    link: u32,
+    // The next slot whose time limit has no start yet.
+    later: u32,
+    stack: u64,
+    disk: u64,
+    // The end of the time limit, and its length while it has no start.
+    deadline: u64,
+    span: u64,
+    // The operation in flight: the user data of its entry, its result, the
+    // result to report if this file cancels it, and its descriptor.
+    mark: u64,
+    result: i64,
+    reason: i64,
+    descriptor: i32,
+    // The operation that a task of another worker wants to end.
+    closed: u64,
+    // The channel that a blocked task waits for, and the item that it sends
+    // or has received.
+    channel: u64,
+    item: u64,
+    since: u64,
+    parent: u32,
+    children: u32,
+    // The place in the ppoll table, and the number of entries there. A number
+    // above zero also says that the task has called net.poll.
+    offset: u32,
+    length: u32,
+    // Active descriptor lease and close coordination (matching #269).
+    leaseFDPlus1: u32,
+    inSyscall: bool,
+    leaseClosed: bool,
+    leaseWaiting: bool,
+    closingFDPlus1: u32,
+}
+
+var slots: [4096]Slot
+
+// The entries of net.poll: Batch for each slot.
+var batches: [1048576]u64
+
+// Under the lock. alive counts slots in use, blocked those that only another
+// task can wake, and lowest is at or below the first free slot.
+var alive: usize
+
+var blocked: usize
+
+var lowest: usize
+
+// The tasks that wait for channels, the one that waits longest first.
+var waitHead: [64]u32
+
+var waitTail: [64]u32
+
+// Two queues for each worker, under the lock: tasks that another worker made
+// ready, and tasks that have not started. An idle worker takes from the
+// second queue of a busy one.
+var readyHead: [64]u32
+
+var readyTail: [64]u32
+
+var freshHead: [64]u32
+
+var freshTail: [64]u32
+
+// Written under the lock. A worker looks at its own without the lock.
+var posted: [64]bool
+
+var closing: [64]bool
+
+// The tasks that wait in Close for a worker.
+var closers: [64]u32
+
+// Operations in flight for each worker and bucket. Only that worker writes.
+var flights: [65536]u32
+
+struct RingPlace {
+    fd: i64,
+    base: u64,
+    baseSize: usize,
+    entries: u64,
+    entriesSize: usize,
+    params: [30]u32,
+}
+
+var places: [64]RingPlace
+
+var stacks: u64
+
+var tables: u64
+
+var capacity: usize
+
+// True if every worker has a ring.
+var ringed: bool
+
+// Worker-local, like current.
+struct Worker {
+    on: bool,
+    multi: bool,
+    // The caller of park holds no lock.
+    open: bool,
+    // ppoll has seen that the ring has work.
+    due: bool,
+    fd: i64,
+    // Tasks that are ready on this worker.
+    head: u32,
+    tail: u32,
+    // Tasks that wait in ppoll, and tasks whose time limit has no start yet.
+    pollers: u32,
+    unstamped: u32,
+    // Tasks that started here and wait for no child.
+    tasks: usize,
+    // No time limit of this worker ends before this time. 0 means none.
+    soon: u64,
+    steps: usize,
+    serial: u64,
+    bell: u64,
+    table: u64,
+    // The two queues that the kernel shares, and how far this side is.
+    entries: u64,
+    results: u64,
+    submitHead: u64,
+    submitTail: u64,
+    resultHead: u64,
+    resultTail: u64,
+    submitMask: u32,
+    resultMask: u32,
+    submitted: u32,
+    seen: u32,
+    room: usize,
+    queued: usize,
+}
+
+var mine: Worker
+
+// Runs once, before a seal applies and before any other worker starts.
+func Rings() {
+    capacity = Slots
+    let room = workerCount() * TableBytes
+    while true {
+        // Private, anonymous and without reserved memory.
+        let at = mapPages(0, capacity * stackBytes() + room, 3, 0x4022, -1, 0)
+        if at > 0 {
+            stacks = at as u64
+            break
+        }
+        // Under a limit on the address space, go on with fewer slots.
+        capacity /= 2
+        assert(capacity >= 128)
+    }
+    // MADV_NOHUGEPAGE: one touched page must not become two megabytes.
+    advisePages(stacks as usize, capacity * stackBytes() + room, 15)
+    tables = stacks + ((capacity * stackBytes()) as u64)
+    for w in 0..workerCount() {
+        places[w].fd = -1
+        bells[w] = -1
+    }
+    ringed = openRings()
+}
+
+func openRings() -> bool {
+    // This error means that the kernel knows the call and no filter stops it.
+    if ringProbe(-1, 0, 0, 0, 0, 0) != EBADF {
+        return false
+    }
+    var list: [128]u64
+    var n: usize = 0
+    let used = ringOps()
+    for op in 0..64 {
+        if ((used >> op) & 1) != 0 {
+            // IORING_RESTRICTION_SQE_OP. This list allows no entry flags.
+            list[n * 2] = 1 | ((op as u64) << 16)
+            n += 1
+        }
+    }
+    if n == 0 {
+        return false
+    }
+    var good = true
+    for w in 0..workerCount() {
+        good = good && openRing(w, &list, n)
+    }
+    // The ring waits in a read of the bell, so the bell blocks.
+    if good && openBells(524288) {
+        return true
+    }
+    for w in 0..workerCount() {
+        dropRing(w)
+    }
+    return false
+}
+
+func dropRingOnly(w: usize) {
+    if places[w].entries != 0 && places[w].entriesSize != 0 {
+        let _rc = unmapPages(places[w].entries as usize, places[w].entriesSize)
+        places[w].entries = 0
+        places[w].entriesSize = 0
+    }
+    if places[w].base != 0 && places[w].baseSize != 0 {
+        let _rc = unmapPages(places[w].base as usize, places[w].baseSize)
+        places[w].base = 0
+        places[w].baseSize = 0
+    }
+    if places[w].fd >= 0 {
+        let _rc = ringDrop(places[w].fd)
+        places[w].fd = -1
+    }
+}
+
+func dropRing(w: usize) {
+    dropRingOnly(w)
+    if bells[w] >= 0 {
+        let _rc = ringDrop(bells[w] as i64)
+        bells[w] = -1
+    }
+}
+
+// One eventfd for each worker, unless there is only one.
+func openBells(flags: i32) -> bool {
+    if workerCount() == 1 {
+        return true
+    }
+    for w in 0..workerCount() {
+        let fd = eventFD(0, flags)
+        if fd < 0 {
+            for j in 0..w {
+                if bells[j] >= 0 {
+                    let _rc = ringDrop(bells[j] as i64)
+                    bells[j] = -1
+                }
+            }
+            return false
+        }
+        bells[w] = fd as i32
+    }
+    return true
+}
+
+func openRing(w: usize, list: &[128]u64, n: usize) -> bool {
+    var p: [30]u32
+    p[1] = Results
+    // CQSIZE, R_DISABLED, SUBMIT_ALL, SINGLE_ISSUER and DEFER_TASKRUN. The
+    // last one needs Linux 6.1. An older kernel refuses it.
+    p[2] = 12488
+    let fd = ringSetup(Entries, &mut p)
+    if fd < 0 {
+        return false
+    }
+    places[w].fd = fd
+    // SINGLE_MMAP, NODROP and EXT_ARG.
+    if (p[5] & 0x103) != 0x103 {
+        let _rc = ringDrop(fd)
+        places[w].fd = -1
+        return false
+    }
+    // p[10..20] are offsets of the submission queue, p[20..30] those of the
+    // completion queue.
+    var size = (p[16] as usize) + (p[0] as usize) * 4
+    let other = (p[25] as usize) + (p[1] as usize) * 16
+    if other > size {
+        size = other
+    }
+    let base = mapPages(0, size, 3, 0x8001, fd, 0)
+    if base < 0 {
+        let _rc = ringDrop(fd)
+        places[w].fd = -1
+        return false
+    }
+    let entriesSize = (p[0] as usize) * 64
+    let entries = mapPages(0, entriesSize, 3, 0x8001, fd, 0x10000000)
+    if entries < 0 {
+        let _rc = unmapPages(base as usize, size)
+        let _rc2 = ringDrop(fd)
+        places[w].fd = -1
+        return false
+    }
+    let order = halves((base as u64) + (p[16] as u64), p[0] as usize)
+    for i in 0..order.len {
+        order[i] = i as u32
+    }
+    // IORING_REGISTER_RESTRICTIONS. After ringEnable the ring also refuses
+    // every further change to itself.
+    if ringRestrict(fd, 11, list, n) != 0 {
+        let _rc = unmapPages(entries as usize, entriesSize)
+        let _rc2 = unmapPages(base as usize, size)
+        let _rc3 = ringDrop(fd)
+        places[w].fd = -1
+        return false
+    }
+    places[w].base = base as u64
+    places[w].baseSize = size
+    places[w].entries = entries as u64
+    places[w].entriesSize = entriesSize
+    places[w].params = p
+    return true
+}
+
+func Start() {
+    let w = workerIndex()
+    mine.head = End
+    mine.pollers = End
+    mine.unstamped = End
+    mine.multi = workerCount() > 1
+    mine.table = tables + ((w * TableBytes) as u64)
+    if w == 0 {
+        slots[0].state = Running
+        mine.tasks = 1
+        alive = 1
+        lowest = 1
+        for i in 0..Lists {
+            waitHead[i] = End
+        }
+        for i in 0..64 {
+            readyHead[i] = End
+            freshHead[i] = End
+            closers[i] = End
+        }
+        if !ringed {
+            // For ppoll the bell must not block.
+            if !openBells(526336) {
+                os.exit(71)
+            }
+        }
+    }
+    if ringed {
+        let place = &places[w]
+        mine.fd = place.fd
+        mine.entries = place.entries
+        mine.room = place.params[0] as usize
+        mine.submitMask = place.params[0] - 1
+        mine.submitHead = place.base + (place.params[10] as u64)
+        mine.submitTail = place.base + (place.params[11] as u64)
+        mine.resultMask = place.params[1] - 1
+        mine.resultHead = place.base + (place.params[20] as u64)
+        mine.resultTail = place.base + (place.params[21] as u64)
+        mine.results = place.base + (place.params[25] as u64)
+        // IORING_REGISTER_ENABLE_RINGS. From now on the ring belongs to this
+        // thread. If enabling fails, release the ring and fall back to ppoll
+        // instead of aborting.
+        let rc = ringEnable(mine.fd, 12, 0, 0)
+        if rc != 0 {
+            if w == 0 {
+                for i in 0..workerCount() {
+                    dropRing(i)
+                }
+                ringed = false
+                if !openBells(526336) {
+                    os.exit(71)
+                }
+            } else {
+                // Keep bells[w] intact because sibling workers may already signal it.
+                dropRingOnly(w)
+            }
+            mine.fd = -1
+            mine.entries = 0
+            mine.on = false
+        } else {
+            mine.on = true
+            if mine.multi {
+                armBell(w)
+            }
+        }
+    }
+    if w == 0 {
+        return
+    }
+    current = Slots
+    mine.open = true
+    park()
+    assert(false)
+}
+
+// Add an entry to the ring of this worker. The kernel sees it at the next
+// call of enter. head holds the operation and the descriptor, tail the length
+// and the flags of the operation.
+func queue(head: u64, offset: u64, at: u64, tail: u64, mark: u64) {
+    while mine.queued == mine.room {
+        enter(0, -1)
+    }
+    let e = words(mine.entries + ((mine.submitted & mine.submitMask) as u64) * 64, 8)
+    e[0] = head
+    e[1] = offset
+    e[2] = at
+    e[3] = tail
+    e[4] = mark
+    e[5] = 0
+    e[6] = 0
+    e[7] = 0
+    mine.submitted += 1
+    mine.queued += 1
+}
+
+func armBell(w: usize) {
+    let op = opBell()
+    if op == 0 {
+        let _drained = drainFD(bells[w], &mut mine.bell, 8)
+        return
+    }
+    queue(op | ((bells[w] as u64) << 32), 0, (&mine.bell) as u64, 8, BellMark)
+}
+
+// Submit what is queued and let the kernel finish work. With wait, sleep
+// until there is a result or ns have passed. -1 sets no limit.
+func enter(wait: usize, ns: i64) {
+    let tail = halves(mine.submitTail, 1)
+    tail[0] = mine.submitted
+    var span: [2]u64
+    var arg: [3]u64
+    // GETEVENTS, and EXT_ARG for a time limit.
+    var flags: usize = 1
+    var size: usize = 0
+    var with: usize = 0
+    if wait != 0 && ns >= 0 {
+        span[0] = (ns as u64) / 1000000000
+        span[1] = (ns as u64) % 1000000000
+        arg[2] = (&span) as u64
+        flags = 9
+        size = 24
+        with = (&arg) as usize
+    }
+    let rc = ringEnter(mine.fd, mine.queued, wait, flags, with, size)
+    // After ETIME, EBUSY and the other two the next call goes on.
+    assert(rc >= 0 || rc == EINTR || rc == EAGAIN || rc == -16 || rc == -62)
+    let head = halves(mine.submitHead, 1)
+    mine.queued = (mine.submitted - head[0]) as usize
+}
+
+// Hand all queued entries to the kernel. From then on they hold the files,
+// not the numbers of the descriptors.
+func submit() {
+    while mine.queued != 0 {
+        enter(0, -1)
+    }
+}
+
+// Hand the results in the completion queue to their tasks.
+func reap(w: usize) {
+    let tail = halves(mine.resultTail, 1)
+    let end = tail[0]
+    var at = mine.seen
+    if at == end {
+        return
+    }
+    while at != end {
+        let c = words(mine.results + ((at & mine.resultMask) as u64) * 16, 2)
+        let mark = c[0]
+        if mark < BellMark {
+            // An operation has one result, and its task waits for it. A mark
+            // that the slot does not wait for must never reach a task.
+            let i = (mark & 65535) as usize
+            if i < Slots && slots[i].mark == mark && slots[i].state == Moving {
+                slots[i].result = ((c[1] as u32) as i32) as i64
+                slots[i].mark = 0
+                ready(i)
+            }
+        } else if mark == BellMark {
+            armBell(w)
+        }
+        at += 1
+    }
+    mine.seen = at
+    let head = halves(mine.resultHead, 1)
+    head[0] = at
+}
+
+// Put a task of this worker at the end of its queue.
+func ready(i: usize) {
+    slots[i].state = Ready
+    slots[i].link = End
+    if mine.head == End {
+        mine.head = i as u32
+    } else {
+        slots[mine.tail as usize].link = i as u32
+    }
+    mine.tail = i as u32
+}
+
+// Wake worker w. Called with the lock held.
+func ring(w: usize) {
+    if !asleep[w] {
+        return
+    }
+    let one: u64 = 1
+    var n = notifyFD(bells[w], &one, 8)
+    while n == EINTR {
+        n = notifyFD(bells[w], &one, 8)
+    }
+    assert(n == 8 || n == EAGAIN)
+    asleep[w] = false
+}
+
+// Called with the lock held.
+func runnable(i: usize) {
+    let s = &mut slots[i]
+    if s.state == Joining || s.state == Blocked {
+        blocked -= 1
+    }
+    let w = s.owner as usize
+    if w == workerIndex() {
+        ready(i)
+        return
+    }
+    s.state = Ready
+    s.link = End
+    if readyHead[w] == End {
+        readyHead[w] = i as u32
+    } else {
+        slots[readyTail[w] as usize].link = i as u32
+    }
+    readyTail[w] = i as u32
+    posted[w] = true
+    ring(w)
+}
+
+func Spawn(frame: u64, pc: u64, limit: u64) {
+    var id = lowest
+    while id < capacity && slots[id].state != 0 {
+        id += 1
+    }
+    assert(id < capacity)
+    lowest = id + 1
+    if id > highest {
+        highest = id
+    }
+    alive += 1
+    slots[current].children += 1
+    cursor += 1
+    if cursor >= workerCount() {
+        cursor = 0
+    }
+    // Prefer an idle worker if the next worker is already busy.
+    var target = cursor
+    if !asleep[target] && target != workerIndex() {
+        for i in 0..workerCount() {
+            if asleep[i] {
+                target = i
+                break
+            }
+        }
+    }
+    let s = &mut slots[id]
+    s.parent = current as u32
+    s.length = 0
+    s.disk = limit
+    s.stack = newFrame(id, frame, pc)
+    s.owner = target as u32
+    s.state = Ready
+    s.link = End
+    if freshHead[target] == End {
+        freshHead[target] = id as u32
+    } else {
+        slots[freshTail[target] as usize].link = id as u32
+    }
+    freshTail[target] = id as u32
+    ring(target)
+}
+
+func Join() {
+    if slots[current].children > 0 {
+        slots[current].state = Joining
+        blocked += 1
+        mine.tasks -= 1
+        park()
+        mine.tasks += 1
+    } else {
+        release()
+    }
+}
+
+func Done() {
+    acquire()
+    let p = slots[current].parent as usize
+    slots[p].children -= 1
+    if slots[p].children == 0 {
+        runnable(p)
+    }
+    slots[current].state = 0
+    mine.tasks -= 1
+    alive -= 1
+    if current < lowest {
+        lowest = current
+    }
+    while highest > 0 && slots[highest].state == 0 {
+        highest -= 1
+    }
+    park()
+    assert(false)
+}
+
+func listOf(channel: u64) -> usize {
+    return (((channel >> 4) * 0x9e3779b97f4a7c15) >> 58) as usize
+}
+
+// Take the task that waits longest to send to a channel, or to receive from
+// it. End means that there is none.
+func firstOf(channel: u64, sending: bool) -> u32 {
+    let list = listOf(channel)
+    var before = End
+    var i = waitHead[list]
+    while i != End {
+        let s = &mut slots[i as usize]
+        if s.channel == channel && s.sending == sending {
+            if before == End {
+                waitHead[list] = s.link
+            } else {
+                slots[before as usize].link = s.link
+            }
+            if s.link == End {
+                waitTail[list] = before
+            }
+            return i
+        }
+        before = i
+        i = s.link
+    }
+    return End
+}
+
+// Park until the other side has taken the item or has left one. A task that
+// waits again keeps its first place and the time of its first wait.
+func await(channel: u64, sending: bool, since: u64) {
+    let list = listOf(channel)
+    let s = &mut slots[current]
+    s.channel = channel
+    s.sending = sending
+    s.fired = false
+    s.state = Blocked
+    s.link = End
+    if since != 0 {
+        s.since = since
+        s.link = waitHead[list]
+        waitHead[list] = current as u32
+        if s.link == End {
+            waitTail[list] = current as u32
+        }
+    } else {
+        s.since = cycles()
+        if waitHead[list] == End {
+            waitHead[list] = current as u32
+        } else {
+            slots[waitTail[list] as usize].link = current as u32
+        }
+        waitTail[list] = current as u32
+    }
+    blocked += 1
+    park()
+}
+
+// Receivers wait only while the channel is empty, and senders only while it
+// is full. The task that waits longest gets the item, if it belongs to this
+// worker or has waited for about a millisecond. Otherwise the item goes into
+// the channel and that task wakes and tries again. Always giving it the item
+// would make a busy channel as slow as the wake of a worker, and never doing
+// so would let the tasks of one worker keep a channel for themselves.
+func Send(c: &mut Ring, item: u64) {
+    acquire()
+    let to = firstOf(c as u64, false)
+    if to != End {
+        let s = &mut slots[to as usize]
+        s.fired = (s.owner as usize) == workerIndex() || cycles() - s.since > Patience
+        let given = s.fired
+        s.item = item
+        if given && c.length > 0 {
+            // It gets the oldest item. The new one goes to the end.
+            s.item = c.items[c.head]
+            c.head = (c.head + 1) % c.capacity
+            c.items[(c.head + c.length - 1) % c.capacity] = item
+        }
+        runnable(to as usize)
+        if given {
+            release()
+            return
+        }
+    }
+    if c.length == c.capacity {
+        slots[current].item = item
+        await(c as u64, true, 0)
+        return
+    }
+    c.items[(c.head + c.length) % c.capacity] = item
+    c.length += 1
+    release()
+}
+
+func Receive(c: &mut Ring) -> u64 {
+    acquire()
+    var since: u64 = 0
+    while c.length == 0 {
+        await(c as u64, false, since)
+        if slots[current].fired {
+            return slots[current].item
+        }
+        since = slots[current].since
+        acquire()
+    }
+    let item = c.items[c.head]
+    c.head = (c.head + 1) % c.capacity
+    let from = firstOf(c as u64, true)
+    if from == End {
+        c.length -= 1
+    } else {
+        // The oldest sender goes on, and its item takes the free place.
+        c.items[(c.head + c.length - 1) % c.capacity] = slots[from as usize].item
+        runnable(from as usize)
+    }
+    release()
+    return item
+}
+
+func Pause(duration: u64) {
+    let s = &mut slots[current]
+    s.expired = false
+    limitSpan(duration)
+    s.state = Sleeping
+    mine.open = true
+    park()
+}
+
+// The time limit of the current task starts when its worker next reads the
+// clock.
+func limitSpan(span: u64) {
+    let s = &mut slots[current]
+    s.deadline = 0
+    s.span = span
+    s.later = mine.unstamped
+    mine.unstamped = current as u32
+}
+
+func endsAt(until: u64) {
+    if mine.soon == 0 || until < mine.soon {
+        mine.soon = until
+    }
+}
+
+// Take what other workers made ready.
+func collect(w: usize) {
+    acquire()
+    posted[w] = false
+    var i = readyHead[w]
+    readyHead[w] = End
+    while i != End {
+        let next = slots[i as usize].link
+        ready(i as usize)
+        i = next
+    }
+    release()
+}
+
+// Start a task: the next one of this worker, or one of a worker that is
+// busy. Called with the lock held.
+func startOne(w: usize) -> bool {
+    var from = w
+    if freshHead[w] == End {
+        for i in 0..workerCount() {
+            if freshHead[i] != End && !asleep[i] {
+                from = i
+                break
+            }
+        }
+    }
+    let id = freshHead[from]
+    if id == End {
+        return false
+    }
+    freshHead[from] = slots[id as usize].link
+    slots[id as usize].owner = w as u32
+    mine.tasks += 1
+    ready(id as usize)
+    return true
+}
+
+// Tasks of other workers want to close descriptors on which tasks of this
+// worker wait.
+func dropClosed(w: usize) {
+    acquire()
+    closing[w] = false
+    var closer = closers[w]
+    closers[w] = End
+    for i in 0..highest + 1 {
+        let s = &mut slots[i]
+        if s.closed != 0 && (s.owner as usize) == w {
+            if s.state == Moving && s.mark == s.closed {
+                cancel(i, EBADF)
+            }
+            s.closed = 0
+        }
+    }
+    release()
+    endCanceled()
+    if mine.pollers != End {
+        endPolls()
+    }
+    acquire()
+    while closer != End {
+        let next = slots[closer as usize].link
+        runnable(closer as usize)
+        closer = next
+    }
+    release()
+}
+
+// End the operation of slot i early. The task goes on when the result of its
+// own operation is there, so its buffer is valid until the kernel has
+// finished with it. If data came first, the task gets the data.
+func cancel(i: usize, reason: i64) {
+    slots[i].reason = reason
+    if mine.on {
+        queue(opCancel() | 0xffffffff00000000, 0, slots[i].mark, 0, CancelMark)
+    } else {
+        slots[i].expired = true
+    }
+}
+
+// After calls of cancel: no descriptor of those operations is in use.
+func endCanceled() {
+    if mine.on {
+        submit()
+    } else {
+        endPolls()
+    }
+}
+
+// End the waits of this worker whose time is over, and find the next end.
+func expire(w: usize, now: u64) {
+    var soon: u64 = 0
+    var listed = false
+    for i in 0..highest + 1 {
+        let s = &mut slots[i]
+        if s.deadline == 0 || (s.owner as usize) != w || s.state < Moving || s.state > Polling || s.expired {
+            continue
+        }
+        if s.deadline > now {
+            if soon == 0 || s.deadline < soon {
+                soon = s.deadline
+            }
+            continue
+        }
+        s.expired = true
+        if s.state == Sleeping {
+            ready(i)
+        } else if s.state == Moving && mine.on {
+            cancel(i, ETIMEDOUT)
+        } else {
+            listed = true
+        }
+    }
+    mine.soon = soon
+    if listed {
+        endPolls()
+    }
+}
+
+// Resume the tasks in the ppoll list that have a result or no time left.
+func endPolls() {
+    var before = End
+    var i = mine.pollers
+    while i != End {
+        let s = &mut slots[i as usize]
+        let next = s.link
+        if s.fired || s.expired {
+            if before == End {
+                mine.pollers = next
+            } else {
+                slots[before as usize].link = next
+            }
+            ready(i as usize)
+        } else {
+            before = i
+        }
+        i = next
+    }
+}
+
+// Ask ppoll about the descriptors in the list. The ring is one more entry.
+// Without rings every wait of this worker is in the list.
+func poll(w: usize, ns: i64) {
+    let set = words(mine.table, TableBytes / 8)
+    var n: usize = 0
+    if mine.on {
+        set[0] = (mine.fd as u64) | Readable
+        n = 1
+    } else if mine.multi {
+        set[0] = (bells[w] as u64) | Readable
+        n = 1
+    }
+    var i = mine.pollers
+    while i != End {
+        let from = (i as usize) * Batch
+        slots[i as usize].offset = n as u32
+        for j in 0..slots[i as usize].length as usize {
+            set[n] = batches[from + j]
+            n += 1
+        }
+        i = slots[i as usize].link
+    }
+    let rc = waitSet(mine.table, n, ns)
+    assert(rc >= 0 || rc == EINTR)
+    if rc <= 0 {
+        return
+    }
+    if mine.on {
+        mine.due = (set[0] >> 48) != 0
+    } else if mine.multi && (set[0] >> 48) != 0 {
+        let drained = drainFD(bells[w], &mut mine.bell, 8)
+        assert(drained == 8 || drained == EINTR || drained == EAGAIN)
+    }
+    i = mine.pollers
+    while i != End {
+        let from = (i as usize) * Batch
+        let offset = slots[i as usize].offset as usize
+        for j in 0..slots[i as usize].length as usize {
+            let entry = set[offset + j]
+            if (entry >> 48) != 0 {
+                batches[from + j] = entry
+                slots[i as usize].fired = true
+            }
+        }
+        i = slots[i as usize].link
+    }
+    endPolls()
+}
+
+// Visit the kernel. If no task is ready, wait there for something to happen.
+func serve(w: usize) {
+    var now: u64 = 0
+    if mine.unstamped != End || mine.soon != 0 {
+        // One reading of the clock starts the time limits of a whole batch.
+        // It is never earlier than the call that set the limit.
+        now = ticks()
+        var i = mine.unstamped
+        while i != End {
+            let s = &mut slots[i as usize]
+            s.deadline = now + s.span
+            endsAt(s.deadline)
+            i = s.later
+        }
+        mine.unstamped = End
+        if mine.soon != 0 && mine.soon <= now {
+            expire(w, now)
+        }
+    }
+    let idle = mine.head == End
+    if idle {
+        acquire()
+        if posted[w] || closing[w] || startOne(w) {
+            release()
+            return
+        }
+        if blocked == alive {
+            // Every task waits for another one.
+            os.exit(35)
+        }
+        asleep[w] = mine.multi
+        release()
+    }
+    var ns: i64 = -1
+    if mine.soon != 0 {
+        ns = (mine.soon - now) as i64
+    }
+    let polls = mine.pollers != End
+    if mine.on {
+        if idle && !polls {
+            enter(1, ns)
+        } else if !polls || mine.queued != 0 || mine.due {
+            mine.due = false
+            enter(0, -1)
+        }
+        reap(w)
+    }
+    if polls || (idle && !mine.on) {
+        if mine.head != End {
+            ns = 0
+        }
+        poll(w, ns)
+    }
+    asleep[w] = false
+}
+
+// Enter on the scheduler stack. Only this worker dispatches its tasks.
+func Pick(sp: u64, limit: u64) -> u64 {
+    if current < Slots && slots[current].state != 0 {
+        slots[current].stack = sp
+        slots[current].disk = limit
+    }
+    if mine.open {
+        mine.open = false
+    } else {
+        release()
+    }
+    let w = workerIndex()
+    while true {
+        if posted[w] {
+            collect(w)
+        }
+        if closing[w] {
+            dropClosed(w)
+        }
+        mine.steps += 1
+        if (mine.head == End || mine.steps >= Round) && freshHead[w] != End {
+            // A new task often adds an entry, so start it before a wait.
+            acquire()
+            startOne(w)
+            release()
+        }
+        if mine.head == End || mine.steps >= Round {
+            mine.steps = 0
+            serve(w)
+        }
+        if mine.head == End {
+            continue
+        }
+        let next = mine.head as usize
+        mine.head = slots[next].link
+        slots[next].state = Running
+        current = next
+        restore(next, slots[next].disk)
+        return slots[next].stack
+    }
+    return 0
+}
+
+// From here on the code runs in a task.
+//
+// Each operation has a mark of its own, which also names its slot.
+func nextMark() -> u64 {
+    mine.serial += 1
+    return (mine.serial << 16) | (current as u64)
+}
+
+// Record that the current task waits for fd, and return the bucket in which
+// it counts.
+func begin(fd: i32, mark: u64) -> usize {
+    let bucket = workerIndex() * Buckets + ((fd as u32 as usize) & (Buckets - 1))
+    let s = &mut slots[current]
+    // In this order, because endWaits reads both without a lock.
+    s.descriptor = fd
+    s.mark = mark
+    s.reason = 0
+    s.expired = false
+    flights[bucket] += 1
+    return bucket
+}
+
+// Do one operation in the ring and return its result, a number below zero
+// for an error. until is the end of the time limit, or span is its length
+// from now on. Zero in both sets no limit.
+func perform(op: u64, fd: i32, offset: u64, at: u64, tail: u64, until: u64, span: u64) -> i64 {
+    let s = &mut slots[current]
+    var end = until
+    while true {
+        let mark = nextMark()
+        queue(op | ((fd as u32 as u64) << 32), offset, at, tail, mark)
+        let bucket = begin(fd, mark)
+        s.deadline = end
+        if end != 0 {
+            endsAt(end)
+        } else if span != 0 {
+            limitSpan(span)
+        }
+        s.state = Moving
+        mine.open = true
+        park()
+        flights[bucket] -= 1
+        if s.result != EINTR && s.result != ECANCELED {
+            return s.result
+        }
+        if s.reason != 0 {
+            return s.reason
+        }
+        // Interrupted. Try again within the same time limit.
+        end = s.deadline
+    }
+    return EINTR
+}
+
+// Wait in ppoll for the entries of this task.
+func listed(kind: u8, until: u64) {
+    let s = &mut slots[current]
+    s.expired = false
+    s.fired = false
+    s.deadline = until
+    if until != 0 {
+        endsAt(until)
+    }
+    s.link = mine.pollers
+    mine.pollers = current as u32
+    s.state = kind
+    mine.open = true
+    park()
+}
+
+func hasLeaseClosingLocked(key: u32) -> bool {
+    for i in 0..highest + 1 {
+        if slots[i].closingFDPlus1 == key {
+            return true
+        }
+    }
+    return false
+}
+
+func wakeLeaseClosersLocked(key: u32) {
+    for i in 0..highest + 1 {
+        if slots[i].state == Closing && slots[i].leaseWaiting && slots[i].closingFDPlus1 == key {
+            var busy = false
+            for j in 0..highest + 1 {
+                if j != i && slots[j].inSyscall && slots[j].leaseFDPlus1 == key {
+                    busy = true
+                    break
+                }
+            }
+            if !busy {
+                slots[i].leaseWaiting = false
+                runnable(i)
+            }
+        }
+    }
+}
+
+func clearLeaseLocked(key: u32) {
+    let s = &mut slots[current]
+    s.inSyscall = false
+    s.leaseFDPlus1 = 0
+    s.leaseClosed = false
+    s.expired = false
+    wakeLeaseClosersLocked(key)
+}
+
+func fdKey(fd: i32) -> u32 {
+    if fd < 0 || fd == 0x7fffffff {
+        return 0
+    }
+    return (fd as u32) + 1
+}
+
+func fdTry(fd: i32) -> !void {
+    let key = fdKey(fd)
+    guard key != 0 else {
+        fail 9
+    }
+    acquire()
+    if hasLeaseClosingLocked(key) {
+        release()
+        fail 9
+    }
+    let s = &mut slots[current]
+    s.leaseFDPlus1 = key
+    s.inSyscall = true
+    s.leaseClosed = false
+    s.reason = 0
+    release()
+}
+
+func fdDone(fd: i32) {
+    let key = fdKey(fd)
+    guard key != 0 else {
+        return
+    }
+    acquire()
+    let s = &mut slots[current]
+    if s.leaseFDPlus1 == key {
+        s.inSyscall = false
+        s.leaseFDPlus1 = 0
+        s.leaseClosed = false
+        wakeLeaseClosersLocked(key)
+    }
+    release()
+}
+
+// Atomically release the in-flight syscall marker, enter Polling under the
+// scheduler lock so Close(fd) cannot recycle fd in the gap, and re-enter the
+// syscall lease on wakeup only if fd was not closed.
+func fdWait(fd: i32, events: u64, until: u64) -> !void {
+    let key = fdKey(fd)
+    guard key != 0 else {
+        fail 9
+    }
+    let start = current * Batch
+    acquire()
+    let s = &mut slots[current]
+    s.inSyscall = false
+    if s.leaseClosed || hasLeaseClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    if until != 0 && ticks() >= until {
+        clearLeaseLocked(key)
+        release()
+        fail 110
+    }
+    wakeLeaseClosersLocked(key)
+    let savedLen = s.length
+    let savedEntry = batches[start]
+    batches[start] = (fd as u32 as u64) | (events << 32)
+    s.length = 1
+    s.reason = 0
+    s.expired = false
+    s.fired = false
+    s.deadline = until
+    if until != 0 {
+        endsAt(until)
+    }
+    s.link = mine.pollers
+    mine.pollers = current as u32
+    s.state = Polling
+    park()
+    acquire()
+    let wasFired = s.fired
+    let wasReason = s.reason
+    let wasClosed = s.leaseClosed || hasLeaseClosingLocked(key)
+    batches[start] = savedEntry
+    s.length = savedLen
+    s.reason = 0
+    s.expired = false
+    s.fired = false
+    if wasClosed || wasReason != 0 {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    if !wasFired {
+        clearLeaseLocked(key)
+        release()
+        fail 110
+    }
+    s.inSyscall = true
+    release()
+}
+
+func fdCooperate(fd: i32) -> !void {
+    if current == 0 {
+        return
+    }
+    quantum += 1
+    if quantum < 32 {
+        return
+    }
+    quantum = 0
+    let key = fdKey(fd)
+    guard key != 0 else {
+        fail 9
+    }
+    acquire()
+    let s = &mut slots[current]
+    s.inSyscall = false
+    if s.leaseClosed || hasLeaseClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    wakeLeaseClosersLocked(key)
+    ready(current)
+    park()
+    acquire()
+    if slots[current].leaseClosed || hasLeaseClosingLocked(key) {
+        clearLeaseLocked(key)
+        release()
+        fail 9
+    }
+    slots[current].inSyscall = true
+    release()
+}
+
+func waitIO(fd: i32, events: u64, until: u64) -> !void {
+    if until != 0 && ticks() >= until {
+        fail 110
+    }
+    let op = opPoll()
+    if mine.on && op != 0 {
+        // Any other result means that the next call on fd will not wait.
+        let rc = perform(op, fd, 0, 0, events << 32, until, 0)
+        if rc == ETIMEDOUT {
+            fail 110
+        }
+        if rc == EBADF {
+            fail 9
+        }
+        return
+    }
+    batches[current * Batch] = (fd as u32 as u64) | (events << 32)
+    let s = &mut slots[current]
+    s.length = 1
+    let bucket = begin(fd, nextMark())
+    listed(Moving, until)
+    s.mark = 0
+    flights[bucket] -= 1
+    if s.reason != 0 {
+        fail 9
+    }
+    if !s.fired {
+        fail 110
+    }
+}
+
+func cooperate() {
+    if current == 0 {
+        return
+    }
+    quantum += 1
+    if quantum >= 32 {
+        quantum = 0
+        ready(current)
+        mine.open = true
+        park()
+    }
+}
+
+// A limit of 0 ms still tries once.
+func nanoseconds(ms: u32) -> u64 {
+    if ms == 0 {
+        return 1
+    }
+    return (ms as u64) * 1000000
+}
+
+func endOf(span: u64) -> u64 {
+    if span == 0 {
+        return 0
+    }
+    return ticks() + span
+}
+
+// The kernel moves at most 2 GiB in one operation.
+func portion(n: usize) -> u64 {
+    if n > 0x40000000 {
+        return 0x40000000
+    }
+    return n as u64
+}
+
+// A task that calls net.poll knows which descriptors are ready, so a plain
+// call does not wait. For such tasks the ring was up to a third slower. If the
+// plain call finds nothing, its wait still goes through the ring.
+func direct(op: u64) -> bool {
+    return !mine.on || op == 0 || slots[current].length != 0
+}
+
+func receive(fd: i32, mut data: []mut u8, span: u64) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let op = opReceive()
+    if direct(op) {
+        return readUntil(fd, data, endOf(span))?
+    }
+    var end: u64 = 0
+    while true {
+        let n = perform(op, fd, 0, (&data[0]) as u64, portion(data.len), end, span)
+        if n >= 0 {
+            return n as usize
+        }
+        if n != EAGAIN {
+            fail(0 - n) as i32
+        }
+        // The ring does not wait on this socket itself.
+        end = slots[current].deadline
+        waitIO(fd, 1, end)?
+    }
+    fail 5
+}
+
+func Read(fd: i32, mut data: []mut u8) -> !usize {
+    return receive(fd, data, 0)?
+}
+
+func ReadTimeout(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
+    return receive(fd, data, nanoseconds(ms))?
+}
+
+func transmit(fd: i32, data: []u8, span: u64) -> !usize {
+    let op = opSend()
+    if direct(op) {
+        return writeUntil(fd, data, endOf(span))?
+    }
+    var end: u64 = 0
+    var pos: usize = 0
+    while pos < data.len {
+        // MSG_NOSIGNAL. The ring waits for room in the send buffer.
+        let n = perform(op, fd, 0, (&data[pos]) as u64, portion(data.len - pos) | 0x400000000000, end, span)
+        end = slots[current].deadline
+        if n > 0 {
+            pos += (n as usize)
+        } else if n == EAGAIN {
+            waitIO(fd, 4, end)?
+        } else {
+            if n == 0 {
+                fail 32
+            }
+            fail(0 - n) as i32
+        }
+    }
+    return pos
+}
+
+func Write(fd: i32, data: []u8) -> !usize {
+    return transmit(fd, data, 0)?
+}
+
+func WriteTimeout(fd: i32, data: []u8, ms: u32) -> !usize {
+    return transmit(fd, data, nanoseconds(ms))?
+}
+
+func admit(fd: i32, span: u64) -> !i32 {
+    let op = opAccept()
+    if direct(op) {
+        return acceptUntil(fd, endOf(span))?
+    }
+    var end: u64 = 0
+    while true {
+        let n = perform(op, fd, 0, 0, (FLAGS as u64) << 32, end, span)
+        if n >= 0 {
+            noDelay(n as i32)
+            return n as i32
+        }
+        end = slots[current].deadline
+        if n == EAGAIN {
+            waitIO(fd, 1, end)?
+        } else if n != -103 {
+            fail(0 - n) as i32
+        }
+    }
+    fail 5
+}
+
+func Accept(fd: i32) -> !i32 {
+    return admit(fd, 0)?
+}
+
+func AcceptTimeout(fd: i32, ms: u32) -> !i32 {
+    return admit(fd, nanoseconds(ms))?
+}
+
+// Many clients can connect at once: ask for a queue of 4,096 connections. The
+// kernel lowers that to net.core.somaxconn. When a process with rings ends,
+// the kernel frees its ports some milliseconds later. So a port in use gets
+// ten more tries within 100 ms, and a server can restart at once.
+func Listen(endpoint: str) -> !i32 {
+    var tries: usize = 0
+    while true {
+        let fd = bindSocket(endpoint, STREAM)
+        if fd.err == 0 {
+            let rc = listenFD(fd.val, 4096)
+            if rc >= 0 {
+                return fd.val
+            }
+            Close(fd.val)
+            if rc != -98 || tries == 10 {
+                fail(0 - rc) as i32
+            }
+        } else if fd.err != 98 || tries == 10 {
+            fail fd.err
+        }
+        tries += 1
+        Pause(10000000)
+    }
+    fail 98
+}
+
+func Poll(fds: []i32, events: []u16, mut out: []mut u16, ms: u32) -> !usize {
+    if fds.len > Batch || events.len != fds.len || out.len < fds.len {
+        fail 22
+    }
+    let start = current * Batch
+    var immediate: usize = 0
+    acquire()
+    for i in 0..fds.len {
+        let fd = fds[i]
+        let key = fdKey(fd)
+        if fd >= 0 && key != 0 && hasLeaseClosingLocked(key) {
+            out[i] = 32
+            batches[start + i] = (fd as u32 as u64) | (32u64 << 48)
+            immediate += 1
+        } else {
+            out[i] = 0
+            batches[start + i] = (fd as u32 as u64) | ((events[i] as u64) << 32)
+        }
+    }
+    if immediate != 0 {
+        release()
+        return immediate
+    }
+    let until = ticks() + (ms as u64) * 1000000
+    let s = &mut slots[current]
+    s.length = fds.len as u32
+    s.expired = false
+    s.fired = false
+    s.deadline = until
+    if until != 0 {
+        endsAt(until)
+    }
+    s.link = mine.pollers
+    mine.pollers = current as u32
+    s.state = Polling
+    park()
+    var found: usize = 0
+    for i in 0..fds.len {
+        out[i] = (batches[start + i] >> 48) as u16
+        if out[i] != 0 {
+            found += 1
+        }
+    }
+    return found
+}
+
+// An operation in flight keeps its file open, and its task would wait for
+// ever. So end the operations on fd first. Their tasks get error 9. The
+// number of the descriptor becomes free only when no worker has an entry or
+// active fd lease with it, so an old entry never reaches a new connection.
+// Callers must close each descriptor once (single-owner close contract).
+func Close(fd: i32) {
+    let key = fdKey(fd)
+    if key == 0 {
+        let _ignored = closeFD(fd)
+        return
+    }
+    acquire()
+    if hasLeaseClosingLocked(key) {
+        release()
+        return
+    }
+    slots[current].closingFDPlus1 = key
+    for i in 0..highest + 1 {
+        if slots[i].leaseFDPlus1 == key {
+            slots[i].leaseClosed = true
+        }
+    }
+    release()
+    endWaits(fd)
+    acquire()
+    while true {
+        var busy = false
+        for i in 0..highest + 1 {
+            if i != current && slots[i].inSyscall && slots[i].leaseFDPlus1 == key {
+                busy = true
+                break
+            }
+        }
+        if !busy {
+            break
+        }
+        slots[current].leaseWaiting = true
+        slots[current].state = Closing
+        park()
+        acquire()
+        slots[current].leaseWaiting = false
+    }
+    let _ignored = closeFD(fd)
+    slots[current].closingFDPlus1 = 0
+    release()
+}
+
+func endWaits(fd: i32) {
+    let w = workerIndex()
+    let bucket = (fd as usize) & (Buckets - 1)
+    for v in 0..workerCount() {
+        var found = false
+        acquire()
+        if flights[v * Buckets + bucket] != 0 {
+            for i in 0..highest + 1 {
+                let s = &mut slots[i]
+                let mark = s.mark
+                if mark == 0 || s.descriptor != fd || s.mark != mark || (s.owner as usize) != v {
+                    continue
+                }
+                found = true
+                if v == w {
+                    cancel(i, EBADF)
+                } else {
+                    s.closed = mark
+                }
+            }
+        }
+        // Mark matching Polling entries (both net.poll and fdWait) with
+        // POLLNVAL and wake worker v so fd is not recycled while still polled.
+        for i in 0..highest + 1 {
+            let s = &mut slots[i]
+            if s.state == Polling && s.length != 0 && (s.owner as usize) == v {
+                let from = i * Batch
+                var hit = false
+                for j in 0..s.length as usize {
+                    let entry = batches[from + j]
+                    if (entry as u32 as i32) == fd {
+                        batches[from + j] = (fd as u32 as u64) | (32u64 << 48)
+                        hit = true
+                    }
+                }
+                if hit {
+                    s.fired = true
+                    s.reason = EBADF
+                    found = true
+                }
+            }
+        }
+        if found && v != w {
+            let s = &mut slots[current]
+            s.state = Closing
+            s.link = closers[v]
+            closers[v] = current as u32
+            closing[v] = true
+            ring(v)
+            park()
+            continue
+        }
+        release()
+        if found {
+            endCanceled()
+            if mine.pollers != End {
+                endPolls()
+            }
+        }
+    }
+}
+
+// The file operations of the runtime package system. ENOSYS means that the
+// caller makes the system call itself. The disk work of a ring runs in a
+// thread of the kernel, which must wake first. That pays off only if this
+// worker has another task to run in the meantime.
+func FileRing() -> i64 {
+    if mine.on && (mine.tasks > 1 || mine.head != End || freshHead[workerIndex()] != End) {
+        return 1
+    }
+    return 0
+}
+
+func FileRead(fd: i32, at: usize, size: usize, offset: usize) -> i64 {
+    let op = opRead()
+    if op == 0 {
+        return ENOSYS
+    }
+    return perform(op, fd, offset as u64, at as u64, portion(size), 0, 0)
+}
+
+func FileSync(fd: i32) -> i64 {
+    let op = opSync()
+    if op == 0 {
+        return ENOSYS
+    }
+    return perform(op, fd, 0, 0, 0, 0, 0)
+}
