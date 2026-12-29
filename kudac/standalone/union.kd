@@ -404,6 +404,7 @@ func tagSlot(t: usize, x: usize) -> usize {
 }
 
 // Compare the tag in slot tag with the variant at pos. Returns the variant.
+// Coverage is recorded by the caller only when the arm's payload is irrefutable.
 func unionPattern(t: usize, tag: usize, seen: &mut Covered) -> usize {
     let start = pos
     if !takeSym(SymDot) {
@@ -412,8 +413,11 @@ func unionPattern(t: usize, tag: usize, seen: &mut Covered) -> usize {
         }
         needSym(SymDot)
     }
-    cover(seen, pos, 0, start)
+    let label = pos
     let c = caseNamed(t, ident(), start)
+    if covers(seen, cases[c].label, 0) {
+        errorAt(label, "KD2302 duplicate match pattern")
+    }
     imm(cases[c].number)
     rcx(tag)
     if arm64 {
@@ -433,43 +437,250 @@ func missingCase(t: usize, seen: &Covered) -> str {
     return ""
 }
 
-// Copy the data that the pattern names into locals. The value is of variant c.
-// alone is false for a pattern with alternatives, which cannot name data.
-func nameData(t: usize, c: usize, x: usize, alone: bool) {
+const PatBindLimit: usize = 32
+
+struct PatBinds {
+    altIdx: usize,
+    count: usize,
+    miss: usize,
+    refutable: bool,
+    names: [PatBindLimit]usize,
+    tys: [PatBindLimit]usize,
+    slots: [PatBindLimit]usize,
+    seen: [PatBindLimit]bool,
+}
+
+func resetAltSeen(binds: &mut PatBinds) {
+    for k in 0..binds.count {
+        binds.seen[k] = false
+    }
+}
+
+func checkAltBindsComplete(binds: &PatBinds, at: usize) {
+    if binds.altIdx == 0 {
+        return
+    }
+    for k in 0..binds.count {
+        if !binds.seen[k] {
+            errorAt(at, "KD2302 alternative patterns must bind identical names and types")
+        }
+    }
+}
+
+// True when the sub-pattern at pos inside a payload of type t is a wildcard or
+// variable binding rather than a literal, const, enum or nested pattern.
+func isBindingSubPattern(t: usize) -> bool {
+    if isSym(SymUnderscore) {
+        return true
+    }
+    if tokens[pos].kind != 1 || isSym(SymTrue) || isSym(SymFalse) || mark(pos + 1) == "." {
+        return false
+    }
+    if countNamed(word()) != 0 {
+        return false
+    }
+    let d = lookup(namespace, word())
+    if decls[d].kind == Constant {
+        return false
+    }
+    return true
+}
+
+func bindPatVar(name: usize, ty: usize, placeOff: usize, x: usize, binds: &mut PatBinds) {
+    freeName(name)
+    let w = mark(name)
+    if binds.altIdx == 0 {
+        for k in 0..binds.count {
+            if tokens[binds.names[k]].word == w {
+                errorAt(name, join("KD2302 duplicate binding in pattern: ", w, ""))
+            }
+        }
+        if binds.count == PatBindLimit {
+            problem("a pattern with more than 32 bound names")
+        }
+        let off = slot(types[ty].size)
+        if types[ty].size != 0 {
+            matchedPlace(x, placeOff)
+            loadValue(ty)
+            storeAt(off, ty)
+        }
+        let k = binds.count
+        binds.names[k] = name
+        binds.tys[k] = ty
+        binds.slots[k] = off
+        binds.count += 1
+        return
+    }
+    var k: usize = 0
+    while k < binds.count && tokens[binds.names[k]].word != w {
+        k += 1
+    }
+    if k == binds.count || binds.tys[k] != ty {
+        errorAt(name, "KD2302 alternative patterns must bind identical names and types")
+    }
+    if binds.seen[k] {
+        errorAt(name, join("KD2302 duplicate binding in pattern: ", w, ""))
+    }
+    binds.seen[k] = true
+    if types[ty].size != 0 {
+        matchedPlace(x, placeOff)
+        loadValue(ty)
+        storeAt(binds.slots[k], ty)
+    }
+}
+
+func comparePayloadValue(partTy: usize, x: usize, placeOff: usize, binds: &mut PatBinds) {
+    let subAt = pos
+    if view(partTy) {
+        matchedPlace(x, placeOff)
+        settle()
+        let pv = spill()
+        let actual = expr(partTy, 5)
+        loadValue(actual)
+        if !plainPattern(subAt, pos) {
+            errorAt(subAt, "a computed pattern in a match on text")
+        }
+        checkViews("==", partTy, actual)
+        rcx(pv)
+        compareViews(strideShift(partTy))
+        binds.miss = joined(binds.miss, jump(5))
+        return
+    }
+    if types[partTy].kind == Enum && (isSym(SymDot) || (tokens[pos].kind == 1 && mark(pos + 1) == ".")) {
+        let d = types[partTy].decl
+        let start = pos
+        if !takeSym(SymDot) {
+            if patternOwner() != d {
+                errorAt(start, "KD2302 wrong enum in match arm")
+            }
+            needSym(SymDot)
+        }
+        let tagVal = variant(d, ident(), start)
+        matchedPlace(x, placeOff)
+        loadValue(partTy)
+        let pv = spill()
+        imm(tagVal)
+        rcx(pv)
+        if arm64 {
+            arm(0xeb01001f)
+        } else {
+            raw(b"\x48\x39\xc8")
+        }
+        binds.miss = joined(binds.miss, jump(5))
+        return
+    }
+    matchedPlace(x, placeOff)
+    loadValue(partTy)
+    let pv = spill()
+    let actual = expr(partTy, 5)
+    loadValue(actual)
+    if view(actual) != view(partTy) || block(actual) != block(partTy) {
+        errorAt(subAt, join("KD2015 match pattern of type ", typeName(actual), join(" for a value of type ", typeName(partTy), "")))
+    }
+    if floating(partTy) {
+        if !floating(actual) && !integer(actual) {
+            errorAt(subAt, join("KD2015 match pattern of type ", typeName(actual), join(" for a value of type ", typeName(partTy), "")))
+        }
+        coerce(actual, partTy)
+        rcx(pv)
+        fpBinary(partTy, "==")
+        test()
+        binds.miss = joined(binds.miss, jump(4))
+        return
+    }
+    if (!integer(actual) && actual != partTy) || (actual == Bool) != (partTy == Bool) {
+        errorAt(subAt, join("KD2015 match pattern of type ", typeName(actual), join(" for a value of type ", typeName(partTy), "")))
+    }
+    coerce(actual, partTy)
+    rcx(pv)
+    if arm64 {
+        arm(0xeb01001f)
+    } else {
+        raw(b"\x48\x39\xc8")
+    }
+    binds.miss = joined(binds.miss, jump(5))
+}
+
+func unionSubPattern(partTy: usize, x: usize, placeOff: usize, binds: &mut PatBinds) {
+    if isSym(SymUnderscore) {
+        pos += 1
+        return
+    }
+    if isBindingSubPattern(partTy) {
+        let name = pos
+        pos += 1
+        bindPatVar(name, partTy, placeOff, x, binds)
+        return
+    }
+    binds.refutable = true
+    if types[partTy].kind == Union && (isSym(SymDot) || (tokens[pos].kind == 1 && mark(pos + 1) == ".")) {
+        completeType(partTy)
+        let start = pos
+        if !takeSym(SymDot) {
+            if patternOwner() != types[partTy].decl {
+                errorAt(start, "KD2302 wrong enum in match arm")
+            }
+            needSym(SymDot)
+        }
+        let c = caseNamed(partTy, ident(), start)
+        matchedPlace(x, placeOff)
+        loadValue(types[partTy].elem)
+        let ntag = spill()
+        imm(cases[c].number)
+        rcx(ntag)
+        if arm64 {
+            arm(0xeb01001f)
+        } else {
+            raw(b"\x48\x39\xc8")
+        }
+        binds.miss = joined(binds.miss, jump(5))
+        if isSym(SymLParen) || isSym(SymLBrace) {
+            unionPayload(partTy, c, x, placeOff, binds)
+        } else if cases[c].data != 0 {
+            wrongData(partTy, c, start)
+        }
+        return
+    }
+    comparePayloadValue(partTy, x, placeOff, binds)
+}
+
+// Match the payload of variant c at baseOff from slot x.
+func unionPayload(t: usize, c: usize, x: usize, baseOff: usize, binds: &mut PatBinds) {
     let open = cases[c].data
     let at = pos
     if open == 0 || mark(open) != mark(pos) {
         wrongData(t, c, at - 1)
     }
     pos += 1
+    var given: [PartLimit]bool
     var n: usize = 0
     while !takeSym(SymRParen) && !takeSym(SymRBrace) {
         let name = pos
-        var i = n
         if mark(open) == "{" {
             if isSym(SymUnderscore) {
                 errorAt(name, "KD2030 a pattern in { } names the fields that it needs: leave the others out")
             }
-            i = partNamed(t, c)
+            let i = partNamed(t, c)
+            if given[i] {
+                wrongData(t, c, at - 1)
+            }
+            given[i] = true
+            let part = members[cases[c].first + i]
+            let partOff = baseOff + part.offset
+            if takeSym(SymColon) {
+                unionSubPattern(part.ty, x, partOff, binds)
+            } else {
+                bindPatVar(name, part.ty, partOff, x, binds)
+            }
         } else {
             if n == cases[c].count {
                 wrongData(t, c, at - 1)
             }
-            if tokens[pos].kind != 1 || isSym(SymTrue) || isSym(SymFalse) || mark(pos + 1) == "." {
-                problem("a value in the data of a pattern (write a name, and a condition such as `if x == 1`)")
-            }
-            pos += 1
+            let part = members[cases[c].first + n]
+            let partOff = baseOff + part.offset
+            unionSubPattern(part.ty, x, partOff, binds)
         }
         n += 1
-        if mark(name) != "_" {
-            if !alone {
-                errorAt(name, "an arm with alternatives that names data")
-            }
-            freeName(name)
-            let part = members[cases[c].first + i]
-            matchedPlace(x, part.offset)
-            nameValue(name, part.ty)
-        }
         if !takeSym(SymComma) && !isSym(SymRParen) && !isSym(SymRBrace) {
             syntax()
         }
