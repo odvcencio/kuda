@@ -1,0 +1,101 @@
+pkg graph_tests
+
+import std.selena
+
+// The first target goes out of use before the third is written, so
+// the allocator can put them in the same physical texture.
+const (
+    targetGraph = """
+        graph Layers(size: uvec2) {
+            uniform view: base
+            resource first: texture2d(rgba16float, size)
+            resource second: texture2d(rgba16float, size)
+            resource third: texture2d(rgba16float, size)
+            resource z: textureDepth2d(size)
+            pass show = post invert(view, selScene: third) -> color(swapchain)
+            pass shift = post rotate(view, selScene: second) -> color(third)
+            pass mask = post combine(view, selScene: first, maskDepth: z) -> color(second)
+            pass paint = render overlay(view) -> load(first), depth(z)
+            pass background = render base(view) -> color(first) clear(1, 0, 0, 1)
+        }
+        """
+    baseShader = """
+        material Base kind screen {
+            surface(screen) -> color {
+                if screen.uv.x < 0.5 { discard }
+                return vec3(0.0, 1.0, 0.0)
+            }
+        }
+        """
+    overlayShader = """
+        material Overlay kind screen {
+            render { blend opaque depth write }
+            surface(screen) -> color {
+                if screen.uv.y < 0.5 { discard }
+                return vec3(0.0, 0.0, 1.0)
+            }
+        }
+        """
+    combineShader = """
+        material Combine kind post {
+            param maskDepth: textureDepth2d
+            surface(screen) -> color {
+                let c = sceneColor(screen.uv)
+                return vec3(c.r, c.g, sampleDepth(maskDepth, screen.uv))
+            }
+        }
+        """
+    rotateShader = """
+        material Rotate kind post {
+            surface(screen) -> color { return sceneColor(screen.uv).brg }
+        }
+        """
+    invertShader = """
+        material Invert kind post {
+            surface(screen) -> color { return vec3(1.0) - sceneColor(screen.uv).rgb }
+        }
+        """
+)
+
+func layers(f: &mut Fixture) -> bool uses /io/stderr:wo {
+    let shaders = [selena.GraphShader.{ alias: "base", source: baseShader }, selena.GraphShader.{ alias: "overlay", source: overlayShader }, selena.GraphShader.{ alias: "combine", source: combineShader }, selena.GraphShader.{ alias: "rotate", source: rotateShader }, selena.GraphShader.{ alias: "invert", source: invertShader }]
+    return link(f, targetGraph, shaders[..])
+}
+
+func targets() -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    guard layers(&mut f) else {
+        return false
+    }
+    let g = &f.program.graph
+    if g.targetCount != 3 || g.resources[1].physical != g.resources[3].physical {
+        eprintln("Expected two shared HDR slots and one depth slot.")
+        return false
+    }
+    var image: [bytes]u8
+    var inputs: [1]selena.GraphBinding
+    let frame = selena.GraphFrame.{ width: width, height: height }
+    let result = selena.RenderGraph(&f.program, f.code[..], &frame, inputs[..0], image[..])
+    if result.err != 0 {
+        eprintln("Layers: {}", selena.GraphMessage(result.err))
+        return false
+    }
+    // Depth clears to 1 and the overlay writes 0 on the lower half.
+    // The upper left comes from the clear, the upper right from Base.
+    for y in 0..height {
+        for x in 0..width {
+            if y >= height / 2 {
+                if !pixel(image[..], x, y, 255, 255, 255) {
+                    return false
+                }
+            } else if x < width / 2 {
+                if !pixel(image[..], x, y, 0, 0, 255) {
+                    return false
+                }
+            } else if !pixel(image[..], x, y, 0, 255, 0) {
+                return false
+            }
+        }
+    }
+    return true
+}

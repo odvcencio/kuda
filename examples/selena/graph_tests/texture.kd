@@ -1,0 +1,93 @@
+pkg graph_tests
+
+import (
+    std.selena
+    std.wire
+)
+
+// Split an external image over two HDR attachments. Recombine them
+// with a channel swap so a bypass or reversed binding changes the image.
+const (
+    textureGraph = """
+        graph Channels(size: uvec2) {
+            uniform view: split
+            external image: texture2d(rgba8unorm)
+            resource red: texture2d(rgba16float, size)
+            resource rest: texture2d(rgba16float, size)
+            resource z: textureDepth2d(size)
+            pass separate = render split(view, paint: image) indexed(3) -> color(red, rest), depth(z)
+            pass combine = post join(view, selScene: red, other: rest) -> color(swapchain)
+        }
+        """
+    splitShader = """
+        material Split {
+            param paint: texture2d
+            output primary: vec4
+            output secondary: vec4
+            surface(geo) -> Fragment {
+                let c = sample(paint, geo.uv)
+                return Fragment(vec4(c.r, 0.0, 0.0, 1.0), vec4(0.0, c.g, c.b, 1.0))
+            }
+        }
+        """
+    joinShader = """
+        material Join kind post {
+            param other: texture2d
+            surface(screen) -> color {
+                let c = sample(other, screen.uv)
+                return vec3(c.g, sceneColor(screen.uv).r, c.b)
+            }
+        }
+        """
+)
+
+func channels(f: &mut Fixture) -> bool uses /io/stderr:wo {
+    let shaders = [selena.GraphShader.{ alias: "split", source: splitShader }, selena.GraphShader.{ alias: "join", source: joinShader }]
+    return link(f, textureGraph, shaders[..])
+}
+
+func triangleMesh(mut vertices: []mut u8, mut indices: []mut u8) -> bool {
+    let triangle: [24]f32 = [-1.0, 1.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 3.0, 1.0, 0.5, 0.0, 0.0, 1.0, 2.0, 0.0, -1.0, -3.0, 0.5, 0.0, 0.0, 1.0, 0.0, 2.0]
+    var writer = wire.NewByteWriter(vertices)
+    for value in triangle {
+        guard wire.WriteF32LE(&mut writer, value) else {
+            return false
+        }
+    }
+    indices[4] = 1
+    indices[8] = 2
+    return true
+}
+
+func texture() -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    guard channels(&mut f) else {
+        return false
+    }
+    var vertices: [96]u8
+    var indices: [12]u8
+    guard triangleMesh(vertices[..], indices[..]) else {
+        return false
+    }
+    var image: [bytes]u8
+    var src: [bytes]u8
+    for i in 0..width * height {
+        src[i * 4] = (i % width * 16) as u8
+        src[i * 4 + 1] = (i / width * 32) as u8
+        src[i * 4 + 2] = (255 - i) as u8
+        src[i * 4 + 3] = 255
+    }
+    let frame = selena.GraphFrame.{ width: width, height: height, vertices: vertices[..], indices: indices[..] }
+    let inputs = [selena.GraphBinding.{ name: "image", bytes: src[..], width: width, height: height }]
+    let result = selena.RenderGraph(&f.program, f.code[..], &frame, inputs[..], image[..])
+    if result.err != 0 {
+        eprintln("Channels: {}", selena.GraphMessage(result.err))
+        return false
+    }
+    for i in 0..width * height {
+        if !pixel(image[..], i % width, i / width, src[i * 4 + 1], src[i * 4], src[i * 4 + 2]) {
+            return false
+        }
+    }
+    return true
+}

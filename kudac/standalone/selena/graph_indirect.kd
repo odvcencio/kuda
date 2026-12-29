@@ -1,0 +1,81 @@
+pkg selena_compiler
+
+import std.text
+
+// One group of 128 invocations checks up to 128 triangle draws. The host
+// binds a 32-byte uniform and three disjoint arrays. Each batch has a
+// relative firstInstance because the encoder offsets its instance buffer.
+// The CPU has checked every mesh index for the zero-base fast path.
+const (
+    indirectGuardSource: str = """
+        compute {
+            struct DrawLimits {
+                batches: u32; words: u32; availableIndices: u32; perBatchInstances: u32;
+                vertexCount: u32; pad0: u32; pad1: u32; pad2: u32;
+            }
+            @group(0) @binding(0) uniform limits: DrawLimits;
+            @group(0) @binding(1) storage read rawArgs: []u32;
+            @group(0) @binding(2) storage read meshIndices: []u32;
+            @group(0) @binding(3) storage read_write safeArgs: []u32;
+
+            @workgroup(128) kernel guardDraws(gid: global_invocation_id) {
+                let batch = gid.x;
+                let span = limits.words;
+                if batch >= limits.batches || limits.batches > 128u || (span != 4u && span != 5u) { return; }
+                let total = limits.batches * span;
+                if arrayLength(&safeArgs) < total + limits.batches { return; }
+
+                // Fail closed. Each batch owns its record and one trailing flag.
+                let start = batch * span;
+                for (var i = 0u; i < span; i += 1u) { safeArgs[start + i] = 0u; }
+                safeArgs[total + batch] = 1u;
+                if arrayLength(&rawArgs) < total { return; }
+                let instances = rawArgs[start + 1u];
+                let firstInstance = rawArgs[start + span - 1u];
+                if firstInstance > limits.perBatchInstances || instances > limits.perBatchInstances - firstInstance { return; }
+
+                let count = rawArgs[start];
+                let first = rawArgs[start + 2u];
+                var capacity = limits.vertexCount;
+                if span == 5u {
+                    capacity = limits.availableIndices;
+                    if capacity > arrayLength(&meshIndices) { return; }
+                }
+                if first > capacity || count > capacity - first { return; }
+                if span == 5u && count != 0u {
+                    let bias = rawArgs[start + 3u];
+                    if bias != 0u {
+                        // Signed baseVertex in unsigned words. Check the
+                        // subtraction before it can underflow, even for INT_MIN.
+                        var lower = 0u;
+                        var width = limits.vertexCount;
+                        if bias >= 2147483648u {
+                            lower = 0u - bias;
+                        } else {
+                            if bias >= width { return; }
+                            width -= bias;
+                        }
+                        for (var j = 0u; j < count; j += 1u) {
+                            let value = meshIndices[first + j];
+                            if value < lower || value - lower >= width { return; }
+                        }
+                    }
+                }
+                for (var k = 0u; k < span; k += 1u) { safeArgs[start + k] = rawArgs[start + k]; }
+                safeArgs[total + batch] = 0u;
+            }
+        }
+        """
+)
+
+// Compile the guard once per graph. Metal slots 4, 5 and 6 hold the u32
+// element counts of slots 1, 2 and 3. The output has batches * words
+// packed arguments followed by batches flags (0 accepted, 1 rejected).
+// A failure leaves the caller's destination untouched.
+func CompileIndirectGuard(mut dest: []mut u8) -> usize {
+    var code: ShaderOutput
+    if !Compile(indirectGuardSource, "", &mut code) || code.kernelBytes == 0 || code.kernelBytes > dest.len {
+        return 0
+    }
+    return text.Put(dest, 0, code.computeMetal[..code.kernelBytes])
+}

@@ -1,0 +1,184 @@
+pkg system
+
+// Owned objects live for one submission, including any repeated frames.
+// A pass may reuse an earlier pipeline. Only the original slot owns it.
+struct MetalObjects {
+    buffers: [130]usize,
+    textures: [64]usize,
+    pipelines: [64]usize,
+    owners: [64]usize,
+    depths: [3]usize,
+    samplers: [2]usize,
+    guardPipeline: usize,
+    safe: [64]usize,
+}
+
+func metalSet(receiver: usize, method: str, value: usize) -> bool {
+    let selector = metalMethod(method)
+    if receiver == 0 || selector == 0 {
+        return false
+    }
+    metalSend(receiver, selector, value, 0, 0)
+    return true
+}
+
+func metalAt(array: usize, index: usize) -> usize {
+    return metalGet(array, "objectAtIndexedSubscript:", index, 0, 0)
+}
+
+func metalGraphRelease(m: &MetalObjects, release: usize) {
+    if m.guardPipeline != 0 {
+        metalSend(m.guardPipeline, release, 0, 0, 0)
+    }
+    metalBuffersFree(m.safe[..], release)
+    metalBuffersFree(m.pipelines[..], release)
+    metalBuffersFree(m.depths[..], release)
+    metalBuffersFree(m.samplers[..], release)
+    metalBuffersFree(m.textures[..], release)
+    metalBuffersFree(m.buffers[..], release)
+}
+
+// Shared input storage is initialized before encoding. A fresh Metal buffer
+// with a length but no source is zero-filled, including history on frame 1.
+func metalGraphBuffers(device: usize, g: &MetalGraph, inputs: [][]u8, m: &mut MetalObjects) -> bool {
+    let limit = metalGet(device, "maxBufferLength", 0, 0, 0)
+    let upload = metalMethod("newBufferWithBytes:length:options:")
+    let allocate = metalMethod("newBufferWithLength:options:")
+    if limit == 0 || upload == 0 || allocate == 0 {
+        return false
+    }
+    for i in 0..g.buffers {
+        let size = g.sizes[i]
+        if size == 0 {
+            continue
+        }
+        if size > limit {
+            return false
+        }
+        let src = inputs[i]
+        if src.len == 0 {
+            m.buffers[i] = metalSend(device, allocate, size, 0, 0)
+        } else {
+            m.buffers[i] = metalSend(device, upload, (&src[0]) as usize, size, 0)
+        }
+        let buffer = m.buffers[i]
+        if buffer == 0 || metalGet(buffer, "length", 0, 0, 0) < size || metalGet(buffer, "storageMode", 0, 0, 0) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// MTLPixelFormatRGBA8Unorm on the display slot is shared so getBytes can
+// return it directly. Owned intermediate textures stay on the device.
+func metalGraphTextures(device: usize, g: &MetalGraph, inputs: [][]u8, m: &mut MetalObjects) -> bool {
+    let descType = metalType("MTLTextureDescriptor")
+    let create = metalMethod("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    let replace = metalMethod("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    if descType == 0 || create == 0 || replace == 0 {
+        return false
+    }
+    for i in 0..g.targets {
+        let t = g.textures[i]
+        let desc = metalSend6(descType, create, t.format, t.width, t.height, 0, 0, 0)
+        var storage: usize = 2
+        var usage: usize = 5
+        if i == 0 {
+            storage = 0
+            usage = 4
+        } else if t.external {
+            storage = 0
+            usage = 1
+        }
+        if !metalSet(desc, "setStorageMode:", storage) || !metalSet(desc, "setUsage:", usage) {
+            return false
+        }
+        let image = metalGet(device, "newTextureWithDescriptor:", desc, 0, 0)
+        m.textures[i] = image
+        if image == 0 || metalGet(image, "storageMode", 0, 0, 0) != storage {
+            return false
+        }
+        if t.external {
+            let src = inputs[g.buffers + i]
+            let region: [6]usize = [0, 0, 0, t.width, t.height, 1]
+            metalSend6(image, replace, (&region[0]) as usize, 0, (&src[0]) as usize, src.len / t.height, 0, 0)
+        }
+    }
+    return true
+}
+
+func metalSamePipeline(a: &MetalPass, b: &MetalPass) -> bool {
+    if a.compute != b.compute || a.code != b.code {
+        return false
+    }
+    if a.compute {
+        return a.entry == b.entry
+    }
+    return a.indexed == b.indexed && (a.instances == 0) == (b.instances == 0) && (a.depth == 0) == (b.depth == 0) && a.colorCount == b.colorCount && (a.colors[0] == 0) == (b.colors[0] == 0)
+}
+
+func metalBuildPipeline(device: usize, p: &MetalPass, m: &mut MetalObjects, index: usize, release: usize) -> i32 {
+    let library = metalLibrary(device, p.code, release)
+    if library == 0 {
+        return 4
+    }
+    defer metalSend(library, release, 0, 0, 0)
+    if p.compute {
+        m.pipelines[index] = metalPipeline(device, library, p.entry, release)
+    } else {
+        m.pipelines[index] = metalGraphPipeline(device, library, p, release)
+    }
+    if m.pipelines[index] == 0 {
+        return 5
+    }
+    return 0
+}
+
+func metalGraphPrograms(device: usize, g: &MetalGraph, m: &mut MetalObjects, release: usize) -> i32 {
+    if g.guardCode.len > 0 {
+        let guardStatus = metalGuardPipeline(device, g, m, release)
+        if guardStatus != 0 {
+            return guardStatus
+        }
+    }
+    for i in 0..g.count {
+        let p = &g.passes[i]
+        var owner = i
+        for j in 0..i {
+            if metalSamePipeline(p, &g.passes[j]) {
+                owner = j
+                break
+            }
+        }
+        m.owners[i] = owner
+        if owner == i {
+            let rc = metalBuildPipeline(device, p, m, i, release)
+            if rc != 0 {
+                return rc
+            }
+        }
+        if p.compute {
+            let threads = p.block[0] * p.block[1] * p.block[2]
+            if threads > metalGet(m.pipelines[owner], "maxTotalThreadsPerThreadgroup", 0, 0, 0) {
+                return 5
+            }
+            continue
+        }
+        if p.depthMode != 0 && m.depths[p.depthMode] == 0 {
+            m.depths[p.depthMode] = metalGraphDepth(device, p.depthMode == 2, release)
+            if m.depths[p.depthMode] == 0 {
+                return 5
+            }
+        }
+        for j in 0..p.bindingCount {
+            let kind = p.bindings[j].kind
+            if kind >= 2 && m.samplers[kind - 2] == 0 {
+                m.samplers[kind - 2] = metalGraphSampler(device, kind == 3, release)
+                if m.samplers[kind - 2] == 0 {
+                    return 5
+                }
+            }
+        }
+    }
+    return 0
+}

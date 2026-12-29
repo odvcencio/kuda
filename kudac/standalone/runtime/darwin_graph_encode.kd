@@ -1,0 +1,166 @@
+pkg system
+
+// Each encoder ends before its consumer begins. Metal tracks hazards on
+// these resources, including shader writes that feed the draw engine.
+func metalGraphCompute(command: usize, p: &MetalPass, m: &MetalObjects, pipeline: usize) -> bool {
+    let buffer = metalMethod("setBuffer:offset:atIndex:")
+    let bytes = metalMethod("setBytes:length:atIndex:")
+    let texture = metalMethod("setTexture:atIndex:")
+    let dispatch = metalMethod("dispatchThreadgroups:threadsPerThreadgroup:")
+    let end = metalMethod("endEncoding")
+    if buffer == 0 || bytes == 0 || texture == 0 || dispatch == 0 || end == 0 {
+        return false
+    }
+    let encoder = metalGet(command, "computeCommandEncoderWithDispatchType:", 0, 0, 0)
+    if encoder == 0 {
+        return false
+    }
+    defer metalSend(encoder, end, 0, 0, 0)
+    if !metalSet(encoder, "setComputePipelineState:", pipeline) {
+        return false
+    }
+    metalSend(encoder, buffer, m.buffers[p.uniforms[0]], 0, 0)
+    for i in 0..p.bindingCount {
+        let b = p.bindings[i]
+        if b.kind == 0 {
+            metalSend(encoder, buffer, m.buffers[b.index], 0, b.slot)
+            if b.lengthSlot != 0 {
+                metalSend(encoder, bytes, (&b.count) as usize, 4, b.lengthSlot)
+            }
+        } else {
+            metalSend(encoder, texture, m.textures[b.index], b.slot, 0)
+        }
+    }
+    let grid = p.grid
+    let block = p.block
+    metalSend(encoder, dispatch, (&grid[0]) as usize, (&block[0]) as usize, 0)
+    return true
+}
+
+func metalAttachment(attachment: usize, texture: usize, load: usize) -> bool {
+    return metalSet(attachment, "setTexture:", texture) && metalSet(attachment, "setLoadAction:", load) && metalSet(attachment, "setStoreAction:", 1)
+}
+
+func metalRenderDescriptor(p: &MetalPass, m: &MetalObjects) -> usize {
+    let desc = metalGet(metalType("MTLRenderPassDescriptor"), "renderPassDescriptor", 0, 0, 0)
+    let setClear = metalMethod("setClearColor:")
+    if desc == 0 || setClear == 0 {
+        return 0
+    }
+    let colors = metalGet(desc, "colorAttachments", 0, 0, 0)
+    var load: usize = 2
+    if p.load {
+        load = 1
+    }
+    for i in 0..p.colorCount {
+        let attachment = metalAt(colors, i)
+        if !metalAttachment(attachment, m.textures[p.colors[i]], load) {
+            return 0
+        }
+        if !p.load {
+            metalClearColor(attachment, setClear, p.clear[0] as f64, p.clear[1] as f64, p.clear[2] as f64, p.clear[3] as f64)
+        }
+    }
+    if p.depth != 0 {
+        // A fresh Metal descriptor clears depth to 1.0.
+        let depth = metalGet(desc, "depthAttachment", 0, 0, 0)
+        if !metalAttachment(depth, m.textures[p.depth], 2) {
+            return 0
+        }
+    }
+    return desc
+}
+
+func metalRenderTextures(encoder: usize, p: &MetalPass, m: &MetalObjects) -> bool {
+    let texture = metalMethod("setFragmentTexture:atIndex:")
+    let sampler = metalMethod("setFragmentSamplerState:atIndex:")
+    let vertexTexture = metalMethod("setVertexTexture:atIndex:")
+    let vertexSampler = metalMethod("setVertexSamplerState:atIndex:")
+    if texture == 0 || sampler == 0 || vertexTexture == 0 || vertexSampler == 0 {
+        return false
+    }
+    for i in 0..p.bindingCount {
+        let b = p.bindings[i]
+        metalSend(encoder, texture, m.textures[b.index], b.slot, 0)
+        metalSend(encoder, vertexTexture, m.textures[b.index], b.slot, 0)
+        if b.kind >= 2 {
+            let state = m.samplers[b.kind - 2]
+            metalSend(encoder, sampler, state, b.slot, 0)
+            metalSend(encoder, vertexSampler, state, b.slot, 0)
+        }
+    }
+    return true
+}
+
+func metalGraphDraws(encoder: usize, p: &MetalPass, m: &MetalObjects, instanceBytes: usize, args: usize) -> bool {
+    let vertex = metalMethod("setVertexBuffer:offset:atIndex:")
+    let fragment = metalMethod("setFragmentBuffer:offset:atIndex:")
+    if vertex == 0 || fragment == 0 {
+        return false
+    }
+    if p.indexed {
+        metalSend(encoder, vertex, m.buffers[p.vertex], 0, 1)
+    }
+    // Triangle lists, 32-bit indices. A fullscreen vertex shader creates
+    // one oversized triangle directly from vertex_id.
+    if p.indirectCount == 0 {
+        let uniform = m.buffers[p.uniforms[0]]
+        metalSend(encoder, vertex, uniform, 0, 0)
+        metalSend(encoder, fragment, uniform, 0, 0)
+        if !p.indexed {
+            let draw = metalMethod("drawPrimitives:vertexStart:vertexCount:")
+            if draw == 0 {
+                return false
+            }
+            metalSend(encoder, draw, 3, 0, 3)
+            return true
+        }
+        let indexed = metalMethod("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:")
+        if indexed == 0 {
+            return false
+        }
+        if p.instances != 0 {
+            metalSend(encoder, vertex, m.buffers[p.instances], 0, 2)
+        }
+        metalSend6(encoder, indexed, 3, p.indexCount, 1, m.buffers[1], 0, math.max(1usize, p.instanceCount))
+        return true
+    }
+    let indexed = metalMethod("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:")
+    let plain = metalMethod("drawPrimitives:indirectBuffer:indirectBufferOffset:")
+    if indexed == 0 || plain == 0 || args == 0 {
+        return false
+    }
+    let stride = instanceBytes / p.indirectCount
+    for batch in 0..p.indirectCount {
+        let uniform = m.buffers[p.uniforms[batch % p.uniformCount]]
+        metalSend(encoder, vertex, uniform, 0, 0)
+        metalSend(encoder, fragment, uniform, 0, 0)
+        metalSend(encoder, vertex, m.buffers[p.instances], batch * stride, 2)
+        if p.indexed {
+            metalSend6(encoder, indexed, 3, 1, m.buffers[1], 0, args, batch * 20)
+        } else {
+            metalSend(encoder, plain, 3, args, batch * 16)
+        }
+    }
+    return true
+}
+
+func metalGraphRender(command: usize, p: &MetalPass, m: &MetalObjects, pipeline: usize, instanceBytes: usize, args: usize) -> bool {
+    let desc = metalRenderDescriptor(p, m)
+    let end = metalMethod("endEncoding")
+    if desc == 0 || end == 0 {
+        return false
+    }
+    let encoder = metalGet(command, "renderCommandEncoderWithDescriptor:", desc, 0, 0)
+    if encoder == 0 {
+        return false
+    }
+    defer metalSend(encoder, end, 0, 0, 0)
+    if !metalSet(encoder, "setRenderPipelineState:", pipeline) {
+        return false
+    }
+    if p.depthMode != 0 && !metalSet(encoder, "setDepthStencilState:", m.depths[p.depthMode]) {
+        return false
+    }
+    return metalRenderTextures(encoder, p, m) && metalGraphDraws(encoder, p, m, instanceBytes, args)
+}

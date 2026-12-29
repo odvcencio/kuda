@@ -1,0 +1,92 @@
+pkg system
+
+// The generated Selena kernel reads the original draw records and writes
+// a separate, bounded list. A draw consumes only those checked arguments.
+// Flags follow the records and are inspected after the frame completes.
+func metalGuardPipeline(device: usize, g: &MetalGraph, m: &mut MetalObjects, release: usize) -> i32 {
+    let library = metalLibrary(device, g.guardCode, release)
+    if library == 0 {
+        return 4
+    }
+    defer metalSend(library, release, 0, 0, 0)
+    m.guardPipeline = metalPipeline(device, library, "guardDraws", release)
+    if m.guardPipeline == 0 || metalGet(m.guardPipeline, "maxTotalThreadsPerThreadgroup", 0, 0, 0) < 128 {
+        return 5
+    }
+    for i in 0..g.count {
+        let p = &g.passes[i]
+        if p.indirectCount != 0 {
+            let size = g.sizes[p.arguments] + 4 * p.indirectCount
+            let buffer = metalGet(device, "newBufferWithLength:options:", size, 0, 0)
+            m.safe[i] = buffer
+            if buffer == 0 || metalGet(buffer, "contents", 0, 0, 0) == 0 || metalGet(buffer, "length", 0, 0, 0) < size {
+                return 6
+            }
+        }
+    }
+    return 0
+}
+
+func metalGuardDraws(command: usize, g: &MetalGraph, m: &MetalObjects, index: usize) -> bool {
+    let p = &g.passes[index]
+    let buffer = metalMethod("setBuffer:offset:atIndex:")
+    let bytes = metalMethod("setBytes:length:atIndex:")
+    let dispatch = metalMethod("dispatchThreadgroups:threadsPerThreadgroup:")
+    let end = metalMethod("endEncoding")
+    if buffer == 0 || bytes == 0 || dispatch == 0 || end == 0 {
+        return false
+    }
+    let encoder = metalGet(command, "computeCommandEncoderWithDispatchType:", 0, 0, 0)
+    if encoder == 0 {
+        return false
+    }
+    defer metalSend(encoder, end, 0, 0, 0)
+    if !metalSet(encoder, "setComputePipelineState:", m.guardPipeline) {
+        return false
+    }
+    let batches = p.indirectCount as u32
+    let perBatch = (g.sizes[p.instances] / (16 * p.indirectCount)) as u32
+    var limits: [8]u32 = [batches, 4, 0, perBatch, 0xffffffff, 0, 0, 0]
+    let raw = m.buffers[p.arguments]
+    // Procedural draws have no mesh. Give Metal a real binding for the
+    // unused read-only index array while publishing its length as zero.
+    var indices = raw
+    if p.indexed {
+        limits[1] = 5
+        limits[2] = (g.sizes[1] / 4) as u32
+        limits[4] = (g.sizes[p.vertex] / 32) as u32
+        indices = m.buffers[1]
+    }
+    let lengths = [limits[1] * batches, limits[2], (limits[1] + 1) * batches]
+    metalSend(encoder, bytes, (&limits[0]) as usize, 32, 0)
+    metalSend(encoder, buffer, raw, 0, 1)
+    metalSend(encoder, buffer, indices, 0, 2)
+    metalSend(encoder, buffer, m.safe[index], 0, 3)
+    for i in 0..3 {
+        metalSend(encoder, bytes, (&lengths[i]) as usize, 4, 4 + i)
+    }
+    let grid: [3]usize = [1, 1, 1]
+    let block: [3]usize = [128, 1, 1]
+    metalSend(encoder, dispatch, (&grid[0]) as usize, (&block[0]) as usize, 0)
+    return true
+}
+
+func metalDrawsValid(g: &MetalGraph, m: &MetalObjects, first: bool) -> bool {
+    for i in 0..g.count {
+        let p = &g.passes[i]
+        if p.indirectCount == 0 || (!first && p.once) {
+            continue
+        }
+        let address = metalGet(m.safe[i], "contents", 0, 0, 0)
+        if address == 0 {
+            return false
+        }
+        let flags = borrow(address + g.sizes[p.arguments], p.indirectCount * 4).bytes()
+        for b in flags {
+            if b != 0 {
+                return false
+            }
+        }
+    }
+    return true
+}

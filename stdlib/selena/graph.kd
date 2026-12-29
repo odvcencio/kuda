@@ -1,0 +1,529 @@
+pkg std.selena
+
+import (
+    selena_compiler as shader
+    std.wire
+)
+
+// The compiler keeps identifiers from the graph and shader sources. Keep
+// those strings and the separate stage byte pool alive through submission.
+type NativeGraph = shader.NativeGraph
+
+func CompileNativeGraph(source: str, shaders: []GraphShader, mut data: []mut u8, native: &mut NativeGraph, out: &mut GraphOutput) -> bool {
+    return shader.CompileNativeGraph(source, shaders, data, native, out)
+}
+
+// A graph uses one viewport, one optional mesh and one optional gate.
+// Mesh records are position.xyz, normal.xyz and uv.xy in little-endian
+// f32, followed in a separate stream by little-endian u32 triangle indices.
+// A zero count skips when(count) passes. Zero repeats means one frame.
+struct GraphFrame {
+    width: usize,
+    height: usize,
+    vertices: []u8,
+    indices: []u8,
+    count: usize,
+    repeats: usize,
+}
+
+// Supply uploads, uniform overrides or external textures by graph name.
+// Only textures specify width and height. Rows are tightly packed.
+struct GraphBinding {
+    name: str,
+    bytes: []u8,
+    width: usize,
+    height: usize,
+}
+
+// Copy a complete uniform block including the default transform matrices.
+// Failure leaves the destination unchanged.
+func GraphDefaults(program: &NativeGraph, data: []u8, name: str, mut block: []mut u8) -> bool {
+    if !shader.NativeGraphValid(program, data) {
+        return false
+    }
+    for i in 0..program.graph.uniformCount {
+        if program.graph.uniforms[i].id == name {
+            let stage = &program.stages[program.uniformStages[i]]
+            if block.len != stage.uniformBytes {
+                return false
+            }
+            for j in 0..block.len {
+                block[j] = data[stage.defaultOffset + j]
+            }
+            return true
+        }
+    }
+    return false
+}
+
+const (
+    GraphInvalid: i32 = 1
+    GraphUnsupported: i32 = 2
+    GraphDevice: i32 = 3
+    GraphLibrary: i32 = 4
+    GraphPipeline: i32 = 5
+    GraphResources: i32 = 6
+    GraphEncode: i32 = 7
+    GraphExecution: i32 = 8
+    GraphBindings: i32 = 9
+    GraphMesh: i32 = 10
+    GraphExtent: i32 = 11
+    GraphIndirect: i32 = 12
+)
+
+func GraphMessage(code: i32) -> str {
+    if code == 0 {
+        return "completed"
+    }
+    if code == GraphInvalid {
+        return "invalid graph, stage bytes or pass bindings"
+    }
+    if code == GraphUnsupported {
+        return "no native graph backend on this platform"
+    }
+    if code == GraphDevice {
+        return "could not open a GPU or command queue"
+    }
+    if code == GraphLibrary {
+        return "could not compile the graph shader library"
+    }
+    if code == GraphPipeline {
+        return "could not create the graph pipeline"
+    }
+    if code == GraphResources {
+        return "could not allocate the graph textures or buffers"
+    }
+    if code == GraphEncode {
+        return "could not encode a graph pass"
+    }
+    if code == GraphExecution {
+        return "GPU command failed"
+    }
+    if code == GraphBindings {
+        return "missing, duplicate, unknown or incorrectly sized graph input"
+    }
+    if code == GraphMesh {
+        return "expected a valid indexed triangle mesh with eight floats per vertex"
+    }
+    if code == GraphExtent {
+        return "invalid graph dimensions, gate, repeat count or readback size"
+    }
+    if code == GraphIndirect {
+        return "GPU-generated draw exceeds its index, vertex or instance range"
+    }
+    return "unknown graph error"
+}
+
+// The private GPU packet uses one word stream and borrowed bulk slices.
+// Header, buffers, textures and scheduled passes appear in that order.
+// Slots 0 and 1 are mesh streams. Uniforms and then graph buffers follow.
+// Texture 0 is the display target. Physical slots precede external images.
+struct GraphPacket {
+    words: [8192]u32,
+    n: usize,
+    inputs: [194][]u8,
+    buffers: usize,
+    targets: usize,
+    textures: [64]usize,
+    used: [192]bool,
+    feedback: usize,
+    maxIndex: usize,
+}
+
+func graphWord(q: &mut GraphPacket, value: usize) {
+    if q.n >= q.words.len || value > 0xffffffff {
+        q.n = q.words.len
+        return
+    }
+    q.words[q.n] = value as u32
+    q.n += 1
+}
+
+func graphBinding(q: &mut GraphPacket, inputs: []GraphBinding, name: str) -> usize {
+    for i in 0..inputs.len {
+        if inputs[i].name == name {
+            q.used[i] = true
+            return i
+        }
+    }
+    return inputs.len
+}
+
+func graphBuffer(q: &mut GraphPacket, inputs: []GraphBinding, name: str, index: usize, size: usize, required: bool, defaults: []u8) -> bool {
+    let i = graphBinding(q, inputs, name)
+    if i == inputs.len {
+        if required {
+            return false
+        }
+        q.inputs[index] = defaults
+    } else {
+        if inputs[i].bytes.len != size || inputs[i].width != 0 || inputs[i].height != 0 {
+            return false
+        }
+        q.inputs[index] = inputs[i].bytes
+    }
+    graphWord(q, size)
+    return true
+}
+
+func graphBuffers(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding) -> i32 {
+    let g = &native.graph
+    if frame.vertices.len > 0x40000000 || frame.indices.len > 0x40000000 || frame.vertices.len % 32 != 0 || frame.indices.len % 12 != 0 {
+        return GraphMesh
+    }
+    if g.usesMesh {
+        if frame.indices.len == 0 {
+            return GraphMesh
+        }
+        var indices = wire.NewByteReader(frame.indices)
+        for i in 0..frame.indices.len / 4 {
+            q.maxIndex = math.max(q.maxIndex, wire.ReadU32LE(&mut indices) as usize)
+        }
+    } else if frame.vertices.len != 0 || frame.indices.len != 0 {
+        return GraphMesh
+    }
+    q.inputs[0] = frame.vertices
+    q.inputs[1] = frame.indices
+    graphWord(q, frame.vertices.len)
+    graphWord(q, frame.indices.len)
+    for i in 0..g.uniformCount {
+        let stage = &native.stages[native.uniformStages[i]]
+        let block = data[stage.defaultOffset..stage.defaultOffset + stage.uniformBytes]
+        if !graphBuffer(q, inputs, g.uniforms[i].id, 2 + i, block.len, false, block) {
+            return GraphBindings
+        }
+    }
+    for i in 0..g.bufferCount {
+        let b = &g.buffers[i]
+        let slot = 2 + g.uniformCount + i
+        if b.bytes == 0 || b.bytes > 16777216 || b.count == 0 || b.count > b.bytes / 4 {
+            return GraphInvalid
+        }
+        if b.feedback {
+            if q.feedback != 0 || b.bytes != 64 || !b.history {
+                return GraphInvalid
+            }
+            q.feedback = slot
+        }
+        if b.upload || b.history {
+            if !graphBuffer(q, inputs, b.id, slot, b.bytes, b.upload, data[0..0]) {
+                return GraphBindings
+            }
+        } else {
+            graphWord(q, b.bytes)
+        }
+    }
+    return 0
+}
+
+// Target kinds are independent of platform pixel format numbers.
+func graphTarget(q: &mut GraphPacket, format: str, width: usize, height: usize, external: bool) -> bool {
+    if width == 0 || width > 2048 || height == 0 || height > 2048 {
+        return false
+    }
+    var kind: usize
+    if format == "surface" {
+        kind = 1
+    } else if format == "rgba16float" {
+        kind = 2
+    } else if format == "depth32float" {
+        kind = 3
+    } else if external && format == "rgba8unorm" {
+        kind = 4
+    } else if external && format == "rgba8unorm-srgb" {
+        kind = 5
+    } else {
+        return false
+    }
+    graphWord(q, kind)
+    graphWord(q, width)
+    graphWord(q, height)
+    graphWord(q, graphBit(external))
+    return true
+}
+
+func graphTargets(q: &mut GraphPacket, g: &shader.Graph, frame: &GraphFrame, inputs: []GraphBinding) -> i32 {
+    if !graphTarget(q, "surface", frame.width, frame.height, false) {
+        return GraphExtent
+    }
+    for slot in 0..g.targetCount {
+        let id = g.physical[slot]
+        if id == 0 || id >= g.resourceCount {
+            return GraphInvalid
+        }
+        let target = &g.resources[id]
+        var w = target.width
+        var h = target.height
+        if w == 0 && h == 0 {
+            w = frame.width
+            h = frame.height
+        }
+        if target.external || target.physical != slot || !graphTarget(q, target.format, w, h, false) {
+            return GraphInvalid
+        }
+    }
+    q.targets = g.targetCount + 1
+    for id in 1..g.resourceCount {
+        let r = &g.resources[id]
+        if !r.external {
+            if r.physical >= g.targetCount {
+                return GraphInvalid
+            }
+            q.textures[id] = 1 + r.physical
+            continue
+        }
+        let i = graphBinding(q, inputs, r.id)
+        if q.targets >= q.textures.len || i == inputs.len {
+            return GraphBindings
+        }
+        let t = &inputs[i]
+        if !graphTarget(q, r.format, t.width, t.height, true) {
+            return GraphBindings
+        }
+        let texel: usize = if r.format == "rgba16float" {
+            8
+        } else {
+            4
+        }
+        if t.bytes.len != t.width * t.height * texel {
+            return GraphBindings
+        }
+        q.textures[id] = q.targets
+        q.inputs[q.buffers + q.targets] = t.bytes
+        q.targets += 1
+    }
+    for i in 0..inputs.len {
+        if !q.used[i] {
+            return GraphBindings
+        }
+    }
+    return 0
+}
+
+func graphBit(set: bool) -> usize {
+    if set {
+        return 1
+    }
+    return 0
+}
+
+func graphPassInputs(q: &mut GraphPacket, g: &shader.Graph, p: &shader.GraphPass, s: &shader.NativeStage, enabled: bool) {
+    graphWord(q, p.materialCount)
+    for i in 0..p.materialCount {
+        graphWord(q, 2 + p.materials[i])
+    }
+    graphWord(q, p.inputCount)
+    for i in 0..p.inputCount {
+        let b = &p.inputs[i]
+        if b.texture {
+            var slot = b.slot
+            var kind: usize = 1
+            if p.kind != "compute" {
+                // WGSL pairs begin at binding 1. Metal has independent
+                // zero-based texture and sampler tables.
+                slot = (slot - 1) / 2
+                if b.sampler != 0 {
+                    kind = 2 + graphBit(g.resources[b.resource].repeat)
+                }
+            }
+            graphWord(q, kind)
+            graphWord(q, slot)
+            graphWord(q, q.textures[b.resource])
+        } else {
+            var id = b.resource
+            if b.fallback != 0 && !enabled {
+                id = b.fallback - 1
+            }
+            graphWord(q, 0)
+            graphWord(q, b.slot)
+            graphWord(q, 2 + g.uniformCount + id)
+            graphWord(q, s.lengthSlots[b.slot])
+            graphWord(q, g.buffers[id].count)
+        }
+    }
+}
+
+func graphDispatch(q: &mut GraphPacket, p: &shader.GraphPass, s: &shader.NativeStage, frame: &GraphFrame) -> bool {
+    graphWord(q, s.entryOffset)
+    graphWord(q, s.entryBytes)
+    for i in 0..3 {
+        var grid = p.dispatch[i]
+        if grid == 0 || grid > 65535 {
+            return false
+        }
+        if p.tiled[i] {
+            if i == 2 {
+                return false
+            }
+            let side = if i == 0 {
+                frame.width
+            } else {
+                frame.height
+            }
+            grid = 1 + (side - 1) / grid
+        }
+        graphWord(q, grid)
+    }
+    graphWord(q, s.width)
+    graphWord(q, s.height)
+    graphWord(q, s.depth)
+    return true
+}
+
+func graphDraw(q: &mut GraphPacket, g: &shader.Graph, p: &shader.GraphPass, s: &shader.NativeStage, frame: &GraphFrame) -> i32 {
+    graphWord(q, p.colorCount)
+    for i in 0..p.colorCount {
+        graphWord(q, q.textures[p.colors[i]])
+    }
+    graphWord(q, graphBit(p.load))
+    for i in 0..4 {
+        graphWord(q, math.f32_bits(p.clear[i]) as usize)
+    }
+    graphWord(q, q.textures[p.depth])
+    if s.depthMode == "write" {
+        graphWord(q, 2)
+    } else if s.depthMode == "test" {
+        graphWord(q, 1)
+    } else if s.depthMode == "off" {
+        graphWord(q, 0)
+    } else {
+        return GraphInvalid
+    }
+    let first = 2 + g.uniformCount
+    var vertex: usize
+    var indices: usize
+    if p.indexed {
+        var bytes = frame.vertices.len
+        if p.vertexSource > 0 {
+            let id = p.vertexSource - 1
+            vertex = first + id
+            bytes = g.buffers[id].bytes
+        }
+        if bytes % 32 != 0 || q.maxIndex >= bytes / 32 || p.indexCount > frame.indices.len / 4 {
+            return GraphMesh
+        }
+        if p.indirectCount == 0 {
+            indices = p.indexCount
+            if indices == 0 {
+                indices = frame.indices.len / 4
+            }
+        }
+    }
+    var instances: usize
+    var arguments: usize
+    var count = p.instanceLimit
+    if p.indirectCount > 0 {
+        arguments = first + p.arguments
+        instances = first + p.instances
+    } else if count > 0 {
+        instances = first + p.instances
+        if p.conditional {
+            count = frame.count
+        }
+    }
+    graphWord(q, graphBit(p.indexed))
+    graphWord(q, vertex)
+    graphWord(q, indices)
+    graphWord(q, instances)
+    graphWord(q, count)
+    graphWord(q, arguments)
+    graphWord(q, p.indirectCount)
+    return 0
+}
+
+func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, pixels: usize, feedback: usize) -> i32 {
+    if !shader.NativeGraphValid(native, data) || inputs.len > q.used.len {
+        return GraphInvalid
+    }
+    let g = &native.graph
+    if g.maxSide > 2048 || frame.width == 0 || frame.height == 0 || frame.width > g.maxSide || frame.height > g.maxSide || pixels != 4 * frame.width * frame.height || frame.repeats > 256 {
+        return GraphExtent
+    }
+    if (g.gate == "" && frame.count != 0) || (g.gateLimit > 0 && frame.count > g.gateLimit) {
+        return GraphExtent
+    }
+    q.buffers = 2 + g.uniformCount + g.bufferCount
+    q.n = 10
+    let buffers = graphBuffers(q, native, data, frame, inputs)
+    if buffers != 0 {
+        return buffers
+    }
+    if feedback != 0 && (feedback != 64 || q.feedback == 0) {
+        return GraphExtent
+    }
+    let targets = graphTargets(q, g, frame, inputs)
+    if targets != 0 {
+        return targets
+    }
+    var passes: u32
+    for step in 0..g.passCount {
+        let index = g.order[step]
+        let p = &g.passes[index]
+        if p.conditional && frame.count == 0 {
+            continue
+        }
+        let s = &native.stages[native.passStages[index]]
+        let compute = p.kind == "compute"
+        graphWord(q, graphBit(compute))
+        graphWord(q, graphBit(p.once))
+        if compute {
+            graphWord(q, s.computeOffset)
+            graphWord(q, s.computeBytes)
+        } else {
+            graphWord(q, s.renderOffset)
+            graphWord(q, s.renderBytes)
+        }
+        graphPassInputs(q, g, p, s, frame.count != 0)
+        if compute {
+            if !graphDispatch(q, p, s, frame) {
+                return GraphInvalid
+            }
+        } else {
+            let result = graphDraw(q, g, p, s, frame)
+            if result != 0 {
+                return result
+            }
+        }
+        passes += 1
+    }
+    if q.n >= q.words.len || passes == 0 {
+        return GraphInvalid
+    }
+    q.words[0] = 0x3147464b
+    q.words[1] = frame.width as u32
+    q.words[2] = frame.height as u32
+    q.words[3] = math.max(1usize, frame.repeats) as u32
+    q.words[4] = q.buffers as u32
+    q.words[5] = q.targets as u32
+    q.words[6] = passes
+    q.words[7] = q.feedback as u32
+    q.words[8] = g.uniformCount as u32
+    q.words[9] = native.guardBytes as u32
+    return 0
+}
+
+// Validate application inputs on any target, without opening a GPU.
+func CheckGraphFrame(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, pixelBytes: usize, feedbackBytes: usize) -> i32 {
+    var packet: GraphPacket
+    return graphPacket(&mut packet, program, data, frame, inputs, pixelBytes, feedbackBytes)
+}
+
+// The final display target is tightly packed, top-down RGBA8Unorm.
+// An optional 64-byte feedback slice receives the last feedback(u32, 16).
+// Neither output is touched on error. Keep the output slices disjoint.
+func RenderGraphWithFeedback(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, mut pixels: []mut u8, mut feedback: []mut u8) -> !void uses /gpu:rw {
+    var q: GraphPacket
+    let error = graphPacket(&mut q, program, data, frame, inputs, pixels.len, feedback.len)
+    if error != 0 {
+        fail error
+    }
+    let result = gpu.graph(q.words[..q.n], data[..program.bytes], q.inputs[..q.buffers + q.targets], pixels, feedback)
+    if result != 0 {
+        fail result
+    }
+}
+
+func RenderGraph(program: &NativeGraph, data: []u8, frame: &GraphFrame, inputs: []GraphBinding, mut pixels: []mut u8) -> !void uses /gpu:rw {
+    var feedback: [1]u8
+    RenderGraphWithFeedback(program, data, frame, inputs, pixels, feedback[..0])?
+}

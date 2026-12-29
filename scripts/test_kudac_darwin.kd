@@ -22,6 +22,9 @@ const (
     SignPage: usize = 4096
     Start: usize = 1024
     MetalStart: usize = 1280
+    MetalSend: usize = 1
+    MetalSend6: usize = 2
+    MetalColor: usize = 4
     Four: usize = 0x100000000
 )
 
@@ -515,25 +518,61 @@ func literalTable(name: str, wanted: str) -> bool uses /io/stderr:wo {
     return false
 }
 
-func validAt(name: str, wanted: str, start: usize, metal: bool) -> bool uses /io/stderr:wo {
+func validAt(name: str, wanted: str, start: usize, messages: usize) -> bool uses /io/stderr:wo {
     codeStart = start
-    return size > codeStart && commands(name, metal) && signature(name) && imports(name, metal) && literalTable(name, wanted) && calls(name)
+    let metal = messages != 0
+    return size > codeStart && commands(name, metal) && signature(name) && imports(name, metal) && literalTable(name, wanted) && calls(name, messages)
 }
 
 func valid(name: str, wanted: str) -> bool uses /io/stderr:wo {
-    return validAt(name, wanted, Start, false)
+    return validAt(name, wanted, Start, 0)
+}
+
+// Match the complete register loads immediately before ADRP/LDR/BLR.
+// A variadic call would put the trailing words on the stack.
+func argumentLoads(at: usize, loads: []usize) -> bool {
+    let bytes = 8 + 4 * loads.len
+    if at < codeStart + bytes {
+        return false
+    }
+    for i, word in loads {
+        if little(at - bytes + i * 4, 4) != word {
+            return false
+        }
+    }
+    return true
+}
+
+func messageRegisters(at: usize) -> usize {
+    // x0..x7 follow the return slot. x7 itself addresses the block
+    // until the final load of the indexed indirect draw.
+    let words: [8]usize = [0xf94004e0, 0xf94008e1, 0xf9400ce2, 0xf94010e3, 0xf94014e4, 0xf94018e5, 0xf9401ce6, 0xf94020e7]
+    if argumentLoads(at, words[0..5]) {
+        return MetalSend
+    }
+    if argumentLoads(at, words[..]) {
+        return MetalSend6
+    }
+    // The void color setter has no return slot. x0, x1 hold the receiver
+    // and selector and d0..d3 carry the four components of MTLClearColor.
+    let color: [6]usize = [0xf94000e0, 0xf94004e1, 0xfd4008e0, 0xfd400ce1, 0xfd4010e2, 0xfd4014e3]
+    if argumentLoads(at, color[..]) {
+        return MetalColor
+    }
+    return 0
 }
 
 // The words before the first literal hold no instruction that enters the
 // kernel, with any number in it (svc #0x80 is the word 0xd4001001). Every call
 // through a register takes the address of an imported function, and every
 // import has such a call.
-func calls(name: str) -> bool uses /io/stderr:wo {
+func calls(name: str, messages: usize) -> bool uses /io/stderr:wo {
     var end = codeStart + codeSize
     if literals != 0 {
         end = little(pair(entry + 8) - Four, 4)
     }
     var called: [64]bool
+    var seen: usize
     var at = codeStart
     while at + 4 <= end {
         let word = little(at, 4)
@@ -552,17 +591,12 @@ func calls(name: str) -> bool uses /io/stderr:wo {
             }
             let index = (to - wordsAt) / 8
             if symbol(index) == "_objc_msgSend" {
-                // The receiver, selector and three words precede the
-                // ADRP/LDR/BLR. A variadic stack call would lose x2..x4.
-                if at < codeStart + 28 {
+                let registers = messageRegisters(at)
+                if registers == 0 {
+                    eprintln("FAIL {}: unexpected objc_msgSend argument registers at {}", name, at)
                     return false
                 }
-                for arg in 0..5 {
-                    let loadArg = 0xf94000e0 | ((arg + 1) << 10) | arg
-                    if bad(name, "objc_msgSend argument", little(at - 28 + 4 * arg, 4), loadArg) {
-                        return false
-                    }
-                }
+                seen |= registers
             }
             called[index] = true
         }
@@ -574,7 +608,7 @@ func calls(name: str) -> bool uses /io/stderr:wo {
             return false
         }
     }
-    return true
+    return !bad(name, "objc_msgSend register sets", seen, messages)
 }
 
 func inside(s: str) -> bool {
@@ -601,41 +635,66 @@ func small() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return true
 }
 
+func metalProgram(prefix: str, body: str, wanted: str, messages: usize) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let program = cat("pkg metal\nfunc render() -> i32 uses /gpu:rw ", body)
+    let modes = ["rw", "ctl"]
+    for mode in modes {
+        let name = cat(prefix, mode)
+        let main = cat("\nfunc main() -> i32 uses /gpu:", cat(mode, " { return render() }\n"))
+        if !build(name, cat(program, main)) || !validAt(name, wanted, MetalStart, messages) {
+            return false
+        }
+    }
+    // Permission alone may reserve header space but does not link Metal.
+    let cpu = cat(program, "\nfunc main() -> i32 uses /gpu:rw { return 0 }\n")
+    if !build("no-metal", cpu) || !validAt("no-metal", "", MetalStart, 0) || importCount != 1 || inside("MTLCreateSystemDefaultDevice") {
+        return false
+    }
+    let denied = ["", " uses /gpu:ro", " uses /gpu:wo"]
+    for access in denied {
+        // Test the built-in itself as well as the capability on its caller.
+        let main = cat("\nfunc main() -> i32", cat(access, " "))
+        let direct = cat("pkg metal", cat(main, body))
+        let wrapped = cat(program, cat(main, "{ return render() }\n"))
+        let sources = [direct, wrapped]
+        for src in sources {
+            let file = path("denied.kd")
+            if !save(file, src.bytes()) || compile("denied", "darwin/arm64", "--target=native", file) == 0 || !contains(text(), "KD4201") || fs.exists(path("denied")) {
+                eprintln("FAIL expected missing {} GPU authority, got [{}]", prefix, text())
+                return false
+            }
+        }
+    }
+    return true
+}
+
 // Inspect these images on Linux. No GPU or Apple SDK is required.
 func metalImages() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    let program = """
-        pkg compute
-        func render() -> i32 uses /gpu:rw {
+    let compute = """
+        {
             var inputs: [1][]u8 = [b"abcd"]
             var out: [4]u8
             let strides: [2]usize = [4,4]
             return gpu.dispatch("kernel void f() {}", "f", inputs[..],out[..],strides[..],1,1,1)
         }
         """
-    let kernel = "kernel void f() {}"
-    let modes = ["rw", "ctl"]
-    for mode in modes {
-        let name = cat("metal-", mode)
-        let main = cat("\nfunc main() -> i32 uses /gpu:", cat(mode, " { return render() }\n"))
-        if !build(name, cat(program, main)) || !validAt(name, kernel, MetalStart, true) {
-            return false
-        }
-    }
-    // Permission alone may reserve header space but does not link Metal.
-    let cpu = cat(program, "\nfunc main() -> i32 uses /gpu:rw { return 0 }\n")
-    if !build("no-metal", cpu) || !validAt("no-metal", "", MetalStart, false) || importCount != 1 || inside("MTLCreateSystemDefaultDevice") {
+    if !metalProgram("metal-", compute, "kernel void f() {}", MetalSend) {
         return false
     }
-    let denied = ["", " uses /gpu:ro"]
-    for access in denied {
-        let src = cat(program, cat("\nfunc main() -> i32", cat(access, " { return render() }\n")))
-        let file = path("denied.kd")
-        if !save(file, src.bytes()) || compile("denied", "darwin/arm64", "--target=native", file) == 0 || !contains(text(), "KD4201") || fs.exists(path("denied")) {
-            eprintln("FAIL expected missing GPU authority, got [{}]", text())
-            return false
+    let graph = """
+        {
+            var words: [8]u32
+            var inputs: [1][]u8 = [b"abcd"]
+            var pixels: [4]u8
+            var feedback: [4]u8
+            return gpu.graph(words[..], b"graph", inputs[..], pixels[..], feedback[..])
         }
+        """
+    let draw = "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"
+    if !metalProgram("metal-graph-", graph, draw, MetalSend | MetalSend6 | MetalColor) {
+        return false
     }
-    println("PASS Metal load commands, chained imports, argument registers and GPU authority")
+    println("PASS Metal compute and graph load commands, chained imports, argument registers and GPU authority")
     return true
 }
 

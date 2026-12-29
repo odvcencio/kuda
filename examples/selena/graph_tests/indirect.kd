@@ -1,0 +1,117 @@
+pkg graph_tests
+
+import std.selena
+
+// The first frame is always valid. A second-frame rejection must withhold
+// both readbacks, including the results of the successful first frame.
+const (
+    boundsGraph = """
+        graph Bounds(size: uvec2) {
+            uniform view: fill
+            buffer mode: upload(u32, 1)
+            buffer poses: storage(vec4, 2)
+            buffer args: storage(u32, 5)
+            buffer audit: feedback(u32, 16)
+            resource z: textureDepth2d(size)
+            pass draw = render fill(view) indirect(poses, args, 1) -> color(swapchain), depth(z)
+            pass setup = compute fill.prepare(frame: view, choice: mode, rows: poses, draws: args, report: audit) dispatch(1, 1, 1)
+        }
+        """
+    boundsShader = """
+        compute {
+            struct Frame { reserved: [7]vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read choice: [1]u32;
+            @group(0) @binding(2) storage read_write rows: [2]vec4;
+            @group(0) @binding(3) storage read_write draws: [5]u32;
+            @group(0) @binding(4) storage read_write report: [16]u32;
+            @workgroup(1) kernel prepare(gid: global_invocation_id) {
+                rows[0u] = vec4(16.0, 0.0, 0.0, 0.0);
+                rows[1u] = vec4(0.0);
+                draws[0u] = 3u;
+                draws[1u] = 1u;
+                draws[2u] = 3u;
+                draws[3u] = 0u - 1u;
+                draws[4u] = 1u;
+                report[0u] = report[0u] + 1u;
+                if report[0u] == 2u {
+                    if choice[0u] == 1u { draws[0u] = 6u; }
+                    if choice[0u] == 2u { draws[1u] = 2u; }
+                    if choice[0u] == 3u { draws[3u] = 0u - 2u; }
+                    if choice[0u] == 4u { draws[3u] = 1u; }
+                }
+            }
+        }
+        material Fill {
+            instance pose: vec4
+            vertex(geo) -> vec4 { return mvp * vec4(geo.position + pose.xyz, 1.0) }
+            surface(geo) -> color { return vec3(1.0, 1.0, 0.0) }
+        }
+        """
+)
+
+func bounds(f: &mut Fixture) -> bool uses /io/stderr:wo {
+    let shaders = [selena.GraphShader.{ alias: "fill", source: boundsShader }]
+    return link(f, boundsGraph, shaders[..])
+}
+
+func indirectBounds() -> bool uses /gpu:rw, /io/stderr:wo {
+    var f: Fixture
+    guard bounds(&mut f) else {
+        return false
+    }
+    var vertices: [128]u8
+    var indices: [24]u8
+    guard triangleMesh(vertices[..], indices[..]) else {
+        return false
+    }
+    // Only the second triplet (1, 2, 3) is valid with baseVertex = -1.
+    // The last instance is visible. The first is outside the viewport.
+    indices[12] = 1
+    indices[16] = 2
+    indices[20] = 3
+    let frame = selena.GraphFrame.{ width: width, height: height, vertices: vertices[..], indices: indices[..], repeats: 2 }
+    var choice: [4]u8
+    let inputs = [selena.GraphBinding.{ name: "mode", bytes: choice[..] }]
+    var image: [bytes]u8
+    var words: [64]u8
+    for mode in 0..5 {
+        choice[0] = mode as u8
+        for i in 0..image.len {
+            image[i] = 77
+        }
+        for i in 0..words.len {
+            words[i] = 99
+        }
+        let result = selena.RenderGraphWithFeedback(&f.program, f.code[..], &frame, inputs[..], image[..], words[..])
+        if mode == 0 {
+            if result.err != 0 || words[0] != 2 {
+                eprintln("Valid indirect range: {}, feedback {}", selena.GraphMessage(result.err), words[0])
+                return false
+            }
+            for i in 0..width * height {
+                if !pixel(image[..], i % width, i / width, 255, 255, 0) {
+                    return false
+                }
+            }
+        } else {
+            if result.err != selena.GraphIndirect {
+                eprintln("Invalid indirect case {} returned {}", mode, selena.GraphMessage(result.err))
+                return false
+            }
+            for value in image {
+                if value != 77 {
+                    eprintln("Invalid indirect case {} published an image.", mode)
+                    return false
+                }
+            }
+            for value in words {
+                if value != 99 {
+                    eprintln("Invalid indirect case {} published feedback.", mode)
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
