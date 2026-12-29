@@ -1,0 +1,648 @@
+// std.tar — reads tar archives: ustar, pax (POSIX.1-2001) and GNU long names.
+//
+// It works on pieces, so an archive needs no memory of its size. It touches no
+// file: the caller gets each entry and then its data.
+//
+//     var t: tar.Reader
+//     tar.Start(&mut t)
+//     while true {
+//         // The next piece of the archive, empty at its end.
+//         let part = ...
+//         if part.len == 0 { break }
+//         var at: usize = 0
+//         while at < part.len {
+//             let step = tar.Next(&mut t, part[at..part.len])?
+//             if step.event == tar.Event.Entry {
+//                 // tar.Path(&t), t.kind, t.size, t.executable, tar.Target(&t)
+//             } else if step.event == tar.Event.Data {
+//                 // The next bytes of the file: part[at..at + step.used].
+//             }
+//             at += step.used
+//         }
+//     }
+//     tar.Finish(&t)?
+//
+// The archive can be hostile. Next refuses a path or a link that leaves the
+// folder of the archive, and everything that is not a file, a folder or a
+// symbolic link. Two dangers are left to the caller. A path can pass through a
+// link that an earlier entry made, so make the links last, after all files. And
+// a path can occur twice, so create each file as a new one.
+pkg std.tar
+
+// Why an archive is refused.
+enum TarErr {
+    // A header without the mark of ustar or of GNU tar.
+    Magic,
+    Checksum,
+    // A size, a mode or a checksum that is not an octal number.
+    Number,
+    // An entry that is no file, folder or symbolic link: its letter.
+    Type(u8),
+    // A folder or a link with data.
+    Size,
+    // A pax header with a wrong form, or two names for one entry.
+    Extended,
+    // The path or the target has more than 4096 bytes.
+    Long,
+    Empty,
+    Zero,
+    Absolute,
+    // A part of the path is empty, `.` or `..`.
+    Part,
+    // The target of a link leaves the archive.
+    Target,
+    // The archive ends before its two blocks of zeros.
+    Truncated,
+    // Data behind the two blocks of zeros.
+    Extra,
+}
+
+enum Kind {
+    File,
+    Folder,
+    Link,
+}
+
+enum Event {
+    // The input is used up.
+    More,
+    // A new entry. Its fields are valid until the next one.
+    Entry,
+    // The bytes that this call took belong to the file.
+    Data,
+    // The two blocks of zeros.
+    End,
+}
+
+struct Step {
+    event: Event,
+    // How many bytes of the input the call took.
+    used: usize,
+}
+
+enum State {
+    Header,
+    Data,
+    Padding,
+    // The data of a header for the next entry, or for all.
+    Pax,
+    Global,
+    LongPath,
+    LongLink,
+    End,
+}
+
+// What the value of a pax record is for.
+enum Field {
+    Unknown,
+    Path,
+    Link,
+    Size,
+    Comment,
+}
+
+const (
+    BLOCK: usize = 512
+    MAX_PATH: usize = 4096
+)
+
+// It takes about 9 KB.
+struct Reader {
+    kind: Kind,
+    size: u64,
+    // The owner may start the file.
+    executable: bool,
+    path: [4096]u8,
+    pathSize: usize,
+    target: [4096]u8,
+    targetSize: usize,
+    // The comment of the global header. In an archive that git made, it is the
+    // id of the commit.
+    comment: [64]u8,
+    commentSize: usize,
+    state: State,
+    block: [512]u8,
+    have: usize,
+    zeros: usize,
+    // Bytes that are left of the data, and of the zeros behind it.
+    rest: u64,
+    padding: u64,
+    // The headers before this entry gave these.
+    hasPath: bool,
+    hasTarget: bool,
+    hasSize: bool,
+    givenSize: u64,
+    // The record in a pax header: its length, what is left of it, its key.
+    record: u64,
+    digits: u64,
+    left: u64,
+    inKey: bool,
+    inValue: bool,
+    key: [16]u8,
+    keySize: usize,
+    field: Field,
+    // A long name ended with its zero.
+    ended: bool,
+}
+
+// Start gets ready for a new archive.
+func Start(t: &mut Reader) {
+    t.state = State.Header
+    t.have = 0
+    t.zeros = 0
+    t.commentSize = 0
+    t.pathSize = 0
+    t.targetSize = 0
+    t.hasPath = false
+    t.hasTarget = false
+    t.hasSize = false
+}
+
+// Path is the path of the entry, without a slash at its end.
+func Path(t: &Reader) -> []u8 {
+    return t.path[0..t.pathSize]
+}
+
+// Target is where the symbolic link points.
+func Target(t: &Reader) -> []u8 {
+    return t.target[0..t.targetSize]
+}
+
+// Comment is the comment of the global header, and empty without one.
+func Comment(t: &Reader) -> []u8 {
+    return t.comment[0..t.commentSize]
+}
+
+// ── Paths ────────────────────────────────────────────────────────────────────
+// CheckPath fails unless each part of the path is a name.
+func CheckPath(path: []u8) -> void ! TarErr {
+    if path.len == 0 {
+        fail TarErr.Empty
+    }
+    if path[0] == 47 {
+        fail TarErr.Absolute
+    }
+    var start: usize = 0
+    for i in 0..path.len + 1 {
+        if i < path.len && path[i] == 0 {
+            fail TarErr.Zero
+        }
+        if i < path.len && path[i] != 47 {
+            continue
+        }
+        let part = path[start..i]
+        if part.len == 0 || part == b"." || part == b".." {
+            fail TarErr.Part
+        }
+        start = i + 1
+    }
+}
+
+// Inside says whether a link at `path` stays in the folder where `path`
+// starts. The `..` parts of the target must come before its first name, and
+// there may be no more of them than folders above the link. The folder of the
+// link is a real one, so these parts lead to a real folder in the archive. The
+// names behind them only lead down, and where one is a link, the same is true
+// for its own target. A target such as `a/../b` is refused: if `a` is a link,
+// its `..` can lead anywhere.
+func Inside(path: []u8, target: []u8) -> bool {
+    if target.len == 0 || target[0] == 47 {
+        return false
+    }
+    var above: usize = 0
+    for c in path {
+        if c == 47 {
+            above += 1
+        }
+    }
+    var named = false
+    var start: usize = 0
+    for i in 0..target.len + 1 {
+        if i < target.len && target[i] == 0 {
+            return false
+        }
+        if i < target.len && target[i] != 47 {
+            continue
+        }
+        let part = target[start..i]
+        if part == b".." {
+            if named || above == 0 {
+                return false
+            }
+            above -= 1
+        } else if part.len != 0 && part != b"." {
+            named = true
+        }
+        start = i + 1
+    }
+    return true
+}
+
+// ── Headers ──────────────────────────────────────────────────────────────────
+// An octal number with blanks before it and blanks or zeros behind it.
+func number(field: []u8) -> u64 ! TarErr {
+    var i: usize = 0
+    while i < field.len && field[i] == 32 {
+        i += 1
+    }
+    let first = i
+    var n: u64 = 0
+    while i < field.len && field[i] >= 48 && field[i] <= 55 {
+        n = n * 8 + (field[i] - 48) as u64
+        i += 1
+    }
+    if i == first {
+        fail TarErr.Number
+    }
+    while i < field.len {
+        if field[i] != 0 && field[i] != 32 {
+            fail TarErr.Number
+        }
+        i += 1
+    }
+    return n
+}
+
+// The size of a text that ends at a zero or at the end of its field.
+func textSize(field: []u8) -> usize ! TarErr {
+    var n: usize = 0
+    while n < field.len && field[n] != 0 {
+        n += 1
+    }
+    for i in n..field.len {
+        if field[i] != 0 {
+            fail TarErr.Zero
+        }
+    }
+    return n
+}
+
+func addPath(t: &mut Reader, b: u8) -> void ! TarErr {
+    if t.pathSize == MAX_PATH {
+        fail TarErr.Long
+    }
+    t.path[t.pathSize] = b
+    t.pathSize += 1
+}
+
+func addTarget(t: &mut Reader, b: u8) -> void ! TarErr {
+    if t.targetSize == MAX_PATH {
+        fail TarErr.Long
+    }
+    t.target[t.targetSize] = b
+    t.targetSize += 1
+}
+
+// Begin the data of a header for the next entry.
+func extension(t: &mut Reader, state: State, size: u64) {
+    t.rest = size
+    t.padding = (0 - size) & 511
+    t.state = state
+    t.record = 0
+    t.digits = 0
+    t.inKey = false
+    t.inValue = false
+    t.ended = false
+}
+
+// A full block that should be a header. True if it is an entry.
+func header(t: &mut Reader) -> bool ! TarErr {
+    var sum: u64 = 0
+    for i in 0..BLOCK {
+        sum += t.block[i] as u64
+    }
+    if sum == 0 {
+        t.zeros += 1
+        if t.zeros == 2 {
+            if t.hasPath || t.hasTarget || t.hasSize {
+                fail TarErr.Extended
+            }
+            t.state = State.End
+        }
+        return false
+    }
+    if t.zeros != 0 {
+        fail TarErr.Truncated
+    }
+    // The field of the checksum counts as eight blanks.
+    for i in 148..156 {
+        sum -= t.block[i] as u64
+    }
+    if sum + 256 != number(t.block[148..156])? {
+        fail TarErr.Checksum
+    }
+    let ustar = t.block[257..265] == b"ustar\x0000"
+    if !ustar && t.block[257..265] != b"ustar  \x00" {
+        fail TarErr.Magic
+    }
+    var size = number(t.block[124..136])?
+    let letter = t.block[156]
+    if letter == 120 {
+        extension(t, State.Pax, size)
+        return false
+    }
+    if letter == 103 {
+        extension(t, State.Global, size)
+        return false
+    }
+    if letter == 76 {
+        if t.hasPath {
+            fail TarErr.Extended
+        }
+        t.hasPath = true
+        t.pathSize = 0
+        extension(t, State.LongPath, size)
+        return false
+    }
+    if letter == 75 {
+        if t.hasTarget {
+            fail TarErr.Extended
+        }
+        t.hasTarget = true
+        t.targetSize = 0
+        extension(t, State.LongLink, size)
+        return false
+    }
+    if !t.hasPath {
+        t.pathSize = 0
+        // GNU tar has other fields in the place of the prefix.
+        if ustar && t.block[345] != 0 {
+            for i in 0..textSize(t.block[345..500])? {
+                addPath(t, t.block[345 + i])?
+            }
+            addPath(t, 47)?
+        }
+        for i in 0..textSize(t.block[0..100])? {
+            addPath(t, t.block[i])?
+        }
+    }
+    if letter == 48 || letter == 0 {
+        t.kind = Kind.File
+    } else if letter == 53 {
+        t.kind = Kind.Folder
+    } else if letter == 50 {
+        t.kind = Kind.Link
+    } else {
+        fail TarErr.Type(letter)
+    }
+    t.executable = (number(t.block[100..108])? & 64) != 0
+    if t.hasSize {
+        size = t.givenSize
+    }
+    if t.kind != Kind.File && size != 0 {
+        fail TarErr.Size
+    }
+    if t.kind == Kind.Folder && t.pathSize > 1 && t.path[t.pathSize - 1] == 47 {
+        t.pathSize -= 1
+    }
+    CheckPath(Path(t))?
+    if t.kind != Kind.Link {
+        t.targetSize = 0
+    } else if !t.hasTarget {
+        t.targetSize = 0
+        for i in 0..textSize(t.block[157..257])? {
+            addTarget(t, t.block[157 + i])?
+        }
+    }
+    if t.kind == Kind.Link && !Inside(Path(t), Target(t)) {
+        fail TarErr.Target
+    }
+    t.hasPath = false
+    t.hasTarget = false
+    t.hasSize = false
+    t.size = size
+    t.rest = size
+    t.padding = (0 - size) & 511
+    if size != 0 {
+        t.state = State.Data
+    }
+    return true
+}
+
+// ── Pax headers ──────────────────────────────────────────────────────────────
+// The key of a record is complete.
+func chosen(t: &mut Reader) -> void ! TarErr {
+    let key = t.key[0..t.keySize]
+    let global = t.state == State.Global
+    t.field = Field.Unknown
+    if key == b"path" {
+        t.field = Field.Path
+        if global || t.hasPath {
+            fail TarErr.Extended
+        }
+        t.hasPath = true
+        t.pathSize = 0
+    } else if key == b"linkpath" {
+        t.field = Field.Link
+        if global || t.hasTarget {
+            fail TarErr.Extended
+        }
+        t.hasTarget = true
+        t.targetSize = 0
+    } else if key == b"size" {
+        t.field = Field.Size
+        // An empty value is not a number.
+        if global || t.hasSize || t.left == 1 {
+            fail TarErr.Extended
+        }
+        t.hasSize = true
+        t.givenSize = 0
+    } else if key == b"comment" && global {
+        t.field = Field.Comment
+        t.commentSize = 0
+    }
+}
+
+func value(t: &mut Reader, b: u8) -> void ! TarErr {
+    if t.field == Field.Path || t.field == Field.Link {
+        if b == 0 {
+            fail TarErr.Zero
+        }
+        if t.field == Field.Path {
+            addPath(t, b)?
+        } else {
+            addTarget(t, b)?
+        }
+    } else if t.field == Field.Size {
+        if b < 48 || b > 57 || t.givenSize > 0xffffffffffff {
+            fail TarErr.Number
+        }
+        t.givenSize = t.givenSize * 10 + (b - 48) as u64
+    } else if t.field == Field.Comment && t.commentSize < 64 {
+        t.comment[t.commentSize] = b
+        t.commentSize += 1
+    }
+}
+
+// One byte of the records `length key=value\n`. The length counts all of its
+// record.
+func pax(t: &mut Reader, b: u8) -> void ! TarErr {
+    if !t.inKey && !t.inValue {
+        if b != 32 {
+            if b < 48 || b > 57 || t.record > 0xffffffffffff {
+                fail TarErr.Extended
+            }
+            t.record = t.record * 10 + (b - 48) as u64
+            t.digits += 1
+            return
+        }
+        // The shortest record behind the blank is `k=` and the line end.
+        if t.digits == 0 || t.record < t.digits + 4 {
+            fail TarErr.Extended
+        }
+        t.left = t.record - t.digits - 1
+        t.keySize = 0
+        t.inKey = true
+        return
+    }
+    t.left -= 1
+    if t.left == 0 {
+        if t.inKey || b != 10 {
+            fail TarErr.Extended
+        }
+        t.inValue = false
+        t.record = 0
+        t.digits = 0
+        return
+    }
+    if t.inValue {
+        value(t, b)?
+        return
+    }
+    if b != 61 {
+        // No key that matters fills the buffer.
+        if t.keySize < 16 {
+            t.key[t.keySize] = b
+            t.keySize += 1
+        }
+        return
+    }
+    chosen(t)?
+    t.inKey = false
+    t.inValue = true
+}
+
+// One byte of a GNU long name. It ends with a zero.
+func longName(t: &mut Reader, b: u8) -> void ! TarErr {
+    if b == 0 {
+        t.ended = true
+        return
+    }
+    if t.ended {
+        fail TarErr.Zero
+    }
+    if t.state == State.LongPath {
+        addPath(t, b)?
+    } else {
+        addTarget(t, b)?
+    }
+}
+
+// ── Calls ────────────────────────────────────────────────────────────────────
+// Next reads on until something happens or the input is used up. An error ends
+// the archive: call Start before the next one. After the errors Type, Size,
+// Absolute, Part and Target, Path is the path of the entry that is refused.
+func Next(t: &mut Reader, input: []u8) -> Step ! TarErr {
+    var at: usize = 0
+    while at < input.len {
+        if t.state == State.Header {
+            while at < input.len && t.have < BLOCK {
+                t.block[t.have] = input[at]
+                t.have += 1
+                at += 1
+            }
+            if t.have < BLOCK {
+                break
+            }
+            t.have = 0
+            if header(t)? {
+                return Step.{ event: Event.Entry, used: at }
+            }
+            if t.state == State.End {
+                return Step.{ event: Event.End, used: at }
+            }
+            if t.state != State.Header && t.rest == 0 {
+                t.state = State.Header
+            }
+        } else if t.state == State.Data {
+            // Only a call that starts here comes here, so `at` is 0.
+            var n = input.len
+            if n as u64 > t.rest {
+                n = t.rest as usize
+            }
+            t.rest -= n as u64
+            if t.rest == 0 {
+                t.state = State.Padding
+            }
+            return Step.{ event: Event.Data, used: n }
+        } else if t.state == State.Padding {
+            if t.padding == 0 {
+                t.state = State.Header
+                continue
+            }
+            at += 1
+            t.padding -= 1
+        } else if t.state == State.End {
+            if input[at] != 0 {
+                fail TarErr.Extra
+            }
+            at += 1
+        } else {
+            if t.state == State.Pax || t.state == State.Global {
+                pax(t, input[at])?
+            } else {
+                longName(t, input[at])?
+            }
+            at += 1
+            t.rest -= 1
+            if t.rest == 0 {
+                // A record must not be open.
+                if t.inKey || t.inValue || t.digits != 0 {
+                    fail TarErr.Extended
+                }
+                t.state = State.Padding
+            }
+        }
+    }
+    return Step.{ event: Event.More, used: at }
+}
+
+// Finish fails unless the archive is complete. Call it after the last Next. The
+// step is always the end.
+func Finish(t: &Reader) -> Step ! TarErr {
+    if t.state != State.End {
+        fail TarErr.Truncated
+    }
+    return Step.{ event: Event.End, used: 0 }
+}
+
+// Reason says in words why a call failed.
+func Reason(r: Step ! TarErr) -> str {
+    return match r {
+        Result.Ok(step) => "no error",
+        TarErr.Magic => "tar: a header has no known format",
+        TarErr.Checksum => "tar: the checksum of a header is wrong",
+        TarErr.Number => "tar: a size, a mode or a checksum is not a number",
+        TarErr.Type(letter) => typeReason(letter),
+        TarErr.Size => "tar: a folder or a link has data",
+        TarErr.Extended => "tar: an extended header has a wrong form",
+        TarErr.Long => "tar: a path has more than 4096 bytes",
+        TarErr.Empty => "tar: a path is empty",
+        TarErr.Zero => "tar: a path has a zero byte",
+        TarErr.Absolute => "tar: a path is absolute",
+        TarErr.Part => "tar: a part of a path is empty, '.' or '..'",
+        TarErr.Target => "tar: a symbolic link leads out of the archive",
+        TarErr.Truncated => "tar: the archive ends before its two blocks of zeros",
+        TarErr.Extra => "tar: there is data behind the end of the archive",
+    }
+}
+
+func typeReason(letter: u8) -> str {
+    return match letter {
+        49 => "tar: a hard link",
+        51 => "tar: a character device",
+        52 => "tar: a block device",
+        54 => "tar: a FIFO",
+        _ => "tar: an entry that is no file, folder or symbolic link",
+    }
+}

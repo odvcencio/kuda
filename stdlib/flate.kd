@@ -1,0 +1,890 @@
+// std.flate — unpacks DEFLATE data (RFC 1951) and gzip files (RFC 1952).
+//
+// It works on pieces, so a program can unpack a file that does not fit in
+// memory, or one that is still arriving. It takes no memory of its own: the
+// Reader holds everything, and it has a fixed size.
+//
+//     var z: flate.Reader
+//     flate.StartGzip(&mut z)
+//     while true {
+//         // The next piece of the file, empty at its end.
+//         let part = ...
+//         var at: usize = 0
+//         while true {
+//             at += flate.Next(&mut z, part[at..part.len])?
+//             let out = flate.Output(&z)
+//             if out.len == 0 && at == part.len { break }
+//             // Use out here.
+//         }
+//         if part.len == 0 { break }
+//     }
+//     flate.Finish(&z)?
+//
+// The data can be hostile. A wrong input gives an error, and never a read or a
+// write outside the Reader. DEFLATE can turn 1 byte into 1,032, so count what
+// comes out and stop at a limit of your own.
+pkg std.flate
+
+// Why data is refused.
+enum FlateErr {
+    // Not the start of a gzip file.
+    Header,
+    // The header names a method that is not DEFLATE.
+    Method,
+    // The CRC-16 of the header is wrong.
+    HeaderSum,
+    // A block of type 3.
+    BlockType,
+    // The two lengths of a stored block do not agree.
+    StoredLength,
+    // The code lengths of a block do not make a code.
+    Lengths,
+    // A bit pattern that the code of the block does not have.
+    Code,
+    // A distance that reaches before the start of the data.
+    Distance,
+    // The CRC-32 of the data is wrong.
+    Sum,
+    // The length of the data is wrong.
+    Length,
+    // The data ends too early.
+    Truncated,
+    // Data behind the last member that is not a member, or after StartRaw
+    // anything behind the last block.
+    Extra,
+    // Unpack only: the output buffer is too short.
+    Short,
+}
+
+enum State {
+    // A byte of the header of a gzip member.
+    Head,
+    // The first bits of a block, and what follows them for each type.
+    Block,
+    StoredHead,
+    Stored,
+    Counts,
+    CodeLengths,
+    Lengths,
+    Symbols,
+    // The CRC-32 and the length behind a member.
+    Trailer,
+    // Behind the last block, after StartRaw.
+    Done,
+}
+
+const (
+    // The output buffer. Its first 32768 bytes are the window after a move.
+    ROOM: usize = 98304
+    WINDOW: usize = 32768
+    // The longest copy that one symbol can ask for.
+    LONGEST: usize = 258
+    // Codes of up to 10 bits are found in one step.
+    DIRECT: u32 = 10
+    SLOTS: usize = 1024
+    SLOT_MASK: u64 = 1023
+)
+
+// An entry of a decoding table: the length of the code in bits 0 to 3, the
+// number of extra bits in bits 4 to 7, the kind in bits 8 and 9 and a value
+// from bit 16. An entry with length 0 is no code.
+const (
+    // The value is a byte, or the symbol itself for the code lengths.
+    PLAIN: u32 = 0
+    // The value is the start of a range of lengths or distances.
+    BASE: u32 = 0x100
+    END: u32 = 0x200
+    // With length 0, a code of more than 10 bits. Else a symbol without a
+    // meaning.
+    OTHER: u32 = 0x300
+    KIND: u32 = 0x300
+)
+
+// What a table is for.
+const (
+    FOR_LENGTHS: u32 = 0
+    FOR_LITERALS: u32 = 1
+    FOR_DISTANCES: u32 = 2
+)
+
+// A Huffman code. `slot` holds the codes of up to 10 bits. `count` and
+// `symbol` hold all of them in the order of the code, for the longer ones.
+struct Code {
+    slot: [1024]u32,
+    count: [16]u32,
+    symbol: [288]u16,
+    use: u32,
+}
+
+// It takes about 120 KB, so keep it in a package variable.
+struct Reader {
+    out: [98304]u8,
+    // Output is out[from..to]. The data of this member starts at `floor`, or
+    // before the buffer if it is 0.
+    from: usize,
+    to: usize,
+    floor: usize,
+    // The sums cover the data up to here.
+    summed: usize,
+    // Bits of the input that are not used yet, the next one lowest.
+    bits: u64,
+    count: u32,
+    state: State,
+    gzip: bool,
+    last: bool,
+    // Bytes that are left of a stored block.
+    rest: usize,
+    // Code lengths of a block with its own code: how many there are of each
+    // sort, and how many are read.
+    literals: usize,
+    distances: usize,
+    groups: usize,
+    have: usize,
+    lengths: [320]u8,
+    literal: Code,
+    distance: Code,
+    // They hold the code of the blocks of type 1.
+    fixed: bool,
+    // The place in the header of a member, its flags, and bytes to skip.
+    head: usize,
+    flags: u8,
+    skip: usize,
+    headSum: u32,
+    members: usize,
+    sum: u32,
+    size: u32,
+    // Bytes that came out so far.
+    total: u64,
+    crc: [2048]u32,
+}
+
+// ── CRC-32 ───────────────────────────────────────────────────────────────────
+// Eight tables of 256 words, for eight bytes per step.
+func crcTables(t: &mut [2048]u32) {
+    for i in 0..256 {
+        var c = i as u32
+        for _bit in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xedb88320
+            } else {
+                c >>= 1
+            }
+        }
+        t[i] = c
+    }
+    for i in 256..2048 {
+        let c = t[i - 256]
+        t[i] = (c >> 8) ^ t[(c & 255) as usize]
+    }
+}
+
+func crcBytes(t: &[2048]u32, start: u32, data: []u8) -> u32 {
+    var c = start
+    var i: usize = 0
+    while i + 8 <= data.len {
+        let a = c ^ ((data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16) | ((data[i + 3] as u32) << 24))
+        let x = t[1792 + (a & 255) as usize] ^ t[1536 + ((a >> 8) & 255) as usize] ^ t[1280 + ((a >> 16) & 255) as usize] ^ t[1024 + (a >> 24) as usize]
+        c = x ^ t[768 + data[i + 4] as usize] ^ t[512 + data[i + 5] as usize] ^ t[256 + data[i + 6] as usize] ^ t[data[i + 7] as usize]
+        i += 8
+    }
+    while i < data.len {
+        c = (c >> 8) ^ t[((c ^ data[i] as u32) & 255) as usize]
+        i += 1
+    }
+    return c
+}
+
+// Take the new data into the CRC-32 and the length of the member.
+func settle(z: &mut Reader) {
+    if z.gzip {
+        z.sum = crcBytes(&z.crc, z.sum, z.out[z.summed..z.to])
+        z.size += (z.to - z.summed) as u32
+    }
+    z.summed = z.to
+}
+
+// ── Codes ────────────────────────────────────────────────────────────────────
+// The entry for a symbol, without the length of its code.
+func entryOf(use: u32, symbol: usize) -> u32 {
+    let s = symbol as u32
+    if use == FOR_LENGTHS || (use == FOR_LITERALS && s < 256) {
+        return PLAIN | (s << 16)
+    }
+    if use == FOR_LITERALS {
+        if s == 256 {
+            return END
+        }
+        if s < 265 {
+            return BASE | ((s - 254) << 16)
+        }
+        if s == 285 {
+            return BASE | (258 << 16)
+        }
+        if s > 285 {
+            return OTHER
+        }
+        let extra = (s - 261) / 4
+        return BASE | (extra << 4) | ((3 + ((4 + ((s - 265) & 3)) << extra)) << 16)
+    }
+    if s < 4 {
+        return BASE | ((s + 1) << 16)
+    }
+    if s > 29 {
+        return OTHER
+    }
+    let extra = s / 2 - 1
+    return BASE | (extra << 4) | ((1 + ((2 + (s & 1)) << extra)) << 16)
+}
+
+// Make the code from the length of each symbol, 0 for a symbol that does not
+// occur. A code must use every bit pattern. The one exception is a code with a
+// single symbol of one bit, which gzip writes for a block with one distance.
+func build(c: &mut Code, use: u32, lengths: []u8) -> bool {
+    c.use = use
+    for i in 0..16 {
+        c.count[i] = 0
+    }
+    for n in lengths {
+        c.count[(n & 15) as usize] += 1
+    }
+    for i in 0..SLOTS {
+        c.slot[i] = 0
+    }
+    c.count[0] = 0
+    var used: u32 = 0
+    var left: u32 = 1
+    // The next code and the next place in `symbol` for each length.
+    var code: [16]u32
+    var place: [16]u32
+    var first: u32 = 0
+    for i in 1..16 {
+        left *= 2
+        if c.count[i] > left {
+            return false
+        }
+        left -= c.count[i]
+        first *= 2
+        code[i] = first
+        place[i] = used
+        first += c.count[i]
+        used += c.count[i]
+    }
+    if left != 0 && used != 0 && (use == FOR_LENGTHS || used != 1 || c.count[1] != 1) {
+        return false
+    }
+    for i, length in lengths {
+        let n = (length & 15) as usize
+        if n == 0 {
+            continue
+        }
+        c.symbol[place[n] as usize] = i as u16
+        place[n] += 1
+        // The first bit of a code is its highest, and the lowest of a slot.
+        var forward = code[n]
+        code[n] += 1
+        var slot: usize = 0
+        for _bit in 0..n {
+            slot = slot * 2 + (forward & 1) as usize
+            forward >>= 1
+        }
+        if n as u32 > DIRECT {
+            c.slot[slot & (SLOTS - 1)] = OTHER
+            continue
+        }
+        let entry = entryOf(use, i) | n as u32
+        while slot < SLOTS {
+            c.slot[slot] = entry
+            slot += 1usize << n
+        }
+    }
+    return true
+}
+
+// The entry for a code of more than 10 bits, or 0.
+func longCode(c: &Code, bits: u64) -> u32 {
+    var rest = bits
+    var code: u32 = 0
+    var first: u32 = 0
+    var index: u32 = 0
+    for n in 1..16 {
+        code = code * 2 + (rest & 1) as u32
+        rest >>= 1
+        first *= 2
+        let count = c.count[n]
+        if code - first < count {
+            return entryOf(c.use, c.symbol[(index + code - first) as usize] as usize) | n as u32
+        }
+        index += count
+        first += count
+    }
+    return 0
+}
+
+// The code that every block of type 1 has. A file can have a million of these
+// blocks in a row, so do not make it again.
+func fixedCode(z: &mut Reader) {
+    if z.fixed {
+        return
+    }
+    z.fixed = true
+    for i in 0..288 {
+        var n: u8 = 8
+        if i >= 144 && i < 256 {
+            n = 9
+        } else if i >= 256 && i < 280 {
+            n = 7
+        }
+        z.lengths[i] = n
+    }
+    build(&mut z.literal, FOR_LITERALS, z.lengths[0..288])
+    for i in 0..32 {
+        z.lengths[i] = 5
+    }
+    build(&mut z.distance, FOR_DISTANCES, z.lengths[0..32])
+}
+
+// ── Bits ─────────────────────────────────────────────────────────────────────
+// Move bytes of the input to z.bits, until at least 57 bits are there or the
+// input is used up. The result is the new place in the input.
+func fill(z: &mut Reader, input: []u8, start: usize) -> usize {
+    var at = start
+    while z.count <= 56 && at < input.len {
+        z.bits |= (input[at] as u64) << z.count as u64
+        z.count += 8
+        at += 1
+    }
+    return at
+}
+
+// Take n bits that are there. n is less than 64.
+func take(z: &mut Reader, n: u32) -> u32 {
+    let value = z.bits & ((1u64 << n as u64) - 1)
+    z.bits >>= n as u64
+    z.count -= n
+    return value as u32
+}
+
+// ── The states ───────────────────────────────────────────────────────────────
+// One byte of the header of a member.
+func header(z: &mut Reader, b: u8) -> void ! FlateErr {
+    let at = z.head
+    z.head += 1
+    // Places behind the first ten bytes: 10 and 11 the length of the extra
+    // field, 12 the field, 13 the name, 14 the comment, 15 and 16 the CRC-16.
+    if at < 15 {
+        z.headSum = (z.headSum >> 8) ^ z.crc[((z.headSum ^ b as u32) & 255) as usize]
+    }
+    if at < 10 {
+        if (at == 0 && b != 0x1f) || (at == 1 && b != 0x8b) {
+            if z.members != 0 {
+                fail FlateErr.Extra
+            }
+            fail FlateErr.Header
+        }
+        if at == 2 && b != 8 {
+            fail FlateErr.Method
+        }
+        if at == 3 {
+            // The three highest flags have no meaning yet.
+            if b >= 32 {
+                fail FlateErr.Header
+            }
+            z.flags = b
+        }
+    } else if at == 10 {
+        z.skip = b as usize
+    } else if at == 11 {
+        z.skip += b as usize * 256
+    } else if at == 12 {
+        z.skip -= 1
+        if z.skip != 0 {
+            z.head = 12
+        }
+    } else if at == 13 || at == 14 {
+        if b != 0 {
+            z.head = at
+        }
+    } else if at == 15 {
+        z.skip = b as usize
+    } else if z.skip + b as usize * 256 != ((z.headSum ^ 0xffffffff) & 0xffff) as usize {
+        fail FlateErr.HeaderSum
+    }
+    // Step over the parts that this header does not have.
+    if z.head == 10 && (z.flags & 4) == 0 {
+        z.head = 13
+    }
+    if z.head == 12 && z.skip == 0 {
+        z.head = 13
+    }
+    if z.head == 13 && (z.flags & 8) == 0 {
+        z.head = 14
+    }
+    if z.head == 14 && (z.flags & 16) == 0 {
+        z.head = 15
+    }
+    if z.head == 15 && (z.flags & 2) == 0 {
+        z.head = 17
+    }
+    if z.head == 17 {
+        z.state = State.Block
+        z.last = false
+        z.floor = z.to
+        z.summed = z.to
+        z.sum = 0xffffffff
+        z.size = 0
+    }
+}
+
+// The first bits of a block, or the end behind the last one.
+func block(z: &mut Reader) -> bool ! FlateErr {
+    if z.last {
+        // Up to seven bits fill the last byte.
+        take(z, z.count & 7)
+        z.state = State.Done
+        if z.gzip {
+            z.state = State.Trailer
+        }
+        return true
+    }
+    if z.count < 3 {
+        return false
+    }
+    z.last = take(z, 1) == 1
+    let kind = take(z, 2)
+    if kind == 3 {
+        fail FlateErr.BlockType
+    }
+    if kind == 0 {
+        take(z, z.count & 7)
+        z.state = State.StoredHead
+    } else if kind == 1 {
+        fixedCode(z)
+        z.state = State.Symbols
+    } else {
+        z.state = State.Counts
+    }
+    return true
+}
+
+func storedHead(z: &mut Reader) -> bool ! FlateErr {
+    if z.count < 32 {
+        return false
+    }
+    let size = take(z, 16)
+    if (size ^ take(z, 16)) != 0xffff {
+        fail FlateErr.StoredLength
+    }
+    z.rest = size as usize
+    z.state = State.Stored
+    return true
+}
+
+// Copy a stored block. The result is the new place in the input.
+func stored(z: &mut Reader, input: []u8, start: usize) -> usize {
+    var at = start
+    // The first bytes can be among the bits already.
+    while z.rest != 0 && z.count >= 8 && z.to < ROOM {
+        z.out[z.to] = take(z, 8) as u8
+        z.to += 1
+        z.rest -= 1
+    }
+    if z.count < 8 {
+        var n = z.rest
+        if n > input.len - at {
+            n = input.len - at
+        }
+        if n > ROOM - z.to {
+            n = ROOM - z.to
+        }
+        let from = input[at..at + n]
+        let into = z.out[z.to..z.to + n]
+        for i in 0..n {
+            into[i] = from[i]
+        }
+        at += n
+        z.to += n
+        z.rest -= n
+    }
+    if z.rest == 0 {
+        z.state = State.Block
+    }
+    return at
+}
+
+func counts(z: &mut Reader) -> bool ! FlateErr {
+    if z.count < 14 {
+        return false
+    }
+    z.literals = 257 + take(z, 5) as usize
+    z.distances = 1 + take(z, 5) as usize
+    z.groups = 4 + take(z, 4) as usize
+    if z.literals > 286 || z.distances > 30 {
+        fail FlateErr.Lengths
+    }
+    for i in 0..19 {
+        z.lengths[i] = 0
+    }
+    z.have = 0
+    z.state = State.CodeLengths
+    return true
+}
+
+// The code for the code lengths. It uses the place of the distance code, which
+// comes later.
+func codeLengths(z: &mut Reader) -> bool ! FlateErr {
+    let order = b"\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02\x0e\x01\x0f"
+    while z.have < z.groups {
+        if z.count < 3 {
+            return false
+        }
+        z.lengths[order[z.have] as usize] = take(z, 3) as u8
+        z.have += 1
+    }
+    z.fixed = false
+    if !build(&mut z.distance, FOR_LENGTHS, z.lengths[0..19]) {
+        fail FlateErr.Lengths
+    }
+    z.have = 0
+    z.state = State.Lengths
+    return true
+}
+
+func lengths(z: &mut Reader) -> bool ! FlateErr {
+    let total = z.literals + z.distances
+    while z.have < total {
+        let e = z.distance.slot[(z.bits & SLOT_MASK) as usize]
+        let n = e & 15
+        if n == 0 && z.count >= 7 {
+            fail FlateErr.Code
+        }
+        let symbol = e >> 16
+        // Bits behind the code that say how often a length repeats.
+        var more: u32 = 0
+        if symbol == 16 {
+            more = 2
+        } else if symbol == 17 {
+            more = 3
+        } else if symbol == 18 {
+            more = 7
+        }
+        if n == 0 || n + more > z.count {
+            return false
+        }
+        take(z, n)
+        if symbol < 16 {
+            z.lengths[z.have] = symbol as u8
+            z.have += 1
+            continue
+        }
+        var value: u8 = 0
+        var times = 3 + take(z, more) as usize
+        if symbol == 16 {
+            if z.have == 0 {
+                fail FlateErr.Lengths
+            }
+            value = z.lengths[z.have - 1]
+        } else if symbol == 18 {
+            times += 8
+        }
+        if times > total - z.have {
+            fail FlateErr.Lengths
+        }
+        for i in 0..times {
+            z.lengths[z.have + i] = value
+        }
+        z.have += times
+    }
+    // Without the symbol 256 the block could not end.
+    if z.lengths[256] == 0 || !build(&mut z.literal, FOR_LITERALS, z.lengths[0..z.literals]) || !build(&mut z.distance, FOR_DISTANCES, z.lengths[z.literals..total]) {
+        fail FlateErr.Lengths
+    }
+    z.state = State.Symbols
+    return true
+}
+
+// Decode the data of a block, until its end, the end of the input or a full
+// buffer. The result is the new place in the input.
+func symbols(z: &mut Reader, input: []u8, start: usize) -> usize ! FlateErr {
+    let out = z.out[..]
+    let base = z.floor
+    var at = start
+    var bits = z.bits
+    var count = z.count
+    var to = z.to
+    var good = true
+    var far = false
+    while to + LONGEST <= ROOM {
+        // The longest symbol with its distance has 48 bits. So it is complete
+        // here, or the input is used up.
+        while count <= 56 && at < input.len {
+            bits |= (input[at] as u64) << count as u64
+            count += 8
+            at += 1
+        }
+        var e = z.literal.slot[(bits & SLOT_MASK) as usize]
+        if e == OTHER {
+            e = longCode(&z.literal, bits)
+        }
+        var used = e & 15
+        if used == 0 || used > count {
+            // A code has at most 15 bits. With fewer, more input can help.
+            good = count < 15
+            break
+        }
+        let kind = e & KIND
+        if kind == PLAIN {
+            out[to] = (e >> 16) as u8
+            to += 1
+            bits >>= used as u64
+            count -= used
+            continue
+        }
+        if kind == END {
+            bits >>= used as u64
+            count -= used
+            z.state = State.Block
+            break
+        }
+        if kind == OTHER {
+            good = false
+            break
+        }
+        var extra = (e >> 4) & 15
+        let length = (e >> 16) as usize + ((bits >> used as u64) & ((1u64 << extra as u64) - 1)) as usize
+        used += extra
+        var d = z.distance.slot[((bits >> used as u64) & SLOT_MASK) as usize]
+        if d == OTHER {
+            d = longCode(&z.distance, bits >> used as u64)
+        }
+        if (d & 15) == 0 || used + (d & 15) > count {
+            good = count < used + 15
+            break
+        }
+        if (d & KIND) == OTHER {
+            good = false
+            break
+        }
+        used += d & 15
+        extra = (d >> 4) & 15
+        let distance = (d >> 16) as usize + ((bits >> used as u64) & ((1u64 << extra as u64) - 1)) as usize
+        used += extra
+        if used > count {
+            break
+        }
+        if distance > to - base {
+            far = true
+            break
+        }
+        bits >>= used as u64
+        count -= used
+        let into = out[to..to + length]
+        if distance >= length {
+            let from = out[to - distance..to - distance + length]
+            for i in 0..length {
+                into[i] = from[i]
+            }
+        } else {
+            // The copy reads bytes that it has just written.
+            let from = out[to - distance..to]
+            var j: usize = 0
+            for i in 0..length {
+                into[i] = from[j]
+                j += 1
+                if j == distance {
+                    j = 0
+                }
+            }
+        }
+        to += length
+    }
+    z.bits = bits
+    z.count = count
+    z.to = to
+    if far {
+        fail FlateErr.Distance
+    }
+    if !good {
+        fail FlateErr.Code
+    }
+    return at
+}
+
+func trailer(z: &mut Reader) -> bool ! FlateErr {
+    if z.count < 64 {
+        return false
+    }
+    settle(z)
+    let sum = (z.bits & 0xffffffff) as u32
+    let size = (z.bits >> 32) as u32
+    z.bits = 0
+    z.count = 0
+    if sum != (z.sum ^ 0xffffffff) {
+        fail FlateErr.Sum
+    }
+    if size != z.size {
+        fail FlateErr.Length
+    }
+    z.members += 1
+    member(z)
+    return true
+}
+
+// ── Calls ────────────────────────────────────────────────────────────────────
+// Get ready for the header of a member.
+func member(z: &mut Reader) {
+    z.state = State.Head
+    z.head = 0
+    z.headSum = 0xffffffff
+}
+
+func clear(z: &mut Reader) {
+    z.from = 0
+    z.to = 0
+    z.floor = 0
+    z.summed = 0
+    z.bits = 0
+    z.count = 0
+    z.last = false
+    z.fixed = false
+    z.members = 0
+    z.total = 0
+}
+
+// StartGzip gets ready for a gzip file. Several members in one file give one
+// output, as with `gzip -d`. Zeros or other data behind them are an error.
+func StartGzip(z: &mut Reader) {
+    clear(z)
+    z.gzip = true
+    crcTables(&mut z.crc)
+    member(z)
+}
+
+// StartRaw gets ready for DEFLATE data without a header and without a sum, as
+// in a zip archive. The data must end with its last block.
+func StartRaw(z: &mut Reader) {
+    clear(z)
+    z.gzip = false
+    z.state = State.Block
+}
+
+// Next unpacks a part of the input and returns how many bytes it took. It stops
+// when the input is used up or its buffer is full. Look at Output after each
+// call. After an error, start again or stop.
+func Next(z: &mut Reader, input: []u8) -> usize ! FlateErr {
+    if z.to > ROOM - WINDOW {
+        // Keep the last 32768 bytes, the farthest that a distance reaches.
+        let shift = z.to - WINDOW
+        let from = z.out[shift..z.to]
+        let into = z.out[0..WINDOW]
+        for i in 0..WINDOW {
+            into[i] = from[i]
+        }
+        z.to = WINDOW
+        z.summed = WINDOW
+        if z.floor > shift {
+            z.floor -= shift
+        } else {
+            z.floor = 0
+        }
+    }
+    z.from = z.to
+    var at: usize = 0
+    var more = true
+    while more {
+        if z.state == State.Symbols {
+            at = symbols(z, input, at)?
+            more = z.state != State.Symbols
+            continue
+        }
+        if z.state == State.Stored {
+            at = stored(z, input, at)
+            more = z.state != State.Stored
+            continue
+        }
+        at = fill(z, input, at)
+        if z.state == State.Head {
+            if z.count < 8 {
+                break
+            }
+            header(z, take(z, 8) as u8)?
+        } else if z.state == State.Block {
+            more = block(z)?
+        } else if z.state == State.StoredHead {
+            more = storedHead(z)?
+        } else if z.state == State.Counts {
+            more = counts(z)?
+        } else if z.state == State.CodeLengths {
+            more = codeLengths(z)?
+        } else if z.state == State.Lengths {
+            more = lengths(z)?
+        } else if z.state == State.Trailer {
+            more = trailer(z)?
+        } else {
+            if z.count != 0 {
+                fail FlateErr.Extra
+            }
+            more = false
+        }
+    }
+    settle(z)
+    z.total += (z.to - z.from) as u64
+    return at
+}
+
+// Output is what the last call of Next made. The next call changes it.
+func Output(z: &Reader) -> []u8 {
+    return z.out[z.from..z.to]
+}
+
+// Finish fails unless the data is complete. Call it after the last Next. The
+// result is the number of bytes that came out in all.
+func Finish(z: &Reader) -> usize ! FlateErr {
+    let whole = z.state == State.Done || (z.state == State.Head && z.head == 0 && z.members != 0)
+    if !whole {
+        fail FlateErr.Truncated
+    }
+    return z.total as usize
+}
+
+// Unpack unpacks data that is in memory as a whole. Call StartGzip or StartRaw
+// before it. The result is the number of bytes in `out`.
+func Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr {
+    var at: usize = 0
+    var size: usize = 0
+    while true {
+        at += Next(z, data[at..data.len])?
+        let part = Output(z)
+        if part.len == 0 && at == data.len {
+            break
+        }
+        if part.len > out.len - size {
+            fail FlateErr.Short
+        }
+        let into = out[size..size + part.len]
+        for i in 0..part.len {
+            into[i] = part[i]
+        }
+        size += part.len
+    }
+    return Finish(z)?
+}
+
+// Reason says in words why a call failed.
+func Reason(r: usize ! FlateErr) -> str {
+    return match r {
+        Result.Ok(n) => "no error",
+        FlateErr.Header => "it is not a gzip file",
+        FlateErr.Method => "gzip: an unknown method",
+        FlateErr.HeaderSum => "gzip: the CRC-16 of the header is wrong",
+        FlateErr.BlockType => "DEFLATE: a block of type 3",
+        FlateErr.StoredLength => "DEFLATE: the two lengths of a stored block do not agree",
+        FlateErr.Lengths => "DEFLATE: the code lengths of a block are wrong",
+        FlateErr.Code => "DEFLATE: a code that the block does not have",
+        FlateErr.Distance => "DEFLATE: a distance before the start of the data",
+        FlateErr.Sum => "gzip: the CRC-32 of the data is wrong",
+        FlateErr.Length => "gzip: the length of the data is wrong",
+        FlateErr.Truncated => "the file ends too early",
+        FlateErr.Extra => "there is data behind the end of the file",
+        FlateErr.Short => "the output is larger than its buffer",
+    }
+}

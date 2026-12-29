@@ -1,0 +1,589 @@
+// The program behind `kuda get` for a public GitHub module and for `--archive`.
+// The compiler builds it and starts it. It is a program of its own because the
+// compiler itself has no right to use the network.
+//
+// It takes a gzipped tar archive from a server or from a file, unpacks it into
+// a temporary folder and gives that folder its final name. It works on pieces,
+// so its memory does not depend on the archive. Every byte of the archive may
+// be hostile.
+pkg main
+
+import (
+    std.crypto
+    std.flate
+    std.https
+    std.tar
+    std.tls
+    std.x509
+)
+
+const (
+    MOST_PACKED: u64 = 268435456
+    MOST_UNPACKED: u64 = 1073741824
+    MOST_ENTRIES: usize = 100000
+    // DEFLATE can turn 1 byte into 1,032. Source code gives 3 to 10, so more
+    // than 100 is a bomb. A small file of zeros is none, so the first 16 MiB
+    // are free.
+    MOST_RATIO: u64 = 100
+    FREE: u64 = 16777216
+    MOST_FOLDERS: usize = 128
+    MOST_LINKS: usize = 4096
+)
+
+var client: https.Client
+
+var unzip: flate.Reader
+
+var archive: tar.Reader
+
+var hash: crypto.Sha256State
+
+var data: [65536]u8
+
+// The module and its version, for messages.
+var name: str
+
+var temporary: str
+
+// The archive file, or -1 for the server.
+var source: i32
+
+var packed: u64
+
+var unpacked: u64
+
+var entries: usize
+
+// The first part of all paths.
+var top: [4096]u8
+
+var topSize: usize
+
+// The path of a file in the temporary folder.
+var full: [4096]u8
+
+// The folder of the last entry, which exists with all folders above it.
+var made: [4096]u8
+
+var madeSize: usize
+
+// The file that is open for writing, and the bytes that it still gets.
+var file: i32
+
+var rest: u64
+
+// Links to make at the end: the sizes of path and target in two bytes each,
+// then both.
+var links: [1048576]u8
+
+var linksSize: usize
+
+var linkCount: usize
+
+// ── Messages ─────────────────────────────────────────────────────────────────
+func complain(text: str) -> bool uses /io/stderr:wo {
+    eprintln("kuda get: {}: {}", name, text)
+    return false
+}
+
+func complainError(text: str, number: i32) -> bool uses /io/stderr:wo {
+    eprintln("kuda get: {}: {} (error {})", name, text, number)
+    return false
+}
+
+// A path of the archive could control the terminal. Show only plain letters.
+func complainPath(text: str, path: []u8) -> bool uses /io/stderr:wo {
+    var plain: [200]u8
+    var n: usize = 0
+    for c in path {
+        if n == plain.len {
+            break
+        }
+        plain[n] = c
+        if c < 32 || c > 126 {
+            plain[n] = 63
+        }
+        n += 1
+    }
+    eprintln("kuda get: {}: {}: {}", name, text, plain[0..n].as_str())
+    return false
+}
+
+// ── The source ───────────────────────────────────────────────────────────────
+func missing(r: usize ! (https.HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno)) -> bool {
+    return match r {
+        https.HttpErr.Status(status) => status == 404,
+        _ => false,
+    }
+}
+
+func complainServer(r: usize ! (https.HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno)) -> bool uses /io/stderr:wo {
+    let number = match r {
+        .Errno(code) => code,
+        https.HttpErr.Status(status) => status as i32,
+        tls.TlsErr.Alert(alert) => alert as i32,
+        _ => 0,
+    }
+    // Without a trust store there was no request, and so no host.
+    var host = "no connection"
+    if https.Host(&client).len != 0 {
+        host = https.Host(&client).as_str()
+    }
+    if number == 0 {
+        eprintln("kuda get: {}: {}: {}", name, host, https.Reason(r))
+    } else {
+        eprintln("kuda get: {}: {}: {} ({})", name, host, https.Reason(r), number)
+    }
+    return false
+}
+
+// Another way, after a server that gave no archive.
+func hint() uses /io/stderr:wo {
+    eprintln("kuda get: --git fetches a module with git, and --archive <file.tar.gz> installs one from a file")
+}
+
+// Ask for the tag, and then for the branch of the same name.
+func connect(tag: str, branch: str) -> bool uses /net:rw, /fs:ro, /clock:ro, /io/stderr:wo {
+    var r = https.Get(&mut client, tag.bytes())
+    if missing(r) {
+        r = https.Get(&mut client, branch.bytes())
+    }
+    if missing(r) {
+        complain("GitHub has no public repository of this name with this tag or branch (404)")
+        hint()
+        return false
+    }
+    if r.err != 0 {
+        complainServer(r)
+        hint()
+        return false
+    }
+    return true
+}
+
+// Read the next piece into data. The result is its size, 0 at the end, or -1
+// after a message.
+func piece() -> i64 uses /net:rw, /fs:ro, /clock:ro, /io/stderr:wo {
+    if source < 0 {
+        let n = https.Read(&mut client, data[..])
+        if n.err != 0 {
+            complainServer(n)
+            return -1
+        }
+        return n.val as i64
+    }
+    let n = fs.pread(source, packed, data[..])
+    if n.err != 0 {
+        complainError("cannot read the archive", n.err)
+        return -1
+    }
+    return n.val as i64
+}
+
+// ── The entries ──────────────────────────────────────────────────────────────
+// The name of `path` in the temporary folder, or empty if it is too long.
+func place(path: []u8) -> str {
+    let start = temporary.len + 1
+    if path.len >= full.len - start {
+        return ""
+    }
+    for i, c in temporary.bytes() {
+        full[i] = c
+    }
+    full[start - 1] = 47
+    for i, c in path {
+        full[start + i] = c
+    }
+    return full[0..start + path.len].as_str()
+}
+
+// Is a part of the path `.git`, in any case? Git refuses such a file too, and
+// one could make a later `git` command start a program.
+func gitFolder(path: []u8) -> bool {
+    var start: usize = 0
+    for i in 0..path.len + 1 {
+        if i < path.len && path[i] != 47 {
+            continue
+        }
+        let part = path[start..i]
+        if part.len == 4 && part[0] == 46 && (part[1] | 32) == 103 && (part[2] | 32) == 105 && (part[3] | 32) == 116 {
+            return true
+        }
+        start = i + 1
+    }
+    return false
+}
+
+// Does the path have a backslash? It is a byte of a name here and parts two
+// names on Windows, where `..\..\x` would leave the module. No system may get
+// a cache that another one reads differently.
+func backslash(path: []u8) -> bool {
+    for c in path {
+        if c == 92 {
+            return true
+        }
+    }
+    return false
+}
+
+// How many folders an entry has above it, with itself if it is one.
+func depth(path: []u8) -> usize {
+    var n: usize = 0
+    if archive.kind == tar.Kind.Folder {
+        n = 1
+    }
+    for c in path {
+        if c == 47 {
+            n += 1
+        }
+    }
+    return n
+}
+
+func makeFolder(path: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    let target = place(path)
+    if target == "" {
+        return complainPath("a path is too long for the cache", path)
+    }
+    let r = fs.make_folder(target, 493)
+    if r.err == 20 {
+        return complainPath("the archive has a path twice", path)
+    }
+    if r.err != 0 {
+        return complainError("cannot create a folder in the cache", r.err)
+    }
+    return true
+}
+
+// Make the folders above `path`.
+func makeAbove(path: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    var end = path.len
+    while end > 0 && path[end - 1] != 47 {
+        end -= 1
+    }
+    if end == 0 {
+        return true
+    }
+    let folder = path[0..end - 1]
+    // The part that this folder shares with the last one exists.
+    var same = true
+    for i in 0..folder.len + 1 {
+        if i == folder.len || folder[i] == 47 {
+            let exists = same && i <= madeSize && (i == madeSize || made[i] == 47)
+            if !exists && !makeFolder(folder[0..i]) {
+                return false
+            }
+        }
+        if i == folder.len || i >= madeSize || made[i] != folder[i] {
+            same = false
+        }
+    }
+    for i, c in folder {
+        made[i] = c
+    }
+    madeSize = folder.len
+    return true
+}
+
+func keepLink(path: []u8, target: []u8) -> bool uses /io/stderr:wo {
+    if !tar.Inside(path, target) {
+        return complainPath("a symbolic link leads out of the module", path)
+    }
+    if linkCount == MOST_LINKS || path.len + target.len + 4 > links.len - linksSize {
+        return complain("the archive has more than 4096 symbolic links, or more than 1 MiB of them")
+    }
+    links[linksSize] = (path.len & 255) as u8
+    links[linksSize + 1] = (path.len >> 8) as u8
+    links[linksSize + 2] = (target.len & 255) as u8
+    links[linksSize + 3] = (target.len >> 8) as u8
+    linksSize += 4
+    for c in path {
+        links[linksSize] = c
+        linksSize += 1
+    }
+    for c in target {
+        links[linksSize] = c
+        linksSize += 1
+    }
+    linkCount += 1
+    return true
+}
+
+// Make the links after all files and folders, so none of them went through one.
+func makeLinks() -> bool uses /fs:rw, /io/stderr:wo {
+    var at: usize = 0
+    while at < linksSize {
+        let pathSize = links[at] as usize + links[at + 1] as usize * 256
+        let targetSize = links[at + 2] as usize + links[at + 3] as usize * 256
+        at += 4
+        let path = links[at..at + pathSize]
+        at += pathSize
+        let target = links[at..at + targetSize]
+        at += targetSize
+        let r = fs.make_link(target.as_str(), place(path))
+        if r.err == 17 {
+            return complainPath("the archive has a path twice, or a path below a symbolic link", path)
+        }
+        if r.err != 0 {
+            return complainError("cannot create a symbolic link in the cache", r.err)
+        }
+    }
+    return true
+}
+
+func entry() -> bool uses /fs:rw, /io/stderr:wo {
+    entries += 1
+    if entries > MOST_ENTRIES {
+        return complain("the archive has more than 100000 entries")
+    }
+    let whole = tar.Path(&archive)
+    var cut: usize = 0
+    while cut < whole.len && whole[cut] != 47 {
+        cut += 1
+    }
+    if entries == 1 {
+        topSize = cut
+        for i in 0..cut {
+            top[i] = whole[i]
+        }
+    }
+    if whole[0..cut] != top[0..topSize] {
+        return complainPath("the archive has more than one folder at its top", whole)
+    }
+    if cut == whole.len {
+        if archive.kind == tar.Kind.Folder {
+            return true
+        }
+        return complainPath("the archive has a file at its top, where only one folder may be", whole)
+    }
+    let path = whole[cut + 1..whole.len]
+    if gitFolder(path) {
+        return complainPath("the archive has a .git folder", path)
+    }
+    if backslash(path) {
+        return complainPath("a path has a backslash", path)
+    }
+    if place(path) == "" {
+        return complainPath("a path is too long for the cache", path)
+    }
+    if depth(path) > MOST_FOLDERS {
+        return complain("the archive has more than 128 folders in each other")
+    }
+    if !makeAbove(path) {
+        return false
+    }
+    if archive.kind == tar.Kind.Folder {
+        return makeFolder(path)
+    }
+    if archive.kind == tar.Kind.Link {
+        let target = tar.Target(&archive)
+        if backslash(target) {
+            return complainPath("the target of a symbolic link has a backslash", path)
+        }
+        return keepLink(path, target)
+    }
+    if archive.size > MOST_UNPACKED {
+        return complain("the archive has more than 1 GiB of data")
+    }
+    var mode: usize = 420
+    if archive.executable {
+        mode = 493
+    }
+    let fd = fs.create(place(path), mode)
+    if fd.err == 17 {
+        return complainPath("the archive has a path twice", path)
+    }
+    if fd.err != 0 {
+        return complainError("cannot create a file in the cache", fd.err)
+    }
+    if archive.size == 0 {
+        fs.close(fd.val)
+        return true
+    }
+    file = fd.val
+    rest = archive.size
+    return true
+}
+
+// Hand unpacked bytes to the tar reader and do what it finds.
+func take(bytes: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    var at: usize = 0
+    while at < bytes.len {
+        let r = tar.Next(&mut archive, bytes[at..bytes.len])
+        if r.err != 0 {
+            let known = match r {
+                tar.TarErr.Type(letter) => true,
+                tar.TarErr.Size | tar.TarErr.Absolute | tar.TarErr.Part | tar.TarErr.Target => true,
+                _ => false,
+            }
+            if known {
+                return complainPath(tar.Reason(r), tar.Path(&archive))
+            }
+            return complain(tar.Reason(r))
+        }
+        let step = r.val
+        if step.event == tar.Event.Entry {
+            if !entry() {
+                return false
+            }
+        } else if step.event == tar.Event.Data {
+            let put = fs.append(file, bytes[at..at + step.used])
+            if put.err != 0 {
+                return complainError("cannot write a file in the cache", put.err)
+            }
+            rest -= step.used as u64
+            if rest == 0 {
+                fs.close(file)
+                file = -1
+            }
+        }
+        at += step.used
+    }
+    return true
+}
+
+// ── The whole ────────────────────────────────────────────────────────────────
+func unpack() -> bool uses /net:rw, /fs:rw, /clock:ro, /io/stderr:wo {
+    flate.StartGzip(&mut unzip)
+    tar.Start(&mut archive)
+    crypto.Sha256Init(&mut hash)
+    while true {
+        let size = piece()
+        if size < 0 {
+            return false
+        }
+        let n = size as usize
+        packed += n as u64
+        if packed > MOST_PACKED {
+            return complain("the archive has more than 256 MiB")
+        }
+        crypto.Sha256Update(&mut hash, data[0..n])
+        var at: usize = 0
+        while true {
+            let r = flate.Next(&mut unzip, data[at..n])
+            if r.err != 0 {
+                return complain(flate.Reason(r))
+            }
+            at += r.val
+            let out = flate.Output(&unzip)
+            if out.len == 0 && at == n {
+                break
+            }
+            unpacked += out.len as u64
+            if unpacked > MOST_UNPACKED {
+                return complain("the archive has more than 1 GiB of data")
+            }
+            if unpacked > FREE && unpacked / MOST_RATIO > packed {
+                return complain("the archive unpacks to more than 100 times its size")
+            }
+            if !take(out) {
+                return false
+            }
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let end = flate.Finish(&unzip)
+    if end.err != 0 {
+        return complain(flate.Reason(end))
+    }
+    let last = tar.Finish(&archive)
+    if last.err != 0 {
+        return complain(tar.Reason(last))
+    }
+    if entries == 0 {
+        return complain("the archive is empty")
+    }
+    return makeLinks()
+}
+
+// The SHA-256 of the archive, and the commit that git writes into one. The
+// commit is what the archive says, and nothing checks it.
+func origin() uses /io/stdout:wo {
+    var sum: crypto.Sha256Digest
+    crypto.Sha256Final(&mut hash, &mut sum)
+    var shown: [64]u8
+    let digits = b"0123456789abcdef"
+    for i in 0..32 {
+        shown[2 * i] = digits[(sum.bytes[i] >> 4) as usize]
+        shown[2 * i + 1] = digits[(sum.bytes[i] & 15) as usize]
+    }
+    println("  sha256 {}", shown[..].as_str())
+    let commit = tar.Comment(&archive)
+    for c in commit {
+        if (c < 48 || c > 57) && (c < 97 || c > 102) {
+            return
+        }
+    }
+    if commit.len == 40 || commit.len == 64 {
+        println("  commit {}", commit.as_str())
+    }
+}
+
+func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    name = os.argv(1)
+    // Two addresses, or none and a file.
+    let tag = os.argv(2)
+    let branch = os.argv(3)
+    let given = os.argv(4)
+    temporary = os.argv(5)
+    let destination = os.argv(6)
+    let private = os.argv(7) != ""
+    source = -1
+    file = -1
+    if given != "" {
+        let fd = fs.open_ro(given)
+        if fd.err != 0 {
+            eprintln("kuda get: cannot open {} (error {})", given, fd.err)
+            return 1
+        }
+        source = fd.val
+    } else if !connect(tag, branch) {
+        return 1
+    }
+    // A program that was stopped can have left something here.
+    let cleared = fs.remove_tree(temporary)
+    if cleared.err != 0 {
+        complainError("cannot remove an old temporary folder", cleared.err)
+        return 1
+    }
+    var mode: usize = 493
+    if private {
+        mode = 448
+    }
+    let folder = fs.make_folder(temporary, mode)
+    if folder.err != 0 {
+        complainError("cannot create a folder in the cache", folder.err)
+        return 1
+    }
+    let good = unpack()
+    if source < 0 {
+        https.Close(&mut client)
+    }
+    if file >= 0 {
+        fs.close(file)
+    }
+    if !good {
+        fs.remove_tree(temporary)
+        return 1
+    }
+    let moved = fs.rename(temporary, destination)
+    if moved.err != 0 {
+        fs.remove_tree(temporary)
+        // Another `kuda get` was faster.
+        if fs.exists(destination) {
+            println("cached: {} ({})", name, destination)
+            return 0
+        }
+        complainError("cannot move the module into the cache", moved.err)
+        return 1
+    }
+    if private {
+        println("fetched (private): {} -> {}", name, destination)
+    } else {
+        println("fetched: {} -> {}", name, destination)
+    }
+    origin()
+    return 0
+}

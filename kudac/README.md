@@ -48,7 +48,8 @@ Every module in `pkg kudac` operates over flat static `.bss` slabs with zero run
 | `mir_alloc.kd`, `mir_emit.kd`, `mir_amd64.kd`, `mir_arm64.kd` | Linear-scan register allocation, shared emitter, and the instructions of each processor |
 | `facts.kd`, `profile.kd`, `counts.kd`, `seal.kd`, `cell.kd`, `tape.kd`, `tapefile.kd`, `where.kd`, `testing.kd` | Function cost facts & `@assert_fact`, PGO counts, seccomp sealing, the sandbox of `kuda cell-run`, execution tape/replay/where, `kuda test` |
 | `embed.kd` | `--embed name=path` opaque asset namespace and single-fd reader |
-| `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden until `kuda get` adopts it) |
+| `fetch.kd`, `fetch/main.kd` | Internal HTTPS helper program (hidden; [`kuda get`](standalone/README.md#fetch-a-module) uses the same client) |
+| `get.kd`, `get/main.kd`, `runtime/get.kd` | `kuda get` without `git`: the program that downloads and unpacks a module, and its operations on files |
 | `scheduler.kd` | Finds programs that use `net` only through a bundled library, so that they get the scheduler |
 | `generator/` (`generate.kd`, `generate_lex.kd`, `generate_blob.kd`) | Pure-Kuda GTSV3 lexer/LR(1) parser table generator (`kuda grammar`) |
 | `runtime/modules.kd`, `runtime/grammar.kd`, `runtime/serve.kd` | Embedded `pkg kudac` glue for module resolution, grammar table loading, and LSP/MCP serving |

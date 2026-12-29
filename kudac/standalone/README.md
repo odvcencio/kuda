@@ -2245,6 +2245,7 @@ The build stops with a message that names the feature and the platform:
 | Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
 | `kuda fetch` | `kuda fetch is not supported on darwin/arm64`. There is no trust store on macOS that it can read |
+| `kuda get` without `git` | `kuda get` starts `git` for every module from the network, as before. There is no trust store on macOS that `std.https` can read. `--archive` needs no `git` |
 
 `par`, channels, `alt`, `net`, `atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
 input, the environment and the clocks work. macOS on Intel processors is not
@@ -2947,6 +2948,98 @@ What differs from Linux/amd64, here and in programs for Linux/arm64:
 Run-time checks that remain, their messages and exit statuses, and integer
 wrapping are the same as before.
 
+## Fetch a module
+
+`kuda get` puts a module into the module cache, where `check`, `build` and
+`run` find it. For a public module on GitHub it needs no other program, so a
+machine with only the `kuda` binary can build a project with dependencies.
+
+```sh
+./bin/kuda get github.com/odvcencio/deltadb@v0.5.0
+./bin/kuda get
+```
+
+The second form fetches each module in the section `[dependencies]` of the
+`kuda.toml` in this folder. A module that is in the cache already is not fetched
+again: `kuda get` prints `cached:` and uses no network.
+
+| Module | How it comes |
+| --- | --- |
+| `github.com/<owner>/<repo>`, public, on Linux | as an archive from `codeload.github.com`, with [`std.https`](#fetch-a-file-over-https) |
+| any module with `--archive <file.tar.gz>` | from an archive on the disk, without a network |
+| a private module, `--repo <url>`, another host, `--git`, or any module on macOS | with `git clone`, so `git` must be on the `PATH` |
+
+The version is a tag. If there is no such tag, `kuda get` takes the branch of
+that name. If both exist, it takes the tag, and `git clone` takes the branch.
+
+On macOS `kuda get` uses `git` for every module from the network, because
+`std.https` cannot read the trust store of macOS yet. `--archive` works there.
+
+On Linux `kuda get` never falls back to `git` by itself. If the server cannot be
+reached or its certificate is not valid, it prints the reason and stops with
+status 1. Use `--git` in these cases:
+
+- The machine has no file `/etc/ssl/certs/ca-certificates.crt`.
+- The network needs a proxy, or has only IPv6. `std.https` supports neither.
+- The version has a character that cannot stand in an address, such as `%`.
+
+**Nobody outside this project has reviewed the TLS client.** `--git` uses the
+one of your system. `kuda get` compares a module with no known digest, so in both
+cases the connection is what protects you from a changed module.
+
+After a module that came as an archive, `kuda get` prints the SHA-256 of the
+archive and the commit that the archive names. Nothing checks that commit.
+
+```text
+fetched: github.com/odvcencio/deltadb@v0.5.0 -> cache/github.com/odvcencio/deltadb@v0.5.0
+  sha256 ba5537225552af529d80b86346e3490220afea5eb17738f1c3b4fa1f09b748dd
+  commit 3a44dc627da512edb6b7e193cdfc9691fb6ac8b1
+```
+
+The archive has the same files, bytes and modes as a clone without its `.git`
+folder. There is one exception: GitHub applies the attributes `export-ignore` and
+`export-subst` of a `.gitattributes` file, which leave files out or change them.
+Use `--git` for a module that has them. Submodules are missing in both cases.
+
+### What an archive may contain
+
+`kuda get` treats the archive as hostile. It unpacks it into a temporary folder
+beside the final one and renames that folder at the end. After an error it
+prints the reason, removes the temporary folder and stops with status 1.
+
+- An entry is a file, a folder or a symbolic link. A hard link, a device or a FIFO
+  is refused.
+- All paths start with one folder, which is left out. A path that is absolute, or
+  has a part that is empty, `.`, `..` or `.git`, is refused, and so is a path that
+  occurs twice.
+- A path or the target of a symbolic link with a backslash is refused. A
+  backslash is a byte of a name on Linux and macOS and parts two names on
+  Windows, so the same archive would give two trees.
+- The target of a symbolic link must stay in the module. Its `..` parts must come
+  first, so `../a/b` is accepted and `a/../b` is refused. The links are made after
+  all files, so no file can land behind one.
+- A file gets mode 755 if its owner may start it, and else 644. A folder gets 755.
+  The umask takes bits away, as with `git`. Owners and times are ignored.
+
+| Limit | Value |
+| --- | --- |
+| Compressed archive | 256 MiB |
+| Unpacked archive | 1 GiB |
+| Unpacked size, compared with the compressed one | 100 times, after the first 16 MiB |
+| Entries | 100,000 |
+| Bytes in a path | 4,096, together with the folder of the cache |
+| Folders in each other | 128 |
+| Symbolic links | 4,096, with 1 MiB for their paths and targets |
+
+DEFLATE can turn 1 byte into 1,032, and source code gives 3 to 10. So a file of
+more than 100 is made to fill the disk, and `kuda get` stops soon after 16 MiB.
+
+This suite tests the unpacking without a network:
+
+```sh
+./bin/kuda run scripts/test_kudac_archive.kd -- ./bin/kuda
+```
+
 ## Resolve dependencies offline
 
 To use the DeltaDB client, declare the module in `kuda.toml`.
@@ -2971,7 +3064,8 @@ Set `KUDA_MOD_CACHE` to choose the cache. The default is
 files only. A missing cached version or a mismatched cache manifest
 produces KD5014. The native compiler requires matching dependency and
 package names. It rejects conflicting versions and does not negotiate a
-version or fetch modules.
+version or fetch modules. [`kuda get`](#fetch-a-module) fills the cache, also
+without a network: `kuda get <module>@<version> --archive <file.tar.gz>`.
 
 `check`, `verify` and native builds diagnose source import
 cycles (KD5001), unknown embedded modules (KD5002), missing or relative
@@ -3106,6 +3200,7 @@ The following libraries load when imported. Both `import std.wire` and
 - `std.cbor`, `std.collections`, `std.core`, `std.csv`, `std.decimal`, `std.http`, `std.json`
 - `std.https`, `std.tls`, `std.x509`, and the packages below them: `std.aead`,
   `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
+- `std.flate`, `std.tar`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
 - `std.space`, `std.task`, `std.time`, `std.toml`, `std.wire`, `std.xml`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
@@ -3154,6 +3249,30 @@ with that of the Go-based compiler.
 ```sh
 ./bin/kuda run scripts/test_kudac_collections.kd -- ./bin/kuda
 ```
+
+`std.flate` unpacks gzip files and DEFLATE data, and checks the CRC-32 and the
+length of a gzip file. `std.tar` reads tar archives: ustar, pax and GNU long
+names. Neither of them packs. Both work on pieces and take no memory of their
+own, so a program can unpack a file of any size while it arrives. This function
+unpacks a small file that is in memory:
+
+~~~kuda
+import std.flate
+
+// About 120 KB, so it is a package variable.
+var z: flate.Reader
+
+func Gunzip(data: []u8, out: []mut u8) -> usize ! flate.FlateErr {
+    flate.StartGzip(&mut z)
+    return flate.Unpack(&mut z, data, out)?
+}
+~~~
+
+The comments at the top of `stdlib/flate.kd` and `stdlib/tar.kd` have the loops
+for pieces. `std.tar` refuses paths and links that leave the archive. It cannot
+know what is on the disk, so make the links after all files, and create each file
+as a new one. On one Intel Core Ultra 9 285 host `std.flate` unpacks source code
+at 290 to 390 MiB/s, depending on the load, as fast as `gzip -d`.
 
 `std.pqc` has SHA3-256, SHAKE256 and the reductions and transforms of ML-KEM.
 One thing is different from the Go-based toolchain: `@constant_time` has no
@@ -3282,8 +3401,9 @@ public keys and signatures only. Their time depends on their input.
 
 ### Verify with the TLS suite
 
-One suite has the test vectors, 41 certificate chains, a server that breaks the
-rules of TLS 1.3, and `openssl s_server` on 127.0.0.1. It uses no other network.
+[`kuda get`](#fetch-a-module) uses the same client. One suite has the test
+vectors, 41 certificate chains, a server that breaks the rules of TLS 1.3,
+and `openssl s_server` on 127.0.0.1. It uses no other network.
 
 ```sh
 ./bin/kuda run scripts/test_kudac_tls.kd -- ./bin/kuda

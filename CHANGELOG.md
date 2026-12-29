@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The program has mode 755 and the other files 644, less the umask. The modes were 700 and 600.
   - An output that is a folder, a device, a pipe, or a file that the build reads is refused with status 1 and a message that says which.
   - `kuda build --target=native <file.kd> <output>` replaces its output too. The separate program `kudac` still creates a new file only.
+- `kuda get github.com/<owner>/<repo>@<version>` in the self-hosted compiler fetches a public module without `git`. It downloads the archive of the tag, or of the branch if there is no such tag, with the TLS client of `std.https` and unpacks it itself. It used to stop with `git is not available on PATH` on a machine without `git`. On macOS it still starts `git`, because `std.https` cannot read the trust store there yet. See "Fetch a module" in `kudac/standalone/README.md`.
+  - The files, their bytes and their modes are those of `git clone`. A repository with `export-ignore` or `export-subst` in its `.gitattributes` is different, because GitHub applies them.
+  - It prints the SHA-256 of the archive and the commit that the archive names.
+  - `--git` fetches with `git` as before. A private module, `--repo` and every other host than `github.com` still use `git`.
+  - On macOS, on a machine without `/etc/ssl/certs/ca-certificates.crt`, and in a network with a proxy or only IPv6, a public GitHub module now needs `--git`. The command prints the reason and does not use `git` by itself.
+  - DeltaDB v0.5.0 takes 0.2 s instead of 0.4 s on one host.
 - `kuda help`, `kuda --help` and `kuda -h` in the self-hosted compiler print a list of the commands with one line for each. They used to print the usage of an internal tool with status 2, and `kuda` alone printed one line of 259 characters. See "Get help" in `kudac/standalone/README.md`.
   - An unknown command is named, and so is the closest known one, for example `did you mean "build"?` after `kuda biuld`.
   - A command that only the retired Go-based compiler has, such as `kuda api`, says so and names the last release of that compiler, v0.15.1.
@@ -144,6 +150,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It supports X25519, `TLS_CHACHA20_POLY1305_SHA256`, ECDSA with P-256 and P-384, and RSA with 2048 to 4096 bits. It refuses every other algorithm, extension and message. It has no TLS 1.2, no AES, no check for revoked certificates and no IPv6.
   - The parts are packages too: `std.x509`, `std.x25519`, `std.aead`, `std.ec`, `std.rsa`, `std.sha512` and `std.bigmod`.
   - It runs on Linux. macOS has no trust store that it can read, so `x509.SystemRoots` fails there.
+- `kuda get <module>@<version> --archive <file.tar.gz>` in the self-hosted compiler installs a module from an archive on the disk, for a machine without a network.
+  - An archive from the network or from the disk may be hostile. `kuda get` refuses a path or a link that leaves the module, a hard link, a device, a `.git` folder, a backslash in a path and a damaged file, removes what it has unpacked and stops with status 1.
+  - An archive may have 256 MiB, 1 GiB unpacked, 100 times its size unpacked after the first 16 MiB, 100,000 entries, 128 folders in each other and 4,096 symbolic links.
+- `std.flate` unpacks gzip files and DEFLATE data, and `std.tar` reads tar archives in the ustar, pax and GNU formats. Both work on pieces and have a fixed size in memory. The new suite `scripts/test_kudac_archive.kd` has 162 cases for them and for `kuda get`. See "Bundled libraries" in `kudac/standalone/README.md`.
 - `import std.collections` works in programs built by the self-hosted compiler. The maps, sets, vectors, rings, heaps, slabs and lists of the module print the same as with the Go-based compiler in the 16 programs for it in `scripts/test_kudac_collections.kd`. The self-hosted compiler used to stop with `KD2415` at the first trait. For this it now builds these forms, which `kuda check` used to accept and `kuda build` refused with `KD2415`. See "Generic types and functions" in `kudac/standalone/README.md`.
   - `trait` and `impl Trait for Type` for structs, enums, numbers, `bool` and `str`, and bounds such as `T: Area + Named`. A call goes directly to the method of the type. A type argument without an `impl` stops the build with `KD2802`, and the message names the type and the trait: `type bool does not satisfy trait bound TableKey`.
   - `const` parameters, as in `struct Ring<T, const N: usize>`, with a number, a constant or another const parameter as the argument. `@requires(N >= 1)` on a struct is checked for each type (`KD2906`).
