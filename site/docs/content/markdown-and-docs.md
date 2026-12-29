@@ -103,30 +103,48 @@ The topics of `kuda api` are short summaries. For the options of a command, `kud
 
 ## Put a page into a program
 
-A web server can carry its pages inside the program file. Turn the Markdown into HTML with a tool that you like, and embed the result:
+A web server can carry its pages inside the program file. `@mdpp_file` is the HTML of a Markdown file. The compiler makes it during the build, so the program holds only the HTML and does not read the file:
 
-```kuda
-// Check and build this with --embed about=about.html.
+```kuda no_check
 pkg site
 
-const About: []u8 = @embed_bytes("about")
+const About: []u8 = @mdpp_file("about.md")
 
 func Page() -> []u8 {
     return About
 }
 ```
 
-```sh
-kuda build --embed about=about.html -o site .
-```
+`about.md` lies in the folder of the `.kd` file or below it. A path that leaves that folder, an absolute path and a missing file stop the build with `KD5003`. `@mdpp("# Title")` does the same for Markdown text in the source. [Web servers and pages](/docs/web-and-kdm) shows how to send such a page.
 
-`--embed` gives the file `about.html` the name `about`, and `@embed_bytes("about")` is the content of that file as bytes. `kuda check`, `kuda run` and `kuda verify` take the same option. [Web servers and pages](/docs/web-and-kdm) shows how to send such a page.
+| Markdown | HTML |
+| --- | --- |
+| A heading | `<h2 id="...">`, with an `id` made from its text |
+| A table | `<table>` inside `<div class="mdpp-table">` |
+| A fence with `kuda`, `sh` or `toml` | `<pre>` with a `<span>` for each color |
+| A fence with another language | The code without colors |
+| HTML in the Markdown | The text of the tags, such as `&lt;br&gt;`. It does not become HTML of the page |
 
-:::warning
-A Markdown tool may pass HTML in the source through to the page. If other people can edit the source, turn that off in the tool.
+:::note
+Some forms of Markdown stop the build with `KD2415` and the line of the page: mathematics, footnotes, emoji names, definition lists and diagrams. The targets `wasm32` and `gopkg` refuse both expressions.
 :::
 
-The Go-based compiler had a Markdown renderer of its own, with the command `kuda md` and the expressions `@mdpp` and `@mdpp_file`. This compiler has no such command, and it stops at the two expressions with `KD2415`.
+For a file that is HTML already, or for any other file, use `--embed`:
+
+```kuda
+// Check and build this with --embed logo=logo.svg.
+pkg site
+
+func Mark() -> []u8 {
+    return @embed_bytes("logo")
+}
+```
+
+```sh
+kuda build --embed logo=logo.svg -o site .
+```
+
+`--embed` gives the file `logo.svg` the name `logo`, and `@embed_bytes("logo")` is the content of that file as bytes. `kuda check`, `kuda run` and `kuda verify` take the same option.
 
 ## The Markdown of this manual
 

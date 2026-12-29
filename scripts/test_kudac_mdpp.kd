@@ -1,0 +1,973 @@
+#!/usr/bin/env -S kuda run
+
+// The expressions @mdpp("text") and @mdpp_file("page.md"): HTML from Markdown
+// while the compiler builds. Supply the standalone compiler and run this from
+// the top folder of the source tree. Each form of Markdown must give exactly
+// the HTML below. Each refused program must give the same message from check
+// and from build, and no program. The variable KUDA_ARM64_RUNNER may hold the
+// path of a program that runs linux/arm64 programs; without it they are built
+// only.
+const places = """
+    pkg app
+
+    const Title: []u8 = @mdpp("# One & two")
+
+    const Long = @mdpp(\"\"\"
+        ## Say "hello"
+
+        - one
+          - two & three
+        \"\"\")
+
+    var beside: []u8 = @mdpp_file("page.md")
+
+    struct Entry {
+        name: str,
+        html: []u8,
+    }
+
+    func pick(n: usize) -> []u8 {
+        return match n {
+            0 => @mdpp("*zero*"),
+            1 => @mdpp_file("pages/inner/deep.md"),
+            2 => @mdpp_file("./pages/../page.md"),
+            _ => b"none",
+        }
+    }
+
+    func show(html: []u8) uses /io/stdout:wo {
+        print("{html.len} {html.as_str()}")
+    }
+
+    func same<T>(value: T) -> []u8 {
+        return @mdpp("in a generic function")
+    }
+
+    func main() -> i32 uses /io/stdout:wo {
+        show(Title)
+        show(Long)
+        show(beside)
+        for i in 0..4 {
+            show(pick(i))
+        }
+        println("")
+        show(@mdpp("`argument`"))
+        show(same(1))
+        show(same(true))
+        let entry = Entry.{ name: "field", html: @mdpp("- field") }
+        show(entry.html)
+        println("{} {}", @mdpp("").len, @mdpp("a")[1])
+        return 0
+    }
+    """
+
+const placesOut = """
+    36 <h1 id="one-two">One &amp; two</h1>
+    105 <h2 id="say-hello">Say &#34;hello&#34;</h2>
+    <ul>
+    <li>one
+    <ul>
+    <li>two &amp; three</li>
+    </ul>
+    </li>
+    </ul>
+    17 <p>The page.</p>
+    21 <p><em>zero</em></p>
+    24 <h2 id="deep">Deep</h2>
+    17 <p>The page.</p>
+    4 none
+    29 <p><code>argument</code></p>
+    29 <p>in a generic function</p>
+    29 <p>in a generic function</p>
+    26 <ul>
+    <li>field</li>
+    </ul>
+    0 112
+
+    """
+
+const printer = """
+    pkg app
+
+    const Page: []u8 = @mdpp_file("page.md")
+
+    func main() -> i32 uses /io/stdout:wo {
+        print("{}", Page.as_str())
+        return 0
+    }
+    """
+
+const tested = """
+    pkg app
+
+    const Page: []u8 = @mdpp_file("page.md")
+
+    test "the page has text" {
+        assert(Page.len == 12)
+        assert(@mdpp("a").len == 9)
+    }
+
+    func main() -> i32 {
+        return 0
+    }
+    """
+
+var pool: [16777216]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var size: usize
+
+var compiler: str
+
+var runner: str
+
+var folder: str
+
+var emulated: i64
+
+var refusals: i64
+
+var failures: i64
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+// n copies of a text, one after the other.
+func times(n: usize, part: str) -> str {
+    let start = used
+    assert(n * part.len <= pool.len - used)
+    for i in 0..n * part.len {
+        pool[start + i] = part[i % part.len]
+    }
+    used = start + n * part.len
+    return pool[start..used].as_str()
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    size = 0
+    let status = proc.run(bin, args, b"", output, &mut size, 60000)
+    if status.err != 0 {
+        return -status.err
+    }
+    return status.val
+}
+
+func text() -> str {
+    return output[..size].as_str()
+}
+
+func save(name: str, source: str) -> bool uses /fs:rw {
+    let r = fs.write_file(path(name), source.bytes())
+    return r.err == 0 && r.val == source.len
+}
+
+// The compiler does not see the environment, so the result cannot depend on it.
+func kuda(command: str, option: str, file: str) -> i32 uses /proc:exec, /fs:rw {
+    var args: [8]str = ["-i", "PATH=", compiler, command, "", "", "", ""]
+    var n: usize = 4
+    if option != "" {
+        args[n] = option
+        n += 1
+    }
+    if command == "build" {
+        fs.unlink(path("program"))
+        args[n] = "-o"
+        args[n + 1] = path("program")
+        n += 2
+    }
+    args[n] = file
+    return run("/usr/bin/env", args[..n + 1])
+}
+
+func gives(name: str, how: str, bin: str, args: []str, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let status = run(bin, args)
+    if status != 0 || text() != want {
+        eprintln("FAIL {} {}: status {}, output [{}], expected [{}]", name, how, status, text(), want)
+        return false
+    }
+    return true
+}
+
+func builds(name: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if kuda("build", option, path("main.kd")) != 0 || !fs.exists(path("program")) {
+        eprintln("FAIL {}: build {} [{}]", name, option, text())
+        return false
+    }
+    return true
+}
+
+func accept(name: str, source: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    defer {
+        used = mark
+    }
+    let file = path("main.kd")
+    if !save("main.kd", cat(source, "\n")) || kuda("check", "", file) != 0 || kuda("fmt", "--check", file) != 0 || kuda("lint", "", file) != 0 {
+        eprintln("FAIL {}: check, fmt --check or lint [{}]", name, text())
+        return false
+    }
+    let program = path("program")
+    let nothing: [0]str = []
+    let modes: [2]str = ["", "--mir=verify"]
+    for mode in modes {
+        if !builds(name, mode) || !gives(name, mode, program, nothing, want) {
+            return false
+        }
+    }
+    let args: [5]str = ["-i", "PATH=", compiler, "run", file]
+    if !gives(name, "with kuda run", "/usr/bin/env", args, want) {
+        return false
+    }
+    if !builds(name, "--platform=linux/arm64") {
+        return false
+    }
+    if runner != "" {
+        let emulator: [1]str = [program]
+        if !gives(name, "on linux/arm64", runner, emulator, want) {
+            return false
+        }
+        emulated += 1
+    }
+    if !builds(name, "--platform=darwin/arm64") || !builds(name, "--platform=windows/amd64") {
+        return false
+    }
+    println("PASS {}", name)
+    return true
+}
+
+// The page must give exactly this HTML.
+func form(name: str, page: str, html: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    defer {
+        used = mark
+    }
+    let nothing: [0]str = []
+    if !save("page.md", cat(page, "\n")) || !save("main.kd", cat(printer, "\n")) || !builds(name, "") || !gives(name, "", path("program"), nothing, cat(html, "\n")) {
+        failures += 1
+        return
+    }
+    println("PASS {}", name)
+}
+
+// Both check and build must refuse main.kd with this message.
+func refused(name: str, message: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let file = path("main.kd")
+    if kuda("check", "", file) <= 0 || !str.contains(text(), message) {
+        eprintln("FAIL {}: check expected {} [{}]", name, message, text())
+        failures += 1
+        return false
+    }
+    if kuda("build", "", file) <= 0 || !str.contains(text(), message) || fs.exists(path("program")) {
+        eprintln("FAIL {}: build expected {} [{}]", name, message, text())
+        failures += 1
+        return false
+    }
+    refusals += 1
+    return true
+}
+
+// The page has a form that the renderer refuses, in this line.
+func stops(line: str, reason: str, page: str) uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let mark = used
+    defer {
+        used = mark
+    }
+    let place = cat("/page.md:", line)
+    if save("page.md", page) && save("main.kd", printer) && refused(page, "KD2415") {
+        let ok = str.contains(text(), cat("@mdpp_file with ", reason)) && str.contains(text(), place) && str.contains(text(), "/main.kd:3 ")
+        if !ok {
+            eprintln("FAIL {}: expected {} at {} [{}]", page, reason, place, text())
+            failures += 1
+        }
+    }
+}
+
+// The name of a file that the compiler must refuse.
+func refusedPath(name: str, reason: str) uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let mark = used
+    defer {
+        used = mark
+    }
+    if save("main.kd", cat("pkg app\n\nfunc main() -> i32 {\n    let page = @mdpp_file(\"", cat(name, "\")\n    return page.len as i32\n}\n"))) && refused(name, "KD5003") {
+        let ok = str.contains(text(), "/main.kd:4 ") && str.contains(text(), reason) && str.contains(text(), name)
+        if !ok {
+            eprintln("FAIL the path {}: expected {} [{}]", name, reason, text())
+            failures += 1
+        }
+    }
+}
+
+func forms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    form("headings and their ids", """
+        # One `two` *three*
+
+        ## C++ & Rust -- "fast"!
+
+        ### Ünïcode_and-numbers 42
+
+        #### Four
+
+        ##### Five
+
+        ###### Six ######
+
+        Setext one
+        ==========
+
+        Setext two
+        ---
+
+        ## Four
+        """, """
+        <h1 id="one-two-three">One <code>two</code> <em>three</em></h1>
+        <h2 id="c-rust-fast">C++ &amp; Rust -- &#34;fast&#34;!</h2>
+        <h3 id="ünïcode-and-numbers-42">Ünïcode_and-numbers 42</h3>
+        <h4 id="four">Four</h4>
+        <h5 id="five">Five</h5>
+        <h6 id="six">Six</h6>
+        <h1 id="setext-one">Setext one</h1>
+        <h2 id="setext-two">Setext two</h2>
+        <h2 id="four">Four</h2>
+        """)
+    form("paragraphs, line breaks and thematic breaks", """
+        First line
+        second line\\
+        third line \x20
+        fourth line
+
+        Second paragraph.
+
+        ***
+
+        ---
+        * * *
+        """, """
+        <p>First line
+        second line<br />
+        third line<br />
+        fourth line</p>
+        <p>Second paragraph.</p>
+        <hr />
+        <hr />
+        <hr />
+        """)
+    form("emphasis, strong, strikethrough and code spans", """
+        *one* _two_ **three** __four__ ***five*** **six *seven* eight**
+
+        snake_case_name and 2*3*4 and ~~gone~~ and **`code` in strong**
+
+        `a < b && c > "d"` and `` a ` b `` and ` x `
+        """, """
+        <p><em>one</em> <em>two</em> <strong>three</strong> <strong>four</strong> <em><strong>five</strong></em> <strong>six <em>seven</em> eight</strong></p>
+        <p>snake_case_name and 2<em>3</em>4 and <del>gone</del> and <strong><code>code</code> in strong</strong></p>
+        <p><code>a &lt; b &amp;&amp; c &gt; &#34;d&#34;</code> and <code>a ` b</code> and <code>x</code></p>
+        """)
+    form("character escaping", """
+        a < b > c & d "e" 'f' &amp; &lt; &copy; &#65; &#x42;
+
+        \\*no\\* \\_no\\_ \\`no\\` \\# \\[no\\] \\\\ \\< 5 * 3
+        """, """
+        <p>a &lt; b &gt; c &amp; d &#34;e&#34; &#39;f&#39; &amp; &lt; © A B</p>
+        <p>*no* _no_ `no` # [no] \\ &lt; 5 * 3</p>
+        """)
+    form("links and images", """
+        [plain](https://example.org/a?b=1&c=2) [title](page.md "A \\"title\\"") [**strong** `code`](#top)
+
+        ![alt *text*](img/a.png) ![alt](b.png "Title") [![inner](c.png)](d.html)
+
+        <https://example.org/x> and [by name][one] and [One][] and [one]
+
+        [one]: https://example.org/one "The first"
+        """, """
+        <p><a href="https://example.org/a?b=1&amp;c=2">plain</a> <a href="page.md" title="A &#34;title&#34;">title</a> <a href="#top"><strong>strong</strong> <code>code</code></a></p>
+        <p><img src="img/a.png" alt="alt text" /> <figure><img src="b.png" alt="alt" /><figcaption>Title</figcaption></figure> <a href="d.html"><img src="c.png" alt="inner" /></a></p>
+        <p><a href="https://example.org/x">https://example.org/x</a> and <a href="https://example.org/one" title="The first">by name</a> and <a href="https://example.org/one" title="The first">One</a> and <a href="https://example.org/one" title="The first">one</a></p>
+        """)
+    form("inline HTML", """
+        a <span class="x">b</span> <br> c <!-- note --> d
+
+        <kbd>Ctrl</kbd> and <a href="https://example.org">text</a>
+        """, """
+        <p>a &lt;span class=&#34;x&#34;&gt;b&lt;/span&gt; &lt;br&gt; c &lt;!-- note --&gt; d</p>
+        <p>&lt;kbd&gt;Ctrl&lt;/kbd&gt; and &lt;a href=&#34;https://example.org&#34;&gt;text&lt;/a&gt;</p>
+        """)
+    form("block HTML", """
+        <div class="card">
+        <p>Text & more</p>
+        </div>
+
+        After.
+        """, """
+        &lt;div class=&#34;card&#34;&gt;
+        &lt;p&gt;Text &amp; more&lt;/p&gt;
+        &lt;/div&gt;
+        <p>After.</p>
+        """)
+    form("unordered lists", """
+        - one
+        - two
+          - two a
+            - two a i
+          - two b
+        - three
+
+        * star
+
+        + plus
+        """, """
+        <ul>
+        <li>one</li>
+        <li>two
+        <ul>
+        <li>two a
+        <ul>
+        <li>two a i
+        </li>
+        </ul>
+        </li>
+        <li>two b</li>
+        </ul>
+        </li>
+        <li>three</li>
+        </ul>
+        <ul>
+        <li>star</li>
+        </ul>
+        <ul>
+        <li>plus</li>
+        </ul>
+        """)
+    form("ordered lists", """
+        1. one
+        2. two
+           1. inner
+           2. more
+        3. three
+
+        7. seven
+        8. eight
+        """, """
+        <ol>
+        <li><p>one</p></li>
+        <li><p>two
+        </p>
+        <ol>
+        <li>inner
+        </li>
+        <li>more</li>
+        </ol></li>
+        <li><p>three</p></li>
+        <li><p>seven</p></li>
+        <li><p>eight</p></li>
+        </ol>
+        """)
+    form("loose lists and blocks in items", """
+        - one
+
+        - two
+
+          second paragraph
+
+          > a quote
+
+        - three
+
+          ```
+          code
+          ```
+        """, """
+        <ul>
+        <li><p>one</p></li>
+        <li><p>two</p>
+        <p>second paragraph</p>
+        <blockquote>
+        <p>a quote</p>
+        </blockquote></li>
+        <li><p>three</p>
+        <pre><code>code
+        </code></pre></li>
+        </ul>
+        """)
+    form("task lists", """
+        - [ ] open
+        - [x] done
+        - plain
+        """, """
+        <ul>
+        <li class="task-list-item"><input type="checkbox" disabled />open</li>
+        <li class="task-list-item"><input type="checkbox" disabled checked />done</li>
+        <li>plain</li>
+        </ul>
+        """)
+    form("block quotes", """
+        > one
+        > two
+        >
+        > - item
+        >
+        > > inner
+        """, """
+        <blockquote>
+        <p>one
+        two</p>
+        <ul>
+        <li>item</li>
+        </ul>
+        <blockquote>
+        <p>inner</p>
+        </blockquote>
+        </blockquote>
+        """)
+    form("tables", """
+        | Left | Center | Right | None |
+        | :--- | :----: | ----: | ---- |
+        | a | b | c | d |
+        | `x` | **y** | [z](#z) | a \\| b |
+        | short |
+
+        After.
+        """, """
+        <div class="mdpp-table">
+        <table>
+        <colgroup>
+        <col style="text-align:left" />
+        <col style="text-align:center" />
+        <col style="text-align:right" />
+        <col />
+        </colgroup>
+        <thead>
+        <tr><th scope="col" style="text-align:left">Left</th><th scope="col" style="text-align:center">Center</th><th scope="col" style="text-align:right">Right</th><th scope="col">None</th></tr>
+        </thead>
+        <tbody>
+        <tr><td style="text-align:left">a</td><td style="text-align:center">b</td><td style="text-align:right">c</td><td>d</td></tr>
+        <tr><td style="text-align:left"><code>x</code></td><td style="text-align:center"><strong>y</strong></td><td style="text-align:right"><a href="#z">z</a></td><td>a | b</td></tr>
+        <tr><td style="text-align:left">short</td></tr>
+        </tbody>
+        </table>
+        </div>
+        <p>After.</p>
+        """)
+    form("admonitions", """
+        :::note
+        A note with `code`.
+        :::
+
+        :::tip Good to know
+        - one
+        - two
+        :::
+
+        :::warning
+        Careful.
+        :::
+        """, """
+        <div class="admonition admonition-note"><p class="admonition-title">NOTE</p><p>A note with <code>code</code>.</p>
+        </div>
+        <div class="admonition admonition-tip"><p class="admonition-title">Good to know</p><ul>
+        <li>one</li>
+        <li>two</li>
+        </ul>
+        </div>
+        <div class="admonition admonition-warning"><p class="admonition-title">WARNING</p><p>Careful.</p>
+        </div>
+        """)
+    form("containers", """
+        :::card
+        Text in a **box**.
+        :::
+        """, """
+        <div class="mdpp-container mdpp-container-card" data-mdpp-container="card"><p>Text in a <strong>box</strong>.</p>
+        </div>
+        """)
+    form("contents", """
+        # Page
+
+        [[toc]]
+
+        ## First
+
+        ### Inner `code`
+
+        ## Second
+
+        ### Last
+
+        #### Deep
+        """, """
+        <h1 id="page">Page</h1>
+        <nav class="mdpp-toc" aria-label="Table of contents">
+        <ul>
+        <li><a href="#page">Page</a><ul>
+        <li><a href="#first">First</a><ul>
+        <li><a href="#inner-code">Inner code</a></li>
+        </ul></li>
+        <li><a href="#second">Second</a><ul>
+        <li><a href="#last">Last</a><ul>
+        <li><a href="#deep">Deep</a></li>
+        </ul></li>
+        </ul></li>
+        </ul></li>
+        </ul>
+        </nav>
+        <h2 id="first">First</h2>
+        <h3 id="inner-code">Inner <code>code</code></h3>
+        <h2 id="second">Second</h2>
+        <h3 id="last">Last</h3>
+        <h4 id="deep">Deep</h4>
+        """)
+    form("other forms in headings", """
+        [[toc]]
+
+        # x^2^ and H~2~O
+
+        ## a ![picture](u.png) and [![p](u.png)](v)
+
+        ## <https://a.example/b> &amp; `c d` ~~e~~ back\\_slash \\{f}
+        """, """
+        <nav class="mdpp-toc" aria-label="Table of contents">
+        <ul>
+        <li><a href="#x-and-ho">x and HO</a><ul>
+        <li><a href="#a-and">a  and </a></li>
+        <li><a href="#httpsaexampleb-c-d-e-back-slash-f">https://a.example/b &amp; c d e back_slash {f}</a></li>
+        </ul></li>
+        </ul>
+        </nav>
+        <h1 id="x-and-ho">x<sup>2</sup> and H<sub>2</sub>O</h1>
+        <h2 id="a-and">a <img src="u.png" alt="picture" /> and <a href="v"><img src="u.png" alt="p" /></a></h2>
+        <h2 id="httpsaexampleb-c-d-e-back-slash-f"><a href="https://a.example/b">https://a.example/b</a> &amp; <code>c d</code> <del>e</del> back_slash {f}</h2>
+        """)
+    form("indented code and fences without a language", """
+            let x = 1
+              <b>
+
+        ```
+        plain & "text"
+
+          kept
+        ```
+
+        ~~~
+        tilde
+        ~~~
+        """, """
+        <pre><code>let x = 1
+          &lt;b&gt;
+        </code></pre>
+        <pre><code>plain &amp; &#34;text&#34;
+
+          kept
+        </code></pre>
+        <pre><code>tilde
+        </code></pre>
+        """)
+    form("Kuda code", """
+        ```kuda
+        // A comment
+        pkg main
+
+        import std.text
+
+        const Limit: usize = 0x10
+
+        @wire(size = 4)
+        struct Point {
+            x: i16,
+            y: i16,
+        }
+
+        enum Shade : u8 {
+            Dark = 1,
+        }
+
+        func Add<T>(a: T, mut b: &T) -> ?T uses /io/stdout:wo {
+            let s = "text {a}\\n"
+            var n = b"bytes".len + 1
+            for i in 0..n {
+                println("{}", text.Find(s.bytes(), b"x") ?? 1.5)
+            }
+            return match n {
+                1 => none,
+                _ => some(a),
+            }
+        }
+        ```
+        """, """
+        <pre class="code-block"><code class="language-kuda"><span class="tk-com">// A comment</span>
+        <span class="tk-kw">pkg</span> main
+
+        <span class="tk-kw">import</span> std.text
+
+        <span class="tk-kw">const</span> <span class="tk-const">Limit</span>: <span class="tk-ty">usize</span> = <span class="tk-num">0x10</span>
+
+        <span class="tk-at">@wire</span>(size = <span class="tk-num">4</span>)
+        <span class="tk-kw">struct</span> <span class="tk-ty">Point</span> {
+            <span class="tk-prop">x</span>: <span class="tk-ty">i16</span>,
+            <span class="tk-prop">y</span>: <span class="tk-ty">i16</span>,
+        }
+
+        <span class="tk-kw">enum</span> <span class="tk-ty">Shade</span> : <span class="tk-ty">u8</span> {
+            <span class="tk-const">Dark</span> = <span class="tk-num">1</span>,
+        }
+
+        <span class="tk-kw">func</span> <span class="tk-fn">Add</span>&lt;<span class="tk-ty">T</span>&gt;(<span class="tk-param">a</span>: <span class="tk-ty">T</span>, <span class="tk-mod">mut</span> <span class="tk-param">b</span>: &amp;<span class="tk-ty">T</span>) -&gt; ?<span class="tk-ty">T</span> <span class="tk-kw">uses</span> <span class="tk-path">/io/stdout</span>:<span class="tk-mod">wo</span> {
+            <span class="tk-kw">let</span> s = <span class="tk-str">&#34;text {a}\\n&#34;</span>
+            <span class="tk-kw">var</span> n = <span class="tk-str">b&#34;bytes&#34;</span>.<span class="tk-prop">len</span> + <span class="tk-num">1</span>
+            <span class="tk-kw">for</span> i <span class="tk-kw">in</span> <span class="tk-num">0</span>..n {
+                <span class="tk-fn">println</span>(<span class="tk-str">&#34;{}&#34;</span>, text.<span class="tk-fn">Find</span>(s.<span class="tk-fn">bytes</span>(), <span class="tk-str">b&#34;x&#34;</span>) ?? <span class="tk-num">1.5</span>)
+            }
+            <span class="tk-kw">return</span> <span class="tk-kw">match</span> n {
+                <span class="tk-num">1</span> =&gt; <span class="tk-const">none</span>,
+                _ =&gt; <span class="tk-fn">some</span>(a),
+            }
+        }
+        </code></pre>
+        """)
+    form("parts of Kuda code, also ones that do not parse", """
+        ```kuda
+        let page = @mdpp_file("page.md")
+        ```
+
+        ```kuda
+        @export(run)
+        func Run<T>(a: T, mut b: ...) {
+            let s = b"x" // rest
+            ...
+        }
+        ```
+
+        ```kuda
+        pkg main
+
+        func main() -> i32 {
+            return true && false
+        }
+        ```
+        """, """
+        <pre class="code-block"><code class="language-kuda"><span class="tk-kw">let</span> page = <span class="tk-at">@mdpp_file</span>(<span class="tk-str">&#34;page.md&#34;</span>)
+        </code></pre>
+        <pre class="code-block"><code class="language-kuda"><span class="tk-at">@export</span>(run)
+        <span class="tk-kw">func</span> <span class="tk-fn">Run</span>&lt;<span class="tk-ty">T</span>&gt;(a: T, <span class="tk-mod">mut</span> b: ...) {
+            <span class="tk-kw">let</span> s = <span class="tk-str">b&#34;x&#34;</span> <span class="tk-com">// rest</span>
+            ...
+        }
+        </code></pre>
+        <pre class="code-block"><code class="language-kuda"><span class="tk-kw">pkg</span> main
+
+        <span class="tk-kw">func</span> <span class="tk-fn">main</span>() -&gt; <span class="tk-ty">i32</span> {
+            <span class="tk-kw">return</span> <span class="tk-bool">true</span> &amp;&amp; <span class="tk-bool">false</span>
+        }
+        </code></pre>
+        """)
+    form("shell and TOML code", """
+        ```bash
+        # build it
+        kuda build -o app main.kd --mir=verify
+        export NAME="a b" && echo "$NAME" | wc -l
+        ```
+
+        ```toml
+        # manifest
+        [package]
+        name = "app"
+        version = 3
+        fast = true
+        ```
+        """, """
+        <pre><code class="language-bash"><span class="hl-comment"># build it</span>
+        kuda build -o app main.kd --mir=verify
+        <span class="hl-keyword">export</span> NAME<span class="hl-operator">=</span><span class="hl-string">&#34;a b&#34;</span> <span class="hl-operator">&amp;&amp;</span> echo <span class="hl-string">&#34;$NAME&#34;</span> <span class="hl-operator">|</span> wc -l
+        </code></pre>
+        <pre><code class="language-toml"><span class="hl-comment"># manifest</span>
+        <span class="hl-punctuation">[</span><span class="hl-keyword">package</span><span class="hl-punctuation">]</span>
+        name <span class="hl-operator">=</span> <span class="hl-string">&#34;app&#34;</span>
+        version <span class="hl-operator">=</span> <span class="hl-number">3</span>
+        fast <span class="hl-operator">=</span> <span class="hl-keyword">true</span>
+        </code></pre>
+        """)
+    form("code in an unknown language", """
+        ```text
+        a <b> & c
+        ```
+
+        ```python
+        print("x")
+        ```
+        """, """
+        <pre><code class="language-text">a &lt;b&gt; &amp; c
+        </code></pre>
+        <pre><code class="language-python">print(&#34;x&#34;)
+        </code></pre>
+        """)
+}
+
+// A \| is a | of its cell, also in a page of 2048 bytes or more with three
+// headings, where the retired compiler cut the row.
+func longPage() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    defer {
+        used = mark
+    }
+    let words = times(256, "a word. ")
+    let page = cat("# A\n\n", cat(words, "b\n\n# B\n\n# C\n\n| x | y | z |\n| - | - | - |\n| 1 \\| 2 | 3 |"))
+    let html = cat("<h1 id=\"a\">A</h1>\n<p>", cat(words, "b</p>\n<h1 id=\"b\">B</h1>\n<h1 id=\"c\">C</h1>\n<div class=\"mdpp-table\">\n<table>\n<thead>\n<tr><th scope=\"col\">x</th><th scope=\"col\">y</th><th scope=\"col\">z</th></tr>\n</thead>\n<tbody>\n<tr><td>1 | 2</td><td>3</td></tr>\n</tbody>\n</table>\n</div>"))
+    form("a table in a long page", page, html)
+}
+
+func unknownForms() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let before = failures
+    stops("1", "mathematics", "The sum $a + b$ here.\n")
+    stops("3", "a block of mathematics", "Text\n\n$$\na + b\n$$\n")
+    stops("2", "an emoji name", "Text\nand :rocket: here\n")
+    stops("3", "a footnote", "Text[^1] here.\n\n[^1]: The note.\n")
+    stops("1", "a definition list", "Term\n: Definition\n")
+    stops("3", "an [[embed:...]] block", "Text\n\n[[embed:https://example.org/v]]\n")
+    stops("3", "a component", "Text\n\nA <Card/> here.\n")
+    stops("2", "a component", "Text\nand <Card>x</Card> here.\n")
+    stops("3", "a diagram as a code block", "Text\n\n```mermaid\ngraph TD\n```\n")
+    stops("1", "an expression", "# The {value} here\n")
+    stops("3", "a ::: block that does not start in the first column", "Text\n\n> :::note\n> text\n> :::\n")
+    stops("2", "a ::: block without its closing :::", "\n:::note\ntext\n")
+    stops("1", "attributes, quotes or a backslash", ":::note{.wide}\ntext\n:::\n")
+    stops("2", "a link with a target that it cannot read", "Text\n[name](two words)\n")
+    stops("1", "a character name such as", "The letter &alpha; here.\n")
+    stops("1", "a link with the scheme javascript", "[x](javascript:alert)\n")
+    stops("2", "a control character", "Text\n\x01\n")
+    stops("1", "more than 65536 bytes of text in one paragraph", times(8193, "a word. "))
+    if failures == before {
+        println("PASS a form without HTML stops the build and names its line")
+    }
+}
+
+func paths() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let before = failures
+    save("page.md", "The page.\n")
+    refusedPath("/etc/hostname", "must be relative")
+    refusedPath("../page.md", "must not leave the folder")
+    refusedPath("pages/../../page.md", "must not leave the folder")
+    refusedPath("missing.md", "cannot open")
+    refusedPath("pages", "cannot read")
+    refusedPath("", "needs a path")
+    refusedPath("c:page.md", "cannot have")
+    if failures == before {
+        println("PASS a path that is absolute, outside, missing or a folder is refused")
+    }
+}
+
+func limits() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    defer {
+        used = mark
+    }
+    let before = failures
+    let full = times(1024, cat(times(127, "a word. "), "a wor.\n\n"))
+    assert(full.len == 1048576)
+    if !save("main.kd", printer) || !save("page.md", full) || kuda("check", "", path("main.kd")) != 0 {
+        eprintln("FAIL a page of {} bytes [{}]", full.len, text())
+        failures += 1
+    }
+    if save("page.md", cat(full, "x")) && refused("a page over the limit", "more than 1048576 bytes in ") && !(str.contains(text(), "/page.md") && str.contains(text(), "/main.kd:3 ")) {
+        eprintln("FAIL a page over the limit [{}]", text())
+        failures += 1
+    }
+    save("page.md", "The page.\n")
+    let one = "    n += @mdpp(\"a\").len\n"
+    save("main.kd", cat("pkg app\n\nfunc main() -> i32 {\n    var n: usize = 0\n", cat(times(1025, one), "    return (n >> 8) as i32\n}\n")))
+    refused("too many pages", "more than 1024 Markdown pages")
+    if save("main.kd", "pkg app\n\nfunc main() -> i32 {\n    let page = @mdpp(\"\"\"\n        One\n        and $x$ here\n        \"\"\")\n    return page.len as i32\n}\n") && refused("a text", "@mdpp with mathematics") && !(str.contains(text(), "in line 2 of the text") && str.contains(text(), "/main.kd:")) {
+        eprintln("FAIL a line of a text [{}]", text())
+        failures += 1
+    }
+    save("main.kd", "pkg app\n\nconst Page: i32 = @mdpp(\"a\")\n\nfunc main() -> i32 {\n    return Page\n}\n")
+    refused("a number", "KD2015")
+    if failures == before {
+        println("PASS limits, the line of a text, and the type")
+    }
+}
+
+// The other commands that compile a program.
+func commands() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let file = path("main.kd")
+    if !save("main.kd", cat(tested, "\n")) || !save("page.md", "Text\n") || kuda("test", "", file) != 0 || !str.contains(text(), "PASS the page has text") {
+        eprintln("FAIL kuda test [{}]", text())
+        return false
+    }
+    // Another page must run the tests again.
+    if kuda("test", "--changed", file) != 0 || !str.contains(text(), "selected=1 skipped=0") || kuda("test", "--changed", file) != 0 || !str.contains(text(), "selected=0 skipped=1") {
+        eprintln("FAIL kuda test --changed [{}]", text())
+        return false
+    }
+    if !save("page.md", "Texts\n") || kuda("test", "--changed", file) != 1 || !str.contains(text(), "selected=1 skipped=0") {
+        eprintln("FAIL kuda test --changed with another page [{}]", text())
+        return false
+    }
+    if kuda("facts", "", file) != 0 || kuda("explain", "", file) != 0 {
+        eprintln("FAIL kuda facts or kuda explain [{}]", text())
+        return false
+    }
+    let over: [7]str = ["-i", "PATH=", compiler, "build", "-o", path("page.md"), file]
+    if run("/usr/bin/env", over) == 0 || !str.contains(text(), "page.md") {
+        eprintln("FAIL a program in the place of its page [{}]", text())
+        return false
+    }
+    let show: [1]str = [path("page.md")]
+    if !gives("the page after a refused build", "", "/bin/cat", show, "Texts\n") {
+        return false
+    }
+    println("PASS test, facts and explain, and the page stays")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let folders: [2]str = ["-p", path("pages/inner")]
+    if run("/bin/mkdir", folders) != 0 || !save("page.md", "The page.\n") || !save("pages/inner/deep.md", "## Deep\n") {
+        eprintln("FAIL writing the pages")
+        return false
+    }
+    var ok = accept("constants, variables, arms, arguments and fields", places, placesOut)
+    forms()
+    longPage()
+    unknownForms()
+    paths()
+    limits()
+    ok = commands() && ok
+    return ok && failures == 0
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_mdpp path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-mdpp.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || size < 2 || output[size - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[..size - 1].as_str(), "")
+    let ok = suite()
+    println("{} refused programs, {} programs for linux/arm64 ran", refusals, emulated)
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

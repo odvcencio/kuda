@@ -310,7 +310,7 @@ Both options print a count first, such as `selected=1 skipped=1`.
 
 - A change of layout alone selects nothing.
 - Every test runs if that file is missing or comes from another build of the compiler.
-- The digest covers source code only. If a test reads a file, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
+- The digest covers source code and the pages of [`@mdpp_file`](#markdown-pages). If a test reads a file, the environment or the clock, use plain `kuda test`: `--changed` does not notice when such an input changes.
 
 ## Generate a parser table
 
@@ -4012,6 +4012,91 @@ A `u64` converts to `f64` and `f32` as an unsigned number. A float converts to a
 | Outside the range | The nearest value of the type: `-5.5 as u64` is 0, and `300.7 as u8` is 255 |
 | Not a number | 0 |
 
+## Markdown pages
+
+`@mdpp("text")` and `@mdpp_file("page.md")` are the HTML of a Markdown text, as
+`[]u8`. The compiler renders the text while it builds. The program holds only
+the HTML, so it needs no Markdown code and does not read the file.
+
+```kuda
+pkg main
+
+const Hello: []u8 = @mdpp("# Hello\n\nThis is **Markdown**.")
+
+func main() -> i32 uses /io/stdout:wo {
+    print("{}", Hello.as_str())
+    return 0
+}
+```
+
+This prints:
+
+~~~text
+<h1 id="hello">Hello</h1>
+<p>This is <strong>Markdown</strong>.</p>
+~~~
+
+Both take one string literal. A text with several lines can stand in `"""`. The
+expressions work where a byte literal works: as the value of a constant or a
+package variable, as an argument, in an arm of `match`. `check`, `build`, `run`,
+`test`, `facts` and `explain` read the pages, for each platform. The targets
+`wasm32` and `gopkg` refuse them.
+
+`@mdpp_file` takes a path from the folder of its `.kd` file. The path must stay
+in that folder or below it. These stop the build with `KD5003`:
+
+- an absolute path, and a path that leaves the folder with `..`
+- a path with `\` or `:`. Write `/` on every platform.
+- a missing file, and a folder
+
+~~~text
+site/docs.kd:4 near '../page.md': KD5003 the path of @mdpp_file must not leave the folder of its source file: ../page.md
+~~~
+
+The HTML follows Markdown++ 0.6.3 (`m31labs.dev/mdpp`):
+
+| Markdown | HTML |
+|---|---|
+| Headings | `<h2 id="...">`. Two headings with the same text have the same `id` |
+| Tables | `<table>` in `<div class="mdpp-table">` |
+| `:::note`, `:::tip`, `:::warning` and others | `<div class="admonition admonition-note">` with a title |
+| `[[toc]]` | `<nav class="mdpp-toc">` with links to the headings |
+| Fences `kuda` and `kd` | `<pre class="code-block">` with colours: `<span class="tk-kw">` and others |
+| Fences `sh`, `bash`, `shell`, `toml` | colours with `hl-` classes |
+| Other fences | the code without colours |
+| Raw HTML | the text of the tags, such as `&lt;br&gt;` |
+
+A form that the renderer does not know stops the build with `KD2415`, the page
+and the line:
+
+~~~text
+site/docs.kd:4 near 'page.md': KD2415 not supported by the native compiler yet: @mdpp_file with a footnote at site/page.md:12
+~~~
+
+These forms stop it: mathematics (`$x$`), emoji names (`:rocket:`), footnotes,
+definition lists, `[[embed:...]]`, components (`<Card/>`), diagrams as code
+fences, `{name}` in a heading, a `:::` block that does not start in the first
+column, a named character other than the common ones (write the character
+itself), and a link with the scheme `javascript`, `vbscript`, `file` or `data`.
+A `\` before `$`, `:`, `{` or `[` makes it a plain character.
+
+`\|` in a table is a `|` in its cell, in each page. Markdown++ 0.6.3 cut the row
+there in a page of 2,048 bytes or more with at least three headings, and 33 rows
+of the manuals lost their layout. The constant `MdSplitEscapedPipes` in
+`kudac/standalone/markdown.kd` brings that HTML back, to compare a page with
+Markdown++ 0.6.3. A row with fewer cells than the heading gets no empty cells.
+
+Limits: 1,048,576 bytes and 65,534 blocks in one page, 65,536 bytes of text in
+one paragraph, 64 nested blocks, 256 columns in a table, and 1,024 pages with
+16,777,216 bytes of HTML in one build. A code block of more than 65,536 bytes has
+no colours.
+
+One suite covers the forms, the paths and the limits:
+
+```sh
+./bin/kuda run scripts/test_kudac_mdpp.kd -- ./bin/kuda
+```
+
 ## Keep two copies of a package variable
 
 `@banked` before a package variable gives it two copies. Both are zero at the start. `storage.select_bank(false)` selects the first copy and `storage.select_bank(true)` the second, for all `@banked` variables of the program at once. A variable without `@banked` has one copy.
@@ -4141,7 +4226,7 @@ The compiler counts the program with all imported packages. The message starts w
 
 #### Memory
 
-The tables have a fixed size, so the compiler reserves 589 MB of address space at each start. It uses only the part that a package fills: 18 MB for a check of a small file and 123 MB for a check of `kudac/standalone`.
+The tables have a fixed size, so the compiler reserves 628 MB of address space at each start. It uses only the part that a package fills: 17 MB for a check of a small file and 129 MB for a check of `kudac/standalone`.
 
 The largest package of this repository is the checker library, the files with `kudac=` in `kudac/standalone/native.libs`. A build of the compiler embeds them without a check. This suite checks them as one package and tests the limits:
 

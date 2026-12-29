@@ -348,10 +348,13 @@ Network     net.listen net.accept net.dial net.read net.write net.close net.shut
 Numbers     math.sqrt math.exp math.sin math.cos math.tan math.asin math.acos
             math.atan2(y, x) math.floor math.ceil math.trunc math.round math.round_even
             math.copysign math.hypot math.f32_bits math.f64_bits
-Compile time  @sizeof @offsetof @embed_bytes @embed_str
+Compile time  @sizeof @offsetof @embed_bytes @embed_str @mdpp @mdpp_file
+            @mdpp("# Title") and @mdpp_file("page.md") are the HTML of a Markdown text,
+            as []u8, made during the build. The page lies in the folder of the .kd file
+            or below it (KD5003).
 
 std.math has ExpF64, LogF64, TanF64 and more, with stated error bounds.
-In the language but not built yet (KD2415): @mdpp, @bytes, iterator methods, mul_hi,
+In the language but not built yet (KD2415): @bytes, iterator methods, mul_hi,
 mul_wide, len(x). Write x.len instead of len(x).
 
 <!-- topic: diagnostics | The ranges of KD codes and how to look one up. -->
