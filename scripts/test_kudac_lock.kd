@@ -1,0 +1,256 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for native pure-Kuda `kuda lock` and `kuda audit`.
+// Usage: kuda run scripts/test_kudac_lock.kd -- <path-to-kuda>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func pjoin(a: str, b: str) -> str {
+    return cat(a, cat("/", b))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func save(fullPath: str, data: str) uses /fs:rw {
+    let res = fs.write_file(fullPath, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func shell(line: str) -> i32 uses /proc:exec {
+    let args: [6]str = ["-C", folder, "/bin/sh", "-c", line, compiler]
+    return run("/usr/bin/env", args)
+}
+
+func kudaIn(dir: str, args: []str) -> i32 uses /proc:exec {
+    var cmd: [16]str
+    cmd[0] = "-C"
+    cmd[1] = dir
+    cmd[2] = compiler
+    for i in 0..args.len {
+        cmd[3 + i] = args[i]
+    }
+    return run("/usr/bin/env", cmd[0..3 + args.len])
+}
+
+func kudaEnv(dir: str, envAssign: str, args: []str) -> i32 uses /proc:exec {
+    var cmd: [17]str
+    cmd[0] = "-C"
+    cmd[1] = dir
+    cmd[2] = envAssign
+    cmd[3] = compiler
+    for i in 0..args.len {
+        cmd[4 + i] = args[i]
+    }
+    return run("/usr/bin/env", cmd[0..4 + args.len])
+}
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failed += 1
+    println("FAIL {}: {}", name, detail)
+}
+
+func readAll(path: str) -> str uses /fs:ro {
+    let f = fs.open_ro(path)
+    assert(f.err == 0)
+    let fd = f.val
+    defer fs.close(fd)
+    let st = used
+    var total: usize = 0
+    while true {
+        let r = fs.pread(fd, total as u64, pool[st + total..pool.len])
+        assert(r.err == 0)
+        if r.val == 0 {
+            break
+        }
+        total += r.val
+    }
+    used = st + total
+    return pool[st..used].as_str()
+}
+
+func testLockBasics() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "app")
+    let dep = pjoin(app, "helper")
+    assert(fs.mkdir_all(dep).err == 0)
+    save(pjoin(dep, "kuda.toml"), "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(dep, "lib.kd"), "pkg helper\nfunc Greet() -> i32 uses /io/stdout:wo {\n    println(\"hi\")\n    return 42\n}\n")
+    save(pjoin(dep, "README.txt"), "helper docs v1\n")
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n\n[capabilities]\nallow = [\"/io/stdout:wo\"]\n")
+    save(pjoin(app, "main.kd"), "pkg main\nimport helper\nfunc main() -> i32 uses /io/stdout:wo {\n    return helper.Greet()\n}\n")
+    // Initialize a real git repo in helper to test pure-Kuda HEAD resolution.
+    let rcGit = shell("cd app/helper && git init -q && git config user.email t@m31.dev && git config user.name t && git add . && git commit -q -m init")
+    assert(rcGit == 0)
+    let rcRev = shell("git -C app/helper rev-parse HEAD | tr -d '\\n'")
+    assert(rcRev == 0)
+    let headSha = text()
+    report("resolved test git HEAD", headSha.len == 40, headSha)
+    let verifyArgs: [2]str = ["lock", "--verify"]
+    let missRc = kudaIn(app, verifyArgs)
+    let missOut = text()
+    report("lock --verify fails when lockfile missing", missRc == 1 && str.contains(missOut, "KD5010"), missOut)
+    let lockArgs: [1]str = ["lock"]
+    let l1 = kudaIn(app, lockArgs)
+    let l1Out = text()
+    report("kuda lock writes kuda.lock", l1 == 0 && str.contains(l1Out, "wrote"), l1Out)
+    let lockPath = pjoin(app, "kuda.lock")
+    let firstLock = readAll(lockPath)
+    report("kuda.lock records version 1", str.contains(firstLock, "version = 1"), firstLock)
+    report("kuda.lock records git commit sha", str.contains(firstLock, cat("commit = \"", cat(headSha, "\""))), firstLock)
+    report("kuda.lock records tree_sha256", str.contains(firstLock, "tree_sha256 = \""), firstLock)
+    report("kuda.lock records manifest_sha256", str.contains(firstLock, "manifest_sha256 = \""), firstLock)
+    report("kuda.lock records package.sources", str.contains(firstLock, "[package.sources]\n\"lib.kd\" = \""), firstLock)
+    // Determinism check: regenerating produces byte-identical output.
+    let l2 = kudaIn(app, lockArgs)
+    let secondLock = readAll(lockPath)
+    report("kuda lock is deterministic", l2 == 0 && firstLock == secondLock, secondLock)
+    // Compiler compatibility check with cli_locked.
+    let chkArgs: [2]str = ["check", "kuda.toml"]
+    let chkRc = kudaIn(app, chkArgs)
+    let chkOut = text()
+    report("kuda check accepts generated kuda.lock", chkRc == 0, chkOut)
+    let vRc = kudaIn(app, verifyArgs)
+    let vOut = text()
+    report("kuda lock --verify passes", vRc == 0 && str.contains(vOut, "ok"), vOut)
+    let vJsonArgs: [3]str = ["lock", "--verify", "--json"]
+    let vjRc = kudaIn(app, vJsonArgs)
+    let vjOut = text()
+    report("kuda lock --verify --json passes", vjRc == 0 && str.contains(vjOut, "\"ok\":true"), vjOut)
+    let aArgs: [1]str = ["audit"]
+    let aRc = kudaIn(app, aArgs)
+    let aOut = text()
+    report("kuda audit passes on clean locked project", aRc == 0 && str.contains(aOut, "kuda audit: ok"), aOut)
+    let ajArgs: [2]str = ["audit", "--json"]
+    let ajRc = kudaIn(app, ajArgs)
+    let ajOut = text()
+    report("kuda audit --json passes", ajRc == 0 && str.contains(ajOut, "\"ok\":true"), ajOut)
+    // Tamper source file -> both lock --verify and audit must fail KD5010.
+    save(pjoin(dep, "lib.kd"), "pkg helper\nfunc Greet() -> i32 uses /io/stdout:wo {\n    println(\"tampered\")\n    return 99\n}\n")
+    let tvRc = kudaIn(app, verifyArgs)
+    let tvOut = text()
+    report("lock --verify catches tampered source", tvRc == 1 && str.contains(tvOut, "KD5010"), tvOut)
+    let taRc = kudaIn(app, aArgs)
+    let taOut = text()
+    report("audit catches tampered source", taRc == 1 && str.contains(taOut, "KD5010"), taOut)
+    // Restore source, add an untracked non-.kd file -> tree_sha256 detects it.
+    save(pjoin(dep, "lib.kd"), "pkg helper\nfunc Greet() -> i32 uses /io/stdout:wo {\n    println(\"hi\")\n    return 42\n}\n")
+    save(pjoin(dep, "EXTRA.bin"), "sneaky")
+    let exRc = kudaIn(app, verifyArgs)
+    let exOut = text()
+    report("lock --verify catches extra non-.kd file via tree_sha256", exRc == 1 && str.contains(exOut, "KD5010"), exOut)
+    fs.unlink(pjoin(dep, "EXTRA.bin"))
+}
+
+func testAuditCapsAndUnsafe() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "capapp")
+    let dep = pjoin(app, "baddep")
+    assert(fs.mkdir_all(dep).err == 0)
+    save(pjoin(dep, "kuda.toml"), "[package]\nname = \"baddep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(dep, "lib.kd"), "pkg baddep\nfunc Read() -> i32 uses /fs:ro {\n    return 0\n}\n")
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"capapp\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nbaddep = { path = \"baddep\", caps = [] }\n\n[capabilities]\nallow = [\"/io/stdout:wo\"]\n")
+    save(pjoin(app, "main.kd"), "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    return 0\n}\n")
+    let lockArgs: [1]str = ["lock"]
+    assert(kudaIn(app, lockArgs) == 0)
+    let aArgs: [1]str = ["audit"]
+    let aRc = kudaIn(app, aArgs)
+    let aOut = text()
+    report("audit flags dep cap escalation KD4305", aRc == 1 && str.contains(aOut, "KD4305"), aOut)
+    report("audit flags root cap allowlist KD4202", str.contains(aOut, "KD4202"), aOut)
+    // Unapproved /unsafe capability in dependency.
+    save(pjoin(dep, "lib.kd"), "pkg baddep\nfunc Raw() -> i32 uses /unsafe/raw {\n    return 0\n}\n")
+    assert(kudaIn(app, lockArgs) == 0)
+    let uRc = kudaIn(app, aArgs)
+    let uOut = text()
+    report("audit flags unapproved /unsafe KD4306", uRc == 1 && str.contains(uOut, "KD4306"), uOut)
+}
+
+func testAuditMutableRefAndSemver() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let cache = pjoin(folder, "modcache")
+    let modMain = pjoin(cache, "example.com/foo/bar@main")
+    let modTag = pjoin(cache, "example.com/foo/bar@v0.2.0")
+    assert(fs.mkdir_all(modMain).err == 0)
+    assert(fs.mkdir_all(modTag).err == 0)
+    save(pjoin(modMain, "kuda.toml"), "[package]\nname = \"bar\"\nmodule = \"example.com/foo/bar\"\nversion = \"0.2.0\"\nedition = \"2026\"\n")
+    save(pjoin(modMain, "lib.kd"), "pkg bar\nfunc One() -> i32 {\n    return 1\n}\n")
+    save(pjoin(modTag, "kuda.toml"), "[package]\nname = \"bar\"\nmodule = \"example.com/foo/bar\"\nversion = \"0.2.0\"\nedition = \"2026\"\n")
+    save(pjoin(modTag, "lib.kd"), "pkg bar\nfunc One() -> i32 {\n    return 1\n}\n")
+    let app = pjoin(folder, "mutapp")
+    assert(fs.mkdir_all(app).err == 0)
+    save(pjoin(app, "main.kd"), "pkg main\nfunc main() -> i32 {\n    return 0\n}\n")
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"mutapp\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nbar = \"example.com/foo/bar@main\"\n")
+    let envArg = cat("KUDA_MOD_CACHE=", cache)
+    let lockArgs: [1]str = ["lock"]
+    assert(kudaEnv(app, envArg, lockArgs) == 0)
+    let aArgs: [1]str = ["audit"]
+    let mRc = kudaEnv(app, envArg, aArgs)
+    let mOut = text()
+    report("audit flags unpinned mutable ref main", mRc == 1 && str.contains(mOut, "KD5015") && str.contains(mOut, "mutable"), mOut)
+    // Pin to semver tag -> audit passes.
+    save(pjoin(app, "kuda.toml"), "[package]\nname = \"mutapp\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nbar = \"example.com/foo/bar@v0.2.0\"\n")
+    assert(kudaEnv(app, envArg, lockArgs) == 0)
+    let tRc = kudaEnv(app, envArg, aArgs)
+    let tOut = text()
+    report("audit accepts semver tag pin", tRc == 0 && str.contains(tOut, "pin=tag"), tOut)
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
+    guard os.argc() == 2 else {
+        println("usage: test_kudac_lock <path-to-kuda>")
+        return 2
+    }
+    compiler = os.argv(1)
+    folder = "/tmp"
+    let mkRc = shell("mktemp -d /tmp/kuda-lock-test-XXXXXX | tr -d '\\n'")
+    assert(mkRc == 0)
+    folder = text()
+    defer shell(cat("rm -rf -- ", folder))
+    testLockBasics()
+    testAuditCapsAndUnsafe()
+    testAuditMutableRefAndSemver()
+    println("lock/audit: {} passed, {} failed", cases - failed, failed)
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}
