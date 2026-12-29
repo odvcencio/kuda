@@ -173,6 +173,28 @@ to check actual pixel values, indirect draw ranges and GPU feedback.
 kuda run examples/selena/graph_tests
 ```
 
+### Render a three-second loop
+
+```sh
+kuda run examples/selena/metal -- orbit.png --loop
+```
+
+Use a new output path. The [animation](../examples/selena/metal/loop.kd)
+turns the eight petals by one eighth of a revolution as the camera tilts
+and returns. Each petal finishes where the next one started. The program
+omits the duplicate endpoint. It renders 72 views at 384 × 384 pixels
+in batches of 24 and writes them to one [animated PNG](SELENA_FILM.md#stream-a-sequence-of-gpu-frames).
+The 16 MiB buffer holds a second of captured images and one encoded part.
+The file takes about 41 MiB. Use a viewer that plays animated PNGs.
+
+In a full-screen post pass, `screenSize()` gives the output dimensions
+in pixels. `sceneSize()` gives the dimensions of the input texture. The
+[resolve shader](../examples/selena/metal/resolve.sel) uses the ratio to
+spread its samples across the output pixel. It uses four HDR samples at
+1024 × 1024 and nine bilinear samples for the smaller animation.
+
+### Render a solid color
+
 The following program fills a 16 × 8 image. Save it as `tile.kd` and run
 `kuda run tile.kd`. It prints `RGBA 64 128 255 255` on Metal.
 
