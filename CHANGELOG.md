@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-29
+
+### Added
+
+- Opt-in native CPU profiler (`--pprof` / `--instrument=pprof` and `--cpuprofile=<path>`) emitting RFC 1952 gzipped Google `perftools.profiles.Profile` `.pb.gz` files directly compatible with `go tool pprof` with zero overhead on default builds (`#263`).
+- Conditional value expressions (`if cond { a } else { b }`) in the standalone native compiler with read-only provenance preservation (`KD3005`), silent-narrowing rejection (`KD2402`), and `Bool` hint isolation across `if`/`else if`/`match`/`matchResult` (`#250`, `#255`).
+- Linux/arm64 native executable target support, `darwin/arm64` libSystem runtime (`_NSGetExecutablePath`, `_realpath`, `lstat`, `facts` import reporting, macOS 12.0 chained fixups), `cell-run` sandboxing with stale `.seal.json`/`.facts.json` cleanup, and pure-Kuda `std.tls` / `std.https` (`#247`, `#248`, `#252`, `#254`).
+- Go-style commit-hash and pseudo-version module pinning (`kuda.toml` and `kuda get`), transitive `[replace]` / `KUDA_REPLACE` local overrides with strict `KD5014`/`KD5011` identity verification, and ephemeral `0600` gitconfig credential handling (`#272`).
+- Offline embedded idiomatic Kuda guide via `kuda idioms`, `kuda api idioms` / `kuda api style`, `kuda doctor`, and MCP `kuda_api` (`#268`, `#270`).
+- Verification blocks (`verify`), bounded log-cursor proofs, 32-parameter native functions, Q4 PTX grouped router & page pipeline kernels (`#244`, `#245`, `#246`, `#253`, `#257`, `#258`, `#259`, `#262`).
+
+### Fixed
+
+- Non-executable `PT_GNU_STACK` (`RW`, `p_flags = 6`, `p_align = 16`) emitted on standalone Linux/amd64 and Linux/arm64 ELFs (`#275`).
+- Manifest capability checking (`KD4202`) checks only transitively imported packages during `build`, `run`, `test`, `check`, and `verify`, unblocking Shimu examples that do not import `deltadb/storage` (`#264`).
+- Default Linux `ppoll` runtime wakes parked and ready waiters on `net.close` with cross-worker fd-lease protection (`#265`, `#269`).
+- Docs, site deploy, and MCP hygiene: removed hardcoded host paths, retired dead Go bootstrap wrapper, refreshed `BENCHMARKS.md` with `v0.16` native timings (`#274`).
+
 ### Changed
 
 - The self-hosted compiler rejects a number literal that its type cannot hold. Such a program used to build and run with another number.
@@ -58,7 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `KD2002` now covers an unknown `{name}` field in a print call.
   - `KD3007` now follows calls from `par` branches to package variables. `@guarded` marks a variable that the program serializes itself.
 - A diagnostic line from the self-hosted `check`, `build`, `run`, `lint` and `verify` now ends with a message, for example `m.kd:4:5: KD2402 at byte 77: implicit conversion can lose values: add a cast`. `--json` output is unchanged.
-- A program built by the self-hosted compiler writes the cause to standard error when an `assert`, a bounds check or an integer division by zero fails, for example `calc.kd:4: assertion failed: Add(2, 2) == 5`. Exit statuses are unchanged. Linux/arm64 package builds still stop without a message. See "Messages from a failed check at runtime" in `kudac/standalone/README.md`.
+- A program built by the self-hosted compiler writes the cause to standard error when an `assert`, a bounds check or an integer division by zero fails, for example `calc.kd:4: assertion failed: Add(2, 2) == 5`. Exit statuses are unchanged. See "Messages from a failed check at runtime" in `kudac/standalone/README.md`.
 - Linux/amd64 programs built by the self-hosted package compiler run faster, because hot scalar locals now live in registers. Four small benchmarks take 28% to 58% of their previous time, and the compiler compiles itself in 581 ms instead of 2,968 ms. Linux/arm64 output is unchanged. See "Speed of Linux/amd64 programs" in `kudac/standalone/README.md`.
 - Linux/amd64 programs built by the self-hosted package compiler run faster again. Compared with register locals alone, recursive Fibonacci takes 30 ms instead of 112 ms, a prime sieve 117 ms instead of 144 ms, and the compiler compiles the same version of its source in 471 ms instead of 596 ms. Linux/arm64 output is unchanged. See "Speed of Linux/amd64 programs" in `kudac/standalone/README.md`.
   - Scalar arguments and results travel in registers, and a function gets only the stack frame that it needs. Most `@budget(stack = ...)` estimates get smaller.
@@ -66,8 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Very small functions are expanded at their calls. With `--pgo`, functions of up to 120 tokens that the report shows to be hot are expanded too.
   - `kuda facts` marks a function whose calls were all expanded with `"expanded": true`. It has no code, no frame and no address, and it is not among the `calls` of its callers. A function with `@assert_fact` is never expanded. `frame_bytes` and `stack_bytes_max` count 8 bytes for a call where the function keeps no frame pointer, and 16 as before where it does.
   - A program built with `--tape` keeps a frame pointer and a slot for every parameter and expands nothing, because a stop in a replay reads them. `@budget(stack = ...)` is checked on the frames of the normal build, so a budget that holds there holds with `--tape`.
-- Linux/amd64 programs built by the self-hosted package compiler handle 16 bytes per step in four kinds of `for` loop over an array or slice: fill (`xs[i] = c`), copy (`xs[i] = ys[i]`), compare (`if xs[i] != ys[i] { ... }`) and sum (`h += xs[i] as usize`). With 1 MiB of bytes these loops take 6% to 11% of their previous time. A program gives the same results, messages and exit statuses as before, also for overlapping slices and for a range that ends outside a slice. Linux/arm64 output is unchanged. See "Loops that handle 16 bytes per step" in `kudac/standalone/README.md`.
-  - Fill, copy and compare work on `bool` and on integers of 1, 2, 4 and 8 bytes. A sum works on `u8`, `usize` and `u64`.
+- Linux/amd64 programs built by the self-hosted package compiler handle 16 bytes per step in three kinds of `for` loop over an array or slice: fill (`xs[i] = c`), copy (`xs[i] = ys[i]`) and compare (`if xs[i] != ys[i] { ... }`; `sum` is retired per ADR-0013). With 1 MiB of bytes these loops take 6% to 11% of their previous time. A program gives the same results, messages and exit statuses as before, also for overlapping slices and for a range that ends outside a slice. Linux/arm64 output is unchanged. See "Loops that handle 16 bytes per step" in `kudac/standalone/README.md`.
+  - Fill, copy and compare work on `bool` and on integers of 1, 2, 4 and 8 bytes (compare stays scalar below 64 bytes per ADR-0015).
   - Each such loop adds 55 to 150 bytes of code, so an `@assert_fact(code_bytes ...)` near its limit can need a new number.
   - `--simd=scalar` turns this off. It used to have no effect. `--proof-opt=off`, `--tape` and `--instrument=counts` keep one element at a time too.
   - `--proof-opt=count` prints a second line, with the number of loops that got this code.
@@ -80,12 +98,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Scalar locals live in registers, scalar arguments and results travel in registers, a function gets only the stack frame that it needs, proven index and division checks are left out, and small functions are expanded at their calls. Checks that can fail keep their message, line and exit status.
   - `--pgo` and `--proof-opt` now work for macOS programs. They used to have no effect there.
   - `@assert_fact` and `@budget(stack = ...)` measure the new code when you build for macOS. Most frames, code sizes and numbers of checks are smaller, so an assertion such as `frame_bytes == 128` can need a new number.
-  - `scripts/test_kudac_darwin.kd` takes a folder as a second argument and then runs eleven test programs on the machine it runs on, for example on a Mac.
-- macOS programs built by the self-hosted package compiler with `--platform=darwin/arm64` get vector code for the same four loops as Linux/amd64: fill, copy, compare and sum. On one Apple Silicon Mac these loops take 4% to 9% of their previous time with 1 MiB of `u8`. A sum of `usize` takes 56%, and a prime sieve 83 ms instead of 100 ms. A program gives the same results, messages and exit statuses as before. Output for Linux/amd64 and Linux/arm64 is unchanged. See "Loops that handle 16 bytes per step" and "Speed of macOS programs" in `kudac/standalone/README.md`.
-  - A fill, a copy and a sum of 8-byte elements handle 32 bytes per step, the other loops 16.
+  - `scripts/test_kudac_darwin.kd` takes a folder as a second argument and then runs fourteen test programs on the machine it runs on, for example on a Mac.
+- macOS programs built by the self-hosted package compiler with `--platform=darwin/arm64` get vector code for the same three loops as Linux/amd64: fill, copy and compare (`sum` is retired per ADR-0013). On one Apple Silicon Mac these loops take 4% to 9% of their previous time with 1 MiB of `u8`, and a prime sieve 83 ms instead of 100 ms. A program gives the same results, messages and exit statuses as before. Output for Linux/amd64 and Linux/arm64 is unchanged. See "Loops that handle 16 bytes per step" and "Speed of macOS programs" in `kudac/standalone/README.md`.
+  - A fill and a copy handle 32 bytes per step, and compare handles 16 (staying scalar below 64 bytes per ADR-0015).
   - Each such loop adds 56 to 160 bytes of code to a macOS program, so an `@assert_fact(code_bytes ...)` near its limit can need a new number.
   - `--simd=scalar` and `--proof-opt=off` turn this off for macOS too, and `--proof-opt=count` prints the number of these loops.
   - `scripts/test_kudac_vector.kd` takes a folder as a second argument. On Linux/amd64 it writes the results of its programs there, and on a Mac it compares its own with them.
+- Linux/arm64 programs built by the self-hosted package compiler use the code generator of the macOS programs: scalar locals, arguments and results in registers, frames of the size that a function needs, proven checks left out, small functions expanded at their calls, and 16 or 32 bytes per step in loops that fill, copy or compare. They used to keep every local on the stack. A prime sieve has 2,980 bytes instead of 7,868, the DeltaDB server 264,484 instead of 694,708, and the compiler 4.5 MB instead of 7.4 MB. We ran these programs in an emulator only, so we have no times. Output for Linux/amd64 is unchanged. See "Build for Linux on arm64" in `kudac/standalone/README.md`.
+  - `--proof-opt`, `--pgo` and the effect of `--simd=scalar` on loops now work for Linux/arm64. They used to have no effect there.
+  - `@assert_fact` and `@budget(stack = ...)` measure the new code when you build for Linux/arm64. Most frames, code sizes and numbers of checks are smaller, so an assertion such as `frame_bytes == 128` can need a new number.
+  - Set `KUDA_ARM64_RUNNER` to the path of an emulator, and the codegen, vector, collections and darwin suites also run their programs for Linux/arm64. The new suite `scripts/test_kudac_arm64.kd` compares fixed programs and 600 generated ones on both Linux platforms.
 - The self-hosted compiler keeps two instances of a generic type apart. A program that mixed them, for example by passing a `&Pos<World>` where a `&Pos<View>` is expected, used to build. It now stops, and the message names both types.
 - The self-hosted compiler rejects an operator on a struct, such as `pos + 8`, `-pos` or `ready && pos`. Some of these programs used to build and compute wrong values.
 - The self-hosted compiler requires a reference for a `&T` or `&mut T` parameter. A number, a reference to another type, and `&x` for a `&mut` parameter now stop with `KD2015`, and the message names both types. Such a program used to build. With a number it stopped with a memory fault or read other bytes, and with `&x` the function changed a value that its caller lent for reading. `&mut x` is still accepted for a `&T` parameter. See "Arguments for reference parameters" in `kudac/standalone/README.md`.
@@ -191,6 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A decimal exponent above 18 was refused. Every exponent that the type holds is now accepted, so `IvF64Add`, `IvF64Sub` and `IvF64Mul` of `std.pqc` build.
   - A literal in an `f32` place is rounded once, to `f32`, instead of to `f64` and then to `f32`.
 - `u64` values convert to and from `f64` and `f32` as unsigned numbers in the self-hosted compiler, on amd64 and arm64. A `u64` from 2^63 used to convert as a negative number, and a float from 2^63 gave 2^63. For 18,000,000,000,000,000,000, `((x as f64) / 2.0) as u64` gave 18,223,372,036,854,775,808 and now gives 9,000,000,000,000,000,000.
+- A failed check in a Linux/arm64 program from a package build prints its file, line and cause, as on Linux/amd64. It used to end with status 70 and no message. A stack overflow in a `par` branch and a worker thread that does not start print their messages too, and `kuda test` names the condition that failed.
 - The self-hosted compiler builds binary literals such as `0b101`. It refused them with `KD2415`.
 - In programs built by the self-hosted compiler, `==` and `!=` on two slices compare every element. They used to compare as many bytes as the slices had elements, so two `[]u32` of four elements that differed in the second, third or last element were equal. Linux/amd64, Linux/arm64 and macOS programs had this fault. Slices of `u8` and `str` were not affected. See "Comparisons of slices and text" in `kudac/standalone/README.md`.
   - `kuda check` and `kuda build` refuse a slice or a `str` compared with a number, a `bool` or an array, and slices of two element types, with `KD2015`. These programs used to build and stop with a memory fault, or give a wrong answer.

@@ -4,7 +4,7 @@
 
 > **Identity**: **Kuda** (`δ&` — *Delta Andromedae* in the M31 constellation), built with the `kuda` CLI over `.kd` source files — honoring Bell Labs / Lucent Technologies' Plan 9, Phil Winterbottom's **Alef** & **`acid`**, Inferno's **Limbo**, and Ken Thompson's **`8c`/`8a`** (see [`WHY_KUDA.md`](WHY_KUDA.md)).
 
-This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `32,572 B` GTSV3 blob, `1,343` states, `359` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go surface introduced in `v0.10.0`, current toolchain **`v0.16.0`**, with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system, build receipts, embedded pure-Kuda modules (`stdlib/`, `x/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and six compilation targets (`bin`, `native`, `gopkg`, `wasm32`, `js`, `ptx`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`, and `m31labs.dev/mdpp v0.6.3`).
+This document is the authoritative specification for the `.kd` surface grammar (`grammar/kuda.bin`: `32,572 B` GTSV3 blob, `1,343` states, `359` symbols, `GLR=0`, `0` external scanner tokens; clean-break Swift/Go surface introduced in `v0.10.0`, current toolchain **`v0.17.0`**, with Go-style capitalization visibility, Swift `"""..."""` multi-line strings, Go grouped `import/const/var/let (...)`, and Go-style ASI), static type and Plan 9 capability system, build receipts, embedded pure-Kuda modules (`stdlib/`, `x/`), `.kdm` markup ([`KUDA_MARKUP.md`](KUDA_MARKUP.md)), permanent boundary invariants ([`ARCHITECTURE_INVARIANTS.md`](ARCHITECTURE_INVARIANTS.md), `KD7001`–`KD7004`), and six compilation targets (`bin`, `native`, `gopkg`, `wasm32`, `js`, `ptx`). External module dependencies resolve directly from published releases (`github.com/odvcencio/gotreesitter v1.0.0-rc.4`, `github.com/odvcencio/cells v0.5.0`, and `m31labs.dev/mdpp v0.6.3`).
 
 ---
 
@@ -237,11 +237,13 @@ integers and preserve integer precision. Floating-point bounds propagate
 NaNs and select negative zero for the minimum of opposite zeros.
 
 When scalar `+`, `-`, `*`, `/` or `sqrt` produces a NaN from inputs that
-are all numbers or infinities, strict arithmetic returns a negative quiet
-NaN. Its bits are `0xffc00000` for `f32` and `0xfff8000000000000` for
-`f64`. Examples include zero divided by zero and the square root of a
-negative number. Operations on existing NaNs may propagate their payload.
-Code marked `@fastmath` must not rely on this bit pattern.
+are all numbers or infinities, strict arithmetic returns a quiet NaN whose
+sign bit is target-defined: `amd64` produces negative quiet NaN (`0xffc00000`
+for `f32`, `0xfff8000000000000` for `f64`), and `arm64` produces positive
+quiet NaN (`0x7fc00000` for `f32`, `0x7ff8000000000000` for `f64`). Examples
+include zero divided by zero and the square root of a negative number.
+Operations on existing NaNs may propagate their payload. Code marked
+`@fastmath` must not rely on this bit pattern.
 
 Hosted C23 uses the platform math library. Portable binaries and Go packages
 use Go math, and JavaScript uses `Math`. For the WebAssembly host interface,

@@ -1,9 +1,9 @@
 pkg main
 
-// Calls on Linux/amd64 and macOS. On amd64 the first four scalar parameters travel in r8 to
+// Calls. On amd64 the first four scalar parameters travel in r8 to
 // r11 and a scalar result in rax. Everything else is in the argument block
 // that the caller reserves: rdi points at it, first the result, then the
-// parameters. A call that needs no block passes none. On macOS x7 points at
+// parameters. A call that needs no block passes none. On arm64 x7 points at
 // the block, the first eight scalar parameters travel in x8 to x15 and a
 // scalar result in x0.
 //
@@ -26,7 +26,7 @@ var thrifty: bool
 
 func registerCall(f: usize) -> bool {
     let d = funcs[f].decl
-    if stacked || thrifty || decls[d].body == 0 {
+    if thrifty || decls[d].body == 0 {
         return false
     }
     let ns = decls[d].ns
@@ -89,12 +89,8 @@ func pointerSlot() -> Operand {
 }
 
 func blockAddress() {
-    if stacked {
-        rdi(8)
-    } else {
-        settle()
-        loadWord(7, pointerSlot())
-    }
+    settle()
+    loadWord(7, pointerSlot())
 }
 
 // Derive the exact shape from the emission that has just ended.
@@ -113,8 +109,9 @@ func exactShape() -> Shape {
     if arm64 {
         s.lowered = align(s.size, 16)
     }
-    // macOS also leaves 128 bytes below the stack pointer alone.
-    if s.leaf && s.size <= RedZone {
+    // macOS also leaves 128 bytes below the stack pointer alone. Linux/arm64
+    // promises nothing there.
+    if s.leaf && s.size <= RedZone && (darwin || !arm64) {
         s.lowered = 0
     }
     return s
@@ -122,6 +119,14 @@ func exactShape() -> Shape {
 
 func moveStack(down: bool) {
     if shape.lowered == 0 {
+        return
+    }
+    if arm64 {
+        var by = shape.lowered
+        if down {
+            by = 0 - by
+        }
+        armPlus(ArmZero, ArmZero, by)
         return
     }
     var k: usize = 0
@@ -132,30 +137,39 @@ func moveStack(down: bool) {
     arith(k, 4, constant(shape.lowered), true)
 }
 
+// Compare the stack pointer with the end of this stack, which the worker
+// holds.
+func compareLimit() {
+    if arm64 {
+        arm(0xf9400670) // ldr x16, [x19, #8]
+        arm(0xeb3063ff) // cmp sp, x16
+    } else {
+        raw(b"\x49\x3b\x67\x08")
+    }
+}
+
 func enterFrame() {
     if arm64 {
         armEnterFrame()
-        return
-    }
-    if !shape.exact {
+    } else if shape.exact {
+        moveStack(true)
+        if shape.pointer {
+            memory(0x89, 7, true, inFrame(8))
+        }
+    } else {
         raw(b"\x55\x48\x89\xe5")
         registers(0x81, 5, 4, true)
         int32(0)
         memory(0x89, 7, true, inFrame(8))
-        if parallel {
-            raw(b"\x49\x3b\x67\x08")
-            branch(2, overflowPC)
-        }
+    }
+    if !parallel || (shape.exact && shape.leaf && shape.size <= Unchecked) {
         return
     }
-    moveStack(true)
-    if shape.pointer {
-        memory(0x89, 7, true, inFrame(8))
-    }
-    if !parallel || (shape.leaf && shape.size <= Unchecked) {
+    compareLimit()
+    if !shape.exact {
+        branch(2, overflowPC)
         return
     }
-    raw(b"\x49\x3b\x67\x08")
     // The frame may lie outside this stack. Give it back before the report.
     if shape.lowered == 0 {
         branch(2, overflowAt)
@@ -195,7 +209,7 @@ var resumeAt: usize
 func leadingExits(f: usize) {
     let d = funcs[f].decl
     resumeAt = 0
-    if stacked || !funcs[f].direct || decls[d].diskLimit != 0 || counting || pprofing || testing {
+    if !funcs[f].direct || decls[d].diskLimit != 0 || counting || pprofing || testing {
         return
     }
     for i in 0..funcs[f].args {
@@ -365,12 +379,9 @@ func budgeted() -> bool {
 func emitFunctions() {
     let from = markState()
     let known = nfunc
-    let twice = taping && !stacked && budgeted()
+    let twice = taping && budgeted()
     tapeFrames = taping && !twice
     emitCalled(1)
-    if stacked {
-        return
-    }
     if !stacksHold() {
         thrifty = true
         emitAgain(from, known)
@@ -412,13 +423,10 @@ func emitAgain(from: Mark, known: usize) {
 func emitCalled(first: usize) {
     var f = first
     while f <= nfunc {
-        if stacked || (called[f] && funcs[f].offset == 0) {
+        if called[f] && funcs[f].offset == 0 {
             function(f)
         }
         f += 1
-    }
-    if stacked {
-        return
     }
     for i in 1..nfunc + 1 {
         if called[i] && funcs[i].offset == 0 {
@@ -596,7 +604,7 @@ func enterArguments(f: usize) {
 var returnedAt: usize
 
 func placeResult(t: usize) {
-    if stacked || place || block(t) || returnedAt != pc || types[t].size == 0 {
+    if place || block(t) || returnedAt != pc || types[t].size == 0 {
         return
     }
     let p = slot(8)

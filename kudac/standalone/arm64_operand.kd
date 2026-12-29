@@ -1,8 +1,8 @@
 pkg main
 
-// Pending operands, register locals and exact frames for arm64 targets that
-// have no scheduler. Today that is macOS. operand.kd and sequence.kd decide
-// what to compute and call the functions here for the instructions.
+// Pending operands, register locals and exact frames for arm64. operand.kd
+// and sequence.kd decide what to compute and call the functions here for the
+// instructions.
 //
 //   x0        the current value or address
 //   x1        a right operand
@@ -13,12 +13,8 @@ pkg main
 //   x19-x28   locals that live across calls
 //
 // x18 belongs to the system. A function saves the registers from x19 on that
-// it uses, and x30 if it calls anything.
-//
-// Linux/arm64 keeps the older form in arm64.kd, where each local has a slot:
-// its scheduler would have to save x19 to x28 of a parked fiber.
-var stacked: bool
-
+// it uses, and x30 if it calls anything. In a program with parallel code x19
+// holds the worker instead, see arm64_parallel.kd.
 const (
 // Registers 31 are the stack pointer in an address and zero elsewhere.
 ArmZero: usize = 31
@@ -48,7 +44,14 @@ var narrowTo: usize
 func choosePlatform(arm: bool, mac: bool) {
     arm64 = arm
     darwin = mac
-    stacked = arm && !mac
+}
+
+// The first register for locals that live across calls.
+func firstKept() -> usize {
+    if parallel {
+        return 20
+    }
+    return 19
 }
 
 func lastArgument() -> usize {
@@ -241,7 +244,7 @@ func armIndexed(to: usize, base: usize, index: usize, scale: usize) {
 func armLinked(m: Operand) -> Operand {
     var p = m
     if p.text != 0 {
-        p.disp = p.disp + Texts + (p.text - 2) * 16
+        p.disp = p.disp + textTable() + (p.text - 2) * 16
         p.text = 0
     }
     return p
@@ -955,7 +958,7 @@ func armEnterFrame() {
         armStoreTo(inFrame(8), 7, 8)
         return
     }
-    armPlus(ArmZero, ArmZero, 0 - shape.lowered)
+    moveStack(true)
     if shape.pointer {
         armStoreTo(inFrame(8), 7, 8)
     }
@@ -968,7 +971,7 @@ func armLeaveFrame() {
         armLeave()
         return
     }
-    armPlus(ArmZero, ArmZero, shape.lowered)
+    moveStack(false)
     arm(0xd65f03c0)
 }
 
@@ -1091,8 +1094,10 @@ func armCount(p: Operand, cc: usize) {
     }
 }
 
-// The loops of armAtomic with registers that hold no local.
-func armExchange(op: str) {
+// Use the base ARMv8.0 exclusive pair. No dependency on LSE instructions.
+// x7 points to the cell. Return the observed value for exchange and add,
+// and a boolean for compare-and-swap. x2 to x4 hold no local.
+func armAtomic(op: str) {
     let again = label()
     arm(0xc85ffce2) // ldaxr x2, [x7]
     var mismatch: usize = 0
@@ -1135,6 +1140,11 @@ var pinsLoaded: bool
 
 // The register of a pin, or 0. steps is what one use costs without it.
 func pinned(global: bool, value: usize, steps: usize) -> usize {
+    // A branch of par runs on a stack of its own, with other values in the
+    // registers.
+    if insideBranch {
+        return 0
+    }
     if promoted {
         if !pinsLoaded {
             return 0
@@ -1204,7 +1214,7 @@ func pinRegister(gain: usize) -> usize {
             }
         }
     }
-    for r in 19..29 {
+    for r in firstKept()..29 {
         if ((savedRegs >> r) & 1) != 0 && available(r, 0, Forever) {
             return r
         }
@@ -1212,7 +1222,7 @@ func pinRegister(gain: usize) -> usize {
     if gain <= 16 * entryHeat {
         return 0
     }
-    for r in 19..29 {
+    for r in firstKept()..29 {
         if ((savedRegs >> r) & 1) == 0 {
             savedRegs |= (1 << r)
             return r

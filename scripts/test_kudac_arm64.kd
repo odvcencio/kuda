@@ -1,0 +1,1536 @@
+#!/usr/bin/env -S kuda run
+
+// Programs for Linux/arm64 (build --platform=linux/arm64) on Linux/amd64.
+// Supply the standalone compiler.
+//
+// The variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs on this machine, such as an emulator. The suite then builds each
+// program for both platforms and runs both: they must print the same text and
+// end with the same status. The programs are fixed ones and 600 generated ones.
+//
+// Without that variable the suite runs no program for Linux/arm64. It reads
+// the file, checks what the compiler states about it, and builds the generated
+// programs for both platforms.
+//
+// With a number as the second argument the suite only generates that program,
+// prints it and compares it.
+var pool: [4194304]u8
+
+var used: usize
+
+var image: [4194304]u8
+
+var size: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+// Builds source as folder/name for platform with one more option.
+func build(name: str, source: str, platform: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let src = path("t.kd")
+    let out = path(name)
+    fs.unlink(out)
+    let res = fs.write_file(src, source.bytes())
+    if res.err != 0 || res.val != source.len {
+        eprintln("FAIL writing {}", src)
+        return false
+    }
+    let args: [9]str = ["-i", "PATH=", compiler, "build", cat("--platform=", platform), option, "-o", out, src]
+    if run("/usr/bin/env", args) == 0 {
+        return true
+    }
+    eprintln("FAIL building {} for {} with {}\n{}", name, platform, option, text())
+    return false
+}
+
+func emulate(name: str, arg: str) -> i32 uses /proc:exec {
+    let args: [2]str = [path(name), arg]
+    emulated += 1
+    return run(runner, args)
+}
+
+// The program built with option prints the same on both platforms, from first
+// to last, and exits with status. Its argument is a folder.
+func agrees(name: str, source: str, option: str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let mark = used
+    if !build("here", source, "linux/amd64", option) || !build("there", source, "linux/arm64", option) {
+        return false
+    }
+    let args: [1]str = [folder]
+    let rc = run(path("here"), args)
+    if rc != status || !str.starts_with(text(), first) || !str.ends_with(text(), last) {
+        eprintln("FAIL {}: linux/amd64 exit {} expected {}, output [{}]", name, rc, status, text())
+        return false
+    }
+    let said = cat(text(), "")
+    let armed = emulate("there", folder)
+    if armed != rc || said != text() {
+        eprintln("FAIL {}: linux/arm64 exit {} expected {}, output [{}], expected [{}]", name, armed, rc, text(), said)
+        return false
+    }
+    used = mark
+    return true
+}
+
+func same(what: str, source: str, status: i32, first: str, last: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !agrees(what, source, "--proof-opt=on", status, first, last) || !agrees(what, source, "--proof-opt=off", status, first, last) {
+        return false
+    }
+    println("PASS {}", what)
+    return true
+}
+
+// Checks of the file. They run no program for Linux/arm64.
+func load(name: str) -> bool uses /fs:ro {
+    size = 0
+    let f = fs.open_ro(path(name))
+    if f.err != 0 {
+        return false
+    }
+    defer fs.close(f.val)
+    while size < image.len {
+        let part = fs.pread(f.val, size as u64, image[size..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        size += part.val
+    }
+    return size > 192 && size < image.len
+}
+
+func little(at: usize, n: usize) -> usize {
+    var x: usize = 0
+    for i in 0..n {
+        x = x * 256 + (image[at + n - 1 - i] as usize)
+    }
+    return x
+}
+
+func inside(s: str) -> bool {
+    for i in 0..size {
+        if i + s.len <= size && image[i] == s[0] && image[i..i + s.len].as_str() == s {
+            return true
+        }
+    }
+    return false
+}
+
+func wrong(what: str, got: usize, want: usize) -> bool uses /io/stderr:wo {
+    if got == want {
+        return false
+    }
+    eprintln("FAIL {} is {}, expected {}", what, got, want)
+    return true
+}
+
+// Three segments: the code (RX), the memory (RW), and PT_GNU_STACK (RW).
+// Neither PT_LOAD segment shares a 64 KiB page with the other, the largest
+// page that a kernel for arm64 uses.
+func header() -> bool uses /io/stderr:wo {
+    if wrong("the file identification", little(0, 8), 0x00010102464c457f) || wrong("the file type", little(16, 2), 2) || wrong("the processor", little(18, 2), 183) || wrong("the number of segments", little(56, 2), 3) {
+        return false
+    }
+    let code = little(64 + 16, 8)
+    let codeEnd = code + little(64 + 40, 8)
+    let data = little(120 + 16, 8)
+    let entry = little(24, 8)
+    if wrong("the access of the code", little(64 + 4, 4), 5) || wrong("the size of the code in memory", little(64 + 40, 8), little(64 + 32, 8)) || wrong("the size of the code in the file", little(64 + 32, 8), size) || wrong("the access of the memory", little(120 + 4, 4), 6) || wrong("the size of the memory in the file", little(120 + 32, 8), 0) || wrong("the start of the code in its page", code % 65536, 0) || wrong("the start of the memory in its page", data % 65536, 0) {
+        return false
+    }
+    if wrong("the stack segment type", little(176, 4), 0x6474e551) || wrong("the access of the stack", little(176 + 4, 4), 6) || wrong("the alignment of the stack", little(176 + 48, 8), 16) {
+        return false
+    }
+    if entry < code + 240 || entry >= codeEnd || entry % 4 != 0 || (codeEnd + 65535) / 65536 * 65536 > data {
+        eprintln("FAIL the entry is {}, the code {} to {}, the memory starts at {}", entry, code, codeEnd, data)
+        return false
+    }
+    return true
+}
+
+// The program holds nothing but the header and instructions. Linux gives a
+// signal handler the memory below the stack pointer, so no load or store may
+// use it, except the pair that moves the stack pointer first. The platform's
+// calling convention reserves x18. A conditional select works on intermediate
+// values, and x8 to x15 can hold operands that a later operation needs.
+func instructions() -> bool uses /io/stderr:wo {
+    if inside(": index out of range") {
+        eprintln("FAIL the program holds a text, which is not an instruction")
+        return false
+    }
+    var at: usize = 192
+    while at + 4 <= size {
+        let word = little(at, 4)
+        let base = (word >> 5) & 31
+        // stp and ldp, then ldur and stur, each with their signed offset.
+        let pair = (word & 0x3a000000) == 0x28000000 && (word & 0x01800000) != 0x01800000
+        let single = (word & 0x3b200c00) == 0x38000000
+        if base == 31 && ((pair && (word & 0x00200000) != 0) || (single && (word & 0x00100000) != 0)) {
+            eprintln("FAIL the instruction {} at {} uses memory below the stack pointer", word, at)
+            return false
+        }
+        if (word & 0x3fe00000) == 0x1a800000 {
+            let into = word & 31
+            let other = (word >> 16) & 31
+            if (into >= 8 && into <= 15) || (base >= 8 && base <= 15) || (other >= 8 && other <= 15) {
+                eprintln("FAIL the select {} at {} uses a register that can hold an operand", word, at)
+                return false
+            }
+        }
+        let jump = (word & 0x7c000000) == 0x14000000 || (word & 0xff000000) == 0x54000000 || (word & 0xfc000000) == 0xd4000000
+        let far = (word & 0x7e000000) == 0x34000000 || (word & 0x1f000000) == 0x10000000 || (word & 0x1f800000) == 0x12800000
+        if !jump && ((word & 31) == 18 || (!far && base == 18)) {
+            eprintln("FAIL the instruction {} at {} names x18", word, at)
+            return false
+        }
+        at += 4
+    }
+    return true
+}
+
+func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let bare = """
+        pkg bare
+        struct Block { n: [40]i64 }
+        var total: i64
+        var block: Block
+        func leaf(n: i64) -> i64 { var t: [9]i64; for i in 0..9 { t[i] = n * (i as i64) } return t[(n as usize) & 7] ^ t[3] }
+        func busy(n: i64) -> i64 {
+            var a = n + 1; var b = a * 3; var c = b ^ a; var d = c + b; var e = d - a; var f = e * 5; var g = f ^ b
+            var h = g + c; var i = h - d; var j = i * 7; var k = j ^ e; var l = k + f; var m = l - g; var o = m * 9
+            if n > 0 { total += busy(n - 1) & 15 }
+            for q in 0..3 {
+                a += b; b ^= c; c -= d; d += e; e ^= f; f -= g; g += h; h ^= i; i -= j; j += k; k ^= l; l -= m; m += o; o ^= a + (q as i64)
+            }
+            return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m ^ o
+        }
+        func copy(b: Block, x: f64) -> Block { var r = b; r.n[3] += (x * 1.5) as i64; return r }
+        func clip(a: f64, b: f64, c: f64) -> f64 { return (a - min(b, c)) * (b - max(a, c)) + (c * sqrt(a)) }
+        func cut(a: i32, b: i32, x: f64) -> i32 { return (a ^ 3) - ((b ^ 5) + ((a + 1) ^ (x as i32))) }
+        func main() -> i32 {
+            block = copy(block, (busy(3) + leaf(busy(2))) as f64)
+            total += cut(3, 4, clip(1.5, 2.5, block.n[2] as f64)) as i64
+            let old = atomic.add_i64(&mut total, block.n[3] / 1000003)
+            return ((old ^ total) & 63) as i32
+        }
+        """
+    if !build("bare", bare, "linux/arm64", "--target=native") || !load("bare") || !header() || !instructions() {
+        return false
+    }
+    println("PASS a program without texts: header, segments, use of the stack pointer, x18 and the operand registers")
+    let named = """
+        pkg named
+        var table: [40]i64
+        func add(a: i32, b: i32) -> i32 { return a + b }
+        func deep(n: i64) -> i64 { if n == 0 { return 0 } return deep(n - 1) + 1 }
+        func main() -> i32 uses /io/stdout:wo {
+            var a: i64 = 0
+            par { { a = deep(9) } { println("{}", table[os.argc()] / (table[3] + 1)) } }
+            assert(add(2, 2) == 5)
+            return 0
+        }
+        """
+    if !build("named", named, "linux/arm64", "--target=native") || !load("named") || !header() {
+        return false
+    }
+    let messages: [7]str = ["t.kd:", ": index out of range\n", ": division by zero\n", ": assertion failed: ", "add(2, 2) == 5\n", "stack overflow\n", "cannot start a worker thread\n"]
+    for message in messages {
+        if !inside(message) {
+            eprintln("FAIL the program does not hold the text [{}]", message)
+            return false
+        }
+    }
+    println("PASS a program names its failed checks")
+    // Without locals in registers, total took 252 bytes of code, 128 bytes of
+    // stack and one check.
+    let shape = """
+        pkg shape
+        var table: [100]i64
+        @assert_fact(checks == 0, code_bytes <= 56, frame_bytes == 0)
+        func total(s: []i64) -> i64 {
+            var sum: i64 = 0
+            for i in 0..s.len { sum += s[i] }
+            return sum
+        }
+        @assert_fact(checks == 1, code_bytes <= 76, frame_bytes <= 16)
+        func shares(n: i64, d: i64) -> i64 {
+            var sum: i64 = 0
+            for i in 0..5 { sum += n / (d + sum) }
+            return sum
+        }
+        func double(n: i64) -> i64 { return n * 2 }
+        @assert_fact(frame_bytes <= 32, code_bytes <= 72, calls == 1)
+        func pair(n: i64) -> i64 {
+            if n > 90 { return n }
+            let a = pair(double(n))
+            let b = pair(n + 50)
+            return a * n + b
+        }
+        func main() -> i32 uses /io/stdout:wo { println("{} {} {}", total(table[..]), shares(7, 3), pair(1)); return 0 }
+        """
+    if !build("shape", shape, "linux/arm64", "--target=native") {
+        return false
+    }
+    println("PASS locals in registers, small frames, expanded calls and no proven check")
+    return true
+}
+
+// Generated programs. Every value has a type of this list. The generator
+// writes a program from left to right and knows which locals are in scope.
+const (
+    Whole: usize = 9
+    Double: usize = 9
+    Single: usize = 10
+    Truth: usize = 11
+    Types: usize = 12
+)
+
+func typeName(ty: usize) -> str {
+    let names: [12]str = ["i64", "u64", "usize", "i32", "u32", "i16", "u16", "i8", "u8", "f64", "f32", "bool"]
+    return names[ty]
+}
+
+var source: [1048576]u8
+
+var sourceSize: usize
+
+var seed: u64
+
+var locals: [256]usize
+
+var fixed: [256]bool
+
+var localCount: usize
+
+// The parameters of the functions so far.
+var params: [16][8]usize
+
+var paramCount: [16]usize
+
+var results: [16]usize
+
+// The function being written, how deep its loops are, and whether it may use
+// the package variables and stop at a failed check. Branches of par may not:
+// the order of what two of them do is not fixed.
+var current: usize
+
+var loops: usize
+
+var shared: bool
+
+var labels: usize
+
+func roll(n: usize) -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return ((seed >> 11) % (n as u64)) as usize
+}
+
+func say(s: str) {
+    assert(s.len <= source.len - sourceSize)
+    for c in s {
+        source[sourceSize] = c
+        sourceSize += 1
+    }
+}
+
+func number(n: usize) {
+    var d: [20]u8
+    var at: usize = 20
+    var rest = n
+    while at == 20 || rest != 0 {
+        at -= 1
+        d[at] = 48u8 + ((rest % 10) as u8)
+        rest /= 10
+    }
+    say(d[at..20].as_str())
+}
+
+func local(id: usize) {
+    say("v")
+    number(id)
+}
+
+func declare(ty: usize, constant: bool) -> usize {
+    locals[localCount] = ty
+    fixed[localCount] = constant
+    localCount += 1
+    return localCount - 1
+}
+
+// A local of the type, or 256. The search starts at a random one.
+func find(ty: usize, assigned: bool) -> usize {
+    if localCount == 0 {
+        return 256
+    }
+    let from = roll(localCount)
+    for i in 0..localCount {
+        let id = (from + i) % localCount
+        if locals[id] == ty && !(assigned && fixed[id]) {
+            return id
+        }
+    }
+    return 256
+}
+
+func literal(ty: usize) {
+    if ty == Truth {
+        if roll(2) == 0 {
+            say("true")
+        } else {
+            say("false")
+        }
+        return
+    }
+    if ty >= Whole {
+        number(roll(300))
+        let parts: [4]str = [".0", ".5", ".25", ".125"]
+        say(parts[roll(4)])
+        say(typeName(ty))
+        return
+    }
+    let bits: [9]usize = [63, 64, 64, 31, 32, 15, 16, 7, 8]
+    var n = roll(17)
+    let kind = roll(8)
+    if kind == 0 {
+        n = roll(126)
+    } else if kind == 1 {
+        n = (1 << (roll(bits[ty] - 1) as u64)) + roll(2)
+    } else if kind == 2 {
+        // The largest value of the type.
+        n = ((1 << ((bits[ty] - 1) as u64)) - 1) * 2 + 1
+    }
+    number(n)
+    say(typeName(ty))
+}
+
+func binary(op: str, ty: usize, depth: usize) {
+    say("(")
+    expression(ty, depth)
+    say(op)
+    expression(ty, depth)
+    say(")")
+}
+
+// An index that lies inside an array of 16, except for a rare one.
+func index(depth: usize) {
+    if shared && roll(60) == 0 {
+        say("(")
+        expression(2, depth)
+        say(" & 31usize)")
+        return
+    }
+    let id = find(2, false)
+    if id < 256 && roll(3) != 0 {
+        say("(")
+        local(id)
+        say(" & 15usize)")
+        return
+    }
+    say("((")
+    expression(roll(Whole), depth)
+    say(" as usize) % 16usize)")
+}
+
+func argumentsOf(f: usize, depth: usize) {
+    say("(")
+    for i in 0..paramCount[f] {
+        if i != 0 {
+            say(", ")
+        }
+        expression(params[f][i], depth)
+    }
+    say(")")
+}
+
+// A call of an earlier function that returns the type. Only the first
+// function is called in a loop, so that no program runs long.
+func call(ty: usize, depth: usize) -> bool {
+    if current == 0 {
+        return false
+    }
+    var end = current
+    if loops != 0 {
+        end = 1
+    }
+    let from = roll(end)
+    for i in 0..end {
+        let f = (from + i) % end
+        if results[f] == ty {
+            say("f")
+            number(f)
+            argumentsOf(f, depth)
+            return true
+        }
+    }
+    return false
+}
+
+func truth(depth: usize) {
+    let kind = roll(8)
+    let id = find(Truth, false)
+    if kind == 0 && id < 256 {
+        local(id)
+    } else if kind == 1 {
+        binary(" && ", Truth, depth - 1)
+    } else if kind == 2 {
+        binary(" || ", Truth, depth - 1)
+    } else if kind == 3 {
+        say("!")
+        say("(")
+        expression(Truth, depth - 1)
+        say(")")
+    } else {
+        let ops: [6]str = [" < ", " <= ", " > ", " >= ", " == ", " != "]
+        binary(ops[roll(6)], roll(Truth), depth - 1)
+    }
+}
+
+func expression(ty: usize, depth: usize) {
+    let id = find(ty, false)
+    if depth == 0 || roll(5) == 0 {
+        if id < 256 && roll(4) != 0 {
+            local(id)
+        } else {
+            literal(ty)
+        }
+        return
+    }
+    if ty == Truth {
+        truth(depth)
+        return
+    }
+    let kind = roll(16)
+    if kind < 5 {
+        let ops: [3]str = [" + ", " - ", " * "]
+        binary(ops[roll(3)], ty, depth - 1)
+    } else if kind == 5 {
+        // A cast from another type.
+        say("(")
+        expression(roll(Truth), depth - 1)
+        say(" as ")
+        say(typeName(ty))
+        say(")")
+    } else if kind == 6 {
+        if !call(ty, depth - 1) {
+            expression(ty, depth - 1)
+        }
+    } else if kind == 7 && shared {
+        let names: [4]str = ["ga", "gb", "gc", "gd"]
+        say("(")
+        say(names[roll(4)])
+        say("[")
+        index(depth - 1)
+        say("] as ")
+        say(typeName(ty))
+        say(")")
+    } else if kind == 8 {
+        let names: [2]str = ["min(", "max("]
+        say(names[roll(2)])
+        expression(ty, depth - 1)
+        say(", ")
+        expression(ty, depth - 1)
+        say(")")
+    } else if ty >= Whole {
+        if kind < 12 {
+            // An addition to a square keeps the divisor away from zero.
+            say("(")
+            expression(ty, depth - 1)
+            say(" / (abs(")
+            expression(ty, depth - 1)
+            say(") + 1.5")
+            say(typeName(ty))
+            say("))")
+        } else if kind == 12 {
+            say("sqrt(abs(")
+            expression(ty, depth - 1)
+            say("))")
+        } else {
+            say("(-")
+            expression(ty, 0)
+            say(")")
+        }
+    } else if kind < 11 {
+        let ops: [3]str = [" & ", " | ", " ^ "]
+        binary(ops[roll(3)], ty, depth - 1)
+    } else if kind == 11 {
+        let ops: [2]str = [" << ", " >> "]
+        say("(")
+        expression(ty, depth - 1)
+        say(ops[roll(2)])
+        if roll(2) == 0 {
+            number(roll(8))
+        } else {
+            expression(ty, depth - 1)
+        }
+        say(")")
+    } else if kind < 14 {
+        let ops: [2]str = [" / ", " % "]
+        say("(")
+        expression(ty, depth - 1)
+        say(ops[roll(2)])
+        if shared && roll(40) == 0 {
+            expression(ty, depth - 1)
+        } else if roll(3) == 0 {
+            number(1 + roll(100))
+        } else {
+            say("((")
+            expression(ty, depth - 1)
+            say(" & 15")
+            say(typeName(ty))
+            say(") + 1")
+            say(typeName(ty))
+            say(")")
+        }
+        say(")")
+    } else if kind == 14 {
+        // The minus of an unsigned literal is an error.
+        if id < 256 && roll(2) == 0 {
+            say("(-")
+            local(id)
+        } else {
+            say("(~")
+            expression(ty, 0)
+        }
+        say(")")
+    } else {
+        say("((")
+        expression(Truth, depth - 1)
+        say(") as ")
+        say(typeName(ty))
+        say(")")
+    }
+}
+
+func assignment() {
+    let id = find(roll(Types), true)
+    if id == 256 {
+        return
+    }
+    let ty = locals[id]
+    local(id)
+    if ty == Truth || roll(3) == 0 {
+        say(" = ")
+    } else if ty < Whole && roll(2) == 0 {
+        let ops: [3]str = [" &= ", " |= ", " ^= "]
+        say(ops[roll(3)])
+    } else {
+        let ops: [3]str = [" += ", " -= ", " *= "]
+        say(ops[roll(3)])
+    }
+    expression(ty, 3)
+    say("\n")
+}
+
+func declaration() {
+    let ty = roll(Types)
+    let constant = roll(4) == 0
+    if constant {
+        say("let v")
+    } else {
+        say("var v")
+    }
+    number(localCount)
+    say(": ")
+    say(typeName(ty))
+    say(" = ")
+    expression(ty, 3)
+    say("\n")
+    declare(ty, constant)
+}
+
+// Statements whose locals end with them.
+func body(count: usize) {
+    let kept = localCount
+    for i in 0..count {
+        statement()
+    }
+    localCount = kept
+}
+
+func block(count: usize) {
+    say("{\n")
+    body(count)
+    say("}")
+}
+
+// A loop over an array. Some of these become vector code.
+func scan() {
+    let kind = roll(5)
+    let id = find(2, true)
+    say("for i in 0..")
+    if roll(3) == 0 {
+        number(16)
+    } else {
+        say("room.len")
+    }
+    if kind == 0 {
+        say(" { room[i] = ")
+        expression(8, 1)
+        say(" }\n")
+    } else if kind == 1 {
+        say(" { room[i] = other[i] }\n")
+    } else if kind == 2 {
+        say(" { if room[i] != other[i] { other[i] = 7; break } }\n")
+    } else if id < 256 {
+        say(" { ")
+        local(id)
+        say(" += room[i] as usize }\n")
+    } else {
+        say(" { other[i] ^= room[i] + 3u8 }\n")
+    }
+}
+
+func statement() {
+    let kind = roll(17)
+    if kind < 3 && localCount < 40 {
+        declaration()
+    } else if kind < 7 {
+        assignment()
+    } else if kind == 7 || kind == 8 {
+        say("if ")
+        expression(Truth, 2)
+        say(" ")
+        block(1 + roll(3))
+        if roll(2) == 0 {
+            say(" else ")
+            block(1 + roll(3))
+        }
+        say("\n")
+    } else if kind == 9 && loops < 2 {
+        // The index is a local of type usize that nothing assigns.
+        say("for v")
+        number(localCount)
+        say(" in 0..")
+        number(1 + roll(7))
+        say(" ")
+        let kept = localCount
+        declare(2, true)
+        loops += 1
+        block(1 + roll(4))
+        loops -= 1
+        localCount = kept
+        say("\n")
+    } else if kind == 10 && loops < 2 {
+        let k = labels
+        labels += 1
+        say("var n")
+        number(k)
+        say(": usize = ")
+        number(1 + roll(9))
+        say("\nwhile n")
+        number(k)
+        say(" > 0 {\nn")
+        number(k)
+        say(" -= 1\n")
+        if roll(2) == 0 {
+            say("if ")
+            expression(Truth, 1)
+            let ways: [2]str = [" { continue }\n", " { break }\n"]
+            say(ways[roll(2)])
+        }
+        loops += 1
+        body(1 + roll(3))
+        loops -= 1
+        say("}\n")
+    } else if kind == 11 && shared {
+        let names: [4]str = ["ga", "gb", "gc", "gd"]
+        let types: [4]usize = [0, 8, 10, 5]
+        let k = roll(4)
+        say(names[k])
+        say("[")
+        index(1)
+        say("] ")
+        if roll(2) == 0 {
+            say("+")
+        }
+        say("= ")
+        expression(types[k], 2)
+        say("\n")
+    } else if kind == 12 {
+        say("room[")
+        index(1)
+        say("] = ")
+        expression(8, 2)
+        say("\n")
+    } else if kind == 13 {
+        scan()
+    } else if kind == 14 {
+        say("touch(&mut rec, ")
+        index(1)
+        say(")\nrec.w += ")
+        expression(6, 1)
+        say("\nrec.x = rec.x / 3.0 + ")
+        expression(Double, 1)
+        say("\n")
+    } else if kind == 15 {
+        let id = find(0, true)
+        if id < 256 {
+            local(id)
+            let ways: [3]str = [" += half(", " ^= near(", " -= fold(make("]
+            let k = roll(3)
+            say(ways[k])
+            expression(0, 1)
+            if k == 2 {
+                say(", ")
+                expression(8, 1)
+                say(", ")
+                expression(Double, 1)
+                say("))\n")
+            } else {
+                say(") ?? 3\n")
+            }
+        }
+    } else {
+        let id = find(roll(Whole), true)
+        if id < 256 {
+            say("step")
+            number(locals[id])
+            say("(&mut ")
+            local(id)
+            say(")\n")
+        }
+    }
+}
+
+func function(f: usize) {
+    current = f
+    localCount = 0
+    loops = 0
+    labels = 0
+    paramCount[f] = roll(9)
+    results[f] = roll(Types)
+    if f == 0 {
+        results[f] = roll(3)
+    }
+    say("func f")
+    number(f)
+    say("(")
+    for i in 0..paramCount[f] {
+        if i != 0 {
+            say(", ")
+        }
+        params[f][i] = roll(Types)
+        let assigned = roll(3) == 0
+        if assigned {
+            say("mut ")
+        }
+        local(declare(params[f][i], !assigned))
+        say(": ")
+        say(typeName(params[f][i]))
+    }
+    say(") -> ")
+    say(typeName(results[f]))
+    say(" {\nvar room: [16]u8\nvar other: [16]u8\nvar rec = make(")
+    expression(0, 1)
+    say(", 9, 2.5)\n")
+    for i in 0..3 + roll(8) {
+        declaration()
+    }
+    for i in 0..4 + roll(12) {
+        statement()
+    }
+    say("return ")
+    if results[f] == 0 {
+        say("fold(rec) + (room[3] as i64) * (other[5] as i64) + ")
+    }
+    expression(results[f], 3)
+    say("\n}\n")
+}
+
+// The function f with literals, and its result as text.
+func shown(f: usize) {
+    localCount = 0
+    say("println(\"f")
+    number(f)
+    say(" {}\", f")
+    number(f)
+    argumentsOf(f, 0)
+    say(")\n")
+}
+
+// Every fourth program calls its functions from branches of par.
+func generate(id: usize) -> str {
+    seed = ((id as u64) + 1) * 0x9e3779b97f4a7c15
+    sourceSize = 0
+    shared = id % 4 != 3
+    say("""
+        pkg made
+        struct Rec { n: i64, b: u8, x: f64, list: [4]i32, w: u16 }
+        var ga: [16]i64
+        var gb: [16]u8
+        var gc: [16]f32
+        var gd: [16]i16
+        func make(a: i64, b: u8, x: f64) -> Rec {
+            var r: Rec
+            r.n = a
+            r.b = b
+            r.x = x
+            for i in 0..4 { r.list[i] = (a as i32) + (i as i32) }
+            r.w = b as u16
+            return r
+        }
+        func touch(p: &mut Rec, k: usize) { p.list[k & 3] += 7; p.n = p.n ^ 5; p.w += 3 }
+        func fold(r: Rec) -> i64 {
+            var h = r.n + (r.b as i64) + (r.w as i64) + (r.x as i64)
+            for v in r.list { h = h * 3 + (v as i64) }
+            return h
+        }
+        func half(n: i64) -> !i64 { if (n & 1) == 1 { fail 5 } return n / 2 }
+        func near(n: i64) -> ?i64 { if n > 100 { return none } return some(n * 3) }
+
+        """)
+    for ty in 0..Whole {
+        say("func step")
+        number(ty)
+        say("(p: &mut ")
+        say(typeName(ty))
+        say(") { *p = *p * 3")
+        say(typeName(ty))
+        say(" + 1")
+        say(typeName(ty))
+        say(" }\n")
+    }
+    let count = 2 + roll(4)
+    for f in 0..count {
+        function(f)
+    }
+    current = count
+    say("func main() -> i32 uses /io/stdout:wo {\n")
+    if !shared {
+        for f in 0..count {
+            say("var r")
+            number(f)
+            say(": ")
+            say(typeName(results[f]))
+            say(" = ")
+            localCount = 0
+            literal(results[f])
+            say("\n")
+        }
+        say("par {\n")
+        for f in 0..count {
+            say("{ r")
+            number(f)
+            say(" = f")
+            number(f)
+            argumentsOf(f, 0)
+            say(" }\n")
+        }
+        say("}\n")
+        for f in 0..count {
+            say("println(\"{}\", r")
+            number(f)
+            say(")\n")
+        }
+    }
+    for turn in 0..2 {
+        for f in 0..count {
+            shown(f)
+        }
+    }
+    say("var h: i64 = 0\nfor i in 0..16 { h = h * 31 + ga[i] + (gb[i] as i64) + (gc[i] as i64) + (gd[i] as i64) }\nprintln(\"{}\", h)\nreturn (h & 63) as i32\n}\n")
+    return source[0..sourceSize].as_str()
+}
+
+// Fixed programs. An invalid operation such as 0/0 gives a NaN whose sign bit
+// is set on amd64 and clear on arm64, so these programs print each NaN as 1.
+const Numbers = """
+    pkg numbers
+    func bits(x: f64) -> u64 { if x != x { return 1 } return math.f64_bits(x) }
+    func bits32(x: f32) -> u32 { if x != x { return 1 } return math.f32_bits(x) }
+    func from(x: f64) uses /io/stdout:wo {
+        println("{} {} {} {} {}", x, x as i8, x as i16, x as i32, x as i64)
+        println("{} {} {} {} {}", x as u8, x as u16, x as u32, x as u64, x as usize)
+        let y = x as f32
+        println("{} {} {} {} {}", y, y as i8, y as i16, y as i32, y as i64)
+        println("{} {} {} {} {}", y as u8, y as u16, y as u32, y as u64, y as usize)
+        println("{} {} {} {}", bits32(y), bits(y as f64), bits(-x), bits32(-y))
+        println("{} {} {} {}", bits(sqrt(x)), bits32(sqrt(y)), bits(abs(x)), bits32(abs(y)))
+        println("{} {} {} {} {}", bits(math.floor(x)), bits(math.ceil(x)), bits(math.trunc(x)), bits(math.round(x)), bits(math.round_even(x)))
+    }
+    func whole(n: u64) uses /io/stdout:wo {
+        println("{} {} {} {}", bits(n as f64), bits((n as i64) as f64), bits((n as i32) as f64), bits((n as u32) as f64))
+        println("{} {} {} {}", bits((n as i16) as f64), bits((n as u16) as f64), bits((n as i8) as f64), bits((n as u8) as f64))
+        println("{} {} {} {}", bits32(n as f32), bits32((n as i64) as f32), bits32((n as i32) as f32), bits32((n as u32) as f32))
+        println("{} {} {} {}", bits32((n as i16) as f32), bits32((n as u16) as f32), bits32((n as i8) as f32), bits32((n as u8) as f32))
+    }
+    func compare(x: f64, y: f64) -> i64 {
+        var c = 0
+        if x < y { c += 1 }
+        if x <= y { c += 2 }
+        if x > y { c += 4 }
+        if x >= y { c += 8 }
+        if x == y { c += 16 }
+        if x != y { c += 32 }
+        if !(x < y) { c += 64 }
+        if !(x >= y) { c += 128 }
+        let less = (x as f32) <= (y as f32)
+        if less { c += 256 }
+        return c
+    }
+    func pair(x: f64, y: f64) uses /io/stdout:wo {
+        println("{} {} {} {} {}", compare(x, y), bits(x + y), bits(x - y), bits(x * y), bits(x / y))
+        println("{} {} {}", bits(min(x, y)), bits(max(x, y)), bits(math.copysign(x, y)))
+        let a = x as f32
+        let b = y as f32
+        println("{} {} {} {} {} {}", bits32(a + b), bits32(a - b), bits32(a * b), bits32(a / b), bits32(min(a, b)), bits32(max(a, b)))
+    }
+    func main() -> i32 uses /io/stdout:wo {
+        let all: [36]u64 = [0, 0x8000000000000000, 1, 0x3ff0000000000000, 0xbff0000000000000, 0x3fe0000000000000, 0xbfe0000000000000, 0x3fffffffffffffff, 0x4004000000000000, 0xc00c000000000000, 0x405fc00000000000, 0x4060000000000000, 0xc060000000000000, 0xc060200000000000, 0x406fe00000000000, 0x4070000000000000, 0x40dfffc000000000, 0x40e0000000000000, 0xc0e0000000000000, 0x40effff000000000, 0x41dfffffffc00000, 0x41e0000000000000, 0xc1e0000000000000, 0xc1e0000000200000, 0x41efffffffe00000, 0x41f0000000000000, 0x43dfffffffffffff, 0x43e0000000000000, 0xc3e0000000000000, 0xc3e0000000000001, 0x43efffffffffffff, 0x43f0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000001]
+        for n in all {
+            from(math.f64_from_bits(n))
+            whole(n)
+            for m in all { pair(math.f64_from_bits(n), math.f64_from_bits(m)) }
+        }
+        let some: [16]u64 = [2, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 16777217, 16777219, 2147483647, 4294967295, 9007199254740993, 0x7fffffffffffffff, 0xfffffffffffffbff]
+        for n in some { whole(n) }
+        return 0
+    }
+
+    """
+
+// Four branches talk over channels while others compute, wait and count. Each
+// worker holds more locals than there are registers, and a wait may continue
+// on a stack that another worker used.
+const Branches = """
+    pkg branches
+    @guarded
+    var got: [8]i64
+    @guarded
+    var bank: i64
+    const Wide: i64 = 0x123456789abc
+    func work(id: i64, inbox: chan<i64>, outbox: chan<i64>) -> i64 {
+        var a = id; var b = id * 3 + 1; var c = id ^ 0x55; var d = id + 77; var e = id * id; var f = id - 9
+        var g = id * 11; var h = id + 1000; var k = id * 13; var l = id | 64
+        for i in 0..200 {
+            let v = <-inbox
+            a += b ^ v; b = (b * 5 + c) & 0xffffff; c ^= d + v; d = (d + e) & 0xfffffff; e ^= f; f += g & 1023; g ^= h
+            h = (h * 3 + k) & 0xffffff; k ^= l + 7; l = (l + a) & 0xffffff
+            a = a & 0xffffffffff
+            a ^= Wide & (v * Wide)
+            outbox <- (a ^ h) & 0xffff
+            if i % 16 == 0 { alt { timeout(10us) => {}, } }
+            atomic.add_i64(&mut bank, v)
+        }
+        return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ k ^ l
+    }
+    func feed(id: i64, inbox: chan<i64>, outbox: chan<i64>) -> i64 {
+        var sum: i64 = 0
+        var x: i64 = id + 5
+        for i in 0..200 {
+            x = (x * 1103515245 + 12345) & 0x7fffffff
+            inbox <- x
+            sum = (sum * 31 + <-outbox) & 0xffffffffffff
+        }
+        return sum
+    }
+    func spin(n: usize) -> i64 {
+        var s: i64 = 0
+        for i in 0..n * 1000 { s = (s * 7 + (i as i64)) & 0xffffff }
+        return s
+    }
+    func ten(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64) -> i64 {
+        return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10
+    }
+    func keep(n: usize, v: i64) { got[n] = v }
+    func main() -> i32 uses /io/stdout:wo {
+        let a1 = chan<i64>(1)
+        let a2 = chan<i64>(3)
+        let b1 = chan<i64>(2)
+        let b2 = chan<i64>(8)
+        var held: i64 = 41
+        var total: i64 = 0
+        for round in 0..3 {
+            let r = round as i64
+            let still = held * 5 + 1
+            held = held * 3 + r
+            par {
+                { keep(0, work(1 + r, a1, a2)) }
+                { keep(1, feed(2, a1, a2)) }
+                { keep(2, work(3, b1, b2)) }
+                { keep(3, feed(4 + r, b1, b2)) }
+                { keep(4, spin(20 + round)) }
+                { keep(5, ten(1, r, 3, 4, 5, 6, 7, 8, still, held)) }
+            }
+            for v in got { total = (total * 33) ^ v }
+            println("{} {} {} {} {}", round, held, still, total, atomic.load_i64(&bank))
+        }
+        for v in got { println("{}", v) }
+        alt { timeout(2ms) => { println("time") }, }
+        return 3
+    }
+
+    """
+
+const Sockets = """
+    pkg sockets
+    func reply(c: i32) -> !usize uses /net/tcp:rw {
+        var buf: [256]u8
+        var n: usize = 0
+        while n < 5 {
+            let m = net.read(c, buf[n..])?
+            if m == 0 { break }
+            n += m
+        }
+        for i in 0..n { if buf[i] >= 97 && buf[i] <= 122 { buf[i] = buf[i] - 32 } }
+        var w: usize = 0
+        while w < n { w += net.write(c, buf[w..n])? }
+        return n
+    }
+    func serve(s: i32, n: usize) -> !usize uses /net/tcp:rw {
+        var all: usize = 0
+        for i in 0..n {
+            let c = net.accept(s)?
+            all += reply(c)?
+            net.close(c)
+        }
+        return all
+    }
+    func ask(port: i32, word: str, mut out: []mut u8) -> !usize uses /net/tcp:rw {
+        var name: [16]u8
+        for i, c in "127.0.0.1:" { name[i] = c }
+        var div: i32 = 10000
+        for i in 10..15 { name[i] = (48 + (port / div) % 10) as u8; div /= 10 }
+        let c = net.dial(name[0..15].as_str())?
+        defer net.close(c)
+        net.write(c, word.bytes())?
+        var n: usize = 0
+        while n < word.len {
+            let m = net.read(c, out[n..])?
+            if m == 0 { break }
+            n += m
+        }
+        return n
+    }
+    func main() -> !i32 uses /net/tcp:rw, /io/stdout:wo {
+        var s = net.listen("127.0.0.1:0")?
+        while net.local_port(s)? < 10000 { net.close(s); s = net.listen("127.0.0.1:0")? }
+        let port = net.local_port(s)? as i32
+        var a: [64]u8
+        var b: [64]u8
+        var na: usize = 0
+        var nb: usize = 0
+        var served: usize = 0
+        par {
+            { let r = serve(s, 2); served = r.val + 1000 * (r.err as usize) }
+            { let r = ask(port, "hello", a[..]); na = r.val + 1000 * (r.err as usize) }
+            { let r = ask(port, "world", b[..]); nb = r.val + 1000 * (r.err as usize) }
+        }
+        println("{} {} {} {} {}", served, na, nb, a[0..5].as_str(), b[0..5].as_str())
+        println("nobody {}", net.accept_timeout(s, 5).err)
+        net.close(s)
+        println("closed {}", net.accept_timeout(s, 5).err)
+        return 0
+    }
+
+    """
+
+const Processes = """
+    pkg processes
+    var room: [512]u8
+    var big: [200000]u8
+    var back: [200000]u8
+    func at(name: str) -> str {
+        let dir = os.argv(1)
+        for i, c in dir { room[i] = c }
+        for i, c in name { room[dir.len + i] = c }
+        return room[0..dir.len + name.len].as_str()
+    }
+    func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+        var out: [4096]u8
+        var n: usize = 0
+        let args: [2]str = ["-c", "cat; echo err >&2; exit 7"]
+        let r = proc.run("/bin/sh", args, b"text in", out, &mut n, 5000)
+        println("{} {} [{}]", r.err, r.val, out[0..n].as_str())
+        let missing = proc.run("/no/such", args, b"", out, &mut n, 5000)
+        println("{} {} {}", missing.err, missing.val, n)
+        let slow: [1]str = ["5"]
+        let t = proc.run("/bin/sleep", slow, b"", out, &mut n, 50)
+        println("{} {}", t.err, t.val)
+        let empty: [0]str = []
+        for i in 0..big.len { big[i] = (i * 5 + i / 253) as u8 }
+        let c = proc.run("/bin/cat", empty, big, back, &mut n, 20000)
+        println("{} {} {} {}", c.err, c.val, n, back[..] == big[..])
+        println("{} {}", proc.spawn("/bin/sh", args[..]).val, proc.spawn("/no/such", args).val)
+        println("{} {}", proc.exec("/no/such", args).err, proc.exec("", args).err)
+        println("{} {}", fs.mkdir_all(at("/a/b")).err, fs.write_file(at("/a/f"), b"hello file").err)
+        println("{} {}", fs.exists(at("/a/f")), fs.exists(at("/a/g")))
+        let f = fs.open_ro(at("/a/f"))
+        let m = fs.pread(f.val, 6, out)
+        println("{} {} {} {}", f.err, m.err, m.val, out[0..m.val].as_str())
+        fs.close(f.val)
+        fs.unlink(at("/a/f"))
+        println("{} {}", fs.exists(at("/a/f")), fs.open_ro(at("/a/f")).err)
+        println("{} {}", os.env("KUDA_NO_SUCH_NAME") ?? "none", os.argc())
+        let before = clock.mono_ns()
+        println("{}", clock.mono_ns() >= before)
+        eprintln("done {}", 1.25)
+        return 260
+    }
+
+    """
+
+// Each function holds operands and up to ten parameters in registers while it
+// computes one operation. A register that the operation overwrites changes
+// the result.
+func held() -> str {
+    sourceSize = 0
+    say("pkg held\n")
+    let forms: [11]str = ["(q / Y)", "(q % Y)", "(q << (x & 7T))", "(q >> 3)", "min(q, x)", "max(q, x)", "(-x)", "((a < x) as T)", "(X as T)", "((X * 3.5D) as T)", "((X - 300.0D) as T)"]
+    let floats: [9]str = ["(-x)", "sqrt(x)", "abs(x - a)", "min(x, a)", "max(a, x)", "(x / (a + 1.0T))", "math.copysign(a, x)", "math.floor(x)", "(X as T)"]
+    var count: usize = 0
+    for extra in 0..10 {
+        for ty in 0..Truth {
+            var forms1: []str = forms[..]
+            if ty >= Whole {
+                forms1 = floats[..]
+            }
+            for form in forms1 {
+                heldOne(count, extra, ty, form)
+                count += 1
+            }
+        }
+    }
+    say("func main() -> i32 uses /io/stdout:wo {\n")
+    count = 0
+    for extra in 0..10 {
+        for ty in 0..Truth {
+            var forms1: usize = forms.len
+            if ty >= Whole {
+                forms1 = floats.len
+            }
+            for k in 0..forms1 {
+                say("println(\"")
+                number(count)
+                say(" {}\", h")
+                number(count)
+                say("(")
+                for i in 0..extra {
+                    number(i + 2)
+                    if ty >= Whole {
+                        say(".5")
+                    }
+                    say(", ")
+                }
+                if ty >= Whole {
+                    say("9.5, 17.25, 2.25, 77.5))\n")
+                } else {
+                    say("91, 17, 3, 77.5))\n")
+                }
+                count += 1
+            }
+        }
+    }
+    say("return 0\n}\n")
+    return source[0..sourceSize].as_str()
+}
+
+// T stands for the type, D for a floating-point type, X for a parameter of
+// that type and Y for a divisor.
+func heldOne(id: usize, extra: usize, ty: usize, form: str) {
+    let name = typeName(ty)
+    let other = typeName(Double + id % 2)
+    say("func h")
+    number(id)
+    say("(")
+    for i in 0..extra {
+        say("p")
+        number(i)
+        say(": ")
+        say(name)
+        say(", ")
+    }
+    say("a: ")
+    say(name)
+    say(", q: ")
+    say(name)
+    say(", x: ")
+    say(name)
+    say(", z: ")
+    say(other)
+    say(") -> ")
+    say(name)
+    if ty >= Whole {
+        say(" { return (a * 3.0) - ((q * 5.0) + ((a + 1.0) * ")
+    } else {
+        say(" { return (a ^ 3) - ((q ^ 5) + ((a + 1) ^ ")
+    }
+    for i in 0..form.len {
+        let c = form[i..i + 1].as_str()
+        if c == "T" {
+            say(name)
+        } else if c == "D" {
+            say(other)
+        } else if c == "X" {
+            say("z")
+        } else if c == "Y" {
+            say("x")
+        } else {
+            say(c)
+        }
+    }
+    say("))")
+    for i in 0..extra {
+        say(" + p")
+        number(i)
+        say(" * q")
+    }
+    say(" }\n")
+}
+
+func programs() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !same("numbers: casts, arithmetic, comparisons and roots of edge values", Numbers, 0, "0.000000 0 0 0 0\n", "\n") || !same("operands stay in registers across every operation", held(), 0, "0 ", "\n") {
+        return false
+    }
+    if !same("branches keep their locals while they wait", Branches, 3, "0 123 206 ", "time\n") {
+        return false
+    }
+    // The order in which the branches run differs from run to run.
+    if !build("here", Branches, "linux/amd64", "--proof-opt=on") || !build("there", Branches, "linux/arm64", "--proof-opt=on") {
+        return false
+    }
+    let empty: [0]str = []
+    run(path("here"), empty[..])
+    let want = cat(text(), "")
+    for turn in 0..20 {
+        let rc = emulate("there", "")
+        if rc != 3 || text() != want {
+            eprintln("FAIL branches, run {}: exit {}, output [{}], expected [{}]", turn, rc, text(), want)
+            return false
+        }
+    }
+    println("PASS 20 more runs of the branches print the same")
+    if !same("a server and two clients in branches", Sockets, 0, "10 5 5 HELLO WORLD\n", "closed 9\n") || !same("processes, files, the environment and the clock", Processes, 4, "0 7 [text in", "done 1.250000\n") {
+        return false
+    }
+    // A loop keeps the constant and the address of table in registers. A branch
+    // of the same function runs with other values there.
+    let pins = """
+        pkg pins
+        const Wide: i64 = 0x123456789abcdef
+        var table: [64]i64
+        func main() -> i32 uses /io/stdout:wo {
+            var a: i64 = 0
+            var b: i64 = 0
+            var s: i64 = 1
+            for i in 0..64 { table[i] = (i as i64) * Wide }
+            for i in 0..1000 { s = (s * 3) ^ Wide ^ table[i & 63] }
+            par {
+                { for i in 0..50 { a = (a * 3 + 1) ^ Wide ^ table[i & 63] } }
+                { for i in 0..70 { b = (b * 5 + 2) ^ Wide ^ table[i & 63] } }
+            }
+            for i in 0..1000 { s = (s * 3) ^ Wide ^ table[i & 63] }
+            println("{} {} {}", a, b, s)
+            return 0
+        }
+        """
+    if !same("a branch does not use the registers of its function", pins, 0, "", "\n") {
+        return false
+    }
+    let index = """
+        pkg index
+        var data: [8]i64
+        func at(i: usize) -> i64 { return data[i] }
+        func main() -> i32 uses /io/stdout:wo {
+            println("start")
+            var a: i64 = 0
+            par {
+                { alt { timeout(1ms) => {}, }
+                  a = at(os.argc() + 6) }
+                { alt { timeout(5s) => {}, } }
+            }
+            println("{}", a)
+            return 0
+        }
+        """
+    let deep = """
+        pkg deep
+        func deep(n: i64) -> i64 {
+            var pad: [100]i64
+            pad[(n & 63) as usize] = n
+            if n == 0 { return 0 }
+            return deep(n - 1) + pad[(n & 63) as usize]
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("start")
+            var a: i64 = 0
+            par { { a = deep(1000000000) } { alt { timeout(5s) => {}, } } }
+            println("{}", a)
+            return 0
+        }
+        """
+    if !same("a failed check in a branch names its line", index, 70, "start\n", "/t.kd:3: index out of range\n") || !same("a branch that uses up its stack stops with a message", deep, 70, "start\n", "stack overflow\n") {
+        return false
+    }
+    let counted = """
+        pkg counted
+        func one(n: i64) -> i64 { if n > 3 { return n * 2 } return n + 1 }
+        func many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+            var h = a
+            for i in 0..9 {
+                h = h * 3 + b
+                if h % 2 == 0 { h += c } else { h ^= d }
+                h -= one(e & 7) * f
+            }
+            return h ^ a ^ b ^ c ^ d ^ e ^ f
+        }
+        func leaf(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+            var h = a
+            for i in 0..9 {
+                h = h * 3 + b
+                if h % 2 == 0 { h += c } else { h ^= d }
+                h = h * e - f
+            }
+            return h ^ a ^ b ^ c ^ d ^ e ^ f
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("{}", leaf(1, 2, 3, 4, 5, 6))
+            var x: i64 = 0
+            var y: i64 = 0
+            par { { x = many(1, 2, 3, 4, 5, 6) } { y = many(6, 5, 4, 3, 2, 1) } }
+            println("{} {}", x, y)
+            return 0
+        }
+        """
+    if !agrees("counts", counted, "--instrument=counts", 0, "", "") || !str.contains(text(), "count=18") {
+        eprintln("FAIL counts, last output [{}]", text())
+        return false
+    }
+    println("PASS --instrument=counts counts the same and keeps the locals")
+    return true
+}
+
+func generated() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let total: usize = 600
+    let options: [4]str = ["--proof-opt=on", "--proof-opt=off", "--simd=scalar", "--target=native"]
+    var stopped: usize = 0
+    for id in 0..total {
+        let mark = used
+        let program = generate(id)
+        let option = options[id / 4 % 4]
+        if !build("here", program, "linux/amd64", option) || !build("there", program, "linux/arm64", option) {
+            eprintln("FAIL generated program {}", id)
+            return false
+        }
+        if runner != "" {
+            let empty: [0]str = []
+            let rc = run(path("here"), empty[..])
+            let said = cat(text(), "")
+            let armed = emulate("there", "")
+            if rc != armed || said != text() {
+                eprintln("FAIL generated program {}: linux/amd64 exit {} [{}], linux/arm64 exit {} [{}]", id, rc, said, armed, text())
+                return false
+            }
+            if rc == 70 {
+                stopped += 1
+            }
+        }
+        used = mark
+    }
+    if runner == "" {
+        println("PASS {} generated programs build for both platforms", total)
+        return true
+    }
+    if stopped == 0 || stopped > total / 2 {
+        eprintln("FAIL {} of {} generated programs stop at a failed check", stopped, total)
+        return false
+    }
+    println("PASS {} generated programs print the same on both platforms, {} of them stop at a failed check", total, stopped)
+    return true
+}
+
+func one(id: usize) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let program = generate(id)
+    println("{}", program)
+    let empty: [0]str = []
+    if !build("here", program, "linux/amd64", "--target=native") {
+        return false
+    }
+    let rc = run(path("here"), empty[..])
+    println("linux/amd64 exit {}\n{}", rc, text())
+    if runner != "" {
+        if !build("there", program, "linux/arm64", "--target=native") {
+            return false
+        }
+        let armed = emulate("there", "")
+        println("linux/arm64 exit {}\n{}", armed, text())
+    }
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return files() && (runner == "" || programs()) && generated()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 || os.argc() == 3 else {
+        eprintln("usage: test_kudac_arm64 path-to-compiler [number of a generated program]")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-arm64.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    var ok = false
+    if os.argc() == 3 {
+        var id: usize = 0
+        for c in os.argv(2) {
+            id = id * 10 + ((c - 48u8) as usize)
+        }
+        ok = one(id)
+    } else {
+        ok = suite()
+    }
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

@@ -918,7 +918,7 @@ calc.kd:12: slice bounds out of range
 calc.kd:15: division by zero
 ~~~
 
-- On Linux/amd64 and macOS, `run` and `build -o` print the file and the line. The file is relative to
+- `run` and `build -o` print the file and the line. The file is relative to
   the folder that holds `kuda.toml`. Without a manifest it is the last
   folder and the file name, so the image does not depend on where the
   checkout lives.
@@ -933,13 +933,11 @@ calc.kd:15: division by zero
 - A program built with `--tape` also prints the callers. See "Look inside a
   replay".
 - `kuda test` and the harness from `test --emit-harness` print the failed
-  condition of each test before its `FAIL` line. On Linux/arm64, `kuda test`
-  prints only the line of the test.
+  condition of each test before its `FAIL` line.
 
 These cases still stop without a message: a `fail` or `?` that leaves
-`main`, which sets only the exit status; every failed check in a
-Linux/arm64 package build; and in the single-file driver 128-bit
-arithmetic, checked arithmetic and float casts.
+`main`, which sets only the exit status; and in the single-file driver
+128-bit arithmetic, checked arithmetic and float casts.
 
 ## Count calls and loop iterations
 
@@ -959,8 +957,7 @@ process exit skips the report. The compiler rejects instrumentation of
 `@realtime` code with KD3402. The default `--instrument=none` emits no
 counters. Native package builds accept `--simd=auto`, the default, and
 `--simd=scalar`, which disables packed arithmetic on explicit vectors and
-the [loop optimizations](#loops-that-handle-16-bytes-per-step) on Linux/amd64
-and macOS.
+the [loop optimizations](#loops-that-handle-16-bytes-per-step).
 
 ### Use vector values
 
@@ -1302,7 +1299,7 @@ and nothing says how long a function takes.
 | Fact | Meaning |
 |---|---|
 | `code_bytes` | Bytes of the function, from its first instruction to the end of its failure paths. The routines that print a check message are shared by the whole program and belong to no function. |
-| `frame_bytes` | Stack that one call reserves for locals, temporary values and the registers that the function saves. A call takes 8 bytes more for the return address, or 16 where the function also saves a frame pointer: the functions of the bundled runtime, a function with a `par` branch that uses its locals, and every function in Linux/arm64 output. On macOS the return address is one of the saved registers, so a call adds nothing, and frames are multiples of 16 bytes. The Go-based compiler includes these bytes in its `frame_bytes`. |
+| `frame_bytes` | Stack that one call reserves for locals, temporary values and the registers that the function saves. A call takes 8 bytes more for the return address, or 16 where the function also saves a frame pointer: the functions of the bundled runtime, and a function with a `par` branch that uses its locals. On arm64 the return address is one of the saved registers, so a call adds nothing, and frames are multiples of 16 bytes. The Go-based compiler includes these bytes in its `frame_bytes`. |
 | `stack_bytes_max` | Stack of the deepest chain of calls that starts at this function, with those 8 or 16 bytes for each call. `unbounded` if the chain can contain a recursive call. |
 | `calls` | Functions that this function calls directly, each counted once. A function that is expanded at the call is not called: its code, its checks and its stack count for the function that contains it. |
 | `expanded` | `true` if every call of the function was expanded, so the function has no code of its own. Its `code_bytes` and `frame_bytes` are 0 and its `address` is `null`. See "Small functions expanded at their calls". |
@@ -1331,9 +1328,7 @@ Details that explain a number you did not expect:
   also checks its stack when it starts. That adds about 10 bytes of code, and
   gives every function both `failure_calls`. A library function can therefore
   be larger in a server than on its own.
-- **arm64.** Its failure paths have no message, so `failure_calls` is
-  `exit_group` only. The compiler keeps some checks there that it leaves out
-  on amd64. A system call has the name of the amd64 call that the runtime asks
+- **arm64.** A system call has the name of the amd64 call that the runtime asks
   for, such as `open`, even where Linux/arm64 has only `openat`.
 
 ### The facts file
@@ -1563,8 +1558,9 @@ refuses each function of the runtime that calls macOS, with the text
 `--instrument=counts` still refuses a program with `@realtime` (KD3402).
 
 The attribute adds no code. A program that passes has the same bytes as
-without it. The stack is that of the platform you build for, and frames on
-arm64 are often larger than on amd64: leave room if you build for both.
+without it. The stack is that of the platform you build for. Frames on arm64
+are multiples of 16 bytes and can be larger than on amd64: leave room if you
+build for both.
 
 The Go-based compiler verifies the calls of a `@realtime` function, with or
 without arguments, but it does not read the arguments. `max_stack` sets no
@@ -2120,6 +2116,46 @@ To test both servers, run the fixture suite against a compiler:
 ./bin/kuda run scripts/test_kudac_native_serve.kd -- ./bin/kuda
 ```
 
+## Build for Linux on arm64
+
+`--platform=linux/arm64` writes a program for Linux on a 64-bit Arm processor.
+It starts on kernels with pages of 4, 16 or 64 KiB. The compiler uses the same
+[five methods](#speed-of-linuxamd64-programs) as for the other platforms, and a
+failed check prints the same message. `--seal` and `--tape` are missing.
+"Speed of macOS programs" lists what differs from amd64 in the generated code.
+The programs ran in an emulator only, so there are no times for them.
+
+Results are the same as on Linux/amd64, with these differences:
+
+- An invalid operation on floats, such as `0.0 / 0.0`, gives a NaN with the
+  sign bit clear. On amd64 it is set. `println` prints `nan` for both. Only
+  `math.f64_bits`, `math.f32_bits` and `math.copysign` show the sign.
+- Frames are multiples of 16 bytes, so `@budget(stack = ...)` and an assertion
+  on bytes can need another number.
+
+### Test these programs without an Arm machine
+
+An emulator can run them. Set `KUDA_ARM64_RUNNER` to the path of a program that
+takes a Linux/arm64 program and its arguments, for example `qemu-aarch64`:
+
+```sh
+export KUDA_ARM64_RUNNER="$(command -v qemu-aarch64)"
+./bin/kuda run scripts/test_kudac_arm64.kd -- ./bin/kuda
+```
+
+This suite builds fixed programs and 600 generated ones for both Linux
+platforms, runs them, and requires the same text and the same status. A number
+after the compiler prints one generated program and its output. Without the
+variable the suite reads the header and the instructions of the output and
+builds the generated programs, but runs none of them for arm64.
+
+`test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_darwin.kd` and
+`test_kudac_collections.kd` read the same variable. They then run their programs
+on Linux/arm64 too, except one that starts itself, and print how many ran.
+
+An emulator on an x86-64 machine keeps the memory order of that machine, which
+is stricter than that of an Arm processor. It says nothing about speed.
+
 ## Build for macOS on Apple Silicon
 
 `--platform=darwin/arm64` writes a program for macOS on Apple Silicon. You
@@ -2171,9 +2207,8 @@ a target.
   moment, in the folder that `TMPDIR` names or else in `/tmp`. `kuda run` and
   `kuda test` build their program in the same folder.
 - `fs.list` returns the record layout of Linux.
-- A conversion from a float that is outside the range of `i64` gives the
-  nearest value of the range, and a NaN gives 0, as the arm64 processor does.
-  On Linux/amd64 both give the smallest `i64`.
+- An invalid operation on floats gives a NaN with the sign bit clear, as in
+  [programs for Linux/arm64](#build-for-linux-on-arm64).
 - `@budget(stack = ...)`, `max_stack` and `stack_bytes_max` count the stack of
   the program's own functions. What a function of macOS uses while it runs is
   not included.
@@ -2218,8 +2253,11 @@ that is not in the list `allowed` of the suite or for an instruction that
 enters the kernel. A new function of macOS in the runtime needs an entry in
 that list. The suite also checks the size of the code, the frames and the number of checks of a few
 functions with `@assert_fact`. It runs none of the programs for macOS. It
-builds the thirteen programs of the next section for the machine that it runs on
-and compares their output.
+builds the fourteen programs of the next section for the machine that it runs on
+and compares their output. With an
+[emulator](#test-these-programs-without-an-arm-machine) it also runs thirteen of
+them for Linux/arm64, which uses the same code generator. The last one starts
+itself, and the kernel of an x86-64 machine cannot start an arm64 program.
 
 ```sh
 ./bin/kuda run scripts/test_kudac_darwin.kd -- ./bin/kuda
@@ -2246,7 +2284,7 @@ and clocks. The expected results are the same on Linux.
    ./suite-mac ./kuda-mac ./programs
    ```
 
-It prints thirteen `PASS` lines and exits with status 0. It starts only the
+It prints fourteen `PASS` lines and exits with status 0. It starts only the
 compiler and the programs that it built. `programs` then holds their sources
 and binaries, and you can delete it.
 
@@ -2325,11 +2363,11 @@ They need no flag:
 - It leaves out an index or division check when a stated rule proves that
   the check cannot fail.
 - It expands a very small function at its calls.
-- It handles 16 bytes per step in a loop that fills, copies, compares or
-  sums an array or slice.
+- It handles 16 bytes per step in a loop that fills, copies or compares an
+  array or slice (`sum` is retired per ADR-0013; short compares below 64 bytes
+  stay scalar per ADR-0015).
 
-Output for macOS has all five, see "Speed of macOS programs". Output for
-Linux/arm64 has none of them and still keeps every local on the stack.
+Output for Linux/arm64 and macOS has all five, see "Speed of macOS programs".
 
 The table shows the best of 15 runs, or of nine for the last line, on one
 Intel Core Ultra 9 285 host. Other work ran on the host at the same time.
@@ -2458,23 +2496,20 @@ The numbers count places in the emitted code, so a function that is expanded
 twice counts twice. A division by a literal other than 0 never had a check
 and is not counted. In the compiler's own source 541 of 8,641 index checks go
 away. Of the programs in the table, matrix multiplication gains about 12% of
-its time from the proofs, the sieve about 2% and the hash nothing. The option
-works for macOS too and has no effect on Linux/arm64 output.
+its time from the proofs, the sieve about 2% and the hash nothing.
 
 ### Loops that handle 16 bytes per step
 
-In programs for Linux/amd64 and macOS these four loops handle 16 bytes per
-step instead of one element:
+These three loops handle 16 bytes per step instead of one element:
 
 ```kuda
 for i in 0..n { xs[i] = c }                                // fill
 for i in 0..n { xs[i + at] = ys[i] }                       // copy
 for i in 0..n { if xs[i] != ys[i] { return false } }       // compare
-for x in xs { total += x as usize }                        // sum
 ```
 
 The program behaves as if each loop took one element at a time. That includes
-slices that overlap, an index check that fails, and a sum that wraps.
+slices that overlap and an index check that fails.
 
 The compiler looks for these shapes and no others:
 
@@ -2483,7 +2518,6 @@ The compiler looks for these shapes and no others:
 | Fill | `xs[i] = c` | `bool` and integers of 1, 2, 4 or 8 bytes |
 | Copy | `xs[i] = ys[i]`, both with the same element type | the same |
 | Compare | `if xs[i] != ys[i] { ... }` without `else`, both with the same element type. The block can hold anything. | the same |
-| Sum | `h += xs[i] as usize` or `h = h + (xs[i] as usize)`, where `h` is a `usize` or `u64` local or parameter | `u8`, `usize` and `u64` |
 
 - `i` is a `usize`. The range can be `a..b` or `a..=b`. In `for i, x in ys`,
   `x` can stand for `ys[i]`.
@@ -2497,23 +2531,25 @@ The compiler looks for these shapes and no others:
   casts, but no call, no element of an array, `/` or `%`.
 
 A loop that differs in any point runs one element at a time, as before. So
-does a loop in a `par` branch or a `defer` body, and a loop over a constant
-range of fewer than 32 elements.
+does a loop in a `par` branch or a `defer` body, a fill or copy over a
+constant range of fewer than 32 elements, and a compare covering fewer than 64
+bytes.
 
 The compiler emits the usual loop and puts a faster one in front of it. When
 the program reaches the loop, the faster one does this:
 
-1. It counts the elements in the range. If they are fewer than 8 or fill
-   less than 16 bytes, it does nothing. It leaves out the elements that lie
-   outside a slice.
+1. It counts the elements in the range. Fill and copy do nothing below 8
+   elements or 16 bytes; compare does nothing below 64 bytes (also after
+   clamping to slice bounds). It leaves out the elements that lie outside a
+   slice.
 2. A copy compares the two addresses. If the target starts 1 to 15 bytes
-   after the source, or 1 to 31 bytes on macOS, it does nothing, because each
+   after the source, or 1 to 31 bytes on arm64, it does nothing, because each
    step would read bytes that it has yet to write. Every other overlap is
    safe.
 3. It handles as many steps of 16 bytes as fit and moves `i` past them. A
-   comparison stops before the step that holds a difference. On macOS a fill,
-   a copy and a sum of 8-byte elements take 32 bytes per step, after one step
-   of 16 bytes if their number is odd.
+   comparison stops before the step that holds a difference. On arm64 a fill
+   and a copy take 32 bytes per step, after one step of 16 bytes if their
+   number is odd.
 
 The usual loop then does the rest: the last elements, the element that
 differs, and an index check that fails, with the same message as before.
@@ -2527,7 +2563,6 @@ Mac.
 | Fill | 44.8 ms | 4.9 ms | 5.2 ms | 5.2 ms |
 | Copy | 108.3 ms | 6.7 ms | 6.0 ms | 6.2 ms |
 | Compare | 134.6 ms | 10.6 ms | 57.7 ms | 58.6 ms |
-| Sum | 75.7 ms | 7.8 ms | 34.5 ms | 76.1 ms |
 
 GCC calls `memset` and `memcpy` for the first two. These use wider registers
 where the processor has them, so with 16 KiB of data they take half the time
@@ -2536,7 +2571,7 @@ about 1.5 ns longer than before.
 
 The code uses SSE2, which every x86-64 processor has, or NEON, which every
 arm64 processor has. It adds 55 to 150 bytes for each loop on Linux/amd64 and
-56 to 160 bytes on macOS. `--simd=scalar` leaves it out and keeps the proofs.
+56 to 160 bytes on arm64. `--simd=scalar` leaves it out and keeps the proofs.
 `--proof-opt=off` leaves out both. A program built with `--tape` or
 `--instrument=counts` also handles one element at a time, because a replay
 and a count refer to single iterations.
@@ -2590,8 +2625,8 @@ the compiler prints a note and continues. The program's own lines in the
 report file are skipped. You can append reports from several runs.
 
 The build stops with KD3402 and writes no output when the file is missing,
-has no `kuda-count` line, or has a damaged one. `--pgo` has no effect on
-output for Linux/arm64. For a macOS program, make the counts with a Linux/amd64
+has no `kuda-count` line, or has a damaged one. For a macOS program, make the
+counts with a Linux/amd64
 build, because `--instrument=counts` does not build for macOS. The form without
 `-o` (`kuda build SOURCE OUTPUT`) and `kuda run` do not accept `--pgo`.
 
@@ -2618,27 +2653,22 @@ the C program because the compiler expands the function into itself five deep.
 Vector code then takes the sieve from 100 ms to 83 ms, because the sieve fills
 an array of 4 million bytes, and changes the other four lines by less than 1%.
 
-[Vector code](#loops-that-handle-16-bytes-per-step) changes the four loops
-that have it. This table shows the best of 15 runs on the same Mac. Each
-program repeats its loop 400 times over 1 MiB, or 25,600 times over 16 KiB.
-The time includes the start of the program, about 2 ms:
+[Vector code](#loops-that-handle-16-bytes-per-step) changes the three loops
+that have it (`sum` is retired per ADR-0013). This table shows the best of 15
+runs on the same Mac. Each program repeats its loop 400 times over 1 MiB, or
+25,600 times over 16 KiB. The time includes the start of the program, about
+2 ms:
 
 | Loop | Data | One element at a time | Now | `cc -O2` | `cc -O2`, no vectors |
 | --- | --- | --- | --- | --- | --- |
 | Fill, `u8` | 1 MiB | 95.1 ms | 5.3 ms | 4.8 ms | 4.7 ms |
 | Copy, `u8` | 1 MiB | 191.4 ms | 8.5 ms | 6.7 ms | 6.9 ms |
 | Compare, `u8` | 1 MiB | 200.3 ms | 9.2 ms | 10.2 ms | 97.9 ms |
-| Sum, `u8` | 1 MiB | 102.4 ms | 9.2 ms | 19.5 ms | 97.5 ms |
-| Sum, `usize` | 1 MiB | 13.9 ms | 7.8 ms | 5.2 ms | 13.8 ms |
 | Fill, `u8` | 16 KiB | 95.3 ms | 5.1 ms | 4.9 ms | 4.9 ms |
 | Copy, `u8` | 16 KiB | 142.0 ms | 5.6 ms | 5.5 ms | 5.3 ms |
 | Compare, `u8` | 16 KiB | 190.8 ms | 9.3 ms | 9.8 ms | 93.7 ms |
-| Sum, `u8` | 16 KiB | 97.0 ms | 8.4 ms | 19.4 ms | 95.3 ms |
-| Sum, `usize` | 16 KiB | 13.6 ms | 7.0 ms | 4.5 ms | 13.7 ms |
 
-The C compiler calls `memset` and `memcpy` for a fill and a copy. With 16
-bytes per step the sum of `usize` over 1 MiB took 13.6 ms, about as long as one
-element at a time, so it takes 32.
+The C compiler calls `memset` and `memcpy` for a fill and a copy.
 
 Short loops: a copy of 16 bytes takes 2.6 ns instead of 6.6 ns, and a fill of
 64 bytes 2.8 ns instead of 17 ns. Below 16 bytes the time stays about the
@@ -2646,18 +2676,21 @@ same, with up to 1 ns more. A comparison can lose time when the first
 difference is among the first 16 bytes: with 16 bytes that differ in the last
 one it takes 13.7 ns instead of 10 ns.
 
-What differs from Linux/amd64:
+What differs from Linux/amd64, here and in programs for Linux/arm64:
 
 - A local that is live across a call has ten registers to compete for, x19 to
-  x28. A local with no call in its scope has six more, x8 to x13.
+  x28, or nine in a program with `par` or channels, where x19 holds the worker.
+  A local with no call in its scope has six more, x8 to x13.
 - The first eight scalar parameters travel in registers, x8 to x15.
 - Registers that no local wants can hold the address of a package variable or
   a large constant that a loop uses.
-- A function that calls nothing and needs at most 128 bytes keeps its slots
-  below the stack pointer. Apple's rules for arm64 allow this.
+- On macOS, a function that calls nothing and needs at most 128 bytes keeps
+  its slots below the stack pointer. Apple's rules for arm64 allow this. Linux
+  promises nothing about that memory on arm64, so such a function moves the
+  stack pointer there.
 - `@assert_fact` and `@budget(stack = ...)` measure the new code. Most
   frames, code sizes and numbers of checks are smaller than before, so an
-  assertion that failed for macOS can now hold.
+  assertion that failed for arm64 can now hold.
 
 Run-time checks that remain, their messages and exit statuses, and integer
 wrapping are the same as before.
@@ -3267,9 +3300,10 @@ once, to `f32`. The exponent can be any that the type holds:
 first 800 only say that the value is above the digits before them.
 
 A `u64` converts to `f64` and to `f32` as an unsigned number, and a float up
-to 2^64 converts to the `u64` below it. For a float below zero, a float of
-2^64 or more and a value that is not a number, the result of `as u64` is not
-fixed yet: it is not the same on amd64 and arm64.
+to 2^64 converts to the `u64` below it. A float outside the range of a
+whole-number type converts to the nearest value of that type, so `-5.5 as u64`
+is 0, and a value that is not a number converts to 0. This is the same on every
+platform.
 
 ## Size limits
 
