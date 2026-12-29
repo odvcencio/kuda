@@ -1297,11 +1297,12 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_local_depth[slot] = sema_block_depth
                 sema_local_is_arena[slot] = false
                 sema_local_is_array[slot] = false
+                sema_local_is_scalar_elems[slot] = false
                 sema_local_is_slice[slot] = false
                 sema_local_is_borrow[slot] = false
                 sema_local_origin[slot] = SEMA_ORIGIN_NONE
                 sema_local_origin_depth[slot] = 0
-                sema_borrow_target[slot] = sema_call_locals.len
+                sema_borrow_count[slot] = 0
                 sema_borrow_mut[slot] = false
                 if current == g_sym_param {
                     let sep = walk_child(1)
@@ -1313,11 +1314,13 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                         ty = walk_child(3)
                     }
                     sema_local_is_array[slot] = sema_type_is_array(src, ty)
+                    sema_local_is_scalar_elems[slot] = sema_type_scalar_elems(src, ty)
                     sema_local_is_slice[slot] = sema_type_is_slice(src, ty)
                     sema_local_is_borrow[slot] = sema_type_holds_borrow(src, ty)
                 } else {
                     if sema_expected.en > sema_expected.st {
                         sema_local_is_array[slot] = sema_type_is_array(src, sema_expected)
+                        sema_local_is_scalar_elems[slot] = sema_type_scalar_elems(src, sema_expected)
                         sema_local_is_slice[slot] = sema_type_is_slice(src, sema_expected)
                         sema_local_is_borrow[slot] = sema_type_holds_borrow(src, sema_expected)
                     }
@@ -1381,11 +1384,12 @@ func sema_check_types(src: []u8, di: u32, nd: u32, off: u32) -> void {
                 sema_local_depth[slot] = sema_block_depth + 1
                 sema_local_is_arena[slot] = true
                 sema_local_is_array[slot] = false
+                sema_local_is_scalar_elems[slot] = false
                 sema_local_is_slice[slot] = false
                 sema_local_is_borrow[slot] = false
                 sema_local_origin[slot] = SEMA_ORIGIN_ARENA
                 sema_local_origin_depth[slot] = sema_block_depth + 1
-                sema_borrow_target[slot] = sema_call_locals.len
+                sema_borrow_count[slot] = 0
                 sema_borrow_mut[slot] = false
                 sema_call_locals[slot] = name
                 sema_call_local_count += 1
@@ -2069,6 +2073,7 @@ const (
     SEMA_ORIGIN_NONE: u8 = 0u8
     SEMA_ORIGIN_STACK: u8 = 1u8
     SEMA_ORIGIN_ARENA: u8 = 2u8
+    SEMA_MAX_ALIAS_TARGETS: usize = 8
     SEMA_U64_MAX: u64 = 0xffffffffffffffffu64
     SEMA_BYTE_BANG: u8 = 33u8
     SEMA_BYTE_AMP: u8 = 38u8
@@ -2119,6 +2124,8 @@ var sema_local_is_arena: [2048]bool
 
 var sema_local_is_array: [2048]bool
 
+var sema_local_is_scalar_elems: [2048]bool
+
 var sema_local_is_slice: [2048]bool
 
 var sema_local_is_borrow: [2048]bool
@@ -2127,7 +2134,9 @@ var sema_local_origin: [2048]u8
 
 var sema_local_origin_depth: [2048]u32
 
-var sema_borrow_target: [2048]usize
+var sema_borrow_targets: [16384]usize
+
+var sema_borrow_count: [2048]u8
 
 var sema_borrow_mut: [2048]bool
 
@@ -2204,6 +2213,8 @@ var sema_arg_path_st: [256]u32
 var sema_arg_path_en: [256]u32
 
 var sema_arg_root_slot: [256]usize
+
+var sema_arg_alias_slot: [256]usize
 
 var sema_flat_nd: [256]u32
 
@@ -2286,26 +2297,71 @@ func sema_type_is_slice(src: []u8, ty: ChildSpan) -> bool {
     return p + 1 < ty.en && src[p] == SEMA_BYTE_LBRACKET && src[p + 1] == SEMA_BYTE_RBRACKET
 }
 
+func sema_is_scalar_type_name(s: str) -> bool {
+    return s == "u8" || s == "i8" || s == "u16" || s == "i16" || s == "u32" || s == "i32" || s == "u64" || s == "i64" || s == "u128" || s == "i128" || s == "usize" || s == "isize" || s == "f32" || s == "f64" || s == "bool"
+}
+
+func sema_type_scalar_elems(src: []u8, ty: ChildSpan) -> bool {
+    guard ty.en > ty.st + 2 else {
+        return false
+    }
+    var p = ty.st
+    guard src[p] == SEMA_BYTE_LBRACKET else {
+        return false
+    }
+    while p < ty.en && src[p] != SEMA_BYTE_RBRACKET {
+        p += 1
+    }
+    guard p < ty.en else {
+        return false
+    }
+    p = asi_skip_ws_comments(src, p + 1)
+    if p + 3 < ty.en && ast_src_eq(src, p, p + 3, "mut") && !asi_is_id_cont(src[p + 3]) {
+        p = asi_skip_ws_comments(src, p + 3)
+    }
+    var end = p
+    while end < ty.en && asi_is_id_cont(src[end]) {
+        end += 1
+    }
+    return end > p && end == ty.en && sema_is_scalar_type_name(src[p..end].as_str())
+}
+
 func sema_type_holds_borrow(src: []u8, ty: ChildSpan) -> bool {
     guard ty.en > ty.st else {
         return false
     }
     var p = ty.st
-    while p < ty.en && (src[p] == SEMA_BYTE_BANG || src[p] == SEMA_BYTE_QMARK) {
-        p = asi_skip_ws_comments(src, p + 1)
-    }
-    guard p < ty.en else {
-        return false
-    }
-    let c = src[p]
-    if c == SEMA_BYTE_AMP || c == SEMA_BYTE_STAR {
-        return true
-    }
-    if p + 1 < ty.en && c == SEMA_BYTE_LBRACKET && src[p + 1] == SEMA_BYTE_RBRACKET {
-        return true
-    }
-    if p + 3 <= ty.en && ast_src_eq(src, p, p + 3, "str") && (p + 3 == ty.en || !asi_is_id_cont(src[p + 3])) {
-        return true
+    var steps: usize = 0
+    while p < ty.en && steps < 8 {
+        while p < ty.en && (src[p] == SEMA_BYTE_BANG || src[p] == SEMA_BYTE_QMARK) {
+            p = asi_skip_ws_comments(src, p + 1)
+        }
+        guard p < ty.en else {
+            return false
+        }
+        let c = src[p]
+        if c == SEMA_BYTE_AMP || c == SEMA_BYTE_STAR {
+            return true
+        }
+        if p + 1 < ty.en && c == SEMA_BYTE_LBRACKET && src[p + 1] == SEMA_BYTE_RBRACKET {
+            return true
+        }
+        if c == SEMA_BYTE_LBRACKET {
+            // Fixed array [N]T holds a borrow iff its element type T does (e.g. [1]&i32).
+            while p < ty.en && src[p] != SEMA_BYTE_RBRACKET {
+                p += 1
+            }
+            guard p < ty.en else {
+                return false
+            }
+            p = asi_skip_ws_comments(src, p + 1)
+            steps += 1
+            continue
+        }
+        if p + 3 <= ty.en && ast_src_eq(src, p, p + 3, "str") && (p + 3 == ty.en || !asi_is_id_cont(src[p + 3])) {
+            return true
+        }
+        break
     }
     return false
 }
@@ -2410,12 +2466,14 @@ func sema_cst_slice_range(src: []u8, nd: u32, off: u32) {
             sema_sl_ok = true
             return
         }
+        let hi_n = sema_cst_unwrap(c3.nd, c3.off)
+        let hi_en = hi_n.st + cst_size[hi_n.nd as usize]
         sema_sl_hi_st = c3.st
         sema_sl_hi_en = c3_en
-        let hi_is_bad_lit = c3.st < c3_en && src[c3.st] == SEMA_BYTE_MINUS
-        let hi = safety_amount(src, ChildSpan.{ sym: cst_sym[c3.nd as usize] as u32, st: c3.st, en: c3_en })
+        let hi_is_bad_lit = hi_n.st < hi_en && src[hi_n.st] == SEMA_BYTE_MINUS
+        let hi = safety_amount(src, ChildSpan.{ sym: cst_sym[hi_n.nd as usize] as u32, st: hi_n.st, en: hi_en })
         guard safety_amount_valid else {
-            if hi_is_bad_lit || (cst_sym[c3.nd as usize] as u32) == safety_unary_sym || (c3.st < c3_en && src[c3.st] >= SEMA_BYTE_ZERO && src[c3.st] <= SEMA_BYTE_NINE) {
+            if hi_is_bad_lit || (cst_sym[hi_n.nd as usize] as u32) == safety_unary_sym || (hi_n.st < hi_en && src[hi_n.st] >= SEMA_BYTE_ZERO && src[hi_n.st] <= SEMA_BYTE_NINE) {
                 sema_sl_bad = true
             }
             return
@@ -2424,12 +2482,14 @@ func sema_cst_slice_range(src: []u8, nd: u32, off: u32) {
         sema_sl_ok = true
         return
     }
+    let lo_n = sema_cst_unwrap(c2.nd, c2.off)
+    let lo_en = lo_n.st + cst_size[lo_n.nd as usize]
     sema_sl_lo_st = c2.st
     sema_sl_lo_en = c2_en
-    let lo_is_bad_lit = c2.st < c2_en && src[c2.st] == SEMA_BYTE_MINUS
-    let lo_val = safety_amount(src, ChildSpan.{ sym: cst_sym[c2.nd as usize] as u32, st: c2.st, en: c2_en })
+    let lo_is_bad_lit = lo_n.st < lo_en && src[lo_n.st] == SEMA_BYTE_MINUS
+    let lo_val = safety_amount(src, ChildSpan.{ sym: cst_sym[lo_n.nd as usize] as u32, st: lo_n.st, en: lo_en })
     let lo_ok = safety_amount_valid
-    if !lo_ok && (lo_is_bad_lit || (cst_sym[c2.nd as usize] as u32) == safety_unary_sym || (c2.st < c2_en && src[c2.st] >= SEMA_BYTE_ZERO && src[c2.st] <= SEMA_BYTE_NINE)) {
+    if !lo_ok && (lo_is_bad_lit || (cst_sym[lo_n.nd as usize] as u32) == safety_unary_sym || (lo_n.st < lo_en && src[lo_n.st] >= SEMA_BYTE_ZERO && src[lo_n.st] <= SEMA_BYTE_NINE)) {
         sema_sl_bad = true
     }
     guard c3.nd != 0 && ast_src_eq(src, c3.st, c3.st + cst_size[c3.nd as usize], "..") else {
@@ -2448,11 +2508,13 @@ func sema_cst_slice_range(src: []u8, nd: u32, off: u32) {
         }
         return
     }
+    let hi_n = sema_cst_unwrap(c4.nd, c4.off)
+    let hi_en = hi_n.st + cst_size[hi_n.nd as usize]
     sema_sl_hi_st = c4.st
     sema_sl_hi_en = c4_en
-    let hi_is_bad_lit = c4.st < c4_en && src[c4.st] == SEMA_BYTE_MINUS
-    let hi_val = safety_amount(src, ChildSpan.{ sym: cst_sym[c4.nd as usize] as u32, st: c4.st, en: c4_en })
-    if !safety_amount_valid && (hi_is_bad_lit || (cst_sym[c4.nd as usize] as u32) == safety_unary_sym || (c4.st < c4_en && src[c4.st] >= SEMA_BYTE_ZERO && src[c4.st] <= SEMA_BYTE_NINE)) {
+    let hi_is_bad_lit = hi_n.st < hi_en && src[hi_n.st] == SEMA_BYTE_MINUS
+    let hi_val = safety_amount(src, ChildSpan.{ sym: cst_sym[hi_n.nd as usize] as u32, st: hi_n.st, en: hi_en })
+    if !safety_amount_valid && (hi_is_bad_lit || (cst_sym[hi_n.nd as usize] as u32) == safety_unary_sym || (hi_n.st < hi_en && src[hi_n.st] >= SEMA_BYTE_ZERO && src[hi_n.st] <= SEMA_BYTE_NINE)) {
         sema_sl_bad = true
     }
     if lo_ok && safety_amount_valid && !sema_sl_bad {
@@ -2982,9 +3044,45 @@ func sema_cst_expr_origin(src: []u8, nd: u32, off: u32, allow_array_decay: bool,
     return SEMA_ORIGIN_NONE
 }
 
+func sema_borrow_has(slot: usize, target: usize) -> bool {
+    let cnt = sema_borrow_count[slot] as usize
+    let base = slot * SEMA_MAX_ALIAS_TARGETS
+    for k in 0..cnt {
+        if sema_borrow_targets[base + k] == target {
+            return true
+        }
+    }
+    return false
+}
+
+func sema_borrow_add(slot: usize, target: usize, at: u32) {
+    if sema_borrow_has(slot, target) {
+        return
+    }
+    let cnt = sema_borrow_count[slot] as usize
+    if cnt >= SEMA_MAX_ALIAS_TARGETS {
+        sema_full(FULL_LOCALS, SEMA_MAX_ALIAS_TARGETS, at)
+        return
+    }
+    sema_borrow_targets[slot * SEMA_MAX_ALIAS_TARGETS + cnt] = target
+    sema_borrow_count[slot] = (cnt + 1) as u8
+}
+
+func sema_borrow_sets_overlap(slot_a: usize, slot_b: usize) -> bool {
+    let ca = sema_borrow_count[slot_a] as usize
+    let ba = slot_a * SEMA_MAX_ALIAS_TARGETS
+    for i in 0..ca {
+        if sema_borrow_has(slot_b, sema_borrow_targets[ba + i]) {
+            return true
+        }
+    }
+    return false
+}
+
 func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32, at: u32, is_reassign: bool) {
     let cur = sema_cst_unwrap(nd, off)
-    var target: usize = sema_call_locals.len
+    var src_slot: usize = sema_call_locals.len
+    var direct_target: usize = sema_call_locals.len
     var is_mut = false
     var found_borrow = false
     if cur.nd != 0 {
@@ -3001,15 +3099,15 @@ func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32,
                 if root.sym == g_sym_identifier {
                     let found = sema_local_index(src, root)
                     if found < sema_call_local_count {
-                        target = found
+                        direct_target = found
                         found_borrow = true
                     }
                 }
             }
         } else if sym == g_sym_identifier {
             let id = sema_local_index(src, ChildSpan.{ sym: sym, st: cur.st, en: cur.st + cst_size[cur.nd as usize] })
-            if id < sema_call_local_count && sema_borrow_target[id] < sema_call_locals.len {
-                target = sema_borrow_target[id]
+            if id < sema_call_local_count && sema_borrow_count[id] > 0 {
+                src_slot = id
                 is_mut = sema_borrow_mut[id]
                 found_borrow = true
             }
@@ -3017,24 +3115,39 @@ func sema_check_local_borrow(src: []u8, di: u32, slot: usize, nd: u32, off: u32,
     }
     if !found_borrow {
         if is_reassign && sema_cond_depth == 0 {
-            sema_borrow_target[slot] = sema_call_locals.len
+            sema_borrow_count[slot] = 0
             sema_borrow_mut[slot] = false
         }
         return
     }
-    if sema_cond_depth > 0 && sema_borrow_target[slot] < sema_call_locals.len {
-        if target != sema_borrow_target[slot] {
-            sema_borrow_mut[slot] = sema_borrow_mut[slot] || is_mut
+    // Copy RHS alias targets into a local snapshot before mutating slot so self-assign p = p is exact.
+    var new_targets: [SEMA_MAX_ALIAS_TARGETS]usize
+    var new_cnt: usize = 0
+    if src_slot < sema_call_local_count {
+        let sc = sema_borrow_count[src_slot] as usize
+        let sb = src_slot * SEMA_MAX_ALIAS_TARGETS
+        for j in 0..sc {
+            new_targets[j] = sema_borrow_targets[sb + j]
         }
+        new_cnt = sc
     } else {
-        sema_borrow_target[slot] = target
+        new_targets[0] = direct_target
+        new_cnt = 1
+    }
+    if sema_cond_depth == 0 {
+        sema_borrow_count[slot] = 0
         sema_borrow_mut[slot] = is_mut
+    } else {
+        sema_borrow_mut[slot] = sema_borrow_mut[slot] || is_mut
+    }
+    for j in 0..new_cnt {
+        sema_borrow_add(slot, new_targets[j], at)
     }
     for k in 0..sema_call_local_count {
-        if k == slot {
+        if k == slot || sema_borrow_count[k] == 0 {
             continue
         }
-        if sema_borrow_target[k] == target && (is_mut || sema_borrow_mut[k]) {
+        if sema_borrow_sets_overlap(k, slot) && (is_mut || sema_borrow_mut[k]) {
             sema_push_diag(3002, SEMA_SEV_ERROR, at, di)
             return
         }
@@ -3064,8 +3177,8 @@ func sema_check_assign_escape(src: []u8, di: u32, lhs_nd: u32, lhs_off: u32, rhs
             }
         }
     }
-    // Scalar element copy (e.g. buf[i] = data[0]) into an array/slice does not store a borrow.
-    if !lhs_is_bare && rhs_unw.nd != 0 && (cst_sym[rhs_unw.nd as usize] as u32) == sema_index_sym && lhs_unw.nd != 0 && (cst_sym[lhs_unw.nd as usize] as u32) == sema_index_sym {
+    // Scalar element copy (e.g. buf[i] = data[0]) into a proven scalar array/slice does not store a borrow.
+    if !lhs_is_bare && lhs_slot < sema_call_local_count && sema_local_is_scalar_elems[lhs_slot] && rhs_unw.nd != 0 && (cst_sym[rhs_unw.nd as usize] as u32) == sema_index_sym && lhs_unw.nd != 0 && (cst_sym[lhs_unw.nd as usize] as u32) == sema_index_sym {
         wants_borrow = false
     }
     let orig = sema_cst_expr_origin(src, rhs_nd, rhs_off, decay_ok, wants_borrow, 0, 0)
@@ -3184,7 +3297,10 @@ func sema_path_distinct(src: []u8, a_st: u32, a_en: u32, b_st: u32, b_en: u32) -
         }
         return false
     }
-    // Inside [...]: only distinct non-negative integer literals prove disjointness.
+    // Inside outer [...] only (bdepth == 1): nested indices like a[idx[0]] vs a[idx[1]] fail closed.
+    if bdepth != 1 {
+        return false
+    }
     while pa > a_st && src[pa - 1] != SEMA_BYTE_LBRACKET {
         pa -= 1
     }
@@ -3244,6 +3360,7 @@ func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, targ
         sema_arg_path_st[i] = 0
         sema_arg_path_en[i] = 0
         sema_arg_root_slot[i] = sema_call_locals.len
+        sema_arg_alias_slot[i] = sema_call_locals.len
     }
     sema_collect_call_arg_nodes(n)
     for i in 1..n {
@@ -3297,10 +3414,11 @@ func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, targ
         } else if usym == g_sym_identifier {
             let id = ChildSpan.{ sym: usym, st: unw.st, en: unw.st + cst_size[unw.nd as usize] }
             let slot = sema_local_index(src, id)
-            if slot < sema_call_local_count && sema_borrow_target[slot] < sema_call_locals.len {
-                let bt = sema_borrow_target[slot]
+            if slot < sema_call_local_count && sema_borrow_count[slot] > 0 {
+                let bt = sema_borrow_targets[slot * SEMA_MAX_ALIAS_TARGETS]
                 sema_arg_is_ref[i] = true
                 sema_arg_is_alias[i] = true
+                sema_arg_alias_slot[i] = slot
                 sema_arg_mut[i] = sema_borrow_mut[slot]
                 sema_arg_root_st[i] = sema_call_locals[bt].st
                 sema_arg_root_en[i] = sema_call_locals[bt].en
@@ -3324,7 +3442,14 @@ func sema_check_call_borrows(src: []u8, di: u32, n: usize, direct_fn: bool, targ
             if sema_arg_root_en[j] <= sema_arg_root_st[j] {
                 continue
             }
-            let same = (sema_arg_root_slot[i] < sema_call_locals.len && sema_arg_root_slot[i] == sema_arg_root_slot[j]) || ast_span_eq(src, sema_arg_root_st[i], sema_arg_root_en[i], sema_arg_root_st[j], sema_arg_root_en[j])
+            var same = (sema_arg_root_slot[i] < sema_call_locals.len && sema_arg_root_slot[i] == sema_arg_root_slot[j]) || ast_span_eq(src, sema_arg_root_st[i], sema_arg_root_en[i], sema_arg_root_st[j], sema_arg_root_en[j])
+            if !same && sema_arg_is_alias[i] && sema_arg_is_alias[j] {
+                same = sema_borrow_sets_overlap(sema_arg_alias_slot[i], sema_arg_alias_slot[j])
+            } else if !same && sema_arg_is_alias[i] && sema_arg_root_slot[j] < sema_call_locals.len {
+                same = sema_borrow_has(sema_arg_alias_slot[i], sema_arg_root_slot[j])
+            } else if !same && sema_arg_is_alias[j] && sema_arg_root_slot[i] < sema_call_locals.len {
+                same = sema_borrow_has(sema_arg_alias_slot[j], sema_arg_root_slot[i])
+            }
             if !same {
                 continue
             }
