@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Verifying a package after its imports could read child links from a previous syntax tree and stop with a slice bounds error. Hidden nodes and comments now clear their links on reuse.
 - In programs built with `--io=uring`, `net.close` in one task no longer lets a call of another task go on with the next connection that gets the descriptor's number. With rings, the rest of a write that the close cut short was sent to that connection.
   - A UDP receive of a task on another thread ends with error 9. It used to run to its time limit.
   - A call that begins while another task closes the descriptor fails with error 9, as in a build without the flag. With rings it could start an operation on the number after the close. A call on the next descriptor that gets the number is not affected.
