@@ -88,9 +88,12 @@ the Kuda CPU renderer and saves `studio/image.png` and `studio/linear.exr`.
 On Apple Silicon, replace `render` with `gpu` to run the [Selena compute
 shader on Metal](docs/SELENA_TRANSPORT.md).
 
-Use `import std.selena` to [compile a shader in memory](docs/PACKAGES_AND_STDLIB.md#compile-a-shader-with-stdselena)
-or [shape a subdivision surface](docs/SELENA_LIMITS.md). Run `kuda api std.selena`
-for the offline reference.
+Use `kuda check examples/selena/graph/scene.sel` to check a
+[pass graph](docs/SELENA_GRAPHS.md) with compute, an indirect mesh draw
+and HDR post-processing. Use `import std.selena` to
+[compile a shader in memory](docs/PACKAGES_AND_STDLIB.md#compile-a-shader-with-stdselena)
+or [shape a subdivision surface](docs/SELENA_LIMITS.md). Run
+`kuda api std.selena` for the offline reference.
 
 ## CLI Subcommands
 
@@ -105,6 +108,7 @@ kuda doc [--format=md|mdpp|html|json] <path>   # GoDoc-style cross-file API docs
 kuda build [--target=bin|native|gopkg|wasm32|js|ptx] [--platform=all] [--attest] -o out <path>
 kuda build -o <new-directory> <file.sel>      # WGSL, Metal and shader bindings
 kuda selena [--material <name>] [--compute] --wgsl|--metal <file.sel>
+kuda selena --plan <file.sel>                 # shader reflection or a scheduled pass graph
 kuda run [--target=bin|native] [--durable] [--no-cache] <file.kd|-|dir> [-- args...]
 kuda eval -e [--uses /io/stdout:wo] '<expr>'   # cached capability-safe one-liner
 kuda resume [--journal dir] [--inspect] <id>   # replay or inspect a durable run journal

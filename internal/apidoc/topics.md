@@ -264,6 +264,21 @@ Read result.renderWGSL[0..result.renderBytes] or the matching computeWGSL,
 renderMetal, computeMetal, plan and defaults prefixes. On error, read line
 and message[0..messageBytes]. The same workspace can be used again.
 
+Check a pass graph with kuda check scene.sel. Kuda reads alias.sel beside
+the graph for each shader alias. Use kuda selena --plan scene.sel to print
+the schedule or kuda build -o frame scene.sel to write the stage bundles.
+Use kuda selena --check --shader alias=file.sel#Material scene.sel to
+override a shader. A renderer submits the passes to the GPU.
+
+GraphSources(source, shaders[..], &mut out) -> usize discovers the aliases.
+Use an array of selena.GraphShader and a selena.GraphOutput. Fill in source
+for each alias. CompileGraph(source, shaders[..count], &mut out) -> bool
+checks the bindings, schedules the passes and enforces memory and command
+budgets. Neither call needs I/O. The plan is out.plan[..out.planBytes].
+out.order lists declaration indices in execution order. out.needs[i] is
+the bit mask of direct predecessors for declaration i. On error a nonzero
+failedShader points to shaders[failedShader - 1]. See examples/selena/graph.
+
 DispatchCompute(&result, inputs, output, items, repeats) -> !void uses /gpu:rw.
 Compile a standalone compute kernel with runtime-sized storage arrays.
 Pass its read-only buffers in binding order and its last read_write buffer
