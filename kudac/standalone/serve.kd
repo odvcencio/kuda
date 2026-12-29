@@ -12,6 +12,7 @@ import kudac
 // contain. A larger request would hold back a reply until the client sent
 // something else.
 var serveLine: [65536]u8
+var mcpInBuf: [4096]u8
 var lensOutput: [131072]u8
 var lensPath: [4096]u8
 
@@ -204,9 +205,14 @@ func measureDocument(uri: str) -> []u8 uses /proc:exec {
     if path == "" {
         return lensOutput[0..0]
     }
+    var selfBuf: [4096]u8
+    let selfExe = os.self_exe(selfBuf)
+    guard selfExe != "" else {
+        return lensOutput[0..0]
+    }
     let args: [3]str = ["facts", "--lens", path]
     var size: usize = 0
-    let ran = proc.run("/proc/self/exe", args, b"", lensOutput, &mut size, LensTimeout)
+    let ran = proc.run(selfExe, args, b"", lensOutput, &mut size, LensTimeout)
     let head = "kuda-lens 1\n"
     if ran.err != 0 || size < head.len || lensOutput[0..head.len].as_str() != head {
         return lensOutput[0..0]
@@ -245,8 +251,8 @@ func documentPath(uri: str) -> str {
     return lensPath[0..n].as_str()
 }
 
-// A line has no length prefix, so read it one byte at a time. The end of
-// the input also ends the last line.
+// Buffer stdin in chunks via a single read(2) per refill, slicing lines
+// without losing bytes across frames or blocking for a full buffer on pipes.
 func serveMcp() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if !serveOptions("mcp") {
         return 2
@@ -255,26 +261,52 @@ func serveMcp() -> i32 uses /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         problem("invalid embedded grammar")
     }
     var used: usize = 0
-    var open = true
-    while open {
-        arena buffer(1) {
-            let data = io.read_stdin(buffer)
-            open = data.len != 0
-            if open && data[0] != ByteNewline {
-                // Keep counting past the limit to remember the overflow.
-                if used < serveLine.len {
-                    serveLine[used] = data[0]
+    var pos: usize = 0
+    var avail: usize = 0
+    while true {
+        if pos >= avail {
+            let chunk = io.read_stdin_some(mcpInBuf)
+            if chunk.err != 0 {
+                problem("failed to read standard input")
+            }
+            avail = chunk.val
+            pos = 0
+            if avail == 0 {
+                if used > serveLine.len {
+                    print("{}", kudac.McpOversized().as_str())
+                } else {
+                    print("{}", kudac.McpLine(serveLine[0..used]).as_str())
                 }
-                used += 1
-                continue
+                break
             }
         }
-        if used > serveLine.len {
-            print("{}", kudac.McpOversized().as_str())
-        } else {
-            print("{}", kudac.McpLine(serveLine[0..used]).as_str())
+        var end = pos
+        while end < avail && mcpInBuf[end] != ByteNewline {
+            end += 1
         }
-        used = 0
+        let chunkLen = end - pos
+        if used < serveLine.len {
+            var take = chunkLen
+            if take > serveLine.len - used {
+                take = serveLine.len - used
+            }
+            for i in 0..take {
+                serveLine[used + i] = mcpInBuf[pos + i]
+            }
+        }
+        // Keep counting past the limit to remember the overflow.
+        used += chunkLen
+        if end < avail {
+            if used > serveLine.len {
+                print("{}", kudac.McpOversized().as_str())
+            } else {
+                print("{}", kudac.McpLine(serveLine[0..used]).as_str())
+            }
+            used = 0
+            pos = end + 1
+        } else {
+            pos = avail
+        }
     }
     return 0
 }
