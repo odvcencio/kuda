@@ -1,0 +1,576 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for the native Kuda Markup (.kdm) compiler (kudac/standalone/markup.kd).
+// Builds a small standalone harness linking markup.kd with a driver, verifies
+// all language features, KD6000-KD6010 diagnostics with path:line:col, zero
+// std.http import on non-stream files, all repository .kdm files, and an
+// end-to-end compile+execute roundtrip of emitted .kd components.
+//
+// Usage: kuda run scripts/test_kudac_markup.kd -- <compiler-bin>
+const driverSrc = """
+    pkg main
+
+    var failCount: usize = 0
+    var passCount: usize = 0
+    var fileBuf: [262144]u8
+    var diagBuf: [1024]u8
+    var pathPool: [8192]u8
+    var pathUsed: usize = 0
+
+    func cat(a: str, b: str) -> str {
+        let start = pathUsed
+        if a.len + b.len > pathPool.len - pathUsed {
+            return a
+        }
+        for i, c in a {
+            pathPool[pathUsed + i] = c
+        }
+        for i, c in b {
+            pathPool[pathUsed + a.len + i] = c
+        }
+        pathUsed = start + a.len + b.len
+        return pathPool[start..pathUsed].as_str()
+    }
+
+    func check(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+        if ok {
+            passCount += 1
+            println("PASS {}", name)
+            return
+        }
+        failCount += 1
+        println("FAIL {}: {}", name, detail)
+    }
+
+    func emittedStr(res: KdmCompileResult) -> str {
+        return kdmOutBuf[0..res.out_len].as_str()
+    }
+
+    func cssStr(res: KdmCompileResult) -> str {
+        return kdmCssBuf[0..res.css_len].as_str()
+    }
+
+    func hasDiag(code: str) -> bool {
+        for i in 0..kdmDiagCount() {
+            if kdmDiagAt(i).code == code {
+                return true
+            }
+        }
+        return false
+    }
+
+    func diagLineFor(code: str) -> usize {
+        for i in 0..kdmDiagCount() {
+            let d = kdmDiagAt(i)
+            if d.code == code {
+                return d.line
+            }
+        }
+        return 0
+    }
+
+    func dumpDiags() uses /io/stdout:wo {
+        for i in 0..kdmDiagCount() {
+            let n = kdmFormatDiag(kdmDiagAt(i), diagBuf[..])
+            println("  diag: {}", diagBuf[0..n].as_str())
+        }
+    }
+
+    func readRepoFile(path: str) -> []u8 uses /fs:ro {
+        let f = fs.open_ro(path)
+        if f.err != 0 {
+            return b""
+        }
+        defer fs.close(f.val)
+        let r = fs.pread(f.val, 0, fileBuf[..])
+        if r.err != 0 {
+            return b""
+        }
+        return fileBuf[0..r.val]
+    }
+
+    func writeOut(path: str, data: []u8) -> bool uses /fs:rw {
+        let r = fs.write_file(path, data)
+        return r.err == 0 && r.val == data.len
+    }
+
+    func testRepoFile(path: str) uses /fs:ro, /io/stdout:wo {
+        let data = readRepoFile(path)
+        if data.len == 0 {
+            check(path, false, "could not read file")
+            return
+        }
+        let res = kdmCompile(data, path)
+        if !res.ok {
+            println("  errors compiling {}:", path)
+            dumpDiags()
+        }
+        check(path, res.ok, "compile failed")
+    }
+
+    func main() -> i32 uses /fs:rw, /io/stdout:wo {
+        if os.argc() < 2 {
+            println("usage: harness <out-dir>")
+            return 2
+        }
+        let outDir = os.argv(1)
+
+        // 1. Imports, pkg/package, all prop types, zero std.http on non-stream.
+        let basicSrc = \"\"\"
+            package views
+
+            import std.math as numeric
+            import (
+                std.json
+                ui "site/ui"
+            )
+            import "./local.kd"
+
+            component AllTypes(
+                a: str,
+                b: []u8,
+                c: bool,
+                d: i8,
+                e: i16,
+                f: i32,
+                g: i64,
+                h: isize,
+                i: u8,
+                j: u16,
+                k: u32,
+                l: u64,
+                m: usize,
+                n: f32,
+                o: f64,
+                p: &Item,
+                q: []Item,
+                r: [4]u8,
+                s: ?str,
+                t: Item,
+                u: Status,
+            ) {
+                <div class="box" class:active={c} disabled={c}>
+                    <span>{a}</span>
+                    <span>{b}</span>
+                    <span>{g + 1}</span>
+                    <span>{l}</span>
+                    <span>{c}</span>
+                    <span>{s ?? "fallback"}</span>
+                    <span>{@html("<em>raw</em>")}</span>
+                    <ui.Card title="M31" count={g + 1} />
+                </div>
+            }
+            \"\"\"
+        let r1 = kdmCompile(basicSrc.bytes(), "basic.kdm")
+        let e1 = emittedStr(r1)
+        check("basic-ok", r1.ok, "expected ok")
+        check("basic-pkg", str.contains(e1, "pkg views"), "missing pkg views")
+        check("basic-import-alias", str.contains(e1, "import std.math as numeric"), "missing aliased import")
+        check("basic-import-group", str.contains(e1, "import std.json"), "missing grouped import")
+        check("basic-import-go-alias", str.contains(e1, "import site/ui as ui"), "missing go-style import alias")
+        check("basic-no-http", !str.contains(e1, "std.http"), "non-stream file must not import std.http")
+        check("basic-has-web", str.contains(e1, "import x.web as kdmWeb"), "expected x.web import")
+        check("basic-escaped", str.contains(e1, "kdmWeb.Escaped"), "expected kdmWeb.Escaped")
+        check("basic-cross-pkg", str.contains(e1, "ui.RenderCard("), "expected ui.RenderCard call")
+        check("basic-class-toggle", str.contains(e1, " active"), "expected class:active toggle")
+        check("basic-bool-attr", str.contains(e1, " disabled"), "expected conditional disabled attr")
+        check("basic-coalesce", str.contains(e1, ".has_val"), "expected ?? lowering")
+
+        // 2. Limits: 24 props ok, 25 props fails KD6000.
+        let p24 = "component P24(p1:i64,p2:i64,p3:i64,p4:i64,p5:i64,p6:i64,p7:i64,p8:i64,p9:i64,p10:i64,p11:i64,p12:i64,p13:i64,p14:i64,p15:i64,p16:i64,p17:i64,p18:i64,p19:i64,p20:i64,p21:i64,p22:i64,p23:i64,p24:i64){<div>ok</div>}"
+        let r24 = kdmCompile(p24.bytes(), "p24.kdm")
+        check("limit-24-props-ok", r24.ok, "24 props should pass")
+        let p25 = "component P25(p1:i64,p2:i64,p3:i64,p4:i64,p5:i64,p6:i64,p7:i64,p8:i64,p9:i64,p10:i64,p11:i64,p12:i64,p13:i64,p14:i64,p15:i64,p16:i64,p17:i64,p18:i64,p19:i64,p20:i64,p21:i64,p22:i64,p23:i64,p24:i64,p25:i64){<div>no</div>}"
+        let r25 = kdmCompile(p25.bytes(), "p25.kdm")
+        check("limit-25-props-err", !r25.ok && hasDiag("KD6000"), "25 props should fail KD6000")
+
+        // 3. Limits: 128 components ok, 129 components fails KD6000.
+        var buf128: [16384]u8
+        var n128: usize = 0
+        for i in 0..128 {
+            n128 = kdmBufPut(buf128[..], n128, "component C")
+            n128 = kdmBufPutUsize(buf128[..], n128, i)
+            n128 = kdmBufPut(buf128[..], n128, "(){<span>x</span>}\\n")
+        }
+        let r128 = kdmCompile(buf128[0..n128], "c128.kdm")
+        check("limit-128-comps-ok", r128.ok && r128.comp_count == 128, "128 components should pass")
+        n128 = kdmBufPut(buf128[..], n128, "component C128(){<span>x</span>}\\n")
+        let r129 = kdmCompile(buf128[0..n128], "c129.kdm")
+        check("limit-129-comps-err", !r129.ok && hasDiag("KD6000"), "129 components should fail KD6000")
+
+        // 4. Dual rendering: stream component & @stream component.
+        let streamSrc = \"\"\"
+            pkg pages
+
+            component Badge(label: str) {
+                <span>{label}</span>
+            }
+
+            stream component Header(title: str) {
+                <header><h1>{title}</h1></header>
+            }
+
+            @stream component Page(title: str, show: bool) {
+                <Header title={title} />
+                <Badge label="LIVE" />
+                @if show {
+                    <p><Slot /></p>
+                }
+            }
+            \"\"\"
+        let rs = kdmCompile(streamSrc.bytes(), "stream.kdm")
+        let es = emittedStr(rs)
+        check("stream-ok", rs.ok && rs.stream_count == 2, "expected 2 stream components")
+        check("stream-imports-http", str.contains(es, "import std.http as kdmHttp"), "expected std.http import")
+        check("stream-write-fn", str.contains(es, "func WriteHeader(kdmW: &mut kdmHttp.ChunkWriter"), "expected WriteHeader")
+        check("stream-at-stream", str.contains(es, "func WritePage(kdmW: &mut kdmHttp.ChunkWriter"), "expected WritePage")
+        check("stream-nested-stream", str.contains(es, "WriteHeader(kdmW,"), "expected nested stream call")
+        check("stream-nested-buffer", str.contains(es, "RenderBadge("), "expected nested buffer call")
+
+        // Save stream output for `kuda check` verification by outer script.
+        writeOut(cat(outDir, "/stream_out.kd"), kdmOutBuf[0..rs.out_len])
+
+        // 5. Safe inline SVG allowlist & forbidden SVG tags (KD6002).
+        let svgOk = "component Icon(){<svg viewBox=\\"0 0 24 24\\"><g><path d=\\"M0 0\\" /><circle cx=\\"1\\" cy=\\"1\\" r=\\"1\\" /></g></svg>}"
+        let rsOk = kdmCompile(svgOk.bytes(), "svg_ok.kdm")
+        check("svg-allowlist-ok", rsOk.ok, "valid inline svg should pass")
+
+        let svgBadScript = "component Bad(){<svg><script>alert(1)</script></svg>}"
+        let rsBad1 = kdmCompile(svgBadScript.bytes(), "svg_script.kdm")
+        check("svg-script-kd6002", !rsBad1.ok && hasDiag("KD6002"), "svg script should fail KD6002")
+
+        let svgBadFo = "component Bad(){<svg><foreignObject><div>x</div></foreignObject></svg>}"
+        let rsBad2 = kdmCompile(svgBadFo.bytes(), "svg_fo.kdm")
+        check("svg-foreignobject-kd6002", !rsBad2.ok && hasDiag("KD6002"), "svg foreignObject should fail KD6002")
+
+        // 6. CSS custom properties + @media allowed; unsafe CSS rejected (KD6005).
+        let cssOk = \"\"\"
+            component Styled() {
+                <style>
+                    :root { --accent: #1d4ed8; }
+                    .btn { color: var(--accent); background: url("/img/bg.png"); }
+                    @media (min-width: 640px) { .btn { padding: 1rem; } }
+                </style>
+                <button class="btn">OK</button>
+            }
+            \"\"\"
+        let rcOk = kdmCompile(cssOk.bytes(), "css_ok.kdm")
+        check("css-vars-media-ok", rcOk.ok && str.contains(cssStr(rcOk), "--accent"), "custom props + @media should pass")
+
+        let cssImp = "component B(){<style>@import url(\\"https://evil.example/x.css\\");</style><div>x</div>}"
+        let rcImp = kdmCompile(cssImp.bytes(), "css_imp.kdm")
+        check("css-import-kd6005", !rcImp.ok && hasDiag("KD6005"), "@import must fail KD6005")
+
+        let cssExpr = "component B(){<style>.x { width: expression(alert(1)); }</style><div>x</div>}"
+        let rcExpr = kdmCompile(cssExpr.bytes(), "css_expr.kdm")
+        check("css-expr-kd6005", !rcExpr.ok && hasDiag("KD6005"), "expression() must fail KD6005")
+
+        let cssJs = "component B(){<style>.x { background: url(javascript:alert(1)); }</style><div>x</div>}"
+        let rcJs = kdmCompile(cssJs.bytes(), "css_js.kdm")
+        check("css-url-js-kd6005", !rcJs.ok && hasDiag("KD6005"), "url(javascript:) must fail KD6005")
+
+        let cssBeh = "component B(){<style>.x { behavior: url(x.htc); }</style><div>x</div>}"
+        let rcBeh = kdmCompile(cssBeh.bytes(), "css_beh.kdm")
+        check("css-behavior-kd6005", !rcBeh.ok && hasDiag("KD6005"), "behavior: must fail KD6005")
+
+        let cssBrace = "component B(){<style>.x { color: red;</style><div>x</div>}"
+        let rcBrace = kdmCompile(cssBrace.bytes(), "css_brace.kdm")
+        check("css-unbalanced-kd6005", !rcBrace.ok && hasDiag("KD6005"), "unbalanced brace must fail KD6005")
+
+        // 7. Security & diagnostic catalog KD6000-KD6010 + line:col accuracy.
+        let d6000 = "component A(){<div>x</div>}\\ncomponent A(){<div>y</div>}"
+        let rd0 = kdmCompile(d6000.bytes(), "dup.kdm")
+        check("kd6000-dup-line2", !rd0.ok && hasDiag("KD6000") && diagLineFor("KD6000") == 2, "duplicate component on line 2")
+
+        let d6001 = "component A(){\\n  <button onclick=\\"alert(1)\\">Go</button>\\n}"
+        let rd1 = kdmCompile(d6001.bytes(), "ev.kdm")
+        check("kd6001-raw-on-line2", !rd1.ok && hasDiag("KD6001") && diagLineFor("KD6001") == 2, "raw onclick on line 2")
+
+        let d6002 = "component A(){<script>x()</script>}"
+        let rd2 = kdmCompile(d6002.bytes(), "scr.kdm")
+        check("kd6002-script", !rd2.ok && hasDiag("KD6002"), "script tag forbidden")
+
+        let d6003a = "component A(){<a href=\\"javascript:alert(1)\\">x</a>}"
+        let rd3a = kdmCompile(d6003a.bytes(), "url1.kdm")
+        check("kd6003-js-href", !rd3a.ok && hasDiag("KD6003"), "javascript: href forbidden")
+
+        let d6003b = "component A(){<img src=\\"data:text/html,<x>\\" alt=\\"x\\" />}"
+        let rd3b = kdmCompile(d6003b.bytes(), "url2.kdm")
+        check("kd6003-data-html-src", !rd3b.ok && hasDiag("KD6003"), "data:text/html src forbidden")
+
+        let d6004 = "component A(xs: []str){<img src=\\"/a.png\\" /><button></button>@for x in xs {<li>{x}</li>}}"
+        let rd4 = kdmCompile(d6004.bytes(), "a11y.kdm")
+        check("kd6004-warns-only", rd4.ok && rd4.warn_count == 3 && hasDiag("KD6004"), "expected 3 KD6004 warnings and ok=true")
+
+        let d6006a = "component A(){<button @click={inc}>+</button>}"
+        let rd6a = kdmCompile(d6006a.bytes(), "ev_no_island.kdm")
+        check("kd6006-event-outside-island", !rd6a.ok && hasDiag("KD6006"), "@click outside @island fails KD6006")
+
+        let d6006b = "@island component A(){<div>x</div>}"
+        let rd6b = kdmCompile(d6006b.bytes(), "island_no_cap.kdm")
+        check("kd6006-island-missing-cap", !rd6b.ok && hasDiag("KD6006"), "@island without uses fails KD6006")
+
+        let d6007 = \"\"\"
+            @island component Loop() uses /dom/loop:rw {
+                signal s: i64 = 0
+                derived a: i64 = b + 1
+                derived b: i64 = a + 1
+                <div>{a}</div>
+            }
+            \"\"\"
+        let rd7 = kdmCompile(d6007.bytes(), "cycle.kdm")
+        check("kd6007-derived-cycle", !rd7.ok && hasDiag("KD6007"), "cyclic derived fails KD6007")
+
+        let d6009 = "import \\"\\"\\ncomponent A(){<div>x</div>}"
+        let rd9 = kdmCompile(d6009.bytes(), "imp.kdm")
+        check("kd6009-empty-import", !rd9.ok && hasDiag("KD6009"), "empty import fails KD6009")
+
+        let d6010a = "component Card(title: str){<p>{title}</p>}\\ncomponent P(){<Card />}"
+        let rd10a = kdmCompile(d6010a.bytes(), "prop_miss.kdm")
+        check("kd6010-missing-prop", !rd10a.ok && hasDiag("KD6010"), "missing required prop fails KD6010")
+
+        let d6010b = "component Card(title: str){<p>{title}</p>}\\ncomponent P(){<Card title=\\"ok\\" bogus=\\"x\\" />}"
+        let rd10b = kdmCompile(d6010b.bytes(), "prop_unk.kdm")
+        check("kd6010-unknown-prop", !rd10b.ok && hasDiag("KD6010"), "unknown prop fails KD6010")
+
+        // 8. Check @island emits data-kdm-island, data-kdm-props, data-kdm-on-click.
+        let islandOk = \"\"\"
+            @island component Counter(initial: i64) uses /dom/count:rw {
+                signal count: i64 = initial
+                derived doubled: i64 = count * 2
+                func inc() {
+                    count = count + 1
+                }
+                <div class="ctr">
+                    <span>{doubled}</span>
+                    <button type="button" @click={inc}>+</button>
+                </div>
+            }
+            \"\"\"
+        let ri = kdmCompile(islandOk.bytes(), "counter.kdm")
+        let ei = emittedStr(ri)
+        check("island-ok", ri.ok && ri.island_count == 1, "island should compile")
+        check("island-marker", str.contains(ei, "data-kdm-island=") && str.contains(ei, "Counter"), "missing data-kdm-island")
+        check("island-props", str.contains(ei, "data-kdm-props=") && str.contains(ei, "initial"), "missing data-kdm-props")
+        check("island-on-click", str.contains(ei, "data-kdm-on-click=") && str.contains(ei, "inc"), "missing data-kdm-on-click")
+
+        // 9. Compile all 14 existing repository .kdm files!
+        testRepoFile("examples/app.kdm")
+        testRepoFile("examples/verified_checkout.kdm")
+        testRepoFile("examples/fullstack_kdm/404.kdm")
+        testRepoFile("examples/fullstack_kdm/checkout.kdm")
+        testRepoFile("examples/fullstack_kdm/index.kdm")
+        testRepoFile("examples/fullstack_kdm/layout.kdm")
+        testRepoFile("examples/fullstack_kdm/products/[id].kdm")
+        testRepoFile("examples/kuda_board/components/task_card.kdm")
+        testRepoFile("examples/kuda_board/index.kdm")
+        testRepoFile("examples/kuda_board/layout.kdm")
+        testRepoFile("examples/kuda_board/stats.kdm")
+        testRepoFile("examples/kuda_board/tasks/[id].kdm")
+        testRepoFile("kdm/testdata/ui/tokens.kdm")
+        testRepoFile("site/pages/views.kdm")
+
+        // 10. Emit a real multi-component .kdm page for compile+execute roundtrip!
+        let rtSrc = \"\"\"
+            pkg main
+
+            component Layout(title: str) {
+                <main><h1>{title}</h1><div class="act"><Slot name="actions" /></div><section><Slot /></section></main>
+            }
+
+            component Card(title: str, count: i64, active: bool, href: str, note: ?str) {
+                <article class="card" class:active={active} hidden={!active}>
+                    <a href={href}>{title}</a>
+                    <strong>{count + 1}</strong>
+                    <em>{note ?? "none"}</em>
+                    @if count > 2 {
+                        <span>many</span>
+                    } @else if count == 2 {
+                        <span>two</span>
+                    } @else {
+                        <span>few</span>
+                    }
+                    <span>{@html("<b>raw</b>")}</span>
+                </article>
+            }
+
+            component Page(title: str, items: []str, evil: str) {
+                <Layout title={title}>
+                    <button slot="actions" type="button">Save</button>
+                    <Fragment>
+                        <ul>
+                            @for i, item in items key={i} {
+                                <li>{i}:{item}</li>
+                            }
+                        </ul>
+                        @let label = "ok"
+                        <p>{label}</p>
+                        <Card title={evil} count={2} active={true} href="javascript:alert(1)" note={none} />
+                        <Card title="Safe" count={1} active={false} href="/docs" note={some("hi")} />
+                    </Fragment>
+                </Layout>
+            }
+            \"\"\"
+        let rr = kdmCompile(rtSrc.bytes(), "roundtrip.kdm")
+        if !rr.ok {
+            dumpDiags()
+        }
+        check("roundtrip-emit-ok", rr.ok, "roundtrip .kdm emit failed")
+        writeOut(cat(outDir, "/rt_views.kd"), kdmOutBuf[0..rr.out_len])
+
+        println("SUMMARY pass={} fail={}", passCount, failCount)
+        if failCount > 0 {
+            return 1
+        }
+        return 0
+    }
+    """
+
+const rtMainSrc = """
+    pkg main
+
+    func main() -> i32 uses /io/stdout:wo {
+        var out: [8192]u8
+        let items: [2]str = ["a<1>", "b"]
+        let n = RenderPage(out[..], b"", b"", "M31 <Lab>", items[..], "<script>x</script>")
+        println("{}", out[0..n].as_str())
+        return 0
+    }
+    """
+
+var runBuf: [262144]u8
+
+var runLen: usize
+
+var strPool: [8192]u8
+
+var strUsed: usize = 0
+
+func cat(a: str, b: str) -> str {
+    let start = strUsed
+    assert(a.len + b.len <= strPool.len - strUsed)
+    for i, c in a {
+        strPool[start + i] = c
+    }
+    for i, c in b {
+        strPool[start + a.len + i] = c
+    }
+    strUsed = start + a.len + b.len
+    return strPool[start..strUsed].as_str()
+}
+
+func runCmd(bin: str, args: []str) -> i32 uses /proc:exec {
+    runLen = 0
+    let r = proc.run(bin, args, b"", runBuf[..], &mut runLen, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("usage: test_kudac_markup <compiler-bin>")
+        return 2
+    }
+    let compiler = os.argv(1)
+    let dir = "/tmp/kuda-markup-test"
+    let rmArgs: [3]str = ["-rf", "--", dir]
+    let _ = runCmd("/bin/rm", rmArgs)
+    let mkArgs: [3]str = ["-p", "--", dir]
+    if runCmd("/bin/mkdir", mkArgs) != 0 {
+        eprintln("mkdir failed")
+        return 1
+    }
+    let driverPath = cat(dir, "/driver.kd")
+    let markupCopy = cat(dir, "/markup.kd")
+    let harnessBin = cat(dir, "/harness")
+    // Copy markup.kd into isolated harness directory so it compiles standalone.
+    let cpArgs: [3]str = ["--", "kudac/standalone/markup.kd", markupCopy]
+    if runCmd("/bin/cp", cpArgs) != 0 {
+        eprintln("cp markup.kd failed")
+        return 1
+    }
+    if fs.write_file(driverPath, driverSrc.bytes()).err != 0 {
+        eprintln("write driver failed")
+        return 1
+    }
+    let buildArgs: [4]str = ["build", "-o", harnessBin, dir]
+    let brc = runCmd(compiler, buildArgs)
+    if brc != 0 {
+        eprintln("FAIL build harness (rc={}):\n{}", brc, runBuf[0..runLen].as_str())
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    let hArgs: [1]str = [dir]
+    let hrc = runCmd(harnessBin, hArgs)
+    print("{}", runBuf[0..runLen].as_str())
+    if hrc != 0 {
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    // Typecheck emitted stream component file.
+    let streamFile = cat(dir, "/stream_out.kd")
+    let scArgs: [2]str = ["check", streamFile]
+    let src = runCmd(compiler, scArgs)
+    if src != 0 {
+        println("FAIL stream-kuda-check (rc={}):\n{}", src, runBuf[0..runLen].as_str())
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    println("PASS stream-kuda-check")
+    // Compile and execute roundtrip emitted .kd page!
+    let rtDir = cat(dir, "/rt")
+    let mkRt: [3]str = ["-p", "--", rtDir]
+    if runCmd("/bin/mkdir", mkRt) != 0 {
+        eprintln("mkdir rt failed")
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    let cpRt: [3]str = ["--", cat(dir, "/rt_views.kd"), cat(rtDir, "/views.kd")]
+    if runCmd("/bin/cp", cpRt) != 0 {
+        eprintln("cp rt_views failed")
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    if fs.write_file(cat(rtDir, "/main.kd"), rtMainSrc.bytes()).err != 0 {
+        eprintln("write rt main failed")
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    let rtBin = cat(dir, "/rt_bin")
+    let rtbArgs: [4]str = ["build", "-o", rtBin, rtDir]
+    let rtb = runCmd(compiler, rtbArgs)
+    if rtb != 0 {
+        println("FAIL roundtrip-build (rc={}):\n{}", rtb, runBuf[0..runLen].as_str())
+        let _ = runCmd("/bin/rm", rmArgs)
+        return 1
+    }
+    let emptyArgs: [0]str = []
+    let rtr = runCmd(rtBin, emptyArgs)
+    let html = runBuf[0..runLen].as_str()
+    var rtOk = rtr == 0
+    rtOk = rtOk && str.contains(html, "<h1>M31 &lt;Lab&gt;</h1>")
+    rtOk = rtOk && str.contains(html, "<div class=\"act\"><button type=\"button\">Save</button></div>")
+    rtOk = rtOk && str.contains(html, "<li>0:a&lt;1&gt;</li>")
+    rtOk = rtOk && str.contains(html, "<li>1:b</li>")
+    rtOk = rtOk && str.contains(html, "<p>ok</p>")
+    rtOk = rtOk && str.contains(html, "class=\"card active\"")
+    rtOk = rtOk && !str.contains(html, "javascript:")
+    rtOk = rtOk && str.contains(html, "&lt;script&gt;x&lt;/script&gt;")
+    rtOk = rtOk && str.contains(html, "<strong>3</strong>")
+    rtOk = rtOk && str.contains(html, "<em>none</em>")
+    rtOk = rtOk && str.contains(html, "<span>two</span>")
+    rtOk = rtOk && str.contains(html, "<span><b>raw</b></span>")
+    rtOk = rtOk && str.contains(html, " hidden")
+    rtOk = rtOk && str.contains(html, "href=\"/docs\"")
+    rtOk = rtOk && str.contains(html, "<em>hi</em>")
+    rtOk = rtOk && str.contains(html, "<span>few</span>")
+    let _ = runCmd("/bin/rm", rmArgs)
+    if !rtOk {
+        println("FAIL roundtrip-html:\n{}", html)
+        return 1
+    }
+    println("PASS roundtrip-execute")
+    return 0
+}

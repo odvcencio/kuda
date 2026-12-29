@@ -1,18 +1,70 @@
 # Kuda Markup (`.kdm`)
 
-Kuda Markup is a language for web pages: HTML with components, loops and small interactive parts. **The `kuda` compiler does not build `.kdm` files.** This page shows how to write the same page in Kuda, and then explains the language, so that you can read and port the `.kdm` files in the repository.
+Kuda Markup (`.kdm`) compiles HTML-like components, control flow, slots, scoped `<style>` blocks, and capability-gated `@island` components directly into zero-dependency Kuda code via `kudac/standalone/markup.kd`. All compiler tables live in static `.bss` storage with zero heap allocation and emit `KD6000`–`KD6010` diagnostics with `path:line:col` locations.
 
-No `kuda` command reads a `.kdm` file. For example, `kuda web-build app.kdm -o dist` prints:
+## Packages, imports, and limits
 
-```text
-kuda web-build: KD2415 not supported by the native compiler yet: .kdm component app.kdm
-```
+- Optional `pkg name` or `package name` declaration (defaults to `main`).
+- Single, aliased, and grouped top-level imports: `import std.math`, `import std.math as numeric`, `import ui "site/ui"`, `import ( ... )`, and relative `.kd`/`.kdm` imports (`import "./model.kd"`).
+- Up to `128` components per file, `24` props per component, and a `1 MiB` emitted Kuda buffer.
+- Arbitrary Kuda prop types: `str`, `[]u8`, `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `isize`, `f32`, `f64`, `&T`, `[]T`, `[N]T`, `?T`, structs, and enums.
 
-The compiler that built `.kdm` is the Go-based compiler. It is retired. Its source is at the git tag `bootstrap-go-archive`, and its last release is v0.15.1.
+## Dual rendering (buffer and streaming)
 
-## Write the page in Kuda
+- **`component Name(props...)`** emits a zero-dependency buffer renderer:
+  `func RenderName(mut kdmOut: []mut u8, kdmSlot: []u8, kdmAttrs: []u8, ...) -> usize`
+  Files without stream components emit **no** `std.http` import.
+- **`stream component Name(props...)`** (and **`@stream component Name(props...)`**) emits a streaming renderer using `std.http.ChunkWriter`:
+  `func WriteName(kdmW: &mut kdmHttp.ChunkWriter, kdmSlot: []u8, ...) uses /net:rw`
+  Streaming components call nested stream children directly with `WriteChild(kdmW, ...)` and render nested buffer children into a small bounded stack buffer before writing to `kdmW`.
 
-A component becomes a function that writes to an `http.ChunkWriter`. `WriteStr` writes your own markup. `WriteEsc` escapes a value, so text from a user cannot become HTML.
+## Expressions, attributes, and escaping
+
+- `{expr}` auto-escapes `str` and `[]u8` values with `kdmWeb.Escaped` (`x.web`) in buffer components and `kdmW.WriteEsc` in stream components.
+- URL attributes (`href`, `src`, `action`, `poster`, `formaction`, `xlink:href`) are statically checked at compile time (`KD6003`) and fail-closed validated at runtime with `kdmWeb.SafeHref` for dynamic expressions.
+- `@html(expr)` and `{@html(expr)}` emit caller-trusted raw bytes without escaping.
+- `a ?? b` lowers to `.has_val` / `.val` null-coalescing.
+- Boolean attributes (`disabled`, `checked`, `selected`, `hidden`, `open`, `required`, etc.) are omitted when false.
+- `class:name={cond}` merges conditional class toggles onto the element's `class="..."` attribute.
+
+## Control flow, slots, and composition
+
+Both unparenthesized and parenthesized forms are supported:
+
+- `@if cond { ... } @else if cond { ... } @else { ... }`
+- `@for item in items key={expr} { ... }` and `@for i, item in items key={expr} { ... }` (missing `key={...}` emits warning `KD6004`)
+- `@match expr { Pat(x) => { ... }, _ => { ... } }`
+- `@let name = expr` and `@let name: Type = expr`
+- Self-closing `<Card ... />` and block-children `<Layout title="Writing">...</Layout>` (inner children flow into `kdmSlot`).
+- `<Slot />` (default) and `<Slot name="actions" />` (named slot, targeted by `slot="actions"` on direct child elements).
+- `<Fragment>...</Fragment>` emits children directly with no wrapper tag.
+- Cross-package components `<ui.Card ... />` emit `ui.RenderCard(...)`.
+
+## `@island`, safe `<svg>`, and scoped `<style>`
+
+- `@island component Counter(initial: i64) uses /dom/count:rw { ... }` supports `signal`, `derived`, formal contract annotations (`@invariant`, `@eventually`, `@fair`, `@requires`, `@ensures`), handlers (`func`), and typed `@click={handler}`, `@input={handler}`, `@submit={handler}` bindings. It emits `data-kdm-island`, `data-kdm-props`, and `data-kdm-on-*` attributes on the rendered HTML.
+- Inline `<svg>` elements are restricted to a safe SVG tag allowlist; `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, and disallowed SVG tags fail with `KD6002`.
+- Scoped `<style>` blocks allow CSS custom properties (`--*`, `var(--*)`) and `@media`, `@layer`, `@keyframes`, `@supports`, and `@container`, while rejecting `@import`, `expression(`, `behavior:`, unsafe `url(javascript:...)` / `url(vbscript:...)` / `url(data:text/html...)`, and unbalanced braces (`KD6005`).
+
+## Diagnostics (`KD6000`–`KD6010`)
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `KD6000` | error | Syntax error, unclosed tag, duplicate component, or exceeded file limit |
+| `KD6001` | error | Raw inline `on*` event attribute forbidden |
+| `KD6002` | error | Dangerous raw HTML or disallowed inline `<svg>` tag |
+| `KD6003` | error | Unsafe URL scheme in URL attribute |
+| `KD6004` | warning | Missing `<img alt>`, empty `<button>` without `aria-label`, or `@for` missing `key={...}` |
+| `KD6005` | error | Unsafe or malformed CSS in `<style>` |
+| `KD6006` | error | `@island` missing `uses /dom/...` capability or `@click`/`@input`/`@submit` outside `@island` |
+| `KD6007` | error | Cyclic reactive `derived` dependency graph |
+| `KD6008` | error | Component formal verification failure |
+| `KD6009` | error | Invalid or malformed import |
+| `KD6010` | error | Missing required or unknown child component prop |
+
+## Manual Kuda equivalent
+
+For pages written directly in Kuda without `.kdm`, a component maps to a function taking `w: &mut http.ChunkWriter`:
 
 ```kuda
 pkg main
@@ -110,7 +162,7 @@ Save it as `page.kd`, run `kuda run page.kd` and open <http://127.0.0.1:8080/>. 
 | `site/pages/views.kdm` | The components of the Kuda website |
 | `kdm/testdata/ui/tokens.kdm` | A file with shared styles |
 
-The rest of this page describes the language as the Go-based compiler read it. Nothing in this repository runs it.
+The sections below summarize the `.kdm` syntax used across those repository examples.
 
 ## Components
 
