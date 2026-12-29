@@ -23,6 +23,7 @@ To look something up:
 | `std.cbor` | Reads and writes CBOR in its deterministic form |
 | `std.base64` | Encodes and decodes Base64, with the usual alphabet or the one for addresses |
 | `std.hex` | Encodes, decodes and validates hexadecimal strings |
+| `std.uuid` | Generates, formats, parses and validates RFC 4122 UUID v4 values |
 | `std.wire` | Reads and writes binary integers and variable-length numbers, and checks CRC-32 |
 
 ### Collections, numbers and time
