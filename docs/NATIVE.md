@@ -1033,9 +1033,9 @@ C23 is the default. None of these steps invokes an external toolchain.
 
 WebAssembly kernels accept record parameters of type `&T` and `&mut T`.
 Each takes one `i32` byte offset into linear memory. Only `&mut T` permits
-writes. The caller owns the storage, so even a record larger than 64 KiB
+writes. The caller owns the storage, so even a record larger than the stack
 can be passed without copying it into the callee's frame. Hosts must
-reserve page zero for the stack, avoid module globals and grow memory
+reserve the full shadow stack, avoid module globals and grow memory
 as needed. A record outside the current memory traps on entry.
 Scalar references and reference returns remain unsupported.
 
