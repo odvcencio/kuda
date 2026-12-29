@@ -707,6 +707,11 @@ residual, vertex count, positive inner width and output width. Launch
 `ceil(vertices / 128)` by output width blocks of 128 threads. The dot
 product rounds each multiplication and addition separately.
 
+## Compile GPU kernels directly
+
+Use `kuda build --target=ptx maps.kd maps.ptx` for pointwise arithmetic
+on equal-length float slices. See [the launch arguments and a residual add](../kudac/standalone/README.md#compile-arithmetic-for-nvidia-gpus).
+
 ## Rebuild the standalone Linux compiler
 
 The [Linux amd64 and arm64 preview](../kudac/standalone/README.md) includes a

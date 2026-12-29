@@ -1,0 +1,222 @@
+pkg kudac
+
+// Lower pointwise kernels directly from the checked syntax tree. General
+// MIR lowering does not retain par for. Reject every other loop shape
+// before publishing an image, including a sequential for with the same body.
+// The host passes one device address per slice and a shared u32 length.
+var kp_len: u32
+
+var kp_arg: [16]u32
+
+var kp_count: u32
+
+var kp_out: u32
+
+var kp_lane: u32
+
+func kp_put(s: str) {
+    if kp_len > IR_OUT_CAP || s.len > ((IR_OUT_CAP - kp_len) as usize) {
+        kp_len = IR_OUT_CAP + 1
+        return
+    }
+    for i in 0..s.len {
+        ir_out_buf[kp_len] = s[i]
+        kp_len += 1
+    }
+}
+
+// All register and parameter numbers fit in two digits.
+func kp_id(prefix: str, id: u32) {
+    kp_put(prefix)
+    let digits = "0123456789"
+    if id >= 10 {
+        let hi = (id / 10) as usize
+        kp_put(str.slice(digits, hi, hi + 1))
+    }
+    let lo = (id % 10) as usize
+    kp_put(str.slice(digits, lo, lo + 1))
+}
+
+func kp_slot(src: []u8, n: u32) -> u32 {
+    let name = fl_text(src, n)
+    for i in 0..kp_count {
+        if fl_text(src, kp_arg[i]) == name {
+            return i
+        }
+    }
+    return IR_NONE
+}
+
+func kp_parameters(src: []u8, params: u32) -> bool {
+    kp_count = 0
+    kp_out = IR_NONE
+    var p = lw_first[params]
+    while p != 0 {
+        if fl_sym(p) == g_sym_param {
+            let name = lw_first[p]
+            let ty = lw_last[p]
+            if kp_count >= 16 || fl_sym(name) != g_sym_identifier || kp_slot(src, name) != IR_NONE || fl_sym(ty) != lw_s_slice_type || !lw_eq(src, lw_last[ty], "f32") {
+                return false
+            }
+            if lw_after(src, ty, "mut") != 0 {
+                if kp_out != IR_NONE {
+                    return false
+                }
+                kp_out = kp_count
+            }
+            kp_arg[kp_count] = name
+            kp_count += 1
+        }
+        p = lw_next[p]
+    }
+    return kp_out != IR_NONE
+}
+
+// A lane may read and write only its own element. The mutable slice
+// can also be an operand, e.g. for an in-place residual update.
+func kp_index(src: []u8, n: u32) -> u32 {
+    if fl_sym(n) != lw_s_index_expr || fl_sym(lw_first[n]) != g_sym_identifier {
+        return IR_NONE
+    }
+    let idx = lw_next[lw_next[lw_first[n]]]
+    if fl_sym(idx) != g_sym_identifier || fl_text(src, idx) != fl_text(src, kp_lane) {
+        return IR_NONE
+    }
+    return kp_slot(src, lw_first[n])
+}
+
+func kp_expr(src: []u8, n: u32, reg: u32, depth: u32) -> bool {
+    if depth >= 32 {
+        return false
+    }
+    let kind = fl_sym(n)
+    if kind == lw_s_paren_expr {
+        return kp_expr(src, lw_next[lw_first[n]], reg, depth + 1)
+    }
+    if kind == lw_s_index_expr {
+        let slot = kp_index(src, n)
+        if slot == IR_NONE {
+            return false
+        }
+        kp_id("    ld.global.f32 %v", reg)
+        kp_id(", [%addr", slot)
+        kp_put("];\n")
+        return true
+    }
+    if kind != lw_s_binary_expr {
+        return false
+    }
+    let lhs = lw_first[n]
+    let op = fl_text(src, lw_next[lhs])
+    if !kp_expr(src, lhs, reg, depth + 1) || !kp_expr(src, lw_last[n], reg + 1, depth + 1) {
+        return false
+    }
+    // Explicit rounding preserves the expression tree across ptxas.
+    if op == "+" {
+        kp_put("    add")
+    } else if op == "-" {
+        kp_put("    sub")
+    } else if op == "*" {
+        kp_put("    mul")
+    } else if op == "/" {
+        kp_put("    div")
+    } else {
+        return false
+    }
+    kp_id(".rn.f32 %v", reg)
+    kp_id(", %v", reg)
+    kp_id(", %v", reg + 1)
+    kp_put(";\n")
+    return true
+}
+
+func kp_only(block: u32, kind: u32) -> u32 {
+    let body = lw_next[lw_first[block]]
+    if fl_sym(block) != g_sym_block || fl_sym(body) != kind || lw_next[body] != lw_last[block] {
+        return 0
+    }
+    return body
+}
+
+func kp_body(src: []u8, block: u32, par_sym: u32) -> u32 {
+    let parallel = kp_only(block, par_sym)
+    let loop = lw_last[parallel]
+    if parallel == 0 || fl_sym(loop) != lw_s_for_stmt {
+        return 0
+    }
+    kp_lane = lw_next[lw_first[loop]]
+    if fl_sym(kp_lane) != g_sym_identifier || kp_slot(src, kp_lane) != IR_NONE || !lw_eq(src, lw_next[kp_lane], "in") {
+        return 0
+    }
+    let start = lw_next[lw_next[kp_lane]]
+    let end = lw_next[lw_next[start]]
+    if !lw_eq(src, start, "0") || !lw_eq(src, lw_next[start], "..") || fl_sym(end) != lw_s_field_expr || !lw_eq(src, lw_last[end], "len") || kp_slot(src, lw_first[end]) != kp_out {
+        return 0
+    }
+    let store = kp_only(lw_next[end], lw_s_assign_stmt)
+    if store == 0 || kp_index(src, lw_first[store]) != kp_out {
+        return 0
+    }
+    return lw_after(src, store, "=")
+}
+
+func kp_entry(name: str) {
+    kp_put("\n.visible .entry ")
+    kp_put(name)
+    kp_put("(\n")
+    for i in 0..kp_count {
+        kp_id("    .param .u64 ptr", i)
+        kp_put(",\n")
+    }
+    kp_put("    .param .u32 elements\n)\n{\n")
+    kp_put("    .reg .pred %done;\n    .reg .u32 %n, %block, %width, %thread;\n")
+    kp_put("    .reg .u64 %i, %size, %offset, %addr<16>;\n    .reg .f32 %v<32>;\n")
+    kp_put("    ld.param.u32 %n, [elements];\n    cvt.u64.u32 %size, %n;\n")
+    kp_put("    mov.u32 %block, %ctaid.x;\n    mov.u32 %width, %ntid.x;\n    mov.u32 %thread, %tid.x;\n")
+    kp_put("    cvt.u64.u32 %i, %thread;\n    mad.wide.u32 %i, %block, %width, %i;\n")
+    kp_put("    setp.ge.u64 %done, %i, %size;\n    @%done ret;\n    shl.b64 %offset, %i, 2;\n")
+    for i in 0..kp_count {
+        kp_id("    ld.param.u64 %addr", i)
+        kp_id(", [ptr", i)
+        kp_put("];\n")
+        kp_id("    add.u64 %addr", i)
+        kp_id(", %addr", i)
+        kp_put(", %offset;\n")
+    }
+}
+
+func ptx_emit_module(blob: []u8, src: []u8) -> u32 {
+    if g_ast_decl_count == 0 || g_ast_attr_count != 0 {
+        return 0
+    }
+    lw_init_syms(blob)
+    let par_sym = ast_find_sym(blob, "par_for_stmt")
+    kp_len = 0
+    kp_put(".version 6.5\n.target sm_75\n.address_size 64\n")
+    for di in 0..g_ast_decl_count {
+        if ast_kind[di] != AST_DECL_FN || !ast_index_visible(di, sema_compute_cst_decl_start(di)) {
+            return 0
+        }
+        let fn = ast_cst_node[di]
+        let name = lw_next[lw_first[fn]]
+        let params = lw_next[name]
+        let block = lw_next[params]
+        if fl_sym(name) != g_sym_identifier || fl_sym(params) != g_sym_param_list || block != lw_last[fn] || !kp_parameters(src, params) {
+            return 0
+        }
+        let expr = kp_body(src, block, par_sym)
+        if expr == 0 {
+            return 0
+        }
+        kp_entry(fl_text(src, name))
+        if !kp_expr(src, expr, 0, 0) {
+            return 0
+        }
+        kp_id("    st.global.f32 [%addr", kp_out)
+        kp_put("], %v0;\n    ret;\n}\n")
+        if kp_len > IR_OUT_CAP {
+            return 0
+        }
+    }
+    return kp_len
+}

@@ -56,6 +56,39 @@ then start it by its own path: this program does not start it for you
 it, because this compiler has no cache. The flag lets one script serve both
 compilers.
 
+## Compile arithmetic for NVIDIA GPUs
+
+Run `kuda build --target=ptx maps.kd maps.ptx`. The compiler emits PTX 6.5
+for `sm_75` and later. You can build the file on a machine without CUDA.
+A host program loads the image through the CUDA driver.
+
+```kuda
+pkg maps
+
+func residual(dst: []mut f32, delta: []f32) {
+    par for i in 0..dst.len {
+        dst[i] = dst[i] + delta[i]
+    }
+}
+```
+
+Each function becomes an entry with the same name. Pass one 64-bit device
+pointer per slice in declaration order, followed by **one** unsigned 32-bit
+element count shared by every slice. For `residual`, pass `dst`, `delta` and
+the count. Provide disjoint buffers of that length, aligned to four bytes.
+Launch a one-dimensional grid with enough threads to cover the count.
+Extra threads exit before loading data. Skip the launch for zero elements.
+
+Use one to sixteen `f32` slices with exactly one mutable slice. Each function
+must contain one `par for` from zero up to the mutable slice's exclusive
+length and one assignment to its current element. The expression may read
+the same index of any slice, including the destination. Combine those reads
+with parentheses and `+`, `-`, `*` or `/`. Operators round individually to
+nearest, ties to even. Expressions can have up to 32 levels, including
+parentheses and the leaf read. Other statements, attributes, types and
+index expressions fail the build. A failed build preserves the previous
+output even when earlier functions compiled successfully.
+
 ## Build a program again
 
 `kuda build -o app` replaces `app` if it exists. The compiler writes the new
