@@ -172,10 +172,18 @@ only files named by the graph. Use little-endian binary blocks.
 | `vertices.bin` | Eight `f32` values per vertex for position, normal and UV. Omit it if a compute pass supplies every vertex buffer. |
 | `indices.bin` | Three `u32` indices per triangle for indexed draws |
 | `<name>.bin` | A required block for each `upload`. An optional override for a uniform, history or feedback buffer. Each block has the declared byte size. |
+| `<texture>.bin` | One file per external texture. A `u32` width and a `u32` height precede the tightly packed rows, starting at the top left. Both dimensions must be in 1..2048. |
 
 A render uniform starts with identity transforms and the shader defaults
 unless you supply an override. The page keeps storage and feedback on
-the GPU. This target currently rejects external textures.
+the GPU.
+
+For an external texture, use the graph's declared format. Both
+`rgba8unorm` and `rgba8unorm-srgb` take four bytes per texel.
+`rgba16float` takes four little-endian half floats. A `depth32float`
+texel is one finite `f32` from 0 to 1. The player uploads color maps
+once. A Selena pass copies each imported depth map from an unfiltered
+`r32float` texture into a depth attachment before the first frame.
 
 ### Animate a view
 

@@ -88,6 +88,62 @@ func attachment(s: browser.Value, item: browser.Value) -> browser.Value {
     return browser.Object.{ texture: tex, view: tex.createView(), fixed: !!item.width }
 }
 
+// An imported depth32float texture is not a WebGPU copy destination.
+// Load its r32float staging map in a one-time Selena depth pass. Queue
+// ordering makes the result visible to both compute and render stages.
+func depthMap(s: browser.Value, item: browser.Value, src: browser.Value) -> browser.Value {
+    let stage = s.importer
+    let device = s.device
+    let dest = attachment(s, browser.Object.{ name: item.name, format: item.format, width: src.width, height: src.height })
+    let entries = browser.Array(browser.Object.{ binding: 0, resource: browser.Object.{ buffer: stage.uniform } }, browser.Object.{ binding: 1, resource: src.createView() })
+    let bindings = device.createBindGroup(browser.Object.{ layout: stage.layout, entries: entries })
+    let depth = browser.Object.{ view: dest.view, depthLoadOp: "clear", depthClearValue: 1, depthStoreOp: "store" }
+    let encoder = device.createCommandEncoder()
+    let pass = encoder.beginRenderPass(browser.Object.{ label: item.name, colorAttachments: browser.Array(), depthStencilAttachment: depth })
+    pass.setPipeline(stage.pipeline)
+    pass.setBindGroup(0, bindings)
+    pass.draw(3)
+    pass.end()
+    device.queue.submit(browser.Array(encoder.finish()))
+    src.destroy()
+    return dest.view
+}
+
+func uploadTextures(s: browser.Value) {
+    let env = browser.Global()
+    let usage = env.GPUTextureUsage
+    s.plan.textures.forEach(|item: browser.Value| {
+        if !item.external {
+            return
+        }
+        let data = unpack("texture-" + item.name)
+        let header = browser.New(env.DataView, data.buffer, data.byteOffset, 8)
+        let w = header.getUint32(0, true)
+        let h = header.getUint32(4, true)
+        var format = item.format
+        if format == "depth32float" {
+            format = "r32float"
+        }
+        let extent = browser.Array(w, h)
+        let spec = browser.Object.{ label: item.name, size: extent, format: format, usage: usage.TEXTURE_BINDING + usage.COPY_DST }
+        let texture = s.device.createTexture(spec)
+        let layout = browser.Object.{ offset: 8, bytesPerRow: (data.length - 8) / h }
+        s.device.queue.writeTexture(browser.Object.{ texture: texture }, data, layout, extent)
+        if item.format == "depth32float" {
+            s.views.set(item.name, depthMap(s, item, texture))
+        } else {
+            s.views.set(item.name, texture.createView())
+        }
+        if item.repeat {
+            s.samplers.set(item.name, s.repeat)
+        }
+    })
+    if s.importer {
+        s.importer.uniform.destroy()
+        s.importer = null
+    }
+}
+
 // Two logical targets with non-overlapping lifetimes can own the same slot.
 // On resize, retain fixed shadow and HDR targets, even when the surface changes.
 func targets(s: browser.Value) -> bool {
@@ -107,7 +163,7 @@ func targets(s: browser.Value) -> bool {
         }
     })
     s.plan.textures.forEach(|item: browser.Value| {
-        if (item.name != "swapchain") {
+        if item.name != "swapchain" && !item.external {
             if !s.slots[item.physical] {
                 s.slots[item.physical] = attachment(s, item)
                 changed = true
@@ -182,7 +238,7 @@ func colorTarget(format: str, mode: str) -> browser.Value {
 func compile(s: browser.Value, step: browser.Value) -> browser.Value {
     let env = browser.Global()
     let p = step.spec
-    let shader = s.shaders.get(p.shader)
+    let shader = step.source || s.shaders.get(p.shader)
     var stage = shader.render
     var visibility = env.GPUShaderStage.VERTEX + env.GPUShaderStage.FRAGMENT
     if p.kind == "compute" {
@@ -215,7 +271,7 @@ func compile(s: browser.Value, step: browser.Value) -> browser.Value {
     if p.depth {
         step.draw.depthStencilFormat = "depth32float"
         var compare = "always"
-        if stage.depthTest {
+        if stage.depthTest && !step.imported {
             compare = "less-equal"
         }
         desc.depthStencil = browser.Object.{ format: "depth32float", depthWriteEnabled: stage.depthWrite, depthCompare: compare }
@@ -329,6 +385,16 @@ func pipelines(s: browser.Value) -> browser.Value {
     let env = browser.Global()
     let byId = browser.New(env.Map)
     let jobs = browser.Array()
+    if element("depth-import") {
+        let source = descriptor("depth-import")
+        let p = browser.Object.{ name: "Depth import", kind: "render", colors: browser.Array(), depth: true }
+        let stage = browser.Object.{ spec: p, source: source, imported: true }
+        stage.uniform = allocate(s, p.name, env.GPUBufferUsage.UNIFORM, source.layout.uniformBlock.size, null)
+        s.importer = stage
+        jobs.push(compile(s, stage).then(|pipeline: browser.Value| {
+            stage.pipeline = pipeline
+        }))
+    }
     if element("draw-guard") {
         let source = s.device.createShaderModule(browser.Object.{ label: "Selena draw bounds", code: browser.New(env.TextDecoder).decode(unpack("draw-guard")) })
         let stage = browser.Object.{ module: source, entryPoint: "guardDraws" }
@@ -520,7 +586,7 @@ func controls(s: browser.Value) {
         if e.key == " " {
             s.play = !s.play
             playback(s)
-        } else if e.key == "Home" {
+        } else if e.key == "Home" || (e.key == "r" && !e.ctrlKey && !e.metaKey) {
             resetView(s)
         } else if s.motion && e.key == "ArrowLeft" {
             orbit(s, -0.12, 0, 1)
@@ -577,6 +643,7 @@ func ready(s: browser.Value) {
     if s.closed {
         return
     }
+    uploadTextures(s)
     targets(s)
     s.steps.forEach(|step: browser.Value| {
         bindPass(s, step)
