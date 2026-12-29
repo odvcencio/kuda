@@ -179,5 +179,7 @@ Automation lives in `build.kd` and `scripts/*.kd`.
 | Integer suffixes | `var acc: u64 = 0u64; for i in 0usize..4usize { ... }` | `var total: u64 = 0; for i in 0..4 { ... }` (`u64` suffix only above `i64::MAX` or ambiguous shifts) | `stdlib/collections.kd` |
 | Capabilities | Widening `kuda.toml` to `/fs:rw` for an unimported sibling dep | Keep `/fs:ro`; imported-only `KD4202` skips unimported deps | `kudac/standalone/runtime/modules.kd` |
 | Output slices | Allocating or using global scratch for pure transforms | Caller buffer `mut out: []mut u8`, return slice or error union | `stdlib/path.kd`, `x/turboquant.kd` |
+| Text from parts | One call or loop for each part: a digit writer, a `put` helper, `text.FormatU64` and a copy | `format(line[..], "{host}:{port}")`, then `.has_val` or `??` for a buffer that is too small | `stdlib/https.kd`, `stdlib/http.kd` |
+| Failed checks | `assert(ok)` that says nothing about the values | `assert(n == 4, "{n} of 4 rows")`, `panic("{n} is odd")` | `kudac/standalone/README.md` |
 | Overflow / I/O | Silently dropping bytes or ignoring short `write()` | Set `pprofOverflow = true`, refuse corrupt output, unlink partial file, print to stderr | `kudac/standalone/runtime/pprof.kd` |
 | Repo scripts | Adding `run.sh`, `Makefile`, or Go helper tools | `kuda run scripts/*.kd`, `build.kd`, verified by `scripts/check_policy.kd` | `scripts/check_policy.kd` |

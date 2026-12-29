@@ -1,0 +1,289 @@
+pkg main
+
+import kudac
+
+// Fields with a format, format(out, "..."), and the texts of panic and assert.
+// A format is read here, at build time. The program gets one number for it, see
+// runtime/format.kd. "Print values in a text" in README.md has the rules.
+// The bits of that number that this file reads or adds.
+const (
+    PointHow: usize = 0x400000
+    ZeroHow: usize = 0x20000
+    BaseHow: usize = 0x380000
+    SignHow: usize = 0x80000000
+)
+
+// The number for the format in token at.
+func formatOf(at: usize) -> usize {
+    let raw = tokens[at].word.bytes()
+    return kudac.field_format(raw, 0, 0, raw.len as u32) as usize
+}
+
+func formatError(at: usize, rule: str, t: usize) {
+    errorAt(at, join(join("KD2015 the format ", tokens[at].word, rule), ", found ", typeName(t)))
+}
+
+// Refuse a format that does not fit a value of type t.
+func fitFormat(at: usize, how: usize, t: usize) {
+    if (how & PointHow) != 0 && !floating(t) {
+        formatError(at, " gives digits after the point, which only a float has", t)
+    }
+    if (how & BaseHow) != 0 && (floating(t) || view(t) || t == Bool) {
+        formatError(at, " is for whole numbers", t)
+    }
+    if (how & ZeroHow) != 0 && (view(t) || t == Bool) {
+        formatError(at, " puts zeros in front, which only a number takes", t)
+    }
+}
+
+// Print the value of type t that was read last to the descriptor fd, or add it
+// to the text of format, whose state is in the frame at sink. The format of the
+// field is in token at, or at is 0.
+func formatPart(sink: usize, fd: usize, t: usize, at: usize) {
+    var how: usize = 0
+    if at != 0 {
+        how = formatOf(at)
+        fitFormat(at, how, t)
+    }
+    if sink == 0 && how == 0 {
+        printPart(fd, t)
+        return
+    }
+    loadValue(t)
+    if t == Bool {
+        boolText()
+        formatWrite(sink, fd, String, how)
+        return
+    }
+    if block(t) && !view(t) {
+        errorAt(pos - 1, join("KD2015 a value of type ", typeName(t), " cannot be printed"))
+    }
+    if signed(t) {
+        how |= SignHow
+    }
+    formatWrite(sink, fd, t, how)
+}
+
+func formatWrite(sink: usize, fd: usize, t: usize, how: usize) {
+    let p = slot(32)
+    var name = "WholeAs"
+    var end = p - 16
+    if view(t) {
+        storeAt(p - 8, String)
+        name = "TextAs"
+        end = p - 24
+    } else {
+        if floating(t) {
+            if t == F32 {
+                convert(F32, F64)
+            }
+            name = "FloatAs"
+        }
+        save(p - 8)
+    }
+    var to = "print"
+    if sink != 0 {
+        to = "format"
+        addr(sink)
+        place = false
+    } else {
+        imm(fd)
+    }
+    save(p)
+    if sink != 0 && view(t) && how == 0 {
+        rawCall(routine(systemNS, "formatText"), p)
+        return
+    }
+    imm(how)
+    save(end)
+    rawCall(routine(systemNS, join(to, name, "")), p)
+}
+
+// Write the pieces and the fields of the text at pos, up to the end of the
+// arguments. The lexer has put the fields between the pieces of the text. The
+// arguments for {} follow the last piece.
+func textFields(sink: usize, fd: usize, at: usize) {
+    let first = pos
+    var text = pos
+    var rest = pos + 1
+    while seam(rest) {
+        rest += 1
+        while !seam(rest) {
+            rest += 1
+        }
+        rest += 2
+    }
+    let last = rest - 1
+    while true {
+        if tokens[text].word.len != 0 {
+            literal(str.as_bytes(tokens[text].word))
+            callToken = at
+            formatPart(sink, fd, String, 0)
+            callToken = 0
+        }
+        if text == last {
+            break
+        }
+        var how: usize = 0
+        var t: usize = 0
+        let given = seam(text + 2) || tokens[text + 2].kind == FormatToken
+        if given {
+            // {} and {:x} take the next argument.
+            pos = rest
+            if is(")") {
+                errorAt(first, "KD2006 wrong number of arguments: the text has more {} fields")
+            }
+            need(",")
+            t = value(0)
+            rest = pos
+            pos = text + 2
+        } else {
+            pos = text + 2
+            t = value(0)
+        }
+        if tokens[pos].kind == FormatToken {
+            how = pos
+            pos += 1
+        }
+        if !seam(pos) {
+            problem("KD1001 a format field holds one expression")
+        }
+        text = pos + 1
+        if given {
+            // A message about the value names the argument.
+            pos = rest
+        }
+        callToken = at
+        formatPart(sink, fd, t, how)
+        callToken = 0
+    }
+    pos = rest
+    if take(",") && !is(")") {
+        problem("KD2006 wrong number of arguments: the text has fewer {} fields")
+    }
+}
+
+// The bytes of a FormatSink: a slice, and how much of it is used.
+const SinkSize: usize = 24
+
+// Whether token at is the whole text of a call: a string literal, and then a
+// field, the next argument or the end.
+func fixedText(at: usize) -> bool {
+    return tokens[at].kind == 3 && (seam(at + 1) || mark(at + 1) == "," || mark(at + 1) == ")")
+}
+
+// format(out, "text {field}", args...) gives the written part of out, or none
+// if the text does not fit. The state has out and its used bytes, so no field
+// can end up in a text that lacks an earlier one.
+func formatCall(at: usize) -> usize {
+    need("(")
+    let sink = slot(SinkSize)
+    let want = compound(View, Byte, 1)
+    let first = pos
+    let t = value(want)
+    requireType(t, want, first)
+    givenAway(first, pos, want)
+    coerce(t, want)
+    storeAt(sink, want)
+    imm(0)
+    save(sink - 16)
+    if is(")") {
+        errorAt(at, "KD2006 wrong number of arguments: format takes a buffer and a text")
+    }
+    need(",")
+    if !fixedText(pos) {
+        errorAt(pos, "KD2015 format takes a string literal as its text: format(out, \"{}\", value)")
+    }
+    textFields(sink, 0, at)
+    need(")")
+    let end = routine(systemNS, "formatEnd")
+    let p = slot(funcs[end].size)
+    addr(sink)
+    place = false
+    save(p - formal[funcs[end].firstArg].offset)
+    return rawCall(end, p)
+}
+
+// The string token of the assert or panic at token at.
+func faultWords(at: usize) -> usize {
+    var i = at + 2
+    while tokens[i].kind != 3 || (tokens[at].word == "assert" && mark(i - 1) != ",") {
+        if tokens[i].mate > i {
+            i = tokens[i].mate
+        }
+        i += 1
+    }
+    return i
+}
+
+// The text that ends the program is a string literal, so a text without fields
+// can stand beside the code like the condition of an assert.
+func needWords(at: usize) {
+    if !fixedText(pos) {
+        errorAt(pos, join("KD2015 ", tokens[at].word, " takes a string literal as its text: put a value in a field, like \"{value}\""))
+    }
+}
+
+// Whether the text at pos goes into the image as it is.
+func plainWords() -> bool {
+    if seam(pos + 1) || mark(pos + 1) == "," && mark(pos + 2) != ")" {
+        return false
+    }
+    for c in tokens[pos].word.bytes() {
+        if c == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Write the line of a failed check in pieces and stop with status 70.
+func stopWith(at: usize, kind: usize) {
+    noteReach(MessageBit | StopBit)
+    let place = join(sourceName(tokens[at].unit), ":", numberText(tokens[at].line))
+    literal(join(place, faultName(kind), "").bytes())
+    printAt(at, 2, String)
+    textFields(0, 2, at)
+    literal(b"\n")
+    printAt(at, 2, String)
+    drop()
+    stopSilently(0, at)
+}
+
+// panic("text"). No code runs after it.
+func panicCall(at: usize) -> usize {
+    need("(")
+    needWords(at)
+    if plainWords() {
+        drop()
+        trapIf(0, PanicFault, at)
+        pos += 1
+        take(",")
+    } else {
+        stopWith(at, PanicFault)
+    }
+    need(")")
+    leavePC = pc
+    place = false
+    return Void
+}
+
+// The text of an assert, after its condition.
+func assertText(at: usize) -> usize {
+    test()
+    need(",")
+    needWords(at)
+    if plainWords() {
+        trapIf(4, TextFault, at)
+        pos += 1
+        take(",")
+    } else {
+        tally[TextFault] += 1
+        let holds = jump(5)
+        stopWith(at, TextFault)
+        here(holds)
+    }
+    need(")")
+    place = false
+    return Void
+}

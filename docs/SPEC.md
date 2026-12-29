@@ -36,7 +36,7 @@ if the closing brace is on the next line.
   - `Bytes` (`u64` exact bytes): binary `KiB`, `MiB`, `GiB` (`1024`-base), decimal `KB`, `MB`, `GB` (`1000`-base), and `B` (e.g. `4KiB`, `64KiB`, `32MiB`, `26KB`).
   - `Money` (`i64` micro-USD, `$1.00 == 1_000_000`, zero IEEE-754 drift): e.g. `$2.00`, `$0.000500`.
 - **String, Multi-Line String, Byte, Interpolation & Struct Literals / Intrinsics**:
-  - UTF-8 `"..."` (`str`) and Swift-style `"""\n...\n"""` multi-line string literals (closing-quote dedent, embedded `"`/`""` allowed, blank lines preserved) with compile-time zero-alloc `{expr}` interpolation inside `println`/`eprintln` (`println("{path}: {lines} lines, {data.len} bytes")`; `{{`/`}}` escapes braces), plus byte literals `b"CELLBIN\x01"` / `@bytes("...")`.
+  - UTF-8 `"..."` (`str`) and Swift-style `"""\n...\n"""` multi-line string literals (closing-quote dedent, embedded `"`/`""` allowed, blank lines preserved) with compile-time zero-alloc `{expr}` interpolation inside `println`/`eprintln` (`println("{path}: {lines} lines, {data.len} bytes")`; `{{`/`}}` escapes braces; `{expr:format}` with `[[fill]align][#][0][width][.precision][type]`, for example `{n:#06x}`, `{name:<10}`, `{load:.2}`), plus byte literals `b"CELLBIN\x01"` / `@bytes("...")`.
   - Struct literals use unambiguous `GLR=0` `.{` syntax: `GsxmHeader.{ opcode: 3, request_id: req_id, payload_size: n }` and `pkg.Type.{ ... }`.
   - Enum variants use unified dot paths (`Status.Ready`) or contextual shorthand (`.Ready`) in both expressions and `match` patterns.
   - Layout & address intrinsics: `@sizeof(T)`, `@offsetof(T, field)`, and `@at(T, addr)`.
@@ -172,6 +172,13 @@ ranges keep their built-in iteration rules.
 Equality and relational operators bind tighter than `&`, `^` and `|`, as in C.
 So `a & b == 0` is `a & (b == 0)`. Rule 9 of [section 3.5](#35-no-silent-zero)
 refuses it when `a` is a number.
+
+`<`, `<=`, `>` and `>=` on two texts compare byte by byte, as unsigned numbers. A
+text that is the start of the other one is the smaller one. A `str` and a
+`[]u8` can stand on either side.
+
+`%` on two floats is the exact remainder with the sign of the left side, as the C
+function `fmod` gives it. `x % 0.0` is not a number.
 
 ---
 
@@ -1327,6 +1334,9 @@ To build standalone real-world CLI tools (such as `examples/kdgrep/`) with **zer
 | `str.slice` / `str.split_line` | `(s, start, end) -> str`, `(s, off) -> str` | Pure | Clamped zero-copy views (`\r\n`/`\n`/EOF) |
 | `str.from_bytes` / `s.bytes()` | `([]u8) -> str`, `() -> []u8` | Pure | Zero-copy conversion preserving `ArenaDepth` (`b.as_str()` alias on `[]u8`) |
 | `println` / `print` / `eprintln` / `eprint` | `("{path}: {lines}", ...)` or `("{}", args...)` | Capability-scoped (`stdout`/`stderr`) or debug-exempt | Zero-alloc compile-time `{expr}` interpolation & `{}` formatting (`{{`/`}}` escapes, `0` malloc); bare calls without `/io/stdout:wo` or `/io/stderr:wo` are debug-exempt and elided in release builds and `@realtime` functions |
+| `format` | `(out: []mut u8, "{name}-{id:04}", args...) -> ?str` | Pure | Writes the text into `out`, with the fields and formats of `println`. The result is the written part of `out`, or `none` if the text does not fit. No heap memory. A function `format` that the package declares is called instead |
+| `panic` | `("no route to {name}", args...)` | Pure | Writes `file:line: panic: text` to fd 2 and ends the program with status 70. The code after the call is dead |
+| `assert` | `(cond)` or `(cond, "{n} of 4 rows", args...)` | Pure | If `cond` is false, writes `file:line: assertion failed: text` to fd 2 and ends the program with status 70. Without a text it writes the condition. The fields run only if `cond` is false |
 | `log.debug` / `log.info` / `log.warn` / `log.error` | `("{msg}", ...)` or `("{}", args...)` | Zero capability contagion (`stderr`) | Zero-alloc diagnostic sink to fd 2 with `[DEBUG] `/`[INFO] `/`[WARN] `/`[ERROR] ` prefix; compile-time filtered by `--log-level=off\|error\|warn\|info\|debug` (default `info` in release, `debug` with `--debug`/`-g` or `kuda test`); always elided inside `@realtime` functions |
 
 Socket addresses use numeric IPv4 or bracketed IPv6 with a decimal port, such as `127.0.0.1:80` or `[::1]:80`. Bind port zero to request an ephemeral port. Use a 64-byte address buffer and pass only the returned bytes back to a dial or send call. Timeouts use milliseconds. Socket operations and `rand.fill` are forbidden in realtime functions. Freestanding C23 and WASM32 return error 95 for these operations without a host implementation.

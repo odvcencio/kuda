@@ -1,0 +1,751 @@
+#!/usr/bin/env -S kuda run
+
+// Formats of printed fields, format(out, "..."), eprint, panic and assert with
+// a text, the order of texts, the remainder of floats, and numbers with a unit.
+// Supply the standalone compiler. The numbers in the expected texts come from
+// printf and fmod of a C program, except where a comment names a difference.
+//
+// Each program is built twice for this platform, the second time through the
+// intermediate form with --mir=verify, and both must behave the same. The
+// variable KUDA_ARM64_RUNNER may hold the path of a program that runs
+// Linux/arm64 programs, such as an emulator. The suite then runs each program
+// for linux/arm64 too.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// The program that runs Linux/arm64 programs, or empty, and how many ran.
+var runner: str
+
+var emulated: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func check(source: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-i", "PATH=", compiler, "check", source]
+    return run("/usr/bin/env", args)
+}
+
+func build(option: str, source: str, out: str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(out)
+    let args: [8]str = ["-i", "PATH=", compiler, "build", option, "-o", out, source]
+    return run("/usr/bin/env", args)
+}
+
+// Run out through a shell that joins both outputs, on the runner if it is not
+// empty. want has no line end after the last line.
+func behaves(name: str, out: str, on: str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let args: [4]str = ["-c", "cd \"$0\" && \"$@\" 2>&1", folder, out]
+    var other: [5]str
+    for i in 0..3 {
+        other[i] = args[i]
+    }
+    other[3] = on
+    other[4] = out
+    var rc: i32 = 0
+    if on == "" {
+        rc = run("/bin/sh", args)
+    } else {
+        rc = run("/bin/sh", other)
+        emulated += 1
+    }
+    if rc == status && text().trim() == want.trim() {
+        return true
+    }
+    eprintln("FAIL {}: {} ended with status {}, expected {}; output [{}], expected [{}]", name, out, rc, status, text(), want)
+    return false
+}
+
+// A program that check accepts and that behaves the same on each path.
+func works(name: str, source: str, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    if !save(src, source) {
+        return false
+    }
+    if check(src) != 0 {
+        eprintln("FAIL checking {}\n{}", name, text())
+        return false
+    }
+    let options: [3]str = ["--platform=linux/amd64", "--mir=verify", "--platform=linux/arm64"]
+    let on: [3]str = ["", "", runner]
+    for i in 0..3 {
+        if i == 2 && runner == "" {
+            continue
+        }
+        let out = path("program")
+        if build(options[i], src, out) != 0 {
+            eprintln("FAIL building {} with {}\n{}", name, options[i], text())
+            return false
+        }
+        if !behaves(name, out, on[i], status, want) {
+            return false
+        }
+    }
+    println("PASS {}", name)
+    used = mark
+    return true
+}
+
+// The body of main of a program that may print.
+func prints(name: str, body: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return works(name, cat("pkg main\nfunc main() -> i32 uses /io/stdout:wo, /io/stderr:wo {\n", cat(body, "\nreturn 0\n}\n")), 0, want)
+}
+
+// A program that check and build refuse with the same code and reason. head
+// stands before main and body is the body of main.
+func refused(name: str, code: str, reason: str, head: str, body: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let mark = used
+    let src = path("src/program.kd")
+    if !save(src, cat("pkg main\n", cat(head, cat("\nfunc main() -> i32 uses /io/stdout:wo {\nlet n: i64 = 3\nlet s = \"abc\"\nlet x: f64 = 2.5\nvar b: [16]u8\n", cat(body, "\nreturn 0\n}\n"))))) {
+        return false
+    }
+    if check(src) != 1 || !contains(text(), code) || !contains(text(), reason) {
+        eprintln("FAIL {}: check did not report {} {}: [{}]", name, code, reason, text())
+        return false
+    }
+    let rc = build("--simd=auto", src, path("program"))
+    if rc <= 0 || !contains(text(), code) || !contains(text(), reason) || fs.exists(path("program")) {
+        eprintln("FAIL {}: build gave status {}, expected {} {}: [{}]", name, rc, code, reason, text())
+        return false
+    }
+    println("PASS {} is {}", name, code)
+    used = mark
+    return true
+}
+
+func wholeNumbers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("formats of whole numbers", """
+        let a: u64 = 255
+        let c: i32 = -255
+        let z: u8 = 0
+        let low: i64 = -9223372036854775808
+        let top: u64 = 18446744073709551615
+        println("[{a:x}] [{a:X}] [{a:b}] [{a:o}] [{a:#x}] [{a:#X}] [{a:#b}] [{a:#o}]")
+        println("[{a:6}] [{a:<6}] [{a:>6}] [{a:^6}] [{a:^7}] [{a:*<6}] [{a:->6}] [{a:=^6}]")
+        println("[{a:06}] [{a:#06x}] [{a:#010b}] [{a:02}] [{a:1}] [{a:0}] [{a:<06}]")
+        println("[{c}] [{c:x}] [{c:#x}] [{c:08}] [{c:#08x}] [{c:<8}] [{c:^8x}]")
+        println("[{z:x}] [{z:#x}] [{z:b}] [{z:o}] [{z:3}] [{z:03}] [{z:#04X}]")
+        println("[{low}] [{low:x}] [{low:#o}] [{low:b}]")
+        println("[{top}] [{top:x}] [{top:X}] [{top:o}] [{top:#b}]")
+        println("[{:x}] [{a:x}] [{:>5}] [{:04}]", 16, true, -7)
+        println("[{a: >6}] [{a:0>6}] [{a:{<6}] [{a::^7}]")
+        """, """
+        [ff] [FF] [11111111] [377] [0xff] [0xFF] [0b11111111] [0o377]
+        [   255] [255   ] [   255] [ 255  ] [  255  ] [255***] [---255] [=255==]
+        [000255] [0x00ff] [0b11111111] [255] [255] [255] [000255]
+        [-255] [-ff] [-0xff] [-0000255] [-0x000ff] [-255    ] [  -ff   ]
+        [0] [0x0] [0] [0] [  0] [000] [0x00]
+        [-9223372036854775808] [-8000000000000000] [-0o1000000000000000000000] [-1000000000000000000000000000000000000000000000000000000000000000]
+        [18446744073709551615] [ffffffffffffffff] [FFFFFFFFFFFFFFFF] [1777777777777777777777] [0b1111111111111111111111111111111111111111111111111111111111111111]
+        [10] [ff] [ true] [-007]
+        [   255] [000255] [255{{{] [::255::]
+        """)
+}
+
+func texts() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("formats of texts, bytes, bools and expressions", """
+        let s = "worker"
+        let raw: [3]u8 = [97, 98, 99]
+        let empty = ""
+        println("[{s:10}] [{s:<10}] [{s:>10}] [{s:^10}] [{s:^9}] [{s:.>10}] [{s:3}] [{s:6}]")
+        println("[{empty:3}] [{empty:*^4}] [{empty:0<3}] [{raw[..]:5}] [{raw[1..]:>4}] [{s[1..3]:4}]")
+        println("[{true:6}] [{false:>6}] [{1 < 2:_^6}]")
+        println("[{s.len:4}] [{(s.len << 2) as u8:x}] [{s.len + 1:03}] [{if s.len > 3 { 1 } else { 2 }:2}]")
+        println("[{:<4}|{s:>7}|{:>4}] {{{s:7}}}", "ab", 12)
+        println("[{s:255}]")
+        let wide = "0123456789"
+        println("[{wide:9}] [{wide:10}] [{wide:11}]")
+        """, """
+        [worker    ] [worker    ] [    worker] [  worker  ] [ worker  ] [....worker] [worker] [worker]
+        [   ] [****] [000] [abc  ] [  bc] [or  ]
+        [true  ] [ false] [_true_]
+        [   6] [18] [007] [ 1]
+        [ab  | worker|  12] {worker }
+        [worker                                                                                                                                                                                                                                                         ]
+        [0123456789] [0123456789] [0123456789 ]
+        """)
+}
+
+// The last line has the text that a float without a precision has had before.
+func floats() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("formats of floats", """
+        let x: f64 = 0.4567
+        let neg = -2.5
+        let tenth: f32 = 0.1
+        let third = 1.0 / 3.0
+        let tiny = math.f64_from_bits(1)
+        let top = math.f64_from_bits(0x7fefffffffffffff)
+        let zero = 0.0
+        let inf = 1.0 / zero
+        println("{x:.2} {x:.0} {x:.1} {x:.3} {x:.4} {x:.10} {neg:.0} {neg:.1} {-neg:.0} {3.5:.0} {0.5:.0} {1.5:.0}")
+        println("{0.125:.2} {0.375:.2} {1.005:.2} {9.995:.2} {99.95:.1} {999.96:.1} {0.05:.1} {0.25:.1} {0.35:.1} {-0.04:.1}")
+        println("{third:.20} {tenth:.10} {third:.30} {123456789.0:.3} {2251799813685249.5:.1} {2251799813685249.5:.0}")
+        println("[{x:8.2}] [{x:08.2}] [{neg:08.2}] [{x:<8.2}] [{x:^8.2}] [{x:*>8.2}] [{neg:3.2}]")
+        println("[{zero:.2}] [{-zero:.2}] [{-zero:06.1}] [{inf:.2}] [{-inf:7.1}] [{inf:07.1}] [{inf - inf:.3}] [{inf - inf:06}]")
+        println("{tiny:.3} {tiny:.255}")
+        println("{top:.1}")
+        println("{18014398509481984.0:.2} {9223372036854775808.0:.1} {18446744073709551616.0:.0}")
+        println("[{x}] [{x:10}] [{x:010}] [{neg:<11}] [{-zero:9}] [{0.9999996:9}] [{tenth:9}]")
+        """, """
+        0.46 0 0.5 0.457 0.4567 0.4567000000 -2 -2.5 2 4 0 2
+        0.12 0.38 1.00 9.99 100.0 1000.0 0.1 0.2 0.3 -0.0
+        0.33333333333333331483 0.1000000015 0.333333333333333314829616256247 123456789.000 2251799813685249.5 2251799813685250
+        [    0.46] [00000.46] [-0002.50] [0.46    ] [  0.46  ] [****0.46] [-2.50]
+        [0.00] [-0.00] [-000.0] [inf] [   -inf] [    inf] [nan] [   nan]
+        0.000 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+        179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0
+        18014398509481984.00 9223372036854775808.0 18446744073709551616
+        [0.456700] [  0.456700] [000.456700] [-2.500000  ] [ 0.000000] [ 1.000000] [ 0.100000]
+        """)
+}
+
+func buffers() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return works("format into a buffer", """
+        pkg main
+
+        var calls: i64
+
+        func next(n: i64) -> i64 {
+            calls = calls * 10 + n
+            return n
+        }
+
+        func label(out: []mut u8, id: u64, load: f64) -> ?str {
+            return format(out, "worker-{id:04} {load:.1}%")
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            var line: [64]u8
+            println("[{}]", format(line[..], "plain") ?? "none")
+            println("[{}]", format(line, "{}-{}", "a", 7) ?? "none")
+            println("[{}]", label(line[..], 255, 12.345) ?? "none")
+            println("[{}] [{}]", format(line[..], "") ?? "none", format(line[0..0], "") ?? "none")
+            println("[{}]", format(line[..], "{{{line.len:x}}} {true} {-3} {2.5}") ?? "none")
+            // Every length up to one more than the 18 bytes of the text. A byte
+            // outside the slice keeps its value, and a text that does not fit
+            // is none and not a shorter text.
+            let mid = "cd"
+            var bad = 0
+            for n in 0..20 {
+                for i in 0..line.len { line[i] = 170 }
+                let got = format(line[4..4 + n], "ab{255:#06x}{mid}{1.5:.2}{n * 0:3}!")
+                if got.is_some() != (n >= 18) { bad += 1 }
+                if n >= 18 && (got ?? "") != "ab0x00ffcd1.50  0!" { bad += 1 }
+                for i in 0..line.len {
+                    if (i < 4 || i >= 4 + n) && line[i] != 170 { bad += 1 }
+                }
+            }
+            println("{bad} bad lengths")
+            // Each field runs once, from left to right, also in a full buffer.
+            let a = format(line[..], "{next(1)}{next(2)}{}{next(3)}", next(4))
+            let first = calls
+            calls = 0
+            let b = format(line[0..1], "{next(1)}{next(2)}{}{next(3)}", next(4))
+            let all = a ?? ""
+            println("{first} {calls} {b.is_none()} {all.len}")
+            // A result can be a field, and a second call reuses the buffer.
+            var other: [8]u8
+            println("[{:>4}]", format(other[..], "x") ?? "none")
+            let one = format(other[0..4], "{1:04}") ?? "none"
+            let two = format(other[4..8], "{one}") ?? "none"
+            println("{one}{two}")
+            return 0
+        }
+        """, 0, """
+        [plain]
+        [a-7]
+        [worker-0255 12.3%]
+        [] []
+        [{40} true -3 2.500000]
+        0 bad lengths
+        1243 1243 true 4
+        [   x]
+        00010001
+        """)
+}
+
+// The programs stop, so each one shows one message.
+func stopped() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let head = """
+        pkg main
+
+        var hits: i64
+
+        func hit() -> i64 {
+            hits += 1
+            return hits
+        }
+
+        func pick(n: i64) -> i64 {
+            if n == 1 { return 10 }
+            if n == 2 { panic("no pick for {n:03}, {hit()} and {hit()}") }
+            panic("no pick")
+        }
+
+        func main() -> i32 uses /io/stderr:wo {
+            let xs: [2]i64 = [1, 2]
+            let at = os.argc() + 1
+
+        """
+    let names: [9]str = ["panic", "panic with fields", "panic with a value between", "assert that holds", "assert with a text", "assert with fields", "a field of panic that fails", "eprint", "panic in a loop"]
+    let bodies: [9]str = ["eprintln(\"{pick(1)}\")\nlet n = pick(3)\nreturn n as i32", "return pick(2) as i32", "panic(\"a{}b{}c\", hit(), \"{x}\")", "assert(xs[0] == 1, \"{hit()}\")\nassert(at == 2, \"no\")\neprintln(\"{hits}\")\nreturn 3", "assert(at == 9, \"nine, {{not}} {{at}}\")\nreturn 0", "assert(at == 9, \"nine and {at}, {xs[1]:#x}, {}\", hit())\nreturn 0", "panic(\"value {xs[at]}\")", "eprint(\"a{at}\")\neprint(\"b\\n\")\neprint(at)\nreturn 0", "for i in 0..5 { if i == at { panic(\"at {i}\") } else { eprint(\"{i} \") } }\nreturn 1"]
+    let status: [9]i32 = [70, 70, 70, 3, 70, 70, 70, 0, 70]
+    let wants: [9]str = ["10\nsrc/program.kd:13: panic: no pick", "src/program.kd:12: panic: no pick for 002, 1 and 2", "src/program.kd:19: panic: a1b{x}c", "0", "src/program.kd:19: assertion failed: nine, {{not}} {{at}}", "src/program.kd:19: assertion failed: nine and 2, 0x2, 1", "src/program.kd:19: panic: value src/program.kd:19: index out of range", "a2b\n2", "0 1 src/program.kd:19: panic: at 2"]
+    for i, name in names {
+        if !works(name, cat(head, cat(bodies[i], "\n}\n")), status[i], wants[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func order() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return works("the order of texts and of bytes", """
+        pkg main
+
+        func least(xs: []str) -> str {
+            var m = xs[0]
+            for x in xs {
+                if x < m { m = x }
+            }
+            return m
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            // Sorted, with prefixes, a difference in the ninth byte, a NUL
+            // byte and a byte above 127.
+            let w: [12]str = ["", "\\x00", "a", "a\\x00", "aa", "ab", "abcdefgh", "abcdefghi", "abcdefghz", "abcdefgi", "b", "\xc3\xa9"]
+            var bad = 0
+            for i in 0..w.len {
+                for j in 0..w.len {
+                    if (w[i] < w[j]) != (i < j) || (w[i] <= w[j]) != (i <= j) { bad += 1 }
+                    if (w[i] > w[j]) != (i > j) || (w[i] >= w[j]) != (i >= j) { bad += 1 }
+                    if (w[i].bytes() < w[j].bytes()) != (i < j) { bad += 1 }
+                }
+            }
+            var m: [3]u8 = [1, 2, 3]
+            let less = "apple" < "banana" && !("b" < "a")
+            println("{bad} {less} {m[0..2] < m[..]} {m[1..] > m[..]} {least(w[4..])}")
+            return 0
+        }
+        """, 0, "0 true true true aa")
+}
+
+func remainders() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return prints("the remainder of floats", """
+        let x: f32 = 7.5
+        var y = 10.25
+        y %= 3.0
+        println("{7.5 % 2.0:.2} {-7.5 % 2.0:.2} {7.5 % -2.0:.2} {x % 2.0:.2} {y:.2} {1.0 % 0.0:.1} {-6.0 % 3.0:.1}")
+        println("{5 % 3} {(y + 1.0) % 0.5 * 4.0:.1} {7 as f64 % 2.5:.1}")
+        """, """
+        1.50 -1.50 1.50 1.50 1.25 nan -0.0
+        2 1.0 2.0
+        """) && works("the bits of a remainder", cat("""
+        pkg main
+
+        // Two numbers and what fmod in C gives for them, with one form for NaN.
+        func wrong(rows: []u64) -> i32 uses /io/stdout:wo {
+            var bad = 0
+            var i: usize = 0
+            while i < rows.len {
+                let r = math.f64_from_bits(rows[i]) % math.f64_from_bits(rows[i + 1])
+                if math.f64_bits(r) != rows[i + 2] {
+                    println("{rows[i]:x} % {rows[i + 1]:x} is {math.f64_bits(r):x}")
+                    bad += 1
+                }
+                i += 3
+            }
+            return bad
+        }
+
+        func main() -> i32 uses /io/stdout:wo {
+            let zeros: [120]u64 = [
+        """, cat("""
+        0x0, 0x0, 0x7ff8000000000000,
+        0x0, 0x7ff0000000000000, 0x0,
+        0x0, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x0, 0x1, 0x0,
+        0x0, 0x10000000000000, 0x0,
+        0x0, 0x4000000000000000, 0x0,
+        0x0, 0xbfb999999999999a, 0x0,
+        0x8000000000000000, 0x0, 0x7ff8000000000000,
+        0x8000000000000000, 0x7ff0000000000000, 0x8000000000000000,
+        0x8000000000000000, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x8000000000000000, 0x1, 0x8000000000000000,
+        0x8000000000000000, 0x10000000000000, 0x8000000000000000,
+        0x8000000000000000, 0x4000000000000000, 0x8000000000000000,
+        0x8000000000000000, 0xbfb999999999999a, 0x8000000000000000,
+        0x7ff0000000000000, 0x0, 0x7ff8000000000000,
+        0x7ff0000000000000, 0x7ff0000000000000, 0x7ff8000000000000,
+        0x7ff0000000000000, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x7ff0000000000000, 0x1, 0x7ff8000000000000,
+        0x7ff0000000000000, 0x10000000000000, 0x7ff8000000000000,
+        0x7ff0000000000000, 0x4000000000000000, 0x7ff8000000000000,
+        0x7ff0000000000000, 0xbfb999999999999a, 0x7ff8000000000000,
+        0xfff0000000000000, 0x0, 0x7ff8000000000000,
+        0xfff0000000000000, 0x7ff0000000000000, 0x7ff8000000000000,
+        0xfff0000000000000, 0x7ff8000000000000, 0x7ff8000000000000,
+        0xfff0000000000000, 0x1, 0x7ff8000000000000,
+        0xfff0000000000000, 0x10000000000000, 0x7ff8000000000000,
+        0xfff0000000000000, 0x4000000000000000, 0x7ff8000000000000,
+        0xfff0000000000000, 0xbfb999999999999a, 0x7ff8000000000000,
+        0x7ff8000000000000, 0x0, 0x7ff8000000000000,
+        0x7ff8000000000000, 0x7ff0000000000000, 0x7ff8000000000000,
+        0x7ff8000000000000, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x7ff8000000000000, 0x1, 0x7ff8000000000000,
+        0x7ff8000000000000, 0x10000000000000, 0x7ff8000000000000,
+        0x7ff8000000000000, 0x4000000000000000, 0x7ff8000000000000,
+        0x7ff8000000000000, 0xbfb999999999999a, 0x7ff8000000000000,
+        0x1, 0x0, 0x7ff8000000000000,
+        0x1, 0x7ff0000000000000, 0x1,
+        0x1, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x1, 0x1, 0x0,
+        0x1, 0x10000000000000, 0x1
+        """, cat("""
+            ]
+            let edges: [120]u64 = [
+        """, cat("""
+        0x1, 0x4000000000000000, 0x1,
+        0x1, 0xbfb999999999999a, 0x1,
+        0x8000000000000001, 0x0, 0x7ff8000000000000,
+        0x8000000000000001, 0x7ff0000000000000, 0x8000000000000001,
+        0x8000000000000001, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x8000000000000001, 0x1, 0x8000000000000000,
+        0x8000000000000001, 0x10000000000000, 0x8000000000000001,
+        0x8000000000000001, 0x4000000000000000, 0x8000000000000001,
+        0x8000000000000001, 0xbfb999999999999a, 0x8000000000000001,
+        0xfffffffffffff, 0x0, 0x7ff8000000000000,
+        0xfffffffffffff, 0x7ff0000000000000, 0xfffffffffffff,
+        0xfffffffffffff, 0x7ff8000000000000, 0x7ff8000000000000,
+        0xfffffffffffff, 0x1, 0x0,
+        0xfffffffffffff, 0x10000000000000, 0xfffffffffffff,
+        0xfffffffffffff, 0x4000000000000000, 0xfffffffffffff,
+        0xfffffffffffff, 0xbfb999999999999a, 0xfffffffffffff,
+        0x10000000000000, 0x0, 0x7ff8000000000000,
+        0x10000000000000, 0x7ff0000000000000, 0x10000000000000,
+        0x10000000000000, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x10000000000000, 0x1, 0x0,
+        0x10000000000000, 0x10000000000000, 0x0,
+        0x10000000000000, 0x4000000000000000, 0x10000000000000,
+        0x10000000000000, 0xbfb999999999999a, 0x10000000000000,
+        0x7fefffffffffffff, 0x0, 0x7ff8000000000000,
+        0x7fefffffffffffff, 0x7ff0000000000000, 0x7fefffffffffffff,
+        0x7fefffffffffffff, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x7fefffffffffffff, 0x1, 0x0,
+        0x7fefffffffffffff, 0x10000000000000, 0x0,
+        0x7fefffffffffffff, 0x4000000000000000, 0x0,
+        0x7fefffffffffffff, 0xbfb999999999999a, 0x3fa99999999999a0,
+        0x3ff0000000000000, 0x0, 0x7ff8000000000000,
+        0x3ff0000000000000, 0x7ff0000000000000, 0x3ff0000000000000,
+        0x3ff0000000000000, 0x7ff8000000000000, 0x7ff8000000000000,
+        0x3ff0000000000000, 0x1, 0x0,
+        0x3ff0000000000000, 0x10000000000000, 0x0,
+        0x3ff0000000000000, 0x4000000000000000, 0x3ff0000000000000,
+        0x3ff0000000000000, 0xbfb999999999999a, 0x3fb9999999999996,
+        0xc01e000000000000, 0x0, 0x7ff8000000000000,
+        0xc01e000000000000, 0x7ff0000000000000, 0xc01e000000000000,
+        0xc01e000000000000, 0x7ff8000000000000, 0x7ff8000000000000
+        """, cat("""
+            ]
+            let others: [120]u64 = [
+        """, cat("""
+        0xf2a74de452e6b438, 0x6513270e269e0d37, 0xe4ee60d57eea31e0,
+        0xc5c7fd0a6a3a450, 0xd23f0824128b2f33, 0xc5c7fd0a6a3a450,
+        0x1818e811892f902b, 0x9531985d5d9dc9f8, 0x15296baa0b582cb0,
+        0xe8e25d940ed90475, 0x36f675cc81e74ef5, 0xb6f065db903049f3,
+        0x1600a35a099950d8, 0x6b0d549b6f03675a, 0x1600a35a099950d8,
+        0x3d9c172411e20b8f, 0x8d116ece1738f7d9, 0xd0d4d6ee747d752,
+        0xf21ddb66cad4a26, 0x90c192cfd3ac94af, 0xf21ddb66cad4a26,
+        0xf28c105d1fb17c23, 0xa170b33839263059, 0xa15ffca27f0c91f0,
+        0x953f48f1a09f76b5, 0xfd630f1f29d0da9, 0x8fce992079147c44,
+        0x95e60af593bd04cf, 0xcb1e29c658cda14, 0x8c524d8917b42e00,
+        0x3898d190f9ebdacc, 0x8e81973e0becd7b0, 0xe614c87ad7fb380,
+        0x2217beaddbc496cb, 0x6b4cb2424a23d596, 0x2217beaddbc496cb,
+        0x8a6a63ec24ede6a4, 0x922766581e27a1c0, 0x8a6a63ec24ede6a4,
+        0x8f6d05584ef8aa38, 0xae97ba94d0eda82f, 0x8f6d05584ef8aa38,
+        0x1a61dbe22e44158b, 0x923a736994e3bf91, 0x121db49918367c50,
+        0x301850c5a38fd547, 0x18f135d25f557203, 0x18eaa5bcd9f35b28,
+        0xb64ce4228c38fb29, 0x907a70c31012f037, 0x90608a582e94ac2e,
+        0x9e7769b10f4205b4, 0x7f15052434b9b5df, 0x9e7769b10f4205b4,
+        0x881ed162ae2eb154, 0xc6f877186d76b07e, 0x881ed162ae2eb154,
+        0x7731af10506bf2ef, 0xec66a78795e761d1, 0x6c3c63aaed91af48,
+        0x5c90a9587403e430, 0x3f98e2774cbd87ad, 0x3f7a523da0e416e0,
+        0x2e05319acb5c7427, 0xc7a2ea20b2f14c94, 0x2e05319acb5c7427,
+        0x14f4733f3e7d1bfb, 0x4cdd2055930d6eaf, 0x14f4733f3e7d1bfb,
+        0x7ebff20686734721, 0x57ee05cde00902c7, 0x57e209fc3ab8f1f2,
+        0x72e6cc3ababced20, 0x9be4bcfc49b64a08, 0x1be2a8f4cf324fc8,
+        0x12bd4acefaecbd38, 0x830e07bc1e398f10, 0x2f12574c3dcce00,
+        0x2a3af4d46b0a18e8, 0x5790f82ec1d3fcff, 0x2a3af4d46b0a18e8,
+        0xeeeacbe226e87555, 0x6bf46c697d2caf82, 0xebebc2e966db0e4c,
+        0xf646e1f40a097c97, 0x13deef86ab1031d0, 0x939bab0e3c8db300,
+        0x8ede0d7ac3baea9e, 0xca02135e92b1d3f2, 0x8ede0d7ac3baea9e,
+        0xd17f9acae01f5057, 0x571242425051c1cc, 0xd17f9acae01f5057,
+        0x59a54a7bb1fee08f, 0x7f26144b98289fcd, 0x59a54a7bb1fee08f,
+        0xcc011cdd9474031b, 0x119a72d174c9df6a, 0x91822979736d3044,
+        0x17f5e837d70820fe, 0x451abd81f1d69ed6, 0x17f5e837d70820fe,
+        0xb2715945795e8229, 0x10a3d6b2aa05e11a, 0x905b91dd2d68d9c0,
+        0xbb2d420f0f88080b, 0x4f426dcbb394fb36, 0xbb2d420f0f88080b,
+        0x93f448b3a5aa3c81, 0xae658f33fe3b890b, 0x93f448b3a5aa3c81,
+        0x72158370d269a9a5, 0xb774eb5248db40af, 0x376b7a06cd3e187e,
+        0xe315128862c33a4f, 0x58d5563dab2cd31e, 0xd8d4a64da0fcf302,
+        0xf0ce583505c6af07, 0x5affb2297631a992, 0xdab52f045d253ee0
+        """, """
+            ]
+            return wrong(zeros[..]) + wrong(edges[..]) + wrong(others[..])
+        }
+        """)))))), 0, "")
+}
+
+func units() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return works("numbers with a unit", """
+        pkg main
+
+        const Fee: Money = $0.25
+        const Wait: Duration = 5m
+        var limit: Bytes = 5KB
+
+        func total(a: Money) -> Money { return a + Fee }
+
+        func main() -> i32 uses /io/stdout:wo {
+            println("{500ns} {10us} {250ms} {3s} {5m} {2h}")
+            println("{7B} {5KB} {3MB} {1GB} {4KiB} {1MiB} {1GiB}")
+            println("{$2.00} {$0.000500} {$7} {$1_000.5} {-$2.50} {$0}")
+            println("{Wait} {limit} {total($1.10)} {$10.00 / $2.50} {64KiB * 4} {5s + 250ms}")
+            let top: Money = $9223372036854.775807
+            let low: Money = -$9223372036854.775808
+            println("{top} {low} {top.as_i64() - 1} {Wait.as_u64() + 1} {top > $999.99}")
+            let small: u16 = 64KB
+            let cents = ($12.34 as i64 / 10000) as i32
+            return (small / 1000) as i32 + cents - 1234
+        }
+        """, 64, """
+        500 10000 250000000 3000000000 300000000000 7200000000000
+        7 5000 3000000 1000000000 4096 1048576 1073741824
+        2000000 500 7000000 1000500000 -2500000 0
+        300000000000 5000 1350000 4 262144 5250000000
+        9223372036854775807 -9223372036854775808 9223372036854775806 300000000001 true
+        """) && works("a package that declares Money itself", """
+        pkg main
+        struct Money { units: i64 }
+        func main() -> i32 {
+            let m: Money = Money.{ units: 9 }
+            return m.units as i32
+        }
+        """, 9, "")
+}
+
+// A function of the package goes before the built-in one, and the texts among
+// its arguments keep their braces. The second file declares it.
+func declared() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let dir = path("own")
+    let make: [1]str = [dir]
+    if run("/bin/mkdir", make) != 0 || !save(cat(dir, "/a.kd"), """
+        pkg main
+        func main() -> i32 uses /io/stdout:wo {
+            let n = 5
+            format(1, "{n}")
+            eprint("{n:x}")
+            panic("{n}", 2)
+            println("{n:03}")
+            return 0
+        }
+        """) || !save(cat(dir, "/b.kd"), """
+        pkg main
+        func format(a: i32, s: str) uses /io/stdout:wo { println("format {}", s) }
+        func eprint(s: str) uses /io/stdout:wo { println("eprint {}", s) }
+        func panic(s: str, a: i32) uses /io/stdout:wo { println("panic {} {a}", s) }
+        """) {
+        return false
+    }
+    if check(dir) != 0 || build("--simd=auto", dir, path("program")) != 0 {
+        eprintln("FAIL own functions: [{}]", text())
+        return false
+    }
+    if !behaves("own functions", path("program"), "", 0, "format {n}\neprint {n:x}\npanic {n} 2\n005") {
+        return false
+    }
+    println("PASS functions of the package named format, eprint and panic")
+    return true
+}
+
+func refusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let unread = "this one cannot be read: "
+    let names: [36]str = ["an unknown letter", "a width above 255", "digits above 255", "a point without digits", "a sharp without a base", "a blank before a format", "a format without a value", "hex of a text", "digits of a text", "zeros before a text", "hex of a float", "digits of a whole number", "hex of a bool", "a format in the arguments", "a format of a struct", "format without a text", "a text that is a value", "a buffer of another type", "a buffer that cannot change", "too few fields in format", "too many fields in format", "an unknown name in format", "a format text in a field", "a result as another type", "a buffer that ends first", "a buffer that ends first, with ??", "a name for a buffer that ends first", "panic with a value", "panic with too few fields", "an unknown name in panic", "assert with a value", "eprint without a capability", "the order of a text and a number", "the order of other slices", "the order of floats", "the order of structs"]
+    let codes: [36]str = ["KD1001", "KD1001", "KD1001", "KD1001", "KD1001", "KD1001", "KD2006", "KD2015", "KD2015", "KD2015", "KD2015", "KD2015", "KD2015", "KD2015", "KD2015", "KD2006", "KD2015", "KD2015", "KD2015", "KD2006", "KD2006", "KD2002", "KD2415", "KD2015", "KD3002", "KD3002", "KD3002", "KD2015", "KD2006", "KD2002", "KD2015", "KD4201", "KD2015", "KD2015", "KD2015", "KD2015"]
+    let reasons: [36]str = [cat(unread, "q"), "at most 255: 256", "at most 255: .256", cat(unread, "5."), "needs x, X, b or o after it: #5", cat(unread, " x"), "more {} fields", "the format x is for whole numbers, found str", "the format .2 gives digits after the point, which only a float has, found str", "the format 05 puts zeros in front, which only a number takes, found str", "the format x is for whole numbers, found f64", "the format .2 gives digits after the point, which only a float has, found i64", "the format x is for whole numbers, found bool", "the format .1 gives digits", "cannot be printed", "format takes a buffer and a text", "format takes a string literal", "expected []mut u8, found []mut u16", "expected []mut u8, found str", "more {} fields", "fewer {} fields", "", "a text with fields inside a format field", "expected i64, found ?str", "", "", "", "panic takes a string literal", "more {} fields", "", "assert takes a string literal", "/io (stderr)", "str < i64", "[]mut u16 < []mut u16: only str and []u8 have an order", "[]f64 < []f64: only str and []u8 have an order", ""]
+    let bodies: [36]str = ["println(\"{n:q}\")", "println(\"{n:256}\")", "println(\"{x:.256}\")", "println(\"{x:5.}\")", "println(\"{n:#5}\")", "println(\"{n: x}\")", "println(\"{:x}\")", "println(\"{s:x}\")", "println(\"{s:.2}\")", "println(\"{s:05}\")", "println(\"{x:x}\")", "println(\"{n:.2}\")", "println(\"{true:x}\")", "println(\"{:x} {:.1}\", n, n)", "println(\"{P.{ a: 1 }:4}\")", "format(b[..])", "format(b[..], s)", "var w: [4]u16\nformat(w[..], \"a\")", "format(s, \"a\")", "format(b[..], \"{} {}\", 1)", "format(b[..], \"{}\", 1, 2)", "format(b[..], \"{nope}\")", "println(\"{format(b[..], \\\"{n}\\\") ?? s}\")", "let v: i64 = format(b[..], \"a\")", "println(\"{}\", one() ?? \"\")", "println(\"{}\", two())", "println(\"{}\", three())", "panic(s)", "panic(\"{}\")", "panic(\"{nope}\")", "assert(n == 3, s)", "eprint(\"a\")", "if s < n { return 1 }", "var w: [4]u16\nif w[..] < w[..] { return 1 }", "let w: [2]f64 = [1.0, 2.0]\nif w[..] < w[..] { return 1 }", "let p = P.{ a: 1 }\nif p < p { return 1 }"]
+    for i, name in names {
+        var head = "struct P { a: i64 }"
+        if i == 24 {
+            head = "func one() -> ?str { var c: [9]u8\nreturn format(c[..], \"{1}\") }"
+        }
+        if i == 25 {
+            head = "func two() -> str { var c: [9]u8\nreturn format(c[..], \"{1}\") ?? \"x\" }"
+        }
+        if i == 26 {
+            head = "func three() -> str { var c: [9]u8\nlet t = format(c[..], \"{1}\") ?? \"x\"\nreturn t }"
+        }
+        if !refused(name, codes[i], reasons[i], head, bodies[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func unitRefusals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names: [13]str = ["seven digits after the point", "an amount above i64", "an amount of a million billion", "hours above u64", "a time in a u8", "a time as an argument", "a time in a constant", "an amount in an i32", "a time in Bytes", "a time and a size", "an amount and a time", "a number for Money", "a negative time"]
+    let codes: [13]str = ["KD2004", "KD2004", "KD2004", "KD2401", "KD2004", "KD2004", "KD2004", "KD2004", "KD2101", "KD2101", "KD2101", "KD2101", "KD2004"]
+    let reasons: [13]str = ["the amount $0.0000001 has more than six digits after the point", "$9223372036854.775808 overflows type i64", "the amount $1000000000000000 overflows type Money", "6000000h overflows type u64", "5ms overflows type u8", "5ms overflows type u8", "5ms overflows type u8", "$3000.00 overflows type i32", "", "", "", "", "-5ms underflows unsigned type u64"]
+    let bodies: [13]str = ["let m: Money = $0.0000001", "let m: Money = $9223372036854.775808", "let m = $1000000000000000", "let d = 6000000h", "let d: u8 = 5ms", "return f(5ms)", "return Q as i32", "let m: i32 = $3000.00", "let d: Bytes = 5ms", "let d: Duration = 5ms\nif d > 3KB { return 1 }", "let d = $1.00 + 5ms", "let m: Money = $1.00\nif m > 5 { return 1 }", "let d = -5ms"]
+    for i, name in names {
+        var head = "func f(a: u8) -> i32 { return a as i32 }"
+        if i == 6 {
+            head = "const Q: u8 = 5ms"
+        }
+        if !refused(name, codes[i], reasons[i], head, bodies[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// The forms use no heap, a @realtime function can use them, fmt keeps them, and
+// lint has nothing to say about a name that only a field reads.
+func tools() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("src/program.kd")
+    let source = "pkg main\n\n@realtime\nfunc step(out: []mut u8, n: i64, x: f64) -> usize {\n    let t = format(out, \"{n:06} {x:.3} {x % 2.0:8.1}\") ?? \"\"\n    assert(n < 100, \"too big\")\n    if t < \"0\" {\n        panic(\"no digit\")\n    }\n    return t.len + (5m / 1h)\n}\n\nfunc main() -> i32 {\n    var b: [64]u8\n    let unit = 2\n    let t = format(b[..], \"{unit:>3}\") ?? \"\"\n    return step(b[..], 5, 2.5) as i32 + t.len as i32\n}\n"
+    if !works("the forms in a @realtime function", source, 24, "") || !save(src, source) {
+        return false
+    }
+    let commands: [3]str = ["facts", "fmt", "lint"]
+    for name in commands {
+        let args: [5]str = ["-i", "PATH=", compiler, name, src]
+        let rc = run("/usr/bin/env", args)
+        if rc != 0 || contains(text(), "allocates") || (name == "fmt" && text() != source) {
+            eprintln("FAIL {} of the forms: status {} [{}]", name, rc, text())
+            return false
+        }
+    }
+    println("PASS facts, fmt and lint of the forms")
+    if !save(src, "pkg main\n@realtime\nfunc f(n: i64) { assert(n > 1, \"n is {n}\") }\nfunc main() -> i32 { f(2)\nreturn 0 }\n") || check(src) != 1 || !contains(text(), "KD3405") {
+        eprintln("FAIL a text with fields in a @realtime function: [{}]", text())
+        return false
+    }
+    println("PASS a text with fields that ends a @realtime function is KD3405")
+    return true
+}
+
+// Without a runner this suite cannot run programs for other platforms. It
+// builds one with every form for each of them.
+func platforms() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("src/program.kd")
+    if !save(src, """
+        pkg main
+        func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+            var line: [64]u8
+            let id = os.argc()
+            let t = format(line[..], "worker-{id:04} {2.5:.1}") ?? "too long"
+            eprint("{t:>20}\\n")
+            println("{id:#x} {2.5 % 2.0:6.2} {5m} {$2.00}")
+            assert(t > "work", "order of {t}")
+            assert(id < 50, "count")
+            if id == 9 { panic("nine") }
+            panic("end of {id}")
+        }
+        """) {
+        return false
+    }
+    let names: [2]str = ["linux/arm64", "darwin/arm64"]
+    for name in names {
+        if build(cat("--platform=", name), src, path("other")) != 0 || !fs.exists(path("other")) {
+            eprintln("FAIL building for {}: [{}]", name, text())
+            return false
+        }
+    }
+    println("PASS a program with every form builds for linux/arm64 and darwin/arm64")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return wholeNumbers() && texts() && floats() && buffers() && stopped() && order() && remainders() && units() && declared() && refusals() && unitRefusals() && tools() && platforms()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_format path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-format.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    // A message names a file with its last folder.
+    let make: [1]str = [path("src")]
+    let ok = run("/bin/mkdir", make) == 0 && suite()
+    if runner != "" {
+        println("{} programs for linux/arm64 ran", emulated)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}

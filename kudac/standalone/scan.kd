@@ -57,14 +57,28 @@ struct Token {
     to: usize,
 }
 
+// A $ directly before a digit starts an amount like $2.00.
+const Dollar: u8 = 36
+
+// The kind of the token that holds the format of a field, like 08x.
+const FormatToken: usize = 5
+
 var tokens: [1048576]Token
+
 var count: usize = 1
+
 var pos: usize
+
 var unitName: [512]str
+
 var unitCount: usize
+
 var storage: [6291456]u8
+
 var filled: usize
+
 var spellings: [2097152]u8
+
 var written: usize
 
 func sourceError(path: str, reason: str) {
@@ -259,19 +273,48 @@ func multiline(raw: []u8, from: usize, end: usize, id: usize) {
 // The parts of the format text that is read now, and how many the decoder has
 // passed. cutAt holds the end of the text before each part.
 var cut: usize
+
 var cuts: usize
+
 var cutAt: [1024]usize
 
-// Whether the string token id is the first argument of a print call.
-func printText(id: usize) -> bool {
-    if id < 4 || tokens[id - 1].kind != 0 || tokens[id - 1].word != "(" || tokens[id - 2].kind != 1 {
+// The built-in functions that the package which is read now declares itself.
+var ownWords: u32
+
+// Note them from the source of one of its files.
+func noteWords(raw: []u8) {
+    ownWords |= kudac.field_owned(raw)
+}
+
+// Whether the string token id is the text of a call that fills in fields.
+// open is the innermost parenthesis or bracket that is open there.
+func printText(id: usize, open: usize) -> bool {
+    if open < 3 || tokens[open].word != "(" || tokens[open - 1].kind != 1 {
         return false
     }
-    let name = tokens[id - 2].word
-    if name != "print" && name != "println" && name != "eprint" && name != "eprintln" {
+    let place = kudac.field_argument(tokens[open - 1].word, ownWords)
+    if place == 0 || (tokens[open - 2].kind == 0 && tokens[open - 2].word == ".") {
         return false
     }
-    return tokens[id - 3].kind != 0 || tokens[id - 3].word != "."
+    if place == 1 {
+        return id == open + 1
+    }
+    // The first string that starts an argument after the first one, as in
+    // field_passes. A comma can also be in the type arguments of the first.
+    if mark(id - 1) != "," {
+        return false
+    }
+    var i = open + 1
+    while i < id {
+        if tokens[i].kind == 3 && mark(i - 1) == "," {
+            return false
+        }
+        if tokens[i].mate > i {
+            i = tokens[i].mate
+        }
+        i += 1
+    }
+    return true
 }
 
 // Find the fields of the text raw[from..stop] in the literal that ends at end.
@@ -295,7 +338,7 @@ func readFields(raw: []u8, begin: usize, from: usize, stop: usize, after: usize,
             end += 1
         }
         tokens[id].word = raw[at..end].as_str()
-        errorAt(id, kudac.field_text(kudac.field_reason))
+        errorAt(id, join(kudac.field_text(kudac.field_reason), kudac.field_quoted(raw), ""))
     }
     if follows == 2 || kudac.field_values > 0 {
         cuts = kudac.field_count
@@ -352,6 +395,11 @@ func splitFields(raw: []u8, begin: usize, offset: usize, end: usize, id: usize) 
         if part.kind == kudac.FIELD_VALUE {
             let _line = lexSpan(raw[0..part.to as usize], begin, part.from as usize, line, true)
         }
+        if part.how != part.end {
+            let how = part.how as usize
+            let stop = part.end as usize
+            let _format = addToken(FormatToken, raw[how..stop].as_str(), line, begin + how, begin + stop)
+        }
         p = part.next as usize
         let _close = addToken(0, ",", line, begin + p, begin + p)
         piece = addToken(3, "", line, begin + p, begin + p)
@@ -371,7 +419,10 @@ func lex(name: str, begin: usize, finish: usize) {
     unitName[unitCount] = spellings[nameStart..written].as_str()
     inputStart[unitCount] = begin
     inputEnd[unitCount] = finish
+    let around = ownWords
+    noteWords(raw)
     let line = lexSpan(raw, begin, 0, 1, false)
+    ownWords = around
     tokens[count].line = line
     tokens[count].unit = unitCount
     tokens[count].from = finish
@@ -448,7 +499,11 @@ func lexSpan(raw: []u8, begin: usize, at: usize, row: usize, field: bool) -> usi
                 p += 1
             }
             let offset = written
-            let format = !field && kind == 3 && printText(id)
+            var open: usize = 0
+            if depth != 0 {
+                open = stack[depth - 1]
+            }
+            let format = !field && kind == 3 && printText(id, open)
             if kind == 3 && p + 1 < raw.len && raw[p] == ByteQuote && raw[p + 1] == ByteQuote {
                 p += 2
                 let startBody = p
@@ -502,7 +557,7 @@ func lexSpan(raw: []u8, begin: usize, at: usize, row: usize, field: bool) -> usi
             while p < raw.len && (alpha(raw[p]) || digit(raw[p]) < 10) {
                 p += 1
             }
-        } else if digit(c) < 10 {
+        } else if digit(c) < 10 || (c == Dollar && p < raw.len && digit(raw[p]) < 10) {
             kind = 2
             while p < raw.len {
                 if alpha(raw[p]) || digit(raw[p]) < 10 {
@@ -553,6 +608,14 @@ func lexSpan(raw: []u8, begin: usize, at: usize, row: usize, field: bool) -> usi
         }
         tokens[id].kind = kind
         tokens[id].to = begin + p
+        if field && kind == 3 && depth != 0 && printText(id, stack[depth - 1]) {
+            // Its own fields would print as they stand here.
+            for ch in tokens[id].word.bytes() {
+                if ch == ByteLBrace || ch == ByteRBrace {
+                    errorAt(id, "a text with fields inside a format field")
+                }
+            }
+        }
     }
     if depth != 0 {
         errorAt(stack[depth - 1], "KD1001 unclosed group")
