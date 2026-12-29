@@ -532,9 +532,13 @@ func literalTable(name: str, wanted: str) -> bool uses /io/stderr:wo {
 }
 
 func validAt(name: str, wanted: str, start: usize, messages: usize) -> bool uses /io/stderr:wo {
+    return validWithCallbacks(name, wanted, start, messages, 0)
+}
+
+func validWithCallbacks(name: str, wanted: str, start: usize, messages: usize, callbacks: usize) -> bool uses /io/stderr:wo {
     codeStart = start
     let metal = messages != 0
-    return size > codeStart && commands(name, metal) && signature(name) && imports(name, metal) && literalTable(name, wanted) && calls(name, messages)
+    return size > codeStart && commands(name, metal) && signature(name) && imports(name, metal) && literalTable(name, wanted) && calls(name, messages, callbacks)
 }
 
 func valid(name: str, wanted: str) -> bool uses /io/stderr:wo {
@@ -587,11 +591,33 @@ func messageRegisters(at: usize) -> usize {
     return 0
 }
 
-// The words before the first literal hold no instruction that enters the
-// kernel, with any number in it (svc #0x80 is the word 0xd4001001). Every call
-// through a register takes the address of an imported function, and every
-// import has such a call.
-func calls(name: str, messages: usize) -> bool uses /io/stderr:wo {
+// callAddress in through.kd loads the saved function value from the stack,
+// checks x16 for zero and branches to the fault stub on a missing callback.
+// That stub calls the reporter and carries the decimal source line.
+func checkedCallback(at: usize, end: usize) -> bool {
+    if at < codeStart + 8 || (little(at - 8, 4) & 0xffc003ff) != 0xf94003f0 {
+        return false
+    }
+    let guardWord = little(at - 4, 4)
+    if (guardWord & 0xff00001f) != 0xb4000010 {
+        return false
+    }
+    let stub = at - 4 + ((guardWord >> 5) & 0x7ffff) * 4
+    if stub <= at || stub + 5 > end || (little(stub, 4) & 0xfc000000) != 0x94000000 {
+        return false
+    }
+    var p = stub + 4
+    while p < end && image[p] >= 48 && image[p] <= 57 {
+        p += 1
+    }
+    return p > stub + 4 && p < end && image[p] == 0
+}
+
+// Reject all system call instructions. Check each indirect call against
+// the import table or an explicitly counted Kuda function value. Every
+// imported symbol must still have a call through its exact slot.
+func calls(name: str, messages: usize, callbacks: usize) -> bool uses /io/stderr:wo {
+    var checked: usize = 0
     var end = codeStart + codeSize
     if literals != 0 {
         end = little(pair(entry + 8) - Four, 4)
@@ -605,6 +631,11 @@ func calls(name: str, messages: usize) -> bool uses /io/stderr:wo {
             return !bad(name, "system call instruction", at, 0)
         }
         if (word & 0xfffffc1f) == 0xd63f0000 {
+            if checked < callbacks && word == 0xd63f0200 && checkedCallback(at, end) {
+                checked += 1
+                at += 4
+                continue
+            }
             // adrp x16, page / ldr x16, [x16, #offset] / blr x16
             let load = little(at - 4, 4)
             if bad(name, "register of a call", word, 0xd63f0200) || bad(name, "load before a call", load & 0xffc003ff, 0xf9400210) || bad(name, "register of the page", little(at - 8, 4) & 31, 16) {
@@ -633,7 +664,7 @@ func calls(name: str, messages: usize) -> bool uses /io/stderr:wo {
             return false
         }
     }
-    return !bad(name, "objc_msgSend register sets", seen, messages)
+    return !bad(name, "guarded function calls", checked, callbacks) && !bad(name, "objc_msgSend register sets", seen, messages)
 }
 
 func inside(s: str) -> bool {
@@ -702,8 +733,9 @@ func metalWindows() -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
             var words: [8]u32
             var inputs: [1][]u8 = [b"abcd"]
             let opened = gpu.graph_open(words[..], b"graph", inputs[..], words[..0], 2)
+            let resize = gpu.graph_resize(opened.val, 321, 241)
             let sent = gpu.graph_submit(opened.val, inputs[..0])
-            return gpu.graph_poll(opened.val, sent.val)
+            return resize + gpu.graph_poll(opened.val, sent.val)
         }
         """
     let messages = MetalSend | MetalSend6 | MetalColor
@@ -1044,7 +1076,8 @@ func compilerItself() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr
         return false
     }
     size = load(path("kuda"), image)
-    if !valid("kuda", "darwin/arm64") || size < 1000000 {
+    // cli_scan_source calls the markup expander supplied by ConfigureModules.
+    if !validWithCallbacks("kuda", "darwin/arm64", Start, 0, 1) || size < 1000000 {
         return false
     }
     println("PASS the compiler for macOS: {} pages signed, {} functions of libSystem, no system call", (signAt + SignPage - 1) / SignPage, importCount)

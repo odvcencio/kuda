@@ -83,12 +83,27 @@ func cleanup(p: &mut Probe) uses /window:rw, /gpu:rw {
 func collect(p: &mut Probe, ticket: usize, expected: u32, frame: &selena.GraphFrame) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
     let start = clock.mono_ns()
     var words: [64]u8
-    while selena.PollGraph(&p.session, ticket) == selena.GraphPending {
+    while true {
+        let status = selena.PollGraph(&p.session, ticket)
+        if status == 0 {
+            break
+        }
+        if status != selena.GraphPending {
+            eprintln("Poll failed, {}", selena.GraphMessage(status))
+            return false
+        }
         if clock.mono_ns() - start >= 10000000000 || selena.PollGraphWindow(&mut p.window).err != 0 || p.window.closed {
             eprintln("Window closed or frame timed out.")
             return false
         }
         clock.sleep_ms(1)
+    }
+    // A ready ticket still owns its slot until collection.
+    if frame.width != p.window.width || frame.height != p.window.height {
+        if selena.ResizeGraph(&p.session, p.window.width, p.window.height) != selena.GraphBusy {
+            eprintln("Resizing with a ready, uncollected ticket should be busy.")
+            return false
+        }
     }
     let rc = selena.CollectGraph(&p.session, ticket, words[..0], words[..])
     if rc != 0 {
@@ -107,39 +122,55 @@ func collect(p: &mut Probe, ticket: usize, expected: u32, frame: &selena.GraphFr
     return selena.PollGraph(&p.session, ticket) == selena.GraphStale
 }
 
-func drawPair(p: &mut Probe, resize: bool) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
+func drawPair(p: &mut Probe, number: u32) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
     let frame = selena.GraphFrame.{ width: p.window.width, height: p.window.height }
     var empty: [1]selena.GraphBinding
-    let rc = selena.OpenWindowGraph(&p.graph, p.data[..], &frame, empty[..0], 2, p.window.handle, &mut p.session)
-    if rc != 0 {
-        eprintln("Attach: {}", selena.GraphMessage(rc))
-        return false
-    }
-    let handle = p.window.handle
-    if selena.CloseGraphWindow(&mut p.window).err != selena.GraphBusy || p.window.handle != handle {
-        eprintln("The attached window should remain open.")
-        return false
-    }
     let first = selena.SubmitGraph(&p.session, empty[..0])
-    if first.err != 0 || !collect(p, first.val, 1, &frame) {
-        eprintln("First frame: {}", selena.GraphMessage(first.err))
+    if first.err != 0 {
+        eprintln("Submit frame {} failed, {}", number, selena.GraphMessage(first.err))
+        return false
+    }
+    if !collect(p, first.val, number, &frame) {
         return false
     }
     let second = selena.SubmitGraph(&p.session, empty[..0])
     if second.err != 0 {
-        eprintln("Second frame: {}", selena.GraphMessage(second.err))
+        eprintln("Submit frame {} failed, {}", number + 1, selena.GraphMessage(second.err))
         return false
     }
-    if resize {
-        // The old ticket must still complete, but submitting another
-        // frame at the old size would target the wrong drawable.
+    if number == 1 {
+        // Change the drawable before collecting frame 2. Its original
+        // depth samples and dimensions must survive the window resize.
         let changed = selena.ResizeGraphWindow(&mut p.window, 401, 301)
-        if changed.err != 0 || !p.window.resized || selena.SubmitGraph(&p.session, empty[..0]).err != selena.GraphWindow {
-            eprintln("The old session did not detect resize.")
+        if changed.err != 0 || !p.window.resized || selena.PollGraphWindow(&mut p.window).err != 0 || p.window.width != 401 || p.window.height != 301 {
+            eprintln("The drawable did not resize to 401 by 301.")
+            return false
+        }
+        if selena.SubmitGraph(&p.session, empty[..0]).err != selena.GraphWindow {
+            eprintln("A submission at the old drawable size should fail.")
             return false
         }
     }
-    return collect(p, second.val, 2, &frame) && selena.CloseGraph(&mut p.session) == 0
+    if !collect(p, second.val, number + 1, &frame) {
+        return false
+    }
+    if number == 1 {
+        let tooWide = p.graph.graph.maxSide + 1
+        if selena.ResizeGraph(&p.session, 0, 301) != selena.GraphExtent || selena.ResizeGraph(&p.session, tooWide, 301) != selena.GraphExtent || selena.ResizeGraphWindow(&mut p.window, tooWide, 301).err != selena.GraphExtent {
+            eprintln("Invalid drawable extents should fail.")
+            return false
+        }
+        if selena.ResizeGraph(&p.session, frame.width, frame.height) != selena.GraphWindow {
+            eprintln("A resize to the old drawable dimensions should fail.")
+            return false
+        }
+        let rc = selena.ResizeGraph(&p.session, p.window.width, p.window.height)
+        if rc != 0 || selena.PollGraph(&p.session, second.val) != selena.GraphStale {
+            eprintln("Resize failed or revived a collected ticket, {}", selena.GraphMessage(rc))
+            return false
+        }
+    }
+    return true
 }
 
 func exercise(mode: usize) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stderr:wo {
@@ -162,6 +193,14 @@ func exercise(mode: usize) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stde
         eprintln("Invalid window state packet.")
         return false
     }
+    let frame = selena.GraphFrame.{ width: p.window.width, height: p.window.height }
+    var empty: [1]selena.GraphBinding
+    let rc = selena.OpenWindowGraph(&p.graph, p.data[..], &frame, empty[..0], 2, p.window.handle, &mut p.session)
+    if rc != 0 {
+        eprintln("Attach failed, {}", selena.GraphMessage(rc))
+        return false
+    }
+    let handle = p.session.handle
     for i in 0..2 {
         p.window.dragX = 19
         p.window.homePressed = true
@@ -177,9 +216,21 @@ func exercise(mode: usize) -> bool uses /gpu:rw, /window:rw, /clock:ro, /io/stde
             eprintln("Unexpected size {} by {}.", p.window.width, p.window.height)
             return false
         }
-        if !drawPair(&mut p, i == 0) {
+        if selena.CloseGraphWindow(&mut p.window).err != selena.GraphBusy || p.window.handle != opened.val.handle {
+            eprintln("The attached window should remain open.")
             return false
         }
+        if !drawPair(&mut p, (2 * i + 1) as u32) {
+            return false
+        }
+        if p.session.handle != handle {
+            eprintln("The graph session changed during resize.")
+            return false
+        }
+    }
+    if selena.CloseGraph(&mut p.session) != 0 || p.session.handle != 0 || selena.ResizeGraph(&p.session, 320, 200) != selena.GraphStale {
+        eprintln("The graph session did not close cleanly.")
+        return false
     }
     p.window.scrollY = 3
     p.window.spacePressed = true
@@ -207,7 +258,7 @@ func main() -> i32 uses /gpu:rw, /window:rw, /clock:ro, /env:ro, /io/stdout:wo, 
         eprintln("Window lifecycle check failed.")
         return 1
     }
-    println("Verified four presented frames and depth feedback at 320x200 and 401x301, busy close, stale handles and clean teardown.")
+    println("Verified one session, feedback frames 1–4 at 320x200 and 401x301, busy resize, invalid and stale sizes, and clean teardown.")
     return 0
 }
 

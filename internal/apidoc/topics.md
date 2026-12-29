@@ -254,6 +254,10 @@ reduce_add reduce_mul reduce_min reduce_max any all count
 `kuda build --simd=scalar` uses no vector instructions.
 
 <!-- topic: web | Pages, browser modules, GPU scenes and HTTP servers. -->
+kuda build --target=webgpu -o pulse.html examples/selena/feedback/scene.sel
+   Writes one HTML page that runs a Selena pass graph on WebGPU. See
+   `kuda api std.selena` for assets, motion and GPU feedback.
+
 kuda web-build -o site main.kd
    Compiles main.kd to site/app.wasm and writes site/boot.js and site/index.html. The
    program must compute only: no files, no prints. --scene3d adds a WebGPU canvas.
@@ -440,7 +444,20 @@ and origin. Zero is an explicit value. ResolveWeights(layers[..], path, names[..
 out[..]) resolves the named channels and the ordinary fields together. WeightChanges
 compares one channel, so a deformation can keep the same mesh.
 
-<!-- topic: std.selena | Compile shaders, run Metal graphs and make solids. -->
+<!-- topic: std.selena | Run WebGPU and Metal graphs, compile shaders and make solids. -->
+Run a graph in a browser with WebGPU
+   kuda build --target=webgpu -o pulse.html examples/selena/feedback/scene.sel
+   Open pulse.html to see a compute pass animate ten bars and set the
+   indirect draw arguments. Open pulse.html?feedback to receive
+   16 words per frame in selena-feedback events on the canvas.
+
+   kuda run examples/selena/metal -- --web mesh
+   kuda build --target=webgpu --assets mesh --motion examples/selena/metal/motion.kd -o brooch.html examples/selena/metal/scene.sel
+   Choose a new directory and a new HTML file. The page includes the
+   assets, shaders and motion. Drag to turn, scroll to zoom and press
+   Space to pause. Open a window on an Apple Silicon Mac with
+   kuda run examples/selena/metal -- --live
+
 Shaders on the command line:
    kuda check paint.sel                 check a shader
    kuda build -o paint paint.sel        write WGSL, Metal, a JSON plan and defaults
@@ -489,6 +506,23 @@ Run a pass graph on Metal
    GraphDefaults(&program, stages[..], name, block[..]) copies a uniform block.
    CheckGraphFrame(&program, stages[..], &frame, inputs[..], rgba.len, 0)
    returns 0 for valid inputs on any platform.
+
+   For a live session, set perFrame on each binding that changes.
+   OpenGraph(&program, stages[..], &frame, inputs[..], slots, &mut session)
+   needs /gpu:rw, a GraphSession and 1 to 3 frame slots. For presentation,
+   call OpenGraphWindow on the main thread, then OpenWindowGraph with
+   the window handle just before the session. Both need /window:rw and
+   /gpu:rw. PollGraphWindow reads input and the drawable size.
+
+   SubmitGraph(&session, updates[..]) returns a ticket or GraphBusy if
+   all slots are in use. Supply exactly the perFrame bindings. PollGraph
+   checks a ticket. CollectGraph(&session, ticket, pixels[..], feedback[..])
+   releases the slot on completion. Both return GraphPending while the
+   GPU works. Use an empty pixel slice for a window.
+   Collect every ticket before ResizeGraph(&session, width, height).
+   Resizing retains pipelines, geometry, history and fixed targets.
+   CloseGraph(&mut session) drains the queue. Then call CloseGraphWindow
+   if you opened a window. See examples/selena/metal/live.kd.
 
    selena.RenderGraph(&program, stages[..], &frame, inputs[..], rgba[..])
    returns !void and needs /gpu:rw. Compute, indexed or procedural draws

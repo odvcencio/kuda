@@ -7,6 +7,7 @@ struct MetalFlight {
     command: usize,
     ticket: usize,
     first: bool,
+    resized: bool,
     updates: [128]usize,
     safe: [64]usize,
     feedback: usize,
@@ -24,6 +25,7 @@ struct MetalSession {
     frames: [3]MetalFlight,
     slots: usize,
     started: bool,
+    resized: bool,
     failed: bool,
     release: usize,
     drain: usize,
@@ -150,7 +152,7 @@ func metalLiveStorage(s: &mut MetalSession) -> bool {
 }
 
 func metalLiveCreate(words: []u32, data: []u8, inputs: [][]u8, dynamicSlots: []u32, slots: usize, window: usize) -> !usize {
-    if slots < 1 || slots > 3 || dynamicSlots.len > 128 || words.len < 11 || words[1] > 2048 || words[2] > 2048 || words[3] != 1 || words[10] != 1 {
+    if slots < 1 || slots > 3 || dynamicSlots.len > 128 || words.len < 12 || words[1] > 2048 || words[2] > 2048 || words[3] != 1 || words[10] != 1 {
         fail 1
     }
     let index = metalReserve()
@@ -192,7 +194,7 @@ func metalLiveCreate(words: []u32, data: []u8, inputs: [][]u8, dynamicSlots: []u
         if !metalWindowValid(window, g.width, g.height) {
             fail 16
         }
-        if !metalWindowAttach(window) {
+        if !metalWindowAttach(window, g.maxSide) {
             fail 13
         }
         s.window = window
@@ -238,6 +240,69 @@ func gpu_graph_window(words: []u32, data: []u8, inputs: [][]u8, dynamicSlots: []
         fail 16
     }
     return metalLiveCreate(words, data, inputs, dynamicSlots, slots, window)?
+}
+
+// Never wait for a command here. Even a finished ticket still owns its
+// old readback dimensions until the application collects it.
+func gpu_graph_resize(handle: usize, width: usize, height: usize) -> i32 {
+    let locked = metalLock(handle)
+    if locked.err != 0 {
+        return locked.err
+    }
+    defer metalUnlock(locked.val)
+    let s = &mut metalSessions[locked.val]
+    let g = &mut s.graph
+    if s.failed {
+        return 8
+    }
+    if width == 0 || height == 0 || width > g.maxSide || height > g.maxSide {
+        return 11
+    }
+    for i in 0..s.slots {
+        if s.frames[i].command != 0 {
+            return 13
+        }
+    }
+    if s.window != 0 && !metalWindowValid(s.window, width, height) {
+        return 16
+    }
+    if width == g.width && height == g.height {
+        return 0
+    }
+    let pool = metalGet(metalType("NSAutoreleasePool"), "new", 0, 0, 0)
+    if pool == 0 {
+        return 3
+    }
+    defer metalSend(pool, s.drain, 0, 0, 0)
+    // Keep the live graph intact until every replacement succeeds. On
+    // success the same cleanup releases just the retired images.
+    var fresh: MetalObjects
+    defer metalGraphRelease(&fresh, s.release)
+    var empty: [1][]u8
+    if !metalAllocateTargets(s.device, g, empty[..0], &mut fresh, width, height) {
+        return 6
+    }
+    for i in 0..g.captures {
+        let old = s.objects.surfaces[i]
+        s.objects.surfaces[i] = fresh.surfaces[i]
+        fresh.surfaces[i] = old
+    }
+    for i in 0..g.targets {
+        if g.textures[i].sized {
+            g.textures[i].width = width
+            g.textures[i].height = height
+            let old = s.objects.textures[i]
+            s.objects.textures[i] = fresh.textures[i]
+            fresh.textures[i] = old
+        }
+    }
+    g.width = width
+    g.height = height
+    for i in 0..g.count {
+        metalGraphTiles(&mut g.passes[i], width, height)
+    }
+    s.resized = true
+    return 0
 }
 
 func gpu_graph_close(handle: usize) -> i32 {

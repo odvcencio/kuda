@@ -253,21 +253,28 @@ func graphBuffers(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: 
     return 0
 }
 
-// Target kinds are independent of platform pixel format numbers.
-func graphTarget(q: &mut GraphPacket, format: str, width: usize, height: usize, external: bool) -> bool {
+// KFG3 preserves how each texture gets its size, even when a fixed
+// target happens to match the initial viewport.
+const (
+    graphFixed: usize = 0
+    graphExternal: usize = 1
+    graphSized: usize = 2
+)
+
+func graphTarget(q: &mut GraphPacket, format: str, width: usize, height: usize, mode: usize) -> bool {
     if width == 0 || width > 2048 || height == 0 || height > 2048 {
         return false
     }
     var kind: usize
-    if format == "surface" {
+    if format == "surface" && mode == graphSized {
         kind = 1
     } else if format == "rgba16float" {
         kind = 2
     } else if format == "depth32float" {
         kind = 3
-    } else if external && format == "rgba8unorm" {
+    } else if mode == graphExternal && format == "rgba8unorm" {
         kind = 4
-    } else if external && format == "rgba8unorm-srgb" {
+    } else if mode == graphExternal && format == "rgba8unorm-srgb" {
         kind = 5
     } else {
         return false
@@ -275,12 +282,16 @@ func graphTarget(q: &mut GraphPacket, format: str, width: usize, height: usize, 
     graphWord(q, kind)
     graphWord(q, width)
     graphWord(q, height)
-    graphWord(q, graphBit(external))
+    graphWord(q, mode)
     return true
 }
 
 func graphTargets(q: &mut GraphPacket, g: &shader.Graph, frame: &GraphFrame, inputs: []GraphBinding) -> i32 {
-    if !graphTarget(q, "surface", frame.width, frame.height, false) {
+    let display = &g.resources[0]
+    if display.external || display.format != "surface" || display.width != 0 || display.height != 0 {
+        return GraphInvalid
+    }
+    if !graphTarget(q, "surface", frame.width, frame.height, graphSized) {
         return GraphExtent
     }
     for slot in 0..g.targetCount {
@@ -291,11 +302,13 @@ func graphTargets(q: &mut GraphPacket, g: &shader.Graph, frame: &GraphFrame, inp
         let target = &g.resources[id]
         var w = target.width
         var h = target.height
+        var mode = graphFixed
         if w == 0 && h == 0 {
+            mode = graphSized
             w = frame.width
             h = frame.height
         }
-        if target.external || target.physical != slot || !graphTarget(q, target.format, w, h, false) {
+        if target.external || target.physical != slot || target.format == "surface" || !graphTarget(q, target.format, w, h, mode) {
             return GraphInvalid
         }
     }
@@ -306,6 +319,10 @@ func graphTargets(q: &mut GraphPacket, g: &shader.Graph, frame: &GraphFrame, inp
             if r.physical >= g.targetCount {
                 return GraphInvalid
             }
+            let owner = g.resources[g.physical[r.physical]]
+            if owner.format != r.format || !shader.sameExtent(owner, g.resources[id]) {
+                return GraphInvalid
+            }
             q.textures[id] = 1 + r.physical
             continue
         }
@@ -314,7 +331,7 @@ func graphTargets(q: &mut GraphPacket, g: &shader.Graph, frame: &GraphFrame, inp
             return GraphBindings
         }
         let t = &inputs[i]
-        if !graphTarget(q, r.format, t.width, t.height, true) {
+        if !graphTarget(q, r.format, t.width, t.height, graphExternal) {
             return GraphBindings
         }
         let texel: usize = if r.format == "rgba16float" {
@@ -380,7 +397,7 @@ func graphPassInputs(q: &mut GraphPacket, g: &shader.Graph, p: &shader.GraphPass
     }
 }
 
-func graphDispatch(q: &mut GraphPacket, p: &shader.GraphPass, s: &shader.NativeStage, frame: &GraphFrame) -> bool {
+func graphDispatch(q: &mut GraphPacket, p: &shader.GraphPass, s: &shader.NativeStage) -> bool {
     graphWord(q, s.entryOffset)
     graphWord(q, s.entryBytes)
     for i in 0..3 {
@@ -392,12 +409,8 @@ func graphDispatch(q: &mut GraphPacket, p: &shader.GraphPass, s: &shader.NativeS
             if i == 2 {
                 return false
             }
-            let side = if i == 0 {
-                frame.width
-            } else {
-                frame.height
-            }
-            grid = 1 + (side - 1) / grid
+            // Keep the span so resize can resolve the new group count.
+            grid |= 0x10000
         }
         graphWord(q, grid)
     }
@@ -410,7 +423,13 @@ func graphDispatch(q: &mut GraphPacket, p: &shader.GraphPass, s: &shader.NativeS
 func graphDraw(q: &mut GraphPacket, g: &shader.Graph, p: &shader.GraphPass, s: &shader.NativeStage, frame: &GraphFrame) -> i32 {
     graphWord(q, p.colorCount)
     for i in 0..p.colorCount {
+        if i > 0 && !shader.sameExtent(g.resources[p.colors[i]], g.resources[p.colors[0]]) {
+            return GraphInvalid
+        }
         graphWord(q, q.textures[p.colors[i]])
+    }
+    if p.depth != 0 && p.colorCount > 0 && !shader.sameExtent(g.resources[p.depth], g.resources[p.colors[0]]) {
+        return GraphInvalid
     }
     graphWord(q, graphBit(p.load))
     for i in 0..4 {
@@ -487,7 +506,7 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
         return GraphExtent
     }
     q.buffers = 2 + g.uniformCount + g.bufferCount
-    q.n = 11
+    q.n = 12
     let buffers = graphBuffers(q, native, data, frame, inputs)
     if buffers != 0 {
         return buffers
@@ -519,7 +538,7 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
         }
         graphPassInputs(q, g, p, s, frame.count != 0)
         if compute {
-            if !graphDispatch(q, p, s, frame) {
+            if !graphDispatch(q, p, s) {
                 return GraphInvalid
             }
         } else {
@@ -533,7 +552,7 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
     if q.n >= q.words.len || passes == 0 {
         return GraphInvalid
     }
-    q.words[0] = 0x3247464b // KFG2 adds the number of captured display surfaces.
+    q.words[0] = 0x3347464b // KFG3 retains viewport sizes and tile spans.
     q.words[1] = frame.width as u32
     q.words[2] = frame.height as u32
     q.words[3] = math.max(1usize, frame.repeats) as u32
@@ -544,6 +563,7 @@ func graphPacket(q: &mut GraphPacket, native: &NativeGraph, data: []u8, frame: &
     q.words[8] = g.uniformCount as u32
     q.words[9] = native.guardBytes as u32
     q.words[10] = captures as u32
+    q.words[11] = g.maxSide as u32
     return 0
 }
 

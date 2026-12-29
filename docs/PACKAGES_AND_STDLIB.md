@@ -682,9 +682,22 @@ A program can do the same in memory, without a capability:
 2. Fill in the `source` of each one.
 3. Call `selena.CompileGraph(source, shaders[..count], &mut out)`, and read the plan from `out.plan[..out.planBytes]`. [`examples/selena/graph/main.kd`](../examples/selena/graph/main.kd) is a complete program.
 
+### Run a graph in a WebGPU browser
+
+```sh
+kuda build --target=webgpu -o pulse.html examples/selena/feedback/scene.sel
+```
+
+Open `pulse.html` to see a compute pass animate ten bars and issue
+an indirect draw. The file contains the player, shaders and graph.
+Append `?feedback` to read the frame and instance counts asynchronously.
+For a generated mesh, shadows, post-processing and interactive camera
+controls, try the [live brooch](SELENA_GRAPHS.md#play-the-same-scene-in-a-browser-and-on-a-mac).
+
 ### Run a graph on Apple Silicon
 
 ```sh
+kuda run examples/selena/metal -- --live
 kuda run examples/selena/metal -- brooch.png --verify
 ```
 
@@ -698,6 +711,8 @@ complete Kuda program and the frame layout.
 
 For live rendering, `OpenGraph` or `OpenWindowGraph` creates a persistent
 session. `SubmitGraph` returns a ticket for later polling and collection.
+After collecting all tickets, call `ResizeGraph` to change the viewport
+while retaining the mesh, pipelines, fixed textures and simulation history.
 See [persistent GPU resources](SELENA_GRAPHS.md#keep-gpu-resources-between-frames)
 for input lifetimes, backpressure and window resizing.
 

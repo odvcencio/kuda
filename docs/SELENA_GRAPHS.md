@@ -243,7 +243,9 @@ of zero skips those passes and uses their fallback buffers.
 
 The player compiles pipelines asynchronously and records reusable WebGPU
 render bundles. It keeps the mesh, pipelines, buffers and fixed targets
-across frames and rebuilds size-dependent views on resize. At most three
+across frames and rebuilds size-dependent views on resize. A `once`
+draw repeats only when its target was replaced. The player retains
+one-time compute results and fixed images. At most three
 frames can await completion. A full queue delays the next animation frame
 and preserves the latest input. Only a current canvas texture is presented.
 The same Selena bounds kernel checks indirect arguments on both platforms.
@@ -295,8 +297,10 @@ kuda run scripts/selena_webgpu -- --feedback "$PWD/pulse.html" 10
 
 The first command checks input, motion, pause, reset, the number of
 pending frames and a narrow viewport. It saves desktop, mobile and
-canvas images. The second checks the sky at its center. Supply four
-RGB triples instead to sample each quadrant in reading order. Add a
+canvas images. The second checks the sky at its center. Supply two RGB
+triples to check the center before and after resizing the canvas from
+1024 to 390 CSS pixels. Four triples sample the desktop quadrants in
+reading order. Add a
 final integer to set the graph's conditional count. The third command
 checks a counter in word zero and the given value in word one on both
 sides of a play and pause cycle. On WSL, put
@@ -387,10 +391,24 @@ Each poll replaces the input fields in `DisplayWindow`. Consume them
 before polling again. The [live example](../examples/selena/metal/live.kd)
 accumulates drag in drawable pixels, wheel motion in logical points and
 arrow and zoom key repeats in steps. Right and down are positive.
-Skip minimized frames. On resize, drain and reopen the session with
-the new pixel dimensions. The gate count, mesh and texture extents stay
-fixed for the lifetime of the session. The current limits are eight
-sessions per process and 2,048 pixels per axis, subject to `maxSide`.
+Skip minimized frames. The current limits are eight sessions per process
+and 2,048 pixels per axis, subject to `maxSide`.
+
+When the drawable size changes, stop submitting, collect every ticket
+and call `selena.ResizeGraph(&session, display.width, display.height)`.
+Use the latest values from `PollGraphWindow`. For an offscreen graph,
+pass the desired width and height directly. A completed ticket still
+owns its old readback size until collection. Resizing with outstanding
+tickets returns `GraphBusy`. A mismatch with the window returns
+`GraphWindow`. An extent outside the graph's limits returns `GraphExtent`.
+
+The same handle retains pipelines, geometry, history, external textures
+and fixed targets. The runtime recalculates tiled dispatch counts. The
+next submission repeats only those `once` draws whose images changed
+size. Replacement textures must fit alongside the old ones during the
+resize so an allocation failure can leave the session intact. The
+[resize example](../examples/selena/graph_tests/resize.kd) checks a
+fixed target and a viewport-sized target that start at the same size.
 
 Polling and collection never wait for GPU completion. If every frame
 slot is in use, submission returns `GraphBusy`. Collect a ticket and
