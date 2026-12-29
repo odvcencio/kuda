@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+### Added
+
+- Opt-in Linux/amd64 `io_uring` runtime backend (`--io=uring`) with safe fallback to `ppoll` (`#256`).
+- MIR v0 lowering, verification, optimization, and native emission pipeline (`--mir`) (`#260`).
+- Darwin/arm64 kqueue-backed task runtime, `par` concurrency, and networking (`#261`).
+- Self-hosted PTX kernel compilation for pointwise `f32` `par for` maps, BF16 maps, and Q8 attention (`#282`, `#293`, `#297`).
+- Pure-Kuda gitless `kuda get` with `std.flate` and `std.tar` archive extraction (`#271`).
+- Cross-platform `--tape` execution recording and replay (`#276`).
+- Standard library data codecs: upgraded `std.json` plus `std.xml`, `std.toml`, `std.csv`, and `std.cbor` (`#291`).
+- Compile-time `@derive(Json, Xml, Wire)` code generation (`#294`).
+- `wasm32` improvements: record references, package input and package linking, slice views, angle math (`sin`/`cos`/`tan` etc. with disjoint intrinsic IDs), and 256 KiB shadow stack (`#292`, `#295`, `#296`, `#299`, `#301`, `#303`).
+- `std.scene` layer composition (including blend-shape weight channels) and `std.selena` solid generation (`8b6c1f5`, `159c246`).
+- Directory digest support for `.mll` bundles (`#300`).
+
+### Fixed
+
+- TLS, X.509, DNS, and `fetch` security hardening: leaf key validation, BIT STRING padding checks, OS CSPRNG (`getrandom` / `libSystem`), exact IPv4/IPv6 DNS peer checks, sequence wraparound / `KeyUpdate` / temp-key wiping, and exclusive temp files (`#287`).
+- `cell-run` cryptographic `.kuda.seal` binding to ELF load-segment SHA-256, baseline `setrlimit` caps, and `--timeout=<ms>` (`#285`).
+- CLI, LSP, and MCP hardening: `os.self_exe` in `serve.kd`, buffered stdin reads, portable `chmod -- 0700`, `scripts/kuda_get.kd` sync, and updated MCP docs/module info (`#284`).
+- Compiler soundness: stack/arena escape and aliasing checks (`KD3002`), `@requires` verification across branches and loops, predicate composition, `bool`-with-number rejection, target-defined quiet-NaN sign behavior, and single-buffer vector tests (`#267`, `#277`, `#286`, `#289`, `#290`).
+- Compiler capacity and runtime fixes: `TMPDIR` harness and IR cap fixes, `[IR_MAX_TYPES]` / `sema` struct field kind cap, manifest mounts in self-host builds, and docs/site hygiene (`#283`, `#288`, `#298`, `#302`).
+
 ## [0.17.0] - 2026-12-29
 
 ### Added
