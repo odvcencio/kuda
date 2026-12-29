@@ -1437,6 +1437,126 @@ func commandCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
     report("get --archive names a file that is missing", get(i) == 1 && str.contains(text(), "cannot open") && str.contains(text(), "missing.tgz (error 2)"))
 }
 
+// A program `git` that is made up: it adds its arguments to the file GIT_LOG
+// and ends with status 1. With GIT_WORKS set it answers `--version`, and any
+// other call makes a module in the folder of its last argument.
+const MadeUpGit: str = """
+    pkg main
+
+    func main() -> i32 uses /fs:rw, /env:ro, /io/stdout:wo {
+        let log = fs.open_append(os.env("GIT_LOG") ?? "")
+        if log.err != 0 {
+            return 3
+        }
+        defer fs.close(log.val)
+        for i in 1..os.argc() {
+            if fs.append(log.val, os.argv(i).bytes()).err != 0 || fs.append(log.val, b" ").err != 0 {
+                return 3
+            }
+        }
+        if (os.env("GIT_WORKS") ?? "") == "" {
+            return 1
+        }
+        if os.argv(1) == "--version" {
+            println("git version 0")
+            return 0
+        }
+        let folder = os.argv(os.argc() - 1)
+        if fs.mkdir_all(folder).err != 0 {
+            return 3
+        }
+        return 0
+    }
+    """
+
+// Run `kuda get` in the folder dir with these folders as PATH. The made-up git
+// does its work if works is not empty.
+func getIn(dir: str, folders: str, works: str, args: []str) -> i32 uses /proc:exec, /fs:rw {
+    fs.unlink(path("git.log"))
+    var all: [16]str
+    all[0] = "-i"
+    all[1] = "-C"
+    all[2] = dir
+    all[3] = cat("PATH=", folders)
+    all[4] = cat("GIT_LOG=", path("git.log"))
+    all[5] = cat("GIT_WORKS=", works)
+    all[6] = cache
+    all[7] = compiler
+    all[8] = "get"
+    for i in 0..args.len {
+        all[9 + i] = args[i]
+    }
+    return run("/usr/bin/env", all[0..9 + args.len])
+}
+
+// Does what the made-up git got start with these arguments?
+func started(want: str) -> bool uses /fs:rw {
+    let fd = fs.open_ro(path("git.log"))
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    var buf: [4096]u8
+    let n = fs.pread(fd.val, 0, buf[..])
+    return n.err == 0 && buf[0..n.val].as_str().starts_with(want)
+}
+
+func gitNotStarted() -> bool uses /fs:rw {
+    return !fs.exists(path("git.log"))
+}
+
+// Which way a public module comes. No case uses the network: the version
+// `v1?x` cannot stand in an address, so the client of the compiler refuses it
+// before it connects, and git would take it.
+func wayCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let https: [2]str = ["github.com/a/b@v1", "--https"]
+    let both: [3]str = ["github.com/a/b@v1", "--https", "--git"]
+    report("get --https and --git exclude each other", get(both) == 2 && str.contains(text(), "usage: kuda get"))
+    let file: [4]str = ["github.com/a/b@v1", "--https", "--archive", path("good.tgz")]
+    report("get --https and --archive exclude each other", get(file) == 2 && str.contains(text(), "usage: kuda get"))
+    let repo: [4]str = ["github.com/a/b@v1", "--https", "--repo", "https://github.com/a/b.git"]
+    report("get --https and --repo exclude each other", get(repo) == 2 && str.contains(text(), "usage: kuda get"))
+    let hidden: [3]str = ["github.com/a/b@v1", "--https", "--private"]
+    report("get --https and --private exclude each other", get(hidden) == 2 && str.contains(text(), "usage: kuda get"))
+    let other: [2]str = ["example.com/a/b@v1", "--https"]
+    report("get --https refuses another host", get(other) == 2 && str.contains(text(), "--https cannot fetch example.com/a/b@v1"))
+    let pin: [2]str = ["github.com/a/b@0123456789abcdef0123456789abcdef01234567", "--https"]
+    report("get --https refuses a commit", get(pin) == 2 && str.contains(text(), "--https cannot be used with a commit"))
+    if os.darwin() {
+        report("get --https is refused on macOS", get(https) == 2 && str.contains(text(), "not on macOS"))
+        return
+    }
+    let bin = path("bin")
+    let plain = path("plain")
+    let nested = path("nested")
+    let project = path("project")
+    assert(fs.mkdir_all(bin).err == 0 && fs.mkdir_all(plain).err == 0 && fs.mkdir_all(path("nested/git")).err == 0 && fs.mkdir_all(project).err == 0)
+    save("git.kd", MadeUpGit.bytes())
+    let build: [4]str = ["build", "-o", path("bin/git"), path("git.kd")]
+    report("the made-up git builds", run(compiler, build) == 0)
+    // A file that nobody can start.
+    save("plain/git", b"no program")
+    let odd: [1]str = ["github.com/a/b@v1?x"]
+    let refused = "cannot stand in an address"
+    let first = cat(bin, ":/usr/bin:/bin")
+    report("get starts the git on the PATH", getIn(folder, first, "", odd) == 1 && started("--version ") && str.contains(text(), "git --version failed"))
+    report("get finds a git behind other folders", getIn(folder, cat(plain, cat("::", cat(nested, cat(":", first)))), "", odd) == 1 && started("--version "))
+    report("get with an empty PATH starts no git", getIn(bin, "", "", odd) == 2 && gitNotStarted() && str.contains(text(), refused))
+    report("get does not take a git from the folder of the command", getIn(bin, ":", "", odd) == 2 && gitNotStarted() && str.contains(text(), refused))
+    report("get does not take a git that is no program", getIn(folder, cat(plain, cat(":", nested)), "", odd) == 2 && gitNotStarted() && str.contains(text(), refused))
+    let forced: [2]str = ["github.com/a/b@v1?x", "--https"]
+    report("get --https does not start the git on the PATH", getIn(folder, first, "", forced) == 2 && gitNotStarted() && str.contains(text(), refused))
+    let good: [1]str = ["github.com/a/b@v1"]
+    let rc = getIn(folder, first, "yes", good)
+    let line = cat("fetched: github.com/a/b@v1 -> ", cat(path("cache/github.com/a/b@v1"), " (with git)\n"))
+    expect("get says that a module came with git", cat(text(), ""), line)
+    report("get clones the tag from GitHub", rc == 0 && fs.exists(path("cache/github.com/a/b@v1")) && started("--version clone --depth 1 --branch v1 -- https://github.com/a/b.git "))
+    save("project/kuda.toml", b"[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\nc = \"github.com/a/c@v1\"\n")
+    let bare: [0]str = []
+    let all = getIn(project, first, "yes", bare)
+    report("get fetches the modules of a manifest with git", all == 0 && str.contains(text(), "c@v1 (with git)"))
+}
+
 // Change bytes of a good archive, before and after its compression. The reader
 // must end with a result each time, and never with a failed check.
 func changed() uses /io/stdout:wo {
@@ -1504,6 +1624,7 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     used = mark
     hostileCases()
     commandCases()
+    wayCases()
     println("{} cases, {} failed", cases, failed)
     let cleanup: [3]str = ["-rf", "--", folder]
     if run("/bin/rm", cleanup) != 0 || failed != 0 {

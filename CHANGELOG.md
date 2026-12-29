@@ -63,6 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On Linux, `kuda get` fetches a public GitHub module with `git` if a program `git` is on the `PATH`. It used to take the HTTPS client built into `kuda` for each of them. Nobody outside the project has reviewed that client, and `kuda get` compares a module with no known digest, so the connection is the only protection of a first download. See "Fetch a module" in `kudac/standalone/README.md`.
+  - Without `git` on the `PATH`, `kuda get` uses the built-in client as before. The new option `--https` uses it even if `git` is there. It ends with status 2 for a private module, another host, a commit or a pseudo-version, and on macOS.
+  - The line `fetched:` ends with `(with git)` or `(over HTTPS with the built-in client)`. A script that takes the folder from the end of that line needs an update.
+  - If a repository has a tag and a branch with the name of the version, `git` takes the branch and the built-in client the tag.
+  - If the `git` on the `PATH` does not work, `kuda get` says so. It used to say that `git` is not available.
+  - `--git`, `--archive`, `--repo`, private modules and macOS work as before.
 - `wire.Crc32Ieee` computes an input of 256 bytes or more with a 256-entry table. The results are the same.
 - The self-hosted compiler refuses more programs that used to build and give a wrong value or crash.
   - A struct, a slice or an optional cannot stand where the program needs a number or a `bool`: an index, a bound of a slice or of a range, the condition of `assert` and `while`, the arguments of `os.exit` and `str.eq`, and the operand of a unary `-`. The build stops with `KD2015` or `KD2020`. The compiler used to take the address of the value as the number.
