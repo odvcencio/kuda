@@ -1002,12 +1002,19 @@ Use the native compiler to list sections before loading a model.
 
 ```sh
 ./bin/kudac mll-dir < model.mll
+kuda mll-dir --digests < model.mll
 ```
 
 The JSON lists the profile, declared file size and each section's tag,
 byte offset, size, flags and schema version. For example, an Eos language
 model can store its decoder in `XPLM`. A BERT package can have `XPBT`
 and `XPBW` sections. Use the Eos loader to validate and run the model.
+
+Use `--digests` when comparing Eos benchmark runs. The extra
+`declared_digest` field gives each section's 32-byte BLAKE3 digest from
+the directory in lowercase hex. It can identify a change to the declared
+weights or kernels even when section sizes stay the same. A matching
+declaration does not verify the payload.
 
 The native command reads up to 65,560 bytes from standard input, enough
 for a 24-byte header and 1,024 entries. It accepts a directory prefix
