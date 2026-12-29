@@ -2244,7 +2244,6 @@ The build stops with a message that names the feature and the platform:
 | `--facts` and `kuda facts` | Supported on `darwin/arm64`; reports imported `libSystem` functions in place of Linux system calls |
 | Names of system calls in a message about `@realtime` | `can block in a system call of macOS`. See "Verify a realtime function" |
 | `@assert_fact` on `system_calls` or `failure_calls` | `KD3404 @assert_fact: system_calls is not measured on darwin/arm64`. Assertions on the other facts are checked |
-| `kuda fetch` | `kuda fetch is not supported on darwin/arm64`. There is no trust store on macOS that it can read |
 | `kuda get` without `git` | `kuda get` starts `git` for every module from the network, as before. There is no trust store on macOS that `std.https` can read. `--archive` needs no `git` |
 
 `par`, channels, `alt`, `net`, `atomic` operations, `proc.run`, `proc.spawn`, `proc.exec`, files, standard
