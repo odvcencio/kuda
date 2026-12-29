@@ -377,6 +377,59 @@ func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return false
     }
     println("PASS sealed TCP and UDP over loopback")
+    return rings(source)
+}
+
+// Programs built with --io=uring. The filter does not see the operations of a
+// ring. So the kernel holds a list of allowed operations for each ring, and
+// the filter stops the program from making another one.
+func rings(loopback: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let empty: [0]str = []
+    if build("ring", loopback, mode(), "--io=uring") != 0 || !expect("ring", empty[..], 0, "tcp udp\n") {
+        eprintln("FAIL sealed program with rings: [{}]", text())
+        return false
+    }
+    arena files(16384) {
+        let data = fs.read_file(files, cat(path("ring"), ".seal.json")) ?? b""
+        let list = data.as_str()
+        let calls = "    {\"number\": 426, \"name\": \"io_uring_enter\"},\n    {\"number\": 427, \"name\": \"io_uring_register\"}\n  ],\n"
+        let operations = "\"ring_operations\": [\"poll\", \"accept\", \"cancel\", \"read\", \"send\", \"recv\"]\n}\n"
+        if !str.contains(list, calls) || !str.contains(list, operations) || str.contains(list, "io_uring_setup") {
+            eprintln("FAIL manifest of ring:\n{}", list)
+            return false
+        }
+    }
+    println("PASS a sealed program with rings cannot make another one, and its manifest lists their operations")
+    let source = """
+        pkg narrow
+
+        func main() -> !i32 uses /net/tcp:rw, /io/stdout:wo {
+            let server = net.listen("127.0.0.1:0")?
+            let peer = net.accept_timeout(server, 400)
+            println("accept {}", peer.err)
+            return 0
+        }
+        """
+    if build("narrow", source, mode(), "--io=uring") != 0 || !expect("narrow", empty[..], 0, "accept 110\n") {
+        return false
+    }
+    let script = "\"$1\" >/dev/null & p=$!; n=0; i=0; while [ $n = 0 ] && [ $i -lt 15 ]; do sleep 0.02; n=$(ls -l /proc/$p/fd | grep -c io_uring); i=$((i + 1)); done; wait $p; echo $n"
+    let count: [4]str = ["-c", script, "sh", path("narrow")]
+    if run("/bin/sh", count) == 0 && text() == "4\n" {
+        // Ask for operation 19 (close) where the program asks for 13 (accept).
+        if edit("narrow", "wide", b"\xb8\x0d\x00\x00\x00", b"\xb8\x13\x00\x00\x00") != 1 || !expect("wide", empty[..], 0, "accept 13\n") {
+            eprintln("FAIL an operation outside the list of a ring")
+            return false
+        }
+        println("PASS the kernel refuses a ring operation that is not in the list (error 13)")
+    } else {
+        println("SKIP this kernel gives no rings, so no list of operations to test")
+    }
+    let deny: [10]str = ["-i", "PATH=", compiler, "build", "-o", path("closed"), path("narrow.kd"), mode(), "--io=uring", "--seal-deny=accept4"]
+    if run("/usr/bin/env", deny) != 0 || !expect("closed", empty[..], 159, "") {
+        return false
+    }
+    println("PASS --seal-deny=accept4 also denies the accept of a ring (status 159)")
     return true
 }
 

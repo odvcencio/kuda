@@ -183,6 +183,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `std.wire`: `CheckGsxmHeader`, `CheckCellbinHeader`, `DecodeUvarint`, `ByteReader.Check` and `ByteWriter.Written`. `EncodeUvarint` returns an optional.
   - `std.http`: `Receive`, `Decode`, `Range`, `QueryValue`, `FormValue` and `Listener.AcceptClient`. `std.http` programs that parse a request now build with the self-hosted compiler. They used to stop with `expected identifier`.
   - The 36 functions that these replace keep their behavior and are marked `@deprecated`. Five of them, `DecodeBase64`, `DecodeBase64Url`, `DecodeUrl`, `DecodeForm` and `path.CleanInto`, are themselves new in this release.
+- `kuda build --io=uring` in the self-hosted compiler makes a Linux/amd64 program whose tasks do network operations and wait for the disk through io_uring. The source stays the same. An echo server with a task for each of 64 connections answers 331,000 requests per second on one thread instead of 245,000, with 0.04 system calls for each request instead of 3.9. One connection, `net.poll` loops and writes that wait for one disk flush after the other gain nothing.
+  - Such a program can have 4,096 tasks at the same time instead of 128, and `net.listen` asks for a queue of 4,096 connections instead of 128.
+  - `net.close` ends the operations of other tasks on that connection with error 9, also when they run on another thread.
+  - The program needs Linux 6.1 or later. If the kernel or a filter refuses the rings, it waits with `ppoll` and gives the same results.
+  - `--seal` works with the flag: the kernel holds a list of allowed operations for each ring, the program cannot make another ring, and the manifest has the list as `ring_operations`. A sealed program also has its rings under `kuda cell-run`. `--tape`, Linux/arm64 and macOS are refused with a message.
+  - A build without the flag, or with `--io=poll`, produces the same bytes as before. See "Serve many connections with io_uring" in `kudac/standalone/README.md`.
 
 ### Fixed
 

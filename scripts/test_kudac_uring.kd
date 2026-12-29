@@ -1,0 +1,1633 @@
+#!/usr/bin/env -S kuda run
+
+// Programs built with --io=uring. Supply the standalone compiler. Each
+// program is built with 1 and with 4 threads and must give the same output in
+// three runs: built without rings, with rings, and with rings that the kernel
+// refuses. For the last one a small program sets a filter first. All servers
+// use 127.0.0.1 and ports that the kernel chooses.
+var pool: [4194304]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+// False on a kernel that gives no rings. Then only the fallback is tested.
+var rings: bool
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+// Runs a shell script for at most 50 seconds. timeout ends the shell and all
+// programs that it started, so a case that hangs leaves nothing behind.
+func shell(script: str, first: str, second: str, third: str) -> i32 uses /proc:exec {
+    let args: [8]str = ["50", "/bin/sh", "-c", script, "sh", first, second, third]
+    return run("/usr/bin/timeout", args)
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(file: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data)
+    return res.err == 0 && res.val == data.len
+}
+
+// Puts the number of threads into a program.
+func withThreads(source: str, threads: str) -> str {
+    let mark = "THREADS"
+    for i in 0..source.len - mark.len {
+        if source[i..i + mark.len] == mark {
+            return cat(source[0..i], cat(threads, source[i + mark.len..source.len]))
+        }
+    }
+    return source
+}
+
+// Builds folder/name with up to two options.
+func build(name: str, source: str, first: str, second: str) -> i32 uses /proc:exec, /fs:rw {
+    let out = path(name)
+    let src = cat(out, ".kd")
+    fs.unlink(out)
+    if !save(src, source.bytes()) {
+        return -1
+    }
+    var args: [9]str = ["-i", "PATH=", compiler, "build", "-o", out, src, first, second]
+    var n: usize = 9
+    if second.len == 0 {
+        n = 8
+    }
+    if first.len == 0 {
+        n = 7
+    }
+    return run("/usr/bin/env", args[0..n])
+}
+
+func built(name: str, source: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    if build(name, source, option, "") == 0 && outputSize == 0 {
+        return true
+    }
+    eprintln("FAIL building {} with {}\n{}", name, option, text())
+    return false
+}
+
+// Runs folder/name with the folder as its argument, a pipe as its input and
+// room for 1,000 connections with both ends. before is a program that starts
+// it, or empty.
+func launch(before: str, name: str) -> i32 uses /proc:exec {
+    var script = "ulimit -Sn 4096; : | \"$1\" \"$2\""
+    if before.len != 0 {
+        script = "ulimit -Sn 4096; : | \"$3\" \"$1\" \"$2\""
+    }
+    return shell(script, path(name), folder, before)
+}
+
+func expect(before: str, name: str, status: i32, want: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let rc = launch(before, name)
+    if rc == status && text() == want {
+        return true
+    }
+    eprintln("FAIL {} {} exit {} expected {}, output [{}] expected [{}]", before, name, rc, status, text(), want)
+    return false
+}
+
+// A program for x86-64 that makes io_uring_setup, io_uring_enter and
+// io_uring_register fail and runs its arguments.
+func launcher(name: str, error: u8) -> bool uses /fs:rw, /io/stderr:wo {
+    // The headers of an ELF file with one segment at address 0x400000.
+    let header = b"\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00\x01\x00\x00\x00\x78\x00\x40\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x38\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00"
+    // prctl(PR_SET_NO_NEW_PRIVS, 1), seccomp(SECCOMP_SET_MODE_FILTER, 0,
+    // filter), execve(argv[1], argv + 1, environment), and exit(99) if one of
+    // them fails.
+    let code = b"\xb8\x9d\x00\x00\x00\xbf\x26\x00\x00\x00\xbe\x01\x00\x00\x00\x31\xd2\x45\x31\xd2\x45\x31\xc0\x0f\x05\xb8\x3d\x01\x00\x00\xbf\x01\x00\x00\x00\x31\xf6\xba\xd0\x00\x40\x00\x0f\x05\x85\xc0\x75\x1a\x48\x8b\x04\x24\x48\x8b\x7c\x24\x10\x48\x8d\x74\x24\x10\x48\x8d\x54\xc4\x10\xb8\x3b\x00\x00\x00\x0f\x05\xb8\x3c\x00\x00\x00\xbf\x63\x00\x00\x00\x0f\x05\x90\x90"
+    // The filter: load the number of the call. The number 425 is
+    // io_uring_setup. It returns the error in the lower byte of the third
+    // rule. Every other call is allowed.
+    let filter = b"\x04\x00\x00\x00\x00\x00\x00\x00\xe0\x00\x40\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x15\x00\x00\x01\xa9\x01\x00\x00\x06\x00\x00\x00\x01\x00\x05\x00\x06\x00\x00\x00\x00\x00\xff\x7f"
+    var data: [512]u8
+    var n: usize = 0
+    for c in header {
+        data[n] = c
+        n += 1
+    }
+    for c in code {
+        data[n] = c
+        n += 1
+    }
+    for c in filter {
+        data[n] = c
+        n += 1
+    }
+    data[n - 12] = error
+    fs.unlink(path(name))
+    let r = fs.create_executable(path(name), data[0..n])
+    if r.err != 0 {
+        eprintln("FAIL writing {}", name)
+        return false
+    }
+    return true
+}
+
+func three(name: str, source: str, threads: str, poll: bool, status: i32, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let program = withThreads(source, threads)
+    let plain = cat(name, cat("-poll-", threads))
+    let ring = cat(name, cat("-ring-", threads))
+    if !built(plain, program, "--io=poll") || !built(ring, program, "--io=uring") {
+        return false
+    }
+    // Containers often answer EPERM (1), and Linux before 6.1 EINVAL (22).
+    var refuse = "refuse-1"
+    if threads == "4" {
+        refuse = "refuse-22"
+    }
+    return (!poll || expect("", plain, status, want)) && expect("", ring, status, want) && expect(path(refuse), ring, status, want)
+}
+
+// Runs a program in all ways and prints what it shows.
+func same(name: str, source: str, status: i32, want: str, title: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !three(name, source, "1", true, status, want) || !three(name, source, "4", true, status, want) {
+        return false
+    }
+    println("PASS {}", title)
+    return true
+}
+
+func links() -> str {
+    return """
+        pkg links
+
+        // Two tasks, so the program has a scheduler. A shell counts the rings.
+        func count() uses /proc:exec, /io/stdout:wo {
+            let args: [2]str = ["-c", "ls -l /proc/$PPID/fd | grep -c io_uring"]
+            var data: [64]u8
+            var n: usize
+            let _r = proc.run("/bin/sh", args[..], b"", data, &mut n, 0)
+            print("rings {}", data[0..n].as_str())
+        }
+
+        func other() {}
+
+        func both() uses /proc:exec, /io/stdout:wo {
+            par {
+                count()
+                other()
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /proc:exec, /io/stdout:wo {
+            both()
+            return 0
+        }
+        """
+}
+
+func refused(first: str, second: str, want: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let rc = build("refused", "pkg none\n\nfunc main() -> i32 {\n    return 0\n}\n", first, second)
+    if rc == 2 && text() == want && !fs.exists(path("refused")) {
+        return true
+    }
+    eprintln("FAIL {} {} exit {}, output [{}] expected [{}]", first, second, rc, text(), want)
+    return false
+}
+
+func options() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let tape = "--io=uring cannot be combined with --tape: results arrive in shared memory, and a tape holds the results of system calls\n"
+    if !refused("--io=fast", "", "unknown option --io=fast (expected --io=poll or --io=uring)\n") || !refused("--io=uring", "--tape", tape) || !refused("--tape", "--io=uring", tape) {
+        return false
+    }
+    if !refused("--io=uring", "--platform=linux/arm64", "--io=uring supports linux/amd64 only\n") || !refused("--platform=darwin/arm64", "--io=uring", "--io=uring is not supported on darwin/arm64\n") {
+        return false
+    }
+    println("PASS --io=uring is refused with --tape, for arm64 and for macOS")
+    let plain = "pkg plain\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"plain\")\n    return 0\n}\n"
+    if build("plain", plain, "--io=uring", "") != 0 || text() != "note: --io=uring changes nothing in this program: it uses no par, chan, alt or net\n" || !expect("", "plain", 0, "plain\n") {
+        eprintln("FAIL a program without tasks: [{}]", text())
+        return false
+    }
+    let program = withThreads(links(), "4")
+    // The name of the source is in the program, so all have one name.
+    let copy: [2]str = [path("default"), path("kept")]
+    if !built("default", program, "") || run("/bin/cp", copy) != 0 {
+        return false
+    }
+    let first: [2]str = ["--io=poll", "--io=uring"]
+    let second: [2]str = ["", "--io=poll"]
+    for i in 0..2 {
+        if build("default", program, first[i], second[i]) != 0 || run("/usr/bin/cmp", copy) != 0 {
+            eprintln("FAIL {} {} changes a program: {}", first[i], second[i], text())
+            return false
+        }
+    }
+    println("PASS --io=poll is the default, and a program without tasks gets a note")
+    return true
+}
+
+// Linux 6.1 or later, and neither a setting nor a filter that forbids rings.
+func kernel() -> bool uses /proc:exec {
+    let script = "IFS=.-; set -- $(uname -r); [ $1 -gt 6 ] || { [ $1 -eq 6 ] && [ $2 -ge 1 ]; } || exit 1; [ \"$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)\" = 0 ] && grep -q '^Seccomp:[[:space:]]*0' /proc/self/status"
+    let args: [2]str = ["-c", script]
+    return run("/bin/sh", args) == 0
+}
+
+// Counts the rings among the open files of a program. Without this case a
+// program that never makes a ring would pass all others.
+func counted() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let one = withThreads(links(), "1")
+    let four = withThreads(links(), "4")
+    if !built("links-1", one, "--io=uring") || !built("links-4", four, "--io=uring") {
+        return false
+    }
+    if rings {
+        if !expect("", "links-1", 0, "rings 1\n") || !expect("", "links-4", 0, "rings 4\n") {
+            return false
+        }
+        println("PASS each worker has a ring")
+    } else {
+        println("SKIP this kernel or a filter gives no rings: the cases below test the fallback only")
+    }
+    let names: [3]str = ["refuse-1", "refuse-22", "refuse-38"]
+    for name in names {
+        if !expect(path(name), "links-1", 0, "rings 0\n") || !expect(path(name), "links-4", 0, "rings 0\n") {
+            return false
+        }
+    }
+    // Descriptors for four rings but not for all that belongs to them.
+    let limit: [4]str = ["-c", "ulimit -Sn 10; exec \"$1\"", "sh", path("links-4")]
+    if run("/bin/sh", limit) != 0 || text() != "rings 0\n" {
+        eprintln("FAIL a limit of 10 descriptors: [{}]", text())
+        return false
+    }
+    println("PASS a program runs without rings if the kernel refuses them or has no descriptor left")
+    return true
+}
+
+// The address of a listener on 127.0.0.1, in decimal digits.
+func loopback() -> str {
+    return """
+        var where: [32]u8
+
+        var size: usize
+
+        func resolve(fd: i32) -> !void uses /net:stat {
+            let host = "127.0.0.1:"
+            for i, c in host {
+                where[i] = c
+            }
+            var port = net.local_port(fd)? as usize
+            var scale: usize = 10000
+            size = host.len
+            while scale > 0 {
+                if port >= scale || size > host.len || scale == 1 {
+                    where[size] = (48 + port / scale % 10) as u8
+                    size += 1
+                }
+                scale /= 10
+            }
+        }
+
+        func endpoint() -> str {
+            return where[0..size].as_str()
+        }
+        """
+}
+
+func pairs() -> str {
+    return """
+        func wait(ms: u64) uses /clock:ro {
+            alt {
+                timeout(ms * 1000000) => {}
+            }
+        }
+
+        struct Pair {
+            near: i32,
+            far: i32,
+        }
+
+        func pair(l: i32) -> !Pair uses /net/tcp:rw {
+            let a = net.dial(endpoint())?
+            let b = net.accept(l)?
+            return Pair.{ near: a, far: b }
+        }
+        """
+}
+
+// An early close, a short read, a full send buffer, time limits, UDP and
+// net.poll.
+func talk() -> str {
+    return """
+        var big: [16777216]u8
+
+        func since(start: u64) -> u64 uses /clock:ro {
+            return (clock.mono_ns() - start) / 1000000
+        }
+
+        // The peer sends three bytes and leaves.
+        func early(l: i32) -> !void uses /net/tcp:rw, /io/stdout:wo {
+            let p = pair(l)?
+            net.write(p.near, b"abc")?
+            net.close(p.near)
+            var buf: [16]u8
+            let first = net.read(p.far, buf)?
+            let second = net.read(p.far, buf)?
+            var status: i32 = 0
+            for i in 0..100 {
+                let w = net.write(p.far, big[0..65536])
+                if w.err != 0 {
+                    status = w.err
+                    break
+                }
+            }
+            net.close(p.far)
+            println("early {} {} {}", first, second, status == 32 || status == 104)
+        }
+
+        // More bytes than the buffer holds, and bytes that come in two parts.
+        func short(l: i32) -> !void uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+            let p = pair(l)?
+            net.write(p.near, b"0123456789")?
+            var buf: [4]u8
+            var n = net.read(p.far, buf)?
+            print("short {}", buf[0..n].as_str())
+            n = net.read(p.far, buf)?
+            print(" {}", buf[0..n].as_str())
+            n = net.read(p.far, buf)?
+            print(" {}", buf[0..n].as_str())
+            let done = chan<i32>(1)
+            let seen = chan<i32>(16)
+            par {
+                {
+                    var part: [64]u8
+                    var have: usize = 0
+                    while have < 10 {
+                        let r = net.read(p.far, part[have..64])
+                        if r.err != 0 || r.val == 0 {
+                            break
+                        }
+                        print(" {}", r.val)
+                        have += r.val
+                        seen <- 1
+                    }
+                    println(" {}", part[0..have].as_str())
+                    done <- 0
+                }
+                {
+                    wait(10)
+                    let _a = net.write(p.near, b"x")
+                    let _s = <-seen
+                    let _b = net.write(p.near, b"abcdefghi")
+                }
+            }
+            let _d = <-done
+            net.close(p.near)
+            net.close(p.far)
+        }
+
+        func pattern(i: usize) -> u8 {
+            return ((i * 7 + i / 251) % 256) as u8
+        }
+
+        // The writer fills the send buffer while nobody reads.
+        func full(l: i32) -> !void uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+            let p = pair(l)?
+            let sent = chan<usize>(1)
+            let got = chan<usize>(1)
+            let other = chan<usize>(1)
+            par {
+                {
+                    let w = net.write(p.far, big[0..8388608])
+                    if w.err != 0 {
+                        sent <- 0
+                    } else {
+                        sent <- w.val
+                    }
+                }
+                {
+                    wait(30)
+                    var n: usize = 0
+                    var good = true
+                    var part: [16384]u8
+                    while n < 8388608 {
+                        let r = net.read(p.near, part)
+                        if r.err != 0 || r.val == 0 {
+                            break
+                        }
+                        for i in 0..r.val {
+                            good = good && part[i] == pattern(n + i)
+                        }
+                        n += r.val
+                    }
+                    if !good {
+                        n = 0
+                    }
+                    got <- n
+                }
+                {
+                    var n: usize = 0
+                    for i in 0..5 {
+                        wait(2)
+                        n += 1
+                    }
+                    other <- n
+                }
+            }
+            println("full {} {} {}", <-sent, <-got, <-other)
+            net.close(p.near)
+            net.close(p.far)
+        }
+
+        func limits(l: i32) -> !void uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+            let p = pair(l)?
+            var buf: [16]u8
+            var start = clock.mono_ns()
+            let a = net.read_timeout(p.far, buf, 25)
+            var took = since(start)
+            print("limits {} {}", a.err, took >= 25 && took < 5000)
+            start = clock.mono_ns()
+            let b = net.accept_timeout(l, 25)
+            took = since(start)
+            print(" {} {}", b.err, took >= 25 && took < 5000)
+            start = clock.mono_ns()
+            let c = net.write_timeout(p.far, big, 25)
+            took = since(start)
+            print(" {} {}", c.err, took >= 25 && took < 5000)
+            net.write(p.near, b"late")?
+            let n = net.read_timeout(p.far, buf, 2000)?
+            println(" {}", buf[0..n].as_str())
+            net.close(p.near)
+            net.close(p.far)
+        }
+
+        // Time limits that end at about the time when bytes arrive. None may be lost.
+        func edge(l: i32) -> !void uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+            let p = pair(l)?
+            let result = chan<usize>(2)
+            par {
+                {
+                    for i in 0..200 {
+                        let one: [1]u8 = [i as u8]
+                        let _n = net.write(p.near, one)
+                        wait(1)
+                    }
+                    net.close(p.near)
+                }
+                {
+                    var n: usize = 0
+                    var buf: [8]u8
+                    var good = true
+                    while true {
+                        let r = net.read_timeout(p.far, buf, 1)
+                        if r.err == 110 {
+                            continue
+                        }
+                        if r.err != 0 || r.val == 0 {
+                            break
+                        }
+                        for i in 0..r.val {
+                            good = good && buf[i] == ((n + i) as u8)
+                        }
+                        n += r.val
+                    }
+                    if !good {
+                        n = 0
+                    }
+                    result <- n
+                }
+            }
+            println("edge {}", <-result)
+            net.close(p.far)
+        }
+
+        func datagram() -> !void uses /net/udp:rw, /net:stat, /io/stdout:wo {
+            let a = net.udp_bind("127.0.0.1:0")?
+            resolve(a)?
+            let n = net.udp_send_to(a, endpoint(), b"udp")?
+            var data: [16]u8
+            var peer: [64]u8
+            let m = net.udp_recv_from(a, data, peer, 2000)?
+            let late = net.udp_recv_from(a, data, peer, 20)
+            println("datagram {} {} {}", n, data[0..m].as_str(), late.err)
+            net.close(a)
+        }
+
+        func poll(l: i32) -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let p = pair(l)?
+            let q = pair(l)?
+            let fds: [2]i32 = [p.far, q.far]
+            let events: [2]u16 = [1, 1]
+            let done = chan<i32>(1)
+            let quiet = chan<i32>(1)
+            par {
+                {
+                    var out: [2]u16
+                    let start = clock.mono_ns()
+                    let a = net.poll(fds, events, out, 20)
+                    let took = since(start)
+                    print("poll {} {} {}", a.err, a.val, took >= 20 && took < 5000)
+                    quiet <- 1
+                    let b = net.poll(fds, events, out, 2000)
+                    print(" {} {} {} {}", b.err, b.val, out[0], out[1])
+                    net.close(q.near)
+                    let c = net.poll(fds, events, out, 2000)
+                    println(" {} {} {} {}", c.err, c.val, out[0], out[1] & 1)
+                    done <- 0
+                }
+                {
+                    let _q = <-quiet
+                    wait(10)
+                    let _n = net.write(q.near, b"!")
+                }
+            }
+            let _d = <-done
+            net.close(p.near)
+            net.close(p.far)
+            net.close(q.far)
+        }
+
+        func run() -> !void uses /net/tcp:rw, /net/udp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            for i in 0..big.len {
+                big[i] = pattern(i)
+            }
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            early(l)?
+            short(l)?
+            full(l)?
+            limits(l)?
+            edge(l)?
+            poll(l)?
+            net.close(l)
+            let refused = net.dial(endpoint())
+            println("dial {}", refused.err)
+            datagram()?
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net/udp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+func closing() -> str {
+    return """
+        // One task waits for bytes on a connection and another one closes it. The next
+        // connection gets the same number. Its bytes must not reach the first task.
+        func round(l: i32, i: usize) -> !bool uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+            let p = pair(l)?
+            let ready = chan<i32>(1)
+            let first = chan<i32>(1)
+            let again = chan<i32>(1)
+            let second = chan<bool>(1)
+            par {
+                {
+                    var buf: [8]u8
+                    ready <- 1
+                    let r = net.read(p.far, buf)
+                    if r.err == 0 {
+                        first <- 1000 + (r.val as i32)
+                    } else {
+                        first <- r.err
+                    }
+                }
+                {
+                    let _r = <-ready
+                    wait(3 + (i % 3) as u64)
+                    net.close(p.far)
+                    let a = net.dial(endpoint()) ?? - 1
+                    let b = net.accept(l) ?? - 1
+                    again <- a
+                    let want: [2]u8 = [i as u8, 7]
+                    let _n = net.write(b, want)
+                    var buf: [8]u8
+                    let r = net.read_timeout(a, buf, 2000)
+                    second <- r.err == 0 && r.val == 2 && buf[0] == (i as u8) && buf[1] == 7
+                    net.close(a)
+                    net.close(b)
+                }
+            }
+            let e = <-first
+            let same = <-again == p.far
+            let good = <-second
+            net.close(p.near)
+            if e != 9 || !same || !good {
+                println("round {}: {} {} {}", i, e, same, good)
+                return false
+            }
+            return true
+        }
+
+        func accepted(l: i32) -> i32 uses /net/tcp:rw {
+            let r = net.accept(l)
+            return r.err
+        }
+
+        func run() -> !void uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            var n: usize = 0
+            for i in 0..100 {
+                if round(l, i)? {
+                    n += 1
+                }
+            }
+            // A listener closes while four tasks wait for connections.
+            let gone = chan<i32>(4)
+            par {
+                {
+                    gone <- accepted(l)
+                }
+                {
+                    gone <- accepted(l)
+                }
+                {
+                    gone <- accepted(l)
+                }
+                {
+                    gone <- accepted(l)
+                }
+                {
+                    wait(20)
+                    net.close(l)
+                }
+            }
+            println("closing {} {} {} {} {}", n, <-gone, <-gone, <-gone, <-gone)
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+            let r = run()
+            if r.err != 0 {
+                println("error {}", r.err)
+            }
+            return r.err
+        }
+        """
+}
+
+// 1,000 connections, open at the same time. Every reply must be the message
+// of its connection and round.
+func crowd() -> str {
+    return """
+        const EACH: usize = 250
+
+        const ROUNDS: usize = 8
+
+        // Fill a message that no other connection and no other round has.
+        func message(mut out: []mut u8, id: usize, round: usize) {
+            for i in 0..out.len {
+                out[i] = ((id * 31 + round * 7 + i * (id % 13 + 1)) % 256) as u8
+            }
+            out[0] = (id % 256) as u8
+            out[1] = (id / 256) as u8
+            out[2] = round as u8
+        }
+
+        func length(id: usize, round: usize) -> usize {
+            return 3 + (id * 17 + round * 101) % 300
+        }
+
+        func whole(fd: i32, mut into: []mut u8) -> bool uses /net/tcp:rw {
+            var n: usize = 0
+            while n < into.len {
+                let r = net.read(fd, into[n..into.len])
+                if r.err != 0 || r.val == 0 {
+                    return false
+                }
+                n += r.val
+            }
+            return true
+        }
+
+        // 250 connections of one task. All 1,000 are open before the first request.
+        func client(at: usize, opened: chan<i64>, start: chan<i64>, wrong: chan<i64>) uses /net/tcp:rw {
+            var fds: [250]i32
+            var bad: i64 = 0
+            for i in 0..EACH {
+                let r = net.dial(endpoint())
+                if r.err != 0 {
+                    bad += 1000
+                }
+                fds[i] = r.val
+            }
+            opened <- 1
+            bad += <-start
+            var out: [400]u8
+            var back: [400]u8
+            for round in 0..ROUNDS {
+                for i in 0..EACH {
+                    let n = length(at + i, round)
+                    message(out[0..n], at + i, round)
+                    let w = net.write(fds[i], out[0..n])
+                    if w.err != 0 {
+                        bad += 1
+                    }
+                }
+                for i in 0..EACH {
+                    let n = length(at + i, round)
+                    message(out[0..n], at + i, round)
+                    if !whole(fds[i], back[0..n]) || back[0..n].as_str() != out[0..n].as_str() {
+                        bad += 1
+                    }
+                }
+            }
+            for i in 0..EACH {
+                net.close(fds[i])
+            }
+            wrong <- bad
+        }
+
+        func gate(opened: chan<i64>, start: chan<i64>) {
+            var n: i64 = 0
+            for i in 0..4 {
+                n += <-opened
+            }
+            for i in 0..4 {
+                start <- n - 4
+            }
+        }
+
+        func clients(result: chan<i64>) uses /net/tcp:rw {
+            let opened = chan<i64>(4)
+            let start = chan<i64>(4)
+            par {
+                client(0, opened, start, result)
+                client(250, opened, start, result)
+                client(500, opened, start, result)
+                client(750, opened, start, result)
+                gate(opened, start)
+            }
+        }
+        """
+}
+
+func taskServer() -> str {
+    return """
+        // One task for each connection.
+        func serve(l: i32) uses /net/tcp:rw {
+            var buf: [4096]u8
+            let c = net.accept(l) ?? - 1
+            while true {
+                let n = net.read(c, buf)
+                if n.err != 0 || n.val == 0 {
+                    break
+                }
+                let w = net.write(c, buf[0..n.val])
+                if w.err != 0 {
+                    break
+                }
+            }
+            net.close(c)
+        }
+
+        func servers(l: i32) uses /net/tcp:rw {
+            split(l, 1000)
+        }
+
+        func split(l: i32, n: usize) uses /net/tcp:rw {
+            if n == 1 {
+                serve(l)
+                return
+            }
+            par {
+                split(l, n / 2)
+                split(l, n - n / 2)
+            }
+        }
+        """
+}
+
+func pollServer() -> str {
+    return """
+        // Eight tasks. Each asks net.poll about its connections and the listener.
+        func servers(l: i32) uses /net/tcp:rw, /net:stat {
+            let left = chan<i64>(1)
+            left <- 1000
+            par {
+                loop(l, left)
+                loop(l, left)
+                loop(l, left)
+                loop(l, left)
+                loop(l, left)
+                loop(l, left)
+                loop(l, left)
+                loop(l, left)
+            }
+        }
+
+        func loop(l: i32, left: chan<i64>) uses /net/tcp:rw, /net:stat {
+            var fds: [256]i32
+            var events: [256]u16
+            var out: [256]u16
+            var buf: [4096]u8
+            fds[0] = l
+            events[0] = 1
+            var n: usize = 1
+            while true {
+                let r = net.poll(fds[0..n], events[0..n], out[0..n], 50)
+                if r.err != 0 {
+                    return
+                }
+                if n == 1 && r.val == 0 {
+                    let m = <-left
+                    left <- m
+                    if m <= 0 {
+                        return
+                    }
+                }
+                var i = n - 1
+                while i > 0 {
+                    if out[i] != 0 {
+                        let got = net.read(fds[i], buf)
+                        var open = got.err == 0 && got.val != 0
+                        if open {
+                            let w = net.write(fds[i], buf[0..got.val])
+                            open = w.err == 0
+                        }
+                        if !open {
+                            net.close(fds[i])
+                            n -= 1
+                            fds[i] = fds[n]
+                            out[i] = out[n]
+                            let m = <-left
+                            left <- m - 1
+                        }
+                    }
+                    i -= 1
+                }
+                if out[0] != 0 && n < 256 {
+                    let c = net.accept_timeout(l, 0)
+                    if c.err == 0 {
+                        fds[n] = c.val
+                        events[n] = 1
+                        n += 1
+                    }
+                }
+            }
+        }
+        """
+}
+
+func crowdMain() -> str {
+    return """
+        func both(l: i32, result: chan<i64>) uses /net/tcp:rw, /net:stat {
+            par {
+                clients(result)
+                servers(l)
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0") ?? - 1
+            let r = resolve(l)
+            if r.err != 0 {
+                return r.err
+            }
+            let result = chan<i64>(4)
+            both(l, result)
+            var bad: i64 = 0
+            for i in 0..4 {
+                bad += <-result
+            }
+            println("crowd {} {}", 4 * EACH * ROUNDS, bad)
+            return 0
+        }
+        """
+}
+
+func flow() -> str {
+    return """
+        pkg flow
+
+        var turns: i64
+
+        func wait(ms: u64) uses /clock:ro {
+            alt {
+                timeout(ms * 1000000) => {}
+            }
+        }
+
+        func produce(id: i64, first: chan<i64>) {
+            for i in 0..500 {
+                first <- id * 1000 + i
+            }
+        }
+
+        func square(first: chan<i64>, second: chan<i64>, n: usize) {
+            var last: [4]i64
+            for i in 0..n {
+                let x = <-first
+                // Each receiver sees the items of one sender in their order.
+                let from = (x / 1000) as usize
+                assert(x % 1000 >= last[from])
+                last[from] = x % 1000 + 1
+                second <- x * x % 1000003
+            }
+        }
+
+        func total(second: chan<i64>, sum: chan<i64>, n: usize) {
+            var t: i64 = 0
+            for i in 0..n {
+                t += <-second
+            }
+            sum <- t
+        }
+
+        // Eight tasks send, four compute and four add. The channels are small, so
+        // tasks wait on both sides.
+        func pipeline() -> i64 {
+            let first = chan<i64>(1)
+            let second = chan<i64>(3)
+            let sum = chan<i64>(4)
+            par {
+                produce(0, first)
+                produce(1, first)
+                produce(2, first)
+                produce(3, first)
+                square(first, second, 1000)
+                square(first, second, 1000)
+                total(second, sum, 1500)
+                total(second, sum, 500)
+            }
+            return <-sum + <-sum
+        }
+
+        func count(first: chan<i64>, sum: chan<i64>) {
+            var last: i64 = 0
+            var n: i64 = 0
+            while true {
+                let x = <-first
+                if x < 0 {
+                    break
+                }
+                assert(x > last)
+                last = x
+                n += 1
+            }
+            sum <- n
+        }
+
+        func feed(first: chan<i64>) uses /clock:ro {
+            for i in 1..20001 {
+                first <- i as i64
+                if i % 1000 == 0 {
+                    wait(1)
+                }
+            }
+            for i in 0..5 {
+                first <- -1
+            }
+        }
+
+        // One task sends and five receive, which are often faster and wait.
+        func share() -> i64 uses /clock:ro {
+            let first = chan<i64>(4)
+            let sum = chan<i64>(5)
+            par {
+                feed(first)
+                count(first, sum)
+                count(first, sum)
+                count(first, sum)
+                count(first, sum)
+                count(first, sum)
+            }
+            var t: i64 = 0
+            for i in 0..5 {
+                t += <-sum
+            }
+            return t
+        }
+
+        // A channel of one item works as a lock. Each task gets its turn.
+        func lock(token: chan<i64>, n: usize) {
+            for i in 0..n {
+                let v = <-token
+                token <- v + 1
+            }
+        }
+
+        func locks() -> i64 {
+            let token = chan<i64>(1)
+            token <- 0
+            par {
+                lock(token, 1000)
+                lock(token, 1000)
+                lock(token, 1000)
+                lock(token, 1000)
+                lock(token, 1000)
+                lock(token, 1000)
+                lock(token, 1000)
+                lock(token, 1000)
+            }
+            return <-token
+        }
+
+        func tree(depth: usize) -> i64 uses /clock:ro {
+            if depth == 0 {
+                wait(50)
+                let _n = atomic.add_i64(&mut turns, 1)
+                return 1
+            }
+            let r = chan<i64>(2)
+            par {
+                {
+                    r <- tree(depth - 1)
+                }
+                {
+                    r <- tree(depth - 1)
+                }
+            }
+            return <-r + <-r
+        }
+
+        func burn(id: u64, sum: chan<u64>) {
+            var x: u64 = id + 1
+            for i in 0..3000000 {
+                x = (x * 6364136223846793005) ^ (x >> 13)
+            }
+            sum <- x % 1000
+        }
+
+        func busy() -> u64 {
+            let sum = chan<u64>(8)
+            par {
+                burn(0, sum)
+                burn(1, sum)
+                burn(2, sum)
+                burn(3, sum)
+                burn(4, sum)
+                burn(5, sum)
+                burn(6, sum)
+                burn(7, sum)
+            }
+            var t: u64 = 0
+            for i in 0..8 {
+                t += <-sum
+            }
+            return t
+        }
+
+        func rounds() -> i64 {
+            let c = chan<i64>(256)
+            for i in 0..2000 {
+                par {
+                    {
+                        c <- 1
+                    }
+                    {
+                        let _x = <-c
+                    }
+                }
+            }
+            return 2000
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /clock:ro, /io/stdout:wo {
+            let start = clock.mono_ns()
+            let leaves = tree(5)
+            let took = (clock.mono_ns() - start) / 1000000
+            println("flow {} {} {} {} {} {} {}", pipeline(), share(), locks(), leaves, took < 1000, busy(), rounds())
+            return 0
+        }
+        """
+}
+
+func dead() -> str {
+    return """
+        pkg dead
+
+        func both(a: chan<i64>, b: chan<i64>) {
+            par {
+                {
+                    a <- <-b
+                }
+                {
+                    b <- <-a
+                }
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 {
+            let a = chan<i64>(1)
+            let b = chan<i64>(1)
+            both(a, b)
+            return 0
+        }
+        """
+}
+
+func deep() -> str {
+    return """
+        pkg deep
+
+        func dive(n: usize, first: u8) -> u64 {
+            var block: [4096]u8
+            block[n % 4096] = first
+            if n == 0 {
+                return block[0] as u64
+            }
+            return dive(n - 1, first) + (block[n % 4096] as u64)
+        }
+
+        func both(depth: usize, sum: chan<u64>) {
+            par {
+                {
+                    sum <- dive(depth, 1)
+                }
+                {
+                    sum <- dive(10, 1)
+                }
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /io/stdout:wo {
+            let sum = chan<u64>(2)
+            both(2000, sum)
+            println("deep {}", <-sum + <-sum)
+            return 0
+        }
+        """
+}
+
+func disk() -> str {
+    return """
+        pkg disk
+
+        func number(id: usize, i: usize) -> u8 {
+            return ((id * 37 + i * 11 + i / 256) % 256) as u8
+        }
+
+        // Write a file in blocks, flush it, and read it back at other offsets.
+        func one(id: usize, good: chan<i64>) uses /fs:rw, /env:ro {
+            let folder = os.argv(1)
+            var name: [512]u8
+            for i, c in folder {
+                name[i] = c
+            }
+            name[folder.len] = 47
+            name[folder.len + 1] = 97 + (id as u8)
+            let fd = fs.open_rw(name[0..folder.len + 2].as_str()) ?? - 1
+            var data: [5000]u8
+            var sum: i64 = 0
+            for part in 0..8 {
+                for i in 0..5000 {
+                    data[i] = number(id, part * 5000 + i)
+                }
+                let w = fs.pwrite(fd, (part * 5000) as u64, data)
+                let s = fs.fsync(fd)
+                if w.err == 0 && w.val == 5000 && s.err == 0 {
+                    sum += 1
+                }
+            }
+            for part in 0..10 {
+                let r = fs.pread(fd, (part * 4096) as u64, data[0..4096])
+                var same = r.err == 0
+                if same {
+                    for i in 0..r.val {
+                        same = same && data[i] == number(id, part * 4096 + i)
+                    }
+                }
+                if same && (r.val == 4096 || (part == 9 && r.val == 40000 - 36864)) {
+                    sum += 10
+                }
+            }
+            let end = fs.pread(fd, 40000, data)
+            if end.err == 0 && end.val == 0 {
+                sum += 1000
+            }
+            let empty = fs.pread(fd, 0, data[0..0])
+            if empty.err == 0 && empty.val == 0 {
+                sum += 1000
+            }
+            fs.close(fd)
+            let bad = fs.pread(-1, 0, data)
+            if bad.err == 9 {
+                sum += 1000
+            }
+            good <- sum
+        }
+
+        func check() -> !void uses /fs:rw, /env:ro, /io/stdout:wo {
+            let good = chan<i64>(8)
+            par {
+                one(0, good)
+                one(1, good)
+                one(2, good)
+                one(3, good)
+                one(4, good)
+                one(5, good)
+                one(6, good)
+                one(7, good)
+            }
+            for i in 0..8 {
+                print("{} ", <-good)
+            }
+            // Standard input is a pipe. It has no offsets.
+            var data: [16]u8
+            let r = fs.pread(0, 0, data)
+            let s = fs.fsync(0)
+            let w = fs.fsync(-1)
+            println("{} {} {}", r.err, s.err, w.err)
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /fs:rw, /env:ro, /io/stdout:wo {
+            let r = check()
+            return r.err
+        }
+        """
+}
+
+func cached() -> str {
+    return """
+        pkg cached
+
+        func one(id: usize, good: chan<i64>) uses /fs:ro, /env:ro {
+            let folder = os.argv(1)
+            var name: [512]u8
+            for i, c in folder {
+                name[i] = c
+            }
+            name[folder.len] = 47
+            name[folder.len + 1] = 97 + (id as u8)
+            let fd = fs.open_ro(name[0..folder.len + 2].as_str()) ?? - 1
+            var data: [5000]u8
+            var sum: i64 = 0
+            for part in 0..8 {
+                let r = fs.pread(fd, (part * 5000) as u64, data)
+                if r.err == 0 && r.val == 5000 && data[7] == (((id * 37 + (part * 5000 + 7) * 11 + (part * 5000 + 7) / 256) % 256) as u8) {
+                    sum += 1
+                }
+            }
+            fs.close(fd)
+            good <- sum
+        }
+
+        func check() uses /fs:ro, /env:ro, /io/stdout:wo {
+            let good = chan<i64>(8)
+            par {
+                one(0, good)
+                one(1, good)
+                one(2, good)
+                one(3, good)
+                one(4, good)
+                one(5, good)
+                one(6, good)
+                one(7, good)
+            }
+            for i in 0..8 {
+                print("{} ", <-good)
+            }
+            println("read")
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /fs:ro, /env:ro, /io/stdout:wo {
+            check()
+            return 0
+        }
+        """
+}
+
+func budget() -> str {
+    return """
+        pkg budget
+
+        func save(id: usize, mut n: usize, status: chan<i32>) uses /fs:rw, /env:ro {
+            let folder = os.argv(1)
+            var name: [512]u8
+            for i, c in folder {
+                name[i] = c
+            }
+            name[folder.len] = 47
+            name[folder.len + 1] = 109 + (id as u8)
+            let fd = fs.open_rw(name[0..folder.len + 2].as_str()) ?? - 1
+            var data: [4096]u8
+            let a = fs.pwrite(fd, 0, data[0..n])
+            let s = fs.fsync(fd)
+            let b = fs.pwrite(fd, 0, data[0..n])
+            fs.close(fd)
+            status <- a.err * 10000 + s.err * 100 + b.err
+        }
+
+        @budget(disk_write = 6KiB)
+        func limited(id: usize, status: chan<i32>) uses /fs:rw, /env:ro {
+            save(id, 4096, status)
+        }
+
+        func both(status: chan<i32>) uses /fs:rw, /env:ro {
+            par {
+                limited(0, status)
+                limited(1, status)
+                save(2, 4096, status)
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /fs:rw, /env:ro, /io/stdout:wo {
+            let status = chan<i32>(3)
+            both(status)
+            println("budget {}", <-status + <-status + <-status)
+            return 0
+        }
+        """
+}
+
+func again() -> str {
+    return """
+        pkg again
+
+        func take(l: i32) uses /net/tcp:rw {
+            while true {
+                let c = net.accept(l)
+                if c.err != 0 {
+                    return
+                }
+                var buf: [16]u8
+                let _n = net.read(c.val, buf)
+                net.close(c.val)
+            }
+        }
+
+        func visit() uses /net/tcp:rw, /env:ro, /io/stdout:wo {
+            var buf: [16]u8
+            let c = net.dial(os.argv(1)) ?? - 1
+            println("up")
+            let _n = net.read_timeout(c, buf, 60000)
+        }
+
+        // Leave with an accept, a read and a time limit in the kernel.
+        func serve(l: i32) uses /net/tcp:rw, /env:ro, /io/stdout:wo {
+            par {
+                take(l)
+                take(l)
+                take(l)
+                visit()
+            }
+        }
+
+        @budget(threads = THREADS)
+        func main() -> i32 uses /net/tcp:rw, /net:stat, /env:ro, /io/stdout:wo {
+            let l = net.listen(os.argv(1))
+            if l.err != 0 {
+                println("error {}", l.err)
+                return 1
+            }
+            if os.argc() > 2 {
+                println("{}", net.local_port(l.val) ?? 0)
+                return 0
+            }
+            serve(l.val)
+            return 0
+        }
+        """
+}
+
+func network() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let common = cat("pkg server\n\n", cat(loopback(), pairs()))
+    let words = """
+        early 3 0 true
+        short 0123 4567 89 1 9 xabcdefghi
+        full 8388608 8388608 5
+        limits 110 true 110 true 110 true late
+        edge 200
+        poll 0 0 true 0 1 0 1 0 1 0 1
+        dial 111
+        datagram 3 udp 110
+
+        """
+    if !same("talk", cat(common, talk()), 0, words, "early close, short read, full send buffer, time limits, net.poll and UDP") {
+        return false
+    }
+    // Without rings, a worker that sleeps in ppoll does not see that another
+    // worker closed the descriptor. So that build runs with one thread only.
+    let source = cat(common, closing())
+    if !three("closing", source, "1", true, 0, "closing 100 9 9 9 9\n") || !three("closing", source, "4", false, 0, "closing 100 9 9 9 9\n") {
+        return false
+    }
+    println("PASS closing a connection ends the reads of other tasks, and the next one with its number is not mixed up")
+    return true
+}
+
+func thousand() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let common = cat("pkg crowded\n\n", cat(loopback(), crowd()))
+    if !same("loops", cat(common, cat(pollServer(), crowdMain())), 0, "crowd 8000 0\n", "1,000 connections at once with net.poll: 8,000 replies belong to their requests") {
+        return false
+    }
+    // A build without rings has 128 tasks.
+    let source = cat(common, cat(taskServer(), crowdMain()))
+    if !three("tasks", source, "1", false, 0, "crowd 8000 0\n") || !three("tasks", source, "4", false, 0, "crowd 8000 0\n") {
+        return false
+    }
+    println("PASS 1,000 connections at once with a task for each: 8,000 replies belong to their requests")
+    return true
+}
+
+func scheduling() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !same("flow", flow(), 0, "flow 713143150 20000 8000 32 true 3611 2000\n", "channels, a lock, sleeping, computing and nested tasks") {
+        return false
+    }
+    if !same("dead", dead(), 35, "", "tasks that all wait for each other end the program (status 35)") {
+        return false
+    }
+    return same("deep", deep(), 70, "stack overflow\n", "a stack overflow in a task is reported (status 70)")
+}
+
+func files() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !same("disk", disk(), 0, "3108 3108 3108 3108 3108 3108 3108 3108 29 22 9\n", "tasks write, flush and read files, and errors are those of the plain calls") {
+        return false
+    }
+    for threads in 0..2 {
+        // Take the files out of memory, so the reads wait for the disk.
+        let script = "for f in a b c d e f g h; do dd if=\"$1/$f\" iflag=nocache count=0 status=none; done"
+        let args: [4]str = ["-c", script, "sh", folder]
+        if run("/bin/sh", args) != 0 {
+            eprintln("FAIL dropping files from memory: [{}]", text())
+            return false
+        }
+        var number = "1"
+        if threads == 1 {
+            number = "4"
+        }
+        let name = cat("cached-", number)
+        if !built(name, withThreads(cached(), number), "--io=uring") || !expect("", name, 0, "8 8 8 8 8 8 8 8 read\n") {
+            return false
+        }
+    }
+    println("PASS tasks read files that are not in memory")
+    return same("budget", budget(), 0, "budget 280056\n", "a limit for disk writes holds in the tasks that it covers (error 28)")
+}
+
+// A server is killed with work in its rings. The next one must get the port.
+func restart() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let names: [2]str = ["1", "4"]
+    for threads in names {
+        let name = cat("again-", threads)
+        if !built(name, withThreads(again(), threads), "--io=uring") {
+            return false
+        }
+        if shell("port=$(\"$1\" 127.0.0.1:0 port)\ni=0\nwhile [ $i -lt 5 ]; do\n    : >\"$2\"\n    \"$1\" 127.0.0.1:$port >\"$2\" 2>&1 &\n    p=$!\n    n=0\n    until [ -s \"$2\" ] || [ $n -gt 500 ]; do\n        sleep 0.01\n        n=$((n + 1))\n    done\n    cat \"$2\"\n    kill -9 $p\n    wait $p 2>/dev/null\n    i=$((i + 1))\ndone\n", path(name), path("again.out"), "") != 0 || text() != "up\nup\nup\nup\nup\n" {
+            eprintln("FAIL restarting {}: [{}]", name, text())
+            return false
+        }
+    }
+    println("PASS a killed server starts again on the same port, five times")
+    return true
+}
+
+// A stop and a continue interrupt every wait in the kernel.
+func signals() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let script = "\"$1\" >\"$2\" 2>&1 & p=$!; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.02; kill -STOP $p; sleep 0.01; kill -CONT $p; done; wait $p; echo $?; cat \"$2\""
+    let names: [2]str = ["talk-ring-1", "talk-ring-4"]
+    for name in names {
+        let want = "0\nearly 3 0 true\nshort 0123 4567 89 1 9 xabcdefghi\nfull 8388608 8388608 5\nlimits 110 true 110 true 110 true late\nedge 200\npoll 0 0 true 0 1 0 1 0 1 0 1\ndial 111\ndatagram 3 udp 110\n"
+        if shell(script, path(name), path("signals.out"), "") != 0 || text() != want {
+            eprintln("FAIL {} with signals: [{}]", name, text())
+            return false
+        }
+    }
+    println("PASS ten stops and continues change no result")
+    return true
+}
+
+// A sealed program under cell-run. It makes its rings and its seal inside the
+// sandbox, talks to itself over 127.0.0.1 and reads a file of a folder that
+// cell-run shows it. A shell counts its rings from outside.
+func boxed() -> str {
+    return """
+        func reply(fd: i32) -> usize uses /net/tcp:rw {
+            var buf: [16]u8
+            let n = net.read(fd, buf) ?? 0
+            let _w = net.write(fd, buf[0..n])
+            return n
+        }
+
+        func ask(fd: i32) -> usize uses /net/tcp:rw {
+            var buf: [16]u8
+            let _w = net.write(fd, b"hello")
+            return net.read(fd, buf) ?? 0
+        }
+
+        func size(name: str) -> !usize uses /fs:ro {
+            var words: [16]u8
+            let file = fs.open_ro(name)?
+            return fs.pread(file, 0, words)?
+        }
+
+        @budget(threads = 2)
+        func main() -> !i32 uses /net/tcp:rw, /net:stat, /fs:ro, /env:ro, /clock:ro, /io/stdout:wo {
+            let l = net.listen("127.0.0.1:0")?
+            resolve(l)?
+            let p = pair(l)?
+            var a: usize
+            var b: usize
+            par {
+                a = reply(p.far)
+                b = ask(p.near)
+            }
+            let shown = size(os.argv(1))
+            let hidden = size("/etc/passwd")
+            println("{} {} {} {} {}", a, b, shown.err, shown.val, hidden.err)
+            wait(1000)
+            return 0
+        }
+        """
+}
+
+func sandbox() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if build("boxed", cat("pkg boxed\n\n", cat(loopback(), cat(pairs(), boxed()))), "--io=uring", "--seal") != 0 || !save(path("boxed.txt"), b"four") {
+        eprintln("FAIL building boxed: [{}]", text())
+        return false
+    }
+    let script = "\"$3\" cell-run --ro \"$2\" \"$1\" \"$2/boxed.txt\" >\"$2/boxed.out\" 2>&1 & p=$!; i=0; until [ -s \"$2/boxed.out\" ] || [ $i -gt 500 ]; do sleep 0.01; i=$((i + 1)); done; n=0; for c in $(pgrep -P $p); do n=$((n + $(ls -l /proc/$c/fd 2>/dev/null | grep -c io_uring))); done; wait $p; echo \"status $? rings $n\"; cat \"$2/boxed.out\""
+    let rc = shell(script, path("boxed"), folder, compiler)
+    if text().starts_with("status 71 ") {
+        println("SKIP cell-run cannot make its sandbox here: {}", text())
+        return true
+    }
+    var want = "status 0 rings 0\n5 5 0 4 2\n"
+    if rings {
+        want = "status 0 rings 2\n5 5 0 4 2\n"
+    }
+    if rc != 0 || text() != want {
+        eprintln("FAIL a sealed program with rings under cell-run: exit {} [{}]", rc, text())
+        return false
+    }
+    // The filter of the launcher stays in force inside the sandbox.
+    if shell(cat("\"$2/refuse-1\" ", script), path("boxed"), folder, compiler) != 0 || text() != "status 0 rings 0\n5 5 0 4 2\n" {
+        eprintln("FAIL the same without rings: [{}]", text())
+        return false
+    }
+    println("PASS a sealed program runs under cell-run with rings, and without them if the kernel refuses them")
+    return true
+}
+
+func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !launcher("refuse-1", 1) || !launcher("refuse-22", 22) || !launcher("refuse-38", 38) {
+        return false
+    }
+    rings = kernel()
+    return options() && counted() && network() && thousand() && scheduling() && files() && restart() && signals() && sandbox()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_uring path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-uring.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let ok = suite()
+    let last = text()
+    if !ok {
+        eprintln("FAIL --io=uring suite, last output [{}]", last)
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ok {
+        return 1
+    }
+    return 0
+}
