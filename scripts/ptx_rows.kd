@@ -632,39 +632,51 @@ func metal_glimmer() uses /io/stdout:wo {
             constant float &nextEps [[buffer(7)]],
             constant int &embedding [[buffer(8)]],
             constant int &tuned [[buffer(9)]],
+            constant uint &width [[buffer(10)]],
+            constant int &hasWeight [[buffer(11)]],
             uint2 group [[threadgroup_position_in_grid]],
-            uint tid [[thread_position_in_threadgroup]],
+            uint2 local [[thread_position_in_threadgroup]],
+            uint2 size [[threads_per_threadgroup]],
             uint sg [[simdgroup_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
-            threadgroup float first[8], second[8];
-            const uint width = 6656;
-            uint base = group.y * width + tid;
-            float values[26];
+            threadgroup float first[16], second[16];
+            uint tid = local.x;
+            uint stride = size.x;
+            ulong base = ulong(group.y) * width;
+            device float *row = x + base;
+            if (embedding) {
+                float sum = 0.0f;
+                for (uint i = tid; i < width; i += stride) {
+                    float v = row[i];
+                    sum = fma(v, v, sum);
+                }
+                float inv = rsqrt(glimmer_tg_sum_512(sum, tid, stride, sg, lane, first) / float(width) + eps);
+                for (uint i = tid; i < width; i += stride) row[i] *= inv;
+            } else {
+                float sum = 0.0f;
+                for (uint i = tid; i < width; i += stride) {
+                    float v = input[base + i];
+                    sum = fma(v, v, sum);
+                }
+                float inv = rsqrt(glimmer_tg_sum_512(sum, tid, stride, sg, lane, first) / float(width) + eps);
+                for (uint i = tid; i < width; i += stride) {
+                    row[i] += input[base + i] * inv * (1.0f + post[i]);
+                }
+            }
+            // Keep the original dynamic weight selection and multiply order.
+            // Reassociation here can change the rounded FP16 projection input.
             float sum = 0.0f;
-            #pragma unroll
-            for (uint j = 0; j < 26; ++j) {
-                uint k = base + j * 256;
-                float v = embedding ? x[k] : input[k];
-                values[j] = v;
+            for (uint i = tid; i < width; i += stride) {
+                float v = row[i];
                 sum = fma(v, v, sum);
             }
-            float inv = rsqrt(glimmer_tg_sum_512(sum, tid, 256, sg, lane, first) / float(width) + eps);
-            sum = 0.0f;
-            #pragma unroll
-            for (uint j = 0; j < 26; ++j) {
-                uint k = base + j * 256;
-                float v = values[j] * inv;
-                if (!embedding) v = x[k] + v * (1.0f + post[tid + j * 256]);
-                x[k] = v;
-                values[j] = v;
-                sum = fma(v, v, sum);
-            }
-            inv = rsqrt(glimmer_tg_sum_512(sum, tid, 256, sg, lane, second) / float(width) + nextEps);
-            #pragma unroll
-            for (uint j = 0; j < 26; ++j) {
-                float v = values[j] * inv * (1.0f + pre[tid + j * 256]);
-                if (tuned) outH[base + j * 256] = half(v);
-                else out[base + j * 256] = v;
+            float inv = rsqrt(glimmer_tg_sum_512(sum, tid, stride, sg, lane, second) / float(width) + nextEps);
+            for (uint i = tid; i < width; i += stride) {
+                float scale = 1.0f;
+                if (hasWeight) scale = 1.0f + pre[i];
+                float v = row[i] * inv * scale;
+                if (tuned) outH[base + i] = half(v);
+                else out[base + i] = v;
             }
         }
     """)
