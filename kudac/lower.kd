@@ -9,6 +9,9 @@ struct LowerSummary {
     expr_count: u32,
     call_count: u32,
     err_count: u32,
+    first_error_fn: u32,
+    first_error_off: u32,
+    first_error_reason_len: u32,
     ok: bool,
 }
 
@@ -318,6 +321,12 @@ var lw_first_error_fn: u32
 
 var lw_error_site: u32
 
+var lw_first_error_off: u32 = 0
+
+var lw_first_error_reason_buf: [160]u8
+
+var lw_first_error_reason_len: u32 = 0
+
 var lw_string_overflow: bool = false
 
 var g_lw_total_calls: u32 = 0
@@ -363,15 +372,45 @@ var lw_exit_count: u32 = 0
 // One row of up to 32 arguments for each of the 32 expression depths.
 var lw_args: [1024]u32
 
-func lw_error() {
+func lw_save_error_reason(reason: str) {
+    var lim = reason.len
+    if lim > lw_first_error_reason_buf.len {
+        lim = lw_first_error_reason_buf.len
+    }
+    for i in 0..lim {
+        lw_first_error_reason_buf[i] = reason[i]
+    }
+    lw_first_error_reason_len = lim as u32
+}
+
+func lw_first_error_reason() -> str {
+    return lw_first_error_reason_buf[0usize..(lw_first_error_reason_len as usize)].as_str()
+}
+
+func lw_error_at(site: u32, reason: str) {
     if g_lw_errs == 0 {
         lw_first_error_fn = lw_fi
+        if site != 0u32 {
+            lw_first_error_off = site
+        } else {
+            lw_first_error_off = lw_error_site
+        }
+        lw_save_error_reason(reason)
     }
     g_lw_errs += 1
 }
 
+func lw_error() {
+    lw_error_at(0u32, "")
+}
+
 func lw_bad() -> u32 {
     lw_error()
+    return IR_NONE
+}
+
+func lw_bad_at(site: u32, reason: str) -> u32 {
+    lw_error_at(site, reason)
     return IR_NONE
 }
 
@@ -1806,7 +1845,7 @@ func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, na
             }
             // Reject mutable slice parameters when their argument aliases readonly storage.
             if lw_wasm_records && fi < g_ir_fn_count && mir_ty_kind(pt) == IR_TY_SLICE && lw_mutable[mir_fn_param(fi, count)] && lw_wasm_readonly(arg) {
-                return lw_bad()
+                return lw_bad_at(lw_start[n], "mutable slice argument aliases readonly storage")
             }
             if pt == IR_NONE {
                 pt = mir_ex_ty(arg)
@@ -1931,7 +1970,10 @@ func lw_literal(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
 
 func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
     if depth >= 32u32 || n == 0 {
-        return lw_bad()
+        return lw_bad_at(0u32, "expression nesting depth exceeded")
+    }
+    if g_lw_errs == 0 {
+        lw_error_site = lw_start[n]
     }
     let sym: u32 = cst_sym[n] as u32
     let a: u32 = lw_first[n]
@@ -2722,7 +2764,7 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         let t: u32 = mir_ex_ty(place)
         // A writable slice local must not be rebound to a readonly alias.
         if lw_wasm_records && lw_wasm_readonly(place) {
-            lw_error()
+            lw_error_at(lw_start[a], "cannot assign to readonly binding")
             return
         }
         if mir_ty_kind(t) == IR_TY_GRANT || mir_ty_kind(t) == IR_TY_REF {
@@ -2733,7 +2775,7 @@ func lw_stmt(src: []u8, n: u32, dst: u32, depth: u32) {
         let val: u32 = lw_expr(src, lw_next[b], t, d)
         // Writable slice locals cannot take aliases from readonly storage.
         if lw_wasm_records && mir_ty_kind(t) == IR_TY_SLICE && lw_writable(place) && lw_wasm_readonly(val) {
-            lw_error()
+            lw_error_at(lw_start[lw_next[b]], "writable slice cannot alias readonly storage")
             return
         }
         var v: u32 = lw_cast(val, t)
@@ -2926,13 +2968,13 @@ func lw_register_type(src: []u8, di: u32) {
     let name: u32 = lw_child(n, g_sym_identifier)
     let h: u64 = lw_hash(src, name)
     if lw_units && lw_declared(ast_kind[di], h) {
-        lw_error()
+        lw_error_at(lw_start[name], "duplicate type declaration")
         return
     }
     if ast_kind[di] == AST_DECL_STRUCT {
         let i: u32 = g_ir_struct_count
         if i >= 64u32 {
-            lw_error()
+            lw_error_at(lw_start[name], "struct table full (max 64)")
             return
         }
         ir_struct_ty[i] = mir_add_type(IR_TY_STRUCT, i, 0u32)
@@ -3219,9 +3261,13 @@ func lw_signature(src: []u8, di: u32) {
         if (cst_sym[ch] as u32) == g_sym_param {
             let type_node: u32 = lw_after(src, ch, ":")
             let t: u32 = lw_wasm_param_type(src, type_node, 0u32)
-            let local = lw_local(src, lw_child(ch, g_sym_identifier), t, 1u8)
+            let name_node = lw_child(ch, g_sym_identifier)
+            let local = lw_local(src, name_node, t, 1u8)
             if local != IR_NONE {
-                lw_mutable[local] = lw_after(src, type_node, "mut") != 0
+                let first_tok = lw_first[ch]
+                let tk = mir_ty_kind(t)
+                let leading_mut = (tk == IR_TY_STRUCT || tk == IR_TY_ARRAY) && first_tok != 0 && first_tok != name_node && lw_eq(src, first_tok, "mut")
+                lw_mutable[local] = leading_mut || lw_after(src, type_node, "mut") != 0
             }
         }
         ch = lw_next[ch]
@@ -3253,6 +3299,10 @@ func lower_units_reset() {
     lw_units = true
     lw_host = false
     g_lw_errs = 0u32
+    lw_first_error_fn = 4294967295u32
+    lw_error_site = 0u32
+    lw_first_error_off = 0u32
+    lw_first_error_reason_len = 0u32
     lw_string_overflow = false
     g_lw_total_calls = 0u32
     g_saved_param_locs = 0u32
@@ -3438,7 +3488,7 @@ func lw_lower_bodies(src: []u8, unit: u32) {
         lw_fi += 1
     }
     if g_ir_ex_count >= IR_MAX_EXPRS || g_ir_st_count >= IR_MAX_STMTS {
-        lw_error()
+        lw_error_at(0u32, "IR expr/stmt table full")
     }
 }
 
@@ -3455,7 +3505,7 @@ func lower_single(blob: []u8, src: []u8, host: bool) -> LowerSummary {
     if lower_register_unit_decls(blob, src, 0u32) {
         lw_lower_bodies(src, 0u32)
     }
-    return LowerSummary.{ first_sig_digest: mir_sig_digest(0u32), first_body_digest: mir_body_digest(0u32), fn_count: g_ir_fn_count, local_count: g_ir_loc_count, stmt_count: g_ir_st_count, expr_count: g_ir_ex_count, call_count: g_lw_total_calls, err_count: g_lw_errs, ok: g_lw_errs == 0 }
+    return LowerSummary.{ first_sig_digest: mir_sig_digest(0u32), first_body_digest: mir_body_digest(0u32), fn_count: g_ir_fn_count, local_count: g_ir_loc_count, stmt_count: g_ir_st_count, expr_count: g_ir_ex_count, call_count: g_lw_total_calls, err_count: g_lw_errs, first_error_fn: lw_first_error_fn, first_error_off: lw_first_error_off, first_error_reason_len: lw_first_error_reason_len, ok: g_lw_errs == 0 }
 }
 
 // Anonymous records use the existing field layout, copy and return ABI.
