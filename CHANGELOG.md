@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kuda verify` proves polynomial identities over checked unsigned sums and products, including join counts over partitioned inputs. The verifier still requires every intermediate value to fit.
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
+- Programs for `windows/amd64` can use `par`, channels and `alt`, with the limits of Linux. `@budget(threads = N)` sets the number of threads, and without it there are four. A task that waits in `net` lets the other tasks run.
+  - `clock.sleep_ms` in a program with tasks waits and lets the other tasks run. In a Windows program without tasks it still returns at once.
+  - A Windows program that uses the network through a library, such as `x.web` or `std.https`, now builds. Before, the build stopped with `unsupported Linux system call on Windows`.
+  - A program that has no tasks has the same bytes as before.
 
 ### Fixed
 

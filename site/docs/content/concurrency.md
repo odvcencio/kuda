@@ -207,7 +207,7 @@ A program with `par`, channels or the network has a small scheduler inside. It s
 kuda build --io=uring -o server server.kd
 ```
 
-Programs for Windows have no `par`, `chan` or `alt`. Programs for Linux on arm64 and for macOS have them.
+Programs for Windows, for macOS and for Linux on arm64 have `par`, `chan` and `alt` too.
 
 ## Limit what a function may use
 

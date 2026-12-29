@@ -1,0 +1,976 @@
+pkg linuxrt
+
+// The scheduler of programs for Windows on amd64. Other builds do not read
+// this file. The compiler loads it before emit/native/linux.kd, and a function
+// here replaces the one with the same name there. The tasks, their order and
+// the channels are the same as on Linux.
+//
+// The functions that windows_parallel.kd emits have no body and the ABI
+// "linux". An import has the ABI "windows".
+extern "linux" func workerRecord() -> usize;
+
+extern "linux" func recordBytes() -> usize;
+
+extern "linux" func threadWord(at: usize) -> usize;
+
+extern "linux" func setThreadWord(at: usize, value: usize);
+
+extern "linux" func freshFrame(top: usize, frame: u64, pc: u64) -> u64;
+
+extern "linux" func resume(end: usize, limit: u64);
+
+extern "linux" func words(at: usize, n: usize) -> []mut u64;
+
+// Calls netStep if the program has the network, and nothing otherwise. So a
+// program without it does not load the library of the sockets.
+extern "linux" func network(step: usize, ns: i64);
+
+// winHandle of windows.kd.
+extern "linux" func fileHandle(fd: usize) -> usize;
+
+extern "windows" func VirtualAlloc(start: usize, size: usize, how: usize, protect: usize) -> usize;
+
+extern "windows" func CreateWaitableTimerExW(sa: usize, name: usize, flags: usize, access: usize) -> usize;
+
+extern "windows" func SetWaitableTimer(timer: usize, due: usize, period: usize, call: usize, arg: usize, wake: usize) -> usize;
+
+extern "windows" func WaitForMultipleObjects(count: usize, handles: usize, all: usize, ms: usize) -> usize;
+
+extern "windows" func CreateEventW(sa: usize, manual: usize, set: usize, name: usize) -> usize;
+
+extern "windows" func SetEvent(event: usize) -> usize;
+
+extern "windows" func CreateThread(sa: usize, size: usize, begin: usize, record: usize, flags: usize, id: usize) -> usize;
+
+extern "windows" func CloseHandle(handle: usize) -> usize;
+
+extern "windows" func AcquireSRWLockExclusive(lock: usize) -> usize;
+
+extern "windows" func ReleaseSRWLockExclusive(lock: usize) -> usize;
+
+extern "windows" func SwitchToThread() -> usize;
+
+const (
+    // A task can use as much of its stack as on Linux: 1 MiB without 16 KiB.
+    // The functions of Windows and the report of a failed check have the rest.
+    // The first page is never committed, so a function that needs still more
+    // ends the program there.
+    TaskBytes: usize = 1032192
+    StackBytes: usize = 1310720
+    GuardBytes: usize = 4096
+    // Places in the thread information block.
+    StackTop: usize = 8
+    StackEnd: usize = 16
+    StackMemory: usize = 0x1478
+)
+
+// The memory of the stack of each task. A slot keeps it for its next task.
+var stacks: [128]usize
+
+// The stack on which Windows starts the program: its top, its end and the
+// start of its memory.
+var firstStack: [3]usize
+
+struct Worker {
+    timer: usize,
+    // The sockets that the tasks of this worker wait for. See gather.
+    list: usize,
+    entries: usize,
+    // Entries with a socket, and whether an entry has none.
+    asked: usize,
+    known: bool,
+}
+
+// Worker-local, like current.
+var mine: Worker
+
+// What wakes a worker that waits: its event, or its socket while it waits for
+// sockets. See runnable.
+var events: [64]usize
+
+var watches: [64]bool
+
+// The lock of the scheduler. The thread that takes it also releases it. One
+// thread needs none.
+var guardWord: usize
+
+func acquire() {
+    if workerCount() > 1 {
+        AcquireSRWLockExclusive((&guardWord) as usize)
+    }
+}
+
+func release() {
+    if workerCount() > 1 {
+        ReleaseSRWLockExclusive((&guardWord) as usize)
+    }
+}
+
+func Start() {
+    if workerIndex() != 0 {
+        current = 128
+        acquire()
+        park()
+        assert(false)
+    }
+    state[0] = 6
+    firstStack[0] = threadWord(StackTop)
+    firstStack[1] = threadWord(StackEnd)
+    firstStack[2] = threadWord(StackMemory)
+    if workerCount() > 1 {
+        for w in 0..workerCount() {
+            events[w] = CreateEventW(0, 0, 0, 0)
+            assert(events[w] != 0, "no event for the tasks")
+        }
+    }
+    network(NetBegin, 0)
+}
+
+// Start the threads of the other workers at begin, each with its record.
+// Windows commits 64 KiB of the stack.
+func StartThreads(begin: usize) -> bool {
+    for w in 1..workerCount() {
+        let record = workerRecord() + w * recordBytes()
+        let first = words(record, 1)
+        first[0] = w as u64
+        let thread = CreateThread(0, 65536, begin, record, 0, 0)
+        if thread == 0 {
+            return false
+        }
+        CloseHandle(thread)
+    }
+    return true
+}
+
+func runnable(i: usize) {
+    state[i] = 1
+    let w = owner[i]
+    if w != workerIndex() && asleep[w] {
+        asleep[w] = false
+        if watches[w] {
+            network(NetRing, w as i64)
+        }
+        let set = SetEvent(events[w])
+        assert((set as u32) != 0)
+    }
+}
+
+// Windows checks the stack pointer against these three words when it handles
+// a fault, and some functions do so before they run.
+func useStack(top: usize, end: usize, memory: usize) {
+    setThreadWord(StackTop, top)
+    setThreadWord(StackEnd, end)
+    setThreadWord(StackMemory, memory)
+}
+
+// Commit a stack at once. Windows would grow it one page at a time, and a
+// Kuda function can skip a page.
+func newFrame(index: usize, frame: u64, pc: u64) -> u64 {
+    if stacks[index] == 0 {
+        let memory = VirtualAlloc(0, StackBytes, 0x2000, 4)
+        assert(memory != 0, "no address space for the stack of a task")
+        let used = VirtualAlloc(memory + GuardBytes, StackBytes - GuardBytes, 0x1000, 4)
+        assert(used != 0, "no memory for the stack of a task")
+        stacks[index] = memory
+    }
+    return freshFrame(stacks[index] + StackBytes, frame, pc)
+}
+
+// Wait for ns, or until another worker has work for this one. A number below
+// zero sets no limit. The scheduler looks at the clock again, so an early end
+// does no harm.
+func rest(ns: i64) {
+    if ns >= 0 && ns < 100000 {
+        SwitchToThread()
+        return
+    }
+    var handles: [2]usize
+    var count: usize = 0
+    if workerCount() > 1 {
+        handles[0] = events[workerIndex()]
+        count = 1
+    }
+    if ns >= 0 || count == 0 {
+        // Without a limit and without other workers, look once a second.
+        var due: i64 = -10000000
+        if ns >= 0 {
+            // A negative time counts from now, in steps of 100 ns.
+            due = 0 - (ns + 99) / 100
+        }
+        if mine.timer == 0 {
+            // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, which Windows has since
+            // 2018. The usual timer can be 16 ms late. TIMER_MODIFY_STATE |
+            // SYNCHRONIZE.
+            mine.timer = CreateWaitableTimerExW(0, 0, 2, 0x100002)
+            if mine.timer == 0 {
+                mine.timer = CreateWaitableTimerExW(0, 0, 0, 0x100002)
+            }
+            assert(mine.timer != 0, "no timer for the tasks")
+        }
+        let set = SetWaitableTimer(mine.timer, (&due) as usize, 0, 0, 0, 0)
+        assert((set as u32) != 0)
+        handles[count] = mine.timer
+        count += 1
+    }
+    let waited = WaitForMultipleObjects(count, (&handles) as usize, 0, 0xffffffff) as u32
+    assert(waited < 2)
+}
+
+// Enter on the scheduler stack with the lock held. Only this worker
+// dispatches its tasks.
+func Pick(sp: u64, limit: u64) -> u64 {
+    let record = workerRecord()
+    useStack(record + recordBytes(), record + 4096, record)
+    let w = workerIndex()
+    if current < 128 && state[current] != 0 {
+        stack[current] = sp
+        disk[current] = limit
+    }
+    while highest > 0 && state[highest] == 0 {
+        highest -= 1
+    }
+    while true {
+        var progress = false
+        var ready = false
+        var watching = false
+        var end: u64 = 0
+        for i in 0..highest + 1 {
+            let s = state[i]
+            if s == 1 || s == 3 || s == 5 || s == 6 || s == StateClosing || (s == 4 && deadline[i] != 0) {
+                progress = true
+            }
+            if s == 1 && (owner[i] == w || unstarted[i]) {
+                ready = true
+            }
+            if owner[i] != w || s < 3 || s > 5 {
+                continue
+            }
+            if s != 4 {
+                watching = true
+            }
+            if deadline[i] != 0 && (end == 0 || deadline[i] < end) {
+                end = deadline[i]
+            }
+        }
+        if !progress {
+            os.exit(35)
+        }
+        if !ready || watching {
+            var ns: i64 = -1
+            if ready {
+                ns = 0
+            } else if end != 0 {
+                let now = ticks()
+                ns = 0
+                if end > now {
+                    ns = (end - now) as i64
+                }
+            }
+            if watching {
+                network(NetGather, 0)
+            }
+            asleep[w] = ns != 0
+            watches[w] = watching
+            release()
+            if watching {
+                network(NetWait, ns)
+            } else if ns != 0 {
+                rest(ns)
+            }
+            acquire()
+            asleep[w] = false
+            if watching {
+                network(NetHarvest, 0)
+            }
+        }
+        var now: u64 = 0
+        if end != 0 {
+            now = ticks()
+        }
+        for i in 0..highest + 1 {
+            if owner[i] == w && state[i] >= 3 && state[i] <= 5 && deadline[i] != 0 && deadline[i] <= now {
+                expired[i] = true
+                state[i] = 1
+            }
+        }
+        var next = current
+        var chosen: usize = 128
+        for step in 0..highest + 1 {
+            next += 1
+            if next > highest {
+                next = 0
+            }
+            if state[next] != 1 {
+                continue
+            }
+            if owner[next] == w {
+                chosen = next
+                break
+            }
+            if chosen == 128 && unstarted[next] {
+                chosen = next
+            }
+        }
+        if chosen < 128 {
+            unstarted[chosen] = false
+            owner[chosen] = w
+            state[chosen] = 6
+            current = chosen
+            let saved = stack[chosen]
+            let ceiling = disk[chosen]
+            release()
+            if chosen == 0 {
+                useStack(firstStack[0], firstStack[1], firstStack[2])
+                resume(0, ceiling)
+            } else {
+                let memory = stacks[chosen]
+                useStack(memory + StackBytes, memory + GuardBytes, memory)
+                resume(memory + StackBytes - TaskBytes, ceiling)
+            }
+            return saved
+        }
+    }
+    return 0
+}
+
+// clock.sleep_ms in a program with tasks. The other tasks run meanwhile.
+func SleepTask(ms: u32) {
+    if ms != 0 {
+        Pause((ms as u64) * 1000000)
+    }
+}
+
+// --- The network ---
+// The functions of net, their time limits and the parsing of addresses are
+// those of emit/native/linux.kd. The declarations here replace the calls. A
+// program without tasks uses windows_net.kd alone.
+//
+// Error numbers and the bits of net.poll are those of Linux.
+extern "winsock" func WSAIoctl(s: usize, code: usize, input: usize, n: usize, output: usize, room: usize, done: usize, overlap: usize, call: usize) -> usize;
+
+const (
+    // The steps of netStep.
+    NetBegin: usize = 0
+    NetGather: usize = 1
+    NetWait: usize = 2
+    NetHarvest: usize = 3
+    NetRing: usize = 4
+    // INVALID_SOCKET.
+    NoSocket: usize = 0xffffffffffffffff
+    // WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT. Without the first,
+    // a send of one thread waits until WSAPoll of another thread has ended.
+    SocketFlags: usize = 129
+    SocketSlots: usize = 1024
+    // One entry for each task and 256 for its net.poll, and one more.
+    ListRoom: usize = 32897
+)
+
+// A descriptor is SocketBase plus the place of its socket. A place holds the
+// number of the socket plus one, or 0.
+var sockets: [1024]i64
+
+// The program has ended its side of the connection with net.shutdown.
+var sentEnd: [1024]bool
+
+// Why Windows has no sockets, or 0.
+var netError: i32
+
+// WSAPoll waits only for sockets. So each worker has one that is connected to
+// itself, and a byte in it ends the wait. One thread has none.
+var bellSockets: [64]usize
+
+func placeOf(fd: i32) -> usize {
+    if fd < SocketBase || fd >= SocketBase + (SocketSlots as i32) {
+        return SocketSlots
+    }
+    return (fd - SocketBase) as usize
+}
+
+func socketOf(fd: i32) -> usize {
+    let at = placeOf(fd)
+    if at == SocketSlots {
+        return NoSocket
+    }
+    return (atomic.load_i64(&sockets[at]) as usize) - 1
+}
+
+// The error for a descriptor without a socket. An open file is not one.
+func notSocket(fd: i32) -> i64 {
+    if fd >= 0 && fd < SocketBase && fileHandle(fd as usize) != 0 {
+        return -88
+    }
+    return -9
+}
+
+// The result of a socket call as the Linux kernel gives it.
+func netResult(rc: usize) -> i64 {
+    let n = rc as i32
+    if n < 0 {
+        return 0 - (winLast() as i64)
+    }
+    return n as i64
+}
+
+// Make a socket nonblocking and give it the lowest free number.
+func adopt(s: usize) -> i64 {
+    var on: u32 = 1
+    var rc = netResult(ioctlsocket(s, 0x8004667e, (&on) as usize))
+    if rc == 0 {
+        for i in 0..SocketSlots {
+            if atomic.load_i64(&sockets[i]) == 0 && atomic.cas_i64(&mut sockets[i], 0, (s + 1) as i64) {
+                sentEnd[i] = false
+                return (SocketBase as i64) + (i as i64)
+            }
+        }
+        rc = -24
+    }
+    let _closed = closesocket(s)
+    return rc
+}
+
+func socket(family: i32, kind: i32, protocol: i32) -> i64 {
+    if netError != 0 {
+        return 0 - (netError as i64)
+    }
+    var af = family as usize
+    if family == 10 {
+        af = 23
+    } else if family != 2 {
+        return -97
+    }
+    let s = WSASocketW(af, (kind & 15) as usize, protocol as usize, 0, 0, SocketFlags)
+    if s == NoSocket {
+        return 0 - (winLast() as i64)
+    }
+    if kind == DATAGRAM {
+        // Without this a datagram that nobody took makes the next receive
+        // fail. SIO_UDP_CONNRESET.
+        var off: u32 = 0
+        var done: u32 = 0
+        let _set = WSAIoctl(s, 0x9800000c, (&off) as usize, 4, 0, 0, (&done) as usize, 0, 0)
+    }
+    return adopt(s)
+}
+
+func closeFD(fd: i32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let rc = netResult(closesocket(s))
+    atomic.store_i64(&mut sockets[placeOf(fd)], 0)
+    return rc
+}
+
+// The callers set TCP_NODELAY, which has the numbers of Linux. They also set
+// SO_REUSEADDR, but on Windows that lets a second program take the port.
+func setOpt(fd: i32, level: i32, option: i32, value: &i32, size: u32) -> i64 {
+    if level != 6 {
+        return 0
+    }
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    return netResult(setsockopt(s, 6, option as usize, value as usize, size as usize))
+}
+
+// The callers read SO_ERROR.
+func getOpt(fd: i32, level: i32, option: i32, value: &mut i32, size: &mut u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let rc = netResult(getsockopt(s, 0xffff, 0x1007, value as usize, size as usize))
+    if rc == 0 && *value != 0 {
+        *value = winSockError(*value as usize)
+    }
+    return rc
+}
+
+func toWindows(addr: &[112]u8) -> [112]u8 {
+    var there = *addr
+    if there[0] == 10 {
+        there[0] = 23
+    }
+    return there
+}
+
+func fromWindows(addr: &mut [28]u8) {
+    if addr[0] == 23 {
+        addr[0] = 10
+    }
+}
+
+func bindFD(fd: i32, addr: &[112]u8, size: u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let there = toWindows(addr)
+    return netResult(bind(s, (&there) as usize, size as usize))
+}
+
+// Windows asks a port of this machine where nobody listens for two seconds.
+// Ask once, so that the error comes at once. SIO_TCP_INITIAL_RTO.
+func askOnce(s: usize, addr: &[112]u8) {
+    var here = addr[0] == 2 && addr[4] == 127
+    if addr[0] == 10 {
+        here = addr[23] == 1
+        for i in 8..23 {
+            here = here && addr[i] == 0
+        }
+    }
+    if here {
+        var rule: u32 = 0xfeffff
+        var done: u32 = 0
+        let _set = WSAIoctl(s, 0x98000011, (&rule) as usize, 4, 0, 0, (&done) as usize, 0, 0)
+    }
+}
+
+// Port 0 has no listener. Linux says that it refuses the connection.
+func connectFD(fd: i32, addr: &[112]u8, size: u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    if addr[2] == 0 && addr[3] == 0 {
+        return -111
+    }
+    askOnce(s, addr)
+    let there = toWindows(addr)
+    let rc = netResult(connect(s, (&there) as usize, size as usize))
+    if rc == -11 {
+        return -115
+    }
+    return rc
+}
+
+func listenFD(fd: i32, backlog: i32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    return netResult(listen(s, backlog as usize))
+}
+
+// The other side can leave before its connection is accepted. Windows then
+// says 104, and Linux 103.
+func acceptFD(fd: i32, addr: u64, size: u64, flags: i32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let peer = accept(s, 0, 0)
+    if peer != NoSocket {
+        return adopt(peer)
+    }
+    let err = winLast()
+    if err == 104 {
+        return -103
+    }
+    return 0 - (err as i64)
+}
+
+func localFD(fd: i32, addr: &mut [28]u8, size: &mut u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let rc = netResult(getsockname(s, addr as usize, size as usize))
+    fromWindows(addr)
+    return rc
+}
+
+func peerFD(fd: i32, addr: &mut [28]u8, size: &mut u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let rc = netResult(getpeername(s, addr as usize, size as usize))
+    fromWindows(addr)
+    return rc
+}
+
+func shutdownFD(fd: i32, how: i32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let rc = netResult(shutdown(s, how as usize))
+    if rc == 0 && how != 0 {
+        sentEnd[placeOf(fd)] = true
+    }
+    return rc
+}
+
+// The address of the first byte. An empty slice has none.
+func firstByte(data: []u8) -> usize {
+    if data.len == 0 {
+        return 0
+    }
+    return (&data[0]) as usize
+}
+
+// Windows takes all bytes of one send, however many, and needs as much memory
+// for them. Hand over a part, so that a slow reader slows the writer down.
+func portion(n: usize) -> usize {
+    if n > 262144 {
+        return 262144
+    }
+    return n
+}
+
+// MSG_PEEK is 2 on Linux and on Windows, so net.try_peek keeps it. After
+// net.shutdown a read finds the end, and a connection that Windows gave up
+// counts as one that the other side has reset.
+func recvFD(fd: i32, mut data: []mut u8, flags: i32, addr: u64, size: u64) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let n = netResult(recv(s, firstByte(data), winCount(data.len), (flags & 2) as usize))
+    if n == -108 {
+        return 0
+    }
+    if n == -103 {
+        return -104
+    }
+    return n
+}
+
+func sendFD(fd: i32, data: []u8, flags: i32, addr: u64, size: u64) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    let n = netResult(send(s, firstByte(data), portion(data.len), 0))
+    if n == -108 || n == -103 {
+        return -32
+    }
+    return n
+}
+
+func datagramIn(fd: i32, mut data: []mut u8, flags: i32, addr: &mut [28]u8, size: &mut u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    var empty: u8
+    var at = (&empty) as usize
+    if data.len > 0 {
+        at = firstByte(data)
+    }
+    let n = netResult(recvfrom(s, at, winCount(data.len), 0, addr as usize, size as usize))
+    fromWindows(addr)
+    // A datagram that is longer than data fills it all the same.
+    if n == -90 {
+        return data.len as i64
+    }
+    return n
+}
+
+// Port 0 is an invalid argument on Linux.
+func datagramOut(fd: i32, data: []u8, flags: i32, addr: &[28]u8, size: u32) -> i64 {
+    let s = socketOf(fd)
+    if s == NoSocket {
+        return notSocket(fd)
+    }
+    if addr[2] == 0 && addr[3] == 0 {
+        return -22
+    }
+    var there = *addr
+    if there[0] == 10 {
+        there[0] = 23
+    }
+    var empty: u8
+    var at = (&empty) as usize
+    if data.len > 0 {
+        at = firstByte(data)
+    }
+    // A length above the limit of a datagram gives error 90 like 65536.
+    var n = data.len
+    if n > 65536 {
+        n = 65536
+    }
+    return netResult(sendto(s, at, n, 0, (&there) as usize, size as usize))
+}
+
+func netStep(step: usize, ns: i64) {
+    if step == NetGather {
+        gather()
+    } else if step == NetWait {
+        waitSockets(ns)
+    } else if step == NetHarvest {
+        harvest()
+    } else if step == NetRing {
+        let one: u8 = 1
+        let _sent = send(bellSockets[ns as usize], (&one) as usize, 1, 0)
+    } else {
+        var info: [64]u64
+        let rc = WSAStartup(0x202, (&info[0]) as usize)
+        if rc != 0 {
+            netError = winSockError(rc)
+        } else if workerCount() > 1 {
+            for w in 0..workerCount() {
+                bellSockets[w] = bellSocket()
+            }
+        }
+    }
+}
+
+// A datagram socket on a free port of 127.0.0.1, connected to itself.
+func bellSocket() -> usize {
+    let s = WSASocketW(2, 2, 17, 0, 0, SocketFlags)
+    assert(s != NoSocket, "no socket to wake a thread")
+    var addr: [16]u8
+    addr[0] = 2
+    addr[4] = 127
+    addr[7] = 1
+    var size: u32 = 16
+    var on: u32 = 1
+    let at = (&addr) as usize
+    var rc = netResult(bind(s, at, 16))
+    if rc == 0 {
+        rc = netResult(getsockname(s, at, (&size) as usize))
+    }
+    if rc == 0 {
+        rc = netResult(connect(s, at, 16))
+    }
+    if rc == 0 {
+        rc = netResult(ioctlsocket(s, 0x8004667e, (&on) as usize))
+    }
+    assert(rc == 0, "no socket to wake a thread")
+    return s
+}
+
+// The list of a worker has two words for each socket, as WSAPoll takes them:
+// the socket, then what to look for and what it found. After room for all of
+// them comes one word for each entry: the entry in the form of batches, and in
+// its high 16 bits the place of its socket in the list plus one, or 0. The bell
+// of the worker comes after the last socket.
+func gather() {
+    if mine.list == 0 {
+        mine.list = VirtualAlloc(0, ListRoom * 24, 0x3000, 4)
+        assert(mine.list != 0, "no memory for the sockets of the tasks")
+    }
+    mine.entries = 0
+    mine.asked = 0
+    mine.known = false
+    let w = workerIndex()
+    for i in 0..highest + 1 {
+        if owner[i] != w {
+            continue
+        }
+        if state[i] == 3 {
+            offsets[i] = mine.entries
+            look(requests[i])
+        }
+        if state[i] == 5 {
+            offsets[i] = mine.entries
+            for j in 0..lengths[i] {
+                look(batches[i * 256 + j] & PollEntryMask)
+            }
+        }
+    }
+    if workerCount() > 1 {
+        let list = words(mine.list, ListRoom * 3)
+        list[mine.asked * 2] = bellSockets[w] as u64
+        list[mine.asked * 2 + 1] = 0x100
+    }
+}
+
+// Add an entry. A number below zero gets no answer, and one without a socket
+// has its answer already.
+func look(entry: u64) {
+    let list = words(mine.list, ListRoom * 3)
+    let n = mine.entries
+    mine.entries += 1
+    list[ListRoom * 2 + n] = entry
+    let fd = entry as u32 as i32
+    if fd < 0 {
+        return
+    }
+    let s = socketOf(fd)
+    if s == NoSocket {
+        mine.known = true
+        return
+    }
+    var bits: u64 = 0
+    if (entry & 0x4100000000) != 0 {
+        bits |= 0x100
+    }
+    if (entry & 0x8200000000) != 0 {
+        bits |= 0x200
+    }
+    if (entry & 0x10400000000) != 0 {
+        bits |= 0x10
+    }
+    list[mine.asked * 2] = s as u64
+    list[mine.asked * 2 + 1] = bits
+    mine.asked += 1
+    list[ListRoom * 2 + n] = entry | ((mine.asked as u64) << 48)
+}
+
+// What WSAPoll found for entry n: POLLERR is 1, POLLHUP 2 and POLLNVAL 4.
+func newsOf(n: usize) -> u64 {
+    let list = words(mine.list, ListRoom * 3)
+    let entry = list[ListRoom * 2 + n]
+    let at = (entry >> 48) as usize
+    if at != 0 {
+        return (list[at * 2 - 1] >> 16) & 65535
+    }
+    if (entry as u32 as i32) >= 0 {
+        return 4
+    }
+    return 0
+}
+
+// The bits of Linux for entry n: 1 with 0x40 is input, 4 with 0x100 room for
+// output, 0x2000 the end of what the other side sends, 8 an error, 16 the end
+// of both directions and 32 a number without a socket.
+func answer(n: usize) -> u64 {
+    let news = newsOf(n)
+    if news == 0 {
+        return 0
+    }
+    if (news & 4) != 0 {
+        return 32
+    }
+    let entry = words(mine.list, ListRoom * 3)[ListRoom * 2 + n]
+    let asked = (entry >> 32) & 65535
+    var bits: u64 = 0
+    var always: u64 = 0
+    if (news & 0x100) != 0 {
+        bits |= 0x41
+    }
+    if (news & 0x200) != 0 {
+        bits |= 0x82
+    }
+    if (news & 0x10) != 0 {
+        bits |= 0x104
+    }
+    // Windows says POLLHUP when the other side has ended its direction.
+    if (news & 2) != 0 {
+        bits |= 0x2041
+        if sentEnd[placeOf(entry as u32 as i32) & 1023] {
+            bits |= 0x104
+            always = 16
+        }
+    }
+    if (news & 1) != 0 {
+        bits |= 0x2145
+        always = 24
+    }
+    return (bits & asked) | always
+}
+
+// Look at all sockets of this worker until one has news or ns have passed. A
+// number below zero sets no limit. The lock is free meanwhile.
+func waitSockets(ns: i64) {
+    if mine.known {
+        let _news = askSockets(0)
+        return
+    }
+    if mine.asked == 0 {
+        if ns != 0 {
+            rest(ns)
+        }
+        return
+    }
+    var until: u64 = 0
+    if ns > 0 {
+        until = ticks() + (ns as u64)
+    }
+    while true {
+        // WSAPoll counts in milliseconds and can end 16 ms late. So it leaves
+        // the last part of a time limit to the timer.
+        var ms: usize = 0
+        var left: i64 = 0
+        if ns < 0 {
+            ms = 0xffffffff
+            left = 1000000
+        } else if ns > 0 {
+            left = (until as i64) - (ticks() as i64)
+            if left > 20000000 {
+                ms = ((left / 1000000) as usize) - 16
+                if ms > 0x7fffffff {
+                    ms = 0x7fffffff
+                }
+            }
+        }
+        let news = askSockets(ms)
+        if news == 2 || left <= 0 {
+            return
+        }
+        if ms == 0 || news == 1 {
+            if left > 1000000 {
+                left = 1000000
+            }
+            rest(left)
+        }
+        if news == 1 {
+            return
+        }
+    }
+}
+
+// Ask WSAPoll once. The result is 0 without news, 2 with news for a task, and
+// 1 if there is only news that no task has asked for. Windows would report
+// that again at once, so the caller waits a moment first.
+func askSockets(ms: usize) -> usize {
+    if mine.asked == 0 {
+        return 0
+    }
+    var count = mine.asked
+    if workerCount() > 1 {
+        count += 1
+    }
+    let rc = WSAPoll(mine.list, count, ms) as i32
+    if rc < 0 {
+        // Another worker closed one of the sockets, and has woken its task.
+        assert(WSAGetLastError() == 10038)
+        let list = words(mine.list, ListRoom * 3)
+        for n in 0..mine.asked {
+            list[n * 2 + 1] &= 0xffff
+        }
+        return 1
+    }
+    if rc == 0 {
+        return 0
+    }
+    if count != mine.asked && (words(mine.list, ListRoom * 3)[mine.asked * 2 + 1] >> 16) != 0 {
+        var heard: u64
+        let _bytes = recv(bellSockets[workerIndex()], (&heard) as usize, 8, 0)
+        return 2
+    }
+    for n in 0..mine.entries {
+        if answer(n) != 0 {
+            return 2
+        }
+    }
+    return 1
+}
+
+// Wake the tasks with news. A task in a call other than net.poll tries again
+// after any news.
+func harvest() {
+    let w = workerIndex()
+    for i in 0..highest + 1 {
+        if owner[i] != w {
+            continue
+        }
+        if state[i] == 5 {
+            for j in 0..lengths[i] {
+                let bits = answer(offsets[i] + j)
+                if bits != 0 {
+                    batches[i * 256 + j] = (batches[i * 256 + j] & PollEntryMask) | (bits << 48)
+                    state[i] = 1
+                }
+            }
+        }
+        if state[i] == 3 && newsOf(offsets[i]) != 0 {
+            state[i] = 1
+        }
+    }
+}

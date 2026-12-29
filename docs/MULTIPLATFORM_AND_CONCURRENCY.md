@@ -20,13 +20,13 @@ Without `--platform`, the program is for the system that the compiler runs on.
 | `linux/amd64` | A static program | nothing |
 | `linux/arm64` | A static program | `--seal`, `--io=uring`, `--pprof` |
 | `darwin/arm64` | A program for macOS 12 or later on Apple silicon | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`. A `--tape` program can replay but not record. |
-| `windows/amd64` | A 64-bit console program | `par`, `chan`, `alt`, `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts` |
+| `windows/amd64` | A 64-bit console program | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts` |
 
 When a program or an option does not fit the platform, the build stops and names it:
 
 ```text
-$ kuda build --platform=windows/amd64 -o app.exe tasks.kd
-tasks.kd:4 near 'par': KD2415 not supported by the native compiler yet: par on windows/amd64
+$ kuda build --platform=windows/amd64 --seal -o app.exe app.kd
+--seal is not supported on windows/amd64
 ```
 
 `--platform=ios/arm64` and `--platform=ios-simulator/arm64` write the program inside an app for an iPhone or iPad, or for the simulator. [Native code](NATIVE.md#ios-apps) says how such an app works and what it does not have.

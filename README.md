@@ -144,7 +144,7 @@ tests=1 passed=1 failed=0
 | `kuda build -o app .` | A static Linux/amd64 program |
 | `--platform=linux/arm64` | A static Linux/arm64 program |
 | `--platform=darwin/arm64` | A macOS program for Apple silicon |
-| `--platform=windows/amd64` | A Windows program, without `par`, `chan` and `alt` |
+| `--platform=windows/amd64` | A Windows program |
 | `--platform=ios/arm64` | The program inside an iOS app. `ios-simulator/arm64` is for the simulator. |
 | `--target=wasm32` | A WebAssembly module of numeric functions |
 | `--target=browser` | A JavaScript file that works with the page |

@@ -1,0 +1,134 @@
+// A server and its clients as tasks, with the same results on Windows, Linux
+// and macOS. Run it without arguments. It uses 127.0.0.1 only, on a port from
+// 20000 to 29999.
+pkg main
+
+import std.text
+
+@guarded
+var served: i64
+
+@guarded
+var turns: i64
+
+func endpoint(port: u16, mut buf: []mut u8) -> str {
+    let n = text.Put(buf, 0, b"127.0.0.1:")
+    let digits = text.FormatU64(port as u64, buf[n..]) ?? b""
+    return buf[..n + digits.len].as_str()
+}
+
+func open() -> !i32 uses /net/tcp:rw, /clock:ro {
+    let first = (clock.mono_ns() / 1000 % 10000) as usize
+    var buf: [32]u8
+    for i in 0..10000 {
+        let r = net.listen(endpoint((20000 + (first + i) % 10000) as u16, buf))
+        if r.err != 98 {
+            return r?
+        }
+    }
+    fail 98
+}
+
+// Send back what arrives, until the client has no more.
+func answer(fd: i32) uses /net/tcp:rw {
+    var buf: [4096]u8
+    while true {
+        let n = net.read(fd, buf) ?? 0
+        if n == 0 {
+            break
+        }
+        assert((net.write(fd, buf[..n]) ?? 0) == n)
+    }
+    net.close(fd)
+    atomic.add_i64(&mut served, 1)
+}
+
+func serve(l: i32) uses /net/tcp:rw {
+    for i in 0..4 {
+        let fd = net.accept(l) ?? -1
+        assert(fd >= 0)
+        answer(fd)
+    }
+}
+
+func ask(port: u16, seed: usize) -> !void uses /net/tcp:rw {
+    var name: [32]u8
+    let fd = net.dial(endpoint(port, name))?
+    defer net.close(fd)
+    var out: [3000]u8
+    for i in 0..out.len {
+        out[i] = (i * 7 + seed) as u8
+    }
+    for round in 0..20 {
+        net.write(fd, out)?
+        var back: [3000]u8
+        var got: usize = 0
+        while got < back.len {
+            let n = net.read(fd, back[got..])?
+            assert(n > 0)
+            got += n
+        }
+        assert(back[..] == out[..])
+    }
+    net.shutdown(fd, 1)?
+    var end: [1]u8
+    assert(net.read(fd, end)? == 0)
+}
+
+func client(port: u16, seed: usize) uses /net/tcp:rw {
+    for i in 0..2 {
+        assert(ask(port, seed + i).err == 0)
+    }
+}
+
+// This task works while the others wait for the network.
+func work() {
+    for i in 0..10 {
+        alt {
+            timeout(1ms) => {}
+        }
+        atomic.add_i64(&mut turns, 1)
+    }
+}
+
+// net.close ends the waits of the other tasks with error 9, and a time limit
+// ends a wait with 110.
+func stop(l: i32) uses /net/tcp:rw {
+    assert(net.accept_timeout(l, 20).err == 110)
+    par {
+        {
+            assert(net.accept(l).err == 9)
+        }
+        {
+            assert(net.accept(l).err == 9)
+        }
+        {
+            alt {
+                timeout(20ms) => {}
+            }
+            net.close(l)
+        }
+    }
+}
+
+func all() -> !void uses /net/tcp:rw, /net:stat, /clock:ro {
+    let l = open()?
+    let port = net.local_port(l)?
+    par {
+        serve(l)
+        serve(l)
+        client(port, 1)
+        client(port, 30)
+        client(port, 90)
+        client(port, 200)
+        work()
+    }
+    stop(l)
+}
+
+@budget(threads = 4)
+func main() uses /net/tcp:rw, /net:stat, /clock:ro, /io/stdout:wo {
+    assert(all().err == 0)
+    assert(served == 8 && turns == 10)
+    println("PASS windows-tasks-net")
+}

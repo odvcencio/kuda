@@ -216,6 +216,48 @@ func fixture(src: str, out: str, repeat: str, network: bool) uses /fs:rw, /proc:
     fs.unlink(out)
 }
 
+// A program with tasks. It holds the calls that start the threads, wait and
+// change stacks, and names the library of the sockets only if it needs that.
+// This program starts nothing else, so where the release host is Linux it runs
+// too and must print the same as on Windows.
+func tasks(src: str, says: str, out: str, repeat: str, network: bool) uses /fs:rw, /proc:exec {
+    assert(build(src, out, Windows, Native) == 0)
+    let first = fs.mmap_ro(out)
+    assert(first.err == 0 && relocations(first.val) > 0)
+    let image = first.val.as_str()
+    assert(image.contains("CreateThread") && image.contains("AcquireSRWLockExclusive") && image.contains("SetEvent"))
+    assert(image.contains("VirtualAlloc") && image.contains("CreateWaitableTimerExW") && image.contains("WaitForMultipleObjects"))
+    assert(image.contains("WS2_32.dll") == network && image.contains("WSAPoll") == network)
+    // mov gs:[rax], rcx tells Windows the bounds of the stack of a task.
+    assert(image.contains(b"\x65\x48\x89\x08".as_str()))
+    assert(build(src, repeat, Windows, Native) == 0)
+    let second = fs.mmap_ro(repeat)
+    assert(second.err == 0 && image == second.val.as_str())
+    fs.munmap(second.val)
+    fs.munmap(first.val)
+    fs.unlink(repeat)
+    fs.unlink(out)
+    if !os.arm64() && !os.darwin() && !os.windows() {
+        assert(build(src, out, "--platform=linux/amd64", Native) == 0)
+        let empty: [0]str = []
+        assert(invoke(out, empty) == 0 && output[..used].as_str() == says)
+        fs.unlink(out)
+    }
+}
+
+// Build a program and say whether it can start a thread.
+func threads(src: str, out: str, code: str) -> bool uses /fs:rw, /proc:exec {
+    let saved = fs.write_file(src, code.bytes())
+    assert(saved.err == 0 && saved.val == code.len)
+    assert(build(src, out, Windows, Native) == 0)
+    let made = fs.mmap_ro(out)
+    assert(made.err == 0)
+    let found = made.val.as_str().contains("CreateThread")
+    fs.munmap(made.val)
+    fs.unlink(out)
+    return found
+}
+
 func reject(src: str, out: str, code: str, diagnostic: str) uses /fs:rw, /proc:exec {
     let saved = fs.write_file(src, code.bytes())
     assert(saved.err == 0 && saved.val == code.len)
@@ -317,6 +359,18 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
         fs.unlink(out)
     }
     println("PASS Windows child processes and exit status")
+    tasks("scripts/testdata/windows_tasks.kd", "PASS windows-tasks\n", out, other, false)
+    tasks("scripts/testdata/windows_tasks_net.kd", "PASS windows-tasks-net\n", out, other, true)
+    // Each of the three words alone brings the tasks, with four threads. One
+    // thread starts no other. A program that uses the network without tasks
+    // keeps the calls for one thread, also if only a library names net.
+    assert(threads(src, out, "pkg app\nfunc main() { par { {} {} } }"))
+    assert(threads(src, out, "pkg app\nfunc main() { let c = chan<i32>(3); c <- 1 }"))
+    assert(threads(src, out, "pkg app\nfunc main() { alt { timeout(1ms) => {} } }"))
+    assert(!threads(src, out, "pkg app\n@budget(threads = 1)\nfunc main() { alt { timeout(1ms) => {} } }"))
+    assert(!threads(src, out, "pkg app\nfunc main() uses /net/tcp:rw { let l = net.listen(\"127.0.0.1:0\") }"))
+    assert(!threads(src, out, "pkg app\nimport x.web\nfunc main() uses /net/tcp:rw { var b: [64]u8; let h = web.ReadFixedHead(0, b[..], 1) }"))
+    println("PASS Windows tasks, channels and alt")
     // The compiler itself. It asks for the numbers of a file, so it does not
     // write a program over its source, and starts what `run` and `test` build.
     assert(build("kudac/standalone", out, Windows, Native) == 0)
@@ -332,8 +386,11 @@ func main() uses /fs:rw, /proc:exec, /io/stdout:wo {
     reject(src, out, "pkg app\nfunc main() uses /fs:rw { var id: [2]usize; let n = fs.identity(\"x\", id) }", "KD2415")
     reject(src, out, "pkg app\nextern \"windows\" func GetTickCount64() -> usize;\nfunc main() { let n = GetTickCount64() }", "a foreign call outside Windows runtime")
     reject(src, out, "pkg app\nextern \"winsock\" func socket(a: usize, b: usize, c: usize) -> usize;\nfunc main() { let n = socket(1,2,3) }", "a foreign call outside Windows runtime")
-    reject(src, out, "pkg app\nfunc main() { par { {} {} } }", "par on windows/amd64")
-    reject(src, out, "pkg app\nfunc main() { let c = chan<i32>(3) }", "chan on windows/amd64")
+    // Tasks have the limits of Linux.
+    reject(src, out, "pkg app\nfunc main() { let c = chan<i32>(257) }", "a channel size outside 1..256")
+    reject(src, out, "pkg app\nfunc main() { let c = chan<i32>(1); alt { c <- 1 => {} } }", "an alt arm other than timeout")
+    reject(src, out, "pkg app\nfunc main() { par { { let l = net.listen(\"127.0.0.1:0\") } {} } }", "KD4201")
+    reject(src, out, "pkg app\n@realtime\nfunc go(c: chan<i32>) { c <- 1 }\nfunc main() { let c = chan<i32>(1); go(c) }", "KD3405")
     reject(src, out, "pkg app\nfunc main() { let fd = fs.open_ro(\"test\") }", "KD4201")
     reject(src, out, "pkg app\nfunc main() { let fd = net.listen(\"127.0.0.1:12345\") }", "KD4201")
     reject(src, out, "pkg app\n@budget(stack=1B)\nfunc main() { var word: [2048]u8; word[2] = 3 }", "KD8003")
