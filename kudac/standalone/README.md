@@ -795,6 +795,14 @@ Three functions help a program that runs on several systems:
 
 `proc.fork`, `proc.start`, `proc.start_pipes` and the calls that go with them fail with error 38.
 
+#### Send binary messages from a Windows window
+
+Use `net.wss_dial(host, port, path, bearer)` in a function with `/net:rw`. Give it a DNS host name, a port such as `443` and a path starting with `/`. An empty bearer omits the authorization header. The Windows runtime uses WinHTTP over TLS and refuses redirects. A successful call returns a handle for one of 16 outbound WebSocket connections.
+
+Send each binary message with `net.wss_send(handle, bytes)`. Check the result before sending another message. Call `net.wss_close(handle)` when finished, including after a send error. These handles have a separate namespace from TCP sockets. There is no receive operation on these connections.
+
+Use `window.caption(title)` with `/window:rw` to change the title of the current window without reopening it. The result is false if the window is closed.
+
 #### Run the compiler on Windows
 
 The compiler itself is one of these programs:
