@@ -274,14 +274,23 @@ func initial() -> Event {
 
 `Level.Gain(7)` and `.Gain(7)` take the same arguments. The compiler checks
 the declared payload types after generic specialization. A missing or extra
-argument produces `KD2040`. A tag alone cannot initialize a payload.
+argument produces `KD2040`. A tag alone cannot initialize a payload. A
+variant with named fields takes them by name: `Shape.Rect.{ w: 2, h: 5 }`.
+
+Only a `match` reads a payload. `Level.Gain(n)` names the elements by
+position, `Shape.Rect { w, h }` names fields, and `_` skips an element. Each
+name is a read-only copy. A `match` on an enum has an arm for every variant,
+a `_` arm or an arm that is a name (`KD2301`). An arm with a condition does
+not count, because the condition can be false.
 
 For an inline tagged union, the tag starts at byte zero. Every variant uses
 one payload offset, aligned for the most demanding member. Tuple elements
 and record fields use their own alignment within that payload. For example,
 a one-byte tag followed by either a byte or an `i64` puts both values at
 offset 8. The union occupies 16 bytes. Layout follows by-value dependencies
-regardless of declaration order. Break recursive storage with a reference.
+regardless of declaration order. An enum that contains itself has no finite
+size (`KD2504`). Store a slice of it or an index, because a payload cannot
+hold a reference (`KD3001`).
 
 #### Tuples
 
@@ -325,8 +334,11 @@ drop a failure. The self-hosted compiler enforces the rules below in
 3. **A declaration without an initializer needs a zero value.** A
    reference has none. Neither has a record that holds one without a
    default, a tuple with such an element, nor an enum whose explicit
-   discriminants all differ from zero (`KD2018`).
-4. **A `match` on literals has a default arm** (`KD2301`).
+   discriminants all differ from zero, nor an enum whose first variant
+   holds a payload without a zero value (`KD2018`).
+4. **A `match` takes every value** (`KD2301`). On literals it has a default
+   arm: `_` or a name. On an enum or a `bool` it can have an arm for each
+   case instead. An arm with a condition does not count.
 5. **An implicit conversion keeps each value.** An integer widens within
    its signedness, and an unsigned integer widens to a larger signed
    type. Every other integer conversion, `f64` to `f32`, and a float to

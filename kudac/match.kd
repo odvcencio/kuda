@@ -1,0 +1,746 @@
+pkg kudac
+
+// Rules for enums that carry data and for `match`. The flow pass and the
+// escape rules of sema.kd call them.
+// The node of `fail E.V(...)` whose data the rules for errors judge.
+var mt_failing: u32
+
+// Notes that start with one of these stand in place of the text of the code.
+const MT_ARM: str = "match arm: "
+
+const MT_VALUE: str = "enum value: "
+
+const MT_LATE: str = "an earlier arm takes every value"
+
+func mt_say(code: u32, n: u32, a: str, b: str, c: str, d: str) {
+    let slot = g_sema_diag_count
+    fl_diag(code, n)
+    if slot == g_sema_diag_count {
+        return
+    }
+    ty_size = 0
+    if ty_put(a) && ty_put(b) && ty_put(c) && ty_put(d) && ty_size <= fl_words.len - fl_word_end {
+        sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+    }
+}
+
+var mt_digits: [20]u8
+
+func mt_number(n: usize) -> str {
+    var at = mt_digits.len
+    var left = n
+    while at == mt_digits.len || left != 0 {
+        at -= 1
+        mt_digits[at] = (48 + left % 10) as u8
+        left /= 10
+    }
+    return str.from_bytes(mt_digits[at..mt_digits.len])
+}
+
+// Say what a variant of enum di holds, and what node n gives it.
+func mt_takes(src: []u8, di: u32, variant: u32, given: str, count: usize, n: u32) {
+    let slot = g_sema_diag_count
+    fl_diag(2040, n)
+    if slot == g_sema_diag_count {
+        return
+    }
+    let data = mt_data(src, variant)
+    ty_size = 0
+    if ty_put(MT_VALUE) && ty_put(str.from_bytes(src[ast_name_start[di]..ast_name_end[di]])) && ty_put(".") && ty_put(fl_text(src, fl_child(variant, g_sym_identifier))) && ty_put(" takes ") && mt_list(fl_text(src, data), mt_count(src, data)) && ty_put(", found ") && mt_list(given, count) && ty_size <= fl_words.len - fl_word_end {
+        sema_diag_note_text[slot] = fl_keep(str.from_bytes(ty_buf[0..ty_size]))
+    }
+}
+
+func mt_list(open: str, count: usize) -> bool {
+    if open == "(" {
+        return ty_put("( ) with ") && ty_put(mt_number(count))
+    }
+    if open == "{" {
+        return ty_put("{ } with ") && ty_put(mt_number(count))
+    }
+    return ty_put("no data")
+}
+
+// The enum that the path `Enum.Variant` names, or AST_SYM_NONE.
+func mt_enum(src: []u8, path: u32) -> u32 {
+    if fl_sym(path) != g_ssym_field_expr && fl_sym(path) != g_ssym_scoped_ident {
+        return AST_SYM_NONE
+    }
+    let first = lw_first[path]
+    if fl_sym(first) != g_sym_identifier {
+        return AST_SYM_NONE
+    }
+    let di = fl_decl(src, first, SEMA_NS_TYPE)
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ENUM {
+        return AST_SYM_NONE
+    }
+    return di
+}
+
+func mt_variant(src: []u8, di: u32, name: str) -> u32 {
+    if di == AST_SYM_NONE {
+        return 0
+    }
+    var ch = lw_first[ast_cst_node[di]]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_enum_variant && fl_text(src, fl_child(ch, g_sym_identifier)) == name {
+            return ch
+        }
+        ch = lw_next[ch]
+    }
+    return 0
+}
+
+// The bracket that opens the data of a variant, or 0. `Name(5)` gives a tag.
+func mt_data(src: []u8, variant: u32) -> u32 {
+    var ch = lw_first[variant]
+    while ch != 0 {
+        let text = fl_text(src, ch)
+        if text == "{" || text == "(" {
+            if text == "(" && fl_sym(lw_next[ch]) == fl_int {
+                return 0
+            }
+            return ch
+        }
+        ch = lw_next[ch]
+    }
+    return 0
+}
+
+// The parts of a list between brackets, without the commas.
+func mt_count(src: []u8, open: u32) -> usize {
+    var n: usize = 0
+    if open == 0 {
+        return 0
+    }
+    var ch = lw_next[open]
+    while ch != 0 && lw_next[ch] != 0 {
+        if fl_text(src, ch) != "," {
+            n += 1
+        }
+        ch = lw_next[ch]
+    }
+    return n
+}
+
+// The bytes of a @wire struct are all named, and an enum with data has unused ones.
+func mt_in_wire(src: []u8, ty: u32) -> bool {
+    let di = fl_lookup_type(src, fl_codec_alias(src, ty))
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ENUM {
+        return false
+    }
+    var ch = lw_first[ast_cst_node[di]]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_enum_variant && mt_data(src, ch) != 0 {
+            mt_say(2201, ty, MT_VALUE, "a @wire struct cannot hold an enum with data", "", "")
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+// A zero value of the first variant needs a zero value of each of its parts.
+func mt_no_zero(src: []u8, variant: u32, depth: u32) -> bool {
+    let open = mt_data(src, variant)
+    if open == 0 {
+        return false
+    }
+    var ch = lw_next[open]
+    while ch != 0 && lw_next[ch] != 0 {
+        var ty = ch
+        if fl_sym(ch) == g_sym_field_decl {
+            ty = fl_after(src, ch, ":")
+        }
+        if fl_no_zero(src, ty, depth + 1) {
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+// The type of part `index` of a variant with `(`.
+func mt_part(src: []u8, open: u32, index: usize) -> u32 {
+    var n: usize = 0
+    var ch = lw_next[open]
+    while ch != 0 && lw_next[ch] != 0 {
+        if fl_text(src, ch) != "," {
+            if n == index {
+                return ch
+            }
+            n += 1
+        }
+        ch = lw_next[ch]
+    }
+    return 0
+}
+
+// The type of field `name` of a variant with `{`, or 0.
+func mt_field(src: []u8, open: u32, name: str) -> u32 {
+    var ch = lw_next[open]
+    while ch != 0 {
+        if fl_sym(ch) == g_sym_field_decl && fl_text(src, fl_child(ch, g_sym_identifier)) == name {
+            return fl_after(src, ch, ":")
+        }
+        ch = lw_next[ch]
+    }
+    return 0
+}
+
+// The value that a variant of enum di holds with type node ty. The type of
+// the enum value gives the arguments of a generic enum.
+func mt_held(src: []u8, di: u32, ty: u32, whole: u32) -> FlowValue {
+    var v: FlowValue
+    if di == AST_SYM_NONE || ty == 0 {
+        return v
+    }
+    if sema_type_arity[di] == 0 {
+        v = fl_value(src, ty)
+        v.owner = 0
+        return v
+    }
+    if ty_on {
+        mt_enter(src, di, whole)
+        v.named = ty_of(src, ty)
+        ty_params = 0
+    }
+    return v
+}
+
+// Bind the parameters of enum di to the arguments of the type `whole`.
+func mt_enter(src: []u8, di: u32, whole: u32) {
+    ty_params = 0
+    ty_list(src, ast_cst_node[di])
+    let text = ty_text(whole)
+    var from = ty_base(text)
+    for i in 0..ty_params {
+        if from + 1 < text.len {
+            let end = ty_argument(text, from + 1)
+            ty_bound[i] = ty_intern(fl_word(text, from + 1, end))
+            from = end
+            while from + 1 < text.len && text[from + 1] == 32 {
+                from += 1
+            }
+        }
+    }
+}
+
+// `Enum.Variant(a, b)`. The path is the callee of the call n.
+func mt_construct(src: []u8, n: u32, path: u32, di: u32, goal: u32) -> FlowValue {
+    let variant = mt_variant(src, di, fl_text(src, lw_last[path]))
+    if variant == 0 {
+        fl_diag(2302, lw_last[path])
+    }
+    let open = mt_data(src, variant)
+    let list = lw_next[path]
+    var whole = goal
+    if sema_type_arity[di] != 0 && !ty_text(goal).starts_with(fl_text(src, lw_first[path])) {
+        whole = 0
+    }
+    var index: usize = 0
+    var ch = lw_next[list]
+    while ch != 0 && lw_next[ch] != 0 {
+        if fl_text(src, ch) != "," {
+            var ty: u32 = 0
+            if open != 0 && fl_text(src, open) == "(" {
+                ty = mt_part(src, open, index)
+            }
+            mt_store(src, di, ty, whole, ch)
+            index += 1
+        }
+        ch = lw_next[ch]
+    }
+    if variant != 0 && n != mt_failing && (open == 0 || fl_text(src, open) != "(" || index != mt_count(src, open)) {
+        mt_takes(src, di, variant, "(", index, n)
+    }
+    return mt_made(src, di, lw_first[path], whole)
+}
+
+// The value x becomes a part of type ty.
+func mt_store(src: []u8, di: u32, ty: u32, whole: u32, x: u32) {
+    let want = mt_held(src, di, ty, whole)
+    ty_expect(x, want.named)
+    let v = fl_visit(src, x, true)
+    if want.shape != 0 {
+        fl_type_check(src, ty, v.shape, x)
+    }
+    ty_check(want.named, ty_value(src, v), x)
+}
+
+func mt_made(src: []u8, di: u32, name: u32, whole: u32) -> FlowValue {
+    var out: FlowValue
+    out.shape = name
+    if sema_type_arity[di] == 0 {
+        out.named = ty_of(src, name)
+    } else {
+        out.named = whole
+    }
+    return out
+}
+
+// `Enum.Variant.{ a: 1 }`. Every field must have a value.
+func mt_record(src: []u8, n: u32, path: u32, di: u32, goal: u32) -> FlowValue {
+    let variant = mt_variant(src, di, fl_text(src, lw_last[path]))
+    if variant == 0 {
+        fl_diag(2302, lw_last[path])
+    }
+    let open = mt_data(src, variant)
+    let fields = open != 0 && fl_text(src, open) == "{"
+    var whole = goal
+    if sema_type_arity[di] != 0 && !ty_text(goal).starts_with(fl_text(src, lw_first[path])) {
+        whole = 0
+    }
+    var given: usize = 0
+    var ch = lw_next[path]
+    while ch != 0 {
+        if fl_sym(ch) == fl_struct_field {
+            var ty: u32 = 0
+            if fields {
+                ty = mt_field(src, open, fl_text(src, lw_first[ch]))
+                if ty == 0 {
+                    fl_diag(2030, lw_first[ch])
+                }
+            }
+            mt_store(src, di, ty, whole, lw_last[ch])
+            given += 1
+        }
+        ch = lw_next[ch]
+    }
+    if variant != 0 && n != mt_failing && (!fields || given != mt_count(src, open)) {
+        mt_takes(src, di, variant, "{", given, n)
+    }
+    return mt_made(src, di, lw_first[path], whole)
+}
+
+// The error type ty of a result has a variant with this name.
+func mt_case(src: []u8, ty: u32, name: str) -> bool {
+    if fl_sym(ty) != g_sym_err_union {
+        return false
+    }
+    var ch = fl_after(src, ty, "!")
+    while ch != 0 {
+        let di = fl_lookup_type(src, ch)
+        if di != AST_SYM_NONE && ast_kind[di] == AST_DECL_ENUM && mt_variant(src, di, name) != 0 {
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+// --- Arms that drop a value ---
+// The block around the statement in hand, and the last block whose value is
+// used. An arm of a match that is a statement drops its value.
+var mt_block: u32
+
+var mt_kept: u32
+
+// Something uses the value of the match or the if n.
+func mt_keeps(n: u32, direct: bool) -> bool {
+    return !direct || (mt_block != 0 && mt_kept == mt_block && lw_next[n] == lw_last[mt_block])
+}
+
+// The last expression of a block has no `;`, so it is not an expression
+// statement. A nested match or if has judged its own arms.
+func mt_dropped(src: []u8, body: u32, v: FlowValue) {
+    var last = body
+    if fl_sym(body) == g_sym_block {
+        last = lw_first[body]
+        while last != 0 && lw_next[last] != lw_last[body] {
+            last = lw_next[last]
+        }
+    }
+    // A return hands its value on.
+    if v.result != 0 && last != 0 && fl_text(src, lw_first[last]) != "return" && fl_sym(last) != fl_match && fl_sym(last) != fl_if && fl_sym(last) != g_sym_block {
+        fl_diag(3203, last)
+    }
+}
+
+// --- Patterns ---
+// Bind the names of a pattern for one arm. `input` is the node of the value
+// that the match looks at. A name can lead to what that value borrows.
+func mt_names(src: []u8, pat: u32, subject: FlowValue, input: u32, depth: u32) {
+    if depth >= 64 {
+        return
+    }
+    if fl_sym(pat) == fl_or {
+        mt_names(src, lw_first[pat], subject, input, depth + 1)
+        mt_names(src, lw_last[pat], subject, input, depth + 1)
+        return
+    }
+    if fl_sym(pat) == g_sym_identifier {
+        if fl_text(src, pat) == "_" || fl_package_name(src, lw_start[pat], lw_start[pat] + cst_size[pat]) != fl_globals {
+            return
+        }
+        if fl_find(src, pat) < fl_count {
+            mt_say(2302, pat, MT_ARM, "the name ", fl_text(src, pat), " is a local already, use another name")
+        }
+        var v = subject
+        v.owner = 0
+        mt_name(src, pat, v, input)
+        return
+    }
+    let head = lw_first[pat]
+    let open = lw_next[head]
+    if open == 0 || lw_first[head] == 0 {
+        return
+    }
+    let tag = fl_text(src, lw_last[head])
+    let parent = fl_text(src, lw_first[head])
+    if subject.result != 0 && (parent == "." || parent == "Result") {
+        if tag == "Ok" {
+            let name = lw_next[open]
+            if fl_sym(name) == g_sym_identifier && fl_text(src, name) != "_" {
+                mt_name(src, name, mt_success(src, subject), input)
+            }
+            return
+        }
+        mt_parts(src, AST_SYM_NONE, 0, open, 0, input)
+        return
+    }
+    var di = AST_SYM_NONE
+    if parent != "." {
+        di = mt_enum(src, head)
+    } else {
+        di = mt_subject(src, subject)
+    }
+    mt_parts(src, di, mt_data(src, mt_variant(src, di, tag)), open, subject.named, input)
+}
+
+// The enum of the value that a match looks at.
+func mt_subject(src: []u8, subject: FlowValue) -> u32 {
+    let di = fl_lookup_type(src, subject.shape)
+    if di == AST_SYM_NONE || ast_kind[di] != AST_DECL_ENUM {
+        return AST_SYM_NONE
+    }
+    return di
+}
+
+func mt_success(src: []u8, subject: FlowValue) -> FlowValue {
+    var v = subject
+    let sym = fl_sym(subject.result)
+    if sym == g_sym_err_union {
+        v = fl_value(src, lw_first[subject.result])
+    } else if sym == fl_error {
+        v = fl_value(src, lw_last[subject.result])
+    }
+    v.result = 0
+    return v
+}
+
+func mt_parts(src: []u8, di: u32, data: u32, open: u32, whole: u32, input: u32) {
+    var index: usize = 0
+    var ch = lw_next[open]
+    while ch != 0 && lw_next[ch] != 0 {
+        if fl_text(src, ch) != "," {
+            if fl_sym(ch) == g_sym_identifier && fl_text(src, ch) != "_" {
+                var ty: u32 = 0
+                if data != 0 && fl_text(src, open) == "{" {
+                    ty = mt_field(src, data, fl_text(src, ch))
+                } else if data != 0 {
+                    ty = mt_part(src, data, index)
+                }
+                mt_name(src, ch, mt_held(src, di, ty, whole), input)
+            }
+            index += 1
+        }
+        ch = lw_next[ch]
+    }
+}
+
+func mt_name(src: []u8, name: u32, value: FlowValue, input: u32) {
+    let before = fl_count
+    fl_bind(name, value, false)
+    fl_forget(src, name)
+    if fl_count > before && fl_width(src, value.shape) == 0 {
+        fl_vars[before].subject = input
+    }
+}
+
+// The names in the pattern of a variant with data must fit that data.
+func mt_fits(src: []u8, di: u32, variant: u32, pat: u32) {
+    let open = lw_next[lw_first[pat]]
+    if open == 0 {
+        return
+    }
+    let data = mt_data(src, variant)
+    let same = data != 0 && fl_text(src, data) == fl_text(src, open)
+    if !same || (fl_text(src, open) == "(" && mt_count(src, open) != mt_count(src, data)) {
+        mt_takes(src, di, variant, fl_text(src, open), mt_count(src, open), pat)
+        return
+    }
+    if fl_text(src, open) == "(" {
+        return
+    }
+    var ch = lw_next[open]
+    while ch != 0 && lw_next[ch] != 0 {
+        if fl_sym(ch) == g_sym_identifier && mt_field(src, data, fl_text(src, ch)) == 0 {
+            fl_diag(2030, ch)
+        }
+        ch = lw_next[ch]
+    }
+}
+
+// Literal arms cannot cover every number or text, so a match on them needs a
+// last arm that takes the rest: `_` or a name. `true` and `false` together are
+// complete. No arm can follow one that takes everything, and none can repeat
+// a literal of an earlier arm without a condition.
+const MT_LITERAL: u32 = 1
+
+const MT_ANY: u32 = 2
+
+const MT_TRUE: u32 = 4
+
+const MT_FALSE: u32 = 8
+
+var mt_seen: [1024]u32
+
+var mt_seen_count: usize
+
+func mt_pattern(src: []u8, pat: u32, depth: u32) -> u32 {
+    if depth >= 64 {
+        return MT_ANY
+    }
+    let sym = fl_sym(pat)
+    if sym == fl_or {
+        return mt_pattern(src, lw_first[pat], depth + 1) | mt_pattern(src, lw_last[pat], depth + 1)
+    }
+    if fl_text(src, pat) == "_" {
+        return MT_ANY
+    }
+    if sym == g_sym_identifier {
+        if fl_package_name(src, lw_start[pat], lw_start[pat] + cst_size[pat]) != fl_globals {
+            return 0
+        }
+        return MT_ANY
+    }
+    var bits: u32 = 0
+    if sym == fl_bool {
+        bits = MT_FALSE
+        if fl_text(src, pat) == "true" {
+            bits = MT_TRUE
+        }
+    } else if sym == fl_int || sym == fl_float || sym == g_sym_string_lit {
+        bits = MT_LITERAL
+    }
+    if bits != 0 {
+        for i in 0..mt_seen_count {
+            if mt_same(src, mt_seen[i], pat) {
+                mt_say(2302, pat, MT_ARM, "an earlier arm takes ", fl_text(src, pat), "")
+                break
+            }
+        }
+        if mt_seen_count < mt_seen.len {
+            mt_seen[mt_seen_count] = pat
+            mt_seen_count += 1
+        }
+    }
+    return bits
+}
+
+func mt_same(src: []u8, a: u32, b: u32) -> bool {
+    if fl_sym(a) != fl_sym(b) {
+        return false
+    }
+    if fl_text(src, a) == fl_text(src, b) {
+        return true
+    }
+    if fl_sym(a) != fl_int {
+        return false
+    }
+    let x = CodecMagnitude(fl_text(src, a))
+    let y = CodecMagnitude(fl_text(src, b))
+    return x.is_some() && y.is_some() && (x ?? 0) == (y ?? 1)
+}
+
+// A pattern would compare the address that a reference holds, not the value.
+func mt_reference(src: []u8, n: u32, shape: u32) -> bool {
+    if fl_sym(shape) != fl_ref {
+        return false
+    }
+    var arm = fl_child(n, fl_arm)
+    while arm != 0 {
+        if fl_sym(arm) == fl_arm {
+            let pat = lw_first[arm]
+            if fl_text(src, pat) != "_" && (fl_sym(pat) != g_sym_identifier || fl_package_name(src, lw_start[pat], lw_start[pat] + cst_size[pat]) != fl_globals) {
+                mt_say(2015, pat, MT_ARM, "a pattern cannot match a reference, write * before the value", "", "")
+                return true
+            }
+        }
+        arm = lw_next[arm]
+    }
+    return false
+}
+
+func mt_literals(src: []u8, n: u32) {
+    mt_seen_count = 0
+    var bits: u32 = 0
+    var arm = fl_child(n, fl_arm)
+    while arm != 0 {
+        if fl_sym(arm) == fl_arm {
+            let pat = lw_first[arm]
+            if (bits & MT_ANY) != 0 {
+                mt_say(2302, pat, MT_ARM, MT_LATE, "", "")
+                return
+            }
+            let before = mt_seen_count
+            let one = mt_pattern(src, pat, 0)
+            if fl_text(src, lw_next[pat]) == "if" {
+                mt_seen_count = before
+                bits |= one & MT_LITERAL
+            } else {
+                bits |= one
+            }
+        }
+        arm = lw_next[arm]
+    }
+    if (bits & MT_ANY) == 0 && ((bits & MT_LITERAL) != 0 || bits == MT_TRUE || bits == MT_FALSE) {
+        fl_diag(2301, n)
+    }
+}
+
+// --- What a value borrows ---
+// The value of a block arm can borrow from a local of its block. sema_check_types
+// looks when it leaves the block, while those locals are still known, and keeps
+// the answer here for the statement around the match.
+var mt_origin: [GTSV3_MAX_NODES]u8
+
+var mt_origin_depth: [GTSV3_MAX_NODES]u32
+
+// The block at depth d of the walk gives a value: its match or if is not a
+// statement, or it is the last statement of a block that gives one.
+func mt_gives(d: usize) -> bool {
+    var i = d
+    var last = g_ast_stk_nd[i]
+    while i > 0 {
+        i -= 1
+        let up = g_ast_stk_nd[i]
+        let sym = fl_sym(up)
+        if ((cst_flags[up as usize] as u32) & GTSV3_NODE_VISIBLE) == 0 || sym == fl_expr_stmt || sym == sema_match_arm_sym || sym == sema_match_sym || sym == sema_if_sym {
+            if sym == fl_expr_stmt || sym == sema_match_sym || sym == sema_if_sym {
+                last = up
+            }
+            continue
+        }
+        if sym != g_sym_block {
+            return true
+        }
+        if lw_next[last] != lw_last[up] {
+            return false
+        }
+        // Only the block of an arm or of an if can give a value.
+        let owner = mt_owner(i)
+        if owner != sema_match_arm_sym && owner != sema_if_sym {
+            return false
+        }
+    }
+    return false
+}
+
+// The kind of the visible node around the one at depth d.
+func mt_owner(d: usize) -> u32 {
+    var i = d
+    while i > 0 {
+        i -= 1
+        let n = g_ast_stk_nd[i]
+        if ((cst_flags[n as usize] as u32) & GTSV3_NODE_VISIBLE) != 0 {
+            return fl_sym(n)
+        }
+    }
+    return 0
+}
+
+// Called when the walk leaves a block of an arm or of an if.
+func mt_leave_block(src: []u8, di: u32) {
+    let block = walk_node() as u32
+    mt_origin[block as usize] = SEMA_ORIGIN_NONE
+    if walk_depth < 2 || !mt_gives(walk_depth) {
+        return
+    }
+    var last = lw_first[block]
+    while last != 0 && lw_next[last] != lw_last[block] {
+        last = lw_next[last]
+    }
+    if last == 0 || last == lw_first[block] || lw_next[last] == 0 {
+        return
+    }
+    // A name of an array is a copy of its elements. A part of it is a view.
+    let value = sema_cst_unwrap(last, lw_start[last] - cst_pad[last])
+    let part = fl_sym(value.nd) != g_sym_identifier
+    let origin = sema_cst_expr_origin(src, last, lw_start[last] - cst_pad[last], part, true, 0, 0)
+    if origin == SEMA_ORIGIN_NONE {
+        return
+    }
+    if sema_orig_depth >= sema_block_depth {
+        sema_push_diag(3002, SEMA_SEV_ERROR, lw_start[last], di)
+        return
+    }
+    mt_origin[block as usize] = origin
+    mt_origin_depth[block as usize] = sema_orig_depth
+}
+
+// The expression holds a block of an arm or of an if.
+func mt_blocks(n: u32, depth: u32) -> bool {
+    if n == 0 || depth >= 64 {
+        return false
+    }
+    if fl_sym(n) == g_sym_block {
+        return true
+    }
+    var ch = lw_first[n]
+    while ch != 0 {
+        if lw_first[ch] != 0 && mt_blocks(ch, depth + 1) {
+            return true
+        }
+        ch = lw_next[ch]
+    }
+    return false
+}
+
+// The data of a variant can hold a slice. 2 stands for a slice, 1 for
+// another type that borrows, 0 for one that does not.
+func mt_borrows(src: []u8, ty: u32) -> u8 {
+    if ty == 0 {
+        return 0
+    }
+    let span = ChildSpan.{ sym: fl_sym(ty), st: lw_start[ty], en: lw_start[ty] + cst_size[ty] }
+    if sema_type_is_slice(src, span) {
+        return 2
+    }
+    if sema_type_holds_borrow(src, span) {
+        return 1
+    }
+    return 0
+}
+
+// The same for argument `index` of a constructor. A slice that a generic enum
+// holds has the type T, so there the form of the argument tells.
+func mt_lends(src: []u8, open: u32, index: usize, arg: u32) -> u8 {
+    if fl_sym(arg) == sema_slice_sym {
+        return 2
+    }
+    return mt_borrows(src, mt_part(src, open, index))
+}
+
+// The variant whose data the call n gives, and 0 for any other call. `.Name(x)`
+// does not name its enum, so any enum of the package with that variant counts.
+func mt_callee(src: []u8, n: u32) -> u32 {
+    let path = lw_first[n]
+    let di = mt_enum(src, path)
+    if di != AST_SYM_NONE {
+        return mt_variant(src, di, fl_text(src, lw_last[path]))
+    }
+    if lw_first[path] == 0 || fl_text(src, lw_first[path]) != "." {
+        return 0
+    }
+    for i in 0..g_ast_decl_count {
+        if ast_kind[i] == AST_DECL_ENUM {
+            let variant = mt_variant(src, i as u32, fl_text(src, lw_last[path]))
+            if variant != 0 && mt_data(src, variant) != 0 {
+                return variant
+            }
+        }
+    }
+    return 0
+}

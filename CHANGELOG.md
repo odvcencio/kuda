@@ -40,9 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The rules for borrowed, linear and zero values see through a tuple: `KD3002`, `KD3101`, `KD3102`, `KD2018`.
   - Not built yet: `(a, b) = (b, a)`, `for (a, b) in pairs`, tuples in `@wire` structs and in channels, and printing a tuple. See "Tuples" in `kudac/standalone/README.md`.
 - `text.Cut(data, delim)` in `std.text` returns the bytes before and after the first delimiter as a tuple, or `none`. `examples/settings_script.kd` reads a file of `name = value` lines with it.
+- A package build compiles enums that carry data: `enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }`. A value is built with `Shape.Circle(2)`, `Shape.Rect.{ w: 2, h: 5 }` or the short form `.Circle(2)`, is copied like a struct and takes no memory from a heap. Until now such a value could only follow `fail`. The new section "Enums with data and `match`" in `kudac/standalone/README.md` has programs to start from.
+- Every form of an arm in `match`: a block with a value, a name for the value (`n => ...`), a condition (`n if n > 9 => ...`), and names for the data of a variant (`.Circle(r)`, `.Rect { w, h }`). They work for numbers, `bool`, text, bytes, enums and results. The value is computed once. These forms stopped with `KD2415`.
+- Generic enums with one or two type parameters: `enum Opt<T> { None, Some(T) }`.
+- A block of an arm can take a tuple apart: `.Both(p) => { let (low, high) = p ... }`.
+- `fail e` with a variable `e` of an enum that has data.
 
 ### Fixed
 
+- A line that starts with `(` after a line that ends with the name of a local is a new statement, or the value of a block. The self-hosted compiler read the two lines as one call and stopped with `KD2415`.
 - With `--mir`, widening `math.f32_bits(x)` to `u64` could include bits from a previous value in the same stack slot. The compiler now clears the high 32 bits on both amd64 and ARM64.
 - On ARM64, an optimized copy or sum built with `--mir` could change an unrelated instruction. The compiler now clears the previous pass’s branch links when it emits each jump.
 - ARM64 stores to indexed fields at offsets of 16 MiB or more could write part of the field offset in place of a constant. This affected all four integer widths.
@@ -51,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cast from `u64` to a float is correct for values of 2^63 and above. It used the signed conversion.
 - `kuda verify` reads a float literal as an operand and treats a negated zero as zero, so a division by `0.0` or `-0.0` is reported as a zero divisor.
 - A program that reaches the network only through a bundled library, such as `std.http`, starts its worker threads on Linux.
+- A pattern in a `match` on a reference stops with `KD2015`: write `match *p { 3 => ... }`. `match p { 3 => ... }` compared the address in `p`, so the arm was never taken.
+- `kuda fmt` keeps the space before a short form after `return`, `fail` and `:`. It wrote `return.Ready` and `kind:.Ready`.
+- `kuda fmt` keeps a `;` between two statements on one line inside parentheses. Without it the result did not parse. The block of a closure has line ends of its own, so it gets no `;`.
 
 ### Changed
 
@@ -60,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `return some(buf[..])` with a local array `buf` gives `KD3002`, as `return buf[..]` does.
   - `var r: R` with `type R = &i32` gives `KD2018`, as `var r: &i32` does.
 - `kuda fmt` writes spaces around a `??` that comes before `(`, `-` or another operator: `x ?? (0, 0)` and `x ?? -1`. It used to write `x ??(0, 0)` and `x ?? - 1`.
+- A `match` on an enum that misses a variant names the variant: `KD2301 ... no arm for Circle`.
+- A name as a pattern stands for the value. A local or a parameter with that name stops the build with `KD2302`. `match n { limit => ... }` used to compare `n` with the local `limit`: write `x if x == limit => ...`. A constant or a package variable is still compared.
+- A result that an arm of a `match` drops at its end stops the check with `KD3203`, as in any other block.
+- A `@wire` struct with a field of an enum that carries data stops with `KD2201`. The compiler used to leave the data out of the layout.
 
 ## [0.19.0] - 2026-12-29
 

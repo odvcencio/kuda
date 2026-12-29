@@ -427,8 +427,8 @@ app/main.kd:3:13: KD2415 at byte 42: not supported by the native compiler yet: t
 The code says that the compiler lacks the form. It does not say that the
 program is wrong. Examples are closures, function values,
 `if` as a value, iterator methods, `par for`, an integer constant such as
-`4 * 2`, and the forms listed under "Typed errors" and under "What generic
-code cannot use yet". For a form that the
+`4 * 2`, and the forms listed under "Enums with data and `match`", under "Typed
+errors" and under "What generic code cannot use yet". For a form that the
 compiler cannot name, the message gives the token at which it stopped.
 
 ### Match patterns and lines that start with an operator
@@ -437,7 +437,9 @@ A `match` on an integer, on text (`str`) or on bytes (`[]u8`) compares the
 value with each pattern. Patterns joined with `|` are alternatives: the arm
 `1 | 2 => ...` is taken for 1 and for 2, and `"get" | "put" => ...` for
 either text. Text and bytes are compared by content. A pattern in a match on
-text or bytes is a literal or a name.
+text or bytes is a literal, a constant or a package variable. Any other name
+takes every value and stands for it in the arm. "Enums with data and `match`"
+lists all forms of an arm.
 
 A pattern of another type than the value stops the build with `KD2015`. A
 match on a struct, an array or an optional stops it with `KD2415`.
@@ -943,7 +945,7 @@ function in a package.
 | KD2016 | A function that declares a value and can reach its closing brace. | End each path with `return` or `fail`. |
 | KD2415 | A value as the last expression of a function that declares a value, such as `func f() -> i32 { 5 }`. The checker reads it as the result. The native compiler did not return it, so the function gave zero. | Write `return` before the value. |
 | KD2018 | A declaration with no initializer whose type has no zero value. A record literal must also supply each field of such a type. | Give an initializer. |
-| KD2301 | A `match` on integer, float or string literals with no `_` arm and no binding arm. | Add a default arm. |
+| KD2301 | A `match` on integer, float or string literals with no `_` arm and no arm that is a name. A `match` on an enum or a `bool` that misses a case. An arm with a condition does not count. | Add the missing arm or a default arm. |
 | KD2402 | An implicit integer conversion that can lose values, `f64` to `f32`, and a float to an integer. | Cast with `as`. |
 | KD2015 | A struct, an array, an optional or a result as an argument of `print`, `println`, `eprint` or `eprintln`. It printed an address. | Print the fields, or test the optional first. |
 | KD2015 | An operator with a `bool` on one side and a number on the other, such as `flags & 4 == 0`, `f + 1` or `f == 1`. Also a `bool` on both sides of `+ - * / % << >> < <= > >=`, and `-f` and `~f`. The program computed with the 0 or 1 that stands for the `bool`. | Put parentheses around the bit operation: `(flags & 4) == 0`. Cast to mix them on purpose: `(f as u8) ^ 0x5a`. |
@@ -961,7 +963,8 @@ ends a path.
 For KD2018, a type has no zero value when it is a reference, a record
 with a field of such a type and no default, a tuple with an element of
 such a type, an array of such a type, or
-an enum whose explicit discriminants all differ from zero. The rule
+an enum whose explicit discriminants all differ from zero. An enum with
+data has none either if the data of its first variant has none. The rule
 covers declarations inside functions. Of the package variables it covers
 only those of a tuple type.
 
@@ -2220,9 +2223,9 @@ where the others wait:
 
 A stop prints the parameters and locals of the innermost function that are
 integers, booleans, enums without data, `str` or slices. A text shows its
-first 60 bytes. A slice shows its address and length. Structs, arrays, floats,
-optionals and references are left out. The values can include passwords and
-the data of users, as the tape can.
+first 60 bytes. A slice shows its address and length. Structs, enums with data,
+arrays, floats, optionals and references are left out. The values can include
+passwords and the data of users, as the tape can.
 
 A branch can use locals of the function around it. If such a local is in a
 register that the branch uses for something else, the stop prints
@@ -3317,12 +3320,13 @@ b3:
 ```
 
 MIR covers numbers, text, slices, arrays, structs, references, optionals,
-results with `?` and `??`, `match`, `if`, `while`, `for`, `break`, `continue`,
-`defer`, `return`, `fail`, calls and `print`. A function falls back when it
-uses `par`, `alt`, channels, `arena`, network calls, atomics, vector values,
-matrices, `math` functions, `@assert_fact` or a budget for disk writes. It
-also falls back when it needs more than 32,768 instructions, 2,048 blocks or
-512 variables.
+results with `?` and `??`, `match` on numbers, text and enums without data,
+`if`, `while`, `for`, `break`, `continue`, `defer`, `return`, `fail`, calls and
+`print`. A function falls back when it uses `par`, `alt`, channels, `arena`,
+network calls, atomics, vector values, matrices, `math` functions,
+`@assert_fact`, a budget for disk writes, an enum with data, or a `match` with a
+condition, a name for the value or a block that gives a value. It also falls
+back when it needs more than 32,768 instructions, 2,048 blocks or 512 variables.
 
 The passes compute constants, remove copies, repeated and unused work, and
 move work that does not change out of a loop. In a loop that calls nothing and
@@ -3937,7 +3941,7 @@ it also named `net`, `par`, `chan` or `alt` itself.
 
 ## Generic types and functions
 
-A struct takes at most two parameters and a function at most four. A
+A struct or an enum takes at most two parameters and a function at most four. A
 parameter does not have to appear in a field. "Phantom type parameters" in
 section 5.1 of `docs/SPEC.md` explains when that is useful.
 
@@ -4066,7 +4070,7 @@ result it is a plain `*u8`, whose only valid index is 0.
 
 Each of these stops the build with `KD2415` and its own text:
 
-- a struct with three or more parameters
+- a struct or an enum with three or more parameters
 - a trait with type parameters, a trait method with type parameters, a method
   body in a trait, and a trait function without `self`
 - `impl<T>`, and an `impl` block without a trait
@@ -4441,6 +4445,242 @@ These uses stop the build:
 Prefer a struct when a reader must know what each value means at the place
 where it is read: `span.start` says more than the first of two `usize`.
 
+## Enums with data and `match`
+
+An enum can hold one of several things, and each variant can carry its own
+data. A `match` takes the value apart, and the compiler checks that every
+variant is handled:
+
+```kuda
+pkg main
+
+enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }
+
+func Area(s: Shape) -> i64 {
+    return match s {
+        Shape.Dot => 0,
+        Shape.Circle(r) => 3 * r * r,
+        Shape.Rect { w, h } if w == h => {
+            let side = w
+            side * side
+        }
+        Shape.Rect { w, h } => w * h,
+    }
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let shapes: [3]Shape = [.Dot, .Circle(2), Shape.Rect.{ w: 2, h: 5 }]
+    var total: i64 = 0
+    for s in shapes { total += Area(s) }
+    println("{total} square units")
+    return 0
+}
+```
+
+The program prints `22 square units`.
+
+### Build a value
+
+| Declaration | Value | Short form |
+|---|---|---|
+| `Dot` | `Shape.Dot` | `.Dot` |
+| `Circle(i64)` | `Shape.Circle(2)` | `.Circle(2)` |
+| `Rect { w: i64, h: i64 }` | `Shape.Rect.{ w: 2, h: 5 }` | `.Rect.{ w: 2, h: 5 }` |
+
+The short form works where the type is known: in a `let` with a type, an
+argument, a field, an element of an array, a `return` and an assignment. Data
+that is missing, that is too much or that has the wrong form stops the build
+with `KD2040`, and the message says what the variant takes:
+
+~~~text
+app/main.kd:6:21: KD2040 at byte 109: the variant Shape.Circle takes a value in ( )
+~~~
+
+A value with data is copied like a struct. It lives in a variable, a field, an
+array, a parameter or a result, and it takes no memory from a heap. The tag
+starts at byte 0. The data of every variant starts at the same offset, which
+fits the variant with the largest alignment. `Shape` takes 24 bytes: 4 for the
+tag, 4 unused and 16 for `w` and `h`. The tag is an `i32`, or the integer type
+that the declaration names, as in `enum Shape : u8 { ... }`.
+
+Before this form a program used a struct with a number for the kind and the
+fields of all kinds. The compiler could not see a read of a field that the kind
+does not have.
+
+There is no way to read the data except a `match`. `s.w` stops the build with
+`KD2030`, and a cast to a number stops it with `KD2015`.
+
+### Forms of an arm
+
+These forms work in a `match` on a number, a `bool`, text, bytes, an enum with
+or without data, and a result:
+
+| Arm | When it is taken |
+|---|---|
+| `Shape.Circle(r) => ...`, `.Circle(r) => ...` | For this variant. `r` is a copy of the data that the arm cannot change. |
+| `Shape.Rect { w, h } => ...` | For this variant. Each name is the name of a field. |
+| `Shape.Rect { w } => ...`, `.Circle(_) => ...` | The same without a part. A field can be left out, and `_` skips a part in `( )`. The program does not copy that part. |
+| `.Dot \| .Circle(_) => ...`, `1 \| 2 => ...` | For each of the alternatives. They cannot give names to data. |
+| `n => ...` | For every value that is left. `n` is a copy of the value. |
+| `_ => ...` | For every value that is left. |
+| `pattern if condition => ...` | If the pattern fits and the condition is true. If not, the next arm is tried. |
+| `pattern => { ... }` | A block. In a `match` that gives a value, the last expression of the block is the value, or the block leaves with `return`, `fail`, `break` or `continue`. |
+
+```kuda
+pkg main
+
+enum Step { Skip, Add(i64), Text { bytes: []u8, times: usize } }
+
+func Grade(points: i64) -> str {
+    return match points {
+        0 => "none",
+        n if n < 0 => "invalid",
+        n => {
+            let half = n / 2
+            if half >= 25 { return "passed" }
+            "failed"
+        }
+    }
+}
+
+func Run(steps: []Step) -> i64 {
+    var sum: i64 = 0
+    for step in steps {
+        match step {
+            .Skip => {}
+            .Add(n) => { sum += n }
+            .Text { bytes } if bytes.len == 0 => { break }
+            .Text { bytes, times } => { sum += (bytes.len * times) as i64 }
+        }
+    }
+    return sum
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let steps: [4]Step = [.Add(40), .Skip, .Text.{ bytes: b"four", times: 5 }, .Add(-2)]
+    let sum = Run(steps[..])
+    println("{} {}", sum, Grade(sum))
+    return 0
+}
+```
+
+The program prints `58 passed`.
+
+The compiler evaluates the value once and tries the arms from top to bottom. A
+condition runs only if its pattern fits. The function `next` below is called
+once, also when the condition is false:
+
+~~~kuda
+match next() {
+    n if ready(n) => start(n),
+    n => wait(n),
+}
+~~~
+
+A block of an arm holds the same statements as any other block. It can take a
+tuple apart, and its last line can start with `(`:
+
+~~~kuda
+let total = match pair {
+    .Both(p) => {
+        let (low, high) = p
+        let width = high - low
+        (width + 1) * 2
+    }
+    .One(n) => n,
+}
+~~~
+
+A `(` that starts a line begins a new statement or the value of the block. It
+does not call the local that ends the line before, so the block above gives
+`(width + 1) * 2` and does not call `low`.
+
+A name in a pattern is a new name. If a local or a parameter has it already, the
+build stops with `KD2302`. A constant or a package variable as the whole pattern
+is compared with the value. In the data of a variant it stops the build with
+`KD2302`. Write a condition there: `.Circle(r) if r == Limit`.
+
+### What the compiler checks
+
+| Code | Cause |
+|---|---|
+| `KD2301` | A variant without an arm. The message names it. An arm with a condition does not count, because the condition can be false. In a `match` on a result the code is `KD3201`. |
+| `KD2302` | An arm that is never taken, because the arms before it take every value that it fits. In a `match` on a result the code is `KD3206`. |
+| `KD2302` | A variant that the enum does not have, or a name that is taken. |
+| `KD2040` | A pattern that does not fit the data of the variant. |
+| `KD2015` | `==`, `<`, arithmetic, a cast or a print of an enum with data. Use `match`. |
+| `KD2504` | An enum that contains itself. Store a slice of it or an index. |
+| `KD3001` | A reference in the data of a variant, as in a struct. |
+| `KD2018` | A `var` without a value, if the data of the first variant has no zero value. |
+| `KD3203` | A result that can hold an error, dropped at the end of an arm. |
+
+A `var` of an enum with data and without a value has the tag 0. An enum that has
+no variant with this tag needs a value (`KD2018`).
+
+Bytes that come from outside, for example through `@at`, can hold a tag that no
+variant has. A `match` without `_` then stops the program with status 70.
+
+If the value is behind a reference, write `match *s { ... }`. A pattern for the
+reference itself stops the build with `KD2015`. Such a `match` used to compare
+the address, so no arm with a number was ever taken.
+
+### Generic enums
+
+An enum can take one or two type parameters. The place where the value goes
+names the types, as for a generic struct:
+
+```kuda
+pkg main
+
+enum Found<T> { Nothing, At(usize), Value(T) }
+
+func First<T>(items: []T, from: usize) -> Found<T> {
+    if items.len == 0 { return .Nothing }
+    if from >= items.len { return .At(items.len) }
+    return .Value(items[from])
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let words: [2]str = ["alder", "birch"]
+    match First(words[..], 1) {
+        .Nothing => println("empty"),
+        .At(n) => println("only {n}"),
+        .Value(w) => println("{w}"),
+    }
+    return 0
+}
+```
+
+The program prints `birch`. `Found.Value(5)` in a `let` without a type stops
+the build with `KD2503`, and so does `Found<i64>.Value(5)`. Write
+`let f: Found<i64> = .Value(5)`.
+
+### Limits
+
+Each of these stops the build with `KD2415`, except where the list gives another
+code.
+
+- A `match` on a struct, an array or an optional.
+- An enum with data as a `const` or as the first value of a package variable.
+  A package variable without a value works. So does an assignment in a function.
+- A value as a pattern for data, such as `.Circle(5)`. Write
+  `.Circle(r) if r == 5`.
+- A name for the data in one of several alternatives, such as
+  `.Circle(r) | .Square(r)`.
+- A generic enum with three or more parameters, and a generic enum as an error
+  type.
+- A default value or an attribute on the data of a variant, and more than 256
+  parts in one variant.
+- A comparison of two values with `==` (`KD2015`). `@derive(Eq)` does not change
+  that, as for a struct. `@derive(Json)`, `@derive(Xml)` and `@derive(Wire)` on an
+  enum with data stop with `KD2603`.
+- An enum with data in a field of a `@wire` struct (`KD2201`).
+- A channel of an enum with data, as of a struct.
+
+`build --mir` compiles a function that uses an enum with data, a condition, a
+name as a pattern or a block with a value without the intermediate form. The
+rest of the program goes through it.
+
 ## Typed errors
 
 A package build compiles functions that name their errors: `T ! E` for one
@@ -4480,9 +4720,9 @@ The program prints `0` and exits with status 109.
 |---|---|
 | `T ! E`, `T ! (A \| B)`, `void ! E` | A result with a set of error types. The order and repeats in the set do not matter. An enum can come from an imported package. |
 | `Errno` in a set | Lets the numbers of an untyped `!T` result into the set. |
-| `fail E.Variant`, `fail e`, `fail 22` | Fails with a variant, with a variable of the enum type, or with a number if the set has `Errno`. |
+| `fail E.Variant`, `fail e`, `fail 22` | Fails with a variant, with a variable of the enum type and its data, or with a number if the set has `Errno`. |
 | `r?`, `return r` | Passes a result on. Every error type of `r` must be in the set of the function. |
-| `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, `A.X \| A.Y`, `.Errno(code)` and `_`. It also works on an untyped result. |
+| `match r { ... }` | Takes `Result.Ok(v)`, `E.Variant`, `A.X \| A.Y`, `.Errno(code)`, `_` and a name for the whole result. An arm can have a condition and a block, see "Enums with data and `match`". It also works on an untyped result. |
 | `r ?? value`, `r.val` | Work as they do on an untyped result. |
 | `r.err` | 0 for success. For a number it is that number. For an enum error it is a code that names the variant, not an error number. |
 
@@ -4551,14 +4791,10 @@ holds an enum. Linux error numbers are far below this range.
 
 - `ErrorTrace` and `.context("...")`. The single-file driver
   (`build --target=native --platform=... in.kd out`) compiles them.
-- An arm for all errors (`Result.Err(e)`), an arm for a whole enum, and an
-  arm with an `if` condition. Write one arm for each variant, or `_`.
-- A block arm that ends with a value. In a `match` that gives a value, a block
-  arm must leave with `return`, `fail`, `break` or `continue`.
-- A variant with data anywhere but after `fail`, for example in a local
-  variable.
-- A struct as an error type, an error enum in which two variants have the same
-  number, and a variant number above 65535.
+- An arm for all errors (`Result.Err(e)`) and an arm for a whole enum. Write one
+  arm for each variant, `_`, or a name for the whole result.
+- A struct or a generic enum as an error type, an error enum in which two
+  variants have the same number, and a variant number above 65535.
 - `fail` with an enum in an untyped `!T` function (`KD3210`). The number of the
   first variant is 0, which means success, so the message asks for a typed
   result. `fail e as i32` still passes the number on.

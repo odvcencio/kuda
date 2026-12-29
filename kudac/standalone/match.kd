@@ -1,0 +1,660 @@
+pkg main
+
+// `match`. The input is evaluated once. An arm is a list of patterns, an
+// optional condition and a value. The value is an expression or a block, whose
+// last expression counts.
+//
+// A pattern compares the input with a number or a text and jumps to the next
+// arm. A condition that is false jumps there too, so an arm with a condition
+// never covers its pattern. A name in a pattern becomes a read-only local that
+// holds a copy, see fixed() in access.kd.
+// What the arms of one match share.
+struct Arms {
+    at: usize, // the match token
+    out: usize, // the type of the value, or 0 until an arm gives one
+    unused: bool, // a statement drops the value
+    held: usize,
+    exits: usize, // the jumps from the ends of the arms
+}
+
+// The patterns that need no second arm: each stands without a condition. A
+// number has a value. Anything else is known by its token.
+const PatternLimit: usize = 1024
+
+struct Covered {
+    count: usize,
+    token: [PatternLimit]usize,
+    value: [PatternLimit]usize,
+}
+
+func covers(c: &Covered, token: usize, value: usize) -> bool {
+    for i in 0..c.count {
+        if token != 0 && c.token[i] != 0 && tokens[c.token[i]].word == tokens[token].word {
+            return true
+        }
+        if token == 0 && c.token[i] == 0 && c.value[i] == value {
+            return true
+        }
+    }
+    return false
+}
+
+// Add a pattern. A second equal one can never match.
+func cover(c: &mut Covered, token: usize, value: usize, at: usize) {
+    if covers(c, token, value) {
+        errorAt(at, "KD2302 duplicate match pattern")
+    }
+    if c.count == PatternLimit {
+        problem(join("a match with more than ", numberText(PatternLimit), " patterns"))
+    }
+    c.token[c.count] = token
+    c.value[c.count] = value
+    c.count += 1
+}
+
+// An arm of the match that opens here has a condition that can store to
+// something. What the arms look at must then be a copy.
+func storesInConditions(open: usize) -> bool {
+    var i = open + 1
+    while i < tokens[open].mate {
+        // A pattern, then a condition.
+        var from: usize = 0
+        while i < tokens[open].mate && mark(i) != "=>" {
+            if mark(i) == "if" && from == 0 {
+                from = i
+            }
+            if opens(mark(i)) {
+                i = tokens[i].mate
+            }
+            i += 1
+        }
+        if from != 0 && !pure(from, i) {
+            return true
+        }
+        i += 1
+        if mark(i) == "{" {
+            i = tokens[i].mate + 1
+            if mark(i) == "," {
+                i += 1
+            }
+            continue
+        }
+        while i < tokens[open].mate && mark(i) != "," {
+            if opens(mark(i)) {
+                i = tokens[i].mate
+            }
+            i += 1
+        }
+        i += 1
+    }
+    return false
+}
+
+// The slot that holds the input: its value, or its address if it is a block.
+func matchedSlot(t: usize) -> usize {
+    if !is("{") || !storesInConditions(pos) {
+        return spill()
+    }
+    // The facts about a local do not outlive a store in a condition.
+    dropAssigned(pos, tokens[pos].mate)
+    if !block(t) {
+        return spill()
+    }
+    let copy = slot(types[t].size)
+    storeAt(copy, t)
+    addr(copy)
+    return spill()
+}
+
+// The value at an offset from the address in slot x.
+func matchedPlace(x: usize, offset: usize) {
+    reload(x)
+    settle()
+    pend = inMemory(0, offset)
+    place = true
+}
+
+// A bare name takes any value and names it, unless it is a constant or a
+// package variable. Those are compared, as a literal is.
+func namesValue() -> bool {
+    if tokens[pos].kind != 1 || (mark(pos + 1) != "=>" && mark(pos + 1) != "if") || is("_") || is("true") || is("false") {
+        return false
+    }
+    if countNamed(word()) != 0 {
+        return false
+    }
+    if localID(word()) != 0 {
+        problem(join("KD2302 the name ", word(), join(" is a local already: use another name to bind the value, or compare with _ if x == ", word(), " => ...")))
+    }
+    let d = lookup(namespace, word())
+    if decls[d].kind == Record || decls[d].kind == Enum || decls[d].kind == Alias {
+        problem(join("KD2302 the name ", word(), " is a type: use another name to bind the value"))
+    }
+    return decls[d].kind != Constant && decls[d].kind != Global
+}
+
+// The condition of an arm. Returns the jump that a false one takes.
+func armCondition() -> usize {
+    if !take("if") {
+        return 0
+    }
+    let from = pos
+    let outer = condMatch
+    condMatch = 0
+    if is("match") {
+        condMatch = pos
+    }
+    let t = value(Bool)
+    condMatch = outer
+    if t != Bool {
+        errorAt(from, "KD2020 condition must be a bool")
+    }
+    let to = pos
+    test()
+    let no = jump(4)
+    assume(from, to, true)
+    return no
+}
+
+// An expression that gives the value of the match.
+func armExpression(m: &mut Arms) {
+    let from = pos
+    let actual = value(m.out)
+    if m.out == 0 {
+        m.out = unspanned(actual)
+    }
+    let out = m.out
+    if (actual == Bool && numeral(out)) || (numeral(actual) && out == Bool) {
+        if m.at == condMatch && out == Bool {
+            errorAt(from, "KD2020 condition must be a bool")
+        }
+        errorAt(from, join("KD2015 incompatible operation: ", typeName(out), join(" and ", typeName(actual), "")))
+    } else if losesValues(unspanned(actual), unspanned(out)) {
+        errorAt(from, "KD2402 implicit conversion can lose values: add a cast")
+    }
+    if readOnly() && m.held == 0 {
+        m.held = held
+    }
+    coerce(actual, out)
+}
+
+// The part of an arm after `=>`.
+func armValue(m: &mut Arms) {
+    if is("{") {
+        if !m.unused && !leaves(pos) {
+            armBlock(m)
+            return
+        }
+        // A block forgets the scratch registers of earlier arms.
+        let busy = scratchUsed
+        body()
+        scratchUsed |= busy
+        if !m.unused && reached() {
+            stopSilently(0, m.at)
+        }
+        return
+    }
+    if m.unused {
+        let from = pos
+        if types[expr(0, 1)].kind == Result && pos == codecCallEnd {
+            errorAt(from, "KD3203 fallible result discarded: handle it, propagate it with ?, or bind it with let _ =")
+        }
+        drop()
+        return
+    }
+    armExpression(m)
+}
+
+// The block of an arm. It is a body whose last expression is the value.
+func armBlock(m: &mut Arms) {
+    need("{")
+    let close = tokens[pos - 1].mate
+    let depth = ndef
+    let base = frame
+    let scope = locals
+    let known = factCount
+    let busy = scratchUsed
+    let before = spent
+    spent = 0
+    var given = false
+    while pos < close {
+        let mark = frame
+        let led = openStatement()
+        given = oneValue(pos, close)
+        if given {
+            if pprofing {
+                pprofNoteLine(pos)
+            }
+            armExpression(m)
+            if pos != close {
+                syntax()
+            }
+            keepValue(m.out, depth)
+        } else if take("var") || take("let") {
+            if namesTuple() {
+                tupleDecl()
+            } else {
+                localDecl()
+            }
+        } else {
+            statement()
+            frame = mark
+        }
+        closeStatement(led)
+        if !given {
+            drop()
+        }
+        spent |= scratchUsed
+        scratchUsed = 0
+    }
+    if !given && reached() {
+        errorAt(close, "KD2015 type mismatch: expected a value at the end of this block, found void")
+    }
+    need("}")
+    ndef = depth
+    factCount = known
+    endArm(m, scope)
+    // A value in memory, or one that leads there, keeps the slots.
+    if !block(m.out) && types[m.out].kind != Ref {
+        frame = base
+    }
+    scratchUsed = spent | busy
+    spent = before
+}
+
+// The locals of an arm end. The holder of its value can be one of them.
+func endArm(m: &mut Arms, scope: usize) {
+    if (m.held & 3) == 1 && (m.held >> 2) > scope {
+        m.held = m.out * 4 + 2
+    }
+    forget(scope)
+}
+
+// Bring the value of a block to rax and run what the block has deferred.
+func keepValue(t: usize, depth: usize) {
+    if ndef == depth || t == Void {
+        cleanup(depth)
+        settle()
+        return
+    }
+    let p = slot(types[t].size)
+    storeAt(p, t)
+    cleanup(depth)
+    addr(p)
+    loadValue(t)
+    settle()
+}
+
+// True if the tokens from..close are one expression, which is then the value
+// of the block that ends at close. Two operands without an operator between
+// them are two statements.
+func oneValue(from: usize, close: usize) -> bool {
+    let first = mark(from)
+    if tokens[from].kind == 1 && (first == "let" || first == "var" || first == "return" || first == "fail" || first == "break" || first == "continue" || first == "while" || first == "for" || first == "defer" || first == "errdefer" || first == "arena" || first == "par" || first == "alt" || first == "guard") {
+        return false
+    }
+    var ended = false
+    var i = from
+    while i < close {
+        let s = mark(i)
+        let k = tokens[i].kind
+        if s == ";" || isAssignment(s) || s == "<-" && ended {
+            return false
+        }
+        if s == "(" || s == "[" || s == "{" && i > from && mark(i - 1) == "." {
+            i = tokens[i].mate + 1
+            ended = true
+            continue
+        }
+        if s == "{" || k != 0 && ended && s != "as" {
+            return false
+        }
+        if k == 1 && (s == "match" || s == "if") {
+            i = headEnd(i + 1, close)
+            if i >= close {
+                return false
+            }
+            if s == "if" {
+                if mark(tokens[i].mate + 1) != "else" {
+                    return false
+                }
+                i = ifExprEnd(i)
+            } else {
+                i = tokens[i].mate + 1
+            }
+            ended = true
+            continue
+        }
+        if k == 0 {
+            ended = s == "?"
+        } else {
+            ended = s != "as" && s != "mut" && s != "chan"
+        }
+        i += 1
+    }
+    return ended
+}
+
+// Every arm of the match that opens here is a block that control cannot leave
+// at its end.
+func armsLeave(open: usize) -> bool {
+    var i = open + 1
+    while i < tokens[open].mate {
+        while i < tokens[open].mate && mark(i) != "=>" {
+            if opens(mark(i)) {
+                i = tokens[i].mate
+            }
+            i += 1
+        }
+        if mark(i + 1) != "{" || !leaves(i + 1) {
+            return false
+        }
+        i = tokens[i + 1].mate + 1
+        if mark(i) == "," {
+            i += 1
+        }
+    }
+    return i > open + 1
+}
+
+// The brace that opens the arms of a match or the block of an if whose
+// operand starts at token from.
+func headEnd(from: usize, close: usize) -> usize {
+    var i = from
+    while i < close {
+        let s = mark(i)
+        if s == "{" && mark(i - 1) != "." {
+            return i
+        }
+        if s == "match" && tokens[i].kind == 1 {
+            i = headEnd(i + 1, close)
+        }
+        if i < close && opens(mark(i)) {
+            i = tokens[i].mate
+        }
+        i += 1
+    }
+    return close
+}
+
+func matchValue(want: usize) -> usize {
+    let at = pos - 1
+    let t = value(0)
+    let x = matchedSlot(t)
+    // Drop a speculative Bool hint when a non-bool operator consumes this
+    // match (for both value and result matches), but keep Bool when the
+    // match itself must yield bool so generic arms still infer bool.
+    var m = Arms.{ at: at, out: want, unused: unusedMatch == at }
+    if want == Bool && is("{") && dropsBoolHint(tokens[pos].mate + 1) {
+        m.out = 0
+    }
+    if types[t].kind == Result {
+        return matchResult(t, x, m.out, at)
+    }
+    let data = types[t].kind == Union
+    var tag: usize = 0
+    if data {
+        tag = tagSlot(t, x)
+    }
+    if block(t) && !view(t) && !data {
+        errorAt(at, join("a match on a value of type ", typeName(t), ""))
+    }
+    var seen: Covered
+    var wild = false
+    let arms = pos
+    let before = holdFacts()
+    need("{")
+    while !take("}") {
+        if wild {
+            problem("KD2302 unreachable match arm")
+        }
+        let scope = locals
+        let mark = frame
+        let start = pos
+        let covered = seen.count
+        var miss: usize = 0
+        var hits: usize = 0
+        if take("_") {
+            wild = true
+        } else if namesValue() {
+            if types[t].kind == Enum || data {
+                namesVariant(types[t].decl)
+            }
+            wild = true
+            pos += 1
+            if block(t) {
+                matchedPlace(x, 0)
+            } else {
+                addr(x)
+            }
+            nameValue(start, t)
+        } else {
+            if types[t].kind == Ref {
+                errorAt(start, join("KD2015 a pattern cannot match a value of type ", typeName(t), ": write * before the value"))
+            }
+            // An alternative is a separate equality test, never a bitwise OR.
+            while true {
+                if data {
+                    let c = unionPattern(t, tag, &mut seen)
+                    if is("(") || is("{") {
+                        // Names stand for data only behind the test of the tag.
+                        let alone = hits == 0 && mark(tokens[pos].mate + 1) != "|"
+                        if alone {
+                            miss = jump(5)
+                        }
+                        nameData(t, c, x, alone)
+                        if alone {
+                            break
+                        }
+                    }
+                } else if types[t].kind == Enum {
+                    enumPattern(t, x, &mut seen)
+                } else {
+                    literalPattern(t, x, &mut seen)
+                }
+                if !take("|") {
+                    miss = jump(5)
+                    break
+                }
+                hits = joined(hits, jump(4))
+            }
+            here(hits)
+        }
+        if is("if") {
+            miss = joined(miss, armCondition())
+            wild = false
+            seen.count = covered
+        }
+        need("=>")
+        armValue(&mut m)
+        if reached() {
+            m.exits = joined(m.exits, jump(0))
+        }
+        returnFacts(before)
+        here(miss)
+        // Only an arm with names or a block has locals of its own.
+        if locals != scope {
+            endArm(&mut m, scope)
+            if m.unused || !block(m.out) && types[m.out].kind != Ref {
+                frame = mark
+            }
+        }
+        take(",")
+    }
+    if !wild {
+        if !coversAll(t, &seen) {
+            if data {
+                errorAt(at, join("KD2301 match does not cover every case: no arm for ", missingCase(t, &seen), ""))
+            }
+            errorAt(at, "KD2301 match does not cover every case")
+        }
+        // Reject invalid tags arriving through casts or raw storage.
+        stopSilently(0, at)
+    }
+    dropAssigned(arms, pos)
+    releaseFacts(before)
+    if m.exits == 0 {
+        leavePC = pc
+    }
+    here(m.exits)
+    place = false
+    held = m.held
+    if m.unused || m.out == 0 {
+        return Void
+    }
+    return m.out
+}
+
+// `Enum.Variant` or `.Variant`, compared with the tag in slot x.
+func enumPattern(t: usize, x: usize, seen: &mut Covered) {
+    let d = types[t].decl
+    let start = pos
+    if !take(".") {
+        if behind(qualified(namespace, ident())) != d {
+            errorAt(start, "KD2302 wrong enum in match arm")
+        }
+        need(".")
+    }
+    cover(seen, pos, 0, start)
+    imm(variant(d, ident(), start))
+    rcx(x)
+    if arm64 {
+        arm(0xeb01001f)
+    } else {
+        raw(b"\x48\x39\xc8")
+    }
+}
+
+// A name on its own matches every value. Someone who means a variant forgot
+// the dot.
+func namesVariant(d: usize) {
+    var i = decls[d].body + 1
+    while i < partner(decls[d].body) {
+        if opens(mark(i)) {
+            i = tokens[i].mate
+        }
+        if tokens[i].kind == 1 && tokens[i].word == word() {
+            problem(join("KD2302 the name ", word(), join(" matches every value here: write .", word(), " for the variant")))
+        }
+        i += 1
+    }
+}
+
+// A literal or the name of a constant.
+func literalPattern(t: usize, x: usize, seen: &mut Covered) {
+    let start = pos
+    let actual = expr(t, 5)
+    loadValue(actual)
+    if view(actual) != view(t) || block(actual) != block(t) {
+        errorAt(start, join("KD2015 match pattern of type ", typeName(actual), join(" for a value of type ", typeName(t), "")))
+    }
+    if pend.kind == Number {
+        cover(seen, 0, pend.disp, start)
+    } else if pos == start + 1 {
+        cover(seen, start, 0, start)
+    }
+    rcx(x)
+    if view(t) {
+        // The value's descriptor must still be in place, so a pattern is a literal or a name.
+        if !plainPattern(start, pos) {
+            errorAt(start, "a computed pattern in a match on text")
+        }
+        checkViews("==", t, actual)
+        compareViews(strideShift(t))
+    } else if arm64 {
+        arm(0xeb01001f)
+    } else {
+        raw(b"\x48\x39\xc8")
+    }
+}
+
+func coversAll(t: usize, seen: &Covered) -> bool {
+    if t == Bool {
+        return covers(seen, 0, 0) && covers(seen, 0, 1)
+    }
+    if types[t].kind == Union {
+        return seen.count == caseCount[t]
+    }
+    if types[t].kind != Enum {
+        return false
+    }
+    let start = decls[types[t].decl].body
+    var variants: usize = 0
+    for i in start + 1..tokens[start].mate {
+        if tokens[i].kind == 1 {
+            variants += 1
+        }
+    }
+    return variants == seen.count && variants != 0
+}
+
+// A block that gives a value can stand inside a larger expression and assign to
+// a local that this expression also reads, as in `n + match k { _ => { n = 0 1 } }`.
+// In a function with such a block no operand stays in the register of a local,
+// and no fact is taken from the text of an expression that holds an assignment.
+var stirred: bool
+
+// 1 if declaration d has no such block, 2 if it has.
+var stirs: [32768]u8
+
+func findStores(d: usize) {
+    if stirs[d] == 0 {
+        stirs[d] = 1
+        let open = decls[d].body
+        let close = tokens[open].mate
+        var until: usize = 0
+        for i in open + 1..close {
+            let s = mark(i)
+            if (s == "match" || s == "if") && tokens[i].kind == 1 && givesValue(i) {
+                var end = headEnd(i + 1, close)
+                if end < close {
+                    if s == "if" {
+                        end = ifExprEnd(end)
+                    } else {
+                        end = tokens[end].mate
+                    }
+                }
+                if end > until {
+                    until = end
+                }
+            }
+            if i < until && isAssignment(s) {
+                stirs[d] = 2
+                break
+            }
+        }
+    }
+    stirred = stirs[d] == 2
+}
+
+// The `match` or `if` at token i is an operand and not a statement.
+func givesValue(i: usize) -> bool {
+    let s = mark(i - 1)
+    if tokens[i - 1].kind == 0 {
+        return s != "{" && s != "}" && s != ";" && s != ")" && s != "]" && s != "?"
+    }
+    return tokens[i - 1].kind == 1 && (s == "return" || s == "if" || s == "while" || s == "guard" || s == "in" || s == "match" || s == "fail")
+}
+
+// The tokens from..to hold an assignment.
+func stores(from: usize, to: usize) -> bool {
+    if stirred {
+        for i in from..to {
+            if isAssignment(mark(i)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A block in the next operand can change what p stands for.
+func moves(p: Operand) -> bool {
+    if !stirred || p.kind == Number {
+        return false
+    }
+    if p.kind == Held {
+        return p.ty != 0
+    }
+    return p.index != 0 || (p.base != 0 && p.base != inFrame(0).base)
+}

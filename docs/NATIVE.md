@@ -1035,6 +1035,8 @@ preview, run the suites against the compiler you want to test.
 ./capacity ./bin/kuda
 ./bin/kuda build -o ./errors scripts/test_kudac_errors.kd
 ./errors ./bin/kuda
+./bin/kuda build -o ./enum scripts/test_kudac_enum.kd
+./enum ./bin/kuda
 ./bin/kuda build -o ./facts scripts/test_kudac_facts.kd
 ./facts ./bin/kuda
 ./bin/kuda build -o ./realtime scripts/test_kudac_realtime.kd
