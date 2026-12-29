@@ -7,9 +7,11 @@ pkg kudac
 // - Caller-saved GPRs only (BX, R8..R13, R15, SI, DI); AX/CX/DX scratch.
 // - NEVER touches R14 (Go g), BP (frame pointer), or SP (except fixed $frame-args).
 // - Static frame budget <= 256 B; fails closed to PureGo* on overflow or unsupported IR.
-// - Width-normalized 64-bit values everywhere (zext unsigned/bool, sext signed).
+// - Width-normalized 64-bit values everywhere (zext unsigned/bool, sext signed; 32-bit
+//   u32 ALU ops use *L forms which zero-extend to 64 bits automatically).
 // - Flat slices pass as ABI0 (unsafe.SliceData, uintptr(len)).
-// - Outlined cold OOB stubs write zero to ret+off(FP) before RET.
+// - Dominant-guard & constant-mask BCE + ir_ex_check_elided; unproved accesses keep
+//   exact bounds checks jumping to outlined cold OOB stubs writing 0 to ret+off(FP).
 const (
     KGP_M_MAX_LOCS: usize = 64
     KGP_M_MAX_PARAMS: usize = 16
@@ -17,6 +19,7 @@ const (
     KGP_M_MAX_FRAME: u32 = 256
     KGP_M_NO_REG: i32 = -1
     KGP_M_NO_SLOT: i32 = -1
+    KGP_M_MAX_U64: u64 = 18446744073709551615u64
 )
 
 var kgp_m_loc_ids: [64]u32
@@ -51,6 +54,11 @@ var kgp_m_param_base_reg: [16]i32
 
 var kgp_m_param_count: usize = 0
 
+// Scoped BCE facts (sound: invalidated on assignment and restored across branches/loops).
+var kgp_m_len_min: [16]u64
+
+var kgp_m_lt_slice: [64]u32
+
 var kgp_m_arg_bytes: u32 = 0
 
 var kgp_m_ret_ty: u32 = 0
@@ -72,6 +80,8 @@ var kgp_m_fn_id: u32 = 0
 var kgp_m_used_oob: bool = false
 
 var kgp_m_used_div0: bool = false
+
+var kgp_m_last_ax_loc: i32 = -1
 
 var kgp_m_loop_cont: [32]u32
 
@@ -167,11 +177,11 @@ func kgp_m_find_loc(id: u32) -> i32 {
     return -1
 }
 
-func kgp_m_add_weight(idx: i32, depth: u32) {
+func kgp_m_add_weight(idx: i32, depth: u32, mul: u32) {
     if idx < 0 {
         return
     }
-    var w: u32 = 1u32
+    var w: u32 = mul
     var d: u32 = 0u32
     while d < depth && d < 3u32 {
         w *= 16u32
@@ -203,7 +213,7 @@ func kgp_m_scan_expr(e: u32, depth: u32, edepth: u32, stmt_depth: u32) -> bool {
         if idx < 0 {
             return false
         }
-        kgp_m_add_weight(idx, depth)
+        kgp_m_add_weight(idx, depth, 1u32)
         return true
     }
     if k == IR_EXPR_CAST {
@@ -230,7 +240,7 @@ func kgp_m_scan_expr(e: u32, depth: u32, edepth: u32, stmt_depth: u32) -> bool {
         if idx < 0 || !kgp_m_loc_is_slice[idx as usize] {
             return false
         }
-        kgp_m_add_weight(idx, depth)
+        kgp_m_add_weight(idx, depth, 2u32)
         if !kgp_m_is_scalar_ty(mir_ex_ty(r)) {
             return false
         }
@@ -280,7 +290,7 @@ func kgp_m_scan_block(head: u32, depth: u32, sdepth: u32) -> bool {
             if idx < 0 || kgp_m_loc_is_slice[idx as usize] {
                 return false
             }
-            kgp_m_add_weight(idx, depth)
+            kgp_m_add_weight(idx, depth, 1u32)
             if !kgp_m_scan_expr(e, depth, 0u32, 0u32) {
                 return false
             }
@@ -298,7 +308,7 @@ func kgp_m_scan_block(head: u32, depth: u32, sdepth: u32) -> bool {
             if sidx < 0 || !kgp_m_loc_is_slice[sidx as usize] {
                 return false
             }
-            kgp_m_add_weight(sidx, depth)
+            kgp_m_add_weight(sidx, depth, 2u32)
             if !kgp_m_scan_expr(idx_ex, depth, 0u32, 0u32) {
                 return false
             }
@@ -354,6 +364,7 @@ func kgp_m_prepare(fi: u32) -> bool {
     kgp_m_loop_depth = 0
     kgp_m_used_oob = false
     kgp_m_used_div0 = false
+    kgp_m_last_ax_loc = -1
     let ret = mir_fn_ret_ty(fi)
     if ret != IR_TY_VOID && !kgp_m_is_scalar_ty(ret) {
         return false
@@ -369,6 +380,7 @@ func kgp_m_prepare(fi: u32) -> bool {
     while pi < pc {
         let loc = mir_fn_param(fi, pi as u32)
         let lt = mir_loc_ty(loc)
+        kgp_m_len_min[pi] = 0u64
         if kgp_m_is_flat_slice(lt) {
             off = kgp_m_align(off, 8u32)
             kgp_m_param_is_slice[pi] = true
@@ -401,7 +413,6 @@ func kgp_m_prepare(fi: u32) -> bool {
     }
     kgp_m_arg_bytes = off
     kgp_m_param_count = pc
-    // Collect locals
     var li: u32 = ir_fn_loc_head[fi] as u32
     while li != 65535u32 {
         if kgp_m_loc_count >= KGP_M_MAX_LOCS {
@@ -424,6 +435,7 @@ func kgp_m_prepare(fi: u32) -> bool {
         kgp_m_loc_reg[idx] = KGP_M_NO_REG
         kgp_m_loc_spill[idx] = KGP_M_NO_SLOT
         kgp_m_loc_param_idx[idx] = -1
+        kgp_m_lt_slice[idx] = 0u32
         if is_p {
             var q: usize = 0
             while q < pc {
@@ -440,10 +452,8 @@ func kgp_m_prepare(fi: u32) -> bool {
     if !kgp_m_scan_block(mir_fn_stmt_head(fi), 0u32, 0u32) {
         return false
     }
-    // Reserve at least 1 extra temp slot for INDEX_SET / DIV / SHL edge cases.
     let n_temps = kgp_m_max_edepth + 2u32
-    // Greedy register allocation: assign top 10 hottest locals (scalars & slice bases)
-    // to caller-saved GPRs BX, R8..R13, R15, SI, DI.
+    // Assign top 10 hottest locals/slice-bases to BX, R8..R13, R15, SI, DI.
     var used: [64]bool
     var zi: usize = 0
     while zi < kgp_m_loc_count {
@@ -475,7 +485,6 @@ func kgp_m_prepare(fi: u32) -> bool {
         }
         r += 1
     }
-    // Assign spill slots for remaining scalar locals.
     var foff: u32 = 0u32
     var s_i: usize = 0
     while s_i < kgp_m_loc_count {
@@ -512,7 +521,7 @@ func kgp_any_mir_amd64() -> bool {
     return false
 }
 
-// ── Go wrapper signature helpers for general MIR (unsafe.SliceData + uintptr) ──
+// ── Go wrapper signature helpers (unsafe.SliceData + uintptr(len)) ───────────
 func kgp_m_emit_asm_sig(fi: u32) {
     let ret = mir_fn_ret_ty(fi)
     let pc = mir_fn_param_count(fi)
@@ -569,6 +578,191 @@ func kgp_m_emit_asm_call_args(fi: u32) {
     kgp_b(ASCII_RPAREN)
 }
 
+// ── Sound BCE fact tracking ──────────────────────────────────────────────────
+func kgp_m_block_ends_return(head: u32) -> bool {
+    var s = head
+    var last = IR_NONE
+    var steps: u32 = 0u32
+    while s < mir_st_count() && steps < IR_MAX_STMTS {
+        steps += 1u32
+        if mir_st_kind(s) != IR_STMT_NOP {
+            last = s
+        }
+        s = mir_st_next(s)
+    }
+    return last != IR_NONE && mir_st_kind(last) == IR_STMT_RETURN
+}
+
+func kgp_m_record_cond_fact(e: u32, polarity_true: bool) {
+    if e >= mir_ex_count() {
+        return
+    }
+    let k = mir_ex_kind(e)
+    let op = mir_ex_op(e)
+    if k == IR_EXPR_UNOP && op == IR_UOP_NOT {
+        kgp_m_record_cond_fact(mir_ex_lhs(e), !polarity_true)
+        return
+    }
+    if k == IR_EXPR_BINOP {
+        let l = mir_ex_lhs(e)
+        let r = mir_ex_rhs(e)
+        if polarity_true && op == IR_OP_LAND {
+            kgp_m_record_cond_fact(l, true)
+            kgp_m_record_cond_fact(r, true)
+            return
+        }
+        if !polarity_true && op == IR_OP_LOR {
+            kgp_m_record_cond_fact(l, false)
+            kgp_m_record_cond_fact(r, false)
+            return
+        }
+        // Slice length lower bounds: pK.len >= K, pK.len > K, pK.len != 0
+        if mir_ex_kind(l) == IR_EXPR_LEN && (mir_ex_kind(r) == IR_EXPR_INT) {
+            let sidx = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(l)))
+            if sidx >= 0 {
+                let pi = kgp_m_loc_param_idx[sidx as usize] as usize
+                let rv = mir_ex_ival(r)
+                if rv >= 0i64 {
+                    let v = rv as u64
+                    var need: u64 = 0u64
+                    if polarity_true {
+                        if op == IR_OP_GE {
+                            need = v
+                        } else if op == IR_OP_GT && v < KGP_M_MAX_U64 {
+                            need = v + 1u64
+                        } else if op == IR_OP_NE && v == 0u64 {
+                            need = 1u64
+                        } else if op == IR_OP_EQ {
+                            need = v
+                        }
+                    } else {
+                        if op == IR_OP_LT {
+                            need = v
+                        } else if op == IR_OP_LE && v < KGP_M_MAX_U64 {
+                            need = v + 1u64
+                        } else if op == IR_OP_EQ && v == 0u64 {
+                            need = 1u64
+                        }
+                    }
+                    if need > kgp_m_len_min[pi] {
+                        kgp_m_len_min[pi] = need
+                    }
+                }
+            }
+        }
+        // Local index upper bound: idx < pK.len (unsigned)
+        if polarity_true && op == IR_OP_LT && mir_ex_kind(l) == IR_EXPR_LOCAL && mir_ex_kind(r) == IR_EXPR_LEN {
+            let idx = kgp_m_find_loc(mir_ex_lhs(l))
+            let sidx = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r)))
+            if idx >= 0 && sidx >= 0 && !kgp_m_is_signed(mir_ex_ty(l)) {
+                let pi = kgp_m_loc_param_idx[sidx as usize]
+                if pi >= 0 && pi < 16 {
+                    kgp_m_lt_slice[idx as usize] |= (1u32 << (pi as u32))
+                }
+            }
+        }
+    }
+}
+
+func kgp_m_expr_max_bound(e: u32, depth: u32) -> u64 {
+    if depth >= 8u32 || e >= mir_ex_count() {
+        return KGP_M_MAX_U64
+    }
+    let k = mir_ex_kind(e)
+    let t = mir_ex_ty(e)
+    let tk = mir_ty_kind(t)
+    if k == IR_EXPR_INT {
+        let v = mir_ex_ival(e)
+        if v >= 0i64 {
+            return v as u64
+        }
+        return KGP_M_MAX_U64
+    }
+    if k == IR_EXPR_CAST {
+        let sub = kgp_m_expr_max_bound(mir_ex_lhs(e), depth + 1u32)
+        if tk == IR_TY_U8 && sub > 255u64 {
+            return 255u64
+        }
+        if tk == IR_TY_U16 && sub > 65535u64 {
+            return 65535u64
+        }
+        if tk == IR_TY_U32 && sub > 4294967295u64 {
+            return 4294967295u64
+        }
+        return sub
+    }
+    if k == IR_EXPR_LOCAL {
+        if tk == IR_TY_U8 {
+            return 255u64
+        }
+        if tk == IR_TY_U16 {
+            return 65535u64
+        }
+        return KGP_M_MAX_U64
+    }
+    if k == IR_EXPR_BINOP && mir_ex_op(e) == IR_OP_AND {
+        let r = mir_ex_rhs(e)
+        let l = mir_ex_lhs(e)
+        if mir_ex_kind(r) == IR_EXPR_INT && mir_ex_ival(r) >= 0i64 {
+            return mir_ex_ival(r) as u64
+        }
+        if mir_ex_kind(l) == IR_EXPR_INT && mir_ex_ival(l) >= 0i64 {
+            return mir_ex_ival(l) as u64
+        }
+    }
+    return KGP_M_MAX_U64
+}
+
+func kgp_m_idx_is_safe(idx_ex: u32, pi: usize) -> bool {
+    if idx_ex < mir_ex_count() && ir_ex_check_elided[idx_ex] != 0u8 {
+        return true
+    }
+    let max_b = kgp_m_expr_max_bound(idx_ex, 0u32)
+    if max_b < kgp_m_len_min[pi] {
+        return true
+    }
+    if mir_ex_kind(idx_ex) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(idx_ex)) {
+        let lidx = kgp_m_find_loc(mir_ex_lhs(idx_ex))
+        if lidx >= 0 && (kgp_m_lt_slice[lidx as usize] & (1u32 << (pi as u32))) != 0u32 {
+            return true
+        }
+    }
+    return false
+}
+
+func kgp_m_invalidate_loc_facts(idx: usize) {
+    kgp_m_lt_slice[idx] = 0u32
+    if kgp_m_last_ax_loc == (idx as i32) {
+        kgp_m_last_ax_loc = -1
+    }
+}
+
+func kgp_m_clear_modified_in_block(head: u32, sdepth: u32) {
+    if sdepth >= 32u32 {
+        return
+    }
+    var s = head
+    var steps: u32 = 0u32
+    while s < mir_st_count() && steps < IR_MAX_STMTS {
+        steps += 1u32
+        let k = mir_st_kind(s)
+        if k == IR_STMT_LET || k == IR_STMT_SET {
+            let idx = kgp_m_find_loc(mir_st_target(s))
+            if idx >= 0 {
+                kgp_m_lt_slice[idx as usize] = 0u32
+            }
+        } else if k == IR_STMT_IF {
+            kgp_m_clear_modified_in_block(mir_st_then(s), sdepth + 1u32)
+            if mir_st_else(s) < mir_st_count() {
+                kgp_m_clear_modified_in_block(mir_st_else(s), sdepth + 1u32)
+            }
+        } else if k == IR_STMT_WHILE {
+            kgp_m_clear_modified_in_block(mir_st_then(s), sdepth + 1u32)
+        }
+        s = mir_st_next(s)
+    }
+}
+
 // ── Plan 9 amd64 emission primitives ─────────────────────────────────────────
 func kgp_m_lbl(id: u32) {
     kgp_str("km_")
@@ -581,6 +775,24 @@ func kgp_m_next_lbl() -> u32 {
     let id = kgp_m_lbl_seq
     kgp_m_lbl_seq += 1u32
     return id
+}
+
+func kgp_m_emit_loc_op(idx: usize) {
+    let r = kgp_m_loc_reg[idx]
+    if r >= 0 {
+        kgp_str(kgp_m_reg_name(r))
+    } else {
+        kgp_num(kgp_m_loc_spill[idx] as u64)
+        kgp_str("(SP)")
+    }
+}
+
+func kgp_m_emit_slice_len_op(pi: usize) {
+    kgp_b(112u8)
+    kgp_num(pi as u64)
+    kgp_str("_len+")
+    kgp_num(kgp_m_param_len_off[pi] as u64)
+    kgp_str("(FP)")
 }
 
 func kgp_m_load_arg_scalar(reg: str, pi: usize) {
@@ -631,17 +843,27 @@ func kgp_m_load_slice_ptr(reg: str, pi: usize) {
     kgp_b(ASCII_NL)
 }
 
-func kgp_m_cmp_slice_len(idx_reg: str, pi: usize) {
+func kgp_m_slice_ptr_reg(pi: usize, scratch: str) -> str {
+    let r = kgp_m_param_base_reg[pi]
+    if r >= 0 {
+        return kgp_m_reg_name(r)
+    }
+    kgp_m_load_slice_ptr(scratch, pi)
+    return scratch
+}
+
+func kgp_m_cmp_slice_len(idx_op: str, pi: usize) {
     kgp_str("\tCMPQ ")
-    kgp_str(idx_reg)
-    kgp_str(", p")
-    kgp_num(pi as u64)
-    kgp_str("_len+")
-    kgp_num(kgp_m_param_len_off[pi] as u64)
-    kgp_str("(FP)\n")
+    kgp_str(idx_op)
+    kgp_str(", ")
+    kgp_m_emit_slice_len_op(pi)
+    kgp_b(ASCII_NL)
 }
 
 func kgp_m_load_loc(dst: str, idx: usize) {
+    if dst == "AX" && kgp_m_last_ax_loc == (idx as i32) {
+        return
+    }
     let r = kgp_m_loc_reg[idx]
     if r >= 0 {
         let rn = kgp_m_reg_name(r)
@@ -658,6 +880,9 @@ func kgp_m_load_loc(dst: str, idx: usize) {
         kgp_str("(SP), ")
         kgp_str(dst)
         kgp_b(ASCII_NL)
+    }
+    if dst == "AX" {
+        kgp_m_last_ax_loc = idx as i32
     }
 }
 
@@ -679,6 +904,9 @@ func kgp_m_store_loc(src: str, idx: usize) {
         kgp_num(kgp_m_loc_spill[idx] as u64)
         kgp_str("(SP)\n")
     }
+    if src == "AX" {
+        kgp_m_last_ax_loc = idx as i32
+    }
 }
 
 func kgp_m_save_tmp(reg: str, d: u32) {
@@ -695,6 +923,9 @@ func kgp_m_load_tmp(reg: str, d: u32) {
     kgp_str("(SP), ")
     kgp_str(reg)
     kgp_b(ASCII_NL)
+    if reg == "AX" {
+        kgp_m_last_ax_loc = -1
+    }
 }
 
 func kgp_m_norm(reg: str, t: u32) {
@@ -740,6 +971,9 @@ func kgp_m_norm(reg: str, t: u32) {
         kgp_str(reg)
         kgp_b(ASCII_NL)
     }
+    if reg == "AX" {
+        kgp_m_last_ax_loc = -1
+    }
 }
 
 func kgp_m_load_elem(dst: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_sz: u32) {
@@ -767,6 +1001,9 @@ func kgp_m_load_elem(dst: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_s
     kgp_str("), ")
     kgp_str(dst)
     kgp_b(ASCII_NL)
+    if dst == "AX" {
+        kgp_m_last_ax_loc = -1
+    }
 }
 
 func kgp_m_store_elem(val_reg: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_sz: u32) {
@@ -807,31 +1044,36 @@ func kgp_m_emit_ret_zero() {
     kgp_str("\tRET\n")
 }
 
-func kgp_m_emit_ret_ax() {
+func kgp_m_emit_ret_src(src: str) {
     if kgp_m_ret_ty != IR_TY_VOID {
-        kgp_m_norm("AX", kgp_m_ret_ty)
         if kgp_m_ret_sz == 1u32 {
-            kgp_str("\tMOVB AX, ret+")
+            kgp_str("\tMOVB ")
         } else if kgp_m_ret_sz == 2u32 {
-            kgp_str("\tMOVW AX, ret+")
+            kgp_str("\tMOVW ")
         } else if kgp_m_ret_sz == 4u32 {
-            kgp_str("\tMOVL AX, ret+")
+            kgp_str("\tMOVL ")
         } else {
-            kgp_str("\tMOVQ AX, ret+")
+            kgp_str("\tMOVQ ")
         }
+        kgp_str(src)
+        kgp_str(", ret+")
         kgp_num(kgp_m_ret_off as u64)
         kgp_str("(FP)\n")
     }
     kgp_str("\tRET\n")
 }
 
-func kgp_m_emit_const_ax(t: u32, v: i64) {
+func kgp_m_emit_const_to(dst: str, t: u32, v: i64) {
     var nv = v
     if mir_ty_repr(t) != IR_TY_U64 {
         nv = ir_narrow(t, v)
     }
     if nv == 0i64 {
-        kgp_str("\tXORQ AX, AX\n")
+        kgp_str("\tXORQ ")
+        kgp_str(dst)
+        kgp_str(", ")
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
     } else {
         kgp_str("\tMOVQ $")
         if mir_ty_repr(t) == IR_TY_U64 {
@@ -839,12 +1081,16 @@ func kgp_m_emit_const_ax(t: u32, v: i64) {
         } else {
             kgp_signed(nv)
         }
-        kgp_str(", AX\n")
-        kgp_m_norm("AX", t)
+        kgp_str(", ")
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
+    }
+    if dst == "AX" {
+        kgp_m_last_ax_loc = -1
     }
 }
 
-func kgp_m_emit_cmp_set(op: u32, signed: bool) {
+func kgp_m_emit_cmp_set(op: u32, signed: bool, dst: str) {
     kgp_str("\t")
     if op == IR_OP_EQ {
         kgp_str("SETEQ")
@@ -875,57 +1121,130 @@ func kgp_m_emit_cmp_set(op: u32, signed: bool) {
             kgp_str("SETCC")
         }
     }
-    kgp_str(" AL\n\tMOVBLZX AL, AX\n")
+    kgp_str(" AL\n\tMOVBLZX AL, ")
+    kgp_str(dst)
+    kgp_b(ASCII_NL)
+    if dst == "AX" {
+        kgp_m_last_ax_loc = -1
+    }
 }
 
-// Emit expression e into AX (normalized to mir_ex_ty(e)). May clobber CX, DX.
-func kgp_m_emit_expr(e: u32, d: u32) {
+func kgp_m_emit_alu_op(op: u32, t: u32) {
+    let is_u32 = mir_ty_kind(t) == IR_TY_U32
+    if is_u32 {
+        if op == IR_OP_ADD {
+            kgp_str("\tADDL ")
+        } else if op == IR_OP_SUB {
+            kgp_str("\tSUBL ")
+        } else if op == IR_OP_MUL {
+            kgp_str("\tIMULL ")
+        } else if op == IR_OP_AND {
+            kgp_str("\tANDL ")
+        } else if op == IR_OP_OR {
+            kgp_str("\tORL ")
+        } else if op == IR_OP_XOR {
+            kgp_str("\tXORL ")
+        }
+    } else {
+        if op == IR_OP_ADD {
+            kgp_str("\tADDQ ")
+        } else if op == IR_OP_SUB {
+            kgp_str("\tSUBQ ")
+        } else if op == IR_OP_MUL {
+            kgp_str("\tIMULQ ")
+        } else if op == IR_OP_AND {
+            kgp_str("\tANDQ ")
+        } else if op == IR_OP_OR {
+            kgp_str("\tORQ ")
+        } else if op == IR_OP_XOR {
+            kgp_str("\tXORQ ")
+        }
+    }
+}
+
+// Emit expression e directly into dst (normalized to mir_ex_ty(e)). May clobber CX, DX (and AX if dst != AX).
+func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
     let k = mir_ex_kind(e)
     let t = mir_ex_ty(e)
     let l = mir_ex_lhs(e)
     let r = mir_ex_rhs(e)
     let op = mir_ex_op(e)
     if k == IR_EXPR_INT {
-        kgp_m_emit_const_ax(t, mir_ex_ival(e))
+        kgp_m_emit_const_to(dst, t, mir_ex_ival(e))
         return
     }
     if k == IR_EXPR_BOOL {
         if mir_ex_ival(e) != 0i64 {
-            kgp_str("\tMOVQ $1, AX\n")
+            kgp_str("\tMOVQ $1, ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
         } else {
-            kgp_str("\tXORQ AX, AX\n")
+            kgp_str("\tXORQ ")
+            kgp_str(dst)
+            kgp_str(", ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
+        }
+        if dst == "AX" {
+            kgp_m_last_ax_loc = -1
         }
         return
     }
     if k == IR_EXPR_ZERO {
-        kgp_str("\tXORQ AX, AX\n")
+        kgp_str("\tXORQ ")
+        kgp_str(dst)
+        kgp_str(", ")
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
+        if dst == "AX" {
+            kgp_m_last_ax_loc = -1
+        }
         return
     }
     if k == IR_EXPR_LOCAL {
         let idx = kgp_m_find_loc(l) as usize
-        kgp_m_load_loc("AX", idx)
+        kgp_m_load_loc(dst, idx)
         return
     }
     if k == IR_EXPR_CAST {
-        kgp_m_emit_expr(l, d)
+        kgp_m_emit_expr_to(l, dst, d)
         let lt = mir_ex_ty(l)
         if t == IR_TY_BOOL && lt != IR_TY_BOOL {
-            kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
+            kgp_str("\tTESTQ ")
+            kgp_str(dst)
+            kgp_str(", ")
+            kgp_str(dst)
+            kgp_str("\n\tSETNE AL\n\tMOVBLZX AL, ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
+            if dst == "AX" {
+                kgp_m_last_ax_loc = -1
+            }
         } else if lt == IR_TY_BOOL && t != IR_TY_BOOL {
             // already 0 or 1
-        } else {
-            kgp_m_norm("AX", t)
+        } else if t != lt {
+            let tk = mir_ty_kind(t)
+            let lk = mir_ty_kind(lt)
+            // Skip redundant widening from smaller unsigned -> larger unsigned/signed.
+            if (lk == IR_TY_U8 && (tk == IR_TY_U16 || tk == IR_TY_I16 || tk == IR_TY_U32 || tk == IR_TY_I32 || tk == IR_TY_U64 || tk == IR_TY_I64)) || (lk == IR_TY_U16 && (tk == IR_TY_U32 || tk == IR_TY_I32 || tk == IR_TY_U64 || tk == IR_TY_I64)) || (lk == IR_TY_U32 && tk == IR_TY_U64) || (lk == IR_TY_I32 && tk == IR_TY_I64) || (lk == IR_TY_I32 && tk == IR_TY_U64) || (lk == IR_TY_U64 && tk == IR_TY_I64) || (lk == IR_TY_I64 && tk == IR_TY_U64) {
+                // already valid
+            } else {
+                kgp_m_norm(dst, t)
+            }
         }
         return
     }
     if k == IR_EXPR_LEN {
         let sidx = kgp_m_find_loc(mir_ex_lhs(l)) as usize
         let pi = kgp_m_loc_param_idx[sidx] as usize
-        kgp_str("\tMOVQ p")
-        kgp_num(pi as u64)
-        kgp_str("_len+")
-        kgp_num(kgp_m_param_len_off[pi] as u64)
-        kgp_str("(FP), AX\n")
+        kgp_str("\tMOVQ ")
+        kgp_m_emit_slice_len_op(pi)
+        kgp_str(", ")
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
+        if dst == "AX" {
+            kgp_m_last_ax_loc = -1
+        }
         return
     }
     if k == IR_EXPR_INDEX {
@@ -933,55 +1252,102 @@ func kgp_m_emit_expr(e: u32, d: u32) {
         let pi = kgp_m_loc_param_idx[sidx] as usize
         let elem_ty = mir_ty_elem(kgp_m_param_ty[pi])
         let elem_sz = kgp_m_param_elem_sz[pi]
-        kgp_m_emit_expr(r, d)
-        kgp_m_cmp_slice_len("AX", pi)
-        kgp_m_used_oob = true
-        kgp_str("\tJAE ")
-        kgp_m_lbl(999998u32)
-        kgp_b(ASCII_NL)
-        kgp_m_load_slice_ptr("CX", pi)
-        kgp_m_load_elem("AX", "CX", "AX", elem_ty, elem_sz)
+        let safe = kgp_m_idx_is_safe(r, pi)
+        // Fast path: GPR-resident index local directly without touching AX.
+        let idx_loc = if mir_ex_kind(r) == IR_EXPR_LOCAL {
+            kgp_m_find_loc(mir_ex_lhs(r))
+        } else if mir_ex_kind(r) == IR_EXPR_CAST && mir_ex_kind(mir_ex_lhs(r)) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(mir_ex_lhs(r))) {
+            kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r)))
+        } else {
+            -1
+        }
+        if idx_loc >= 0 && kgp_m_loc_reg[idx_loc as usize] >= 0 {
+            let ireg = kgp_m_reg_name(kgp_m_loc_reg[idx_loc as usize])
+            if !safe {
+                kgp_m_cmp_slice_len(ireg, pi)
+                kgp_m_used_oob = true
+                kgp_str("\tJAE ")
+                kgp_m_lbl(999998u32)
+                kgp_b(ASCII_NL)
+            }
+            let breg = kgp_m_slice_ptr_reg(pi, "CX")
+            kgp_m_load_elem(dst, breg, ireg, elem_ty, elem_sz)
+            return
+        }
+        kgp_m_emit_expr_to(r, dst, d)
+        let breg = kgp_m_slice_ptr_reg(pi, "CX")
+        if !safe {
+            kgp_m_cmp_slice_len(dst, pi)
+            kgp_m_used_oob = true
+            kgp_str("\tJAE ")
+            kgp_m_lbl(999998u32)
+            kgp_b(ASCII_NL)
+        }
+        kgp_m_load_elem(dst, breg, dst, elem_ty, elem_sz)
         return
     }
     if k == IR_EXPR_UNOP {
-        kgp_m_emit_expr(l, d)
+        kgp_m_emit_expr_to(l, dst, d)
         if op == IR_UOP_NEG {
-            kgp_str("\tNEGQ AX\n")
-            kgp_m_norm("AX", t)
+            kgp_str("\tNEGQ ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
+            kgp_m_norm(dst, t)
         } else if op == IR_UOP_BITNOT {
-            kgp_str("\tNOTQ AX\n")
-            kgp_m_norm("AX", t)
+            kgp_str("\tNOTQ ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
+            kgp_m_norm(dst, t)
         } else if op == IR_UOP_NOT {
-            kgp_str("\tXORQ $1, AX\n")
+            kgp_str("\tXORQ $1, ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
+        }
+        if dst == "AX" {
+            kgp_m_last_ax_loc = -1
         }
         return
     }
     if k == IR_EXPR_BINOP {
         if op == IR_OP_LAND {
             let l_end = kgp_m_next_lbl()
-            kgp_m_emit_expr(l, d)
-            kgp_str("\tTESTQ AX, AX\n\tJZ ")
+            kgp_m_emit_expr_to(l, dst, d)
+            kgp_str("\tTESTQ ")
+            kgp_str(dst)
+            kgp_str(", ")
+            kgp_str(dst)
+            kgp_str("\n\tJZ ")
             kgp_m_lbl(l_end)
             kgp_b(ASCII_NL)
-            kgp_m_emit_expr(r, d)
-            kgp_str("\tANDQ $1, AX\n")
+            kgp_m_emit_expr_to(r, dst, d)
+            kgp_str("\tANDQ $1, ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
             kgp_m_lbl(l_end)
             kgp_str(":\n")
+            kgp_m_last_ax_loc = -1
             return
         }
         if op == IR_OP_LOR {
             let l_end = kgp_m_next_lbl()
-            kgp_m_emit_expr(l, d)
-            kgp_str("\tTESTQ AX, AX\n\tJNZ ")
+            kgp_m_emit_expr_to(l, dst, d)
+            kgp_str("\tTESTQ ")
+            kgp_str(dst)
+            kgp_str(", ")
+            kgp_str(dst)
+            kgp_str("\n\tJNZ ")
             kgp_m_lbl(l_end)
             kgp_b(ASCII_NL)
-            kgp_m_emit_expr(r, d)
-            kgp_str("\tANDQ $1, AX\n")
+            kgp_m_emit_expr_to(r, dst, d)
+            kgp_str("\tANDQ $1, ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
             kgp_m_lbl(l_end)
             kgp_str(":\n")
+            kgp_m_last_ax_loc = -1
             return
         }
-        // Fast immediate path for constant RHS when legal.
+        // Fast immediate RHS path
         let r_kind = mir_ex_kind(r)
         var common = t
         if op >= IR_OP_EQ && op <= IR_OP_GE {
@@ -998,77 +1364,191 @@ func kgp_m_emit_expr(e: u32, d: u32) {
                     mask = 63i64
                 }
                 let sh = rv & mask
-                kgp_m_emit_expr(l, d)
+                kgp_m_emit_expr_to(l, dst, d)
                 if sh != 0i64 {
                     if op == IR_OP_SHL {
-                        kgp_str("\tSHLQ $")
+                        if mir_ty_kind(t) == IR_TY_U32 {
+                            kgp_str("\tSHLL $")
+                        } else {
+                            kgp_str("\tSHLQ $")
+                        }
                     } else if kgp_m_is_signed(t) {
                         kgp_str("\tSARQ $")
+                    } else if mir_ty_kind(t) == IR_TY_U32 {
+                        kgp_str("\tSHRL $")
                     } else {
                         kgp_str("\tSHRQ $")
                     }
                     kgp_num(sh as u64)
-                    kgp_str(", AX\n")
+                    kgp_str(", ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
                 }
-                kgp_m_norm("AX", t)
+                if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                    kgp_m_norm(dst, t)
+                }
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
                 return
             }
             if kgp_m_fits_i32(rv) {
-                kgp_m_emit_expr(l, d)
+                kgp_m_emit_expr_to(l, dst, d)
                 if mir_ex_ty(l) != common {
-                    kgp_m_norm("AX", common)
+                    kgp_m_norm(dst, common)
                 }
-                if op == IR_OP_ADD {
-                    kgp_str("\tADDQ $")
+                if op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_AND || op == IR_OP_OR || op == IR_OP_XOR {
+                    kgp_m_emit_alu_op(op, t)
+                    kgp_b(36u8)
                     kgp_signed(rv)
-                    kgp_str(", AX\n")
-                    kgp_m_norm("AX", t)
-                } else if op == IR_OP_SUB {
-                    kgp_str("\tSUBQ $")
-                    kgp_signed(rv)
-                    kgp_str(", AX\n")
-                    kgp_m_norm("AX", t)
-                } else if op == IR_OP_AND {
-                    kgp_str("\tANDQ $")
-                    kgp_signed(rv)
-                    kgp_str(", AX\n")
-                    kgp_m_norm("AX", t)
-                } else if op == IR_OP_OR {
-                    kgp_str("\tORQ $")
-                    kgp_signed(rv)
-                    kgp_str(", AX\n")
-                    kgp_m_norm("AX", t)
-                } else if op == IR_OP_XOR {
-                    kgp_str("\tXORQ $")
-                    kgp_signed(rv)
-                    kgp_str(", AX\n")
-                    kgp_m_norm("AX", t)
+                    kgp_str(", ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                    let skip_norm = mir_ty_kind(t) == IR_TY_U32 || mir_ty_kind(t) == IR_TY_U64 || mir_ty_kind(t) == IR_TY_I64 || (op == IR_OP_AND && mir_ty_kind(t) == IR_TY_U8 && rv >= 0i64 && rv <= 255i64) || (op == IR_OP_AND && mir_ty_kind(t) == IR_TY_U16 && rv >= 0i64 && rv <= 65535i64)
+                    if !skip_norm {
+                        kgp_m_norm(dst, t)
+                    }
                 } else {
-                    kgp_str("\tCMPQ AX, $")
+                    kgp_str("\tCMPQ ")
+                    kgp_str(dst)
+                    kgp_str(", $")
                     kgp_signed(rv)
                     kgp_b(ASCII_NL)
-                    kgp_m_emit_cmp_set(op, kgp_m_is_signed(common))
+                    kgp_m_emit_cmp_set(op, kgp_m_is_signed(common), dst)
+                }
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
                 }
                 return
             }
         }
-        // General binary path: evaluate lhs -> AX, rhs -> CX (with minimal temp use).
-        let r_loc = if r_kind == IR_EXPR_LOCAL {
+        // Non-div/mod/shift direct register/mem ALU into dst when dst != CX.
+        if op != IR_OP_DIV && op != IR_OP_MOD && op != IR_OP_SHL && op != IR_OP_SHR {
+            let r_loc = if r_kind == IR_EXPR_LOCAL {
+                kgp_m_find_loc(mir_ex_lhs(r))
+            } else {
+                -1
+            }
+            if r_loc >= 0 && kgp_m_loc_reg[r_loc as usize] >= 0 && mir_ex_ty(r) == common && kgp_m_reg_name(kgp_m_loc_reg[r_loc as usize]) != dst {
+                let rn = kgp_m_reg_name(kgp_m_loc_reg[r_loc as usize])
+                kgp_m_emit_expr_to(l, dst, d)
+                if mir_ex_ty(l) != common {
+                    kgp_m_norm(dst, common)
+                }
+                if op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || op == IR_OP_AND || op == IR_OP_OR || op == IR_OP_XOR {
+                    kgp_m_emit_alu_op(op, t)
+                    kgp_str(rn)
+                    kgp_str(", ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                    if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                        kgp_m_norm(dst, t)
+                    }
+                } else {
+                    kgp_str("\tCMPQ ")
+                    kgp_str(dst)
+                    kgp_str(", ")
+                    kgp_str(rn)
+                    kgp_b(ASCII_NL)
+                    kgp_m_emit_cmp_set(op, kgp_m_is_signed(common), dst)
+                }
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+            // Direct spilled-local ALU (zero AX/CX shuttle, zero duplicate lhs eval!).
+            if r_loc >= 0 && kgp_m_loc_reg[r_loc as usize] < 0 && mir_ex_ty(r) == common && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_AND || op == IR_OP_OR || op == IR_OP_XOR) {
+                kgp_m_emit_expr_to(l, dst, d)
+                if mir_ex_ty(l) != common {
+                    kgp_m_norm(dst, common)
+                }
+                kgp_m_emit_alu_op(op, t)
+                kgp_m_emit_loc_op(r_loc as usize)
+                kgp_str(", ")
+                kgp_str(dst)
+                kgp_b(ASCII_NL)
+                if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                    kgp_m_norm(dst, t)
+                }
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+            // Direct cast-of-local (e.g. `x ^ (s5 as u64)`) directly into dst without temp spill!
+            if r_kind == IR_EXPR_CAST && mir_ex_kind(mir_ex_lhs(r)) == IR_EXPR_LOCAL && (op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_AND || op == IR_OP_OR || op == IR_OP_XOR) {
+                let cr_loc = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r)))
+                let clk = mir_ty_kind(mir_ex_ty(mir_ex_lhs(r)))
+                let ctk = mir_ty_kind(common)
+                let cr_safe = cr_loc >= 0 && ((clk == IR_TY_U8 && (ctk == IR_TY_U16 || ctk == IR_TY_I16 || ctk == IR_TY_U32 || ctk == IR_TY_I32 || ctk == IR_TY_U64 || ctk == IR_TY_I64)) || (clk == IR_TY_U16 && (ctk == IR_TY_U32 || ctk == IR_TY_I32 || ctk == IR_TY_U64 || ctk == IR_TY_I64)) || (clk == IR_TY_U32 && ctk == IR_TY_U64) || (clk == IR_TY_I32 && (ctk == IR_TY_I64 || ctk == IR_TY_U64)) || (clk == IR_TY_U64 && ctk == IR_TY_I64) || (clk == IR_TY_I64 && ctk == IR_TY_U64))
+                let cr_reg = if cr_loc >= 0 {
+                    kgp_m_loc_reg[cr_loc as usize]
+                } else {
+                    -1
+                }
+                if cr_safe && (cr_reg < 0 || kgp_m_reg_name(cr_reg) != dst) {
+                    kgp_m_emit_expr_to(l, dst, d)
+                    if mir_ex_ty(l) != common {
+                        kgp_m_norm(dst, common)
+                    }
+                    kgp_m_emit_alu_op(op, t)
+                    kgp_m_emit_loc_op(cr_loc as usize)
+                    kgp_str(", ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                    if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                        kgp_m_norm(dst, t)
+                    }
+                    if dst == "AX" {
+                        kgp_m_last_ax_loc = -1
+                    }
+                    return
+                }
+            }
+            if r_loc < 0 && r_kind == IR_EXPR_INT && op == IR_OP_MUL && dst != "CX" {
+                var rvm = mir_ex_ival(r)
+                if mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
+                    rvm = ir_narrow(mir_ex_ty(r), rvm)
+                }
+                kgp_m_emit_expr_to(l, dst, d)
+                kgp_str("\tMOVQ $")
+                if mir_ty_repr(mir_ex_ty(r)) == IR_TY_U64 {
+                    kgp_num(rvm as u64)
+                } else {
+                    kgp_signed(rvm)
+                }
+                kgp_str(", CX\n")
+                kgp_m_emit_alu_op(op, t)
+                kgp_str("CX, ")
+                kgp_str(dst)
+                kgp_b(ASCII_NL)
+                if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                    kgp_m_norm(dst, t)
+                }
+                if dst == "AX" {
+                    kgp_m_last_ax_loc = -1
+                }
+                return
+            }
+        }
+        // General binary path using AX (lhs) and CX (rhs).
+        let r_loc2 = if r_kind == IR_EXPR_LOCAL {
             kgp_m_find_loc(mir_ex_lhs(r))
         } else {
             -1
         }
-        if r_loc >= 0 {
-            kgp_m_emit_expr(l, d)
+        if r_loc2 >= 0 {
+            kgp_m_emit_expr_to(l, "AX", d)
             if mir_ex_ty(l) != common {
                 kgp_m_norm("AX", common)
             }
-            kgp_m_load_loc("CX", r_loc as usize)
+            kgp_m_load_loc("CX", r_loc2 as usize)
             if mir_ex_ty(r) != common {
                 kgp_m_norm("CX", common)
             }
         } else if r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL {
-            kgp_m_emit_expr(l, d)
+            kgp_m_emit_expr_to(l, "AX", d)
             if mir_ex_ty(l) != common {
                 kgp_m_norm("AX", common)
             }
@@ -1087,55 +1567,43 @@ func kgp_m_emit_expr(e: u32, d: u32) {
                 kgp_m_norm("CX", common)
             }
         } else if mir_ex_kind(l) == IR_EXPR_LOCAL || mir_ex_kind(l) == IR_EXPR_INT || mir_ex_kind(l) == IR_EXPR_BOOL {
-            // Evaluate complex RHS first into CX, then load pure LHS directly into AX (no temp spill).
-            kgp_m_emit_expr(r, d)
+            kgp_m_emit_expr_to(r, "AX", d)
             if mir_ex_ty(r) != common {
                 kgp_m_norm("AX", common)
             }
             kgp_str("\tMOVQ AX, CX\n")
-            kgp_m_emit_expr(l, d)
+            kgp_m_emit_expr_to(l, "AX", d)
             if mir_ex_ty(l) != common {
                 kgp_m_norm("AX", common)
             }
         } else {
-            kgp_m_emit_expr(l, d)
+            kgp_m_emit_expr_to(l, "AX", d)
             if mir_ex_ty(l) != common {
                 kgp_m_norm("AX", common)
             }
             kgp_m_save_tmp("AX", d)
-            kgp_m_emit_expr(r, d + 1u32)
+            kgp_m_emit_expr_to(r, "AX", d + 1u32)
             if mir_ex_ty(r) != common {
                 kgp_m_norm("AX", common)
             }
             kgp_str("\tMOVQ AX, CX\n")
             kgp_m_load_tmp("AX", d)
         }
-        if op == IR_OP_ADD {
-            kgp_str("\tADDQ CX, AX\n")
-            kgp_m_norm("AX", t)
-        } else if op == IR_OP_SUB {
-            kgp_str("\tSUBQ CX, AX\n")
-            kgp_m_norm("AX", t)
-        } else if op == IR_OP_MUL {
-            kgp_str("\tIMULQ CX, AX\n")
-            kgp_m_norm("AX", t)
-        } else if op == IR_OP_AND {
-            kgp_str("\tANDQ CX, AX\n")
-            kgp_m_norm("AX", t)
-        } else if op == IR_OP_OR {
-            kgp_str("\tORQ CX, AX\n")
-            kgp_m_norm("AX", t)
-        } else if op == IR_OP_XOR {
-            kgp_str("\tXORQ CX, AX\n")
-            kgp_m_norm("AX", t)
+        if op == IR_OP_ADD || op == IR_OP_SUB || op == IR_OP_MUL || op == IR_OP_AND || op == IR_OP_OR || op == IR_OP_XOR {
+            kgp_m_emit_alu_op(op, t)
+            kgp_str("CX, AX\n")
+            if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                kgp_m_norm("AX", t)
+            }
         } else if op == IR_OP_SHL {
             if kgp_m_ty_size(t) == 8u32 {
-                kgp_str("\tANDQ $63, CX\n")
+                kgp_str("\tANDQ $63, CX\n\tSHLQ CL, AX\n")
+            } else if mir_ty_kind(t) == IR_TY_U32 {
+                kgp_str("\tANDQ $31, CX\n\tSHLL CL, AX\n")
             } else {
-                kgp_str("\tANDQ $31, CX\n")
+                kgp_str("\tANDQ $31, CX\n\tSHLQ CL, AX\n")
+                kgp_m_norm("AX", t)
             }
-            kgp_str("\tSHLQ CL, AX\n")
-            kgp_m_norm("AX", t)
         } else if op == IR_OP_SHR {
             if kgp_m_ty_size(t) == 8u32 {
                 kgp_str("\tANDQ $63, CX\n")
@@ -1144,10 +1612,14 @@ func kgp_m_emit_expr(e: u32, d: u32) {
             }
             if kgp_m_is_signed(t) {
                 kgp_str("\tSARQ CL, AX\n")
+            } else if mir_ty_kind(t) == IR_TY_U32 {
+                kgp_str("\tSHRL CL, AX\n")
             } else {
                 kgp_str("\tSHRQ CL, AX\n")
             }
-            kgp_m_norm("AX", t)
+            if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                kgp_m_norm("AX", t)
+            }
         } else if op == IR_OP_DIV || op == IR_OP_MOD {
             kgp_m_used_div0 = true
             kgp_str("\tTESTQ CX, CX\n\tJZ ")
@@ -1183,95 +1655,195 @@ func kgp_m_emit_expr(e: u32, d: u32) {
             kgp_m_norm("AX", t)
         } else {
             kgp_str("\tCMPQ AX, CX\n")
-            kgp_m_emit_cmp_set(op, kgp_m_is_signed(common))
+            kgp_m_emit_cmp_set(op, kgp_m_is_signed(common), "AX")
+        }
+        kgp_m_last_ax_loc = -1
+        if dst != "AX" {
+            kgp_str("\tMOVQ AX, ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
         }
     }
 }
 
-func kgp_m_emit_jcc_false(op: u32, signed: bool, lbl: u32) {
+func kgp_m_emit_jcc(op: u32, signed: bool, jump_if_true: bool, lbl: u32) {
     kgp_str("\t")
-    if op == IR_OP_EQ {
-        kgp_str("JNE ")
-    } else if op == IR_OP_NE {
+    var eop = op
+    if !jump_if_true {
+        if op == IR_OP_EQ {
+            eop = IR_OP_NE
+        } else if op == IR_OP_NE {
+            eop = IR_OP_EQ
+        } else if op == IR_OP_LT {
+            eop = IR_OP_GE
+        } else if op == IR_OP_LE {
+            eop = IR_OP_GT
+        } else if op == IR_OP_GT {
+            eop = IR_OP_LE
+        } else if op == IR_OP_GE {
+            eop = IR_OP_LT
+        }
+    }
+    if eop == IR_OP_EQ {
         kgp_str("JE ")
-    } else if op == IR_OP_LT {
+    } else if eop == IR_OP_NE {
+        kgp_str("JNE ")
+    } else if eop == IR_OP_LT {
         if signed {
-            kgp_str("JGE ")
+            kgp_str("JL ")
         } else {
-            kgp_str("JAE ")
+            kgp_str("JB ")
         }
-    } else if op == IR_OP_LE {
-        if signed {
-            kgp_str("JG ")
-        } else {
-            kgp_str("JA ")
-        }
-    } else if op == IR_OP_GT {
+    } else if eop == IR_OP_LE {
         if signed {
             kgp_str("JLE ")
         } else {
             kgp_str("JBE ")
         }
-    } else if op == IR_OP_GE {
+    } else if eop == IR_OP_GT {
         if signed {
-            kgp_str("JL ")
+            kgp_str("JG ")
         } else {
-            kgp_str("JB ")
+            kgp_str("JA ")
+        }
+    } else if eop == IR_OP_GE {
+        if signed {
+            kgp_str("JGE ")
+        } else {
+            kgp_str("JAE ")
         }
     }
     kgp_m_lbl(lbl)
     kgp_b(ASCII_NL)
 }
 
-func kgp_m_emit_branch_false(e: u32, lbl: u32) {
+func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
     let k = mir_ex_kind(e)
     let op = mir_ex_op(e)
+    if k == IR_EXPR_UNOP && op == IR_UOP_NOT {
+        kgp_m_emit_branch(mir_ex_lhs(e), !jump_if_true, lbl)
+        return
+    }
+    if k == IR_EXPR_BINOP && !jump_if_true && op == IR_OP_LAND {
+        kgp_m_emit_branch(mir_ex_lhs(e), false, lbl)
+        kgp_m_emit_branch(mir_ex_rhs(e), false, lbl)
+        return
+    }
+    if k == IR_EXPR_BINOP && jump_if_true && op == IR_OP_LOR {
+        kgp_m_emit_branch(mir_ex_lhs(e), true, lbl)
+        kgp_m_emit_branch(mir_ex_rhs(e), true, lbl)
+        return
+    }
+    if k == IR_EXPR_BINOP && !jump_if_true && op == IR_OP_LOR {
+        let l_fall = kgp_m_next_lbl()
+        kgp_m_emit_branch(mir_ex_lhs(e), true, l_fall)
+        kgp_m_emit_branch(mir_ex_rhs(e), false, lbl)
+        kgp_m_lbl(l_fall)
+        kgp_str(":\n")
+        kgp_m_last_ax_loc = -1
+        return
+    }
+    if k == IR_EXPR_BINOP && jump_if_true && op == IR_OP_LAND {
+        let l_fall = kgp_m_next_lbl()
+        kgp_m_emit_branch(mir_ex_lhs(e), false, l_fall)
+        kgp_m_emit_branch(mir_ex_rhs(e), true, lbl)
+        kgp_m_lbl(l_fall)
+        kgp_str(":\n")
+        kgp_m_last_ax_loc = -1
+        return
+    }
     if k == IR_EXPR_BINOP && op >= IR_OP_EQ && op <= IR_OP_GE {
         let l = mir_ex_lhs(e)
         let r = mir_ex_rhs(e)
         let common = mir_ex_ty(l)
         let signed = kgp_m_is_signed(common)
         let r_kind = mir_ex_kind(r)
+        // Direct LHS operand when GPR-resident local (zero move into AX!).
+        var lhs_op: str = "AX"
+        let l_loc = if mir_ex_kind(l) == IR_EXPR_LOCAL {
+            kgp_m_find_loc(mir_ex_lhs(l))
+        } else {
+            -1
+        }
+        if l_loc >= 0 && kgp_m_loc_reg[l_loc as usize] >= 0 {
+            lhs_op = kgp_m_reg_name(kgp_m_loc_reg[l_loc as usize])
+        } else if mir_ex_kind(l) == IR_EXPR_LEN {
+            let sidx = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(l))) as usize
+            let pi = kgp_m_loc_param_idx[sidx] as usize
+            if (r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL) && kgp_m_fits_i32(mir_ex_ival(r)) {
+                kgp_str("\tCMPQ ")
+                kgp_m_emit_slice_len_op(pi)
+                kgp_str(", $")
+                kgp_signed(mir_ex_ival(r))
+                kgp_b(ASCII_NL)
+                kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
+                return
+            }
+            kgp_m_emit_expr_to(l, "AX", 0u32)
+        } else {
+            kgp_m_emit_expr_to(l, "AX", 0u32)
+        }
         if r_kind == IR_EXPR_INT || r_kind == IR_EXPR_BOOL {
             var rv = mir_ex_ival(r)
             if r_kind == IR_EXPR_INT && mir_ty_repr(mir_ex_ty(r)) != IR_TY_U64 {
                 rv = ir_narrow(mir_ex_ty(r), rv)
             }
             if kgp_m_fits_i32(rv) {
-                kgp_m_emit_expr(l, 0u32)
                 if rv == 0i64 && (op == IR_OP_EQ || op == IR_OP_NE) {
-                    kgp_str("\tTESTQ AX, AX\n")
+                    kgp_str("\tTESTQ ")
+                    kgp_str(lhs_op)
+                    kgp_str(", ")
+                    kgp_str(lhs_op)
+                    kgp_b(ASCII_NL)
                 } else {
-                    kgp_str("\tCMPQ AX, $")
+                    kgp_str("\tCMPQ ")
+                    kgp_str(lhs_op)
+                    kgp_str(", $")
                     kgp_signed(rv)
                     kgp_b(ASCII_NL)
                 }
-                kgp_m_emit_jcc_false(op, signed, lbl)
+                kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
                 return
             }
         } else if r_kind == IR_EXPR_LEN {
             let sidx = kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r))) as usize
             let pi = kgp_m_loc_param_idx[sidx] as usize
-            kgp_m_emit_expr(l, 0u32)
-            kgp_m_cmp_slice_len("AX", pi)
-            kgp_m_emit_jcc_false(op, signed, lbl)
+            kgp_m_cmp_slice_len(lhs_op, pi)
+            kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
             return
         } else if r_kind == IR_EXPR_LOCAL {
             let ridx = kgp_m_find_loc(mir_ex_lhs(r)) as usize
-            kgp_m_emit_expr(l, 0u32)
-            kgp_m_load_loc("CX", ridx)
-            kgp_str("\tCMPQ AX, CX\n")
-            kgp_m_emit_jcc_false(op, signed, lbl)
-            return
+            if kgp_m_loc_reg[ridx] >= 0 && mir_ex_ty(r) == common {
+                kgp_str("\tCMPQ ")
+                kgp_str(lhs_op)
+                kgp_str(", ")
+                kgp_str(kgp_m_reg_name(kgp_m_loc_reg[ridx]))
+                kgp_b(ASCII_NL)
+                kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
+                return
+            }
         }
-    }
-    if k == IR_EXPR_BINOP && op == IR_OP_LAND {
-        kgp_m_emit_branch_false(mir_ex_lhs(e), lbl)
-        kgp_m_emit_branch_false(mir_ex_rhs(e), lbl)
+        if lhs_op == "AX" {
+            kgp_m_save_tmp("AX", 0u32)
+            kgp_m_emit_expr_to(r, "AX", 1u32)
+            kgp_str("\tMOVQ AX, CX\n")
+            kgp_m_load_tmp("AX", 0u32)
+        } else {
+            kgp_m_emit_expr_to(r, "CX", 0u32)
+        }
+        kgp_str("\tCMPQ ")
+        kgp_str(lhs_op)
+        kgp_str(", CX\n")
+        kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
         return
     }
-    kgp_m_emit_expr(e, 0u32)
-    kgp_str("\tTESTQ AX, AX\n\tJZ ")
+    kgp_m_emit_expr_to(e, "AX", 0u32)
+    kgp_str("\tTESTQ AX, AX\n")
+    if jump_if_true {
+        kgp_str("\tJNZ ")
+    } else {
+        kgp_str("\tJZ ")
+    }
     kgp_m_lbl(lbl)
     kgp_b(ASCII_NL)
 }
@@ -1289,80 +1861,82 @@ func kgp_m_emit_block(head: u32) {
             kgp_str("\tJMP ")
             kgp_m_lbl(kgp_m_loop_end[kgp_m_loop_depth - 1])
             kgp_b(ASCII_NL)
+            kgp_m_last_ax_loc = -1
         } else if k == IR_STMT_CONTINUE {
             kgp_str("\tJMP ")
             kgp_m_lbl(kgp_m_loop_cont[kgp_m_loop_depth - 1])
             kgp_b(ASCII_NL)
+            kgp_m_last_ax_loc = -1
         } else if k == IR_STMT_LET || k == IR_STMT_SET {
             let tid = mir_st_target(s)
             let idx = kgp_m_find_loc(tid) as usize
             let dst_t = kgp_m_loc_ty[idx]
             let dst_reg = kgp_m_loc_reg[idx]
-            // Fast in-place update for GPR-resident x = x (+|-|^||&) imm|local.
-            if dst_reg >= 0 && mir_ex_kind(e) == IR_EXPR_BINOP && mir_ex_ty(e) == dst_t {
+            let ek = mir_ex_kind(e)
+            // Fast in-place update for x = x (+|-|^|&||) imm|local (GPR or spill!).
+            if ek == IR_EXPR_BINOP && mir_ex_ty(e) == dst_t {
                 let bop = mir_ex_op(e)
                 let bl = mir_ex_lhs(e)
                 let br = mir_ex_rhs(e)
+                let skip_n = mir_ty_kind(dst_t) == IR_TY_U32 || mir_ty_kind(dst_t) == IR_TY_U64 || mir_ty_kind(dst_t) == IR_TY_I64
                 if mir_ex_kind(bl) == IR_EXPR_LOCAL && mir_ex_lhs(bl) == tid && (bop == IR_OP_ADD || bop == IR_OP_SUB || bop == IR_OP_AND || bop == IR_OP_OR || bop == IR_OP_XOR) {
-                    let rn = kgp_m_reg_name(dst_reg)
                     if mir_ex_kind(br) == IR_EXPR_INT {
                         var rv = mir_ex_ival(br)
                         if mir_ty_repr(mir_ex_ty(br)) != IR_TY_U64 {
                             rv = ir_narrow(mir_ex_ty(br), rv)
                         }
-                        if kgp_m_fits_i32(rv) {
-                            if bop == IR_OP_ADD {
-                                kgp_str("\tADDQ $")
-                            } else if bop == IR_OP_SUB {
-                                kgp_str("\tSUBQ $")
-                            } else if bop == IR_OP_AND {
-                                kgp_str("\tANDQ $")
-                            } else if bop == IR_OP_OR {
-                                kgp_str("\tORQ $")
-                            } else {
-                                kgp_str("\tXORQ $")
-                            }
+                        if kgp_m_fits_i32(rv) && (dst_reg >= 0 || skip_n) {
+                            kgp_m_emit_alu_op(bop, dst_t)
+                            kgp_b(36u8)
                             kgp_signed(rv)
                             kgp_str(", ")
-                            kgp_str(rn)
+                            kgp_m_emit_loc_op(idx)
                             kgp_b(ASCII_NL)
-                            kgp_m_norm(rn, dst_t)
+                            if dst_reg >= 0 && !skip_n {
+                                kgp_m_norm(kgp_m_reg_name(dst_reg), dst_t)
+                            }
+                            kgp_m_invalidate_loc_facts(idx)
                             s = mir_st_next(s)
                             continue
                         }
                     } else if mir_ex_kind(br) == IR_EXPR_LOCAL {
                         let ridx = kgp_m_find_loc(mir_ex_lhs(br)) as usize
                         let rreg = kgp_m_loc_reg[ridx]
-                        if rreg >= 0 && mir_ex_ty(br) == dst_t {
-                            if bop == IR_OP_ADD {
-                                kgp_str("\tADDQ ")
-                            } else if bop == IR_OP_SUB {
-                                kgp_str("\tSUBQ ")
-                            } else if bop == IR_OP_AND {
-                                kgp_str("\tANDQ ")
-                            } else if bop == IR_OP_OR {
-                                kgp_str("\tORQ ")
-                            } else {
-                                kgp_str("\tXORQ ")
-                            }
+                        if rreg >= 0 && mir_ex_ty(br) == dst_t && (dst_reg >= 0 || skip_n) {
+                            kgp_m_emit_alu_op(bop, dst_t)
                             kgp_str(kgp_m_reg_name(rreg))
                             kgp_str(", ")
-                            kgp_str(rn)
+                            kgp_m_emit_loc_op(idx)
                             kgp_b(ASCII_NL)
-                            kgp_m_norm(rn, dst_t)
+                            if dst_reg >= 0 && !skip_n {
+                                kgp_m_norm(kgp_m_reg_name(dst_reg), dst_t)
+                            }
+                            kgp_m_invalidate_loc_facts(idx)
                             s = mir_st_next(s)
                             continue
                         }
                     }
                 }
             }
-            kgp_m_emit_expr(e, 0u32)
+            // Direct dst-targeted emission when target is in a GPR!
+            if dst_reg >= 0 && (dst_t == mir_ex_ty(e) || (dst_t != IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL)) {
+                let rn = kgp_m_reg_name(dst_reg)
+                kgp_m_emit_expr_to(e, rn, 0u32)
+                if dst_t != mir_ex_ty(e) {
+                    kgp_m_norm(rn, dst_t)
+                }
+                kgp_m_invalidate_loc_facts(idx)
+                s = mir_st_next(s)
+                continue
+            }
+            kgp_m_emit_expr_to(e, "AX", 0u32)
             if dst_t == IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL {
                 kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
             } else if dst_t != mir_ex_ty(e) {
                 kgp_m_norm("AX", dst_t)
             }
             kgp_m_store_loc("AX", idx)
+            kgp_m_invalidate_loc_facts(idx)
         } else if k == IR_STMT_INDEX_SET {
             let dst = mir_st_target(s)
             let base = mir_ex_lhs(dst)
@@ -1371,22 +1945,70 @@ func kgp_m_emit_block(head: u32) {
             let pi = kgp_m_loc_param_idx[sidx] as usize
             let elem_ty = mir_ty_elem(kgp_m_param_ty[pi])
             let elem_sz = kgp_m_param_elem_sz[pi]
-            // Evaluate index and bounds-check first (outlined cold OOB stub).
-            kgp_m_emit_expr(idx_ex, 0u32)
-            kgp_m_cmp_slice_len("AX", pi)
-            kgp_m_used_oob = true
-            kgp_str("\tJAE ")
-            kgp_m_lbl(999998u32)
-            kgp_b(ASCII_NL)
+            let safe = kgp_m_idx_is_safe(idx_ex, pi)
+            // Fast path when index is in a GPR: zero temp spill!
+            let iloc = if mir_ex_kind(idx_ex) == IR_EXPR_LOCAL {
+                kgp_m_find_loc(mir_ex_lhs(idx_ex))
+            } else {
+                -1
+            }
+            if iloc >= 0 && kgp_m_loc_reg[iloc as usize] >= 0 {
+                let ireg = kgp_m_reg_name(kgp_m_loc_reg[iloc as usize])
+                if !safe {
+                    kgp_m_cmp_slice_len(ireg, pi)
+                    kgp_m_used_oob = true
+                    kgp_str("\tJAE ")
+                    kgp_m_lbl(999998u32)
+                    kgp_b(ASCII_NL)
+                }
+                let vloc = if mir_ex_kind(e) == IR_EXPR_LOCAL {
+                    kgp_m_find_loc(mir_ex_lhs(e))
+                } else {
+                    -1
+                }
+                if vloc >= 0 && kgp_m_loc_reg[vloc as usize] >= 0 {
+                    let breg = kgp_m_slice_ptr_reg(pi, "CX")
+                    kgp_m_store_elem(kgp_m_reg_name(kgp_m_loc_reg[vloc as usize]), breg, ireg, elem_ty, elem_sz)
+                } else {
+                    kgp_m_emit_expr_to(e, "AX", 0u32)
+                    let breg = kgp_m_slice_ptr_reg(pi, "CX")
+                    kgp_m_store_elem("AX", breg, ireg, elem_ty, elem_sz)
+                }
+                s = mir_st_next(s)
+                continue
+            }
+            kgp_m_emit_expr_to(idx_ex, "AX", 0u32)
+            if !safe {
+                kgp_m_cmp_slice_len("AX", pi)
+                kgp_m_used_oob = true
+                kgp_str("\tJAE ")
+                kgp_m_lbl(999998u32)
+                kgp_b(ASCII_NL)
+            }
             kgp_m_save_tmp("AX", 0u32)
-            kgp_m_emit_expr(e, 1u32)
+            kgp_m_emit_expr_to(e, "AX", 1u32)
             kgp_m_load_tmp("DX", 0u32)
-            kgp_m_load_slice_ptr("CX", pi)
-            kgp_m_store_elem("AX", "CX", "DX", elem_ty, elem_sz)
+            let breg = kgp_m_slice_ptr_reg(pi, "CX")
+            kgp_m_store_elem("AX", breg, "DX", elem_ty, elem_sz)
         } else if k == IR_STMT_IF {
             let l_else = kgp_m_next_lbl()
             let has_else = mir_st_else(s) < mir_st_count()
-            kgp_m_emit_branch_false(e, l_else)
+            let then_returns = kgp_m_block_ends_return(mir_st_then(s))
+            // Save BCE facts across branch.
+            var sv_len: [16]u64
+            var sv_lt: [64]u32
+            var qi: usize = 0
+            while qi < kgp_m_param_count {
+                sv_len[qi] = kgp_m_len_min[qi]
+                qi += 1
+            }
+            qi = 0
+            while qi < kgp_m_loc_count {
+                sv_lt[qi] = kgp_m_lt_slice[qi]
+                qi += 1
+            }
+            kgp_m_emit_branch(e, false, l_else)
+            kgp_m_record_cond_fact(e, true)
             kgp_m_emit_block(mir_st_then(s))
             if has_else {
                 let l_end = kgp_m_next_lbl()
@@ -1395,41 +2017,125 @@ func kgp_m_emit_block(head: u32) {
                 kgp_b(ASCII_NL)
                 kgp_m_lbl(l_else)
                 kgp_str(":\n")
+                kgp_m_last_ax_loc = -1
+                qi = 0
+                while qi < kgp_m_param_count {
+                    kgp_m_len_min[qi] = sv_len[qi]
+                    qi += 1
+                }
+                qi = 0
+                while qi < kgp_m_loc_count {
+                    kgp_m_lt_slice[qi] = sv_lt[qi]
+                    qi += 1
+                }
+                kgp_m_record_cond_fact(e, false)
                 kgp_m_emit_block(mir_st_else(s))
                 kgp_m_lbl(l_end)
                 kgp_str(":\n")
+                kgp_m_last_ax_loc = -1
+                // Restore outer facts after merge (clearing modified locals).
+                qi = 0
+                while qi < kgp_m_param_count {
+                    kgp_m_len_min[qi] = sv_len[qi]
+                    qi += 1
+                }
+                qi = 0
+                while qi < kgp_m_loc_count {
+                    kgp_m_lt_slice[qi] = sv_lt[qi]
+                    qi += 1
+                }
+                kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
+                kgp_m_clear_modified_in_block(mir_st_else(s), 0u32)
             } else {
                 kgp_m_lbl(l_else)
                 kgp_str(":\n")
+                kgp_m_last_ax_loc = -1
+                qi = 0
+                while qi < kgp_m_param_count {
+                    kgp_m_len_min[qi] = sv_len[qi]
+                    qi += 1
+                }
+                qi = 0
+                while qi < kgp_m_loc_count {
+                    kgp_m_lt_slice[qi] = sv_lt[qi]
+                    qi += 1
+                }
+                if then_returns {
+                    // Guard early-return: negated condition holds for the rest of the block!
+                    kgp_m_record_cond_fact(e, false)
+                } else {
+                    kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
+                }
             }
         } else if k == IR_STMT_WHILE {
             let l_cont = kgp_m_next_lbl()
             let l_end = kgp_m_next_lbl()
+            var sv_len: [16]u64
+            var sv_lt: [64]u32
+            var qi: usize = 0
+            while qi < kgp_m_param_count {
+                sv_len[qi] = kgp_m_len_min[qi]
+                qi += 1
+            }
+            qi = 0
+            while qi < kgp_m_loc_count {
+                sv_lt[qi] = kgp_m_lt_slice[qi]
+                qi += 1
+            }
+            // Any outer lt_slice fact on a variable mutated in the loop cannot hold at entry.
+            kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
             kgp_m_loop_cont[kgp_m_loop_depth] = l_cont
             kgp_m_loop_end[kgp_m_loop_depth] = l_end
             kgp_m_loop_depth += 1
             kgp_m_lbl(l_cont)
             kgp_str(":\n")
-            kgp_m_emit_branch_false(e, l_end)
+            kgp_m_last_ax_loc = -1
+            kgp_m_emit_branch(e, false, l_end)
+            kgp_m_record_cond_fact(e, true)
             kgp_m_emit_block(mir_st_then(s))
             kgp_str("\tJMP ")
             kgp_m_lbl(l_cont)
             kgp_b(ASCII_NL)
             kgp_m_lbl(l_end)
             kgp_str(":\n")
+            kgp_m_last_ax_loc = -1
             kgp_m_loop_depth -= 1
+            qi = 0
+            while qi < kgp_m_param_count {
+                kgp_m_len_min[qi] = sv_len[qi]
+                qi += 1
+            }
+            qi = 0
+            while qi < kgp_m_loc_count {
+                kgp_m_lt_slice[qi] = sv_lt[qi]
+                qi += 1
+            }
+            kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
         } else if k == IR_STMT_RETURN {
             if kgp_m_ret_ty != IR_TY_VOID {
-                kgp_m_emit_expr(e, 0u32)
+                let r_loc = if mir_ex_kind(e) == IR_EXPR_LOCAL {
+                    kgp_m_find_loc(mir_ex_lhs(e))
+                } else {
+                    -1
+                }
+                if r_loc >= 0 && kgp_m_loc_reg[r_loc as usize] >= 0 {
+                    kgp_m_emit_ret_src(kgp_m_reg_name(kgp_m_loc_reg[r_loc as usize]))
+                } else if mir_ex_kind(e) == IR_EXPR_INT && mir_ex_ival(e) == 0i64 {
+                    kgp_m_emit_ret_zero()
+                } else {
+                    kgp_m_emit_expr_to(e, "AX", 0u32)
+                    kgp_m_emit_ret_src("AX")
+                }
+            } else {
+                kgp_str("\tRET\n")
             }
-            kgp_m_emit_ret_ax()
+            kgp_m_last_ax_loc = -1
         }
         s = mir_st_next(s)
     }
 }
 
 func kgp_amd64_emit_mir(fi: u32, sym: str) {
-    // Re-run prepare to populate tables cleanly for fi.
     if !kgp_m_prepare(fi) {
         kgp_failed = true
         return
@@ -1442,7 +2148,6 @@ func kgp_amd64_emit_mir(fi: u32, sym: str) {
     kgp_b(45u8)
     kgp_num(kgp_m_arg_bytes as u64)
     kgp_b(ASCII_NL)
-    // Load parameters into their allocated GPRs or spill slots.
     var i: usize = 0
     while i < kgp_m_loc_count {
         let p_i = kgp_m_loc_param_idx[i]
