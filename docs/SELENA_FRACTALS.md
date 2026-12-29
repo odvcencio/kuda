@@ -23,13 +23,24 @@ material Relief kind screen {
         let p = vec3(9.0*screen.uv,2.5)
         let width = max(length(dpdx(p)),length(dpdy(p)))
         let f = fieldRidged(p,197u,6u,2.0,0.5,width)
-        let n = normalize(vec3(-0.08*f.xy,1.0))
+        let n = bumpNormal(vec3(0.0,0.0,1.0),0.08*f.xyz)
         let light = normalize(vec3(-0.5,0.75,0.35))
         let stone = mix(vec3(0.025,0.042,0.063),vec3(0.73,0.69,0.56),f.w)
         return stone*(0.13+0.87*max(dot(n,light),0.0))
     }
 }
 ```
+
+Use `bumpNormal(n, gradient)` or `selena.BumpNormal(n, gradient)` for a
+surface at any orientation. Supply a nonzero normal and a height gradient
+in the same coordinate space. Only the part along the tangent plane changes
+shading. Keep the geometric normal for visibility and ray origins.
+
+For height `h(p) = amplitude * noise(p * frequency)`, multiply the noise
+gradient by both amplitude and frequency. The [studio](../examples/selena/transport/path.sel)
+uses a 0.036 mm height scale and 0.68 cycles per mm. Its
+[GLB baker](../examples/selena/limits/export.kd) projects the same gradient
+into the exported tangent frame.
 
 ## Choose a signal
 
