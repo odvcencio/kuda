@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WebAssembly respects `@export("name")` on root functions and evaluates `??` defaults only for absent values. Previously a present value could produce the default too.
 - `kuda build --target=wasm32` can call record methods, use guards and optional results, and link reachable byte and numeric helpers from `std.text`, `std.math` and `x.web`. Methods stay internal to the module.
 
+### Security
+
+- The Kuda Markup compiler (`kudac/standalone/markup.kd`) refuses more markup that could run a script, load a file or cut a page. `kuda check` and `kuda build` compile the `.kdm` files of a package with it.
+  - `KD6002`: `<meta http-equiv="refresh">`, a value in `http-equiv`, `@html(...)` in an attribute, and `<set>`, `<animate>` and the other animation tags outside `<svg>` too.
+  - `KD6003`: a script URL in `data`, `cite`, `background`, `manifest`, `ping`, `longdesc`, `codebase`, `xml:base`, `dynsrc`, `lowsrc` or `srcset`, a script URL that is written with character references, and a value in `srcset`.
+  - `KD6005`: `<style>` with attributes or without `</style>`, a value in `style`, `behavior :` with a space, `@import` and `expression(` behind more kinds of escapes and comments, `src(javascript:...)`, `</style` in a string, a quote, a bracket, a brace or `/*` in a `url(...)` without quotes, and CSS that is not complete. The text of `style="..."` is checked like `<style>`.
+  - `KD6000`: a `<!--` without `-->`, a `}` in text, one more than a limit of the file (these were left out without a message), more than 64 levels of markup or 32 levels of blocks, and forms that gave Kuda code that does not build. An `@island` with `/dom` only in a comment gives `KD6006`, a line break in an import path `KD6009`, and text for a number `KD6010`.
+  - Content that does not fit a buffer no longer gives a cut page, in which a value could become an attribute. The render function returns a result larger than the buffer, or the stream ends as failed.
+  - These now give code that builds: a `f32` or `f64` value, a number in a URL attribute, text for a `?str` prop, a `;` in a string in `@let`, an enum case in `@match` on a prop, the length or an element of a prop, as in `{names.len}` and `{prices[0]}`, and an import with quotes.
+
 ## [0.20.0] - 2026-12-29
 
 ### Highlights

@@ -116,8 +116,6 @@ struct KdmAttr {
     is_bare: bool,
     is_class_toggle: bool,
     is_event: bool,
-    line: usize,
-    col: usize,
 }
 
 struct KdmLet {
@@ -218,6 +216,8 @@ var kdmNeedU64: bool
 
 var kdmNeedBool: bool
 
+var kdmNeedF64: bool
+
 var kdmNeedStreamI64: bool
 
 var kdmNeedStreamBool: bool
@@ -259,6 +259,14 @@ var kdmInSvg: bool
 var kdmSvgDepth: usize
 
 var kdmBlockDepth: usize
+
+var kdmNest: usize
+
+var kdmElseDepth: usize
+
+var kdmMatchDepth: usize
+
+var kdmTooDeep: bool
 
 // ── Byte & slice helpers ────────────────────────────────────────────────────
 func kdmIsSpace(b: u8) -> bool {
@@ -601,6 +609,11 @@ func kdmWriteUsize(v: usize) {
 }
 
 func kdmWriteIndent() {
+    // The Kuda checker reads 32 nested blocks. Each `else if` is one more, and
+    // a `match` with its arm is one, though it is written with two indents.
+    if kdmCurIndent + kdmElseDepth > 33 + kdmMatchDepth {
+        kdmTooDeep = true
+    }
     for i in 0..kdmCurIndent {
         let _ = i
         kdmWriteRaw("    ")
@@ -838,6 +851,22 @@ func kdmSkipQuoted(pos: usize) -> usize {
     return p
 }
 
+// The end of a statement: a line end, or a ; outside a string.
+func kdmStatementEnd(pos: usize, end: usize) -> usize {
+    var p = pos
+    while p < end && kdmSrc[p] != 10 && kdmSrc[p] != 59 {
+        if kdmSrc[p] == 34 {
+            p = kdmSkipQuoted(p)
+        } else {
+            p += 1
+        }
+    }
+    if p > end {
+        return end
+    }
+    return p
+}
+
 func kdmMatchWord(pos: usize, word: str) -> bool {
     if pos + word.len > kdmSrc.len {
         return false
@@ -870,11 +899,12 @@ func kdmFindMatching(pos: usize, open: u8, close: u8) -> usize {
     }
     var depth: usize = 1
     var p = pos + 1
+    var openStyle = false
     while p < kdmSrc.len {
         let c = kdmSrc[p]
         // When balancing braces, skip <style>...</style> so unbalanced CSS
         // is reported accurately as KD6005 rather than KD6000.
-        if open == 123 && c == 60 && p + 6 < kdmSrc.len && kdmStartsFold(kdmSliceStr(kdmSrc, p + 1, p + 6), "style") {
+        if open == 123 && c == 60 && !openStyle && p + 6 < kdmSrc.len && kdmStartsFold(kdmSliceStr(kdmSrc, p + 1, p + 6), "style") {
             let gt = kdmSkipWS(p + 6)
             if gt < kdmSrc.len && kdmSrc[gt] == 62 {
                 let sEnd = kdmFindCloseStyle(gt + 1)
@@ -882,6 +912,7 @@ func kdmFindMatching(pos: usize, open: u8, close: u8) -> usize {
                     p = kdmSkipWS(sEnd + 7) + 1
                     continue
                 }
+                openStyle = true
             }
         }
         if c == 34 || c == 39 {
@@ -1024,6 +1055,58 @@ func kdmInferExprType(expr: str) -> usize {
     if kdmHasArithOp(e) && !kdmHasQuote(e) {
         return KdmTyInt
     }
+    return kdmInferPropPart(e)
+}
+
+// The kind of the elements of a []T or [N]T.
+func kdmElemType(ty: str) -> usize {
+    if ty.len > 2 && ty[0] == 91 {
+        for i in 1..ty.len {
+            if ty[i] == 93 {
+                return kdmClassifyType(str.slice(ty, i + 1, ty.len))
+            }
+        }
+    }
+    return KdmTyUnknown
+}
+
+// prop.len and prop[index]. A name from @let or @for can hide a prop.
+func kdmInferPropPart(e: str) -> usize {
+    let head = kdmIdentLen(e)
+    if head == 0 || head == e.len || kdmCurComp >= kdmCompCount {
+        return KdmTyUnknown
+    }
+    let name = str.slice(e, 0, head)
+    let rest = str.slice(e, head, e.len)
+    for i in 0..kdmLetCount {
+        if kdmLets[i].name == name {
+            return KdmTyUnknown
+        }
+    }
+    for i in 0..kdmComps[kdmCurComp].prop_count {
+        let prop = kdmComps[kdmCurComp].props[i]
+        if prop.name != name {
+            continue
+        }
+        if rest == ".len" && (prop.ty_kind == KdmTyStr || kdmStarts(prop.ty, "[")) {
+            return KdmTyUint
+        }
+        if rest[0] != 91 {
+            break
+        }
+        for k in 1..rest.len {
+            if rest[k] == 91 {
+                break
+            }
+            if rest[k] == 93 {
+                if k + 1 == rest.len {
+                    return kdmElemType(prop.ty)
+                }
+                break
+            }
+        }
+        break
+    }
     return KdmTyUnknown
 }
 
@@ -1062,7 +1145,14 @@ func kdmIsDangerousTag(tag: str) -> bool {
     if kdmEqFold(tag, "foreignObject") {
         return true
     }
-    return false
+    // SVG animation can give href a script URL after the page has loaded.
+    if kdmIsComponentTag(tag) {
+        return false
+    }
+    if kdmEqFold(tag, "set") || kdmEqFold(tag, "animate") || kdmEqFold(tag, "animateTransform") {
+        return true
+    }
+    return kdmEqFold(tag, "animateMotion") || kdmEqFold(tag, "animateColor")
 }
 
 func kdmIsSvgTag(tag: str) -> bool {
@@ -1119,7 +1209,29 @@ func kdmIsUrlAttr(name: str) -> bool {
     if kdmEqFold(name, "poster") || kdmEqFold(name, "formaction") || kdmEqFold(name, "xlink:href") {
         return true
     }
-    return false
+    if kdmEqFold(name, "data") || kdmEqFold(name, "cite") || kdmEqFold(name, "background") || kdmEqFold(name, "manifest") {
+        return true
+    }
+    if kdmEqFold(name, "ping") || kdmEqFold(name, "longdesc") || kdmEqFold(name, "codebase") || kdmEqFold(name, "xml:base") {
+        return true
+    }
+    return kdmEqFold(name, "dynsrc") || kdmEqFold(name, "lowsrc")
+}
+
+// A srcset holds addresses and sizes with commas and spaces between them.
+func kdmIsSafeSrcset(val: str) -> bool {
+    var i: usize = 0
+    while i < val.len {
+        let start = i
+        while i < val.len && !kdmIsSpace(val[i]) && val[i] != 44 {
+            i += 1
+        }
+        if i > start && !kdmIsSafeStaticUrl(str.slice(val, start, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
 }
 
 func kdmIsBoolAttr(name: str) -> bool {
@@ -1163,6 +1275,9 @@ func kdmIsSafeStaticUrl(raw: str) -> bool {
     for i in 0..u.len {
         let c = u[i]
         if c <= 32 || c == 92 || c == 127 {
+            return false
+        }
+        if checkingScheme && c == 38 {
             return false
         }
         if c == 47 || c == 63 || c == 35 {
@@ -1270,8 +1385,11 @@ func kdmCssDecodeEscape(css: str, pos: usize) -> KdmPair {
         digits += 1
         p += 1
     }
-    // CSS consumes a single optional whitespace char after a hex escape.
-    if p < css.len && kdmIsSpace(css[p]) {
+    // CSS consumes a single optional whitespace char after a hex escape. CR LF
+    // counts as one, and so does a form feed.
+    if p + 1 < css.len && css[p] == 13 && css[p + 1] == 10 {
+        p += 2
+    } else if p < css.len && (kdmIsSpace(css[p]) || css[p] == 12) {
         p += 1
     }
     var outB: u8 = 0
@@ -1283,6 +1401,15 @@ func kdmCssDecodeEscape(css: str, pos: usize) -> KdmPair {
     var tmp: [1]u8
     tmp[0] = outB
     return KdmPair.{ text: kdmIntern(tmp[0..1].as_str()), next: p }
+}
+
+// True when the next byte that is not white space starts a string.
+func kdmCssQuoteNext(css: str, pos: usize) -> bool {
+    var p = pos
+    while p < css.len && (kdmIsSpace(css[p]) || css[p] == 12) {
+        p += 1
+    }
+    return p < css.len && (css[p] == 34 || css[p] == 39)
 }
 
 func kdmValidateCssUrlNorm(norm: str, start: usize, basePos: usize) {
@@ -1306,26 +1433,78 @@ func kdmValidateCssUrlNorm(norm: str, start: usize, basePos: usize) {
     }
 }
 
-func kdmValidateAndRecordCss(css: str, basePos: usize, scopeName: str) {
+// True when norm holds this name at j and then this byte, also behind a space.
+func kdmCssNamed(norm: str, j: usize, name: str, mark: u8) -> bool {
+    if !kdmStarts(str.slice(norm, j, norm.len), name) {
+        return false
+    }
+    var p = j + name.len
+    while p < norm.len && (kdmIsSpace(norm[p]) || norm[p] == 12) {
+        p += 1
+    }
+    return p < norm.len && norm[p] == mark
+}
+
+// Reads the CSS two times. A comment stands between two words, but old browsers
+// joined the text on its two sides, so neither reading may hold a refused form.
+func kdmCheckCss(css: str, basePos: usize, rules: bool) {
+    for i in 0..css.len {
+        if css[i] == 0 {
+            kdmErr("KD6005", basePos + i, "a zero byte in CSS")
+            return
+        }
+    }
+    // HTML ends the element at </style, also with a space or a slash behind it.
+    if kdmContainsFold(css, "</style") {
+        kdmErr("KD6005", basePos, "</style inside the CSS would end the <style> block")
+        return
+    }
+    let before = kdmErrCount
+    kdmScanCss(css, basePos, false, rules)
+    if kdmErrCount == before {
+        kdmScanCss(css, basePos, true, rules)
+    }
+}
+
+func kdmScanCss(css: str, basePos: usize, gap: bool, rules: bool) {
     var depth: i64 = 0
+    // The open ( and [ of the current declaration.
+    var open: [32]u8
+    var openLen: usize = 0
+    // The name before the current byte: its length, its last three bytes, and
+    // whether it is only url(...) in some browsers.
+    var wordLen: usize = 0
+    var wordTail: u32 = 0
+    var wordMark = false
+    var wordHigh = false
     var normLen: usize = 0
     var i: usize = 0
     while i < css.len {
         let c = css[i]
         // Strip CSS comments /* ... */ so e/**/xpression( and @/**/import normalize together.
         if c == 47 && i + 1 < css.len && css[i + 1] == 42 {
+            let cStart = i
             i += 2
             while i + 1 < css.len && !(css[i] == 42 && css[i + 1] == 47) {
                 i += 1
             }
-            if i + 1 < css.len {
-                i += 2
+            if i + 1 >= css.len {
+                kdmErr("KD6005", basePos + cStart, "a comment without its end in CSS")
+                return
+            }
+            i += 2
+            wordLen = 0
+            if gap {
+                normLen = kdmCssNormPush(normLen, 32)
             }
             continue
         }
         // Quoted strings: do not count braces inside strings, but DO decode contents into norm.
         if c == 34 || c == 39 {
             let q = c
+            let qStart = i
+            var closed = false
+            wordLen = 0
             normLen = kdmCssNormPush(normLen, q)
             i += 1
             while i < css.len {
@@ -1340,19 +1519,106 @@ func kdmValidateAndRecordCss(css: str, basePos: usize, scopeName: str) {
                 normLen = kdmCssNormPush(normLen, css[i])
                 if css[i] == q {
                     i += 1
+                    closed = true
+                    break
+                }
+                // A line break ends the string for a browser, and the rest is live CSS.
+                if css[i] == 10 || css[i] == 12 || css[i] == 13 {
                     break
                 }
                 i += 1
             }
+            if !closed {
+                kdmErr("KD6005", basePos + qStart, "a string without its end on the same line in CSS")
+                return
+            }
             continue
         }
-        if c == 92 && i + 1 < css.len {
+        if c == 92 && (i + 1 == css.len || css[i + 1] == 10 || css[i + 1] == 12 || css[i + 1] == 13) {
+            kdmErr("KD6005", basePos + i, "a backslash at the end of a line in CSS")
+            return
+        }
+        // <!-- and --> are marks of their own in CSS, not parts of a name.
+        if (c == 60 && kdmStarts(str.slice(css, i, css.len), "<!--")) || (c == 45 && kdmStarts(str.slice(css, i, css.len), "-->")) {
+            kdmErr("KD6005", basePos + i, "<!-- or --> in CSS")
+            return
+        }
+        if wordLen == 0 {
+            wordMark = i > 0 && (css[i - 1] == 35 || css[i - 1] == 64)
+            wordHigh = false
+        }
+        if c == 92 {
             let dec = kdmCssDecodeEscape(css, i + 1)
             for di in 0..dec.text.len {
                 normLen = kdmCssNormPush(normLen, dec.text[di])
+                wordTail = ((wordTail << 8) | (kdmLowerByte(dec.text[di]) as u32)) & 0xffffff
             }
+            wordLen += 1
             i = dec.next
             continue
+        }
+        if kdmIsIdentChar(c) || c == 45 || c >= 128 {
+            wordLen += 1
+            wordTail = ((wordTail << 8) | (kdmLowerByte(c) as u32)) & 0xffffff
+            wordHigh = wordHigh || c >= 128
+            normLen = kdmCssNormPush(normLen, c)
+            i += 1
+            continue
+        }
+        let isUrl = c == 40 && wordLen >= 3 && wordTail == 0x75726c
+        if isUrl && wordHigh {
+            kdmErr("KD6005", basePos + i, "browsers read a letter outside ASCII before url( in two ways")
+            return
+        }
+        if isUrl && wordLen == 3 && !wordMark && !kdmCssQuoteNext(css, i + 1) {
+            // url(...) without quotes. Browsers and this reader must agree on its
+            // end, so an address with a mark of CSS in it needs quotes.
+            let uStart = i
+            i += 1
+            normLen = kdmCssNormPush(normLen, 40)
+            while i < css.len && css[i] != 41 {
+                let u = css[i]
+                if u == 34 || u == 39 || u == 40 || u == 123 || u == 125 || (u == 47 && i + 1 < css.len && css[i + 1] == 42) {
+                    kdmErr("KD6005", basePos + i, "write this url( ) with quotes: the address holds a quote, a bracket, a brace or /*")
+                    return
+                }
+                if css[i] == 92 && i + 1 < css.len {
+                    let dec = kdmCssDecodeEscape(css, i + 1)
+                    for di in 0..dec.text.len {
+                        normLen = kdmCssNormPush(normLen, dec.text[di])
+                    }
+                    i = dec.next
+                    continue
+                }
+                normLen = kdmCssNormPush(normLen, css[i])
+                i += 1
+            }
+            if i >= css.len {
+                kdmErr("KD6005", basePos + uStart, "url( without its ) in CSS")
+                return
+            }
+            wordLen = 0
+            normLen = kdmCssNormPush(normLen, 41)
+            i += 1
+            continue
+        }
+        wordLen = 0
+        if c == 40 || c == 91 {
+            if openLen == open.len {
+                kdmErr("KD6005", basePos + i, "more than 32 nested brackets in CSS")
+                return
+            }
+            open[openLen] = c
+            openLen += 1
+        } else if c == 41 || c == 93 {
+            if openLen == 0 || (open[openLen - 1] == 40) != (c == 41) {
+                kdmErr("KD6005", basePos + i, "a bracket without its pair in CSS")
+                return
+            }
+            openLen -= 1
+        } else if openLen > 0 && (c == 123 || c == 125) {
+            kdmErr("KD6005", basePos + i, "a bracket without its pair in CSS")
+            return
         }
         if c == 123 {
             depth += 1
@@ -1369,7 +1635,14 @@ func kdmValidateAndRecordCss(css: str, basePos: usize, scopeName: str) {
     if depth != 0 {
         kdmErr("KD6005", basePos, "unbalanced braces in <style>")
     }
+    if openLen > 0 {
+        kdmErr("KD6005", basePos, "a bracket without its pair in CSS")
+    }
     let norm = kdmCssNorm[0..normLen].as_str()
+    let last = kdmTrim(norm)
+    if rules && last.len > 0 && last[last.len - 1] != 125 && last[last.len - 1] != 59 {
+        kdmErr("KD6005", basePos, "the CSS ends inside a rule: write its { } or its ;")
+    }
     var j: usize = 0
     while j < norm.len {
         let ch = norm[j]
@@ -1379,23 +1652,24 @@ func kdmValidateAndRecordCss(css: str, basePos: usize, scopeName: str) {
                 kdmErr("KD6005", basePos, "@import is forbidden inside component <style>")
             }
         } else if ch == 101 && j + 11 <= norm.len {
-            if kdmStarts(str.slice(norm, j, norm.len), "expression(") {
+            if kdmCssNamed(norm, j, "expression", 40) {
                 if j == 0 || !kdmIsIdentChar(norm[j - 1]) {
                     kdmErr("KD6005", basePos, "expression() is forbidden inside component <style>")
                 }
             }
         } else if ch == 98 && j + 9 <= norm.len {
-            if kdmStarts(str.slice(norm, j, norm.len), "behavior:") {
+            if kdmCssNamed(norm, j, "behavior", 58) {
                 if j == 0 || !kdmIsIdentChar(norm[j - 1]) {
                     kdmErr("KD6005", basePos, "behavior: is forbidden inside component <style>")
                 }
             }
         } else if ch == 45 && j + 13 <= norm.len {
-            if kdmStarts(str.slice(norm, j, norm.len), "-moz-binding:") {
+            if kdmCssNamed(norm, j, "-moz-binding", 58) {
                 kdmErr("KD6005", basePos, "-moz-binding: is forbidden inside component <style>")
             }
-        } else if ch == 117 && j + 4 <= norm.len {
-            if kdmStarts(str.slice(norm, j, norm.len), "url(") {
+        } else if (ch == 117 || ch == 115) && j + 4 <= norm.len {
+            let rest = str.slice(norm, j, norm.len)
+            if kdmStarts(rest, "url(") || kdmStarts(rest, "src(") {
                 if j == 0 || !kdmIsIdentChar(norm[j - 1]) {
                     kdmValidateCssUrlNorm(norm, j + 4, basePos)
                 }
@@ -1403,6 +1677,10 @@ func kdmValidateAndRecordCss(css: str, basePos: usize, scopeName: str) {
         }
         j += 1
     }
+}
+
+func kdmValidateAndRecordCss(css: str, basePos: usize, scopeName: str) {
+    kdmCheckCss(css, basePos, true)
     // Append validated CSS to kdmCssBuf with scope header comment.
     if scopeName.len > 0 {
         kdmCssPut("/* ")
@@ -1482,6 +1760,13 @@ func kdmParseImportItem(pos: usize) -> usize {
     if rawPath.len == 0 {
         kdmErr("KD6009", startPos, "empty import path")
         return p
+    }
+    for i in 0..rawPath.len {
+        let c = rawPath[i]
+        if c <= 32 || c == 34 || c == 92 || c == 127 {
+            kdmErr("KD6009", startPos, "an import path holds a space, a quote, a backslash or a line break")
+            return p
+        }
     }
     let rel = kdmStarts(rawPath, "./") || kdmStarts(rawPath, "../")
     if kdmImportCount < KdmImportLimit {
@@ -1564,6 +1849,12 @@ func kdmParseProps(pos: usize, compIdx: usize) -> usize {
         if pty.len == 0 {
             kdmErr("KD6000", tyStart, "missing prop type")
         }
+        for ti in 0..pty.len {
+            if pty[ti] == 61 || pty[ti] == 47 || pty[ti] == 34 {
+                kdmErr("KD6000", tyStart, "a prop holds only its name and its type: no default value and no comment")
+                break
+            }
+        }
         let pc = kdmComps[compIdx].prop_count
         if pc >= KdmPropLimit {
             kdmErr("KD6000", nStart, "component exceeds maximum of 24 props")
@@ -1605,6 +1896,9 @@ func kdmPrescanSlots(compIdx: usize) {
                         }
                         q = qEnd
                     } else if q < end && kdmSrc[q] == 123 {
+                        if aName == "name" {
+                            kdmErr("KD6000", q, "a slot name must be text, not a value")
+                        }
                         let bEnd = kdmFindMatching(q, 123, 125)
                         if bEnd <= end {
                             q = bEnd + 1
@@ -1618,6 +1912,12 @@ func kdmPrescanSlots(compIdx: usize) {
                     q += 1
                 }
             }
+            for ni in 0..slotName.len {
+                if !kdmIsIdentChar(slotName[ni]) {
+                    kdmErr("KD6000", p, kdmInternJoin("a slot name holds only letters, digits and _: ", slotName))
+                    break
+                }
+            }
             if slotName.len == 0 {
                 kdmComps[compIdx].has_default_slot = true
             } else {
@@ -1628,7 +1928,9 @@ func kdmPrescanSlots(compIdx: usize) {
                         break
                     }
                 }
-                if !exists && kdmComps[compIdx].slot_count < KdmMaxNamedSlots {
+                if !exists && kdmComps[compIdx].slot_count >= KdmMaxNamedSlots {
+                    kdmErr("KD6000", p, "component exceeds maximum of 8 named slots")
+                } else if !exists {
                     let sc = kdmComps[compIdx].slot_count
                     kdmComps[compIdx].slots[sc] = slotName
                     kdmComps[compIdx].slot_count = sc + 1
@@ -1710,6 +2012,8 @@ func kdmPass1() {
             if kdmActionCount < KdmActionLimit {
                 kdmActions[kdmActionCount] = KdmAction.{ start: aStart, end: closeBrace + 1, line: kdmPosLine(aStart) }
                 kdmActionCount += 1
+            } else {
+                kdmErr("KD6000", aStart, "file exceeds maximum of 32 @action functions")
             }
             p = closeBrace + 1
             continue
@@ -1919,13 +2223,13 @@ func kdmParseIslandDecls(start: usize, end: usize) -> usize {
             }
             p = kdmSkipWS(p + 1)
             let iStart = p
-            while p < end && kdmSrc[p] != 10 && kdmSrc[p] != 59 {
-                p += 1
-            }
+            p = kdmStatementEnd(p, end)
             let iEnd = p
             if kdmSignalCount < KdmSignalLimit {
                 kdmSignals[kdmSignalCount] = KdmSignal.{ name: sname, ty: sty, ty_kind: kdmClassifyType(sty), is_derived: isDer, init_start: iStart, init_end: iEnd, line: kdmPosLine(nStart), col: kdmPosCol(nStart) }
                 kdmSignalCount += 1
+            } else {
+                kdmErr("KD6000", nStart, "component exceeds maximum of 32 signals and derived values")
             }
             if p < end && kdmSrc[p] == 59 {
                 p += 1
@@ -1955,6 +2259,8 @@ func kdmParseIslandDecls(start: usize, end: usize) -> usize {
             if hEnd > hStart && kdmHandlerCount < KdmHandlerLimit {
                 kdmHandlers[kdmHandlerCount] = kdmIntern(kdmSliceStr(kdmSrc, hStart, hEnd))
                 kdmHandlerCount += 1
+            } else if hEnd > hStart {
+                kdmErr("KD6000", hStart, "component exceeds maximum of 32 handlers")
             }
             while p < end && kdmSrc[p] != 123 {
                 p += 1
@@ -2100,6 +2406,18 @@ func kdmEmitValueExpr(expr: str, escape: bool) {
             kdmWriteRaw("kdmStreamI64(kdmW, (")
             kdmWriteRaw(e)
             kdmWriteRaw(") as i64)\n")
+        } else if ty == KdmTyFloat {
+            kdmNeedF64 = true
+            kdmWriteRaw("var kdmNum")
+            kdmWriteUsize(kdmTmpSeq)
+            kdmWriteRaw(": [400]u8\n")
+            kdmWriteIndent()
+            kdmWriteRaw("kdmW.Write(kdmF64(kdmNum")
+            kdmWriteUsize(kdmTmpSeq)
+            kdmWriteRaw("[..], (")
+            kdmWriteRaw(e)
+            kdmWriteRaw(") as f64))\n")
+            kdmTmpSeq += 1
         } else if ty == KdmTyUint {
             kdmWriteRaw("kdmW.WriteU64((")
             kdmWriteRaw(e)
@@ -2135,6 +2453,24 @@ func kdmEmitValueExpr(expr: str, escape: bool) {
             kdmWriteRaw(", (")
             kdmWriteRaw(e)
             kdmWriteRaw(") as i64)\n")
+        } else if ty == KdmTyFloat {
+            kdmNeedPut = true
+            kdmNeedF64 = true
+            kdmWriteRaw("var kdmNum")
+            kdmWriteUsize(kdmTmpSeq)
+            kdmWriteRaw(": [400]u8\n")
+            kdmWriteIndent()
+            kdmWriteRaw(kdmAtName)
+            kdmWriteRaw(" = kdmPut(")
+            kdmWriteRaw(kdmOutName)
+            kdmWriteRaw(", ")
+            kdmWriteRaw(kdmAtName)
+            kdmWriteRaw(", kdmF64(kdmNum")
+            kdmWriteUsize(kdmTmpSeq)
+            kdmWriteRaw("[..], (")
+            kdmWriteRaw(e)
+            kdmWriteRaw(") as f64))\n")
+            kdmTmpSeq += 1
         } else if ty == KdmTyUint {
             kdmNeedU64 = true
             kdmWriteRaw(kdmAtName)
@@ -2229,6 +2565,9 @@ func kdmParseAttrs(pos: usize, end: usize) -> usize {
                 vStart = p + 1
                 vEnd = bEnd
                 val = kdmIntern(kdmTrim(kdmSliceStr(kdmSrc, vStart, vEnd)))
+                if kdmExprRefsIdent(val, "@html") {
+                    kdmErr("KD6002", vStart, "@html is not allowed in an attribute: raw text can end the attribute")
+                }
                 p = bEnd + 1
             } else {
                 kdmErr("KD6000", p, "expected string or '{expr}' for attribute value")
@@ -2244,11 +2583,16 @@ func kdmParseAttrs(pos: usize, end: usize) -> usize {
         }
         let isToggle = kdmStarts(name, "class:")
         let isEv = name.len > 1 && name[0] == 64
+        if isToggle && !isExpr {
+            kdmErr("KD6000", aStart, "class:name needs a condition in braces: class:name={cond}")
+        }
         if isToggle && kdmClassToggleCount < 16 {
             kdmClassToggles[kdmClassToggleCount] = kdmAttrCount
             kdmClassToggleCount += 1
+        } else if isToggle {
+            kdmErr("KD6000", aStart, "element exceeds maximum of 16 class:name attributes")
         }
-        kdmAttrs[kdmAttrCount] = KdmAttr.{ name: name, val: val, val_start: vStart, val_end: vEnd, is_expr: isExpr, is_bare: isBare, is_class_toggle: isToggle, is_event: isEv, line: kdmPosLine(aStart), col: kdmPosCol(aStart) }
+        kdmAttrs[kdmAttrCount] = KdmAttr.{ name: name, val: val, val_start: vStart, val_end: vEnd, is_expr: isExpr, is_bare: isBare, is_class_toggle: isToggle, is_event: isEv }
         kdmAttrCount += 1
     }
     return p
@@ -2317,6 +2661,21 @@ func kdmEmitAttrs(tag: str, tagPos: usize) {
             kdmEmitStaticHtml(kdmInternJoin(" data-kdm-on-", kdmInternJoin(escEv, kdmInternJoin("=\"", kdmInternJoin(escVal, "\"")))))
             continue
         }
+        if kdmEqFold(tag, "meta") && kdmEqFold(a.name, "http-equiv") && (a.is_expr || kdmEqFold(kdmTrim(a.val), "refresh")) {
+            kdmErr("KD6002", a.val_start, "<meta http-equiv> must be text and not refresh")
+            continue
+        }
+        if kdmEqFold(a.name, "style") {
+            if a.is_expr {
+                kdmErr("KD6005", a.val_start, "a style attribute must be text, not a value: use class:name={cond}")
+                continue
+            }
+            kdmCheckCss(a.val, a.val_start, false)
+        }
+        if (kdmEqFold(a.name, "srcset") || kdmEqFold(a.name, "imagesrcset")) && (a.is_expr || !kdmIsSafeSrcset(a.val)) {
+            kdmErr("KD6003", a.val_start, kdmInternJoin("only text with safe addresses is allowed in attribute: ", a.name))
+            continue
+        }
         // Boolean attribute handling (omitted when false).
         if kdmIsBoolAttr(a.name) {
             if a.is_bare {
@@ -2337,7 +2696,7 @@ func kdmEmitAttrs(tag: str, tagPos: usize) {
             continue
         }
         // URL attributes: compile-time check (KD6003) + runtime SafeHref fail-closed!
-        if kdmIsUrlAttr(a.name) {
+        if kdmIsUrlAttr(a.name) && !(a.is_expr && kdmIsPlainNumber(a.val)) {
             if !a.is_expr && !a.is_bare {
                 if !kdmIsSafeStaticUrl(a.val) {
                     kdmErr("KD6003", a.val_start, kdmInternJoin("unsafe URL scheme in attribute: ", a.name))
@@ -2426,6 +2785,13 @@ func kdmEmitAttrs(tag: str, tagPos: usize) {
             kdmWarn("KD6004", tagPos, "<img> element missing alt attribute")
         }
     }
+}
+
+// A number or a boolean holds no address. Its helper takes only that type,
+// so text never gets past the URL check this way.
+func kdmIsPlainNumber(expr: str) -> bool {
+    let ty = kdmInferExprType(kdmTrim(expr))
+    return ty == KdmTyInt || ty == KdmTyUint || ty == KdmTyFloat || ty == KdmTyBool
 }
 
 func kdmHasAttr(name: str) -> bool {
@@ -2528,6 +2894,38 @@ func kdmFindCloseTag(pos: usize, end: usize, tag: str) -> usize {
     return end + 1
 }
 
+// True when a prop can take a="text", or a name without a value for a bool.
+func kdmTakesLiteral(prop: KdmProp, bare: bool) -> bool {
+    var kind = prop.ty_kind
+    if prop.optional {
+        kind = kdmClassifyType(str.slice(prop.ty, 1, prop.ty.len))
+    }
+    if bare {
+        return kind == KdmTyBool || kind == KdmTyUnknown
+    }
+    return kind == KdmTyStr || kind == KdmTyBytes || kind == KdmTyUnknown
+}
+
+// Emits a test that stops the render function when a buffer was too small, so
+// that no page goes out with a tag or an attribute that is cut off.
+func kdmEmitFitCheck(at: str, out: str) {
+    kdmWriteIndent()
+    kdmWriteRaw("if ")
+    kdmWriteRaw(at)
+    kdmWriteRaw(" > ")
+    kdmWriteRaw(out)
+    kdmWriteRaw(".len {\n")
+    kdmCurIndent += 1
+    if kdmComps[kdmCurComp].kind == KdmKindStream {
+        kdmWriteLine("kdmW.failed = true")
+        kdmWriteLine("return")
+    } else {
+        kdmWriteLine("return kdmOut.len + 1")
+    }
+    kdmCurIndent -= 1
+    kdmWriteLine("}")
+}
+
 // Emits a child component invocation (local or cross-package).
 func kdmEmitComponentCall(tag: str, tagPos: usize, childStart: usize, childEnd: usize) {
     let compIdx = kdmFindComp(tag)
@@ -2559,13 +2957,13 @@ func kdmEmitComponentCall(tag: str, tagPos: usize, childStart: usize, childEnd: 
         }
         for pi in 0..kdmComps[compIdx].prop_count {
             let prop = kdmComps[compIdx].props[pi]
-            if prop.optional {
-                continue
-            }
-            var provided = false
+            var provided = prop.optional
             for ai in 0..savedCount {
                 if savedAttrs[ai].name == prop.name {
                     provided = true
+                    if !savedAttrs[ai].is_expr && !kdmTakesLiteral(prop, savedAttrs[ai].is_bare) {
+                        kdmErr("KD6010", savedAttrs[ai].val_start, kdmInternJoin("prop needs a value in braces, as in name={value}: ", prop.name))
+                    }
                     break
                 }
             }
@@ -2680,12 +3078,27 @@ func kdmEmitComponentCall(tag: str, tagPos: usize, childStart: usize, childEnd: 
         if kdmComps[compIdx].kind == KdmKindStream && kdmCurStream {
             fnName = kdmInternJoin("Write", tag)
             callStream = true
+        } else if kdmComps[compIdx].kind == KdmKindStream {
+            kdmErr("KD6000", tagPos, kdmInternJoin("a stream component can only stand directly in a stream component, not in a buffer component or between the tags of another component: ", tag))
         }
     } else if isCrossPkg {
         let dot = kdmFindDot(tag)
         let pkgPart = str.slice(tag, 0, dot)
         let namePart = str.slice(tag, dot + 1, tag.len)
         fnName = kdmInternJoin(pkgPart, kdmInternJoin(".Render", namePart))
+    }
+    if hasChildren {
+        let seq = kdmUsizeStr(slotSeq)
+        kdmEmitFitCheck(kdmInternJoin("kdmChildAt", seq), kdmInternJoin("kdmChildSlot", seq))
+        for si in 0..namedSlotCount {
+            if namedUsed[si] {
+                let name = kdmInternJoin(seq, kdmInternJoin("_", kdmComps[compIdx].slots[si]))
+                kdmEmitFitCheck(kdmInternJoin("kdmNSlotAt", name), kdmInternJoin("kdmNSlot", name))
+            }
+        }
+    }
+    if !kdmCurStream {
+        kdmEmitFitCheck(kdmAtName, kdmOutName)
     }
     kdmWriteIndent()
     if callStream {
@@ -2753,14 +3166,21 @@ func kdmEmitComponentCall(tag: str, tagPos: usize, childStart: usize, childEnd: 
                 if savedAttrs[ai].name == prop.name {
                     matched = true
                     kdmWriteRaw(", ")
+                    let some = prop.optional && !savedAttrs[ai].is_expr
+                    if some {
+                        kdmWriteRaw("some(")
+                    }
                     if savedAttrs[ai].is_expr {
                         kdmWriteRaw(savedAttrs[ai].val)
                     } else if savedAttrs[ai].is_bare {
                         kdmWriteRaw("true")
-                    } else if prop.ty_kind == KdmTyBytes {
+                    } else if prop.ty_kind == KdmTyBytes || prop.ty == "?[]u8" {
                         kdmWriteBytesLit(savedAttrs[ai].val)
                     } else {
                         kdmWriteQuoted(savedAttrs[ai].val)
+                    }
+                    if some {
+                        kdmWriteRaw(")")
                     }
                     break
                 }
@@ -2791,6 +3211,8 @@ func kdmEmitComponentCall(tag: str, tagPos: usize, childStart: usize, childEnd: 
     }
     kdmWriteRaw(")\n")
     if !callStream && kdmCurStream {
+        let seq = kdmUsizeStr(slotSeq)
+        kdmEmitFitCheck(kdmInternJoin("kdmLen", seq), kdmInternJoin("kdmBuf", seq))
         kdmWriteIndent()
         kdmWriteRaw("kdmW.Write(kdmBuf")
         kdmWriteUsize(slotSeq)
@@ -3000,6 +3422,7 @@ func kdmEmitIf(pos: usize, end: usize) -> usize {
     kdmBlockDepth -= 1
     kdmCurIndent -= 1
     p = kdmSkipWSAndComments(close + 1)
+    let elses = kdmElseDepth
     while p < end && kdmSrc[p] == 64 && kdmMatchWord(p + 1, "else") {
         p = kdmSkipWSAndComments(p + 5)
         if kdmMatchWord(p, "if") {
@@ -3018,6 +3441,7 @@ func kdmEmitIf(pos: usize, end: usize) -> usize {
             kdmWriteRaw("} else if ")
             kdmWriteRaw(ep.text)
             kdmWriteRaw(" {\n")
+            kdmElseDepth += 1
             kdmCurIndent += 1
             kdmBlockDepth += 1
             kdmEmitNodesRange(p + 1, ec)
@@ -3046,6 +3470,7 @@ func kdmEmitIf(pos: usize, end: usize) -> usize {
             break
         }
     }
+    kdmElseDepth = elses
     kdmWriteLine("}")
     return p
 }
@@ -3120,6 +3545,15 @@ func kdmEmitFor(dirPos: usize, pos: usize, end: usize) -> usize {
     return close + 1
 }
 
+func kdmBindName(name: str, ty: usize) {
+    if kdmLetCount >= KdmLetLimit {
+        kdmMarkOverflow("more than 64 names from @let and @for in one component")
+        return
+    }
+    kdmLets[kdmLetCount] = KdmLet.{ name: name, ty_kind: ty, depth: kdmBlockDepth }
+    kdmLetCount += 1
+}
+
 func kdmBindForVars(header: str) {
     // Expect "<var> in <iter>" or "<idx>, <var> in <iter>"
     var inPos = header.len
@@ -3148,9 +3582,8 @@ func kdmBindForVars(header: str) {
     if comma < vars.len {
         let idxVar = kdmIntern(kdmTrim(str.slice(vars, 0, comma)))
         itemVar = kdmTrim(str.slice(vars, comma + 1, vars.len))
-        if idxVar.len > 0 && kdmLetCount < KdmLetLimit {
-            kdmLets[kdmLetCount] = KdmLet.{ name: idxVar, ty_kind: KdmTyUint, depth: kdmBlockDepth }
-            kdmLetCount += 1
+        if idxVar.len > 0 {
+            kdmBindName(idxVar, KdmTyUint)
         }
     }
     // Infer element type from component props if iter matches a []T or [N]T prop.
@@ -3158,25 +3591,38 @@ func kdmBindForVars(header: str) {
     if kdmCurComp < kdmCompCount {
         for pi in 0..kdmComps[kdmCurComp].prop_count {
             if kdmComps[kdmCurComp].props[pi].name == iter {
-                let pty = kdmComps[kdmCurComp].props[pi].ty
-                if kdmStarts(pty, "[]") {
-                    elemTy = kdmClassifyType(str.slice(pty, 2, pty.len))
-                } else if pty.len > 2 && pty[0] == 91 {
-                    for bi in 1..pty.len {
-                        if pty[bi] == 93 {
-                            elemTy = kdmClassifyType(str.slice(pty, bi + 1, pty.len))
-                            break
-                        }
-                    }
-                }
+                elemTy = kdmElemType(kdmComps[kdmCurComp].props[pi].ty)
                 break
             }
         }
     }
-    if elemTy != KdmTyUnknown && itemVar.len > 0 && kdmLetCount < KdmLetLimit {
-        kdmLets[kdmLetCount] = KdmLet.{ name: kdmIntern(itemVar), ty_kind: elemTy, depth: kdmBlockDepth }
-        kdmLetCount += 1
+    if elemTy != KdmTyUnknown && itemVar.len > 0 {
+        kdmBindName(kdmIntern(itemVar), elemTy)
     }
+}
+
+func kdmIdentLen(s: str) -> usize {
+    var n: usize = 0
+    while n < s.len && kdmIsIdentChar(s[n]) {
+        n += 1
+    }
+    return n
+}
+
+// The type name of a prop, for the cases of a @match on that prop.
+func kdmEnumOf(target: str) -> str {
+    for pi in 0..kdmComps[kdmCurComp].prop_count {
+        let prop = kdmComps[kdmCurComp].props[pi]
+        if prop.name == target {
+            for i in 0..prop.ty.len {
+                if !kdmIsIdentChar(prop.ty[i]) && prop.ty[i] != 46 {
+                    return ""
+                }
+            }
+            return prop.ty
+        }
+    }
+    return ""
 }
 
 func kdmEmitMatch(pos: usize, end: usize) -> usize {
@@ -3197,6 +3643,7 @@ func kdmEmitMatch(pos: usize, end: usize) -> usize {
     kdmWriteRaw(target)
     kdmWriteRaw(" {\n")
     kdmCurIndent += 1
+    kdmMatchDepth += 1
     var ap = kdmSkipWSAndComments(p + 1)
     while ap < close {
         let patStart = ap
@@ -3204,6 +3651,7 @@ func kdmEmitMatch(pos: usize, end: usize) -> usize {
             ap += 1
         }
         if ap + 1 >= close {
+            kdmErr("KD6000", patStart, "expected 'case => { ... }' in @match")
             break
         }
         let pat = kdmIntern(kdmTrim(kdmSliceStr(kdmSrc, patStart, ap)))
@@ -3218,6 +3666,14 @@ func kdmEmitMatch(pos: usize, end: usize) -> usize {
             break
         }
         kdmWriteIndent()
+        if pat.len > 0 && pat[0] >= 65 && pat[0] <= 90 && !kdmStarts(str.slice(pat, kdmIdentLen(pat), pat.len), ".") {
+            let enumName = kdmEnumOf(target)
+            if enumName.len == 0 {
+                kdmErr("KD6000", patStart, kdmInternJoin("write the name of the enum before the case, as in Status.Ready: ", pat))
+            }
+            kdmWriteRaw(enumName)
+            kdmWriteRaw(".")
+        }
         kdmWriteRaw(pat)
         kdmWriteRaw(" => {\n")
         kdmCurIndent += 1
@@ -3232,6 +3688,7 @@ func kdmEmitMatch(pos: usize, end: usize) -> usize {
             ap = kdmSkipWSAndComments(ap + 1)
         }
     }
+    kdmMatchDepth -= 1
     kdmCurIndent -= 1
     kdmWriteLine("}")
     return close + 1
@@ -3262,9 +3719,7 @@ func kdmEmitLet(pos: usize, end: usize) -> usize {
     }
     p = kdmSkipWS(p + 1)
     let eStart = p
-    while p < end && kdmSrc[p] != 10 && kdmSrc[p] != 59 {
-        p += 1
-    }
+    p = kdmStatementEnd(p, end)
     let expr = kdmIntern(kdmTrim(kdmSliceStr(kdmSrc, eStart, p)))
     if p < end && kdmSrc[p] == 59 {
         p += 1
@@ -3273,10 +3728,7 @@ func kdmEmitLet(pos: usize, end: usize) -> usize {
     if tyStr.len > 0 {
         tk = kdmClassifyType(tyStr)
     }
-    if kdmLetCount < KdmLetLimit {
-        kdmLets[kdmLetCount] = KdmLet.{ name: bname, ty_kind: tk, depth: kdmBlockDepth }
-        kdmLetCount += 1
-    }
+    kdmBindName(bname, tk)
     kdmWriteIndent()
     kdmWriteRaw("let ")
     kdmWriteRaw(bname)
@@ -3298,18 +3750,26 @@ func kdmPopLets(depth: usize) {
 
 // ── Main node emitter ───────────────────────────────────────────────────────
 func kdmEmitNodesRange(start: usize, end: usize) {
+    if kdmNest > KdmTagDepthLimit {
+        kdmErr("KD6000", start, "markup is nested more than 64 levels deep")
+        return
+    }
+    kdmNest += 1
     var p = start
-    while p < end {
+    while p < end && !kdmOverflow {
         let c = kdmSrc[p]
         // HTML comment <!-- ... -->
         if c == 60 && p + 3 < end && kdmSrc[p + 1] == 33 && kdmSrc[p + 2] == 45 && kdmSrc[p + 3] == 45 {
+            let cStart = p
             p += 4
             while p + 2 < end && !(kdmSrc[p] == 45 && kdmSrc[p + 1] == 45 && kdmSrc[p + 2] == 62) {
                 p += 1
             }
-            if p + 2 < end {
-                p += 3
+            if p + 2 >= end {
+                kdmErr("KD6000", cStart, "unterminated <!-- comment")
+                break
             }
+            p += 3
             continue
         }
         // Directives: @if, @for, @match, @let, @html(...)
@@ -3400,6 +3860,10 @@ func kdmEmitNodesRange(start: usize, end: usize) {
                     p = kdmSkipWS(closePos + 7) + 1
                     continue
                 }
+                // Any other form would reach the page as an ordinary element,
+                // and a value inside it would become CSS.
+                kdmErr("KD6005", tagPos, "<style> takes no attributes and needs a </style>")
+                break
             }
             // Parse attributes up to '>' or '/>'
             q = kdmParseAttrs(q, end)
@@ -3595,11 +4059,18 @@ func kdmEmitNodesRange(start: usize, end: usize) {
             p += 1
         }
         let rawText = kdmSliceStr(kdmSrc, tStart, p)
+        for ti in tStart..p {
+            if kdmSrc[ti] == 125 {
+                kdmErr("KD6000", ti, "unexpected '}' in text: a quote, // or /* before it can hide a brace, so write such text as {\"...\"}")
+                break
+            }
+        }
         // Skip pure whitespace lines between sibling blocks to keep output crisp.
         if kdmTrim(rawText).len > 0 {
             kdmEmitStaticHtml(rawText)
         }
     }
+    kdmNest -= 1
 }
 
 func kdmIslandPropsCsv() -> str {
@@ -3628,6 +4099,7 @@ func kdmEmitComponent(idx: usize) {
     kdmAtName = "kdmAt"
     kdmLetCount = 0
     kdmBlockDepth = 0
+    kdmNest = 0
     kdmInSvg = false
     kdmSvgDepth = 0
     kdmSignalCount = 0
@@ -3664,6 +4136,9 @@ func kdmEmitComponent(idx: usize) {
         kdmWriteRaw(") -> usize {\n")
     }
     kdmCurIndent = 1
+    kdmElseDepth = 0
+    kdmMatchDepth = 0
+    kdmTooDeep = false
     if !kdmCurStream {
         kdmWriteLine("var kdmAt: usize = 0")
         kdmWriteLine("let _ = kdmAttrs")
@@ -3687,6 +4162,9 @@ func kdmEmitComponent(idx: usize) {
         }
     }
     kdmEmitNodesRange(bodyStart, c.body_end)
+    if kdmTooDeep {
+        kdmErr("KD6000", bodyStart, "blocks are nested more than 32 levels deep; each @else if counts as one level")
+    }
     if !kdmCurStream {
         kdmWriteLine("return kdmAt")
     }
@@ -3698,7 +4176,7 @@ func kdmEmitHelpers() {
     if kdmNeedPut {
         kdmOutLine("func kdmPut(mut out: []mut u8, pos: usize, s: []u8) -> usize {")
         kdmOutLine("    if pos > out.len || s.len > out.len - pos {")
-        kdmOutLine("        return out.len")
+        kdmOutLine("        return out.len + 1")
         kdmOutLine("    }")
         kdmOutLine("    for i in 0..s.len {")
         kdmOutLine("        out[pos + i] = s[i]")
@@ -3711,7 +4189,7 @@ func kdmEmitHelpers() {
         kdmOutLine("func kdmPutEsc(mut out: []mut u8, pos: usize, s: []u8) -> usize {")
         kdmOutLine("    let next = kdmWeb.Escaped(out, pos, s)")
         kdmOutLine("    if next > out.len {")
-        kdmOutLine("        return out.len")
+        kdmOutLine("        return out.len + 1")
         kdmOutLine("    }")
         kdmOutLine("    return next")
         kdmOutLine("}")
@@ -3726,10 +4204,16 @@ func kdmEmitHelpers() {
         kdmOutLine("}")
         kdmOutByte(10)
     }
+    if kdmNeedF64 {
+        kdmOutLine("func kdmF64(mut tmp: []mut u8, v: f64) -> []u8 {")
+        kdmOutLine("    return (format(tmp, \"{}\", v) ?? \"\").bytes()")
+        kdmOutLine("}")
+        kdmOutByte(10)
+    }
     if kdmNeedU64 {
         kdmOutLine("func kdmPutU64(mut out: []mut u8, pos: usize, v: u64) -> usize {")
         kdmOutLine("    if pos >= out.len {")
-        kdmOutLine("        return out.len")
+        kdmOutLine("        return out.len + 1")
         kdmOutLine("    }")
         kdmOutLine("    var tmp: [24]u8")
         kdmOutLine("    var n: usize = 0")
@@ -3742,6 +4226,9 @@ func kdmEmitHelpers() {
         kdmOutLine("        tmp[n] = (48 + (x % 10)) as u8")
         kdmOutLine("        x = x / 10")
         kdmOutLine("        n += 1")
+        kdmOutLine("    }")
+        kdmOutLine("    if n > out.len - pos {")
+        kdmOutLine("        return out.len + 1")
         kdmOutLine("    }")
         kdmOutLine("    var p = pos")
         kdmOutLine("    while n > 0 && p < out.len {")
@@ -3759,7 +4246,7 @@ func kdmEmitHelpers() {
         kdmOutLine("    var mag: u64 = 0")
         kdmOutLine("    if v < 0 {")
         kdmOutLine("        if p >= out.len {")
-        kdmOutLine("            return out.len")
+        kdmOutLine("            return out.len + 1")
         kdmOutLine("        }")
         kdmOutLine("        out[p] = 45")
         kdmOutLine("        p += 1")
@@ -3768,7 +4255,7 @@ func kdmEmitHelpers() {
         kdmOutLine("        mag = v as u64")
         kdmOutLine("    }")
         kdmOutLine("    if p >= out.len {")
-        kdmOutLine("        return out.len")
+        kdmOutLine("        return out.len + 1")
         kdmOutLine("    }")
         kdmOutLine("    var tmp: [24]u8")
         kdmOutLine("    var n: usize = 0")
@@ -3780,6 +4267,9 @@ func kdmEmitHelpers() {
         kdmOutLine("        tmp[n] = (48 + (mag % 10)) as u8")
         kdmOutLine("        mag = mag / 10")
         kdmOutLine("        n += 1")
+        kdmOutLine("    }")
+        kdmOutLine("    if n > out.len - p {")
+        kdmOutLine("        return out.len + 1")
         kdmOutLine("    }")
         kdmOutLine("    while n > 0 && p < out.len {")
         kdmOutLine("        n -= 1")
@@ -3835,7 +4325,13 @@ func kdmAssemble() {
             continue
         }
         kdmOutRaw("import ")
+        if imp.quoted {
+            kdmOutByte(34)
+        }
         kdmOutRaw(imp.raw_path)
+        if imp.quoted {
+            kdmOutByte(34)
+        }
         if imp.alias.len > 0 {
             kdmOutRaw(" as ")
             kdmOutRaw(imp.alias)
@@ -3901,6 +4397,7 @@ func kdmReset(src: []u8, path: str) {
     kdmNeedI64 = false
     kdmNeedU64 = false
     kdmNeedBool = false
+    kdmNeedF64 = false
     kdmNeedStreamI64 = false
     kdmNeedStreamBool = false
     kdmOverflow = false
@@ -3912,6 +4409,9 @@ func kdmHasDomCapClause(clause: str) -> bool {
     while i < clause.len {
         while i < clause.len && (kdmIsSpace(clause[i]) || clause[i] == 44) {
             i += 1
+        }
+        if i + 1 < clause.len && clause[i] == 47 && (clause[i + 1] == 47 || clause[i + 1] == 42) {
+            return false
         }
         let start = i
         while i < clause.len && !kdmIsSpace(clause[i]) && clause[i] != 44 {
