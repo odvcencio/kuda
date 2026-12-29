@@ -420,6 +420,106 @@ func renamed() -> str uses /fs:rw {
     return ""
 }
 
+// A library can reach TCP without the calling program spelling net.*.
+// Check both a normal main and a test block, which needs no uses list.
+func fixed_requests() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("indirect.kd")
+    if !save(src, """
+        pkg indirect
+        import std.http
+        test "network through library" {
+            let result = http.Bind("bad address")
+            assert(result.err != 0)
+        }
+        """) { return false }
+    let args: [5]str = ["-i", "PATH=", compiler, "test", src]
+    if run("/usr/bin/env", args) != 0 || !contains(text(), "passed=1 failed=0") {
+        eprintln("FAIL network through imported test helper: {}", text())
+        return false
+    }
+    return prints("x.web: library-only network access", """
+        pkg app
+        import x.web
+        func main() uses /net/tcp:ro {
+            var buf: [64]u8
+            assert(web.ReadFixedHead(-1, buf, 20).state == -400)
+        }
+        """, "") &&
+        prints("x.web: bounded fixed-length requests", """
+        pkg app
+        import std.text
+        import x.web
+
+        func exchange(listener: i32, address: str) ! uses /net/tcp:rw {
+            let sender = net.dial(address)?
+            defer net.close(sender)
+            let reader = net.accept_timeout(listener, 1000)?
+            defer net.close(reader)
+            var data: [20000]u8
+            let header = b"POST /bytes HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 17000\\r\\n\\r\\n"
+            assert(net.write(sender, header)? == header.len)
+            let m = web.ReadFixedHead(reader, data[..header.len], 1000)
+            assert(m.state == 0 && m.body == header.len && m.used == m.body && m.length == 17000)
+            assert(data[m.path..m.end].as_str() == "/bytes")
+            var buf: [17001]u8
+            buf[1] = 255
+            buf[16999] = 8
+            buf[17000] = 9
+            assert(net.write(sender, buf)? == buf.len)
+            let end = m.body + m.length
+            data[end] = 33
+            assert(web.ReadFixedBody(reader, data[..end - 1], m, 1000).state == -413)
+            let complete = web.ReadFixedBody(reader, data[..end], m, 1000)
+            assert(complete.state == 1 && complete.used == end && data[end] == 33)
+            assert(text.Equal(data[m.body..end], buf[..17000]))
+            assert(web.ReadFixedBody(-1, data[..end], complete, 0).state == 1)
+            assert(net.read_timeout(reader, buf[..1], 1000)? == 1 && buf[0] == 9)
+        }
+
+        func check(listener: i32, address: str, raw: []u8, cap: usize, expected: i32) ! uses /net/tcp:rw {
+            let sender = net.dial(address)?
+            defer net.close(sender)
+            let reader = net.accept_timeout(listener, 1000)?
+            defer net.close(reader)
+            assert(net.write(sender, raw)? == raw.len)
+            let _end = net.shutdown(sender, 1)?
+            var data: [512]u8
+            let m = web.ReadFixedHead(reader, data[..cap], 1000)
+            if m.state < 0 {
+                assert(m.state == expected)
+                return
+            }
+            let done = web.ReadFixedBody(reader, data[..], m, 1000)
+            assert(done.state == expected)
+            if expected == 1 {
+                assert(done.used == done.body + 3 && data[done.body..done.used].as_str() == "abc")
+            }
+        }
+
+        func main() ! uses /net/tcp:rw {
+            let l = net.listen("127.0.0.1:0")?
+            defer net.close(l)
+            var addr: [64]u8
+            var b = text.NewStringBuilder(addr[..])
+            b.Append("127.0.0.1:")
+            b.AppendU64(net.local_port(l)? as u64)
+            let address = b.String()
+            exchange(l, address)?
+            let raw = b"POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 3\\r\\n\\r\\nabc"
+            check(l, address, raw, raw.len, 1)?
+            check(l, address, raw, raw.len - 1, 1)?
+            check(l, address, raw, raw.len - 4, -431)?
+            check(l, address, raw[..raw.len - 1], raw.len, -400)?
+            check(l, address, b"POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 32000044\\r\\n\\r\\n", 512, -413)?
+            check(l, address, b"POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 18446744073709551614\\r\\n\\r\\n", 512, -400)?
+            check(l, address, b"POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 1\\r\\nContent-Length: 1\\r\\n\\r\\nx", 512, -400)?
+            check(l, address, b"POST / HTTP/1.1\\r\\nHost: a\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n", 512, -400)?
+            check(l, address, b"POST / HTTP/1.1\\r\\n\\r\\n", 512, -400)?
+            check(l, address, b"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n", 512, -400)?
+        }
+        """, "")
+}
+
 func media_policy() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return prints("x.web: local media opt-in", """
         pkg app
@@ -460,7 +560,7 @@ func blocks() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return texts() && jsons() && paths() && times() && decimals() && wires() && https() && media_policy() && blocks()
+    return texts() && jsons() && paths() && times() && decimals() && wires() && https() && fixed_requests() && media_policy() && blocks()
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

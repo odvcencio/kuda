@@ -339,6 +339,55 @@ func Parse(src: []u8, headResponse: bool) -> Message {
     }
     return m
 }
+// ReadFixedHead reads one HTTP/1.1 request through its header. Supply
+// the header limit as dst.len. Validate the route and headers before
+// passing the same buffer, extended to the route's limit, to ReadFixedBody.
+// A read can also bring in body bytes. used counts the prefix retained,
+// body starts the payload, and length is its declared size (zero if absent).
+// State 0 means the header is ready but the body is incomplete, 1 means
+// the request is complete, -431 means the header did not fit and -400
+// means invalid framing, a timeout or early EOF. Close after one request:
+// this reader does not retain extra bytes belonging to a pipelined request.
+func ReadFixedHead(fd: i32, mut dst: []mut u8, timeoutMs: i32) -> Message uses /net/tcp:ro {
+    let bad = Message.{ state: -400 }
+    if timeoutMs < 0 { return bad }
+    var have = 0usize
+    while have < dst.len {
+        let n = net.read_timeout(fd,dst[have..],timeoutMs as u32)
+        if n.err != 0 || n.val == 0 { return bad }
+        have += n.val
+        var head = Parse(dst[..have],false)
+        if head.state < 0 || head.status != 0 || head.chunked { return bad }
+        if head.body != 0 {
+            if head.state == 0 { head.used = have }
+            return head
+        }
+    }
+    return Message.{ state: -431 }
+}
+
+// ReadFixedBody finishes a successful ReadFixedHead in place. The buffer
+// starts at the request line. State -413 means the request exceeds the
+// supplied capacity. No additional bytes are read in that case. Each
+// read has its own timeout. Only consume dst[body..used] on state 1.
+func ReadFixedBody(fd: i32, mut dst: []mut u8, head: Message, timeoutMs: i32) -> Message uses /net/tcp:ro {
+    let bad = Message.{ state: -400 }
+    if timeoutMs < 0 || head.status != 0 || head.method == 0 || head.chunked || head.body == 0 ||
+        head.used < head.body || head.used-head.body > head.length { return bad }
+    if head.body > dst.len || head.length > dst.len-head.body { return Message.{ state: -413 } }
+    let end = head.body+head.length
+    if head.state == 1 && head.used == end { return head }
+    if head.state != 0 { return bad }
+    var msg = head
+    while msg.used < end {
+        let n = net.read_timeout(fd,dst[msg.used..end],timeoutMs as u32)
+        if n.err != 0 || n.val == 0 { return bad }
+        msg.used += n.val
+    }
+    msg.state = 1
+    return msg
+}
+
 // Decode one application/x-www-form-urlencoded value from a request target.
 func Query(target: []u8, name: []u8, mut out: []mut u8) -> usize {
     var p = Find(target,0,63)+1

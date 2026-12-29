@@ -395,6 +395,17 @@ bytes from a TCP stream without consuming them or waiting for more. Like
 buffer, error 11 means no bytes are ready and a successful count of zero
 means the peer has finished sending. An empty buffer always returns zero.
 
+For a fixed-length HTTP request, call `web.ReadFixedHead(fd, buf, timeoutMs)`
+from `x.web`. Validate the route, permissions and declared length first.
+A state of 0 means a body is pending. Pass the same bytes at the start
+of a large enough buffer to `web.ReadFixedBody(fd, buf, head, timeoutMs)`.
+Read `buf[msg.body..msg.used]` only on state 1. Each read has its own
+timeout. Close after one request. These helpers reject chunked input.
+
+Use `fs.open_new(path)` to create a file without replacing existing data.
+On Linux and Windows it returns error 17 if the name is already in use.
+Linux requests mode `0600`. Close the returned descriptor after writing.
+
 Use `os.windows()` to test the target. For a path from the command line,
 `std.path.ToSlash(name, buf)` converts Windows separators to slashes. It
 returns the original string on Unix or when no conversion is needed.
