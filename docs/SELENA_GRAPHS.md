@@ -137,6 +137,33 @@ shared 6 MiB source buffer.
 
 ## Run a graph on Metal
 
+To render a [cloisonné brooch](../examples/selena/metal/main.kd) on
+Apple Silicon macOS, run these commands from the Kuda repository root.
+Choose a new filename for the PNG.
+
+```sh
+kuda check examples/selena/metal/scene.sel
+kuda run examples/selena/metal -- brooch.png --verify
+```
+
+The [graph](../examples/selena/metal/scene.sel) places eight copies of
+a mesh generated in Kuda. It uses one compute dispatch to write their
+poses and an indexed draw. The shadow and color passes share those
+buffers. The first renders a 1024 × 1024 shadow map. The second shades
+the enamel and gold into a 2048 × 2048 HDR image with a depth attachment.
+The [post shader](../examples/selena/metal/resolve.sel) averages four
+samples per pixel in linear light, adds the cast shadow and bloom, then
+tone maps and encodes the final 1024 × 1024 image. The intermediate
+textures occupy 52 MiB.
+
+Use `--verify` alone to check the draw, shadow, post samples, camera and
+instance updates without saving an image. On a machine without Metal,
+`kuda test examples/selena/metal` checks the mesh, schedule, uniforms
+and application bindings. To build a Mac executable from another host,
+run `kuda build --platform=darwin/arm64 -o brooch examples/selena/metal`.
+The executable reads the four `.sel` files under `examples/selena/metal`
+relative to its working directory.
+
 On Apple Silicon macOS, run the [small render tests](../examples/selena/graph_tests/main.kd)
 to check actual pixel values, indirect draw ranges and GPU feedback.
 

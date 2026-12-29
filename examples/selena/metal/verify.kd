@@ -1,0 +1,138 @@
+pkg brooch
+
+import (
+    std.math as trig
+    std.selena
+    std.wire
+)
+
+func displayCode(light: f64) -> f64 {
+    var srgb = 12.92 * light
+    if light > 0.0031308 {
+        srgb = 1.055 * trig.Exp2F64(trig.Log2F64(light) / 2.4) - 0.055
+    }
+    return 255.0 * srgb
+}
+
+// With an empty index range only the HDR clear reaches the resolve pass.
+// Compare its spatial falloff and AgX output against std.selena on CPU.
+// Allow two code values for half-float storage, GPU arithmetic and dither.
+func postMatches() -> bool uses /io/stderr:wo {
+    for j in 0..16 {
+        for i in 0..16 {
+            let x = (2 * i + 1) * side / 32
+            let y = (2 * j + 1) * side / 32
+            let u = ((x as f64) + 0.5) / (side as f64) - 0.5
+            let v = ((y as f64) + 0.5) / (side as f64) - 0.5
+            let gain = 1.0 - 1.35 * (u * u + v * v) - 0.16 * (u + v)
+            let expected = selena.ToneAgX(selena.Vec3.{ x: 0.014 * gain, y: 0.024 * gain, z: 0.036 * gain })
+            let k = 4 * (y * side + x)
+            let codes = [displayCode(expected.x), displayCode(expected.y), displayCode(expected.z), 255.0]
+            for c in 0..4 {
+                if math.abs((scratch[k + c] as f64) - codes[c]) > 2.0 {
+                    eprintln("Post mismatch at ({}, {}), channel {}. Expected {}, read {}.", x, y, c, (codes[c] + 0.5) as usize, scratch[k + c] as usize)
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+func different(k: usize) -> bool {
+    for j in 0..3 {
+        let diff = (picture[k + j] as i32) - (scratch[k + j] as i32)
+        if diff < -12 || diff > 12 {
+            return true
+        }
+    }
+    return false
+}
+
+// Project one point inside each outer tip. A partial indirect draw can
+// cover a substantial area while leaving some instances missing.
+func petalsVisible() -> bool uses /io/stderr:wo {
+    var view: [viewBytes]u8
+    if !selena.GraphDefaults(&program, data[..], "view", view[..]) {
+        return false
+    }
+    var r = wire.NewByteReader(view[112..])
+    let start = wire.ReadF32LE(&mut r) as f64
+    let scale = wire.ReadF32LE(&mut r) as f64
+    let relief = wire.ReadF32LE(&mut r) as f64
+    var lamp = wire.NewByteReader(view[128..])
+    let slopeX = wire.ReadF32LE(&mut lamp) as f64
+    let slopeY = wire.ReadF32LE(&mut lamp) as f64
+    let tip = spine(0.0)
+    let camera = trig.SinCosF64(tilt)
+    var cast = false
+    for i in 0..8 {
+        let angle = start + (i as f64) * tau / 8.0
+        let a = trig.SinCosF64(angle)
+        let x = scale * (a.cos * (tip.x as f64) - a.sin * (tip.y as f64))
+        let y = scale * (a.sin * (tip.x as f64) + a.cos * (tip.y as f64))
+        let z = relief * trig.CosF64(4.0 * angle)
+        let screenY = camera.cos * y - camera.sin * z
+        let col = (0.5 * (1.0 + x) * (side as f64)) as usize
+        let row = (0.5 * (1.0 - screenY) * (side as f64)) as usize
+        if row >= side || col >= side || !different(4 * (row * side + col)) {
+            eprintln("Missing petal {} at ({}, {}).", i, col, row)
+            return false
+        }
+        // Project the tip onto the backdrop from resolve.sel. Outside
+        // the unit circle the mesh cannot darken a pixel directly.
+        let dz = -0.39 - (camera.sin * y + camera.cos * z)
+        let sx = x + dz * slopeX
+        let sy = screenY + dz * slopeY
+        if sx * sx + sy * sy > 1.0 && math.abs(sx) < 1.0 && math.abs(sy) < 1.0 {
+            let u = (0.5 * (1.0 + sx) * (side as f64)) as usize
+            let v = (0.5 * (1.0 - sy) * (side as f64)) as usize
+            let blue = 4 * (v * side + u) + 2
+            if (picture[blue] as usize) + 5 < (scratch[blue] as usize) {
+                cast = true
+            }
+        }
+    }
+    if !cast {
+        eprintln("No cast shadow at a projected tip outside the mesh.")
+    }
+    return cast
+}
+
+// Count visible changes above a 12-code threshold in any RGB channel.
+func changed() -> usize {
+    var n: usize
+    for i in 0..pixels {
+        let k = 4 * i
+        if picture[k + 3] != 255 || scratch[k + 3] != 255 {
+            return 0
+        }
+        if different(k) {
+            n += 1
+        }
+    }
+    return n
+}
+
+func verifyFrames() -> bool uses /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    guard draw(tilt, 0.0, 0, scratch[..frameBytes]) && postMatches() else {
+        eprintln("Zero-index frame differs from the CPU AgX reference.")
+        return false
+    }
+    guard petalsVisible() else {
+        return false
+    }
+    let covered = changed()
+    // Only the placement kernel reads the angle. Camera tilt instead
+    // changes the vertex and normal transforms without moving instances.
+    guard draw(tilt, 0.29, indices.len / 4, scratch[..frameBytes]) else {
+        return false
+    }
+    let spun = changed()
+    guard draw(-tilt, 0.0, indices.len / 4, scratch[..frameBytes]) else {
+        return false
+    }
+    let moved = changed()
+    println("8 petals and cast shadow visible, 256 post samples matched. Pixels changed by indirect draw {}, GPU rotation {}, camera {}.", covered, spun, moved)
+    return covered > pixels / 6 && covered < pixels * 3 / 4 && spun > pixels / 8 && moved > pixels / 16
+}
