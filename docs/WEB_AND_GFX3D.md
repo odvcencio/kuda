@@ -486,6 +486,10 @@ In the packet, bit 31 of the texture width marks an ID in place of the pixels. I
 
 Selena is the shader language of Kuda. `kuda selena` compiles a `.sel` file to WGSL for browsers and to Metal for Apple devices.
 
+Try the [live brooch](SELENA_GRAPHS.md#play-the-same-scene-in-a-browser-and-on-a-mac).
+Kuda builds it into one WebGPU page with an animated camera, shadows,
+indirect drawing and post-processing. The same graph runs in a Metal window.
+
 ```sh
 kuda selena --check material.sel
 kuda selena --wgsl material.sel

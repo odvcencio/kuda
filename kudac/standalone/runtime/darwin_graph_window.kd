@@ -27,7 +27,32 @@ struct MetalDisplay {
     attached: bool,
     closed: bool,
     minimized: bool,
+    dragging: bool,
+    pointerX: i32,
+    pointerY: i32,
+    wheelRemainder: f64,
 }
+
+struct MetalWindowInput {
+    flags: u32,
+    dragX: i32,
+    dragY: i32,
+    scrollY: i32,
+    arrowX: i32,
+    arrowY: i32,
+    plusMinus: i32,
+}
+
+const (
+    MetalLeftMouseDown: usize = 1
+    MetalLeftMouseUp: usize = 2
+    MetalLeftMouseDragged: usize = 6
+    MetalKeyDown: usize = 10
+    MetalScrollWheel: usize = 22
+    MetalControlKey: usize = 1 << 18
+    MetalOptionKey: usize = 1 << 19
+    MetalCommandKey: usize = 1 << 20
+)
 
 var metalDisplay: MetalDisplay
 
@@ -172,13 +197,23 @@ func metalWindowScale(object: usize) -> f64 {
 func metalWindowLayout(w: &mut MetalDisplay, width: usize, height: usize) -> bool {
     let scale = metalWindowScale(w.window)
     let view = metalGet(w.window, "contentView", 0, 0, 0)
+    if w.scale == 0.0 && !metalWindowSize(w.window, "setContentMinSize:", 1.0, 1.0) {
+        return false
+    }
     if scale != w.scale && !metalWindowSize(w.window, "setContentMaxSize:", 2048.0 / scale, 2048.0 / scale) {
         return false
     }
     if width != 0 {
         let x = (width as f64) / scale
         let y = (height as f64) / scale
-        if (w.mode & 4) != 0 && !metalWindowSize(w.window, "setContentAspectRatio:", x, y) {
+        // AppKit resizes in multiples of this pair. A square needs a
+        // 1:1 step regardless of its initial size or backing scale.
+        let unit = if x < y {
+            x
+        } else {
+            y
+        }
+        if (w.mode & 4) != 0 && !metalWindowSize(w.window, "setContentAspectRatio:", x / unit, y / unit) {
             return false
         }
         if !metalWindowSize(w.window, "setContentSize:", x, y) {
@@ -202,6 +237,7 @@ func metalWindowLayout(w: &mut MetalDisplay, width: usize, height: usize) -> boo
         return false
     }
     w.scale = scale
+    w.dragging = false
     w.pointsWide = bounds[2]
     w.pointsHigh = bounds[3]
     w.width = pixelsWide
@@ -314,10 +350,83 @@ func window_graph_open(title: str, width: usize, height: usize, mode: usize) -> 
     return w.handle
 }
 
+// Physical macOS key codes. Repeats count on the step keys only. Leave
+// unhandled keys and system shortcuts to AppKit.
+func metalWindowKey(input: &mut MetalWindowInput, key: usize, repeated: bool) -> bool {
+    if key == 123 {
+        input.arrowX -= 1
+    } else if key == 124 {
+        input.arrowX += 1
+    } else if key == 125 {
+        input.arrowY += 1
+    } else if key == 126 {
+        input.arrowY -= 1
+    } else if key == 24 || key == 69 || key == 81 {
+        input.plusMinus += 1
+    } else if key == 27 || key == 78 {
+        input.plusMinus -= 1
+    } else if key == 49 || key == 15 || key == 115 {
+        if !repeated {
+            if key == 49 {
+                input.flags |= 8
+            } else if key == 15 {
+                input.flags |= 16
+            } else {
+                input.flags |= 32
+            }
+        }
+    } else {
+        return false
+    }
+    return true
+}
+
+// AppKit positions start at the bottom left in points. Use absolute
+// positions for drags so a Retina backing scale and fractional movement
+// are accounted for exactly once. Only a press in the content starts one.
+func metalWindowPointer(w: &mut MetalDisplay, input: &mut MetalWindowInput, event: usize, kind: usize) {
+    var point: [4]f64
+    if !metalWindowGeometry(event, "locationInWindow", point[..]) {
+        return
+    }
+    let inside = point[0] >= 0.0 && point[0] < w.pointsWide && point[1] >= 0.0 && point[1] < w.pointsHigh
+    if kind == MetalScrollWheel {
+        if !inside || (metalGet(event, "modifierFlags", 0, 0, 0) & MetalControlKey) != 0 || !metalWindowGeometry(event, "scrollingDeltaY", point[..]) {
+            return
+        }
+        var delta = -point[0]
+        if (metalGet(event, "hasPreciseScrollingDeltas", 0, 0, 0) & 255) == 0 {
+            delta *= 16.0
+        }
+        // Preserve sub-point scrolling across polls.
+        let total = delta + w.wheelRemainder
+        let steps = total as i32
+        input.scrollY += steps
+        w.wheelRemainder = total - (steps as f64)
+        return
+    }
+    let x = (point[0] * (w.width as f64) / w.pointsWide) as i32
+    let y = (point[1] * (w.height as f64) / w.pointsHigh) as i32
+    if kind == MetalLeftMouseDown {
+        w.dragging = inside
+        if inside && metalGet(event, "clickCount", 0, 0, 0) == 2 {
+            input.flags |= 64
+        }
+    } else if w.dragging {
+        input.dragX += x - w.pointerX
+        input.dragY += w.pointerY - y
+        if kind == MetalLeftMouseUp {
+            w.dragging = false
+        }
+    }
+    w.pointerX = x
+    w.pointerY = y
+}
+
 // Keep each poll bounded even while the pointer is moving. Red-button
 // closes arrive through sendEvent. Escape, Cmd-W and Cmd-Q request a
 // graceful close instead of terminating the process with GPU work live.
-func metalWindowEvents(w: &mut MetalDisplay) -> bool {
+func metalWindowEvents(w: &mut MetalDisplay, input: &mut MetalWindowInput, extended: bool) -> bool {
     let next = metalMethod("nextEventMatchingMask:untilDate:inMode:dequeue:")
     let past = metalGet(metalType("NSDate"), "distantPast", 0, 0, 0)
     let app = metalApplication
@@ -329,14 +438,21 @@ func metalWindowEvents(w: &mut MetalDisplay) -> bool {
         if event == 0 {
             break
         }
-        if metalGet(event, "type", 0, 0, 0) == 10 && metalGet(event, "window", 0, 0, 0) == w.window {
+        let kind = metalGet(event, "type", 0, 0, 0)
+        if kind == MetalKeyDown && metalGet(event, "window", 0, 0, 0) == w.window {
             let key = metalGet(event, "keyCode", 0, 0, 0) & 65535
-            let command = (metalGet(event, "modifierFlags", 0, 0, 0) & (1 << 20)) != 0
+            let modifiers = metalGet(event, "modifierFlags", 0, 0, 0)
+            let command = (modifiers & MetalCommandKey) != 0
             if key == 53 || (command && (key == 13 || key == 12)) {
                 metalSet(w.window, "close", 0)
                 w.closed = true
                 return true
             }
+            if extended && (modifiers & (MetalCommandKey | MetalControlKey | MetalOptionKey)) == 0 && metalWindowKey(input, key, (metalGet(event, "isARepeat", 0, 0, 0) & 255) != 0) {
+                continue
+            }
+        } else if extended && (kind == MetalLeftMouseDown || kind == MetalLeftMouseUp || kind == MetalLeftMouseDragged || kind == MetalScrollWheel) && metalGet(event, "window", 0, 0, 0) == w.window {
+            metalWindowPointer(w, input, event, kind)
         }
         metalSet(app, "sendEvent:", event)
     }
@@ -349,7 +465,8 @@ func metalWindowEvents(w: &mut MetalDisplay) -> bool {
 }
 
 func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
-    if state.len != 3 {
+    let extended = state.len == 9
+    if state.len != 3 && !extended {
         return 1
     }
     let rc = metalWindowAccess(handle)
@@ -361,7 +478,8 @@ func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
         return 16
     }
     defer metalSet(pool, "drain", 0)
-    if !metalDisplay.closed && !metalWindowEvents(&mut metalDisplay) {
+    var input: MetalWindowInput
+    if !metalDisplay.closed && !metalWindowEvents(&mut metalDisplay, &mut input, extended) {
         return 16
     }
     var flags: u32
@@ -371,6 +489,20 @@ func window_graph_poll(handle: usize, mut state: []mut u32) -> i32 {
         flags |= 2
     } else if (metalGet(metalDisplay.window, "isKeyWindow", 0, 0, 0) & 255) != 0 {
         flags |= 4
+    }
+    if !extended || metalDisplay.closed || metalDisplay.minimized {
+        metalDisplay.dragging = false
+        metalDisplay.wheelRemainder = 0.0
+        input = MetalWindowInput.{  }
+    }
+    if extended {
+        flags |= input.flags
+        state[3] = input.dragX as u32
+        state[4] = input.dragY as u32
+        state[5] = input.scrollY as u32
+        state[6] = input.arrowX as u32
+        state[7] = input.arrowY as u32
+        state[8] = input.plusMinus as u32
     }
     state[0] = metalDisplay.width as u32
     state[1] = metalDisplay.height as u32

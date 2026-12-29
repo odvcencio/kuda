@@ -2,8 +2,42 @@
 
 A graph connects compute, render and post-processing passes. Kuda checks the
 shaders and their bindings together, schedules the work and assigns transient
-textures to physical slots. Start in the Kuda checkout with a fresh output
-directory.
+textures to physical slots.
+
+## Play the same scene in a browser and on a Mac
+
+Run these commands from the Kuda checkout. Choose a new directory for
+the mesh and a new filename for the page.
+
+```sh
+kuda run examples/selena/metal -- --web brooch-assets
+kuda build --target=webgpu --assets brooch-assets --motion examples/selena/metal/motion.kd -o brooch.html examples/selena/metal/scene.sel
+```
+
+Open `brooch.html` in a WebGPU browser. The page contains the mesh, the
+four-pass [Selena graph](../examples/selena/metal/scene.sel) and its
+[Kuda animation](../examples/selena/metal/motion.kd). You can move or
+share the HTML file alone. Append `?paused` to start on the reference pose.
+
+On Apple Silicon, the same example can draw directly to a Metal window.
+
+```sh
+kuda run examples/selena/metal -- --live
+```
+
+Drag to turn the brooch and scroll to zoom. With focus on the picture,
+press Space to pause or resume, arrows to turn and `+` or `-` to zoom.
+Double-click or press Home or R to reset the view and time. You can
+still move the camera while paused. The camera, object and light loop
+every 24 seconds. Each frame updates a 144-byte uniform.
+
+Close the Mac window or press Escape to exit. For an unattended preview,
+use `--live --frames 120`. It opens without requesting focus, ignores
+camera controls and closes after 120 frames.
+
+## Inspect a smaller graph
+
+Start with a fresh output directory.
 
 ```sh
 kuda check examples/selena/graph/scene.sel
@@ -289,6 +323,10 @@ renders directly to a Metal layer and reads back a small feedback buffer.
    a session owns it returns `GraphBusy`.
 
 Poll the window with `PollGraphWindow` even when the queue is full.
+Each poll replaces the input fields in `DisplayWindow`. Consume them
+before polling again. The [live example](../examples/selena/metal/live.kd)
+accumulates drag in drawable pixels, wheel motion in logical points and
+arrow and zoom key repeats in steps. Right and down are positive.
 Skip minimized frames. On resize, drain and reopen the session with
 the new pixel dimensions. The gate count, mesh and texture extents stay
 fixed for the lifetime of the session. The current limits are eight
