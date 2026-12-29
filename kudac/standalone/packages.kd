@@ -17,7 +17,37 @@ var tablePath: str
 
 var libSize: usize
 
+var libPacked: bool
+
 var bundle: bool
+
+struct BundleEntry {
+    nameOff: usize,
+    nameLen: usize,
+    groupLen: usize,
+    dataOff: usize,
+    dataLen: usize,
+    isKd: bool,
+}
+
+var bundleEntries: [512]BundleEntry
+
+var bundleCount: usize
+
+var bundleIndexed: bool
+
+var bundleIndexedLen: usize
+
+var bundleIndexedPacked: bool
+
+var bundleOverflow: bool
+
+func libBytes() -> []u8 {
+    if libPacked {
+        return library[0..libSize]
+    }
+    return seedData()
+}
 
 var baseDir: str
 
@@ -51,13 +81,13 @@ func registerUnit(path: str, begin: usize, end: usize, builtin: bool) {
     first[unitCount] = start
     last[unitCount] = count - 1
     pos = start
-    if is("module") {
+    if isSym(SymModule) {
         problem("the clause 'module': write pkg")
     }
-    need("pkg")
+    needSym(SymPkg)
     let pathStart = written
     appendText(ident())
-    while take(".") {
+    while takeSym(SymDot) {
         appendByte(46)
         appendText(ident())
     }
@@ -335,6 +365,10 @@ func packBytes(b: []u8) {
 }
 
 func packList(file: str) uses /fs:rw, /io/stderr:wo {
+    libPacked = true
+    bundleIndexed = false
+    bundleCount = 0
+    bundleOverflow = false
     let start = filled
     readSource(file)
     let end = filled
@@ -380,7 +414,7 @@ func packList(file: str) uses /fs:rw, /io/stderr:wo {
     filled = start
     // Runtime files occur before the grammar in native.libs. Walk the
     // completed bundle so every source sees the same parser table.
-    let data = library[0..libSize]
+    let data = libBytes()
     let table = resource(data, "grammar/kuda.gtsv3raw")
     if table.len == 0 {
         problem("missing generated grammar")
@@ -406,7 +440,75 @@ func packList(file: str) uses /fs:rw, /io/stderr:wo {
     }
 }
 
+func indexBundle(data: []u8) {
+    bundleCount = 0
+    bundleOverflow = false
+    var p: usize = 0
+    while p < data.len {
+        let n = dataSize(data, p)
+        p += 4
+        if n > data.len - p {
+            problem("invalid resource name")
+        }
+        let nameOff = p
+        let name = data[p..p + n].as_str()
+        p += n
+        let m = dataSize(data, p)
+        p += 4
+        if m > data.len - p {
+            problem("invalid resource length")
+        }
+        let dataOff = p
+        if bundleCount < bundleEntries.len {
+            var groupLen: usize = 0
+            for i in 0..n {
+                if data[nameOff + i] == ByteEqual {
+                    groupLen = i
+                    break
+                }
+            }
+            bundleEntries[bundleCount] = BundleEntry.{ nameOff: nameOff, nameLen: n, groupLen: groupLen, dataOff: dataOff, dataLen: m, isKd: suffix(name, ".kd") }
+            bundleCount += 1
+        } else {
+            bundleOverflow = true
+        }
+        p += m
+    }
+    bundleIndexed = true
+    bundleIndexedLen = data.len
+    bundleIndexedPacked = libPacked
+}
+
+func ensureBundleIndex(data: []u8) {
+    if !bundleIndexed || bundleIndexedLen != data.len || bundleIndexedPacked != libPacked {
+        indexBundle(data)
+    }
+}
+
+func isLibData(data: []u8) -> bool {
+    if data.len == 0 || data.len != libSize {
+        return false
+    }
+    let cur = libBytes()
+    if cur.len != data.len {
+        return false
+    }
+    return (&data[0]) as usize == (&cur[0]) as usize
+}
+
 func resource(data: []u8, path: str) -> []u8 {
+    if isLibData(data) {
+        ensureBundleIndex(data)
+        if !bundleOverflow {
+            for i in 0..bundleCount {
+                let e = bundleEntries[i]
+                if e.nameLen == path.len && data[e.nameOff..e.nameOff + e.nameLen].as_str() == path {
+                    return data[e.dataOff..e.dataOff + e.dataLen]
+                }
+            }
+            return data[0..0]
+        }
+    }
     var p: usize = 0
     while p < data.len {
         let n = dataSize(data, p)
@@ -440,20 +542,33 @@ func dataSize(data: []u8, p: usize) -> usize {
     return n
 }
 
-func unpack(request: str) {
+func copyBundleSource(data: []u8, dataOff: usize, m: usize, name: str) {
+    let start = filled
+    if m > storage.len - filled {
+        full(pos, storage.len, "bytes of source in all packages")
+    }
+    let dst = storage[filled..filled + m]
+    let src = data[dataOff..dataOff + m]
+    for i in 0..m {
+        dst[i] = src[i]
+    }
+    filled += m
+    registerUnit(name, start, filled, true)
+}
+
+func unpackScan(data: []u8, request: str) {
     var p: usize = 0
-    while p < libSize {
-        let n = dataSize(library[0..libSize], p)
+    while p < data.len {
+        let n = dataSize(data, p)
         p += 4
-        if n > libSize - p {
+        if n > data.len - p {
             problem("invalid library name")
         }
-        let name = library[p..p + n].as_str()
+        let name = data[p..p + n].as_str()
         p += n
-        let m = dataSize(library[0..libSize], p)
+        let m = dataSize(data, p)
         p += 4
-        let start = filled
-        if m > libSize - p {
+        if m > data.len - p {
             problem("invalid library length")
         }
         if !suffix(name, ".kd") {
@@ -472,15 +587,28 @@ func unpack(request: str) {
             p += m
             continue
         }
-        if m > storage.len - filled {
-            full(pos, storage.len, "bytes of source in all packages")
-        }
-        for i in 0..m {
-            storage[filled + i] = library[p + i]
-        }
-        filled += m
-        registerUnit(name, start, filled, true)
+        copyBundleSource(data, p, m, name)
         p += m
+    }
+}
+
+func unpack(request: str) {
+    let data = libBytes()
+    ensureBundleIndex(data)
+    if bundleOverflow {
+        unpackScan(data, request)
+    } else {
+        for idx in 0..bundleCount {
+            let e = bundleEntries[idx]
+            if !e.isKd || e.groupLen != request.len {
+                continue
+            }
+            if request.len > 0 && data[e.nameOff..e.nameOff + e.groupLen].as_str() != request {
+                continue
+            }
+            let name = data[e.nameOff..e.nameOff + e.nameLen].as_str()
+            copyBundleSource(data, e.dataOff, e.dataLen, name)
+        }
     }
     if systemNS == 0 {
         problem("missing runtime sources")
@@ -694,7 +822,7 @@ func importPath() -> str {
         }
     } else {
         appendText(ident())
-        while take(".") {
+        while takeSym(SymDot) {
             appendByte(47)
             appendText(ident())
         }
@@ -723,7 +851,7 @@ func resolveImport(u: usize) uses /fs:rw {
     }
     let name = str.slice(path, leaf, path.len)
     var alias = name
-    if take("as") {
+    if takeSym(SymAs) {
         alias = ident()
     }
     // Duplicate bindings are local to this file, independent of path lookup.
@@ -917,10 +1045,10 @@ func resolve() uses /fs:rw {
     var u: usize = 1
     while u <= unitCount {
         pos = first[u]
-        while take("import") {
-            if take("(") {
-                while !take(")") {
-                    if take(";") || take(",") {
+        while takeSym(SymImport) {
+            if takeSym(SymLParen) {
+                while !takeSym(SymRParen) {
+                    if takeSym(SymSemi) || takeSym(SymComma) {
                         continue
                     }
                     resolveImport(u)
@@ -928,7 +1056,7 @@ func resolve() uses /fs:rw {
             } else {
                 resolveImport(u)
             }
-            take(";")
+            takeSym(SymSemi)
         }
         first[u] = pos
         loadDeriveCodecs(u)
