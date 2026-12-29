@@ -3489,7 +3489,7 @@ The following libraries load when imported. Both `import std.wire` and
 - `std.cbor`, `std.collections`, `std.core`, `std.csv`, `std.decimal`, `std.http`, `std.json`
 - `std.https`, `std.tls`, `std.x509`, and the packages below them: `std.aead`,
   `std.bigmod`, `std.ec`, `std.rsa`, `std.sha512`, `std.x25519`
-- `std.flate`, `std.tar`
+- `std.flate`, `std.fs`, `std.tar`
 - `std.math`, `std.math3d`, `std.path`, `std.plan9`, `std.pqc`, `std.sci`
 - `std.space`, `std.task`, `std.time`, `std.toml`, `std.wire`, `std.xml`
 - `x.media`, `x.netplay`, `x.scene3d`, `x.slides`, `x.textlayout`, `x.web`
@@ -3562,6 +3562,20 @@ for pieces. `std.tar` refuses paths and links that leave the archive. It cannot
 know what is on the disk, so make the links after all files, and create each file
 as a new one. On one Intel Core Ultra 9 285 host `std.flate` unpacks source code
 at 290 to 390 MiB/s, depending on the load, as fast as `gzip -d`.
+
+`std.fs` adds zero-alloc filesystem helpers on top of the runtime primitives:
+`DirIter` (`DirStart`/`DirNext` over `fs.list` `linux_dirent64` records,
+skipping `.` and `..`), `CopyFile`, `CopyExecutable` (`0755`), `CopyTree`
+(bounded depth `<= 16`, preserving symlinks; fails with `ENOSPC` if a single
+directory exceeds 16 KiB of entries), `RemoveAll` (bounded post-order delete),
+and streaming `Sha256File`. Importing `std.fs` binds `fs`, so callers that also
+call builtin `fs.*` should write `import std.fs as stdfs`. The runtime also
+exposes `fs.rmdir`, `fs.chmod`, `fs.symlink`, `fs.readlink`, and
+`clock.sleep_ms` (`EINTR`-safe `nanosleep`) on Linux (x86-64 and arm64) and
+macOS (`libSystem`). `std.https` adds `Client.status`, `Do`, and `DoFrom` for
+custom HTTP methods, validated extra headers, request bodies,
+`301`/`302`/`303`/`307`/`308` redirects, and non-200 status inspection while
+keeping `Get` and `GetFrom` unchanged.
 
 `std.pqc` has SHA3-256, SHAKE256 and the reductions and transforms of ML-KEM.
 One thing is different from the Go-based toolchain: `@constant_time` has no
@@ -4225,8 +4239,9 @@ rings, and the build prints a note.
   close cut short does not reach that connection. A write that is complete
   when the close overtakes it reports its bytes. A call that begins while
   another task closes the descriptor fails with error 9, and a call on the
-  next descriptor that gets the number does not. All of this holds with rings
-  and without them, for descriptors below 1,048,576.
+  next descriptor that gets the number does not. This holds for all descriptor
+  numbers, with rings and without them. A call to `net.shutdown` holds a
+  descriptor lease until the system call returns.
 - After a program ends, the kernel needs some milliseconds to free its ports.
   `net.listen` therefore tries for 100 ms before it reports error 98 (address
   in use).
@@ -4274,12 +4289,11 @@ ls -l /proc/<pid>/fd | grep io_uring
 - `net.poll` still takes at most 256 descriptors, and a program that uses it
   for its connections gains little. Write one task for each connection.
 - A task that computes without waiting keeps its thread, as before.
-- A descriptor of 1,048,576 or above has no guard against its number's next
-  use: a call on it that began before a close can go on with the next
-  connection that gets the number. The kernel gives out such numbers only if
-  `fs.nr_open` is above its default.
-- Close each descriptor once. A second `net.close` of a descriptor below
-  1,048,576 while the first one runs returns at once.
+- The process limit on open files also limits the total number of entries
+  a worker can pass to `ppoll`, including its ring and wakeup descriptor.
+  If the set exceeds the limit, the waiting calls return error 22.
+- Close each descriptor once. A second `net.close` while the first one
+  holds the descriptor returns at once.
 
 To test programs built with the flag, run this suite. It compares each program
 without the flag, with rings, and with rings that the kernel refuses. The

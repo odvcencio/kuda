@@ -65,6 +65,8 @@ struct Client {
     part: Part,
     // Bytes that are left of the body or of the chunk.
     rest: u64,
+    // HTTP status code of the latest response.
+    status: u16,
     // Nanoseconds for the name lookups and connections, and for the handshakes.
     dialNs: u64,
     handshakeNs: u64,
@@ -776,33 +778,157 @@ func dial(c: &mut Client, address: str) -> void ! (HttpErr | tls.TlsErr | Errno)
 }
 
 struct Request {
-    b: [4600]u8,
+    b: [8192]u8,
     n: usize,
 }
 
-func put(r: &mut Request, data: []u8) {
+func tryPut(r: &mut Request, data: []u8) -> bool {
+    if data.len > r.b.len - r.n {
+        return false
+    }
     for x in data {
         r.b[r.n] = x
         r.n += 1
     }
+    return true
 }
 
-func request(c: &mut Client) -> void ! (tls.TlsErr | Errno) uses /net:rw, /clock:ro {
-    var r: Request
-    put(&mut r, b"GET ")
-    if c.path == c.urlSize {
-        put(&mut r, b"/")
+func validMethod(method: []u8) -> bool {
+    if method.len == 0 {
+        return false
     }
-    put(&mut r, c.url[c.path..c.urlSize])
-    put(&mut r, b" HTTP/1.1\r\nHost: ")
+    for x in method {
+        let alpha = (x >= 65 && x <= 90) || (x >= 97 && x <= 122)
+        let digit = x >= 48 && x <= 57
+        let sym = x == 33 || x == 35 || x == 36 || x == 37 || x == 38 || x == 39 || x == 42 || x == 43 || x == 45 || x == 46 || x == 94 || x == 95 || x == 96 || x == 124 || x == 126
+        if !alpha && !digit && !sym {
+            return false
+        }
+    }
+    return true
+}
+
+func methodWantsLength(method: []u8) -> bool {
+    return same(method, b"POST") || same(method, b"PUT") || same(method, b"PATCH")
+}
+
+func hasAcceptHeader(extra: []u8) -> bool {
+    var pos: usize = 0
+    while pos < extra.len {
+        var end = pos
+        while end < extra.len && extra[end] != 10 {
+            end += 1
+        }
+        let line = extra[pos..end]
+        if startsWith(line, b"accept:") {
+            return true
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+func validateExtraHeaders(extra: []u8) -> bool {
+    if extra.len == 0 {
+        return true
+    }
+    var pos: usize = 0
+    while pos < extra.len {
+        var end = pos
+        while end < extra.len && extra[end] != 13 && extra[end] != 10 {
+            end += 1
+        }
+        // Reject bare CR or bare LF.
+        if end < extra.len {
+            if extra[end] == 10 || end + 1 >= extra.len || extra[end + 1] != 10 {
+                return false
+            }
+        }
+        let row = extra[pos..end]
+        if row.len == 0 {
+            return false
+        }
+        var colon: usize = 0
+        while colon < row.len && row[colon] != 58 {
+            colon += 1
+        }
+        if colon == row.len || !fieldName(row[0..colon]) {
+            return false
+        }
+        pos = end
+        if pos < extra.len {
+            pos += 2
+        }
+    }
+    return true
+}
+
+func appendExtraHeaders(r: &mut Request, extra: []u8) -> bool {
+    if extra.len == 0 {
+        return true
+    }
+    if !validateExtraHeaders(extra) {
+        return false
+    }
+    if !tryPut(r, extra) {
+        return false
+    }
+    if extra.len < 2 || extra[extra.len - 2] != 13 || extra[extra.len - 1] != 10 {
+        if !tryPut(r, b"\r\n") {
+            return false
+        }
+    }
+    return true
+}
+
+func requestWith(c: &mut Client, method: []u8, extra_headers: []u8, req_body: []u8) -> void ! (HttpErr | tls.TlsErr | Errno) uses /net:rw, /clock:ro {
+    if !validMethod(method) {
+        fail HttpErr.Head
+    }
+    var r: Request
+    if !tryPut(&mut r, method) || !tryPut(&mut r, b" ") {
+        fail HttpErr.Head
+    }
+    if c.path == c.urlSize {
+        if !tryPut(&mut r, b"/") {
+            fail HttpErr.Head
+        }
+    }
+    if !tryPut(&mut r, c.url[c.path..c.urlSize]) || !tryPut(&mut r, b" HTTP/1.1\r\nHost: ") {
+        fail HttpErr.Head
+    }
     // The port belongs to the Host field unless it is the usual one.
     if c.port == 443 {
-        put(&mut r, c.url[c.host..c.hostEnd])
+        if !tryPut(&mut r, c.url[c.host..c.hostEnd]) {
+            fail HttpErr.Head
+        }
     } else {
-        put(&mut r, c.url[c.host..c.path])
+        if !tryPut(&mut r, c.url[c.host..c.path]) {
+            fail HttpErr.Head
+        }
     }
-    put(&mut r, b"\r\nUser-Agent: kuda\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    if !tryPut(&mut r, b"\r\nUser-Agent: kuda\r\nAccept-Encoding: identity\r\nConnection: close\r\n") {
+        fail HttpErr.Head
+    }
+    if !hasAcceptHeader(extra_headers) {
+        if !tryPut(&mut r, b"Accept: */*\r\n") {
+            fail HttpErr.Head
+        }
+    }
+    if req_body.len > 0 || methodWantsLength(method) {
+        var lenBuf: [24]u8
+        let lenEnd = decimal(req_body.len, lenBuf[..], 0)
+        if !tryPut(&mut r, b"Content-Length: ") || !tryPut(&mut r, lenBuf[0..lenEnd]) || !tryPut(&mut r, b"\r\n") {
+            fail HttpErr.Head
+        }
+    }
+    if !appendExtraHeaders(&mut r, extra_headers) || !tryPut(&mut r, b"\r\n") {
+        fail HttpErr.Head
+    }
     tls.Write(&mut c.conn, c.fd, r.b[0..r.n])?
+    if req_body.len > 0 {
+        tls.Write(&mut c.conn, c.fd, req_body)?
+    }
 }
 
 // ── The head of the answer ───────────────────────────────────────────────────
@@ -967,12 +1093,18 @@ func hangUp(c: &mut Client) uses /net:rw, /clock:ro {
     }
 }
 
-func open(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+func openDo(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8, roots: []u8, address: str) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    if !validMethod(method) || !validateExtraHeaders(extra_headers) {
+        fail HttpErr.Head
+    }
     if !setUrl(c, url) {
         fail HttpErr.Url
     }
+    c.status = 0
     c.dialNs = 0
     c.handshakeNs = 0
+    var curMethod = method
+    var curBody = req_body
     for hop in 0..MAX_REDIRECTS + 1 {
         let start = clock.mono_ns()
         dial(c, address)?
@@ -980,31 +1112,72 @@ func open(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (Http
         tls.Connect(&mut c.conn, c.fd, c.url[c.host..c.hostEnd], roots, PATIENCE)?
         c.dialNs += connected - start
         c.handshakeNs += clock.mono_ns() - connected
-        request(c)?
+        requestWith(c, curMethod, extra_headers, curBody)?
         let body = readHead(c)?
         let h = parseHead(c, body)?
         c.at = body
-        if h.status == 200 {
-            c.part = Part.UntilEnd
-            if h.chunked {
-                c.part = Part.Chunks
-                c.rest = 0
-            } else if h.hasLength {
-                c.part = Part.Length
-                c.rest = h.length
-            }
-            return h.length as usize
-        }
+        c.status = h.status
         let moved = h.status == 301 || h.status == 302 || h.status == 303 || h.status == 307 || h.status == 308
-        if !moved {
-            fail HttpErr.Status(h.status)
+        if moved {
+            if hop == MAX_REDIRECTS || !follow(c, &h) {
+                fail HttpErr.Redirect
+            }
+            if h.status == 303 {
+                curMethod = b"GET"
+                curBody = b""
+            }
+            hangUp(c)
+            continue
         }
-        if hop == MAX_REDIRECTS || !follow(c, &h) {
-            fail HttpErr.Redirect
+        if same(curMethod, b"HEAD") || h.status == 204 || h.status == 304 || (h.hasLength && h.length == 0) {
+            c.part = Part.Done
+            c.rest = 0
+        } else if h.chunked {
+            c.part = Part.Chunks
+            c.rest = 0
+        } else if h.hasLength {
+            c.part = Part.Length
+            c.rest = h.length
+        } else {
+            c.part = Part.UntilEnd
+            c.rest = 0
         }
-        hangUp(c)
+        return h.status
     }
     fail HttpErr.Redirect
+}
+
+func open(c: &mut Client, url: []u8, roots: []u8, address: str) -> usize ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    let status = openDo(c, b"GET", url, b"", b"", roots, address)?
+    if status != 200 {
+        fail HttpErr.Status(status)
+    }
+    if c.part == Part.Length {
+        return c.rest as usize
+    }
+    return 0
+}
+
+// DoFrom sends a custom HTTPS request using the caller's trust store and
+// optional address override. It returns the HTTP status code without failing
+// on non-200 responses so callers can inspect the status and read the body.
+func DoFrom(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8, roots: []u8, address: str) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    hangUp(c)
+    c.part = Part.Closed
+    let r = openDo(c, method, url, extra_headers, req_body, roots, address)
+    if r.err != 0 {
+        hangUp(c)
+        c.part = Part.Closed
+    }
+    return r
+}
+
+// Do sends a custom HTTPS request verified against the system trust store and
+// returns the HTTP status code without failing on non-200 responses.
+func Do(c: &mut Client, method: []u8, url: []u8, extra_headers: []u8, req_body: []u8) -> u16 ! (HttpErr | tls.TlsErr | x509.CertErr | x509.StoreErr | Errno) uses /net:rw, /fs:ro, /clock:ro {
+    let roots = x509.SystemRoots()?
+    defer fs.munmap(roots)
+    return DoFrom(c, method, url, extra_headers, req_body, roots, "")?
 }
 
 // GetFrom is Get with a trust store and a server of the caller. `roots` holds
