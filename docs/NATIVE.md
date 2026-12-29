@@ -765,6 +765,28 @@ and deepest stack, calls, checks, loops and the system calls that it can reach.
 function. See
 [See what each function costs](../kudac/standalone/README.md#see-what-each-function-costs).
 
+Run `kuda facts --schema .` in an application directory to inspect the
+sources, records and functions the compiler sees. It prints JSON and writes
+no files. Use `--all` to include otherwise unused root functions. The
+`--fn` and `--lens` options are incompatible with `--schema`.
+
+The `kuda-schema-1` report identifies the target platform and contains
+three arrays. `sources` lists loaded application and dependency files by
+package, basename and, when available, manifest module. It excludes
+compiler-bundled sources. `records` lists resolved record layouts including
+instantiated generic records. Each field has a type, an optional flag, and
+a flag for an explicit default. A type with no display name is null.
+`functions` lists compiled functions and their declared `uses` rows. Use
+these rows for documentation and code generation. The compiler still
+checks capabilities separately. Names use the native compiler's type
+spelling, so aliases such as `usize` appear as their underlying types.
+
+Declaration lines start at one and byte offsets start at zero. Use the
+package together with the file name to distinguish modules. The source
+list reflects the package loader. A loaded file can contain functions
+that the executable never calls. `kuda pkg` checks the broader manifest
+graph, including dependencies the program does not import.
+
 It can also make a Linux program that records a run and repeats it.
 With `build --tape`, the program writes the result of each system call to the
 file in `KUDA_RECORD`, and later runs from the file in `KUDA_REPLAY` with the
