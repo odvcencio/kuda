@@ -1,0 +1,432 @@
+#!/usr/bin/env -S kuda run
+
+// `kuda cell-run`. Supply the standalone compiler. Each case builds a small
+// program with --seal and starts it in the sandbox. Some cases use unshare,
+// nsenter or bwrap to look at the sandbox from outside or to take a feature
+// of the kernel away. A tool that is missing gives a SKIP line.
+var pool: [1048576]u8
+
+var used: usize
+
+var image: [262144]u8
+
+var output: [16384]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var failures: i32
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(name: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(path(name), data)
+    return res.err == 0 && res.val == data.len
+}
+
+func holds(name: str, want: str) -> bool uses /fs:ro {
+    arena files(4096) {
+        let data = fs.read_file(files, path(name)) ?? b"(no such file)"
+        return data.as_str() == want
+    }
+    return false
+}
+
+func report(name: str, ok: bool) uses /io/stdout:wo {
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failures += 1
+    println("FAIL {}, last output [{}]", name, text())
+}
+
+// $0 is the compiler. The script starts in the folder of the test.
+func shell(script: str) -> i32 uses /proc:exec {
+    let args: [5]str = ["-c", cat("cd \"$1\" && { ", cat(script, "\n}")), compiler, folder, ""]
+    return run("/bin/sh", args[0..4])
+}
+
+func cell(args: str) -> i32 uses /proc:exec {
+    return shell(cat("\"$0\" cell-run ", args))
+}
+
+func gives(status: i32, wanted: i32, want: str) -> bool {
+    return status == wanted && text() == want
+}
+
+func build(name: str, source: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
+    if !save(cat(name, ".kd"), source.bytes()) {
+        println("FAIL saving {}", name)
+        failures += 1
+        return false
+    }
+    var args: [8]str = ["-i", "PATH=", compiler, "build", "-o", path(name), path(cat(name, ".kd")), option]
+    var n: usize = 8
+    if option == "" {
+        n = 7
+    }
+    if run("/usr/bin/env", args[0..n]) == 0 {
+        return true
+    }
+    println("FAIL building {}: {}", name, text())
+    failures += 1
+    return false
+}
+
+func has(tool: str) -> bool uses /proc:exec {
+    return shell(cat("command -v ", cat(tool, " >/dev/null"))) == 0
+}
+
+// Copy a program and replace the one place that holds old. Both texts have
+// the same length.
+func edit(name: str, copy: str, old: str, new: str) -> bool uses /fs:rw {
+    let file = fs.open_ro(path(name))
+    if file.err != 0 {
+        return false
+    }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(file.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    fs.close(file.val)
+    var count: usize = 0
+    if n == image.len || n < old.len || old.len != new.len {
+        return false
+    }
+    for i in 0..n - old.len + 1 {
+        if image[i..i + old.len].as_str() == old {
+            for j in 0..new.len {
+                image[i + j] = new[j]
+            }
+            count += 1
+        }
+    }
+    fs.unlink(path(copy))
+    let made = fs.create_executable(path(copy), image[0..n])
+    return made.err == 0 && count == 1
+}
+
+// Prints one line for each argument: + writes a file, / after a name lists a
+// folder, and any other name reads a file.
+func filesSource(name: str, row: str) -> str {
+    let write = """
+                let made = fs.write_file(str.slice(name, 1, name.len), b"new")
+                println("{} {}", name, made.err)
+        """
+    var body = "println(\"cannot write\")"
+    if row == "/fs:rw" {
+        body = write
+    }
+    let head = cat("pkg ", cat(name, cat("\nfunc main() -> i32 uses ", cat(row, ", /io/stdout:wo {"))))
+    let first = """
+
+            var data: [4096]u8
+            for i in 1..os.argc() {
+                let name = os.argv(i)
+                if name.starts_with("+") {
+        """
+    let rest = """
+
+                } else if name.ends_with("/") {
+                    let list = fs.list(name, data)
+                    println("{} {}", name, list.err)
+                } else {
+                    arena files(4096) {
+                        let got = fs.read_file(files, name)
+                        if got.err == 0 { println("{} [{}]", name, got.val.as_str()) } else { println("{} {} {}", name, got.err, fs.exists(name)) }
+                    }
+                }
+            }
+            return 0
+        }
+        """
+    return cat(cat(head, first), cat(body, rest))
+}
+
+func prepare() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
+    if shell("mkdir -p in/deep out other && printf inside > in/a && printf deep > in/deep/b && printf secret > other/c && ln -s ../other/c in/link && ln -s in alias") != 0 {
+        println("FAIL preparing the folders: {}", text())
+        return false
+    }
+    let hello = "pkg hello\nfunc main() uses /io/stdout:wo { println(\"hello {}\", os.pid()) }\n"
+    return build("hello", hello, "--seal") && build("reader", filesSource("reader", "/fs:ro"), "--seal") && build("writer", filesSource("writer", "/fs:rw"), "--seal")
+}
+
+// False on a kernel that cannot run the sandbox. The command must say so.
+func supported() -> bool uses /proc:exec, /io/stdout:wo {
+    let status = cell("./hello")
+    if status != 71 {
+        return true
+    }
+    let clear = str.contains(text(), "lacks Landlock") || str.contains(text(), "cannot make namespaces")
+    report("a kernel without the features is an error", clear && !str.contains(text(), "hello"))
+    println("SKIP the sandbox itself: {}", text())
+    return false
+}
+
+func fileCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    // Nothing without a folder. Error 2 and false: the program does not even
+    // learn that the file exists.
+    report("without a folder no file of the host exists", gives(cell("./reader /etc/hostname other/c in/a"), 0, "/etc/hostname 2 false\nother/c 2 false\nin/a 2 false\n"))
+    let source = "pkg closed\nfunc main() -> i32 { return 0 }\n"
+    // The old root would be on top of the new one, where this path enters it.
+    report("no way back to the root of the host", gives(cell("./reader /../etc/hostname /../../proc/version"), 0, "/../etc/hostname 2 false\n/../../proc/version 2 false\n"))
+    if build("closed", source, "--seal") {
+        report("a program without /fs gets no folder", gives(cell("--ro in ./closed"), 2, "cell-run: refused --ro in: main of ./closed declares no /fs permission\n"))
+        // The code of the reader with a record that has no /fs row: what a
+        // program without the permission would see if it tried.
+        report("a program without /fs cannot open /etc/hostname", edit("reader", "nofs", "\"/fs:ro\"", "\"/xx:ro\"") && gives(cell("./nofs /etc/hostname"), 0, "/etc/hostname 2 false\n") && cell("--ro in ./nofs in/a") == 2)
+        report("the same program outside the sandbox can", shell("./nofs /etc/hostname") == 0 && text().starts_with("/etc/hostname ["))
+    }
+    report("the program can read its own file", cell("./reader ./reader") == 0 && text() == "./reader 28 true\n")
+    report("--ro shows a folder and what is in it", gives(cell("--ro in ./reader in/a in/deep/b in/"), 0, "in/a [inside]\nin/deep/b [deep]\nin/ 0\n"))
+    report("--ro shows nothing outside", gives(cell("--ro in ./reader other/c /etc/hostname in/link in/../other/c"), 0, "other/c 2 false\n/etc/hostname 2 false\nin/link 2 false\nin/../other/c 2 false\n"))
+    report("--ro refuses to write", gives(cell("--ro in ./writer +in/new +in/a +new in/a"), 0, "+in/new 30\n+in/a 30\n+new 30\nin/a [inside]\n") && holds("in/a", "inside") && !fs.exists(path("in/new")))
+    report("--rw writes in its folder and not outside", gives(cell("--rw out --ro in ./writer +out/new out/new +in/new +other/new +/tmp/cell-new"), 0, "+out/new 0\nout/new [new]\n+in/new 30\n+other/new 2\n+/tmp/cell-new 2\n") && holds("out/new", "new") && !fs.exists(path("other/new")))
+    report("--rw is refused before the start", gives(cell("--rw out ./reader in/a"), 2, "cell-run: refused --rw out: main of ./reader does not declare /fs:rw\n"))
+    // The mounts hide the folder of the host. Error 13 comes from Landlock.
+    report("Landlock refuses to list the root", gives(cell("./reader /"), 0, "/ 13\n"))
+    report("a writable folder inside a read-only one", gives(cell("--rw in/deep --ro in ./writer +in/new +in/deep/new in/a"), 0, "+in/new 30\n+in/deep/new 0\nin/a [inside]\n"))
+    report("a read-only folder inside a writable one", gives(cell("--rw in --ro in/deep ./writer +in/new +in/deep/other in/deep/b"), 0, "+in/new 0\n+in/deep/other 30\nin/deep/b [deep]\n"))
+    report("a folder keeps the name that the user gave", gives(cell("--ro alias ./reader alias/a in/a"), 0, "alias/a [inside]\nin/a 2 false\n"))
+    report("a path with .. and .", gives(cell("--ro in/../in/./deep/ ./reader in/deep/b"), 0, "in/deep/b [deep]\n"))
+    report("the program cannot change its own file", shell("cp writer out/app && \"$0\" cell-run --rw out out/app +out/app && cmp writer out/app") == 0 && text() == "+out/app 30\n")
+    report("a folder that is not there", gives(cell("--ro nothing ./reader in/a"), 2, "cell-run: nothing is not a folder that this user can open\n"))
+    report("a file is no folder", gives(cell("--ro in/a ./reader in/a"), 2, "cell-run: in/a is not a folder that this user can open\n"))
+    report("the root and /proc are refused", gives(cell("--ro / ./reader"), 2, "cell-run: cannot give the program /: name a folder below / and outside /proc\n") && cell("--ro /proc/self ./reader") == 2)
+    report("a folder named twice", gives(cell("--ro in --rw ./in ./writer"), 2, "cell-run: the folder ./in is named twice\n"))
+}
+
+func recordCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let source = "pkg app\nfunc main() uses /io/stdout:wo { println(\"started\") }\n"
+    let refusal = "cell-run: ./app holds no seal, so its permissions are not known: build it with kuda build --seal\n"
+    if !build("app", source, "--seal") {
+        return
+    }
+    report("a sealed program starts", gives(cell("./app"), 0, "started\n"))
+    report("a copy keeps its record", gives(shell("cp app moved && rm -f moved.seal.json && \"$0\" cell-run ./moved"), 0, "started\n"))
+    // The file beside the program is for people. A false one has no effect.
+    report("the file beside the program is not read", shell("sed 's#/io/stdout:wo#/fs:rw#' app.seal.json > new && mv new app.seal.json && \"$0\" cell-run --rw out ./app") == 2 && str.contains(text(), "does not declare /fs:rw"))
+    if build("app", source, "") {
+        report("a rebuild without --seal leaves the old .seal.json", fs.exists(path("app.seal.json")))
+        report("and the new program is refused", gives(cell("./app"), 2, refusal))
+        report("--allow-weaker does not change that", gives(cell("--allow-weaker ./app"), 2, refusal))
+    }
+    if build("app", source, "--seal") {
+        report("a program that lost its last byte is refused", shell("head -c -1 app > cut && chmod +x cut && \"$0\" cell-run ./cut") == 2 && !str.contains(text(), "started"))
+        report("a program with bytes added is refused", shell("{ cat app; echo; } > long && chmod +x long && \"$0\" cell-run ./long") == 2 && !str.contains(text(), "started"))
+        report("a record of another form is refused", edit("app", "form", "kuda-seal-1", "kuda-seal-9") && gives(cell("./form"), 2, "cell-run: the seal in ./form has a form that this compiler does not know\n"))
+    }
+    // The compiler holds the words of the record as text.
+    report("the compiler itself has no seal", shell("\"$0\" cell-run \"$0\"") == 2 && str.contains(text(), "holds no seal"))
+    report("a source file is refused with advice", cell("app.kd") == 2 && str.contains(text(), "kuda build --seal -o app app.kd\n"))
+    report("a missing program", gives(cell("./nothing"), 2, "cell-run: cannot read ./nothing (error 2)\n"))
+}
+
+func processCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    report("the program is process 2", gives(cell("./hello"), 0, "hello 2\n"))
+    let source = """
+        pkg ends
+        func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+            println("out {} {} {}", os.argc(), os.argv(0), os.argv(os.argc() - 1))
+            eprintln("err")
+            return 7
+        }
+        """
+    if build("ends", source, "--seal") {
+        report("output, arguments and status pass through", gives(cell("./ends a --ro 2>err"), 7, "out 3 ./ends --ro\n") && holds("err", "err\n"))
+        report("-- before the arguments is left out", gives(cell("./ends -- --help 2>/dev/null"), 7, "out 2 ./ends --help\n"))
+    }
+    if save("mute.kd", b"pkg mute\nfunc main() uses /io/stdout:wo { println(\"hello\") }\n") {
+        report("a call outside the seal ends the program with a message", shell("\"$0\" build --seal --seal-deny=write -o mute mute.kd && \"$0\" cell-run ./mute") == 159 && text() == "cell-run: the kernel ended ./mute: it made a system call that its seal does not allow\n")
+    }
+    if build("check", "pkg check\nfunc main() -> i32 {\n    let xs: [2]i32 = [1, 2]\n    return xs[os.argc() + 1]\n}\n", "--seal") {
+        report("a failed check prints its cause", cell("./check") == 70 && str.contains(text(), "check.kd:4: index out of range\n"))
+    }
+    let spin = """
+        pkg spin
+        func main() uses /io/stdout:wo, /clock:ro {
+            let end = clock.mono_ns() + 20000000000
+            while clock.mono_ns() < end { println("y") }
+        }
+        """
+    if !build("spin", spin, "--seal") {
+        return
+    }
+    report("a closed output ends the program", gives(shell("{ \"$0\" cell-run ./spin; echo $? > status; } | head -n 1; cat status"), 0, "y\n141\n"))
+    // The second child of cell-run is the program.
+    let start = "\"$0\" cell-run ./spin > /dev/null & cell=$!; app=; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; app=$(cat /proc/$cell/task/$cell/children 2>/dev/null | cut -d' ' -f2); [ -n \"$app\" ] && [ \"$(cat /proc/$app/comm)\" = spin ] && break; done; "
+    if shell(cat(start, "echo \"$app\"; kill $cell")) != 0 || outputSize < 2 {
+        println("SKIP a view from outside: this kernel does not list child processes")
+        return
+    }
+    report("a signal that ends the program", shell(cat(start, "kill -TERM $app; wait $cell")) == 143 && text() == "cell-run: signal 15 ended ./spin\n")
+    report("the program ends with cell-run", gives(shell(cat(start, "kill -KILL $cell; sleep 0.3; kill -0 $app 2>/dev/null; echo $?")), 0, "1\n"))
+    report("each namespace is new", gives(shell(cat(start, "for n in user mnt pid ipc uts net; do a=$(readlink /proc/$app/ns/$n); b=$(readlink /proc/$$/ns/$n); [ -n \"$a\" ] && [ -n \"$b\" ] && [ $a != $b ] && echo $n; done; kill $cell")), 0, "user\nmnt\npid\nipc\nuts\nnet\n"))
+    // Field 6 of stat is the session. In the session of cell-run, the terminal
+    // of the host would be the controlling terminal of the program.
+    report("the program has a session of its own", gives(shell(cat(start, "a=$(cut -d' ' -f6 /proc/$app/stat); b=$(cut -d' ' -f6 /proc/$cell/stat); [ \"$a\" = \"$app\" ] && [ \"$a\" != \"$b\" ] && echo own; kill $cell")), 0, "own\n"))
+    let look = cat(start, "grep -E '^(CapPrm|CapEff|CapAmb|NoNewPrivs|Seccomp):' /proc/$app/status | tr -d '\\t'; kill $cell")
+    let locked = "CapPrm:0000000000000000\nCapEff:0000000000000000\nCapAmb:0000000000000000\nNoNewPrivs:1\nSeccomp:2\n"
+    report("the program has no capability", gives(shell(look), 0, locked))
+    // A program of root gets its capabilities back at its start, unless
+    // cell-run gave them up before.
+    if !save("look.sh", look.bytes()) || shell("unshare -Ur true") != 0 {
+        println("SKIP a program of root: no unshare")
+    } else {
+        report("the program of a root user has none either", gives(shell("unshare -Ur sh -c '[ $(id -u) = 0 ] && . ./look.sh' \"$0\""), 0, locked))
+    }
+    if has("nsenter") {
+        report("a process of the host has no number in the sandbox", gives(shell(cat(start, "kill -0 $$ && echo here; nsenter --preserve-credentials -U -p -t $app /bin/sh -c 'kill -0 '$$ 2>/dev/null || echo none; kill $cell")), 0, "here\nnone\n"))
+    } else {
+        println("SKIP a signal to a process of the host: no nsenter")
+    }
+}
+
+func inputCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let source = "pkg open\nfunc main() uses /env:ro, /io/stdin:ro, /io/stdout:wo {\n    arena input(64) {\n        println(\"[{}] [{}]\", os.env(\"CELL_TEST\") ?? \"unset\", io.read_stdin(input).as_str())\n    }\n}\n"
+    if build("open", source, "--seal") {
+        report("/env and /io/stdin pass the environment and the input", gives(shell("printf typed | CELL_TEST=yes \"$0\" cell-run ./open"), 0, "[yes] [typed]\n"))
+        // The same code with a record that lacks the two rows.
+        report("a program without them gets neither", edit("open", "shut", "\"/env:ro\", \"/io/stdin:ro\"", "\"/xxx:ro\", \"/xx/stdin:ro\"") && gives(shell("printf typed | CELL_TEST=yes \"$0\" cell-run ./shut"), 0, "[unset] []\n") && gives(shell("printf typed | CELL_TEST=yes ./shut"), 0, "[yes] [typed]\n"))
+    }
+    if build("handles", "pkg handles\nfunc main() uses /fs:ro, /io/stdout:wo {\n    var data: [4]u8\n    let got = fs.pread(9, 0, data)\n    println(\"{} {}\", got.err, got.val)\n}\n", "--seal") {
+        report("an open file of the shell does not pass", gives(shell("./handles 9<in/a; \"$0\" cell-run ./handles 9<in/a"), 0, "0 4\n9 0\n"))
+    }
+}
+
+func networkCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let server = """
+        pkg server
+        func main() -> !i32 uses /net/tcp:rw, /net:stat, /io/stdout:wo {
+            let server = net.listen("127.0.0.1:0")?
+            println("{}", net.local_port(server)?)
+            for i in 0..2 {
+                let peer = net.accept_timeout(server, 20000)?
+                let _sent = net.write(peer, b"served")
+                net.close(peer)
+            }
+            return 0
+        }
+        """
+    let client = """
+        pkg client
+        func main() uses /net:rw, /io/stdout:wo {
+            let fd = net.dial(os.argv(1))
+            if fd.err != 0 {
+                println("dial {}", fd.err)
+                return
+            }
+            var data: [16]u8
+            let n = net.read(fd.val, data)
+            if n.err == 0 { println("{}", data[0..n.val].as_str()) }
+            net.close(fd.val)
+        }
+        """
+    if !build("server", server, "") || !build("client", client, "--seal") {
+        return
+    }
+    let start = "./server > port & for i in 1 2 3 4 5 6 7 8 9 10; do [ -s port ] && break; sleep 0.1; done; to=127.0.0.1:$(cat port); "
+    // The code is the same. Only the record differs.
+    let made = edit("client", "offline", "\"/net:rw\"", "\"/xxx:rw\"")
+    report("/net:rw reaches a server of the host, and without /net nothing does", made && gives(shell(cat(start, "\"$0\" cell-run ./client $to; \"$0\" cell-run ./offline $to; ./offline $to; wait")), 0, "served\ndial 101\nserved\n"))
+}
+
+// Take a feature of the kernel away.
+func weakerCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    report("--allow-weaker changes nothing on a complete kernel", gives(cell("--allow-weaker ./hello"), 0, "hello 2\n"))
+    if shell("unshare -Ur true") != 0 {
+        println("SKIP a kernel without user namespaces: no unshare")
+    } else {
+        let limit = "unshare -Ur sh -c 'echo 0 > /proc/sys/user/max_user_namespaces && exec \"$@\"' sh \"$0\" cell-run "
+        report("no user namespaces is an error", gives(shell(cat(limit, "./hello")), 71, "cell-run: this user cannot make namespaces here (error 28); --allow-weaker starts the program without them\n"))
+        let notes = "cell-run: weaker sandbox: no namespaces, so the program sees the processes of this host and the names of its files\ncell-run: weaker sandbox: no network namespace: only the seal keeps the program from the network\n"
+        // Error 13 is Landlock alone.
+        report("--allow-weaker then keeps Landlock and says what is missing", gives(shell(cat(limit, "--allow-weaker --ro in --rw out ./writer in/a +in/x +out/x other/c")), 0, cat(notes, "in/a [inside]\n+in/x 13\n+out/x 0\nother/c 13 true\n")))
+    }
+    // A filter that gives error 38 for calls 444 to 446, as an old kernel does.
+    let filter = b"\x20\x00\x00\x00\x00\x00\x00\x00\x35\x00\x00\x02\xbc\x01\x00\x00\x25\x00\x01\x00\xbe\x01\x00\x00\x06\x00\x00\x00\x26\x00\x05\x00\x06\x00\x00\x00\x00\x00\xff\x7f"
+    let old = "bwrap --bind / / --dev-bind /dev /dev --proc /proc --seccomp 8 "
+    if !save("filter", filter) || shell(cat(old, "true 8<filter")) != 0 {
+        println("SKIP a kernel without Landlock: no bwrap")
+        return
+    }
+    report("no Landlock is an error", gives(shell(cat(old, "\"$0\" cell-run ./hello 8<filter")), 71, "cell-run: this kernel lacks Landlock ABI 3 (Linux 6.2), which limits the files of the program; --allow-weaker starts it anyway\n"))
+    // Without Landlock a seal needs --seal=seccomp or /fs:rw.
+    report("--allow-weaker then keeps the mounts and says what is missing", gives(shell(cat(old, "\"$0\" cell-run --allow-weaker --ro in --rw out ./writer in/a +in/x +out/x other/c 8<filter")), 0, "cell-run: weaker sandbox: no Landlock in this kernel, so no rules for files\nin/a [inside]\n+in/x 30\n+out/x 0\nother/c 2 false\n"))
+}
+
+func usageCases() uses /proc:exec, /io/stdout:wo {
+    let usage = "usage: kuda cell-run [--ro <folder>] [--rw <folder>] [--allow-weaker] <program> [--] [args...]\n"
+    report("no program prints the usage", gives(cell(""), 2, usage))
+    report("a flag without its folder", gives(cell("--ro"), 2, usage))
+    report("--help", gives(cell("--help"), 0, usage))
+    report("an unknown flag", cell("--net ./hello") == 2 && text() == cat("kuda: unknown flag \"--net\" for \"kuda cell-run\"\n", usage))
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_cell path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-cell.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    var ready = prepare()
+    if ready {
+        usageCases()
+        if supported() {
+            recordCases()
+            fileCases()
+            processCases()
+            inputCases()
+            networkCases()
+            weakerCases()
+        }
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup) != 0 || !ready || failures != 0 {
+        return 1
+    }
+    return 0
+}

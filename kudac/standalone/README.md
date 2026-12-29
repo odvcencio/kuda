@@ -1046,7 +1046,8 @@ line:
 - `seal_deny` has the calls named with `--seal-deny`.
 
 The manifest describes the program. The program does not read it, and editing
-it changes nothing.
+it changes nothing. The program file holds the same text in an ELF section named
+`.kuda.seal`, which the kernel does not load. `kuda cell-run` reads that copy.
 
 Some calls come from the runtime and not from an operation. `par`, `chan`,
 `alt` and `net` add the scheduler: `clone`, `futex`, `ppoll`, `eventfd2`,
@@ -1064,7 +1065,8 @@ the kernel resumes an interrupted `poll` under that number.
 - `file_writes` covers creating, opening for writing, truncating, renaming and
   removing files. It does not cover descriptors that were open at the start,
   such as standard output, and it does not limit reads.
-- It is not a memory limit, a time limit or a namespace.
+- It is not a memory limit, a time limit or a namespace. `kuda cell-run` adds
+  namespaces and rules for files.
 - The kernel enforces the list, but the compiler wrote it. You still need to
   trust the compiler.
 
@@ -1078,8 +1080,9 @@ its parent. The build prints a note when a sealed program uses `proc`.
 
 The same applies to a sealed compiler. It can `build` and `check` everything.
 `run` works only for programs whose calls are all in the list of the compiler.
-A program with `par` or `net` ends with status 159. Keep the compiler unsealed
-if you need `run`.
+A program with `par` or `net` ends with status 159. So does every program under
+`cell-run`, because the seal that it installs needs calls outside that list. Keep
+the compiler unsealed if you need `run` or `cell-run`.
 
 ### Limits of this version
 
@@ -1088,6 +1091,123 @@ with `--seal supports linux/amd64 only`, and for macOS with
 `--seal is not supported on darwin/arm64`. `kuda run` and the single-file driver
 do not accept it. If a custom library manifest supplies a runtime whose
 system-call number is not a literal, the build stops and names the function.
+
+## Run a sealed program in a sandbox
+
+`kuda cell-run` starts a program built with `--seal` inside a sandbox. You write
+no policy: the limits come from the `uses` row of its `main`. It needs
+Linux/amd64 and no other program, no root user and no configuration.
+
+```sh
+./bin/kuda build --seal -o ./report report.kd
+./bin/kuda cell-run --ro ./input --rw ./output ./report input/today.csv
+```
+
+| `main` declares | The program gets |
+|---|---|
+| nothing | Its own file, standard output and standard error. No other file, no network, an empty environment and an empty standard input. |
+| `/fs:ro` | It can read the folders that you name with `--ro`. Without `--ro` there are none. |
+| `/fs:rw` or `/fs:ctl` | It can also change the folders that you name with `--rw`. |
+| `/net` in any form | The network of this host. Without it, the program has a network of its own with nothing in it, and `net.dial` gives error 101. |
+| `/env:ro` | The environment of the command. |
+| `/io/stdin:ro` | The standard input of the command. |
+
+A flag never gives more than the program declares. `--rw` for a program without
+`/fs:rw`, and `--ro` for one without `/fs`, stop the command with status 2 before
+anything starts:
+
+~~~text
+$ ./bin/kuda cell-run --rw out ./report
+cell-run: refused --rw out: main of ./report does not declare /fs:rw
+~~~
+
+Each folder keeps the path that you gave, so an argument such as
+`input/today.csv` means the same inside and outside. A folder can lie inside
+another one with the other flag. The rest of the file system is not there:
+opening it gives error 2. A write to a folder of `--ro` gives error 30. `/` and
+folders in `/proc` are refused.
+
+The program is process 2 and cannot see or signal a process of the host. If
+`cell-run` ends, for any reason, the program ends too.
+
+### Which program can start
+
+`cell-run` takes the permissions from the program file itself, never from
+`<program>.seal.json`. A copy of the program keeps them. If you build the same
+name again without `--seal`, the old `.seal.json` stays, and `cell-run` refuses
+the new program:
+
+~~~text
+$ ./bin/kuda cell-run ./report
+cell-run: ./report holds no seal, so its permissions are not known: build it with kuda build --seal
+~~~
+
+A program that an earlier compiler sealed has no record in its file either.
+Build it again.
+
+The record is not a signature. A person who can write the program file can also
+write another record into it. Run only programs that you or someone you trust
+built.
+
+### Statuses
+
+| Event | Status |
+|---|---|
+| The program ends | its own status |
+| A signal ends the program | 128 plus the signal, with a line on standard error |
+| A system call outside the seal | 159, and `cell-run: the kernel ended ./report: it made a system call that its seal does not allow` |
+| A refusal or a wrong command line | 2 |
+| The sandbox cannot be set up | 71, and the step that failed; the program did not start |
+
+Nothing is printed for Ctrl-C (130) and a closed output (141). The kernel does
+not report a refused file to `cell-run`. The program sees it as error 2, 13 or 30.
+
+### Kernels with less
+
+The command needs user namespaces and Landlock ABI 3 (Linux 6.2). If one is
+missing, it stops with status 71. `--allow-weaker` starts the program anyway and
+prints a line for each missing part. On a complete kernel the flag changes
+nothing. Without Landlock, a program that does not declare `/fs:rw` also needs
+`--seal=seccomp`.
+
+### What the sandbox does not do
+
+- A program with any `/net` permission uses the network of the host, also its
+  local services. `/net/udp:rw` gives as much as `/net:rw`.
+- There is no limit on memory, processor time, processes or disk space.
+- The program installs its seal itself. `cell-run` does not check that it did.
+- Standard output and standard error always pass, also a terminal. The program
+  has a session of its own, so that terminal is not its controlling terminal
+  and it cannot put input into it. A Ctrl-C therefore reaches `cell-run`, and
+  the program ends with it.
+- A program with `/proc:exec` can start no other program: `proc.run` gives
+  status 127.
+- Devices in the folders do not open.
+- `/env` and `/io/stdin` pass as a whole. You cannot name single variables.
+
+### How it is set up
+
+`cell-run` does these steps on itself, in this order, and starts the program
+last. If one fails, the program does not start.
+
+1. Read the record in the program and compare the flags with it.
+2. Make new user, mount, PID, IPC and UTS namespaces, and a network namespace
+   unless the program declares `/net`.
+3. Make an empty file system in memory. Show in it the program (read-only), the
+   `--ro` folders (read-only) and the `--rw` folders.
+4. Let go of the file system of the host, and check that each path still leads to
+   the same file or folder as in step 1.
+5. Give up all capabilities and set `no_new_privs`.
+6. Apply the Landlock rules: read and execute the program, read the `--ro`
+   folders, and read and change the `--rw` folders. This repeats what the mounts
+   already say, so one mistake does not open a folder.
+7. Close all files except the three standard ones, give the program a session
+   of its own and start it. The program then installs its seal, which therefore
+   needs none of the calls above.
+
+A program that prints one line takes about 0.35 ms from start to exit, and 2.1 to
+2.6 ms under `cell-run` (the middle values of series of 200 runs on a busy machine
+with Linux 6.18). About 0.4 ms of that is the network namespace.
 
 ## See what each function costs
 

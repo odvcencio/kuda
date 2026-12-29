@@ -32,7 +32,7 @@ The `kuda` command-line toolchain bundles compilation, checking, linting, format
 | `audit [--strict] [--json] [dir]` | Check capability-diff supply-chain firewall (`KD4305`, `KD4306`) |
 | `mod <pack\|verify> <dir\|file.kdmod>` | Pack or verify Ed25519 / hybrid signed `.kdmod` archives |
 | `k8s emit [flags] <file.kd\|dir>` | Derive least-privilege Kubernetes/CellPool YAML from receipts |
-| `cell-run <file.kd>` | Compile and execute inside a hardened Tier-1 `cells` sandbox |
+| `cell-run [--ro dir] [--rw dir] <program>` | Start a program built with `--seal` in a sandbox made from its `uses` row |
 | `web-build <file.kdm\|file.kd> -o <dir>` | Build HTML, islands, WASM, CSS, and WebGPU shader bundles |
 | `dev <file.kdm>` | Live SSE hot-reload development server with diagnostic overlay |
 | `serve <file.kdm>` | Fail-closed production HTTP server for `.kdm` apps |

@@ -1,5 +1,7 @@
 # Executing Kuda Inside Hardened `cells` Sandboxes (`cellrun/`, `emit/c23/`)
 
+> **This page describes the `cell-run` of the retired Go-based compiler (v0.15.1, tag `bootstrap-go-archive`).** That command took a source file and made `CELLBIN` artifacts. The self-hosted compiler has a different `kuda cell-run`: it starts a program built with `--seal` in new Linux namespaces with Landlock rules for files, and it uses no `cap9p`, `CELLBIN` or overlayfs. See "Run a sealed program in a sandbox" in [`kudac/standalone/README.md`](../kudac/standalone/README.md).
+
 Kuda and `cells` (`github.com/odvcencio/cells`) are co-designed around Plan 9's foundational principle: **process isolation, filesystem layering, and network egress policy are all namespace mounts**.
 
 With `kuda cell-run <file.kd>` (backed by `cellrun/`, `emit/c23/`, and `../cells/{dataplane,cap9p,seccomp}`), any `.kd` source file compiles in milliseconds via `ftlc -std=gnu23 -O3 --facts` into a `< 20 KB` static zero-dependency ELF, verifies zero unexpected heap allocations via `.kdreceipt.json`, and executes inside a hardened **Tier-1 Linux namespace + Landlock + Seccomp-BPF + 9P2000.L cell**.

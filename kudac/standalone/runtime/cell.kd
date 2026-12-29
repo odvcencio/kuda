@@ -1,0 +1,300 @@
+pkg system
+
+// The system calls of `kuda cell-run`. kudac/standalone/cell.kd calls these
+// functions in order and explains the order. The manifest of the libraries
+// loads this file with the package kudac, as it does runtime/output.kd, so no
+// other program changes with it. The names start with proc_, so a caller needs
+// /proc:exec. Linux/amd64 only: elsewhere each call gives error 38.
+func cellWrite(path: str, data: []u8) -> !void {
+    let fd = open(path, 1, 0)?
+    defer fs_close(fd)
+    if sys(1, fd as usize, (&data[0]) as usize, data.len, 0, 0, 0) != (data.len as i64) {
+        fail 1
+    }
+}
+
+// Map one number to itself: "1000 1000 1".
+func cellMap(path: str, id: usize) -> !void {
+    var line: [48]u8
+    line[46] = 32
+    line[47] = 49
+    var p: usize = 46
+    for part in 0..2 {
+        var x = id
+        while true {
+            p -= 1
+            line[p] = (48 + x % 10) as u8
+            x /= 10
+            if x == 0 {
+                break
+            }
+        }
+        if part == 0 {
+            p -= 1
+            line[p] = 32
+        }
+    }
+    cellWrite(path, line[p..48])?
+}
+
+func cellText(s: str, mut buf: []mut u8) -> !usize {
+    if s.len == 0 {
+        return 0
+    }
+    return copyPath(s, buf)?
+}
+
+func cellMount(source: str, target: str, kind: str, flags: usize, data: str) -> !void {
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [64]u8
+    var d: [64]u8
+    let from = cellText(source, a)?
+    let to = cellText(target, b)?
+    let name = cellText(kind, c)?
+    let options = cellText(data, d)?
+    check(sys(165, from, to, name, flags, options, 0))?
+}
+
+// mount_setattr. The flags can only be added: 1 is read-only, 2 nosuid,
+// 4 nodev and 8 noexec. how is 0x8000 for the mounts below path as well.
+func cellGuard(path: str, how: usize, flags: usize) -> !void {
+    var b: [4096]u8
+    let p = copyPath(path, b)?
+    var change: [4]u64
+    change[0] = flags as u64
+    check(sys(442, 0 - 100, p, how, (&change[0]) as usize, 32, 0))?
+}
+
+func cellFolder(path: str) -> !void {
+    var b: [4096]u8
+    let p = copyPath(path, b)?
+    check(sys(80, p, 0, 0, 0, 0, 0))?
+}
+
+// New user, mount, PID, IPC and UTS namespaces, and a network namespace with
+// no interface that is up unless the program may use the network. The process
+// keeps its user and group. Its next child is process 1.
+func proc_cell_spaces(network: bool) -> !void {
+    let user = sys(107, 0, 0, 0, 0, 0, 0)
+    let group = sys(108, 0, 0, 0, 0, 0, 0)
+    if user < 0 || group < 0 {
+        fail 38
+    }
+    var kinds: usize = 0x7c020000
+    if network {
+        kinds = 0x3c020000
+    }
+    check(sys(272, kinds, 0, 0, 0, 0, 0))?
+    // The kernel wants setgroups closed before a user without rights maps a group.
+    cellWrite("/proc/self/setgroups", b"deny")?
+    cellMap("/proc/self/uid_map", user as usize)?
+    cellMap("/proc/self/gid_map", group as usize)?
+    // A mount from here must not reach the host, nor one from the host come here.
+    cellMount("none", "/", "", 0x44000, "")?
+}
+
+// Try the same in a child. The result is the error number, or 0.
+func proc_cell_probe(network: bool) -> !i32 {
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        let made = proc_cell_spaces(network)
+        os.exit(made.err)
+    }
+    if pid < 0 {
+        fail(0 - pid) as i32
+    }
+    return finishChild(pid as usize, 0)?
+}
+
+// The folder where the program starts, as the kernel spells it.
+func proc_cell_here(mut buf: []mut u8) -> str {
+    var b: [32]u8
+    let p = copyPath("/proc/self/cwd", b)
+    if p.err != 0 || buf.len == 0 {
+        return ""
+    }
+    let n = sys(89, p.val, (&buf[0]) as usize, buf.len, 0, 0, 0)
+    if n <= 0 || (n as usize) >= buf.len {
+        return ""
+    }
+    return buf[0..(n as usize)].as_str()
+}
+
+// Make an empty file system in memory and go there. It covers /proc, the one
+// folder that surely exists, and which the maps above needed for the last time.
+func proc_cell_root() -> !void {
+    cellMount("tmpfs", "/proc", "tmpfs", 14, "mode=755")?
+    cellFolder("/proc")?
+}
+
+// Show a file or a folder of the host, with the mounts in it, at target.
+func proc_cell_bind(source: str, target: str, flags: usize) -> !void {
+    cellMount(source, target, "", 0x5000, "")?
+    cellGuard(target, 0x8000, flags)?
+}
+
+// Make the current folder the root, let go of the old one, and close the new
+// one for changes.
+func proc_cell_enter(folder: str) -> !void {
+    var b: [4]u8
+    let here = copyPath(".", b)?
+    check(sys(155, here, here, 0, 0, 0, 0))?
+    check(sys(166, here, 2, 0, 0, 0, 0))?
+    cellGuard("/", 0, 15)?
+    cellFolder(folder)?
+}
+
+// Give up every capability, and the ways to get one back.
+func proc_cell_drop() -> !void {
+    var head: [2]u32
+    var sets: [6]u32
+    head[0] = 0x20080522
+    check(sys(126, (&head[0]) as usize, (&sets[0]) as usize, 0, 0, 0, 0))?
+    check(sys(157, 38, 1, 0, 0, 0, 0))?
+}
+
+// The version of Landlock in this kernel, or 0.
+func proc_cell_landlock() -> i32 {
+    let rc = sys(444, 0, 0, 1, 0, 0, 0)
+    if rc < 0 {
+        return 0
+    }
+    return rc as i32
+}
+
+// A set of rules that denies these rights everywhere.
+func proc_cell_rules(rights: usize) -> !i32 {
+    var handled: [1]u64
+    handled[0] = rights as u64
+    return check(sys(444, (&handled[0]) as usize, 8, 0, 0, 0, 0))?
+}
+
+// Grant some of them for a file, or for a folder and all that is in it.
+func proc_cell_allow(rules: i32, path: str, rights: usize) -> !void {
+    let fd = open(path, 0x200000, 0)?
+    defer fs_close(fd)
+    var grant: [2]u64
+    grant[0] = rights as u64
+    grant[1] = fd as u64
+    check(sys(445, rules as usize, 1, (&grant[0]) as usize, 0, 0, 0))?
+}
+
+func proc_cell_confine(rules: i32) -> !void {
+    check(sys(446, rules as usize, 0, 0, 0, 0, 0))?
+    fs_close(rules)
+}
+
+// Runs in the child. It returns only if the program did not start.
+func cellProgram(path: usize, c: &Command, keep: usize) -> i64 {
+    // End with the parent. The holder below does this for a PID namespace.
+    let bound = sys(157, 1, 9, 0, 0, 0, 0)
+    if bound < 0 {
+        return bound
+    }
+    // A session of its own: the terminal of the host is then not the
+    // controlling terminal of the program, which could otherwise put input
+    // into it (TIOCSTI) for the shell to run afterwards.
+    let alone = sys(112, 0, 0, 0, 0, 0, 0)
+    if alone < 0 {
+        return alone
+    }
+    if (keep & 4) == 0 {
+        // A pipe that nobody writes to reads as an empty input.
+        var ends: [2]i32
+        let made = sys(293, (&ends[0]) as usize, 524288, 0, 0, 0, 0)
+        if made < 0 {
+            return made
+        }
+        let input = sys(33, ends[0] as usize, 0, 0, 0, 0, 0)
+        if input < 0 {
+            return input
+        }
+        fs_close(ends[1])
+    }
+    // Only the three standard descriptors go on.
+    let closed = sys(436, 3, 0xffffffff, 4, 0, 0, 0)
+    if closed < 0 {
+        return closed
+    }
+    var empty: [1]usize
+    var env = (&empty[0]) as usize
+    if (keep & 2) != 0 {
+        env = initialStack() + 16 + os_argc() * 8
+    }
+    return sys(59, path, (&c.argv[0]) as usize, env, 0, 0, 0)
+}
+
+// Start the program and wait for its end. The result is its status, or 256
+// and the number of the signal that ended it. keep is a sum: 1 if there is a
+// PID namespace, 2 to pass the environment and 4 to pass the standard input.
+func proc_cell_start(path: str, name: str, args: []str, keep: usize) -> !i32 {
+    var b: [4096]u8
+    let file = copyPath(path, b)?
+    var c: Command
+    commandArg(&mut c, name)?
+    for i in 0..args.len {
+        commandArg(&mut c, args[i])?
+    }
+    // Process 1 of the namespace only holds it. The kernel does not deliver a
+    // signal with a default action to process 1, so a program there would not
+    // end when its output closes or on Ctrl-C. The holder ends when this
+    // process does, in whatever way, and the kernel then ends all the others.
+    var life: [2]i32
+    check(sys(293, (&life[0]) as usize, 524288, 0, 0, 0, 0))?
+    var holder: i64 = 0
+    if (keep & 1) != 0 {
+        holder = sys(57, 0, 0, 0, 0, 0, 0)
+        if holder == 0 {
+            fs_close(life[1])
+            var last: u8
+            while sys(0, life[0] as usize, (&last) as usize, 1, 0, 0, 0) == -4 {}
+            os.exit(0)
+        }
+        if holder < 0 {
+            fail(0 - holder) as i32
+        }
+    }
+    // The word closes when the program starts. Until then it can say why not.
+    var word: [2]i32
+    check(sys(293, (&word[0]) as usize, 524288, 0, 0, 0, 0))?
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        var reason = 0 - cellProgram(file, &c, keep)
+        sys(1, word[1] as usize, (&reason) as usize, 8, 0, 0, 0)
+        os.exit(71)
+    }
+    if pid < 0 {
+        fail(0 - pid) as i32
+    }
+    fs_close(word[1])
+    var reason: i64
+    var n = sys(0, word[0] as usize, (&reason) as usize, 8, 0, 0, 0)
+    while n == -4 {
+        n = sys(0, word[0] as usize, (&reason) as usize, 8, 0, 0, 0)
+    }
+    if n != 0 {
+        cancelChild(pid as usize)
+        if n == 8 && reason > 0 {
+            fail reason as i32
+        }
+        fail 5
+    }
+    var status: i32
+    var rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    while rc == -4 {
+        rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    }
+    if rc < 0 {
+        fail(0 - rc) as i32
+    }
+    // Wait until the namespace is gone, with everything that is still in it.
+    fs_close(life[1])
+    if holder > 0 {
+        while sys(61, holder as usize, 0, 0, 0, 0, 0) == -4 {}
+    }
+    if (status & 127) != 0 {
+        return 256 + (status & 127)
+    }
+    return (status >> 8) & 255
+}

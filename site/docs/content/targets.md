@@ -151,15 +151,16 @@ Specialized kernel codegen flags support modern inference and scientific workloa
 
 PTX kernels also cover `bfloat16` arithmetic, fast `exp2`/`exp`, and warp-level `top-k` selection.
 
-## Tier-1 Cells Sandbox (`cells`)
+## Sandbox (`kuda cell-run`)
 
-`kuda cell-run` compiles a `.kd` program to a zero-alloc static ELF and executes it inside a hardened Linux namespace sandbox using `CLONE_NEWUSER`, `NEWNS`, `NEWPID`, `NEWUTS`, `NEWIPC`, and `NEWNET`, overlayfs root isolation, Landlock filesystem rules, and Seccomp-BPF syscall filtering.
+`kuda cell-run` starts a program built with `--seal` inside new Linux namespaces, with Landlock rules for files. The limits come from the `uses` row of `main`: no `/net` means no network, and `--ro` and `--rw` name the folders for a program that declares `/fs`.
 
 ```sh
-kuda cell-run examples/hello_cell.kd --cap9p --diff-opt
+kuda build --seal -o hello examples/hello_cell.kd
+kuda cell-run ./hello
 ```
 
-Sealed `CELLBIN\x01` artifacts begin with a compile-time verified `152 B` header carrying alignment, manifest offset, table of contents offsets, unpacked size, Merkle root, and base ABI hash.
+The `cell-run` of the retired Go-based compiler (v0.15.1) took a source file and made `CELLBIN` artifacts instead. Its sealed `CELLBIN\x01` artifacts begin with a compile-time verified `152 B` header carrying alignment, manifest offset, table of contents offsets, unpacked size, Merkle root, and base ABI hash.
 
 ## Self-Hosted Compiler (`selfhost/` and `kudac`)
 
