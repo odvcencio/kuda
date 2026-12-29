@@ -104,6 +104,19 @@ enum Field {
 const (
     BLOCK: usize = 512
     MAX_PATH: usize = 4096
+    ByteNul: u8 = 0
+    ByteNewline: u8 = 10
+    ByteSpace: u8 = 32
+    ByteSlash: u8 = 47
+    ByteZero: u8 = 48
+    ByteLink: u8 = 50
+    ByteDir: u8 = 53
+    ByteNine: u8 = 57
+    ByteEq: u8 = 61
+    ByteUpperK: u8 = 75
+    ByteUpperL: u8 = 76
+    ByteLowerG: u8 = 103
+    ByteLowerX: u8 = 120
 )
 
 // It takes about 9 KB.
@@ -120,6 +133,7 @@ struct Reader {
     // id of the commit.
     comment: [64]u8,
     commentSize: usize,
+    commentTooLong: bool,
     state: State,
     block: [512]u8,
     have: usize,
@@ -128,6 +142,7 @@ struct Reader {
     rest: u64,
     padding: u64,
     // The headers before this entry gave these.
+    hasPax: bool,
     hasPath: bool,
     hasTarget: bool,
     hasSize: bool,
@@ -151,8 +166,10 @@ func Start(t: &mut Reader) {
     t.have = 0
     t.zeros = 0
     t.commentSize = 0
+    t.commentTooLong = false
     t.pathSize = 0
     t.targetSize = 0
+    t.hasPax = false
     t.hasPath = false
     t.hasTarget = false
     t.hasSize = false
@@ -168,8 +185,12 @@ func Target(t: &Reader) -> []u8 {
     return t.target[0..t.targetSize]
 }
 
-// Comment is the comment of the global header, and empty without one.
+// Comment is the comment of the global header, and empty without one or if
+// it exceeded the 64-byte buffer (never return a truncated commit id).
 func Comment(t: &Reader) -> []u8 {
+    if t.commentTooLong {
+        return b""
+    }
     return t.comment[0..t.commentSize]
 }
 
@@ -179,15 +200,15 @@ func CheckPath(path: []u8) -> void ! TarErr {
     if path.len == 0 {
         fail TarErr.Empty
     }
-    if path[0] == 47 {
+    if path[0] == ByteSlash {
         fail TarErr.Absolute
     }
     var start: usize = 0
     for i in 0..path.len + 1 {
-        if i < path.len && path[i] == 0 {
+        if i < path.len && path[i] == ByteNul {
             fail TarErr.Zero
         }
-        if i < path.len && path[i] != 47 {
+        if i < path.len && path[i] != ByteSlash {
             continue
         }
         let part = path[start..i]
@@ -314,7 +335,7 @@ func header(t: &mut Reader) -> bool ! TarErr {
     if sum == 0 {
         t.zeros += 1
         if t.zeros == 2 {
-            if t.hasPath || t.hasTarget || t.hasSize {
+            if t.hasPax || t.hasPath || t.hasTarget || t.hasSize {
                 fail TarErr.Extended
             }
             t.state = State.End
@@ -337,15 +358,16 @@ func header(t: &mut Reader) -> bool ! TarErr {
     }
     var size = number(t.block[124..136])?
     let letter = t.block[156]
-    if letter == 120 {
+    if letter == ByteLowerX {
+        t.hasPax = true
         extension(t, State.Pax, size)
         return false
     }
-    if letter == 103 {
+    if letter == ByteLowerG {
         extension(t, State.Global, size)
         return false
     }
-    if letter == 76 {
+    if letter == ByteUpperL {
         if t.hasPath {
             fail TarErr.Extended
         }
@@ -354,7 +376,7 @@ func header(t: &mut Reader) -> bool ! TarErr {
         extension(t, State.LongPath, size)
         return false
     }
-    if letter == 75 {
+    if letter == ByteUpperK {
         if t.hasTarget {
             fail TarErr.Extended
         }
@@ -366,21 +388,21 @@ func header(t: &mut Reader) -> bool ! TarErr {
     if !t.hasPath {
         t.pathSize = 0
         // GNU tar has other fields in the place of the prefix.
-        if ustar && t.block[345] != 0 {
+        if ustar && t.block[345] != ByteNul {
             for i in 0..textSize(t.block[345..500])? {
                 addPath(t, t.block[345 + i])?
             }
-            addPath(t, 47)?
+            addPath(t, ByteSlash)?
         }
         for i in 0..textSize(t.block[0..100])? {
             addPath(t, t.block[i])?
         }
     }
-    if letter == 48 || letter == 0 {
+    if letter == ByteZero || letter == ByteNul {
         t.kind = Kind.File
-    } else if letter == 53 {
+    } else if letter == ByteDir {
         t.kind = Kind.Folder
-    } else if letter == 50 {
+    } else if letter == ByteLink {
         t.kind = Kind.Link
     } else {
         fail TarErr.Type(letter)
@@ -407,6 +429,7 @@ func header(t: &mut Reader) -> bool ! TarErr {
     if t.kind == Kind.Link && !Inside(Path(t), Target(t)) {
         fail TarErr.Target
     }
+    t.hasPax = false
     t.hasPath = false
     t.hasTarget = false
     t.hasSize = false
@@ -422,9 +445,15 @@ func header(t: &mut Reader) -> bool ! TarErr {
 // ── Pax headers ──────────────────────────────────────────────────────────────
 // The key of a record is complete.
 func chosen(t: &mut Reader) -> void ! TarErr {
+    if t.keySize == 0 {
+        fail TarErr.Extended
+    }
     let key = t.key[0..t.keySize]
     let global = t.state == State.Global
     t.field = Field.Unknown
+    if key.len >= 11 && key[0..11] == b"GNU.sparse." {
+        fail TarErr.Extended
+    }
     if key == b"path" {
         t.field = Field.Path
         if global || t.hasPath {
@@ -450,12 +479,13 @@ func chosen(t: &mut Reader) -> void ! TarErr {
     } else if key == b"comment" && global {
         t.field = Field.Comment
         t.commentSize = 0
+        t.commentTooLong = false
     }
 }
 
 func value(t: &mut Reader, b: u8) -> void ! TarErr {
     if t.field == Field.Path || t.field == Field.Link {
-        if b == 0 {
+        if b == ByteNul {
             fail TarErr.Zero
         }
         if t.field == Field.Path {
@@ -464,13 +494,17 @@ func value(t: &mut Reader, b: u8) -> void ! TarErr {
             addTarget(t, b)?
         }
     } else if t.field == Field.Size {
-        if b < 48 || b > 57 || t.givenSize > 0xffffffffffff {
+        if b < ByteZero || b > ByteNine || t.givenSize > 0xffffffffffff {
             fail TarErr.Number
         }
-        t.givenSize = t.givenSize * 10 + (b - 48) as u64
-    } else if t.field == Field.Comment && t.commentSize < 64 {
-        t.comment[t.commentSize] = b
-        t.commentSize += 1
+        t.givenSize = t.givenSize * 10 + (b - ByteZero) as u64
+    } else if t.field == Field.Comment {
+        if t.commentSize < 64 {
+            t.comment[t.commentSize] = b
+            t.commentSize += 1
+        } else {
+            t.commentTooLong = true
+        }
     }
 }
 
@@ -478,11 +512,11 @@ func value(t: &mut Reader, b: u8) -> void ! TarErr {
 // record.
 func pax(t: &mut Reader, b: u8) -> void ! TarErr {
     if !t.inKey && !t.inValue {
-        if b != 32 {
-            if b < 48 || b > 57 || t.record > 0xffffffffffff {
+        if b != ByteSpace {
+            if b < ByteZero || b > ByteNine || t.record > 0xffffffffffff {
                 fail TarErr.Extended
             }
-            t.record = t.record * 10 + (b - 48) as u64
+            t.record = t.record * 10 + (b - ByteZero) as u64
             t.digits += 1
             return
         }
@@ -497,7 +531,7 @@ func pax(t: &mut Reader, b: u8) -> void ! TarErr {
     }
     t.left -= 1
     if t.left == 0 {
-        if t.inKey || b != 10 {
+        if t.inKey || b != ByteNewline {
             fail TarErr.Extended
         }
         t.inValue = false
@@ -509,7 +543,7 @@ func pax(t: &mut Reader, b: u8) -> void ! TarErr {
         value(t, b)?
         return
     }
-    if b != 61 {
+    if b != ByteEq {
         // No key that matters fills the buffer.
         if t.keySize < 16 {
             t.key[t.keySize] = b

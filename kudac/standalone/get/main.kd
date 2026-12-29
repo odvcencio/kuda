@@ -285,6 +285,9 @@ func makeAbove(path: []u8) -> bool uses /fs:rw, /io/stderr:wo {
     return true
 }
 
+// Relative symbolic links are permitted only when tar.Inside proves they stay
+// within the unpacked module root; they are created last after all files and
+// folders exist so no extraction step traverses a link.
 func keepLink(path: []u8, target: []u8) -> bool uses /io/stderr:wo {
     if !tar.Inside(path, target) {
         return complainPath("a symbolic link leads out of the module", path)
@@ -342,6 +345,9 @@ func entry() -> bool uses /fs:rw, /io/stderr:wo {
         cut += 1
     }
     if entries == 1 {
+        if cut == 0 {
+            return complainPath("the archive has an empty top folder", whole)
+        }
         topSize = cut
         for i in 0..cut {
             top[i] = whole[i]
@@ -498,8 +504,8 @@ func unpack() -> bool uses /net:rw, /fs:rw, /clock:ro, /io/stderr:wo {
     return makeLinks()
 }
 
-// The SHA-256 of the archive, and the commit that git writes into one. The
-// commit is what the archive says, and nothing checks it.
+// Print the archive's SHA-256 and self-reported commit as informational
+// provenance. No lockfile digest pin exists yet for archive fetches.
 func origin() uses /io/stdout:wo {
     var sum: crypto.Sha256Digest
     crypto.Sha256Final(&mut hash, &mut sum)
@@ -518,6 +524,15 @@ func origin() uses /io/stdout:wo {
     }
     if commit.len == 40 || commit.len == 64 {
         println("  commit {}", commit.as_str())
+    }
+}
+
+func closeSource() uses /net:rw, /fs:rw {
+    if source >= 0 {
+        fs.close(source)
+        source = -1
+    } else {
+        https.Close(&mut client)
     }
 }
 
@@ -542,35 +557,36 @@ func main() -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo
     } else if !connect(tag, branch) {
         return 1
     }
-    // A program that was stopped can have left something here.
-    let cleared = fs.remove_tree(temporary)
-    if cleared.err != 0 {
-        complainError("cannot remove an old temporary folder", cleared.err)
-        return 1
-    }
+    defer closeSource()
+    // Fail closed if the temporary path already exists instead of removing an
+    // unrelated directory or reusing stale contents.
     var mode: usize = 493
     if private {
         mode = 448
     }
-    let folder = fs.make_folder(temporary, mode)
+    let folder = fs.make_fresh_folder(temporary, mode)
     if folder.err != 0 {
         complainError("cannot create a folder in the cache", folder.err)
         return 1
     }
     let good = unpack()
-    if source < 0 {
-        https.Close(&mut client)
-    }
     if file >= 0 {
         fs.close(file)
+        file = -1
     }
     if !good {
-        fs.remove_tree(temporary)
+        let rm = fs.remove_tree(temporary)
+        if rm.err != 0 {
+            complainError("cannot remove incomplete temporary folder", rm.err)
+        }
         return 1
     }
     let moved = fs.rename(temporary, destination)
     if moved.err != 0 {
-        fs.remove_tree(temporary)
+        let rm = fs.remove_tree(temporary)
+        if rm.err != 0 {
+            complainError("cannot remove incomplete temporary folder", rm.err)
+        }
         // Another `kuda get` was faster.
         if fs.exists(destination) {
             println("cached: {} ({})", name, destination)

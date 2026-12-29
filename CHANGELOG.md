@@ -47,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The files, their bytes and their modes are those of `git clone`. A repository with `export-ignore` or `export-subst` in its `.gitattributes` is different, because GitHub applies them.
   - It prints the SHA-256 of the archive and the commit that the archive names.
   - `--git` fetches with `git` as before. A private module, `--repo` and every other host than `github.com` still use `git`.
-  - On macOS, on a machine without `/etc/ssl/certs/ca-certificates.crt`, and in a network with a proxy or only IPv6, a public GitHub module now needs `--git`. The command prints the reason and does not use `git` by itself.
+  - On macOS, `kuda get` automatically falls back to `git` because `std.https` cannot read the trust store there yet. On Linux without `/etc/ssl/certs/ca-certificates.crt`, or in a network with a proxy or only IPv6, a public GitHub module needs `--git`.
   - DeltaDB v0.5.0 takes 0.2 s instead of 0.4 s on one host.
 - `kuda help`, `kuda --help` and `kuda -h` in the self-hosted compiler print a list of the commands with one line for each. They used to print the usage of an internal tool with status 2, and `kuda` alone printed one line of 259 characters. See "Get help" in `kudac/standalone/README.md`.
   - An unknown command is named, and so is the closest known one, for example `did you mean "build"?` after `kuda biuld`.
@@ -191,7 +191,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Threads come from `libSystem`. A thread without work waits in `kevent`. A program with tasks and one thread imports two functions more than before, and one with `net` also the functions for sockets. A program without tasks keeps its bytes.
   - A write to a closed connection returns an error. It does not end the program with SIGPIPE.
   - `net.close` ends the waits of all tasks for that connection with error 9, also on other threads.
-  - `kuda fetch` still stops on macOS, because there is no trust store that it can read.
   - The new suite `scripts/test_kudac_darwin_tasks.kd` runs 22 checks on Linux/amd64. On a Mac it runs the same programs, each one 20 times, and compares the results.
   - Output for Linux/amd64 and Linux/arm64 is unchanged.
 - `kuda build --tape` in the self-hosted compiler makes a Linux/amd64 program that can record a run and replay it.
