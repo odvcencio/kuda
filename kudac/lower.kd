@@ -852,23 +852,38 @@ func lw_named_type(src: []u8, st: u32, en: u32) -> u32 {
     if ast_src_eq(src, st, en, "f64") {
         return IR_TY_F64
     }
-    let h: u64 = lw_hash_span(src, st, en)
+    return lw_record_type(lw_hash_span(src, st, en), lw_owner)
+}
+
+func lw_record_type(h: u64, owner: u32) -> u32 {
     var i: u32 = 0
     while i < g_ir_struct_count {
-        if ir_struct_name_hash[i] == h {
+        if ir_struct_name_hash[i] == h && (!lw_linking || lw_struct_owner[i] == owner) {
             return ir_struct_ty[i]
         }
         i += 1
     }
     i = 0u32
     while i < g_ir_en_count {
-        if ir_en_name_hash[i] == h {
+        if ir_en_name_hash[i] == h && (!lw_linking || lw_enum_owner[i] == owner) {
             return ir_en_ty[i]
         }
         i += 1
     }
     lw_error()
     return IR_TY_I64
+}
+
+func lw_qualifier(src: []u8, n: u32) -> u32 {
+    if !lw_linking || n == 0u32 || lw_first[n] == 0u32 {
+        return IR_NONE
+    }
+    let dot: u32 = lw_next[lw_first[n]]
+    if dot == 0u32 || !lw_eq(src, dot, ".") {
+        return IR_NONE
+    }
+    let a: u32 = lw_first[n]
+    return lw_import(src, lw_start[a], lw_start[a] + cst_size[a])
 }
 
 func lw_array_size(elem: u32, count: u32) -> u32 {
@@ -938,9 +953,15 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
         if (cst_sym[size] as u32) == lw_s_int_literal {
             len = mir_expr_ival(lw_number(src, size, IR_NONE, false))
         } else {
-            let h: u64 = lw_hash(src, size)
+            var h: u64 = lw_hash(src, size)
+            let target: u32 = lw_qualifier(src, size)
+            var owner: u32 = lw_owner
+            if target != IR_NONE {
+                owner = target
+                h = lw_hash(src, lw_last[size])
+            }
             for i in 0..g_ir_const_count {
-                if ir_const_name_hash[i] == h {
+                if ir_const_name_hash[i] == h && (!lw_linking || lw_const_owner[i] == owner) {
                     len = ir_const_value[i]
                 }
             }
@@ -950,6 +971,16 @@ func lw_type(src: []u8, n: u32, depth: u32) -> u32 {
             len = 1i64
         }
         return lw_sequence(IR_TY_ARRAY, elem, len as u32)
+    }
+    if lw_linking {
+        var node: u32 = n
+        if lw_first[node] != 0u32 && lw_first[node] == lw_last[node] {
+            node = lw_first[node]
+        }
+        let target: u32 = lw_qualifier(src, node)
+        if target != IR_NONE {
+            return lw_record_type(lw_hash(src, lw_last[node]), target)
+        }
     }
     return lw_named_type(src, lw_start[n], lw_start[n] + cst_size[n])
 }
@@ -1130,8 +1161,13 @@ func lw_lookup(h: u64) -> u32 {
         }
         i -= lw_hide[id]
     }
+    return lw_external(h, lw_owner)
+}
+
+func lw_external(h: u64, owner: u32) -> u32 {
+    var i: u32 = 0u32
     while i < g_ir_const_count {
-        if ir_const_name_hash[i] == h {
+        if ir_const_name_hash[i] == h && (!lw_linking || lw_const_owner[i] == owner) {
             let t: u32 = ir_const_ty[i]
             if mir_wide(t) {
                 return mir_wide_literal(t, ir_const_value[i] as u64, ir_const_high[i])
@@ -1148,7 +1184,7 @@ func lw_lookup(h: u64) -> u32 {
     }
     i = 0u32
     while i < g_ir_glob_count {
-        if ir_glob_name_hash[i] == h {
+        if ir_glob_name_hash[i] == h && (!lw_linking || (ir_glob_owner[i] as u32) == owner) {
             return mir_expr_node(IR_EXPR_GLOBAL, ir_glob_ty[i], i, 0u32)
         }
         i += 1
@@ -1158,7 +1194,7 @@ func lw_lookup(h: u64) -> u32 {
 
 func lw_enum_variant(eh: u64, vh: u64) -> u32 {
     for id in 0..g_ir_en_count {
-        if ir_en_name_hash[id] == eh {
+        if ir_en_name_hash[id] == eh && (!lw_linking || lw_enum_owner[id] == lw_owner) {
             let t: u32 = ir_en_ty[id]
             var i: u32 = ir_en_variant_start[id]
             while i < ir_en_variant_start[id] + ir_en_variant_count[id] {
@@ -1307,6 +1343,12 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
     let end_args = lw_last[n]
     let receiver = lw_first[name]
     let method = lw_last[name]
+    if lw_linking {
+        let target: u32 = lw_qualifier(src, name)
+        if target != IR_NONE {
+            return lw_invoke(src, n, depth, propagate, ch, method, target)
+        }
+    }
     if lw_native && lw_grant_count > 0 {
         if lw_eq(src, name, "delegate") || lw_eq(src, name, "clunk") || lw_eq(src, name, "revoke") || ((cst_sym[name] as u32) == lw_s_field_expr && lw_verb(src, lw_last[name]) != 0 && !lw_eq(src, lw_first[name], "fs")) {
             return lw_grant_call(src, n, want, propagate, depth)
@@ -1617,9 +1659,14 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
         }
         return lw_bad()
     }
+    return lw_invoke(src, n, depth, propagate, ch, name, lw_owner)
+}
+
+func lw_invoke(src: []u8, n: u32, depth: u32, propagate: bool, firstArg: u32, name: u32, owner: u32) -> u32 {
+    var ch: u32 = firstArg
     let h: u64 = lw_hash(src, name)
     var fi: u32 = 0
-    while fi < g_ir_fn_count && ir_fn_name_hash[fi] != h {
+    while fi < g_ir_fn_count && (ir_fn_name_hash[fi] != h || (lw_linking && (ir_fn_owner[fi] as u32) != owner)) {
         fi += 1
     }
     var ret: u32 = IR_TY_VOID
@@ -1633,6 +1680,9 @@ func lw_call(src: []u8, n: u32, depth: u32, propagate: bool, want: u32) -> u32 {
         ret = ir_fn_ret_ty[fi]
         fallible = ir_fn_fallible[fi] != 0u8
     } else {
+        if lw_linking && owner != lw_owner {
+            return lw_bad()
+        }
         if (!lw_units && !lw_host) || g_ir_entry >= g_ir_fn_count {
             return lw_bad()
         }
@@ -1911,6 +1961,29 @@ func lw_expr(src: []u8, n: u32, want: u32, depth: u32) -> u32 {
             }
         }
         return val
+    }
+    if lw_linking && (sym == lw_s_field_expr || sym == lw_s_scoped_identifier) {
+        let target: u32 = lw_qualifier(src, n)
+        if target != IR_NONE {
+            let receiver: u32 = lw_first[n]
+            let receiver_hash: u64 = lw_hash(src, receiver)
+            var shadowed: bool = false
+            var si: u32 = 0u32
+            while si < lw_scope_n {
+                let id: u32 = lw_scope[si]
+                if ir_loc_name_hash[id] == receiver_hash {
+                    shadowed = true
+                }
+                si += 1u32
+            }
+            if !shadowed {
+                let external: u32 = lw_external(lw_hash(src, lw_last[n]), target)
+                if external != IR_NONE {
+                    return external
+                }
+                return lw_bad()
+            }
+        }
     }
     if sym == lw_s_scoped_identifier {
         let t: u32 = lw_type(src, a, 0u32)
@@ -2846,6 +2919,7 @@ func lw_register_type(src: []u8, di: u32) {
         ir_struct_name_off[i] = lw_save_name(src, name)
         ir_struct_name_len[i] = cst_size[name]
         ir_struct_name_hash[i] = h
+        lw_struct_owner[i] = lw_owner
         ir_struct_flags[i] = ast_flags[di]
         g_ir_struct_count = i + 1
     } else {
@@ -2862,6 +2936,7 @@ func lw_register_type(src: []u8, di: u32) {
         ir_en_name_off[i] = lw_save_name(src, name)
         ir_en_name_len[i] = cst_size[name]
         ir_en_name_hash[i] = h
+        lw_enum_owner[i] = lw_owner
         ir_en_flags[i] = ast_flags[di]
         ir_en_repr[i] = repr
         ir_en_variant_count[i] = 0u32
@@ -2992,6 +3067,7 @@ func lw_binding_spec(src: []u8, n: u32, kind: u32) {
         ir_const_name_off[i] = lw_save_name(src, name)
         ir_const_name_len[i] = cst_size[name]
         ir_const_name_hash[i] = h
+        lw_const_owner[i] = lw_owner
         g_ir_const_count = i + 1
     } else {
         let i: u32 = g_ir_glob_count
@@ -3008,6 +3084,7 @@ func lw_binding_spec(src: []u8, n: u32, kind: u32) {
         ir_glob_name_off[i] = lw_save_name(src, name)
         ir_glob_name_len[i] = cst_size[name]
         ir_glob_name_hash[i] = h
+        ir_glob_owner[i] = lw_owner as u8
         g_ir_glob_count = i + 1
     }
 }
@@ -3148,6 +3225,8 @@ var lw_saved_str_ty: u32 = 4294967295
 var lw_param_tail: [IR_MAX_FUNCS]u16
 
 func lower_units_reset() {
+    lw_linking = false
+    lw_owner = 0u32
     mir_reset()
     lw_grant_count = 0
     lw_fault_len = 0

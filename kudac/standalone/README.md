@@ -139,9 +139,13 @@ positional forms, `--target=wasm32`, `gopkg`, `ptx` and `native`, replace their
 output and remove stale side files too.
 
 For numeric kernels, build a visible source directory with
-`kuda build --target=wasm32 ./geometry geometry.wasm`. Directories can have any
-name. The compiler reads visible `.kd` files in lexical order, excludes
-`_test.kd` files, and builds them as one numeric package without imports.
+`kuda build --target=wasm32 ./geometry geometry.wasm`. Each directory is one
+package and can have any name. The compiler reads visible `.kd` files in lexical
+order, excludes `_test.kd` files, and links dependencies before their importers.
+Aliases belong to the importing file. The root package exports its functions
+and optional memory. Each package must fit the numeric kernel subset.
+The compiler rejects bundled standard library imports and host calls for
+this target.
 
 The build refuses an output that is a folder, a device or a pipe, and an output
 that it also reads, such as a source file or `kuda.toml`:
