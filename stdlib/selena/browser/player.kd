@@ -585,7 +585,7 @@ func finishFrame(s: browser.Value, buffer: browser.Value, ticket: f64) {
 func request(s: browser.Value) {
     let env = browser.Global()
     s.dirty = true
-    if s.ready && !s.queued && !env.document.hidden && s.pending < 3 {
+    if s.ready && !s.queued && !s.suspended && !env.document.hidden && s.pending < 3 {
         s.queued = true
         env.requestAnimationFrame(s.frame)
     }
@@ -593,7 +593,7 @@ func request(s: browser.Value) {
 
 func tick(s: browser.Value, now: f64) {
     s.queued = false
-    if !s.ready || browser.Global().document.hidden {
+    if !s.ready || s.suspended || browser.Global().document.hidden {
         return
     }
     s.dirty = false
@@ -659,6 +659,12 @@ func stop(s: browser.Value, message: str) {
     s.ready = false
     s.closed = true
     s.canvas.dataset.state = "closed"
+    if s.embed {
+        s.canvas.selena = null
+        if s.observer {
+            s.observer.disconnect()
+        }
+    }
     if s.pages {
         s.pages.close()
     }
@@ -1099,7 +1105,7 @@ func controls(s: browser.Value) {
         }
     }
     canvas.onwheel = |e: browser.Value| {
-        if !e.ctrlKey {
+        if !s.embed && !e.ctrlKey {
             e.preventDefault()
             var unit = 1
             if e.deltaMode == 1 {
@@ -1115,6 +1121,70 @@ func controls(s: browser.Value) {
             resetView(s)
         }
     }
+}
+
+// Same-origin callers get a small camera interface, never the graph's
+// buffers or device. Validate a whole exposure before disturbing the old one.
+func mountControls(s: browser.Value) {
+    let env = browser.Global()
+    let api = browser.Object.{  }
+    api.setPlaying = |playing: bool| {
+        if s.ready && (playing == true || playing == false) && s.play != playing {
+            s.play = playing
+            playback(s)
+        }
+    }
+    api.reset = |unused: browser.Value| {
+        if s.ready {
+            resetView(s)
+        }
+    }
+    if s.photo {
+        api.expose = |focus: f64, fNumber: f64, samples: f64| {
+            if !s.ready || !env.Number.isFinite(focus) || focus < 1 || focus > 120 || !env.Number.isFinite(fNumber) || fNumber < 0.81 || fNumber > 64 || !env.Number.isInteger(samples) || samples < 2 || samples > 64 {
+                return false
+            }
+            s.play = false
+            s.photo.active = true
+            s.photo.focus = focus
+            s.photo.fNumber = fNumber
+            s.photo.limit = samples
+            updateLens(s)
+            playback(s)
+            return true
+        }
+    }
+    if s.motion && s.motion.Control && s.view {
+        // Touch only the view bytes. A failed edit must not leak partial
+        // changes into the next camera update or invalidate a good exposure.
+        let backup = s.view.slice()
+        api.control = |channel: f64, x: f64, y: f64, z: f64| {
+            if !s.ready || !env.Number.isSafeInteger(channel) || channel < 0 || !env.Number.isFinite(x) || !env.Number.isFinite(y) || !env.Number.isFinite(z) {
+                return false
+            }
+            backup.set(s.view)
+            let ok = browser.Try(|unused: browser.Value| s.motion.Control(channel, x, y, z, s.view.byteOffset, s.view.length), |err: browser.Value| false)
+            if !ok {
+                s.view.set(backup)
+                return false
+            }
+            restartExposure(s)
+            request(s)
+            return true
+        }
+    }
+    s.canvas.selena = api
+    if env.IntersectionObserver {
+        s.observer = browser.New(env.IntersectionObserver, |entries: browser.Value| {
+            s.suspended = !entries[entries.length - 1].isIntersecting
+            s.last = 0
+            if !s.suspended && (s.dirty || s.play) {
+                request(s)
+            }
+        })
+        s.observer.observe(s.canvas)
+    }
+    s.canvas.dispatchEvent(browser.New(env.Event, "selena-ready"))
 }
 
 func ready(s: browser.Value) {
@@ -1161,6 +1231,9 @@ func ready(s: browser.Value) {
     element("status").hidden = true
     element("controls").hidden = false
     playback(s)
+    if s.embed {
+        mountControls(s)
+    }
 }
 
 func start(s: browser.Value, device: browser.Value) {
@@ -1193,6 +1266,11 @@ func main() {
     let query = browser.New(env.URLSearchParams, env.location.search)
     let s = browser.Object.{ canvas: element("frame"), plan: descriptor("graph"), steps: browser.Array(), slots: browser.Array(), shaders: browser.New(env.Map), buffers: browser.New(env.Map), samplers: browser.New(env.Map), views: browser.New(env.Map), submitted: 0, pending: 0, finished: 0, play: !query.has("paused") && !env.matchMedia("(prefers-reduced-motion: reduce)").matches }
     s.capture = query.has("feedback")
+    s.embed = query.has("embed")
+    if s.embed {
+        env.document.body.dataset.embed = true
+        s.canvas.setAttribute("aria-label", "Scene. Space toggles playback. Arrow keys turn, plus and minus zoom, Home resets.")
+    }
     if element("exposure") {
         setupExposure(s, query)
     }

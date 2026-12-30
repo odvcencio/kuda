@@ -435,6 +435,60 @@ Otherwise, the square canvas follows the display scale up to the graph's
 `maxSide`. Use `?count=8` for a graph with conditional passes. The default
 of zero skips those passes and uses their fallback buffers.
 
+### Embed a graph in a page
+
+Load the compiled HTML in a square iframe with `?embed&paused`. The canvas
+fills the frame and keeps drag, keyboard and tap-to-focus controls. Wheel
+and vertical touch scrolling stay with the page. Embedded playback stops
+submitting work out of view and resumes without advancing the scene clock
+by the time spent offscreen. Leave off `paused` for autoplay that respects
+the reader's reduced-motion preference.
+
+From a same-origin Kuda browser module, find `frame` in the iframe's
+`contentDocument`. Its `selena` property becomes available when the canvas
+fires `selena-ready`. Check the property first in case the event already
+fired. It clears on device loss. No cross-origin message channel is needed.
+
+| Call on `canvas.selena` | Result |
+| --- | --- |
+| `setPlaying(false)` | Pause at the current time. Use `true` to leave exposure mode and play. |
+| `reset()` | Restore the first frame and camera without changing playback. |
+| `expose(2.78, 1.4, 16)` | Freeze the scene and accumulate 16 samples at 2.78 m and f/1.4. Only present with `--accumulate`. |
+
+`expose` returns false without changing the camera if the focus is outside
+1–120 m, aperture outside f/0.81–64 or sample count outside 2–64 whole
+samples. Read `canvas.dataset.exposure` for `off`, `sampling` or `ready`.
+
+#### Change a material without replacing the frame
+
+The optional motion export below lets a page adjust a scene while it plays
+or while it is paused. For example, a view with a mode at byte 152 can
+switch between three ways of shading the same mesh.
+
+```kd
+func Control(channel: f64, x: f64, y: f64, z: f64, mut view: []mut u8) -> bool {
+    guard channel == 0.0 && y == 0.0 && z == 0.0 && view.len == 176 else {
+        return false
+    }
+    guard x == 0.0 || x == 1.0 || x == 2.0 else { return false }
+    let bits = math.f32_bits(x as f32)
+    for i in 0..4 {
+        view[152 + i] = (bits >> ((8 * i) as u32)) as u8
+    }
+    return true
+}
+```
+
+Call `canvas.selena.control(0, 2, 0, 0)` to select mode 2. Kuda checks the
+signature before emitting the page. The first argument must be a nonnegative
+safe integer, and the other three must be finite. The scene owns their meaning.
+Return true to keep the edit, restart any exposure and schedule a frame.
+Return false to restore the previous view bytes. Keep edits in the view and
+leave those bytes alone in `Animate`. The player preserves the clock, camera,
+geometry and GPU allocations.
+
+### Frame scheduling
+
 The player compiles pipelines asynchronously and records reusable WebGPU
 render bundles. It keeps the mesh, pipelines, buffers and fixed targets
 across frames and rebuilds size-dependent views on resize. A `once`
