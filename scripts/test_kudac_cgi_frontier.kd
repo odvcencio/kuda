@@ -1,0 +1,1332 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end verification suite for the unified CGI production rendering
+// pipeline registered in std.render (envmap, volume_transport, guiding,
+// gpu_scene, pipeline) plus std.selena, std.color, std.imageqa, and std.stage.
+pkg main
+
+import (
+    std.color
+    std.imageqa
+    std.math as smath
+    std.render
+    std.selena
+    std.stage
+)
+
+const (
+    ShotW: usize = 16
+    ShotH: usize = 12
+    ShotPixels: usize = 192
+    ShotRgbLen: usize = 576
+    ShotRgbaLen: usize = 768
+)
+
+struct FilmStorage {
+    beauty: [ShotRgbLen]f32,
+    emission: [ShotRgbLen]f32,
+    directDiffuse: [ShotRgbLen]f32,
+    indirectDiffuse: [ShotRgbLen]f32,
+    directGlossy: [ShotRgbLen]f32,
+    indirectGlossy: [ShotRgbLen]f32,
+    transmission: [ShotRgbLen]f32,
+    albedo: [ShotRgbLen]f32,
+    normal: [ShotRgbLen]f32,
+    depth: [ShotPixels]f32,
+    cryptoId: [ShotPixels]f32,
+    cryptoCov: [ShotPixels]f32,
+}
+
+func makeAovs(f: &mut FilmStorage) -> render.FilmAovs {
+    return render.FilmAovs.{
+        beauty: f.beauty[..],
+        emission: f.emission[..],
+        directDiffuse: f.directDiffuse[..],
+        indirectDiffuse: f.indirectDiffuse[..],
+        directGlossy: f.directGlossy[..],
+        indirectGlossy: f.indirectGlossy[..],
+        transmission: f.transmission[..],
+        albedo: f.albedo[..],
+        normal: f.normal[..],
+        depth: f.depth[..],
+        cryptoId: f.cryptoId[..],
+        cryptoCov: f.cryptoCov[..],
+    }
+}
+
+func zeroFilm(f: &mut FilmStorage) {
+    for i in 0..ShotRgbLen {
+        f.beauty[i] = 0.0f32
+        f.emission[i] = 0.0f32
+        f.directDiffuse[i] = 0.0f32
+        f.indirectDiffuse[i] = 0.0f32
+        f.directGlossy[i] = 0.0f32
+        f.indirectGlossy[i] = 0.0f32
+        f.transmission[i] = 0.0f32
+        f.albedo[i] = 0.0f32
+        f.normal[i] = 0.0f32
+    }
+    for i in 0..ShotPixels {
+        f.depth[i] = 0.0f32
+        f.cryptoId[i] = 0.0f32
+        f.cryptoCov[i] = 0.0f32
+    }
+}
+
+func fillUnitBox(pts: &mut [24]selena.Vec3, nms: &mut [24]selena.Vec3, idx: &mut [36]u32) {
+    let h = 0.5
+    // Front +Z
+    pts[0] = selena.Vec3.{ x: -h, y: -h, z: h }
+    pts[1] = selena.Vec3.{ x: h, y: -h, z: h }
+    pts[2] = selena.Vec3.{ x: h, y: h, z: h }
+    pts[3] = selena.Vec3.{ x: -h, y: h, z: h }
+    for k in 0..4 {
+        nms[k] = selena.Vec3.{ z: 1.0 }
+    }
+    // Back -Z
+    pts[4] = selena.Vec3.{ x: h, y: -h, z: -h }
+    pts[5] = selena.Vec3.{ x: -h, y: -h, z: -h }
+    pts[6] = selena.Vec3.{ x: -h, y: h, z: -h }
+    pts[7] = selena.Vec3.{ x: h, y: h, z: -h }
+    for k in 4..8 {
+        nms[k] = selena.Vec3.{ z: -1.0 }
+    }
+    // Right +X
+    pts[8] = selena.Vec3.{ x: h, y: -h, z: h }
+    pts[9] = selena.Vec3.{ x: h, y: -h, z: -h }
+    pts[10] = selena.Vec3.{ x: h, y: h, z: -h }
+    pts[11] = selena.Vec3.{ x: h, y: h, z: h }
+    for k in 8..12 {
+        nms[k] = selena.Vec3.{ x: 1.0 }
+    }
+    // Left -X
+    pts[12] = selena.Vec3.{ x: -h, y: -h, z: -h }
+    pts[13] = selena.Vec3.{ x: -h, y: -h, z: h }
+    pts[14] = selena.Vec3.{ x: -h, y: h, z: h }
+    pts[15] = selena.Vec3.{ x: -h, y: h, z: -h }
+    for k in 12..16 {
+        nms[k] = selena.Vec3.{ x: -1.0 }
+    }
+    // Top +Y
+    pts[16] = selena.Vec3.{ x: -h, y: h, z: h }
+    pts[17] = selena.Vec3.{ x: h, y: h, z: h }
+    pts[18] = selena.Vec3.{ x: h, y: h, z: -h }
+    pts[19] = selena.Vec3.{ x: -h, y: h, z: -h }
+    for k in 16..20 {
+        nms[k] = selena.Vec3.{ y: 1.0 }
+    }
+    // Bottom -Y
+    pts[20] = selena.Vec3.{ x: -h, y: -h, z: -h }
+    pts[21] = selena.Vec3.{ x: h, y: -h, z: -h }
+    pts[22] = selena.Vec3.{ x: h, y: -h, z: h }
+    pts[23] = selena.Vec3.{ x: -h, y: -h, z: h }
+    for k in 20..24 {
+        nms[k] = selena.Vec3.{ y: -1.0 }
+    }
+    var ii: usize = 0
+    for f in 0..6 {
+        let b = (f * 4) as u32
+        idx[ii] = b
+        idx[ii + 1] = b + 1
+        idx[ii + 2] = b + 2
+        idx[ii + 3] = b
+        idx[ii + 4] = b + 2
+        idx[ii + 5] = b + 3
+        ii += 6
+    }
+}
+
+func fillQuad(pts: &mut [4]selena.Vec3, nms: &mut [4]selena.Vec3, idx: &mut [6]u32) {
+    pts[0] = selena.Vec3.{ x: -0.5, y: 0.0, z: 0.5 }
+    pts[1] = selena.Vec3.{ x: 0.5, y: 0.0, z: 0.5 }
+    pts[2] = selena.Vec3.{ x: 0.5, y: 0.0, z: -0.5 }
+    pts[3] = selena.Vec3.{ x: -0.5, y: 0.0, z: -0.5 }
+    for i in 0..4 {
+        nms[i] = selena.Vec3.{ y: 1.0 }
+    }
+    idx[0] = 0
+    idx[1] = 1
+    idx[2] = 2
+    idx[3] = 0
+    idx[4] = 2
+    idx[5] = 3
+}
+
+func strContains(hay: str, needle: str) -> bool {
+    return str.index_of(hay, needle) >= 0
+}
+
+func testRng(state: &mut u64) -> f64 {
+    var z = *state + 0x9e3779b97f4a7c15u64
+    *state = z
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^= (z >> 31u64)
+    return ((z >> 11u64) as f64) * 1.1102230246251565e-16
+}
+
+func luma3(r: f32, g: f32, b: f32) -> f64 {
+    return 0.2126 * (r as f64) + 0.7152 * (g as f64) + 0.0722 * (b as f64)
+}
+
+func meanLuma(rgb: []f32, pixels: usize) -> f64 {
+    var sum = 0.0
+    for p in 0..pixels {
+        let i = p * 3
+        sum += luma3(rgb[i], rgb[i + 1], rgb[i + 2])
+    }
+    return sum / (pixels as f64)
+}
+
+func f32FromLe(src: []u8, off: usize) -> f32 {
+    let bits = (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+    return math.f32_from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Nishita physical sky + HDRI 2D CDF integral ≈ 1.0 & Sample vs Pdf parity
+// ---------------------------------------------------------------------------
+func testEnvMapAndSky() -> bool uses /io/stdout:wo {
+    let ew: usize = 32
+    let eh: usize = 16
+    var envRgb: [1536]f32
+    var marg: [17]f64
+    var cond: [528]f64
+    var rowW: [16]f64
+    var totalW: f64 = 0.0
+    let sky = render.DefaultSkyParams()
+    guard render.BakePhysicalSkyEnv(&sky, ew, eh, envRgb[..]) else {
+        println("FAIL 1: BakePhysicalSkyEnv")
+        return false
+    }
+    let zenith = render.EnvMapEval(envRgb[..], ew, eh, selena.Vec3.{ y: 1.0 })
+    let sunRad = render.EnvMapEval(envRgb[..], ew, eh, sky.sunDir)
+    guard smath.IsFiniteF64(zenith.x) && smath.IsFiniteF64(zenith.z) && zenith.z > zenith.x && sunRad.x > zenith.x else {
+        println("FAIL 1: sky physics zenith=({},{},{}) sun=({},{},{})", zenith.x, zenith.y, zenith.z, sunRad.x, sunRad.y, sunRad.z)
+        return false
+    }
+    guard render.EnvMapBuild(envRgb[..], ew, eh, marg[..], cond[..], rowW[..], &mut totalW) else {
+        println("FAIL 1: EnvMapBuild")
+        return false
+    }
+    guard totalW > 0.0 && marg[0] == 0.0 && math.abs(marg[eh] - 1.0) < 1.0e-12 else {
+        println("FAIL 1: CDF endpoints totalW={} m0={} mH={}", totalW, marg[0], marg[eh])
+        return false
+    }
+    // Quadrature integral of EnvMapPdf over sphere (midpoint per equirect cell).
+    let pi = 3.141592653589793
+    let dPhi = (2.0 * pi) / (ew as f64)
+    let dTheta = pi / (eh as f64)
+    var integral = 0.0
+    for iy in 0..eh {
+        let v = ((iy as f64) + 0.5) / (eh as f64)
+        let sinT = smath.SinF64(v * pi)
+        for ix in 0..ew {
+            let u = ((ix as f64) + 0.5) / (ew as f64)
+            let dir = render.EnvMapUvToDir(u, v)
+            let pdf = render.EnvMapPdf(rowW[..], totalW, envRgb[..], ew, eh, dir)
+            integral += pdf * sinT * dTheta * dPhi
+        }
+    }
+    guard math.abs(integral - 1.0) < 0.02 else {
+        println("FAIL 1: EnvMapPdf sphere integral={} (expected ~1.0)", integral)
+        return false
+    }
+    // Sample vs Pdf parity + power heuristic partition.
+    var rng: u64 = 0x12345678u64
+    var validCount: usize = 0
+    var maxParityErr = 0.0
+    for _k in 0..256 {
+        let u0 = testRng(&mut rng)
+        let u1 = testRng(&mut rng)
+        let es = render.EnvMapSample(envRgb[..], ew, eh, marg[..], cond[..], rowW[..], totalW, [u0, u1])
+        if es.valid {
+            validCount += 1
+            let pEval = render.EnvMapPdf(rowW[..], totalW, envRgb[..], ew, eh, es.dir)
+            let err = math.abs(es.pdf - pEval)
+            if err > maxParityErr {
+                maxParityErr = err
+            }
+            if err > 1.0e-7 {
+                println("FAIL 1: Sample vs Pdf mismatch {} vs {} (err={})", es.pdf, pEval, err)
+                return false
+            }
+        }
+    }
+    let hwSum = render.EnvPowerHeuristic(0.3, 1.7) + render.EnvPowerHeuristic(1.7, 0.3)
+    guard validCount >= 200 && math.abs(hwSum - 1.0) < 1.0e-12 else {
+        println("FAIL 1: validCount={} hwSum={}", validCount, hwSum)
+        return false
+    }
+    println("PASS 1/7 EnvMap & Nishita sky: integral={} maxPdfParityErr={} validSamples={}/256", integral, maxParityErr, validCount)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 2. KVG1 NanoVDB volume delta/ratio tracking + Draine phase + Planck blackbody
+// ---------------------------------------------------------------------------
+func testVolumeTransport() -> bool uses /io/stdout:wo {
+    let dim: usize = 12
+    var dens: [1728]f32
+    var temps: [1728]f32
+    for z in 0..dim {
+        for y in 0..dim {
+            for x in 0..dim {
+                let idx = (z * dim + y) * dim + x
+                if x >= 2 && x < 10 && y >= 2 && y < 10 && z >= 2 && z < 10 {
+                    dens[idx] = 0.5f32
+                    temps[idx] = 2800.0f32
+                } else {
+                    dens[idx] = 0.0f32
+                    temps[idx] = 0.0f32
+                }
+            }
+        }
+    }
+    var densBuf: [65536]u8
+    var tempBuf: [65536]u8
+    let voxelSize = 0.25f32
+    let origin = selena.Vec3.{ x: -1.5, y: -1.5, z: -1.5 }
+    let dBuild = selena.BuildSparseGrid(dens[..], dim, dim, dim, voxelSize, origin, densBuf[..])
+    let tBuild = selena.BuildSparseGrid(temps[..], dim, dim, dim, voxelSize, origin, tempBuf[..])
+    guard dBuild.err == 0 && tBuild.err == 0 else {
+        println("FAIL 2: BuildSparseGrid densErr={} tempErr={}", dBuild.err, tBuild.err)
+        return false
+    }
+    let dGrid = selena.SparseGridOpen(densBuf[0..dBuild.val])
+    let tGrid = selena.SparseGridOpen(tempBuf[0..tBuild.val])
+    guard dGrid.valid && tGrid.valid else {
+        println("FAIL 2: SparseGridOpen failed")
+        return false
+    }
+    var med = render.DefaultVolumeMedium(dGrid)
+    med.tempGrid = tGrid
+    med.hasTempGrid = true
+    med.densityScale = 1.0
+    med.phaseG = 0.6
+    med.draineAlpha = 1.0
+    med.emissionScale = 0.5
+    med.tempMinK = 1000.0
+    med.tempMaxK = 10000.0
+
+    // Planck blackbody physics check.
+    let bbWarm = render.BlackbodyRgbACEScg(2000.0)
+    let bbCool = render.BlackbodyRgbACEScg(10000.0)
+    let bbZero = render.BlackbodySpectral(0.0, 550.0)
+    let bbVis = render.BlackbodySpectral(6500.0, 550.0)
+    guard bbZero == 0.0 && bbVis > 0.0 && bbWarm.x > bbWarm.z && bbCool.z > bbCool.x else {
+        println("FAIL 2: Blackbody warm=({},{},{}) cool=({},{},{})", bbWarm.x, bbWarm.y, bbWarm.z, bbCool.x, bbCool.y, bbCool.z)
+        return false
+    }
+
+    // Draine phase function normalization & SampleDraine parity.
+    let pi = 3.141592653589793
+    var pInt = 0.0
+    let nCos: usize = 64
+    let du = 2.0 / (nCos as f64)
+    for k in 0..nCos {
+        let mu = -1.0 + ((k as f64) + 0.5) * du
+        pInt += render.PhaseDraine(mu, 0.6, 1.0) * 2.0 * pi * du
+    }
+    let ps = render.SampleDraine(selena.Vec3.{ z: 1.0 }, 0.6, 1.0, [0.37, 0.61])
+    let pCheck = render.PhaseDraine(ps.direction.z, 0.6, 1.0)
+    guard math.abs(pInt - 1.0) < 0.01 && math.abs(ps.pdf - pCheck) < 1.0e-7 else {
+        println("FAIL 2: Draine integral={} samplePdf={} evalPdf={}", pInt, ps.pdf, pCheck)
+        return false
+    }
+
+    // Ratio tracking vs Beer-Lambert exp(-tau), tau ~= 0.5 * (8 * 0.25) = 1.0.
+    let orig = selena.Vec3.{ x: 0.0, y: 0.0, z: -2.0 }
+    let dir = selena.Vec3.{ z: 1.0 }
+    var sumTr = 0.0
+    let nRatio: usize = 1024
+    for i in 0..nRatio {
+        sumTr += render.VolumeRatioTransmittance(&med, orig, dir, 0.0, 5.0, (i as u64) + 1u64)
+    }
+    let meanTr = sumTr / (nRatio as f64)
+    let exactTr = smath.ExpF64(-1.0)
+    guard math.abs(meanTr - exactTr) < 0.06 else {
+        println("FAIL 2: RatioTracking meanTr={} vs exact={}", meanTr, exactTr)
+        return false
+    }
+
+    // Delta tracking with blackbody emission.
+    var scatterCount: usize = 0
+    var emitCount: usize = 0
+    let nDelta: usize = 512
+    for i in 0..nDelta {
+        let vr = render.VolumeSampleSegment(&med, orig, dir, 0.0, 5.0, (i as u64) + 10001u64)
+        if vr.scattered {
+            scatterCount += 1
+        }
+        if vr.emission.x > 0.0 || vr.emission.y > 0.0 || vr.emission.z > 0.0 {
+            emitCount += 1
+        }
+    }
+    let escapeFrac = ((nDelta - scatterCount) as f64) / (nDelta as f64)
+    guard scatterCount > 100 && emitCount > 100 && math.abs(escapeFrac - exactTr) < 0.1 else {
+        println("FAIL 2: DeltaTracking scatter={} emit={} escapeFrac={} exact={}", scatterCount, emitCount, escapeFrac, exactTr)
+        return false
+    }
+    println("PASS 2/7 Volume KVG1: ratioTr={} (exact={}) deltaEscape={} scatter={} emit={} draineInt={}", meanTr, exactTr, escapeFrac, scatterCount, emitCount, pInt)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 3. Random-Walk SSS red-shifted translucent exit vs opaque (std.imageqa)
+// ---------------------------------------------------------------------------
+func testRandomWalkSss() -> bool uses /io/stdout:wo {
+    var boxPts: [24]selena.Vec3
+    var boxNms: [24]selena.Vec3
+    var boxIdx: [36]u32
+    fillUnitBox(&mut boxPts, &mut boxNms, &mut boxIdx)
+    var bNodes: [23]selena.BVHNode
+    var bOrder: [12]u32
+    let bn = selena.BuildBVH(boxPts[..], boxIdx[..], bNodes[..], bOrder[..])
+    var emptyUv: [0]selena.Vec3
+    let blas: [1]selena.BlasMesh = [selena.MakeBlasMesh(boxPts[..], boxNms[..], emptyUv[..], boxIdx[..], bNodes[..bn], bOrder[..])]
+    let xf = selena.TlasScale(selena.Vec3.{ x: 1.8, y: 1.8, z: 0.35 })
+    let insts: [1]selena.TlasInstance = [selena.MakeTlasInstance(0, blas[0].localBox, xf, xf, 0, 7, "/Slab").val]
+    var tNodes: [1]selena.BVHNode
+    var tOrder: [1]u32
+    let tn = selena.BuildTlas(insts[..], tNodes[..], tOrder[..])
+
+    // Direct TraceRandomWalkSSS red-shift check.
+    var sumExitR = 0.0
+    var sumExitB = 0.0
+    var exitHits: usize = 0
+    for i in 0..128 {
+        let er = render.TraceRandomWalkSSS(
+            tNodes[..tn],
+            tOrder[..],
+            insts[..],
+            blas[..],
+            7u32,
+            0,
+            0.0,
+            selena.Vec3.{ x: 0.0, y: 0.0, z: 0.175 },
+            selena.Vec3.{ z: 1.0 },
+            selena.Vec3.{ x: 0.95, y: 0.25, z: 0.15 },
+            0.5,
+            selena.Vec3.{ x: 1.5, y: 0.25, z: 0.1 },
+            0.2,
+            64u32,
+            (i as u64) + 501u64,
+        )
+        if er.exited {
+            exitHits += 1
+            sumExitR += er.weight.x
+            sumExitB += er.weight.z
+        }
+    }
+    guard exitHits > 40 && sumExitR > sumExitB * 1.5 else {
+        println("FAIL 3: SSS direct exits={} R={} B={}", exitHits, sumExitR, sumExitB)
+        return false
+    }
+
+    // Compare backlit translucent slab (enableSss=true) vs opaque (enableSss=false).
+    var matP = selena.DefaultOpenPBR()
+    matP.baseColor = selena.Vec3.{ x: 0.3, y: 0.2, z: 0.2 }
+    matP.specularWeight = 0.05
+    matP.subsurfaceWeight = 1.0
+    matP.subsurfaceColor = selena.Vec3.{ x: 0.95, y: 0.25, z: 0.15 }
+    matP.subsurfaceRadius = 0.6
+    matP.subsurfaceRadiusScale = selena.Vec3.{ x: 1.5, y: 0.25, z: 0.1 }
+    let mats: [1]render.StudioMaterial = [render.MakeStudioMaterial("wax_red", matP)]
+    let backLight: [1]selena.LightPrim = [selena.MakeAreaQuadLight(selena.Vec3.{ x: -1.2, y: -1.2, z: -0.9 }, selena.Vec3.{ x: 2.4, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 2.4, z: 0.0 }, selena.Vec3.{ x: 24.0, y: 24.0, z: 24.0 }, 0, true)]
+    var lNodes: [1]selena.LightTreeNode
+    var lOrder: [1]u32
+    let ln = selena.BuildLightTree(backLight[..], lNodes[..], lOrder[..])
+    let scene = render.StudioScene.{
+        tlasNodes: tNodes[..tn],
+        tlasOrder: tOrder[..],
+        instances: insts[..],
+        blasList: blas[..],
+        materials: mats[..],
+        lights: backLight[..],
+        lightNodes: lNodes[..ln],
+        lightOrder: lOrder[..],
+        envColor: selena.Vec3.{  },
+        envSpec: color.FitRgbToSpectrum([0.0001, 0.0001, 0.0001]),
+    }
+    let cam = render.StudioCamera.{
+        pos: selena.Vec3.{ x: 0.0, y: 0.0, z: 1.6 },
+        target: selena.Vec3.{ x: 0.0, y: 0.0, z: 0.0 },
+        up: selena.Vec3.{ y: 1.0 },
+        fovYDeg: 35.0,
+        aperture: 0.0,
+        focusDist: 1.6,
+        shutterOpen: 0.0,
+        shutterClose: 1.0,
+        width: ShotW,
+        height: ShotH,
+    }
+    var filmSss: FilmStorage
+    var filmOpq: FilmStorage
+    zeroFilm(&mut filmSss)
+    zeroFilm(&mut filmOpq)
+    var aovsSss = makeAovs(&mut filmSss)
+    var aovsOpq = makeAovs(&mut filmOpq)
+    var cfgSss = render.DefaultCgiConfig(ShotW, ShotH, 16u32)
+    cfgSss.base.maxBounces = 2u32
+    cfgSss.enableSss = true
+    cfgSss.sssG = 0.25
+    cfgSss.sssMaxSteps = 64u32
+    var cfgOpq = cfgSss
+    cfgOpq.enableSss = false
+    let _ns = render.RenderCGITile(&scene, &cam, &cfgSss, none, none, 0, 0, ShotW, ShotH, 0u32, 16u32, none, none, &mut aovsSss)
+    let _no = render.RenderCGITile(&scene, &cam, &cfgOpq, none, none, 0, 0, ShotW, ShotH, 0u32, 16u32, none, none, &mut aovsOpq)
+    var sssR = 0.0
+    var sssB = 0.0
+    var opqR = 0.0
+    for p in 0..ShotPixels {
+        let i = p * 3
+        sssR += filmSss.beauty[i] as f64
+        sssB += filmSss.beauty[i + 2] as f64
+        opqR += filmOpq.beauty[i] as f64
+    }
+    let qa = imageqa.CompareImages(filmOpq.beauty[..], filmSss.beauty[..], ShotW, ShotH, imageqa.QaThresholds.{ minSsim: 0.0, maxDe00P95: 100.0, maxDe00Mean: 100.0 })
+    guard sssR > opqR + 1.0 && sssR > sssB * 1.5 && qa.de00Mean > 1.0 && qa.mse > 1.0e-4 else {
+        println("FAIL 3: SSS vs opaque sssR={} sssB={} opqR={} de00Mean={} mse={}", sssR, sssB, opqR, qa.de00Mean, qa.mse)
+        return false
+    }
+    println("PASS 3/7 Random-Walk SSS: exits={}/128 sssR={} sssB={} opqR={} de00Mean={} mse={}", exitHits, sssR, sssB, opqR, qa.de00Mean, qa.mse)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 4. SD-Tree path guiding: concentration & variance reduction vs uniform
+// ---------------------------------------------------------------------------
+func testSdTreeGuiding() -> bool uses /io/stdout:wo {
+    var spatial: [64]render.SdSpatialNode
+    var quad: [1024]render.SdQuadNode
+    var dtrees: [64]render.SdDTreeHeader
+    var tree = render.SdTreeInit(selena.Vec3.{ x: -5.0, y: -5.0, z: -5.0 }, selena.Vec3.{ x: 5.0, y: 5.0, z: 5.0 }, spatial[..], quad[..], dtrees[..], 64u64)
+
+    let targetDir = selena.Vec3.{ x: 0.0, y: 0.2, z: 0.9797958971132712 }
+    let darkDir = selena.Vec3.{ x: 0.0, y: -0.2, z: -0.9797958971132712 }
+    let probePos = selena.Vec3.{ x: 0.0, y: 0.0, z: 0.0 }
+    let pi = 3.141592653589793
+    let invFourPi = 1.0 / (4.0 * pi)
+
+    // Train over 2 passes + refine.
+    var rng: u64 = 0xfeedfaceu64
+    for pass in 0..2u32 {
+        for _i in 0..512 {
+            let u = testRng(&mut rng)
+            let v = testRng(&mut rng)
+            let d = render.CylindricalToDir(u, v)
+            let dotT = d.x * targetDir.x + d.y * targetDir.y + d.z * targetDir.z
+            let rad = if dotT > 0.85 {
+                20.0
+            } else {
+                0.05
+            }
+            render.SdTreeRecord(&mut tree, probePos, d, rad)
+        }
+        render.SdTreeRefine(&mut tree, pass)
+    }
+
+    let pdfBright = render.SdTreePdf(&tree, probePos, targetDir)
+    let pdfDark = render.SdTreePdf(&tree, probePos, darkDir)
+    guard tree.quadCount > 1 && pdfBright > pdfDark * 3.0 else {
+        println("FAIL 4: SD-Tree did not concentrate energy quadCount={} pdfBright={} pdfDark={}", tree.quadCount, pdfBright, pdfDark)
+        return false
+    }
+
+    // Compare estimator variance: uniform sphere vs SD-Tree guided.
+    let nEst: usize = 512
+    var uSum = 0.0
+    var uSum2 = 0.0
+    var gSum = 0.0
+    var gSum2 = 0.0
+    for _i in 0..nEst {
+        let u0 = testRng(&mut rng)
+        let u1 = testRng(&mut rng)
+        let du = render.CylindricalToDir(u0, u1)
+        let dotU = du.x * targetDir.x + du.y * targetDir.y + du.z * targetDir.z
+        let fU = if dotU > 0.85 {
+            20.0
+        } else {
+            0.05
+        }
+        let estU = fU / invFourPi
+        uSum += estU
+        uSum2 += estU * estU
+
+        let gs = render.SdTreeSample(&tree, probePos, [u0, u1])
+        if gs.valid && gs.pdf > 1.0e-12 {
+            let dotG = gs.dir.x * targetDir.x + gs.dir.y * targetDir.y + gs.dir.z * targetDir.z
+            let fG = if dotG > 0.85 {
+                20.0
+            } else {
+                0.05
+            }
+            let estG = fG / gs.pdf
+            gSum += estG
+            gSum2 += estG * estG
+        }
+    }
+    let nf = nEst as f64
+    let varU = (uSum2 / nf) - (uSum / nf) * (uSum / nf)
+    let varG = (gSum2 / nf) - (gSum / nf) * (gSum / nf)
+    guard varG < varU * 0.85 else {
+        println("FAIL 4: Guiding variance not reduced varG={} vs varU={}", varG, varU)
+        return false
+    }
+    println("PASS 4/7 SD-Tree Guiding: quadNodes={} pdfBright={} pdfDark={} varGuided={} < varUniform={}", tree.quadCount, pdfBright, pdfDark, varG, varU)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 5. Welford adaptive + hue-preserving firefly clamp + offline denoiser QA
+// ---------------------------------------------------------------------------
+func testAdaptiveClampAndDenoise() -> bool uses /io/stdout:wo {
+    // 1. Hue-preserving firefly clamp.
+    let raw = selena.Vec3.{ x: 10.0, y: 4.0, z: 2.0 }
+    let cl = render.ClampFirefly(raw, 2.0)
+    let clLum = 0.2126 * cl.x + 0.7152 * cl.y + 0.0722 * cl.z
+    guard math.abs(clLum - 2.0) < 1.0e-9 && math.abs(cl.y / cl.x - 0.4) < 1.0e-9 && math.abs(cl.z / cl.x - 0.2) < 1.0e-9 else {
+        println("FAIL 5: ClampFirefly ({},{},{}) lum={}", cl.x, cl.y, cl.z, clLum)
+        return false
+    }
+
+    // 2. Welford adaptive early-stop.
+    var aCnt: [2]u32
+    var aMean: [2]f64
+    var aM2: [2]f64
+    var aConv: [2]u8
+    var stats = render.AdaptivePixelStats.{ count: aCnt[..], mean: aMean[..], m2: aM2[..], converged: aConv[..] }
+    let aCfg = render.AdaptiveConfig.{ minSamples: 4u32, maxSamples: 32u32, relStdErrTarget: 0.02, minMeanLuma: 0.01 }
+    for _s in 0..32u32 {
+        if aConv[0] == 0u8 {
+            let _ = render.AdaptiveUpdatePixel(&mut stats, 0, 0.5, &aCfg)
+        }
+        if aConv[1] == 0u8 {
+            let osc = if (_s & 1u32) == 0u32 {
+                0.05
+            } else {
+                1.5
+            }
+            let _ = render.AdaptiveUpdatePixel(&mut stats, 1, osc, &aCfg)
+        }
+    }
+    guard aCnt[0] == 4u32 && aConv[0] == 1u8 && aCnt[1] > aCnt[0] else {
+        println("FAIL 5: Adaptive counts flat={} noisy={}", aCnt[0], aCnt[1])
+        return false
+    }
+
+    // 3. Offline cross-bilateral A-Trous denoiser MSE/SSIM gain.
+    let w: usize = 16
+    let h: usize = 12
+    let pix = w * h
+    let rgbN = pix * 3
+    var clean: [576]f32
+    var noisy: [576]f32
+    var albedo: [576]f32
+    var normal: [576]f32
+    var depth: [192]f32
+    var rng: u64 = 0xcafebabeu64
+    for y in 0..h {
+        for x in 0..w {
+            let p = y * w + x
+            let i = p * 3
+            let baseR = if x < w / 2 {
+                0.65f32
+            } else {
+                0.25f32
+            }
+            let baseG = if y < h / 2 {
+                0.55f32
+            } else {
+                0.35f32
+            }
+            let baseB = 0.45f32
+            clean[i] = baseR
+            clean[i + 1] = baseG
+            clean[i + 2] = baseB
+            albedo[i] = 0.8f32
+            albedo[i + 1] = 0.8f32
+            albedo[i + 2] = 0.8f32
+            normal[i] = 0.0f32
+            normal[i + 1] = 0.0f32
+            normal[i + 2] = 1.0f32
+            depth[p] = 2.0f32
+            let n0 = (testRng(&mut rng) - 0.5) * 0.25
+            let n1 = (testRng(&mut rng) - 0.5) * 0.25
+            let n2 = (testRng(&mut rng) - 0.5) * 0.25
+            noisy[i] = math.max(0.0, (baseR as f64) + n0) as f32
+            noisy[i + 1] = math.max(0.0, (baseG as f64) + n1) as f32
+            noisy[i + 2] = math.max(0.0, (baseB as f64) + n2) as f32
+        }
+    }
+    // Inject isolated firefly spikes.
+    noisy[(2 * w + 3) * 3] = 8.0f32
+    noisy[(8 * w + 11) * 3 + 1] = 9.0f32
+    var irrA: [576]f32
+    var irrB: [576]f32
+    var varA: [192]f32
+    var varB: [192]f32
+    var denoised: [576]f32
+    guard render.DenoiseOfflineAovs(noisy[..rgbN], albedo[..rgbN], normal[..rgbN], depth[..pix], w, h, irrA[..rgbN], irrB[..rgbN], varA[..pix], varB[..pix], denoised[..rgbN]) else {
+        println("FAIL 5: DenoiseOfflineAovs returned false")
+        return false
+    }
+    let qaNoisy = imageqa.CompareImages(clean[..rgbN], noisy[..rgbN], w, h, imageqa.QaThresholds.{ minSsim: 0.0, maxDe00P95: 100.0, maxDe00Mean: 100.0 })
+    let qaDen = imageqa.CompareImages(clean[..rgbN], denoised[..rgbN], w, h, imageqa.QaThresholds.{ minSsim: 0.0, maxDe00P95: 100.0, maxDe00Mean: 100.0 })
+    guard qaDen.mse < qaNoisy.mse && qaDen.ssim > qaNoisy.ssim else {
+        println("FAIL 5: Denoiser did not improve QA noisy(mse={} ssim={}) den(mse={} ssim={})", qaNoisy.mse, qaNoisy.ssim, qaDen.mse, qaDen.ssim)
+        return false
+    }
+    println("PASS 5/7 Adaptive+Clamp+Denoise: flatStop={}/32 noisyStop={} mse {}->{} ssim {}->{}", aCnt[0], aCnt[1], qaNoisy.mse, qaDen.mse, qaNoisy.ssim, qaDen.ssim)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 6. GPU std430 scene pack + WGSL binding sanity + CpuReferenceTrace parity
+// ---------------------------------------------------------------------------
+func testGpuScenePackAndTrace() -> bool uses /io/stdout:wo {
+    var boxPts: [24]selena.Vec3
+    var boxNms: [24]selena.Vec3
+    var boxIdx: [36]u32
+    fillUnitBox(&mut boxPts, &mut boxNms, &mut boxIdx)
+    var bNodes: [23]selena.BVHNode
+    var bOrder: [12]u32
+    let bn = selena.BuildBVH(boxPts[..], boxIdx[..], bNodes[..], bOrder[..])
+
+    var qPts: [4]selena.Vec3
+    var qNms: [4]selena.Vec3
+    var qIdx: [6]u32
+    fillQuad(&mut qPts, &mut qNms, &mut qIdx)
+    var qNodes: [3]selena.BVHNode
+    var qOrder: [2]u32
+    let qn = selena.BuildBVH(qPts[..], qIdx[..], qNodes[..], qOrder[..])
+
+    var emptyUv: [0]selena.Vec3
+    let blas: [2]selena.BlasMesh = [
+        selena.MakeBlasMesh(boxPts[..], boxNms[..], emptyUv[..], boxIdx[..], bNodes[..bn], bOrder[..]),
+        selena.MakeBlasMesh(qPts[..], qNms[..], emptyUv[..], qIdx[..], qNodes[..qn], qOrder[..]),
+    ]
+    let xFloor = selena.TlasScale(selena.Vec3.{ x: 10.0, y: 1.0, z: 10.0 })
+    let xBox = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: 1.25, z: 0.0 }), selena.TlasScale(selena.Vec3.{ x: 1.6, y: 0.4, z: 1.6 }))
+    let insts: [2]selena.TlasInstance = [
+        selena.MakeTlasInstance(1, blas[1].localBox, xFloor, xFloor, 0, 1, "/Floor").val,
+        selena.MakeTlasInstance(0, blas[0].localBox, xBox, xBox, 1, 2, "/Blocker").val,
+    ]
+    var tNodes: [3]selena.BVHNode
+    var tOrder: [2]u32
+    let tn = selena.BuildTlas(insts[..], tNodes[..], tOrder[..])
+    var pFloor = selena.DefaultOpenPBR()
+    pFloor.baseColor = selena.Vec3.{ x: 0.8, y: 0.8, z: 0.8 }
+    pFloor.specularWeight = 0.0
+    var pBox = selena.DefaultOpenPBR()
+    pBox.baseColor = selena.Vec3.{ x: 0.7, y: 0.25, z: 0.2 }
+    let mats: [2]render.StudioMaterial = [
+        render.MakeStudioMaterial("floor", pFloor),
+        render.MakeStudioMaterial("box", pBox),
+    ]
+    let lights: [1]selena.LightPrim = [selena.MakePointLight(selena.Vec3.{ x: 0.0, y: 3.0, z: 0.0 }, selena.Vec3.{ x: 20.0, y: 20.0, z: 20.0 }, 0)]
+    var lNodes: [1]selena.LightTreeNode
+    var lOrder: [1]u32
+    let ln = selena.BuildLightTree(lights[..], lNodes[..], lOrder[..])
+    let scene = render.StudioScene.{
+        tlasNodes: tNodes[..tn],
+        tlasOrder: tOrder[..],
+        instances: insts[..],
+        blasList: blas[..],
+        materials: mats[..],
+        lights: lights[..],
+        lightNodes: lNodes[..ln],
+        lightOrder: lOrder[..],
+        envColor: selena.Vec3.{  },
+        envSpec: color.FitRgbToSpectrum([0.0001, 0.0001, 0.0001]),
+    }
+    let cam = render.StudioCamera.{
+        pos: selena.Vec3.{ x: 0.0, y: 0.8, z: 3.2 },
+        target: selena.Vec3.{ x: 0.0, y: 0.0, z: 0.0 },
+        up: selena.Vec3.{ y: 1.0 },
+        fovYDeg: 35.0,
+        aperture: 0.0,
+        focusDist: 3.3,
+        shutterOpen: 0.0,
+        shutterClose: 1.0,
+        width: 8,
+        height: 8,
+    }
+    let cfg = render.RenderConfig.{ width: 8, height: 8, samplesPerPixel: 4u32, maxBounces: 0u32, seed: 11u32, frame: 0u32, tileSize: 8u32, useSpectral: false }
+    var metaBuf: [128]u8
+    var bvhBuf: [2048]u8
+    var triBuf: [1024]u8
+    var matBuf: [256]u8
+    var lightBuf: [128]u8
+    let counts = render.PackStudioSceneForGpu(&scene, &cam, &cfg, 0, 0, metaBuf[..], bvhBuf[..], triBuf[..], matBuf[..], lightBuf[..])
+    guard counts.bvhNodes > 0 && counts.triangles == 14 && counts.materials == 2 && counts.lights == 1 else {
+        println("FAIL 6: PackStudioSceneForGpu counts=({},{},{},{})", counts.bvhNodes, counts.triangles, counts.materials, counts.lights)
+        return false
+    }
+    let wgsl = render.GpuSceneKernelWgsl()
+    guard strContains(wgsl, "@binding(0)") && strContains(wgsl, "@binding(1)") && strContains(wgsl, "@binding(2)") && strContains(wgsl, "@binding(3)") && strContains(wgsl, "@binding(4)") && strContains(wgsl, "@binding(5)") && strContains(wgsl, "@binding(6)") else {
+        println("FAIL 6: WGSL missing expected bindings 0..6")
+        return false
+    }
+    var emptyEnv: [0]f32
+    var outRgba: [256]f32
+    guard render.CpuReferenceTracePackedScene(metaBuf[..], bvhBuf[..], triBuf[..], matBuf[..], lightBuf[..], emptyEnv[..], 0, 0, counts, outRgba[..]) else {
+        println("FAIL 6: CpuReferenceTracePackedScene failed")
+        return false
+    }
+    // Verify finite positive lit energy across image.
+    var sumLum = 0.0
+    for p in 0..64 {
+        let i = p * 4
+        let l = luma3(outRgba[i], outRgba[i + 1], outRgba[i + 2])
+        if !smath.IsFiniteF64(l) {
+            println("FAIL 6: non-finite GPU ref pixel {}", p)
+            return false
+        }
+        sumLum += l
+    }
+    guard sumLum > 1.0 else {
+        println("FAIL 6: GPU ref trace too dark sumLum={}", sumLum)
+        return false
+    }
+    // Verify shadow cast by blocker: compare with blocker removed.
+    let unoccInsts: [1]selena.TlasInstance = [insts[0]]
+    var utNodes: [1]selena.BVHNode
+    var utOrder: [1]u32
+    let utn = selena.BuildTlas(unoccInsts[..], utNodes[..], utOrder[..])
+    let unoccScene = render.StudioScene.{
+        tlasNodes: utNodes[..utn],
+        tlasOrder: utOrder[..],
+        instances: unoccInsts[..],
+        blasList: blas[..],
+        materials: mats[..],
+        lights: lights[..],
+        lightNodes: lNodes[..ln],
+        lightOrder: lOrder[..],
+        envColor: selena.Vec3.{  },
+        envSpec: color.FitRgbToSpectrum([0.0001, 0.0001, 0.0001]),
+    }
+    var uMeta: [128]u8
+    var uBvh: [2048]u8
+    var uTri: [1024]u8
+    var uMat: [256]u8
+    var uLight: [128]u8
+    let uCounts = render.PackStudioSceneForGpu(&unoccScene, &cam, &cfg, 0, 0, uMeta[..], uBvh[..], uTri[..], uMat[..], uLight[..])
+    var uOut: [256]f32
+    guard render.CpuReferenceTracePackedScene(uMeta[..], uBvh[..], uTri[..], uMat[..], uLight[..], emptyEnv[..], 0, 0, uCounts, uOut[..]) else {
+        println("FAIL 6: unoccluded CpuReferenceTracePackedScene failed")
+        return false
+    }
+    // Compare center pixel (floor directly beneath the floating blocker) with vs without blocker.
+    let occRow = luma3(outRgba[(4 * 8 + 4) * 4], outRgba[(4 * 8 + 4) * 4 + 1], outRgba[(4 * 8 + 4) * 4 + 2])
+    let unoccRow = luma3(uOut[(4 * 8 + 4) * 4], uOut[(4 * 8 + 4) * 4 + 1], uOut[(4 * 8 + 4) * 4 + 2])
+    guard unoccRow > occRow * 1.15 && unoccRow > 0.1 else {
+        println("FAIL 6: shadow parity occ={} unocc={}", occRow, unoccRow)
+        return false
+    }
+    // Verify std430 RGB area-light chromaticity (saturated red quad produces r >> g, b).
+    let redLights: [1]selena.LightPrim = [selena.MakeAreaQuadLight(selena.Vec3.{ x: -1.5, y: 2.5, z: -1.5 }, selena.Vec3.{ x: 3.0, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: 3.0 }, selena.Vec3.{ x: 20.0, y: 0.0, z: 0.0 }, 0, true)]
+    var rlNodes: [1]selena.LightTreeNode
+    var rlOrder: [1]u32
+    let rln = selena.BuildLightTree(redLights[..], rlNodes[..], rlOrder[..])
+    let redScene = render.StudioScene.{
+        tlasNodes: utNodes[..utn],
+        tlasOrder: utOrder[..],
+        instances: unoccInsts[..],
+        blasList: blas[..],
+        materials: mats[..],
+        lights: redLights[..],
+        lightNodes: rlNodes[..rln],
+        lightOrder: rlOrder[..],
+        envColor: selena.Vec3.{  },
+        envSpec: color.FitRgbToSpectrum([0.0001, 0.0001, 0.0001]),
+    }
+    var rMeta: [128]u8
+    var rBvh: [2048]u8
+    var rTri: [1024]u8
+    var rMat: [256]u8
+    var rLight: [128]u8
+    let rCounts = render.PackStudioSceneForGpu(&redScene, &cam, &cfg, 0, 0, rMeta[..], rBvh[..], rTri[..], rMat[..], rLight[..])
+    var rOut: [256]f32
+    guard render.CpuReferenceTracePackedScene(rMeta[..], rBvh[..], rTri[..], rMat[..], rLight[..], emptyEnv[..], 0, 0, rCounts, rOut[..]) else {
+        println("FAIL 6: red area-light CpuReferenceTracePackedScene failed")
+        return false
+    }
+    let rlIdx = (4 * 8 + 4) * 4
+    let rRed = rOut[rlIdx] as f64
+    let rGrn = rOut[rlIdx + 1] as f64
+    let rBlu = rOut[rlIdx + 2] as f64
+    guard rRed > 0.2 && rRed > rGrn * 10.0 + 0.05 && rRed > rBlu * 10.0 + 0.05 else {
+        println("FAIL 6: red area-light chromaticity r={} g={} b={}", rRed, rGrn, rBlu)
+        return false
+    }
+    println("PASS 6/7 GPU std430 & WGSL: bvh={} tris={} wgsl={}B shadowOcc={} < unocc={} redArea=({},{},{})", counts.bvhNodes, counts.triangles, wgsl.len, occRow, unoccRow, rRed, rGrn, rBlu)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Guided vs unguided unbiased parity + volume zero-normal forward light
+// ---------------------------------------------------------------------------
+func testGuidingParityAndVolumeZeroNormal() -> bool uses /io/stdout:wo {
+    // 1. Guided vs unguided mean radiance parity on a planar diffuse floor under
+    //    a uniform dome/area light (initially uniform SD-Tree rejects ~50% of
+    //    guide draws against the hemisphere; must stay unbiased with no fall-through).
+    var qPts: [4]selena.Vec3
+    var qNms: [4]selena.Vec3
+    var qIdx: [6]u32
+    fillQuad(&mut qPts, &mut qNms, &mut qIdx)
+    var qNodes: [3]selena.BVHNode
+    var qOrder: [2]u32
+    let qn = selena.BuildBVH(qPts[..], qIdx[..], qNodes[..], qOrder[..])
+    var emptyUv: [0]selena.Vec3
+    let blas: [1]selena.BlasMesh = [selena.MakeBlasMesh(qPts[..], qNms[..], emptyUv[..], qIdx[..], qNodes[..qn], qOrder[..])]
+    let xf = selena.TlasScale(selena.Vec3.{ x: 10.0, y: 1.0, z: 10.0 })
+    let insts: [1]selena.TlasInstance = [selena.MakeTlasInstance(0, blas[0].localBox, xf, xf, 0, 1, "/Plane").val]
+    var tNodes: [1]selena.BVHNode
+    var tOrder: [1]u32
+    let tn = selena.BuildTlas(insts[..], tNodes[..], tOrder[..])
+    var matP = selena.DefaultOpenPBR()
+    matP.baseColor = selena.Vec3.{ x: 0.7, y: 0.7, z: 0.7 }
+    matP.specularWeight = 0.0
+    matP.subsurfaceWeight = 0.0
+    let mats: [1]render.StudioMaterial = [render.MakeStudioMaterial("matte", matP)]
+    // No lights: bounce 0->1 hits uniform envColor only, directly exercising the
+    // continuation estimator (guide vs BSDF) with zero NEE shortcut!
+    var noLights: [0]selena.LightPrim
+    var noLNodes: [0]selena.LightTreeNode
+    var noLOrder: [0]u32
+    let envScene = render.StudioScene.{
+        tlasNodes: tNodes[..tn],
+        tlasOrder: tOrder[..],
+        instances: insts[..],
+        blasList: blas[..],
+        materials: mats[..],
+        lights: noLights[..],
+        lightNodes: noLNodes[..],
+        lightOrder: noLOrder[..],
+        envColor: selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 },
+        envSpec: color.FitRgbToSpectrum([1.0, 1.0, 1.0]),
+    }
+    let gw: usize = 4
+    let gh: usize = 4
+    let camG = render.StudioCamera.{
+        pos: selena.Vec3.{ x: 0.0, y: 2.0, z: 2.0 },
+        target: selena.Vec3.{ x: 0.0, y: 0.0, z: 0.0 },
+        up: selena.Vec3.{ y: 1.0 },
+        fovYDeg: 40.0,
+        aperture: 0.0,
+        focusDist: 2.8,
+        shutterOpen: 0.0,
+        shutterClose: 1.0,
+        width: gw,
+        height: gh,
+    }
+    var spatial: [8]render.SdSpatialNode
+    var quad: [64]render.SdQuadNode
+    var dtrees: [8]render.SdDTreeHeader
+    var tree = render.SdTreeInit(selena.Vec3.{ x: -6.0, y: -2.0, z: -6.0 }, selena.Vec3.{ x: 6.0, y: 6.0, z: 6.0 }, spatial[..], quad[..], dtrees[..], 1000000u64)
+    var filmUng: FilmStorage
+    var filmGui: FilmStorage
+    zeroFilm(&mut filmUng)
+    zeroFilm(&mut filmGui)
+    var aovsUng = makeAovs(&mut filmUng)
+    var aovsGui = makeAovs(&mut filmGui)
+    let spp: u32 = 256u32
+    var cfgUng = render.DefaultCgiConfig(gw, gh, spp)
+    cfgUng.base.maxBounces = 1u32
+    cfgUng.enableGuiding = false
+    cfgUng.enableSss = false
+    var cfgGui = cfgUng
+    cfgGui.enableGuiding = true
+    cfgGui.guidingTrainPasses = 0u32
+    cfgGui.guidingProb = 0.5
+    let _nu = render.RenderCGITile(&envScene, &camG, &cfgUng, none, none, 0, 0, gw, gh, 0u32, spp, none, none, &mut aovsUng)
+    let _ng = render.RenderCGITile(&envScene, &camG, &cfgGui, none, none, 0, 0, gw, gh, 0u32, spp, some(&mut tree), none, &mut aovsGui)
+    let meanUng = meanLuma(filmUng.beauty[..], gw * gh)
+    let meanGui = meanLuma(filmGui.beauty[..], gw * gh)
+    let relDiff = math.abs(meanGui - meanUng) / math.max(1.0e-6, meanUng)
+    // Expect ~0.70 for both (a fall-through bug biases guided upward to ~1.05, relDiff ~0.50!).
+    guard meanUng > 0.55 && meanGui > 0.55 && relDiff < 0.15 else {
+        println("FAIL 7b: guided vs unguided bias meanUng={} meanGui={} relDiff={}", meanUng, meanGui, relDiff)
+        return false
+    }
+
+    // 2. Volume zero-normal forward-light check:
+    //    Place a bright red point light IN FRONT of the scatter vertex (-Z) and
+    //    a weak blue point light BEHIND (+Z). With zero normal in SampleLightTree,
+    //    the forward light is never culled by surface cosine and dominates.
+    let dim: usize = 8
+    var dens: [512]f32
+    for z in 0..dim {
+        for y in 0..dim {
+            for x in 0..dim {
+                dens[(z * dim + y) * dim + x] = 0.8f32
+            }
+        }
+    }
+    var densBuf: [32768]u8
+    let dBuild = selena.BuildSparseGrid(dens[..], dim, dim, dim, 0.5f32, selena.Vec3.{ x: -2.0, y: -2.0, z: -4.0 }, densBuf[..])
+    guard dBuild.err == 0 else {
+        println("FAIL 7b: BuildSparseGrid failed")
+        return false
+    }
+    let dGrid = selena.SparseGridOpen(densBuf[0..dBuild.val])
+    guard dGrid.valid else {
+        println("FAIL 7b: SparseGridOpen failed")
+        return false
+    }
+    var volMed = render.DefaultVolumeMedium(dGrid)
+    volMed.densityScale = 1.0
+    volMed.phaseG = 0.0
+    volMed.draineAlpha = 0.0
+    volMed.albedo = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    let vLights: [2]selena.LightPrim = [
+        selena.MakePointLight(selena.Vec3.{ x: 0.0, y: 0.0, z: -6.0 }, selena.Vec3.{ x: 80.0, y: 0.0, z: 0.0 }, 0),
+        selena.MakePointLight(selena.Vec3.{ x: 0.0, y: 0.0, z: 4.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: 2.0 }, 0),
+    ]
+    var vlNodes: [3]selena.LightTreeNode
+    var vlOrder: [2]u32
+    let vln = selena.BuildLightTree(vLights[..], vlNodes[..], vlOrder[..])
+    var noTlas: [0]selena.BVHNode
+    var noTOrder: [0]u32
+    var noInsts: [0]selena.TlasInstance
+    var noBlas: [0]selena.BlasMesh
+    var noMats: [0]render.StudioMaterial
+    let volScene = render.StudioScene.{
+        tlasNodes: noTlas[..],
+        tlasOrder: noTOrder[..],
+        instances: noInsts[..],
+        blasList: noBlas[..],
+        materials: noMats[..],
+        lights: vLights[..],
+        lightNodes: vlNodes[..vln],
+        lightOrder: vlOrder[..],
+        envColor: selena.Vec3.{  },
+        envSpec: color.FitRgbToSpectrum([0.0001, 0.0001, 0.0001]),
+    }
+    let camV = render.StudioCamera.{
+        pos: selena.Vec3.{ x: 0.0, y: 0.0, z: 2.0 },
+        target: selena.Vec3.{ x: 0.0, y: 0.0, z: -2.0 },
+        up: selena.Vec3.{ y: 1.0 },
+        fovYDeg: 30.0,
+        aperture: 0.0,
+        focusDist: 4.0,
+        shutterOpen: 0.0,
+        shutterClose: 1.0,
+        width: 4,
+        height: 4,
+    }
+    var filmVol: FilmStorage
+    zeroFilm(&mut filmVol)
+    var aovsVol = makeAovs(&mut filmVol)
+    var cfgVol = render.DefaultCgiConfig(4, 4, 64u32)
+    cfgVol.base.maxBounces = 0u32
+    cfgVol.hasVolume = true
+    cfgVol.enableSss = false
+    let _nv = render.RenderCGITile(&volScene, &camV, &cfgVol, none, some(&volMed), 0, 0, 4, 4, 0u32, 64u32, none, none, &mut aovsVol)
+    var volR = 0.0
+    var volB = 0.0
+    for p in 0..16 {
+        volR += filmVol.beauty[p * 3] as f64
+        volB += filmVol.beauty[p * 3 + 2] as f64
+    }
+    guard volR > 0.05 && volR > volB * 2.0 else {
+        println("FAIL 7b: volume forward light culled volR={} volB={}", volR, volB)
+        return false
+    }
+    println("PASS 7b Guiding parity & Volume zero-normal: meanUng={} meanGui={} (relDiff={}) volFwdR={} > volBackB={}", meanUng, meanGui, relDiff, volR, volB)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// 7. Full RenderCGI + RenderCGITile + ExportCgiOpenExr + PickPixelWithAttr
+// ---------------------------------------------------------------------------
+func testFullPipelineAndExr() -> bool uses /io/stdout:wo {
+    // Stage authoring with live session override on coat_roughness.
+    var noChoice: [0]str
+    let specs: [1]stage.ParamSpec = [
+        stage.ParamSpec.{ path: "/Set/Hero.coat_roughness", kind: stage.AttrKind.Float, domain: stage.ParamDomain.Look, unit: "", hasRange: true, minVal: 0.0, maxVal: 1.0, choices: noChoice[..], help: "coat roughness" },
+    ]
+    var ov: stage.ParsedOverride
+    guard stage.ParseSetOverride("/Set/Hero.coat_roughness=0.19", specs[..], &mut ov) == stage.OverrideErr.None else {
+        println("FAIL 7: ParseSetOverride")
+        return false
+    }
+    var noF: [0]stage.FloatSample
+    var noV: [0]stage.Vec3Sample
+    var noQ: [0]stage.QuatSample
+    var noRefs: [0]stage.ReferenceArc
+    var noVars: [0]stage.VariantSelect
+    var noInsts: [0]stage.InstanceBinding
+    let baseOps: [1]stage.AttrOpinion = [
+        stage.AttrOpinion.{ prim: "/Set/Hero", name: "coat_roughness", value: stage.AttrFloat(0.05, stage.ParamDomain.Look), hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Local },
+    ]
+    let sessOps: [1]stage.AttrOpinion = [
+        stage.AttrOpinion.{ prim: ov.prim, name: ov.attr, value: ov.value, hasDefault: true, floatSamples: noF[..], vec3Samples: noV[..], quatSamples: noQ[..], arc: stage.ArcKind.Override },
+    ]
+    let layers: [2]stage.StageLayer = [
+        stage.StageLayer.{ name: "base", isOverride: false, opinions: baseOps[..], references: noRefs[..], variants: noVars[..], instances: noInsts[..] },
+        stage.StageLayer.{ name: "session", isOverride: true, opinions: sessOps[..], references: noRefs[..], variants: noVars[..], instances: noInsts[..] },
+    ]
+    var stScratch: stage.StageScratch
+    var flat: stage.FlatStage
+    guard stage.Flatten(layers[..], stage.TimeCode.{ num: 0, den: 24 }, &mut stScratch, &mut flat) == stage.StageStatus.Ok else {
+        println("FAIL 7: stage.Flatten")
+        return false
+    }
+
+    // Scene setup.
+    var boxPts: [24]selena.Vec3
+    var boxNms: [24]selena.Vec3
+    var boxIdx: [36]u32
+    fillUnitBox(&mut boxPts, &mut boxNms, &mut boxIdx)
+    var bNodes: [23]selena.BVHNode
+    var bOrder: [12]u32
+    let bn = selena.BuildBVH(boxPts[..], boxIdx[..], bNodes[..], bOrder[..])
+    var qPts: [4]selena.Vec3
+    var qNms: [4]selena.Vec3
+    var qIdx: [6]u32
+    fillQuad(&mut qPts, &mut qNms, &mut qIdx)
+    var qNodes: [3]selena.BVHNode
+    var qOrder: [2]u32
+    let qn = selena.BuildBVH(qPts[..], qIdx[..], qNodes[..], qOrder[..])
+    var emptyUv: [0]selena.Vec3
+    let blas: [2]selena.BlasMesh = [
+        selena.MakeBlasMesh(boxPts[..], boxNms[..], emptyUv[..], boxIdx[..], bNodes[..bn], bOrder[..]),
+        selena.MakeBlasMesh(qPts[..], qNms[..], emptyUv[..], qIdx[..], qNodes[..qn], qOrder[..]),
+    ]
+    let xFloor = selena.TlasScale(selena.Vec3.{ x: 8.0, y: 1.0, z: 8.0 })
+    let xHero = selena.TlasMul(selena.TlasTranslate(selena.Vec3.{ x: 0.0, y: 0.55, z: 0.0 }), selena.TlasScale(selena.Vec3.{ x: 1.0, y: 1.1, z: 1.0 }))
+    let insts: [2]selena.TlasInstance = [
+        selena.MakeTlasInstance(1, blas[1].localBox, xFloor, xFloor, 1, 1, "/Set/Floor").val,
+        selena.MakeTlasInstance(0, blas[0].localBox, xHero, xHero, 0, 2, "/Set/Hero").val,
+    ]
+    var tNodes: [3]selena.BVHNode
+    var tOrder: [2]u32
+    let tn = selena.BuildTlas(insts[..], tNodes[..], tOrder[..])
+    var heroMat = selena.FindRecipe("celadon_glaze").val.params
+    heroMat.coatRoughness = 0.19
+    heroMat.subsurfaceWeight = 0.35
+    heroMat.subsurfaceRadius = 0.2
+    let floorMat = selena.FindRecipe("plaster_lime").val.params
+    let mats: [2]render.StudioMaterial = [
+        render.MakeStudioMaterial("celadon_glaze", heroMat),
+        render.MakeStudioMaterial("plaster_lime", floorMat),
+    ]
+    let lights: [1]selena.LightPrim = [selena.MakeAreaQuadLight(selena.Vec3.{ x: -1.5, y: 3.0, z: -1.0 }, selena.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 0.0, z: 2.0 }, selena.Vec3.{ x: 14.0, y: 12.0, z: 10.0 }, 0, false)]
+    var lNodes: [1]selena.LightTreeNode
+    var lOrder: [1]u32
+    let ln = selena.BuildLightTree(lights[..], lNodes[..], lOrder[..])
+    let scene = render.StudioScene.{
+        tlasNodes: tNodes[..tn],
+        tlasOrder: tOrder[..],
+        instances: insts[..],
+        blasList: blas[..],
+        materials: mats[..],
+        lights: lights[..],
+        lightNodes: lNodes[..ln],
+        lightOrder: lOrder[..],
+        envColor: selena.Vec3.{ x: 0.1, y: 0.12, z: 0.16 },
+        envSpec: color.FitRgbToSpectrum([0.1, 0.12, 0.16]),
+    }
+    let cam = render.StudioCamera.{
+        pos: selena.Vec3.{ x: 0.0, y: 1.2, z: 3.4 },
+        target: selena.Vec3.{ x: 0.0, y: 0.55, z: 0.0 },
+        up: selena.Vec3.{ y: 1.0 },
+        fovYDeg: 38.0,
+        aperture: 0.0,
+        focusDist: 3.4,
+        shutterOpen: 0.0,
+        shutterClose: 1.0,
+        width: ShotW,
+        height: ShotH,
+    }
+
+    // Small physical sky EnvMap view.
+    var envRgb: [384]f32
+    var marg: [9]f64
+    var cond: [136]f64
+    var rowW: [8]f64
+    var totalW: f64 = 0.0
+    let sky = render.DefaultSkyParams()
+    guard render.BakePhysicalSkyEnv(&sky, 16, 8, envRgb[..]) && render.EnvMapBuild(envRgb[..], 16, 8, marg[..], cond[..], rowW[..], &mut totalW) else {
+        println("FAIL 7: env setup")
+        return false
+    }
+    let envView = render.CgiEnvView.{ rgb: envRgb[..], width: 16, height: 8, marginalCdf: marg[..], conditionalCdf: cond[..], rowWeights: rowW[..], totalWeight: totalW }
+
+    // Scratch buffers for full RenderCGI.
+    var spatial: [32]render.SdSpatialNode
+    var quad: [256]render.SdQuadNode
+    var dtrees: [32]render.SdDTreeHeader
+    let tree = render.SdTreeInit(selena.Vec3.{ x: -6.0, y: -2.0, z: -6.0 }, selena.Vec3.{ x: 6.0, y: 6.0, z: 6.0 }, spatial[..], quad[..], dtrees[..], 32u64)
+    var aCnt: [ShotPixels]u32
+    var aMean: [ShotPixels]f64
+    var aM2: [ShotPixels]f64
+    var aConv: [ShotPixels]u8
+    let adaptive = render.AdaptivePixelStats.{ count: aCnt[..], mean: aMean[..], m2: aM2[..], converged: aConv[..] }
+    var dIrrA: [ShotRgbLen]f32
+    var dIrrB: [ShotRgbLen]f32
+    var dVarA: [ShotPixels]f32
+    var dVarB: [ShotPixels]f32
+    var dOut: [ShotRgbLen]f32
+    var bloom: [ShotRgbLen]f32
+    var tmpRgba: [ShotRgbaLen]u8
+    var outRgba: [ShotRgbaLen]u8
+    var scratch = render.CgiScratch.{
+        hasTree: true,
+        tree: tree,
+        hasAdaptive: true,
+        adaptive: adaptive,
+        denoiseIrrA: dIrrA[..],
+        denoiseIrrB: dIrrB[..],
+        denoiseVarA: dVarA[..],
+        denoiseVarB: dVarB[..],
+        denoiseOutRgb: dOut[..],
+        bloomScratch: bloom[..],
+        tmpRgba8: tmpRgba[..],
+    }
+
+    var cfg = render.DefaultCgiConfig(ShotW, ShotH, 4u32)
+    cfg.base.maxBounces = 2u32
+    cfg.base.tileSize = 8u32
+    cfg.hasEnv = true
+    cfg.hasVolume = false
+    cfg.enableSss = true
+    cfg.enableGuiding = true
+    cfg.guidingTrainPasses = 1u32
+    cfg.guidingProb = 0.5
+    cfg.enableAdaptive = true
+    cfg.adaptive = render.AdaptiveConfig.{ minSamples: 2u32, maxSamples: 4u32, relStdErrTarget: 0.05, minMeanLuma: 0.01 }
+    cfg.fireflyClampLuma = 20.0
+    cfg.enableDenoise = true
+
+    var film: FilmStorage
+    zeroFilm(&mut film)
+    var aovs = makeAovs(&mut film)
+
+    guard render.RenderCGI(&scene, &cam, &cfg, some(&envView), none, &mut aovs, &mut scratch, outRgba[..]) else {
+        println("FAIL 7: RenderCGI returned false")
+        return false
+    }
+    let mLum = meanLuma(film.beauty[..], ShotPixels)
+    guard mLum > 0.05 && outRgba[3] == 255u8 && outRgba[ShotRgbaLen - 1] == 255u8 else {
+        println("FAIL 7: RenderCGI output meanLum={} alpha0={}", mLum, outRgba[3])
+        return false
+    }
+
+    // Tile bounds clamp & overflow/short-buffer rejection checks.
+    let zeroTile = render.RenderCGITile(&scene, &cam, &cfg, some(&envView), none, ShotW, 0, 4, 4, 0u32, 1u32, none, none, &mut aovs)
+    guard zeroTile == 0u32 else {
+        println("FAIL 7: out-of-bounds tile returned {}", zeroTile)
+        return false
+    }
+    var badCfgMul = cfg
+    badCfgMul.base.width = 1usize << 60u64
+    badCfgMul.base.height = 16
+    guard render.RenderCGITile(&scene, &cam, &badCfgMul, none, none, 0, 0, 1, 1, 0u32, 1u32, none, none, &mut aovs) == 0u32 else {
+        println("FAIL 7: RenderCGITile accepted overflowing width*height")
+        return false
+    }
+    var badCfgWide = cfg
+    badCfgWide.base.width = 1usize << 62u64
+    badCfgWide.base.height = 1
+    guard render.RenderCGITile(&scene, &cam, &badCfgWide, none, none, 0, 0, 1, 1, 0u32, 1u32, none, none, &mut aovs) == 0u32 else {
+        println("FAIL 7: RenderCGITile accepted huge width exceeding buffer")
+        return false
+    }
+    var shortBeauty: [10]f32
+    var shortAovs = aovs
+    shortAovs.beauty = shortBeauty[..]
+    guard render.RenderCGITile(&scene, &cam, &cfg, none, none, 0, 0, 1, 1, 0u32, 1u32, none, none, &mut shortAovs) == 0u32 else {
+        println("FAIL 7: RenderCGITile accepted short beauty buffer")
+        return false
+    }
+
+    // Multi-part OpenEXR 2.0+ export, overflow rejection & round-trip via selena.Exr*.
+    var exrBuf: [65536]u8
+    guard render.ExportCgiOpenExr(&aovs, 1usize << 57u64, 1, exrBuf[..]) == 0 && render.ExportCgiOpenExr(&aovs, 1usize << 31u64, 1, exrBuf[..]) == 0 && render.ExportCgiOpenExr(&aovs, 0x20000000, 1, exrBuf[..]) == 0 else {
+        println("FAIL 7: ExportCgiOpenExr failed to reject overflow/limit dimensions")
+        return false
+    }
+    let exrLen = render.ExportCgiOpenExr(&aovs, ShotW, ShotH, exrBuf[..])
+    guard exrLen > 0 else {
+        println("FAIL 7: ExportCgiOpenExr returned 0")
+        return false
+    }
+    let exrData = exrBuf[0..exrLen]
+    let hdrRes = selena.ExrInspectMultiPart(exrData)
+    guard hdrRes.err == 0 && hdrRes.val.isMultiPart && hdrRes.val.partCount == 6 else {
+        println("FAIL 7: ExrInspectMultiPart err={} parts={}", hdrRes.err, hdrRes.val.partCount)
+        return false
+    }
+    let wantNames: [6]str = ["beauty", "albedo", "normal", "depth", "direct", "indirect"]
+    for pi in 0..6 {
+        let pInfo = selena.ExrReadPartInfo(exrData, pi)
+        guard pInfo.err == 0 && pInfo.val.name == wantNames[pi] else {
+            println("FAIL 7: EXR part {} expected {} got {}", pi, wantNames[pi], pInfo.val.name)
+            return false
+        }
+    }
+    var decBeauty: [4096]u8
+    var decDepth: [2048]u8
+    var exrScratch: [8192]u8
+    let db = selena.ExrDecodeScanlinePart(exrData, 0, decBeauty[..], exrScratch[..])
+    let dd = selena.ExrDecodeScanlinePart(exrData, 3, decDepth[..], exrScratch[..])
+    guard db.err == 0 && dd.err == 0 && db.val == ShotW * ShotH * 12 && dd.val == ShotW * ShotH * 4 else {
+        println("FAIL 7: EXR decode errB={} errD={}", db.err, dd.err)
+        return false
+    }
+    // Spot-check center pixel R channel (channel 2 in B,G,R planar row) and depth.
+    let cy = ShotH / 2
+    let cx = ShotW / 2
+    let rOff = (cy * ShotW * 3 + 2 * ShotW + cx) * 4
+    let exrR = f32FromLe(decBeauty[..], rOff)
+    let origR = film.beauty[(cy * ShotW + cx) * 3]
+    let exrZ = f32FromLe(decDepth[..], (cy * ShotW + cx) * 4)
+    let origZ = film.depth[cy * ShotW + cx]
+    guard math.f32_bits(exrR) == math.f32_bits(origR) && math.f32_bits(exrZ) == math.f32_bits(origZ) else {
+        println("FAIL 7: EXR round-trip mismatch R:{} vs {} Z:{} vs {}", exrR, origR, exrZ, origZ)
+        return false
+    }
+
+    // PickPixelWithAttr provenance check.
+    let pick = render.PickPixelWithAttr(&scene, &cam, &cfg.base, &flat, cx, cy, "coat_roughness")
+    guard pick.hit && pick.primPath == "/Set/Hero" && pick.winningLayer == "session" && pick.winningArc == "override" else {
+        println("FAIL 7: PickPixelWithAttr hit={} prim={} layer={} arc={}", pick.hit, pick.primPath, pick.winningLayer, pick.winningArc)
+        return false
+    }
+
+    println("PASS 7/7 Full Pipeline+EXR+Pick: meanLum={} exr={}B parts=6 pick={}[{}:{}]", mLum, exrLen, pick.primPath, pick.winningLayer, pick.winningArc)
+    return true
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    if !testEnvMapAndSky() {
+        return 1
+    }
+    if !testVolumeTransport() {
+        return 2
+    }
+    if !testRandomWalkSss() {
+        return 3
+    }
+    if !testSdTreeGuiding() {
+        return 4
+    }
+    if !testAdaptiveClampAndDenoise() {
+        return 5
+    }
+    if !testGpuScenePackAndTrace() {
+        return 6
+    }
+    if !testFullPipelineAndExr() {
+        return 7
+    }
+    if !testGuidingParityAndVolumeZeroNormal() {
+        return 8
+    }
+    println("PASS test_kudac_cgi_frontier: all 8 CGI frontier checks passed")
+    return 0
+}

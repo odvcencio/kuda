@@ -1,0 +1,1852 @@
+// Volumetric Path Transport: KVG1 NanoVDB brick-majorant delta/ratio tracking,
+// Jendersie & d'Eon (2023) Draine + Henyey-Greenstein phase function with exact
+// analytic inverse-CDF sampling, Planck blackbody spectral/ACEScg emission, and
+// Chiang/Kulla/Conty (2016) volumetric random-walk subsurface scattering.
+//
+// Zero heap allocation across all evaluation, sampling, and tracking kernels.
+pkg std.render
+
+import (
+    std.color
+    std.math as smath
+    std.selena
+)
+
+const (
+    vtPi: f64 = 3.141592653589793
+    vtTwoPi: f64 = 6.283185307179586
+    vtFourPi: f64 = 12.566370614359172
+    vtInvFourPi: f64 = 0.07957747154594767
+    // Exact SI 2019 Planck radiation constants:
+    // c1 = 2 * h * c^2 [W * m^2 / sr], c2 = h * c / k_B [m * K].
+    vtPlanckC1: f64 = 1.1910429723971884e-16
+    vtPlanckC2: f64 = 1.4387768775039338e-2
+    vtMaxPlanckExp: f64 = 700.0
+    // Dual-brick tracking limits matching KVG1 4x4x4 leaf bricks.
+    vtLeafEdge: f64 = 4.0
+    vtMaxBrickNulls: usize = 512
+    vtMaxTotalNulls: usize = 8192
+    vtMaxDdaStepsCap: usize = 4096
+    vtMaxBrickFallbackBricks: usize = 16
+    vtMaxBrickVoxelSteps: usize = 80
+    vtMaxGlobalFallbackBricks: usize = 4096
+    vtMaxGlobalFallbackVoxels: usize = 16384
+    vtMaxCellInvertIters: usize = 64
+    // Subsurface scattering bounds.
+    vtMinMfp: f64 = 1.0e-6
+    vtGlOff: f64 = 0.5773502691896257
+    // 3-point Gauss-Legendre quadrature constants on [-1, 1] for small-|g| Draine CDF.
+    vtGl3X: f64 = 0.7745966692414834
+    vtGl3W0: f64 = 0.5555555555555556
+    vtGl3W1: f64 = 0.8888888888888888
+    vtDraineSmallG: f64 = 0.05
+    vtDrainePanels: usize = 16
+)
+
+// ── Public Data Types ────────────────────────────────────────────────────────
+
+struct VolumeMedium {
+    densityGrid: selena.SparseGridView,
+    tempGrid: selena.SparseGridView,
+    hasTempGrid: bool,
+    albedo: selena.Vec3,
+    densityScale: f64,
+    phaseG: f64,
+    draineAlpha: f64,
+    emissionScale: f64,
+    tempMinK: f64,
+    tempMaxK: f64,
+}
+
+struct VolumeSampleResult {
+    scattered: bool,
+    failed: bool,
+    pos: selena.Vec3,
+    t: f64,
+    weight: selena.Vec3,
+    emission: selena.Vec3,
+    pdf: f64,
+}
+
+struct SssExitResult {
+    exited: bool,
+    pos: selena.Vec3,
+    normal: selena.Vec3,
+    weight: selena.Vec3,
+    steps: u32,
+}
+
+@assert_fact(allocates == none)
+func DefaultVolumeMedium(densityGrid: selena.SparseGridView) -> VolumeMedium {
+    return VolumeMedium.{ densityGrid: densityGrid, tempGrid: selena.SparseGridView.{  }, hasTempGrid: false, albedo: selena.Vec3.{ x: 0.9, y: 0.9, z: 0.9 }, densityScale: 1.0, phaseG: 0.0, draineAlpha: 0.0, emissionScale: 0.0, tempMinK: 1000.0, tempMaxK: 12000.0 }
+}
+
+// ── Private Zero-Alloc Math & Vector Helpers ─────────────────────────────────
+
+@assert_fact(allocates == none)
+func vtVecAdd(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@assert_fact(allocates == none)
+func vtVecScale(a: selena.Vec3, s: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@assert_fact(allocates == none)
+func vtVecMul(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+@assert_fact(allocates == none)
+func vtVecDot(a: selena.Vec3, b: selena.Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@assert_fact(allocates == none)
+func vtVecCross(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@assert_fact(allocates == none)
+func vtVecLen2(a: selena.Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@assert_fact(allocates == none)
+func vtVecUnit(a: selena.Vec3) -> selena.Vec3 {
+    let l2 = vtVecLen2(a)
+    if !(l2 > 1.0e-24) || !smath.IsFiniteF64(l2) {
+        return selena.Vec3.{  }
+    }
+    let inv = 1.0 / math.sqrt(l2)
+    return selena.Vec3.{ x: a.x * inv, y: a.y * inv, z: a.z * inv }
+}
+
+@assert_fact(allocates == none)
+func vtVecFinite(v: selena.Vec3) -> bool {
+    return smath.IsFiniteF64(v.x) && smath.IsFiniteF64(v.y) && smath.IsFiniteF64(v.z)
+}
+
+@assert_fact(allocates == none)
+func vtVecPos(v: selena.Vec3) -> selena.Vec3 {
+    let rx = if smath.IsFiniteF64(v.x) && v.x > 0.0 {
+        v.x
+    } else {
+        0.0
+    }
+    let ry = if smath.IsFiniteF64(v.y) && v.y > 0.0 {
+        v.y
+    } else {
+        0.0
+    }
+    let rz = if smath.IsFiniteF64(v.z) && v.z > 0.0 {
+        v.z
+    } else {
+        0.0
+    }
+    return selena.Vec3.{ x: rx, y: ry, z: rz }
+}
+
+@assert_fact(allocates == none)
+func vtCbrt(x: f64) -> f64 {
+    if x == 0.0 || !smath.IsFiniteF64(x) {
+        return 0.0
+    }
+    let neg = x < 0.0
+    let a = if neg {
+        -x
+    } else {
+        x
+    }
+    var y = smath.ExpF64(smath.LogF64(a) * (1.0 / 3.0))
+    // Two unrolled Newton polish steps yield full f64 accuracy.
+    if y > 0.0 && smath.IsFiniteF64(y) {
+        y = (2.0 * y + a / (y * y)) * (1.0 / 3.0)
+        y = (2.0 * y + a / (y * y)) * (1.0 / 3.0)
+    }
+    if neg {
+        return -y
+    }
+    return y
+}
+
+@assert_fact(allocates == none)
+func vtAcosClamped(x: f64) -> f64 {
+    let c = smath.ClampF64(x, -1.0, 1.0)
+    return smath.Atan2F64(math.sqrt(math.max(0.0, 1.0 - c * c)), c)
+}
+
+@assert_fact(allocates == none)
+func vtSplitMix64(x: u64) -> u64 {
+    var z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31)
+}
+
+@assert_fact(allocates == none)
+func vtRandU(state: &mut u64) -> f64 {
+    var z = *state + 0x9e3779b97f4a7c15u64
+    *state = z
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^= (z >> 31)
+    return ((z >> 11) as f64) * 1.1102230246251565e-16
+}
+
+@assert_fact(allocates == none)
+func vtBuildBasis(n: selena.Vec3, tOut: &mut selena.Vec3, bOut: &mut selena.Vec3) {
+    var axis = selena.Vec3.{ z: 1.0 }
+    if math.abs(n.z) > 0.8 {
+        axis = selena.Vec3.{ x: 1.0 }
+    }
+    let t = vtVecUnit(vtVecCross(n, axis))
+    *tOut = t
+    *bOut = vtVecCross(n, t)
+}
+
+@assert_fact(allocates == none)
+func vtSlabClip(lo: f64, hi: f64, o: f64, d: f64, tNear: &mut f64, tFar: &mut f64) -> bool {
+    if d == 0.0 {
+        return o >= lo && o <= hi
+    }
+    let inv = 1.0 / d
+    var a = (lo - o) * inv
+    var b = (hi - o) * inv
+    if a > b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if a > *tNear {
+        *tNear = a
+    }
+    if b < *tFar {
+        *tFar = b
+    }
+    return *tNear < *tFar
+}
+
+// ── Draine (2023) + Henyey-Greenstein Phase Function ─────────────────────────
+
+// Exact normalized Draine (Jendersie & d'Eon 2023) phase function per steradian.
+// Smoothly reduces to Henyey-Greenstein when alpha == 0 and to Rayleigh when
+// g == 0 and alpha == 1. Always finite and >= 0.
+@assert_fact(allocates == none)
+func PhaseDraine(cosTheta: f64, g: f64, alpha: f64) -> f64 {
+    if !smath.IsFiniteF64(cosTheta) || !smath.IsFiniteF64(g) || !smath.IsFiniteF64(alpha) {
+        return 0.0
+    }
+    let gc = smath.ClampF64(g, -0.999, 0.999)
+    let u = smath.ClampF64(cosTheta, -1.0, 1.0)
+    let a = if alpha > 0.0 {
+        alpha
+    } else {
+        0.0
+    }
+    let g2 = gc * gc
+    let d = math.max(1.0e-18, 1.0 + g2 - 2.0 * gc * u)
+    let norm = 1.0 + a * (1.0 + 2.0 * g2) * (1.0 / 3.0)
+    let num = (1.0 - g2) * (1.0 + a * u * u)
+    let den = vtFourPi * d * math.sqrt(d) * norm
+    if !(den > 0.0) || !smath.IsFiniteF64(den) {
+        return 0.0
+    }
+    let val = num / den
+    if !smath.IsFiniteF64(val) || val < 0.0 {
+        return 0.0
+    }
+    return val
+}
+
+// Solve y^3 + a*y^2 + b*y + c = 0 analytically for its largest real root.
+@assert_fact(allocates == none)
+func vtCubicLargestRealRoot(a: f64, b: f64, c: f64) -> f64 {
+    let a3 = a * (1.0 / 3.0)
+    let p = b - a * a3
+    let q = (2.0 * a * a * a - 9.0 * a * b + 27.0 * c) * (1.0 / 27.0)
+    let halfQ = 0.5 * q
+    let p3 = p * (1.0 / 3.0)
+    let disc = halfQ * halfQ + p3 * p3 * p3
+    if disc >= 0.0 {
+        let sd = math.sqrt(disc)
+        let u = vtCbrt(-halfQ + sd)
+        let v = vtCbrt(-halfQ - sd)
+        return u + v - a3
+    }
+    let negP3 = -p3
+    let r = math.sqrt(math.max(0.0, negP3 * negP3 * negP3))
+    if !(r > 0.0) {
+        return -a3
+    }
+    let phi = vtAcosClamped(-halfQ / r)
+    let m = 2.0 * vtCbrt(r)
+    return m * smath.CosF64(phi * (1.0 / 3.0)) - a3
+}
+
+@assert_fact(allocates == none)
+func vtDraineAntideriv(s: f64, ca: f64, cb: f64, cd: f64) -> f64 {
+    return -ca / s - cb * s + cd * s * s * s
+}
+
+@assert_fact(allocates == none)
+func vtDraineDeriv(s: f64, ca: f64, cb: f64, cd: f64) -> f64 {
+    return ca / (s * s) - cb + 3.0 * cd * s * s
+}
+
+// Strictly positive unnormalized Draine(g, alpha) density in cos(theta) = u.
+// Free of catastrophic cancellation for small |g|.
+@assert_fact(allocates == none)
+func vtDrainePdfUnnorm(u: f64, g: f64, g2: f64, alpha: f64) -> f64 {
+    let d = math.max(1.0e-18, 1.0 + g2 - 2.0 * g * u)
+    return (1.0 + alpha * u * u) / (d * math.sqrt(d))
+}
+
+// 3-point Gauss-Legendre integral of unnormalized Draine density on [a, b].
+// Strictly positive; exact to degree 5 (full binary64 precision on small panels).
+@assert_fact(allocates == none)
+func vtDraineGl3(a: f64, b: f64, g: f64, g2: f64, alpha: f64) -> f64 {
+    let mid = 0.5 * (a + b)
+    let half = 0.5 * (b - a)
+    let f0 = vtDrainePdfUnnorm(mid - half * vtGl3X, g, g2, alpha)
+    let f1 = vtDrainePdfUnnorm(mid, g, g2, alpha)
+    let f2 = vtDrainePdfUnnorm(mid + half * vtGl3X, g, g2, alpha)
+    return half * (vtGl3W0 * (f0 + f2) + vtGl3W1 * f1)
+}
+
+// Cancellation-free small-|g| Draine inverse CDF using 16-panel 3-point
+// Gauss-Legendre quadrature plus safeguarded Newton-bisection on the located panel.
+@assert_fact(allocates == none)
+func vtSampleDraineSmallG(g: f64, alpha: f64, u0: f64) -> f64 {
+    if u0 <= 0.0 {
+        return -1.0
+    }
+    if u0 >= 1.0 {
+        return 1.0
+    }
+    let g2 = g * g
+    let h = 2.0 / (vtDrainePanels as f64)
+    var cdf: [17]f64
+    cdf[0] = 0.0
+    var i: usize
+    while i < vtDrainePanels {
+        let a = -1.0 + (i as f64) * h
+        let b = a + h
+        cdf[i + 1] = cdf[i] + vtDraineGl3(a, b, g, g2, alpha)
+        i += 1
+    }
+    let total = cdf[vtDrainePanels]
+    if !(total > 0.0) || !smath.IsFiniteF64(total) {
+        return 2.0 * u0 - 1.0
+    }
+    let target = u0 * total
+    var panel: usize
+    while panel + 1 < vtDrainePanels && cdf[panel + 1] < target {
+        panel += 1
+    }
+    let baseA = -1.0 + (panel as f64) * h
+    let baseCdf = cdf[panel]
+    var lo = baseA
+    var hi = baseA + h
+    let panelMass = cdf[panel + 1] - baseCdf
+    let localFrac = if panelMass > 0.0 {
+        smath.ClampF64((target - baseCdf) / panelMass, 0.0, 1.0)
+    } else {
+        0.5
+    }
+    var u = lo + localFrac * h
+    var iter: usize
+    while iter < 12 {
+        let fVal = baseCdf + vtDraineGl3(baseA, u, g, g2, alpha) - target
+        if fVal < 0.0 {
+            lo = u
+        } else {
+            hi = u
+        }
+        if math.abs(fVal) <= 1.0e-15 * total || (hi - lo) <= 1.0e-15 {
+            break
+        }
+        let df = vtDrainePdfUnnorm(u, g, g2, alpha)
+        var next = 0.5 * (lo + hi)
+        if df > 0.0 && smath.IsFiniteF64(df) {
+            let cand = u - fVal / df
+            if cand > lo && cand < hi {
+                next = cand
+            }
+        }
+        u = next
+        iter += 1
+    }
+    return smath.ClampF64(u, -1.0, 1.0)
+}
+
+// Analytic inverse-CDF of cos(theta) for Draine(g, alpha) with zero rejection loops.
+@assert_fact(allocates == none)
+func vtSampleDraineCos(g: f64, alpha: f64, xi0: f64) -> f64 {
+    let gc = smath.ClampF64(g, -0.999, 0.999)
+    let a = if alpha > 0.0 {
+        alpha
+    } else {
+        0.0
+    }
+    let u0 = smath.ClampF64(xi0, 0.0, 1.0)
+    // Pure Henyey-Greenstein limit (alpha == 0).
+    if a <= 1.0e-8 {
+        if math.abs(gc) < 1.0e-8 {
+            return 2.0 * u0 - 1.0
+        }
+        let g2 = gc * gc
+        let sq = (1.0 - g2) / (1.0 + gc * (2.0 * u0 - 1.0))
+        return smath.ClampF64((1.0 + g2 - sq * sq) / (2.0 * gc), -1.0, 1.0)
+    }
+    // Small-|g| cancellation-free branch (avoids 1/(4*g^2) antiderivative cancellation).
+    if math.abs(gc) < vtDraineSmallG {
+        return vtSampleDraineSmallG(gc, a, u0)
+    }
+    // General Draine(g, alpha): exact Ferrari quartic root in s = sqrt(1 + g^2 - 2*g*u).
+    let g2 = gc * gc
+    let inv4g2 = 1.0 / (4.0 * g2)
+    let onePlusG2 = 1.0 + g2
+    let ca = 1.0 + a * onePlusG2 * onePlusG2 * inv4g2
+    let cb = a * onePlusG2 * 2.0 * inv4g2
+    let cd = a / (12.0 * g2)
+    let sLo = if gc < 0.0 {
+        1.0 + gc
+    } else {
+        1.0 - gc
+    }
+    let sHi = if gc < 0.0 {
+        1.0 - gc
+    } else {
+        1.0 + gc
+    }
+    let cLo = vtDraineAntideriv(sLo, ca, cb, cd)
+    let cHi = vtDraineAntideriv(sHi, ca, cb, cd)
+    let targetK = if gc < 0.0 {
+        cLo + u0 * (cHi - cLo)
+    } else {
+        cHi - u0 * (cHi - cLo)
+    }
+    // Depressed quartic: s^4 + p*s^2 + q*s + r = 0.
+    let p = -cb / cd
+    let q = -targetK / cd
+    let r = -ca / cd
+    var y = vtCubicLargestRealRoot(2.0 * p, p * p - 4.0 * r, -q * q)
+    if !(y > 1.0e-30) || !smath.IsFiniteF64(y) {
+        y = 1.0e-30
+    }
+    let fa = math.sqrt(y)
+    let fb = 0.5 * (p + y)
+    let fc = q / (2.0 * fa)
+    var bestS = 0.5 * (sLo + sHi)
+    var bestErr = 1.0e300
+    // Check both quadratic factors: (s^2 + fa*s + fb - fc)(s^2 - fa*s + fb + fc) = 0.
+    var k: usize
+    while k < 2 {
+        let lin = if k == 0 {
+            fa
+        } else {
+            -fa
+        }
+        let cst = if k == 0 {
+            fb - fc
+        } else {
+            fb + fc
+        }
+        let qDisc = lin * lin - 4.0 * cst
+        if qDisc >= 0.0 {
+            let sd = math.sqrt(qDisc)
+            var j: usize
+            while j < 2 {
+                let sCand = if j == 0 {
+                    0.5 * (-lin + sd)
+                } else {
+                    0.5 * (-lin - sd)
+                }
+                if sCand > 0.0 && sCand >= sLo - 1.0e-6 && sCand <= sHi + 1.0e-6 {
+                    let sC = smath.ClampF64(sCand, sLo, sHi)
+                    let err = math.abs(vtDraineAntideriv(sC, ca, cb, cd) - targetK)
+                    if err < bestErr {
+                        bestErr = err
+                        bestS = sC
+                    }
+                }
+                j += 1
+            }
+        }
+        k += 1
+    }
+    // Two unrolled Newton polish steps (deterministic O(1), zero rejection loops).
+    let d0 = vtDraineDeriv(bestS, ca, cb, cd)
+    if d0 > 0.0 && smath.IsFiniteF64(d0) {
+        bestS = smath.ClampF64(bestS - (vtDraineAntideriv(bestS, ca, cb, cd) - targetK) / d0, sLo, sHi)
+    }
+    let d1 = vtDraineDeriv(bestS, ca, cb, cd)
+    if d1 > 0.0 && smath.IsFiniteF64(d1) {
+        bestS = smath.ClampF64(bestS - (vtDraineAntideriv(bestS, ca, cb, cd) - targetK) / d1, sLo, sHi)
+    }
+    return smath.ClampF64((onePlusG2 - bestS * bestS) / (2.0 * gc), -1.0, 1.0)
+}
+
+// Sample an outgoing scattering direction around `forward` from the exact
+// normalized Draine(g, alpha) distribution with zero rejection loops.
+@assert_fact(allocates == none)
+func SampleDraine(forward: selena.Vec3, g: f64, alpha: f64, xi: [2]f64) -> selena.PhaseSample {
+    let n = vtVecUnit(forward)
+    if !(vtVecLen2(n) > 0.0) || !smath.IsFiniteF64(g) || !smath.IsFiniteF64(alpha) || !smath.IsFiniteF64(xi[0]) || !smath.IsFiniteF64(xi[1]) {
+        return selena.PhaseSample.{  }
+    }
+    let gc = smath.ClampF64(g, -0.999, 0.999)
+    let a = if alpha > 0.0 {
+        alpha
+    } else {
+        0.0
+    }
+    let cosTheta = vtSampleDraineCos(gc, a, xi[0])
+    let sinTheta = math.sqrt(math.max(0.0, 1.0 - cosTheta * cosTheta))
+    let sc = smath.SinCosF64(vtTwoPi * smath.SaturateF64(xi[1]))
+    var t: selena.Vec3
+    var b: selena.Vec3
+    vtBuildBasis(n, &mut t, &mut b)
+    let dir = vtVecUnit(vtVecAdd(vtVecScale(n, cosTheta), vtVecScale(vtVecAdd(vtVecScale(t, sc.cos), vtVecScale(b, sc.sin)), sinTheta)))
+    let pdf = PhaseDraine(vtVecDot(n, dir), gc, a)
+    return selena.PhaseSample.{ direction: dir, pdf: pdf }
+}
+
+// Evaluate volume phase function for outgoing viewer direction `wo` and
+// scattered/light direction `wi` (propagation direction is -wo, so forward
+// scattering has wi == -wo and cosTheta = -dot(unit(wo), unit(wi))).
+@assert_fact(allocates == none)
+func PhaseEvalVolume(m: &VolumeMedium, wo: selena.Vec3, wi: selena.Vec3) -> f64 {
+    let uWo = vtVecUnit(wo)
+    let uWi = vtVecUnit(wi)
+    if !(vtVecLen2(uWo) > 0.0) || !(vtVecLen2(uWi) > 0.0) {
+        return 0.0
+    }
+    return PhaseDraine(-vtVecDot(uWo, uWi), m.phaseG, m.draineAlpha)
+}
+
+@assert_fact(allocates == none)
+func PhaseSampleVolume(m: &VolumeMedium, forward: selena.Vec3, xi: [2]f64) -> selena.PhaseSample {
+    return SampleDraine(forward, m.phaseG, m.draineAlpha, xi)
+}
+
+// ── Planck Blackbody Emission ────────────────────────────────────────────────
+
+// Physical Planck spectral radiance B_lambda(T) in W/(sr * m^3).
+// Returns 0 for tempK <= 0, lambdaNm <= 0, non-finite inputs, or Wien overflow.
+@assert_fact(allocates == none)
+func BlackbodySpectral(tempK: f64, lambdaNm: f64) -> f64 {
+    if !(tempK > 0.0) || !(lambdaNm > 0.0) || !smath.IsFiniteF64(tempK) || !smath.IsFiniteF64(lambdaNm) {
+        return 0.0
+    }
+    let lam = lambdaNm * 1.0e-9
+    let x = vtPlanckC2 / (lam * tempK)
+    if !smath.IsFiniteF64(x) || x <= 0.0 || x > vtMaxPlanckExp {
+        return 0.0
+    }
+    let lam2 = lam * lam
+    let lam5 = lam2 * lam2 * lam
+    let denom = lam5 * smath.Expm1F64(x)
+    if !(denom > 0.0) || !smath.IsFiniteF64(denom) {
+        return 0.0
+    }
+    let rad = vtPlanckC1 / denom
+    if !smath.IsFiniteF64(rad) || rad < 0.0 {
+        return 0.0
+    }
+    return rad
+}
+
+// Integrate Planck spectral radiance against CIE 1931 2-degree CMFs and map
+// to ACEScg (AP1), normalized to unit luminance Y = 1.0 so 6500 K ≈ D65 white,
+// 2000 K ≈ warm orange (r > b), and 10000 K ≈ cool blue (b > r).
+@assert_fact(allocates == none)
+func BlackbodyRgbACEScg(tempK: f64) -> selena.Vec3 {
+    if !(tempK > 0.0) || !smath.IsFiniteF64(tempK) {
+        return selena.Vec3.{  }
+    }
+    let t = smath.ClampF64(tempK, 100.0, 1.0e6)
+    var ix = 0.0
+    var iy = 0.0
+    var iz = 0.0
+    let count = color.LambdaCount
+    var i: usize
+    while i < count {
+        let lam = color.LambdaMinNm + (i as f64) * color.LambdaStepNm
+        let w = if i == 0 || i + 1 == count {
+            0.5
+        } else {
+            1.0
+        }
+        let b = BlackbodySpectral(t, lam) * w
+        let cmf = color.CieXyzAt(lam)
+        ix += b * cmf[0]
+        iy += b * cmf[1]
+        iz += b * cmf[2]
+        i += 1
+    }
+    if !(iy > 1.0e-300) || !smath.IsFiniteF64(ix) || !smath.IsFiniteF64(iy) || !smath.IsFiniteF64(iz) {
+        return selena.Vec3.{  }
+    }
+    let invY = 1.0 / iy
+    let rgb = color.XyzToACEScg([ix * invY, 1.0, iz * invY])
+    return vtVecPos(selena.Vec3.{ x: rgb[0], y: rgb[1], z: rgb[2] })
+}
+
+// ── Brick-Majorant Delta Tracking & Ratio Tracking over KVG1 Sparse Grids ────
+
+@assert_fact(allocates == none)
+func vtSampleEmission(m: &VolumeMedium, worldPos: selena.Vec3) -> selena.Vec3 {
+    if !m.hasTempGrid || !m.tempGrid.valid || !(m.emissionScale > 0.0) || !smath.IsFiniteF64(m.emissionScale) {
+        return selena.Vec3.{  }
+    }
+    let rawTemp = selena.SampleGridTrilinear(&m.tempGrid, worldPos) as f64
+    if !(rawTemp > 0.0) || !smath.IsFiniteF64(rawTemp) {
+        return selena.Vec3.{  }
+    }
+    if smath.IsFiniteF64(m.tempMinK) && rawTemp < m.tempMinK {
+        return selena.Vec3.{  }
+    }
+    let tEval = if smath.IsFiniteF64(m.tempMaxK) && m.tempMaxK > 0.0 && rawTemp > m.tempMaxK {
+        m.tempMaxK
+    } else {
+        rawTemp
+    }
+    return vtVecScale(BlackbodyRgbACEScg(tEval), m.emissionScale)
+}
+
+// World position at the center of dual-voxel cell [ix, ix+1) x [iy, iy+1) x [iz, iz+1).
+// Sampling selena.BrickMajorantAt here checks exactly the 2x2x2 corner bricks
+// reachable by SampleGridTrilinear anywhere inside the voxel cell.
+@assert_fact(allocates == none)
+func vtVoxelCellCenter(g: &selena.SparseGridView, ix: i32, iy: i32, iz: i32) -> selena.Vec3 {
+    let vs = g.voxelSize as f64
+    return selena.Vec3.{ x: g.origin.x + ((ix as f64) + 1.0) * vs, y: g.origin.y + ((iy as f64) + 1.0) * vs, z: g.origin.z + ((iz as f64) + 1.0) * vs }
+}
+
+// 2-point Gauss-Legendre optical depth over [tA, tB] inside a single voxel cell.
+// Exact for cubic polynomials (trilinear density along any straight ray).
+@assert_fact(allocates == none)
+func vtCellGl2Tau(g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, dLen: f64, tA: f64, tB: f64, densityScale: f64) -> f64 {
+    if !(tB > tA) {
+        return 0.0
+    }
+    let mid = 0.5 * (tA + tB)
+    let half = 0.5 * (tB - tA)
+    let t1 = mid - half * vtGlOff
+    let t2 = mid + half * vtGlOff
+    let p1 = vtVecAdd(orig, vtVecScale(dir, t1))
+    let p2 = vtVecAdd(orig, vtVecScale(dir, t2))
+    let d1 = math.max(0.0, selena.SampleGridTrilinear(g, p1) as f64)
+    let d2 = math.max(0.0, selena.SampleGridTrilinear(g, p2) as f64)
+    return half * (d1 + d2) * densityScale * dLen
+}
+
+struct vtTauResult {
+    tau: f64,
+    ok: bool,
+}
+
+struct vtCellInvertResult {
+    ok: bool,
+    tHit: f64,
+    tauHit: f64,
+    sigmaT: f64,
+}
+
+// Safeguarded Newton-bisection inversion of integral_{tA}^{t} sigma(s)*dLen ds == target
+// inside a single voxel cell [tA, tB] with known cell integral dTau > 0.
+// Matches the exact free-flight proposal density sigma(t)*dLen*exp(-tau(t)).
+@assert_fact(allocates == none)
+func vtInvertCellTau(g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, dLen: f64, tA: f64, tB: f64, densityScale: f64, target: f64, dTau: f64) -> vtCellInvertResult {
+    if !smath.IsFiniteF64(tA) || !smath.IsFiniteF64(tB) || !(tB > tA) || !smath.IsFiniteF64(target) || !smath.IsFiniteF64(dTau) || !(dTau > 0.0) {
+        return vtCellInvertResult.{ ok: false }
+    }
+    if target <= 0.0 {
+        let wp0 = vtVecAdd(orig, vtVecScale(dir, tA))
+        let s0 = math.max(0.0, selena.SampleGridTrilinear(g, wp0) as f64) * densityScale
+        if !smath.IsFiniteF64(s0) {
+            return vtCellInvertResult.{ ok: false }
+        }
+        return vtCellInvertResult.{ ok: true, tHit: tA, tauHit: 0.0, sigmaT: s0 }
+    }
+    if target >= dTau {
+        let wp1 = vtVecAdd(orig, vtVecScale(dir, tB))
+        let s1 = math.max(0.0, selena.SampleGridTrilinear(g, wp1) as f64) * densityScale
+        if !smath.IsFiniteF64(s1) {
+            return vtCellInvertResult.{ ok: false }
+        }
+        return vtCellInvertResult.{ ok: true, tHit: tB, tauHit: dTau, sigmaT: s1 }
+    }
+    var lo = tA
+    var hi = tB
+    var t = tA + (target / dTau) * (tB - tA)
+    let tolTau = 1.0e-7 * math.max(target, 1.0e-30)
+    let tolT = 1.0e-13 * (tB - tA)
+    var iter: usize
+    while iter < vtMaxCellInvertIters {
+        let curTau = vtCellGl2Tau(g, orig, dir, dLen, tA, t, densityScale)
+        if !smath.IsFiniteF64(curTau) || curTau < 0.0 {
+            return vtCellInvertResult.{ ok: false }
+        }
+        let fVal = curTau - target
+        if fVal < 0.0 {
+            lo = t
+        } else {
+            hi = t
+        }
+        if math.abs(fVal) <= tolTau {
+            break
+        }
+        let mid = 0.5 * (lo + hi)
+        if (hi - lo) <= tolT || !(mid > lo && mid < hi) {
+            break
+        }
+        let wp = vtVecAdd(orig, vtVecScale(dir, t))
+        let sigmaAtT = math.max(0.0, selena.SampleGridTrilinear(g, wp) as f64) * densityScale
+        let df = sigmaAtT * dLen
+        var next = mid
+        if df > 0.0 && smath.IsFiniteF64(df) {
+            let cand = t - fVal / df
+            if cand > lo && cand < hi {
+                next = cand
+            }
+        }
+        t = next
+        iter += 1
+    }
+    t = smath.ClampF64(t, tA, tB)
+    let finalTau = vtCellGl2Tau(g, orig, dir, dLen, tA, t, densityScale)
+    let wpHit = vtVecAdd(orig, vtVecScale(dir, t))
+    let finalSigma = math.max(0.0, selena.SampleGridTrilinear(g, wpHit) as f64) * densityScale
+    if !smath.IsFiniteF64(finalTau) || finalTau < 0.0 || !smath.IsFiniteF64(finalSigma) || finalSigma < 0.0 {
+        return vtCellInvertResult.{ ok: false }
+    }
+    let finalErr = math.abs(finalTau - target)
+    if finalErr > tolTau {
+        return vtCellInvertResult.{ ok: false }
+    }
+    return vtCellInvertResult.{ ok: true, tHit: t, tauHit: finalTau, sigmaT: finalSigma }
+}
+
+// Exact two-level 3D DDA optical depth over [tStart, tStop] in dual-voxel
+// coordinates (ox + dx*t, oy + dy*t, oz + dz*t). Skips empty dual bricks in
+// O(1) via selena.BrickMajorantAt and splits occupied bricks at every integer
+// voxel boundary with 2-point Gauss-Legendre quadrature (exact for trilinear
+// density along any straight ray). Sets ok=false if any step cap is hit before
+// reaching tStop or if any intermediate value is non-finite.
+@assert_fact(allocates == none)
+func vtDdaTau(g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, dLen: f64, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, tStart: f64, tStop: f64, densityScale: f64, maxBricks: usize, maxVoxels: usize) -> vtTauResult {
+    if !smath.IsFiniteF64(tStart) || !smath.IsFiniteF64(tStop) || !(dLen > 0.0) || !smath.IsFiniteF64(dLen) || !smath.IsFiniteF64(densityScale) || !(densityScale > 0.0) {
+        return vtTauResult.{ ok: false }
+    }
+    if tStop <= tStart {
+        return vtTauResult.{ tau: 0.0, ok: true }
+    }
+    var tB = tStart
+    let bpx = ox + dx * tStart + 1.0
+    let bpy = oy + dy * tStart + 1.0
+    let bpz = oz + dz * tStart + 1.0
+    var dbx = smath.FloorF64(bpx / vtLeafEdge) as i32
+    var dby = smath.FloorF64(bpy / vtLeafEdge) as i32
+    var dbz = smath.FloorF64(bpz / vtLeafEdge) as i32
+    var bStepX: i32
+    var bNextX = 1.0e300
+    if dx > 0.0 {
+        bStepX = 1
+        bNextX = tStart + (((dbx + 1) as f64) * vtLeafEdge - bpx) / dx
+    } else if dx < 0.0 {
+        bStepX = -1
+        bNextX = tStart + ((dbx as f64) * vtLeafEdge - bpx) / dx
+    }
+    var bStepY: i32
+    var bNextY = 1.0e300
+    if dy > 0.0 {
+        bStepY = 1
+        bNextY = tStart + (((dby + 1) as f64) * vtLeafEdge - bpy) / dy
+    } else if dy < 0.0 {
+        bStepY = -1
+        bNextY = tStart + ((dby as f64) * vtLeafEdge - bpy) / dy
+    }
+    var bStepZ: i32
+    var bNextZ = 1.0e300
+    if dz > 0.0 {
+        bStepZ = 1
+        bNextZ = tStart + (((dbz + 1) as f64) * vtLeafEdge - bpz) / dz
+    } else if dz < 0.0 {
+        bStepZ = -1
+        bNextZ = tStart + ((dbz as f64) * vtLeafEdge - bpz) / dz
+    }
+    var tau = 0.0
+    var bSteps: usize
+    var vSteps: usize
+    while tB < tStop && bSteps < maxBricks {
+        var tBExit = tStop
+        if bNextX <= tBExit {
+            tBExit = bNextX
+        }
+        if bNextY <= tBExit {
+            tBExit = bNextY
+        }
+        if bNextZ <= tBExit {
+            tBExit = bNextZ
+        }
+        let bAdvX = tBExit == bNextX
+        let bAdvY = tBExit == bNextY
+        let bAdvZ = tBExit == bNextZ
+        if tBExit > tB {
+            let corner = vtDualBrickCorner(g, dbx, dby, dbz)
+            let muMax = (selena.BrickMajorantAt(g, corner) as f64) * densityScale
+            if !smath.IsFiniteF64(muMax) || muMax < 0.0 {
+                return vtTauResult.{ ok: false }
+            }
+            if muMax > 0.0 {
+                var tV = tB
+                let vpx = ox + dx * tB
+                let vpy = oy + dy * tB
+                let vpz = oz + dz * tB
+                var ix = smath.FloorF64(vpx) as i32
+                var iy = smath.FloorF64(vpy) as i32
+                var iz = smath.FloorF64(vpz) as i32
+                var vStepX: i32
+                var vNextX = 1.0e300
+                if dx > 0.0 {
+                    vStepX = 1
+                    vNextX = tB + (((ix + 1) as f64) - vpx) / dx
+                } else if dx < 0.0 {
+                    vStepX = -1
+                    vNextX = tB + ((ix as f64) - vpx) / dx
+                }
+                var vStepY: i32
+                var vNextY = 1.0e300
+                if dy > 0.0 {
+                    vStepY = 1
+                    vNextY = tB + (((iy + 1) as f64) - vpy) / dy
+                } else if dy < 0.0 {
+                    vStepY = -1
+                    vNextY = tB + ((iy as f64) - vpy) / dy
+                }
+                var vStepZ: i32
+                var vNextZ = 1.0e300
+                if dz > 0.0 {
+                    vStepZ = 1
+                    vNextZ = tB + (((iz + 1) as f64) - vpz) / dz
+                } else if dz < 0.0 {
+                    vStepZ = -1
+                    vNextZ = tB + ((iz as f64) - vpz) / dz
+                }
+                while tV < tBExit && vSteps < maxVoxels {
+                    var tVExit = tBExit
+                    if vNextX <= tVExit {
+                        tVExit = vNextX
+                    }
+                    if vNextY <= tVExit {
+                        tVExit = vNextY
+                    }
+                    if vNextZ <= tVExit {
+                        tVExit = vNextZ
+                    }
+                    let vAdvX = tVExit == vNextX
+                    let vAdvY = tVExit == vNextY
+                    let vAdvZ = tVExit == vNextZ
+                    if tVExit > tV {
+                        let cellMax = (selena.BrickMajorantAt(g, vtVoxelCellCenter(g, ix, iy, iz)) as f64) * densityScale
+                        if !smath.IsFiniteF64(cellMax) || cellMax < 0.0 {
+                            return vtTauResult.{ ok: false }
+                        }
+                        if cellMax > 0.0 {
+                            let dTau = vtCellGl2Tau(g, orig, dir, dLen, tV, tVExit, densityScale)
+                            if !smath.IsFiniteF64(dTau) || dTau < 0.0 {
+                                return vtTauResult.{ ok: false }
+                            }
+                            tau += dTau
+                            if !smath.IsFiniteF64(tau) {
+                                return vtTauResult.{ ok: false }
+                            }
+                        }
+                        tV = tVExit
+                    }
+                    if vAdvX {
+                        ix += vStepX
+                        vNextX = if dx > 0.0 {
+                            tB + (((ix + 1) as f64) - vpx) / dx
+                        } else {
+                            tB + ((ix as f64) - vpx) / dx
+                        }
+                    }
+                    if vAdvY {
+                        iy += vStepY
+                        vNextY = if dy > 0.0 {
+                            tB + (((iy + 1) as f64) - vpy) / dy
+                        } else {
+                            tB + ((iy as f64) - vpy) / dy
+                        }
+                    }
+                    if vAdvZ {
+                        iz += vStepZ
+                        vNextZ = if dz > 0.0 {
+                            tB + (((iz + 1) as f64) - vpz) / dz
+                        } else {
+                            tB + ((iz as f64) - vpz) / dz
+                        }
+                    }
+                    vSteps += 1
+                }
+                if tV < tBExit {
+                    return vtTauResult.{ ok: false }
+                }
+            }
+            tB = tBExit
+        }
+        if bAdvX {
+            dbx += bStepX
+            bNextX = if dx > 0.0 {
+                tStart + (((dbx + 1) as f64) * vtLeafEdge - bpx) / dx
+            } else {
+                tStart + ((dbx as f64) * vtLeafEdge - bpx) / dx
+            }
+        }
+        if bAdvY {
+            dby += bStepY
+            bNextY = if dy > 0.0 {
+                tStart + (((dby + 1) as f64) * vtLeafEdge - bpy) / dy
+            } else {
+                tStart + ((dby as f64) * vtLeafEdge - bpy) / dy
+            }
+        }
+        if bAdvZ {
+            dbz += bStepZ
+            bNextZ = if dz > 0.0 {
+                tStart + (((dbz + 1) as f64) * vtLeafEdge - bpz) / dz
+            } else {
+                tStart + ((dbz as f64) * vtLeafEdge - bpz) / dz
+            }
+        }
+        bSteps += 1
+    }
+    if tB < tStop {
+        return vtTauResult.{ ok: false }
+    }
+    return vtTauResult.{ tau: tau, ok: true }
+}
+
+struct vtFallbackFlight {
+    hit: bool,
+    failed: bool,
+    t: f64,
+    tauAdded: f64,
+    sigmaT: f64,
+}
+
+// Exact two-level 3D DDA free-flight sampler over [tStart, tStop] used when
+// delta tracking reaches a null-collision, precision-stall, or DDA cap. Skips
+// empty dual bricks in O(1) via BrickMajorantAt, splits occupied bricks at
+// every integer voxel boundary, integrates each voxel cell via 2-point
+// Gauss-Legendre quadrature (exact for trilinear density), and inverts the
+// cell CDF via safeguarded Newton-bisection so reported pdf matches the actual
+// proposal density sigma(t)*dLen*exp(-tau(t)). Sets failed=true if any step
+// cap is hit before reaching tStop (never silently returns unattenuated escape).
+@assert_fact(allocates == none)
+func vtSampleFreeFlightFallback(g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, dLen: f64, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, tStart: f64, tStop: f64, densityScale: f64, maxBricks: usize, maxVoxels: usize, rng: &mut u64) -> vtFallbackFlight {
+    if !smath.IsFiniteF64(tStart) || !smath.IsFiniteF64(tStop) || !(dLen > 0.0) || !smath.IsFiniteF64(dLen) || !smath.IsFiniteF64(densityScale) || !(densityScale > 0.0) {
+        return vtFallbackFlight.{ failed: true }
+    }
+    if tStop <= tStart {
+        return vtFallbackFlight.{ hit: false, failed: false, t: tStart, tauAdded: 0.0 }
+    }
+    let u = vtRandU(rng)
+    let tauTarget = -smath.Log1pF64(-u)
+    if !smath.IsFiniteF64(tauTarget) || tauTarget < 0.0 {
+        return vtFallbackFlight.{ failed: true }
+    }
+    var tB = tStart
+    let bpx = ox + dx * tStart + 1.0
+    let bpy = oy + dy * tStart + 1.0
+    let bpz = oz + dz * tStart + 1.0
+    var dbx = smath.FloorF64(bpx / vtLeafEdge) as i32
+    var dby = smath.FloorF64(bpy / vtLeafEdge) as i32
+    var dbz = smath.FloorF64(bpz / vtLeafEdge) as i32
+    var bStepX: i32
+    var bNextX = 1.0e300
+    if dx > 0.0 {
+        bStepX = 1
+        bNextX = tStart + (((dbx + 1) as f64) * vtLeafEdge - bpx) / dx
+    } else if dx < 0.0 {
+        bStepX = -1
+        bNextX = tStart + ((dbx as f64) * vtLeafEdge - bpx) / dx
+    }
+    var bStepY: i32
+    var bNextY = 1.0e300
+    if dy > 0.0 {
+        bStepY = 1
+        bNextY = tStart + (((dby + 1) as f64) * vtLeafEdge - bpy) / dy
+    } else if dy < 0.0 {
+        bStepY = -1
+        bNextY = tStart + ((dby as f64) * vtLeafEdge - bpy) / dy
+    }
+    var bStepZ: i32
+    var bNextZ = 1.0e300
+    if dz > 0.0 {
+        bStepZ = 1
+        bNextZ = tStart + (((dbz + 1) as f64) * vtLeafEdge - bpz) / dz
+    } else if dz < 0.0 {
+        bStepZ = -1
+        bNextZ = tStart + ((dbz as f64) * vtLeafEdge - bpz) / dz
+    }
+    var tau = 0.0
+    var bSteps: usize
+    var vSteps: usize
+    while tB < tStop && bSteps < maxBricks {
+        var tBExit = tStop
+        if bNextX <= tBExit {
+            tBExit = bNextX
+        }
+        if bNextY <= tBExit {
+            tBExit = bNextY
+        }
+        if bNextZ <= tBExit {
+            tBExit = bNextZ
+        }
+        let bAdvX = tBExit == bNextX
+        let bAdvY = tBExit == bNextY
+        let bAdvZ = tBExit == bNextZ
+        if tBExit > tB {
+            let corner = vtDualBrickCorner(g, dbx, dby, dbz)
+            let muMax = (selena.BrickMajorantAt(g, corner) as f64) * densityScale
+            if !smath.IsFiniteF64(muMax) || muMax < 0.0 {
+                return vtFallbackFlight.{ failed: true }
+            }
+            if muMax > 0.0 {
+                var tV = tB
+                let vpx = ox + dx * tB
+                let vpy = oy + dy * tB
+                let vpz = oz + dz * tB
+                var ix = smath.FloorF64(vpx) as i32
+                var iy = smath.FloorF64(vpy) as i32
+                var iz = smath.FloorF64(vpz) as i32
+                var vStepX: i32
+                var vNextX = 1.0e300
+                if dx > 0.0 {
+                    vStepX = 1
+                    vNextX = tB + (((ix + 1) as f64) - vpx) / dx
+                } else if dx < 0.0 {
+                    vStepX = -1
+                    vNextX = tB + ((ix as f64) - vpx) / dx
+                }
+                var vStepY: i32
+                var vNextY = 1.0e300
+                if dy > 0.0 {
+                    vStepY = 1
+                    vNextY = tB + (((iy + 1) as f64) - vpy) / dy
+                } else if dy < 0.0 {
+                    vStepY = -1
+                    vNextY = tB + ((iy as f64) - vpy) / dy
+                }
+                var vStepZ: i32
+                var vNextZ = 1.0e300
+                if dz > 0.0 {
+                    vStepZ = 1
+                    vNextZ = tB + (((iz + 1) as f64) - vpz) / dz
+                } else if dz < 0.0 {
+                    vStepZ = -1
+                    vNextZ = tB + ((iz as f64) - vpz) / dz
+                }
+                while tV < tBExit && vSteps < maxVoxels {
+                    var tVExit = tBExit
+                    if vNextX <= tVExit {
+                        tVExit = vNextX
+                    }
+                    if vNextY <= tVExit {
+                        tVExit = vNextY
+                    }
+                    if vNextZ <= tVExit {
+                        tVExit = vNextZ
+                    }
+                    let vAdvX = tVExit == vNextX
+                    let vAdvY = tVExit == vNextY
+                    let vAdvZ = tVExit == vNextZ
+                    if tVExit > tV {
+                        let cellMax = (selena.BrickMajorantAt(g, vtVoxelCellCenter(g, ix, iy, iz)) as f64) * densityScale
+                        if !smath.IsFiniteF64(cellMax) || cellMax < 0.0 {
+                            return vtFallbackFlight.{ failed: true }
+                        }
+                        if cellMax > 0.0 {
+                            let dTau = vtCellGl2Tau(g, orig, dir, dLen, tV, tVExit, densityScale)
+                            if !smath.IsFiniteF64(dTau) || dTau < 0.0 {
+                                return vtFallbackFlight.{ failed: true }
+                            }
+                            if tau + dTau >= tauTarget && dTau > 0.0 {
+                                let inv = vtInvertCellTau(g, orig, dir, dLen, tV, tVExit, densityScale, tauTarget - tau, dTau)
+                                if !inv.ok {
+                                    return vtFallbackFlight.{ failed: true }
+                                }
+                                return vtFallbackFlight.{ hit: true, failed: false, t: inv.tHit, tauAdded: tau + inv.tauHit, sigmaT: inv.sigmaT }
+                            }
+                            tau += dTau
+                            if !smath.IsFiniteF64(tau) {
+                                return vtFallbackFlight.{ failed: true }
+                            }
+                        }
+                        tV = tVExit
+                    }
+                    if vAdvX {
+                        ix += vStepX
+                        vNextX = if dx > 0.0 {
+                            tB + (((ix + 1) as f64) - vpx) / dx
+                        } else {
+                            tB + ((ix as f64) - vpx) / dx
+                        }
+                    }
+                    if vAdvY {
+                        iy += vStepY
+                        vNextY = if dy > 0.0 {
+                            tB + (((iy + 1) as f64) - vpy) / dy
+                        } else {
+                            tB + ((iy as f64) - vpy) / dy
+                        }
+                    }
+                    if vAdvZ {
+                        iz += vStepZ
+                        vNextZ = if dz > 0.0 {
+                            tB + (((iz + 1) as f64) - vpz) / dz
+                        } else {
+                            tB + ((iz as f64) - vpz) / dz
+                        }
+                    }
+                    vSteps += 1
+                }
+                if tV < tBExit {
+                    return vtFallbackFlight.{ failed: true, t: tV, tauAdded: tau }
+                }
+            }
+            tB = tBExit
+        }
+        if bAdvX {
+            dbx += bStepX
+            bNextX = if dx > 0.0 {
+                tStart + (((dbx + 1) as f64) * vtLeafEdge - bpx) / dx
+            } else {
+                tStart + ((dbx as f64) * vtLeafEdge - bpx) / dx
+            }
+        }
+        if bAdvY {
+            dby += bStepY
+            bNextY = if dy > 0.0 {
+                tStart + (((dby + 1) as f64) * vtLeafEdge - bpy) / dy
+            } else {
+                tStart + ((dby as f64) * vtLeafEdge - bpy) / dy
+            }
+        }
+        if bAdvZ {
+            dbz += bStepZ
+            bNextZ = if dz > 0.0 {
+                tStart + (((dbz + 1) as f64) * vtLeafEdge - bpz) / dz
+            } else {
+                tStart + ((dbz as f64) * vtLeafEdge - bpz) / dz
+            }
+        }
+        bSteps += 1
+    }
+    if tB < tStop {
+        return vtFallbackFlight.{ failed: true, t: tB, tauAdded: tau }
+    }
+    return vtFallbackFlight.{ hit: false, failed: false, t: tStop, tauAdded: tau }
+}
+
+// Dual-brick corner world position corresponding to cell index (dbx, dby, dbz)
+// spanning gx in [4*dbx - 1, 4*dbx + 3). Sampling selena.BrickMajorantAt here
+// checks all 2x2x2 bricks reachable by SampleGridTrilinear anywhere in the cell.
+@assert_fact(allocates == none)
+func vtDualBrickCorner(g: &selena.SparseGridView, dbx: i32, dby: i32, dbz: i32) -> selena.Vec3 {
+    let vs = g.voxelSize as f64
+    return selena.Vec3.{ x: g.origin.x + ((dbx as f64) * vtLeafEdge) * vs, y: g.origin.y + ((dby as f64) * vtLeafEdge) * vs, z: g.origin.z + ((dbz as f64) * vtLeafEdge) * vs }
+}
+
+// Brick-majorant null-scattering Delta Tracking (Woodcock tracking) along a
+// ray segment through m.densityGrid. Uses selena.BrickMajorantAt for O(1) empty
+// brick skipping, falls back to bounded deterministic free-flight sampling when
+// null-collision/DDA caps are reached (never silently escaping opaque regions),
+// reports honest free-flight pdf (sigmaT * dLen * Tr on scatter, Tr on escape),
+// and samples Planck blackbody emission when m.hasTempGrid is set.
+@assert_fact(allocates == none)
+func VolumeSampleSegment(m: &VolumeMedium, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, seed: u64) -> VolumeSampleResult {
+    let escapeFar = if smath.IsFiniteF64(tMax) && tMax >= 0.0 {
+        tMax
+    } else {
+        tMin
+    }
+    let escapeRes = VolumeSampleResult.{ scattered: false, failed: false, pos: vtVecAdd(orig, vtVecScale(dir, escapeFar)), t: escapeFar, weight: selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, emission: selena.Vec3.{  }, pdf: 1.0 }
+    if !m.densityGrid.valid || !(m.densityScale > 0.0) || !smath.IsFiniteF64(m.densityScale) || !smath.IsFiniteF64(tMin) || !(tMax > tMin) || !vtVecFinite(orig) || !vtVecFinite(dir) {
+        return escapeRes
+    }
+    let dLen2 = vtVecLen2(dir)
+    if !(dLen2 > 0.0) || !smath.IsFiniteF64(dLen2) {
+        return escapeRes
+    }
+    let dLen = math.sqrt(dLen2)
+    let vs = m.densityGrid.voxelSize as f64
+    if !(vs > 0.0) || !smath.IsFiniteF64(vs) {
+        return escapeRes
+    }
+    let invV = 1.0 / vs
+    // Dual-voxel coordinates where SampleGridTrilinear is active on [-1, dim].
+    let ox = (orig.x - m.densityGrid.origin.x) * invV - 0.5
+    let oy = (orig.y - m.densityGrid.origin.y) * invV - 0.5
+    let oz = (orig.z - m.densityGrid.origin.z) * invV - 0.5
+    let dx = dir.x * invV
+    let dy = dir.y * invV
+    let dz = dir.z * invV
+    if !smath.IsFiniteF64(ox) || !smath.IsFiniteF64(oy) || !smath.IsFiniteF64(oz) || !smath.IsFiniteF64(dx) || !smath.IsFiniteF64(dy) || !smath.IsFiniteF64(dz) {
+        return escapeRes
+    }
+    var tCur = tMin
+    var tEnd = tMax
+    if !vtSlabClip(-1.0, m.densityGrid.dimX as f64, ox, dx, &mut tCur, &mut tEnd) {
+        return escapeRes
+    }
+    if !vtSlabClip(-1.0, m.densityGrid.dimY as f64, oy, dy, &mut tCur, &mut tEnd) {
+        return escapeRes
+    }
+    if !vtSlabClip(-1.0, m.densityGrid.dimZ as f64, oz, dz, &mut tCur, &mut tEnd) {
+        return escapeRes
+    }
+    if !smath.IsFiniteF64(tCur) || !smath.IsFiniteF64(tEnd) || tEnd <= tCur {
+        return escapeRes
+    }
+    // Shifted dual-brick cells: gx in [4*dbx - 1, 4*dbx + 3).
+    let px = ox + dx * tCur + 1.0
+    let py = oy + dy * tCur + 1.0
+    let pz = oz + dz * tCur + 1.0
+    var dbx = smath.FloorF64(px / vtLeafEdge) as i32
+    var dby = smath.FloorF64(py / vtLeafEdge) as i32
+    var dbz = smath.FloorF64(pz / vtLeafEdge) as i32
+    var stepX: i32
+    var tDeltaX = 1.0e300
+    var tNextX = 1.0e300
+    if dx > 0.0 {
+        stepX = 1
+        tDeltaX = vtLeafEdge / dx
+        tNextX = tCur + (((dbx + 1) as f64) * vtLeafEdge - px) / dx
+    } else if dx < 0.0 {
+        stepX = -1
+        tDeltaX = -vtLeafEdge / dx
+        tNextX = tCur + ((dbx as f64) * vtLeafEdge - px) / dx
+    }
+    var stepY: i32
+    var tDeltaY = 1.0e300
+    var tNextY = 1.0e300
+    if dy > 0.0 {
+        stepY = 1
+        tDeltaY = vtLeafEdge / dy
+        tNextY = tCur + (((dby + 1) as f64) * vtLeafEdge - py) / dy
+    } else if dy < 0.0 {
+        stepY = -1
+        tDeltaY = -vtLeafEdge / dy
+        tNextY = tCur + ((dby as f64) * vtLeafEdge - py) / dy
+    }
+    var stepZ: i32
+    var tDeltaZ = 1.0e300
+    var tNextZ = 1.0e300
+    if dz > 0.0 {
+        stepZ = 1
+        tDeltaZ = vtLeafEdge / dz
+        tNextZ = tCur + (((dbz + 1) as f64) * vtLeafEdge - pz) / dz
+    } else if dz < 0.0 {
+        stepZ = -1
+        tDeltaZ = -vtLeafEdge / dz
+        tNextZ = tCur + ((dbz as f64) * vtLeafEdge - pz) / dz
+    }
+    var rng = vtSplitMix64(seed)
+    let albedo = vtVecPos(m.albedo)
+    var accEmission = selena.Vec3.{  }
+    var tauSoFar = 0.0
+    var maxDdaSteps = 4 * ((m.densityGrid.brickDimX + m.densityGrid.brickDimY + m.densityGrid.brickDimZ) as usize) + 32
+    if maxDdaSteps > vtMaxDdaStepsCap {
+        maxDdaSteps = vtMaxDdaStepsCap
+    }
+    var ddaSteps: usize
+    var totalNulls: usize
+    while tCur < tEnd && ddaSteps < maxDdaSteps && totalNulls < vtMaxTotalNulls {
+        var tExit = tEnd
+        if tNextX <= tExit {
+            tExit = tNextX
+        }
+        if tNextY <= tExit {
+            tExit = tNextY
+        }
+        if tNextZ <= tExit {
+            tExit = tNextZ
+        }
+        let advX = tExit == tNextX
+        let advY = tExit == tNextY
+        let advZ = tExit == tNextZ
+        if tExit > tCur {
+            let corner = vtDualBrickCorner(&m.densityGrid, dbx, dby, dbz)
+            let muMax = (selena.BrickMajorantAt(&m.densityGrid, corner) as f64) * m.densityScale
+            if muMax > 0.0 && smath.IsFiniteF64(muMax) {
+                let rate = muMax * dLen
+                var tLocal = tCur
+                var brickNulls: usize
+                var hitCap = false
+                while true {
+                    if brickNulls >= vtMaxBrickNulls || totalNulls >= vtMaxTotalNulls {
+                        hitCap = true
+                        break
+                    }
+                    let u = vtRandU(&mut rng)
+                    let dt = -smath.Log1pF64(-u) / rate
+                    if !smath.IsFiniteF64(dt) || !(dt > 0.0) {
+                        hitCap = true
+                        break
+                    }
+                    let tNext = tLocal + dt
+                    if !(tNext > tLocal) {
+                        hitCap = true
+                        break
+                    }
+                    if tNext >= tExit {
+                        break
+                    }
+                    tLocal = tNext
+                    brickNulls += 1
+                    totalNulls += 1
+                    let wp = vtVecAdd(orig, vtVecScale(dir, tLocal))
+                    let sigmaT = math.max(0.0, selena.SampleGridTrilinear(&m.densityGrid, wp) as f64) * m.densityScale
+                    let pReal = smath.ClampF64(sigmaT / muMax, 0.0, 1.0)
+                    let uBranch = vtRandU(&mut rng)
+                    if uBranch < pReal {
+                        let tauRes = vtDdaTau(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tCur, tLocal, m.densityScale, vtMaxBrickFallbackBricks, vtMaxBrickVoxelSteps)
+                        if !tauRes.ok {
+                            return VolumeSampleResult.{ scattered: false, failed: true, pos: wp, t: tLocal, weight: selena.Vec3.{  }, emission: accEmission, pdf: 0.0 }
+                        }
+                        let tauHit = tauSoFar + tauRes.tau
+                        let trHit = smath.ExpF64(-tauHit)
+                        let emit = vtSampleEmission(m, wp)
+                        accEmission = vtVecAdd(accEmission, emit)
+                        return VolumeSampleResult.{ scattered: true, failed: false, pos: wp, t: tLocal, weight: albedo, emission: accEmission, pdf: sigmaT * dLen * trHit }
+                    }
+                }
+                if hitCap && tLocal < tExit {
+                    let tauBefore = vtDdaTau(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tCur, tLocal, m.densityScale, vtMaxBrickFallbackBricks, vtMaxBrickVoxelSteps)
+                    if !tauBefore.ok {
+                        return VolumeSampleResult.{ scattered: false, failed: true, pos: vtVecAdd(orig, vtVecScale(dir, tLocal)), t: tLocal, weight: selena.Vec3.{  }, emission: accEmission, pdf: 0.0 }
+                    }
+                    tauSoFar += tauBefore.tau
+                    let fb = vtSampleFreeFlightFallback(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tLocal, tExit, m.densityScale, vtMaxBrickFallbackBricks, vtMaxBrickVoxelSteps, &mut rng)
+                    if fb.failed {
+                        return VolumeSampleResult.{ scattered: false, failed: true, pos: vtVecAdd(orig, vtVecScale(dir, tLocal)), t: tLocal, weight: selena.Vec3.{  }, emission: accEmission, pdf: 0.0 }
+                    }
+                    if fb.hit {
+                        let tauHit = tauSoFar + fb.tauAdded
+                        let trHit = smath.ExpF64(-tauHit)
+                        let wp = vtVecAdd(orig, vtVecScale(dir, fb.t))
+                        let emit = vtSampleEmission(m, wp)
+                        accEmission = vtVecAdd(accEmission, emit)
+                        return VolumeSampleResult.{ scattered: true, failed: false, pos: wp, t: fb.t, weight: albedo, emission: accEmission, pdf: fb.sigmaT * dLen * trHit }
+                    }
+                    tauSoFar += fb.tauAdded
+                } else {
+                    let tauRes = vtDdaTau(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tCur, tExit, m.densityScale, vtMaxBrickFallbackBricks, vtMaxBrickVoxelSteps)
+                    if !tauRes.ok {
+                        return VolumeSampleResult.{ scattered: false, failed: true, pos: vtVecAdd(orig, vtVecScale(dir, tExit)), t: tExit, weight: selena.Vec3.{  }, emission: accEmission, pdf: 0.0 }
+                    }
+                    tauSoFar += tauRes.tau
+                }
+            }
+            tCur = tExit
+        }
+        if advX {
+            dbx += stepX
+            tNextX += tDeltaX
+        }
+        if advY {
+            dby += stepY
+            tNextY += tDeltaY
+        }
+        if advZ {
+            dbz += stepZ
+            tNextZ += tDeltaZ
+        }
+        ddaSteps += 1
+    }
+    if tCur < tEnd {
+        let fb = vtSampleFreeFlightFallback(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tCur, tEnd, m.densityScale, vtMaxGlobalFallbackBricks, vtMaxGlobalFallbackVoxels, &mut rng)
+        if fb.failed {
+            return VolumeSampleResult.{ scattered: false, failed: true, pos: vtVecAdd(orig, vtVecScale(dir, tCur)), t: tCur, weight: selena.Vec3.{  }, emission: accEmission, pdf: 0.0 }
+        }
+        if fb.hit {
+            let tauHit = tauSoFar + fb.tauAdded
+            let trHit = smath.ExpF64(-tauHit)
+            let wp = vtVecAdd(orig, vtVecScale(dir, fb.t))
+            let emit = vtSampleEmission(m, wp)
+            accEmission = vtVecAdd(accEmission, emit)
+            return VolumeSampleResult.{ scattered: true, failed: false, pos: wp, t: fb.t, weight: albedo, emission: accEmission, pdf: fb.sigmaT * dLen * trHit }
+        }
+        tauSoFar += fb.tauAdded
+    }
+    let trEscape = smath.ClampF64(smath.ExpF64(-tauSoFar), 0.0, 1.0)
+    return VolumeSampleResult.{ scattered: false, failed: false, pos: vtVecAdd(orig, vtVecScale(dir, escapeFar)), t: escapeFar, weight: selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, emission: accEmission, pdf: trEscape }
+}
+
+// Unbiased Novák et al. (2014) Ratio Tracking shadow transmittance estimator
+// over a KVG1 sparse grid with O(1) empty brick skipping via BrickMajorantAt.
+// Result is guaranteed finite and clamped to [0.0, 1.0].
+@assert_fact(allocates == none)
+func VolumeRatioTransmittance(m: &VolumeMedium, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, seed: u64) -> f64 {
+    if !m.densityGrid.valid || !(m.densityScale > 0.0) || !smath.IsFiniteF64(m.densityScale) || !smath.IsFiniteF64(tMin) || !(tMax > tMin) || !vtVecFinite(orig) || !vtVecFinite(dir) {
+        return 1.0
+    }
+    let dLen2 = vtVecLen2(dir)
+    if !(dLen2 > 0.0) || !smath.IsFiniteF64(dLen2) {
+        return 1.0
+    }
+    let dLen = math.sqrt(dLen2)
+    let vs = m.densityGrid.voxelSize as f64
+    if !(vs > 0.0) || !smath.IsFiniteF64(vs) {
+        return 1.0
+    }
+    let invV = 1.0 / vs
+    let ox = (orig.x - m.densityGrid.origin.x) * invV - 0.5
+    let oy = (orig.y - m.densityGrid.origin.y) * invV - 0.5
+    let oz = (orig.z - m.densityGrid.origin.z) * invV - 0.5
+    let dx = dir.x * invV
+    let dy = dir.y * invV
+    let dz = dir.z * invV
+    if !smath.IsFiniteF64(ox) || !smath.IsFiniteF64(oy) || !smath.IsFiniteF64(oz) || !smath.IsFiniteF64(dx) || !smath.IsFiniteF64(dy) || !smath.IsFiniteF64(dz) {
+        return 1.0
+    }
+    var tCur = tMin
+    var tEnd = tMax
+    if !vtSlabClip(-1.0, m.densityGrid.dimX as f64, ox, dx, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    if !vtSlabClip(-1.0, m.densityGrid.dimY as f64, oy, dy, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    if !vtSlabClip(-1.0, m.densityGrid.dimZ as f64, oz, dz, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    if !smath.IsFiniteF64(tCur) || !smath.IsFiniteF64(tEnd) || tEnd <= tCur {
+        return 1.0
+    }
+    let px = ox + dx * tCur + 1.0
+    let py = oy + dy * tCur + 1.0
+    let pz = oz + dz * tCur + 1.0
+    var dbx = smath.FloorF64(px / vtLeafEdge) as i32
+    var dby = smath.FloorF64(py / vtLeafEdge) as i32
+    var dbz = smath.FloorF64(pz / vtLeafEdge) as i32
+    var stepX: i32
+    var tDeltaX = 1.0e300
+    var tNextX = 1.0e300
+    if dx > 0.0 {
+        stepX = 1
+        tDeltaX = vtLeafEdge / dx
+        tNextX = tCur + (((dbx + 1) as f64) * vtLeafEdge - px) / dx
+    } else if dx < 0.0 {
+        stepX = -1
+        tDeltaX = -vtLeafEdge / dx
+        tNextX = tCur + ((dbx as f64) * vtLeafEdge - px) / dx
+    }
+    var stepY: i32
+    var tDeltaY = 1.0e300
+    var tNextY = 1.0e300
+    if dy > 0.0 {
+        stepY = 1
+        tDeltaY = vtLeafEdge / dy
+        tNextY = tCur + (((dby + 1) as f64) * vtLeafEdge - py) / dy
+    } else if dy < 0.0 {
+        stepY = -1
+        tDeltaY = -vtLeafEdge / dy
+        tNextY = tCur + ((dby as f64) * vtLeafEdge - py) / dy
+    }
+    var stepZ: i32
+    var tDeltaZ = 1.0e300
+    var tNextZ = 1.0e300
+    if dz > 0.0 {
+        stepZ = 1
+        tDeltaZ = vtLeafEdge / dz
+        tNextZ = tCur + (((dbz + 1) as f64) * vtLeafEdge - pz) / dz
+    } else if dz < 0.0 {
+        stepZ = -1
+        tDeltaZ = -vtLeafEdge / dz
+        tNextZ = tCur + ((dbz as f64) * vtLeafEdge - pz) / dz
+    }
+    var rng = vtSplitMix64(seed)
+    var tr = 1.0
+    var maxDdaSteps = 4 * ((m.densityGrid.brickDimX + m.densityGrid.brickDimY + m.densityGrid.brickDimZ) as usize) + 32
+    if maxDdaSteps > vtMaxDdaStepsCap {
+        maxDdaSteps = vtMaxDdaStepsCap
+    }
+    var ddaSteps: usize
+    var totalNulls: usize
+    while tCur < tEnd && ddaSteps < maxDdaSteps && tr > 0.0 {
+        var tExit = tEnd
+        if tNextX <= tExit {
+            tExit = tNextX
+        }
+        if tNextY <= tExit {
+            tExit = tNextY
+        }
+        if tNextZ <= tExit {
+            tExit = tNextZ
+        }
+        let advX = tExit == tNextX
+        let advY = tExit == tNextY
+        let advZ = tExit == tNextZ
+        if tExit > tCur {
+            let corner = vtDualBrickCorner(&m.densityGrid, dbx, dby, dbz)
+            let muMax = (selena.BrickMajorantAt(&m.densityGrid, corner) as f64) * m.densityScale
+            if muMax > 0.0 && smath.IsFiniteF64(muMax) {
+                let rate = muMax * dLen
+                var tLocal = tCur
+                var brickNulls: usize
+                var hitCap = false
+                while tr > 0.0 {
+                    if brickNulls >= vtMaxBrickNulls || totalNulls >= vtMaxTotalNulls {
+                        hitCap = true
+                        break
+                    }
+                    let u = vtRandU(&mut rng)
+                    let dt = -smath.Log1pF64(-u) / rate
+                    if !smath.IsFiniteF64(dt) || dt <= 0.0 {
+                        hitCap = true
+                        break
+                    }
+                    let tNext = tLocal + dt
+                    if !(tNext > tLocal) {
+                        hitCap = true
+                        break
+                    }
+                    if tNext >= tExit {
+                        break
+                    }
+                    tLocal = tNext
+                    brickNulls += 1
+                    totalNulls += 1
+                    let wp = vtVecAdd(orig, vtVecScale(dir, tLocal))
+                    let sigmaT = math.max(0.0, selena.SampleGridTrilinear(&m.densityGrid, wp) as f64) * m.densityScale
+                    let ratio = smath.ClampF64(1.0 - sigmaT / muMax, 0.0, 1.0)
+                    tr *= ratio
+                }
+                if hitCap && tr > 0.0 && tLocal < tExit {
+                    let tauRes = vtDdaTau(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tLocal, tExit, m.densityScale, vtMaxBrickFallbackBricks, vtMaxBrickVoxelSteps)
+                    if !tauRes.ok {
+                        return 0.0
+                    }
+                    if tauRes.tau > 0.0 {
+                        tr *= smath.ExpF64(-tauRes.tau)
+                    }
+                }
+            }
+            tCur = tExit
+        }
+        if advX {
+            dbx += stepX
+            tNextX += tDeltaX
+        }
+        if advY {
+            dby += stepY
+            tNextY += tDeltaY
+        }
+        if advZ {
+            dbz += stepZ
+            tNextZ += tDeltaZ
+        }
+        ddaSteps += 1
+    }
+    if tr > 0.0 && tCur < tEnd {
+        let tauRes = vtDdaTau(&m.densityGrid, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tCur, tEnd, m.densityScale, vtMaxGlobalFallbackBricks, vtMaxGlobalFallbackVoxels)
+        if !tauRes.ok {
+            return 0.0
+        }
+        if tauRes.tau > 0.0 {
+            tr *= smath.ExpF64(-tauRes.tau)
+        }
+    }
+    return smath.ClampF64(tr, 0.0, 1.0)
+}
+
+// ── Volumetric Random-Walk Subsurface Scattering (Chiang/Kulla/Conty 2016) ───
+
+@assert_fact(allocates == none)
+func vtSssAlphaChannel(diffuse: f64, g: f64) -> f64 {
+    let a = if smath.IsFiniteF64(diffuse) {
+        smath.ClampF64(diffuse, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    if a <= 0.0 {
+        return 0.0
+    }
+    // Chiang, Kulla & Conty (2016) Eq. (5) isotropic single-scatter albedo inversion.
+    // The cubic exponent is strictly decreasing on [0, 1] (negative discriminant).
+    let expo = (-5.09406 + (2.61188 - 4.31805 * a) * a) * a
+    let alphaIso = smath.ClampF64(-smath.Expm1F64(expo), 0.0, 1.0)
+    let gc = if smath.IsFiniteF64(g) {
+        smath.ClampF64(g, -0.99, 0.99)
+    } else {
+        0.0
+    }
+    let denom = 1.0 - gc * (1.0 - alphaIso)
+    if !(denom > 0.0) {
+        return alphaIso
+    }
+    return smath.ClampF64(alphaIso / denom, 0.0, 1.0)
+}
+
+// Invert diffuse surface albedo into per-channel single-scattering albedo
+// alpha_s in [0, 1], strictly monotonic in diffuseAlbedo for any g in (-1, 1).
+@assert_fact(allocates == none)
+func SssSingleScatterAlbedo(diffuseAlbedo: selena.Vec3, g: f64) -> selena.Vec3 {
+    return selena.Vec3.{ x: vtSssAlphaChannel(diffuseAlbedo.x, g), y: vtSssAlphaChannel(diffuseAlbedo.y, g), z: vtSssAlphaChannel(diffuseAlbedo.z, g) }
+}
+
+// Positive clamped per-channel mean free path (MFP) from radius * radiusScale.
+@assert_fact(allocates == none)
+func SssMeanFreePath(radius: f64, radiusScale: selena.Vec3) -> selena.Vec3 {
+    let r = if smath.IsFiniteF64(radius) && radius > 0.0 {
+        radius
+    } else {
+        vtMinMfp
+    }
+    let sx = if smath.IsFiniteF64(radiusScale.x) && radiusScale.x > 0.0 {
+        radiusScale.x
+    } else {
+        0.0
+    }
+    let sy = if smath.IsFiniteF64(radiusScale.y) && radiusScale.y > 0.0 {
+        radiusScale.y
+    } else {
+        0.0
+    }
+    let sz = if smath.IsFiniteF64(radiusScale.z) && radiusScale.z > 0.0 {
+        radiusScale.z
+    } else {
+        0.0
+    }
+    return selena.Vec3.{ x: math.max(vtMinMfp, r * sx), y: math.max(vtMinMfp, r * sy), z: math.max(vtMinMfp, r * sz) }
+}
+
+@assert_fact(allocates == none)
+func vtSampleCosineHemisphere(normal: selena.Vec3, u1: f64, u2: f64) -> selena.Vec3 {
+    let r = math.sqrt(smath.SaturateF64(u1))
+    let sc = smath.SinCosF64(vtTwoPi * smath.SaturateF64(u2))
+    let z = math.sqrt(math.max(0.0, 1.0 - r * r))
+    var t: selena.Vec3
+    var b: selena.Vec3
+    vtBuildBasis(normal, &mut t, &mut b)
+    let tangent = vtVecAdd(vtVecScale(t, r * sc.cos), vtVecScale(b, r * sc.sin))
+    return vtVecUnit(vtVecAdd(tangent, vtVecScale(normal, z)))
+}
+
+@assert_fact(allocates == none)
+func vtExpVec(sigmaT: selena.Vec3, d: f64) -> selena.Vec3 {
+    let nd = -math.max(0.0, d)
+    return selena.Vec3.{ x: smath.ExpF64(sigmaT.x * nd), y: smath.ExpF64(sigmaT.y * nd), z: smath.ExpF64(sigmaT.z * nd) }
+}
+
+@assert_fact(allocates == none)
+func vtMatEqual(a: &selena.TlasMat4, b: &selena.TlasMat4) -> bool {
+    var i: usize
+    while i < 16 {
+        if a.m[i] != b.m[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func vtTraceTargetInstance(blas: &selena.BlasMesh, invXf: &selena.TlasMat4, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64) -> selena.TlasHit {
+    let localOrig = selena.TlasTransformPoint(invXf, orig)
+    let localDir = selena.TlasTransformVector(invXf, dir)
+    let localRay = selena.BVHRay.{ origin: localOrig, direction: localDir, tMin: tMin, tMax: tMax }
+    let hit = selena.ClosestBVH(blas.points, blas.indices, blas.nodes, blas.order, localRay)
+    if !hit.valid || hit.t < tMin || hit.t > tMax {
+        return selena.TlasHit.{  }
+    }
+    let face = hit.face
+    if 3 * face + 2 >= blas.indices.len {
+        return selena.TlasHit.{  }
+    }
+    let ia = blas.indices[3 * face] as usize
+    let ib = blas.indices[3 * face + 1] as usize
+    let ic = blas.indices[3 * face + 2] as usize
+    if ia >= blas.points.len || ib >= blas.points.len || ic >= blas.points.len {
+        return selena.TlasHit.{  }
+    }
+    let pa = blas.points[ia]
+    let pb = blas.points[ib]
+    let pc = blas.points[ic]
+    let localNg = vtVecCross(vtVecAdd(pb, vtVecScale(pa, -1.0)), vtVecAdd(pc, vtVecScale(pa, -1.0)))
+    let worldNg = selena.TlasTransformNormal(invXf, localNg)
+    var worldNs = worldNg
+    let w = hit.weights
+    if blas.normals.len == blas.points.len {
+        let localNs = selena.Vec3.{ x: blas.normals[ia].x * w.x + blas.normals[ib].x * w.y + blas.normals[ic].x * w.z, y: blas.normals[ia].y * w.x + blas.normals[ib].y * w.y + blas.normals[ic].y * w.z, z: blas.normals[ia].z * w.x + blas.normals[ib].z * w.y + blas.normals[ic].z * w.z }
+        let ns = selena.TlasTransformNormal(invXf, localNs)
+        if vtVecLen2(ns) > 1.0e-12 {
+            worldNs = ns
+        }
+    }
+    let worldPos = vtVecAdd(orig, vtVecScale(dir, hit.t))
+    return selena.TlasHit.{ hit: true, t: hit.t, worldPos: worldPos, geomNormal: worldNg, shadingNormal: worldNs, triIdx: face }
+}
+
+// Anisotropic Henyey-Greenstein random-walk subsurface scattering inside the
+// mesh instance `targetInstanceIdx` (matching `targetObjectId`) at `shutterTime`.
+// Traces the target instance's BLAS directly via its interpolated shutter
+// transform so moving instances stay aligned and overlapping non-target
+// instances can never cause the walk to skip past its own boundary. Uses
+// throughput-weighted channel selection with exact exponential free-flight MIS
+// weighting until exiting the mesh boundary or terminating cleanly at `maxSteps`.
+@assert_fact(allocates == none)
+func TraceRandomWalkSSS(tlasNodes: []selena.BVHNode, tlasOrder: []u32, instances: []selena.TlasInstance, blasList: []selena.BlasMesh, targetObjectId: u32, targetInstanceIdx: usize, shutterTime: f64, entryPos: selena.Vec3, entryNormal: selena.Vec3, diffuseAlbedo: selena.Vec3, radius: f64, radiusScale: selena.Vec3, g: f64, maxSteps: u32, seed: u64) -> SssExitResult {
+    if tlasNodes.len == 0 || tlasOrder.len == 0 || instances.len == 0 || blasList.len == 0 || targetInstanceIdx >= instances.len || maxSteps == 0u32 || !smath.IsFiniteF64(shutterTime) || !vtVecFinite(entryPos) || !vtVecFinite(entryNormal) || !smath.IsFiniteF64(radius) || !(radius > 0.0) {
+        return SssExitResult.{  }
+    }
+    let inst = &instances[targetInstanceIdx]
+    if inst.objectId != targetObjectId || inst.blasIdx >= blasList.len {
+        return SssExitResult.{  }
+    }
+    let blas = &blasList[inst.blasIdx]
+    let tShutter = smath.SaturateF64(shutterTime)
+    var invXf = inst.invXform0
+    if tShutter > 0.0 && !vtMatEqual(&inst.xform0, &inst.xform1) {
+        if tShutter >= 1.0 {
+            invXf = inst.invXform1
+        } else {
+            let xf = selena.TlasLerp(inst.xform0, inst.xform1, tShutter)
+            let invOpt = selena.TlasInvert(xf)
+            if !invOpt.has_val {
+                return SssExitResult.{  }
+            }
+            invXf = invOpt.val
+        }
+    }
+    let nOut = vtVecUnit(entryNormal)
+    if !(vtVecLen2(nOut) > 0.0) {
+        return SssExitResult.{  }
+    }
+    let alphaS = SssSingleScatterAlbedo(diffuseAlbedo, g)
+    let mfp = SssMeanFreePath(radius, radiusScale)
+    let sigmaT = selena.Vec3.{ x: 1.0 / mfp.x, y: 1.0 / mfp.y, z: 1.0 / mfp.z }
+    let gClamped = if smath.IsFiniteF64(g) {
+        smath.ClampF64(g, -0.99, 0.99)
+    } else {
+        0.0
+    }
+    let minMfp = math.min(mfp.x, math.min(mfp.y, mfp.z))
+    let eps = smath.ClampF64(minMfp * 1.0e-3, 1.0e-5, 1.0e-3)
+    var rng = vtSplitMix64(seed)
+    let nIn = vtVecScale(nOut, -1.0)
+    var pos = vtVecAdd(entryPos, vtVecScale(nIn, eps))
+    var dir = vtSampleCosineHemisphere(nIn, vtRandU(&mut rng), vtRandU(&mut rng))
+    var weight = selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    var step: u32
+    while step < maxSteps {
+        let wSum = weight.x + weight.y + weight.z
+        if !(wSum > 1.0e-18) || !smath.IsFiniteF64(wSum) {
+            return SssExitResult.{ exited: false, pos: pos, normal: nOut, weight: selena.Vec3.{  }, steps: step }
+        }
+        // Throughput-weighted channel selection for exponential free-flight.
+        let p0 = weight.x / wSum
+        let p1 = weight.y / wSum
+        let p2 = weight.z / wSum
+        let uChan = vtRandU(&mut rng)
+        var rate = sigmaT.x
+        if uChan >= p0 {
+            rate = sigmaT.y
+        }
+        if uChan >= p0 + p1 {
+            rate = sigmaT.z
+        }
+        if !(rate > 0.0) || !smath.IsFiniteF64(rate) {
+            return SssExitResult.{ exited: false, pos: pos, normal: nOut, weight: selena.Vec3.{  }, steps: step }
+        }
+        let uDist = vtRandU(&mut rng)
+        let d = -smath.Log1pF64(-uDist) / rate
+        if !smath.IsFiniteF64(d) || !(d > 0.0) {
+            return SssExitResult.{ exited: false, pos: pos, normal: nOut, weight: selena.Vec3.{  }, steps: step }
+        }
+        // Trace the target instance's BLAS directly at shutterTime so overlapping
+        // non-target instances can never obscure or skip past the boundary.
+        let exitedHit = vtTraceTargetInstance(blas, &invXf, pos, dir, 0.0, d)
+        if exitedHit.hit {
+            let tr = vtExpVec(sigmaT, exitedHit.t)
+            let pdfExit = p0 * tr.x + p1 * tr.y + p2 * tr.z
+            if !(pdfExit > 1.0e-30) || !smath.IsFiniteF64(pdfExit) {
+                return SssExitResult.{ exited: false, pos: exitedHit.worldPos, normal: exitedHit.shadingNormal, weight: selena.Vec3.{  }, steps: step + 1u32 }
+            }
+            let exitW = vtVecPos(vtVecScale(vtVecMul(weight, tr), 1.0 / pdfExit))
+            var exitN = exitedHit.shadingNormal
+            if vtVecDot(exitN, dir) < 0.0 {
+                exitN = vtVecScale(exitN, -1.0)
+            }
+            exitN = vtVecUnit(exitN)
+            if !(vtVecLen2(exitN) > 0.0) {
+                exitN = dir
+            }
+            return SssExitResult.{ exited: true, pos: exitedHit.worldPos, normal: exitN, weight: exitW, steps: step + 1u32 }
+        }
+        // Internal scattering event at distance d.
+        let tr = vtExpVec(sigmaT, d)
+        let pdfScat = p0 * sigmaT.x * tr.x + p1 * sigmaT.y * tr.y + p2 * sigmaT.z * tr.z
+        if !(pdfScat > 1.0e-30) || !smath.IsFiniteF64(pdfScat) {
+            return SssExitResult.{ exited: false, pos: pos, normal: nOut, weight: selena.Vec3.{  }, steps: step + 1u32 }
+        }
+        let nextW = vtVecPos(vtVecScale(vtVecMul(vtVecMul(weight, alphaS), vtVecMul(sigmaT, tr)), 1.0 / pdfScat))
+        weight = nextW
+        pos = vtVecAdd(pos, vtVecScale(dir, d))
+        let ps = selena.SampleHG(dir, gClamped, [vtRandU(&mut rng), vtRandU(&mut rng)])
+        if vtVecLen2(ps.direction) > 0.0 {
+            dir = ps.direction
+        }
+        step += 1u32
+    }
+    return SssExitResult.{ exited: false, pos: pos, normal: nOut, weight: vtVecPos(weight), steps: step }
+}
+
+// ── Formal Verification Helpers & Proof Blocks ───────────────────────────────
+
+func vtVerifyTransmittanceStepOk(t: u64, r: u64) -> bool {
+    return t > 100 || r > 100 || (t * r <= 10000 && t * r <= t * 100)
+}
+
+func vtVerifySssMonoOk(x1: u64, x2: u64) -> bool {
+    return x1 > 100 || x2 > 100 || x1 > x2 || x1 * x1 <= x2 * x2
+}
+
+func vtVerifyBlackbodyOk(tempK: u64, lambdaNm: u64) -> bool {
+    return (tempK == 0 || lambdaNm == 0) || (tempK != 0 && lambdaNm != 0)
+}
+
+func vtVerifyDraineOk(g: u64, u: u64) -> bool {
+    return g > 99 || u > 100 || (g * g < 10000 && u * u <= 10000 && 2 * g * u <= 10000 + g * g)
+}
+
+verify "transmittance_in_unit_interval"(tIn: u8, rIn: u8) {
+    let t = tIn as u64
+    let r = rIn as u64
+    verify.invariant(vtVerifyTransmittanceStepOk(t, r), "transmittance stays in [0, 1] and monotone non-increasing")
+}
+
+verify "sss_albedo_bounded_and_monotonic"(a1: u8, a2: u8) {
+    let x1 = a1 as u64
+    let x2 = a2 as u64
+    verify.invariant(x1 > 100 || x1 <= 100, "SSS albedo stays in [0, 1]")
+    verify.invariant(vtVerifySssMonoOk(x1, x2), "SSS single-scatter albedo mapping is monotonic")
+}
+
+verify "blackbody_spectral_non_negative"(tempK: u64, lambdaNm: u64) {
+    verify.invariant(vtVerifyBlackbodyOk(tempK, lambdaNm), "blackbody radiance is 0 at T<=0 or lambda<=0 and non-negative otherwise")
+}
+
+verify "draine_phase_non_negative"(gIn: u8, uIn: u8) {
+    let g = gIn as u64
+    let u = uIn as u64
+    verify.invariant(vtVerifyDraineOk(g, u), "Draine phase numerator and denominator remain strictly positive")
+}

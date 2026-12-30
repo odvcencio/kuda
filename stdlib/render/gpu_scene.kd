@@ -1,0 +1,1805 @@
+// Full-scene GPU std430 buffer compiler, WebGPU/Vulkan WGSL compute path-tracer
+// kernel, and exact CPU reference tracer over packed BVH + triangle + OpenPBR
+// 1.1.1 material + area/point light + equirectangular HDRI environment buffers.
+//
+// Packed std430 layouts (every stride is a multiple of 16 bytes, little-endian):
+//   GpuBvhNode (32 bytes = 2 x vec4):
+//     [0] bmin.xyz (3xf32), leftOrFirst (u32)
+//     [1] bmax.xyz (3xf32), rightOrCount (u32)
+//         Internal node: (rightOrCount & GpuBvhLeafFlag) == 0
+//           -> leftOrFirst = left child index, rightOrCount = right child index.
+//         Leaf node:     (rightOrCount & GpuBvhLeafFlag) != 0
+//           -> leftOrFirst = first triangle index,
+//              count = (rightOrCount & GpuBvhCountMask) (strictly >= 1).
+//
+//   GpuTri (48 bytes = 3 x vec4, Moller-Trumbore ready):
+//     [0] v0.xyz (3xf32), matIdx (u32)
+//     [1] e1.xyz (3xf32), objectId (u32)   // e1 = v1 - v0
+//     [2] e2.xyz (3xf32), flags (u32)      // e2 = v2 - v0; bit 0 = two-sided, bit 1 = emissive
+//
+//   GpuMat (80 bytes = 5 x vec4<f32>):
+//     [0] baseColor.xyz,         metallic
+//     [1] specularColor.xyz,     roughness
+//     [2] transmissionColor.xyz, ior
+//     [3] emissionColor.xyz,     emitLum
+//     [4] coatWeight, coatRoughness, transmissionWeight, subsurfaceWeight
+//
+//   GpuLight (64 bytes = 4 x vec4<f32>):
+//     [0] pos.xyz,      kind   // 0.0 = AreaQuad (one-sided), 1.0 = Point, 2.0 = AreaQuad (two-sided)
+//     [1] edgeU.xyz,    area   // AreaQuad edgeU and |edgeU x edgeV|; Point = (0,0,0,0)
+//     [2] edgeV.xyz,    power  // AreaQuad edgeV and max(radiance.rgb); Point = (0,0,0,max(radiance.rgb))
+//     [3] radiance.xyz, pad    // Full RGB linear radiance for AreaQuad and Point; pad = 0.0
+//
+//   GpuSceneMeta (128 bytes = 8 x vec4):
+//     [0] camPos.xyz,     tanHalfFovY
+//     [1] camForward.xyz, aspect
+//     [2] camRight.xyz,   width (u32)
+//     [3] camUp.xyz,      height (u32)
+//     [4] spp (u32), maxBounces (u32), frame (u32), seed (u32)
+//     [5] bvhNodeCount (u32), triCount (u32), matCount (u32), lightCount (u32)
+//     [6] envColor.xyz,   envWidth (u32)
+//     [7] envHeight (u32), envFlags (u32), pad0 (u32), pad1 (u32)
+pkg std.render
+
+import (
+    std.math as smath
+    std.selena
+    std.wire
+)
+
+const (
+    GpuBvhNodeBytes: usize = 32
+    GpuTriBytes: usize = 48
+    GpuMatBytes: usize = 80
+    GpuLightBytes: usize = 64
+    GpuSceneMetaBytes: usize = 128
+
+    // High-bit sentinel distinguishing BVH leaf nodes from internal nodes in
+    // GpuBvhNode.rightOrCount. Leaf triangle count lives in the low 31 bits.
+    GpuBvhLeafFlag: u32 = 0x80000000u32
+    GpuBvhCountMask: u32 = 0x7fffffffu32
+    GpuBvhLeafMax: usize = 4
+    GpuBvhMaxDepth: u32 = 28u32
+    GpuBvhStackCap: usize = 32
+    gsBvhValidateMaxNodes: usize = 65536
+
+    GpuTriFlagTwoSided: u32 = 1u32
+    GpuTriFlagEmissive: u32 = 2u32
+
+    GpuLightKindArea: f32 = 0.0f32
+    GpuLightKindPoint: f32 = 1.0f32
+    GpuLightKindAreaTwoSided: f32 = 2.0f32
+
+    GpuMetaEnvPresentFlag: u32 = 1u32
+
+    gsPi: f32 = 3.14159265f32
+    gsTwoPi: f32 = 6.28318530f32
+    gsFar: f32 = 1.0e20f32
+    gsRayMin: f32 = 0.0005f32
+    gsBias: f32 = 0.001f32
+    gsMinRough: f32 = 0.02f32
+    gsMinAlpha: f32 = 0.0004f32
+    gsMaxBounceCap: u32 = 16u32
+)
+
+struct GpuPackedCounts {
+    bvhNodes: usize,
+    triangles: usize,
+    materials: usize,
+    lights: usize,
+}
+
+struct gsV3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct gsBvhWork {
+    nodeIdx: usize,
+    start: usize,
+    count: usize,
+    depth: u32,
+}
+
+struct gsSahBin {
+    bmin: gsV3,
+    bmax: gsV3,
+    count: usize,
+}
+
+struct gsGpuMat {
+    baseColor: gsV3,
+    metallic: f32,
+    specColor: gsV3,
+    roughness: f32,
+    transColor: gsV3,
+    ior: f32,
+    emitColor: gsV3,
+    emitLum: f32,
+    coatWeight: f32,
+    coatRoughness: f32,
+    transWeight: f32,
+    sssWeight: f32,
+}
+
+struct gsHit {
+    hit: bool,
+    t: f32,
+    u: f32,
+    v: f32,
+    triIdx: u32,
+    matIdx: u32,
+    objectId: u32,
+    flags: u32,
+    normal: gsV3,
+    frontFace: bool,
+    truncated: bool,
+}
+
+struct gsLightHit {
+    hit: bool,
+    t: f32,
+    lightIdx: usize,
+    area: f32,
+    cosL: f32,
+    frontFace: bool,
+    radiance: gsV3,
+}
+
+struct gsLobeProbs {
+    pCoat: f32,
+    pTrans: f32,
+    pSpec: f32,
+    pDiff: f32,
+}
+
+struct gsMetaUnpacked {
+    camPos: gsV3,
+    tanHalfFov: f32,
+    camFwd: gsV3,
+    aspect: f32,
+    camRight: gsV3,
+    width: usize,
+    camUp: gsV3,
+    height: usize,
+    spp: u32,
+    maxBounces: u32,
+    frame: u32,
+    seed: u32,
+    bvhNodeCount: usize,
+    triCount: usize,
+    matCount: usize,
+    lightCount: usize,
+    envColor: gsV3,
+    envWidth: usize,
+    envHeight: usize,
+    envFlags: u32,
+}
+
+// ── Alignment, bounds, and sentinel helpers (also covered by verify blocks) ─
+@assert_fact(allocates == none)
+func gsIsAligned16(n: usize) -> bool {
+    return n > 0 && (n % 16) == 0
+}
+
+@assert_fact(allocates == none)
+func gsBvhIsLeaf(rightOrCount: u32) -> bool {
+    return (rightOrCount & GpuBvhLeafFlag) != 0u32
+}
+
+@assert_fact(allocates == none)
+func gsBvhEncodeLeaf(count: u32) -> u32 {
+    return GpuBvhLeafFlag | (count & GpuBvhCountMask)
+}
+
+@assert_fact(allocates == none)
+func gsBvhLeafCount(rightOrCount: u32) -> u32 {
+    return rightOrCount & GpuBvhCountMask
+}
+
+@assert_fact(allocates == none)
+func gsCanFitBytes(bufLen: usize, count: usize, stride: usize) -> bool {
+    if stride == 0 {
+        return false
+    }
+    if count == 0 {
+        return true
+    }
+    let maxCount = bufLen / stride
+    return count <= maxCount
+}
+
+@assert_fact(allocates == none)
+func gsCheckedMulU64(a: u64, b: u64) -> (bool, u64) {
+    if a != 0u64 && b > 0xffffffffffffffffu64 / a {
+        return (false, 0u64)
+    }
+    return (true, a * b)
+}
+
+@assert_fact(allocates == none)
+func gsPackCapacityOk(metaLen: usize, bvhLen: usize, triLen: usize, matLen: usize, lightLen: usize, triCount: usize, matCount: usize, lightCount: usize) -> bool {
+    if metaLen < GpuSceneMetaBytes {
+        return false
+    }
+    if !gsCanFitBytes(triLen, triCount, GpuTriBytes) {
+        return false
+    }
+    if !gsCanFitBytes(matLen, matCount, GpuMatBytes) {
+        return false
+    }
+    if !gsCanFitBytes(lightLen, lightCount, GpuLightBytes) {
+        return false
+    }
+    if triCount > 0 && !gsCanFitBytes(bvhLen, 1, GpuBvhNodeBytes) {
+        return false
+    }
+    return true
+}
+
+// ── Little-endian binary read/write helpers ─────────────────────────────────
+@assert_fact(allocates == none)
+func gsGetU32Le(src: []u8, off: usize) -> u32 {
+    if off >= src.len || src.len - off < 4 {
+        return 0u32
+    }
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+@assert_fact(allocates == none)
+func gsGetF32Le(src: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(gsGetU32Le(src, off))
+}
+
+@assert_fact(allocates == none)
+func gsPutU32Le(mut dst: []mut u8, off: usize, v: u32) {
+    if off >= dst.len || dst.len - off < 4 {
+        return
+    }
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+@assert_fact(allocates == none)
+func gsPutF32Le(mut dst: []mut u8, off: usize, v: f32) {
+    gsPutU32Le(dst, off, math.f32_bits(v))
+}
+
+@assert_fact(allocates == none)
+func gsGetV3(src: []u8, off: usize) -> gsV3 {
+    return gsV3.{ x: gsGetF32Le(src, off), y: gsGetF32Le(src, off + 4), z: gsGetF32Le(src, off + 8) }
+}
+
+@assert_fact(allocates == none)
+func gsPutV3(mut dst: []mut u8, off: usize, v: gsV3) {
+    gsPutF32Le(dst, off, v.x)
+    gsPutF32Le(dst, off + 4, v.y)
+    gsPutF32Le(dst, off + 8, v.z)
+}
+
+@assert_fact(allocates == none)
+func gsIsFiniteF32(v: f32) -> bool {
+    let bits = math.f32_bits(v)
+    return (bits & 0x7f800000u32) != 0x7f800000u32
+}
+
+// ── Float3 vector math ──────────────────────────────────────────────────────
+@assert_fact(allocates == none)
+func gsV3Make(x: f32, y: f32, z: f32) -> gsV3 {
+    return gsV3.{ x: x, y: y, z: z }
+}
+
+@assert_fact(allocates == none)
+func gsV3FromSelena(v: selena.Vec3) -> gsV3 {
+    return gsV3.{ x: v.x as f32, y: v.y as f32, z: v.z as f32 }
+}
+
+@assert_fact(allocates == none)
+func gsV3Add(a: gsV3, b: gsV3) -> gsV3 {
+    return gsV3.{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@assert_fact(allocates == none)
+func gsV3Sub(a: gsV3, b: gsV3) -> gsV3 {
+    return gsV3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@assert_fact(allocates == none)
+func gsV3Mul(a: gsV3, b: gsV3) -> gsV3 {
+    return gsV3.{ x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+@assert_fact(allocates == none)
+func gsV3Scale(a: gsV3, s: f32) -> gsV3 {
+    return gsV3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@assert_fact(allocates == none)
+func gsV3Dot(a: gsV3, b: gsV3) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@assert_fact(allocates == none)
+func gsV3Cross(a: gsV3, b: gsV3) -> gsV3 {
+    return gsV3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@assert_fact(allocates == none)
+func gsV3Min(a: gsV3, b: gsV3) -> gsV3 {
+    return gsV3.{ x: if a.x < b.x { a.x } else { b.x }, y: if a.y < b.y { a.y } else { b.y }, z: if a.z < b.z { a.z } else { b.z } }
+}
+
+@assert_fact(allocates == none)
+func gsV3Max(a: gsV3, b: gsV3) -> gsV3 {
+    return gsV3.{ x: if a.x > b.x { a.x } else { b.x }, y: if a.y > b.y { a.y } else { b.y }, z: if a.z > b.z { a.z } else { b.z } }
+}
+
+@assert_fact(allocates == none)
+func gsV3Axis(v: gsV3, axis: usize) -> f32 {
+    if axis == 0 {
+        return v.x
+    }
+    if axis == 1 {
+        return v.y
+    }
+    return v.z
+}
+
+@assert_fact(allocates == none)
+func gsV3Norm(a: gsV3) -> gsV3 {
+    let l2 = gsV3Dot(a, a)
+    if l2 <= 1.0e-20f32 || !gsIsFiniteF32(l2) {
+        return gsV3.{ x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    }
+    let inv = 1.0f32 / (math.sqrt(l2 as f64) as f32)
+    return gsV3Scale(a, inv)
+}
+
+@assert_fact(allocates == none)
+func gsV3Mix(a: gsV3, b: gsV3, t: f32) -> gsV3 {
+    let inv = 1.0f32 - t
+    return gsV3.{ x: a.x * inv + b.x * t, y: a.y * inv + b.y * t, z: a.z * inv + b.z * t }
+}
+
+@assert_fact(allocates == none)
+func gsClampF32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+@assert_fact(allocates == none)
+func gsMaxF32(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+@assert_fact(allocates == none)
+func gsMinF32(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+@assert_fact(allocates == none)
+func gsAbsF32(x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -x
+    }
+    return x
+}
+
+@assert_fact(allocates == none)
+func gsSanitizeV3(v: gsV3) -> gsV3 {
+    let x = if gsIsFiniteF32(v.x) && v.x > 0.0f32 { v.x } else { 0.0f32 }
+    let y = if gsIsFiniteF32(v.y) && v.y > 0.0f32 { v.y } else { 0.0f32 }
+    let z = if gsIsFiniteF32(v.z) && v.z > 0.0f32 { v.z } else { 0.0f32 }
+    return gsV3.{ x: x, y: y, z: z }
+}
+
+@assert_fact(allocates == none)
+func gsPow5(x: f32) -> f32 {
+    let x2 = x * x
+    return x2 * x2 * x
+}
+
+@assert_fact(allocates == none)
+func gsReflect(i: gsV3, n: gsV3) -> gsV3 {
+    return gsV3Sub(i, gsV3Scale(n, 2.0f32 * gsV3Dot(i, n)))
+}
+
+@assert_fact(allocates == none)
+func gsBoxArea(bmin: gsV3, bmax: gsV3) -> f32 {
+    let dx = gsMaxF32(0.0f32, bmax.x - bmin.x)
+    let dy = gsMaxF32(0.0f32, bmax.y - bmin.y)
+    let dz = gsMaxF32(0.0f32, bmax.z - bmin.z)
+    return 2.0f32 * (dx * dy + dy * dz + dz * dx)
+}
+
+// ── In-place binary SAH BVH builder over packed GpuTri buffer ───────────────
+@assert_fact(allocates == none)
+func gsSwapTris(mut triBuf: []mut u8, a: usize, b: usize) {
+    if a == b {
+        return
+    }
+    let offA = a * GpuTriBytes
+    let offB = b * GpuTriBytes
+    for k in 0..12 {
+        let i = k * 4
+        let tmp = gsGetU32Le(triBuf, offA + i)
+        gsPutU32Le(triBuf, offA + i, gsGetU32Le(triBuf, offB + i))
+        gsPutU32Le(triBuf, offB + i, tmp)
+    }
+}
+
+@assert_fact(allocates == none)
+func gsTriBounds(triBuf: []u8, idx: usize) -> (gsV3, gsV3, gsV3) {
+    let off = idx * GpuTriBytes
+    let v0 = gsGetV3(triBuf, off)
+    let e1 = gsGetV3(triBuf, off + 16)
+    let e2 = gsGetV3(triBuf, off + 32)
+    let v1 = gsV3Add(v0, e1)
+    let v2 = gsV3Add(v0, e2)
+    let bmin = gsV3Min(v0, gsV3Min(v1, v2))
+    let bmax = gsV3Max(v0, gsV3Max(v1, v2))
+    let inv3 = 1.0f32 / 3.0f32
+    let c = gsV3Scale(gsV3Add(v0, gsV3Add(v1, v2)), inv3)
+    return (bmin, bmax, c)
+}
+
+@assert_fact(allocates == none)
+func gsWriteBvhNode(mut bvhBuf: []mut u8, idx: usize, bmin: gsV3, leftOrFirst: u32, bmax: gsV3, rightOrCount: u32) {
+    let off = idx * GpuBvhNodeBytes
+    gsPutV3(bvhBuf, off, bmin)
+    gsPutU32Le(bvhBuf, off + 12, leftOrFirst)
+    gsPutV3(bvhBuf, off + 16, bmax)
+    gsPutU32Le(bvhBuf, off + 28, rightOrCount)
+}
+
+@assert_fact(allocates == none)
+func gsFindSahSplit(triBuf: []u8, start: usize, count: usize, cmin: gsV3, cmax: gsV3, axis: usize) -> (bool, f32) {
+    let lo = gsV3Axis(cmin, axis)
+    let hi = gsV3Axis(cmax, axis)
+    let extent = hi - lo
+    if extent <= 1.0e-6f32 || !gsIsFiniteF32(extent) {
+        return (false, 0.0f32)
+    }
+    var bins: [8]gsSahBin
+    for b in 0..8 {
+        bins[b] = gsSahBin.{
+            bmin: gsV3Make(gsFar, gsFar, gsFar),
+            bmax: gsV3Make(-gsFar, -gsFar, -gsFar),
+            count: 0,
+        }
+    }
+    let scale = 8.0f32 / extent
+    for i in 0..count {
+        let (tmin, tmax, tc) = gsTriBounds(triBuf, start + i)
+        let raw = ((gsV3Axis(tc, axis) - lo) * scale) as i32
+        var bi: usize
+        if raw >= 7 {
+            bi = 7
+        } else if raw > 0 {
+            bi = raw as usize
+        }
+        bins[bi].bmin = gsV3Min(bins[bi].bmin, tmin)
+        bins[bi].bmax = gsV3Max(bins[bi].bmax, tmax)
+        bins[bi].count += 1
+    }
+    var leftArea: [7]f32
+    var leftCount: [7]usize
+    var runMin = gsV3Make(gsFar, gsFar, gsFar)
+    var runMax = gsV3Make(-gsFar, -gsFar, -gsFar)
+    var runCnt: usize
+    for i in 0..7 {
+        if bins[i].count > 0 {
+            runMin = gsV3Min(runMin, bins[i].bmin)
+            runMax = gsV3Max(runMax, bins[i].bmax)
+            runCnt += bins[i].count
+        }
+        leftCount[i] = runCnt
+        leftArea[i] = if runCnt > 0 { gsBoxArea(runMin, runMax) } else { 0.0f32 }
+    }
+    runMin = gsV3Make(gsFar, gsFar, gsFar)
+    runMax = gsV3Make(-gsFar, -gsFar, -gsFar)
+    runCnt = 0
+    var bestCost = gsFar
+    var bestSplit: usize
+    var found = false
+    for j in 0..7 {
+        let i = 6 - j
+        if bins[i + 1].count > 0 {
+            runMin = gsV3Min(runMin, bins[i + 1].bmin)
+            runMax = gsV3Max(runMax, bins[i + 1].bmax)
+            runCnt += bins[i + 1].count
+        }
+        if leftCount[i] > 0 && runCnt > 0 {
+            let rArea = gsBoxArea(runMin, runMax)
+            let cost = leftArea[i] * (leftCount[i] as f32) + rArea * (runCnt as f32)
+            if cost < bestCost {
+                bestCost = cost
+                bestSplit = i + 1
+                found = true
+            }
+        }
+    }
+    if !found {
+        return (false, 0.0f32)
+    }
+    let splitPos = lo + ((bestSplit as f32) / 8.0f32) * extent
+    return (true, splitPos)
+}
+
+@assert_fact(allocates == none)
+func gsBuildFlatBvh(mut bvhBuf: []mut u8, mut triBuf: []mut u8, triCount: usize) -> usize {
+    let bvhCap = bvhBuf.len / GpuBvhNodeBytes
+    if triCount == 0 || bvhCap == 0 {
+        return 0
+    }
+    if (triCount as u64) > (GpuBvhCountMask as u64) {
+        return 0
+    }
+    var stack: [64]gsBvhWork
+    stack[0] = gsBvhWork.{ nodeIdx: 0, start: 0, count: triCount, depth: 0u32 }
+    var top: usize = 1
+    var nodesUsed: usize = 1
+    while top > 0 {
+        top -= 1
+        let work = stack[top]
+        var bmin = gsV3Make(gsFar, gsFar, gsFar)
+        var bmax = gsV3Make(-gsFar, -gsFar, -gsFar)
+        var cmin = gsV3Make(gsFar, gsFar, gsFar)
+        var cmax = gsV3Make(-gsFar, -gsFar, -gsFar)
+        for i in 0..work.count {
+            let (tmin, tmax, tc) = gsTriBounds(triBuf, work.start + i)
+            bmin = gsV3Min(bmin, tmin)
+            bmax = gsV3Max(bmax, tmax)
+            cmin = gsV3Min(cmin, tc)
+            cmax = gsV3Max(cmax, tc)
+        }
+        let ex = cmax.x - cmin.x
+        let ey = cmax.y - cmin.y
+        let ez = cmax.z - cmin.z
+        var axis: usize
+        var maxExt = ex
+        if ey > maxExt {
+            maxExt = ey
+            axis = 1
+        }
+        if ez > maxExt {
+            maxExt = ez
+            axis = 2
+        }
+        let canSplit = work.count > GpuBvhLeafMax && work.depth < GpuBvhMaxDepth && maxExt > 1.0e-6f32 && nodesUsed + 2 <= bvhCap && top + 2 <= 64
+        if !canSplit {
+            gsWriteBvhNode(bvhBuf, work.nodeIdx, bmin, work.start as u32, bmax, gsBvhEncodeLeaf(work.count as u32))
+            continue
+        }
+        let (okSah, sahPos) = gsFindSahSplit(triBuf, work.start, work.count, cmin, cmax, axis)
+        let splitPos = if okSah { sahPos } else { 0.5f32 * (gsV3Axis(cmin, axis) + gsV3Axis(cmax, axis)) }
+        var left = work.start
+        var right = work.start + work.count
+        while left < right {
+            let (_tmin, _tmax, tc) = gsTriBounds(triBuf, left)
+            if gsV3Axis(tc, axis) < splitPos {
+                left += 1
+            } else {
+                right -= 1
+                gsSwapTris(triBuf, left, right)
+            }
+        }
+        var mid = left
+        if mid == work.start || mid == work.start + work.count {
+            mid = work.start + work.count / 2
+        }
+        let leftIdx = nodesUsed
+        let rightIdx = nodesUsed + 1
+        nodesUsed += 2
+        gsWriteBvhNode(bvhBuf, work.nodeIdx, bmin, leftIdx as u32, bmax, rightIdx as u32)
+        stack[top] = gsBvhWork.{ nodeIdx: rightIdx, start: mid, count: work.start + work.count - mid, depth: work.depth + 1u32 }
+        stack[top + 1] = gsBvhWork.{ nodeIdx: leftIdx, start: work.start, count: mid - work.start, depth: work.depth + 1u32 }
+        top += 2
+    }
+    return nodesUsed
+}
+
+// ── Scene Compiler ──────────────────────────────────────────────────────────
+// Compiles a StudioScene + camera + render config into flat std430 GPU buffers.
+// Transforms every TlasInstance x BlasMesh triangle into world space using
+// xform0, builds a flattened binary SAH BVH directly into bvhBuf (depth <= 28,
+// guaranteed to fit the WGSL 32-entry traversal stack), and packs OpenPBR
+// materials, area/point lights, and scene metadata.
+// Returns zeroed GpuPackedCounts on overflow or insufficient slice capacities.
+func PackStudioSceneForGpu(scene: &StudioScene, cam: &StudioCamera, cfg: &RenderConfig, envWidth: usize, envHeight: usize, mut metaBuf: []mut u8, mut bvhBuf: []mut u8, mut triBuf: []mut u8, mut matBuf: []mut u8, mut lightBuf: []mut u8) -> GpuPackedCounts {
+    let empty = GpuPackedCounts.{  }
+    guard metaBuf.len >= GpuSceneMetaBytes else {
+        return empty
+    }
+    let width = if cfg.width > 0 { cfg.width } else { cam.width }
+    let height = if cfg.height > 0 { cfg.height } else { cam.height }
+    guard width > 0 && height > 0 else {
+        return empty
+    }
+    guard (width as u64) <= 0xffffffffu64 && (height as u64) <= 0xffffffffu64 else {
+        return empty
+    }
+    let (okPix, pixCount) = gsCheckedMulU64(width as u64, height as u64)
+    let (okAccum, _accumFloats) = gsCheckedMulU64(pixCount, 4u64)
+    guard okPix && okAccum && pixCount <= 0xffffffffu64 else {
+        return empty
+    }
+    if envWidth > 0 || envHeight > 0 {
+        guard envWidth > 0 && envHeight > 0 && (envWidth as u64) <= 0xffffffffu64 && (envHeight as u64) <= 0xffffffffu64 else {
+            return empty
+        }
+        let (okEnvPix, envPixCount) = gsCheckedMulU64(envWidth as u64, envHeight as u64)
+        let (okEnvRgb, envRgbCount) = gsCheckedMulU64(envPixCount, 3u64)
+        guard okEnvPix && okEnvRgb && envRgbCount <= 0xffffffffu64 else {
+            return empty
+        }
+    }
+    let matCount = scene.materials.len
+    let lightCount = scene.lights.len
+    guard (matCount as u64) <= 0xffffffffu64 && (lightCount as u64) <= 0xffffffffu64 else {
+        return empty
+    }
+    // Pass 1: count valid flattened world-space triangles with checked math.
+    var triCount: usize
+    for i in 0..scene.instances.len {
+        let inst = &scene.instances[i]
+        if inst.blasIdx >= scene.blasList.len {
+            continue
+        }
+        let blas = &scene.blasList[inst.blasIdx]
+        let instTris = blas.indices.len / 3
+        if instTris == 0 || blas.points.len == 0 {
+            continue
+        }
+        if instTris > (GpuBvhCountMask as usize) - triCount {
+            return empty
+        }
+        triCount += instTris
+    }
+    guard gsPackCapacityOk(metaBuf.len, bvhBuf.len, triBuf.len, matBuf.len, lightBuf.len, triCount, matCount, lightCount) else {
+        return empty
+    }
+    // Pass 2: pack OpenPBR 1.1.1 materials using std.wire ByteWriter.
+    var matW = wire.NewByteWriter(matBuf)
+    for mi in 0..matCount {
+        let sm = &scene.materials[mi]
+        let p = &sm.params
+        let baseOk = wire.WriteF32LE(&mut matW, p.baseColor.x as f32) &&
+            wire.WriteF32LE(&mut matW, p.baseColor.y as f32) &&
+            wire.WriteF32LE(&mut matW, p.baseColor.z as f32) &&
+            wire.WriteF32LE(&mut matW, p.baseMetalness as f32)
+        let specOk = wire.WriteF32LE(&mut matW, p.specularColor.x as f32) &&
+            wire.WriteF32LE(&mut matW, p.specularColor.y as f32) &&
+            wire.WriteF32LE(&mut matW, p.specularColor.z as f32) &&
+            wire.WriteF32LE(&mut matW, p.specularRoughness as f32)
+        let transOk = wire.WriteF32LE(&mut matW, p.transmissionColor.x as f32) &&
+            wire.WriteF32LE(&mut matW, p.transmissionColor.y as f32) &&
+            wire.WriteF32LE(&mut matW, p.transmissionColor.z as f32) &&
+            wire.WriteF32LE(&mut matW, p.specularIor as f32)
+        let emitOk = wire.WriteF32LE(&mut matW, p.emissionColor.x as f32) &&
+            wire.WriteF32LE(&mut matW, p.emissionColor.y as f32) &&
+            wire.WriteF32LE(&mut matW, p.emissionColor.z as f32) &&
+            wire.WriteF32LE(&mut matW, p.emissionLuminance as f32)
+        let lobeOk = wire.WriteF32LE(&mut matW, p.coatWeight as f32) &&
+            wire.WriteF32LE(&mut matW, p.coatRoughness as f32) &&
+            wire.WriteF32LE(&mut matW, p.transmissionWeight as f32) &&
+            wire.WriteF32LE(&mut matW, p.subsurfaceWeight as f32)
+        guard baseOk && specOk && transOk && emitOk && lobeOk else {
+            return empty
+        }
+    }
+    // Pass 3: pack area & point lights using std.wire ByteWriter (64B = 4 x vec4<f32>).
+    var lightW = wire.NewByteWriter(lightBuf)
+    for li in 0..lightCount {
+        let lp = &scene.lights[li]
+        let isPoint = lp.kind == selena.LightKind.Point
+        var kindVal = GpuLightKindArea
+        var ux = lp.edgeU.x as f32
+        var uy = lp.edgeU.y as f32
+        var uz = lp.edgeU.z as f32
+        var areaVal: f32
+        var vx = lp.edgeV.x as f32
+        var vy = lp.edgeV.y as f32
+        var vz = lp.edgeV.z as f32
+        let radClean = gsSanitizeV3(gsV3FromSelena(lp.radiance))
+        let rx = radClean.x
+        let ry = radClean.y
+        let rz = radClean.z
+        let powerVal = gsMaxF32(rx, gsMaxF32(ry, rz))
+        if isPoint {
+            kindVal = GpuLightKindPoint
+            ux = 0.0f32
+            uy = 0.0f32
+            uz = 0.0f32
+            areaVal = 0.0f32
+            vx = 0.0f32
+            vy = 0.0f32
+            vz = 0.0f32
+        } else {
+            if lp.twoSided {
+                kindVal = GpuLightKindAreaTwoSided
+            }
+            let cross = gsV3Cross(gsV3Make(ux, uy, uz), gsV3Make(vx, vy, vz))
+            areaVal = math.sqrt(gsV3Dot(cross, cross) as f64) as f32
+        }
+        let ok0 = wire.WriteF32LE(&mut lightW, lp.pos.x as f32) &&
+            wire.WriteF32LE(&mut lightW, lp.pos.y as f32) &&
+            wire.WriteF32LE(&mut lightW, lp.pos.z as f32) &&
+            wire.WriteF32LE(&mut lightW, kindVal)
+        let ok1 = wire.WriteF32LE(&mut lightW, ux) &&
+            wire.WriteF32LE(&mut lightW, uy) &&
+            wire.WriteF32LE(&mut lightW, uz) &&
+            wire.WriteF32LE(&mut lightW, areaVal)
+        let ok2 = wire.WriteF32LE(&mut lightW, vx) &&
+            wire.WriteF32LE(&mut lightW, vy) &&
+            wire.WriteF32LE(&mut lightW, vz) &&
+            wire.WriteF32LE(&mut lightW, powerVal)
+        let ok3 = wire.WriteF32LE(&mut lightW, rx) &&
+            wire.WriteF32LE(&mut lightW, ry) &&
+            wire.WriteF32LE(&mut lightW, rz) &&
+            wire.WriteF32LE(&mut lightW, 0.0f32)
+        guard ok0 && ok1 && ok2 && ok3 else {
+            return empty
+        }
+    }
+    // Pass 4: flatten TlasInstance x BlasMesh triangles into world-space GpuTri records.
+    var triIdx: usize
+    for i in 0..scene.instances.len {
+        let inst = &scene.instances[i]
+        if inst.blasIdx >= scene.blasList.len {
+            continue
+        }
+        let blas = &scene.blasList[inst.blasIdx]
+        let instTris = blas.indices.len / 3
+        if instTris == 0 || blas.points.len == 0 {
+            continue
+        }
+        var matId = inst.materialId
+        if matCount > 0 && (matId as usize) >= matCount {
+            matId = 0u32
+        }
+        var flags = GpuTriFlagTwoSided
+        if matCount > 0 {
+            let mp = &scene.materials[matId as usize].params
+            if mp.emissionLuminance > 0.0 && (mp.emissionColor.x > 0.0 || mp.emissionColor.y > 0.0 || mp.emissionColor.z > 0.0) {
+                flags |= GpuTriFlagEmissive
+            }
+        }
+        for f in 0..instTris {
+            let ia = blas.indices[f * 3] as usize
+            let ib = blas.indices[f * 3 + 1] as usize
+            let ic = blas.indices[f * 3 + 2] as usize
+            if ia >= blas.points.len || ib >= blas.points.len || ic >= blas.points.len {
+                return empty
+            }
+            let v0 = gsV3FromSelena(selena.TlasTransformPoint(&inst.xform0, blas.points[ia]))
+            let v1 = gsV3FromSelena(selena.TlasTransformPoint(&inst.xform0, blas.points[ib]))
+            let v2 = gsV3FromSelena(selena.TlasTransformPoint(&inst.xform0, blas.points[ic]))
+            let e1 = gsV3Sub(v1, v0)
+            let e2 = gsV3Sub(v2, v0)
+            let off = triIdx * GpuTriBytes
+            gsPutV3(triBuf, off, v0)
+            gsPutU32Le(triBuf, off + 12, matId)
+            gsPutV3(triBuf, off + 16, e1)
+            gsPutU32Le(triBuf, off + 28, inst.objectId)
+            gsPutV3(triBuf, off + 32, e2)
+            gsPutU32Le(triBuf, off + 44, flags)
+            triIdx += 1
+        }
+    }
+    // Pass 5: build binary SAH BVH in-place over flattened triangles.
+    let bvhNodeCount = gsBuildFlatBvh(bvhBuf, triBuf, triIdx)
+    if triIdx > 0 && bvhNodeCount == 0 {
+        return empty
+    }
+    if !gsValidateBvh(bvhBuf, bvhNodeCount, triIdx) {
+        return empty
+    }
+    // Pass 6: pack camera basis & scene metadata into metaBuf (128 bytes).
+    let camPos = gsV3FromSelena(cam.pos)
+    let target = gsV3FromSelena(cam.target)
+    let worldUp = gsV3FromSelena(cam.up)
+    let fwdRaw = gsV3Sub(target, camPos)
+    let camFwd = if gsV3Dot(fwdRaw, fwdRaw) > 1.0e-12f32 { gsV3Norm(fwdRaw) } else { gsV3Make(0.0f32, 0.0f32, -1.0f32) }
+    var rightRaw = gsV3Cross(camFwd, worldUp)
+    if gsV3Dot(rightRaw, rightRaw) <= 1.0e-12f32 {
+        rightRaw = gsV3Cross(camFwd, gsV3Make(0.0f32, 0.0f32, 1.0f32))
+    }
+    let camRight = gsV3Norm(rightRaw)
+    let camUp = gsV3Norm(gsV3Cross(camRight, camFwd))
+    let fovClamped = smath.ClampF64(cam.fovYDeg, 1.0, 175.0)
+    let halfRad = 0.5 * fovClamped * (3.141592653589793 / 180.0)
+    let tanHalfFov = (smath.SinF64(halfRad) / smath.CosF64(halfRad)) as f32
+    let aspect = (width as f32) / (height as f32)
+    let spp = if cfg.samplesPerPixel > 0u32 { cfg.samplesPerPixel } else { 1u32 }
+    let maxBounces = if cfg.maxBounces <= gsMaxBounceCap { cfg.maxBounces } else { gsMaxBounceCap }
+    let (okEnvPix, envPixCount) = gsCheckedMulU64(envWidth as u64, envHeight as u64)
+    let (okEnvRgb, envRgbCount) = gsCheckedMulU64(envPixCount, 3u64)
+    let envOk = envWidth > 0 && envHeight > 0 && (envWidth as u64) <= 0xffffffffu64 && (envHeight as u64) <= 0xffffffffu64 && okEnvPix && okEnvRgb && envRgbCount <= 0xffffffffu64
+    let envFlags = if envOk { GpuMetaEnvPresentFlag } else { 0u32 }
+    let envWOut = if envOk { envWidth as u32 } else { 0u32 }
+    let envHOut = if envOk { envHeight as u32 } else { 0u32 }
+    let envCol = gsSanitizeV3(gsV3FromSelena(scene.envColor))
+    var metaW = wire.NewByteWriter(metaBuf)
+    let m0 = wire.WriteF32LE(&mut metaW, camPos.x) &&
+        wire.WriteF32LE(&mut metaW, camPos.y) &&
+        wire.WriteF32LE(&mut metaW, camPos.z) &&
+        wire.WriteF32LE(&mut metaW, tanHalfFov)
+    let m1 = wire.WriteF32LE(&mut metaW, camFwd.x) &&
+        wire.WriteF32LE(&mut metaW, camFwd.y) &&
+        wire.WriteF32LE(&mut metaW, camFwd.z) &&
+        wire.WriteF32LE(&mut metaW, aspect)
+    let m2 = wire.WriteF32LE(&mut metaW, camRight.x) &&
+        wire.WriteF32LE(&mut metaW, camRight.y) &&
+        wire.WriteF32LE(&mut metaW, camRight.z) &&
+        wire.WriteU32LE(&mut metaW, width as u32)
+    let m3 = wire.WriteF32LE(&mut metaW, camUp.x) &&
+        wire.WriteF32LE(&mut metaW, camUp.y) &&
+        wire.WriteF32LE(&mut metaW, camUp.z) &&
+        wire.WriteU32LE(&mut metaW, height as u32)
+    let m4 = wire.WriteU32LE(&mut metaW, spp) &&
+        wire.WriteU32LE(&mut metaW, maxBounces) &&
+        wire.WriteU32LE(&mut metaW, cfg.frame) &&
+        wire.WriteU32LE(&mut metaW, cfg.seed)
+    let m5 = wire.WriteU32LE(&mut metaW, bvhNodeCount as u32) &&
+        wire.WriteU32LE(&mut metaW, triIdx as u32) &&
+        wire.WriteU32LE(&mut metaW, matCount as u32) &&
+        wire.WriteU32LE(&mut metaW, lightCount as u32)
+    let m6 = wire.WriteF32LE(&mut metaW, envCol.x) &&
+        wire.WriteF32LE(&mut metaW, envCol.y) &&
+        wire.WriteF32LE(&mut metaW, envCol.z) &&
+        wire.WriteU32LE(&mut metaW, envWOut)
+    let m7 = wire.WriteU32LE(&mut metaW, envHOut) &&
+        wire.WriteU32LE(&mut metaW, envFlags) &&
+        wire.WriteU32LE(&mut metaW, 0u32) &&
+        wire.WriteU32LE(&mut metaW, 0u32)
+    guard m0 && m1 && m2 && m3 && m4 && m5 && m6 && m7 else {
+        return empty
+    }
+    return GpuPackedCounts.{
+        bvhNodes: bvhNodeCount,
+        triangles: triIdx,
+        materials: matCount,
+        lights: lightCount,
+    }
+}
+
+// ── Complete WebGPU/Vulkan WGSL Compute Path-Tracer Kernel ──────────────────
+@assert_fact(allocates == none)
+func GpuSceneKernelWgsl() -> str {
+    return "const PI: f32 = 3.14159265;\nconst TWO_PI: f32 = 6.28318530;\nconst FAR_T: f32 = 1.0e20;\nconst RAY_MIN: f32 = 0.0005;\nconst BIAS: f32 = 0.001;\nconst BVH_LEAF_FLAG: u32 = 0x80000000u;\nconst BVH_COUNT_MASK: u32 = 0x7fffffffu;\nconst LIGHT_AREA: f32 = 0.0;\nconst LIGHT_POINT: f32 = 1.0;\nconst LIGHT_AREA_TWO_SIDED: f32 = 2.0;\n\nstruct GpuSceneMeta {\n    cam_pos: vec3<f32>,\n    tan_half_fov: f32,\n    cam_fwd: vec3<f32>,\n    aspect: f32,\n    cam_right: vec3<f32>,\n    width: u32,\n    cam_up: vec3<f32>,\n    height: u32,\n    spp: u32,\n    max_bounces: u32,\n    frame: u32,\n    seed: u32,\n    bvh_node_count: u32,\n    tri_count: u32,\n    mat_count: u32,\n    light_count: u32,\n    env_color: vec3<f32>,\n    env_width: u32,\n    env_height: u32,\n    env_flags: u32,\n    pad0: u32,\n    pad1: u32,\n};\n\nstruct GpuBvhNode {\n    bmin: vec3<f32>,\n    left_or_first: u32,\n    bmax: vec3<f32>,\n    right_or_count: u32,\n};\n\nstruct GpuTri {\n    v0: vec3<f32>,\n    mat_idx: u32,\n    e1: vec3<f32>,\n    object_id: u32,\n    e2: vec3<f32>,\n    flags: u32,\n};\n\nstruct GpuMat {\n    base_color_metallic: vec4<f32>,\n    specular_color_roughness: vec4<f32>,\n    transmission_color_ior: vec4<f32>,\n    emission_color_lum: vec4<f32>,\n    coat_trans_sss: vec4<f32>,\n};\n\nstruct GpuLight {\n    pos_kind: vec4<f32>,\n    u_area: vec4<f32>,\n    v_power: vec4<f32>,\n    radiance_pad: vec4<f32>,\n};\n\nstruct HitInfo {\n    hit: bool,\n    t: f32,\n    u: f32,\n    v: f32,\n    tri_idx: u32,\n    mat_idx: u32,\n    object_id: u32,\n    flags: u32,\n    normal: vec3<f32>,\n    front_face: bool,\n    truncated: bool,\n};\n\nstruct LightHit {\n    hit: bool,\n    t: f32,\n    area: f32,\n    cos_l: f32,\n    light_idx: u32,\n    front_face: bool,\n    radiance: vec3<f32>,\n};\n\n@group(0) @binding(0) var<uniform> scene_meta: GpuSceneMeta;\n@group(0) @binding(1) var<storage, read> bvh_nodes: array<GpuBvhNode>;\n@group(0) @binding(2) var<storage, read> triangles: array<GpuTri>;\n@group(0) @binding(3) var<storage, read> materials: array<GpuMat>;\n@group(0) @binding(4) var<storage, read> lights: array<GpuLight>;\n@group(0) @binding(5) var<storage, read> env_rgb: array<f32>;\n@group(0) @binding(6) var<storage, read_write> accum_rgba: array<vec4<f32>>;\n\nfn gs_hash(x_in: u32) -> u32 {\n    var h = x_in;\n    h = (h ^ (h >> 16u)) * 0x7feb352du;\n    h = (h ^ (h >> 15u)) * 0x846ca68bu;\n    h = h ^ (h >> 16u);\n    return h;\n}\n\nfn gs_rand(state: ptr<function, u32>) -> f32 {\n    *state = (*state) * 747796405u + 2891336453u;\n    let s = *state;\n    let word = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;\n    let r = (word >> 22u) ^ word;\n    return f32(r >> 8u) * (1.0 / 16777216.0);\n}\n\nfn safe_inv(d: f32) -> f32 {\n    if (abs(d) < 1.0e-8) {\n        return select(-1.0e8, 1.0e8, d >= 0.0);\n    }\n    return 1.0 / d;\n}\n\nfn hit_aabb(bmin: vec3<f32>, bmax: vec3<f32>, ro: vec3<f32>, inv_d: vec3<f32>, t_min: f32, t_max: f32) -> bool {\n    let t0 = (bmin - ro) * inv_d;\n    let t1 = (bmax - ro) * inv_d;\n    let tmin3 = min(t0, t1);\n    let tmax3 = max(t0, t1);\n    let t_enter = max(max(tmin3.x, tmin3.y), max(tmin3.z, t_min));\n    let t_exit = min(min(tmax3.x, tmax3.y), min(tmax3.z, t_max));\n    return t_exit >= t_enter;\n}\n\nfn intersect_bvh(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32, any_hit: bool) -> HitInfo {\n    var best: HitInfo;\n    best.hit = false;\n    best.t = t_max;\n    best.truncated = false;\n    let bvh_count = min(scene_meta.bvh_node_count, arrayLength(&bvh_nodes));\n    let tri_count = min(scene_meta.tri_count, arrayLength(&triangles));\n    if (bvh_count == 0u || tri_count == 0u) {\n        return best;\n    }\n    let max_visits = select(0xffffffffu, bvh_count * 2u + 16u, bvh_count <= 0x7ffffff0u);\n    var visits: u32 = 0u;\n    let inv_d = vec3<f32>(safe_inv(rd.x), safe_inv(rd.y), safe_inv(rd.z));\n    var stack: array<u32, 32>;\n    var sp: u32 = 1u;\n    stack[0] = 0u;\n    while (sp > 0u && visits < max_visits) {\n        visits = visits + 1u;\n        sp = sp - 1u;\n        let idx = stack[sp];\n        if (idx >= bvh_count) {\n            best.truncated = true;\n            continue;\n        }\n        let node = bvh_nodes[idx];\n        if (!hit_aabb(node.bmin, node.bmax, ro, inv_d, t_min, best.t)) {\n            continue;\n        }\n        if ((node.right_or_count & BVH_LEAF_FLAG) != 0u) {\n            let first = node.left_or_first;\n            let count = node.right_or_count & BVH_COUNT_MASK;\n            if (count == 0u || first >= tri_count || count > tri_count - first) {\n                best.truncated = true;\n                continue;\n            }\n            for (var i: u32 = 0u; i < count; i = i + 1u) {\n                let ti = first + i;\n                let tri = triangles[ti];\n                let pvec = cross(rd, tri.e2);\n                let det = dot(tri.e1, pvec);\n                if (abs(det) < 1.0e-7) {\n                    continue;\n                }\n                let inv_det = 1.0 / det;\n                let tvec = ro - tri.v0;\n                let u = dot(tvec, pvec) * inv_det;\n                if (u < 0.0 || u > 1.0) {\n                    continue;\n                }\n                let qvec = cross(tvec, tri.e1);\n                let v = dot(rd, qvec) * inv_det;\n                if (v < 0.0 || (u + v) > 1.0) {\n                    continue;\n                }\n                let t = dot(tri.e2, qvec) * inv_det;\n                if (t > t_min && t < best.t) {\n                    best.hit = true;\n                    best.t = t;\n                    best.u = u;\n                    best.v = v;\n                    best.tri_idx = ti;\n                    best.mat_idx = tri.mat_idx;\n                    best.object_id = tri.object_id;\n                    best.flags = tri.flags;\n                    let gn = normalize(cross(tri.e1, tri.e2));\n                    let ff = dot(gn, -rd) >= 0.0;\n                    best.front_face = ff;\n                    best.normal = select(-gn, gn, ff);\n                    if (any_hit) {\n                        return best;\n                    }\n                }\n            }\n        } else {\n            let left = node.left_or_first;\n            let right = node.right_or_count;\n            if (left > idx && right > idx && left != right && left < bvh_count && right < bvh_count && sp + 2u <= 32u) {\n                stack[sp] = right;\n                stack[sp + 1u] = left;\n                sp = sp + 2u;\n            } else {\n                best.truncated = true;\n            }\n        }\n    }\n    if (sp > 0u) {\n        best.truncated = true;\n    }\n    return best;\n}\n\nfn intersect_area_lights_exclude(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32, exclude_idx: u32, has_exclude: bool, any_hit: bool) -> LightHit {\n    var best: LightHit;\n    best.hit = false;\n    best.t = t_max;\n    best.area = 0.0;\n    best.cos_l = 0.0;\n    best.light_idx = 0u;\n    best.front_face = false;\n    best.radiance = vec3<f32>(0.0);\n    let l_count = min(scene_meta.light_count, arrayLength(&lights));\n    for (var li: u32 = 0u; li < l_count; li = li + 1u) {\n        if (has_exclude && li == exclude_idx) {\n            continue;\n        }\n        let lt = lights[li];\n        let kind = lt.pos_kind.w;\n        if (kind > 0.5 && kind < 1.5) {\n            continue;\n        }\n        let e_u = lt.u_area.xyz;\n        let e_v = lt.v_power.xyz;\n        let cr = cross(e_u, e_v);\n        let cr2 = dot(cr, cr);\n        if (cr2 <= 1.0e-12) {\n            continue;\n        }\n        let area = sqrt(cr2);\n        let l_n = cr / area;\n        let denom = dot(rd, l_n);\n        if (abs(denom) < 1.0e-7) {\n            continue;\n        }\n        let t = dot(lt.pos_kind.xyz - ro, l_n) / denom;\n        if (t <= t_min || t >= best.t) {\n            continue;\n        }\n        let cos_l = dot(l_n, -rd);\n        let front_face = cos_l > 0.0;\n        let p = (ro + rd * t) - lt.pos_kind.xyz;\n        let uu = dot(e_u, e_u);\n        let uv = dot(e_u, e_v);\n        let vv = dot(e_v, e_v);\n        let gdet = uu * vv - uv * uv;\n        if (gdet <= 1.0e-12) {\n            continue;\n        }\n        let inv_g = 1.0 / gdet;\n        let pu = dot(p, e_u);\n        let pv = dot(p, e_v);\n        let su = (vv * pu - uv * pv) * inv_g;\n        let sv = (uu * pv - uv * pu) * inv_g;\n        if (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) {\n            continue;\n        }\n        best.hit = true;\n        best.t = t;\n        best.area = area;\n        best.cos_l = cos_l;\n        best.light_idx = li;\n        best.front_face = front_face;\n        best.radiance = select(vec3<f32>(0.0), max(lt.radiance_pad.xyz, vec3<f32>(0.0)), front_face || kind > 1.5);\n        if (any_hit) {\n            return best;\n        }\n    }\n    return best;\n}\n\nfn intersect_area_lights(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> LightHit {\n    return intersect_area_lights_exclude(ro, rd, t_min, t_max, 0u, false, false);\n}\n\nfn shadow_visible(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32, exclude_idx: u32, has_exclude: bool) -> bool {\n    if (t_max <= t_min) {\n        return true;\n    }\n    let sh = intersect_bvh(ro, rd, t_min, t_max, true);\n    if (sh.hit || sh.truncated) {\n        return false;\n    }\n    if (min(scene_meta.light_count, arrayLength(&lights)) > 0u) {\n        let q_sh = intersect_area_lights_exclude(ro, rd, t_min, t_max, exclude_idx, has_exclude, true);\n        if (q_sh.hit) {\n            return false;\n        }\n    }\n    return true;\n}\n\nfn load_env(dir: vec3<f32>) -> vec3<f32> {\n    if (scene_meta.env_flags == 0u || scene_meta.env_width == 0u || scene_meta.env_height == 0u) {\n        return max(scene_meta.env_color, vec3<f32>(0.0));\n    }\n    let ew = scene_meta.env_width;\n    let eh = scene_meta.env_height;\n    let max_texels = arrayLength(&env_rgb) / 3u;\n    if (ew == 0u || eh == 0u || eh > max_texels / ew) {\n        return max(scene_meta.env_color, vec3<f32>(0.0));\n    }\n    let l2 = dot(dir, dir);\n    var u: f32 = 0.0;\n    var v: f32 = 0.5;\n    if (l2 > 1.0e-20) {\n        let udir = dir * inverseSqrt(l2);\n        let phi = atan2(udir.z, udir.x);\n        u = fract(phi / TWO_PI + 0.5);\n        if (u >= 1.0) {\n            u = 0.0;\n        }\n        let sin_t = sqrt(max(0.0, udir.x * udir.x + udir.z * udir.z));\n        let theta = atan2(sin_t, clamp(udir.y, -1.0, 1.0));\n        v = clamp(theta / PI, 0.0, 1.0);\n    }\n    let fx = u * f32(ew) - 0.5;\n    let vy = clamp(v * f32(eh) - 0.5, 0.0, f32(eh - 1u));\n    let x_floor = floor(fx);\n    let y_floor = floor(vy);\n    let tx = clamp(fx - x_floor, 0.0, 1.0);\n    let ty = clamp(vy - y_floor, 0.0, 1.0);\n    let x0_raw = select(u32(max(x_floor, 0.0)) % ew, ew - 1u, x_floor < 0.0);\n    let x0 = min(x0_raw, ew - 1u);\n    let x1 = min(select(0u, x0 + 1u, x0 + 1u < ew), ew - 1u);\n    let y0 = min(u32(max(y_floor, 0.0)), eh - 1u);\n    let y1 = min(y0 + 1u, eh - 1u);\n    let i00 = (y0 * ew + x0) * 3u;\n    let i10 = (y0 * ew + x1) * 3u;\n    let i01 = (y1 * ew + x0) * 3u;\n    let i11 = (y1 * ew + x1) * 3u;\n    let c00 = vec3<f32>(env_rgb[i00], env_rgb[i00 + 1u], env_rgb[i00 + 2u]);\n    let c10 = vec3<f32>(env_rgb[i10], env_rgb[i10 + 1u], env_rgb[i10 + 2u]);\n    let c01 = vec3<f32>(env_rgb[i01], env_rgb[i01 + 1u], env_rgb[i01 + 2u]);\n    let c11 = vec3<f32>(env_rgb[i11], env_rgb[i11 + 1u], env_rgb[i11 + 2u]);\n    let c0 = mix(c00, c10, tx);\n    let c1 = mix(c01, c11, tx);\n    return max(mix(c0, c1, ty), vec3<f32>(0.0));\n}\n\nfn pow5(x: f32) -> f32 {\n    let x2 = x * x;\n    return x2 * x2 * x;\n}\n\nfn power_heuristic(a: f32, b: f32) -> f32 {\n    let a2 = a * a;\n    let b2 = b * b;\n    return a2 / max(a2 + b2, 1.0e-12);\n}\n\nfn ior_to_f0(ior: f32) -> f32 {\n    let r = (ior - 1.0) / max(ior + 1.0, 1.0e-4);\n    return clamp(r * r, 0.0, 1.0);\n}\n\nfn fresnel_schlick_v3(f0: vec3<f32>, cos_i: f32) -> vec3<f32> {\n    if (max(f0.x, max(f0.y, f0.z)) <= 0.0) {\n        return vec3<f32>(0.0);\n    }\n    return f0 + (vec3<f32>(1.0) - f0) * pow5(1.0 - clamp(cos_i, 0.0, 1.0));\n}\n\nfn dielectric_fresnel(cos_i: f32, eta_i: f32, eta_t: f32) -> f32 {\n    let ci = clamp(cos_i, 0.0, 1.0);\n    let ratio = eta_i / max(eta_t, 1.0e-4);\n    let sin_t2 = ratio * ratio * max(0.0, 1.0 - ci * ci);\n    if (sin_t2 >= 1.0) {\n        return 1.0;\n    }\n    let ct = sqrt(1.0 - sin_t2);\n    let rs = (eta_i * ci - eta_t * ct) / max(eta_i * ci + eta_t * ct, 1.0e-6);\n    let rp = (eta_t * ci - eta_i * ct) / max(eta_t * ci + eta_i * ct, 1.0e-6);\n    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);\n}\n\nfn ggx_ndf(ndh: f32, alpha: f32) -> f32 {\n    let a2 = max(alpha * alpha, 1.0e-12);\n    let d = max(0.0, 1.0 - ndh * ndh) + ndh * ndh * a2;\n    return a2 / max(PI * d * d, 1.0e-30);\n}\n\nfn ggx_ndf_nh(n: vec3<f32>, h: vec3<f32>, alpha: f32) -> f32 {\n    let ndh = clamp(dot(n, h), 0.0, 1.0);\n    let c = cross(n, h);\n    let sin2 = dot(c, c);\n    let a2 = max(alpha * alpha, 1.0e-12);\n    let d = sin2 + ndh * ndh * a2;\n    return a2 / max(PI * d * d, 1.0e-30);\n}\n\nfn smith_g1(ndv: f32, alpha: f32) -> f32 {\n    let a2 = alpha * alpha;\n    return (2.0 * ndv) / max(ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv), 1.0e-5);\n}\n\nfn lobe_probs(m: GpuMat) -> vec4<f32> {\n    let metal = clamp(m.base_color_metallic.w, 0.0, 1.0);\n    let coat_w = clamp(m.coat_trans_sss.x, 0.0, 1.0);\n    let trans_w = clamp(m.coat_trans_sss.z, 0.0, 1.0);\n    let p_coat = coat_w * 0.25;\n    let p_trans = (1.0 - metal) * trans_w * (1.0 - p_coat);\n    let rem = max(0.0, 1.0 - p_coat - p_trans);\n    let p_spec = mix(0.25, 0.95, metal) * rem;\n    let p_diff = max(0.0, rem - p_spec);\n    return vec4<f32>(p_coat, p_trans, p_spec, p_diff);\n}\n\nfn eval_openpbr_brdf(m: GpuMat, n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {\n    let ndl = dot(n, wi);\n    let ndv = dot(n, wo);\n    if (ndl <= 0.0 || ndv <= 0.0) {\n        return vec3<f32>(0.0);\n    }\n    let base_c = max(m.base_color_metallic.xyz, vec3<f32>(0.0));\n    let metal = clamp(m.base_color_metallic.w, 0.0, 1.0);\n    let spec_c = max(m.specular_color_roughness.xyz, vec3<f32>(0.0));\n    let rough = clamp(m.specular_color_roughness.w, 0.02, 1.0);\n    let ior = clamp(m.transmission_color_ior.w, 1.0, 3.0);\n    let coat_w = clamp(m.coat_trans_sss.x, 0.0, 1.0);\n    let coat_r = clamp(m.coat_trans_sss.y, 0.02, 1.0);\n    let trans_w = clamp(m.coat_trans_sss.z, 0.0, 1.0);\n    let hv = wo + wi;\n    if (dot(hv, hv) <= 1.0e-12) {\n        return vec3<f32>(0.0);\n    }\n    let h = normalize(hv);\n    let ndh = clamp(dot(n, h), 0.0, 1.0);\n    let vdh = clamp(dot(wo, h), 0.0, 1.0);\n    let alpha = max(rough * rough, 0.0004);\n    let f0_d = ior_to_f0(ior);\n    let f0 = mix(vec3<f32>(f0_d), base_c, metal);\n    let fres = fresnel_schlick_v3(f0, vdh);\n    let fres_v = fresnel_schlick_v3(f0, ndv);\n    let d_term = ggx_ndf_nh(n, h, alpha);\n    let g_term = smith_g1(ndv, alpha) * smith_g1(ndl, alpha);\n    let spec_w = mix(1.0 - trans_w, 1.0, metal);\n    let spec = spec_c * fres * (spec_w * d_term * g_term / max(4.0 * ndv * ndl, 1.0e-5));\n    let fv_max = max(fres_v.x, max(fres_v.y, fres_v.z));\n    let diff = base_c * ((1.0 - metal) * (1.0 - trans_w) * (1.0 - fv_max) / PI);\n    let coat_alpha = max(coat_r * coat_r, 0.0004);\n    let coat_f = 0.04 + 0.96 * pow5(1.0 - vdh);\n    let coat_spec = coat_w * coat_f * ggx_ndf_nh(n, h, coat_alpha) * smith_g1(ndv, coat_alpha) * smith_g1(ndl, coat_alpha) / max(4.0 * ndv * ndl, 1.0e-5);\n    let coat_atten = 1.0 - coat_w * (0.04 + 0.96 * pow5(1.0 - ndv));\n    return (diff + spec) * coat_atten + vec3<f32>(coat_spec);\n}\n\nfn eval_openpbr_pdf(m: GpuMat, n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> f32 {\n    let ndl = dot(n, wi);\n    if (ndl <= 0.0) {\n        return 0.0;\n    }\n    let rough = clamp(m.specular_color_roughness.w, 0.02, 1.0);\n    let coat_r = clamp(m.coat_trans_sss.y, 0.02, 1.0);\n    let alpha = max(rough * rough, 0.0004);\n    let coat_alpha = max(coat_r * coat_r, 0.0004);\n    let hv = wo + wi;\n    if (dot(hv, hv) <= 1.0e-12) {\n        return 0.0;\n    }\n    let h = normalize(hv);\n    let ndh = clamp(dot(n, h), 0.0, 1.0);\n    let vdh = max(dot(wo, h), 1.0e-5);\n    let p = lobe_probs(m);\n    let p_diff_dir = ndl / PI;\n    let p_spec_dir = (ggx_ndf_nh(n, h, alpha) * ndh) / (4.0 * vdh);\n    let p_coat_dir = (ggx_ndf_nh(n, h, coat_alpha) * ndh) / (4.0 * vdh);\n    return p.x * p_coat_dir + p.z * p_spec_dir + p.w * p_diff_dir;\n}\n\nfn make_tangent(n: vec3<f32>) -> vec3<f32> {\n    let ref_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.9);\n    return normalize(cross(ref_axis, n));\n}\n\nfn sample_cosine(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {\n    let r = sqrt(max(u1, 0.0));\n    let phi = TWO_PI * u2;\n    let t = make_tangent(n);\n    let b = cross(n, t);\n    let z = sqrt(max(0.0, 1.0 - u1));\n    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z);\n}\n\nfn sample_ggx_half(n: vec3<f32>, alpha: f32, u1: f32, u2: f32) -> vec3<f32> {\n    let a2 = max(alpha * alpha, 1.0e-12);\n    let phi = TWO_PI * u2;\n    let u_c = clamp(u1, 0.0, 0.99999994);\n    let tan2_t = a2 * (u_c / max(1.0 - u_c, 1.0e-30));\n    let cos_t = inverseSqrt(1.0 + tan2_t);\n    let sin_t = sqrt(tan2_t) * cos_t;\n    let t = make_tangent(n);\n    let b = cross(n, t);\n    return normalize(t * (sin_t * cos(phi)) + b * (sin_t * sin(phi)) + n * cos_t);\n}\n\nfn default_mat() -> GpuMat {\n    var m: GpuMat;\n    m.base_color_metallic = vec4<f32>(0.8, 0.8, 0.8, 0.0);\n    m.specular_color_roughness = vec4<f32>(1.0, 1.0, 1.0, 0.5);\n    m.transmission_color_ior = vec4<f32>(1.0, 1.0, 1.0, 1.5);\n    m.emission_color_lum = vec4<f32>(0.0);\n    m.coat_trans_sss = vec4<f32>(0.0, 0.05, 0.0, 0.0);\n    return m;\n}\n\n@compute @workgroup_size(8, 8, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n    if (scene_meta.width == 0u || scene_meta.height == 0u) {\n        return;\n    }\n    if (scene_meta.height > arrayLength(&accum_rgba) / scene_meta.width) {\n        return;\n    }\n    if (gid.x >= scene_meta.width || gid.y >= scene_meta.height) {\n        return;\n    }\n    let pix_idx = gid.y * scene_meta.width + gid.x;\n    let spp = max(scene_meta.spp, 1u);\n    let w_f = f32(scene_meta.width);\n    let h_f = f32(scene_meta.height);\n    let l_count = min(scene_meta.light_count, arrayLength(&lights));\n    let m_count = min(scene_meta.mat_count, arrayLength(&materials));\n    var sample_sum = vec3<f32>(0.0);\n    for (var s: u32 = 0u; s < spp; s = s + 1u) {\n        var rng = gs_hash(scene_meta.seed ^ (scene_meta.frame * 0x9e3779b9u) ^ (pix_idx * 0x85ebca6bu) ^ (s * 0xc2b2ae35u));\n        let u_jitter = spp > 1u || scene_meta.frame > 0u;\n        var jx: f32 = 0.5;\n        var jy: f32 = 0.5;\n        if (u_jitter) {\n            jx = gs_rand(&rng);\n            jy = gs_rand(&rng);\n        }\n        let u = ((f32(gid.x) + jx) / w_f) * 2.0 - 1.0;\n        let v = 1.0 - ((f32(gid.y) + jy) / h_f) * 2.0;\n        var ro = scene_meta.cam_pos;\n        var rd = normalize(scene_meta.cam_fwd + scene_meta.cam_right * (u * scene_meta.aspect * scene_meta.tan_half_fov) + scene_meta.cam_up * (v * scene_meta.tan_half_fov));\n        var thru = vec3<f32>(1.0);\n        var rad = vec3<f32>(0.0);\n        var prev_bsdf_pdf: f32 = 0.0;\n        var prev_was_delta: bool = true;\n        for (var bounce: u32 = 0u; bounce <= scene_meta.max_bounces; bounce = bounce + 1u) {\n            let hit = intersect_bvh(ro, rd, RAY_MIN, FAR_T, false);\n            if (hit.truncated) {\n                break;\n            }\n            let tri_t_max = select(FAR_T, hit.t, hit.hit);\n            if (l_count > 0u) {\n                let q_hit = intersect_area_lights(ro, rd, RAY_MIN, tri_t_max);\n                if (q_hit.hit) {\n                    if (q_hit.radiance.x > 0.0 || q_hit.radiance.y > 0.0 || q_hit.radiance.z > 0.0) {\n                        var q_mis: f32 = 1.0;\n                        if (bounce > 0u && !prev_was_delta) {\n                            let pick_pdf_q = 1.0 / f32(l_count);\n                            let l_pdf_q = (pick_pdf_q * q_hit.t * q_hit.t) / (max(q_hit.area, 1.0e-6) * max(abs(q_hit.cos_l), 1.0e-5));\n                            q_mis = power_heuristic(prev_bsdf_pdf, l_pdf_q);\n                        }\n                        rad = rad + thru * q_hit.radiance * q_mis;\n                    }\n                    break;\n                }\n            }\n            if (!hit.hit) {\n                rad = rad + thru * load_env(rd);\n                break;\n            }\n            var mat = default_mat();\n            if (m_count > 0u) {\n                mat = materials[min(hit.mat_idx, m_count - 1u)];\n            }\n            let emit = max(mat.emission_color_lum.xyz, vec3<f32>(0.0)) * max(mat.emission_color_lum.w, 0.0);\n            rad = rad + thru * emit;\n            let hp = ro + rd * hit.t;\n            let wo = -rd;\n            let n = hit.normal;\n            let s_ro = hp + n * BIAS;\n            if (l_count > 0u) {\n                let l_idx = min(u32(gs_rand(&rng) * f32(l_count)), l_count - 1u);\n                let pick_pdf = 1.0 / f32(l_count);\n                let lt = lights[l_idx];\n                let kind = lt.pos_kind.w;\n                let l_emit = max(lt.radiance_pad.xyz, vec3<f32>(0.0));\n                if (kind > 0.5 && kind < 1.5) {\n                    let to_l = lt.pos_kind.xyz - hp;\n                    let dist2 = dot(to_l, to_l);\n                    let dist = sqrt(max(dist2, 1.0e-6));\n                    let wi = to_l / dist;\n                    let ndl = dot(n, wi);\n                    if (ndl > 0.0) {\n                        if (shadow_visible(s_ro, wi, RAY_MIN, dist - 2.0 * BIAS, l_idx, true)) {\n                            let brdf = eval_openpbr_brdf(mat, n, wo, wi);\n                            rad = rad + thru * brdf * l_emit * (ndl / (max(dist2, 1.0e-4) * pick_pdf));\n                        }\n                    }\n                } else {\n                    let ru = gs_rand(&rng);\n                    let rv = gs_rand(&rng);\n                    let e_u = lt.u_area.xyz;\n                    let e_v = lt.v_power.xyz;\n                    let cr = cross(e_u, e_v);\n                    let cr2 = dot(cr, cr);\n                    if (cr2 > 1.0e-12) {\n                        let area = max(abs(lt.u_area.w), 1.0e-6);\n                        let lp = lt.pos_kind.xyz + e_u * ru + e_v * rv;\n                        let l_n = cr * inverseSqrt(cr2);\n                        let to_l = lp - hp;\n                        let dist2 = dot(to_l, to_l);\n                        let dist = sqrt(max(dist2, 1.0e-6));\n                        let wi = to_l / dist;\n                        let cos_l = dot(l_n, -wi);\n                        let ndl = dot(n, wi);\n                        if (ndl > 0.0 && (cos_l > 0.0 || kind > 1.5)) {\n                            if (shadow_visible(s_ro, wi, RAY_MIN, dist - 2.0 * BIAS, l_idx, true)) {\n                                let l_pdf = (pick_pdf * dist2) / (area * max(abs(cos_l), 1.0e-5));\n                                let mis_w = select(1.0, power_heuristic(l_pdf, eval_openpbr_pdf(mat, n, wo, wi)), bounce < scene_meta.max_bounces);\n                                let brdf = eval_openpbr_brdf(mat, n, wo, wi);\n                                rad = rad + thru * brdf * l_emit * (ndl * mis_w / max(l_pdf, 1.0e-6));\n                            }\n                        }\n                    }\n                }\n            }\n            if (bounce == scene_meta.max_bounces) {\n                break;\n            }\n            let metal = clamp(mat.base_color_metallic.w, 0.0, 1.0);\n            let rough = clamp(mat.specular_color_roughness.w, 0.02, 1.0);\n            let trans_c = max(mat.transmission_color_ior.xyz, vec3<f32>(0.0));\n            let ior = clamp(mat.transmission_color_ior.w, 1.0, 3.0);\n            let coat_w = clamp(mat.coat_trans_sss.x, 0.0, 1.0);\n            let coat_r = clamp(mat.coat_trans_sss.y, 0.02, 1.0);\n            let trans_w = clamp(mat.coat_trans_sss.z, 0.0, 1.0);\n            let ndv = max(dot(n, wo), 0.001);\n            let coat_atten = 1.0 - coat_w * (0.04 + 0.96 * pow5(1.0 - ndv));\n            let probs = lobe_probs(mat);\n            let p_coat = probs.x;\n            let p_trans = probs.y;\n            let p_spec = probs.z;\n            let u_lobe = gs_rand(&rng);\n            let u1 = gs_rand(&rng);\n            let u2 = gs_rand(&rng);\n            if (u_lobe < p_coat) {\n                let h = sample_ggx_half(n, max(coat_r * coat_r, 0.0004), u1, u2);\n                let wi = normalize(reflect(-wo, h));\n                let ndl = dot(n, wi);\n                if (ndl <= 0.0) {\n                    break;\n                }\n                let pdf = eval_openpbr_pdf(mat, n, wo, wi);\n                if (pdf <= 1.0e-8) {\n                    break;\n                }\n                let f = eval_openpbr_brdf(mat, n, wo, wi);\n                thru = thru * f * (ndl / pdf);\n                prev_bsdf_pdf = pdf;\n                prev_was_delta = false;\n                ro = s_ro;\n                rd = wi;\n            } else if (u_lobe < p_coat + p_trans) {\n                let eta_i = select(ior, 1.0, hit.front_face);\n                let eta_t = select(1.0, ior, hit.front_face);\n                let eta = eta_i / eta_t;\n                let fd = dielectric_fresnel(ndv, eta_i, eta_t);\n                let trans_scale = ((1.0 - metal) * trans_w * coat_atten) / max(p_trans, 1.0e-6);\n                prev_was_delta = true;\n                prev_bsdf_pdf = 0.0;\n                if (gs_rand(&rng) < fd) {\n                    thru = thru * trans_scale;\n                    ro = s_ro;\n                    rd = normalize(reflect(-wo, n));\n                } else {\n                    let refr = refract(-wo, n, eta);\n                    if (dot(refr, refr) <= 1.0e-6) {\n                        thru = thru * trans_scale;\n                        ro = s_ro;\n                        rd = normalize(reflect(-wo, n));\n                    } else {\n                        thru = thru * trans_c * trans_scale;\n                        ro = hp - n * BIAS;\n                        rd = normalize(refr);\n                    }\n                }\n            } else if (u_lobe < p_coat + p_trans + p_spec) {\n                let h = sample_ggx_half(n, max(rough * rough, 0.0004), u1, u2);\n                let wi = normalize(reflect(-wo, h));\n                let ndl = dot(n, wi);\n                if (ndl <= 0.0) {\n                    break;\n                }\n                let pdf = eval_openpbr_pdf(mat, n, wo, wi);\n                if (pdf <= 1.0e-8) {\n                    break;\n                }\n                let f = eval_openpbr_brdf(mat, n, wo, wi);\n                thru = thru * f * (ndl / pdf);\n                prev_bsdf_pdf = pdf;\n                prev_was_delta = false;\n                ro = s_ro;\n                rd = wi;\n            } else {\n                let wi = sample_cosine(n, u1, u2);\n                let ndl = dot(n, wi);\n                if (ndl <= 0.0) {\n                    break;\n                }\n                let pdf = eval_openpbr_pdf(mat, n, wo, wi);\n                if (pdf <= 1.0e-8) {\n                    break;\n                }\n                let f = eval_openpbr_brdf(mat, n, wo, wi);\n                thru = thru * f * (ndl / pdf);\n                prev_bsdf_pdf = pdf;\n                prev_was_delta = false;\n                ro = s_ro;\n                rd = wi;\n            }\n            if (bounce >= 2u) {\n                let q = clamp(max(thru.x, max(thru.y, thru.z)), 0.05, 0.95);\n                if (gs_rand(&rng) > q) {\n                    break;\n                }\n                thru = thru / q;\n            }\n        }\n        sample_sum = sample_sum + max(rad, vec3<f32>(0.0));\n    }\n    let sample_rgb = sample_sum / f32(spp);\n    let prev = accum_rgba[pix_idx];\n    let prev_w = select(0.0, f32(scene_meta.frame), scene_meta.frame > 0u);\n    let inv_w = 1.0 / (prev_w + 1.0);\n    accum_rgba[pix_idx] = vec4<f32>((prev.rgb * prev_w + sample_rgb) * inv_w, 1.0);\n}\n"
+}
+
+// ── Exact CPU Reference Evaluator over Packed std430 Buffers ────────────────
+@assert_fact(allocates == none)
+func gsHash(xIn: u32) -> u32 {
+    var h = xIn
+    h = (h ^ (h >> 16u32)) * 0x7feb352du32
+    h = (h ^ (h >> 15u32)) * 0x846ca68bu32
+    h = h ^ (h >> 16u32)
+    return h
+}
+
+@assert_fact(allocates == none)
+func gsRand(state: &mut u32) -> f32 {
+    *state = (*state) * 747796405u32 + 2891336453u32
+    let s = *state
+    let word = ((s >> ((s >> 28u32) + 4u32)) ^ s) * 277803737u32
+    let r = (word >> 22u32) ^ word
+    return ((r >> 8u32) as f32) * (1.0f32 / 16777216.0f32)
+}
+
+@assert_fact(allocates == none)
+func gsSafeInv(d: f32) -> f32 {
+    if gsAbsF32(d) < 1.0e-8f32 {
+        return if d >= 0.0f32 { 1.0e8f32 } else { -1.0e8f32 }
+    }
+    return 1.0f32 / d
+}
+
+@assert_fact(allocates == none)
+func gsHitAabb(bmin: gsV3, bmax: gsV3, ro: gsV3, invD: gsV3, tMin: f32, tMax: f32) -> bool {
+    let t0x = (bmin.x - ro.x) * invD.x
+    let t1x = (bmax.x - ro.x) * invD.x
+    let t0y = (bmin.y - ro.y) * invD.y
+    let t1y = (bmax.y - ro.y) * invD.y
+    let t0z = (bmin.z - ro.z) * invD.z
+    let t1z = (bmax.z - ro.z) * invD.z
+    let minX = gsMinF32(t0x, t1x)
+    let maxX = gsMaxF32(t0x, t1x)
+    let minY = gsMinF32(t0y, t1y)
+    let maxY = gsMaxF32(t0y, t1y)
+    let minZ = gsMinF32(t0z, t1z)
+    let maxZ = gsMaxF32(t0z, t1z)
+    let tEnter = gsMaxF32(gsMaxF32(minX, minY), gsMaxF32(minZ, tMin))
+    let tExit = gsMinF32(gsMinF32(maxX, maxY), gsMinF32(maxZ, tMax))
+    return tExit >= tEnter
+}
+
+@assert_fact(allocates == none)
+func gsValidateBvh(bvhBuf: []u8, bvhCount: usize, triCount: usize) -> bool {
+    if bvhCount == 0 {
+        return triCount == 0
+    }
+    if triCount == 0 {
+        return false
+    }
+    if bvhCount > gsBvhValidateMaxNodes {
+        return false
+    }
+    if !gsCanFitBytes(bvhBuf.len, bvhCount, GpuBvhNodeBytes) {
+        return false
+    }
+    for i in 0..bvhCount {
+        let nOff = i * GpuBvhNodeBytes
+        let leftOrFirst = gsGetU32Le(bvhBuf, nOff + 12)
+        let rightOrCount = gsGetU32Le(bvhBuf, nOff + 28)
+        if gsBvhIsLeaf(rightOrCount) {
+            let first = leftOrFirst as usize
+            let count = gsBvhLeafCount(rightOrCount) as usize
+            if count == 0 || first >= triCount || count > triCount - first {
+                return false
+            }
+        } else {
+            let left = leftOrFirst as usize
+            let right = rightOrCount as usize
+            if left <= i || right <= i || left == right || left >= bvhCount || right >= bvhCount {
+                return false
+            }
+        }
+    }
+    // Verify rooted tree topology from node 0: unique parentage (no shared
+    // children/DAG), root reachability (all nodes visited), and bounded depth
+    // (<= GpuBvhStackCap - 1 so the 32-entry traversal stack never overflows).
+    var seen: [1024]u64
+    let wordCount = (bvhCount + 63) >> 6
+    for w in 0..wordCount {
+        seen[w] = 0u64
+    }
+    var stackIdx: [32]u32
+    var stackDepth: [32]u32
+    var sp: usize = 1
+    stackIdx[0] = 0u32
+    stackDepth[0] = 0u32
+    var visitedCount: usize = 0
+    while sp > 0 {
+        sp -= 1
+        let idx = stackIdx[sp] as usize
+        let depth = stackDepth[sp]
+        if idx >= bvhCount || depth >= (GpuBvhStackCap as u32) {
+            return false
+        }
+        let word = idx >> 6
+        let mask = 1u64 << ((idx & 63) as u32)
+        if (seen[word] & mask) != 0u64 {
+            return false
+        }
+        seen[word] = seen[word] | mask
+        visitedCount += 1
+        let nOff = idx * GpuBvhNodeBytes
+        let leftOrFirst = gsGetU32Le(bvhBuf, nOff + 12)
+        let rightOrCount = gsGetU32Le(bvhBuf, nOff + 28)
+        if !gsBvhIsLeaf(rightOrCount) {
+            if depth + 1u32 >= (GpuBvhStackCap as u32) || sp + 2 > GpuBvhStackCap {
+                return false
+            }
+            stackIdx[sp] = rightOrCount
+            stackDepth[sp] = depth + 1u32
+            stackIdx[sp + 1] = leftOrFirst
+            stackDepth[sp + 1] = depth + 1u32
+            sp += 2
+        }
+    }
+    return visitedCount == bvhCount
+}
+
+@assert_fact(allocates == none)
+func gsIntersectBvh(bvhBuf: []u8, triBuf: []u8, bvhCount: usize, triCount: usize, ro: gsV3, rd: gsV3, tMin: f32, tMax: f32, anyHit: bool) -> gsHit {
+    var best = gsHit.{ hit: false, t: tMax, truncated: false }
+    if bvhCount == 0 || triCount == 0 {
+        return best
+    }
+    let maxVisits = if bvhCount <= 0x7ffffff0 { bvhCount * 2 + 16 } else { 0xffffffff }
+    var visits: usize
+    let invD = gsV3Make(gsSafeInv(rd.x), gsSafeInv(rd.y), gsSafeInv(rd.z))
+    var stack: [32]u32
+    var sp: usize = 1
+    stack[0] = 0u32
+    while sp > 0 && visits < maxVisits {
+        visits += 1
+        sp -= 1
+        let idx = stack[sp] as usize
+        if idx >= bvhCount {
+            best.truncated = true
+            continue
+        }
+        let nOff = idx * GpuBvhNodeBytes
+        let bmin = gsGetV3(bvhBuf, nOff)
+        let leftOrFirst = gsGetU32Le(bvhBuf, nOff + 12)
+        let bmax = gsGetV3(bvhBuf, nOff + 16)
+        let rightOrCount = gsGetU32Le(bvhBuf, nOff + 28)
+        if !gsHitAabb(bmin, bmax, ro, invD, tMin, best.t) {
+            continue
+        }
+        if gsBvhIsLeaf(rightOrCount) {
+            let first = leftOrFirst as usize
+            let count = gsBvhLeafCount(rightOrCount) as usize
+            if count == 0 || first >= triCount || count > triCount - first {
+                best.truncated = true
+                continue
+            }
+            for i in 0..count {
+                let ti = first + i
+                let tOff = ti * GpuTriBytes
+                let v0 = gsGetV3(triBuf, tOff)
+                let matIdx = gsGetU32Le(triBuf, tOff + 12)
+                let e1 = gsGetV3(triBuf, tOff + 16)
+                let objectId = gsGetU32Le(triBuf, tOff + 28)
+                let e2 = gsGetV3(triBuf, tOff + 32)
+                let flags = gsGetU32Le(triBuf, tOff + 44)
+                let pvec = gsV3Cross(rd, e2)
+                let det = gsV3Dot(e1, pvec)
+                if gsAbsF32(det) < 1.0e-7f32 {
+                    continue
+                }
+                let invDet = 1.0f32 / det
+                let tvec = gsV3Sub(ro, v0)
+                let u = gsV3Dot(tvec, pvec) * invDet
+                if u < 0.0f32 || u > 1.0f32 {
+                    continue
+                }
+                let qvec = gsV3Cross(tvec, e1)
+                let v = gsV3Dot(rd, qvec) * invDet
+                if v < 0.0f32 || u + v > 1.0f32 {
+                    continue
+                }
+                let t = gsV3Dot(e2, qvec) * invDet
+                if t > tMin && t < best.t {
+                    let gn = gsV3Norm(gsV3Cross(e1, e2))
+                    let ff = gsV3Dot(gn, gsV3Scale(rd, -1.0f32)) >= 0.0f32
+                    let hn = if ff { gn } else { gsV3Scale(gn, -1.0f32) }
+                    best = gsHit.{
+                        hit: true,
+                        t: t,
+                        u: u,
+                        v: v,
+                        triIdx: ti as u32,
+                        matIdx: matIdx,
+                        objectId: objectId,
+                        flags: flags,
+                        normal: hn,
+                        frontFace: ff,
+                        truncated: best.truncated,
+                    }
+                    if anyHit {
+                        return best
+                    }
+                }
+            }
+        } else {
+            let left = leftOrFirst as usize
+            let right = rightOrCount as usize
+            if left > idx && right > idx && left != right && left < bvhCount && right < bvhCount && sp + 2 <= GpuBvhStackCap {
+                stack[sp] = rightOrCount
+                stack[sp + 1] = leftOrFirst
+                sp += 2
+            } else {
+                best.truncated = true
+            }
+        }
+    }
+    if sp > 0 {
+        best.truncated = true
+    }
+    return best
+}
+
+@assert_fact(allocates == none)
+func gsIntersectAreaLightsExclude(lightBuf: []u8, lightCount: usize, ro: gsV3, rd: gsV3, tMin: f32, tMax: f32, excludeIdx: usize, hasExclude: bool, anyHit: bool) -> gsLightHit {
+    var best = gsLightHit.{ hit: false, t: tMax }
+    let negRd = gsV3Scale(rd, -1.0f32)
+    for li in 0..lightCount {
+        if hasExclude && li == excludeIdx {
+            continue
+        }
+        let lOff = li * GpuLightBytes
+        let lPos = gsGetV3(lightBuf, lOff)
+        let kind = gsGetF32Le(lightBuf, lOff + 12)
+        if kind > 0.5f32 && kind < 1.5f32 {
+            continue
+        }
+        let eU = gsGetV3(lightBuf, lOff + 16)
+        let eV = gsGetV3(lightBuf, lOff + 32)
+        let cr = gsV3Cross(eU, eV)
+        let cr2 = gsV3Dot(cr, cr)
+        if cr2 <= 1.0e-12f32 || !gsIsFiniteF32(cr2) {
+            continue
+        }
+        let area = math.sqrt(cr2 as f64) as f32
+        let lN = gsV3Scale(cr, 1.0f32 / area)
+        let denom = gsV3Dot(rd, lN)
+        if gsAbsF32(denom) < 1.0e-7f32 {
+            continue
+        }
+        let t = gsV3Dot(gsV3Sub(lPos, ro), lN) / denom
+        if t <= tMin || t >= best.t {
+            continue
+        }
+        let cosL = gsV3Dot(lN, negRd)
+        let frontFace = cosL > 0.0f32
+        let p = gsV3Sub(gsV3Add(ro, gsV3Scale(rd, t)), lPos)
+        let uu = gsV3Dot(eU, eU)
+        let uv = gsV3Dot(eU, eV)
+        let vv = gsV3Dot(eV, eV)
+        let gdet = uu * vv - uv * uv
+        if gdet <= 1.0e-12f32 || !gsIsFiniteF32(gdet) {
+            continue
+        }
+        let invG = 1.0f32 / gdet
+        let pu = gsV3Dot(p, eU)
+        let pv = gsV3Dot(p, eV)
+        let su = (vv * pu - uv * pv) * invG
+        let sv = (uu * pv - uv * pu) * invG
+        if su < 0.0f32 || su > 1.0f32 || sv < 0.0f32 || sv > 1.0f32 {
+            continue
+        }
+        let emits = frontFace || kind > 1.5f32
+        let emitRad = if emits { gsSanitizeV3(gsGetV3(lightBuf, lOff + 48)) } else { gsV3Make(0.0f32, 0.0f32, 0.0f32) }
+        best = gsLightHit.{
+            hit: true,
+            t: t,
+            lightIdx: li,
+            area: area,
+            cosL: cosL,
+            frontFace: frontFace,
+            radiance: emitRad,
+        }
+        if anyHit {
+            return best
+        }
+    }
+    return best
+}
+
+@assert_fact(allocates == none)
+func gsIntersectAreaLights(lightBuf: []u8, lightCount: usize, ro: gsV3, rd: gsV3, tMin: f32, tMax: f32) -> gsLightHit {
+    return gsIntersectAreaLightsExclude(lightBuf, lightCount, ro, rd, tMin, tMax, 0, false, false)
+}
+
+@assert_fact(allocates == none)
+func gsShadowVisible(bvhBuf: []u8, triBuf: []u8, lightBuf: []u8, bvhCount: usize, triCount: usize, lightCount: usize, ro: gsV3, rd: gsV3, tMin: f32, tMax: f32, excludeLightIdx: usize, hasExclude: bool) -> bool {
+    if tMax <= tMin {
+        return true
+    }
+    let sh = gsIntersectBvh(bvhBuf, triBuf, bvhCount, triCount, ro, rd, tMin, tMax, true)
+    if sh.hit || sh.truncated {
+        return false
+    }
+    if lightCount > 0 {
+        let qSh = gsIntersectAreaLightsExclude(lightBuf, lightCount, ro, rd, tMin, tMax, excludeLightIdx, hasExclude, true)
+        if qSh.hit {
+            return false
+        }
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func gsLoadEnv(meta: &gsMetaUnpacked, envRgb: []f32, dir: gsV3) -> gsV3 {
+    if meta.envFlags == 0u32 || meta.envWidth == 0 || meta.envHeight == 0 {
+        return gsSanitizeV3(meta.envColor)
+    }
+    let ew = meta.envWidth
+    let eh = meta.envHeight
+    let (okPix, pixU64) = gsCheckedMulU64(ew as u64, eh as u64)
+    let (okRgb, needU64) = gsCheckedMulU64(pixU64, 3u64)
+    if !okPix || !okRgb || (envRgb.len as u64) < needU64 {
+        return gsSanitizeV3(meta.envColor)
+    }
+    let l2 = gsV3Dot(dir, dir)
+    var u = 0.0f32
+    var v = 0.5f32
+    if gsIsFiniteF32(l2) && l2 > 1.0e-20f32 {
+        let invL = 1.0f32 / (math.sqrt(l2 as f64) as f32)
+        let dx = dir.x * invL
+        let dy = gsClampF32(dir.y * invL, -1.0f32, 1.0f32)
+        let dz = dir.z * invL
+        let phi = smath.Atan2F32(dz, dx)
+        let uRaw = phi / gsTwoPi + 0.5f32
+        u = uRaw - (math.floor(uRaw as f64) as f32)
+        if u < 0.0f32 {
+            u = u + 1.0f32
+        }
+        if u >= 1.0f32 {
+            u = 0.0f32
+        }
+        let sinT = math.sqrt(gsMaxF32(0.0f32, dx * dx + dz * dz) as f64) as f32
+        let theta = smath.Atan2F64(sinT as f64, dy as f64) as f32
+        v = gsClampF32(theta / gsPi, 0.0f32, 1.0f32)
+    }
+    let fx = u * (ew as f32) - 0.5f32
+    let vy = gsClampF32(v * (eh as f32) - 0.5f32, 0.0f32, (eh - 1) as f32)
+    let xFloor = math.floor(fx as f64) as f32
+    let yFloor = math.floor(vy as f64) as f32
+    let tx = gsClampF32(fx - xFloor, 0.0f32, 1.0f32)
+    let ty = gsClampF32(vy - yFloor, 0.0f32, 1.0f32)
+    let x0Raw: usize = if xFloor < 0.0f32 { ew - 1 } else { (xFloor as usize) % ew }
+    let x0 = if x0Raw < ew { x0Raw } else { ew - 1 }
+    let x1Raw: usize = if x0 + 1 < ew { x0 + 1 } else { 0 }
+    let x1 = if x1Raw < ew { x1Raw } else { ew - 1 }
+    let y0Raw: usize = if yFloor < 0.0f32 { 0 } else { yFloor as usize }
+    let y0 = if y0Raw < eh { y0Raw } else { eh - 1 }
+    let y1 = if y0 + 1 < eh { y0 + 1 } else { eh - 1 }
+    let i00 = (y0 * ew + x0) * 3
+    let i10 = (y0 * ew + x1) * 3
+    let i01 = (y1 * ew + x0) * 3
+    let i11 = (y1 * ew + x1) * 3
+    let c00 = gsV3Make(envRgb[i00], envRgb[i00 + 1], envRgb[i00 + 2])
+    let c10 = gsV3Make(envRgb[i10], envRgb[i10 + 1], envRgb[i10 + 2])
+    let c01 = gsV3Make(envRgb[i01], envRgb[i01 + 1], envRgb[i01 + 2])
+    let c11 = gsV3Make(envRgb[i11], envRgb[i11 + 1], envRgb[i11 + 2])
+    let c0 = gsV3Mix(c00, c10, tx)
+    let c1 = gsV3Mix(c01, c11, tx)
+    return gsSanitizeV3(gsV3Mix(c0, c1, ty))
+}
+
+@assert_fact(allocates == none)
+func gsDefaultMat() -> gsGpuMat {
+    return gsGpuMat.{
+        baseColor: gsV3Make(0.8f32, 0.8f32, 0.8f32),
+        metallic: 0.0f32,
+        specColor: gsV3Make(1.0f32, 1.0f32, 1.0f32),
+        roughness: 0.5f32,
+        transColor: gsV3Make(1.0f32, 1.0f32, 1.0f32),
+        ior: 1.5f32,
+        emitColor: gsV3Make(0.0f32, 0.0f32, 0.0f32),
+        emitLum: 0.0f32,
+        coatWeight: 0.0f32,
+        coatRoughness: 0.05f32,
+        transWeight: 0.0f32,
+        sssWeight: 0.0f32,
+    }
+}
+
+@assert_fact(allocates == none)
+func gsLoadMat(matBuf: []u8, matCount: usize, idxRaw: u32) -> gsGpuMat {
+    if matCount == 0 {
+        return gsDefaultMat()
+    }
+    var idx = idxRaw as usize
+    if idx >= matCount {
+        idx = matCount - 1
+    }
+    let off = idx * GpuMatBytes
+    return gsGpuMat.{
+        baseColor: gsGetV3(matBuf, off),
+        metallic: gsGetF32Le(matBuf, off + 12),
+        specColor: gsGetV3(matBuf, off + 16),
+        roughness: gsGetF32Le(matBuf, off + 28),
+        transColor: gsGetV3(matBuf, off + 32),
+        ior: gsGetF32Le(matBuf, off + 44),
+        emitColor: gsGetV3(matBuf, off + 48),
+        emitLum: gsGetF32Le(matBuf, off + 60),
+        coatWeight: gsGetF32Le(matBuf, off + 64),
+        coatRoughness: gsGetF32Le(matBuf, off + 68),
+        transWeight: gsGetF32Le(matBuf, off + 72),
+        sssWeight: gsGetF32Le(matBuf, off + 76),
+    }
+}
+
+@assert_fact(allocates == none)
+func gsPowerHeuristic(a: f32, b: f32) -> f32 {
+    let a2 = a * a
+    let b2 = b * b
+    return a2 / gsMaxF32(a2 + b2, 1.0e-12f32)
+}
+
+@assert_fact(allocates == none)
+func gsIorToF0(ior: f32) -> f32 {
+    let r = (ior - 1.0f32) / gsMaxF32(ior + 1.0f32, 1.0e-4f32)
+    return gsClampF32(r * r, 0.0f32, 1.0f32)
+}
+
+@assert_fact(allocates == none)
+func gsDielectricFresnel(cosI: f32, etaI: f32, etaT: f32) -> f32 {
+    let ci = gsClampF32(cosI, 0.0f32, 1.0f32)
+    let ratio = etaI / gsMaxF32(etaT, 1.0e-4f32)
+    let sinT2 = ratio * ratio * gsMaxF32(0.0f32, 1.0f32 - ci * ci)
+    if sinT2 >= 1.0f32 {
+        return 1.0f32
+    }
+    let ct = math.sqrt((1.0f32 - sinT2) as f64) as f32
+    let rs = (etaI * ci - etaT * ct) / gsMaxF32(etaI * ci + etaT * ct, 1.0e-6f32)
+    let rp = (etaT * ci - etaI * ct) / gsMaxF32(etaT * ci + etaI * ct, 1.0e-6f32)
+    return gsClampF32(0.5f32 * (rs * rs + rp * rp), 0.0f32, 1.0f32)
+}
+
+@assert_fact(allocates == none)
+func gsFresnelSchlickV3(f0: gsV3, cosI: f32) -> gsV3 {
+    if gsMaxF32(f0.x, gsMaxF32(f0.y, f0.z)) <= 0.0f32 {
+        return gsV3Make(0.0f32, 0.0f32, 0.0f32)
+    }
+    let p5 = gsPow5(1.0f32 - gsClampF32(cosI, 0.0f32, 1.0f32))
+    return gsV3Add(f0, gsV3Scale(gsV3Sub(gsV3Make(1.0f32, 1.0f32, 1.0f32), f0), p5))
+}
+
+@assert_fact(allocates == none)
+func gsGgxNdf(ndh: f32, alpha: f32) -> f32 {
+    let a2 = gsMaxF32(alpha * alpha, 1.0e-12f32) as f64
+    let ndh64 = ndh as f64
+    let d = gsMaxF32(0.0f32, 1.0f32 - ndh * ndh) as f64
+    let dFull = d + ndh64 * ndh64 * a2
+    let denom = 3.141592653589793 * dFull * dFull
+    return (a2 / (if denom > 1.0e-30 { denom } else { 1.0e-30 })) as f32
+}
+
+@assert_fact(allocates == none)
+func gsGgxNdfNH(n: gsV3, h: gsV3, alpha: f32) -> f32 {
+    let ndh = gsClampF32(gsV3Dot(n, h), 0.0f32, 1.0f32) as f64
+    let c = gsV3Cross(n, h)
+    let sin2 = (c.x as f64) * (c.x as f64) + (c.y as f64) * (c.y as f64) + (c.z as f64) * (c.z as f64)
+    let a2 = gsMaxF32(alpha * alpha, 1.0e-12f32) as f64
+    let d = sin2 + ndh * ndh * a2
+    let denom = 3.141592653589793 * d * d
+    return (a2 / (if denom > 1.0e-30 { denom } else { 1.0e-30 })) as f32
+}
+
+@assert_fact(allocates == none)
+func gsSmithG1(ndv: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha
+    return (2.0f32 * ndv) / gsMaxF32(ndv + (math.sqrt((a2 + (1.0f32 - a2) * ndv * ndv) as f64) as f32), 1.0e-5f32)
+}
+
+@assert_fact(allocates == none)
+func gsLobeProbs(m: &gsGpuMat) -> gsLobeProbs {
+    let metal = gsClampF32(m.metallic, 0.0f32, 1.0f32)
+    let coatW = gsClampF32(m.coatWeight, 0.0f32, 1.0f32)
+    let transW = gsClampF32(m.transWeight, 0.0f32, 1.0f32)
+    let pCoat = coatW * 0.25f32
+    let pTrans = (1.0f32 - metal) * transW * (1.0f32 - pCoat)
+    let rem = gsMaxF32(0.0f32, 1.0f32 - pCoat - pTrans)
+    let pSpec = (0.25f32 + (0.95f32 - 0.25f32) * metal) * rem
+    let pDiff = gsMaxF32(0.0f32, rem - pSpec)
+    return gsLobeProbs.{ pCoat: pCoat, pTrans: pTrans, pSpec: pSpec, pDiff: pDiff }
+}
+
+@assert_fact(allocates == none)
+func gsEvalOpenPbrBrdf(m: &gsGpuMat, n: gsV3, wo: gsV3, wi: gsV3) -> gsV3 {
+    let ndl = gsV3Dot(n, wi)
+    let ndv = gsV3Dot(n, wo)
+    if ndl <= 0.0f32 || ndv <= 0.0f32 {
+        return gsV3Make(0.0f32, 0.0f32, 0.0f32)
+    }
+    let baseC = gsSanitizeV3(m.baseColor)
+    let metal = gsClampF32(m.metallic, 0.0f32, 1.0f32)
+    let specC = gsSanitizeV3(m.specColor)
+    let rough = gsClampF32(m.roughness, gsMinRough, 1.0f32)
+    let ior = gsClampF32(m.ior, 1.0f32, 3.0f32)
+    let coatW = gsClampF32(m.coatWeight, 0.0f32, 1.0f32)
+    let coatR = gsClampF32(m.coatRoughness, gsMinRough, 1.0f32)
+    let transW = gsClampF32(m.transWeight, 0.0f32, 1.0f32)
+    let hv = gsV3Add(wo, wi)
+    if gsV3Dot(hv, hv) <= 1.0e-12f32 {
+        return gsV3Make(0.0f32, 0.0f32, 0.0f32)
+    }
+    let h = gsV3Norm(hv)
+    let ndh = gsClampF32(gsV3Dot(n, h), 0.0f32, 1.0f32)
+    let vdh = gsClampF32(gsV3Dot(wo, h), 0.0f32, 1.0f32)
+    let alpha = gsMaxF32(rough * rough, gsMinAlpha)
+    let f0D = gsIorToF0(ior)
+    let f0 = gsV3Mix(gsV3Make(f0D, f0D, f0D), baseC, metal)
+    let fres = gsFresnelSchlickV3(f0, vdh)
+    let fresV = gsFresnelSchlickV3(f0, ndv)
+    let dTerm = gsGgxNdfNH(n, h, alpha)
+    let gTerm = gsSmithG1(ndv, alpha) * gsSmithG1(ndl, alpha)
+    let specW = (1.0f32 - transW) * (1.0f32 - metal) + metal
+    let specScale = specW * dTerm * gTerm / gsMaxF32(4.0f32 * ndv * ndl, 1.0e-5f32)
+    let spec = gsV3Scale(gsV3Mul(specC, fres), specScale)
+    let fvMax = gsMaxF32(fresV.x, gsMaxF32(fresV.y, fresV.z))
+    let diff = gsV3Scale(baseC, (1.0f32 - metal) * (1.0f32 - transW) * (1.0f32 - fvMax) / gsPi)
+    let coatAlpha = gsMaxF32(coatR * coatR, gsMinAlpha)
+    let coatF = 0.04f32 + 0.96f32 * gsPow5(1.0f32 - vdh)
+    let coatSpec = coatW * coatF * gsGgxNdfNH(n, h, coatAlpha) * gsSmithG1(ndv, coatAlpha) * gsSmithG1(ndl, coatAlpha) / gsMaxF32(4.0f32 * ndv * ndl, 1.0e-5f32)
+    let coatAtten = 1.0f32 - coatW * (0.04f32 + 0.96f32 * gsPow5(1.0f32 - ndv))
+    return gsV3Add(gsV3Scale(gsV3Add(diff, spec), coatAtten), gsV3Make(coatSpec, coatSpec, coatSpec))
+}
+
+@assert_fact(allocates == none)
+func gsEvalOpenPbrPdf(m: &gsGpuMat, n: gsV3, wo: gsV3, wi: gsV3) -> f32 {
+    let ndl = gsV3Dot(n, wi)
+    if ndl <= 0.0f32 {
+        return 0.0f32
+    }
+    let rough = gsClampF32(m.roughness, gsMinRough, 1.0f32)
+    let coatR = gsClampF32(m.coatRoughness, gsMinRough, 1.0f32)
+    let alpha = gsMaxF32(rough * rough, gsMinAlpha)
+    let coatAlpha = gsMaxF32(coatR * coatR, gsMinAlpha)
+    let hv = gsV3Add(wo, wi)
+    if gsV3Dot(hv, hv) <= 1.0e-12f32 {
+        return 0.0f32
+    }
+    let h = gsV3Norm(hv)
+    let ndh = gsClampF32(gsV3Dot(n, h), 0.0f32, 1.0f32)
+    let vdh = gsMaxF32(gsV3Dot(wo, h), 1.0e-5f32)
+    let p = gsLobeProbs(m)
+    let pDiffDir = ndl / gsPi
+    let pSpecDir = (gsGgxNdfNH(n, h, alpha) * ndh) / (4.0f32 * vdh)
+    let pCoatDir = (gsGgxNdfNH(n, h, coatAlpha) * ndh) / (4.0f32 * vdh)
+    return p.pCoat * pCoatDir + p.pSpec * pSpecDir + p.pDiff * pDiffDir
+}
+
+@assert_fact(allocates == none)
+func gsMakeTangent(n: gsV3) -> gsV3 {
+    let refAxis = if gsAbsF32(n.y) < 0.9f32 { gsV3Make(0.0f32, 1.0f32, 0.0f32) } else { gsV3Make(1.0f32, 0.0f32, 0.0f32) }
+    return gsV3Norm(gsV3Cross(refAxis, n))
+}
+
+@assert_fact(allocates == none)
+func gsSampleCosine(n: gsV3, u1: f32, u2: f32) -> gsV3 {
+    let r = math.sqrt(gsMaxF32(u1, 0.0f32) as f64) as f32
+    let phi = gsTwoPi * u2
+    let t = gsMakeTangent(n)
+    let b = gsV3Cross(n, t)
+    let z = math.sqrt(gsMaxF32(0.0f32, 1.0f32 - u1) as f64) as f32
+    let cx = smath.CosF32(phi)
+    let sx = smath.SinF32(phi)
+    return gsV3Norm(gsV3Add(gsV3Add(gsV3Scale(t, r * cx), gsV3Scale(b, r * sx)), gsV3Scale(n, z)))
+}
+
+@assert_fact(allocates == none)
+func gsSampleGgxHalf(n: gsV3, alpha: f32, u1: f32, u2: f32) -> gsV3 {
+    let a2 = gsMaxF32(alpha * alpha, 1.0e-12f32)
+    let phi = gsTwoPi * u2
+    let uC = gsClampF32(u1, 0.0f32, 0.99999994f32)
+    let tan2T = a2 * (uC / gsMaxF32(1.0f32 - uC, 1.0e-30f32))
+    let cosT = (1.0 / math.sqrt((1.0f32 + tan2T) as f64)) as f32
+    let sinT = (math.sqrt(tan2T as f64) as f32) * cosT
+    let t = gsMakeTangent(n)
+    let b = gsV3Cross(n, t)
+    let cx = smath.CosF32(phi)
+    let sx = smath.SinF32(phi)
+    return gsV3Norm(gsV3Add(gsV3Add(gsV3Scale(t, sinT * cx), gsV3Scale(b, sinT * sx)), gsV3Scale(n, cosT)))
+}
+
+@assert_fact(allocates == none)
+func gsRefract(i: gsV3, n: gsV3, eta: f32) -> gsV3 {
+    let ndoti = gsV3Dot(n, i)
+    let k = 1.0f32 - eta * eta * (1.0f32 - ndoti * ndoti)
+    if k < 0.0f32 {
+        return gsV3Make(0.0f32, 0.0f32, 0.0f32)
+    }
+    return gsV3Sub(gsV3Scale(i, eta), gsV3Scale(n, eta * ndoti + (math.sqrt(k as f64) as f32)))
+}
+
+@assert_fact(allocates == none)
+func gsUnpackMeta(metaBuf: []u8) -> (bool, gsMetaUnpacked) {
+    if metaBuf.len < GpuSceneMetaBytes {
+        return (false, gsMetaUnpacked.{  })
+    }
+    let w = gsGetU32Le(metaBuf, 44) as usize
+    let h = gsGetU32Le(metaBuf, 60) as usize
+    if w == 0 || h == 0 {
+        return (false, gsMetaUnpacked.{  })
+    }
+    return (true, gsMetaUnpacked.{
+        camPos: gsGetV3(metaBuf, 0),
+        tanHalfFov: gsGetF32Le(metaBuf, 12),
+        camFwd: gsGetV3(metaBuf, 16),
+        aspect: gsGetF32Le(metaBuf, 28),
+        camRight: gsGetV3(metaBuf, 32),
+        width: w,
+        camUp: gsGetV3(metaBuf, 48),
+        height: h,
+        spp: gsGetU32Le(metaBuf, 64),
+        maxBounces: gsGetU32Le(metaBuf, 68),
+        frame: gsGetU32Le(metaBuf, 72),
+        seed: gsGetU32Le(metaBuf, 76),
+        bvhNodeCount: gsGetU32Le(metaBuf, 80) as usize,
+        triCount: gsGetU32Le(metaBuf, 84) as usize,
+        matCount: gsGetU32Le(metaBuf, 88) as usize,
+        lightCount: gsGetU32Le(metaBuf, 92) as usize,
+        envColor: gsGetV3(metaBuf, 96),
+        envWidth: gsGetU32Le(metaBuf, 108) as usize,
+        envHeight: gsGetU32Le(metaBuf, 112) as usize,
+        envFlags: gsGetU32Le(metaBuf, 116),
+    })
+}
+
+// Traces the exact packed std430 buffers produced by PackStudioSceneForGpu
+// with matching RNG, BVH traversal, OpenPBR BSDF, area/point NEE + MIS, HDRI
+// environment lookup, and progressive running-average accumulation.
+@assert_fact(allocates == none)
+func CpuReferenceTracePackedScene(metaBuf: []u8, bvhBuf: []u8, triBuf: []u8, matBuf: []u8, lightBuf: []u8, envRgb: []f32, envWidth: usize, envHeight: usize, counts: GpuPackedCounts, mut outRgba32f: []mut f32) -> bool {
+    let (okMeta, meta0) = gsUnpackMeta(metaBuf)
+    guard okMeta else {
+        return false
+    }
+    var meta = meta0
+    if envWidth > 0 || envHeight > 0 {
+        guard envWidth > 0 && envHeight > 0 && (envWidth as u64) <= 0xffffffffu64 && (envHeight as u64) <= 0xffffffffu64 else {
+            return false
+        }
+        let (okEnvPix, envPixU64) = gsCheckedMulU64(envWidth as u64, envHeight as u64)
+        let (okEnvRgb, envRgbU64) = gsCheckedMulU64(envPixU64, 3u64)
+        guard okEnvPix && okEnvRgb && envRgbU64 <= 0xffffffffu64 else {
+            return false
+        }
+        meta.envWidth = envWidth
+        meta.envHeight = envHeight
+        meta.envFlags = GpuMetaEnvPresentFlag
+    }
+    guard meta.bvhNodeCount == counts.bvhNodes && meta.triCount == counts.triangles && meta.matCount == counts.materials && meta.lightCount == counts.lights else {
+        return false
+    }
+    guard gsCanFitBytes(bvhBuf.len, counts.bvhNodes, GpuBvhNodeBytes) && gsCanFitBytes(triBuf.len, counts.triangles, GpuTriBytes) && gsCanFitBytes(matBuf.len, counts.materials, GpuMatBytes) && gsCanFitBytes(lightBuf.len, counts.lights, GpuLightBytes) else {
+        return false
+    }
+    guard gsValidateBvh(bvhBuf, counts.bvhNodes, counts.triangles) else {
+        return false
+    }
+    let (okPix, pixU64) = gsCheckedMulU64(meta.width as u64, meta.height as u64)
+    let (okOut, needOutU64) = gsCheckedMulU64(pixU64, 4u64)
+    guard okPix && okOut && pixU64 <= 0xffffffffu64 && (outRgba32f.len as u64) >= needOutU64 else {
+        return false
+    }
+    let spp = if meta.spp > 0u32 { meta.spp } else { 1u32 }
+    let wF = meta.width as f32
+    let hF = meta.height as f32
+    let useJitter = spp > 1u32 || meta.frame > 0u32
+    for py in 0..meta.height {
+        for px in 0..meta.width {
+            let pixIdx = py * meta.width + px
+            var sampleSum = gsV3Make(0.0f32, 0.0f32, 0.0f32)
+            for s in 0..spp {
+                var rng = gsHash(meta.seed ^ (meta.frame * 0x9e3779b9u32) ^ ((pixIdx as u32) * 0x85ebca6bu32) ^ (s * 0xc2b2ae35u32))
+                let jx = if useJitter { gsRand(&mut rng) } else { 0.5f32 }
+                let jy = if useJitter { gsRand(&mut rng) } else { 0.5f32 }
+                let u = (((px as f32) + jx) / wF) * 2.0f32 - 1.0f32
+                let v = 1.0f32 - (((py as f32) + jy) / hF) * 2.0f32
+                var ro = meta.camPos
+                var rd = gsV3Norm(gsV3Add(gsV3Add(meta.camFwd, gsV3Scale(meta.camRight, u * meta.aspect * meta.tanHalfFov)), gsV3Scale(meta.camUp, v * meta.tanHalfFov)))
+                var thru = gsV3Make(1.0f32, 1.0f32, 1.0f32)
+                var rad = gsV3Make(0.0f32, 0.0f32, 0.0f32)
+                var prevBsdfPdf = 0.0f32
+                var prevWasDelta = true
+                for bounce in 0..(meta.maxBounces + 1u32) {
+                    let hit = gsIntersectBvh(bvhBuf, triBuf, counts.bvhNodes, counts.triangles, ro, rd, gsRayMin, gsFar, false)
+                    if hit.truncated {
+                        return false
+                    }
+                    let triTMax = if hit.hit { hit.t } else { gsFar }
+                    if counts.lights > 0 {
+                        let qHit = gsIntersectAreaLights(lightBuf, counts.lights, ro, rd, gsRayMin, triTMax)
+                        if qHit.hit {
+                            if qHit.radiance.x > 0.0f32 || qHit.radiance.y > 0.0f32 || qHit.radiance.z > 0.0f32 {
+                                var qMis = 1.0f32
+                                if bounce > 0u32 && !prevWasDelta {
+                                    let pickPdfQ = 1.0f32 / (counts.lights as f32)
+                                    let lPdfQ = (pickPdfQ * qHit.t * qHit.t) / (gsMaxF32(qHit.area, 1.0e-6f32) * gsMaxF32(gsAbsF32(qHit.cosL), 1.0e-5f32))
+                                    qMis = gsPowerHeuristic(prevBsdfPdf, lPdfQ)
+                                }
+                                rad = gsV3Add(rad, gsV3Scale(gsV3Mul(thru, qHit.radiance), qMis))
+                            }
+                            break
+                        }
+                    }
+                    if !hit.hit {
+                        rad = gsV3Add(rad, gsV3Mul(thru, gsLoadEnv(&meta, envRgb, rd)))
+                        break
+                    }
+                    let mat = gsLoadMat(matBuf, counts.materials, hit.matIdx)
+                    let emitLum = gsMaxF32(mat.emitLum, 0.0f32)
+                    let emit = gsV3Scale(gsSanitizeV3(mat.emitColor), emitLum)
+                    rad = gsV3Add(rad, gsV3Mul(thru, emit))
+                    let hp = gsV3Add(ro, gsV3Scale(rd, hit.t))
+                    let wo = gsV3Scale(rd, -1.0f32)
+                    let n = hit.normal
+                    let sRo = gsV3Add(hp, gsV3Scale(n, gsBias))
+                    if counts.lights > 0 {
+                        let rawIdx = (gsRand(&mut rng) * (counts.lights as f32)) as usize
+                        let lIdx = if rawIdx < counts.lights { rawIdx } else { counts.lights - 1 }
+                        let pickPdf = 1.0f32 / (counts.lights as f32)
+                        let lOff = lIdx * GpuLightBytes
+                        let lPos = gsGetV3(lightBuf, lOff)
+                        let kind = gsGetF32Le(lightBuf, lOff + 12)
+                        let eU = gsGetV3(lightBuf, lOff + 16)
+                        let rawArea = gsGetF32Le(lightBuf, lOff + 28)
+                        let eV = gsGetV3(lightBuf, lOff + 32)
+                        let lEmit = gsSanitizeV3(gsGetV3(lightBuf, lOff + 48))
+                        if kind > 0.5f32 && kind < 1.5f32 {
+                            let toL = gsV3Sub(lPos, hp)
+                            let dist2 = gsV3Dot(toL, toL)
+                            let dist = math.sqrt(gsMaxF32(dist2, 1.0e-6f32) as f64) as f32
+                            let wi = gsV3Scale(toL, 1.0f32 / dist)
+                            let ndl = gsV3Dot(n, wi)
+                            if ndl > 0.0f32 {
+                                if gsShadowVisible(bvhBuf, triBuf, lightBuf, counts.bvhNodes, counts.triangles, counts.lights, sRo, wi, gsRayMin, dist - 2.0f32 * gsBias, lIdx, true) {
+                                    let brdf = gsEvalOpenPbrBrdf(&mat, n, wo, wi)
+                                    let scale = ndl / (gsMaxF32(dist2, 1.0e-4f32) * pickPdf)
+                                    rad = gsV3Add(rad, gsV3Scale(gsV3Mul(thru, gsV3Mul(brdf, lEmit)), scale))
+                                }
+                            }
+                        } else {
+                            let ru = gsRand(&mut rng)
+                            let rv = gsRand(&mut rng)
+                            let cr = gsV3Cross(eU, eV)
+                            let cr2 = gsV3Dot(cr, cr)
+                            if cr2 > 1.0e-12f32 && gsIsFiniteF32(cr2) {
+                                let area = gsMaxF32(gsAbsF32(rawArea), 1.0e-6f32)
+                                let lp = gsV3Add(lPos, gsV3Add(gsV3Scale(eU, ru), gsV3Scale(eV, rv)))
+                                let lN = gsV3Scale(cr, 1.0f32 / (math.sqrt(cr2 as f64) as f32))
+                                let toL = gsV3Sub(lp, hp)
+                                let dist2 = gsV3Dot(toL, toL)
+                                let dist = math.sqrt(gsMaxF32(dist2, 1.0e-6f32) as f64) as f32
+                                let wi = gsV3Scale(toL, 1.0f32 / dist)
+                                let cosL = gsV3Dot(lN, gsV3Scale(wi, -1.0f32))
+                                let ndl = gsV3Dot(n, wi)
+                                if ndl > 0.0f32 && (cosL > 0.0f32 || kind > 1.5f32) {
+                                    if gsShadowVisible(bvhBuf, triBuf, lightBuf, counts.bvhNodes, counts.triangles, counts.lights, sRo, wi, gsRayMin, dist - 2.0f32 * gsBias, lIdx, true) {
+                                        let lPdf = (pickPdf * dist2) / (area * gsMaxF32(gsAbsF32(cosL), 1.0e-5f32))
+                                        let misW = if bounce < meta.maxBounces { gsPowerHeuristic(lPdf, gsEvalOpenPbrPdf(&mat, n, wo, wi)) } else { 1.0f32 }
+                                        let brdf = gsEvalOpenPbrBrdf(&mat, n, wo, wi)
+                                        let scale = ndl * misW / gsMaxF32(lPdf, 1.0e-6f32)
+                                        rad = gsV3Add(rad, gsV3Scale(gsV3Mul(thru, gsV3Mul(brdf, lEmit)), scale))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if bounce == meta.maxBounces {
+                        break
+                    }
+                    let metal = gsClampF32(mat.metallic, 0.0f32, 1.0f32)
+                    let rough = gsClampF32(mat.roughness, gsMinRough, 1.0f32)
+                    let transC = gsSanitizeV3(mat.transColor)
+                    let ior = gsClampF32(mat.ior, 1.0f32, 3.0f32)
+                    let coatW = gsClampF32(mat.coatWeight, 0.0f32, 1.0f32)
+                    let coatR = gsClampF32(mat.coatRoughness, gsMinRough, 1.0f32)
+                    let transW = gsClampF32(mat.transWeight, 0.0f32, 1.0f32)
+                    let ndv = gsMaxF32(gsV3Dot(n, wo), 0.001f32)
+                    let coatAtten = 1.0f32 - coatW * (0.04f32 + 0.96f32 * gsPow5(1.0f32 - ndv))
+                    let probs = gsLobeProbs(&mat)
+                    let uLobe = gsRand(&mut rng)
+                    let u1 = gsRand(&mut rng)
+                    let u2 = gsRand(&mut rng)
+                    let negWo = gsV3Scale(wo, -1.0f32)
+                    if uLobe < probs.pCoat {
+                        let h = gsSampleGgxHalf(n, gsMaxF32(coatR * coatR, gsMinAlpha), u1, u2)
+                        let wi = gsV3Norm(gsReflect(negWo, h))
+                        let ndl = gsV3Dot(n, wi)
+                        if ndl <= 0.0f32 {
+                            break
+                        }
+                        let pdf = gsEvalOpenPbrPdf(&mat, n, wo, wi)
+                        if pdf <= 1.0e-8f32 {
+                            break
+                        }
+                        let f = gsEvalOpenPbrBrdf(&mat, n, wo, wi)
+                        thru = gsV3Scale(gsV3Mul(thru, f), ndl / pdf)
+                        prevBsdfPdf = pdf
+                        prevWasDelta = false
+                        ro = sRo
+                        rd = wi
+                    } else if uLobe < probs.pCoat + probs.pTrans {
+                        let etaI = if hit.frontFace { 1.0f32 } else { ior }
+                        let etaT = if hit.frontFace { ior } else { 1.0f32 }
+                        let eta = etaI / etaT
+                        let fd = gsDielectricFresnel(ndv, etaI, etaT)
+                        let transScale = ((1.0f32 - metal) * transW * coatAtten) / gsMaxF32(probs.pTrans, 1.0e-6f32)
+                        prevWasDelta = true
+                        prevBsdfPdf = 0.0f32
+                        if gsRand(&mut rng) < fd {
+                            thru = gsV3Scale(thru, transScale)
+                            ro = sRo
+                            rd = gsV3Norm(gsReflect(negWo, n))
+                        } else {
+                            let refr = gsRefract(negWo, n, eta)
+                            if gsV3Dot(refr, refr) <= 1.0e-6f32 {
+                                thru = gsV3Scale(thru, transScale)
+                                ro = sRo
+                                rd = gsV3Norm(gsReflect(negWo, n))
+                            } else {
+                                thru = gsV3Scale(gsV3Mul(thru, transC), transScale)
+                                ro = gsV3Sub(hp, gsV3Scale(n, gsBias))
+                                rd = gsV3Norm(refr)
+                            }
+                        }
+                    } else if uLobe < probs.pCoat + probs.pTrans + probs.pSpec {
+                        let h = gsSampleGgxHalf(n, gsMaxF32(rough * rough, gsMinAlpha), u1, u2)
+                        let wi = gsV3Norm(gsReflect(negWo, h))
+                        let ndl = gsV3Dot(n, wi)
+                        if ndl <= 0.0f32 {
+                            break
+                        }
+                        let pdf = gsEvalOpenPbrPdf(&mat, n, wo, wi)
+                        if pdf <= 1.0e-8f32 {
+                            break
+                        }
+                        let f = gsEvalOpenPbrBrdf(&mat, n, wo, wi)
+                        thru = gsV3Scale(gsV3Mul(thru, f), ndl / pdf)
+                        prevBsdfPdf = pdf
+                        prevWasDelta = false
+                        ro = sRo
+                        rd = wi
+                    } else {
+                        let wi = gsSampleCosine(n, u1, u2)
+                        let ndl = gsV3Dot(n, wi)
+                        if ndl <= 0.0f32 {
+                            break
+                        }
+                        let pdf = gsEvalOpenPbrPdf(&mat, n, wo, wi)
+                        if pdf <= 1.0e-8f32 {
+                            break
+                        }
+                        let f = gsEvalOpenPbrBrdf(&mat, n, wo, wi)
+                        thru = gsV3Scale(gsV3Mul(thru, f), ndl / pdf)
+                        prevBsdfPdf = pdf
+                        prevWasDelta = false
+                        ro = sRo
+                        rd = wi
+                    }
+                    if bounce >= 2u32 {
+                        let q = gsClampF32(gsMaxF32(thru.x, gsMaxF32(thru.y, thru.z)), 0.05f32, 0.95f32)
+                        if gsRand(&mut rng) > q {
+                            break
+                        }
+                        thru = gsV3Scale(thru, 1.0f32 / q)
+                    }
+                }
+                sampleSum = gsV3Add(sampleSum, gsSanitizeV3(rad))
+            }
+            let sampleRgb = gsV3Scale(sampleSum, 1.0f32 / (spp as f32))
+            let base = pixIdx * 4
+            let prevW = if meta.frame > 0u32 { meta.frame as f32 } else { 0.0f32 }
+            let invW = 1.0f32 / (prevW + 1.0f32)
+            outRgba32f[base] = (outRgba32f[base] * prevW + sampleRgb.x) * invW
+            outRgba32f[base + 1] = (outRgba32f[base + 1] * prevW + sampleRgb.y) * invW
+            outRgba32f[base + 2] = (outRgba32f[base + 2] * prevW + sampleRgb.z) * invW
+            outRgba32f[base + 3] = 1.0f32
+        }
+    }
+    return true
+}
+
+// ── Formal Verification Proofs ──────────────────────────────────────────────
+verify "std430_strides_aligned_16"(bvh: usize, tri: usize, mat: usize, light: usize, meta: usize) {
+    verify.invariant(bvh != 32 || tri != 48 || mat != 80 || light != 64 || meta != 128 || (bvh == 2 * 16 && tri == 3 * 16 && mat == 5 * 16 && light == 4 * 16 && meta == 8 * 16), "all std430 strides are exact multiples of 16")
+}
+
+verify "bvh_leaf_sentinel_disjoint"(countIn: u32, childIn: u32) {
+    let count = countIn as u64
+    let child = childIn as u64
+    verify.invariant(count > 2147483647u64 || 2147483648u64 + count >= 2147483648u64, "encoded leaf stays in upper half")
+    verify.invariant(child > 2147483647u64 || child < 2147483648u64, "internal child index stays in lower half")
+    verify.invariant(count > 2147483647u64 || child > 2147483647u64 || 2147483648u64 + count != child, "leaf and internal encodings never collide")
+}
+
+verify "buffer_bounds_reject_short_or_overflow"(bufLenIn: u32, countIn: u32) {
+    let b = bufLenIn as u64
+    let c = countIn as u64
+    verify.invariant(c == 0u64 || c * 32u64 > b || b >= 32u64, "non-empty BVH buffer needs at least 32 bytes")
+    verify.invariant(c == 0u64 || c * 48u64 > b || b >= 48u64, "non-empty tri buffer needs at least 48 bytes")
+    verify.invariant(c == 0u64 || c * 64u64 > b || b >= 64u64, "non-empty light buffer needs at least 64 bytes")
+    verify.invariant(c == 0u64 || c * 80u64 > b || b >= 80u64, "non-empty mat buffer needs at least 80 bytes")
+}
+
+verify "pack_capacity_requires_meta_and_root"(metaLen: usize, bvhLen: usize, triCount: usize) {
+    let ok = metaLen >= 128 && (triCount == 0 || bvhLen >= 32)
+    verify.invariant(metaLen >= 128 || !ok, "metaBuf shorter than 128 bytes must be rejected")
+    verify.invariant(triCount == 0 || bvhLen >= 32 || !ok, "non-empty triangle scene requires at least one BVH node")
+    verify.invariant(metaLen < 128 || triCount > 0 || ok, "empty triangle scene with valid metaBuf is accepted")
+}

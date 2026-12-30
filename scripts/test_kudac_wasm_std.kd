@@ -1,0 +1,402 @@
+#!/usr/bin/env -S kuda run
+
+// Regression tests for single-file and directory freestanding wasm32 linking
+// of std.text and pure std.json writer/scanner helpers, verified in Node.
+var outBuf: [65536]u8
+
+var outLen: usize
+
+var passed: usize
+
+var failed: usize
+
+func runCmd(bin: str, args: []str) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, b"", outBuf, &mut outLen, 60000)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func save(path: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(path)
+    let fd = fs.open_rw(path)
+    if fd.err != 0 {
+        return false
+    }
+    let w = fs.pwrite(fd.val, 0, data.bytes())
+    fs.close(fd.val)
+    return w.err == 0 && w.val == data.len
+}
+
+func check(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}: [{}]", what, outText())
+}
+
+func makePath(root: str, mut dst: []mut u8, name: str) -> str {
+    var k: usize = 0
+    for i in 0..root.len {
+        dst[k] = root[i]
+        k += 1
+    }
+    dst[k] = 47u8
+    k += 1
+    for i in 0..name.len {
+        dst[k] = name[i]
+        k += 1
+    }
+    return dst[0..k].as_str()
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_wasm_std path-to-compiler")
+        return 2
+    }
+    let compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-wasm-std.XXXXXXXX"]
+    if runCmd("/usr/bin/mktemp", mk) != 0 || outLen < 2 {
+        eprintln("FAIL mktemp")
+        return 1
+    }
+    let dir = str.slice(outText(), 0, outLen - 1)
+    var dirCopy: [256]u8
+    for i in 0..dir.len {
+        dirCopy[i] = dir[i]
+    }
+    let root = dirCopy[0..dir.len].as_str()
+    var pathA: [320]u8
+    var pathB: [320]u8
+    var pathC: [320]u8
+    // 1. Single-file std.text build and exact byte-level checks in Node.
+    let textSrc = makePath(root, pathA, "std_text.kd")
+    let textWasm = makePath(root, pathB, "std_text.wasm")
+    let textCode = """
+        pkg wasmtext
+        import std.text
+
+        @export("put_at")
+        func put_at(x: i32) -> i32 {
+            var buf: [64]u8
+            let n = text.Put(buf[..], 0, b"hello")
+            if !text.Equal(buf[0..n], b"hello") {
+                return -1
+            }
+            return (n as i32) + x
+        }
+
+        @export("put_byte")
+        func put_byte(idx: i32) -> i32 {
+            var buf: [64]u8
+            var n = text.Put(buf[..], 0, b"hello")
+            n = text.Put(buf[..], n, b"-world")
+            let trimmed = text.TrimAscii(b" \\t\\r\\nhello-world\\r\\n ")
+            if !text.Equal(buf[0..n], trimmed) {
+                return -1
+            }
+            if idx < 0 || (idx as usize) >= n {
+                return -2
+            }
+            return buf[idx as usize] as i32
+        }
+
+        @export("fmt_i64_byte")
+        func fmt_i64_byte(val: i32, idx: i32) -> i32 {
+            var buf: [64]u8
+            let n = text.FmtI64(val as i64, buf[..])
+            if idx < 0 {
+                return n as i32
+            }
+            if (idx as usize) >= n {
+                return -1
+            }
+            return buf[idx as usize] as i32
+        }
+
+        @export("fmt_u64_hex_byte")
+        func fmt_u64_hex_byte(val: u32, idx: i32) -> i32 {
+            var buf: [64]u8
+            let n = text.FmtHexU64(val as u64, buf[..])
+            if idx < 0 {
+                return n as i32
+            }
+            if (idx as usize) >= n {
+                return -1
+            }
+            return buf[idx as usize] as i32
+        }
+
+        @export("check_ws")
+        func check_ws(b: i32) -> i32 {
+            if text.IsAsciiWs(b as u8) {
+                return 1
+            }
+            return 0
+        }
+    """
+    check("write std_text.kd", save(textSrc, textCode))
+    let buildText: [4]str = ["build", "--target=wasm32", textSrc, textWasm]
+    check("wasm32 builds single-file std.text", runCmd(compiler, buildText) == 0)
+    let textNodeJs = """
+        const fs = require("fs");
+        const bytes = fs.readFileSync(process.argv[1]);
+        const mod = new WebAssembly.Module(bytes);
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const readStr = (fn, arg) => {
+            const n = fn(arg, -1);
+            if (n < 0) throw new Error("bad len " + n);
+            let s = "";
+            for (let i = 0; i < n; i++) s += String.fromCharCode(fn(arg, i));
+            return s;
+        };
+        if (e.put_at(7) !== 12) process.exit(2);
+        let hw = "";
+        for (let i = 0; i < 11; i++) hw += String.fromCharCode(e.put_byte(i));
+        if (hw !== "hello-world") {
+            console.error("hw mismatch:", hw);
+            process.exit(3);
+        }
+        if (readStr(e.fmt_i64_byte, -42) !== "-42") process.exit(4);
+        if (readStr(e.fmt_i64_byte, 0) !== "0") process.exit(5);
+        if (readStr(e.fmt_i64_byte, 12345) !== "12345") process.exit(6);
+        if (readStr(e.fmt_u64_hex_byte, 0xdead) !== "dead") process.exit(7);
+        if (e.check_ws(32) !== 1 || e.check_ws(9) !== 1 || e.check_ws(10) !== 1 || e.check_ws(13) !== 1 || e.check_ws(65) !== 0) process.exit(8);
+    """
+    let runTextNode: [4]str = ["node", "-e", textNodeJs, textWasm]
+    check("wasm32 std.text runs with exact bytes and zero imports in Node", runCmd("/usr/bin/env", runTextNode) == 0)
+    // 2. Single-file pure std.json writer + SkipWs build and exact byte checks.
+    let jsonSrc = makePath(root, pathA, "std_json.kd")
+    let jsonWasm = makePath(root, pathB, "std_json.wasm")
+    let jsonCode = """
+        pkg wasmjson
+        import std.json
+        import std.text
+
+        @export("arr_byte")
+        func arr_byte(a: i32, b: u32, flag: i32, idx: i32) -> i32 {
+            var buf: [128]u8
+            var w = json.JsonInit(buf.len)
+            json.ArrBegin(&mut w, buf[..])
+            json.I64Val(&mut w, buf[..], a as i64)
+            json.U64Val(&mut w, buf[..], b as u64)
+            json.BoolVal(&mut w, buf[..], flag != 0)
+            json.NullVal(&mut w, buf[..])
+            json.ArrEnd(&mut w, buf[..])
+            if w.overflow || w.bad {
+                return -1
+            }
+            if idx < 0 {
+                return w.pos as i32
+            }
+            if (idx as usize) >= w.pos {
+                return -2
+            }
+            return buf[idx as usize] as i32
+        }
+
+        @export("empty_containers")
+        func empty_containers() -> i32 {
+            var buf: [32]u8
+            var w1 = json.JsonInit(buf.len)
+            json.ObjBegin(&mut w1, buf[..])
+            json.ObjEnd(&mut w1, buf[..])
+            if !text.Equal(buf[0..w1.pos], b"{}") {
+                return -1
+            }
+            var w2 = json.JsonInit(buf.len)
+            json.ArrBegin(&mut w2, buf[..])
+            json.ArrEnd(&mut w2, buf[..])
+            if !text.Equal(buf[0..w2.pos], b"[]") {
+                return -2
+            }
+            return (w1.pos + w2.pos) as i32
+        }
+
+        @export("skip_ws")
+        func skip_ws() -> i32 {
+            return json.SkipWs(b" \\t\\r\\n  [1]", 0) as i32
+        }
+    """
+    check("write std_json.kd", save(jsonSrc, jsonCode))
+    let buildJson: [4]str = ["build", "--target=wasm32", jsonSrc, jsonWasm]
+    check("wasm32 builds single-file std.json writer", runCmd(compiler, buildJson) == 0)
+    let jsonNodeJs = """
+        const fs = require("fs");
+        const bytes = fs.readFileSync(process.argv[1]);
+        const mod = new WebAssembly.Module(bytes);
+        if (WebAssembly.Module.imports(mod).length !== 0) {
+            console.error("unexpected imports:", WebAssembly.Module.imports(mod));
+            process.exit(1);
+        }
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const readArr = (a, b, flag) => {
+            const n = e.arr_byte(a, b, flag, -1);
+            if (n < 0) throw new Error("bad len " + n);
+            let s = "";
+            for (let i = 0; i < n; i++) s += String.fromCharCode(e.arr_byte(a, b, flag, i));
+            return s;
+        };
+        const got1 = readArr(-123, 456, 1);
+        if (got1 !== "[-123,456,true,null]") {
+            console.error("got1:", got1);
+            process.exit(2);
+        }
+        const got2 = readArr(0, 99, 0);
+        if (got2 !== "[0,99,false,null]") {
+            console.error("got2:", got2);
+            process.exit(3);
+        }
+        if (e.empty_containers() !== 4) process.exit(4);
+        if (e.skip_ws() !== 6) process.exit(5);
+    """
+    let runJsonNode: [4]str = ["node", "-e", jsonNodeJs, jsonWasm]
+    check("wasm32 std.json writer runs with exact bytes and zero imports in Node", runCmd("/usr/bin/env", runJsonNode) == 0)
+    // 3. Directory build with both std.text and std.json links identically.
+    let pkgDir = makePath(root, pathC, "pkgstd")
+    check("mkdir pkgstd", fs.mkdir_all(pkgDir).err == 0)
+    let dirSrc = makePath(pkgDir, pathA, "lib.kd")
+    let dirWasm = makePath(root, pathB, "pkgstd.wasm")
+    check("write pkgstd/lib.kd", save(dirSrc, jsonCode))
+    let buildDir: [4]str = ["build", "--target=wasm32", pkgDir, dirWasm]
+    check("wasm32 builds directory std.json+std.text", runCmd(compiler, buildDir) == 0)
+    let runDirNode: [4]str = ["node", "-e", jsonNodeJs, dirWasm]
+    check("wasm32 directory std.json+std.text matches in Node", runCmd("/usr/bin/env", runDirNode) == 0)
+    // 4. Single-file wasm32 still refuses host packages via trusted-package check (not KD2050).
+    let badSrc = makePath(root, pathA, "bad_host.kd")
+    let badWasm = makePath(root, pathB, "bad_host.wasm")
+    let badCode = """
+        pkg badhost
+        import std.http
+
+        @export("ok")
+        func ok() -> i32 {
+            return http.ParseMethod(b"GET") as i32
+        }
+    """
+    check("write bad_host.kd", save(badSrc, badCode))
+    let buildBad: [4]str = ["build", "--target=wasm32", badSrc, badWasm]
+    let badRc = runCmd(compiler, buildBad)
+    check("wasm32 single-file refuses host package with trusted-package error", badRc != 0 && str.contains(outText(), "cannot link trusted package import") && !str.contains(outText(), "KD2050"))
+    // 5. Package-less kernel containing "import" in comments, byte literal, identifier, and export name stays on direct driver.
+    let noPkgSrc = makePath(root, pathA, "no_pkg_import_word.kd")
+    let noPkgWasm = makePath(root, pathB, "no_pkg_import_word.wasm")
+    let noPkgCode = """
+        // pkg main
+        // import std.text
+        /* import std.json */
+        func import_helper(x: i32) -> i32 {
+            let b = b"import std.fs"
+            return x + (b.len as i32)
+        }
+
+        @export("import")
+        func run_import(x: i32) -> i32 {
+            return import_helper(x)
+        }
+    """
+    check("write no_pkg_import_word.kd", save(noPkgSrc, noPkgCode))
+    let buildNoPkg: [4]str = ["build", "--target=wasm32", noPkgSrc, noPkgWasm]
+    check("wasm32 builds package-less kernel with import word in comments/bytes/export", runCmd(compiler, buildNoPkg) == 0)
+    let noPkgNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.import(1) !== 14) process.exit(2);
+    """
+    let runNoPkgNode: [4]str = ["node", "-e", noPkgNodeJs, noPkgWasm]
+    check("wasm32 package-less kernel with import word runs in Node", runCmd("/usr/bin/env", runNoPkgNode) == 0)
+    // 6. Single-file pkg main with @export and std.text (no func main()).
+    let mainExportSrc = makePath(root, pathA, "main_export_text.kd")
+    let mainExportWasm = makePath(root, pathB, "main_export_text.wasm")
+    let mainExportCode = """
+        pkg main
+        import std.text
+
+        @export("put_at")
+        func put_at(x: i32) -> i32 {
+            var buf: [32]u8
+            let n = text.Put(buf[..], 0, b"hi")
+            if !text.Equal(buf[0..n], b"hi") {
+                return -1
+            }
+            return (n as i32) + x
+        }
+    """
+    check("write main_export_text.kd", save(mainExportSrc, mainExportCode))
+    let buildMainExport: [4]str = ["build", "--target=wasm32", mainExportSrc, mainExportWasm]
+    check("wasm32 builds pkg main with @export and std.text (no main)", runCmd(compiler, buildMainExport) == 0)
+    let mainTextNodeJs = """
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        if (e.put_at(5) !== 7) process.exit(2);
+    """
+    let runMainExportNode: [4]str = ["node", "-e", mainTextNodeJs, mainExportWasm]
+    check("wasm32 pkg main @export+std.text runs in Node", runCmd("/usr/bin/env", runMainExportNode) == 0)
+    // 7. Single-file pkg main with func main() and @export using std.text.
+    let mainFnSrc = makePath(root, pathA, "main_fn_text.kd")
+    let mainFnWasm = makePath(root, pathB, "main_fn_text.wasm")
+    let mainFnCode = """
+        pkg main
+        import std.text
+
+        @export("put_at")
+        func put_at(x: i32) -> i32 {
+            var buf: [32]u8
+            let n = text.Put(buf[..], 0, b"ok")
+            if !text.Equal(buf[0..n], b"ok") {
+                return -1
+            }
+            return (n as i32) + x
+        }
+
+        func main() {
+            let _ = put_at(0)
+        }
+    """
+    check("write main_fn_text.kd", save(mainFnSrc, mainFnCode))
+    let buildMainFn: [4]str = ["build", "--target=wasm32", mainFnSrc, mainFnWasm]
+    check("wasm32 builds pkg main with func main() and std.text", runCmd(compiler, buildMainFn) == 0)
+    let runMainFnNode: [4]str = ["node", "-e", mainTextNodeJs, mainFnWasm]
+    check("wasm32 pkg main func main()+std.text runs in Node", runCmd("/usr/bin/env", runMainFnNode) == 0)
+    // 8. Selective imports remain explicitly unsupported on wasm32.
+    let selSrc = makePath(root, pathA, "sel_import.kd")
+    let selWasm = makePath(root, pathB, "sel_import.wasm")
+    let selCode = """
+        pkg selwasm
+        import std.json.{SkipWs}
+
+        @export("skip")
+        func skip() -> i32 {
+            return SkipWs(b"  1", 0) as i32
+        }
+    """
+    check("write sel_import.kd", save(selSrc, selCode))
+    let buildSel: [4]str = ["build", "--target=wasm32", selSrc, selWasm]
+    let selRc = runCmd(compiler, buildSel)
+    check("wasm32 reports unsupported selective import cleanly", selRc != 0 && str.contains(outText(), "does not support selective imports"))
+    let rmArgs: [3]str = ["-rf", "--", root]
+    let _ = runCmd("/bin/rm", rmArgs)
+    println("wasm_std: {} passed, {} failed", passed, failed)
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}
