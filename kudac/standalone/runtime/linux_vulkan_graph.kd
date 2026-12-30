@@ -28,6 +28,7 @@ const (
     VKG_BUF_TRANSFER_SRC: u32 = 0x02u32
     VKG_BUF_TRANSFER_DST: u32 = 0x04u32
     VKG_BUF_HOST_VISIBLE: u32 = 0x08u32
+    VKG_BUF_DEV_USAGE_MASK: u32 = 0x07u32
     VKG_BUF_USAGE_MASK: u32 = 0x0fu32
     VKG_IMG_COLOR: u32 = 0x01u32
     VKG_IMG_DEPTH: u32 = 0x02u32
@@ -35,6 +36,7 @@ const (
     VKG_IMG_TRANSFER_DST: u32 = 0x08u32
     VKG_IMG_SAMPLED: u32 = 0x10u32
     VKG_IMG_STORAGE: u32 = 0x20u32
+    VKG_IMG_VIEW_USAGE_MASK: u32 = 0x33u32
     VKG_IMG_USAGE_MASK: u32 = 0x3fu32
     VKG_ACC_SHADER_READ: u32 = 0x01u32
     VKG_ACC_SHADER_WRITE: u32 = 0x02u32
@@ -42,6 +44,16 @@ const (
     VKG_ACC_TRANSFER_READ: u32 = 0x08u32
     VKG_ACC_TRANSFER_WRITE: u32 = 0x10u32
     VKG_ACC_MASK: u32 = 0x1fu32
+    VKG_ERROR_DEVICE_LOST: i32 = -4
+    // VkPhysicalDeviceProperties.limits LP64 byte offsets (vulkan_core.h).
+    VKG_PROP_OFF_MAX_IMAGE_DIMENSION_2D: usize = 300
+    VKG_PROP_OFF_MAX_STORAGE_BUFFER_RANGE: usize = 324
+    VKG_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS: usize = 372
+    VKG_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X: usize = 516
+    VKG_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_Y: usize = 520
+    VKG_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_Z: usize = 524
+    VKG_PROP_OFF_MAX_FRAMEBUFFER_WIDTH: usize = 660
+    VKG_PROP_OFF_MAX_FRAMEBUFFER_HEIGHT: usize = 664
 )
 
 struct VkGraphBuf {
@@ -245,7 +257,7 @@ func vkgDecodeKfg4(words: []u32, data: []u8, out: &mut VkGraphDesc) -> bool {
         let stride = words[at + 4]
         let flags = words[at + 5]
         at += VKG_BUF_WORDS
-        if size == 0u64 || usage == 0u32 || (usage & (~VKG_BUF_USAGE_MASK)) != 0u32 || flags != 0u32 {
+        if size == 0u64 || usage == 0u32 || (usage & (~VKG_BUF_USAGE_MASK)) != 0u32 || (usage & VKG_BUF_DEV_USAGE_MASK) == 0u32 || flags != 0u32 {
             return false
         }
         if stride != 0u32 && (size % (stride as u64)) != 0u64 {
@@ -375,6 +387,9 @@ func vkgDecodeKfg4(words: []u32, data: []u8, out: &mut VkGraphDesc) -> bool {
             if (usedSlots & mask) != 0u32 {
                 return false
             }
+            if (out.buffers[bIdx as usize].usage & VKG_BUF_STORAGE) == 0u32 {
+                return false
+            }
             usedSlots |= mask
             pass.bindings[b] = VkGraphBinding.{ slot: slot, bufferIdx: bIdx }
         }
@@ -393,6 +408,10 @@ func vkgDecodeKfg4(words: []u32, data: []u8, out: &mut VkGraphDesc) -> bool {
                 }
             } else if bKind == 1u32 {
                 if (target as usize) >= imgCount {
+                    return false
+                }
+                let imgUsage = out.images[target as usize].usage
+                if !vkgImageBarrierAccessValid(imgUsage, srcAcc, false) || !vkgImageBarrierAccessValid(imgUsage, dstAcc, true) {
                     return false
                 }
             } else {
@@ -423,6 +442,11 @@ func vkgDecodeKfg4(words: []u32, data: []u8, out: &mut VkGraphDesc) -> bool {
                 let ci = pass.colorImages[c] as usize
                 if ci >= imgCount {
                     return false
+                }
+                for prev in 0..c {
+                    if pass.colorImages[prev] == pass.colorImages[c] {
+                        return false
+                    }
                 }
                 let img = &out.images[ci]
                 if img.format < 1u32 || img.format > 4u32 || (img.usage & VKG_IMG_COLOR) == 0u32 {
@@ -532,7 +556,71 @@ func vkgMapStage(acc: u32, isSrc: bool) -> u32 {
     return s
 }
 
-func vkgLayoutForAccess(acc: u32, cur: u32) -> u32 {
+func vkgAccessHasWrite(acc: u32) -> bool {
+    let writeMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+    return (acc & writeMask) != 0u32
+}
+
+func vkgImageBarrierAccessValid(usage: u32, acc: u32, isDst: bool) -> bool {
+    if (acc & VKG_ACC_COLOR_WRITE) != 0u32 && (usage & VKG_IMG_COLOR) == 0u32 {
+        return false
+    }
+    if (acc & VKG_ACC_TRANSFER_READ) != 0u32 && (usage & VKG_IMG_TRANSFER_SRC) == 0u32 {
+        return false
+    }
+    if (acc & VKG_ACC_TRANSFER_WRITE) != 0u32 && (usage & VKG_IMG_TRANSFER_DST) == 0u32 {
+        return false
+    }
+    if (acc & VKG_ACC_SHADER_WRITE) != 0u32 && (usage & VKG_IMG_STORAGE) == 0u32 {
+        return false
+    }
+    if (acc & VKG_ACC_SHADER_READ) != 0u32 && (usage & (VKG_IMG_SAMPLED | VKG_IMG_STORAGE)) == 0u32 {
+        return false
+    }
+    if isDst {
+        var layoutGroups: u32 = 0u32
+        if (acc & VKG_ACC_COLOR_WRITE) != 0u32 {
+            layoutGroups += 1u32
+        }
+        if (acc & VKG_ACC_TRANSFER_READ) != 0u32 {
+            layoutGroups += 1u32
+        }
+        if (acc & VKG_ACC_TRANSFER_WRITE) != 0u32 {
+            layoutGroups += 1u32
+        }
+        if (acc & (VKG_ACC_SHADER_READ | VKG_ACC_SHADER_WRITE)) != 0u32 {
+            layoutGroups += 1u32
+        }
+        if layoutGroups > 1u32 {
+            return false
+        }
+    }
+    return true
+}
+
+func vkgImageLayoutAllowed(usage: u32, layout: u32) -> bool {
+    if layout == VK_IMAGE_LAYOUT_UNDEFINED || layout == VK_IMAGE_LAYOUT_GENERAL {
+        return true
+    }
+    if layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL {
+        return (usage & VKG_IMG_COLOR) != 0u32
+    }
+    if layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+        return (usage & VKG_IMG_DEPTH) != 0u32
+    }
+    if layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+        return (usage & VKG_IMG_TRANSFER_SRC) != 0u32
+    }
+    if layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
+        return (usage & VKG_IMG_TRANSFER_DST) != 0u32
+    }
+    if layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+        return (usage & VKG_IMG_SAMPLED) != 0u32
+    }
+    return false
+}
+
+func vkgLayoutForAccess(acc: u32, imgUsage: u32, cur: u32) -> u32 {
     if (acc & VKG_ACC_COLOR_WRITE) != 0u32 {
         return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
     }
@@ -542,11 +630,17 @@ func vkgLayoutForAccess(acc: u32, cur: u32) -> u32 {
     if (acc & VKG_ACC_TRANSFER_WRITE) != 0u32 {
         return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
     }
-    if (acc & VKG_ACC_SHADER_READ) != 0u32 {
-        return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-    }
     if (acc & VKG_ACC_SHADER_WRITE) != 0u32 {
         return VK_IMAGE_LAYOUT_GENERAL
+    }
+    if (acc & VKG_ACC_SHADER_READ) != 0u32 {
+        if (imgUsage & VKG_IMG_SAMPLED) != 0u32 {
+            return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        }
+        if (imgUsage & VKG_IMG_STORAGE) != 0u32 {
+            return VK_IMAGE_LAYOUT_GENERAL
+        }
+        return cur
     }
     return cur
 }
@@ -591,19 +685,24 @@ func vkgCopyEntry(data: []u8, off: u32, length: u32, mut dst: []mut u8) -> usize
     return (&dst[0]) as usize
 }
 
-func vkgTransitionImage(procs: &VkProcs, cmdBuf: usize, st: &mut VkGraphState, g: &VkGraphDesc, imgIdx: usize, newLayout: u32, dstStage: u32, dstAccess: u32) {
+func vkgTransitionImageWithSrc(procs: &VkProcs, cmdBuf: usize, st: &mut VkGraphState, g: &VkGraphDesc, imgIdx: usize, newLayout: u32, extraSrcStage: u32, extraSrcAccess: u32, dstStage: u32, dstAccess: u32) {
     let oldLayout = st.imgLayouts[imgIdx]
-    if oldLayout == newLayout && st.imgAccess[imgIdx] == dstAccess {
-        return
-    }
-    var srcStage = st.imgStages[imgIdx]
+    let trackedSrcAccess = st.imgAccess[imgIdx]
+    let srcAccess = trackedSrcAccess | extraSrcAccess
+    var srcStage = st.imgStages[imgIdx] | extraSrcStage
     if srcStage == 0u32 {
         srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+    }
+    // Preserve write dependencies across repeated passes: never suppress a
+    // barrier when prior tracked state or explicit srcAccess performed writes.
+    let hasWrite = vkgAccessHasWrite(srcAccess)
+    if oldLayout == newLayout && !hasWrite && trackedSrcAccess == dstAccess && extraSrcAccess == 0u32 {
+        return
     }
     var bar: [72]u8
     vkZero(bar[..])
     vkPutU32(bar[..], 0, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
-    vkPutU32(bar[..], 16, st.imgAccess[imgIdx])
+    vkPutU32(bar[..], 16, srcAccess)
     vkPutU32(bar[..], 20, dstAccess)
     vkPutU32(bar[..], 24, oldLayout)
     vkPutU32(bar[..], 28, newLayout)
@@ -619,6 +718,10 @@ func vkgTransitionImage(procs: &VkProcs, cmdBuf: usize, st: &mut VkGraphState, g
     st.imgLayouts[imgIdx] = newLayout
     st.imgStages[imgIdx] = dstStage
     st.imgAccess[imgIdx] = dstAccess
+}
+
+func vkgTransitionImage(procs: &VkProcs, cmdBuf: usize, st: &mut VkGraphState, g: &VkGraphDesc, imgIdx: usize, newLayout: u32, dstStage: u32, dstAccess: u32) {
+    vkgTransitionImageWithSrc(procs, cmdBuf, st, g, imgIdx, newLayout, 0u32, 0u32, dstStage, dstAccess)
 }
 
 func vkgDestroyState(procs: &VkProcs, device: usize, st: &VkGraphState, g: &VkGraphDesc) {
@@ -684,6 +787,9 @@ func vkgCreateGraphBuffer(procs: &VkProcs, device: usize, memProps: []u8, desc: 
     }
     if (desc.usage & VKG_BUF_TRANSFER_DST) != 0u32 {
         vkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    }
+    if vkUsage == 0u32 {
+        return false
     }
     var bci: [56]u8
     vkZero(bci[..])
@@ -770,6 +876,9 @@ func vkgCreateGraphImage(procs: &VkProcs, device: usize, memProps: []u8, desc: &
     if (desc.usage & VKG_IMG_STORAGE) != 0u32 {
         vkUsage |= VK_IMAGE_USAGE_STORAGE_BIT
     }
+    if vkUsage == 0u32 {
+        return false
+    }
     var ici: [88]u8
     vkZero(ici[..])
     vkPutU32(ici[..], 0, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
@@ -817,6 +926,11 @@ func vkgCreateGraphImage(procs: &VkProcs, device: usize, memProps: []u8, desc: &
     * outMem = mem
     if vkCall4(procs.bindImageMemory, device, img, mem, 0) as i32 != VK_SUCCESS {
         return false
+    }
+    // Skip VkImageView creation for transfer-only images (invalid per Vulkan spec).
+    if (desc.usage & VKG_IMG_VIEW_USAGE_MASK) == 0u32 {
+        * outView = 0
+        return true
     }
     var ivci: [80]u8
     vkZero(ivci[..])
@@ -993,8 +1107,11 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
     if instance == 0 {
         return 3
     }
+    // Guards teardown: stays true until queueSubmit succeeds; restored to true
+    // only after queueWaitIdle returns VK_SUCCESS or VK_ERROR_DEVICE_LOST.
+    var canDestroy = true
     defer {
-        if procs.destroyInstance != 0 {
+        if canDestroy && procs.destroyInstance != 0 {
             vkCall2(procs.destroyInstance, instance, 0)
         }
     }
@@ -1024,6 +1141,14 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
     var chosenPhys: usize = 0
     var chosenQueue: i32 = -1
     var bestScore: i32 = -1
+    var chosenMaxImgDim2D: u32 = 0
+    var chosenMaxStorageRange: u32 = 0
+    var chosenMaxStorageBufs: u32 = 0
+    var chosenMaxGroupsX: u32 = 0
+    var chosenMaxGroupsY: u32 = 0
+    var chosenMaxGroupsZ: u32 = 0
+    var chosenMaxFbW: u32 = 0
+    var chosenMaxFbH: u32 = 0
     var props: [1024]u8
     for i in 0..devCount {
         let phys = vkGetU64(devs[..], i * 8) as usize
@@ -1041,10 +1166,45 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
             chosenPhys = phys
             chosenQueue = qf
             bestScore = score
+            chosenMaxImgDim2D = vkGetU32(props[..], VKG_PROP_OFF_MAX_IMAGE_DIMENSION_2D)
+            chosenMaxStorageRange = vkGetU32(props[..], VKG_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
+            chosenMaxStorageBufs = vkGetU32(props[..], VKG_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
+            chosenMaxGroupsX = vkGetU32(props[..], VKG_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
+            chosenMaxGroupsY = vkGetU32(props[..], VKG_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_Y)
+            chosenMaxGroupsZ = vkGetU32(props[..], VKG_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_Z)
+            chosenMaxFbW = vkGetU32(props[..], VKG_PROP_OFF_MAX_FRAMEBUFFER_WIDTH)
+            chosenMaxFbH = vkGetU32(props[..], VKG_PROP_OFF_MAX_FRAMEBUFFER_HEIGHT)
         }
     }
     if chosenPhys == 0 || chosenQueue < 0 {
         return 3
+    }
+    // Validate resources and passes against selected physical-device limits.
+    for i in 0..g.bufferCount {
+        if (g.buffers[i].usage & VKG_BUF_STORAGE) != 0u32 && g.buffers[i].size > (chosenMaxStorageRange as u64) {
+            return 1
+        }
+    }
+    for i in 0..g.imageCount {
+        if g.images[i].width > chosenMaxImgDim2D || g.images[i].height > chosenMaxImgDim2D {
+            return 1
+        }
+    }
+    for p in 0..g.passCount {
+        let pass = &g.passes[p]
+        if pass.bindingCount > chosenMaxStorageBufs {
+            return 1
+        }
+        if pass.kind == 1u32 {
+            if pass.groupX > chosenMaxGroupsX || pass.groupY > chosenMaxGroupsY || pass.groupZ > chosenMaxGroupsZ {
+                return 1
+            }
+        } else if pass.kind == 2u32 {
+            let ci0 = pass.colorImages[0] as usize
+            if g.images[ci0].width > chosenMaxFbW || g.images[ci0].height > chosenMaxFbH {
+                return 1
+            }
+        }
     }
     var memProps: [1024]u8
     vkZero(memProps[..])
@@ -1070,10 +1230,15 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
     if device == 0 {
         return 3
     }
-    if !vkLoadDeviceProcs(device, &mut procs) || !vkLoadGraphProcs(device, &mut procs) {
+    let devProcsLoaded = vkLoadDeviceProcs(device, &mut procs) && vkLoadGraphProcs(device, &mut procs)
+    defer {
+        if canDestroy && procs.destroyDevice != 0 {
+            vkCall2(procs.destroyDevice, device, 0)
+        }
+    }
+    if !devProcsLoaded {
         return 3
     }
-    defer vkCall2(procs.destroyDevice, device, 0)
     vkZero(handle[..])
     vkCall4(procs.getDeviceQueue, device, chosenQueue as usize, 0, (&handle[0]) as usize)
     let queue = vkGetU64(handle[..], 0) as usize
@@ -1081,7 +1246,11 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
         return 3
     }
     var st: VkGraphState
-    defer vkgDestroyState(&procs, device, &st, &g)
+    defer {
+        if canDestroy {
+            vkgDestroyState(&procs, device, &st, &g)
+        }
+    }
     // Allocate buffers.
     for i in 0..g.bufferCount {
         if !vkgCreateGraphBuffer(&procs, device, memProps[..], &g.buffers[i], inputs, &mut st.bufHandles[i], &mut st.bufMems[i], &mut st.bufMaps[i]) {
@@ -1097,16 +1266,33 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
         st.imgStages[i] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
         st.imgAccess[i] = 0u32
     }
-    // Create SPIR-V shader modules.
+    // Create SPIR-V shader modules, ensuring pCode is 4-byte aligned.
     for i in 0..g.shaderCount {
         let sh = &g.shaders[i]
+        var codePtr = (&data[sh.codeOff as usize]) as usize
+        var alignedSpvAddr: usize = 0
+        let codeLen = sh.codeLen as usize
+        if (codePtr & 3) != 0 {
+            // mmap anonymous returns a page-aligned (4096-byte aligned) mapping.
+            let addr = sys(9, 0, codeLen, 3, 0x22, VK_WHOLE_SIZE as usize, 0)
+            if addr < 0 {
+                return 4
+            }
+            alignedSpvAddr = addr as usize
+            let _spvCopied = tryForwardCopy(alignedSpvAddr, codePtr, codeLen)
+            codePtr = alignedSpvAddr
+        }
         var smci: [40]u8
         vkZero(smci[..])
         vkPutU32(smci[..], 0, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
         vkPutU64(smci[..], 24, sh.codeLen as u64)
-        vkPutU64(smci[..], 32, ((&data[sh.codeOff as usize]) as usize) as u64)
+        vkPutU64(smci[..], 32, codePtr as u64)
         vkZero(handle[..])
-        if vkCall4(procs.createShaderModule, device, (&smci[0]) as usize, 0, (&handle[0]) as usize) as i32 != VK_SUCCESS {
+        let rcShader = vkCall4(procs.createShaderModule, device, (&smci[0]) as usize, 0, (&handle[0]) as usize) as i32
+        if alignedSpvAddr != 0 {
+            sys(11, alignedSpvAddr, codeLen, 0, 0, 0, 0)
+        }
+        if rcShader != VK_SUCCESS {
             return 4
         }
         st.shModules[i] = vkGetU64(handle[..], 0) as usize
@@ -1162,8 +1348,16 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
                 vkCall10(procs.cmdPipelineBarrier, cmdBuf, srcStage as usize, dstStage as usize, 0, 1, (&mbar[0]) as usize, 0, 0, 0, 0)
             } else {
                 let ti = b.targetIdx as usize
-                let newLayout = vkgLayoutForAccess(b.dstAccess, st.imgLayouts[ti])
-                vkgTransitionImage(&procs, cmdBuf, &mut st, &g, ti, newLayout, dstStage, dstAcc)
+                let newLayout = vkgLayoutForAccess(b.dstAccess, g.images[ti].usage, st.imgLayouts[ti])
+                if !vkgImageLayoutAllowed(g.images[ti].usage, newLayout) {
+                    return 1
+                }
+                let extraSrcStage = if b.srcAccess != 0u32 {
+                    srcStage
+                } else {
+                    0u32
+                }
+                vkgTransitionImageWithSrc(&procs, cmdBuf, &mut st, &g, ti, newLayout, extraSrcStage, srcAcc, dstStage, dstAcc)
             }
         }
         if pass.kind == 1u32 {
@@ -1200,9 +1394,16 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
             let firstImg = pass.colorImages[0] as usize
             let width = g.images[firstImg].width
             let height = g.images[firstImg].height
+            let vkLoad = vkgMapLoadOp(pass.loadOp)
+            var renderDstAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+            var depSrcAccess: u32 = 0u32
+            if pass.loadOp == 1u32 {
+                renderDstAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                depSrcAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+            }
             for c in 0..cc {
                 let ci = pass.colorImages[c] as usize
-                vkgTransitionImage(&procs, cmdBuf, &mut st, &g, ci, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                vkgTransitionImage(&procs, cmdBuf, &mut st, &g, ci, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, renderDstAccess)
             }
             let s0 = pass.shader0 as usize
             let s1 = pass.shader1 as usize
@@ -1226,7 +1427,6 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
             vkZero(viewArr[..])
             vkZero(clearVals[..])
             vkZero(blendAtts[..])
-            let vkLoad = vkgMapLoadOp(pass.loadOp)
             for c in 0..cc {
                 let ci = pass.colorImages[c] as usize
                 let dOff = c * 36
@@ -1260,8 +1460,8 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
             vkPutU32(dep[..], 4, 0u32)
             vkPutU32(dep[..], 8, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
             vkPutU32(dep[..], 12, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-            vkPutU32(dep[..], 16, 0u32)
-            vkPutU32(dep[..], 20, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+            vkPutU32(dep[..], 16, depSrcAccess)
+            vkPutU32(dep[..], 20, renderDstAccess)
             var rpci: [64]u8
             vkZero(rpci[..])
             vkPutU32(rpci[..], 0, VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
@@ -1425,7 +1625,14 @@ func gpu_graph_kfg4(words: []u32, data: []u8, inputs: [][]u8, mut pixels: []mut 
     if vkCall4(procs.queueSubmit, queue, 1, (&submit[0]) as usize, 0) as i32 != VK_SUCCESS {
         return 8
     }
-    if vkCall1(procs.queueWaitIdle, queue) as i32 != VK_SUCCESS {
+    // Work is now submitted: do not destroy submitted objects, pools, buffers,
+    // images, device, or instance unless completion or device loss is confirmed.
+    canDestroy = false
+    let rcWait = vkCall1(procs.queueWaitIdle, queue) as i32
+    if rcWait == VK_SUCCESS || rcWait == VKG_ERROR_DEVICE_LOST {
+        canDestroy = true
+    }
+    if rcWait != VK_SUCCESS {
         return 8
     }
     if hasCopy && pixels.len > 0 {

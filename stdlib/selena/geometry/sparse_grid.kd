@@ -558,6 +558,25 @@ func svgVoxelAt(g: &SparseGridView, ix: i32, iy: i32, iz: i32) -> f32 {
     return svgReadF32LE(g.data, g.brickDataOffset + (bIdx as usize) * SparseLeafBytes + localIdx * 4)
 }
 
+// Conservatively round a non-negative binary32 majorant upward so trilinear
+// interpolation rounding cannot exceed the returned bound.
+@assert_fact(allocates == none)
+func svgRoundMajorantUpF32(m: f32) -> f32 {
+    if !(m > 0.0f32) || !numeric.IsFiniteF32(m) {
+        return m
+    }
+    let fMax = math.f32_from_bits(0x7f7fffff)
+    let hi = (m as f64) * 1.000001 + 1.0e-30
+    if !numeric.IsFiniteF64(hi) || hi >= (fMax as f64) {
+        return fMax
+    }
+    var out = hi as f32
+    if (out as f64) < hi {
+        out = numeric.NextAfterF32(out, fMax)
+    }
+    return out
+}
+
 // Conservative majorant over the 2x2x2 bricks reachable by the trilinear
 // stencil at dual-brick index (dbx, dby, dbz).
 @assert_fact(allocates == none)
@@ -573,7 +592,7 @@ func svgDualBrickMajorant(g: &SparseGridView, dbx: i32, dby: i32, dbz: i32) -> f
             }
         }
     }
-    return m
+    return svgRoundMajorantUpF32(m)
 }
 
 // Trilinear density lookup using voxel-center coordinates. Returns 0 outside
@@ -689,7 +708,15 @@ func BrickMajorantAt(g: &SparseGridView, worldPos: Vec3) -> f32 {
             }
         }
     }
-    return m
+    return svgRoundMajorantUpF32(m)
+}
+
+@assert_fact(allocates == none)
+func svgSplitMix64(x: u64) -> u64 {
+    var z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31)
 }
 
 @assert_fact(allocates == none)
@@ -725,11 +752,129 @@ func svgSlabClip(lo: f64, hi: f64, o: f64, d: f64, tNear: &mut f64, tFar: &mut f
     return *tNear < *tFar
 }
 
+// Deterministic Beer-Lambert optical depth integral over [tStart, tStop]
+// inside the grid. Splits at voxel cell boundaries via 3D DDA and applies
+// 2-point Gauss-Legendre quadrature per voxel cell, which is exact for cubic
+// polynomials (trilinear density along a straight ray).
+@assert_fact(allocates == none)
+func svgIntegrateSegment(g: &SparseGridView, orig: Vec3, dir: Vec3, dLen: f64, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, tStart: f64, tStop: f64, sigmaT: f64) -> f64 {
+    if !(tStop > tStart) || !numeric.IsFiniteF64(tStart) || !numeric.IsFiniteF64(tStop) {
+        return 0.0
+    }
+    let glOff = 0.5773502691896257
+    var t = tStart
+    let px = ox + dx * t
+    let py = oy + dy * t
+    let pz = oz + dz * t
+    var ix = numeric.FloorF64(px) as i32
+    var iy = numeric.FloorF64(py) as i32
+    var iz = numeric.FloorF64(pz) as i32
+    var stepX: i32 = 0
+    var tDeltaX = 1.0e300
+    var tNextX = 1.0e300
+    if dx > 0.0 {
+        stepX = 1
+        tDeltaX = 1.0 / dx
+        tNextX = t + (((ix + 1) as f64) - px) / dx
+    } else if dx < 0.0 {
+        stepX = -1
+        tDeltaX = -1.0 / dx
+        tNextX = t + ((ix as f64) - px) / dx
+    }
+    var stepY: i32 = 0
+    var tDeltaY = 1.0e300
+    var tNextY = 1.0e300
+    if dy > 0.0 {
+        stepY = 1
+        tDeltaY = 1.0 / dy
+        tNextY = t + (((iy + 1) as f64) - py) / dy
+    } else if dy < 0.0 {
+        stepY = -1
+        tDeltaY = -1.0 / dy
+        tNextY = t + ((iy as f64) - py) / dy
+    }
+    var stepZ: i32 = 0
+    var tDeltaZ = 1.0e300
+    var tNextZ = 1.0e300
+    if dz > 0.0 {
+        stepZ = 1
+        tDeltaZ = 1.0 / dz
+        tNextZ = t + (((iz + 1) as f64) - pz) / dz
+    } else if dz < 0.0 {
+        stepZ = -1
+        tDeltaZ = -1.0 / dz
+        tNextZ = t + ((iz as f64) - pz) / dz
+    }
+    var tau = 0.0
+    let maxVoxSteps: usize = 4 * (3 * SparseLeafEdge) + 32
+    var vSteps: usize = 0
+    while t < tStop && vSteps < maxVoxSteps {
+        var tSegExit = tStop
+        if tNextX < tSegExit {
+            tSegExit = tNextX
+        }
+        if tNextY < tSegExit {
+            tSegExit = tNextY
+        }
+        if tNextZ < tSegExit {
+            tSegExit = tNextZ
+        }
+        let advX = tSegExit == tNextX
+        let advY = tSegExit == tNextY
+        let advZ = tSegExit == tNextZ
+        if tSegExit > t {
+            let mid = 0.5 * (t + tSegExit)
+            let half = 0.5 * (tSegExit - t)
+            let t1 = mid - half * glOff
+            let t2 = mid + half * glOff
+            let p1 = Vec3.{ x: orig.x + dir.x * t1, y: orig.y + dir.y * t1, z: orig.z + dir.z * t1 }
+            let p2 = Vec3.{ x: orig.x + dir.x * t2, y: orig.y + dir.y * t2, z: orig.z + dir.z * t2 }
+            let d1 = SampleGridTrilinear(g, p1) as f64
+            let d2 = SampleGridTrilinear(g, p2) as f64
+            tau += half * (d1 + d2) * sigmaT * dLen
+            t = tSegExit
+        }
+        if advX {
+            ix += stepX
+            tNextX += tDeltaX
+        }
+        if advY {
+            iy += stepY
+            tNextY += tDeltaY
+        }
+        if advZ {
+            iz += stepZ
+            tNextZ += tDeltaZ
+        }
+        vSteps += 1
+    }
+    if t < tStop {
+        let subSteps: usize = 32
+        let dt = (tStop - t) / (subSteps as f64)
+        let half = 0.5 * dt
+        for s in 0..subSteps {
+            let mid = t + ((s as f64) + 0.5) * dt
+            let t1 = mid - half * glOff
+            let t2 = mid + half * glOff
+            let p1 = Vec3.{ x: orig.x + dir.x * t1, y: orig.y + dir.y * t1, z: orig.z + dir.z * t1 }
+            let p2 = Vec3.{ x: orig.x + dir.x * t2, y: orig.y + dir.y * t2, z: orig.z + dir.z * t2 }
+            let d1 = SampleGridTrilinear(g, p1) as f64
+            let d2 = SampleGridTrilinear(g, p2) as f64
+            tau += half * (d1 + d2) * sigmaT * dLen
+        }
+    }
+    return tau
+}
+
 // Unbiased Woodcock ratio-tracking transmittance estimator stepping with
 // per-brick conservative majorants via 3D DDA over the dual brick grid.
+// Allows tMax == +Inf by clipping to the grid AABB before checking finiteness.
+// When the null-collision cap is reached inside a brick, the remaining segment
+// is integrated deterministically via exact per-voxel 2-point Gauss-Legendre
+// Beer-Lambert quadrature so high-majorant bricks stay unbiased.
 @assert_fact(allocates == none)
 func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f64, seed: u64, sigmaT: f64) -> f64 {
-    if !g.valid || !(sigmaT > 0.0) || !numeric.IsFiniteF64(sigmaT) || !numeric.IsFiniteF64(tMin) || !numeric.IsFiniteF64(tMax) || tMax <= tMin || !svgVecFinite(orig) || !svgVecFinite(dir) {
+    if !g.valid || !(sigmaT > 0.0) || !numeric.IsFiniteF64(sigmaT) || !numeric.IsFiniteF64(tMin) || !(tMax > tMin) || !svgVecFinite(orig) || !svgVecFinite(dir) {
         return 1.0
     }
     let dLen2 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
@@ -746,6 +891,9 @@ func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f
     let dx = dir.x * invV
     let dy = dir.y * invV
     let dz = dir.z * invV
+    if !numeric.IsFiniteF64(ox) || !numeric.IsFiniteF64(oy) || !numeric.IsFiniteF64(oz) || !numeric.IsFiniteF64(dx) || !numeric.IsFiniteF64(dy) || !numeric.IsFiniteF64(dz) {
+        return 1.0
+    }
     var tCur = tMin
     var tEnd = tMax
     if !svgSlabClip(-1.0, g.dimX as f64, ox, dx, &mut tCur, &mut tEnd) {
@@ -755,6 +903,9 @@ func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f
         return 1.0
     }
     if !svgSlabClip(-1.0, g.dimZ as f64, oz, dz, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    if !numeric.IsFiniteF64(tCur) || !numeric.IsFiniteF64(tEnd) || tEnd <= tCur {
         return 1.0
     }
     let brickSpan = SparseLeafEdge as f64
@@ -800,12 +951,13 @@ func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f
         tDeltaZ = -brickSpan / dz
         tNextZ = tCur + ((dbz as f64) * brickSpan - pz) / dz
     }
-    var rng = seed * 0x9e3779b97f4a7c15u64 + 0xbf58476d1ce4e5b9u64
+    var rng = svgSplitMix64(seed)
     var tr = 1.0
     let maxSteps = 4 * ((g.brickDimX + g.brickDimY + g.brickDimZ) as usize) + 32
     var steps: usize = 0
     var nullCount: usize = 0
-    let maxNulls: usize = 1000000
+    let maxBrickNulls: usize = 1024
+    let maxNulls: usize = 16384
     while tCur < tEnd && steps < maxSteps && tr > 0.0 {
         var tExit = tEnd
         var advX = false
@@ -831,16 +983,28 @@ func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f
         }
         if tExit > tCur {
             let muMax = (svgDualBrickMajorant(g, dbx, dby, dbz) as f64) * sigmaT
-            if muMax > 0.0 {
+            if muMax > 0.0 && numeric.IsFiniteF64(muMax) {
                 let rate = muMax * dLen
                 var tLocal = tCur
-                while nullCount < maxNulls && tr > 0.0 {
-                    let u = svgRandU(&mut rng)
-                    let dt = -numeric.Log1pF64(-u) / rate
-                    tLocal += dt
-                    if tLocal >= tExit {
+                var brickNulls: usize = 0
+                var hitCap = false
+                while tr > 0.0 {
+                    if brickNulls >= maxBrickNulls || nullCount >= maxNulls {
+                        hitCap = true
                         break
                     }
+                    let u = svgRandU(&mut rng)
+                    let dt = -numeric.Log1pF64(-u) / rate
+                    if !numeric.IsFiniteF64(dt) || dt <= 0.0 {
+                        hitCap = true
+                        break
+                    }
+                    let tNext = tLocal + dt
+                    if tNext >= tExit {
+                        break
+                    }
+                    tLocal = tNext
+                    brickNulls += 1
                     nullCount += 1
                     let wp = Vec3.{ x: orig.x + dir.x * tLocal, y: orig.y + dir.y * tLocal, z: orig.z + dir.z * tLocal }
                     let rho = (SampleGridTrilinear(g, wp) as f64) * sigmaT
@@ -849,6 +1013,12 @@ func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f
                         tr = 0.0
                     } else if ratio < 1.0 {
                         tr *= ratio
+                    }
+                }
+                if hitCap && tr > 0.0 && tLocal < tExit {
+                    let tau = svgIntegrateSegment(g, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tLocal, tExit, sigmaT)
+                    if tau > 0.0 {
+                        tr *= numeric.ExpF64(-tau)
                     }
                 }
             }
@@ -867,6 +1037,12 @@ func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f
             tNextZ += tDeltaZ
         }
         steps += 1
+    }
+    if tr > 0.0 && tCur < tEnd {
+        let tau = svgIntegrateSegment(g, orig, dir, dLen, ox, oy, oz, dx, dy, dz, tCur, tEnd, sigmaT)
+        if tau > 0.0 {
+            tr *= numeric.ExpF64(-tau)
+        }
     }
     return tr
 }

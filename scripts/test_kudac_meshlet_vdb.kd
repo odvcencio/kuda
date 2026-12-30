@@ -365,6 +365,36 @@ func testMeshlets() -> bool uses /io/stdout:wo {
         println("FAIL undersized meshlets buffer accepted")
         return false
     }
+    // 5. Astra Z=1e12 precision counterexample: eye is strictly in front of triangle plane.
+    let zBig = 1.0e12
+    let bigTriPos: [3]selena.Vec3 = [selena.Vec3.{ x: 1.0, y: 0.0, z: zBig }, selena.Vec3.{ x: 0.0, y: 1.0, z: zBig }, selena.Vec3.{ x: 0.0, y: 0.0, z: zBig + 1.0 }]
+    let bigTriIdx: [3]u32 = [0, 1, 2]
+    let bigEye = selena.Vec3.{ x: 0.5, y: 0.16665, z: zBig + 1.0 / 3.0 }
+    var bigM: [2]selena.MeshletDesc
+    var bigV: [8]u32
+    var bigT: [8]u8
+    let bigRes = selena.BuildMeshlets(bigTriPos[..], bigTriIdx[..], bigM[..], bigV[..], bigT[..])
+    if !bigRes.ok || bigRes.meshletCount != 1 {
+        println("FAIL Z=1e12 BuildMeshlets")
+        return false
+    }
+    if !selena.MeshletVisible(&bigM[0], openFrustum, bigEye) {
+        println("FAIL Z=1e12 Astra counterexample triangle was falsely culled!")
+        return false
+    }
+    // 6. Scaled bounding sphere norm: huge finite coordinates must not overflow squared distances.
+    let huge = 1.0e200
+    let hugePos: [3]selena.Vec3 = [selena.Vec3.{ x: huge, y: 0.0, z: 0.0 }, selena.Vec3.{ x: -huge, y: huge, z: 0.0 }, selena.Vec3.{ x: 0.0, y: -huge, z: huge }]
+    var hugeM: [2]selena.MeshletDesc
+    let hugeRes = selena.BuildMeshlets(hugePos[..], bigTriIdx[..], hugeM[..], bigV[..], bigT[..])
+    if !hugeRes.ok || hugeRes.meshletCount != 1 {
+        println("FAIL huge-coord BuildMeshlets")
+        return false
+    }
+    if !selena.MeshletVisible(&hugeM[0], openFrustum, selena.Vec3.{  }) {
+        println("FAIL huge-coord meshlet falsely culled")
+        return false
+    }
     println("PASS meshlets: tris={} meshlets={} maxV={} maxT={} cones={} maxSlack={} visible={}/{} backCulled={} behindVis={}", nTris, res.meshletCount, maxVerts, maxTris, validCones, maxSphereSlack, frontVis, res.meshletCount, backCulled, behindVis)
     return true
 }
@@ -607,7 +637,149 @@ func testSparseGrid() -> bool uses /io/stdout:wo {
     if !checkRayTransmittance("vacuum_corner", &g, selena.Vec3.{ x: -3.9, y: 3.5, z: -5.0 }, selena.Vec3.{ z: 1.0 }, 0.0, 10.0, 1.0) {
         return false
     }
-    println("PASS sparse_grid: bricks={}/{} empty={}% bytes={} vs dense={} samples={}", activeBricks, totalBricks, emptyPct, written, denseBytes, checkedSamples)
+    // +Inf tMax must clip cleanly to grid AABB and match finite tMax.
+    let posInf = math.f64_from_bits(0x7ff0000000000000)
+    let trFin = selena.RayDeltaTrack(&g, selena.Vec3.{ x: 0.0, y: -0.75, z: -5.0 }, selena.Vec3.{ z: 1.0 }, 0.0, 10.0, 1234u64, 0.5)
+    let trInf = selena.RayDeltaTrack(&g, selena.Vec3.{ x: 0.0, y: -0.75, z: -5.0 }, selena.Vec3.{ z: 1.0 }, 0.0, posInf, 1234u64, 0.5)
+    if absF64(trFin - trInf) > 1.0e-12 {
+        println("FAIL +Inf tMax mismatch: fin={} inf={}", trFin, trInf)
+        return false
+    }
+    // High-majorant (1e6) off-ray voxel brick unbiased Woodcock test against analytic exp(-4.0).
+    var hmDens: [512]f32 // 8x8x8
+    for z in 1..5 {
+        for y in 0..8 {
+            for x in 0..8 {
+                hmDens[(z * 8 + y) * 8 + x] = 1.0f32
+            }
+        }
+    }
+    // Place a 1e6 spike off-ray inside the same dual brick (at x=7, y=7, z=2).
+    hmDens[(2 * 8 + 7) * 8 + 7] = 1.0e6f32
+    var hmBuf: [16384]u8
+    let hmBytes = match selena.BuildSparseGrid(hmDens[..], 8, 8, 8, 1.0f32, selena.Vec3.{  }, hmBuf[..]) {
+        Result.Ok(n) => n,
+        selena.GridBuildErr.BadExtent | selena.GridBuildErr.NegativeDensity | selena.GridBuildErr.NonFinite | selena.GridBuildErr.BufferFull | selena.GridBuildErr.TooManyBricks => {
+            println("FAIL high-majorant BuildSparseGrid")
+            return false
+        },
+    }
+    let hmG = selena.SparseGridOpen(hmBuf[0..hmBytes])
+    if !hmG.valid {
+        println("FAIL high-majorant SparseGridOpen")
+        return false
+    }
+    let hmOrig = selena.Vec3.{ x: 2.5, y: 2.5, z: -2.0 }
+    let hmDir = selena.Vec3.{ z: 1.0 }
+    let hmWant = numeric.ExpF64(-4.0) // 0.01831564
+    var hmSum = 0.0
+    let hmSamples: usize = 64
+    for s in 0..hmSamples {
+        hmSum += selena.RayDeltaTrack(&hmG, hmOrig, hmDir, 0.0, posInf, (s as u64) + 1u64, 1.0)
+    }
+    let hmMean = hmSum / (hmSamples as f64)
+    let hmRelErr = absF64(hmMean - hmWant) / hmWant
+    if hmRelErr >= 0.05 {
+        println("FAIL high-majorant Woodcock: mean={} want={} relErr={}", hmMean, hmWant, hmRelErr)
+        return false
+    }
+    println("PASS sparse_grid: bricks={}/{} empty={}% bytes={} vs dense={} samples={} hmMean={}", activeBricks, totalBricks, emptyPct, written, denseBytes, checkedSamples, hmMean)
+    return true
+}
+
+func testTlasAndLightTree() -> bool uses /io/stdout:wo {
+    // 1. TLAS singular midpoint interpolation (180 deg rotation at t=0.5) must skip safely.
+    var triPts: [3]selena.Vec3 = [selena.Vec3.{ x: -1.0, y: -1.0, z: 0.0 }, selena.Vec3.{ x: 1.0, y: -1.0, z: 0.0 }, selena.Vec3.{ x: 0.0, y: 1.0, z: 0.0 }]
+    var triNorms: [3]selena.Vec3 = [selena.Vec3.{ z: 1.0 }, selena.Vec3.{ z: 1.0 }, selena.Vec3.{ z: 1.0 }]
+    var triUvs: [3]selena.Vec3
+    var triIdx: [3]u32 = [0, 1, 2]
+    var bNodes: [8]selena.BVHNode
+    var bOrder: [1]u32
+    let bn = selena.BuildBVH(triPts[..], triIdx[..], bNodes[..], bOrder[..])
+    if bn == 0 {
+        println("FAIL BLAS BuildBVH")
+        return false
+    }
+    let blas: [1]selena.BlasMesh = [selena.MakeBlasMesh(triPts[..], triNorms[..], triUvs[..], triIdx[..], bNodes[..bn], bOrder[..])]
+    let rot0 = selena.TlasIdentity()
+    let rot180 = selena.TlasRotateY(3.141592653589793)
+    let instOpt = selena.MakeTlasInstance(0, blas[0].localBox, rot0, rot180, 0, 1, "/hero")
+    if !instOpt.has_val {
+        println("FAIL MakeTlasInstance rot180")
+        return false
+    }
+    let insts: [1]selena.TlasInstance = [instOpt.val]
+    var tNodes: [4]selena.BVHNode
+    var tOrder: [1]u32
+    let tn = selena.BuildTlas(insts[..], tNodes[..], tOrder[..])
+    if tn == 0 {
+        println("FAIL BuildTlas")
+        return false
+    }
+    let orig = selena.Vec3.{ x: 0.0, y: 0.0, z: 5.0 }
+    let dir = selena.Vec3.{ z: -1.0 }
+    let hit0 = selena.TraceTlas(tNodes[..tn], tOrder[..], insts[..], blas[..], orig, dir, 0.001, 100.0, 0.0)
+    if !hit0.hit {
+        println("FAIL TraceTlas at t=0.0 missed")
+        return false
+    }
+    let hitMid = selena.TraceTlas(tNodes[..tn], tOrder[..], insts[..], blas[..], orig, dir, 0.001, 100.0, 0.5)
+    let anyMid = selena.AnyTlas(tNodes[..tn], tOrder[..], insts[..], blas[..], orig, dir, 0.001, 100.0, 0.5)
+    if hitMid.hit || anyMid {
+        println("FAIL singular midpoint TLAS fabricated hit={} any={}", hitMid.hit, anyMid)
+        return false
+    }
+    // 2. Light tree: 32 lights (incl. antiparallel normals) -> leaf size <= 4 and PDF sums to 1.
+    var lights: [32]selena.LightPrim
+    for i in 0..32 {
+        let px = (i as f64) * 0.5
+        let edgeU = selena.Vec3.{ x: 0.5, y: 0.0, z: 0.0 }
+        let edgeV = if (i & 1) == 0 {
+            selena.Vec3.{ x: 0.0, y: 0.0, z: -0.5 }
+        } else {
+            selena.Vec3.{ x: 0.0, y: 0.0, z: 0.5 }
+        }
+        lights[i] = selena.MakeAreaQuadLight(selena.Vec3.{ x: px, y: 2.0, z: 0.0 }, edgeU, edgeV, selena.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, 0, false)
+    }
+    var ltNodes: [63]selena.LightTreeNode
+    var ltOrder: [32]u32
+    let ln = selena.BuildLightTree(lights[..], ltNodes[..], ltOrder[..])
+    if ln == 0 {
+        println("FAIL BuildLightTree")
+        return false
+    }
+    for i in 0..ln {
+        if ltNodes[i].count > 4 {
+            println("FAIL light tree leaf count {} > 4", ltNodes[i].count)
+            return false
+        }
+    }
+    // Verify root orientation cone contains every light's normal (covers antiparallel union).
+    let rootCone = ltNodes[0].cone
+    for i in 0..32 {
+        let d = vDot(vUnit(rootCone.axis), vUnit(lights[i].normal))
+        let ang = numeric.Atan2F64(math.sqrt(math.max(0.0, 1.0 - d * d)), d)
+        if ang > rootCone.thetaO + 1.0e-9 {
+            println("FAIL root cone excludes light {} normal: ang={} thetaO={}", i, ang, rootCone.thetaO)
+            return false
+        }
+    }
+    var pdfSum = 0.0
+    let p = selena.Vec3.{ x: 2.0, y: 0.0, z: 0.0 }
+    let n = selena.Vec3.{ y: 1.0 }
+    for i in 0..32 {
+        let pr = selena.PdfLightTree(ltNodes[..ln], ltOrder[..], lights[..], p, n, i)
+        if pr < 0.0 || !numeric.IsFiniteF64(pr) {
+            println("FAIL invalid PdfLightTree({})={}", i, pr)
+            return false
+        }
+        pdfSum += pr
+    }
+    if absF64(pdfSum - 1.0) > 1.0e-9 {
+        println("FAIL PdfLightTree sum={} != 1.0", pdfSum)
+        return false
+    }
+    println("PASS tlas & light_tree: singular midpoint skipped, ltNodes={} pdfSum={}", ln, pdfSum)
     return true
 }
 
@@ -617,6 +789,9 @@ func main() -> i32 uses /io/stdout:wo {
     }
     if !testSparseGrid() {
         return 2
+    }
+    if !testTlasAndLightTree() {
+        return 3
     }
     println("ALL MESHLET & SPARSE GRID CHECKS PASSED")
     return 0

@@ -2,7 +2,7 @@
 // deterministic runtime matcher. Compiles up to 16 expressions simultaneously
 // into a single combined DFA via Thompson NFA construction and subset
 // construction.
-pkg selena_compiler
+pkg std.selena
 
 const (
     LpeMaxExprs: usize = 16
@@ -526,8 +526,22 @@ func lpeClearDfa(dfa: &mut LpeDfa) {
     }
 }
 
+// Retain only Symbol and Accept frontier states after epsilon closure so
+// equivalent NFA configurations with differing dead epsilon histories share
+// the same canonical DFA state.
+func lpeCanonicalizeFrontier(b: &lpeBuilder, bs: &mut lpeBitSet) {
+    for nIdx in 0..b.nfaCount {
+        if lpeBsHas(bs, nIdx) && b.states[nIdx].kind == lpeNfaKind.Epsilon {
+            let bit = 1u64 << ((nIdx & 63) as u64)
+            bs.words[nIdx >> 6] ^= bit
+        }
+    }
+}
+
 // Compile up to 16 studio Light Path Expressions into one combined DFA.
 // Expression i maps to bit (1u64 << i) in LpeAcceptMask.
+// Publishes atomically into `dfa` only on full success; on error `dfa` is
+// left unchanged.
 func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
     guard exprs.len > 0 else {
         fail LpeErr.Empty
@@ -535,7 +549,8 @@ func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
     guard exprs.len <= LpeMaxExprs else {
         fail LpeErr.TooManyExprs
     }
-    lpeClearDfa(dfa)
+    var tmp: LpeDfa
+    lpeClearDfa(&mut tmp)
     var b: lpeBuilder
     var startSeed: lpeBitSet
     lpeBsClear(&mut startSeed)
@@ -556,20 +571,21 @@ func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
         b.states[frag.end as usize].out1 = acc
         lpeBsSet(&mut startSeed, frag.start as usize)
     }
-    // Copy interned light-group table to DFA.
-    dfa.exprCount = exprs.len as u8
-    dfa.groupCount = b.groupCount as u8
+    // Copy interned light-group table to staging DFA.
+    tmp.exprCount = exprs.len as u8
+    tmp.groupCount = b.groupCount as u8
     for g in 0..b.groupCount {
-        dfa.groupLens[g] = b.groupLens[g]
+        tmp.groupLens[g] = b.groupLens[g]
         let base = g * LpeMaxGroupName
         let gl = b.groupLens[g] as usize
         for k in 0..gl {
-            dfa.groupNames[base + k] = b.groupNames[base + k]
+            tmp.groupNames[base + k] = b.groupNames[base + k]
         }
     }
-    // Subset construction: local fixed-size table of NFA state bitsets.
+    // Subset construction keyed strictly on canonical (Symbol | Accept) frontiers.
     var dfaSets: [256]lpeBitSet
     lpeEpsilonClosure(&b, &mut startSeed)
+    lpeCanonicalizeFrontier(&b, &mut startSeed)
     dfaSets[0] = startSeed
     var count: usize = 1
     var cur: usize = 0
@@ -583,7 +599,7 @@ func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
                 }
             }
         }
-        dfa.accept[cur] = accMask
+        tmp.accept[cur] = accMask
         let rowBase = cur * LpeSymCount
         for sym in 0..LpeSymCount {
             let symBit = 1u64 << (sym as u64)
@@ -598,10 +614,11 @@ func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
                 }
             }
             if lpeBsEmpty(&nextSet) {
-                dfa.trans[rowBase + sym] = LpeDeadState
+                tmp.trans[rowBase + sym] = LpeDeadState
                 continue
             }
             lpeEpsilonClosure(&b, &mut nextSet)
+            lpeCanonicalizeFrontier(&b, &mut nextSet)
             var found: usize = count
             for d in 0..count {
                 if lpeBsEq(&dfaSets[d], &nextSet) {
@@ -616,12 +633,85 @@ func LpeCompile(exprs: []str, dfa: &mut LpeDfa) -> usize ! LpeErr {
                 dfaSets[count] = nextSet
                 count += 1
             }
-            dfa.trans[rowBase + sym] = found as u16
+            tmp.trans[rowBase + sym] = found as u16
         }
         cur += 1
     }
-    dfa.stateCount = count as u16
+    tmp.stateCount = count as u16
+    * dfa = tmp
     return exprs.len
+}
+
+// Explicit mapping separating mutually exclusive beauty-partitioning LPEs from
+// overlapping analytical LPEs (e.g. total beauty, direct-only, or light-group
+// filters) so analytical matches never double-count beauty reconstruction.
+struct LpePlaneMap {
+    exprCount: u8,
+    beautyMask: u64,
+    analyticalMask: u64,
+    planeIds: [16]u8,
+}
+
+struct LpeRouteResult {
+    beautyPlaneMask: u64,
+    analyticalExprMask: u64,
+    beautyOverlap: bool,
+}
+
+@assert_fact(allocates == none)
+func LpePlaneMapNew() -> LpePlaneMap {
+    return LpePlaneMap.{  }
+}
+
+@assert_fact(allocates == none)
+func LpeMapBeautyPlane(m: &mut LpePlaneMap, exprIdx: usize, planeId: u8) -> bool {
+    if exprIdx >= LpeMaxExprs || planeId >= 64 {
+        return false
+    }
+    let bit = 1u64 << (exprIdx as u64)
+    m.beautyMask |= bit
+    if (m.analyticalMask & bit) != 0 {
+        m.analyticalMask ^= bit
+    }
+    m.planeIds[exprIdx] = planeId
+    if exprIdx + 1 > (m.exprCount as usize) {
+        m.exprCount = (exprIdx + 1) as u8
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func LpeMapAnalytical(m: &mut LpePlaneMap, exprIdx: usize) -> bool {
+    if exprIdx >= LpeMaxExprs {
+        return false
+    }
+    let bit = 1u64 << (exprIdx as u64)
+    m.analyticalMask |= bit
+    if (m.beautyMask & bit) != 0 {
+        m.beautyMask ^= bit
+    }
+    if exprIdx + 1 > (m.exprCount as usize) {
+        m.exprCount = (exprIdx + 1) as u8
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func LpeRouteAcceptMask(m: &LpePlaneMap, acceptMask: u64) -> LpeRouteResult {
+    let beautyHits = acceptMask & m.beautyMask
+    var out = LpeRouteResult.{ analyticalExprMask: acceptMask & m.analyticalMask }
+    var hitCount: usize = 0
+    for i in 0..LpeMaxExprs {
+        if (beautyHits & (1u64 << (i as u64))) != 0 {
+            let pid = m.planeIds[i]
+            if pid < 64 {
+                out.beautyPlaneMask |= 1u64 << (pid as u64)
+            }
+            hitCount += 1
+        }
+    }
+    out.beautyOverlap = hitCount > 1
+    return out
 }
 
 // Look up the 1-based light-group ID assigned during LpeCompile (0 if absent).

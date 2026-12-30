@@ -150,6 +150,9 @@ func ltConeUnion(a: LightCone, b: LightCone) -> LightCone {
     }
     let rot = thetaO - c1.thetaO
     // Spherical linear interpolation of ax1 toward ax2 by angle rot.
+    // For antiparallel axes (sinD ~ 0 and dot < 0), pick a stable
+    // perpendicular rotation axis so the union axis bisects both cones.
+    let dot12 = fieldDot(ax1, ax2)
     let sinD = numeric.SinF64(thetaD)
     var axis = ax1
     if sinD > 1.0e-7 {
@@ -157,11 +160,24 @@ func ltConeUnion(a: LightCone, b: LightCone) -> LightCone {
         let w1 = numeric.SinF64((1.0 - t) * thetaD) / sinD
         let w2 = numeric.SinF64(t * thetaD) / sinD
         axis = vecUnit(vecAdd(Vec3.{ x: ax1.x * w1, y: ax1.y * w1, z: ax1.z * w1 }, ax2, w2))
+    } else if dot12 < 0.0 {
+        let refVec = if math.abs(ax1.x) < 0.9 {
+            Vec3.{ x: 1.0 }
+        } else {
+            Vec3.{ y: 1.0 }
+        }
+        let perp = vecUnit(vecCross(ax1, refVec))
+        let sc = numeric.SinCosF64(rot)
+        axis = vecUnit(vecAdd(Vec3.{ x: ax1.x * sc.cos, y: ax1.y * sc.cos, z: ax1.z * sc.cos }, perp, sc.sin))
     }
     if vecLength2(axis) < 1.0e-18 {
         axis = ax1
     }
-    return LightCone.{ axis: axis, thetaO: thetaO, thetaE: thetaE }
+    // Verify both child cones are contained; widen conservatively if needed.
+    let need1 = ltAcos(fieldDot(axis, ax1)) + c1.thetaO
+    let need2 = ltAcos(fieldDot(axis, ax2)) + c2.thetaO
+    let finalThetaO = math.min(ltPi, math.max(thetaO, math.max(need1, need2)))
+    return LightCone.{ axis: axis, thetaO: finalThetaO, thetaE: thetaE }
 }
 
 @assert_fact(allocates == none)
@@ -370,14 +386,23 @@ func BuildLightTree(lights: []LightPrim, mut nodes: []mut LightTreeNode, mut ord
             centers.hi = bvhMax(centers.hi, c)
         }
         var node = LightTreeNode.{ bbox: bounds, totalFlux: totalFlux, cone: cone }
-        if count <= ltMaxLeaf || task.depth >= ltMaxDepth || used + 2 > nodes.len {
+        if count <= ltMaxLeaf || used + 2 > nodes.len || top + 2 > 64 {
             node.first = task.first as u32
             node.count = count as u32
             nodes[task.nodeIdx] = node
             continue
         }
+        // Force balanced median splits once half the depth budget is consumed
+        // so leaves always obey count <= ltMaxLeaf without exhausting ltMaxDepth.
         let parentArea = ltBoxArea(bounds)
-        let leftCount = ltSplit(lights, order[task.first..task.end], centers, parentArea)
+        var leftCount = if task.depth >= ltMaxDepth / 2 {
+            count / 2
+        } else {
+            ltSplit(lights, order[task.first..task.end], centers, parentArea)
+        }
+        if leftCount == 0 || leftCount >= count {
+            leftCount = count / 2
+        }
         let mid = task.first + leftCount
         let leftIdx = used
         let rightIdx = used + 1
@@ -405,12 +430,12 @@ func ltRegionImportance(bbox: BVHBox, cone: LightCone, flux: f64, p: Vec3, n: Ve
     let toP = vecAdd(p, center, -1.0)
     let dist2 = vecLength2(toP)
     let dist = math.sqrt(dist2)
-    // Minimum distance squared bounded away from zero for stability.
+    // Upper bound on inverse distance squared over the bounding sphere.
     let minDist2 = math.max(1.0e-4, dist2)
     var invDist2 = 1.0 / minDist2
     if radius > 0.0 {
-        let clampedD = math.max(0.05, dist - radius)
-        invDist2 = math.min(invDist2, 1.0 / (clampedD * clampedD))
+        let clampedD = math.max(0.01, dist - radius)
+        invDist2 = math.max(invDist2, 1.0 / (clampedD * clampedD))
     }
     // Orientation uncertainty angle subtended by bbox from shading point p.
     var thetaU = 0.0

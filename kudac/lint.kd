@@ -23,7 +23,18 @@ const (
 const (
     LINT_MAX_FINDINGS: u32 = 1024
     LINT_MAX_STK: u32 = 2048
-    LINT_MAX_GPU_FNS: u32 = 128
+    LINT_MAX_GPU_FNS: u32 = 256
+    LINT_MAX_ALIASES: u32 = 32
+    LINT_MAX_HANDLES: u32 = 64
+    LINT_MAX_POLL_STK: u32 = 512
+)
+
+const (
+    LINT_PKG_NONE: u32 = 0
+    LINT_PKG_GPU: u32 = 1
+    LINT_PKG_SELENA: u32 = 2
+    LINT_PKG_P9: u32 = 3
+    LINT_PKG_WINDOW: u32 = 4
 )
 
 struct LintSummary {
@@ -61,17 +72,69 @@ var g_lint_stk_off: [2048]u32
 
 var g_lint_stk_loop: [2048]u16
 
+var g_lint_stk_exempt: [2048]u16
+
+var g_lint_poll_nd: [512]u32
+
+var g_lint_poll_off: [512]u32
+
 var g_lint_impl_nd: [256]u32
 
 var g_lint_impl_off: [256]u32
 
 var g_lint_overflow: bool = false
 
-var g_lint_gpu_fn_st: [128]u32
+var g_lint_alias_st: [32]u32
 
-var g_lint_gpu_fn_en: [128]u32
+var g_lint_alias_en: [32]u32
 
-var g_lint_gpu_fn_count: u32 = 0
+var g_lint_alias_pkg: [32]u32
+
+var g_lint_alias_count: u32 = 0
+
+var g_lint_fn_node: [256]u32
+
+var g_lint_fn_off: [256]u32
+
+var g_lint_fn_owner_st: [256]u32
+
+var g_lint_fn_owner_en: [256]u32
+
+var g_lint_fn_name_st: [256]u32
+
+var g_lint_fn_name_en: [256]u32
+
+var g_lint_fn_uflags: [256]u32
+
+var g_lint_fn_is_gpu: [256]bool
+
+var g_lint_fn_count: u32 = 0
+
+var g_lint_gpu_h_st: [64]u32
+
+var g_lint_gpu_h_en: [64]u32
+
+var g_lint_gpu_h_count: u32 = 0
+
+var g_lint_nongpu_h_st: [64]u32
+
+var g_lint_nongpu_h_en: [64]u32
+
+var g_lint_nongpu_h_count: u32 = 0
+
+var g_lint_callee_sym: u32 = AST_SYM_NONE
+
+var g_lint_callee_st: u32 = 0
+
+var g_lint_callee_en: u32 = 0
+
+var g_lint_cur_owner_st: u32 = 0
+
+var g_lint_cur_owner_en: u32 = 0
+
+var g_lint_cur_recv_st: u32 = 0
+
+var g_lint_cur_recv_en: u32 = 0
 
 var g_lint_unw_off: u32 = 0
 
@@ -144,6 +207,8 @@ var g_ls_generic_type: u32 = 4294967295
 
 var g_ls_ref_type: u32 = 4294967295
 
+var g_ls_import_spec: u32 = 4294967295
+
 func lint_init_syms(blob: []u8) -> void {
     g_ls_arena_stmt = ast_find_sym(blob, "arena_stmt")
     g_ls_let_stmt = ast_find_sym(blob, "let_stmt")
@@ -178,6 +243,7 @@ func lint_init_syms(blob: []u8) -> void {
     g_ls_alt_arm = ast_find_sym(blob, "alt_arm")
     g_ls_generic_type = ast_find_sym(blob, "generic_type")
     g_ls_ref_type = ast_find_sym(blob, "ref_type")
+    g_ls_import_spec = ast_find_sym(blob, "import_spec")
     g_lint_syms_ready = 1u32
 }
 
@@ -187,7 +253,14 @@ func lint_reset() -> void {
     g_lint_c7003 = 0u32
     g_lint_c7004 = 0u32
     g_lint_c7011 = 0u32
-    g_lint_gpu_fn_count = 0u32
+    g_lint_alias_count = 0u32
+    g_lint_fn_count = 0u32
+    g_lint_gpu_h_count = 0u32
+    g_lint_nongpu_h_count = 0u32
+    g_lint_cur_owner_st = 0u32
+    g_lint_cur_owner_en = 0u32
+    g_lint_cur_recv_st = 0u32
+    g_lint_cur_recv_en = 0u32
     g_lint_overflow = false
 }
 
@@ -413,7 +486,7 @@ func lint_check_cap_decl(src: []u8, decl_idx: u32, cap_nd: u32, decl_st: u32) ->
 }
 
 // Returns bitmask: bit 0 = has any uses_entry, bit 1 = has /gpu* uses_entry,
-// bit 2 = has /window* uses_entry.
+// bit 2 = has /window* uses_entry, bit 3 = has any non-/gpu uses_entry.
 func lint_fn_uses_flags(src: []u8, fn_nd: u32, decl_st: u32) -> u32 {
     var flags: u32 = 0
     g_lint_stk_nd[0] = fn_nd
@@ -443,6 +516,9 @@ func lint_fn_uses_flags(src: []u8, fn_nd: u32, decl_st: u32) -> u32 {
                         flags |= 2u32
                     } else if ast_src_eq(src, ecs, ece, "/window") || lint_span_starts_with(src, ecs, ece, "/window/") {
                         flags |= 4u32
+                        flags |= 8u32
+                    } else {
+                        flags |= 8u32
                     }
                 }
                 eoff = ece
@@ -469,48 +545,429 @@ func lint_fn_uses_flags(src: []u8, fn_nd: u32, decl_st: u32) -> u32 {
     return flags
 }
 
-func lint_is_gpu_submit_call(src: []u8, st: u32, en: u32) -> bool {
-    return ast_src_eq(src, st, en, "gpu.dispatch") || ast_src_eq(src, st, en, "gpu.dispatch_spirv") || ast_src_eq(src, st, en, "gpu.graph") || ast_src_eq(src, st, en, "gpu.graph_open") || ast_src_eq(src, st, en, "gpu.graph_window") || ast_src_eq(src, st, en, "gpu.graph_submit") || ast_src_eq(src, st, en, "selena.SubmitGraph") || ast_src_eq(src, st, en, "selena.RenderGraph") || ast_src_eq(src, st, en, "selena.DispatchCompute")
+func lint_pkg_id(src: []u8, st: u32, en: u32) -> u32 {
+    if ast_src_eq(src, st, en, "gpu") {
+        return LINT_PKG_GPU
+    }
+    if ast_src_eq(src, st, en, "selena") {
+        return LINT_PKG_SELENA
+    }
+    if ast_src_eq(src, st, en, "p9") || ast_src_eq(src, st, en, "plan9") {
+        return LINT_PKG_P9
+    }
+    if ast_src_eq(src, st, en, "window") {
+        return LINT_PKG_WINDOW
+    }
+    return LINT_PKG_NONE
 }
 
-// One-pass collection of same-file free functions carrying `uses /gpu`.
-func lint_collect_gpu_fns(src: []u8) -> void {
-    g_lint_gpu_fn_count = 0u32
-    for di in 0..g_ast_decl_count {
-        let idx: usize = di as usize
-        if ast_kind[idx] != AST_DECL_FN || (ast_flags[idx] & AST_FLAG_RECEIVER) != 0 {
-            continue
+func lint_resolve_pkg(src: []u8, st: u32, en: u32) -> u32 {
+    var i: u32 = 0
+    while i < g_lint_alias_count {
+        let slot: usize = i as usize
+        if ast_span_eq(src, st, en, g_lint_alias_st[slot], g_lint_alias_en[slot]) {
+            return g_lint_alias_pkg[slot]
         }
-        let uflags: u32 = lint_fn_uses_flags(src, ast_cst_node[idx], lint_decl_start(di))
-        if (uflags & 2u32) == 0 {
-            continue
+        i += 1
+    }
+    return lint_pkg_id(src, st, en)
+}
+
+func lint_split_dot(src: []u8, st: u32, en: u32) -> u32 {
+    var i: u32 = st
+    while i < en && (i as usize) < src.len {
+        if src[i as usize] == 46u8 {
+            return i
         }
-        if g_lint_gpu_fn_count >= LINT_MAX_GPU_FNS {
-            g_lint_overflow = true
+        i += 1
+    }
+    return en
+}
+
+func lint_last_path_seg(src: []u8, st_in: u32, en_in: u32) -> u32 {
+    var st: u32 = st_in
+    var en: u32 = en_in
+    if en >= (st + 2u32) && (en as usize) <= src.len {
+        if src[st as usize] == ASCII_QUOTE && src[(en - 1u32) as usize] == ASCII_QUOTE {
+            st += 1
+            en -= 1
+        }
+    }
+    var last: u32 = st
+    var i: u32 = st
+    while i < en && (i as usize) < src.len {
+        let b: u8 = src[i as usize]
+        if b == 46u8 || b == ASCII_SLASH {
+            last = i + 1u32
+        }
+        i += 1
+    }
+    return last
+}
+
+func lint_strip_quote_end(src: []u8, st: u32, en: u32) -> u32 {
+    if en >= (st + 2u32) && (en as usize) <= src.len {
+        if src[st as usize] == ASCII_QUOTE && src[(en - 1u32) as usize] == ASCII_QUOTE {
+            return en - 1u32
+        }
+    }
+    return en
+}
+
+func lint_add_alias(src: []u8, alias_st: u32, alias_en: u32, pkg_id: u32) -> void {
+    var i: u32 = 0
+    while i < g_lint_alias_count {
+        let slot: usize = i as usize
+        if ast_span_eq(src, alias_st, alias_en, g_lint_alias_st[slot], g_lint_alias_en[slot]) {
+            g_lint_alias_pkg[slot] = pkg_id
             return
         }
-        let slot: usize = g_lint_gpu_fn_count as usize
-        g_lint_gpu_fn_st[slot] = ast_name_start[idx]
-        g_lint_gpu_fn_en[slot] = ast_name_end[idx]
-        g_lint_gpu_fn_count += 1
+        i += 1
+    }
+    if g_lint_alias_count >= LINT_MAX_ALIASES {
+        g_lint_overflow = true
+        return
+    }
+    let slot: usize = g_lint_alias_count as usize
+    g_lint_alias_st[slot] = alias_st
+    g_lint_alias_en[slot] = alias_en
+    g_lint_alias_pkg[slot] = pkg_id
+    g_lint_alias_count += 1
+}
+
+func lint_collect_imports(src: []u8) -> void {
+    g_lint_alias_count = 0u32
+    for di in 0..g_ast_decl_count {
+        let idx: usize = di as usize
+        if ast_kind[idx] != AST_DECL_IMPORT {
+            continue
+        }
+        g_lint_stk_nd[0] = ast_cst_node[idx]
+        g_lint_stk_off[0] = lint_decl_start(di)
+        var sp: u32 = 1
+        while sp > 0u32 {
+            sp -= 1
+            let cur: u32 = g_lint_stk_nd[sp as usize]
+            let cur_off: u32 = g_lint_stk_off[sp as usize]
+            let ci: usize = cur as usize
+            let sym: u32 = cst_sym[ci] as u32
+            let kc: u32 = cst_kids_len[ci]
+            let ks: u32 = cst_kids_start[ci]
+            if sym == g_ls_import_spec {
+                var got_path: bool = false
+                var saw_as: bool = false
+                var pkg_id: u32 = LINT_PKG_NONE
+                var off: u32 = cur_off
+                for i in 0..kc {
+                    let ch: u32 = cst_kids[(ks + i) as usize]
+                    let chi: usize = ch as usize
+                    let cs: u32 = off + cst_pad[chi]
+                    let ce: u32 = cs + cst_size[chi]
+                    let csym: u32 = cst_sym[chi] as u32
+                    if !got_path && (csym == g_sym_import_path || csym == g_sym_string_lit) {
+                        let seg_st: u32 = lint_last_path_seg(src, cs, ce)
+                        let seg_en: u32 = lint_strip_quote_end(src, cs, ce)
+                        pkg_id = lint_pkg_id(src, seg_st, seg_en)
+                        got_path = true
+                    } else if got_path && !saw_as && ast_src_eq(src, cs, ce, "as") {
+                        saw_as = true
+                    } else if saw_as && csym == g_sym_identifier {
+                        lint_add_alias(src, cs, ce, pkg_id)
+                        break
+                    }
+                    off = ce
+                }
+                continue
+            }
+            var off: u32 = cur_off
+            for i in 0..kc {
+                let ch: u32 = cst_kids[(ks + i) as usize]
+                let chi: usize = ch as usize
+                let ce: u32 = off + cst_pad[chi] + cst_size[chi]
+                if sp < LINT_MAX_STK {
+                    g_lint_stk_nd[sp as usize] = ch
+                    g_lint_stk_off[sp as usize] = off
+                    sp += 1
+                } else {
+                    g_lint_overflow = true
+                }
+                off = ce
+            }
+        }
     }
 }
 
-func lint_is_local_gpu_fn(src: []u8, st: u32, en: u32) -> bool {
-    var i: u32 = 0
-    while i < g_lint_gpu_fn_count {
-        let slot: usize = i as usize
-        if ast_span_eq(src, st, en, g_lint_gpu_fn_st[slot], g_lint_gpu_fn_en[slot]) {
+func lint_extract_callee(src: []u8, call_nd: u32, call_off: u32) -> bool {
+    let ci: usize = call_nd as usize
+    let kc: u32 = cst_kids_len[ci]
+    let ks: u32 = cst_kids_start[ci]
+    var coff: u32 = call_off
+    var j: u32 = 0
+    while j < kc {
+        let cch: u32 = cst_kids[(ks + j) as usize]
+        let cchi: usize = cch as usize
+        if (cst_sym[cchi] as u32) == g_ls_comment {
+            coff = coff + cst_pad[cchi] + cst_size[cchi]
+            j += 1
+            continue
+        }
+        let un: u32 = lint_unwrap_expr(src, cch, coff)
+        let ui: usize = un as usize
+        let usym: u32 = cst_sym[ui] as u32
+        if usym == g_ls_comment {
+            coff = coff + cst_pad[cchi] + cst_size[cchi]
+            j += 1
+            continue
+        }
+        if usym == g_ls_scoped_ident || usym == g_ls_field_expr || usym == g_sym_identifier {
+            g_lint_callee_sym = usym
+            g_lint_callee_st = g_lint_unw_off + cst_pad[ui]
+            g_lint_callee_en = g_lint_callee_st + cst_size[ui]
             return true
         }
-        i += 1
+        break
+    }
+    g_lint_callee_sym = AST_SYM_NONE
+    g_lint_callee_st = 0u32
+    g_lint_callee_en = 0u32
+    return false
+}
+
+func lint_is_gpu_submit_resolved(src: []u8, pkg_id: u32, mem_st: u32, mem_en: u32) -> bool {
+    if pkg_id == LINT_PKG_GPU {
+        return ast_src_eq(src, mem_st, mem_en, "dispatch") || ast_src_eq(src, mem_st, mem_en, "dispatch_spirv") || ast_src_eq(src, mem_st, mem_en, "graph") || ast_src_eq(src, mem_st, mem_en, "graph_kfg4") || ast_src_eq(src, mem_st, mem_en, "graph_open") || ast_src_eq(src, mem_st, mem_en, "graph_window") || ast_src_eq(src, mem_st, mem_en, "graph_submit")
+    }
+    if pkg_id == LINT_PKG_SELENA {
+        return ast_src_eq(src, mem_st, mem_en, "SubmitGraph") || ast_src_eq(src, mem_st, mem_en, "RenderGraph") || ast_src_eq(src, mem_st, mem_en, "RenderGraphWithFeedback") || ast_src_eq(src, mem_st, mem_en, "DispatchCompute")
     }
     return false
 }
 
-// True when a function declaring `/window` polls the display event loop.
-// Distinguishes interactive presentation loops from per-item GPU loops.
-func lint_fn_polls_window(src: []u8, fn_nd: u32, decl_st: u32) -> bool {
+func lint_is_window_poll_resolved(src: []u8, pkg_id: u32, mem_st: u32, mem_en: u32) -> bool {
+    if pkg_id == LINT_PKG_SELENA && ast_src_eq(src, mem_st, mem_en, "PollGraphWindow") {
+        return true
+    }
+    if pkg_id == LINT_PKG_WINDOW && ast_src_eq(src, mem_st, mem_en, "graph_poll") {
+        return true
+    }
+    return false
+}
+
+func lint_is_gpu_path_lit(src: []u8, st_in: u32, en_in: u32) -> bool {
+    var st: u32 = st_in
+    var en: u32 = en_in
+    if en >= (st + 2u32) && (en as usize) <= src.len {
+        if src[st as usize] == ASCII_QUOTE && src[(en - 1u32) as usize] == ASCII_QUOTE {
+            st += 1
+            en -= 1
+        }
+    }
+    return ast_src_eq(src, st, en, "/gpu") || lint_span_starts_with(src, st, en, "/gpu/")
+}
+
+func lint_is_nongpu_path_lit(src: []u8, st_in: u32, en_in: u32) -> bool {
+    var st: u32 = st_in
+    var en: u32 = en_in
+    if en >= (st + 2u32) && (en as usize) <= src.len {
+        if src[st as usize] == ASCII_QUOTE && src[(en - 1u32) as usize] == ASCII_QUOTE {
+            st += 1
+            en -= 1
+        }
+    }
+    return en > st && (st as usize) < src.len && src[st as usize] == ASCII_SLASH && !lint_is_gpu_path_lit(src, st, en)
+}
+
+func lint_is_p9_explicit_gpu_op(src: []u8, mem_st: u32, mem_en: u32) -> bool {
+    return ast_src_eq(src, mem_st, mem_en, "gpu_read") || ast_src_eq(src, mem_st, mem_en, "gpu_write") || ast_src_eq(src, mem_st, mem_en, "gpu_pread") || ast_src_eq(src, mem_st, mem_en, "gpu_pwrite") || ast_src_eq(src, mem_st, mem_en, "gpu_ctl") || ast_src_eq(src, mem_st, mem_en, "gpu_open") || ast_src_eq(src, mem_st, mem_en, "gpu_walk") || ast_src_eq(src, mem_st, mem_en, "gpu_submit") || ast_src_eq(src, mem_st, mem_en, "submit") || ast_src_eq(src, mem_st, mem_en, "dispatch") || ast_src_eq(src, mem_st, mem_en, "submit_graph")
+}
+
+func lint_is_p9_io_op(src: []u8, mem_st: u32, mem_en: u32) -> bool {
+    return ast_src_eq(src, mem_st, mem_en, "read") || ast_src_eq(src, mem_st, mem_en, "write") || ast_src_eq(src, mem_st, mem_en, "pread") || ast_src_eq(src, mem_st, mem_en, "pwrite") || ast_src_eq(src, mem_st, mem_en, "ctl") || ast_src_eq(src, mem_st, mem_en, "open") || ast_src_eq(src, mem_st, mem_en, "walk") || ast_src_eq(src, mem_st, mem_en, "stat") || ast_src_eq(src, mem_st, mem_en, "wstat") || ast_src_eq(src, mem_st, mem_en, "watch") || ast_src_eq(src, mem_st, mem_en, "clunk")
+}
+
+func lint_handle_lookup(src: []u8, st: u32, en: u32) -> u32 {
+    var i: u32 = 0
+    while i < g_lint_gpu_h_count {
+        let slot: usize = i as usize
+        if ast_span_eq(src, st, en, g_lint_gpu_h_st[slot], g_lint_gpu_h_en[slot]) {
+            return 1u32
+        }
+        i += 1
+    }
+    i = 0u32
+    while i < g_lint_nongpu_h_count {
+        let slot: usize = i as usize
+        if ast_span_eq(src, st, en, g_lint_nongpu_h_st[slot], g_lint_nongpu_h_en[slot]) {
+            return 2u32
+        }
+        i += 1
+    }
+    return 0u32
+}
+
+func lint_handle_record(src: []u8, st: u32, en: u32, is_gpu: bool) -> void {
+    // Remove any existing entry from the opposite list.
+    if is_gpu {
+        var i: u32 = 0
+        while i < g_lint_nongpu_h_count {
+            let slot: usize = i as usize
+            if ast_span_eq(src, st, en, g_lint_nongpu_h_st[slot], g_lint_nongpu_h_en[slot]) {
+                let last: usize = (g_lint_nongpu_h_count - 1u32) as usize
+                g_lint_nongpu_h_st[slot] = g_lint_nongpu_h_st[last]
+                g_lint_nongpu_h_en[slot] = g_lint_nongpu_h_en[last]
+                g_lint_nongpu_h_count -= 1
+                break
+            }
+            i += 1
+        }
+        if lint_handle_lookup(src, st, en) == 1u32 {
+            return
+        }
+        if g_lint_gpu_h_count >= LINT_MAX_HANDLES {
+            g_lint_overflow = true
+            return
+        }
+        let slot: usize = g_lint_gpu_h_count as usize
+        g_lint_gpu_h_st[slot] = st
+        g_lint_gpu_h_en[slot] = en
+        g_lint_gpu_h_count += 1
+        return
+    }
+    var i: u32 = 0
+    while i < g_lint_gpu_h_count {
+        let slot: usize = i as usize
+        if ast_span_eq(src, st, en, g_lint_gpu_h_st[slot], g_lint_gpu_h_en[slot]) {
+            let last: usize = (g_lint_gpu_h_count - 1u32) as usize
+            g_lint_gpu_h_st[slot] = g_lint_gpu_h_st[last]
+            g_lint_gpu_h_en[slot] = g_lint_gpu_h_en[last]
+            g_lint_gpu_h_count -= 1
+            break
+        }
+        i += 1
+    }
+    if lint_handle_lookup(src, st, en) == 2u32 {
+        return
+    }
+    if g_lint_nongpu_h_count >= LINT_MAX_HANDLES {
+        g_lint_overflow = true
+        return
+    }
+    let slot: usize = g_lint_nongpu_h_count as usize
+    g_lint_nongpu_h_st[slot] = st
+    g_lint_nongpu_h_en[slot] = en
+    g_lint_nongpu_h_count += 1
+}
+
+// Classifies a p9.open/p9.walk call expression's target path:
+// 1 = /gpu-bound, 2 = non-/gpu path, 0 = unknown.
+func lint_classify_p9_open_call(src: []u8, call_nd: u32, call_off: u32) -> u32 {
+    if !lint_extract_callee(src, call_nd, call_off) {
+        return 0u32
+    }
+    if g_lint_callee_sym != g_ls_scoped_ident && g_lint_callee_sym != g_ls_field_expr {
+        return 0u32
+    }
+    let dot: u32 = lint_split_dot(src, g_lint_callee_st, g_lint_callee_en)
+    if dot >= g_lint_callee_en {
+        return 0u32
+    }
+    let pkg_id: u32 = lint_resolve_pkg(src, g_lint_callee_st, dot)
+    if pkg_id != LINT_PKG_P9 {
+        return 0u32
+    }
+    let mem_st: u32 = dot + 1u32
+    let mem_en: u32 = g_lint_callee_en
+    let is_open: bool = ast_src_eq(src, mem_st, mem_en, "open") || ast_src_eq(src, mem_st, mem_en, "gpu_open")
+    let is_walk: bool = ast_src_eq(src, mem_st, mem_en, "walk") || ast_src_eq(src, mem_st, mem_en, "gpu_walk")
+    if !is_open && !is_walk {
+        return 0u32
+    }
+    if ast_src_eq(src, mem_st, mem_en, "gpu_open") || ast_src_eq(src, mem_st, mem_en, "gpu_walk") {
+        return 1u32
+    }
+    // Scan call arguments for string path literals or handle identifier.
+    g_lint_poll_nd[0] = call_nd
+    g_lint_poll_off[0] = call_off
+    var sp: u32 = 1
+    var saw_first_id: bool = false
+    var first_id_cls: u32 = 0u32
+    var saw_nongpu_lit: bool = false
+    while sp > 0u32 {
+        sp -= 1
+        let cur: u32 = g_lint_poll_nd[sp as usize]
+        let cur_off: u32 = g_lint_poll_off[sp as usize]
+        let ci: usize = cur as usize
+        let sym: u32 = cst_sym[ci] as u32
+        if sym == g_sym_string_lit {
+            let cs: u32 = cur_off + cst_pad[ci]
+            let ce: u32 = cs + cst_size[ci]
+            if lint_is_gpu_path_lit(src, cs, ce) {
+                return 1u32
+            }
+            if is_walk && (ast_src_eq(src, cs, ce, "\"gpu\"") || ast_src_eq(src, cs, ce, "\"/gpu\"")) {
+                return 1u32
+            }
+            if lint_is_nongpu_path_lit(src, cs, ce) {
+                saw_nongpu_lit = true
+            }
+            continue
+        }
+        if is_walk && !saw_first_id && sym == g_sym_identifier {
+            let cs: u32 = cur_off + cst_pad[ci]
+            let ce: u32 = cs + cst_size[ci]
+            first_id_cls = lint_handle_lookup(src, cs, ce)
+            saw_first_id = true
+            continue
+        }
+        let kc: u32 = cst_kids_len[ci]
+        let ks: u32 = cst_kids_start[ci]
+        var off: u32 = cur_off
+        let base: u32 = sp
+        var skipped_callee: bool = cur != call_nd
+        for i in 0..kc {
+            let ch: u32 = cst_kids[(ks + i) as usize]
+            let chi: usize = ch as usize
+            let ce2: u32 = off + cst_pad[chi] + cst_size[chi]
+            if !skipped_callee && (cst_sym[chi] as u32) != g_ls_comment {
+                skipped_callee = true
+                off = ce2
+                continue
+            }
+            if sp < LINT_MAX_POLL_STK {
+                g_lint_poll_nd[sp as usize] = ch
+                g_lint_poll_off[sp as usize] = off
+                sp += 1
+            } else {
+                g_lint_overflow = true
+            }
+            off = ce2
+        }
+        var l: u32 = base
+        var r: u32 = sp
+        while (l + 1u32) < r {
+            r -= 1
+            let tn: u32 = g_lint_poll_nd[l as usize]
+            let to: u32 = g_lint_poll_off[l as usize]
+            g_lint_poll_nd[l as usize] = g_lint_poll_nd[r as usize]
+            g_lint_poll_off[l as usize] = g_lint_poll_off[r as usize]
+            g_lint_poll_nd[r as usize] = tn
+            g_lint_poll_off[r as usize] = to
+            l += 1
+        }
+    }
+    if saw_nongpu_lit {
+        return 2u32
+    }
+    return first_id_cls
+}
+
+func lint_is_gpu_param_name(src: []u8, st: u32, en: u32) -> bool {
+    return ast_src_eq(src, st, en, "gpu") || ast_src_eq(src, st, en, "gpu_fd") || ast_src_eq(src, st, en, "gpuFd") || ast_src_eq(src, st, en, "gpu_handle") || ast_src_eq(src, st, en, "gpuHandle") || ast_src_eq(src, st, en, "gpu_chan")
+}
+
+func lint_fn_collect_gpu_handles(src: []u8, fn_nd: u32, decl_st: u32) -> void {
+    g_lint_gpu_h_count = 0u32
+    g_lint_nongpu_h_count = 0u32
     g_lint_stk_nd[0] = fn_nd
     g_lint_stk_off[0] = decl_st
     var sp: u32 = 1
@@ -522,40 +979,375 @@ func lint_fn_polls_window(src: []u8, fn_nd: u32, decl_st: u32) -> bool {
         let sym: u32 = cst_sym[ci] as u32
         let kc: u32 = cst_kids_len[ci]
         let ks: u32 = cst_kids_start[ci]
-        if sym == g_ls_call_expr {
-            var coff: u32 = cur_off
-            var j: u32 = 0
-            while j < kc {
-                let cch: u32 = cst_kids[(ks + j) as usize]
-                let cchi: usize = cch as usize
-                if (cst_sym[cchi] as u32) == g_ls_comment {
-                    coff = coff + cst_pad[cchi] + cst_size[cchi]
-                    j += 1
-                    continue
-                }
-                let un: u32 = lint_unwrap_expr(src, cch, coff)
-                let ui: usize = un as usize
-                let usym: u32 = cst_sym[ui] as u32
-                if usym == g_ls_comment {
-                    coff = coff + cst_pad[cchi] + cst_size[cchi]
-                    j += 1
-                    continue
-                }
-                let us: u32 = g_lint_unw_off + cst_pad[ui]
-                let ue: u32 = us + cst_size[ui]
-                if usym == g_ls_scoped_ident || usym == g_ls_field_expr {
-                    if ast_src_eq(src, us, ue, "selena.PollGraphWindow") || ast_src_eq(src, us, ue, "window.graph_poll") {
-                        return true
+        if sym == g_sym_param {
+            var poff: u32 = cur_off
+            for j in 0..kc {
+                let pch: u32 = cst_kids[(ks + j) as usize]
+                let pci: usize = pch as usize
+                let ps: u32 = poff + cst_pad[pci]
+                let pe: u32 = ps + cst_size[pci]
+                if (cst_sym[pci] as u32) == g_sym_identifier {
+                    if lint_is_gpu_param_name(src, ps, pe) {
+                        lint_handle_record(src, ps, pe, true)
                     }
                     break
                 }
-                if usym == g_sym_identifier {
+                poff = pe
+            }
+            continue
+        }
+        if sym == g_ls_var_spec || sym == g_ls_assign_stmt {
+            var lhs_st: u32 = 0u32
+            var lhs_en: u32 = 0u32
+            var got_lhs: bool = false
+            var saw_eq: bool = false
+            var off2: u32 = cur_off
+            for j in 0..kc {
+                let ch2: u32 = cst_kids[(ks + j) as usize]
+                let ci2: usize = ch2 as usize
+                let cs2: u32 = off2 + cst_pad[ci2]
+                let ce2: u32 = cs2 + cst_size[ci2]
+                let sym2: u32 = cst_sym[ci2] as u32
+                if sym2 == g_ls_comment {
+                    off2 = ce2
+                    continue
+                }
+                if !got_lhs {
+                    if sym2 == g_sym_identifier || sym2 == g_ls_var_ident {
+                        lhs_st = cs2
+                        lhs_en = ce2
+                        got_lhs = true
+                    }
+                } else if !saw_eq && ast_src_eq(src, cs2, ce2, "=") {
+                    saw_eq = true
+                } else if saw_eq {
+                    // Check RHS expression for a p9.open/p9.walk call.
+                    let un: u32 = lint_unwrap_expr(src, ch2, off2)
+                    if (cst_sym[un as usize] as u32) == g_ls_call_expr {
+                        let cls: u32 = lint_classify_p9_open_call(src, un, g_lint_unw_off)
+                        if cls == 1u32 {
+                            lint_handle_record(src, lhs_st, lhs_en, true)
+                        } else if cls == 2u32 {
+                            lint_handle_record(src, lhs_st, lhs_en, false)
+                        }
+                    }
                     break
                 }
-                coff = coff + cst_pad[cchi] + cst_size[cchi]
-                j += 1
+                off2 = ce2
             }
         }
+        var off: u32 = cur_off
+        let base: u32 = sp
+        for i in 0..kc {
+            let ch: u32 = cst_kids[(ks + i) as usize]
+            let chi: usize = ch as usize
+            let ce: u32 = off + cst_pad[chi] + cst_size[chi]
+            if sp < LINT_MAX_STK {
+                g_lint_stk_nd[sp as usize] = ch
+                g_lint_stk_off[sp as usize] = off
+                sp += 1
+            } else {
+                g_lint_overflow = true
+            }
+            off = ce
+        }
+        var l: u32 = base
+        var r: u32 = sp
+        while (l + 1u32) < r {
+            r -= 1
+            let tn: u32 = g_lint_stk_nd[l as usize]
+            let to: u32 = g_lint_stk_off[l as usize]
+            g_lint_stk_nd[l as usize] = g_lint_stk_nd[r as usize]
+            g_lint_stk_off[l as usize] = g_lint_stk_off[r as usize]
+            g_lint_stk_nd[r as usize] = tn
+            g_lint_stk_off[r as usize] = to
+            l += 1
+        }
+    }
+}
+
+func lint_is_p9_gpu_call(src: []u8, call_nd: u32, call_off: u32, pkg_id: u32, mem_st: u32, mem_en: u32, single_gpu_cap: bool) -> bool {
+    if pkg_id != LINT_PKG_P9 {
+        return false
+    }
+    if lint_is_p9_explicit_gpu_op(src, mem_st, mem_en) {
+        return true
+    }
+    if !lint_is_p9_io_op(src, mem_st, mem_en) {
+        return false
+    }
+    // Uses g_lint_poll_nd/off to avoid clobbering caller's DFS stack.
+    g_lint_poll_nd[0] = call_nd
+    g_lint_poll_off[0] = call_off
+    var sp: u32 = 1
+    var saw_first_id: bool = false
+    var first_id_cls: u32 = 0u32
+    var saw_nongpu_path: bool = false
+    while sp > 0u32 {
+        sp -= 1
+        let cur: u32 = g_lint_poll_nd[sp as usize]
+        let cur_off: u32 = g_lint_poll_off[sp as usize]
+        let ci: usize = cur as usize
+        let sym: u32 = cst_sym[ci] as u32
+        if sym == g_sym_string_lit {
+            let cs: u32 = cur_off + cst_pad[ci]
+            let ce: u32 = cs + cst_size[ci]
+            if lint_is_gpu_path_lit(src, cs, ce) {
+                return true
+            }
+            if lint_is_nongpu_path_lit(src, cs, ce) {
+                saw_nongpu_path = true
+            }
+            continue
+        }
+        if !saw_first_id && sym == g_sym_identifier {
+            let cs: u32 = cur_off + cst_pad[ci]
+            let ce: u32 = cs + cst_size[ci]
+            first_id_cls = lint_handle_lookup(src, cs, ce)
+            saw_first_id = true
+            continue
+        }
+        let kc: u32 = cst_kids_len[ci]
+        let ks: u32 = cst_kids_start[ci]
+        var off: u32 = cur_off
+        let base: u32 = sp
+        var skipped_callee: bool = cur != call_nd
+        for i in 0..kc {
+            let ch: u32 = cst_kids[(ks + i) as usize]
+            let chi: usize = ch as usize
+            let ce2: u32 = off + cst_pad[chi] + cst_size[chi]
+            if !skipped_callee && (cst_sym[chi] as u32) != g_ls_comment {
+                skipped_callee = true
+                off = ce2
+                continue
+            }
+            if sp < LINT_MAX_POLL_STK {
+                g_lint_poll_nd[sp as usize] = ch
+                g_lint_poll_off[sp as usize] = off
+                sp += 1
+            } else {
+                g_lint_overflow = true
+            }
+            off = ce2
+        }
+        var l: u32 = base
+        var r: u32 = sp
+        while (l + 1u32) < r {
+            r -= 1
+            let tn: u32 = g_lint_poll_nd[l as usize]
+            let to: u32 = g_lint_poll_off[l as usize]
+            g_lint_poll_nd[l as usize] = g_lint_poll_nd[r as usize]
+            g_lint_poll_off[l as usize] = g_lint_poll_off[r as usize]
+            g_lint_poll_nd[r as usize] = tn
+            g_lint_poll_off[r as usize] = to
+            l += 1
+        }
+    }
+    if first_id_cls == 1u32 {
+        return true
+    }
+    if first_id_cls == 2u32 || saw_nongpu_path {
+        return false
+    }
+    return single_gpu_cap
+}
+
+func lint_fn_name_span(src: []u8, fn_nd: u32, fn_st: u32) -> ChildSpan {
+    let fi: usize = fn_nd as usize
+    let kc: u32 = cst_kids_len[fi]
+    let ks: u32 = cst_kids_start[fi]
+    var off: u32 = fn_st
+    for i in 0..kc {
+        let ch: u32 = cst_kids[(ks + i) as usize]
+        let chi: usize = ch as usize
+        let cs: u32 = off + cst_pad[chi]
+        let ce: u32 = cs + cst_size[chi]
+        let sym: u32 = cst_sym[chi] as u32
+        if sym == g_sym_identifier {
+            return ChildSpan.{ sym: sym, st: cs, en: ce }
+        }
+        if sym == g_sym_param_list || sym == g_sym_block {
+            break
+        }
+        off = ce
+    }
+    return ChildSpan.{ sym: AST_SYM_NONE, st: 0u32, en: 0u32 }
+}
+
+func lint_impl_owner_span(src: []u8, impl_nd: u32, impl_st: u32) -> ChildSpan {
+    let ii: usize = impl_nd as usize
+    let kc: u32 = cst_kids_len[ii]
+    let ks: u32 = cst_kids_start[ii]
+    var off: u32 = impl_st
+    var last_st: u32 = 0u32
+    var last_en: u32 = 0u32
+    for i in 0..kc {
+        let ch: u32 = cst_kids[(ks + i) as usize]
+        let chi: usize = ch as usize
+        let cs: u32 = off + cst_pad[chi]
+        let ce: u32 = cs + cst_size[chi]
+        let sym: u32 = cst_sym[chi] as u32
+        if ast_src_eq(src, cs, ce, "{") {
+            break
+        }
+        if sym == g_ls_type_identifier || sym == g_sym_identifier {
+            if !ast_src_eq(src, cs, ce, "impl") && !ast_src_eq(src, cs, ce, "for") {
+                last_st = cs
+                last_en = ce
+            }
+        }
+        off = ce
+    }
+    return ChildSpan.{ sym: g_ls_type_identifier, st: last_st, en: last_en }
+}
+
+func lint_fn_recv_span(src: []u8, fn_nd: u32, fn_st: u32) -> ChildSpan {
+    g_lint_poll_nd[0] = fn_nd
+    g_lint_poll_off[0] = fn_st
+    var sp: u32 = 1
+    while sp > 0u32 {
+        sp -= 1
+        let cur: u32 = g_lint_poll_nd[sp as usize]
+        let cur_off: u32 = g_lint_poll_off[sp as usize]
+        let ci: usize = cur as usize
+        let sym: u32 = cst_sym[ci] as u32
+        if sym == g_sym_block {
+            continue
+        }
+        if sym == g_sym_param {
+            let kc: u32 = cst_kids_len[ci]
+            let ks: u32 = cst_kids_start[ci]
+            var off: u32 = cur_off
+            for j in 0..kc {
+                let ch: u32 = cst_kids[(ks + j) as usize]
+                let chi: usize = ch as usize
+                let cs: u32 = off + cst_pad[chi]
+                let ce: u32 = cs + cst_size[chi]
+                if (cst_sym[chi] as u32) == g_sym_identifier {
+                    return ChildSpan.{ sym: g_sym_identifier, st: cs, en: ce }
+                }
+                off = ce
+            }
+            break
+        }
+        let kc: u32 = cst_kids_len[ci]
+        let ks: u32 = cst_kids_start[ci]
+        var off: u32 = cur_off
+        let base: u32 = sp
+        for i in 0..kc {
+            let ch: u32 = cst_kids[(ks + i) as usize]
+            let chi: usize = ch as usize
+            let ce: u32 = off + cst_pad[chi] + cst_size[chi]
+            if sp < LINT_MAX_POLL_STK {
+                g_lint_poll_nd[sp as usize] = ch
+                g_lint_poll_off[sp as usize] = off
+                sp += 1
+            } else {
+                g_lint_overflow = true
+            }
+            off = ce
+        }
+        var l: u32 = base
+        var r: u32 = sp
+        while (l + 1u32) < r {
+            r -= 1
+            let tn: u32 = g_lint_poll_nd[l as usize]
+            let to: u32 = g_lint_poll_off[l as usize]
+            g_lint_poll_nd[l as usize] = g_lint_poll_nd[r as usize]
+            g_lint_poll_off[l as usize] = g_lint_poll_off[r as usize]
+            g_lint_poll_nd[r as usize] = tn
+            g_lint_poll_off[r as usize] = to
+            l += 1
+        }
+    }
+    return ChildSpan.{ sym: AST_SYM_NONE, st: 0u32, en: 0u32 }
+}
+
+func lint_fn_register(src: []u8, fn_nd: u32, fn_off: u32, owner_st: u32, owner_en: u32, name_st: u32, name_en: u32) -> void {
+    if name_en <= name_st {
+        return
+    }
+    if g_lint_fn_count >= LINT_MAX_GPU_FNS {
+        g_lint_overflow = true
+        return
+    }
+    let uflags: u32 = lint_fn_uses_flags(src, fn_nd, fn_off)
+    let slot: usize = g_lint_fn_count as usize
+    g_lint_fn_node[slot] = fn_nd
+    g_lint_fn_off[slot] = fn_off
+    g_lint_fn_owner_st[slot] = owner_st
+    g_lint_fn_owner_en[slot] = owner_en
+    g_lint_fn_name_st[slot] = name_st
+    g_lint_fn_name_en[slot] = name_en
+    g_lint_fn_uflags[slot] = uflags
+    g_lint_fn_is_gpu[slot] = (uflags & 2u32) != 0
+    g_lint_fn_count += 1
+}
+
+func lint_is_local_gpu_fn(src: []u8, st: u32, en: u32) -> bool {
+    var i: u32 = 0
+    while i < g_lint_fn_count {
+        let slot: usize = i as usize
+        if g_lint_fn_is_gpu[slot] && g_lint_fn_owner_en[slot] == g_lint_fn_owner_st[slot] && ast_span_eq(src, st, en, g_lint_fn_name_st[slot], g_lint_fn_name_en[slot]) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func lint_is_local_gpu_method(src: []u8, owner_st: u32, owner_en: u32, mem_st: u32, mem_en: u32) -> bool {
+    if owner_en <= owner_st {
+        return false
+    }
+    var i: u32 = 0
+    while i < g_lint_fn_count {
+        let slot: usize = i as usize
+        if g_lint_fn_is_gpu[slot] && g_lint_fn_owner_en[slot] > g_lint_fn_owner_st[slot] && ast_span_eq(src, owner_st, owner_en, g_lint_fn_owner_st[slot], g_lint_fn_owner_en[slot]) && ast_span_eq(src, mem_st, mem_en, g_lint_fn_name_st[slot], g_lint_fn_name_en[slot]) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func lint_fn_has_direct_gpu_submit(src: []u8, slot_idx: u32) -> bool {
+    let slot: usize = slot_idx as usize
+    let fn_nd: u32 = g_lint_fn_node[slot]
+    let fn_off: u32 = g_lint_fn_off[slot]
+    let uflags: u32 = g_lint_fn_uflags[slot]
+    let check_gpu: bool = (uflags & 2u32) != 0
+    let single_gpu_cap: bool = check_gpu && (uflags & 8u32) == 0
+    if check_gpu {
+        lint_fn_collect_gpu_handles(src, fn_nd, fn_off)
+    }
+    g_lint_stk_nd[0] = fn_nd
+    g_lint_stk_off[0] = fn_off
+    var sp: u32 = 1
+    while sp > 0u32 {
+        sp -= 1
+        let cur: u32 = g_lint_stk_nd[sp as usize]
+        let cur_off: u32 = g_lint_stk_off[sp as usize]
+        let ci: usize = cur as usize
+        let sym: u32 = cst_sym[ci] as u32
+        if sym == g_ls_call_expr && lint_extract_callee(src, cur, cur_off) {
+            if g_lint_callee_sym == g_ls_scoped_ident || g_lint_callee_sym == g_ls_field_expr {
+                let dot: u32 = lint_split_dot(src, g_lint_callee_st, g_lint_callee_en)
+                if dot < g_lint_callee_en {
+                    let pkg_id: u32 = lint_resolve_pkg(src, g_lint_callee_st, dot)
+                    let mem_st: u32 = dot + 1u32
+                    let mem_en: u32 = g_lint_callee_en
+                    if lint_is_gpu_submit_resolved(src, pkg_id, mem_st, mem_en) {
+                        return true
+                    }
+                    if check_gpu && lint_is_p9_gpu_call(src, cur, cur_off, pkg_id, mem_st, mem_en, single_gpu_cap) {
+                        return true
+                    }
+                }
+            }
+        }
+        let kc: u32 = cst_kids_len[ci]
+        let ks: u32 = cst_kids_start[ci]
         var off: u32 = cur_off
         for i in 0..kc {
             let ch: u32 = cst_kids[(ks + i) as usize]
@@ -574,49 +1366,241 @@ func lint_fn_polls_window(src: []u8, fn_nd: u32, decl_st: u32) -> bool {
     return false
 }
 
-func lint_check_body(src: []u8, decl_idx: u32, root_nd: u32, decl_st: u32, check_gpu: bool, check_pure: bool, check_submit: bool, window_loop: bool) -> void {
+func lint_fn_calls_gpu_fn(src: []u8, slot_idx: u32) -> bool {
+    let slot: usize = slot_idx as usize
+    let fn_nd: u32 = g_lint_fn_node[slot]
+    let fn_off: u32 = g_lint_fn_off[slot]
+    let owner_st: u32 = g_lint_fn_owner_st[slot]
+    let owner_en: u32 = g_lint_fn_owner_en[slot]
+    var recv_st: u32 = 0u32
+    var recv_en: u32 = 0u32
+    if owner_en > owner_st {
+        let rv: ChildSpan = lint_fn_recv_span(src, fn_nd, fn_off)
+        recv_st = rv.st
+        recv_en = rv.en
+    }
+    g_lint_stk_nd[0] = fn_nd
+    g_lint_stk_off[0] = fn_off
+    var sp: u32 = 1
+    while sp > 0u32 {
+        sp -= 1
+        let cur: u32 = g_lint_stk_nd[sp as usize]
+        let cur_off: u32 = g_lint_stk_off[sp as usize]
+        let ci: usize = cur as usize
+        let sym: u32 = cst_sym[ci] as u32
+        if sym == g_ls_call_expr && lint_extract_callee(src, cur, cur_off) {
+            if g_lint_callee_sym == g_sym_identifier {
+                if lint_is_local_gpu_fn(src, g_lint_callee_st, g_lint_callee_en) {
+                    return true
+                }
+            } else if g_lint_callee_sym == g_ls_scoped_ident || g_lint_callee_sym == g_ls_field_expr {
+                let dot: u32 = lint_split_dot(src, g_lint_callee_st, g_lint_callee_en)
+                if dot < g_lint_callee_en {
+                    let mem_st: u32 = dot + 1u32
+                    let mem_en: u32 = g_lint_callee_en
+                    if lint_is_local_gpu_method(src, g_lint_callee_st, dot, mem_st, mem_en) {
+                        return true
+                    }
+                    if owner_en > owner_st && recv_en > recv_st && ast_span_eq(src, g_lint_callee_st, dot, recv_st, recv_en) {
+                        if lint_is_local_gpu_method(src, owner_st, owner_en, mem_st, mem_en) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        let kc: u32 = cst_kids_len[ci]
+        let ks: u32 = cst_kids_start[ci]
+        var off: u32 = cur_off
+        for i in 0..kc {
+            let ch: u32 = cst_kids[(ks + i) as usize]
+            let chi: usize = ch as usize
+            let ce: u32 = off + cst_pad[chi] + cst_size[chi]
+            if sp < LINT_MAX_STK {
+                g_lint_stk_nd[sp as usize] = ch
+                g_lint_stk_off[sp as usize] = off
+                sp += 1
+            } else {
+                g_lint_overflow = true
+            }
+            off = ce
+        }
+    }
+    return false
+}
+
+// Collects same-file functions and impl methods, seeds direct GPU submitters
+// and `uses /gpu` functions, then propagates transitively to a fixed point.
+func lint_collect_gpu_fns(src: []u8) -> void {
+    g_lint_fn_count = 0u32
+    for di in 0..g_ast_decl_count {
+        let idx: usize = di as usize
+        let kind: u32 = ast_kind[idx]
+        let nd: u32 = ast_cst_node[idx]
+        let decl_st: u32 = lint_decl_start(di)
+        if kind == AST_DECL_FN {
+            if (ast_flags[idx] & AST_FLAG_RECEIVER) != 0 {
+                continue
+            }
+            lint_fn_register(src, nd, decl_st, 0u32, 0u32, ast_name_start[idx], ast_name_end[idx])
+        } else if kind == AST_DECL_IMPL {
+            let owner: ChildSpan = lint_impl_owner_span(src, nd, decl_st)
+            g_lint_impl_nd[0] = nd
+            g_lint_impl_off[0] = decl_st
+            var isp: u32 = 1
+            while isp > 0u32 {
+                isp -= 1
+                let cur: u32 = g_lint_impl_nd[isp as usize]
+                let cur_off: u32 = g_lint_impl_off[isp as usize]
+                let ci: usize = cur as usize
+                let sym: u32 = cst_sym[ci] as u32
+                if sym == g_sym_fn_decl {
+                    let fname: ChildSpan = lint_fn_name_span(src, cur, cur_off)
+                    lint_fn_register(src, cur, cur_off, owner.st, owner.en, fname.st, fname.en)
+                    continue
+                }
+                if cur != nd && sym == g_sym_block {
+                    continue
+                }
+                let kc: u32 = cst_kids_len[ci]
+                let ks: u32 = cst_kids_start[ci]
+                var off: u32 = cur_off
+                for i in 0..kc {
+                    let ch: u32 = cst_kids[(ks + i) as usize]
+                    let chi: usize = ch as usize
+                    let ce: u32 = off + cst_pad[chi] + cst_size[chi]
+                    if isp < 256u32 {
+                        g_lint_impl_nd[isp as usize] = ch
+                        g_lint_impl_off[isp as usize] = off
+                        isp += 1
+                    } else {
+                        g_lint_overflow = true
+                    }
+                    off = ce
+                }
+            }
+        }
+    }
+    var i: u32 = 0
+    while i < g_lint_fn_count {
+        let slot: usize = i as usize
+        if !g_lint_fn_is_gpu[slot] && lint_fn_has_direct_gpu_submit(src, i) {
+            g_lint_fn_is_gpu[slot] = true
+        }
+        i += 1
+    }
+    var iter: u32 = 0
+    var changed: bool = true
+    while changed && iter < g_lint_fn_count {
+        changed = false
+        i = 0u32
+        while i < g_lint_fn_count {
+            let slot: usize = i as usize
+            if !g_lint_fn_is_gpu[slot] && lint_fn_calls_gpu_fn(src, i) {
+                g_lint_fn_is_gpu[slot] = true
+                changed = true
+            }
+            i += 1
+        }
+        iter += 1
+    }
+}
+
+// True when this SPECIFIC loop node directly calls PollGraphWindow or
+// window.graph_poll (without descending into nested loops).
+func lint_loop_polls_window(src: []u8, loop_nd: u32, loop_st: u32) -> bool {
+    g_lint_poll_nd[0] = loop_nd
+    g_lint_poll_off[0] = loop_st
+    var sp: u32 = 1
+    while sp > 0u32 {
+        sp -= 1
+        let cur: u32 = g_lint_poll_nd[sp as usize]
+        let cur_off: u32 = g_lint_poll_off[sp as usize]
+        let ci: usize = cur as usize
+        let sym: u32 = cst_sym[ci] as u32
+        if cur != loop_nd && (sym == g_ls_for_stmt || sym == g_ls_while_stmt) {
+            continue
+        }
+        if sym == g_ls_call_expr && lint_extract_callee(src, cur, cur_off) {
+            if g_lint_callee_sym == g_ls_scoped_ident || g_lint_callee_sym == g_ls_field_expr {
+                let dot: u32 = lint_split_dot(src, g_lint_callee_st, g_lint_callee_en)
+                if dot < g_lint_callee_en {
+                    let pkg_id: u32 = lint_resolve_pkg(src, g_lint_callee_st, dot)
+                    if lint_is_window_poll_resolved(src, pkg_id, dot + 1u32, g_lint_callee_en) {
+                        return true
+                    }
+                }
+            }
+        }
+        let kc: u32 = cst_kids_len[ci]
+        let ks: u32 = cst_kids_start[ci]
+        var off: u32 = cur_off
+        for i in 0..kc {
+            let ch: u32 = cst_kids[(ks + i) as usize]
+            let chi: usize = ch as usize
+            let ce: u32 = off + cst_pad[chi] + cst_size[chi]
+            if sp < LINT_MAX_POLL_STK {
+                g_lint_poll_nd[sp as usize] = ch
+                g_lint_poll_off[sp as usize] = off
+                sp += 1
+            } else {
+                g_lint_overflow = true
+            }
+            off = ce
+        }
+    }
+    return false
+}
+
+func lint_check_body(src: []u8, decl_idx: u32, root_nd: u32, decl_st: u32, check_gpu: bool, check_pure: bool, check_submit: bool, has_window_cap: bool, single_gpu_cap: bool) -> void {
+    if check_gpu {
+        lint_fn_collect_gpu_handles(src, root_nd, decl_st)
+    } else {
+        g_lint_gpu_h_count = 0u32
+        g_lint_nongpu_h_count = 0u32
+    }
     g_lint_stk_nd[0] = root_nd
     g_lint_stk_off[0] = decl_st
     g_lint_stk_loop[0] = 0u16
+    g_lint_stk_exempt[0] = 0u16
     var sp: u32 = 1
     while sp > 0u32 {
         sp -= 1
         let cur: u32 = g_lint_stk_nd[sp as usize]
         let cur_off: u32 = g_lint_stk_off[sp as usize]
         let cur_loop: u32 = g_lint_stk_loop[sp as usize] as u32
+        let cur_exempt: u32 = g_lint_stk_exempt[sp as usize] as u32
         let ci: usize = cur as usize
         let sym: u32 = cst_sym[ci] as u32
         let kc: u32 = cst_kids_len[ci]
         let ks: u32 = cst_kids_start[ci]
         // KD7001 / KD7003: call_expr callee inspection
         if sym == g_ls_call_expr && (((check_gpu || check_submit) && cur_loop > 0u32) || check_pure) {
-            var coff: u32 = cur_off
-            var j: u32 = 0
-            while j < kc {
-                let cch: u32 = cst_kids[(ks + j) as usize]
-                let cchi: usize = cch as usize
-                if (cst_sym[cchi] as u32) == g_ls_comment {
-                    coff = coff + cst_pad[cchi] + cst_size[cchi]
-                    j += 1
-                    continue
-                }
-                let un: u32 = lint_unwrap_expr(src, cch, coff)
-                let ui: usize = un as usize
-                let usym: u32 = cst_sym[ui] as u32
-                if usym == g_ls_comment {
-                    coff = coff + cst_pad[cchi] + cst_size[cchi]
-                    j += 1
-                    continue
-                }
-                let us: u32 = g_lint_unw_off + cst_pad[ui]
-                let ue: u32 = us + cst_size[ui]
+            if lint_extract_callee(src, cur, cur_off) {
+                let usym: u32 = g_lint_callee_sym
+                let us: u32 = g_lint_callee_st
+                let ue: u32 = g_lint_callee_en
+                let in_frame_loop: bool = cur_exempt > 0u32 && cur_loop == cur_exempt
                 if usym == g_ls_scoped_ident || usym == g_ls_field_expr {
                     if cur_loop > 0u32 {
-                        let p9_gpu: bool = check_gpu && (lint_span_starts_with(src, us, ue, "p9.") || lint_span_starts_with(src, us, ue, "plan9."))
-                        let is_submit: bool = check_submit && lint_is_gpu_submit_call(src, us, ue)
-                        let window_present: bool = window_loop && ast_src_eq(src, us, ue, "selena.SubmitGraph")
-                        if p9_gpu || (is_submit && !window_present) {
-                            lint_push(LINT_KD7001, us, decl_idx)
+                        let dot: u32 = lint_split_dot(src, us, ue)
+                        if dot < ue {
+                            let pkg_id: u32 = lint_resolve_pkg(src, us, dot)
+                            let mem_st: u32 = dot + 1u32
+                            let p9_gpu: bool = check_gpu && lint_is_p9_gpu_call(src, cur, cur_off, pkg_id, mem_st, ue, single_gpu_cap)
+                            let is_submit: bool = check_submit && lint_is_gpu_submit_resolved(src, pkg_id, mem_st, ue)
+                            let window_present: bool = in_frame_loop && pkg_id == LINT_PKG_SELENA && ast_src_eq(src, mem_st, ue, "SubmitGraph")
+                            var is_method_submit: bool = false
+                            if check_submit {
+                                if lint_is_local_gpu_method(src, us, dot, mem_st, ue) {
+                                    is_method_submit = true
+                                } else if g_lint_cur_owner_en > g_lint_cur_owner_st && g_lint_cur_recv_en > g_lint_cur_recv_st && ast_span_eq(src, us, dot, g_lint_cur_recv_st, g_lint_cur_recv_en) {
+                                    is_method_submit = lint_is_local_gpu_method(src, g_lint_cur_owner_st, g_lint_cur_owner_en, mem_st, ue)
+                                }
+                            }
+                            if p9_gpu || (is_submit && !window_present) || is_method_submit {
+                                lint_push(LINT_KD7001, us, decl_idx)
+                            }
                         }
                     }
                     if check_pure {
@@ -624,16 +1608,11 @@ func lint_check_body(src: []u8, decl_idx: u32, root_nd: u32, decl_st: u32, check
                             lint_push(LINT_KD7003, us, decl_idx)
                         }
                     }
-                    break
-                }
-                if usym == g_sym_identifier {
-                    if cur_loop > 0u32 && check_submit && !window_loop && lint_is_local_gpu_fn(src, us, ue) {
+                } else if usym == g_sym_identifier {
+                    if cur_loop > 0u32 && check_submit && lint_is_local_gpu_fn(src, us, ue) {
                         lint_push(LINT_KD7001, us, decl_idx)
                     }
-                    break
                 }
-                coff = coff + cst_pad[cchi] + cst_size[cchi]
-                j += 1
             }
         }
         // KD7011: dead constant branch `if true` / `if false` / `while false`
@@ -676,8 +1655,12 @@ func lint_check_body(src: []u8, decl_idx: u32, root_nd: u32, decl_st: u32, check
             }
         }
         var next_loop: u32 = cur_loop
+        var next_exempt: u32 = cur_exempt
         if sym == g_ls_for_stmt || sym == g_ls_while_stmt {
             next_loop = cur_loop + 1
+            if has_window_cap && cur_loop == 0u32 && lint_loop_polls_window(src, cur, cur_off) {
+                next_exempt = next_loop
+            }
         }
         var off: u32 = cur_off
         for i in 0..kc {
@@ -688,6 +1671,7 @@ func lint_check_body(src: []u8, decl_idx: u32, root_nd: u32, decl_st: u32, check
                 g_lint_stk_nd[sp as usize] = ch
                 g_lint_stk_off[sp as usize] = off
                 g_lint_stk_loop[sp as usize] = next_loop as u16
+                g_lint_stk_exempt[sp as usize] = next_exempt as u16
                 sp += 1
             } else {
                 g_lint_overflow = true
@@ -720,6 +1704,7 @@ func lint_fn_is_test_name(src: []u8, fn_nd: u32, fn_st: u32) -> bool {
 }
 
 func lint_check_impl_decl(src: []u8, decl_idx: u32, impl_nd: u32, decl_st: u32) -> void {
+    let owner: ChildSpan = lint_impl_owner_span(src, impl_nd, decl_st)
     g_lint_impl_nd[0] = impl_nd
     g_lint_impl_off[0] = decl_st
     var isp: u32 = 1
@@ -734,8 +1719,18 @@ func lint_check_impl_decl(src: []u8, decl_idx: u32, impl_nd: u32, decl_st: u32) 
             let check_gpu: bool = (uflags & 2u32) != 0
             let is_test: bool = lint_fn_is_test_name(src, cur, cur_off)
             let check_pure: bool = (uflags & 1u32) == 0 && !is_test
-            let window_loop: bool = (uflags & 4u32) != 0 && lint_fn_polls_window(src, cur, cur_off)
-            lint_check_body(src, decl_idx, cur, cur_off, check_gpu, check_pure, true, window_loop)
+            let has_window_cap: bool = (uflags & 4u32) != 0
+            let single_gpu_cap: bool = check_gpu && (uflags & 8u32) == 0
+            let rv: ChildSpan = lint_fn_recv_span(src, cur, cur_off)
+            g_lint_cur_owner_st = owner.st
+            g_lint_cur_owner_en = owner.en
+            g_lint_cur_recv_st = rv.st
+            g_lint_cur_recv_en = rv.en
+            lint_check_body(src, decl_idx, cur, cur_off, check_gpu, check_pure, true, has_window_cap, single_gpu_cap)
+            g_lint_cur_owner_st = 0u32
+            g_lint_cur_owner_en = 0u32
+            g_lint_cur_recv_st = 0u32
+            g_lint_cur_recv_en = 0u32
             continue
         }
         if cur != impl_nd && sym == g_sym_block {
@@ -769,6 +1764,7 @@ func lint_run(blob: []u8, src: []u8, strict: bool) -> LintSummary {
         lint_init_syms(blob)
     }
     lint_reset()
+    lint_collect_imports(src)
     lint_collect_gpu_fns(src)
     for di in 0..g_ast_decl_count {
         let idx: usize = di as usize
@@ -785,12 +1781,21 @@ func lint_run(blob: []u8, src: []u8, strict: bool) -> LintSummary {
             let check_gpu: bool = (uflags & 2u32) != 0
             let is_test: bool = lint_span_starts_with(src, ast_name_start[idx], ast_name_end[idx], "test_")
             let check_pure: bool = (uflags & 1u32) == 0 && !is_test
-            let window_loop: bool = (uflags & 4u32) != 0 && lint_fn_polls_window(src, nd, decl_st)
-            lint_check_body(src, di, nd, decl_st, check_gpu, check_pure, true, window_loop)
+            let has_window_cap: bool = (uflags & 4u32) != 0
+            let single_gpu_cap: bool = check_gpu && (uflags & 8u32) == 0
+            g_lint_cur_owner_st = 0u32
+            g_lint_cur_owner_en = 0u32
+            g_lint_cur_recv_st = 0u32
+            g_lint_cur_recv_en = 0u32
+            lint_check_body(src, di, nd, decl_st, check_gpu, check_pure, true, has_window_cap, single_gpu_cap)
         } else if kind == AST_DECL_IMPL {
             lint_check_impl_decl(src, di, nd, decl_st)
         } else if kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
-            lint_check_body(src, di, nd, decl_st, false, false, false, false)
+            g_lint_cur_owner_st = 0u32
+            g_lint_cur_owner_en = 0u32
+            g_lint_cur_recv_st = 0u32
+            g_lint_cur_recv_en = 0u32
+            lint_check_body(src, di, nd, decl_st, false, false, false, false, false)
         }
     }
     return lint_summary()

@@ -127,6 +127,9 @@ func TlasInvert(xf: TlasMat4) -> ?TlasMat4 {
     let itx = -(r00 * tx + r01 * ty + r02 * tz)
     let ity = -(r10 * tx + r11 * ty + r12 * tz)
     let itz = -(r20 * tx + r21 * ty + r22 * tz)
+    if !numeric.IsFiniteF64(r00) || !numeric.IsFiniteF64(r01) || !numeric.IsFiniteF64(r02) || !numeric.IsFiniteF64(r10) || !numeric.IsFiniteF64(r11) || !numeric.IsFiniteF64(r12) || !numeric.IsFiniteF64(r20) || !numeric.IsFiniteF64(r21) || !numeric.IsFiniteF64(r22) || !numeric.IsFiniteF64(itx) || !numeric.IsFiniteF64(ity) || !numeric.IsFiniteF64(itz) {
+        return none
+    }
     return some(TlasMat4.{ m: [r00, r01, r02, itx, r10, r11, r12, ity, r20, r21, r22, itz, 0.0, 0.0, 0.0, 1.0] })
 }
 
@@ -206,6 +209,10 @@ func MakeBlasMesh(points: []Vec3, normals: []Vec3, uvs: []Vec3, indices: []u32, 
 }
 
 // Construct a static or motion-blurred TlasInstance with conservative world bounds.
+// Shutter-time motion uses linear affine matrix interpolation (TlasLerp), which
+// is exact for pure translation and small rotations; for large rigid rotations
+// (e.g. 180 deg) whose midpoint affine blend becomes singular, TraceTlas and
+// AnyTlas safely skip the singular instance instead of fabricating an inverse.
 @assert_fact(allocates == none)
 func MakeTlasInstance(blasIdx: usize, localBox: BVHBox, xform0: TlasMat4, xform1: TlasMat4, materialId: u32, objectId: u32, primPath: str) -> ?TlasInstance {
     let inv0 = TlasInvert(xform0)
@@ -292,20 +299,30 @@ func BuildTlas(instances: []TlasInstance, mut nodes: []mut BVHNode, mut order: [
     return used
 }
 
+struct tlasResolvedXform {
+    xf: TlasMat4,
+    invXf: TlasMat4,
+    valid: bool,
+}
+
+// Resolve affine transform and exact inverse at shutter time t in [0, 1].
+// Returns valid == false when linear interpolation yields a singular matrix
+// (e.g. 180-degree rigid rotation at t = 0.5). Callers must skip invalid
+// entries rather than lerping endpoint inverses.
 @assert_fact(allocates == none)
-func tlasResolveXforms(inst: &TlasInstance, t: f64) -> (TlasMat4, TlasMat4) {
+func tlasResolveXforms(inst: &TlasInstance, t: f64) -> tlasResolvedXform {
     if t <= 0.0 || tlasMatEqual(&inst.xform0, &inst.xform1) {
-        return (inst.xform0, inst.invXform0)
+        return tlasResolvedXform.{ xf: inst.xform0, invXf: inst.invXform0, valid: true }
     }
     if t >= 1.0 {
-        return (inst.xform1, inst.invXform1)
+        return tlasResolvedXform.{ xf: inst.xform1, invXf: inst.invXform1, valid: true }
     }
     let xf = TlasLerp(inst.xform0, inst.xform1, t)
     let invOpt = TlasInvert(xf)
     if invOpt.has_val {
-        return (xf, invOpt.val)
+        return tlasResolvedXform.{ xf: xf, invXf: invOpt.val, valid: true }
     }
-    return (xf, TlasLerp(inst.invXform0, inst.invXform1, t))
+    return tlasResolvedXform.{ valid: false }
 }
 
 // Trace a world-space ray through the two-level hierarchy at shutter `time` in
@@ -349,7 +366,11 @@ func TraceTlas(tlasNodes: []BVHNode, order: []u32, instances: []TlasInstance, bl
                 continue
             }
             let blas = &blasList[inst.blasIdx]
-            let (xf, invXf) = tlasResolveXforms(inst, tShutter)
+            let resolved = tlasResolveXforms(inst, tShutter)
+            if !resolved.valid {
+                continue
+            }
+            let invXf = resolved.invXf
             let localOrig = TlasTransformPoint(&invXf, orig)
             let localDir = TlasTransformVector(&invXf, dir)
             let localRay = BVHRay.{ origin: localOrig, direction: localDir, tMin: tMin, tMax: limit }
@@ -430,7 +451,11 @@ func AnyTlas(tlasNodes: []BVHNode, order: []u32, instances: []TlasInstance, blas
                 continue
             }
             let blas = &blasList[inst.blasIdx]
-            let (_xf, invXf) = tlasResolveXforms(inst, tShutter)
+            let resolved = tlasResolveXforms(inst, tShutter)
+            if !resolved.valid {
+                continue
+            }
+            let invXf = resolved.invXf
             let localOrig = TlasTransformPoint(&invXf, orig)
             let localDir = TlasTransformVector(&invXf, dir)
             let localRay = BVHRay.{ origin: localOrig, direction: localDir, tMin: tMin, tMax: tMax }
