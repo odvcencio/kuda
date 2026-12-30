@@ -53,8 +53,8 @@ To look something up:
 | `std.web` | HTTP/1.1 framing, WebSocket, server-sent events, signed sessions/CSRF/flash, cache tags, scoped CSS, safe HTML/URL escaping, and 24-byte GSXM patches |
 | `std.https` | Fetches a file over HTTPS |
 | `std.url` | Takes `http`, `https` and `unix` addresses apart, and has percent-encoding |
-| `std.tls` | A TLS 1.3 client. Nobody outside this project has reviewed it. |
-| `std.x509` | Reads certificates and checks a chain |
+| `std.tls` | TLS 1.3, client and server, with or without a client certificate. Nobody outside this project has reviewed it. |
+| `std.x509` | Reads certificates, checks the chain of a server or a client, and makes P-256 certificates |
 | `std.mesh` | Encrypted packets between two nodes over UDP, with keys that are meant to resist quantum computers. Nobody outside this project has reviewed it. |
 | `std.plan9` | The messages of the 9P2000.L protocol, a small client for TCP and Unix sockets, a server for one folder, and a check of the seal in a program file |
 
@@ -73,7 +73,7 @@ To look something up:
 | `std.mldsa` | Digital signatures with ML-DSA-65 |
 | `std.factotum` | A vault of up to 32 secret keys that signs and seals for other programs and does not give a key out |
 
-`std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key. In `std.ec` only `SignDeterministic` and `PublicKey` are for private keys: no branch, index, loop count or division in them depends on the key or on the nonce. Both work on P-256 only and refuse P-384.
+`std.rsa` and `std.bigmod` take time that depends on their input. Use them with public values only, never with a private key. In `std.ec` only `SignDeterministic` and `PublicKey` are for private keys: no branch, index, loop count or division in them depends on the key or on the nonce. Both work on P-256 only and refuse P-384. Before they return they write zeros over the stack that they used. They do not clear your own copies of the key, the registers or the stacks of other threads.
 
 ### Graphics, animation and tasks
 

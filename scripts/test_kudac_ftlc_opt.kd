@@ -1,0 +1,348 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for FTLC/MIR overdrive optimizations:
+//   - Constant division/modulo magic lowering (u32/u64/i32/i64)
+//   - InstCombine identities & IEEE-754 NaN / -0.0 / 0*inf preservation
+//   - Cold-block outlining (hot loop correctness + OOB trap intact)
+//   - --diff-opt, --time (stderr), and --facts JSON (mir/div_magic/cold_blocks/spills)
+//   - proc.cell_seccomp live kernel filter test
+// Optional compiler path as first argument (default: "kuda").
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var savedOut: [262144]u8
+
+var savedLen: usize
+
+var factsBuf: [262144]u8
+
+var factsLen: usize
+
+var compiler: str
+
+var folder: str
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func runKuda(args: []str) -> i32 uses /proc:exec {
+    var cmd: [24]str
+    assert(args.len + 1 <= cmd.len)
+    cmd[0] = compiler
+    for i in 0..args.len {
+        cmd[i + 1] = args[i]
+    }
+    return run("/usr/bin/env", cmd[0..args.len + 1])
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func keep() -> str {
+    for i in 0..outputSize {
+        savedOut[i] = output[i]
+    }
+    savedLen = outputSize
+    return savedOut[0..savedLen].as_str()
+}
+
+func save(name: str, data: str) -> bool uses /fs:rw {
+    fs.unlink(name)
+    let res = fs.write_file(name, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func loadFacts(name: str) -> str uses /fs:ro {
+    factsLen = 0
+    let fd = fs.open_ro(name) ?? -1
+    if fd < 0 {
+        return ""
+    }
+    while factsLen < factsBuf.len {
+        let n = fs.read_fd(fd, factsBuf[factsLen..factsBuf.len]) ?? 0
+        if n == 0 {
+            break
+        }
+        factsLen += n
+    }
+    fs.close(fd)
+    return factsBuf[0..factsLen].as_str()
+}
+
+func verdict(what: str, ok: bool) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", what)
+        return
+    }
+    failed += 1
+    eprintln("FAIL {}, last output [{}]", what, text())
+}
+
+func countSub(hay: str, needle: str) -> usize {
+    if needle.len == 0 || hay.len < needle.len {
+        return 0
+    }
+    var count: usize = 0
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        var same = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            count += 1
+            i += needle.len
+        } else {
+            i += 1
+        }
+    }
+    return count
+}
+
+func maxJsonField(json: str, key: str) -> u64 {
+    if key.len == 0 || json.len < key.len {
+        return 0
+    }
+    var best: u64 = 0
+    var i: usize = 0
+    while i + key.len <= json.len {
+        var same = true
+        for j in 0..key.len {
+            if json[i + j] != key[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            var p = i + key.len
+            while p < json.len && (json[p] == 32 || json[p] == 9) {
+                p += 1
+            }
+            var val: u64 = 0
+            while p < json.len && json[p] >= 48 && json[p] <= 57 {
+                val = val * 10 + ((json[p] - 48) as u64)
+                p += 1
+            }
+            if val > best {
+                best = val
+            }
+            i = p
+        } else {
+            i += 1
+        }
+    }
+    return best
+}
+
+func trimNl(s: str) -> str {
+    var n = s.len
+    while n > 0 && (s[n - 1] == 10 || s[n - 1] == 13) {
+        n -= 1
+    }
+    return s[0..n]
+}
+
+func cleanupFolder() uses /proc:exec {
+    if folder.len > 0 {
+        let cleanup: [3]str = ["-rf", "--", folder]
+        let _ = run("/bin/rm", cleanup[..])
+    }
+}
+
+func testConstDivMod() -> str uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let body = "pkg main\n\nfunc u32_mix(x: u32) -> u64 {\n    var h: u64 = 0\n    h = h * 131 + (x / 1u32) as u64; h = h * 131 + (x % 1u32) as u64\n    h = h * 131 + (x / 2u32) as u64; h = h * 131 + (x % 2u32) as u64\n    h = h * 131 + (x / 3u32) as u64; h = h * 131 + (x % 3u32) as u64\n    h = h * 131 + (x / 5u32) as u64; h = h * 131 + (x % 5u32) as u64\n    h = h * 131 + (x / 6u32) as u64; h = h * 131 + (x % 6u32) as u64\n    h = h * 131 + (x / 7u32) as u64; h = h * 131 + (x % 7u32) as u64\n    h = h * 131 + (x / 9u32) as u64; h = h * 131 + (x % 9u32) as u64\n    h = h * 131 + (x / 10u32) as u64; h = h * 131 + (x % 10u32) as u64\n    h = h * 131 + (x / 12u32) as u64; h = h * 131 + (x % 12u32) as u64\n    h = h * 131 + (x / 28u32) as u64; h = h * 131 + (x % 28u32) as u64\n    h = h * 131 + (x / 100u32) as u64; h = h * 131 + (x % 100u32) as u64\n    h = h * 131 + (x / 255u32) as u64; h = h * 131 + (x % 255u32) as u64\n    h = h * 131 + (x / 256u32) as u64; h = h * 131 + (x % 256u32) as u64\n    h = h * 131 + (x / 65537u32) as u64; h = h * 131 + (x % 65537u32) as u64\n    h = h * 131 + (x / 0x7fffffffu32) as u64; h = h * 131 + (x % 0x7fffffffu32) as u64\n    h = h * 131 + (x / 0x80000000u32) as u64; h = h * 131 + (x % 0x80000000u32) as u64\n    h = h * 131 + (x / 0x80000001u32) as u64; h = h * 131 + (x % 0x80000001u32) as u64\n    h = h * 131 + (x / 0xffffffffu32) as u64; h = h * 131 + (x % 0xffffffffu32) as u64\n    return h\n}\n\nfunc u64_mix(x: u64) -> u64 {\n    var h: u64 = 0\n    h = h * 131 + (x / 1u64); h = h * 131 + (x % 1u64)\n    h = h * 131 + (x / 2u64); h = h * 131 + (x % 2u64)\n    h = h * 131 + (x / 3u64); h = h * 131 + (x % 3u64)\n    h = h * 131 + (x / 5u64); h = h * 131 + (x % 5u64)\n    h = h * 131 + (x / 6u64); h = h * 131 + (x % 6u64)\n    h = h * 131 + (x / 7u64); h = h * 131 + (x % 7u64)\n    h = h * 131 + (x / 9u64); h = h * 131 + (x % 9u64)\n    h = h * 131 + (x / 10u64); h = h * 131 + (x % 10u64)\n    h = h * 131 + (x / 12u64); h = h * 131 + (x % 12u64)\n    h = h * 131 + (x / 28u64); h = h * 131 + (x % 28u64)\n    h = h * 131 + (x / 100u64); h = h * 131 + (x % 100u64)\n    h = h * 131 + (x / 255u64); h = h * 131 + (x % 255u64)\n    h = h * 131 + (x / 256u64); h = h * 131 + (x % 256u64)\n    h = h * 131 + (x / 65537u64); h = h * 131 + (x % 65537u64)\n    h = h * 131 + (x / 0x7fffffffu64); h = h * 131 + (x % 0x7fffffffu64)\n    h = h * 131 + (x / 0x80000000u64); h = h * 131 + (x % 0x80000000u64)\n    h = h * 131 + (x / 0x80000001u64); h = h * 131 + (x % 0x80000001u64)\n    h = h * 131 + (x / 0xffffffffu64); h = h * 131 + (x % 0xffffffffu64)\n    return h\n}\n\nfunc i32_mix(x: i32) -> u64 {\n    var h: u64 = 0\n    h = h * 131 + ((x / 1i32) as u32) as u64; h = h * 131 + ((x % 1i32) as u32) as u64\n    h = h * 131 + ((x / 2i32) as u32) as u64; h = h * 131 + ((x % 2i32) as u32) as u64\n    h = h * 131 + ((x / 3i32) as u32) as u64; h = h * 131 + ((x % 3i32) as u32) as u64\n    h = h * 131 + ((x / 5i32) as u32) as u64; h = h * 131 + ((x % 5i32) as u32) as u64\n    h = h * 131 + ((x / 6i32) as u32) as u64; h = h * 131 + ((x % 6i32) as u32) as u64\n    h = h * 131 + ((x / 7i32) as u32) as u64; h = h * 131 + ((x % 7i32) as u32) as u64\n    h = h * 131 + ((x / 9i32) as u32) as u64; h = h * 131 + ((x % 9i32) as u32) as u64\n    h = h * 131 + ((x / 10i32) as u32) as u64; h = h * 131 + ((x % 10i32) as u32) as u64\n    h = h * 131 + ((x / 12i32) as u32) as u64; h = h * 131 + ((x % 12i32) as u32) as u64\n    h = h * 131 + ((x / 28i32) as u32) as u64; h = h * 131 + ((x % 28i32) as u32) as u64\n    h = h * 131 + ((x / 100i32) as u32) as u64; h = h * 131 + ((x % 100i32) as u32) as u64\n    h = h * 131 + ((x / 255i32) as u32) as u64; h = h * 131 + ((x % 255i32) as u32) as u64\n    h = h * 131 + ((x / 256i32) as u32) as u64; h = h * 131 + ((x % 256i32) as u32) as u64\n    h = h * 131 + ((x / 65537i32) as u32) as u64; h = h * 131 + ((x % 65537i32) as u32) as u64\n    h = h * 131 + ((x / 0x7fffffffi32) as u32) as u64; h = h * 131 + ((x % 0x7fffffffi32) as u32) as u64\n    h = h * 131 + ((x / -2i32) as u32) as u64; h = h * 131 + ((x % -2i32) as u32) as u64\n    h = h * 131 + ((x / -3i32) as u32) as u64; h = h * 131 + ((x % -3i32) as u32) as u64\n    h = h * 131 + ((x / -8i32) as u32) as u64; h = h * 131 + ((x % -8i32) as u32) as u64\n    if x != (-2147483647i32 - 1i32) {\n        h = h * 131 + ((x / -1i32) as u32) as u64; h = h * 131 + ((x % -1i32) as u32) as u64\n    }\n    return h\n}\n\nfunc i64_mix(x: i64) -> u64 {\n    var h: u64 = 0\n    h = h * 131 + (x / 1) as u64; h = h * 131 + (x % 1) as u64\n    h = h * 131 + (x / 2) as u64; h = h * 131 + (x % 2) as u64\n    h = h * 131 + (x / 3) as u64; h = h * 131 + (x % 3) as u64\n    h = h * 131 + (x / 5) as u64; h = h * 131 + (x % 5) as u64\n    h = h * 131 + (x / 6) as u64; h = h * 131 + (x % 6) as u64\n    h = h * 131 + (x / 7) as u64; h = h * 131 + (x % 7) as u64\n    h = h * 131 + (x / 9) as u64; h = h * 131 + (x % 9) as u64\n    h = h * 131 + (x / 10) as u64; h = h * 131 + (x % 10) as u64\n    h = h * 131 + (x / 12) as u64; h = h * 131 + (x % 12) as u64\n    h = h * 131 + (x / 28) as u64; h = h * 131 + (x % 28) as u64\n    h = h * 131 + (x / 100) as u64; h = h * 131 + (x % 100) as u64\n    h = h * 131 + (x / 255) as u64; h = h * 131 + (x % 255) as u64\n    h = h * 131 + (x / 256) as u64; h = h * 131 + (x % 256) as u64\n    h = h * 131 + (x / 65537) as u64; h = h * 131 + (x % 65537) as u64\n    h = h * 131 + (x / 0x7fffffff) as u64; h = h * 131 + (x % 0x7fffffff) as u64\n    h = h * 131 + (x / 0x80000000) as u64; h = h * 131 + (x % 0x80000000) as u64\n    h = h * 131 + (x / 0x80000001) as u64; h = h * 131 + (x % 0x80000001) as u64\n    h = h * 131 + (x / 0xffffffff) as u64; h = h * 131 + (x % 0xffffffff) as u64\n    h = h * 131 + (x / -2) as u64; h = h * 131 + (x % -2) as u64\n    h = h * 131 + (x / -3) as u64; h = h * 131 + (x % -3) as u64\n    h = h * 131 + (x / -8) as u64; h = h * 131 + (x % -8) as u64\n    if x != (-9223372036854775807 - 1) {\n        h = h * 131 + (x / -1) as u64; h = h * 131 + (x % -1) as u64\n    }\n    return h\n}\n\nfunc main() uses /io/stdout:wo {\n    var u32s: [9]u32 = [0u32, 1u32, 2u32, 7u32, 42u32, 1000u32, 0x7fffffffu32, 0x80000000u32, 0xffffffffu32]\n    var u64s: [11]u64 = [0u64, 1u64, 2u64, 7u64, 42u64, 1000u64, 0x7fffffffu64, 0x80000000u64, 0xffffffffu64, 0x7fffffffffffffffu64, 0xffffffffffffffffu64]\n    var i32s: [11]i32 = [0i32, 1i32, 2i32, 7i32, 42i32, 1000i32, 0x7fffffffi32, -1i32, -7i32, -1000i32, (-2147483647i32 - 1i32)]\n    var i64s: [15]i64 = [0, 1, 2, 7, 42, 1000, 0x7fffffff, 0x80000000, 0xffffffff, 0x7fffffffffffffff, -1, -7, -1000, -2147483648, (-9223372036854775807 - 1)]\n    var h: u64 = 0\n    for i in 0..9 { h = h * 131 + u32_mix(u32s[i]) }\n    for i in 0..11 { h = h * 131 + u64_mix(u64s[i]) }\n    for i in 0..11 { h = h * 131 + i32_mix(i32s[i]) }\n    for i in 0..15 { h = h * 131 + i64_mix(i64s[i]) }\n    println(\"{}\", h)\n}\n"
+    let src = path("divmod.kd")
+    let binMir = path("divmod_mir")
+    let binDir = path("divmod_dir")
+    assert(save(src, body))
+    let mirArgs: [4]str = ["build", "-o", binMir, src]
+    let rcMir = runKuda(mirArgs[..])
+    let dirArgs: [5]str = ["build", "--direct", "-o", binDir, src]
+    let rcDir = runKuda(dirArgs[..])
+    let diffArgs: [3]str = ["build", "--diff-opt", src]
+    let rcDiff = runKuda(diffArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(binMir, empty[..])
+    let outMir = keep()
+    let rcRunDir = run(binDir, empty[..])
+    let outDir = text()
+    verdict("divmod: builds with MIR, --direct, and --diff-opt", rcMir == 0 && rcDir == 0 && rcDiff == 0)
+    verdict("divmod: u32/u64/i32/i64 const div/mod matches --direct", rcRunMir == 0 && rcRunDir == 0 && outMir == outDir && outMir.len > 1)
+    return src
+}
+
+func testInstCombine() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let body = "pkg main\n\nimport std.math\n\nfunc ic_u64(x: u64) -> u64 {\n    let a = (x ^ x) + (x - x) + (x & x) + (x | x)\n    let b = (x + 0) + (x * 1) + (x * 0) + (x / 1) + (x % 1)\n    let c = ((x + 5) + 7) ^ ((x & 0xff) & 0x0f) ^ ((x | 1) | 4) ^ ((x ^ 3) ^ 5)\n    let d = ((x << 2) << 3) + ((x >> 2) >> 1)\n    let e = (x * 8) + (x / 16) + (x % 32)\n    return a + b + c + d + e\n}\n\nfunc ic_i64(x: i64) -> i64 {\n    let a = (x ^ x) + (x - x) + (x & x) + (x | x)\n    let b = (x + 0) + (x * 1) + (x * 0) + (x / 1) + (x % 1)\n    let c = ((x + 5) + 7) ^ ((x & 0xff) & 0x0f) ^ ((x | 1) | 4) ^ ((x ^ 3) ^ 5)\n    let d = (x << 2) << 3\n    return a + b + c + d\n}\n\nfunc is_nan64(bits: u64) -> bool {\n    return ((bits >> 52) & 0x7ff) == 0x7ff && (bits & 0xfffffffffffff) != 0\n}\n\nfunc is_nan32(bits: u32) -> bool {\n    return ((bits >> 23) & 0xff) == 0xff && (bits & 0x7fffff) != 0\n}\n\nfunc main() uses /io/stdout:wo {\n    var us: [5]u64 = [0u64, 1u64, 37u64, 1025u64, 0xffffffff00001234u64]\n    var is: [5]i64 = [-1025, -7, 0, 42, 1234567]\n    var h: u64 = 0\n    for i in 0..5 {\n        h = h * 131 + ic_u64(us[i])\n        h = h * 131 + (ic_i64(is[i]) as u64)\n    }\n    var f64s: [3]f64 = [math.f64_from_bits(0x7ff8000000000001u64), math.f64_from_bits(0x8000000000000000u64), math.f64_from_bits(0x7ff0000000000000u64)]\n    var f32s: [3]f32 = [math.f32_from_bits(0x7fc00001u32), math.f32_from_bits(0x80000000u32), math.f32_from_bits(0x7f800000u32)]\n    let nanSub64 = is_nan64(math.f64_bits(f64s[0] - f64s[0]))\n    let negZ64 = math.f64_bits(f64s[1] + 0.0)\n    let zeroInf64 = is_nan64(math.f64_bits(0.0 * f64s[2]))\n    let nanSub32 = is_nan32(math.f32_bits(f32s[0] - f32s[0]))\n    let negZ32 = math.f32_bits(f32s[1] + 0.0f32)\n    let zeroInf32 = is_nan32(math.f32_bits(0.0f32 * f32s[2]))\n    println(\"{} {} {} {} {} {} {}\", h, nanSub64, negZ64, zeroInf64, nanSub32, negZ32, zeroInf32)\n}\n"
+    let src = path("instcombine.kd")
+    let binMir = path("instcombine_mir")
+    let binDir = path("instcombine_dir")
+    assert(save(src, body))
+    let mirArgs: [4]str = ["build", "-o", binMir, src]
+    let dirArgs: [5]str = ["build", "--direct", "-o", binDir, src]
+    let diffArgs: [3]str = ["build", "--diff-opt", src]
+    let rcMir = runKuda(mirArgs[..])
+    let rcDir = runKuda(dirArgs[..])
+    let rcDiff = runKuda(diffArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(binMir, empty[..])
+    let outMir = keep()
+    let rcRunDir = run(binDir, empty[..])
+    let outDir = text()
+    let floatOk = countSub(outMir, " true 0 true true 0 true\n") == 1
+    verdict("instcombine: builds with MIR, --direct, and --diff-opt", rcMir == 0 && rcDir == 0 && rcDiff == 0)
+    verdict("instcombine: identities and IEEE-754 NaN/-0.0/0*inf match --direct", rcRunMir == 0 && rcRunDir == 0 && outMir == outDir && floatOk)
+}
+
+func testColdOutlining() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let hotBody = "pkg main\n\nfunc sum_checked(xs: []i64, n: usize) -> i64 {\n    var acc: i64 = 0\n    for i in 0..n {\n        acc += xs[i]\n    }\n    return acc\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [64]i64\n    for i in 0..64 {\n        buf[i] = (i as i64) * 3 - 5\n    }\n    println(\"{}\", sum_checked(buf[..], 64))\n}\n"
+    let hotSrc = path("cold_hot.kd")
+    let hotMir = path("cold_hot_mir")
+    let hotDir = path("cold_hot_dir")
+    assert(save(hotSrc, hotBody))
+    let hotMirArgs: [4]str = ["build", "-o", hotMir, hotSrc]
+    let hotDirArgs: [5]str = ["build", "--direct", "-o", hotDir, hotSrc]
+    let rcHotMir = runKuda(hotMirArgs[..])
+    let rcHotDir = runKuda(hotDirArgs[..])
+    let empty: [0]str = []
+    let rcRunMir = run(hotMir, empty[..])
+    let outMir = keep()
+    let rcRunDir = run(hotDir, empty[..])
+    let outDir = text()
+    verdict("cold: hot bounds-checked loop exact sum matches --direct", rcHotMir == 0 && rcHotDir == 0 && rcRunMir == 0 && rcRunDir == 0 && outMir == outDir && outMir == "5728\n")
+
+    let oobBody = "pkg main\n\nfunc read_at(xs: []i64, idx: usize) -> i64 {\n    return xs[idx]\n}\n\nfunc main() uses /io/stdout:wo {\n    var buf: [8]i64 = [1, 2, 3, 4, 5, 6, 7, 8]\n    var idx: [1]usize = [9]\n    println(\"{}\", read_at(buf[..], idx[0]))\n}\n"
+    let oobSrc = path("cold_oob.kd")
+    let oobMir = path("cold_oob_mir")
+    let oobDir = path("cold_oob_dir")
+    assert(save(oobSrc, oobBody))
+    let oobMirArgs: [4]str = ["build", "-o", oobMir, oobSrc]
+    let oobDirArgs: [5]str = ["build", "--direct", "-o", oobDir, oobSrc]
+    let rcOobMir = runKuda(oobMirArgs[..])
+    let rcOobDir = runKuda(oobDirArgs[..])
+    let rcTrapMir = run(oobMir, empty[..])
+    let rcTrapDir = run(oobDir, empty[..])
+    verdict("cold: out-of-bounds access still terminates non-zero", rcOobMir == 0 && rcOobDir == 0 && rcTrapMir != 0 && rcTrapDir != 0)
+}
+
+func testTimeFlag(src: str) uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let bin = path("timed_bin")
+    // Redirect stdout away so we verify `kuda time:` and `total=` are on stderr.
+    let shArgs: [6]str = ["-c", "\"$1\" build --time -o \"$2\" \"$3\" 1>/dev/null", "_", compiler, bin, src]
+    let rc = run("/bin/sh", shArgs[..])
+    let out = text()
+    verdict("time: --time prints kuda time: and total= on stderr", rc == 0 && countSub(out, "kuda time:") > 0 && countSub(out, "total=") > 0)
+}
+
+func testFactsJson(src: str) uses /proc:exec, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let bin = path("facts_bin")
+    let args: [5]str = ["build", "--facts", "-o", bin, src]
+    let rc = runKuda(args[..])
+    let json = loadFacts(cat(bin, ".facts.json"))
+    let hasFields = countSub(json, "\"mir\":") > 0 && countSub(json, "\"div_magic\":") > 0 && countSub(json, "\"cold_blocks\":") > 0 && countSub(json, "\"spills\":") > 0
+    let divMagic = maxJsonField(json, "\"div_magic\":")
+    verdict("facts: JSON includes mir, div_magic, cold_blocks, spills", rc == 0 && hasFields)
+    verdict("facts: const-div function reports div_magic > 0", rc == 0 && divMagic > 0)
+}
+
+func testSeccomp() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let sysArgs: [1]str = ["-s"]
+    if run("/usr/bin/uname", sysArgs[..]) != 0 || trimNl(text()) != "Linux" {
+        println("SKIP seccomp: non-Linux host")
+        return
+    }
+    let archArgs: [1]str = ["-m"]
+    if run("/usr/bin/uname", archArgs[..]) != 0 {
+        println("SKIP seccomp: uname -m failed")
+        return
+    }
+    let arch = trimNl(text())
+    var jeqInsn = ""
+    if arch == "x86_64" || arch == "amd64" {
+        jeqInsn = "0x0000002701000015u64"
+    } else if arch == "aarch64" || arch == "arm64" {
+        jeqInsn = "0x000000ac01000015u64"
+    } else {
+        println("SKIP seccomp: unsupported arch {}", arch)
+        return
+    }
+    let body = cat(cat("pkg main\n\n@budget(threads = 1)\nfunc main() -> i32 uses /proc:exec, /proc/fork:ctl {\n    var empty: [0]u64 = []\n    if proc.cell_seccomp(empty[..]).err != 22 {\n        return 1\n    }\n    let child = proc.fork()\n    if child.err != 0 {\n        return 2\n    }\n    if child.val == 0 {\n        var filter: [4]u64 = [\n            0x0000000000000020u64,\n            ", jeqInsn), ",\n            0x0005000100000006u64,\n            0x7fff000000000006u64,\n        ]\n        let r = proc.cell_seccomp(filter[..])\n        if r.err == 38 {\n            os.exit(77)\n        }\n        if r.err != 0 {\n            os.exit(3)\n        }\n        // os.pid() wraps sys(39) and returns 0 when the kernel returns -EPERM (-1).\n        if os.pid() != 0 {\n            os.exit(4)\n        }\n        os.exit(0)\n    }\n    while true {\n        let w = proc.try_wait(child.val)\n        if w.err == 11 {\n            continue\n        }\n        if w.err != 0 {\n            return 5\n        }\n        return w.val\n    }\n    return 6\n}\n")
+    let src = path("seccomp_live.kd")
+    let bin = path("seccomp_live")
+    assert(save(src, body))
+    let buildArgs: [4]str = ["build", "-o", bin, src]
+    let rcBuild = runKuda(buildArgs[..])
+    if rcBuild != 0 {
+        verdict("seccomp: builds live filter test", false)
+        return
+    }
+    let empty: [0]str = []
+    let rcRun = run(bin, empty[..])
+    if rcRun == 77 {
+        println("SKIP seccomp: SYS_seccomp returned ENOSYS")
+        return
+    }
+    verdict("seccomp: child filter returns EPERM for getpid", rcRun == 0)
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() >= 2 && os.argv(1).len > 0 {
+        compiler = os.argv(1)
+    } else {
+        compiler = "kuda"
+    }
+    let mk: [3]str = ["-d", "-t", "kudac-ftlc-opt.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk[..]) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    defer cleanupFolder()
+    let divSrc = testConstDivMod()
+    testInstCombine()
+    testColdOutlining()
+    testTimeFlag(divSrc)
+    testFactsJson(divSrc)
+    testSeccomp()
+    println("{} passed, {} failed", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}
