@@ -2,6 +2,24 @@
 
 This page says what is planned for Kuda and which version shipped what. The [changelog](CHANGELOG.md) has the details of each version, and the [language specification](docs/SPEC.md) describes the language as it is.
 
+## Proposed for `v0.24.0` — Native verifiers and reproducible grading
+
+Someone receiving a Kuda verifier should be able to check which executable ran, which resources it can use and how to reproduce a disputed verdict. A proof checker and a grader for model outputs need the same three things.
+
+1. **Check the build.** Carry the results of `@assert_fact`, `@realtime` and `@constant_time` through compilation and bind the per-function facts to the sealed executable. A recipient who pins the publisher's key should be able to reject a changed program, policy or facts file offline. Report skipped checks and unknown bounds explicitly.
+2. **Check the proof.** Start with [a streaming LRAT checker](examples/lrat/README.md). Compare its verdicts with an independent checker on real solver output and invalid certificates. Publish binary size, peak resident memory, bytes per second and the live clause limits alongside the inputs. The initial Linux/amd64 executable target is under 200 kB.
+3. **Reproduce the verdict.** Grade the same Lean declarations with one worker and with a preloaded pool. Require the same decisions, including rejections and resource limits. Replay a disputed submission in one worker and identify the first difference. Today a tape cannot follow a fork. Keep the replay build separate from the measured release build.
+
+### Where the language goes next
+
+| Direction | Evidence needed before a guarantee |
+| --- | --- |
+| Compiler and parser verification | Compare operations in static single assignment form (SSA) with emitted instructions, including traps. Record which functions use the optimizing compiler and where it falls back. |
+| Interval arithmetic and analytic certificates | Make rounding part of each checked operation. Compare enclosures against exact reference values on amd64 and arm64, including subnormals and overflow. Keep reassociation and contraction out of strict calculations. |
+| Constant-time code | Extend the native machine-code checks across calls and mutable memory. State the supported instructions and targets in the receipt. Refuse a requested guarantee when analysis is incomplete. |
+| Inference and portable kernels | Start with `@fsm` for constrained decoding and a bounded cache. Compare one typed `@kernel` with a scalar reference on real NVIDIA, Apple and WebGPU devices before extending it to attention and quantization. |
+| Training and simulation | Define strided views and `@grad` rules on the shared intermediate representation. Check gradients against independent examples. Separate replay of host inputs from numerical agreement on devices. |
+
 ## Planned: `v1.0.0`, held
 
 `v1.0.0` is a promise of stability, so it is held on purpose until all three of these are true:

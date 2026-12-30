@@ -1922,11 +1922,17 @@ It tries empty slices for loads and stores, and checks fixed arrays, literal off
 
 ```sh
 kuda mod keygen --out release.key
-kuda build --seal=strict --sign-key=release.key -o hello examples/hello_cell.kd
-kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" ./hello
+kuda build --seal=strict --facts --sign-key=release.key -o hello examples/hello_cell.kd
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts ./hello
 ```
 
 Keep `release.key` private. Give the verifier the 3904 hexadecimal digits of the ML-DSA-65 public key through a trusted channel. Set `TRUSTED_PUBLIC_KEY` to that value. `--require-signed` requires `--pubkey`, and refuses an unsigned program, a different signer or a change to the signed manifest or loaded program image.
+
+When you combine `--seal` and `--facts`, the compiler includes the SHA-256 digest of the exact [facts file](#the-facts-file) in the embedded receipt. The optional signature covers that digest too. The facts report the size of the finished executable, including its receipt.
+
+`--require-facts` reads `<binary>.facts.json` beside the executable. It requires a regular file and refuses symbolic links. It exits with status 1 if the receipt lacks the digest, the file is missing or unreadable, or any byte differs. Keep the file as written, including its final newline. The verifier takes the digest from the executable, so it needs no separate `.seal.json` file.
+
+For a receipt with this field, `--json` returns `facts_sha256` and `facts_verified`. Without `--require-facts`, the verifier leaves the file unopened and reports `facts_verified: false`. This lets you inspect a binary on its own. A match establishes which report the build produced. It does not repeat the compiler's analysis or prove a particular run correct.
 
 Without a pinned key, `verify-receipt` can report the manifest of an unsigned program or check a signed program against its own embedded key. Neither identifies a trusted signer. Use `--json` for machine-readable results. Add `--require-ct` or `--require-rt` to require at least one verified constant-time or real-time function respectively. These fields count annotated functions only. The `max_stack_bytes` estimate covers the measured call graph. A recursive graph reports `"unbounded"`.
 
@@ -2211,7 +2217,7 @@ functions=7 code=903 file=1418 data=578904 stack=328
 | `--all` | Also compiles the functions of the package that `main` does not reach, and marks them `not in the program`. A package without `main` always gets all its functions. A generic function that nothing calls has no code and no line |
 | `--platform=linux/arm64` | Facts of the arm64 program. `darwin/arm64` works too |
 | `kuda facts --schema <folder>` | Prints the sources, records and functions of a program instead of their cost. See [Print the schema of a program](#print-the-schema-of-a-program) |
-| `kuda build --facts -o <out> <package>` | Builds as usual and also writes `<out>.facts.json`. The program is the same as without `--facts` |
+| `kuda build --facts -o <out> <package>` | Writes `<out>.facts.json` without changing the instructions. With `--seal`, the [receipt](#sign-and-verify-a-sealed-program) also includes the report's digest. |
 
 The same source gives the same facts file each time. `build --facts` does not work together with `--instrument=counts` or `--tape`, because those programs contain extra code.
 

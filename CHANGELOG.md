@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Linux builds with `--seal --facts` bind the facts file to the executable. Use [`kuda verify-receipt --require-facts`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) to reject missing or mismatched reports.
+- The [LRAT example](examples/lrat/README.md) checks text and binary proof streams and shows how to replay an accepted or rejected submission.
+
 ## [0.23.0] - 2026-12-30
 
 ### Added
