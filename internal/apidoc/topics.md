@@ -118,7 +118,7 @@ The compiler finds the type arguments of a generic call. You do not write them.
 
 <!-- topic: fmt | Format a file with kuda fmt, or an agent with kuda_fmt. -->
 kuda fmt <file.kd>            print the file in the standard format; the file is not changed
-kuda fmt --check <file.kd>    exit with status 1 when the file is not in that format
+kuda fmt --check <file.kd>    exit with status 1 and name the first line that differs when the file is not in that format
 
 One file for each call. Comments and a `#!` line are kept.
 

@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kuda fmt --check` names the file and the first line that differs, as `main.kd:12: the format differs from the output of kuda fmt, first on this line`, on the error stream. It printed nothing and only exited with status 1, for `.kd` and `.kdm` files, so the place had to be found with a `diff` against the output of `kuda fmt`. The exit status is unchanged.
 - `@constant_time` checks the statement that follows a `var` or `let` without a first value. The check skipped the first token of the next line, so `var x: u64` followed by `if secret != 0 { ... }` built without `KD4401`.
 - `kuda lock` now leaves `commit = ""` for the root package (`source = "root"`) so committing `kuda.lock` does not cause `KD5010` drift when root `HEAD` advances. Dependency git commits remain pinned as before.
 - `kuda lock` now ignores `.eusocia` directories (`lk_is_ignored_dir` in `kudac/standalone/lock.kd`).

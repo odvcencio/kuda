@@ -87,7 +87,7 @@ These options of `kuda build` have no section of their own:
 | Command | Use |
 |---|---|
 | `kuda new app`, `kuda init` | Make a project with `kuda.toml` and `main.kd`, in a new folder or in this one |
-| `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing and exits with status 1 if the format differs |
+| `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing if the file is in the standard format. If it is not, it exits with status 1 and names the file and the first line that differs on the error stream, as `main.kd:12: the format differs from the output of kuda fmt, first on this line` |
 | `kuda doc file.kd` | Prints the declarations of a file with their comments, as Markdown |
 | `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
 | `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
