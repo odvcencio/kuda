@@ -7,11 +7,19 @@
 // - Live loopback DOUBLE-KEYLESS Hybrid PQ X25519MLKEM768 mTLS
 //   (AcceptMtlsBegin + Factotum + AcceptMtlsComplete <->
 //    ConnectMtlsBegin + Factotum + ConnectMtlsComplete)
-// - Negative fail-closed cases:
-//   no client cert, untrusted client CA, server-only cert presented as client cert
+// - x509.VerifyClient refuses a name that does not fit, and
+//   x509.BuildLeafTbsP256 gives different certificates different serial numbers
+// - Negative fail-closed cases on 127.0.0.1:
+//   no client cert, untrusted client CA, server-only cert presented as client
+//   cert, a client that signs with another key, AcceptBegin before
+//   AcceptMtlsComplete, and a failed accept or connect on a Conn that is open
+// - Negative cases in memory, where the test makes the records itself:
+//   an empty client Certificate, a request for a scheme that the client does
+//   not have, and an alert of the client in the middle of the handshake
 pkg main
 
 import (
+    std.aead
     std.crypto
     std.ec
     std.factotum as ft
@@ -20,65 +28,127 @@ import (
 )
 
 var g_ca_priv: [32]u8
+
 var g_ca_der: [2048]u8
+
 var g_ca_der_len: usize
+
 var g_ca_pem: [4096]u8
+
 var g_ca_pem_len: usize
 
 var g_rogue_ca_priv: [32]u8
+
 var g_rogue_ca_der: [2048]u8
+
 var g_rogue_ca_der_len: usize
 
 var g_srv_priv: [32]u8
+
 var g_srv_pub65: [65]u8
+
 var g_srv_cert_der: [2048]u8
+
 var g_srv_cert_len: usize
 
 var g_cli_priv: [32]u8
+
 var g_cli_pub65: [65]u8
+
 var g_cli_cert_der: [2048]u8
+
 var g_cli_cert_len: usize
 
 var g_cli_keyless_priv: [32]u8
+
 var g_cli_keyless_pub65: [65]u8
+
 var g_cli_keyless_cert_der: [2048]u8
+
 var g_cli_keyless_cert_len: usize
 
 var g_rogue_cli_priv: [32]u8
+
 var g_rogue_cli_pub65: [65]u8
+
 var g_rogue_cli_cert_der: [2048]u8
+
 var g_rogue_cli_cert_len: usize
 
 var g_fed_ca1_priv: [32]u8
+
 var g_fed_ca1_der: [2048]u8
+
 var g_fed_ca1_der_len: usize
+
 var g_fed_ca2_priv: [32]u8
+
 var g_fed_ca2_der: [2048]u8
+
 var g_fed_ca2_der_len: usize
+
 var g_fed_bundle_pem: [8192]u8
+
 var g_fed_bundle_pem_len: usize
+
 var g_fed_srv_priv: [32]u8
+
 var g_fed_srv_pub65: [65]u8
+
 var g_fed_srv_cert_der: [2048]u8
+
 var g_fed_srv_cert_len: usize
+
 var g_fed_cli_priv: [32]u8
+
 var g_fed_cli_pub65: [65]u8
+
 var g_fed_cli_cert_der: [2048]u8
+
 var g_fed_cli_cert_len: usize
 
 var g_srv_conn: tls.Conn
+
 var g_cli_conn: tls.Conn
+
+// An open connection of the server with an authenticated client.
+var g_kept_conn: tls.Conn
+
 var g_ft_vault: ft.Vault
 
 var g_srv_port: i64
+
 var g_srv_ready: i64
+
 var g_ft_ready: i64
+
 var g_ft_stop: i64
 
+// What the server and the client of a negative case got, as resultCode says.
 var g_neg_srv_err: i64
+
 var g_neg_cli_err: i64
 
-var g_now: i64 = 1767225600
+const (
+    OK: i64 = 0
+    UNKNOWN_ROOT: i64 = 1
+    PURPOSE: i64 = 2
+    TRUNCATED: i64 = 3
+    BAD_SIGNATURE: i64 = 4
+    NO_CERTIFICATE: i64 = 5
+    UNEXPECTED: i64 = 6
+    SCHEME: i64 = 7
+    RECORD: i64 = 8
+    TOO_LARGE: i64 = 9
+    OTHER: i64 = 99
+    // An alert is this number and its code.
+    ALERT: i64 = 1000
+)
+
+// The time of this run, in seconds since 1970. The handshake compares the
+// certificates with the real clock, so their dates must follow it.
+var g_now: i64
+
 var g_cli_not_after: i64
 
 func appendBytes(mut dst: []mut u8, off: usize, src: []u8) -> usize {
@@ -116,6 +186,68 @@ func makeSockPath(tag: []u8, mut buf: []mut u8) -> str {
     n = appendUint(buf, n, os.pid())
     n = appendBytes(buf, n, b".sock")
     return buf[0..n].as_str()
+}
+
+func resultCode(r: void ! (tls.TlsErr | x509.CertErr | Errno)) -> i64 {
+    return match r {
+        Result.Ok => OK,
+        x509.CertErr.UnknownRoot => UNKNOWN_ROOT,
+        x509.CertErr.Purpose => PURPOSE,
+        tls.TlsErr.Truncated => TRUNCATED,
+        tls.TlsErr.BadSignature => BAD_SIGNATURE,
+        tls.TlsErr.NoCertificate => NO_CERTIFICATE,
+        tls.TlsErr.Unexpected => UNEXPECTED,
+        tls.TlsErr.Scheme => SCHEME,
+        tls.TlsErr.Record => RECORD,
+        tls.TlsErr.TooLarge => TOO_LARGE,
+        tls.TlsErr.Alert(code) => ALERT + code as i64,
+        _ => OTHER,
+    }
+}
+
+// The same for the functions that cannot give a certificate error.
+func startCode(r: void ! (tls.TlsErr | Errno)) -> i64 {
+    return resultCode(widen(r))
+}
+
+func widen(r: void ! (tls.TlsErr | Errno)) -> void ! (tls.TlsErr | x509.CertErr | Errno) {
+    r?
+}
+
+func recordCode(r: void ! (tls.TlsErr | x509.CertErr)) -> i64 {
+    return resultCode(widenRecord(r))
+}
+
+func widenRecord(r: void ! (tls.TlsErr | x509.CertErr)) -> void ! (tls.TlsErr | x509.CertErr | Errno) {
+    r?
+}
+
+func readCode(r: usize ! (tls.TlsErr | x509.CertErr | Errno)) -> i64 {
+    return resultCode(dropSize(r))
+}
+
+func dropSize(r: usize ! (tls.TlsErr | x509.CertErr | Errno)) -> void ! (tls.TlsErr | x509.CertErr | Errno) {
+    let _n = r?
+}
+
+func beginCode(r: bool ! (tls.TlsErr | x509.CertErr | Errno)) -> i64 {
+    return resultCode(dropFlag(r))
+}
+
+func dropFlag(r: bool ! (tls.TlsErr | x509.CertErr | Errno)) -> void ! (tls.TlsErr | x509.CertErr | Errno) {
+    let _b = r?
+}
+
+// The connection is over and names nobody.
+func forgotten(c: &tls.Conn) -> bool {
+    return c.phase == tls.Phase.Failed && !tls.IsOpen(c) && !tls.IsMutualTls(c) && tls.PeerCommonName(c) == b"" && tls.PeerCertSha256(c) == b"" && tls.PeerCertNotAfter(c) == 0
+}
+
+func signLocal(key: []u8, digest: []u8, mut der_sig_out: []mut u8) -> usize {
+    var r: [32]u8
+    var s: [32]u8
+    assert(ec.SignDeterministic(ec.Curve.P256, key, digest, r[..], s[..]))
+    return ec.EncodeDerSig(r[..], s[..], der_sig_out)
 }
 
 func initKeys() {
@@ -255,6 +387,63 @@ func testCertIssuanceAndVerify() -> void ! x509.CertErr uses /factotum:ctl, /clo
     println("PASS x509_ca_leaf_keyless_and_verify_client")
 }
 
+func testLongClientName() uses /io/stdout:wo {
+    // The name has 11 bytes. It fits a buffer of 11, and 10 are too few.
+    var chain: [1][]u8 = [g_cli_cert_der[0..g_cli_cert_len]]
+    var room: [11]u8
+    var n: usize = 0
+    let fits = x509.VerifyClient(chain[..], g_ca_pem[0..g_ca_pem_len], g_now, room[..], &mut n)
+    assert(fits.err == 0 && room[0..n] == b"agent-alpha")
+    var small: [10]u8
+    let long = x509.VerifyClient(chain[..], g_ca_pem[0..g_ca_pem_len], g_now, small[..], &mut n)
+    let refused = match long {
+        x509.CertErr.TooLong => true,
+        _ => false,
+    }
+    assert(refused && n == 0)
+    println("PASS x509_long_client_name_refused")
+}
+
+// The serial number of a leaf for g_cli_pub65.
+func leafSerial(issuer: []u8, subject: []u8, dns: []u8, from: i64, to: i64, is_server: bool, is_client: bool) -> [16]u8 {
+    var tbs: [2048]u8
+    var digest: [32]u8
+    let n = x509.BuildLeafTbsP256(issuer, subject, dns, g_cli_pub65[..], from, to, is_server, is_client, tbs[..], digest[..])
+    // Four bytes for the SEQUENCE, five for the version, then an INTEGER of 16.
+    assert(n.err == 0 && tbs[1] == 0x82 && tbs[9] == 2 && tbs[10] == 16)
+    assert(tbs[11] < 0x80)
+    var serial: [16]u8
+    for i in 0..16 {
+        serial[i] = tbs[11 + i]
+    }
+    return serial
+}
+
+func testSerialNumbers() uses /io/stdout:wo {
+    let to = g_now + 86400
+    let first = leafSerial(b"issuer-ab", b"cd", b"a.test", g_now, to, false, true)
+    let again = leafSerial(b"issuer-ab", b"cd", b"a.test", g_now, to, false, true)
+    assert(first[..] == again[..])
+    // Each one differs from the first in one input. The last two move a byte
+    // from one name to the next, so the names together have the same bytes.
+    var all: [9][16]u8
+    all[0] = first
+    all[1] = leafSerial(b"issuer-ab", b"cd", b"a.test", g_now + 1, to, false, true)
+    all[2] = leafSerial(b"issuer-ab", b"cd", b"a.test", g_now, to + 1, false, true)
+    all[3] = leafSerial(b"issuer-ab", b"cd", b"a.test", g_now, to, true, false)
+    all[4] = leafSerial(b"issuer-ab", b"cd", b"a.test", g_now, to, true, true)
+    all[5] = leafSerial(b"issuer-ab", b"cd", b"b.test", g_now, to, false, true)
+    all[6] = leafSerial(b"issuer-xy", b"cd", b"a.test", g_now, to, false, true)
+    all[7] = leafSerial(b"issuer-a", b"bcd", b"a.test", g_now, to, false, true)
+    all[8] = leafSerial(b"issuer-ab", b"cda", b".test", g_now, to, false, true)
+    for i in 0..all.len {
+        for j in 0..i {
+            assert(all[i][..] != all[j][..])
+        }
+    }
+    println("PASS x509_serial_differs_for_other_certificates")
+}
+
 func runLocalMtlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
     let ln = net.listen("127.0.0.1:0")
     assert(ln.err == 0)
@@ -278,6 +467,7 @@ func runLocalMtlsServer() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
     var buf: [256]u8
     let rn = tls.Read(&mut g_srv_conn, fd.val, buf[..])
     assert(rn.err == 0 && buf[0..rn.val].as_str() == "mtls-ping")
+    g_kept_conn = g_srv_conn
     assert(tls.Write(&mut g_srv_conn, fd.val, b"mtls-pong").err == 0)
     tls.Close(&mut g_srv_conn, fd.val)
     assert(tls.PeerCommonName(&g_srv_conn) == b"")
@@ -412,7 +602,8 @@ func runMultiCaMtlsClient() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
     println("PASS mtls_client_multi_ca_issuer_cn")
 }
 
-func runNegServer() uses /net:rw, /clock:ro, /rand:ro {
+// Listens on 127.0.0.1, tells the client the port, and waits for it.
+func acceptOne() -> i32 uses /net:rw {
     let ln = net.listen("127.0.0.1:0")
     assert(ln.err == 0)
     defer net.close(ln.val)
@@ -422,28 +613,66 @@ func runNegServer() uses /net:rw, /clock:ro, /rand:ro {
     atomic.store_i64(&mut g_srv_ready, 1)
     let fd = net.accept_timeout(ln.val, 15000)
     assert(fd.err == 0)
-    defer net.close(fd.val)
-    let ar = tls.AcceptMtls(&mut g_srv_conn, fd.val, g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], g_ca_pem[0..g_ca_pem_len], 15000)
-    assert(ar.err != 0)
-    let code: i64 = match ar {
-        x509.CertErr.UnknownRoot => 1,
-        x509.CertErr.Purpose => 2,
-        tls.TlsErr.Truncated => 3,
-        _ => 99,
-    }
-    atomic.store_i64(&mut g_neg_srv_err, code)
+    return fd.val
 }
 
-func runNegNoClientCertClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+func dialServer() -> i32 uses /net:rw, /clock:ro {
     while atomic.load_i64(&g_srv_ready) == 0 {
         clock.sleep_ms(5)
     }
     var abuf: [32]u8
-    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
-    let fd = net.dial_timeout(addr, 10000)
+    let fd = net.dial_timeout(formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..]), 10000)
     assert(fd.err == 0)
-    defer net.close(fd.val)
-    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    return fd.val
+}
+
+func startCase() {
+    atomic.store_i64(&mut g_srv_ready, 0)
+    atomic.store_i64(&mut g_neg_srv_err, -1)
+    atomic.store_i64(&mut g_neg_cli_err, -1)
+}
+
+// Both ends of a connection to this program. Nothing runs at the other end.
+func socketPair() -> [2]i32 uses /net:rw {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    var abuf: [32]u8
+    let near = net.dial_timeout(formatLocalAddr(port.val as u16, abuf[..]), 10000)
+    assert(near.err == 0)
+    let far = net.accept_timeout(ln.val, 10000)
+    assert(far.err == 0)
+    return [near.val, far.val]
+}
+
+func runNegServer() uses /net:rw, /clock:ro, /rand:ro {
+    let fd = acceptOne()
+    defer net.close(fd)
+    let ar = tls.AcceptMtls(&mut g_srv_conn, fd, g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], g_ca_pem[0..g_ca_pem_len], 15000)
+    atomic.store_i64(&mut g_neg_srv_err, resultCode(ar))
+    assert(forgotten(&g_srv_conn))
+}
+
+// AcceptBegin does not ask for a certificate, so AcceptMtlsComplete must not
+// say that it checked one.
+func runMixedServer() uses /net:rw, /clock:ro, /rand:ro {
+    let fd = acceptOne()
+    defer net.close(fd)
+    var digest: [32]u8
+    assert(tls.AcceptBegin(&mut g_srv_conn, fd, g_srv_cert_der[0..g_srv_cert_len], digest[..], 15000).err == 0)
+    var der_sig: [80]u8
+    let sig_len = signLocal(g_srv_priv[..], digest[..], der_sig[..])
+    let ar = tls.AcceptMtlsComplete(&mut g_srv_conn, fd, der_sig[0..sig_len], 15000)
+    atomic.store_i64(&mut g_neg_srv_err, resultCode(ar))
+    assert(forgotten(&g_srv_conn))
+}
+
+func runNegNoClientCertClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    let fd = dialServer()
+    defer net.close(fd)
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
     let is_cc = match cr {
         tls.TlsErr.ClientCertificate => 1,
         _ => 0,
@@ -451,36 +680,236 @@ func runNegNoClientCertClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
     atomic.store_i64(&mut g_neg_cli_err, is_cc)
 }
 
-func runNegUntrustedClient() uses /net:rw, /clock:ro, /rand:ro {
-    while atomic.load_i64(&g_srv_ready) == 0 {
-        clock.sleep_ms(5)
-    }
-    var abuf: [32]u8
-    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
-    let fd = net.dial_timeout(addr, 10000)
-    assert(fd.err == 0)
-    defer net.close(fd.val)
-    let _cr = tls.ConnectHybridMtls(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], g_rogue_cli_cert_der[0..g_rogue_cli_cert_len], g_rogue_cli_priv[..], 15000)
-    // Wait for server alert/close so handshake failure is observed cleanly.
-    var buf: [32]u8
-    let _rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+func runPlainClient() uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
+    let fd = dialServer()
+    defer net.close(fd)
+    let cr = tls.ConnectHybrid(&mut g_cli_conn, fd, b"localhost", g_ca_pem[0..g_ca_pem_len], 15000)
+    atomic.store_i64(&mut g_neg_cli_err, resultCode(cr))
 }
 
-func runNegWrongEkuClient() uses /net:rw, /clock:ro, /rand:ro {
-    while atomic.load_i64(&g_srv_ready) == 0 {
-        clock.sleep_ms(5)
-    }
-    var abuf: [32]u8
-    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
-    let fd = net.dial_timeout(addr, 10000)
-    assert(fd.err == 0)
-    defer net.close(fd.val)
-    let _cr = tls.ConnectHybridMtls(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], 15000)
+// In TLS 1.3 the client is done before the server has seen its certificate, so
+// it learns from its first read that the server refuses it.
+func runRefusedClient(cert: []u8, key: []u8) uses /net:rw, /clock:ro, /rand:ro {
+    let fd = dialServer()
+    defer net.close(fd)
+    let cr = tls.ConnectHybridMtls(&mut g_cli_conn, fd, b"localhost", g_ca_pem[0..g_ca_pem_len], cert, key, 15000)
+    assert(cr.err == 0)
     var buf: [32]u8
-    let _rn = tls.Read(&mut g_cli_conn, fd.val, buf[..])
+    let rn = tls.Read(&mut g_cli_conn, fd, buf[..])
+    atomic.store_i64(&mut g_neg_cli_err, readCode(rn))
 }
 
-func runAllScenarios() -> void ! x509.CertErr uses /net:rw, /factotum:ctl, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+// A peer that connects and closes at once, on a Conn that still holds an open
+// connection with "agent-alpha".
+func testFailedStartForgetsPeer() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
+    assert(tls.IsMutualTls(&g_kept_conn) && tls.PeerCommonName(&g_kept_conn) == b"agent-alpha")
+    let cert = g_srv_cert_der[0..g_srv_cert_len]
+    let roots = g_ca_pem[0..g_ca_pem_len]
+    var digest: [32]u8
+    for i in 0..4 {
+        let fds = socketPair()
+        net.close(fds[0])
+        g_srv_conn = g_kept_conn
+        let code = if i == 0 {
+            startCode(tls.AcceptMtlsBegin(&mut g_srv_conn, fds[1], cert, roots, digest[..], 5000))
+        } else if i == 1 {
+            resultCode(tls.AcceptMtls(&mut g_srv_conn, fds[1], cert, g_srv_priv[..], roots, 5000))
+        } else if i == 2 {
+            startCode(tls.AcceptBegin(&mut g_srv_conn, fds[1], cert, digest[..], 5000))
+        } else {
+            startCode(tls.Accept(&mut g_srv_conn, fds[1], cert, g_srv_priv[..], 5000))
+        }
+        net.close(fds[1])
+        assert(code == TRUNCATED && forgotten(&g_srv_conn))
+    }
+    // The client side: no certificate is an error before the first message. The
+    // new peer gets that alert in the clear, not a record of the old connection.
+    for i in 0..2 {
+        let fds = socketPair()
+        g_cli_conn = g_kept_conn
+        let code = if i == 0 {
+            resultCode(tls.ConnectMtls(&mut g_cli_conn, fds[0], b"localhost", roots, b"", g_cli_priv[..], 5000))
+        } else {
+            beginCode(tls.ConnectMtlsBegin(&mut g_cli_conn, fds[0], b"localhost", roots, b"", digest[..], true, 5000))
+        }
+        assert(code == TOO_LARGE && forgotten(&g_cli_conn))
+        net.close(fds[0])
+        var got: [64]u8
+        let n = net.read_timeout(fds[1], got[..], 5000)
+        assert(n.err == 0 && got[0..n.val] == b"\x15\x03\x03\x00\x02\x02\x50")
+        net.close(fds[1])
+    }
+    // Accept again, and this client leaves after its first message.
+    let fds = socketPair()
+    var seed: [32]u8
+    tls.Clear(&mut g_cli_conn)
+    assert(tls.Start(&mut g_cli_conn, b"localhost", roots, g_now, seed[..], g_cli_priv[..]).err == 0)
+    assert(net.write_timeout(fds[0], tls.Pending(&g_cli_conn), 5000).err == 0)
+    assert(net.shutdown(fds[0], 1).err == 0)
+    g_srv_conn = g_kept_conn
+    assert(startCode(tls.Accept(&mut g_srv_conn, fds[1], cert, g_srv_priv[..], 5000)) == TRUNCATED)
+    assert(forgotten(&g_srv_conn))
+    net.close(fds[0])
+    net.close(fds[1])
+    println("PASS failed_accept_forgets_last_peer")
+}
+
+// ── Cases in memory: the two sides pass their records to each other here ─────
+// The server has sent everything up to its Finished. The client has read none
+// of it, and it has the certificate of "agent-alpha" to show.
+func startInMemory(mtls: bool) {
+    var a: [32]u8
+    var b: [32]u8
+    var c: [32]u8
+    for i in 0..32 {
+        a[i] = (i + 1) as u8
+        b[i] = (i + 2) as u8
+        c[i] = (i + 3) as u8
+    }
+    let cert = g_srv_cert_der[0..g_srv_cert_len]
+    let roots = g_ca_pem[0..g_ca_pem_len]
+    assert(tls.Start(&mut g_cli_conn, b"localhost", roots, g_now, a[..], b[..]).err == 0)
+    g_cli_conn.clientCert = g_cli_cert_der[0..g_cli_cert_len]
+    g_cli_conn.clientPrivP256 = g_cli_priv
+    g_cli_conn.hasClientPriv = true
+    let hello = tls.Pending(&g_cli_conn)
+    var digest: [32]u8
+    if mtls {
+        assert(tls.ServerStartHandshakeMtls(&mut g_srv_conn, hello, b[..], c[..], a[..], cert, roots, g_now, digest[..]).err == 0)
+    } else {
+        assert(tls.ServerStartHandshake(&mut g_srv_conn, hello, b[..], c[..], a[..], cert, digest[..]).err == 0)
+    }
+    tls.Sent(&mut g_cli_conn)
+    var der_sig: [80]u8
+    let sig_len = signLocal(g_srv_priv[..], digest[..], der_sig[..])
+    assert(tls.ServerFinishHandshake(&mut g_srv_conn, der_sig[0..sig_len]).err == 0)
+}
+
+// The record that starts at `at`.
+func recordAt(data: []u8, at: usize) -> []u8 {
+    return data[at..at + 5 + (data[at + 3] as usize) * 256 + data[at + 4] as usize]
+}
+
+// Gives the first `count` records of the server to the client.
+func feedClient(count: usize) {
+    let all = tls.Pending(&g_srv_conn)
+    var at: usize = 0
+    var n: usize = 0
+    while n < count && at < all.len {
+        let one = recordAt(all, at)
+        assert(tls.Take(&mut g_cli_conn, one).err == 0)
+        at += one.len
+        n += 1
+    }
+}
+
+// Makes the record number `sequence` of the peer that writes with these keys.
+func sealAs(k: &tls.Keys, sequence: u64, kind: u8, data: []u8, mut out: []mut u8) -> usize {
+    let n = data.len + 17
+    let end = 5 + n
+    out[0] = 23
+    out[1] = 3
+    out[2] = 3
+    out[3] = (n >> 8) as u8
+    out[4] = n as u8
+    for i in 0..data.len {
+        out[5 + i] = data[i]
+    }
+    out[5 + data.len] = kind
+    var nonce: [12]u8
+    tls.RecordNonce(k.iv[..], sequence, nonce[..])
+    assert(aead.Seal(k.key[..], nonce[..], out[0..5], out[5..end]))
+    return end
+}
+
+func testEmptyClientCertificate() uses /io/stdout:wo {
+    startInMemory(true)
+    var rec: [64]u8
+    // A Certificate message with an empty context and an empty list.
+    let n = sealAs(&g_srv_conn.reading, 0, 22, b"\x0b\x00\x00\x04\x00\x00\x00\x00", rec[..])
+    assert(recordCode(tls.ServerTakeClientFlight(&mut g_srv_conn, rec[0..n])) == NO_CERTIFICATE)
+    assert(forgotten(&g_srv_conn))
+    println("PASS mtls_neg_empty_client_certificate")
+}
+
+// The functions without a socket: each of the two that read the answer of the
+// client refuses the handshake of the other one.
+func testMixedStepsInMemory() {
+    startInMemory(false)
+    feedClient(9)
+    assert(tls.IsOpen(&g_cli_conn))
+    assert(recordCode(tls.ServerTakeClientFlight(&mut g_srv_conn, tls.Pending(&g_cli_conn))) == UNEXPECTED)
+    assert(forgotten(&g_srv_conn))
+    startInMemory(true)
+    feedClient(9)
+    assert(tls.IsOpen(&g_cli_conn))
+    let flight = tls.Pending(&g_cli_conn)
+    let cert = recordAt(flight, 0)
+    let proof = recordAt(flight, cert.len)
+    assert(tls.ServerTakeClientFlight(&mut g_srv_conn, cert).err == 0)
+    assert(tls.ServerTakeClientFlight(&mut g_srv_conn, proof).err == 0)
+    assert(finishedCode(tls.ServerTakeClientFinished(&mut g_srv_conn, recordAt(flight, cert.len + proof.len))) == UNEXPECTED)
+    assert(!tls.IsOpen(&g_srv_conn))
+}
+
+func finishedCode(r: void ! tls.TlsErr) -> i64 {
+    return match r {
+        Result.Ok => OK,
+        tls.TlsErr.Unexpected => UNEXPECTED,
+        tls.TlsErr.Record => RECORD,
+        tls.TlsErr.Alert(code) => ALERT + code as i64,
+        _ => OTHER,
+    }
+}
+
+func testOtherSignatureScheme() uses /io/stdout:wo {
+    // The first three records are ServerHello, change_cipher_spec and
+    // EncryptedExtensions. A CertificateRequest comes next, as record 1 under
+    // the handshake key of the server, which a plain server still writes with.
+    let takes_p256 = b"\x0d\x00\x00\x0d\x00\x00\x0a\x00\x0d\x00\x06\x00\x04\x08\x04\x04\x03"
+    let only_rsa = b"\x0d\x00\x00\x0b\x00\x00\x08\x00\x0d\x00\x04\x00\x02\x08\x04"
+    var rec: [64]u8
+    startInMemory(false)
+    feedClient(3)
+    var n = sealAs(&g_srv_conn.writing, 1, 22, takes_p256, rec[..])
+    assert(recordCode(tls.Take(&mut g_cli_conn, rec[0..n])) == OK)
+    startInMemory(false)
+    feedClient(3)
+    n = sealAs(&g_srv_conn.writing, 1, 22, only_rsa, rec[..])
+    assert(recordCode(tls.Take(&mut g_cli_conn, rec[0..n])) == SCHEME)
+    assert(tls.Pending(&g_cli_conn).len == 0 && forgotten(&g_cli_conn))
+    println("PASS mtls_client_refuses_other_scheme")
+}
+
+// The client ends the handshake with the alert unknown_ca (48) in place of its
+// answer, once without encryption and once with it.
+func testAlertOfClient() uses /io/stdout:wo {
+    let clear = b"\x15\x03\x03\x00\x02\x02\x30"
+    var rec: [2048]u8
+    startInMemory(true)
+    assert(recordCode(tls.ServerTakeClientFlight(&mut g_srv_conn, clear)) == ALERT + 48)
+    assert(forgotten(&g_srv_conn))
+    startInMemory(true)
+    var n = sealAs(&g_srv_conn.reading, 0, 21, b"\x02\x30", rec[..])
+    assert(recordCode(tls.ServerTakeClientFlight(&mut g_srv_conn, rec[0..n])) == ALERT + 48)
+    assert(forgotten(&g_srv_conn))
+    startInMemory(false)
+    assert(finishedCode(tls.ServerTakeClientFinished(&mut g_srv_conn, clear)) == ALERT + 48)
+    assert(forgotten(&g_srv_conn))
+    startInMemory(false)
+    n = sealAs(&g_srv_conn.reading, 0, 21, b"\x02\x30", rec[..])
+    assert(finishedCode(tls.ServerTakeClientFinished(&mut g_srv_conn, rec[0..n])) == ALERT + 48)
+    assert(forgotten(&g_srv_conn))
+    // After an encrypted record, anyone on the path could have sent the clear one.
+    startInMemory(true)
+    feedClient(9)
+    assert(tls.ServerTakeClientFlight(&mut g_srv_conn, recordAt(tls.Pending(&g_cli_conn), 0)).err == 0)
+    assert(recordCode(tls.ServerTakeClientFlight(&mut g_srv_conn, clear)) == RECORD)
+    println("PASS alert_of_client_reaches_server")
+}
+
+// The cases that sign through Factotum.
+func runKeylessScenarios() -> void ! x509.CertErr uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, /io/stdout:wo {
     defer atomic.store_i64(&mut g_ft_stop, 1)
     testCertIssuanceAndVerify()?
     // 1. Local Hybrid PQ mTLS.
@@ -495,6 +924,9 @@ func runAllScenarios() -> void ! x509.CertErr uses /net:rw, /factotum:ctl, /fs:r
         runDoubleKeylessServer()
         runDoubleKeylessClient()
     }
+}
+
+func runOtherScenarios() uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
     // 2b. Multi-CA trust bundle mTLS: CA1 ("k8d-ca-alpha") + CA2 ("k8d-ca-beta"),
     // proving cross-CA confused-deputy discrimination via PeerIssuerCommonName.
     atomic.store_i64(&mut g_srv_ready, 0)
@@ -503,46 +935,127 @@ func runAllScenarios() -> void ! x509.CertErr uses /net:rw, /factotum:ctl, /fs:r
         runMultiCaMtlsClient()
     }
     // 3. Negative: client without cert -> TlsErr.ClientCertificate.
-    atomic.store_i64(&mut g_srv_ready, 0)
-    atomic.store_i64(&mut g_neg_srv_err, 0)
-    atomic.store_i64(&mut g_neg_cli_err, 0)
+    startCase()
     par {
         runNegServer()
         runNegNoClientCertClient()
     }
     assert(atomic.load_i64(&g_neg_cli_err) == 1)
-    assert(atomic.load_i64(&g_neg_srv_err) != 0)
+    let left = atomic.load_i64(&g_neg_srv_err)
+    assert(left != OK)
     println("PASS mtls_neg_no_client_cert")
     // 4. Negative: untrusted client CA -> CertErr.UnknownRoot.
-    atomic.store_i64(&mut g_srv_ready, 0)
-    atomic.store_i64(&mut g_neg_srv_err, 0)
+    startCase()
     par {
         runNegServer()
-        runNegUntrustedClient()
+        runRefusedClient(g_rogue_cli_cert_der[0..g_rogue_cli_cert_len], g_rogue_cli_priv[..])
     }
-    assert(atomic.load_i64(&g_neg_srv_err) == 1)
+    assert(atomic.load_i64(&g_neg_srv_err) == UNKNOWN_ROOT)
+    let untrusted = atomic.load_i64(&g_neg_cli_err)
     println("PASS mtls_neg_untrusted_client_ca")
     // 5. Negative: server-only cert presented as client cert -> CertErr.Purpose.
-    atomic.store_i64(&mut g_srv_ready, 0)
-    atomic.store_i64(&mut g_neg_srv_err, 0)
+    startCase()
     par {
         runNegServer()
-        runNegWrongEkuClient()
+        runRefusedClient(g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..])
     }
-    assert(atomic.load_i64(&g_neg_srv_err) == 2)
+    assert(atomic.load_i64(&g_neg_srv_err) == PURPOSE)
+    let wrong_purpose = atomic.load_i64(&g_neg_cli_err)
     println("PASS mtls_neg_wrong_eku_purpose")
+    // 6. Negative: a copy of a valid cert without its key -> TlsErr.BadSignature.
+    startCase()
+    par {
+        runNegServer()
+        runRefusedClient(g_cli_cert_der[0..g_cli_cert_len], g_rogue_cli_priv[..])
+    }
+    assert(atomic.load_i64(&g_neg_srv_err) == BAD_SIGNATURE)
+    let wrong_key = atomic.load_i64(&g_neg_cli_err)
+    println("PASS mtls_neg_other_client_key")
+    // 7. The clients of 4, 5 and 6 can read why: unknown_ca, bad_certificate,
+    // decrypt_error.
+    assert(untrusted == ALERT + 48 && wrong_purpose == ALERT + 42 && wrong_key == ALERT + 51)
+    println("PASS mtls_refused_client_reads_alert")
+    // 8. Negative: an empty client Certificate -> TlsErr.NoCertificate.
+    testEmptyClientCertificate()
+    // 9. Negative: AcceptBegin, then AcceptMtlsComplete -> TlsErr.Unexpected. The
+    // server sends nothing, so the client does not get a connection either.
+    startCase()
+    par {
+        runMixedServer()
+        runPlainClient()
+    }
+    assert(atomic.load_i64(&g_neg_srv_err) == UNEXPECTED)
+    assert(atomic.load_i64(&g_neg_cli_err) == TRUNCATED)
+    testMixedStepsInMemory()
+    println("PASS mtls_neg_complete_without_request")
+    // 10. A failed accept or connect on a Conn that was open.
+    testFailedStartForgetsPeer()
+    // 11. Negative: a request without ecdsa_secp256r1_sha256 -> TlsErr.Scheme.
+    testOtherSignatureScheme()
+    // 12. An alert of the client -> TlsErr.Alert. The client of case 3 sent
+    // unexpected_message, over a socket.
+    assert(left == ALERT + 10)
+    testAlertOfClient()
 }
 
 var g_scenario_err: i64
 
-func runScenariosTask() uses /net:rw, /factotum:ctl, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
-    let r = runAllScenarios()
+func runMtlsAlpnServer() uses /net:rw, /clock:ro, /rand:ro {
+    let ln = net.listen("127.0.0.1:0")
+    assert(ln.err == 0)
+    defer net.close(ln.val)
+    let port = net.local_port(ln.val)
+    assert(port.err == 0)
+    atomic.store_i64(&mut g_srv_port, port.val as i64)
+    atomic.store_i64(&mut g_srv_ready, 1)
+    let fd = net.accept_timeout(ln.val, 15000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    tls.Clear(&mut g_srv_conn)
+    assert(tls.OfferAlpn(&mut g_srv_conn, b"h2"))
+    let ar = tls.AcceptMtls(&mut g_srv_conn, fd.val, g_srv_cert_der[0..g_srv_cert_len], g_srv_priv[..], g_ca_pem[0..g_ca_pem_len], 15000)
+    assert(ar.err == 0 && tls.NegotiatedAlpn(&g_srv_conn) == b"h2")
+    assert(!tls.OfferAlpn(&mut g_srv_conn, b"http/1.1"))
+    assert(tls.NegotiatedAlpn(&g_srv_conn) == b"h2")
+    tls.Close(&mut g_srv_conn, fd.val)
+}
+
+func runMtlsAlpnClient() uses /net:rw, /clock:ro, /rand:ro {
+    while atomic.load_i64(&g_srv_ready) == 0 {
+        clock.sleep_ms(5)
+    }
+    var abuf: [32]u8
+    let addr = formatLocalAddr(atomic.load_i64(&g_srv_port) as u16, abuf[..])
+    let fd = net.dial_timeout(addr, 10000)
+    assert(fd.err == 0)
+    defer net.close(fd.val)
+    tls.Clear(&mut g_cli_conn)
+    assert(tls.OfferAlpn(&mut g_cli_conn, b"h2,http/1.1"))
+    let cr = tls.ConnectMtls(&mut g_cli_conn, fd.val, b"localhost", g_ca_pem[0..g_ca_pem_len], g_cli_cert_der[0..g_cli_cert_len], g_cli_priv[..], 15000)
+    assert(cr.err == 0 && tls.NegotiatedAlpn(&g_cli_conn) == b"h2")
+    assert(!tls.OfferAlpn(&mut g_cli_conn, b"http/1.1"))
+    assert(tls.NegotiatedAlpn(&g_cli_conn) == b"h2")
+    tls.Close(&mut g_cli_conn, fd.val)
+}
+
+func testMtlsClientAlpn() uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    atomic.store_i64(&mut g_srv_ready, 0)
+    par {
+        runMtlsAlpnServer()
+        runMtlsAlpnClient()
+    }
+    println("PASS mtls_client_alpn_preserved_and_locked")
+}
+
+func runScenariosTask() uses /net:rw, /factotum:ctl, /clock:ro, /rand:ro, /io/stdout:wo {
+    let r = runKeylessScenarios()
     if r.err != 0 {
         atomic.store_i64(&mut g_scenario_err, 1)
     }
 }
 
 func main() -> i32 uses /net:rw, /factotum:ctl, /fs:rw, /clock:ro, /rand:ro, /io/stdout:wo {
+    g_now = (clock.wall_ns() / 1000000000) as i64
     initKeys()
     atomic.store_i64(&mut g_ft_ready, 0)
     atomic.store_i64(&mut g_ft_stop, 0)
@@ -554,6 +1067,12 @@ func main() -> i32 uses /net:rw, /factotum:ctl, /fs:rw, /clock:ro, /rand:ro, /io
     if atomic.load_i64(&g_scenario_err) != 0 {
         return 1
     }
+    // The socket file of Factotum is gone here, so a case that fails below does
+    // not leave it behind.
+    testLongClientName()
+    testSerialNumbers()
+    testMtlsClientAlpn()
+    runOtherScenarios()
     println("ALL std.tls mTLS TESTS PASS")
     return 0
 }

@@ -84,6 +84,33 @@ var ctSavedUnkB: [32768]u8
 
 var ctMeasured: [32768]bool
 
+var ctNeedMeasure: [32768]bool
+
+var ctSavedVerified: [32768]bool
+
+var ctSavedFailKind: [32768]u8
+
+var ctSavedFailOff: [32768]usize
+
+var ctSavedFailTok: [32768]usize
+
+var ctSavedReasonOff: [32768]usize
+
+var ctSavedReasonLen: [32768]usize
+
+var ctReasonPool: [65536]u8
+
+var ctReasonPoolUsed: usize
+
+// Inline-callee adjacency list (populated by expand.kd).
+var ctInlineHead: [32768]usize
+
+var ctInlineTo: [65536]usize
+
+var ctInlineNext: [65536]usize
+
+var ctInlineCount: usize
+
 var ctDirty: bool
 
 // Per-function taint workspace during analysis.
@@ -536,7 +563,55 @@ func ctSkipExprToken(i: usize, end: usize) -> usize {
     return i + 1
 }
 
-// Match a call name written before '(' at token open against f's direct callees.
+func ctRecordInlineEdge(caller: usize, callee: usize) {
+    if caller == 0 || callee == 0 || caller == callee || ctNoExpand {
+        return
+    }
+    if caller >= ctInlineHead.len || callee >= ctInlineHead.len {
+        return
+    }
+    var e = ctInlineHead[caller]
+    while e != 0 {
+        if ctInlineTo[e] == callee {
+            return
+        }
+        e = ctInlineNext[e]
+    }
+    if ctInlineCount + 1 >= ctInlineTo.len {
+        return
+    }
+    ctInlineCount += 1
+    ctInlineTo[ctInlineCount] = callee
+    ctInlineNext[ctInlineCount] = ctInlineHead[caller]
+    ctInlineHead[caller] = ctInlineCount
+}
+
+// Match candidate callee g against calleeName / pkgOrRecv: 0=no, 1=fallback, 2=exact.
+func ctCalleeMatch(f: usize, g: usize, calleeName: str, pkgOrRecv: str) -> u8 {
+    if g == 0 || g == f || g > nfunc || funcs[g].decl == 0 {
+        return 0
+    }
+    let gd = funcs[g].decl
+    if tokens[decls[gd].name].word != calleeName {
+        return 0
+    }
+    if pkgOrRecv != "" {
+        let pName = tokens[packages[decls[gd].ns]].word
+        if pName == pkgOrRecv {
+            return 2
+        }
+        if (decls[gd].receiver != 0 || inBlock(gd)) && ownerName(gd) == pkgOrRecv {
+            return 2
+        }
+        return 1
+    }
+    if decls[gd].ns == decls[funcs[f].decl].ns {
+        return 2
+    }
+    return 1
+}
+
+// Match a call name written before '(' at token open against f's direct and inlined callees.
 func ctFindCallee(f: usize, callStart: usize, open: usize) -> usize {
     let lastTok = open - 1
     if lastTok < callStart || tokens[lastTok].kind != 1 {
@@ -550,31 +625,24 @@ func ctFindCallee(f: usize, callStart: usize, open: usize) -> usize {
     var found: usize = 0
     for j in stackStart[f]..stackEnd[f] {
         let g = linkTo[j]
-        if g == 0 || g == f {
-            continue
+        let m = ctCalleeMatch(f, g, calleeName, pkgOrRecv)
+        if m == 2 {
+            return g
         }
-        let gd = funcs[g].decl
-        if tokens[decls[gd].name].word != calleeName {
-            continue
+        if m == 1 && found == 0 {
+            found = g
         }
-        if pkgOrRecv != "" {
-            let pName = tokens[packages[decls[gd].ns]].word
-            if pName == pkgOrRecv {
-                return g
-            }
-            if (decls[gd].receiver != 0 || inBlock(gd)) && ownerName(gd) == pkgOrRecv {
-                return g
-            }
-            if found == 0 {
-                found = g
-            }
-        } else {
-            if decls[gd].ns == decls[funcs[f].decl].ns {
-                return g
-            }
-            if found == 0 {
-                found = g
-            }
+    }
+    var e = ctInlineHead[f]
+    while e != 0 {
+        let g = ctInlineTo[e]
+        e = ctInlineNext[e]
+        let m = ctCalleeMatch(f, g, calleeName, pkgOrRecv)
+        if m == 2 {
+            return g
+        }
+        if m == 1 && found == 0 {
+            found = g
         }
     }
     return found
@@ -1162,9 +1230,17 @@ func ctRunTaint(f: usize, paramMask: usize) {
             ctTaintAdd(nm)
         }
     }
-    // Clear callee masks for direct callees before collecting fresh argument taint.
+    // Clear callee masks for direct and inlined callees before collecting fresh argument taint.
     for j in stackStart[f]..stackEnd[f] {
         ctCallMask[linkTo[j]] = 0
+    }
+    var e = ctInlineHead[f]
+    while e != 0 {
+        let g = ctInlineTo[e]
+        e = ctInlineNext[e]
+        if g != 0 && g <= nfunc {
+            ctCallMask[g] = 0
+        }
     }
     var pass: usize = 0
     while pass < 8 {
@@ -1249,6 +1325,24 @@ func ctVerifyFunc(f: usize, paramMask: usize) -> u8 {
                     }
                 }
             }
+            var e = ctInlineHead[f]
+            while e != 0 {
+                let g = ctInlineTo[e]
+                e = ctInlineNext[e]
+                if g != 0 && g != f && g <= nfunc && funcs[g].decl != 0 && ctCallMask[g] != 0 && savedN < 64 {
+                    var dup = false
+                    for s in 0..savedN {
+                        if savedCallees[s] == g {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        savedCallees[savedN] = g
+                        savedMasks[savedN] = ctCallMask[g]
+                        savedN += 1
+                    }
+                }
+            }
         }
     }
     // 3. Transitive callee audit: machine-code div check for all callees, plus
@@ -1273,7 +1367,55 @@ func ctVerifyFunc(f: usize, paramMask: usize) -> u8 {
                 cOff = ctUnknownOff[g]
                 break
             }
-            if reachesValue[g] {
+            if reachesValue[g] || indirectCall[g] {
+                kind = CtFailCallee
+                callee = g
+                cKind = CtFailValue
+                cTok = ctValueCall(g)
+                break
+            }
+            var gMask: usize = 0
+            for s in 0..savedN {
+                if savedCallees[s] == g {
+                    gMask = savedMasks[s]
+                }
+            }
+            if gMask != 0 {
+                let gk = ctVerifyFunc(g, gMask)
+                if gk != CtPass {
+                    kind = CtFailCallee
+                    callee = g
+                    cKind = gk
+                    cOff = ctTaintCalleeOff
+                    cTok = ctTaintCalleeTok
+                    break
+                }
+            }
+        }
+    }
+    if kind == CtPass {
+        var e = ctInlineHead[f]
+        while e != 0 {
+            let g = ctInlineTo[e]
+            e = ctInlineNext[e]
+            if g == 0 || g == f || g > nfunc || funcs[g].decl == 0 {
+                continue
+            }
+            if ctDivCount[g] != 0 {
+                kind = CtFailCallee
+                callee = g
+                cKind = CtFailDiv
+                cOff = ctDivOff[g]
+                break
+            }
+            if ctUnknownSeen[g] {
+                kind = CtFailCallee
+                callee = g
+                cKind = CtFailUnknown
+                cOff = ctUnknownOff[g]
+                break
+            }
+            if reachesValue[g] || indirectCall[g] {
                 kind = CtFailCallee
                 callee = g
                 cKind = CtFailValue
@@ -1322,19 +1464,30 @@ func ctEnsureVerified() {
         return
     }
     for f in 1..nfunc + 1 {
-        ctFailKind[f] = CtPass
-        ctFailOff[f] = 0
-        ctFailCallee[f] = 0
-        ctFailCalleeKind[f] = CtPass
-        ctFailCalleeOff[f] = 0
-        ctFailCalleeTok[f] = 0
-        ctFailToken[f] = 0
-        ctCheckedAll[f] = false
+        if ctSavedVerified[f] {
+            ctFailKind[f] = ctSavedFailKind[f]
+            ctFailOff[f] = ctSavedFailOff[f]
+            ctFailToken[f] = ctSavedFailTok[f]
+            ctFailCallee[f] = 0
+            ctFailCalleeKind[f] = CtPass
+            ctFailCalleeOff[f] = 0
+            ctFailCalleeTok[f] = 0
+            ctCheckedAll[f] = true
+        } else {
+            ctFailKind[f] = CtPass
+            ctFailOff[f] = 0
+            ctFailCallee[f] = 0
+            ctFailCalleeKind[f] = CtPass
+            ctFailCalleeOff[f] = 0
+            ctFailCalleeTok[f] = 0
+            ctFailToken[f] = 0
+            ctCheckedAll[f] = false
+        }
     }
     // Check @constant_time functions first, then all remaining functions for
     // accurate .facts.json reporting.
     for f in 1..nfunc + 1 {
-        if constantTimeAt(funcs[f].decl) != 0 {
+        if !ctCheckedAll[f] && constantTimeAt(funcs[f].decl) != 0 {
             ctVerifyFunc(f, CtAllParams)
         }
     }
@@ -1391,6 +1544,10 @@ func ctPutValueCall(tok: usize) {
 }
 
 func ctPutReason(f: usize) {
+    if ctSavedReasonLen[f] != 0 {
+        put(ctReasonPool[ctSavedReasonOff[f]..ctSavedReasonOff[f] + ctSavedReasonLen[f]].as_str())
+        return
+    }
     let kind = ctFailKind[f]
     if kind == CtFailDiv {
         put("variable-latency ")
@@ -1515,13 +1672,49 @@ func ctMeasureExpanded() {
     if ctExpandedDone || mirAsking || counting || taping || testing {
         return
     }
-    var need = false
     let known = nfunc
     for f in 1..known + 1 {
+        ctNeedMeasure[f] = false
+        ctMeasured[f] = false
+        ctSavedVerified[f] = false
+        ctSavedReasonOff[f] = 0
+        ctSavedReasonLen[f] = 0
+    }
+    ctReasonPoolUsed = 0
+    var need = false
+    for f in 1..known + 1 {
         let d = funcs[f].decl
+        if d == 0 {
+            continue
+        }
         if codeless(f) && (constantTimeAt(d) != 0 || ctAssertsFact(d)) {
+            ctNeedMeasure[f] = true
             need = true
-            break
+        }
+    }
+    // Transitively include codeless callees reached via inline edges from
+    // @constant_time / @assert_fact(constant_time) functions or measured ones.
+    var more = true
+    while more {
+        more = false
+        for f in 1..known + 1 {
+            let d = funcs[f].decl
+            if d == 0 {
+                continue
+            }
+            if !ctNeedMeasure[f] && constantTimeAt(d) == 0 && !ctAssertsFact(d) {
+                continue
+            }
+            var e = ctInlineHead[f]
+            while e != 0 {
+                let g = ctInlineTo[e]
+                e = ctInlineNext[e]
+                if g != 0 && g <= known && funcs[g].decl != 0 && codeless(g) && !ctNeedMeasure[g] {
+                    ctNeedMeasure[g] = true
+                    need = true
+                    more = true
+                }
+            }
         }
     }
     if !need {
@@ -1531,16 +1724,15 @@ func ctMeasureExpanded() {
     let from = markState()
     for f in 1..known + 1 {
         ctSavedCalled[f] = called[f]
-        ctMeasured[f] = false
-        let d = funcs[f].decl
-        if codeless(f) && (constantTimeAt(d) != 0 || ctAssertsFact(d)) {
+        if ctNeedMeasure[f] {
             called[f] = true
         }
     }
+    ctNoExpand = true
     emitCalled(1)
+    ctNoExpand = false
     for f in 1..known + 1 {
-        let d = funcs[f].decl
-        if funcs[f].offset >= from.pc && (constantTimeAt(d) != 0 || ctAssertsFact(d)) {
+        if ctNeedMeasure[f] && funcs[f].offset >= from.pc {
             ctMeasured[f] = true
             ctSavedDivC[f] = ctDivCount[f]
             ctSavedDivK[f] = ctDivKind[f]
@@ -1550,6 +1742,45 @@ func ctMeasureExpanded() {
             ctSavedUnk[f] = ctUnknownSeen[f]
             ctSavedUnkO[f] = ctUnknownOff[f]
             ctSavedUnkB[f] = ctUnknownByte[f]
+        }
+    }
+    // Verify measured functions (and @constant_time / @assert_fact callers with
+    // inline edges) BEFORE rewindState(from) wipes stackStart..stackEnd and
+    // trims newly instantiated callees.
+    for f in 1..nfunc + 1 {
+        ctFailKind[f] = CtPass
+        ctFailOff[f] = 0
+        ctFailCallee[f] = 0
+        ctFailCalleeKind[f] = CtPass
+        ctFailCalleeOff[f] = 0
+        ctFailCalleeTok[f] = 0
+        ctFailToken[f] = 0
+        ctCheckedAll[f] = false
+    }
+    for f in 1..known + 1 {
+        let d = funcs[f].decl
+        if d == 0 {
+            continue
+        }
+        let marked = constantTimeAt(d) != 0 || ctAssertsFact(d)
+        if !ctMeasured[f] && !(marked && ctInlineHead[f] != 0) {
+            continue
+        }
+        ctVerifyFunc(f, CtAllParams)
+        ctSavedVerified[f] = true
+        ctSavedFailKind[f] = ctFailKind[f]
+        ctSavedFailOff[f] = ctFailOff[f]
+        ctSavedFailTok[f] = ctFailToken[f]
+        if ctFailKind[f] != CtPass {
+            let txt = ctReasonText(f)
+            if ctReasonPoolUsed + txt.len <= ctReasonPool.len {
+                ctSavedReasonOff[f] = ctReasonPoolUsed
+                ctSavedReasonLen[f] = txt.len
+                for k in 0..txt.len {
+                    ctReasonPool[ctReasonPoolUsed + k] = txt[k]
+                }
+                ctReasonPoolUsed += txt.len
+            }
         }
     }
     rewindState(from)
@@ -1574,7 +1805,11 @@ func ctMeasureExpanded() {
             ctDivCount[f] = 0
             ctDivKind[f] = 0
             ctDivOff[f] = 0
+            ctJccCount[f] = 0
+            ctIdxMemCount[f] = 0
             ctUnknownSeen[f] = false
+            ctUnknownOff[f] = 0
+            ctUnknownByte[f] = 0
         }
     }
     for f in 1..known + 1 {
@@ -1587,6 +1822,17 @@ func ctMeasureExpanded() {
             ctUnknownSeen[f] = ctSavedUnk[f]
             ctUnknownOff[f] = ctSavedUnkO[f]
             ctUnknownByte[f] = ctSavedUnkB[f]
+            ctDirty = true
+        }
+        if ctSavedVerified[f] {
+            ctFailKind[f] = ctSavedFailKind[f]
+            ctFailOff[f] = ctSavedFailOff[f]
+            ctFailToken[f] = ctSavedFailTok[f]
+            ctFailCallee[f] = 0
+            ctFailCalleeKind[f] = CtPass
+            ctFailCalleeOff[f] = 0
+            ctFailCalleeTok[f] = 0
+            ctCheckedAll[f] = true
             ctDirty = true
         }
     }

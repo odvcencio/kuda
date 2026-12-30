@@ -50,12 +50,52 @@ These rules keep the samples correct:
 | `scripts/deploy.kd`, `Dockerfile`, `k8s/` | Deployment |
 
 The documentation and API search send no scripts. The landing page renders
-the knight and a packet layout on the server. Kuda compiles
+a vector fallback and a packet layout on the server. Kuda compiles
 [`scene/prism.kd`](scene/prism.kd) to a browser module that makes the packet
 editable and connects the controls to the [Selena player](../docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page).
 Without WebGPU the page shows `public/parallax.webp`, a 1280 × 1280 capture
 of `/selena/index.html?embed&paused&size=1280` after the four mesh slots fill.
 The playground works without scripts too, and loads WebAssembly only to color the source text.
+
+### Inspect the knight
+
+Choose **Knight** to bring the model into the foreground. Drag to turn it,
+select Obsidian, Moonstone or Emerald, and move the key light around the
+carving. Switch from **Cartoon** to **Studio** to see the carving under
+the same light and camera. **Reset** restores the cartoon and Obsidian.
+The inspection view uses the same WebGPU canvas. It pauses a
+playing ocean until you close it. Escape returns to the page.
+
+The [generator](scene/knight/main.kd) builds two meshes in one buffer.
+The [faceted piece](scene/knight/facets.kd) uses the distance to each
+triangle edge for its fine bevels. The carving has a contoured cheek
+and throat, recessed nostrils, sculpted eyelids and 68 mane sweeps.
+Try **Studio** with Moonstone. Pause, zoom into a lock of the mane and
+set **Bounces** to 0. Increase it to 3 to see light reflected back into
+the grooves. The lighter stone returns more light than Obsidian.
+
+At build time, `std.selena` traces 32 cosine-weighted rays per vertex
+against each mesh separately. Cartoon retains its local reflections.
+For Studio the [bake](scene/knight/occlusion.kd) follows each ray across
+the whole carving. A hit links the receiver to the three corners of
+the triangle it saw. Kuda passes light along these links three times,
+storing the strength, average direction and proportion of gold hits
+for each order. The [material](scene/knight/gem.sel) evaluates those
+values with the live lamp and stone, including light from the hidden
+side of the mane. The paths assume a rigid piece. An inward ray
+measures thickness for backlighting on Moonstone and Emerald.
+
+The 144-byte motion block keeps the style at offset 128. Control channel
+3 accepts a bounce count from 0 to 3 and stores the number to omit at
+offset 132. A zero-filled block therefore starts with all three available
+when you switch to Studio.
+
+The second pass converts HDR to display color and preserves coverage
+for the transparent frame. Open `/selena/knight.html` for the standalone
+player. Run `kuda test scene/knight` from this directory for the geometry,
+occlusion and camera checks.
+
+### Focus the ocean
 
 On the home page, drag to turn the camera or use the arrow keys. Move either
 lens slider to freeze the action for eight samples. When the image settles,

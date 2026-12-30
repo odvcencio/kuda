@@ -1,9 +1,10 @@
-// std.x509 — reads X.509 certificates and verifies a chain for a TLS server
-// (RFC 5280, RFC 6125).
+// std.x509 — reads X.509 certificates, verifies the chain of a TLS server or
+// client, and makes P-256 certificates (RFC 5280, RFC 6125).
 //
-// Verify refuses a chain unless every check passes. What it does not know, it
-// refuses: an algorithm, a critical extension, a name constraint. It does not
-// ask whether a certificate was revoked.
+// Verify is for the chain of a server and VerifyClient for the chain of a
+// client. Each refuses a chain unless every check passes. What they do not
+// know, they refuse: an algorithm, a critical extension, a name constraint.
+// They do not ask whether a certificate was revoked.
 pkg std.x509
 
 import (
@@ -31,18 +32,20 @@ enum CertErr {
     Expired,
     NotYetValid,
     HostName,
-    // The usage in the certificate does not allow a TLS server.
+    // The usage in the certificate does not allow a TLS server, or a TLS client
+    // in VerifyClient.
     Purpose,
     // An issuer that is not a certificate authority.
     NotAuthority,
     // More certificates below an issuer than it allows.
     PathLength,
     BadSignature,
-    // The server signed its own certificate, and it is not in the store.
+    // The peer signed its own certificate, and it is not in the store.
     SelfSigned,
     // The chain does not end at a root of the store.
     UnknownRoot,
-    // Too many certificates, or too many signatures to check.
+    // Too many certificates or too many signatures to check, or a result that
+    // does not fit the buffer of the caller.
     TooLong,
 }
 
@@ -794,8 +797,8 @@ func understood(c: &Certificate) -> void ! CertErr {
 }
 
 // May `issuer` stand above `child`, with `below` authorities between it and the
-// certificate of the server? A certificate whose issuer and subject are the
-// same does not count (RFC 5280, section 6.1.4).
+// certificate of the server or client? A certificate whose issuer and subject
+// are the same does not count (RFC 5280, section 6.1.4).
 func issued(s: &mut Search, issuer: &Certificate, child: &Certificate, below: i64) -> void ! CertErr {
     understood(issuer)?
     if !issuer.authority || (issuer.hasUsage && !issuer.signsCertificates) {
@@ -873,7 +876,7 @@ func signedByRoot(s: &mut Search, child: &Certificate, below: i64) -> bool {
 }
 
 // Look for a path from a certificate to a root: first in the store, then
-// through the certificates of the server that are not on the path yet.
+// through the certificates of the peer that are not on the path yet.
 func trusted(s: &mut Search, child: &Certificate, below: i64) -> bool {
     if signedByRoot(s, child, below) {
         return true
@@ -1012,9 +1015,10 @@ func Verify(chain: [][]u8, host: []u8, roots: []u8, now: i64) -> PublicKey ! Cer
 
 // VerifyClient checks a TLS client certificate chain against `roots` at `now`,
 // enforcing digitalSignature key usage and id-kp-clientAuth EKU when present.
-// On success it copies the leaf subject commonName into `cn_out` (truncated to
-// `cn_out.len`), stores the copied length in `*cn_len_out`, and returns the
-// verified client public key.
+// On success it copies the common name of the leaf into `cn_out`, stores its
+// length in `*cn_len_out`, and returns the verified public key of the client.
+// The length is 0 if SubjectCN finds no name. A name longer than `cn_out` fails
+// with CertErr.TooLong, because two clients could share its first bytes.
 func VerifyClient(chain: [][]u8, roots: []u8, now: i64, mut cn_out: []mut u8, mut cn_len_out: &mut usize) -> PublicKey ! CertErr {
     *cn_len_out = 0
     var s: Search
@@ -1047,15 +1051,14 @@ func VerifyClient(chain: [][]u8, roots: []u8, now: i64, mut cn_out: []mut u8, mu
         fail s.why
     }
     let cn = SubjectCN(&leaf)
-    var n = cn.len
-    if n > cn_out.len {
-        n = cn_out.len
+    if cn.len <= cn_out.len {
+        *cn_len_out = cn.len
+        for i in 0..cn.len {
+            cn_out[i] = cn[i]
+        }
+        return leaf.key
     }
-    for i in 0..n {
-        cn_out[i] = cn[i]
-    }
-    *cn_len_out = n
-    return leaf.key
+    fail CertErr.TooLong
 }
 
 // ── Self-Signed X.509 v3 Certificate Generation & PEM Encoding ───────────────
@@ -1205,10 +1208,31 @@ func AssembleSignedCertP256(tbs: []u8, der_sig: []u8, mut der_out: []mut u8) -> 
     return out_pos
 }
 
+// One part of a hash, with its length in front, so that two different lists of
+// parts never give the same bytes.
+func hashPart(st: &mut crypto.Sha256State, part: []u8) {
+    let size: [2]u8 = [(part.len >> 8) as u8, part.len as u8]
+    crypto.Sha256Update(st, size[..])
+    crypto.Sha256Update(st, part)
+}
+
+func hashTime(st: &mut crypto.Sha256State, ts: i64) {
+    var b: [8]u8
+    for i in 0..8 {
+        b[i] = (ts >> ((56 - 8 * i) as i64)) as u8
+    }
+    hashPart(st, b[..])
+}
+
 // BuildLeafTbsP256 constructs the DER tbsCertificate for a CA-issued X.509 v3
 // P-256 leaf certificate (CA:FALSE, digitalSignature, optional EKU serverAuth /
 // clientAuth, optional SAN dNSName), copies it into `tbs_out`, and writes its
 // SHA-256 digest to `digest32_out[0..32]` for local or keyless CA signing.
+//
+// The serial number has 16 bytes with the top bit clear. It is a hash of the
+// key, both names, the DNS name, the dates and the purposes, so the same input
+// gives the same number and other input another one. RFC 5280, section 4.1.2.2,
+// wants a number of its own for each certificate of an issuer.
 func BuildLeafTbsP256(issuer_cn: []u8, subject_cn: []u8, san_dns: []u8, leaf_pub65: []u8, not_before: i64, not_after: i64, is_server: bool, is_client: bool, mut tbs_out: []mut u8, mut digest32_out: []mut u8) -> usize ! CertErr {
     if issuer_cn.len == 0 || issuer_cn.len > 253 {
         fail CertErr.Syntax
@@ -1230,8 +1254,14 @@ func BuildLeafTbsP256(issuer_cn: []u8, subject_cn: []u8, san_dns: []u8, leaf_pub
     }
     var st: crypto.Sha256State
     crypto.Sha256Init(&mut st)
-    crypto.Sha256Update(&mut st, leaf_pub65)
-    crypto.Sha256Update(&mut st, subject_cn)
+    hashPart(&mut st, leaf_pub65)
+    hashPart(&mut st, issuer_cn)
+    hashPart(&mut st, subject_cn)
+    hashPart(&mut st, san_dns)
+    hashTime(&mut st, not_before)
+    hashTime(&mut st, not_after)
+    let purposes: [2]u8 = [is_server as u8, is_client as u8]
+    hashPart(&mut st, purposes[..])
     var hash_dig: crypto.Sha256Digest
     crypto.Sha256Final(&mut st, &mut hash_dig)
     var serial: [16]u8

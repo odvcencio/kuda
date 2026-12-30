@@ -230,6 +230,16 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 
 Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked.
 
+For mutual TLS with `std.tls`:
+
+- `AcceptMtls` refuses a client that has no certificate, a certificate that does not lead to `client_roots`, or a certificate without its key. In TLS 1.3 the client is done first: its `ConnectMtls` returns without an error, and its next `Read` gives `TlsErr.Alert(code)`. That holds for a client that reads before it writes. If the client writes first and the server has already closed the socket, the `Write` can fail, and the next `Read` then gives `TlsErr.Unexpected`. A server that wants such a client to get the reason calls `net.shutdown(fd, 1)` after the refusal and reads until the end before it closes the socket. The code is 50 for no certificate, 48 for an unknown authority, 45 for a certificate outside its dates, 42 or 43 for another fault of the certificate, and 51 for the wrong key.
+- Take the two steps from one pair: `AcceptBegin` with `AcceptComplete`, or `AcceptMtlsBegin` with `AcceptMtlsComplete`. A mix fails with `TlsErr.Unexpected`.
+- After an error of a connect or an accept, the `Conn` is closed and names no peer, also if it held an open connection before.
+- `PeerCommonName` is empty if no client was authenticated, and also if the certificate has no common name that can be read. `IsMutualTls` tells the two apart. Two certificates can have the same common name. `PeerCertSha256` is the digest of the whole certificate.
+- `PeerIssuerCommonName` is the common name in the issuer field of the client's certificate. That is the authority that signed the client's certificate: an intermediate authority if the chain has one, and not the root above it. A certificate whose issuer name is longer than 256 bytes ends the handshake with `x509.CertErr.TooLong`.
+- `x509.VerifyClient` fails with `CertErr.TooLong` if the name does not fit the buffer that you pass. `AcceptMtls` takes names of up to 256 bytes.
+- `ConnectMtls` signs with ECDSA, P-256 and SHA-256 only. If the server does not take that, it fails with `TlsErr.Scheme` and does not send the certificate.
+
 ### Cryptography
 
 | Module | Use it to | One call |
@@ -247,6 +257,7 @@ Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` do
 - `std.bigmod` and `std.rsa` take a time that depends on their inputs. Use them with public values only. The same holds for `std.ec`, except for `SignDeterministic` and `PublicKey`.
 - `SignDeterministic` and `PublicKey` work on P-256 only and refuse P-384. They have no branch, index, loop count or division that depends on the private key or on the nonce.
 - `SignDeterministic` computes four candidates for the nonce of RFC 6979 each time and takes the first good one. It returns `false` if it refuses all four, which has a probability of about 2^-128.
+- `SignDeterministic` and `PublicKey` write zeros over the stack that they used before they return, so no copy of the private key or of the nonce stays there. They need about 8.4 KB of stack. They do not clear your own copies of the key, the registers of the processor or the stacks of other threads: overwrite the array with the key yourself when you no longer need it.
 - `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
 - Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`. With two arrays the digest is wrong, and there is no message.
 - `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys. `std.mesh` uses both with secret keys, so this limit holds for it too.
