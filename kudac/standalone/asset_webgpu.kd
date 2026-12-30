@@ -41,6 +41,16 @@ const (
         aside{position:absolute;text-align:center;max-width:min(90vw,40rem);overflow-wrap:anywhere}
         #retry{border-radius:6px;padding:0 16px;margin:auto}
         #retry-pages{border-radius:8px;padding:0 14px;color:var(--gold)}
+        #lens-toggle{border-radius:24px;padding:0 15px;display:flex;gap:8px;font-size:14px}
+        #lens-toggle[aria-pressed=true]{background:var(--gold);border-color:var(--gold);color:var(--bg)}
+        #optics{display:flex;align-items:center;gap:clamp(14px,2vw,36px);font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+        #optics label{display:grid;grid-template-columns:auto 1fr;column-gap:8px;align-items:center}
+        #optics output{color:var(--ink);justify-self:end}
+        #optics input{grid-column:1/-1;accent-color:var(--gold);width:clamp(120px,12vw,210px);height:25px;cursor:pointer;margin:0}
+        #progress{width:64px;color:var(--gold);text-align:right;font:12px ui-monospace,monospace}
+        #lens-toggle[hidden],#optics[hidden]{display:none}
+        @media(max-width:960px){footer:has(#optics:not([hidden])) #name{display:none}}
+        @media(max-width:800px){footer:has(#optics:not([hidden])){flex-wrap:wrap;justify-content:center;gap:4px}#optics{width:100%;justify-content:center;gap:10px}#optics label{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px;max-width:30%}#optics input{width:100%}#progress{display:none}}
         @media(max-width:600px){#hint{display:none}header,footer{min-height:64px}}
         @media(max-height:480px){header{display:none}body{grid-template-rows:minmax(0,1fr) auto}footer{min-height:48px;padding-bottom:4px}}
         </style>
@@ -53,7 +63,13 @@ const (
         <footer>
         <span id="name"></span>
         <span id="hint" hidden>Drag to rotate · Scroll to zoom</span>
+        <div id="optics" role="group" aria-label="Lens settings" hidden>
+        <label>Focus <output id="read-focus" for="focus-distance"></output><input id="focus-distance" type="range" min="0" max="4.787492" step="any" aria-label="Focus distance"></label>
+        <label>Aperture <output id="read-iris" for="f-number"></output><input id="f-number" type="range" min="-0.210722" max="4.158884" step="any" aria-label="Aperture"></label>
+        <label>Samples <output id="progress" for="sample-limit"></output><input id="sample-limit" type="range" min="2" max="64" step="1" aria-label="Exposure samples"></label>
+        </div>
         <nav id="controls" aria-label="Playback" hidden>
+        <button id="lens-toggle" aria-pressed="false" title="Toggle lens (F)" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="10" fill="none"/><path fill="none" d="M9 2.5 16 15M2.5 9 16.5 9M6 20 13 8M15 21.5 8 9M21.5 15H8M18 4 11 16"/></svg>Lens</button>
         <button id="play" aria-label="Pause"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="pause" d="M5 3h3v14H5zm7 0h3v14h-3z"/><path class="play" d="M5 2l12 8-12 8z"/></svg></button>
         <button id="reset" aria-label="Reset view" title="Reset view"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path fill="none" d="M3 3v5h5M3 8a7.2 7.2 0 1 1 .5 5"/></svg></button>
         </nav>
@@ -66,6 +82,7 @@ struct WebGraph {
     enabled: bool,
     assets: str,
     motion: str,
+    accumulate: str,
     pages: str,
     external: bool,
 }
@@ -256,6 +273,43 @@ func pagePrograms(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShad
     return true
 }
 
+// Linking already requires opaque blending on all graph draws. An
+// exposure also keeps its output across frames, so even a writer whose
+// lifetime ends earlier in the same frame would corrupt the running mean.
+func webExposureValid(g: &shader.Graph, name: str) -> bool uses /io/stderr:wo {
+    for i in 0..g.passCount {
+        let pass = &g.passes[i]
+        if pass.id != name {
+            continue
+        }
+        if pass.kind != "post" || pass.once || pass.load || pass.conditional || pass.depth != 0 || pass.colorCount != 1 || pass.colors[0] == 0 {
+            eprintln("--accumulate {} needs a per-frame post pass clearing one internal color target without depth", name)
+            return false
+        }
+        let target = &g.resources[pass.colors[0]]
+        if target.external || target.format != "rgba16float" || !target.sampled {
+            eprintln("--accumulate {} needs an internal rgba16float target sampled by another pass", name)
+            return false
+        }
+        for j in 0..g.passCount {
+            if j == i {
+                continue
+            }
+            let other = &g.passes[j]
+            for k in 0..other.colorCount {
+                let id = other.colors[k]
+                if id != 0 && g.resources[id].physical == target.physical {
+                    eprintln("--accumulate {} cannot share its texture slot with pass {}", name, other.id)
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    eprintln("--accumulate needs a graph pass name, got {}", name)
+    return false
+}
+
 func pageScripts(page: &mut WebPage, options: &WebGraph) -> bool uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let blob = kudac.cli_builtin_grammar()
     let motion = options.motion
@@ -265,9 +319,18 @@ func pageScripts(page: &mut WebPage, options: &WebGraph) -> bool uses /fs:rw, /i
             eprintln("cannot build WebAssembly motion kernel {}", motion)
             return false
         }
-        if !webMotionValid() {
+        if !webMotionValid("Animate") {
             eprintln("{} must export func Animate(seconds: f64, yaw: f64, pitch: f64, zoom: f64, mut view: []mut u8) -> bool", motion)
             return false
+        }
+        if options.accumulate != "" {
+            if !webMotionValid("Expose") {
+                eprintln("{} must export func Expose(sample: f64, samples: f64, focus: f64, fNumber: f64, mut view: []mut u8) -> bool", motion)
+                return false
+            }
+            if !pageData(page, "exposure", "", options.accumulate.bytes()) {
+                return false
+            }
         }
         if !pageData(page, "motion", "", kudac.Built()) {
             return false
@@ -313,6 +376,9 @@ func webContents(page: &mut WebPage, g: &shader.Graph, list: []shader.GraphShade
 }
 
 func saveWebGraph(file: str, options: &WebGraph, g: &shader.Graph, list: []shader.GraphShader, graph: &shader.GraphOutput) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if options.accumulate != "" && !webExposureValid(g, options.accumulate) {
+        return 1
+    }
     if options.assets != "" && !tl_is_dir(options.assets) {
         eprintln("expected an asset directory, got {}", options.assets)
         return 1
