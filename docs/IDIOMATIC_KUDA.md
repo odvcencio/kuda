@@ -264,7 +264,7 @@ func save(path: str, partial: str, data: []u8) -> !void uses /fs:rw {
 
 ## 9. Formatting and the policy check
 
-Run both before you open a pull request in this repository. `kuda fmt --check` takes one file and exits with status 1 when the file is not in canonical form.
+Run both before you open a pull request in this repository. `kuda fmt --check` takes one file. When the file is not in canonical form, it exits with status 1 and names the first line that differs.
 
 ```sh
 kuda fmt --check stdlib/path.kd

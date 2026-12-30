@@ -86,7 +86,7 @@ After `chmod +x report.kd` you start it as `./report.kd`. [Getting started](/doc
 kuda fmt main.kd > main.new && mv main.new main.kd
 ```
 
-`kuda fmt --check main.kd` prints nothing and fails if the format differs. It takes one file at a time.
+`kuda fmt --check main.kd` prints nothing if the file is in the standard format. If it is not, it fails and names the file and the first line that differs, as `main.kd:12: the format differs from the output of kuda fmt, first on this line`. It takes one file at a time.
 
 ## Lint
 
