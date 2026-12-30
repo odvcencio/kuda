@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scripts/ptx_rows.kd` prints shaders for Apple GPUs in Metal Shading Language. The new module `metal-glimmer` holds the kernels of the Glimmer model: paired normalization, packed projections, attention over a ring or over pages, matrix tiles, attention for a prompt, cache writes and the choice of the next token. The attention of the `metal-decoder` module now guards against scores of negative infinity. See [the native reference](docs/NATIVE.md#shaders-for-apple-gpus).
 
+- `kuda test`, `kuda verify` and `kuda explain` work on one file of a larger package. If the file uses a name from another file of its package, the command reads the package too and tests, verifies or shows only the file that you named. Before, such a file got `KD2002` or `KD2005` for each of these names. See "Name one file of a package" in `kudac/standalone/README.md`.
+  - `kuda test shop/cart.kd` runs the tests of `cart.kd`. `--fn` and `--changed` work with it.
+  - If a folder holds several files with `func main`, each of them is a program that can use the files without `main`.
+  - The usage of `kuda explain` names a folder too. The command took one before and did not say so.
+  - `kuda help test`, `kuda help verify` and `kuda help explain` say what a file and a folder mean.
+  - `kuda check`, `build`, `run`, `facts` and `lint` still read a single file alone.
+- A folder with files of more than one package gets a `KD5005` that names them: `this folder holds more than one package: app (app.kd), far (far.kd)`. `kuda check --json` lists them under `packages`. A file that uses a name from the other package gets the same list as a note.
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 
 - Browser modules can embed text with `@embed_str`, export constants, iterate host collections, choose values with `if`, read optional properties and handle 32-bit flags. See [the browser reference](docs/WEB_AND_GFX3D.md).
@@ -51,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `kuda verify` on one file with `@realtime` reads the package of the file and checks the machine code of its functions. Before, it printed `@realtime is not verified in one file of a package` and passed. A file that breaks the rule, or whose imports are not in the module cache, fails now. `kuda check` on one file still prints that note.
+- `kuda verify --protocol` takes a file without `func main` and reads its package. Before, it stopped with `pass a package directory or a program with main`.
 - Hover in `kuda lsp` shows the name under the cursor: `next: Point` for a local or a parameter, `Point.x: i64` for a field, and for a declaration its signature and the comment above it. Before, it showed the signature of the function around the cursor for all of them. It still does that on a keyword, a literal and in a comment. On a name that the server does not know, such as `println`, hover is now empty.
 
 ### Fixed

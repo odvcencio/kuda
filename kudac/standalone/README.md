@@ -88,7 +88,7 @@ Three options of `kuda build` have no section of their own:
 | `kuda fmt file.kd` | Prints the file in the standard format and does not change it. `--check` prints nothing and exits with status 1 if the format differs |
 | `kuda doc file.kd` | Prints the declarations of a file with their comments, as Markdown |
 | `kuda highlight file.kd` | Prints the code as HTML with a `<span class="tk-kw">` around each coloured part, for a page that shows code. `-` reads standard input. See [Print code as HTML](#print-code-as-html) |
-| `kuda explain file.kd` | Prints the capabilities, the layout of each struct, and size and stack of each function |
+| `kuda explain file.kd`, `kuda explain folder` | Prints the capabilities, the layout of each struct, and size and stack of each function: of one file, or of a whole package |
 | `kuda explain-error KD4201` | Prints the cause of an error code and how to fix it. `--all` lists every code |
 | `kuda idioms`, `kuda api syntax` | Print the style guide, and a short reference by topic |
 | `kuda entity list a.kd`, `kuda entity diff a.kd b.kd` | List the declarations of a file, and compare two files by declaration |
@@ -337,7 +337,9 @@ tests=2 passed=1 failed=1
 
 `check` and `build` report only two mistakes inside a test block: a call of an unknown function and a wrong number of arguments. `kuda test` finds the others, such as a wrong type or an undefined variable. `build` and `run` leave `test` and `verify` blocks out of the program.
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which every other command skips. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
+To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
+
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
@@ -400,7 +402,85 @@ A build of the compiler with `--bundle` generates the table and parses every bun
 
 `check` reports errors and writes no program. Pass a folder to check a package: the compiler reads its `.kd` files in the order of their names, leaves out `_test.kd` files, and requires one package name. `verify` takes the same arguments and also looks for counterexamples.
 
-Check the folder and not one of its files. A single file that uses names from its neighbors gets `KD2002` for each of them.
+Give `check` the folder and not one of its files. It reads a single file alone, so each name from another file gets `KD2002` or `KD2005`.
+
+### Name one file of a package
+
+`kuda test`, `kuda verify` and `kuda explain` also take one file of a larger package. Save these two files in a folder `shop`:
+
+```kuda
+pkg shop
+
+struct Item {
+    price: i64,
+}
+
+test "free" {
+    assert(Item.{ price: 0 }.price == 0)
+}
+```
+
+```kuda
+pkg shop
+
+func Total(items: []Item) -> i64 {
+    var sum: i64 = 0
+    for item in items {
+        sum += item.price
+    }
+    return sum
+}
+
+test "total" {
+    let items: [2]Item = [Item.{ price: 3 }, Item.{ price: 4 }]
+    assert(Total(items) == 7)
+}
+```
+
+The second file, `cart.kd`, uses `Item` from the first one, `item.kd`:
+
+```text
+$ ./bin/kuda test shop/cart.kd
+PASS total
+tests=1 passed=1 failed=0
+$ ./bin/kuda test shop
+PASS total
+PASS free
+tests=2 passed=2 failed=0
+```
+
+| Command | With a file | With a folder |
+|---|---|---|
+| `kuda test` | Runs the tests of this file | Runs the tests of every file |
+| `kuda verify` | Reports on this file | Reports on every file |
+| `kuda explain` | Shows the types and functions of this file | Shows those of every file |
+
+`--fn` and `--changed` select from the same tests. The other files of the package are the `.kd` files in the same folder with the same `pkg` name. The command reads them only if the file uses one of their names:
+
+- A program or a script that needs no other file is read alone. An error in a file next to it does not matter.
+- Each file with `func main` is a program of its own if the folder has several. It can use the files without `main`.
+- Another `_test.kd` file is read only if the file uses a name from a `_test.kd` file.
+- An error in one of the other files stops the command, and the message names that file.
+- `kuda verify --protocol` compiles every function of the package, because a protocol can name any of them.
+
+What is still refused:
+
+- `check`, `build`, `run`, `facts` and `lint` read a single file alone. So do `kuda test --list` and `--emit-harness`.
+- A name from another package needs an `import`, also when that file is in the same folder. The message names the packages of the folder:
+
+```text
+$ ./bin/kuda test both/app.kd
+both/app.kd:3:13: KD2005 at byte 21: unknown type
+package check failed for app
+note: this folder holds more than one package: app (app.kd), far (far.kd). The files of app do not see the others
+```
+
+- A folder with two packages is refused with `KD5005`:
+
+```text
+$ ./bin/kuda test both
+both/far.kd:1 near 'far': KD5005 different package; this folder holds more than one package: app (app.kd), far (far.kd)
+```
 
 ### What `check` compiles
 
@@ -427,6 +507,7 @@ What the command compiles depends on its argument:
 | A folder without `func main` | Every function and method with a body, except generic ones that nothing calls |
 | A folder of the package `main` without `func main` | Nothing. The command fails with `KD2002`, as `build` does |
 | A file that declares `func main` | The program in that file with its imports, as `kuda build -o app file.kd` does |
+| With `verify`, a file that uses names of other files, or `@realtime` | Every function of that file, or `main`, and what they reach |
 | Any other file | Nothing. Only the checker reads it |
 
 Differences between `check` and `build` that remain:
@@ -526,7 +607,7 @@ With `--json`, `check` and `verify` print one object. `codes` lists the errors, 
 
 - `offset` counts bytes from 0. `line` and `column` count from 1. A column is a byte, so a character outside ASCII takes more than one.
 - An error without a place in a source, such as a folder without Kuda files, has no `locations`.
-- `verify` lists counterexamples under `contracts`. For a package, `offsets` counts through all files together, `sources` gives the start of each file, and `locations` gives the place in the file.
+- `verify` lists counterexamples under `contracts`. For a package, `offsets` counts through all files together, `sources` gives the start of each file, and `locations` gives the place in the file. For one file of a package, `offsets` counts in that file and there are no `sources`.
 - `lint --json` has the list `findings`, and each finding has a `location`.
 
 #### Ask for one spelling
@@ -3547,7 +3628,7 @@ The names of dependency and package must match. The compiler rejects conflicting
 | `KD5002` | There is no bundled library with this name |
 | `KD5003` | The import is missing, relative, or names a module that the manifest does not declare |
 | `KD5004` | The import is an `internal` package of another parent folder |
-| `KD5005` | The files of a folder name different packages |
+| `KD5005` | The files of a folder name different packages. The message lists each package with one of its files, and `check --json` has them under `packages` |
 | `KD5011` | A file imports two packages whose names end in the same word |
 | `KD5014` | The version is not in the cache, or the manifest in the cache has another name or version |
 

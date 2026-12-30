@@ -122,6 +122,7 @@ A compiler that builds itself must reach a **fixed point**: the second and the t
 | `standalone/serve.kd` | Input and output of `lsp` and `mcp` |
 | `standalone/serve_names.kd` | Reads the files of a package for the requests about names |
 | `standalone/testing.kd` | `kuda test` |
+| `standalone/part.kd` | One file of a package as the argument of `test`, `verify` or `explain`: whether it needs the other files, and which ones |
 | `standalone/embed.kd` | `--embed`, and reading the pages of `@mdpp_file` |
 | `standalone/mdpp.kd` | `@mdpp` and `@mdpp_file`: the path rules, and the HTML as a value of the program |
 | `standalone/markdown.kd`, `standalone/markdown_text.kd`, `standalone/markdown_code.kd` | Markdown to HTML: the blocks of a page, the text in a block, and the colours of code |
