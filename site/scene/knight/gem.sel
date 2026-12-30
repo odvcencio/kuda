@@ -43,6 +43,42 @@ fn indirect(moment: vec4, axis: vec3, lamp: vec4) -> vec3 {
     return source * power * max(0.0, dot(moment.xyz, axis))
 }
 
+// Unfold the two 12-bit coordinates before interpolation. The relief,
+// lamp and studio rig all use the same reconstructed surface normal.
+fn octNormal(code: float) -> vec3 {
+    let row = floor(code / 4096.0)
+    let xy = vec2(code - 4096.0 * row, row) / 2047.0 - vec2(1.0)
+    let z = 1.0 - abs(xy.x) - abs(xy.y)
+    let signXY = vec2(1.0) - 2.0 * step(vec2(0.0), xy)
+    return normalize(vec3(xy + signXY * max(0.0, -z), z))
+}
+
+fn direction(code: float) -> vec3 {
+    let q = floor(vec3(code, code/32.0, code/1024.0))
+    return (q - 32.0 * floor(q/32.0) - vec3(15.0)) / 15.0
+}
+
+// Re-evaluate each path order for the current light. The stored normal
+// is a first moment conditioned on escaping to the studio after exactly
+// this many reflections. A short moment represents a broad source, so
+// fill its unresolved part with the sphere's mean clamped cosine (1/4).
+fn radiance(code: float, moment: vec3, order: float, axis: vec3, lamp: vec4) -> vec3 {
+    let root = floor(code / 262144.0)
+    let mass = (root / 63.0) * (root / 63.0)
+    let metal = (floor(code / 32768.0) - 8.0 * root) / 7.0
+    let obsidian = vec3(0.068, 0.055, 0.16)
+    let moonstone = vec3(0.74, 0.68, 0.83)
+    let stone = mix(mix(obsidian, moonstone, step(0.5, lamp.w)), vec3(0.027, 0.48, 0.31), step(1.5, lamp.w))
+    // The mean fraction of gold encounters estimates the color loss
+    // at each reflection. Keep the product bounded at all three orders.
+    let tint = mix(stone, vec3(0.97, 0.51, 0.14), metal)
+    let loss = pow(tint, vec3(order))
+    let facing = saturate(dot(moment, axis)) + 0.25 * (1.0 - saturate(length(moment)))
+    let key = vec3(1.1, 0.93, 0.83) * (1.0 + 1.45 * lamp.z)
+    let sky = vec3(0.16, 0.12, 0.26) + vec3(0.39, 0.34, 0.50) * (0.5 + 0.5 * moment.y)
+    return mass * loss * (sky + key * facing)
+}
+
 // Sharp-edged light cards give the smaller sculpt graphic planes of
 // color. Broad bands keep the brow and eye legible at the home size.
 fn cards(r: vec3, lamp: vec3) -> vec3 {
@@ -104,19 +140,41 @@ material Obsidian {
         let tag = geo.uv.x - 64.0 * code
         let kind = floor(0.25 * tag)
         let corner = tag - 4.0 * kind
-        let q = floor(vec3(code, code/32.0, code/1024.0))
-        let moment = (q - 32.0 * floor(q/32.0) - vec3(15.0)) / 15.0
-        transport = vec4(normalMatrix * moment, floor(code/32768.0) / 7.0)
-
         let cut = step(7.5, kind)
+        let moment = normalMatrix * direction(code)
+        var light = vec4(moment, floor(code/32768.0) / 7.0)
+        var vertexNormal = geo.normal
+        var depth = geo.uv.y
+        var occlusion = 0.0
+        if cut < 0.5 && look.x > 0.5 {
+            vertexNormal = octNormal(geo.normal.x)
+            let upper = floor(geo.uv.y / 64.0)
+            let path = floor(upper / 256.0)
+            depth = path / 1023.0
+            occlusion = (upper - 256.0 * path) / 255.0
+            let first = code + 262144.0 * (geo.uv.y - 64.0 * upper)
+            let axis = normalize(vec3(-0.55 + lamp.x, 0.8 + lamp.y, 0.6))
+            var sum = vec3(0.0)
+            if look.y < 2.5 {
+                sum = radiance(first, moment, 1.0, axis, lamp)
+            }
+            if look.y < 1.5 {
+                sum = sum + radiance(geo.normal.y, normalMatrix * direction(geo.normal.y), 2.0, axis, lamp)
+            }
+            if look.y < 0.5 {
+                sum = sum + radiance(geo.normal.z, normalMatrix * direction(geo.normal.z), 3.0, axis, lamp)
+            }
+            light = vec4(sum, 0.0)
+        }
+        transport = light
         let turned = step(2.5, corner)
         let basis = vec3(1.0 - step(0.5, corner), 1.0 - step(0.5, abs(corner - 1.0)), step(1.5, corner))
         edge = geo.uv.y * basis + vec3(100.0 * turned)
-        span = mix(floor(geo.uv.y) / 1024.0, mix(-1.0, geo.uv.y, turned), cut)
-        finish = vec2(kind - 8.0 * cut, 2.0 * fract(geo.uv.y))
+        span = mix(depth, mix(-1.0, geo.uv.y, turned), cut)
+        finish = vec2(kind - 8.0 * cut, occlusion)
         let radial = geo.position.xz * (length(geo.normal.xz) / max(0.001, length(geo.position.xz)))
         let rolled = vec3(radial.x, geo.normal.y + 0.41*(0.5 - geo.uv.y), radial.y)
-        normal = normalMatrix * mix(geo.normal, rolled, turned)
+        normal = normalMatrix * mix(vertexNormal, rolled, turned)
         eye = vec3(0.0, 0.0, 8.0) - normalMatrix * geo.position
         local = geo.position
         let visible = abs(cut - look.x)
@@ -127,13 +185,14 @@ material Obsidian {
         let p = vec3(0.0, 0.0, 8.0) - geo.eye
         let v = normalize(geo.eye)
         let axis = normalize(vec3(-0.55 + lamp.x, 0.8 + lamp.y, 0.6))
-        let bounce = indirect(geo.transport, axis, lamp)
         if look.x < 0.5 {
+            let bounce = indirect(geo.transport, axis, lamp)
             let dist = min(geo.edge.x, min(geo.edge.y, geo.edge.z))
             let aa = clamp(0.52 * fwidth(dist), 0.08, 2.2)
             let bevel = 1.0 - smoothstep(0.36 - aa, 0.36 + aa, dist)
             return crystal(p, normalize(geo.normal), v, lamp, vec3(geo.finish.x, bevel, geo.span), bounce)
         }
+        let bounce = geo.transport.rgb
         let ao = clamp(geo.finish.y, 0.0, 1.0)
         let l = geo.local
         let y = 173.0 - 155.0 * l.y
@@ -151,7 +210,8 @@ material Obsidian {
         let gold = max(braid, 1.0 - smoothstep(0.31, 0.71, abs(material - 1.0)))
         let eye = 1.0 - smoothstep(0.26, 0.59, abs(material - 2.0))
         let mane = step(3.5, material)
-        let mouth = (1.0 - smoothstep(0.3, 1.12, abs(y - 174.0 + 0.45*x))) * (1.0 - smoothstep(11.0, 21.0, abs(x - 57.0)))
+        let seam = abs(y - 174.0 + 0.45 * x)
+        let mouth = (1.0 - smoothstep(0.21, 0.92 + 0.28 * fwidth(seam), seam)) * (1.0 - smoothstep(15.0, 22.0, abs(x - 53.0)))
 
         // Flow bands in the volcanic glass and hairline polishing marks.
         let seed = fieldNoise(l * 5.7, 3u).w
@@ -169,7 +229,8 @@ material Obsidian {
         // A pixel can span much of a flute. Broaden and attenuate narrow
         // reflected beams according to the footprint of the normal.
         let variance = min(1.0, 0.68 * length(fwidth(n)))
-        let sheen = studio(p, r, lamp.xyz, 0.086 - 0.04 * eye + 0.088 * mane + variance)
+        let satin = (1.0 - gold) * (1.0 - eye)
+        let sheen = studio(p, r, lamp.xyz, 0.086 + 0.042 * satin - 0.04 * eye + 0.088 * mane + variance)
 
         // The camera sees the same integral of incident light on each
         // surface, with distinct conductors, tints and grazing response.
@@ -186,9 +247,9 @@ material Obsidian {
         let dielectric = vec3(0.071, 0.065, 0.093) * (1.0 + 0.56 * eye - 0.15 * mane)
         let f0 = mix(dielectric, conductor, gold)
         let mirror = mix(f0, vec3(1.0), fresnel)
-        let direct = pbrClearcoat(n, v, axis, 0.72, 0.14)
-        let metal = mirror * (sheen + vec3(min(8.0, 2.7 * direct)))
-        let specular = metal / (vec3(1.0) + (0.82 * variance + 0.13 * mane) * metal)
+        let direct = pbrClearcoat(n, v, axis, 0.72, 0.14 + 0.085 * satin)
+        let metal = mirror * ((1.0 - 0.23 * satin) * sheen + vec3(min(8.0, 2.7 * direct)))
+        let specular = metal / (vec3(1.0) + (0.82 * variance + 0.13 * mane + 0.21 * satin) * metal)
         // A normal-ray thickness measured on the real mesh controls
         // Beer attenuation. Backlight can diffuse through the thin ears
         // of the jade and moonstone pieces. Obsidian and gold stay opaque.
@@ -201,7 +262,7 @@ material Obsidian {
         let shade = ao * (1.0 - 0.87 * mouth)
         // A small white catchlight travels across the domed iris with
         // the key. Filter it at the same scale as the surrounding cuts.
-        let offset = vec2(x - 96.6, y - 81.2) - vec2(1.8 * lamp.x, -1.3 * lamp.y)
+        let offset = vec2(x - 97.3, y - 81.55) - vec2(1.2 * lamp.x, -0.86 * lamp.y)
         let dist = length(offset)
         let spot = 1.0 - smoothstep(0.44, 1.15 + 0.48 * fwidth(dist), dist)
         let glint = eye * (10.7 * spot + 1.6 * exp(-1.05 * dist))

@@ -11,6 +11,8 @@ type V = m.Vec3f
 const (
     unit: f32 = 1.0f32 / 155.0f32
     tau: f64 = 6.283185307179586
+    maxVertices: usize = 49152
+    maxFaces: usize = 98304
 )
 
 // The sculptor's coordinate frame follows the original side elevation.
@@ -26,11 +28,13 @@ struct Vertex {
     visibility: f32,
     extent: f32,
     transfer: u32,
+    second: u32,
+    third: u32,
 }
 
 struct Mesh {
-    v: [32768]Vertex,
-    i: [196608]u32,
+    v: [maxVertices]Vertex,
+    i: [maxFaces * 3]u32,
     vertices: usize,
     indices: usize,
     invalid: bool,
@@ -163,16 +167,43 @@ func sculpt(mesh: &mut Mesh) -> bool {
     return !mesh.invalid
 }
 
-// The first UV uses at most 24 integer bits, exact even on an f32 GPU.
-// The second holds the altitude on a cut facet. On the smooth model,
-// its whole part stores optical thickness and its fraction encodes AO.
+// Each 24-bit integer is exactly representable in a float vertex channel.
+// Cartoon keeps the original facet altitudes. On the studio carving the
+// second UV holds 10 bits of thickness, 8 of AO and 6 of first-bounce mass.
 func metadata(item: &Vertex) -> [2]f32 {
-    let tag = (64 * item.transfer) as f32 + 4.0f32 * item.finish
+    let tag = (64 * (item.transfer % 262144)) as f32 + 4.0f32 * item.finish
     if item.finish >= glass {
         return [tag, item.extent]
     }
-    let thickness = (item.extent * 1024.0f32 + 0.5f32) as u32
-    return [tag, thickness as f32 + 0.5f32 * item.visibility]
+    let thickness = (item.extent * 1023.0f32 + 0.5f32) as u32
+    let ambient = (item.visibility * 255.0f32 + 0.5f32) as u32
+    let code = (thickness * 256 + ambient) * 64 + item.transfer / 262144
+    return [tag, code as f32]
+}
+
+func fold(x: f32, y: f32) -> f32 {
+    let z = 1.0f32 - math.abs(y)
+    if x < 0.0f32 {
+        return -z
+    }
+    return z
+}
+
+// Octahedral encoding leaves two channels for the second and third
+// bounces without adding a second stream or changing the vertex stride.
+func octNormal(n: V) -> f32 {
+    let sum = math.abs(n.x) + math.abs(n.y) + math.abs(n.z)
+    let x = n.x / sum
+    let y = n.y / sum
+    var u = x
+    var v = y
+    if n.z < 0.0f32 {
+        u = fold(x, y)
+        v = fold(y, x)
+    }
+    let a = (2047.5f32 + 2047.0f32 * u) as u32
+    let b = (2047.5f32 + 2047.0f32 * v) as u32
+    return (a + b * 4096) as f32
 }
 
 func pack(mesh: &Mesh, mut vertices: []mut u8, mut indices: []mut u8) -> bool {
@@ -180,7 +211,13 @@ func pack(mesh: &Mesh, mut vertices: []mut u8, mut indices: []mut u8) -> bool {
     var ix = wire.NewByteWriter(indices)
     for item in mesh.v[..mesh.vertices] {
         let position = item.position
-        let normal = item.normal
+        var normal = item.normal
+        if item.finish < glass {
+            guard m.Vec3Len(normal) > 0.0f32 && item.extent >= 0.0f32 && item.extent <= 1.0f32 && item.visibility >= 0.0f32 && item.visibility <= 1.0f32 else {
+                return false
+            }
+            normal = V.{ x: octNormal(normal), y: item.second as f32, z: item.third as f32 }
+        }
         let uv = metadata(&item)
         let fields = [position.x, position.y, position.z, normal.x, normal.y, normal.z, uv[0], uv[1]]
         for f in fields {
@@ -199,9 +236,9 @@ func pack(mesh: &Mesh, mut vertices: []mut u8, mut indices: []mut u8) -> bool {
 
 // Reuse the packed blocks outside the stack frame used by the sculpt
 // and the visibility baker.
-var vertexBytes: [1048576]u8
+var vertexBytes: [maxVertices * 32]u8
 
-var indexBytes: [786432]u8
+var indexBytes: [maxFaces * 12]u8
 
 func generate(dir: str) -> bool uses /fs:rw {
     var mesh: Mesh
