@@ -168,10 +168,14 @@ func sys_8(n: usize, fd: usize, at: usize, whence: usize, d: usize, e: usize, f:
     return linuxResult(mac_lseek(fd, at, whence))
 }
 
-// fs.mmap_ro uses PROT_READ, MAP_PRIVATE and MADV_SEQUENTIAL. Those
-// constants agree on Darwin and Linux. Keep the full pointer on success.
+// fs.mmap_ro uses PROT_READ, MAP_PRIVATE and MADV_SEQUENTIAL (same on Darwin and Linux).
+// mem.map_rw passes Linux MAP_ANONYMOUS (0x20), which is MAP_ANON (0x1000) on Darwin.
 func sys_9(n: usize, addr: usize, size: usize, prot: usize, flags: usize, fd: usize, offset: usize) -> i64 {
-    return linuxResult(mac_mmap(addr, size, prot, flags, fd, offset))
+    var darwinFlags = flags
+    if (darwinFlags & 0x20) != 0 {
+        darwinFlags = (darwinFlags & (0xffffffffffffffffusize ^ 0x20usize)) | 0x1000
+    }
+    return linuxResult(mac_mmap(addr, size, prot, darwinFlags, fd, offset))
 }
 
 func sys_11(n: usize, addr: usize, size: usize, c: usize, d: usize, e: usize, f: usize) -> i64 {
@@ -535,4 +539,151 @@ func fs_lkind(path: str) -> !usize {
     }
     check(rc)?
     return (readWord(p) >> 44) & 15
+}
+
+// ── Factotum AF_UNIX-only IPC bridge on macOS (libSystem) ────────────────────
+extern "linux" func mac_socket(family: usize, kind: usize, protocol: usize) -> i32;
+
+extern "linux" func mac_setsockopt(fd: usize, level: usize, option: usize, value: usize, size: usize) -> i32;
+
+extern "linux" func mac_getsockopt(fd: usize, level: usize, option: usize, value: usize, size: usize) -> i32;
+
+extern "linux" func mac_connect(fd: usize, addr: usize, size: usize) -> i32;
+
+extern "linux" func mac_sendto(fd: usize, from: usize, n: usize, flags: usize, addr: usize, size: usize) -> i64;
+
+extern "linux" func mac_recvfrom(fd: usize, to: usize, n: usize, flags: usize, addr: usize, size: usize) -> i64;
+
+func factotum_poll(fd: i32, events: u16, deadline_ns: u64) -> !void {
+    var pfd: [8]u8
+    let ufd = fd as u32
+    pfd[0] = (ufd & 0xffu32) as u8
+    pfd[1] = ((ufd >> 8u32) & 0xffu32) as u8
+    pfd[2] = ((ufd >> 16u32) & 0xffu32) as u8
+    pfd[3] = ((ufd >> 24u32) & 0xffu32) as u8
+    pfd[4] = (events & 0xffu16) as u8
+    pfd[5] = ((events >> 8u16) & 0xffu16) as u8
+    pfd[6] = 0u8
+    pfd[7] = 0u8
+    while true {
+        var wait_ms: usize = 0xffffffffffffffffusize
+        if deadline_ns != 0u64 {
+            let now = clock_mono_ns()
+            if now >= deadline_ns {
+                fail 110
+            }
+            let rem_ns = deadline_ns - now
+            var ms = rem_ns / 1000000u64
+            if rem_ns % 1000000u64 != 0u64 {
+                ms += 1u64
+            }
+            if ms > 0x7fffffffu64 {
+                ms = 0x7fffffffu64
+            }
+            wait_ms = ms as usize
+        }
+        let rc = linuxResult(mac_poll((&pfd[0]) as usize, 1, wait_ms))
+        if rc > 0 {
+            return
+        }
+        if rc == 0 {
+            fail 110
+        }
+        if rc != -4 {
+            fail(0 - rc) as i32
+        }
+    }
+}
+
+func factotum_dial_unix(path: str, ms: u32) -> !i32 {
+    let raw = path.bytes()
+    if raw.len == 0 || raw.len >= 104 {
+        fail 22
+    }
+    var addr: [112]u8
+    for i in 0..addr.len {
+        addr[i] = 0u8
+    }
+    let total = 2 + raw.len + 1
+    // Darwin sockaddr_un: sun_len at [0], sun_family=AF_UNIX(1) at [1].
+    addr[0] = total as u8
+    addr[1] = 1u8
+    for i in 0..raw.len {
+        if raw[i] == 0u8 {
+            fail 22
+        }
+        addr[2 + i] = raw[i]
+    }
+    let fd = check(linuxResult(mac_socket(1, 1, 0)))?
+    errdefer factotum_close(fd)
+    let one: i32 = 1
+    check(linuxResult(mac_fcntl(fd as usize, 2, 1)))?
+    let flags = check(linuxResult(mac_fcntl(fd as usize, 3, 0)))?
+    check(linuxResult(mac_fcntl(fd as usize, 4, (flags as usize) | 4)))?
+    check(linuxResult(mac_setsockopt(fd as usize, 0xffff, 0x1022, (&one) as usize, 4)))?
+    let rc = linuxResult(mac_connect(fd as usize, (&addr[0]) as usize, total))
+    if rc == -115 || rc == -4 {
+        var wait_ms: u32 = ms
+        if wait_ms == 0u32 {
+            wait_ms = 5000u32
+        }
+        factotum_poll(fd, 4u16, factotum_deadline(wait_ms))?
+        var err_code: i32 = 0
+        var err_len: u32 = 4u32
+        check(linuxResult(mac_getsockopt(fd as usize, 0xffff, 0x1007, (&err_code) as usize, (&err_len) as usize)))?
+        if err_code != 0 {
+            fail(0 - linuxError(err_code)) as i32
+        }
+    } else if rc < 0 {
+        fail(0 - rc) as i32
+    }
+    return fd
+}
+
+func factotum_read(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let deadline = factotum_deadline(ms)
+    while true {
+        // Darwin MSG_DONTWAIT = 0x80.
+        let n = linuxResult(mac_recvfrom(fd as usize, (&data[0]) as usize, data.len, 0x80, 0, 0))
+        if n >= 0 {
+            return n as usize
+        }
+        if n == -11 {
+            factotum_poll(fd, 1u16, deadline)?
+        } else if n != -4 {
+            fail(0 - n) as i32
+        }
+    }
+    fail 5
+}
+
+func factotum_write(fd: i32, data: []u8, ms: u32) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let deadline = factotum_deadline(ms)
+    var pos: usize = 0
+    while pos < data.len {
+        let n = linuxResult(mac_sendto(fd as usize, (&data[pos]) as usize, data.len - pos, 0x80, 0, 0))
+        if n > 0 {
+            pos += (n as usize)
+        } else if n == -11 {
+            factotum_poll(fd, 4u16, deadline)?
+        } else if n != -4 {
+            if n == 0 {
+                fail 32
+            }
+            fail(0 - n) as i32
+        }
+    }
+    return pos
+}
+
+func factotum_close(fd: i32) {
+    if fd >= 0 {
+        let _ignored = mac_close(fd as usize)
+    }
 }

@@ -4,7 +4,6 @@ import (
     "std/http"
     "std/text"
     "github.com/odvcencio/shimu/web/highlight"
-    "github.com/odvcencio/kuda/site/docs"
     "github.com/odvcencio/kuda/site/presets"
 )
 
@@ -16,6 +15,7 @@ enum NavTab : u8 {
     Docs = 2,
     Playground = 3,
     Scene3D = 4,
+    API = 5,
 }
 
 @repr(u8)
@@ -24,6 +24,7 @@ enum PageScript : u8 {
     None = 0,
     Playground = 1,
     Scene3D = 2,
+    Landing = 3,
 }
 
 struct PlaygroundPage {
@@ -38,12 +39,12 @@ struct PlaygroundPage {
     output: []u8,
 }
 
-// Static .bss caches filled once at startup via gotreesitter + assets/grammar/kuda.bin.
+// The HTML with colors of the landing page's samples. WarmHighlights fills it once at startup.
 var g_home_pool: [32768]u8
 
-var g_home_off: [4]usize
+var g_home_off: [3]usize
 
-var g_home_len: [4]usize
+var g_home_len: [3]usize
 
 var g_home_warm: bool
 
@@ -59,124 +60,98 @@ func shimuMarkSVG() -> []u8 {
 
 func homeSnippet(id: usize) -> []u8 {
     return match id {
-        1 => str.as_bytes("""
+        0 => str.as_bytes("""
 pkg memory_demo
 
-// Lexical arena and disjoint mutable slice split
-func Transform(buf: []mut u8, mid: usize) -> usize {
-    let left = buf.split_at_mut_left(mid)
-    let right = buf.split_at_mut_right(mid)
+// The two parts are slices of the caller: nothing is copied.
+func Transform(left: []mut u8, right: []mut u8) {
     for i in 0..left.len {
-        left[i] = left[i] ^ 0x5au8
+        left[i] ^= 0x5a
     }
     for i in 0..right.len {
-        right[i] = right[i] + 1u8
+        right[i] += 1
     }
-    return left.len + right.len
 }
 
-@wire(size = 16, align = 4)
-struct FrameHead {
-    seq: u64le,
-    len: u32le,
-    crc: u32le,
+func main() uses /io/stdout:wo {
+    // 4 KiB that are freed together at the end of the block.
+    arena scratch(4KiB) {
+        let buf = scratch.alloc_zeroed(64)
+        // Parts that are cut at one position cannot overlap.
+        let mid = buf.len / 2
+        Transform(buf[0..mid], buf[mid..])
+        println("{} {}", buf[0], buf[63])
+    }
 }
 """),
-        2 => str.as_bytes("""
+        1 => str.as_bytes("""
 pkg expressive_demo
 
-// Zero-alloc closures, SIMD, const generics, and rich errors
+// T is a type and N a size. The items need no allocation.
 struct ArrayVec<T, const N: usize> {
     data: [N]T,
     len: u32,
 }
 
+// One operator works on all four numbers of a vector.
 func Dot4(a: Vec<f32, 4>, b: Vec<f32, 4>) -> f32 {
     return simd.reduce_add(a * b)
 }
 
+// An error can say where the problem is.
 enum ParseError {
-    InvalidByte { offset: u32, byte: u8 }
-    EmptyInput
+    EmptyInput,
+    InvalidByte(u32, u8),
 }
 
 func CheckHead(data: []u8) -> u8 ! ParseError {
-    guard data.len > 0 else { fail ParseError.EmptyInput }
+    guard data.len > 0 else {
+        fail ParseError.EmptyInput
+    }
+    guard data[0] < 128 else {
+        fail ParseError.InvalidByte(0, data[0])
+    }
     return data[0]
 }
 """),
-        3 => str.as_bytes("""
+        2 => str.as_bytes("""
 pkg verify_demo
 
-capability ReadSamples {
-    read(dst: []mut u8) -> !usize
-}
-
+// The build refuses anything in here that can wait, such as println.
 @deterministic
 @realtime(max_stack = 4KiB, alloc = 0)
 func EulerStep(pos: f64, vel: f64, dt: f64) -> f64 {
     return (pos + vel * dt) * (1.0 - 2.0 * dt)
 }
 
-// Rejects I/O, alloc, and .context() at build time
-// Every math.kd function runs without libm
-"""),
-        _ => str.as_bytes("""
-pkg telemetry
-
-capability ReadSamples {
-    read(dst: []mut u8) -> !usize
+// Without the guard, kuda verify finds an index out of range.
+func SampleAt(samples: []f64, i: usize) -> f64 {
+    guard i < samples.len else {
+        return 0.0
+    }
+    return samples[i]
 }
 
-capability ReadWriteSamples {
-    read(dst: []mut u8) -> !usize
-    write(src: []u8) -> !usize
+func ElapsedNs(start: u64) -> u64 uses /clock:ro {
+    return clock.mono_ns() - start
 }
 
-cap Samples at "/samples" {
-    file "pcm": rw u8,
-}
-
-@entry("pcm")
-impl ReadSamples for Samples {}
-
-@entry("pcm")
-impl ReadWriteSamples for Samples {}
-
-@wire(size = 24, align = 4)
-struct PacketHeader {
-    magic: u32le = 0x4b554441,
-    version: u16le = 1,
-    kind: u16le,
-    seq: u32le,
-    len: u32le,
-    status: i32le,
-    flags: u32le,
-}
-
-@prove_fused
-@budget(stack = 32KiB, alloc = 0)
-func EnergySum(samples: []f32, gain: f32) -> f32 {
-    return samples.iter().map(|s| s * gain).filter(|s| s > 0.0f32).sum()
-}
-
-@budget(stack = 32KiB, alloc = 0)
-func Process(buf: []mut u8) -> !usize uses /samples/pcm:rw {
-    let parent = Samples_open_pcm_as_ReadWriteSamples()?
-    let ro: Grant<Samples, ReadSamples> = delegate(&parent)?
-    let n = ro.read(buf)?
-    clunk(ro)
-    clunk(parent)
-    return n
+// Without /clock:ro in this line, kuda check stops with KD4201.
+func main() uses /clock:ro, /io/stdout:wo {
+    let start = clock.mono_ns()
+    let speeds: [2]f64 = [0.5, 0.25]
+    println("position {}", EulerStep(1.0, SampleAt(speeds[..], 1), 0.016))
+    println("took {} ns", ElapsedNs(start))
 }
 """),
+        _ => b"",
     }
 }
 
-// WarmHighlights highlights all landing Kuda snippets once using gotreesitter + kuda.bin.
+// WarmHighlights colors all samples of the landing page once with `kuda highlight`.
 func WarmHighlights(kudaBin: str, grammarBin: str) uses /proc:exec {
     var pos: usize = 0
-    for i in 0..4 {
+    for i in 0..g_home_len.len {
         let raw = homeSnippet(i)
         let n = highlight.Highlight(kudaBin, grammarBin, raw, g_home_pool[pos..g_home_pool.len])
         if n <= g_home_pool.len - pos {
@@ -238,7 +213,7 @@ func writeDocHead(w: &mut http.ChunkWriter, title: []u8, desc: []u8, active: Nav
     w.WriteEsc(title)
     w.Write(b"</title><meta name=\"description\" content=\"")
     w.WriteEsc(desc)
-    w.Write(b"\"><meta property=\"og:image\" content=\"/assets/brand/kuda-social-card.svg\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/brand/kuda-favicon.svg\"><link rel=\"stylesheet\" href=\"/app.css?v=7\"></head><body>")
+    w.Write(b"\"><meta property=\"og:image\" content=\"/assets/brand/kuda-social-card.svg\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/brand/kuda-favicon.svg\"><link rel=\"stylesheet\" href=\"/app.css?v=13\"></head><body><a class=\"skip-link\" href=\"#main-content\">Skip to content</a>")
     if active == .Home {
         w.Write(b"<header class=\"site-header site-header--hero\">")
     } else {
@@ -246,20 +221,23 @@ func writeDocHead(w: &mut http.ChunkWriter, title: []u8, desc: []u8, active: Nav
     }
     w.Write(b"<div class=\"nav-inner\"><a class=\"brand\" href=\"/\"><img src=\"/assets/brand/kuda-mark-transparent-dark.svg\" alt=\"\" width=\"28\" height=\"28\"><span>Kuda</span></a><nav class=\"nav-links\" aria-label=\"Primary\">")
     writeNavLink(w, b"/docs", b"Docs", active == .Docs)
+    writeNavLink(w, b"/api", b"API", active == .API)
     writeNavLink(w, b"/scene3d", b"3D", active == .Scene3D)
     writeNavLink(w, b"/playground", b"Playground", active == .Playground)
     w.Write(b"<a href=\"https://shimu.m31labs.dev\" rel=\"noopener\">Shimu</a>")
-    w.Write(b"<a href=\"https://github.com/odvcencio/kuda\" rel=\"noopener\">GitHub</a></nav></div></header><main>")
+    w.Write(b"<a href=\"https://github.com/odvcencio/kuda\" rel=\"noopener\">GitHub</a></nav></div></header><main id=\"main-content\">")
 }
 
 func writeDocFoot(w: &mut http.ChunkWriter, script: PageScript) uses /net:rw {
     w.Write(b"</main><footer class=\"site-footer\"><div class=\"footer-inner\"><div class=\"footer-brand\"><a href=\"/\"><img src=\"/assets/brand/kuda-m31-lockup-dark.svg\" alt=\"Kuda by M31 Labs\" height=\"44\"></a><a class=\"footer-shimu\" href=\"https://shimu.m31labs.dev\" rel=\"noopener\">")
     w.Write(shimuMarkSVG())
-    w.Write(b"<span>Built in Kuda with Shimu · ζ Andromedae</span></a></div><div class=\"footer-links\"><a href=\"/docs\">Docs</a><a href=\"/docs/spec\">Spec</a><a href=\"/scene3d\">3D</a><a href=\"/playground\">Playground</a><a href=\"https://shimu.m31labs.dev\" rel=\"noopener\">Shimu</a><a href=\"https://github.com/odvcencio/kuda\" rel=\"noopener\">GitHub</a></div></div></footer>")
-    if script == .Playground {
+    w.Write(b"<span>Built in Kuda with Shimu · ζ Andromedae</span></a></div><div class=\"footer-links\"><a href=\"/docs\">Docs</a><a href=\"/api\">API</a><a href=\"/docs/spec\">Spec</a><a href=\"/docs/grammar\">Grammar</a><a href=\"/scene3d\">3D</a><a href=\"/playground\">Playground</a><a href=\"https://shimu.m31labs.dev\" rel=\"noopener\">Shimu</a><a href=\"https://github.com/odvcencio/kuda\" rel=\"noopener\">GitHub</a></div></div></footer>")
+    if script == .Landing {
+        w.Write(b"<script type=\"module\" src=\"/prism.mjs?v=4\"></script>")
+    } else if script == .Playground {
         w.Write(b"<script type=\"module\">const t=document.getElementById(\"source\"),p=document.getElementById(\"source-highlight\"),c=p?.querySelector(\"code\")||p;if(t&&c){let x=null,m=null,ip=0,op=0,cap=0;const e=new TextEncoder,d=new TextDecoder,s=()=>{p.scrollTop=t.scrollTop;p.scrollLeft=t.scrollLeft},r=()=>{s();if(!x)return;const b=e.encode(t.value).subarray(0,cap);m.set(b,ip);const n=x.hl_render(b.length);c.innerHTML=d.decode(m.subarray(op,op+n))+(t.value.endsWith(\"\\n\")?\"\\n \":\"\");s()};fetch(\"/highlight.wasm?v=8\").then(v=>v.arrayBuffer()).then(v=>WebAssembly.instantiate(v,{})).then(i=>{x=i.instance.exports;m=new Uint8Array(x.memory.buffer);ip=x.hl_input_ptr();op=x.hl_output_ptr();cap=x.hl_input_cap();r()});t.addEventListener(\"input\",r);t.addEventListener(\"scroll\",s);t.addEventListener(\"keydown\",k=>{if(k.key===\"Tab\"){k.preventDefault();const a=t.selectionStart;t.value=t.value.slice(0,a)+\"    \"+t.value.slice(t.selectionEnd);t.selectionStart=t.selectionEnd=a+4;r()}})}</script>")
     } else if script == .Scene3D {
-        w.Write(b"<script type=\"module\" src=\"/scene3d-host.js?v=8\"></script>")
+        w.Write(b"<script type=\"module\" src=\"/classic.mjs\"></script>")
     }
     w.Write(b"</body></html>")
 }
@@ -277,100 +255,44 @@ func writeModeRadio(w: &mut http.ChunkWriter, val: []u8, label: []u8, selected: 
     w.Write(b"</span></label>")
 }
 
-// Landing page (Tier 1: strictly 0 B JS, native .kdm components + .bss highlights)
+// KDM and native highlights form the page. One Kuda browser module adds the lens and byte inspector.
 func SendLanding(res: &http.Response) -> bool uses /net:rw {
     guard res.StartHTML(200, b"Cache-Control: public, max-age=60\r\n") else {
         return true
     }
     var w = res.Writer()
-    writeDocHead(&mut w, b"Kuda | One language for systems, web and 3D", b"Kuda builds small static programs without a garbage collector. Each function declares whether it may use files, the network or the clock, and the compiler checks it.", .Home)
-    w.Write(b"<section class=\"hero\"><div class=\"hero-inner\">")
+    writeDocHead(&mut w, b"Kuda | One language for systems, web and 3D", b"Kuda builds small static programs without a garbage collector. One line in main says whether the program may use files, the network or the clock, and the compiler checks it.", .Home)
+    w.Write(b"<section class=\"hero\" id=\"hero\">")
     WriteLandingHeroHead(&mut w, b"")
-    writeHomeCodeWindow(&mut w, b"telemetry.kd", 0, b"hero-stage")
+    w.Write(b"<div class=\"prism\" id=\"prism\">")
+    WriteOceanWindow(&mut w, b"")
+    WriteCrystalKnight(&mut w, b"")
+    WriteKnightStudio(&mut w, b"")
+    WriteLensDeck(&mut w, b"")
     w.Write(b"</div></section>")
+    writePacket(&mut w)
     w.Write(b"<section class=\"band\"><div class=\"split\">")
     WriteLandingMemoryCopy(&mut w, b"")
-    writeHomeCodeWindow(&mut w, b"memory.kd", 1, b"feature-code")
+    writeHomeCodeWindow(&mut w, b"memory.kd", 0, b"feature-code")
     w.Write(b"</div></section>")
     w.Write(b"<section class=\"band\"><div class=\"split split--reverse\">")
-    writeHomeCodeWindow(&mut w, b"expressive.kd", 2, b"feature-code")
+    writeHomeCodeWindow(&mut w, b"expressive.kd", 1, b"feature-code")
     WriteLandingExpressiveCopy(&mut w, b"")
     w.Write(b"</div></section>")
     w.Write(b"<section class=\"band\"><div class=\"split\">")
     WriteLandingVerifyCopy(&mut w, b"")
-    writeHomeCodeWindow(&mut w, b"verify.kd", 3, b"feature-code")
+    writeHomeCodeWindow(&mut w, b"verify.kd", 2, b"feature-code")
     w.Write(b"</div></section>")
     w.Write(b"<section class=\"band\"><div class=\"showcase-pair\"><div class=\"showcase-item\"><div class=\"shimu-heading\"><span class=\"shimu-mark\">")
     w.Write(shimuMarkSVG())
-    w.Write(b"</span><h2>Built with Shimu</h2></div><p>Shimu is the web framework behind this site, and it is written in Kuda too. It renders pages on the server, protects forms and serves files. This page and the docs send no JavaScript. Tiānshǐmù, the eye of the heavenly pig, is the star ζ Andromedae.</p><a class=\"text-link\" href=\"https://shimu.m31labs.dev\" rel=\"noopener\">Visit Shimu</a></div><div class=\"showcase-item\"><h2>3D in the browser</h2><p>Turn, scale and recolor four scenes. A Kuda program in WebAssembly computes each frame, and WebGPU draws it.</p><a class=\"text-link\" href=\"/scene3d\">Open the 3D demo</a></div></div></section>")
+    w.Write(b"</span><h2>Built with Shimu</h2></div><p>Shimu is the web framework behind this site, and it is written in Kuda too. It renders pages on the server, protects forms and serves files. The documentation and API search work without scripts. Tiānshǐmù, the eye of the heavenly pig, is the star ζ Andromedae.</p><a class=\"text-link\" href=\"https://shimu.m31labs.dev\" rel=\"noopener\">Visit Shimu</a></div><div class=\"showcase-item\"><h2>3D in the browser</h2><p>Follow a school of manta rays in Parallax. Selena shaders draw the scene in WebGPU. Tap a ray to focus, then download a still as OpenEXR.</p><a class=\"text-link\" href=\"/scene3d\">Explore Parallax</a></div></div></section>")
     WriteLandingTargets(&mut w, b"")
     WriteLandingClosing(&mut w, b"")
-    writeDocFoot(&mut w, .None)
+    writeDocFoot(&mut w, .Landing)
     return w.Finish()
 }
 
-// Documentation page (Tier 1: strictly 0 B JS, compile-time @mdpp_file HTML)
-func SendDocs(res: &http.Response, slug: []u8) -> bool uses /net:rw {
-    let idx = docs.Find(slug)
-    let title = docs.Title(idx)
-    guard res.StartHTML(200, b"Cache-Control: public, max-age=60\r\n") else {
-        return true
-    }
-    var w = res.Writer()
-    var pageTitle: [128]u8
-    var tn = text.Put(pageTitle[..], 0, title)
-    tn = text.Put(pageTitle[..], tn, b" | Kuda docs")
-    writeDocHead(&mut w, pageTitle[0..tn], docs.Summary(idx), .Docs)
-    w.Write(b"<div class=\"docs-shell\"><aside class=\"docs-nav\" aria-label=\"Documentation\">")
-    for g in 0..docs.GroupCount() {
-        w.Write(b"<p class=\"docs-nav-title\">")
-        w.WriteEsc(docs.GroupName(g))
-        w.Write(b"</p><ul>")
-        for i in 0..docs.Count() {
-            if docs.Group(i) == g {
-                w.Write(b"<li><a href=\"/docs/")
-                w.Write(docs.Slug(i))
-                if i == idx {
-                    w.Write(b"\" aria-current=\"page\">")
-                } else {
-                    w.Write(b"\">")
-                }
-                w.WriteEsc(docs.Title(i))
-                w.Write(b"</a></li>")
-            }
-        }
-        w.Write(b"</ul>")
-    }
-    w.Write(b"</aside><article class=\"docs-article\">")
-    if idx == 14 {
-        w.Write(b"<div class=\"shimu-doc-mark\">")
-        w.Write(shimuMarkSVG())
-        w.Write(b"<span>Shimu · ζ Andromedae (Tiānshǐmù 天豕目, eye of the heavenly pig)</span></div>")
-    }
-    docs.StreamBody(&mut w, idx)
-    w.Write(b"<nav class=\"docs-pager\" aria-label=\"Chapter navigation\">")
-    if idx > 0 {
-        w.Write(b"<a href=\"/docs/")
-        w.Write(docs.Slug(idx - 1))
-        w.Write(b"\">Previous: ")
-        w.WriteEsc(docs.Title(idx - 1))
-        w.Write(b"</a>")
-    } else {
-        w.Write(b"<span></span>")
-    }
-    if idx + 1 < docs.Count() {
-        w.Write(b"<a href=\"/docs/")
-        w.Write(docs.Slug(idx + 1))
-        w.Write(b"\">Next: ")
-        w.WriteEsc(docs.Title(idx + 1))
-        w.Write(b"</a>")
-    }
-    w.Write(b"</nav></article></div>")
-    writeDocFoot(&mut w, .None)
-    return w.Finish()
-}
-
-// Playground workbench (SSR gotreesitter overlay + pure-Kuda highlight.wasm loader)
+// The playground: the server colors the source, and highlight.wasm does it again while you type.
 func SendPlayground(res: &http.Response, kudaBin: str, grammarBin: str, page: &PlaygroundPage) -> bool uses /net:rw, /proc:exec {
     var extra: [256]u8
     var en = text.Put(extra[..], 0, b"Cache-Control: private, no-store\r\n")
@@ -438,20 +360,34 @@ func SendPlayground(res: &http.Response, kudaBin: str, grammarBin: str, page: &P
             w.Write(b"</pre></div></div></form>")
         }
     } else {
-        w.Write(b"</div><pre class=\"play-output play-output--empty\">Pick a sample and a mode, then press Run compiler. Check reports errors, Verify looks for input that breaks a rule, Format tidies the source, and Run shows what the program prints.</pre></div></div></form>")
+        w.Write(b"</div><pre class=\"play-output play-output--empty\">Pick a sample and a mode, then press Run compiler. Check reports errors, Verify looks for input that breaks a rule, Format tidies the source, and Run shows what the program prints. Binary and WASM32 build a file and start nothing; WASM32 takes numeric functions only.</pre></div></div></form>")
     }
     w.Write(b"</section>")
     writeDocFoot(&mut w, .Playground)
     return w.Finish()
 }
 
-// Interactive WebGPU 3D showcase powered by zero-import client.wasm.
+// The Selena page controls its own camera. Keep the classic host separate.
 func SendScene3D(res: &http.Response) -> bool uses /net:rw {
     guard res.StartHTML(200, b"Cache-Control: public, max-age=60\r\n") else {
         return true
     }
     var w = res.Writer()
-    writeDocHead(&mut w, b"3D demo | Kuda", b"Four 3D scenes that you can turn and change, computed by a Kuda program in WebAssembly and drawn with WebGPU.", .Scene3D)
+    writeDocHead(&mut w, b"Parallax | Kuda", b"Explore an underwater scene drawn by Selena shaders in WebGPU. Tap a ray to focus and export the frame as an OpenEXR image.", .Scene3D)
+    // The only embedded player is a fixed, same-origin Kuda build.
+    w.Write(b"<section class=\"parallax\" aria-labelledby=\"parallax-title\"><iframe src=\"/selena/index.html\" title=\"Parallax, an interactive school of manta rays rendered with Selena\"></iframe>")
+    WriteParallaxGuide(&mut w, b"")
+    w.Write(b"</section>")
+    writeDocFoot(&mut w, .None)
+    return w.Finish()
+}
+
+func SendClassicScene3D(res: &http.Response) -> bool uses /net:rw {
+    guard res.StartHTML(200, b"Cache-Control: public, max-age=60\r\n") else {
+        return true
+    }
+    var w = res.Writer()
+    writeDocHead(&mut w, b"KGPU demos | Kuda", b"Four 3D scenes that you can turn and change, computed by a Kuda program in WebAssembly and drawn with WebGPU.", .Scene3D)
     WriteScene3DBody(&mut w, b"")
     writeDocFoot(&mut w, .Scene3D)
     return w.Finish()

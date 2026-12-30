@@ -16,7 +16,7 @@ const (
     LkMaxPkgs: usize = 64
     LkMaxEdges: usize = 256
     LkMaxFiles: usize = 8192
-    LkMaxSources: usize = 4096
+    LkMaxSources: usize = 8192
     LkMaxFindings: usize = 128
     LkMaxDepth: usize = 64
     LkMaxDirQueue: usize = 4096
@@ -37,6 +37,7 @@ const (
     LkByteSlash: u8 = 47
     LkByteZero: u8 = 48
     LkByteNine: u8 = 57
+    LkByteEqual: u8 = 61
     LkByteAt: u8 = 64
     LkByteUpperA: u8 = 65
     LkByteUpperZ: u8 = 90
@@ -89,6 +90,7 @@ struct LkPkg {
     root_allow: u64,
     src_start: usize,
     src_count: usize,
+    test_count: usize,
     file_count: usize,
 }
 
@@ -135,7 +137,8 @@ var lk_files: [8192]LkFile
 
 var lk_file_count: usize
 
-var lk_sources: [4096]LkFile
+// The sources of each package, and then its _test.kd files.
+var lk_sources: [8192]LkFile
 
 var lk_source_used: usize
 
@@ -842,6 +845,16 @@ func lk_write_cap_array(mask: u64, unsafeOnly: bool) {
         if (m & kudac.PKG_CAP_PROC_EXEC) != 0u64 {
             lk_out_cap_item(&mut first, "/proc:exec")
         }
+        if (m & kudac.PKG_CAP_PROC_NS) != 0u64 {
+            lk_out_cap_item(&mut first, "/proc/ns:ctl")
+        }
+        if (m & kudac.PKG_CAP_FACTOTUM_CTL) != 0u64 {
+            lk_out_cap_item(&mut first, "/factotum:ctl")
+        } else if (m & kudac.PKG_CAP_FACTOTUM_RW) != 0u64 {
+            lk_out_cap_item(&mut first, "/factotum:rw")
+        } else if (m & kudac.PKG_CAP_FACTOTUM_RO) != 0u64 {
+            lk_out_cap_item(&mut first, "/factotum:ro")
+        }
         if (m & kudac.PKG_CAP_GPU_CTL) != 0u64 {
             lk_out_cap_item(&mut first, "/gpu:ctl")
         }
@@ -873,7 +886,7 @@ func lk_format_caps_str(mask: u64) -> str {
 }
 
 func lk_is_ignored_dir(name: str) -> bool {
-    return name == "." || name == ".." || name == ".git" || name == ".kuda" || name == ".k8d" || name == ".cache" || name == "dist"
+    return name == "." || name == ".." || name == ".git" || name == ".kuda" || name == ".k8d" || name == ".cache" || name == ".eusocia" || name == "dist"
 }
 
 func lk_is_source_dir_match(rel: str, hasSrcDir: bool) -> bool {
@@ -891,6 +904,18 @@ func lk_source_relpath(rel: str, hasSrcDir: bool) -> str {
         return str.slice(rel, 4, rel.len)
     }
     return rel
+}
+
+// The reader of the lock takes a path as written, and splits a line at the
+// first '='. A test file with another name stays out, so a build that names it
+// stops, and no other build does.
+func lk_is_plain_test(rel: str) -> bool {
+    for c in rel.bytes() {
+        if c < LkByteSpace || c == LkByteQuote || c == LkByteBslash || c == LkByteEqual {
+            return false
+        }
+    }
+    return rel.ends_with("_test.kd")
 }
 
 func lk_scan_pkg_tree(pkgIdx: usize) -> bool uses /fs:ro {
@@ -1087,6 +1112,20 @@ func lk_scan_pkg_tree(pkgIdx: usize) -> bool uses /fs:ro {
         lk_sources[j] = cur
         sIdx += 1
     }
+    // The tests keep their path in the package, also outside src/. lk_files is
+    // sorted, so [package.tests] is too.
+    for k in 0..lk_file_count {
+        if !lk_is_plain_test(lk_files[k].rel) {
+            continue
+        }
+        if lk_source_used >= lk_sources.len {
+            lk_add_finding(LkCodeOverflow, lk_pkgs[pkgIdx].name, "too many source entries")
+            return false
+        }
+        lk_sources[lk_source_used] = lk_files[k]
+        lk_source_used += 1
+        lk_pkgs[pkgIdx].test_count += 1
+    }
     return !lk_overflow
 }
 
@@ -1162,7 +1201,7 @@ func lk_collect_graph(rootDir: str, rootManPath: str) -> bool uses /fs:ro, /env:
     if displayRoot == "" {
         displayRoot = tl_basename(rootDir)
     }
-    lk_pkgs[0] = LkPkg.{ name: displayRoot, module: rootMod, version: rootVer, dir: lk_store(rootDir), man_path: lk_store(rootManPath), commit: lk_resolve_git_commit(rootDir), man_sha: rootSha, tree_sha: "", src_kind: LkSrcRoot, pin_kind: LkPinLocal, direct_caps: 0u64, total_caps: 0u64, has_manifest: true, has_root_allow: rootSummary.has_ceiling, root_allow: rootSummary.caps_mask, src_start: 0, src_count: 0, file_count: 0 }
+    lk_pkgs[0] = LkPkg.{ name: displayRoot, module: rootMod, version: rootVer, dir: lk_store(rootDir), man_path: lk_store(rootManPath), commit: "", man_sha: rootSha, tree_sha: "", src_kind: LkSrcRoot, pin_kind: LkPinLocal, direct_caps: 0u64, total_caps: 0u64, has_manifest: true, has_root_allow: rootSummary.has_ceiling, root_allow: rootSummary.caps_mask, src_start: 0, src_count: 0, test_count: 0, file_count: 0 }
     lk_pkg_count = 1
     var cursor: usize = 0
     while cursor < lk_pkg_count {
@@ -1265,7 +1304,7 @@ func lk_collect_graph(rootDir: str, rootManPath: str) -> bool uses /fs:ro, /env:
                     }
                 }
                 let pinKind = lk_classify_pin(vers[di], commit, srcKind)
-                lk_pkgs[depIdx] = LkPkg.{ name: dName, module: dMod, version: dVer, dir: depDir, man_path: depMan, commit: commit, man_sha: dManSha, tree_sha: "", src_kind: srcKind, pin_kind: pinKind, direct_caps: 0u64, total_caps: 0u64, has_manifest: hasMan, has_root_allow: false, root_allow: 0u64, src_start: 0, src_count: 0, file_count: 0 }
+                lk_pkgs[depIdx] = LkPkg.{ name: dName, module: dMod, version: dVer, dir: depDir, man_path: depMan, commit: commit, man_sha: dManSha, tree_sha: "", src_kind: srcKind, pin_kind: pinKind, direct_caps: 0u64, total_caps: 0u64, has_manifest: hasMan, has_root_allow: false, root_allow: 0u64, src_start: 0, src_count: 0, test_count: 0, file_count: 0 }
                 lk_pkg_count += 1
             } else if isMod[di] && !replaced {
                 let p = lk_classify_pin(vers[di], lk_pkgs[depIdx].commit, srcKind)
@@ -1332,7 +1371,17 @@ func lk_collect_graph(rootDir: str, rootManPath: str) -> bool uses /fs:ro, /env:
     return !lk_overflow
 }
 
-func lk_render_lockfile() {
+func lk_out_files(start: usize, count: usize) {
+    for i in start..start + count {
+        lk_out_quoted(lk_sources[i].rel)
+        lk_out_put(" = ")
+        lk_out_quoted(lk_sources[i].sha)
+        lk_out_byte(LkByteLF)
+    }
+}
+
+// Without tests, the text has the form of a lock from v0.20.0.
+func lk_render_lockfile(tests: bool) {
     lk_lock_out_len = 0
     lk_out_put("# Generated by kuda lock. Do not edit by hand.\nversion = 1\n")
     for oi in 0..lk_pkg_count {
@@ -1360,12 +1409,10 @@ func lk_render_lockfile() {
         lk_out_put("\nunsafe_rows = ")
         lk_write_cap_array(p.total_caps, true)
         lk_out_put("\n[package.sources]\n")
-        for si in 0..p.src_count {
-            let f = lk_sources[p.src_start + si]
-            lk_out_quoted(f.rel)
-            lk_out_put(" = ")
-            lk_out_quoted(f.sha)
-            lk_out_byte(LkByteLF)
+        lk_out_files(p.src_start, p.src_count)
+        if tests && p.test_count > 0 {
+            lk_out_put("\n[package.tests]\n")
+            lk_out_files(p.src_start + p.src_count, p.test_count)
         }
     }
 }
@@ -1381,6 +1428,12 @@ func lk_verify_lockfile(lockPath: str) -> bool uses /fs:ro {
         return false
     }
     let disk = lk_lock_disk[0..rd.val]
+    // An older lock has no table of tests. It stays valid without one.
+    lk_render_lockfile(str.contains(disk.as_str(), "\n[package.tests]\n"))
+    if lk_overflow {
+        lk_add_finding(LkCodeOverflow, lk_pkgs[0].name, "lockfile exceeds buffer capacity")
+        return false
+    }
     let want = lk_lock_out[0..lk_lock_out_len]
     if disk.len == want.len {
         var same = true
@@ -1554,11 +1607,6 @@ func lockCommand(cmd: usize) -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/std
         }
         return 1
     }
-    lk_render_lockfile()
-    if lk_overflow {
-        eprintln("kuda lock: KD5012 lockfile exceeds buffer capacity")
-        return 1
-    }
     if verify {
         let ok = lk_verify_lockfile(lockPath)
         if json {
@@ -1577,6 +1625,11 @@ func lockCommand(cmd: usize) -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/std
         if ok {
             return 0
         }
+        return 1
+    }
+    lk_render_lockfile(true)
+    if lk_overflow {
+        eprintln("kuda lock: KD5012 lockfile exceeds buffer capacity")
         return 1
     }
     if !lk_write_atomic(lockPath, lk_lock_out[0..lk_lock_out_len]) {
@@ -1622,12 +1675,7 @@ func auditCommand(cmd: usize) -> i32 uses /fs:ro, /env:ro, /io/stdout:wo, /io/st
     let lockPath = lk_join2(dir, "/kuda.lock")
     let loaded = lk_collect_graph(dir, manPath)
     if loaded {
-        lk_render_lockfile()
-        if lk_overflow {
-            lk_add_finding(LkCodeOverflow, lk_pkgs[0].name, "lockfile exceeds buffer capacity")
-        } else {
-            let _ = lk_verify_lockfile(lockPath)
-        }
+        let _ = lk_verify_lockfile(lockPath)
         lk_audit_caps_and_pins()
     }
     let ok = loaded && lk_finding_count == 0

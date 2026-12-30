@@ -1,0 +1,174 @@
+pkg knight
+
+import (
+    std.math3d as m
+    std.wire
+)
+
+test "the bake darkens a covered point but leaves the other side and distant faces alone" {
+    var mesh: Mesh
+    mesh.vertices = 6
+    mesh.indices = 6
+    let up = V.{ z: 1.0f32 }
+    for i in 0..6 {
+        mesh.i[i] = i as u32
+        mesh.v[i].normal = up
+        mesh.v[i].visibility = 1.0f32
+    }
+    mesh.v[1].position.x = 0.1f32
+    mesh.v[2].position.y = 0.1f32
+    mesh.v[3].position = V.{ x: -1.0f32, y: -1.0f32, z: 0.03f32 }
+    mesh.v[4].position = V.{ x: 1.0f32, y: -1.0f32, z: 0.03f32 }
+    mesh.v[5].position = V.{ y: 1.0f32, z: 0.03f32 }
+    assert(bakeLight(&mut mesh, 0, 0))
+    assert(mesh.v[0].visibility > 0.0f32 && mesh.v[0].visibility < 0.4f32)
+    assert(mesh.v[3].visibility == 1.0f32)
+    // An outward-facing back surface can shade the receiver, but
+    // the encoded bounce must be zero on all three axes.
+    assert(mesh.v[0].transfer == transfer(V.{  }, 0.0f32))
+    assert(mesh.v[0].extent == 1.0f32)
+    for i in 3..6 {
+        mesh.v[i].normal.z = -1.0f32
+        mesh.v[i].finish = 1.0f32
+    }
+    assert(bakeLight(&mut mesh, 0, 0))
+    // Now a lamp from below illuminates the gold and reflects back
+    // to the receiver. A lamp from above sees the unlit side.
+    let moment = mesh.v[0].transfer
+    assert(moment % 32 == 15 && (moment / 32) % 32 == 15)
+    assert((moment / 1024) % 32 < 5 && (moment / 32768) % 8 == 7)
+    assert(moment / 262144 > 50)
+    for i in 3..6 {
+        mesh.v[i].position.z = -0.125f32
+    }
+    mesh.v[0].visibility = 1.0f32
+    assert(bakeLight(&mut mesh, 0, 0))
+    assert(mesh.v[0].transfer == transfer(V.{  }, 0.0f32))
+    assert(mesh.v[0].extent == 0.125f32)
+    let data = metadata(&mesh.v[0])
+    assert((data[1] as u32) / 16384 == 128)
+    assert((data[1] as u32) % 16384 == 255 * 64)
+    for i in 3..6 {
+        mesh.v[i].position.z = 0.6f32
+    }
+    mesh.v[0].visibility = 1.0f32
+    assert(bakeLight(&mut mesh, 0, 0))
+    assert(mesh.v[0].visibility == 1.0f32)
+    // Outside the contact radius, the gold plate still bounces light.
+    assert(mesh.v[0].transfer / 262144 > 0)
+    assert((mesh.v[0].transfer / 32768) % 8 == 7)
+    mesh.i[1] = 6
+    assert(!bakeLight(&mut mesh, 0, 0))
+    assert(mesh.v[0].visibility == 1.0f32)
+}
+
+test "packed vertex preserves the material, facet corner and full transport range" {
+    let code = transfer(V.{ x: 1.0f32, y: -1.0f32, z: 1.0f32 }, 1.0f32)
+    let item = Vertex.{ finish: ember + 0.5f32, extent: 15.75f32, transfer: code }
+    let uv = metadata(&item)
+    let tag = uv[0] as u32
+    assert(tag < 16777216 && tag % 64 == 46)
+    assert(tag / 64 == code && code % 32 == 30 && (code / 32) % 32 == 0)
+    assert(uv[1] == 15.75f32)
+}
+
+test "two facing plates relay the sky in three distinct orders and lose energy" {
+    var mesh: Mesh
+    let corners = [V.{ x: -0.10f32, y: -0.10f32 }, V.{ x: 0.10f32, y: -0.10f32 }, V.{ x: 0.10f32, y: 0.10f32 }, V.{ x: -0.10f32, y: 0.10f32 }]
+    let triangles = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]
+    mesh.vertices = 8
+    mesh.indices = triangles.len
+    for i in 0..4 {
+        mesh.v[i] = Vertex.{ position: corners[i], normal: V.{ z: 1.0f32 }, visibility: 1.0f32 }
+        mesh.v[i + 4] = Vertex.{ position: corners[i], normal: V.{ z: -1.0f32 }, visibility: 1.0f32, finish: 1.0f32 }
+        mesh.v[i + 4].position.z = 0.065f32
+    }
+    for i in 0..triangles.len {
+        mesh.i[i] = triangles[i] as u32
+    }
+    assert(bakeLight(&mut mesh, 0, 0))
+    var third: usize
+    for i in 0..4 {
+        let v = mesh.v[i]
+        let a = v.transfer / 262144
+        let b = v.second / 262144
+        let c = v.third / 262144
+        // The cosine weights are stored as quantized square roots.
+        assert(a >= b && b >= c)
+        assert(a * a + b * b + c * c <= 63 * 63)
+        if c > 0 {
+            third += 1
+            // The first and third paths terminate at a downward-facing
+            // gold plate. The second terminates at the stone below.
+            assert((v.transfer / 1024) % 32 == 0)
+            assert((v.second / 1024) % 32 == 30)
+            assert((v.third / 1024) % 32 == 0)
+            assert((v.transfer / 32768) % 8 == 7)
+            assert((v.second / 32768) % 8 == 4)
+            assert((v.third / 32768) % 8 == 5)
+        }
+    }
+    assert(third > 0)
+    // Remove the facing plate. No stale link may survive a fresh bake.
+    mesh.vertices = 4
+    mesh.indices = 6
+    assert(bakeLight(&mut mesh, 0, 0))
+    for i in 0..4 {
+        let v = mesh.v[i]
+        assert(v.transfer / 262144 == 0 && v.second / 262144 == 0 && v.third / 262144 == 0)
+    }
+}
+
+test "Studio preserves packed normals, path mass and secondary orders in 32 bytes" {
+    var mesh: Mesh
+    let vectors = [V.{ x: 1.0f32 }, V.{ y: -1.0f32 }, V.{ z: -1.0f32 }, V.{ x: -3.0f32, y: 0.1f32, z: 1.0f32 }, V.{ x: 0.01f32, y: 1.0f32, z: -0.6f32 }]
+    mesh.vertices = vectors.len
+    for i in 0..vectors.len {
+        let n = m.Vec3Norm(vectors[i])
+        mesh.v[i] = Vertex.{ normal: n, visibility: 1.0f32, extent: 1.0f32, transfer: 16777215, second: 13579246, third: 16777215 }
+    }
+    let count = mesh.vertices * 32
+    assert(pack(&mesh, vertexBytes[..count], indexBytes[..0]))
+    for i in 0..vectors.len {
+        var bytes = wire.NewByteReader(vertexBytes[i * 32 + 12..count])
+        let code = wire.ReadF32LE(&mut bytes) as u32
+        let x = ((code % 4096) as f32) / 2047.0f32 - 1.0f32
+        let y = ((code / 4096) as f32) / 2047.0f32 - 1.0f32
+        var n = V.{ x: x, y: y, z: 1.0f32 - math.abs(x) - math.abs(y) }
+        if n.z < 0.0f32 {
+            n.x = fold(x, y)
+            n.y = fold(y, x)
+        }
+        assert(m.Vec3Len(m.Vec3Sub(m.Vec3Norm(n), mesh.v[i].normal)) < 0.0012f32)
+        assert(wire.ReadF32LE(&mut bytes) == 13579246.0f32)
+        assert(wire.ReadF32LE(&mut bytes) == 16777215.0f32)
+        assert(wire.ReadF32LE(&mut bytes) == 16777152.0f32)
+        assert(wire.ReadF32LE(&mut bytes) == 16777215.0f32)
+    }
+}
+
+test "bounce control defaults to three, survives orbit and rejects invalid edits atomically" {
+    var view: [viewBytes]u8
+    assert(Animate(0.0, 0.0, 0.0, 1.0, view[..]))
+    var initial = wire.NewByteReader(view[132..])
+    assert(wire.ReadF32LE(&mut initial) == 0.0f32)
+    for i in 0..4 {
+        let before = view
+        assert(Control(3.0, i as f64, 0.0, 0.0, view[..]))
+        assert(view[..132] == before[..132] && view[136..] == before[136..])
+        assert(Control(1.0, 2.0, 0.0, 0.0, view[..]))
+        assert(Control(2.0, 1.0, 0.0, 0.0, view[..]))
+        assert(Animate(2.0, 0.4, -0.61, 1.2, view[..]))
+        var current = wire.NewByteReader(view[132..])
+        assert(wire.ReadF32LE(&mut current) == (3 - i) as f32)
+    }
+    let final = view
+    let invalid = [-1.0, 1.25, 4.0, math.f64_from_bits(0x7ff8000000000000)]
+    for value in invalid {
+        assert(!Control(3.0, value, 0.0, 0.0, view[..]))
+    }
+    assert(!Control(3.0, 2.0, 1.0, 0.0, view[..]))
+    assert(!Control(3.0, 1.0, 0.0, 1.0, view[..]))
+    assert(!Control(3.0, 0.0, 0.0, 0.0, view[..143]))
+    assert(view[..] == final[..])
+}

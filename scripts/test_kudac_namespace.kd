@@ -1,0 +1,402 @@
+#!/usr/bin/env -S kuda run
+
+// `rfork` and `bind`, and scripts/run_suites.kd, which uses them. Supply the
+// standalone compiler. Each case builds a small program and runs it. In the
+// folder of the test, `from` and `other` hold a file with the same name, and
+// `to` is empty. A program gets the folder as its first argument.
+//
+// One group needs a kernel that lets a user make a namespace, and one needs
+// unshare, mount and chroot. A SKIP line says what is missing. With
+// KUDA_ARM64_RUNNER, the path of qemu-aarch64, it also runs a program for
+// Linux/arm64.
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var runner: str
+
+var failures: i32
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(name: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(path(name), data)
+    return res.err == 0 && res.val == data.len
+}
+
+func report(name: str, ok: bool) uses /io/stdout:wo {
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failures += 1
+    println("FAIL {}, last output [{}]", name, text())
+}
+
+// $0 is the compiler. The script starts in the folder of the test.
+func shell(script: str) -> i32 uses /proc:exec {
+    let args: [4]str = ["-c", cat("cd \"$1\" && { ", cat(script, "\n}")), compiler, folder]
+    return run("/bin/sh", args[..])
+}
+
+func holds(name: str, want: str) -> bool uses /proc:exec {
+    return shell(cat("cat ", name)) == 0 && text() == want
+}
+
+const Row: str = "uses /proc:exec, /proc/ns:ctl, /fs:rw, /clock:ro, /io/stdout:wo"
+
+// A program with a few functions for the cases. see prints what the file at
+// `to` holds for a program that it starts, or a dash.
+func program(before: str, body: str) -> str {
+    let head = "pkg main\n\nimport std.plan9\n\nfunc at(name: str) -> str {\n    var next: usize = used\n    let root = os.argv(1)\n    for i in 0..root.len { pool[next] = root[i]\n next += 1 }\n    pool[next] = 47\n    next += 1\n    for i in 0..name.len { pool[next] = name[i]\n next += 1 }\n    let start = used\n    used = next\n    return pool[start..next].as_str()\n}\n\nvar pool: [65536]u8\n\nvar used: usize\n\nconst Name: u32 = plan9.RFNAMEG\n\nfunc say(ok: bool) uses /io/stdout:wo {\n    println(\"{ok}\")\n}\n\nfunc number(n: i32) uses /io/stdout:wo {\n    println(\"{n}\")\n}\n\nfunc see(label: str) uses /proc:exec, /io/stdout:wo {\n    var out: [256]u8\n    var n: usize = 0\n    let r = proc.run(\"/bin/cat\", [at(\"to/name\")], b\"\", out, &mut n, 10000)\n    if r.err != 0 { println(\"{label} error {r.err}\") }\n    else if r.val != 0 { println(\"{label} -\") }\n    else { println(\"{label} {out[0..n].as_str()}\") }\n}\n\n"
+    return cat(head, cat(before, cat("\n\nfunc main() -> i32 ", cat(Row, cat(" {\n", cat(body, "\n    return 0\n}\n"))))))
+}
+
+func build(name: str, source: str, option: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
+    if !save(cat(name, ".kd"), source.bytes()) {
+        println("FAIL saving {}", name)
+        failures += 1
+        return false
+    }
+    let args: [8]str = ["-i", "PATH=", compiler, "build", "-o", path(name), path(cat(name, ".kd")), option]
+    var n: usize = 8
+    if option == "" {
+        n = 7
+    }
+    return run("/usr/bin/env", args[0..n]) == 0
+}
+
+// Build and run a program, and compare what it prints.
+func gives(name: str, file: str, source: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    if !build(file, source, "") {
+        report(cat("building: ", name), false)
+        return
+    }
+    let args: [1]str = [folder]
+    let status = run(path(file), args[..])
+    report(name, status == 0 && text() == want)
+}
+
+// The compiler refuses the program, and its message holds `want`.
+func refused(name: str, source: str, option: str, want: str) uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let made = build("refused", source, option)
+    report(cat("refused: ", name), !made && text().contains(want))
+}
+
+func viewCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    gives("a started program sees the bound folder, and later ones do not", "view", program("", "see(\"before\")\n    rfork(1) {\n        see(\"open\")\n        bind(at(\"from\"), at(\"to\"))\n        see(\"bound\")\n    }\n    see(\"after\")"), "before -\nopen -\nbound from\nafter -\n")
+    gives("the names of std.plan9 for the flags", "flags", program("", "rfork(plan9.RFNAMEG) {\n        bind(at(\"from\"), at(\"to\"), plan9.MOUNT_REPL)\n        see(\"bound\")\n        bind(at(\"other\"), at(\"to\"), 0)\n        see(\"again\")\n    }"), "bound from\nagain other\n")
+    gives("the program itself keeps its view, also in a function that the block calls", "self", program("func own() -> bool uses /fs:ro {\n    var n = 0\n    while n < 2 { n += 1 }\n    return fs.exists(at(\"to/name\"))\n}", "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        println(\"{own()}\")\n        see(\"bound\")\n    }"), "false\nbound from\n")
+    gives("a program that a started program starts sees the same", "grand", program("", "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let r = proc.spawn(\"/bin/sh\", [\"-c\", \"/bin/sh -c '/bin/cat \\\"$0/to/name\\\"; echo' \\\"$0\\\"\", os.argv(1)])\n        println(\"{r.val}\")\n    }"), "from\n0\n")
+    gives("nested blocks add to each other", "nest", program("", "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        rfork(1) {\n            see(\"inner\")\n            bind(at(\"other\"), at(\"to\"))\n            see(\"covered\")\n        }\n        see(\"outer\")\n        rfork(1) {\n        }\n        see(\"still\")\n    }\n    see(\"after\")"), "inner from\ncovered other\nouter from\nstill from\nafter -\n")
+    gives("a binding reads its folder with the bindings before it", "chain", program("", "rfork(1) {\n        bind(at(\"other\"), at(\"from\"))\n        bind(at(\"from\"), at(\"to\"))\n        see(\"chain\")\n    }"), "chain other\n")
+    gives("a file can be bound to a file", "file", program("", "rfork(1) {\n        bind(at(\"from/name\"), at(\"other/name\"))\n        let r = proc.spawn(\"/bin/cat\", [at(\"other/name\")])\n        println(\" {r.val}\")\n    }"), "from 0\n")
+    gives("a path in a buffer that changes later", "buffer", program("", "var name: [4096]u8\n    let from = at(\"from\")\n    for i in 0..from.len { name[i] = from[i] }\n    rfork(1) {\n        bind(name[0..from.len].as_str(), at(\"to\"))\n        for i in 0..from.len { name[i] = 120 }\n        see(\"bound\")\n    }"), "bound from\n")
+    gives("a function that opens a block for its caller", "calls", program("func inBlock(name: str) uses /proc:exec, /proc/ns:ctl, /io/stdout:wo {\n    rfork(1) {\n        bind(at(name), at(\"to\"))\n        see(name)\n    }\n}", "inBlock(\"from\")\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        inBlock(\"other\")\n        see(\"back\")\n    }"), "from from\nother other\nback from\n")
+}
+
+func startCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let wait = "func wait(pid: i32) -> i32 uses /proc:exec, /clock:ro {\n    var code: i32 = 99\n    while !(proc.wait_nb(pid, &mut code) ?? true) { clock.sleep_ms(1) }\n    return code\n}"
+    gives("proc.spawn and its status", "spawn", program("", "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let r = proc.spawn(\"/bin/sh\", [\"-c\", \"/bin/cat \\\"$0\\\"/to/name; exit 7\", os.argv(1)])\n        println(\" {r.val}\")\n    }"), "from 7\n")
+    gives("proc.run with input", "input", program("", "var out: [64]u8\n    var n: usize = 0\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let r = proc.run(\"/bin/cat\", [\"-\", at(\"to/name\")], b\"in \", out, &mut n, 10000)\n        println(\"{r.val} {out[0..n].as_str()}\")\n    }"), "0 in from\n")
+    gives("proc.run ends a program that runs too long", "late", program("", "var out: [64]u8\n    var n: usize = 0\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let r = proc.run(\"/bin/sleep\", [\"20\"], b\"\", out, &mut n, 100)\n        println(\"{r.err}\")\n    }"), "110\n")
+    gives("proc.start: the folder is in the new view, the files for input and output are not", "start", program(wait, "let env: [0]str = []\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let p = proc.start(\"/bin/cat\", [\"-\", \"name\"], env[..], at(\"to\"), at(\"word\"), at(\"to/log\"), at(\"to/log\"))\n        println(\"{p.err} {wait(p.val)}\")\n    }\n    let r = proc.spawn(\"/bin/cat\", [at(\"to/log\")])\n    fs.unlink(at(\"to/log\"))\n    println(\" {r.val}\")"), "0 0\nword from 0\n")
+    gives("proc.start with relative files and a folder of the program", "relative", program(wait, "let env: [0]str = []\n    rfork(1) {\n        bind(at(\"other\"), at(\"to\"))\n        let p = proc.start(\"/bin/cat\", [\"-\", \"../to/name\"], env[..], at(\"from\"), \"name\", \"log\", \"\")\n        println(\"{p.err} {wait(p.val)}\")\n    }\n    let r = proc.spawn(\"/bin/cat\", [at(\"from/log\")])\n    fs.unlink(at(\"from/log\"))\n    println(\" {r.val}\")"), "0 0\nfromother 0\n")
+    gives("proc.start with an environment, and a status for a missing program", "env", program(cat(wait, "\n\nfunc setting() -> str {\n    let start = used\n    pool[used] = 87\n    pool[used + 1] = 61\n    used += 2\n    let rest = at(\"to/name\")\n    return pool[start..used].as_str()\n}"), "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let p = proc.start(\"/bin/sh\", [\"-c\", \"/bin/cat \\\"$W\\\"; exit 3\"], [setting()], \"\", \"\", \"\", \"\")\n        let w = wait(p.val)\n        println(\" {w}\")\n        let q = proc.start(at(\"none\"), [\"\"], [\"A=b\"], \"\", \"\", \"\", \"\")\n        println(\"{q.err} {wait(q.val)}\")\n    }"), "from 3\n0 127\n")
+    gives("proc.start_pipes", "pipes", program(wait, "var a: i32 = 0\n    var b: i32 = 0\n    var pid: i32 = 0\n    let env: [0]str = []\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        pid = proc.start_pipes(\"/bin/cat\", [\"name\", \"-\"], env[..], at(\"to\"), &mut a, &mut b) ?? -1\n    }\n    let sent = fs.write_fd(a, b\" typed\") ?? 0\n    fs.close(a)\n    let status = wait(pid)\n    var out: [64]u8\n    var n: usize = 0\n    while true {\n        let part = fs.read_fd(b, out[n..64]) ?? 0\n        if part == 0 { break }\n        n += part\n    }\n    println(\"{status} {out[0..n].as_str()}\")"), "0 from typed\n")
+    gives("a program goes on in its view after the block ends", "alive", program(wait, "let env: [0]str = []\n    var pid: i32 = 0\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        pid = proc.start(\"/bin/sh\", [\"-c\", \"while ! [ -e \\\"$0/go\\\" ]; do :; done; /bin/cat \\\"$0/to/name\\\"\", os.argv(1)], env[..], \"\", \"\", \"\", \"\") ?? -1\n    }\n    see(\"after\")\n    let go = fs.write_file(at(\"go\"), b\"\") ?? 0\n    let w = wait(pid)\n    println(\" {w}\")\n    fs.unlink(at(\"go\"))"), "after -\nfrom 0\n")
+    // The folder of the program is `to` here, so the path of its folder leads
+    // into the binding.
+    if build("where", program("", "rfork(1) {\n        bind(\"../from\", \"../to\")\n        let r = proc.spawn(\"/bin/cat\", [\"name\"])\n        println(\" {r.val}\")\n        bind(\"../other\", \".\")\n        let q = proc.spawn(\"/bin/cat\", [\"name\"])\n        println(\" {q.val}\")\n    }"), "") {
+        let status = shell("cd to && ../where \"$1\"")
+        report("relative paths, and a binding over the current folder", status == 0 && text() == "from 0\nother 0\n")
+    } else {
+        report("building: a binding over the current folder", false)
+    }
+    if build("gone", program("", "rfork(1) {\n        bind(at(\"to\"), at(\"deep\"))\n        let r = proc.spawn(\"/bin/echo\", [\"ran\"])\n        println(\"{r.err}\")\n        let env: [0]str = []\n        let p = proc.start(\"/bin/pwd\", env[..], env[..], \"/\", \"\", \"\", \"\")\n        println(\"{p.err}\")\n        var code: i32 = 0\n        while !(proc.wait_nb(p.val, &mut code) ?? true) { clock.sleep_ms(1) }\n    }"), "") {
+        let status = shell("cd deep/er && ../../gone \"$1\"")
+        report("the current folder is gone in the new view", status == 0 && (text() == "2\n0\n/\n" || text() == "2\n/\n0\n"))
+    } else {
+        report("building: the current folder is gone", false)
+    }
+}
+
+func leaveCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let ways = "func byReturn() -> str uses /proc:exec, /proc/ns:ctl, /io/stdout:wo {\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        see(\"in\")\n        return at(\"done\")\n    }\n}\n\nfunc byFail(deep: bool) -> !i32 uses /proc:exec, /proc/ns:ctl, /io/stdout:wo {\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        rfork(1) {\n            bind(at(\"other\"), at(\"to\"))\n            see(\"in\")\n            if deep { fail 33 }\n        }\n        see(\"in\")\n        fail 34\n    }\n}\n\nfunc byTry() -> !i32 uses /proc:exec, /proc/ns:ctl, /io/stdout:wo {\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let x = byFail(true)?\n        return x\n    }\n}\n\nfunc deferred() uses /proc:exec, /proc/ns:ctl, /io/stdout:wo {\n    defer see(\"last\")\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        defer see(\"deferred\")\n        see(\"in\")\n    }\n}"
+    gives("return", "byreturn", program(ways, "let s = byReturn()\n    println(\"{s.len - os.argv(1).len}\")\n    see(\"after\")"), "in from\n5\nafter -\n")
+    gives("fail, out of one and of two blocks", "byfail", program(ways, "println(\"{byFail(false).err}\")\n    see(\"after\")\n    println(\"{byFail(true).err}\")\n    see(\"after\")"), "in other\nin from\n34\nafter -\nin other\n33\nafter -\n")
+    gives("?", "bytry", program(ways, "println(\"{byTry().err}\")\n    see(\"after\")"), "in other\n33\nafter -\n")
+    gives("break and continue", "byloop", program("", "for i in 0..3 {\n        rfork(1) {\n            bind(at(\"from\"), at(\"to\"))\n            if i == 0 { continue }\n            see(\"in\")\n            if i == 1 { break }\n        }\n        see(\"never\")\n    }\n    see(\"after\")"), "in from\nafter -\n")
+    gives("a defer statement in the block still has the bindings", "bydefer", program(ways, "deferred()"), "in from\ndeferred from\nlast -\n")
+    // A block that kept its bindings would fill the list of 64.
+    gives("a thousand blocks", "often", program("", "var n = 0\n    while n < 1000 {\n        n += 1\n        rfork(1) {\n            bind(at(\"from\"), \"/tmp\")\n            if n % 2 == 0 { continue }\n            used = 0\n        }\n        used = 0\n    }\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        see(\"in\")\n    }\n    see(\"after\")"), "in from\nafter -\n")
+    gives("a closure can open a block", "closure", program("", "let f = |name: str| {\n        rfork(1) {\n            bind(at(name), at(\"to\"))\n            see(name)\n        }\n    }\n    f(\"from\")\n    see(\"after\")"), "from from\nafter -\n")
+}
+
+func writeCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let write = "func write(to: str) -> i32 uses /proc:exec {\n    var out: [512]u8\n    var n: usize = 0\n    return proc.run(\"/bin/sh\", [\"-c\", \"echo new > \\\"$0/new\\\"\", to], b\"\", out, &mut n, 10000) ?? 99\n}"
+    gives("a program can write through a binding", "write", program(write, "rfork(1) {\n        bind(at(\"from\"), at(\"to\"), 0)\n        say(write(at(\"to\")) == 0)\n    }\n    say(fs.exists(at(\"from/new\")))\n    say(fs.exists(at(\"to/new\")))\n    fs.unlink(at(\"from/new\"))"), "true\ntrue\nfalse\n")
+    gives("a read-only binding", "readonly", program(write, "rfork(1) {\n        bind(at(\"from\"), at(\"to\"), plan9.MOUNT_READONLY)\n        see(\"read\")\n        say(write(at(\"to\")) == 0)\n        say(write(at(\"from\")) == 0)\n    }\n    say(fs.exists(at(\"from/new\")))\n    fs.unlink(at(\"from/new\"))"), "read from\nfalse\ntrue\ntrue\n")
+    gives("a folder bound to itself, read only", "itself", program(write, "rfork(1) {\n        bind(at(\"from\"), at(\"from\"), 8)\n        say(write(at(\"from\")) == 0)\n    }\n    say(write(at(\"from\")) == 0)\n    fs.unlink(at(\"from/new\"))"), "false\ntrue\n")
+    gives("a started program has no rights to undo a binding", "rights", program("", "rfork(1) {\n        bind(at(\"from\"), at(\"to\"), 8)\n        let r = proc.spawn(\"/bin/grep\", [\"-E\", \"^(CapPrm|CapEff|CapAmb|NoNewPrivs):\", \"/proc/self/status\"])\n        println(\"{r.val}\")\n    }"), "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n0\n")
+    gives("the user and the group stay the same", "user", program("", "let r = proc.spawn(\"/bin/sh\", [\"-c\", \"id -u; id -g\"])\n    rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        let q = proc.spawn(\"/bin/sh\", [\"-c\", \"id -u; id -g\"])\n    }"), sameTwice("id -u; id -g"))
+}
+
+func sameTwice(script: str) -> str uses /proc:exec {
+    let status = shell(script)
+    let once = cat(text(), "")
+    return cat(once, once)
+}
+
+func errorCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let tries = "func ran(label: str) uses /proc:exec, /io/stdout:wo {\n    let r = proc.spawn(\"/bin/echo\", [\"ran\"])\n    println(\"{label} {r.err}\")\n}"
+    gives("a missing folder, and a folder on a file", "missing", program(tries, "rfork(1) {\n        bind(at(\"none\"), at(\"to\"))\n        ran(\"from\")\n    }\n    rfork(1) {\n        bind(at(\"from\"), at(\"none\"))\n        ran(\"to\")\n    }\n    rfork(1) {\n        bind(at(\"from\"), at(\"word\"))\n        ran(\"kind\")\n    }\n    ran(\"after\")"), "from 2\nto 2\nkind 20\nran\nafter 0\n")
+    gives("each call that starts a program fails without its bindings", "each", program("", "let env: [0]str = []\n    var out: [64]u8\n    var n: usize = 0\n    var a: i32 = 0\n    var b: i32 = 0\n    rfork(1) {\n        bind(at(\"none\"), at(\"to\"))\n        number(proc.run(\"/bin/echo\", [\"ran\"], b\"\", out, &mut n, 1000).err)\n        number(proc.start(\"/bin/echo\", [\"ran\"], env[..], \"\", \"\", \"\", \"\").err)\n        number(proc.start_pipes(\"/bin/echo\", [\"ran\"], env[..], \"\", &mut a, &mut b).err)\n    }"), "2\n2\n2\n")
+    gives("a path that is empty or holds a zero byte", "zero", program(tries, "rfork(1) {\n        bind(\"\", at(\"to\"))\n        ran(\"empty\")\n        bind(at(\"from\"), at(\"to\"))\n        ran(\"still\")\n        rfork(1) {\n            ran(\"inner\")\n        }\n    }\n    rfork(1) {\n        bind(at(\"from\"), \"/a\\0b\")\n        ran(\"zero\")\n    }\n    ran(\"after\")"), "empty 22\nstill 22\ninner 22\nzero 22\nran\nafter 0\n")
+    gives("more bindings than the list holds", "full", program(tries, "rfork(1) {\n        for i in 0..64 {\n            used = 0\n            bind(at(\"from\"), at(\"to\"))\n        }\n        ran(\"64\")\n        bind(at(\"from\"), at(\"to\"))\n        ran(\"65\")\n    }"), "ran\n64 0\n65 7\n")
+    gives("a binding on the root folder, which no program would see", "rootdir", program(tries, "rfork(1) {\n        bind(at(\"from\"), \"/\")\n        ran(\"root\")\n    }\n    rfork(1) {\n        bind(at(\"from\"), \"/tmp/..\")\n        ran(\"dots\")\n    }"), "root 22\ndots 22\n")
+    gives("proc.exec in a function that a block calls", "exec", program("func replace() -> i32 uses /proc:exec {\n    var n = 0\n    while n < 2 { n += 1 }\n    return proc.exec(\"/bin/echo\", [\"replaced\"]).err\n}", "rfork(1) {\n        rfork(1) {\n            bind(at(\"from\"), at(\"to\"))\n            println(\"{replace()}\")\n        }\n    }\n    println(\"{replace()}\")"), "95\nreplaced\n")
+    // In a changed root folder the kernel makes no user namespace (EPERM).
+    if !build("denied", program(tries, "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        ran(\"denied\")\n    }\n    ran(\"after\")"), "") {
+        report("building: the kernel refuses", false)
+        return
+    }
+    if shell("unshare -Urm sh -c 'mount --rbind / \"$0/root\" && exec chroot \"$0/root\" /bin/true' \"$1\"") != 0 {
+        println("SKIP the kernel refuses a namespace: needs unshare, mount and chroot")
+        return
+    }
+    let status = shell("unshare -Urm sh -c 'mount --rbind / \"$0/root\" && exec chroot \"$0/root\" \"$0/denied\" \"$0\"' \"$1\"")
+    report("the kernel refuses a namespace, and the program does not start", status == 0 && text() == "denied 1\nran\nafter 0\n")
+}
+
+func refusalCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let block = "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        see(\"in\")\n    }"
+    refused("fs.exists in a block", program("", "rfork(1) {\n        say(fs.exists(at(\"to\")))\n    }"), "", "KD2415 not supported by the native compiler yet: fs.exists in an rfork block: the bindings are only for the programs that the block starts, not for its own file calls. Do the file work before the block, or in the started program")
+    refused("fs.open_ro in a nested block", program("", "rfork(1) {\n        if used == 0 {\n            rfork(1) {\n                let fd = fs.open_ro(at(\"to\")) ?? -1\n            }\n        }\n    }"), "", "fs.open_ro in an rfork block")
+    refused("fs.write_file in a closure in a block", program("", "rfork(1) {\n        let f = |s: str| fs.write_file(s, b\"x\") ?? 0\n        f(at(\"to\"))\n    }"), "", "fs.write_file in an rfork block")
+    gives("fs calls with an open file are fine in a block", "open", program("", "let fd = fs.open_ro(at(\"word\")) ?? -1\n    var b: [8]u8\n    rfork(1) {\n        let n = fs.read_fd(fd, b[..]) ?? 0\n        println(\"{b[0..n].as_str()}\")\n        fs.close(fd)\n    }"), "word \n")
+    refused("proc.exec in a block", program("", "rfork(1) {\n        let r = proc.exec(\"/bin/true\", [\"a\"])\n    }"), "", "proc.exec in an rfork block: the program that replaces this one does not see the bindings. Use proc.spawn or proc.start")
+    refused("bind outside a block", program("", "bind(\"/a\", \"/b\")"), "", "bind outside an rfork block")
+    refused("bind in a closure in a block", program("", "rfork(1) {\n        let f = |s: str| { bind(s, \"/b\") }\n        f(\"/a\")\n    }"), "", "bind in a closure: write it in the rfork block itself")
+    refused("bind next to a function with that name", program("func bind(a: str, b: str) {\n}", block), "", "bind where the program has a bind of its own")
+    gives("a function called bind still works without a block", "own", "pkg main\n\nfunc bind(a: str, b: str) uses /io/stdout:wo {\n    println(\"{a}{b}\")\n}\n\nfunc main() uses /io/stdout:wo {\n    bind(\"a\", \"b\")\n}\n", "ab\n")
+    refused("another flag of rfork", program("", "rfork(4) {\n    }"), "", "rfork with these flags: this compiler builds only rfork(1), a new namespace")
+    refused("no flag of rfork", program("", "rfork(0) {\n    }"), "", "rfork with these flags")
+    refused("a computed flag", program("", "let n = os.argc()\n    rfork(n) {\n    }"), "", "rfork with a flag that is only known when the program runs")
+    refused("a flag that is not a number", program("", "rfork(true) {\n    }"), "", "KD2015 type mismatch: expected a whole number, found bool")
+    refused("another flag of bind", program("", "rfork(1) {\n        bind(\"/a\", \"/b\", plan9.MOUNT_BEFORE)\n    }"), "", "bind with these flags: this compiler builds only 0 (read and write) and 8 (read only)")
+    refused("a path that is not a text", program("", "rfork(1) {\n        bind(1, \"/b\")\n    }"), "", "KD2015 type mismatch: expected str")
+    refused("par in the program", program("func work() {\n}\n\nfunc both() {\n    par {\n        work()\n        work()\n    }\n}", cat("both()\n    ", block)), "", "rfork in a program with tasks: another task could start a program while the block is open. par is at ")
+    refused("a channel in the program", program("func first() -> u64 {\n    let c = chan<u64>(1)\n    c <- 1\n    return <-c\n}", cat("println(\"{first()}\")\n    ", block)), "", "chan is at ")
+    refused("alt in the program", program("func first() {\n    alt {\n        timeout(1ms) => { },\n    }\n}", cat("first()\n    ", block)), "", "alt is at ")
+    refused("@realtime", program(cat("func inner() uses /proc:exec, /proc/ns:ctl {\n    ", "rfork(1) {\n    }\n}\n\n@realtime\nfunc tick() {\n    inner()\n}"), "tick()"), "", "KD3405 tick is @realtime but opens a namespace with rfork")
+    refused("--tape", program("", block), "--tape", "--tape cannot replay a program with rfork")
+    refused("Windows", program("", block), "--platform=windows/amd64", "rfork on windows/amd64: a private namespace needs Linux")
+    refused("macOS", program("", block), "--platform=darwin/arm64", "rfork on darwin/arm64: a private namespace needs Linux")
+    refused("iOS", program("", block), "--platform=ios/arm64", "rfork on ios/arm64: a private namespace needs Linux")
+    let wasm = save("wasm.kd", b"pkg main\n\nfunc main() -> i32 uses /proc:ctl {\n    rfork(1) {\n    }\n    return 0\n}\n")
+    report("refused: WebAssembly", wasm && shell("\"$0\" build --target=wasm32 wasm.kd wasm.out") != 0 && text().contains("rfork needs a native program for Linux"))
+    gives("a program that uses the network and has no tasks", "net", "pkg main\n\nfunc main() -> i32 uses /net/tcp:rw, /proc:exec, /proc/ns:ctl, /io/stdout:wo {\n    let s = net.listen(\"127.0.0.1:0\") ?? -1\n    rfork(1) {\n        bind(\"/\", \"/mnt\")\n        let r = proc.spawn(\"/bin/test\", [\"-e\", \"/mnt/proc/self\"])\n        println(\"{r.val}\")\n    }\n    net.close(s)\n    return 0\n}\n", "0\n")
+}
+
+func capabilityCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let rest = " {\n    rfork(1) {\n        let r = proc.spawn(\"/bin/echo\", [\"ran\"])\n    }\n}\n"
+    refused("main without /proc/ns:ctl", cat("pkg main\n\nfunc main() uses /proc:exec", rest), "", "KD4201")
+    refused("main with a weaker mode", cat("pkg main\n\nfunc main() uses /proc:exec, /proc/ns:rw", rest), "", "KD4201")
+    refused("main with /proc/ns:ctl alone", cat("pkg main\n\nfunc main() uses /proc/ns:ctl", rest), "", "KD4201")
+    refused("a function with a row that does not name it", cat("pkg main\n\nfunc main() uses /proc:ctl {\n    work()\n}\n\nfunc work() uses /proc:exec", rest), "", "KD4201")
+    gives("/proc/ns:ctl and /proc:exec", "row", cat("pkg main\n\nfunc main() uses /proc:exec, /proc/ns:ctl", rest), "ran\n")
+    gives("/proc:ctl covers both", "wide", cat("pkg main\n\nfunc main() uses /proc:ctl", rest), "ran\n")
+}
+
+func sealCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let body = " {\n    rfork(1) {\n        bind(os.argv(1), os.argv(2))\n        let r = proc.spawn(os.argv(3), [os.argv(2)])\n        println(\" {r.err} {r.val}\")\n    }\n}\n"
+    let small = "pkg main\n\nfunc main() -> i32 uses /proc:exec, /proc/ns:ctl, /io/stdout:wo"
+    let bare = cat(small, cat(str.slice(body, 0, body.len - 2), "    return 0\n}\n"))
+    let wide = cat("pkg main\n\nfunc main() -> i32 uses /fs:rw, /proc:exec, /proc/ns:ctl, /io/stdout:wo", cat(str.slice(body, 0, body.len - 2), "    return 0\n}\n"))
+    // The seal goes on in the started program, so that one needs the same calls.
+    let child = "pkg main\n\nfunc main() -> i32 uses /fs:ro, /io/stdout:wo {\n    var b: [64]u8\n    var name: [512]u8\n    let root = os.argv(1)\n    for i in 0..root.len { name[i] = root[i] }\n    let tail = \"/name\"\n    for i in 0..tail.len { name[root.len + i] = tail[i] }\n    let fd = fs.open_ro(name[0..root.len + tail.len].as_str()) ?? -1\n    if fd < 0 { return 1 }\n    let n = fs.read_fd(fd, b[..]) ?? 0\n    print(\"{b[0..n].as_str()}\")\n    return 5\n}\n"
+    if !build("child", child, "") {
+        report("building: the program for a seal", false)
+        return
+    }
+    let args: [3]str = [path("from"), path("to"), path("child")]
+    if build("sealed", wide, "--seal") {
+        let status = run(path("sealed"), args[..])
+        report("a sealed program", status == 0 && text() == "from 0 5\n")
+        let listed = shell("grep -c -E '\"(unshare|mount|mount_setattr|chdir|geteuid|getegid|capset|prctl)\"' sealed.seal.json; grep -c '\"rfork\"' sealed.seal.json")
+        report("the list of a seal has the new calls", text() == "8\n1\n")
+    } else {
+        report("building: a sealed program", false)
+    }
+    refused("--seal with file rules", bare, "--seal", "--seal cannot build rfork with file rules: Landlock forbids every mount. Declare /fs:rw on main, or use --seal=seccomp")
+    if build("filter", bare, "--seal=seccomp") {
+        let status = run(path("filter"), args[..])
+        report("a program with --seal=seccomp", status == 0 && text() == "from 0 5\n")
+    } else {
+        report("building: --seal=seccomp", false)
+    }
+    if build("without", bare, "--seal=seccomp") && shell("\"$0\" build --seal=seccomp --seal-deny=mount -o without without.kd") == 0 {
+        let status = run(path("without"), args[..])
+        report("a seal without mount: the program does not start", text() == " 5 0\n")
+    } else {
+        report("building: --seal-deny=mount", false)
+    }
+    let arm = save("arm.kd", wide.bytes()) && shell("\"$0\" build --platform=linux/arm64 --seal -o arm arm.kd > arm.log 2>&1 && grep -A9999 system_calls arm.seal.json | tr -d ' \\n' | grep -o -E '\"number\":(97|40|442|49|175|177|91|167),\"name\":\"[a-z_]*\"' | cut -d'\"' -f6 | sort | tr '\\n' ' '") == 0
+    report("the numbers of a seal for Linux/arm64", arm && text() == "capset chdir getegid geteuid mount mount_setattr prctl unshare ")
+}
+
+func armCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    if runner == "" {
+        println("SKIP a program for Linux/arm64: set KUDA_ARM64_RUNNER")
+        return
+    }
+    if !build("armview", program("func ran(label: str) uses /proc:exec, /io/stdout:wo {\n    let r = proc.spawn(\"/bin/echo\", [\"ran\"])\n    println(\"{label} {r.err}\")\n}", "rfork(1) {\n        ran(\"open\")\n        bind(at(\"from\"), at(\"to\"))\n        ran(\"bound\")\n        see(\"bound\")\n    }\n    ran(\"after\")"), "--platform=linux/arm64") {
+        report("building: a program for Linux/arm64", false)
+        return
+    }
+    let args: [2]str = [path("armview"), folder]
+    let status = run(runner, args[..])
+    // qemu-aarch64 has a second thread, and the kernel makes no user
+    // namespace for a process with threads (EINVAL).
+    let whole = text() == "ran\nopen 0\nran\nbound 0\nbound from\nran\nafter 0\n"
+    let refusedAll = text() == "ran\nopen 0\nbound 22\nbound error 22\nran\nafter 0\n"
+    report("Linux/arm64: a program starts with its bindings or not at all", status == 0 && (whole || refusedAll))
+    if refusedAll {
+        println("SKIP the bindings on Linux/arm64: the emulator cannot make a namespace")
+    }
+}
+
+// Two suites that use the same path, one that fails and one that prints more
+// failures than the runner shows.
+func runnerCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let same = "pkg main\n\nfunc main() -> i32 uses /fs:rw, /clock:ro, /io/stdout:wo {\n    let name = \"/tmp/kuda-namespace-same\"\n    let fd = fs.open_new(name) ?? -1\n    if fd < 0 {\n        println(\"FAIL the path is in use\")\n        return 1\n    }\n    clock.sleep_ms(300)\n    fs.close(fd)\n    fs.unlink(name)\n    println(\"PASS alone\")\n    println(\"PASS twice\")\n    return 0\n}\n"
+    let bad = "pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    for i in 0..7 {\n        println(\"FAIL case {i}\")\n    }\n    return 3\n}\n"
+    if shell("mkdir top top/scripts && mv run_suites.kd top/scripts/") != 0 {
+        report("scripts/run_suites.kd is in the current folder", false)
+        return
+    }
+    let saved = save("top/scripts/one.kd", same.bytes()) && save("top/scripts/two.kd", same.bytes()) && save("top/scripts/three.kd", same.bytes()) && save("top/scripts/bad.kd", bad.bytes())
+    let status = shell("cd top && \"$0\" run scripts/run_suites.kd -- \"$0\" --jobs=3 --out=../out1 one two three 2>&1 | sed -E 's/in [0-9]+ s/in N s/; s/ in [^ ]*out1//' | sort")
+    report("the runner starts suites with the same path at once", saved && text() == "run_suites: 3 suites in N s with 3 at a time; not rc=0: 0\nrun_suites: 3 suites, 3 at a time, output\nsuite one: rc=0 pass=2 fail=0 in N s\nsuite three: rc=0 pass=2 fail=0 in N s\nsuite two: rc=0 pass=2 fail=0 in N s\n")
+    let second = shell("cd top && { \"$0\" run scripts/run_suites.kd -- \"$0\" --jobs=1 --out=../out2 bad one; echo status $?; } 2>&1 | sed -E 's/in [0-9]+ s/in N s/; 1d'")
+    report("the runner shows five failures and exits with 1", text() == "suite bad: rc=3 pass=0 fail=7 in N s\nFAIL case 0\nFAIL case 1\nFAIL case 2\nFAIL case 3\nFAIL case 4\nsuite one: rc=0 pass=2 fail=0 in N s\nrun_suites: 2 suites in N s with 1 at a time; not rc=0: 1\nstatus 1\n")
+    let third = shell("cd top && \"$0\" run scripts/run_suites.kd -- \"$0\" --out=../out1 one")
+    report("the runner wants a new folder", third == 2 && text().contains("holds an earlier run"))
+    let fourth = shell("cd top && \"$0\" run scripts/run_suites.kd -- \"$0\" none")
+    report("the runner knows a missing suite", fourth == 2 && text().contains("no suite scripts/none.kd"))
+    if shell("unshare -Urm sh -c 'mount --rbind / \"$0/root\" && exec chroot \"$0/root\" /bin/true' \"$1\"") != 0 {
+        println("SKIP the runner without namespaces: needs unshare, mount and chroot")
+        return
+    }
+    let fifth = shell("cd top && unshare -Urm sh -c 'mount --rbind / \"$0/root\" && exec chroot \"$0/root\" /bin/sh -c '\\''cd \"$0/top\" && \"$1\" run scripts/run_suites.kd -- \"$1\" --jobs=3 --out=\"$0/out3\" one two'\\'' \"$0\" \"$1\"' \"$1\" \"$0\" 2>&1 | sed -E 's/in [0-9]+ s/in N s/; s/ in [^ ]*out3//'")
+    report("the runner without namespaces runs one suite after another", text() == "run_suites: the kernel refuses a private namespace (error 1). The suites run one after another\nrun_suites: 2 suites, 1 at a time, output\nsuite one: rc=0 pass=2 fail=0 in N s\nsuite two: rc=0 pass=2 fail=0 in N s\nrun_suites: 2 suites in N s with 1 at a time; not rc=0: 0\n")
+    // Here /tmp holds the compiler, the checkout and the output.
+    let see = "pkg main\n\nfunc main() -> i32 uses /fs:ro, /io/stdout:wo {\n    println(\"PASS {}\", fs.exists(\"/tmp/top/scripts\") && fs.exists(os.argv(1)) && !fs.exists(\"/tmp/real\"))\n    return 0\n}\n"
+    let ready = save("top/scripts/see.kd", see.bytes()) && save("real", b"") && shell("cp \"$0\" kuda") == 0
+    let places: [3]str = ["../kuda", "/tmp/kuda", "/tmp/top/../bin/kuda"]
+    for name in places {
+        let mark = used
+        let sixth = shell(cat("mkdir -p bin && ln -f kuda bin/kuda && unshare -Urm sh -c 'mount --bind \"$0\" /tmp && cd /tmp/top && rm -rf /tmp/out4 && /tmp/kuda run scripts/run_suites.kd -- ", cat(name, " --out=/tmp/out4 see && cat /tmp/out4/see.out' \"$1\" 2>&1 | tail -1")))
+        report(cat("the runner below /tmp with ", name), ready && text() == "PASS true\n")
+        used = mark
+    }
+}
+
+func testCases() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let source = "pkg main\n\ntest \"one\" {\n    rfork(1) {\n        bind(\"/etc\", \"/mnt\")\n        assert((proc.spawn(\"/bin/test\", [\"-e\", \"/mnt/passwd\"]) ?? 9) == 0)\n    }\n    assert((proc.spawn(\"/bin/test\", [\"-e\", \"/mnt/passwd\"]) ?? 9) == 1)\n}\n"
+    let status = save("block_test.kd", source.bytes()) && shell("\"$0\" test block_test.kd") == 0
+    report("a test block", status && text().contains("passed=1"))
+    let model = "pkg main\n\nverify \"wal\" {\n    rfork(1) {\n        let disk = memfs.faulty()\n        mount(disk, \"/fs/log\")\n    }\n}\n\nfunc main() uses /proc:exec {\n    let r = proc.spawn(\"/bin/echo\", [\"plain\"])\n}\n"
+    gives("rfork in a verify block is not part of the program", "model", model, "plain\n")
+    let plain = save("plain.kd", b"pkg main\n\nfunc main() uses /proc:exec {\n    let r = proc.spawn(\"/bin/echo\", [\"plain\"])\n}\n") && shell("\"$0\" build -o plain plain.kd && cmp plain model") == 0
+    report("a program without rfork has the same bytes", plain)
+}
+
+func supported() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo {
+    if !build("probe", program("", "rfork(1) {\n        bind(at(\"from\"), at(\"to\"))\n        see(\"probe\")\n    }"), "") {
+        return true
+    }
+    let args: [1]str = [folder]
+    let status = run(path("probe"), args[..])
+    if text() == "probe error 1\n" || text() == "probe error 28\n" || text() == "probe error 38\n" {
+        print("SKIP the cases that start programs: this kernel makes no namespace, {}", text())
+        return false
+    }
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_namespace path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    runner = os.env("KUDA_ARM64_RUNNER") ?? ""
+    let mk: [3]str = ["-d", "-t", "kudac-namespace.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk[..]) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    let copy: [2]str = ["scripts/run_suites.kd", path("run_suites.kd")]
+    let copied = run("/bin/cp", copy[..])
+    if shell("mkdir from other to root deep deep/er && printf from > from/name && printf other > other/name && printf 'word ' > word") != 0 {
+        eprintln("FAIL preparing {}", folder)
+        return 1
+    }
+    refusalCases()
+    capabilityCases()
+    armCases()
+    if supported() {
+        viewCases()
+        startCases()
+        leaveCases()
+        writeCases()
+        errorCases()
+        sealCases()
+        testCases()
+        runnerCases()
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    if run("/bin/rm", cleanup[..]) != 0 || failures != 0 {
+        return 1
+    }
+    return 0
+}

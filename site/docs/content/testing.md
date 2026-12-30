@@ -42,11 +42,11 @@ The second test is wrong on purpose. The message names the line and repeats the 
 - In the same file as the code, as above.
 - In a file that ends in `_test.kd`, in the same folder. It starts with the same `pkg` line and can use the private names of the package.
 
-`kuda test .` runs the tests of the package in the current folder.
+`kuda test .` runs the tests of the package in the current folder. `kuda test cart.kd` runs only the tests in that file. The file can use names from the other files of its package, because the command reads those too.
 
 ## Write a good test
 
-A test has one tool: `assert`. Put a small function around a check that you repeat:
+A test has one tool: `assert`. A text after the condition replaces the condition in the message, as in `assert(n == 4, "n must be 4")`. Put a small function around a check that you repeat:
 
 ```kuda
 pkg main
@@ -81,7 +81,7 @@ Kuda has words for test suites, tables, properties and benchmarks: `unit`, `tabl
 
 | Command | What it runs |
 | --- | --- |
-| `kuda test fold.kd` | All tests of a file |
+| `kuda test fold.kd` | All tests of this file, also when it is one file of a larger package |
 | `kuda test .` | All tests of the package in this folder |
 | `kuda test --fn fold .` | The tests that reach the function `fold`, also through other functions |
 | `kuda test --changed .` | The tests whose code changed since they last passed |
@@ -105,11 +105,11 @@ kuda facts hello.kd
 
 ```text
    code   frame      stack  calls  checks  loops  arena  function  [system calls]
-    246     128        168      2       0      1     no  system.printText  [write]
-     73      64        240      1       0      0     no  main.main  [write]
+    234     112        152      2       0      1     no  system.printText  [write]
+     82      48        208      1       0      0     no  main.main  [write]
      58      16         32      0       0      0     no  system.sys  [write]
      31      16         32      0       0      0     no  system.readWord  []
-functions=4 code=408 file=754 data=578904 stack=240
+functions=4 code=405 file=754 data=578904 stack=208
 ```
 
 `code` and `frame` are bytes. `stack` is the most that the function and everything below it can need. `checks` counts the tests for indexes, divisions and `assert`.
@@ -118,28 +118,35 @@ functions=4 code=408 file=754 data=578904 stack=240
 
 ## Count loops and calls
 
-A count is the same on every machine, so it is good for comparing two versions:
+A count is the same on every machine, so it is good for comparing two versions. The commands from here on need a program with `main`. Save the one under [Measure a time](#measure-a-time) as `time.kd`:
 
 ```sh
-kuda build --instrument=counts -o counted fold.kd
+kuda build --instrument=counts -o counted time.kd
 ./counted
 ```
 
-At its end the program prints one line for each call and loop, with the number of times it ran. [Closures and iterators](/docs/closures-and-iterators) has an example.
+At its end the program prints one line for each call and loop, with the number of times it ran:
+
+```text
+kuda-count main.fold:call#0 line=3 count=20000
+kuda-count main.fold:source_elem#0 line=5 count=81920000
+```
+
+These are two of its six lines. The first counts the calls of `fold`, and the second the rounds of its loop. [Closures and iterators](/docs/closures-and-iterators) has another example.
 
 ## Find the slow part
 
-`--cpuprofile` stops the program 100 times a second and notes where it is:
+`--cpuprofile` stops the program 100 times a second and notes where it is. It works on Linux for amd64:
 
 ```sh
-kuda run --cpuprofile=cpu.pprof fold.kd
+kuda run --cpuprofile=cpu.pprof time.kd
 ```
 
 The file has the format of `pprof`. Open it with `go tool pprof -top cpu.pprof` or another program that reads that format. To build a program that can do this later, add `--pprof`:
 
 ```sh
-kuda build --pprof -o fold fold.kd
-./fold --cpuprofile=cpu.pprof
+kuda build --pprof -o timed time.kd
+./timed --cpuprofile=cpu.pprof
 ```
 
 ## Measure a time
@@ -193,7 +200,9 @@ hello, kuda
 calls=3 bytes=8 tape=192 platform=linux/amd64 exit=0
 ```
 
-The `start` line has the number of arguments and of environment variables, and the bytes that they take. A tape keeps only the variables that your program names, as in `os.env("HOME")`. `kuda tape diff a.tape b.tape` finds the first difference between two runs.
+The `start` line has the number of arguments and of environment variables, and the bytes that they take. A tape keeps only the variables that your program names, as in `os.env("HOME")`. If the program computes a name, the build stops and asks you to list the variables: `--tape-env=HOME,LANG`. `kuda tape diff a.tape b.tape` finds the first difference between two runs.
+
+A replay can also stop at a line and show the values there. `KUDA_REPLAY_BREAK=hello.kd:4` stops before line 4 of `hello.kd`. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#look-inside-a-replay) has an example.
 
 :::warning
 A tape holds every byte that the program read, and the values of the variables that it names. Treat it like the data in it, and do not share one that may hold a password.

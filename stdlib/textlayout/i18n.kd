@@ -1,0 +1,1488 @@
+// std.textlayout — BCP-47/CLDR locale helpers, UAX #24 script segmentation,
+// UAX #29 grapheme cluster segmentation & East Asian Width, UAX #9 bidi
+// paragraph resolution & visual reordering, and Arabic contextual joining /
+// Presentation Forms-B shaping.
+//
+// Zero module globals, zero heap allocations, 32 KiB fiber-stack safe.
+// Reuses DecodeUtf8, Utf8Rune, DIR_LTR, and DIR_RTL from layout.kd.
+pkg std.textlayout
+
+// i18n Constants
+const (
+    // CLDR plural categories
+    PLURAL_ZERO: i32 = 0
+    PLURAL_ONE: i32 = 1
+    PLURAL_TWO: i32 = 2
+    PLURAL_FEW: i32 = 3
+    PLURAL_MANY: i32 = 4
+    PLURAL_OTHER: i32 = 5
+
+    // Direction: DIR_LTR (0) and DIR_RTL (1) are reused from layout.kd;
+    // DIR_TTB is 2 in layout.kd, so DIR_AUTO uses 3 to avoid aliasing.
+    DIR_AUTO: i32 = 3
+
+    // UAX #24 scripts
+    SCRIPT_COMMON: i32 = 0
+    SCRIPT_INHERITED: i32 = 1
+    SCRIPT_LATIN: i32 = 2
+    SCRIPT_GREEK: i32 = 3
+    SCRIPT_CYRILLIC: i32 = 4
+    SCRIPT_ARMENIAN: i32 = 5
+    SCRIPT_HEBREW: i32 = 6
+    SCRIPT_ARABIC: i32 = 7
+    SCRIPT_SYRIAC: i32 = 8
+    SCRIPT_THAANA: i32 = 9
+    SCRIPT_DEVANAGARI: i32 = 10
+    SCRIPT_BENGALI: i32 = 11
+    SCRIPT_GURMUKHI: i32 = 12
+    SCRIPT_GUJARATI: i32 = 13
+    SCRIPT_ORIYA: i32 = 14
+    SCRIPT_TAMIL: i32 = 15
+    SCRIPT_TELUGU: i32 = 16
+    SCRIPT_KANNADA: i32 = 17
+    SCRIPT_MALAYALAM: i32 = 18
+    SCRIPT_SINHALA: i32 = 19
+    SCRIPT_THAI: i32 = 20
+    SCRIPT_LAO: i32 = 21
+    SCRIPT_TIBETAN: i32 = 22
+    SCRIPT_MYANMAR: i32 = 23
+    SCRIPT_GEORGIAN: i32 = 24
+    SCRIPT_HANGUL: i32 = 25
+    SCRIPT_ETHIOPIC: i32 = 26
+    SCRIPT_KHMER: i32 = 27
+    SCRIPT_HAN: i32 = 28
+    SCRIPT_HIRAGANA: i32 = 29
+    SCRIPT_KATAKANA: i32 = 30
+
+    // UAX #9 bidi character classes
+    BIDI_L: i32 = 0
+    BIDI_R: i32 = 1
+    BIDI_AL: i32 = 2
+    BIDI_EN: i32 = 3
+    BIDI_ES: i32 = 4
+    BIDI_ET: i32 = 5
+    BIDI_AN: i32 = 6
+    BIDI_CS: i32 = 7
+    BIDI_NSM: i32 = 8
+    BIDI_BN: i32 = 9
+    BIDI_B: i32 = 10
+    BIDI_S: i32 = 11
+    BIDI_WS: i32 = 12
+    BIDI_ON: i32 = 13
+    BIDI_LRI: i32 = 14
+    BIDI_RLI: i32 = 15
+    BIDI_FSI: i32 = 16
+    BIDI_PDI: i32 = 17
+
+    // Arabic joining types
+    JOIN_NONE: i32 = 0
+    JOIN_RIGHT: i32 = 1
+    JOIN_DUAL: i32 = 2
+    JOIN_TRANSPARENT: i32 = 3
+    JOIN_CAUSING: i32 = 4
+
+    // Arabic contextual forms
+    FORM_ISOLATED: i32 = 0
+    FORM_FINAL: i32 = 1
+    FORM_INITIAL: i32 = 2
+    FORM_MEDIAL: i32 = 3
+)
+
+// Internal ASCII / Tag / Grapheme Helpers
+func i18n_in(cp: u32, lo: u32, hi: u32) -> bool {
+    return cp >= lo && cp <= hi
+}
+
+func i18n_is_ascii_alpha(b: u8) -> bool {
+    return (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+func i18n_is_ascii_digit(b: u8) -> bool {
+    return b >= 0x30u8 && b <= 0x39u8
+}
+
+func i18n_is_ascii_alnum(b: u8) -> bool {
+    return i18n_is_ascii_alpha(b) || i18n_is_ascii_digit(b)
+}
+
+func i18n_to_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { return b + 0x20u8 }
+    return b
+}
+
+func i18n_to_upper(b: u8) -> u8 {
+    if b >= 0x61u8 && b <= 0x7Au8 { return b - 0x20u8 }
+    return b
+}
+
+func i18n_is_locale_sep(b: u8) -> bool {
+    return b == 0x2Du8 || b == 0x5Fu8
+}
+
+func i18n_is_ascii_space(b: u8) -> bool {
+    return b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+func i18n_lang_eq2(loc: &LocaleTag, a: u8, b: u8) -> bool {
+    return loc.lang_len == 2 && loc.lang[0] == a && loc.lang[1] == b
+}
+
+func i18n_lang_eq3(loc: &LocaleTag, a: u8, b: u8, c: u8) -> bool {
+    return loc.lang_len == 3 && loc.lang[0] == a && loc.lang[1] == b && loc.lang[2] == c
+}
+
+func i18n_script_eq4(loc: &LocaleTag, a: u8, b: u8, c: u8, d: u8) -> bool {
+    return loc.script_len == 4 && loc.script[0] == a && loc.script[1] == b && loc.script[2] == c && loc.script[3] == d
+}
+
+func i18n_region_eq2(loc: &LocaleTag, a: u8, b: u8) -> bool {
+    return loc.region_len == 2 && loc.region[0] == a && loc.region[1] == b
+}
+
+func i18n_abs_i64_to_u64(n: i64) -> u64 {
+    if n >= 0 { return n as u64 }
+    // Avoid overflow on minimum signed 64-bit integer.
+    return ((-(n + 1)) as u64) + 1u64
+}
+
+func i18n_open_bracket_match(open_cp: u32, close_cp: u32) -> bool {
+    return (open_cp == 0x0028u32 && close_cp == 0x0029u32) ||
+           (open_cp == 0x005Bu32 && close_cp == 0x005Du32) ||
+           (open_cp == 0x007Bu32 && close_cp == 0x007Du32)
+}
+
+func i18n_is_open_bracket(cp: u32) -> bool {
+    return cp == 0x0028u32 || cp == 0x005Bu32 || cp == 0x007Bu32
+}
+
+func i18n_is_close_bracket(cp: u32) -> bool {
+    return cp == 0x0029u32 || cp == 0x005Du32 || cp == 0x007Du32
+}
+
+// 1. BCP-47 / CLDR Locale Helpers
+struct LocaleTag {
+    lang: [8]u8,
+    lang_len: usize,
+    script: [4]u8,
+    script_len: usize,
+    region: [4]u8,
+    region_len: usize,
+    valid: bool,
+}
+
+func ParseLocale(tag: []u8) -> LocaleTag {
+    var loc = LocaleTag.{ lang_len: 0, script_len: 0, region_len: 0, valid: false }
+    var start: usize = 0
+    var end: usize = tag.len
+    while start < end && i18n_is_ascii_space(tag[start]) {
+        start += 1
+    }
+    while end > start && i18n_is_ascii_space(tag[end - 1]) {
+        end -= 1
+    }
+    if start >= end { return loc }
+
+    var pos: usize = start
+    var seg_index: usize = 0
+    var stop_ext: bool = false
+
+    while pos < end && !stop_ext {
+        let seg_start: usize = pos
+        while pos < end && !i18n_is_locale_sep(tag[pos]) {
+            pos += 1
+        }
+        let seg_len: usize = pos - seg_start
+        if seg_len == 0 { return LocaleTag.{ lang_len: 0, script_len: 0, region_len: 0, valid: false } }
+        for i in 0..seg_len {
+            if !i18n_is_ascii_alnum(tag[seg_start + i]) { return LocaleTag.{ lang_len: 0, script_len: 0, region_len: 0, valid: false } }
+        }
+
+        if seg_index == 0 {
+            if seg_len < 2 || seg_len > 8 { return LocaleTag.{ lang_len: 0, script_len: 0, region_len: 0, valid: false } }
+            for i in 0..seg_len {
+                let b: u8 = tag[seg_start + i]
+                if !i18n_is_ascii_alpha(b) { return LocaleTag.{ lang_len: 0, script_len: 0, region_len: 0, valid: false } }
+                loc.lang[i] = i18n_to_lower(b)
+            }
+            loc.lang_len = seg_len
+        } else if seg_len == 1 {
+            // Extension or private-use singleton (e.g. -u-, -x-, -t-).
+            stop_ext = true
+        } else if loc.script_len == 0 && loc.region_len == 0 && seg_len == 4 {
+            var all_alpha: bool = true
+            for i in 0..4 {
+                if !i18n_is_ascii_alpha(tag[seg_start + i]) {
+                    all_alpha = false
+                }
+            }
+            if all_alpha {
+                loc.script[0] = i18n_to_upper(tag[seg_start])
+                loc.script[1] = i18n_to_lower(tag[seg_start + 1])
+                loc.script[2] = i18n_to_lower(tag[seg_start + 2])
+                loc.script[3] = i18n_to_lower(tag[seg_start + 3])
+                loc.script_len = 4
+            }
+        } else if loc.region_len == 0 && seg_len == 2 {
+            var all_alpha2: bool = true
+            for i in 0..2 {
+                if !i18n_is_ascii_alpha(tag[seg_start + i]) {
+                    all_alpha2 = false
+                }
+            }
+            if all_alpha2 {
+                loc.region[0] = i18n_to_upper(tag[seg_start])
+                loc.region[1] = i18n_to_upper(tag[seg_start + 1])
+                loc.region_len = 2
+            }
+        } else if loc.region_len == 0 && seg_len == 3 {
+            var all_digit3: bool = true
+            for i in 0..3 {
+                if !i18n_is_ascii_digit(tag[seg_start + i]) {
+                    all_digit3 = false
+                }
+            }
+            if all_digit3 {
+                loc.region[0] = tag[seg_start]
+                loc.region[1] = tag[seg_start + 1]
+                loc.region[2] = tag[seg_start + 2]
+                loc.region_len = 3
+            }
+        }
+
+        seg_index += 1
+        if pos < end && i18n_is_locale_sep(tag[pos]) {
+            pos += 1
+            if pos == end { return LocaleTag.{ lang_len: 0, script_len: 0, region_len: 0, valid: false } }
+        }
+    }
+
+    loc.valid = loc.lang_len >= 2
+    return loc
+}
+
+func LocaleDefaultDirection(loc: &LocaleTag) -> i32 {
+    var lk: u16 = 0
+    if loc.lang_len == 2 { lk = ((loc.lang[0] as u16) << 8) | (loc.lang[1] as u16) }
+    if !loc.valid { return DIR_LTR }
+    if loc.script_len == 4 {
+        if i18n_script_eq4(loc, 0x41u8, 0x72u8, 0x61u8, 0x62u8) || // Arab
+           i18n_script_eq4(loc, 0x48u8, 0x65u8, 0x62u8, 0x72u8) || // Hebr
+           i18n_script_eq4(loc, 0x53u8, 0x79u8, 0x72u8, 0x63u8) || // Syrc
+           i18n_script_eq4(loc, 0x54u8, 0x68u8, 0x61u8, 0x61u8) || // Thaa
+           i18n_script_eq4(loc, 0x4Eu8, 0x6Bu8, 0x6Fu8, 0x6Fu8) || // Nkoo
+           i18n_script_eq4(loc, 0x41u8, 0x64u8, 0x6Cu8, 0x6Du8) {  // Adlm
+            return DIR_RTL
+        }
+        return DIR_LTR
+    }
+    if lk == 0x6172 || // ar
+       lk == 0x6865 || // he
+       lk == 0x6977 || // iw
+       lk == 0x6661 || // fa
+       lk == 0x7572 || // ur
+       lk == 0x7073 || // ps
+       lk == 0x7364 || // sd
+       lk == 0x7567 || // ug
+       lk == 0x7969 || // yi
+       lk == 0x6a69 || // ji
+       lk == 0x6476 || // dv
+       i18n_lang_eq3(loc, 0x63u8, 0x6Bu8, 0x62u8) { // ckb
+        return DIR_RTL
+    }
+    return DIR_LTR
+}
+
+func LocaleOpenTypeLangTag(loc: &LocaleTag) -> u32 {
+    if !loc.valid || loc.lang_len != 2 { return 0x44464c54 }
+    let k: u16 = ((loc.lang[0] as u16) << 8) | (loc.lang[1] as u16)
+    if k == 0x7a68 {
+        if i18n_script_eq4(loc, 0x48, 0x61, 0x6e, 0x74) || i18n_region_eq2(loc, 0x54, 0x57) || i18n_region_eq2(loc, 0x48, 0x4b) || i18n_region_eq2(loc, 0x4d, 0x4f) {
+            return 0x5a485420
+        }
+        return 0x5a485320
+    }
+    return match k {
+0x6172=>0x41524120,
+0x6865=>0x49575220,
+0x6977=>0x49575220,
+0x6661=>0x46415220,
+0x7572=>0x55524420,
+0x7073=>0x50415320,
+0x7364=>0x534e4420,
+0x7567=>0x55594720,
+0x7969=>0x4a494920,
+0x6a69=>0x4a494920,
+0x6a61=>0x4a414e20,
+0x6b6f=>0x4b4f5220,
+0x7472=>0x54524b20,
+0x656e=>0x454e4720,
+0x6672=>0x46524120,
+0x6465=>0x44455520,
+0x6573=>0x45535020,
+0x7275=>0x52555320,
+0x6869=>0x48494e20,
+0x7468=>0x54484120,
+0x7669=>0x56494520,
+0x656c=>0x454c4c20,
+0x706c=>0x504c4b20,
+0x6974=>0x49544120,
+0x7074=>0x50544720,
+0x6e6c=>0x4e4c4420,
+0x7376=>0x53564520,
+0x756b=>0x554b5220,
+0x6373=>0x43535920,
+0x6964=>0x494e4420,
+0x6d73=>0x4d4c5920,
+0x626e=>0x42454e20,
+0x7461=>0x54414d20,
+0x7465=>0x54454c20,
+0x6775=>0x47554a20,
+0x6b6e=>0x4b414e20,
+0x6d6c=>0x4d414c20,
+0x6d72=>0x4d415220,
+0x7061=>0x50414e20,
+0x7369=>0x53494e20,
+0x6d79=>0x42524d20,
+0x6b6d=>0x4b484d20,
+0x6c6f=>0x4c414f20,
+0x626f=>0x54494220,
+0x6b61=>0x4b415420,
+0x6879=>0x48594520,
+0x616d=>0x414d4820,
+0x6379=>0x57454c20,
+0x6761=>0x49524920,
+_=>0x44464c54,
+}
+}
+
+func SelectPlural(loc: &LocaleTag, n: i64) -> i32 {
+    var lk: u16 = 0
+    if loc.lang_len == 2 { lk = ((loc.lang[0] as u16) << 8) | (loc.lang[1] as u16) }
+    let a: u64 = i18n_abs_i64_to_u64(n)
+    if !loc.valid {
+        if a == 1u64 { return PLURAL_ONE }
+        return PLURAL_OTHER
+    }
+    // East Asian & invariant cardinal plural languages
+    if lk == 0x6a61 || // ja
+       lk == 0x7a68 || // zh
+       lk == 0x6b6f || // ko
+       lk == 0x7669 || // vi
+       lk == 0x7468 || // th
+       lk == 0x6964 || // id
+       lk == 0x6d73 || // ms
+       lk == 0x6d79 || // my
+       lk == 0x6b6d || // km
+       lk == 0x6c6f || // lo
+       lk == 0x626f {  // bo
+        return PLURAL_OTHER
+    }
+    // Arabic
+    if lk == 0x6172 {
+        if a == 0u64 { return PLURAL_ZERO }
+        if a == 1u64 { return PLURAL_ONE }
+        if a == 2u64 { return PLURAL_TWO }
+        let m100: u64 = a % 100u64
+        if m100 >= 3u64 && m100 <= 10u64 { return PLURAL_FEW }
+        if m100 >= 11u64 && m100 <= 99u64 { return PLURAL_MANY }
+        return PLURAL_OTHER
+    }
+    // French, Hindi, Bengali, Gujarati, Persian, etc. (0 | 1 -> ONE)
+    if lk == 0x6672 || // fr
+       lk == 0x6869 || // hi
+       lk == 0x626e || // bn
+       lk == 0x6775 || // gu
+       lk == 0x6b6e || // kn
+       lk == 0x6661 || // fa
+       lk == 0x7061 || // pa
+       lk == 0x616d {  // am
+        if a == 0u64 || a == 1u64 { return PLURAL_ONE }
+        return PLURAL_OTHER
+    }
+    // Russian, Ukrainian, Belarusian
+    if lk == 0x7275 || // ru
+       lk == 0x756b || // uk
+       lk == 0x6265 {  // be
+        let m10: u64 = a % 10u64
+        let m100: u64 = a % 100u64
+        if m10 == 1u64 && m100 != 11u64 { return PLURAL_ONE }
+        if m10 >= 2u64 && m10 <= 4u64 && (m100 < 12u64 || m100 > 14u64) { return PLURAL_FEW }
+        if m10 == 0u64 || (m10 >= 5u64 && m10 <= 9u64) || (m100 >= 11u64 && m100 <= 14u64) { return PLURAL_MANY }
+        return PLURAL_OTHER
+    }
+    // Polish
+    if lk == 0x706c {
+        if a == 1u64 { return PLURAL_ONE }
+        let pm10: u64 = a % 10u64
+        let pm100: u64 = a % 100u64
+        if pm10 >= 2u64 && pm10 <= 4u64 && (pm100 < 12u64 || pm100 > 14u64) { return PLURAL_FEW }
+        if pm10 == 0u64 || pm10 == 1u64 || (pm10 >= 5u64 && pm10 <= 9u64) || (pm100 >= 12u64 && pm100 <= 14u64) { return PLURAL_MANY }
+        return PLURAL_OTHER
+    }
+    // Czech, Slovak
+    if lk == 0x6373 || lk == 0x736b {
+        if a == 1u64 { return PLURAL_ONE }
+        if a >= 2u64 && a <= 4u64 { return PLURAL_FEW }
+        return PLURAL_OTHER
+    }
+    // Hebrew
+    if lk == 0x6865 || lk == 0x6977 {
+        if a == 1u64 { return PLURAL_ONE }
+        if a == 2u64 { return PLURAL_TWO }
+        if a > 10u64 && (a % 10u64) == 0u64 { return PLURAL_MANY }
+        return PLURAL_OTHER
+    }
+    // Welsh
+    if lk == 0x6379 {
+        if a == 0u64 { return PLURAL_ZERO }
+        if a == 1u64 { return PLURAL_ONE }
+        if a == 2u64 { return PLURAL_TWO }
+        if a == 3u64 { return PLURAL_FEW }
+        if a == 6u64 { return PLURAL_MANY }
+        return PLURAL_OTHER
+    }
+    // Irish
+    if lk == 0x6761 {
+        if a == 1u64 { return PLURAL_ONE }
+        if a == 2u64 { return PLURAL_TWO }
+        if a >= 3u64 && a <= 6u64 { return PLURAL_FEW }
+        if a >= 7u64 && a <= 10u64 { return PLURAL_MANY }
+        return PLURAL_OTHER
+    }
+    // Default (en, de, es, it, pt, nl, sv, etc.)
+    if a == 1u64 { return PLURAL_ONE }
+    return PLURAL_OTHER
+}
+
+func FormatBidiIsolated(text: []u8, dir: i32, mut out: []mut u8) -> usize {
+    let needed: usize = text.len + 6
+    if out.len < needed { return 0 }
+    // U+2066 LRI (E2 81 A6), U+2067 RLI (E2 81 A7), U+2068 FSI (E2 81 A8)
+    out[0] = 0xE2u8
+    out[1] = 0x81u8
+    if dir == DIR_LTR {
+        out[2] = 0xA6u8
+    } else if dir == DIR_RTL {
+        out[2] = 0xA7u8
+    } else {
+        out[2] = 0xA8u8
+    }
+    for i in 0..text.len {
+        out[3 + i] = text[i]
+    }
+    // U+2069 PDI (E2 81 A9)
+    out[3 + text.len] = 0xE2u8
+    out[4 + text.len] = 0x81u8
+    out[5 + text.len] = 0xA9u8
+    return needed
+}
+
+// 2. UAX #24 Script Segmentation
+struct ScriptRun {
+    byte_start: usize,
+    byte_end: usize,
+    script: i32,
+}
+
+func CodepointScript(cp: u32) -> i32 {
+    // Inherited combining marks & join controls
+    if i18n_in(cp,0x300,0x36f) || i18n_in(cp,0x483,0x489) || i18n_in(cp,0x64b,0x655) || cp == 0x670 || i18n_in(cp,0x951,0x954) || i18n_in(cp,0x1ab0,0x1aff) || i18n_in(cp,0x1dc0,0x1dff) || i18n_in(cp,0x200c,0x200d) || i18n_in(cp,0x20d0,0x20ff) || i18n_in(cp,0x3099,0x309a) || i18n_in(cp,0xfe00,0xfe0f) || i18n_in(cp,0xfe20,0xfe2f) || i18n_in(cp,0xe0100,0xe01ef) { return SCRIPT_INHERITED }
+    // Latin
+    if i18n_in(cp,0x41,0x5a) || i18n_in(cp,0x61,0x7a) || cp == 0xaa || cp == 0xba || i18n_in(cp,0xc0,0xd6) || i18n_in(cp,0xd8,0xf6) || i18n_in(cp,0xf8,0x2b8) || i18n_in(cp,0x2e0,0x2e4) || i18n_in(cp,0x1d00,0x1d25) || i18n_in(cp,0x1d2c,0x1d5c) || i18n_in(cp,0x1d62,0x1d65) || i18n_in(cp,0x1d6b,0x1d77) || i18n_in(cp,0x1d79,0x1dbe) || i18n_in(cp,0x1e00,0x1eff) || cp == 0x2071 || cp == 0x207f || i18n_in(cp,0x2090,0x209c) || cp == 0x212a || cp == 0x212b || cp == 0x2132 || cp == 0x214e || i18n_in(cp,0x2160,0x2188) || i18n_in(cp,0x2c60,0x2c7f) || i18n_in(cp,0xa722,0xa7ff) || i18n_in(cp,0xab30,0xab6b) || i18n_in(cp,0xfb00,0xfb06) || i18n_in(cp,0xff21,0xff3a) || i18n_in(cp,0xff41,0xff5a) { return SCRIPT_LATIN }
+    // Greek
+    if i18n_in(cp,0x370,0x373) || i18n_in(cp,0x375,0x377) || i18n_in(cp,0x37a,0x37d) || cp == 0x37f || cp == 0x384 || cp == 0x386 || i18n_in(cp,0x388,0x38a) || cp == 0x38c || i18n_in(cp,0x38e,0x3a1) || i18n_in(cp,0x3a3,0x3e1) || i18n_in(cp,0x3f0,0x3ff) || i18n_in(cp,0x1f00,0x1fff) || cp == 0x2126 { return SCRIPT_GREEK }
+    // Cyrillic
+    if i18n_in(cp,0x400,0x482) || i18n_in(cp,0x48a,0x52f) || i18n_in(cp,0x1c80,0x1c88) || cp == 0x1d2b || cp == 0x1d78 || i18n_in(cp,0x2de0,0x2dff) || i18n_in(cp,0xa640,0xa69f) { return SCRIPT_CYRILLIC }
+    // Armenian
+    if i18n_in(cp,0x531,0x58a) || i18n_in(cp,0x58d,0x58f) || i18n_in(cp,0xfb13,0xfb17) { return SCRIPT_ARMENIAN }
+    // Hebrew
+    if i18n_in(cp,0x591,0x5c7) || i18n_in(cp,0x5d0,0x5ea) || i18n_in(cp,0x5ef,0x5f4) || i18n_in(cp,0xfb1d,0xfb36) || i18n_in(cp,0xfb38,0xfb3c) || cp == 0xfb3e || i18n_in(cp,0xfb40,0xfb41) || i18n_in(cp,0xfb43,0xfb44) || i18n_in(cp,0xfb46,0xfb4f) { return SCRIPT_HEBREW }
+    // Arabic (excluding tatweel 0x640 which is Common)
+    if i18n_in(cp,0x600,0x604) || i18n_in(cp,0x606,0x60b) || i18n_in(cp,0x60d,0x61a) || cp == 0x61c || cp == 0x61e || i18n_in(cp,0x620,0x63f) || i18n_in(cp,0x641,0x64a) || i18n_in(cp,0x656,0x66f) || i18n_in(cp,0x671,0x6d5) || i18n_in(cp,0x6d6,0x6dc) || i18n_in(cp,0x6dd,0x6de) || i18n_in(cp,0x6df,0x6e4) || i18n_in(cp,0x6e5,0x6e6) || i18n_in(cp,0x6e7,0x6e8) || cp == 0x6e9 || i18n_in(cp,0x6ea,0x6ed) || i18n_in(cp,0x6ee,0x6ff) || i18n_in(cp,0x750,0x77f) || i18n_in(cp,0x870,0x8ff) || i18n_in(cp,0xfb50,0xfd3d) || i18n_in(cp,0xfd40,0xfdc7) || i18n_in(cp,0xfdf0,0xfdfd) || i18n_in(cp,0xfe70,0xfe74) || i18n_in(cp,0xfe76,0xfefc) { return SCRIPT_ARABIC }
+    // Syriac
+    if i18n_in(cp,0x700,0x74f) || i18n_in(cp,0x860,0x86a) { return SCRIPT_SYRIAC }
+    // Thaana
+    if i18n_in(cp,0x780,0x7b1) { return SCRIPT_THAANA }
+    // Devanagari
+    if i18n_in(cp,0x900,0x950) || i18n_in(cp,0x955,0x963) || i18n_in(cp,0x966,0x97f) || i18n_in(cp,0xa8e0,0xa8ff) { return SCRIPT_DEVANAGARI }
+    // Bengali
+    if i18n_in(cp,0x980,0x9ff) { return SCRIPT_BENGALI }
+    // Gurmukhi
+    if i18n_in(cp,0xa01,0xa76) { return SCRIPT_GURMUKHI }
+    // Gujarati
+    if i18n_in(cp,0xa81,0xaff) { return SCRIPT_GUJARATI }
+    // Oriya
+    if i18n_in(cp,0xb01,0xb77) { return SCRIPT_ORIYA }
+    // Tamil
+    if i18n_in(cp,0xb82,0xbfa) { return SCRIPT_TAMIL }
+    // Telugu
+    if i18n_in(cp,0xc00,0xc7f) { return SCRIPT_TELUGU }
+    // Kannada
+    if i18n_in(cp,0xc80,0xcff) { return SCRIPT_KANNADA }
+    // Malayalam
+    if i18n_in(cp,0xd00,0xd7f) { return SCRIPT_MALAYALAM }
+    // Sinhala
+    if i18n_in(cp,0xd81,0xdf4) || i18n_in(cp,0x111e1,0x111f4) { return SCRIPT_SINHALA }
+    // Thai
+    if i18n_in(cp,0xe01,0xe3a) || i18n_in(cp,0xe40,0xe5b) { return SCRIPT_THAI }
+    // Lao
+    if i18n_in(cp,0xe81,0xedf) { return SCRIPT_LAO }
+    // Tibetan
+    if i18n_in(cp,0xf00,0xfd4) || i18n_in(cp,0xfd9,0xfda) { return SCRIPT_TIBETAN }
+    // Myanmar
+    if i18n_in(cp,0x1000,0x109f) || i18n_in(cp,0xa9e0,0xa9fe) || i18n_in(cp,0xaa60,0xaa7f) { return SCRIPT_MYANMAR }
+    // Georgian
+    if i18n_in(cp,0x10a0,0x10fa) || i18n_in(cp,0x10fc,0x10ff) || i18n_in(cp,0x1c90,0x1cbf) || i18n_in(cp,0x2d00,0x2d2f) { return SCRIPT_GEORGIAN }
+    // Hangul
+    if i18n_in(cp,0x1100,0x11ff) || i18n_in(cp,0x3131,0x318e) || i18n_in(cp,0xa960,0xa97c) || i18n_in(cp,0xac00,0xd7a3) || i18n_in(cp,0xd7b0,0xd7fb) || i18n_in(cp,0xffa0,0xffdc) { return SCRIPT_HANGUL }
+    // Ethiopic
+    if i18n_in(cp,0x1200,0x1399) || i18n_in(cp,0x2d80,0x2dde) || i18n_in(cp,0xab01,0xab2e) { return SCRIPT_ETHIOPIC }
+    // Khmer
+    if i18n_in(cp,0x1780,0x17ff) || i18n_in(cp,0x19e0,0x19ff) { return SCRIPT_KHMER }
+    // Hiragana
+    if i18n_in(cp,0x3041,0x3096) || i18n_in(cp,0x309d,0x309f) || i18n_in(cp,0x1b001,0x1b11f) || i18n_in(cp,0x1b150,0x1b152) { return SCRIPT_HIRAGANA }
+    // Katakana
+    if i18n_in(cp,0x30a1,0x30fa) || i18n_in(cp,0x30fd,0x30ff) || i18n_in(cp,0x31f0,0x31ff) || i18n_in(cp,0xff66,0xff6f) || i18n_in(cp,0xff71,0xff9d) || i18n_in(cp,0x1b164,0x1b167) { return SCRIPT_KATAKANA }
+    // Han
+    if i18n_in(cp,0x2e80,0x2eff) || i18n_in(cp,0x2f00,0x2fdf) || cp == 0x3005 || cp == 0x3007 || i18n_in(cp,0x3021,0x3029) || i18n_in(cp,0x3038,0x303b) || i18n_in(cp,0x3400,0x4dbf) || i18n_in(cp,0x4e00,0x9fff) || i18n_in(cp,0xf900,0xfaff) || i18n_in(cp,0x20000,0x2ebef) || i18n_in(cp,0x30000,0x323af) { return SCRIPT_HAN }
+    return SCRIPT_COMMON
+}
+
+func ScriptOpenTypeTag(script: i32) -> u32 {
+    return match script {
+SCRIPT_LATIN=>0x6c61746e,
+SCRIPT_GREEK=>0x6772656b,
+SCRIPT_CYRILLIC=>0x6379726c,
+SCRIPT_ARMENIAN=>0x61726d6e,
+SCRIPT_HEBREW=>0x68656272,
+SCRIPT_ARABIC=>0x61726162,
+SCRIPT_SYRIAC=>0x73797263,
+SCRIPT_THAANA=>0x74686161,
+SCRIPT_DEVANAGARI=>0x64657632,
+SCRIPT_BENGALI=>0x626e6732,
+SCRIPT_GURMUKHI=>0x67757232,
+SCRIPT_GUJARATI=>0x676a7232,
+SCRIPT_ORIYA=>0x6f727932,
+SCRIPT_TAMIL=>0x746d6c32,
+SCRIPT_TELUGU=>0x74656c32,
+SCRIPT_KANNADA=>0x6b6e6432,
+SCRIPT_MALAYALAM=>0x6d6c6d32,
+SCRIPT_SINHALA=>0x73696e68,
+SCRIPT_THAI=>0x74686169,
+SCRIPT_LAO=>0x6c616f20,
+SCRIPT_TIBETAN=>0x74696274,
+SCRIPT_MYANMAR=>0x6d796d32,
+SCRIPT_GEORGIAN=>0x67656f72,
+SCRIPT_HANGUL=>0x68616e67,
+SCRIPT_ETHIOPIC=>0x65746869,
+SCRIPT_KHMER=>0x6b686d72,
+SCRIPT_HAN=>0x68616e69,
+SCRIPT_HIRAGANA=>0x6b616e61,
+SCRIPT_KATAKANA=>0x6b616e61,
+_=>0x44464c54,
+}
+}
+
+func SegmentScripts(text: []u8, mut out: []mut ScriptRun) -> usize {
+    if text.len == 0 || out.len == 0 { return 0 }
+    var stk_cp: [64]u32
+    var stk_script: [64]i32
+    var stk_top: usize = 0
+
+    var last_strong: i32 = SCRIPT_COMMON
+    var count: usize = 0
+    var pos: usize = 0
+
+    while pos < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        if r.size == 0 {
+            break
+        }
+        let next_pos: usize = pos + r.size
+        let raw_script: i32 = CodepointScript(r.cp)
+        var resolved: i32 = raw_script
+
+        if raw_script == SCRIPT_COMMON || raw_script == SCRIPT_INHERITED {
+            if i18n_is_open_bracket(r.cp) {
+                resolved = last_strong
+                if stk_top < 64 {
+                    stk_cp[stk_top] = r.cp
+                    stk_script[stk_top] = resolved
+                    stk_top += 1
+                }
+            } else if i18n_is_close_bracket(r.cp) {
+                var matched: bool = false
+                var found_idx: usize = 0
+                var k: usize = stk_top
+                while k > 0 {
+                    k -= 1
+                    if i18n_open_bracket_match(stk_cp[k], r.cp) {
+                        matched = true
+                        found_idx = k
+                        break
+                    }
+                }
+                if matched {
+                    resolved = stk_script[found_idx]
+                    stk_top = found_idx
+                } else {
+                    resolved = last_strong
+                }
+            } else {
+                resolved = last_strong
+            }
+        } else {
+            // Concrete script: backfill any leading unresolved Common runs and open brackets.
+            if last_strong == SCRIPT_COMMON {
+                for j in 0..count {
+                    if out[j].script == SCRIPT_COMMON || out[j].script == SCRIPT_INHERITED {
+                        out[j].script = raw_script
+                    }
+                }
+                for s in 0..stk_top {
+                    if stk_script[s] == SCRIPT_COMMON || stk_script[s] == SCRIPT_INHERITED {
+                        stk_script[s] = raw_script
+                    }
+                }
+                // Collapse any leading runs merged by backfill.
+                if count > 1 {
+                    var write_i: usize = 1
+                    for read_i in 1..count {
+                        if out[read_i].script == out[write_i - 1].script {
+                            out[write_i - 1].byte_end = out[read_i].byte_end
+                        } else {
+                            out[write_i] = out[read_i]
+                            write_i += 1
+                        }
+                    }
+                    count = write_i
+                }
+            }
+            last_strong = raw_script
+            resolved = raw_script
+        }
+
+        if count > 0 && out[count - 1].script == resolved {
+            out[count - 1].byte_end = next_pos
+        } else if count < out.len {
+            out[count] = ScriptRun.{ byte_start: pos, byte_end: next_pos, script: resolved }
+            count += 1
+        } else {
+            // Caller buffer full: stop appending additional runs.
+            break
+        }
+        pos = next_pos
+    }
+    return count
+}
+
+// 3. UAX #29 Grapheme Cluster Segmentation & East Asian Width
+struct GraphemeCluster {
+    byte_start: usize,
+    byte_end: usize,
+    rune_count: usize,
+}
+
+func IsCombiningMark(cp: u32) -> bool {
+    // Combining Diacritical Marks, Cyrillic, Hebrew, Arabic
+    if i18n_in(cp,0x300,0x36f) || i18n_in(cp,0x483,0x489) || i18n_in(cp,0x591,0x5bd) || cp == 0x5bf || i18n_in(cp,0x5c1,0x5c2) || i18n_in(cp,0x5c4,0x5c5) || cp == 0x5c7 || i18n_in(cp,0x610,0x61a) || i18n_in(cp,0x64b,0x65f) || cp == 0x670 || i18n_in(cp,0x6d6,0x6dc) || i18n_in(cp,0x6df,0x6e4) || i18n_in(cp,0x6e7,0x6e8) || i18n_in(cp,0x6ea,0x6ed) { return true }
+    // Devanagari & Indic vowel signs / nukta / virama / anusvara
+    if i18n_in(cp,0x900,0x903) || i18n_in(cp,0x93a,0x94f) || i18n_in(cp,0x951,0x957) || i18n_in(cp,0x962,0x963) || i18n_in(cp,0x981,0x983) || cp == 0x9bc || i18n_in(cp,0x9be,0x9c4) || i18n_in(cp,0x9c7,0x9c8) || i18n_in(cp,0x9cb,0x9cd) || cp == 0x9d7 || i18n_in(cp,0x9e2,0x9e3) || i18n_in(cp,0xa01,0xa03) || cp == 0xa3c || i18n_in(cp,0xa3e,0xa4d) || i18n_in(cp,0xa70,0xa71) || i18n_in(cp,0xa81,0xa83) || cp == 0xabc || i18n_in(cp,0xabe,0xacd) || i18n_in(cp,0xb01,0xb03) || cp == 0xb3c || i18n_in(cp,0xb3e,0xb4d) || i18n_in(cp,0xb82,0xb83) || i18n_in(cp,0xbbe,0xbcd) || cp == 0xbd7 || i18n_in(cp,0xc00,0xc04) || i18n_in(cp,0xc3e,0xc56) || i18n_in(cp,0xc81,0xc83) || cp == 0xcbc || i18n_in(cp,0xcbe,0xccd) || i18n_in(cp,0xd00,0xd03) || i18n_in(cp,0xd3b,0xd4d) || cp == 0xd57 || i18n_in(cp,0xd81,0xd83) || i18n_in(cp,0xdca,0xddf) { return true }
+    // Thai, Lao, Tibetan, Myanmar, Khmer marks
+    if cp == 0xe31 || i18n_in(cp,0xe34,0xe3a) || i18n_in(cp,0xe47,0xe4e) || cp == 0xeb1 || i18n_in(cp,0xeb4,0xebc) || i18n_in(cp,0xec8,0xecd) || i18n_in(cp,0xf18,0xf19) || cp == 0xf35 || cp == 0xf37 || cp == 0xf39 || i18n_in(cp,0xf3e,0xf3f) || i18n_in(cp,0xf71,0xf84) || i18n_in(cp,0xf86,0xf87) || i18n_in(cp,0xf8d,0xf97) || i18n_in(cp,0xf99,0xfbc) || cp == 0xfc6 || i18n_in(cp,0x102b,0x103e) || i18n_in(cp,0x17b4,0x17d3) || cp == 0x17dd { return true }
+    // Extended combining marks, kana voice marks, variation selectors, skin tones, IVS
+    if i18n_in(cp,0x1ab0,0x1aff) || i18n_in(cp,0x1dc0,0x1dff) || i18n_in(cp,0x20d0,0x20ff) || i18n_in(cp,0x3099,0x309a) || i18n_in(cp,0xfe00,0xfe0f) || i18n_in(cp,0xfe20,0xfe2f) || i18n_in(cp,0x1f3fb,0x1f3ff) || i18n_in(cp,0xe0100,0xe01ef) { return true }
+    return false
+}
+
+func IsZeroWidthCodepoint(cp: u32) -> bool {
+    return cp == 0xad || cp == 0x34f || cp == 0x61c || i18n_in(cp,0x200b,0x200f) || i18n_in(cp,0x202a,0x202e) || i18n_in(cp,0x2060,0x206f) || cp == 0xfeff
+}
+
+func IsIdeographicBreakable(cp: u32) -> bool {
+    // CJK Unified Ideographs, Extensions, Compatibility, Radicals
+    if i18n_in(cp,0x2e80,0x2fdf) || i18n_in(cp,0x3400,0x4dbf) || i18n_in(cp,0x4e00,0x9fff) || i18n_in(cp,0xf900,0xfaff) || i18n_in(cp,0x20000,0x2ebef) || i18n_in(cp,0x30000,0x323af) { return true }
+    // Hiragana, Katakana, Bopomofo, Hangul Syllables & Jamo, Fullwidth
+    if i18n_in(cp,0x1100,0x11ff) || i18n_in(cp,0x3040,0x30ff) || i18n_in(cp,0x3100,0x318f) || i18n_in(cp,0x31a0,0x31bf) || i18n_in(cp,0x31f0,0x31ff) || i18n_in(cp,0xac00,0xd7a3) || i18n_in(cp,0xff01,0xff60) || i18n_in(cp,0xffe0,0xffe6) { return true }
+    return false
+}
+
+func EastAsianWidth(cp: u32) -> i32 {
+    // 2 = Wide / Fullwidth
+    if i18n_in(cp,0x1100,0x115f) || cp == 0x231a || cp == 0x231b || i18n_in(cp,0x2329,0x232a) || i18n_in(cp,0x23e9,0x23ec) || cp == 0x23f0 || cp == 0x23f3 || i18n_in(cp,0x25fd,0x25fe) || i18n_in(cp,0x2614,0x2615) || i18n_in(cp,0x2648,0x2653) || cp == 0x267f || cp == 0x2693 || cp == 0x26a1 || i18n_in(cp,0x26aa,0x26ab) || i18n_in(cp,0x26bd,0x26be) || i18n_in(cp,0x26c4,0x26c5) || cp == 0x26ce || cp == 0x26d4 || cp == 0x26ea || i18n_in(cp,0x26f2,0x26f3) || cp == 0x26f5 || cp == 0x26fa || cp == 0x26fd || cp == 0x2705 || i18n_in(cp,0x270a,0x270b) || cp == 0x2728 || cp == 0x274c || cp == 0x274e || i18n_in(cp,0x2753,0x2755) || cp == 0x2757 || i18n_in(cp,0x2795,0x2797) || cp == 0x27b0 || cp == 0x27bf || i18n_in(cp,0x2b1b,0x2b1c) || cp == 0x2b50 || cp == 0x2b55 || i18n_in(cp,0x2e80,0x303e) || i18n_in(cp,0x3041,0x33ff) || i18n_in(cp,0x3400,0x4dbf) || i18n_in(cp,0x4e00,0x9fff) || i18n_in(cp,0xa960,0xa97c) || i18n_in(cp,0xac00,0xd7a3) || i18n_in(cp,0xf900,0xfaff) || i18n_in(cp,0xfe10,0xfe19) || i18n_in(cp,0xfe30,0xfe6b) || i18n_in(cp,0xff01,0xff60) || i18n_in(cp,0xffe0,0xffe6) || i18n_in(cp,0x1f1e6,0x1f1ff) || i18n_in(cp,0x1f300,0x1f64f) || i18n_in(cp,0x1f680,0x1f6ff) || i18n_in(cp,0x1f900,0x1faff) || i18n_in(cp,0x20000,0x2fffd) || i18n_in(cp,0x30000,0x3fffd) { return 2 }
+    // 1 = Ambiguous
+    if cp == 0xa1 || cp == 0xa4 || i18n_in(cp,0xa7,0xa8) || cp == 0xaa || cp == 0xad || cp == 0xae || i18n_in(cp,0xb0,0xb4) || i18n_in(cp,0xb6,0xba) || i18n_in(cp,0xbc,0xbf) || cp == 0xc6 || cp == 0xd0 || i18n_in(cp,0xd7,0xd8) || i18n_in(cp,0xde,0xe1) || cp == 0xe6 || i18n_in(cp,0xe8,0xea) || i18n_in(cp,0xec,0xed) || cp == 0xf0 || i18n_in(cp,0xf2,0xf3) || i18n_in(cp,0xf7,0xfa) || cp == 0xfc || cp == 0xfe || i18n_in(cp,0x391,0x3a1) || i18n_in(cp,0x3a3,0x3a9) || i18n_in(cp,0x3b1,0x3c1) || i18n_in(cp,0x3c3,0x3c9) || cp == 0x401 || i18n_in(cp,0x410,0x44f) || cp == 0x451 || cp == 0x2010 || i18n_in(cp,0x2013,0x2016) || i18n_in(cp,0x2018,0x2019) || i18n_in(cp,0x201c,0x201d) || i18n_in(cp,0x2020,0x2022) || i18n_in(cp,0x2024,0x2027) || cp == 0x2030 || i18n_in(cp,0x2032,0x2033) || cp == 0x2035 || cp == 0x203b || cp == 0x203e || cp == 0x20ac || i18n_in(cp,0x2190,0x2199) || i18n_in(cp,0x2460,0x24ff) || i18n_in(cp,0x2500,0x25ff) || i18n_in(cp,0x2600,0x26ff) || i18n_in(cp,0xe000,0xf8ff) || cp == 0xfffd { return 1 }
+    return 0
+}
+
+// Grapheme break properties (internal)
+func i18n_gbp(cp: u32) -> i32 {
+    if cp == 0xd { return 1 } // CR
+    if cp == 0xa { return 2 } // LF
+    if cp == 0x200d { return 5 } // ZWJ
+    if i18n_in(cp,0x1f1e6,0x1f1ff) { return 6 } // Regional_Indicator
+    if i18n_in(cp,0x600,0x605) || cp == 0x6dd || cp == 0x70f || i18n_in(cp,0x890,0x891) || cp == 0x8e2 || cp == 0xd4e || cp == 0x110bd || cp == 0x110cd { return 7 } // Prepend
+    if cp <= 0x1f || i18n_in(cp,0x7f,0x9f) || cp == 0xad || cp == 0x61c || cp == 0x180e || cp == 0x200b || i18n_in(cp,0x200e,0x200f) || i18n_in(cp,0x2028,0x202e) || i18n_in(cp,0x2060,0x206f) || cp == 0xfeff { return 3 } // Control
+    if IsCombiningMark(cp) || cp == 0x200c { return 4 } // Extend
+    if i18n_in(cp,0x1100,0x115f) || i18n_in(cp,0xa960,0xa97c) { return 9 } // L
+    if i18n_in(cp,0x1160,0x11a7) || i18n_in(cp,0xd7b0,0xd7c6) { return 10 } // V
+    if i18n_in(cp,0x11a8,0x11ff) || i18n_in(cp,0xd7cb,0xd7fb) { return 11 } // T
+    if i18n_in(cp,0xac00,0xd7a3) {
+        if ((cp - 0xac00) % 28u32) == 0u32 { return 12 } // LV
+        return 13 // LVT
+    }
+    return 0 // Other
+}
+
+func i18n_grapheme_break(prev_p: i32, next_p: i32, ri_odd: bool) -> bool {
+    // GB3: CR x LF
+    if prev_p == 1 && next_p == 2 { return false }
+    // GB4: (Control | CR | LF) /
+    if prev_p == 1 || prev_p == 2 || prev_p == 3 { return true }
+    // GB5: / (Control | CR | LF)
+    if next_p == 1 || next_p == 2 || next_p == 3 { return true }
+    // GB6: L x (L | V | LV | LVT)
+    if prev_p == 9 && (next_p == 9 || next_p == 10 || next_p == 12 || next_p == 13) { return false }
+    // GB7: (LV | V) x (V | T)
+    if (prev_p == 12 || prev_p == 10) && (next_p == 10 || next_p == 11) { return false }
+    // GB8: (LVT | T) x T
+    if (prev_p == 13 || prev_p == 11) && next_p == 11 { return false }
+    // GB9: x (Extend | ZWJ)
+    if next_p == 4 || next_p == 5 { return false }
+    // GB9b: Prepend x
+    if prev_p == 7 { return false }
+    // GB11: ZWJ x (non-control/CR/LF)
+    if prev_p == 5 { return false }
+    // GB12/13: odd RI x RI
+    if prev_p == 6 && next_p == 6 && ri_odd { return false }
+    // GB999: default break
+    return true
+}
+
+func NextGraphemeEnd(text: []u8, byte_pos: usize) -> usize {
+    if byte_pos >= text.len { return text.len }
+    let first: Utf8Rune = DecodeUtf8(text, byte_pos)
+    if first.size == 0 { return text.len }
+    var pos: usize = byte_pos + first.size
+    var prev_p: i32 = i18n_gbp(first.cp)
+    var ri_count: usize = 0
+    if prev_p == 6 {
+        ri_count = 1
+    }
+    while pos < text.len {
+        let nxt: Utf8Rune = DecodeUtf8(text, pos)
+        if nxt.size == 0 {
+            break
+        }
+        let next_p: i32 = i18n_gbp(nxt.cp)
+        let ri_odd: bool = (ri_count % 2) == 1
+        if i18n_grapheme_break(prev_p, next_p, ri_odd) {
+            break
+        }
+        if next_p == 6 {
+            ri_count += 1
+        } else if next_p != 4 {
+            ri_count = 0
+        }
+        prev_p = next_p
+        pos += nxt.size
+    }
+    return pos
+}
+
+func PrevGraphemeStart(text: []u8, byte_pos: usize) -> usize {
+    if byte_pos == 0 || text.len == 0 { return 0 }
+    var limit: usize = byte_pos
+    if limit > text.len {
+        limit = text.len
+    }
+    // Walk back to a safe grapheme-boundary anchor so RI pairs stay exact.
+    var anchor: usize = limit
+    while anchor > 0 {
+        anchor -= 1
+        while anchor > 0 && (text[anchor] & 0xC0u8) == 0x80u8 {
+            anchor -= 1
+        }
+        let r: Utf8Rune = DecodeUtf8(text, anchor)
+        let p: i32 = i18n_gbp(r.cp)
+        if p == 0 && r.cp >= 0x20u32 && r.cp < 0x7Fu32 {
+            break
+        }
+    }
+    var cur: usize = anchor
+    var last_start: usize = anchor
+    while cur < limit {
+        last_start = cur
+        let nxt_end: usize = NextGraphemeEnd(text, cur)
+        if nxt_end <= cur {
+            break
+        }
+        cur = nxt_end
+    }
+    return last_start
+}
+
+func SegmentGraphemes(text: []u8, mut out: []mut GraphemeCluster) -> usize {
+    if text.len == 0 || out.len == 0 { return 0 }
+    var count: usize = 0
+    var pos: usize = 0
+    while pos < text.len && count < out.len {
+        let end: usize = NextGraphemeEnd(text, pos)
+        if end <= pos {
+            break
+        }
+        var runes: usize = 0
+        var rp: usize = pos
+        while rp < end {
+            let r: Utf8Rune = DecodeUtf8(text, rp)
+            if r.size == 0 {
+                break
+            }
+            rp += r.size
+            runes += 1
+        }
+        out[count] = GraphemeCluster.{ byte_start: pos, byte_end: end, rune_count: runes }
+        count += 1
+        pos = end
+    }
+    return count
+}
+
+// 4. UAX #9 Bidirectional Algorithm
+struct BidiRun {
+    byte_start: usize,
+    byte_end: usize,
+    level: u8,
+    dir: i32,
+}
+
+struct BidiParagraphResult {
+    base_dir: i32,
+    base_level: u8,
+    run_count: usize,
+    truncated: bool,
+}
+
+func CodepointBidiClass(cp: u32) -> i32 {
+    // Explicit directional marks & isolates (checked before BN/controls)
+    if cp == 0x200e { return BIDI_L }
+    if cp == 0x200f { return BIDI_R }
+    if cp == 0x61c { return BIDI_AL }
+    if cp == 0x2066 { return BIDI_LRI }
+    if cp == 0x2067 { return BIDI_RLI }
+    if cp == 0x2068 { return BIDI_FSI }
+    if cp == 0x2069 { return BIDI_PDI }
+    // Paragraph & segment separators
+    if cp == 0xa || cp == 0xd || i18n_in(cp,0x1c,0x1e) || cp == 0x85 || cp == 0x2029 { return BIDI_B }
+    if cp == 0x9 || cp == 0xb || cp == 0x1f { return BIDI_S }
+    // Whitespace
+    if cp == 0xc || cp == 0x20 || cp == 0x1680 || i18n_in(cp,0x2000,0x200a) || cp == 0x2028 || cp == 0x205f || cp == 0x3000 { return BIDI_WS }
+    // Boundary neutrals
+    if cp <= 0x8 || i18n_in(cp,0xe,0x1b) || i18n_in(cp,0x7f,0x84) || i18n_in(cp,0x86,0x9f) || cp == 0xad || i18n_in(cp,0x200b,0x200d) || i18n_in(cp,0x2060,0x2065) || i18n_in(cp,0x206a,0x206f) || cp == 0xfeff { return BIDI_BN }
+    // Emoji skin tone modifiers are ON in UAX #9 (not NSM)
+    if i18n_in(cp,0x1f3fb,0x1f3ff) { return BIDI_ON }
+    // Non-spacing marks
+    if IsCombiningMark(cp) { return BIDI_NSM }
+    // European numbers
+    if i18n_in(cp,0x30,0x39) || i18n_in(cp,0x6f0,0x6f9) || i18n_in(cp,0xff10,0xff19) || cp == 0xb2 || cp == 0xb3 || cp == 0xb9 { return BIDI_EN }
+    // Arabic numbers
+    if i18n_in(cp,0x600,0x605) || i18n_in(cp,0x660,0x669) || i18n_in(cp,0x66b,0x66c) || cp == 0x6dd || i18n_in(cp,0x890,0x891) || cp == 0x8e2 { return BIDI_AN }
+    // European separators
+    if cp == 0x2b || cp == 0x2d || i18n_in(cp,0x207a,0x207b) || i18n_in(cp,0x208a,0x208b) || cp == 0x2212 || cp == 0xfb29 || cp == 0xff0b || cp == 0xff0d { return BIDI_ES }
+    // European terminators
+    if cp == 0x23 || cp == 0x24 || cp == 0x25 || i18n_in(cp,0xa2,0xa5) || cp == 0xb0 || cp == 0xb1 || cp == 0x58f || i18n_in(cp,0x609,0x60a) || cp == 0x66a || i18n_in(cp,0x9f2,0x9f3) || cp == 0xe3f || i18n_in(cp,0x2030,0x2034) || i18n_in(cp,0x20a0,0x20cf) || cp == 0x212e || cp == 0x2213 || i18n_in(cp,0xff03,0xff05) || i18n_in(cp,0xffe0,0xffe1) || i18n_in(cp,0xffe5,0xffe6) { return BIDI_ET }
+    // Common separators
+    if cp == 0x2c || cp == 0x2e || cp == 0x2f || cp == 0x3a || cp == 0xa0 || cp == 0x60c || cp == 0x202f || cp == 0x2044 || cp == 0xfe50 || cp == 0xfe52 || cp == 0xfe55 || cp == 0xff0c || cp == 0xff0e || cp == 0xff0f || cp == 0xff1a { return BIDI_CS }
+    // Hebrew, N'Ko, Samaritan, Mandaic, RTL Presentation Forms -> R
+    if i18n_in(cp,0x590,0x5ff) || i18n_in(cp,0x7c0,0x85f) || i18n_in(cp,0xfb1d,0xfb4f) || i18n_in(cp,0x10800,0x10fff) || i18n_in(cp,0x1e800,0x1efff) { return BIDI_R }
+    // Arabic, Syriac, Thaana, Arabic Presentation Forms -> AL
+    if cp == 0x608 || cp == 0x60b || cp == 0x60d || i18n_in(cp,0x61b,0x64a) || i18n_in(cp,0x66d,0x66f) || i18n_in(cp,0x671,0x6d5) || i18n_in(cp,0x6e5,0x6e6) || i18n_in(cp,0x6ee,0x6ef) || i18n_in(cp,0x6fa,0x7bf) || i18n_in(cp,0x860,0x8df) || i18n_in(cp,0xfb50,0xfd3d) || i18n_in(cp,0xfd40,0xfdcf) || i18n_in(cp,0xfdf0,0xfdfc) || i18n_in(cp,0xfe70,0xfefc) || i18n_in(cp,0x1ee00,0x1eeff) { return BIDI_AL }
+    // Other neutrals (punctuation, brackets, symbols, emoji)
+    if i18n_in(cp,0x21,0x22) || i18n_in(cp,0x26,0x2a) || i18n_in(cp,0x3b,0x40) || i18n_in(cp,0x5b,0x60) || i18n_in(cp,0x7b,0x7e) || cp == 0xab || cp == 0xbb || i18n_in(cp,0x2010,0x2027) || i18n_in(cp,0x2035,0x205e) || i18n_in(cp,0x2190,0x2bff) || i18n_in(cp,0x3001,0x3003) || i18n_in(cp,0x3008,0x3020) || i18n_in(cp,0x1f1e6,0x1f1ff) || i18n_in(cp,0x1f300,0x1faff) || i18n_in(cp,0xff01,0xff02) || i18n_in(cp,0xff06,0xff0a) || i18n_in(cp,0xff1b,0xff20) || i18n_in(cp,0xff3b,0xff40) || i18n_in(cp,0xff5b,0xff65) || cp == 0xfffd { return BIDI_ON }
+    return BIDI_L
+}
+
+func BidiMirrorCodepoint(cp: u32) -> u32 {
+    return match cp {
+0x0028=>0x0029,
+0x0029=>0x0028,
+0x003c=>0x003e,
+0x003e=>0x003c,
+0x005b=>0x005d,
+0x005d=>0x005b,
+0x007b=>0x007d,
+0x007d=>0x007b,
+0x00ab=>0x00bb,
+0x00bb=>0x00ab,
+0x2039=>0x203a,
+0x203a=>0x2039,
+0x2045=>0x2046,
+0x2046=>0x2045,
+0x2208=>0x220b,
+0x220b=>0x2208,
+0x2264=>0x2265,
+0x2265=>0x2264,
+0x226a=>0x226b,
+0x226b=>0x226a,
+0x2282=>0x2283,
+0x2283=>0x2282,
+0x2286=>0x2287,
+0x2287=>0x2286,
+0x2308=>0x2309,
+0x2309=>0x2308,
+0x230a=>0x230b,
+0x230b=>0x230a,
+0x2329=>0x232a,
+0x232a=>0x2329,
+0x27e8=>0x27e9,
+0x27e9=>0x27e8,
+0x27ea=>0x27eb,
+0x27eb=>0x27ea,
+0x3008=>0x3009,
+0x3009=>0x3008,
+0x300a=>0x300b,
+0x300b=>0x300a,
+0x300c=>0x300d,
+0x300d=>0x300c,
+0x300e=>0x300f,
+0x300f=>0x300e,
+0x3010=>0x3011,
+0x3011=>0x3010,
+0x3014=>0x3015,
+0x3015=>0x3014,
+0x3016=>0x3017,
+0x3017=>0x3016,
+0xff08=>0xff09,
+0xff09=>0xff08,
+0xff1c=>0xff1e,
+0xff1e=>0xff1c,
+0xff3b=>0xff3d,
+0xff3d=>0xff3b,
+0xff5b=>0xff5d,
+0xff5d=>0xff5b,
+_=>cp,
+}
+}
+
+// UAX #9 P2/P3: first strong L/R/AL at current isolate scope.
+func i18n_bidi_first_strong(text: []u8, start: usize, stop_at_pdi: bool) -> i32 {
+    var pos: usize = start
+    var depth: usize = 0
+    while pos < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        if r.size == 0 {
+            break
+        }
+        let c: i32 = CodepointBidiClass(r.cp)
+        if c == BIDI_LRI || c == BIDI_RLI || c == BIDI_FSI {
+            depth += 1
+        } else if c == BIDI_PDI {
+            if depth == 0 {
+                if stop_at_pdi { return DIR_LTR }
+            } else {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == BIDI_L { return DIR_LTR }
+            if c == BIDI_R || c == BIDI_AL { return DIR_RTL }
+            if c == BIDI_B && stop_at_pdi { return DIR_LTR }
+        }
+        pos += r.size
+    }
+    return DIR_LTR
+}
+
+func i18n_bidi_embedding_dir(level: u8) -> i32 {
+    if (level & 1u8) == 0u8 { return BIDI_L }
+    return BIDI_R
+}
+
+func i18n_bidi_next_even(level: u8) -> u8 {
+    return (level + 2u8) & 0xFEu8
+}
+
+func i18n_bidi_next_odd(level: u8) -> u8 {
+    return (level + 1u8) | 1u8
+}
+
+func i18n_bidi_is_neutral_or_isolate(c: i32) -> bool {
+    return c == BIDI_B || c == BIDI_S || c == BIDI_WS || c == BIDI_ON ||
+           c == BIDI_BN || c == BIDI_LRI || c == BIDI_RLI ||
+           c == BIDI_FSI || c == BIDI_PDI
+}
+
+func ResolveBidiParagraph(text: []u8, base_dir: i32, mut runs_out: []mut BidiRun) -> BidiParagraphResult {
+    var resolved_dir: i32 = base_dir
+    if resolved_dir != DIR_LTR && resolved_dir != DIR_RTL {
+        resolved_dir = i18n_bidi_first_strong(text, 0, false)
+    }
+    var base_level: u8 = 0u8
+    if resolved_dir == DIR_RTL {
+        base_level = 1u8
+    }
+    if text.len == 0 || runs_out.len == 0 {
+        return BidiParagraphResult.{
+            base_dir: resolved_dir,
+            base_level: base_level,
+            run_count: 0,
+            truncated: text.len > 0 && runs_out.len == 0,
+        }
+    }
+
+    // Pass 1: tokenize into runs_out, storing raw bidi class temporarily in `.dir`.
+    // Keep isolate stack capped at 16 (tiny stack frame for 32 KiB fibers).
+    var iso_stk: [16]u8
+    var iso_top: usize = 0
+    var overflow_iso: usize = 0
+    var cur_level: u8 = base_level
+    var count: usize = 0
+    var truncated: bool = false
+    var pos: usize = 0
+
+    while pos < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        if r.size == 0 {
+            break
+        }
+        let next_pos: usize = pos + r.size
+        let c: i32 = CodepointBidiClass(r.cp)
+        var tok_level: u8 = cur_level
+
+        if c == BIDI_LRI || c == BIDI_RLI || c == BIDI_FSI {
+            if iso_top < 16 {
+                iso_stk[iso_top] = cur_level
+                iso_top += 1
+                if c == BIDI_LRI {
+                    cur_level = i18n_bidi_next_even(cur_level)
+                } else if c == BIDI_RLI {
+                    cur_level = i18n_bidi_next_odd(cur_level)
+                } else {
+                    let iso_dir: i32 = i18n_bidi_first_strong(text, next_pos, true)
+                    if iso_dir == DIR_RTL {
+                        cur_level = i18n_bidi_next_odd(cur_level)
+                    } else {
+                        cur_level = i18n_bidi_next_even(cur_level)
+                    }
+                }
+            } else {
+                overflow_iso += 1
+            }
+        } else if c == BIDI_PDI {
+            if overflow_iso > 0 {
+                overflow_iso -= 1
+            } else if iso_top > 0 {
+                iso_top -= 1
+                cur_level = iso_stk[iso_top]
+            }
+            tok_level = cur_level
+        }
+
+        // Keep ES, CS, and isolate controls uncoalesced so W4 checks single separators.
+        let can_coalesce: bool = c != BIDI_ES && c != BIDI_CS &&
+                                 c != BIDI_LRI && c != BIDI_RLI &&
+                                 c != BIDI_FSI && c != BIDI_PDI
+        if can_coalesce && count > 0 &&
+           runs_out[count - 1].level == tok_level &&
+           runs_out[count - 1].dir == c {
+            runs_out[count - 1].byte_end = next_pos
+        } else if count < runs_out.len {
+            runs_out[count] = BidiRun.{ byte_start: pos, byte_end: next_pos, level: tok_level, dir: c }
+            count += 1
+        } else {
+            truncated = true
+            break
+        }
+        pos = next_pos
+    }
+
+    let sos: i32 = i18n_bidi_embedding_dir(base_level)
+
+    // Pass 2: W1 - W3
+    var prev_lvl_w2: u8 = base_level
+    var prev_w1: i32 = sos
+    var last_strong_w2: i32 = sos
+    for i in 0..count {
+        let lvl_i: u8 = runs_out[i].level
+        if lvl_i != prev_lvl_w2 {
+            prev_lvl_w2 = lvl_i
+            let emb_w2: i32 = i18n_bidi_embedding_dir(lvl_i)
+            prev_w1 = emb_w2
+            last_strong_w2 = emb_w2
+        }
+        let c: i32 = runs_out[i].dir
+        if c == BIDI_LRI || c == BIDI_RLI || c == BIDI_FSI || c == BIDI_PDI {
+            prev_w1 = BIDI_ON
+            last_strong_w2 = i18n_bidi_embedding_dir(lvl_i)
+            continue
+        }
+        if c == BIDI_NSM {
+            runs_out[i].dir = prev_w1
+        } else if c != BIDI_BN {
+            prev_w1 = c
+        }
+        let wc: i32 = runs_out[i].dir
+        if wc == BIDI_L || wc == BIDI_R {
+            last_strong_w2 = wc
+        } else if wc == BIDI_AL {
+            last_strong_w2 = BIDI_AL
+            runs_out[i].dir = BIDI_R // W3
+        } else if wc == BIDI_EN && last_strong_w2 == BIDI_AL {
+            runs_out[i].dir = BIDI_AN // W2
+        }
+    }
+
+    // Pass 3: W4 (single ES between EN..EN, single CS between EN..EN or AN..AN)
+    if count >= 3 {
+        for i in 1..(count - 1) {
+            let c: i32 = runs_out[i].dir
+            if c == BIDI_ES {
+                if runs_out[i - 1].dir == BIDI_EN && runs_out[i + 1].dir == BIDI_EN {
+                    runs_out[i].dir = BIDI_EN
+                }
+            } else if c == BIDI_CS {
+                if runs_out[i - 1].dir == BIDI_EN && runs_out[i + 1].dir == BIDI_EN {
+                    runs_out[i].dir = BIDI_EN
+                } else if runs_out[i - 1].dir == BIDI_AN && runs_out[i + 1].dir == BIDI_AN {
+                    runs_out[i].dir = BIDI_AN
+                }
+            }
+        }
+    }
+
+    // Pass 4: W5 (ET sequences adjacent to EN -> EN) & W6 (remaining ES/ET/CS -> ON)
+    var idx_w5: usize = 0
+    while idx_w5 < count {
+        if runs_out[idx_w5].dir == BIDI_ET {
+            var end_w5: usize = idx_w5 + 1
+            while end_w5 < count && runs_out[end_w5].dir == BIDI_ET {
+                end_w5 += 1
+            }
+            let before_en: bool = idx_w5 > 0 && runs_out[idx_w5 - 1].dir == BIDI_EN
+            let after_en: bool = end_w5 < count && runs_out[end_w5].dir == BIDI_EN
+            if before_en || after_en {
+                for j in idx_w5..end_w5 {
+                    runs_out[j].dir = BIDI_EN
+                }
+            } else {
+                for j in idx_w5..end_w5 {
+                    runs_out[j].dir = BIDI_ON
+                }
+            }
+            idx_w5 = end_w5
+        } else {
+            if runs_out[idx_w5].dir == BIDI_ES || runs_out[idx_w5].dir == BIDI_CS {
+                runs_out[idx_w5].dir = BIDI_ON
+            }
+            idx_w5 += 1
+        }
+    }
+
+    // Pass 5: W7 (EN -> L if previous strong is L)
+    var prev_lvl_w7: u8 = base_level
+    var last_strong_w7: i32 = sos
+    for i in 0..count {
+        let lvl_7: u8 = runs_out[i].level
+        if lvl_7 != prev_lvl_w7 {
+            prev_lvl_w7 = lvl_7
+            last_strong_w7 = i18n_bidi_embedding_dir(lvl_7)
+        }
+        let c: i32 = runs_out[i].dir
+        if c == BIDI_LRI || c == BIDI_RLI || c == BIDI_FSI || c == BIDI_PDI {
+            last_strong_w7 = i18n_bidi_embedding_dir(lvl_7)
+            continue
+        }
+        if c == BIDI_L || c == BIDI_R {
+            last_strong_w7 = c
+        } else if c == BIDI_EN && last_strong_w7 == BIDI_L {
+            runs_out[i].dir = BIDI_L
+        }
+    }
+
+    // Pass 6: N1 & N2 (neutral resolution)
+    var ni: usize = 0
+    while ni < count {
+        if i18n_bidi_is_neutral_or_isolate(runs_out[ni].dir) {
+            let run_lvl: u8 = runs_out[ni].level
+            var nj: usize = ni + 1
+            while nj < count &&
+                  i18n_bidi_is_neutral_or_isolate(runs_out[nj].dir) &&
+                  runs_out[nj].level == run_lvl {
+                nj += 1
+            }
+            var prev_s: i32 = i18n_bidi_embedding_dir(run_lvl)
+            if ni > 0 && runs_out[ni - 1].level == run_lvl {
+                let pc: i32 = runs_out[ni - 1].dir
+                if pc == BIDI_L {
+                    prev_s = BIDI_L
+                } else if pc == BIDI_R || pc == BIDI_EN || pc == BIDI_AN {
+                    prev_s = BIDI_R
+                }
+            }
+            var next_s: i32 = i18n_bidi_embedding_dir(run_lvl)
+            if nj < count && runs_out[nj].level == run_lvl {
+                let nc: i32 = runs_out[nj].dir
+                if nc == BIDI_L {
+                    next_s = BIDI_L
+                } else if nc == BIDI_R || nc == BIDI_EN || nc == BIDI_AN {
+                    next_s = BIDI_R
+                }
+            }
+            var fill: i32 = i18n_bidi_embedding_dir(run_lvl)
+            if prev_s == next_s {
+                fill = prev_s
+            }
+            for k in ni..nj {
+                runs_out[k].dir = fill
+            }
+            ni = nj
+        } else {
+            ni += 1
+        }
+    }
+
+    // Pass 7: I1 & I2 (implicit levels) and finalize DIR_LTR / DIR_RTL
+    for i in 0..count {
+        var lvl: u8 = runs_out[i].level
+        let c: i32 = runs_out[i].dir
+        if (lvl & 1u8) == 0u8 {
+            // I1: even level
+            if c == BIDI_R {
+                lvl += 1u8
+            } else if c == BIDI_AN || c == BIDI_EN {
+                lvl += 2u8
+            }
+        } else {
+            // I2: odd level
+            if c == BIDI_L || c == BIDI_EN || c == BIDI_AN {
+                lvl += 1u8
+            }
+        }
+        runs_out[i].level = lvl
+        if (lvl & 1u8) == 0u8 {
+            runs_out[i].dir = DIR_LTR
+        } else {
+            runs_out[i].dir = DIR_RTL
+        }
+    }
+
+    // Pass 8: coalesce adjacent runs with identical embedding level.
+    var out_count: usize = 0
+    for i in 0..count {
+        if out_count > 0 && runs_out[out_count - 1].level == runs_out[i].level {
+            runs_out[out_count - 1].byte_end = runs_out[i].byte_end
+        } else {
+            runs_out[out_count] = runs_out[i]
+            out_count += 1
+        }
+    }
+
+    return BidiParagraphResult.{
+        base_dir: resolved_dir,
+        base_level: base_level,
+        run_count: out_count,
+        truncated: truncated,
+    }
+}
+
+func ReorderBidiRunsVisual(runs: []BidiRun, run_count: usize, mut order_out: []mut usize) -> usize {
+    var n: usize = run_count
+    if n > runs.len {
+        n = runs.len
+    }
+    if n > order_out.len {
+        n = order_out.len
+    }
+    if n == 0 { return 0 }
+    var max_level: u8 = 0u8
+    var min_odd: u8 = 255u8
+    for i in 0..n {
+        order_out[i] = i
+        let lvl: u8 = runs[i].level
+        if lvl > max_level {
+            max_level = lvl
+        }
+        if (lvl & 1u8) == 1u8 && lvl < min_odd {
+            min_odd = lvl
+        }
+    }
+    if min_odd == 255u8 { return n }
+    // UAX #9 L2: reverse contiguous runs >= level from max_level down to min_odd.
+    var level: i32 = max_level as i32
+    let stop: i32 = min_odd as i32
+    while level >= stop {
+        var i: usize = 0
+        while i < n {
+            if (runs[order_out[i]].level as i32) >= level {
+                var j: usize = i + 1
+                while j < n && (runs[order_out[j]].level as i32) >= level {
+                    j += 1
+                }
+                var lo: usize = i
+                var hi: usize = j - 1
+                while lo < hi {
+                    let tmp: usize = order_out[lo]
+                    order_out[lo] = order_out[hi]
+                    order_out[hi] = tmp
+                    lo += 1
+                    hi -= 1
+                }
+                i = j
+            } else {
+                i += 1
+            }
+        }
+        level -= 1
+    }
+    return n
+}
+
+// 5. Arabic Contextual Joining & Presentation Forms-B
+func ArabicJoinType(cp: u32) -> i32 {
+    // Transparent marks & zero-width format controls
+    if cp == 0x61c || cp == 0x200b || i18n_in(cp,0x200e,0x200f) || i18n_in(cp,0x202a,0x202e) || i18n_in(cp,0x2066,0x2069) || cp == 0xfeff || IsCombiningMark(cp) { return JOIN_TRANSPARENT }
+    // Join-causing: tatweel (kashida) and ZWJ
+    if cp == 0x640 || cp == 0x200d { return JOIN_CAUSING }
+    // Non-joining: Hamza, ZWNJ
+    if cp == 0x621 || cp == 0x674 || cp == 0x200c { return JOIN_NONE }
+    // Standard Arabic right-joining letters (including Alef Maksura for Forms-B)
+    if i18n_in(cp,0x622,0x625) || cp == 0x627 || cp == 0x629 || i18n_in(cp,0x62f,0x632) || cp == 0x648 || cp == 0x649 { return JOIN_RIGHT }
+    // Standard Arabic dual-joining letters
+    if cp == 0x626 || cp == 0x628 || i18n_in(cp,0x62a,0x62e) || i18n_in(cp,0x633,0x63a) || i18n_in(cp,0x641,0x647) || cp == 0x64a { return JOIN_DUAL }
+    // Extended Persian/Urdu right-joining letters (incl. ژ 0x698)
+    if i18n_in(cp,0x671,0x673) || i18n_in(cp,0x675,0x677) || i18n_in(cp,0x688,0x699) || cp == 0x6c0 || i18n_in(cp,0x6c3,0x6cb) || cp == 0x6cd || cp == 0x6cf || i18n_in(cp,0x6d2,0x6d3) || cp == 0x6d5 { return JOIN_RIGHT }
+    // Extended Persian/Urdu dual-joining letters (incl. پ 0x067E, چ 0x686, ک 0x06A9, گ 0x06AF, ی 0x06CC)
+    if i18n_in(cp,0x63b,0x63f) || i18n_in(cp,0x678,0x687) || i18n_in(cp,0x69a,0x6bf) || i18n_in(cp,0x6c1,0x6c2) || cp == 0x6cc || cp == 0x6ce || i18n_in(cp,0x6d0,0x6d1) { return JOIN_DUAL }
+    return JOIN_NONE
+}
+
+func i18n_arabic_form_offset(base: u32, form: i32, has_four: bool) -> u32 {
+    if has_four {
+        if form == FORM_FINAL { return base + 1u32 }
+        if form == FORM_INITIAL { return base + 2u32 }
+        if form == FORM_MEDIAL { return base + 3u32 }
+        return base
+    }
+    // Right-joining: isolated or final only.
+    if form == FORM_FINAL || form == FORM_MEDIAL { return base + 1u32 }
+    return base
+}
+
+func ArabicPresentationForm(cp: u32, form: i32) -> u32 {
+    if cp == 0x621 { return 0xfe80 }
+    let e: u32 = match cp {
+0x622=>0x1fd02,
+0x623=>0x1fd06,
+0x624=>0x1fd0a,
+0x625=>0x1fd0e,
+0x626=>0x1fd13,
+0x627=>0x1fd1a,
+0x628=>0x1fd1f,
+0x629=>0x1fd26,
+0x62a=>0x1fd2b,
+0x62b=>0x1fd33,
+0x62c=>0x1fd3b,
+0x62d=>0x1fd43,
+0x62e=>0x1fd4b,
+0x62f=>0x1fd52,
+0x630=>0x1fd56,
+0x631=>0x1fd5a,
+0x632=>0x1fd5e,
+0x633=>0x1fd63,
+0x634=>0x1fd6b,
+0x635=>0x1fd73,
+0x636=>0x1fd7b,
+0x637=>0x1fd83,
+0x638=>0x1fd8b,
+0x639=>0x1fd93,
+0x63a=>0x1fd9b,
+0x641=>0x1fda3,
+0x642=>0x1fdab,
+0x643=>0x1fdb3,
+0x644=>0x1fdbb,
+0x645=>0x1fdc3,
+0x646=>0x1fdcb,
+0x647=>0x1fdd3,
+0x648=>0x1fdda,
+0x649=>0x1fdde,
+0x64a=>0x1fde3,
+_=>0,
+}
+    if e == 0 { return cp }
+    return i18n_arabic_form_offset(e >> 1, form, (e & 1) != 0)
+}
+
+func ArabicLamAlefForm(alef_cp: u32, joined_prev: bool) -> u32 {
+    if alef_cp == 0x0622u32 {
+        if joined_prev { return 0xFEF6u32 }
+        return 0xFEF5u32
+    }
+    if alef_cp == 0x0623u32 {
+        if joined_prev { return 0xFEF8u32 }
+        return 0xFEF7u32
+    }
+    if alef_cp == 0x0625u32 {
+        if joined_prev { return 0xFEFAu32 }
+        return 0xFEF9u32
+    }
+    if alef_cp == 0x0627u32 {
+        if joined_prev { return 0xFEFCu32 }
+        return 0xFEFBu32
+    }
+    return 0u32
+}
+
+func i18n_next_non_transparent_jt(text: []u8, start_pos: usize) -> i32 {
+    var p: usize = start_pos
+    while p < text.len {
+        let r: Utf8Rune = DecodeUtf8(text, p)
+        if r.size == 0 {
+            break
+        }
+        let jt: i32 = ArabicJoinType(r.cp)
+        if jt != JOIN_TRANSPARENT { return jt }
+        p += r.size
+    }
+    return JOIN_NONE
+}
+
+func ResolveArabicJoining(text: []u8, mut forms_out: []mut i32) -> usize {
+    if text.len == 0 || forms_out.len == 0 { return 0 }
+    var prev_jt: i32 = JOIN_NONE
+    var count: usize = 0
+    var pos: usize = 0
+
+    while pos < text.len && count < forms_out.len {
+        let r: Utf8Rune = DecodeUtf8(text, pos)
+        if r.size == 0 {
+            break
+        }
+        let next_pos: usize = pos + r.size
+        let jt: i32 = ArabicJoinType(r.cp)
+        var form: i32 = FORM_ISOLATED
+
+        if jt == JOIN_DUAL || jt == JOIN_RIGHT {
+            let next_jt: i32 = i18n_next_non_transparent_jt(text, next_pos)
+            let prev_joins: bool = prev_jt == JOIN_DUAL || prev_jt == JOIN_CAUSING
+            let next_joins: bool = next_jt == JOIN_DUAL || next_jt == JOIN_RIGHT || next_jt == JOIN_CAUSING
+            if jt == JOIN_DUAL {
+                if prev_joins && next_joins {
+                    form = FORM_MEDIAL
+                } else if prev_joins {
+                    form = FORM_FINAL
+                } else if next_joins {
+                    form = FORM_INITIAL
+                }
+            } else if prev_joins {
+                form = FORM_FINAL
+            }
+        }
+
+        forms_out[count] = form
+        count += 1
+        if jt != JOIN_TRANSPARENT {
+            prev_jt = jt
+        }
+        pos = next_pos
+    }
+    return count
+}

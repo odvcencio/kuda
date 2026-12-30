@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector. A function declares what it may touch, such as `uses /fs:ro`, and the compiler refuses a program that touches more. The compiler is one static program of about 8.5 MB that runs on Linux. It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser and NVIDIA GPUs, and needs no other toolchain. It also compiles shaders written in Selena, the shader language of Kuda.
+Kuda is a systems language with no garbage collector. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. The compiler is one static program of about 11 MB that runs on Linux. It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser and NVIDIA GPUs, and needs no other toolchain. It also compiles shaders written in Selena, the shader language of Kuda.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -26,7 +26,7 @@ enum CountErr {
     Empty,
 }
 
-// It may read files, and nothing else.
+// It reads files.
 func Lines(path: str) -> usize ! CountErr uses /fs:ro {
     guard fs.exists(path) else {
         fail CountErr.NotFound
@@ -65,9 +65,9 @@ nope: no such file
 
 Three things to notice:
 
-- **Capabilities.** `uses /fs:ro` says that `Lines` reads files. Take it out and `kuda check` stops with `KD4201 … required capability is missing from uses`.
+- **Capabilities.** `uses /fs:ro` says that the program reads files. Take it out of `main` or `Lines` and `kuda check` stops with `KD4201 … required capability is missing from uses`. The row of `main` is the complete list, libraries included. The row of another function can miss an entry: see [the specification](docs/SPEC.md#41-paths-and-modes).
 - **Typed errors.** `usize ! CountErr` is a count or one of two errors. Leave out an arm of the `match` and `kuda check` stops with `KD3201 … match does not cover every error case`.
-- **No garbage collector.** The file is mapped into memory, and `defer` unmaps it when the function returns. `kuda build -o count count.kd` makes a static program of 4,921 bytes.
+- **No garbage collector.** The file is mapped into memory, and `defer` unmaps it when the function returns. `kuda build -o count count.kd` makes a static program of about 5 KB.
 
 ## Install
 
@@ -87,18 +87,17 @@ install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 
 ```text
 $ kuda version
-kuda 0.19.0 (pure-Kuda native compiler, linux/amd64)
+kuda 0.21.0 (pure-Kuda native compiler, linux/amd64)
 ```
 
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
 
 ```sh
 export KUDA_BIN="$(command -v kuda)"
-"$KUDA_BIN" run build.kd -- build
 "$KUDA_BIN" run build.kd -- install
 ```
 
-`build` compiles the compiler twice, checks that both results are the same, and writes `dist/kuda`. `install` copies it to `~/.local/bin`; set `PREFIX` for another place.
+`install` compiles the compiler with your `kuda`, compiles it again with the result, and checks that both results are the same. If your `kuda` is another version, such as the newest release, it compiles a third time and compares the last two. Then it writes `dist/kuda` and copies it to `~/.local/bin`; set `PREFIX` for another place. `build` in place of `install` stops after `dist/kuda`.
 
 ## First steps
 
@@ -148,8 +147,9 @@ tests=1 passed=1 failed=0
 | `--platform=ios/arm64` | The program inside an iOS app. `ios-simulator/arm64` is for the simulator. |
 | `--target=wasm32` | A WebAssembly module of numeric functions |
 | `--target=browser` | A JavaScript file that works with the page |
-| `--target=gopkg` | A Go source file of numeric functions |
+| `--target=gopkg` | A Go source file of numeric functions. In `main`, `-o <folder>` writes a package with assembly for amd64 and arm64. |
 | `--target=ptx` | Kernels for NVIDIA GPUs |
+| `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. |
 
 [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md) says what each platform leaves out.
 
@@ -197,8 +197,9 @@ Look up:
 - [Verification](docs/VERIFICATION.md): what `kuda verify` proves, and what it does not.
 - [Profiling](docs/PROFILING.md), [the sandbox](docs/CELLS_RUNTIME.md) and [Kuda from Go](docs/GO_INTEROP.md).
 - [Model inference](docs/EOS_AND_TURBOQUANT.md): packed vectors and GPU kernels.
-- [Fonts](docs/TYPEFACES_AND_FONTS.md), and shaders in Selena: [rays](docs/SELENA_RAYS.md), [volumes](docs/SELENA_VOLUME.md), [fibers](docs/SELENA_FIBERS.md), [patches](docs/SELENA_PATCHES.md), [fractals](docs/SELENA_FRACTALS.md), [micropolygons](docs/SELENA_MICROPOLYGONS.md), [BVH](docs/SELENA_BVH.md), [ray origins](docs/SELENA_RAY_FRAMES.md), [materials](docs/SELENA_PBR.md), [brushed metal](docs/SELENA_GGX.md), [sampling](docs/SELENA_SAMPLING.md), [subdivision surfaces](docs/SELENA_LIMITS.md), [pass graphs](docs/SELENA_GRAPHS.md), [path tracing](docs/SELENA_TRANSPORT.md), [PNG images](docs/SELENA_FILM.md) and [GLB models](docs/SELENA_GLB.md).
+- [Fonts](docs/TYPEFACES_AND_FONTS.md), and shaders in Selena: [rays](docs/SELENA_RAYS.md), [volumes](docs/SELENA_VOLUME.md), [fibers](docs/SELENA_FIBERS.md), [patches](docs/SELENA_PATCHES.md), [fractals](docs/SELENA_FRACTALS.md), [micropolygons](docs/SELENA_MICROPOLYGONS.md), [BVH](docs/SELENA_BVH.md), [ray origins](docs/SELENA_RAY_FRAMES.md), [materials](docs/SELENA_PBR.md), [brushed metal](docs/SELENA_GGX.md), [color spaces and tone mapping](docs/SELENA_COLOR.md), [sampling](docs/SELENA_SAMPLING.md), [subdivision surfaces](docs/SELENA_LIMITS.md), [pass graphs](docs/SELENA_GRAPHS.md), [path tracing](docs/SELENA_TRANSPORT.md), [PNG images](docs/SELENA_FILM.md) and [GLB models](docs/SELENA_GLB.md).
 - [Move a GoSX app to Kuda](docs/GOSX_MIGRATION.md).
+- [Effects on a finished image](docs/SELENA_POST.md) in Selena: bloom, color grading, dithering and edge smoothing.
 - [Benchmarks](BENCHMARKS.md), [changelog](CHANGELOG.md) and [roadmap](ROADMAP.md).
 
 Internals:
@@ -223,7 +224,7 @@ Internals:
 | `docs/` | The documents listed above |
 | `examples/` | Sample programs. Start with `hello_cell.kd`, `wc_script.kd` and `kdgrep/`. |
 | `editors/` | Support for VS Code, Neovim, Zed and Helix |
-| `site/`, `slides/` | The documentation site and a slide renderer, both written in Kuda |
+| `site/` | The documentation site, written in Kuda |
 | `bench/`, `selfhost/`, `corpus/` | A 3D scene benchmark, the bootstrap record and test inputs for parsers |
 | `internal/` | The text behind `kuda api` |
 | `cmd/`, `mcp/`, `kdm/` | Files left from the earlier compiler, which was written in Go |

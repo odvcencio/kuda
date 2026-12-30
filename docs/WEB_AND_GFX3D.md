@@ -1,6 +1,13 @@
 # Web pages, WebAssembly and 3D scenes
 
-This page is for people who want to serve a web page, run Kuda code in a browser, or draw a 3D scene with WebGPU. Each section starts with a program that you can build.
+This page shows how to serve a web page, run Kuda code in a browser and draw a 3D scene with WebGPU. This repository has the parts for that:
+
+- **The compiler**, with the targets `wasm32`, `browser` and `webgpu`.
+- **The library `std`**, with the HTTP server `std.http`.
+- **The library `std`**, with the HTTP server `std.http`, plus `std.web` (sessions, WebSocket, safe HTML), `std.scene3d` (3D frames), and `std.textlayout` (fonts and text layout). [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md) lists all of them.
+- **The Kuda website in [`site/`](../site)**, a complete server in Kuda, with the WebGPU player `gpu.js`.
+
+The web framework and the larger 3D engine are in a separate project, [Shimu](#build-a-larger-app-with-shimu).
 
 | You want to | Use |
 |---|---|
@@ -8,9 +15,11 @@ This page is for people who want to serve a web page, run Kuda code in a browser
 | Run a numeric function in the browser | [`--target=wasm32`](#compile-a-numeric-function-to-webassembly) |
 | Get a page that loads a WebAssembly module | [`kuda web-build`](#create-a-page-with-kuda-web-build) |
 | Handle clicks and change the page | [`--target=browser`](#write-browser-code-in-kuda) |
-| Draw triangles and meshes | [`x.scene3d`](#draw-a-3d-scene) |
+| Draw triangles and meshes | [`std.scene3d`](#draw-a-3d-scene) |
 | Present a live GPU graph | [WebGPU with Selena](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 | Write shaders | [Selena](#write-shaders) |
+| Write pages as HTML components | [Kuda Markup](KUDA_MARKUP.md) |
+| Turn a Markdown file into HTML while the program builds | [`@mdpp_file`](../kudac/standalone/README.md#markdown-pages) |
 | Get routes, sessions, live updates and deployment | [Shimu](#build-a-larger-app-with-shimu) |
 
 ## Serve a web page
@@ -78,9 +87,9 @@ func main() -> void ! (http.AcceptErr | Errno) uses /net:rw, /io/stdout:wo {
 
 This server handles one request at a time over HTTP/1.1. Kuda has no TLS server: `std.tls` and `std.https` are clients. Put a proxy that ends TLS in front of a public server.
 
-In a checkout of this repository, `kuda doc stdlib/http.kd` lists the calls of `std.http`. The library `x.web` ([source](../x/web.kd)) has parts that a larger server needs:
+In a checkout of this repository, `kuda doc stdlib/http.kd` lists the calls of `std.http`. [Send a file over HTTP](PACKAGES_AND_STDLIB.md#send-a-file-over-http) shows how to answer with a file. The library `std.web` ([source](../stdlib/web.kd)) has parts that a larger server needs:
 
-| Need | Calls in `x.web` |
+| Need | Calls in `std.web` |
 |---|---|
 | WebSocket | `WsAcceptKey`, `WsEncode`, `WsDecode` |
 | Server-sent events | `SseEncode`, `SseNext`, `LastEventID` |
@@ -143,7 +152,9 @@ const samples = new Float32Array(memory.buffer, at, 8);
 | `f32`, `f64` | The same type |
 | Slice parameter | `i32` address, then `i32` length |
 | `&T` or struct parameter | `i32` address |
-| Struct result | No result. The function takes one more `i32` address, last, and writes the struct there. |
+| Slice result | Two results: `i32` address, then `i32` length. JavaScript gets an array, such as `[16, 4]`. |
+| Struct result, optional result such as `?i64` | No result. The function takes one more `i32` address, last, and writes the value there. |
+| Optional parameter | `i32` address |
 
 Free functions use their source names by default. Use `@export("name")` to give one a different name in WebAssembly. Kuda callers keep using its source name. The module also exports `memory` when it uses memory.
 
@@ -151,13 +162,14 @@ Free functions use their source names by default. Use `@export("name")` to give 
 
 | Works | Does not build |
 |---|---|
-| Numbers up to 64 bits, arrays, slices, structs, enums without data, `match`, globals | `str` values, 128-bit integers, SIMD vectors, optionals, results with `!`, tuples, enums with data, conditions on `match` arms |
-| Functions with up to 32 parameters | Methods, generics, closures, function types, functions that return a slice or a reference |
-| Loops, calls, integer division | `par`, `arena`, `assert`, `println` and other calls to the system |
+| Numbers up to 64 bits, arrays, slices, structs, optionals, enums without data, `match`, globals, constant tables of numbers | `str` values, tables of text, 128-bit integers, SIMD vectors, results with `!`, tuples, enums with data, conditions on `match` arms, `if` as a value |
+| Functions, also those that return a slice, and methods written as `func (p: &Point) Sum() -> i64` | Methods in an `impl` block, generics, closures, function types, functions that return a reference, a reference to a number |
+| Loops, calls, `guard`, `defer`, integer division | `par`, `arena`, `assert`, `panic`, `println` and other calls to the system, `%` on `f32` and `f64` |
 | `math.sqrt`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `exp`, `f32_bits` | `math.atan`, `log`, `pow`, `hypot`, `fma`, `exp2`, `log2`, `tanh` |
-| `test` blocks, which the build leaves out | Packages from `std` and `x` |
+| `test` blocks, which the build leaves out | Most packages of `std` and `x` |
+| In a folder: `std.math`, and the parts of `std.text` and `std.web` that work on bytes, such as `text.Put` and `web.Escaped` | |
 
-When a file uses something from the right column, the build stops. In most cases it names the first place and the function, as in `wave.kd:5:12: lowering failed in Fill (1 errors)`. For a `str` value it prints only `wasm32 requires a numeric kernel without host operations`. `kuda check` can pass on the same file, because it checks for the native target.
+When a file uses something from the right column, the build stops. In most cases it names the first place and the function, as in `wave.kd:5:12: lowering failed in Fill (1 errors)`. For a `str` value it prints only `wasm32 requires a numeric kernel without host operations`, and for a package that it cannot use `wasm32 cannot link trusted package import` and the name. `kuda check` can pass on the same file, because it checks for the native target.
 
 A folder builds as one package, without its `_test.kd` files. A folder can import other packages of the same project if `kuda.toml` names the project. A single file cannot import.
 
@@ -195,7 +207,7 @@ Serve the folder with any static web server, because browsers do not load a modu
 - For a folder, the command compiles only `main.kd`. If the program has more files, run `kuda web-build` once and then `kuda build --target=wasm32 <folder> dist/app.wasm`.
 - `boot.js` and `index.html` can be read only by you (mode 600). Run `chmod 644 dist/*` if the web server runs as another user.
 
-With `--scene3d` the page also gets an 800 by 600 canvas and a WebGPU device, and calls the export `scene_frame()` on each frame, with no arguments. The page does not draw. It has no code that reads what the module writes, so your own script must do that. For a scene that draws, use [`x.scene3d`](#draw-a-3d-scene). Without WebGPU, the page calls `main` instead.
+With `--scene3d` the page also gets an 800 by 600 canvas and a WebGPU device, and calls the export `scene_frame()` on each frame, with no arguments. The page does not draw. It has no code that reads what the module writes, so your own script must do that. For a scene that draws, use [`std.scene3d`](#draw-a-3d-scene). Without WebGPU, the page calls `main` instead.
 
 ## Write browser code in Kuda
 
@@ -308,18 +320,26 @@ kuda build --target=browser view.kd view.js
 
 Serve both files together. Load the entry with `<script type="module" src="./view.js"></script>`. Local module paths start with `./`, `../` or a single `/`. The browser resolves them relative to the emitted file or the site root. It checks exports when loading the modules. The compiler does not bundle dependencies. Import aliases are read only.
 
+### Make the JavaScript smaller
+
+`--compact` leaves out line breaks and gives short names to everything inside the file. Exported names stay the same. The click counter above has 355 bytes without it and 208 with it:
+
+```sh
+kuda build --target=browser --compact counter.kd counter.js
+```
+
 ### The language of the browser target
 
 To ship text such as WGSL with the module, write `@export("SHADER")` above `const Shader: str = @embed_str("paint")`. Run `kuda build --target=browser --embed paint=paint.wgsl paint.kd paint.mjs`. Pass the same `--embed` arguments to `check`. The compiler quotes the UTF-8 content and preserves line breaks. Embedded files together can occupy up to 1 MiB and the emitted module must also fit in 1 MiB.
 
-Compile one file at a time. Import `x.browser` to use browser operations. A library can omit `main` if it exports a function or a constant. A file with `func main()` calls it once on load. A file with neither module imports nor exports keeps its original self-contained script format.
+Compile one file at a time. Import `x.browser` to use browser operations. A library can omit `main` if it exports a function or a constant. A file with `func main()` calls it once on load. A file with no module imports and no exports becomes a classic script, and any other file becomes an ES module.
 
 | Part | What works |
 |---|---|
 | Types | `browser.Value`, `f64`, `bool`, `str` |
 | Constants | `const Size: f64 = 16` or grouped constants with decimal, hexadecimal (up to eight digits), boolean or string literals. A `const` typed `browser.Value` evaluates its initializer once in declaration order. Use `browser.Global().Object.freeze` to freeze an object |
 | Statements | `let`, `var`, `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `if`, `else`, `guard`, `while`, `for i in a..b`, `for i in a..=b`, `for item in items`, `break`, `continue`, `return`, calls |
-| Functions | Top-level functions, and lambdas such as the click handler above |
+| Functions | Top-level functions, and lambdas such as the click handler above. |
 | `browser.Global()` | The global object of the page |
 | `browser.New(ctor, ...)` | JavaScript `new` |
 | `browser.Array(...)`, `browser.Object.{ ... }` | A JavaScript array or object |
@@ -333,6 +353,8 @@ Compile one file at a time. Import `x.browser` to use browser operations. A libr
 | `browser.TryAsync(run, recover)` | Return a promise. Call `recover(error)` on a synchronous throw or a rejection from `run()`. |
 | `browser.Throw(error)` | Throw an exception to the caller |
 | `browser.Extend(Base, setup, "method", fn)` | A class that extends `Base`, for example a custom element |
+
+A lambda needs at least one parameter. For the `run` of `browser.Try`, which gets no argument, write `browser.Try(|ignored: browser.Value| { return load() }, recover)`.
 
 Use a block-scoped `defer` to release resources even if a promise rejects.
 
@@ -350,18 +372,30 @@ A range evaluates its bounds once, left to right. Both must be safe integers in 
 
 Use `let width = if wide { 640 } else { 320 }` to choose between two expressions. Only the selected branch runs. Collection loops accept any synchronous JavaScript iterable. Each iteration binds a new read-only value.
 
-The browser target does not support `match`, `struct`, mutable globals, `uses`, attributes other than `@export`, type casts, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
+The browser target does not support `match`, `struct`, `enum`, optional types, mutable globals, `uses`, attributes other than `@export`, type casts, string interpolation, integer types, number suffixes, and a name that hides another name. `==` compares with JavaScript `===`.
 
 Use this target for events and page changes. Put the numeric work in a `wasm32` module.
 
 ## Draw a 3D scene
 
+For a full WebGPU example, [build the language site](../site/README.md#build)
+and open `/scene3d`. The Shimu server streams the mesh pages requested by
+the [Selena graph](SELENA_GRAPHS.md#focus-a-still-in-webgpu). Its motion
+file runs in WebAssembly. Only its HTML player pages opt into same-origin
+framing with `std.http.BeginEmbeddedHTMLFile`.
+
+The four examples at `/scene3d/classic` use a dedicated
+[Kuda frame writer](../site/scene/classic/client.kd) and a
+[browser host](../site/scene/host.kd) that plays KGPU v2 commands.
+For an application that creates KGPU frames on the server, use the
+following modules.
+
 A 3D scene has two parts:
 
-1. A native Kuda program describes the scene with `x.scene3d` and encodes frames. A **frame** is a block of bytes in the format KGPU version 2: a list of WebGPU commands and their data.
+1. A native Kuda program describes the scene with `std.scene3d` and encodes frames. A **frame** is a block of bytes in the format KGPU version 2: a list of WebGPU commands and their data.
 2. The browser draws each frame with [`gpu.js`](../site/public/gpu.js), a player of 10,989 bytes with no other files.
 
-`x.scene3d` does not build for `wasm32`, because that target does not link packages from `x`. Encode frames on the server, and send them to the page as a file or over a WebSocket.
+`std.scene3d` does not build for `wasm32` yet: the build stops with `wasm32 cannot link trusted package import scene3d`. Encode frames on the server, and send them to the page as a file or over a WebSocket.
 
 ### Draw one triangle
 
@@ -370,7 +404,7 @@ This program writes one frame to standard output.
 ```kuda
 pkg main
 
-import x.scene3d
+import std.scene3d
 
 func main() -> i32 uses /io/stdout:wo {
     // A 4 x 4 identity matrix: 1.0 as a little-endian f32 on the diagonal.
@@ -438,7 +472,7 @@ kuda build -o dist/server examples/scene3d_wasm
 A **packet** describes the scene, or a change to it, in the format KSCN. The encoder keeps the last scene in `state` and turns a packet into a frame. This function moves object 1 and leaves the rest as it was:
 
 ```kuda
-import x.scene3d
+import std.scene3d
 
 func Move(state: []mut u8, id: u64, model: []u8, frame: []mut u8) -> u32 {
     var packet: [256]u8
@@ -463,7 +497,7 @@ The rules for packets:
 
 ### Know the packet layout
 
-You need this table only if you read or write packets without `x.scene3d`. All words are little-endian. Floating-point values are IEEE 754 binary32. Matrices are column-major.
+You need this table only if you read or write packets without `std.scene3d`. All words are little-endian. Floating-point values are IEEE 754 binary32. Matrices are column-major.
 
 | Record | Bytes | Contents |
 |---|---:|---|
@@ -497,14 +531,14 @@ Later packets leave out the surface and the meshes. New geometry, a new texture 
 - For light, call `SceneEncodeMeshFrameWithShaderV2` with `scene3d.SceneMeshLitShader()` as its last argument, or with your own WGSL that has the same bindings and entry points.
 - The canvas format must be `bgra8unorm`, which is the default of the player.
 
-[`x/testdata/scene3d_mesh/main.kd`](../x/testdata/scene3d_mesh/main.kd) shows a complete snapshot with three meshes, blending and a texture.
+[`stdlib/testdata/scene3d_mesh/main.kd`](../stdlib/testdata/scene3d_mesh/main.kd) shows a complete snapshot with three meshes, blending and a texture.
 
 ### Change how many instances draw
 
 A mesh draws all its rows at the start of an epoch. `ScenePutMeshDrawCount(packet, p, object, count)` draws only the first `count` rows. Zero hides the mesh. The count stays until the next count or the next epoch.
 
 ```kuda
-import x.scene3d
+import std.scene3d
 
 // Set the number of visible rows of one object in a scene of three objects.
 func DrawCount(mut b: []mut u8, id: u64, epoch: u32, object: u32, count: u32) -> usize {
@@ -601,11 +635,13 @@ The renderer of Shimu (`web/scene3d/gpu.mjs`) reads its own frame format, KST1. 
 
 ## What this repository no longer has
 
-The Go packages `std/web`, `std/gfx3d` and `scene3d` left the tree in version 0.12.0; [CHANGELOG.md](../CHANGELOG.md) has the list. The page loader `createScene` belonged to the retired Go-based compiler. No command of this compiler reads `.kdm` files; [KUDA_MARKUP.md](KUDA_MARKUP.md) explains how to port them.
+The Go packages `std/web`, `std/gfx3d` and `scene3d` left the tree in version 0.12.0; [CHANGELOG.md](../CHANGELOG.md) has the list. The page loader `createScene` and the commands `kuda dev` and `kuda serve` belonged to the retired Go-based compiler. The slide renderer is now part of Shimu (`shimu slides video`).
+
+Files in Kuda Markup (`.kdm`) build again, but only to functions that write HTML on the server. The compiler makes no browser code from an `@island`: see [KUDA_MARKUP.md](KUDA_MARKUP.md).
 
 ## See also
 
 - [SPEC.md](SPEC.md): the language, its types and its targets.
-- [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md): the libraries, among them `std.http` and `x.web`.
+- [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md): the libraries, among them `std.http` and `std.web`.
 - [TYPEFACES_AND_FONTS.md](TYPEFACES_AND_FONTS.md): fonts for pages and scenes.
 - [MULTIPLATFORM_AND_CONCURRENCY.md](MULTIPLATFORM_AND_CONCURRENCY.md): build a server for another platform.

@@ -1,10 +1,11 @@
 <!-- topic: overview | What Kuda is, its targets, and where to look next. -->
 Kuda is a systems language without a garbage collector.
-- A function names what it may touch: `func main() uses /fs:ro`. The compiler refuses
-  code that touches more.
+- The row of `main` names everything that the program may touch:
+  `func main() uses /fs:ro`. The compiler refuses a program that reaches more.
 - A name that starts with a capital letter is exported from its package.
 - `kuda build -o app main.kd` writes one static program. --platform selects the system.
-- Other targets: --target=wasm32, --target=gopkg, --target=ptx, --target=browser.
+- Other targets: --target=wasm32, --target=gopkg, --target=ptx, --target=browser and
+  --target=webgpu.
   `kuda targets` lists the targets and the platforms.
 
 Next: `kuda api syntax`, `kuda api sugar`, `kuda api modules`, `kuda idioms`.
@@ -79,10 +80,12 @@ The compiler finds the type arguments of a generic call. You do not write them.
        CR: u8 = 13
        LF: u8 = 10
    )
+   A const can hold a table: const Weights: [3]u32 = [1, 2, 4]
    "std/text" is another spelling of std.text. With `module = "example.com/you/app"`
    under [package] in kuda.toml, "example.com/you/app/store" imports your own package.
 
-6. Text over several lines. The indentation of the block is removed:
+6. Text over several lines. The indentation of the block is removed, and so is the line
+   break before the closing quotes:
    let body = """
        hello
        world
@@ -105,16 +108,17 @@ The compiler finds the type arguments of a generic call. You do not write them.
 
 9. Common mistakes:
    - There is no character literal such as 'x'. Use the number, or a named const.
-   - These words cannot be names: alt arena as cap chan const defer else enum errdefer
-     extern fail false for func guard if impl import in let linear match module mut none
-     par pkg rfork struct test trait true type uses var verify while.
+   - Do not use these words as names: alt arena as break cap chan const continue defer
+     else enum errdefer extern fail false for func guard if impl import in let linear
+     match module mut none par pkg return rfork struct test trait true type uses var
+     verify while.
    - buf[0..mid] and buf[mid..buf.len] can be passed to two mut parameters of one call.
      Two mut slices that overlap are refused (KD3002).
    - "{" starts a value inside the text of println. Write {{ for a brace.
 
 <!-- topic: fmt | Format a file with kuda fmt, or an agent with kuda_fmt. -->
 kuda fmt <file.kd>            print the file in the standard format; the file is not changed
-kuda fmt --check <file.kd>    exit with status 1 when the file is not in that format
+kuda fmt --check <file.kd>    exit with status 1 and name the first line that differs when the file is not in that format
 
 One file for each call. Comments and a `#!` line are kept.
 
@@ -168,7 +172,8 @@ An operating-system error is a number:
 An error enum names the causes:
    enum PortErr { Empty, NotDigit }
    func parse(text: str) -> u16 ! PortErr { fail PortErr.Empty }
-A function that can fail in both ways returns T ! (PortErr | Errno).
+A function that can fail in both ways returns T ! (PortErr | Errno). In a match,
+.Errno(n) takes the number.
 A function without a value writes `!void`, or `!` alone.
 
 ?                 pass the error on to the caller
@@ -188,7 +193,7 @@ defer runs at every end of the block, errdefer only when the function fails.
 <!-- topic: capabilities | What a function may touch: uses /path:mode. -->
 func main() uses /fs:ro, /io/stdout:wo { ... }
 
-Modes: none < stat < ro and wo < rw < ctl. exec starts programs. No mode means ro.
+Modes: none < stat < ro and wo < rw < ctl. exec starts programs. Write the mode: a path without one does not cover a call that needs ro.
 A longer path is covered by a shorter one: /fs covers /fs/journal, not /fs2.
 
 What the calls of the runtime need:
@@ -199,16 +204,22 @@ What the calls of the runtime need:
    fs calls that write                /fs:rw
    clock.*                            /clock:ro
    os.env                             /env:ro
+   os.random                          /rand:ro
    proc.*                             /proc:exec
    proc.fork, proc.try_wait           /proc/fork:ctl
+   rfork(1) { ... }                   /proc/ns:ctl
+   factotum.*                         /factotum:rw
    net.* on TCP and UDP               /net:rw, or /net/tcp and /net/udp with a mode
+   net.poll                           /net:stat
    os.argc, os.argv, os.pid           nothing
    format, panic, assert              nothing
 
 The `uses` row of main must cover everything that the program reaches (KD4201), also
 through other functions and packages. Rows of other functions are checked less
-completely, so read the row of main to see what a program can do.
-[capabilities] allow in kuda.toml limits every package that the program imports (KD4202).
+completely, so read the row of main to see what a program can do. A private function
+needs no row: its callers need what it uses.
+[capabilities] allow in kuda.toml limits the project and every package that it imports
+(KD4202).
 `kuda build --seal` adds a check by the Linux kernel: it kills the program at a system
 call that the compiler did not put into it. `kuda cell-run` starts it in a sandbox.
 
@@ -226,8 +237,9 @@ atomic.add_i64(&mut n, 1)     also sub_i64, load_i64, store_i64, xchg_i64, cas_i
 let t = cancel.token()        cancel.trigger(t) and cancel.is_cancelled(t)
 @budget(threads = 2)          at most 2 branches in each par of the function (KD3006)
 
-A program has 128 fibers, or 4,096 when it is built with --io=uring.
-Not built yet (KD2415): par for, alt with receive arms, rfork, channels of structs.
+Tasks work in native programs for Linux, macOS and Windows. A program has 128 fibers,
+or 4,096 when it is built with --io=uring.
+Not built yet (KD2415): par for, alt with receive arms, channels of structs.
 `par for` builds with --target=ptx. It then describes a CUDA kernel.
 
 <!-- topic: simd | Vectors: Vec<T, N>, Mask<N> and the simd calls. -->
@@ -270,10 +282,18 @@ kuda build --target=browser -o app.js main.kd
        let page = browser.Global().document
        page.title = "Kuda"
    }
+   browser.Try, browser.TryAsync and browser.Await handle exceptions and promises, and
+   browser.Invoke calls a method if it exists. @export("name") exports a function or a
+   constant, and `import "./counter.js" as counter` reads another module.
 
-Servers: std.http reads requests and sends responses. x.web has WebSocket, server-sent
-events, signed sessions and page patches. x.scene3d writes GPU commands for scenes.
-The compiler does not build .kdm component files (KD2415).
+kuda build --target=wasm32 wave.kd wave.wasm
+   Writes a WebAssembly module of functions that only compute. @export("name") before a
+   function sets its name in the module.
+
+Servers: std.http reads requests and sends responses. std.web has WebSocket, server-sent
+events, signed sessions and page patches. std.scene3d writes GPU commands for scenes.
+Pages: a .kdm file in the folder of a package holds HTML components. `kuda check` and
+`kuda build` compile it with the package. See docs/KUDA_MARKUP.md of the Kuda repository.
 
 <!-- topic: modules | The std and x modules inside the compiler. -->
 Import a module by name: `import std.text`, then `text.Trim...`. No download is needed.
@@ -281,18 +301,20 @@ Import a module by name: `import std.text`, then `text.Trim...`. No download is 
 Text and data
    std.text  std.json  std.toml  std.xml  std.csv  std.cbor  std.wire
    std.time  std.decimal  std.path  std.collections  std.sort  std.core  std.base64
+   std.hex  std.uuid  std.mdpp
 Files and archives
-   std.fs  std.tar  std.flate
+   std.fs  std.tar  std.flate  std.env
 Network
-   std.http  std.https  std.url  std.tls  std.x509  x.web
+   std.http  std.https  std.url  std.tls  std.x509  std.mesh  std.web
 Cryptography
    std.crypto  std.sha512  std.aead  std.x25519  std.ec  std.rsa  std.bigmod  std.pqc
+   std.mldsa  std.factotum
 Numbers and space
-   std.math  std.math3d  std.sci  std.space  std.keyframes  x.turboquant
+   std.math  std.math3d  std.sci  std.space  std.keyframes
 Graphics, fonts and media
-   std.scene  std.selena  x.scene3d  x.font  x.textlayout  x.media  x.slides
+   std.scene  std.selena  std.scene3d  std.textlayout  std.media
 Protocols
-   std.plan9  std.task  x.netplay
+   std.plan9  std.task
 
 x.browser exists only in a build with --target=browser. See `kuda api web`.
 `kuda doc <file.kd>` prints the exported declarations of a file.
@@ -300,6 +322,7 @@ Every module has an entry in docs/PACKAGES_AND_STDLIB.md of the Kuda repository.
 
 <!-- topic: cli | The commands of kuda and the flags used most. -->
 kuda new <name>                        make a project in a new folder
+kuda init [name]                       make a project in this folder
 kuda run <file.kd|dir> [-- args...]    compile a program and start it
 kuda build -o <output> <file.kd|dir>   compile a program
 kuda check <file.kd|dir|kuda.toml>     report errors, and write no program; also *.sel
@@ -310,6 +333,8 @@ kuda fmt [--check] <file.kd>           print a file in the standard format
 kuda get                               fetch the dependencies of kuda.toml
 kuda lock [--verify], kuda audit       write or check kuda.lock
 kuda doc <file.kd>                     print the documentation of a file
+kuda md render -                       turn Markdown from standard input into HTML
+kuda highlight <file|->                print code as HTML with colours
 kuda api [topic|word]                  search these topics and the reference
 kuda idioms [section]                  print the style guide
 kuda explain-error <KDxxxx|--all>      describe a diagnostic
@@ -339,19 +364,27 @@ Files       fs.open_ro fs.open_rw fs.open_new fs.open_append fs.close fs.read_fd
             fs.write_fd fs.pread fs.pwrite fs.append fs.fsize fs.read_file fs.write_file
             fs.mmap_ro fs.munmap fs.exists fs.list fs.mkdir_all fs.rename fs.unlink
             fs.rmdir fs.chmod fs.mode fs.symlink fs.readlink fs.truncate fs.fsync
-            fs.sync_dir
-System      os.argc os.argv os.env os.exit os.pid os.random os.self_exe
+            fs.sync_dir fs.create_executable fs.unlink_checked
+Disk        disk.set_write_budget(n) limits all bytes written to files; disk.bytes_written
+System      os.argc os.argv os.env os.exit os.pid os.random os.self_exe os.windows
 Input       io.read_stdin io.read_stdin_some
 Clock       clock.wall_ns clock.mono_ns clock.sleep_ms
 Processes   proc.run proc.exec proc.spawn proc.start proc.start_pipes proc.wait_nb proc.kill
             proc.fork proc.try_wait
+Namespace   rfork(1) { bind("work", "/tmp") ... } on Linux: a program that the block
+            starts sees the folder work at /tmp. bind(from, to, 8) is read only.
 Memory      storage.copy(dst, src) storage.select_bank
 Network     net.listen net.accept net.dial net.read net.write net.close net.shutdown
             net.try_read net.try_peek net.try_write, which do not wait
             net.udp_bind net.udp_send_to net.udp_recv_from, and forms with a timeout
+            net.poll net.peer_addr net.local_port
+            net.wss_dial net.wss_send net.wss_close, only on Windows and without tasks
+Window      window.open window.poll window.present window.wait window.close: see
+            docs/NATIVE.md of the Kuda repository. They draw on Windows only
 Numbers     math.sqrt math.exp math.sin math.cos math.tan math.asin math.acos
             math.atan2(y, x) math.floor math.ceil math.trunc math.round math.round_even
-            math.copysign math.hypot math.f32_bits math.f64_bits
+            math.copysign math.hypot math.f32_bits math.f64_bits math.f32_from_bits
+            math.f64_from_bits
 Compile time  @sizeof @offsetof @embed_bytes @embed_str @mdpp @mdpp_file
             @mdpp("# Title") and @mdpp_file("page.md") are the HTML of a Markdown text,
             as []u8, made during the build. The page lies in the folder of the .kd file
@@ -366,11 +399,13 @@ KD1xxx  syntax
 KD2xxx  types, literals, patterns, units, generics. KD2415: not built yet
 KD3xxx  memory and errors: a borrow that escapes (KD3002), two mutable borrows
         (KD3005), a race (KD3007), an unread result (KD3203), @realtime (KD3405)
-KD4xxx  capabilities: missing in uses (KD4201), outside the allow list (KD4202)
+KD4xxx  capabilities: missing in uses (KD4201), outside the allow list (KD4202);
+        unsafe code (KD4301), @constant_time (KD4401)
 KD5xxx  packages, manifests and downloads
 KD6xxx  .kdm components
 KD7xxx  lint findings, such as a call of a deprecated function (KD7018)
-KD8xxx  recursion and stack size (KD8003), checks of an interpreter
+KD8xxx  recursion and stack size (KD8003), limits on steps (KD8005), checks of an
+        interpreter
 
 kuda explain-error KD3203    the meaning of one code, with the fix
 kuda explain-error --all     every code
@@ -461,17 +496,32 @@ Run a graph in a browser with WebGPU
 Stream virtual geometry from GPU feedback
    kuda run examples/selena/stream -- reef
    kuda build --target=webgpu --assets reef --pages reef/geometry.bin --motion examples/selena/stream/motion.kd -o parallax.html examples/selena/stream/scene.sel
+   Add --accumulate water for a WebGPU lens. Press F for a still, then
+   use [ and ] to change focus. The motion file must also export Expose.
+   Add --focus-depth z to tap a surface and focus with FocusDistance.
+   Select Save EXR after the last sample to download a linear HALF frame.
    Open parallax.html for a standalone scene. Replace --pages with
    --stream-pages and use -o reef/live.html for byte-range delivery.
    Run kuda run scripts/selena_serve -- reef/live.html reef/geometry.bin 8080
    and open the printed address. Drag to change which pages are resident.
    See docs/SELENA_GRAPHS.md for PackMeshPages, slot selection and retry.
+   On Apple Silicon, kuda run examples/selena/stream -- --exr flight.exr 24 8
+   saves frame 24 with eight shutter samples before grading. Use --exr-wide
+   for the million-instance scene. Supply a new filename.
+   kuda run examples/selena/stream -- --png focused.png 0 32 --lens 2.78 1.2
+   takes a 16-bit proof focused at 2.78 meters and f/1.2 on Apple Silicon.
+   See docs/SELENA_FILM.md for SampleLens and FocusedCameraRay.
 
 Shaders on the command line:
    kuda check paint.sel                 check a shader
    kuda build -o paint paint.sel        write WGSL, Metal, a JSON plan and defaults
    kuda selena --wgsl paint.sel         print one stage; --compute selects the other one
    --material <name> selects a material. `kuda help selena` prints the full usage.
+
+These pages in docs/ of the Kuda repository describe the functions inside a shader:
+   SELENA_SAMPLING.md (hemispheres, disks and cones), SELENA_GGX.md (reflection),
+   SELENA_RAY_FRAMES.md (camera rays, refraction), SELENA_PBR.md (materials, sky light)
+   and SELENA_COLOR.md (tone mapping, color spaces).
 
 Pass graphs on the command line:
    kuda check scene.sel                 check a graph with its shaders

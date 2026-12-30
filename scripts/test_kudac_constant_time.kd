@@ -3,6 +3,7 @@
 // Machine-code @constant_time verification tests:
 //   - positive checks on branchless code, power-of-two shifts/masks, stdlib/aead.kd,
 //     stdlib/x25519.kd across linux/amd64, linux/arm64, and darwin/arm64
+//   - P-256 signing and public keys in stdlib/ec.kd on the same three platforms
 //   - negative fail-closed checks catching hardware div/idiv/udiv/sdiv,
 //     secret-dependent conditional branches/loops/match/short-circuit,
 //     secret-indexed table lookups/slices, loop-carried taint, and transitive callees
@@ -90,6 +91,31 @@ func has(hay: str, needle: str) -> bool {
         i += 1
     }
     return false
+}
+
+// Whether the facts in `output` list a function whose name starts with `prefix`,
+// and call every such function constant time.
+func allConstantTime(prefix: str) -> bool {
+    let facts = text()
+    let name = cat("{\"name\": \"", prefix)
+    var found = false
+    var start: usize = 0
+    for i, c in facts {
+        if c != 10 {
+            continue
+        }
+        let line = facts[start..i].as_str()
+        start = i + 1
+        // The list of the largest functions has names without this fact.
+        if !has(line, name) || !has(line, "\"constant_time\": ") {
+            continue
+        }
+        if !has(line, "\"constant_time\": true") {
+            return false
+        }
+        found = true
+    }
+    return found
 }
 
 func kuda(args: []str) -> i32 uses /proc:exec {
@@ -274,6 +300,49 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let xDarwin: [5]str = ["facts", "--platform=darwin/arm64", "--all", "--json", "stdlib/x25519.kd"]
     let rcXDarwin = kuda(xDarwin[0..5])
     check("stdlib/x25519.kd darwin/arm64 all constant_time true", rcXDarwin == 0 && !has(text(), "\"constant_time\": false"), text())
+    // P-256 with a private key. The program that signs must reach no function of
+    // std.bigmod, whose time depends on its input.
+    let signSrc = """
+        pkg main
+
+        import std.ec
+
+        func main() -> i32 {
+            let key: [32]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            var r: [32]u8
+            var s: [32]u8
+            if ec.SignDeterministic(ec.Curve.P256, key[..], key[..], r[..], s[..]) {
+                return 0
+            }
+            return 1
+        }
+        """
+    let publicSrc = """
+        pkg main
+
+        import std.ec
+
+        func main() -> i32 {
+            let key: [32]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            var point: [65]u8
+            if ec.PublicKey(ec.Curve.P256, key[..], point[..]) {
+                return 0
+            }
+            return 1
+        }
+        """
+    let platforms: [3]str = ["linux/amd64", "linux/arm64", "darwin/arm64"]
+    assert(save(path("p256_sign.kd"), signSrc) && save(path("p256_public.kd"), publicSrc))
+    for platform in platforms {
+        let option = cat("--platform=", platform)
+        let signArgs: [4]str = ["facts", "--json", option, path("p256_sign.kd")]
+        let rcSign = kuda(signArgs[0..4])
+        check(cat("std.ec P-256 signing is constant_time on ", platform), rcSign == 0 && allConstantTime("ec.SignDeterministic\"") && allConstantTime("ec."), text())
+        check(cat("std.ec P-256 signing does not use std.bigmod on ", platform), rcSign == 0 && !has(text(), "\"bigmod."), text())
+        let publicArgs: [4]str = ["facts", "--json", option, path("p256_public.kd")]
+        let rcPublic = kuda(publicArgs[0..4])
+        check(cat("std.ec P-256 public key is constant_time on ", platform), rcPublic == 0 && allConstantTime("ec.publicP256\"") && allConstantTime("ec.mulBase\""), text())
+    }
     // 4. Negative: unsigned hardware div / mod on amd64 and arm64.
     let divSrc = """
         pkg bad
@@ -346,6 +415,55 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         """
     let rcBrBuild = buildCase("bad_br", brSrc, "")
     check("secret if branch fails closed", rcBrBuild != 0 && has(text(), "KD4401") && has(text(), "secret-dependent conditional branch") && !fs.exists(path("bad_br")), text())
+    // A `var` or `let` without a first value: the statement on the next line is
+    // checked too.
+    let varIfSrc = """
+        pkg bad
+        @constant_time
+        func badAfterVar(secret: u64) -> u64 {
+            var x: u64
+            if secret != 0 {
+                x = 1
+            }
+            return x
+        }
+        func main() -> i32 {
+            return badAfterVar(1) as i32
+        }
+        """
+    let rcVarIf = buildCase("bad_var_if", varIfSrc, "")
+    check("secret if after a var without a value caught", rcVarIf != 0 && has(text(), "KD4401") && has(text(), "secret-dependent conditional branch") && !fs.exists(path("bad_var_if")), text())
+    let varIndexSrc = """
+        pkg bad
+        const TABLE: [4]u64 = [1, 2, 3, 4]
+        @constant_time
+        func badIndexAfterVar(secret: u64) -> u64 {
+            var x: u64
+            x = TABLE[(secret & 3) as usize]
+            return x
+        }
+        func main() -> i32 {
+            return badIndexAfterVar(1) as i32
+        }
+        """
+    let rcVarIndex = buildCase("bad_var_index", varIndexSrc, "")
+    check("secret index after a var without a value caught", rcVarIndex != 0 && has(text(), "KD4401") && has(text(), "secret-dependent memory access") && !fs.exists(path("bad_var_index")), text())
+    let varOkSrc = """
+        pkg good
+        @constant_time
+        func okAfterVar(secret: u64, pub: u64) -> u64 {
+            var x: u64
+            var y: u64
+            x = secret ^ pub
+            y = x & 0xff
+            return y
+        }
+        func main() -> i32 {
+            return okAfterVar(1, 2) as i32
+        }
+        """
+    let rcVarOk = buildCase("good_var", varOkSrc, "")
+    check("vars without a value and no secret branch pass", rcVarOk == 0, text())
     let scSrc = """
         pkg bad
         @constant_time
@@ -481,6 +599,125 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         """
     let rcCalBr = factsCase("bad_cal_br", calBrSrc, "")
     check("transitive callee secret branch caught", rcCalBr != 0 && has(text(), "calls non-constant-time function bad.helperBr") && has(text(), "secret-dependent conditional branch"), text())
+    // 8b. Regression (Fault 1): single-return @constant_time callers and inlined single-return callees.
+    let singleRetBrSrc = """
+        pkg bad
+        func g(x: i64) -> i64 {
+            if x > 0 {
+                return 1
+            }
+            return 0
+        }
+        @constant_time
+        func f(x: i64) -> i64 {
+            return g(x)
+        }
+        func main() -> i32 {
+            return f(1) as i32
+        }
+        """
+    let singleRetDivSrc = """
+        pkg bad
+        func g(x: i64) -> i64 {
+            return x / 3
+        }
+        @constant_time
+        func f(x: i64) -> i64 {
+            return g(x)
+        }
+        func main() -> i32 {
+            return f(9) as i32
+        }
+        """
+    let singleRetIdxSrc = """
+        pkg bad
+        const TBL: [4]i64 = [1, 2, 3, 4]
+        func g(x: i64) -> i64 {
+            return TBL[(x & 3) as usize]
+        }
+        @constant_time
+        func f(x: i64) -> i64 {
+            return g(x)
+        }
+        func main() -> i32 {
+            return f(1) as i32
+        }
+        """
+    let srBrBuild = buildCase("bad_sr_br", singleRetBrSrc, "")
+    check("single-return f->g(branch) refused by build", srBrBuild != 0 && has(text(), "KD4401") && has(text(), "bad.g") && !fs.exists(path("bad_sr_br")), text())
+    let srBrCheckArgs: [2]str = ["check", path("bad_sr_br.kd")]
+    let srBrCheck = kuda(srBrCheckArgs[0..2])
+    check("single-return f->g(branch) refused by check", srBrCheck != 0 && has(text(), "KD4401") && has(text(), "bad.g"), text())
+    let srBrVerifyArgs: [2]str = ["verify", path("bad_sr_br.kd")]
+    let srBrVerify = kuda(srBrVerifyArgs[0..2])
+    check("single-return f->g(branch) refused by verify", srBrVerify != 0 && has(text(), "KD4401") && has(text(), "bad.g"), text())
+    let srBrFacts = factsCase("bad_sr_br_f", singleRetBrSrc, "")
+    check("single-return f->g(branch) refused by facts --json", srBrFacts != 0 && has(text(), "KD4401") && has(text(), "\"constant_time\": false") && has(text(), "bad.g"), text())
+    let srDivBuild = buildCase("bad_sr_div", singleRetDivSrc, "")
+    check("single-return f->g(div) refused by build", srDivBuild != 0 && has(text(), "KD4401") && has(text(), "variable-latency") && !fs.exists(path("bad_sr_div")), text())
+    let srDivCheckArgs: [2]str = ["check", path("bad_sr_div.kd")]
+    let srDivCheck = kuda(srDivCheckArgs[0..2])
+    check("single-return f->g(div) refused by check", srDivCheck != 0 && has(text(), "KD4401") && has(text(), "variable-latency"), text())
+    let srDivVerifyArgs: [2]str = ["verify", path("bad_sr_div.kd")]
+    let srDivVerify = kuda(srDivVerifyArgs[0..2])
+    check("single-return f->g(div) refused by verify", srDivVerify != 0 && has(text(), "KD4401") && has(text(), "variable-latency"), text())
+    let srDivFacts = factsCase("bad_sr_div_f", singleRetDivSrc, "")
+    check("single-return f->g(div) refused by facts --json", srDivFacts != 0 && has(text(), "KD4401") && has(text(), "\"constant_time\": false") && has(text(), "variable-latency"), text())
+    let srIdxBuild = buildCase("bad_sr_idx", singleRetIdxSrc, "")
+    check("single-return f->g(index) refused by build", srIdxBuild != 0 && has(text(), "KD4401") && has(text(), "secret-dependent memory access") && !fs.exists(path("bad_sr_idx")), text())
+    let srIdxCheckArgs: [2]str = ["check", path("bad_sr_idx.kd")]
+    let srIdxCheck = kuda(srIdxCheckArgs[0..2])
+    check("single-return f->g(index) refused by check", srIdxCheck != 0 && has(text(), "KD4401") && has(text(), "secret-dependent memory access"), text())
+    let srIdxVerifyArgs: [2]str = ["verify", path("bad_sr_idx.kd")]
+    let srIdxVerify = kuda(srIdxVerifyArgs[0..2])
+    check("single-return f->g(index) refused by verify", srIdxVerify != 0 && has(text(), "KD4401") && has(text(), "secret-dependent memory access"), text())
+    let srIdxFacts = factsCase("bad_sr_idx_f", singleRetIdxSrc, "")
+    check("single-return f->g(index) refused by facts --json", srIdxFacts != 0 && has(text(), "KD4401") && has(text(), "\"constant_time\": false") && has(text(), "secret-dependent memory access"), text())
+    let transSingleRetSrc = """
+        pkg bad
+        func h(x: i64) -> i64 {
+            if x > 0 {
+                return 1
+            }
+            return 0
+        }
+        func g(x: i64) -> i64 {
+            return h(x)
+        }
+        @constant_time
+        func f(x: i64) -> i64 {
+            return g(x)
+        }
+        func main() -> i32 {
+            return f(1) as i32
+        }
+        """
+    let srTransBuild = buildCase("bad_sr_trans", transSingleRetSrc, "")
+    check("transitive single-return f->g->h refused by build", srTransBuild != 0 && has(text(), "KD4401") && has(text(), "bad.g") && !fs.exists(path("bad_sr_trans")), text())
+    let srTransFacts = factsCase("bad_sr_trans_f", transSingleRetSrc, "")
+    check("transitive single-return f->g->h refused by facts --json", srTransFacts != 0 && has(text(), "KD4401") && has(text(), "\"constant_time\": false") && has(text(), "bad.g"), text())
+    let inlinedCalleeBrSrc = """
+        pkg bad
+        func g(x: i64) -> i64 {
+            return if x > 0 {
+                1
+            } else {
+                0
+            }
+        }
+        @constant_time
+        func f(x: i64) -> i64 {
+            let y = g(x)
+            return y
+        }
+        func main() -> i32 {
+            return f(1) as i32
+        }
+        """
+    let inlBrBuild = buildCase("bad_inl_br", inlinedCalleeBrSrc, "")
+    check("non-codeless f calling inlined single-return g(branch) refused by build", inlBrBuild != 0 && has(text(), "KD4401") && has(text(), "bad.g") && !fs.exists(path("bad_inl_br")), text())
+    let inlBrFacts = factsCase("bad_inl_br_f", inlinedCalleeBrSrc, "")
+    check("non-codeless f calling inlined single-return g(branch) refused by facts --json", inlBrFacts != 0 && has(text(), "KD4401") && has(text(), "\"constant_time\": false") && has(text(), "bad.g"), text())
     // 9. Multi-caller precision: passing public 0 to flag parameter passes!
     let precSrc = """
         pkg good

@@ -1,54 +1,39 @@
-# Extended modules
+# Experimental modules (`x/`)
 
 [[toc]]
 
-The `x` modules are for larger jobs: web servers, 3D scenes, fonts, sound and games. Like the [standard library](/docs/stdlib), they are inside the compiler, and you import one by its name:
+The `x/` directory is strictly an experimental incubator for modules that are not yet part of the stable [standard library](/docs/stdlib). Currently it holds only `x.browser` (target-specific JavaScript interop for `--target=browser`).
 
-```kuda
-pkg main
+All previously shipped `x.*` modules have graduated into `std.*` (or moved to Shimu):
 
-import (
-    std.text
-    x.web
-)
+| Former module | Current home |
+| --- | --- |
+| `x.web` | `std.web` |
+| `x.mdpp` | `std.mdpp` |
+| `x.scene3d` | `std.scene3d` |
+| `x.textlayout` | `std.textlayout` (now includes i18n, BiDi, Arabic shaping, presentation, and font authoring) |
+| `x.font` | `std.textlayout` |
+| `x.media` | `std.media` |
+| `x.turboquant` | `std.sci` |
+| `x.netplay` | `shimu.netplay` |
 
-func main() uses /io/stdout:wo {
-    var space: [128]u8
-    let n = web.SseEncode(space, b"7", b"price", -1, b"42")
-    guard n != text.Bad() else {
-        return
-    }
-    print("{}", space[0..n].as_str())
-}
-```
+The reference sections below remain for readers migrating from earlier releases; update imports to their graduated `std.*` names (or `shimu.netplay`).
 
-```text
-id: 7
-event: price
-data: 42
-```
+## Active incubator modules
 
-The same rules hold as for the standard library: you give each function its memory, and only what you call ends up in your program.
-
-## The modules
+Select a module to see the declarations from its source files. You can also [search by function or type](/api). The compiler provides `x.browser` directly for browser builds.
 
 | Module | What it is for |
 | --- | --- |
-| `x.web` | HTTP messages, WebSocket, server-sent events, signed sessions |
-| `x.scene3d` | 3D scenes as bytes, and commands for WebGPU |
-| `x.textlayout` | Read fonts, place letters, break lines, draw glyphs |
-| `x.font` | Make, check and change font files |
-| `x.slides` | Times and movements for presentations |
-| `x.media` | Pieces of audio and video decoders |
-| `x.netplay` | Games that play the same on each machine |
-| `x.turboquant` | Pack vectors into a few bits per number |
-| `x.browser` | The page and its elements, only with `--target=browser` |
+| [`x.browser`](/docs/web-and-kdm#write-the-pages-program-in-kuda) | The page and its elements, only with `--target=browser` |
 
-## x.web
+## Graduated: `std.web` (formerly `x.web`)
 
 Building blocks for web servers and clients: HTTP messages, WebSocket frames, server-sent events, signed sessions and cache headers. The program at the top of this page writes one server-sent event.
 
 The functions that write take your buffer and give back the position after the last byte, or `text.Bad()` when the buffer is too short. Do not use the output then.
+
+`ReadFixedHead` and `ReadFixedBody` read a request in two steps, so a server can look at the address and the headers before it takes the body.
 
 [Web servers and pages](/docs/web-and-kdm) has a complete server and a signed session. The functions with `Gsxm` in the name read and write small updates for a page: the server sends which text or attribute changes, and the page changes only that.
 
@@ -125,9 +110,73 @@ func Escaped(mut out: []mut u8, at: usize, value: []u8) -> usize
 func SafeHref(value: []u8) -> bool
 ```
 
-## x.scene3d
+## Graduated: `std.mdpp` (formerly `x.mdpp`)
 
-[3D scenes](/docs/scene3d) explains the two kinds of bytes, with samples: `Scene...` functions describe the scene, and `Gpu...` functions write commands for the graphics card.
+It turns Markdown++ into HTML. Markdown++ is Markdown with colored boxes, mathematics, footnotes and more. Use it for a text that arrives while the program runs, such as a post from a database. For a page that you know beforehand, `@mdpp_file` does the same [during the build](/docs/markdown-and-docs#put-a-page-into-a-program).
+
+```kuda
+pkg main
+
+import std.mdpp
+
+func main() uses /io/stdout:wo {
+    var space: [4096]u8
+    let page = b"# Rain\n\nIt *rains* for $\\frac{1}{2}$ hour."
+    let made = mdpp.Render(page, space)
+    guard made.reason == "" else {
+        println("line {}: {}", made.line, made.reason)
+        return
+    }
+    println("{}", space[0..made.size])
+}
+```
+
+```text
+<h1 id="rain">Rain</h1>
+<p>It <em>rains</em> for <math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac><mn>1</mn><mn>2</mn></mfrac></math> hour.</p>
+```
+
+If `reason` is not empty, the text has a fault or your buffer is too short. `line` says where. Do not use the output then, because it ends in the middle.
+
+HTML in the text does not become HTML of the page: `<b>` becomes `&lt;b&gt;`. A link with the scheme `javascript`, `vbscript`, `file` or `data` is a fault.
+
+- `Render` also knows mathematics between dollar signs, footnotes, attributes of `:::` boxes, and components such as `<Chart type="bar"/>`. A component becomes a `<div>` with its name and values in `data-` attributes.
+- `RenderStrict` refuses these four, and `RenderWithOptions` lets you choose. All three refuse emoji names such as `:smile:`, definition lists and diagrams.
+- `RenderMath` turns one formula in TeX into MathML. `Highlight` colors code in the languages `kuda`, `sh` and `toml`, and leaves other code without colors.
+- `SplitSlides` cuts a text into slides at each `---` with a blank line before and after it. `ExtractFrontmatter` finds the settings at the top of a text, and `CollectDirectives`, `CollectComponents` and `CollectFootnotes` find the boxes, components and footnotes. All five give positions in your text and copy nothing.
+
+:::warning
+The module keeps its work in memory that all threads share, so let one thread render at a time. A program that uses it reserves about 537 MB of addresses. The program above fills less than 12 MB of them.
+:::
+
+- Types: `Options`, `Result`, `Frontmatter`, `SlideSlice`, `DirectiveAttr`, `DirectiveHeader`, `DirectiveBlock`, `AdmonitionHeader`, `ComponentAttr`, `ComponentTag`, `FootnoteEntry`.
+- More types, for the work inside the module: `CodeSymbols`, `FenceState`, `MdLink`, `MdRun`, `MdBracket`, `MdReferred`, `MdBlock`, `MdTarget`, `MdFootnoteDef`.
+- Constants for components: `ComponentReject` = 0, `ComponentEscape` = 1, `ComponentDataTag` = 2.
+- Constants for limits: `SourceLimit` = 1048576, `TextLimit` = 2097152, `BlockLimit` = 65536, `DepthLimit` = 64, `TargetLimit` = 4096, `InlineLimit` = 65536, `RunLimit` = 8192, `BracketLimit` = 1024, `FootnoteLimit` = 256, `MathDepthLimit` = 32, `MathInputLimit` = 16384, `MathStepsLimit` = 16384, `CodeLimit` = 65536, `CodeDepth` = 4096, `SlideLimit` = 512, `DirectiveAttrLimit` = 64, `ComponentAttrLimit` = 64.
+
+```text
+func Render(src: []u8, out: []mut u8) -> Result
+func RenderStrict(src: []u8, out: []mut u8) -> Result
+func RenderWithOptions(src: []u8, out: []mut u8, opts: Options) -> Result
+func DefaultOptions() -> Options
+func StrictOptions() -> Options
+func RenderMath(tex: []u8, display: bool, out: []mut u8) -> Result
+func Highlight(language: str, code: []u8, out: []mut u8) -> Result
+func ExtractFrontmatter(src: []u8) -> Frontmatter
+func SplitSlides(src: []u8, mut out: []mut SlideSlice) -> usize
+func ParseDirectiveHeader(rawLine: []u8) -> DirectiveHeader
+func ParseDirectiveAttrs(attrs: []u8, mut out: []mut DirectiveAttr) -> usize
+func ParseAdmonitionHeader(text: []u8) -> AdmonitionHeader
+func ParseComponentTag(src: []u8, at: usize, line: usize) -> ComponentTag
+func ParseComponentAttrs(attrs: []u8, mut out: []mut ComponentAttr) -> usize
+func CollectComponents(src: []u8, mut out: []mut ComponentTag) -> usize
+func CollectDirectives(src: []u8, mut out: []mut DirectiveBlock) -> usize
+func CollectFootnotes(src: []u8, mut out: []mut FootnoteEntry) -> usize
+```
+
+## Graduated: `std.scene3d` (formerly `x.scene3d`)
+
+[Send scene updates](/docs/scene3d#send-scene-updates) to a WebGPU player with [`std.scene3d`](/api/std.scene3d). The `Scene` functions describe the scene. The `Gpu` functions write draw commands. To schedule compute, indirect draws and post-processing in a graph, see [Selena](/docs/scene3d#build-parallax).
 
 - Types: `DrawCmdHeader`, `Aabb`, `SceneSyncHeader`, `CameraSync`, `TransformSync`, `MaterialSync`, `InstanceDelta`, `MeshSurface`, `MeshSync`.
 - Values of `RenderPass`: `Opaque`, `AlphaMask`, `Transparent`, `Shadow`, `PostFX`.
@@ -183,9 +232,9 @@ func SceneEncodeMeshFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) 
 func SceneEncodeMeshFrameWithShaderV2(mut state: []mut u8, packet: []u8, mut b: []mut u8, shader: []u8) -> u32
 ```
 
-## x.textlayout
+## Graduated: `std.textlayout` (formerly `x.textlayout` and `x.font`)
 
-It reads TrueType fonts, places the letters with their kerning, breaks lines, and draws letters into a bitmap or an atlas for the graphics card. The sample under `x.font` measures a word with it.
+It reads TrueType fonts, places the letters with their kerning, shapes i18n/BiDi/Arabic text, breaks lines, presents paragraphs, and draws letters into a bitmap or an atlas for the graphics card. The sample below measures a word with it.
 
 Results with an `err` field use the numbers of the `TL_ERR_...` constants. 0 means that all went well.
 
@@ -243,26 +292,23 @@ func RasterizeSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, h
 func RasterizeMSDF(pts: []OutlinePoint, contours: []OutlineContour, width: i32, height: i32, pixel_range: f64, mut pixels_out: []mut u8) -> GlyphBitmapInfo
 ```
 
-## x.font
+## Font authoring in `std.textlayout` (formerly `x.font`)
 
 This program draws a simple sans-serif font, writes it as a TrueType file in memory and measures a word with it:
 
 ```kuda
 pkg main
 
-import (
-    x.font
-    x.textlayout
-)
+import std.textlayout
 
-var doc: font.FontDoc
+var doc: textlayout.FontDoc
 var file: [200000]u8
 
 func main() uses /io/stdout:wo {
-    let dna = font.DefaultSansDNA()
-    font.DocInit(&mut doc, "Demo", "Regular", dna)
-    font.GenerateParametricASCII(&mut doc, dna)
-    let made = font.EncodeTTF(&doc, file)
+    let dna = textlayout.DefaultSansDNA()
+    textlayout.DocInit(&mut doc, "Demo", "Regular", dna)
+    textlayout.GenerateParametricASCII(&mut doc, dna)
+    let made = textlayout.EncodeTTF(&doc, file)
     println("{} bytes, error {}", made.len, made.err)
 
     let data = file[0..made.len]
@@ -272,7 +318,7 @@ func main() uses /io/stdout:wo {
 ```
 
 ```text
-17156 bytes, error 0
+17420 bytes, error 0
 38.080000 pixels wide
 ```
 
@@ -298,10 +344,16 @@ format=ttf upm=1000 glyphs=5 ascender=800 descender=-200 cmap_format=12 axes=0
 | `kuda font subset` | Keeps only the letters of a text |
 | `kuda font specimen` | Draws a sheet with the letters as SVG |
 
-- Types: `VarAxis`, `VarAxisMap`, `VarPointDelta`, `VarGlyphDelta`, `ParametricDNA`, `FontPoint`, `FontContour`, `GlyphEntry`, `KernPair`, `LigatureRule`, `FontDoc`, `EncodeResult`, `LintDiag`, `LintResult`, `TableRec`, `GlyphBuilder`, `KfBrWriter`, `KfBrReader`, `KfHuffDec`.
+Kuda reads its own WOFF files, but it refuses WOFF files with compressed tables and many WOFF 2.0 files that other tools made. [Typefaces and fonts](https://github.com/odvcencio/kuda/blob/main/docs/TYPEFACES_AND_FONTS.md) describes the text format, the limits and what each mistake means.
+
+A document can also hold parts that several letters share (`AddComponent`), one distance for whole groups of letters (`SetKernClass`, `SetClassKern`), letters that replace one to three others (`AddSubstRule`), anchors for accents (`AddAnchor`) and names for points on the axes of a variable font (`AddVarInstance`).
+
+- Types: `VarAxis`, `VarAxisMap`, `VarPointDelta`, `VarGlyphDelta`, `ParametricDNA`, `FontPoint`, `FontContour`, `GlyphEntry`, `KernPair`, `LigatureRule`, `FontDoc`, `EncodeResult`, `LintDiag`, `LintResult`, `TableRec`, `GlyphBuilder`, `KfBrWriter`, `KfBrReader`, `KfHuffDec`, `FontMeta`, `KernClass`, `ClassKern`, `GlyphAnchor`, `FontComponent`, `VarInstance`, `SubstRule`.
 - Constants: `KF_OK` = 0, `KF_ERR_INVALID_ARG` = 1, `KF_ERR_BUFFER_FULL` = 2, `KF_ERR_PARSE` = 3, `KF_ERR_NOT_FOUND` = 4, `KF_ERR_BAD_WOFF` = 5, `KF_ERR_BAD_METRICS` = 6, `KF_ERR_BAD_KDFONT` = 7, `SERIF_NONE` = 0, `SERIF_SLAB` = 1, `SERIF_BRACKETED` = 2, `SERIF_WEDGE` = 3, `KF_LINT_MISSING_NOTDEF` = 1, `KF_LINT_WINDING` = 2, `KF_LINT_SELF_INTERSECT` = 3, `KF_LINT_EXTREMA` = 4.
-- More constants: `KF_LINT_BASELINE` = 5, `KF_LINT_ADVANCE` = 6, `KF_LINT_BBOX` = 7, `KF_LINT_COLLISION` = 8, `KF_LINT_METRIC` = 9, `KF_MAX_GLYPHS` = 128, `KF_MAX_CONTOURS` = 1024, `KF_MAX_POINTS` = 4096, `KF_MAX_KERNS` = 64, `KF_MAX_LIGATURES` = 32, `KF_MAX_AXES` = 8, `KF_MAX_LINT` = 64.
-- Constants for variable fonts: `KF_MAX_AVAR_STOPS` = 8, `KF_MAX_VAR_REGIONS` = 16, `KF_MAX_MASTERS` = 8, `KF_MAX_MASTER_DELTAS` = 256, `KF_MAX_MASTER_DPTS` = 2048.
+- More constants: `KF_LINT_BASELINE` = 5, `KF_LINT_ADVANCE` = 6, `KF_LINT_BBOX` = 7, `KF_LINT_COLLISION` = 8, `KF_LINT_METRIC` = 9, `KF_MAX_GLYPHS` = 384, `KF_MAX_CONTOURS` = 4096, `KF_MAX_POINTS` = 32768, `KF_MAX_KERNS` = 512, `KF_MAX_LIGATURES` = 128, `KF_MAX_AXES` = 8, `KF_MAX_LINT` = 64.
+- Limits of one glyph and of its parts: `KF_MAX_GLYPH_PTS` = 256, `KF_MAX_GLYPH_CONTOURS` = 16, `KF_MAX_COMPONENTS` = 64, `KF_MAX_COMP_PTS` = 2048, `KF_MAX_COMP_CONS` = 256, `KF_MAX_ANCHORS` = 512, `KF_MAX_SUBS` = 128.
+- Limits of kerning classes: `KF_MAX_KERN_CLASSES` = 64, `KF_MAX_CLASS_MEMBERS` = 1024, `KF_MAX_CLASS_KERNS` = 512.
+- Constants for variable fonts: `KF_MAX_AVAR_STOPS` = 8, `KF_MAX_VAR_REGIONS` = 16, `KF_MAX_MASTERS` = 8, `KF_MAX_MASTER_DELTAS` = 1536, `KF_MAX_MASTER_DPTS` = 98304, `KF_MAX_INSTANCES` = 16.
 
 ```text
 func DefaultSansDNA() -> ParametricDNA
@@ -316,6 +368,12 @@ func GenerateParametricASCII(doc: &mut FontDoc, dna: ParametricDNA) -> i32
 func SetGlyphOutline(doc: &mut FontDoc, cp: u32, advance: u16, pts: []FontPoint, contours: []FontContour) -> i32
 func SetKernPair(doc: &mut FontDoc, left_cp: u32, right_cp: u32, value: i16) -> i32
 func AddLigature(doc: &mut FontDoc, first_cp: u32, second_cp: u32, glyph_cp: u32) -> i32
+func AddComponent(doc: &mut FontDoc, name: []u8, pts: []FontPoint, cons: []FontContour) -> i32
+func SetKernClass(doc: &mut FontDoc, name: []u8, members: []u32) -> i32
+func SetClassKern(doc: &mut FontDoc, left_name: []u8, right_name: []u8, value: i16) -> i32
+func AddSubstRule(doc: &mut FontDoc, tag: u32, in_cps: []u32, out_cp: u32) -> i32
+func AddAnchor(doc: &mut FontDoc, cp: u32, group: u8, is_mark: bool, x: i16, y: i16) -> i32
+func AddVarInstance(doc: &mut FontDoc, name: []u8, tags: []u32, vals: []f64) -> i32
 func SetAxisAvar(doc: &mut FontDoc, tag: u32, from_vals: []f64, to_vals: []f64) -> i32
 func SetMasterDelta(doc: &mut FontDoc, tag: u32, peak_user_val: f64, cp: u32, d_adv: i16, dpts: []VarPointDelta) -> i32
 func InstanceVariableFace(doc: &FontDoc, tags: []u32, vals: []f64, out_doc: &mut FontDoc) -> i32
@@ -335,63 +393,13 @@ func LintFace(doc: &FontDoc, mut diags: []mut LintDiag) -> LintResult
 func RenderSpecimenSVG(doc: &FontDoc, hero_cp: u32, mut out: []mut u8) -> usize
 ```
 
-## x.slides
+## Graduated: `std.media` (formerly `x.media`)
 
-It answers questions such as: how far is this step after 250 milliseconds, and where is the picture then? This program follows one movement of a second:
-
-```kuda
-pkg main
-
-import x.slides
-
-func main() uses /io/stdout:wo {
-    var ms: i32 = 0
-    while ms <= 1000 {
-        let p = slides.CueProgress(ms, 0, 1000)
-        println("{} ms: {}", ms, slides.EaseInOutCubic(p))
-        ms += 250
-    }
-}
-```
-
-```text
-0 ms: 0.000000
-250 ms: 0.062500
-500 ms: 0.500000
-750 ms: 0.937500
-1000 ms: 1.000000
-```
-
-```text
-func Clamp01(x: f64) -> f64
-func FrameToMs(frame: i64, fps: i64) -> i64
-func MsToFrame(ms: i64, fps: i64) -> i64
-func BeatToMs(beat: f64, bpm: f64) -> i64
-func MsToBeat(ms: i64, bpm: f64) -> f64
-func CueProgress(elapsed_ms: i64, delay_ms: i64, duration_ms: i64) -> f64
-func EaseLinear(t: f64) -> f64
-func EaseInCubic(t: f64) -> f64
-func EaseOutCubic(t: f64) -> f64
-func EaseInOutCubic(t: f64) -> f64
-func EaseCubicBezier(t: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
-func EaseSteps(t: f64, steps: i64) -> f64
-func SpringDamped(t: f64, stiffness: f64, damping: f64) -> f64
-func BeatPulse(beat_phase: f64) -> f64
-func TransitionWeight(kind: i64, progress: f64) -> f64
-func KineticOpacity(preset: i64, p: f64) -> f64
-func KineticOffsetY(preset: i64, p: f64) -> f64
-func KineticScale(preset: i64, p: f64) -> f64
-func KineticBlur(preset: i64, p: f64) -> f64
-func MixPcm16Clamped(a: i32, b: i32) -> i32
-func SynthAudioCueSample(cue_kind: i64, sample_idx: i64, sample_rate: i64) -> i32
-func FillAudioCueBuf(cue_kind: i64, sample_rate: i64, mut out: []mut i16)
-```
-
-## x.media
-
-Reading single bits, a small audio codec (IMA ADPCM), comparing blocks of pixels, turning YUV colors into RGB, and positions in an audio ring buffer. The module also declares two capabilities, `MediaVideo` and `MediaAudio`.
+Reading single bits, a small audio codec (IMA ADPCM), comparing blocks of pixels, turning YUV colors into RGB, positions in an audio ring buffer, and clamped PCM mixing. The module also declares two capabilities, `MediaVideo` and `MediaAudio`.
 
 - Types: `BitReaderState`, `ImaAdpcmState`, `AudioRingIdx`.
+
+`MixPcm16Clamped` adds two sound samples of 16 bits and keeps the sum between -32767 and 32767.
 
 ```text
 func BitReaderNew(byte_len: usize) -> BitReaderState
@@ -405,16 +413,17 @@ func Sad4x4(a: []u8, stride_a: usize, b: []u8, stride_b: usize) -> u32
 func YuvToRgbPixel(y: u8, u: u8, v: u8) -> u32
 func AudioRingAvail(r: AudioRingIdx) -> u64
 func AudioRingNextSlot(pos: u64, mask: u64) -> usize
+func MixPcm16Clamped(a: i32, b: i32) -> i32
 ```
 
-## x.netplay
+## Moved: `shimu.netplay` (formerly `x.netplay`)
 
-In a game over the network, each machine computes the world from the same inputs, and a checksum shows whether they still agree:
+`x.netplay` moved out of this repository into `shimu.netplay`. The sample below illustrates the API:
 
-```kuda
+```kuda no_check
 pkg main
 
-import x.netplay
+import shimu.netplay
 
 func play(presses: [3]u16) -> u64 {
     var state: u64 = 1
@@ -447,21 +456,21 @@ func InputFrameValid(f: InputFrame) -> bool
 func RollbackStepWorld(state_hash: u64, frame: u32, ax: i16, ay: i16, buttons: u16) -> u64
 ```
 
-## x.turboquant
+## Folded: `std.sci` (formerly `x.turboquant`)
 
-For search in large lists of vectors, as in the TurboQuant paper (arXiv 2504.19874). This program packs four numbers of 4 bits into two bytes and unpacks them again:
+For search in large lists of vectors, as in the TurboQuant paper (arXiv 2504.19874). These primitives now live in `std.sci`. This program packs four numbers of 4 bits into two bytes and unpacks them again:
 
 ```kuda
 pkg main
 
-import x.turboquant
+import std.sci
 
 func main() uses /io/stdout:wo {
     let codes: [4]u8 = [3, 15, 0, 7]
     var packed: [2]u8
-    println("{} bytes", turboquant.Pack4bit(codes, packed))
+    println("{} bytes", sci.Pack4bit(codes, packed))
     var back: [4]u8
-    turboquant.Unpack4bit(packed, back, 4)
+    sci.Unpack4bit(packed, back, 4)
     println("{} {} {} {}", back[0], back[1], back[2], back[3])
 }
 ```
@@ -488,7 +497,7 @@ func AdcScoreLut4bit(packed: []u8, lut: []f32, dim: usize) -> f32
 
 ## x.browser
 
-This module exists only in programs for the target `browser`. [Web servers and pages](/docs/web-and-kdm) has a sample. Values of the page have the type `browser.Value`, and you use their fields and methods as in JavaScript. Six more names do what Kuda has no words for:
+This module exists only in programs for the target `browser`. [Web servers and pages](/docs/web-and-kdm) has a sample. Values of the page have the type `browser.Value`, and you use their fields and methods as in JavaScript. These names do what Kuda has no words for:
 
 | Kuda | JavaScript |
 | --- | --- |
@@ -497,6 +506,50 @@ This module exists only in programs for the target `browser`. [Web servers and p
 | `browser.Object.{ mode: "open", size: 3 }` | `{ mode: "open", size: 3 }` |
 | `browser.Array(1, 2, 3)` | `[1, 2, 3]` |
 | `browser.Type(value)` | `typeof value` |
+| `browser.IsInstance(value, host.Date)` | `value instanceof Date` |
+| `browser.Get(options, "width") ?? 640` | `options?.width ?? 640` |
+| `browser.Invoke(item, "close")` | `item?.close?.()` |
+| `browser.Undefined()` | `undefined` |
+| `browser.U32(n)` and `browser.I32(n)` | `n >>> 0` and `n \| 0` |
+| `browser.Await(promise)` | `await promise` |
+| `browser.Try(run, recover)` | `run()`, and `recover(error)` if it throws |
+| `browser.TryAsync(run, recover)` | The same for a function that waits. The result is a promise. |
+| `browser.Throw(error)` | `throw error` |
 | `browser.Extend(host.Object, setup, "bump", bump)` | A class that extends `Object`, with one method `bump` |
 
 In this table `host` is `browser.Global()`. `setup` and `bump` are functions of your program. Their first parameter is the object itself.
+
+A function or closure that calls `browser.Await` waits without stopping the page. This program loads a text when somebody clicks, and shows another one if that fails:
+
+```kuda no_check
+pkg page
+
+import x.browser
+
+func load() -> browser.Value {
+    let answer = browser.Await(browser.Global().fetch("/note.txt"))
+    return browser.Await(answer.text())
+}
+
+func sorry(error: browser.Value) -> str {
+    return "No answer"
+}
+
+func main() {
+    let page = browser.Global().document
+    let note = page.querySelector("#note")
+    page.querySelector("#load").onclick = |event: browser.Value| {
+        note.textContent = "Loading"
+        note.textContent = browser.Await(browser.TryAsync(load, sorry))
+    }
+}
+```
+
+```sh
+kuda check --target=browser page.kd
+kuda build --target=browser page.kd page.js
+```
+
+`--compact` after `--target=browser` makes the file smaller: 339 bytes instead of 519 for this program.
+
+`defer` also runs when a promise fails. A file can import other JavaScript modules, and with `@export` it can be one. [The reference for browser programs](https://github.com/odvcencio/kuda/blob/main/docs/WEB_AND_GFX3D.md#write-browser-code-in-kuda) shows both, and lists the parts of Kuda that this target does not support.

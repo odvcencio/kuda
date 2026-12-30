@@ -1,0 +1,787 @@
+// GPU-driven bounded meshlets (cluster foundation for mesh shaders / indirect draw).
+//
+// Each meshlet holds up to MaxMeshletVerts (64) unique vertices and
+// MaxMeshletTris (124) triangles, indexed locally via u8 triples, together
+// with a conservative bounding sphere and a backface normal cone.
+pkg std.selena
+
+import std.math as numeric
+
+const (
+    MaxMeshletVerts: usize = 64
+    MaxMeshletTris: usize = 124
+    meshletMaxLocalTris: usize = 372
+    meshletChunkTris: usize = 32768
+    meshletBitWords: usize = 512
+    meshletFullScanLimit: usize = 2048
+    meshletWindowLimit: usize = 256
+    mshEpsF64: f64 = 2.220446049250313e-16
+)
+
+enum MeshletBuildErr {
+    NoErr,
+    EmptyMesh,
+    BadIndexCount,
+    BadIndex,
+    NonFiniteVertex,
+    MeshletsFull,
+    VertsFull,
+    TrisFull,
+}
+
+struct MeshletDesc {
+    vertOffset: u32,
+    vertCount: u8,
+    triOffset: u32,
+    triCount: u8,
+    center: Vec3,
+    radius: f32,
+    coneApex: Vec3,
+    coneAxis: Vec3,
+    coneCutoff: f32,
+}
+
+struct FrustumPlane {
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    d: f32,
+}
+
+struct MeshletBuildResult {
+    ok: bool,
+    err: MeshletBuildErr,
+    meshletCount: u32,
+    vertCount: u32,
+    triCount: u32,
+}
+
+@assert_fact(allocates == none)
+func mshDot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@assert_fact(allocates == none)
+func mshSub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@assert_fact(allocates == none)
+func mshAdd(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@assert_fact(allocates == none)
+func mshScale(a: Vec3, s: f64) -> Vec3 {
+    return Vec3.{ x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@assert_fact(allocates == none)
+func mshCross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@assert_fact(allocates == none)
+func mshLen2(a: Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@assert_fact(allocates == none)
+func mshMaxCoord(a: Vec3) -> f64 {
+    return math.max(math.abs(a.x), math.max(math.abs(a.y), math.abs(a.z)))
+}
+
+@assert_fact(allocates == none)
+func mshLenScaled(x: f64, y: f64, z: f64) -> f64 {
+    let ax = math.abs(x)
+    let ay = math.abs(y)
+    let az = math.abs(z)
+    let m = math.max(ax, math.max(ay, az))
+    if m == 0.0 || !numeric.IsFiniteF64(m) {
+        return m
+    }
+    let sx = ax / m
+    let sy = ay / m
+    let sz = az / m
+    return m * math.sqrt(sx * sx + sy * sy + sz * sz)
+}
+
+@assert_fact(allocates == none)
+func mshDist(a: Vec3, b: Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    if numeric.IsFiniteF64(dx) && numeric.IsFiniteF64(dy) && numeric.IsFiniteF64(dz) {
+        return mshLenScaled(dx, dy, dz)
+    }
+    let hx = 0.5 * a.x - 0.5 * b.x
+    let hy = 0.5 * a.y - 0.5 * b.y
+    let hz = 0.5 * a.z - 0.5 * b.z
+    return 2.0 * mshLenScaled(hx, hy, hz)
+}
+
+@assert_fact(allocates == none)
+func mshMid(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: 0.5 * a.x + 0.5 * b.x, y: 0.5 * a.y + 0.5 * b.y, z: 0.5 * a.z + 0.5 * b.z }
+}
+
+@assert_fact(allocates == none)
+func mshFinite(a: Vec3) -> bool {
+    return numeric.IsFiniteF64(a.x) && numeric.IsFiniteF64(a.y) && numeric.IsFiniteF64(a.z)
+}
+
+@assert_fact(allocates == none)
+func mshUnit(a: Vec3) -> Vec3 {
+    let m = math.max(math.abs(a.x), math.max(math.abs(a.y), math.abs(a.z)))
+    if m == 0.0 || !numeric.IsFiniteF64(m) {
+        return Vec3.{  }
+    }
+    let d = Vec3.{ x: a.x / m, y: a.y / m, z: a.z / m }
+    return mshScale(d, 1.0 / math.sqrt(mshLen2(d)))
+}
+
+struct mshTriNorm {
+    n: Vec3,
+    valid: bool,
+}
+
+@assert_fact(allocates == none)
+func mshTriUnitNormal(a: Vec3, b: Vec3, c: Vec3) -> mshTriNorm {
+    var e1 = mshSub(b, a)
+    var e2 = mshSub(c, a)
+    if !mshFinite(e1) || !mshFinite(e2) {
+        e1 = Vec3.{ x: 0.5 * b.x - 0.5 * a.x, y: 0.5 * b.y - 0.5 * a.y, z: 0.5 * b.z - 0.5 * a.z }
+        e2 = Vec3.{ x: 0.5 * c.x - 0.5 * a.x, y: 0.5 * c.y - 0.5 * a.y, z: 0.5 * c.z - 0.5 * a.z }
+    }
+    let m1 = mshMaxCoord(e1)
+    let m2 = mshMaxCoord(e2)
+    if m1 == 0.0 || m2 == 0.0 || !numeric.IsFiniteF64(m1) || !numeric.IsFiniteF64(m2) {
+        return mshTriNorm.{  }
+    }
+    let u1 = mshScale(e1, 1.0 / m1)
+    let u2 = mshScale(e2, 1.0 / m2)
+    let n = mshCross(u1, u2)
+    let nLen = mshLenScaled(n.x, n.y, n.z)
+    if nLen == 0.0 || !numeric.IsFiniteF64(nLen) {
+        return mshTriNorm.{  }
+    }
+    return mshTriNorm.{ n: mshScale(n, 1.0 / nLen), valid: true }
+}
+
+@assert_fact(allocates == none)
+func mshTriCentroid(positions: []Vec3, indices: []u32, triIdx: usize) -> Vec3 {
+    let a = positions[indices[triIdx * 3] as usize]
+    let b = positions[indices[triIdx * 3 + 1] as usize]
+    let c = positions[indices[triIdx * 3 + 2] as usize]
+    let inv3 = 1.0 / 3.0
+    let sx = a.x + b.x + c.x
+    let sy = a.y + b.y + c.y
+    let sz = a.z + b.z + c.z
+    if numeric.IsFiniteF64(sx) && numeric.IsFiniteF64(sy) && numeric.IsFiniteF64(sz) {
+        return Vec3.{ x: sx * inv3, y: sy * inv3, z: sz * inv3 }
+    }
+    return Vec3.{ x: a.x * inv3 + b.x * inv3 + c.x * inv3, y: a.y * inv3 + b.y * inv3 + c.y * inv3, z: a.z * inv3 + b.z * inv3 + c.z * inv3 }
+}
+
+@assert_fact(allocates == none)
+func mshTriNormal(positions: []Vec3, indices: []u32, triIdx: usize) -> Vec3 {
+    let a = positions[indices[triIdx * 3] as usize]
+    let b = positions[indices[triIdx * 3 + 1] as usize]
+    let c = positions[indices[triIdx * 3 + 2] as usize]
+    return mshTriUnitNormal(a, b, c).n
+}
+
+@assert_fact(allocates == none)
+func mshBitGet(words: &[meshletBitWords]u64, idx: usize) -> bool {
+    let w = idx >> 6
+    let b = (idx & 63) as u64
+    return (words[w] & (1u64 << b)) != 0u64
+}
+
+@assert_fact(allocates == none)
+func mshBitSet(words: &mut [meshletBitWords]u64, idx: usize) {
+    let w = idx >> 6
+    let b = (idx & 63) as u64
+    words[w] |= (1u64 << b)
+}
+
+@assert_fact(allocates == none)
+func mshFindLocalVert(localVerts: &[MaxMeshletVerts]u32, localCount: usize, vertIdx: u32) -> i32 {
+    for i in 0..localCount {
+        if localVerts[i] == vertIdx {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+@assert_fact(allocates == none)
+func mshNewVertCount(localVerts: &[MaxMeshletVerts]u32, localCount: usize, i0: u32, i1: u32, i2: u32) -> usize {
+    var added: usize = 0
+    if mshFindLocalVert(localVerts, localCount, i0) < 0 {
+        added += 1
+    }
+    if i1 != i0 && mshFindLocalVert(localVerts, localCount, i1) < 0 {
+        added += 1
+    }
+    if i2 != i0 && i2 != i1 && mshFindLocalVert(localVerts, localCount, i2) < 0 {
+        added += 1
+    }
+    return added
+}
+
+@assert_fact(allocates == none)
+func mshAppendVert(localVerts: &mut [MaxMeshletVerts]u32, localCount: &mut usize, vertIdx: u32) -> u8 {
+    let existing = mshFindLocalVert(localVerts, *localCount, vertIdx)
+    if existing >= 0 {
+        return existing as u8
+    }
+    let slot = *localCount
+    localVerts[slot] = vertIdx
+    * localCount = slot + 1
+    return slot as u8
+}
+
+struct mshSphere {
+    center: Vec3,
+    radius: f64,
+}
+
+@assert_fact(allocates == none)
+func mshMaxDistFrom(positions: []Vec3, localVerts: &[MaxMeshletVerts]u32, localCount: usize, center: Vec3) -> f64 {
+    var maxD = 0.0
+    for i in 0..localCount {
+        let p = positions[localVerts[i] as usize]
+        let d = mshDist(p, center)
+        if d > maxD {
+            maxD = d
+        }
+    }
+    return maxD
+}
+
+@assert_fact(allocates == none)
+func mshRitterSphere(positions: []Vec3, localVerts: &[MaxMeshletVerts]u32, localCount: usize) -> mshSphere {
+    if localCount == 0 {
+        return mshSphere.{  }
+    }
+    let p0 = positions[localVerts[0] as usize]
+    var minX = p0
+    var maxX = p0
+    var minY = p0
+    var maxY = p0
+    var minZ = p0
+    var maxZ = p0
+    for i in 1..localCount {
+        let p = positions[localVerts[i] as usize]
+        if p.x < minX.x {
+            minX = p
+        }
+        if p.x > maxX.x {
+            maxX = p
+        }
+        if p.y < minY.y {
+            minY = p
+        }
+        if p.y > maxY.y {
+            maxY = p
+        }
+        if p.z < minZ.z {
+            minZ = p
+        }
+        if p.z > maxZ.z {
+            maxZ = p
+        }
+    }
+    // Candidate 1: AABB midpoint sphere (overflow-safe midpoint and scaled norms).
+    let boxCenter = Vec3.{ x: 0.5 * minX.x + 0.5 * maxX.x, y: 0.5 * minY.y + 0.5 * maxY.y, z: 0.5 * minZ.z + 0.5 * maxZ.z }
+    let boxRadius = mshMaxDistFrom(positions, localVerts, localCount, boxCenter)
+    // Candidate 2: Ritter sphere seeded from widest axis extreme pair.
+    let dx = mshDist(maxX, minX)
+    let dy = mshDist(maxY, minY)
+    let dz = mshDist(maxZ, minZ)
+    var pa = minX
+    var pb = maxX
+    var span = dx
+    if dy > span {
+        pa = minY
+        pb = maxY
+        span = dy
+    }
+    if dz > span {
+        pa = minZ
+        pb = maxZ
+        span = dz
+    }
+    var c = mshMid(pa, pb)
+    var r = 0.5 * span
+    for i in 0..localCount {
+        let p = positions[localVerts[i] as usize]
+        let d = mshDist(p, c)
+        if d > r && numeric.IsFiniteF64(d) {
+            let newR = 0.5 * r + 0.5 * d
+            let diff = mshSub(p, c)
+            if mshFinite(diff) {
+                let shift = (d - newR) / d
+                c = mshAdd(c, mshScale(diff, shift))
+            } else {
+                let hDiff = Vec3.{ x: 0.5 * p.x - 0.5 * c.x, y: 0.5 * p.y - 0.5 * c.y, z: 0.5 * p.z - 0.5 * c.z }
+                let shift = (d - newR) / (0.5 * d)
+                c = mshAdd(c, mshScale(hDiff, shift))
+            }
+            r = newR
+        }
+    }
+    let ritterRadius = mshMaxDistFrom(positions, localVerts, localCount, c)
+    if numeric.IsFiniteF64(ritterRadius) && ritterRadius < boxRadius {
+        return mshSphere.{ center: c, radius: ritterRadius }
+    }
+    return mshSphere.{ center: boxCenter, radius: boxRadius }
+}
+
+@assert_fact(allocates == none)
+func mshRoundUpF32(exact: f64) -> f32 {
+    if exact <= 0.0 {
+        return 0.0f32
+    }
+    let fMax = math.f32_from_bits(0x7f7fffff)
+    if !numeric.IsFiniteF64(exact) || exact > (fMax as f64) {
+        return math.f32_from_bits(0x7f800000)
+    }
+    let f = exact as f32
+    if (f as f64) < exact {
+        return numeric.NextAfterF32(f, fMax)
+    }
+    return f
+}
+
+struct mshCone {
+    apex: Vec3,
+    axis: Vec3,
+    cutoff: f32,
+}
+
+// Compute a conservative backface normal cone. For every non-degenerate
+// triangle t with outward unit normal n_t and vertex p_t, we revalidate
+// against the FINAL representable f64 apex with a scale-aware error margin:
+//   dot(p_t - apex, n_t) >= margin(p_t, apex)  and  dot(n_t, axis) >= cos(alpha)
+// where cutoff = sin(alpha) + safety margin. If the cone spans >= ~87 deg
+// half-angle or conservatism cannot be established after rounding, cutoff is
+// set to 1.0 so backface culling safely never rejects the cluster.
+@assert_fact(allocates == none)
+func mshComputeCone(positions: []Vec3, localVerts: &[MaxMeshletVerts]u32, localTris: &[meshletMaxLocalTris]u8, triCount: usize, center: Vec3) -> mshCone {
+    var avg = Vec3.{  }
+    var validTris: usize = 0
+    for t in 0..triCount {
+        let a = positions[localVerts[localTris[t * 3] as usize] as usize]
+        let b = positions[localVerts[localTris[t * 3 + 1] as usize] as usize]
+        let c = positions[localVerts[localTris[t * 3 + 2] as usize] as usize]
+        let tn = mshTriUnitNormal(a, b, c)
+        if tn.valid {
+            avg = mshAdd(avg, tn.n)
+            validTris += 1
+        }
+    }
+    if validTris == 0 || mshLenScaled(avg.x, avg.y, avg.z) <= 1.0e-6 {
+        return mshCone.{ apex: center, axis: Vec3.{ z: 1.0 }, cutoff: 1.0f32 }
+    }
+    let axis = mshUnit(avg)
+    if !mshFinite(axis) || mshLenScaled(axis.x, axis.y, axis.z) <= 0.5 {
+        return mshCone.{ apex: center, axis: Vec3.{ z: 1.0 }, cutoff: 1.0f32 }
+    }
+    var minDot = 1.0
+    for t in 0..triCount {
+        let a = positions[localVerts[localTris[t * 3] as usize] as usize]
+        let b = positions[localVerts[localTris[t * 3 + 1] as usize] as usize]
+        let c = positions[localVerts[localTris[t * 3 + 2] as usize] as usize]
+        let tn = mshTriUnitNormal(a, b, c)
+        if tn.valid {
+            let d = mshDot(tn.n, axis)
+            if !numeric.IsFiniteF64(d) || d < minDot {
+                minDot = d
+            }
+        }
+    }
+    if !numeric.IsFiniteF64(minDot) || minDot <= 0.05 {
+        return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+    }
+    let sinAlpha = math.sqrt(math.max(0.0, 1.0 - minDot * minDot))
+    let rawCutoff = sinAlpha + 1.0e-5
+    if !numeric.IsFiniteF64(rawCutoff) || rawCutoff >= 1.0 {
+        return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+    }
+    // Shift apex along -axis so every triangle plane satisfies dot(p - apex, n) >= margin.
+    var hasOffset = false
+    var maxOffset = 0.0
+    let cScale = mshMaxCoord(center)
+    for t in 0..triCount {
+        let a = positions[localVerts[localTris[t * 3] as usize] as usize]
+        let b = positions[localVerts[localTris[t * 3 + 1] as usize] as usize]
+        let c = positions[localVerts[localTris[t * 3 + 2] as usize] as usize]
+        let tn = mshTriUnitNormal(a, b, c)
+        if tn.valid {
+            let un = tn.n
+            let denom = mshDot(axis, un)
+            if denom <= 0.05 || !numeric.IsFiniteF64(denom) {
+                return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+            }
+            let da = mshDot(mshSub(a, center), un)
+            let db = mshDot(mshSub(b, center), un)
+            let dc = mshDot(mshSub(c, center), un)
+            if !numeric.IsFiniteF64(da) || !numeric.IsFiniteF64(db) || !numeric.IsFiniteF64(dc) {
+                return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+            }
+            let pMin = math.min(da, math.min(db, dc))
+            let vScale = math.max(math.max(mshMaxCoord(a), math.max(mshMaxCoord(b), mshMaxCoord(c))), math.max(cScale, 1.0))
+            let margin = 64.0 * mshEpsF64 * vScale
+            let off = (-pMin + margin) / denom
+            if !hasOffset || off > maxOffset {
+                hasOffset = true
+                maxOffset = off
+            }
+        }
+    }
+    if !hasOffset || !numeric.IsFiniteF64(maxOffset) {
+        return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+    }
+    var apex = mshSub(center, mshScale(axis, maxOffset))
+    if !mshFinite(apex) {
+        return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+    }
+    // Revalidate every triangle vertex against the FINAL rounded f64 apex.
+    // Push apex back conservatively up to 4 times if rounding eroded the margin;
+    // disable cone culling if conservatism cannot be proven.
+    var verified = false
+    for _iter in 0..4 {
+        var extraOff = 0.0
+        var allOk = true
+        let aScale = mshMaxCoord(apex)
+        for t in 0..triCount {
+            let a = positions[localVerts[localTris[t * 3] as usize] as usize]
+            let b = positions[localVerts[localTris[t * 3 + 1] as usize] as usize]
+            let c = positions[localVerts[localTris[t * 3 + 2] as usize] as usize]
+            let tn = mshTriUnitNormal(a, b, c)
+            if tn.valid {
+                let un = tn.n
+                let denom = mshDot(axis, un)
+                let da = mshDot(mshSub(a, apex), un)
+                let db = mshDot(mshSub(b, apex), un)
+                let dc = mshDot(mshSub(c, apex), un)
+                let vScale = math.max(math.max(mshMaxCoord(a), math.max(mshMaxCoord(b), mshMaxCoord(c))), math.max(aScale, 1.0))
+                let req = 16.0 * mshEpsF64 * vScale
+                if !numeric.IsFiniteF64(da) || !numeric.IsFiniteF64(db) || !numeric.IsFiniteF64(dc) || denom <= 0.05 {
+                    return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+                }
+                let pMin = math.min(da, math.min(db, dc))
+                if pMin < req {
+                    allOk = false
+                    let need = (req - pMin + 32.0 * mshEpsF64 * vScale) / denom
+                    if need > extraOff {
+                        extraOff = need
+                    }
+                }
+            }
+        }
+        if allOk {
+            verified = true
+            break
+        }
+        if !numeric.IsFiniteF64(extraOff) || extraOff <= 0.0 {
+            break
+        }
+        let nextApex = mshSub(apex, mshScale(axis, extraOff))
+        if !mshFinite(nextApex) {
+            break
+        }
+        apex = nextApex
+    }
+    if !verified {
+        return mshCone.{ apex: center, axis: axis, cutoff: 1.0f32 }
+    }
+    var cutoff = mshRoundUpF32(rawCutoff)
+    if !numeric.IsFiniteF32(cutoff) || cutoff >= 1.0f32 {
+        cutoff = 1.0f32
+    }
+    return mshCone.{ apex: apex, axis: axis, cutoff: cutoff }
+}
+
+func mshFail(err: MeshletBuildErr) -> MeshletBuildResult {
+    return MeshletBuildResult.{ ok: false, err: err }
+}
+
+// Build bounded GPU meshlets via greedy spatial clustering with vertex-reuse
+// and normal-alignment scoring. Every input triangle is emitted exactly once.
+func BuildMeshlets(positions: []Vec3, indices: []u32, mut meshlets: []mut MeshletDesc, mut meshletVerts: []mut u32, mut meshletTris: []mut u8) -> MeshletBuildResult {
+    if indices.len == 0 {
+        return mshFail(MeshletBuildErr.EmptyMesh)
+    }
+    if indices.len % 3 != 0 {
+        return mshFail(MeshletBuildErr.BadIndexCount)
+    }
+    for i in 0..positions.len {
+        if !mshFinite(positions[i]) {
+            return mshFail(MeshletBuildErr.NonFiniteVertex)
+        }
+    }
+    for i in 0..indices.len {
+        if (indices[i] as usize) >= positions.len {
+            return mshFail(MeshletBuildErr.BadIndex)
+        }
+    }
+    let totalTris = indices.len / 3
+    var outMeshlets: usize = 0
+    var outVerts: usize = 0
+    var outTris: usize = 0
+    var hasPrevCenter = false
+    var prevCenter = Vec3.{  }
+    var chunkBase: usize = 0
+    while chunkBase < totalTris {
+        var chunkLen = totalTris - chunkBase
+        if chunkLen > meshletChunkTris {
+            chunkLen = meshletChunkTris
+        }
+        var emitted: [meshletBitWords]u64
+        var remaining = chunkLen
+        var scanHint: usize = 0
+        let useFullScan = chunkLen <= meshletFullScanLimit
+        while remaining > 0 {
+            // Pick seed triangle closest to previous meshlet center (or minimum
+            // lexicographic centroid for the very first meshlet), explicitly
+            // seeding from the first remaining candidate (no finite sentinel).
+            var seed: usize = chunkLen
+            var hasSeed = false
+            var bestSeedDist = 0.0
+            var bestSeedC = Vec3.{  }
+            var inspected: usize = 0
+            var idx = scanHint
+            var scannedAll = false
+            while !scannedAll {
+                if idx >= chunkLen {
+                    idx = 0
+                }
+                if !mshBitGet(&emitted, idx) {
+                    let c = mshTriCentroid(positions, indices, chunkBase + idx)
+                    if hasPrevCenter {
+                        let dist = mshDist(c, prevCenter)
+                        if !hasSeed || dist < bestSeedDist {
+                            hasSeed = true
+                            bestSeedDist = dist
+                            seed = idx
+                        }
+                    } else {
+                        let better = !hasSeed || c.x < bestSeedC.x || (c.x == bestSeedC.x && (c.y < bestSeedC.y || (c.y == bestSeedC.y && c.z < bestSeedC.z)))
+                        if better {
+                            hasSeed = true
+                            bestSeedC = c
+                            seed = idx
+                        }
+                    }
+                    inspected += 1
+                    if !useFullScan && inspected >= meshletWindowLimit {
+                        break
+                    }
+                }
+                idx += 1
+                if idx >= chunkLen {
+                    idx = 0
+                }
+                if idx == scanHint {
+                    scannedAll = true
+                }
+            }
+            if !hasSeed || seed >= chunkLen {
+                break
+            }
+            var localVerts: [MaxMeshletVerts]u32
+            var localVertCount: usize = 0
+            var localTris: [meshletMaxLocalTris]u8
+            var localTriCount: usize = 0
+            var centroidSum = Vec3.{  }
+            var normalSum = Vec3.{  }
+            // Emit seed triangle.
+            let seedGlobal = chunkBase + seed
+            let s0 = indices[seedGlobal * 3]
+            let s1 = indices[seedGlobal * 3 + 1]
+            let s2 = indices[seedGlobal * 3 + 2]
+            localTris[0] = mshAppendVert(&mut localVerts, &mut localVertCount, s0)
+            localTris[1] = mshAppendVert(&mut localVerts, &mut localVertCount, s1)
+            localTris[2] = mshAppendVert(&mut localVerts, &mut localVertCount, s2)
+            localTriCount = 1
+            mshBitSet(&mut emitted, seed)
+            remaining -= 1
+            centroidSum = mshAdd(centroidSum, mshTriCentroid(positions, indices, seedGlobal))
+            normalSum = mshAdd(normalSum, mshTriNormal(positions, indices, seedGlobal))
+            scanHint = seed + 1
+            if scanHint >= chunkLen {
+                scanHint = 0
+            }
+            // Greedily grow the cluster by spatial proximity, vertex reuse, and
+            // normal alignment so bounding spheres and cones stay tight.
+            while localTriCount < MaxMeshletTris && remaining > 0 {
+                let clusterCenter = mshScale(centroidSum, 1.0 / (localTriCount as f64))
+                let avgNormal = mshUnit(normalSum)
+                let hasAvgNormal = mshLen2(avgNormal) > 0.0
+                var bestIdx: usize = chunkLen
+                var hasBest = false
+                var bestScore = 0.0
+                var candInspected: usize = 0
+                var ci = scanHint
+                var candDone = false
+                while !candDone {
+                    if ci >= chunkLen {
+                        ci = 0
+                    }
+                    if !mshBitGet(&emitted, ci) {
+                        let gIdx = chunkBase + ci
+                        let i0 = indices[gIdx * 3]
+                        let i1 = indices[gIdx * 3 + 1]
+                        let i2 = indices[gIdx * 3 + 2]
+                        let newVerts = mshNewVertCount(&localVerts, localVertCount, i0, i1, i2)
+                        if localVertCount + newVerts <= MaxMeshletVerts {
+                            let c = mshTriCentroid(positions, indices, gIdx)
+                            let dist = mshDist(c, clusterCenter)
+                            let reuseWeight = if newVerts == 0 {
+                                0.25
+                            } else {
+                                1.0 + 0.35 * (newVerts as f64)
+                            }
+                            var normalWeight = 1.0
+                            if hasAvgNormal {
+                                let tn = mshTriNormal(positions, indices, gIdx)
+                                if mshLen2(tn) > 0.0 {
+                                    let align = math.max(0.0, 1.0 - mshDot(tn, avgNormal))
+                                    normalWeight = 1.0 + 0.75 * align
+                                }
+                            }
+                            let score = dist * reuseWeight * normalWeight
+                            if !hasBest || score < bestScore {
+                                hasBest = true
+                                bestScore = score
+                                bestIdx = ci
+                            }
+                        }
+                        candInspected += 1
+                        if !useFullScan && candInspected >= meshletWindowLimit {
+                            break
+                        }
+                    }
+                    ci += 1
+                    if ci >= chunkLen {
+                        ci = 0
+                    }
+                    if ci == scanHint {
+                        candDone = true
+                    }
+                }
+                if !hasBest || bestIdx >= chunkLen {
+                    break
+                }
+                let bg = chunkBase + bestIdx
+                let b0 = indices[bg * 3]
+                let b1 = indices[bg * 3 + 1]
+                let b2 = indices[bg * 3 + 2]
+                let triOff = localTriCount * 3
+                localTris[triOff] = mshAppendVert(&mut localVerts, &mut localVertCount, b0)
+                localTris[triOff + 1] = mshAppendVert(&mut localVerts, &mut localVertCount, b1)
+                localTris[triOff + 2] = mshAppendVert(&mut localVerts, &mut localVertCount, b2)
+                localTriCount += 1
+                mshBitSet(&mut emitted, bestIdx)
+                remaining -= 1
+                centroidSum = mshAdd(centroidSum, mshTriCentroid(positions, indices, bg))
+                normalSum = mshAdd(normalSum, mshTriNormal(positions, indices, bg))
+            }
+            // Capacity checks before writing cluster outputs.
+            if outMeshlets >= meshlets.len {
+                return mshFail(MeshletBuildErr.MeshletsFull)
+            }
+            if localVertCount > meshletVerts.len - outVerts {
+                return mshFail(MeshletBuildErr.VertsFull)
+            }
+            let triByteCount = localTriCount * 3
+            if triByteCount > meshletTris.len - outTris {
+                return mshFail(MeshletBuildErr.TrisFull)
+            }
+            let sphere = mshRitterSphere(positions, &localVerts, localVertCount)
+            let cone = mshComputeCone(positions, &localVerts, &localTris, localTriCount, sphere.center)
+            for v in 0..localVertCount {
+                meshletVerts[outVerts + v] = localVerts[v]
+            }
+            for tb in 0..triByteCount {
+                meshletTris[outTris + tb] = localTris[tb]
+            }
+            meshlets[outMeshlets] = MeshletDesc.{ vertOffset: outVerts as u32, vertCount: localVertCount as u8, triOffset: outTris as u32, triCount: localTriCount as u8, center: sphere.center, radius: mshRoundUpF32(sphere.radius), coneApex: cone.apex, coneAxis: cone.axis, coneCutoff: cone.cutoff }
+            outMeshlets += 1
+            outVerts += localVertCount
+            outTris += triByteCount
+            hasPrevCenter = true
+            prevCenter = sphere.center
+        }
+        chunkBase += chunkLen
+    }
+    if outTris != totalTris * 3 {
+        return mshFail(MeshletBuildErr.TrisFull)
+    }
+    return MeshletBuildResult.{ ok: true, err: MeshletBuildErr.NoErr, meshletCount: outMeshlets as u32, vertCount: outVerts as u32, triCount: (outTris / 3) as u32 }
+}
+
+// Conservative frustum-sphere and backface normal-cone visibility test.
+// Frustum planes point inward (inside iff nx*x + ny*y + nz*z + d >= 0).
+@assert_fact(allocates == none)
+func MeshletVisible(m: &MeshletDesc, planes: [6]FrustumPlane, camPos: Vec3) -> bool {
+    if !mshFinite(m.center) || !numeric.IsFiniteF32(m.radius) || m.radius < 0.0f32 {
+        return true
+    }
+    let rad = m.radius as f64
+    for i in 0..6 {
+        let p = planes[i]
+        let nx = p.nx as f64
+        let ny = p.ny as f64
+        let nz = p.nz as f64
+        let d = p.d as f64
+        let nLen = mshLenScaled(nx, ny, nz)
+        if nLen > 0.0 && numeric.IsFiniteF64(nLen) && numeric.IsFiniteF64(d) {
+            let signedDist = nx * m.center.x + ny * m.center.y + nz * m.center.z + d
+            if numeric.IsFiniteF64(signedDist) && signedDist < -rad * nLen {
+                return false
+            }
+        }
+    }
+    if m.coneCutoff >= 0.0f32 && m.coneCutoff < 1.0f32 && numeric.IsFiniteF32(m.coneCutoff) && mshFinite(m.coneApex) && mshFinite(m.coneAxis) && mshFinite(camPos) {
+        let axisLen = mshLenScaled(m.coneAxis.x, m.coneAxis.y, m.coneAxis.z)
+        if axisLen > 0.0 && numeric.IsFiniteF64(axisLen) {
+            let dLen = mshDist(m.coneApex, camPos)
+            let dx = m.coneApex.x - camPos.x
+            let dy = m.coneApex.y - camPos.y
+            let dz = m.coneApex.z - camPos.z
+            if dLen > 0.0 && numeric.IsFiniteF64(dLen) && numeric.IsFiniteF64(dx) && numeric.IsFiniteF64(dy) && numeric.IsFiniteF64(dz) {
+                let ux = m.coneAxis.x / axisLen
+                let uy = m.coneAxis.y / axisLen
+                let uz = m.coneAxis.z / axisLen
+                let dot = dx * ux + dy * uy + dz * uz
+                let coordScale = math.max(mshMaxCoord(m.coneApex), math.max(mshMaxCoord(camPos), 1.0))
+                let errBound = 64.0 * mshEpsF64 * coordScale
+                if numeric.IsFiniteF64(dot) && dot >= (m.coneCutoff as f64) * dLen + errBound {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Write visible meshlet indices into outVisible and return the visible count
+// for indirect draw dispatch.
+@assert_fact(allocates == none)
+func CullMeshletsFrustumCone(meshlets: []MeshletDesc, planes: [6]FrustumPlane, camPos: Vec3, mut outVisible: []mut u32) -> u32 {
+    var count: usize = 0
+    for i in 0..meshlets.len {
+        if count >= outVisible.len {
+            break
+        }
+        if MeshletVisible(&meshlets[i], planes, camPos) {
+            outVisible[count] = i as u32
+            count += 1
+        }
+    }
+    return count as u32
+}

@@ -1,5 +1,8 @@
 # Sample brushed and polished reflection
 
+`ggxBRDF` computes how much light a rough or brushed surface reflects from
+one direction to another. Such a function is called a BRDF, and GGX is the
+model of roughness behind it.
 Use `ggxBRDF` for a direct light. This screen material sweeps the light
 direction across a copper-colored surface. Swap the two components of
 `alpha` to turn the elongated highlight by 90 degrees.
@@ -54,9 +57,11 @@ sampling distribution and brighten rough surfaces.
 | `ggxReflection(v,alpha,xi)` | Unit reflected direction in `xyz` and its probability density per steradian in `w`. Rejected draws return four zeros. |
 | `ggxPDF(v,l,alpha)` | Density per steradian for reflected direction `l`. Use it when another strategy chose `l`. |
 | `ggxBRDF(v,l,alpha,f0)` | RGB reflection per steradian. Multiply by the incident cosine `l.z` once. |
+| `ggxConductorFresnel(cosTheta,eta,k)` | Unpolarized complex-IOR conductor Fresnel reflectance for incident air (`eta` refractive index, `k` extinction). |
+| `ggxEnergyCompensation(nv,roughness,f0)` | RGB factor, at least 1, that gives back the light a rough surface loses in `ggxBRDF`. `nv` is the cosine of the view angle, `v.z` in the local frame. |
 
 Views on or below the horizon produce zero. A light below the horizon
-also has zero BRDF and PDF. The density over the upper hemisphere
+also has zero BRDF and probability density (PDF). The density over the upper hemisphere
 integrates to the probability of accepting a draw. For unit slope
 widths and a head-on view the density is `1/(4π)`, so half the draws
 are rejected.
@@ -71,11 +76,56 @@ is lost. The implementation floors the combined BRDF denominator at
 `1e-6` for grazing directions. The minimum width gives a finite highlight
 even at a requested width of zero.
 
+## Correct a rough metal
+
+A rough metal looks too dark, because `ggxBRDF` counts one reflection
+only. Multiply it by `ggxEnergyCompensation`:
+
+```selena
+material CastMetal kind screen {
+    param roughness: float = 0.6
+    surface(screen) -> color {
+        let v = normalize(vec3(-0.35,0.20,1.0))
+        let l = normalize(vec3(screen.uv*2.0-vec2(1.0),1.0))
+        let alpha = vec2(roughness*roughness)
+        let eta = vec3(0.18,0.42,1.37)
+        let k = vec3(3.42,2.35,1.77)
+        let f0 = ggxConductorFresnel(1.0,eta,k)
+        let once = ggxBRDF(v,l,alpha,f0)*l.z
+        return once*ggxEnergyCompensation(v.z,roughness,f0)
+    }
+}
+```
+
+- `roughness` is the perceptual roughness of a material. The slope width
+  is its square: `alpha = roughness*roughness`. A roughness below 0.1
+  counts as 0.1, because `ggxBRDF` keeps the width at 0.01 or more.
+- The factor is `1 + f0*(1/E - 1)`. `E` is the part of the light that
+  `ggxBRDF` reflects when `f0` is one. It falls from 1.00 for a smooth
+  surface to 0.31 for roughness 1 seen head-on.
+- The shader uses a fit of `1/E - 1` to a numerical integral of
+  `ggxBRDF`. `E` times the factor stays within 2% of one for roughness
+  0.1 to 1 and `nv` 0.05 to 1. The error grows to about 5% at `nv` 0.01.
+- The fit is for two equal widths. For a brushed metal pass
+  `sqrt(sqrt(alpha.x*alpha.y))`. The light that comes back then also
+  depends on the direction of the brush: one width 1.45 times the other
+  gave an error of up to about 8%, and twice the other up to about 17%.
+- The factor belongs to `ggxBRDF`. Do not apply it to
+  [`pbrEnvBRDFApprox`](SELENA_PBR.md), which has a different error.
+
+`ggxConductorFresnel(cosTheta,eta,k)` takes the index of refraction `eta`
+and the extinction `k` of the metal, for red, green and blue. The light
+comes from air. With `k = 0` it gives the values of a dielectric such as
+glass. An index that is zero in both, for example a parameter that nobody
+set, reflects all light at every angle. `eta = 1` with `k = 0` is air
+against air and reflects nothing. Negative values count as zero.
+
 ## Compare the CPU and GPU
 
 The [Kuda reference](../stdlib/selena/geometry/ggx.kd) is available via
 `import std.selena`. Use `selena.GGXVisible`, `selena.GGXReflection`,
-`selena.GGXPDF` and `selena.GGXBRDF` with arguments in shader order.
+`selena.GGXPDF`, `selena.GGXBRDF`, `selena.GGXConductorFresnel` and
+`selena.GGXEnergyCompensation` with arguments in shader order.
 Use `selena.Vec3` for vectors and reflectance and `[2]f64` for slope
 widths and random pairs. The returned `GGXSample` has `direction` and
 `pdf` fields.
@@ -99,4 +149,5 @@ and PDF, an independent BRDF and PDF evaluation, and the bounce weight
 with a PDF consistency check. The BRDF values and densities use
 `x/(0.125+x)` to retain bright narrow peaks in the byte range. The
 [geometry tests](../stdlib/selena/geometry/ggx_test.kd) also integrate
-the density and reflected energy independently over the hemisphere.
+the density and reflected energy independently over the hemisphere, and
+multiply the reflected energy of a white metal by the compensation.

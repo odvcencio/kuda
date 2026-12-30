@@ -38,7 +38,7 @@ svc/
 
 `main.kd` uses the package `store` with `import svc.store`, where `svc` is the name in `kuda.toml`. The name after `pkg` must be the name of the folder (`KD5003`). [`SPEC.md`](SPEC.md) has the rules for imports, `internal` folders and exported names.
 
-`kuda build`, `run`, `check`, `test` and `verify` take a file or a folder. `kuda check` and `kuda pkg` also take the path of a `kuda.toml`.
+`kuda build`, `run`, `check`, `test` and `verify` take a file or a folder. `kuda check`, `verify` and `pkg` also take the path of a `kuda.toml`.
 
 ### The manifest
 
@@ -70,13 +70,28 @@ Write each value on one line. A list over several lines stops the build with `KD
 
 ### Limit what a program can do
 
-`allow` lists paths and modes as in a `uses` row. The build stops with `KD4202` when a function of the project, or of a package that it imports, declares more. A project without `allow` has no limit. An empty list allows nothing.
+`allow` lists capabilities as in a `uses` row. The build stops with `KD4202` when a function of the project, or of a package that it imports, declares one that is not in the list. A project without `allow` has no limit. An empty list allows nothing.
 
-- An entry covers exactly its path: `/fs:ro` does not cover a function with `uses /fs/data:ro`. A stronger mode covers a weaker one.
+`allow` and `caps` know these entries:
+
+| Path | Modes |
+|---|---|
+| `/fs` | `ro`, `rw` |
+| `/net`, `/net/tcp`, `/net/udp` | `stat`, `ro`, `wo`, `rw` |
+| `/clock`, `/rand`, `/env`, `/io/stdin` | `ro` |
+| `/io/stdout`, `/io/stderr` | `wo` |
+| `/proc` | `exec`, `ctl` |
+| `/proc/fork`, `/gpu` | `ctl` |
+| `/unsafe`, `/unsafe/raw`, `/unsafe/ffi`, `/unsafe/mmio`, `/unsafe/asm` | without a mode, or with the usual one |
+
+- **Any other entry allows nothing, and there is no message.** Examples are `/window:rw`, `/gpu:rw`, `/fs:ctl` and `/fs/data:ro`. A program that declares one of these builds only without `allow`.
+- `rw` covers `ro`, and for `/net` also `wo` and `stat`. `/net` covers `/net/tcp` and `/net/udp`. `/proc:ctl` covers `/proc:exec` and `/proc/fork:ctl`.
 - Only the manifest of the project that you build counts. The `allow` row of a dependency does not limit that dependency.
-- `caps` on a dependency limits that dependency, and `pure = true` allows it nothing. More than that stops the build with `KD4305`.
+- `caps` on a dependency limits what that dependency declares, and `pure = true` allows it to declare nothing. More than that stops the build with `KD4305`.
 
-These are checks of the source. To enforce limits on the running program, use `kuda build --seal` or `kuda cell-run`, which the [compiler manual](../kudac/standalone/README.md) describes.
+These checks compare `uses` rows. The compiler makes sure that the row of `main` is complete, also for what the libraries do, so `allow` holds for the whole program. The row of another function can miss an entry. A dependency with `pure = true` that reads the clock in a function without a row still builds, and only the row of `main` shows `/clock:ro`. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rules for rows.
+
+To enforce limits on the running program, use [`kuda build --seal`](../kudac/standalone/README.md#seal-a-program) or [`kuda cell-run`](../kudac/standalone/README.md#run-a-sealed-program-in-a-sandbox).
 
 ### Dependencies
 
@@ -88,7 +103,7 @@ These are checks of the source. To enforce limits on the running program, use `k
 | `lib = { path = "../lib", caps = ["/net:ro"] }` | with a limit on its capabilities; `pure = true` allows none |
 | `lib = { module = "...", version = "...", private = true }` | a private module |
 
-The name on the left must be the `name` in the manifest of that package (`KD5000`). `import lib` uses its top folder, and `import lib.util` its folder `util`.
+The name on the left must be the `name` in the manifest of that package (`KD5000`). A package that you name by its module path also needs the same path as `module` in its own manifest (`KD5014`). `import lib` uses its top folder, and `import lib.util` its folder `util`.
 
 A build uses no network. Fetch modules first:
 
@@ -96,6 +111,8 @@ A build uses no network. Fetch modules first:
 kuda get                              # everything in [dependencies]
 kuda get github.com/odvcencio/deltadb@v0.5.0
 ```
+
+On Linux, `kuda get` fetches a public module from GitHub with `git`, if `git` is on your `PATH`. Otherwise it uses an HTTPS client of its own, which nobody outside this project has reviewed. [Fetch a module](../kudac/standalone/README.md#fetch-a-module) has the options.
 
 The compiler looks for a package in this order:
 
@@ -115,22 +132,25 @@ The cache is `$KUDA_MOD_CACHE`, or `$XDG_CACHE_HOME/kuda/mod`, or `$HOME/.cache/
 | `KD5002` | no such `std.` or `x.` module |
 | `KD5003` | the package is not found or not declared |
 | `KD5004` | an `internal` package is used from outside its parent folder |
-| `KD5005` | one folder has two `pkg` names |
+| `KD5005` | one folder has two `pkg` names; the message lists them with a file of each |
 | `KD5010` | a source does not match `kuda.lock` |
-| `KD5014` | the module is not in the cache, or has another name or version |
+| `KD5011` | one file imports two packages with the same last name; give one another name with `as` |
+| `KD5014` | the module is not in the cache, or its manifest has another module path or version |
 | `KD5015` | `kuda audit`: a version is neither a version tag nor a commit |
 
 ### The lockfile
 
-`kuda lock` writes `kuda.lock` with a digest of each source of your project and its dependencies:
+`kuda lock` writes `kuda.lock` with a digest of each source and each `*_test.kd` file of your project and its dependencies:
 
 ```sh
 kuda lock              # write kuda.lock
-kuda lock --verify     # compare it with the sources
+kuda lock --verify     # compare it with the files
 kuda audit             # the same, and check capabilities and versions
 ```
 
-Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
+Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want.
+
+`kuda test` reads the `*_test.kd` files without the lock, so you can change a test and run it. A `build`, `run` or `check` that names such a file, for example `kuda build -o e2e tests/e2e_test.kd`, compares it with the lock like any other source. v0.20.0 refuses a lock that lists tests, so everyone who builds the project needs a newer compiler. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
 
 ### Private modules
 
@@ -142,7 +162,7 @@ A module is private when its line has `private = true`, when `kuda get` gets `--
 - `git` cannot ask for a password (`GIT_TERMINAL_PROMPT=0`).
 - The files go to `private/` in the cache, in a folder with mode 0700.
 
-The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archive`, the limits for archives, and what happens on macOS.
+The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `kuda get --archive`, the limits for archives, and what happens on macOS.
 
 ---
 
@@ -153,7 +173,8 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 - `kuda doc stdlib/text.kd` prints the public declarations of a module, from a copy of this repository.
 - Modules allocate no memory. Where a result needs room, you pass a buffer.
 - A function that can fail says why with a typed error such as `NumberErr`. A search that finds nothing, and a formatter whose buffer is too short, return `none`. [`stdlib/README.md`](../stdlib/README.md) has the full rule.
-- A module needs a capability only where the table shows one.
+- `kuda doc` also shows the `uses` row of each function that needs a capability. A module can have more of them than the one call in the table.
+- The manual has [notes on single modules](../kudac/standalone/README.md#notes-on-single-libraries), such as the functions of `std.fs` and `std.http`.
 - `import std.fs` hides the built-in `fs` calls. Write `import std.fs as stdfs` to use both.
 
 ### Text, numbers and time
@@ -162,6 +183,8 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 |---|---|---|
 | `std.text` | search, split, parse and format text; Base64, hexadecimal and URL encoding | `ParseInt(data: []u8) -> i64 ! NumberErr` |
 | `std.base64` | encode and decode Base64, and get the size of the buffer first | `Encode(src: []u8, mut dst: []mut u8) -> usize ! Base64Err` |
+| `std.hex` | encode, decode and check hexadecimal text | `Encode(src: []u8, mut dst: []mut u8) -> usize ! HexErr` |
+| `std.uuid` | make random UUIDs (version 4), read and write them | `V4() -> !Uuid uses /rand:ro` |
 | `std.core` | clamp, align and hash small values; typed IDs | `ClampI64(v: i64, lo: i64, hi: i64) -> i64` |
 | `std.sort` | sort slices in place, also with your own order | `SortU32(mut a: []mut u32)` |
 | `std.collections` | lists, maps, sets, rings, heaps and arenas over your buffers | `NewList<T>(mut data: []mut T) -> List<T>` |
@@ -171,7 +194,7 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.math3d` | vectors, matrices and fixed-point numbers for 3D | `Vec3Dot(a: Vec3f, b: Vec3f) -> f32` |
 | `std.space` | give positions and transforms a type for their space | `Compose<A, B, C>(first: Xform<A, B>, second: Xform<B, C>) -> Xform<A, C>` |
 | `std.sci` | statistics, Fourier transforms and geometry | `MeanF64(xs: []f64) -> f64` |
-| `std.keyframes` | read a control curve at any sample rate | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
+| `std.keyframes` | read a control curve at any sample rate; convert between frames, beats and milliseconds; ease a movement | `Evaluate(points: []Point, clock: u64, rate: u32, divisor: u32, cursor: &mut usize) -> f64` |
 
 ### Files and data formats
 
@@ -179,6 +202,7 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 |---|---|---|
 | `std.fs` | copy and remove folders, hash files, read a whole file, replace a file in one step | `WriteFileAtomic(path: str, data: []u8) -> !usize uses /fs:rw, /rand:ro` |
 | `std.path` | join and normalize paths | `JoinInto(a: []u8, b: []u8, mut out: []mut u8) -> ?[]u8` |
+| `std.env` | read an environment variable as text, a number or a `bool`, with a default | `Int(name: str, fallback: i64) -> i64 uses /env:ro` |
 | `std.json` | read and write JSON | `ReadU64(s: []u8) -> u64 ! JsonErr` |
 | `std.toml` | read and write TOML 1.0 | `Next(r: &mut TomlReader) -> TomlToken ! TomlErr` |
 | `std.csv` | read and write CSV | `NewReader(data: []u8, delimiter: u8) -> CsvReader ! CsvErr` |
@@ -187,7 +211,9 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.wire` | read and write binary fields; CRC-32 (IEEE) | `EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8` |
 | `std.flate` | unpack gzip files and DEFLATE data | `Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr` |
 | `std.tar` | read tar archives | `CheckPath(path: []u8) -> void ! TarErr` |
-| `std.plan9` | headers and open modes of 9P2000.L | `P9ModeAllowsWrite(mode: OpenMode) -> bool` |
+| `std.mdpp` | turn Markdown into HTML while the program runs, with formulas and footnotes | `Render(src: []u8, out: []mut u8) -> Result` |
+| `std.plan9` | read and write the messages of 9P2000.L, a protocol for files over a network, with `Tstatfs`, `Tlcreate`, `Tmkdir` and `Tunlinkat` (incl. `P9_DOTL_CREAT`); keep a table of open files; serve a folder of the host, read only if you ask (`ExportDirHandleFrame`); talk to a server over TCP or a Unix socket; check the seal of a program file (incl. `Factotum`) | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro`, `ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirState, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw` |
+| `std.factotum` | keep up to 32 secret keys in memory (`Vault`) with 4-version Transit rotation/rewrap, HMAC-SHA256, ChaCha20-Poly1305 AEAD, keyless ECDSA P-256 signing (`KEY_P256`, `VaultSignP256`, `/sign-p256/<name>`, `ClientSignP256`), metadata-only JSON, scrub and wipe; Shamir Secret Sharing over GF(256) (`ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, hex codecs); MEK wrapping and encrypted-at-rest storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`); serve the keys as 9P2000.L files (`HandleFrame`, `HandleFrameScoped` with `PolicyScope`, `ServeConn`); a client that needs only `/factotum:ctl` and `/clock:ro` (`ClientDialUnix`) | `VaultSignP256(v: &Vault, name: str, digest32: []u8, mut der_sig_out: []mut u8) -> !usize`, `ClientSignP256(c: &mut Client, name: str, digest32: []u8, mut der_sig_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro`, `ShamirSplit(secret: []u8, total: u8, threshold: u8, entropy: []u8, mut shares_out: []mut u8) -> !usize`, `VaultTransitRewrap(v: &Vault, name: str, new_nonce12: []u8, aad: []u8, old_token: []u8, mut new_token: []mut u8) -> !usize`, `HandleFrameScoped(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, req: []u8, mut resp: []mut u8) -> !usize`, `ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro` |
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
 
 ### Network
@@ -197,11 +223,22 @@ The [compiler manual](../kudac/standalone/README.md) describes `kuda get --archi
 | `std.http` | write an HTTP/1.1 server | `Bind(addr: str) -> !Listener uses /net:rw` |
 | `std.https` | fetch a file over HTTPS | `Read(c: &mut Client, out: []mut u8) -> usize ! (HttpErr \| tls.TlsErr \| x509.CertErr \| x509.StoreErr \| Errno) uses /net:rw, /clock:ro` |
 | `std.url` | take an `http`, `https` or `unix` address apart; percent-encoding | `Parse(raw: str) -> URL ! UrlErr` |
-| `std.tls` | connect as a TLS 1.3 client | `Connect(c: &mut Conn, fd: i32, host: []u8, roots: []u8, ms: u32) -> void ! (TlsErr \| x509.CertErr \| Errno) uses /net:rw, /fs:ro, /clock:ro, /rand:ro` |
-| `std.x509` | read certificates and verify a chain | `Parse(der: []u8) -> Certificate ! CertErr` |
-| `x.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
+| `std.tls` | TLS 1.3 client and server (RFC 8446) with hybrid post-quantum `X25519MLKEM768` (`0x11EC`), mutual TLS 1.3 (mTLS), and keyless Factotum P-256 signing hooks | `Connect`, `ConnectHybrid`, `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `Accept`, `AcceptBegin`, `AcceptComplete`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, `PeerIssuerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`, `IsMutualTls` |
+| `std.x509` | read certificates, verify server and client chains, extract subject and issuer CN, generate self-signed and CA-issued P-256 v3 DER certs (local or keyless), and encode PEM | `Parse`, `Verify`, `VerifyClient`, `SubjectCN`, `IssuerCN`, `MakeSelfSignedP256`, `BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`, `DerToPem` |
+| `std.mesh` | post-quantum zero-trust UDP mesh (`X25519` + `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`) with a 64-packet sliding `ReplayWindow`; see [the guide](#talk-to-another-node-over-udp) | `BuildHandshakeInit(local_id: &Identity, peer_pk: []u8, sender_id: u32, mut hs: &mut Handshake, mut out: []mut u8) -> !usize uses /rand:ro`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, `CloseSession`, `WipeHandshake`, `UdpBind`, `UdpSendPacket`, `UdpRecvPacket` |
+| `std.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
 
-Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whether a certificate was revoked.
+Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked.
+
+For mutual TLS with `std.tls`:
+
+- `AcceptMtls` refuses a client that has no certificate, a certificate that does not lead to `client_roots`, or a certificate without its key. In TLS 1.3 the client is done first: its `ConnectMtls` returns without an error, and its next `Read` gives `TlsErr.Alert(code)`. That holds for a client that reads before it writes. If the client writes first and the server has already closed the socket, the `Write` can fail, and the next `Read` then gives `TlsErr.Unexpected`. A server that wants such a client to get the reason calls `net.shutdown(fd, 1)` after the refusal and reads until the end before it closes the socket. The code is 50 for no certificate, 48 for an unknown authority, 45 for a certificate outside its dates, 42 or 43 for another fault of the certificate, and 51 for the wrong key.
+- Take the two steps from one pair: `AcceptBegin` with `AcceptComplete`, or `AcceptMtlsBegin` with `AcceptMtlsComplete`. A mix fails with `TlsErr.Unexpected`.
+- After an error of a connect or an accept, the `Conn` is closed and names no peer, also if it held an open connection before.
+- `PeerCommonName` is empty if no client was authenticated, and also if the certificate has no common name that can be read. `IsMutualTls` tells the two apart. Two certificates can have the same common name. `PeerCertSha256` is the digest of the whole certificate.
+- `PeerIssuerCommonName` is the common name in the issuer field of the client's certificate. That is the authority that signed the client's certificate: an intermediate authority if the chain has one, and not the root above it. A certificate whose issuer name is longer than 256 bytes ends the handshake with `x509.CertErr.TooLong`.
+- `x509.VerifyClient` fails with `CertErr.TooLong` if the name does not fit the buffer that you pass. `AcceptMtls` takes names of up to 256 bytes.
+- `ConnectMtls` signs with ECDSA, P-256 and SHA-256 only. If the server does not take that, it fails with `TlsErr.Scheme` and does not send the certificate.
 
 ### Cryptography
 
@@ -211,15 +248,19 @@ Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whet
 | `std.sha512` | SHA-384 and SHA-512 | `Sha512Into(data: []u8, out: []mut u8) -> bool` |
 | `std.aead` | encrypt with ChaCha20-Poly1305 | `Seal(key: []u8, nonce: []u8, aad: []u8, buf: []mut u8) -> bool` |
 | `std.x25519` | agree on a key | `Shared(out: []mut u8, private: []u8, peer: []u8) -> bool` |
-| `std.ec` | verify ECDSA signatures on P-256 and P-384 | `Verify(c: Curve, key: []u8, hash: []u8, r: []u8, s: []u8) -> bool` |
+| `std.ec` | verify ECDSA signatures on P-256 and P-384, derive public keys, sign deterministically on P-256 (RFC 6979), and encode DER signatures | `Verify(c: Curve, key: []u8, hash: []u8, r: []u8, s: []u8) -> bool`, `PublicKey(c: Curve, priv: []u8, mut pub_out: []mut u8) -> bool`, `SignDeterministic(c: Curve, priv: []u8, hash: []u8, mut r_out: []mut u8, mut s_out: []mut u8) -> bool`, `EncodeDerSig(r: []u8, s: []u8, mut der_out: []mut u8) -> usize` |
 | `std.rsa` | verify RSA signatures | `VerifyPss(modulus: []u8, exponent: []u8, digest: []u8, signature: []u8) -> bool` |
 | `std.bigmod` | calculate modulo a public odd number of up to 4,096 bits | `Set(m: &mut Modulus, b: []u8) -> bool` |
 | `std.pqc` | agree on a key with ML-KEM-768, alone or together with X25519; SHA3 and SHAKE | `MlKem768Encaps(ek: []u8, mut ct_out: []mut u8, mut ss_out: []mut u8) -> bool uses /rand:ro` |
+| `std.mldsa` | sign with ML-DSA-65 and verify the signature | `MlDsa65Verify(pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool` |
 
-- `std.bigmod`, `std.ec` and `std.rsa` take a time that depends on their inputs. Use them with public values only.
+- `std.bigmod` and `std.rsa` take a time that depends on their inputs. Use them with public values only. The same holds for `std.ec`, except for `SignDeterministic` and `PublicKey`.
+- `SignDeterministic` and `PublicKey` work on P-256 only and refuse P-384. They have no branch, index, loop count or division that depends on the private key or on the nonce.
+- `SignDeterministic` computes four candidates for the nonce of RFC 6979 each time and takes the first good one. It returns `false` if it refuses all four, which has a probability of about 2^-128.
+- `SignDeterministic` and `PublicKey` write zeros over the stack that they used before they return, so no copy of the private key or of the nonce stays there. They need about 8.4 KB of stack. They do not clear your own copies of the key, the registers of the processor or the stacks of other threads: overwrite the array with the key yourself when you no longer need it.
 - `Seal` encrypts `buf` in place and puts the tag into its last 16 bytes.
-- Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`.
-- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` for secret keys.
+- Pass the same array of 25 `u64` as `st` and `st_ro` to `Sha3256Oneshot`. With two arrays the digest is wrong, and there is no message.
+- `kuda check` and `kuda build` refuse a function with `@constant_time` if its machine code divides with a hardware instruction, or if a branch or an index depends on a secret (`KD4401`). No command measures the time. Do not rely on `std.pqc` or `std.mldsa` for secret keys. `std.mesh` uses both with secret keys, so this limit holds for it too.
 
 ### Graphics, sound and games
 
@@ -227,13 +268,10 @@ Nobody outside this project has reviewed `std.tls`. `std.x509` does not ask whet
 |---|---|---|
 | `std.scene` | describe objects once and place them by reference | `Resolve(layers: []Layer, path: str) -> Result` |
 | `std.selena` | compile shaders to WGSL and Metal; build and measure shapes | `CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool` |
-| `x.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
-| `x.font` | read, change and write fonts | `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
-| `x.textlayout` | shape text, break lines and draw glyphs | `ParseFont(data: []u8) -> FontParseResult` |
-| `x.media` | sound codecs, bit readers and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
-| `x.slides` | easing curves and timing for presentations | `BeatToMs(beat: f64, bpm: f64) -> i64` |
-| `x.netplay` | repeatable steps and random numbers for games over a network | `StepRngNext(state: u64) -> u64` |
-| `x.turboquant` | pack vectors into 2, 3 or 4 bits per value | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
+| `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
+| `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, WOFF1, WOFF2, Brotli) | `ParseFont(data: []u8) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
+| `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
+| `std.sci` | tensor indexes, signal processing, statistics, dual numbers, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
 `x.browser` exists only in a build with `--target=browser`. `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
 
@@ -427,6 +465,33 @@ func main() -> i32 {
 }
 ```
 
+### Read a setting and write an ID
+
+`std.env` gives a default for a variable that is not set or is not a number. `std.hex` and `std.uuid` write text into your buffer:
+
+```kuda
+pkg example
+
+import (
+    std.env
+    std.hex
+    std.uuid
+)
+
+func main() -> i32 ! (hex.HexErr | uuid.UuidErr | Errno) uses /env:ro, /rand:ro, /io/stdout:wo {
+    println("port {}", env.Int("PORT", 8080))
+    var digits: [8]u8
+    let n = hex.Encode(b"KUDA", digits)?
+    println("{}", digits[0..n].as_str())
+    var id: [36]u8
+    let size = uuid.Format(uuid.V4()?, id)?
+    println("{}", id[0..size].as_str())
+    return 0
+}
+```
+
+Without `PORT`, this prints `port 8080`, then `4b554441` and a UUID that is new for each run.
+
 ### Split a line into a name and a value
 
 `text.Cut(bytes, delim)` returns the bytes before the first delimiter and the bytes after it as a tuple, or `none` if there is no delimiter. Both parts are slices of the input, so nothing is copied.
@@ -469,7 +534,7 @@ func main() -> i32 {
 
 - `EncodeBase64`, `FormatU64` and similar calls write to the start of your buffer and return the part that they wrote, or `none`.
 - `FromBase64`, `FromBase64Url`, `FromUrl` and `FromForm` fail with `CodecErr.Truncated`, `CodecErr.BadByte(offset)` or `CodecErr.Short`. Discard the output after an error.
-- `FromBase64` needs the padding `=`, and `FromBase64Url` works without it. `FromForm` reads `+` as a space, and `FromUrl` does not.
+- `FromBase64` needs the padding `=`, and `FromBase64Url` refuses it. `FromForm` reads `+` as a space, and `FromUrl` does not.
 - `Put` and `Byte` return the next position, or `text.Bad()`. A chain of them needs one test at its end.
 
 **`std.crypto`.**
@@ -478,11 +543,12 @@ func main() -> i32 {
 - `ConstTimeEq` looks at every byte of two inputs of the same length. The lengths are not secret. `ConstantTimeEq` is another name for it.
 - `HmacSha256Hex` writes the HMAC as 64 hexadecimal digits.
 
-**`x.web`.** Writers return the end of what they wrote, or `text.Bad()`.
+**`std.web`.** Writers return the end of what they wrote, or `text.Bad()`.
 
 | Calls | Rules |
 |---|---|
 | `Parse`, `ParseEOF`, `Unchunk` | `Parse` reads HTTP/1.1. `state` is 0 when it needs more bytes, 1 when it used `used` bytes, and -1 on an error. Pass `true` for the answer to a `HEAD` request. Call `ParseEOF` when the connection closes. `Unchunk` takes the bytes from `body` on. |
+| `ReadFixedHead`, `ReadFixedBody` | They read one request from a connection in two steps, so you can check the headers first. See [the manual](../kudac/standalone/README.md#read-a-request-without-a-scheduler). |
 | `Status`, `Security`, `Cookie`, `Body`, `Chunk` | They write the parts of a response into your buffer. |
 | `WsEncode`, `WsDecode` | They work on whole frames. A client passes a new mask of four bytes from `os.random` for each frame. A server passes an empty mask and refuses frames without one. |
 | `SseEncode`, `SseNext` | `SseNext` reads events from a buffer that grows. Keep the buffer and the output between calls. |
@@ -545,6 +611,72 @@ func Send(socket: i32, file: i32, request: &http.Request) -> !void uses /net:rw,
 If the program has nothing else to do, `http.SendFileStream(fd, 200, b"audio/mpeg", b"", path)` sends the whole file with one call, in parts of 8 KiB. It does not answer a request for a range.
 
 `Response.EmbeddedHTML` sends an HTML page that a page of the same origin may show in a frame. Use `Send` for all other pages.
+
+### Talk to another node over UDP
+
+`std.mesh` gives two nodes an encrypted connection over UDP. Each node has an `Identity`, a pair of ML-DSA-65 keys, and knows the public key of the other one. This program plays both nodes, `a` and `b`:
+
+```kuda
+pkg main
+
+import std.mesh
+
+func main() -> !void uses /net/udp:rw, /net/tcp:stat, /rand:ro, /io/stdout:wo {
+    var a: mesh.Identity
+    var b: mesh.Identity
+    guard mesh.GenerateIdentity(&mut a) && mesh.GenerateIdentity(&mut b) else {
+        fail 5
+    }
+    let fa = mesh.UdpBind("127.0.0.1:0")?
+    let fb = mesh.UdpBind("127.0.0.1:0")?
+    var at: [64]u8
+    let toB = format(at[..], "127.0.0.1:{net.local_port(fb)?}") ?? ""
+    var from: [64]u8
+    var wire: [8221]u8
+    var first: [mesh.MESH_INIT_LEN]u8
+    var answer: [mesh.MESH_RESP_LEN]u8
+    // a names b and sends the first packet.
+    var hs: mesh.Handshake
+    let n1 = mesh.BuildHandshakeInit(&a, b.Pk[..], 1, &mut hs, first[..])?
+    mesh.UdpSendPacket(fa, toB, first[0..n1])?
+    // b answers a packet of a.
+    var sb: mesh.Session
+    let n2 = mesh.UdpRecvPacket(fb, wire[..], from[..], 1000)?
+    let n3 = mesh.RespondHandshake(&b, a.Pk[..], wire[0..n2], 2, &mut sb, answer[..])?
+    var len: usize
+    while len < from.len && from[len] != 0 {
+        len += 1
+    }
+    mesh.UdpSendPacket(fb, from[0..len].as_str(), answer[0..n3])?
+    // a has its session, and sends first.
+    var sa: mesh.Session
+    let n4 = mesh.UdpRecvPacket(fa, wire[..], from[..], 1000)?
+    mesh.CompleteHandshake(&mut hs, wire[0..n4], &mut sa)?
+    let n5 = mesh.SealPacket(&mut sa, b"hello", wire[..])?
+    mesh.UdpSendPacket(fa, toB, wire[0..n5])?
+    var text: [mesh.MESH_MAX_PAYLOAD]u8
+    let n6 = mesh.UdpRecvPacket(fb, wire[..], from[..], 1000)?
+    let n7 = mesh.OpenPacket(&mut sb, wire[0..n6], text[..])?
+    println("{text[0..n7].as_str()}, established: {sb.Established}")
+    mesh.CloseSession(&mut sa)
+    mesh.CloseSession(&mut sb)
+}
+```
+
+It prints `hello, established: true`.
+
+| Packet | What it carries | What its ML-DSA-65 signature covers |
+|---|---|---|
+| First, 4,562 bytes | number of the initiator, SHA-256 of the public key of the responder, X25519 key, ML-KEM-768 key | the role "initiator", the SHA-256 of both public keys, and the packet up to the signature |
+| Answer, 4,438 bytes | both numbers, X25519 key, ML-KEM-768 ciphertext | the role "responder", the SHA-256 of both public keys, the whole first packet, and the answer up to the signature |
+
+- **Keys.** Both sides derive one ChaCha20-Poly1305 key for each direction from the two shared secrets, both public keys and both packets. The library draws the secrets for each handshake and wipes them after it.
+- **The initiator sends first.** The session of the responder is `Pending` until it opens a packet of the initiator, and `SealPacket` fails with 13 until then. Seal an empty payload if the initiator has nothing to say. Trust `PeerFp` only when `Established` is true.
+- **Lost packets.** Send the same bytes again. A second call of `RespondHandshake` or `CompleteHandshake` for a session that is in use fails with 114 and changes nothing.
+- **A peer that stays silent.** `CloseSession` and `WipeHandshake` wipe the state, and you can use the variable again.
+- **Do not copy** a `Session` or a `Handshake`. Two copies would use the same packet numbers under the same key.
+- **Not included.** Each first packet costs the responder one signature check, also a forged one, because there is no cookie. A recorded first packet that comes again gives a session that stays `Pending`. So use a `Session` of its own for each first packet that you answer.
+- **Nobody outside this project has reviewed `std.mesh`.** It uses `std.pqc` and `std.mldsa` with secret keys, and no command measures their time.
 
 ### Compose a shared scene for rendering and physics
 
@@ -801,6 +933,34 @@ To edit a curve:
 - `OverlayMany(base, points, starts, fallback, final, dst)` does so for several parts. `starts = [0, 3]` with five points means two parts: points 0 to 2, and points 3 and 4.
 
 These three return `none` for wrong data or a buffer that is too short. Use a separate buffer for each argument.
+
+The module also has the timing of an animation. This program moves a value from 0 to 200, starts after 100 ms and takes 400 ms:
+
+```kuda
+pkg example
+
+import std.keyframes
+
+func main() uses /io/stdout:wo {
+    for step in 0..6 {
+        let now = 100 * step
+        let t = keyframes.CueProgress(now, 100, 400)
+        println("{} ms: {:.1}", now, 200.0 * keyframes.EaseInOutCubic(t))
+    }
+}
+```
+
+```text
+0 ms: 0.0
+100 ms: 0.0
+200 ms: 12.5
+300 ms: 100.0
+400 ms: 187.5
+500 ms: 200.0
+```
+
+- `FrameToMs`, `MsToFrame`, `BeatToMs` and `MsToBeat` convert between frames, beats and milliseconds.
+- `EaseInCubic`, `EaseOutCubic`, `EaseCubicBezier`, `EaseSteps` and `SpringDamped` are other ways to move.
 
 ### Wrap a phase or take the shortest turn
 

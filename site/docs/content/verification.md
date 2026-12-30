@@ -111,25 +111,58 @@ func main() {}
 main.kd:5:22: verify block 1 COUNTEREXAMPLE (0 invariants) false_invariant inputs [255,255]
 ```
 
+The verifier can also show that two formulas are the same for every input, without trying them one by one:
+
+```kuda
+pkg main
+
+verify "the parts add up"(a: u32, b: u16, c: u16) {
+    let x = a as u64
+    let y = b as u64
+    let z = c as u64
+    verify.invariant(x * (y + z) == x * y + x * z, "one total")
+}
+
+func main() {}
+```
+
+```text
+main.kd:3:1: verify block 1 PROVED (1 invariants)
+verify passed
+```
+
 A block can use unsigned numbers and `bool`, comparisons, additions and products that cannot overflow, a simple `if`, and small functions that return a condition. It can also model a file, a power cut and a clock.
 
-[The example with a log file](https://github.com/odvcencio/kuda/blob/main/examples/verify_wal.kd) checks that a log survives a crash. [The compiler's reference](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md) lists all limits.
+[The example with a log file](https://github.com/odvcencio/kuda/blob/main/examples/verify_wal.kd) checks that a log survives a crash. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#check-a-verification-block) lists all limits.
 
 ## Functions that must not wait
 
 Audio code and control loops must be done in time. `@realtime` refuses anything that can block, also in the functions that yours calls:
 
 ```kuda no_check
+pkg main
+
 @realtime(max_stack = 1KiB, alloc = 0)
 func mix(gain: f32, out: []mut f32) uses /io/stdout:wo {
     for i in 0..out.len {
         out[i] *= gain
     }
-    println("mixed") // KD3405: can block in the system call write
+    println("mixed") // This line can wait, so the build stops.
+}
+
+func main() uses /io/stdout:wo {
+    var out: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    mix(0.5, out)
 }
 ```
 
-It refuses memory from an arena, channels, `par`, `alt`, the network and nearly every system call. Only to read the clock and the process number is allowed. `max_stack` limits the stack of the function together with its callees (`KD8003`).
+```text
+main.kd:4:6: KD3405 at byte 54: mix is @realtime but can block in the system call write: mix -> system.printText
+```
+
+It refuses memory from an arena, channels, `par`, `alt`, the network and nearly every system call. A function may read the clock and the process number. `max_stack` limits the stack of the function together with its callees (`KD8003`).
+
+The check needs a program with `main`, or the folder of a package: `kuda check .`. For one file without `main`, `kuda check` prints a note that it did not verify `@realtime`.
 
 `@realtime` does not measure time. A loop without an end passes, and so does an index that can be out of range.
 
@@ -157,7 +190,7 @@ func main() uses /io/stdout:wo {
 3 0
 ```
 
-Without the test for zero, the build stops with `KD3204`.
+Without the test for zero, the build stops with `KD3204`. In an `impl` block, `@no_panic` stops the build with `KD2415`. Declare the method outside the block, as in `func (r: &Rect) Area() -> i64`.
 
 ## Facts about the cost
 
@@ -187,7 +220,7 @@ Add a `println` to `twice`, and the build says what it found:
 main.kd:3:1: KD3403 @assert_fact(system_calls == none) is false for main.twice: system_calls is write
 ```
 
-You can use `code_bytes`, `frame_bytes`, `stack_bytes_max`, `calls`, `checks`, `loops`, `allocates`, `uses_arena`, `system_calls` and `failure_calls`. `kuda facts` prints the same numbers for every function.
+You can use `code_bytes`, `frame_bytes`, `stack_bytes_max`, `calls`, `checks`, `loops`, `allocates`, `uses_arena`, `constant_time`, `system_calls` and `failure_calls`. `kuda facts` prints these numbers for every function, and `kuda facts --json` prints all of the facts.
 
 ## State machines
 
@@ -231,23 +264,40 @@ The compiler writes the five functions `Link_initial`, `Link_transition`, `Link_
 
 ## Units
 
-`@unit` keeps meters and seconds apart, and knows that a length divided by a time is something else again:
+`@unit` gives a constant a unit. The compiler keeps meters and seconds apart, and knows that a length divided by a time is a speed:
 
-```kuda no_check
+```kuda
+pkg main
+
 @unit("m")
-type Meters = f64
+const Track: f64 = 400.0
 
 @unit("s")
-type Seconds = f64
+const Best: f64 = 43.03
 
-func speed(d: Meters, t: Seconds) -> f64 {
-    return d / t
-}
+@unit("m/s")
+const Limit: f64 = 9.0
 
-func wrong(d: Meters, t: Seconds) -> f64 {
-    return d + t // KD2903: unit dimensions do not match
+func main() uses /io/stdout:wo {
+    println("{:.2} meters per second", Track / Best)
+    println("above the limit: {}", Track / Best > Limit)
 }
 ```
+
+```text
+9.30 meters per second
+above the limit: true
+```
+
+Write `Track + Best`, and the build stops:
+
+```text
+main.kd:13:40: KD2903 at byte 192: unit dimensions do not match
+```
+
+:::note
+Only a constant can have a unit today. `@unit("m")` before a type, such as `type Meters = f64`, stops the build with `KD2415`.
+:::
 
 ## Secrets
 
@@ -274,7 +324,7 @@ func main() uses /io/stdout:wo {
 true
 ```
 
-`kuda check` and `kuda build` check each function that your program uses. For a library, run `kuda verify`. No command measures the time itself.
+`kuda check` and `kuda build` check each function that your program uses. In the folder of a library, `kuda check .` checks every function. For one file of a library, run `kuda verify`. No command measures the time itself.
 
 ## Contracts
 
@@ -292,13 +342,66 @@ func withdraw(balance: u64, amount: u64) -> u64 {
 The compiler checks that a contract makes sense, for example that it names real parameters (`KD2601`). It does not check that callers respect `@requires` or that the function keeps `@ensures`, neither when you build nor when the program runs. Use `guard` or `assert` for a rule that must hold, and a `verify` block for one that you want to prove.
 :::
 
+`kuda verify` takes `@requires` as true. With `@requires(b != 0)` it no longer reports `a / b` as a division by zero, even if a caller passes 0.
+
 On a generic type, `@requires(N >= 1)` is checked at each use (`KD2906`).
 
 ## Check the order of steps in a handler
 
-A server must save before it answers. You can write such an order in a small file and check your code against it with `kuda verify --protocol order.txt main.kd`. The compiler follows every branch of the handler and reports a path that breaks the order. [The compiler's reference](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md) explains the format.
+A server must save before it answers. Here, `publish` may change `shown` only after `persist` succeeded:
+
+```kuda
+pkg main
+
+var shown: usize
+
+func persist(n: usize) -> !void {
+    if n == 0 {
+        fail 1
+    }
+}
+
+func publish(n: usize) -> !void {
+    persist(n)?
+    shown = n
+}
+
+func main() -> !void {
+    publish(1)?
+}
+```
+
+Write the order in a small file, `order.txt`. Each line has a state, an event and the next state:
+
+```text
+check main.publish
+args main.persist n
+0 ok.main.persist 1
+1 set.shown=n 2
+2 return 2
+```
+
+```sh
+kuda verify --protocol order.txt main.kd
+```
+
+```text
+verified 1 protocols, 3 transitions, 6 reachable states
+verify passed
+```
+
+The compiler follows every branch of the function. Swap the two lines of `publish`, and it reports the path that breaks the order:
+
+```text
+main.publish line 12, state 0, event set.shown=n: forbidden transition
+  line 12 state 0 held 0 before set.shown=n
+```
+
+A protocol can also describe tasks that share a lock, and require that each task gets back to its start. [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#check-handler-protocols) explains the format.
 
 ## Use it in a script
+
+`kuda verify .` reports on every file of the package in this folder. `kuda verify cart.kd` reports on that file only, and reads the other files of the package if it uses their names.
 
 `kuda verify` ends with status 0 when it found nothing and 1 when it found something. `--json` prints the same as data:
 

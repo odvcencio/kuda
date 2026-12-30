@@ -1,0 +1,280 @@
+pkg knight
+
+import (
+    std.math3d as m
+    std.path
+    std.wire
+)
+
+type V = m.Vec3f
+
+const (
+    unit: f32 = 1.0f32 / 155.0f32
+    tau: f64 = 6.283185307179586
+    maxVertices: usize = 49152
+    maxFaces: usize = 98304
+)
+
+// The sculptor's coordinate frame follows the original side elevation.
+// The center of the finished piece is (129,173). Positive z faces us.
+func p(x: i32, y: i32, z: i32) -> V {
+    return V.{ x: (x - 129) as f32, y: (173 - y) as f32, z: z as f32 }
+}
+
+struct Vertex {
+    position: V,
+    normal: V,
+    finish: f32,
+    visibility: f32,
+    extent: f32,
+    transfer: u32,
+    second: u32,
+    third: u32,
+}
+
+struct Mesh {
+    v: [maxVertices]Vertex,
+    i: [maxFaces * 3]u32,
+    vertices: usize,
+    indices: usize,
+    invalid: bool,
+}
+
+func place(mesh: &mut Mesh, point: V, finish: f32, shade: f32) {
+    if mesh.vertices >= mesh.v.len {
+        mesh.invalid = true
+        return
+    }
+    mesh.v[mesh.vertices] = Vertex.{ position: m.Vec3Scale(point, unit), finish: finish, visibility: shade }
+    mesh.vertices += 1
+}
+
+// Sweep normals use the tangent around the closed ring and the bisector
+// of the tangents to adjacent rings. This keeps the tiny rolled
+// edges of the gold bands from inheriting the slope of the whole foot.
+func join(mesh: &mut Mesh, start: usize, sides: usize) {
+    guard sides >= 3 && mesh.vertices >= start + 2 * sides && !mesh.invalid else {
+        mesh.invalid = true
+        return
+    }
+    let count = mesh.vertices - start
+    guard count % sides == 0 && mesh.indices + 6 * (count - sides) <= mesh.i.len else {
+        mesh.invalid = true
+        return
+    }
+    for j in 0..count {
+        let i = j + start
+        let row = i - j % sides
+        let next = row + (j + 1) % sides
+        let prev = row + (j + sides - 1) % sides
+        let across = m.Vec3Sub(mesh.v[next].position, mesh.v[prev].position)
+        var along: V
+        if j >= sides {
+            along = m.Vec3Norm(m.Vec3Sub(mesh.v[i].position, mesh.v[i - sides].position))
+        }
+        if j + sides < count {
+            along = m.Vec3Add(along, m.Vec3Norm(m.Vec3Sub(mesh.v[i + sides].position, mesh.v[i].position)))
+            let ix = [i, next, next + sides, next + sides, i + sides, i]
+            for index in ix {
+                mesh.i[mesh.indices] = index as u32
+                mesh.indices += 1
+            }
+        }
+        mesh.v[i].normal = m.Vec3Norm(m.Vec3Cross(across, along))
+    }
+}
+
+// Close a terminal ring with a triangle fan, reversing the cap at the start.
+func cap(mesh: &mut Mesh, first: usize, sides: usize, center: V, normal: V, finish: f32, reverse: bool) {
+    guard !mesh.invalid && first + sides <= mesh.vertices && mesh.indices + sides * 3 <= mesh.i.len && mesh.vertices < mesh.v.len else {
+        mesh.invalid = true
+        return
+    }
+    let end = mesh.vertices
+    place(mesh, center, finish, 1.0f32)
+    mesh.v[end].normal = normal
+    for j in 0..sides {
+        let a = first + j
+        let b = first + (j + 1) % sides
+        mesh.i[mesh.indices] = end as u32
+        mesh.i[mesh.indices + 1] = if reverse {
+            b as u32
+        } else {
+            a as u32
+        }
+        mesh.i[mesh.indices + 2] = if reverse {
+            a as u32
+        } else {
+            b as u32
+        }
+        mesh.indices += 3
+    }
+}
+
+// Seal a tiny terminal ring by averaging all its samples. The axis of
+// the cap follows the winding, including the upturned lips of the socket.
+func sealTip(mesh: &mut Mesh, sides: usize) {
+    if mesh.invalid || mesh.vertices < sides {
+        mesh.invalid = true
+        return
+    }
+    let first = mesh.vertices - sides
+    var sum: V
+    for i in first..mesh.vertices {
+        sum = m.Vec3Add(sum, mesh.v[i].position)
+    }
+    let mid = m.Vec3Scale(sum, 1.0f32 / (sides as f32))
+    let a = m.Vec3Sub(mesh.v[first].position, mid)
+    let b = m.Vec3Sub(mesh.v[first + sides / 4].position, mid)
+    let normal = m.Vec3Norm(m.Vec3Cross(a, b))
+    cap(mesh, first, sides, m.Vec3Scale(mid, 1.0f32 / unit), normal, mesh.v[first].finish, false)
+}
+
+func reflectPoint(a: V) -> V {
+    return V.{ x: a.x, y: a.y, z: -a.z }
+}
+
+// Reflect the details, retaining the original winding on the far side.
+func mirror(mesh: &mut Mesh, vertex: usize, index: usize) {
+    let count = mesh.vertices - vertex
+    guard !mesh.invalid && mesh.vertices + count <= mesh.v.len && mesh.indices * 2 - index <= mesh.i.len else {
+        mesh.invalid = true
+        return
+    }
+    let end = mesh.indices
+    for i in vertex..mesh.vertices {
+        let v = mesh.v[i]
+        mesh.v[i + count] = Vertex.{ position: reflectPoint(v.position), normal: reflectPoint(v.normal), finish: v.finish, visibility: v.visibility, extent: v.extent }
+    }
+    mesh.vertices += count
+    for i in index..end {
+        let j = i - i % 3 + (2 - i % 3)
+        mesh.i[mesh.indices] = mesh.i[j] + (count as u32)
+        mesh.indices += 1
+    }
+}
+
+func sculpt(mesh: &mut Mesh) -> bool {
+    head(mesh)
+    let first = mesh.vertices
+    let ix = mesh.indices
+    socket(mesh, ix, false)
+    socket(mesh, ix, true)
+    ear(mesh)
+    mane(mesh)
+    mirror(mesh, first, ix)
+    foot(mesh)
+    return !mesh.invalid
+}
+
+// Each 24-bit integer is exactly representable in a float vertex channel.
+// Cartoon keeps the original facet altitudes. On the studio carving the
+// second UV holds 10 bits of thickness, 8 of AO and 6 of first-bounce mass.
+func metadata(item: &Vertex) -> [2]f32 {
+    let tag = (64 * (item.transfer % 262144)) as f32 + 4.0f32 * item.finish
+    if item.finish >= glass {
+        return [tag, item.extent]
+    }
+    let thickness = (item.extent * 1023.0f32 + 0.5f32) as u32
+    let ambient = (item.visibility * 255.0f32 + 0.5f32) as u32
+    let code = (thickness * 256 + ambient) * 64 + item.transfer / 262144
+    return [tag, code as f32]
+}
+
+func fold(x: f32, y: f32) -> f32 {
+    let z = 1.0f32 - math.abs(y)
+    if x < 0.0f32 {
+        return -z
+    }
+    return z
+}
+
+// Octahedral encoding leaves two channels for the second and third
+// bounces without adding a second stream or changing the vertex stride.
+func octNormal(n: V) -> f32 {
+    let sum = math.abs(n.x) + math.abs(n.y) + math.abs(n.z)
+    let x = n.x / sum
+    let y = n.y / sum
+    var u = x
+    var v = y
+    if n.z < 0.0f32 {
+        u = fold(x, y)
+        v = fold(y, x)
+    }
+    let a = (2047.5f32 + 2047.0f32 * u) as u32
+    let b = (2047.5f32 + 2047.0f32 * v) as u32
+    return (a + b * 4096) as f32
+}
+
+func pack(mesh: &Mesh, mut vertices: []mut u8, mut indices: []mut u8) -> bool {
+    var v = wire.NewByteWriter(vertices)
+    var ix = wire.NewByteWriter(indices)
+    for item in mesh.v[..mesh.vertices] {
+        let position = item.position
+        var normal = item.normal
+        if item.finish < glass {
+            guard m.Vec3Len(normal) > 0.0f32 && item.extent >= 0.0f32 && item.extent <= 1.0f32 && item.visibility >= 0.0f32 && item.visibility <= 1.0f32 else {
+                return false
+            }
+            normal = V.{ x: octNormal(normal), y: item.second as f32, z: item.third as f32 }
+        }
+        let uv = metadata(&item)
+        let fields = [position.x, position.y, position.z, normal.x, normal.y, normal.z, uv[0], uv[1]]
+        for f in fields {
+            if !wire.WriteF32LE(&mut v, f) {
+                return false
+            }
+        }
+    }
+    for index in mesh.i[..mesh.indices] {
+        if index as usize >= mesh.vertices || !wire.WriteU32LE(&mut ix, index) {
+            return false
+        }
+    }
+    return true
+}
+
+// Reuse the packed blocks outside the stack frame used by the sculpt
+// and the visibility baker.
+var vertexBytes: [maxVertices * 32]u8
+
+var indexBytes: [maxFaces * 12]u8
+
+func generate(dir: str) -> bool uses /fs:rw {
+    var mesh: Mesh
+    var view: [viewBytes]u8
+    guard sculpt(&mut mesh) && bakeLight(&mut mesh, 0, 0) else {
+        return false
+    }
+    // Trace each sculpt independently so neither can shadow the other.
+    let vertex = mesh.vertices
+    let index = mesh.indices
+    guard cutKnight(&mut mesh) && bakeLight(&mut mesh, vertex, index) && pack(&mesh, vertexBytes[..], indexBytes[..]) && Animate(0.0, 0.0, 0.0, 1.0, view[..]) else {
+        return false
+    }
+    let names = ["vertices.bin", "indices.bin", "view.bin"]
+    let blocks: [3][]u8 = [vertexBytes[..mesh.vertices * 32], indexBytes[..mesh.indices * 4], view[..]]
+    if fs.mkdir_all(dir).err != 0 {
+        return false
+    }
+    var buf: [4096]u8
+    for i in 0..names.len {
+        let file = path.JoinInto(dir.bytes(), names[i].bytes(), buf[..]) ?? b""
+        guard file.len > 0 else {
+            return false
+        }
+        let result = fs.write_file(file.as_str(), blocks[i])
+        guard result.err == 0 && result.val == blocks[i].len else {
+            return false
+        }
+    }
+    return true
+}
+
+func main() -> i32 uses /fs:rw, /io/stdout:wo {
+    if os.argc() != 2 || !generate(os.argv(1)) {
+        println("kuda run scene/knight -- ASSET_DIRECTORY")
+        return 1
+    }
+    return 0
+}

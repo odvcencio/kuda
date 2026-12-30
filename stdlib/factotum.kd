@@ -1,0 +1,2330 @@
+// std.factotum — Zero-GC in-memory key vault, pure 9P2000.L Factotum server
+// built on std.plan9, and zero-ambient-secret Unix-socket client.
+pkg std.factotum
+
+import (
+    std.plan9 as p9
+    std.crypto
+    std.aead
+    std.ec
+)
+
+const (
+    KEY_HMAC: u8 = 1
+    KEY_AEAD: u8 = 2
+    KEY_OPAQUE: u8 = 3
+    KEY_P256: u8 = 4
+    VAULT_SLOTS: usize = 32
+    VAULT_MAX_VERSIONS: usize = 4
+    VAULT_NAME_MAX: usize = 64
+    VAULT_NS_MAX: usize = 64
+    VAULT_KEY_MAX: usize = 256
+    AEAD_NONCE_LEN: usize = 12
+    AEAD_TAG_LEN: usize = 16
+    SHAMIR_MIN_SHARES: u8 = 2
+    SHAMIR_MAX_SHARES: u8 = 16
+    SHAMIR_MAX_SECRET: usize = 64
+    MEK_WRAP_LEN: usize = 48
+    POLICY_MAX_NAMES: usize = 8
+    FT_OP_SLOTS: usize = 4
+    FT_OP_BUF: usize = 4096
+    FT_CLIENT_BUF: usize = 4096
+    // Synthetic server node kinds stored in FidEntry.Kind.
+    NODE_ROOT: u8 = 1
+    NODE_KEYS: u8 = 2
+    NODE_CTL: u8 = 3
+    NODE_DIR_SIGN: u8 = 4
+    NODE_DIR_VERIFY: u8 = 5
+    NODE_DIR_SEAL: u8 = 6
+    NODE_DIR_OPEN: u8 = 7
+    NODE_OP_SIGN: u8 = 8
+    NODE_OP_VERIFY: u8 = 9
+    NODE_OP_SEAL: u8 = 10
+    NODE_OP_OPEN: u8 = 11
+    NODE_DIR_SIGN_P256: u8 = 12
+    NODE_OP_SIGN_P256: u8 = 13
+    // Error codes matching std.plan9 / Linux errno.
+    FT_ENOENT: i32 = 2
+    FT_EIO: i32 = 5
+    FT_EACCES: i32 = 13
+    FT_EINVAL: i32 = 22
+    FT_ENOSPC: i32 = 28
+    FT_ECONNRESET: i32 = 104
+    FT_ETIMEDOUT: i32 = 110
+    FT_EPROTONOSUPPORT: i32 = 93
+)
+
+cap FactotumTree at "/factotum" {
+    file "ctl": ctl[]u8,
+    file "keys": ro []u8,
+    dir "sign": rw []u8,
+    dir "verify": rw []u8,
+    dir "seal": rw []u8,
+    dir "open": rw []u8,
+}
+
+// ── Zero-GC Fixed-Slab Key Vault ─────────────────────────────────────────────
+struct VaultKeyVersion {
+    InUse: bool,
+    Version: u32,
+    Key: [256]u8,
+    KeyLen: usize,
+    KeyShaHex: [64]u8,
+}
+
+struct VaultSlot {
+    InUse: bool,
+    Kind: u8,
+    Name: [64]u8,
+    NameLen: usize,
+    Namespace: [64]u8,
+    NsLen: usize,
+    Key: [256]u8,
+    KeyLen: usize,
+    KeyShaHex: [64]u8,
+    LatestVersion: u32,
+    Versions: [4]VaultKeyVersion,
+}
+
+struct Vault {
+    Slots: [32]VaultSlot,
+}
+
+func zeroBytes(mut buf: []mut u8) {
+    for i in 0..buf.len {
+        buf[i] = 0u8
+    }
+}
+
+func hexNibbleLower(v: u8) -> u8 {
+    if v < 10u8 {
+        return 48u8 + v
+    }
+    return 97u8 + (v - 10u8)
+}
+
+func hexDecodeNibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8) as i32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 97u8 + 10u8) as i32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 65u8 + 10u8) as i32
+    }
+    return -1
+}
+
+func hexEncodeLower(src: []u8, mut dst: []mut u8) -> !usize {
+    guard src.len <= dst.len / 2 else {
+        fail FT_ENOSPC
+    }
+    for i in 0..src.len {
+        let b = src[i]
+        dst[i * 2] = hexNibbleLower((b >> 4) & 0x0fu8)
+        dst[i * 2 + 1] = hexNibbleLower(b & 0x0fu8)
+    }
+    return src.len * 2
+}
+
+func hexDecode(src: []u8, mut dst: []mut u8) -> !usize {
+    guard (src.len % 2) == 0 && (src.len / 2) <= dst.len else {
+        fail FT_EINVAL
+    }
+    var i: usize = 0
+    var o: usize = 0
+    while i < src.len {
+        let hi = hexDecodeNibble(src[i])
+        let lo = hexDecodeNibble(src[i + 1])
+        guard hi >= 0 && lo >= 0 else {
+            fail FT_EINVAL
+        }
+        dst[o] = ((hi << 4) | lo) as u8
+        i += 2
+        o += 1
+    }
+    return o
+}
+
+func validKeyName(name: []u8) -> bool {
+    if name.len == 0 || name.len > VAULT_NAME_MAX {
+        return false
+    }
+    if name.len == 1 && name[0] == 46u8 {
+        return false
+    }
+    if name.len == 2 && name[0] == 46u8 && name[1] == 46u8 {
+        return false
+    }
+    for i in 0..name.len {
+        let b = name[i]
+        if b < 33u8 || b > 126u8 || b == 47u8 || b == 92u8 {
+            return false
+        }
+    }
+    return true
+}
+
+func vaultClearVersion(ver: &mut VaultKeyVersion) {
+    ver.InUse = false
+    ver.Version = 0u32
+    zeroBytes(ver.Key[..])
+    ver.KeyLen = 0
+    zeroBytes(ver.KeyShaHex[..])
+}
+
+func vaultClearSlot(slot: &mut VaultSlot) {
+    slot.InUse = false
+    slot.Kind = 0u8
+    zeroBytes(slot.Name[..])
+    slot.NameLen = 0
+    zeroBytes(slot.Namespace[..])
+    slot.NsLen = 0
+    zeroBytes(slot.Key[..])
+    slot.KeyLen = 0
+    zeroBytes(slot.KeyShaHex[..])
+    slot.LatestVersion = 0u32
+    for i in 0..VAULT_MAX_VERSIONS {
+        vaultClearVersion(&mut slot.Versions[i])
+    }
+}
+
+func vaultFindVersion(slot: &VaultSlot, version: u32) -> ?usize {
+    for i in 0..VAULT_MAX_VERSIONS {
+        if slot.Versions[i].InUse && slot.Versions[i].Version == version {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func vaultWriteVersion(slot: &mut VaultSlot, version: u32, key_bytes: []u8) {
+    var vidx = vaultFindVersion(slot, version) ?? VAULT_MAX_VERSIONS
+    if vidx >= VAULT_MAX_VERSIONS {
+        for i in 0..VAULT_MAX_VERSIONS {
+            if !slot.Versions[i].InUse {
+                vidx = i
+                break
+            }
+        }
+    }
+    if vidx >= VAULT_MAX_VERSIONS {
+        // Evict the oldest (lowest) version to bound fixed memory per key.
+        var min_idx: usize = 0
+        var min_ver = slot.Versions[0].Version
+        for i in 1..VAULT_MAX_VERSIONS {
+            if slot.Versions[i].Version < min_ver {
+                min_ver = slot.Versions[i].Version
+                min_idx = i
+            }
+        }
+        vidx = min_idx
+    }
+    vaultClearVersion(&mut slot.Versions[vidx])
+    slot.Versions[vidx].InUse = true
+    slot.Versions[vidx].Version = version
+    for i in 0..key_bytes.len {
+        slot.Versions[vidx].Key[i] = key_bytes[i]
+    }
+    slot.Versions[vidx].KeyLen = key_bytes.len
+    var digest: [32]u8
+    let _ok = crypto.Sha256Into(key_bytes, digest)
+    for i in 0..32 {
+        let b = digest[i]
+        slot.Versions[vidx].KeyShaHex[i * 2] = hexNibbleLower((b >> 4) & 0x0fu8)
+        slot.Versions[vidx].KeyShaHex[i * 2 + 1] = hexNibbleLower(b & 0x0fu8)
+    }
+    zeroBytes(digest[..])
+    if version >= slot.LatestVersion {
+        zeroBytes(slot.Key[..])
+        for i in 0..key_bytes.len {
+            slot.Key[i] = key_bytes[i]
+        }
+        slot.KeyLen = key_bytes.len
+        for i in 0..64 {
+            slot.KeyShaHex[i] = slot.Versions[vidx].KeyShaHex[i]
+        }
+        slot.LatestVersion = version
+    }
+}
+
+func VaultInit(v: &mut Vault) {
+    for i in 0..VAULT_SLOTS {
+        vaultClearSlot(&mut v.Slots[i])
+    }
+}
+
+func vaultFind(v: &Vault, name: []u8) -> ?usize {
+    for i in 0..VAULT_SLOTS {
+        if v.Slots[i].InUse && v.Slots[i].NameLen == name.len && v.Slots[i].Name[0..v.Slots[i].NameLen] == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func VaultPut(v: &mut Vault, name: str, namespace: str, kind: u8, key_bytes: []u8) -> !void {
+    let nb = name.bytes()
+    let nsb = namespace.bytes()
+    guard validKeyName(nb) && nsb.len <= VAULT_NS_MAX && key_bytes.len > 0 && key_bytes.len <= VAULT_KEY_MAX else {
+        fail FT_EINVAL
+    }
+    guard kind == KEY_HMAC || kind == KEY_AEAD || kind == KEY_OPAQUE || kind == KEY_P256 else {
+        fail FT_EINVAL
+    }
+    if kind == KEY_P256 && key_bytes.len != 32 {
+        fail FT_EINVAL
+    }
+    var idx = vaultFind(v, nb) ?? VAULT_SLOTS
+    if idx >= VAULT_SLOTS {
+        for i in 0..VAULT_SLOTS {
+            if !v.Slots[i].InUse {
+                idx = i
+                break
+            }
+        }
+    }
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOSPC
+    }
+    vaultClearSlot(&mut v.Slots[idx])
+    v.Slots[idx].InUse = true
+    v.Slots[idx].Kind = kind
+    for i in 0..nb.len {
+        v.Slots[idx].Name[i] = nb[i]
+    }
+    v.Slots[idx].NameLen = nb.len
+    for i in 0..nsb.len {
+        v.Slots[idx].Namespace[i] = nsb[i]
+    }
+    v.Slots[idx].NsLen = nsb.len
+    vaultWriteVersion(&mut v.Slots[idx], 1u32, key_bytes)
+}
+
+func VaultPutVersion(v: &mut Vault, name: str, namespace: str, kind: u8, version: u32, key_bytes: []u8) -> !void {
+    let nb = name.bytes()
+    let nsb = namespace.bytes()
+    guard validKeyName(nb) && nsb.len <= VAULT_NS_MAX && key_bytes.len > 0 && key_bytes.len <= VAULT_KEY_MAX && version >= 1u32 else {
+        fail FT_EINVAL
+    }
+    guard kind == KEY_HMAC || kind == KEY_AEAD || kind == KEY_OPAQUE || kind == KEY_P256 else {
+        fail FT_EINVAL
+    }
+    if kind == KEY_P256 && key_bytes.len != 32 {
+        fail FT_EINVAL
+    }
+    var idx = vaultFind(v, nb) ?? VAULT_SLOTS
+    var is_new = false
+    if idx >= VAULT_SLOTS {
+        for i in 0..VAULT_SLOTS {
+            if !v.Slots[i].InUse {
+                idx = i
+                is_new = true
+                break
+            }
+        }
+    }
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOSPC
+    }
+    if is_new {
+        vaultClearSlot(&mut v.Slots[idx])
+        v.Slots[idx].InUse = true
+        v.Slots[idx].Kind = kind
+        for i in 0..nb.len {
+            v.Slots[idx].Name[i] = nb[i]
+        }
+        v.Slots[idx].NameLen = nb.len
+    } else {
+        guard v.Slots[idx].Kind == kind else {
+            fail FT_EINVAL
+        }
+    }
+    if is_new || version >= v.Slots[idx].LatestVersion {
+        zeroBytes(v.Slots[idx].Namespace[..])
+        for i in 0..nsb.len {
+            v.Slots[idx].Namespace[i] = nsb[i]
+        }
+        v.Slots[idx].NsLen = nsb.len
+    }
+    vaultWriteVersion(&mut v.Slots[idx], version, key_bytes)
+}
+
+func VaultRotate(v: &mut Vault, name: str, new_key_bytes: []u8) -> !u32 {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard new_key_bytes.len > 0 && new_key_bytes.len <= VAULT_KEY_MAX else {
+        fail FT_EINVAL
+    }
+    guard v.Slots[idx].LatestVersion < 0xffffffffu32 else {
+        fail FT_EINVAL
+    }
+    let next_ver = v.Slots[idx].LatestVersion + 1u32
+    vaultWriteVersion(&mut v.Slots[idx], next_ver, new_key_bytes)
+    return next_ver
+}
+
+func VaultLatestVersion(v: &Vault, name: str) -> u32 {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        return 0u32
+    }
+    return v.Slots[idx].LatestVersion
+}
+
+func VaultDelete(v: &mut Vault, name: str) -> bool {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        return false
+    }
+    vaultClearSlot(&mut v.Slots[idx])
+    return true
+}
+
+func VaultWipe(v: &mut Vault) {
+    for i in 0..VAULT_SLOTS {
+        vaultClearSlot(&mut v.Slots[i])
+    }
+}
+
+func VaultCount(v: &Vault) -> usize {
+    var count: usize = 0
+    for i in 0..VAULT_SLOTS {
+        if v.Slots[i].InUse {
+            count += 1
+        }
+    }
+    return count
+}
+
+func appendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    guard pos <= dst.len && dst.len - pos >= src.len else {
+        fail FT_ENOSPC
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func appendJsonStr(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    var p = appendBytes(dst, pos, b"\"")?
+    for i in 0..src.len {
+        let b = src[i]
+        if b == 34u8 || b == 92u8 {
+            p = appendBytes(dst, p, b"\\")?
+            guard p < dst.len else {
+                fail FT_ENOSPC
+            }
+            dst[p] = b
+            p += 1
+        } else if b < 32u8 {
+            guard dst.len - p >= 6 else {
+                fail FT_ENOSPC
+            }
+            dst[p] = 92u8
+            dst[p + 1] = 117u8
+            dst[p + 2] = 48u8
+            dst[p + 3] = 48u8
+            dst[p + 4] = hexNibbleLower((b >> 4) & 0x0fu8)
+            dst[p + 5] = hexNibbleLower(b & 0x0fu8)
+            p += 6
+        } else {
+            guard p < dst.len else {
+                fail FT_ENOSPC
+            }
+            dst[p] = b
+            p += 1
+        }
+    }
+    return appendBytes(dst, p, b"\"")?
+}
+
+func kindLabel(kind: u8) -> []u8 {
+    if kind == KEY_HMAC {
+        return b"hmac"
+    }
+    if kind == KEY_AEAD {
+        return b"aead"
+    }
+    if kind == KEY_P256 {
+        return b"p256"
+    }
+    return b"opaque"
+}
+
+// Writes metadata-only JSON array of keys ({name, namespace, kind, key_sha256}).
+// Raw key material is NEVER serialized.
+func VaultListKeysJSON(v: &Vault, mut out: []mut u8) -> !usize {
+    var p = appendBytes(out, 0, b"[")?
+    var emitted: usize = 0
+    for i in 0..VAULT_SLOTS {
+        if !v.Slots[i].InUse {
+            continue
+        }
+        if emitted > 0 {
+            p = appendBytes(out, p, b",")?
+        }
+        p = appendBytes(out, p, b"{\"name\":")?
+        p = appendJsonStr(out, p, v.Slots[i].Name[0..v.Slots[i].NameLen])?
+        p = appendBytes(out, p, b",\"namespace\":")?
+        p = appendJsonStr(out, p, v.Slots[i].Namespace[0..v.Slots[i].NsLen])?
+        p = appendBytes(out, p, b",\"kind\":")?
+        p = appendJsonStr(out, p, kindLabel(v.Slots[i].Kind))?
+        p = appendBytes(out, p, b",\"key_sha256\":")?
+        p = appendJsonStr(out, p, v.Slots[i].KeyShaHex[..])?
+        p = appendBytes(out, p, b"}")?
+        emitted += 1
+    }
+    return appendBytes(out, p, b"]")?
+}
+
+func VaultSignHMAC(v: &Vault, name: str, msg: []u8, mut hex_out: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_HMAC else {
+        fail FT_EACCES
+    }
+    return crypto.HmacSha256Hex(v.Slots[idx].Key[0..v.Slots[idx].KeyLen], msg, hex_out)?
+}
+
+func VaultVerifyHMAC(v: &Vault, name: str, msg: []u8, expected_hex: []u8) -> !bool {
+    var computed: [64]u8
+    let _n = VaultSignHMAC(v, name, msg, computed)?
+    let ok = crypto.ConstTimeEq(computed[..], expected_hex)
+    zeroBytes(computed[..])
+    return ok
+}
+
+// VaultSignP256 signs a 32-byte digest with a stored 32-byte P-256 private key
+// using RFC 6979 deterministic ECDSA and returns the ASN.1 DER signature length.
+// The raw private key never leaves the Vault.
+func VaultSignP256(v: &Vault, name: str, digest32: []u8, mut der_sig_out: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_P256 else {
+        fail FT_EACCES
+    }
+    guard v.Slots[idx].KeyLen == 32 && digest32.len == 32 else {
+        fail FT_EINVAL
+    }
+    var r: [32]u8
+    var s: [32]u8
+    let signed = ec.SignDeterministic(ec.Curve.P256, v.Slots[idx].Key[0..32], digest32, r[..], s[..])
+    if !signed {
+        zeroBytes(r[..])
+        zeroBytes(s[..])
+        fail FT_EINVAL
+    }
+    var der: [80]u8
+    let dlen = ec.EncodeDerSig(r[..], s[..], der[..])
+    zeroBytes(r[..])
+    zeroBytes(s[..])
+    guard dlen > 0 else {
+        fail FT_EINVAL
+    }
+    guard der_sig_out.len >= dlen else {
+        zeroBytes(der[0..dlen])
+        fail FT_ENOSPC
+    }
+    for i in 0..dlen {
+        der_sig_out[i] = der[i]
+    }
+    zeroBytes(der[0..dlen])
+    return dlen
+}
+
+func deriveAeadKey(raw_key: []u8, mut out_key: []mut u8) {
+    if raw_key.len == 32 {
+        for i in 0..32 {
+            out_key[i] = raw_key[i]
+        }
+    } else {
+        let _ok = crypto.Sha256Into(raw_key, out_key)
+    }
+}
+
+// Seals plaintext with ChaCha20-Poly1305. out must hold at least plaintext.len + 16 bytes.
+func VaultSealAEAD(v: &Vault, name: str, nonce: []u8, aad: []u8, plaintext: []u8, mut out: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_AEAD else {
+        fail FT_EACCES
+    }
+    guard nonce.len == AEAD_NONCE_LEN else {
+        fail FT_EINVAL
+    }
+    let total = plaintext.len + AEAD_TAG_LEN
+    guard out.len >= total else {
+        fail FT_ENOSPC
+    }
+    var key32: [32]u8
+    deriveAeadKey(v.Slots[idx].Key[0..v.Slots[idx].KeyLen], key32)
+    for i in 0..plaintext.len {
+        out[i] = plaintext[i]
+    }
+    for i in 0..AEAD_TAG_LEN {
+        out[plaintext.len + i] = 0u8
+    }
+    let ok = aead.Seal(key32[..], nonce, aad, out[0..total])
+    zeroBytes(key32[..])
+    guard ok else {
+        zeroBytes(out[0..total])
+        fail FT_EINVAL
+    }
+    return total
+}
+
+// Opens ChaCha20-Poly1305 sealed buffer (ciphertext || 16-byte tag).
+func VaultOpenAEAD(v: &Vault, name: str, nonce: []u8, aad: []u8, sealed: []u8, mut out: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_AEAD else {
+        fail FT_EACCES
+    }
+    guard nonce.len == AEAD_NONCE_LEN && sealed.len >= AEAD_TAG_LEN else {
+        fail FT_EINVAL
+    }
+    let pt_len = sealed.len - AEAD_TAG_LEN
+    guard out.len >= pt_len else {
+        fail FT_ENOSPC
+    }
+    var work: [FT_OP_BUF]u8
+    guard sealed.len <= work.len else {
+        fail FT_ENOSPC
+    }
+    for i in 0..sealed.len {
+        work[i] = sealed[i]
+    }
+    var key32: [32]u8
+    deriveAeadKey(v.Slots[idx].Key[0..v.Slots[idx].KeyLen], key32)
+    let ok = aead.Open(key32[..], nonce, aad, work[0..sealed.len])
+    zeroBytes(key32[..])
+    guard ok else {
+        zeroBytes(work[0..sealed.len])
+        fail FT_EACCES
+    }
+    for i in 0..pt_len {
+        out[i] = work[i]
+    }
+    zeroBytes(work[0..sealed.len])
+    return pt_len
+}
+
+// Replaces occurrences of any stored key (>= 4 bytes) in buf in place.
+// Keys >= 10 bytes are replaced with literal "[REDACTED]" + "*" padding;
+// shorter keys (4..9 bytes) are replaced with "[*...]". Returns replacement count.
+func VaultScrub(v: &Vault, mut buf: []mut u8) -> usize {
+    let marker = b"[REDACTED]"
+    var hits: usize = 0
+    for s in 0..VAULT_SLOTS {
+        if !v.Slots[s].InUse || v.Slots[s].KeyLen < 4 {
+            continue
+        }
+        let klen = v.Slots[s].KeyLen
+        var pos: usize = 0
+        while pos + klen <= buf.len {
+            var matched = true
+            for j in 0..klen {
+                if buf[pos + j] != v.Slots[s].Key[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                if klen >= marker.len {
+                    for j in 0..marker.len {
+                        buf[pos + j] = marker[j]
+                    }
+                    for j in marker.len..klen {
+                        buf[pos + j] = 42u8
+                    }
+                } else {
+                    buf[pos] = 91u8
+                    for j in 1..klen - 1 {
+                        buf[pos + j] = 42u8
+                    }
+                    buf[pos + klen - 1] = 93u8
+                }
+                hits += 1
+                pos += klen
+            } else {
+                pos += 1
+            }
+        }
+    }
+    return hits
+}
+
+// Copies src into out replacing every occurrence of any stored key (>= 4 bytes)
+// with exact literal "[REDACTED]".
+func VaultScrubInto(v: &Vault, src: []u8, mut out: []mut u8) -> !usize {
+    let marker = b"[REDACTED]"
+    var i: usize = 0
+    var o: usize = 0
+    while i < src.len {
+        var best_len: usize = 0
+        for s in 0..VAULT_SLOTS {
+            if !v.Slots[s].InUse || v.Slots[s].KeyLen < 4 {
+                continue
+            }
+            let klen = v.Slots[s].KeyLen
+            if klen > best_len && i + klen <= src.len {
+                var matched = true
+                for j in 0..klen {
+                    if src[i + j] != v.Slots[s].Key[j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    best_len = klen
+                }
+            }
+        }
+        if best_len > 0 {
+            o = appendBytes(out, o, marker)?
+            i += best_len
+        } else {
+            guard o < out.len else {
+                fail FT_ENOSPC
+            }
+            out[o] = src[i]
+            o += 1
+            i += 1
+        }
+    }
+    return o
+}
+
+// ── Shamir Secret Sharing over GF(256) (AES polynomial 0x11b) ────────────────
+func gfMul(a: u8, b: u8) -> u8 {
+    var x = a
+    var y = b
+    var p: u8 = 0u8
+    for _i in 0..8 {
+        let bit_mask = 0u8 - (y & 1u8)
+        p ^= x & bit_mask
+        let hi_mask = 0u8 - ((x >> 7) & 1u8)
+        x = (x << 1) ^ (0x1bu8 & hi_mask)
+        y >>= 1
+    }
+    return p
+}
+
+func gfPow(a: u8, exp: u8) -> u8 {
+    var res: u8 = 1u8
+    var base = a
+    var e = exp
+    for _i in 0..8 {
+        if (e & 1u8) != 0u8 {
+            res = gfMul(res, base)
+        }
+        base = gfMul(base, base)
+        e >>= 1
+    }
+    return res
+}
+
+func gfInv(a: u8) -> u8 {
+    return gfPow(a, 254u8)
+}
+
+func gfEvalPoly(coeffs: []u8, x: u8) -> u8 {
+    var acc: u8 = 0u8
+    var i = coeffs.len
+    while i > 0 {
+        i -= 1
+        acc = gfMul(acc, x) ^ coeffs[i]
+    }
+    return acc
+}
+
+// ShamirSplit splits secret into total shares with threshold recovery over GF(256).
+// Writes total consecutive shares of stride = 1 + secret.len bytes ([index] || y[..]).
+// Returns stride.
+func ShamirSplit(secret: []u8, total: u8, threshold: u8, entropy: []u8, mut shares_out: []mut u8) -> !usize {
+    guard threshold >= SHAMIR_MIN_SHARES && threshold <= total && total <= SHAMIR_MAX_SHARES else {
+        fail FT_EINVAL
+    }
+    guard secret.len >= 1 && secret.len <= SHAMIR_MAX_SECRET else {
+        fail FT_EINVAL
+    }
+    let need_entropy = ((threshold as usize) - 1) * secret.len
+    guard entropy.len >= need_entropy else {
+        fail FT_EINVAL
+    }
+    let stride = 1 + secret.len
+    guard (total as usize) <= shares_out.len / stride else {
+        fail FT_ENOSPC
+    }
+    for s in 0..(total as usize) {
+        shares_out[s * stride] = (s + 1) as u8
+    }
+    var coeffs: [16]u8
+    let t_len = threshold as usize
+    for j in 0..secret.len {
+        coeffs[0] = secret[j]
+        for c in 1..t_len {
+            coeffs[c] = entropy[(c - 1) * secret.len + j]
+        }
+        for s in 0..(total as usize) {
+            let x = (s + 1) as u8
+            shares_out[s * stride + 1 + j] = gfEvalPoly(coeffs[0..t_len], x)
+        }
+    }
+    zeroBytes(coeffs[..])
+    return stride
+}
+
+// ShamirSplitRand fills polynomial entropy from os.random and calls ShamirSplit.
+func ShamirSplitRand(secret: []u8, total: u8, threshold: u8, mut shares_out: []mut u8) -> !usize uses /rand:ro {
+    guard threshold >= SHAMIR_MIN_SHARES && threshold <= total && total <= SHAMIR_MAX_SHARES else {
+        fail FT_EINVAL
+    }
+    guard secret.len >= 1 && secret.len <= SHAMIR_MAX_SECRET else {
+        fail FT_EINVAL
+    }
+    let need_entropy = ((threshold as usize) - 1) * secret.len
+    var entropy: [960]u8
+    os.random(entropy[0..need_entropy])?
+    let res = ShamirSplit(secret, total, threshold, entropy[0..need_entropy], shares_out)
+    zeroBytes(entropy[0..need_entropy])
+    return res?
+}
+
+// ShamirCombine recovers the secret via Lagrange interpolation at x = 0 over GF(256).
+// Returns secret length (share_stride - 1).
+func ShamirCombine(shares_buf: []u8, share_stride: usize, share_count: usize, mut secret_out: []mut u8) -> !usize {
+    guard share_count >= 2 && share_stride >= 2 && share_stride <= SHAMIR_MAX_SECRET + 1 else {
+        fail FT_EINVAL
+    }
+    guard share_count <= shares_buf.len / share_stride else {
+        fail FT_EINVAL
+    }
+    let secret_len = share_stride - 1
+    guard secret_out.len >= secret_len else {
+        fail FT_ENOSPC
+    }
+    var seen: [256]bool
+    for i in 0..share_count {
+        let xi = shares_buf[i * share_stride]
+        guard xi != 0u8 && !seen[xi as usize] else {
+            fail FT_EINVAL
+        }
+        seen[xi as usize] = true
+    }
+    zeroBytes(secret_out[0..secret_len])
+    for i in 0..share_count {
+        let xi = shares_buf[i * share_stride]
+        var num: u8 = 1u8
+        var den: u8 = 1u8
+        for m in 0..share_count {
+            if m == i {
+                continue
+            }
+            let xm = shares_buf[m * share_stride]
+            num = gfMul(num, xm)
+            den = gfMul(den, xm ^ xi)
+        }
+        let weight = gfMul(num, gfInv(den))
+        let base = i * share_stride + 1
+        for j in 0..secret_len {
+            secret_out[j] ^= gfMul(shares_buf[base + j], weight)
+        }
+    }
+    return secret_len
+}
+
+func ShareToHex(share: []u8, mut hex_out: []mut u8) -> !usize {
+    guard share.len >= 2 && share.len <= SHAMIR_MAX_SECRET + 1 else {
+        fail FT_EINVAL
+    }
+    return hexEncodeLower(share, hex_out)?
+}
+
+func ShareFromHex(hex_in: []u8, mut share_out: []mut u8) -> !usize {
+    guard (hex_in.len % 2) == 0 else {
+        fail FT_EINVAL
+    }
+    let n = hex_in.len / 2
+    guard n >= 2 && n <= SHAMIR_MAX_SECRET + 1 else {
+        fail FT_EINVAL
+    }
+    guard share_out.len >= n else {
+        fail FT_ENOSPC
+    }
+    return hexDecode(hex_in, share_out)?
+}
+
+// ── Master Key Wrapping & Encrypted-at-Rest Secret Storage ──────────────────
+func WrapKey(kek32: []u8, nonce12: []u8, mek32: []u8, mut out: []mut u8) -> !usize {
+    guard kek32.len == 32 && nonce12.len == AEAD_NONCE_LEN && mek32.len == 32 else {
+        fail FT_EINVAL
+    }
+    guard out.len >= MEK_WRAP_LEN else {
+        fail FT_ENOSPC
+    }
+    for i in 0..32 {
+        out[i] = mek32[i]
+    }
+    for i in 32..MEK_WRAP_LEN {
+        out[i] = 0u8
+    }
+    let ok = aead.Seal(kek32, nonce12, b"kuda-factotum-mek-v1", out[0..MEK_WRAP_LEN])
+    guard ok else {
+        zeroBytes(out[0..MEK_WRAP_LEN])
+        fail FT_EINVAL
+    }
+    return MEK_WRAP_LEN
+}
+
+func UnwrapKey(kek32: []u8, nonce12: []u8, wrapped: []u8, mut mek_out: []mut u8) -> !usize {
+    guard kek32.len == 32 && nonce12.len == AEAD_NONCE_LEN && wrapped.len == MEK_WRAP_LEN else {
+        fail FT_EINVAL
+    }
+    guard mek_out.len >= 32 else {
+        fail FT_ENOSPC
+    }
+    var work: [48]u8
+    for i in 0..MEK_WRAP_LEN {
+        work[i] = wrapped[i]
+    }
+    let ok = aead.Open(kek32, nonce12, b"kuda-factotum-mek-v1", work[0..MEK_WRAP_LEN])
+    guard ok else {
+        zeroBytes(work[..])
+        fail FT_EACCES
+    }
+    for i in 0..32 {
+        mek_out[i] = work[i]
+    }
+    zeroBytes(work[..])
+    return 32
+}
+
+func parseU32Dec(src: []u8) -> !u32 {
+    guard src.len > 0 && src.len <= 10 else {
+        fail FT_EINVAL
+    }
+    var val: u64 = 0u64
+    for i in 0..src.len {
+        let b = src[i]
+        guard b >= 48u8 && b <= 57u8 else {
+            fail FT_EINVAL
+        }
+        val = val * 10u64 + ((b - 48u8) as u64)
+        guard val <= 0xffffffffu64 else {
+            fail FT_EINVAL
+        }
+    }
+    return val as u32
+}
+
+func buildAtRestAAD(ns: []u8, name: []u8, ver: u32, mut out: []mut u8) -> !usize {
+    var p = appendBytes(out, 0, ns)?
+    p = appendBytes(out, p, b":")?
+    p = appendBytes(out, p, name)?
+    p = appendBytes(out, p, b":")?
+    return appendUsizeDec(out, p, ver as usize)?
+}
+
+func formatVersionedToken(prefix: []u8, ver: u32, nonce12: []u8, sealed: []u8, mut out: []mut u8) -> !usize {
+    var p = appendBytes(out, 0, prefix)?
+    p = appendUsizeDec(out, p, ver as usize)?
+    p = appendBytes(out, p, b":")?
+    if prefix.len == 1 && prefix[0] == 118u8 {
+        p = appendBytes(out, p, b"enc:")?
+    }
+    guard out.len - p >= AEAD_NONCE_LEN * 2 + 1 else {
+        fail FT_ENOSPC
+    }
+    p += hexEncodeLower(nonce12, out[p..out.len])?
+    p = appendBytes(out, p, b":")?
+    guard out.len - p >= sealed.len * 2 else {
+        fail FT_ENOSPC
+    }
+    p += hexEncodeLower(sealed, out[p..out.len])?
+    return p
+}
+
+func parseVersionedToken(token: []u8, is_at_rest: bool, mut out_ver: &mut u32, mut out_nonce: []mut u8, mut out_sealed: []mut u8) -> !usize {
+    var pos: usize = 0
+    if is_at_rest {
+        guard token.len >= 1 && token[0] == 118u8 else {
+            fail FT_EINVAL
+        }
+        pos = 1
+    } else {
+        guard token.len >= 7 && token[0..7] == b"vault:v" else {
+            fail FT_EINVAL
+        }
+        pos = 7
+    }
+    var colon = pos
+    while colon < token.len && token[colon] != 58u8 {
+        colon += 1
+    }
+    guard colon > pos && colon < token.len else {
+        fail FT_EINVAL
+    }
+    let ver = parseU32Dec(token[pos..colon])?
+    pos = colon + 1
+    if is_at_rest {
+        guard token.len - pos >= 4 && token[pos..pos + 4] == b"enc:" else {
+            fail FT_EINVAL
+        }
+        pos += 4
+    }
+    let nonce_hex_len = AEAD_NONCE_LEN * 2
+    guard token.len - pos > nonce_hex_len && token[pos + nonce_hex_len] == 58u8 else {
+        fail FT_EINVAL
+    }
+    guard out_nonce.len >= AEAD_NONCE_LEN else {
+        fail FT_ENOSPC
+    }
+    let _n = hexDecode(token[pos..pos + nonce_hex_len], out_nonce[0..AEAD_NONCE_LEN])?
+    pos += nonce_hex_len + 1
+    let ct_hex = token[pos..token.len]
+    guard (ct_hex.len % 2) == 0 else {
+        fail FT_EINVAL
+    }
+    let slen = ct_hex.len / 2
+    guard slen >= AEAD_TAG_LEN && slen <= out_sealed.len else {
+        fail FT_EINVAL
+    }
+    let got = hexDecode(ct_hex, out_sealed[0..slen])?
+    * out_ver = ver
+    return got
+}
+
+// EncryptSecretAtRest writes ASCII v<ver>:enc:<24-hex-nonce>:<hex-ct-tag>
+// authenticated with AAD "<ns>:<name>:<ver>".
+func EncryptSecretAtRest(mek32: []u8, ns: []u8, name: []u8, ver: u32, nonce12: []u8, plaintext: []u8, mut out_wire: []mut u8) -> !usize {
+    guard mek32.len == 32 && nonce12.len == AEAD_NONCE_LEN else {
+        fail FT_EINVAL
+    }
+    guard plaintext.len <= FT_OP_BUF - AEAD_TAG_LEN else {
+        fail FT_ENOSPC
+    }
+    var aad: [256]u8
+    let aad_len = buildAtRestAAD(ns, name, ver, aad)?
+    var sealed: [FT_OP_BUF]u8
+    let slen = plaintext.len + AEAD_TAG_LEN
+    for i in 0..plaintext.len {
+        sealed[i] = plaintext[i]
+    }
+    for i in 0..AEAD_TAG_LEN {
+        sealed[plaintext.len + i] = 0u8
+    }
+    let ok = aead.Seal(mek32, nonce12, aad[0..aad_len], sealed[0..slen])
+    guard ok else {
+        zeroBytes(sealed[0..slen])
+        fail FT_EINVAL
+    }
+    let res = formatVersionedToken(b"v", ver, nonce12, sealed[0..slen], out_wire)
+    zeroBytes(sealed[0..slen])
+    return res?
+}
+
+// DecryptSecretAtRest parses v<ver>:enc:<24-hex-nonce>:<hex-ct-tag>, sets *out_ver,
+// authenticates AAD "<ns>:<name>:<ver>", and decrypts into out_plain.
+func DecryptSecretAtRest(mek32: []u8, ns: []u8, name: []u8, wire: []u8, mut out_plain: []mut u8, mut out_ver: &mut u32) -> !usize {
+    guard mek32.len == 32 else {
+        fail FT_EINVAL
+    }
+    var ver: u32 = 0u32
+    var nonce: [12]u8
+    var work: [FT_OP_BUF]u8
+    let slen = parseVersionedToken(wire, true, &mut ver, nonce[..], work[..])?
+    let pt_len = slen - AEAD_TAG_LEN
+    guard out_plain.len >= pt_len else {
+        zeroBytes(work[0..slen])
+        fail FT_ENOSPC
+    }
+    var aad: [256]u8
+    let aad_len = buildAtRestAAD(ns, name, ver, aad)?
+    let ok = aead.Open(mek32, nonce[..], aad[0..aad_len], work[0..slen])
+    guard ok else {
+        zeroBytes(work[0..slen])
+        fail FT_EACCES
+    }
+    for i in 0..pt_len {
+        out_plain[i] = work[i]
+    }
+    zeroBytes(work[0..slen])
+    * out_ver = ver
+    return pt_len
+}
+
+// ── Versioned Transit Engine ─────────────────────────────────────────────────
+func VaultTransitEncrypt(v: &Vault, name: str, nonce12: []u8, aad: []u8, plaintext: []u8, mut out_token: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_AEAD else {
+        fail FT_EACCES
+    }
+    guard nonce12.len == AEAD_NONCE_LEN else {
+        fail FT_EINVAL
+    }
+    guard plaintext.len <= FT_OP_BUF - AEAD_TAG_LEN else {
+        fail FT_ENOSPC
+    }
+    var key32: [32]u8
+    deriveAeadKey(v.Slots[idx].Key[0..v.Slots[idx].KeyLen], key32)
+    var sealed: [FT_OP_BUF]u8
+    let slen = plaintext.len + AEAD_TAG_LEN
+    for i in 0..plaintext.len {
+        sealed[i] = plaintext[i]
+    }
+    for i in 0..AEAD_TAG_LEN {
+        sealed[plaintext.len + i] = 0u8
+    }
+    let ok = aead.Seal(key32[..], nonce12, aad, sealed[0..slen])
+    zeroBytes(key32[..])
+    guard ok else {
+        zeroBytes(sealed[0..slen])
+        fail FT_EINVAL
+    }
+    let res = formatVersionedToken(b"vault:v", v.Slots[idx].LatestVersion, nonce12, sealed[0..slen], out_token)
+    zeroBytes(sealed[0..slen])
+    return res?
+}
+
+func VaultTransitDecrypt(v: &Vault, name: str, aad: []u8, token: []u8, mut out_plain: []mut u8) -> !usize {
+    let idx = vaultFind(v, name.bytes()) ?? VAULT_SLOTS
+    guard idx < VAULT_SLOTS else {
+        fail FT_ENOENT
+    }
+    guard v.Slots[idx].Kind == KEY_AEAD else {
+        fail FT_EACCES
+    }
+    var ver: u32 = 0u32
+    var nonce: [12]u8
+    var work: [FT_OP_BUF]u8
+    let slen = parseVersionedToken(token, false, &mut ver, nonce[..], work[..])?
+    let vidx = vaultFindVersion(&v.Slots[idx], ver) ?? VAULT_MAX_VERSIONS
+    guard vidx < VAULT_MAX_VERSIONS else {
+        zeroBytes(work[0..slen])
+        fail FT_ENOENT
+    }
+    let pt_len = slen - AEAD_TAG_LEN
+    guard out_plain.len >= pt_len else {
+        zeroBytes(work[0..slen])
+        fail FT_ENOSPC
+    }
+    var key32: [32]u8
+    deriveAeadKey(v.Slots[idx].Versions[vidx].Key[0..v.Slots[idx].Versions[vidx].KeyLen], key32)
+    let ok = aead.Open(key32[..], nonce[..], aad, work[0..slen])
+    zeroBytes(key32[..])
+    guard ok else {
+        zeroBytes(work[0..slen])
+        fail FT_EACCES
+    }
+    for i in 0..pt_len {
+        out_plain[i] = work[i]
+    }
+    zeroBytes(work[0..slen])
+    return pt_len
+}
+
+func VaultTransitRewrap(v: &Vault, name: str, new_nonce12: []u8, aad: []u8, old_token: []u8, mut new_token: []mut u8) -> !usize {
+    guard new_nonce12.len == AEAD_NONCE_LEN else {
+        fail FT_EINVAL
+    }
+    var plain: [FT_OP_BUF]u8
+    let plen = VaultTransitDecrypt(v, name, aad, old_token, plain[..])?
+    let res = VaultTransitEncrypt(v, name, new_nonce12, aad, plain[0..plen], new_token)
+    zeroBytes(plain[0..plen])
+    return res?
+}
+
+// ── Scoped Lease / Policy Filter ─────────────────────────────────────────────
+struct PolicyScope {
+    Restricted: bool,
+    AllowedNames: [8][64]u8,
+    AllowedNameLens: [8]usize,
+    AllowedCount: usize,
+    AllowSign: bool,
+    AllowVerify: bool,
+    AllowSeal: bool,
+    AllowOpen: bool,
+    AllowKeys: bool,
+    ExpiresMs: i64,
+}
+
+func PolicyInit(sc: &mut PolicyScope) {
+    sc.Restricted = false
+    for i in 0..POLICY_MAX_NAMES {
+        zeroBytes(sc.AllowedNames[i][..])
+        sc.AllowedNameLens[i] = 0
+    }
+    sc.AllowedCount = 0
+    sc.AllowSign = true
+    sc.AllowVerify = true
+    sc.AllowSeal = true
+    sc.AllowOpen = true
+    sc.AllowKeys = true
+    sc.ExpiresMs = 0
+}
+
+func PolicyAllowName(sc: &mut PolicyScope, name: []u8) -> bool {
+    if !validKeyName(name) {
+        return false
+    }
+    for i in 0..sc.AllowedCount {
+        if sc.AllowedNameLens[i] == name.len && sc.AllowedNames[i][0..sc.AllowedNameLens[i]] == name {
+            sc.Restricted = true
+            return true
+        }
+    }
+    if sc.AllowedCount >= POLICY_MAX_NAMES {
+        return false
+    }
+    let idx = sc.AllowedCount
+    for i in 0..name.len {
+        sc.AllowedNames[idx][i] = name[i]
+    }
+    sc.AllowedNameLens[idx] = name.len
+    sc.AllowedCount += 1
+    sc.Restricted = true
+    return true
+}
+
+func policyNameAllowed(sc: &PolicyScope, name: []u8) -> bool {
+    if !sc.Restricted {
+        return true
+    }
+    for i in 0..sc.AllowedCount {
+        if sc.AllowedNameLens[i] == name.len && sc.AllowedNames[i][0..sc.AllowedNameLens[i]] == name {
+            return true
+        }
+    }
+    return false
+}
+
+func PolicyAllows(sc: &PolicyScope, name: []u8, op: []u8, now_ms: i64) -> bool {
+    if sc.ExpiresMs > 0 && now_ms > sc.ExpiresMs {
+        return false
+    }
+    if op == b"sign" {
+        if !sc.AllowSign {
+            return false
+        }
+    } else if op == b"verify" {
+        if !sc.AllowVerify {
+            return false
+        }
+    } else if op == b"seal" {
+        if !sc.AllowSeal {
+            return false
+        }
+    } else if op == b"open" {
+        if !sc.AllowOpen {
+            return false
+        }
+    } else if op == b"keys" {
+        return sc.AllowKeys
+    } else if op == b"ctl" {
+        return !sc.Restricted
+    } else {
+        return false
+    }
+    return policyNameAllowed(sc, name)
+}
+
+func vaultListKeysJSONFiltered(v: &Vault, scope: &PolicyScope, filter: bool, mut out: []mut u8) -> !usize {
+    var p = appendBytes(out, 0, b"[")?
+    var emitted: usize = 0
+    for i in 0..VAULT_SLOTS {
+        if !v.Slots[i].InUse {
+            continue
+        }
+        let name = v.Slots[i].Name[0..v.Slots[i].NameLen]
+        if filter && scope.Restricted && !policyNameAllowed(scope, name) {
+            continue
+        }
+        if emitted > 0 {
+            p = appendBytes(out, p, b",")?
+        }
+        p = appendBytes(out, p, b"{\"name\":")?
+        p = appendJsonStr(out, p, name)?
+        p = appendBytes(out, p, b",\"namespace\":")?
+        p = appendJsonStr(out, p, v.Slots[i].Namespace[0..v.Slots[i].NsLen])?
+        p = appendBytes(out, p, b",\"kind\":")?
+        p = appendJsonStr(out, p, kindLabel(v.Slots[i].Kind))?
+        p = appendBytes(out, p, b",\"key_sha256\":")?
+        p = appendJsonStr(out, p, v.Slots[i].KeyShaHex[..])?
+        p = appendBytes(out, p, b"}")?
+        emitted += 1
+    }
+    return appendBytes(out, p, b"]")?
+}
+
+func isOpNode(kind: u8) -> bool {
+    return kind == NODE_OP_SIGN || kind == NODE_OP_VERIFY || kind == NODE_OP_SEAL || kind == NODE_OP_OPEN || kind == NODE_OP_SIGN_P256
+}
+
+func opNameForNode(kind: u8) -> []u8 {
+    if kind == NODE_DIR_SIGN || kind == NODE_OP_SIGN || kind == NODE_DIR_SIGN_P256 || kind == NODE_OP_SIGN_P256 {
+        return b"sign"
+    }
+    if kind == NODE_DIR_VERIFY || kind == NODE_OP_VERIFY {
+        return b"verify"
+    }
+    if kind == NODE_DIR_SEAL || kind == NODE_OP_SEAL {
+        return b"seal"
+    }
+    if kind == NODE_DIR_OPEN || kind == NODE_OP_OPEN {
+        return b"open"
+    }
+    if kind == NODE_KEYS {
+        return b"keys"
+    }
+    if kind == NODE_CTL {
+        return b"ctl"
+    }
+    return b""
+}
+
+func nodeOpAllowed(scope: &PolicyScope, kind: u8) -> bool {
+    if kind == NODE_DIR_SIGN || kind == NODE_OP_SIGN || kind == NODE_DIR_SIGN_P256 || kind == NODE_OP_SIGN_P256 {
+        return scope.AllowSign
+    }
+    if kind == NODE_DIR_VERIFY || kind == NODE_OP_VERIFY {
+        return scope.AllowVerify
+    }
+    if kind == NODE_DIR_SEAL || kind == NODE_OP_SEAL {
+        return scope.AllowSeal
+    }
+    if kind == NODE_DIR_OPEN || kind == NODE_OP_OPEN {
+        return scope.AllowOpen
+    }
+    if kind == NODE_KEYS {
+        return scope.AllowKeys
+    }
+    if kind == NODE_CTL {
+        return !scope.Restricted
+    }
+    return true
+}
+
+// ── Pure 9P2000.L Factotum Server (built on std.plan9) ───────────────────────
+struct ServerState {
+    Fids: p9.FidTable,
+    Msize: u32,
+    OpUsed: [4]bool,
+    OpResp: [4][4096]u8,
+    OpRespLen: [4]usize,
+}
+
+func ServerInit(st: &mut ServerState) {
+    p9.FidInit(&mut st.Fids)
+    st.Msize = p9.P9_DEFAULT_MSIZE
+    for i in 0..FT_OP_SLOTS {
+        st.OpUsed[i] = false
+        st.OpRespLen[i] = 0
+        zeroBytes(st.OpResp[i][..])
+    }
+}
+
+func allocOpSlot(st: &mut ServerState) -> !usize {
+    for i in 0..FT_OP_SLOTS {
+        if !st.OpUsed[i] {
+            st.OpUsed[i] = true
+            st.OpRespLen[i] = 0
+            zeroBytes(st.OpResp[i][..])
+            return i
+        }
+    }
+    fail FT_ENOSPC
+}
+
+func freeOpSlot(st: &mut ServerState, slot_idx: u64) {
+    let idx = slot_idx as usize
+    if idx < FT_OP_SLOTS {
+        st.OpUsed[idx] = false
+        st.OpRespLen[idx] = 0
+        zeroBytes(st.OpResp[idx][..])
+    }
+}
+
+func ftQid(qtype: u8, path: u64) -> p9.P9Qid {
+    return p9.P9Qid.{ qtype: qtype, version: 0u32, path: path }
+}
+
+func appendUsizeDec(mut dst: []mut u8, pos: usize, val: usize) -> !usize {
+    var digits: [24]u8
+    var k = digits.len
+    var n = val
+    while true {
+        k -= 1
+        digits[k] = 48u8 + ((n % 10) as u8)
+        n /= 10
+        if n == 0 {
+            break
+        }
+    }
+    return appendBytes(dst, pos, digits[k..digits.len])?
+}
+
+func trimAsciiWS(src: []u8) -> []u8 {
+    var a: usize = 0
+    var b = src.len
+    while a < b && (src[a] == 32u8 || src[a] == 9u8 || src[a] == 13u8 || src[a] == 10u8) {
+        a += 1
+    }
+    while b > a && (src[b - 1] == 32u8 || src[b - 1] == 9u8 || src[b - 1] == 13u8 || src[b - 1] == 10u8) {
+        b -= 1
+    }
+    return src[a..b]
+}
+
+func nextToken(src: []u8, pos: &mut usize) -> []u8 {
+    var p = *pos
+    while p < src.len && (src[p] == 32u8 || src[p] == 9u8) {
+        p += 1
+    }
+    let start = p
+    while p < src.len && src[p] != 32u8 && src[p] != 9u8 {
+        p += 1
+    }
+    * pos = p
+    return src[start..p]
+}
+
+func handleCtlWrite(v: &mut Vault, data: []u8) -> !void {
+    let line = trimAsciiWS(data)
+    var p: usize = 0
+    let cmd = nextToken(line, &mut p)
+    if cmd == b"wipe" {
+        VaultWipe(v)
+        return
+    }
+    if cmd == b"del" {
+        let name = nextToken(line, &mut p)
+        guard name.len > 0 else {
+            fail FT_EINVAL
+        }
+        let _ok = VaultDelete(v, name.as_str())
+        return
+    }
+    if cmd == b"put" {
+        let kind_tok = nextToken(line, &mut p)
+        let name = nextToken(line, &mut p)
+        let ns = nextToken(line, &mut p)
+        let hex_tok = nextToken(line, &mut p)
+        guard kind_tok.len > 0 && name.len > 0 && hex_tok.len > 0 else {
+            fail FT_EINVAL
+        }
+        var kind: u8 = 0u8
+        if kind_tok == b"hmac" {
+            kind = KEY_HMAC
+        } else if kind_tok == b"aead" {
+            kind = KEY_AEAD
+        } else if kind_tok == b"opaque" {
+            kind = KEY_OPAQUE
+        } else if kind_tok == b"p256" {
+            kind = KEY_P256
+        } else {
+            fail FT_EINVAL
+        }
+        var key_buf: [256]u8
+        let klen = hexDecode(hex_tok, key_buf)?
+        let res = VaultPut(v, name.as_str(), ns.as_str(), kind, key_buf[0..klen])
+        zeroBytes(key_buf[..])
+        res?
+        return
+    }
+    fail FT_EINVAL
+}
+
+func execOpWrite(v: &Vault, kind: u8, key_name: str, data: []u8, mut out: []mut u8) -> !usize {
+    if kind == NODE_OP_SIGN {
+        return VaultSignHMAC(v, key_name, data, out)?
+    }
+    if kind == NODE_OP_SIGN_P256 {
+        return VaultSignP256(v, key_name, data, out)?
+    }
+    if kind == NODE_OP_VERIFY {
+        guard data.len >= 64 else {
+            fail FT_EINVAL
+        }
+        let ok = VaultVerifyHMAC(v, key_name, data[64..data.len], data[0..64])?
+        if ok {
+            return appendBytes(out, 0, b"ok")?
+        }
+        return appendBytes(out, 0, b"fail")?
+    }
+    if kind == NODE_OP_SEAL {
+        guard data.len >= AEAD_NONCE_LEN + 2 else {
+            fail FT_EINVAL
+        }
+        let nonce = data[0..AEAD_NONCE_LEN]
+        let aad_len = (data[AEAD_NONCE_LEN] as usize) | ((data[AEAD_NONCE_LEN + 1] as usize) << 8)
+        let hdr_end = AEAD_NONCE_LEN + 2 + aad_len
+        guard hdr_end <= data.len else {
+            fail FT_EINVAL
+        }
+        return VaultSealAEAD(v, key_name, nonce, data[AEAD_NONCE_LEN + 2..hdr_end], data[hdr_end..data.len], out)?
+    }
+    if kind == NODE_OP_OPEN {
+        guard data.len >= AEAD_NONCE_LEN + 2 + AEAD_TAG_LEN else {
+            fail FT_EINVAL
+        }
+        let nonce = data[0..AEAD_NONCE_LEN]
+        let aad_len = (data[AEAD_NONCE_LEN] as usize) | ((data[AEAD_NONCE_LEN + 1] as usize) << 8)
+        let hdr_end = AEAD_NONCE_LEN + 2 + aad_len
+        guard hdr_end <= data.len else {
+            fail FT_EINVAL
+        }
+        return VaultOpenAEAD(v, key_name, nonce, data[AEAD_NONCE_LEN + 2..hdr_end], data[hdr_end..data.len], out)?
+    }
+    fail FT_EINVAL
+}
+
+func walkOneNode(v: &Vault, cur_kind: u8, seg: []u8, mut out_qid: &mut p9.P9Qid, mut out_kind: &mut u8) -> bool {
+    if cur_kind == NODE_ROOT {
+        if seg == b"ctl" {
+            *out_qid = ftQid(p9.P9_QTFILE, 2u64)
+            * out_kind = NODE_CTL
+            return true
+        }
+        if seg == b"keys" {
+            *out_qid = ftQid(p9.P9_QTFILE, 3u64)
+            * out_kind = NODE_KEYS
+            return true
+        }
+        if seg == b"sign" {
+            *out_qid = ftQid(p9.P9_QTDIR, 4u64)
+            * out_kind = NODE_DIR_SIGN
+            return true
+        }
+        if seg == b"verify" {
+            *out_qid = ftQid(p9.P9_QTDIR, 5u64)
+            * out_kind = NODE_DIR_VERIFY
+            return true
+        }
+        if seg == b"seal" {
+            *out_qid = ftQid(p9.P9_QTDIR, 6u64)
+            * out_kind = NODE_DIR_SEAL
+            return true
+        }
+        if seg == b"open" {
+            *out_qid = ftQid(p9.P9_QTDIR, 7u64)
+            * out_kind = NODE_DIR_OPEN
+            return true
+        }
+        if seg == b"sign-p256" {
+            *out_qid = ftQid(p9.P9_QTDIR, 8u64)
+            * out_kind = NODE_DIR_SIGN_P256
+            return true
+        }
+        return false
+    }
+    if cur_kind == NODE_DIR_SIGN || cur_kind == NODE_DIR_VERIFY || cur_kind == NODE_DIR_SEAL || cur_kind == NODE_DIR_OPEN || cur_kind == NODE_DIR_SIGN_P256 {
+        let idx = vaultFind(v, seg) ?? VAULT_SLOTS
+        if idx >= VAULT_SLOTS {
+            return false
+        }
+        if (cur_kind == NODE_DIR_SIGN || cur_kind == NODE_DIR_VERIFY) && v.Slots[idx].Kind != KEY_HMAC {
+            return false
+        }
+        if (cur_kind == NODE_DIR_SEAL || cur_kind == NODE_DIR_OPEN) && v.Slots[idx].Kind != KEY_AEAD {
+            return false
+        }
+        if cur_kind == NODE_DIR_SIGN_P256 && v.Slots[idx].Kind != KEY_P256 {
+            return false
+        }
+        var op_kind: u8 = NODE_OP_OPEN
+        if cur_kind == NODE_DIR_SIGN {
+            op_kind = NODE_OP_SIGN
+        } else if cur_kind == NODE_DIR_VERIFY {
+            op_kind = NODE_OP_VERIFY
+        } else if cur_kind == NODE_DIR_SEAL {
+            op_kind = NODE_OP_SEAL
+        } else if cur_kind == NODE_DIR_SIGN_P256 {
+            op_kind = NODE_OP_SIGN_P256
+        }
+        * out_kind = op_kind
+        * out_qid = ftQid(p9.P9_QTFILE, 100u64 + ((op_kind as u64) * 64u64) + (idx as u64))
+        return true
+    }
+    return false
+}
+
+// HandleFrame processes one 9P2000.L request frame purely in memory.
+// Zero capability requirements; safe to embed directly in Kudanetes or any daemon.
+func HandleFrame(v: &mut Vault, st: &mut ServerState, req: []u8, mut resp: []mut u8) -> !usize {
+    var sc: PolicyScope
+    PolicyInit(&mut sc)
+    return handleFrameImpl(v, st, &sc, 0, false, req, resp)?
+}
+
+// HandleFrameScoped processes one 9P2000.L request frame enforcing a scoped lease policy.
+func HandleFrameScoped(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, req: []u8, mut resp: []mut u8) -> !usize {
+    return handleFrameImpl(v, st, scope, now_ms, true, req, resp)?
+}
+
+func handleFrameImpl(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, enforced: bool, req: []u8, mut resp: []mut u8) -> !usize {
+    let hdr = p9.ParseHeader(req)?
+    let tag = hdr.tag
+    if enforced && scope.ExpiresMs > 0 && now_ms > scope.ExpiresMs {
+        return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+    }
+    if hdr.msg_type == p9.P9_TVERSION {
+        let ver = p9.DecodeVersion(req)
+        if ver.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        var m = ver.val.msize
+        if m > p9.P9_DEFAULT_MSIZE {
+            m = p9.P9_DEFAULT_MSIZE
+        }
+        if m < 256u32 {
+            m = 256u32
+        }
+        ServerInit(st)
+        st.Msize = m
+        return p9.EncodeRversion(resp, tag, m, p9.P9_PROTO_9P2000L.bytes())?
+    }
+    if hdr.msg_type == p9.P9_TATTACH {
+        let att = p9.DecodeTattach(req)
+        if att.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let qid = ftQid(p9.P9_QTDIR, 1u64)
+        let ins = p9.FidInsert(&mut st.Fids, att.val.fid, qid, NODE_ROOT, 0u64, b"")
+        if ins.err != 0 {
+            return p9.EncodeRlerror(resp, tag, ins.err as u32)?
+        }
+        return p9.EncodeRattach(resp, tag, qid)?
+    }
+    if hdr.msg_type == p9.P9_TWALK {
+        let w = p9.DecodeTwalk(req)
+        if w.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let src_slot = p9.FidFind(&st.Fids, w.val.fid) ?? p9.P9_FID_SLOTS
+        if src_slot >= p9.P9_FID_SLOTS {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+        }
+        var cur_kind = st.Fids.Slots[src_slot].Kind
+        var cur_qid = st.Fids.Slots[src_slot].Qid
+        var key_name: [64]u8
+        var key_len: usize = 0
+        let base_path = p9.FidPath(&st.Fids, src_slot)
+        for j in 0..base_path.len {
+            if j < key_name.len {
+                key_name[j] = base_path[j]
+                key_len = j + 1
+            }
+        }
+        var qids: [16]p9.P9Qid
+        var nwqid: usize = 0
+        var denied = false
+        for i in 0..w.val.nwname {
+            let seg = p9.WalkName(req, &w.val, i)
+            var next_qid = cur_qid
+            var next_kind = cur_kind
+            if !walkOneNode(v, cur_kind, seg, &mut next_qid, &mut next_kind) {
+                if nwqid == 0 {
+                    return p9.EncodeRlerror(resp, tag, p9.P9_ENOENT)?
+                }
+                break
+            }
+            if enforced {
+                if isOpNode(next_kind) {
+                    if !PolicyAllows(scope, seg, opNameForNode(next_kind), now_ms) {
+                        denied = true
+                        break
+                    }
+                } else if !nodeOpAllowed(scope, next_kind) {
+                    denied = true
+                    break
+                }
+            }
+            cur_qid = next_qid
+            cur_kind = next_kind
+            qids[nwqid] = next_qid
+            nwqid += 1
+            if isOpNode(next_kind) {
+                key_len = 0
+                for j in 0..seg.len {
+                    if j < key_name.len {
+                        key_name[j] = seg[j]
+                        key_len = j + 1
+                    }
+                }
+            }
+        }
+        if denied {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+        }
+        if nwqid == w.val.nwname {
+            if w.val.newfid == w.val.fid {
+                if isOpNode(st.Fids.Slots[src_slot].Kind) && st.Fids.Slots[src_slot].Open {
+                    freeOpSlot(st, st.Fids.Slots[src_slot].NodeId)
+                }
+                st.Fids.Slots[src_slot].Qid = cur_qid
+                st.Fids.Slots[src_slot].Kind = cur_kind
+                st.Fids.Slots[src_slot].NodeId = 0u64
+                st.Fids.Slots[src_slot].Open = false
+                st.Fids.Slots[src_slot].PathLen = key_len
+                for j in 0..key_len {
+                    st.Fids.Slots[src_slot].Path[j] = key_name[j]
+                }
+            } else {
+                let ins = p9.FidInsert(&mut st.Fids, w.val.newfid, cur_qid, cur_kind, 0u64, key_name[0..key_len])
+                if ins.err != 0 {
+                    return p9.EncodeRlerror(resp, tag, ins.err as u32)?
+                }
+            }
+        }
+        return p9.EncodeRwalk(resp, tag, qids[0..nwqid])?
+    }
+    if hdr.msg_type == p9.P9_TLOPEN {
+        let lo = p9.DecodeTlopen(req)
+        if lo.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let slot = p9.FidFind(&st.Fids, lo.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+        }
+        let kind = st.Fids.Slots[slot].Kind
+        if enforced {
+            if isOpNode(kind) {
+                let key_name = p9.FidPath(&st.Fids, slot)
+                if !PolicyAllows(scope, key_name, opNameForNode(kind), now_ms) {
+                    return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+                }
+            } else if !nodeOpAllowed(scope, kind) {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+        }
+        if kind == NODE_KEYS && (lo.val.flags & (p9.P9_DOTL_WRONLY | p9.P9_DOTL_RDWR | p9.P9_DOTL_TRUNC)) != 0u32 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EROFS)?
+        }
+        if isOpNode(kind) && !st.Fids.Slots[slot].Open {
+            let op_slot = allocOpSlot(st)
+            if op_slot.err != 0 {
+                return p9.EncodeRlerror(resp, tag, op_slot.err as u32)?
+            }
+            st.Fids.Slots[slot].NodeId = op_slot.val as u64
+        }
+        st.Fids.Slots[slot].Open = true
+        st.Fids.Slots[slot].Mode = lo.val.flags
+        var iounit: u32 = 4096u32
+        if st.Msize > 24u32 {
+            iounit = st.Msize - 24u32
+        }
+        return p9.EncodeRlopen(resp, tag, st.Fids.Slots[slot].Qid, iounit)?
+    }
+    if hdr.msg_type == p9.P9_TGETATTR {
+        let ga = p9.DecodeTgetattr(req)
+        if ga.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let slot = p9.FidFind(&st.Fids, ga.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+        }
+        let qid = st.Fids.Slots[slot].Qid
+        let is_dir = p9.P9IsDir(qid)
+        var mode: u32 = 0o100666u32
+        var nlink: u64 = 1u64
+        if is_dir {
+            mode = 0o040555u32
+            nlink = 2u64
+        } else if st.Fids.Slots[slot].Kind == NODE_KEYS {
+            mode = 0o100444u32
+        }
+        var size: u64 = 0u64
+        if isOpNode(st.Fids.Slots[slot].Kind) && st.Fids.Slots[slot].Open {
+            let idx = st.Fids.Slots[slot].NodeId as usize
+            if idx < FT_OP_SLOTS {
+                size = st.OpRespLen[idx] as u64
+            }
+        }
+        let attr = p9.Attr.{ valid: p9.P9_GETATTR_BASIC, qid: qid, mode: mode, nlink: nlink, size: size, blksize: 4096u64 }
+        return p9.EncodeRgetattr(resp, tag, &attr)?
+    }
+    if hdr.msg_type == p9.P9_TREADDIR {
+        let rd = p9.DecodeTreaddir(req)
+        if rd.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let slot = p9.FidFind(&st.Fids, rd.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+        }
+        let kind = st.Fids.Slots[slot].Kind
+        var out_buf: [FT_OP_BUF]u8
+        var max_data = out_buf.len
+        if resp.len > 11 && resp.len - 11 < max_data {
+            max_data = resp.len - 11
+        }
+        if (rd.val.count as usize) < max_data {
+            max_data = rd.val.count as usize
+        }
+        var out_pos: usize = 0
+        if kind == NODE_ROOT {
+            let names: [7]str = ["ctl", "keys", "sign", "verify", "seal", "open", "sign-p256"]
+            let qtypes: [7]u8 = [p9.P9_QTFILE, p9.P9_QTFILE, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR, p9.P9_QTDIR]
+            let paths: [7]u64 = [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64]
+            let nkinds: [7]u8 = [NODE_CTL, NODE_KEYS, NODE_DIR_SIGN, NODE_DIR_VERIFY, NODE_DIR_SEAL, NODE_DIR_OPEN, NODE_DIR_SIGN_P256]
+            var emit_idx: u64 = 0u64
+            for i in 0..7 {
+                if enforced && !nodeOpAllowed(scope, nkinds[i]) {
+                    continue
+                }
+                if emit_idx < rd.val.offset {
+                    emit_idx += 1u64
+                    continue
+                }
+                var dt: u8 = p9.P9_DT_REG
+                if qtypes[i] == p9.P9_QTDIR {
+                    dt = p9.P9_DT_DIR
+                }
+                let np = p9.AppendDirent(out_buf[0..max_data], out_pos, ftQid(qtypes[i], paths[i]), emit_idx + 1u64, dt, names[i].bytes())
+                if np.err != 0 {
+                    break
+                }
+                out_pos = np.val
+                emit_idx += 1u64
+            }
+            return p9.EncodeRreaddir(resp, tag, out_buf[0..out_pos])?
+        }
+        if kind == NODE_DIR_SIGN || kind == NODE_DIR_VERIFY || kind == NODE_DIR_SEAL || kind == NODE_DIR_OPEN || kind == NODE_DIR_SIGN_P256 {
+            if enforced && !nodeOpAllowed(scope, kind) {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+            var want_kind: u8 = KEY_AEAD
+            if kind == NODE_DIR_SIGN || kind == NODE_DIR_VERIFY {
+                want_kind = KEY_HMAC
+            } else if kind == NODE_DIR_SIGN_P256 {
+                want_kind = KEY_P256
+            }
+            let op_name = opNameForNode(kind)
+            var idx: u64 = 0u64
+            for i in 0..VAULT_SLOTS {
+                if !v.Slots[i].InUse || v.Slots[i].Kind != want_kind {
+                    continue
+                }
+                let kname = v.Slots[i].Name[0..v.Slots[i].NameLen]
+                if enforced && !PolicyAllows(scope, kname, op_name, now_ms) {
+                    continue
+                }
+                if idx < rd.val.offset {
+                    idx += 1u64
+                    continue
+                }
+                let np = p9.AppendDirent(out_buf[0..max_data], out_pos, ftQid(p9.P9_QTFILE, 100u64 + (i as u64)), idx + 1u64, p9.P9_DT_REG, kname)
+                if np.err != 0 {
+                    break
+                }
+                out_pos = np.val
+                idx += 1u64
+            }
+            return p9.EncodeRreaddir(resp, tag, out_buf[0..out_pos])?
+        }
+        return p9.EncodeRlerror(resp, tag, p9.P9_ENOTDIR)?
+    }
+    if hdr.msg_type == p9.P9_TWRITE {
+        let wr = p9.DecodeTwrite(req)
+        if wr.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let slot = p9.FidFind(&st.Fids, wr.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+        }
+        let kind = st.Fids.Slots[slot].Kind
+        let data = p9.WriteData(req, &wr.val)
+        if kind == NODE_CTL {
+            if enforced && scope.Restricted {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+            let rc = handleCtlWrite(v, data)
+            if rc.err != 0 {
+                return p9.EncodeRlerror(resp, tag, rc.err as u32)?
+            }
+            return p9.EncodeRwrite(resp, tag, data.len as u32)?
+        }
+        if isOpNode(kind) {
+            if !st.Fids.Slots[slot].Open {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+            }
+            let key_bytes = p9.FidPath(&st.Fids, slot)
+            if enforced && !PolicyAllows(scope, key_bytes, opNameForNode(kind), now_ms) {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+            let op_idx = st.Fids.Slots[slot].NodeId as usize
+            guard op_idx < FT_OP_SLOTS else {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EIO)?
+            }
+            zeroBytes(st.OpResp[op_idx][..])
+            st.OpRespLen[op_idx] = 0
+            let key_name = key_bytes.as_str()
+            let rlen = execOpWrite(v, kind, key_name, data, st.OpResp[op_idx][..])
+            if rlen.err != 0 {
+                return p9.EncodeRlerror(resp, tag, rlen.err as u32)?
+            }
+            st.OpRespLen[op_idx] = rlen.val
+            return p9.EncodeRwrite(resp, tag, data.len as u32)?
+        }
+        return p9.EncodeRlerror(resp, tag, p9.P9_EROFS)?
+    }
+    if hdr.msg_type == p9.P9_TREAD {
+        let rd = p9.DecodeTread(req)
+        if rd.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let slot = p9.FidFind(&st.Fids, rd.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+        }
+        let kind = st.Fids.Slots[slot].Kind
+        var data_buf: [FT_OP_BUF]u8
+        var src: []u8 = b""
+        if kind == NODE_KEYS {
+            if enforced && !scope.AllowKeys {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+            let n = vaultListKeysJSONFiltered(v, scope, enforced, data_buf)
+            if n.err != 0 {
+                return p9.EncodeRlerror(resp, tag, n.err as u32)?
+            }
+            src = data_buf[0..n.val]
+        } else if kind == NODE_CTL {
+            if enforced && scope.Restricted {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+            var p = appendBytes(data_buf, 0, b"keys=")?
+            p = appendUsizeDec(data_buf, p, VaultCount(v))?
+            p = appendBytes(data_buf, p, b"\n")?
+            src = data_buf[0..p]
+        } else if isOpNode(kind) {
+            let key_bytes = p9.FidPath(&st.Fids, slot)
+            if enforced && !PolicyAllows(scope, key_bytes, opNameForNode(kind), now_ms) {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EACCES)?
+            }
+            let op_idx = st.Fids.Slots[slot].NodeId as usize
+            guard st.Fids.Slots[slot].Open && op_idx < FT_OP_SLOTS else {
+                return p9.EncodeRlerror(resp, tag, p9.P9_EBADF)?
+            }
+            src = st.OpResp[op_idx][0..st.OpRespLen[op_idx]]
+        } else {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EISDIR)?
+        }
+        let off = rd.val.offset as usize
+        if off >= src.len {
+            return p9.EncodeRread(resp, tag, b"")?
+        }
+        var take = src.len - off
+        if (rd.val.count as usize) < take {
+            take = rd.val.count as usize
+        }
+        return p9.EncodeRread(resp, tag, src[off..off + take])?
+    }
+    if hdr.msg_type == p9.P9_TCLUNK {
+        let fid = p9.DecodeTclunk(req)
+        if fid.err != 0 {
+            return p9.EncodeRlerror(resp, tag, p9.P9_EINVAL)?
+        }
+        let slot = p9.FidFind(&st.Fids, fid.val) ?? p9.P9_FID_SLOTS
+        if slot < p9.P9_FID_SLOTS && isOpNode(st.Fids.Slots[slot].Kind) && st.Fids.Slots[slot].Open {
+            freeOpSlot(st, st.Fids.Slots[slot].NodeId)
+        }
+        let _removed = p9.FidRemove(&mut st.Fids, fid.val)
+        return p9.EncodeRclunk(resp, tag)?
+    }
+    if hdr.msg_type == p9.P9_TFLUSH {
+        let _oldtag = p9.DecodeTflush(req)
+        return p9.EncodeRflush(resp, tag)?
+    }
+    return p9.EncodeRlerror(resp, tag, p9.P9_ENOSYS)?
+}
+
+// ServeConn serves a 9P2000.L Factotum session over an accepted socket descriptor.
+func ServeConn(v: &mut Vault, fd: i32, timeout_ms: u32) -> !void uses /net:rw, /clock:ro {
+    var st: ServerState
+    ServerInit(&mut st)
+    var req_buf: [FT_OP_BUF + 64]u8
+    var resp_buf: [FT_OP_BUF + 64]u8
+    while true {
+        let n = p9.ReadFrame(fd, req_buf, timeout_ms)
+        if n.err != 0 {
+            if n.err == p9.P9_ERR_CONNRESET {
+                return
+            }
+            fail n.err
+        }
+        let rn = HandleFrame(v, &mut st, req_buf[0..n.val], resp_buf)?
+        p9.WriteFrame(fd, resp_buf[0..rn], timeout_ms)?
+    }
+}
+
+// ── Zero-Ambient-Secret Factotum Client ──────────────────────────────────────
+struct Client {
+    fd: i32,
+    msize: u32,
+    next_tag: u16,
+    next_fid: u32,
+    root_fid: u32,
+}
+
+func clientNextTag(c: &mut Client) -> u16 {
+    let tag = c.next_tag
+    c.next_tag += 1u16
+    if c.next_tag == p9.P9_NOTAG {
+        c.next_tag = 1u16
+    }
+    return tag
+}
+
+func clientNextFid(c: &mut Client) -> u32 {
+    let fid = c.next_fid
+    c.next_fid += 1u32
+    if c.next_fid == p9.P9_NOFID {
+        c.next_fid = 1u32
+    }
+    return fid
+}
+
+func ftDeadline(timeout_ms: u32) -> u64 uses /clock:ro {
+    if timeout_ms == 0u32 {
+        return 0u64
+    }
+    return clock.mono_ns() + (timeout_ms as u64) * 1000000u64
+}
+
+func ftRemainingMs(deadline_ns: u64) -> !u32 uses /clock:ro {
+    if deadline_ns == 0u64 {
+        return 0u32
+    }
+    let now = clock.mono_ns()
+    if now >= deadline_ns {
+        fail FT_ETIMEDOUT
+    }
+    let rem_ns = deadline_ns - now
+    var ms = rem_ns / 1000000u64
+    if rem_ns % 1000000u64 != 0u64 {
+        ms += 1u64
+    }
+    if ms > 0xffffffffu64 {
+        return 0xffffffffu32
+    }
+    return ms as u32
+}
+
+func ftReadFrame(fd: i32, mut buf: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    guard buf.len >= p9.P9_HDR_SIZE else {
+        fail FT_ENOSPC
+    }
+    let deadline_ns = ftDeadline(timeout_ms)
+    var got: usize = 0
+    while got < 4 {
+        let wait_ms = ftRemainingMs(deadline_ns)?
+        let n = factotum.read(fd, buf[got..4], wait_ms)?
+        if n == 0 {
+            fail FT_ECONNRESET
+        }
+        got += n
+    }
+    var pos: usize = 0
+    let total = p9.GetU32(buf, 0, &mut pos)? as usize
+    guard total >= p9.P9_HDR_SIZE && total <= buf.len else {
+        fail FT_EINVAL
+    }
+    while got < total {
+        let wait_ms = ftRemainingMs(deadline_ns)?
+        let n = factotum.read(fd, buf[got..total], wait_ms)?
+        if n == 0 {
+            fail FT_ECONNRESET
+        }
+        got += n
+    }
+    return total
+}
+
+func ftWriteFrame(fd: i32, frame: []u8, timeout_ms: u32) -> !void uses /factotum:ctl, /clock:ro {
+    let hdr = p9.ParseHeader(frame)?
+    guard (hdr.size as usize) == frame.len else {
+        fail FT_EINVAL
+    }
+    let deadline_ns = ftDeadline(timeout_ms)
+    var sent: usize = 0
+    while sent < frame.len {
+        let wait_ms = ftRemainingMs(deadline_ns)?
+        let n = factotum.write(fd, frame[sent..frame.len], wait_ms)?
+        if n == 0 {
+            fail FT_ECONNRESET
+        }
+        sent += n
+    }
+}
+
+func ftExchange(c: &mut Client, req: []u8, want_type: u8, mut resp_buf: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    let req_hdr = p9.ParseHeader(req)?
+    ftWriteFrame(c.fd, req, timeout_ms)?
+    let n = ftReadFrame(c.fd, resp_buf, timeout_ms)?
+    let resp_hdr = p9.ParseHeader(resp_buf[0..n])?
+    if resp_hdr.msg_type == p9.P9_RLERROR {
+        let ecode = p9.DecodeRlerror(resp_buf[0..n])?
+        if ecode == 0u32 {
+            fail FT_EIO
+        }
+        fail ecode as i32
+    }
+    guard resp_hdr.msg_type == want_type && resp_hdr.tag == req_hdr.tag else {
+        fail FT_EINVAL
+    }
+    return n
+}
+
+func ftHandshake(c: &mut Client, timeout_ms: u32) -> !void uses /factotum:ctl, /clock:ro {
+    var req_buf: [256]u8
+    var resp_buf: [256]u8
+    let req_len = p9.EncodeTversion(req_buf, p9.P9_NOTAG, p9.P9_DEFAULT_MSIZE, p9.P9_PROTO_9P2000L.bytes())?
+    let resp_len = ftExchange(c, req_buf[0..req_len], p9.P9_RVERSION, resp_buf, timeout_ms)?
+    let ver = p9.DecodeVersion(resp_buf[0..resp_len])?
+    let proto = p9.VersionBytes(resp_buf[0..resp_len], &ver)
+    guard proto.as_str() == p9.P9_PROTO_9P2000L && ver.msize >= 256u32 && ver.msize <= p9.P9_DEFAULT_MSIZE else {
+        fail FT_EPROTONOSUPPORT
+    }
+    c.msize = ver.msize
+    let root_fid = clientNextFid(c)
+    let tag = clientNextTag(c)
+    let att_len = p9.EncodeTattach(req_buf, tag, root_fid, p9.P9_NOFID, b"agent", b"", 0u32)?
+    let _att_resp = ftExchange(c, req_buf[0..att_len], p9.P9_RATTACH, resp_buf, timeout_ms)?
+    c.root_fid = root_fid
+}
+
+// ClientDialUnix connects to a local Factotum Unix domain socket using ONLY
+// /factotum:ctl and /clock:ro — ZERO /net, ZERO /env, ZERO /fs!
+func ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro {
+    var wait_ms = timeout_ms
+    if wait_ms == 0u32 {
+        wait_ms = 5000u32
+    }
+    let fd = factotum.dial_unix(sock_path, wait_ms)?
+    var c = Client.{ fd: fd, msize: p9.P9_DEFAULT_MSIZE, next_tag: 1u16, next_fid: 1u32, root_fid: p9.P9_NOFID }
+    let hs = ftHandshake(&mut c, wait_ms)
+    if hs.err != 0 {
+        factotum.close(c.fd)
+        c.fd = -1
+        fail hs.err
+    }
+    return c
+}
+
+// ClientDial connects to a Factotum over TCP or unix: via std.plan9.ClientDial.
+func ClientDial(addr: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /net:rw, /clock:ro {
+    var wait_ms = timeout_ms
+    if wait_ms == 0u32 {
+        wait_ms = 5000u32
+    }
+    let p9c = p9.ClientDial(addr, wait_ms)?
+    var c = Client.{ fd: p9c.fd, msize: p9.P9_DEFAULT_MSIZE, next_tag: 1u16, next_fid: 1u32, root_fid: p9.P9_NOFID }
+    let hs = ftHandshake(&mut c, wait_ms)
+    if hs.err != 0 {
+        factotum.close(c.fd)
+        c.fd = -1
+        fail hs.err
+    }
+    return c
+}
+
+func ClientClose(c: &mut Client) uses /factotum:ctl, /clock:ro {
+    if c.fd >= 0 {
+        factotum.close(c.fd)
+        c.fd = -1
+    }
+}
+
+func ftWalk(c: &mut Client, names: []str, timeout_ms: u32) -> !u32 uses /factotum:ctl, /clock:ro {
+    var req_buf: [256]u8
+    var resp_buf: [256]u8
+    let new_fid = clientNextFid(c)
+    let tag = clientNextTag(c)
+    let req_len = p9.EncodeTwalk(req_buf, tag, c.root_fid, new_fid, names)?
+    let resp_len = ftExchange(c, req_buf[0..req_len], p9.P9_RWALK, resp_buf, timeout_ms)?
+    let w = p9.DecodeRwalk(resp_buf[0..resp_len])?
+    guard w.nwqid == names.len else {
+        fail FT_ENOENT
+    }
+    return new_fid
+}
+
+func ftOpen(c: &mut Client, fid: u32, flags: u32, timeout_ms: u32) -> !void uses /factotum:ctl, /clock:ro {
+    var req_buf: [64]u8
+    var resp_buf: [64]u8
+    let tag = clientNextTag(c)
+    let req_len = p9.EncodeTlopen(req_buf, tag, fid, flags)?
+    let _resp_len = ftExchange(c, req_buf[0..req_len], p9.P9_RLOPEN, resp_buf, timeout_ms)?
+}
+
+func ftClunk(c: &mut Client, fid: u32, timeout_ms: u32) uses /factotum:ctl, /clock:ro {
+    var req_buf: [32]u8
+    var resp_buf: [32]u8
+    let tag = clientNextTag(c)
+    let req_len = p9.EncodeTclunk(req_buf, tag, fid)
+    if req_len.err == 0 {
+        let _ig = ftExchange(c, req_buf[0..req_len.val], p9.P9_RCLUNK, resp_buf, timeout_ms)
+    }
+}
+
+func ftReadAll(c: &mut Client, fid: u32, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    var req_buf: [64]u8
+    var resp_buf: [FT_CLIENT_BUF + 64]u8
+    var total: usize = 0
+    while total < out.len {
+        var want = out.len - total
+        if want > FT_CLIENT_BUF {
+            want = FT_CLIENT_BUF
+        }
+        let tag = clientNextTag(c)
+        let req_len = p9.EncodeTread(req_buf, tag, fid, total as u64, want as u32)?
+        let resp_len = ftExchange(c, req_buf[0..req_len], p9.P9_RREAD, resp_buf, timeout_ms)?
+        let data = p9.DecodeRread(resp_buf[0..resp_len])?
+        if data.len == 0 {
+            break
+        }
+        guard data.len <= out.len - total else {
+            fail FT_ENOSPC
+        }
+        for i in 0..data.len {
+            out[total + i] = data[i]
+        }
+        total += data.len
+    }
+    return total
+}
+
+func ftOpRoundTrip(c: &mut Client, dir: str, name: str, payload: []u8, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    let names: [2]str = [dir, name]
+    let fid = ftWalk(c, names[..], timeout_ms)?
+    defer ftClunk(c, fid, timeout_ms)
+    ftOpen(c, fid, p9.P9_DOTL_RDWR, timeout_ms)?
+    var req_buf: [FT_CLIENT_BUF + 64]u8
+    var resp_buf: [64]u8
+    let tag = clientNextTag(c)
+    let req_len = p9.EncodeTwrite(req_buf, tag, fid, 0u64, payload)?
+    let resp_len = ftExchange(c, req_buf[0..req_len], p9.P9_RWRITE, resp_buf, timeout_ms)?
+    let _wrote = p9.DecodeRwrite(resp_buf[0..resp_len])?
+    return ftReadAll(c, fid, out, timeout_ms)?
+}
+
+func ClientListKeys(c: &mut Client, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    let names: [1]str = ["keys"]
+    let fid = ftWalk(c, names[..], timeout_ms)?
+    defer ftClunk(c, fid, timeout_ms)
+    ftOpen(c, fid, p9.P9_DOTL_RDONLY, timeout_ms)?
+    return ftReadAll(c, fid, out, timeout_ms)?
+}
+
+func ClientSignHMAC(c: &mut Client, name: str, msg: []u8, mut hex_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    guard hex_out.len >= 64 else {
+        fail FT_ENOSPC
+    }
+    let n = ftOpRoundTrip(c, "sign", name, msg, hex_out[0..64], timeout_ms)?
+    guard n == 64 else {
+        fail FT_EIO
+    }
+    return 64
+}
+
+// ClientSignP256 asks a remote Factotum over AF_UNIX to sign a 32-byte digest
+// with a stored P-256 key and returns the ASN.1 DER signature length.
+func ClientSignP256(c: &mut Client, name: str, digest32: []u8, mut der_sig_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    guard digest32.len == 32 else {
+        fail FT_EINVAL
+    }
+    guard der_sig_out.len >= 64 else {
+        fail FT_ENOSPC
+    }
+    return ftOpRoundTrip(c, "sign-p256", name, digest32, der_sig_out, timeout_ms)?
+}
+
+func ClientVerifyHMAC(c: &mut Client, name: str, msg: []u8, expected_hex: []u8, timeout_ms: u32) -> !bool uses /factotum:ctl, /clock:ro {
+    guard expected_hex.len == 64 else {
+        return false
+    }
+    var payload: [FT_CLIENT_BUF]u8
+    guard 64 + msg.len <= payload.len else {
+        fail FT_ENOSPC
+    }
+    for i in 0..64 {
+        payload[i] = expected_hex[i]
+    }
+    for i in 0..msg.len {
+        payload[64 + i] = msg[i]
+    }
+    var reply: [16]u8
+    let n = ftOpRoundTrip(c, "verify", name, payload[0..64 + msg.len], reply, timeout_ms)?
+    return n == 2 && reply[0] == 111u8 && reply[1] == 107u8
+}
+
+func ClientSealAEAD(c: &mut Client, name: str, nonce: []u8, aad: []u8, plaintext: []u8, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    guard nonce.len == AEAD_NONCE_LEN && aad.len <= 65535 else {
+        fail FT_EINVAL
+    }
+    var payload: [FT_CLIENT_BUF]u8
+    let total = AEAD_NONCE_LEN + 2 + aad.len + plaintext.len
+    guard total <= payload.len else {
+        fail FT_ENOSPC
+    }
+    for i in 0..AEAD_NONCE_LEN {
+        payload[i] = nonce[i]
+    }
+    payload[AEAD_NONCE_LEN] = (aad.len & 0xff) as u8
+    payload[AEAD_NONCE_LEN + 1] = ((aad.len >> 8) & 0xff) as u8
+    var p = AEAD_NONCE_LEN + 2
+    for i in 0..aad.len {
+        payload[p + i] = aad[i]
+    }
+    p += aad.len
+    for i in 0..plaintext.len {
+        payload[p + i] = plaintext[i]
+    }
+    return ftOpRoundTrip(c, "seal", name, payload[0..total], out, timeout_ms)?
+}
+
+func ClientOpenAEAD(c: &mut Client, name: str, nonce: []u8, aad: []u8, sealed: []u8, mut out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro {
+    guard nonce.len == AEAD_NONCE_LEN && aad.len <= 65535 && sealed.len >= AEAD_TAG_LEN else {
+        fail FT_EINVAL
+    }
+    var payload: [FT_CLIENT_BUF]u8
+    let total = AEAD_NONCE_LEN + 2 + aad.len + sealed.len
+    guard total <= payload.len else {
+        fail FT_ENOSPC
+    }
+    for i in 0..AEAD_NONCE_LEN {
+        payload[i] = nonce[i]
+    }
+    payload[AEAD_NONCE_LEN] = (aad.len & 0xff) as u8
+    payload[AEAD_NONCE_LEN + 1] = ((aad.len >> 8) & 0xff) as u8
+    var p = AEAD_NONCE_LEN + 2
+    for i in 0..aad.len {
+        payload[p + i] = aad[i]
+    }
+    p += aad.len
+    for i in 0..sealed.len {
+        payload[p + i] = sealed[i]
+    }
+    return ftOpRoundTrip(c, "open", name, payload[0..total], out, timeout_ms)?
+}

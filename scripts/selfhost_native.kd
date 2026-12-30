@@ -200,9 +200,19 @@ func reject(seed: str, file: str, source: str, why: str) ! uses /fs:rw, /proc:ex
 func diagnostic(seed: str, command: str, file: str, source: str, want: i32, marker: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     // Release the path at the end, so the number of cases does not
     // depend on the length of the output directory.
+    // Isolate each fixture in a clean subdir so sibling files with the same
+    // package name are never loaded together.
     let mark = cursor
-    let path = cat(output, file)
+    let dir = cat(output, "/diag")
+    if !fs.exists(dir) {
+        mkdir(dir)
+    }
+    let path = cat(dir, file)
     save(path, source.bytes())?
+    defer {
+        fs.unlink(path)
+        cursor = mark
+    }
     var args: [6]str = ["-i", "PATH=", seed, command, "--json", path]
     var size: usize
     let status = proc.run("/usr/bin/env", args, b"", captured, &mut size, 5000)?
@@ -211,7 +221,6 @@ func diagnostic(seed: str, command: str, file: str, source: str, want: i32, mark
         eprintln("{} {} returned {} (expected {} and {}): {}", command, file, status, want, marker, response)
         fail 22
     }
-    cursor = mark
 }
 
 // Ordinary path dependencies do not require their own manifests. Two files
@@ -737,16 +746,24 @@ func checkCapacity(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     // No exhausted input limit may produce a partial ELF.
     let bad = cat(output, "/too-large")
     let extra = cat(output, "/extra.kd")
+    let second = cat(output, "/extra2.kd")
+    let third = cat(output, "/extra3.kd")
     let prefix = b"pkg app\n//"
     for i in 0..prefix.len {
         largeUnit[caller.len + i] = prefix[i]
     }
-    save(extra, largeUnit[caller.len..caller.len + 1048576])?
-    var args: [5]str = ["build", "-o", bad, dir, extra]
+    // The package has 5.2 million bytes. Three comments of 2.5 million bytes
+    // make 12.7 million, above the 12,582,912 bytes that a program can have.
+    let comment = largeUnit[caller.len..caller.len + 2500000]
+    save(extra, comment)?
+    save(second, comment)?
+    save(third, comment)?
+    var args: [7]str = ["build", "-o", bad, dir, extra, second, third]
     var n: usize
     let rc = proc.run(seed, args, b"", captured, &mut n, 10000)?
     assert(rc == 2 && !fs.exists(bad))
-    assert(str.contains(str.from_bytes(captured[0..n]), "/extra.kd: source size limit"))
+    assert(str.contains(str.from_bytes(captured[0..n]), "compiler capacity: more than 12582912 bytes of source in all packages"))
+    assert(str.contains(str.from_bytes(captured[0..n]), "/extra3.kd: source size limit"))
     numberedUnits(dir, 260, 510)?
     let files = proc.run(seed, args[0..4], b"", captured, &mut n, 10000)?
     assert(files == 2 && !fs.exists(bad))
@@ -769,11 +786,11 @@ func checkCapacity(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     largeUnit[cursor + 1] = 10
     largeUnit[cursor + 2] = 41
     reject(seed, "/closer.kd", largeUnit[0..cursor + 3].as_str(), "135004:1: KD1001 syntax error at byte 675022")?
-    for i in 0..524288 {
+    for i in 0..1048576 {
         largeUnit[2 * i] = 40
         largeUnit[2 * i + 1] = 41
     }
-    reject(seed, "/tokens.kd", largeUnit[0..1048576].as_str(), "compiler capacity: more than 1048576 tokens")?
+    reject(seed, "/tokens.kd", largeUnit[0..2097152].as_str(), "compiler capacity: more than 2097152 tokens")?
 }
 
 // Two packages keep individual syntax trees small. Each calls 1,050
@@ -999,6 +1016,8 @@ func checkDeprecated(seed: str) ! uses /fs:rw, /proc:exec, /io/stderr:wo {
     diagnostic(seed, "lint", "/old-wrapper.kd", cat(old, "@deprecated(\"use Parse\")\nfunc ParseOld(s: str) -> u64 { return ParseLegacy(s) }\n"), 0, "\"count\":0,")?
     diagnostic(seed, "lint", "/old-shadow.kd", cat(old, "func f(n: i32) -> i32 {\n    let ParseLegacy = |x: i32| x + 1\n    return ParseLegacy(n)\n}\n"), 0, "\"count\":0,")?
     let file = cat(output, "/old-call.kd")
+    save(file, call.bytes())?
+    defer fs.unlink(file)
     var strict: [4]str = ["lint", "--strict", file, "--strict"]
     var n: usize
     let status = proc.run(seed, strict[0..3], b"", captured, &mut n, 5000)?
@@ -1519,7 +1538,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     checkDeprecated(four)?
     checkNativeDriver(four)?
     checkStrictLint(four)?
-    substitute("kudac/standalone/packages.kd", cat(output, "/edited.kd"), "kuda 0.20.0", "kuda changed-source probe")?
+    substitute("kudac/standalone/packages.kd", cat(output, "/edited.kd"), "kuda 0.21.0", "kuda changed-source probe")?
     let changed = stage(four, "/changed", false, true, "")
     var version: [2]str = [changed, "version"]
     run(version)
@@ -1692,6 +1711,7 @@ func main() ! uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     reject(four, "/extern.kd", "pkg test\nextern \"linux\" func sys();\nfunc main() {}", "foreign call outside Linux runtime")?
     reject(four, "/denied.kd", "pkg test\nfunc main() { fs.exists(\"x\") }", "KD4201")?
     reject(four, "/random.kd", "pkg test\nfunc main() -> i32 {\n    var b: [8]u8\n    if os.random(b[..]).err != 0 { return 1 }\n    return 0\n}", "KD4201 missing capability: main needs /rand (ro) in uses")?
+    reject(four, "/madvise.kd", "pkg test\nvar page: [12288]u8\nfunc main() {\n    os.madvise((&page[0]) as usize, page.len, 4)\n}", "KD2415 not supported by the native compiler yet: the built-in function os.madvise")?
     reject(four, "/unknown.kd", "pkg test\nfunc main() { unknown() }", "KD2002")?
     reject(four, "/stdin.kd", "pkg p\nfunc main() { arena a(16) { let data = io.read_stdin(a) } }", "missing capability")?
     var check: [4]str = [four, "check", "--json", src]

@@ -2,7 +2,30 @@
 
 [[toc]]
 
-This chapter is about walking over data: with loops, which build everywhere, and with chains such as `xs.iter().map(...).sum()`, which build in one form of the compiler only. It also shows how to pass a function to a function, and how to return two values.
+A closure is a small function that you write where you need it. This program sorts numbers from large to small with one:
+
+```kuda
+pkg main
+
+import std.sort
+
+func main() uses /io/stdout:wo {
+    var xs: [4]i64 = [3, 12, 40, 7]
+    sort.SortWith(xs[..], |a: &i64, b: &i64| *a > *b)
+    for x in xs {
+        println("{x}")
+    }
+}
+```
+
+```text
+40
+12
+7
+3
+```
+
+This chapter is about walking over data: with loops, which build everywhere, and with chains such as `xs.iter().map(...).sum()`, which build in one form of the compiler only. It also shows how to pass a function to a function, how to keep functions in a table, and how to return two values.
 
 ## Loops
 
@@ -104,16 +127,21 @@ pkg main
 func total(xs: []i32, bias: i32) -> i32 {
     return xs.iter().map(|x| x + bias).filter(|x| x > 3).sum()
 }
+
+func main() -> i32 {
+    let xs: [4]i32 = [1, 2, 3, 4]
+    return total(xs[..], 1)
+}
 ```
 
-The compiler turns a chain into one loop. It makes no list between the steps and allocates nothing. `@prove_fused` makes that a promise: if the function has no such loop, the build fails with `KD3401`.
+The program ends with the exit status 9, the total. The compiler turns a chain into one loop. It makes no list between the steps and allocates nothing. `@prove_fused` makes that a promise: if the function has no such loop, the build fails with `KD3401`.
 
 :::note
 Chains build with the single-file form of the compiler only:
 
 `kuda build --target=native --platform=linux/amd64 total.kd total`
 
-All other builds, and `kuda run` and `kuda check`, refuse `iter()` with `KD2415`. Use a loop there.
+All other builds, and `kuda run` and `kuda check` of a program, refuse `iter()` with `KD2415`. Use a loop there.
 :::
 
 ### The steps of a chain
@@ -137,7 +165,7 @@ It ends with one of these:
 | `.any(\|x\| ...)`, `.all(\|x\| ...)` | A `bool`. They stop as soon as they know |
 | `.find(\|x\| ...)` | The first item that fits, or nothing |
 
-`reduce` and `find` may have no result, so add `.unwrap_or(-1)` or `??`.
+`reduce` and `find` may have no result, so add a value for that case with `.unwrap_or(-1)`. The operator `??` does not build in this form of the compiler.
 
 The steps run in the order that you write them. After a `filter`, `enumerate` numbers only the items that are left:
 
@@ -151,6 +179,10 @@ func numbered() -> i64 {
         let (i, value) = p;
         acc + (i as i64) * 10i64 + (value as i64)
     })
+}
+
+func main() -> i32 {
+    return numbered() as i32
 }
 ```
 
@@ -177,7 +209,7 @@ func main() uses /io/stdout:wo {
 3 rest 2
 ```
 
-`let (quotient, rest) = ...` is the way to read the parts in every native build. When a reader must know what each value means, return a small struct with named fields.
+`let (quotient, rest) = ...` is the way to read the parts: there is no `t.0`. When a reader must know what each value means, return a small struct with named fields. [Tuples](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#tuples) in the manual says where a tuple can stand.
 
 ## Closures as arguments
 
@@ -217,7 +249,53 @@ func main() uses /io/stdout:wo {
 40
 ```
 
-A function that you store in a struct or return has the type `func(i64) -> bool`, without `&`. A closure of that type cannot use local names (`KD3302`, `KD2015`). [The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#function-values-and-closures) has all rules.
+A closure copies the names that it uses, so it cannot change them: `n += 1` in a closure is the error `KD3005`.
+
+### Keep functions in a table
+
+A function that you store in a struct or return has the type `func(i64) -> bool`, without `&`. If the function touches something, the type says so, as a signature does:
+
+```kuda
+pkg main
+
+type Handler = func([]u8) -> i32 uses /io/stdout:wo
+
+struct Route {
+    path: str,
+    run: Handler,
+}
+
+func hello(request: []u8) -> i32 uses /io/stdout:wo {
+    println("hello")
+    return 200
+}
+
+func missing(request: []u8) -> i32 uses /io/stdout:wo {
+    println("not here")
+    return 404
+}
+
+func main() uses /io/stdout:wo {
+    let routes: [2]Route = [Route.{ path: "/", run: hello }, Route.{ path: "*", run: missing }]
+    for route in routes {
+        let status = route.run(b"GET /")
+        println("{route.path} {status}")
+    }
+}
+```
+
+```text
+hello
+/ 200
+not here
+* 404
+```
+
+- A function that needs more than its type allows is refused with `KD4201`.
+- A closure of this type cannot use local names (`KD3302`, `KD2015`), because it can live longer than they do.
+- A call of a value that is not set stops the program with status 70.
+
+[The compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#function-values-and-closures) has all rules.
 
 ## Closures as event handlers
 
@@ -225,7 +303,7 @@ The target `browser` takes closures too. There they become JavaScript functions,
 
 ## Count what a loop does
 
-Build with `--instrument=counts`, and the program prints at its end how often each loop and call ran:
+Build with `--instrument=counts`, and the program prints at its end how often each loop and call ran. Here `total.kd` is the program from "Loops":
 
 ```sh
 kuda build --instrument=counts -o counted total.kd

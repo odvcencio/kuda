@@ -1,0 +1,166 @@
+// std.gpu — N-slot round-robin frame bump allocator decoupled from raw buffer
+// pointers, with exact-fence slot locking and out-of-order completion.
+pkg std.gpu
+
+const (
+    RingMaxSlots: u32 = 8
+)
+
+struct RingSlice {
+    slot: u32,
+    offset: u64,
+    size: u64,
+}
+
+struct ringSlot {
+    capacity: u64,
+    used: u64,
+    busy: u8,
+    fence: Fence,
+}
+
+struct FrameRing {
+    slotCount: u32,
+    active: u32,
+    maxCap: u64,
+    slots: [8]ringSlot,
+}
+
+@assert_fact(allocates == none)
+func (self: &mut FrameRing) Init(slotCount: u32, initialCap: u64, maxCap: u64) -> bool {
+    guard slotCount > 0 && slotCount <= RingMaxSlots && initialCap > 0 && maxCap >= initialCap else {
+        return false
+    }
+    self.slotCount = slotCount
+    self.active = 0
+    self.maxCap = maxCap
+    for i in 0..8 {
+        let slotCap = if (i as u32) < slotCount {
+            initialCap
+        } else {
+            0
+        }
+        self.slots[i] = ringSlot.{ capacity: slotCap, used: 0, busy: 0, fence: emptyFence() }
+    }
+    return true
+}
+
+@assert_fact(allocates == none)
+func (self: &mut FrameRing) Alloc(size: u64, align: u64) -> ?RingSlice {
+    guard self.slotCount > 0 && IsPow2U64(align) else {
+        return none
+    }
+    let idx = self.active as usize
+    guard self.slots[idx].busy == 0 else {
+        return none
+    }
+    let aligned = AlignUpU64(self.slots[idx].used, align)
+    guard aligned.is_some() else {
+        return none
+    }
+    let off = aligned.unwrap_or(0)
+    guard off <= self.slots[idx].capacity && size <= self.slots[idx].capacity - off else {
+        return none
+    }
+    self.slots[idx].used = off + size
+    return some(RingSlice.{ slot: self.active, offset: off, size: size })
+}
+
+// GrowActive grows the active slot's capacity only when it is idle and empty.
+@assert_fact(allocates == none)
+func (self: &mut FrameRing) GrowActive(needed: u64) -> ?u64 {
+    guard self.slotCount > 0 else {
+        return none
+    }
+    let idx = self.active as usize
+    guard self.slots[idx].busy == 0 && self.slots[idx].used == 0 else {
+        return none
+    }
+    let next = NextCapPow2(self.slots[idx].capacity, needed, self.slots[idx].capacity, self.maxCap)
+    guard next.is_some() else {
+        return none
+    }
+    let newCap = next.unwrap_or(0)
+    self.slots[idx].capacity = newCap
+    return some(newCap)
+}
+
+@assert_fact(allocates == none)
+func (self: &mut FrameRing) FinishFrame(fence: Fence) -> bool {
+    guard self.slotCount > 0 && fence.serial != 0 else {
+        return false
+    }
+    let idx = self.active as usize
+    guard self.slots[idx].busy == 0 else {
+        return false
+    }
+    for i in 0..self.slotCount {
+        let iu = i as usize
+        if self.slots[iu].busy != 0 && fenceEq(self.slots[iu].fence, fence) {
+            return false
+        }
+    }
+    self.slots[idx].busy = 1
+    self.slots[idx].fence = fence
+    self.active = (self.active + 1) % self.slotCount
+    return true
+}
+
+// Complete unlocks the slot whose lock fence matches fence exactly.
+// Supports out-of-order completion and rejects unknown or duplicate fences.
+@assert_fact(allocates == none)
+func (self: &mut FrameRing) Complete(fence: Fence) -> bool {
+    guard self.slotCount > 0 && fence.serial != 0 else {
+        return false
+    }
+    for i in 0..self.slotCount {
+        let iu = i as usize
+        if self.slots[iu].busy != 0 && fenceEq(self.slots[iu].fence, fence) {
+            self.slots[iu].busy = 0
+            self.slots[iu].used = 0
+            self.slots[iu].fence = emptyFence()
+            return true
+        }
+    }
+    return false
+}
+
+@assert_fact(allocates == none)
+func (self: &FrameRing) BusyCount() -> u32 {
+    var count: u32 = 0
+    for i in 0..self.slotCount {
+        if self.slots[i as usize].busy != 0 {
+            count += 1
+        }
+    }
+    return count
+}
+
+@assert_fact(allocates == none)
+func (self: &FrameRing) ActiveSlot() -> u32 {
+    return self.active
+}
+
+@assert_fact(allocates == none)
+func (self: &FrameRing) SlotCapacity(slot: u32) -> u64 {
+    guard slot < self.slotCount else {
+        return 0
+    }
+    return self.slots[slot as usize].capacity
+}
+
+@assert_fact(allocates == none)
+func (self: &FrameRing) SlotUsed(slot: u32) -> u64 {
+    guard slot < self.slotCount else {
+        return 0
+    }
+    return self.slots[slot as usize].used
+}
+
+@assert_fact(allocates == none)
+func (self: &FrameRing) SlotBusy(slot: u32) -> bool {
+    guard slot < self.slotCount else {
+        return false
+    }
+    return self.slots[slot as usize].busy != 0
+}

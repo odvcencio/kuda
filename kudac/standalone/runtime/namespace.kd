@@ -1,0 +1,507 @@
+pkg system
+
+// The runtime of `rfork` and `bind` on Linux. The compiler loads this file
+// only for a program that has an rfork block, so no other program changes.
+// Such a program calls the functions bound* instead of proc_run, proc_spawn,
+// proc_start, proc_start_pipes and proc_exec. The names have no underscore,
+// so no source can spell them as proc.<name>.
+//
+// The program itself never changes its view. The list below says what the
+// next child sees, and the child makes that true before it runs the program:
+// a new user and mount namespace, private mounts, then each binding in order.
+// If a step fails, the call that starts the program fails with the error.
+struct Binding {
+    from: usize, // where the path starts in bindText; a zero byte ends it
+    to: usize,
+    readOnly: bool,
+}
+
+const (
+    BindingLimit: usize = 64
+    BindingBytes: usize = 65536
+    // Error numbers of Linux.
+    TooBig: i32 = 7
+    BadArgument: i32 = 22
+    NoSupport: i32 = 95
+)
+
+var bindings: [BindingLimit]Binding
+
+var bindingsUsed: usize
+
+var bindText: [BindingBytes]u8
+
+var bindTextUsed: usize
+
+// Why a binding of an open block cannot be made, or 0.
+var bindFault: i32
+
+// Open a block. The result is the state to which closeNamespace returns.
+func openNamespace() -> usize {
+    return bindingsUsed | (bindTextUsed << 8) | ((bindFault as usize) << 32)
+}
+
+func closeNamespace(before: usize) {
+    bindingsUsed = before & 255
+    bindTextUsed = (before >> 8) & 0xffffff
+    bindFault = (before >> 32) as i32
+}
+
+func keepBindPath(path: str) -> !usize {
+    let start = bindTextUsed
+    if path.len == 0 || path.len > 4095 {
+        fail BadArgument
+    }
+    if path.len >= bindText.len - start {
+        fail TooBig
+    }
+    for i in 0..path.len {
+        if path[i] == 0 {
+            fail BadArgument
+        }
+        bindText[start + i] = path[i]
+    }
+    bindText[start + path.len] = 0
+    bindTextUsed = start + path.len + 1
+    return start
+}
+
+// A statement has no result, so a path that cannot be bound makes the next
+// start fail. The first problem stays until its block ends.
+func bindPath(source: str, dest: str, readOnly: usize) {
+    if bindFault != 0 {
+        return
+    }
+    if bindingsUsed == bindings.len {
+        bindFault = TooBig
+        return
+    }
+    let from = keepBindPath(source)
+    if from.err != 0 {
+        bindFault = from.err
+        return
+    }
+    let to = keepBindPath(dest)
+    if to.err != 0 {
+        bindFault = to.err
+        return
+    }
+    bindings[bindingsUsed] = Binding.{ from: from.val, to: to.val, readOnly: readOnly != 0 }
+    bindingsUsed += 1
+}
+
+// Whether the next program needs no namespace.
+func unbound() -> !bool {
+    if bindFault != 0 {
+        fail bindFault
+    }
+    return bindingsUsed == 0
+}
+
+// --- In the child ---
+func childWrite(path: str, data: []u8) -> !void {
+    let fd = open(path, 1, 0)?
+    let n = sys(1, fd as usize, (&data[0]) as usize, data.len, 0, 0, 0)
+    fs_close(fd)
+    if n < 0 {
+        fail(0 - n) as i32
+    }
+    if n != (data.len as i64) {
+        fail 5
+    }
+}
+
+// Map a number to itself, as in "1000 1000 1".
+func childMap(path: str, id: usize) -> !void {
+    var line: [48]u8
+    line[46] = 32
+    line[47] = 49
+    var p: usize = 46
+    for part in 0..2 {
+        var x = id
+        while true {
+            p -= 1
+            line[p] = (48 + x % 10) as u8
+            x /= 10
+            if x == 0 {
+                break
+            }
+        }
+        if part == 0 {
+            p -= 1
+            line[p] = 32
+        }
+    }
+    childWrite(path, line[p..48])?
+}
+
+// The current folder as an absolute path that ends with a zero byte.
+func childFolder(mut buf: []mut u8) -> !usize {
+    var b: [32]u8
+    let p = copyPath("/proc/self/cwd", b)?
+    let n = check(sys(89, p, (&buf[0]) as usize, buf.len, 0, 0, 0))? as usize
+    if n == 0 || n >= buf.len {
+        fail 36
+    }
+    buf[n] = 0
+    return (&buf[0]) as usize
+}
+
+// The device and the number of the file at an address of a path.
+func childFile(path: usize, mut id: []mut usize) -> !void {
+    let fd = check(sys(2, path, 0x280000, 0, 0, 0, 0))?
+    var stat: [144]u8
+    let p = (&stat[0]) as usize
+    let rc = sys(5, fd as usize, p, 0, 0, 0, 0)
+    fs_close(fd)
+    check(rc)?
+    id[0] = readWord(p)
+    id[1] = readWord(p + 8)
+}
+
+func sameFile(a: []usize, b: []usize) -> bool {
+    return a[0] == b[0] && a[1] == b[1]
+}
+
+// here and slash are the addresses of the paths of the current folder and of
+// the root folder.
+func childBind(b: Binding, here: usize, slash: usize) -> !void {
+    let from = (&bindText[b.from]) as usize
+    let to = (&bindText[b.to]) as usize
+    let relative = bindText[b.from] != 47 || bindText[b.to] != 47
+    var source: [2]usize
+    var dest: [2]usize
+    var top: [2]usize
+    if relative {
+        check(sys(80, here, 0, 0, 0, 0, 0))?
+    }
+    childFile(from, source)?
+    // A mount on the root folder would not change what "/" means here.
+    childFile(slash, top)?
+    childFile(to, dest)?
+    if sameFile(dest, top) && !sameFile(source, top) {
+        fail BadArgument
+    }
+    // MS_BIND | MS_REC: with the mounts below the folder.
+    check(sys(165, from, to, 0, 0x5000, 0, 0))?
+    // Go to the same folder again. Its path can lead into the binding now, and
+    // a relative path would still lead to what the binding covers. The folder
+    // can also be gone. childNamespace looks at that in the end.
+    let moved = sys(80, here, 0, 0, 0, 0, 0)
+    if moved < 0 && relative {
+        fail(0 - moved) as i32
+    }
+    // Look again, as the program will.
+    childFile(to, dest)?
+    if !sameFile(source, dest) {
+        fail BadArgument
+    }
+    if b.readOnly {
+        // mount_setattr(AT_FDCWD, to, AT_RECURSIVE, {MOUNT_ATTR_RDONLY}, 32)
+        var change: [4]u64
+        change[0] = 1
+        check(sys(442, 0 - 100, to, 0x8000, (&change[0]) as usize, 32, 0))?
+    }
+}
+
+// Make the namespace and the bindings of the open blocks.
+func childNamespace(cwd: str) -> !void {
+    var buf: [4096]u8
+    let here = childFolder(buf)?
+    let user = check(sys(107, 0, 0, 0, 0, 0, 0))? as usize
+    let group = check(sys(108, 0, 0, 0, 0, 0, 0))? as usize
+    // CLONE_NEWUSER | CLONE_NEWNS
+    check(sys(272, 0x10020000, 0, 0, 0, 0, 0))?
+    // The kernel wants setgroups closed before a user without rights maps a group.
+    childWrite("/proc/self/setgroups", b"deny")?
+    childMap("/proc/self/uid_map", user)?
+    childMap("/proc/self/gid_map", group)?
+    // MS_REC | MS_PRIVATE: no mount from here reaches the host.
+    var root: [2]u8
+    root[0] = 47
+    let slash = (&root[0]) as usize
+    check(sys(165, slash, slash, 0, 0x44000, 0, 0))?
+    for i in 0..bindingsUsed {
+        childBind(bindings[i], here, slash)?
+    }
+    // The folder of this program can be gone in the new view. That is an
+    // error unless the caller names another one.
+    if cwd.len == 0 || cwd[0] != 47 {
+        check(sys(80, here, 0, 0, 0, 0, 0))?
+    }
+    // Give up the rights in the new namespace, and the ways to get them back:
+    // the program could undo a read-only binding with them.
+    var head: [2]u32
+    var sets: [6]u32
+    head[0] = 0x20080522
+    check(sys(157, 38, 1, 0, 0, 0, 0))?
+    check(sys(126, (&head[0]) as usize, (&sets[0]) as usize, 0, 0, 0, 0))?
+}
+
+// Say on the pipe how it went. After an error the child ends here.
+func childReady(word: i32, cwd: str) {
+    let made = childNamespace(cwd)
+    var code = made.err
+    let n = sys(1, word as usize, (&code) as usize, 4, 0, 0, 0)
+    if code != 0 || n != 4 {
+        os.exit(126)
+    }
+}
+
+// A file for a standard descriptor, opened in the view of this program, or
+// -1 without a path and -2 after an error. The numbers 0 to 2 stay free.
+func childOpen(path: str, flags: usize) -> i32 {
+    if path.len == 0 {
+        return -1
+    }
+    let file = open(path, flags, 420)
+    if file.err != 0 {
+        return -2
+    }
+    if file.val > 2 {
+        return file.val
+    }
+    let high = sys(72, file.val as usize, 1030, 3, 0, 0, 0)
+    fs_close(file.val)
+    if high < 0 {
+        return -2
+    }
+    return high as i32
+}
+
+// --- In the parent ---
+func readyPipe(mut ends: []mut i32) -> !void {
+    check(sys(293, (&ends[0]) as usize, 524288, 0, 0, 0, 0))?
+}
+
+// Wait until the child has its bindings. If it has none, it has ended or it
+// ends now, and the call fails with its error.
+func childStarted(pid: i64, ends: []i32) -> !usize {
+    fs_close(ends[1])
+    if pid < 0 {
+        fs_close(ends[0])
+        fail(0 - pid) as i32
+    }
+    var code: i32
+    var n = sys(0, ends[0] as usize, (&code) as usize, 4, 0, 0, 0)
+    while n == -4 {
+        n = sys(0, ends[0] as usize, (&code) as usize, 4, 0, 0, 0)
+    }
+    fs_close(ends[0])
+    if n == 4 && code == 0 {
+        return pid as usize
+    }
+    cancelChild(pid as usize)
+    if n == 4 {
+        fail code
+    }
+    fail 5
+}
+
+func boundExec(bin: str, args: []str) -> !void {
+    if !unbound()? {
+        fail NoSupport
+    }
+    proc_exec(bin, args)?
+}
+
+func boundSpawn(bin: str, args: []str) -> !i32 {
+    if unbound()? {
+        return proc_spawn(bin, args)?
+    }
+    var c: Command
+    var e: EnvBlock
+    buildCommandEnv(bin, args, args[0..0], &mut c, &mut e)?
+    var ends: [2]i32
+    readyPipe(ends)?
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        childReady(ends[1], "")
+        runChild(&c, -1, -1)
+    }
+    return finishChild(childStarted(pid, ends)?, 0)?
+}
+
+func boundRun(bin: str, args: []str, input: []u8, out: []mut u8, count: &mut usize, timeout: i32) -> !i32 {
+    if unbound()? {
+        return proc_run(bin, args, input, out, count, timeout)?
+    }
+    * count = 0
+    if timeout < 0 {
+        fail 22
+    }
+    var c: Command
+    var e: EnvBlock
+    buildCommandEnv(bin, args, args[0..0], &mut c, &mut e)?
+    // A seekable, close-on-exec stdin avoids blocking while a child writes.
+    var title: [1]u8
+    let src = check(sys(319, (&title[0]) as usize, 1, 0, 0, 0, 0))?
+    defer fs_close(src)
+    if writeInput(src, input) != 0 {
+        fail 5
+    }
+    var pipes: [2]i32
+    check(sys(293, (&pipes[0]) as usize, 524288, 0, 0, 0, 0))?
+    defer fs_close(pipes[0])
+    var until: u64 = 0
+    if timeout > 0 {
+        until = clock_mono_ns() + (timeout as u64) * 1000000
+    }
+    var ends: [2]i32
+    let made = readyPipe(ends)
+    if made.err != 0 {
+        fs_close(pipes[1])
+        fail made.err
+    }
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        childReady(ends[1], "")
+        runChild(&c, src, pipes[1])
+    }
+    fs_close(pipes[1])
+    let child = childStarted(pid, ends)?
+    let result = capture(child, pipes[0], out, count, until)
+    if result.err != 0 {
+        cancelChild(child)
+        fail result.err
+    }
+    return finishChild(child, until)?
+}
+
+// Put the input into the file and go back to its start. The result is 0, or
+// -1 after an error.
+func writeInput(fd: i32, input: []u8) -> i64 {
+    var i: usize = 0
+    while i < input.len {
+        let rc = sys(1, fd as usize, (&input[i]) as usize, input.len - i, 0, 0, 0)
+        if rc == -4 {
+            continue
+        }
+        if rc <= 0 {
+            return -1
+        }
+        i += (rc as usize)
+    }
+    return sys(8, fd as usize, 0, 0, 0, 0, 0)
+}
+
+func relativePath(path: str) -> bool {
+    return path.len > 0 && path[0] != 47
+}
+
+// The files for input and output belong to this program: they are opened in
+// its view. The program and its folder are looked up in the new view.
+func boundStartChild(word: i32, c: &Command, envPtr: usize, cwd: str, stdin_path: str, stdout_path: str, stderr_path: str) {
+    var back: [4096]u8
+    var here: usize = 0
+    var lost = false
+    if cwd.len > 0 && (relativePath(stdin_path) || relativePath(stdout_path) || relativePath(stderr_path)) {
+        let from = childFolder(back)
+        var b: [4096]u8
+        let p = copyPath(cwd, b)
+        if from.err != 0 || p.err != 0 || sys(80, p.val, 0, 0, 0, 0, 0) < 0 {
+            lost = true
+        } else {
+            here = from.val
+        }
+    }
+    var files: [3]i32
+    files[0] = -1
+    files[1] = -1
+    files[2] = -1
+    if !lost {
+        files[0] = childOpen(stdin_path, 0)
+        files[1] = childOpen(stdout_path, 577)
+        if stdout_path.len > 0 && stderr_path == stdout_path {
+            files[2] = files[1]
+        } else {
+            files[2] = childOpen(stderr_path, 577)
+        }
+    }
+    if here != 0 && sys(80, here, 0, 0, 0, 0, 0) < 0 {
+        lost = true
+    }
+    childReady(word, cwd)
+    // From here on an error is one of the program, as in proc_start.
+    if lost {
+        os.exit(126)
+    }
+    childChdir(cwd)
+    for i in 0..3 {
+        if files[i] == -2 || (files[i] >= 0 && !childRedirect(files[i], i)) {
+            os.exit(126)
+        }
+    }
+    sys(59, c.argv[0], (&c.argv[0]) as usize, envPtr, 0, 0, 0)
+    os.exit(127)
+}
+
+func boundStart(bin: str, args: []str, env: []str, cwd: str, stdin_path: str, stdout_path: str, stderr_path: str) -> !i32 {
+    if unbound()? {
+        return proc_start(bin, args, env, cwd, stdin_path, stdout_path, stderr_path)?
+    }
+    var c: Command
+    var e: EnvBlock
+    let envPtr = buildCommandEnv(bin, args, env, &mut c, &mut e)?
+    var ends: [2]i32
+    readyPipe(ends)?
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        boundStartChild(ends[1], &c, envPtr, cwd, stdin_path, stdout_path, stderr_path)
+    }
+    return childStarted(pid, ends)? as i32
+}
+
+func boundStartPipes(bin: str, args: []str, env: []str, cwd: str, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 {
+    if unbound()? {
+        return proc_start_pipes(bin, args, env, cwd, stdin_w, stdout_r)?
+    }
+    var c: Command
+    var e: EnvBlock
+    let envPtr = buildCommandEnv(bin, args, env, &mut c, &mut e)?
+    var input: [2]i32
+    check(sys(293, (&input[0]) as usize, 524288, 0, 0, 0, 0))?
+    var output: [2]i32
+    let second = sys(293, (&output[0]) as usize, 524288, 0, 0, 0, 0)
+    var ends: [2]i32
+    var third: i64 = second
+    if second >= 0 {
+        third = sys(293, (&ends[0]) as usize, 524288, 0, 0, 0, 0)
+    }
+    var pid = third
+    if third >= 0 {
+        pid = sys(57, 0, 0, 0, 0, 0, 0)
+    }
+    if pid == 0 && third >= 0 {
+        childReady(ends[1], cwd)
+        childChdir(cwd)
+        if !childRedirect(input[0], 0) || !childRedirect(output[1], 1) {
+            os.exit(126)
+        }
+        sys(59, c.argv[0], (&c.argv[0]) as usize, envPtr, 0, 0, 0)
+        os.exit(127)
+    }
+    fs_close(input[0])
+    if second >= 0 {
+        fs_close(output[1])
+    }
+    var error: i32 = 0
+    var child: usize = 0
+    if third < 0 {
+        error = (0 - third) as i32
+    } else {
+        let made = childStarted(pid, ends)
+        error = made.err
+        child = made.val
+    }
+    if error != 0 {
+        fs_close(input[1])
+        if second >= 0 {
+            fs_close(output[0])
+        }
+        fail error
+    }
+    * stdin_w = input[1]
+    * stdout_r = output[0]
+    return child as i32
+}

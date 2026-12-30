@@ -13,6 +13,8 @@ extern "linux" func tryForwardCopy(dest: usize, source: usize, bytes: usize) -> 
 
 extern "linux" func borrow(p: usize, n: usize) -> str;
 
+extern "linux" func lend(p: usize, n: usize) -> []mut u8;
+
 // Copy complete elements in an order that also works for aliased slices.
 // Keep the operation typed so a caller never needs a raw byte view of T.
 func storage_copy<T>(dst: []mut T, src: []T) -> usize {
@@ -359,13 +361,6 @@ func os_self_exe(mut buf: []mut u8) -> str {
     return buf[0..(rc as usize)].as_str()
 }
 
-func os_madvise(addr: usize, len: usize, advice: usize) {
-    if os_darwin() || os_windows() || len == 0 {
-        return
-    }
-    sys(28, addr, len, advice, 0, 0, 0)
-}
-
 func fs_exists(path: str) -> bool {
     var b: [4096]u8
     let p = copyPath(path, b)
@@ -404,6 +399,32 @@ func fs_mmap_ro(path: str) -> ![]u8 {
 }
 
 func fs_munmap(view: []u8) {
+    if view.len == 0 {
+        return
+    }
+    sys(11, (&view[0]) as usize, view.len, 0, 0, 0, 0)
+}
+
+// Anonymous private read/write memory mapping. Zero bytes returns an empty slice.
+func mem_map_rw(size: usize) -> ![]mut u8 {
+    if size == 0 {
+        return lend(0, 0)
+    }
+    if (size as i64) < 0 {
+        fail 22
+    }
+    // mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0).
+    let addr = sys(9, 0, size, 3, 0x22, 0xffffffffffffffffusize, 0)
+    if addr < 0 {
+        fail(0 - addr) as i32
+    }
+    if addr == 0 {
+        fail 12
+    }
+    return lend(addr as usize, size)
+}
+
+func mem_unmap(view: []mut u8) {
     if view.len == 0 {
         return
     }
@@ -745,7 +766,22 @@ func armLinux(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
     } // madvise
     else if n == 39 {
         id = 172
-    } else if n == 59 {
+    } else if n == 41 {
+        id = 198
+    } // socket
+    else if n == 42 {
+        id = 203
+    } // connect
+    else if n == 44 {
+        id = 206
+    } // sendto
+    else if n == 45 {
+        id = 207
+    } // recvfrom
+    else if n == 55 {
+        id = 209
+    } // getsockopt
+    else if n == 59 {
         id = 221
     } else if n == 61 {
         id = 260
@@ -799,7 +835,10 @@ func armLinux(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usi
     } // unshare
     else if n == 293 {
         id = 59
-    } else if n == 318 {
+    } else if n == 317 {
+        id = 277
+    } // seccomp
+    else if n == 318 {
         id = 278
     } else if n == 319 {
         id = 279
@@ -852,6 +891,25 @@ func macToLinuxError(errno: i32) -> i64 {
 // Read e_machine so an isolated compiler needs no /proc or uname.
 func os_arm64() -> bool {
     return readByte(0x400012) == 183
+}
+
+// Advise the Linux kernel to back a large region with transparent huge pages.
+func os_advise_hugepage(addr: usize, len: usize) {
+    if os_darwin() || os_windows() || len < 2097152 {
+        return
+    }
+    let end = addr + len
+    if end < addr {
+        return
+    }
+    let start = (addr + 4095) & (0 - 4096)
+    if start < addr || start >= end {
+        return
+    }
+    let aligned = (end - start) & (0 - 4096)
+    if aligned >= 2097152 {
+        sys(28, start, aligned, 14, 0, 0, 0)
+    }
 }
 
 // Called after main returns only in a program built with --instrument=counts.
@@ -1055,6 +1113,10 @@ func window_present(pixels: []u32) -> bool {
 
 func window_close() {}
 
+func window_caption(title: str) -> bool {
+    return false
+}
+
 func window_wait(ms: usize) {}
 
 // Only the Darwin graph backend can present a native Metal surface.
@@ -1169,4 +1231,143 @@ func gpu_graph_collect(handle: usize, ticket: usize, mut pixels: []mut u8, mut f
 
 func gpu_graph_close(handle: usize) -> i32 {
     return 2
+}
+
+// ── Factotum AF_UNIX-only IPC bridge (strictly domain=AF_UNIX=1) ─────────────
+func factotum_poll(fd: i32, events: u16, deadline_ns: u64) -> !void {
+    var pfd: [8]u8
+    let ufd = fd as u32
+    pfd[0] = (ufd & 0xffu32) as u8
+    pfd[1] = ((ufd >> 8u32) & 0xffu32) as u8
+    pfd[2] = ((ufd >> 16u32) & 0xffu32) as u8
+    pfd[3] = ((ufd >> 24u32) & 0xffu32) as u8
+    pfd[4] = (events & 0xffu16) as u8
+    pfd[5] = ((events >> 8u16) & 0xffu16) as u8
+    pfd[6] = 0u8
+    pfd[7] = 0u8
+    while true {
+        var wait_ms: usize = 0xffffffffffffffffusize
+        if deadline_ns != 0u64 {
+            let now = clock_mono_ns()
+            if now >= deadline_ns {
+                fail 110
+            }
+            let rem_ns = deadline_ns - now
+            var ms = rem_ns / 1000000u64
+            if rem_ns % 1000000u64 != 0u64 {
+                ms += 1u64
+            }
+            if ms > 0x7fffffffu64 {
+                ms = 0x7fffffffu64
+            }
+            wait_ms = ms as usize
+        }
+        let rc = sys(7, (&pfd[0]) as usize, 1, wait_ms, 0, 0, 0)
+        if rc > 0 {
+            return
+        }
+        if rc == 0 {
+            fail 110
+        }
+        if rc != -4 {
+            fail(0 - rc) as i32
+        }
+    }
+}
+
+func factotum_deadline(ms: u32) -> u64 {
+    if ms == 0u32 {
+        return 0u64
+    }
+    return clock_mono_ns() + (ms as u64) * 1000000u64
+}
+
+func factotum_dial_unix(path: str, ms: u32) -> !i32 {
+    let raw = path.bytes()
+    if raw.len == 0 || raw.len >= 104 {
+        fail 22
+    }
+    var addr: [112]u8
+    for i in 0..addr.len {
+        addr[i] = 0u8
+    }
+    // AF_UNIX = 1 (strictly local domain socket; never AF_INET / AF_INET6).
+    addr[0] = 1u8
+    addr[1] = 0u8
+    for i in 0..raw.len {
+        if raw[i] == 0u8 {
+            fail 22
+        }
+        addr[2 + i] = raw[i]
+    }
+    let total = 2 + raw.len + 1
+    // SOCK_STREAM (1) | SOCK_NONBLOCK (0x800) | SOCK_CLOEXEC (0x80000).
+    let fd = check(sys(41, 1, 526337, 0, 0, 0, 0))?
+    errdefer factotum_close(fd)
+    let rc = sys(42, fd as usize, (&addr[0]) as usize, total, 0, 0, 0)
+    if rc == -115 || rc == -4 {
+        var wait_ms: u32 = ms
+        if wait_ms == 0u32 {
+            wait_ms = 5000u32
+        }
+        factotum_poll(fd, 4u16, factotum_deadline(wait_ms))?
+        var err_code: i32 = 0
+        var err_len: u32 = 4u32
+        check(sys(55, fd as usize, 1, 4, (&err_code) as usize, (&err_len) as usize, 0))?
+        if err_code != 0 {
+            fail err_code
+        }
+    } else if rc < 0 {
+        fail(0 - rc) as i32
+    }
+    return fd
+}
+
+func factotum_read(fd: i32, mut data: []mut u8, ms: u32) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let deadline = factotum_deadline(ms)
+    while true {
+        // MSG_DONTWAIT = 0x40.
+        let n = sys(45, fd as usize, (&data[0]) as usize, data.len, 0x40, 0, 0)
+        if n >= 0 {
+            return n as usize
+        }
+        if n == -11 {
+            factotum_poll(fd, 1u16, deadline)?
+        } else if n != -4 {
+            fail(0 - n) as i32
+        }
+    }
+    fail 5
+}
+
+func factotum_write(fd: i32, data: []u8, ms: u32) -> !usize {
+    if data.len == 0 {
+        return 0
+    }
+    let deadline = factotum_deadline(ms)
+    var pos: usize = 0
+    while pos < data.len {
+        // MSG_DONTWAIT (0x40) | MSG_NOSIGNAL (0x4000).
+        let n = sys(44, fd as usize, (&data[pos]) as usize, data.len - pos, 0x4040, 0, 0)
+        if n > 0 {
+            pos += (n as usize)
+        } else if n == -11 {
+            factotum_poll(fd, 4u16, deadline)?
+        } else if n != -4 {
+            if n == 0 {
+                fail 32
+            }
+            fail(0 - n) as i32
+        }
+    }
+    return pos
+}
+
+func factotum_close(fd: i32) {
+    if fd >= 0 {
+        sys(3, fd as usize, 0, 0, 0, 0, 0)
+    }
 }

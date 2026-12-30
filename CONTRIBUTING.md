@@ -7,7 +7,7 @@ This page is for people who change the compiler, the library or the docs in this
 - A Linux/amd64 machine and Git.
 - A `kuda` binary. The [README](README.md) says how to install one. The compiler is written in Kuda, so it takes a compiler to build the compiler.
 
-Nothing else is needed to build and check the compiler. Some test suites use more tools, for example Bubblewrap, or QEMU for Linux/arm64 programs. The comment at the top of each suite in `scripts/` says what it uses.
+Nothing else is needed to build and check the compiler. Some test suites use more tools, for example Bubblewrap, or QEMU for Linux/arm64 programs. The comment at the top of most suites in `scripts/` says what they use.
 
 ## Build and check a change
 
@@ -25,6 +25,8 @@ Run these from the top folder of a checkout. `KUDA_BIN` must be an absolute path
    "$KUDA_BIN" run build.kd -- build
    ```
 
+   The task compiles the compiler with `KUDA_BIN` and again with the result, and compares the two. If `KUDA_BIN` is another version, such as the newest release, it compiles a third time and compares the last two. `compiler rebuild mismatch` means that your change makes the compiler write other bytes each time.
+
 3. Check each file and package that you changed.
 
    ```sh
@@ -36,6 +38,12 @@ Run these from the top folder of a checkout. `KUDA_BIN` must be an absolute path
 
    ```sh
    dist/kuda run scripts/test_kudac_cli.kd -- "$PWD/dist/kuda"
+   ```
+
+   To run all suites of a release, start them together. Each one gets a private `/tmp`, so they do not disturb each other:
+
+   ```sh
+   dist/kuda run scripts/run_suites.kd -- "$PWD/dist/kuda" --out="$PWD/dist/suites"
    ```
 
 5. Check the repository rules against the branch that you will merge into. The last line must start with `check_policy: PASS`.
@@ -52,19 +60,40 @@ KUDA_BIN="$PWD/dist/kuda" dist/kuda run build.kd -- bootstrap
 
 `kuda run build.kd -- help` lists the other tasks. [How the compiler builds itself](docs/SELF_HOSTING.md) explains the rebuild.
 
+### Run the suites together
+
+`scripts/run_suites.kd` prints one line for each suite, the first five `FAIL` lines of a suite that has some, and a last line with the total time. The status is 1 if a suite failed.
+
+```text
+suite test_kudac_cell: rc=0 pass=66 fail=0 in 2 s
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `<compiler>` | The compiler to test. It must have `rfork`, so it is newer than v0.20.0 |
+| `--jobs=N` | How many suites run at once. Without it: one for each processor, at most 8 |
+| `--out=<folder>` | A new folder for the output of each suite, `<folder>/<suite>.out`, and for its `/tmp`, `<folder>/tmp/<suite>`. Without it: a folder in `TMPDIR` or `/tmp`, which stays there |
+| names, such as `test_kudac_cli` | Run only these suites |
+
+The script needs user namespaces of the Linux kernel. If the kernel refuses them, the script says so and runs one suite after another. The list of the suites is in the script, and `scripts/package_selfhost_native.kd` uses the same list. When you add a suite, add its name there, and its file to the list in the packager.
+
 ### Which suite covers what
 
 | You changed | Start with |
 | --- | --- |
 | Rules of the checker | `test_kudac_verdict.kd`, `test_kudac_errors.kd` |
-| The code generator | `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_mir.kd` |
+| The code generator | `test_kudac_codegen.kd`, `test_kudac_vector.kd`, `test_kudac_mir.kd`, `test_kudac_mir_opt.kd` |
 | Commands and flags | `test_kudac_cli.kd`, `test_kudac_tools.kd` |
+| The build cache, or anything that a program depends on | `test_kudac_cache.kd` |
 | The formatter | `test_kudac_fmt.kd` |
 | The editor and agent servers | `test_kudac_native_serve.kd` |
 | `std` modules | `test_kudac_stdlib.kd`, `test_kudac_collections.kd`, `test_kudac_tls.kd` |
-| Seals and the sandbox | `test_kudac_seal.kd`, `test_kudac_cell.kd` |
+| Seals, the sandbox and private namespaces | `test_kudac_seal.kd`, `test_kudac_cell.kd`, `test_kudac_namespace.kd` |
 | Tasks, channels and the network | `test_kudac_net_wakeup.kd`, `test_kudac_uring.kd` |
 | Another platform | `test_kudac_arm64.kd`, `test_kudac_darwin.kd`, `test_kudac_windows.kd` |
+| Kuda Markup (`.kdm`) | `test_kudac_markup.kd`, `test_kudac_kdm_tools.kd` |
+
+[The map of the compiler](kudac/README.md#suites) lists the other suites.
 
 ## Rules for every change
 
