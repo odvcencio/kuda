@@ -9262,7 +9262,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
                     ty_report(n, "no operator ", op, " for ", ty_text(part.named))
                 }
                 out.truth = op == "!"
-                if op == "~" {
+                if op == "~" || ((op == "!" || op == "+") && (fl_is_ref(src, part.shape) || fl_is_chan(part.shape))) {
                     fl_negated(src, first, ch, part)
                 }
             }
@@ -10179,16 +10179,84 @@ func fl_countable(src: []u8, n: u32, v: FlowValue) -> bool {
     return di == AST_SYM_NONE || (ast_kind[di] != AST_DECL_STRUCT && ast_kind[di] != AST_DECL_ENUM)
 }
 
+// Whether n is a reference type or a borrow expression (`&x` / `&mut x`).
+func fl_is_ref(src: []u8, n: u32) -> bool {
+    if n == 0 {
+        return false
+    }
+    let k = fl_sym(n)
+    return k == fl_ref || (k == safety_unary_sym && fl_text(src, lw_first[n]) == "&")
+}
+
+func fl_is_chan(n: u32) -> bool {
+    return n != 0 && fl_sym(n) == fl_chan
+}
+
+func fl_value_label(src: []u8, n: u32, v: FlowValue) -> str {
+    if fl_sym(v.shape) == fl_ref || fl_is_chan(v.shape) {
+        return fl_text(src, v.shape)
+    }
+    if fl_is_ref(src, v.shape) {
+        if v.named != 0 {
+            return ty_text(v.named)
+        }
+        return "&value"
+    }
+    let name = fl_declared(src, n, v)
+    if name == "integer" {
+        return "i64"
+    }
+    if name == "float" {
+        return "f64"
+    }
+    if name != "" {
+        return name
+    }
+    if v.named != 0 {
+        return ty_text(v.named)
+    }
+    let scalar = fl_scalar(src, v.shape)
+    if scalar != "" {
+        return scalar
+    }
+    return "value"
+}
+
 // Whether operator at, or the assignment `op=`, takes the values a and b of the
 // nodes left and right, as far as their types are known.
 func fl_meet(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowValue) -> bool {
+    let op = fl_text(src, at)
+    if op == "??" {
+        return true
+    }
+    let aRef = fl_is_ref(src, a.shape)
+    let bRef = fl_is_ref(src, b.shape)
+    let aChan = fl_is_chan(a.shape)
+    let bChan = fl_is_chan(b.shape)
+    if aRef || bRef || aChan || bChan {
+        if (op == "==" || op == "!=") && ((aRef && bRef) || (aChan && bChan)) {
+            if fl_sym(a.shape) == fl_ref && fl_sym(b.shape) == fl_ref {
+                let ta = lw_last[a.shape]
+                let tb = lw_last[b.shape]
+                var selfTy: u32 = 0
+                if fl_text(src, ta) == "Self" || fl_text(src, tb) == "Self" {
+                    selfTy = fl_self_type(src, lw_start[at])
+                }
+                return fl_same_type(src, ta, tb, selfTy, 0)
+            }
+            if aChan && bChan {
+                return fl_same_type(src, a.shape, b.shape, 0, 0)
+            }
+            return true
+        }
+        return false
+    }
     let x = fl_declared(src, left, a)
     let y = fl_declared(src, right, b)
     if x != "bool" && y != "bool" {
         return true
     }
-    let op = fl_text(src, at)
-    if x == "" || y == "" || op == "&&" || op == "||" || op == "??" {
+    if x == "" || y == "" || op == "&&" || op == "||" {
         return true
     }
     return x == y && (fl_bitwise(op) || op == "==" || op == "!=" || op == "&=" || op == "^=" || op == "|=")
@@ -10196,6 +10264,19 @@ func fl_meet(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowVal
 
 func fl_mixed(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowValue) {
     let op = fl_text(src, at)
+    let aRef = fl_is_ref(src, a.shape)
+    let bRef = fl_is_ref(src, b.shape)
+    let aChan = fl_is_chan(a.shape)
+    let bChan = fl_is_chan(b.shape)
+    ty_size = 0
+    if aRef || bRef || aChan || bChan {
+        let _put = ty_put(SEMA_MIXED) && ty_put(fl_value_label(src, left, a)) && ty_put(" ") && ty_put(op) && ty_put(" ") && ty_put(fl_value_label(src, right, b))
+        if aRef != bRef {
+            let _more = ty_put(": dereference with *")
+        }
+        fl_incompatible(at)
+        return
+    }
     var y = fl_declared(src, right, b)
     // This is what a number without a suffix is next to a bool.
     if y == "integer" {
@@ -10203,7 +10284,6 @@ func fl_mixed(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowVa
     } else if y == "float" {
         y = "f64"
     }
-    ty_size = 0
     let _put = ty_put(SEMA_MIXED) && ty_put(fl_declared(src, left, a)) && ty_put(" ") && ty_put(op) && ty_put(" ") && ty_put(y)
     let size = ty_size
     if fl_bitwise(op) && !fl_advice(src, op, left, a, right, b) {
@@ -10213,6 +10293,12 @@ func fl_mixed(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowVa
 }
 
 func fl_negated(src: []u8, at: u32, n: u32, v: FlowValue) {
+    if fl_is_ref(src, v.shape) || fl_is_chan(v.shape) {
+        ty_size = 0
+        let _put = ty_put(SEMA_MIXED) && ty_put(fl_text(src, at)) && ty_put(fl_value_label(src, n, v))
+        fl_incompatible(at)
+        return
+    }
     if fl_declared(src, n, v) != "bool" {
         return
     }
