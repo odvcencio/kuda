@@ -34,10 +34,19 @@ func mirImprove() {
     mirDeadStores()
     mirDead()
     mirVerifyAfter("loops")
+    let prevChanged = mirChanged
+    mirChanged = false
     mirCombineLE()
     mirVerifyAfter("combine_le")
     mirCoalesceChecks()
     mirVerifyAfter("coalesce_checks")
+    if mirChanged {
+        mirDead()
+        mirVerifyAfter("dead_after_le")
+    }
+    mirChanged = prevChanged || mirChanged
+    mirForwardSret()
+    mirVerifyAfter("sret")
     mirOutlineCold()
     mirVerifyAfter("outline")
 }
@@ -2717,6 +2726,255 @@ func mirCoalesceChecks() {
         if count >= 2 {
             mirCoalesceSegment(b, seg[..], count)
         }
+    }
+}
+
+// --- Direct sret forwarding ---
+// When a function returns a local MFrame slot solely via
+// MCopy(MOut, MFrame(slotOff), sz); MRet, redirect its MStore/MZero writes
+// straight to MOut and drop the copy (eliminates stack temp and STLF bounce).
+func mirSretWriteOk(i: usize, slotOff: usize, sz: usize) -> bool {
+    let op = insts[i].op
+    if op == MStore && insts[i].b == 0 && insts[insts[i].a].op == MFrame {
+        let baseOff = insts[insts[i].a].n
+        let off = insts[i].n
+        let w = mirBytes(insts[i].ty)
+        return baseOff == slotOff && off + w >= off && off + w <= sz
+    }
+    if op == MZero && insts[insts[i].a].op == MFrame {
+        return insts[insts[i].a].n == slotOff && insts[i].n <= sz
+    }
+    return false
+}
+
+func mirRefOverlapsSlot(x: usize, slotOff: usize, sz: usize) -> bool {
+    return x != 0 && insts[x].op == MFrame && insts[x].n < slotOff + sz
+}
+
+func mirSretCallOk(call: usize, cp: usize, slotOff: usize, sz: usize) -> bool {
+    if call == 0 || call != insts[cp].prev || insts[call].op != MCall {
+        return false
+    }
+    let f = insts[call].n
+    if f == 0 || f > nfunc || funcs[f].direct || insts[call].c != 0 || insts[call].s != slotOff + 1 {
+        return false
+    }
+    if types[funcs[f].result].size != sz || funcs[f].size != align(sz, 8) {
+        return false
+    }
+    // Require only register-passed scalar arguments so mirPass never needs
+    // insts[call].s and the callee cannot receive a pointer aliasing MOut.
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg == 0 || block(p.ty) || view(p.ty) {
+            return false
+        }
+    }
+    return true
+}
+
+func mirTryForwardSret(out: usize, slotOff: usize, sz: usize) -> bool {
+    if out == 0 || insts[out].op != MOut || insts[out].block != 1 || sz == 0 || slotOff + sz < slotOff {
+        return false
+    }
+    var isQual: [MirBlocks]bool
+    var qualCall: [MirBlocks]usize
+    var copies: [64]usize
+    var nCopies: usize
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        let end = blocks[bk].last
+        if end == 0 || insts[end].op != MRet {
+            continue
+        }
+        let cp = insts[end].prev
+        if cp == 0 || insts[cp].op != MCopy {
+            continue
+        }
+        if insts[cp].a == out && insts[cp].b != 0 && insts[insts[cp].b].op == MFrame && insts[insts[cp].b].n == slotOff && insts[cp].n == sz {
+            if nCopies == copies.len {
+                return false
+            }
+            isQual[bk] = true
+            let prev = insts[cp].prev
+            if mirSretCallOk(prev, cp, slotOff, sz) {
+                qualCall[bk] = prev
+            }
+            copies[nCopies] = cp
+            nCopies += 1
+        }
+    }
+    if nCopies == 0 {
+        return false
+    }
+    // Whole-function escape and overlap check on [slotOff, slotOff + sz).
+    let slotEnd = slotOff + sz
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        var i = blocks[bk].first
+        var seenWrite = false
+        var qualCopy: usize
+        if isQual[bk] {
+            qualCopy = insts[blocks[bk].last].prev
+        }
+        while i != 0 {
+            if i == qualCopy {
+                break
+            }
+            let op = insts[i].op
+            if isQual[bk] && i == qualCall[bk] {
+                if seenWrite {
+                    return false
+                }
+                for ak in insts[i].a..insts[i].a + insts[i].b {
+                    if mirRefOverlapsSlot(mirArgs[ak], slotOff, sz) {
+                        return false
+                    }
+                }
+                seenWrite = true
+                i = insts[i].next
+                continue
+            }
+            if op == MStore && insts[i].b == 0 && insts[insts[i].a].op == MFrame {
+                if mirRefOverlapsSlot(insts[i].c, slotOff, sz) {
+                    return false
+                }
+                let baseOff = insts[i].n
+                let w = mirBytes(insts[i].ty)
+                let lo = insts[insts[i].a].n + baseOff
+                let hi = lo + w
+                if hi < lo {
+                    return false
+                }
+                if lo < slotEnd && hi > slotOff {
+                    if !isQual[bk] || !mirSretWriteOk(i, slotOff, sz) {
+                        return false
+                    }
+                    seenWrite = true
+                } else if seenWrite {
+                    return false
+                }
+            } else if op == MZero && insts[insts[i].a].op == MFrame {
+                let lo = insts[insts[i].a].n
+                let hi = lo + insts[i].n
+                if hi < lo {
+                    return false
+                }
+                if lo < slotEnd && hi > slotOff {
+                    if !isQual[bk] || !mirSretWriteOk(i, slotOff, sz) {
+                        return false
+                    }
+                    seenWrite = true
+                } else if seenWrite {
+                    return false
+                }
+            } else if op == MLoad && insts[i].b == 0 && insts[insts[i].a].op == MFrame {
+                if seenWrite {
+                    return false
+                }
+                let lo = insts[insts[i].a].n + insts[i].n
+                let hi = lo + mirBytes(insts[i].ty)
+                if hi < lo || (lo < slotEnd && hi > slotOff) {
+                    return false
+                }
+            } else {
+                // Reject any write/read/call that could alias MOut once writing begins.
+                if seenWrite && (op == MLoad || mirWrites(op) || op == MTrap || op == MSame || op == MSum) {
+                    return false
+                }
+                let u = mirUses(op)
+                if (u & UseA) != 0 && mirRefOverlapsSlot(insts[i].a, slotOff, sz) {
+                    return false
+                }
+                if (u & UseB) != 0 && mirRefOverlapsSlot(insts[i].b, slotOff, sz) {
+                    return false
+                }
+                if (u & UseC) != 0 && mirRefOverlapsSlot(insts[i].c, slotOff, sz) {
+                    return false
+                }
+                if (u & UseList) != 0 {
+                    for ak in insts[i].a..insts[i].a + insts[i].b {
+                        if mirRefOverlapsSlot(mirArgs[ak], slotOff, sz) {
+                            return false
+                        }
+                    }
+                }
+                if op == MCall && insts[i].s != 0 {
+                    let lo = insts[i].s - 1
+                    let fsz = funcs[insts[i].n].size
+                    if lo + fsz < lo || (lo < slotEnd && lo + fsz > slotOff) {
+                        return false
+                    }
+                }
+                if op == MCallInd && insts[i].n != 0 {
+                    return false
+                }
+                // Do not overwrite an earlier explicit write to MOut in a qualifying block.
+                if isQual[bk] && (u & UseA) != 0 && insts[i].a == out && (mirWrites(op) || op == MZero || op == MCopy) {
+                    return false
+                }
+            }
+            i = insts[i].next
+        }
+    }
+    // Rewrite qualifying writes directly to MOut and remove the MCopy.
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        if !isQual[bk] {
+            continue
+        }
+        let cp = insts[blocks[bk].last].prev
+        if qualCall[bk] != 0 {
+            insts[qualCall[bk]].s = 0
+            insts[qualCall[bk]].c = out
+        } else {
+            var i = blocks[bk].first
+            while i != 0 && i != cp {
+                if mirSretWriteOk(i, slotOff, sz) {
+                    insts[i].a = out
+                }
+                i = insts[i].next
+            }
+        }
+        mirRemove(cp)
+    }
+    mirChanged = true
+    return true
+}
+
+func mirForwardSret() {
+    var doneSlots: [16]usize
+    var doneCount: usize
+    for k in 0..placed {
+        let bk = mirOrder[k]
+        let end = blocks[bk].last
+        if end == 0 || insts[end].op != MRet {
+            continue
+        }
+        let cp = insts[end].prev
+        if cp == 0 || insts[cp].op != MCopy {
+            continue
+        }
+        let out = insts[cp].a
+        let frame = insts[cp].b
+        if insts[out].op != MOut || insts[frame].op != MFrame {
+            continue
+        }
+        let slotOff = insts[frame].n
+        var skip = false
+        for j in 0..doneCount {
+            if doneSlots[j] == slotOff {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        if doneCount < doneSlots.len {
+            doneSlots[doneCount] = slotOff
+            doneCount += 1
+        }
+        mirTryForwardSret(out, slotOff, insts[cp].n)
     }
 }
 
