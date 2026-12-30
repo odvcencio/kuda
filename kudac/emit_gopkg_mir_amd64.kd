@@ -114,6 +114,10 @@ var kgp_m_sv_aff_c: [32][16]u64
 
 var kgp_m_sv_aff_pi: [32][16]i32
 
+var kgp_m_inv_max: [256]u64
+
+var kgp_m_inv_seen: [256]bool
+
 var kgp_m_scope_depth: usize = 0
 
 var kgp_m_arg_bytes: u32 = 0
@@ -599,15 +603,31 @@ func kgp_m_prepare(fi: u32) -> bool {
         }
     }
     let n_temps = kgp_m_max_edepth + 2u32
-    // Assign top 10 hottest locals/slice-bases to BX, R8..R13, R15, SI, DI.
+    // Pin slice-base params across [0, 0xFFFFFFFF] so they never share a GPR.
+    var p_z: usize = 0
+    while p_z < kgp_m_loc_count {
+        if kgp_m_loc_is_slice[p_z] {
+            kgp_m_loc_first[p_z] = 0u32
+            kgp_m_loc_last[p_z] = 4294967295u32
+        }
+        p_z += 1
+    }
+    // Linear-scan GPR assignment (BX, R8..R13, R15, SI, DI) in descending weight order.
+    // Slice-base params stay pinned; disjoint scalar intervals reuse GPRs when !reuse_disabled.
     var used: [256]bool
     var zi: usize = 0
     while zi < kgp_m_loc_count {
         used[zi] = false
         zi += 1
     }
-    var r: i32 = 0
-    while r < 10 {
+    var gpr_taken: [10]bool
+    var gi: usize = 0
+    while gi < 10 {
+        gpr_taken[gi] = false
+        gi += 1
+    }
+    var assigned_cnt: usize = 0
+    while assigned_cnt < kgp_m_loc_count {
         var best: i32 = -1
         var best_w: u32 = 0u32
         var j: usize = 0
@@ -621,15 +641,49 @@ func kgp_m_prepare(fi: u32) -> bool {
         if best < 0 {
             break
         }
-        used[best as usize] = true
-        kgp_m_loc_reg[best as usize] = r
-        if kgp_m_loc_is_slice[best as usize] {
-            let p_i = kgp_m_loc_param_idx[best as usize]
-            if p_i >= 0 {
-                kgp_m_param_base_reg[p_i as usize] = r
+        let bu = best as usize
+        used[bu] = true
+        assigned_cnt += 1
+        var chosen: i32 = KGP_M_NO_REG
+        var rc: i32 = 0
+        while rc < 10 {
+            if !gpr_taken[rc as usize] {
+                chosen = rc
+                break
+            }
+            if !kgp_m_reuse_disabled && !kgp_m_loc_is_slice[bu] && kgp_m_loc_seen[bu] {
+                var conflict = false
+                var u_i: usize = 0
+                while u_i < kgp_m_loc_count {
+                    if kgp_m_loc_reg[u_i] == rc {
+                        if kgp_m_loc_is_slice[u_i] || !kgp_m_loc_seen[u_i] {
+                            conflict = true
+                            break
+                        }
+                        if !(kgp_m_loc_last[u_i] < kgp_m_loc_first[bu] || kgp_m_loc_last[bu] < kgp_m_loc_first[u_i]) {
+                            conflict = true
+                            break
+                        }
+                    }
+                    u_i += 1
+                }
+                if !conflict {
+                    chosen = rc
+                    break
+                }
+            }
+            rc += 1
+        }
+        if chosen >= 0 {
+            kgp_m_loc_reg[bu] = chosen
+            gpr_taken[chosen as usize] = true
+            if kgp_m_loc_is_slice[bu] {
+                let p_i = kgp_m_loc_param_idx[bu]
+                if p_i >= 0 {
+                    kgp_m_param_base_reg[p_i as usize] = chosen
+                }
             }
         }
-        r += 1
     }
     // Linear-scan spill-slot allocation with [first_def, last_use] reuse.
     var spill_order: [256]usize
@@ -762,18 +816,26 @@ func kgp_m_emit_asm_call_args(fi: u32) {
 }
 
 // ── Sound BCE fact tracking ──────────────────────────────────────────────────
-func kgp_m_block_ends_return(head: u32) -> bool {
+func kgp_m_block_ends_exit(head: u32, sdepth: u32) -> bool {
+    if sdepth >= 32u32 {
+        return false
+    }
     var s = head
-    var last = IR_NONE
     var steps: u32 = 0u32
     while s < mir_st_count() && steps < IR_MAX_STMTS {
         steps += 1u32
-        if mir_st_kind(s) != IR_STMT_NOP {
-            last = s
+        let k = mir_st_kind(s)
+        if k == IR_STMT_RETURN || k == IR_STMT_BREAK || k == IR_STMT_CONTINUE {
+            return true
+        }
+        if k == IR_STMT_IF && mir_st_else(s) < mir_st_count() {
+            if kgp_m_block_ends_exit(mir_st_then(s), sdepth + 1u32) && kgp_m_block_ends_exit(mir_st_else(s), sdepth + 1u32) {
+                return true
+            }
         }
         s = mir_st_next(s)
     }
-    return last != IR_NONE && mir_st_kind(last) == IR_STMT_RETURN
+    return false
 }
 
 func kgp_m_ty_max_u64(t: u32) -> u64 {
@@ -1022,6 +1084,67 @@ func kgp_m_record_cond_fact(e: u32, polarity_true: bool) {
                 }
             }
         }
+        // Wrap-safe sum upper bounds: x + C <= N (or negated x + C > N) and x + y <= N.
+        if mir_ex_kind(l) == IR_EXPR_BINOP && mir_ex_op(l) == IR_OP_ADD && !kgp_m_is_signed(mir_ex_ty(l)) && mir_ex_kind(r) == IR_EXPR_INT && mir_ex_ival(r) >= 0i64 {
+            let ll = mir_ex_lhs(l)
+            let lr = mir_ex_rhs(l)
+            let nval = mir_ex_ival(r) as u64
+            let tmax = kgp_m_ty_max_u64(mir_ex_ty(l))
+            let is_le = (polarity_true && op == IR_OP_LE) || (!polarity_true && op == IR_OP_GT)
+            let is_lt = (polarity_true && op == IR_OP_LT) || (!polarity_true && op == IR_OP_GE)
+            if is_le || is_lt {
+                if mir_ex_kind(ll) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(ll)) && mir_ex_kind(lr) == IR_EXPR_INT && mir_ex_ival(lr) >= 0i64 {
+                    let xidx = kgp_m_find_loc(mir_ex_lhs(ll))
+                    let cval = mir_ex_ival(lr) as u64
+                    if xidx >= 0 && cval <= tmax && kgp_m_loc_max[xidx as usize] <= tmax - cval {
+                        if is_le && nval >= cval {
+                            let ub = nval - cval
+                            if ub < kgp_m_loc_max[xidx as usize] {
+                                kgp_m_loc_max[xidx as usize] = ub
+                            }
+                        } else if is_lt && nval > cval {
+                            let ub = nval - cval - 1u64
+                            if ub < kgp_m_loc_max[xidx as usize] {
+                                kgp_m_loc_max[xidx as usize] = ub
+                            }
+                        }
+                    }
+                } else if mir_ex_kind(ll) == IR_EXPR_INT && mir_ex_ival(ll) >= 0i64 && mir_ex_kind(lr) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(lr)) {
+                    let xidx = kgp_m_find_loc(mir_ex_lhs(lr))
+                    let cval = mir_ex_ival(ll) as u64
+                    if xidx >= 0 && cval <= tmax && kgp_m_loc_max[xidx as usize] <= tmax - cval {
+                        if is_le && nval >= cval {
+                            let ub = nval - cval
+                            if ub < kgp_m_loc_max[xidx as usize] {
+                                kgp_m_loc_max[xidx as usize] = ub
+                            }
+                        } else if is_lt && nval > cval {
+                            let ub = nval - cval - 1u64
+                            if ub < kgp_m_loc_max[xidx as usize] {
+                                kgp_m_loc_max[xidx as usize] = ub
+                            }
+                        }
+                    }
+                } else if mir_ex_kind(ll) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(ll)) && mir_ex_kind(lr) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(lr)) {
+                    let xidx = kgp_m_find_loc(mir_ex_lhs(ll))
+                    let yidx = kgp_m_find_loc(mir_ex_lhs(lr))
+                    if xidx >= 0 && yidx >= 0 && kgp_m_loc_max[yidx as usize] <= tmax && kgp_m_loc_max[xidx as usize] <= tmax - kgp_m_loc_max[yidx as usize] {
+                        var ub: u64 = KGP_M_MAX_U64
+                        if is_le {
+                            ub = nval
+                        } else if is_lt && nval > 0u64 {
+                            ub = nval - 1u64
+                        }
+                        if ub < kgp_m_loc_max[xidx as usize] {
+                            kgp_m_loc_max[xidx as usize] = ub
+                        }
+                        if ub < kgp_m_loc_max[yidx as usize] {
+                            kgp_m_loc_max[yidx as usize] = ub
+                        }
+                    }
+                }
+            }
+        }
         // Local index upper bound: idx < pK.len (and negated idx >= pK.len).
         if mir_ex_kind(l) == IR_EXPR_LOCAL && mir_ex_kind(r) == IR_EXPR_LEN && !kgp_m_is_signed(mir_ex_ty(l)) {
             let idx = kgp_m_find_loc(mir_ex_lhs(l))
@@ -1203,6 +1326,60 @@ func kgp_m_clear_modified_in_block(head: u32, sdepth: u32) {
             kgp_m_clear_modified_in_block(mir_st_then(s), sdepth + 1u32)
         }
         s = mir_st_next(s)
+    }
+}
+
+func kgp_m_collect_assign_max(head: u32, sdepth: u32) {
+    if sdepth >= 32u32 {
+        return
+    }
+    var s = head
+    var steps: u32 = 0u32
+    while s < mir_st_count() && steps < IR_MAX_STMTS {
+        steps += 1u32
+        let k = mir_st_kind(s)
+        if k == IR_STMT_LET || k == IR_STMT_SET {
+            let idx = kgp_m_find_loc(mir_st_target(s))
+            if idx >= 0 && !kgp_m_is_signed(kgp_m_loc_ty[idx as usize]) {
+                let ui = idx as usize
+                let e = mir_st_expr(s)
+                var eb: u64 = kgp_m_ty_max_u64(kgp_m_loc_ty[ui])
+                if !kgp_m_is_signed(mir_ex_ty(e)) {
+                    eb = kgp_m_expr_max_bound(e, 0u32)
+                }
+                if !kgp_m_inv_seen[ui] || eb > kgp_m_inv_max[ui] {
+                    kgp_m_inv_seen[ui] = true
+                    kgp_m_inv_max[ui] = eb
+                }
+            }
+        } else if k == IR_STMT_IF {
+            kgp_m_collect_assign_max(mir_st_then(s), sdepth + 1u32)
+            if mir_st_else(s) < mir_st_count() {
+                kgp_m_collect_assign_max(mir_st_else(s), sdepth + 1u32)
+            }
+        } else if k == IR_STMT_WHILE {
+            kgp_m_collect_assign_max(mir_st_then(s), sdepth + 1u32)
+        }
+        s = mir_st_next(s)
+    }
+}
+
+// Clear modified facts across a while body while preserving static loop-invariant upper bounds.
+func kgp_m_clear_modified_keep_bounds(head: u32) {
+    var qi: usize = 0
+    while qi < kgp_m_loc_count {
+        kgp_m_inv_seen[qi] = false
+        kgp_m_inv_max[qi] = kgp_m_loc_max[qi]
+        qi += 1
+    }
+    kgp_m_clear_modified_in_block(head, 0u32)
+    kgp_m_collect_assign_max(head, 0u32)
+    qi = 0
+    while qi < kgp_m_loc_count {
+        if kgp_m_inv_seen[qi] && !kgp_m_is_signed(kgp_m_loc_ty[qi]) && kgp_m_inv_max[qi] < kgp_m_loc_max[qi] {
+            kgp_m_loc_max[qi] = kgp_m_inv_max[qi]
+        }
+        qi += 1
     }
 }
 
@@ -1419,29 +1596,41 @@ func kgp_m_norm(reg: str, t: u32) {
     }
 }
 
-func kgp_m_load_elem(dst: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_sz: u32) {
+func kgp_m_emit_mem_disp(disp: i64, base_reg: str, idx_reg: str, elem_sz: u32) {
+    if disp != 0i64 {
+        kgp_signed(disp)
+    }
+    kgp_b(40u8)
+    kgp_str(base_reg)
+    kgp_b(41u8)
+    if idx_reg != "" {
+        kgp_b(40u8)
+        kgp_str(idx_reg)
+        kgp_b(42u8)
+        kgp_num(elem_sz as u64)
+        kgp_b(41u8)
+    }
+}
+
+func kgp_m_load_elem_disp(dst: str, base_reg: str, idx_reg: str, disp: i64, elem_ty: u32, elem_sz: u32) {
     let k = mir_ty_kind(elem_ty)
     if k == IR_TY_U8 {
-        kgp_str("\tMOVBLZX (")
+        kgp_str("\tMOVBLZX ")
     } else if k == IR_TY_I8 {
-        kgp_str("\tMOVBQSX (")
+        kgp_str("\tMOVBQSX ")
     } else if k == IR_TY_U16 {
-        kgp_str("\tMOVWLZX (")
+        kgp_str("\tMOVWLZX ")
     } else if k == IR_TY_I16 {
-        kgp_str("\tMOVWQSX (")
+        kgp_str("\tMOVWQSX ")
     } else if k == IR_TY_U32 {
-        kgp_str("\tMOVL (")
+        kgp_str("\tMOVL ")
     } else if k == IR_TY_I32 {
-        kgp_str("\tMOVLQSX (")
+        kgp_str("\tMOVLQSX ")
     } else {
-        kgp_str("\tMOVQ (")
+        kgp_str("\tMOVQ ")
     }
-    kgp_str(base_reg)
-    kgp_str(")(")
-    kgp_str(idx_reg)
-    kgp_b(42u8)
-    kgp_num(elem_sz as u64)
-    kgp_str("), ")
+    kgp_m_emit_mem_disp(disp, base_reg, idx_reg, elem_sz)
+    kgp_str(", ")
     kgp_str(dst)
     kgp_b(ASCII_NL)
     if dst == "AX" {
@@ -1449,7 +1638,7 @@ func kgp_m_load_elem(dst: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_s
     }
 }
 
-func kgp_m_store_elem(val_reg: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_sz: u32) {
+func kgp_m_store_elem_disp(val_reg: str, base_reg: str, idx_reg: str, disp: i64, elem_ty: u32, elem_sz: u32) {
     let k = mir_ty_kind(elem_ty)
     if k == IR_TY_U8 || k == IR_TY_I8 {
         kgp_str("\tMOVB ")
@@ -1461,13 +1650,263 @@ func kgp_m_store_elem(val_reg: str, base_reg: str, idx_reg: str, elem_ty: u32, e
         kgp_str("\tMOVQ ")
     }
     kgp_str(val_reg)
-    kgp_str(", (")
-    kgp_str(base_reg)
-    kgp_str(")(")
-    kgp_str(idx_reg)
-    kgp_b(42u8)
-    kgp_num(elem_sz as u64)
-    kgp_str(")\n")
+    kgp_str(", ")
+    kgp_m_emit_mem_disp(disp, base_reg, idx_reg, elem_sz)
+    kgp_b(ASCII_NL)
+}
+
+func kgp_m_store_imm_disp(imm: i64, base_reg: str, idx_reg: str, disp: i64, elem_ty: u32, elem_sz: u32) {
+    let k = mir_ty_kind(elem_ty)
+    if k == IR_TY_U8 || k == IR_TY_I8 {
+        kgp_str("\tMOVB $")
+    } else if k == IR_TY_U16 || k == IR_TY_I16 {
+        kgp_str("\tMOVW $")
+    } else if k == IR_TY_U32 || k == IR_TY_I32 {
+        kgp_str("\tMOVL $")
+    } else {
+        kgp_str("\tMOVQ $")
+    }
+    kgp_signed(imm)
+    kgp_str(", ")
+    kgp_m_emit_mem_disp(disp, base_reg, idx_reg, elem_sz)
+    kgp_b(ASCII_NL)
+}
+
+func kgp_m_emit_mem_rmw_op(op: u32, elem_ty: u32) {
+    let k = mir_ty_kind(elem_ty)
+    let is_32 = k == IR_TY_U32 || k == IR_TY_I32
+    if is_32 {
+        if op == IR_OP_ADD {
+            kgp_str("\tADDL $")
+        } else if op == IR_OP_SUB {
+            kgp_str("\tSUBL $")
+        } else if op == IR_OP_AND {
+            kgp_str("\tANDL $")
+        } else if op == IR_OP_OR {
+            kgp_str("\tORL $")
+        } else if op == IR_OP_XOR {
+            kgp_str("\tXORL $")
+        }
+    } else {
+        if op == IR_OP_ADD {
+            kgp_str("\tADDQ $")
+        } else if op == IR_OP_SUB {
+            kgp_str("\tSUBQ $")
+        } else if op == IR_OP_AND {
+            kgp_str("\tANDQ $")
+        } else if op == IR_OP_OR {
+            kgp_str("\tORQ $")
+        } else if op == IR_OP_XOR {
+            kgp_str("\tXORQ $")
+        }
+    }
+}
+
+func kgp_m_load_elem(dst: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_sz: u32) {
+    kgp_m_load_elem_disp(dst, base_reg, idx_reg, 0i64, elem_ty, elem_sz)
+}
+
+func kgp_m_store_elem(val_reg: str, base_reg: str, idx_reg: str, elem_ty: u32, elem_sz: u32) {
+    kgp_m_store_elem_disp(val_reg, base_reg, idx_reg, 0i64, elem_ty, elem_sz)
+}
+
+func kgp_m_unwrap_u_local(e: u32) -> i32 {
+    if e >= mir_ex_count() {
+        return -1
+    }
+    if mir_ex_kind(e) == IR_EXPR_LOCAL {
+        return kgp_m_find_loc(mir_ex_lhs(e))
+    }
+    if mir_ex_kind(e) == IR_EXPR_CAST && mir_ex_kind(mir_ex_lhs(e)) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(mir_ex_lhs(e))) && mir_ty_kind(mir_ex_ty(e)) != IR_TY_BOOL && kgp_m_ty_size(mir_ex_ty(e)) >= kgp_m_ty_size(mir_ex_ty(mir_ex_lhs(e))) {
+        return kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(e)))
+    }
+    return -1
+}
+
+// Match slice index into addressing mode:
+//   mode 1: constant K >= 0 (K*elem_sz fits i32)
+//   mode 2: GPR-resident local (or widening unsigned cast)
+//   mode 3: unsigned 64-bit GPR_local + K (K*elem_sz fits i32)
+func kgp_m_match_idx_addr(idx_ex: u32, elem_sz: u32, ireg_out: &mut i32, disp_out: &mut i64, const_k_out: &mut u64) -> i32 {
+    *ireg_out = -1
+    * disp_out = 0i64
+    * const_k_out = 0u64
+    if idx_ex >= mir_ex_count() {
+        return 0
+    }
+    let ek = mir_ex_kind(idx_ex)
+    if ek == IR_EXPR_INT {
+        let v = mir_ex_ival(idx_ex)
+        if v >= 0i64 && (v as u64) <= 2147483647u64 / (elem_sz as u64) {
+            *disp_out = v * (elem_sz as i64)
+            * const_k_out = v as u64
+            return 1
+        }
+        return 0
+    }
+    let iloc = kgp_m_unwrap_u_local(idx_ex)
+    if iloc >= 0 && kgp_m_loc_reg[iloc as usize] >= 0 {
+        *ireg_out = kgp_m_loc_reg[iloc as usize]
+        return 2
+    }
+    if ek == IR_EXPR_BINOP && mir_ex_op(idx_ex) == IR_OP_ADD && !kgp_m_is_signed(mir_ex_ty(idx_ex)) && kgp_m_ty_size(mir_ex_ty(idx_ex)) == 8u32 {
+        let l = mir_ex_lhs(idx_ex)
+        let r = mir_ex_rhs(idx_ex)
+        if mir_ex_kind(r) == IR_EXPR_INT && mir_ex_ival(r) >= 0i64 {
+            let rv = mir_ex_ival(r)
+            if (rv as u64) <= 2147483647u64 / (elem_sz as u64) {
+                let bl = kgp_m_unwrap_u_local(l)
+                if bl >= 0 && !kgp_m_is_signed(kgp_m_loc_ty[bl as usize]) && kgp_m_loc_reg[bl as usize] >= 0 {
+                    *ireg_out = kgp_m_loc_reg[bl as usize]
+                    * disp_out = rv * (elem_sz as i64)
+                    * const_k_out = rv as u64
+                    return 3
+                }
+            }
+        }
+    }
+    return 0
+}
+
+func kgp_m_is_pure_leaf(e: u32) -> bool {
+    if e >= mir_ex_count() {
+        return false
+    }
+    let ek = mir_ex_kind(e)
+    if ek == IR_EXPR_INT || ek == IR_EXPR_BOOL || ek == IR_EXPR_ZERO || ek == IR_EXPR_LOCAL {
+        return true
+    }
+    if ek == IR_EXPR_CAST && mir_ex_kind(mir_ex_lhs(e)) == IR_EXPR_LOCAL && mir_ty_kind(mir_ex_ty(e)) != IR_TY_BOOL && kgp_m_ty_size(mir_ex_ty(e)) >= kgp_m_ty_size(mir_ex_ty(mir_ex_lhs(e))) {
+        return true
+    }
+    return false
+}
+
+func kgp_m_same_addr_expr(a: u32, b: u32, elem_sz: u32) -> bool {
+    if a >= mir_ex_count() || b >= mir_ex_count() {
+        return false
+    }
+    var ra: i32 = -1
+    var da: i64 = 0i64
+    var ka: u64 = 0u64
+    var rb: i32 = -1
+    var db: i64 = 0i64
+    var kb: u64 = 0u64
+    let ma = kgp_m_match_idx_addr(a, elem_sz, &mut ra, &mut da, &mut ka)
+    let mb = kgp_m_match_idx_addr(b, elem_sz, &mut rb, &mut db, &mut kb)
+    return ma != 0 && ma == mb && ra == rb && da == db && ka == kb
+}
+
+func kgp_m_emit_mul_const(dst: str, imm: u64, t: u32) -> bool {
+    let is_u32 = mir_ty_kind(t) == IR_TY_U32
+    let skip_n = is_u32 || mir_ty_kind(t) == IR_TY_U64 || mir_ty_kind(t) == IR_TY_I64
+    if imm == 0u64 {
+        if is_u32 {
+            kgp_str("\tXORL ")
+        } else {
+            kgp_str("\tXORQ ")
+        }
+        kgp_str(dst)
+        kgp_str(", ")
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
+        return true
+    }
+    if imm == 1u64 {
+        if !skip_n {
+            kgp_m_norm(dst, t)
+        }
+        return true
+    }
+    if (imm & (imm - 1u64)) == 0u64 {
+        var sh: u32 = 0u32
+        var tmp = imm
+        while (tmp & 1u64) == 0u64 && sh < 64u32 {
+            tmp = tmp >> 1u64
+            sh += 1u32
+        }
+        if sh >= 1u32 && sh <= 63u32 {
+            if is_u32 {
+                if sh >= 32u32 {
+                    kgp_str("\tXORL ")
+                    kgp_str(dst)
+                    kgp_str(", ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                } else {
+                    kgp_str("\tSHLL $")
+                    kgp_num(sh as u64)
+                    kgp_str(", ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                }
+            } else {
+                kgp_str("\tSHLQ $")
+                kgp_num(sh as u64)
+                kgp_str(", ")
+                kgp_str(dst)
+                kgp_b(ASCII_NL)
+                if !skip_n {
+                    kgp_m_norm(dst, t)
+                }
+            }
+            return true
+        }
+    }
+    if imm == 3u64 || imm == 5u64 || imm == 9u64 {
+        kgp_str("\tLEAQ (")
+        kgp_str(dst)
+        kgp_str(")(")
+        kgp_str(dst)
+        if imm == 3u64 {
+            kgp_str("*2), ")
+        } else if imm == 5u64 {
+            kgp_str("*4), ")
+        } else {
+            kgp_str("*8), ")
+        }
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
+        if is_u32 {
+            kgp_str("\tMOVL ")
+            kgp_str(dst)
+            kgp_str(", ")
+            kgp_str(dst)
+            kgp_b(ASCII_NL)
+        } else if !skip_n {
+            kgp_m_norm(dst, t)
+        }
+        return true
+    }
+    if imm == 6u64 || imm == 10u64 || imm == 12u64 {
+        kgp_str("\tLEAQ (")
+        kgp_str(dst)
+        kgp_str(")(")
+        kgp_str(dst)
+        if imm == 10u64 {
+            kgp_str("*4), ")
+        } else {
+            kgp_str("*2), ")
+        }
+        kgp_str(dst)
+        if is_u32 {
+            kgp_str("\n\tSHLL $")
+        } else {
+            kgp_str("\n\tSHLQ $")
+        }
+        if imm == 12u64 {
+            kgp_str("2, ")
+        } else {
+            kgp_str("1, ")
+        }
+        kgp_str(dst)
+        kgp_b(ASCII_NL)
+        if !skip_n {
+            kgp_m_norm(dst, t)
+        }
+        return true
+    }
+    return false
 }
 
 func kgp_m_emit_ret_zero() {
@@ -1696,21 +2135,32 @@ func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
         let elem_ty = mir_ty_elem(kgp_m_param_ty[pi])
         let elem_sz = kgp_m_param_elem_sz[pi]
         let safe = kgp_m_idx_is_safe(r, pi)
-        // Fast path: GPR-resident index local directly without touching AX.
-        let idx_loc = if mir_ex_kind(r) == IR_EXPR_LOCAL {
-            kgp_m_find_loc(mir_ex_lhs(r))
-        } else if mir_ex_kind(r) == IR_EXPR_CAST && mir_ex_kind(mir_ex_lhs(r)) == IR_EXPR_LOCAL && !kgp_m_is_signed(mir_ex_ty(mir_ex_lhs(r))) && mir_ty_kind(mir_ex_ty(r)) != IR_TY_BOOL && kgp_m_ty_size(mir_ex_ty(r)) >= kgp_m_ty_size(mir_ex_ty(mir_ex_lhs(r))) {
-            kgp_m_find_loc(mir_ex_lhs(mir_ex_lhs(r)))
-        } else {
-            -1
-        }
         let b_scratch = if dst == "CX" {
             "DX"
         } else {
             "CX"
         }
-        if idx_loc >= 0 && kgp_m_loc_reg[idx_loc as usize] >= 0 {
-            let ireg = kgp_m_reg_name(kgp_m_loc_reg[idx_loc as usize])
+        var ireg_id: i32 = -1
+        var disp: i64 = 0i64
+        var const_k: u64 = 0u64
+        let amode = kgp_m_match_idx_addr(r, elem_sz, &mut ireg_id, &mut disp, &mut const_k)
+        if amode == 1 {
+            if !safe {
+                kgp_str("\tCMPQ ")
+                kgp_m_emit_slice_len_op(pi)
+                kgp_str(", $")
+                kgp_num(const_k)
+                kgp_m_used_oob = true
+                kgp_str("\n\tJBE ")
+                kgp_m_lbl(999998u32)
+                kgp_b(ASCII_NL)
+            }
+            let breg = kgp_m_slice_ptr_reg(pi, b_scratch)
+            kgp_m_load_elem_disp(dst, breg, "", disp, elem_ty, elem_sz)
+            return
+        }
+        if amode == 2 {
+            let ireg = kgp_m_reg_name(ireg_id)
             if !safe {
                 kgp_m_cmp_slice_len(ireg, pi)
                 kgp_m_used_oob = true
@@ -1719,7 +2169,13 @@ func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
                 kgp_b(ASCII_NL)
             }
             let breg = kgp_m_slice_ptr_reg(pi, b_scratch)
-            kgp_m_load_elem(dst, breg, ireg, elem_ty, elem_sz)
+            kgp_m_load_elem_disp(dst, breg, ireg, 0i64, elem_ty, elem_sz)
+            return
+        }
+        if amode == 3 && safe {
+            let ireg = kgp_m_reg_name(ireg_id)
+            let breg = kgp_m_slice_ptr_reg(pi, b_scratch)
+            kgp_m_load_elem_disp(dst, breg, ireg, disp, elem_ty, elem_sz)
             return
         }
         kgp_m_emit_expr_to(r, dst, d)
@@ -1960,19 +2416,21 @@ func kgp_m_emit_expr_to(e: u32, dst: str, d: u32) {
                     rvm = ir_narrow(mir_ex_ty(r), rvm)
                 }
                 kgp_m_emit_expr_to(l, dst, d)
-                kgp_str("\tMOVQ $")
-                if mir_ty_repr(mir_ex_ty(r)) == IR_TY_U64 {
-                    kgp_num(rvm as u64)
-                } else {
-                    kgp_signed(rvm)
-                }
-                kgp_str(", CX\n")
-                kgp_m_emit_alu_op(op, t)
-                kgp_str("CX, ")
-                kgp_str(dst)
-                kgp_b(ASCII_NL)
-                if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
-                    kgp_m_norm(dst, t)
+                if !kgp_m_emit_mul_const(dst, rvm as u64, t) {
+                    kgp_str("\tMOVQ $")
+                    if mir_ty_repr(mir_ex_ty(r)) == IR_TY_U64 {
+                        kgp_num(rvm as u64)
+                    } else {
+                        kgp_signed(rvm)
+                    }
+                    kgp_str(", CX\n")
+                    kgp_m_emit_alu_op(op, t)
+                    kgp_str("CX, ")
+                    kgp_str(dst)
+                    kgp_b(ASCII_NL)
+                    if mir_ty_kind(t) != IR_TY_U32 && mir_ty_kind(t) != IR_TY_U64 && mir_ty_kind(t) != IR_TY_I64 {
+                        kgp_m_norm(dst, t)
+                    }
                 }
                 if dst == "AX" {
                     kgp_m_last_ax_loc = -1
@@ -2261,11 +2719,11 @@ func kgp_m_emit_branch(e: u32, jump_if_true: bool, lbl: u32) {
             return
         } else if r_kind == IR_EXPR_LOCAL {
             let ridx = kgp_m_find_loc(mir_ex_lhs(r)) as usize
-            if kgp_m_loc_reg[ridx] >= 0 && mir_ex_ty(r) == common {
+            if mir_ex_ty(r) == common {
                 kgp_str("\tCMPQ ")
                 kgp_str(lhs_op)
                 kgp_str(", ")
-                kgp_str(kgp_m_reg_name(kgp_m_loc_reg[ridx]))
+                kgp_m_emit_loc_op(ridx)
                 kgp_b(ASCII_NL)
                 kgp_m_emit_jcc(op, signed, jump_if_true, lbl)
                 return
@@ -2325,6 +2783,27 @@ func kgp_m_emit_block(head: u32) {
             if !kgp_m_is_signed(dst_t) && !kgp_m_is_signed(mir_ex_ty(e)) {
                 next_max = kgp_m_expr_max_bound(e, 0u32)
             }
+            // Snapshot copy & scaled-alias BCE facts before invalidation.
+            var copy_src: i32 = -1
+            var copy_lt: u32 = 0u32
+            var scale_bl: i32 = -1
+            var scale_bk: u64 = 0u64
+            var orig_aff_n: usize = kgp_m_aff_count
+            if !kgp_m_is_signed(dst_t) && !kgp_m_is_signed(mir_ex_ty(e)) {
+                let sl = kgp_m_unwrap_u_local(e)
+                if sl >= 0 && sl != (idx as i32) && !kgp_m_is_signed(kgp_m_loc_ty[sl as usize]) && kgp_m_ty_size(dst_t) >= kgp_m_ty_size(kgp_m_loc_ty[sl as usize]) {
+                    copy_src = sl
+                    copy_lt = kgp_m_lt_slice[sl as usize]
+                } else if ek == IR_EXPR_BINOP && kgp_m_ty_size(dst_t) == 8u32 && kgp_m_ty_size(mir_ex_ty(e)) == 8u32 {
+                    var pbl: i32 = -1
+                    var pbk: u64 = 0u64
+                    var pbc: u64 = 0u64
+                    if kgp_m_parse_affine(e, &mut pbl, &mut pbk, &mut pbc) && pbl >= 0 && pbl != (idx as i32) && pbk > 0u64 && pbc == 0u64 {
+                        scale_bl = pbl
+                        scale_bk = pbk
+                    }
+                }
+            }
             // Fast in-place update for x = x (+|-|^|&||) imm|local (GPR or spill!).
             if ek == IR_EXPR_BINOP && mir_ex_ty(e) == dst_t {
                 let bop = mir_ex_op(e)
@@ -2383,23 +2862,39 @@ func kgp_m_emit_block(head: u32) {
                 if dst_t != mir_ex_ty(e) {
                     kgp_m_norm(rn, dst_t)
                 }
-                kgp_m_invalidate_loc_facts(idx)
-                if next_max < kgp_m_loc_max[idx] {
-                    kgp_m_loc_max[idx] = next_max
+            } else {
+                kgp_m_emit_expr_to(e, "AX", 0u32)
+                if dst_t == IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL {
+                    kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
+                } else if dst_t != mir_ex_ty(e) {
+                    kgp_m_norm("AX", dst_t)
                 }
-                s = mir_st_next(s)
-                continue
+                kgp_m_store_loc("AX", idx)
             }
-            kgp_m_emit_expr_to(e, "AX", 0u32)
-            if dst_t == IR_TY_BOOL && mir_ex_ty(e) != IR_TY_BOOL {
-                kgp_str("\tTESTQ AX, AX\n\tSETNE AL\n\tMOVBLZX AL, AX\n")
-            } else if dst_t != mir_ex_ty(e) {
-                kgp_m_norm("AX", dst_t)
-            }
-            kgp_m_store_loc("AX", idx)
             kgp_m_invalidate_loc_facts(idx)
             if next_max < kgp_m_loc_max[idx] {
                 kgp_m_loc_max[idx] = next_max
+            }
+            if copy_src >= 0 {
+                kgp_m_lt_slice[idx] = copy_lt
+                var ai_c: usize = 0
+                while ai_c < orig_aff_n {
+                    if kgp_m_aff_loc[ai_c] == copy_src {
+                        kgp_m_add_affine_fact(idx as i32, kgp_m_aff_k[ai_c], kgp_m_aff_c[ai_c], kgp_m_aff_pi[ai_c])
+                    }
+                    ai_c += 1
+                }
+            } else if scale_bl >= 0 {
+                var ai_s: usize = 0
+                while ai_s < orig_aff_n {
+                    if kgp_m_aff_loc[ai_s] == scale_bl && kgp_m_aff_k[ai_s] == scale_bk {
+                        let ac = kgp_m_aff_c[ai_s]
+                        if ac <= KGP_M_MAX_U64 && kgp_m_loc_max[scale_bl as usize] <= (KGP_M_MAX_U64 - ac) / scale_bk {
+                            kgp_m_add_affine_fact(idx as i32, 1u64, ac, kgp_m_aff_pi[ai_s])
+                        }
+                    }
+                    ai_s += 1
+                }
             }
         } else if k == IR_STMT_INDEX_SET {
             let dst = mir_st_target(s)
@@ -2410,37 +2905,100 @@ func kgp_m_emit_block(head: u32) {
             let elem_ty = mir_ty_elem(kgp_m_param_ty[pi])
             let elem_sz = kgp_m_param_elem_sz[pi]
             let safe = kgp_m_idx_is_safe(idx_ex, pi)
-            // Fast path when index is in a GPR: zero temp spill!
-            let iloc = if mir_ex_kind(idx_ex) == IR_EXPR_LOCAL {
-                kgp_m_find_loc(mir_ex_lhs(idx_ex))
-            } else {
-                -1
-            }
-            if iloc >= 0 && kgp_m_loc_reg[iloc as usize] >= 0 {
-                let ireg = kgp_m_reg_name(kgp_m_loc_reg[iloc as usize])
-                if !safe {
-                    kgp_m_cmp_slice_len(ireg, pi)
-                    kgp_m_used_oob = true
-                    kgp_str("\tJAE ")
-                    kgp_m_lbl(999998u32)
-                    kgp_b(ASCII_NL)
+            var ireg_id: i32 = -1
+            var disp: i64 = 0i64
+            var const_k: u64 = 0u64
+            let amode = kgp_m_match_idx_addr(idx_ex, elem_sz, &mut ireg_id, &mut disp, &mut const_k)
+            let e_kind = mir_ex_kind(e)
+            // Fast path: constant K, GPR, or safe GPR+K (RMW, imm store, GPR/leaf store).
+            if amode == 1 || amode == 2 || (amode == 3 && safe) {
+                let ireg_s = if amode == 1 {
+                    ""
+                } else {
+                    kgp_m_reg_name(ireg_id)
                 }
-                let vloc = if mir_ex_kind(e) == IR_EXPR_LOCAL {
+                if !safe {
+                    if amode == 1 {
+                        kgp_str("\tCMPQ ")
+                        kgp_m_emit_slice_len_op(pi)
+                        kgp_str(", $")
+                        kgp_num(const_k)
+                        kgp_m_used_oob = true
+                        kgp_str("\n\tJBE ")
+                        kgp_m_lbl(999998u32)
+                        kgp_b(ASCII_NL)
+                    } else {
+                        kgp_m_cmp_slice_len(ireg_s, pi)
+                        kgp_m_used_oob = true
+                        kgp_str("\tJAE ")
+                        kgp_m_lbl(999998u32)
+                        kgp_b(ASCII_NL)
+                    }
+                }
+                // In-place RMW: s[idx] = s[idx] (+|-|&|||^) imm
+                let etk = mir_ty_kind(elem_ty)
+                if e_kind == IR_EXPR_BINOP && mir_ex_ty(e) == elem_ty && (etk == IR_TY_U32 || etk == IR_TY_I32 || etk == IR_TY_U64 || etk == IR_TY_I64) {
+                    let bop = mir_ex_op(e)
+                    let bl = mir_ex_lhs(e)
+                    let br = mir_ex_rhs(e)
+                    if (bop == IR_OP_ADD || bop == IR_OP_SUB || bop == IR_OP_AND || bop == IR_OP_OR || bop == IR_OP_XOR) && mir_ex_kind(bl) == IR_EXPR_INDEX && mir_ex_kind(br) == IR_EXPR_INT {
+                        let bl_base = mir_ex_lhs(bl)
+                        if mir_ex_kind(bl_base) == IR_EXPR_LOCAL {
+                            let bl_sidx = kgp_m_find_loc(mir_ex_lhs(bl_base))
+                            if bl_sidx >= 0 && kgp_m_loc_param_idx[bl_sidx as usize] == (pi as i32) && kgp_m_same_addr_expr(mir_ex_rhs(bl), idx_ex, elem_sz) {
+                                var rv = mir_ex_ival(br)
+                                if mir_ty_repr(mir_ex_ty(br)) != IR_TY_U64 {
+                                    rv = ir_narrow(mir_ex_ty(br), rv)
+                                }
+                                if kgp_m_fits_i32(rv) {
+                                    let breg = kgp_m_slice_ptr_reg(pi, "CX")
+                                    kgp_m_emit_mem_rmw_op(bop, elem_ty)
+                                    kgp_signed(rv)
+                                    kgp_str(", ")
+                                    kgp_m_emit_mem_disp(disp, breg, ireg_s, elem_sz)
+                                    kgp_b(ASCII_NL)
+                                    s = mir_st_next(s)
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                // Immediate store for const/bool/zero RHS fitting i32.
+                if e_kind == IR_EXPR_INT || e_kind == IR_EXPR_BOOL || e_kind == IR_EXPR_ZERO {
+                    var imm: i64 = 0i64
+                    if e_kind == IR_EXPR_INT {
+                        imm = mir_ex_ival(e)
+                        if mir_ty_repr(mir_ex_ty(e)) != IR_TY_U64 {
+                            imm = ir_narrow(mir_ex_ty(e), imm)
+                        }
+                    } else if e_kind == IR_EXPR_BOOL {
+                        imm = mir_ex_ival(e)
+                    }
+                    if kgp_m_fits_i32(imm) {
+                        let breg = kgp_m_slice_ptr_reg(pi, "CX")
+                        kgp_m_store_imm_disp(imm, breg, ireg_s, disp, elem_ty, elem_sz)
+                        s = mir_st_next(s)
+                        continue
+                    }
+                }
+                let vloc = if e_kind == IR_EXPR_LOCAL {
                     kgp_m_find_loc(mir_ex_lhs(e))
                 } else {
                     -1
                 }
                 if vloc >= 0 && kgp_m_loc_reg[vloc as usize] >= 0 {
                     let breg = kgp_m_slice_ptr_reg(pi, "CX")
-                    kgp_m_store_elem(kgp_m_reg_name(kgp_m_loc_reg[vloc as usize]), breg, ireg, elem_ty, elem_sz)
+                    kgp_m_store_elem_disp(kgp_m_reg_name(kgp_m_loc_reg[vloc as usize]), breg, ireg_s, disp, elem_ty, elem_sz)
                 } else {
                     kgp_m_emit_expr_to(e, "AX", 0u32)
                     let breg = kgp_m_slice_ptr_reg(pi, "CX")
-                    kgp_m_store_elem("AX", breg, ireg, elem_ty, elem_sz)
+                    kgp_m_store_elem_disp("AX", breg, ireg_s, disp, elem_ty, elem_sz)
                 }
                 s = mir_st_next(s)
                 continue
             }
+            // General index with pure-leaf RHS: keep index in DX, zero temp spill!
             kgp_m_emit_expr_to(idx_ex, "AX", 0u32)
             if !safe {
                 kgp_m_cmp_slice_len("AX", pi)
@@ -2448,6 +3006,14 @@ func kgp_m_emit_block(head: u32) {
                 kgp_str("\tJAE ")
                 kgp_m_lbl(999998u32)
                 kgp_b(ASCII_NL)
+            }
+            if kgp_m_is_pure_leaf(e) {
+                kgp_str("\tMOVQ AX, DX\n")
+                kgp_m_emit_expr_to(e, "AX", 0u32)
+                let breg = kgp_m_slice_ptr_reg(pi, "CX")
+                kgp_m_store_elem("AX", breg, "DX", elem_ty, elem_sz)
+                s = mir_st_next(s)
+                continue
             }
             kgp_m_save_tmp("AX", 0u32)
             kgp_m_emit_expr_to(e, "AX", 1u32)
@@ -2457,7 +3023,7 @@ func kgp_m_emit_block(head: u32) {
         } else if k == IR_STMT_IF {
             let l_else = kgp_m_next_lbl()
             let has_else = mir_st_else(s) < mir_st_count()
-            let then_returns = kgp_m_block_ends_return(mir_st_then(s))
+            let then_exits = kgp_m_block_ends_exit(mir_st_then(s), 0u32)
             kgp_m_save_facts()
             kgp_m_emit_branch(e, false, l_else)
             kgp_m_record_cond_fact(e, true)
@@ -2484,8 +3050,8 @@ func kgp_m_emit_block(head: u32) {
                 kgp_str(":\n")
                 kgp_m_last_ax_loc = -1
                 kgp_m_restore_facts(true)
-                if then_returns {
-                    // Guard early-return: negated condition holds for the rest of the block!
+                if then_exits {
+                    // Guard early-return/break/continue: negated condition holds on fallthrough!
                     kgp_m_record_cond_fact(e, false)
                 } else {
                     kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
@@ -2495,8 +3061,8 @@ func kgp_m_emit_block(head: u32) {
             let l_cont = kgp_m_next_lbl()
             let l_end = kgp_m_next_lbl()
             kgp_m_save_facts()
-            // Any outer facts on variables mutated in the loop cannot hold at entry.
-            kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
+            // Preserve loop-invariant static upper bounds; invalidate other facts on mutated locals.
+            kgp_m_clear_modified_keep_bounds(mir_st_then(s))
             kgp_m_loop_cont[kgp_m_loop_depth] = l_cont
             kgp_m_loop_end[kgp_m_loop_depth] = l_end
             kgp_m_loop_depth += 1
@@ -2514,7 +3080,7 @@ func kgp_m_emit_block(head: u32) {
             kgp_m_last_ax_loc = -1
             kgp_m_loop_depth -= 1
             kgp_m_restore_facts(true)
-            kgp_m_clear_modified_in_block(mir_st_then(s), 0u32)
+            kgp_m_clear_modified_keep_bounds(mir_st_then(s))
         } else if k == IR_STMT_RETURN {
             if kgp_m_ret_ty != IR_TY_VOID {
                 let r_loc = if mir_ex_kind(e) == IR_EXPR_LOCAL {
