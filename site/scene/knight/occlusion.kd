@@ -7,11 +7,35 @@ import (
 
 // The generator runs once during site staging. Neither the tree nor the
 // sample set is included in the browser motion kernel or downloaded mesh.
-var bakePoints: [32768]selena.Vec3
+var bakePoints: [maxVertices]selena.Vec3
 
-var bakeNodes: [131072]selena.BVHNode
+var bakeNodes: [maxFaces * 2]selena.BVHNode
 
-var bakeOrder: [65536]u32
+var bakeOrder: [maxFaces]u32
+
+// One sparse row per receiver. Each front-facing hit couples the point
+// to three senders using its barycentric coordinates and sample weight.
+// Only the build process needs this graph. Frame rendering never traces it.
+struct Link {
+    triangle: u32,
+    weight: V,
+}
+
+struct Light {
+    moment: V,
+    mass: f32,
+    gold: f32,
+}
+
+const rays: usize = 32
+
+var links: [maxVertices * rays]Link
+
+var rows: [maxVertices + 1]usize
+
+var even: [maxVertices]Light
+
+var odd: [maxVertices]Light
 
 func wide(v: V) -> selena.Vec3 {
     return selena.Vec3.{ x: v.x as f64, y: v.y as f64, z: v.z as f64 }
@@ -27,6 +51,43 @@ func signedChannel(x: f32) -> u32 {
 func transfer(moment: V, metal: f32) -> u32 {
     let color = (0.5f32 + 7.0f32 * metal) as u32
     return signedChannel(moment.x) + 32 * signedChannel(moment.y) + 1024 * signedChannel(moment.z) + 32768 * color
+}
+
+// Keep angular information even on dark paths. A square-root code gives
+// more precision to the small amounts that reach the third bounce.
+func encode(light: Light, order: f32) -> u32 {
+    if light.mass <= 0.0f32 {
+        return transfer(V.{  }, 0.0f32)
+    }
+    let mean = m.Vec3Scale(light.moment, 1.0f32 / light.mass)
+    let fraction = math.min(1.0f32, light.gold / (order * light.mass))
+    let mass = (0.5f32 + 63.0f32 * math.sqrt(math.min(1.0f32, light.mass))) as u32
+    return transfer(mean, fraction) + 262144 * mass
+}
+
+// Apply exactly one bounce. Read the previous order from a separate
+// buffer so the result doesn't depend on vertex traversal order. Count
+// gold encounters along each path for relighting when the stone changes.
+func propagate(mesh: &Mesh, start: usize, source: []Light, mut target: []mut Light) {
+    for i in start..mesh.vertices {
+        var sum: Light
+        for k in rows[i]..rows[i + 1] {
+            let link = links[k]
+            let weights = [link.weight.x, link.weight.y, link.weight.z]
+            for corner in 0..3 {
+                let index = mesh.i[(link.triangle as usize) + corner] as usize
+                let incoming = source[index]
+                let weight = weights[corner]
+                sum.moment = m.Vec3Add(sum.moment, m.Vec3Scale(incoming.moment, weight))
+                sum.mass += weight * incoming.mass
+                sum.gold += weight * incoming.gold
+                if mesh.v[index].finish == 1.0f32 {
+                    sum.gold += weight * incoming.mass
+                }
+            }
+        }
+        target[i] = sum
+    }
 }
 
 func bakeLight(mesh: &mut Mesh, start: usize, first: usize) -> bool {
@@ -50,28 +111,44 @@ func bakeLight(mesh: &mut Mesh, start: usize, first: usize) -> bool {
     }
     // Reuse a low-discrepancy hemisphere in each local tangent frame.
     // Identical vertices at texture seams therefore get identical light.
-    var directions: [32]selena.Vec3
+    var directions: [rays]selena.Vec3
     for s in 0..directions.len {
         directions[s] = selena.CosineHemisphere(selena.Sample2D(5, s as u32, 0)).direction
     }
     let radius = 0.30
     let bias = 0.00045
     let scale = 1.0f32 / (directions.len as f32)
+    let carving = mesh.v[start].finish < glass
+    // Keep contact shading local. Studio transport spans the diagonal
+    // of the whole mesh, so the plinth can illuminate the underside of
+    // the jaw. Cosine sampling already accounts for projected solid angle.
+    var reach = radius
+    if carving {
+        let root = bakeNodes[0]
+        let x = root.hi.x - root.lo.x
+        let y = root.hi.y - root.lo.y
+        let z = root.hi.z - root.lo.z
+        reach = math.sqrt(x * x + y * y + z * z) + bias
+    }
+    var count: usize
     for i in start..mesh.vertices {
+        rows[i] = count
         let p = points[i]
         let n = wide(mesh.v[i].normal)
         let origin = selena.Vec3.{ x: p.x + bias * n.x, y: p.y + bias * n.y, z: p.z + bias * n.z }
         var shade = 0.0
+        var sky = 1.0f32
         var moment: V
         var metal = 0.0f32
         var coverage = 0.0f32
         for d in directions {
-            let ray = selena.BVHRay.{ origin: origin, direction: selena.LocalToWorld(n, d), tMin: bias, tMax: radius }
+            let ray = selena.BVHRay.{ origin: origin, direction: selena.LocalToWorld(n, d), tMin: bias, tMax: reach }
             let hit = selena.ClosestBVH(points, indices, bakeNodes[..used], bakeOrder[..faces], ray)
             if hit.valid {
+                sky -= scale
                 // Fade continuously so tracing out to a fixed distance
                 // leaves no dark cutoff ring on the shoulder or plinth.
-                let t = hit.t / radius
+                let t = math.min(1.0, hit.t / radius)
                 let weight = 1.0 - t * t * (3.0 - 2.0 * t)
                 shade += weight
                 let j = hit.face * 3
@@ -84,15 +161,27 @@ func bakeLight(mesh: &mut Mesh, start: usize, first: usize) -> bool {
                 // back into the cavity (e.g. intersecting mane locks).
                 let w = wide(normal)
                 if w.x * ray.direction.x + w.y * ray.direction.y + w.z * ray.direction.z < 0.0 {
-                    moment = m.Vec3Add(moment, m.Vec3Scale(normal, weight as f32))
-                    coverage += weight as f32
-                    if (a.finish as u32) % 8 == 1 {
-                        metal += weight as f32
+                    if carving {
+                        let factors = V.{ x: hit.weights.x as f32, y: hit.weights.y as f32, z: hit.weights.z as f32 }
+                        links[count] = Link.{ triangle: (first + j) as u32, weight: m.Vec3Scale(factors, scale) }
+                        count += 1
+                    } else {
+                        moment = m.Vec3Add(moment, m.Vec3Scale(normal, weight as f32))
+                        coverage += weight as f32
+                        if (a.finish as u32) % 8 == 1 {
+                            metal += weight as f32
+                        }
                     }
                 }
             }
         }
-        mesh.v[i].transfer = transfer(m.Vec3Scale(moment, scale), metal / math.max(coverage, 0.00001f32))
+        if carving {
+            // Only unoccluded directions admit light from the studio.
+            // The unblocked mass plus the row sum cannot exceed one.
+            even[i] = Light.{ moment: m.Vec3Scale(mesh.v[i].normal, sky), mass: sky }
+        } else {
+            mesh.v[i].transfer = transfer(m.Vec3Scale(moment, scale), metal / math.max(coverage, 0.00001f32))
+        }
         mesh.v[i].visibility *= (1.0 - 0.90 * shade / (directions.len as f64)) as f32
         // Trace toward the opposite wall. An open silhouette has no
         // reliable exit, so use the opaque limit rather than leaking light.
@@ -105,6 +194,19 @@ func bakeLight(mesh: &mut Mesh, start: usize, first: usize) -> bool {
             } else {
                 1.0f32
             }
+        }
+    }
+    if carving {
+        rows[mesh.vertices] = count
+        propagate(mesh, start, even[..], odd[..])
+        for i in start..mesh.vertices {
+            mesh.v[i].transfer = encode(odd[i], 1.0f32)
+        }
+        propagate(mesh, start, odd[..], even[..])
+        propagate(mesh, start, even[..], odd[..])
+        for i in start..mesh.vertices {
+            mesh.v[i].second = encode(even[i], 2.0f32)
+            mesh.v[i].third = encode(odd[i], 3.0f32)
         }
     }
     return true
