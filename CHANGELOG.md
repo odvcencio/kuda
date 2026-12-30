@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A program can have 2,097,152 tokens and 12,582,912 bytes of source. The limits were 1,048,576 tokens and 6,291,456 bytes. The compiler's own source had reached 1,013,270 tokens for Linux and 1,041,617 for macOS, and 5,551,688 bytes: 6,955 more tokens would have stopped the macOS build of the compiler with `compiler capacity: more than 1048576 tokens`. The compiler now reserves 1,004 MB of address space at each start, 82 MB more. A check of a file with one function uses 18 MB instead of 16 MB, and a build of the compiler itself 223 MB as before.
+  - A build that is refused for the size of its source names the limit before the file: `compiler capacity: more than 12582912 bytes of source in all packages`. `kuda check` did; `kuda build` printed only `source size limit`.
+  - `scripts/test_kudac_capacity.kd` builds and runs a program above each former limit, and expects the refusal above each new one.
 - `kuda targets` and `kuda help build` say what each platform has today. `kuda targets` said that Linux/arm64 has no `--seal`, which it has, and it did not name `--pprof` and `--io=uring`, which only Linux/amd64 has. `kuda help build` named three of the six platforms; it points to `kuda targets` now.
 - `kuda lsp` and `kuda mcp` report the version of `kuda version` in their greeting. They said `0.9.0-dev`. `scripts/test_kudac_tools.kd` compares the four places, so a release cannot miss one again.
 - `scripts/run_suites.kd` and the release package run 23 more test scripts, 72 suites in all. No list named them, so nothing ran them, and three had gone wrong unseen:
