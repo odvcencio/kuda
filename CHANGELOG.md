@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SignDeterministic` and `PublicKey` of `std.ec` leave no copy of the private key, of the nonce or of a value that gives one of them on the stack. Before, the inverse of the nonce stayed there after each signature, and with the signature and the hash it gives the private key. In a program built with `--direct` the key and the nonce stayed there too. Reading them took another fault, one that shows old stack memory.
+  - Both functions now write zeros over the 8 KiB of stack below them before they return, so they need about 8.4 KB of stack. `SignDeterministic` needed 1,952 bytes in a default build. A program that limits the stack of a caller to less, for example with `@realtime(max_stack = 4KiB)`, stops with `KD8003`.
+  - They do not clear the key in the memory of the caller, the registers of the processor or the stacks of other threads.
+  - `scripts/test_std_ec.kd` reads the stack after a signature and after a public key, and looks for five secret values.
 - `@constant_time` checks the statement that follows a `var` or `let` without a first value. The check skipped the first token of the next line, so `var x: u64` followed by `if secret != 0 { ... }` built without `KD4401`.
 - Mutual TLS on the server side of `std.tls`:
   - A client that the server refuses can read why. `AcceptMtls` and `AcceptMtlsComplete` sent the alert under the handshake key, when the client already expected the application key, so every client reported a record that does not decrypt. For a certificate of an unknown authority, `openssl s_client` now reports `tlsv1 alert unknown ca`, and the `Read` of a Kuda client gives `TlsErr.Alert(48)`. A client that writes before it reads can still miss the alert when the server closes the socket at once; `docs/PACKAGES_AND_STDLIB.md` says how a server avoids that.
