@@ -1,6 +1,9 @@
 pkg knight
 
-import std.selena
+import (
+    std.math3d as m
+    std.selena
+)
 
 // The generator runs once during site staging. Neither the tree nor the
 // sample set is included in the browser motion kernel or downloaded mesh.
@@ -14,16 +17,33 @@ func wide(v: V) -> selena.Vec3 {
     return selena.Vec3.{ x: v.x as f64, y: v.y as f64, z: v.z as f64 }
 }
 
-func bakeOcclusion(mesh: &mut Mesh) -> bool {
-    guard !mesh.invalid && mesh.vertices > 0 && mesh.vertices <= mesh.v.len && mesh.vertices <= bakePoints.len && mesh.indices > 0 && mesh.indices <= mesh.i.len && mesh.indices % 3 == 0 && mesh.indices / 3 <= bakeOrder.len else {
+// Cosine-weighted first moment of neighboring surface normals. The
+// shader rotates the moment with the sculpture and projects the live
+// key light onto it. Preserve zero exactly in each five-bit channel.
+func signedChannel(x: f32) -> u32 {
+    return (15.5f32 + 15.0f32 * math.max(-1.0f32, math.min(1.0f32, x))) as u32
+}
+
+func transfer(moment: V, metal: f32) -> u32 {
+    let color = (0.5f32 + 7.0f32 * metal) as u32
+    return signedChannel(moment.x) + 32 * signedChannel(moment.y) + 1024 * signedChannel(moment.z) + 32768 * color
+}
+
+func bakeLight(mesh: &mut Mesh, start: usize, first: usize) -> bool {
+    guard !mesh.invalid && mesh.vertices > start && mesh.vertices <= mesh.v.len && mesh.vertices <= bakePoints.len && mesh.indices > first && mesh.indices <= mesh.i.len && first % 3 == 0 && mesh.indices % 3 == 0 && mesh.indices / 3 <= bakeOrder.len else {
         return false
     }
-    for i in 0..mesh.vertices {
+    for index in mesh.i[first..mesh.indices] {
+        if (index as usize) < start {
+            return false
+        }
+    }
+    for i in start..mesh.vertices {
         bakePoints[i] = wide(mesh.v[i].position)
     }
     let points = bakePoints[..mesh.vertices]
-    let indices = mesh.i[..mesh.indices]
-    let faces = mesh.indices / 3
+    let indices = mesh.i[first..mesh.indices]
+    let faces = indices.len / 3
     let used = selena.BuildBVH(points, indices, bakeNodes[..], bakeOrder[..faces])
     guard used > 0 else {
         return false
@@ -36,11 +56,15 @@ func bakeOcclusion(mesh: &mut Mesh) -> bool {
     }
     let radius = 0.30
     let bias = 0.00045
-    for i in 0..mesh.vertices {
+    let scale = 1.0f32 / (directions.len as f32)
+    for i in start..mesh.vertices {
         let p = points[i]
         let n = wide(mesh.v[i].normal)
         let origin = selena.Vec3.{ x: p.x + bias * n.x, y: p.y + bias * n.y, z: p.z + bias * n.z }
         var shade = 0.0
+        var moment: V
+        var metal = 0.0f32
+        var coverage = 0.0f32
         for d in directions {
             let ray = selena.BVHRay.{ origin: origin, direction: selena.LocalToWorld(n, d), tMin: bias, tMax: radius }
             let hit = selena.ClosestBVH(points, indices, bakeNodes[..used], bakeOrder[..faces], ray)
@@ -48,10 +72,40 @@ func bakeOcclusion(mesh: &mut Mesh) -> bool {
                 // Fade continuously so tracing out to a fixed distance
                 // leaves no dark cutoff ring on the shoulder or plinth.
                 let t = hit.t / radius
-                shade += 1.0 - t * t * (3.0 - 2.0 * t)
+                let weight = 1.0 - t * t * (3.0 - 2.0 * t)
+                shade += weight
+                let j = hit.face * 3
+                let a = mesh.v[indices[j] as usize]
+                let b = mesh.v[indices[j + 1] as usize]
+                let c = mesh.v[indices[j + 2] as usize]
+                let ab = m.Vec3Add(m.Vec3Scale(a.normal, hit.weights.x as f32), m.Vec3Scale(b.normal, hit.weights.y as f32))
+                let normal = m.Vec3Norm(m.Vec3Add(ab, m.Vec3Scale(c.normal, hit.weights.z as f32)))
+                // A backface can occlude a ray without reflecting light
+                // back into the cavity (e.g. intersecting mane locks).
+                let w = wide(normal)
+                if w.x * ray.direction.x + w.y * ray.direction.y + w.z * ray.direction.z < 0.0 {
+                    moment = m.Vec3Add(moment, m.Vec3Scale(normal, weight as f32))
+                    coverage += weight as f32
+                    if (a.finish as u32) % 8 == 1 {
+                        metal += weight as f32
+                    }
+                }
             }
         }
+        mesh.v[i].transfer = transfer(m.Vec3Scale(moment, scale), metal / math.max(coverage, 0.00001f32))
         mesh.v[i].visibility *= (1.0 - 0.90 * shade / (directions.len as f64)) as f32
+        // Trace toward the opposite wall. An open silhouette has no
+        // reliable exit, so use the opaque limit rather than leaking light.
+        if mesh.v[i].finish == 0.0f32 {
+            let inward = selena.Vec3.{ x: -n.x, y: -n.y, z: -n.z }
+            let probe = selena.BVHRay.{ origin: p, direction: inward, tMin: bias, tMax: 1.0 }
+            let exit = selena.ClosestBVH(points, indices, bakeNodes[..used], bakeOrder[..faces], probe)
+            mesh.v[i].extent = if exit.valid {
+                exit.t as f32
+            } else {
+                1.0f32
+            }
+        }
     }
     return true
 }
