@@ -28,7 +28,7 @@ Status 1 means rejection. Status 2 means a usage error, an I/O failure or exhaus
 - Use `dist/lrat --binary dist/four.cnf < proof.blrat` for [CaDiCaL's binary LRAT encoding](https://github.com/arminbiere/cadical/blob/master/src/lrattracer.cpp). Addition records start with `a` and an ID. Deletion records start with `d`. Numbers use base 128 with the sign in the low bit.
 - This example accepts a strict subset. Each clause can mention a variable only once. Addition IDs must increase, references must be live, and each propagation chain must stop at its first conflict. The final step must derive the empty clause. There is no DRAT conversion or proof search.
 
-The checker uses a 64 KiB read buffer and fixed tables for up to 1,048,575 variables, 262,144 live clauses and 4,194,304 live literals. IDs can reach 2⁶³ − 1. The length of a proof can exceed the size of the tables when it deletes clauses. The tables reserve about 52 MiB of address space independently of executable size. They do not impose a time limit.
+The checker uses a 64 KiB read buffer and fixed tables for up to 1,048,575 variables, 262,144 live clauses and 4,194,304 live literals. IDs can reach 2⁶³ − 1. The length of a proof can exceed the size of the tables when it deletes clauses. Clauses use blocks of eight literals. Only the last partial block needs unused slots. The tables reserve about 50 MiB of address space independently of executable size. They do not impose a time limit.
 
 ## What the receipt covers
 
@@ -55,8 +55,10 @@ Generate the binary proof once and time just the checker. Use the `four.cnf` fro
 
 ```sh
 dist/kuda run scripts/test_lrat.kd -- --emit-proof > dist/reuse.blrat
-wc -c dist/reuse.blrat
+dist/kuda run scripts/test_lrat.kd -- --emit-rup > dist/units.blrat
+wc -c dist/reuse.blrat dist/units.blrat
 /usr/bin/time -f '%e s, %M KiB peak RSS' dist/lrat --binary dist/four.cnf < dist/reuse.blrat
+/usr/bin/time -f '%e s, %M KiB peak RSS' dist/lrat --binary dist/four.cnf < dist/units.blrat
 ```
 
-The 7,061,443-byte proof adds and deletes 262,145 clauses before the final two steps. No live clause contains the opposite of a temporary clause's pivot. This stresses decoding and storage reuse with a tiny live set. Solver proofs with long propagation chains or many live clauses can have very different costs.
+Each proof adds and deletes 262,145 clauses before the final two steps. The 7,061,443-byte stream uses 16-literal clauses. No live clause contains the opposite of a temporary clause's pivot. The 3,653,558-byte stream uses unit clauses and requires two propagation hints for each addition. Both keep few clauses live. Solver proofs with long propagation chains or many live clauses can have very different costs.

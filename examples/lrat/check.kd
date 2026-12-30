@@ -5,6 +5,8 @@ pkg main
 const (
     MaxVar: usize = 1048575
     BucketCount: usize = 262144
+    MaxLiterals: usize = 4194304
+    BlockSize: usize = 8
 )
 
 struct Clause {
@@ -13,8 +15,9 @@ struct Clause {
     next: u32,
 }
 
-struct Word {
-    lit: u32,
+struct Block {
+    literals: [BlockSize]u32,
+    used: u32,
     next: u32,
 }
 
@@ -22,15 +25,19 @@ var buckets: [BucketCount]u32
 
 var clauses: [262145]Clause
 
-var words: [4194305]Word
+// At most one partial block per live clause, plus a sentinel. The live
+// literal limit stays independent of how much space is in partial blocks.
+var blocks: [MaxLiterals / BlockSize + 262145]Block
+
+var liveLiterals: usize
 
 var freshClause: usize = 1
 
-var freshWord: usize = 1
+var freshBlock: usize = 1
 
 var freeClause: u32
 
-var freeWord: u32
+var freeBlock: u32
 
 // A literal is twice its variable number plus its sign bit. Its complement
 // differs in just that bit. Each clause mentions each variable at most once.
@@ -72,11 +79,15 @@ func forget(id: u64) -> bool {
     }
     var p = clauses[slot].first
     while p != 0 {
-        let w = words[p]
-        occurrences[w.lit] -= 1
-        words[p].next = freeWord
-        freeWord = p
-        p = w.next
+        let used = blocks[p].used as usize
+        for i in 0..used {
+            occurrences[blocks[p].literals[i]] -= 1
+        }
+        liveLiterals -= used
+        let next = blocks[p].next
+        blocks[p].next = freeBlock
+        freeBlock = p
+        p = next
     }
     clauses[slot].next = freeClause
     freeClause = slot
@@ -86,6 +97,9 @@ func forget(id: u64) -> bool {
 // The first n trail entries are the proposed clause. Publish it only after
 // checking its hints, so a proof cannot cite the clause being added.
 func insert(id: u64, n: usize) -> bool {
+    guard n <= MaxLiterals - liveLiterals else {
+        return false
+    }
     var slot = freeClause
     if slot == 0 {
         guard freshClause < clauses.len else {
@@ -97,22 +111,30 @@ func insert(id: u64, n: usize) -> bool {
         freeClause = clauses[slot].next
     }
     var head: u32
-    for i in 0..n {
-        var p = freeWord
+    var start: usize
+    while start < n {
+        var p = freeBlock
         if p == 0 {
-            guard freshWord < words.len else {
+            guard freshBlock < blocks.len else {
                 return false
             }
-            p = freshWord as u32
-            freshWord += 1
+            p = freshBlock as u32
+            freshBlock += 1
         } else {
-            freeWord = words[p].next
+            freeBlock = blocks[p].next
         }
-        let lit = trail[i]
-        occurrences[lit] += 1
-        words[p] = Word.{ lit: lit, next: head }
+        let used = min(BlockSize, n - start)
+        for i in 0..used {
+            let lit = trail[start + i]
+            occurrences[lit] += 1
+            blocks[p].literals[i] = lit
+        }
+        blocks[p].used = used as u32
+        blocks[p].next = head
         head = p
+        start += used
     }
+    liveLiterals += n
     let b = bucket(id)
     clauses[slot] = Clause.{ id: id, first: head, next: buckets[b] }
     buckets[b] = slot
@@ -149,15 +171,17 @@ func propagate(id: u64) -> Result {
     var unit: u32
     var p = clauses[slot].first
     while p != 0 {
-        let w = words[p]
-        p = w.next
-        if falsified[w.lit] {
-            continue
+        for i in 0..blocks[p].used {
+            let lit = blocks[p].literals[i]
+            if falsified[lit] {
+                continue
+            }
+            guard unit == 0 && !falsified[lit ^ 1] else {
+                return Result.Invalid
+            }
+            unit = lit
         }
-        guard unit == 0 && !falsified[w.lit ^ 1] else {
-            return Result.Invalid
-        }
-        unit = w.lit
+        p = blocks[p].next
     }
     if unit == 0 {
         return Result.Conflict
@@ -179,15 +203,17 @@ func candidate(id: u64, opposite: u32) -> Result {
     var result = Result.Continue
     var p = clauses[slot].first
     while p != 0 {
-        let w = words[p]
-        p = w.next
-        if w.lit == opposite {
-            found = true
-        } else if falsified[w.lit ^ 1] {
-            result = Result.Conflict
-        } else if !falsified[w.lit] {
-            setFalse(w.lit)
+        for i in 0..blocks[p].used {
+            let lit = blocks[p].literals[i]
+            if lit == opposite {
+                found = true
+            } else if falsified[lit ^ 1] {
+                result = Result.Conflict
+            } else if !falsified[lit] {
+                setFalse(lit)
+            }
         }
+        p = blocks[p].next
     }
     guard found else {
         return Result.Invalid
