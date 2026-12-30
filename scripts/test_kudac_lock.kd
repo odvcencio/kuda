@@ -247,30 +247,217 @@ func testAuditMutableRefAndSemver() uses /fs:rw, /proc:exec, /io/stdout:wo {
     report("audit accepts semver tag pin", tRc == 0 && str.contains(tOut, "pin=tag"), tOut)
 }
 
-// A build that names a _test.kd file is a build, so the lock covers the file.
-// The lock lists no _test.kd file, so the build stops before and after the
-// file changes. `kuda test` reads the same file without the lock.
+// The command ends with status 0.
+func accepts(name: str, dir: str, args: []str) uses /proc:exec, /io/stdout:wo {
+    let rc = kudaIn(dir, args)
+    report(name, rc == 0, text())
+}
+
+// The command fails and prints code.
+func refuses(name: str, dir: str, args: []str, code: str) uses /proc:exec, /io/stdout:wo {
+    let rc = kudaIn(dir, args)
+    let out = text()
+    report(name, rc != 0 && str.contains(out, code), out)
+}
+
+func program(line: str) -> str {
+    return cat("pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"", cat(line, "\")\n    return 0\n}\n"))
+}
+
+func manifest(name: str) -> str {
+    return cat("[package]\nname = \"", cat(name, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[capabilities]\nallow = [\"/io/stdout:wo\"]\n"))
+}
+
+// The place of part in data, or the length of data without one.
+func find(data: str, part: str) -> usize {
+    let at = str.index_of(data, part)
+    if at < 0 {
+        return data.len
+    }
+    return at as usize
+}
+
+// The text with new in the place of the first old.
+func replaced(data: str, old: str, new: str) -> str {
+    let at = find(data, old)
+    assert(at < data.len)
+    return cat(str.slice(data, 0, at), cat(new, str.slice(data, at + old.len, data.len)))
+}
+
+// The lock lists the _test.kd files in a table of their own. A build, run or
+// check that names one compares it with this table. `kuda test` does not.
 func testLockTestFiles() uses /fs:rw, /proc:exec, /io/stdout:wo {
     let app = pjoin(folder, "named")
+    let helper = pjoin(app, "helper_test.kd")
     assert(fs.mkdir_all(app).err == 0)
-    save(pjoin(app, "kuda.toml"), "[package]\nname = \"named\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[capabilities]\nallow = [\"/io/stdout:wo\"]\n")
+    save(pjoin(app, "kuda.toml"), manifest("named"))
     save(pjoin(app, "main.kd"), "pkg main\nfunc Double(x: i32) -> i32 {\n    return x * 2\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"{}\", Answer())\n    return 0\n}\n")
-    save(pjoin(app, "helper_test.kd"), "pkg main\nfunc Answer() -> i32 {\n    return 1\n}\ntest \"double\" {\n    assert(Double(2) == 4)\n}\n")
+    let one = "pkg main\nfunc Answer() -> i32 {\n    return 1\n}\ntest \"double\" {\n    assert(Double(2) == 4)\n}\n"
+    save(helper, one)
     let lockArgs: [1]str = ["lock"]
-    report("kuda lock writes a lock beside a _test.kd file", kudaIn(app, lockArgs) == 0, text())
+    let verifyArgs: [2]str = ["lock", "--verify"]
+    let auditArgs: [1]str = ["audit"]
+    accepts("kuda lock writes a lock beside a _test.kd file", app, lockArgs)
+    let lock = readAll(pjoin(app, "kuda.lock"))
+    report("the lock has the SHA-256 of the _test.kd file in [package.tests]", lock.ends_with("\n\n[package.tests]\n\"helper_test.kd\" = \"6d5199ba8a9e8fb06addf394ddecf901906df6d1cb2c2598b5055777c042480e\"\n"), lock)
     let buildArgs: [5]str = ["build", "-o", "program", "main.kd", "helper_test.kd"]
-    let first = kudaIn(app, buildArgs)
-    let firstOut = text()
-    report("a build that names a _test.kd file stops with KD5010", first != 0 && str.contains(firstOut, "KD5010"), firstOut)
-    save(pjoin(app, "helper_test.kd"), "pkg main\nfunc Answer() -> i32 {\n    return 2\n}\ntest \"double\" {\n    assert(Double(3) == 6)\n}\n")
-    let second = kudaIn(app, buildArgs)
-    let secondOut = text()
-    report("a build that names a changed _test.kd file stops with KD5010", second != 0 && str.contains(secondOut, "KD5010"), secondOut)
+    accepts("a build that names a listed _test.kd file works", app, buildArgs)
+    let noArgs: []str = []
+    let ran = run(pjoin(app, "program"), noArgs)
+    report("the program has the text of the _test.kd file", ran == 0 && text() == "1\n", text())
+    fs.unlink(pjoin(app, "program"))
+    accepts("the lock is the same as before the build", app, verifyArgs)
+    save(helper, "pkg main\nfunc Answer() -> i32 {\n    return 2\n}\ntest \"double\" {\n    assert(Double(3) == 6)\n}\n")
+    refuses("a build that names a changed _test.kd file stops with KD5010", app, buildArgs, "KD5010")
+    report("the refusal names the changed file and no other place", str.contains(text(), "locked source: ") && str.contains(text(), "helper_test.kd") && !str.contains(text(), "near '"), text())
     report("the refused build writes no program", !fs.exists(pjoin(app, "program")), "")
+    refuses("lock --verify reports a changed _test.kd file", app, verifyArgs, "KD5010")
+    refuses("audit reports a changed _test.kd file", app, auditArgs, "KD5010")
     let testArgs: [2]str = ["test", "."]
-    let fourth = kudaIn(app, testArgs)
-    let fourthOut = text()
-    report("kuda test reads the changed _test.kd file", fourth == 0 && str.contains(fourthOut, "passed=1"), fourthOut)
+    let tested = kudaIn(app, testArgs)
+    report("kuda test reads the changed _test.kd file", tested == 0 && str.contains(text(), "passed=1"), text())
+    save(helper, one)
+    accepts("lock --verify passes with the first text of the _test.kd file", app, verifyArgs)
+    accepts("a build with the first text of the _test.kd file works", app, buildArgs)
+    fs.unlink(pjoin(app, "program"))
+    save(pjoin(app, "more_test.kd"), "pkg main\nfunc More() -> i32 {\n    return 3\n}\ntest \"more\" {\n    assert(More() == 3)\n}\n")
+    let moreArgs: [6]str = ["build", "-o", "program", "main.kd", "helper_test.kd", "more_test.kd"]
+    refuses("a build that names a _test.kd file added after the lock stops with KD5010", app, moreArgs, "KD5010")
+    report("the refusal names the added file", str.contains(text(), "more_test.kd") && !str.contains(text(), "near '"), text())
+    refuses("lock --verify reports an added _test.kd file", app, verifyArgs, "KD5010")
+    let both = kudaIn(app, testArgs)
+    report("kuda test reads the added _test.kd file", both == 0 && str.contains(text(), "passed=2"), text())
+    fs.unlink(pjoin(app, "more_test.kd"))
+    fs.unlink(helper)
+    refuses("lock --verify reports a removed _test.kd file", app, verifyArgs, "KD5010")
+}
+
+// A folder of test programs, each with pkg main, beside main.kd or beside src/.
+func testLockTestPrograms(name: str, sources: str) uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, name)
+    let one = pjoin(app, "tests/one_test.kd")
+    assert(fs.mkdir_all(pjoin(app, "tests")).err == 0)
+    assert(fs.mkdir_all(pjoin(app, sources)).err == 0)
+    save(pjoin(app, "kuda.toml"), manifest(name))
+    save(pjoin(app, pjoin(sources, "main.kd")), program("main"))
+    save(one, program("one"))
+    save(pjoin(app, "tests/two_test.kd"), program("two"))
+    save(pjoin(app, "tests/exec_test.kd"), "pkg main\nfunc main() -> i32 uses /proc:exec {\n    return 0\n}\n")
+    let label = cat(name, ": ")
+    let lockArgs: [1]str = ["lock"]
+    let verifyArgs: [2]str = ["lock", "--verify"]
+    let auditArgs: [1]str = ["audit"]
+    accepts(cat(label, "kuda lock at the root of the project"), app, lockArgs)
+    let lock = readAll(pjoin(app, "kuda.lock"))
+    let first = find(lock, "\n[package.tests]\n\"tests/exec_test.kd\" = \"")
+    let second = find(lock, "\"\n\"tests/one_test.kd\" = \"")
+    let third = find(lock, "\"\n\"tests/two_test.kd\" = \"")
+    report(cat(label, "the lock lists the files of tests/ in the order of their names"), first < second && second < third && third < lock.len, lock)
+    report(cat(label, "the capability list of the lock leaves out the test programs"), str.contains(lock, "\nuses = [\"/io/stdout:wo\"]\n"), lock)
+    accepts(cat(label, "audit passes"), app, auditArgs)
+    // Programs go outside the project, whose tree the lock covers.
+    let oneArgs: [4]str = ["build", "-o", cat(app, ".one"), "tests/one_test.kd"]
+    let twoArgs: [4]str = ["build", "-o", cat(app, ".two"), "tests/two_test.kd"]
+    let execArgs: [4]str = ["build", "-o", cat(app, ".exec"), "tests/exec_test.kd"]
+    let mainArgs: [4]str = ["build", "-o", cat(app, ".main"), sources]
+    let runArgs: [2]str = ["run", "tests/one_test.kd"]
+    let checkArgs: [2]str = ["check", "tests/one_test.kd"]
+    let noArgs: []str = []
+    accepts(cat(label, "build of a test program"), app, oneArgs)
+    let ran = run(cat(app, ".one"), noArgs)
+    report(cat(label, "the built test program runs"), ran == 0 && text() == "one\n", text())
+    let direct = kudaIn(app, runArgs)
+    report(cat(label, "run of a test program"), direct == 0 && text() == "one\n", text())
+    accepts(cat(label, "check of a test program"), app, checkArgs)
+    refuses(cat(label, "a test program obeys the capability list of kuda.toml"), app, execArgs, "KD4202")
+    save(one, program("changed"))
+    refuses(cat(label, "build of a changed test program"), app, oneArgs, "KD5010")
+    refuses(cat(label, "run of a changed test program"), app, runArgs, "KD5010")
+    refuses(cat(label, "check of a changed test program"), app, checkArgs, "KD5010")
+    refuses(cat(label, "lock --verify after a test program changed"), app, verifyArgs, "KD5010")
+    accepts(cat(label, "the other test program still builds"), app, twoArgs)
+    accepts(cat(label, "the program of the project still builds"), app, mainArgs)
+    fs.unlink(one)
+    accepts(cat(label, "the program of the project builds after a test was removed"), app, mainArgs)
+    // A lock without the table has the form that v0.20.0 writes.
+    save(one, program("one"))
+    save(pjoin(app, "kuda.lock"), str.slice(lock, 0, first))
+    accepts(cat(label, "lock --verify of a lock without the table"), app, verifyArgs)
+    accepts(cat(label, "audit of a lock without the table"), app, auditArgs)
+    accepts(cat(label, "the program of the project builds with a lock without the table"), app, mainArgs)
+    refuses(cat(label, "a test program does not build with a lock without the table"), app, oneArgs, "KD5010")
+    save(one, program("changed"))
+    refuses(cat(label, "lock --verify of a lock without the table after a test program changed"), app, verifyArgs, "KD5010")
+}
+
+// A project of test programs only, and the tests of a dependency.
+func testLockTestOwners() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "only")
+    assert(fs.mkdir_all(pjoin(app, "tests")).err == 0)
+    save(pjoin(app, "kuda.toml"), manifest("only"))
+    save(pjoin(app, "tests/one_test.kd"), program("one"))
+    let lockArgs: [1]str = ["lock"]
+    let oneArgs: [4]str = ["build", "-o", cat(app, ".one"), "tests/one_test.kd"]
+    accepts("kuda lock of a project with test programs only", app, lockArgs)
+    accepts("build of a test program in a project without other sources", app, oneArgs)
+    save(pjoin(app, "tests/one_test.kd"), program("changed"))
+    refuses("build of a changed test program in a project without other sources", app, oneArgs, "KD5010")
+    let user = pjoin(folder, "user")
+    let dep = pjoin(user, "dep")
+    assert(fs.mkdir_all(dep).err == 0)
+    save(pjoin(user, "kuda.toml"), "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"dep\" }\n")
+    save(pjoin(user, "main_test.kd"), "pkg main\nimport dep\nfunc main() -> i32 {\n    return dep.Zero()\n}\n")
+    save(pjoin(user, "main.kd"), "pkg main\nimport dep\nfunc main() -> i32 {\n    return dep.Zero()\n}\n")
+    save(pjoin(dep, "kuda.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    save(pjoin(dep, "lib.kd"), "pkg dep\nfunc Zero() -> i32 {\n    return 0\n}\n")
+    save(pjoin(dep, "lib_test.kd"), "pkg dep\ntest \"zero\" {\n    assert(Zero() == 0)\n}\n")
+    // The lock takes a path as written, so this name cannot be in it.
+    save(pjoin(user, "a=b_test.kd"), program("odd"))
+    accepts("kuda lock of a project with a tested dependency", user, lockArgs)
+    let lock = readAll(pjoin(user, "kuda.lock"))
+    report("the lock lists the tests of a dependency", str.contains(lock, "\n[package.tests]\n\"lib_test.kd\" = \""), lock)
+    report("the lock lists no test with '=' in its name", !str.contains(lock, "a=b"), lock)
+    let mainArgs: [4]str = ["build", "-o", cat(user, ".main"), "main.kd"]
+    let testArgs: [4]str = ["build", "-o", cat(user, ".test"), "main_test.kd"]
+    let oddArgs: [4]str = ["build", "-o", cat(user, ".odd"), "a=b_test.kd"]
+    accepts("a program builds beside a test that the lock cannot list", user, mainArgs)
+    refuses("a test that the lock cannot list does not build", user, oddArgs, "KD5010")
+    save(pjoin(dep, "lib_test.kd"), "pkg dep\ntest \"zero\" {\n    assert(Zero() < 1)\n}\n")
+    accepts("a changed test of a dependency stops no build", user, testArgs)
+    save(pjoin(dep, "lib.kd"), "pkg dep\nfunc Zero() -> i32 {\n    return 1\n}\n")
+    refuses("a changed source of a dependency stops the build of a listed test", user, testArgs, "KD5010")
+}
+
+// The table takes digests of _test.kd files only, and one for each file.
+func testLockEditedTests() uses /fs:rw, /proc:exec, /io/stdout:wo {
+    let app = pjoin(folder, "edited")
+    assert(fs.mkdir_all(app).err == 0)
+    save(pjoin(app, "kuda.toml"), manifest("edited"))
+    save(pjoin(app, "main.kd"), program("main"))
+    save(pjoin(app, "a_test.kd"), program("a"))
+    let lockArgs: [1]str = ["lock"]
+    accepts("kuda lock before the edits", app, lockArgs)
+    let lockPath = pjoin(app, "kuda.lock")
+    let lock = readAll(lockPath)
+    let mainArgs: [4]str = ["build", "-o", cat(app, ".main"), "main.kd"]
+    let testArgs: [4]str = ["build", "-o", cat(app, ".test"), "a_test.kd"]
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let row = "[package.tests]\n\"a_test.kd\" = \""
+    save(lockPath, replaced(lock, row, cat("[package.tests]\n\"a_test.kd\" = \"", cat(zeros, "\"\n\"a_test.kd\" = \""))))
+    refuses("a test with two digests does not build", app, testArgs, "KD5010")
+    save(lockPath, cat(lock, cat("\"main.kd\" = \"", cat(zeros, "\"\n"))))
+    refuses("a file that is no test cannot be in the table", app, mainArgs, "KD5010")
+    save(lockPath, replaced(lock, "[package.sources]\n", "[package.tests]\n[package.sources]\n"))
+    refuses("the table cannot come before the sources", app, mainArgs, "KD5010")
+    save(lockPath, replaced(lock, "[package.tests]\n", "[package.tests]\n[package.tests]\n"))
+    refuses("the table cannot come twice", app, mainArgs, "KD5010")
+    let badRows: [5]str = ["\"../a_test.kd\" = \"", "\"/a_test.kd\" = \"", "\"sub//a_test.kd\" = \"", "\"a_test.kd\" = \"g", "\"a_test.kd\" = \"0"]
+    for bad in badRows {
+        save(lockPath, replaced(lock, row, cat("[package.tests]\n", bad)))
+        refuses(cat("the table refuses the row ", bad), app, mainArgs, "KD5010")
+    }
+    save(lockPath, lock)
+    accepts("the lock without edits builds the test", app, testArgs)
 }
 
 func testLockRootGitCommitDrift() uses /fs:rw, /proc:exec, /io/stdout:wo {
@@ -310,6 +497,10 @@ func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo {
     testAuditMutableRefAndSemver()
     testLockTestFiles()
     testLockRootGitCommitDrift()
+    testLockTestPrograms("flat", ".")
+    testLockTestPrograms("layered", "src")
+    testLockTestOwners()
+    testLockEditedTests()
     println("lock/audit: {} passed, {} failed", cases - failed, failed)
     if failed > 0 {
         return 1

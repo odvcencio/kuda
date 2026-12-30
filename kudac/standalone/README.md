@@ -413,7 +413,7 @@ tests=2 passed=1 failed=1
 
 To run the tests of one file of a larger package, pass that file. `kuda test` then reads the other files of the package too: see [Name one file of a package](#name-one-file-of-a-package).
 
-To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. No build ships them, so `kuda.lock` and the capability list in `kuda.toml` do not cover them. This holds for `kuda test` only: a `build` or `run` that names a `*_test.kd` file reads it as source, and in a project with a `kuda.lock` it stops with `KD5010`, because the lock does not list the file. Tests in imported packages do not run.
+To test a package, pass its folder. The command then also reads the `*_test.kd` files, which `build`, `run` and `check` skip. They need the same `pkg` name. `kuda test` compares them neither with `kuda.lock` nor with the capability list in `kuda.toml`. This holds for `kuda test` only: a `build` or `run` that names a `*_test.kd` file reads it as source and [checks both](#build-a-test-program-in-a-project-with-a-lockfile). Tests in imported packages do not run.
 
 `kuda test --list calc.kd` prints the tests of one file and runs nothing. `kuda test --emit-harness calc.kd` prints the source of a program that runs them.
 
@@ -3849,7 +3849,12 @@ The compiler does not enforce every policy that a workspace can declare.
 
 ### Write and check a lockfile
 
-`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. `[package.sources]` lists each `.kd` and `.kdm` file of the package, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package. The list leaves out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache` and `dist`:
+`kuda lock` writes `kuda.lock` beside the manifest. The file has the version, the digests and the capabilities of your package and of each dependency, also of a dependency with a path. For each package it lists the SHA-256 digests of the files:
+
+- `[package.sources]` has each `.kd` and `.kdm` file, without the tests. A path starts at `src/` if the package has that folder, and otherwise at the folder of the package.
+- `[package.tests]` has each `*_test.kd` file, also one outside `src/`. A path starts at the folder of the package. A package without such a file has no such table.
+
+Both leave out a folder with a `kuda.toml` of its own and the folders `.git`, `.kuda`, `.k8d`, `.cache`, `.eusocia` and `dist`.
 
 ```text
 $ ./bin/kuda lock app
@@ -3858,7 +3863,7 @@ $ ./bin/kuda lock --verify app
 kuda lock: ok (2 package(s) verified)
 ```
 
-The same sources give the same file. After a source of the dependency changed, the checks fail:
+The same files give the same lock. After a source of the dependency changed, the checks fail:
 
 ```text
 $ ./bin/kuda lock --verify app
@@ -3868,13 +3873,32 @@ kuda lock: KD5010 [app] kuda.lock drift at line 22
 | Command | What it does |
 |---|---|
 | `kuda lock` | Writes the file |
-| `kuda lock --verify` | Compares the file with the sources and writes nothing |
+| `kuda lock --verify` | Compares the file with the sources and the tests and writes nothing |
 | `kuda audit` | The same comparison. It also reports a dependency that needs more than the manifest allows (`KD4202`, `KD4305`, `KD4306`), and a version that is neither a version tag nor a commit, because its content can change (`KD5015`) |
 | `check`, `build` | Refuse a package whose sources do not match an existing file |
 
 `--json` works with `lock` and `audit`. All of them end with status 1 when something does not match, except `build`, which ends with status 2.
 
 `kuda lock` writes version 1 of the format. The compiler also reads version 2, which records capabilities, the four budgets of the package, the exported `@no_panic` functions and the exported `@shareable` types.
+
+### Build a test program in a project with a lockfile
+
+A `*_test.kd` file can be a program of its own, with `pkg main` and a `main`:
+
+```sh
+./bin/kuda lock
+./bin/kuda build -o ./e2e tests/e2e_test.kd
+```
+
+- `build`, `run` and `check` compare the file that you name with `[package.tests]`. They stop with `KD5010` if it changed or is not in the table. Run `kuda lock` again after a change that you want.
+- A changed test that you do not name stops no build. `kuda lock --verify` and `kuda audit` report it.
+- `uses` in the lock leaves out the capabilities of the tests. The program itself can use only what `[capabilities]` in `kuda.toml` allows (`KD4202`).
+
+Some commands do not read the lock, for tests or for any other source: `check` of one file without a `main`, and a build of one file with `--target=wasm32`, `--target=browser` or `--target=gopkg`.
+
+A lock without `[package.tests]`, for example one from v0.20.0, stays valid, but a build that names a `*_test.kd` file stops with `KD5010` until you run `kuda lock`. The other way round does not work: if the lock has the table, `build`, `run`, `check` and `test` of v0.20.0 stop with `KD5010`.
+
+A lock has at most 8,192 files in the tables of all packages together, and at most 1 MiB. `kuda lock` leaves out a test with `"`, `\`, `=` or a control character in its path, so a build that names that file stops with `KD5010`.
 
 ## Build DeltaDB
 

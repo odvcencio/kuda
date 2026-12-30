@@ -140,15 +140,17 @@ The cache is `$KUDA_MOD_CACHE`, or `$XDG_CACHE_HOME/kuda/mod`, or `$HOME/.cache/
 
 ### The lockfile
 
-`kuda lock` writes `kuda.lock` with a digest of each source of your project and its dependencies:
+`kuda lock` writes `kuda.lock` with a digest of each source and each `*_test.kd` file of your project and its dependencies:
 
 ```sh
 kuda lock              # write kuda.lock
-kuda lock --verify     # compare it with the sources
+kuda lock --verify     # compare it with the files
 kuda audit             # the same, and check capabilities and versions
 ```
 
-Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
+Keep the file with your sources. When it is there, `kuda check` and `kuda build` refuse a source that changed (`KD5010`). Run `kuda lock` again after a change that you want.
+
+`kuda test` reads the `*_test.kd` files without the lock, so you can change a test and run it. A `build`, `run` or `check` that names such a file, for example `kuda build -o e2e tests/e2e_test.kd`, compares it with the lock like any other source. v0.20.0 refuses a lock that lists tests, so everyone who builds the project needs a newer compiler. The [compiler manual](../kudac/standalone/README.md#write-and-check-a-lockfile) has the details.
 
 ### Private modules
 
