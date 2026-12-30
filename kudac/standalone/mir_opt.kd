@@ -36,6 +36,8 @@ func mirImprove() {
     mirVerifyAfter("loops")
     mirCombineLE()
     mirVerifyAfter("combine_le")
+    mirCoalesceChecks()
+    mirVerifyAfter("coalesce_checks")
     mirOutlineCold()
     mirVerifyAfter("outline")
 }
@@ -2469,6 +2471,251 @@ func mirCombineLE() {
             break
         }
         mirChanged = prevChanged || didAny
+    }
+}
+
+// --- Same-block contiguous bounds-check coalescing ---
+// Merges same-block MChecks sharing (baseIdx, lenInst, fault) whose covered
+// byte offsets form a contiguous range [minLo..maxHi] (width <= 64, no
+// intervening writes/calls/traps/terminators) into the single wrap-proof
+// guard: a_min < len && (maxHi - minLo) < (len - a_min) (or maxHi < len for
+// constant offsets).
+struct MirChkInfo {
+    inst: usize,
+    base: usize, // 0 for constant index
+    len: usize,
+    fault: usize,
+    lo: usize,
+    hi: usize,
+    isBase: bool, // true for MCheck(a, len), false for MCheck(w, len - a)
+}
+
+func mirParseAddrOff(a: usize, outBase: &mut usize, outOff: &mut usize) -> bool {
+    if insts[a].op == MConst {
+        if (insts[a].n >> 63) != 0 {
+            return false
+        }
+        * outBase = 0
+        * outOff = insts[a].n
+        return true
+    }
+    if insts[a].op == MAdd && mirBytes(insts[a].ty) == 8 {
+        if insts[insts[a].b].op == MConst && insts[insts[a].b].n <= 65535 {
+            *outBase = insts[a].a
+            * outOff = insts[insts[a].b].n
+            return true
+        }
+        if insts[insts[a].a].op == MConst && insts[insts[a].a].n <= 65535 {
+            *outBase = insts[a].b
+            * outOff = insts[insts[a].a].n
+            return true
+        }
+    }
+    * outBase = a
+    * outOff = 0
+    return true
+}
+
+func mirParseCheck(chk: usize, out: &mut MirChkInfo) -> bool {
+    if insts[chk].op != MCheck {
+        return false
+    }
+    let a = insts[chk].a
+    let b = insts[chk].b
+    let fault = insts[chk].s
+    if insts[a].op == MConst && insts[b].op == MSub && mirBytes(insts[b].ty) == 8 {
+        let w = insts[a].n
+        if w <= 63 {
+            var base: usize
+            var off: usize
+            if mirParseAddrOff(insts[b].b, &mut base, &mut off) && base != 0 && off <= 65535 {
+                *out = MirChkInfo.{ inst: chk, base: base, len: insts[b].a, fault: fault, lo: off, hi: off + w, isBase: false }
+                return true
+            }
+        }
+    }
+    var base: usize
+    var off: usize
+    if !mirParseAddrOff(a, &mut base, &mut off) {
+        return false
+    }
+    * out = MirChkInfo.{ inst: chk, base: base, len: b, fault: fault, lo: off, hi: off, isBase: true }
+    return true
+}
+
+func mirCoalesceSegment(b: usize, seg: []MirChkInfo, count: usize) {
+    var used: [32]bool
+    for i in 0..count {
+        if used[i] || seg[i].base == 0 {
+            // Constant checks: coalesce sharing (len, fault) to the largest offset.
+            if !used[i] && seg[i].base == 0 {
+                var best = i
+                var nGrp: usize = 1
+                used[i] = true
+                for j in i + 1..count {
+                    if !used[j] && seg[j].base == 0 && seg[j].len == seg[i].len && seg[j].fault == seg[i].fault {
+                        used[j] = true
+                        nGrp += 1
+                        if seg[j].hi > seg[best].hi {
+                            best = j
+                        }
+                    }
+                }
+                if nGrp >= 2 {
+                    let bestInst = seg[best].inst
+                    let bestA = insts[bestInst].a
+                    let bestAt = insts[bestInst].at
+                    insts[seg[i].inst].a = bestA
+                    insts[seg[i].inst].at = bestAt
+                    for j in i + 1..count {
+                        if seg[j].base == 0 && seg[j].len == seg[i].len && seg[j].fault == seg[i].fault {
+                            mirRemove(seg[j].inst)
+                        }
+                    }
+                    mirChanged = true
+                }
+            }
+            continue
+        }
+        var minLo = seg[i].lo
+        var maxHi = seg[i].hi
+        var hasMinBase = seg[i].isBase
+        var minBaseIdx = i
+        var nGrp: usize = 1
+        var grp: [32]usize
+        grp[0] = i
+        used[i] = true
+        for j in i + 1..count {
+            if used[j] || seg[j].base != seg[i].base || seg[j].len != seg[i].len || seg[j].fault != seg[i].fault {
+                continue
+            }
+            if seg[j].lo < minLo {
+                minLo = seg[j].lo
+                hasMinBase = seg[j].isBase
+                minBaseIdx = j
+            } else if seg[j].lo == minLo && seg[j].isBase {
+                hasMinBase = true
+                minBaseIdx = j
+            }
+            if seg[j].hi > maxHi {
+                maxHi = seg[j].hi
+            }
+            grp[nGrp] = j
+            nGrp += 1
+            used[j] = true
+        }
+        if nGrp < 2 || !hasMinBase || maxHi < minLo || maxHi - minLo >= 64 {
+            continue
+        }
+        // Only coalesce when the anchor check (a_min < len) is the earliest check
+        // in the group (so a_min is guaranteed to dominate the rewrite point),
+        // and when every byte in [minLo..maxHi] is covered (exact equivalence).
+        let span = maxHi - minLo
+        if span == 0 {
+            continue
+        }
+        if seg[minBaseIdx].inst != seg[i].inst {
+            continue
+        }
+        var baseMask: usize
+        for g in 0..nGrp {
+            let e = seg[grp[g]]
+            if e.isBase && e.lo >= minLo && e.lo <= maxHi {
+                baseMask |= 1 << (e.lo - minLo)
+            }
+        }
+        var mask: usize
+        for g in 0..nGrp {
+            let e = seg[grp[g]]
+            if e.lo < minLo || e.hi > maxHi {
+                continue
+            }
+            // Only count a remaining-bytes guard MCheck(w, len - a) when a < len
+            // was also explicitly checked at the same offset (rules out wrap).
+            if !e.isBase && (baseMask & (1 << (e.lo - minLo))) == 0 {
+                continue
+            }
+            var k = e.lo - minLo
+            let endK = e.hi - minLo
+            while k <= endK && k < 64 {
+                mask |= 1 << k
+                k += 1
+            }
+        }
+        var wantMask: usize = 0 - 1
+        if span < 63 {
+            wantMask = (1 << (span + 1)) - 1
+        }
+        if mask != wantMask {
+            continue
+        }
+        // Already minimal if exactly 2 checks: MCheck(a_min, len) and MCheck(span, len - a_min).
+        if nGrp == 2 && !seg[grp[1]].isBase && seg[grp[1]].lo == minLo && seg[grp[1]].hi == maxHi {
+            continue
+        }
+        let anchor = seg[i].inst
+        let aMin = insts[anchor].a
+        let lenInst = seg[i].len
+        let fault = seg[i].fault
+        let at = insts[anchor].at
+        let rem = mirNew(MSub, U64)
+        if mirHalted {
+            return
+        }
+        insts[rem].a = lenInst
+        insts[rem].b = aMin
+        mirInsert(b, anchor, rem)
+        let wm = mirNew(MConst, U64)
+        if mirHalted {
+            return
+        }
+        insts[wm].n = span
+        mirInsert(b, rem, wm)
+        let hiChk = mirNew(MCheck, Void)
+        if mirHalted {
+            return
+        }
+        insts[hiChk].a = wm
+        insts[hiChk].b = rem
+        insts[hiChk].s = fault
+        insts[hiChk].at = at
+        mirInsert(b, wm, hiChk)
+        for g in 1..nGrp {
+            mirRemove(seg[grp[g]].inst)
+        }
+        mirChanged = true
+    }
+}
+
+func mirCoalesceChecks() {
+    var seg: [32]MirChkInfo
+    for k in 0..placed {
+        let b = mirOrder[k]
+        var count: usize
+        var cur = blocks[b].first
+        while cur != 0 {
+            let op = insts[cur].op
+            if op == MCheck {
+                var info: MirChkInfo
+                if mirParseCheck(cur, &mut info) {
+                    if count == seg.len {
+                        mirCoalesceSegment(b, seg[..], count)
+                        count = 0
+                    }
+                    seg[count] = info
+                    count += 1
+                }
+            } else if mirWrites(op) || op == MTrap || mirEnds(op) {
+                if count >= 2 {
+                    mirCoalesceSegment(b, seg[..], count)
+                }
+                count = 0
+            }
+            cur = insts[cur].next
+        }
+        if count >= 2 {
+            mirCoalesceSegment(b, seg[..], count)
+        }
     }
 }
 
