@@ -100,6 +100,7 @@ struct Certificate {
     signsCertificates: bool,
     hasPurpose: bool,
     servesTls: bool,
+    authClient: bool,
     constrained: bool,
     unknownCritical: bool,
 }
@@ -281,6 +282,7 @@ const (
     KEY_P256: []u8 = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
     KEY_P384: []u8 = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22"
     OID_SERVER: []u8 = b"\x2b\x06\x01\x05\x05\x07\x03\x01"
+    OID_CLIENT: []u8 = b"\x2b\x06\x01\x05\x05\x07\x03\x02"
     OID_ANY_PURPOSE: []u8 = b"\x55\x1d\x25\x00"
 )
 
@@ -395,6 +397,9 @@ func readPurpose(data: []u8, c: &mut Certificate) -> void ! CertErr {
         let oid = content(&mut s, 0x06)?
         if oid == OID_SERVER || oid == OID_ANY_PURPOSE {
             c.servesTls = true
+        }
+        if oid == OID_CLIENT || oid == OID_ANY_PURPOSE {
+            c.authClient = true
         }
     }
     ended(&s)?
@@ -762,6 +767,7 @@ struct Search {
     roots: []u8,
     now: i64,
     checks: usize,
+    forClient: bool,
     // The first thing that was wrong with an issuer whose name fits.
     why: CertErr,
 }
@@ -798,8 +804,16 @@ func issued(s: &mut Search, issuer: &Certificate, child: &Certificate, below: i6
     if issuer.pathLimit >= 0 && below > issuer.pathLimit {
         fail CertErr.PathLength
     }
-    if issuer.hasPurpose && !issuer.servesTls {
-        fail CertErr.Purpose
+    if issuer.hasPurpose {
+        if s.forClient {
+            if !issuer.authClient {
+                fail CertErr.Purpose
+            }
+        } else {
+            if !issuer.servesTls {
+                fail CertErr.Purpose
+            }
+        }
     }
     inTime(issuer, s.now)?
     if s.checks == MAX_CHECKS {
@@ -885,6 +899,68 @@ func trusted(s: &mut Search, child: &Certificate, below: i64) -> bool {
     return false
 }
 
+func validateLeafKey(key: &PublicKey) -> void ! CertErr {
+    if key.kind == KeyKind.Other {
+        fail CertErr.Algorithm
+    }
+    if key.kind == KeyKind.Rsa {
+        if !rsa.ValidKey(key.modulus, key.exponent) {
+            fail CertErr.Key
+        }
+    } else if key.kind == KeyKind.P256 {
+        if !ec.ValidKey(ec.Curve.P256, key.point) {
+            fail CertErr.Key
+        }
+    } else if key.kind == KeyKind.P384 {
+        if !ec.ValidKey(ec.Curve.P384, key.point) {
+            fail CertErr.Key
+        }
+    } else {
+        fail CertErr.Algorithm
+    }
+}
+
+// SubjectCN returns the first commonName (OID 2.5.4.3) string value from the
+// certificate's DER subject DN, or b"" if absent or malformed.
+func SubjectCN(cert: &Certificate) -> []u8 {
+    var outer = inside(cert.subject)
+    let rdns_res = content(&mut outer, 0x30)
+    if rdns_res.err != 0 || outer.at != outer.data.len {
+        return b""
+    }
+    var rdns = inside(rdns_res.val)
+    while next(&rdns) != 0 {
+        let set_res = content(&mut rdns, 0x31)
+        if set_res.err != 0 {
+            return b""
+        }
+        var set_d = inside(set_res.val)
+        while next(&set_d) != 0 {
+            let atv_res = content(&mut set_d, 0x30)
+            if atv_res.err != 0 {
+                return b""
+            }
+            var atv = inside(atv_res.val)
+            let oid_res = content(&mut atv, 0x06)
+            if oid_res.err != 0 {
+                return b""
+            }
+            let vtag = next(&atv)
+            if vtag == 0 {
+                return b""
+            }
+            let val_res = content(&mut atv, vtag)
+            if val_res.err != 0 {
+                return b""
+            }
+            if oid_res.val == b"\x55\x04\x03" && (vtag == 0x0cu8 || vtag == 0x13u8 || vtag == 0x16u8) {
+                return val_res.val
+            }
+        }
+    }
+    return b""
+}
+
 // Verify checks the certificates that a TLS server sent, its own first, and
 // returns the public key of the server. The chain must end at one of the roots,
 // which are certificates in PEM. `now` is the time in seconds since 1970, and
@@ -914,30 +990,61 @@ func Verify(chain: [][]u8, host: []u8, roots: []u8, now: i64) -> PublicKey ! Cer
     if (leaf.hasUsage && !leaf.signsData) || (leaf.hasPurpose && !leaf.servesTls) {
         fail CertErr.Purpose
     }
-    if leaf.key.kind == KeyKind.Other {
-        fail CertErr.Algorithm
-    }
-    if leaf.key.kind == KeyKind.Rsa {
-        if !rsa.ValidKey(leaf.key.modulus, leaf.key.exponent) {
-            fail CertErr.Key
-        }
-    } else if leaf.key.kind == KeyKind.P256 {
-        if !ec.ValidKey(ec.Curve.P256, leaf.key.point) {
-            fail CertErr.Key
-        }
-    } else if leaf.key.kind == KeyKind.P384 {
-        if !ec.ValidKey(ec.Curve.P384, leaf.key.point) {
-            fail CertErr.Key
-        }
-    } else {
-        fail CertErr.Algorithm
-    }
+    validateLeafKey(&leaf.key)?
     if !trusted(&mut s, &leaf, 0) {
         if s.why == CertErr.UnknownRoot && leaf.issuer == leaf.subject {
             fail CertErr.SelfSigned
         }
         fail s.why
     }
+    return leaf.key
+}
+
+// VerifyClient checks a TLS client certificate chain against `roots` at `now`,
+// enforcing digitalSignature key usage and id-kp-clientAuth EKU when present.
+// On success it copies the leaf subject commonName into `cn_out` (truncated to
+// `cn_out.len`), stores the copied length in `*cn_len_out`, and returns the
+// verified client public key.
+func VerifyClient(chain: [][]u8, roots: []u8, now: i64, mut cn_out: []mut u8, mut cn_len_out: &mut usize) -> PublicKey ! CertErr {
+    *cn_len_out = 0
+    var s: Search
+    s.roots = roots
+    s.now = now
+    s.why = CertErr.UnknownRoot
+    s.forClient = true
+    if chain.len == 0 {
+        fail CertErr.Syntax
+    }
+    if chain.len > MAX_CHAIN {
+        fail CertErr.TooLong
+    }
+    for i in 0..chain.len {
+        s.given[i] = Parse(chain[i])?
+        s.count += 1
+    }
+    let leaf = s.given[0]
+    s.used[0] = true
+    understood(&leaf)?
+    inTime(&leaf, now)?
+    if (leaf.hasUsage && !leaf.signsData) || (leaf.hasPurpose && !leaf.authClient) {
+        fail CertErr.Purpose
+    }
+    validateLeafKey(&leaf.key)?
+    if !trusted(&mut s, &leaf, 0) {
+        if s.why == CertErr.UnknownRoot && leaf.issuer == leaf.subject {
+            fail CertErr.SelfSigned
+        }
+        fail s.why
+    }
+    let cn = SubjectCN(&leaf)
+    var n = cn.len
+    if n > cn_out.len {
+        n = cn_out.len
+    }
+    for i in 0..n {
+        cn_out[i] = cn[i]
+    }
+    *cn_len_out = n
     return leaf.key
 }
 
@@ -1048,6 +1155,182 @@ func derPutTime(mut dst: []mut u8, pos: usize, ts: i64) -> usize ! CertErr {
     return derPutTlv(dst, pos, 0x18u8, buf[0..15])?
 }
 
+// buildCnName encodes SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String cn } } }.
+func buildCnName(cn: []u8, mut out: []mut u8) -> usize ! CertErr {
+    if cn.len == 0 || cn.len > 253 {
+        fail CertErr.Syntax
+    }
+    var attr_body: [280]u8
+    var ap = derPutRaw(attr_body[..], 0, b"\x06\x03\x55\x04\x03")?
+    ap = derPutTlv(attr_body[..], ap, 0x0cu8, cn)?
+    var atv_buf: [288]u8
+    let atv_len = derPutTlv(atv_buf[..], 0, 0x30u8, attr_body[0..ap])?
+    var rdn_buf: [296]u8
+    let rdn_len = derPutTlv(rdn_buf[..], 0, 0x31u8, atv_buf[0..atv_len])?
+    return derPutTlv(out, 0, 0x30u8, rdn_buf[0..rdn_len])?
+}
+
+// AssembleSignedCertP256 wraps a DER tbsCertificate and an ASN.1 DER ECDSA
+// P-256 signature into a complete X.509 v3 DER certificate.
+func AssembleSignedCertP256(tbs: []u8, der_sig: []u8, mut der_out: []mut u8) -> usize ! CertErr {
+    if tbs.len == 0 {
+        fail CertErr.Syntax
+    }
+    if der_sig.len == 0 || der_sig.len > 128 {
+        fail CertErr.BadSignature
+    }
+    var alg_buf: [16]u8
+    let alg_len = derPutTlv(alg_buf[..], 0, 0x30u8, OID_ECDSA_SHA256)?
+    var sig_bits: [129]u8
+    sig_bits[0] = 0u8
+    for i in 0..der_sig.len {
+        sig_bits[1 + i] = der_sig[i]
+    }
+    var outer_body_len = tbs.len + alg_len
+    outer_body_len += 1 + derLenSize(1 + der_sig.len) + 1 + der_sig.len
+    var out_pos = derPutHeader(der_out, 0, 0x30u8, outer_body_len)?
+    out_pos = derPutRaw(der_out, out_pos, tbs)?
+    out_pos = derPutRaw(der_out, out_pos, alg_buf[0..alg_len])?
+    out_pos = derPutTlv(der_out, out_pos, 0x03u8, sig_bits[0..1 + der_sig.len])?
+    return out_pos
+}
+
+// BuildLeafTbsP256 constructs the DER tbsCertificate for a CA-issued X.509 v3
+// P-256 leaf certificate (CA:FALSE, digitalSignature, optional EKU serverAuth /
+// clientAuth, optional SAN dNSName), copies it into `tbs_out`, and writes its
+// SHA-256 digest to `digest32_out[0..32]` for local or keyless CA signing.
+func BuildLeafTbsP256(issuer_cn: []u8, subject_cn: []u8, san_dns: []u8, leaf_pub65: []u8, not_before: i64, not_after: i64, is_server: bool, is_client: bool, mut tbs_out: []mut u8, mut digest32_out: []mut u8) -> usize ! CertErr {
+    if issuer_cn.len == 0 || issuer_cn.len > 253 {
+        fail CertErr.Syntax
+    }
+    if subject_cn.len == 0 || subject_cn.len > 253 {
+        fail CertErr.Syntax
+    }
+    if san_dns.len > 253 {
+        fail CertErr.HostName
+    }
+    if !ec.ValidKey(ec.Curve.P256, leaf_pub65) {
+        fail CertErr.Key
+    }
+    if not_before < 0 || not_after < not_before {
+        fail CertErr.Syntax
+    }
+    if digest32_out.len < 32 {
+        fail CertErr.TooLong
+    }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, leaf_pub65)
+    crypto.Sha256Update(&mut st, subject_cn)
+    var hash_dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut hash_dig)
+    var serial: [16]u8
+    for i in 0..16 {
+        serial[i] = hash_dig.bytes[i]
+    }
+    serial[0] = (serial[0] & 0x7fu8) | 0x01u8
+    var issuer_buf: [304]u8
+    let issuer_len = buildCnName(issuer_cn, issuer_buf[..])?
+    var subject_buf: [304]u8
+    let subject_len = buildCnName(subject_cn, subject_buf[..])?
+    var val_body: [64]u8
+    var vp = derPutTime(val_body[..], 0, not_before)?
+    vp = derPutTime(val_body[..], vp, not_after)?
+    var val_buf: [72]u8
+    let val_len = derPutTlv(val_buf[..], 0, 0x30u8, val_body[0..vp])?
+    var spki_body: [128]u8
+    var sp = derPutTlv(spki_body[..], 0, 0x30u8, KEY_P256)?
+    var spki_bits: [66]u8
+    spki_bits[0] = 0u8
+    for i in 0..65 {
+        spki_bits[1 + i] = leaf_pub65[i]
+    }
+    sp = derPutTlv(spki_body[..], sp, 0x03u8, spki_bits[..])?
+    var spki_buf: [136]u8
+    let spki_len = derPutTlv(spki_buf[..], 0, 0x30u8, spki_body[0..sp])?
+    var ext_list: [448]u8
+    var ep: usize = 0
+    // BasicConstraints: 2.5.29.19, critical=TRUE, CA:FALSE
+    ep = derPutRaw(ext_list[..], ep, b"\x30\x0c\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x02\x30\x00")?
+    // KeyUsage: 2.5.29.15, critical=TRUE, digitalSignature only
+    ep = derPutRaw(ext_list[..], ep, b"\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x07\x80")?
+    // ExtendedKeyUsage: 2.5.29.37, non-critical
+    if is_server || is_client {
+        var eku_oids: [32]u8
+        var eop: usize = 0
+        if is_server {
+            eop = derPutTlv(eku_oids[..], eop, 0x06u8, OID_SERVER)?
+        }
+        if is_client {
+            eop = derPutTlv(eku_oids[..], eop, 0x06u8, OID_CLIENT)?
+        }
+        var eku_val: [40]u8
+        let eku_val_len = derPutTlv(eku_val[..], 0, 0x30u8, eku_oids[0..eop])?
+        var eku_ext_body: [56]u8
+        var ebp = derPutRaw(eku_ext_body[..], 0, b"\x06\x03\x55\x1d\x25")?
+        ebp = derPutTlv(eku_ext_body[..], ebp, 0x04u8, eku_val[0..eku_val_len])?
+        ep = derPutTlv(ext_list[..], ep, 0x30u8, eku_ext_body[0..ebp])?
+    }
+    // SubjectAltName: 2.5.29.17, emitted when san_dns is non-empty
+    if san_dns.len > 0 {
+        var san_seq_body: [264]u8
+        let san_sb_len = derPutTlv(san_seq_body[..], 0, 0x82u8, san_dns)?
+        var san_val: [272]u8
+        let san_val_len = derPutTlv(san_val[..], 0, 0x30u8, san_seq_body[0..san_sb_len])?
+        var san_ext_body: [296]u8
+        var sep = derPutRaw(san_ext_body[..], 0, b"\x06\x03\x55\x1d\x11")?
+        sep = derPutTlv(san_ext_body[..], sep, 0x04u8, san_val[0..san_val_len])?
+        ep = derPutTlv(ext_list[..], ep, 0x30u8, san_ext_body[0..sep])?
+    }
+    var exts_seq: [464]u8
+    let exts_seq_len = derPutTlv(exts_seq[..], 0, 0x30u8, ext_list[0..ep])?
+    var exts_wrapped: [472]u8
+    let exts_len = derPutTlv(exts_wrapped[..], 0, 0xa3u8, exts_seq[0..exts_seq_len])?
+    var alg_buf: [16]u8
+    let alg_len = derPutTlv(alg_buf[..], 0, 0x30u8, OID_ECDSA_SHA256)?
+    var tbs_body: [1920]u8
+    var tp: usize = 0
+    tp = derPutRaw(tbs_body[..], tp, b"\xa0\x03\x02\x01\x02")?
+    tp = derPutTlv(tbs_body[..], tp, 0x02u8, serial[..])?
+    tp = derPutRaw(tbs_body[..], tp, alg_buf[0..alg_len])?
+    tp = derPutRaw(tbs_body[..], tp, issuer_buf[0..issuer_len])?
+    tp = derPutRaw(tbs_body[..], tp, val_buf[0..val_len])?
+    tp = derPutRaw(tbs_body[..], tp, subject_buf[0..subject_len])?
+    tp = derPutRaw(tbs_body[..], tp, spki_buf[0..spki_len])?
+    tp = derPutRaw(tbs_body[..], tp, exts_wrapped[0..exts_len])?
+    var tbs_len = 1 + derLenSize(tp) + tp
+    if tbs_out.len < tbs_len {
+        fail CertErr.TooLong
+    }
+    let out_pos = derPutTlv(tbs_out, 0, 0x30u8, tbs_body[0..tp])?
+    if !crypto.Sha256Into(tbs_out[0..out_pos], digest32_out[0..32]) {
+        fail CertErr.Key
+    }
+    return out_pos
+}
+
+// SignLeafCertP256 builds and signs a CA-issued X.509 v3 P-256 leaf DER
+// certificate using `ca_priv32` (RFC 6979 deterministic nonce).
+func SignLeafCertP256(ca_priv32: []u8, issuer_cn: []u8, subject_cn: []u8, san_dns: []u8, leaf_pub65: []u8, not_before: i64, not_after: i64, is_server: bool, is_client: bool, mut der_out: []mut u8) -> usize ! CertErr {
+    if ca_priv32.len != 32 {
+        fail CertErr.Key
+    }
+    var tbs: [2048]u8
+    var digest: [32]u8
+    let tbs_len = BuildLeafTbsP256(issuer_cn, subject_cn, san_dns, leaf_pub65, not_before, not_after, is_server, is_client, tbs[..], digest[..])?
+    var r: [32]u8
+    var s: [32]u8
+    if !ec.SignDeterministic(ec.Curve.P256, ca_priv32, digest[..], r[..], s[..]) {
+        fail CertErr.Key
+    }
+    var sig_der: [80]u8
+    let sig_len = ec.EncodeDerSig(r[..], s[..], sig_der[..])
+    if sig_len == 0 {
+        fail CertErr.BadSignature
+    }
+    return AssembleSignedCertP256(tbs[0..tbs_len], sig_der[0..sig_len], der_out)
+}
+
 // MakeSelfSignedP256 generates a valid X.509 v3 DER certificate signed with
 // ECDSA P-256 (RFC 6979 deterministic nonce), containing CN + SAN dNSName,
 // critical BasicConstraints CA:TRUE, and critical KeyUsage
@@ -1076,16 +1359,8 @@ func MakeSelfSignedP256(priv32: []u8, dns_name: []u8, not_before: i64, not_after
         serial[i] = pub_hash[i]
     }
     serial[0] = (serial[0] & 0x7fu8) | 0x01u8
-    // Build commonName RDN Name: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String dns_name } } }
-    var attr_body: [280]u8
-    var ap = derPutRaw(attr_body[..], 0, b"\x06\x03\x55\x04\x03")?
-    ap = derPutTlv(attr_body[..], ap, 0x0cu8, dns_name)?
-    var atv_buf: [288]u8
-    let atv_len = derPutTlv(atv_buf[..], 0, 0x30u8, attr_body[0..ap])?
-    var rdn_buf: [296]u8
-    let rdn_len = derPutTlv(rdn_buf[..], 0, 0x31u8, atv_buf[0..atv_len])?
     var name_buf: [304]u8
-    let name_len = derPutTlv(name_buf[..], 0, 0x30u8, rdn_buf[0..rdn_len])?
+    let name_len = buildCnName(dns_name, name_buf[..])?
     // Build validity SEQUENCE.
     var val_body: [64]u8
     var vp = derPutTime(val_body[..], 0, not_before)?
@@ -1155,19 +1430,7 @@ func MakeSelfSignedP256(priv32: []u8, dns_name: []u8, not_before: i64, not_after
     if sig_len == 0 {
         fail CertErr.BadSignature
     }
-    var sig_bits: [81]u8
-    sig_bits[0] = 0u8
-    for i in 0..sig_len {
-        sig_bits[1 + i] = sig_der[i]
-    }
-    // Outer Certificate SEQUENCE.
-    var outer_body_len = tbs_len + alg_len
-    outer_body_len += 1 + derLenSize(1 + sig_len) + 1 + sig_len
-    var out_pos = derPutHeader(der_out, 0, 0x30u8, outer_body_len)?
-    out_pos = derPutRaw(der_out, out_pos, tbs[0..tbs_len])?
-    out_pos = derPutRaw(der_out, out_pos, alg_buf[0..alg_len])?
-    out_pos = derPutTlv(der_out, out_pos, 0x03u8, sig_bits[0..1 + sig_len])?
-    return out_pos
+    return AssembleSignedCertP256(tbs[0..tbs_len], sig_der[0..sig_len], der_out)
 }
 
 // DerToPem encodes a DER certificate as PEM wrapped at 64 base64 characters per line.
