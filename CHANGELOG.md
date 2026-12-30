@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
+### Added
+
+- **Deep CGI `std.render` Engine & Single-File `--target=wasm32` Stdlib Linking (`#511`)**: added `envmap`, `volume_transport`, `guiding`, `gpu_scene`, and `pipeline` CGI subsystems, Naga 29.0.3 WGSL validation, 6-part OpenEXR 2.0+ export, and zero-import linking of `std.text` and pure `std.json` writer/scanner helpers on `--target=wasm32`.
+- **`--target=wasm32` Selective Imports & `!T` Error-Union Lowering (`#515`)**: added `WasmLinkBindSelect`/`lw_select` selective imports (including `as` aliases, constant-only selective imports, local `const` shadowing, and aliased error enum paths in `fail`/`match` while keeping fail-fast rejection of host-capability packages), enabled full `T ! E` and `void ! E` error-union lowering on `--target=wasm32` (including `std.json.ReadU64`, explicit local `! E` annotations, `IR_STMT_TRAP`, and `u64` overflow checks across `lw_result_size` and `emit_wasm32.kd` frame sizing).
+
+### Fixed
+
+- Added `gpu.dispatch_spirv` fallback stub in `kudac/standalone/runtime/system.kd` so `stdlib/render` checks cleanly (`515 declarations`) while `/gpu:rw`/`/gpu:ctl` continues to link `linux_vulkan.kd` (`#515`).
+- Updated `kudac` release bump & docs (`#510`).
+
 ## [0.22.0] - 2026-12-30
 
 ### Added

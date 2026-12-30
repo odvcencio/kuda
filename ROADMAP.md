@@ -24,6 +24,7 @@ Each line names what that version added and the repository still has.
 
 | Version | Main additions |
 | --- | --- |
+| `v0.23.0` | Deep CGI `std.render` engine (`envmap`, `volume_transport`, `guiding`, `gpu_scene`, `pipeline`, OpenEXR 2.0+, Naga WGSL), `gpu.dispatch_spirv` stub + Vulkan override, `--target=wasm32` zero-import `std.text`/`std.json`, selective imports (with aliases, constant-only imports, local shadowing), and full `T ! E` / `void ! E` error-union lowering (`std.json.ReadU64`) |
 | `v0.22.0` | Wave 2 FTLC + MIR overdrive (signed magic div, AVX2+FMA dot/SIMD, self-TCO, `gtsv3raw` cache, PGO-in-MIR), whole-codebase idiomatic Kuda pass (280 `.kd` files, `mir_loops.kd` refactor), flat `lw_match`, zero `kuda lint` overflows, `--strict` `KD7019`, hardened `IDIOMATIC_KUDA.md`, doubled `.bss` capacity tables (`image`/`library` 32 MiB, `tokens` 4M, `decls`/`funcs` 65k), early/bundle/per-package check caches |
 | `v0.21.0` | FTLC MIR overdrive (`--time`/`--diff-opt`/`--facts`, `proc.cell_seccomp`, `proc.cell_overlay`), `mem.map_rw`/`mem.unmap`, 16 MiB bundled sources, first-class `/factotum` + Vault Shamir/Transit, RFC 8446 hybrid PQ mTLS 1.3 (`X25519MLKEM768`) + `std.mesh`, `--target=webgpu` Selena graphs, promoted `x.*` stdlib, RFC 9110 HTTP status texts |
 | `v0.20.0` | Programs for Windows, iPhone and iPad, `--target=browser`, tuples, enums with data, function values and closures, number formats and `format`, `impl` blocks, post-quantum key exchange in `std.tls`, `kuda lock` and `kuda audit` |
