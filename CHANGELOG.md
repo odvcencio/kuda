@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- A native function with a `uses` row must declare the runtime operations in its body. For example, add `/env:ro` to a function that calls `os.env`, even when `main` already lists it. Separate `/fs:ro` and `/fs:wo` entries do not cover an operation that requires `/fs:rw`.
+
 ### Added
+
+- Native capability masks limit the operations available inside `rfork(CAP_…)` blocks. Linux programs can run a block or function in a child process with `CAP_ISOLATE` or `os.isolate`. See the [language reference](docs/SPEC.md#capability-scopes).
+- Linux builds support `--seal=strict` and optional signed receipts. Use [`kuda verify-receipt`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) with a trusted public key to check a release.
 
 - The browser target supports asynchronous functions and callbacks with `browser.Await`, `browser.TryAsync`, optional method calls with `browser.Invoke`, and block-scoped `defer` for cleanup on success and failure.
 

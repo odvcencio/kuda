@@ -46,6 +46,7 @@ const (
 )
 
 struct Allowed {
+    mask: u64,
     read: bool,
     write: bool,
     scopedRead: bool,
@@ -181,7 +182,7 @@ func readSealHash(text: str, mut expected: []mut u32, bodyLenOut: &mut usize) ->
         }
         expected[i] = word
     }
-    *bodyLenOut = prefixAt
+    * bodyLenOut = prefixAt
     return true
 }
 
@@ -401,6 +402,7 @@ func readRows(text: str) -> bool {
     if !text.starts_with(head) {
         return false
     }
+    allowed = Allowed.{  }
     sealScopeCount = 0
     var p = head.len
     while p < text.len && text[p] == ByteQuote {
@@ -428,24 +430,25 @@ func readRows(text: str) -> bool {
 
 // The same meaning as declares() in authority.kd, including scoped /fs/<subpath>:ro|rw.
 func grantRow(row: str) -> bool {
-    if row == "/fs:ro" {
-        allowed.read = true
-    } else if row == "/fs:rw" || row == "/fs:ctl" {
-        allowed.read = true
-        allowed.write = true
+    var colon = row.len
+    for k in 0..row.len {
+        if row[k] == ByteColon {
+            colon = k
+            break
+        }
+    }
+    if colon == row.len {
+        return false
+    }
+    let path = str.slice(row, 0, colon)
+    let mode = str.slice(row, colon + 1, row.len)
+    let grant = capPathMask(path, mode)
+    allowed.mask |= grant
+    if path == "/fs" {
+        allowed.read = allowed.read || (grant & CapFsRo) != 0
+        allowed.write = allowed.write || (grant & CapFsUpdate) != 0
     } else if row.starts_with("/fs/") {
-        var colon = row.len
-        for k in 0..row.len {
-            if row[k] == ByteColon {
-                colon = k
-                break
-            }
-        }
-        if colon == row.len {
-            return false
-        }
         let sub = str.slice(row, 3, colon)
-        let mode = str.slice(row, colon + 1, row.len)
         if !validSealPath(sub) {
             return false
         }
@@ -464,13 +467,10 @@ func grantRow(row: str) -> bool {
         }
         sealScopes[sealScopeCount] = ScopedGrant.{ path: sub, write: isWrite }
         sealScopeCount += 1
-    } else if row.starts_with("/net:") || row.starts_with("/net/") {
-        allowed.network = true
-    } else if row == "/env:ro" || row == "/env:rw" || row == "/env:ctl" {
-        allowed.environment = true
-    } else if row == "/io/stdin:ro" || row == "/io/stdin:rw" || row == "/io/stdin:ctl" {
-        allowed.input = true
     }
+    allowed.network = (allowed.mask & netGrantMask("", "rw")) != 0
+    allowed.environment = (allowed.mask & CapEnvRo) != 0
+    allowed.input = (allowed.mask & CapIoStdin) != 0
     return true
 }
 
@@ -782,6 +782,18 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
     if !verifySealDigest(program.val, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
         eprintln("cell-run: the seal in {} does not match its program digest", name)
         return 2
+    }
+    // A signed cell must have a valid signature, even when the caller has
+    // made no claim about the signer identity.
+    let hexAt = bodyLen + SealHashPrefix.len
+    if record.len > hexAt + 64 + SealHashSuffix.len {
+        let pkAt = hexAt + 64 + SealSigAlgPrefix.len
+        let sigAt = pkAt + ModHexPkLen + SealSigPkToSig.len
+        let sigErr = sealVerifySignature(str.slice(record, hexAt, hexAt + 64), str.slice(record, pkAt, pkAt + ModHexPkLen), str.slice(record, sigAt, sigAt + ModHexSigLen), "")
+        if sigErr != "" {
+            eprintln("cell-run: invalid signature on {}: {}", name, sigErr)
+            return 2
+        }
     }
     // Enforce declared /fs capability ceiling on EVERY --ro and --rw grant.
     for i in 0..grantCount {

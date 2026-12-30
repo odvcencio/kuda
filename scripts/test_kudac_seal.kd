@@ -116,13 +116,19 @@ func manifest(name: str, want: str) -> bool uses /fs:ro, /io/stderr:wo {
         if got == want {
             return true
         }
-        // Allow the dynamic "mir_coverage": "A/B" value inside the verification object.
-        let vPrefix = ",\n  \"verification\": {\"constant_time_funcs\": 0, \"constant_time_verified\": true, \"realtime_funcs\": 0, \"realtime_verified\": true, \"max_stack_bytes\": 0, \"mir_coverage\": \""
+        // Check the static fields, then consume the actual positive stack
+        // bound. The exact byte count depends on the selected code generator.
+        let vPrefix = ",\n  \"verification\": {\"constant_time_funcs\": 0, \"constant_time_verified\": false, \"realtime_funcs\": 0, \"realtime_verified\": false, \"max_stack_bytes\": "
         if want.ends_with("\n}\n") && str.contains(got, vPrefix) {
-            let cut = want.len - 3
-            let head = str.slice(want, 0, cut)
-            if got.starts_with(cat(head, vPrefix)) && got.ends_with("\"}\n}\n") {
-                return true
+            let prefix = cat(str.slice(want, 0, want.len - 3), vPrefix)
+            var i = prefix.len
+            if got.starts_with(prefix) && i < got.len && got[i] >= 49u8 && got[i] <= 57u8 {
+                while i < got.len && got[i] >= 48u8 && got[i] <= 57u8 {
+                    i += 1
+                }
+                if str.slice(got, i, got.len).starts_with(", \"mir_coverage\": \"") && got.ends_with("\"}\n}\n") {
+                    return true
+                }
             }
         }
         eprintln("FAIL manifest of {}:\n{}", name, got)
@@ -832,6 +838,38 @@ func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     return probe() && basics() && options() && arm64Seal() && sealV2() && programs() && network() && children() && damage()
 }
 
+func strictScheduler() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !landlock {
+        return true
+    }
+    let src = """
+pkg main
+func main() -> i32 {
+    var a: i32 = 0
+    var b: i32 = 0
+    par {
+        { a = 2 }
+        { b = 3 }
+    }
+    return a + b
+}
+"""
+    let args: [0]str = []
+    if build("workers", src, "--seal=strict", "") != 0 || !expect("workers", args[..], 5, "") {
+        return false
+    }
+    let isolated = """
+pkg main
+func calc() -> i32 { return 42 }
+func main() -> i32 uses /proc/fork:ctl { return os.isolate(CAP_NONE, calc) }
+"""
+    if build("forked", isolated, "--seal=strict", "") != 0 || !expect("forked", args[..], 42, "") {
+        return false
+    }
+    println("PASS strict seals allow scheduler workers and declared fork")
+    return true
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     guard os.argc() == 2 else {
         eprintln("usage: test_kudac_seal path-to-compiler")
@@ -844,7 +882,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 1
     }
     folder = cat(output[0..outputSize - 1].as_str(), "")
-    let ok = suite()
+    let ok = suite() && strictScheduler()
     let last = text()
     if !ok {
         eprintln("FAIL sealed build suite, last output [{}]", last)

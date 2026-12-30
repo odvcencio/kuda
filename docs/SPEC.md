@@ -163,7 +163,7 @@ func_param   = [ name ":" ] [ "mut" ] type ;
 tuple_type   = "(" type "," type { "," type } ")" ;
 ```
 
-The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` groups inside a function, `for (a, b) in ...`, `extern "C"`, `rfork`, `mount` and `bind`.
+The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` groups inside a function, `for (a, b) in ...`, `extern "C"`, `mount` and `bind`.
 
 **Functions.** Parameters cannot be assigned to, except when they are marked `mut` (`KD3005`). A function has at most 32 parameters. The program starts in `func main()`. Its result is the exit status:
 
@@ -566,21 +566,42 @@ none < stat < ro, wo < rw < ctl
 
 **Paths.** A path covers the paths below it. `/fs` covers `/fs/journal`, but not `/fs2` or `/net`.
 
-**`main`.** The row of `main` must cover every capability that the program reaches, in your code and in the libraries (`KD4201`). Read that row to know what a program can touch. A runtime call needs the path of its table row in [section 5.4](#54-runtime-calls-and-their-capabilities), so `/fs/data:ro` on `main` does not allow `fs.open_ro`.
+**`main`.** The row of `main` must cover every capability that the program reaches, in your code and in the libraries (`KD4201`). Read that row to know what a program can touch. A runtime call needs the path of its table row in [section 5.4](#54-runtime-calls-and-their-capabilities), with one exception. A declared folder such as `/fs/data:ro` covers the mode of `fs.open_ro`. The compiler cannot check the path argument. Build with `--seal` to restrict file access to the declared folders on Linux.
 
 **Other functions.** A function with a `uses` row, and every exported function, is a boundary. Its row must cover the rows of the functions that it calls in the package. A private function without a row passes its needs on to its callers.
 
-The compiler does not find every missing entry in these rows. It checks `net` calls and some `fs` and `proc` calls. It accepts, for example, `fs.open_ro`, `fs.unlink`, `clock.wall_ns` or `os.env` in a function whose row does not name them. The check of `main` is complete.
+Each native function with a `uses` row must also cover its own runtime calls. A function that calls `clock.wall_ns` needs `/clock:ro` even when `main` already lists it. A row for `/env/name` does not grant `/env:ro`. An operation that needs `/fs:rw` requires one entry with `rw` or `ctl` mode. Separate `ro` and `wo` entries do not cover it.
 
 **Manifest.** `[capabilities] allow` in `kuda.toml` limits every package that the program imports (`KD4202`). An entry such as `/fs/workspace:ro` allows that path, and not a path below it.
 
 **Unsafe code.** A read through a raw pointer needs `/unsafe/raw:ro` (`KD4301`). `(&x) as *u8` views the bytes of a value; the [compiler manual](../kudac/standalone/README.md) has the rules.
 
+#### Capability scopes
+
+```kuda
+pkg main
+
+func answer() -> i32 { return 42 }
+
+func main() uses /proc/fork:ctl, /io/stdout:wo {
+    let n = os.isolate(CAP_NONE, answer)
+    rfork(CAP_IO_STDOUT) { println("{}", n) }
+}
+```
+
+`rfork(mask) { ... }` limits a block to a subset of the surrounding rights. Use a constant expression such as `CAP_CLOCK_RO | CAP_IO_STDOUT` or a `let` bound to one. The compiler checks calls through helpers and function values too. This form runs in the current process.
+
+On Linux, add `CAP_ISOLATE` to run the block in a child. The parent waits for it to finish and exits with status 71 on failure. An isolated block must finish normally. The compiler rejects `return`, `break`, `continue`, `fail` and `?` anywhere inside it. To return a value, use `os.isolate(mask, f)` with a function of type `func() -> i32`. It returns the function's result, a negative error or signal number, or `-(128 + status)` for a nonzero child exit. Reserve negative values for failures when you need to distinguish them.
+
+Both child forms require `/proc/fork:ctl`. With the scheduler, use `@budget(threads = 1)`. Tape recording and constant-time functions cannot create an isolated child. The child starts with a copy of the parent's memory. It closes inherited descriptors except the result pipe and permitted standard streams, then installs a Linux system call filter. Use `CAP_NONE`, `CAP_FS_RO`, `CAP_FS_RW`, `CAP_NET_RW`, or individual console, clock, random and environment rights. Read-only file access requires Landlock ABI 3. If setup fails, the child exits with status 71 before it runs user code.
+
+A `cap` schema describes entries and a `capability` declares verbs. The native compiler checks the path, mode, verbs and depth when delegating a local `Grant`. Revoking a local handle marks its local delegates inactive. Clunking closes one handle. These checks track local metadata only. Copies outside the local delegation tree have no shared revocation state. Runtime operations still require their normal `uses` rights, and native verb dispatch is unavailable (`KD4210`).
+
 ### 4.2 Namespaces
 
 `rfork(flags) { ... }`, `mount(server, "/path", flags)` and `bind(from, to, flags)` change what a path means for one block. `cap Name at "/path" { file "data": rw u64, }` describes the files of a server, and `capability Name { ... }` its methods.
 
-The native build has none of these yet. A `cap` declaration compiles, but the functions that open its files do not exist. Only the build of a single file for Linux has them; see [`NATIVE.md`](NATIVE.md). `kuda verify` runs a `verify` block with `rfork`, `mount` and simulated files and clocks; the [compiler manual](../kudac/standalone/README.md) describes that model.
+The native build does not mount files in a scoped namespace. `kuda verify` runs a `verify` block with `rfork`, `mount` and simulated files and clocks; the [compiler manual](../kudac/standalone/README.md) describes that model.
 
 To limit a finished program, build it with `--seal` and start it with `kuda cell-run`. `--seal` writes the list of allowed system calls into the program, and the Linux kernel stops any other call. The manual describes both, with their limits.
 

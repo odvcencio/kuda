@@ -9,7 +9,9 @@ const (
     CapFsStat: u64 = 1
     CapFsRo: u64 = 2
     CapFsWo: u64 = 4
-    CapFsRw: u64 = 6
+    // Keep evidence of one read/write row separate from two unrelated grants.
+    CapFsUpdate: u64 = 268435456
+    CapFsRw: u64 = 268435462
     CapFsExec: u64 = 8
     CapNetPoll: u64 = 16
     CapNetTcpStat: u64 = 256
@@ -45,11 +47,6 @@ var declCapState: [32768]u8
 var capScopeStack: [64]u64
 
 var capScopeDepth: usize
-
-// Capability accumulation stack for lambda bodies.
-var lambdaCapStack: [32]u64
-
-var lambdaCapDepth: usize
 
 func netModeRights(mode: str) -> u64 {
     if mode == "stat" {
@@ -113,12 +110,15 @@ func netOpMask(name: str) -> u64 {
 }
 
 func capEntryMask(resource: str, sub: str, mode: str) -> u64 {
+    if sub != "" && resource != "fs" && resource != "net" && resource != "proc" && resource != "io" {
+        return 0
+    }
     if resource == "fs" {
         if mode == "ctl" {
-            return CapFsStat | CapFsRo | CapFsWo | CapFsExec
+            return CapFsStat | CapFsRw | CapFsExec
         }
         if mode == "rw" {
-            return CapFsStat | CapFsRo | CapFsWo
+            return CapFsStat | CapFsRw
         }
         if mode == "ro" {
             return CapFsStat | CapFsRo
@@ -276,48 +276,42 @@ func capMaskForOp(resource: str, access: str) -> u64 {
     return 0
 }
 
-func parseUsesMask(start: usize, end: usize) -> u64 {
-    var mask: u64 = 0
-    var i = start
-    while i < end && tokens[i].word != "uses" {
-        i += 1
-    }
-    if i >= end {
+// Match the whole path. A prefix such as /env/HOME is not an /env grant.
+// File paths are kept separately for the scoped Landlock rules.
+func capPathMask(path: str, mode: str) -> u64 {
+    if path.len < 2 || path[0] != ByteSlash {
         return 0
     }
-    i += 1
-    while i < end {
-        if tokens[i].word != "/" {
-            break
-        }
-        i += 1
-        if i >= end {
-            break
-        }
-        let resource = tokens[i].word
-        i += 1
-        var sub = ""
-        if resource == "fs" && i < end && tokens[i].word == "/" {
-            // Allow scoped capability paths such as /fs/etc/ssl:ro or /fs/tmp/out.txt:rw.
-            while i < end && tokens[i].word != ":" && tokens[i].word != "," && tokens[i].word != "{" && tokens[i].word != ";" {
-                i += 1
+    for i in 1..path.len {
+        if path[i] == ByteSlash {
+            if i + 1 >= path.len {
+                return 0
             }
-        } else if i + 1 < end && tokens[i].word == "/" {
-            sub = tokens[i + 1].word
-            i += 2
-            while i + 1 < end && tokens[i].word == "/" {
-                i += 2
-            }
+            return capEntryMask(str.slice(path, 1, i), str.slice(path, i + 1, path.len), mode)
         }
-        if i + 1 < end && tokens[i].word == ":" {
-            mask |= capEntryMask(resource, sub, tokens[i + 1].word)
-            i += 2
-        }
-        if i < end && tokens[i].word == "," {
+    }
+    return capEntryMask(str.slice(path, 1, path.len), "", mode)
+}
+
+func parseUsesMask(start: usize, end: usize) -> u64 {
+    var mask: u64 = 0
+    var i = start + 1
+    while i < end && tokens[i].word == "/" {
+        let from = tokens[i].from
+        while i < end && tokens[i].word != ":" && tokens[i].word != "," && tokens[i].word != "{" && tokens[i].word != ";" {
             i += 1
-        } else {
+        }
+        let path = storage[from..tokens[i - 1].to].as_str()
+        var mode = "ro"
+        if i + 1 < end && tokens[i].word == ":" {
+            mode = tokens[i + 1].word
+            i += 2
+        }
+        mask |= capPathMask(path, mode)
+        if i >= end || tokens[i].word != "," {
             break
         }
+        i += 1
     }
     return mask
 }
@@ -332,11 +326,11 @@ func appendCapEntry(first: bool, text: str) -> bool {
 
 func writeCapMask(mask: u64) {
     var first = true
-    let fsBits = mask & 15
+    let fsBits = mask & (15 | CapFsUpdate)
     if fsBits != 0 {
-        if fsBits == 15 {
+        if fsBits == (15 | CapFsUpdate) {
             first = appendCapEntry(first, "/fs:ctl")
-        } else if (fsBits & CapFsRw) == CapFsRw {
+        } else if (fsBits & CapFsUpdate) != 0 {
             first = appendCapEntry(first, "/fs:rw")
         } else if (fsBits & CapFsRo) != 0 {
             first = appendCapEntry(first, "/fs:ro")
@@ -520,28 +514,6 @@ func currentCapScope() -> u64 {
     return CapAnyMask
 }
 
-func pushLambdaCap() {
-    if lambdaCapDepth >= lambdaCapStack.len {
-        problem("KD4201 lambda nesting exceeded")
-    }
-    lambdaCapStack[lambdaCapDepth] = 0
-    lambdaCapDepth += 1
-}
-
-func popLambdaCap() -> u64 {
-    if lambdaCapDepth == 0 {
-        return 0
-    }
-    lambdaCapDepth -= 1
-    return lambdaCapStack[lambdaCapDepth]
-}
-
-func recordLambdaCap(mask: u64) {
-    if lambdaCapDepth > 0 {
-        lambdaCapStack[lambdaCapDepth - 1] |= mask
-    }
-}
-
 // Operations emitted anywhere in the reachable graph must fit in
 // main's declared effects. Private runtime hooks are not importable.
 func declares(resource: str, access: str) -> bool {
@@ -557,15 +529,9 @@ func requireCapMask(need: u64, resource: str, access: str) {
     if need == 0 {
         return
     }
-    if lambdaCapDepth > 0 {
-        recordLambdaCap(need)
-    }
     if capScopeDepth > 0 {
         let scopeMask = capScopeStack[capScopeDepth - 1]
         if (scopeMask & need) != need {
-            if resource == "fn" {
-                problem(join("KD4201 missing capability: scope denies ", capMaskText(need & ~scopeMask), ""))
-            }
             problem(join("KD4201 missing capability: scope denies /", resource, join(" (", access, ")")))
         }
     }
@@ -574,12 +540,9 @@ func requireCapMask(need: u64, resource: str, access: str) {
     }
     let mainMask = declCapMask(lookup(root, "main"))
     if (mainMask & need) != need {
-        if resource == "fn" {
-            problem(join("KD4201 missing capability: main needs ", capMaskText(need & ~mainMask), " in uses"))
-        }
         problem(join("KD4201 missing capability: main needs /", resource, join(" (", access, ") in uses")))
     }
-    if resource != "fn" && lambdaCapDepth == 0 && currentFn != 0 && !hiddenRoutine(currentFn) {
+    if currentFn != 0 && !hiddenRoutine(currentFn) {
         let curDecl = funcs[currentFn].decl
         if declHasUses(curDecl) {
             let fnMask = declCapMask(curDecl)
@@ -591,14 +554,74 @@ func requireCapMask(need: u64, resource: str, access: str) {
     }
 }
 
+// A call can be emitted before its target. Reuse checkValues' fixed point
+// over the actual call graph, including private helpers without a uses row.
+struct ScopedCall {
+    f: usize,
+    at: usize,
+    by: usize,
+    mask: u64,
+}
+
+var scopedCalls: [16384]ScopedCall
+
+var scopedCallCount: usize
+
+func noteScopedCall(f: usize, at: usize, mask: u64) {
+    if probeDepth != 0 {
+        return
+    }
+    // The direct code check runs before MIR and may replay the same body.
+    if scopedCallCount > 0 {
+        let prev = scopedCalls[scopedCallCount - 1]
+        if prev.by == currentFn && prev.at == at && prev.f == f && prev.mask == mask {
+            return
+        }
+    }
+    if scopedCallCount == scopedCalls.len {
+        full(at, scopedCallCount, "calls in capability scopes")
+    }
+    scopedCalls[scopedCallCount] = ScopedCall.{ f: f, at: at, by: currentFn, mask: mask }
+    scopedCallCount += 1
+}
+
+func scopeCovers(mask: u64, right: usize) -> bool {
+    let r = rights[right]
+    var need = capPathMask(r.path, r.mode)
+    if r.operation {
+        need = capMaskForOp(r.path, r.mode)
+    } else if (need & (CapFsRo | CapFsWo)) != 0 {
+        need &= ~CapFsStat
+    }
+    return need != 0 && (need & mask) == need
+}
+
+func checkScopedRow(row: usize, at: usize, mask: u64) {
+    for i in 0..rows[row].count {
+        let right = rowRight[rows[row].first + i]
+        if !scopeCovers(mask, right) {
+            errorAt(at, join("KD4201 missing capability: scope denies ", rightText(right), " through function value"))
+        }
+    }
+}
+
+func checkScopedCalls() {
+    for i in 0..scopedCallCount {
+        let call = scopedCalls[i]
+        for right in 0..rightCount {
+            if (inSet(needed, call.f, right) || inSet(asked, call.f, right)) && !scopeCovers(call.mask, right) {
+                currentFn = call.by
+                errorAt(call.at, join("KD4201 missing capability: scope denies ", rightText(right), join(" through ", shortName(call.f), "")))
+            }
+        }
+    }
+}
+
 // A test block needs no `uses` list, so a test image has no such limit.
 func requireUse(resource: str, access: str) {
     noteOperationUse(resource, access)
     let need = capMaskForOp(resource, access)
     if testing || wholePackage || wholeLibrary {
-        if lambdaCapDepth > 0 {
-            recordLambdaCap(need)
-        }
         if capScopeDepth > 0 && (capScopeStack[capScopeDepth - 1] & need) != need {
             problem(join("KD4201 missing capability: scope denies /", resource, join(" (", access, ")")))
         }

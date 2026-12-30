@@ -212,6 +212,100 @@ func elfRwMemSize(file: str) -> usize uses /fs:ro {
 }
 
 func testRfork() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    reject("an env subpath cannot grant full access", """
+pkg main
+func main() uses /env/HOME:ro {
+    let a = os.env("PATH")
+}
+""", "KD4201")
+    reject("a clock subpath cannot grant full access", """
+pkg main
+func main() uses /clock/none/x:ro {
+    let a = clock.mono_ns()
+}
+""", "KD4201")
+    reject("a rand subpath cannot grant full access", """
+pkg main
+func main() uses /rand/other:ro {
+    var bytes: [8]u8
+    let a = os.random(bytes[..])
+}
+""", "KD4201")
+    reject("a stdout subpath cannot grant full access", """
+pkg main
+func main() uses /io/stdout/x:wo {
+    println("no")
+}
+""", "KD4201")
+    reject("split fs modes cannot grant full access", """
+pkg main
+func main() uses /fs:ro, /fs:wo {
+    fs.unlink("probe")
+}
+""", "KD4201")
+    reject("split scoped fs modes cannot grant full access", """
+pkg main
+func main() uses /fs/etc:ro, /fs/srv/out:wo {
+    let a = fs.write_file("probe", b"")
+}
+""", "KD4201")
+    reject("rfork checks transitive calls through private helpers", """
+pkg main
+func quiet() { println("no") }
+func helper() { quiet() }
+func main() uses /io/stdout:wo {
+    rfork(CAP_NONE) { helper() }
+}
+""", "KD4201")
+    reject("rfork checks function value effects", """
+pkg main
+func loud() uses /io/stdout:wo { println("no") }
+func main() uses /io/stdout:wo {
+    let f: func() uses /io/stdout:wo = loud
+    rfork(CAP_NONE) { f() }
+}
+""", "KD4201")
+    reject("a parameter never inherits an earlier local mask", """
+pkg main
+func first() uses /io/stdout:wo {
+    let m = CAP_IO_STDOUT
+    rfork(m) { println("ok") }
+}
+func second(m: u64) uses /io/stdout:wo {
+    rfork(m) { println("no") }
+}
+func main() uses /io/stdout:wo {
+    first()
+    second(CAP_NONE)
+}
+""", "KD4201")
+    okRun("ordinary constants take precedence over built-in masks", """
+pkg main
+const CAP_NONE: i32 = 7
+const CAP_FS_RO: i32 = 5
+const TWICE: i32 = CAP_FS_RO + CAP_FS_RO
+var CAP_NET_RW: i32 = 42
+func main() uses /io/stdout:wo {
+    println("{} {} {} {}", CAP_NONE, CAP_FS_RO, TWICE, CAP_NET_RW)
+}
+""", 0, "7 5 10 42\n")
+    okRun("a pure private helper needs no explicit row", """
+pkg main
+func value() -> i32 { return 42 }
+func main() -> i32 {
+    rfork(CAP_NONE) { return value() }
+    return 0
+}
+""", 42, "")
+    okRun("a read mask allows a read-only helper", """
+pkg main
+func reader() uses /fs:ro {
+    let file = fs.open_ro("nonexistent")
+}
+func main() uses /fs:ro {
+    rfork(CAP_FS_RO) { reader() }
+}
+""", 0, "")
     okRun("rfork nested monotonic attenuation", """
 pkg main
 func tick() -> bool uses /clock:ro {
@@ -459,12 +553,14 @@ func main() -> i32 uses /io/stdout:wo {
     if !d1.is_active() || d1.stat() != ro.stat() {
         return 3
     }
+    let d2: Grant<Store, Read> = delegate(d1)
     revoke(ro)
-    if ro.is_active() {
+    if ro.is_active() || d1.is_active() || d2.is_active() || !rw.is_active() {
         return 4
     }
     clunk(ro)
     clunk(d1)
+    clunk(d2)
     if d1.is_active() {
         return 5
     }
@@ -710,11 +806,17 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 2
     }
     compiler = os.argv(1)
-    folder = "/tmp/kuda-cap-test"
-    let _mk = fs.mkdir_all(folder)
+    let mk: [3]str = ["-d", "-t", "kudac-cap.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
     testRfork()
     testPreservedV020Caps()
     testCapSchemasAndGrants()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let _ = run("/bin/rm", cleanup)
     println("cap suite: {} passed, {} failed", passed, failed)
     if failed != 0 {
         return 1
