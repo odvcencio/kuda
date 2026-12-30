@@ -9262,7 +9262,7 @@ func fl_node(src: []u8, n: u32, take: bool) -> FlowValue {
                     ty_report(n, "no operator ", op, " for ", ty_text(part.named))
                 }
                 out.truth = op == "!"
-                if op == "~" || ((op == "!" || op == "+") && (fl_is_ref(src, part.shape) || fl_is_chan(part.shape))) {
+                if op == "~" || ((op == "!" || op == "+") && (fl_val_is_ref(src, part) || fl_val_is_chan(part))) {
                     fl_negated(src, first, ch, part)
                 }
             }
@@ -10192,15 +10192,91 @@ func fl_is_chan(n: u32) -> bool {
     return n != 0 && fl_sym(n) == fl_chan
 }
 
+func fl_val_is_ref(src: []u8, v: FlowValue) -> bool {
+    return fl_is_ref(src, v.shape) || (v.named != 0 && ty_text(v.named).starts_with("&"))
+}
+
+func fl_val_is_chan(v: FlowValue) -> bool {
+    return fl_is_chan(v.shape) || (v.named != 0 && ty_text(v.named).starts_with("chan<"))
+}
+
+func fl_strip_ref_text(s: str) -> str {
+    if s.starts_with("&mut ") {
+        return s[5..s.len].as_str()
+    }
+    if s.starts_with("&") {
+        return s[1..s.len].as_str()
+    }
+    return s
+}
+
+func fl_ref_target_shape(src: []u8, v: FlowValue) -> u32 {
+    if v.shape == 0 {
+        return 0
+    }
+    let k = fl_sym(v.shape)
+    if k == fl_ref {
+        return lw_last[v.shape]
+    }
+    if k == safety_unary_sym && fl_text(src, lw_first[v.shape]) == "&" {
+        let inner = lw_last[v.shape]
+        if fl_sym(inner) == g_sym_identifier {
+            let vi = fl_find(src, inner)
+            if vi < fl_count {
+                return fl_vars[vi].value.shape
+            }
+        }
+    }
+    return 0
+}
+
+var fl_amp_buf: [256]u8
+
+func fl_wrap_amp(t: str) -> str {
+    fl_amp_buf[0] = 38u8
+    var w: usize = 1
+    var i: usize = 0
+    while i < t.len && w < fl_amp_buf.len {
+        fl_amp_buf[w] = t[i]
+        w += 1
+        i += 1
+    }
+    return str.from_bytes(fl_amp_buf[0..w])
+}
+
+func fl_known_nonref(src: []u8, n: u32, v: FlowValue) -> bool {
+    if v.truth || fl_declared(src, n, v) != "" || fl_scalar(src, v.shape) != "" || v.named != 0 {
+        return true
+    }
+    if v.shape == 0 {
+        return false
+    }
+    let k = fl_sym(v.shape)
+    if k == fl_opt || k == fl_slice_type || k == fl_array_type || k == fl_chan {
+        return true
+    }
+    return fl_lookup_type(src, v.shape) != AST_SYM_NONE
+}
+
 func fl_value_label(src: []u8, n: u32, v: FlowValue) -> str {
     if fl_sym(v.shape) == fl_ref || fl_is_chan(v.shape) {
         return fl_text(src, v.shape)
     }
-    if fl_is_ref(src, v.shape) {
+    if fl_val_is_ref(src, v) {
         if v.named != 0 {
             return ty_text(v.named)
         }
+        let target = fl_ref_target_shape(src, v)
+        if target != 0 {
+            let tn = fl_text(src, target)
+            if tn != "" {
+                return fl_wrap_amp(tn)
+            }
+        }
         return "&value"
+    }
+    if fl_val_is_chan(v) && v.named != 0 {
+        return ty_text(v.named)
     }
     let name = fl_declared(src, n, v)
     if name == "integer" {
@@ -10229,25 +10305,66 @@ func fl_meet(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowVal
     if op == "??" {
         return true
     }
-    let aRef = fl_is_ref(src, a.shape)
-    let bRef = fl_is_ref(src, b.shape)
-    let aChan = fl_is_chan(a.shape)
-    let bChan = fl_is_chan(b.shape)
+    let aRef = fl_val_is_ref(src, a)
+    let bRef = fl_val_is_ref(src, b)
+    let aChan = fl_val_is_chan(a)
+    let bChan = fl_val_is_chan(b)
     if aRef || bRef || aChan || bChan {
         if (op == "==" || op == "!=") && ((aRef && bRef) || (aChan && bChan)) {
-            if fl_sym(a.shape) == fl_ref && fl_sym(b.shape) == fl_ref {
-                let ta = lw_last[a.shape]
-                let tb = lw_last[b.shape]
-                var selfTy: u32 = 0
-                if fl_text(src, ta) == "Self" || fl_text(src, tb) == "Self" {
-                    selfTy = fl_self_type(src, lw_start[at])
+            if aRef && bRef {
+                if a.named != 0 && b.named != 0 {
+                    return fl_strip_ref_text(ty_text(a.named)) == fl_strip_ref_text(ty_text(b.named))
                 }
-                return fl_same_type(src, ta, tb, selfTy, 0)
+                let ta = fl_ref_target_shape(src, a)
+                let tb = fl_ref_target_shape(src, b)
+                if ta != 0 && tb != 0 {
+                    var selfTy: u32 = 0
+                    if fl_text(src, ta) == "Self" || fl_text(src, tb) == "Self" {
+                        selfTy = fl_self_type(src, lw_start[at])
+                    }
+                    return fl_same_type(src, ta, tb, selfTy, 0)
+                }
+                if a.named != 0 && tb != 0 {
+                    var tname = fl_text(src, tb)
+                    if tname == "Self" {
+                        let st = fl_self_type(src, lw_start[at])
+                        if st != 0 {
+                            tname = fl_text(src, st)
+                        }
+                    }
+                    return fl_strip_ref_text(ty_text(a.named)) == tname
+                }
+                if b.named != 0 && ta != 0 {
+                    var tname = fl_text(src, ta)
+                    if tname == "Self" {
+                        let st = fl_self_type(src, lw_start[at])
+                        if st != 0 {
+                            tname = fl_text(src, st)
+                        }
+                    }
+                    return fl_strip_ref_text(ty_text(b.named)) == tname
+                }
+                return true
             }
             if aChan && bChan {
-                return fl_same_type(src, a.shape, b.shape, 0, 0)
+                if a.named != 0 && b.named != 0 {
+                    return ty_text(a.named) == ty_text(b.named)
+                }
+                if fl_is_chan(a.shape) && fl_is_chan(b.shape) {
+                    return fl_same_type(src, a.shape, b.shape, 0, 0)
+                }
             }
             return true
+        }
+        if (op == "==" || op == "!=") && (aRef || bRef) && !(aChan || bChan) && aRef != bRef {
+            let knownOther = if aRef {
+                fl_known_nonref(src, right, b)
+            } else {
+                fl_known_nonref(src, left, a)
+            }
+            if !knownOther {
+                return true
+            }
         }
         return false
     }
@@ -10264,10 +10381,10 @@ func fl_meet(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowVal
 
 func fl_mixed(src: []u8, at: u32, left: u32, a: FlowValue, right: u32, b: FlowValue) {
     let op = fl_text(src, at)
-    let aRef = fl_is_ref(src, a.shape)
-    let bRef = fl_is_ref(src, b.shape)
-    let aChan = fl_is_chan(a.shape)
-    let bChan = fl_is_chan(b.shape)
+    let aRef = fl_val_is_ref(src, a)
+    let bRef = fl_val_is_ref(src, b)
+    let aChan = fl_val_is_chan(a)
+    let bChan = fl_val_is_chan(b)
     ty_size = 0
     if aRef || bRef || aChan || bChan {
         let _put = ty_put(SEMA_MIXED) && ty_put(fl_value_label(src, left, a)) && ty_put(" ") && ty_put(op) && ty_put(" ") && ty_put(fl_value_label(src, right, b))
