@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- On amd64, `-O2` can run four independent `f32` iterations together, including ordered minimum and maximum selections. Use `--simd=scalar` to compare results. The `vectors` field in `--facts` now reports how many loops use vector instructions in each function.
+- On amd64, `-O2` can run four independent `f32` iterations together, including division, square root and ordered minimum and maximum selections. Use `--simd=scalar` to compare results. The `vectors` field in `--facts` now reports how many loops use vector instructions in each function.
 - Linux builds with `--seal --facts` bind the facts file to the executable. Use [`kuda verify-receipt --require-facts`](kudac/standalone/README.md#sign-and-verify-a-sealed-program) to reject missing or mismatched reports.
 - The [LRAT example](examples/lrat/README.md) checks text and binary proof streams and shows how to replay an accepted or rejected submission.
 
