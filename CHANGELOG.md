@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-30
+
+### Added
+
+- **FTLC MIR overdrive & runtime primitives (`#497`, `#500`):** `--time`, `--diff-opt`, hugepages, `--facts`, magic div/mod, InstCombine, cold outlining, `proc.cell_seccomp` + `proc.cell_overlay`, and anonymous mmap builtins `mem.map_rw` / `mem.unmap`.
+- **16 MiB bundled source capacity & 2M token limit:** raised compiler `library` bundle buffer to 16 MiB (`packages.kd`), token limit to 2,097,152, and source size limit to 12,582,912 bytes; promoted `x.*` stdlib packages (`#484`).
+- **RFC 9110 HTTP status texts (`#490`):** added reason phrases for `202 Accepted`, `307 Temporary Redirect`, `402 Payment Required`, `422 Unprocessable Content`, `426 Upgrade Required`, `502 Bad Gateway`, and `504 Gateway Timeout` in `std.http`.
+- **Selena & Studio stacks (`#470`, `#474`, `#487`):** `--target=webgpu`, `?embed` / `?embed&transparent`, Parallax streaming scene, RGBA transparency preservation through post shaders, and the unified Kuda documentation site.
+- **Factotum, Vault, PQ mTLS & `std.mesh`:** first-class `/factotum` capability (`std.factotum` with Shamir GF(256), ChaCha20-Poly1305 AEAD, 4-version Transit rotation, scoped leases, keyless P-256 signing), RFC 8446 TLS 1.3 server + mutual TLS (`X25519MLKEM768` hybrid PQ, `PeerCommonName`, `PeerIssuerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`), `std.ec` constant-time deterministic P-256 signing, `std.x509` CA/leaf builders, and `std.mesh` zero-trust PQ UDP mesh.
+- **`kuda lock` test tracking:** `[package.tests]` SHA-256 table, 8,192-file / 1 MiB lock limits, empty root `commit = ""`, and `.eusocia` directory ignore.
+
+### Fixed
+
+- ASI member edge-case handling (`#492`), `emit_gopkg_mir_amd64` antecedent/div implications (`#491`), TLS missing-leaf race (`#488`), constant-time validation after uninitialized `var`/`let` (`#486`), seccomp arm64 syscall map for `--facts`/`--seal` (`#497`), `kuda lsp`/`kuda mcp` version reporting, and `kuda targets`/`kuda help build` accuracy.
+
+### Previous Unreleased Notes (Included in 0.21.0)
+
 ### Added
 
 - Selena post shaders can return explicit color outputs through `Fragment`. This lets a tone-mapping pass preserve alpha at the silhouette.

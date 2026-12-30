@@ -87,7 +87,7 @@ install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 
 ```text
 $ kuda version
-kuda 0.20.0 (pure-Kuda native compiler, linux/amd64)
+kuda 0.21.0 (pure-Kuda native compiler, linux/amd64)
 ```
 
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
@@ -149,7 +149,7 @@ tests=1 passed=1 failed=0
 | `--target=browser` | A JavaScript file that works with the page |
 | `--target=gopkg` | A Go source file of numeric functions. In `main`, `-o <folder>` writes a package with assembly for amd64 and arm64. |
 | `--target=ptx` | Kernels for NVIDIA GPUs |
-| `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. It is in `main` and not in v0.20.0. |
+| `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. |
 
 [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md) says what each platform leaves out.
 
