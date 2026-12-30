@@ -50,12 +50,31 @@ These rules keep the samples correct:
 | `scripts/deploy.kd`, `Dockerfile`, `k8s/` | Deployment |
 
 The documentation and API search send no scripts. The landing page renders
-the knight and a packet layout on the server. Kuda compiles
+a vector fallback and a packet layout on the server. Kuda compiles
 [`scene/prism.kd`](scene/prism.kd) to a browser module that makes the packet
 editable and connects the controls to the [Selena player](../docs/SELENA_GRAPHS.md#embed-a-graph-in-a-page).
 Without WebGPU the page shows `public/parallax.webp`, a 1280 × 1280 capture
 of `/selena/index.html?embed&paused&size=1280` after the four mesh slots fill.
 The playground works without scripts too, and loads WebAssembly only to color the source text.
+
+### Inspect the knight
+
+Choose **Knight** to bring the model into the foreground. Drag to turn it,
+select Obsidian, Moonstone or Emerald, and move the key light around the
+carving. The inspection view uses the same WebGPU canvas. It pauses a
+playing ocean until you close it. Escape returns to the page.
+
+The [generator](scene/knight/main.kd) shapes the head, fluted mane and
+turned base. At build time, it traces 32 cosine-weighted rays per vertex
+against the indexed triangles with `std.selena`. The ambient visibility
+travels in the vertex buffer. The [material](scene/knight/gem.sel)
+evaluates the stone, gold and reflections under the current lights.
+The second pass converts HDR to display color and preserves coverage
+for the transparent frame. Open `/selena/knight.html` for the standalone
+player. Run `kuda test scene/knight` from this directory for the geometry,
+occlusion and camera checks.
+
+### Focus the ocean
 
 On the home page, drag to turn the camera or use the arrow keys. Move either
 lens slider to freeze the action for eight samples. When the image settles,
