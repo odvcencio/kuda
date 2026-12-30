@@ -16,8 +16,6 @@ var simRunOutA: [SimMaxOut]u8
 
 var simRunOutB: [SimMaxOut]u8
 
-var simDrainBuf: [4096]u8
-
 func simParseU64(s: str, out: &mut u64) -> bool {
     if s.len == 0 {
         return false
@@ -34,7 +32,7 @@ func simParseU64(s: str, out: &mut u64) -> bool {
         }
         v = v * 10 + d
     }
-    *out = v
+    * out = v
     return true
 }
 
@@ -104,7 +102,7 @@ func simPrintJsonStr(s: str) uses /io/stdout:wo {
     print("\"")
 }
 
-func simEmitJson(ok: bool, file: str, seed: u64, runs: u64, passed: u64, failed: u64, failingSeed: u64, deterministic: bool, faultRate: u64) uses /io/stdout:wo {
+func simEmitJson(ok: bool, file: str, seed: u64, runs: u64, passed: u64, failed: u64, failingSeed: u64, deterministic: bool, faultRate: u64, status: i32) uses /io/stdout:wo {
     var b1: [24]u8
     var b2: [24]u8
     var b3: [24]u8
@@ -113,10 +111,11 @@ func simEmitJson(ok: bool, file: str, seed: u64, runs: u64, passed: u64, failed:
     var b6: [24]u8
     print("{{\"ok\":{},\"file\":", ok)
     simPrintJsonStr(file)
+    print(",\"timed_out\":{},\"status\":{}", status == -2, status)
     println(",\"seed\":{},\"runs\":{},\"passed\":{},\"failed\":{},\"failing_seed\":{},\"deterministic\":{},\"fault_rate\":{}}}", simFmtU64(seed, b1[..]), simFmtU64(runs, b2[..]), simFmtU64(passed, b3[..]), simFmtU64(failed, b4[..]), simFmtU64(failingSeed, b5[..]), deterministic, simFmtU64(faultRate, b6[..]))
 }
 
-func simRunOnce(bin: str, seed: u64, startTime: u64, faultRate: u64, mut out: []mut u8, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+func simRunOnce(bin: str, seed: u64, startTime: u64, faultRate: u64, timeout: u64, mut out: []mut u8, outLen: &mut usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro {
     *outLen = 0
     var seedNum: [24]u8
     var timeNum: [24]u8
@@ -159,31 +158,21 @@ func simRunOnce(bin: str, seed: u64, startTime: u64, faultRate: u64, mut out: []
             envN += 1
         }
     }
+    // A pipe read can block before the parent's deadline is checked.
+    // Keep stdout in a private file and check its size while polling the child.
     var emptyArgs: [1]str
-    var stdinW: i32 = -1
-    var stdoutR: i32 = -1
-    let pid = proc.start_pipes(bin, emptyArgs[0..0], envItems[0..envN], "", &mut stdinW, &mut stdoutR)
+    let output = join(bin, ".out", "")
+    let fd = fs.open_excl(output, 384)
+    if fd.err != 0 {
+        return -1
+    }
+    defer fs.unlink(output)
+    defer fs.close(fd.val)
+    let pid = proc.start(bin, emptyArgs[0..0], envItems[0..envN], "", "/dev/null", output, "")
     if pid.err != 0 {
         return -1
     }
-    fs.close(stdinW)
-    var used: usize = 0
-    while true {
-        if used < out.len {
-            let rd = fs.read_fd(stdoutR, out[used..out.len])
-            if rd.err != 0 || rd.val == 0 {
-                break
-            }
-            used += rd.val
-        } else {
-            let rd = fs.read_fd(stdoutR, simDrainBuf[..])
-            if rd.err != 0 || rd.val == 0 {
-                break
-            }
-        }
-    }
-    fs.close(stdoutR)
-    * outLen = used
+    let start = clock.mono_ns()
     var code: i32 = 0
     while true {
         let done = proc.wait_nb(pid.val, &mut code)
@@ -191,25 +180,48 @@ func simRunOnce(bin: str, seed: u64, startTime: u64, faultRate: u64, mut out: []
             return -1
         }
         if done.val {
-            return code
+            break
         }
+        let expired = timeout > 0 && (clock.mono_ns() - start) / 1000000 >= timeout
+        let size = fs.fsize(fd.val)
+        if expired || size.err != 0 || size.val > (out.len as u64) {
+            proc.kill(pid.val, 9)
+            while true {
+                let reaped = proc.wait_nb(pid.val, &mut code)
+                if reaped.err != 0 || reaped.val {
+                    break
+                }
+                clock.sleep_ms(1)
+            }
+            return if expired {
+                -2
+            } else {
+                -3
+            }
+        }
+        clock.sleep_ms(1)
     }
-    return -1
+    let read = lk_read_small_file(output, out)
+    if read.err != 0 {
+        return -3
+    }
+    * outLen = read.val
+    return code
 }
 
-func simTempBin() -> str uses /env:ro {
+func simTempBin() -> str uses /env:ro, /clock:ro {
     var pidBuf: [24]u8
-    let pidText = simFmtU64(os.pid() as u64, pidBuf[..])
-    var tmp = join(temporaryFolder(), "/kuda-sim-", pidText)
-    if windows {
-        tmp = join(tmp, ".exe", "")
-    } else if !darwin {
-        tmp = join(tmp, ".elf", "")
-    }
-    return tmp
+    var tickBuf: [24]u8
+    let head = join(temporaryFolder(), "/kuda-sim-", simFmtU64(os.pid() as u64, pidBuf[..]))
+    return join(head, "-", simFmtU64(clock.mono_ns(), tickBuf[..]))
 }
 
-func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if darwin || windows {
+        eprintln("kuda sim: simulation requires Linux")
+        return 2
+    }
+    var timeout: u64 = 30000
     var seed: u64 = 1
     var runs: u64 = 10
     var faultRate: u64 = 0
@@ -239,6 +251,11 @@ func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:
         } else if arg.starts_with("--fault-rate=") {
             if !simParseU64(str.slice(arg, 13, arg.len), &mut faultRate) || faultRate > 1000 {
                 eprintln("kuda sim: --fault-rate must be between 0 and 1000")
+                return 2
+            }
+        } else if arg.starts_with("--timeout=") {
+            if !simParseU64(str.slice(arg, 10, arg.len), &mut timeout) {
+                eprintln("kuda sim: --timeout takes milliseconds")
                 return 2
             }
         } else if arg.starts_with("--time=") {
@@ -275,7 +292,7 @@ func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:
     if built.err != 0 || built.val != 0 {
         fs.unlink(tmpBin)
         if asJson {
-            simEmitJson(false, target, seed, runs, 0, runs, 0, false, faultRate)
+            simEmitJson(false, target, seed, runs, 0, runs, 0, false, faultRate, -1)
         } else if buildLen > 0 {
             eprintln("{}", simBuildOut[0..buildLen].as_str())
         } else {
@@ -293,19 +310,20 @@ func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:
     while idx < runs {
         let cur = seed + idx
         var lenA: usize = 0
-        let statusA = simRunOnce(tmpBin, cur, startTime, faultRate, simRunOutA[..], &mut lenA)
+        let statusA = simRunOnce(tmpBin, cur, startTime, faultRate, timeout, simRunOutA[..], &mut lenA)
         if statusA != 0 {
+            deterministic = false
             failed += 1
             failingSeed = cur
             failingStatus = statusA
             break
         }
-        if checkDet && (runs <= 5 || idx == 0) {
+        if checkDet {
             var lenB: usize = 0
-            let statusB = simRunOnce(tmpBin, cur, startTime, faultRate, simRunOutB[..], &mut lenB)
+            let statusB = simRunOnce(tmpBin, cur, startTime, faultRate, timeout, simRunOutB[..], &mut lenB)
             if statusB != statusA || !simBytesEq(simRunOutA[0..lenA], simRunOutB[0..lenB]) {
                 deterministic = false
-                nonDet = true
+                nonDet = statusB >= 0
                 failed += 1
                 failingSeed = cur
                 failingStatus = statusB
@@ -317,8 +335,13 @@ func simCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:
     }
     fs.unlink(tmpBin)
     let ok = failed == 0
+    if !asJson && failingStatus == -2 {
+        eprintln("kuda sim: run timed out after {} ms", timeout)
+    } else if !asJson && failingStatus == -3 {
+        eprintln("kuda sim: run output exceeded {} bytes or could not be read", SimMaxOut)
+    }
     if asJson {
-        simEmitJson(ok, target, seed, runs, passed, failed, failingSeed, deterministic, faultRate)
+        simEmitJson(ok, target, seed, runs, passed, failed, failingSeed, deterministic, faultRate, failingStatus)
     } else if ok {
         var b1: [24]u8
         var b2: [24]u8

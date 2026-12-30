@@ -164,6 +164,75 @@ KUDA_REPLAY=run.tape ./count
 - **A list of permissions.** `kuda build --seal` writes `<program>.seal.json` with the capabilities and system calls of the program, and the kernel enforces them. See [The sandbox](CELLS_RUNTIME.md).
 - **Locked sources.** If the project has a `kuda.lock`, `check` and `build` stop with `KD5010` when a source file changed, `.kd` or `.kdm`. `kuda lock .` writes the file, `kuda lock --verify .` compares it with the sources, and `kuda audit .` also reports dependencies that need more than the manifest allows. The compiler manual shows [how to work with a lockfile](../kudac/standalone/README.md#write-and-check-a-lockfile).
 
-## What is gone
+## Inspect a program
 
-The Go-based compiler had more commands: `fix`, `miri`, `mod` and `verify-receipt`, and eight others such as `eval`, `k8s` and `pprof`. It also wrote build receipts in the SLSA and CycloneDX formats. Today's compiler has none of these. When you type one of the first four, `kuda` names the last release that has it. The others are unknown commands. In both cases the status is 2. The source of that compiler is at the Git tag `bootstrap-go-archive`.
+Run these commands with the standalone compiler. Each accepts `--json`.
+
+| Command | What it checks |
+| --- | --- |
+| `kuda acid main.kd:12` | The function at line 12, its callers before inlining, and its permissions |
+| `kuda explain --caps main.kd` | Functions and the capabilities they use |
+| `kuda fix main.kd` | A proposed `uses` row for the entry point of one standalone file |
+| `kuda pprof top -n 10 app.prof` | The ten largest samples in a CPU profile. Add `--cum` to count time in callees |
+| `kuda verify-receipt app` | Whether a Linux ELF binary and its embedded `.kuda.seal` receipt agree |
+
+Read the change from `kuda fix` before applying it with `kuda fix --write main.kd`. The tool checks built-in operations reachable from `main` and runs `kuda check` on the proposed edit. It refuses to broaden an existing path grant. It replaces a regular file atomically, retains its basic permissions and refuses symbolic links.
+
+To collect a profile on Linux/amd64, build with `kuda build --pprof -o app main.kd` and start the program with `./app --cpuprofile=app.prof`.
+
+## Interpret a function
+
+```sh
+kuda miri main.kd
+kuda miri --fn answer --max-steps=200000 --json calc.kd
+```
+
+The interpreter runs the compiler's intermediate instructions. It checks memory accesses, division and explicit traps. The default budget is 100,000 steps. Select a function without parameters to see its result. The JSON report omits program output.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The run succeeded |
+| 1 | A runtime check failed (`KD8001`) or the program exited unsuccessfully (`KD8008`) |
+| 2 | Invalid arguments, an unsupported operation or an interpreter limit (`KD8007`) |
+
+Some system calls, callable initializers, arrays of text and aggregate results require a native run.
+
+## Repeat a simulation on Linux
+
+```sh
+kuda sim --seed=10 --runs=6 --timeout=30000 --json main.kd
+```
+
+Kuda builds the program once with `--tape`. It runs seeds 10 through 15 twice each and compares stdout and exit status. The first failure stops the run. `--no-determinism` skips the second executions. The default is ten seeds starting at 1. Each execution has a 30,000 ms wall-clock deadline and a 256 KiB stdout limit. `--timeout=0` removes the deadline.
+
+To replay a failing seed, build with `kuda build --tape -o app main.kd` and set these variables when starting the executable.
+
+| Variable | CLI option | Meaning |
+| --- | --- | --- |
+| `KUDA_SIM_SEED` | `--seed` | Unsigned seed for random bytes and fault injection |
+| `KUDA_SIM_TIME` | `--time` | Initial time in nanoseconds, default 1700000000000000000 |
+| `KUDA_SIM_FAULT_RATE` | `--fault-rate` | Faults per thousand eligible I/O operations, default 0 |
+
+Clock reads, sleeps and finite poll timeouts use virtual time. File and network operations still reach the host. Use disposable data. Simulation requires a seed and cannot run with `KUDA_RECORD` or `KUDA_REPLAY`.
+
+## Sign a module
+
+Keep the key and output archive outside the folder you pack.
+
+```sh
+kuda mod keygen --out author.key
+kuda mod pack --key author.key --out example.kdmod ./example
+kuda mod verify --pubkey "$PUBLISHER_KEY" example.kdmod
+```
+
+Give the verifier the hexadecimal public key you trust for the publisher. Obtain it independently of the archive. The command checks the public key, signature, file hashes, paths and policy. A match identifies the signer and the bytes. It cannot establish that running the code is safe.
+
+The key file contains `algorithm`, `seed` and `pubkey` lines. Keep the seed private. Key generation refuses to replace a file. Without `--out`, it prints the seed. Packing lists included files, skips hidden entries and the top-level `dist` folder, and refuses links and private key material. A bare line of 64 hexadecimal digits can be a private seed and is rejected too.
+
+A `KUDA-MOD-V1` archive has a signed metadata header, the ML-DSA-65 public key and signature, and sorted entries with path and content lengths, SHA-256 digest, relative path and bytes. The header includes a SHA-256 Merkle root. The limits are 256 files, 1 MiB per file, 4 MiB per archive and 64 distinct capabilities.
+
+Verification rejects build scripts, ambient initialization and declared `/unsafe` capabilities. `--allow-unsafe` permits that last category. `--pure` requires an additional conservative source check. The compiler lexer rejects imports, declared capabilities and potential calls, including calls in functions without a `uses` row. It can also reject parentheses in otherwise pure expressions. All three commands accept `--json`.
+
+## Earlier commands
+
+The last release with `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task` was v0.15.1. The earlier compiler also emitted SLSA and CycloneDX receipts. Its source is at the Git tag `bootstrap-go-archive`.

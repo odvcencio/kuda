@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Run `kuda miri` to interpret a program and `kuda sim` to compare repeated executions on Linux. The standalone compiler also provides `acid`, `fix`, `mod`, `pprof top`, `explain --caps` and `verify-receipt`. See the [tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
+
 ### Fixed
 
 - `kuda explain-error` knows `KD2603`, `KD2604` and `KD2605` (`@derive`) and `KD5015` (`kuda audit`: a version that is neither a tag nor a commit). The compiler printed these four codes, and `explain-error` answered `unknown diagnostic code`. The advice for `KD1000` named a Go test of the retired compiler; it now says to install the compiler again.

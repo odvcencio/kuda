@@ -1224,7 +1224,7 @@ The compiler is written in Kuda and builds itself. [`SELF_HOSTING.md`](SELF_HOST
 
 `kuda targets` prints the targets and the platforms of a native build. `kuda help` lists the commands, and `kuda help build` the options of one. The [compiler manual](../kudac/standalone/README.md) explains them.
 
-`kuda acid`, `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `pprof`, `resume` and `task` ended with the retired Go-based compiler. `v0.15.1` is the last release that has them.
+The [tooling guide](TOOLING_AND_ENTERPRISE.md#inspect-a-program) explains how to inspect a program with `kuda acid`, interpret it with `kuda miri`, simulate it with `kuda sim` and inspect a profile with `kuda pprof top`. The retired commands are `bootstrap`, `emit-c23-parser`, `eval`, `k8s`, `resume` and `task`.
 
 ---
 

@@ -230,7 +230,7 @@ Internals:
 | `cmd/`, `mcp/`, `kdm/` | Files left from the earlier compiler, which was written in Go |
 | `assets/` | Logos |
 
-The source of that earlier compiler is at the Git tag `bootstrap-go-archive`; its last release was `v0.15.1`. Four of its commands are still in `kuda help`: `fix`, `miri`, `mod` and `verify-receipt`. `kuda` refuses them with status 2 and says how to install `v0.15.1`.
+The source of the earlier compiler is at the Git tag `bootstrap-go-archive`. The standalone compiler implements `acid`, `fix`, `miri`, `mod`, `pprof`, `sim` and `verify-receipt` in Kuda. See [the tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
 
 ## Contributing, security and licence
 
