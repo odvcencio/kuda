@@ -25,16 +25,6 @@ struct ServerState {
     msize: u32,
 }
 
-var g_tcp_port: i64
-
-var g_tcp_ready: i64
-
-var g_unix_ready: i64
-
-var g_unix_done: i64
-
-var g_tcp_done: i64
-
 func qidEq(a: plan9.P9Qid, b: plan9.P9Qid) -> bool {
     return a.qtype == b.qtype && (a.version as u32) == (b.version as u32) && (a.path as u64) == (b.path as u64)
 }
@@ -521,43 +511,11 @@ func serveOneConn(conn: i32) -> !void uses /net:rw, /clock:ro {
     }
 }
 
-func runTcpServer() uses /net:rw, /clock:ro {
-    let ln = net.listen("127.0.0.1:0")
-    assert(ln.err == 0)
-    defer net.close(ln.val)
-    let port = net.local_port(ln.val)
-    assert(port.err == 0)
-    atomic.store_i64(&mut g_tcp_port, port.val as i64)
-    atomic.store_i64(&mut g_tcp_ready, 1)
-    let conn = net.accept_timeout(ln.val, 5000)
+func serveListener(listener: i32) uses /net:rw, /clock:ro {
+    let conn = net.accept_timeout(listener, 5000)
     assert(conn.err == 0)
-    let _ig = serveOneConn(conn.val)
-    atomic.store_i64(&mut g_tcp_done, 1)
-}
-
-func runUnixServer() uses /net:rw, /clock:ro, /fs:rw {
-    var sock_buf: [128]u8
-    var ep_buf: [140]u8
-    let pid = os.pid()
-    var n = appendBytes(sock_buf, 0, b"/tmp/kuda-plan9-test-")
-    n = appendUint(sock_buf, n, pid)
-    n = appendBytes(sock_buf, n, b".sock")
-    let sock_path = sock_buf[0..n].as_str()
-    var m = appendBytes(ep_buf, 0, b"unix:")
-    m = appendBytes(ep_buf, m, sock_buf[0..n])
-    let endpoint = ep_buf[0..m].as_str()
-    fs.unlink(sock_path)
-    let ln = net.listen(endpoint)
-    assert(ln.err == 0)
-    defer {
-        net.close(ln.val)
-        fs.unlink(sock_path)
-    }
-    atomic.store_i64(&mut g_unix_ready, 1)
-    let conn = net.accept_timeout(ln.val, 5000)
-    assert(conn.err == 0)
-    let _ig = serveOneConn(conn.val)
-    atomic.store_i64(&mut g_unix_done, 1)
+    let served = serveOneConn(conn.val)
+    assert(served.err == 0)
 }
 
 func exerciseClient(label: str, addr: str, req_msize: u32) -> !void uses /net:rw, /clock:ro, /io/stdout:wo {
@@ -605,44 +563,42 @@ func exerciseClient(label: str, addr: str, req_msize: u32) -> !void uses /net:rw
     println("PASS live 9P2000.L {} (msize={} negotiated={})", label, req_msize, c.msize)
 }
 
-func runTcpClient() uses /net:rw, /clock:ro, /io/stdout:wo {
-    while atomic.load_i64(&g_tcp_ready) == 0 {
-        clock.sleep_ms(5)
-    }
-    var addr_buf: [64]u8
-    var n = appendBytes(addr_buf, 0, b"127.0.0.1:")
-    n = appendUint(addr_buf, n, atomic.load_i64(&g_tcp_port) as usize)
-    let res = exerciseClient("TCP", addr_buf[0..n].as_str(), 4096)
-    assert(res.err == 0)
-    while atomic.load_i64(&g_tcp_done) == 0 {
-        clock.sleep_ms(5)
-    }
+func runClient(label: str, addr: str, size: u32) uses /net:rw, /clock:ro, /io/stdout:wo {
+    let result = exerciseClient(label, addr, size)
+    assert(result.err == 0)
 }
 
-func runUnixClient() uses /net:rw, /clock:ro, /io/stdout:wo {
-    while atomic.load_i64(&g_unix_ready) == 0 {
-        clock.sleep_ms(5)
-    }
-    var ep_buf: [140]u8
-    let pid = os.pid()
-    var m = appendBytes(ep_buf, 0, b"unix:/tmp/kuda-plan9-test-")
-    m = appendUint(ep_buf, m, pid)
-    m = appendBytes(ep_buf, m, b".sock")
-    let res = exerciseClient("AF_UNIX", ep_buf[0..m].as_str(), 256)
-    assert(res.err == 0)
-    while atomic.load_i64(&g_unix_done) == 0 {
-        clock.sleep_ms(5)
-    }
-}
-
+// Listen before starting either branch. Once the client closes, let the
+// par join run the server to completion instead of sleeping on a done flag.
 func testLiveTransports() -> !void uses /net:rw, /clock:ro, /fs:rw, /io/stdout:wo {
+    let tcp = net.listen("127.0.0.1:0")?
+    defer net.close(tcp)
+    let port = net.local_port(tcp)?
+    var addr: [64]u8
+    var n = appendBytes(addr, 0, b"127.0.0.1:")
+    n = appendUint(addr, n, port as usize)
+    let host = addr[0..n].as_str()
     par {
-        runTcpServer()
-        runTcpClient()
+        serveListener(tcp)
+        runClient("TCP", host, 4096)
+    }
+    var ep: [140]u8
+    var m = appendBytes(ep, 0, b"unix:")
+    let start = m
+    m = appendBytes(ep, m, b"/tmp/kuda-plan9-test-")
+    m = appendUint(ep, m, os.pid())
+    m = appendBytes(ep, m, b".sock")
+    let path = ep[start..m].as_str()
+    let endpoint = ep[0..m].as_str()
+    fs.unlink(path)
+    let sock = net.listen(endpoint)?
+    defer {
+        net.close(sock)
+        fs.unlink(path)
     }
     par {
-        runUnixServer()
-        runUnixClient()
+        serveListener(sock)
+        runClient("AF_UNIX", endpoint, 256)
     }
 }
 

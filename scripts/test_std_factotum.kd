@@ -11,14 +11,6 @@ import (
     std.plan9 as p9
 )
 
-var g_srv_ready: i64
-
-var g_srv_done: i64
-
-var g_seal_ready: i64
-
-var g_seal_done: i64
-
 func bytesEq(a: []u8, b: []u8) -> bool {
     if a.len != b.len {
         return false
@@ -192,67 +184,50 @@ func makeSockPath(mut buf: []mut u8, suffix: []u8) -> usize {
     return n
 }
 
-func runDirectUnixServer() uses /net:rw, /clock:ro, /fs:rw {
+// The client makes blocking calls. Give it its own process so it cannot
+// occupy the worker that must accept and answer the connection.
+func runUnixPair(suffix: []u8, sealed: str) -> !void uses /net:rw, /clock:ro, /fs:rw, /proc:exec {
     var sbuf: [128]u8
-    var ep_buf: [160]u8
-    let slen = makeSockPath(sbuf, b"-direct.sock")
-    let sock_path = sbuf[0..slen].as_str()
-    var m = appendBytes(ep_buf, 0, b"unix:")
-    m = appendBytes(ep_buf, m, sock_path.bytes())
-    let endpoint = ep_buf[0..m].as_str()
-    fs.unlink(sock_path)
-    let ln = net.listen(endpoint)
-    assert(ln.err == 0)
+    let slen = makeSockPath(sbuf, suffix)
+    let path = sbuf[0..slen].as_str()
+    var ep: [160]u8
+    var n = appendBytes(ep, 0, b"unix:")
+    n = appendBytes(ep, n, path.bytes())
+    fs.unlink(path)
+    let listener = net.listen(ep[0..n].as_str())?
     defer {
-        net.close(ln.val)
-        fs.unlink(sock_path)
+        net.close(listener)
+        fs.unlink(path)
     }
-    var v: ft.Vault
-    let sr = seedVault(&mut v)
-    assert(sr.err == 0)
-    atomic.store_i64(&mut g_srv_ready, 1)
-    let conn = net.accept_timeout(ln.val, 15000)
-    assert(conn.err == 0)
-    let _ig = ft.ServeConn(&mut v, conn.val, 15000)
-    net.close(conn.val)
-    ft.VaultWipe(&mut v)
-    atomic.store_i64(&mut g_srv_done, 1)
+    var vault: ft.Vault
+    seedVault(&mut vault)?
+    defer ft.VaultWipe(&mut vault)
+    var exe: [4096]u8
+    let self = os.self_exe(exe[..])
+    let args = ["--client", path, sealed]
+    var env: [0]str
+    let child = proc.start(self, args[..], env[..], "", "", "", "")?
+    let conn = net.accept_timeout(listener, 15000)
+    var served = false
+    if conn.err == 0 {
+        let result = ft.ServeConn(&mut vault, conn.val, 15000)
+        net.close(conn.val)
+        served = result.err == 0
+    }
+    var code: i32
+    let deadline = clock.mono_ns() + 15000000000u64
+    var stopped = false
+    while !(proc.wait_nb(child, &mut code)?) {
+        if !stopped && (!served || clock.mono_ns() >= deadline) {
+            let _stop = proc.kill(child, 9)
+            stopped = true
+        }
+        clock.sleep_ms(1)
+    }
+    assert(served && !stopped && code == 0)
 }
 
-func runSealUnixServer() uses /net:rw, /clock:ro, /fs:rw {
-    var sbuf: [128]u8
-    var ep_buf: [160]u8
-    let slen = makeSockPath(sbuf, b"-seal.sock")
-    let sock_path = sbuf[0..slen].as_str()
-    var m = appendBytes(ep_buf, 0, b"unix:")
-    m = appendBytes(ep_buf, m, sock_path.bytes())
-    let endpoint = ep_buf[0..m].as_str()
-    fs.unlink(sock_path)
-    let ln = net.listen(endpoint)
-    assert(ln.err == 0)
-    defer {
-        net.close(ln.val)
-        fs.unlink(sock_path)
-    }
-    var v: ft.Vault
-    let sr = seedVault(&mut v)
-    assert(sr.err == 0)
-    atomic.store_i64(&mut g_seal_ready, 1)
-    let conn = net.accept_timeout(ln.val, 15000)
-    assert(conn.err == 0)
-    let _ig = ft.ServeConn(&mut v, conn.val, 15000)
-    net.close(conn.val)
-    ft.VaultWipe(&mut v)
-    atomic.store_i64(&mut g_seal_done, 1)
-}
-
-func runDirectClient() uses /factotum:ctl, /clock:ro, /io/stdout:wo {
-    while atomic.load_i64(&g_srv_ready) == 0 {
-        clock.sleep_ms(5)
-    }
-    var sbuf: [128]u8
-    let slen = makeSockPath(sbuf, b"-direct.sock")
-    let sock_path = sbuf[0..slen].as_str()
+func runDirectClient(sock_path: str) uses /factotum:ctl, /clock:ro, /io/stdout:wo {
     var c = ft.ClientDialUnix(sock_path, 5000)
     assert(c.err == 0)
     var client = c.val
@@ -283,13 +258,7 @@ func runDirectClient() uses /factotum:ctl, /clock:ro, /io/stdout:wo {
     println("PASS live AF_UNIX Factotum <-> ClientDialUnix")
 }
 
-func runSealedBinaryClient(bin_path: str) uses /proc:exec, /clock:ro, /io/stdout:wo {
-    while atomic.load_i64(&g_seal_ready) == 0 {
-        clock.sleep_ms(5)
-    }
-    var sbuf: [128]u8
-    let slen = makeSockPath(sbuf, b"-seal.sock")
-    let sock_path = sbuf[0..slen].as_str()
+func runSealedBinaryClient(bin_path: str, sock_path: str) uses /proc:exec, /clock:ro, /io/stdout:wo {
     var out_buf: [4096]u8
     var out_len: usize = 0
     var args: [1]str = [sock_path]
@@ -301,13 +270,8 @@ func runSealedBinaryClient(bin_path: str) uses /proc:exec, /clock:ro, /io/stdout
 }
 
 func testLiveUnixAndSealProof(kuda_bin: str) -> !void uses /net:rw, /factotum:ctl, /clock:ro, /fs:rw, /proc:exec, /io/stdout:wo {
-    // 1. Live in-process AF_UNIX Factotum <-> ClientDialUnix.
-    atomic.store_i64(&mut g_srv_ready, 0)
-    atomic.store_i64(&mut g_srv_done, 0)
-    par {
-        runDirectUnixServer()
-        runDirectClient()
-    }
+    // 1. Live AF_UNIX client and server.
+    runUnixPair(b"-direct.sock", "")?
     // 2. Build & verify live --seal binary declaring ONLY /factotum:ctl, /clock:ro, /io/stdout:wo.
     var dir_buf: [128]u8
     var src_buf: [160]u8
@@ -344,12 +308,7 @@ func testLiveUnixAndSealProof(kuda_bin: str) -> !void uses /net:rw, /factotum:ct
     assert(!info.Network && !info.EnvRead && !info.FsRead && !info.FsWrite && !info.ProcExec)
     println("PASS VerifyElfSeal (Factotum=true, Network=false, EnvRead=false, FsRead=false, FsWrite=false)")
     // Execute the sealed binary live against our AF_UNIX Factotum server.
-    atomic.store_i64(&mut g_seal_ready, 0)
-    atomic.store_i64(&mut g_seal_done, 0)
-    par {
-        runSealUnixServer()
-        runSealedBinaryClient(bin_path)
-    }
+    runUnixPair(b"-seal.sock", bin_path)?
     // 3. Negative KD4201 compiler check: missing /factotum:ctl must fail.
     let neg_src = "pkg main\nimport std.factotum as ft\nfunc main() -> !i32 uses /net:rw, /clock:ro {\n    var c = ft.ClientDialUnix(\"/tmp/x.sock\", 1000)?\n    ft.ClientClose(&mut c)\n    return 0\n}\n"
     let _nw = fs.write_file(neg_path, neg_src.bytes())?
@@ -610,6 +569,14 @@ func testManifestAllowlist(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/
 }
 
 func main() -> !i32 uses /io/stdout:wo, /net:rw, /factotum:ctl, /clock:ro, /rand:ro, /fs:rw, /proc:exec {
+    if os.argc() == 4 && os.argv(1) == "--client" {
+        if os.argv(3) == "" {
+            runDirectClient(os.argv(2))
+        } else {
+            runSealedBinaryClient(os.argv(3), os.argv(2))
+        }
+        return 0
+    }
     if os.argc() < 2 {
         println("usage: test_std_factotum.kd <path-to-kuda>")
         return 2
