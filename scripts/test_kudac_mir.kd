@@ -1212,6 +1212,74 @@ func pick(body: str) -> str {
     return cat("func host.pick(i64, i64) -> i64 {\n", cat(body, "}\n"))
 }
 
+// The address of a function and a call through it. No program of this version
+// brings them to MIR, because a function that holds a function value takes the
+// direct path. These texts test the reader and the rules.
+const Valued = """
+    pkg host
+    func next(a: i64) -> i64 { return a + 1 }
+    func next2(a: i64) -> i64 { return a + 2 }
+    func apply(f: func(i64) -> i64, a: i64) -> i64 { return f(a) }
+    func pick(a: i64, b: i64) -> i64 { return apply(next, a) + apply(next2, b) }
+    func main() -> i32 uses /io/stdout:wo { println(pick(os.argc() as i64, 9)); return 0 }
+
+    """
+
+func valued() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    save(path("host.kd"), Valued)
+    refuses("the verifier accepts function addresses and an indirect call", 0, 0, pick("""
+        b1:
+          %1: i64 = param 0
+          %2: ptr = funcaddr host.next2
+          %3: ptr = funcaddr lambda 0
+          %4: i64 = callind func(i64) -> i64 %2(%1)
+          %5: i64 = callind func(i64) -> i64 %3(7) block 0
+          %6: i64 = add %4, %5
+          ret %6
+
+        """))
+    refuses("rule 2: a function address that is not a pointer", 3, 2, pick("""
+        b1:
+          %1: i64 = funcaddr host.next
+          ret %1
+
+        """))
+    refuses("rule 2: an indirect call with another result type", 4, 2, pick("""
+        b1:
+          %1: ptr = funcaddr host.next
+          %2: bool = callind func(i64) -> i64 %1(1)
+          ret %2
+
+        """))
+    refuses("rule 4: an indirect call with too few arguments", 4, 4, pick("""
+        b1:
+          %1: ptr = funcaddr host.next
+          %2: i64 = callind func(i64) -> i64 %1()
+          ret %2
+
+        """))
+    refuses("rule 4: an indirect call with too many arguments", 4, 4, pick("""
+        b1:
+          %1: ptr = funcaddr host.next
+          %2: i64 = callind func(i64) -> i64 %1(1, 2)
+          ret %2
+
+        """))
+    unreadable("the address of a function that the program lacks is reported", 3, "the program has no function of this name", pick("""
+        b1:
+          %1: ptr = funcaddr host.nex
+          ret 1
+
+        """))
+    unreadable("a function type that the program lacks is reported", 4, "the program has no function type of this form", pick("""
+        b1:
+          %1: ptr = funcaddr host.next
+          %2: i64 = callind func(u8) -> i64 %1(1)
+          ret %2
+
+        """))
+}
+
 func rules() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     save(path("host.kd"), Host)
     refuses("the verifier accepts a correct function", 0, 0, pick("""
@@ -1373,6 +1441,8 @@ func rules() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
           ret %3
 
         """))
+    valued()
+    save(path("host.kd"), Host)
     unreadable("a value number that the reader cannot hold is reported", 4, "the number of a value is too large", pick("""
         b1:
           %1: i64 = param 0
@@ -1405,6 +1475,33 @@ func options() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let mir = cat(text(), "")
     refusesNothing("the verifier accepts what --mir=print writes", mir)
     verdict("a program built with --mir=print runs", run(path("option"), empty[..], 30000) == 0 && text() == "10\n")
+    // One line of MIR stands for the files that the program carries.
+    let carried = """
+        pkg carried
+        func size() -> usize { return os.resources().len }
+        func main() -> i32 uses /io/stdout:wo { println(size() > 0); return 0 }
+        """
+    let files = built(carried, "--mir=print") == 0 && has(": ptr = resources\n")
+    refusesNothing("the verifier accepts os.resources as --mir=print writes it", cat(text(), ""))
+    verdict("--mir=print writes os.resources", files)
+    // MIR has no vector code for a comparison, so the function takes the
+    // direct path and is not in the text.
+    let compared = """
+        pkg compared
+        func same(xs: []u8, ys: []u8) -> bool {
+            guard xs.len == ys.len else { return false }
+            for i in 0..xs.len { if xs[i] != ys[i] { return false } }
+            return true
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            var a: [99]u8
+            println(same(a[0..os.argc()], a[1..1 + os.argc()]))
+            return 0
+        }
+        """
+    verdict("a comparison with vector code takes the direct path", built(compared, "--mir=count") == 0 && has("mir: 1 fell back: a loop with vector code\n"))
+    verdict("--mir=print leaves out a function of the direct path", built(compared, "--mir=print") == 0 && has("func compared.main(") && !has("func compared.same("))
+    verdict("the program with the comparison runs", run(path("option"), empty[..], 30000) == 0 && text() == "true\n")
     // A check that the compiler proved is not in the MIR, in no instance of a
     // function. The others are.
     let proven = """
@@ -1447,10 +1544,31 @@ func options() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             }
             return sum
         }
+        func outside() -> i32 {
+            alt {
+                timeout(1ms) => { return 1 },
+            }
+            return 0
+        }
+        func main() -> i32 uses /io/stdout:wo { println(kept(10) + (outside() as usize) - 1); return 0 }
+        """
+    verdict("a function outside the subset takes the direct path", built(mixed, "--mir=count") == 0 && has("mir: 1 fell back: the statement alt\n"))
+    verdict("a program of both kinds runs", run(path("option"), empty[..], 30000) == 0 && text() == "285\n")
+    let arenaOk = """
+        pkg arena_ok
+        func kept(n: usize) -> usize {
+            var sum: usize = 0
+            arena a(4096) {
+                let xs = a.alloc_zeroed(n)
+                for i in 0..n { xs[i] = (i * i) as u8 }
+                for x in xs { sum += x as usize }
+            }
+            return sum
+        }
         func main() -> i32 uses /io/stdout:wo { println(kept(10)); return 0 }
         """
-    verdict("a function outside the subset takes the direct path", built(mixed, "--mir=count") == 0 && has("mir: 1 fell back: the statement arena\n"))
-    verdict("a program of both kinds runs", run(path("option"), empty[..], 30000) == 0 && text() == "285\n")
+    verdict("an arena function compiles through MIR", built(arenaOk, "--mir=count") == 0 && has(" 0 fell back\n"))
+    verdict("the MIR arena program runs", run(path("option"), empty[..], 30000) == 0 && text() == "285\n")
     // The condition expects a bool of the comparison, not of the match.
     let inside = """
         pkg inside

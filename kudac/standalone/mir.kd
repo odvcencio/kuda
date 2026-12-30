@@ -65,7 +65,10 @@ const (
     MMove: usize = 38 // copy c elements of n bytes to a from b (forward when overlapping, not memmove)
     MSum: usize = 39 // sum b elements of n bytes at a into ty
     MAtomic: usize = 40 // atomic op s (0=load,1=store,2=xchg,3=add,4=sub,5=cas) at a with b(, c)
-    MOps: usize = 41
+    MResources: usize = 41 // address of embedded resource descriptor
+    MFuncAddr: usize = 42 // address of function n, or lambda s-1 when s != 0
+    MCallInd: usize = 43 // indirect call of fn ptr c (Callable type s) with mirArgs[a..a+b], block at slot n-1
+    MOps: usize = 44
 )
 
 // Which fields of an instruction are values.
@@ -98,6 +101,7 @@ struct MirBlock {
     sealed: bool,
     dead: bool, // no path leads here
     depth: usize, // the number of loops around it
+    body: usize, // the token that opens the body of the `for` loop that starts here
     order: usize, // its position in mirOrder plus 1
     above: usize, // immediate dominator
     seen: usize,
@@ -230,6 +234,7 @@ func mirReset(f: usize) {
     mirReason = ""
     mirLowered = false
     mirVarHigh = 0
+    mirWides = 0
 }
 
 // --- Instructions ---
@@ -308,14 +313,14 @@ func mirEnds(op: usize) -> bool {
 // 17..18: Cmp/Fcmp (3), 19..20: Conv/Bits (1), 21: Pick (7), 22..24: Frame/Global/Text (0),
 // 25..26: Addr/Load (3), 27: Store (7), 28: Copy (3), 29: Zero (1), 30..31: Fill/Same (7),
 // 32: Check (3), 33: Call (8), 34: Jump (0), 35..37: Branch/Ret/Trap (1), 38: Move (7),
-// 39: Sum (3), 40: Atomic (7).
+// 39: Sum (3), 40: Atomic (7), 41..42: Resources/FuncAddr (0), 43: CallInd (12).
 // The fields of an operation that hold values. The text holds one byte for each
 // operation. A package table would say the same, but v0.20.0 cannot build one.
 func mirUses(op: usize) -> usize {
     if op >= MOps {
         return 0
     }
-    return b"\x00\x00\x00\x00\x08\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x01\x01\x03\x03\x01\x01\x07\x00\x00\x00\x03\x03\x07\x03\x01\x07\x07\x03\x08\x00\x01\x01\x01\x07\x03\x07"[op] as usize
+    return b"\x00\x00\x00\x00\x08\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x01\x01\x03\x03\x01\x01\x07\x00\x00\x00\x03\x03\x07\x03\x01\x07\x07\x03\x08\x00\x01\x01\x01\x07\x03\x07\x00\x00\x0c"[op] as usize
 }
 
 // The instruction has no effect besides its value.
@@ -325,7 +330,7 @@ func mirPure(op: usize) -> bool {
 
 // The instruction can change memory.
 func mirWrites(op: usize) -> bool {
-    return op >= MStore && op <= MFill || op == MMove || op == MAtomic || op == MCall
+    return op >= MStore && op <= MFill || op == MMove || op == MAtomic || op == MCall || op == MCallInd || op == MResources
 }
 
 // A value that the emitter writes where it is used, so it needs no register.
@@ -535,6 +540,26 @@ func mirRefuses(f: usize) -> str {
     return ""
 }
 
+// Each loop that the direct path gave vector code, from number `from` on, has
+// it in MIR too. The direct path knows two shapes that MIR lacks: a comparison
+// of elements, and a fill or a copy with an index check that stays in the loop.
+func mirKeepsVectors(from: usize) -> bool {
+    if checkTally.loops - from > vectorBodies.len {
+        return false
+    }
+    for k in from..checkTally.loops {
+        var i: usize = 0
+        while i < mirWides && mirWide[i] != vectorBodies[k % vectorBodies.len] {
+            i += 1
+        }
+        if i == mirWides {
+            return false
+        }
+        mirWide[i] = 0
+    }
+    return true
+}
+
 // Replace the code that the direct path wrote for function f since from. The
 // result is false if the function stays with the direct path.
 func mirFunction(f: usize, from: Mark) -> bool {
@@ -547,10 +572,6 @@ func mirFunction(f: usize, from: Mark) -> bool {
         mirWhy[f] = "an option that needs the direct code"
         return false
     }
-    if checkTally.loops > from.checks.loops {
-        mirWhy[f] = "a loop with vector code"
-        return false
-    }
     mirReset(f)
     let bar = mirRefuses(f)
     if bar != "" {
@@ -560,6 +581,12 @@ func mirFunction(f: usize, from: Mark) -> bool {
     mirBuild(f)
     if !mirHalted {
         mirImprove()
+    }
+    if !mirHalted && !mirKeepsVectors(from.checks.loops) {
+        mirStop("a loop with vector code")
+    }
+    if mirShow && !mirHalted {
+        mirPrintFunction()
     }
     if !mirHalted {
         mirAllocate()

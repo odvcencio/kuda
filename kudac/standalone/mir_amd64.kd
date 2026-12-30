@@ -708,3 +708,122 @@ func mirLongCopy(i: usize) {
     int32(insts[i].n)
     raw(b"\xf3\xa4")
 }
+
+// Elementwise vector setup: stash srcB pointer in scratch xmm2 (never allocated).
+func mirVecSetup(i: usize) {
+    mirFetch(0, insts[i].b)
+    // movq xmm2, rax
+    raw(b"\x66\x48\x0f\x6e\xd0")
+}
+
+// Elementwise vector loop via 128-bit SSE2 (no SSE4.1 required), with runtime
+// aliasing guard and scalar tail. Tags:
+// 1..3 = i32/u32 (+, -, *), 4..6 = f32 (+, -, *), 7..9 = f64 (+, -, *).
+func mirVecOut(i: usize) {
+    let tag = insts[i].s
+    let bytes = insts[i].n
+    mirMoves = 0
+    mirAddMove(mirWhere(insts[i].a), 7) // rdi = dst
+    mirAddMove(mirWhere(insts[i].b), 6) // rsi = srcA
+    mirAddMove(mirWhere(insts[i].c), 2) // rdx = count
+    mirShuffle()
+    // movq rax, xmm2 (srcB)
+    raw(b"\x66\x48\x0f\x7e\xd0")
+    // test rdx, rdx; je done
+    raw(b"\x48\x85\xd2")
+    let done0 = jump(4)
+    // rdx = totalBytes = count << log
+    shift(4, 2, power(bytes), true)
+    // Aliasing guard: if (dst > srcA && dst - srcA < totalBytes) -> scalar
+    raw(b"\x48\x39\xf7")
+    let okA = jump(6)
+    raw(b"\x48\x89\xf9\x48\x29\xf1\x48\x39\xd1")
+    let scalarA = jump(2)
+    here(okA)
+    // Aliasing guard: if (dst > srcB && dst - srcB < totalBytes) -> scalar
+    raw(b"\x48\x39\xc7")
+    let okB = jump(6)
+    raw(b"\x48\x89\xf9\x48\x29\xc1\x48\x39\xd1")
+    let scalarB = jump(2)
+    here(okB)
+    // Vector 16-byte loop
+    raw(b"\x48\x83\xea\x10")
+    let tail = jump(2)
+    let loop16 = pc
+    // movdqu xmm0, [rsi]; movdqu xmm1, [rax]
+    raw(b"\xf3\x0f\x6f\x06\xf3\x0f\x6f\x08")
+    if tag == 1 {
+        raw(b"\x66\x0f\xfe\xc1") // paddd xmm0, xmm1
+    } else if tag == 2 {
+        raw(b"\x66\x0f\xfa\xc1") // psubd xmm0, xmm1
+    } else if tag == 3 {
+        // Pure SSE2 4x32-bit multiply (low 32 bits of each lane).
+        raw(b"\x66\x0f\x6f\xd0") // movdqa xmm2, xmm0
+        raw(b"\x66\x0f\xf4\xc1") // pmuludq xmm0, xmm1
+        raw(b"\x66\x0f\x70\xd2\xf5") // pshufd xmm2, xmm2, 0xf5
+        raw(b"\x66\x0f\x70\xc9\xf5") // pshufd xmm1, xmm1, 0xf5
+        raw(b"\x66\x0f\xf4\xd1") // pmuludq xmm2, xmm1
+        raw(b"\x66\x0f\x70\xc0\x08") // pshufd xmm0, xmm0, 0x08
+        raw(b"\x66\x0f\x70\xd2\x08") // pshufd xmm2, xmm2, 0x08
+        raw(b"\x66\x0f\x62\xc2") // punpckldq xmm0, xmm2
+    } else if tag == 4 {
+        raw(b"\x0f\x58\xc1") // addps xmm0, xmm1
+    } else if tag == 5 {
+        raw(b"\x0f\x5c\xc1") // subps xmm0, xmm1
+    } else if tag == 6 {
+        raw(b"\x0f\x59\xc1") // mulps xmm0, xmm1
+    } else if tag == 7 {
+        raw(b"\x66\x0f\x58\xc1") // addpd xmm0, xmm1
+    } else if tag == 8 {
+        raw(b"\x66\x0f\x5c\xc1") // subpd xmm0, xmm1
+    } else {
+        raw(b"\x66\x0f\x59\xc1") // mulpd xmm0, xmm1
+    }
+    // movdqu [rdi], xmm0; add rsi, 16; add rax, 16; add rdi, 16; sub rdx, 16; jae loop16
+    raw(b"\xf3\x0f\x7f\x07\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xc7\x10\x48\x83\xea\x10")
+    fix(jump(3), loop16)
+    here(tail)
+    raw(b"\x48\x83\xc2\x10")
+    let done1 = jump(4)
+    here(scalarA)
+    here(scalarB)
+    let sc = pc
+    if tag <= 3 {
+        raw(b"\x8b\x0e") // mov ecx, [rsi]
+        if tag == 1 {
+            raw(b"\x03\x08") // add ecx, [rax]
+        } else if tag == 2 {
+            raw(b"\x2b\x08") // sub ecx, [rax]
+        } else {
+            raw(b"\x0f\xaf\x08") // imul ecx, [rax]
+        }
+        raw(b"\x89\x0f") // mov [rdi], ecx
+    } else if tag <= 6 {
+        raw(b"\xf3\x0f\x10\x06") // movss xmm0, [rsi]
+        if tag == 4 {
+            raw(b"\xf3\x0f\x58\x00") // addss xmm0, [rax]
+        } else if tag == 5 {
+            raw(b"\xf3\x0f\x5c\x00") // subss xmm0, [rax]
+        } else {
+            raw(b"\xf3\x0f\x59\x00") // mulss xmm0, [rax]
+        }
+        raw(b"\xf3\x0f\x11\x07") // movss [rdi], xmm0
+    } else {
+        raw(b"\xf2\x0f\x10\x06") // movsd xmm0, [rsi]
+        if tag == 7 {
+            raw(b"\xf2\x0f\x58\x00") // addsd xmm0, [rax]
+        } else if tag == 8 {
+            raw(b"\xf2\x0f\x5c\x00") // subsd xmm0, [rax]
+        } else {
+            raw(b"\xf2\x0f\x59\x00") // mulsd xmm0, [rax]
+        }
+        raw(b"\xf2\x0f\x11\x07") // movsd [rdi], xmm0
+    }
+    arith(0, 6, constant(bytes), true)
+    arith(0, 0, constant(bytes), true)
+    arith(0, 7, constant(bytes), true)
+    arith(5, 2, constant(bytes), true)
+    fix(jump(5), sc)
+    here(done0)
+    here(done1)
+}

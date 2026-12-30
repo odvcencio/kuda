@@ -11,9 +11,15 @@ var mirKeeps: [32]usize // registers that a call keeps, in order of choice
 
 var mirKeepCount: usize
 
+var mirKeepMask: usize
+
 var mirLoses: [32]usize
 
 var mirLoseCount: usize
+
+var mirLoseMask: usize
+
+var mirIndSlot: usize
 
 var mirCopies: usize // a set
 
@@ -83,6 +89,7 @@ func mirAllocate() {
 // A parameter that travels in memory becomes a store into the argument block
 // of the call. The registers of the others stay operands of the call.
 func mirConvention() {
+    mirIndSlot = 0
     for k in 0..placed {
         let b = mirOrder[k]
         var i = blocks[b].first
@@ -90,6 +97,8 @@ func mirConvention() {
             let next = insts[i].next
             if insts[i].op == MCall {
                 mirPass(b, i)
+            } else if insts[i].op == MCallInd {
+                mirPassInd(b, i)
             }
             i = next
         }
@@ -134,6 +143,44 @@ func mirPassWord(b: usize, i: usize, ty: usize, to: usize, n: usize, x: usize) {
     insts[s].n = n
     insts[s].c = x
     mirInsert(b, insts[i].prev, s)
+}
+
+func mirPassInd(b: usize, i: usize) {
+    let f = signatureRoutine(types[insts[i].s].length)
+    var from = insts[i].a
+    var kept = from
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        let x = mirArgs[from]
+        let size = types[p.ty].size
+        if p.reg != 0 {
+            mirArgs[kept] = x
+            kept += 1
+        } else if size != 0 {
+            let to = mirLeaf(MFrame, MirPtr, insts[i].n - 1 + p.offset)
+            if view(p.ty) {
+                mirPassWord(b, i, MirPtr, to, 0, x)
+                mirPassWord(b, i, U64, to, 8, mirArgs[from + 1])
+            } else if block(p.ty) {
+                let c = mirNew(MCopy, Void)
+                insts[c].a = to
+                insts[c].b = x
+                insts[c].n = size
+                mirInsert(b, insts[i].prev, c)
+            } else {
+                mirPassWord(b, i, mirType(p.ty), to, 0, x)
+            }
+        }
+        from += mirWidth(p.ty)
+    }
+    insts[i].b = kept - insts[i].a
+    if mirIndSlot == 0 {
+        mirIndSlot = mirPeak + 1
+        mirPeak += 8
+    }
+    let fnHome = mirLeaf(MFrame, MirPtr, mirIndSlot - 1)
+    mirPassWord(b, i, MirPtr, fnHome, 0, insts[i].c)
+    insts[i].c = fnHome
 }
 
 // An edge from a block with two exits to a block with phis gets a block of
@@ -224,6 +271,18 @@ func mirAskArguments(i: usize) {
     }
 }
 
+func mirAskIndArguments(i: usize) {
+    let f = signatureRoutine(types[insts[i].s].length)
+    var at = insts[i].a
+    for j in 0..funcs[f].args {
+        let p = formal[funcs[f].firstArg + j]
+        if p.reg != 0 {
+            mirAsked[mirArgs[at]] = (p.reg + 1) as u8
+            at += 1
+        }
+    }
+}
+
 func mirNumberUses() {
     mirUseTotal = 0
     for i in 0..instCount + 1 {
@@ -261,6 +320,8 @@ func mirNumberUses() {
             }
             if insts[i].op == MCall {
                 mirAskArguments(i)
+            } else if insts[i].op == MCallInd {
+                mirAskIndArguments(i)
             }
             if insts[i].op == MParam {
                 mirAsked[i] = (formal[funcs[mirFn].firstArg + insts[i].n].reg + 1) as u8
@@ -322,7 +383,7 @@ func mirIntervals() {
             }
             mirCallsTo[p / 2] = calls as u32
             mirCopiesTo[p / 2] = copies as u32
-            if insts[i].op == MCall || insts[i].op == MAtomic {
+            if insts[i].op == MCall || insts[i].op == MCallInd || insts[i].op == MAtomic {
                 calls += 1
             }
             if insts[i].op == MSame || insts[i].op == MFill || insts[i].op == MMove || insts[i].op == MSum || (insts[i].op == MCopy || insts[i].op == MZero) && insts[i].n > 128 {
@@ -509,9 +570,7 @@ func mirBarred(x: usize) -> usize {
     // An event at position p touches the values that live before and after
     // it. A long copy also needs its own operands elsewhere.
     if mirCallsTo[to / 2] > mirCallsTo[(from + 1) / 2] {
-        for r in mirLoses[0..mirLoseCount] {
-            set |= 1 << r
-        }
+        set |= mirLoseMask
     }
     if mirCopiesTo[to / 2 + 1 - to % 2] > mirCopiesTo[(from + 1) / 2] {
         set |= mirCopies
@@ -564,12 +623,7 @@ func mirGive(x: usize, r: usize) {
 }
 
 func mirIsKept(r: usize) -> bool {
-    for i in 0..mirKeepCount {
-        if mirKeeps[i] == r {
-            return true
-        }
-    }
-    return false
+    return ((mirKeepMask >> r) & 1) != 0
 }
 
 func mirPick(x: usize) -> bool {
