@@ -1,0 +1,581 @@
+// Multi-plane linear Studio Film & AOV Engine backed by a caller-owned buffer
+// slice (no hardcoded 2048px resolution cap), online Welford mean/M2 luminance
+// variance, beauty-reconstruction verification, and multi-part ZIP/HALF/FLOAT/
+// UINT + Cryptomatte 1.2.0 OpenEXR 2.0+ export via exr_studio.kd.
+pkg std.selena
+
+// Standard studio AOV plane indices.
+const (
+    AovBeauty: usize = 0
+    AovEmission: usize = 1
+    AovDirectDiffuse: usize = 2
+    AovIndirectDiffuse: usize = 3
+    AovDirectGlossy: usize = 4
+    AovIndirectGlossy: usize = 5
+    AovTransmission: usize = 6
+    AovVolume: usize = 7
+    AovAlbedo: usize = 8
+    AovNormal: usize = 9
+    AovDepth: usize = 10
+    AovMotion: usize = 11
+    AovVariance: usize = 12
+    AovSampleCount: usize = 13
+    AovPlaneCount: usize = 14
+    // Bitmask covering the 7 additive radiance components that sum to beauty.
+    AovAdditiveMask: u64 = 0x00fe // bits 1..7
+    // Packed f64 layout per pixel (AoS for cache-local multi-AOV splatting):
+    //   0..3   beauty (R, G, B)
+    //   3..6   emission (R, G, B)
+    //   6..9   direct_diffuse (R, G, B)
+    //   9..12  indirect_diffuse (R, G, B)
+    //   12..15 direct_glossy (R, G, B)
+    //   15..18 indirect_glossy (R, G, B)
+    //   18..21 transmission (R, G, B)
+    //   21..24 volume (R, G, B)
+    //   24..27 albedo (R, G, B)
+    //   27..30 normal (X, Y, Z)
+    //   30     depth (Z)
+    //   31..33 motion (X, Y)
+    //   33     variance (sample variance of beauty luminance)
+    //   34     sample_count
+    //   35     internal Welford mean of beauty luminance
+    //   36     internal Welford M2 of beauty luminance
+    StudioFilmStride: usize = 37
+    filmOffBeauty: usize = 0
+    filmOffEmission: usize = 3
+    filmOffDirectDiffuse: usize = 6
+    filmOffIndirectDiffuse: usize = 9
+    filmOffDirectGlossy: usize = 12
+    filmOffIndirectGlossy: usize = 15
+    filmOffTransmission: usize = 18
+    filmOffVolume: usize = 21
+    filmOffAlbedo: usize = 24
+    filmOffNormal: usize = 27
+    filmOffDepth: usize = 30
+    filmOffMotion: usize = 31
+    filmOffVariance: usize = 33
+    filmOffCount: usize = 34
+    filmOffMean: usize = 35
+    filmOffM2: usize = 36
+    // Default internal arena size used by ExportStudioExr (2 MiB). Larger
+    // frames use ExportStudioExrWithScratch with a caller-owned staging slice.
+    filmExrArenaBytes: usize = 2097152
+)
+
+enum FilmErr {
+    InvalidSize,
+    Overflow,
+    ShortBuffer,
+}
+
+// Multi-plane linear film backed entirely by the caller's slice.
+struct StudioFilm {
+    width: usize,
+    height: usize,
+    buf: []mut f64,
+}
+
+func StudioFilmRequiredLen(width: usize, height: usize) -> usize {
+    if width == 0 || height == 0 {
+        return 0
+    }
+    let maxPixels = 0x7fffffffffffffffusize / StudioFilmStride
+    if width > maxPixels / height {
+        return 0
+    }
+    return width * height * StudioFilmStride
+}
+
+func StudioFilmClear(film: &mut StudioFilm) {
+    let total = StudioFilmRequiredLen(film.width, film.height)
+    guard total > 0 && film.buf.len >= total else {
+        return
+    }
+    for i in 0..total {
+        film.buf[i] = 0.0
+    }
+}
+
+func StudioFilmInit(width: usize, height: usize, mut buf: []mut f64) -> StudioFilm ! FilmErr {
+    guard width > 0 && height > 0 else {
+        fail FilmErr.InvalidSize
+    }
+    let needed = StudioFilmRequiredLen(width, height)
+    guard needed > 0 else {
+        fail FilmErr.Overflow
+    }
+    guard buf.len >= needed else {
+        fail FilmErr.ShortBuffer
+    }
+    for i in 0..needed {
+        buf[i] = 0.0
+    }
+    return StudioFilm.{ width: width, height: height, buf: buf[..needed] }
+}
+
+func filmAbsF64(x: f64) -> f64 {
+    return if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+func filmLuminance(rgb: Vec3) -> f64 {
+    return 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+}
+
+func filmWelfordUpdate(film: &mut StudioFilm, base: usize, lum: f64) {
+    let n = film.buf[base + filmOffCount] + 1.0
+    film.buf[base + filmOffCount] = n
+    let mean = film.buf[base + filmOffMean]
+    let delta = lum - mean
+    let newMean = mean + delta / n
+    let delta2 = lum - newMean
+    film.buf[base + filmOffMean] = newMean
+    film.buf[base + filmOffM2] += delta * delta2
+    if n >= 2.0 {
+        film.buf[base + filmOffVariance] = film.buf[base + filmOffM2] / (n - 1.0)
+    } else {
+        film.buf[base + filmOffVariance] = 0.0
+    }
+}
+
+func filmPlaneOffset(aovId: usize) -> usize {
+    return match aovId {
+        0 => filmOffBeauty,
+        1 => filmOffEmission,
+        2 => filmOffDirectDiffuse,
+        3 => filmOffIndirectDiffuse,
+        4 => filmOffDirectGlossy,
+        5 => filmOffIndirectGlossy,
+        6 => filmOffTransmission,
+        7 => filmOffVolume,
+        8 => filmOffAlbedo,
+        9 => filmOffNormal,
+        10 => filmOffDepth,
+        11 => filmOffMotion,
+        12 => filmOffVariance,
+        13 => filmOffCount,
+        _ => filmOffBeauty,
+    }
+}
+
+func filmAddRgbAt(film: &mut StudioFilm, base: usize, off: usize, rgb: Vec3) {
+    film.buf[base + off] += rgb.x
+    film.buf[base + off + 1] += rgb.y
+    film.buf[base + off + 2] += rgb.z
+}
+
+// Splat a contribution into a specific AOV plane. Additive radiance components
+// (AovEmission..AovVolume) also accumulate into AovBeauty and update the online
+// Welford luminance variance estimator.
+func SplatComponent(film: &mut StudioFilm, x: usize, y: usize, aovId: usize, rgb: Vec3) {
+    guard x < film.width && y < film.height && aovId < AovPlaneCount else {
+        return
+    }
+    let base = (y * film.width + x) * StudioFilmStride
+    if aovId == AovBeauty {
+        filmAddRgbAt(film, base, filmOffBeauty, rgb)
+        filmWelfordUpdate(film, base, filmLuminance(rgb))
+        return
+    }
+    if aovId >= AovEmission && aovId <= AovVolume {
+        filmAddRgbAt(film, base, filmPlaneOffset(aovId), rgb)
+        filmAddRgbAt(film, base, filmOffBeauty, rgb)
+        filmWelfordUpdate(film, base, filmLuminance(rgb))
+        return
+    }
+    if aovId == AovAlbedo || aovId == AovNormal {
+        filmAddRgbAt(film, base, filmPlaneOffset(aovId), rgb)
+        return
+    }
+    if aovId == AovDepth {
+        film.buf[base + filmOffDepth] += rgb.x
+        return
+    }
+    if aovId == AovMotion {
+        film.buf[base + filmOffMotion] += rgb.x
+        film.buf[base + filmOffMotion + 1] += rgb.y
+        return
+    }
+}
+
+// Route one path sample's radiance into AovBeauty (once, updating Welford
+// variance once) and into every matched additive component plane in aovMask
+// (bits AovEmission..AovVolume).
+func SplatPath(film: &mut StudioFilm, x: usize, y: usize, aovMask: u64, rgb: Vec3) {
+    guard x < film.width && y < film.height else {
+        return
+    }
+    let base = (y * film.width + x) * StudioFilmStride
+    let compMask = aovMask & AovAdditiveMask
+    if compMask == 0 && (aovMask & (1u64 << (AovBeauty as u64))) == 0 {
+        return
+    }
+    filmAddRgbAt(film, base, filmOffBeauty, rgb)
+    filmWelfordUpdate(film, base, filmLuminance(rgb))
+    for aovId in AovEmission..AovVolume + 1 {
+        if (compMask & (1u64 << (aovId as u64))) != 0 {
+            filmAddRgbAt(film, base, filmPlaneOffset(aovId), rgb)
+        }
+    }
+}
+
+func FilmPixelRgb(film: &StudioFilm, x: usize, y: usize, aovId: usize) -> Vec3 {
+    guard x < film.width && y < film.height && aovId <= AovNormal else {
+        return Vec3.{  }
+    }
+    let base = (y * film.width + x) * StudioFilmStride
+    let off = filmPlaneOffset(aovId)
+    return Vec3.{ x: film.buf[base + off], y: film.buf[base + off + 1], z: film.buf[base + off + 2] }
+}
+
+func FilmPixelScalar(film: &StudioFilm, x: usize, y: usize, aovId: usize) -> f64 {
+    guard x < film.width && y < film.height && (aovId == AovDepth || aovId == AovVariance || aovId == AovSampleCount) else {
+        return 0.0
+    }
+    let base = (y * film.width + x) * StudioFilmStride
+    return film.buf[base + filmPlaneOffset(aovId)]
+}
+
+func FilmPixelVariance(film: &StudioFilm, x: usize, y: usize) -> f64 {
+    return FilmPixelScalar(film, x, y, AovVariance)
+}
+
+func FilmPixelSampleCount(film: &StudioFilm, x: usize, y: usize) -> f64 {
+    return FilmPixelScalar(film, x, y, AovSampleCount)
+}
+
+// Compute the maximum per-pixel channel residual between beauty and the sum of
+// emission + direct_diffuse + indirect_diffuse + direct_glossy +
+// indirect_glossy + transmission + volume.
+func VerifyBeautyReconstruction(film: &StudioFilm, tol: f64) -> f64 {
+    let _unusedTol = tol
+    var maxRes: f64 = 0.0
+    let count = film.width * film.height
+    for p in 0..count {
+        let base = p * StudioFilmStride
+        for c in 0..3 {
+            let beauty = film.buf[base + filmOffBeauty + c]
+            let recon = film.buf[base + filmOffEmission + c] + film.buf[base + filmOffDirectDiffuse + c] + film.buf[base + filmOffIndirectDiffuse + c] + film.buf[base + filmOffDirectGlossy + c] + film.buf[base + filmOffIndirectGlossy + c] + film.buf[base + filmOffTransmission + c] + film.buf[base + filmOffVolume + c]
+            let res = filmAbsF64(beauty - recon)
+            if res > maxRes {
+                maxRes = res
+            }
+        }
+    }
+    return maxRes
+}
+
+func filmPutU16LE(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+}
+
+func filmPutU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+func filmPackHalf3(film: &StudioFilm, planeOff: usize, swapRB: bool, mut dst: []mut u8) {
+    let w = film.width
+    let h = film.height
+    let rowBytes = w * 6
+    for y in 0..h {
+        let rBase = y * rowBytes
+        for x in 0..w {
+            let pBase = (y * w + x) * StudioFilmStride + planeOff
+            let c0 = film.buf[pBase] as f32
+            let c1 = film.buf[pBase + 1] as f32
+            let c2 = film.buf[pBase + 2] as f32
+            // OpenEXR channels are sorted alphabetically: B, G, R for color parts
+            // and X, Y, Z for normal.
+            let ch0 = if swapRB {
+                c2
+            } else {
+                c0
+            }
+            let ch2 = if swapRB {
+                c0
+            } else {
+                c2
+            }
+            filmPutU16LE(dst, rBase + x * 2, F32ToHalf(ch0))
+            filmPutU16LE(dst, rBase + w * 2 + x * 2, F32ToHalf(c1))
+            filmPutU16LE(dst, rBase + w * 4 + x * 2, F32ToHalf(ch2))
+        }
+    }
+}
+
+func filmPackFloat1(film: &StudioFilm, planeOff: usize, mut dst: []mut u8) {
+    let w = film.width
+    let h = film.height
+    for y in 0..h {
+        let rBase = y * w * 4
+        for x in 0..w {
+            let v = film.buf[(y * w + x) * StudioFilmStride + planeOff] as f32
+            filmPutU32LE(dst, rBase + x * 4, math.f32_bits(v))
+        }
+    }
+}
+
+func filmPackFloat2(film: &StudioFilm, planeOff: usize, mut dst: []mut u8) {
+    let w = film.width
+    let h = film.height
+    for y in 0..h {
+        let rBase = y * w * 8
+        for x in 0..w {
+            let pBase = (y * w + x) * StudioFilmStride + planeOff
+            filmPutU32LE(dst, rBase + x * 4, math.f32_bits(film.buf[pBase] as f32))
+            filmPutU32LE(dst, rBase + w * 4 + x * 4, math.f32_bits(film.buf[pBase + 1] as f32))
+        }
+    }
+}
+
+func filmPackUint1(film: &StudioFilm, planeOff: usize, mut dst: []mut u8) {
+    let w = film.width
+    let h = film.height
+    for y in 0..h {
+        let rBase = y * w * 4
+        for x in 0..w {
+            let raw = film.buf[(y * w + x) * StudioFilmStride + planeOff]
+            let u: u32 = if raw <= 0.0 {
+                0
+            } else {
+                raw as u32
+            }
+            filmPutU32LE(dst, rBase + x * 4, u)
+        }
+    }
+}
+
+func filmPackCrypto(film: &StudioFilm, cryptoIds: []u32, mut dst: []mut u8) {
+    let w = film.width
+    let h = film.height
+    let rowBytes = w * 16
+    for y in 0..h {
+        let rBase = y * rowBytes
+        for x in 0..w {
+            let pix = y * w + x
+            var id0: f32 = 0.0f32
+            var cov0: f32 = 0.0f32
+            if pix < cryptoIds.len && cryptoIds[pix] != 0 {
+                let rawId: [1]f32 = [CryptoHashToFloat32(cryptoIds[pix])]
+                let rawCov: [1]f32 = [1.0f32]
+                let top = CryptoTopK(rawId[..], rawCov[..])
+                if top.count > 0 {
+                    id0 = top.entries[0].id
+                    cov0 = top.entries[0].coverage
+                }
+            }
+            // Channels sorted alphabetically: CryptoObject00.{A,B,G,R}
+            filmPutU32LE(dst, rBase + x * 4, math.f32_bits(0.0f32))
+            filmPutU32LE(dst, rBase + w * 4 + x * 4, math.f32_bits(0.0f32))
+            filmPutU32LE(dst, rBase + w * 8 + x * 4, math.f32_bits(cov0))
+            filmPutU32LE(dst, rBase + w * 12 + x * 4, math.f32_bits(id0))
+        }
+    }
+}
+
+// Compute the exact staging byte count needed by ExportStudioExrWithScratch.
+// Returns 0 on invalid dimensions or overflow.
+func StudioExrScratchSize(width: usize, height: usize, hasCrypto: bool) -> usize {
+    guard width > 0 && height > 0 else {
+        return 0
+    }
+    let maxPixels = 0x7fffffffffffffffusize / 128
+    guard width <= maxPixels / height else {
+        return 0
+    }
+    let pixels = width * height
+    // 10 HALF*3 parts (60B/px) + depth(4) + motion(8) + variance(4) + count(4) = 80B/px
+    // Optional CryptoObject00 RGBA FLOAT = 16B/px
+    let pixelBytes = pixels * (if hasCrypto {
+        96usize
+    } else {
+        80usize
+    }
+    )
+    let maxRowBytes = width * (if hasCrypto {
+        16usize
+    } else {
+        8usize
+    }
+    )
+    let chunkScratch = maxRowBytes * EXR_ZIP_LINES
+    let headerScratch: usize = if hasCrypto {
+        4352 // 256 key bytes + 4096 manifest bytes
+    } else {
+        0
+    }
+    return pixelBytes + chunkScratch + headerScratch
+}
+
+// Export all 14 StudioFilm AOV planes (and optional Cryptomatte 1.2.0
+// CryptoObject part) into a multi-part ZIP-compressed OpenEXR 2.0+ stream using
+// a caller-owned staging buffer.
+// cryptoIds holds per-pixel MurmurHash3_32 hashes matching cryptoNames.
+func ExportStudioExrWithScratch(film: &StudioFilm, cryptoIds: []u32, cryptoNames: []str, mut staging: []mut u8, mut outBytes: []mut u8) -> usize ! ExrErr {
+    guard film.width > 0 && film.height > 0 && film.buf.len >= StudioFilmRequiredLen(film.width, film.height) else {
+        fail ExrErr.InvalidSpec
+    }
+    let hasCrypto = cryptoIds.len > 0 || cryptoNames.len > 0
+    let need = StudioExrScratchSize(film.width, film.height, hasCrypto)
+    guard need > 0 && staging.len >= need else {
+        fail ExrErr.Short
+    }
+    let pixels = film.width * film.height
+    let half3Bytes = pixels * 6
+    let float1Bytes = pixels * 4
+    let float2Bytes = pixels * 8
+    let cryptoBytes: usize = if hasCrypto {
+        pixels * 16
+    } else {
+        0
+    }
+    let keyBytes: usize = if hasCrypto {
+        256
+    } else {
+        0
+    }
+    let manifestBytes: usize = if hasCrypto {
+        4096
+    } else {
+        0
+    }
+    var off: usize = 0
+    let bBeauty = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bEmis = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bDDiff = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bIDiff = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bDGloss = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bIGloss = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bTrans = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bVol = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bAlbedo = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bNormal = staging[off..off + half3Bytes]
+    off += half3Bytes
+    let bDepth = staging[off..off + float1Bytes]
+    off += float1Bytes
+    let bMotion = staging[off..off + float2Bytes]
+    off += float2Bytes
+    let bVar = staging[off..off + float1Bytes]
+    off += float1Bytes
+    let bCount = staging[off..off + float1Bytes]
+    off += float1Bytes
+    let bCrypto = staging[off..off + cryptoBytes]
+    off += cryptoBytes
+    let keyBuf = staging[off..off + keyBytes]
+    off += keyBytes
+    let manifestBuf = staging[off..off + manifestBytes]
+    off += manifestBytes
+    let zipScratch = staging[off..]
+    // Pack planar scanlines.
+    filmPackHalf3(film, filmOffBeauty, true, bBeauty)
+    filmPackHalf3(film, filmOffEmission, true, bEmis)
+    filmPackHalf3(film, filmOffDirectDiffuse, true, bDDiff)
+    filmPackHalf3(film, filmOffIndirectDiffuse, true, bIDiff)
+    filmPackHalf3(film, filmOffDirectGlossy, true, bDGloss)
+    filmPackHalf3(film, filmOffIndirectGlossy, true, bIGloss)
+    filmPackHalf3(film, filmOffTransmission, true, bTrans)
+    filmPackHalf3(film, filmOffVolume, true, bVol)
+    filmPackHalf3(film, filmOffAlbedo, true, bAlbedo)
+    filmPackHalf3(film, filmOffNormal, false, bNormal)
+    filmPackFloat1(film, filmOffDepth, bDepth)
+    filmPackFloat2(film, filmOffMotion, bMotion)
+    filmPackFloat1(film, filmOffVariance, bVar)
+    filmPackUint1(film, filmOffCount, bCount)
+    if hasCrypto {
+        filmPackCrypto(film, cryptoIds, bCrypto)
+    }
+    let bgrHalf: [3]ExrChannelSpec = [ExrChannelSpec.{ name: "B", pixelType: EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "G", pixelType: EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "R", pixelType: EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let xyzHalf: [3]ExrChannelSpec = [ExrChannelSpec.{ name: "X", pixelType: EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "Y", pixelType: EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "Z", pixelType: EXR_HALF, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let depthCh: [1]ExrChannelSpec = [ExrChannelSpec.{ name: "Z", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let motionCh: [2]ExrChannelSpec = [ExrChannelSpec.{ name: "X", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "Y", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let varCh: [1]ExrChannelSpec = [ExrChannelSpec.{ name: "V", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let countCh: [1]ExrChannelSpec = [ExrChannelSpec.{ name: "N", pixelType: EXR_UINT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    let cryptoCh: [4]ExrChannelSpec = [ExrChannelSpec.{ name: "CryptoObject00.A", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "CryptoObject00.B", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "CryptoObject00.G", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }, ExrChannelSpec.{ name: "CryptoObject00.R", pixelType: EXR_FLOAT, pLinear: 0, xSampling: 1, ySampling: 1 }]
+    var cryptoAttrs: [4]ExrStringAttr
+    if hasCrypto {
+        let _nAttrs = CryptoFormatHeaders("CryptoObject", cryptoNames, keyBuf, manifestBuf, cryptoAttrs[..])?
+    }
+    var parts: [15]ExrPartSpec
+    var payloads: [15]ExrPartPayload
+    parts[0] = ExrPartSpec.{ name: "beauty", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[0] = ExrPartPayload.{ isDeep: false, pixels: bBeauty, deepCounts: [], deepSamples: [] }
+    parts[1] = ExrPartSpec.{ name: "emission", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[1] = ExrPartPayload.{ isDeep: false, pixels: bEmis, deepCounts: [], deepSamples: [] }
+    parts[2] = ExrPartSpec.{ name: "direct_diffuse", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[2] = ExrPartPayload.{ isDeep: false, pixels: bDDiff, deepCounts: [], deepSamples: [] }
+    parts[3] = ExrPartSpec.{ name: "indirect_diffuse", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[3] = ExrPartPayload.{ isDeep: false, pixels: bIDiff, deepCounts: [], deepSamples: [] }
+    parts[4] = ExrPartSpec.{ name: "direct_glossy", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[4] = ExrPartPayload.{ isDeep: false, pixels: bDGloss, deepCounts: [], deepSamples: [] }
+    parts[5] = ExrPartSpec.{ name: "indirect_glossy", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[5] = ExrPartPayload.{ isDeep: false, pixels: bIGloss, deepCounts: [], deepSamples: [] }
+    parts[6] = ExrPartSpec.{ name: "transmission", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[6] = ExrPartPayload.{ isDeep: false, pixels: bTrans, deepCounts: [], deepSamples: [] }
+    parts[7] = ExrPartSpec.{ name: "volume", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[7] = ExrPartPayload.{ isDeep: false, pixels: bVol, deepCounts: [], deepSamples: [] }
+    parts[8] = ExrPartSpec.{ name: "albedo", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: bgrHalf[..], attrs: [] }
+    payloads[8] = ExrPartPayload.{ isDeep: false, pixels: bAlbedo, deepCounts: [], deepSamples: [] }
+    parts[9] = ExrPartSpec.{ name: "normal", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: xyzHalf[..], attrs: [] }
+    payloads[9] = ExrPartPayload.{ isDeep: false, pixels: bNormal, deepCounts: [], deepSamples: [] }
+    parts[10] = ExrPartSpec.{ name: "depth", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: depthCh[..], attrs: [] }
+    payloads[10] = ExrPartPayload.{ isDeep: false, pixels: bDepth, deepCounts: [], deepSamples: [] }
+    parts[11] = ExrPartSpec.{ name: "motion", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: motionCh[..], attrs: [] }
+    payloads[11] = ExrPartPayload.{ isDeep: false, pixels: bMotion, deepCounts: [], deepSamples: [] }
+    parts[12] = ExrPartSpec.{ name: "variance", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: varCh[..], attrs: [] }
+    payloads[12] = ExrPartPayload.{ isDeep: false, pixels: bVar, deepCounts: [], deepSamples: [] }
+    parts[13] = ExrPartSpec.{ name: "sample_count", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: countCh[..], attrs: [] }
+    payloads[13] = ExrPartPayload.{ isDeep: false, pixels: bCount, deepCounts: [], deepSamples: [] }
+    parts[14] = ExrPartSpec.{ name: "CryptoObject", kind: "scanlineimage", width: film.width, height: film.height, compression: EXR_COMPRESSION_ZIP, channels: cryptoCh[..], attrs: cryptoAttrs[..] }
+    payloads[14] = ExrPartPayload.{ isDeep: false, pixels: bCrypto, deepCounts: [], deepSamples: [] }
+    let partCount: usize = if hasCrypto {
+        15
+    } else {
+        14
+    }
+    return ExrEncodeMultiPart(parts[..partCount], payloads[..partCount], outBytes, zipScratch)?
+}
+
+// Export all 14 StudioFilm AOV planes (and optional Cryptomatte 1.2.0
+// CryptoObject part) into a multi-part ZIP-compressed OpenEXR 2.0+ stream.
+// Uses an internal 2 MiB arena; for very large frames call
+// ExportStudioExrWithScratch directly.
+func ExportStudioExr(film: &StudioFilm, cryptoIds: []u32, cryptoNames: []str, mut outBytes: []mut u8) -> usize ! ExrErr {
+    let hasCrypto = cryptoIds.len > 0 || cryptoNames.len > 0
+    let need = StudioExrScratchSize(film.width, film.height, hasCrypto)
+    guard need > 0 && need <= filmExrArenaBytes else {
+        fail ExrErr.Short
+    }
+    var written: usize = 0
+    var failed = false
+    var errVal = ExrErr.Short
+    arena stage(2097152) {
+        let staging = stage.alloc_zeroed(need)
+        let res = ExportStudioExrWithScratch(film, cryptoIds, cryptoNames, staging, outBytes)
+        if res.err != 0 {
+            failed = true
+            errVal = res.err
+        } else {
+            written = res.val
+        }
+    }
+    if failed {
+        fail errVal
+    }
+    return written
+}

@@ -1,0 +1,570 @@
+pkg selena_compiler
+
+import std.text
+
+const (
+    NumElems: usize = 67
+    TolF32: f64 = 0.0001
+)
+
+func bkPutF32LE(mut buf: []mut u8, off: usize, v: f32) {
+    let bits = math.f32_bits(v)
+    buf[off] = (bits & 0xffu32) as u8
+    buf[off + 1] = ((bits >> 8u32) & 0xffu32) as u8
+    buf[off + 2] = ((bits >> 16u32) & 0xffu32) as u8
+    buf[off + 3] = ((bits >> 24u32) & 0xffu32) as u8
+}
+
+func bkGetF32LE(buf: []u8, off: usize) -> f32 {
+    let bits = (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32) | ((buf[off + 3] as u32) << 24u32)
+    return math.f32_from_bits(bits)
+}
+
+func bkParseF64(s: str) -> f64 {
+    var i: usize = 0
+    while i < s.len && (s[i] == 32 || s[i] == 9 || s[i] == 13) {
+        i += 1
+    }
+    var neg = false
+    if i < s.len && s[i] == 45 {
+        neg = true
+        i += 1
+    }
+    var v: f64 = 0.0
+    var div: f64 = 1.0
+    var frac = false
+    while i < s.len {
+        let c = s[i]
+        if c == 46 && !frac {
+            frac = true
+        } else if c >= 48 && c <= 57 {
+            v = v * 10.0 + ((c - 48) as f64)
+            if frac {
+                div *= 10.0
+            }
+        } else if c == 101 || c == 69 {
+            i += 1
+            var eneg = false
+            if i < s.len && s[i] == 45 {
+                eneg = true
+                i += 1
+            } else if i < s.len && s[i] == 43 {
+                i += 1
+            }
+            var exp: i32 = 0
+            while i < s.len && s[i] >= 48 && s[i] <= 57 {
+                exp = exp * 10 + ((s[i] - 48) as i32)
+                i += 1
+            }
+            var scale: f64 = 1.0
+            for _ in 0..exp {
+                scale *= 10.0
+            }
+            if eneg {
+                v /= scale
+            } else {
+                v *= scale
+            }
+            break
+        } else {
+            break
+        }
+        i += 1
+    }
+    let out = v / div
+    return if neg {
+        -out
+    } else {
+        out
+    }
+}
+
+func bkCheckDeterminism(name: str, m: &SirModule) -> bool uses /io/stderr:wo {
+    var wgA: [32768]u8
+    var wgB: [32768]u8
+    let wgLenA = EmitWgsl(m, wgA[..]) ?? 0
+    let wgLenB = EmitWgsl(m, wgB[..]) ?? 0
+    if wgLenA == 0 || wgLenA != wgLenB {
+        eprintln("FAIL {} WGSL len {} != {}", name, wgLenA, wgLenB)
+        return false
+    }
+    for i in 0..wgLenA {
+        if wgA[i] != wgB[i] {
+            eprintln("FAIL {} WGSL nondeterministic at {}", name, i)
+            return false
+        }
+    }
+    var msA: [32768]u8
+    var msB: [32768]u8
+    let msLenA = EmitMsl(m, msA[..]) ?? 0
+    let msLenB = EmitMsl(m, msB[..]) ?? 0
+    if msLenA == 0 || msLenA != msLenB {
+        eprintln("FAIL {} MSL len {} != {}", name, msLenA, msLenB)
+        return false
+    }
+    for i in 0..msLenA {
+        if msA[i] != msB[i] {
+            eprintln("FAIL {} MSL nondeterministic at {}", name, i)
+            return false
+        }
+    }
+    var kdA: [32768]u8
+    var kdB: [32768]u8
+    let kdLenA = EmitKudaF64(m, kdA[..]) ?? 0
+    let kdLenB = EmitKudaF64(m, kdB[..]) ?? 0
+    if kdLenA == 0 || kdLenA != kdLenB {
+        eprintln("FAIL {} KudaF64 len {} != {}", name, kdLenA, kdLenB)
+        return false
+    }
+    for i in 0..kdLenA {
+        if kdA[i] != kdB[i] {
+            eprintln("FAIL {} KudaF64 nondeterministic at {}", name, i)
+            return false
+        }
+    }
+    var spvA: [16384]u8
+    var spvB: [16384]u8
+    let spvLenA = EmitSpirvBytes(m, spvA[..]) ?? 0
+    let spvLenB = EmitSpirvBytes(m, spvB[..]) ?? 0
+    if spvLenA == 0 || spvLenA != spvLenB {
+        eprintln("FAIL {} SPIR-V len {} != {}", name, spvLenA, spvLenB)
+        return false
+    }
+    for i in 0..spvLenA {
+        if spvA[i] != spvB[i] {
+            eprintln("FAIL {} SPIR-V nondeterministic at {}", name, i)
+            return false
+        }
+    }
+    return true
+}
+
+func bkSpirvVal(spvPath: str, spvBytes: []u8) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let wr = fs.write_file(spvPath, spvBytes)
+    if wr.err != 0 || wr.val != spvBytes.len {
+        eprintln("FAIL write {}", spvPath)
+        return false
+    }
+    var out: [8192]u8
+    var outLen: usize = 0
+    let args: [3]str = ["--target-env", "vulkan1.3", spvPath]
+    let pr = proc.run("/usr/bin/spirv-val", args[..], b"", out[..], &mut outLen, 15000)
+    if pr.err != 0 || pr.val != 0 {
+        eprintln("FAIL spirv-val exit={} err={}: {}", pr.val, pr.err, out[0..outLen].as_str())
+        return false
+    }
+    return true
+}
+
+func bkCompileAndRunKuda(kdPath: str, binPath: str, src: []u8, mut stdoutBuf: []mut u8, outLen: &mut usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let wr = fs.write_file(kdPath, src)
+    if wr.err != 0 || wr.val != src.len {
+        eprintln("FAIL write {}", kdPath)
+        return false
+    }
+    var buildOut: [8192]u8
+    var buildLen: usize = 0
+    let bArgs: [4]str = ["build", "-o", binPath, kdPath]
+    let bpr = proc.run("/tmp/kuda-w1-s2", bArgs[..], b"", buildOut[..], &mut buildLen, 30000)
+    if bpr.err != 0 || bpr.val != 0 {
+        eprintln("FAIL kuda-w1-s2 build {} exit={} err={}: {}", kdPath, bpr.val, bpr.err, buildOut[0..buildLen].as_str())
+        return false
+    }
+    let rArgs: [0]str = []
+    let rpr = proc.run(binPath, rArgs[..], b"", stdoutBuf, outLen, 15000)
+    if rpr.err != 0 || rpr.val != 0 {
+        eprintln("FAIL run {} exit={} err={}", binPath, rpr.val, rpr.err)
+        return false
+    }
+    return true
+}
+
+func bkTestPrefixSum() -> bool uses /fs:rw, /proc:exec, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = """
+        compute {
+            @group(0) @binding(0) storage read inBuf: []float;
+            @group(0) @binding(1) storage read_write outBuf: []float;
+            @workgroup(64) kernel prefixSum(gid: global_invocation_id) {
+                if gid.x < arrayLength(&inBuf) && gid.x < arrayLength(&outBuf) {
+                    var acc: float = 0.0;
+                    for i in 0..gid.x + 1u {
+                        acc = acc + inBuf[i];
+                    }
+                    outBuf[gid.x] = acc;
+                }
+            }
+        }
+        """
+    var m: SirModule
+    let d = SirLower(src, &mut m)
+    if !d.ok {
+        eprintln("FAIL prefixSum SirLower line={}: {}", d.line, d.msg)
+        return false
+    }
+    if !bkCheckDeterminism("prefixSum", &m) {
+        return false
+    }
+    // 1. Emit SPIR-V 1.5 and validate with spirv-val vulkan1.3.
+    var spv: [16384]u8
+    let spvLen = EmitSpirvBytes(&m, spv[..]) ?? 0
+    let spvPath = "/tmp/selena_backend_prefix.spv"
+    defer fs.unlink(spvPath)
+    if !bkSpirvVal(spvPath, spv[0..spvLen]) {
+        return false
+    }
+    // 2. Emit WGSL and verify key structure.
+    var wgslBuf: [32768]u8
+    let wgslLen = EmitWgsl(&m, wgslBuf[..]) ?? 0
+    let wgsl = wgslBuf[0..wgslLen].as_str()
+    if !str.contains(wgsl, "@compute @workgroup_size(64, 1, 1)") || !str.contains(wgsl, "@group(0) @binding(0)") || !str.contains(wgsl, "@group(0) @binding(1)") || !str.contains(wgsl, "arrayLength(&inBuf") || !str.contains(wgsl, "loop {") {
+        eprintln("FAIL prefixSum WGSL structure:\n{}", wgsl)
+        return false
+    }
+    // 3. Emit MSL and verify key structure.
+    var mslBuf: [32768]u8
+    let mslLen = EmitMsl(&m, mslBuf[..]) ?? 0
+    let msl = mslBuf[0..mslLen].as_str()
+    if !str.contains(msl, "#include <metal_stdlib>") || !str.contains(msl, "using namespace metal;") || !str.contains(msl, "kernel void prefixSum") || !str.contains(msl, "[[buffer(0)]]") || !str.contains(msl, "[[buffer(1)]]") || !str.contains(msl, "[[buffer(8)]]") || !str.contains(msl, "[[buffer(9)]]") || !str.contains(msl, "[[thread_position_in_grid]]") {
+        eprintln("FAIL prefixSum MSL structure:\n{}", msl)
+        return false
+    }
+    // 4. Emit Kuda f64 CPU reference -> /tmp/selena_cpu_ref.kd, compile & run via /tmp/kuda-w1-s2.
+    var kdBuf: [49152]u8
+    let kdLen = EmitKudaF64(&m, kdBuf[..]) ?? 0
+    let driver = """
+
+        func main() -> i32 uses /io/stdout:wo {
+            var inData: [67]f64
+            var outData: [67]f64
+            for i in 0..67 {
+                inData[i] = (i + 1) as f64
+            }
+            for i in 0..67 {
+                prefixSum(inData[..], outData[..], KdVec3U.{ x: i as u32, y: 0u32, z: 0u32 })
+            }
+            for i in 0..67 {
+                println("{}", outData[i])
+            }
+            return 0
+        }
+        """
+    for i in 0..driver.len {
+        kdBuf[kdLen + i] = driver[i]
+    }
+    let kdPath = "/tmp/selena_cpu_ref.kd"
+    let binPath = "/tmp/selena_cpu_ref_bin"
+    defer fs.unlink(kdPath)
+    defer fs.unlink(binPath)
+    var cpuOutBuf: [16384]u8
+    var cpuOutLen: usize = 0
+    if !bkCompileAndRunKuda(kdPath, binPath, kdBuf[0..kdLen + driver.len], cpuOutBuf[..], &mut cpuOutLen) {
+        return false
+    }
+    var cpuVals: [67]f64
+    var nParsed: usize = 0
+    var lineStart: usize = 0
+    let cpuText = cpuOutBuf[0..cpuOutLen].as_str()
+    for i in 0..cpuText.len + 1 {
+        if i == cpuText.len || cpuText[i] == 10 {
+            if i > lineStart && nParsed < NumElems {
+                cpuVals[nParsed] = bkParseF64(str.slice(cpuText, lineStart, i))
+                nParsed += 1
+            }
+            lineStart = i + 1
+        }
+    }
+    if nParsed != NumElems {
+        eprintln("FAIL prefixSum CPU ref parsed {} lines (expected 67)", nParsed)
+        return false
+    }
+    // 5. Execute emitted SPIR-V LIVE on llvmpipe Vulkan.
+    var inBytes: [268]u8
+    var outBytes: [268]u8
+    for i in 0..NumElems {
+        bkPutF32LE(inBytes[..], i * 4, (i + 1) as f32)
+        bkPutF32LE(outBytes[..], i * 4, 0.0f32)
+    }
+    let inputs: [1][]u8 = [inBytes[..]]
+    let strides: [2]usize = [4, 4]
+    let rc = gpu.dispatch_spirv(spv[0..spvLen], "prefixSum", inputs[..], outBytes[..], strides[..], 2, 64, 1)
+    if rc != 0 {
+        eprintln("FAIL prefixSum gpu.dispatch_spirv rc={}", rc)
+        return false
+    }
+    // 6. Compare all 67 Vulkan outputs vs generated Kuda f64 CPU reference (exact sums!).
+    for i in 0..NumElems {
+        let gpuVal = bkGetF32LE(outBytes[..], i * 4) as f64
+        let cpuVal = cpuVals[i]
+        let expected = (((i + 1) * (i + 2)) / 2) as f64
+        if math.abs(gpuVal - cpuVal) > TolF32 || math.abs(cpuVal - expected) > 0.0 {
+            eprintln("FAIL prefixSum[{}]: gpu={} cpu={} expected={}", i, gpuVal, cpuVal, expected)
+            return false
+        }
+    }
+    println("PASS prefixSum 4-backend (SPIR-V {} B spirv-val + live llvmpipe, WGSL {} B, MSL {} B, Kuda f64 {} B compiled & matched 67/67 exact)", spvLen, wgslLen, mslLen, kdLen)
+    return true
+}
+
+func bkTestTypedSpaceKernel() -> bool uses /fs:rw, /proc:exec, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = """
+        compute {
+            struct SpaceParams {
+                modelToWorld: Xform<Model, World>;
+                pos: Pos<Model>;
+                nrm: Normal<Model>;
+            }
+            @group(0) @binding(0) storage read params: SpaceParams;
+            @group(0) @binding(1) storage read_write outBuf: []vec4;
+            @workgroup(64) kernel shadeSpaces(gid: global_invocation_id) {
+                if gid.x < arrayLength(&outBuf) {
+                    let xf = params.modelToWorld;
+                    let pM = params.pos;
+                    let nM = params.nrm;
+                    let pW = transformPos(xf, pM);
+                    let nW = transformNormal(xf, nM);
+                    let pRaw = raw(pW);
+                    let nRaw = raw(nW);
+                    let pNorm = normalize(pRaw);
+                    let ndotl = dot(nRaw, pNorm);
+                    let lit = clamp(ndotl, 0.0, 1.0);
+                    let ac = Color<ACEScg>(0.8, 0.3, 0.1);
+                    let sr = colorConvert<Srgb>(ac);
+                    let srRaw = raw(sr);
+                    let bias = float(gid.x) * 0.01;
+                    let rgb = fma(srRaw, vec3(lit), pRaw + vec3(bias));
+                    outBuf[gid.x] = vec4(rgb, lit);
+                }
+            }
+        }
+        """
+    var m: SirModule
+    let d = SirLower(src, &mut m)
+    if !d.ok {
+        eprintln("FAIL shadeSpaces SirLower line={}: {}", d.line, d.msg)
+        return false
+    }
+    if !bkCheckDeterminism("shadeSpaces", &m) {
+        return false
+    }
+    var spv: [16384]u8
+    let spvLen = EmitSpirvBytes(&m, spv[..]) ?? 0
+    let spvPath = "/tmp/selena_backend_spaces.spv"
+    defer fs.unlink(spvPath)
+    if !bkSpirvVal(spvPath, spv[0..spvLen]) {
+        return false
+    }
+    var wgslBuf: [32768]u8
+    let wgslLen = EmitWgsl(&m, wgslBuf[..]) ?? 0
+    let wgsl = wgslBuf[0..wgslLen].as_str()
+    if str.contains(wgsl, "Pos<") || str.contains(wgsl, "ACEScg") || str.contains(wgsl, "Xform<") || !str.contains(wgsl, "mat4x4<f32>") {
+        eprintln("FAIL shadeSpaces WGSL failed to erase phantom spaces:\n{}", wgsl)
+        return false
+    }
+    var mslBuf: [32768]u8
+    let mslLen = EmitMsl(&m, mslBuf[..]) ?? 0
+    let msl = mslBuf[0..mslLen].as_str()
+    if str.contains(msl, "Pos<") || str.contains(msl, "ACEScg") || str.contains(msl, "Xform<") || !str.contains(msl, "float4x4") {
+        eprintln("FAIL shadeSpaces MSL failed to erase phantom spaces:\n{}", msl)
+        return false
+    }
+    var kdBuf: [49152]u8
+    let kdLen = EmitKudaF64(&m, kdBuf[..]) ?? 0
+    // Match emitted SirStructN name dynamically.
+    let kdHead = kdBuf[0..kdLen].as_str()
+    var structName = "SirStruct12"
+    let sAt = str.index_of(kdHead, "struct SirStruct")
+    if sAt >= 0 {
+        var eAt = (sAt as usize) + 7
+        while eAt < kdLen && kdBuf[eAt] != 32 && kdBuf[eAt] != 123 {
+            eAt += 1
+        }
+        structName = str.slice(kdHead, (sAt as usize) + 7, eAt)
+    }
+    var pos = kdLen
+    let dPrefix = "\nfunc main() -> i32 uses /io/stdout:wo {\n    let params = "
+    for i in 0..dPrefix.len {
+        kdBuf[pos] = dPrefix[i]
+        pos += 1
+    }
+    for i in 0..structName.len {
+        kdBuf[pos] = structName[i]
+        pos += 1
+    }
+    let dRest = """
+        .{
+                modelToWorld: KdMat4.{
+                    c0: KdVec4.{ x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+                    c1: KdVec4.{ x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+                    c2: KdVec4.{ x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+                    c3: KdVec4.{ x: 2.0, y: 3.0, z: 4.0, w: 1.0 },
+                },
+                pos: KdVec3.{ x: 1.0, y: 2.0, z: 3.0 },
+                nrm: KdVec3.{ x: 0.0, y: 1.0, z: 0.0 },
+            }
+            var outData: [67]KdVec4
+            for i in 0..67 {
+                shadeSpaces(&params, outData[..], KdVec3U.{ x: i as u32, y: 0u32, z: 0u32 })
+            }
+            for i in 0..67 {
+                println("{}", outData[i].x)
+                println("{}", outData[i].y)
+                println("{}", outData[i].z)
+                println("{}", outData[i].w)
+            }
+            return 0
+        }
+        """
+    for i in 0..dRest.len {
+        kdBuf[pos] = dRest[i]
+        pos += 1
+    }
+    let kdPath = "/tmp/selena_cpu_ref_spaces.kd"
+    let binPath = "/tmp/selena_cpu_ref_spaces_bin"
+    defer fs.unlink(kdPath)
+    defer fs.unlink(binPath)
+    var cpuOutBuf: [32768]u8
+    var cpuOutLen: usize = 0
+    if !bkCompileAndRunKuda(kdPath, binPath, kdBuf[0..pos], cpuOutBuf[..], &mut cpuOutLen) {
+        return false
+    }
+    var cpuVals: [268]f64
+    var nParsed: usize = 0
+    var lineStart: usize = 0
+    let cpuText = cpuOutBuf[0..cpuOutLen].as_str()
+    for i in 0..cpuText.len + 1 {
+        if i == cpuText.len || cpuText[i] == 10 {
+            if i > lineStart && nParsed < 268 {
+                cpuVals[nParsed] = bkParseF64(str.slice(cpuText, lineStart, i))
+                nParsed += 1
+            }
+            lineStart = i + 1
+        }
+    }
+    if nParsed != 268 {
+        eprintln("FAIL shadeSpaces CPU ref parsed {} lines (expected 268)", nParsed)
+        return false
+    }
+    // Pack std430 SpaceParams (96 bytes): mat4 @ 0, pos @ 64, nrm @ 80.
+    var pBytes: [96]u8
+    // Identity rotation + translation (2, 3, 4) in column 3 (offset 48).
+    bkPutF32LE(pBytes[..], 0, 1.0f32)
+    bkPutF32LE(pBytes[..], 20, 1.0f32)
+    bkPutF32LE(pBytes[..], 40, 1.0f32)
+    bkPutF32LE(pBytes[..], 48, 2.0f32)
+    bkPutF32LE(pBytes[..], 52, 3.0f32)
+    bkPutF32LE(pBytes[..], 56, 4.0f32)
+    bkPutF32LE(pBytes[..], 60, 1.0f32)
+    // pos = (1, 2, 3) @ 64
+    bkPutF32LE(pBytes[..], 64, 1.0f32)
+    bkPutF32LE(pBytes[..], 68, 2.0f32)
+    bkPutF32LE(pBytes[..], 72, 3.0f32)
+    // nrm = (0, 1, 0) @ 80
+    bkPutF32LE(pBytes[..], 80, 0.0f32)
+    bkPutF32LE(pBytes[..], 84, 1.0f32)
+    bkPutF32LE(pBytes[..], 88, 0.0f32)
+    var outBytes: [1072]u8
+    let inputs: [1][]u8 = [pBytes[..]]
+    let strides: [2]usize = [16, 16]
+    let rc = gpu.dispatch_spirv(spv[0..spvLen], "shadeSpaces", inputs[..], outBytes[..], strides[..], 2, 64, 1)
+    if rc != 0 {
+        eprintln("FAIL shadeSpaces gpu.dispatch_spirv rc={}", rc)
+        return false
+    }
+    var maxErr: f64 = 0.0
+    for i in 0..NumElems {
+        for c in 0..4usize {
+            let gpuVal = bkGetF32LE(outBytes[..], i * 16 + c * 4) as f64
+            let cpuVal = cpuVals[i * 4 + c]
+            let diff = math.abs(gpuVal - cpuVal)
+            if diff > maxErr {
+                maxErr = diff
+            }
+            if diff > TolF32 {
+                eprintln("FAIL shadeSpaces[{}.{}]: gpu={} cpu={} diff={}", i, c, gpuVal, cpuVal, diff)
+                return false
+            }
+        }
+    }
+    println("PASS shadeSpaces 4-backend (SPIR-V {} B spirv-val + live llvmpipe, WGSL {} B, MSL {} B, Kuda f64 {} B compiled & matched 67 vec4s maxErr={})", spvLen, wgslLen, mslLen, kdLen, maxErr)
+    return true
+}
+
+func bkTestNegativeSpaceChecks() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    var m: SirModule
+    // 1. Pos<World> + Pos<Model> MUST be rejected with PosPlusPos!
+    let neg1 = """
+        compute {
+            @workgroup(1) kernel badAdd(gid: global_invocation_id) {
+                let a = Pos<World>(1.0, 2.0, 3.0);
+                let b = Pos<Model>(4.0, 5.0, 6.0);
+                let c = a + b;
+            }
+        }
+        """
+    let d1 = SirLower(neg1, &mut m)
+    if d1.ok || d1.sirCode != SirDiagCode.PosPlusPos {
+        eprintln("FAIL neg1 expected PosPlusPos got ok={} code={} msg={}", d1.ok, d1.sirCode, d1.msg)
+        return false
+    }
+    // 2. transformDir on Normal<Model> MUST be rejected with NormalTransformDir!
+    let neg2 = """
+        compute {
+            struct P { xf: Xform<Model, World>; n: Normal<Model>; }
+            @group(0) @binding(0) storage read p: P;
+            @workgroup(1) kernel badNrm(gid: global_invocation_id) {
+                let d = transformDir(p.xf, p.n);
+            }
+        }
+        """
+    let d2 = SirLower(neg2, &mut m)
+    if d2.ok || d2.sirCode != SirDiagCode.NormalTransformDir {
+        eprintln("FAIL neg2 expected NormalTransformDir got ok={} code={} msg={}", d2.ok, d2.sirCode, d2.msg)
+        return false
+    }
+    // 3. Color<ACEScg> + Color<Srgb> MUST be rejected with ColorSpaceMismatch!
+    let neg3 = """
+        compute {
+            @workgroup(1) kernel badCol(gid: global_invocation_id) {
+                let a = Color<ACEScg>(1.0, 0.5, 0.2);
+                let b = Color<Srgb>(0.1, 0.2, 0.3);
+                let c = a + b;
+            }
+        }
+        """
+    let d3 = SirLower(neg3, &mut m)
+    if d3.ok || d3.sirCode != SirDiagCode.ColorSpaceMismatch {
+        eprintln("FAIL neg3 expected ColorSpaceMismatch got ok={} code={} msg={}", d3.ok, d3.sirCode, d3.msg)
+        return false
+    }
+    // 4. Xform<Model, World> applied to Pos<View> MUST be rejected with TransformSpaceMismatch!
+    let neg4 = """
+        compute {
+            struct P { xf: Xform<Model, World>; p: Pos<View>; }
+            @group(0) @binding(0) storage read p: P;
+            @workgroup(1) kernel badXf(gid: global_invocation_id) {
+                let w = transformPos(p.xf, p.p);
+            }
+        }
+        """
+    let d4 = SirLower(neg4, &mut m)
+    if d4.ok || d4.sirCode != SirDiagCode.TransformSpaceMismatch {
+        eprintln("FAIL neg4 expected TransformSpaceMismatch got ok={} code={} msg={}", d4.ok, d4.sirCode, d4.msg)
+        return false
+    }
+    println("PASS all 4 negative SirLower space/color rejection checks")
+    return true
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /gpu:rw, /io/stdout:wo, /io/stderr:wo {
+    if !bkTestPrefixSum() {
+        return 1
+    }
+    if !bkTestTypedSpaceKernel() {
+        return 1
+    }
+    if !bkTestNegativeSpaceChecks() {
+        return 1
+    }
+    println("ALL SELENA 4-BACKEND TESTS PASSED")
+    return 0
+}

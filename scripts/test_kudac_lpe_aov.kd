@@ -1,0 +1,443 @@
+// End-to-end verification suite for the RenderMan/OSL-grade LPE compiler
+// (kudac/standalone/selena/lpe.kd) and Studio Film & AOV engine
+// (stdlib/selena/film_aov.kd).
+pkg selena_compiler
+
+import std.selena
+
+struct PathVertex {
+    event: LpeEvent,
+    lobe: LpeLobe,
+    group: u8,
+}
+
+func runLpePath(dfa: &LpeDfa, path: []PathVertex) -> u64 {
+    var st = LpeStartState
+    for i in 0..path.len {
+        let v = path[i]
+        st = LpeStep(dfa, st, v.event, v.lobe, v.group)
+        if st == LpeDeadState {
+            return 0
+        }
+    }
+    return LpeAcceptMask(dfa, st)
+}
+
+func expectMask(label: str, got: u64, want: u64) -> bool uses /io/stderr:wo {
+    if got != want {
+        eprintln("FAIL LPE {}: got mask {:#x}, want {:#x}", label, got, want)
+        return false
+    }
+    return true
+}
+
+func testLpeCompiler() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    // 9 studio LPEs (bits 0..8):
+    //   0: C.*L           (beauty / any light path)
+    //   1: C<RD>.*L       (all diffuse reflection)
+    //   2: C<RG>.*L       (all glossy reflection)
+    //   3: C<TS>.*L       (specular transmission)
+    //   4: C<TD>.*L       (diffuse transmission / subsurface)
+    //   5: C<V>.*L        (volume scattering)
+    //   6: C<R.>L         (direct single-bounce reflection)
+    //   7: CL             (direct emission)
+    //   8: C.*L'key'      (key-light group filter)
+    let exprs: [9]str = ["C.*L", "C<RD>.*L", "C<RG>.*L", "C<TS>.*L", "C<TD>.*L", "C<V>.*L", "C<R.>L", "CL", "C.*L'key'"]
+    var dfa: LpeDfa
+    let compiled = LpeCompile(exprs[..], &mut dfa)
+    guard compiled.err == 0 && compiled.val == 9 else {
+        eprintln("FAIL LpeCompile err={}", compiled.err)
+        return false
+    }
+    let gKey = LpeFindLightGroup(&dfa, "key")
+    let gRim = LpeFindLightGroup(&dfa, "rim")
+    guard gKey != 0 && gRim == 0 else {
+        eprintln("FAIL light group lookup: key={} rim={}", gKey, gRim)
+        return false
+    }
+    let bAll: u64 = 1u64 << 0
+    let bRD: u64 = 1u64 << 1
+    let bRG: u64 = 1u64 << 2
+    let bTS: u64 = 1u64 << 3
+    let bTD: u64 = 1u64 << 4
+    let bV: u64 = 1u64 << 5
+    let bR1: u64 = 1u64 << 6
+    let bEm: u64 = 1u64 << 7
+    let bKey: u64 = 1u64 << 8
+    let C = PathVertex.{ event: LpeEvent.Camera, lobe: LpeLobe.Any, group: 0 }
+    let L0 = PathVertex.{ event: LpeEvent.Light, lobe: LpeLobe.Any, group: 0 }
+    let LKey = PathVertex.{ event: LpeEvent.Light, lobe: LpeLobe.Any, group: gKey }
+    let LRim = PathVertex.{ event: LpeEvent.Light, lobe: LpeLobe.Any, group: 9 }
+    let B = PathVertex.{ event: LpeEvent.Background, lobe: LpeLobe.Any, group: 0 }
+    let RD = PathVertex.{ event: LpeEvent.Reflect, lobe: LpeLobe.Diffuse, group: 0 }
+    let RG = PathVertex.{ event: LpeEvent.Reflect, lobe: LpeLobe.Glossy, group: 0 }
+    let RS = PathVertex.{ event: LpeEvent.Reflect, lobe: LpeLobe.Specular, group: 0 }
+    let RF = PathVertex.{ event: LpeEvent.Reflect, lobe: LpeLobe.Fuzz, group: 0 }
+    let TD = PathVertex.{ event: LpeEvent.Transmit, lobe: LpeLobe.Diffuse, group: 0 }
+    let TG = PathVertex.{ event: LpeEvent.Transmit, lobe: LpeLobe.Glossy, group: 0 }
+    let TS = PathVertex.{ event: LpeEvent.Transmit, lobe: LpeLobe.Specular, group: 0 }
+    let V = PathVertex.{ event: LpeEvent.Volume, lobe: LpeLobe.Any, group: 0 }
+    // 22 multi-bounce path verification cases covering accept & reject.
+    let p1: [2]PathVertex = [C, L0]
+    if !expectMask("CL", runLpePath(&dfa, p1[..]), bAll | bEm) {
+        return false
+    }
+    let p2: [2]PathVertex = [C, LKey]
+    if !expectMask("CL'key'", runLpePath(&dfa, p2[..]), bAll | bEm | bKey) {
+        return false
+    }
+    let p3: [2]PathVertex = [C, LRim]
+    if !expectMask("CL'unlisted'", runLpePath(&dfa, p3[..]), bAll | bEm) {
+        return false
+    }
+    let p4: [3]PathVertex = [C, RD, L0]
+    if !expectMask("C<RD>L", runLpePath(&dfa, p4[..]), bAll | bRD | bR1) {
+        return false
+    }
+    let p5: [3]PathVertex = [C, RD, LKey]
+    if !expectMask("C<RD>L'key'", runLpePath(&dfa, p5[..]), bAll | bRD | bR1 | bKey) {
+        return false
+    }
+    let p6: [4]PathVertex = [C, RD, RG, L0]
+    if !expectMask("C<RD><RG>L", runLpePath(&dfa, p6[..]), bAll | bRD) {
+        return false
+    }
+    let p7: [3]PathVertex = [C, RG, L0]
+    if !expectMask("C<RG>L", runLpePath(&dfa, p7[..]), bAll | bRG | bR1) {
+        return false
+    }
+    let p8: [4]PathVertex = [C, RG, RD, LKey]
+    if !expectMask("C<RG><RD>L'key'", runLpePath(&dfa, p8[..]), bAll | bRG | bKey) {
+        return false
+    }
+    let p9: [3]PathVertex = [C, RS, L0]
+    if !expectMask("C<RS>L", runLpePath(&dfa, p9[..]), bAll | bR1) {
+        return false
+    }
+    let p10: [3]PathVertex = [C, RF, L0]
+    if !expectMask("C<RF>L", runLpePath(&dfa, p10[..]), bAll | bR1) {
+        return false
+    }
+    let p11: [3]PathVertex = [C, TS, L0]
+    if !expectMask("C<TS>L", runLpePath(&dfa, p11[..]), bAll | bTS) {
+        return false
+    }
+    let p12: [4]PathVertex = [C, TS, RD, LKey]
+    if !expectMask("C<TS><RD>L'key'", runLpePath(&dfa, p12[..]), bAll | bTS | bKey) {
+        return false
+    }
+    let p13: [3]PathVertex = [C, TD, L0]
+    if !expectMask("C<TD>L", runLpePath(&dfa, p13[..]), bAll | bTD) {
+        return false
+    }
+    let p14: [4]PathVertex = [C, TD, RG, L0]
+    if !expectMask("C<TD><RG>L", runLpePath(&dfa, p14[..]), bAll | bTD) {
+        return false
+    }
+    let p15: [3]PathVertex = [C, TG, L0]
+    if !expectMask("C<TG>L", runLpePath(&dfa, p15[..]), bAll) {
+        return false
+    }
+    let p16: [3]PathVertex = [C, V, L0]
+    if !expectMask("C<V>L", runLpePath(&dfa, p16[..]), bAll | bV) {
+        return false
+    }
+    let p17: [5]PathVertex = [C, V, RD, TS, LKey]
+    if !expectMask("C<V><RD><TS>L'key'", runLpePath(&dfa, p17[..]), bAll | bV | bKey) {
+        return false
+    }
+    let p18: [4]PathVertex = [C, RD, V, L0]
+    if !expectMask("C<RD><V>L", runLpePath(&dfa, p18[..]), bAll | bRD) {
+        return false
+    }
+    // Rejected paths (background, missing camera start, incomplete path, wrong end).
+    let p19: [2]PathVertex = [C, B]
+    if !expectMask("CB", runLpePath(&dfa, p19[..]), 0) {
+        return false
+    }
+    let p20: [3]PathVertex = [C, RD, B]
+    if !expectMask("C<RD>B", runLpePath(&dfa, p20[..]), 0) {
+        return false
+    }
+    let p21: [2]PathVertex = [RD, L0]
+    if !expectMask("RD_L_no_C", runLpePath(&dfa, p21[..]), 0) {
+        return false
+    }
+    let p22: [2]PathVertex = [C, RD]
+    if !expectMask("C<RD>_unterminated", runLpePath(&dfa, p22[..]), 0) {
+        return false
+    }
+    // Verify alternation, +, ?, and grouping syntax in a second DFA.
+    let exprs2: [3]str = ["C(<RD>|<RG>)+L", "C<TS>?<TD>L", "C.*(L'key'|L'rim')"]
+    var dfa2: LpeDfa
+    let c2 = LpeCompile(exprs2[..], &mut dfa2)
+    guard c2.err == 0 && c2.val == 3 else {
+        eprintln("FAIL LpeCompile2 err={}", c2.err)
+        return false
+    }
+    let gKey2 = LpeFindLightGroup(&dfa2, "key")
+    let gRim2 = LpeFindLightGroup(&dfa2, "rim")
+    let LKey2 = PathVertex.{ event: LpeEvent.Light, lobe: LpeLobe.Any, group: gKey2 }
+    let LRim2 = PathVertex.{ event: LpeEvent.Light, lobe: LpeLobe.Any, group: gRim2 }
+    let q1: [4]PathVertex = [C, RD, RG, LKey2]
+    if !expectMask("alt_plus_key", runLpePath(&dfa2, q1[..]), 1u64 | 4u64) {
+        return false
+    }
+    let q2: [3]PathVertex = [C, TD, LRim2]
+    if !expectMask("opt_rim", runLpePath(&dfa2, q2[..]), 2u64 | 4u64) {
+        return false
+    }
+    let q3: [4]PathVertex = [C, TS, TD, L0]
+    if !expectMask("opt_ts_td_no_group", runLpePath(&dfa2, q3[..]), 2u64) {
+        return false
+    }
+    // Verify dead-state and out-of-bounds safety on LpeStep/LpeAcceptMask.
+    guard LpeStep(&dfa, LpeDeadState, LpeEvent.Camera, LpeLobe.Any, 0) == LpeDeadState else {
+        eprintln("FAIL dead state did not stay dead")
+        return false
+    }
+    guard LpeAcceptMask(&dfa, LpeDeadState) == 0 && LpeAcceptMask(&dfa, 999) == 0 else {
+        eprintln("FAIL invalid state accept mask not 0")
+        return false
+    }
+    // Verify parser error handling (empty, syntax, >16 expressions).
+    let emptyExprs: [1]str = [""]
+    var errDfa: LpeDfa
+    guard LpeCompile(emptyExprs[..], &mut errDfa).err != 0 else {
+        eprintln("FAIL empty LPE should error")
+        return false
+    }
+    let badExprs: [1]str = ["C<XZ>L"]
+    guard LpeCompile(badExprs[..], &mut errDfa).err != 0 else {
+        eprintln("FAIL invalid LPE lobe should error")
+        return false
+    }
+    println("PASS LPE compiler: 9 studio LPEs + alternation/+/?. DFA states={} groups={}", dfa.stateCount, dfa.groupCount)
+    return true
+}
+
+func readU16LE(data: []u8, off: usize) -> u16 {
+    return (data[off] as u16) | ((data[off + 1] as u16) << 8)
+}
+
+func readU32LE(data: []u8, off: usize) -> u32 {
+    return (data[off] as u32) | ((data[off + 1] as u32) << 8) | ((data[off + 2] as u32) << 16) | ((data[off + 3] as u32) << 24)
+}
+
+func absDiff(a: f64, b: f64) -> f64 {
+    return if a > b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+func testStudioFilmAndExr() -> bool uses /io/stdout:wo, /io/stderr:wo {
+    let w: usize = 8
+    let h: usize = 6
+    let pixCount = w * h
+    let bufLen = selena.StudioFilmRequiredLen(w, h)
+    guard bufLen == pixCount * selena.StudioFilmStride else {
+        eprintln("FAIL StudioFilmRequiredLen={}", bufLen)
+        return false
+    }
+    var filmBuf: [1776]f64 // 8 * 6 * 37
+    let filmRes = selena.StudioFilmInit(w, h, filmBuf[..])
+    guard filmRes.err == 0 else {
+        eprintln("FAIL StudioFilmInit err={}", filmRes.err)
+        return false
+    }
+    var film = filmRes.val
+    // Populate synthetic multi-bounce paths & auxiliary G-buffer channels.
+    for y in 0..h {
+        for x in 0..w {
+            let base = (x + y * w) as f64
+            let em = selena.Vec3.{ x: 0.05, y: 0.02, z: 0.01 }
+            let dd = selena.Vec3.{ x: 0.125 + 0.01 * base, y: 0.25, z: 0.5 }
+            let id = selena.Vec3.{ x: 0.0625, y: 0.125, z: 0.1875 }
+            let dg = selena.Vec3.{ x: 0.25, y: 0.25, z: 0.25 }
+            let ig = selena.Vec3.{ x: 0.03125, y: 0.0625, z: 0.09375 }
+            let tr = selena.Vec3.{ x: 0.1, y: 0.2, z: 0.3 }
+            let vl = selena.Vec3.{ x: 0.02, y: 0.04, z: 0.06 }
+            if x == 0 && y == 0 {
+                // Constant pixel: 4 identical samples -> Welford variance == 0.
+                for _s in 0..4 {
+                    selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovDirectDiffuse as u64), selena.Vec3.{ x: 0.5, y: 0.5, z: 0.5 })
+                }
+            } else if x == 1 && y == 0 {
+                // Noisy pixel: alternating low/high -> Welford variance > 0.
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovDirectDiffuse as u64), selena.Vec3.{ x: 0.1, y: 0.1, z: 0.1 })
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovDirectDiffuse as u64), selena.Vec3.{ x: 1.9, y: 1.9, z: 1.9 })
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovDirectGlossy as u64), selena.Vec3.{ x: 0.2, y: 0.2, z: 0.2 })
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovIndirectGlossy as u64), selena.Vec3.{ x: 1.8, y: 1.8, z: 1.8 })
+            } else {
+                selena.SplatComponent(&mut film, x, y, selena.AovEmission, em)
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovDirectDiffuse as u64), dd)
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovIndirectDiffuse as u64), id)
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovDirectGlossy as u64), dg)
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovIndirectGlossy as u64), ig)
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovTransmission as u64), tr)
+                selena.SplatPath(&mut film, x, y, 1u64 << (selena.AovVolume as u64), vl)
+            }
+            selena.SplatComponent(&mut film, x, y, selena.AovAlbedo, selena.Vec3.{ x: 0.75, y: 0.5, z: 0.25 })
+            selena.SplatComponent(&mut film, x, y, selena.AovNormal, selena.Vec3.{ x: 0.0, y: 1.0, z: 0.0 })
+            selena.SplatComponent(&mut film, x, y, selena.AovDepth, selena.Vec3.{ x: 2.5 + 0.25 * base, y: 0.0, z: 0.0 })
+            selena.SplatComponent(&mut film, x, y, selena.AovMotion, selena.Vec3.{ x: 0.5, y: -0.25, z: 0.0 })
+        }
+    }
+    let varConst = selena.FilmPixelVariance(&film, 0, 0)
+    let varNoisy = selena.FilmPixelVariance(&film, 1, 0)
+    let cntConst = selena.FilmPixelSampleCount(&film, 0, 0)
+    guard cntConst == 4.0 && varConst == 0.0 && varNoisy > 0.5 else {
+        eprintln("FAIL Welford variance: cnt={} varConst={} varNoisy={}", cntConst, varConst, varNoisy)
+        return false
+    }
+    let maxRes = selena.VerifyBeautyReconstruction(&film, 1.0e-5)
+    guard maxRes < 1.0e-5 else {
+        eprintln("FAIL VerifyBeautyReconstruction residual={}", maxRes)
+        return false
+    }
+    // Cryptomatte 1.2.0 object hashes.
+    let cryptoNames: [2]str = ["studio_hero", "studio_floor"]
+    let hHero = selena.MurmurHash3_32(cryptoNames[0].bytes(), 0)
+    let hFloor = selena.MurmurHash3_32(cryptoNames[1].bytes(), 0)
+    var cryptoIds: [48]u32
+    for y in 0..h {
+        for x in 0..w {
+            let p = y * w + x
+            cryptoIds[p] = if x < w / 2 {
+                hHero
+            } else {
+                hFloor
+            }
+        }
+    }
+    // Verify no hardcoded 2048px cap in film sizing.
+    let uhdLen = selena.StudioFilmRequiredLen(4096, 2160)
+    guard uhdLen == 4096 * 2160 * selena.StudioFilmStride else {
+        eprintln("FAIL 4K StudioFilmRequiredLen={}", uhdLen)
+        return false
+    }
+    // Also verify 14-part export with no Cryptomatte data.
+    var noCryptoBuf: [65536]u8
+    let noCryptoRes = selena.ExportStudioExr(&film, [], [], noCryptoBuf[..])
+    guard noCryptoRes.err == 0 else {
+        eprintln("FAIL ExportStudioExr(no crypto) err={}", noCryptoRes.err)
+        return false
+    }
+    let ncHdr = selena.ExrInspectMultiPart(noCryptoBuf[..noCryptoRes.val])
+    guard ncHdr.err == 0 && ncHdr.val.isMultiPart && ncHdr.val.partCount == 14 else {
+        eprintln("FAIL ExrInspectMultiPart(no crypto) parts={}", ncHdr.val.partCount)
+        return false
+    }
+    // Verify Cryptomatte 1.2.0 export & decode every single part.
+    var exrBuf: [65536]u8
+    let encRes = selena.ExportStudioExr(&film, cryptoIds[..], cryptoNames[..], exrBuf[..])
+    guard encRes.err == 0 else {
+        eprintln("FAIL ExportStudioExr err={}", encRes.err)
+        return false
+    }
+    let exrBytes = exrBuf[..encRes.val]
+    let hdrRes = selena.ExrInspectMultiPart(exrBytes)
+    guard hdrRes.err == 0 && hdrRes.val.isMultiPart && hdrRes.val.partCount == 15 else {
+        eprintln("FAIL ExrInspectMultiPart err={} parts={}", hdrRes.err, hdrRes.val.partCount)
+        return false
+    }
+    // Decode and verify EVERY single part!
+    var partOut: [1024]u8 // max part is CryptoObject: 8 * 6 * 16 = 768 bytes
+    var scratch: [4096]u8
+    for partIdx in 0..15 {
+        let infoRes = selena.ExrReadPartInfo(exrBytes, partIdx)
+        guard infoRes.err == 0 && infoRes.val.width == w && infoRes.val.height == h else {
+            eprintln("FAIL ExrReadPartInfo({})", partIdx)
+            return false
+        }
+        let decRes = selena.ExrDecodeScanlinePart(exrBytes, partIdx, partOut[..], scratch[..])
+        guard decRes.err == 0 && decRes.val > 0 else {
+            eprintln("FAIL ExrDecodeScanlinePart({}) err={}", partIdx, decRes.err)
+            return false
+        }
+        if partIdx == 0 {
+            // Verify beauty (0,0) HALF == (2.0, 2.0, 2.0) in B,G,R order.
+            let b0 = selena.HalfToF32(readU16LE(partOut[..], 0)) as f64
+            let g0 = selena.HalfToF32(readU16LE(partOut[..], w * 2)) as f64
+            let r0 = selena.HalfToF32(readU16LE(partOut[..], w * 4)) as f64
+            guard absDiff(r0, 2.0) < 1.0e-3 && absDiff(g0, 2.0) < 1.0e-3 && absDiff(b0, 2.0) < 1.0e-3 else {
+                eprintln("FAIL beauty(0,0) round-trip: {} {} {}", r0, g0, b0)
+                return false
+            }
+        } else if partIdx == 10 {
+            // Verify depth(2,1) FLOAT == 2.5 + 0.25 * 10 = 5.0
+            let row = 1 * w * 4
+            let z = math.f32_from_bits(readU32LE(partOut[..], row + 2 * 4)) as f64
+            guard absDiff(z, 5.0) < 1.0e-5 else {
+                eprintln("FAIL depth(2,1) round-trip: {}", z)
+                return false
+            }
+        } else if partIdx == 11 {
+            // Verify motion(0,0) FLOAT X=0.5, Y=-0.25
+            let mx = math.f32_from_bits(readU32LE(partOut[..], 0)) as f64
+            let my = math.f32_from_bits(readU32LE(partOut[..], w * 4)) as f64
+            guard absDiff(mx, 0.5) < 1.0e-5 && absDiff(my, -0.25) < 1.0e-5 else {
+                eprintln("FAIL motion(0,0) round-trip: {} {}", mx, my)
+                return false
+            }
+        } else if partIdx == 12 {
+            // Verify variance(0,0) == 0.0 and variance(1,0) > 0.5
+            let v0 = math.f32_from_bits(readU32LE(partOut[..], 0)) as f64
+            let v1 = math.f32_from_bits(readU32LE(partOut[..], 4)) as f64
+            guard v0 == 0.0 && v1 > 0.5 else {
+                eprintln("FAIL variance EXR round-trip: v0={} v1={}", v0, v1)
+                return false
+            }
+        } else if partIdx == 13 {
+            // Verify sample_count(0,0) UINT == 4 and (2,0) == 7
+            let n0 = readU32LE(partOut[..], 0)
+            let n2 = readU32LE(partOut[..], 8)
+            guard n0 == 4 && n2 == 7 else {
+                eprintln("FAIL sample_count EXR round-trip: n0={} n2={}", n0, n2)
+                return false
+            }
+        } else if partIdx == 14 {
+            // Verify Cryptomatte 1.2.0 manifest headers & pixel ID/coverage round-trip.
+            let info = infoRes.val
+            var sawManifest = false
+            var sawName = false
+            for a in 0..info.attrCount {
+                let attr = info.attrs[a]
+                if attr.name.starts_with("cryptomatte/") && attr.name.ends_with("/manifest") && str.contains(attr.value, "\"studio_hero\":\"") && str.contains(attr.value, "\"studio_floor\":\"") {
+                    sawManifest = true
+                }
+                if attr.name.starts_with("cryptomatte/") && attr.name.ends_with("/name") && attr.value == "CryptoObject" {
+                    sawName = true
+                }
+            }
+            guard sawManifest && sawName else {
+                eprintln("FAIL Cryptomatte manifest headers missing")
+                return false
+            }
+            let wantHero = math.f32_bits(selena.CryptoHashToFloat32(hHero))
+            let wantFloor = math.f32_bits(selena.CryptoHashToFloat32(hFloor))
+            let gotLeftId = readU32LE(partOut[..], w * 12)
+            let gotLeftCov = math.f32_from_bits(readU32LE(partOut[..], w * 8)) as f64
+            let gotRightId = readU32LE(partOut[..], w * 12 + (w - 1) * 4)
+            guard gotLeftId == wantHero && gotRightId == wantFloor && absDiff(gotLeftCov, 1.0) < 1.0e-5 else {
+                eprintln("FAIL CryptoObject pixel round-trip: left={} right={} cov={}", gotLeftId, gotRightId, gotLeftCov)
+                return false
+            }
+        }
+    }
+    println("PASS StudioFilm & 15-part ZIP/HALF/FLOAT/UINT/Cryptomatte EXR: encoded={}B maxRes={} varConst={} varNoisy={}", exrBytes.len, maxRes, varConst, varNoisy)
+    return true
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if !testLpeCompiler() {
+        return 1
+    }
+    if !testStudioFilmAndExr() {
+        return 2
+    }
+    println("PASS test_kudac_lpe_aov: all LPE & Studio Film AOV checks passed")
+    return 0
+}

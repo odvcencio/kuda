@@ -1,0 +1,1990 @@
+pkg selena_compiler
+
+const (
+    SlMaxVars: usize = 64
+    SlMaxStructs: usize = 16
+    SlMaxStructFields: usize = 64
+    SlMaxBindings: usize = 16
+    SlMaxDepth: u32 = 48
+    SlByteNewline: u8 = 10
+    SlByteCr: u8 = 13
+    SlByteTab: u8 = 9
+    SlByteSpace: u8 = 32
+    SlByteSlash: u8 = 47
+    SlByteDot: u8 = 46
+    SlByteZero: u8 = 48
+    SlByteNine: u8 = 57
+    SlByteLowerA: u8 = 97
+    SlByteLowerF: u8 = 102
+    SlByteLowerI: u8 = 105
+    SlByteLowerU: u8 = 117
+    SlByteLowerX: u8 = 120
+    SlByteLowerZ: u8 = 122
+    SlByteUpperA: u8 = 65
+    SlByteUpperF: u8 = 70
+    SlByteUpperX: u8 = 88
+    SlByteUpperZ: u8 = 90
+    SlByteUnderscore: u8 = 95
+)
+
+enum SirLowerErr : u8 {
+    Ok,
+    LexError,
+    ParseError,
+    TypeError,
+    UndefinedSymbol,
+    SpaceError,
+    VerifyFailed,
+    Capacity,
+}
+
+struct SirLowerDiag {
+    ok: bool,
+    err: SirLowerErr,
+    sirCode: SirDiagCode,
+    line: u32,
+    msg: str,
+}
+
+struct SlVar {
+    name: str,
+    ty: u32,
+    ssa: u32,
+    isMut: bool,
+    scope: u32,
+}
+
+struct SlBinding {
+    name: str,
+    globalIdx: u32,
+    structTy: u32,
+    elemTy: u32,
+    isRuntimeArray: bool,
+    isReadOnly: bool,
+    isUniform: bool,
+}
+
+struct SlStructField {
+    name: str,
+    ty: u32,
+    offset: u32,
+}
+
+struct SlStructDef {
+    name: str,
+    sirTy: u32,
+    fieldStart: u32,
+    fieldCount: u32,
+    size: u32,
+    align: u32,
+}
+
+struct SlLowerer {
+    src: str,
+    at: usize,
+    line: u32,
+    tok: str,
+    tokStart: usize,
+    tokIsFloat: bool,
+    tokIsUint: bool,
+    tokIsInt: bool,
+    tokIsHex: bool,
+    // Output module reference (copied cleanly via pointer).
+    diag: SirLowerDiag,
+    // Symbol tables.
+    vars: [64]SlVar,
+    varCount: usize,
+    scopeDepth: u32,
+    bindings: [16]SlBinding,
+    bindingCount: usize,
+    structs: [16]SlStructDef,
+    structCount: usize,
+    structFields: [64]SlStructField,
+    structFieldCount: usize,
+    // Builtin GlobalInvocationId global index (or SirNoRef).
+    gidGlobal: u32,
+    gidName: str,
+    gidVecInst: u32,
+    // Cached common types.
+    hasError: bool,
+    terminated: bool,
+    workgroupX: u32,
+    workgroupY: u32,
+    workgroupZ: u32,
+    exprDepth: u32,
+}
+
+func slOkDiag() -> SirLowerDiag {
+    return SirLowerDiag.{ ok: true, err: SirLowerErr.Ok, sirCode: SirDiagCode.Ok, line: 0, msg: "" }
+}
+
+func slFail(l: &mut SlLowerer, err: SirLowerErr, msg: str) {
+    if !l.hasError {
+        l.hasError = true
+        l.diag = SirLowerDiag.{ ok: false, err: err, sirCode: SirDiagCode.Ok, line: l.line, msg: msg }
+    }
+}
+
+func slFailSir(l: &mut SlLowerer, e: SirErr, msg: str) {
+    let err = if e == SirErr.BadRef || e == SirErr.NoFunc || e == SirErr.NoBlock {
+        SirLowerErr.TypeError
+    } else {
+        SirLowerErr.Capacity
+    }
+    slFail(l, err, msg)
+}
+
+func slIsDigit(c: u8) -> bool {
+    return c >= SlByteZero && c <= SlByteNine
+}
+
+func slIsHexDigit(c: u8) -> bool {
+    return slIsDigit(c) || (c >= SlByteLowerA && c <= SlByteLowerF) || (c >= SlByteUpperA && c <= SlByteUpperF)
+}
+
+func slIsIdentStart(c: u8) -> bool {
+    return (c >= SlByteUpperA && c <= SlByteUpperZ) || (c >= SlByteLowerA && c <= SlByteLowerZ) || c == SlByteUnderscore
+}
+
+func slIsIdentCont(c: u8) -> bool {
+    return slIsIdentStart(c) || slIsDigit(c)
+}
+
+func slAdvance(l: &mut SlLowerer) {
+    let s = l.src
+    l.tok = ""
+    l.tokIsFloat = false
+    l.tokIsUint = false
+    l.tokIsInt = false
+    l.tokIsHex = false
+    while l.at < s.len {
+        let i = l.at
+        let c = s[i]
+        l.at += 1
+        if c == SlByteNewline {
+            l.line += 1
+            continue
+        }
+        if c == SlByteSpace || c == SlByteCr || c == SlByteTab {
+            continue
+        }
+        if c == SlByteSlash && l.at < s.len && s[l.at] == SlByteSlash {
+            while l.at < s.len && s[l.at] != SlByteNewline {
+                l.at += 1
+            }
+            continue
+        }
+        l.tokStart = i
+        if slIsIdentStart(c) {
+            while l.at < s.len && slIsIdentCont(s[l.at]) {
+                l.at += 1
+            }
+            l.tok = str.slice(s, i, l.at)
+            return
+        }
+        if slIsDigit(c) {
+            if c == SlByteZero && l.at < s.len && (s[l.at] == SlByteLowerX || s[l.at] == SlByteUpperX) {
+                l.at += 1
+                while l.at < s.len && slIsHexDigit(s[l.at]) {
+                    l.at += 1
+                }
+                l.tokIsHex = true
+                if l.at < s.len && s[l.at] == SlByteLowerU {
+                    l.at += 1
+                    l.tokIsUint = true
+                } else if l.at < s.len && s[l.at] == SlByteLowerI {
+                    l.at += 1
+                    l.tokIsInt = true
+                }
+                l.tok = str.slice(s, i, l.at)
+                return
+            }
+            while l.at < s.len && slIsDigit(s[l.at]) {
+                l.at += 1
+            }
+            // Do not consume ".." range operator as decimal point.
+            if l.at < s.len && s[l.at] == SlByteDot && !(l.at + 1 < s.len && s[l.at + 1] == SlByteDot) {
+                l.tokIsFloat = true
+                l.at += 1
+                while l.at < s.len && slIsDigit(s[l.at]) {
+                    l.at += 1
+                }
+                if l.at < s.len && s[l.at] == SlByteLowerF {
+                    l.at += 1
+                }
+            } else if l.at < s.len && s[l.at] == SlByteLowerU {
+                l.at += 1
+                l.tokIsUint = true
+            } else if l.at < s.len && s[l.at] == SlByteLowerI {
+                l.at += 1
+                l.tokIsInt = true
+            } else if l.at < s.len && s[l.at] == SlByteLowerF {
+                l.at += 1
+                l.tokIsFloat = true
+            }
+            l.tok = str.slice(s, i, l.at)
+            return
+        }
+        if l.at < s.len {
+            let pair = str.slice(s, i, i + 2)
+            if pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == ">>" || pair == "<<" || pair == "&&" || pair == "||" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == ".." {
+                l.at += 1
+            }
+        }
+        l.tok = str.slice(s, i, l.at)
+        return
+    }
+}
+
+func slTake(l: &mut SlLowerer, t: str) -> bool {
+    if l.tok == t {
+        slAdvance(l)
+        return true
+    }
+    return false
+}
+
+func slNeed(l: &mut SlLowerer, t: str) -> bool {
+    if slTake(l, t) {
+        return true
+    }
+    slFail(l, SirLowerErr.ParseError, t)
+    return false
+}
+
+func slIdent(l: &mut SlLowerer) -> str {
+    let t = l.tok
+    if t.len == 0 || !slIsIdentStart(t[0]) {
+        slFail(l, SirLowerErr.ParseError, "expected identifier")
+        return ""
+    }
+    slAdvance(l)
+    return t
+}
+
+func slParseU32(l: &mut SlLowerer) -> u32 {
+    let t = l.tok
+    guard t.len > 0 && slIsDigit(t[0]) else {
+        slFail(l, SirLowerErr.ParseError, "expected unsigned integer")
+        return 0
+    }
+    var val: u64 = 0
+    var end = t.len
+    if end > 0 && (t[end - 1] == SlByteLowerU || t[end - 1] == SlByteLowerI) {
+        end -= 1
+    }
+    if l.tokIsHex {
+        for i in 2..end {
+            let c = t[i]
+            var d: u64 = 0
+            if slIsDigit(c) {
+                d = (c - SlByteZero) as u64
+            } else if c >= SlByteLowerA && c <= SlByteLowerF {
+                d = (c - SlByteLowerA + 10) as u64
+            } else {
+                d = (c - SlByteUpperA + 10) as u64
+            }
+            val = (val << 4) | d
+        }
+    } else {
+        for i in 0..end {
+            if !slIsDigit(t[i]) {
+                slFail(l, SirLowerErr.ParseError, "bad integer literal")
+                return 0
+            }
+            val = val * 10 + ((t[i] - SlByteZero) as u64)
+        }
+    }
+    slAdvance(l)
+    return val as u32
+}
+
+func slParseF64Lit(t: str) -> f64 {
+    var end = t.len
+    if end > 0 && t[end - 1] == SlByteLowerF {
+        end -= 1
+    }
+    var v: f64 = 0.0
+    var div: f64 = 1.0
+    var frac = false
+    for i in 0..end {
+        let c = t[i]
+        if c == SlByteDot && !frac {
+            frac = true
+        } else if slIsDigit(c) {
+            v = v * 10.0 + ((c - SlByteZero) as f64)
+            if frac {
+                div *= 10.0
+            }
+        }
+    }
+    return v / div
+}
+
+func slParseSpace(s: str) -> ?SirSpace {
+    if s == "Model" {
+        return some(SirSpace.Model)
+    }
+    if s == "World" {
+        return some(SirSpace.World)
+    }
+    if s == "View" {
+        return some(SirSpace.View)
+    }
+    if s == "Clip" {
+        return some(SirSpace.Clip)
+    }
+    if s == "Tangent" {
+        return some(SirSpace.Tangent)
+    }
+    if s == "Linear" {
+        return some(SirSpace.Linear)
+    }
+    if s == "Srgb" || s == "sRGB" {
+        return some(SirSpace.Srgb)
+    }
+    if s == "ACEScg" {
+        return some(SirSpace.ACEScg)
+    }
+    if s == "Rec2020" {
+        return some(SirSpace.Rec2020)
+    }
+    if s == "Spectral" {
+        return some(SirSpace.Spectral)
+    }
+    return none
+}
+
+func slTypeAlignSize(m: &SirModule, tyIdx: u32) -> (u32, u32) {
+    if tyIdx >= m.typeCount {
+        return (4, 4)
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        let b = sirScalarBytes(t.scalar)
+        let sz: u32 = if b == 0 {
+            4
+        } else {
+            b
+        }
+        return (sz, sz)
+    }
+    if pk == SirTypeKind.Vec {
+        let w = sirTypeWidth(&t) as u32
+        let sb = sirScalarBytes(t.scalar)
+        if w == 2 {
+            return (sb * 2, sb * 2)
+        }
+        if w == 3 {
+            return (sb * 4, sb * 3)
+        }
+        return (sb * 4, sb * 4)
+    }
+    if pk == SirTypeKind.Mat {
+        let cols = sirTypeWidth(&t) as u32
+        let rows = sirTypeRows(&t) as u32
+        let sb = sirScalarBytes(t.scalar)
+        let colAlign: u32 = if rows == 2 {
+            sb * 2
+        } else {
+            sb * 4
+        }
+        return (colAlign, colAlign * cols)
+    }
+    return (16, 16)
+}
+
+func slRoundUp(v: u32, align: u32) -> u32 {
+    if align == 0 {
+        return v
+    }
+    return (v + align - 1) / align * align
+}
+
+func slFindStruct(l: &SlLowerer, name: str) -> ?usize {
+    for i in 0..l.structCount {
+        if l.structs[i].name == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func slFindBinding(l: &SlLowerer, name: str) -> ?usize {
+    for i in 0..l.bindingCount {
+        if l.bindings[i].name == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func slFindVar(l: &SlLowerer, name: str) -> ?usize {
+    var i = l.varCount
+    while i > 0 {
+        i -= 1
+        if l.vars[i].name == name {
+            return some(i)
+        }
+    }
+    return none
+}
+
+func slPushVar(l: &mut SlLowerer, name: str, ty: u32, ssa: u32, isMut: bool) {
+    guard l.varCount < SlMaxVars else {
+        slFail(l, SirLowerErr.Capacity, "too many local variables")
+        return
+    }
+    l.vars[l.varCount] = SlVar.{ name: name, ty: ty, ssa: ssa, isMut: isMut, scope: l.scopeDepth }
+    l.varCount += 1
+}
+
+func slPopScope(l: &mut SlLowerer, depth: u32) {
+    while l.varCount > 0 && l.vars[l.varCount - 1].scope >= depth {
+        l.varCount -= 1
+    }
+}
+
+func slParseType(l: &mut SlLowerer, m: &mut SirModule) -> u32 {
+    let t = slIdent(l)
+    if l.hasError {
+        return SirNoRef
+    }
+    if t == "void" {
+        return SirTypeScalar(m, SirScalar.Void) ?? SirNoRef
+    }
+    if t == "bool" {
+        return SirTypeScalar(m, SirScalar.Bool) ?? SirNoRef
+    }
+    if t == "i32" || t == "int" {
+        return SirTypeScalar(m, SirScalar.I32) ?? SirNoRef
+    }
+    if t == "u32" || t == "uint" {
+        return SirTypeScalar(m, SirScalar.U32) ?? SirNoRef
+    }
+    if t == "float" || t == "f32" {
+        return SirTypeScalar(m, SirScalar.F32) ?? SirNoRef
+    }
+    if t == "f64" {
+        return SirTypeScalar(m, SirScalar.F64) ?? SirNoRef
+    }
+    if t == "vec2" || t == "vec2f" {
+        return SirTypeVec(m, SirScalar.F32, 2) ?? SirNoRef
+    }
+    if t == "vec2i" {
+        return SirTypeVec(m, SirScalar.I32, 2) ?? SirNoRef
+    }
+    if t == "vec2u" {
+        return SirTypeVec(m, SirScalar.U32, 2) ?? SirNoRef
+    }
+    if t == "vec3" || t == "vec3f" {
+        return SirTypeVec(m, SirScalar.F32, 3) ?? SirNoRef
+    }
+    if t == "vec3i" {
+        return SirTypeVec(m, SirScalar.I32, 3) ?? SirNoRef
+    }
+    if t == "vec3u" {
+        return SirTypeVec(m, SirScalar.U32, 3) ?? SirNoRef
+    }
+    if t == "vec4" || t == "vec4f" {
+        return SirTypeVec(m, SirScalar.F32, 4) ?? SirNoRef
+    }
+    if t == "vec4i" {
+        return SirTypeVec(m, SirScalar.I32, 4) ?? SirNoRef
+    }
+    if t == "vec4u" {
+        return SirTypeVec(m, SirScalar.U32, 4) ?? SirNoRef
+    }
+    if t == "mat3" || t == "mat3x3f" {
+        return SirTypeMat(m, SirScalar.F32, 3, 3) ?? SirNoRef
+    }
+    if t == "mat4" || t == "mat4x4f" {
+        return SirTypeMat(m, SirScalar.F32, 4, 4) ?? SirNoRef
+    }
+    if t == "color" {
+        return SirTypeColor(m, SirScalar.F32, 3, SirSpace.Linear) ?? SirNoRef
+    }
+    if t == "Pos" || t == "Dir" || t == "Normal" {
+        var sp = SirSpace.World
+        if slTake(l, "<") {
+            let sName = slIdent(l)
+            sp = slParseSpace(sName) ?? SirSpace.None
+            if sp == SirSpace.None {
+                slFail(l, SirLowerErr.SpaceError, "unknown coordinate space")
+                return SirNoRef
+            }
+            slNeed(l, ">")
+        }
+        if t == "Pos" {
+            return SirTypePos(m, SirScalar.F32, sp) ?? SirNoRef
+        }
+        if t == "Dir" {
+            return SirTypeDir(m, SirScalar.F32, sp) ?? SirNoRef
+        }
+        return SirTypeNormal(m, SirScalar.F32, sp) ?? SirNoRef
+    }
+    if t == "Xform" {
+        slNeed(l, "<")
+        let fromName = slIdent(l)
+        slNeed(l, ",")
+        let toName = slIdent(l)
+        slNeed(l, ">")
+        let fromSp = slParseSpace(fromName) ?? SirSpace.None
+        let toSp = slParseSpace(toName) ?? SirSpace.None
+        if fromSp == SirSpace.None || toSp == SirSpace.None {
+            slFail(l, SirLowerErr.SpaceError, "unknown Xform space")
+            return SirNoRef
+        }
+        return SirTypeXform(m, SirScalar.F32, fromSp, toSp) ?? SirNoRef
+    }
+    if t == "Color" {
+        var sp = SirSpace.Linear
+        if slTake(l, "<") {
+            let sName = slIdent(l)
+            sp = slParseSpace(sName) ?? SirSpace.None
+            if sp == SirSpace.None || !sirIsColorSpace(sp) {
+                slFail(l, SirLowerErr.SpaceError, "unknown color space")
+                return SirNoRef
+            }
+            slNeed(l, ">")
+        }
+        return SirTypeColor(m, SirScalar.F32, 3, sp) ?? SirNoRef
+    }
+    let siOpt = slFindStruct(l, t)
+    if siOpt != none {
+        return l.structs[siOpt ?? 0].sirTy
+    }
+    slFail(l, SirLowerErr.TypeError, "unknown type")
+    return SirNoRef
+}
+
+func slEnsureGidVec(l: &mut SlLowerer, m: &mut SirModule) -> u32 {
+    if l.gidVecInst != SirNoRef {
+        return l.gidVecInst
+    }
+    if l.gidGlobal == SirNoRef {
+        let v3uTy = SirTypeVec(m, SirScalar.U32, 3) ?? SirNoRef
+        let ptrGid = SirTypePtr(m, SirAddrSpace.Input, v3uTy) ?? SirNoRef
+        let g = SirAddGlobal(m, l.gidName, ptrGid, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)
+        if g.err == SirErr.Ok {
+            l.gidGlobal = g.val
+        } else {
+            slFailSir(l, g.err, "failed to add gid global")
+            return SirNoRef
+        }
+    }
+    let v3uTy = SirTypeVec(m, SirScalar.U32, 3) ?? SirNoRef
+    let gidPtr = SirEmitGlobal(m, l.gidGlobal) ?? SirNoRef
+    let vecInst = SirEmitLoad(m, v3uTy, gidPtr) ?? SirNoRef
+    l.gidVecInst = vecInst
+    return vecInst
+}
+
+func slSplatToVec(l: &mut SlLowerer, m: &mut SirModule, val: u32, targetTy: u32) -> u32 {
+    let vt = m.types[m.insts[val as usize].ty as usize]
+    let tt = m.types[targetTy as usize]
+    if sirTypeEq(&vt, &tt) {
+        return val
+    }
+    if vt.kind == SirTypeKind.Scalar && sirTypeIsVecLike(&tt) && vt.scalar == tt.scalar {
+        let w = sirTypeWidth(&tt) as usize
+        var args: [4]u32
+        for k in 0..w {
+            args[k] = val
+        }
+        return SirEmit(m, SirOp.Composite, targetTy, args[0..w], 0, 0) ?? SirNoRef
+    }
+    return val
+}
+
+func slSwizzleIndex(c: u8) -> ?u32 {
+    // x=120, y=121, z=122, w=119, r=114, g=103, b=98, a=97
+    if c == 120 || c == 114 {
+        return some(0)
+    }
+    if c == 121 || c == 103 {
+        return some(1)
+    }
+    if c == 122 || c == 98 {
+        return some(2)
+    }
+    if c == 119 || c == 97 {
+        return some(3)
+    }
+    return none
+}
+
+func slBinPrec(op: str) -> u32 {
+    if op == "||" {
+        return 1
+    }
+    if op == "&&" {
+        return 2
+    }
+    if op == "|" {
+        return 3
+    }
+    if op == "^" {
+        return 4
+    }
+    if op == "&" {
+        return 5
+    }
+    if op == "==" || op == "!=" {
+        return 6
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return 7
+    }
+    if op == "<<" || op == ">>" {
+        return 8
+    }
+    if op == "+" || op == "-" {
+        return 9
+    }
+    if op == "*" || op == "/" || op == "%" {
+        return 10
+    }
+    return 0
+}
+
+func slEmitConstU32Inst(m: &mut SirModule, v: u32) -> u32 {
+    let c = SirAddConstU32(m, v) ?? SirNoRef
+    return SirEmitConst(m, c) ?? SirNoRef
+}
+
+func slEmitConstF32Inst(m: &mut SirModule, v: f32) -> u32 {
+    let c = SirAddConstF32(m, v) ?? SirNoRef
+    return SirEmitConst(m, c) ?? SirNoRef
+}
+
+func slEmitConstI32Inst(m: &mut SirModule, v: i32) -> u32 {
+    let c = SirAddConstI32(m, v) ?? SirNoRef
+    return SirEmitConst(m, c) ?? SirNoRef
+}
+
+func slEmitCastIfNeeded(l: &mut SlLowerer, m: &mut SirModule, val: u32, dstTy: u32) -> u32 {
+    if val >= m.instCount || dstTy >= m.typeCount {
+        return val
+    }
+    let srcTy = m.insts[val as usize].ty
+    if srcTy == dstTy {
+        return val
+    }
+    let st = m.types[srcTy as usize]
+    let dt = m.types[dstTy as usize]
+    if sirTypeEq(&st, &dt) {
+        return val
+    }
+    if st.kind == SirTypeKind.Scalar && dt.kind == SirTypeKind.Scalar {
+        // Same-width integer reinterpret uses Bitcast (valid SPIR-V).
+        if (st.scalar == SirScalar.U32 && dt.scalar == SirScalar.I32) || (st.scalar == SirScalar.I32 && dt.scalar == SirScalar.U32) {
+            return SirEmitUnary(m, SirOp.Bitcast, dstTy, val) ?? SirNoRef
+        }
+        return SirEmitUnary(m, SirOp.Cast, dstTy, val) ?? SirNoRef
+    }
+    return val
+}
+
+func slParseCallArgs(l: &mut SlLowerer, m: &mut SirModule, outArgs: &mut [16]u32) -> usize {
+    var count: usize = 0
+    if slTake(l, ")") {
+        return 0
+    }
+    while !l.hasError {
+        guard count < 16 else {
+            slFail(l, SirLowerErr.Capacity, "too many call arguments")
+            return count
+        }
+        outArgs[count] = slParseExpr(l, m, 1)
+        count += 1
+        if !slTake(l, ",") {
+            break
+        }
+    }
+    slNeed(l, ")")
+    return count
+}
+
+func slLowerBuiltinCall(l: &mut SlLowerer, m: &mut SirModule, fnName: str, args: []u32) -> ?u32 {
+    if fnName == "arrayLength" || fnName == "storageLength" {
+        return none
+    }
+    if fnName == "float" || fnName == "f32" {
+        guard args.len == 1 else {
+            slFail(l, SirLowerErr.TypeError, "f32() expects 1 arg")
+            return some(SirNoRef)
+        }
+        let dst = SirTypeScalar(m, SirScalar.F32) ?? SirNoRef
+        return some(slEmitCastIfNeeded(l, m, args[0], dst))
+    }
+    if fnName == "f64" {
+        guard args.len == 1 else {
+            slFail(l, SirLowerErr.TypeError, "f64() expects 1 arg")
+            return some(SirNoRef)
+        }
+        let dst = SirTypeScalar(m, SirScalar.F64) ?? SirNoRef
+        return some(slEmitCastIfNeeded(l, m, args[0], dst))
+    }
+    if fnName == "i32" || fnName == "int" {
+        guard args.len == 1 else {
+            slFail(l, SirLowerErr.TypeError, "i32() expects 1 arg")
+            return some(SirNoRef)
+        }
+        let dst = SirTypeScalar(m, SirScalar.I32) ?? SirNoRef
+        return some(slEmitCastIfNeeded(l, m, args[0], dst))
+    }
+    if fnName == "u32" || fnName == "uint" {
+        guard args.len == 1 else {
+            slFail(l, SirLowerErr.TypeError, "u32() expects 1 arg")
+            return some(SirNoRef)
+        }
+        let dst = SirTypeScalar(m, SirScalar.U32) ?? SirNoRef
+        return some(slEmitCastIfNeeded(l, m, args[0], dst))
+    }
+    if fnName == "raw" || fnName == "asVec3" {
+        guard args.len == 1 else {
+            slFail(l, SirLowerErr.TypeError, "raw() expects 1 arg")
+            return some(SirNoRef)
+        }
+        let st = m.types[m.insts[args[0] as usize].ty as usize]
+        let w = sirTypeWidth(&st)
+        let dst = SirTypeVec(m, st.scalar, w) ?? SirNoRef
+        return some(SirEmitUnary(m, SirOp.SpaceCast, dst, args[0]) ?? SirNoRef)
+    }
+    // Vector constructors.
+    if fnName == "vec2" || fnName == "vec2f" || fnName == "vec2i" || fnName == "vec2u" || fnName == "vec3" || fnName == "vec3f" || fnName == "vec3i" || fnName == "vec3u" || fnName == "vec4" || fnName == "vec4f" || fnName == "vec4i" || fnName == "vec4u" {
+        var sc = SirScalar.F32
+        var w: u8 = 3
+        if fnName.starts_with("vec2") {
+            w = 2
+        } else if fnName.starts_with("vec4") {
+            w = 4
+        }
+        if fnName.ends_with("i") {
+            sc = SirScalar.I32
+        } else if fnName.ends_with("u") {
+            sc = SirScalar.U32
+        }
+        let vTy = SirTypeVec(m, sc, w) ?? SirNoRef
+        let scTy = SirTypeScalar(m, sc) ?? SirNoRef
+        var comps: [4]u32
+        var cn: usize = 0
+        if args.len == 1 {
+            let a = args[0]
+            let at = m.types[m.insts[a as usize].ty as usize]
+            if sirTypeIsVecLike(&at) && sirTypeWidth(&at) == w {
+                if at.kind == SirTypeKind.Vec && at.scalar == sc {
+                    return some(a)
+                }
+                return some(SirEmitUnary(m, SirOp.SpaceCast, vTy, a) ?? SirNoRef)
+            }
+            let castA = slEmitCastIfNeeded(l, m, a, scTy)
+            for k in 0..w as usize {
+                comps[k] = castA
+            }
+            return some(SirEmit(m, SirOp.Composite, vTy, comps[0..w as usize], 0, 0) ?? SirNoRef)
+        }
+        for ai in 0..args.len {
+            let a = args[ai]
+            let at = m.types[m.insts[a as usize].ty as usize]
+            if sirTypeIsVecLike(&at) {
+                let aw = sirTypeWidth(&at) as usize
+                let aScTy = SirTypeScalar(m, at.scalar) ?? SirNoRef
+                for k in 0..aw {
+                    if cn < w as usize {
+                        let ex = SirEmitExtract(m, aScTy, a, k as u32) ?? SirNoRef
+                        comps[cn] = slEmitCastIfNeeded(l, m, ex, scTy)
+                        cn += 1
+                    }
+                }
+            } else if cn < w as usize {
+                comps[cn] = slEmitCastIfNeeded(l, m, a, scTy)
+                cn += 1
+            }
+        }
+        guard cn == w as usize else {
+            slFail(l, SirLowerErr.TypeError, "vector constructor component count mismatch")
+            return some(SirNoRef)
+        }
+        return some(SirEmit(m, SirOp.Composite, vTy, comps[0..cn], 0, 0) ?? SirNoRef)
+    }
+    // Space transforms: emit directly so SirVerify enforces space/normal invariants.
+    if fnName == "transformPos" {
+        guard args.len == 2 else {
+            slFail(l, SirLowerErr.TypeError, "transformPos expects (xform, pos)")
+            return some(SirNoRef)
+        }
+        let xfTy = m.types[m.insts[args[0] as usize].ty as usize]
+        let dstTy = SirTypePos(m, SirScalar.F32, xfTy.toSpace) ?? SirNoRef
+        return some(SirEmitTransformPos(m, dstTy, args[0], args[1]) ?? SirNoRef)
+    }
+    if fnName == "transformDir" {
+        guard args.len == 2 else {
+            slFail(l, SirLowerErr.TypeError, "transformDir expects (xform, dir)")
+            return some(SirNoRef)
+        }
+        let xfTy = m.types[m.insts[args[0] as usize].ty as usize]
+        let dstTy = SirTypeDir(m, SirScalar.F32, xfTy.toSpace) ?? SirNoRef
+        return some(SirEmitTransformDir(m, dstTy, args[0], args[1]) ?? SirNoRef)
+    }
+    if fnName == "transformNormal" {
+        guard args.len == 2 else {
+            slFail(l, SirLowerErr.TypeError, "transformNormal expects (xform, normal)")
+            return some(SirNoRef)
+        }
+        let xfTy = m.types[m.insts[args[0] as usize].ty as usize]
+        let dstTy = SirTypeNormal(m, SirScalar.F32, xfTy.toSpace) ?? SirNoRef
+        return some(SirEmitTransformNormal(m, dstTy, args[0], args[1]) ?? SirNoRef)
+    }
+    // Unary math builtins.
+    if fnName == "normalize" || fnName == "sqrt" || fnName == "exp" || fnName == "log" || fnName == "sin" || fnName == "cos" || fnName == "abs" || fnName == "floor" {
+        guard args.len == 1 else {
+            slFail(l, SirLowerErr.TypeError, "unary math builtin expects 1 arg")
+            return some(SirNoRef)
+        }
+        let op = match fnName {
+            "normalize" => SirOp.Normalize,
+            "sqrt" => SirOp.Sqrt,
+            "exp" => SirOp.Exp,
+            "log" => SirOp.Log,
+            "sin" => SirOp.Sin,
+            "cos" => SirOp.Cos,
+            "abs" => SirOp.Abs,
+            "floor" => SirOp.Floor,
+            _ => SirOp.Abs,
+        }
+        let ty = m.insts[args[0] as usize].ty
+        return some(SirEmitUnary(m, op, ty, args[0]) ?? SirNoRef)
+    }
+    if fnName == "dot" {
+        guard args.len == 2 else {
+            slFail(l, SirLowerErr.TypeError, "dot expects 2 args")
+            return some(SirNoRef)
+        }
+        let at = m.types[m.insts[args[0] as usize].ty as usize]
+        let resTy = SirTypeScalar(m, at.scalar) ?? SirNoRef
+        return some(SirEmitBin(m, SirOp.Dot, resTy, args[0], args[1]) ?? SirNoRef)
+    }
+    if fnName == "cross" {
+        guard args.len == 2 else {
+            slFail(l, SirLowerErr.TypeError, "cross expects 2 args")
+            return some(SirNoRef)
+        }
+        let ty = m.insts[args[0] as usize].ty
+        return some(SirEmitBin(m, SirOp.Cross, ty, args[0], args[1]) ?? SirNoRef)
+    }
+    if fnName == "pow" || fnName == "min" || fnName == "max" {
+        guard args.len == 2 else {
+            slFail(l, SirLowerErr.TypeError, "binary math builtin expects 2 args")
+            return some(SirNoRef)
+        }
+        let op = match fnName {
+            "pow" => SirOp.Pow,
+            "min" => SirOp.Min,
+            "max" => SirOp.Max,
+            _ => SirOp.Min,
+        }
+        let ty = m.insts[args[0] as usize].ty
+        let rhs = slSplatToVec(l, m, args[1], ty)
+        return some(SirEmitBin(m, op, ty, args[0], rhs) ?? SirNoRef)
+    }
+    if fnName == "clamp" || fnName == "mix" || fnName == "fma" {
+        guard args.len == 3 else {
+            slFail(l, SirLowerErr.TypeError, "ternary math builtin expects 3 args")
+            return some(SirNoRef)
+        }
+        let op = match fnName {
+            "clamp" => SirOp.Clamp,
+            "mix" => SirOp.Mix,
+            "fma" => SirOp.Fma,
+            _ => SirOp.Fma,
+        }
+        let ty = m.insts[args[0] as usize].ty
+        let b = slSplatToVec(l, m, args[1], ty)
+        let c = slSplatToVec(l, m, args[2], ty)
+        return some(SirEmitTri(m, op, ty, args[0], b, c) ?? SirNoRef)
+    }
+    if fnName == "select" {
+        guard args.len == 3 else {
+            slFail(l, SirLowerErr.TypeError, "select expects (cond, trueVal, falseVal)")
+            return some(SirNoRef)
+        }
+        let ty = m.insts[args[1] as usize].ty
+        return some(SirEmitTri(m, SirOp.Select, ty, args[0], args[1], args[2]) ?? SirNoRef)
+    }
+    return none
+}
+
+func slParsePrimary(l: &mut SlLowerer, m: &mut SirModule) -> u32 {
+    if l.hasError {
+        return SirNoRef
+    }
+    if slTake(l, "(") {
+        let e = slParseExpr(l, m, 1)
+        slNeed(l, ")")
+        return e
+    }
+    if slTake(l, "-") {
+        let x = slParsePrimary(l, m)
+        guard !l.hasError && x < m.instCount else {
+            return SirNoRef
+        }
+        let ty = m.insts[x as usize].ty
+        return SirEmitUnary(m, SirOp.Neg, ty, x) ?? SirNoRef
+    }
+    if slTake(l, "!") {
+        let x = slParsePrimary(l, m)
+        guard !l.hasError && x < m.instCount else {
+            return SirNoRef
+        }
+        let ty = m.insts[x as usize].ty
+        return SirEmitUnary(m, SirOp.Not, ty, x) ?? SirNoRef
+    }
+    if l.tok == "true" {
+        slAdvance(l)
+        let c = SirAddConstBool(m, true) ?? SirNoRef
+        return SirEmitConst(m, c) ?? SirNoRef
+    }
+    if l.tok == "false" {
+        slAdvance(l)
+        let c = SirAddConstBool(m, false) ?? SirNoRef
+        return SirEmitConst(m, c) ?? SirNoRef
+    }
+    if l.tok.len > 0 && slIsDigit(l.tok[0]) {
+        if l.tokIsFloat {
+            let fv = slParseF64Lit(l.tok)
+            slAdvance(l)
+            return slEmitConstF32Inst(m, fv as f32)
+        }
+        if l.tokIsUint {
+            let uv = slParseU32(l)
+            return slEmitConstU32Inst(m, uv)
+        }
+        if l.tokIsInt {
+            let iv = slParseU32(l) as i32
+            return slEmitConstI32Inst(m, iv)
+        }
+        let uv = slParseU32(l)
+        return slEmitConstU32Inst(m, uv)
+    }
+    let id = slIdent(l)
+    if l.hasError {
+        return SirNoRef
+    }
+    // Space constructor / generic builtin: Pos<Space>(...), Dir<Space>(...), Normal<Space>(...), Color<Space>(...), colorConvert<Space>(...), spaceCast<T>(...).
+    if (id == "Pos" || id == "Dir" || id == "Normal" || id == "Color" || id == "colorConvert" || id == "spaceCast") && l.tok == "<" {
+        slAdvance(l)
+        if id == "spaceCast" {
+            let dstTy = slParseType(l, m)
+            slNeed(l, ">")
+            slNeed(l, "(")
+            var cargs: [16]u32
+            let n = slParseCallArgs(l, m, &mut cargs)
+            guard !l.hasError && n == 1 else {
+                slFail(l, SirLowerErr.TypeError, "spaceCast expects 1 argument")
+                return SirNoRef
+            }
+            return SirEmitUnary(m, SirOp.SpaceCast, dstTy, cargs[0]) ?? SirNoRef
+        }
+        let sName = slIdent(l)
+        slNeed(l, ">")
+        let sp = slParseSpace(sName) ?? SirSpace.None
+        if sp == SirSpace.None {
+            slFail(l, SirLowerErr.SpaceError, "unknown space name")
+            return SirNoRef
+        }
+        slNeed(l, "(")
+        var cargs: [16]u32
+        let n = slParseCallArgs(l, m, &mut cargs)
+        if l.hasError {
+            return SirNoRef
+        }
+        if id == "colorConvert" {
+            guard n == 1 else {
+                slFail(l, SirLowerErr.TypeError, "colorConvert expects 1 color argument")
+                return SirNoRef
+            }
+            let dstTy = SirTypeColor(m, SirScalar.F32, 3, sp) ?? SirNoRef
+            return SirEmitColorConvert(m, dstTy, cargs[0]) ?? SirNoRef
+        }
+        let targetTy = match id {
+            "Pos" => SirTypePos(m, SirScalar.F32, sp) ?? SirNoRef,
+            "Dir" => SirTypeDir(m, SirScalar.F32, sp) ?? SirNoRef,
+            "Normal" => SirTypeNormal(m, SirScalar.F32, sp) ?? SirNoRef,
+            _ => SirTypeColor(m, SirScalar.F32, 3, sp) ?? SirNoRef,
+        }
+        if n == 1 {
+            let at = m.types[m.insts[cargs[0] as usize].ty as usize]
+            if sirTypeIsVecLike(&at) && sirTypeWidth(&at) == 3 {
+                return SirEmitUnary(m, SirOp.SpaceCast, targetTy, cargs[0]) ?? SirNoRef
+            }
+            let fTy = SirTypeScalar(m, SirScalar.F32) ?? SirNoRef
+            let sVal = slEmitCastIfNeeded(l, m, cargs[0], fTy)
+            let splat: [3]u32 = [sVal, sVal, sVal]
+            return SirEmit(m, SirOp.Composite, targetTy, splat[..], 0, 0) ?? SirNoRef
+        }
+        guard n == 3 else {
+            slFail(l, SirLowerErr.TypeError, "spatial constructor expects 1 or 3 arguments")
+            return SirNoRef
+        }
+        let fTy = SirTypeScalar(m, SirScalar.F32) ?? SirNoRef
+        let c0 = slEmitCastIfNeeded(l, m, cargs[0], fTy)
+        let c1 = slEmitCastIfNeeded(l, m, cargs[1], fTy)
+        let c2 = slEmitCastIfNeeded(l, m, cargs[2], fTy)
+        let comps: [3]u32 = [c0, c1, c2]
+        return SirEmit(m, SirOp.Composite, targetTy, comps[..], 0, 0) ?? SirNoRef
+    }
+    // arrayLength(&buf) / storageLength(buf)
+    if (id == "arrayLength" || id == "storageLength") && slTake(l, "(") {
+        let _amp = slTake(l, "&")
+        let bName = slIdent(l)
+        slNeed(l, ")")
+        let bi = slFindBinding(l, bName)
+        guard bi != none else {
+            slFail(l, SirLowerErr.UndefinedSymbol, "unknown storage binding in arrayLength")
+            return SirNoRef
+        }
+        let b = l.bindings[bi ?? 0]
+        guard b.isRuntimeArray else {
+            slFail(l, SirLowerErr.TypeError, "arrayLength requires runtime array binding")
+            return SirNoRef
+        }
+        let gPtr = SirEmitGlobal(m, b.globalIdx) ?? SirNoRef
+        return SirEmitArrayLength(m, gPtr, 0) ?? SirNoRef
+    }
+    // Function / builtin call.
+    if slTake(l, "(") {
+        var cargs: [16]u32
+        let n = slParseCallArgs(l, m, &mut cargs)
+        if l.hasError {
+            return SirNoRef
+        }
+        let resOpt = slLowerBuiltinCall(l, m, id, cargs[0..n])
+        if resOpt != none {
+            return resOpt ?? SirNoRef
+        }
+        slFail(l, SirLowerErr.UndefinedSymbol, "unknown function call")
+        return SirNoRef
+    }
+    // Resolve base value: gid, local var, or storage binding.
+    var val: u32 = SirNoRef
+    let viOpt = slFindVar(l, id)
+    let biOpt = slFindBinding(l, id)
+    if id == l.gidName || id == "gid" {
+        val = slEnsureGidVec(l, m)
+    } else if viOpt != none {
+        val = l.vars[viOpt ?? 0].ssa
+    } else if biOpt != none {
+        let b = l.bindings[biOpt ?? 0]
+        if slTake(l, "[") {
+            let idx = slParseExpr(l, m, 1)
+            slNeed(l, "]")
+            if l.hasError {
+                return SirNoRef
+            }
+            let addr = if b.isUniform {
+                SirAddrSpace.Uniform
+            } else {
+                SirAddrSpace.Storage
+            }
+            let gPtr = SirEmitGlobal(m, b.globalIdx) ?? SirNoRef
+            let k0 = slEmitConstU32Inst(m, 0)
+            let ptrElem = SirTypePtr(m, addr, b.elemTy) ?? SirNoRef
+            let elemPtr = SirEmitAccessChain2(m, ptrElem, gPtr, k0, idx) ?? SirNoRef
+            val = SirEmitLoad(m, b.elemTy, elemPtr) ?? SirNoRef
+        } else if slTake(l, ".") {
+            let fld = slIdent(l)
+            if l.hasError {
+                return SirNoRef
+            }
+            // Look up struct field on binding's struct type.
+            var found = false
+            for si in 0..l.structCount {
+                if l.structs[si].sirTy == b.structTy {
+                    let sd = l.structs[si]
+                    for fi in 0..sd.fieldCount as usize {
+                        let f = l.structFields[(sd.fieldStart as usize) + fi]
+                        if f.name == fld {
+                            let addr = if b.isUniform {
+                                SirAddrSpace.Uniform
+                            } else {
+                                SirAddrSpace.Storage
+                            }
+                            let gPtr = SirEmitGlobal(m, b.globalIdx) ?? SirNoRef
+                            let kMem = slEmitConstU32Inst(m, fi as u32)
+                            let ptrField = SirTypePtr(m, addr, f.ty) ?? SirNoRef
+                            let fldPtr = SirEmitAccessChain1(m, ptrField, gPtr, kMem) ?? SirNoRef
+                            val = SirEmitLoad(m, f.ty, fldPtr) ?? SirNoRef
+                            found = true
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            if !found {
+                slFail(l, SirLowerErr.UndefinedSymbol, "unknown struct field on binding")
+                return SirNoRef
+            }
+        } else {
+            slFail(l, SirLowerErr.TypeError, "storage binding must be indexed or field-accessed")
+            return SirNoRef
+        }
+    } else {
+        slFail(l, SirLowerErr.UndefinedSymbol, "undefined identifier")
+        return SirNoRef
+    }
+    // Postfix swizzles (.x, .xy, .xyz, .rgb, ...).
+    while !l.hasError && slTake(l, ".") {
+        let sw = slIdent(l)
+        guard sw.len >= 1 && sw.len <= 4 else {
+            slFail(l, SirLowerErr.TypeError, "invalid swizzle")
+            return SirNoRef
+        }
+        let vt = m.types[m.insts[val as usize].ty as usize]
+        guard sirTypeIsVecLike(&vt) else {
+            slFail(l, SirLowerErr.TypeError, "swizzle requires vector value")
+            return SirNoRef
+        }
+        let scTy = SirTypeScalar(m, vt.scalar) ?? SirNoRef
+        if sw.len == 1 {
+            let ci = slSwizzleIndex(sw[0])
+            guard ci != none else {
+                slFail(l, SirLowerErr.TypeError, "invalid swizzle component")
+                return SirNoRef
+            }
+            val = SirEmitExtract(m, scTy, val, ci ?? 0) ?? SirNoRef
+        } else {
+            var comps: [4]u32
+            for k in 0..sw.len {
+                let ci = slSwizzleIndex(sw[k])
+                guard ci != none else {
+                    slFail(l, SirLowerErr.TypeError, "invalid swizzle component")
+                    return SirNoRef
+                }
+                comps[k] = SirEmitExtract(m, scTy, val, ci ?? 0) ?? SirNoRef
+            }
+            let vTy = SirTypeVec(m, vt.scalar, sw.len as u8) ?? SirNoRef
+            val = SirEmit(m, SirOp.Composite, vTy, comps[0..sw.len], 0, 0) ?? SirNoRef
+        }
+    }
+    return val
+}
+
+func slParseExpr(l: &mut SlLowerer, m: &mut SirModule, minPrec: u32) -> u32 {
+    if l.hasError {
+        return SirNoRef
+    }
+    l.exprDepth += 1
+    defer {
+        l.exprDepth -= 1
+    }
+    guard l.exprDepth <= SlMaxDepth else {
+        slFail(l, SirLowerErr.Capacity, "expression nesting too deep")
+        return SirNoRef
+    }
+    var lhs = slParsePrimary(l, m)
+    while !l.hasError {
+        let opStr = l.tok
+        let prec = slBinPrec(opStr)
+        if prec == 0 || prec < minPrec {
+            break
+        }
+        slAdvance(l)
+        var rhs = slParseExpr(l, m, prec + 1)
+        if l.hasError {
+            return SirNoRef
+        }
+        let lt = m.types[m.insts[lhs as usize].ty as usize]
+        let rt = m.types[m.insts[rhs as usize].ty as usize]
+        let op = match opStr {
+            "+" => SirOp.Add,
+            "-" => SirOp.Sub,
+            "*" => SirOp.Mul,
+            "/" => SirOp.Div,
+            "%" => SirOp.Mod,
+            "&" => SirOp.BitAnd,
+            "|" => SirOp.BitOr,
+            "^" => SirOp.BitXor,
+            "<<" => SirOp.Shl,
+            ">>" => SirOp.Shr,
+            "==" => SirOp.Eq,
+            "!=" => SirOp.Ne,
+            "<" => SirOp.Lt,
+            "<=" => SirOp.Le,
+            ">" => SirOp.Gt,
+            ">=" => SirOp.Ge,
+            "&&" => SirOp.And,
+            "||" => SirOp.Or,
+            _ => SirOp.Add,
+        }
+        var resTy = m.insts[lhs as usize].ty
+        if op == SirOp.Eq || op == SirOp.Ne || op == SirOp.Lt || op == SirOp.Le || op == SirOp.Gt || op == SirOp.Ge || op == SirOp.And || op == SirOp.Or {
+            resTy = SirTypeScalar(m, SirScalar.Bool) ?? SirNoRef
+        } else if op == SirOp.Add {
+            // Preserve affine types so SirVerify enforces Pos + Dir = Pos and rejects Pos + Pos.
+            if (lt.kind == SirTypeKind.Pos && rt.kind == SirTypeKind.Dir) {
+                resTy = m.insts[lhs as usize].ty
+            } else if (lt.kind == SirTypeKind.Dir && rt.kind == SirTypeKind.Pos) {
+                resTy = m.insts[rhs as usize].ty
+            } else if lt.kind == SirTypeKind.Pos && rt.kind == SirTypeKind.Pos {
+                resTy = m.insts[lhs as usize].ty
+            } else if sirTypeIsVecLike(&lt) && rt.kind == SirTypeKind.Scalar && !sirTypeIsSpatial(&lt) {
+                rhs = slSplatToVec(l, m, rhs, m.insts[lhs as usize].ty)
+                resTy = m.insts[lhs as usize].ty
+            } else if lt.kind == SirTypeKind.Scalar && sirTypeIsVecLike(&rt) && !sirTypeIsSpatial(&rt) {
+                lhs = slSplatToVec(l, m, lhs, m.insts[rhs as usize].ty)
+                resTy = m.insts[rhs as usize].ty
+            }
+        } else if op == SirOp.Sub {
+            if lt.kind == SirTypeKind.Pos && rt.kind == SirTypeKind.Pos {
+                resTy = SirTypeDir(m, lt.scalar, lt.space) ?? SirNoRef
+            } else if lt.kind == SirTypeKind.Pos && rt.kind == SirTypeKind.Dir {
+                resTy = m.insts[lhs as usize].ty
+            } else if sirTypeIsVecLike(&lt) && rt.kind == SirTypeKind.Scalar && !sirTypeIsSpatial(&lt) {
+                rhs = slSplatToVec(l, m, rhs, m.insts[lhs as usize].ty)
+                resTy = m.insts[lhs as usize].ty
+            } else if lt.kind == SirTypeKind.Scalar && sirTypeIsVecLike(&rt) && !sirTypeIsSpatial(&rt) {
+                lhs = slSplatToVec(l, m, lhs, m.insts[rhs as usize].ty)
+                resTy = m.insts[rhs as usize].ty
+            }
+        } else if op == SirOp.Mul || op == SirOp.Div {
+            if sirTypeIsVecLike(&lt) && rt.kind == SirTypeKind.Scalar {
+                rhs = slSplatToVec(l, m, rhs, m.insts[lhs as usize].ty)
+                resTy = m.insts[lhs as usize].ty
+            } else if lt.kind == SirTypeKind.Scalar && sirTypeIsVecLike(&rt) {
+                lhs = slSplatToVec(l, m, lhs, m.insts[rhs as usize].ty)
+                resTy = m.insts[rhs as usize].ty
+            }
+        }
+        lhs = SirEmitBin(m, op, resTy, lhs, rhs) ?? SirNoRef
+    }
+    return lhs
+}
+
+// Pre-scans a braced block starting at current l.at (after '{' was consumed) for assigned identifiers.
+func slScanAssigned(src: str, startAt: usize, outNames: &mut [32]str) -> usize {
+    var count: usize = 0
+    var depth: i32 = 1
+    var pos = startAt
+    var prev = ""
+    while pos < src.len && depth > 0 {
+        let c = src[pos]
+        pos += 1
+        if c == SlByteSlash && pos < src.len && src[pos] == SlByteSlash {
+            while pos < src.len && src[pos] != SlByteNewline {
+                pos += 1
+            }
+            continue
+        }
+        if c == 123 {
+            // '{'
+            depth += 1
+            prev = "{"
+            continue
+        }
+        if c == 125 {
+            // '}'
+            depth -= 1
+            prev = "}"
+            continue
+        }
+        if c == SlByteSpace || c == SlByteTab || c == SlByteNewline || c == SlByteCr {
+            continue
+        }
+        if slIsIdentStart(c) {
+            let st = pos - 1
+            while pos < src.len && slIsIdentCont(src[pos]) {
+                pos += 1
+            }
+            prev = str.slice(src, st, pos)
+            continue
+        }
+        if (c == 61 && !(pos < src.len && src[pos] == 61)) || ((c == 43 || c == 45 || c == 42 || c == 47) && pos < src.len && src[pos] == 61) {
+            if c != 61 {
+                pos += 1
+            }
+            if prev.len > 0 && slIsIdentStart(prev[0]) {
+                var exists = false
+                for i in 0..count {
+                    if outNames[i] == prev {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists && count < 32 {
+                    outNames[count] = prev
+                    count += 1
+                }
+            }
+            prev = "="
+            continue
+        }
+        if c == 61 && pos < src.len && src[pos] == 61 {
+            pos += 1
+        }
+        prev = ""
+    }
+    return count
+}
+
+func slIsInList(name: str, list: []str) -> bool {
+    for s in list {
+        if s == name {
+            return true
+        }
+    }
+    return false
+}
+
+func slParseBlock(l: &mut SlLowerer, m: &mut SirModule) {
+    slNeed(l, "{")
+    l.scopeDepth += 1
+    let myDepth = l.scopeDepth
+    while !l.hasError && l.tok != "}" && l.tok != "" {
+        slParseStmt(l, m)
+    }
+    slPopScope(l, myDepth)
+    l.scopeDepth -= 1
+    slNeed(l, "}")
+}
+
+func slParseStmt(l: &mut SlLowerer, m: &mut SirModule) {
+    if l.hasError || l.terminated {
+        // Consume until '}' if already terminated in a dead tail? For clean input, stop.
+        if l.terminated {
+            slFail(l, SirLowerErr.ParseError, "unreachable statement after terminator")
+        }
+        return
+    }
+    if slTake(l, ";") {
+        return
+    }
+    if slTake(l, "let") || l.tok == "var" {
+        let isMut = slTake(l, "var")
+        let vName = slIdent(l)
+        var annTy: u32 = SirNoRef
+        if slTake(l, ":") {
+            annTy = slParseType(l, m)
+        }
+        slNeed(l, "=")
+        var val = slParseExpr(l, m, 1)
+        let _semi = slTake(l, ";")
+        if l.hasError {
+            return
+        }
+        if annTy != SirNoRef {
+            val = slEmitCastIfNeeded(l, m, val, annTy)
+            slPushVar(l, vName, annTy, val, isMut)
+        } else {
+            let vTy = m.insts[val as usize].ty
+            slPushVar(l, vName, vTy, val, isMut)
+        }
+        return
+    }
+    if slTake(l, "return") {
+        if slTake(l, ";") || l.tok == "}" {
+            let _ = SirEmitReturnVoid(m)
+            l.terminated = true
+            return
+        }
+        let val = slParseExpr(l, m, 1)
+        let _semi = slTake(l, ";")
+        if l.hasError {
+            return
+        }
+        let _ = SirEmitReturn(m, val)
+        l.terminated = true
+        return
+    }
+    if slTake(l, "if") {
+        slParseIfStmt(l, m)
+        return
+    }
+    if slTake(l, "while") {
+        slParseWhileStmt(l, m)
+        return
+    }
+    if slTake(l, "for") {
+        slParseForStmt(l, m)
+        return
+    }
+    // Assignment or storage store: ident = expr; or ident += expr; or buf[idx] = expr;
+    let targetName = slIdent(l)
+    if l.hasError {
+        return
+    }
+    if slTake(l, "[") {
+        let bi = slFindBinding(l, targetName)
+        guard bi != none else {
+            slFail(l, SirLowerErr.UndefinedSymbol, "unknown storage buffer")
+            return
+        }
+        let b = l.bindings[bi ?? 0]
+        guard !b.isReadOnly else {
+            slFail(l, SirLowerErr.TypeError, "cannot store to read-only storage buffer")
+            return
+        }
+        let idx = slParseExpr(l, m, 1)
+        slNeed(l, "]")
+        slNeed(l, "=")
+        let rhs = slParseExpr(l, m, 1)
+        let _semi = slTake(l, ";")
+        if l.hasError {
+            return
+        }
+        let gPtr = SirEmitGlobal(m, b.globalIdx) ?? SirNoRef
+        let k0 = slEmitConstU32Inst(m, 0)
+        let ptrElem = SirTypePtr(m, SirAddrSpace.Storage, b.elemTy) ?? SirNoRef
+        let elemPtr = SirEmitAccessChain2(m, ptrElem, gPtr, k0, idx) ?? SirNoRef
+        let _ = SirEmitStore(m, elemPtr, rhs)
+        return
+    }
+    let opTok = l.tok
+    if opTok == "=" || opTok == "+=" || opTok == "-=" || opTok == "*=" || opTok == "/=" {
+        slAdvance(l)
+        var rhs = slParseExpr(l, m, 1)
+        let _semi = slTake(l, ";")
+        if l.hasError {
+            return
+        }
+        let vi = slFindVar(l, targetName)
+        guard vi != none else {
+            slFail(l, SirLowerErr.UndefinedSymbol, "undefined variable in assignment")
+            return
+        }
+        let idx = vi ?? 0
+        let vTy = l.vars[idx].ty
+        if opTok != "=" {
+            let binOp = match opTok {
+                "+=" => SirOp.Add,
+                "-=" => SirOp.Sub,
+                "*=" => SirOp.Mul,
+                _ => SirOp.Div,
+            }
+            rhs = slSplatToVec(l, m, rhs, vTy)
+            rhs = SirEmitBin(m, binOp, vTy, l.vars[idx].ssa, rhs) ?? SirNoRef
+        } else {
+            rhs = slEmitCastIfNeeded(l, m, rhs, vTy)
+        }
+        l.vars[idx].ssa = rhs
+        return
+    }
+    slFail(l, SirLowerErr.ParseError, "expected assignment or statement")
+}
+
+func slParseIfStmt(l: &mut SlLowerer, m: &mut SirModule) {
+    let cond = slParseExpr(l, m, 1)
+    if l.hasError {
+        return
+    }
+    let outerCount = l.varCount
+    var snap: [64]u32
+    for i in 0..outerCount {
+        snap[i] = l.vars[i].ssa
+    }
+    let condBlk = m.currentBlock
+    let thenBlk = SirAddBlock(m, "ifThen") ?? SirNoRef
+    let elseBlk = SirAddBlock(m, "ifElse") ?? SirNoRef
+    let mergeBlk = SirAddBlock(m, "ifMerge") ?? SirNoRef
+    let _ = SirSetBlock(m, condBlk)
+    let _ = SirEmitSelectionMerge(m, mergeBlk)
+    let _ = SirEmitBranchCond(m, cond, thenBlk, elseBlk)
+    // Lower then branch.
+    let _ = SirSetBlock(m, thenBlk)
+    l.terminated = false
+    slParseBlock(l, m)
+    let thenTerm = l.terminated
+    if !thenTerm && !l.hasError {
+        let _ = SirEmitBranch(m, mergeBlk)
+    }
+    let thenEndBlk = m.currentBlock
+    var thenVars: [64]u32
+    for i in 0..outerCount {
+        thenVars[i] = l.vars[i].ssa
+    }
+    // Restore snapshot for else branch.
+    for i in 0..outerCount {
+        l.vars[i].ssa = snap[i]
+    }
+    let _ = SirSetBlock(m, elseBlk)
+    l.terminated = false
+    if slTake(l, "else") {
+        if slTake(l, "if") {
+            slParseIfStmt(l, m)
+        } else {
+            slParseBlock(l, m)
+        }
+    }
+    let elseTerm = l.terminated
+    if !elseTerm && !l.hasError {
+        let _ = SirEmitBranch(m, mergeBlk)
+    }
+    let elseEndBlk = m.currentBlock
+    var elseVars: [64]u32
+    for i in 0..outerCount {
+        elseVars[i] = l.vars[i].ssa
+    }
+    // Switch to merge block and insert Phi2 for outer variables modified in either branch.
+    let _ = SirSetBlock(m, mergeBlk)
+    if thenTerm && elseTerm {
+        l.terminated = true
+        return
+    }
+    l.terminated = false
+    for i in 0..outerCount {
+        if thenTerm {
+            l.vars[i].ssa = elseVars[i]
+        } else if elseTerm {
+            l.vars[i].ssa = thenVars[i]
+        } else if thenVars[i] != elseVars[i] {
+            let phi = SirEmitPhi2(m, l.vars[i].ty, thenVars[i], thenEndBlk, elseVars[i], elseEndBlk) ?? SirNoRef
+            l.vars[i].ssa = phi
+        } else {
+            l.vars[i].ssa = thenVars[i]
+        }
+    }
+}
+
+func slParseWhileStmt(l: &mut SlLowerer, m: &mut SirModule) {
+    let condSrcAt = l.tokStart
+    let condLine = l.line
+    // Skip condition tokens to locate '{' for pre-scanning assigned variables.
+    var scanAt = condSrcAt
+    var braceDepth: i32 = 0
+    while scanAt < l.src.len && l.src[scanAt] != 123 {
+        scanAt += 1
+    }
+    let bodyStart = if scanAt < l.src.len {
+        scanAt + 1
+    } else {
+        scanAt
+    }
+    var assigned: [32]str
+    let assignedCount = slScanAssigned(l.src, bodyStart, &mut assigned)
+    let _ = braceDepth
+    let _ = condLine
+    let preBlk = m.currentBlock
+    let hdrBlk = SirAddBlock(m, "loopHdr") ?? SirNoRef
+    let bodyBlk = SirAddBlock(m, "loopBody") ?? SirNoRef
+    let contBlk = SirAddBlock(m, "loopCont") ?? SirNoRef
+    let exitBlk = SirAddBlock(m, "loopExit") ?? SirNoRef
+    let _ = SirSetBlock(m, preBlk)
+    let _ = SirEmitBranch(m, hdrBlk)
+    // Emit header Phis for assigned outer variables.
+    let _ = SirSetBlock(m, hdrBlk)
+    let outerCount = l.varCount
+    var phiInsts: [64]u32
+    var phiActive: [64]bool
+    for i in 0..outerCount {
+        if l.vars[i].isMut && slIsInList(l.vars[i].name, assigned[0..assignedCount]) {
+            let phi = SirEmitPhi2(m, l.vars[i].ty, l.vars[i].ssa, preBlk, l.vars[i].ssa, contBlk) ?? SirNoRef
+            phiInsts[i] = phi
+            phiActive[i] = true
+            l.vars[i].ssa = phi
+        }
+    }
+    let cond = slParseExpr(l, m, 1)
+    if l.hasError {
+        return
+    }
+    let _ = SirEmitLoopMerge(m, exitBlk, contBlk)
+    let _ = SirEmitBranchCond(m, cond, bodyBlk, exitBlk)
+    // Body.
+    let _ = SirSetBlock(m, bodyBlk)
+    l.terminated = false
+    slParseBlock(l, m)
+    if !l.terminated && !l.hasError {
+        let _ = SirEmitBranch(m, contBlk)
+    }
+    // Continue block -> back to header.
+    let _ = SirSetBlock(m, contBlk)
+    let _ = SirEmitBranch(m, hdrBlk)
+    let contEndBlk = m.currentBlock
+    for i in 0..outerCount {
+        if phiActive[i] {
+            let pIdx = phiInsts[i] as usize
+            m.args[(m.insts[pIdx].argStart + 2) as usize] = l.vars[i].ssa
+            m.args[(m.insts[pIdx].argStart + 3) as usize] = contEndBlk
+        }
+    }
+    // Exit block sees header Phi values.
+    let _ = SirSetBlock(m, exitBlk)
+    l.terminated = false
+    for i in 0..outerCount {
+        if phiActive[i] {
+            l.vars[i].ssa = phiInsts[i]
+        }
+    }
+}
+
+func slParseForStmt(l: &mut SlLowerer, m: &mut SirModule) {
+    // Range form: for i in lo..hi { body }
+    let idxName = slIdent(l)
+    slNeed(l, "in")
+    let loExpr = slParseExpr(l, m, 1)
+    slNeed(l, "..")
+    let hiExpr = slParseExpr(l, m, 1)
+    if l.hasError {
+        return
+    }
+    let u32Ty = SirTypeScalar(m, SirScalar.U32) ?? SirNoRef
+    let boolTy = SirTypeScalar(m, SirScalar.Bool) ?? SirNoRef
+    let loVal = slEmitCastIfNeeded(l, m, loExpr, u32Ty)
+    let hiVal = slEmitCastIfNeeded(l, m, hiExpr, u32Ty)
+    // Pre-scan body for mutated outer variables.
+    var scanAt = l.at
+    if l.tok == "{" {
+        scanAt = l.tokStart + 1
+    } else {
+        while scanAt < l.src.len && l.src[scanAt] != 123 {
+            scanAt += 1
+        }
+        if scanAt < l.src.len {
+            scanAt += 1
+        }
+    }
+    var assigned: [32]str
+    let assignedCount = slScanAssigned(l.src, scanAt, &mut assigned)
+    let preBlk = m.currentBlock
+    let hdrBlk = SirAddBlock(m, "forHdr") ?? SirNoRef
+    let bodyBlk = SirAddBlock(m, "forBody") ?? SirNoRef
+    let contBlk = SirAddBlock(m, "forCont") ?? SirNoRef
+    let exitBlk = SirAddBlock(m, "forExit") ?? SirNoRef
+    let _ = SirSetBlock(m, preBlk)
+    let _ = SirEmitBranch(m, hdrBlk)
+    let _ = SirSetBlock(m, hdrBlk)
+    let phiI = SirEmitPhi2(m, u32Ty, loVal, preBlk, loVal, contBlk) ?? SirNoRef
+    let outerCount = l.varCount
+    var phiInsts: [64]u32
+    var phiActive: [64]bool
+    for i in 0..outerCount {
+        if l.vars[i].isMut && slIsInList(l.vars[i].name, assigned[0..assignedCount]) {
+            let phi = SirEmitPhi2(m, l.vars[i].ty, l.vars[i].ssa, preBlk, l.vars[i].ssa, contBlk) ?? SirNoRef
+            phiInsts[i] = phi
+            phiActive[i] = true
+            l.vars[i].ssa = phi
+        }
+    }
+    let cond = SirEmitBin(m, SirOp.Lt, boolTy, phiI, hiVal) ?? SirNoRef
+    let _ = SirEmitLoopMerge(m, exitBlk, contBlk)
+    let _ = SirEmitBranchCond(m, cond, bodyBlk, exitBlk)
+    let _ = SirSetBlock(m, bodyBlk)
+    l.terminated = false
+    l.scopeDepth += 1
+    let myDepth = l.scopeDepth
+    slPushVar(l, idxName, u32Ty, phiI, false)
+    slNeed(l, "{")
+    while !l.hasError && l.tok != "}" && l.tok != "" {
+        slParseStmt(l, m)
+    }
+    slPopScope(l, myDepth)
+    l.scopeDepth -= 1
+    slNeed(l, "}")
+    if !l.terminated && !l.hasError {
+        let _ = SirEmitBranch(m, contBlk)
+    }
+    let _ = SirSetBlock(m, contBlk)
+    let k1 = slEmitConstU32Inst(m, 1)
+    let nextI = SirEmitBin(m, SirOp.Add, u32Ty, phiI, k1) ?? SirNoRef
+    let _ = SirEmitBranch(m, hdrBlk)
+    let contEndBlk = m.currentBlock
+    m.args[(m.insts[phiI as usize].argStart + 2) as usize] = nextI
+    m.args[(m.insts[phiI as usize].argStart + 3) as usize] = contEndBlk
+    for i in 0..outerCount {
+        if phiActive[i] {
+            let pIdx = phiInsts[i] as usize
+            m.args[(m.insts[pIdx].argStart + 2) as usize] = l.vars[i].ssa
+            m.args[(m.insts[pIdx].argStart + 3) as usize] = contEndBlk
+        }
+    }
+    let _ = SirSetBlock(m, exitBlk)
+    l.terminated = false
+    for i in 0..outerCount {
+        if phiActive[i] {
+            l.vars[i].ssa = phiInsts[i]
+        }
+    }
+}
+
+func slParseStructDecl(l: &mut SlLowerer, m: &mut SirModule) {
+    let sName = slIdent(l)
+    slNeed(l, "{")
+    guard l.structCount < SlMaxStructs else {
+        slFail(l, SirLowerErr.Capacity, "too many struct definitions")
+        return
+    }
+    let fStart = l.structFieldCount
+    var offset: u32 = 0
+    var maxAlign: u32 = 4
+    var mems: [16]SirMember
+    var memCount: usize = 0
+    while !l.hasError && l.tok != "}" && l.tok != "" {
+        let fName = slIdent(l)
+        slNeed(l, ":")
+        let fTy = slParseType(l, m)
+        let _semi = slTake(l, ";")
+        let _comma = slTake(l, ",")
+        if l.hasError {
+            return
+        }
+        let (fAlign, fSize) = slTypeAlignSize(m, fTy)
+        offset = slRoundUp(offset, fAlign)
+        if fAlign > maxAlign {
+            maxAlign = fAlign
+        }
+        guard memCount < 16 && l.structFieldCount < SlMaxStructFields else {
+            slFail(l, SirLowerErr.Capacity, "too many struct fields")
+            return
+        }
+        mems[memCount] = SirMember.{ name: fName, ty: fTy, offset: offset }
+        l.structFields[l.structFieldCount] = SlStructField.{ name: fName, ty: fTy, offset: offset }
+        l.structFieldCount += 1
+        memCount += 1
+        offset += fSize
+    }
+    slNeed(l, "}")
+    let sirTy = SirTypeStruct(m, mems[0..memCount]) ?? SirNoRef
+    l.structs[l.structCount] = SlStructDef.{ name: sName, sirTy: sirTy, fieldStart: fStart as u32, fieldCount: memCount as u32, size: slRoundUp(offset, maxAlign), align: maxAlign }
+    l.structCount += 1
+}
+
+func slParseBindingDecl(l: &mut SlLowerer, m: &mut SirModule) {
+    slNeed(l, "group")
+    slNeed(l, "(")
+    let setIdx = slParseU32(l)
+    slNeed(l, ")")
+    slNeed(l, "@")
+    slNeed(l, "binding")
+    slNeed(l, "(")
+    let bindIdx = slParseU32(l)
+    slNeed(l, ")")
+    var isReadOnly = false
+    var isUniform = false
+    if slTake(l, "uniform") {
+        isUniform = true
+        isReadOnly = true
+    } else if slTake(l, "storage") {
+        if slTake(l, "read") {
+            isReadOnly = true
+        } else if slTake(l, "read_write") {
+            isReadOnly = false
+        }
+    } else {
+        slFail(l, SirLowerErr.ParseError, "expected storage or uniform")
+        return
+    }
+    let bName = slIdent(l)
+    slNeed(l, ":")
+    var isRta = false
+    if slTake(l, "[") {
+        slNeed(l, "]")
+        isRta = true
+    }
+    let elemTy = slParseType(l, m)
+    let _semi = slTake(l, ";")
+    if l.hasError {
+        return
+    }
+    guard l.bindingCount < SlMaxBindings else {
+        slFail(l, SirLowerErr.Capacity, "too many bindings")
+        return
+    }
+    let addr = if isUniform {
+        SirAddrSpace.Uniform
+    } else {
+        SirAddrSpace.Storage
+    }
+    let sk = if isUniform {
+        SirStorageKind.Uniform
+    } else if isReadOnly {
+        SirStorageKind.StorageRead
+    } else {
+        SirStorageKind.StorageReadWrite
+    }
+    let access: u8 = if isReadOnly {
+        1
+    } else {
+        2
+    }
+    var structTy = elemTy
+    if isRta {
+        let (align, _sz) = slTypeAlignSize(m, elemTy)
+        let rtaTy = SirTypeRuntimeArray(m, elemTy, align) ?? SirNoRef
+        let mem: [1]SirMember = [SirMember.{ name: "data", ty: rtaTy, offset: 0 }]
+        structTy = SirTypeStruct(m, mem[..]) ?? SirNoRef
+    }
+    let ptrTy = SirTypePtr(m, addr, structTy) ?? SirNoRef
+    let gIdx = SirAddBinding(m, bName, ptrTy, setIdx, bindIdx, sk, access) ?? SirNoRef
+    l.bindings[l.bindingCount] = SlBinding.{ name: bName, globalIdx: gIdx, structTy: structTy, elemTy: elemTy, isRuntimeArray: isRta, isReadOnly: isReadOnly, isUniform: isUniform }
+    l.bindingCount += 1
+}
+
+func slParseComputeBlock(l: &mut SlLowerer, m: &mut SirModule) {
+    slNeed(l, "{")
+    l.workgroupX = 1
+    l.workgroupY = 1
+    l.workgroupZ = 1
+    while !l.hasError && l.tok != "}" && l.tok != "" {
+        if slTake(l, "struct") {
+            slParseStructDecl(l, m)
+            continue
+        }
+        if slTake(l, "@") {
+            if l.tok == "group" {
+                slParseBindingDecl(l, m)
+                continue
+            }
+            if slTake(l, "workgroup") {
+                slNeed(l, "(")
+                l.workgroupX = slParseU32(l)
+                if slTake(l, ",") {
+                    l.workgroupY = slParseU32(l)
+                    if slTake(l, ",") {
+                        l.workgroupZ = slParseU32(l)
+                    }
+                }
+                slNeed(l, ")")
+                continue
+            }
+            slFail(l, SirLowerErr.ParseError, "unknown attribute")
+            return
+        }
+        if slTake(l, "kernel") {
+            let kName = slIdent(l)
+            slNeed(l, "(")
+            l.gidName = "gid"
+            if !slTake(l, ")") {
+                let pName = slIdent(l)
+                slNeed(l, ":")
+                let pKind = slIdent(l)
+                if pKind == "global_invocation_id" {
+                    l.gidName = pName
+                }
+                slNeed(l, ")")
+            }
+            let voidTy = SirTypeScalar(m, SirScalar.Void) ?? SirNoRef
+            let _ = SirBeginFunc(m, kName, SirStage.Compute, voidTy, true, l.workgroupX, l.workgroupY, l.workgroupZ)
+            let _ = SirAddBlock(m, "entry")
+            l.terminated = false
+            l.gidVecInst = SirNoRef
+            slParseBlock(l, m)
+            if !l.terminated && !l.hasError {
+                let _ = SirEmitReturnVoid(m)
+                l.terminated = true
+            }
+            continue
+        }
+        slFail(l, SirLowerErr.ParseError, "unexpected token in compute block")
+        return
+    }
+    slNeed(l, "}")
+}
+
+func slParseMaterialBlock(l: &mut SlLowerer, m: &mut SirModule) {
+    let matName = slIdent(l)
+    slNeed(l, "{")
+    var hasEntry = false
+    while !l.hasError && l.tok != "}" && l.tok != "" {
+        if slTake(l, "surface") {
+            slNeed(l, "(")
+            if !slTake(l, ")") {
+                let _arg = slIdent(l)
+                slNeed(l, ")")
+            }
+            var retTy = SirTypeColor(m, SirScalar.F32, 3, SirSpace.Linear) ?? SirNoRef
+            if slTake(l, "->") {
+                retTy = slParseType(l, m)
+            }
+            let _ = SirBeginFunc(m, matName, SirStage.Fragment, retTy, true, 1, 1, 1)
+            let _ = SirAddBlock(m, "entry")
+            l.terminated = false
+            hasEntry = true
+            slParseBlock(l, m)
+            if !l.terminated && !l.hasError {
+                let _ = SirEmitReturnVoid(m)
+                l.terminated = true
+            }
+            continue
+        }
+        if slTake(l, "param") {
+            let pName = slIdent(l)
+            slNeed(l, ":")
+            let pTy = slParseType(l, m)
+            slNeed(l, "=")
+            let val = slParseExpr(l, m, 1)
+            let _semi = slTake(l, ";")
+            if !l.hasError {
+                slPushVar(l, pName, pTy, val, false)
+            }
+            continue
+        }
+        if slTake(l, "let") || slTake(l, "var") {
+            let pName = slIdent(l)
+            var annTy = SirNoRef
+            if slTake(l, ":") {
+                annTy = slParseType(l, m)
+            }
+            slNeed(l, "=")
+            var val = slParseExpr(l, m, 1)
+            let _semi = slTake(l, ";")
+            if !l.hasError {
+                if annTy != SirNoRef {
+                    val = slEmitCastIfNeeded(l, m, val, annTy)
+                }
+                slPushVar(l, pName, if annTy != SirNoRef {
+                    annTy
+                } else {
+                    m.insts[val as usize].ty
+                }, val, false)
+            }
+            continue
+        }
+        slFail(l, SirLowerErr.ParseError, "unexpected token in material block")
+        return
+    }
+    slNeed(l, "}")
+    if !hasEntry && !l.hasError {
+        slFail(l, SirLowerErr.ParseError, "material block missing surface()")
+    }
+}
+
+// Lowers a typed Selena compute/material source directly into a verified SirModule SSA IR.
+// Runs SirVerify fail-closed before returning so space/color violations are rejected.
+func SirLower(src: str, out: &mut SirModule) -> SirLowerDiag {
+    SirReset(out)
+    var l: SlLowerer
+    l.src = src
+    l.line = 1
+    l.gidGlobal = SirNoRef
+    l.gidName = "gid"
+    l.gidVecInst = SirNoRef
+    l.diag = slOkDiag()
+    slAdvance(&mut l)
+    while !l.hasError && l.tok != "" {
+        if slTake(&mut l, "struct") {
+            slParseStructDecl(&mut l, out)
+            continue
+        }
+        if slTake(&mut l, "compute") {
+            slParseComputeBlock(&mut l, out)
+            continue
+        }
+        if slTake(&mut l, "material") {
+            slParseMaterialBlock(&mut l, out)
+            continue
+        }
+        slFail(&mut l, SirLowerErr.ParseError, "expected compute, material, or struct")
+        break
+    }
+    if l.hasError {
+        return l.diag
+    }
+    let vDiag = SirVerify(out)
+    if !vDiag.ok {
+        return SirLowerDiag.{ ok: false, err: SirLowerErr.VerifyFailed, sirCode: vDiag.code, line: l.line, msg: vDiag.msg }
+    }
+    return slOkDiag()
+}

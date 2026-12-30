@@ -1,0 +1,118 @@
+#!/usr/bin/env -S kuda run
+
+// Verifies KD7001 coarse /gpu boundary lint checks and Selena modelMatrix worldPos transform.
+var outBuf: [262144]u8
+
+var outLen: usize = 0
+
+var passed: usize = 0
+
+var failed: usize = 0
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        passed += 1
+        println("PASS {}", name)
+    } else {
+        failed += 1
+        eprintln("FAIL {}: {}", name, detail)
+    }
+}
+
+func run(bin: str, args: []str, input: []u8) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, input, outBuf, &mut outLen, 20000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func writeFile(path: str, data: str) -> bool uses /fs:rw {
+    let w = fs.write_file(path, data.bytes())
+    return w.err == 0 && w.val == data.len
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var bin = "/tmp/kuda-w1-s2"
+    if os.argc() >= 2 {
+        bin = os.argv(1)
+    }
+    let tmpDir = "/tmp/kd7001-lint-test-dir"
+    fs.mkdir_all(tmpDir)
+    // 1. gpu.dispatch(...) inside a loop -> KD7001
+    let badDispatch = "/tmp/kd7001-lint-test-dir/bad_dispatch.kd"
+    let _w1 = writeFile(badDispatch, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        gpu.dispatch(i)\n    }\n}\n")
+    let a1: [2]str = ["lint", badDispatch]
+    let rc1 = run(bin, a1, b"")
+    report("gpu.dispatch inside loop emits KD7001", rc1 == 1 && str.contains(text(), "KD7001"), text())
+    // 2. selena.SubmitGraph(...) inside a loop -> KD7001
+    let badSubmit = "/tmp/kd7001-lint-test-dir/bad_submit.kd"
+    let _w2 = writeFile(badSubmit, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        selena.SubmitGraph(i)\n    }\n}\n")
+    let a2: [2]str = ["lint", badSubmit]
+    let rc2 = run(bin, a2, b"")
+    report("selena.SubmitGraph inside loop emits KD7001", rc2 == 1 && str.contains(text(), "KD7001"), text())
+    // 3. Local helper carrying uses /gpu:rw called inside a loop -> KD7001
+    let badHelper = "/tmp/kd7001-lint-test-dir/bad_helper.kd"
+    let _w3 = writeFile(badHelper, "pkg main\nfunc submitOne(x: usize) uses /gpu:rw {\n    let _ = x\n}\nfunc run(n: usize) {\n    for i in 0..n {\n        submitOne(i)\n    }\n}\n")
+    let a3: [2]str = ["lint", badHelper]
+    let rc3 = run(bin, a3, b"")
+    report("local uses /gpu:rw helper inside loop emits KD7001", rc3 == 1 && str.contains(text(), "KD7001"), text())
+    // 4. Single coarse selena.SubmitGraph(...) outside a loop -> zero KD7001
+    let goodCoarse = "/tmp/kd7001-lint-test-dir/good_coarse.kd"
+    let _w4 = writeFile(goodCoarse, "pkg main\nfunc run(x: usize) uses /gpu:rw {\n    selena.SubmitGraph(x)\n}\n")
+    let a4: [2]str = ["lint", goodCoarse]
+    let rc4 = run(bin, a4, b"")
+    report("coarse selena.SubmitGraph outside loop has zero KD7001", rc4 == 0 && !str.contains(text(), "KD7001"), text())
+    // 5. Real repository examples: live.kd & dispatch/main.kd -> zero KD7001
+    let a5: [2]str = ["lint", "examples/selena/metal/live.kd"]
+    let rc5 = run(bin, a5, b"")
+    report("examples/selena/metal/live.kd has zero KD7001", rc5 == 0 && !str.contains(text(), "KD7001"), text())
+    let a6: [2]str = ["lint", "examples/selena/dispatch/main.kd"]
+    let rc6 = run(bin, a6, b"")
+    report("examples/selena/dispatch/main.kd has zero KD7001", rc6 == 0 && !str.contains(text(), "KD7001"), text())
+    // 6. Existing p9.* regression check inside /gpu loop -> KD7001
+    let badP9 = "/tmp/kd7001-lint-test-dir/bad_p9.kd"
+    let _w7 = writeFile(badP9, "pkg main\nfunc run(n: usize) uses /gpu:rw {\n    for i in 0..n {\n        p9.write(i)\n    }\n}\n")
+    let a7: [2]str = ["lint", badP9]
+    let rc7 = run(bin, a7, b"")
+    report("p9.write inside /gpu loop still emits KD7001", rc7 == 1 && str.contains(text(), "KD7001"), text())
+    // 7. Selena mesh shader WITH param modelMatrix: mat4 transforms worldPos in WGSL and MSL
+    let withModel = "/tmp/kd7001-lint-test-dir/with_model.sel"
+    let _w8 = writeFile(withModel, "material WithModel kind mesh {\n    param modelMatrix: mat4;\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let sw1: [3]str = ["selena", "--wgsl", withModel]
+    let rsw1 = run(bin, sw1, b"")
+    report("selena WGSL with modelMatrix transforms worldPos", rsw1 == 0 && str.contains(text(), "out.worldPos = (u.modelMatrix * vec4f(input.position, 1.0)).xyz;") && !str.contains(text(), "out.worldPos = input.position;"), text())
+    let sm1: [3]str = ["selena", "--metal", withModel]
+    let rsm1 = run(bin, sm1, b"")
+    report("selena MSL with modelMatrix transforms worldPos", rsm1 == 0 && str.contains(text(), "out.worldPos = (u.modelMatrix * float4(input.position, 1.0f)).xyz;") && !str.contains(text(), "out.worldPos = input.position;"), text())
+    // 8. Selena mesh shader WITHOUT modelMatrix keeps unchanged 112-byte transform block
+    let noModel = "/tmp/kd7001-lint-test-dir/no_model.sel"
+    let _w9 = writeFile(noModel, "material NoModel kind mesh {\n    surface(geo) -> color {\n        return geo.worldPos;\n    }\n}\n")
+    let sw2: [3]str = ["selena", "--wgsl", noModel]
+    let rsw2 = run(bin, sw2, b"")
+    report("selena WGSL without modelMatrix keeps identity default", rsw2 == 0 && str.contains(text(), "out.worldPos = input.position;"), text())
+    let sm2: [3]str = ["selena", "--metal", noModel]
+    let rsm2 = run(bin, sm2, b"")
+    report("selena MSL without modelMatrix keeps identity default", rsm2 == 0 && str.contains(text(), "out.worldPos = input.position;"), text())
+    let sp2: [3]str = ["selena", "--plan", noModel]
+    let rsp2 = run(bin, sp2, b"")
+    report("selena plan without modelMatrix preserves 112-byte transform block", rsp2 == 0 && str.contains(text(), "\"uniformBlock\":{\"size\":112,") && str.contains(text(), "\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64") && str.contains(text(), "\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48"), text())
+    fs.unlink(badDispatch)
+    fs.unlink(badSubmit)
+    fs.unlink(badHelper)
+    fs.unlink(goodCoarse)
+    fs.unlink(badP9)
+    fs.unlink(withModel)
+    fs.unlink(noModel)
+    fs.rmdir(tmpDir)
+    println("kd7001 lint tests: passed={} failed={}", passed, failed)
+    if failed != 0 {
+        return 1
+    }
+    return 0
+}

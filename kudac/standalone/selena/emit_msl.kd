@@ -1,0 +1,851 @@
+pkg selena_compiler
+
+import std.text
+
+const MsMaxDepth: u32 = 48
+
+struct MsBuf {
+    data: []mut u8,
+    len: usize,
+    overflow: bool,
+}
+
+func msPut(b: &mut MsBuf, s: str) {
+    if b.overflow {
+        return
+    }
+    if s.len > b.data.len - b.len {
+        b.overflow = true
+        return
+    }
+    for i in 0..s.len {
+        b.data[b.len + i] = s[i]
+    }
+    b.len += s.len
+}
+
+func msPutU32(b: &mut MsBuf, v: u32) {
+    var tmp: [24]u8
+    let s = text.FormatU64(v as u64, tmp[..]) ?? b"0"
+    msPut(b, str.from_bytes(s))
+}
+
+func msPutI32(b: &mut MsBuf, v: i32) {
+    var tmp: [24]u8
+    let s = text.FormatI64(v as i64, tmp[..]) ?? b"0"
+    msPut(b, str.from_bytes(s))
+}
+
+func msPutF32(b: &mut MsBuf, v: f32) {
+    var tmp: [40]u8
+    let av = math.abs(v as f64)
+    let sci = av != 0.0 && (av < 0.000001 || av >= 1000000000.0)
+    var prec: usize = 8
+    if !sci {
+        prec = 1
+        var scale: f64 = 10.0
+        while prec < 15 && (math.round_even(av * scale) / scale) as f32 != math.abs(v) {
+            scale *= 10.0
+            prec += 1
+        }
+    }
+    let s = text.FormatF64(v as f64, prec, sci, 0, 32, tmp[..]) ?? b"0.0"
+    msPut(b, str.from_bytes(s))
+    msPut(b, "f")
+}
+
+func msPutF64(b: &mut MsBuf, v: f64) {
+    var tmp: [48]u8
+    let av = math.abs(v)
+    let sci = av != 0.0 && (av < 0.000001 || av >= 1000000000.0)
+    let s = text.FormatF64(v, 10, sci, 0, 32, tmp[..]) ?? b"0.0"
+    msPut(b, str.from_bytes(s))
+    msPut(b, "f")
+}
+
+func msIndent(b: &mut MsBuf, depth: u32) {
+    for _ in 0..depth as usize {
+        msPut(b, "    ")
+    }
+}
+
+func msPutScalarType(b: &mut MsBuf, s: SirScalar) {
+    match s {
+        .Void => msPut(b, "void"),
+        .Bool => msPut(b, "bool"),
+        .I32 => msPut(b, "int"),
+        .U32 => msPut(b, "uint"),
+        .F32 | .F64 => msPut(b, "float"),
+    }
+}
+
+// Erases phantom coordinate and color spaces to physical MSL types.
+func msPutType(b: &mut MsBuf, m: &SirModule, tyIdx: u32) {
+    if tyIdx >= m.typeCount {
+        msPut(b, "float")
+        return
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        msPutScalarType(b, t.scalar)
+        return
+    }
+    if pk == SirTypeKind.Vec {
+        msPutScalarType(b, t.scalar)
+        msPutU32(b, sirTypeWidth(&t) as u32)
+        return
+    }
+    if pk == SirTypeKind.Mat {
+        msPutScalarType(b, t.scalar)
+        msPutU32(b, sirTypeWidth(&t) as u32)
+        msPut(b, "x")
+        msPutU32(b, sirTypeRows(&t) as u32)
+        return
+    }
+    if pk == SirTypeKind.Struct {
+        msPut(b, "SirStruct")
+        msPutU32(b, tyIdx)
+        return
+    }
+    if pk == SirTypeKind.RuntimeArray || pk == SirTypeKind.Pointer {
+        msPutType(b, m, t.elem)
+        return
+    }
+    msPut(b, "float")
+}
+
+func msPutZero(b: &mut MsBuf, m: &SirModule, tyIdx: u32) {
+    if tyIdx >= m.typeCount {
+        msPut(b, "0.0f")
+        return
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        match t.scalar {
+            .Bool => msPut(b, "false"),
+            .I32 => msPut(b, "0"),
+            .U32 => msPut(b, "0u"),
+            .F32 | .F64 | .Void => msPut(b, "0.0f"),
+        }
+        return
+    }
+    msPutType(b, m, tyIdx)
+    msPut(b, "(0)")
+}
+
+func msPutConst(b: &mut MsBuf, m: &SirModule, cIdx: u32) {
+    if cIdx >= m.constCount {
+        msPut(b, "0.0f")
+        return
+    }
+    let c = m.consts[cIdx as usize]
+    let t = m.types[c.ty as usize]
+    if c.cCount > 0 {
+        msPutType(b, m, c.ty)
+        msPut(b, "(")
+        for j in 0..c.cCount as usize {
+            if j > 0 {
+                msPut(b, ", ")
+            }
+            msPutConst(b, m, m.args[(c.cStart as usize) + j])
+        }
+        msPut(b, ")")
+        return
+    }
+    if t.kind == SirTypeKind.Scalar {
+        match t.scalar {
+            .Bool => {
+                if c.uVal != 0 {
+                    msPut(b, "true")
+                } else {
+                    msPut(b, "false")
+                }
+            },
+            .U32 => {
+                msPutU32(b, c.uVal as u32)
+                msPut(b, "u")
+            },
+            .I32 => msPutI32(b, (c.uVal as u32) as i32),
+            .F32 => msPutF32(b, math.f32_from_bits(c.uVal as u32)),
+            .F64 => msPutF64(b, c.fVal),
+            .Void => msPut(b, "0"),
+        }
+        return
+    }
+    msPutZero(b, m, c.ty)
+}
+
+func msIsWrapperRuntimeArray(m: &SirModule, tyIdx: u32) -> bool {
+    if tyIdx >= m.typeCount {
+        return false
+    }
+    let st = m.types[tyIdx as usize]
+    if st.kind != SirTypeKind.Struct || st.memberCount != 1 {
+        return false
+    }
+    let mem = m.members[st.memberStart as usize]
+    return mem.ty < m.typeCount && m.types[mem.ty as usize].kind == SirTypeKind.RuntimeArray
+}
+
+func msPutInstRef(b: &mut MsBuf, m: &SirModule, iIdx: u32) {
+    if iIdx >= m.instCount {
+        msPut(b, "0")
+        return
+    }
+    let inst = m.insts[iIdx as usize]
+    if inst.op == SirOp.Const {
+        msPutConst(b, m, inst.imm)
+        return
+    }
+    if inst.op == SirOp.GlobalRef {
+        msPut(b, m.globals[inst.imm as usize].name)
+        return
+    }
+    if inst.op == SirOp.SpaceCast {
+        msPutInstRef(b, m, m.args[inst.argStart as usize])
+        return
+    }
+    msPut(b, "v_")
+    msPutU32(b, iIdx)
+}
+
+func msPutAddr(b: &mut MsBuf, m: &SirModule, iIdx: u32) {
+    if iIdx >= m.instCount {
+        return
+    }
+    let inst = m.insts[iIdx as usize]
+    if inst.op == SirOp.GlobalRef {
+        msPut(b, m.globals[inst.imm as usize].name)
+        return
+    }
+    if inst.op == SirOp.AccessChain {
+        let baseIdx = m.args[inst.argStart as usize]
+        let baseInst = m.insts[baseIdx as usize]
+        let basePtrTy = m.types[baseInst.ty as usize]
+        let baseElemTyIdx = basePtrTy.elem
+        if msIsWrapperRuntimeArray(m, baseElemTyIdx) && inst.argCount >= 3 {
+            msPutAddr(b, m, baseIdx)
+            msPut(b, "[")
+            msPutInstRef(b, m, m.args[(inst.argStart + 2) as usize])
+            msPut(b, "]")
+            return
+        }
+        msPutAddr(b, m, baseIdx)
+        if baseElemTyIdx < m.typeCount && m.types[baseElemTyIdx as usize].kind == SirTypeKind.Struct {
+            let memArg = m.args[(inst.argStart + 1) as usize]
+            let memInst = m.insts[memArg as usize]
+            var memIdx: u32 = 0
+            if memInst.op == SirOp.Const {
+                memIdx = m.consts[memInst.imm as usize].uVal as u32
+            }
+            let st = m.types[baseElemTyIdx as usize]
+            msPut(b, "->")
+            msPut(b, m.members[(st.memberStart + memIdx) as usize].name)
+            if inst.argCount >= 3 {
+                msPut(b, "[")
+                msPutInstRef(b, m, m.args[(inst.argStart + 2) as usize])
+                msPut(b, "]")
+            }
+        } else {
+            for k in 1..inst.argCount as usize {
+                msPut(b, "[")
+                msPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+                msPut(b, "]")
+            }
+        }
+        return
+    }
+    msPutInstRef(b, m, iIdx)
+}
+
+func msPutInstExpr(b: &mut MsBuf, m: &SirModule, iIdx: u32) {
+    let inst = m.insts[iIdx as usize]
+    let op = inst.op
+    let a = if inst.argCount >= 1 {
+        m.args[inst.argStart as usize]
+    } else {
+        0
+    }
+    let bArg = if inst.argCount >= 2 {
+        m.args[(inst.argStart + 1) as usize]
+    } else {
+        0
+    }
+    let cArg = if inst.argCount >= 3 {
+        m.args[(inst.argStart + 2) as usize]
+    } else {
+        0
+    }
+    if op == SirOp.Load {
+        msPutAddr(b, m, a)
+        return
+    }
+    if op == SirOp.ArrayLength {
+        msPutAddr(b, m, a)
+        msPut(b, "Length")
+        return
+    }
+    if op == SirOp.Extract {
+        msPutInstRef(b, m, a)
+        msPut(b, ".")
+        msPut(b, wgCompName(inst.imm))
+        return
+    }
+    if op == SirOp.Composite {
+        msPutType(b, m, inst.ty)
+        msPut(b, "(")
+        for k in 0..inst.argCount as usize {
+            if k > 0 {
+                msPut(b, ", ")
+            }
+            msPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+        }
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Neg {
+        msPut(b, "-(")
+        msPutInstRef(b, m, a)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Not {
+        msPut(b, "!(")
+        msPutInstRef(b, m, a)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Cast {
+        msPutType(b, m, inst.ty)
+        msPut(b, "(")
+        msPutInstRef(b, m, a)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Bitcast {
+        msPut(b, "as_type<")
+        msPutType(b, m, inst.ty)
+        msPut(b, ">(")
+        msPutInstRef(b, m, a)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Select {
+        // MSL select(falseVal, trueVal, cond)
+        msPut(b, "select(")
+        msPutInstRef(b, m, cArg)
+        msPut(b, ", ")
+        msPutInstRef(b, m, bArg)
+        msPut(b, ", ")
+        msPutInstRef(b, m, a)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.TransformPos {
+        msPut(b, "(")
+        msPutInstRef(b, m, a)
+        msPut(b, " * float4(")
+        msPutInstRef(b, m, bArg)
+        msPut(b, ", 1.0f)).xyz")
+        return
+    }
+    if op == SirOp.TransformDir {
+        msPut(b, "(")
+        msPutInstRef(b, m, a)
+        msPut(b, " * float4(")
+        msPutInstRef(b, m, bArg)
+        msPut(b, ", 0.0f)).xyz")
+        return
+    }
+    if op == SirOp.TransformNormal {
+        msPut(b, "normalize((")
+        msPutInstRef(b, m, a)
+        msPut(b, " * float4(")
+        msPutInstRef(b, m, bArg)
+        msPut(b, ", 0.0f)).xyz)")
+        return
+    }
+    if op == SirOp.ColorConvert {
+        let srcTy = m.types[m.insts[a as usize].ty as usize]
+        let dstTy = m.types[inst.ty as usize]
+        if srcTy.space == SirSpace.ACEScg && (dstTy.space == SirSpace.Linear || dstTy.space == SirSpace.Srgb) && srcTy.width == 3 && dstTy.width == 3 {
+            msPut(b, "(float3x3(float3(1.705051f, -0.130256f, -0.024003f), float3(-0.621792f, 1.140805f, -0.128969f), float3(-0.083259f, -0.010548f, 1.152972f)) * ")
+            msPutInstRef(b, m, a)
+            msPut(b, ")")
+            return
+        }
+        msPutInstRef(b, m, a)
+        return
+    }
+    if op == SirOp.Dot || op == SirOp.Cross || op == SirOp.Pow || op == SirOp.Min || op == SirOp.Max {
+        let fnName = match op {
+            .Dot => "dot",
+            .Cross => "cross",
+            .Pow => "pow",
+            .Min => "min",
+            .Max => "max",
+            _ => "min",
+        }
+        msPut(b, fnName)
+        msPut(b, "(")
+        msPutInstRef(b, m, a)
+        msPut(b, ", ")
+        msPutInstRef(b, m, bArg)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Normalize || op == SirOp.Sqrt || op == SirOp.Exp || op == SirOp.Log || op == SirOp.Sin || op == SirOp.Cos || op == SirOp.Abs || op == SirOp.Floor {
+        let fnName = match op {
+            .Normalize => "normalize",
+            .Sqrt => "sqrt",
+            .Exp => "exp",
+            .Log => "log",
+            .Sin => "sin",
+            .Cos => "cos",
+            .Abs => "abs",
+            .Floor => "floor",
+            _ => "abs",
+        }
+        msPut(b, fnName)
+        msPut(b, "(")
+        msPutInstRef(b, m, a)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Clamp || op == SirOp.Mix || op == SirOp.Fma {
+        let fnName = match op {
+            .Clamp => "clamp",
+            .Mix => "mix",
+            .Fma => "fma",
+            _ => "fma",
+        }
+        msPut(b, fnName)
+        msPut(b, "(")
+        msPutInstRef(b, m, a)
+        msPut(b, ", ")
+        msPutInstRef(b, m, bArg)
+        msPut(b, ", ")
+        msPutInstRef(b, m, cArg)
+        msPut(b, ")")
+        return
+    }
+    if op == SirOp.Call {
+        msPut(b, m.funcs[inst.imm as usize].name)
+        msPut(b, "(")
+        for k in 0..inst.argCount as usize {
+            if k > 0 {
+                msPut(b, ", ")
+            }
+            msPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+        }
+        msPut(b, ")")
+        return
+    }
+    msPut(b, "(")
+    msPutInstRef(b, m, a)
+    msPut(b, " ")
+    msPut(b, wgBinOpStr(op))
+    msPut(b, " ")
+    msPutInstRef(b, m, bArg)
+    msPut(b, ")")
+}
+
+func msEmitPhiCopies(b: &mut MsBuf, m: &SirModule, fromBlk: u32, toBlk: u32, depth: u32) {
+    if toBlk >= m.blockCount {
+        return
+    }
+    let tb = m.blocks[toBlk as usize]
+    var count: u32 = 0
+    for ii in 0..tb.instCount as usize {
+        let iIdx = (tb.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                msIndent(b, depth)
+                msPutType(b, m, inst.ty)
+                msPut(b, " phi_t_")
+                msPutU32(b, count)
+                msPut(b, "_")
+                msPutU32(b, iIdx as u32)
+                msPut(b, " = ")
+                msPutInstRef(b, m, m.args[(inst.argStart + k) as usize])
+                msPut(b, ";\n")
+                count += 1
+                break
+            }
+            k += 2
+        }
+    }
+    var idx2: u32 = 0
+    for ii in 0..tb.instCount as usize {
+        let iIdx = (tb.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                msIndent(b, depth)
+                msPut(b, "v_")
+                msPutU32(b, iIdx as u32)
+                msPut(b, " = phi_t_")
+                msPutU32(b, idx2)
+                msPut(b, "_")
+                msPutU32(b, iIdx as u32)
+                msPut(b, ";\n")
+                idx2 += 1
+                break
+            }
+            k += 2
+        }
+    }
+}
+
+func msEmitBlockInsts(b: &mut MsBuf, m: &SirModule, ctx: &WgCtx, blkIdx: u32, depth: u32) {
+    let blk = m.blocks[blkIdx as usize]
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        let op = inst.op
+        if op == SirOp.Phi || op == SirOp.Const || wgIsAddrExpr(op) || op == SirOp.SpaceCast || op == SirOp.SelectionMerge || op == SirOp.LoopMerge || sirOpIsTerminator(op) {
+            continue
+        }
+        if op == SirOp.Barrier {
+            msIndent(b, depth)
+            msPut(b, "threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+            continue
+        }
+        if op == SirOp.Store {
+            msIndent(b, depth)
+            msPutAddr(b, m, m.args[inst.argStart as usize])
+            msPut(b, " = ")
+            msPutInstRef(b, m, m.args[(inst.argStart + 1) as usize])
+            msPut(b, ";\n")
+            continue
+        }
+        msIndent(b, depth)
+        if ctx.hoist[iIdx] {
+            msPut(b, "v_")
+            msPutU32(b, iIdx as u32)
+            msPut(b, " = ")
+        } else {
+            msPutType(b, m, inst.ty)
+            msPut(b, " v_")
+            msPutU32(b, iIdx as u32)
+            msPut(b, " = ")
+        }
+        msPutInstExpr(b, m, iIdx as u32)
+        msPut(b, ";\n")
+    }
+}
+
+func msEmitRegion(b: &mut MsBuf, m: &SirModule, ctx: &mut WgCtx, startBlk: u32, stopBlk: u32, loopHdr: u32, loopCont: u32, loopExit: u32, depth: u32) {
+    if depth > MsMaxDepth || startBlk >= m.blockCount || startBlk == stopBlk {
+        return
+    }
+    var cur = startBlk
+    var steps: u32 = 0
+    while cur < m.blockCount && cur != stopBlk && steps < 128 {
+        steps += 1
+        let blk = m.blocks[cur as usize]
+        if blk.instCount == 0 {
+            return
+        }
+        var mergeBlk: u32 = SirNoRef
+        var contBlk: u32 = SirNoRef
+        var isSel = false
+        var isLoop = false
+        if blk.instCount >= 2 {
+            let prev = m.insts[(blk.firstInst + blk.instCount - 2) as usize]
+            if prev.op == SirOp.SelectionMerge {
+                isSel = true
+                mergeBlk = prev.imm
+            } else if prev.op == SirOp.LoopMerge {
+                isLoop = true
+                mergeBlk = prev.imm
+                contBlk = prev.aux
+            }
+        }
+        let term = m.insts[(blk.firstInst + blk.instCount - 1) as usize]
+        if isLoop {
+            msIndent(b, depth)
+            msPut(b, "while (true) {\n")
+            msEmitBlockInsts(b, m, ctx, cur, depth + 1)
+            if term.op == SirOp.BranchCond {
+                let condRef = m.args[term.argStart as usize]
+                let tBlk = term.imm
+                let fBlk = term.aux
+                if fBlk == mergeBlk {
+                    msIndent(b, depth + 1)
+                    msPut(b, "if (!(")
+                    msPutInstRef(b, m, condRef)
+                    msPut(b, ")) {\n")
+                    msEmitPhiCopies(b, m, cur, fBlk, depth + 2)
+                    msIndent(b, depth + 2)
+                    msPut(b, "break;\n")
+                    msIndent(b, depth + 1)
+                    msPut(b, "}\n")
+                    msEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                    msEmitRegion(b, m, ctx, tBlk, contBlk, cur, contBlk, mergeBlk, depth + 1)
+                } else {
+                    msIndent(b, depth + 1)
+                    msPut(b, "if (")
+                    msPutInstRef(b, m, condRef)
+                    msPut(b, ") {\n")
+                    msEmitPhiCopies(b, m, cur, tBlk, depth + 2)
+                    msIndent(b, depth + 2)
+                    msPut(b, "break;\n")
+                    msIndent(b, depth + 1)
+                    msPut(b, "}\n")
+                    msEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                    msEmitRegion(b, m, ctx, fBlk, contBlk, cur, contBlk, mergeBlk, depth + 1)
+                }
+            } else if term.op == SirOp.Branch {
+                msEmitPhiCopies(b, m, cur, term.imm, depth + 1)
+                msEmitRegion(b, m, ctx, term.imm, contBlk, cur, contBlk, mergeBlk, depth + 1)
+            }
+            if contBlk != SirNoRef && contBlk < m.blockCount && contBlk != cur {
+                msEmitRegion(b, m, ctx, contBlk, cur, cur, contBlk, mergeBlk, depth + 1)
+            }
+            msIndent(b, depth)
+            msPut(b, "}\n")
+            cur = mergeBlk
+            continue
+        }
+        msEmitBlockInsts(b, m, ctx, cur, depth)
+        if isSel && term.op == SirOp.BranchCond {
+            let condRef = m.args[term.argStart as usize]
+            let tBlk = term.imm
+            let fBlk = term.aux
+            if fBlk == mergeBlk {
+                msIndent(b, depth)
+                msPut(b, "if (")
+                msPutInstRef(b, m, condRef)
+                msPut(b, ") {\n")
+                msEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                msEmitRegion(b, m, ctx, tBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                msIndent(b, depth)
+                msPut(b, "}")
+                if wgHasPhiFrom(m, cur, fBlk) {
+                    msPut(b, " else {\n")
+                    msEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                    msIndent(b, depth)
+                    msPut(b, "}")
+                }
+                msPut(b, "\n")
+            } else if tBlk == mergeBlk {
+                msIndent(b, depth)
+                msPut(b, "if (!(")
+                msPutInstRef(b, m, condRef)
+                msPut(b, ")) {\n")
+                msEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                msEmitRegion(b, m, ctx, fBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                msIndent(b, depth)
+                msPut(b, "}")
+                if wgHasPhiFrom(m, cur, tBlk) {
+                    msPut(b, " else {\n")
+                    msEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                    msIndent(b, depth)
+                    msPut(b, "}")
+                }
+                msPut(b, "\n")
+            } else {
+                msIndent(b, depth)
+                msPut(b, "if (")
+                msPutInstRef(b, m, condRef)
+                msPut(b, ") {\n")
+                msEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                msEmitRegion(b, m, ctx, tBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                msIndent(b, depth)
+                msPut(b, "} else {\n")
+                msEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                msEmitRegion(b, m, ctx, fBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                msIndent(b, depth)
+                msPut(b, "}\n")
+            }
+            cur = mergeBlk
+            continue
+        }
+        if term.op == SirOp.Branch {
+            let tgt = term.imm
+            msEmitPhiCopies(b, m, cur, tgt, depth)
+            if tgt == stopBlk || tgt == loopHdr || tgt == loopCont {
+                return
+            }
+            if tgt == loopExit {
+                msIndent(b, depth)
+                msPut(b, "break;\n")
+                return
+            }
+            cur = tgt
+            continue
+        }
+        if term.op == SirOp.ReturnVoid {
+            msIndent(b, depth)
+            msPut(b, "return;\n")
+            return
+        }
+        if term.op == SirOp.Return {
+            msIndent(b, depth)
+            msPut(b, "return ")
+            msPutInstRef(b, m, m.args[term.argStart as usize])
+            msPut(b, ";\n")
+            return
+        }
+        return
+    }
+}
+
+// Deterministic SIR -> Metal Shading Language (MSL) emitter.
+func EmitMsl(m: &SirModule, mut out: []mut u8) -> usize ! SirErr {
+    let diag = SirVerify(m)
+    guard diag.ok else {
+        fail SirErr.BadRef
+    }
+    var b = MsBuf.{ data: out, len: 0, overflow: false }
+    msPut(&mut b, "#include <metal_stdlib>\n")
+    msPut(&mut b, "using namespace metal;\n\n")
+    // Emit non-wrapper struct types (multi-member uniform/storage structs).
+    var emittedStruct: [128]bool
+    for gi in 0..m.globalCount as usize {
+        let g = m.globals[gi]
+        let pTy = m.types[g.ty as usize]
+        if pTy.kind != SirTypeKind.Pointer || pTy.elem >= m.typeCount {
+            continue
+        }
+        let sIdx = pTy.elem as usize
+        let st = m.types[sIdx]
+        if st.kind == SirTypeKind.Struct && !msIsWrapperRuntimeArray(m, pTy.elem) && !emittedStruct[sIdx] {
+            emittedStruct[sIdx] = true
+            msPut(&mut b, "struct SirStruct")
+            msPutU32(&mut b, pTy.elem)
+            msPut(&mut b, " {\n")
+            for mi in 0..st.memberCount as usize {
+                let mem = m.members[(st.memberStart as usize) + mi]
+                msPut(&mut b, "    ")
+                msPutType(&mut b, m, mem.ty)
+                msPut(&mut b, " ")
+                msPut(&mut b, mem.name)
+                msPut(&mut b, ";\n")
+            }
+            msPut(&mut b, "};\n\n")
+        }
+    }
+    var ctx: WgCtx
+    wgBuildCtx(m, &mut ctx)
+    var hasGid = false
+    var gidName = "gid"
+    for gi in 0..m.globalCount as usize {
+        if m.globals[gi].builtin == SirBuiltin.GlobalInvocationId {
+            hasGid = true
+            gidName = m.globals[gi].name
+        }
+    }
+    for fi in 0..m.funcCount as usize {
+        let fn = m.funcs[fi]
+        if fn.isEntry && fn.stage == SirStage.Compute {
+            msPut(&mut b, "kernel void ")
+        } else {
+            msPutType(&mut b, m, fn.retTy)
+            msPut(&mut b, " ")
+        }
+        msPut(&mut b, fn.name)
+        msPut(&mut b, "(\n")
+        var paramCount: u32 = 0
+        if fn.isEntry && fn.stage == SirStage.Compute {
+            for gi in 0..m.globalCount as usize {
+                let g = m.globals[gi]
+                if g.addr != SirAddrSpace.Storage && g.addr != SirAddrSpace.Uniform {
+                    continue
+                }
+                let pTy = m.types[g.ty as usize]
+                if paramCount > 0 {
+                    msPut(&mut b, ",\n")
+                }
+                msIndent(&mut b, 1)
+                if g.addr == SirAddrSpace.Uniform {
+                    msPut(&mut b, "constant ")
+                } else if g.storageKind == SirStorageKind.StorageRead {
+                    msPut(&mut b, "const device ")
+                } else {
+                    msPut(&mut b, "device ")
+                }
+                if msIsWrapperRuntimeArray(m, pTy.elem) {
+                    let st = m.types[pTy.elem as usize]
+                    let rta = m.types[m.members[st.memberStart as usize].ty as usize]
+                    msPutType(&mut b, m, rta.elem)
+                } else {
+                    msPutType(&mut b, m, pTy.elem)
+                }
+                msPut(&mut b, "* ")
+                msPut(&mut b, g.name)
+                msPut(&mut b, " [[buffer(")
+                msPutU32(&mut b, g.binding)
+                msPut(&mut b, ")]]")
+                paramCount += 1
+            }
+            // Emit constant uint& length slots for runtime-array buffers.
+            for gi in 0..m.globalCount as usize {
+                let g = m.globals[gi]
+                if g.addr != SirAddrSpace.Storage {
+                    continue
+                }
+                let pTy = m.types[g.ty as usize]
+                if !msIsWrapperRuntimeArray(m, pTy.elem) {
+                    continue
+                }
+                if paramCount > 0 {
+                    msPut(&mut b, ",\n")
+                }
+                msIndent(&mut b, 1)
+                msPut(&mut b, "constant uint& ")
+                msPut(&mut b, g.name)
+                msPut(&mut b, "Length [[buffer(")
+                msPutU32(&mut b, g.binding + 8)
+                msPut(&mut b, ")]]")
+                paramCount += 1
+            }
+            if hasGid {
+                if paramCount > 0 {
+                    msPut(&mut b, ",\n")
+                }
+                msIndent(&mut b, 1)
+                msPut(&mut b, "uint3 ")
+                msPut(&mut b, gidName)
+                msPut(&mut b, " [[thread_position_in_grid]]")
+            }
+        }
+        msPut(&mut b, ") {\n")
+        for bi in 0..fn.blockCount as usize {
+            let blkIdx = (fn.firstBlock as usize) + bi
+            let blk = m.blocks[blkIdx]
+            for ii in 0..blk.instCount as usize {
+                let iIdx = (blk.firstInst as usize) + ii
+                if ctx.hoist[iIdx] {
+                    msIndent(&mut b, 1)
+                    msPutType(&mut b, m, m.insts[iIdx].ty)
+                    msPut(&mut b, " v_")
+                    msPutU32(&mut b, iIdx as u32)
+                    msPut(&mut b, " = ")
+                    msPutZero(&mut b, m, m.insts[iIdx].ty)
+                    msPut(&mut b, ";\n")
+                }
+            }
+        }
+        if fn.blockCount > 0 {
+            msEmitRegion(&mut b, m, &mut ctx, fn.firstBlock, SirNoRef, SirNoRef, SirNoRef, SirNoRef, 1)
+        }
+        msPut(&mut b, "}\n")
+    }
+    guard !b.overflow else {
+        fail SirErr.Capacity
+    }
+    return b.len
+}

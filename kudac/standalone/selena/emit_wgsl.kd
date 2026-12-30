@@ -1,0 +1,1006 @@
+pkg selena_compiler
+
+import std.text
+
+const (
+    WgBufCap: usize = 65536
+    WgMaxDepth: u32 = 48
+)
+
+struct WgBuf {
+    data: []mut u8,
+    len: usize,
+    overflow: bool,
+}
+
+func wgPut(b: &mut WgBuf, s: str) {
+    if b.overflow {
+        return
+    }
+    if s.len > b.data.len - b.len {
+        b.overflow = true
+        return
+    }
+    for i in 0..s.len {
+        b.data[b.len + i] = s[i]
+    }
+    b.len += s.len
+}
+
+func wgPutChar(b: &mut WgBuf, ch: u8) {
+    if b.overflow {
+        return
+    }
+    if b.len >= b.data.len {
+        b.overflow = true
+        return
+    }
+    b.data[b.len] = ch
+    b.len += 1
+}
+
+func wgPutU32(b: &mut WgBuf, v: u32) {
+    var tmp: [24]u8
+    let s = text.FormatU64(v as u64, tmp[..]) ?? b"0"
+    wgPut(b, str.from_bytes(s))
+}
+
+func wgPutI32(b: &mut WgBuf, v: i32) {
+    var tmp: [24]u8
+    let s = text.FormatI64(v as i64, tmp[..]) ?? b"0"
+    wgPut(b, str.from_bytes(s))
+}
+
+func wgPutF32(b: &mut WgBuf, v: f32) {
+    var tmp: [40]u8
+    let av = math.abs(v as f64)
+    let sci = av != 0.0 && (av < 0.000001 || av >= 1000000000.0)
+    var prec: usize = 8
+    if !sci {
+        prec = 1
+        var scale: f64 = 10.0
+        while prec < 15 && (math.round_even(av * scale) / scale) as f32 != math.abs(v) {
+            scale *= 10.0
+            prec += 1
+        }
+    }
+    let s = text.FormatF64(v as f64, prec, sci, 0, 32, tmp[..]) ?? b"0.0"
+    wgPut(b, str.from_bytes(s))
+}
+
+func wgPutF64(b: &mut WgBuf, v: f64) {
+    var tmp: [48]u8
+    let av = math.abs(v)
+    let sci = av != 0.0 && (av < 0.000001 || av >= 1000000000.0)
+    let s = text.FormatF64(v, 10, sci, 0, 32, tmp[..]) ?? b"0.0"
+    wgPut(b, str.from_bytes(s))
+}
+
+func wgIndent(b: &mut WgBuf, depth: u32) {
+    for _ in 0..depth as usize {
+        wgPut(b, "    ")
+    }
+}
+
+func wgPutScalarType(b: &mut WgBuf, s: SirScalar) {
+    match s {
+        .Void => wgPut(b, "void"),
+        .Bool => wgPut(b, "bool"),
+        .I32 => wgPut(b, "i32"),
+        .U32 => wgPut(b, "u32"),
+        .F32 | .F64 => wgPut(b, "f32"),
+    }
+}
+
+// Erases phantom coordinate and color spaces to physical WGSL types.
+func wgPutType(b: &mut WgBuf, m: &SirModule, tyIdx: u32) {
+    if tyIdx >= m.typeCount {
+        wgPut(b, "f32")
+        return
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        wgPutScalarType(b, t.scalar)
+        return
+    }
+    if pk == SirTypeKind.Vec {
+        wgPut(b, "vec")
+        wgPutU32(b, sirTypeWidth(&t) as u32)
+        wgPut(b, "<")
+        wgPutScalarType(b, t.scalar)
+        wgPut(b, ">")
+        return
+    }
+    if pk == SirTypeKind.Mat {
+        wgPut(b, "mat")
+        wgPutU32(b, sirTypeWidth(&t) as u32)
+        wgPut(b, "x")
+        wgPutU32(b, sirTypeRows(&t) as u32)
+        wgPut(b, "<")
+        wgPutScalarType(b, t.scalar)
+        wgPut(b, ">")
+        return
+    }
+    if pk == SirTypeKind.Array {
+        wgPut(b, "array<")
+        wgPutType(b, m, t.elem)
+        wgPut(b, ", ")
+        wgPutU32(b, t.count)
+        wgPut(b, ">")
+        return
+    }
+    if pk == SirTypeKind.RuntimeArray {
+        wgPut(b, "array<")
+        wgPutType(b, m, t.elem)
+        wgPut(b, ">")
+        return
+    }
+    if pk == SirTypeKind.Struct {
+        wgPut(b, "SirStruct")
+        wgPutU32(b, tyIdx)
+        return
+    }
+    if pk == SirTypeKind.Pointer {
+        wgPutType(b, m, t.elem)
+        return
+    }
+    wgPut(b, "f32")
+}
+
+func wgPutZero(b: &mut WgBuf, m: &SirModule, tyIdx: u32) {
+    if tyIdx >= m.typeCount {
+        wgPut(b, "0.0")
+        return
+    }
+    let t = m.types[tyIdx as usize]
+    let pk = sirPhysKind(t.kind)
+    if pk == SirTypeKind.Scalar {
+        match t.scalar {
+            .Bool => wgPut(b, "false"),
+            .I32 => wgPut(b, "0i"),
+            .U32 => wgPut(b, "0u"),
+            .F32 | .F64 => wgPut(b, "0.0"),
+            .Void => wgPut(b, "0.0"),
+        }
+        return
+    }
+    wgPutType(b, m, tyIdx)
+    wgPut(b, "()")
+}
+
+func wgPutConst(b: &mut WgBuf, m: &SirModule, cIdx: u32) {
+    if cIdx >= m.constCount {
+        wgPut(b, "0.0")
+        return
+    }
+    let c = m.consts[cIdx as usize]
+    let t = m.types[c.ty as usize]
+    if c.cCount > 0 {
+        wgPutType(b, m, c.ty)
+        wgPut(b, "(")
+        for j in 0..c.cCount as usize {
+            if j > 0 {
+                wgPut(b, ", ")
+            }
+            wgPutConst(b, m, m.args[(c.cStart as usize) + j])
+        }
+        wgPut(b, ")")
+        return
+    }
+    if t.kind == SirTypeKind.Scalar {
+        match t.scalar {
+            .Bool => {
+                if c.uVal != 0 {
+                    wgPut(b, "true")
+                } else {
+                    wgPut(b, "false")
+                }
+            },
+            .U32 => {
+                wgPutU32(b, c.uVal as u32)
+                wgPut(b, "u")
+            },
+            .I32 => {
+                wgPutI32(b, (c.uVal as u32) as i32)
+                wgPut(b, "i")
+            },
+            .F32 => wgPutF32(b, math.f32_from_bits(c.uVal as u32)),
+            .F64 => wgPutF64(b, c.fVal),
+            .Void => wgPut(b, "0"),
+        }
+        return
+    }
+    wgPutZero(b, m, c.ty)
+}
+
+func wgIsAddrExpr(op: SirOp) -> bool {
+    return op == SirOp.GlobalRef || op == SirOp.AccessChain
+}
+
+func wgStructMemberName(m: &SirModule, structTyIdx: u32, memberIdx: u32) -> str {
+    if structTyIdx >= m.typeCount {
+        return "data"
+    }
+    let st = m.types[structTyIdx as usize]
+    if st.kind != SirTypeKind.Struct || memberIdx >= st.memberCount {
+        return "data"
+    }
+    return m.members[(st.memberStart + memberIdx) as usize].name
+}
+
+func wgPutInstRef(b: &mut WgBuf, m: &SirModule, iIdx: u32) {
+    if iIdx >= m.instCount {
+        wgPut(b, "0")
+        return
+    }
+    let inst = m.insts[iIdx as usize]
+    if inst.op == SirOp.Const {
+        wgPutConst(b, m, inst.imm)
+        return
+    }
+    if inst.op == SirOp.GlobalRef {
+        wgPut(b, m.globals[inst.imm as usize].name)
+        return
+    }
+    if inst.op == SirOp.SpaceCast {
+        wgPutInstRef(b, m, m.args[inst.argStart as usize])
+        return
+    }
+    wgPut(b, "v_")
+    wgPutU32(b, iIdx)
+}
+
+func wgPutAddr(b: &mut WgBuf, m: &SirModule, iIdx: u32) {
+    if iIdx >= m.instCount {
+        return
+    }
+    let inst = m.insts[iIdx as usize]
+    if inst.op == SirOp.GlobalRef {
+        wgPut(b, m.globals[inst.imm as usize].name)
+        return
+    }
+    if inst.op == SirOp.AccessChain {
+        let baseIdx = m.args[inst.argStart as usize]
+        let baseInst = m.insts[baseIdx as usize]
+        let basePtrTy = m.types[baseInst.ty as usize]
+        let baseElemTyIdx = basePtrTy.elem
+        wgPutAddr(b, m, baseIdx)
+        if baseElemTyIdx < m.typeCount && m.types[baseElemTyIdx as usize].kind == SirTypeKind.Struct {
+            let memArg = m.args[(inst.argStart + 1) as usize]
+            let memInst = m.insts[memArg as usize]
+            var memIdx: u32 = 0
+            if memInst.op == SirOp.Const {
+                memIdx = m.consts[memInst.imm as usize].uVal as u32
+            }
+            wgPut(b, ".")
+            wgPut(b, wgStructMemberName(m, baseElemTyIdx, memIdx))
+            if inst.argCount >= 3 {
+                wgPut(b, "[")
+                wgPutInstRef(b, m, m.args[(inst.argStart + 2) as usize])
+                wgPut(b, "]")
+            }
+        } else {
+            for k in 1..inst.argCount as usize {
+                wgPut(b, "[")
+                wgPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+                wgPut(b, "]")
+            }
+        }
+        return
+    }
+    wgPutInstRef(b, m, iIdx)
+}
+
+func wgBinOpStr(op: SirOp) -> str {
+    return match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .BitAnd => "&",
+        .BitOr => "|",
+        .BitXor => "^",
+        .Shl => "<<",
+        .Shr => ">>",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .And => "&&",
+        .Or => "||",
+        .Const | .GlobalRef | .Neg | .Not | .Select | .Composite | .Extract | .Insert | .AccessChain | .ArrayLength | .Load | .Store | .Cast | .Bitcast | .Call | .Dot | .Cross | .Normalize | .Clamp | .Mix | .Sqrt | .Exp | .Log | .Sin | .Cos | .Pow | .Abs | .Min | .Max | .Floor | .Fma | .SpaceCast | .TransformPos | .TransformDir | .TransformNormal | .ColorConvert | .Barrier | .SelectionMerge | .LoopMerge | .Branch | .BranchCond | .Return | .ReturnVoid | .Phi | .Loop => "+",
+    }
+}
+
+func wgCompName(idx: u32) -> str {
+    return match idx {
+        0 => "x",
+        1 => "y",
+        2 => "z",
+        3 => "w",
+        _ => "x",
+    }
+}
+
+struct WgCtx {
+    instBlock: [512]u32,
+    hoist: [512]bool,
+    emittedBlock: [128]bool,
+}
+
+func wgBuildCtx(m: &SirModule, ctx: &mut WgCtx) {
+    for i in 0..SirMaxInsts {
+        ctx.instBlock[i] = SirNoRef
+        ctx.hoist[i] = false
+    }
+    for i in 0..SirMaxBlocks {
+        ctx.emittedBlock[i] = false
+    }
+    for bi in 0..m.blockCount as usize {
+        let blk = m.blocks[bi]
+        for ii in 0..blk.instCount as usize {
+            let idx = (blk.firstInst as usize) + ii
+            ctx.instBlock[idx] = bi as u32
+            if m.insts[idx].op == SirOp.Phi {
+                ctx.hoist[idx] = true
+            }
+        }
+    }
+    // Hoist any value used outside its defining block so lexical scoping stays valid.
+    for bi in 0..m.blockCount as usize {
+        let blk = m.blocks[bi]
+        for ii in 0..blk.instCount as usize {
+            let iIdx = (blk.firstInst as usize) + ii
+            let inst = m.insts[iIdx]
+            if inst.op == SirOp.Phi {
+                var k: u32 = 0
+                while k < inst.argCount {
+                    let vRef = m.args[(inst.argStart + k) as usize]
+                    if vRef < m.instCount && ctx.instBlock[vRef as usize] != bi as u32 {
+                        let vOp = m.insts[vRef as usize].op
+                        if vOp != SirOp.Const && !wgIsAddrExpr(vOp) && vOp != SirOp.SpaceCast {
+                            ctx.hoist[vRef as usize] = true
+                        }
+                    }
+                    k += 2
+                }
+            } else {
+                for k in 0..inst.argCount as usize {
+                    let aRef = m.args[(inst.argStart as usize) + k]
+                    if aRef < m.instCount && ctx.instBlock[aRef as usize] != bi as u32 {
+                        let aOp = m.insts[aRef as usize].op
+                        if aOp != SirOp.Const && !wgIsAddrExpr(aOp) && aOp != SirOp.SpaceCast {
+                            ctx.hoist[aRef as usize] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func wgPutInstExpr(b: &mut WgBuf, m: &SirModule, iIdx: u32) {
+    let inst = m.insts[iIdx as usize]
+    let op = inst.op
+    let a = if inst.argCount >= 1 {
+        m.args[inst.argStart as usize]
+    } else {
+        0
+    }
+    let bArg = if inst.argCount >= 2 {
+        m.args[(inst.argStart + 1) as usize]
+    } else {
+        0
+    }
+    let cArg = if inst.argCount >= 3 {
+        m.args[(inst.argStart + 2) as usize]
+    } else {
+        0
+    }
+    if op == SirOp.Load {
+        wgPutAddr(b, m, a)
+        return
+    }
+    if op == SirOp.ArrayLength {
+        let basePtrTy = m.types[m.insts[a as usize].ty as usize]
+        wgPut(b, "arrayLength(&")
+        wgPutAddr(b, m, a)
+        wgPut(b, ".")
+        wgPut(b, wgStructMemberName(m, basePtrTy.elem, inst.imm))
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Extract {
+        wgPutInstRef(b, m, a)
+        wgPut(b, ".")
+        wgPut(b, wgCompName(inst.imm))
+        return
+    }
+    if op == SirOp.Composite {
+        wgPutType(b, m, inst.ty)
+        wgPut(b, "(")
+        for k in 0..inst.argCount as usize {
+            if k > 0 {
+                wgPut(b, ", ")
+            }
+            wgPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+        }
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Neg {
+        wgPut(b, "-(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Not {
+        wgPut(b, "!(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Cast {
+        wgPutType(b, m, inst.ty)
+        wgPut(b, "(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Bitcast {
+        wgPut(b, "bitcast<")
+        wgPutType(b, m, inst.ty)
+        wgPut(b, ">(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Select {
+        // WGSL select(falseVal, trueVal, cond)
+        wgPut(b, "select(")
+        wgPutInstRef(b, m, cArg)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.TransformPos {
+        wgPut(b, "(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, " * vec4<f32>(")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ", 1.0)).xyz")
+        return
+    }
+    if op == SirOp.TransformDir {
+        wgPut(b, "(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, " * vec4<f32>(")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ", 0.0)).xyz")
+        return
+    }
+    if op == SirOp.TransformNormal {
+        wgPut(b, "normalize((")
+        wgPutInstRef(b, m, a)
+        wgPut(b, " * vec4<f32>(")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ", 0.0)).xyz)")
+        return
+    }
+    if op == SirOp.ColorConvert {
+        let srcTy = m.types[m.insts[a as usize].ty as usize]
+        let dstTy = m.types[inst.ty as usize]
+        if srcTy.space == SirSpace.ACEScg && (dstTy.space == SirSpace.Linear || dstTy.space == SirSpace.Srgb) && srcTy.width == 3 && dstTy.width == 3 {
+            wgPut(b, "(mat3x3<f32>(vec3<f32>(1.705051, -0.130256, -0.024003), vec3<f32>(-0.621792, 1.140805, -0.128969), vec3<f32>(-0.083259, -0.010548, 1.152972)) * ")
+            wgPutInstRef(b, m, a)
+            wgPut(b, ")")
+            return
+        }
+        wgPutInstRef(b, m, a)
+        return
+    }
+    if op == SirOp.Dot {
+        wgPut(b, "dot(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Cross {
+        wgPut(b, "cross(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Normalize || op == SirOp.Sqrt || op == SirOp.Exp || op == SirOp.Log || op == SirOp.Sin || op == SirOp.Cos || op == SirOp.Abs || op == SirOp.Floor {
+        let fnName = match op {
+            .Normalize => "normalize",
+            .Sqrt => "sqrt",
+            .Exp => "exp",
+            .Log => "log",
+            .Sin => "sin",
+            .Cos => "cos",
+            .Abs => "abs",
+            .Floor => "floor",
+            _ => "abs",
+        }
+        wgPut(b, fnName)
+        wgPut(b, "(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Pow || op == SirOp.Min || op == SirOp.Max {
+        let fnName = match op {
+            .Pow => "pow",
+            .Min => "min",
+            .Max => "max",
+            _ => "min",
+        }
+        wgPut(b, fnName)
+        wgPut(b, "(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Clamp || op == SirOp.Mix || op == SirOp.Fma {
+        let fnName = match op {
+            .Clamp => "clamp",
+            .Mix => "mix",
+            .Fma => "fma",
+            _ => "fma",
+        }
+        wgPut(b, fnName)
+        wgPut(b, "(")
+        wgPutInstRef(b, m, a)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, bArg)
+        wgPut(b, ", ")
+        wgPutInstRef(b, m, cArg)
+        wgPut(b, ")")
+        return
+    }
+    if op == SirOp.Call {
+        wgPut(b, m.funcs[inst.imm as usize].name)
+        wgPut(b, "(")
+        for k in 0..inst.argCount as usize {
+            if k > 0 {
+                wgPut(b, ", ")
+            }
+            wgPutInstRef(b, m, m.args[(inst.argStart as usize) + k])
+        }
+        wgPut(b, ")")
+        return
+    }
+    wgPut(b, "(")
+    wgPutInstRef(b, m, a)
+    wgPut(b, " ")
+    wgPut(b, wgBinOpStr(op))
+    wgPut(b, " ")
+    wgPutInstRef(b, m, bArg)
+    wgPut(b, ")")
+}
+
+func wgEmitPhiCopies(b: &mut WgBuf, m: &SirModule, fromBlk: u32, toBlk: u32, depth: u32) {
+    if toBlk >= m.blockCount {
+        return
+    }
+    let tb = m.blocks[toBlk as usize]
+    var count: u32 = 0
+    for ii in 0..tb.instCount as usize {
+        let iIdx = (tb.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                wgIndent(b, depth)
+                wgPut(b, "let phi_t_")
+                wgPutU32(b, count)
+                wgPut(b, "_")
+                wgPutU32(b, iIdx as u32)
+                wgPut(b, ": ")
+                wgPutType(b, m, inst.ty)
+                wgPut(b, " = ")
+                wgPutInstRef(b, m, m.args[(inst.argStart + k) as usize])
+                wgPut(b, ";\n")
+                count += 1
+                break
+            }
+            k += 2
+        }
+    }
+    var idx2: u32 = 0
+    for ii in 0..tb.instCount as usize {
+        let iIdx = (tb.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                wgIndent(b, depth)
+                wgPut(b, "v_")
+                wgPutU32(b, iIdx as u32)
+                wgPut(b, " = phi_t_")
+                wgPutU32(b, idx2)
+                wgPut(b, "_")
+                wgPutU32(b, iIdx as u32)
+                wgPut(b, ";\n")
+                idx2 += 1
+                break
+            }
+            k += 2
+        }
+    }
+}
+
+func wgEmitBlockInsts(b: &mut WgBuf, m: &SirModule, ctx: &WgCtx, blkIdx: u32, depth: u32) {
+    let blk = m.blocks[blkIdx as usize]
+    for ii in 0..blk.instCount as usize {
+        let iIdx = (blk.firstInst as usize) + ii
+        let inst = m.insts[iIdx]
+        let op = inst.op
+        if op == SirOp.Phi || op == SirOp.Const || wgIsAddrExpr(op) || op == SirOp.SpaceCast || op == SirOp.SelectionMerge || op == SirOp.LoopMerge || sirOpIsTerminator(op) {
+            continue
+        }
+        if op == SirOp.Barrier {
+            wgIndent(b, depth)
+            wgPut(b, "workgroupBarrier();\n")
+            continue
+        }
+        if op == SirOp.Store {
+            wgIndent(b, depth)
+            wgPutAddr(b, m, m.args[inst.argStart as usize])
+            wgPut(b, " = ")
+            wgPutInstRef(b, m, m.args[(inst.argStart + 1) as usize])
+            wgPut(b, ";\n")
+            continue
+        }
+        wgIndent(b, depth)
+        if ctx.hoist[iIdx] {
+            wgPut(b, "v_")
+            wgPutU32(b, iIdx as u32)
+            wgPut(b, " = ")
+        } else {
+            wgPut(b, "let v_")
+            wgPutU32(b, iIdx as u32)
+            wgPut(b, ": ")
+            wgPutType(b, m, inst.ty)
+            wgPut(b, " = ")
+        }
+        wgPutInstExpr(b, m, iIdx as u32)
+        wgPut(b, ";\n")
+    }
+}
+
+func wgHasPhiFrom(m: &SirModule, fromBlk: u32, toBlk: u32) -> bool {
+    if toBlk >= m.blockCount {
+        return false
+    }
+    let tb = m.blocks[toBlk as usize]
+    for ii in 0..tb.instCount as usize {
+        let inst = m.insts[(tb.firstInst as usize) + ii]
+        if inst.op != SirOp.Phi {
+            break
+        }
+        var k: u32 = 0
+        while k < inst.argCount {
+            if m.args[(inst.argStart + k + 1) as usize] == fromBlk {
+                return true
+            }
+            k += 2
+        }
+    }
+    return false
+}
+
+func wgEmitRegion(b: &mut WgBuf, m: &SirModule, ctx: &mut WgCtx, startBlk: u32, stopBlk: u32, loopHdr: u32, loopCont: u32, loopExit: u32, depth: u32) {
+    if depth > WgMaxDepth || startBlk >= m.blockCount || startBlk == stopBlk {
+        return
+    }
+    var cur = startBlk
+    var steps: u32 = 0
+    while cur < m.blockCount && cur != stopBlk && steps < 128 {
+        steps += 1
+        let blk = m.blocks[cur as usize]
+        if blk.instCount == 0 {
+            return
+        }
+        // Check structured merge hint right before terminator.
+        var mergeBlk: u32 = SirNoRef
+        var contBlk: u32 = SirNoRef
+        var isSel = false
+        var isLoop = false
+        if blk.instCount >= 2 {
+            let prev = m.insts[(blk.firstInst + blk.instCount - 2) as usize]
+            if prev.op == SirOp.SelectionMerge {
+                isSel = true
+                mergeBlk = prev.imm
+            } else if prev.op == SirOp.LoopMerge {
+                isLoop = true
+                mergeBlk = prev.imm
+                contBlk = prev.aux
+            }
+        }
+        let term = m.insts[(blk.firstInst + blk.instCount - 1) as usize]
+        if isLoop {
+            wgIndent(b, depth)
+            wgPut(b, "loop {\n")
+            wgEmitBlockInsts(b, m, ctx, cur, depth + 1)
+            if term.op == SirOp.BranchCond {
+                let condRef = m.args[term.argStart as usize]
+                let tBlk = term.imm
+                let fBlk = term.aux
+                if fBlk == mergeBlk {
+                    wgIndent(b, depth + 1)
+                    wgPut(b, "if (!(")
+                    wgPutInstRef(b, m, condRef)
+                    wgPut(b, ")) {\n")
+                    wgEmitPhiCopies(b, m, cur, fBlk, depth + 2)
+                    wgIndent(b, depth + 2)
+                    wgPut(b, "break;\n")
+                    wgIndent(b, depth + 1)
+                    wgPut(b, "}\n")
+                    wgEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                    wgEmitRegion(b, m, ctx, tBlk, contBlk, cur, contBlk, mergeBlk, depth + 1)
+                } else {
+                    wgIndent(b, depth + 1)
+                    wgPut(b, "if (")
+                    wgPutInstRef(b, m, condRef)
+                    wgPut(b, ") {\n")
+                    wgEmitPhiCopies(b, m, cur, tBlk, depth + 2)
+                    wgIndent(b, depth + 2)
+                    wgPut(b, "break;\n")
+                    wgIndent(b, depth + 1)
+                    wgPut(b, "}\n")
+                    wgEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                    wgEmitRegion(b, m, ctx, fBlk, contBlk, cur, contBlk, mergeBlk, depth + 1)
+                }
+            } else if term.op == SirOp.Branch {
+                wgEmitPhiCopies(b, m, cur, term.imm, depth + 1)
+                wgEmitRegion(b, m, ctx, term.imm, contBlk, cur, contBlk, mergeBlk, depth + 1)
+            }
+            if contBlk != SirNoRef && contBlk < m.blockCount && contBlk != cur {
+                wgEmitRegion(b, m, ctx, contBlk, cur, cur, contBlk, mergeBlk, depth + 1)
+            }
+            wgIndent(b, depth)
+            wgPut(b, "}\n")
+            cur = mergeBlk
+            continue
+        }
+        wgEmitBlockInsts(b, m, ctx, cur, depth)
+        if isSel && term.op == SirOp.BranchCond {
+            let condRef = m.args[term.argStart as usize]
+            let tBlk = term.imm
+            let fBlk = term.aux
+            if fBlk == mergeBlk {
+                wgIndent(b, depth)
+                wgPut(b, "if (")
+                wgPutInstRef(b, m, condRef)
+                wgPut(b, ") {\n")
+                wgEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                wgEmitRegion(b, m, ctx, tBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                wgIndent(b, depth)
+                wgPut(b, "}")
+                if wgHasPhiFrom(m, cur, fBlk) {
+                    wgPut(b, " else {\n")
+                    wgEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                    wgIndent(b, depth)
+                    wgPut(b, "}")
+                }
+                wgPut(b, "\n")
+            } else if tBlk == mergeBlk {
+                wgIndent(b, depth)
+                wgPut(b, "if (!(")
+                wgPutInstRef(b, m, condRef)
+                wgPut(b, ")) {\n")
+                wgEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                wgEmitRegion(b, m, ctx, fBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                wgIndent(b, depth)
+                wgPut(b, "}")
+                if wgHasPhiFrom(m, cur, tBlk) {
+                    wgPut(b, " else {\n")
+                    wgEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                    wgIndent(b, depth)
+                    wgPut(b, "}")
+                }
+                wgPut(b, "\n")
+            } else {
+                wgIndent(b, depth)
+                wgPut(b, "if (")
+                wgPutInstRef(b, m, condRef)
+                wgPut(b, ") {\n")
+                wgEmitPhiCopies(b, m, cur, tBlk, depth + 1)
+                wgEmitRegion(b, m, ctx, tBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                wgIndent(b, depth)
+                wgPut(b, "} else {\n")
+                wgEmitPhiCopies(b, m, cur, fBlk, depth + 1)
+                wgEmitRegion(b, m, ctx, fBlk, mergeBlk, loopHdr, loopCont, loopExit, depth + 1)
+                wgIndent(b, depth)
+                wgPut(b, "}\n")
+            }
+            cur = mergeBlk
+            continue
+        }
+        if term.op == SirOp.Branch {
+            let tgt = term.imm
+            wgEmitPhiCopies(b, m, cur, tgt, depth)
+            if tgt == stopBlk || tgt == loopHdr || tgt == loopCont {
+                return
+            }
+            if tgt == loopExit {
+                wgIndent(b, depth)
+                wgPut(b, "break;\n")
+                return
+            }
+            cur = tgt
+            continue
+        }
+        if term.op == SirOp.ReturnVoid {
+            wgIndent(b, depth)
+            wgPut(b, "return;\n")
+            return
+        }
+        if term.op == SirOp.Return {
+            wgIndent(b, depth)
+            wgPut(b, "return ")
+            wgPutInstRef(b, m, m.args[term.argStart as usize])
+            wgPut(b, ";\n")
+            return
+        }
+        return
+    }
+}
+
+// Deterministic SIR -> WGSL emitter (caller-owned buffer, phantom spaces erased).
+func EmitWgsl(m: &SirModule, mut out: []mut u8) -> usize ! SirErr {
+    let diag = SirVerify(m)
+    guard diag.ok else {
+        fail SirErr.BadRef
+    }
+    var b = WgBuf.{ data: out, len: 0, overflow: false }
+    // Emit struct definitions referenced by bindings.
+    var emittedStruct: [128]bool
+    for gi in 0..m.globalCount as usize {
+        let g = m.globals[gi]
+        let pTy = m.types[g.ty as usize]
+        if pTy.kind != SirTypeKind.Pointer || pTy.elem >= m.typeCount {
+            continue
+        }
+        let sIdx = pTy.elem as usize
+        let st = m.types[sIdx]
+        if st.kind == SirTypeKind.Struct && !emittedStruct[sIdx] {
+            emittedStruct[sIdx] = true
+            wgPut(&mut b, "struct SirStruct")
+            wgPutU32(&mut b, pTy.elem)
+            wgPut(&mut b, " {\n")
+            for mi in 0..st.memberCount as usize {
+                let mem = m.members[(st.memberStart as usize) + mi]
+                wgPut(&mut b, "    ")
+                wgPut(&mut b, mem.name)
+                wgPut(&mut b, ": ")
+                wgPutType(&mut b, m, mem.ty)
+                wgPut(&mut b, ",\n")
+            }
+            wgPut(&mut b, "}\n\n")
+        }
+    }
+    // Emit @group/@binding storage & uniform buffer declarations.
+    var hasGid = false
+    var gidName = "gid"
+    for gi in 0..m.globalCount as usize {
+        let g = m.globals[gi]
+        if g.builtin == SirBuiltin.GlobalInvocationId {
+            hasGid = true
+            gidName = g.name
+            continue
+        }
+        if g.addr == SirAddrSpace.Storage || g.addr == SirAddrSpace.Uniform {
+            let pTy = m.types[g.ty as usize]
+            wgPut(&mut b, "@group(")
+            wgPutU32(&mut b, g.set)
+            wgPut(&mut b, ") @binding(")
+            wgPutU32(&mut b, g.binding)
+            wgPut(&mut b, ") var<")
+            if g.addr == SirAddrSpace.Uniform {
+                wgPut(&mut b, "uniform")
+            } else if g.storageKind == SirStorageKind.StorageRead {
+                wgPut(&mut b, "storage, read")
+            } else {
+                wgPut(&mut b, "storage, read_write")
+            }
+            wgPut(&mut b, "> ")
+            wgPut(&mut b, g.name)
+            wgPut(&mut b, ": ")
+            wgPutType(&mut b, m, pTy.elem)
+            wgPut(&mut b, ";\n")
+        }
+    }
+    if m.globalCount > 0 {
+        wgPut(&mut b, "\n")
+    }
+    var ctx: WgCtx
+    wgBuildCtx(m, &mut ctx)
+    for fi in 0..m.funcCount as usize {
+        let fn = m.funcs[fi]
+        if fn.isEntry && fn.stage == SirStage.Compute {
+            let lx = if fn.localSizeX > 0 {
+                fn.localSizeX
+            } else {
+                1
+            }
+            let ly = if fn.localSizeY > 0 {
+                fn.localSizeY
+            } else {
+                1
+            }
+            let lz = if fn.localSizeZ > 0 {
+                fn.localSizeZ
+            } else {
+                1
+            }
+            wgPut(&mut b, "@compute @workgroup_size(")
+            wgPutU32(&mut b, lx)
+            wgPut(&mut b, ", ")
+            wgPutU32(&mut b, ly)
+            wgPut(&mut b, ", ")
+            wgPutU32(&mut b, lz)
+            wgPut(&mut b, ")\n")
+        }
+        wgPut(&mut b, "fn ")
+        wgPut(&mut b, fn.name)
+        wgPut(&mut b, "(")
+        if fn.isEntry && fn.stage == SirStage.Compute && hasGid {
+            wgPut(&mut b, "@builtin(global_invocation_id) ")
+            wgPut(&mut b, gidName)
+            wgPut(&mut b, ": vec3<u32>")
+        }
+        wgPut(&mut b, ")")
+        let retTy = m.types[fn.retTy as usize]
+        if retTy.kind != SirTypeKind.Scalar || retTy.scalar != SirScalar.Void {
+            wgPut(&mut b, " -> ")
+            wgPutType(&mut b, m, fn.retTy)
+        }
+        wgPut(&mut b, " {\n")
+        // Declare hoisted Phi & cross-block locals.
+        for bi in 0..fn.blockCount as usize {
+            let blkIdx = (fn.firstBlock as usize) + bi
+            let blk = m.blocks[blkIdx]
+            for ii in 0..blk.instCount as usize {
+                let iIdx = (blk.firstInst as usize) + ii
+                if ctx.hoist[iIdx] {
+                    wgIndent(&mut b, 1)
+                    wgPut(&mut b, "var v_")
+                    wgPutU32(&mut b, iIdx as u32)
+                    wgPut(&mut b, ": ")
+                    wgPutType(&mut b, m, m.insts[iIdx].ty)
+                    wgPut(&mut b, ";\n")
+                }
+            }
+        }
+        if fn.blockCount > 0 {
+            wgEmitRegion(&mut b, m, &mut ctx, fn.firstBlock, SirNoRef, SirNoRef, SirNoRef, SirNoRef, 1)
+        }
+        wgPut(&mut b, "}\n")
+    }
+    guard !b.overflow else {
+        fail SirErr.Capacity
+    }
+    return b.len
+}

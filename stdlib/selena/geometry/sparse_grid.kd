@@ -1,0 +1,872 @@
+// NanoVDB-inspired pointer-free flat-buffer Sparse Hierarchical Volume Grid.
+//
+// 3-level index tree packed into one contiguous little-endian GPU-uploadable []u8:
+//   Header (64 bytes):
+//     [0..4]   magic = "KVG1" (0x3147564b)
+//     [4..8]   version = 1
+//     [8..12]  dimX (voxels)
+//     [12..16] dimY (voxels)
+//     [16..20] dimZ (voxels)
+//     [20..24] voxelSize (f32)
+//     [24..28] originX (f32)
+//     [28..32] originY (f32)
+//     [32..36] originZ (f32)
+//     [36..40] tileTableOffset (u32, always 64)
+//     [40..44] tileCount (allocated 8x8x8 upper tiles)
+//     [44..48] brickCount (allocated 4x4x4 leaf bricks)
+//     [48..52] brickMetaOffset (per-brick min/max majorant f32 pairs)
+//     [52..56] brickDataOffset (dense 64xf32 voxel payloads)
+//     [56..60] globalMaxVal (f32)
+//     [60..64] headerCrc32 (IEEE CRC-32 of bytes [0..60])
+//
+//   Root tile table: tileDimX * tileDimY * tileDimZ u32 slots (0xffffffff = empty).
+//   Upper tiles:     tileCount * 512 u32 brick slots (8x8x8, 0xffffffff = empty).
+//   Brick metadata:  brickCount * (minVal: f32, maxVal: f32).
+//   Leaf bricks:     brickCount * 64 f32 voxels (4x4x4).
+pkg std.selena
+
+import (
+    std.math as numeric
+    std.wire
+)
+
+const (
+    SparseGridMagic: u32 = 0x3147564b
+    SparseGridVersion: u32 = 1
+    SparseGridHeaderBytes: usize = 64
+    SparseUpperEdge: usize = 8
+    SparseUpperSlots: usize = 512
+    SparseUpperBytes: usize = 2048
+    SparseLeafEdge: usize = 4
+    SparseLeafVoxels: usize = 64
+    SparseLeafBytes: usize = 256
+    SparseBrickMetaBytes: usize = 8
+    SparseEmptySlot: u32 = 0xffffffff
+    MaxSparseBricks: usize = 65536
+)
+
+enum GridBuildErr {
+    BadExtent,
+    NegativeDensity,
+    NonFinite,
+    BufferFull,
+    TooManyBricks,
+}
+
+enum GridOpenErr {
+    NoErr,
+    ShortBuffer,
+    BadMagic,
+    BadVersion,
+    BadCrc,
+    BadHeader,
+    BadBounds,
+    BadIndex,
+    BadMajorant,
+    BadVoxel,
+}
+
+struct SparseGridView {
+    valid: bool,
+    err: GridOpenErr,
+    dimX: u32,
+    dimY: u32,
+    dimZ: u32,
+    brickDimX: u32,
+    brickDimY: u32,
+    brickDimZ: u32,
+    tileDimX: u32,
+    tileDimY: u32,
+    tileDimZ: u32,
+    voxelSize: f32,
+    origin: Vec3,
+    tileTableOffset: usize,
+    upperTileOffset: usize,
+    tileCount: u32,
+    brickCount: u32,
+    brickMetaOffset: usize,
+    brickDataOffset: usize,
+    globalMaxVal: f32,
+    data: []u8,
+}
+
+@assert_fact(allocates == none)
+func svgReadU32LE(buf: []u8, off: usize) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) | ((buf[off + 3] as u32) << 24)
+}
+
+@assert_fact(allocates == none)
+func svgWriteU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    buf[off] = (v & 0xff) as u8
+    buf[off + 1] = ((v >> 8) & 0xff) as u8
+    buf[off + 2] = ((v >> 16) & 0xff) as u8
+    buf[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+@assert_fact(allocates == none)
+func svgReadF32LE(buf: []u8, off: usize) -> f32 {
+    return math.f32_from_bits(svgReadU32LE(buf, off))
+}
+
+@assert_fact(allocates == none)
+func svgWriteF32LE(mut buf: []mut u8, off: usize, v: f32) {
+    svgWriteU32LE(buf, off, math.f32_bits(v))
+}
+
+@assert_fact(allocates == none)
+func svgVecFinite(v: Vec3) -> bool {
+    return numeric.IsFiniteF64(v.x) && numeric.IsFiniteF64(v.y) && numeric.IsFiniteF64(v.z)
+}
+
+func svgFitsF32(x: f64) -> bool {
+    let limit = math.f32_from_bits(0x7f7fffff) as f64
+    return numeric.IsFiniteF64(x) && math.abs(x) <= limit
+}
+
+func svgInvalid(err: GridOpenErr) -> SparseGridView {
+    return SparseGridView.{ valid: false, err: err }
+}
+
+func svgBrickHasPositive(densities: []f32, dimX: usize, dimY: usize, dimZ: usize, bx: usize, by: usize, bz: usize) -> bool {
+    let x0 = bx * SparseLeafEdge
+    let y0 = by * SparseLeafEdge
+    let z0 = bz * SparseLeafEdge
+    let x1 = if x0 + SparseLeafEdge < dimX {
+        x0 + SparseLeafEdge
+    } else {
+        dimX
+    }
+    let y1 = if y0 + SparseLeafEdge < dimY {
+        y0 + SparseLeafEdge
+    } else {
+        dimY
+    }
+    let z1 = if z0 + SparseLeafEdge < dimZ {
+        z0 + SparseLeafEdge
+    } else {
+        dimZ
+    }
+    for z in z0..z1 {
+        let zOff = z * dimY * dimX
+        for y in y0..y1 {
+            let yOff = zOff + y * dimX
+            for x in x0..x1 {
+                if densities[yOff + x] > 0.0f32 {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// Build a sparse 3-level flat-buffer grid into outBuf. Fail-closed: rejects
+// negative, NaN, or Inf densities and leaves outBuf untouched on error.
+// Only bricks containing at least one voxel > 0 allocate leaf storage.
+func BuildSparseGrid(densities: []f32, dimX: usize, dimY: usize, dimZ: usize, voxelSize: f32, origin: Vec3, mut outBuf: []mut u8) -> usize ! GridBuildErr {
+    guard dimX > 0 && dimY > 0 && dimZ > 0 else {
+        fail GridBuildErr.BadExtent
+    }
+    guard dimY <= densities.len / dimX else {
+        fail GridBuildErr.BadExtent
+    }
+    let xy = dimX * dimY
+    guard xy > 0 && dimZ == densities.len / xy && densities.len % xy == 0 else {
+        fail GridBuildErr.BadExtent
+    }
+    guard voxelSize > 0.0f32 && numeric.IsFiniteF32(voxelSize) else {
+        fail GridBuildErr.NonFinite
+    }
+    guard svgFitsF32(origin.x) && svgFitsF32(origin.y) && svgFitsF32(origin.z) else {
+        fail GridBuildErr.NonFinite
+    }
+    let limitU32 = 0xffffffff as usize
+    guard dimX <= limitU32 && dimY <= limitU32 && dimZ <= limitU32 else {
+        fail GridBuildErr.BadExtent
+    }
+    // Pass 1: validate every voxel and track global max.
+    var globalMax: f32 = 0.0f32
+    for i in 0..densities.len {
+        let v = densities[i]
+        guard numeric.IsFiniteF32(v) else {
+            fail GridBuildErr.NonFinite
+        }
+        guard v >= 0.0f32 else {
+            fail GridBuildErr.NegativeDensity
+        }
+        if v > globalMax {
+            globalMax = v
+        }
+    }
+    let brickDimX = (dimX + SparseLeafEdge - 1) / SparseLeafEdge
+    let brickDimY = (dimY + SparseLeafEdge - 1) / SparseLeafEdge
+    let brickDimZ = (dimZ + SparseLeafEdge - 1) / SparseLeafEdge
+    let tileDimX = (brickDimX + SparseUpperEdge - 1) / SparseUpperEdge
+    let tileDimY = (brickDimY + SparseUpperEdge - 1) / SparseUpperEdge
+    let tileDimZ = (brickDimZ + SparseUpperEdge - 1) / SparseUpperEdge
+    // Count active upper tiles and active leaf bricks.
+    var activeTiles: usize = 0
+    var activeBricks: usize = 0
+    for tz in 0..tileDimZ {
+        for ty in 0..tileDimY {
+            for tx in 0..tileDimX {
+                let bx0 = tx * SparseUpperEdge
+                let by0 = ty * SparseUpperEdge
+                let bz0 = tz * SparseUpperEdge
+                let bx1 = if bx0 + SparseUpperEdge < brickDimX {
+                    bx0 + SparseUpperEdge
+                } else {
+                    brickDimX
+                }
+                let by1 = if by0 + SparseUpperEdge < brickDimY {
+                    by0 + SparseUpperEdge
+                } else {
+                    brickDimY
+                }
+                let bz1 = if bz0 + SparseUpperEdge < brickDimZ {
+                    bz0 + SparseUpperEdge
+                } else {
+                    brickDimZ
+                }
+                var tileActive = false
+                for bz in bz0..bz1 {
+                    for by in by0..by1 {
+                        for bx in bx0..bx1 {
+                            if svgBrickHasPositive(densities, dimX, dimY, dimZ, bx, by, bz) {
+                                tileActive = true
+                                activeBricks += 1
+                                guard activeBricks <= MaxSparseBricks else {
+                                    fail GridBuildErr.TooManyBricks
+                                }
+                            }
+                        }
+                    }
+                }
+                if tileActive {
+                    activeTiles += 1
+                }
+            }
+        }
+    }
+    let rootSlots = tileDimX * tileDimY * tileDimZ
+    let tileTableOffset = SparseGridHeaderBytes
+    guard rootSlots <= (limitU32 - tileTableOffset) / 4 else {
+        fail GridBuildErr.BufferFull
+    }
+    let upperTileOffset = tileTableOffset + rootSlots * 4
+    guard activeTiles <= (limitU32 - upperTileOffset) / SparseUpperBytes else {
+        fail GridBuildErr.BufferFull
+    }
+    let brickMetaOffset = upperTileOffset + activeTiles * SparseUpperBytes
+    guard activeBricks <= (limitU32 - brickMetaOffset) / SparseBrickMetaBytes else {
+        fail GridBuildErr.BufferFull
+    }
+    let brickDataOffset = brickMetaOffset + activeBricks * SparseBrickMetaBytes
+    guard activeBricks <= (limitU32 - brickDataOffset) / SparseLeafBytes else {
+        fail GridBuildErr.BufferFull
+    }
+    let totalBytes = brickDataOffset + activeBricks * SparseLeafBytes
+    guard totalBytes <= outBuf.len else {
+        fail GridBuildErr.BufferFull
+    }
+    // Write header [0..60] and IEEE CRC-32 at [60..64].
+    svgWriteU32LE(outBuf, 0, SparseGridMagic)
+    svgWriteU32LE(outBuf, 4, SparseGridVersion)
+    svgWriteU32LE(outBuf, 8, dimX as u32)
+    svgWriteU32LE(outBuf, 12, dimY as u32)
+    svgWriteU32LE(outBuf, 16, dimZ as u32)
+    svgWriteF32LE(outBuf, 20, voxelSize)
+    svgWriteF32LE(outBuf, 24, origin.x as f32)
+    svgWriteF32LE(outBuf, 28, origin.y as f32)
+    svgWriteF32LE(outBuf, 32, origin.z as f32)
+    svgWriteU32LE(outBuf, 36, tileTableOffset as u32)
+    svgWriteU32LE(outBuf, 40, activeTiles as u32)
+    svgWriteU32LE(outBuf, 44, activeBricks as u32)
+    svgWriteU32LE(outBuf, 48, brickMetaOffset as u32)
+    svgWriteU32LE(outBuf, 52, brickDataOffset as u32)
+    svgWriteF32LE(outBuf, 56, globalMax)
+    let crc = wire.Crc32Ieee(outBuf[0..60])
+    svgWriteU32LE(outBuf, 60, crc)
+    // Initialize root table slots to empty.
+    for i in 0..rootSlots {
+        svgWriteU32LE(outBuf, tileTableOffset + i * 4, SparseEmptySlot)
+    }
+    // Pass 2: populate active upper tiles, brick majorants, and leaf bricks.
+    var nextTile: usize = 0
+    var nextBrick: usize = 0
+    for tz in 0..tileDimZ {
+        for ty in 0..tileDimY {
+            for tx in 0..tileDimX {
+                let bx0 = tx * SparseUpperEdge
+                let by0 = ty * SparseUpperEdge
+                let bz0 = tz * SparseUpperEdge
+                let bx1 = if bx0 + SparseUpperEdge < brickDimX {
+                    bx0 + SparseUpperEdge
+                } else {
+                    brickDimX
+                }
+                let by1 = if by0 + SparseUpperEdge < brickDimY {
+                    by0 + SparseUpperEdge
+                } else {
+                    brickDimY
+                }
+                let bz1 = if bz0 + SparseUpperEdge < brickDimZ {
+                    bz0 + SparseUpperEdge
+                } else {
+                    brickDimZ
+                }
+                var tileIdx = SparseEmptySlot
+                for bz in bz0..bz1 {
+                    for by in by0..by1 {
+                        for bx in bx0..bx1 {
+                            if !svgBrickHasPositive(densities, dimX, dimY, dimZ, bx, by, bz) {
+                                continue
+                            }
+                            if tileIdx == SparseEmptySlot {
+                                tileIdx = nextTile as u32
+                                let rootSlot = (tz * tileDimY + ty) * tileDimX + tx
+                                svgWriteU32LE(outBuf, tileTableOffset + rootSlot * 4, tileIdx)
+                                let tileBase = upperTileOffset + nextTile * SparseUpperBytes
+                                for s in 0..SparseUpperSlots {
+                                    svgWriteU32LE(outBuf, tileBase + s * 4, SparseEmptySlot)
+                                }
+                                nextTile += 1
+                            }
+                            let tileBase = upperTileOffset + (tileIdx as usize) * SparseUpperBytes
+                            let lxBrick = bx - bx0
+                            let lyBrick = by - by0
+                            let lzBrick = bz - bz0
+                            let slotIdx = (lzBrick * SparseUpperEdge + lyBrick) * SparseUpperEdge + lxBrick
+                            svgWriteU32LE(outBuf, tileBase + slotIdx * 4, nextBrick as u32)
+                            let dataBase = brickDataOffset + nextBrick * SparseLeafBytes
+                            var minVal: f32 = 0.0f32
+                            var maxVal: f32 = 0.0f32
+                            var first = true
+                            for vz in 0..SparseLeafEdge {
+                                let gz = bz * SparseLeafEdge + vz
+                                for vy in 0..SparseLeafEdge {
+                                    let gy = by * SparseLeafEdge + vy
+                                    for vx in 0..SparseLeafEdge {
+                                        let gx = bx * SparseLeafEdge + vx
+                                        var val: f32 = 0.0f32
+                                        if gx < dimX && gy < dimY && gz < dimZ {
+                                            val = densities[(gz * dimY + gy) * dimX + gx]
+                                        }
+                                        if first {
+                                            minVal = val
+                                            maxVal = val
+                                            first = false
+                                        } else {
+                                            if val < minVal {
+                                                minVal = val
+                                            }
+                                            if val > maxVal {
+                                                maxVal = val
+                                            }
+                                        }
+                                        let localIdx = (vz * SparseLeafEdge + vy) * SparseLeafEdge + vx
+                                        svgWriteF32LE(outBuf, dataBase + localIdx * 4, val)
+                                    }
+                                }
+                            }
+                            let metaBase = brickMetaOffset + nextBrick * SparseBrickMetaBytes
+                            svgWriteF32LE(outBuf, metaBase, minVal)
+                            svgWriteF32LE(outBuf, metaBase + 4, maxVal)
+                            nextBrick += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return totalBytes
+}
+
+// Validate a flat-buffer KVG1 sparse grid (magic, version, IEEE CRC-32,
+// bounds, index integrity, and conservative per-brick majorants).
+func SparseGridOpen(buf: []u8) -> SparseGridView {
+    if buf.len < SparseGridHeaderBytes {
+        return svgInvalid(GridOpenErr.ShortBuffer)
+    }
+    if svgReadU32LE(buf, 0) != SparseGridMagic {
+        return svgInvalid(GridOpenErr.BadMagic)
+    }
+    if svgReadU32LE(buf, 4) != SparseGridVersion {
+        return svgInvalid(GridOpenErr.BadVersion)
+    }
+    let storedCrc = svgReadU32LE(buf, 60)
+    let actualCrc = wire.Crc32Ieee(buf[0..60])
+    if storedCrc != actualCrc {
+        return svgInvalid(GridOpenErr.BadCrc)
+    }
+    let dimX = svgReadU32LE(buf, 8)
+    let dimY = svgReadU32LE(buf, 12)
+    let dimZ = svgReadU32LE(buf, 16)
+    if dimX == 0 || dimY == 0 || dimZ == 0 {
+        return svgInvalid(GridOpenErr.BadHeader)
+    }
+    let voxelSize = svgReadF32LE(buf, 20)
+    let ox = svgReadF32LE(buf, 24)
+    let oy = svgReadF32LE(buf, 28)
+    let oz = svgReadF32LE(buf, 32)
+    let globalMax = svgReadF32LE(buf, 56)
+    if !(voxelSize > 0.0f32 && numeric.IsFiniteF32(voxelSize)) {
+        return svgInvalid(GridOpenErr.BadHeader)
+    }
+    if !numeric.IsFiniteF32(ox) || !numeric.IsFiniteF32(oy) || !numeric.IsFiniteF32(oz) {
+        return svgInvalid(GridOpenErr.BadHeader)
+    }
+    if !(globalMax >= 0.0f32 && numeric.IsFiniteF32(globalMax)) {
+        return svgInvalid(GridOpenErr.BadMajorant)
+    }
+    let tileTableOffset = svgReadU32LE(buf, 36) as usize
+    let tileCount = svgReadU32LE(buf, 40)
+    let brickCount = svgReadU32LE(buf, 44)
+    let brickMetaOffset = svgReadU32LE(buf, 48) as usize
+    let brickDataOffset = svgReadU32LE(buf, 52) as usize
+    if tileTableOffset != SparseGridHeaderBytes || (brickCount as usize) > MaxSparseBricks {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    let brickDimX = ((dimX as usize) + SparseLeafEdge - 1) / SparseLeafEdge
+    let brickDimY = ((dimY as usize) + SparseLeafEdge - 1) / SparseLeafEdge
+    let brickDimZ = ((dimZ as usize) + SparseLeafEdge - 1) / SparseLeafEdge
+    let tileDimX = (brickDimX + SparseUpperEdge - 1) / SparseUpperEdge
+    let tileDimY = (brickDimY + SparseUpperEdge - 1) / SparseUpperEdge
+    let tileDimZ = (brickDimZ + SparseUpperEdge - 1) / SparseUpperEdge
+    if tileDimX == 0 || tileDimY == 0 || tileDimZ == 0 || tileDimY > buf.len / tileDimX {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    let rootXY = tileDimX * tileDimY
+    if tileDimZ > (buf.len / 4) / rootXY {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    let rootSlots = rootXY * tileDimZ
+    if tileTableOffset > buf.len || rootSlots > (buf.len - tileTableOffset) / 4 {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    let upperTileOffset = tileTableOffset + rootSlots * 4
+    if (tileCount as usize) > (buf.len - upperTileOffset) / SparseUpperBytes {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    let expectedMeta = upperTileOffset + (tileCount as usize) * SparseUpperBytes
+    if brickMetaOffset != expectedMeta {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    if (brickCount as usize) > (buf.len - brickMetaOffset) / SparseBrickMetaBytes {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    let expectedData = brickMetaOffset + (brickCount as usize) * SparseBrickMetaBytes
+    if brickDataOffset != expectedData {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    if (brickCount as usize) > (buf.len - brickDataOffset) / SparseLeafBytes {
+        return svgInvalid(GridOpenErr.BadBounds)
+    }
+    // Validate root tile table indices.
+    for i in 0..rootSlots {
+        let tIdx = svgReadU32LE(buf, tileTableOffset + i * 4)
+        if tIdx != SparseEmptySlot && tIdx >= tileCount {
+            return svgInvalid(GridOpenErr.BadIndex)
+        }
+    }
+    // Validate upper tile brick indices.
+    for t in 0..(tileCount as usize) {
+        let tBase = upperTileOffset + t * SparseUpperBytes
+        for s in 0..SparseUpperSlots {
+            let bIdx = svgReadU32LE(buf, tBase + s * 4)
+            if bIdx != SparseEmptySlot && bIdx >= brickCount {
+                return svgInvalid(GridOpenErr.BadIndex)
+            }
+        }
+    }
+    // Validate conservative per-brick majorants and every voxel payload.
+    for b in 0..(brickCount as usize) {
+        let mBase = brickMetaOffset + b * SparseBrickMetaBytes
+        let minVal = svgReadF32LE(buf, mBase)
+        let maxVal = svgReadF32LE(buf, mBase + 4)
+        if !numeric.IsFiniteF32(minVal) || !numeric.IsFiniteF32(maxVal) || minVal < 0.0f32 || maxVal < minVal || maxVal > globalMax {
+            return svgInvalid(GridOpenErr.BadMajorant)
+        }
+        let dBase = brickDataOffset + b * SparseLeafBytes
+        for v in 0..SparseLeafVoxels {
+            let val = svgReadF32LE(buf, dBase + v * 4)
+            if !numeric.IsFiniteF32(val) || val < 0.0f32 {
+                return svgInvalid(GridOpenErr.BadVoxel)
+            }
+            if val < minVal || val > maxVal {
+                return svgInvalid(GridOpenErr.BadMajorant)
+            }
+        }
+    }
+    return SparseGridView.{ valid: true, err: GridOpenErr.NoErr, dimX: dimX, dimY: dimY, dimZ: dimZ, brickDimX: brickDimX as u32, brickDimY: brickDimY as u32, brickDimZ: brickDimZ as u32, tileDimX: tileDimX as u32, tileDimY: tileDimY as u32, tileDimZ: tileDimZ as u32, voxelSize: voxelSize, origin: Vec3.{ x: ox as f64, y: oy as f64, z: oz as f64 }, tileTableOffset: tileTableOffset, upperTileOffset: upperTileOffset, tileCount: tileCount, brickCount: brickCount, brickMetaOffset: brickMetaOffset, brickDataOffset: brickDataOffset, globalMaxVal: globalMax, data: buf }
+}
+
+@assert_fact(allocates == none)
+func svgLookupBrick(g: &SparseGridView, bx: i32, by: i32, bz: i32) -> u32 {
+    if bx < 0 || by < 0 || bz < 0 {
+        return SparseEmptySlot
+    }
+    let ubx = bx as u32
+    let uby = by as u32
+    let ubz = bz as u32
+    if ubx >= g.brickDimX || uby >= g.brickDimY || ubz >= g.brickDimZ {
+        return SparseEmptySlot
+    }
+    let tx = ubx >> 3
+    let ty = uby >> 3
+    let tz = ubz >> 3
+    let rootSlot = ((tz * g.tileDimY + ty) * g.tileDimX + tx) as usize
+    let tileIdx = svgReadU32LE(g.data, g.tileTableOffset + rootSlot * 4)
+    if tileIdx == SparseEmptySlot {
+        return SparseEmptySlot
+    }
+    let lx = ubx & 7
+    let ly = uby & 7
+    let lz = ubz & 7
+    let localSlot = ((lz * 8 + ly) * 8 + lx) as usize
+    return svgReadU32LE(g.data, g.upperTileOffset + (tileIdx as usize) * SparseUpperBytes + localSlot * 4)
+}
+
+@assert_fact(allocates == none)
+func svgBrickMax(g: &SparseGridView, bx: i32, by: i32, bz: i32) -> f32 {
+    let bIdx = svgLookupBrick(g, bx, by, bz)
+    if bIdx == SparseEmptySlot {
+        return 0.0f32
+    }
+    return svgReadF32LE(g.data, g.brickMetaOffset + (bIdx as usize) * SparseBrickMetaBytes + 4)
+}
+
+@assert_fact(allocates == none)
+func svgVoxelAt(g: &SparseGridView, ix: i32, iy: i32, iz: i32) -> f32 {
+    if ix < 0 || iy < 0 || iz < 0 {
+        return 0.0f32
+    }
+    let uix = ix as u32
+    let uiy = iy as u32
+    let uiz = iz as u32
+    if uix >= g.dimX || uiy >= g.dimY || uiz >= g.dimZ {
+        return 0.0f32
+    }
+    let bIdx = svgLookupBrick(g, (uix >> 2) as i32, (uiy >> 2) as i32, (uiz >> 2) as i32)
+    if bIdx == SparseEmptySlot {
+        return 0.0f32
+    }
+    let vx = uix & 3
+    let vy = uiy & 3
+    let vz = uiz & 3
+    let localIdx = ((vz * 4 + vy) * 4 + vx) as usize
+    return svgReadF32LE(g.data, g.brickDataOffset + (bIdx as usize) * SparseLeafBytes + localIdx * 4)
+}
+
+// Conservative majorant over the 2x2x2 bricks reachable by the trilinear
+// stencil at dual-brick index (dbx, dby, dbz).
+@assert_fact(allocates == none)
+func svgDualBrickMajorant(g: &SparseGridView, dbx: i32, dby: i32, dbz: i32) -> f32 {
+    var m: f32 = 0.0f32
+    for dz in 0..2 {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let v = svgBrickMax(g, dbx + (dx as i32), dby + (dy as i32), dbz + (dz as i32))
+                if v > m {
+                    m = v
+                }
+            }
+        }
+    }
+    return m
+}
+
+// Trilinear density lookup using voxel-center coordinates. Returns 0 outside
+// the volume or in empty (unallocated) bricks.
+@assert_fact(allocates == none)
+func SampleGridTrilinear(g: &SparseGridView, worldPos: Vec3) -> f32 {
+    if !g.valid || !svgVecFinite(worldPos) {
+        return 0.0f32
+    }
+    let invV = 1.0 / (g.voxelSize as f64)
+    let gx = (worldPos.x - g.origin.x) * invV - 0.5
+    let gy = (worldPos.y - g.origin.y) * invV - 0.5
+    let gz = (worldPos.z - g.origin.z) * invV - 0.5
+    if gx <= -1.0 || gy <= -1.0 || gz <= -1.0 {
+        return 0.0f32
+    }
+    if gx >= (g.dimX as f64) || gy >= (g.dimY as f64) || gz >= (g.dimZ as f64) {
+        return 0.0f32
+    }
+    let fx = numeric.FloorF64(gx)
+    let fy = numeric.FloorF64(gy)
+    let fz = numeric.FloorF64(gz)
+    let ix = fx as i32
+    let iy = fy as i32
+    let iz = fz as i32
+    let tx = (gx - fx) as f32
+    let ty = (gy - fy) as f32
+    let tz = (gz - fz) as f32
+    let c000 = svgVoxelAt(g, ix, iy, iz)
+    let c100 = svgVoxelAt(g, ix + 1, iy, iz)
+    let c010 = svgVoxelAt(g, ix, iy + 1, iz)
+    let c110 = svgVoxelAt(g, ix + 1, iy + 1, iz)
+    let c001 = svgVoxelAt(g, ix, iy, iz + 1)
+    let c101 = svgVoxelAt(g, ix + 1, iy, iz + 1)
+    let c011 = svgVoxelAt(g, ix, iy + 1, iz + 1)
+    let c111 = svgVoxelAt(g, ix + 1, iy + 1, iz + 1)
+    let c00 = c000 + (c100 - c000) * tx
+    let c10 = c010 + (c110 - c010) * tx
+    let c01 = c001 + (c101 - c001) * tx
+    let c11 = c011 + (c111 - c011) * tx
+    let c0 = c00 + (c10 - c00) * ty
+    let c1 = c01 + (c11 - c01) * ty
+    return c0 + (c1 - c0) * tz
+}
+
+// Conservative per-brick density majorant valid for SampleGridTrilinear at
+// worldPos. By convexity of trilinear interpolation, SampleGridTrilinear(g, p)
+// <= BrickMajorantAt(g, p) holds at every point including brick boundaries.
+@assert_fact(allocates == none)
+func BrickMajorantAt(g: &SparseGridView, worldPos: Vec3) -> f32 {
+    if !g.valid || !svgVecFinite(worldPos) {
+        return 0.0f32
+    }
+    let invV = 1.0 / (g.voxelSize as f64)
+    let gx = (worldPos.x - g.origin.x) * invV - 0.5
+    let gy = (worldPos.y - g.origin.y) * invV - 0.5
+    let gz = (worldPos.z - g.origin.z) * invV - 0.5
+    if gx <= -1.0 || gy <= -1.0 || gz <= -1.0 {
+        return 0.0f32
+    }
+    if gx >= (g.dimX as f64) || gy >= (g.dimY as f64) || gz >= (g.dimZ as f64) {
+        return 0.0f32
+    }
+    let ix0 = numeric.FloorF64(gx) as i32
+    let iy0 = numeric.FloorF64(gy) as i32
+    let iz0 = numeric.FloorF64(gz) as i32
+    let bx0 = ix0 >> 2
+    let by0 = iy0 >> 2
+    let bz0 = iz0 >> 2
+    let bx1 = (ix0 + 1) >> 2
+    let by1 = (iy0 + 1) >> 2
+    let bz1 = (iz0 + 1) >> 2
+    var m = svgBrickMax(g, bx0, by0, bz0)
+    if bx1 != bx0 {
+        let v = svgBrickMax(g, bx1, by0, bz0)
+        if v > m {
+            m = v
+        }
+    }
+    if by1 != by0 {
+        let v = svgBrickMax(g, bx0, by1, bz0)
+        if v > m {
+            m = v
+        }
+        if bx1 != bx0 {
+            let v2 = svgBrickMax(g, bx1, by1, bz0)
+            if v2 > m {
+                m = v2
+            }
+        }
+    }
+    if bz1 != bz0 {
+        let v = svgBrickMax(g, bx0, by0, bz1)
+        if v > m {
+            m = v
+        }
+        if bx1 != bx0 {
+            let v2 = svgBrickMax(g, bx1, by0, bz1)
+            if v2 > m {
+                m = v2
+            }
+        }
+        if by1 != by0 {
+            let v3 = svgBrickMax(g, bx0, by1, bz1)
+            if v3 > m {
+                m = v3
+            }
+            if bx1 != bx0 {
+                let v4 = svgBrickMax(g, bx1, by1, bz1)
+                if v4 > m {
+                    m = v4
+                }
+            }
+        }
+    }
+    return m
+}
+
+@assert_fact(allocates == none)
+func svgRandU(state: &mut u64) -> f64 {
+    var z = *state + 0x9e3779b97f4a7c15u64
+    * state = z
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^= (z >> 31)
+    // Scale upper 53 bits into [0, 1).
+    return ((z >> 11) as f64) * 1.1102230246251565e-16
+}
+
+@assert_fact(allocates == none)
+func svgSlabClip(lo: f64, hi: f64, o: f64, d: f64, tNear: &mut f64, tFar: &mut f64) -> bool {
+    if d == 0.0 {
+        return o >= lo && o <= hi
+    }
+    let inv = 1.0 / d
+    var a = (lo - o) * inv
+    var b = (hi - o) * inv
+    if a > b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if a > *tNear {
+        *tNear = a
+    }
+    if b < *tFar {
+        *tFar = b
+    }
+    return *tNear < *tFar
+}
+
+// Unbiased Woodcock ratio-tracking transmittance estimator stepping with
+// per-brick conservative majorants via 3D DDA over the dual brick grid.
+@assert_fact(allocates == none)
+func RayDeltaTrack(g: &SparseGridView, orig: Vec3, dir: Vec3, tMin: f64, tMax: f64, seed: u64, sigmaT: f64) -> f64 {
+    if !g.valid || !(sigmaT > 0.0) || !numeric.IsFiniteF64(sigmaT) || !numeric.IsFiniteF64(tMin) || !numeric.IsFiniteF64(tMax) || tMax <= tMin || !svgVecFinite(orig) || !svgVecFinite(dir) {
+        return 1.0
+    }
+    let dLen2 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
+    if !(dLen2 > 0.0) || !numeric.IsFiniteF64(dLen2) {
+        return 1.0
+    }
+    let dLen = math.sqrt(dLen2)
+    let vs = g.voxelSize as f64
+    let invV = 1.0 / vs
+    // Dual-brick space: cx = (x - origin.x) / voxelSize - 0.5, active in [-1, dim].
+    let ox = (orig.x - g.origin.x) * invV - 0.5
+    let oy = (orig.y - g.origin.y) * invV - 0.5
+    let oz = (orig.z - g.origin.z) * invV - 0.5
+    let dx = dir.x * invV
+    let dy = dir.y * invV
+    let dz = dir.z * invV
+    var tCur = tMin
+    var tEnd = tMax
+    if !svgSlabClip(-1.0, g.dimX as f64, ox, dx, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    if !svgSlabClip(-1.0, g.dimY as f64, oy, dy, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    if !svgSlabClip(-1.0, g.dimZ as f64, oz, dz, &mut tCur, &mut tEnd) {
+        return 1.0
+    }
+    let brickSpan = SparseLeafEdge as f64
+    let px = ox + dx * tCur
+    let py = oy + dy * tCur
+    let pz = oz + dz * tCur
+    var dbx = numeric.FloorF64(px / brickSpan) as i32
+    var dby = numeric.FloorF64(py / brickSpan) as i32
+    var dbz = numeric.FloorF64(pz / brickSpan) as i32
+    var stepX: i32 = 0
+    var tDeltaX = 1.0e300
+    var tNextX = 1.0e300
+    if dx > 0.0 {
+        stepX = 1
+        tDeltaX = brickSpan / dx
+        tNextX = tCur + (((dbx + 1) as f64) * brickSpan - px) / dx
+    } else if dx < 0.0 {
+        stepX = -1
+        tDeltaX = -brickSpan / dx
+        tNextX = tCur + ((dbx as f64) * brickSpan - px) / dx
+    }
+    var stepY: i32 = 0
+    var tDeltaY = 1.0e300
+    var tNextY = 1.0e300
+    if dy > 0.0 {
+        stepY = 1
+        tDeltaY = brickSpan / dy
+        tNextY = tCur + (((dby + 1) as f64) * brickSpan - py) / dy
+    } else if dy < 0.0 {
+        stepY = -1
+        tDeltaY = -brickSpan / dy
+        tNextY = tCur + ((dby as f64) * brickSpan - py) / dy
+    }
+    var stepZ: i32 = 0
+    var tDeltaZ = 1.0e300
+    var tNextZ = 1.0e300
+    if dz > 0.0 {
+        stepZ = 1
+        tDeltaZ = brickSpan / dz
+        tNextZ = tCur + (((dbz + 1) as f64) * brickSpan - pz) / dz
+    } else if dz < 0.0 {
+        stepZ = -1
+        tDeltaZ = -brickSpan / dz
+        tNextZ = tCur + ((dbz as f64) * brickSpan - pz) / dz
+    }
+    var rng = seed * 0x9e3779b97f4a7c15u64 + 0xbf58476d1ce4e5b9u64
+    var tr = 1.0
+    let maxSteps = 4 * ((g.brickDimX + g.brickDimY + g.brickDimZ) as usize) + 32
+    var steps: usize = 0
+    var nullCount: usize = 0
+    let maxNulls: usize = 1000000
+    while tCur < tEnd && steps < maxSteps && tr > 0.0 {
+        var tExit = tEnd
+        var advX = false
+        var advY = false
+        var advZ = false
+        if tNextX <= tExit {
+            tExit = tNextX
+        }
+        if tNextY <= tExit {
+            tExit = tNextY
+        }
+        if tNextZ <= tExit {
+            tExit = tNextZ
+        }
+        if tExit == tNextX {
+            advX = true
+        }
+        if tExit == tNextY {
+            advY = true
+        }
+        if tExit == tNextZ {
+            advZ = true
+        }
+        if tExit > tCur {
+            let muMax = (svgDualBrickMajorant(g, dbx, dby, dbz) as f64) * sigmaT
+            if muMax > 0.0 {
+                let rate = muMax * dLen
+                var tLocal = tCur
+                while nullCount < maxNulls && tr > 0.0 {
+                    let u = svgRandU(&mut rng)
+                    let dt = -numeric.Log1pF64(-u) / rate
+                    tLocal += dt
+                    if tLocal >= tExit {
+                        break
+                    }
+                    nullCount += 1
+                    let wp = Vec3.{ x: orig.x + dir.x * tLocal, y: orig.y + dir.y * tLocal, z: orig.z + dir.z * tLocal }
+                    let rho = (SampleGridTrilinear(g, wp) as f64) * sigmaT
+                    let ratio = 1.0 - rho / muMax
+                    if ratio <= 0.0 {
+                        tr = 0.0
+                    } else if ratio < 1.0 {
+                        tr *= ratio
+                    }
+                }
+            }
+            tCur = tExit
+        }
+        if advX {
+            dbx += stepX
+            tNextX += tDeltaX
+        }
+        if advY {
+            dby += stepY
+            tNextY += tDeltaY
+        }
+        if advZ {
+            dbz += stepZ
+            tNextZ += tDeltaZ
+        }
+        steps += 1
+    }
+    return tr
+}

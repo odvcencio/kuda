@@ -1,0 +1,623 @@
+// End-to-end verification suite for GPU Meshlets (meshlet.kd) and
+// NanoVDB-inspired Sparse Hierarchical Volume Grids (sparse_grid.kd).
+pkg main
+
+import (
+    std.math as numeric
+    std.selena
+)
+
+const (
+    CubeFaceSegs: usize = 8
+    SphereVertCap: usize = 4096
+    SphereIdxCap: usize = 8192
+    MeshletCap: usize = 256
+    MeshletVertCap: usize = 16384
+    MeshletTriCap: usize = 32768
+    GridEdge: usize = 32
+    GridVoxels: usize = 32768
+    GridBufCap: usize = 262144
+    DeltaTrackSamples: usize = 2000
+)
+
+func absF64(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+func vSub(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func vCross(a: selena.Vec3, b: selena.Vec3) -> selena.Vec3 {
+    return selena.Vec3.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+func vDot(a: selena.Vec3, b: selena.Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func vLen(a: selena.Vec3) -> f64 {
+    return math.sqrt(vDot(a, a))
+}
+
+func vUnit(a: selena.Vec3) -> selena.Vec3 {
+    let l = vLen(a)
+    if l <= 0.0 {
+        return selena.Vec3.{  }
+    }
+    return selena.Vec3.{ x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+func cubeSpherePoint(face: usize, u: f64, v: f64, center: selena.Vec3, radius: f64) -> selena.Vec3 {
+    var x = 0.0
+    var y = 0.0
+    var z = 0.0
+    if face == 0 {
+        x = 1.0
+        y = v
+        z = -u
+    } else if face == 1 {
+        x = -1.0
+        y = v
+        z = u
+    } else if face == 2 {
+        x = u
+        y = 1.0
+        z = -v
+    } else if face == 3 {
+        x = u
+        y = -1.0
+        z = v
+    } else if face == 4 {
+        x = u
+        y = v
+        z = 1.0
+    } else {
+        x = -u
+        y = v
+        z = -1.0
+    }
+    let n = vUnit(selena.Vec3.{ x: x, y: y, z: z })
+    return selena.Vec3.{ x: center.x + n.x * radius, y: center.y + n.y * radius, z: center.z + n.z * radius }
+}
+
+struct MeshCounts {
+    vertCount: usize,
+    idxCount: usize,
+}
+
+// Generate a watertight outward-wound cube-sphere (6 * 8 * 8 * 2 = 768 tris)
+// with shared vertices inside each face patch.
+func buildCubeSphere(center: selena.Vec3, radius: f64, mut positions: []mut selena.Vec3, mut indices: []mut u32) -> MeshCounts {
+    var vCount: usize = 0
+    var iCount: usize = 0
+    let step = 2.0 / (CubeFaceSegs as f64)
+    let stride = CubeFaceSegs + 1
+    for face in 0..6 {
+        let baseV = vCount
+        for iy in 0..stride {
+            let v = -1.0 + (iy as f64) * step
+            for ix in 0..stride {
+                let u = -1.0 + (ix as f64) * step
+                positions[vCount] = cubeSpherePoint(face, u, v, center, radius)
+                vCount += 1
+            }
+        }
+        for iy in 0..CubeFaceSegs {
+            for ix in 0..CubeFaceSegs {
+                let i00 = (baseV + iy * stride + ix) as u32
+                let i10 = (baseV + iy * stride + ix + 1) as u32
+                let i01 = (baseV + (iy + 1) * stride + ix) as u32
+                let i11 = (baseV + (iy + 1) * stride + ix + 1) as u32
+                // CCW winding viewed from outside.
+                indices[iCount] = i00
+                indices[iCount + 1] = i10
+                indices[iCount + 2] = i11
+                indices[iCount + 3] = i00
+                indices[iCount + 4] = i11
+                indices[iCount + 5] = i01
+                iCount += 6
+            }
+        }
+    }
+    return MeshCounts.{ vertCount: vCount, idxCount: iCount }
+}
+
+func makeFrustumAtOrigin() -> [6]selena.FrustumPlane {
+    // Camera at origin looking down +Z, ~90 deg FOV, near=0.5, far=100.
+    let invSqrt2 = 0.70710678f32
+    return [selena.FrustumPlane.{ nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, d: -0.5f32 }, selena.FrustumPlane.{ nx: 0.0f32, ny: 0.0f32, nz: -1.0f32, d: 100.0f32 }, selena.FrustumPlane.{ nx: invSqrt2, ny: 0.0f32, nz: invSqrt2, d: 0.0f32 }, selena.FrustumPlane.{ nx: -invSqrt2, ny: 0.0f32, nz: invSqrt2, d: 0.0f32 }, selena.FrustumPlane.{ nx: 0.0f32, ny: invSqrt2, nz: invSqrt2, d: 0.0f32 }, selena.FrustumPlane.{ nx: 0.0f32, ny: -invSqrt2, nz: invSqrt2, d: 0.0f32 }]
+}
+
+@assert_fact(allocates == none)
+func hotCullCheck(meshlets: []selena.MeshletDesc, planes: [6]selena.FrustumPlane, camPos: selena.Vec3, mut outVisible: []mut u32) -> u32 {
+    return selena.CullMeshletsFrustumCone(meshlets, planes, camPos, outVisible)
+}
+
+@assert_fact(allocates == none)
+func hotVolumeQuery(g: &selena.SparseGridView, p: selena.Vec3) -> f32 {
+    let d = selena.SampleGridTrilinear(g, p)
+    let m = selena.BrickMajorantAt(g, p)
+    if d > m {
+        return -1.0f32
+    }
+    return d
+}
+
+@assert_fact(allocates == none)
+func hotDeltaTrack(g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, seed: u64, sigmaT: f64) -> f64 {
+    return selena.RayDeltaTrack(g, orig, dir, tMin, tMax, seed, sigmaT)
+}
+
+func makeTriKey(a: u32, b: u32, c: u32) -> u64 {
+    return ((a as u64) << 40) | ((b as u64) << 20) | (c as u64)
+}
+
+func testMeshlets() -> bool uses /io/stdout:wo {
+    var positions: [SphereVertCap]selena.Vec3
+    var indices: [SphereIdxCap]u32
+    let sphereCenter = selena.Vec3.{ x: 0.0, y: 0.0, z: 6.0 }
+    let sphereRadius = 1.5
+    let counts = buildCubeSphere(sphereCenter, sphereRadius, positions[..], indices[..])
+    let nTris = counts.idxCount / 3
+    if nTris < 500 {
+        println("FAIL meshlet input tris={} < 500", nTris)
+        return false
+    }
+    var meshlets: [MeshletCap]selena.MeshletDesc
+    var meshletVerts: [MeshletVertCap]u32
+    var meshletTris: [MeshletTriCap]u8
+    let res = selena.BuildMeshlets(positions[0..counts.vertCount], indices[0..counts.idxCount], meshlets[..], meshletVerts[..], meshletTris[..])
+    if !res.ok {
+        println("FAIL BuildMeshlets returned ok=false")
+        return false
+    }
+    if (res.triCount as usize) != nTris {
+        println("FAIL triCount mismatch got={} want={}", res.triCount, nTris)
+        return false
+    }
+    // 1. Verify bounds, limits, and exact 100% triangle conservation.
+    var seen: [2048]u32
+    var maxVerts: usize = 0
+    var maxTris: usize = 0
+    var maxSphereSlack: f64 = -1.0
+    var emittedTris: usize = 0
+    var validCones: usize = 0
+    for mi in 0..(res.meshletCount as usize) {
+        let m = meshlets[mi]
+        let vc = m.vertCount as usize
+        let tc = m.triCount as usize
+        if vc > selena.MaxMeshletVerts || tc > selena.MaxMeshletTris || vc == 0 || tc == 0 {
+            println("FAIL meshlet {} out-of-range vc={} tc={}", mi, vc, tc)
+            return false
+        }
+        if vc > maxVerts {
+            maxVerts = vc
+        }
+        if tc > maxTris {
+            maxTris = tc
+        }
+        let vOff = m.vertOffset as usize
+        let tOff = m.triOffset as usize
+        for vi in 0..vc {
+            let p = positions[meshletVerts[vOff + vi] as usize]
+            let dist = vLen(vSub(p, m.center))
+            let slack = dist - (m.radius as f64)
+            if slack > maxSphereSlack {
+                maxSphereSlack = slack
+            }
+            if dist > (m.radius as f64) + 1.0e-4 {
+                println("FAIL meshlet {} vert {} outside sphere dist={} radius={}", mi, vi, dist, m.radius)
+                return false
+            }
+        }
+        if m.coneCutoff < 1.0f32 {
+            validCones += 1
+        }
+        for ti in 0..tc {
+            let l0 = meshletTris[tOff + ti * 3] as usize
+            let l1 = meshletTris[tOff + ti * 3 + 1] as usize
+            let l2 = meshletTris[tOff + ti * 3 + 2] as usize
+            if l0 >= vc || l1 >= vc || l2 >= vc {
+                println("FAIL meshlet {} local index out of range", mi)
+                return false
+            }
+            let g0 = meshletVerts[vOff + l0]
+            let g1 = meshletVerts[vOff + l1]
+            let g2 = meshletVerts[vOff + l2]
+            let key = makeTriKey(g0, g1, g2)
+            var matched = false
+            for src in 0..nTris {
+                let sKey = makeTriKey(indices[src * 3], indices[src * 3 + 1], indices[src * 3 + 2])
+                if key == sKey {
+                    seen[src] += 1
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                println("FAIL meshlet {} emitted unknown triangle ({}, {}, {})", mi, g0, g1, g2)
+                return false
+            }
+            emittedTris += 1
+        }
+    }
+    if emittedTris != nTris {
+        println("FAIL emittedTris={} != nTris={}", emittedTris, nTris)
+        return false
+    }
+    for src in 0..nTris {
+        if seen[src] != 1 {
+            println("FAIL input tri {} emitted {} times", src, seen[src])
+            return false
+        }
+    }
+    // 2. Verify frustum culling drops behind-camera clusters.
+    let frustum = makeFrustumAtOrigin()
+    let camPos = selena.Vec3.{  }
+    var visibleIds: [MeshletCap]u32
+    let frontVis = hotCullCheck(meshlets[0..(res.meshletCount as usize)], frustum, camPos, visibleIds[..])
+    if frontVis == 0 || (frontVis as usize) >= (res.meshletCount as usize) {
+        println("FAIL expected cone culling on sphere: visible={} total={}", frontVis, res.meshletCount)
+        return false
+    }
+    // Verify NO meshlet containing any front-facing triangle was falsely culled!
+    var keptFront = true
+    var backCulled: usize = 0
+    for mi in 0..(res.meshletCount as usize) {
+        let m = meshlets[mi]
+        let vis = selena.MeshletVisible(&m, frustum, camPos)
+        let vOff = m.vertOffset as usize
+        let tOff = m.triOffset as usize
+        var hasFrontTri = false
+        for ti in 0..(m.triCount as usize) {
+            let a = positions[meshletVerts[vOff + (meshletTris[tOff + ti * 3] as usize)] as usize]
+            let b = positions[meshletVerts[vOff + (meshletTris[tOff + ti * 3 + 1] as usize)] as usize]
+            let c = positions[meshletVerts[vOff + (meshletTris[tOff + ti * 3 + 2] as usize)] as usize]
+            let n = vCross(vSub(b, a), vSub(c, a))
+            let toCam = vSub(camPos, a)
+            if vDot(n, toCam) > 1.0e-9 {
+                hasFrontTri = true
+                break
+            }
+        }
+        if hasFrontTri && !vis {
+            println("FAIL meshlet {} has front-facing triangle but was culled!", mi)
+            keptFront = false
+        }
+        if !vis {
+            backCulled += 1
+        }
+    }
+    if !keptFront || backCulled == 0 {
+        println("FAIL cone safety keptFront={} backCulled={}", keptFront, backCulled)
+        return false
+    }
+    // Behind-camera sphere must be 100% frustum-culled.
+    var backPositions: [SphereVertCap]selena.Vec3
+    var backIndices: [SphereIdxCap]u32
+    let backCounts = buildCubeSphere(selena.Vec3.{ x: 0.0, y: 0.0, z: -6.0 }, 1.5, backPositions[..], backIndices[..])
+    var backMeshlets: [MeshletCap]selena.MeshletDesc
+    var backVerts: [MeshletVertCap]u32
+    var backTris: [MeshletTriCap]u8
+    let backRes = selena.BuildMeshlets(backPositions[0..backCounts.vertCount], backIndices[0..backCounts.idxCount], backMeshlets[..], backVerts[..], backTris[..])
+    if !backRes.ok {
+        println("FAIL behind-camera BuildMeshlets failed")
+        return false
+    }
+    let behindVis = hotCullCheck(backMeshlets[0..(backRes.meshletCount as usize)], frustum, camPos, visibleIds[..])
+    if behindVis != 0 {
+        println("FAIL behind-camera sphere kept {} meshlets", behindVis)
+        return false
+    }
+    // 3. Double-sided meshlet (normals span > hemisphere) must get coneCutoff >= 1.0 and never cull.
+    let dblPos: [3]selena.Vec3 = [selena.Vec3.{ x: -1.0, y: -1.0, z: 5.0 }, selena.Vec3.{ x: 1.0, y: -1.0, z: 5.0 }, selena.Vec3.{ x: 0.0, y: 1.0, z: 5.0 }]
+    let dblIdx: [6]u32 = [0, 1, 2, 0, 2, 1]
+    var dblM: [4]selena.MeshletDesc
+    var dblV: [16]u32
+    var dblT: [16]u8
+    let dblRes = selena.BuildMeshlets(dblPos[..], dblIdx[..], dblM[..], dblV[..], dblT[..])
+    if !dblRes.ok || dblRes.meshletCount != 1 {
+        println("FAIL double-sided BuildMeshlets")
+        return false
+    }
+    if dblM[0].coneCutoff < 1.0f32 {
+        println("FAIL double-sided coneCutoff={} < 1.0", dblM[0].coneCutoff)
+        return false
+    }
+    if !selena.MeshletVisible(&dblM[0], frustum, selena.Vec3.{  }) {
+        println("FAIL double-sided meshlet was culled from front")
+        return false
+    }
+    // Check cone alone from behind (no frustum clipping).
+    let openFrustum: [6]selena.FrustumPlane = [selena.FrustumPlane.{  }, selena.FrustumPlane.{  }, selena.FrustumPlane.{  }, selena.FrustumPlane.{  }, selena.FrustumPlane.{  }, selena.FrustumPlane.{  }]
+    if !selena.MeshletVisible(&dblM[0], openFrustum, selena.Vec3.{ x: 0.0, y: 0.0, z: 20.0 }) {
+        println("FAIL double-sided meshlet was culled from behind")
+        return false
+    }
+    // 4. Fail-closed validation checks.
+    var emptyIdx: [0]u32
+    if selena.BuildMeshlets(dblPos[..], emptyIdx[..], dblM[..], dblV[..], dblT[..]).ok {
+        println("FAIL empty index slice accepted")
+        return false
+    }
+    var badLenIdx: [4]u32 = [0, 1, 2, 0]
+    if selena.BuildMeshlets(dblPos[..], badLenIdx[..], dblM[..], dblV[..], dblT[..]).ok {
+        println("FAIL non-multiple-of-3 index slice accepted")
+        return false
+    }
+    var badRefIdx: [3]u32 = [0, 1, 9]
+    if selena.BuildMeshlets(dblPos[..], badRefIdx[..], dblM[..], dblV[..], dblT[..]).ok {
+        println("FAIL out-of-range index accepted")
+        return false
+    }
+    let nanPos: [3]selena.Vec3 = [selena.Vec3.{ x: math.f64_from_bits(0x7ff8000000000000) }, selena.Vec3.{ x: 1.0 }, selena.Vec3.{ y: 1.0 }]
+    var goodIdx: [3]u32 = [0, 1, 2]
+    if selena.BuildMeshlets(nanPos[..], goodIdx[..], dblM[..], dblV[..], dblT[..]).ok {
+        println("FAIL NaN vertex accepted")
+        return false
+    }
+    var tinyM: [1]selena.MeshletDesc
+    if selena.BuildMeshlets(positions[0..counts.vertCount], indices[0..counts.idxCount], tinyM[..], meshletVerts[..], meshletTris[..]).ok {
+        println("FAIL undersized meshlets buffer accepted")
+        return false
+    }
+    println("PASS meshlets: tris={} meshlets={} maxV={} maxT={} cones={} maxSlack={} visible={}/{} backCulled={} behindVis={}", nTris, res.meshletCount, maxVerts, maxTris, validCones, maxSphereSlack, frontVis, res.meshletCount, backCulled, behindVis)
+    return true
+}
+
+func buildErrTag(e: selena.GridBuildErr) -> i32 {
+    return match e {
+        .BadExtent => 1,
+        .NegativeDensity => 2,
+        .NonFinite => 3,
+        .BufferFull => 4,
+        .TooManyBricks => 5,
+    }
+}
+
+func testBuildExpectErr(densities: []f32, dx: usize, dy: usize, dz: usize, vs: f32, mut buf: []mut u8, want: selena.GridBuildErr, label: str) -> bool uses /io/stdout:wo {
+    let origin = selena.Vec3.{  }
+    let res = selena.BuildSparseGrid(densities, dx, dy, dz, vs, origin, buf)
+    let wantTag = buildErrTag(want)
+    let gotTag = match res {
+        Result.Ok(n) => {
+            println("FAIL {}: expected error, got {} bytes", label, n)
+            return false
+        },
+        selena.GridBuildErr.BadExtent => 1,
+        selena.GridBuildErr.NegativeDensity => 2,
+        selena.GridBuildErr.NonFinite => 3,
+        selena.GridBuildErr.BufferFull => 4,
+        selena.GridBuildErr.TooManyBricks => 5,
+    }
+    if gotTag != wantTag {
+        println("FAIL {}: unexpected error variant got={} want={}", label, gotTag, wantTag)
+        return false
+    }
+    return true
+}
+
+func referenceTransmittance(g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, sigmaT: f64, steps: usize) -> f64 {
+    let dLen = vLen(dir)
+    let dt = (tMax - tMin) / (steps as f64)
+    var opticalDepth = 0.0
+    for i in 0..steps {
+        let t = tMin + ((i as f64) + 0.5) * dt
+        let wp = selena.Vec3.{ x: orig.x + dir.x * t, y: orig.y + dir.y * t, z: orig.z + dir.z * t }
+        opticalDepth += (selena.SampleGridTrilinear(g, wp) as f64) * sigmaT * dt * dLen
+    }
+    return numeric.ExpF64(-opticalDepth)
+}
+
+func checkRayTransmittance(label: str, g: &selena.SparseGridView, orig: selena.Vec3, dir: selena.Vec3, tMin: f64, tMax: f64, sigmaT: f64) -> bool uses /io/stdout:wo {
+    let exact = referenceTransmittance(g, orig, dir, tMin, tMax, sigmaT, 4096)
+    var sum = 0.0
+    for s in 0..DeltaTrackSamples {
+        sum += hotDeltaTrack(g, orig, dir, tMin, tMax, (s as u64) + 17u64, sigmaT)
+    }
+    let mean = sum / (DeltaTrackSamples as f64)
+    let err = absF64(mean - exact)
+    if err >= 0.03 {
+        println("FAIL ray {}: mean={} exact={} err={}", label, mean, exact, err)
+        return false
+    }
+    println("PASS ray {}: mean={} exact={} err={}", label, mean, exact, err)
+    return true
+}
+
+func testSparseGrid() -> bool uses /io/stdout:wo {
+    // Build a 32x32x32 Gaussian smoke plume with compact cutoff so >60% bricks are empty.
+    var densities: [GridVoxels]f32
+    let centerX = 15.5
+    let centerY = 12.5
+    let centerZ = 15.5
+    for z in 0..GridEdge {
+        for y in 0..GridEdge {
+            for x in 0..GridEdge {
+                let fx = (x as f64) - centerX
+                let fy = ((y as f64) - centerY) * 0.85
+                let fz = (z as f64) - centerZ
+                let r2 = fx * fx + fy * fy + fz * fz
+                if r2 < 64.0 {
+                    let v = 1.6 * numeric.ExpF64(-r2 / 22.0)
+                    if v > 0.02 {
+                        densities[(z * GridEdge + y) * GridEdge + x] = v as f32
+                    }
+                }
+            }
+        }
+    }
+    var buf: [GridBufCap]u8
+    let origin = selena.Vec3.{ x: -4.0, y: -4.0, z: -4.0 }
+    let voxelSize = 0.25f32
+    let written = match selena.BuildSparseGrid(densities[..], GridEdge, GridEdge, GridEdge, voxelSize, origin, buf[..]) {
+        Result.Ok(n) => n,
+        selena.GridBuildErr.BadExtent | selena.GridBuildErr.NegativeDensity | selena.GridBuildErr.NonFinite | selena.GridBuildErr.BufferFull | selena.GridBuildErr.TooManyBricks => {
+            println("FAIL BuildSparseGrid failed")
+            return false
+        },
+    }
+    let denseBytes = GridVoxels * 4
+    let g = selena.SparseGridOpen(buf[0..written])
+    if !g.valid {
+        println("FAIL SparseGridOpen returned invalid")
+        return false
+    }
+    let totalBricks = (g.brickDimX * g.brickDimY * g.brickDimZ) as usize
+    let activeBricks = g.brickCount as usize
+    let emptyPct = 100.0 * ((totalBricks - activeBricks) as f64) / (totalBricks as f64)
+    if emptyPct <= 60.0 {
+        println("FAIL sparse empty brick ratio {}% <= 60%", emptyPct)
+        return false
+    }
+    if written >= denseBytes {
+        println("FAIL sparse buffer {} >= dense {}", written, denseBytes)
+        return false
+    }
+    // Exact voxel-center round-trip check across the entire volume.
+    for z in 0..GridEdge {
+        for y in 0..GridEdge {
+            for x in 0..GridEdge {
+                let wp = selena.Vec3.{ x: origin.x + ((x as f64) + 0.5) * (voxelSize as f64), y: origin.y + ((y as f64) + 0.5) * (voxelSize as f64), z: origin.z + ((z as f64) + 0.5) * (voxelSize as f64) }
+                let got = selena.SampleGridTrilinear(&g, wp)
+                let want = densities[(z * GridEdge + y) * GridEdge + x]
+                if absF64((got - want) as f64) > 1.0e-6 {
+                    println("FAIL voxel ({},{},{}) got={} want={}", x, y, z, got, want)
+                    return false
+                }
+            }
+        }
+    }
+    // Conservative majorant check at dense sub-voxel points including brick walls.
+    var checkedSamples: usize = 0
+    for iz in 0..64 {
+        let pz = origin.z + ((iz as f64) * 0.5 + 0.25) * (voxelSize as f64)
+        for iy in 0..32 {
+            let py = origin.y + ((iy as f64) + 0.13) * (voxelSize as f64)
+            for ix in 0..32 {
+                let px = origin.x + ((ix as f64) + 0.05) * (voxelSize as f64)
+                let wp = selena.Vec3.{ x: px, y: py, z: pz }
+                if hotVolumeQuery(&g, wp) < 0.0f32 {
+                    println("FAIL majorant violated at ({}, {}, {})", px, py, pz)
+                    return false
+                }
+                checkedSamples += 1
+            }
+        }
+    }
+    // Outside bounds must return 0.
+    if selena.SampleGridTrilinear(&g, selena.Vec3.{ x: -50.0, y: 0.0, z: 0.0 }) != 0.0f32 {
+        println("FAIL outside sample != 0")
+        return false
+    }
+    if selena.BrickMajorantAt(&g, selena.Vec3.{ x: 50.0, y: 0.0, z: 0.0 }) != 0.0f32 {
+        println("FAIL outside majorant != 0")
+        return false
+    }
+    // Fail-closed build errors.
+    var smallGrid: [64]f32
+    var smallBuf: [1024]u8
+    smallGrid[10] = -0.1f32
+    if !testBuildExpectErr(smallGrid[..], 4, 4, 4, 1.0f32, smallBuf[..], selena.GridBuildErr.NegativeDensity, "negative density") {
+        return false
+    }
+    smallGrid[10] = math.f32_from_bits(0x7fc00000)
+    if !testBuildExpectErr(smallGrid[..], 4, 4, 4, 1.0f32, smallBuf[..], selena.GridBuildErr.NonFinite, "NaN density") {
+        return false
+    }
+    smallGrid[10] = math.f32_from_bits(0x7f800000)
+    if !testBuildExpectErr(smallGrid[..], 4, 4, 4, 1.0f32, smallBuf[..], selena.GridBuildErr.NonFinite, "Inf density") {
+        return false
+    }
+    smallGrid[10] = 1.0f32
+    if !testBuildExpectErr(smallGrid[..], 5, 4, 4, 1.0f32, smallBuf[..], selena.GridBuildErr.BadExtent, "bad extent") {
+        return false
+    }
+    var tinyBuf: [80]u8
+    if !testBuildExpectErr(smallGrid[..], 4, 4, 4, 1.0f32, tinyBuf[..], selena.GridBuildErr.BufferFull, "buffer full") {
+        return false
+    }
+    // Corrupt header CRC / magic / version / truncation / brick majorant checks.
+    var corrupt: [GridBufCap]u8
+    for i in 0..written {
+        corrupt[i] = buf[i]
+    }
+    if selena.SparseGridOpen(corrupt[0..32]).err != selena.GridOpenErr.ShortBuffer {
+        println("FAIL short buffer accepted")
+        return false
+    }
+    corrupt[10] ^= 0xff
+    if selena.SparseGridOpen(corrupt[0..written]).err != selena.GridOpenErr.BadCrc {
+        println("FAIL bad CRC accepted")
+        return false
+    }
+    corrupt[10] = buf[10]
+    corrupt[0] = 0x58
+    if selena.SparseGridOpen(corrupt[0..written]).err != selena.GridOpenErr.BadMagic {
+        println("FAIL bad magic accepted")
+        return false
+    }
+    corrupt[0] = buf[0]
+    corrupt[4] = 2
+    if selena.SparseGridOpen(corrupt[0..written]).err != selena.GridOpenErr.BadVersion {
+        println("FAIL bad version accepted")
+        return false
+    }
+    corrupt[4] = buf[4]
+    // Tamper brick 0 maxVal to 0.0 (below its positive voxel) while keeping header CRC valid.
+    corrupt[g.brickMetaOffset + 4] = 0
+    corrupt[g.brickMetaOffset + 5] = 0
+    corrupt[g.brickMetaOffset + 6] = 0
+    corrupt[g.brickMetaOffset + 7] = 0
+    if selena.SparseGridOpen(corrupt[0..written]).err != selena.GridOpenErr.BadMajorant {
+        println("FAIL tampered brick majorant accepted")
+        return false
+    }
+    // Verify non-multiple-of-4 grid extent works cleanly.
+    var edgeDens: [960]f32
+    edgeDens[0] = 0.5f32
+    edgeDens[959] = 1.25f32
+    var edgeBuf: [16384]u8
+    let edgeBytes = match selena.BuildSparseGrid(edgeDens[..], 12, 10, 8, 0.5f32, selena.Vec3.{  }, edgeBuf[..]) {
+        Result.Ok(n) => n,
+        selena.GridBuildErr.BadExtent | selena.GridBuildErr.NegativeDensity | selena.GridBuildErr.NonFinite | selena.GridBuildErr.BufferFull | selena.GridBuildErr.TooManyBricks => {
+            println("FAIL edge-extent BuildSparseGrid")
+            return false
+        },
+    }
+    let edgeG = selena.SparseGridOpen(edgeBuf[0..edgeBytes])
+    if !edgeG.valid || edgeG.brickCount != 2 {
+        println("FAIL edge-extent open valid={} bricks={}", edgeG.valid, edgeG.brickCount)
+        return false
+    }
+    // RayDeltaTrack unbiased transmittance vs 4096-step Beer-Lambert quadrature.
+    if !checkRayTransmittance("core_z", &g, selena.Vec3.{ x: 0.0, y: -0.75, z: -5.0 }, selena.Vec3.{ z: 1.0 }, 0.0, 10.0, 0.5) {
+        return false
+    }
+    if !checkRayTransmittance("grazing_x", &g, selena.Vec3.{ x: -5.0, y: 0.25, z: 0.5 }, selena.Vec3.{ x: 1.0 }, 0.0, 10.0, 0.8) {
+        return false
+    }
+    if !checkRayTransmittance("diag", &g, selena.Vec3.{ x: -4.5, y: -4.5, z: -4.5 }, selena.Vec3.{ x: 1.0, y: 0.9, z: 1.1 }, 0.0, 10.0, 0.45) {
+        return false
+    }
+    if !checkRayTransmittance("vacuum_corner", &g, selena.Vec3.{ x: -3.9, y: 3.5, z: -5.0 }, selena.Vec3.{ z: 1.0 }, 0.0, 10.0, 1.0) {
+        return false
+    }
+    println("PASS sparse_grid: bricks={}/{} empty={}% bytes={} vs dense={} samples={}", activeBricks, totalBricks, emptyPct, written, denseBytes, checkedSamples)
+    return true
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    if !testMeshlets() {
+        return 1
+    }
+    if !testSparseGrid() {
+        return 2
+    }
+    println("ALL MESHLET & SPARSE GRID CHECKS PASSED")
+    return 0
+}
