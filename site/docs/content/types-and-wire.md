@@ -192,7 +192,7 @@ The compiler places the fields of an ordinary struct. Choose the layout yourself
 
 A field with an order in its type, such as `u32be`, reads and writes like any other number. The compiler swaps the bytes where it must.
 
-`kuda explain` prints the layout of every struct in a file:
+`kuda explain` prints the layout of every struct in a file, or in a package if you name its folder:
 
 ```sh
 kuda explain packet.kd

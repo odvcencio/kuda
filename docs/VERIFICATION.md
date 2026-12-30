@@ -8,6 +8,8 @@ This page is for people who want to know how far they can trust a Kuda program t
 | `kuda verify .` | The same, and every `verify` block is proved for all inputs. |
 | `kuda test .` | The `test` blocks passed for the values that they use. |
 
+The dot is the package in this folder. `kuda verify cart.kd` and `kuda test cart.kd` report on one file of it.
+
 A program that passes all three can still fail for a reason that you did not state. Indexes, divisions and `assert` are therefore also checked while the program runs. A failed check prints the file and line and ends the program with status 70.
 
 ## Prove a rule

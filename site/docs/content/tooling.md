@@ -12,7 +12,7 @@ kuda fmt main.kd
 kuda build -o app .
 ```
 
-The dot is the package in the folder where you are. You can also name one file. Arguments for your own program follow `--`, as in `kuda run . -- --port 8080`.
+The dot is the package in the folder where you are. You can also name one file. `kuda test`, `kuda verify` and `kuda explain` then read the other files of its package too, and report on the file that you named. The other commands read that file alone. Arguments for your own program follow `--`, as in `kuda run . -- --port 8080`.
 
 ## All commands
 
@@ -39,7 +39,7 @@ The dot is the package in the folder where you are. You can also name one file. 
 | Read and learn | |
 | --- | --- |
 | `kuda explain-error` | Say what an error code means: [Diagnostics](/docs/diagnostics) |
-| `kuda explain` | Show the permissions, the layouts and the costs of a file |
+| `kuda explain` | Show the permissions, the layouts and the costs of a file or a package |
 | `kuda api` | Search the reference |
 | `kuda idioms` | Print the style guide |
 | `kuda doc` | Print the documentation of a file: [Markdown and documentation](/docs/markdown-and-docs) |

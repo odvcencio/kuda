@@ -918,7 +918,7 @@ Phantom parameters are not units. `@unit("m/s")` on a constant gives it a dimens
 
 ### 5.2 Package and folder layout
 
-1. **One folder is one package.** Every `.kd` file in a folder has the same `pkg` line (`KD5005`). Files named `*_test.kd` belong to `kuda test` only.
+1. **One folder is one package.** Every `.kd` file in a folder has the same `pkg` line (`KD5005`). Files named `*_test.kd` belong to `kuda test` only. `kuda test`, `kuda verify` and `kuda explain` also take one file of a package: they read the package and report on that file.
 2. **`kuda.toml` marks the root of a project.** A command that gets a path inside a project looks for the nearest `kuda.toml` above it. A single file without a project builds on its own.
 3. **Imports are names, not file paths.**
 
