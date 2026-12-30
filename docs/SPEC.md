@@ -167,7 +167,7 @@ func_param   = [ name ":" ] [ "mut" ] type ;
 tuple_type   = "(" type "," type { "," type } ")" ;
 ```
 
-The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` and `var ( ... )` groups inside a function, `for (a, b) in ...`, `extern` functions, `mount`, and the test forms `unit`, `integration`, `e2e`, `table` and `property`. `rfork` and `bind` need Linux; see [section 4.2](#42-namespaces).
+The grammar also has forms that are not built yet: `module` as another word for `pkg`, `a.{x, y}` in an import path, `let ( ... )` and `var ( ... )` groups inside a function, `for (a, b) in ...`, `extern` functions, `mount`, and the test forms `unit`, `integration`, `e2e`, `table` and `property`. `rfork(1)` and `bind` need Linux. See [section 4.2](#42-namespaces).
 
 **Functions.** Parameters cannot be assigned to, except when they are marked `mut` (`KD3005`). A function has at most 32 parameters. The program starts in `func main()`. Its result is the exit status:
 
@@ -624,11 +624,32 @@ none < stat < ro, wo < rw < ctl
 
 **Other functions.** A function with a `uses` row, and every exported function, is a boundary. Its row must cover the rows of the functions that it calls in the package. A private function without a row passes its needs on to its callers.
 
-The compiler does not find every missing entry in these rows. It checks `net` calls and some `fs` and `proc` calls. It accepts, for example, `fs.open_ro`, `fs.unlink`, `clock.wall_ns` or `os.env` in a function whose row does not name them. The check of `main` is complete.
+Each native function with a `uses` row must also cover its own runtime calls. A function that calls `clock.wall_ns` needs `/clock:ro` even when `main` already lists it. A row for `/env/name` does not grant `/env:ro`. An operation that needs `/fs:rw` requires one entry with `rw` or `ctl` mode. Separate `ro` and `wo` entries do not cover it.
 
 **Manifest.** `[capabilities] allow` in `kuda.toml` limits the packages of the project and every package that the program imports (`KD4202`). An entry names a top path and a mode, such as `/fs:ro`. The list does not know folders: a row of `main` for a folder, such as `/fs/workspace:ro`, stops with `KD4202` in a project that has a list, also when the list names that folder.
 
 **Unsafe code.** A read through a raw pointer needs `/unsafe/raw:ro` (`KD4301`). `(&x) as *u8` views the bytes of a value; the [compiler manual](../kudac/standalone/README.md) has the rules.
+
+#### Capability scopes
+
+```kuda
+pkg main
+
+func answer() -> i32 { return 42 }
+
+func main() uses /proc/fork:ctl, /io/stdout:wo {
+    let n = os.isolate(CAP_NONE, answer)
+    rfork(CAP_IO_STDOUT) { println("{}", n) }
+}
+```
+
+`rfork(mask) { ... }` limits a block to a subset of the surrounding rights. Use a constant expression such as `CAP_CLOCK_RO | CAP_IO_STDOUT` or a `let` bound to one. The compiler checks calls through helpers and function values too. This form runs in the current process. Write `CAP_NONE` for an empty mask. A numeric flag such as `1` or `plan9.RFNAMEG` selects the [namespace form](#42-namespaces).
+
+On Linux, add `CAP_ISOLATE` to run the block in a child. The parent waits for it to finish and exits with status 71 on failure. An isolated block must finish normally. The compiler rejects `return`, `break`, `continue`, `fail` and `?` anywhere inside it. To return a value, use `os.isolate(mask, f)` with a function of type `func() -> i32`. It returns the function's result, a negative error or signal number, or `-(128 + status)` for a nonzero child exit. Reserve negative values for failures when you need to distinguish them.
+
+Both child forms require `/proc/fork:ctl`. With the scheduler, use `@budget(threads = 1)`. Tape recording and constant-time functions cannot create an isolated child. The child starts with a copy of the parent's memory. It closes inherited descriptors except the result pipe and permitted standard streams, then installs a Linux system call filter. Use `CAP_NONE`, `CAP_FS_RO`, `CAP_FS_RW`, `CAP_NET_RW`, or individual console, clock, random and environment rights. Read-only file access requires Landlock ABI 3. If setup fails, the child exits with status 71 before it runs user code.
+
+A `cap` schema describes entries and a `capability` declares verbs. The native compiler checks the path, mode, verbs and depth when delegating a local `Grant`. Revoking a local handle marks its local delegates inactive. Clunking closes one handle. These checks track local metadata only. Copies outside the local delegation tree have no shared revocation state. Runtime operations still require their normal `uses` rights, and native verb dispatch is unavailable (`KD4210`).
 
 ### 4.2 Namespaces
 
@@ -660,7 +681,7 @@ The shell writes the file `work/tmp/note`. The real `/tmp` does not change, and 
 
 `mount(server, "/path", flags)` puts a server at a path. `cap Name at "/path" { file "data": rw u64, }` describes the files of a server, and `capability Name { ... }` its methods.
 
-The native build has none of these three yet. A `cap` declaration compiles, but the functions that open its files do not exist. Only the build of a single file for Linux has them; see [`NATIVE.md`](NATIVE.md). `kuda verify` runs a `verify` block with `rfork`, `mount` and simulated files and clocks; the [compiler manual](../kudac/standalone/README.md) describes that model.
+Native programs support `cap` and `capability` as described under [capability scopes](#capability-scopes). `mount` remains available in the simulation model. `kuda verify` runs a `verify` block with `rfork`, `mount` and simulated files and clocks; the [compiler manual](../kudac/standalone/README.md) describes that model.
 
 To limit a finished program, build it with `--seal` and start it with `kuda cell-run`. `--seal` writes the list of allowed system calls into the program, and the Linux kernel stops any other call. The manual describes both, with their limits.
 

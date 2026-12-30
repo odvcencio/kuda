@@ -1903,6 +1903,20 @@ m.kd:2:65: slice_bounds COUNTEREXAMPLE at byte 73
 
 It tries empty slices for loads and stores, and checks fixed arrays, literal offsets, and masks and indices that are written as literals. A computed index or mask still has its check at run time. A vector call that can fail this check counts for `@no_panic` (`KD3204`). In a `@constant_time` function, use fixed offsets and masks that do not depend on a secret.
 
+## Sign and verify a sealed program
+
+```sh
+kuda mod keygen --out release.key
+kuda build --seal=strict --sign-key=release.key -o hello examples/hello_cell.kd
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" ./hello
+```
+
+Keep `release.key` private. Give the verifier the 3904 hexadecimal digits of the ML-DSA-65 public key through a trusted channel. Set `TRUSTED_PUBLIC_KEY` to that value. `--require-signed` requires `--pubkey`, and refuses an unsigned program, a different signer or a change to the signed manifest or loaded program image.
+
+Without a pinned key, `verify-receipt` can report the manifest of an unsigned program or check a signed program against its own embedded key. Neither identifies a trusted signer. Use `--json` for machine-readable results. Add `--require-ct` or `--require-rt` to require at least one verified constant-time or real-time function respectively. These fields count annotated functions only. The `max_stack_bytes` estimate covers the measured call graph. A recursive graph reports `"unbounded"`.
+
+`--seal=strict` also removes network and process calls that the program lacks permission to use. It keeps the calls needed by scheduler workers and declared forks. A Linux child created with [`os.isolate`](../../docs/SPEC.md#capability-scopes) inherits the parent seal and adds its own limits.
+
 ## Seal a program
 
 `kuda build --seal` makes a Linux program that can make only the system calls that it needs. The kernel kills the program if it makes any other call. You write no policy: the compiler emits every system call itself, so it knows the list.
@@ -2088,7 +2102,7 @@ cell-run: ./report holds no seal, so its permissions are not known: build it wit
 
 If an earlier version of the compiler sealed the program, build it again.
 
-**The record is not a signature.** A person who can write the program file can also write another record into it. Run only programs that you or someone you trust built.
+`cell-run` checks an embedded signature when one is present. It also accepts unsigned programs. Check the [release signature](#sign-and-verify-a-sealed-program) with `--require-signed` and a trusted public key before running a program from another source.
 
 ### Statuses
 

@@ -4036,7 +4036,7 @@ func webBuildCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdin:ro, /
     return 0
 }
 
-// --- kuda verify-receipt [--json] <binary> ---
+// --- kuda verify-receipt [--pubkey <hex>] [--require-signed] [--require-ct] [--require-rt] [--json] <binary> ---
 func sealExtractObject(text: str, key: str) -> str {
     let n = key.len
     if text.len < n {
@@ -4090,11 +4090,50 @@ func sealExtractObject(text: str, key: str) -> str {
     return ""
 }
 
-func sealHasUse(mainUses: str, want: str) -> bool {
-    return str.contains(mainUses, want)
+func sealFindKeyValue(obj: str, key: str) -> usize {
+    let n = key.len
+    if obj.len < n {
+        return obj.len
+    }
+    let lim = obj.len - n + 1
+    for i in 0..lim {
+        var ok = true
+        for j in 0..n {
+            if obj[i + j] != key[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            var p = i + n
+            while p < obj.len && (obj[p] == 32u8 || obj[p] == 9u8) {
+                p += 1
+            }
+            return p
+        }
+    }
+    return obj.len
 }
 
-func sealReceiptError(name: str, asJson: bool, msg: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+func sealExtractUsize(obj: str, key: str) -> usize {
+    var p = sealFindKeyValue(obj, key)
+    if p >= obj.len || obj[p] < ByteZero || obj[p] > ByteNine {
+        return 0
+    }
+    var v: usize = 0
+    while p < obj.len && obj[p] >= ByteZero && obj[p] <= ByteNine {
+        v = v * 10 + ((obj[p] - ByteZero) as usize)
+        p += 1
+    }
+    return v
+}
+
+func sealExtractBool(obj: str, key: str) -> bool {
+    let p = sealFindKeyValue(obj, key)
+    return p + 4 <= obj.len && str.slice(obj, p, p + 4) == "true"
+}
+
+func sealReceiptFail(name: str, asJson: bool, msg: str, code: i32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     if asJson {
         print("{\"valid\":false,\"binary\":")
         tl_print_json_str(name)
@@ -4104,23 +4143,47 @@ func sealReceiptError(name: str, asJson: bool, msg: str) -> i32 uses /io/stdout:
     } else {
         eprintln("kuda verify-receipt: {}: {}", name, msg)
     }
-    return 2
+    return code
 }
 
-// `kuda verify-receipt [--json] <binary>`: offline verification of .kuda.seal
-// ELF receipts for both linux/amd64 and linux/arm64 binaries.
+func sealReceiptError(name: str, asJson: bool, msg: str) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    return sealReceiptFail(name, asJson, msg, 2)
+}
+
+// `kuda verify-receipt [--pubkey <hex>] [--require-signed] [--require-ct]
+// [--require-rt] [--json] <binary>`: offline verification of .kuda.seal ELF
+// receipts (digest, optional ML-DSA-65 signature, and verification proofs) for
+// both linux/amd64 and linux/arm64 binaries.
 func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var asJson = false
+    var requireSigned = false
+    var requireCt = false
+    var requireRt = false
+    var pubkeyArg = ""
     var name = ""
-    for i in 2..os.argc() {
-        let a = os.argv(i)
+    var argIdx: usize = 2
+    while argIdx < os.argc() {
+        let a = os.argv(argIdx)
         if a == "--json" {
             asJson = true
+        } else if a == "--require-signed" {
+            requireSigned = true
+        } else if a == "--require-ct" {
+            requireCt = true
+        } else if a == "--require-rt" {
+            requireRt = true
+        } else if a == "--pubkey" {
+            argIdx += 1
+            if argIdx >= os.argc() || os.argv(argIdx) == "" {
+                return usageOf(cmd)
+            }
+            pubkeyArg = os.argv(argIdx)
         } else if a == "" || a.starts_with("-") || name != "" {
             return usageOf(cmd)
         } else {
             name = a
         }
+        argIdx += 1
     }
     if name == "" {
         return usageOf(cmd)
@@ -4145,12 +4208,59 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
         return sealReceiptError(name, asJson, "malformed .kuda.seal manifest header")
     }
     var expectedHash: [8]u32
-    if !readSealHash(record, expectedHash) {
-        return sealReceiptError(name, asJson, "missing or malformed seal_sha256 digest")
+    var bodyLen: usize = 0
+    if !readSealHash(record, expectedHash, &mut bodyLen) {
+        return sealReceiptFail(name, asJson, "missing or malformed seal_sha256 digest", 1)
     }
-    let bodyLen = record.len - (SealHashPrefix.len + 64 + SealHashSuffix.len)
     if !verifySealDigest(fd, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
-        return sealReceiptError(name, asJson, "tampered binary or receipt digest mismatch")
+        return sealReceiptFail(name, asJson, "tampered binary or receipt digest mismatch", 1)
+    }
+    let hexAt = bodyLen + SealHashPrefix.len
+    let shaHex = str.slice(record, hexAt, hexAt + 64)
+    let unsignedTailEnd = hexAt + 64 + SealHashSuffix.len
+    let isSigned = record.len > unsignedTailEnd
+    var sigAlg = ""
+    var signerPkHex = ""
+    var sigValid = false
+    if isSigned {
+        if requireSigned && pubkeyArg == "" {
+            return sealReceiptFail(name, asJson, "--require-signed needs a trusted --pubkey", 1)
+        }
+        let algAt = hexAt + 64
+        let pkAt = algAt + SealSigAlgPrefix.len
+        let sigAt = pkAt + ModHexPkLen + SealSigPkToSig.len
+        sigAlg = "ML-DSA-65"
+        signerPkHex = str.slice(record, pkAt, pkAt + ModHexPkLen)
+        let sigHex = str.slice(record, sigAt, sigAt + ModHexSigLen)
+        let sigErr = sealVerifySignature(shaHex, signerPkHex, sigHex, pubkeyArg)
+        if sigErr != "" {
+            return sealReceiptFail(name, asJson, sigErr, 1)
+        }
+        sigValid = true
+    } else {
+        if requireSigned {
+            return sealReceiptFail(name, asJson, "receipt is not signed (--require-signed)", 1)
+        }
+        if pubkeyArg != "" {
+            return sealReceiptFail(name, asJson, "receipt is not signed (--pubkey)", 1)
+        }
+    }
+    let rawVerif = sealExtractObject(record, "\"verification\": ")
+    var ctFuncs: usize = 0
+    var ctVerified = false
+    var rtFuncs: usize = 0
+    var rtVerified = false
+    if rawVerif != "" {
+        ctFuncs = sealExtractUsize(rawVerif, "\"constant_time_funcs\":")
+        ctVerified = sealExtractBool(rawVerif, "\"constant_time_verified\":")
+        rtFuncs = sealExtractUsize(rawVerif, "\"realtime_funcs\":")
+        rtVerified = sealExtractBool(rawVerif, "\"realtime_verified\":")
+    }
+    if requireCt && (ctFuncs == 0 || !ctVerified) {
+        return sealReceiptFail(name, asJson, "receipt has no verified @constant_time functions (--require-ct)", 1)
+    }
+    if requireRt && (rtFuncs == 0 || !rtVerified) {
+        return sealReceiptFail(name, asJson, "receipt has no verified @realtime functions (--require-rt)", 1)
     }
     var platform = "linux/amd64"
     var headLen = SealHead.len
@@ -4171,16 +4281,21 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
         mode = "strict"
     }
     var fileWrites = "not restricted"
-    if str.contains(record, "\"file_writes\": \"denied\"") {
+    if str.contains(record, "\"file_writes\": \"scoped\"") {
+        fileWrites = "scoped"
+    } else if str.contains(record, "\"file_writes\": \"denied\"") {
         fileWrites = "denied"
     }
-    let hexAt = bodyLen + SealHashPrefix.len
-    let shaHex = str.slice(record, hexAt, hexAt + 64)
     let rawCaps = sealExtractObject(record, "\"capabilities\": ")
-    let hasProc = sealHasUse(mainUsesJson, "\"/proc:exec\"") || sealHasUse(mainUsesJson, "\"/proc:ctl\"")
-    let hasClock = sealHasUse(mainUsesJson, "\"/clock:ro\"") || sealHasUse(mainUsesJson, "\"/clock:rw\"") || sealHasUse(mainUsesJson, "\"/clock:ctl\"")
-    let hasStdout = sealHasUse(mainUsesJson, "\"/io/stdout:wo\"") || sealHasUse(mainUsesJson, "\"/io/stdout:rw\"") || sealHasUse(mainUsesJson, "\"/io/stdout:ctl\"")
-    let hasStderr = sealHasUse(mainUsesJson, "\"/io/stderr:wo\"") || sealHasUse(mainUsesJson, "\"/io/stderr:rw\"") || sealHasUse(mainUsesJson, "\"/io/stderr:ctl\"")
+    let hasProc = (allowed.mask & CapProcExec) != 0
+    let hasClock = (allowed.mask & CapClockRo) != 0
+    let hasStdout = (allowed.mask & CapIoStdout) != 0
+    let hasStderr = (allowed.mask & CapIoStderr) != 0
+    let verifJson = if rawVerif != "" {
+        rawVerif
+    } else {
+        "{\"constant_time_funcs\":0,\"constant_time_verified\":false,\"realtime_funcs\":0,\"realtime_verified\":false,\"max_stack_bytes\":0,\"mir_coverage\":\"\"}"
+    }
     if asJson {
         print("{\"valid\":true,\"binary\":")
         tl_print_json_str(name)
@@ -4197,6 +4312,11 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
         } else {
             print("{\"fs_read\":{},\"fs_write\":{},\"net\":{},\"proc_exec\":{},\"env\":{},\"clock\":{},\"io_stdin\":{},\"io_stdout\":{},\"io_stderr\":{},\"auto_denied\":[]}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
         }
+        print(",\"verification\":{}", verifJson)
+        print(",\"signed\":{},\"sig_valid\":{},\"signature_alg\":", isSigned, sigValid)
+        tl_print_json_str(sigAlg)
+        print(",\"signer_pubkey\":")
+        tl_print_json_str(signerPkHex)
         print(",\"seal_sha256\":")
         tl_print_json_str(shaHex)
         println("}")
@@ -4214,6 +4334,11 @@ func verifyReceiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/std
     } else {
         println("capabilities: fs_read={} fs_write={} net={} proc_exec={} env={} clock={} io_stdin={} io_stdout={} io_stderr={}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
     }
+    println("verification: {}", verifJson)
+    println("signed: {}", isSigned)
+    println("sig_valid: {}", sigValid)
+    println("signature_alg: {}", sigAlg)
+    println("signer_pubkey: {}", signerPkHex)
     println("seal_sha256: {}", shaHex)
     return 0
 }

@@ -1,0 +1,1465 @@
+pkg main
+
+// Native Plan 9 capability runtime: CAP_* bitmasks, scoped rfork attenuation,
+// first-class cap schemas (KD7004), capability interfaces (7-verb model),
+// and 16-byte stack Grant<Schema, Iface> values (0 B .bss, zero heap alloc).
+const (
+    CapModeNone: u8 = 0
+    CapModeStat: u8 = 1
+    CapModeRo: u8 = 2
+    CapModeWo: u8 = 4
+    CapModeRw: u8 = 6
+    CapModeExec: u8 = 8
+    CapModeCtl: u8 = 15
+    CapVerbRead: u8 = 1
+    CapVerbWrite: u8 = 2
+    CapVerbCtl: u8 = 4
+    CapVerbStat: u8 = 8
+    CapVerbWatch: u8 = 16
+    CapVerbClunk: u8 = 32
+    CapVerbOpen: u8 = 64
+    CapVerbWalk: u8 = 128
+    // 16-byte stack Grant<Schema, Iface> layout:
+    //   word 0 (offset +0):
+    //     bits  0..3  : mode (1=stat, 2=ro, 4=wo, 6=rw, 8=exec, 15=ctl)
+    //     bits  4..11 : verbs bitmask
+    //     bit   12    : ACTIVE (0x1000)
+    //     bit   13    : REVOKED (0x2000)
+    //     bit   14    : CLUNKED (0x4000)
+    //     bits 16..19 : delegation depth (0..8)
+    //     bits 20..31 : schema_id (1-based)
+    //     bits 32..43 : iface_id (1-based)
+    //     bits 44..51 : entry_idx (0..15)
+    //   word 1 (offset +8):
+    //     64-bit non-zero qid/stat path hash of "<mount>/<entry>"
+    CapGrantModeMask: u64 = 15
+    CapGrantVerbShift: u64 = 4
+    CapGrantActive: u64 = 4096
+    CapGrantRevoked: u64 = 8192
+    CapGrantClunked: u64 = 16384
+    CapGrantDepthShift: u64 = 16
+    CapGrantSchemaShift: u64 = 20
+    CapGrantIfaceShift: u64 = 32
+    CapGrantEntryShift: u64 = 44
+    CapGrantMaxDepth: u8 = 8
+    CapLifeUnknown: u8 = 0
+    CapLifeActive: u8 = 1
+    CapLifeRevoked: u8 = 2
+    CapLifeClunked: u8 = 3
+    CapMaxMountSegments: usize = 3
+    CapMaxSchemaEntries: usize = 16
+)
+
+struct CapEntryRec {
+    nameTok: usize,
+    name: str,
+    mode: u8,
+    isDir: bool,
+}
+
+struct CapSchemaRec {
+    ns: usize,
+    nameTok: usize,
+    name: str,
+    mountTok: usize,
+    mountPath: str,
+    firstEntry: usize,
+    entryCount: usize,
+}
+
+struct CapIfaceRec {
+    ns: usize,
+    nameTok: usize,
+    name: str,
+    verbs: u8,
+}
+
+struct CapPendingBindRec {
+    ns: usize,
+    attrStart: usize,
+    implTok: usize,
+    ifaceTok: usize,
+    schemaTok: usize,
+    ifaceName: str,
+    schemaName: str,
+}
+
+struct CapBindRec {
+    schemaId: usize,
+    ifaceId: usize,
+    entryIdx: usize,
+    mode: u8,
+    verbs: u8,
+    mountPath: str,
+    entryName: str,
+    qid: u64,
+}
+
+var capSchemas: [128]CapSchemaRec
+
+var capSchemaCount: usize
+
+var capEntries: [2048]CapEntryRec
+
+var capEntryCount: usize
+
+var capIfaces: [128]CapIfaceRec
+
+var capIfaceCount: usize
+
+var capPendingBinds: [256]CapPendingBindRec
+
+var capPendingBindCount: usize
+
+var capBinds: [256]CapBindRec
+
+var capBindCount: usize
+
+var capGrantLife: [8192]u8
+
+var capGrantBind: [8192]usize
+
+var capGrantDepth: [8192]u8
+
+// Only local Grant bindings participate in the delegation tree. Their
+// parent always precedes them, even when a nested block reuses slots.
+var capGrantParent: [8192]usize
+
+var lastOpenedParent: usize
+
+var capLocalMaskVal: [8192]u64
+
+var capLocalMaskOk: [8192]bool
+
+var lastOpenedBind: usize
+
+var lastOpenedDepth: u8
+
+var capConstFound: bool
+
+var capMaskEvalOk: bool
+
+// --- CAP_* built-in mask constants matching authority.kd ---
+func capConstValue(name: str) -> u64 {
+    capConstFound = false
+    if !name.starts_with("CAP_") || lookup(namespace, name) != 0 {
+        return 0
+    }
+    capConstFound = true
+    if name == "CAP_NONE" {
+        return 0
+    }
+    if name == "CAP_FS_STAT" {
+        return CapFsStat
+    }
+    if name == "CAP_FS_RO" {
+        return CapFsRo
+    }
+    if name == "CAP_FS_WO" {
+        return CapFsWo
+    }
+    if name == "CAP_FS_RW" {
+        return CapFsRw
+    }
+    if name == "CAP_FS_EXEC" {
+        return CapFsExec
+    }
+    if name == "CAP_FS_CTL" {
+        return CapFsStat | CapFsRw | CapFsExec
+    }
+    if name == "CAP_NET_POLL" {
+        return CapNetPoll
+    }
+    if name == "CAP_NET_RO" {
+        return netGrantMask("", "ro")
+    }
+    if name == "CAP_NET_WO" {
+        return netGrantMask("", "wo")
+    }
+    if name == "CAP_NET_RW" {
+        return netGrantMask("", "rw")
+    }
+    if name == "CAP_NET_TCP_STAT" {
+        return CapNetTcpStat
+    }
+    if name == "CAP_NET_TCP_RO" {
+        return CapNetTcpRo
+    }
+    if name == "CAP_NET_TCP_WO" {
+        return CapNetTcpWo
+    }
+    if name == "CAP_NET_TCP_OPEN" {
+        return CapNetTcpOpen
+    }
+    if name == "CAP_NET_TCP_RW" {
+        return netGrantMask("tcp", "rw")
+    }
+    if name == "CAP_NET_UDP_STAT" {
+        return CapNetUdpStat
+    }
+    if name == "CAP_NET_UDP_RO" {
+        return CapNetUdpRo
+    }
+    if name == "CAP_NET_UDP_WO" {
+        return CapNetUdpWo
+    }
+    if name == "CAP_NET_UDP_OPEN" {
+        return CapNetUdpOpen
+    }
+    if name == "CAP_NET_UDP_RW" {
+        return netGrantMask("udp", "rw")
+    }
+    if name == "CAP_PROC_EXEC" {
+        return CapProcExec
+    }
+    if name == "CAP_PROC_NS" {
+        return CapProcNs
+    }
+    if name == "CAP_FACTOTUM_RW" {
+        return CapFactotumRw
+    }
+    if name == "CAP_FACTOTUM_CTL" {
+        return CapFactotumCtl
+    }
+    if name == "CAP_PROC_FORK" {
+        return CapProcFork
+    }
+    if name == "CAP_CLOCK_RO" {
+        return CapClockRo
+    }
+    if name == "CAP_ENV_RO" {
+        return CapEnvRo
+    }
+    if name == "CAP_IO_STDIN" {
+        return CapIoStdin
+    }
+    if name == "CAP_IO_STDOUT" {
+        return CapIoStdout
+    }
+    if name == "CAP_IO_STDERR" {
+        return CapIoStderr
+    }
+    if name == "CAP_RAND_RO" {
+        return CapRandRo
+    }
+    if name == "CAP_AUDIO_RW" {
+        return CapAudioRw
+    }
+    if name == "CAP_WINDOW_RW" {
+        return CapWindowRw
+    }
+    if name == "CAP_GPU_RW" {
+        return CapGpuRw
+    }
+    if name == "CAP_ISOLATE" {
+        return CapIsolate
+    }
+    capConstFound = false
+    return 0
+}
+
+// --- Compile-time constant evaluator for rfork(mask) ---
+func capEvalAtom(allowLocal: bool) -> u64 {
+    if !capMaskEvalOk {
+        return 0
+    }
+    if takeSym(SymLParen) {
+        let v = capEvalOr(allowLocal)
+        if !takeSym(SymRParen) {
+            capMaskEvalOk = false
+            return 0
+        }
+        return v
+    }
+    if takeSym(SymTilde) {
+        return ~capEvalAtom(allowLocal)
+    }
+    if takeSym(SymPlus) {
+        return capEvalAtom(allowLocal)
+    }
+    if takeSym(SymMinus) {
+        return 0 - capEvalAtom(allowLocal)
+    }
+    if tokens[pos].kind == 2 {
+        let v = number(word()) as u64
+        pos += 1
+        return v
+    }
+    if tokens[pos].kind == 1 {
+        let at = pos
+        let name = ident()
+        if allowLocal && !isSym(SymDot) {
+            let lid = localIDTok(at)
+            if lid != 0 {
+                if capLocalMaskOk[lid] {
+                    return capLocalMaskVal[lid]
+                }
+                capMaskEvalOk = false
+                return 0
+            }
+        }
+        let cm = capConstValue(name)
+        if capConstFound && !isSym(SymDot) {
+            return cm
+        }
+        let d = qualifiedTok(namespace, at)
+        if d != 0 && decls[d].kind == Constant && decls[d].initial != 0 {
+            return initializer(d) as u64
+        }
+        capMaskEvalOk = false
+        return 0
+    }
+    capMaskEvalOk = false
+    return 0
+}
+
+func capEvalShift(allowLocal: bool) -> u64 {
+    var v = capEvalAtom(allowLocal)
+    while capMaskEvalOk {
+        if takeSym(SymShl) {
+            v = v << capEvalAtom(allowLocal)
+        } else if takeSym(SymShr) {
+            v = v >> capEvalAtom(allowLocal)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+func capEvalAnd(allowLocal: bool) -> u64 {
+    var v = capEvalShift(allowLocal)
+    while capMaskEvalOk && takeSym(SymAmp) {
+        v &= capEvalShift(allowLocal)
+    }
+    return v
+}
+
+func capEvalXor(allowLocal: bool) -> u64 {
+    var v = capEvalAnd(allowLocal)
+    while capMaskEvalOk && takeSym(SymCaret) {
+        v ^= capEvalAnd(allowLocal)
+    }
+    return v
+}
+
+func capEvalOr(allowLocal: bool) -> u64 {
+    var v = capEvalXor(allowLocal)
+    while capMaskEvalOk && takeSym(SymPipe) {
+        v |= capEvalXor(allowLocal)
+    }
+    return v
+}
+
+func recordCapLocalMask(id: usize, from: usize, to: usize) {
+    if id == 0 || id >= capLocalMaskOk.len {
+        return
+    }
+    capLocalMaskOk[id] = false
+    capLocalMaskVal[id] = 0
+    if from == 0 || to <= from {
+        return
+    }
+    let saved = pos
+    pos = from
+    capMaskEvalOk = true
+    let val = capEvalOr(true)
+    if capMaskEvalOk && pos == to {
+        capLocalMaskOk[id] = true
+        capLocalMaskVal[id] = val
+    }
+    pos = saved
+}
+
+// Enforce monotonic attenuation of a capability mask (with CAP_ISOLATE excluded)
+// against the enclosing scope, main uses, and current function uses.
+func checkCapAttenuation(mask: u64, maskAt: usize, label: str) {
+    if capScopeDepth > 0 {
+        let scopeMask = currentCapScope()
+        if (mask & ~scopeMask) != 0 {
+            errorAt(maskAt, join("KD4201 ", label, join(" escalation: scope denies ", capMaskText(mask & ~scopeMask), "")))
+        }
+    }
+    if !testing && !wholePackage && !wholeLibrary {
+        let mainMask = declCapMask(lookup(root, "main"))
+        if (mask & ~mainMask) != 0 {
+            errorAt(maskAt, join("KD4201 ", label, join(" escalation: main lacks ", capMaskText(mask & ~mainMask), " in uses")))
+        }
+        if currentFn != 0 && !hiddenRoutine(currentFn) {
+            let curDecl = funcs[currentFn].decl
+            if declHasUses(curDecl) {
+                let fnMask = declCapMask(curDecl)
+                if (mask & ~fnMask) != 0 {
+                    errorAt(maskAt, join("KD4201 ", label, join(" escalation: function lacks ", capMaskText(mask & ~fnMask), " in uses")))
+                }
+            }
+        }
+    }
+}
+
+func emitRforkIsolate(mask: u64) {
+    let enterFn = routine(systemNS, "isolateEnter")
+    let waitFn = routine(systemNS, "isolateWait")
+    let finishFn = routine(systemNS, "isolateFinish")
+    let pidSlot = slot(8)
+    let waitSlot = slot(8)
+    let maskArgs: [1]Argument = [Argument.{ ty: U64, kept: true, op: constant(mask as usize) }]
+    let er = emitCall(enterFn, maskArgs, 0)
+    loadValue(er)
+    save(pidSlot)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let notChild = jump(5)
+    body()
+    if reached() {
+        let zeroArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: constant(0) }]
+        let _fr = emitCall(finishFn, zeroArgs, 0)
+        drop()
+    }
+    here(notChild)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let forkErr = jump(12)
+    let pidArgs: [1]Argument = [Argument.{ ty: I64, kept: true, op: loaded(inFrame(pidSlot), I64) }]
+    let wr = emitCall(waitFn, pidArgs, 0)
+    loadValue(wr)
+    save(waitSlot)
+    compareNumber(inFrame(waitSlot), 0, 4)
+    let ok = jump(4)
+    here(forkErr)
+    let failArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: constant(71) }]
+    let _ff = emitCall(finishFn, failArgs, 0)
+    drop()
+    here(ok)
+}
+
+func emitDirectZeroI32Call(fnSlot: usize) {
+    drop()
+    if arm64 {
+        loadWord(ArmPlace, inFrame(fnSlot))
+        arm(0xd63f0200) // blr x16
+    } else if taping {
+        loadWord(0, inFrame(fnSlot))
+        byte(232)
+        int32(throughPC - pc - 4)
+    } else {
+        loadWord(0, inFrame(fnSlot))
+        raw(b"\xff\xd0") // call rax
+    }
+    noteCall()
+}
+
+func checkIsolation(mask: u64, at: usize) {
+    if windows || darwin {
+        errorAt(at, "KD4201 process isolation requires Linux")
+    }
+    if currentFn != 0 && constantTimeAt(funcs[currentFn].decl) != 0 {
+        errorAt(at, "KD4401 process isolation in a constant-time function")
+    }
+    checkOperation("proc", "fork")
+    let network = netGrantMask("", "rw")
+    let supported = CapFsRw | CapClockRo | CapRandRo | CapIoStdin | CapIoStdout | CapIoStderr | CapEnvRo | network
+    if (mask & ~supported) != 0 || ((mask & CapFsWo) != 0 && (mask & CapFsRw) != CapFsRw) || ((mask & network) != 0 && (mask & network) != network) {
+        errorAt(at, "KD4201 unsupported isolation mask: use CAP_FS_RO, CAP_FS_RW, CAP_NET_RW or individual clock, random, environment and console rights")
+    }
+}
+
+func checkIsolatedBody(open: usize) {
+    if tokenSym[open] != SymLBrace {
+        errorAt(open, "expected an isolated block")
+    }
+    for i in open + 1..tokens[open].mate {
+        let sym = tokenSym[i]
+        if sym == SymReturn || sym == SymFail || sym == SymBreak || sym == SymContinue || sym == SymQuestion {
+            errorAt(i, "KD4201 an isolated block must finish in the child, without return, break, continue, fail or ?")
+        }
+    }
+}
+
+func emitOsIsolate() -> usize {
+    let callAt = pos - 1
+    needSym(SymLParen)
+    let maskAt = pos
+    capMaskEvalOk = true
+    let rawMask = capEvalOr(true)
+    if !capMaskEvalOk || !isSym(SymComma) {
+        errorAt(maskAt, "KD4201 os.isolate mask must be a constant capability mask expression")
+    }
+    let mask = rawMask & ~CapIsolate
+    checkCapAttenuation(mask, maskAt, "os.isolate")
+    checkIsolation(mask, maskAt)
+    needSym(SymComma)
+    let fnAt = pos
+    var isDirect = false
+    var directFn: usize = 0
+    if tokens[fnAt].kind == 1 && localIDTok(fnAt) == 0 {
+        let saved = pos
+        pos += 1
+        let d = qualifiedTok(namespace, fnAt)
+        if d != 0 && decls[d].kind == Function && (isSym(SymRParen) || isSym(SymComma)) {
+            if decls[d].ns == systemNS || decls[d].ns == netNS || decls[d].body == 0 {
+                errorAt(fnAt, "KD2015 os.isolate cannot invoke a built-in function")
+            }
+            if isGeneric(d) {
+                errorAt(fnAt, "KD2015 os.isolate cannot invoke a generic function")
+            }
+            let f = instance(d, noTypes)
+            if funcs[f].args != 0 || funcs[f].result != I32 {
+                errorAt(fnAt, "KD2015 os.isolate expects a function of type func() -> i32")
+            }
+            directFn = f
+            isDirect = true
+        } else {
+            pos = saved
+        }
+    }
+    let fnSlot = slot(8)
+    if isDirect {
+        checkScopedRow(rowOfRoutine(directFn), fnAt, mask)
+        noteScopedCall(directFn, fnAt, mask)
+        takeAddress(directFn)
+        save(fnSlot)
+    } else {
+        var noneParts: [1]usize
+        let wantTy = callableType(noneParts[0..0], I32, 0)
+        let ft = value(wantTy)
+        if !callable(ft) || signatures[signatureOf(ft)].count != 0 || signatures[signatureOf(ft)].result != I32 {
+            errorAt(fnAt, "KD2015 os.isolate expects a function of type func() -> i32")
+        }
+        checkScopedRow(signatures[signatureOf(ft)].row, fnAt, mask)
+        save(fnSlot)
+        noteValued()
+        indirectCall[currentFn] = true
+        indirectCall[stubFn] = true
+    }
+    takeSym(SymComma)
+    needSym(SymRParen)
+    let pipeOpenFn = routine(systemNS, "isolatePipeOpen")
+    let pipeWriteFn = routine(systemNS, "isolatePipeWriteI32")
+    let pipeReadFn = routine(systemNS, "isolatePipeReadI32")
+    let closeFn = routine(systemNS, "isolateClose")
+    let enterFn = routine(systemNS, "isolateEnterPipe")
+    let waitFn = routine(systemNS, "isolateWait")
+    let finishFn = routine(systemNS, "isolateFinish")
+    let fdsSlot = slot(8)
+    let pidSlot = slot(8)
+    let waitSlot = slot(8)
+    let resSlot = slot(8)
+    let valSlot = slot(8)
+    let pipeReady = slot(funcs[pipeOpenFn].size)
+    let fdsParam = formal[funcs[pipeOpenFn].firstArg]
+    // fds slice descriptor { ptr = &fdsSlot, len = 2 } stored straight into pipeOpen's arg block.
+    addr(fdsSlot)
+    save(pipeReady - fdsParam.offset)
+    imm(2)
+    save(pipeReady - fdsParam.offset - 8)
+    let _p = callAt
+    let pipeArgs: [1]Argument = [Argument.{ ty: sliceType(I32, true), stored: true }]
+    let pr = emitCall(pipeOpenFn, pipeArgs, pipeReady)
+    loadValue(pr)
+    save(resSlot)
+    compareNumber(inFrame(resSlot), 0, 4)
+    let pipeFail = jump(12)
+    let maskArgs: [2]Argument = [Argument.{ ty: U64, kept: true, op: constant(mask as usize) }, Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }]
+    let er = emitCall(enterFn, maskArgs, 0)
+    loadValue(er)
+    save(pidSlot)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let notChild = jump(5)
+    // Child path
+    let rfdArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let _c0 = emitCall(closeFn, rfdArgs, 0)
+    emitDirectZeroI32Call(fnSlot)
+    save(valSlot)
+    let wArgs: [2]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }, Argument.{ ty: I32, kept: true, op: loaded(inFrame(valSlot), I32) }]
+    let _wr = emitCall(pipeWriteFn, wArgs, 0)
+    let zArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: constant(0) }]
+    let _fi = emitCall(finishFn, zArgs, 0)
+    drop()
+    // Parent or fork error
+    here(notChild)
+    compareNumber(inFrame(pidSlot), 0, 8)
+    let forkErr = jump(12)
+    // Parent path
+    let cwArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }]
+    let _c1 = emitCall(closeFn, cwArgs, 0)
+    let pidArgs: [1]Argument = [Argument.{ ty: I64, kept: true, op: loaded(inFrame(pidSlot), I64) }]
+    let wt = emitCall(waitFn, pidArgs, 0)
+    loadValue(wt)
+    save(waitSlot)
+    compareNumber(inFrame(waitSlot), 0, 4)
+    let childBad = jump(5)
+    // Child exited 0: read i32 from pipe
+    let rdArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let rv = emitCall(pipeReadFn, rdArgs, 0)
+    loadValue(rv)
+    save(resSlot)
+    let doneRead = jump(0)
+    // Child failed or killed by signal
+    here(childBad)
+    let crArgs: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let _c2 = emitCall(closeFn, crArgs, 0)
+    compareNumber(inFrame(waitSlot), 0, 4)
+    let killed = jump(12)
+    // Positive exit code -> -(128 + code)
+    drop()
+    load(0, inFrame(waitSlot), I32)
+    arith(0, 0, constant(128), true)
+    if arm64 {
+        arm(0x4b0003e0) // neg w0, w0
+    } else {
+        raw(b"\xf7\xd8") // neg eax
+    }
+    save(resSlot)
+    let doneExit = jump(0)
+    here(killed)
+    load(0, inFrame(waitSlot), I32)
+    save(resSlot)
+    let doneSig = jump(0)
+    // Fork error
+    here(forkErr)
+    let fe0Args: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot), I32) }]
+    let _fc0 = emitCall(closeFn, fe0Args, 0)
+    let fe1Args: [1]Argument = [Argument.{ ty: I32, kept: true, op: loaded(inFrame(fdsSlot - 4), I32) }]
+    let _fc1 = emitCall(closeFn, fe1Args, 0)
+    load(0, inFrame(pidSlot), I32)
+    save(resSlot)
+    here(pipeFail)
+    here(doneRead)
+    here(doneExit)
+    here(doneSig)
+    drop()
+    load(0, inFrame(resSlot), I32)
+    place = false
+    return I32
+}
+
+// --- Native scoped rfork(mask) { body } ---
+func rforkStmt() {
+    pos += 1
+    let open = pos
+    needSym(SymLParen)
+    let maskAt = pos
+    let end = tokens[open].mate
+    capMaskEvalOk = true
+    let rawMask = capEvalOr(true)
+    if !capMaskEvalOk || pos != end {
+        errorAt(maskAt, "KD4201 rfork with a flag that is only known when the program runs: use a constant capability mask expression")
+    }
+    needSym(SymRParen)
+    let isolated = (rawMask & CapIsolate) != 0
+    let mask = rawMask & ~CapIsolate
+    checkCapAttenuation(mask, maskAt, "rfork")
+    if isolated {
+        checkIsolation(mask, maskAt)
+        checkIsolatedBody(pos)
+    }
+    pushCapScope(mask)
+    if isolated {
+        emitRforkIsolate(mask)
+    } else {
+        body()
+    }
+    popCapScope()
+}
+
+// --- Helpers for cap modes, verbs, and path checks ---
+func capStripQuotes(s: str) -> str {
+    let b = s.bytes()
+    if b.len >= 2 && b[0] == 34 && b[b.len - 1] == 34 {
+        return b[1..b.len - 1].as_str()
+    }
+    return s
+}
+
+func capModeFromName(s: str) -> u8 {
+    if s == "none" {
+        return CapModeNone
+    }
+    if s == "stat" {
+        return CapModeStat
+    }
+    if s == "ro" {
+        return CapModeRo
+    }
+    if s == "wo" {
+        return CapModeWo
+    }
+    if s == "rw" {
+        return CapModeRw
+    }
+    if s == "exec" {
+        return CapModeExec
+    }
+    if s == "ctl" {
+        return CapModeCtl
+    }
+    return 255
+}
+
+func capModeCoverBits(mode: u8) -> u8 {
+    if mode == CapModeStat {
+        return 1
+    }
+    if mode == CapModeRo {
+        return 3
+    }
+    if mode == CapModeWo {
+        return 5
+    }
+    if mode == CapModeRw {
+        return 7
+    }
+    if mode == CapModeExec {
+        return 8
+    }
+    if mode == CapModeCtl {
+        return 15
+    }
+    return 0
+}
+
+func capModeCovers(outer: u8, inner: u8) -> bool {
+    let a = capModeCoverBits(outer)
+    let b = capModeCoverBits(inner)
+    return (a & b) == b
+}
+
+func capVerbBit(name: str) -> u8 {
+    if name == "read" {
+        return CapVerbRead
+    }
+    if name == "write" {
+        return CapVerbWrite
+    }
+    if name == "ctl" {
+        return CapVerbCtl
+    }
+    if name == "stat" {
+        return CapVerbStat
+    }
+    if name == "watch" {
+        return CapVerbWatch
+    }
+    if name == "clunk" {
+        return CapVerbClunk
+    }
+    if name == "open" {
+        return CapVerbOpen
+    }
+    if name == "walk" {
+        return CapVerbWalk
+    }
+    return 0
+}
+
+func capVerbReqMode(bit: u8) -> u8 {
+    if bit == CapVerbRead || bit == CapVerbWatch {
+        return CapModeRo
+    }
+    if bit == CapVerbWrite {
+        return CapModeWo
+    }
+    if bit == CapVerbCtl {
+        return CapModeCtl
+    }
+    if bit == CapVerbClunk {
+        return CapModeNone
+    }
+    return CapModeStat
+}
+
+func capValidateMount(mountPath: str, tok: usize) {
+    let b = mountPath.bytes()
+    if b.len == 0 || b[0] != 47 {
+        errorAt(tok, join("KD4211 invalid capability mount path: ", mountPath, ""))
+    }
+    var segments: usize = 0
+    var part: usize = 1
+    var i: usize = 1
+    while i <= b.len {
+        if i < b.len && b[i] == 92 {
+            errorAt(tok, join("KD4211 invalid capability mount path: ", mountPath, ""))
+        }
+        if i < b.len && b[i] != 47 {
+            i += 1
+            continue
+        }
+        if i == part && i < b.len {
+            errorAt(tok, join("KD4211 invalid capability mount path: ", mountPath, ""))
+        }
+        if i > part {
+            let seg = b[part..i].as_str()
+            if seg == "." || seg == ".." {
+                errorAt(tok, join("KD4215 capability path leaves its namespace: ", mountPath, ""))
+            }
+            segments += 1
+        }
+        part = i + 1
+        i += 1
+    }
+    if segments > CapMaxMountSegments {
+        errorAt(tok, join("KD7004 capability schema mount path exceeds 3 segments: ", mountPath, ""))
+    }
+}
+
+func capTrimTrailingSlash(s: str) -> str {
+    let b = s.bytes()
+    if b.len > 1 && b[b.len - 1] == 47 {
+        return b[0..b.len - 1].as_str()
+    }
+    return s
+}
+
+func capIsIdentByte(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+func capSanitizedEntryMatches(entry: str, seg: str) -> bool {
+    let eb = entry.bytes()
+    let sb = seg.bytes()
+    if eb.len != sb.len {
+        return false
+    }
+    for i in 0..eb.len {
+        var c = eb[i]
+        if !capIsIdentByte(c) {
+            c = 95
+        }
+        if c != sb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func capHashPath(mountPath: str, entry: str) -> u64 {
+    var h: u64 = 14695981039346656037
+    let mb = mountPath.bytes()
+    for i in 0..mb.len {
+        h = (h ^ (mb[i] as u64)) * 1099511628211
+    }
+    h = (h ^ 47) * 1099511628211
+    let eb = entry.bytes()
+    for i in 0..eb.len {
+        h = (h ^ (eb[i] as u64)) * 1099511628211
+    }
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+func capPathCovers(srcBind: usize, dstBind: usize) -> bool {
+    let pm = capTrimTrailingSlash(capBinds[srcBind].mountPath)
+    let dm = capTrimTrailingSlash(capBinds[dstBind].mountPath)
+    let pe = capBinds[srcBind].entryName
+    let de = capBinds[dstBind].entryName
+    if pm == dm {
+        return pe == de
+    }
+    let pmb = pm.bytes()
+    let dmb = dm.bytes()
+    let peb = pe.bytes()
+    if dmb.len < pmb.len + 1 + peb.len {
+        return false
+    }
+    for i in 0..pmb.len {
+        if dmb[i] != pmb[i] {
+            return false
+        }
+    }
+    if dmb[pmb.len] != 47 {
+        return false
+    }
+    let start = pmb.len + 1
+    for i in 0..peb.len {
+        if dmb[start + i] != peb[i] {
+            return false
+        }
+    }
+    return dmb.len == start + peb.len || dmb[start + peb.len] == 47
+}
+
+// --- Lookup helpers ---
+func findCapSchema(ns: usize, name: str) -> usize {
+    for i in 1..capSchemaCount + 1 {
+        if capSchemas[i].ns == ns && capSchemas[i].name == name {
+            return i
+        }
+    }
+    for i in 1..capSchemaCount + 1 {
+        if capSchemas[i].name == name {
+            return i
+        }
+    }
+    return 0
+}
+
+func findCapIface(ns: usize, name: str) -> usize {
+    for i in 1..capIfaceCount + 1 {
+        if capIfaces[i].ns == ns && capIfaces[i].name == name {
+            return i
+        }
+    }
+    for i in 1..capIfaceCount + 1 {
+        if capIfaces[i].name == name {
+            return i
+        }
+    }
+    return 0
+}
+
+func findCapBind(schemaId: usize, ifaceId: usize) -> usize {
+    for i in 1..capBindCount + 1 {
+        if capBinds[i].schemaId == schemaId && capBinds[i].ifaceId == ifaceId {
+            return i
+        }
+    }
+    return 0
+}
+
+func capSchemaName(id: usize) -> str {
+    if id == 0 || id > capSchemaCount {
+        return "?"
+    }
+    return capSchemas[id].name
+}
+
+func capIfaceName(id: usize) -> str {
+    if id == 0 || id > capIfaceCount {
+        return "?"
+    }
+    return capIfaces[id].name
+}
+
+// --- Declaration parsers called from index.kd ---
+func capDeclSchema() {
+    needSym(SymCapKw)
+    let nameTok = pos
+    let name = ident()
+    var mountTok: usize = 0
+    var mountPath = ""
+    if takeSym(SymAtKw) {
+        if tokens[pos].kind != 3 {
+            syntax()
+        }
+        mountTok = pos
+        mountPath = capStripQuotes(tokens[pos].word)
+        pos += 1
+        capValidateMount(mountPath, mountTok)
+    }
+    needSym(SymLBrace)
+    let firstEntry = capEntryCount
+    var entryCount: usize = 0
+    while !takeSym(SymRBrace) {
+        let isDir = takeSym(SymDir)
+        if !isDir {
+            needSym(SymFile)
+        }
+        let eTok = pos
+        var eName = ""
+        if tokens[pos].kind == 3 {
+            eName = capStripQuotes(tokens[pos].word)
+            pos += 1
+        } else {
+            eName = ident()
+        }
+        if eName == "" || eName == "." || eName == ".." {
+            errorAt(eTok, "KD4211 invalid capability schema entry name")
+        }
+        needSym(SymColon)
+        var mode = CapModeRw
+        if tokens[pos].kind == 1 {
+            let m = capModeFromName(tokens[pos].word)
+            if m != 255 {
+                let nextKind = tokens[pos + 1].kind
+                let nextSym = tokenSym[pos + 1]
+                if nextKind == 1 || (nextKind == 0 && (nextSym == SymLBracket || nextSym == SymQuestion || nextSym == SymAmp || nextSym == SymStar || nextSym == SymLParen)) {
+                    mode = m
+                    pos += 1
+                }
+            }
+        }
+        passType()
+        if !takeSym(SymComma) {
+            takeSym(SymSemi)
+        }
+        entryCount += 1
+        if entryCount > CapMaxSchemaEntries {
+            errorAt(eTok, "KD7004 capability schema exceeds 16 entries")
+        }
+        if capEntryCount >= capEntries.len {
+            full(eTok, capEntryCount, "capability schema entries")
+        }
+        capEntries[capEntryCount] = CapEntryRec.{ nameTok: eTok, name: eName, mode: mode, isDir: isDir }
+        capEntryCount += 1
+    }
+    if capSchemaCount + 1 >= capSchemas.len {
+        full(nameTok, capSchemaCount, "capability schemas")
+    }
+    capSchemaCount += 1
+    capSchemas[capSchemaCount] = CapSchemaRec.{ ns: namespace, nameTok: nameTok, name: name, mountTok: mountTok, mountPath: capTrimTrailingSlash(mountPath), firstEntry: firstEntry, entryCount: entryCount }
+}
+
+func capDeclIface() {
+    pos += 1
+    let nameTok = pos
+    let name = ident()
+    let open = pos
+    let end = tokens[open].mate
+    needSym(SymLBrace)
+    var verbs: u8 = 0
+    while pos < end {
+        if takeSym(SymSemi) || takeSym(SymComma) {
+            continue
+        }
+        let mTok = pos
+        let mName = ident()
+        let bit = capVerbBit(mName)
+        if bit == 0 {
+            errorAt(mTok, join("KD4210 unknown capability verb: ", mName, ""))
+        }
+        if (verbs & bit) != 0 {
+            errorAt(mTok, join("KD4210 duplicate capability verb: ", mName, ""))
+        }
+        if !isSym(SymLParen) {
+            errorAt(mTok, join("KD4210 invalid capability verb signature: ", mName, ""))
+        }
+        skipGroup()
+        needSym(SymArrow)
+        takeSym(SymBang)
+        passType()
+        verbs |= bit
+    }
+    pos = end + 1
+    if capIfaceCount + 1 >= capIfaces.len {
+        full(nameTok, capIfaceCount, "capability interfaces")
+    }
+    capIfaceCount += 1
+    capIfaces[capIfaceCount] = CapIfaceRec.{ ns: namespace, nameTok: nameTok, name: name, verbs: verbs }
+}
+
+func capAttrEntryName(start: usize, end: usize) -> str {
+    var found = ""
+    var seen = false
+    var i = start
+    while i < end {
+        if tokenSym[i] != SymAt {
+            i += 1
+            continue
+        }
+        if tokens[i + 1].word == "entry" && tokenSym[i + 2] == SymLParen && tokens[i + 3].kind == 3 && tokenSym[i + 4] == SymRParen {
+            if seen {
+                return ""
+            }
+            seen = true
+            found = capStripQuotes(tokens[i + 3].word)
+            i += 5
+            continue
+        }
+        i += 1
+    }
+    return found
+}
+
+func isCapImpl(attrs: usize) -> bool {
+    if !isSym(SymImpl) {
+        return false
+    }
+    if capAttrEntryName(attrs, pos) != "" {
+        return true
+    }
+    let ifaceTok = pos + 1
+    if tokens[ifaceTok].kind != 1 || tokens[ifaceTok + 1].word != "for" || tokens[ifaceTok + 2].kind != 1 {
+        return false
+    }
+    if findCapIface(namespace, tokens[ifaceTok].word) != 0 {
+        return true
+    }
+    if findCapSchema(namespace, tokens[ifaceTok + 2].word) != 0 {
+        return true
+    }
+    return false
+}
+
+func capImplDecl(attrs: usize) {
+    let implTok = pos
+    needSym(SymImpl)
+    let ifaceTok = pos
+    let ifaceName = ident()
+    if !take("for") {
+        errorAt(implTok, "KD4211 capability binding requires 'for <Schema>'")
+    }
+    let schemaTok = pos
+    let schemaName = ident()
+    let open = pos
+    let end = tokens[open].mate
+    needSym(SymLBrace)
+    pos = end + 1
+    if capPendingBindCount >= capPendingBinds.len {
+        full(implTok, capPendingBindCount, "capability bindings")
+    }
+    capPendingBinds[capPendingBindCount] = CapPendingBindRec.{ ns: namespace, attrStart: attrs, implTok: implTok, ifaceTok: ifaceTok, schemaTok: schemaTok, ifaceName: ifaceName, schemaName: schemaName }
+    capPendingBindCount += 1
+}
+
+func resolveCapBindings() {
+    for i in 0..capPendingBindCount {
+        let p = capPendingBinds[i]
+        let ifaceId = findCapIface(p.ns, p.ifaceName)
+        let schemaId = findCapSchema(p.ns, p.schemaName)
+        if ifaceId == 0 || schemaId == 0 {
+            errorAt(p.schemaTok, "KD4211 capability binding requires declared capability interface and cap schema")
+        }
+        let entryName = capAttrEntryName(p.attrStart, p.implTok)
+        if entryName == "" {
+            errorAt(p.implTok, "KD4211 capability binding requires a single @entry(\"name\") attribute")
+        }
+        let sc = capSchemas[schemaId]
+        var foundIdx: usize = 0
+        var matched = false
+        for j in 0..sc.entryCount {
+            if capEntries[sc.firstEntry + j].name == entryName {
+                if matched {
+                    errorAt(p.implTok, join("KD4211 ambiguous capability schema entry: ", entryName, ""))
+                }
+                foundIdx = j
+                matched = true
+            }
+        }
+        if !matched {
+            errorAt(p.implTok, join("KD4211 capability schema has no entry named ", entryName, ""))
+        }
+        let mode = capEntries[sc.firstEntry + foundIdx].mode
+        if mode == CapModeExec {
+            errorAt(p.implTok, join("KD4211 exec capability entry cannot bind Grant interface: ", entryName, ""))
+        }
+        let verbs = capIfaces[ifaceId].verbs
+        for bitIdx in 0..8 {
+            let bit = (1 as u8) << (bitIdx as u8)
+            if (verbs & bit) != 0 && !capModeCovers(mode, capVerbReqMode(bit)) {
+                errorAt(p.implTok, join("KD4211 capability schema entry mode does not cover interface verb on ", entryName, ""))
+            }
+        }
+        if findCapBind(schemaId, ifaceId) != 0 {
+            errorAt(p.ifaceTok, "KD4211 duplicate capability binding for schema and interface")
+        }
+        if capBindCount + 1 >= capBinds.len {
+            full(p.implTok, capBindCount, "resolved capability bindings")
+        }
+        capBindCount += 1
+        capBinds[capBindCount] = CapBindRec.{ schemaId: schemaId, ifaceId: ifaceId, entryIdx: foundIdx, mode: mode, verbs: verbs, mountPath: sc.mountPath, entryName: entryName, qid: capHashPath(sc.mountPath, entryName) }
+    }
+}
+
+// --- 16-byte stack Grant<Schema, Iface> type ---
+func grantType(schemaId: usize, ifaceId: usize) -> usize {
+    for i in 14..ntype + 1 {
+        if types[i].kind == GrantType && types[i].elem == schemaId && types[i].length == ifaceId {
+            return i
+        }
+    }
+    let t = newType(GrantType)
+    types[t].elem = schemaId
+    types[t].length = ifaceId
+    types[t].size = 16
+    types[t].alignment = 8
+    return t
+}
+
+func readGrantType(at: usize) -> usize {
+    needSym(SymLT)
+    let scTok = pos
+    let scName = ident()
+    let schemaId = findCapSchema(namespace, scName)
+    if schemaId == 0 {
+        errorAt(scTok, join("KD4211 unknown capability schema in Grant: ", scName, ""))
+    }
+    needSym(SymComma)
+    let ifTok = pos
+    let ifName = ident()
+    let ifaceId = findCapIface(namespace, ifName)
+    if ifaceId == 0 {
+        errorAt(ifTok, join("KD4211 unknown capability interface in Grant: ", ifName, ""))
+    }
+    closeTypes()
+    return grantType(schemaId, ifaceId)
+}
+
+func capPackGrantWord(mode: u8, verbs: u8, flags: u64, depth: u8, schemaId: usize, ifaceId: usize, entryIdx: usize) -> u64 {
+    var w: u64 = (mode as u64) & CapGrantModeMask
+    w |= ((verbs as u64) << CapGrantVerbShift)
+    w |= flags
+    w |= (((depth as u64) & 15) << CapGrantDepthShift)
+    w |= (((schemaId as u64) & 4095) << CapGrantSchemaShift)
+    w |= (((ifaceId as u64) & 4095) << CapGrantIfaceShift)
+    w |= (((entryIdx as u64) & 255) << CapGrantEntryShift)
+    return w
+}
+
+func noteGrantLocal(id: usize, t: usize) {
+    if id == 0 || id >= capGrantLife.len {
+        return
+    }
+    if types[t].kind == GrantType {
+        capGrantLife[id] = CapLifeActive
+        capGrantBind[id] = lastOpenedBind
+        capGrantDepth[id] = lastOpenedDepth
+        capGrantParent[id] = lastOpenedParent
+    } else {
+        capGrantLife[id] = CapLifeUnknown
+        capGrantBind[id] = 0
+        capGrantDepth[id] = 0
+    }
+    lastOpenedParent = 0
+    lastOpenedBind = 0
+    lastOpenedDepth = 0
+}
+
+// --- Opener matching: Schema_open_<entry>_as_<Iface>() ---
+func capMatchOpener(name: str) -> usize {
+    let nb = name.bytes()
+    for i in 1..capBindCount + 1 {
+        let b = capBinds[i]
+        let sc = capSchemas[b.schemaId].name
+        let ifn = capIfaces[b.ifaceId].name
+        let sb = sc.bytes()
+        let eb = b.entryName.bytes()
+        let ib = ifn.bytes()
+        let a = sb.len
+        let c = a + 6 + eb.len
+        if nb.len != c + 4 + ib.len {
+            continue
+        }
+        if !name.starts_with(sc) || !name.ends_with(ifn) {
+            continue
+        }
+        if nb[a..a + 6].as_str() != "_open_" || nb[c..c + 4].as_str() != "_as_" {
+            continue
+        }
+        if capSanitizedEntryMatches(b.entryName, nb[a + 6..c].as_str()) {
+            return i
+        }
+    }
+    return 0
+}
+
+func isCapOpenerName(name: str) -> bool {
+    return name.contains("_open_") && name.contains("_as_")
+}
+
+func emitCapOpen(name: str, at: usize) -> usize {
+    let bindId = capMatchOpener(name)
+    if bindId == 0 {
+        errorAt(at, join("KD4211 no capability binding matches ", name, ""))
+    }
+    needSym(SymLParen)
+    needSym(SymRParen)
+    let b = capBinds[bindId]
+    let p = slot(16)
+    let w0 = capPackGrantWord(b.mode, b.verbs, CapGrantActive, 0, b.schemaId, b.ifaceId, b.entryIdx)
+    imm(w0 as usize)
+    save(p)
+    imm(b.qid as usize)
+    save(p - 8)
+    addr(p)
+    place = false
+    lastOpenedParent = 0
+    lastOpenedBind = bindId
+    lastOpenedDepth = 0
+    return grantType(b.schemaId, b.ifaceId)
+}
+
+func capReadGrantArg(at: usize, diagCode: str, msg: str) -> usize {
+    needSym(SymLParen)
+    takeSym(SymAmp)
+    takeSym(SymMut)
+    let gAt = pos
+    if tokens[pos].kind != 1 {
+        errorAt(gAt, join(diagCode, " ", msg))
+    }
+    let id = localIDTok(gAt)
+    pos += 1
+    if !takeSym(SymRParen) {
+        errorAt(pos, join(diagCode, " ", msg))
+    }
+    if id == 0 || types[temporary[id].ty].kind != GrantType {
+        errorAt(gAt, join(diagCode, " ", msg))
+    }
+    return id
+}
+
+func emitCapDelegate(want: usize, at: usize) -> usize {
+    let id = capReadGrantArg(at, "KD4212", "delegate requires an active Grant value")
+    let life = capGrantLife[id]
+    if life == CapLifeRevoked || life == CapLifeClunked {
+        errorAt(at, "KD4212 cannot delegate an inactive Grant")
+    }
+    let srcTy = temporary[id].ty
+    var dstTy = srcTy
+    if want != 0 && types[want].kind == GrantType {
+        dstTy = want
+    }
+    let srcIface = types[srcTy].length
+    let dstSchema = types[dstTy].elem
+    let dstIface = types[dstTy].length
+    let srcBind = capGrantBind[id]
+    var dstBind = findCapBind(dstSchema, dstIface)
+    if dstBind == 0 {
+        errorAt(at, "KD4211 no capability binding matches target Grant type")
+    }
+    if srcBind == 0 {
+        errorAt(at, "KD4212 delegate needs a locally opened or delegated grant")
+    }
+    if !capModeCovers(capBinds[srcBind].mode, capBinds[dstBind].mode) {
+        errorAt(at, "KD4212 delegation widens capability mode authority")
+    }
+    if (capIfaces[dstIface].verbs & ~capIfaces[srcIface].verbs) != 0 {
+        errorAt(at, "KD4212 delegation widens capability verb authority")
+    }
+    if !capPathCovers(srcBind, dstBind) {
+        errorAt(at, "KD4212 delegation widens capability path authority")
+    }
+    let srcDepth = capGrantDepth[id]
+    if srcDepth >= CapGrantMaxDepth {
+        errorAt(at, "KD4215 delegation depth exceeds limit of 8")
+    }
+    let nextDepth = srcDepth + 1
+    let db = capBinds[dstBind]
+    let p = slot(16)
+    localPlace(id)
+    addOff(8)
+    place = true
+    loadValue(U64)
+    save(p - 8)
+    let w0 = capPackGrantWord(db.mode, db.verbs, CapGrantActive, nextDepth, db.schemaId, db.ifaceId, db.entryIdx)
+    imm(w0 as usize)
+    save(p)
+    addr(p)
+    place = false
+    lastOpenedParent = id
+    lastOpenedBind = dstBind
+    lastOpenedDepth = nextDepth
+    return dstTy
+}
+
+func emitCapSetFlag(id: usize, flagBit: u64) {
+    localPlace(id)
+    let w = addressed(2)
+    loadWord(0, w)
+    arith(4, 0, constant((~CapGrantActive) as usize), true)
+    arith(1, 0, constant(flagBit as usize), true)
+    storeWord(0, w)
+    drop()
+    place = false
+}
+
+func emitCapRevoke(at: usize) -> usize {
+    let id = capReadGrantArg(at, "KD4214", "revoke requires a valid Grant value")
+    let life = capGrantLife[id]
+    if life == CapLifeRevoked {
+        errorAt(at, "KD4214 grant has already been revoked")
+    }
+    if life == CapLifeClunked {
+        errorAt(at, "KD4214 cannot revoke a clunked grant")
+    }
+    emitCapSetFlag(id, CapGrantRevoked)
+    capGrantLife[id] = CapLifeRevoked
+    for child in id + 1..locals + 1 {
+        if capGrantLife[child] != CapLifeActive {
+            continue
+        }
+        var ancestor = capGrantParent[child]
+        while ancestor > id {
+            ancestor = capGrantParent[ancestor]
+        }
+        if ancestor == id {
+            emitCapSetFlag(child, CapGrantRevoked)
+            capGrantLife[child] = CapLifeRevoked
+        }
+    }
+    return Void
+}
+
+func emitCapClunkLocal(id: usize, at: usize) -> usize {
+    if capGrantLife[id] == CapLifeClunked {
+        errorAt(at, "KD3004 use after clunk of linear Grant handle")
+    }
+    emitCapSetFlag(id, CapGrantClunked)
+    capGrantLife[id] = CapLifeClunked
+    return Void
+}
+
+func emitCapClunk(at: usize) -> usize {
+    let id = capReadGrantArg(at, "KD3004", "clunk requires a Grant value")
+    return emitCapClunkLocal(id, at)
+}
+
+func emitCapGrantMethod(t: usize, name: str) -> usize {
+    let at = pos - 1
+    var id: usize = 0
+    if held != 0 && (held & 3) == 1 {
+        id = (held - 1) / 4
+    }
+    if name == "is_active" {
+        needSym(SymLParen)
+        needSym(SymRParen)
+        place = true
+        loadValue(U64)
+        settle()
+        arith(4, 0, constant(CapGrantActive as usize), true)
+        test()
+        flag(5)
+        return Bool
+    }
+    if name == "clunk" {
+        needSym(SymLParen)
+        needSym(SymRParen)
+        if id != 0 {
+            return emitCapClunkLocal(id, at)
+        }
+        let w = addressed(2)
+        loadWord(0, w)
+        arith(4, 0, constant((~CapGrantActive) as usize), true)
+        arith(1, 0, constant(CapGrantClunked as usize), true)
+        storeWord(0, w)
+        drop()
+        place = false
+        return Void
+    }
+    if id != 0 {
+        let life = capGrantLife[id]
+        if life == CapLifeClunked {
+            errorAt(at, "KD3004 use after clunk of linear Grant handle")
+        }
+        if life == CapLifeRevoked {
+            errorAt(at, "KD4214 use of revoked Grant handle")
+        }
+    }
+    if name == "mode" {
+        needSym(SymLParen)
+        needSym(SymRParen)
+        place = true
+        loadValue(U64)
+        settle()
+        arith(4, 0, constant(CapGrantModeMask as usize), true)
+        return U64
+    }
+    if name == "stat" {
+        needSym(SymLParen)
+        needSym(SymRParen)
+        addOff(8)
+        place = true
+        loadValue(U64)
+        return U64
+    }
+    let bit = capVerbBit(name)
+    if bit != 0 {
+        let ifaceId = types[t].length
+        if ifaceId == 0 || ifaceId > capIfaceCount || (capIfaces[ifaceId].verbs & bit) == 0 {
+            errorAt(at, join("KD4210 capability interface does not declare verb ", name, ""))
+        }
+        errorAt(at, join("KD4210 capability verb dispatch not yet implemented natively: ", name, ""))
+    }
+    errorAt(at, join("KD2030 unknown Grant method: ", name, ""))
+    return Void
+}

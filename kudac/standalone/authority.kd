@@ -2,93 +2,679 @@ pkg main
 
 import kudac
 
-// Operations emitted anywhere in the reachable graph must fit in
-// main's declared effects. Private runtime hooks are not importable.
-func declares(resource: str, access: str) -> bool {
-    let d = lookup(root, "main")
-    let end = decls[d].body
-    var i = decls[d].start
-    while i < end && tokens[i].word != "uses" {
-        i += 1
+// Capability bitmask layout matches kudac/sema.kd for /fs (bits 0..3),
+// /net (bits 4..15), /proc:exec (bit 16), and /proc/fork:ctl (bit 17),
+// plus /clock, /env, /io, /rand, /audio, /window, and /gpu.
+const (
+    CapFsStat: u64 = 1
+    CapFsRo: u64 = 2
+    CapFsWo: u64 = 4
+    // Keep evidence of one read/write row separate from two unrelated grants.
+    CapFsUpdate: u64 = 268435456
+    CapFsRw: u64 = 268435462
+    CapFsExec: u64 = 8
+    CapNetPoll: u64 = 16
+    CapNetTcpStat: u64 = 256
+    CapNetTcpRo: u64 = 512
+    CapNetTcpWo: u64 = 1024
+    CapNetTcpOpen: u64 = 2048
+    CapNetUdpStat: u64 = 4096
+    CapNetUdpRo: u64 = 8192
+    CapNetUdpWo: u64 = 16384
+    CapNetUdpOpen: u64 = 32768
+    CapProcExec: u64 = 65536
+    CapProcFork: u64 = 131072
+    CapProcNs: u64 = 536870912
+    CapFactotumRo: u64 = 1073741824
+    CapFactotumRw: u64 = 3221225472
+    CapFactotumCtl: u64 = 7516192768
+    CapClockRo: u64 = 262144
+    CapEnvRo: u64 = 524288
+    CapIoStdin: u64 = 1048576
+    CapIoStdout: u64 = 2097152
+    CapIoStderr: u64 = 4194304
+    CapRandRo: u64 = 8388608
+    CapAudioRw: u64 = 16777216
+    CapWindowRw: u64 = 33554432
+    CapGpuRw: u64 = 67108864
+    CapUnsafeFfi: u64 = 134217728
+    CapIsolate: u64 = 4611686018427387904
+    CapAnyMask: u64 = 0xffffffffffffffff
+)
+
+// declCapState: 0 = uncomputed, 1 = no explicit uses clause, 2 = explicit uses clause.
+var declCapMaskCache: [32768]u64
+
+var declCapState: [32768]u8
+
+// Monotonic attenuation stack for scoped rfork(mask) { body } blocks.
+var capScopeStack: [64]u64
+
+var capScopeDepth: usize
+
+func netModeRights(mode: str) -> u64 {
+    if mode == "stat" {
+        return 1
     }
-    while i < end {
-        if (tokens[i - 1].word == "uses" || tokens[i - 1].word == ",") && tokens[i].word == "/" && tokens[i + 1].word == resource {
-            var j = i + 2
-            if resource == "proc" && (access == "fork" || access == "ns") {
-                if tokens[j].word == "/" && tokens[j + 1].word == access {
-                    j += 2
-                }
-                if tokens[j].word == ":" && tokens[j + 1].word == "ctl" {
-                    return true
-                }
-                i += 1
-                continue
+    if mode == "ro" {
+        return 3
+    }
+    if mode == "wo" {
+        return 5
+    }
+    if mode == "rw" {
+        return 15
+    }
+    return 0
+}
+
+func netGrantMask(protocol: str, mode: str) -> u64 {
+    let rights = netModeRights(mode)
+    if rights == 0 {
+        return 0
+    }
+    if protocol == "tcp" {
+        return rights << 8
+    }
+    if protocol == "udp" {
+        return rights << 12
+    }
+    if protocol == "" {
+        return (rights << 4) | (rights << 8) | (rights << 12)
+    }
+    return 0
+}
+
+func netOpMask(name: str) -> u64 {
+    if name == "poll" {
+        return CapNetPoll
+    }
+    if name == "udp_bind" {
+        return CapNetUdpOpen
+    }
+    if name == "udp_send_to" {
+        return CapNetUdpWo
+    }
+    if name == "udp_recv_from" {
+        return CapNetUdpRo
+    }
+    if name == "peer_addr" || name == "local_port" || name == "close" {
+        return CapNetTcpStat
+    }
+    if name == "read" || name == "read_timeout" || name == "try_peek" || name == "try_read" {
+        return CapNetTcpRo
+    }
+    if name == "write" || name == "write_timeout" || name == "try_write" {
+        return CapNetTcpWo
+    }
+    if name == "listen" || name == "accept" || name == "accept_timeout" || name == "dial" || name == "dial_timeout" || name == "shutdown" {
+        return CapNetTcpOpen
+    }
+    return 0
+}
+
+func capEntryMask(resource: str, sub: str, mode: str) -> u64 {
+    if sub != "" && resource != "fs" && resource != "net" && resource != "proc" && resource != "io" {
+        return 0
+    }
+    if resource == "fs" {
+        if mode == "ctl" {
+            return CapFsStat | CapFsRw | CapFsExec
+        }
+        if mode == "rw" {
+            return CapFsStat | CapFsRw
+        }
+        if mode == "ro" {
+            return CapFsStat | CapFsRo
+        }
+        if mode == "wo" {
+            return CapFsStat | CapFsWo
+        }
+        if mode == "stat" {
+            return CapFsStat
+        }
+        if mode == "exec" {
+            return CapFsExec
+        }
+        return 0
+    }
+    if resource == "net" {
+        return netGrantMask(sub, mode)
+    }
+    if resource == "factotum" {
+        if mode == "ctl" {
+            return CapFactotumCtl
+        }
+        if mode == "rw" {
+            return CapFactotumRw
+        }
+        if mode == "ro" {
+            return CapFactotumRo
+        }
+        return 0
+    }
+    if resource == "proc" {
+        if sub == "ns" && mode == "ctl" {
+            return CapProcNs
+        }
+        if sub == "fork" {
+            if mode == "ctl" {
+                return CapProcFork
             }
-            if resource == "net" {
-                var protocol = ""
-                if tokens[j].word == "/" {
-                    protocol = tokens[j + 1].word
-                    j += 2
-                }
-                if tokens[j].word == ":" && kudac.NetworkAllows(protocol, tokens[j + 1].word, access) {
-                    return true
-                }
-                i += 1
-                continue
+            return 0
+        }
+        if sub == "" {
+            if mode == "ctl" {
+                return CapProcExec | CapProcFork | CapProcNs
             }
-            if resource == "io" {
-                if tokens[j].word != "/" || tokens[j + 1].word != access {
-                    i += 1
-                    continue
-                }
-                j += 2
+            if mode == "exec" {
+                return CapProcExec
             }
-            if resource == "fs" && tokens[j].word == "/" {
-                // Allow scoped capability paths such as /fs/etc/ssl:ro or /fs/tmp/out:rw.
-                while j < end && tokens[j].word != ":" && tokens[j].word != "," && tokens[j].word != "{" {
-                    j += 1
-                }
+        }
+        return 0
+    }
+    if resource == "clock" {
+        if mode == "ctl" || mode == "rw" || mode == "ro" {
+            return CapClockRo
+        }
+        return 0
+    }
+    if resource == "env" {
+        if mode == "ctl" || mode == "rw" || mode == "ro" {
+            return CapEnvRo
+        }
+        return 0
+    }
+    if resource == "rand" {
+        if mode == "ctl" || mode == "rw" || mode == "ro" {
+            return CapRandRo
+        }
+        return 0
+    }
+    if resource == "audio" {
+        if mode == "ctl" || mode == "rw" {
+            return CapAudioRw
+        }
+        return 0
+    }
+    if resource == "window" {
+        if mode == "ctl" || mode == "rw" {
+            return CapWindowRw
+        }
+        return 0
+    }
+    if resource == "gpu" {
+        if mode == "ctl" || mode == "rw" {
+            return CapGpuRw
+        }
+        return 0
+    }
+    if resource == "io" {
+        if sub == "stdin" {
+            if mode == "ctl" || mode == "rw" || mode == "ro" || mode == "stdin" {
+                return CapIoStdin
             }
-            if tokens[j].word == ":" {
-                let mode = tokens[j + 1].word
-                if mode == "ctl" || mode == access || (resource != "proc" && mode == "rw") {
-                    return true
-                }
-                if resource == "io" {
-                    if access == "stdin" && mode == "ro" {
-                        return true
-                    }
-                    if access != "stdin" && mode == "wo" {
-                        return true
-                    }
-                }
+        } else if sub == "stdout" {
+            if mode == "ctl" || mode == "rw" || mode == "wo" || mode == "stdout" {
+                return CapIoStdout
             }
+        } else if sub == "stderr" {
+            if mode == "ctl" || mode == "rw" || mode == "wo" || mode == "stderr" {
+                return CapIoStderr
+            }
+        } else if sub == "" {
+            if mode == "ctl" || mode == "rw" {
+                return CapIoStdin | CapIoStdout | CapIoStderr
+            }
+            if mode == "ro" {
+                return CapIoStdin
+            }
+            if mode == "wo" {
+                return CapIoStdout | CapIoStderr
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+func capMaskForOp(resource: str, access: str) -> u64 {
+    if resource == "fs" {
+        if access == "ro" {
+            return CapFsRo
+        }
+        if access == "wo" {
+            return CapFsWo
+        }
+        if access == "stat" {
+            return CapFsStat
+        }
+        if access == "exec" {
+            return CapFsExec
+        }
+        return CapFsRw
+    }
+    if resource == "net" {
+        return netOpMask(access)
+    }
+    if resource == "factotum" {
+        if access == "ctl" {
+            return CapFactotumCtl
+        }
+        return CapFactotumRw
+    }
+    if resource == "proc" {
+        if access == "ns" {
+            return CapProcNs
+        }
+        if access == "fork" {
+            return CapProcFork
+        }
+        return CapProcExec
+    }
+    if resource == "clock" {
+        return CapClockRo
+    }
+    if resource == "env" {
+        return CapEnvRo
+    }
+    if resource == "rand" {
+        return CapRandRo
+    }
+    if resource == "audio" {
+        return CapAudioRw
+    }
+    if resource == "window" {
+        return CapWindowRw
+    }
+    if resource == "gpu" {
+        return CapGpuRw
+    }
+    if resource == "io" {
+        if access == "stdin" {
+            return CapIoStdin
+        }
+        if access == "stdout" {
+            return CapIoStdout
+        }
+        if access == "stderr" {
+            return CapIoStderr
+        }
+    }
+    return 0
+}
+
+// Match the whole path. A prefix such as /env/HOME is not an /env grant.
+// File paths are kept separately for the scoped Landlock rules.
+func capPathMask(path: str, mode: str) -> u64 {
+    if path.len < 2 || path[0] != ByteSlash {
+        return 0
+    }
+    for i in 1..path.len {
+        if path[i] == ByteSlash {
+            if i + 1 >= path.len {
+                return 0
+            }
+            return capEntryMask(str.slice(path, 1, i), str.slice(path, i + 1, path.len), mode)
+        }
+    }
+    return capEntryMask(str.slice(path, 1, path.len), "", mode)
+}
+
+func parseUsesMask(start: usize, end: usize) -> u64 {
+    var mask: u64 = 0
+    var i = start + 1
+    while i < end && tokens[i].word == "/" {
+        let from = tokens[i].from
+        while i < end && tokens[i].word != ":" && tokens[i].word != "," && tokens[i].word != "{" && tokens[i].word != ";" {
+            i += 1
+        }
+        let path = storage[from..tokens[i - 1].to].as_str()
+        var mode = "ro"
+        if i + 1 < end && tokens[i].word == ":" {
+            mode = tokens[i + 1].word
+            i += 2
+        }
+        mask |= capPathMask(path, mode)
+        if i >= end || tokens[i].word != "," {
+            break
         }
         i += 1
     }
+    return mask
+}
+
+func appendCapEntry(first: bool, text: str) -> bool {
+    if !first {
+        appendText(", ")
+    }
+    appendText(text)
     return false
+}
+
+func writeCapMask(mask: u64) {
+    var first = true
+    let fsBits = mask & (15 | CapFsUpdate)
+    if fsBits != 0 {
+        if fsBits == (15 | CapFsUpdate) {
+            first = appendCapEntry(first, "/fs:ctl")
+        } else if (fsBits & CapFsUpdate) != 0 {
+            first = appendCapEntry(first, "/fs:rw")
+        } else if (fsBits & CapFsRo) != 0 {
+            first = appendCapEntry(first, "/fs:ro")
+        } else if (fsBits & CapFsWo) != 0 {
+            first = appendCapEntry(first, "/fs:wo")
+        } else if (fsBits & CapFsExec) != 0 {
+            first = appendCapEntry(first, "/fs:exec")
+        } else {
+            first = appendCapEntry(first, "/fs:stat")
+        }
+    }
+    let tcpBits = (mask >> 8) & 15
+    if tcpBits != 0 {
+        if tcpBits == 15 || (tcpBits & 6) == 6 || (tcpBits & 8) != 0 {
+            first = appendCapEntry(first, "/net/tcp:rw")
+        } else if (tcpBits & 2) != 0 {
+            first = appendCapEntry(first, "/net/tcp:ro")
+        } else if (tcpBits & 4) != 0 {
+            first = appendCapEntry(first, "/net/tcp:wo")
+        } else {
+            first = appendCapEntry(first, "/net/tcp:stat")
+        }
+    }
+    let udpBits = (mask >> 12) & 15
+    if udpBits != 0 {
+        if udpBits == 15 || (udpBits & 6) == 6 || (udpBits & 8) != 0 {
+            first = appendCapEntry(first, "/net/udp:rw")
+        } else if (udpBits & 2) != 0 {
+            first = appendCapEntry(first, "/net/udp:ro")
+        } else if (udpBits & 4) != 0 {
+            first = appendCapEntry(first, "/net/udp:wo")
+        } else {
+            first = appendCapEntry(first, "/net/udp:stat")
+        }
+    }
+    if tcpBits == 0 && udpBits == 0 && (mask & CapNetPoll) != 0 {
+        first = appendCapEntry(first, "/net:stat")
+    }
+    if (mask & CapProcExec) != 0 {
+        first = appendCapEntry(first, "/proc:exec")
+    }
+    if (mask & CapProcFork) != 0 {
+        first = appendCapEntry(first, "/proc/fork:ctl")
+    }
+    if (mask & CapProcNs) != 0 {
+        first = appendCapEntry(first, "/proc/ns:ctl")
+    }
+    if (mask & CapFactotumCtl) == CapFactotumCtl {
+        first = appendCapEntry(first, "/factotum:ctl")
+    } else if (mask & CapFactotumRw) == CapFactotumRw {
+        first = appendCapEntry(first, "/factotum:rw")
+    } else if (mask & CapFactotumRo) != 0 {
+        first = appendCapEntry(first, "/factotum:ro")
+    }
+    if (mask & CapClockRo) != 0 {
+        first = appendCapEntry(first, "/clock:ro")
+    }
+    if (mask & CapEnvRo) != 0 {
+        first = appendCapEntry(first, "/env:ro")
+    }
+    if (mask & CapRandRo) != 0 {
+        first = appendCapEntry(first, "/rand:ro")
+    }
+    if (mask & CapAudioRw) != 0 {
+        first = appendCapEntry(first, "/audio:rw")
+    }
+    if (mask & CapWindowRw) != 0 {
+        first = appendCapEntry(first, "/window:rw")
+    }
+    if (mask & CapGpuRw) != 0 {
+        first = appendCapEntry(first, "/gpu:rw")
+    }
+    if (mask & CapIoStdin) != 0 {
+        first = appendCapEntry(first, "/io/stdin:ro")
+    }
+    if (mask & CapIoStdout) != 0 {
+        first = appendCapEntry(first, "/io/stdout:wo")
+    }
+    if (mask & CapIoStderr) != 0 {
+        first = appendCapEntry(first, "/io/stderr:wo")
+    }
+    if first {
+        appendText("/unknown:rw")
+    }
+}
+
+func capMaskText(mask: u64) -> str {
+    let start = written
+    writeCapMask(mask)
+    return spellings[start..written].as_str()
+}
+
+func ensureDeclCap(d: usize) {
+    if d == 0 || d >= declCapState.len {
+        return
+    }
+    if declCapState[d] != 0 {
+        return
+    }
+    let end = decls[d].body
+    var i = decls[d].start
+    if end == 0 || i >= end {
+        declCapState[d] = 1
+        declCapMaskCache[d] = 0
+        return
+    }
+    // Skip optional generic parameter list `<...>` and formal parameter list `(...)`.
+    if tokens[i].word == "<" {
+        var gdepth: usize = 0
+        while i < end {
+            if tokens[i].word == "<" {
+                gdepth += 1
+            } else if tokens[i].word == ">" {
+                gdepth -= 1
+                if gdepth == 0 {
+                    i += 1
+                    break
+                }
+            }
+            i += 1
+        }
+    }
+    while i < end && tokens[i].word != "(" {
+        i += 1
+    }
+    if i < end && tokens[i].word == "(" && tokens[i].mate > i {
+        i = tokens[i].mate + 1
+    }
+    var depth: usize = 0
+    var usesStart: usize = 0
+    while i < end {
+        let w = tokens[i].word
+        if w == "(" || w == "[" || w == "{" {
+            depth += 1
+        } else if (w == ")" || w == "]" || w == "}") && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && w == "uses" && i + 1 < end && tokens[i + 1].word == "/" {
+            usesStart = i
+            break
+        }
+        i += 1
+    }
+    if usesStart == 0 {
+        declCapState[d] = 1
+        declCapMaskCache[d] = 0
+        return
+    }
+    declCapState[d] = 2
+    declCapMaskCache[d] = parseUsesMask(usesStart, end)
+}
+
+func declCapMask(d: usize) -> u64 {
+    ensureDeclCap(d)
+    if d == 0 || d >= declCapState.len {
+        return 0
+    }
+    return declCapMaskCache[d]
+}
+
+func declHasUses(d: usize) -> bool {
+    ensureDeclCap(d)
+    if d == 0 || d >= declCapState.len {
+        return false
+    }
+    return declCapState[d] == 2
+}
+
+func pushCapScope(mask: u64) {
+    var next = mask
+    if capScopeDepth > 0 {
+        next = capScopeStack[capScopeDepth - 1] & mask
+    }
+    if capScopeDepth >= capScopeStack.len {
+        problem("KD4201 capability scope nesting exceeded")
+    }
+    capScopeStack[capScopeDepth] = next
+    capScopeDepth += 1
+}
+
+func popCapScope() {
+    if capScopeDepth > 0 {
+        capScopeDepth -= 1
+    }
+}
+
+func currentCapScope() -> u64 {
+    if capScopeDepth > 0 {
+        return capScopeStack[capScopeDepth - 1]
+    }
+    return CapAnyMask
+}
+
+// Operations emitted anywhere in the reachable graph must fit in
+// main's declared effects. Private runtime hooks are not importable.
+func declares(resource: str, access: str) -> bool {
+    let need = capMaskForOp(resource, access)
+    if need == 0 {
+        return false
+    }
+    let mask = declCapMask(lookup(root, "main"))
+    return (mask & need) == need
+}
+
+func requireCapMask(need: u64, resource: str, access: str) {
+    if need == 0 {
+        return
+    }
+    if capScopeDepth > 0 {
+        let scopeMask = capScopeStack[capScopeDepth - 1]
+        if (scopeMask & need) != need {
+            problem(join("KD4201 missing capability: scope denies /", resource, join(" (", access, ")")))
+        }
+    }
+    if testing || wholePackage || wholeLibrary {
+        return
+    }
+    let mainMask = declCapMask(lookup(root, "main"))
+    if (mainMask & need) != need {
+        if fx_collect {
+            fx_missing(resource, access)
+            return
+        }
+        if resource == "proc" && access == "ns" {
+            problem("KD4201 missing capability: main needs /proc/ns:ctl in uses for rfork")
+        }
+        problem(join("KD4201 missing capability: main needs /", resource, join(" (", access, ") in uses")))
+    }
+    if currentFn != 0 && !hiddenRoutine(currentFn) {
+        let curDecl = funcs[currentFn].decl
+        if declHasUses(curDecl) {
+            let fnMask = declCapMask(curDecl)
+            if (fnMask & need) != need {
+                let fnName = tokens[decls[curDecl].name].word
+                problem(join("KD4201 missing capability: ", fnName, join(" needs /", resource, join(" (", access, ") in uses"))))
+            }
+        }
+    }
+}
+
+// A call can be emitted before its target. Reuse checkValues' fixed point
+// over the actual call graph, including private helpers without a uses row.
+struct ScopedCall {
+    f: usize,
+    at: usize,
+    by: usize,
+    mask: u64,
+}
+
+var scopedCalls: [16384]ScopedCall
+
+var scopedCallCount: usize
+
+func noteScopedCall(f: usize, at: usize, mask: u64) {
+    if probeDepth != 0 {
+        return
+    }
+    // The direct code check runs before MIR and may replay the same body.
+    if scopedCallCount > 0 {
+        let prev = scopedCalls[scopedCallCount - 1]
+        if prev.by == currentFn && prev.at == at && prev.f == f && prev.mask == mask {
+            return
+        }
+    }
+    if scopedCallCount == scopedCalls.len {
+        full(at, scopedCallCount, "calls in capability scopes")
+    }
+    scopedCalls[scopedCallCount] = ScopedCall.{ f: f, at: at, by: currentFn, mask: mask }
+    scopedCallCount += 1
+}
+
+func scopeCovers(mask: u64, right: usize) -> bool {
+    let r = rights[right]
+    var need = capPathMask(r.path, r.mode)
+    if r.operation {
+        need = capMaskForOp(r.path, r.mode)
+    } else if (need & (CapFsRo | CapFsWo)) != 0 {
+        need &= ~CapFsStat
+    }
+    return need != 0 && (need & mask) == need
+}
+
+func checkScopedRow(row: usize, at: usize, mask: u64) {
+    for i in 0..rows[row].count {
+        let right = rowRight[rows[row].first + i]
+        if !scopeCovers(mask, right) {
+            errorAt(at, join("KD4201 missing capability: scope denies ", rightText(right), " through function value"))
+        }
+    }
+}
+
+func checkScopedCalls() {
+    for i in 0..scopedCallCount {
+        let call = scopedCalls[i]
+        for right in 0..rightCount {
+            if (inSet(needed, call.f, right) || inSet(asked, call.f, right)) && !scopeCovers(call.mask, right) {
+                currentFn = call.by
+                errorAt(call.at, join("KD4201 missing capability: scope denies ", rightText(right), join(" through ", shortName(call.f), "")))
+            }
+        }
+    }
 }
 
 // A test block needs no `uses` list, so a test image has no such limit.
 func requireUse(resource: str, access: str) {
     noteOperationUse(resource, access)
+    let need = capMaskForOp(resource, access)
     if testing || wholePackage || wholeLibrary {
-        return
-    }
-    if declares(resource, access) {
-        if resource == "io" && access != "stdin" {
-            noteOperation("io", access)
+        if capScopeDepth > 0 && (capScopeStack[capScopeDepth - 1] & need) != need {
+            problem(join("KD4201 missing capability: scope denies /", resource, join(" (", access, ")")))
         }
         return
     }
-    if fx_collect {
-        fx_missing(resource, access)
-        return
+    requireCapMask(need, resource, access)
+    if resource == "io" && access != "stdin" {
+        noteOperation("io", access)
     }
-    if resource == "proc" && access == "ns" {
-        problem("KD4201 missing capability: main needs /proc/ns:ctl in uses for rfork")
-    }
-    problem(join("KD4201 missing capability: main needs /", resource, join(" (", access, ") in uses")))
 }
 
 func checkOperation(group: str, name: str) {

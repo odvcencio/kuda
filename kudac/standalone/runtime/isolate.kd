@@ -1,0 +1,306 @@
+pkg system
+
+// Pure-Kuda, stack-only Linux kernel isolation helpers for rfork(CAP_ISOLATE | ...)
+// and os.isolate(mask, fn) -> i32.
+//
+// Invariants:
+//   - Zero global vars (0 B .bss).
+//   - Zero heap / mmap calls.
+//   - Fail-closed: if prctl(PR_SET_NO_NEW_PRIVS) or seccomp(SECCOMP_SET_MODE_FILTER)
+//     fails in the child, exit_group(71) immediately. On non-Linux hosts, return -38.
+const (
+    IsoCapFsRo: u64 = 2
+    IsoCapFsWo: u64 = 4
+    IsoCapNetAll: u64 = 0xfff0
+    IsoCapStdin: u64 = 1048576
+    IsoCapClockRo: u64 = 262144
+    IsoCapRandRo: u64 = 8388608
+    IsoPrSetNoNewPrivs: usize = 38
+    IsoSeccompSetModeFilter: usize = 1
+    IsoAuditArchX86_64: u32 = 0xc000003e
+    IsoAuditArchAarch64: u32 = 0xc00000b7
+    IsoSeccompRetKillProcess: u32 = 0x80000000
+    IsoSeccompRetAllow: u32 = 0x7fff0000
+    IsoBpfLdWAbs: u16 = 0x20
+    IsoBpfJmpJeqK: u16 = 0x15
+    IsoBpfRetK: u16 = 0x06
+    IsoOCloexec: usize = 0x80000
+    IsoLandlockVersionFlag: usize = 1
+    IsoLandlockAbi1WriteMask: u64 = 0x1ff2
+    IsoLandlockAccessRefer: u64 = 1u64 << 13
+    IsoLandlockAccessTruncate: u64 = 1u64 << 14
+)
+
+func isoBpfStmt(code: u16, k: u32) -> u64 {
+    return (code as u64) | ((k as u64) << 32)
+}
+
+func isoBpfJump(code: u16, k: u32, jt: u8, jf: u8) -> u64 {
+    return (code as u64) | ((jt as u64) << 16) | ((jf as u64) << 24) | ((k as u64) << 32)
+}
+
+// Every number below belongs to the native ABI. The architecture check
+// and exact allowlist both precede the default denial.
+func isoAllow(mut calls: []mut u32, n: usize, amd: u32, arm: u32) -> usize {
+    calls[n] = if os_arm64() {
+        arm
+    } else {
+        amd
+    }
+    return n + 1
+}
+
+func isoApplyLandlockReadOnly() -> bool {
+    if sys(444, 0, 0, IsoLandlockVersionFlag, 0, 0, 0) < 3 {
+        return false
+    }
+    var attr: [1]u64 = [IsoLandlockAbi1WriteMask | IsoLandlockAccessRefer | IsoLandlockAccessTruncate]
+    let rs = sys(444, (&attr[0]) as usize, 8, 0, 0, 0, 0)
+    if rs < 0 {
+        return false
+    }
+    let rc = sys(446, rs as usize, 0, 0, 0, 0, 0)
+    return sys(3, rs as usize, 0, 0, 0, 0, 0) == 0 && rc == 0
+}
+
+// Preserve only explicitly granted standard streams and the private result
+// pipe. A pre-opened descriptor must not confer any extra file permissions.
+func isoCloseInherited(mask: u64, result: i32) -> bool {
+    for fd in 0..3 {
+        if fd as i32 != result && (mask & (IsoCapStdin << fd)) == 0 {
+            let rc = sys(3, fd, 0, 0, 0, 0, 0)
+            if rc < 0 && rc != -9 {
+                return false
+            }
+        }
+    }
+    var first: usize = 3
+    if result >= 3 {
+        if result > 3 && sys(436, first, result as usize - 1, 0, 0, 0, 0) < 0 {
+            return false
+        }
+        first = result as usize + 1
+    }
+    return sys(436, first, 0xffffffff, 0, 0, 0, 0) == 0
+}
+
+func isoInstallFilter(mask: u64, result: i32) -> bool {
+    if sys(157, IsoPrSetNoNewPrivs, 1, 0, 0, 0, 0) < 0 || !isoCloseInherited(mask, result) {
+        return false
+    }
+    let netAll = (mask & IsoCapNetAll) == IsoCapNetAll
+    let readFiles = (mask & IsoCapFsRo) != 0
+    let writeFiles = (mask & IsoCapFsWo) != 0
+    if readFiles && !writeFiles && !isoApplyLandlockReadOnly() {
+        return false
+    }
+    var calls: [64]u32
+    var n: usize = 0
+    n = isoAllow(calls, n, 231, 94) // exit_group
+    n = isoAllow(calls, n, 60, 93) // exit
+    n = isoAllow(calls, n, 3, 57) // close
+    if readFiles || netAll || (mask & IsoCapStdin) != 0 {
+        n = isoAllow(calls, n, 0, 63) // read
+    }
+    if (mask & IsoCapClockRo) != 0 {
+        n = isoAllow(calls, n, 228, 113) // clock_gettime
+        n = isoAllow(calls, n, 35, 101) // nanosleep
+        n = isoAllow(calls, n, 230, 115) // clock_nanosleep
+    }
+    if (mask & IsoCapRandRo) != 0 {
+        n = isoAllow(calls, n, 318, 278) // getrandom
+    }
+    if readFiles {
+        n = isoAllow(calls, n, 2, 56) // open or openat
+        n = isoAllow(calls, n, 5, 80) // fstat
+        n = isoAllow(calls, n, 8, 62) // lseek
+        n = isoAllow(calls, n, 9, 222) // mmap
+        n = isoAllow(calls, n, 11, 215) // munmap
+        n = isoAllow(calls, n, 17, 67) // pread64
+        n = isoAllow(calls, n, 21, 48) // access or faccessat
+        n = isoAllow(calls, n, 28, 233) // madvise
+        n = isoAllow(calls, n, 89, 78) // readlink or readlinkat
+        n = isoAllow(calls, n, 217, 61) // getdents64
+    }
+    if writeFiles {
+        n = isoAllow(calls, n, 18, 68) // pwrite64
+        n = isoAllow(calls, n, 74, 82) // fsync
+        n = isoAllow(calls, n, 77, 46) // ftruncate
+        n = isoAllow(calls, n, 82, 38) // rename
+        n = isoAllow(calls, n, 83, 34) // mkdir
+        n = isoAllow(calls, n, 84, 35) // rmdir
+        n = isoAllow(calls, n, 87, 35) // unlink
+        n = isoAllow(calls, n, 88, 36) // symlink
+        n = isoAllow(calls, n, 90, 53) // chmod
+    }
+    if netAll {
+        n = isoAllow(calls, n, 7, 73) // poll
+        n = isoAllow(calls, n, 41, 198) // socket
+        n = isoAllow(calls, n, 42, 203) // connect
+        n = isoAllow(calls, n, 44, 206) // sendto
+        n = isoAllow(calls, n, 45, 207) // recvfrom
+        n = isoAllow(calls, n, 48, 210) // shutdown
+        n = isoAllow(calls, n, 49, 200) // bind
+        n = isoAllow(calls, n, 50, 201) // listen
+        n = isoAllow(calls, n, 51, 204) // getsockname
+        n = isoAllow(calls, n, 52, 205) // getpeername
+        n = isoAllow(calls, n, 54, 208) // setsockopt
+        n = isoAllow(calls, n, 55, 209) // getsockopt
+        n = isoAllow(calls, n, 288, 242) // accept4
+    }
+    let arch = if os_arm64() {
+        IsoAuditArchAarch64
+    } else {
+        IsoAuditArchX86_64
+    }
+    var filter: [96]u64
+    filter[0] = isoBpfStmt(IsoBpfLdWAbs, 4)
+    filter[1] = isoBpfJump(IsoBpfJmpJeqK, arch, 1, 0)
+    filter[2] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+    filter[3] = isoBpfStmt(IsoBpfLdWAbs, 0)
+    var flen: usize = 4
+    // Only the result pipe and granted outputs can receive writes unless
+    // the child may open its own writable files or sockets.
+    if netAll || writeFiles {
+        n = isoAllow(calls, n, 1, 64)
+    } else {
+        let writeNr: u32 = if os_arm64() {
+            64u32
+        } else {
+            1u32
+        }
+        let start = flen
+        flen += 1
+        filter[flen] = isoBpfStmt(IsoBpfLdWAbs, 16)
+        flen += 1
+        for fd in 1..3 {
+            if (mask & (IsoCapStdin << fd)) != 0 {
+                filter[flen] = isoBpfJump(IsoBpfJmpJeqK, fd as u32, 0, 1)
+                filter[flen + 1] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+                flen += 2
+            }
+        }
+        if result >= 0 {
+            filter[flen] = isoBpfJump(IsoBpfJmpJeqK, result as u32, 0, 1)
+            filter[flen + 1] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+            flen += 2
+        }
+        filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+        filter[start] = isoBpfJump(IsoBpfJmpJeqK, writeNr, 0, (flen - start) as u8)
+        flen += 1
+    }
+    for i in 0..n {
+        filter[flen] = isoBpfJump(IsoBpfJmpJeqK, calls[i], (n - i) as u8, 0)
+        flen += 1
+    }
+    filter[flen] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetKillProcess)
+    filter[flen + 1] = isoBpfStmt(IsoBpfRetK, IsoSeccompRetAllow)
+    var prog: [2]u64 = [(flen + 2) as u64, (&filter[0]) as u64]
+    return sys(317, IsoSeccompSetModeFilter, 0, (&prog[0]) as usize, 0, 0, 0) == 0
+}
+
+func isolateEnter(mask: u64) -> i64 {
+    return isolateEnterPipe(mask, -1)
+}
+
+func isolateEnterPipe(mask: u64, result: i32) -> i64 {
+    if os_darwin() || os_windows() {
+        return -38
+    }
+    let pid = sys(57, 0, 0, 0, 0, 0, 0)
+    if pid != 0 {
+        return pid
+    }
+    if !isoInstallFilter(mask, result) {
+        isolateFinish(71)
+    }
+    return 0
+}
+
+func isolateWait(pid: i64) -> i32 {
+    if os_darwin() || os_windows() {
+        return -38
+    }
+    if pid <= 0 {
+        return -22
+    }
+    var status: i32
+    var rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    while rc == -4 {
+        rc = sys(61, pid as usize, (&status) as usize, 0, 0, 0, 0)
+    }
+    if rc < 0 {
+        return rc as i32
+    }
+    if (status & 127) != 0 {
+        return 0 - (status & 127)
+    }
+    return (status >> 8) & 255
+}
+
+func isolateFinish(code: i32) {
+    if os_darwin() || os_windows() {
+        os.exit(code)
+    }
+    sys(231, code as usize, 0, 0, 0, 0, 0)
+}
+
+func isolateClose(fd: i32) {
+    if fd >= 0 {
+        sys(3, fd as usize, 0, 0, 0, 0, 0)
+    }
+}
+
+func isolatePipeOpen(mut fds: []mut i32) -> i32 {
+    if os_darwin() || os_windows() {
+        return -38
+    }
+    if fds.len < 2 {
+        return -22
+    }
+    let rc = sys(293, (&fds[0]) as usize, IsoOCloexec, 0, 0, 0, 0)
+    if rc < 0 {
+        return rc as i32
+    }
+    return 0
+}
+
+func isolatePipeWriteI32(fd: i32, v: i32) {
+    var buf: [4]u8
+    let u = v as u32
+    buf[0] = (u & 255) as u8
+    buf[1] = ((u >> 8) & 255) as u8
+    buf[2] = ((u >> 16) & 255) as u8
+    buf[3] = ((u >> 24) & 255) as u8
+    var written: usize = 0
+    while written < 4 {
+        let rc = sys(1, fd as usize, (&buf[written]) as usize, 4 - written, 0, 0, 0)
+        if rc == -4 {
+            continue
+        }
+        if rc <= 0 {
+            break
+        }
+        written += rc as usize
+    }
+    isolateClose(fd)
+}
+
+func isolatePipeReadI32(fd: i32) -> i32 {
+    var buf: [4]u8
+    var got: usize = 0
+    while got < 4 {
+        let rc = sys(0, fd as usize, (&buf[got]) as usize, 4 - got, 0, 0, 0)
+        if rc == -4 {
+            continue
+        }
+        if rc <= 0 {
+            isolateClose(fd)
+            return -71
+        }
+        got += rc as usize
+    }
+    isolateClose(fd)
+    let u = (buf[0] as u32) | ((buf[1] as u32) << 8) | ((buf[2] as u32) << 16) | ((buf[3] as u32) << 24)
+    return u as i32
+}

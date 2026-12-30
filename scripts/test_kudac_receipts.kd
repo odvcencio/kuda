@@ -1,0 +1,426 @@
+#!/usr/bin/env -S kuda run
+
+// Unified post-quantum signed verification receipts:
+//   - build --seal / --seal=strict embeds "verification" proof metadata
+//   - build --seal --sign-key=<keyfile> signs with ML-DSA-65 (kuda-seal-v1)
+//   - verify-receipt [--pubkey <hex>] [--require-signed] [--require-ct] [--require-rt] [--json]
+//   - cell-run compatibility with ML-DSA-65 signed binaries
+//   - linux/arm64 --seal --sign-key=<keyfile> cross-compiled signed EM_AARCH64 ELF
+var pool: [1048576]u8
+
+var used: usize
+
+var binBuf: [262144]u8
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var landlock: bool
+
+var passed: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(file: str, data: []u8) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data)
+    return res.err == 0 && res.val == data.len
+}
+
+func readAll(file: str) -> []u8 uses /fs:ro {
+    let fd = fs.open_ro(file)
+    if fd.err != 0 {
+        return binBuf[0..0]
+    }
+    var n: usize = 0
+    while n < binBuf.len {
+        let part = fs.pread(fd.val, n as u64, binBuf[n..binBuf.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    fs.close(fd.val)
+    return binBuf[0..n]
+}
+
+func check(name: str, ok: bool, detail: str) uses /io/stdout:wo, /io/stderr:wo {
+    if ok {
+        println("PASS {}", name)
+        passed += 1
+    } else {
+        eprintln("FAIL {}: {}", name, detail)
+        failed += 1
+    }
+}
+
+func sealFlag() -> str {
+    if landlock {
+        return "--seal"
+    }
+    return "--seal=seccomp"
+}
+
+func findBytes(hay: []u8, needle: []u8) -> usize {
+    if needle.len == 0 || needle.len > hay.len {
+        return hay.len
+    }
+    for i in 0..hay.len - needle.len + 1 {
+        if hay[i..i + needle.len].as_str() == needle.as_str() {
+            return i
+        }
+    }
+    return hay.len
+}
+
+func flipHexAt(b: u8) -> u8 {
+    if b == 48u8 {
+        return 49u8
+    }
+    return 48u8
+}
+
+func copyWithFlips(src: str, dst: str, marker: str, delta: usize, nonHex: bool) -> bool uses /fs:rw {
+    let data = readAll(src)
+    if data.len == 0 {
+        return false
+    }
+    let at = findBytes(data, marker.bytes())
+    if at >= data.len || at + marker.len + delta >= data.len {
+        return false
+    }
+    let target = at + marker.len + delta
+    if nonHex {
+        binBuf[target] = 122u8 // 'z'
+    } else {
+        binBuf[target] = flipHexAt(binBuf[target])
+    }
+    fs.unlink(dst)
+    return fs.create_executable(dst, binBuf[0..data.len]).err == 0
+}
+
+func extractPubkey(keyText: str) -> str {
+    var start: usize = 0
+    for i in 0..keyText.len + 1 {
+        if i < keyText.len && keyText[i] != 10u8 {
+            continue
+        }
+        let line = str.slice(keyText, start, i)
+        start = i + 1
+        if line.starts_with("pubkey=") {
+            return cat(str.slice(line, 7, line.len), "")
+        }
+    }
+    return ""
+}
+
+func extractSeed(keyText: str) -> str {
+    var start: usize = 0
+    for i in 0..keyText.len + 1 {
+        if i < keyText.len && keyText[i] != 10u8 {
+            continue
+        }
+        let line = str.slice(keyText, start, i)
+        start = i + 1
+        if line.starts_with("seed=") {
+            return cat(str.slice(line, 5, line.len), "")
+        }
+    }
+    return ""
+}
+
+func leU16(data: []u8, at: usize) -> usize {
+    return (data[at] as usize) | ((data[at + 1] as usize) << 8)
+}
+
+func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let verifiedSrc = path("verified.kd")
+    let verifiedCode = """
+        pkg verified
+        @constant_time
+        func ct_eq(a: u64, b: u64) -> u64 {
+            let diff = a ^ b
+            return diff | (0 - diff)
+        }
+        @realtime(max_stack = 4KiB, alloc = 0)
+        func rt_step(x: u64) -> u64 {
+            return ct_eq(x, 42)
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("ok {}", rt_step(42))
+            return 0
+        }
+        """
+    let plainSrc = path("plain.kd")
+    let plainCode = "pkg plain\nfunc main() -> i32 uses /io/stdout:wo { println(\"plain\"); return 0 }\n"
+    let rtOnlySrc = path("rt_only.kd")
+    let rtOnlyCode = """
+        pkg rtonly
+        @realtime(max_stack = 4KiB, alloc = 0)
+        func step(x: i32) -> i32 { return x + 1 }
+        func main() -> i32 uses /io/stdout:wo { println("{}", step(1)); return 0 }
+        """
+    let ctOnlySrc = path("ct_only.kd")
+    let ctOnlyCode = """
+        pkg ctonly
+        @constant_time
+        func mix(a: u64, b: u64) -> u64 { return a ^ b }
+        func main() -> i32 uses /io/stdout:wo { println("{}", mix(3, 5)); return 0 }
+        """
+    if !save(verifiedSrc, verifiedCode.bytes()) || !save(plainSrc, plainCode.bytes()) || !save(rtOnlySrc, rtOnlyCode.bytes()) || !save(ctOnlySrc, ctOnlyCode.bytes()) {
+        check("write fixtures", false, "cannot write .kd fixtures")
+        return
+    }
+    // Probe whether this kernel supports Landlock ABI 3 for live execution.
+    let probeBin = path("probe")
+    let probeArgs: [8]str = ["-i", "PATH=", compiler, "build", "--seal", "-o", probeBin, plainSrc]
+    landlock = true
+    if run("/usr/bin/env", probeArgs) == 0 {
+        let empty: [0]str = []
+        let prc = run(probeBin, empty[..])
+        if prc == 71 && str.contains(text(), "seal: cannot deny file writes") {
+            landlock = false
+            println("SKIP live Landlock run: kernel lacks Landlock ABI 3")
+        }
+    }
+    // 1. Keygen two independent ML-DSA-65 keypairs.
+    let keyPath = path("key.txt")
+    let otherKeyPath = path("other_key.txt")
+    let kg1: [5]str = ["mod", "keygen", "--out", keyPath, "--json"]
+    let kg2: [5]str = ["mod", "keygen", "--out", otherKeyPath, "--json"]
+    let kgOk = run(compiler, kg1) == 0 && run(compiler, kg2) == 0
+    check("kuda mod keygen creates keypairs", kgOk, text())
+    if !kgOk {
+        return
+    }
+    let keyBytes = readAll(keyPath)
+    let pubkey = extractPubkey(keyBytes.as_str())
+    let seedHex = extractSeed(keyBytes.as_str())
+    let otherBytes = readAll(otherKeyPath)
+    let wrongPubkey = extractPubkey(otherBytes.as_str())
+    check("keyfiles contain 3904-hex ML-DSA-65 pubkey and 64-hex seed", pubkey.len == 3904 && wrongPubkey.len == 3904 && seedHex.len == 64 && pubkey != wrongPubkey, "bad keyfile lengths")
+    // 2. --sign-key error handling.
+    let badOut = path("bad_out")
+    let noSeal: [7]str = [compiler, "build", cat("--sign-key=", keyPath), "-o", badOut, plainSrc, ""]
+    let noSealRc = run(compiler, noSeal[1..6])
+    let noSealOut = cat(text(), "")
+    check("--sign-key without --seal exits 2", noSealRc == 2 && str.contains(noSealOut, "--sign-key needs --seal"), noSealOut)
+    let missKey: [6]str = ["build", "--seal", cat("--sign-key=", path("missing_key.txt")), "-o", badOut, plainSrc]
+    let missRc = run(compiler, missKey)
+    check("--sign-key with unreadable keyfile exits 2", missRc == 2, text())
+    let badKeyPath = path("bad_key.txt")
+    let _ = save(badKeyPath, b"seed=nothex\n")
+    let badKey: [6]str = ["build", "--seal", cat("--sign-key=", badKeyPath), "-o", badOut, plainSrc]
+    let badRc = run(compiler, badKey)
+    check("--sign-key with malformed keyfile exits 2", badRc == 2, text())
+    // 3. Unsigned --seal binary passes verify-receipt and fails --require-signed.
+    let unsignedBin = path("plain_unsigned")
+    let ub: [8]str = ["-i", "PATH=", compiler, "build", sealFlag(), "-o", unsignedBin, plainSrc]
+    let ubRc = run("/usr/bin/env", ub)
+    check("build unsigned --seal plain binary", ubRc == 0, text())
+    let uv: [3]str = ["verify-receipt", "--json", unsignedBin]
+    let uvRc = run(compiler, uv)
+    let uvOut = cat(text(), "")
+    check("unsigned verify-receipt --json reports valid=true, signed=false", uvRc == 0 && str.contains(uvOut, "\"valid\":true") && str.contains(uvOut, "\"signed\":false") && str.contains(uvOut, "\"sig_valid\":false") && str.contains(uvOut, "\"verification\":{"), uvOut)
+    let uvr: [4]str = ["verify-receipt", "--require-signed", "--json", unsignedBin]
+    let uvrRc = run(compiler, uvr)
+    check("unsigned fails verify-receipt --require-signed", uvrRc == 1 && str.contains(text(), "\"valid\":false"), text())
+    check("plain receipts make no verification claims", str.contains(uvOut, "\"constant_time_verified\": false") && str.contains(uvOut, "\"realtime_verified\": false"), uvOut)
+    let recSrc = path("recursive.kd")
+    let recBin = path("recursive")
+    let recursive = """
+pkg main
+func recurse(n: usize) -> i32 {
+    if n == 0 { return 0 }
+    return 1 + recurse(n - 1)
+}
+func main() -> i32 { return recurse(os.argc()) }
+"""
+    let recArgs: [5]str = ["build", sealFlag(), "-o", recBin, recSrc]
+    let recOk = save(recSrc, recursive.bytes()) && run(compiler, recArgs) == 0
+    check("a recursive stack is unbounded", recOk && str.contains(readAll(cat(recBin, ".seal.json")).as_str(), "\"max_stack_bytes\": \"unbounded\""), text())
+    let largeSrc = path("large.kd")
+    let largeBin = path("large")
+    let large = """
+pkg main
+func main() -> i32 {
+    var buf: [65536]u8
+    let i = os.argc() % buf.len
+    buf[i] = 7u8
+    return buf[i] as i32
+}
+"""
+    let largeArgs: [5]str = ["build", sealFlag(), "-o", largeBin, largeSrc]
+    let largeOk = save(largeSrc, large.bytes()) && run(compiler, largeArgs) == 0
+    var bound: usize = 0
+    if largeOk {
+        let manifest = readAll(cat(largeBin, ".seal.json"))
+        let marker = b"\"max_stack_bytes\": "
+        var at = findBytes(manifest, marker) + marker.len
+        while at < manifest.len && manifest[at] >= 48u8 && manifest[at] <= 57u8 {
+            bound = bound * 10 + ((manifest[at] - 48u8) as usize)
+            at += 1
+        }
+    }
+    check("a 64 KiB local appears in the ordinary sealed stack bound", largeOk && bound >= 65536, text())
+    // 4. Signed --seal=strict binary with @constant_time + @realtime.
+    let signedBin = path("verified_signed")
+    let sb: [9]str = ["-i", "PATH=", compiler, "build", "--seal=strict", cat("--sign-key=", keyPath), "-o", signedBin, verifiedSrc]
+    let sbRc = run("/usr/bin/env", sb)
+    check("build --seal=strict --sign-key= verified.kd", sbRc == 0, text())
+    if sbRc != 0 {
+        return
+    }
+    // Check .seal.json sidecar contains signature & verification fields.
+    let sidecar = readAll(cat(signedBin, ".seal.json")).as_str()
+    check(".seal.json sidecar includes ML-DSA-65 signature and verification", str.contains(sidecar, "\"verification\":") && str.contains(sidecar, "\"seal_sha256\":") && str.contains(sidecar, "\"signature_alg\": \"ML-DSA-65\"") && str.contains(sidecar, "\"signer_pubkey\":") && str.contains(sidecar, "\"seal_signature\":"), sidecar)
+    // Verify JSON output with all --require-* flags.
+    let untrusted: [3]str = ["verify-receipt", "--require-signed", signedBin]
+    let refused = run(compiler, untrusted)
+    check("a trusted public key is required for signer identity", refused == 1 && str.contains(text(), "--pubkey"), text())
+    let sv: [8]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-ct", "--require-rt", "--json", signedBin]
+    let svRc = run(compiler, sv)
+    let svOut = cat(text(), "")
+    check("signed verify-receipt --require-signed --require-ct --require-rt --json", svRc == 0 && str.contains(svOut, "\"valid\":true") && str.contains(svOut, "\"signed\":true") && str.contains(svOut, "\"sig_valid\":true") && str.contains(svOut, "\"signature_alg\":\"ML-DSA-65\"") && str.contains(svOut, "\"constant_time_funcs\": 1") && str.contains(svOut, "\"realtime_funcs\": 1") && str.contains(svOut, "\"mir_coverage\": \""), svOut)
+    // Verify human output.
+    let sh: [6]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-ct", signedBin]
+    let shRc = run(compiler, sh)
+    let shOut = cat(text(), "")
+    check("signed verify-receipt human output includes sig and verification fields", shRc == 0 && str.contains(shOut, "signed: true") && str.contains(shOut, "sig_valid: true") && str.contains(shOut, "signature_alg: ML-DSA-65") && str.contains(shOut, "signer_pubkey: ") && str.contains(shOut, "verification: "), shOut)
+    // 5. --pubkey matches and rejects wrong key.
+    let pkOk: [5]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", signedBin]
+    let pkOkRc = run(compiler, pkOk)
+    check("verify-receipt --pubkey matches signer", pkOkRc == 0, text())
+    let pkBad: [5]str = ["verify-receipt", "--pubkey", wrongPubkey, "--require-signed", signedBin]
+    let pkBadRc = run(compiler, pkBad)
+    check("verify-receipt rejects wrong --pubkey", pkBadRc == 1, text())
+    let pkHexBad: [4]str = ["verify-receipt", "--pubkey", "nothex", signedBin]
+    let pkHexBadRc = run(compiler, pkHexBad)
+    check("verify-receipt rejects invalid --pubkey hex", pkHexBadRc == 1, text())
+    // 6. Tampering: 1 byte in binary, 1 byte in signature (hex flip & non-hex), 1 byte in manifest row.
+    let tampBin = path("tamp_bin")
+    let tampSigHex = path("tamp_sig_hex")
+    let tampSigNonHex = path("tamp_sig_z")
+    let tampManifest = path("tamp_manifest")
+    let tbOk = copyWithFlips(signedBin, tampBin, "ok ", 0, false)
+    let tsHexOk = copyWithFlips(signedBin, tampSigHex, "\"seal_signature\": \"", 10, false)
+    let tsZOk = copyWithFlips(signedBin, tampSigNonHex, "\"seal_signature\": \"", 10, true)
+    let tmOk = copyWithFlips(signedBin, tampManifest, "\"/io/stdout:wo\"", 1, false)
+    check("prepared tampered copies", tbOk && tsHexOk && tsZOk && tmOk, "marker not found")
+    let tv1: [5]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", tampBin]
+    check("1-byte tampered binary fails verify-receipt", run(compiler, tv1) == 1, text())
+    let tv2: [5]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", tampSigHex]
+    check("1-byte flipped signature hex fails verify-receipt", run(compiler, tv2) == 1, text())
+    let invalidCell: [2]str = ["cell-run", tampSigHex]
+    let invalidRc = run(compiler, invalidCell)
+    check("cell-run rejects invalid signatures before starting", invalidRc == 2 && str.contains(text(), "invalid signature"), text())
+    let tv3: [5]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", tampSigNonHex]
+    check("1-byte non-hex signature fails verify-receipt", run(compiler, tv3) == 1, text())
+    let tv4: [5]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", tampManifest]
+    check("1-byte tampered manifest fails verify-receipt", run(compiler, tv4) == 1, text())
+    // 7. --require-ct fails on non-CT (RT-only) binary; --require-rt fails on non-RT (CT-only) binary.
+    let rtBin = path("rt_only")
+    let ctBin = path("ct_only")
+    let rb: [8]str = ["-i", "PATH=", compiler, "build", sealFlag(), "-o", rtBin, rtOnlySrc]
+    let cb: [8]str = ["-i", "PATH=", compiler, "build", sealFlag(), "-o", ctBin, ctOnlySrc]
+    let rcbOk = run("/usr/bin/env", rb) == 0 && run("/usr/bin/env", cb) == 0
+    check("build rt_only and ct_only sealed binaries", rcbOk, text())
+    let rctFail: [3]str = ["verify-receipt", "--require-ct", rtBin]
+    check("--require-ct fails on non-CT binary", run(compiler, rctFail) == 1, text())
+    let rrtOk: [3]str = ["verify-receipt", "--require-rt", rtBin]
+    check("--require-rt passes on RT binary", run(compiler, rrtOk) == 0, text())
+    let rrtFail: [3]str = ["verify-receipt", "--require-rt", ctBin]
+    check("--require-rt fails on non-RT binary", run(compiler, rrtFail) == 1, text())
+    let rctOk: [3]str = ["verify-receipt", "--require-ct", ctBin]
+    check("--require-ct passes on CT binary", run(compiler, rctOk) == 0, text())
+    // 8. Raw 32-byte hex seed keyfile format works too.
+    let rawSeedKey = path("raw_seed.txt")
+    let _ = save(rawSeedKey, cat(seedHex, "\n").bytes())
+    let rawSigned = path("raw_signed")
+    let rsb: [9]str = ["-i", "PATH=", compiler, "build", sealFlag(), cat("--sign-key=", rawSeedKey), "-o", rawSigned, verifiedSrc]
+    let rsbRc = run("/usr/bin/env", rsb)
+    let rsv: [5]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", rawSigned]
+    check("raw 32-byte hex seed keyfile produces identical signer", rsbRc == 0 && run(compiler, rsv) == 0, text())
+    // 9. Signed sealed binary runs cleanly under kuda cell-run.
+    if landlock {
+        let cr: [2]str = ["cell-run", signedBin]
+        let crRc = run(compiler, cr)
+        let crOut = cat(text(), "")
+        check("signed sealed binary runs under kuda cell-run", crRc == 0 && crOut == "ok 0\n", crOut)
+    } else {
+        let cr: [3]str = ["cell-run", "--allow-weaker", signedBin]
+        let crRc = run(compiler, cr)
+        let crOut = cat(text(), "")
+        check("signed sealed binary runs under kuda cell-run --allow-weaker", crRc == 0 && crOut == "ok 0\n", crOut)
+    }
+    let crTamp: [2]str = ["cell-run", tampBin]
+    check("tampered signed binary refused by kuda cell-run", run(compiler, crTamp) == 2, text())
+    // 10. Cross-compiled linux/arm64 --seal --sign-key= produces signed EM_AARCH64 ELF.
+    let armBin = path("verified_arm64_signed")
+    let ab: [10]str = ["-i", "PATH=", compiler, "build", "--platform=linux/arm64", "--seal=strict", cat("--sign-key=", keyPath), "-o", armBin, verifiedSrc]
+    let abRc = run("/usr/bin/env", ab)
+    check("build linux/arm64 --seal=strict --sign-key=", abRc == 0, text())
+    if abRc == 0 {
+        let armBytes = readAll(armBin)
+        let isAarch64 = armBytes.len >= 20 && armBytes[0] == 0x7f && armBytes[1] == 69 && armBytes[2] == 76 && armBytes[3] == 70 && leU16(armBytes, 18) == 183
+        let av: [7]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-ct", "--require-rt", armBin]
+        let avRc = run(compiler, av)
+        check("linux/arm64 signed EM_AARCH64 passes verify-receipt --require-signed --require-ct --require-rt", isAarch64 && avRc == 0, text())
+    }
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() == 2 else {
+        eprintln("usage: test_kudac_receipts path-to-compiler")
+        return 2
+    }
+    compiler = os.argv(1)
+    let mk: [3]str = ["-d", "-t", "kudac-receipts.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temporary directory")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    suite()
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let _ = run("/bin/rm", cleanup)
+    println("receipts: {} passed, {} failed", passed, failed)
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}

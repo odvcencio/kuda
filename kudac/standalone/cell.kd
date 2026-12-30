@@ -16,8 +16,15 @@ const (
     SealHashKey: str = "\"seal_sha256\""
     SealHashPrefix: str = ",\n  \"seal_sha256\": \""
     SealHashSuffix: str = "\"\n}\n"
+    SealSigContext: str = "kuda-seal-v1"
+    SealSigMsgPrefix: str = "kuda-seal-v1:"
+    SealSigAlgPrefix: str = "\",\n  \"signature_alg\": \"ML-DSA-65\",\n  \"signer_pubkey\": \""
+    SealSigPkToSig: str = "\",\n  \"seal_signature\": \""
+    SealSigSuffix: str = "\"\n}\n"
     SealLimit: usize = 65536
     SealHexDigits: str = "0123456789abcdef"
+    EM_X86_64: usize = 62
+    EM_AARCH64: usize = 183
     // Minimum ELF header + 3 program headers (PT_LOAD RX, PT_LOAD RW BSS, PT_GNU_STACK).
     SealMinLoadEnd: usize = 232
     // Landlock names each right to a file by a bit. Version 1 has the first 13,
@@ -39,6 +46,7 @@ const (
 )
 
 struct Allowed {
+    mask: u64,
     read: bool,
     write: bool,
     scopedRead: bool,
@@ -74,6 +82,8 @@ var grantCount: usize
 var sealData: [SealLimit]u8
 
 var sealLoadEnd: usize
+
+var sealMachine: usize
 
 // --- The record in the program file ---
 func sectionEntry(name: usize, kind: usize, from: usize, size: usize) {
@@ -116,17 +126,40 @@ func putLeU64(mut out: []mut u8, val: usize) {
     }
 }
 
+// Locate the end of the unsigned manifest body before "seal_sha256", accepting
+// either an unsigned record or a signed record ending with exact ML-DSA-65
+// signature fields. Returns (bodyLen + 1) on success, or 0 if invalid.
+func parseSealTail(text: str) -> usize {
+    let unsignedTailLen = SealHashPrefix.len + 64 + SealHashSuffix.len
+    let signedTailLen = SealHashPrefix.len + 64 + SealSigAlgPrefix.len + ModHexPkLen + SealSigPkToSig.len + ModHexSigLen + SealSigSuffix.len
+    if text.len >= signedTailLen && text.ends_with(SealSigSuffix) {
+        let cand = text.len - signedTailLen
+        let algAt = cand + SealHashPrefix.len + 64
+        let pkAt = algAt + SealSigAlgPrefix.len
+        let midAt = pkAt + ModHexPkLen
+        if str.slice(text, cand, cand + SealHashPrefix.len) == SealHashPrefix && str.slice(text, algAt, algAt + SealSigAlgPrefix.len) == SealSigAlgPrefix && str.slice(text, midAt, midAt + SealSigPkToSig.len) == SealSigPkToSig {
+            return cand + 1
+        }
+    }
+    if text.len < unsignedTailLen || !text.ends_with(SealHashSuffix) {
+        return 0
+    }
+    let cand = text.len - unsignedTailLen
+    if str.slice(text, cand, cand + SealHashPrefix.len) != SealHashPrefix {
+        return 0
+    }
+    return cand + 1
+}
+
 // Parse the trailing "seal_sha256" digest from .kuda.seal strictly: it must
-// appear once, at the end of the JSON object, with 64 lowercase hex digits.
-func readSealHash(text: str, mut expected: []mut u32) -> bool {
-    let suffixLen = SealHashPrefix.len + 64 + SealHashSuffix.len
-    if text.len < suffixLen || !text.ends_with(SealHashSuffix) {
+// appear once, at the end of the unsigned manifest body (optionally followed
+// by exact ML-DSA-65 signature fields), with 64 lowercase hex digits.
+func readSealHash(text: str, mut expected: []mut u32, bodyLenOut: &mut usize) -> bool {
+    let tail = parseSealTail(text)
+    if tail == 0 {
         return false
     }
-    let prefixAt = text.len - suffixLen
-    if str.slice(text, prefixAt, prefixAt + SealHashPrefix.len) != SealHashPrefix {
-        return false
-    }
+    let prefixAt = tail - 1
     // Reject backslash escapes and duplicate "seal_sha256" keys earlier in the
     // record so escaped forms like "\u0073eal_sha256" cannot duplicate the key.
     let earlier = str.slice(text, 0, prefixAt)
@@ -150,6 +183,7 @@ func readSealHash(text: str, mut expected: []mut u32) -> bool {
         }
         expected[i] = word
     }
+    * bodyLenOut = prefixAt
     return true
 }
 
@@ -201,12 +235,15 @@ func verifySealDigest(fd: i32, loadEnd: usize, manifestBody: []u8, expected: []u
 // body and the loadable ELF segment with a domain-separated SHA-256 digest.
 // It comes after the part that the kernel loads, so the program in memory is
 // the same without it.
-func sealRecord(text: []u8) {
+func sealRecord(text: []u8) -> []u8 {
     if text.len < 3 || text[text.len - 3..text.len].as_str() != "\n}\n" {
         problem("--seal: malformed manifest")
     }
     let body = text[0..text.len - 3]
-    let embeddedLen = body.len + SealHashPrefix.len + 64 + SealHashSuffix.len
+    var embeddedLen = body.len + SealHashPrefix.len + 64 + SealHashSuffix.len
+    if sealSignKey != "" {
+        embeddedLen = body.len + SealHashPrefix.len + 64 + SealSigAlgPrefix.len + ModHexPkLen + SealSigPkToSig.len + ModHexSigLen + SealSigSuffix.len
+    }
     if embeddedLen > SealLimit {
         problem("--seal: the manifest is too long")
     }
@@ -228,7 +265,16 @@ func sealRecord(text: []u8) {
     raw(body)
     raw(SealHashPrefix.bytes())
     raw(digestHex)
-    raw(SealHashSuffix.bytes())
+    if sealSignKey != "" {
+        sealSignHash(digestHex[..])
+        raw(SealSigAlgPrefix.bytes())
+        raw(mod_hex_pk[0..ModHexPkLen])
+        raw(SealSigPkToSig.bytes())
+        raw(mod_hex_sig[0..ModHexSigLen])
+        raw(SealSigSuffix.bytes())
+    } else {
+        raw(SealHashSuffix.bytes())
+    }
     let names = pc
     raw(SealNames.bytes())
     while pc % 8 != 0 {
@@ -243,6 +289,7 @@ func sealRecord(text: []u8) {
     patch(40, table, 8)
     patch(58, 0x200030040, 6)
     programBytes = pc
+    return image[at..at + embeddedLen]
 }
 
 func readAt(fd: i32, from: usize, into: []mut u8) -> bool uses /fs:ro {
@@ -286,9 +333,9 @@ func sealOf(fd: i32) -> str uses /fs:ro {
     }
     let size = whole.val as usize
     let at = littleEndian(head, 40, 8)
-    // ELF, 64 bits, little endian, x86-64 (62) or aarch64 (183), exact header & section table sizes.
-    let arch = littleEndian(head, 18, 2)
-    if littleEndian(head, 0, 6) != 0x0102464c457f || (arch != 62 && arch != 183) || littleEndian(head, 32, 8) != 64 || littleEndian(head, 52, 6) != 0x000300380040 || littleEndian(head, 58, 6) != 0x200030040 {
+    let machine = littleEndian(head, 18, 2)
+    // ELF, 64 bits, little endian, x86-64 or aarch64, exact header & section table sizes.
+    if littleEndian(head, 0, 6) != 0x0102464c457f || (machine != EM_X86_64 && machine != EM_AARCH64) || littleEndian(head, 32, 8) != 64 || littleEndian(head, 52, 6) != 0x000300380040 || littleEndian(head, 58, 6) != 0x200030040 {
         return ""
     }
     if size < SealMinLoadEnd || !readAt(fd, 64, phdrs) {
@@ -342,22 +389,23 @@ func sealOf(fd: i32) -> str uses /fs:ro {
         return ""
     }
     sealLoadEnd = loadEnd
+    sealMachine = machine
     return sealData[0..length].as_str()
 }
 
 // Read the rows of main. A row that means nothing here grants nothing. The
 // result is false for a manifest of another form.
 func readRows(text: str) -> bool {
-    var headLen: usize = 0
-    if text.starts_with(SealHead) {
-        headLen = SealHead.len
-    } else if text.starts_with(SealHeadArm64) {
-        headLen = SealHeadArm64.len
-    } else {
+    var head = SealHead
+    if sealMachine == EM_AARCH64 {
+        head = SealHeadArm64
+    }
+    if !text.starts_with(head) {
         return false
     }
+    allowed = Allowed.{  }
     sealScopeCount = 0
-    var p = headLen
+    var p = head.len
     while p < text.len && text[p] == ByteQuote {
         let start = p + 1
         p = start
@@ -383,24 +431,25 @@ func readRows(text: str) -> bool {
 
 // The same meaning as declares() in authority.kd, including scoped /fs/<subpath>:ro|rw.
 func grantRow(row: str) -> bool {
-    if row == "/fs:ro" {
-        allowed.read = true
-    } else if row == "/fs:rw" || row == "/fs:ctl" {
-        allowed.read = true
-        allowed.write = true
+    var colon = row.len
+    for k in 0..row.len {
+        if row[k] == ByteColon {
+            colon = k
+            break
+        }
+    }
+    if colon == row.len {
+        return false
+    }
+    let path = str.slice(row, 0, colon)
+    let mode = str.slice(row, colon + 1, row.len)
+    let grant = capPathMask(path, mode)
+    allowed.mask |= grant
+    if path == "/fs" {
+        allowed.read = allowed.read || (grant & CapFsRo) != 0
+        allowed.write = allowed.write || (grant & CapFsUpdate) != 0
     } else if row.starts_with("/fs/") {
-        var colon = row.len
-        for k in 0..row.len {
-            if row[k] == ByteColon {
-                colon = k
-                break
-            }
-        }
-        if colon == row.len {
-            return false
-        }
         let sub = str.slice(row, 3, colon)
-        let mode = str.slice(row, colon + 1, row.len)
         if !validSealPath(sub) {
             return false
         }
@@ -419,15 +468,11 @@ func grantRow(row: str) -> bool {
         }
         sealScopes[sealScopeCount] = ScopedGrant.{ path: sub, write: isWrite }
         sealScopeCount += 1
-    } else if row.starts_with("/net:") || row.starts_with("/net/") {
-        allowed.network = true
-    } else if row == "/factotum:ro" || row == "/factotum:rw" || row == "/factotum:ctl" {
-        allowed.factotum = true
-    } else if row == "/env:ro" || row == "/env:rw" || row == "/env:ctl" {
-        allowed.environment = true
-    } else if row == "/io/stdin:ro" || row == "/io/stdin:rw" || row == "/io/stdin:ctl" {
-        allowed.input = true
     }
+    allowed.network = (allowed.mask & netGrantMask("", "rw")) != 0
+    allowed.factotum = (allowed.mask & CapFactotumRo) != 0
+    allowed.environment = (allowed.mask & CapEnvRo) != 0
+    allowed.input = (allowed.mask & CapIoStdin) != 0
     return true
 }
 
@@ -646,7 +691,7 @@ func weakerNote(what: str) uses /io/stderr:wo {
 }
 
 func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
-    if os.darwin() {
+    if os.darwin() || os.windows() {
         eprintln("cell-run needs Linux: only there can a program have a seal")
         return 2
     }
@@ -731,14 +776,26 @@ func cellCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/
         return 2
     }
     var expectedHash: [8]u32
-    if !readSealHash(record, expectedHash) {
+    var bodyLen: usize = 0
+    if !readSealHash(record, expectedHash, &mut bodyLen) {
         eprintln("cell-run: the seal in {} has a form that this compiler does not know", name)
         return 2
     }
-    let bodyLen = record.len - (SealHashPrefix.len + 64 + SealHashSuffix.len)
     if !verifySealDigest(program.val, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
         eprintln("cell-run: the seal in {} does not match its program digest", name)
         return 2
+    }
+    // A signed cell must have a valid signature, even when the caller has
+    // made no claim about the signer identity.
+    let hexAt = bodyLen + SealHashPrefix.len
+    if record.len > hexAt + 64 + SealHashSuffix.len {
+        let pkAt = hexAt + 64 + SealSigAlgPrefix.len
+        let sigAt = pkAt + ModHexPkLen + SealSigPkToSig.len
+        let sigErr = sealVerifySignature(str.slice(record, hexAt, hexAt + 64), str.slice(record, pkAt, pkAt + ModHexPkLen), str.slice(record, sigAt, sigAt + ModHexSigLen), "")
+        if sigErr != "" {
+            eprintln("cell-run: invalid signature on {}: {}", name, sigErr)
+            return 2
+        }
     }
     // Enforce declared /fs capability ceiling on EVERY --ro and --rw grant.
     for i in 0..grantCount {
