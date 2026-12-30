@@ -211,7 +211,7 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.wire` | read and write binary fields; CRC-32 (IEEE) | `EncodeUvarint(v: u64, mut dst: []mut u8) -> ?[]u8` |
 | `std.flate` | unpack gzip files and DEFLATE data | `Unpack(z: &mut Reader, data: []u8, out: []mut u8) -> usize ! FlateErr` |
 | `std.tar` | read tar archives | `CheckPath(path: []u8) -> void ! TarErr` |
-| `x.mdpp` | turn Markdown into HTML while the program runs, with formulas and footnotes | `Render(src: []u8, out: []mut u8) -> Result` |
+| `std.mdpp` | turn Markdown into HTML while the program runs, with formulas and footnotes | `Render(src: []u8, out: []mut u8) -> Result` |
 | `std.plan9` | read and write the messages of 9P2000.L, a protocol for files over a network, with `Tstatfs`, `Tlcreate`, `Tmkdir` and `Tunlinkat` (incl. `P9_DOTL_CREAT`); keep a table of open files; serve a folder of the host, read only if you ask (`ExportDirHandleFrame`); talk to a server over TCP or a Unix socket; check the seal of a program file (incl. `Factotum`) | `VerifyElfSeal(path: str, mut manifest_out: []mut u8, mut out_len: &mut usize) -> !SealInfo uses /fs:ro`, `ExportDirHandleFrame(root_dir: str, read_only: bool, st: &mut ExportDirState, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw` |
 | `std.factotum` | keep up to 32 secret keys in memory (`Vault`) with 4-version Transit rotation/rewrap, HMAC-SHA256, ChaCha20-Poly1305 AEAD, keyless ECDSA P-256 signing (`KEY_P256`, `VaultSignP256`, `/sign-p256/<name>`, `ClientSignP256`), metadata-only JSON, scrub and wipe; Shamir Secret Sharing over GF(256) (`ShamirSplit`, `ShamirSplitRand`, `ShamirCombine`, hex codecs); MEK wrapping and encrypted-at-rest storage (`WrapKey`, `UnwrapKey`, `EncryptSecretAtRest`, `DecryptSecretAtRest`); serve the keys as 9P2000.L files (`HandleFrame`, `HandleFrameScoped` with `PolicyScope`, `ServeConn`); a client that needs only `/factotum:ctl` and `/clock:ro` (`ClientDialUnix`) | `VaultSignP256(v: &Vault, name: str, digest32: []u8, mut der_sig_out: []mut u8) -> !usize`, `ClientSignP256(c: &mut Client, name: str, digest32: []u8, mut der_sig_out: []mut u8, timeout_ms: u32) -> !usize uses /factotum:ctl, /clock:ro`, `ShamirSplit(secret: []u8, total: u8, threshold: u8, entropy: []u8, mut shares_out: []mut u8) -> !usize`, `VaultTransitRewrap(v: &Vault, name: str, new_nonce12: []u8, aad: []u8, old_token: []u8, mut new_token: []mut u8) -> !usize`, `HandleFrameScoped(v: &mut Vault, st: &mut ServerState, scope: &PolicyScope, now_ms: i64, req: []u8, mut resp: []mut u8) -> !usize`, `ClientDialUnix(sock_path: str, timeout_ms: u32) -> !Client uses /factotum:ctl, /clock:ro` |
 | `std.task` | check KDT1 and KDJ1 frames; add up numbers in a fixed tree order | `Crc32c(data: []u8) -> u32` |
@@ -226,13 +226,13 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.tls` | TLS 1.3 client and server (RFC 8446) with hybrid post-quantum `X25519MLKEM768` (`0x11EC`), mutual TLS 1.3 (mTLS), and keyless Factotum P-256 signing hooks | `Connect`, `ConnectHybrid`, `ConnectMtls`, `ConnectHybridMtls`, `ConnectMtlsBegin`, `ConnectMtlsComplete`, `Accept`, `AcceptBegin`, `AcceptComplete`, `AcceptMtls`, `AcceptMtlsBegin`, `AcceptMtlsComplete`, `PeerCommonName`, `PeerIssuerCommonName`, `PeerCertSha256`, `PeerCertNotAfter`, `IsMutualTls` |
 | `std.x509` | read certificates, verify server and client chains, extract subject and issuer CN, generate self-signed and CA-issued P-256 v3 DER certs (local or keyless), and encode PEM | `Parse`, `Verify`, `VerifyClient`, `SubjectCN`, `IssuerCN`, `MakeSelfSignedP256`, `BuildLeafTbsP256`, `AssembleSignedCertP256`, `SignLeafCertP256`, `DerToPem` |
 | `std.mesh` | post-quantum zero-trust UDP mesh (`X25519` + `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`) with a 64-packet sliding `ReplayWindow`; see [the guide](#talk-to-another-node-over-udp) | `BuildHandshakeInit(local_id: &Identity, peer_pk: []u8, sender_id: u32, mut hs: &mut Handshake, mut out: []mut u8) -> !usize uses /rand:ro`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, `CloseSession`, `WipeHandshake`, `UdpBind`, `UdpSendPacket`, `UdpRecvPacket` |
-| `x.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
+| `std.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
 
 Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked.
 
 For mutual TLS with `std.tls`:
 
-- `AcceptMtls` refuses a client that has no certificate, a certificate that does not lead to `client_roots`, or a certificate without its key. In TLS 1.3 the client is done first: its `ConnectMtls` returns without an error, and its next `Read` gives `TlsErr.Alert(code)`. The code is 50 for no certificate, 48 for an unknown authority, 45 for a certificate outside its dates, 42 or 43 for another fault of the certificate, and 51 for the wrong key.
+- `AcceptMtls` refuses a client that has no certificate, a certificate that does not lead to `client_roots`, or a certificate without its key. In TLS 1.3 the client is done first: its `ConnectMtls` returns without an error, and its next `Read` gives `TlsErr.Alert(code)`. That holds for a client that reads before it writes. If the client writes first and the server has already closed the socket, the `Write` can fail, and the next `Read` then gives `TlsErr.Unexpected`. A server that wants such a client to get the reason calls `net.shutdown(fd, 1)` after the refusal and reads until the end before it closes the socket. The code is 50 for no certificate, 48 for an unknown authority, 45 for a certificate outside its dates, 42 or 43 for another fault of the certificate, and 51 for the wrong key.
 - Take the two steps from one pair: `AcceptBegin` with `AcceptComplete`, or `AcceptMtlsBegin` with `AcceptMtlsComplete`. A mix fails with `TlsErr.Unexpected`.
 - After an error of a connect or an accept, the `Conn` is closed and names no peer, also if it held an open connection before.
 - `PeerCommonName` is empty if no client was authenticated, and also if the certificate has no common name that can be read. `IsMutualTls` tells the two apart. Two certificates can have the same common name. `PeerCertSha256` is the digest of the whole certificate.
@@ -267,12 +267,10 @@ For mutual TLS with `std.tls`:
 |---|---|---|
 | `std.scene` | describe objects once and place them by reference | `Resolve(layers: []Layer, path: str) -> Result` |
 | `std.selena` | compile shaders to WGSL and Metal; build and measure shapes | `CompileShader(source: str, material: str, result: &mut ShaderOutput) -> bool` |
-| `x.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
-| `x.font` | read, change and write fonts | `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
-| `x.textlayout` | shape text, break lines and draw glyphs | `ParseFont(data: []u8) -> FontParseResult` |
-| `x.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
-| `x.netplay` | repeatable steps and random numbers for games over a network | `StepRngNext(state: u64) -> u64` |
-| `x.turboquant` | pack vectors into 2, 3 or 4 bits per value | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
+| `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
+| `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, WOFF1, WOFF2, Brotli) | `ParseFont(data: []u8) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
+| `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
+| `std.sci` | tensor indexes, signal processing, statistics, dual numbers, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
 `x.browser` exists only in a build with `--target=browser`. `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
 
@@ -544,7 +542,7 @@ func main() -> i32 {
 - `ConstTimeEq` looks at every byte of two inputs of the same length. The lengths are not secret. `ConstantTimeEq` is another name for it.
 - `HmacSha256Hex` writes the HMAC as 64 hexadecimal digits.
 
-**`x.web`.** Writers return the end of what they wrote, or `text.Bad()`.
+**`std.web`.** Writers return the end of what they wrote, or `text.Bad()`.
 
 | Calls | Rules |
 |---|---|

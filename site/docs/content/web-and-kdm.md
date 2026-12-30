@@ -2,7 +2,9 @@
 
 [[toc]]
 
-With `std.http` a web server is an ordinary Kuda program: one file to build and one file to copy to the machine. This one answers with a page and greets a visitor by name:
+Use [`std.http`](/api/std.http) for the request and response, [Kuda Markup](#kuda-markup) for reusable HTML, and [Shimu](#shimu-the-web-framework) for routing and sessions.
+
+This server answers at `/` and greets a visitor by name at `/hello`. Save it as `server.kd`.
 
 ```kuda
 pkg main
@@ -26,7 +28,9 @@ func answer(client: i32) uses /net:rw {
     if req.Is(http.Method.Get, b"/hello") {
         var space: [256]u8
         let name = req.QueryValue(b"name", space) ?? b"stranger"
-        res.StartHTML(200, b"")
+        guard res.StartHTML(200, b"") else {
+            return
+        }
         var page = res.Writer()
         page.Write(b"<p>Hello, ")
         page.WriteEsc(name)
@@ -82,7 +86,7 @@ Send everything that came from a visitor with `WriteEsc`. It replaces the charac
 | `res.Redirect(303, b"/")` | A new address |
 | `res.BadRequest(text)`, `res.NotFound(text)`, `res.InternalError(text)` | An error with a short text |
 
-`headers` holds complete lines, each with `\r\n` at its end, such as `b"Cache-Control: no-cache\r\n"`. Use `b""` when you have none. For sound and video, `http.BeginFile` and `http.PumpFile` also answer a browser that asks for one part of a file: [the reference has a sample](https://github.com/odvcencio/kuda/blob/main/docs/PACKAGES_AND_STDLIB.md#send-a-file-over-http). [Standard library](/docs/stdlib) lists the rest of `std.http`.
+`headers` holds complete lines, each with `\r\n` at its end, such as `b"Cache-Control: no-cache\r\n"`. Use `b""` when you have none. For sound and video, `http.BeginFile` and `http.PumpFile` also answer a browser that asks for one part of a file: [the reference has a sample](https://github.com/odvcencio/kuda/blob/main/docs/PACKAGES_AND_STDLIB.md#send-a-file-over-http). See the [full `std.http` reference](/api/std.http) for signatures and source links.
 
 ## Read a form
 
@@ -155,14 +159,14 @@ A task that waits for the network takes no thread. [Concurrency](/docs/concurren
 
 ## Remember a visitor
 
-`x.web` signs a session, so that a visitor cannot change the cookie:
+`std.web` signs a session, so that a visitor cannot change the cookie:
 
 ```kuda
 pkg main
 
 import (
     std.text
-    x.web
+    std.web
 )
 
 func main() uses /io/stdout:wo, /clock:ro {
@@ -191,7 +195,7 @@ in two hours: false
 changed: false
 ```
 
-Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `x.web` also has WebSocket frames, server-sent events and cache tags: [Extended modules](/docs/x-modules) lists them.
+Read the real key from the environment, and make each session id from random bytes. `web.SignCsrf` and `web.VerifyCsrf` protect a form in the same way. `std.web` also has WebSocket frames, server-sent events and cache tags: [Standard library](/docs/stdlib) lists them.
 
 ## Write the page's program in Kuda
 
@@ -245,7 +249,7 @@ For heavy math in the page, build a WebAssembly module instead. [Compilation tar
 
 ## Shimu, the web framework
 
-[Shimu](https://github.com/odvcencio/shimu) is a web framework in Kuda on top of `std.http`. It adds pages from a folder of files, HTML templates, signed forms, live updates and 3D scenes. Its command creates a project that you can change:
+[Shimu](https://shimu.m31labs.dev) builds on [`std.http`](/api/std.http). It adds file-based routes, HTML components, signed forms, live updates and 3D scenes. Follow the [Shimu setup guide](https://shimu.m31labs.dev/docs/getting-started) to install the `shimu` command. Then create an observing log.
 
 ```sh
 shimu new nightwatch --template dashboard --name nightwatch
@@ -253,7 +257,9 @@ cd nightwatch
 shimu dev
 ```
 
-Its README explains how to build the command and how to add a page.
+Start with [routes and server rendering](https://shimu.m31labs.dev/docs/routing-ssr) or [Kuda Markup components](https://shimu.m31labs.dev/docs/kdm-components). For graphics, follow [Shimu’s Selena walkthrough](https://shimu.m31labs.dev/docs/selena-graph) or open [Parallax](/scene3d) to see Shimu serve a live geometry stream.
+
+The Kuda website uses Shimu too. The [page templates](https://github.com/odvcencio/kuda/blob/main/site/pages/views.kdm) define the navigation and examples. The [reference renderer](https://github.com/odvcencio/kuda/blob/main/site/pages/reference.kd) writes the index, search results and chapter contents to one HTTP response.
 
 ## Kuda Markup
 
@@ -295,5 +301,7 @@ func main() uses /io/stdout:wo {
 ```
 
 Give `kuda run`, `kuda check` and `kuda build` the folder, not one file. A value in braces is escaped, so text from a visitor stays text. The function gives back the length of the HTML, and a number above `out.len` means that the buffer was too small. The two empty values are for HTML inside the component and for more attributes.
+
+To stream a large page directly into an HTTP response, mark the component `@stream`. The compiler generates `WriteCard`, which takes a chunk writer, the slot and your parameters. See [buffer and streaming renders](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md#dual-rendering-buffer-and-streaming).
 
 The compiler refuses markup that could run foreign code, such as `<script>` or `onclick="..."`: [Diagnostics](/docs/diagnostics) lists the codes. The [Kuda Markup reference](https://github.com/odvcencio/kuda/blob/main/docs/KUDA_MARKUP.md) describes the language.

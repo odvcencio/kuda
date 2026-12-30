@@ -1,0 +1,807 @@
+// std.gpu — deterministic in-memory GPU host simulator with issuer isolation,
+// copy alignment checks, VRAM budget caps, fault injection, deferred
+// out-of-order fence completion, device-loss invalidation, and SimOp tape.
+pkg std.gpu
+
+const (
+    SimMaxBuffers: usize = 32
+    SimMaxTextures: usize = 32
+    SimMaxShaders: usize = 32
+    SimMaxFences: usize = 64
+    SimTapeCap: usize = 256
+    SimMemCap: usize = 65536
+    SimMaxFreeRanges: usize = 64
+    SimKindMask: u32 = 0xf0000000
+    SimSlotMask: u32 = 0x0fffffff
+    SimKindBuffer: u32 = 0x10000000
+    SimKindTexture: u32 = 0x20000000
+    SimKindShader: u32 = 0x30000000
+)
+
+func decodeSimSlot(rawSlot: u32, wantKind: u32) -> i32 {
+    if (rawSlot & SimKindMask) != wantKind {
+        return -1
+    }
+    return (rawSlot & SimSlotMask) as i32
+}
+
+struct simFreeRange {
+    offset: usize,
+    size: usize,
+}
+
+enum SimErr {
+    BadIssuer,
+    DeviceLost,
+    BadHandle,
+    OutOfBudget,
+    BadAlign,
+    OutOfBounds,
+    TableFull,
+    FaultInjected,
+    SerialExhausted,
+    NoFence,
+}
+
+func simErrCode(err: SimErr) -> i32 {
+    return match err {
+        .BadIssuer => 1,
+        .DeviceLost => 2,
+        .BadHandle => 3,
+        .OutOfBudget => 4,
+        .BadAlign => 5,
+        .OutOfBounds => 6,
+        .TableFull => 7,
+        .FaultInjected => 8,
+        .SerialExhausted => 9,
+        .NoFence => 10,
+    }
+}
+
+enum SimOpKind : u8 {
+    CreateBuffer,
+    DestroyBuffer,
+    WriteBuffer,
+    ReadBuffer,
+    CreateTexture,
+    DestroyTexture,
+    CompileShader,
+    Submit,
+    PollFence,
+    WaitFence,
+    CompleteFence,
+    TriggerDeviceLoss,
+    RecoverDevice,
+    InjectFault,
+}
+
+enum SimFaultTarget : u8 {
+    None,
+    CreateBuffer,
+    WriteBuffer,
+    ReadBuffer,
+    CreateTexture,
+    CompileShader,
+    Submit,
+}
+
+struct SimOp {
+    seq: u64,
+    kind: SimOpKind,
+    deviceGen: u64,
+    id: u64,
+    arg0: u64,
+    arg1: u64,
+    status: i32,
+}
+
+struct simBuffer {
+    live: u8,
+    gen: u64,
+    offset: usize,
+    size: u64,
+}
+
+struct simTexture {
+    live: u8,
+    gen: u64,
+    width: u32,
+    height: u32,
+    bytes: u64,
+}
+
+struct simShader {
+    live: u8,
+    gen: u64,
+    key: CacheKey,
+}
+
+struct simFence {
+    used: u8,
+    done: u8,
+    fence: Fence,
+}
+
+struct GpuSim {
+    epoch: u64,
+    deviceGen: u64,
+    deviceLost: bool,
+    autoComplete: bool,
+    maxAllocBytes: u64,
+    usedBytes: u64,
+    nextSerial: u64,
+    genStartSerial: u64,
+    faultTarget: SimFaultTarget,
+    faultCount: u32,
+    buffers: [32]simBuffer,
+    liveBuffers: u32,
+    textures: [32]simTexture,
+    liveTextures: u32,
+    shaders: [32]simShader,
+    liveShaders: u32,
+    fences: [64]simFence,
+    inFlightFences: u32,
+    mem: [65536]u8,
+    memUsed: usize,
+    freeRanges: [64]simFreeRange,
+    freeCount: usize,
+    tape: [256]SimOp,
+    opCount: usize,
+    opSeq: u64,
+}
+
+func (self: &mut GpuSim) recordOp(kind: SimOpKind, id: u64, arg0: u64, arg1: u64, status: i32) {
+    self.opSeq += 1
+    if self.opCount < SimTapeCap {
+        self.tape[self.opCount] = SimOp.{ seq: self.opSeq, kind: kind, deviceGen: self.deviceGen, id: id, arg0: arg0, arg1: arg1, status: status }
+        self.opCount += 1
+    }
+}
+
+func (self: &mut GpuSim) consumeFault(target: SimFaultTarget) -> bool {
+    if self.faultTarget == target && self.faultCount > 0 {
+        self.faultCount -= 1
+        if self.faultCount == 0 {
+            self.faultTarget = .None
+        }
+        return true
+    }
+    return false
+}
+
+func (self: &mut GpuSim) Init(epoch: u64, maxAllocBytes: u64) {
+    self.epoch = epoch
+    self.deviceGen = 1
+    self.deviceLost = false
+    self.autoComplete = true
+    self.maxAllocBytes = maxAllocBytes
+    self.usedBytes = 0
+    self.nextSerial = 0
+    self.genStartSerial = 0
+    self.faultTarget = .None
+    self.faultCount = 0
+    self.liveBuffers = 0
+    self.liveTextures = 0
+    self.liveShaders = 0
+    self.inFlightFences = 0
+    self.memUsed = 0
+    self.freeRanges[0] = simFreeRange.{ offset: 0, size: SimMemCap }
+    self.freeCount = 1
+    for i in 1..SimMaxFreeRanges {
+        self.freeRanges[i] = simFreeRange.{ offset: 0, size: 0 }
+    }
+    self.opCount = 0
+    self.opSeq = 0
+    for i in 0..SimMaxBuffers {
+        self.buffers[i] = simBuffer.{ live: 0, gen: 1, offset: 0, size: 0 }
+    }
+    for i in 0..SimMaxTextures {
+        self.textures[i] = simTexture.{ live: 0, gen: 1, width: 0, height: 0, bytes: 0 }
+    }
+    for i in 0..SimMaxShaders {
+        self.shaders[i] = simShader.{ live: 0, gen: 1, key: CacheKey.{ lo: 0, hi: 0 } }
+    }
+    for i in 0..SimMaxFences {
+        self.fences[i] = simFence.{ used: 0, done: 0, fence: emptyFence() }
+    }
+}
+
+func (self: &mut GpuSim) SetMaxAllocBytes(maxBytes: u64) {
+    self.maxAllocBytes = maxBytes
+}
+
+func (self: &mut GpuSim) SetAutoComplete(autoComplete: bool) {
+    self.autoComplete = autoComplete
+}
+
+func (self: &mut GpuSim) InjectFault(target: SimFaultTarget, count: u32) {
+    self.faultTarget = target
+    self.faultCount = count
+    self.recordOp(.InjectFault, 0, count as u64, 0, 0)
+}
+
+func (self: &mut GpuSim) allocMemRange(size: usize) -> i32 {
+    guard size > 0 else {
+        return -1
+    }
+    for i in 0..self.freeCount {
+        if self.freeRanges[i].size >= size {
+            let off = self.freeRanges[i].offset
+            if self.freeRanges[i].size == size {
+                var j = i
+                while j + 1 < self.freeCount {
+                    self.freeRanges[j] = self.freeRanges[j + 1]
+                    j += 1
+                }
+                self.freeCount -= 1
+                self.freeRanges[self.freeCount] = simFreeRange.{ offset: 0, size: 0 }
+            } else {
+                self.freeRanges[i].offset += size
+                self.freeRanges[i].size -= size
+            }
+            return off as i32
+        }
+    }
+    return -1
+}
+
+func (self: &mut GpuSim) freeMemRange(offset: usize, size: usize) {
+    guard size > 0 else {
+        return
+    }
+    var ins = self.freeCount
+    for i in 0..self.freeCount {
+        if self.freeRanges[i].offset > offset {
+            ins = i
+            break
+        }
+    }
+    let mergePrev = ins > 0 && self.freeRanges[ins - 1].offset + self.freeRanges[ins - 1].size == offset
+    let mergeNext = ins < self.freeCount && offset + size == self.freeRanges[ins].offset
+    if mergePrev && mergeNext {
+        self.freeRanges[ins - 1].size += size + self.freeRanges[ins].size
+        var j = ins
+        while j + 1 < self.freeCount {
+            self.freeRanges[j] = self.freeRanges[j + 1]
+            j += 1
+        }
+        self.freeCount -= 1
+        self.freeRanges[self.freeCount] = simFreeRange.{ offset: 0, size: 0 }
+    } else if mergePrev {
+        self.freeRanges[ins - 1].size += size
+    } else if mergeNext {
+        self.freeRanges[ins].offset = offset
+        self.freeRanges[ins].size += size
+    } else if self.freeCount < SimMaxFreeRanges {
+        var j = self.freeCount
+        while j > ins {
+            self.freeRanges[j] = self.freeRanges[j - 1]
+            j -= 1
+        }
+        self.freeRanges[ins] = simFreeRange.{ offset: offset, size: size }
+        self.freeCount += 1
+    }
+}
+
+func (self: &mut GpuSim) CreateBuffer(issuer: u64, size: u64) -> ResourceId ! SimErr {
+    if issuer != self.epoch {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if self.deviceLost {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    if self.consumeFault(.CreateBuffer) {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.FaultInjected))
+        fail SimErr.FaultInjected
+    }
+    if size == 0 || (size % WebgpuCopyAlign) != 0 {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.BadAlign))
+        fail SimErr.BadAlign
+    }
+    if size > self.maxAllocBytes || self.usedBytes > self.maxAllocBytes - size {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.OutOfBudget))
+        fail SimErr.OutOfBudget
+    }
+    let sizeU = size as usize
+    if sizeU > SimMemCap - self.memUsed {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.OutOfBudget))
+        fail SimErr.OutOfBudget
+    }
+    var slot: i32 = -1
+    for i in 0..SimMaxBuffers {
+        if self.buffers[i].live == 0 {
+            slot = i as i32
+            break
+        }
+    }
+    if slot < 0 {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.TableFull))
+        fail SimErr.TableFull
+    }
+    let offI = self.allocMemRange(sizeU)
+    if offI < 0 {
+        self.recordOp(.CreateBuffer, 0, size, 0, simErrCode(.OutOfBudget))
+        fail SimErr.OutOfBudget
+    }
+    let off = offI as usize
+    self.memUsed += sizeU
+    for i in 0..sizeU {
+        self.mem[off + i] = 0
+    }
+    let su = slot as usize
+    let gen = self.buffers[su].gen
+    self.buffers[su] = simBuffer.{ live: 1, gen: gen, offset: off, size: size }
+    self.usedBytes += size
+    self.liveBuffers += 1
+    let taggedSlot = SimKindBuffer | (slot as u32)
+    let id = ResourceId.{ epoch: self.epoch, deviceGen: self.deviceGen, slot: taggedSlot, gen: gen }
+    self.recordOp(.CreateBuffer, gen, taggedSlot as u64, size, 0)
+    return id
+}
+
+func (self: &mut GpuSim) DestroyBuffer(issuer: u64, id: ResourceId) -> void ! SimErr {
+    if issuer != self.epoch || id.epoch != self.epoch {
+        self.recordOp(.DestroyBuffer, id.gen, id.slot as u64, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if id.deviceGen != self.deviceGen {
+        self.recordOp(.DestroyBuffer, id.gen, id.slot as u64, 0, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let slotI = decodeSimSlot(id.slot, SimKindBuffer)
+    if slotI < 0 {
+        self.recordOp(.DestroyBuffer, id.gen, id.slot as u64, 0, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let su = slotI as usize
+    if su >= SimMaxBuffers || self.buffers[su].live == 0 || self.buffers[su].gen != id.gen {
+        self.recordOp(.DestroyBuffer, id.gen, id.slot as u64, 0, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let bufSize = self.buffers[su].size
+    let bufOff = self.buffers[su].offset
+    self.buffers[su].live = 0
+    self.buffers[su].gen += 1
+    self.usedBytes -= bufSize
+    self.liveBuffers -= 1
+    self.memUsed -= bufSize as usize
+    self.freeMemRange(bufOff, bufSize as usize)
+    self.recordOp(.DestroyBuffer, id.gen, id.slot as u64, bufSize, 0)
+}
+
+func (self: &mut GpuSim) WriteBuffer(issuer: u64, id: ResourceId, offset: u64, data: []u8) -> void ! SimErr {
+    let dataLen = data.len as u64
+    if issuer != self.epoch || id.epoch != self.epoch {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if self.deviceLost {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    if self.consumeFault(.WriteBuffer) {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.FaultInjected))
+        fail SimErr.FaultInjected
+    }
+    if (offset % WebgpuCopyAlign) != 0 || (dataLen % WebgpuCopyAlign) != 0 {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.BadAlign))
+        fail SimErr.BadAlign
+    }
+    let slotI = decodeSimSlot(id.slot, SimKindBuffer)
+    if id.deviceGen != self.deviceGen || slotI < 0 {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let su = slotI as usize
+    if su >= SimMaxBuffers || self.buffers[su].live == 0 || self.buffers[su].gen != id.gen {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let buf = self.buffers[su]
+    if offset > buf.size || dataLen > buf.size - offset {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.OutOfBounds))
+        fail SimErr.OutOfBounds
+    }
+    let dstStart = buf.offset + (offset as usize)
+    let copied = storage.copy(self.mem[dstStart..dstStart + data.len], data)
+    guard copied == data.len else {
+        self.recordOp(.WriteBuffer, id.gen, offset, dataLen, simErrCode(.OutOfBounds))
+        fail SimErr.OutOfBounds
+    }
+    self.recordOp(.WriteBuffer, id.gen, offset, dataLen, 0)
+}
+
+func (self: &mut GpuSim) ReadBuffer(issuer: u64, id: ResourceId, offset: u64, mut dst: []mut u8) -> void ! SimErr {
+    let dstLen = dst.len as u64
+    if issuer != self.epoch || id.epoch != self.epoch {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if self.deviceLost {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    if self.consumeFault(.ReadBuffer) {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.FaultInjected))
+        fail SimErr.FaultInjected
+    }
+    if (offset % WebgpuCopyAlign) != 0 || (dstLen % WebgpuCopyAlign) != 0 {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.BadAlign))
+        fail SimErr.BadAlign
+    }
+    let slotI = decodeSimSlot(id.slot, SimKindBuffer)
+    if id.deviceGen != self.deviceGen || slotI < 0 {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let su = slotI as usize
+    if su >= SimMaxBuffers || self.buffers[su].live == 0 || self.buffers[su].gen != id.gen {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let buf = self.buffers[su]
+    if offset > buf.size || dstLen > buf.size - offset {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.OutOfBounds))
+        fail SimErr.OutOfBounds
+    }
+    let srcStart = buf.offset + (offset as usize)
+    let copied = storage.copy(dst, self.mem[srcStart..srcStart + dst.len])
+    guard copied == dst.len else {
+        self.recordOp(.ReadBuffer, id.gen, offset, dstLen, simErrCode(.OutOfBounds))
+        fail SimErr.OutOfBounds
+    }
+    self.recordOp(.ReadBuffer, id.gen, offset, dstLen, 0)
+}
+
+func (self: &mut GpuSim) CreateTexture(issuer: u64, width: u32, height: u32, bytesPerPixel: u32) -> ResourceId ! SimErr {
+    if issuer != self.epoch {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if self.deviceLost {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    if self.consumeFault(.CreateTexture) {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.FaultInjected))
+        fail SimErr.FaultInjected
+    }
+    if width == 0 || height == 0 || bytesPerPixel == 0 {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.BadAlign))
+        fail SimErr.BadAlign
+    }
+    let layout = RowLayoutNew((width as u64) * (bytesPerPixel as u64), height, WebgpuRowAlign)
+    guard layout.is_some() else {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.OutOfBudget))
+        fail SimErr.OutOfBudget
+    }
+    let lay = layout.unwrap_or(RowLayout.{ tightBpr: 0, alignedBpr: 0, rows: 0, align: 1 })
+    let totalOpt = lay.TotalBytes()
+    guard totalOpt.is_some() else {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.OutOfBudget))
+        fail SimErr.OutOfBudget
+    }
+    let bytes = totalOpt.unwrap_or(0)
+    if bytes > self.maxAllocBytes || self.usedBytes > self.maxAllocBytes - bytes {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.OutOfBudget))
+        fail SimErr.OutOfBudget
+    }
+    var slot: i32 = -1
+    for i in 0..SimMaxTextures {
+        if self.textures[i].live == 0 {
+            slot = i as i32
+            break
+        }
+    }
+    if slot < 0 {
+        self.recordOp(.CreateTexture, 0, width as u64, height as u64, simErrCode(.TableFull))
+        fail SimErr.TableFull
+    }
+    let su = slot as usize
+    let gen = self.textures[su].gen
+    self.textures[su] = simTexture.{ live: 1, gen: gen, width: width, height: height, bytes: bytes }
+    self.usedBytes += bytes
+    self.liveTextures += 1
+    let taggedSlot = SimKindTexture | (slot as u32)
+    let id = ResourceId.{ epoch: self.epoch, deviceGen: self.deviceGen, slot: taggedSlot, gen: gen }
+    self.recordOp(.CreateTexture, gen, taggedSlot as u64, bytes, 0)
+    return id
+}
+
+func (self: &mut GpuSim) DestroyTexture(issuer: u64, id: ResourceId) -> void ! SimErr {
+    if issuer != self.epoch || id.epoch != self.epoch {
+        self.recordOp(.DestroyTexture, id.gen, id.slot as u64, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    let slotI = decodeSimSlot(id.slot, SimKindTexture)
+    if id.deviceGen != self.deviceGen || slotI < 0 {
+        self.recordOp(.DestroyTexture, id.gen, id.slot as u64, 0, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let su = slotI as usize
+    if su >= SimMaxTextures || self.textures[su].live == 0 || self.textures[su].gen != id.gen {
+        self.recordOp(.DestroyTexture, id.gen, id.slot as u64, 0, simErrCode(.BadHandle))
+        fail SimErr.BadHandle
+    }
+    let bytes = self.textures[su].bytes
+    self.textures[su].live = 0
+    self.textures[su].gen += 1
+    self.usedBytes -= bytes
+    self.liveTextures -= 1
+    self.recordOp(.DestroyTexture, id.gen, id.slot as u64, bytes, 0)
+}
+
+func (self: &mut GpuSim) CompileShader(issuer: u64, key: CacheKey) -> ResourceId ! SimErr {
+    if issuer != self.epoch {
+        self.recordOp(.CompileShader, 0, key.lo, key.hi, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if self.deviceLost {
+        self.recordOp(.CompileShader, 0, key.lo, key.hi, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    if self.consumeFault(.CompileShader) {
+        self.recordOp(.CompileShader, 0, key.lo, key.hi, simErrCode(.FaultInjected))
+        fail SimErr.FaultInjected
+    }
+    var slot: i32 = -1
+    for i in 0..SimMaxShaders {
+        if self.shaders[i].live == 0 {
+            slot = i as i32
+            break
+        }
+    }
+    if slot < 0 {
+        self.recordOp(.CompileShader, 0, key.lo, key.hi, simErrCode(.TableFull))
+        fail SimErr.TableFull
+    }
+    let su = slot as usize
+    let gen = self.shaders[su].gen
+    self.shaders[su] = simShader.{ live: 1, gen: gen, key: key }
+    self.liveShaders += 1
+    let taggedSlot = SimKindShader | (slot as u32)
+    let id = ResourceId.{ epoch: self.epoch, deviceGen: self.deviceGen, slot: taggedSlot, gen: gen }
+    self.recordOp(.CompileShader, gen, key.lo, key.hi, 0)
+    return id
+}
+
+func (self: &mut GpuSim) Submit(issuer: u64) -> Fence ! SimErr {
+    if issuer != self.epoch {
+        self.recordOp(.Submit, 0, 0, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if self.deviceLost {
+        self.recordOp(.Submit, 0, 0, 0, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    if self.consumeFault(.Submit) {
+        self.recordOp(.Submit, 0, 0, 0, simErrCode(.FaultInjected))
+        fail SimErr.FaultInjected
+    }
+    if self.nextSerial == 0xffffffffffffffffu64 {
+        self.recordOp(.Submit, 0, 0, 0, simErrCode(.SerialExhausted))
+        fail SimErr.SerialExhausted
+    }
+    var slot: i32 = -1
+    for i in 0..SimMaxFences {
+        if self.fences[i].used == 0 {
+            slot = i as i32
+            break
+        }
+    }
+    // Recycle the oldest completed fence slot when the table is full.
+    if slot < 0 {
+        var oldestSerial: u64 = 0
+        for i in 0..SimMaxFences {
+            if self.fences[i].used != 0 && self.fences[i].done != 0 {
+                if slot < 0 || self.fences[i].fence.serial < oldestSerial {
+                    slot = i as i32
+                    oldestSerial = self.fences[i].fence.serial
+                }
+            }
+        }
+    }
+    if slot < 0 {
+        self.recordOp(.Submit, 0, 0, 0, simErrCode(.TableFull))
+        fail SimErr.TableFull
+    }
+    self.nextSerial += 1
+    let fence = Fence.{ epoch: self.epoch, deviceGen: self.deviceGen, serial: self.nextSerial }
+    let done: u8 = if self.autoComplete {
+        1
+    } else {
+        0
+    }
+    self.fences[slot as usize] = simFence.{ used: 1, done: done, fence: fence }
+    if done == 0 {
+        self.inFlightFences += 1
+    }
+    self.recordOp(.Submit, fence.serial, done as u64, 0, 0)
+    return fence
+}
+
+func (self: &mut GpuSim) findFence(fence: Fence) -> i32 {
+    for i in 0..SimMaxFences {
+        if self.fences[i].used != 0 && fenceEq(self.fences[i].fence, fence) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+// Historical semantics: every incomplete fence of the current deviceGen stays
+// resident in self.fences, so any serial in (genStartSerial, nextSerial] that
+// is absent from self.fences was completed and recycled.
+func (self: &GpuSim) isRecycledCompletedFence(fence: Fence) -> bool {
+    return fence.serial > self.genStartSerial && fence.serial <= self.nextSerial
+}
+
+func (self: &mut GpuSim) PollFence(fence: Fence) -> bool ! SimErr {
+    if fence.epoch != self.epoch {
+        self.recordOp(.PollFence, fence.serial, 0, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if fence.deviceGen != self.deviceGen {
+        self.recordOp(.PollFence, fence.serial, 0, 0, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    let idx = self.findFence(fence)
+    if idx < 0 {
+        if self.isRecycledCompletedFence(fence) {
+            self.recordOp(.PollFence, fence.serial, 1, 0, 0)
+            return true
+        }
+        self.recordOp(.PollFence, fence.serial, 0, 0, simErrCode(.NoFence))
+        fail SimErr.NoFence
+    }
+    let done = self.fences[idx as usize].done != 0
+    self.recordOp(.PollFence, fence.serial, if done {
+        1
+    } else {
+        0
+    }, 0, 0)
+    return done
+}
+
+func (self: &mut GpuSim) WaitFence(fence: Fence) -> bool ! SimErr {
+    if fence.epoch != self.epoch {
+        self.recordOp(.WaitFence, fence.serial, 0, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if fence.deviceGen != self.deviceGen {
+        self.recordOp(.WaitFence, fence.serial, 0, 0, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    let idx = self.findFence(fence)
+    if idx < 0 {
+        if self.isRecycledCompletedFence(fence) {
+            self.recordOp(.WaitFence, fence.serial, 1, 0, 0)
+            return true
+        }
+        self.recordOp(.WaitFence, fence.serial, 0, 0, simErrCode(.NoFence))
+        fail SimErr.NoFence
+    }
+    let iu = idx as usize
+    if self.fences[iu].done == 0 {
+        self.fences[iu].done = 1
+        self.inFlightFences -= 1
+    }
+    self.recordOp(.WaitFence, fence.serial, 1, 0, 0)
+    return true
+}
+
+func (self: &mut GpuSim) CompleteFence(fence: Fence) -> bool ! SimErr {
+    if fence.epoch != self.epoch {
+        self.recordOp(.CompleteFence, fence.serial, 0, 0, simErrCode(.BadIssuer))
+        fail SimErr.BadIssuer
+    }
+    if fence.deviceGen != self.deviceGen {
+        self.recordOp(.CompleteFence, fence.serial, 0, 0, simErrCode(.DeviceLost))
+        fail SimErr.DeviceLost
+    }
+    let idx = self.findFence(fence)
+    if idx < 0 {
+        if self.isRecycledCompletedFence(fence) {
+            self.recordOp(.CompleteFence, fence.serial, 0, 0, 0)
+            return false
+        }
+        self.recordOp(.CompleteFence, fence.serial, 0, 0, simErrCode(.NoFence))
+        fail SimErr.NoFence
+    }
+    let iu = idx as usize
+    if self.fences[iu].done != 0 {
+        self.recordOp(.CompleteFence, fence.serial, 0, 0, 0)
+        return false
+    }
+    self.fences[iu].done = 1
+    self.inFlightFences -= 1
+    self.recordOp(.CompleteFence, fence.serial, 1, 0, 0)
+    return true
+}
+
+func (self: &mut GpuSim) TriggerDeviceLoss() {
+    self.deviceLost = true
+    self.genStartSerial = self.nextSerial
+    for i in 0..SimMaxFences {
+        self.fences[i] = simFence.{ used: 0, done: 0, fence: emptyFence() }
+    }
+    self.inFlightFences = 0
+    self.recordOp(.TriggerDeviceLoss, self.deviceGen, 0, 0, 0)
+}
+
+func (self: &mut GpuSim) RecoverDevice() {
+    self.deviceGen += 1
+    self.genStartSerial = self.nextSerial
+    self.deviceLost = false
+    self.usedBytes = 0
+    self.memUsed = 0
+    self.freeRanges[0] = simFreeRange.{ offset: 0, size: SimMemCap }
+    self.freeCount = 1
+    for i in 1..SimMaxFreeRanges {
+        self.freeRanges[i] = simFreeRange.{ offset: 0, size: 0 }
+    }
+    self.liveBuffers = 0
+    self.liveTextures = 0
+    self.liveShaders = 0
+    self.inFlightFences = 0
+    for i in 0..SimMaxBuffers {
+        self.buffers[i].live = 0
+        self.buffers[i].gen += 1
+        self.buffers[i].offset = 0
+        self.buffers[i].size = 0
+    }
+    for i in 0..SimMaxTextures {
+        self.textures[i].live = 0
+        self.textures[i].gen += 1
+        self.textures[i].bytes = 0
+    }
+    for i in 0..SimMaxShaders {
+        self.shaders[i].live = 0
+        self.shaders[i].gen += 1
+    }
+    for i in 0..SimMaxFences {
+        self.fences[i] = simFence.{ used: 0, done: 0, fence: emptyFence() }
+    }
+    self.recordOp(.RecoverDevice, self.deviceGen, 0, 0, 0)
+}
+
+func (self: &GpuSim) OpCount() -> usize {
+    return self.opCount
+}
+
+func (self: &GpuSim) TapeOp(idx: usize) -> ?SimOp {
+    guard idx < self.opCount else {
+        return none
+    }
+    return some(self.tape[idx])
+}
+
+func (self: &GpuSim) LiveBuffers() -> u32 {
+    return self.liveBuffers
+}
+
+func (self: &GpuSim) LiveTextures() -> u32 {
+    return self.liveTextures
+}
+
+func (self: &GpuSim) LiveShaders() -> u32 {
+    return self.liveShaders
+}
+
+func (self: &GpuSim) InFlightFences() -> u32 {
+    return self.inFlightFences
+}
+
+func (self: &GpuSim) UsedBytes() -> u64 {
+    return self.usedBytes
+}
+
+func (self: &GpuSim) DeviceGen() -> u64 {
+    return self.deviceGen
+}
+
+func (self: &GpuSim) IsDeviceLost() -> bool {
+    return self.deviceLost
+}
