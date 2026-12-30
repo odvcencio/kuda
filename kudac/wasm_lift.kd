@@ -3,21 +3,29 @@ pkg kudac
 // Pure-Kuda WebAssembly 1.0 binary -> kudac/ir.kd lifter.
 // Decodes MVP i32/i64 functions with optional linear memory (lifted as a
 // bounds-checked `mem: []mut u8` slice parameter), structured control flow
-// (block/loop/if/else/end/br/br_if/return), and core integer/cmp/bitwise/shift/
-// div/conv ops directly into MIR so --target=gopkg emits both PureGo* twins
-// and NOSPLIT Plan 9 amd64 assembly.
+// (block/loop/if/else/end/br/br_if/return), non-recursive internal calls
+// (inlined into the caller's MIR up to depth 8), mutable/immutable i32/i64
+// globals initialized by constant expressions (lifted into function-entry
+// locals), active constant-offset data segments (emitted as InitData), and
+// core integer/cmp/bitwise/shift/div/conv ops directly into MIR so
+// --target=gopkg emits both PureGo* twins and NOSPLIT Plan 9 amd64 assembly.
 //
 // Fails closed with an explicit error on unsupported sections, imports, floats,
-// multi-value types, calls, globals usage, or unknown opcodes.
+// multi-value types, recursive calls, exported mutable globals, indirect calls,
+// passive/oversized data segments, memory.grow, or unknown opcodes.
 const (
     WL_MAX_TYPES: usize = 64
     WL_MAX_PARAMS: usize = 24
     WL_MAX_TY_PARAMS: usize = 512
     WL_MAX_FUNCS: usize = 128
+    WL_MAX_GLOBALS: usize = 32
+    WL_MAX_DATA_SEGS: usize = 64
+    WL_MAX_DATA_BYTES: usize = 65536
     WL_MAX_LOCALS: usize = 256
+    WL_MAX_MIR_LOCALS: usize = 224
     WL_MAX_FRAMES: usize = 64
     WL_MAX_STACK: usize = 64
-    WL_MAX_TMPS: usize = 16
+    WL_MAX_INLINE_DEPTH: usize = 8
     WL_VAL_VOID: u8 = 0x40u8
     WL_VAL_I32: u8 = 0x7fu8
     WL_VAL_I64: u8 = 0x7eu8
@@ -74,12 +82,40 @@ var wl_mem_ty: u32 = IR_NONE
 
 var wl_exp_seen: usize = 0
 
-// Per-function local table
+// Decoded globals (section 6)
+var wl_glob_count: usize = 0
+
+var wl_glob_ty: [32]u32
+
+var wl_glob_mut: [32]bool
+
+var wl_glob_init: [32]i64
+
+var wl_glob_exported: [32]bool
+
+// Decoded active data segments (section 11)
+var wl_data_count: usize = 0
+
+var wl_data_off: [64]u32
+
+var wl_data_start: [64]u32
+
+var wl_data_len: [64]u32
+
+var wl_data_buf: [65536]u8
+
+var wl_data_used: usize = 0
+
+var wl_data_emit_ready: bool = false
+
+// Per-function local table (scoped across inline calls)
 var wl_loc_ids: [256]u32
 
 var wl_loc_tys: [256]u32
 
 var wl_loc_count: usize = 0
+
+var wl_mir_loc_count: usize = 0
 
 var wl_mem_loc: u32 = IR_NONE
 
@@ -87,34 +123,79 @@ var wl_br_loc: u32 = IR_NONE
 
 var wl_addr_loc: u32 = IR_NONE
 
-var wl_tmp_i32: [16]u32
+var wl_glob_loc: [32]u32
 
-var wl_tmp_i64: [16]u32
-
-var wl_tmp_i32_n: usize = 0
-
-var wl_tmp_i64_n: usize = 0
-
-// Pre-scan results
+// Pre-scan results (accumulated across recursive tree prescan)
 var wl_ps_uses_mem: bool = false
 
 var wl_ps_uses_br_tgt: bool = false
 
-var wl_ps_code_start: usize = 0
+var wl_ps_uses_glob: [32]bool
+
+var wl_ps_any_glob: bool = false
+
+var wl_ps_single_br_tgt: bool = false
+
+var wl_ps_single_wrapped_root: bool = false
 
 var wl_ps_frame_kind: [64]u32
 
-var wl_ps_frame_branch_from_inner: [64]bool
-
-var wl_ps_frame_branched: [64]bool
-
-var wl_ps_frame_res_ty: [64]u32
-
 var wl_ps_frame_idx_map: [256]u32
 
-var wl_ps_frame_seq: u32 = 0
-
 var wl_ps_depth: usize = 0
+
+// Inline call stack & saved caller state (.bss)
+var wl_call_stack: [8]usize
+
+var wl_call_depth: usize = 0
+
+var wl_inline_depth: usize = 0
+
+var wl_inline_root_fr: usize = 0
+
+var wl_sv_pos: [8]usize
+
+var wl_sv_end: [8]usize
+
+var wl_sv_loc_count: [8]usize
+
+var wl_sv_loc_ids: [8][256]u32
+
+var wl_sv_loc_tys: [8][256]u32
+
+var wl_sv_meta_count: [8]usize
+
+var wl_sv_meta_off: [8][256]u32
+
+var wl_sv_meta_branched: [8][256]bool
+
+var wl_sv_meta_inner_br: [8][256]bool
+
+var wl_sv_ret_ty: [8]u32
+
+var wl_sv_inline_root: [8]usize
+
+var wl_ps_sv_pos: [8]usize
+
+var wl_ps_sv_end: [8]usize
+
+var wl_ps_sv_depth: [8]usize
+
+var wl_ps_sv_fkind: [8][64]u32
+
+var wl_ps_sv_fmap: [8][64]u32
+
+var wl_ps_sv_mcount: [8]usize
+
+var wl_ps_sv_moff: [8][256]u32
+
+var wl_ps_sv_mbr: [8][256]bool
+
+var wl_ps_sv_minn: [8][256]bool
+
+var wl_arg_ex_tmp: [24]u32
+
+var wl_arg_ty_tmp: [24]u32
 
 // Active lifting frame stack
 var wl_fr_kind: [64]u32
@@ -149,8 +230,6 @@ var wl_fr_wrapped: [64]bool
 
 var wl_fr_branched: [64]bool
 
-var wl_fr_outer_id: [64]u32
-
 var wl_fr_top: usize = 0
 
 var wl_fr_seq: u32 = 0
@@ -171,9 +250,7 @@ var wl_cur_uses_br_tgt: bool = false
 
 var wl_cur_uses_mem: bool = false
 
-var wl_cur_param_count: usize = 0
-
-// Record per-function frame metadata keyed by bytecode offset (prescan -> lift)
+// Per-function frame metadata keyed by bytecode offset
 var wl_meta_off: [256]u32
 
 var wl_meta_branched: [256]bool
@@ -268,6 +345,19 @@ func wl_rd_sleb32(data: []u8, out: &mut i32) -> bool {
         if !wl_rd_u8(data, &mut b) {
             return false
         }
+        if count == 4u32 {
+            // Canonical 5th byte: continuation bit 0, upper bits match bit 3 (sign).
+            if (b & 0x80u8) != 0u8 {
+                wl_set_err("sleb32 too long")
+                return false
+            }
+            let hi = b & 0x70u8
+            let neg = (b & 0x08u8) != 0u8
+            if (neg && hi != 0x70u8) || (!neg && hi != 0x00u8) {
+                wl_set_err("sleb32 overflow")
+                return false
+            }
+        }
         let low: u32 = (b & 0x7fu8) as u32
         result |= ((low << shift) as i32)
         shift += 7u32
@@ -291,6 +381,10 @@ func wl_rd_sleb64(data: []u8, out: &mut i64) -> bool {
     var count: u32 = 0
     while count < 10u32 {
         if !wl_rd_u8(data, &mut b) {
+            return false
+        }
+        if count == 9u32 && b != 0x00u8 && b != 0x7fu8 {
+            wl_set_err("sleb64 overflow")
             return false
         }
         let low: u64 = (b & 0x7fu8) as u64
@@ -414,7 +508,6 @@ func wl_decode_sections(data: []u8) -> bool {
         if sid == 0u8 {
             // Custom section: skip
         } else if sid == 1u8 {
-            // Type section
             var cnt: u32 = 0
             if !wl_rd_uleb32(data, &mut cnt) {
                 return false
@@ -485,7 +578,6 @@ func wl_decode_sections(data: []u8) -> bool {
             wl_set_err("wasm imports section unsupported")
             return false
         } else if sid == 3u8 {
-            // Function section
             var cnt: u32 = 0
             if !wl_rd_uleb32(data, &mut cnt) {
                 return false
@@ -517,7 +609,6 @@ func wl_decode_sections(data: []u8) -> bool {
             wl_set_err("wasm table section unsupported")
             return false
         } else if sid == 5u8 {
-            // Memory section
             var cnt: u32 = 0
             if !wl_rd_uleb32(data, &mut cnt) {
                 return false
@@ -545,10 +636,65 @@ func wl_decode_sections(data: []u8) -> bool {
                 wl_mem_min = minp
             }
         } else if sid == 6u8 {
-            // Global section: tolerated at module level (e.g. Kuda wasm32 stack global),
-            // but any function executing global.get/global.set fails closed during lifting.
+            // Global section: decode i32/i64 globals initialized by i32.const/i64.const.
+            var cnt: u32 = 0
+            if !wl_rd_uleb32(data, &mut cnt) {
+                return false
+            }
+            if (cnt as usize) > WL_MAX_GLOBALS {
+                wl_set_err("too many wasm globals")
+                return false
+            }
+            var gi: u32 = 0
+            while gi < cnt {
+                var vt: u8 = 0
+                var mut_flag: u8 = 0
+                if !wl_rd_u8(data, &mut vt) || !wl_rd_u8(data, &mut mut_flag) {
+                    return false
+                }
+                let ir_t = wl_valty_to_ir(vt)
+                if ir_t == IR_NONE {
+                    wl_set_err_hex("unsupported wasm global type ", vt as u32)
+                    return false
+                }
+                if mut_flag > 1u8 {
+                    wl_set_err("invalid wasm global mutability flag")
+                    return false
+                }
+                var init_op: u8 = 0
+                if !wl_rd_u8(data, &mut init_op) {
+                    return false
+                }
+                var init_val: i64 = 0
+                if init_op == 0x41u8 && ir_t == IR_TY_I32 {
+                    var v32: i32 = 0
+                    if !wl_rd_sleb32(data, &mut v32) {
+                        return false
+                    }
+                    init_val = v32 as i64
+                } else if init_op == 0x42u8 && ir_t == IR_TY_I64 {
+                    var v64: i64 = 0
+                    if !wl_rd_sleb64(data, &mut v64) {
+                        return false
+                    }
+                    init_val = v64
+                } else {
+                    wl_set_err_hex("unsupported wasm global init opcode ", init_op as u32)
+                    return false
+                }
+                var end_op: u8 = 0
+                if !wl_rd_u8(data, &mut end_op) || end_op != 0x0bu8 {
+                    wl_set_err("expected end in wasm global init expr")
+                    return false
+                }
+                wl_glob_ty[wl_glob_count] = ir_t
+                wl_glob_mut[wl_glob_count] = mut_flag == 1u8
+                wl_glob_init[wl_glob_count] = init_val
+                wl_glob_exported[wl_glob_count] = false
+                wl_glob_count += 1
+                gi += 1u32
+            }
         } else if sid == 7u8 {
-            // Export section
             var cnt: u32 = 0
             if !wl_rd_uleb32(data, &mut cnt) {
                 return false
@@ -589,8 +735,12 @@ func wl_decode_sections(data: []u8) -> bool {
                         wl_fn_exp_len[idx as usize] = ncnt
                         wl_exp_seen += 1
                     }
-                } else if kind == 2u8 || kind == 3u8 {
-                    // Memory/global export ignored cleanly
+                } else if kind == 2u8 {
+                    // Memory export ignored cleanly
+                } else if kind == 3u8 {
+                    if (idx as usize) < wl_glob_count {
+                        wl_glob_exported[idx as usize] = true
+                    }
                 } else {
                     wl_set_err_hex("unsupported wasm export kind ", kind as u32)
                     return false
@@ -604,7 +754,6 @@ func wl_decode_sections(data: []u8) -> bool {
             wl_set_err("wasm element section unsupported")
             return false
         } else if sid == 10u8 {
-            // Code section
             var cnt: u32 = 0
             if !wl_rd_uleb32(data, &mut cnt) {
                 return false
@@ -629,13 +778,64 @@ func wl_decode_sections(data: []u8) -> bool {
                 bi += 1u32
             }
         } else if sid == 11u8 {
+            // Active constant-offset data segments (total <= 64 KiB).
             var dcnt: u32 = 0
             if !wl_rd_uleb32(data, &mut dcnt) {
                 return false
             }
-            if dcnt > 0u32 {
-                wl_set_err("wasm data section unsupported")
+            if (dcnt as usize) > WL_MAX_DATA_SEGS {
+                wl_set_err("too many wasm data segments")
                 return false
+            }
+            var di: u32 = 0
+            while di < dcnt {
+                var flags: u32 = 0
+                if !wl_rd_uleb32(data, &mut flags) {
+                    return false
+                }
+                if flags != 0u32 {
+                    wl_set_err("only active wasm data segments (flags=0) supported")
+                    return false
+                }
+                var init_op: u8 = 0
+                if !wl_rd_u8(data, &mut init_op) || init_op != 0x41u8 {
+                    wl_set_err("wasm data segment requires i32.const offset")
+                    return false
+                }
+                var off_i32: i32 = 0
+                if !wl_rd_sleb32(data, &mut off_i32) || off_i32 < 0 {
+                    wl_set_err("wasm data segment offset must be non-negative")
+                    return false
+                }
+                var end_op: u8 = 0
+                if !wl_rd_u8(data, &mut end_op) || end_op != 0x0bu8 {
+                    wl_set_err("expected end in wasm data offset expr")
+                    return false
+                }
+                var blen: u32 = 0
+                if !wl_rd_uleb32(data, &mut blen) {
+                    return false
+                }
+                if wl_pos + (blen as usize) > wl_end {
+                    wl_set_err("wasm data segment truncated")
+                    return false
+                }
+                if wl_data_used + (blen as usize) > WL_MAX_DATA_BYTES {
+                    wl_set_err("wasm data segments exceed 64 KiB cap")
+                    return false
+                }
+                wl_data_off[wl_data_count] = off_i32 as u32
+                wl_data_start[wl_data_count] = wl_data_used as u32
+                wl_data_len[wl_data_count] = blen
+                var bi: u32 = 0
+                while bi < blen {
+                    wl_data_buf[wl_data_used + (bi as usize)] = data[wl_pos + (bi as usize)]
+                    bi += 1u32
+                }
+                wl_data_used += blen as usize
+                wl_pos += blen as usize
+                wl_data_count += 1
+                di += 1u32
             }
         } else {
             wl_set_err_hex("unsupported wasm section ", sid as u32)
@@ -645,6 +845,58 @@ func wl_decode_sections(data: []u8) -> bool {
         wl_end = data.len
     }
     return true
+}
+
+func wl_emit_hex_byte(b: u8) {
+    let hex: str = "0123456789abcdef"
+    kgp_b(92u8)
+    kgp_b(120u8)
+    kgp_b(hex[((b >> 4u8) & 15u8) as usize])
+    kgp_b(hex[(b & 15u8) as usize])
+}
+
+// Emits InitData(mem []byte) bool into <pkg>_types.go when active wasm data
+// segments were decoded. Uses Go copy(mem[off:], "...") for zero heap alloc.
+func wl_emit_init_data() {
+    if !wl_data_emit_ready || wl_data_count == 0 {
+        return
+    }
+    kgp_str("// InitData copies active WebAssembly data segments into mem.\n")
+    kgp_str("// Returns false if mem is smaller than any segment's target range.\n")
+    kgp_str("func InitData(mem []byte) bool {\n")
+    var si: usize = 0
+    while si < wl_data_count {
+        let off = wl_data_off[si] as u64
+        let n = wl_data_len[si] as u64
+        kgp_str("\tif uint64(")
+        kgp_num(off)
+        kgp_str(")+uint64(")
+        kgp_num(n)
+        kgp_str(") > uint64(len(mem)) {\n\t\treturn false\n\t}\n")
+        si += 1
+    }
+    si = 0
+    while si < wl_data_count {
+        let off = wl_data_off[si] as u64
+        let start = wl_data_start[si] as usize
+        let n = wl_data_len[si] as usize
+        kgp_str("\tcopy(mem[")
+        kgp_num(off)
+        kgp_str(":], \"")
+        var bi: usize = 0
+        while bi < n {
+            let b = wl_data_buf[start + bi]
+            if b >= 32u8 && b <= 126u8 && b != 34u8 && b != 92u8 {
+                kgp_b(b)
+            } else {
+                wl_emit_hex_byte(b)
+            }
+            bi += 1
+        }
+        kgp_str("\")\n")
+        si += 1
+    }
+    kgp_str("\treturn true\n}\n\n")
 }
 
 func wl_meta_add(off: u32) -> i32 {
@@ -671,13 +923,20 @@ func wl_meta_find(off: u32) -> i32 {
     return -1
 }
 
-// Prescan validates every opcode in the body, checks memory usage, and records
-// per-frame branch targeting metadata so we only emit br_tgt unwinding when needed.
-func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
+// Prescan validates every opcode in a function body, records frame branch
+// metadata, and optionally recurses into internal callees to propagate
+// memory/global/br_tgt requirements and reject recursion.
+func wl_prescan_body(data: []u8, fidx: usize, recurse: bool) -> bool {
+    let bstart = wl_fn_code_start[fidx] as usize
+    let bend = wl_fn_code_end[fidx] as usize
+    if bend <= bstart {
+        wl_set_err("wasm function missing code body")
+        return false
+    }
     wl_pos = bstart
     wl_end = bend
-    wl_ps_uses_mem = false
-    wl_ps_uses_br_tgt = false
+    wl_ps_single_br_tgt = false
+    wl_ps_single_wrapped_root = false
     wl_meta_count = 0
     wl_ps_depth = 1
     let root_m = wl_meta_add(0xffffffffu32)
@@ -686,7 +945,6 @@ func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
     }
     wl_ps_frame_kind[0] = WL_FK_FUNC
     wl_ps_frame_idx_map[0] = root_m as u32
-    // Skip local declarations (already validated when creating locals)
     var ng: u32 = 0
     if !wl_rd_uleb32(data, &mut ng) {
         return false
@@ -707,17 +965,25 @@ func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
         }
         gi += 1u32
     }
-    wl_ps_code_start = wl_pos
     while wl_pos < bend {
         let op_off = wl_pos as u32
         var op: u8 = 0
         if !wl_rd_u8(data, &mut op) {
             return false
         }
-        if op == 0x00u8 || op == 0x01u8 || op == 0x0fu8 || op == 0x1au8 || op == 0x1bu8 {
-            // unreachable, nop, return, drop, select
+        if op == 0x00u8 || op == 0x01u8 || op == 0x1au8 || op == 0x1bu8 {
+            // unreachable, nop, drop, select
+        } else if op == 0x0fu8 {
+            // return inside an inlined callee nested frame needs br_tgt unwind
+            if wl_call_depth > 0 && wl_ps_depth > 1 {
+                wl_ps_single_br_tgt = true
+                wl_ps_uses_br_tgt = true
+                wl_ps_single_wrapped_root = true
+            }
+            if wl_call_depth > 0 {
+                wl_ps_single_wrapped_root = true
+            }
         } else if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
-            // block, loop, if
             var bt: u8 = 0
             if !wl_rd_u8(data, &mut bt) {
                 return false
@@ -758,7 +1024,6 @@ func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
                 break
             }
         } else if op == 0x0cu8 || op == 0x0du8 {
-            // br, br_if
             var d: u32 = 0
             if !wl_rd_uleb32(data, &mut d) {
                 return false
@@ -770,8 +1035,15 @@ func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
             let tgt = wl_ps_depth - 1 - (d as usize)
             let tmi = wl_ps_frame_idx_map[tgt] as usize
             wl_meta_branched[tmi] = true
-            if d > 0u32 {
+            if tgt == 0 && wl_call_depth > 0 {
+                wl_ps_single_wrapped_root = true
+                if d > 0u32 {
+                    wl_ps_single_br_tgt = true
+                    wl_ps_uses_br_tgt = true
+                }
+            } else if d > 0u32 && tgt != 0 {
                 wl_meta_inner_br[tmi] = true
+                wl_ps_single_br_tgt = true
                 wl_ps_uses_br_tgt = true
                 var k: usize = tgt + 1
                 while k < wl_ps_depth {
@@ -780,14 +1052,99 @@ func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
                     k += 1
                 }
             } else if wl_ps_frame_kind[tgt] == WL_FK_IF {
-                // Direct br 0 targeting an if frame wraps that if in while true
                 wl_meta_branched[tmi] = true
+            }
+        } else if op == 0x10u8 {
+            var callee: u32 = 0
+            if !wl_rd_uleb32(data, &mut callee) {
+                return false
+            }
+            if (callee as usize) >= wl_fn_count {
+                wl_set_err("wasm call index out of range")
+                return false
+            }
+            if recurse {
+                let ci = callee as usize
+                var si: usize = 0
+                while si <= wl_call_depth {
+                    if wl_call_stack[si] == ci {
+                        wl_set_err("recursive wasm call unsupported")
+                        return false
+                    }
+                    si += 1
+                }
+                if wl_call_depth + 1 >= WL_MAX_INLINE_DEPTH {
+                    wl_set_err("wasm call inline depth exceeded")
+                    return false
+                }
+                // Save caller prescan state in .bss stack
+                let d = wl_call_depth
+                wl_ps_sv_pos[d] = wl_pos
+                wl_ps_sv_end[d] = wl_end
+                wl_ps_sv_depth[d] = wl_ps_depth
+                var fk: usize = 0
+                while fk < wl_ps_depth {
+                    wl_ps_sv_fkind[d][fk] = wl_ps_frame_kind[fk]
+                    wl_ps_sv_fmap[d][fk] = wl_ps_frame_idx_map[fk]
+                    fk += 1
+                }
+                wl_ps_sv_mcount[d] = wl_meta_count
+                var mk: usize = 0
+                while mk < wl_meta_count {
+                    wl_ps_sv_moff[d][mk] = wl_meta_off[mk]
+                    wl_ps_sv_mbr[d][mk] = wl_meta_branched[mk]
+                    wl_ps_sv_minn[d][mk] = wl_meta_inner_br[mk]
+                    mk += 1
+                }
+                wl_call_depth = d + 1
+                wl_call_stack[wl_call_depth] = ci
+                if !wl_prescan_body(data, ci, true) {
+                    return false
+                }
+                wl_call_depth = d
+                // Restore caller prescan state
+                wl_pos = wl_ps_sv_pos[d]
+                wl_end = wl_ps_sv_end[d]
+                wl_ps_depth = wl_ps_sv_depth[d]
+                fk = 0
+                while fk < wl_ps_depth {
+                    wl_ps_frame_kind[fk] = wl_ps_sv_fkind[d][fk]
+                    wl_ps_frame_idx_map[fk] = wl_ps_sv_fmap[d][fk]
+                    fk += 1
+                }
+                wl_meta_count = wl_ps_sv_mcount[d]
+                mk = 0
+                while mk < wl_meta_count {
+                    wl_meta_off[mk] = wl_ps_sv_moff[d][mk]
+                    wl_meta_branched[mk] = wl_ps_sv_mbr[d][mk]
+                    wl_meta_inner_br[mk] = wl_ps_sv_minn[d][mk]
+                    mk += 1
+                }
             }
         } else if op == 0x20u8 || op == 0x21u8 || op == 0x22u8 {
             var idx: u32 = 0
             if !wl_rd_uleb32(data, &mut idx) {
                 return false
             }
+        } else if op == 0x23u8 || op == 0x24u8 {
+            var gidx: u32 = 0
+            if !wl_rd_uleb32(data, &mut gidx) {
+                return false
+            }
+            if (gidx as usize) >= wl_glob_count {
+                wl_set_err("wasm global index out of range")
+                return false
+            }
+            if wl_glob_exported[gidx as usize] && wl_glob_mut[gidx as usize] {
+                wl_set_err("exported mutable wasm global unsupported")
+                return false
+            }
+            if op == 0x24u8 && !wl_glob_mut[gidx as usize] {
+                wl_set_err("cannot set immutable wasm global")
+                return false
+            }
+            wl_ps_uses_glob[gidx as usize] = true
+            wl_ps_any_glob = true
         } else if (op >= 0x28u8 && op <= 0x29u8) || (op >= 0x2cu8 && op <= 0x37u8) || (op >= 0x3au8 && op <= 0x3eu8) {
             var align: u32 = 0
             var offset: u32 = 0
@@ -827,35 +1184,16 @@ func wl_prescan_body(data: []u8, bstart: usize, bend: usize) -> bool {
 }
 
 // ── IR Emission Helpers ──────────────────────────────────────────────────────
-func wl_alloc_tmp(ty: u32) -> u32 {
-    if ty == IR_TY_I64 {
-        if wl_tmp_i64_n < WL_MAX_TMPS {
-            let l = wl_tmp_i64[wl_tmp_i64_n]
-            wl_tmp_i64_n += 1
-            return l
-        }
-        let l = mir_add_local(wl_cur_fi, IR_TY_I64, 0u8, 0u64)
-        if wl_tmp_i64_n < WL_MAX_TMPS && l != IR_NONE {
-            wl_tmp_i64[wl_tmp_i64_n] = l
-            wl_tmp_i64_n += 1
-        }
-        return l
+func wl_new_tmp(ty: u32) -> u32 {
+    if wl_mir_loc_count >= WL_MAX_MIR_LOCALS {
+        wl_set_err("wasm lifted local budget exceeded")
+        return IR_NONE
     }
-    if wl_tmp_i32_n < WL_MAX_TMPS {
-        let l = wl_tmp_i32[wl_tmp_i32_n]
-        wl_tmp_i32_n += 1
-        return l
-    }
-    let l = mir_add_local(wl_cur_fi, IR_TY_I32, 0u8, 0u64)
-    if wl_tmp_i32_n < WL_MAX_TMPS && l != IR_NONE {
-        wl_tmp_i32[wl_tmp_i32_n] = l
-        wl_tmp_i32_n += 1
+    let l = mir_add_local(wl_cur_fi, ty, 0u8, 0u64)
+    if l != IR_NONE {
+        wl_mir_loc_count += 1
     }
     return l
-}
-
-func wl_new_tmp(ty: u32) -> u32 {
-    return mir_add_local(wl_cur_fi, ty, 0u8, 0u64)
 }
 
 func wl_emit_stmt(st: u32) {
@@ -909,18 +1247,6 @@ func wl_cast(ex: u32, ty: u32) -> u32 {
     return mir_expr_node(IR_EXPR_CAST, ty, ex, 0u32)
 }
 
-func wl_bool_to_i32(cond: u32) -> u32 {
-    if mir_ex_ty(cond) == IR_TY_I32 {
-        return cond
-    }
-    let t = wl_new_tmp(IR_TY_I32)
-    let then_st = mir_stmt(IR_STMT_SET, t, mir_expr_int(IR_TY_I32, 1i64), IR_NONE, IR_NONE)
-    let else_st = mir_stmt(IR_STMT_SET, t, mir_expr_int(IR_TY_I32, 0i64), IR_NONE, IR_NONE)
-    let if_st = mir_stmt(IR_STMT_IF, IR_NONE, cond, then_st, else_st)
-    wl_emit_stmt(if_st)
-    return mir_expr_local(IR_TY_I32, t)
-}
-
 func wl_as_cond_bool(ex: u32) -> u32 {
     if mir_ex_ty(ex) == IR_TY_BOOL {
         return ex
@@ -929,7 +1255,6 @@ func wl_as_cond_bool(ex: u32) -> u32 {
     return mir_expr_binop(IR_TY_BOOL, IR_OP_NE, ex, mir_expr_int(ty, 0i64))
 }
 
-// Materialize stack entries that could be invalidated by mutations or deep trees.
 func wl_spill_expr_if_local(e: u32, loc_id: u32, depth: u32) -> bool {
     if depth >= 24u32 || e >= mir_ex_count() {
         return true
@@ -970,44 +1295,61 @@ func wl_expr_reads_mem(e: u32, depth: u32) -> bool {
     return true
 }
 
-func wl_materialize_slot(idx: usize) {
+func wl_materialize_slot(idx: usize) -> bool {
     let e = wl_stk_ex[idx]
     let ty = wl_stk_ty[idx]
     let k = mir_ex_kind(e)
     if k == IR_EXPR_INT || k == IR_EXPR_BOOL || k == IR_EXPR_ZERO {
-        return
+        return true
     }
     let t = wl_new_tmp(ty)
+    if t == IR_NONE {
+        return false
+    }
     wl_emit_stmt(mir_stmt(IR_STMT_SET, t, e, IR_NONE, IR_NONE))
     wl_stk_ex[idx] = mir_expr_local(ty, t)
+    return true
 }
 
-func wl_materialize_for_local_write(loc_id: u32) {
+func wl_materialize_for_local_write(loc_id: u32) -> bool {
     var i: usize = 0
     while i < wl_stk_top {
         if wl_spill_expr_if_local(wl_stk_ex[i], loc_id, 0u32) {
-            wl_materialize_slot(i)
+            if !wl_materialize_slot(i) {
+                return false
+            }
         }
         i += 1
     }
+    return true
 }
 
-func wl_materialize_for_mem_write() {
+func wl_materialize_for_mem_write() -> bool {
     var i: usize = 0
     while i < wl_stk_top {
         if wl_expr_reads_mem(wl_stk_ex[i], 0u32) {
-            wl_materialize_slot(i)
+            if !wl_materialize_slot(i) {
+                return false
+            }
         }
         i += 1
     }
+    return true
 }
 
-func wl_materialize_all() {
-    var i: usize = 0
+func wl_materialize_from(start: usize) -> bool {
+    var i: usize = start
     while i < wl_stk_top {
-        wl_materialize_slot(i)
+        if !wl_materialize_slot(i) {
+            return false
+        }
         i += 1
     }
+    return true
+}
+
+func wl_materialize_all() -> bool {
+    return wl_materialize_from(0)
 }
 
 func wl_materialize_if_deep(e: u32, ty: u32) -> u32 {
@@ -1016,11 +1358,13 @@ func wl_materialize_if_deep(e: u32, ty: u32) -> u32 {
         return e
     }
     let t = wl_new_tmp(ty)
+    if t == IR_NONE {
+        return IR_NONE
+    }
     wl_emit_stmt(mir_stmt(IR_STMT_SET, t, e, IR_NONE, IR_NONE))
     return mir_expr_local(ty, t)
 }
 
-// Compute effective linear-memory address as u64: (base as u32) as u64 + offset
 func wl_mem_addr(base: u32, offset: u32) -> u32 {
     let b32 = wl_cast(base, IR_TY_U32)
     let b64 = wl_cast(b32, IR_TY_U64)
@@ -1028,9 +1372,8 @@ func wl_mem_addr(base: u32, offset: u32) -> u32 {
         return wl_materialize_if_deep(b64, IR_TY_U64)
     }
     let add = mir_expr_binop(IR_TY_U64, IR_OP_ADD, b64, mir_expr_int(IR_TY_U64, offset as i64))
-    let t = wl_addr_loc
-    wl_emit_stmt(mir_stmt(IR_STMT_SET, t, add, IR_NONE, IR_NONE))
-    return mir_expr_local(IR_TY_U64, t)
+    wl_emit_stmt(mir_stmt(IR_STMT_SET, wl_addr_loc, add, IR_NONE, IR_NONE))
+    return mir_expr_local(IR_TY_U64, wl_addr_loc)
 }
 
 func wl_mem_byte_expr(addr_ex: u32, byte_off: u32) -> u32 {
@@ -1042,10 +1385,13 @@ func wl_mem_byte_expr(addr_ex: u32, byte_off: u32) -> u32 {
     return mir_expr_index(IR_TY_U8, mem_ex, idx, 0u8)
 }
 
-func wl_store_le(addr_ex: u32, val_ex: u32, val_ty: u32, nbytes: u32) {
+func wl_store_le(addr_ex: u32, val_ex: u32, val_ty: u32, nbytes: u32) -> bool {
     var v = val_ex
     if mir_ex_kind(v) != IR_EXPR_INT && mir_ex_kind(v) != IR_EXPR_LOCAL {
         let vt = wl_new_tmp(val_ty)
+        if vt == IR_NONE {
+            return false
+        }
         wl_emit_stmt(mir_stmt(IR_STMT_SET, vt, v, IR_NONE, IR_NONE))
         v = mir_expr_local(val_ty, vt)
     }
@@ -1071,6 +1417,7 @@ func wl_store_le(addr_ex: u32, val_ex: u32, val_ty: u32, nbytes: u32) {
         wl_emit_stmt(mir_stmt(IR_STMT_INDEX_SET, dst, b8, IR_NONE, IR_NONE))
         bi += 1u32
     }
+    return true
 }
 
 func wl_load_le(addr_ex: u32, dst_ty: u32, nbytes: u32, signed_ext: bool) -> u32 {
@@ -1112,11 +1459,14 @@ func wl_emit_branch(depth: u32, is_br_if: bool, cond_ex: u32) -> bool {
         return false
     }
     let tgt_idx = wl_fr_top - 1 - (depth as usize)
+    if wl_inline_depth > 0 && tgt_idx < wl_inline_root_fr {
+        wl_set_err("wasm branch escapes inlined callee")
+        return false
+    }
     let tgt_kind = wl_fr_kind[tgt_idx]
     let tgt_id = wl_fr_id[tgt_idx]
     let tgt_res_ty = wl_fr_res_ty[tgt_idx]
     let tgt_res_loc = wl_fr_res_loc[tgt_idx]
-    // Branch value for non-loop targets with result type
     var has_val = false
     var val_ex: u32 = IR_NONE
     var val_ty: u32 = IR_TY_VOID
@@ -1125,7 +1475,6 @@ func wl_emit_branch(depth: u32, is_br_if: bool, cond_ex: u32) -> bool {
             return false
         }
         if is_br_if {
-            // br_if leaves value on stack when condition is false
             if !wl_push(val_ex, val_ty) {
                 return false
             }
@@ -1139,6 +1488,14 @@ func wl_emit_branch(depth: u32, is_br_if: bool, cond_ex: u32) -> bool {
         st_head = s
         st_tail = s
     }
+    var wrapped_between: u32 = 0
+    var wk: usize = tgt_idx + 1
+    while wk < wl_fr_top {
+        if wl_fr_wrapped[wk] {
+            wrapped_between += 1u32
+        }
+        wk += 1
+    }
     var term: u32 = IR_NONE
     if tgt_kind == WL_FK_FUNC {
         if tgt_res_ty == IR_TY_VOID {
@@ -1146,14 +1503,13 @@ func wl_emit_branch(depth: u32, is_br_if: bool, cond_ex: u32) -> bool {
         } else {
             term = mir_stmt(IR_STMT_RETURN, IR_NONE, wl_cast(val_ex, tgt_res_ty), IR_NONE, IR_NONE)
         }
-    } else if depth == 0u32 && (tgt_kind == WL_FK_BLOCK || tgt_kind == WL_FK_LOOP || wl_fr_wrapped[tgt_idx]) {
+    } else if wrapped_between == 0u32 && (tgt_kind == WL_FK_BLOCK || tgt_kind == WL_FK_LOOP || wl_fr_wrapped[tgt_idx]) {
         if tgt_kind == WL_FK_LOOP {
             term = mir_stmt(IR_STMT_CONTINUE, IR_NONE, IR_NONE, IR_NONE, IR_NONE)
         } else {
             term = mir_stmt(IR_STMT_BREAK, IR_NONE, IR_NONE, IR_NONE, IR_NONE)
         }
     } else {
-        // Multi-level unwind using single br_tgt local
         let set_tgt = mir_stmt(IR_STMT_SET, wl_br_loc, mir_expr_int(IR_TY_U32, (tgt_id + 1u32) as i64), IR_NONE, IR_NONE)
         if st_head == IR_NONE {
             st_head = set_tgt
@@ -1228,77 +1584,82 @@ func wl_append_break(head: &mut u32, tail: &mut u32, unreach: bool) {
     }
 }
 
-func wl_lift_func(fidx: usize, data: []u8) -> bool {
-    let tidx = wl_fn_ty[fidx] as usize
+func wl_inline_call(callee_idx: usize, data: []u8) -> bool {
+    if wl_inline_depth >= WL_MAX_INLINE_DEPTH {
+        wl_set_err("wasm call inline depth exceeded")
+        return false
+    }
+    if g_ir_st_count + 2048u32 > IR_MAX_STMTS || g_ir_ex_count + 4096u32 > IR_MAX_EXPRS {
+        wl_set_err("wasm inline IR budget exceeded")
+        return false
+    }
+    let tidx = wl_fn_ty[callee_idx] as usize
     let pstart = wl_ty_pstart[tidx] as usize
     let pcount = wl_ty_pcount[tidx] as usize
-    let ret_ty = wl_ty_ret[tidx]
-    let bstart = wl_fn_code_start[fidx] as usize
-    let bend = wl_fn_code_end[fidx] as usize
-    if !wl_prescan_body(data, bstart, bend) {
-        return false
-    }
-    wl_cur_uses_mem = wl_ps_uses_mem
-    wl_cur_uses_br_tgt = wl_ps_uses_br_tgt
-    wl_cur_ret_ty = ret_ty
-    wl_cur_param_count = pcount
-    if wl_cur_uses_mem && !wl_has_mem {
-        wl_set_err("wasm function uses memory without memory section")
-        return false
-    }
-    var total_params = pcount
-    if wl_cur_uses_mem {
-        total_params += 1
-    }
-    let eoff = wl_fn_exp_off[fidx]
-    let elen = wl_fn_exp_len[fidx]
-    let nhash = wl_hash_name(eoff, elen)
-    let fi = mir_add_func(nhash, ret_ty, total_params as u32, 0u64, 0u32)
-    if fi == IR_NONE {
-        wl_set_err("mir function table full")
-        return false
-    }
-    wl_cur_fi = fi
-    ir_fn_name_off[fi] = eoff
-    ir_fn_name_len[fi] = elen
-    lw_export_off[fi] = eoff
-    lw_export_len[fi] = elen
-    wl_loc_count = 0
-    wl_mem_loc = IR_NONE
-    wl_br_loc = IR_NONE
-    wl_addr_loc = IR_NONE
-    wl_tmp_i32_n = 0
-    wl_tmp_i64_n = 0
-    // Add Wasm param locals 0..pcount-1
-    var pi: usize = 0
-    while pi < pcount {
-        let pt = wl_ty_params[pstart + pi]
-        let lid = mir_add_local(fi, pt, 1u8, 0u64)
-        if lid == IR_NONE {
-            wl_set_err("mir local table full")
+    let callee_ret_ty = wl_ty_ret[tidx]
+    // Pop arguments in reverse order (top of stack is last param)
+    var pi: usize = pcount
+    while pi > 0 {
+        pi -= 1
+        var ax: u32 = IR_NONE
+        var at: u32 = 0
+        if !wl_pop_ex(&mut ax, &mut at) {
             return false
         }
+        wl_arg_ex_tmp[pi] = ax
+        wl_arg_ty_tmp[pi] = at
+    }
+    if !wl_materialize_all() {
+        return false
+    }
+    // Save caller lift state in .bss stack
+    let d = wl_inline_depth
+    wl_sv_pos[d] = wl_pos
+    wl_sv_end[d] = wl_end
+    wl_sv_loc_count[d] = wl_loc_count
+    var li: usize = 0
+    while li < wl_loc_count {
+        wl_sv_loc_ids[d][li] = wl_loc_ids[li]
+        wl_sv_loc_tys[d][li] = wl_loc_tys[li]
+        li += 1
+    }
+    wl_sv_meta_count[d] = wl_meta_count
+    var mi: usize = 0
+    while mi < wl_meta_count {
+        wl_sv_meta_off[d][mi] = wl_meta_off[mi]
+        wl_sv_meta_branched[d][mi] = wl_meta_branched[mi]
+        wl_sv_meta_inner_br[d][mi] = wl_meta_inner_br[mi]
+        mi += 1
+    }
+    wl_sv_ret_ty[d] = wl_cur_ret_ty
+    wl_sv_inline_root[d] = wl_inline_root_fr
+    wl_inline_depth = d + 1
+    // Prescan callee body for its exact local offset frame metadata
+    wl_call_depth = d + 1
+    if !wl_prescan_body(data, callee_idx, false) {
+        return false
+    }
+    let wrap_callee = wl_ps_single_wrapped_root || wl_meta_branched[0]
+    let bstart = wl_fn_code_start[callee_idx] as usize
+    let bend = wl_fn_code_end[callee_idx] as usize
+    wl_pos = bstart
+    wl_end = bend
+    wl_loc_count = 0
+    // Allocate fresh MIR locals for callee params & bind caller args
+    pi = 0
+    while pi < pcount {
+        let pt = wl_ty_params[pstart + pi]
+        let lid = wl_new_tmp(pt)
+        if lid == IR_NONE {
+            return false
+        }
+        wl_emit_stmt(mir_stmt(IR_STMT_SET, lid, wl_cast(wl_arg_ex_tmp[pi], pt), IR_NONE, IR_NONE))
         wl_loc_ids[wl_loc_count] = lid
         wl_loc_tys[wl_loc_count] = pt
         wl_loc_count += 1
         pi += 1
     }
-    // Optional trailing mem: []mut u8 slice parameter
-    if wl_cur_uses_mem {
-        let mty = wl_intern_mem_ty()
-        if mty == IR_NONE {
-            wl_set_err("mir type table full")
-            return false
-        }
-        wl_mem_loc = mir_add_local(fi, mty, 1u8, 0u64)
-        if wl_mem_loc == IR_NONE {
-            wl_set_err("mir local table full")
-            return false
-        }
-    }
-    // Read declared locals
-    wl_pos = bstart
-    wl_end = bend
+    // Allocate & zero-initialize callee declared locals (safe for calls in loops!)
     var ng: u32 = 0
     if !wl_rd_uleb32(data, &mut ng) {
         return false
@@ -1314,55 +1675,84 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
             return false
         }
         let lt = wl_valty_to_ir(vt)
-        var li: u32 = 0
-        while li < c {
+        var ki: u32 = 0
+        while ki < c {
             if wl_loc_count >= WL_MAX_LOCALS {
-                wl_set_err("too many wasm locals")
+                wl_set_err("too many wasm locals in inlined callee")
                 return false
             }
-            let lid = mir_add_local(fi, lt, 0u8, 0u64)
+            let lid = wl_new_tmp(lt)
             if lid == IR_NONE {
-                wl_set_err("mir local table full")
                 return false
             }
+            wl_emit_stmt(mir_stmt(IR_STMT_SET, lid, mir_expr_int(lt, 0i64), IR_NONE, IR_NONE))
             wl_loc_ids[wl_loc_count] = lid
             wl_loc_tys[wl_loc_count] = lt
             wl_loc_count += 1
-            li += 1u32
+            ki += 1u32
         }
         gi += 1u32
     }
-    // Helper locals (allocated only when needed)
-    if wl_cur_uses_br_tgt {
-        wl_br_loc = mir_add_local(fi, IR_TY_U32, 0u8, 0u64)
+    // Push callee root block frame
+    if wl_fr_top >= WL_MAX_FRAMES {
+        wl_set_err("wasm frame stack overflow during inline")
+        return false
     }
-    if wl_cur_uses_mem {
-        wl_addr_loc = mir_add_local(fi, IR_TY_U64, 0u8, 0u64)
-    }
-    // Initialize root function frame
-    wl_fr_top = 1
-    wl_fr_seq = 1u32
-    wl_stk_top = 0
-    wl_fr_kind[0] = WL_FK_FUNC
-    wl_fr_id[0] = 0u32
-    wl_fr_res_ty[0] = ret_ty
-    wl_fr_res_loc[0] = if ret_ty != IR_TY_VOID {
-        wl_new_tmp(ret_ty)
+    let root_idx = wl_fr_top
+    wl_fr_top += 1
+    let f_id = wl_fr_seq
+    wl_fr_seq += 1u32
+    let rloc = if callee_ret_ty != IR_TY_VOID {
+        wl_new_tmp(callee_ret_ty)
     } else {
         IR_NONE
     }
-    wl_fr_stk_base[0] = 0
-    wl_fr_head[0] = IR_NONE
-    wl_fr_tail[0] = IR_NONE
-    wl_fr_unreach[0] = false
-    wl_fr_entry_unreach[0] = false
-    wl_fr_wrapped[0] = false
-    wl_fr_branched[0] = false
-    if wl_cur_uses_br_tgt {
-        wl_emit_stmt(mir_stmt(IR_STMT_SET, wl_br_loc, mir_expr_int(IR_TY_U32, 0i64), IR_NONE, IR_NONE))
+    if callee_ret_ty != IR_TY_VOID && rloc == IR_NONE {
+        return false
     }
-    // Decode & lift instruction stream
-    while wl_pos < bend && wl_fr_top > 0 {
+    wl_fr_kind[root_idx] = WL_FK_BLOCK
+    wl_fr_id[root_idx] = f_id
+    wl_fr_res_ty[root_idx] = callee_ret_ty
+    wl_fr_res_loc[root_idx] = rloc
+    wl_fr_stk_base[root_idx] = wl_stk_top
+    wl_fr_head[root_idx] = IR_NONE
+    wl_fr_tail[root_idx] = IR_NONE
+    wl_fr_unreach[root_idx] = false
+    wl_fr_entry_unreach[root_idx] = false
+    wl_fr_wrapped[root_idx] = wrap_callee
+    wl_fr_branched[root_idx] = wrap_callee
+    wl_inline_root_fr = root_idx
+    wl_cur_ret_ty = callee_ret_ty
+    if !wl_lift_body(data, bend, root_idx) {
+        return false
+    }
+    // Restore caller state (callee end already popped root_idx and pushed rloc)
+    wl_inline_depth = d
+    wl_call_depth = d
+    wl_pos = wl_sv_pos[d]
+    wl_end = wl_sv_end[d]
+    wl_loc_count = wl_sv_loc_count[d]
+    li = 0
+    while li < wl_loc_count {
+        wl_loc_ids[li] = wl_sv_loc_ids[d][li]
+        wl_loc_tys[li] = wl_sv_loc_tys[d][li]
+        li += 1
+    }
+    wl_meta_count = wl_sv_meta_count[d]
+    mi = 0
+    while mi < wl_meta_count {
+        wl_meta_off[mi] = wl_sv_meta_off[d][mi]
+        wl_meta_branched[mi] = wl_sv_meta_branched[d][mi]
+        wl_meta_inner_br[mi] = wl_sv_meta_inner_br[d][mi]
+        mi += 1
+    }
+    wl_cur_ret_ty = wl_sv_ret_ty[d]
+    wl_inline_root_fr = wl_sv_inline_root[d]
+    return true
+}
+
+func wl_lift_body(data: []u8, bend: usize, stop_top: usize) -> bool {
+    while wl_pos < bend && wl_fr_top > stop_top {
         let op_off = wl_pos as u32
         var op: u8 = 0
         if !wl_rd_u8(data, &mut op) {
@@ -1370,11 +1760,12 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
         }
         let unreach = wl_fr_unreach[wl_fr_top - 1]
         if op == 0x00u8 {
-            // unreachable
-            if !unreach && wl_cur_ret_ty != IR_TY_VOID {
-                wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, mir_expr_int(wl_cur_ret_ty, 0i64), IR_NONE, IR_NONE))
-            } else if !unreach {
-                wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, IR_NONE, IR_NONE, IR_NONE))
+            if !unreach && wl_inline_depth == 0 {
+                if wl_cur_ret_ty != IR_TY_VOID {
+                    wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, mir_expr_int(wl_cur_ret_ty, 0i64), IR_NONE, IR_NONE))
+                } else {
+                    wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, IR_NONE, IR_NONE, IR_NONE))
+                }
             }
             wl_fr_unreach[wl_fr_top - 1] = true
         } else if op == 0x01u8 {
@@ -1396,12 +1787,16 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     return false
                 }
             }
-            if !unreach {
-                wl_materialize_all()
+            if !unreach && !wl_materialize_all() {
+                return false
             }
             let mi = wl_meta_find(op_off)
             let is_br = mi >= 0 && wl_meta_branched[mi as usize]
             let is_inner = mi >= 0 && wl_meta_inner_br[mi as usize]
+            if wl_fr_top >= WL_MAX_FRAMES {
+                wl_set_err("wasm frame stack overflow")
+                return false
+            }
             let f_id = wl_fr_seq
             wl_fr_seq += 1u32
             let fi_idx = wl_fr_top
@@ -1415,11 +1810,15 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
             }
             wl_fr_id[fi_idx] = f_id
             wl_fr_res_ty[fi_idx] = rty
-            wl_fr_res_loc[fi_idx] = if rty != IR_TY_VOID {
+            let rloc = if rty != IR_TY_VOID {
                 wl_new_tmp(rty)
             } else {
                 IR_NONE
             }
+            if rty != IR_TY_VOID && rloc == IR_NONE {
+                return false
+            }
+            wl_fr_res_loc[fi_idx] = rloc
             wl_fr_stk_base[fi_idx] = wl_stk_top
             wl_fr_head[fi_idx] = IR_NONE
             wl_fr_tail[fi_idx] = IR_NONE
@@ -1431,9 +1830,8 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
             wl_fr_unreach[fi_idx] = unreach
             wl_fr_entry_unreach[fi_idx] = unreach
             wl_fr_branched[fi_idx] = is_br
-            wl_fr_wrapped[fi_idx] = (op == 0x02u8 && (is_br || is_inner)) || (op == 0x03u8 && (is_br || is_inner)) || (op == 0x04u8 && (is_br || is_inner))
+            wl_fr_wrapped[fi_idx] = (is_br || is_inner)
         } else if op == 0x05u8 {
-            // else
             let cur = wl_fr_top - 1
             if wl_fr_res_ty[cur] != IR_TY_VOID && !wl_fr_unreach[cur] && wl_stk_top > wl_fr_stk_base[cur] {
                 var vx: u32 = IR_NONE
@@ -1452,7 +1850,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
             wl_fr_in_else[cur] = true
             wl_fr_unreach[cur] = wl_fr_entry_unreach[cur]
         } else if op == 0x0bu8 {
-            // end
             let cur = wl_fr_top - 1
             let fk = wl_fr_kind[cur]
             let rty = wl_fr_res_ty[cur]
@@ -1467,11 +1864,10 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     }
                     wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, wl_cast(vx, rty), IR_NONE, IR_NONE))
                 }
-                mir_set_func_body(fi, wl_fr_head[0])
+                mir_set_func_body(wl_cur_fi, wl_fr_head[0])
                 wl_fr_top = 0
                 break
             }
-            // Save fallthrough result into frame's result local
             if rty != IR_TY_VOID && !wl_fr_unreach[cur] && wl_stk_top > wl_fr_stk_base[cur] {
                 var vx: u32 = IR_NONE
                 var vt: u32 = 0
@@ -1492,7 +1888,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     built = bh
                 }
             } else {
-                // WL_FK_IF
                 let cb = if wl_fr_cond_ex[cur] != IR_NONE {
                     wl_as_cond_bool(wl_fr_cond_ex[cur])
                 } else {
@@ -1513,9 +1908,10 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     built = if_st
                 }
             }
+            let closed_id = wl_fr_id[cur]
+            let is_inline_root = wl_inline_depth > 0 && cur == wl_inline_root_fr
             wl_fr_top -= 1
             if built != IR_NONE {
-                // Append entire statement chain (handles unwrapped multi-stmt blocks)
                 var s_cur = built
                 while s_cur != IR_NONE && s_cur < mir_st_count() {
                     let s_nxt = mir_st_next(s_cur)
@@ -1524,7 +1920,11 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     s_cur = s_nxt
                 }
             }
-            if wrapped && wl_cur_uses_br_tgt {
+            if is_inline_root && wrapped && wl_cur_uses_br_tgt {
+                let clear_me = mir_stmt(IR_STMT_SET, wl_br_loc, mir_expr_int(IR_TY_U32, 0i64), IR_NONE, IR_NONE)
+                let is_me = mir_expr_binop(IR_TY_BOOL, IR_OP_EQ, mir_expr_local(IR_TY_U32, wl_br_loc), mir_expr_int(IR_TY_U32, (closed_id + 1u32) as i64))
+                wl_emit_stmt(mir_stmt(IR_STMT_IF, IR_NONE, is_me, clear_me, IR_NONE))
+            } else if wrapped && wl_cur_uses_br_tgt {
                 wl_emit_unwind_check_for_parent()
             }
             if rty != IR_TY_VOID {
@@ -1533,19 +1933,19 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 }
             }
         } else if op == 0x0cu8 {
-            // br
             var d: u32 = 0
             if !wl_rd_uleb32(data, &mut d) {
                 return false
             }
             if !unreach {
-                wl_materialize_all()
+                if !wl_materialize_from(wl_fr_stk_base[wl_fr_top - 1]) {
+                    return false
+                }
                 if !wl_emit_branch(d, false, IR_NONE) {
                     return false
                 }
             }
         } else if op == 0x0du8 {
-            // br_if
             var d: u32 = 0
             if !wl_rd_uleb32(data, &mut d) {
                 return false
@@ -1556,28 +1956,53 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 if !wl_pop_ex(&mut cx, &mut ct) {
                     return false
                 }
-                wl_materialize_all()
+                if !wl_materialize_from(wl_fr_stk_base[wl_fr_top - 1]) {
+                    return false
+                }
                 if !wl_emit_branch(d, true, cx) {
                     return false
                 }
             }
         } else if op == 0x0fu8 {
-            // return
             if !unreach {
-                if ret_ty != IR_TY_VOID {
-                    var vx: u32 = IR_NONE
-                    var vt: u32 = 0
-                    if !wl_pop_ex(&mut vx, &mut vt) {
+                if wl_inline_depth > 0 {
+                    // Return inside inlined callee unwinds to its root block frame
+                    let d = (wl_fr_top - 1 - wl_inline_root_fr) as u32
+                    if !wl_materialize_from(wl_fr_stk_base[wl_fr_top - 1]) {
                         return false
                     }
-                    wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, wl_cast(vx, ret_ty), IR_NONE, IR_NONE))
+                    if !wl_emit_branch(d, false, IR_NONE) {
+                        return false
+                    }
                 } else {
-                    wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, IR_NONE, IR_NONE, IR_NONE))
+                    if wl_cur_ret_ty != IR_TY_VOID {
+                        var vx: u32 = IR_NONE
+                        var vt: u32 = 0
+                        if !wl_pop_ex(&mut vx, &mut vt) {
+                            return false
+                        }
+                        wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, wl_cast(vx, wl_cur_ret_ty), IR_NONE, IR_NONE))
+                    } else {
+                        wl_emit_stmt(mir_stmt(IR_STMT_RETURN, IR_NONE, IR_NONE, IR_NONE, IR_NONE))
+                    }
+                    wl_fr_unreach[wl_fr_top - 1] = true
                 }
-                wl_fr_unreach[wl_fr_top - 1] = true
+            }
+        } else if op == 0x10u8 {
+            var callee: u32 = 0
+            if !wl_rd_uleb32(data, &mut callee) {
+                return false
+            }
+            if !unreach {
+                if (callee as usize) >= wl_fn_count {
+                    wl_set_err("wasm call index out of range")
+                    return false
+                }
+                if !wl_inline_call(callee as usize, data) {
+                    return false
+                }
             }
         } else if op == 0x1au8 {
-            // drop
             if !unreach {
                 var vx: u32 = IR_NONE
                 var vt: u32 = 0
@@ -1586,7 +2011,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 }
             }
         } else if op == 0x1bu8 {
-            // select
             if !unreach {
                 var cx: u32 = IR_NONE
                 var ct: u32 = 0
@@ -1598,7 +2022,10 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     return false
                 }
                 let rt = wl_new_tmp(t1)
-                let then_st = mir_stmt(IR_STMT_SET, rt, v1, IR_NONE, IR_NONE)
+                if rt == IR_NONE {
+                    return false
+                }
+                let then_st = mir_stmt(IR_STMT_SET, rt, wl_cast(v1, t1), IR_NONE, IR_NONE)
                 let else_st = mir_stmt(IR_STMT_SET, rt, wl_cast(v2, t1), IR_NONE, IR_NONE)
                 wl_emit_stmt(mir_stmt(IR_STMT_IF, IR_NONE, wl_as_cond_bool(cx), then_st, else_st))
                 if !wl_push(mir_expr_local(t1, rt), t1) {
@@ -1606,7 +2033,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 }
             }
         } else if op == 0x20u8 {
-            // local.get
             var idx: u32 = 0
             if !wl_rd_uleb32(data, &mut idx) || (idx as usize) >= wl_loc_count {
                 wl_set_err("wasm local.get index out of range")
@@ -1620,7 +2046,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 }
             }
         } else if op == 0x21u8 || op == 0x22u8 {
-            // local.set / local.tee
             var idx: u32 = 0
             if !wl_rd_uleb32(data, &mut idx) || (idx as usize) >= wl_loc_count {
                 wl_set_err("wasm local.set index out of range")
@@ -1634,13 +2059,47 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 }
                 let lid = wl_loc_ids[idx as usize]
                 let lty = wl_loc_tys[idx as usize]
-                wl_materialize_for_local_write(lid)
+                if !wl_materialize_for_local_write(lid) {
+                    return false
+                }
                 wl_emit_stmt(mir_stmt(IR_STMT_SET, lid, wl_cast(vx, lty), IR_NONE, IR_NONE))
                 if op == 0x22u8 {
                     if !wl_push(mir_expr_local(lty, lid), lty) {
                         return false
                     }
                 }
+            }
+        } else if op == 0x23u8 {
+            var gidx: u32 = 0
+            if !wl_rd_uleb32(data, &mut gidx) || (gidx as usize) >= wl_glob_count {
+                wl_set_err("wasm global.get index out of range")
+                return false
+            }
+            if !unreach {
+                let gl = wl_glob_loc[gidx as usize]
+                let gty = wl_glob_ty[gidx as usize]
+                if !wl_push(mir_expr_local(gty, gl), gty) {
+                    return false
+                }
+            }
+        } else if op == 0x24u8 {
+            var gidx: u32 = 0
+            if !wl_rd_uleb32(data, &mut gidx) || (gidx as usize) >= wl_glob_count {
+                wl_set_err("wasm global.set index out of range")
+                return false
+            }
+            if !unreach {
+                var vx: u32 = IR_NONE
+                var vt: u32 = 0
+                if !wl_pop_ex(&mut vx, &mut vt) {
+                    return false
+                }
+                let gl = wl_glob_loc[gidx as usize]
+                let gty = wl_glob_ty[gidx as usize]
+                if !wl_materialize_for_local_write(gl) {
+                    return false
+                }
+                wl_emit_stmt(mir_stmt(IR_STMT_SET, gl, wl_cast(vx, gty), IR_NONE, IR_NONE))
             }
         } else if (op >= 0x28u8 && op <= 0x29u8) || (op >= 0x2cu8 && op <= 0x35u8) {
             var align: u32 = 0
@@ -1655,6 +2114,9 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     return false
                 }
                 let addr = wl_mem_addr(bx, offset)
+                if addr == IR_NONE {
+                    return false
+                }
                 var res: u32 = IR_NONE
                 var rty: u32 = IR_TY_I32
                 if op == 0x28u8 {
@@ -1694,7 +2156,8 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                     res = wl_load_le(addr, IR_TY_I64, 4u32, false)
                     rty = IR_TY_I64
                 }
-                if !wl_push(wl_materialize_if_deep(res, rty), rty) {
+                let mat = wl_materialize_if_deep(res, rty)
+                if mat == IR_NONE || !wl_push(mat, rty) {
                     return false
                 }
             }
@@ -1712,22 +2175,31 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 if !wl_pop_ex(&mut vx, &mut vt) || !wl_pop_ex(&mut bx, &mut bt) {
                     return false
                 }
-                wl_materialize_for_mem_write()
+                if !wl_materialize_for_mem_write() {
+                    return false
+                }
                 let addr = wl_mem_addr(bx, offset)
+                if addr == IR_NONE {
+                    return false
+                }
+                var ok_s = false
                 if op == 0x36u8 {
-                    wl_store_le(addr, vx, IR_TY_I32, 4u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I32, 4u32)
                 } else if op == 0x37u8 {
-                    wl_store_le(addr, vx, IR_TY_I64, 8u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I64, 8u32)
                 } else if op == 0x3au8 {
-                    wl_store_le(addr, vx, IR_TY_I32, 1u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I32, 1u32)
                 } else if op == 0x3bu8 {
-                    wl_store_le(addr, vx, IR_TY_I32, 2u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I32, 2u32)
                 } else if op == 0x3cu8 {
-                    wl_store_le(addr, vx, IR_TY_I64, 1u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I64, 1u32)
                 } else if op == 0x3du8 {
-                    wl_store_le(addr, vx, IR_TY_I64, 2u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I64, 2u32)
                 } else {
-                    wl_store_le(addr, vx, IR_TY_I64, 4u32)
+                    ok_s = wl_store_le(addr, vx, IR_TY_I64, 4u32)
+                }
+                if !ok_s {
+                    return false
                 }
             }
         } else if op == 0x3fu8 {
@@ -1765,7 +2237,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
         } else if unreach {
             // Remaining scalar ops have no immediates; skip in unreachable dead code.
         } else if op == 0x45u8 || op == 0x50u8 {
-            // eqz
             var ax: u32 = IR_NONE
             var at: u32 = 0
             if !wl_pop_ex(&mut ax, &mut at) {
@@ -1781,7 +2252,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 return false
             }
         } else if op >= 0x46u8 && op <= 0x5au8 {
-            // i32/i64 comparisons
             var rx: u32 = IR_NONE
             var rt: u32 = 0
             var lx: u32 = IR_NONE
@@ -1892,9 +2362,11 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 let sh = mir_expr_binop(uty, IR_OP_AND, wl_cast(rx, uty), mir_expr_int(uty, mask_val))
                 res = wl_cast(mir_expr_binop(uty, IR_OP_SHR, wl_cast(lx, uty), sh), sty)
             } else {
-                // rotl (13) / rotr (14)
                 let lu = wl_materialize_if_deep(wl_cast(lx, uty), uty)
                 let sh = wl_materialize_if_deep(mir_expr_binop(uty, IR_OP_AND, wl_cast(rx, uty), mir_expr_int(uty, mask_val)), uty)
+                if lu == IR_NONE || sh == IR_NONE {
+                    return false
+                }
                 let inv = mir_expr_binop(uty, IR_OP_AND, mir_expr_binop(uty, IR_OP_SUB, mir_expr_int(uty, bits_val), sh), mir_expr_int(uty, mask_val))
                 let lo = if rel == 13u8 {
                     mir_expr_binop(uty, IR_OP_SHL, lu, sh)
@@ -1912,7 +2384,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 return false
             }
         } else if op == 0xa7u8 {
-            // i32.wrap_i64
             var ax: u32 = IR_NONE
             var at: u32 = 0
             if !wl_pop_ex(&mut ax, &mut at) {
@@ -1922,7 +2393,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 return false
             }
         } else if op == 0xacu8 {
-            // i64.extend_i32_s
             var ax: u32 = IR_NONE
             var at: u32 = 0
             if !wl_pop_ex(&mut ax, &mut at) {
@@ -1932,7 +2402,6 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
                 return false
             }
         } else if op == 0xadu8 {
-            // i64.extend_i32_u
             var ax: u32 = IR_NONE
             var at: u32 = 0
             if !wl_pop_ex(&mut ax, &mut at) {
@@ -1945,6 +2414,182 @@ func wl_lift_func(fidx: usize, data: []u8) -> bool {
             wl_set_err_hex("unsupported wasm opcode ", op as u32)
             return false
         }
+    }
+    return true
+}
+
+func wl_lift_func(fidx: usize, data: []u8) -> bool {
+    let tidx = wl_fn_ty[fidx] as usize
+    let pstart = wl_ty_pstart[tidx] as usize
+    let pcount = wl_ty_pcount[tidx] as usize
+    let ret_ty = wl_ty_ret[tidx]
+    let bstart = wl_fn_code_start[fidx] as usize
+    let bend = wl_fn_code_end[fidx] as usize
+    wl_ps_uses_mem = false
+    wl_ps_uses_br_tgt = false
+    wl_ps_any_glob = false
+    var gi_r: usize = 0
+    while gi_r < wl_glob_count {
+        wl_ps_uses_glob[gi_r] = false
+        gi_r += 1
+    }
+    wl_call_depth = 0
+    wl_call_stack[0] = fidx
+    if !wl_prescan_body(data, fidx, true) {
+        return false
+    }
+    wl_cur_uses_mem = wl_ps_uses_mem
+    wl_cur_uses_br_tgt = wl_ps_uses_br_tgt
+    wl_cur_ret_ty = ret_ty
+    if wl_cur_uses_mem && !wl_has_mem {
+        wl_set_err("wasm function uses memory without memory section")
+        return false
+    }
+    var total_params = pcount
+    if wl_cur_uses_mem {
+        total_params += 1
+    }
+    let eoff = wl_fn_exp_off[fidx]
+    let elen = wl_fn_exp_len[fidx]
+    let nhash = wl_hash_name(eoff, elen)
+    let fi = mir_add_func(nhash, ret_ty, total_params as u32, 0u64, 0u32)
+    if fi == IR_NONE {
+        wl_set_err("mir function table full")
+        return false
+    }
+    wl_cur_fi = fi
+    ir_fn_name_off[fi] = eoff
+    ir_fn_name_len[fi] = elen
+    lw_export_off[fi] = eoff
+    lw_export_len[fi] = elen
+    wl_loc_count = 0
+    wl_mir_loc_count = 0
+    wl_mem_loc = IR_NONE
+    wl_br_loc = IR_NONE
+    wl_addr_loc = IR_NONE
+    wl_inline_depth = 0
+    wl_inline_root_fr = 0
+    var pi: usize = 0
+    while pi < pcount {
+        let pt = wl_ty_params[pstart + pi]
+        let lid = mir_add_local(fi, pt, 1u8, 0u64)
+        if lid == IR_NONE {
+            wl_set_err("mir local table full")
+            return false
+        }
+        wl_mir_loc_count += 1
+        wl_loc_ids[wl_loc_count] = lid
+        wl_loc_tys[wl_loc_count] = pt
+        wl_loc_count += 1
+        pi += 1
+    }
+    if wl_cur_uses_mem {
+        let mty = wl_intern_mem_ty()
+        if mty == IR_NONE {
+            wl_set_err("mir type table full")
+            return false
+        }
+        wl_mem_loc = mir_add_local(fi, mty, 1u8, 0u64)
+        if wl_mem_loc == IR_NONE {
+            wl_set_err("mir local table full")
+            return false
+        }
+        wl_mir_loc_count += 1
+    }
+    // Re-read root local declarations
+    wl_pos = bstart
+    wl_end = bend
+    var ng: u32 = 0
+    if !wl_rd_uleb32(data, &mut ng) {
+        return false
+    }
+    var gi: u32 = 0
+    while gi < ng {
+        var c: u32 = 0
+        if !wl_rd_uleb32(data, &mut c) {
+            return false
+        }
+        var vt: u8 = 0
+        if !wl_rd_u8(data, &mut vt) {
+            return false
+        }
+        let lt = wl_valty_to_ir(vt)
+        var li: u32 = 0
+        while li < c {
+            if wl_loc_count >= WL_MAX_LOCALS {
+                wl_set_err("too many wasm locals")
+                return false
+            }
+            let lid = wl_new_tmp(lt)
+            if lid == IR_NONE {
+                return false
+            }
+            wl_loc_ids[wl_loc_count] = lid
+            wl_loc_tys[wl_loc_count] = lt
+            wl_loc_count += 1
+            li += 1u32
+        }
+        gi += 1u32
+    }
+    if wl_cur_uses_br_tgt {
+        wl_br_loc = wl_new_tmp(IR_TY_U32)
+        if wl_br_loc == IR_NONE {
+            return false
+        }
+    }
+    if wl_cur_uses_mem {
+        wl_addr_loc = wl_new_tmp(IR_TY_U64)
+        if wl_addr_loc == IR_NONE {
+            return false
+        }
+    }
+    var gk: usize = 0
+    while gk < wl_glob_count {
+        if wl_ps_uses_glob[gk] {
+            let gl = wl_new_tmp(wl_glob_ty[gk])
+            if gl == IR_NONE {
+                return false
+            }
+            wl_glob_loc[gk] = gl
+        } else {
+            wl_glob_loc[gk] = IR_NONE
+        }
+        gk += 1
+    }
+    wl_fr_top = 1
+    wl_fr_seq = 1u32
+    wl_stk_top = 0
+    wl_fr_kind[0] = WL_FK_FUNC
+    wl_fr_id[0] = 0u32
+    wl_fr_res_ty[0] = ret_ty
+    let root_rloc = if ret_ty != IR_TY_VOID {
+        wl_new_tmp(ret_ty)
+    } else {
+        IR_NONE
+    }
+    if ret_ty != IR_TY_VOID && root_rloc == IR_NONE {
+        return false
+    }
+    wl_fr_res_loc[0] = root_rloc
+    wl_fr_stk_base[0] = 0
+    wl_fr_head[0] = IR_NONE
+    wl_fr_tail[0] = IR_NONE
+    wl_fr_unreach[0] = false
+    wl_fr_entry_unreach[0] = false
+    wl_fr_wrapped[0] = false
+    wl_fr_branched[0] = false
+    if wl_cur_uses_br_tgt {
+        wl_emit_stmt(mir_stmt(IR_STMT_SET, wl_br_loc, mir_expr_int(IR_TY_U32, 0i64), IR_NONE, IR_NONE))
+    }
+    gk = 0
+    while gk < wl_glob_count {
+        if wl_ps_uses_glob[gk] {
+            wl_emit_stmt(mir_stmt(IR_STMT_SET, wl_glob_loc[gk], mir_expr_int(wl_glob_ty[gk], wl_glob_init[gk]), IR_NONE, IR_NONE))
+        }
+        gk += 1
+    }
+    if !wl_lift_body(data, bend, 0) {
+        return false
     }
     if wl_fr_top != 0 {
         wl_set_err("unterminated wasm function body")
@@ -1960,6 +2605,10 @@ func wasm_lift_module(data: []u8) -> bool {
     wl_ty_count = 0
     wl_ty_params_len = 0
     wl_fn_count = 0
+    wl_glob_count = 0
+    wl_data_count = 0
+    wl_data_used = 0
+    wl_data_emit_ready = false
     wl_has_mem = false
     wl_mem_min = 0u32
     wl_mem_ty = IR_NONE
@@ -1984,6 +2633,9 @@ func wasm_lift_module(data: []u8) -> bool {
             }
         }
         fi += 1
+    }
+    if wl_data_count > 0 {
+        wl_data_emit_ready = true
     }
     return true
 }
